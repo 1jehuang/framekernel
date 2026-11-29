@@ -12,6 +12,7 @@ mod arch {
 
     #[inline]
     unsafe fn outb(port: u16, val: u8) {
+        // SAFETY: Caller guarantees `port` is a valid x86_64 I/O port for this device.
         unsafe {
             asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
         }
@@ -20,6 +21,7 @@ mod arch {
     #[inline]
     unsafe fn inb(port: u16) -> u8 {
         let val: u8;
+        // SAFETY: Caller guarantees `port` is a valid x86_64 I/O port for this device.
         unsafe {
             asm!("in al, dx", out("al") val, in("dx") port, options(nomem, nostack, preserves_flags));
         }
@@ -27,6 +29,7 @@ mod arch {
     }
 
     pub fn init_serial() {
+        // SAFETY: Standard PC/QEMU COM1 UART 16550 register ports (0x3F8..=0x3FC).
         unsafe {
             outb(COM1 + 1, 0x00); // Disable interrupts
             outb(COM1 + 3, 0x80); // Enable DLAB
@@ -39,6 +42,7 @@ mod arch {
     }
 
     pub fn write_serial_byte(byte: u8) {
+        // SAFETY: COM1 line status (0x3FD) and transmit holding register (0x3F8) are standard 16550 ports.
         unsafe {
             while (inb(COM1 + 5) & 0x20) == 0 {
                 core::hint::spin_loop();
@@ -48,6 +52,7 @@ mod arch {
     }
 
     pub fn exit_qemu(code: u8) -> ! {
+        // SAFETY: Port 0xF4 is QEMU's `isa-debug-exit` port when configured with iobase=0xf4.
         unsafe {
             outb(QEMU_DEBUG_EXIT, code);
         }
@@ -56,6 +61,7 @@ mod arch {
 
     pub fn hlt_loop() -> ! {
         loop {
+            // SAFETY: Executing `hlt` in ring 0 safely idles the CPU until the next interrupt.
             unsafe {
                 asm!("hlt", options(nomem, nostack, preserves_flags));
             }
