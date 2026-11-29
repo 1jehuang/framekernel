@@ -1,0 +1,8 @@
+[package]
+name = "boot-uefi"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hal = { path = "../hal" }
+kernel = { path = "../kernel" }
