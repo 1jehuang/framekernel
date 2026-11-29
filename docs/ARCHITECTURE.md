@@ -2,16 +2,23 @@
 
 ## 1. Purpose and Scope
 
-`rust-kernel` is a **multi-tenant, snapshot-native, Linux-ABI sandbox OS** written in Rust using a **framekernel** architecture.
+`rust-kernel` is a **snapshot-native, Linux-ABI sandbox OS** written in Rust using a **framekernel** architecture, targeting two concrete cloud compute workloads:
 
-It is purpose-built for two concrete cloud compute workloads where Linux + microVMs (Firecracker / Cloud Hypervisor + `virtio-balloon` + `virtio-pmem`) pay heavy structural overhead:
+1. **Jcode Serverless Execution Environments**: Thousands of mostly-idle coding agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, shell hooks, stdio MCP servers). AI agents spend most of their lifetime blocked waiting on LLM streams, so the central economic tension is **continuous active-CPU accounting** vs. **binary wall-clock RAM**. `rust-kernel` solves this with aggressive idle page reclamation, O(1) Copy-on-Write workspace branching/rollback (Morph-style parallel agent trajectories), and millisecond pause/resume snapshots.
+2. **`justrust-cloud` Multi-Tenant Build Hosts**: Bursty, syscall- and I/O-heavy Rust compilations (`jr-rustc`, LLVM/Cranelift, `wild`/`mold`, `cargo test`) running today on **Cloud Hypervisor v54.1 (KVM)** with 96-vCPU slots, `virtio-balloon` + free page reporting, and `virtio-pmem` / DAX shared read-only toolchains.
 
-1. **Jcode Serverless Execution Environments**: Thousands of mostly-idle coding agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, shell hooks, stdio MCP servers) that need millisecond cold starts, O(1) Copy-on-Write workspace branching/rollback, and full freeze/thaw to object storage between LLM turns.
-2. **`justrust-cloud` Multi-Tenant Build Hosts**: Bursty, CPU/RAM-heavy Rust compilations (`jr-rustc`, LLVM/Cranelift, `wild`/`mold`, `cargo test`) that need instant access to idle host cores and RAM without `virtio-balloon` shrink-before-grow latency, plus a single shared read-only page cache for toolchains and prebuilt `rlib` dependencies without `virtio-pmem`/DAX plumbing.
+### Dual Deployment Modes (Same Core Kernel)
+
+1. **Mode A: Cloud Hypervisor KVM Guest Kernel (Primary Production Path)**
+   - Boots directly inside **Cloud Hypervisor (KVM)** (PVH / UEFI) with Firecracker-class boot latency (~100 ms) and tiny resident kernel footprint.
+   - Preserves hardware KVM isolation (eliminating cross-tenant CPU side-channels) while matching gVisor's elastic RAM oversubscription via first-class **`virtio-balloon` + free page reporting** and zero-copy shared toolchains via **`virtio-pmem` / DAX**.
+   - Avoids gVisor's syscall and I/O bottleneck for `rustc`/`cargo`/linker workloads.
+2. **Mode B: Direct Bare-Metal Multi-Tenant Host Kernel (Long-Term Density Path)**
+   - Runs the same framekernel directly on bare-metal cloud hosts (`c8a.metal`, NVMe + ENA) with unified physical memory allocation, core scheduling (no cross-tenant SMT), and native CAS/CoW VFS across tenants without nested VM overhead.
 
 ### Explicit Non-Goals
 
-- **Not a desktop OS**: No consumer GPUs, display servers, audio, Bluetooth, Wi-Fi, USB HID, or legacy PC drivers.
+- **Not a desktop OS**: No consumer desktop GPUs, display servers, audio, Bluetooth, Wi-Fi, USB HID, or legacy PC drivers (a clean PCIe path is still maintained so Cloud Hypervisor VFIO GPU passthrough remains viable for compute workloads).
 - **Not the Jcode Agent Runtime**: The trusted control plane holding LLM credentials and conversation state stays separate (e.g. Cloudflare Workers / Durable Objects or a dedicated multi-tenant service). `rust-kernel` runs only the untrusted execution and build tier, never model credentials.
 
 ---
@@ -118,29 +125,29 @@ Dependency direction is strictly acyclic:
 - **Safe User Memory Access**:
   - `hal::uaccess::copy_from_user` / `copy_to_user` validate canonical user-half bounds (`addr < USER_MAX`) and register recovery entries in an exception table (`.ex_table`). A `#PF` on an unmapped user pointer jumps to the fixup label and returns `Err(EFAULT)` cleanly without panicking the kernel.
 - **Drivers**:
-  - Phase 1 (QEMU/KVM): COM1 serial UART, PCIe ECAM enumeration, VirtIO modern (`virtio-blk`, `virtio-net`, `virtio-vsock`, `virtio-console`, `virtio-rng`).
+  - Phase 1 (Cloud Hypervisor / QEMU KVM, primary contract): COM1 serial UART, PCIe ECAM enumeration (keeping future VFIO GPU passthrough viable), VirtIO modern (`virtio-balloon` with **free page reporting** + aggressive idle reclamation, `virtio-pmem` / **DAX** zero-copy shared read-only root/toolchains, `virtio-blk`, `virtio-net`, `virtio-vsock`, `virtio-console`, `virtio-rng`).
   - Phase 2 (Bare-Metal AWS `c8a.metal`): NVMe block driver, AWS ENA NIC driver.
 
-### 5.2 Unified Memory Manager and Shared Page Cache (`mm`)
+### 5.2 Unified Memory Manager, Elastic Reclamation, and Shared Page Cache (`mm`)
 - **Physical Frame Allocator**:
   - Buddy allocator managing all usable physical 4 KiB frames (supporting 2 MiB huge-page allocations natively) + slab allocator (`linked_list_allocator` / `talc` initially, migrating to per-CPU slab caches) for kernel `alloc` heap.
   - Every allocated frame carries a reference count (`AtomicU32`) and optional owner `TenantId` for instant accounting and Copy-on-Write sharing.
-- **Zero-Ballooning Elastic RAM**:
-  - Because all tenants share one physical allocator, idle tenants hold 0 active execution RAM.
-  - An active `rustc` / `mold` process can immediately allocate up to the tenant's hard limit (and borrow idle host RAM up to the host watermark) with microsecond latency.
-  - On process exit, every frame returns to the global free pool immediately.
-- **Shared Read-Only CAS Page Cache**:
-  - Content-addressed read-only files (base Linux rootfs, `jr-rustc`, LLVM libraries, `mold`/`wild`, prebuilt `rlib` crates) are indexed by cryptographic content hash (`[u8; 32]`, BLAKE3/SHA-256).
-  - Multiple tenants `mmap`-ing or reading the same binary/library share the exact same physical read-only frames in RAM and L3 cache.
+- **Elastic RAM Reclamation (Mode A `virtio-balloon` + Mode B Unified Allocator)**:
+  - In **Mode A (Cloud Hypervisor KVM)**: Free frames are actively reported back to the host via **`virtio-balloon` free page reporting** and aggressive idle page reclamation so awake-but-idle AI agent sandboxes do not pin host RAM. Supports Cloud Hypervisor memory hotplug/resize cleanly.
+  - In **Mode B (Bare-Metal Multi-Tenant)**: All tenants share one physical allocator, idle tenants hold 0 active execution RAM, and active builds burst instantaneously up to host watermarks.
+- **Shared Read-Only Page Cache & `virtio-pmem` / DAX**:
+  - Supports zero-copy **`virtio-pmem` / DAX** mappings for read-only shared compiler toolchains (`jr-rustc`, LLVM, `mold`/`wild`, base rootfs) provided by the Cloud Hypervisor host without copying pages into guest RAM.
+  - For CAS-backed files, read-only frames are indexed by cryptographic content hash (`[u8; 32]`, BLAKE3/SHA-256) so multiple processes/tenants share physical frames in RAM and L3 cache.
   - Writes to a CoW mapping trigger a `#PF` that allocates a private tenant-charged frame and copies the 4 KiB page.
 - **Per-Process Virtual Address Space**:
   - VMA tree (`BTreeMap<VAddr, VmArea>`) tracking anonymous mappings, file/CAS-backed mappings, stack growth, `brk` heap, and permissions (`R`/`W`/`X`, `MAP_SHARED` vs `MAP_PRIVATE`).
 
-### 5.3 Multi-Tenant Isolation and Scheduler (`tenant`, `sched`)
-- **First-Class `Tenant` Entity**:
-  - Every process belongs to exactly one `TenantId` (and optional `SandboxId` within a tenant).
+### 5.3 Multi-Tenant Isolation, Accounting, and Scheduler (`tenant`, `sched`)
+- **First-Class `Tenant` Entity & Continuous Active-CPU Accounting**:
+  - Every process belongs to exactly one `TenantId` (and optional `SandboxId` / cgroup within a tenant).
+  - **Continuous Active-CPU vs. Idle-Wait Telemetry**: Track exact per-workload active CPU execution time (microsecond precision, excluding idle/blocked I/O wait) and resident memory, exposed via **cgroup v2** interfaces (`cpu.stat`, `cpu.weight`, `cgroup.procs`, `cgroup.threads`, `memory.current`, `memory.max`) as well as the control-plane metrics channel. This directly supports Vercel/Cloudflare-style continuous active-CPU billing and `justrust`'s `sched.rs` priority controls.
   - Hard quotas enforced directly at allocation/fork/write time: `max_ram_bytes`, `max_cpu_millis`, `max_pids`, `max_open_fds`, `max_disk_delta_bytes`, and network egress policy.
-  - Every tenant sees an isolated root filesystem mount, PID namespace (PID 1 inside sandbox), IPC namespace, and network namespace.
+  - Every tenant/sandbox supports **mount + user namespaces** (`unshare`/`clone` flags needed by `bubblewrap` / `bwrap` for canonical workspace path mounting in `justrust`'s `remote_agent.rs`), plus PID, IPC, and network namespaces.
 - **Work-Conserving Scheduler with Instant Bursting**:
   - Per-CPU runqueues with work stealing so a single active build on an otherwise idle 96-core host immediately saturates all cores without any controller poll loop or vCPU hotplug.
   - Under contention, fair-share (deficit/vruntime) scheduling divides cores proportionally by tenant weight/quota.
@@ -156,10 +163,15 @@ Dependency direction is strictly acyclic:
   - **O(1) Snapshot / Fork / Rollback**: Creating a checkpoint or branching 5 parallel agent workspaces freezes the current overlay into an immutable layer and starts a new empty overlay on top. No data is copied.
 - **Linux Pseudo-Filesystems**:
   - `devtmpfs`: `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/random`, `/dev/tty`, `/dev/pts/*`.
-  - `procfs`: `/proc/self/exe`, `/proc/self/maps`, `/proc/self/fd/*`, `/proc/self/stat`, `/proc/cpuinfo`, `/proc/meminfo` (scoped to tenant quotas so `rustc`/`cargo` see the right core/RAM limits).
+  - `procfs`: `/proc/self/exe`, `/proc/self/maps`, `/proc/self/fd/*`, `/proc/self/stat`, `/proc/<pid>/stat`, `/proc/stat`, `/proc/cpuinfo`, `/proc/meminfo` (scoped to tenant quotas and matching `justrust`'s `procfs.rs` readers).
+  - `cgroup2` (`cgroupfs`): `/sys/fs/cgroup` exposing `cpu.stat`, `cpu.weight`, `cgroup.procs`, `cgroup.threads`, `memory.current`, `memory.max` for active-CPU accounting and `justrust` scheduling.
   - `tmpfs`: tenant-charged ephemeral scratch storage (`/tmp`).
-- **Unified Freeze / Thaw (`snapshot`)**:
-  - Because every sandbox's state lives in well-defined safe Rust structs (VMA list + dirty anonymous pages + register context + open FD table + VFS overlay delta), a paused sandbox can be serialized to a single snapshot blob in S3/R2 and thawed on any host in milliseconds.
+- **Unified Freeze / Thaw and Snapshot Fork Correctness (`snapshot`)**:
+  - Because every sandbox's state lives in well-defined safe Rust structs (VMA list + dirty anonymous pages + register context + open FD table + VFS overlay delta), a paused sandbox can be serialized to a single snapshot blob in S3/R2 and thawed on any host in milliseconds (supporting both VM-level Cloud Hypervisor snapshots and kernel-level sandbox snapshots).
+  - **Snapshot/Fork Correctness Invariants**:
+    1. **Clocks & Timers**: Monotonic/realtime clocks resync cleanly against host/wall clock on resume without timer storms or backward jumps.
+    2. **Device Quiescing**: All VirtIO queues (`blk`, `net`, `vsock`, `balloon`) drain/quiesce before freeze and reinitialize cleanly on restore.
+    3. **Mandatory RNG Re-Seeding on Fork**: Every snapshot restore/fork MUST re-seed the kernel CSPRNG from `virtio-rng` / hardware `RDRAND`/`RDSEED` before returning to userspace so forked parallel agent sandboxes never share identical TLS nonces, UUIDs, or temp filenames.
   - Network sockets and transient external pipes are either quiesced or cleanly invalidated (`EPIPE`/`ECONNRESET`) per policy on thaw.
 
 ### 5.5 Linux x86_64 ABI Layer (`linux_abi`)
@@ -169,7 +181,8 @@ Dependency direction is strictly acyclic:
   - Implement Linux x86_64 syscall numbers and `errno` semantics strictly on-demand against real workloads and **LTP (Linux Test Project)**.
   - Tier 1 (M2): `read`, `write`, `writev`, `exit`, `exit_group`, `arch_prctl`, `set_tid_address`, `brk`, `mmap`, `munmap`, `mprotect`, `clock_gettime`, `getpid`, `uname`.
   - Tier 2 (M3, BusyBox shell): `openat`, `close`, `fstat`, `newfstatat`, `lseek`, `pread64`, `pwrite64`, `getdents64`, `getcwd`, `chdir`, `mkdirat`, `unlinkat`, `renameat2`, `readlinkat`, `statx`, `dup`/`dup2`/`dup3`, `fcntl`, `ioctl` (termios/tty), `pipe2`, `clone`, `vfork`, `execve`, `wait4`, `kill`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `getuid`/`geteuid`/`getgid`/`getegid`.
-  - Tier 3 (M4, real tools & `rustc`/`jcode exec-worker`): `clone3`, `futex`, `epoll_create1`, `epoll_ctl`, `epoll_wait`/`epoll_pwait`, `poll`/`ppoll`, `eventfd2`, `socket`, `socketpair`, `bind`, `listen`, `accept4`, `connect`, `sendto`, `recvfrom`, `setsockopt`, `getsockopt`, `shutdown`, `getrandom`, `prlimit64`, `sched_getaffinity`, `statfs`, `flock`, `fsync`, `ftruncate`, `symlinkat`, `linkat`, `chmod`/`fchmodat`.
+  - Tier 3 (M4, real tools & `rustc`/`jcode exec-worker`): `clone3`, `unshare`, `mount`/`umount2`/`pivot_root` (mount + user namespaces for `bwrap`-style canonical workspace paths), `futex`, `epoll_create1`, `epoll_ctl`, `epoll_wait`/`epoll_pwait`, `poll`/`ppoll`, `eventfd2`, `socket`, `socketpair`, `bind`, `listen`, `accept4`, `connect`, `sendto`, `recvfrom`, `setsockopt`, `getsockopt`, `shutdown`, `getrandom`, `prlimit64`, `sched_getaffinity`, `statfs`, `flock`, `fsync`, `ftruncate`, `symlinkat`, `linkat`, `chmod`/`fchmodat`.
+  - **Performance Priority**: Keep syscall dispatch (`syscall`/`sysret`) and VFS/page-cache hot paths fast and zero-copy to avoid gVisor's syscall/I/O overhead on `rustc`/`cargo`/linker workloads.
 
 ### 5.6 Control Plane & Telemetry Interface
 - Communication between the host/fleet orchestrator and `rust-kernel` runs over `virtio-vsock` (in KVM/QEMU) or a dedicated management interface (on bare metal):
@@ -191,6 +204,6 @@ Every milestone has a concrete, automated acceptance gate run via QEMU (and host
 | **M1: Memory & Traps** | UEFI memory map + `ExitBootServices`, GDT/TSS/IDT, HHDM paging, buddy frame allocator, kernel heap, LAPIC timer | QEMU test allocates/frees frames & heap `Vec`/`Box`, catches controlled `#PF`, receives timer ticks, exits 0 |
 | **M2: First Linux Userspace** | Ring 3 `iretq`/`sysret`, `syscall` entry, `copy_from_user`/`copy_to_user`, ELF64 loader, Tier 1 syscalls | Unmodified static Linux x86_64 C/Rust "Hello World" binary runs in Ring 3, prints via `write(1, ...)`, and exits 0 |
 | **M3: Interactive Shell & CoW VFS** | Preemptive scheduler, `clone`/`execve`/`wait4`, pipes, signals, CAS/CoW VFS + `/dev` + `/proc` | Static BusyBox runs `sh -c 'ls | grep ...'`, CoW fork/rollback test passes in QEMU |
-| **M4: Real Linux Tooling** | Dynamic ELF (`ld-musl`/`ld-linux`), `mmap` CoW, `futex`, `epoll`, VirtIO-blk/net/vsock, `smoltcp` | Unmodified `git`, `rg`, `python3`, `jcode server exec-worker`, and targeted LTP syscall suites pass |
-| **M5: Multi-Tenant & Freeze/Thaw** | Multi-tenant quotas, core scheduling (no cross-tenant SMT), shared CAS page cache, freeze/thaw serialization | Cross-tenant isolation tests pass, 2+ tenants share read-only toolchain frames with zero duplication, freeze/thaw resumes live shell |
-| **M6: `justrust` & Bare-Metal** | Run `jr-rustc` + `jr-cargo` + `mold` workloads; NVMe + ENA drivers for AWS `c8a.metal` | Real Rust crate compiles and passes `cargo test` inside isolated tenant sandbox with elastic core bursting |
+| **M4: Real Linux Tooling** | Dynamic ELF (`ld-musl`/`ld-linux`), `mmap` CoW, `futex`, `epoll`, mount/user namespaces (`bwrap`), `cgroup2` (`cpu.stat`), VirtIO-blk/net/vsock/rng, `smoltcp` | Unmodified `git`, `rg`, `python3`, `jcode server exec-worker`, and targeted LTP syscall suites pass |
+| **M5: Cloud Hypervisor Elastic & Snapshots** | Cloud Hypervisor direct boot (~100 ms), `virtio-balloon` free page reporting, `virtio-pmem`/DAX shared root/toolchain, quiesce/freeze/thaw with RNG re-seed on fork, continuous active-CPU accounting | Boots in Cloud Hypervisor, reports idle pages via balloon, mounts DAX shared root, forks snapshot with unique RNG & clean clocks |
+| **M6: `justrust` Production & Bare-Metal** | Run `jr-rustc` + `jr-cargo` + `mold` workloads in Cloud Hypervisor; Mode B bare-metal core scheduling (no cross-tenant SMT) + NVMe/ENA drivers for AWS `c8a.metal` | Real Rust crate compiles and passes `cargo test` inside isolated sandbox with elastic CPU/RAM sharing and `justrust` `bwrap`/`cgroup2` telemetry |

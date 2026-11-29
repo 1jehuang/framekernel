@@ -24,21 +24,25 @@ Read `docs/ARCHITECTURE.md` before designing or modifying any subsystem.
    - Hot-path HAL interfaces MUST use compile-time static dispatch (`#[cfg(target_arch = ...)]`, generics, `#[inline]`) rather than `dyn Trait` indirect calls.
    - Expose real hardware capabilities (range page mappings, 2 MiB huge pages, batched TLB flushes, zero-copy physical frame handles) rather than lowest-common-denominator single-page or copying APIs.
 
-3. **Scoped Linux x86_64 ABI Contract**
+3. **Scoped Linux x86_64 ABI Contract & Performance**
    - Match Linux x86_64 syscall numbers, struct layouts, and `errno` values exactly. Do not invent custom non-Linux syscall semantics for POSIX/Linux operations.
-   - Stay strictly within the server/CLI Linux ABI scope. Do not spend effort on desktop hardware drivers (GPUs, audio, Wi-Fi, Bluetooth, USB HID).
+   - Prioritize fast syscalls and VFS/page-cache hot paths (`rustc`/`cargo`/linkers are extremely syscall- and metadata-heavy; avoid gVisor-style syscall overhead).
+   - Support the concrete Linux interfaces required by `justrust` and Jcode: mount + user namespaces (`bwrap`-style canonical workspace mounting), `procfs`, and `cgroup v2` (`cpu.stat`, `cpu.weight`, `cgroup.procs`, `cgroup.threads`) for continuous active-CPU accounting.
+   - Stay strictly within the server/CLI Linux ABI scope. Do not spend effort on desktop hardware drivers (consumer GPUs, audio, Wi-Fi, Bluetooth, USB HID), though keep PCIe clean for future Cloud Hypervisor VFIO GPU passthrough.
    - Never panic the kernel on bad userspace input. Invalid user pointers, malformed ELF binaries, bad FDs, or OOM conditions in userspace MUST return the appropriate Linux `errno` (e.g., `EFAULT`, `EINVAL`, `EBADF`, `ENOMEM`, `ENOEXEC`) or deliver the appropriate signal (`SIGSEGV`, `SIGILL`).
 
-4. **Multi-Tenant Security Invariants**
+4. **Multi-Tenant Security & Snapshot Correctness Invariants**
    - Never trust user pointers: every userspace read/write MUST go through `hal::uaccess` with canonical user-range checks and page-fault recovery.
    - Enforce per-tenant memory, PID, FD, and disk-delta quotas directly at allocation/creation time.
-   - Preserve address-space isolation and core-scheduling (no cross-tenant SMT) invariants as SMP is introduced.
+   - Preserve address-space isolation and core-scheduling (no cross-tenant SMT) invariants for bare-metal multi-tenancy, and keep Cloud Hypervisor KVM compatibility (`virtio-balloon` free page reporting, `virtio-pmem`/DAX) as a first-class production deployment mode.
+   - Snapshot freeze/thaw/fork MUST quiesce VirtIO queues, resync clocks cleanly without drift, and **always re-seed the kernel CSPRNG on fork** before returning to userspace.
    - Keep model credentials and control-plane secrets out of tenant address spaces and VFS mounts.
 
 5. **Snapshot-Native & Elastic Sharing by Construction**
-   - Design VFS state around immutable content-addressed layers + CoW overlays so snapshots, forks, and rollbacks remain O(1).
-   - Keep sandbox state (VMAs, dirty pages, registers, FDs, VFS overlay) cleanly serializable for freeze/thaw.
-   - Maintain a single unified physical frame allocator and shared read-only page cache across tenants.
+   - Design VFS state around immutable content-addressed layers + CoW overlays (and zero-copy `virtio-pmem`/DAX mounts in KVM mode) so snapshots, forks, and rollbacks remain O(1).
+   - Reclaim and report idle physical pages aggressively (`virtio-balloon` free page reporting in KVM mode; unified global allocator in bare-metal mode) so idle AI agents waiting on LLM streams do not pin host RAM.
+   - Maintain continuous, accurate active-CPU vs. idle-wait accounting for serverless billing and scheduling.
+   - Aim for Firecracker-class cold boot (~100 ms) and minimal resident kernel memory footprint.
 
 ---
 
