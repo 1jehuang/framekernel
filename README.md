@@ -61,16 +61,18 @@ Verified live via `./scripts/aws-metal-boot-test.sh` (EBS Direct UEFI AMI on AWS
 
 *(Note: End-to-end `jr-rustc` / `jr-cargo` compile wall-time A/B benchmarks on bare-metal `.metal` hosts are the next milestone once dynamic `ld-musl` + live TCP/ENA networking land.)*
 
-### Measured Microbenchmarks (AWS Nitro `c7i.large`, Intel Sapphire Rapids)
+### Measured Microbenchmarks (AWS Nitro `c8a.24xlarge` 96-vCPU & `c7i.large`)
 
-Verified live on a disposable AWS Nitro `c7i.large` instance (`./scripts/aws-metal-boot-test.sh`) with `RELEASE=1` (`70 cyc` VFS snapshot, `36 cyc` VFS fork, `11,060 cyc` process fork, plus 9.3x vectorized `CasDigest::of` optimization in `1cd43d5`), compared against a measured Linux host baseline and published gVisor / Firecracker reference numbers:
+Verified live on disposable AWS Nitro instances (`./scripts/aws-metal-boot-test.sh`) with `RELEASE=1`:
+- **`c8a.24xlarge` (96-vCPU AMD EPYC Turin, 192 GiB RAM, 64 PCIe devices, AWS EBS NVMe)**: `vfs_snap=49 cyc/op` (~12 ns), `vfs_fork=26 cyc/op` (~6.5 ns), `cas_hit_4k=393 cyc/op` (~98 ns), `proc_fork=6,947 cyc/op` (~1.7 µs)
+- **`c7i.large` (Intel Sapphire Rapids, 4 GiB RAM, 39 PCIe devices, AWS EBS NVMe)**: `vfs_snap=70 cyc/op` (~22 ns), `vfs_fork=37 cyc/op` (~12 ns), `cas_hit_4k=502 cyc/op` (~157 ns), `proc_fork=10,835 cyc/op` (~3.4 µs)
 
-| Operation | `rust-kernel` (AWS Nitro `c7i.large`) | vs. Linux (host, measured) | vs. gVisor (ref) | vs. Firecracker (ref) |
+| Operation | `rust-kernel` (`c8a.24xlarge`, measured) | vs. Linux (host, measured) | vs. gVisor (ref) | vs. Firecracker (ref) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Workspace Snapshot** | **~22 ns** (`70 cyc/op`, O(1) CoW VFS) | **~5,300x faster** *(vs. 117 µs tmpfs copy)* | **~45,000x–450,000x faster** | **~225,000x–2.2M× faster** |
-| **Workspace Fork** | **~11 ns** (`36 cyc/op`, O(1) CoW VFS) | **~10,600x faster** *(vs. 117 µs tmpfs copy)* | **~90,000x–900,000x faster** | **~450,000x–4.5M× faster** |
-| **Process Fork**\* | **~3.4 µs** (`11,060 cyc/op`, VFS fork + CSPRNG reseed) | **~104x faster** *(vs. 354 µs fork+wait)* | **~150x–440x faster** | **~36,000x faster** *(vs. 125 ms boot)* |
-| **4 KiB CAS Dedup Hit** | **~250 ns** *(~800 cyc est. after 9.3x vectorization; 2.3 µs pre-opt)* | **~2x–8x faster** *(vs. 0.5–2 µs page cache)* | **~20x–80x faster** | **N/A** *(Firecracker duplicates RAM/VM)* |
+| **Workspace Snapshot** | **~12 ns** (`49 cyc/op`, O(1) CoW VFS) | **~9,750x faster** *(vs. 117 µs tmpfs copy)* | **~80,000x–800,000x faster** | **~400,000x–4M× faster** |
+| **Workspace Fork** | **~6.5 ns** (`26 cyc/op`, O(1) CoW VFS) | **~18,000x faster** *(vs. 117 µs tmpfs copy)* | **~150,000x–1.5M× faster** | **~750,000x–7.5M× faster** |
+| **Process Fork**\* | **~1.7 µs** (`6,947 cyc/op`, VFS fork + CSPRNG reseed) | **~208x faster** *(vs. 354 µs fork+wait)* | **~300x–880x faster** | **~73,000x faster** *(vs. 125 ms boot)* |
+| **4 KiB CAS Dedup Hit** | **~98 ns** (`393 cyc/op`, 4-lane vectorized `CasDigest`) | **~5x–20x faster** *(vs. 0.5–2 µs page cache)* | **~50x–200x faster** | **N/A** *(Firecracker duplicates RAM/VM)* |
 | **Boot Image Size** | **2.2 MiB** UEFI GPT image | **~23x–90x smaller** | **~14x smaller** | **~9x–23x smaller** |
 
 *\*Note: `proc_fork` measures `ProcessTable::fork_process` (O(1) CoW VFS fork + mandatory CSPRNG re-seed, without full multi-page user address-space cloning). Full end-to-end `cargo build` + multi-tenant burst benchmarks on AWS hardware will be added once `jr-rustc`/`jr-cargo` runs natively.*
