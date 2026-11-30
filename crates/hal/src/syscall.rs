@@ -253,10 +253,16 @@ mod x86_64 {
         unsafe {
             let saved_exit_rsp = KERNEL_RETURN_RSP;
             let saved_user_rsp = SYSCALL_USER_RSP;
+            let saved_kernel_rsp = SYSCALL_KERNEL_RSP;
             let saved_exit_code = USER_EXIT_CODE;
+            if saved_exit_rsp != 0 {
+                // Nested Ring 3 execution: carve out a separate 16 KiB slice of SYSCALL_STACK.
+                SYSCALL_KERNEL_RSP = saved_kernel_rsp.saturating_sub(16 * 1024);
+            }
             let status = enter_user_trampoline(entry_rip, user_rsp);
             KERNEL_RETURN_RSP = saved_exit_rsp;
             SYSCALL_USER_RSP = saved_user_rsp;
+            SYSCALL_KERNEL_RSP = saved_kernel_rsp;
             USER_EXIT_CODE = saved_exit_code;
             status
         }

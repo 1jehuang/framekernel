@@ -268,10 +268,16 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             "[rust-kernel] M3i ok: real rustc Linux ELF64 passed (status=0) + CoW VFS rollback verified"
         );
 
-        // M6b: Execute a REAL full `std` Rust + musl libc ELF64 binary in Ring 3!
+        // M6b + M15a: Execute a REAL full `std` Rust + musl libc ELF64 binary in Ring 3,
+        // seeded with `/workspace/bin/child` so it can test live nested Ring 3 execve + wait4!
         static STD_ELF: &[u8] = include_bytes!("../../../target/usertest-std.elf");
         let std_loaded = elf::load_elf64(STD_ELF).expect("M6b: failed to load std ELF64");
-        let std_proc = linux_abi::ProcessContext::new(43, vfs::CowVfs::new(1024 * 1024));
+        let mut std_vfs = vfs::CowVfs::new(1024 * 1024);
+        std_vfs.mkdir("/workspace", "bin").expect("M15a: mkdir bin");
+        std_vfs
+            .write_file("/workspace/bin", "child", USERTEST_ELF)
+            .expect("M15a: seed /workspace/bin/child");
+        let std_proc = linux_abi::ProcessContext::new(43, std_vfs);
         linux_abi::set_current_process(std_proc);
         let std_status = hal::syscall::enter_user_mode(
             std_loaded.entry_rip,
