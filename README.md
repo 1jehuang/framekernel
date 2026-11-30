@@ -1,6 +1,6 @@
 # rust-kernel
 
-**A bare-metal, multi-tenant, snapshot-native, Linux-ABI cloud OS in Rust.**
+**A formally verified, full-Rust Linux-ABI framekernel for efficient multi-tenant bare-metal servers.**
 
 Built with a `#![forbid(unsafe_code)]` **framekernel** architecture, **formal verification** (Kani/Verus), and hardware side-channel mitigations, targeting **AWS bare-metal x86_64 hosts** (Nitro `.metal`: UEFI, ACPI/SMP, IOMMU, NVMe, AWS ENA) without nested microVMs.
 
