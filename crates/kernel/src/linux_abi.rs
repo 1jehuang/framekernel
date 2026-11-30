@@ -27,7 +27,11 @@ const SYS_BRK: u64 = 12;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_IOCTL: u64 = 16;
+const SYS_PREAD64: u64 = 17;
+const SYS_PWRITE64: u64 = 18;
 const SYS_WRITEV: u64 = 20;
+const SYS_DUP: u64 = 32;
+const SYS_DUP2: u64 = 33;
 const SYS_GETPID: u64 = 39;
 const SYS_CLONE: u64 = 56;
 const SYS_FORK: u64 = 57;
@@ -60,7 +64,9 @@ const SYS_UNLINKAT: u64 = 263;
 const SYS_UNSHARE: u64 = 272;
 const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_PIPE2: u64 = 293;
+const SYS_DUP3: u64 = 292;
 const SYS_PRLIMIT64: u64 = 302;
+const SYS_RENAMEAT2: u64 = 316;
 const SYS_GETRANDOM: u64 = 318;
 
 // Linux errno values
@@ -300,7 +306,7 @@ impl ProcessContext {
             SYS_FSTAT => self.sys_fstat(args.a1 as usize, args.a2),
             SYS_POLL => 1,
             SYS_LSEEK => self.sys_lseek(args.a1 as usize, args.a2 as i64, args.a3 as u32),
-            SYS_MMAP => self.sys_mmap(args.a1, args.a2, args.a3, args.a4),
+            SYS_MMAP => self.sys_mmap(args.a1, args.a2, args.a3, args.a4, args.a5 as i64, args.a6),
             SYS_MPROTECT => 0,
             SYS_MUNMAP => self.sys_munmap(args.a1, args.a2),
             SYS_BRK => self.sys_brk(args.a1),
@@ -308,7 +314,11 @@ impl ProcessContext {
                 0
             }
             SYS_IOCTL => -ENOTTY,
+            SYS_PREAD64 => self.sys_pread64(args.a1 as usize, args.a2, args.a3, args.a4),
+            SYS_PWRITE64 => self.sys_pwrite64(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_WRITEV => self.sys_writev(args.a1, args.a2, args.a3),
+            SYS_DUP => self.sys_dup(args.a1 as usize),
+            SYS_DUP2 | SYS_DUP3 => self.sys_dup2(args.a1 as usize, args.a2 as usize),
             SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => self.pid,
             SYS_CLONE | SYS_FORK => -ENOSYS,
             SYS_EXECVE => self.sys_execve(args.a1),
@@ -332,6 +342,7 @@ impl ProcessContext {
             SYS_UNLINKAT => self.sys_unlinkat(args.a1 as i64, args.a2),
             SYS_UNSHARE => self.sys_unshare(args.a1),
             SYS_PIPE2 => self.sys_pipe2(args.a1),
+            SYS_RENAMEAT2 => self.sys_renameat2(args.a1 as i64, args.a2, args.a3 as i64, args.a4),
             SYS_GETRANDOM => self.sys_getrandom(args.a1, args.a2),
             _ => -ENOSYS,
         };
@@ -537,10 +548,23 @@ impl ProcessContext {
         self.brk_cur as i64
     }
 
-    fn sys_mmap(&mut self, _addr: u64, len: u64, _prot: u64, flags: u64) -> i64 {
-        if len == 0 || (flags & MAP_ANONYMOUS) == 0 {
+    fn sys_mmap(&mut self, _addr: u64, len: u64, _prot: u64, flags: u64, fd: i64, off: u64) -> i64 {
+        if len == 0 {
             return -EINVAL;
         }
+        let is_anon = (flags & MAP_ANONYMOUS) != 0;
+        let file_data = if !is_anon {
+            let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd as usize) else {
+                return -EBADF;
+            };
+            match self.vfs.read_file("/", path) {
+                Ok(d) => Some(d),
+                Err(e) => return e.to_errno(),
+            }
+        } else {
+            None
+        };
+
         let pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
         let base = self.mmap_next;
         for i in 0..pages {
@@ -548,6 +572,13 @@ impl ProcessContext {
                 return -ENOMEM;
             };
             mm::zero_frame(frame);
+            if let Some(ref data) = file_data {
+                let start = (off + i * PAGE_SIZE) as usize;
+                if start < data.len() {
+                    let copy_len = (data.len() - start).min(PAGE_SIZE as usize);
+                    let _ = mm::write_frame(frame, 0, &data[start..start + copy_len]);
+                }
+            }
             if paging::map_4k(base + i * PAGE_SIZE, frame, PageFlags::USER_RW).is_err() {
                 mm::dealloc_frame(frame);
                 return -ENOMEM;
@@ -745,6 +776,99 @@ impl ProcessContext {
             Err(_) => return -8, // -ENOEXEC
         };
         crate::elf::unload_elf(loaded);
+        0
+    }
+
+    fn sys_pread64(&self, fd: usize, buf_ptr: u64, count: u64, offset: u64) -> i64 {
+        let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd) else {
+            return -EBADF;
+        };
+        let data = match self.vfs.read_file("/", path) {
+            Ok(d) => d,
+            Err(e) => return e.to_errno(),
+        };
+        let off = offset as usize;
+        if off >= data.len() {
+            return 0;
+        }
+        let n = (count as usize).min(data.len() - off);
+        uaccess::copy_to_user(buf_ptr, &data[off..off + n])
+            .map(|()| n as i64)
+            .unwrap_or_else(|e| e)
+    }
+
+    fn sys_pwrite64(&mut self, fd: usize, buf_ptr: u64, count: u64, offset: u64) -> i64 {
+        let Some(Some(FdEntry::File { path, writable, .. })) = self.fds.get(fd).cloned() else {
+            return -EBADF;
+        };
+        if !writable {
+            return -EBADF;
+        }
+        let len = (count as usize).min(64 * 1024);
+        let mut kbuf = alloc::vec![0u8; len];
+        if let Err(e) = uaccess::copy_from_user(buf_ptr, &mut kbuf) {
+            return e;
+        }
+        let mut content = self
+            .vfs
+            .read_file("/", &path)
+            .map(|b| b.to_vec())
+            .unwrap_or_default();
+        let off = offset as usize;
+        if off + len > content.len() {
+            content.resize(off + len, 0);
+        }
+        content[off..off + len].copy_from_slice(&kbuf);
+        match self.vfs.write_file("/", &path, &content) {
+            Ok(()) => len as i64,
+            Err(e) => e.to_errno(),
+        }
+    }
+
+    fn sys_dup(&mut self, oldfd: usize) -> i64 {
+        let Some(Some(entry)) = self.fds.get(oldfd).cloned() else {
+            return -EBADF;
+        };
+        match self.alloc_fd(entry) {
+            Ok(fd) => fd as i64,
+            Err(e) => e,
+        }
+    }
+
+    fn sys_dup2(&mut self, oldfd: usize, newfd: usize) -> i64 {
+        if newfd >= MAX_FDS {
+            return -EBADF;
+        }
+        let Some(Some(entry)) = self.fds.get(oldfd).cloned() else {
+            return -EBADF;
+        };
+        if oldfd == newfd {
+            return newfd as i64;
+        }
+        self.fds[newfd] = Some(entry);
+        newfd as i64
+    }
+
+    fn sys_renameat2(&mut self, olddirfd: i64, old_ptr: u64, newdirfd: i64, new_ptr: u64) -> i64 {
+        if olddirfd != AT_FDCWD || newdirfd != AT_FDCWD {
+            return -EINVAL;
+        }
+        let old_path = match Self::read_user_cstr(old_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let new_path = match Self::read_user_cstr(new_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let data = match self.vfs.read_file(&self.cwd, &old_path) {
+            Ok(d) => d,
+            Err(e) => return e.to_errno(),
+        };
+        if let Err(e) = self.vfs.write_file(&self.cwd, &new_path, &data) {
+            return e.to_errno();
+        }
+        let _ = self.vfs.unlink(&self.cwd, &old_path);
         0
     }
 }
