@@ -175,9 +175,42 @@ fn parse_madt(madt_addr: u64) -> Option<CpuTopology> {
                 // SAFETY: Entry length >= 12 guarantees 64-bit address is in bounds.
                 topo.lapic_addr = unsafe { core::ptr::read_unaligned((ptr + 4) as *const u64) };
             }
+            // Type 9: Processor Local x2APIC (used on modern AWS Nitro c7i/c8i/c8a)
+            9 if entry_len >= 16 => {
+                // SAFETY: Entry length >= 16 guarantees x2apic_id (offset 4) and flags (offset 8) are in bounds.
+                let x2apic_id = unsafe { core::ptr::read_unaligned((ptr + 4) as *const u32) };
+                let flags = unsafe { core::ptr::read_unaligned((ptr + 8) as *const u32) };
+                if (flags & 0x3) != 0 && topo.cpu_count < MAX_CPUS {
+                    topo.apic_ids[topo.cpu_count] = x2apic_id as u8;
+                    topo.cpu_count += 1;
+                }
+            }
             _ => {}
         }
         offset += entry_len;
+    }
+
+    if topo.cpu_count == 0 {
+        crate::kprintln!(
+            "[rust-kernel] ACPI MADT warn: 0 CPUs parsed (total_len={total_len}, hdr_size={hdr_size}); dumping first entries:"
+        );
+        let mut off = hdr_size + 8;
+        let mut shown = 0usize;
+        while off + 2 <= total_len && shown < 8 {
+            let ptr = (madt_addr as usize) + off;
+            // SAFETY: `off + 2 <= total_len` bounds-checks the entry header.
+            let et = unsafe { *(ptr as *const u8) };
+            let el = unsafe { *((ptr + 1) as *const u8) } as usize;
+            crate::kprintln!("[rust-kernel]   madt[{shown}] type={et} len={el}");
+            if el < 2 || off + el > total_len {
+                break;
+            }
+            off += el;
+            shown += 1;
+        }
+        // Safe BSP fallback so single-CPU boot continues even on non-standard firmware MADT.
+        topo.apic_ids[0] = 0;
+        topo.cpu_count = 1;
     }
 
     Some(topo)
