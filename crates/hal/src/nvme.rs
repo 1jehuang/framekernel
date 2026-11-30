@@ -333,6 +333,9 @@ mod driver {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub use driver::NvmeController;
+
 /// Run a live NVMe Identify + Write + Read roundtrip self-test on `dev`.
 /// Returns the 20-byte ASCII serial number on success.
 pub fn selftest(dev: &PciDevice) -> Result<[u8; 20], &'static str> {

@@ -134,6 +134,39 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             let serial = hal::nvme::selftest(dev).expect("NVMe Identify/R/W selftest failed");
             let serial_str = core::str::from_utf8(&serial).unwrap_or("?").trim();
             kprintln!("[rust-kernel] NVMe DMA R/W ok: serial=\"{serial_str}\"");
+
+            // M6e: NVMe-backed CAS block store persistence roundtrip (LBA 1)
+            #[cfg(target_os = "uefi")]
+            {
+                let mut ctrl = hal::nvme::NvmeController::init(dev).expect("M6e: nvme init");
+                let mut cas = cas::SharedCasCache::new(64 * 1024);
+                let payload = b"justrust-cas-rlib-block-v1";
+                let (digest, blob) = cas.intern(payload).expect("M6e: cas intern");
+                let mut sector = [0u8; 512];
+                sector[..4].copy_from_slice(&(blob.len() as u32).to_le_bytes());
+                sector[4..4 + blob.len()].copy_from_slice(&blob);
+                ctrl.write_sector(1, &sector)
+                    .expect("M6e: nvme write LBA 1");
+                let mut read_sec = [0u8; 512];
+                ctrl.read_sector(1, &mut read_sec)
+                    .expect("M6e: nvme read LBA 1");
+                let rlen = u32::from_le_bytes(read_sec[..4].try_into().unwrap()) as usize;
+                let mut cas2 = cas::SharedCasCache::new(64 * 1024);
+                let (digest2, blob2) = cas2
+                    .intern(&read_sec[4..4 + rlen])
+                    .expect("M6e: cas2 intern");
+                assert_eq!(
+                    digest, digest2,
+                    "M6e: CAS digest mismatch after NVMe roundtrip"
+                );
+                assert_eq!(
+                    &*blob2, payload,
+                    "M6e: CAS payload mismatch after NVMe roundtrip"
+                );
+                kprintln!(
+                    "[rust-kernel] M6e ok: NVMe-backed CAS block store roundtrip verified (LBA 1)"
+                );
+            }
             assert_eq!(serial_str, "rustkernel", "unexpected NVMe serial");
         }
     }
