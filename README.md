@@ -17,6 +17,12 @@ Running untrusted, bursty cloud workloads on Linux + microVMs forces expensive t
 | **MicroVMs + Linux** | Fast (KVM/EPT tax) | ~150-300 MB | Slow (`virtio-balloon` / vCPU hotplug) | Strongest (KVM hardware boundary) |
 | **`rust-kernel`** | **Native (no KVM/EPT)** | **~0-5 MB + 1 shared CAS page cache** | **Instant (microsecond unified allocator & scheduler)** | **Framekernel + Formal Verification + Core Scheduling / KPTI / IOMMU** |
 
+### Estimated Efficiency Gains (Target)
+
+- **vs. MicroVMs + Linux (Firecracker / Cloud Hypervisor)**: **2x-4x higher tenant density / lower fleet cost** (~0-5 MB idle RAM vs. ~150-300 MB + 1 shared CAS page cache), **10x-100x faster start & burst latency** (sub-ms start and microsecond 96-core bursting vs. ~100-200 ms VM boot and `virtio-balloon` shrink-before-grow), **~2%-8% faster raw compile/I/O throughput** (no KVM/EPT or VirtIO tax), and **O(1) (<1 ms)** native CoW snapshots.
+- **vs. gVisor**: **2x-5x faster** on syscall- and filesystem-heavy workloads (`rustc`, `cargo`, linkers) with native Ring 0 syscalls, direct page cache, and no Go GC pauses.
+- **vs. Raw Linux Containers**: **Container-level (~1x) speed and density** (side-channel mitigations cost ~0-1% on modern AWS `c8a.metal` silicon), while eliminating C kernel-escape CVEs via `#![forbid(unsafe_code)]` + formal verification.
+
 `rust-kernel` is built for general-purpose multi-tenant cloud sandboxing, driven by two first-class workloads:
 
 1. **Jcode Serverless Execution Environments**: Ephemeral coding-agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, stdio MCPs, shell hooks) with continuous active-CPU accounting, ~0 idle RAM footprint, O(1) CoW workspace branching/rollback, and millisecond freeze/thaw (with mandatory CSPRNG re-seeding on fork).
