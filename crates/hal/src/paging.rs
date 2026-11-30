@@ -304,6 +304,61 @@ mod x86_64 {
             write_cr3(pml4_phys & ADDR_MASK);
         }
     }
+
+    /// Deep-clone all present 4 KiB Ring 3 pages in PML4 slot 1 (`0x80_0000_0000..`)
+    /// from `src_pml4` into a fresh isolated child PML4 for `fork()`.
+    pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
+        let dst_pml4 = create_user_pml4()?;
+        let saved_cr3 = read_cr3() & ADDR_MASK;
+        // SAFETY: `src_pml4` is a valid identity-mapped PML4 frame.
+        let pml4_e1 = unsafe { *((src_pml4 & ADDR_MASK) as *const u64).add(1) };
+        if (pml4_e1 & FLAG_PRESENT) == 0 {
+            return Some(dst_pml4);
+        }
+        let pdpt = (pml4_e1 & ADDR_MASK) as *const u64;
+        for i3 in 0..512usize {
+            // SAFETY: `pdpt` is a valid identity-mapped page table.
+            let e3 = unsafe { *pdpt.add(i3) };
+            if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE) != 0 {
+                continue;
+            }
+            let pd = (e3 & ADDR_MASK) as *const u64;
+            for i2 in 0..512usize {
+                // SAFETY: `pd` is a valid identity-mapped page table.
+                let e2 = unsafe { *pd.add(i2) };
+                if (e2 & FLAG_PRESENT) == 0 || (e2 & FLAG_HUGE) != 0 {
+                    continue;
+                }
+                let pt = (e2 & ADDR_MASK) as *const u64;
+                for i1 in 0..512usize {
+                    // SAFETY: `pt` is a valid identity-mapped page table.
+                    let e1 = unsafe { *pt.add(i1) };
+                    if (e1 & FLAG_PRESENT) == 0 {
+                        continue;
+                    }
+                    let src_frame = e1 & ADDR_MASK;
+                    let flags = PageFlags(e1 & !ADDR_MASK);
+                    let vaddr = (1u64 << 39)
+                        | ((i3 as u64) << 30)
+                        | ((i2 as u64) << 21)
+                        | ((i1 as u64) << 12);
+                    let new_frame = mm::alloc_frame()?;
+                    // SAFETY: Both `src_frame` and `new_frame.addr` are valid 4 KiB frames.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            src_frame as *const u8,
+                            new_frame.addr as *mut u8,
+                            4096,
+                        );
+                    }
+                    switch_pml4(dst_pml4);
+                    let _ = map_4k(vaddr, new_frame, flags);
+                    switch_pml4(saved_cr3);
+                }
+            }
+        }
+        Some(dst_pml4)
+    }
 }
 
 /// Enable NXE and switch to a kernel-owned writable PML4. Returns the PML4 physical address.
@@ -378,6 +433,19 @@ pub fn switch_pml4(pml4_phys: u64) {
     #[cfg(not(all(target_arch = "x86_64", not(test))))]
     {
         let _ = pml4_phys;
+    }
+}
+
+/// Deep-clone all present Ring 3 pages in `src_pml4` into a fresh isolated child PML4.
+pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    {
+        x86_64::clone_user_pml4(src_pml4)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    {
+        let _ = src_pml4;
+        None
     }
 }
 

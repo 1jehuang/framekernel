@@ -8,6 +8,7 @@ mod elf;
 mod linux_abi;
 pub mod net;
 pub mod proc;
+pub mod proofs;
 pub mod rng;
 pub mod sched;
 pub mod snapshot;
@@ -296,6 +297,32 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             "[rust-kernel] M6c ok: per-process isolated PML4 verified ({:#x} vs {:#x})",
             pml4_a,
             pml4_b
+        );
+
+        // M9a: Verify clone_user_pml4 isolates parent and child memory for fork()
+        hal::paging::switch_pml4(pml4_a);
+        hal::uaccess::copy_to_user(test_va, &0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes())
+            .expect("M9a: write parent page");
+        let pml4_child = hal::paging::clone_user_pml4(pml4_a).expect("M9a: clone_user_pml4");
+        hal::paging::switch_pml4(pml4_child);
+        let mut child_buf = [0u8; 8];
+        hal::uaccess::copy_from_user(test_va, &mut child_buf).expect("M9a: read cloned page");
+        assert_eq!(u64::from_le_bytes(child_buf), 0xDEAD_BEEF_CAFE_BABE);
+        hal::uaccess::copy_to_user(test_va, &0x1111_2222_3333_4444u64.to_le_bytes())
+            .expect("M9a: mutate child page");
+        hal::paging::switch_pml4(pml4_a);
+        let mut parent_buf = [0u8; 8];
+        hal::uaccess::copy_from_user(test_va, &mut parent_buf).expect("M9a: re-read parent page");
+        assert_eq!(
+            u64::from_le_bytes(parent_buf),
+            0xDEAD_BEEF_CAFE_BABE,
+            "M9a: child write leaked into parent PML4!"
+        );
+        hal::paging::switch_pml4(kernel_pml4);
+        kprintln!(
+            "[rust-kernel] M9a ok: fork clone_user_pml4 isolation verified ({:#x} -> {:#x})",
+            pml4_a,
+            pml4_child
         );
 
         // M8b: Load & execute an ELF64 directly from CoW VFS inside a dedicated isolated PML4

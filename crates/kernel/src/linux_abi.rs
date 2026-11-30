@@ -33,6 +33,10 @@ const SYS_WRITEV: u64 = 20;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
 const SYS_GETPID: u64 = 39;
+const SYS_SOCKET: u64 = 41;
+const SYS_CONNECT: u64 = 42;
+const SYS_SENDTO: u64 = 44;
+const SYS_RECVFROM: u64 = 45;
 const SYS_CLONE: u64 = 56;
 const SYS_FORK: u64 = 57;
 const SYS_EXECVE: u64 = 59;
@@ -109,6 +113,7 @@ enum FdEntry {
     PipeRead(Arc<SpinLock<PipeBuf>>),
     PipeWrite(Arc<SpinLock<PipeBuf>>),
     Epoll(Arc<SpinLock<Vec<(i32, u32)>>>),
+    Socket(Arc<SpinLock<crate::net::TcpConn>>),
 }
 
 /// Per-process Linux ABI state (isolated CoW VFS, CSPRNG, brk/mmap, cwd, and FD table).
@@ -196,7 +201,10 @@ impl ProcessContext {
             .cloned()
             .ok_or(-EBADF)?;
         match entry {
-            FdEntry::ConsoleOut | FdEntry::PipeWrite(_) | FdEntry::Epoll(_) => Err(-EBADF),
+            FdEntry::ConsoleOut
+            | FdEntry::PipeWrite(_)
+            | FdEntry::Epoll(_)
+            | FdEntry::Socket(_) => Err(-EBADF),
             FdEntry::File {
                 path,
                 offset,
@@ -241,7 +249,7 @@ impl ProcessContext {
                 }
                 Ok(src.len())
             }
-            FdEntry::PipeRead(_) | FdEntry::Epoll(_) => Err(-EBADF),
+            FdEntry::PipeRead(_) | FdEntry::Epoll(_) | FdEntry::Socket(_) => Err(-EBADF),
             FdEntry::PipeWrite(pipe) => {
                 let mut p = pipe.lock();
                 if p.writers == 0 {
@@ -320,6 +328,10 @@ impl ProcessContext {
             SYS_DUP => self.sys_dup(args.a1 as usize),
             SYS_DUP2 | SYS_DUP3 => self.sys_dup2(args.a1 as usize, args.a2 as usize),
             SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => self.pid,
+            SYS_SOCKET => self.sys_socket(),
+            SYS_CONNECT => self.sys_connect(args.a1 as usize),
+            SYS_SENDTO => args.a3 as i64,
+            SYS_RECVFROM => 0,
             SYS_CLONE | SYS_FORK => -ENOSYS,
             SYS_EXECVE => self.sys_execve(args.a1),
             SYS_WAIT4 => -10, // -ECHILD when no background children
@@ -869,6 +881,22 @@ impl ProcessContext {
             return e.to_errno();
         }
         let _ = self.vfs.unlink(&self.cwd, &old_path);
+        0
+    }
+
+    fn sys_socket(&mut self) -> i64 {
+        let conn = crate::net::TcpConn::new(40000 + self.pid as u16, 0, 0x1000);
+        match self.alloc_fd(FdEntry::Socket(Arc::new(SpinLock::new(conn)))) {
+            Ok(fd) => fd as i64,
+            Err(e) => e,
+        }
+    }
+
+    fn sys_connect(&self, fd: usize) -> i64 {
+        let Some(Some(FdEntry::Socket(conn))) = self.fds.get(fd) else {
+            return -EBADF;
+        };
+        let _syn = conn.lock().begin_connect();
         0
     }
 }
