@@ -16,6 +16,9 @@ pub mod snapshot;
 pub mod syscall_policy;
 pub mod vfs;
 
+#[cfg(test)]
+mod fuzz_tests;
+
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
