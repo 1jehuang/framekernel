@@ -248,8 +248,18 @@ mod x86_64 {
     pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -> i32 {
         init();
         HANDLER_FN.store(handler as usize, Ordering::Release);
-        // SAFETY: `entry_rip` and `user_rsp` are mapped with USER permissions in the active page table.
-        unsafe { enter_user_trampoline(entry_rip, user_rsp) }
+        // SAFETY: Save/restore per-invocation syscall/exit RSPs so Ring 3 entry is re-entrant
+        // (enabling a Ring 3 parent to synchronously execve a child in an isolated PML4).
+        unsafe {
+            let saved_exit_rsp = KERNEL_RETURN_RSP;
+            let saved_user_rsp = SYSCALL_USER_RSP;
+            let saved_exit_code = USER_EXIT_CODE;
+            let status = enter_user_trampoline(entry_rip, user_rsp);
+            KERNEL_RETURN_RSP = saved_exit_rsp;
+            SYSCALL_USER_RSP = saved_user_rsp;
+            USER_EXIT_CODE = saved_exit_code;
+            status
+        }
     }
 }
 
