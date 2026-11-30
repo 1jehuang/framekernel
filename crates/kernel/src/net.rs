@@ -112,4 +112,70 @@ mod tests {
         assert_eq!(dport, 8080);
         assert_eq!(payload, b"rust-kernel-ena");
     }
+
+    #[test]
+    fn tcp_syn_handshake_state_machine() {
+        let mut conn = TcpConn::new(50000, 443, 0x1000);
+        assert_eq!(conn.state, TcpState::Closed);
+        let syn = conn.begin_connect();
+        assert_eq!(conn.state, TcpState::SynSent);
+        assert_eq!(syn[13], TCP_FLAG_SYN);
+        conn.on_syn_ack(0x2000);
+        assert_eq!(conn.state, TcpState::Established);
+        assert_eq!(conn.ack, 0x2001);
+    }
+}
+
+pub const TCP_FLAG_SYN: u8 = 0x02;
+pub const TCP_FLAG_ACK: u8 = 0x10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpState {
+    Closed,
+    SynSent,
+    Established,
+}
+
+/// Minimal safe RFC 793 TCP connection state machine (`#![forbid(unsafe_code)]`).
+#[derive(Clone, Debug)]
+pub struct TcpConn {
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub state: TcpState,
+}
+
+impl TcpConn {
+    pub fn new(local_port: u16, remote_port: u16, isn: u32) -> Self {
+        Self {
+            local_port,
+            remote_port,
+            seq: isn,
+            ack: 0,
+            state: TcpState::Closed,
+        }
+    }
+
+    /// Transition `Closed -> SynSent` and build a 20-byte TCP SYN header.
+    pub fn begin_connect(&mut self) -> [u8; 20] {
+        self.state = TcpState::SynSent;
+        let mut hdr = [0u8; 20];
+        hdr[0..2].copy_from_slice(&self.local_port.to_be_bytes());
+        hdr[2..4].copy_from_slice(&self.remote_port.to_be_bytes());
+        hdr[4..8].copy_from_slice(&self.seq.to_be_bytes());
+        hdr[12] = 5 << 4; // data offset = 20 bytes
+        hdr[13] = TCP_FLAG_SYN;
+        hdr[14..16].copy_from_slice(&65535u16.to_be_bytes());
+        self.seq = self.seq.wrapping_add(1);
+        hdr
+    }
+
+    /// Complete 3-way handshake upon receiving SYN-ACK with peer `peer_isn`.
+    pub fn on_syn_ack(&mut self, peer_isn: u32) {
+        if self.state == TcpState::SynSent {
+            self.ack = peer_isn.wrapping_add(1);
+            self.state = TcpState::Established;
+        }
+    }
 }
