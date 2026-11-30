@@ -2,23 +2,19 @@
 
 ## 1. Purpose and Scope
 
-`rust-kernel` is a **snapshot-native, Linux-ABI sandbox OS** written in Rust using a **framekernel** architecture, targeting two concrete cloud compute workloads:
+`rust-kernel` is a **bare-metal, multi-tenant, snapshot-native, Linux-ABI cloud OS** written in Rust using a **framekernel** architecture backed by **formal verification**.
 
-1. **Jcode Serverless Execution Environments**: Thousands of mostly-idle coding agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, shell hooks, stdio MCP servers). AI agents spend most of their lifetime blocked waiting on LLM streams, so the central economic tension is **continuous active-CPU accounting** vs. **binary wall-clock RAM**. `rust-kernel` solves this with aggressive idle page reclamation, O(1) Copy-on-Write workspace branching/rollback (Morph-style parallel agent trajectories), and millisecond pause/resume snapshots.
-2. **`justrust-cloud` Multi-Tenant Build Hosts**: Bursty, syscall- and I/O-heavy Rust compilations (`jr-rustc`, LLVM/Cranelift, `wild`/`mold`, `cargo test`) running today on **Cloud Hypervisor v54.1 (KVM)** with 96-vCPU slots, `virtio-balloon` + free page reporting, and `virtio-pmem` / DAX shared read-only toolchains.
+Instead of nesting microVMs (Firecracker / Cloud Hypervisor + `virtio-balloon` + `virtio-pmem`) on top of a host Linux kernel, a single `rust-kernel` instance runs directly on bare-metal cloud hosts (e.g. AWS `c8a.metal`, with QEMU/KVM used for fast local development and CI) and hosts isolated untrusted tenants natively.
 
-### Dual Deployment Modes (Same Core Kernel)
+It is designed for general-purpose multi-tenant cloud sandboxing, starting with two concrete workloads:
 
-1. **Mode A: Cloud Hypervisor KVM Guest Kernel (Primary Production Path)**
-   - Boots directly inside **Cloud Hypervisor (KVM)** (PVH / UEFI) with Firecracker-class boot latency (~100 ms) and tiny resident kernel footprint.
-   - Preserves hardware KVM isolation (eliminating cross-tenant CPU side-channels) while matching gVisor's elastic RAM oversubscription via first-class **`virtio-balloon` + free page reporting** and zero-copy shared toolchains via **`virtio-pmem` / DAX**.
-   - Avoids gVisor's syscall and I/O bottleneck for `rustc`/`cargo`/linker workloads.
-2. **Mode B: Direct Bare-Metal Multi-Tenant Host Kernel (Long-Term Density Path)**
-   - Runs the same framekernel directly on bare-metal cloud hosts (`c8a.metal`, NVMe + ENA) with unified physical memory allocation, core scheduling (no cross-tenant SMT), and native CAS/CoW VFS across tenants without nested VM overhead.
+1. **Jcode Serverless Execution Environments**: Thousands of mostly-idle coding agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, shell hooks, stdio MCP servers). AI agents spend most of their lifetime blocked waiting on LLM streams, so `rust-kernel` provides **continuous active-CPU accounting**, near-zero idle RAM footprint via a unified physical allocator, O(1) Copy-on-Write workspace branching/rollback (Morph-style parallel agent trajectories), and millisecond freeze/thaw to object storage.
+2. **`justrust-cloud` Multi-Tenant Build Hosts**: Bursty, syscall- and I/O-heavy Rust compilations (`jr-rustc`, LLVM/Cranelift, `wild`/`mold`, `cargo test`) requiring instant microsecond bursting across all host cores and RAM (zero VM ballooning or vCPU hotplug), a single shared read-only CAS page cache for toolchains and prebuilt `rlib`s, `bwrap`-compatible mount/user namespaces, and `cgroup v2` (`cpu.stat`) telemetry.
 
 ### Explicit Non-Goals
 
-- **Not a desktop OS**: No consumer desktop GPUs, display servers, audio, Bluetooth, Wi-Fi, USB HID, or legacy PC drivers (a clean PCIe path is still maintained so Cloud Hypervisor VFIO GPU passthrough remains viable for compute workloads).
+- **Not a nested microVM guest**: We do not target Cloud Hypervisor / Firecracker guest mode (`virtio-balloon`, `virtio-pmem`). QEMU/KVM is used strictly as a local development and automated test harness.
+- **Not a desktop OS**: No consumer desktop GPUs, display servers, audio, Bluetooth, Wi-Fi, USB HID, or legacy PC drivers (a clean PCIe/IOMMU path is maintained for bare-metal NVMe, NICs, and optional compute accelerators).
 - **Not the Jcode Agent Runtime**: The trusted control plane holding LLM credentials and conversation state stays separate (e.g. Cloudflare Workers / Durable Objects or a dedicated multi-tenant service). `rust-kernel` runs only the untrusted execution and build tier, never model credentials.
 
 ---
@@ -62,11 +58,15 @@ graph TD
 
 ---
 
-## 3. Framekernel Safety and Zero-Cost HAL Principles
+## 3. Framekernel Safety, Formal Verification, and Zero-Cost HAL Principles
 
-### Safety Boundary
-- **`crates/hal`** and **`crates/boot-uefi`** contain the entire trusted computing base (TCB) of `unsafe` code: inline assembly, port I/O, MMIO, DMA rings, page table mutations, trap entry/exit, context switching, and exception-table user memory copies.
-- **`crates/kernel`** and all higher subsystem crates enforce `#![forbid(unsafe_code)]`. All memory safety, concurrency, VFS, scheduler, snapshot, and Linux ABI logic is written in 100% safe Rust.
+### Defense-in-Depth Security Model
+Because `rust-kernel` hosts untrusted tenants directly on bare metal without nested VMs, security rests on three layers:
+1. **Framekernel Safety Boundary (by construction)**: `crates/hal` and `crates/boot-uefi` contain the entire `unsafe` trusted computing base (TCB). `crates/kernel` and all higher OS crates enforce `#![forbid(unsafe_code)]`, ruling out spatial/temporal memory corruption and data races across 95%+ of the OS.
+2. **Formal Verification (Verus / Kani)**:
+   - **HAL / MMU soundness**: Prove page tables never map kernel frames writable into Ring 3, enforce W^X, never alias physical frames across tenants (except read-only CAS/CoW frames), never double-allocate frames, and always enforce canonical user bounds + `#PF` recovery in `uaccess`.
+   - **Multi-tenant logic invariants**: Prove VFS path resolution cannot escape a tenant root, syscalls cannot access another tenant's PIDs/FDs/IPC, quotas cannot be bypassed, core scheduling never co-schedules different `TenantId`s on SMT siblings, and every snapshot fork re-seeds the CSPRNG before returning to userspace.
+3. **Hardware Side-Channel & DMA Mitigations**: Core scheduling (no cross-tenant SMT), KPTI/PCID address-space isolation, `IBPB`/`VERW` barriers on cross-tenant switches, and strict IOMMU isolation for PCIe/NVMe/NIC devices.
 
 ### Zero-Cost Abstraction Rules for `crates/hal`
 1. **Static dispatch on hot paths**: Architecture operations (`map_page`, `flush_tlb`, `switch_context`, `copy_from_user`) use compile-time `#[cfg(target_arch = ...)]` modules and generics so LLVM inlines them directly into the caller with zero runtime vtable cost.
@@ -125,19 +125,19 @@ Dependency direction is strictly acyclic:
 - **Safe User Memory Access**:
   - `hal::uaccess::copy_from_user` / `copy_to_user` validate canonical user-half bounds (`addr < USER_MAX`) and register recovery entries in an exception table (`.ex_table`). A `#PF` on an unmapped user pointer jumps to the fixup label and returns `Err(EFAULT)` cleanly without panicking the kernel.
 - **Drivers**:
-  - Phase 1 (Cloud Hypervisor / QEMU KVM, primary contract): COM1 serial UART, PCIe ECAM enumeration (keeping future VFIO GPU passthrough viable), VirtIO modern (`virtio-balloon` with **free page reporting** + aggressive idle reclamation, `virtio-pmem` / **DAX** zero-copy shared read-only root/toolchains, `virtio-blk`, `virtio-net`, `virtio-vsock`, `virtio-console`, `virtio-rng`).
-  - Phase 2 (Bare-Metal AWS `c8a.metal`): NVMe block driver, AWS ENA NIC driver.
+  - Dev/CI (QEMU): COM1 serial UART, PCIe ECAM enumeration, VirtIO modern (`virtio-blk`, `virtio-net`, `virtio-console`, `virtio-rng`) for fast local testing.
+  - Production (Bare-Metal Cloud, e.g. AWS `c8a.metal`): NVMe block driver, AWS ENA NIC driver, ACPI/SMP bring-up, and IOMMU DMA isolation.
 
-### 5.2 Unified Memory Manager, Elastic Reclamation, and Shared Page Cache (`mm`)
+### 5.2 Unified Memory Manager and Shared CAS Page Cache (`mm`)
 - **Physical Frame Allocator**:
   - Buddy allocator managing all usable physical 4 KiB frames (supporting 2 MiB huge-page allocations natively) + slab allocator (`linked_list_allocator` / `talc` initially, migrating to per-CPU slab caches) for kernel `alloc` heap.
   - Every allocated frame carries a reference count (`AtomicU32`) and optional owner `TenantId` for instant accounting and Copy-on-Write sharing.
-- **Elastic RAM Reclamation (Mode A `virtio-balloon` + Mode B Unified Allocator)**:
-  - In **Mode A (Cloud Hypervisor KVM)**: Free frames are actively reported back to the host via **`virtio-balloon` free page reporting** and aggressive idle page reclamation so awake-but-idle AI agent sandboxes do not pin host RAM. Supports Cloud Hypervisor memory hotplug/resize cleanly.
-  - In **Mode B (Bare-Metal Multi-Tenant)**: All tenants share one physical allocator, idle tenants hold 0 active execution RAM, and active builds burst instantaneously up to host watermarks.
-- **Shared Read-Only Page Cache & `virtio-pmem` / DAX**:
-  - Supports zero-copy **`virtio-pmem` / DAX** mappings for read-only shared compiler toolchains (`jr-rustc`, LLVM, `mold`/`wild`, base rootfs) provided by the Cloud Hypervisor host without copying pages into guest RAM.
-  - For CAS-backed files, read-only frames are indexed by cryptographic content hash (`[u8; 32]`, BLAKE3/SHA-256) so multiple processes/tenants share physical frames in RAM and L3 cache.
+- **Zero-Ballooning Elastic RAM**:
+  - All tenants share one unified physical allocator. Idle tenants hold ~0 active execution RAM, and active builds (`rustc`, `mold`) burst instantaneously up to their hard quota / host watermark with microsecond latency.
+  - On process exit, every frame returns to the global free pool immediately.
+- **Shared Read-Only CAS Page Cache**:
+  - Content-addressed read-only files (base Linux rootfs, `jr-rustc`, LLVM libraries, `mold`/`wild`, prebuilt `rlib` crates) are indexed by cryptographic content hash (`[u8; 32]`, BLAKE3/SHA-256).
+  - Multiple tenants `mmap`-ing or reading the same binary/library share the exact same physical read-only frames in RAM and L3 cache with zero duplication.
   - Writes to a CoW mapping trigger a `#PF` that allocates a private tenant-charged frame and copies the 4 KiB page.
 - **Per-Process Virtual Address Space**:
   - VMA tree (`BTreeMap<VAddr, VmArea>`) tracking anonymous mappings, file/CAS-backed mappings, stack growth, `brk` heap, and permissions (`R`/`W`/`X`, `MAP_SHARED` vs `MAP_PRIVATE`).
@@ -204,6 +204,6 @@ Every milestone has a concrete, automated acceptance gate run via QEMU (and host
 | **M1: Memory & Traps** | UEFI memory map + `ExitBootServices`, GDT/TSS/IDT, HHDM paging, buddy frame allocator, kernel heap, LAPIC timer | QEMU test allocates/frees frames & heap `Vec`/`Box`, catches controlled `#PF`, receives timer ticks, exits 0 |
 | **M2: First Linux Userspace** | Ring 3 `iretq`/`sysret`, `syscall` entry, `copy_from_user`/`copy_to_user`, ELF64 loader, Tier 1 syscalls | Unmodified static Linux x86_64 C/Rust "Hello World" binary runs in Ring 3, prints via `write(1, ...)`, and exits 0 |
 | **M3: Interactive Shell & CoW VFS** | Preemptive scheduler, `clone`/`execve`/`wait4`, pipes, signals, CAS/CoW VFS + `/dev` + `/proc` | Static BusyBox runs `sh -c 'ls | grep ...'`, CoW fork/rollback test passes in QEMU |
-| **M4: Real Linux Tooling** | Dynamic ELF (`ld-musl`/`ld-linux`), `mmap` CoW, `futex`, `epoll`, mount/user namespaces (`bwrap`), `cgroup2` (`cpu.stat`), VirtIO-blk/net/vsock/rng, `smoltcp` | Unmodified `git`, `rg`, `python3`, `jcode server exec-worker`, and targeted LTP syscall suites pass |
-| **M5: Cloud Hypervisor Elastic & Snapshots** | Cloud Hypervisor direct boot (~100 ms), `virtio-balloon` free page reporting, `virtio-pmem`/DAX shared root/toolchain, quiesce/freeze/thaw with RNG re-seed on fork, continuous active-CPU accounting | Boots in Cloud Hypervisor, reports idle pages via balloon, mounts DAX shared root, forks snapshot with unique RNG & clean clocks |
-| **M6: `justrust` Production & Bare-Metal** | Run `jr-rustc` + `jr-cargo` + `mold` workloads in Cloud Hypervisor; Mode B bare-metal core scheduling (no cross-tenant SMT) + NVMe/ENA drivers for AWS `c8a.metal` | Real Rust crate compiles and passes `cargo test` inside isolated sandbox with elastic CPU/RAM sharing and `justrust` `bwrap`/`cgroup2` telemetry |
+| **M4: Real Linux Tooling** | Dynamic ELF (`ld-musl`/`ld-linux`), `mmap` CoW, `futex`, `epoll`, mount/user namespaces (`bwrap`), `cgroup2` (`cpu.stat`), VirtIO-blk/net/rng (QEMU), `smoltcp` | Unmodified `git`, `rg`, `python3`, `jcode server exec-worker`, and targeted LTP syscall suites pass |
+| **M5: Multi-Tenant, Verification & Freeze/Thaw** | Multi-tenant quotas, core scheduling (no cross-tenant SMT), KPTI + `IBPB`/`VERW`, shared CAS page cache, freeze/thaw with RNG re-seed on fork, Kani/Verus proofs for HAL & isolation invariants | Cross-tenant isolation & formal proof suite pass, 2+ tenants share read-only toolchain frames with zero duplication, freeze/thaw resumes live shell with unique RNG & clean clocks |
+| **M6: Bare-Metal Production & `justrust`** | Run `jr-rustc` + `jr-cargo` + `mold` workloads; NVMe + AWS ENA + IOMMU drivers for bare-metal `c8a.metal` | Real Rust crate compiles and passes `cargo test` on bare metal inside isolated tenant sandbox with instant 96-core bursting and `cgroup2` telemetry |

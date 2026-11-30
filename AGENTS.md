@@ -2,9 +2,9 @@
 
 ## Mission
 
-`rust-kernel` is a **multi-tenant, snapshot-native, Linux-ABI sandbox OS** written in Rust using a **framekernel** architecture.
+`rust-kernel` is a **bare-metal, multi-tenant, snapshot-native, Linux-ABI cloud OS** written in Rust using a **framekernel** architecture backed by **formal verification**. It runs directly on bare-metal cloud hosts (no nested microVMs, no `virtio-balloon`, no `virtio-pmem`; QEMU/KVM is used only for local dev/CI).
 
-Its target workloads are:
+Its first two target workloads are:
 1. **Jcode Serverless execution environments** (ephemeral agent workspaces, `jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, stdio MCPs, shell hooks) requiring O(1) CoW workspace snapshots and millisecond freeze/thaw.
 2. **`justrust-cloud` multi-tenant build hosts** (`jr-rustc`, `jr-cargo`, `wild`/`mold`, `cargo test`) requiring instant elastic CPU/RAM bursting without VM ballooning and a single shared read-only CAS page cache across tenants.
 
@@ -28,21 +28,22 @@ Read `docs/ARCHITECTURE.md` before designing or modifying any subsystem.
    - Match Linux x86_64 syscall numbers, struct layouts, and `errno` values exactly. Do not invent custom non-Linux syscall semantics for POSIX/Linux operations.
    - Prioritize fast syscalls and VFS/page-cache hot paths (`rustc`/`cargo`/linkers are extremely syscall- and metadata-heavy; avoid gVisor-style syscall overhead).
    - Support the concrete Linux interfaces required by `justrust` and Jcode: mount + user namespaces (`bwrap`-style canonical workspace mounting), `procfs`, and `cgroup v2` (`cpu.stat`, `cpu.weight`, `cgroup.procs`, `cgroup.threads`) for continuous active-CPU accounting.
-   - Stay strictly within the server/CLI Linux ABI scope. Do not spend effort on desktop hardware drivers (consumer GPUs, audio, Wi-Fi, Bluetooth, USB HID), though keep PCIe clean for future Cloud Hypervisor VFIO GPU passthrough.
+   - Stay strictly within the server/CLI Linux ABI scope. Do not spend effort on desktop hardware drivers (consumer GPUs, audio, Wi-Fi, Bluetooth, USB HID).
    - Never panic the kernel on bad userspace input. Invalid user pointers, malformed ELF binaries, bad FDs, or OOM conditions in userspace MUST return the appropriate Linux `errno` (e.g., `EFAULT`, `EINVAL`, `EBADF`, `ENOMEM`, `ENOEXEC`) or deliver the appropriate signal (`SIGSEGV`, `SIGILL`).
 
-4. **Multi-Tenant Security & Snapshot Correctness Invariants**
+4. **Multi-Tenant Security, Formal Verification & Snapshot Correctness Invariants**
    - Never trust user pointers: every userspace read/write MUST go through `hal::uaccess` with canonical user-range checks and page-fault recovery.
    - Enforce per-tenant memory, PID, FD, and disk-delta quotas directly at allocation/creation time.
-   - Preserve address-space isolation and core-scheduling (no cross-tenant SMT) invariants for bare-metal multi-tenancy, and keep Cloud Hypervisor KVM compatibility (`virtio-balloon` free page reporting, `virtio-pmem`/DAX) as a first-class production deployment mode.
-   - Snapshot freeze/thaw/fork MUST quiesce VirtIO queues, resync clocks cleanly without drift, and **always re-seed the kernel CSPRNG on fork** before returning to userspace.
+   - Preserve address-space isolation (KPTI/PCID), core-scheduling (no cross-tenant SMT), `IBPB`/`VERW` barriers, and IOMMU DMA isolation invariants on bare metal.
+   - Pair critical `crates/hal` primitives (paging, frame allocator, `uaccess`) and multi-tenant isolation invariants (VFS root containment, quota enforcement, core scheduling, fork RNG re-seeding) with formal verification proofs (Kani / Verus).
+   - Snapshot freeze/thaw/fork MUST resync clocks cleanly without drift and **always re-seed the kernel CSPRNG on fork** before returning to userspace.
    - Keep model credentials and control-plane secrets out of tenant address spaces and VFS mounts.
 
 5. **Snapshot-Native & Elastic Sharing by Construction**
-   - Design VFS state around immutable content-addressed layers + CoW overlays (and zero-copy `virtio-pmem`/DAX mounts in KVM mode) so snapshots, forks, and rollbacks remain O(1).
-   - Reclaim and report idle physical pages aggressively (`virtio-balloon` free page reporting in KVM mode; unified global allocator in bare-metal mode) so idle AI agents waiting on LLM streams do not pin host RAM.
+   - Design VFS state around immutable content-addressed layers + CoW overlays so snapshots, forks, and rollbacks remain O(1).
+   - Maintain a single unified physical frame allocator and shared read-only CAS page cache across all tenants so idle tenants hold ~0 execution RAM and active builds burst instantaneously.
    - Maintain continuous, accurate active-CPU vs. idle-wait accounting for serverless billing and scheduling.
-   - Aim for Firecracker-class cold boot (~100 ms) and minimal resident kernel memory footprint.
+   - Aim for ~100 ms cold boot and minimal resident kernel memory footprint.
 
 ---
 

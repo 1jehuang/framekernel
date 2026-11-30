@@ -10,9 +10,9 @@ Running untrusted cloud workloads on Linux + microVMs (Firecracker / Cloud Hyper
 - **Bolted-on snapshots and workspaces** (`overlayfs` + fragile `CRIU` hacks instead of native CoW branching and freeze/thaw).
 - **30M+ lines of C kernel attack surface** if you try to drop VMs and share a Linux kernel directly.
 
-`rust-kernel` attacks these bottlenecks directly from the kernel up for two target workloads, supporting both **Cloud Hypervisor KVM microVMs** (immediate production path with hardware isolation, `virtio-balloon` free page reporting, and `virtio-pmem`/DAX shared toolchains) and **direct bare-metal multi-tenant hosts**:
-1. **Jcode Serverless Execution Environments**: Ephemeral workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, stdio MCPs, shell hooks) with continuous active-CPU accounting, aggressive idle RAM reclamation, O(1) CoW snapshots/rollback, and millisecond freeze/thaw (with automatic CSPRNG re-seeding on fork).
-2. **`justrust-cloud` Multi-Tenant Build Hosts**: Bursty Rust builds (`jr-rustc`, `jr-cargo`, `wild`/`mold`, `cargo test`) with fast syscalls/page-cache, `virtio-pmem`/DAX zero-copy shared toolchains, `bwrap`-compatible mount/user namespaces, and `cgroup v2` (`cpu.stat`) telemetry.
+`rust-kernel` attacks these bottlenecks directly on **bare-metal cloud hosts** (no nested microVMs, no `virtio-balloon`, no `virtio-pmem`; QEMU/KVM is used only for dev/CI), combining a `#![forbid(unsafe_code)]` **framekernel** with **formal verification** (Kani/Verus) and hardware side-channel mitigations (core scheduling, KPTI/PCID, IOMMU). First target workloads:
+1. **Jcode Serverless Execution Environments**: Ephemeral workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, stdio MCPs, shell hooks) with continuous active-CPU accounting, ~0 idle RAM footprint, O(1) CoW snapshots/rollback, and millisecond freeze/thaw (with automatic CSPRNG re-seeding on fork).
+2. **`justrust-cloud` Multi-Tenant Build Hosts**: Bursty Rust builds (`jr-rustc`, `jr-cargo`, `wild`/`mold`, `cargo test`) with instant microsecond core/RAM bursting, a single shared read-only CAS page cache, `bwrap`-compatible mount/user namespaces, and `cgroup v2` (`cpu.stat`) telemetry.
 
 ## Architecture Overview
 
@@ -60,6 +60,6 @@ Expected output:
 - [ ] **M1: Memory & Traps** (UEFI memory map + `ExitBootServices`, GDT/TSS/IDT, HHDM paging, buddy allocator, kernel heap, LAPIC timer)
 - [ ] **M2: First Linux Userspace** (Ring 3, ELF64 loader, `syscall`/`sysret`, `copy_from_user`, static Linux binary)
 - [ ] **M3: Interactive Shell & CoW VFS** (Preemptive scheduler, `clone`/`execve`/`wait4`, pipes, signals, CAS/CoW VFS, static BusyBox)
-- [ ] **M4: Real Linux Tooling** (Dynamic ELF `musl`/`glibc`, `mmap` CoW, `futex`, `epoll`, mount/user namespaces for `bwrap`, `cgroup v2` `cpu.stat`, VirtIO-blk/net/vsock/rng, `git`, `python`, `jcode server exec-worker`, LTP)
-- [ ] **M5: Cloud Hypervisor Elastic & Snapshots** (Cloud Hypervisor ~100ms boot, `virtio-balloon` free page reporting, `virtio-pmem`/DAX shared root/toolchain, quiesce/freeze/thaw with RNG re-seed on fork, continuous active-CPU accounting)
-- [ ] **M6: `justrust` Production & Bare-Metal** (`jr-rustc`/`jr-cargo`/`mold` workloads in Cloud Hypervisor; bare-metal core scheduling / no cross-tenant SMT, NVMe + AWS ENA drivers)
+- [ ] **M4: Real Linux Tooling** (Dynamic ELF `musl`/`glibc`, `mmap` CoW, `futex`, `epoll`, mount/user namespaces for `bwrap`, `cgroup v2` `cpu.stat`, VirtIO-blk/net/rng for QEMU, `git`, `python`, `jcode server exec-worker`, LTP)
+- [ ] **M5: Multi-Tenant, Verification & Freeze/Thaw** (Quotas, core scheduling / no cross-tenant SMT, KPTI + `IBPB`/`VERW`, shared CAS page cache, snapshot freeze/thaw with RNG re-seed on fork, Kani/Verus formal proofs)
+- [ ] **M6: Bare-Metal Production & `justrust`** (`jr-rustc`/`jr-cargo`/`mold` workloads on bare-metal `c8a.metal`, NVMe + AWS ENA + IOMMU drivers)
