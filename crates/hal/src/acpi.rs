@@ -215,3 +215,50 @@ fn parse_madt(madt_addr: u64) -> Option<CpuTopology> {
 
     Some(topo)
 }
+
+/// Scan ACPI XSDT/RSDT for an IOMMU remapping table (`DMAR` for Intel VT-d or `IVRS` for AMD-Vi).
+/// Returns `(IommuKind, table_phys_addr)` when present on bare-metal hardware.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub fn find_iommu_table(rsdp_addr: u64) -> Option<(crate::mitigation::IommuKind, u64)> {
+    if rsdp_addr == 0 {
+        return None;
+    }
+    // SAFETY: `rsdp_addr` was provided by UEFI firmware as an ACPI RSDP.
+    let v1 = unsafe { core::ptr::read_unaligned(rsdp_addr as *const RsdpV1) };
+    if &v1.signature != b"RSD PTR " {
+        return None;
+    }
+    let (use_xsdt, root_addr) = if v1.revision >= 2 {
+        // SAFETY: Revision >= 2 guarantees RSDP v2 layout with `xsdt_address`.
+        let v2 = unsafe { core::ptr::read_unaligned(rsdp_addr as *const RsdpV2) };
+        if v2.xsdt_addr != 0 {
+            (true, v2.xsdt_addr)
+        } else {
+            (false, v1.rsdt_addr as u64)
+        }
+    } else {
+        (false, v1.rsdt_addr as u64)
+    };
+    if root_addr == 0 {
+        return None;
+    }
+    for (sig, kind) in [
+        (b"DMAR", crate::mitigation::IommuKind::IntelVtd),
+        (b"IVRS", crate::mitigation::IommuKind::AmdVi),
+    ] {
+        let found = if use_xsdt {
+            find_table_xsdt(root_addr, *sig)
+        } else {
+            find_table_rsdt(root_addr, *sig)
+        };
+        if let Some(addr) = found {
+            return Some((kind, addr));
+        }
+    }
+    None
+}
+
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+pub fn find_iommu_table(_rsdp_addr: u64) -> Option<(crate::mitigation::IommuKind, u64)> {
+    None
+}
