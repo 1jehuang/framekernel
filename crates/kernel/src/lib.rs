@@ -138,9 +138,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             let serial_str = core::str::from_utf8(&serial).unwrap_or("?").trim();
             kprintln!("[rust-kernel] NVMe DMA R/W ok: serial=\"{serial_str}\"");
 
-            // M6e: NVMe-backed CAS block store persistence roundtrip (LBA 1)
+            // M6e: NVMe-backed CAS block store persistence roundtrip (LBA 1 on QEMU scratch disk)
             #[cfg(target_os = "uefi")]
-            {
+            if serial_str == "rustkernel" {
                 let mut ctrl = hal::nvme::NvmeController::init(dev).expect("M6e: nvme init");
                 let mut cas = cas::SharedCasCache::new(64 * 1024);
                 let payload = b"justrust-cas-rlib-block-v1";
@@ -170,7 +170,16 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     "[rust-kernel] M6e ok: NVMe-backed CAS block store roundtrip verified (LBA 1)"
                 );
             }
-            assert_eq!(serial_str, "rustkernel", "unexpected NVMe serial");
+            assert!(!serial_str.is_empty(), "expected non-empty NVMe serial");
+        }
+        if let Some(ena) = hal::ena::probe(dev) {
+            kprintln!(
+                "[rust-kernel] AWS ENA NIC ok: v{}.{}, BAR0={:#x}, caps={:#x}",
+                ena.version_major,
+                ena.version_minor,
+                ena.bar0,
+                ena.caps,
+            );
         }
     }
     assert!(nvme_found, "expected at least 1 NVMe controller");

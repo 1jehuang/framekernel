@@ -344,15 +344,21 @@ pub fn selftest(dev: &PciDevice) -> Result<[u8; 20], &'static str> {
         let mut ctrl = driver::NvmeController::init(dev)?;
         let serial = ctrl.identify_serial()?;
 
-        let mut tx = [0u8; 512];
-        let pattern = b"rust-kernel-nvme-dma-roundtrip-ok!";
-        tx[..pattern.len()].copy_from_slice(pattern);
-        ctrl.write_sector(0, &tx)?;
+        if serial.starts_with(b"rustkernel") {
+            let mut tx = [0u8; 512];
+            let pattern = b"rust-kernel-nvme-dma-roundtrip-ok!";
+            tx[..pattern.len()].copy_from_slice(pattern);
+            ctrl.write_sector(0, &tx)?;
 
-        let mut rx = [0u8; 512];
-        ctrl.read_sector(0, &mut rx)?;
-        if rx != tx {
-            return Err("NVMe sector read/write mismatch");
+            let mut rx = [0u8; 512];
+            ctrl.read_sector(0, &mut rx)?;
+            if rx != tx {
+                return Err("NVMe sector read/write mismatch");
+            }
+        } else {
+            // Real hardware (e.g. AWS Nitro EBS NVMe boot disk): safe read-only DMA read of LBA 0.
+            let mut rx = [0u8; 512];
+            ctrl.read_sector(0, &mut rx)?;
         }
         Ok(serial)
     }
