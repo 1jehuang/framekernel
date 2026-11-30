@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod elf;
 mod linux_abi;
+pub mod proc;
 pub mod rng;
 pub mod sched;
 pub mod vfs;
