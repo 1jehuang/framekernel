@@ -6,6 +6,7 @@ extern crate alloc;
 pub mod cas;
 mod elf;
 mod linux_abi;
+pub mod net;
 pub mod proc;
 pub mod rng;
 pub mod sched;
@@ -219,6 +220,23 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             "[rust-kernel] M3i ok: real rustc Linux ELF64 passed (status=0) + CoW VFS rollback verified"
         );
     }
+
+    // M6d: Safe Ethernet/IPv4/UDP net stack self-test
+    let udp_pkt = net::build_udp_frame(
+        [0x02, 0, 0, 0, 0, 1],
+        [0x02, 0, 0, 0, 0, 2],
+        [10, 0, 0, 1],
+        [10, 0, 0, 2],
+        4000,
+        8080,
+        b"rust-kernel-net",
+    );
+    let (_, sport, dport, payload) = net::parse_udp_frame(&udp_pkt).expect("M6d: UDP parse");
+    assert_eq!(
+        (sport, dport, payload),
+        (4000, 8080, b"rust-kernel-net".as_slice())
+    );
+    kprintln!("[rust-kernel] M6d ok: safe Ethernet/IPv4/UDP framing + RFC 1071 checksum verified");
 
     kprintln!("[rust-kernel] M1+M2+M3a-i self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)

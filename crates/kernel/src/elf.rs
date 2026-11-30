@@ -147,9 +147,24 @@ pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, &'static str> {
         mapped_pages.push(vaddr);
     }
 
+    // Populate standard Linux x86_64 initial stack layout (16-byte aligned):
+    //   [rsp+0x00] argc = 0
+    //   [rsp+0x08] argv[0] = NULL
+    //   [rsp+0x10] envp[0] = NULL
+    //   [rsp+0x18] auxv: AT_PAGESZ (6) = 4096
+    //   [rsp+0x28] auxv: AT_NULL (0) = 0
+    let user_rsp = USER_STACK_TOP - 64;
+    let init_stack: [u64; 8] = [0, 0, 0, 6, PAGE_SIZE, 0, 0, 0];
+    let mut stack_bytes = [0u8; 64];
+    for (i, word) in init_stack.iter().enumerate() {
+        stack_bytes[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+    }
+    hal::uaccess::copy_to_user(user_rsp, &stack_bytes)
+        .map_err(|_| "failed to write initial Linux auxv stack")?;
+
     Ok(LoadedElf {
         entry_rip,
-        user_rsp: USER_STACK_TOP - 16,
+        user_rsp,
         mapped_pages,
     })
 }
