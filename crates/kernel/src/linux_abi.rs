@@ -32,9 +32,12 @@ const SYS_IOCTL: u64 = 16;
 const SYS_PREAD64: u64 = 17;
 const SYS_PWRITE64: u64 = 18;
 const SYS_WRITEV: u64 = 20;
+const SYS_ACCESS: u64 = 21;
+const SYS_SCHED_YIELD: u64 = 24;
 const SYS_MREMAP: u64 = 25;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
+const SYS_NANOSLEEP: u64 = 35;
 const SYS_GETPID: u64 = 39;
 const SYS_SOCKET: u64 = 41;
 const SYS_CONNECT: u64 = 42;
@@ -45,6 +48,7 @@ const SYS_FORK: u64 = 57;
 const SYS_EXECVE: u64 = 59;
 const SYS_EXIT: u64 = 60;
 const SYS_WAIT4: u64 = 61;
+const SYS_KILL: u64 = 62;
 const SYS_UNAME: u64 = 63;
 const SYS_FCNTL: u64 = 72;
 const SYS_FLOCK: u64 = 73;
@@ -52,9 +56,17 @@ const SYS_FTRUNCATE: u64 = 77;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
 const SYS_RENAME: u64 = 82;
+const SYS_MKDIR: u64 = 83;
+const SYS_RMDIR: u64 = 84;
+const SYS_UNLINK: u64 = 87;
+const SYS_READLINK: u64 = 89;
+const SYS_CHMOD: u64 = 90;
 const SYS_FCHMOD: u64 = 91;
+const SYS_CHOWN: u64 = 92;
 const SYS_FCHOWN: u64 = 93;
 const SYS_UMASK: u64 = 95;
+const SYS_GETRUSAGE: u64 = 98;
+const SYS_SYSINFO: u64 = 99;
 const SYS_GETUID: u64 = 102;
 const SYS_GETGID: u64 = 104;
 const SYS_GETEUID: u64 = 107;
@@ -66,6 +78,7 @@ const SYS_SETSID: u64 = 112;
 const SYS_SIGALTSTACK: u64 = 131;
 const SYS_STATFS: u64 = 137;
 const SYS_FSTATFS: u64 = 138;
+const SYS_PRCTL: u64 = 157;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
 const SYS_FUTEX: u64 = 202;
@@ -73,15 +86,18 @@ const SYS_SCHED_GETAFFINITY: u64 = 204;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_CLOCK_NANOSLEEP: u64 = 230;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_CTL: u64 = 233;
+const SYS_TGKILL: u64 = 234;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_UNLINKAT: u64 = 263;
 const SYS_SYMLINKAT: u64 = 266;
 const SYS_READLINKAT: u64 = 267;
+const SYS_FACCESSAT: u64 = 269;
 const SYS_UNSHARE: u64 = 272;
 const SYS_UTIMENSAT: u64 = 280;
 const SYS_EPOLL_CREATE1: u64 = 291;
@@ -346,6 +362,9 @@ impl ProcessContext {
             SYS_PREAD64 => self.sys_pread64(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_PWRITE64 => self.sys_pwrite64(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_WRITEV => self.sys_writev(args.a1, args.a2, args.a3),
+            SYS_ACCESS => self.sys_access(args.a1),
+            SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP | SYS_PRCTL | SYS_KILL
+            | SYS_TGKILL => 0,
             SYS_MREMAP => self.sys_mmap(0, args.a3, 3, MAP_ANONYMOUS, -1, 0),
             SYS_DUP => self.sys_dup(args.a1 as usize),
             SYS_DUP2 | SYS_DUP3 => self.sys_dup2(args.a1 as usize, args.a2 as usize),
@@ -359,8 +378,11 @@ impl ProcessContext {
             SYS_WAIT4 => -10, // -ECHILD when no background children
             SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
             SYS_GETPPID | SYS_GETPGRP | SYS_SETSID => self.pid,
-            SYS_SETPGID | SYS_FLOCK | SYS_FCHMOD | SYS_FCHOWN | SYS_UTIMENSAT => 0,
+            SYS_SETPGID | SYS_FLOCK | SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN
+            | SYS_UTIMENSAT => 0,
             SYS_UMASK => 0o022,
+            SYS_GETRUSAGE => self.sys_zero_struct(args.a2, 144),
+            SYS_SYSINFO => self.sys_zero_struct(args.a1, 112),
             SYS_STATFS | SYS_FSTATFS => self.sys_statfs(args.a2),
             SYS_SYMLINKAT => -ENOSYS,
             SYS_ARCH_PRCTL => self.sys_arch_prctl(args.a1, args.a2),
@@ -377,11 +399,15 @@ impl ProcessContext {
             SYS_GETCWD => self.sys_getcwd(args.a1, args.a2 as usize),
             SYS_CHDIR => self.sys_chdir(args.a1),
             SYS_RENAME => self.sys_renameat2(AT_FDCWD, args.a1, AT_FDCWD, args.a2),
+            SYS_MKDIR => self.sys_mkdirat(AT_FDCWD, args.a1),
+            SYS_RMDIR | SYS_UNLINK => self.sys_unlinkat(AT_FDCWD, args.a1),
+            SYS_READLINK => self.sys_readlinkat(args.a1, args.a2, args.a3 as usize),
             SYS_OPENAT => self.sys_openat(args.a1 as i64, args.a2, args.a3),
             SYS_MKDIRAT => self.sys_mkdirat(args.a1 as i64, args.a2),
             SYS_NEWFSTATAT => self.sys_newfstatat(args.a1 as i64, args.a2, args.a3),
             SYS_UNLINKAT => self.sys_unlinkat(args.a1 as i64, args.a2),
             SYS_READLINKAT => self.sys_readlinkat(args.a2, args.a3, args.a4 as usize),
+            SYS_FACCESSAT => self.sys_access(args.a2),
             SYS_UNSHARE => self.sys_unshare(args.a1),
             SYS_PIPE2 => self.sys_pipe2(args.a1),
             SYS_RENAMEAT2 => self.sys_renameat2(args.a1 as i64, args.a2, args.a3 as i64, args.a4),
@@ -878,6 +904,25 @@ impl ProcessContext {
             .unwrap_or_else(|e| e)
     }
 
+    fn sys_access(&self, path_ptr: u64) -> i64 {
+        let path = match Self::read_user_cstr(path_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if self.vfs.is_dir(&self.cwd, &path) || self.vfs.read_file(&self.cwd, &path).is_ok() {
+            0
+        } else {
+            -2 // -ENOENT
+        }
+    }
+
+    fn sys_zero_struct(&self, ptr: u64, len: usize) -> i64 {
+        let buf = alloc::vec![0u8; len];
+        uaccess::copy_to_user(ptr, &buf)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e)
+    }
+
     fn sys_newfstatat(&self, dirfd: i64, path_ptr: u64, stat_ptr: u64) -> i64 {
         if dirfd != AT_FDCWD {
             return -EINVAL;
@@ -886,15 +931,20 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let data = match self.vfs.read_file(&self.cwd, &path) {
-            Ok(d) => d,
-            Err(e) => return e.to_errno(),
-        };
-        // Linux x86_64 `struct stat` is 144 bytes; st_mode @ offset 24, st_size @ offset 48.
         let mut st = [0u8; 144];
-        let mode: u32 = 0o100644; // S_IFREG | 0644
-        st[24..28].copy_from_slice(&mode.to_le_bytes());
-        st[48..56].copy_from_slice(&(data.len() as i64).to_le_bytes());
+        if self.vfs.is_dir(&self.cwd, &path) {
+            let mode: u32 = 0o040755; // S_IFDIR | 0755
+            st[24..28].copy_from_slice(&mode.to_le_bytes());
+        } else {
+            let data = match self.vfs.read_file(&self.cwd, &path) {
+                Ok(d) => d,
+                Err(e) => return e.to_errno(),
+            };
+            // Linux x86_64 `struct stat` is 144 bytes; st_mode @ offset 24, st_size @ offset 48.
+            let mode: u32 = 0o100644; // S_IFREG | 0644
+            st[24..28].copy_from_slice(&mode.to_le_bytes());
+            st[48..56].copy_from_slice(&(data.len() as i64).to_le_bytes());
+        }
         uaccess::copy_to_user(stat_ptr, &st)
             .map(|()| 0)
             .unwrap_or_else(|e| e)

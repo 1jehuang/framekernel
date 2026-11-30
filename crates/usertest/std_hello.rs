@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn main() {
     println!("[std-musl] hello from REAL Rust std + musl libc in Ring 3!");
@@ -42,5 +42,16 @@ fn main() {
         .collect();
     assert!(names.iter().any(|n| n == "std_test.txt"));
 
-    println!("[std-musl] argv + Instant + HashMap + cgroup cpu.stat + read_dir passed!");
+    // Verify mkdir, unlink, read_link(/proc/self/exe), and nanosleep
+    std::fs::create_dir("/workspace/sub").unwrap();
+    assert!(std::path::Path::new("/workspace/sub").exists());
+    std::fs::remove_file("/workspace/std_renamed.txt").unwrap();
+    assert!(!std::path::Path::new("/workspace/std_renamed.txt").exists());
+    assert_eq!(
+        std::fs::read_link("/proc/self/exe").unwrap().to_str(),
+        Some("/workspace/bin/rust-kernel")
+    );
+    std::thread::sleep(Duration::from_millis(1));
+
+    println!("[std-musl] argv + Instant + HashMap + cgroup + read_dir + mkdir/unlink/readlink/sleep passed!");
 }
