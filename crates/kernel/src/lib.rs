@@ -13,6 +13,7 @@ pub mod proofs;
 pub mod rng;
 pub mod sched;
 pub mod snapshot;
+pub mod syscall_policy;
 pub mod vfs;
 
 use alloc::boxed::Box;

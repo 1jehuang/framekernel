@@ -354,6 +354,11 @@ impl ProcessContext {
     }
 
     pub fn dispatch(&mut self, args: SyscallArgs) -> SyscallAction {
+        if crate::syscall_policy::classify(args.nr)
+            == crate::syscall_policy::SyscallClass::DeniedSecurityPolicy
+        {
+            return SyscallAction::Return(-ENOSYS);
+        }
         let ret = match args.nr {
             SYS_READ => self.sys_read(args.a1, args.a2, args.a3),
             SYS_WRITE => self.sys_write(args.a1, args.a2, args.a3),
