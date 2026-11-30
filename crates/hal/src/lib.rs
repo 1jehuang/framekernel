@@ -1,6 +1,7 @@
 #![no_std]
 
 pub mod boot;
+pub mod trap;
 
 pub use boot::{BootInfo, MAX_MEMORY_REGIONS, MemoryRegion, PAGE_SIZE};
 use core::fmt;

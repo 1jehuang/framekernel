@@ -29,6 +29,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         "expected ACPI RSDP from UEFI"
     );
 
-    kprintln!("[rust-kernel] M1a self-test passed; exiting QEMU cleanly");
+    hal::trap::init();
+    let bp_count = hal::trap::trigger_breakpoint_selftest();
+    assert_eq!(bp_count, 1, "expected #BP handler to run once");
+
+    kprintln!("[rust-kernel] M1a+M1b self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)
 }
