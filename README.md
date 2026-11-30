@@ -1,6 +1,6 @@
 # rust-kernel
 
-**A formally verified, full-Rust Linux-ABI framekernel for efficient multi-tenant bare-metal servers.**
+**A formally verified, full-Rust Linux-ABI framekernel for zero-VM, high-density multi-tenant bare-metal cloud servers.**
 
 Built with a `#![forbid(unsafe_code)]` **framekernel** architecture, **formal verification** (Kani/Verus), and hardware side-channel mitigations, targeting **AWS bare-metal x86_64 hosts** (Nitro `.metal`: UEFI, ACPI/SMP, IOMMU, NVMe, AWS ENA) without nested microVMs.
 
