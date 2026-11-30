@@ -12,6 +12,7 @@ pub mod proc;
 pub mod proofs;
 pub mod rng;
 pub mod sched;
+pub mod smol_net;
 pub mod snapshot;
 pub mod syscall_policy;
 pub mod vfs;
@@ -406,6 +407,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         (4000, 8080, b"rust-kernel-net".as_slice())
     );
     kprintln!("[rust-kernel] M6d ok: safe Ethernet/IPv4/UDP framing + RFC 1071 checksum verified");
+    smol_net::tcp_roundtrip_selftest().expect("smoltcp TCP roundtrip failed");
+    kprintln!(
+        "[rust-kernel] smoltcp ok: full RFC TCP 3-way handshake + payload roundtrip verified"
+    );
 
     // M10a: Run RDTSC microbenchmarks
     let br = bench::run_all(256);
