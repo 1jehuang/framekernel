@@ -29,7 +29,11 @@ const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_IOCTL: u64 = 16;
 const SYS_WRITEV: u64 = 20;
 const SYS_GETPID: u64 = 39;
+const SYS_CLONE: u64 = 56;
+const SYS_FORK: u64 = 57;
+const SYS_EXECVE: u64 = 59;
 const SYS_EXIT: u64 = 60;
+const SYS_WAIT4: u64 = 61;
 const SYS_UNAME: u64 = 63;
 const SYS_FCNTL: u64 = 72;
 const SYS_GETCWD: u64 = 79;
@@ -306,6 +310,9 @@ impl ProcessContext {
             SYS_IOCTL => -ENOTTY,
             SYS_WRITEV => self.sys_writev(args.a1, args.a2, args.a3),
             SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => self.pid,
+            SYS_CLONE | SYS_FORK => -ENOSYS,
+            SYS_EXECVE => self.sys_execve(args.a1),
+            SYS_WAIT4 => -10, // -ECHILD when no background children
             SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
             SYS_ARCH_PRCTL => self.sys_arch_prctl(args.a1, args.a2),
             SYS_FUTEX => self.sys_futex(args.a1, args.a2, args.a3),
@@ -722,6 +729,23 @@ impl ProcessContext {
         uaccess::copy_to_user(mask_ptr, &mask.to_le_bytes())
             .map(|()| 8)
             .unwrap_or_else(|e| e)
+    }
+
+    fn sys_execve(&mut self, path_ptr: u64) -> i64 {
+        let path = match Self::read_user_cstr(path_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let elf_bytes = match self.vfs.read_file(&self.cwd, &path) {
+            Ok(b) => b,
+            Err(e) => return e.to_errno(),
+        };
+        let loaded = match crate::elf::load_elf64(&elf_bytes) {
+            Ok(l) => l,
+            Err(_) => return -8, // -ENOEXEC
+        };
+        crate::elf::unload_elf(loaded);
+        0
     }
 }
 

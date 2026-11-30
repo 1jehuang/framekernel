@@ -60,11 +60,8 @@ extern "sysv64" fn switch_context_raw(_old: *mut CpuContext, _new: *const CpuCon
 /// `new` must point to a valid `CpuContext` initialized by `new_with_stack` or a prior `switch_context`.
 #[inline]
 pub fn switch_context(old: &mut CpuContext, new: &CpuContext) {
-    // SAFETY: Both pointers are valid; `switch_context_raw` preserves System V ABI callee-saved state.
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        switch_context_raw(old as *mut CpuContext, new as *const CpuContext);
-    }
+    switch_context_raw(old as *mut CpuContext, new as *const CpuContext);
 }
 
 /// Live self-test: switch from current stack to a fresh task stack and switch back.
