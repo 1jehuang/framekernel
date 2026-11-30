@@ -8,6 +8,7 @@ pub mod mm;
 pub mod nvme;
 pub mod paging;
 pub mod pci;
+pub mod proofs;
 pub mod rng;
 pub mod syscall;
 pub mod trap;
