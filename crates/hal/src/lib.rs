@@ -3,6 +3,7 @@
 pub mod acpi;
 pub mod boot;
 pub mod ena;
+pub mod mitigation;
 pub mod mm;
 pub mod nvme;
 pub mod paging;
