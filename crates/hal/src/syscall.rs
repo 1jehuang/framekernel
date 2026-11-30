@@ -1,0 +1,260 @@
+//! x86_64 `syscall`/`sysretq` fast path and Ring 3 execution trampoline.
+
+/// Raw Linux x86_64 syscall register arguments.
+#[derive(Debug, Clone, Copy)]
+pub struct SyscallArgs {
+    pub nr: u64,
+    pub a1: u64,
+    pub a2: u64,
+    pub a3: u64,
+    pub a4: u64,
+    pub a5: u64,
+    pub a6: u64,
+}
+
+/// Action returned by the kernel syscall dispatcher.
+#[derive(Debug, Clone, Copy)]
+pub enum SyscallAction {
+    /// Return `ret` in `RAX` to userspace via `sysretq`.
+    Return(i64),
+    /// Terminate the current user task and return `exit_code` to the kernel caller.
+    Exit(i32),
+}
+
+pub type SyscallHandler = fn(SyscallArgs) -> SyscallAction;
+
+#[cfg(all(target_arch = "x86_64", not(test)))]
+mod x86_64 {
+    use core::arch::{asm, naked_asm};
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use super::*;
+
+    const IA32_EFER: u32 = 0xC000_0080;
+    const IA32_STAR: u32 = 0xC000_0081;
+    const IA32_LSTAR: u32 = 0xC000_0082;
+    const IA32_FMASK: u32 = 0xC000_0084;
+    const EFER_SCE: u64 = 1 << 0;
+
+    /// GDT selectors matching `crates/hal/src/trap.rs`:
+    /// - 0x08: kernel CS, 0x10: kernel DS
+    /// - 0x18|3 = 0x1B: user DS, 0x20|3 = 0x23: user CS
+    const USER_DS: u64 = 0x1B;
+    const USER_CS: u64 = 0x23;
+    const USER_RFLAGS: u64 = 0x202; // IF=1, reserved bit 1=1
+
+    #[repr(align(16))]
+    struct KernelSyscallStack([u8; 32 * 1024]);
+
+    static mut SYSCALL_STACK: KernelSyscallStack = KernelSyscallStack([0; 32 * 1024]);
+
+    #[unsafe(no_mangle)]
+    static mut SYSCALL_KERNEL_RSP: u64 = 0;
+    #[unsafe(no_mangle)]
+    static mut SYSCALL_USER_RSP: u64 = 0;
+    #[unsafe(no_mangle)]
+    static mut KERNEL_RETURN_RSP: u64 = 0;
+    #[unsafe(no_mangle)]
+    static mut USER_EXIT_CODE: i32 = 0;
+
+    static HANDLER_FN: AtomicUsize = AtomicUsize::new(0);
+    static SYSCALL_INITIALIZED: AtomicU64 = AtomicU64::new(0);
+
+    unsafe fn wrmsr(msr: u32, val: u64) {
+        // SAFETY: Caller guarantees `msr` and `val` are valid in ring 0.
+        unsafe {
+            asm!(
+                "wrmsr",
+                in("ecx") msr,
+                in("eax") val as u32,
+                in("edx") (val >> 32) as u32,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+
+    unsafe fn rdmsr(msr: u32) -> u64 {
+        let low: u32;
+        let high: u32;
+        // SAFETY: Caller guarantees `msr` is readable in ring 0.
+        unsafe {
+            asm!(
+                "rdmsr",
+                in("ecx") msr,
+                out("eax") low,
+                out("edx") high,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        ((high as u64) << 32) | (low as u64)
+    }
+
+    pub fn init() {
+        if SYSCALL_INITIALIZED.swap(1, Ordering::SeqCst) != 0 {
+            return;
+        }
+        // SAFETY: Single-threaded early init in ring 0.
+        unsafe {
+            let stack_top = (&raw const SYSCALL_STACK.0 as u64)
+                + (core::mem::size_of::<KernelSyscallStack>() as u64);
+            SYSCALL_KERNEL_RSP = stack_top;
+
+            let efer = rdmsr(IA32_EFER) | EFER_SCE;
+            wrmsr(IA32_EFER, efer);
+
+            // STAR[47:32] = 0x0008 (kernel CS=0x08, SS=0x10)
+            // STAR[63:48] = 0x0010 (sysretq: user SS=0x18|3, user CS=0x20|3)
+            let star: u64 = (0x0010u64 << 48) | (0x0008u64 << 32);
+            wrmsr(IA32_STAR, star);
+            wrmsr(IA32_LSTAR, syscall_entry as *const () as u64);
+            wrmsr(IA32_FMASK, 0x200); // Mask IF on syscall entry
+        }
+    }
+
+    #[repr(C)]
+    struct SyscallFrame {
+        r11: u64,
+        rcx: u64,
+        r9: u64,
+        r8: u64,
+        r10: u64,
+        rdx: u64,
+        rsi: u64,
+        rdi: u64,
+        rax: u64,
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn syscall_entry() {
+        // On entry from Ring 3: RCX = user RIP, R11 = user RFLAGS, RSP = user RSP.
+        naked_asm!(
+            "mov [rip + SYSCALL_USER_RSP], rsp",
+            "mov rsp, [rip + SYSCALL_KERNEL_RSP]",
+            "push rax",
+            "push rdi",
+            "push rsi",
+            "push rdx",
+            "push r10",
+            "push r8",
+            "push r9",
+            "push rcx",
+            "push r11",
+            "mov rdi, rsp",
+            "call {dispatch}",
+            "pop r11",
+            "pop rcx",
+            "add rsp, 7*8", // pop remaining saved args (return value is in rax)
+            "mov rsp, [rip + SYSCALL_USER_RSP]",
+            "sysretq",
+            dispatch = sym dispatch_syscall,
+        );
+    }
+
+    extern "sysv64" fn dispatch_syscall(frame: &SyscallFrame) -> i64 {
+        let ptr = HANDLER_FN.load(Ordering::Acquire);
+        if ptr == 0 {
+            return -38; // -ENOSYS
+        }
+        // SAFETY: `HANDLER_FN` was stored from a valid `SyscallHandler` function pointer.
+        let handler: SyscallHandler = unsafe { core::mem::transmute(ptr) };
+        let args = SyscallArgs {
+            nr: frame.rax,
+            a1: frame.rdi,
+            a2: frame.rsi,
+            a3: frame.rdx,
+            a4: frame.r10,
+            a5: frame.r8,
+            a6: frame.r9,
+        };
+        match handler(args) {
+            SyscallAction::Return(ret) => ret,
+            SyscallAction::Exit(code) => {
+                // SAFETY: Unwind directly back to `enter_user_mode` via saved kernel RSP.
+                unsafe {
+                    USER_EXIT_CODE = code;
+                    exit_to_kernel();
+                }
+            }
+        }
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn exit_to_kernel() -> ! {
+        naked_asm!(
+            "mov rsp, [rip + KERNEL_RETURN_RSP]",
+            "mov eax, [rip + USER_EXIT_CODE]",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbx",
+            "pop rbp",
+            "ret",
+        );
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn enter_user_trampoline(entry_rip: u64, user_rsp: u64) -> i32 {
+        // SysV ABI: rdi = entry_rip, rsi = user_rsp
+        naked_asm!(
+            "push rbp",
+            "push rbx",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            "mov [rip + KERNEL_RETURN_RSP], rsp",
+            "push {user_ds}",
+            "push rsi",
+            "push {user_rflags}",
+            "push {user_cs}",
+            "push rdi",
+            "xor rax, rax",
+            "xor rbx, rbx",
+            "xor rcx, rcx",
+            "xor rdx, rdx",
+            "xor rsi, rsi",
+            "xor rdi, rdi",
+            "xor rbp, rbp",
+            "xor r8, r8",
+            "xor r9, r9",
+            "xor r10, r10",
+            "xor r11, r11",
+            "xor r12, r12",
+            "xor r13, r13",
+            "xor r14, r14",
+            "xor r15, r15",
+            "iretq",
+            user_ds = const USER_DS,
+            user_cs = const USER_CS,
+            user_rflags = const USER_RFLAGS,
+        );
+    }
+
+    pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -> i32 {
+        init();
+        HANDLER_FN.store(handler as usize, Ordering::Release);
+        // SAFETY: `entry_rip` and `user_rsp` are mapped with USER permissions in the active page table.
+        unsafe { enter_user_trampoline(entry_rip, user_rsp) }
+    }
+}
+
+/// Initialize `syscall`/`sysretq` MSRs.
+pub fn init() {
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    x86_64::init();
+}
+
+/// Transition to Ring 3 at `(entry_rip, user_rsp)`, dispatching syscalls to `handler`,
+/// and return the exit code once `handler` returns `SyscallAction::Exit(code)`.
+pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -> i32 {
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    {
+        x86_64::enter_user_mode(entry_rip, user_rsp, handler)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    {
+        let _ = (entry_rip, user_rsp, handler);
+        0
+    }
+}

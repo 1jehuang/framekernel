@@ -121,6 +121,8 @@ mod x86_64 {
                 new_frame.addr as *mut u8,
                 PAGE_SIZE as usize,
             );
+            // Reserve PML4 slot 1 (0x0000_0080_0000_0000..0x0000_0100_0000_0000) cleanly for Ring 3.
+            *(new_frame.addr as *mut u64).add(1) = 0;
             write_cr3(new_frame.addr);
         }
         new_frame.addr

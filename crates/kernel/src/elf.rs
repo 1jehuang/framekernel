@@ -1,0 +1,238 @@
+//! Safe ELF64 static executable loader for x86_64 Linux binaries.
+
+use alloc::vec::Vec;
+use hal::paging::{FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_USER, FLAG_WRITABLE, PageFlags};
+use hal::{PAGE_SIZE, mm, paging, uaccess};
+
+const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const EM_X86_64: u16 = 62;
+const PT_LOAD: u32 = 1;
+const PF_X: u32 = 1 << 0;
+const PF_W: u32 = 1 << 1;
+
+/// User stack top in PML4 slot 1 (completely isolated from UEFI identity map in slot 0).
+const USER_STACK_TOP: u64 = 0x0000_0080_0020_0000;
+const USER_STACK_PAGES: u64 = 4; // 16 KiB initial user stack
+
+#[derive(Debug)]
+pub struct LoadedElf {
+    pub entry_rip: u64,
+    pub user_rsp: u64,
+    pub mapped_pages: Vec<u64>,
+}
+
+fn read_u16(buf: &[u8], off: usize) -> Option<u16> {
+    let bytes: [u8; 2] = buf.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(bytes))
+}
+
+fn read_u32(buf: &[u8], off: usize) -> Option<u32> {
+    let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn read_u64(buf: &[u8], off: usize) -> Option<u64> {
+    let bytes: [u8; 8] = buf.get(off..off + 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// Validate and load a static x86_64 ELF64 binary into Ring 3 user pages.
+pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, &'static str> {
+    if image.len() < 64 || image[0..4] != ELF_MAGIC {
+        return Err("invalid ELF magic");
+    }
+    if image[4] != ELFCLASS64 || image[5] != ELFDATA2LSB {
+        return Err("unsupported ELF class/endianness");
+    }
+    let machine = read_u16(image, 18).ok_or("truncated ELF header")?;
+    if machine != EM_X86_64 {
+        return Err("ELF is not x86_64");
+    }
+
+    let entry_rip = read_u64(image, 24).ok_or("missing e_entry")?;
+    let phoff = read_u64(image, 32).ok_or("missing e_phoff")? as usize;
+    let phentsize = read_u16(image, 54).ok_or("missing e_phentsize")? as usize;
+    let phnum = read_u16(image, 56).ok_or("missing e_phnum")? as usize;
+
+    if phentsize < 56 || phnum == 0 {
+        return Err("invalid ELF program header table");
+    }
+    if !uaccess::is_valid_user_range(entry_rip, 1) {
+        return Err("ELF entry outside user range");
+    }
+
+    let mut mapped_pages = Vec::new();
+
+    for i in 0..phnum {
+        let off = phoff
+            .checked_add(i * phentsize)
+            .ok_or("program header offset overflow")?;
+        let p_type = read_u32(image, off).ok_or("truncated phdr")?;
+        if p_type != PT_LOAD {
+            continue;
+        }
+        let p_flags = read_u32(image, off + 4).ok_or("truncated p_flags")?;
+        let p_offset = read_u64(image, off + 8).ok_or("truncated p_offset")? as usize;
+        let p_vaddr = read_u64(image, off + 16).ok_or("truncated p_vaddr")?;
+        let p_filesz = read_u64(image, off + 32).ok_or("truncated p_filesz")? as usize;
+        let p_memsz = read_u64(image, off + 40).ok_or("truncated p_memsz")?;
+
+        if p_memsz == 0 {
+            continue;
+        }
+        if (p_filesz as u64) > p_memsz {
+            return Err("ELF p_filesz > p_memsz");
+        }
+        if p_offset
+            .checked_add(p_filesz)
+            .is_none_or(|e| e > image.len())
+        {
+            return Err("ELF segment out of file bounds");
+        }
+        if !uaccess::is_valid_user_range(p_vaddr, p_memsz as usize) {
+            return Err("ELF segment outside user range");
+        }
+
+        let writable = (p_flags & PF_W) != 0;
+        let executable = (p_flags & PF_X) != 0;
+        let mut raw_flags = FLAG_PRESENT | FLAG_USER;
+        if writable {
+            raw_flags |= FLAG_WRITABLE;
+        }
+        if !executable {
+            raw_flags |= FLAG_NO_EXECUTE;
+        }
+        let flags = PageFlags(raw_flags);
+        if flags.is_wx_violation() {
+            return Err("ELF PT_LOAD violates W^X");
+        }
+
+        let start_page = p_vaddr & !(PAGE_SIZE - 1);
+        let end_vaddr = p_vaddr
+            .checked_add(p_memsz)
+            .ok_or("segment vaddr overflow")?;
+        let end_page = (end_vaddr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+
+        let mut page = start_page;
+        while page < end_page {
+            let frame = mm::alloc_frame().ok_or("OOM allocating ELF segment frame")?;
+            mm::zero_frame(frame);
+
+            // Copy overlapping file bytes into this page.
+            let seg_file_end = p_vaddr + p_filesz as u64;
+            let copy_start = page.max(p_vaddr);
+            let copy_end = (page + PAGE_SIZE).min(seg_file_end);
+            if copy_end > copy_start {
+                let page_off = (copy_start - page) as usize;
+                let file_off = p_offset + (copy_start - p_vaddr) as usize;
+                let len = (copy_end - copy_start) as usize;
+                mm::write_frame(frame, page_off, &image[file_off..file_off + len])?;
+            }
+
+            paging::map_4k(page, frame, flags)?;
+            mapped_pages.push(page);
+            page += PAGE_SIZE;
+        }
+    }
+
+    // Map user stack (USER_RW, non-executable).
+    let stack_base = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+    for i in 0..USER_STACK_PAGES {
+        let vaddr = stack_base + i * PAGE_SIZE;
+        let frame = mm::alloc_frame().ok_or("OOM allocating user stack frame")?;
+        mm::zero_frame(frame);
+        paging::map_4k(vaddr, frame, PageFlags::USER_RW)?;
+        mapped_pages.push(vaddr);
+    }
+
+    Ok(LoadedElf {
+        entry_rip,
+        user_rsp: USER_STACK_TOP - 16,
+        mapped_pages,
+    })
+}
+
+/// Unmap and free all pages owned by a loaded ELF image.
+pub fn unload_elf(loaded: LoadedElf) {
+    for vaddr in loaded.mapped_pages {
+        if let Some(frame) = paging::unmap_4k(vaddr) {
+            mm::dealloc_frame(frame);
+        }
+    }
+}
+
+/// Build a valid, minimal static Linux x86_64 ELF64 binary in memory that calls:
+///   1. `getpid()` (syscall 39)
+///   2. `write(1, "[ring3] hello from Linux x86_64 ELF64 in Ring 3!\n", 49)` (syscall 1)
+///   3. `exit_group(42)` (syscall 231)
+pub fn build_selftest_elf64() -> Vec<u8> {
+    const BASE_VADDR: u64 = 0x0000_0080_0000_0000;
+    const CODE_OFF: usize = 0x100;
+    const ENTRY_VADDR: u64 = BASE_VADDR + CODE_OFF as u64;
+    const MSG: &[u8] = b"[ring3] hello from Linux x86_64 ELF64 in Ring 3!\n";
+
+    // x86_64 machine code:
+    //   mov eax, 39               ; b8 27 00 00 00
+    //   syscall                   ; 0f 05
+    //   mov eax, 1                ; b8 01 00 00 00
+    //   mov edi, 1                ; bf 01 00 00 00
+    //   movabs rsi, MSG_VADDR     ; 48 be <u64>
+    //   mov edx, MSG.len()        ; ba <u32>
+    //   syscall                   ; 0f 05
+    //   mov eax, 231              ; b8 e7 00 00 00
+    //   mov edi, 42               ; bf 2a 00 00 00
+    //   syscall                   ; 0f 05
+    //   ud2                       ; 0f 0b (unreachable)
+    let mut code = Vec::new();
+    let msg_off_in_code: usize = 5 + 2 + 5 + 5 + 10 + 5 + 2 + 5 + 5 + 2 + 2;
+    let msg_vaddr = ENTRY_VADDR + msg_off_in_code as u64;
+
+    code.extend_from_slice(&[0xB8, 39, 0, 0, 0]); // mov eax, 39 (SYS_GETPID)
+    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    code.extend_from_slice(&[0xB8, 1, 0, 0, 0]); // mov eax, 1 (SYS_WRITE)
+    code.extend_from_slice(&[0xBF, 1, 0, 0, 0]); // mov edi, 1 (stdout)
+    code.extend_from_slice(&[0x48, 0xBE]); // movabs rsi, imm64
+    code.extend_from_slice(&msg_vaddr.to_le_bytes());
+    code.push(0xBA); // mov edx, imm32
+    code.extend_from_slice(&(MSG.len() as u32).to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    code.extend_from_slice(&[0xB8, 231, 0, 0, 0]); // mov eax, 231 (SYS_EXIT_GROUP)
+    code.extend_from_slice(&[0xBF, 42, 0, 0, 0]); // mov edi, 42
+    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    code.extend_from_slice(&[0x0F, 0x0B]); // ud2
+    debug_assert_eq!(code.len(), msg_off_in_code);
+    code.extend_from_slice(MSG);
+
+    let file_size = CODE_OFF + code.len();
+    let mut img = alloc::vec![0u8; file_size];
+
+    // ELF64 header (64 bytes)
+    img[0..4].copy_from_slice(&ELF_MAGIC);
+    img[4] = ELFCLASS64;
+    img[5] = ELFDATA2LSB;
+    img[6] = 1; // EV_CURRENT
+    img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    img[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+    img[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    img[24..32].copy_from_slice(&ENTRY_VADDR.to_le_bytes()); // e_entry
+    img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    img[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+    // Single PT_LOAD program header at offset 64 (56 bytes): PF_R | PF_X
+    let ph = 64;
+    img[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    img[ph + 4..ph + 8].copy_from_slice(&(4u32 | PF_X).to_le_bytes()); // PF_R | PF_X
+    img[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+    img[ph + 16..ph + 24].copy_from_slice(&BASE_VADDR.to_le_bytes()); // p_vaddr
+    img[ph + 24..ph + 32].copy_from_slice(&BASE_VADDR.to_le_bytes()); // p_paddr
+    img[ph + 32..ph + 40].copy_from_slice(&(file_size as u64).to_le_bytes()); // p_filesz
+    img[ph + 40..ph + 48].copy_from_slice(&(file_size as u64).to_le_bytes()); // p_memsz
+    img[ph + 48..ph + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes()); // p_align
+
+    img[CODE_OFF..CODE_OFF + code.len()].copy_from_slice(&code);
+    img
+}

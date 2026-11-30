@@ -4,7 +4,9 @@ pub mod acpi;
 pub mod boot;
 pub mod mm;
 pub mod paging;
+pub mod syscall;
 pub mod trap;
+pub mod uaccess;
 
 pub use boot::{BootInfo, MAX_MEMORY_REGIONS, MemoryRegion, PAGE_SIZE};
 use core::fmt;

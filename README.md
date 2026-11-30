@@ -82,8 +82,9 @@ justrust test -p hal --lib
   - [x] x86_64 GDT, TSS (IST1 `#DF` stack), IDT (`#BP`, `#DF`, `#GP`, `#PF`)
   - [x] Physical 4 KiB frame allocator + `#[global_allocator]` kernel heap (`alloc`) + host unit tests
   - [x] ACPI MADT CPU topology discovery + Local APIC periodic timer interrupts
-  - [ ] 4-level HHDM paging + disposable AWS `.metal` UEFI boot harness
-- [ ] **M2: First Linux Userspace** (Ring 3, ELF64 loader, `syscall`/`sysret`, `copy_from_user`, static Linux binary on QEMU & AWS `.metal`)
+  - [x] 4-level paging (W^X enforced, TLB flush) + rootless UEFI GPT disk image (`scripts/build-uefi-img.sh`)
+  - [ ] Disposable AWS `.metal` hardware boot test
+- [x] **M2: First Linux Userspace** (Ring 3 `iretq`/`sysretq`, `syscall` MSRs, canonical `copy_from_user`/`copy_to_user`, safe ELF64 loader, `write`/`getpid`/`exit_group` running static Linux x86_64 ELF64 in QEMU)
 - [ ] **M3: Interactive Shell, CoW VFS & NVMe** (Preemptive SMP scheduler, `clone`/`execve`/`wait4`, pipes, signals, CAS/CoW VFS, NVMe driver, static BusyBox)
 - [ ] **M4: Real Linux Tooling & AWS ENA** (Dynamic ELF `musl`/`glibc`, `mmap` CoW, `futex`, `epoll`, mount/user namespaces for `bwrap`, `cgroup v2` `cpu.stat`, AWS ENA NIC, `git`, `python`, `jcode server exec-worker`, LTP)
 - [ ] **M5: Multi-Tenant, Verification & Freeze/Thaw** (Quotas, core scheduling / no cross-tenant SMT, KPTI + `IBPB`/`VERW`, IOMMU, shared CAS page cache, snapshot freeze/thaw with RNG re-seed on fork, Kani/Verus formal proofs)

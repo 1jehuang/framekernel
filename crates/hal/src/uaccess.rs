@@ -1,0 +1,112 @@
+//! Safe userspace memory access (`copy_from_user` / `copy_to_user`) with
+//! canonical user-range and page-table validation.
+
+use crate::boot::PAGE_SIZE;
+use crate::paging;
+
+/// Exclusive upper bound of canonical user virtual addresses on x86_64.
+pub const USER_MAX: u64 = 0x0000_7FFF_FFFF_F000;
+
+/// Linux `EFAULT` errno value.
+pub const EFAULT: i64 = 14;
+
+/// Validate that `[user_ptr, user_ptr + len)` lies strictly within canonical user memory.
+#[inline]
+pub fn is_valid_user_range(user_ptr: u64, len: usize) -> bool {
+    if len == 0 {
+        return user_ptr < USER_MAX;
+    }
+    if user_ptr == 0 {
+        return false;
+    }
+    match user_ptr.checked_add(len as u64) {
+        Some(end) => end <= USER_MAX,
+        None => false,
+    }
+}
+
+/// Copy `dst.len()` bytes from userspace address `user_ptr` into kernel slice `dst`.
+/// Returns `Err(-EFAULT)` if the range is non-canonical, overflows, or contains unmapped pages.
+pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    if !is_valid_user_range(user_ptr, dst.len()) {
+        return Err(-EFAULT);
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    {
+        let start_page = user_ptr & !(PAGE_SIZE - 1);
+        let end_page = (user_ptr + dst.len() as u64 - 1) & !(PAGE_SIZE - 1);
+        let mut page = start_page;
+        while page <= end_page {
+            if paging::translate(page).is_none() {
+                return Err(-EFAULT);
+            }
+            page += PAGE_SIZE;
+        }
+        // SAFETY: Every page in `[user_ptr, user_ptr + dst.len())` is verified present
+        // in the active page table and strictly below `USER_MAX`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(user_ptr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    {
+        let _ = (PAGE_SIZE, paging::translate(user_ptr));
+    }
+
+    Ok(())
+}
+
+/// Copy `src.len()` bytes from kernel slice `src` to userspace address `user_ptr`.
+/// Returns `Err(-EFAULT)` if the range is non-canonical, overflows, or contains unmapped pages.
+pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    if !is_valid_user_range(user_ptr, src.len()) {
+        return Err(-EFAULT);
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    {
+        let start_page = user_ptr & !(PAGE_SIZE - 1);
+        let end_page = (user_ptr + src.len() as u64 - 1) & !(PAGE_SIZE - 1);
+        let mut page = start_page;
+        while page <= end_page {
+            if paging::translate(page).is_none() {
+                return Err(-EFAULT);
+            }
+            page += PAGE_SIZE;
+        }
+        // SAFETY: Every page in `[user_ptr, user_ptr + src.len())` is verified present
+        // in the active page table and strictly below `USER_MAX`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), user_ptr as *mut u8, src.len());
+        }
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    {
+        let _ = (PAGE_SIZE, paging::translate(user_ptr));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_range_validation() {
+        assert!(!is_valid_user_range(0, 16));
+        assert!(!is_valid_user_range(0xFFFF_8000_0000_0000, 16));
+        assert!(!is_valid_user_range(USER_MAX - 8, 16));
+        assert!(!is_valid_user_range(u64::MAX, 1));
+        assert!(is_valid_user_range(0x40_0000, 4096));
+    }
+}

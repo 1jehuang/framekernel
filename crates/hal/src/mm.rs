@@ -222,6 +222,39 @@ pub fn frame_stats() -> (u64, u64) {
     (a.allocated_frames(), a.total_frames())
 }
 
+/// Zero an entire 4 KiB physical frame.
+pub fn zero_frame(frame: PhysFrame) {
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    // SAFETY: Caller owns `frame`; under identity mapping `frame.addr` is writable RAM.
+    unsafe {
+        core::ptr::write_bytes(frame.addr as *mut u8, 0, PAGE_SIZE as usize);
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    let _ = frame;
+}
+
+/// Copy `data` into `frame` at byte `offset` (must fit within `PAGE_SIZE`).
+pub fn write_frame(frame: PhysFrame, offset: usize, data: &[u8]) -> Result<(), &'static str> {
+    if offset
+        .checked_add(data.len())
+        .is_none_or(|end| end > PAGE_SIZE as usize)
+    {
+        return Err("write_frame out of bounds");
+    }
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    // SAFETY: Caller owns `frame` and `offset + data.len() <= PAGE_SIZE`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            data.as_ptr(),
+            (frame.addr as usize + offset) as *mut u8,
+            data.len(),
+        );
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    let _ = (frame, offset, data);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Minimal free-list kernel heap (`#[global_allocator]`)
 // ---------------------------------------------------------------------------

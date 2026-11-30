@@ -3,6 +3,9 @@
 
 extern crate alloc;
 
+mod elf;
+mod linux_abi;
+
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -88,6 +91,20 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     hal::paging::selftest().expect("4-level paging selftest failed");
     kprintln!("[rust-kernel] 4-level paging ok: PML4 @ {pml4:#x} (W^X enforced)");
 
-    kprintln!("[rust-kernel] M1 self-tests passed; exiting QEMU cleanly");
+    // M2: Load and execute a static Linux x86_64 ELF64 binary in Ring 3.
+    let elf_bytes = elf::build_selftest_elf64();
+    let loaded = elf::load_elf64(&elf_bytes).expect("ELF64 load failed");
+    kprintln!(
+        "[rust-kernel] entering Ring 3: entry={:#x} rsp={:#x}",
+        loaded.entry_rip,
+        loaded.user_rsp
+    );
+    let exit_code =
+        hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, linux_abi::handle_syscall);
+    elf::unload_elf(loaded);
+    kprintln!("[rust-kernel] Ring 3 ELF64 exited cleanly with status {exit_code}");
+    assert_eq!(exit_code, 42, "expected Ring 3 ELF64 exit status 42");
+
+    kprintln!("[rust-kernel] M1+M2 self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)
 }

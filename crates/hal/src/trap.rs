@@ -125,7 +125,7 @@ mod x86_64 {
     }
 
     #[unsafe(naked)]
-    unsafe extern "C" fn isr_breakpoint() {
+    unsafe extern "sysv64" fn isr_breakpoint() {
         // Save caller-saved registers, call Rust handler, restore, iretq.
         naked_asm!(
             "push rax",
@@ -153,7 +153,7 @@ mod x86_64 {
         );
     }
 
-    extern "C" fn handle_breakpoint(frame: &InterruptFrame) {
+    extern "sysv64" fn handle_breakpoint(frame: &InterruptFrame) {
         let count = BREAKPOINT_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
         kprintln!(
             "[rust-kernel] caught #BP (count={count}) at rip={:#x}",
@@ -162,7 +162,7 @@ mod x86_64 {
     }
 
     #[unsafe(naked)]
-    unsafe extern "C" fn isr_lapic_timer() {
+    unsafe extern "sysv64" fn isr_lapic_timer() {
         naked_asm!(
             "push rax",
             "push rcx",
@@ -188,7 +188,7 @@ mod x86_64 {
         );
     }
 
-    extern "C" fn handle_lapic_timer() {
+    extern "sysv64" fn handle_lapic_timer() {
         TIMER_TICKS.fetch_add(1, Ordering::SeqCst);
         let base = LAPIC_BASE.load(Ordering::Relaxed);
         // SAFETY: Writing 0 to LAPIC EOI register (offset 0xB0) acknowledges the timer IRQ.
@@ -203,7 +203,7 @@ mod x86_64 {
     }
 
     #[unsafe(naked)]
-    unsafe extern "C" fn isr_double_fault() {
+    unsafe extern "sysv64" fn isr_double_fault() {
         naked_asm!(
             "pop rdi", // error code (always 0)
             "mov rsi, rsp",
@@ -212,7 +212,7 @@ mod x86_64 {
         );
     }
 
-    extern "C" fn handle_double_fault(err: u64, frame: &InterruptFrame) -> ! {
+    extern "sysv64" fn handle_double_fault(err: u64, frame: &InterruptFrame) -> ! {
         kprintln!(
             "[rust-kernel] FATAL #DF err={err:#x} rip={:#x} rsp={:#x}",
             frame.rip,
@@ -222,7 +222,7 @@ mod x86_64 {
     }
 
     #[unsafe(naked)]
-    unsafe extern "C" fn isr_general_protection() {
+    unsafe extern "sysv64" fn isr_general_protection() {
         naked_asm!(
             "pop rdi", // error code
             "mov rsi, rsp",
@@ -231,7 +231,7 @@ mod x86_64 {
         );
     }
 
-    extern "C" fn handle_general_protection(err: u64, frame: &InterruptFrame) -> ! {
+    extern "sysv64" fn handle_general_protection(err: u64, frame: &InterruptFrame) -> ! {
         kprintln!(
             "[rust-kernel] FATAL #GP err={err:#x} rip={:#x} rsp={:#x}",
             frame.rip,
@@ -241,7 +241,7 @@ mod x86_64 {
     }
 
     #[unsafe(naked)]
-    unsafe extern "C" fn isr_page_fault() {
+    unsafe extern "sysv64" fn isr_page_fault() {
         naked_asm!(
             "pop rdi", // error code
             "mov rsi, rsp",
@@ -250,7 +250,7 @@ mod x86_64 {
         );
     }
 
-    extern "C" fn handle_page_fault(err: u64, frame: &InterruptFrame) -> ! {
+    extern "sysv64" fn handle_page_fault(err: u64, frame: &InterruptFrame) -> ! {
         let cr2: u64;
         // SAFETY: Reading CR2 in ring 0 during a page fault is always valid.
         unsafe {
