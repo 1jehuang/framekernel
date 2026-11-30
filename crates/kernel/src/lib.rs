@@ -98,7 +98,13 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     hal::paging::selftest().expect("4-level paging selftest failed");
     kprintln!("[rust-kernel] 4-level paging ok: PML4 @ {pml4:#x} (W^X enforced)");
 
-    // M2: Load and execute a static Linux x86_64 ELF64 binary in Ring 3.
+    // M2+M3: Install a sandboxed ProcessContext with CoW VFS and run Ring 3 Linux ELF64.
+    let mut vfs = vfs::CowVfs::new(4 * 1024 * 1024);
+    vfs.write_file("/workspace", "hello.txt", b"snapshot-native-vfs")
+        .expect("seed vfs");
+    let snap = vfs.snapshot();
+    linux_abi::set_current_process(linux_abi::ProcessContext::new(1, vfs));
+
     let elf_bytes = elf::build_selftest_elf64();
     let loaded = elf::load_elf64(&elf_bytes).expect("ELF64 load failed");
     kprintln!(
@@ -109,9 +115,18 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     let exit_code =
         hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, linux_abi::handle_syscall);
     elf::unload_elf(loaded);
+    let mut proc = linux_abi::take_current_process().expect("process context");
+    proc.vfs.rollback(&snap);
+    assert_eq!(
+        &*proc
+            .vfs
+            .read_file("/workspace", "hello.txt")
+            .expect("read after rollback"),
+        b"snapshot-native-vfs"
+    );
     kprintln!("[rust-kernel] Ring 3 ELF64 exited cleanly with status {exit_code}");
     assert_eq!(exit_code, 42, "expected Ring 3 ELF64 exit status 42");
 
-    kprintln!("[rust-kernel] M1+M2 self-tests passed; exiting QEMU cleanly");
+    kprintln!("[rust-kernel] M1+M2+M3a-c self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)
 }

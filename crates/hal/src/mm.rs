@@ -27,8 +27,8 @@ impl PhysFrame {
     }
 }
 
-/// Simple spinlock for early single-core / SMP-safe allocator access.
-struct SpinLock<T> {
+/// Simple spinlock for early single-core / SMP-safe kernel access.
+pub struct SpinLock<T> {
     locked: AtomicBool,
     data: UnsafeCell<T>,
 }
@@ -37,14 +37,14 @@ struct SpinLock<T> {
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 
 impl<T> SpinLock<T> {
-    const fn new(data: T) -> Self {
+    pub const fn new(data: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
             data: UnsafeCell::new(data),
         }
     }
 
-    fn lock(&self) -> SpinLockGuard<'_, T> {
+    pub fn lock(&self) -> SpinLockGuard<'_, T> {
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -56,7 +56,7 @@ impl<T> SpinLock<T> {
     }
 }
 
-struct SpinLockGuard<'a, T> {
+pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
 }
 
