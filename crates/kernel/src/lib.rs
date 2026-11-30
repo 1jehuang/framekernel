@@ -297,6 +297,35 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             pml4_a,
             pml4_b
         );
+
+        // M8b: Load & execute an ELF64 directly from CoW VFS inside a dedicated isolated PML4
+        let mut exec_vfs = vfs::CowVfs::new(1024 * 1024);
+        exec_vfs
+            .mkdir("/workspace", "bin")
+            .expect("M8b: mkdir /workspace/bin");
+        exec_vfs
+            .write_file("/workspace/bin", "hello", USERTEST_ELF)
+            .expect("M8b: write ELF into CoW VFS");
+        let vfs_elf = exec_vfs
+            .read_file("/workspace/bin", "hello")
+            .expect("M8b: read ELF from CoW VFS");
+        let exec_pml4 = hal::paging::create_user_pml4().expect("M8b: create isolated PML4");
+        hal::paging::switch_pml4(exec_pml4);
+        let exec_loaded = elf::load_elf64(&vfs_elf).expect("M8b: load VFS ELF64");
+        linux_abi::set_current_process(linux_abi::ProcessContext::new(99, exec_vfs));
+        let exec_status = hal::syscall::enter_user_mode(
+            exec_loaded.entry_rip,
+            exec_loaded.user_rsp,
+            linux_abi::handle_syscall,
+        );
+        elf::unload_elf(exec_loaded);
+        let _ = linux_abi::take_current_process();
+        hal::paging::switch_pml4(kernel_pml4);
+        assert_eq!(exec_status, 0, "M8b: VFS-loaded Ring 3 ELF64 failed");
+        kprintln!(
+            "[rust-kernel] M8b ok: executed ELF64 from CoW VFS in isolated PML4 {:#x} (status=0)",
+            exec_pml4
+        );
     }
 
     // M6d: Safe Ethernet/IPv4/UDP net stack self-test

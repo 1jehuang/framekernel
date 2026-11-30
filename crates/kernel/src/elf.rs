@@ -46,12 +46,20 @@ pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, &'static str> {
     if image[4] != ELFCLASS64 || image[5] != ELFDATA2LSB {
         return Err("unsupported ELF class/endianness");
     }
+    let e_type = read_u16(image, 16).ok_or("truncated ELF header")?;
+    let load_bias: u64 = match e_type {
+        2 => 0,                     // ET_EXEC
+        3 => 0x0000_0080_0000_0000, // ET_DYN (PIE)
+        _ => return Err("ELF is not ET_EXEC or ET_DYN"),
+    };
     let machine = read_u16(image, 18).ok_or("truncated ELF header")?;
     if machine != EM_X86_64 {
         return Err("ELF is not x86_64");
     }
 
-    let entry_rip = read_u64(image, 24).ok_or("missing e_entry")?;
+    let entry_rip = read_u64(image, 24)
+        .ok_or("missing e_entry")?
+        .wrapping_add(load_bias);
     let phoff = read_u64(image, 32).ok_or("missing e_phoff")? as usize;
     let phentsize = read_u16(image, 54).ok_or("missing e_phentsize")? as usize;
     let phnum = read_u16(image, 56).ok_or("missing e_phnum")? as usize;
@@ -75,7 +83,9 @@ pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, &'static str> {
         }
         let p_flags = read_u32(image, off + 4).ok_or("truncated p_flags")?;
         let p_offset = read_u64(image, off + 8).ok_or("truncated p_offset")? as usize;
-        let p_vaddr = read_u64(image, off + 16).ok_or("truncated p_vaddr")?;
+        let p_vaddr = read_u64(image, off + 16)
+            .ok_or("truncated p_vaddr")?
+            .wrapping_add(load_bias);
         let p_filesz = read_u64(image, off + 32).ok_or("truncated p_filesz")? as usize;
         let p_memsz = read_u64(image, off + 40).ok_or("truncated p_memsz")?;
 
