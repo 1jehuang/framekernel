@@ -1,8 +1,8 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/rust-kernel-icon-dark.svg">
-  <img src="assets/rust-kernel-icon.svg" alt="rust-kernel: a halftone nested frame and core" width="140">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/rust-kernel-icon-dark.png">
+  <img src="assets/rust-kernel-icon.png" alt="rust-kernel: a drafted nested frame and core" width="140">
 </picture>
 
 # rust-kernel
