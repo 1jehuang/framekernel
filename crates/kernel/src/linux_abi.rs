@@ -44,6 +44,7 @@ const SYS_EXIT: u64 = 60;
 const SYS_WAIT4: u64 = 61;
 const SYS_UNAME: u64 = 63;
 const SYS_FCNTL: u64 = 72;
+const SYS_FTRUNCATE: u64 = 77;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
 const SYS_GETUID: u64 = 102;
@@ -65,6 +66,7 @@ const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_UNLINKAT: u64 = 263;
+const SYS_READLINKAT: u64 = 267;
 const SYS_UNSHARE: u64 = 272;
 const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_PIPE2: u64 = 293;
@@ -181,6 +183,8 @@ impl ProcessContext {
             self.vfs
                 .write_file("/", &norm, &[])
                 .map_err(|e| e.to_errno())?;
+        } else if !writable && self.vfs.is_dir("/", &norm) {
+            // Allow opening directories read-only for `getdents64`.
         } else {
             // Verify existence
             self.vfs.read_file("/", &norm).map_err(|e| e.to_errno())?;
@@ -339,19 +343,21 @@ impl ProcessContext {
             SYS_ARCH_PRCTL => self.sys_arch_prctl(args.a1, args.a2),
             SYS_FUTEX => self.sys_futex(args.a1, args.a2, args.a3),
             SYS_SCHED_GETAFFINITY => self.sys_sched_getaffinity(args.a3),
-            SYS_GETDENTS64 => 0,
+            SYS_GETDENTS64 => self.sys_getdents64(args.a1 as usize, args.a2, args.a3 as usize),
             SYS_CLOCK_GETTIME => self.sys_clock_gettime(args.a2),
             SYS_EXIT | SYS_EXIT_GROUP => return SyscallAction::Exit(args.a1 as i32),
             SYS_EPOLL_CREATE1 => self.sys_epoll_create1(),
             SYS_EPOLL_CTL => self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32),
             SYS_EPOLL_WAIT => 0,
             SYS_UNAME => self.sys_uname(args.a1),
+            SYS_FTRUNCATE => self.sys_ftruncate(args.a1 as usize, args.a2 as usize),
             SYS_GETCWD => self.sys_getcwd(args.a1, args.a2 as usize),
             SYS_CHDIR => self.sys_chdir(args.a1),
             SYS_OPENAT => self.sys_openat(args.a1 as i64, args.a2, args.a3),
             SYS_MKDIRAT => self.sys_mkdirat(args.a1 as i64, args.a2),
             SYS_NEWFSTATAT => self.sys_newfstatat(args.a1 as i64, args.a2, args.a3),
             SYS_UNLINKAT => self.sys_unlinkat(args.a1 as i64, args.a2),
+            SYS_READLINKAT => self.sys_readlinkat(args.a2, args.a3, args.a4 as usize),
             SYS_UNSHARE => self.sys_unshare(args.a1),
             SYS_PIPE2 => self.sys_pipe2(args.a1),
             SYS_RENAMEAT2 => self.sys_renameat2(args.a1 as i64, args.a2, args.a3 as i64, args.a4),
@@ -645,10 +651,95 @@ impl ProcessContext {
     }
 
     fn sys_clock_gettime(&self, tp_ptr: u64) -> i64 {
-        let ts = [0u8; 16];
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static MONO_NS: AtomicU64 = AtomicU64::new(1_000_000_000);
+        let ns = MONO_NS.fetch_add(1_000, Ordering::Relaxed);
+        let secs = (ns / 1_000_000_000) as i64;
+        let nsec = (ns % 1_000_000_000) as i64;
+        let mut ts = [0u8; 16];
+        ts[0..8].copy_from_slice(&secs.to_le_bytes());
+        ts[8..16].copy_from_slice(&nsec.to_le_bytes());
         uaccess::copy_to_user(tp_ptr, &ts)
             .map(|()| 0)
             .unwrap_or_else(|e| e)
+    }
+
+    fn sys_ftruncate(&mut self, fd: usize, new_len: usize) -> i64 {
+        let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd).cloned() else {
+            return -EBADF;
+        };
+        self.vfs
+            .truncate_file("/", &path, new_len)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e.to_errno())
+    }
+
+    fn sys_readlinkat(&self, path_ptr: u64, buf_ptr: u64, bufsiz: usize) -> i64 {
+        let path = match Self::read_user_cstr(path_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if path == "/proc/self/exe" {
+            let target = b"/workspace/bin/rust-kernel";
+            let n = target.len().min(bufsiz);
+            return uaccess::copy_to_user(buf_ptr, &target[..n])
+                .map(|()| n as i64)
+                .unwrap_or_else(|e| e);
+        }
+        -2 // -ENOENT
+    }
+
+    fn sys_getdents64(&mut self, fd: usize, dirp: u64, count: usize) -> i64 {
+        let Some(Some(FdEntry::File {
+            path,
+            offset,
+            writable,
+        })) = self.fds.get(fd).cloned()
+        else {
+            return -EBADF;
+        };
+        let entries = match self.vfs.list_dir("/", &path) {
+            Ok(e) => e,
+            Err(e) => return e.to_errno(),
+        };
+        if offset >= entries.len() {
+            return 0;
+        }
+        let mut out = Vec::new();
+        let mut idx = offset;
+        while idx < entries.len() {
+            let name = entries[idx].as_bytes();
+            // struct linux_dirent64: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + name + NUL, 8B aligned
+            let reclen = (19 + name.len() + 1 + 7) & !7;
+            if out.len() + reclen > count {
+                break;
+            }
+            let d_ino = (idx as u64) + 2;
+            let d_off = (idx as u64) + 1;
+            let d_type: u8 = 8; // DT_REG
+            out.extend_from_slice(&d_ino.to_le_bytes());
+            out.extend_from_slice(&d_off.to_le_bytes());
+            out.extend_from_slice(&(reclen as u16).to_le_bytes());
+            out.push(d_type);
+            out.extend_from_slice(name);
+            out.push(0);
+            while out.len() % 8 != 0 {
+                out.push(0);
+            }
+            idx += 1;
+        }
+        if out.is_empty() {
+            return -EINVAL;
+        }
+        if let Err(e) = uaccess::copy_to_user(dirp, &out) {
+            return e;
+        }
+        self.fds[fd] = Some(FdEntry::File {
+            path,
+            offset: idx,
+            writable,
+        });
+        out.len() as i64
     }
 
     fn sys_getrandom(&mut self, buf_ptr: u64, count: u64) -> i64 {

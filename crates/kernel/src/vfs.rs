@@ -216,6 +216,17 @@ impl CowVfs {
                 ));
             }
             "/proc/meminfo" => return Ok(Arc::from(b"MemTotal:       2097152 kB\n".as_slice())),
+            "/proc/self/stat" => {
+                return Ok(Arc::from(
+                    b"1 (rust-kernel) R 0 1 1 0 -1 4194304 0 0 0 0 10 2 0 0 20 0 1 0 0 0 0\n"
+                        .as_slice(),
+                ));
+            }
+            "/sys/fs/cgroup/cpu.stat" => {
+                return Ok(Arc::from(
+                    b"usage_usec 1200\nuser_usec 1000\nsystem_usec 200\n".as_slice(),
+                ));
+            }
             _ => {}
         }
         match self.lookup_entry(&path) {
@@ -250,6 +261,13 @@ impl CowVfs {
 
     pub fn delta_bytes(&self) -> usize {
         self.delta_bytes
+    }
+
+    /// Truncate or zero-extend a file to `new_len` bytes.
+    pub fn truncate_file(&mut self, cwd: &str, raw: &str, new_len: usize) -> Result<(), VfsError> {
+        let mut data = self.read_file(cwd, raw)?.to_vec();
+        data.resize(new_len, 0);
+        self.write_file(cwd, raw, &data)
     }
 
     /// Helper to list direct child names of a directory (useful for tests & `getdents64`).
