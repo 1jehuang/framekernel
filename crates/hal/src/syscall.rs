@@ -34,6 +34,7 @@ mod x86_64 {
     const IA32_STAR: u32 = 0xC000_0081;
     const IA32_LSTAR: u32 = 0xC000_0082;
     const IA32_FMASK: u32 = 0xC000_0084;
+    const IA32_FS_BASE: u32 = 0xC000_0100;
     const EFER_SCE: u64 = 1 << 0;
 
     /// GDT selectors matching `crates/hal/src/trap.rs`:
@@ -231,12 +232,27 @@ mod x86_64 {
         );
     }
 
+    pub fn write_fs_base(addr: u64) {
+        // SAFETY: Writing IA32_FS_BASE in ring 0 sets the userspace TLS base pointer.
+        unsafe {
+            wrmsr(IA32_FS_BASE, addr);
+        }
+    }
+
     pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -> i32 {
         init();
         HANDLER_FN.store(handler as usize, Ordering::Release);
         // SAFETY: `entry_rip` and `user_rsp` are mapped with USER permissions in the active page table.
         unsafe { enter_user_trampoline(entry_rip, user_rsp) }
     }
+}
+
+/// Set the x86_64 `FS.base` MSR for userspace thread-local storage (`arch_prctl(ARCH_SET_FS)`).
+pub fn write_fs_base(addr: u64) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    x86_64::write_fs_base(addr);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = addr;
 }
 
 /// Initialize `syscall`/`sysretq` MSRs.

@@ -4,10 +4,12 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use hal::mm::SpinLock;
-use hal::syscall::{SyscallAction, SyscallArgs};
-use hal::uaccess;
+use hal::mm::{self, SpinLock};
+use hal::paging::{self, PageFlags};
+use hal::syscall::{self, SyscallAction, SyscallArgs};
+use hal::{PAGE_SIZE, uaccess};
 
+use crate::rng::SandboxRng;
 use crate::vfs::CowVfs;
 
 // Linux x86_64 syscall numbers
@@ -15,25 +17,44 @@ const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_CLOSE: u64 = 3;
 const SYS_LSEEK: u64 = 8;
+const SYS_MMAP: u64 = 9;
+const SYS_MUNMAP: u64 = 11;
+const SYS_BRK: u64 = 12;
+const SYS_WRITEV: u64 = 20;
 const SYS_GETPID: u64 = 39;
 const SYS_EXIT: u64 = 60;
 const SYS_UNAME: u64 = 63;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
+const SYS_GETUID: u64 = 102;
+const SYS_GETGID: u64 = 104;
+const SYS_GETEUID: u64 = 107;
+const SYS_GETEGID: u64 = 108;
+const SYS_ARCH_PRCTL: u64 = 158;
+const SYS_GETTID: u64 = 186;
+const SYS_SET_TID_ADDRESS: u64 = 218;
+const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_UNLINKAT: u64 = 263;
 const SYS_PIPE2: u64 = 293;
+const SYS_GETRANDOM: u64 = 318;
 
 // Linux errno values
 const EBADF: i64 = 9;
+const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 const EMFILE: i64 = 24;
 const EPIPE: i64 = 32;
 const ERANGE: i64 = 34;
 const ENOSYS: i64 = 38;
+
+const ARCH_SET_FS: u64 = 0x1002;
+const MAP_ANONYMOUS: u64 = 0x20;
+const USER_BRK_BASE: u64 = 0x0000_0080_0100_0000;
+const USER_MMAP_BASE: u64 = 0x0000_0080_1000_0000;
 
 // Linux open flags
 const O_CREAT: u64 = 0x40;
@@ -59,11 +80,14 @@ enum FdEntry {
     PipeWrite(Arc<SpinLock<PipeBuf>>),
 }
 
-/// Per-process Linux ABI state (isolated CoW VFS, cwd, and FD table).
+/// Per-process Linux ABI state (isolated CoW VFS, CSPRNG, brk/mmap, cwd, and FD table).
 pub struct ProcessContext {
     pub pid: i64,
     pub cwd: String,
     pub vfs: CowVfs,
+    pub rng: SandboxRng,
+    brk_cur: u64,
+    mmap_next: u64,
     fds: Vec<Option<FdEntry>>,
 }
 
@@ -76,6 +100,9 @@ impl ProcessContext {
             pid,
             cwd: String::from("/workspace"),
             vfs,
+            rng: SandboxRng::from_hardware(),
+            brk_cur: USER_BRK_BASE,
+            mmap_next: USER_MMAP_BASE,
             fds,
         }
     }
@@ -245,7 +272,14 @@ impl ProcessContext {
                 .map(|()| 0)
                 .unwrap_or_else(|e| e),
             SYS_LSEEK => self.sys_lseek(args.a1 as usize, args.a2 as i64, args.a3 as u32),
-            SYS_GETPID => self.pid,
+            SYS_MMAP => self.sys_mmap(args.a1, args.a2, args.a3, args.a4),
+            SYS_MUNMAP => self.sys_munmap(args.a1, args.a2),
+            SYS_BRK => self.sys_brk(args.a1),
+            SYS_WRITEV => self.sys_writev(args.a1, args.a2, args.a3),
+            SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => self.pid,
+            SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
+            SYS_ARCH_PRCTL => self.sys_arch_prctl(args.a1, args.a2),
+            SYS_CLOCK_GETTIME => self.sys_clock_gettime(args.a2),
             SYS_EXIT | SYS_EXIT_GROUP => return SyscallAction::Exit(args.a1 as i32),
             SYS_UNAME => self.sys_uname(args.a1),
             SYS_GETCWD => self.sys_getcwd(args.a1, args.a2 as usize),
@@ -254,6 +288,7 @@ impl ProcessContext {
             SYS_MKDIRAT => self.sys_mkdirat(args.a1 as i64, args.a2),
             SYS_UNLINKAT => self.sys_unlinkat(args.a1 as i64, args.a2),
             SYS_PIPE2 => self.sys_pipe2(args.a1),
+            SYS_GETRANDOM => self.sys_getrandom(args.a1, args.a2),
             _ => -ENOSYS,
         };
         SyscallAction::Return(ret)
@@ -434,6 +469,108 @@ impl ProcessContext {
             return e;
         }
         0
+    }
+
+    fn sys_brk(&mut self, addr: u64) -> i64 {
+        if addr == 0 || addr < USER_BRK_BASE {
+            return self.brk_cur as i64;
+        }
+        let old_end = (self.brk_cur + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let new_end = (addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let mut page = old_end;
+        while page < new_end {
+            let Some(frame) = mm::alloc_frame() else {
+                return self.brk_cur as i64;
+            };
+            mm::zero_frame(frame);
+            if paging::map_4k(page, frame, PageFlags::USER_RW).is_err() {
+                mm::dealloc_frame(frame);
+                return self.brk_cur as i64;
+            }
+            page += PAGE_SIZE;
+        }
+        self.brk_cur = addr;
+        self.brk_cur as i64
+    }
+
+    fn sys_mmap(&mut self, _addr: u64, len: u64, _prot: u64, flags: u64) -> i64 {
+        if len == 0 || (flags & MAP_ANONYMOUS) == 0 {
+            return -EINVAL;
+        }
+        let pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
+        let base = self.mmap_next;
+        for i in 0..pages {
+            let Some(frame) = mm::alloc_frame() else {
+                return -ENOMEM;
+            };
+            mm::zero_frame(frame);
+            if paging::map_4k(base + i * PAGE_SIZE, frame, PageFlags::USER_RW).is_err() {
+                mm::dealloc_frame(frame);
+                return -ENOMEM;
+            }
+        }
+        self.mmap_next = base + pages * PAGE_SIZE;
+        base as i64
+    }
+
+    fn sys_munmap(&mut self, addr: u64, len: u64) -> i64 {
+        if addr % PAGE_SIZE != 0 || len == 0 {
+            return -EINVAL;
+        }
+        let pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
+        for i in 0..pages {
+            if let Some(frame) = paging::unmap_4k(addr + i * PAGE_SIZE) {
+                mm::dealloc_frame(frame);
+            }
+        }
+        0
+    }
+
+    fn sys_writev(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
+        let count = (iovcnt as usize).min(64);
+        let mut total = 0i64;
+        for i in 0..count {
+            let mut iov = [0u8; 16];
+            if let Err(e) = uaccess::copy_from_user(iov_ptr + (i as u64) * 16, &mut iov) {
+                return if total > 0 { total } else { e };
+            }
+            let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
+            let len = u64::from_le_bytes(iov[8..16].try_into().unwrap());
+            if len == 0 {
+                continue;
+            }
+            let n = self.sys_write(fd, base, len);
+            if n < 0 {
+                return if total > 0 { total } else { n };
+            }
+            total += n;
+        }
+        total
+    }
+
+    fn sys_arch_prctl(&self, code: u64, addr: u64) -> i64 {
+        if code == ARCH_SET_FS {
+            syscall::write_fs_base(addr);
+            0
+        } else {
+            -EINVAL
+        }
+    }
+
+    fn sys_clock_gettime(&self, tp_ptr: u64) -> i64 {
+        let ts = [0u8; 16];
+        uaccess::copy_to_user(tp_ptr, &ts)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e)
+    }
+
+    fn sys_getrandom(&mut self, buf_ptr: u64, count: u64) -> i64 {
+        let len = (count as usize).min(256);
+        let mut kbuf = alloc::vec![0u8; len];
+        self.rng.fill_bytes(&mut kbuf);
+        uaccess::copy_to_user(buf_ptr, &kbuf)
+            .map(|()| len as i64)
+            .unwrap_or_else(|e| e)
     }
 }
 
