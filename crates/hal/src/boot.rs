@@ -1,7 +1,10 @@
 //! Normalized boot handoff data passed from the bootloader to `kernel::kmain`.
 
 pub const PAGE_SIZE: u64 = 4096;
+#[cfg(not(kani))]
 pub const MAX_MEMORY_REGIONS: usize = 128;
+#[cfg(kani)]
+pub const MAX_MEMORY_REGIONS: usize = 4;
 
 /// A contiguous range of usable physical RAM (4 KiB page-aligned).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

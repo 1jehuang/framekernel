@@ -81,7 +81,10 @@ impl<T> Drop for SpinLockGuard<'_, T> {
     }
 }
 
+#[cfg(not(kani))]
 const MAX_RECYCLED_FRAMES: usize = 4096;
+#[cfg(kani)]
+const MAX_RECYCLED_FRAMES: usize = 16;
 
 /// Region-backed physical frame allocator with O(1) recycled free stack.
 pub struct FrameAllocator {
@@ -423,7 +426,7 @@ impl FreeListHeap {
 pub struct LockedHeap(SpinLock<FreeListHeap>);
 
 impl LockedHeap {
-    const fn empty() -> Self {
+    pub const fn empty() -> Self {
         Self(SpinLock::new(FreeListHeap::empty()))
     }
 
