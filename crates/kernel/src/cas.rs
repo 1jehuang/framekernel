@@ -15,25 +15,36 @@ use alloc::sync::Arc;
 pub struct CasDigest(pub [u64; 4]);
 
 impl CasDigest {
+    /// Fast 4-lane 64-bit word-at-a-time content digest (32 bytes/iter, `#![forbid(unsafe_code)]`).
     pub fn of(data: &[u8]) -> Self {
-        let mut h = [
-            0xcbf2_9ce4_8422_2325u64,
-            0x8422_2325_cbf2_9ce4u64,
-            0x1000_0000_01b3_a5c7u64,
-            0x9e37_79b9_7f4a_7c15u64,
-        ];
-        for (i, &b) in data.iter().enumerate() {
-            let lane = i & 3;
-            h[lane] ^= b as u64;
-            h[lane] = h[lane].wrapping_mul(0x0000_0100_0000_01b3);
-            h[lane] = h[lane].rotate_left(13);
+        const P0: u64 = 0x9e37_79b9_7f4a_7c15;
+        const P1: u64 = 0xbf58_476d_1ce4_e5b9;
+        let mut h0: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h1: u64 = 0x8422_2325_cbf2_9ce4;
+        let mut h2: u64 = 0x1000_0000_01b3_a5c7;
+        let mut h3: u64 = 0x9e37_79b9_7f4a_7c15;
+
+        let mut chunks = data.chunks_exact(32);
+        for chunk in &mut chunks {
+            let w0 = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+            let w3 = u64::from_le_bytes(chunk[24..32].try_into().unwrap());
+            h0 = (h0 ^ w0).wrapping_mul(P0).rotate_left(27);
+            h1 = (h1 ^ w1).wrapping_mul(P1).rotate_left(31);
+            h2 = (h2 ^ w2).wrapping_mul(P0).rotate_left(29);
+            h3 = (h3 ^ w3).wrapping_mul(P1).rotate_left(33);
         }
-        // Final length mixing across all 4 lanes.
+        let mut h = [h0, h1, h2, h3];
+        for (i, &b) in chunks.remainder().iter().enumerate() {
+            let lane = i & 3;
+            h[lane] = (h[lane] ^ (b as u64)).wrapping_mul(P0).rotate_left(13);
+        }
         let len = data.len() as u64;
-        for lane in 0..4 {
-            h[lane] ^= len.wrapping_add(lane as u64);
-            h[lane] = h[lane].wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            h[lane] ^= h[lane] >> 31;
+        for (lane, val) in h.iter_mut().enumerate() {
+            *val ^= len.wrapping_add(lane as u64);
+            *val = val.wrapping_mul(P0);
+            *val ^= *val >> 31;
         }
         Self(h)
     }
