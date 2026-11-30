@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), no_std)]
 
+pub mod acpi;
 pub mod boot;
 pub mod mm;
 pub mod trap;

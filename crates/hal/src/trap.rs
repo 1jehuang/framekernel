@@ -11,8 +11,12 @@ mod x86_64 {
     const KERNEL_DS: u16 = 0x10;
     const TSS_SEL: u16 = 0x28;
     const DOUBLE_FAULT_IST_INDEX: u8 = 1;
+    const LAPIC_TIMER_VECTOR: u8 = 0x20;
+    const LAPIC_SPURIOUS_VECTOR: u8 = 0xFF;
 
     static BREAKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
+    static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
+    static LAPIC_BASE: AtomicU64 = AtomicU64::new(0xFEE0_0000);
 
     #[repr(C, packed)]
     struct DescriptorTablePointer {
@@ -158,6 +162,47 @@ mod x86_64 {
     }
 
     #[unsafe(naked)]
+    unsafe extern "C" fn isr_lapic_timer() {
+        naked_asm!(
+            "push rax",
+            "push rcx",
+            "push rdx",
+            "push rsi",
+            "push rdi",
+            "push r8",
+            "push r9",
+            "push r10",
+            "push r11",
+            "call {handler}",
+            "pop r11",
+            "pop r10",
+            "pop r9",
+            "pop r8",
+            "pop rdi",
+            "pop rsi",
+            "pop rdx",
+            "pop rcx",
+            "pop rax",
+            "iretq",
+            handler = sym handle_lapic_timer,
+        );
+    }
+
+    extern "C" fn handle_lapic_timer() {
+        TIMER_TICKS.fetch_add(1, Ordering::SeqCst);
+        let base = LAPIC_BASE.load(Ordering::Relaxed);
+        // SAFETY: Writing 0 to LAPIC EOI register (offset 0xB0) acknowledges the timer IRQ.
+        unsafe {
+            core::ptr::write_volatile((base + 0xB0) as *mut u32, 0);
+        }
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "C" fn isr_spurious() {
+        naked_asm!("iretq");
+    }
+
+    #[unsafe(naked)]
     unsafe extern "C" fn isr_double_fault() {
         naked_asm!(
             "pop rdi", // error code (always 0)
@@ -269,6 +314,10 @@ mod x86_64 {
             );
             IDT.0[13] = IdtEntry::interrupt_gate(isr_general_protection as *const () as usize, 0);
             IDT.0[14] = IdtEntry::interrupt_gate(isr_page_fault as *const () as usize, 0);
+            IDT.0[LAPIC_TIMER_VECTOR as usize] =
+                IdtEntry::interrupt_gate(isr_lapic_timer as *const () as usize, 0);
+            IDT.0[LAPIC_SPURIOUS_VECTOR as usize] =
+                IdtEntry::interrupt_gate(isr_spurious as *const () as usize, 0);
 
             let idt_ptr = DescriptorTablePointer {
                 limit: (core::mem::size_of::<Idt>() - 1) as u16,
@@ -284,6 +333,46 @@ mod x86_64 {
             asm!("int3", options(nomem, nostack));
         }
         BREAKPOINT_COUNT.load(Ordering::SeqCst)
+    }
+
+    pub fn lapic_timer_selftest(lapic_addr: u64, target_ticks: u64) -> u64 {
+        LAPIC_BASE.store(lapic_addr, Ordering::Relaxed);
+        TIMER_TICKS.store(0, Ordering::SeqCst);
+
+        // SAFETY: Under UEFI identity mapping, `lapic_addr` is the Local APIC MMIO page.
+        // We mask legacy 8259 PIC IRQs, enable the LAPIC SVR, configure the periodic timer,
+        // wait for `target_ticks` interrupts, then mask the timer and disable interrupts.
+        unsafe {
+            // Mask all legacy 8259 PIC IRQs so only LAPIC interrupts fire.
+            asm!("out 0x21, al", in("al") 0xFFu8, options(nomem, nostack, preserves_flags));
+            asm!("out 0xA1, al", in("al") 0xFFu8, options(nomem, nostack, preserves_flags));
+
+            let svr = (lapic_addr + 0xF0) as *mut u32;
+            let lvt_timer = (lapic_addr + 0x320) as *mut u32;
+            let init_count = (lapic_addr + 0x380) as *mut u32;
+            let div_config = (lapic_addr + 0x3E0) as *mut u32;
+
+            // Enable LAPIC + set spurious vector 0xFF.
+            core::ptr::write_volatile(svr, 0x100 | (LAPIC_SPURIOUS_VECTOR as u32));
+            // Divide by 16.
+            core::ptr::write_volatile(div_config, 0x3);
+            // Periodic mode (bit 17) on vector 0x20.
+            core::ptr::write_volatile(lvt_timer, (1 << 17) | (LAPIC_TIMER_VECTOR as u32));
+            // Initial count (fast enough for ~ms ticks in QEMU).
+            core::ptr::write_volatile(init_count, 0x1_0000);
+
+            asm!("sti", options(nomem, nostack, preserves_flags));
+            while TIMER_TICKS.load(Ordering::SeqCst) < target_ticks {
+                asm!("hlt", options(nomem, nostack, preserves_flags));
+            }
+            asm!("cli", options(nomem, nostack, preserves_flags));
+
+            // Mask timer (bit 16) and zero initial count.
+            core::ptr::write_volatile(lvt_timer, 1 << 16);
+            core::ptr::write_volatile(init_count, 0);
+        }
+
+        TIMER_TICKS.load(Ordering::SeqCst)
     }
 }
 
@@ -301,6 +390,19 @@ pub fn trigger_breakpoint_selftest() -> u64 {
     }
     #[cfg(not(all(target_arch = "x86_64", not(test))))]
     {
+        0
+    }
+}
+
+/// Enable the Local APIC periodic timer, wait for `target_ticks` interrupts, and return total ticks.
+pub fn lapic_timer_selftest(lapic_addr: u64, target_ticks: u64) -> u64 {
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    {
+        x86_64::lapic_timer_selftest(lapic_addr, target_ticks)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    {
+        let _ = (lapic_addr, target_ticks);
         0
     }
 }

@@ -68,6 +68,21 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     let s = String::from("rust-kernel-heap-ok");
     assert_eq!(s.as_str(), "rust-kernel-heap-ok");
 
-    kprintln!("[rust-kernel] M1a+M1b+M1c self-tests passed; exiting QEMU cleanly");
+    // ACPI MADT CPU topology discovery + LAPIC periodic timer self-test.
+    let rsdp = boot_info.rsdp_addr.expect("ACPI RSDP required");
+    let topo = hal::acpi::parse_topology(rsdp).expect("ACPI MADT parse failed");
+    kprintln!(
+        "[rust-kernel] ACPI MADT ok: {} CPUs (APIC IDs {:?}), LAPIC @ {:#x}",
+        topo.cpu_count,
+        topo.apic_ids(),
+        topo.lapic_addr,
+    );
+    assert!(topo.cpu_count >= 1, "expected at least 1 CPU in MADT");
+
+    let ticks = hal::trap::lapic_timer_selftest(topo.lapic_addr, 5);
+    kprintln!("[rust-kernel] LAPIC timer ok: received {ticks} ticks");
+    assert!(ticks >= 5, "expected >= 5 LAPIC timer ticks");
+
+    kprintln!("[rust-kernel] M1 self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)
 }
