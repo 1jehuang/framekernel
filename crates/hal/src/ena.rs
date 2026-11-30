@@ -25,6 +25,58 @@ const ENA_REG_ACQ_CAPS: usize = 0x28;
 const ENA_REG_DEV_CTL: usize = 0x54;
 const ENA_REG_DEV_STS: usize = 0x58;
 
+/// ENA I/O ring depth (power of 2 for zero-cost masking).
+pub const ENA_RING_DEPTH: usize = 64;
+
+/// Pure-logic ENA TX/RX ring state (Kani-verifiable index & bounds invariants).
+#[derive(Clone, Copy, Debug)]
+pub struct EnaRingState {
+    pub head: usize,
+    pub tail: usize,
+    pub phase: bool,
+}
+
+impl EnaRingState {
+    pub const fn new() -> Self {
+        Self {
+            head: 0,
+            tail: 0,
+            phase: true,
+        }
+    }
+
+    /// Advance tail by 1 slot modulo `ENA_RING_DEPTH`, flipping phase on wrap.
+    #[inline]
+    pub fn push_slot(&mut self) -> Option<usize> {
+        let next = (self.tail + 1) & (ENA_RING_DEPTH - 1);
+        if next == self.head {
+            return None; // ring full
+        }
+        let slot = self.tail;
+        self.tail = next;
+        if next == 0 {
+            self.phase = !self.phase;
+        }
+        Some(slot)
+    }
+
+    /// Reclaim 1 completed slot from head modulo `ENA_RING_DEPTH`.
+    #[inline]
+    pub fn pop_slot(&mut self) -> Option<usize> {
+        if self.head == self.tail {
+            return None; // ring empty
+        }
+        let slot = self.head;
+        self.head = (self.head + 1) & (ENA_RING_DEPTH - 1);
+        Some(slot)
+    }
+
+    #[inline]
+    pub fn pending(&self) -> usize {
+        self.tail.wrapping_sub(self.head) & (ENA_RING_DEPTH - 1)
+    }
+}
+
 /// Probed AWS ENA controller info.
 #[derive(Clone, Copy, Debug)]
 pub struct EnaInfo {

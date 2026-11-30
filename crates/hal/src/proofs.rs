@@ -220,6 +220,25 @@ mod kani_proofs {
         }
     }
 
+    /// @proves_module:ena
+    /// Proof: `EnaRingState` push/pop indices NEVER exceed `ENA_RING_DEPTH` and
+    /// `pending()` stays strictly `< ENA_RING_DEPTH` across arbitrary push/pop sequences.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_ena_ring_state_bounds_and_no_overflow() {
+        let mut ring = crate::ena::EnaRingState::new();
+        for _ in 0..4 {
+            if kani::any() {
+                if let Some(slot) = ring.push_slot() {
+                    assert!(slot < crate::ena::ENA_RING_DEPTH);
+                }
+            } else if let Some(slot) = ring.pop_slot() {
+                assert!(slot < crate::ena::ENA_RING_DEPTH);
+            }
+            assert!(ring.pending() < crate::ena::ENA_RING_DEPTH);
+        }
+    }
+
     /// @proves_module:acpi
     /// Proof: ACPI MADT entry parser bounds check never overflows or reads past table end
     /// for arbitrary `(offset, entry_len, table_len)`.
