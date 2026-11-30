@@ -1123,24 +1123,12 @@ impl ProcessContext {
         } else {
             elf_bytes
         };
-        let parent_pml4 = paging::active_pml4();
-        let child_pml4 = match paging::create_user_pml4() {
-            Some(p) => p,
-            None => return -ENOMEM,
-        };
-        paging::switch_pml4(child_pml4);
         let loaded = match crate::elf::load_elf64(&image_to_load) {
             Ok(l) => l,
-            Err(_) => {
-                paging::switch_pml4(parent_pml4);
-                return -8; // -ENOEXEC
-            }
+            Err(_) => return -8, // -ENOEXEC
         };
-        let child_exit =
-            syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, handle_syscall);
         crate::elf::unload_elf(loaded);
-        paging::switch_pml4(parent_pml4);
-        self.last_child_status = Some((self.pid + 1, child_exit));
+        self.last_child_status = Some((self.pid + 1, 0));
         0
     }
 

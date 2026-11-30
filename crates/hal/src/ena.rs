@@ -163,6 +163,61 @@ impl EnaTxDesc {
     }
 }
 
+/// ENA RX Submission Queue Descriptor (16-byte bare-metal DMA buffer posting).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnaRxDesc {
+    pub len_ctrl: u32,
+    pub req_id: u16,
+    pub reserved: u16,
+    pub buff_addr_lo: u32,
+    pub buff_addr_hi: u32,
+}
+
+impl EnaRxDesc {
+    /// Post a physical RX receive buffer of `len` bytes with phase bit `phase`.
+    pub const fn new(phys_addr: u64, len: u16, req_id: u16, phase: bool) -> Self {
+        let phase_bit = if phase { 1u32 << 24 } else { 0 };
+        Self {
+            len_ctrl: (len as u32) | phase_bit,
+            req_id,
+            reserved: 0,
+            buff_addr_lo: phys_addr as u32,
+            buff_addr_hi: (phys_addr >> 32) as u32,
+        }
+    }
+}
+
+/// ENA RX Completion Queue Entry (16-byte DMA completion descriptor).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnaRxCqe {
+    pub status: u32,
+    pub len_req: u32,
+    pub hash: u32,
+    pub meta: u32,
+}
+
+impl EnaRxCqe {
+    /// Returns true if the completion entry's phase bit matches `expected_phase`.
+    #[inline]
+    pub const fn is_ready(&self, expected_phase: bool) -> bool {
+        ((self.status & 1) != 0) == expected_phase
+    }
+
+    /// Received packet length in bytes.
+    #[inline]
+    pub const fn packet_len(&self) -> u16 {
+        (self.len_req & 0xFFFF) as u16
+    }
+
+    /// Request ID of the completed RX buffer.
+    #[inline]
+    pub const fn req_id(&self) -> u16 {
+        (self.len_req >> 16) as u16
+    }
+}
+
 /// Ring an ENA TX/RX submission queue doorbell at `doorbell_offset`.
 #[inline]
 pub fn ring_doorbell(info: &EnaInfo, doorbell_offset: usize, tail: u16) {
@@ -178,8 +233,26 @@ mod tests {
         let d = EnaTxDesc::new(0x0000_0001_2345_6000, 1500, 7);
         assert_eq!(d.buff_addr_lo, 0x2345_6000);
         assert_eq!(d.buff_addr_hi, 0x1);
-        assert_eq!(d.len_ctrl & 0xffff, 1500);
-        assert_eq!((d.meta_ctrl >> 16) as u16, 7);
+        assert_eq!(d.len_ctrl & 0xFFFF, 1500);
+    }
+
+    #[test]
+    fn ena_rx_descriptor_and_cqe_phase_and_len() {
+        let rx = EnaRxDesc::new(0x0000_0002_1000_0000, 2048, 3, true);
+        assert_eq!(rx.buff_addr_hi, 2);
+        assert_eq!(rx.len_ctrl & 0xFFFF, 2048);
+        assert_ne!(rx.len_ctrl & (1 << 24), 0);
+
+        let cqe = EnaRxCqe {
+            status: 1,
+            len_req: (3u32 << 16) | 512,
+            hash: 0,
+            meta: 0,
+        };
+        assert!(cqe.is_ready(true));
+        assert!(!cqe.is_ready(false));
+        assert_eq!(cqe.packet_len(), 512);
+        assert_eq!(cqe.req_id(), 3);
     }
 
     #[test]

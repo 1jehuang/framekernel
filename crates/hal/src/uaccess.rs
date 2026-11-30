@@ -111,6 +111,7 @@ mod tests {
         assert!(!is_valid_user_range(0xFFFF_8000_0000_0000, 16));
         assert!(!is_valid_user_range(USER_MAX - 8, 16));
         assert!(!is_valid_user_range(u64::MAX, 1));
-        assert!(is_valid_user_range(0x40_0000, 4096));
+        assert!(!is_valid_user_range(0x40_0000, 4096));
+        assert!(is_valid_user_range(USER_MIN, 4096));
     }
 }
