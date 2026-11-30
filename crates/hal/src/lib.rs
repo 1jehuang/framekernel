@@ -2,6 +2,7 @@
 
 pub mod acpi;
 pub mod boot;
+pub mod context;
 pub mod ena;
 pub mod mitigation;
 pub mod mm;

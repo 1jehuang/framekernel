@@ -102,6 +102,13 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         );
     }
 
+    // M6c: Live callee-saved kernel context switch self-test
+    assert!(
+        hal::context::selftest(),
+        "M6c: context switch selftest failed"
+    );
+    kprintln!("[rust-kernel] M6c ok: x86_64 callee-saved context switch verified");
+
     let ticks = hal::trap::lapic_timer_selftest(topo.lapic_addr, 5);
     kprintln!("[rust-kernel] LAPIC timer ok: received {ticks} ticks");
     assert!(ticks >= 5, "expected >= 5 LAPIC timer ticks");
