@@ -108,4 +108,17 @@ mod kani_proofs {
         assert!(depth <= 6);
         assert!(!has_dotdot, "normalized VFS path must never contain '..'");
     }
+
+    /// Proof: `SandboxRng::reseed_on_fork()` always advances `fork_epoch` and produces
+    /// a strictly distinct state from the parent CSPRNG before returning to userspace.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_fork_rng_reseed_advances_epoch_and_diverges() {
+        let mut parent = crate::rng::SandboxRng::from_hardware();
+        let mut child = parent.clone();
+        let before_epoch = child.fork_epoch();
+        child.reseed_on_fork();
+        assert_eq!(child.fork_epoch(), before_epoch.wrapping_add(1));
+        assert_ne!(parent.next_u64(), child.next_u64());
+    }
 }
