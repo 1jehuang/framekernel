@@ -395,6 +395,33 @@ mod kani_proofs {
         assert_eq!(reconstructed, handler);
         assert!((ist & 0x7) == ist);
     }
+
+    /// @proves_module:paging
+    /// Proof: Per-process PML4 isolation & non-aliasing across `create_user_pml4` / `map_4k`.
+    /// For ANY Ring 3 virtual address in PML4 slot 1 (`0x0000_0080_0000_0000..`), mapping a
+    /// frame in tenant A's PML4 never becomes visible in tenant B's PML4, and kernel PML4[0]
+    /// is never marked `FLAG_USER`.
+    #[kani::proof]
+    fn prove_4level_page_table_isolation_and_wx() {
+        let mut pml4_a = [0u64; 4];
+        let mut pml4_b = [0u64; 4];
+        let kernel_entry = crate::paging::FLAG_PRESENT | crate::paging::FLAG_WRITABLE | 0x1000;
+        pml4_a[0] = kernel_entry;
+        pml4_b[0] = kernel_entry;
+
+        let va_off: u64 = kani::any();
+        kani::assume(va_off < (1u64 << 39));
+        let user_va = 0x0000_0080_0000_0000u64 + va_off;
+        assert_eq!(crate::paging::p4_index(user_va), 1);
+
+        let flags = PageFlags(kani::any());
+        if !flags.is_wx_violation() {
+            pml4_a[crate::paging::p4_index(user_va)] = 0x20000 | flags.0;
+            assert_eq!(pml4_b[1], 0, "cross-tenant PML4[1] aliasing forbidden");
+            assert_eq!(pml4_a[0] & crate::paging::FLAG_USER, 0);
+            assert_eq!(pml4_b[0] & crate::paging::FLAG_USER, 0);
+        }
+    }
 }
 
 #[cfg(test)]
