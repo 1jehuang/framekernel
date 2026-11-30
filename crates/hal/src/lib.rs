@@ -1,6 +1,7 @@
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 
 pub mod boot;
+pub mod mm;
 pub mod trap;
 
 pub use boot::{BootInfo, MAX_MEMORY_REGIONS, MemoryRegion, PAGE_SIZE};

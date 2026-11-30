@@ -1,6 +1,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 use hal::{BootInfo, kprintln};
 
 /// Main entry point for the safe Rust core kernel.
@@ -33,6 +38,36 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     let bp_count = hal::trap::trigger_breakpoint_selftest();
     assert_eq!(bp_count, 1, "expected #BP handler to run once");
 
-    kprintln!("[rust-kernel] M1a+M1b self-tests passed; exiting QEMU cleanly");
+    // Initialize physical frame allocator and 4 MiB kernel heap (1024 * 4 KiB).
+    let (total_frames, heap_pages) = hal::mm::init(boot_info, 1024);
+    kprintln!(
+        "[rust-kernel] mm init ok: {} total frames ({} MiB), {} MiB kernel heap",
+        total_frames,
+        (total_frames * hal::PAGE_SIZE) / (1024 * 1024),
+        (heap_pages * hal::PAGE_SIZE) / (1024 * 1024),
+    );
+
+    // Frame alloc/dealloc/reuse self-test.
+    let f1 = hal::mm::alloc_frame().expect("alloc frame 1");
+    let f2 = hal::mm::alloc_frame().expect("alloc frame 2");
+    assert_ne!(f1.addr, f2.addr);
+    hal::mm::dealloc_frame(f1);
+    let f3 = hal::mm::alloc_frame().expect("alloc frame 3");
+    assert_eq!(f3.addr, f1.addr, "expected recycled frame reuse");
+    hal::mm::dealloc_frame(f2);
+    hal::mm::dealloc_frame(f3);
+
+    // Kernel heap (`alloc`) self-test inside `#![forbid(unsafe_code)]`.
+    let b = Box::new(0xDEAD_BEEFu64);
+    assert_eq!(*b, 0xDEAD_BEEF);
+    let mut v: Vec<u64> = Vec::with_capacity(64);
+    for i in 0..64 {
+        v.push(i * i);
+    }
+    assert_eq!(v[63], 63 * 63);
+    let s = String::from("rust-kernel-heap-ok");
+    assert_eq!(s.as_str(), "rust-kernel-heap-ok");
+
+    kprintln!("[rust-kernel] M1a+M1b+M1c self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)
 }

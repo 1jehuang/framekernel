@@ -1,0 +1,473 @@
+//! Physical 4 KiB frame allocator and `#[global_allocator]` kernel heap.
+
+use core::alloc::{GlobalAlloc, Layout};
+use core::cell::UnsafeCell;
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::boot::{BootInfo, MAX_MEMORY_REGIONS, MemoryRegion, PAGE_SIZE};
+
+/// Minimum physical address we will hand out (skip low 1 MiB legacy/BIOS area).
+const MIN_ALLOC_ADDR: u64 = 0x10_0000;
+
+/// A 4 KiB-aligned physical memory frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PhysFrame {
+    pub addr: u64,
+}
+
+impl PhysFrame {
+    #[inline]
+    pub const fn new(addr: u64) -> Option<Self> {
+        if addr % PAGE_SIZE == 0 {
+            Some(Self { addr })
+        } else {
+            None
+        }
+    }
+}
+
+/// Simple spinlock for early single-core / SMP-safe allocator access.
+struct SpinLock<T> {
+    locked: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: SpinLock enforces mutual exclusion via atomic compare-exchange.
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+
+impl<T> SpinLock<T> {
+    const fn new(data: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    fn lock(&self) -> SpinLockGuard<'_, T> {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        SpinLockGuard { lock: self }
+    }
+}
+
+struct SpinLockGuard<'a, T> {
+    lock: &'a SpinLock<T>,
+}
+
+impl<T> core::ops::Deref for SpinLockGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: Guard holds the spinlock exclusively.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> core::ops::DerefMut for SpinLockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: Guard holds the spinlock exclusively.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for SpinLockGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
+const MAX_RECYCLED_FRAMES: usize = 4096;
+
+/// Region-backed physical frame allocator with O(1) recycled free stack.
+pub struct FrameAllocator {
+    regions: [MemoryRegion; MAX_MEMORY_REGIONS],
+    region_count: usize,
+    recycled: [u64; MAX_RECYCLED_FRAMES],
+    recycled_count: usize,
+    allocated_frames: u64,
+    total_frames: u64,
+}
+
+impl FrameAllocator {
+    pub const fn empty() -> Self {
+        Self {
+            regions: [MemoryRegion::EMPTY; MAX_MEMORY_REGIONS],
+            region_count: 0,
+            recycled: [0; MAX_RECYCLED_FRAMES],
+            recycled_count: 0,
+            allocated_frames: 0,
+            total_frames: 0,
+        }
+    }
+
+    /// Initialize from `BootInfo`, clamping all usable ranges to >= 1 MiB and 4 KiB alignment.
+    pub fn init_from_boot_info(&mut self, info: &BootInfo) {
+        self.region_count = 0;
+        self.recycled_count = 0;
+        self.allocated_frames = 0;
+        self.total_frames = 0;
+
+        for r in info.usable_regions() {
+            let start = align_up(r.start.max(MIN_ALLOC_ADDR), PAGE_SIZE);
+            let end = align_down(r.end(), PAGE_SIZE);
+            if end > start && self.region_count < MAX_MEMORY_REGIONS {
+                let len = end - start;
+                self.regions[self.region_count] = MemoryRegion { start, len };
+                self.region_count += 1;
+                self.total_frames += len / PAGE_SIZE;
+            }
+        }
+    }
+
+    /// Allocate a single 4 KiB physical frame.
+    pub fn alloc_frame(&mut self) -> Option<PhysFrame> {
+        if self.recycled_count > 0 {
+            self.recycled_count -= 1;
+            let addr = self.recycled[self.recycled_count];
+            self.allocated_frames += 1;
+            return Some(PhysFrame { addr });
+        }
+        self.alloc_contiguous(1)
+    }
+
+    /// Allocate `count` contiguous 4 KiB physical frames.
+    pub fn alloc_contiguous(&mut self, count: u64) -> Option<PhysFrame> {
+        if count == 0 {
+            return None;
+        }
+        let needed = count.checked_mul(PAGE_SIZE)?;
+        for i in 0..self.region_count {
+            let r = &mut self.regions[i];
+            if r.len >= needed {
+                let addr = r.start;
+                r.start += needed;
+                r.len -= needed;
+                self.allocated_frames += count;
+                return Some(PhysFrame { addr });
+            }
+        }
+        None
+    }
+
+    /// Return a previously allocated 4 KiB physical frame to the free pool.
+    pub fn dealloc_frame(&mut self, frame: PhysFrame) {
+        debug_assert!(frame.addr % PAGE_SIZE == 0);
+        if self.allocated_frames > 0 {
+            self.allocated_frames -= 1;
+        }
+        if self.recycled_count < MAX_RECYCLED_FRAMES {
+            self.recycled[self.recycled_count] = frame.addr;
+            self.recycled_count += 1;
+        }
+    }
+
+    pub fn total_frames(&self) -> u64 {
+        self.total_frames
+    }
+
+    pub fn allocated_frames(&self) -> u64 {
+        self.allocated_frames
+    }
+}
+
+#[inline]
+const fn align_up(addr: u64, align: u64) -> u64 {
+    (addr + align - 1) & !(align - 1)
+}
+
+#[inline]
+const fn align_down(addr: u64, align: u64) -> u64 {
+    addr & !(align - 1)
+}
+
+static FRAME_ALLOC: SpinLock<FrameAllocator> = SpinLock::new(FrameAllocator::empty());
+
+/// Initialize the global physical frame allocator and carve out the initial kernel heap.
+pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
+    let mut alloc = FRAME_ALLOC.lock();
+    alloc.init_from_boot_info(boot_info);
+    let total = alloc.total_frames();
+    let heap_base = alloc
+        .alloc_contiguous(heap_pages)
+        .expect("insufficient physical RAM for initial kernel heap");
+    let heap_bytes = (heap_pages * PAGE_SIZE) as usize;
+    drop(alloc);
+
+    // SAFETY: Under UEFI identity mapping, `heap_base.addr` is directly writable
+    // physical RAM exclusively owned by the kernel heap.
+    unsafe {
+        KERNEL_HEAP.init(heap_base.addr as usize, heap_bytes);
+    }
+    (total, heap_pages)
+}
+
+/// Allocate one 4 KiB physical frame from the global allocator.
+pub fn alloc_frame() -> Option<PhysFrame> {
+    FRAME_ALLOC.lock().alloc_frame()
+}
+
+/// Return one 4 KiB physical frame to the global allocator.
+pub fn dealloc_frame(frame: PhysFrame) {
+    FRAME_ALLOC.lock().dealloc_frame(frame);
+}
+
+/// Return `(allocated_frames, total_frames)`.
+pub fn frame_stats() -> (u64, u64) {
+    let a = FRAME_ALLOC.lock();
+    (a.allocated_frames(), a.total_frames())
+}
+
+// ---------------------------------------------------------------------------
+// Minimal free-list kernel heap (`#[global_allocator]`)
+// ---------------------------------------------------------------------------
+
+struct FreeBlock {
+    size: usize,
+    next: Option<NonNull<FreeBlock>>,
+}
+
+struct FreeListHeap {
+    head: Option<NonNull<FreeBlock>>,
+}
+
+// SAFETY: Access is serialized by `SpinLock<FreeListHeap>`.
+unsafe impl Send for FreeListHeap {}
+
+impl FreeListHeap {
+    const fn empty() -> Self {
+        Self { head: None }
+    }
+
+    /// # Safety
+    /// `start..start+size` must be valid, writable, exclusively owned memory.
+    unsafe fn init(&mut self, start: usize, size: usize) {
+        let aligned_start =
+            align_up(start as u64, core::mem::align_of::<FreeBlock>() as u64) as usize;
+        let padding = aligned_start - start;
+        if size <= padding + core::mem::size_of::<FreeBlock>() {
+            return;
+        }
+        let usable = size - padding;
+        let block = aligned_start as *mut FreeBlock;
+        // SAFETY: `block` is aligned and within the exclusively owned heap region.
+        unsafe {
+            block.write(FreeBlock {
+                size: usable,
+                next: None,
+            });
+            self.head = NonNull::new(block);
+        }
+    }
+
+    fn alloc(&mut self, layout: Layout) -> *mut u8 {
+        let min_size = core::mem::size_of::<FreeBlock>();
+        let min_align = core::mem::align_of::<FreeBlock>();
+        let size = layout.size().max(min_size);
+        let align = layout.align().max(min_align);
+
+        let mut prev: Option<NonNull<FreeBlock>> = None;
+        let mut cur = self.head;
+
+        while let Some(node_ptr) = cur {
+            // SAFETY: Every node on the free list is a valid `FreeBlock`.
+            let node = unsafe { node_ptr.as_ref() };
+            let block_start = node_ptr.as_ptr() as usize;
+            let block_end = block_start + node.size;
+            let alloc_start = align_up(block_start as u64, align as u64) as usize;
+            let alloc_end = match alloc_start.checked_add(size) {
+                Some(e) => e,
+                None => return ptr::null_mut(),
+            };
+
+            if alloc_end <= block_end {
+                let next_node = node.next;
+                // Unlink current node.
+                if let Some(mut p) = prev {
+                    // SAFETY: `p` is a valid free-list node.
+                    unsafe { p.as_mut().next = next_node };
+                } else {
+                    self.head = next_node;
+                }
+
+                // Return trailing slack if large enough for a FreeBlock.
+                let tail_start = align_up(alloc_end as u64, min_align as u64) as usize;
+                if block_end > tail_start && block_end - tail_start >= min_size {
+                    // SAFETY: Trailing region is unused and aligned for FreeBlock.
+                    unsafe {
+                        self.push_free(tail_start, block_end - tail_start);
+                    }
+                }
+                // Return leading alignment slack if large enough for a FreeBlock.
+                if alloc_start > block_start && alloc_start - block_start >= min_size {
+                    // SAFETY: Leading region is unused and aligned for FreeBlock.
+                    unsafe {
+                        self.push_free(block_start, alloc_start - block_start);
+                    }
+                }
+
+                return alloc_start as *mut u8;
+            }
+
+            prev = Some(node_ptr);
+            cur = node.next;
+        }
+
+        ptr::null_mut()
+    }
+
+    /// # Safety
+    /// `ptr` must have been returned by `self.alloc(layout)` and not yet freed.
+    unsafe fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {
+        let min_size = core::mem::size_of::<FreeBlock>();
+        let size = layout.size().max(min_size);
+        // SAFETY: Freed region is at least `size_of::<FreeBlock>()` and aligned.
+        unsafe {
+            self.push_free(ptr as usize, size);
+        }
+    }
+
+    /// Insert a free block in address order and coalesce with adjacent blocks.
+    ///
+    /// # Safety
+    /// `addr..addr+size` must be valid, unused, writable memory aligned to `FreeBlock`.
+    unsafe fn push_free(&mut self, addr: usize, size: usize) {
+        if size < core::mem::size_of::<FreeBlock>() {
+            return;
+        }
+        let mut prev: Option<NonNull<FreeBlock>> = None;
+        let mut cur = self.head;
+        while let Some(node_ptr) = cur {
+            if (node_ptr.as_ptr() as usize) > addr {
+                break;
+            }
+            prev = cur;
+            // SAFETY: Valid free-list node.
+            cur = unsafe { node_ptr.as_ref().next };
+        }
+
+        let new_ptr = addr as *mut FreeBlock;
+        // SAFETY: `addr` is aligned and exclusively owned.
+        unsafe {
+            new_ptr.write(FreeBlock { size, next: cur });
+        }
+        let mut new_nn = NonNull::new(new_ptr).unwrap();
+
+        // Coalesce with next block if adjacent.
+        if let Some(next_nn) = cur {
+            if addr + size == next_nn.as_ptr() as usize {
+                // SAFETY: Both blocks are valid free-list nodes.
+                unsafe {
+                    let next_ref = next_nn.as_ref();
+                    new_nn.as_mut().size += next_ref.size;
+                    new_nn.as_mut().next = next_ref.next;
+                }
+            }
+        }
+
+        // Link or coalesce with previous block.
+        if let Some(mut prev_nn) = prev {
+            // SAFETY: `prev_nn` is a valid free-list node.
+            unsafe {
+                let prev_addr = prev_nn.as_ptr() as usize;
+                if prev_addr + prev_nn.as_ref().size == addr {
+                    prev_nn.as_mut().size += new_nn.as_ref().size;
+                    prev_nn.as_mut().next = new_nn.as_ref().next;
+                } else {
+                    prev_nn.as_mut().next = Some(new_nn);
+                }
+            }
+        } else {
+            self.head = Some(new_nn);
+        }
+    }
+}
+
+pub struct LockedHeap(SpinLock<FreeListHeap>);
+
+impl LockedHeap {
+    const fn empty() -> Self {
+        Self(SpinLock::new(FreeListHeap::empty()))
+    }
+
+    /// # Safety
+    /// Caller guarantees `start..start+size` is exclusively owned writable memory.
+    pub unsafe fn init(&self, start: usize, size: usize) {
+        // SAFETY: Forwarded to FreeListHeap::init.
+        unsafe { self.0.lock().init(start, size) };
+    }
+}
+
+// SAFETY: LockedHeap serializes all allocations/deallocations via SpinLock.
+unsafe impl GlobalAlloc for LockedHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        self.0.lock().alloc(layout)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Caller upholds GlobalAlloc::dealloc contract.
+        unsafe { self.0.lock().dealloc(ptr, layout) };
+    }
+}
+
+#[cfg(not(test))]
+#[global_allocator]
+static KERNEL_HEAP: LockedHeap = LockedHeap::empty();
+
+#[cfg(test)]
+static KERNEL_HEAP: LockedHeap = LockedHeap::empty();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_allocator_alloc_dealloc_and_reuse() {
+        let mut info = BootInfo::empty();
+        // Low memory (< 1 MiB) should be skipped; 2 MiB..3 MiB gives 256 frames.
+        info.push_usable_region(0x0, 0x8_0000);
+        info.push_usable_region(0x20_0000, 256 * PAGE_SIZE);
+
+        let mut alloc = FrameAllocator::empty();
+        alloc.init_from_boot_info(&info);
+        assert_eq!(alloc.total_frames(), 256);
+        assert_eq!(alloc.allocated_frames(), 0);
+
+        let f1 = alloc.alloc_frame().unwrap();
+        let f2 = alloc.alloc_frame().unwrap();
+        assert_eq!(f1.addr, 0x20_0000);
+        assert_eq!(f2.addr, 0x20_1000);
+        assert_eq!(alloc.allocated_frames(), 2);
+
+        alloc.dealloc_frame(f1);
+        assert_eq!(alloc.allocated_frames(), 1);
+
+        let f3 = alloc.alloc_frame().unwrap();
+        assert_eq!(f3.addr, f1.addr, "deallocated frame should be reused");
+    }
+
+    #[test]
+    fn free_list_heap_alloc_and_coalesce() {
+        let mut backing = vec![0u8; 64 * 1024];
+        let heap = LockedHeap::empty();
+        // SAFETY: `backing` is exclusively owned for the duration of this test.
+        unsafe {
+            heap.init(backing.as_mut_ptr() as usize, backing.len());
+            let l1 = Layout::from_size_align(4096, 16).unwrap();
+            let p1 = heap.alloc(l1);
+            let p2 = heap.alloc(l1);
+            assert!(!p1.is_null() && !p2.is_null() && p1 != p2);
+            heap.dealloc(p1, l1);
+            heap.dealloc(p2, l1);
+            // After coalescing, we should be able to allocate a single 32 KiB block.
+            let big = Layout::from_size_align(32 * 1024, 16).unwrap();
+            let p3 = heap.alloc(big);
+            assert!(!p3.is_null());
+            heap.dealloc(p3, big);
+        }
+    }
+}

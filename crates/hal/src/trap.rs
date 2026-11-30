@@ -1,6 +1,6 @@
 //! x86_64 GDT, TSS (with IST1 for Double Fault), and IDT exception handling.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(test)))]
 mod x86_64 {
     use core::arch::{asm, naked_asm};
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -289,17 +289,17 @@ mod x86_64 {
 
 /// Initialize CPU descriptor tables (GDT, TSS with IST1, IDT).
 pub fn init() {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(test)))]
     x86_64::init();
 }
 
 /// Trigger a controlled `#BP` (`int3`) exception and return the total count handled.
 pub fn trigger_breakpoint_selftest() -> u64 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(test)))]
     {
         x86_64::trigger_breakpoint_selftest()
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
     {
         0
     }
