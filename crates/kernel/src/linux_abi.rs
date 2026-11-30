@@ -1259,11 +1259,62 @@ pub fn take_current_process() -> Option<ProcessContext> {
 
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
+    if args.nr == SYS_EXECVE {
+        return handle_reentrant_execve(args.a1);
+    }
     let mut guard = CURRENT_PROC.lock();
     match guard.as_mut() {
         Some(proc) => proc.dispatch(args),
         None => SyscallAction::Return(-ENOSYS),
     }
+}
+
+/// Synchronously execute a VFS-loaded ELF64 child in its own isolated per-process PML4,
+/// with a forked CoW VFS and re-seeded CSPRNG, then restore the parent process and record
+/// the child's exit status for `wait4`.
+fn handle_reentrant_execve(path_ptr: u64) -> SyscallAction {
+    let Some(mut parent) = take_current_process() else {
+        return SyscallAction::Return(-ENOSYS);
+    };
+    let path = match ProcessContext::read_user_cstr(path_ptr) {
+        Ok(p) => p,
+        Err(e) => {
+            set_current_process(parent);
+            return SyscallAction::Return(e);
+        }
+    };
+    let elf_bytes = match parent.vfs.read_file(&parent.cwd, &path) {
+        Ok(b) => b,
+        Err(e) => {
+            set_current_process(parent);
+            return SyscallAction::Return(e.to_errno());
+        }
+    };
+    let parent_pml4 = paging::active_pml4();
+    let Some(child_pml4) = paging::create_user_pml4() else {
+        set_current_process(parent);
+        return SyscallAction::Return(-ENOMEM);
+    };
+    paging::switch_pml4(child_pml4);
+    let loaded = match crate::elf::load_elf64(&elf_bytes) {
+        Ok(l) => l,
+        Err(_) => {
+            paging::switch_pml4(parent_pml4);
+            set_current_process(parent);
+            return SyscallAction::Return(-8); // -ENOEXEC
+        }
+    };
+    let child_pid = parent.pid + 1;
+    let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
+    child.rng.reseed_on_fork();
+    set_current_process(child);
+    let status = hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, handle_syscall);
+    crate::elf::unload_elf(loaded);
+    let _ = take_current_process();
+    paging::switch_pml4(parent_pml4);
+    parent.last_child_status = Some((child_pid, status));
+    set_current_process(parent);
+    SyscallAction::Return(0)
 }
 
 #[cfg(test)]
