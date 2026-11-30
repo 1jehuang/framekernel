@@ -159,6 +159,43 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     kprintln!("[rust-kernel] Ring 3 ELF64 exited cleanly with status {exit_code}");
     assert_eq!(exit_code, 42, "expected Ring 3 ELF64 exit status 42");
 
-    kprintln!("[rust-kernel] M1+M2+M3a-c self-tests passed; exiting QEMU cleanly");
+    // M3i: Execute real rustc-compiled x86_64-unknown-linux-musl ELF64 in Ring 3
+    // Exercises getrandom(2), CoW VFS openat/write/lseek/read/close, pipe2(2), and brk(2).
+    #[cfg(target_os = "uefi")]
+    {
+        static USERTEST_ELF: &[u8] = include_bytes!("../../../target/usertest-hello.elf");
+        let loaded = elf::load_elf64(USERTEST_ELF).expect("M3i: failed to load usertest ELF64");
+        let mut proc_ctx = linux_abi::ProcessContext::new(42, vfs::CowVfs::new(1024 * 1024));
+        let snap_before = proc_ctx.vfs.snapshot();
+        linux_abi::set_current_process(proc_ctx);
+        let status = hal::syscall::enter_user_mode(
+            loaded.entry_rip,
+            loaded.user_rsp,
+            linux_abi::handle_syscall,
+        );
+        elf::unload_elf(loaded);
+        assert_eq!(status, 0, "M3i: usertest ELF64 exited with non-zero status");
+        let mut proc_after = linux_abi::take_current_process().expect("M3i: missing process");
+        assert_eq!(
+            &*proc_after
+                .vfs
+                .read_file("/workspace", "ring3_vfs.txt")
+                .expect("M3i: Ring 3 VFS write did not persist"),
+            b"ring3-vfs-ok"
+        );
+        proc_after.vfs.rollback(&snap_before);
+        assert!(
+            proc_after
+                .vfs
+                .read_file("/workspace", "ring3_vfs.txt")
+                .is_err(),
+            "M3i: CoW VFS rollback failed"
+        );
+        kprintln!(
+            "[rust-kernel] M3i ok: real rustc Linux ELF64 passed (status=0) + CoW VFS rollback verified"
+        );
+    }
+
+    kprintln!("[rust-kernel] M1+M2+M3a-i self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)
 }

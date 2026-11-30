@@ -1,0 +1,131 @@
+#![no_std]
+#![no_main]
+
+use core::arch::asm;
+use core::panic::PanicInfo;
+
+const SYS_READ: usize = 0;
+const SYS_WRITE: usize = 1;
+const SYS_CLOSE: usize = 3;
+const SYS_LSEEK: usize = 8;
+const SYS_BRK: usize = 12;
+const SYS_EXIT_GROUP: usize = 231;
+const SYS_OPENAT: usize = 257;
+const SYS_PIPE2: usize = 293;
+const SYS_GETRANDOM: usize = 318;
+
+const AT_FDCWD: usize = (-100isize) as usize;
+const O_CREAT_RDWR: usize = 0x42;
+
+#[inline(always)]
+unsafe fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let ret: isize;
+    unsafe {
+        asm!(
+            "syscall",
+            inout("rax") nr => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+fn write_str(s: &str) {
+    unsafe {
+        let _ = syscall3(SYS_WRITE, 1, s.as_ptr() as usize, s.len());
+    }
+}
+
+fn exit(code: usize) -> ! {
+    unsafe {
+        let _ = syscall3(SYS_EXIT_GROUP, code, 0, 0);
+    }
+    loop {}
+}
+
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _start() -> ! {
+    core::arch::naked_asm!("xor rbp, rbp", "call {main}", main = sym rust_start);
+}
+
+extern "C" fn rust_start() -> ! {
+    write_str("[usertest] real rustc x86_64-unknown-linux-musl ELF64 in Ring 3!\n");
+
+    // 1. Test getrandom(2)
+    let mut rnd = [0u8; 16];
+    let n = unsafe { syscall3(SYS_GETRANDOM, rnd.as_mut_ptr() as usize, rnd.len(), 0) };
+    if n != 16 || rnd.iter().all(|&b| b == 0) {
+        exit(1);
+    }
+
+    // 2. Test openat + write + lseek + read + close on CoW VFS
+    let path = b"/workspace/ring3_vfs.txt\0";
+    let fd = unsafe { syscall3(SYS_OPENAT, AT_FDCWD, path.as_ptr() as usize, O_CREAT_RDWR) };
+    if fd < 3 {
+        exit(2);
+    }
+    let payload = b"ring3-vfs-ok";
+    if unsafe { syscall3(SYS_WRITE, fd as usize, payload.as_ptr() as usize, payload.len()) }
+        != payload.len() as isize
+    {
+        exit(3);
+    }
+    if unsafe { syscall3(SYS_LSEEK, fd as usize, 0, 0) } != 0 {
+        exit(4);
+    }
+    let mut rbuf = [0u8; 16];
+    let rn = unsafe { syscall3(SYS_READ, fd as usize, rbuf.as_mut_ptr() as usize, payload.len()) };
+    if rn != payload.len() as isize || &rbuf[..payload.len()] != payload {
+        exit(5);
+    }
+    if unsafe { syscall3(SYS_CLOSE, fd as usize, 0, 0) } != 0 {
+        exit(6);
+    }
+
+    // 3. Test pipe2 + write + read + close
+    let mut fds = [0i32; 2];
+    if unsafe { syscall3(SYS_PIPE2, fds.as_mut_ptr() as usize, 0, 0) } != 0 {
+        exit(7);
+    }
+    let pmsg = b"pipe-ok";
+    if unsafe { syscall3(SYS_WRITE, fds[1] as usize, pmsg.as_ptr() as usize, pmsg.len()) }
+        != pmsg.len() as isize
+    {
+        exit(8);
+    }
+    let mut pbuf = [0u8; 16];
+    let pn = unsafe { syscall3(SYS_READ, fds[0] as usize, pbuf.as_mut_ptr() as usize, pmsg.len()) };
+    if pn != pmsg.len() as isize || &pbuf[..pmsg.len()] != pmsg {
+        exit(9);
+    }
+    let _ = unsafe { syscall3(SYS_CLOSE, fds[0] as usize, 0, 0) };
+    let _ = unsafe { syscall3(SYS_CLOSE, fds[1] as usize, 0, 0) };
+
+    // 4. Test brk(2) heap expansion + write/read
+    let brk0 = unsafe { syscall3(SYS_BRK, 0, 0, 0) };
+    let brk1 = unsafe { syscall3(SYS_BRK, (brk0 as usize) + 8192, 0, 0) };
+    if brk1 != brk0 + 8192 {
+        exit(10);
+    }
+    unsafe {
+        let p = brk0 as *mut u64;
+        core::ptr::write_volatile(p, 0x1122_3344_5566_7788);
+        if core::ptr::read_volatile(p) != 0x1122_3344_5566_7788 {
+            exit(11);
+        }
+    }
+
+    write_str("[usertest] getrandom + VFS + pipe2 + brk all passed in Ring 3!\n");
+    exit(0)
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    exit(99)
+}

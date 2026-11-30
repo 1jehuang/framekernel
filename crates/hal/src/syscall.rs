@@ -144,7 +144,13 @@ mod x86_64 {
             "call {dispatch}",
             "pop r11",
             "pop rcx",
-            "add rsp, 7*8", // pop remaining saved args (return value is in rax)
+            "pop r9",
+            "pop r8",
+            "pop r10",
+            "pop rdx",
+            "pop rsi",
+            "pop rdi",
+            "add rsp, 8", // skip saved rax (return value is in rax)
             "mov rsp, [rip + SYSCALL_USER_RSP]",
             "sysretq",
             dispatch = sym dispatch_syscall,

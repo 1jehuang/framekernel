@@ -4,6 +4,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# Build the real rustc x86_64-unknown-linux-musl Ring 3 usertest ELF64
+mkdir -p "$ROOT/target"
+rustup run stable rustc --edition=2024 --target x86_64-unknown-linux-musl -O \
+  -C panic=abort -C relocation-model=pic -C link-self-contained=no \
+  -C link-arg=-nostdlib -C link-arg=-static \
+  -C link-arg=-Wl,-Ttext-segment=0x8000000000 -C link-arg=-Wl,--build-id=none \
+  "$ROOT/crates/usertest/hello.rs" -o "$ROOT/target/usertest-hello.elf"
+
 # x86_64-unknown-uefi is a cross target (unsupported on justrust hosted), so build with rustup's cargo.
 rustup run stable cargo build -p boot-uefi --target x86_64-unknown-uefi
 
