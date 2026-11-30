@@ -63,3 +63,10 @@ Expected output:
 - [ ] **M4: Real Linux Tooling & AWS ENA** (Dynamic ELF `musl`/`glibc`, `mmap` CoW, `futex`, `epoll`, mount/user namespaces for `bwrap`, `cgroup v2` `cpu.stat`, AWS ENA NIC, `git`, `python`, `jcode server exec-worker`, LTP)
 - [ ] **M5: Multi-Tenant, Verification & Freeze/Thaw** (Quotas, core scheduling / no cross-tenant SMT, KPTI + `IBPB`/`VERW`, IOMMU, shared CAS page cache, snapshot freeze/thaw with RNG re-seed on fork, Kani/Verus formal proofs)
 - [ ] **M6: Production `justrust` & Jcode on AWS `.metal`** (`jr-rustc`/`jr-cargo`/`mold` and `jcode server exec-worker` multi-tenant workloads on AWS `c8a.metal-24xl`)
+
+## License
+
+`rust-kernel` is dual-licensed:
+
+- **Open Source**: Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** (see [LICENSE](LICENSE)). Personal use, academic use, and open-source use under AGPL-3.0 are free.
+- **Commercial License**: If you want to use, modify, or integrate `rust-kernel` in a proprietary product or commercial network service without complying with AGPL-3.0's copyleft source-disclosure requirements, a separate commercial license is available. Contact the maintainer for commercial licensing terms.
