@@ -10,6 +10,7 @@ pub mod paging;
 pub mod pci;
 pub mod proofs;
 pub mod rng;
+pub mod smp;
 pub mod syscall;
 pub mod trap;
 pub mod uaccess;

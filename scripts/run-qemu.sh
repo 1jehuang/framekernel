@@ -32,6 +32,7 @@ fi
 set +e
 qemu-system-x86_64 \
   -machine q35 \
+  -smp 2 \
   -m 256M \
   -nographic \
   -serial stdio \

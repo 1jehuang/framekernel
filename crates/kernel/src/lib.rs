@@ -88,6 +88,20 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     );
     assert!(topo.cpu_count >= 1, "expected at least 1 CPU in MADT");
 
+    // M6b: Wake SMP Application Processors (APs) via INIT-SIPI-SIPI
+    if topo.cpu_count > 1 {
+        let ids = topo.apic_ids();
+        let online = hal::smp::start_aps(topo.lapic_addr, ids[0], ids);
+        kprintln!(
+            "[rust-kernel] SMP bring-up ok: {online}/{} CPUs online",
+            topo.cpu_count
+        );
+        assert_eq!(
+            online as usize, topo.cpu_count,
+            "expected all MADT CPUs online"
+        );
+    }
+
     let ticks = hal::trap::lapic_timer_selftest(topo.lapic_addr, 5);
     kprintln!("[rust-kernel] LAPIC timer ok: received {ticks} ticks");
     assert!(ticks >= 5, "expected >= 5 LAPIC timer ticks");
