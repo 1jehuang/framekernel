@@ -32,17 +32,25 @@ const SYS_GETEUID: u64 = 107;
 const SYS_GETEGID: u64 = 108;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
+const SYS_FUTEX: u64 = 202;
+const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_EXIT_GROUP: u64 = 231;
+const SYS_EPOLL_WAIT: u64 = 232;
+const SYS_EPOLL_CTL: u64 = 233;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
+const SYS_NEWFSTATAT: u64 = 262;
 const SYS_UNLINKAT: u64 = 263;
+const SYS_UNSHARE: u64 = 272;
+const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_PIPE2: u64 = 293;
 const SYS_GETRANDOM: u64 = 318;
 
 // Linux errno values
 const EBADF: i64 = 9;
+const EAGAIN: i64 = 11;
 const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
@@ -78,6 +86,7 @@ enum FdEntry {
     },
     PipeRead(Arc<SpinLock<PipeBuf>>),
     PipeWrite(Arc<SpinLock<PipeBuf>>),
+    Epoll(Arc<SpinLock<Vec<(i32, u32)>>>),
 }
 
 /// Per-process Linux ABI state (isolated CoW VFS, CSPRNG, brk/mmap, cwd, and FD table).
@@ -165,7 +174,7 @@ impl ProcessContext {
             .cloned()
             .ok_or(-EBADF)?;
         match entry {
-            FdEntry::ConsoleOut | FdEntry::PipeWrite(_) => Err(-EBADF),
+            FdEntry::ConsoleOut | FdEntry::PipeWrite(_) | FdEntry::Epoll(_) => Err(-EBADF),
             FdEntry::File {
                 path,
                 offset,
@@ -210,7 +219,7 @@ impl ProcessContext {
                 }
                 Ok(src.len())
             }
-            FdEntry::PipeRead(_) => Err(-EBADF),
+            FdEntry::PipeRead(_) | FdEntry::Epoll(_) => Err(-EBADF),
             FdEntry::PipeWrite(pipe) => {
                 let mut p = pipe.lock();
                 if p.writers == 0 {
@@ -279,14 +288,21 @@ impl ProcessContext {
             SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => self.pid,
             SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
             SYS_ARCH_PRCTL => self.sys_arch_prctl(args.a1, args.a2),
+            SYS_FUTEX => self.sys_futex(args.a1, args.a2, args.a3),
+            SYS_GETDENTS64 => 0,
             SYS_CLOCK_GETTIME => self.sys_clock_gettime(args.a2),
             SYS_EXIT | SYS_EXIT_GROUP => return SyscallAction::Exit(args.a1 as i32),
+            SYS_EPOLL_CREATE1 => self.sys_epoll_create1(),
+            SYS_EPOLL_CTL => self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32),
+            SYS_EPOLL_WAIT => 0,
             SYS_UNAME => self.sys_uname(args.a1),
             SYS_GETCWD => self.sys_getcwd(args.a1, args.a2 as usize),
             SYS_CHDIR => self.sys_chdir(args.a1),
             SYS_OPENAT => self.sys_openat(args.a1 as i64, args.a2, args.a3),
             SYS_MKDIRAT => self.sys_mkdirat(args.a1 as i64, args.a2),
+            SYS_NEWFSTATAT => self.sys_newfstatat(args.a1 as i64, args.a2, args.a3),
             SYS_UNLINKAT => self.sys_unlinkat(args.a1 as i64, args.a2),
+            SYS_UNSHARE => self.sys_unshare(args.a1),
             SYS_PIPE2 => self.sys_pipe2(args.a1),
             SYS_GETRANDOM => self.sys_getrandom(args.a1, args.a2),
             _ => -ENOSYS,
@@ -571,6 +587,87 @@ impl ProcessContext {
         uaccess::copy_to_user(buf_ptr, &kbuf)
             .map(|()| len as i64)
             .unwrap_or_else(|e| e)
+    }
+
+    fn sys_futex(&self, uaddr: u64, op: u64, val: u64) -> i64 {
+        const FUTEX_WAIT: u64 = 0;
+        const FUTEX_WAKE: u64 = 1;
+        match op & 0x7f {
+            FUTEX_WAIT => {
+                let mut cur = [0u8; 4];
+                if let Err(e) = uaccess::copy_from_user(uaddr, &mut cur) {
+                    return e;
+                }
+                if u32::from_le_bytes(cur) != val as u32 {
+                    return -EAGAIN;
+                }
+                0
+            }
+            FUTEX_WAKE => 0,
+            _ => -ENOSYS,
+        }
+    }
+
+    fn sys_epoll_create1(&mut self) -> i64 {
+        match self.alloc_fd(FdEntry::Epoll(Arc::new(SpinLock::new(Vec::new())))) {
+            Ok(fd) => fd as i64,
+            Err(e) => e,
+        }
+    }
+
+    fn sys_epoll_ctl(&mut self, epfd: usize, op: i32, target_fd: i32) -> i64 {
+        const EPOLL_CTL_ADD: i32 = 1;
+        const EPOLL_CTL_DEL: i32 = 2;
+        let Some(Some(FdEntry::Epoll(list))) = self.fds.get(epfd) else {
+            return -EBADF;
+        };
+        let mut guard = list.lock();
+        match op {
+            EPOLL_CTL_ADD => {
+                guard.push((target_fd, 0));
+                0
+            }
+            EPOLL_CTL_DEL => {
+                guard.retain(|&(fd, _)| fd != target_fd);
+                0
+            }
+            _ => -EINVAL,
+        }
+    }
+
+    fn sys_newfstatat(&self, dirfd: i64, path_ptr: u64, stat_ptr: u64) -> i64 {
+        if dirfd != AT_FDCWD {
+            return -EINVAL;
+        }
+        let path = match Self::read_user_cstr(path_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let data = match self.vfs.read_file(&self.cwd, &path) {
+            Ok(d) => d,
+            Err(e) => return e.to_errno(),
+        };
+        // Linux x86_64 `struct stat` is 144 bytes; st_mode @ offset 24, st_size @ offset 48.
+        let mut st = [0u8; 144];
+        let mode: u32 = 0o100644; // S_IFREG | 0644
+        st[24..28].copy_from_slice(&mode.to_le_bytes());
+        st[48..56].copy_from_slice(&(data.len() as i64).to_le_bytes());
+        uaccess::copy_to_user(stat_ptr, &st)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e)
+    }
+
+    fn sys_unshare(&mut self, flags: u64) -> i64 {
+        const CLONE_NEWNS: u64 = 0x0002_0000;
+        const CLONE_NEWUSER: u64 = 0x1000_0000;
+        if (flags & !(CLONE_NEWNS | CLONE_NEWUSER)) != 0 {
+            return -EINVAL;
+        }
+        if (flags & CLONE_NEWNS) != 0 {
+            // Isolate mount namespace via O(1) CoW VFS fork.
+            self.vfs = self.vfs.fork();
+        }
+        0
     }
 }
 
