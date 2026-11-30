@@ -7,9 +7,9 @@
 
 # rust-kernel
 
-**A formally verified, full-Rust Linux-ABI framekernel for zero-VM, high-density multi-tenant bare-metal cloud servers.**
+**Formally verified Rust kernel for bare-metal cloud.**
 
-Targeting AWS Nitro `.metal` hosts (UEFI, ACPI/SMP, IOMMU, NVMe, AWS ENA) with `#![forbid(unsafe_code)]`, Kani/Verus proofs, and O(1) CoW snapshots.
+Multi-tenant isolation without VMs or Linux's C attack surface.
 
 [Website](https://jcode.sh/kernel) · [Why](#why-rust-kernel) · [Architecture](#architecture) · [Security](#security-model-what-is-ruled-out-and-what-remains) · [Quick Start](#quick-start) · [Roadmap](#milestone-roadmap)
 
