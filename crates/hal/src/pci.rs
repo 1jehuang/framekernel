@@ -76,6 +76,39 @@ mod x86_64 {
         val
     }
 
+    #[inline]
+    unsafe fn config_write_u32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
+        let addr: u32 = 0x8000_0000
+            | ((bus as u32) << 16)
+            | ((dev as u32) << 11)
+            | ((func as u32) << 8)
+            | ((offset as u32) & 0xFC);
+        // SAFETY: Ports 0xCF8/0xCFC are the standard x86_64 PCI Configuration Mechanism #1 ports.
+        unsafe {
+            asm!(
+                "out dx, eax",
+                in("dx") CONFIG_ADDR,
+                in("eax") addr,
+                options(nomem, nostack, preserves_flags),
+            );
+            asm!(
+                "out dx, eax",
+                in("dx") CONFIG_DATA,
+                in("eax") val,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+    }
+
+    /// Enable PCI Memory Space (bit 1) and Bus Master DMA (bit 2) for `dev`.
+    pub fn enable_bus_master(dev: &PciDevice) {
+        // SAFETY: Reading and setting Memory Space + Bus Master bits in PCI Command register (0x04).
+        unsafe {
+            let cmd = config_read_u32(dev.bus, dev.dev, dev.func, 0x04);
+            config_write_u32(dev.bus, dev.dev, dev.func, 0x04, cmd | 0x6);
+        }
+    }
+
     /// Scan PCI bus 0..=7 and fill `out` with discovered devices. Returns the count found.
     pub fn enumerate(out: &mut [PciDevice; MAX_PCI_DEVICES]) -> usize {
         let mut count = 0usize;
@@ -128,6 +161,14 @@ mod x86_64 {
         }
         count
     }
+}
+
+/// Enable PCI Memory Space and Bus Master DMA for `dev`.
+pub fn enable_bus_master(dev: &PciDevice) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    x86_64::enable_bus_master(dev);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = dev;
 }
 
 /// Enumerate PCI devices on buses 0..=7 into `out`, returning the number of devices found.

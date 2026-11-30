@@ -106,6 +106,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 info.max_queue_entries,
             );
             nvme_found = true;
+            let serial = hal::nvme::selftest(dev).expect("NVMe Identify/R/W selftest failed");
+            let serial_str = core::str::from_utf8(&serial).unwrap_or("?").trim();
+            kprintln!("[rust-kernel] NVMe DMA R/W ok: serial=\"{serial_str}\"");
+            assert_eq!(serial_str, "rustkernel", "unexpected NVMe serial");
         }
     }
     assert!(nvme_found, "expected at least 1 NVMe controller");
