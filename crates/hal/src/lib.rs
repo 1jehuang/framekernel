@@ -3,8 +3,10 @@
 pub mod acpi;
 pub mod boot;
 pub mod mm;
+pub mod nvme;
 pub mod paging;
 pub mod pci;
+pub mod rng;
 pub mod syscall;
 pub mod trap;
 pub mod uaccess;

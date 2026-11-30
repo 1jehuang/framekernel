@@ -16,6 +16,11 @@ if [[ ! -f "$OVMF" ]]; then
   OVMF="/usr/share/ovmf/x64/OVMF_CODE.4m.fd"
 fi
 
+NVME_IMG="$ROOT/target/nvme-scratch.img"
+if [[ ! -f "$NVME_IMG" ]]; then
+  truncate -s 1M "$NVME_IMG"
+fi
+
 set +e
 qemu-system-x86_64 \
   -machine q35 \
@@ -25,6 +30,8 @@ qemu-system-x86_64 \
   -monitor none \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
   -drive format=raw,file=fat:rw:"$ESP" \
+  -drive file="$NVME_IMG",format=raw,if=none,id=nvm \
+  -device nvme,serial=rustkernel,drive=nvm \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
   -no-reboot
 rc=$?

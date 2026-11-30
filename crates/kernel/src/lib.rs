@@ -5,6 +5,8 @@ extern crate alloc;
 
 mod elf;
 mod linux_abi;
+pub mod rng;
+pub mod sched;
 pub mod vfs;
 
 use alloc::boxed::Box;
@@ -87,11 +89,37 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     kprintln!("[rust-kernel] LAPIC timer ok: received {ticks} ticks");
     assert!(ticks >= 5, "expected >= 5 LAPIC timer ticks");
 
-    // PCIe bus enumeration (discovers NVMe / AWS ENA on bare metal and QEMU).
+    // PCIe bus enumeration + NVMe controller BAR0 MMIO probe.
     let mut pci_devs = [hal::pci::PciDevice::EMPTY; hal::pci::MAX_PCI_DEVICES];
     let pci_count = hal::pci::enumerate(&mut pci_devs);
     kprintln!("[rust-kernel] PCIe scan ok: {} devices found", pci_count);
     assert!(pci_count > 0, "expected PCIe devices on q35/bare-metal");
+    let mut nvme_found = false;
+    for dev in &pci_devs[..pci_count] {
+        if let Some(info) = hal::nvme::probe_controller(dev) {
+            kprintln!(
+                "[rust-kernel] NVMe controller ok: v{}.{}.{}, BAR0={:#x}, max_q={}",
+                info.version_major,
+                info.version_minor,
+                info.version_tertiary,
+                info.bar0_phys,
+                info.max_queue_entries,
+            );
+            nvme_found = true;
+        }
+    }
+    assert!(nvme_found, "expected at least 1 NVMe controller");
+
+    // Snapshot CSPRNG fork re-seed self-test.
+    let parent_rng = rng::SandboxRng::from_hardware();
+    let mut forked_rng = parent_rng.clone();
+    forked_rng.reseed_on_fork();
+    assert_ne!(
+        parent_rng.clone().next_u64(),
+        forked_rng.next_u64(),
+        "forked RNG must diverge after reseed_on_fork"
+    );
+    kprintln!("[rust-kernel] CSPRNG fork re-seed ok");
 
     // 4-level paging init + high-half map/translate/R-W/unmap/W^X self-test.
     let pml4 = hal::paging::init();

@@ -12,7 +12,7 @@ pub struct PciDevice {
     pub class: u8,
     pub subclass: u8,
     pub prog_if: u8,
-    pub bar0: u32,
+    pub bar0: u64,
 }
 
 impl PciDevice {
@@ -100,7 +100,14 @@ mod x86_64 {
                     }
                     let device_id = ((id >> 16) & 0xFFFF) as u16;
                     let class_reg = unsafe { config_read_u32(bus, dev, func, 0x08) };
-                    let bar0 = unsafe { config_read_u32(bus, dev, func, 0x10) };
+                    let bar0_lo = unsafe { config_read_u32(bus, dev, func, 0x10) };
+                    let bar0 = if (bar0_lo & 0x1) == 0 && (bar0_lo & 0x6) == 0x4 {
+                        // 64-bit memory BAR: combine BAR0 (low) and BAR1 (high).
+                        let bar0_hi = unsafe { config_read_u32(bus, dev, func, 0x14) };
+                        ((bar0_hi as u64) << 32) | ((bar0_lo & !0xFu32) as u64)
+                    } else {
+                        (bar0_lo & !0xFu32) as u64
+                    };
 
                     if count < MAX_PCI_DEVICES {
                         out[count] = PciDevice {
