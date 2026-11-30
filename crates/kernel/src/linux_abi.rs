@@ -31,8 +31,11 @@ const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_IOCTL: u64 = 16;
 const SYS_PREAD64: u64 = 17;
 const SYS_PWRITE64: u64 = 18;
+const SYS_READV: u64 = 19;
 const SYS_WRITEV: u64 = 20;
 const SYS_ACCESS: u64 = 21;
+const SYS_PIPE: u64 = 22;
+const SYS_SELECT: u64 = 23;
 const SYS_SCHED_YIELD: u64 = 24;
 const SYS_MREMAP: u64 = 25;
 const SYS_DUP: u64 = 32;
@@ -52,9 +55,11 @@ const SYS_KILL: u64 = 62;
 const SYS_UNAME: u64 = 63;
 const SYS_FCNTL: u64 = 72;
 const SYS_FLOCK: u64 = 73;
+const SYS_TRUNCATE: u64 = 76;
 const SYS_FTRUNCATE: u64 = 77;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
+const SYS_FCHDIR: u64 = 81;
 const SYS_RENAME: u64 = 82;
 const SYS_MKDIR: u64 = 83;
 const SYS_RMDIR: u64 = 84;
@@ -65,6 +70,8 @@ const SYS_FCHMOD: u64 = 91;
 const SYS_CHOWN: u64 = 92;
 const SYS_FCHOWN: u64 = 93;
 const SYS_UMASK: u64 = 95;
+const SYS_GETTIMEOFDAY: u64 = 96;
+const SYS_GETRLIMIT: u64 = 97;
 const SYS_GETRUSAGE: u64 = 98;
 const SYS_SYSINFO: u64 = 99;
 const SYS_GETUID: u64 = 102;
@@ -80,12 +87,14 @@ const SYS_STATFS: u64 = 137;
 const SYS_FSTATFS: u64 = 138;
 const SYS_PRCTL: u64 = 157;
 const SYS_ARCH_PRCTL: u64 = 158;
+const SYS_SETRLIMIT: u64 = 160;
 const SYS_GETTID: u64 = 186;
 const SYS_FUTEX: u64 = 202;
 const SYS_SCHED_GETAFFINITY: u64 = 204;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_CLOCK_GETRES: u64 = 229;
 const SYS_CLOCK_NANOSLEEP: u64 = 230;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_EPOLL_WAIT: u64 = 232;
@@ -98,6 +107,8 @@ const SYS_UNLINKAT: u64 = 263;
 const SYS_SYMLINKAT: u64 = 266;
 const SYS_READLINKAT: u64 = 267;
 const SYS_FACCESSAT: u64 = 269;
+const SYS_PSELECT6: u64 = 270;
+const SYS_PPOLL: u64 = 271;
 const SYS_UNSHARE: u64 = 272;
 const SYS_UTIMENSAT: u64 = 280;
 const SYS_EPOLL_CREATE1: u64 = 291;
@@ -106,6 +117,8 @@ const SYS_DUP3: u64 = 292;
 const SYS_PRLIMIT64: u64 = 302;
 const SYS_RENAMEAT2: u64 = 316;
 const SYS_GETRANDOM: u64 = 318;
+const SYS_CLOSE_RANGE: u64 = 436;
+const SYS_FACCESSAT2: u64 = 439;
 
 // Linux errno values
 const EBADF: i64 = 9;
@@ -361,10 +374,13 @@ impl ProcessContext {
             SYS_IOCTL => -ENOTTY,
             SYS_PREAD64 => self.sys_pread64(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_PWRITE64 => self.sys_pwrite64(args.a1 as usize, args.a2, args.a3, args.a4),
+            SYS_READV => self.sys_readv(args.a1, args.a2, args.a3),
             SYS_WRITEV => self.sys_writev(args.a1, args.a2, args.a3),
             SYS_ACCESS => self.sys_access(args.a1),
+            SYS_PIPE => self.sys_pipe2(args.a1),
+            SYS_SELECT | SYS_PSELECT6 | SYS_PPOLL => 1,
             SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP | SYS_PRCTL | SYS_KILL
-            | SYS_TGKILL => 0,
+            | SYS_TGKILL | SYS_SETRLIMIT => 0,
             SYS_MREMAP => self.sys_mmap(0, args.a3, 3, MAP_ANONYMOUS, -1, 0),
             SYS_DUP => self.sys_dup(args.a1 as usize),
             SYS_DUP2 | SYS_DUP3 => self.sys_dup2(args.a1 as usize, args.a2 as usize),
@@ -381,6 +397,8 @@ impl ProcessContext {
             SYS_SETPGID | SYS_FLOCK | SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN
             | SYS_UTIMENSAT => 0,
             SYS_UMASK => 0o022,
+            SYS_GETTIMEOFDAY => self.sys_clock_gettime(args.a1),
+            SYS_GETRLIMIT => self.sys_getrlimit(args.a2),
             SYS_GETRUSAGE => self.sys_zero_struct(args.a2, 144),
             SYS_SYSINFO => self.sys_zero_struct(args.a1, 112),
             SYS_STATFS | SYS_FSTATFS => self.sys_statfs(args.a2),
@@ -390,14 +408,17 @@ impl ProcessContext {
             SYS_SCHED_GETAFFINITY => self.sys_sched_getaffinity(args.a3),
             SYS_GETDENTS64 => self.sys_getdents64(args.a1 as usize, args.a2, args.a3 as usize),
             SYS_CLOCK_GETTIME => self.sys_clock_gettime(args.a2),
+            SYS_CLOCK_GETRES => self.sys_clock_getres(args.a2),
             SYS_EXIT | SYS_EXIT_GROUP => return SyscallAction::Exit(args.a1 as i32),
             SYS_EPOLL_CREATE1 => self.sys_epoll_create1(),
             SYS_EPOLL_CTL => self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32),
             SYS_EPOLL_WAIT => self.sys_epoll_wait(args.a1 as usize, args.a2, args.a3 as usize),
             SYS_UNAME => self.sys_uname(args.a1),
+            SYS_TRUNCATE => self.sys_truncate(args.a1, args.a2 as usize),
             SYS_FTRUNCATE => self.sys_ftruncate(args.a1 as usize, args.a2 as usize),
             SYS_GETCWD => self.sys_getcwd(args.a1, args.a2 as usize),
             SYS_CHDIR => self.sys_chdir(args.a1),
+            SYS_FCHDIR => self.sys_fchdir(args.a1 as usize),
             SYS_RENAME => self.sys_renameat2(AT_FDCWD, args.a1, AT_FDCWD, args.a2),
             SYS_MKDIR => self.sys_mkdirat(AT_FDCWD, args.a1),
             SYS_RMDIR | SYS_UNLINK => self.sys_unlinkat(AT_FDCWD, args.a1),
@@ -407,7 +428,8 @@ impl ProcessContext {
             SYS_NEWFSTATAT => self.sys_newfstatat(args.a1 as i64, args.a2, args.a3),
             SYS_UNLINKAT => self.sys_unlinkat(args.a1 as i64, args.a2),
             SYS_READLINKAT => self.sys_readlinkat(args.a2, args.a3, args.a4 as usize),
-            SYS_FACCESSAT => self.sys_access(args.a2),
+            SYS_FACCESSAT | SYS_FACCESSAT2 => self.sys_access(args.a2),
+            SYS_CLOSE_RANGE => self.sys_close_range(args.a1 as usize, args.a2 as usize),
             SYS_UNSHARE => self.sys_unshare(args.a1),
             SYS_PIPE2 => self.sys_pipe2(args.a1),
             SYS_RENAMEAT2 => self.sys_renameat2(args.a1 as i64, args.a2, args.a3 as i64, args.a4),
@@ -921,6 +943,85 @@ impl ProcessContext {
         uaccess::copy_to_user(ptr, &buf)
             .map(|()| 0)
             .unwrap_or_else(|e| e)
+    }
+
+    fn sys_readv(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
+        let count = (iovcnt as usize).min(64);
+        let mut total = 0i64;
+        for i in 0..count {
+            let mut iov = [0u8; 16];
+            if let Err(e) = uaccess::copy_from_user(iov_ptr + (i as u64) * 16, &mut iov) {
+                return if total > 0 { total } else { e };
+            }
+            let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
+            let len = u64::from_le_bytes(iov[8..16].try_into().unwrap());
+            if len == 0 {
+                continue;
+            }
+            let n = self.sys_read(fd, base, len);
+            if n < 0 {
+                return if total > 0 { total } else { n };
+            }
+            total += n;
+            if (n as u64) < len {
+                break;
+            }
+        }
+        total
+    }
+
+    fn sys_truncate(&mut self, path_ptr: u64, new_len: usize) -> i64 {
+        let path = match Self::read_user_cstr(path_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        self.vfs
+            .truncate_file(&self.cwd, &path, new_len)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e.to_errno())
+    }
+
+    fn sys_fchdir(&mut self, fd: usize) -> i64 {
+        let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd).cloned() else {
+            return -EBADF;
+        };
+        if !self.vfs.is_dir("/", &path) {
+            return -20; // -ENOTDIR
+        }
+        self.cwd = path;
+        0
+    }
+
+    fn sys_getrlimit(&self, rlim_ptr: u64) -> i64 {
+        let mut buf = [0u8; 16];
+        let limit: u64 = 1024 * 1024 * 64;
+        buf[0..8].copy_from_slice(&limit.to_le_bytes());
+        buf[8..16].copy_from_slice(&limit.to_le_bytes());
+        uaccess::copy_to_user(rlim_ptr, &buf)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e)
+    }
+
+    fn sys_clock_getres(&self, res_ptr: u64) -> i64 {
+        if res_ptr == 0 {
+            return 0;
+        }
+        let mut ts = [0u8; 16];
+        ts[8..16].copy_from_slice(&1_000i64.to_le_bytes()); // 1 us resolution
+        uaccess::copy_to_user(res_ptr, &ts)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e)
+    }
+
+    fn sys_close_range(&mut self, first: usize, last: usize) -> i64 {
+        if first > last {
+            return -EINVAL;
+        }
+        let end = last.min(self.fds.len().saturating_sub(1));
+        for fd in first..=end {
+            let _ = self.close_fd(fd);
+        }
+        0
     }
 
     fn sys_newfstatat(&self, dirfd: i64, path_ptr: u64, stat_ptr: u64) -> i64 {
