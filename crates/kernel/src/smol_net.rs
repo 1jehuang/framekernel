@@ -85,6 +85,109 @@ impl Device for FrameNic {
     }
 }
 
+/// Per-process `smoltcp` loopback TCP stack (client + server interfaces wired together
+/// so Ring 3 `socket`/`bind`/`listen`/`connect`/`sendto`/`recvfrom` work end-to-end).
+pub struct SmolNetStack {
+    nic_a: FrameNic,
+    nic_b: FrameNic,
+    iface_a: Interface,
+    iface_b: Interface,
+    socks_a: SocketSet<'static>,
+    socks_b: SocketSet<'static>,
+    tick: i64,
+}
+
+impl SmolNetStack {
+    pub fn new() -> Self {
+        let mut nic_a = FrameNic::new();
+        let mut nic_b = FrameNic::new();
+        let mut iface_a = Interface::new(
+            Config::new(HardwareAddress::Ethernet(EthernetAddress([
+                0x02, 0, 0, 0, 0, 1,
+            ]))),
+            &mut nic_a,
+            Instant::from_millis(0),
+        );
+        iface_a.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8));
+        });
+        let mut iface_b = Interface::new(
+            Config::new(HardwareAddress::Ethernet(EthernetAddress([
+                0x02, 0, 0, 0, 0, 2,
+            ]))),
+            &mut nic_b,
+            Instant::from_millis(0),
+        );
+        iface_b.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(127, 0, 0, 2), 8));
+        });
+        Self {
+            nic_a,
+            nic_b,
+            iface_a,
+            iface_b,
+            socks_a: SocketSet::new(vec![]),
+            socks_b: SocketSet::new(vec![]),
+            tick: 0,
+        }
+    }
+
+    pub fn poll(&mut self) {
+        for _ in 0..8 {
+            self.tick += 1;
+            let now = Instant::from_millis(self.tick * 5);
+            self.iface_a.poll(now, &mut self.nic_a, &mut self.socks_a);
+            while let Some(f) = self.nic_a.pop_tx() {
+                self.nic_b.push_rx(f);
+            }
+            self.iface_b.poll(now, &mut self.nic_b, &mut self.socks_b);
+            while let Some(f) = self.nic_b.pop_tx() {
+                self.nic_a.push_rx(f);
+            }
+        }
+    }
+
+    pub fn open_tcp_pair(
+        &mut self,
+        port: u16,
+    ) -> (smoltcp::iface::SocketHandle, smoltcp::iface::SocketHandle) {
+        let hs = self.socks_b.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 2048]),
+            tcp::SocketBuffer::new(vec![0; 2048]),
+        ));
+        let hc = self.socks_a.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 2048]),
+            tcp::SocketBuffer::new(vec![0; 2048]),
+        ));
+        let _ = self.socks_b.get_mut::<tcp::Socket>(hs).listen(port);
+        let _ = self.socks_a.get_mut::<tcp::Socket>(hc).connect(
+            self.iface_a.context(),
+            (Ipv4Address::new(127, 0, 0, 2), port),
+            40000 + (port & 0x0fff),
+        );
+        self.poll();
+        (hc, hs)
+    }
+
+    pub fn send(&mut self, h: smoltcp::iface::SocketHandle, data: &[u8]) -> usize {
+        let n = self
+            .socks_a
+            .get_mut::<tcp::Socket>(h)
+            .send_slice(data)
+            .unwrap_or(0);
+        self.poll();
+        n
+    }
+
+    pub fn recv(&mut self, h: smoltcp::iface::SocketHandle, out: &mut [u8]) -> usize {
+        self.poll();
+        self.socks_b
+            .get_mut::<tcp::Socket>(h)
+            .recv_slice(out)
+            .unwrap_or(0)
+    }
+}
+
 /// Live `smoltcp` self-test: full RFC-compliant TCP 3-way handshake (SYN -> SYN-ACK -> ACK)
 /// and payload send/recv between a client and server interface over raw Ethernet frames.
 pub fn tcp_roundtrip_selftest() -> Result<(), &'static str> {
@@ -178,5 +281,15 @@ mod tests {
     #[test]
     fn smoltcp_full_tcp_handshake_and_payload_roundtrip() {
         tcp_roundtrip_selftest().expect("smoltcp TCP roundtrip failed");
+    }
+
+    #[test]
+    fn smol_net_stack_open_send_recv_roundtrip() {
+        let mut stack = SmolNetStack::new();
+        let (hc, hs) = stack.open_tcp_pair(9000);
+        assert_eq!(stack.send(hc, b"ping-smol"), 9);
+        let mut buf = [0u8; 32];
+        let n = stack.recv(hs, &mut buf);
+        assert_eq!(&buf[..n], b"ping-smol");
     }
 }

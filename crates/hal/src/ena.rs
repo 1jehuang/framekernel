@@ -141,6 +141,42 @@ pub fn init_admin_queues(info: &EnaInfo, aq_phys: u64, acq_phys: u64) -> Result<
     Ok(())
 }
 
+/// ENA TX/RX DMA ring descriptor (16 bytes, aligned for AWS Nitro ENA I/O queues).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnaIoDesc {
+    pub len_flags: u32,
+    pub meta_ctrl: u32,
+    pub buff_addr_lo: u32,
+    pub buff_addr_hi: u32,
+}
+
+/// ENA I/O queue ring state for raw Ethernet frame TX/RX (pluggable into `smoltcp::phy::Device`).
+pub struct EnaIoRing {
+    pub bar0: u64,
+    pub doorbell_offset: usize,
+    pub tail: u16,
+    pub depth: u16,
+}
+
+impl EnaIoRing {
+    pub const fn new(bar0: u64, doorbell_offset: usize, depth: u16) -> Self {
+        Self {
+            bar0,
+            doorbell_offset,
+            tail: 0,
+            depth,
+        }
+    }
+
+    /// Ring the ENA hardware doorbell after enqueuing a TX/RX descriptor.
+    #[inline]
+    pub fn ring_doorbell(&mut self) {
+        self.tail = (self.tail + 1) % self.depth;
+        mmio_write32(self.bar0, self.doorbell_offset, self.tail as u32);
+    }
+}
+
 /// ENA TX Submission Queue Descriptor (16-byte simplified header for bare-metal DMA).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
