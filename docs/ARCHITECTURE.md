@@ -4,7 +4,7 @@
 
 `rust-kernel` is a **bare-metal, multi-tenant, snapshot-native, Linux-ABI cloud OS** written in Rust using a **framekernel** architecture backed by **formal verification**.
 
-Instead of nesting microVMs (Firecracker / Cloud Hypervisor + `virtio-balloon` + `virtio-pmem`) on top of a host Linux kernel, a single `rust-kernel` instance runs directly on bare-metal cloud hosts (e.g. AWS `c8a.metal`, with QEMU/KVM used for fast local development and CI) and hosts isolated untrusted tenants natively.
+Instead of nesting microVMs (Firecracker / Cloud Hypervisor + `virtio-balloon` + `virtio-pmem`) on top of a host Linux kernel, a single `rust-kernel` instance runs directly on **AWS bare-metal x86_64 hosts** (Nitro `.metal` instances such as `c8a.metal-24xl` / `c8i.metal`) and hosts isolated untrusted tenants natively. Local iteration uses QEMU/OVMF, and hardware milestones are verified directly on disposable AWS `.metal` instances.
 
 It is designed for general-purpose multi-tenant cloud sandboxing, starting with two concrete workloads:
 
@@ -124,9 +124,9 @@ Dependency direction is strictly acyclic:
   - Per-process 4-level page tables with **PCID** (Process Context Identifiers) to avoid full TLB flushes on context switch, and **KPTI** (Kernel Page Table Isolation) option for untrusted Ring 3 execution.
 - **Safe User Memory Access**:
   - `hal::uaccess::copy_from_user` / `copy_to_user` validate canonical user-half bounds (`addr < USER_MAX`) and register recovery entries in an exception table (`.ex_table`). A `#PF` on an unmapped user pointer jumps to the fixup label and returns `Err(EFAULT)` cleanly without panicking the kernel.
-- **Drivers**:
-  - Dev/CI (QEMU): COM1 serial UART, PCIe ECAM enumeration, VirtIO modern (`virtio-blk`, `virtio-net`, `virtio-console`, `virtio-rng`) for fast local testing.
-  - Production (Bare-Metal Cloud, e.g. AWS `c8a.metal`): NVMe block driver, AWS ENA NIC driver, ACPI/SMP bring-up, and IOMMU DMA isolation.
+- **Drivers (AWS Bare-Metal First)**:
+  - **Core Hardware (Tested in QEMU & AWS `.metal`)**: COM1 serial UART (`ttyS0` / EC2 serial console), ACPI/MADT/SMP bring-up, PCIe ECAM enumeration, **NVMe** block driver (used on both QEMU `-device nvme` and AWS Nitro EBS/instance-store NVMe), **AWS ENA** NIC driver, and **IOMMU** (Intel VT-d / AMD-Vi) DMA isolation.
+  - **QEMU Dev Harness Only**: Minimal `virtio-net`/`virtio-rng` fallback strictly where QEMU cannot emulate AWS ENA directly.
 
 ### 5.2 Unified Memory Manager and Shared CAS Page Cache (`mm`)
 - **Physical Frame Allocator**:
@@ -196,14 +196,14 @@ Dependency direction is strictly acyclic:
 
 ## 6. Milestone Roadmap & Verification Gates
 
-Every milestone has a concrete, automated acceptance gate run via QEMU (and host unit tests):
+Every milestone has a concrete, automated acceptance gate run via QEMU + host tests, and hardware milestones are additionally verified on **real disposable AWS bare-metal instances** (booted from a UEFI EBS/AMI image with EC2 serial console verification and strict auto-termination):
 
 | Milestone | Scope | Acceptance Gate |
 | :--- | :--- | :--- |
 | **M0: Boot & Serial** (Done) | UEFI boot, `hal` COM1 UART, `#![forbid(unsafe_code)]` `kernel`, QEMU debug exit | `./scripts/run-qemu.sh` prints boot banner and exits 0 |
-| **M1: Memory & Traps** | UEFI memory map + `ExitBootServices`, GDT/TSS/IDT, HHDM paging, buddy frame allocator, kernel heap, LAPIC timer | QEMU test allocates/frees frames & heap `Vec`/`Box`, catches controlled `#PF`, receives timer ticks, exits 0 |
-| **M2: First Linux Userspace** | Ring 3 `iretq`/`sysret`, `syscall` entry, `copy_from_user`/`copy_to_user`, ELF64 loader, Tier 1 syscalls | Unmodified static Linux x86_64 C/Rust "Hello World" binary runs in Ring 3, prints via `write(1, ...)`, and exits 0 |
-| **M3: Interactive Shell & CoW VFS** | Preemptive scheduler, `clone`/`execve`/`wait4`, pipes, signals, CAS/CoW VFS + `/dev` + `/proc` | Static BusyBox runs `sh -c 'ls | grep ...'`, CoW fork/rollback test passes in QEMU |
-| **M4: Real Linux Tooling** | Dynamic ELF (`ld-musl`/`ld-linux`), `mmap` CoW, `futex`, `epoll`, mount/user namespaces (`bwrap`), `cgroup2` (`cpu.stat`), VirtIO-blk/net/rng (QEMU), `smoltcp` | Unmodified `git`, `rg`, `python3`, `jcode server exec-worker`, and targeted LTP syscall suites pass |
-| **M5: Multi-Tenant, Verification & Freeze/Thaw** | Multi-tenant quotas, core scheduling (no cross-tenant SMT), KPTI + `IBPB`/`VERW`, shared CAS page cache, freeze/thaw with RNG re-seed on fork, Kani/Verus proofs for HAL & isolation invariants | Cross-tenant isolation & formal proof suite pass, 2+ tenants share read-only toolchain frames with zero duplication, freeze/thaw resumes live shell with unique RNG & clean clocks |
-| **M6: Bare-Metal Production & `justrust`** | Run `jr-rustc` + `jr-cargo` + `mold` workloads; NVMe + AWS ENA + IOMMU drivers for bare-metal `c8a.metal` | Real Rust crate compiles and passes `cargo test` on bare metal inside isolated tenant sandbox with instant 96-core bursting and `cgroup2` telemetry |
+| **M1: Memory, Traps & AWS Bare-Metal Boot** | UEFI memory map + `ExitBootServices`, GDT/TSS/IDT, HHDM paging, buddy frame allocator, kernel heap, LAPIC timer, ACPI/SMP discovery | QEMU test allocates/frees frames & heap, catches `#PF`, ticks LAPIC timer; **AWS `.metal` boot harness** boots UEFI image and logs verified memory map + CPU topology over EC2 serial console |
+| **M2: First Linux Userspace** | Ring 3 `iretq`/`sysret`, `syscall` entry, `copy_from_user`/`copy_to_user`, ELF64 loader, Tier 1 syscalls | Unmodified static Linux x86_64 C/Rust "Hello World" binary runs in Ring 3, prints via `write(1, ...)`, and exits 0 (QEMU + AWS `.metal`) |
+| **M3: Interactive Shell & CoW VFS** | Preemptive SMP scheduler, `clone`/`execve`/`wait4`, pipes, signals, CAS/CoW VFS + `/dev` + `/proc`, NVMe driver | Static BusyBox runs `sh -c 'ls | grep ...'`, CoW fork/rollback & NVMe R/W tests pass on QEMU and AWS `.metal` |
+| **M4: Real Linux Tooling & AWS ENA** | Dynamic ELF (`ld-musl`/`ld-linux`), `mmap` CoW, `futex`, `epoll`, mount/user namespaces (`bwrap`), `cgroup2` (`cpu.stat`), **AWS ENA NIC** + `smoltcp` (VirtIO-net in QEMU) | Unmodified `git`, `rg`, `python3`, `jcode server exec-worker`, and targeted LTP syscall suites pass; real TCP/HTTPS verified over AWS ENA on `.metal` |
+| **M5: Multi-Tenant, Verification & Freeze/Thaw** | Multi-tenant quotas, core scheduling (no cross-tenant SMT), KPTI + `IBPB`/`VERW`, IOMMU isolation, shared CAS page cache, freeze/thaw with RNG re-seed on fork, Kani/Verus proofs | Cross-tenant isolation & formal proof suite pass, 2+ tenants share read-only toolchain frames with zero duplication, freeze/thaw resumes live shell with unique RNG & clean clocks |
+| **M6: Production `justrust` & Jcode on AWS `.metal`** | Run `jr-rustc` + `jr-cargo` + `mold` and `jcode server exec-worker` multi-tenant workloads on AWS `c8a.metal-24xl` | Real Rust crate compiles and passes `cargo test` on AWS bare metal inside isolated tenant sandboxes with instant 96-core bursting and `cgroup2` telemetry |

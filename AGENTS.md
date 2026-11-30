@@ -2,7 +2,7 @@
 
 ## Mission
 
-`rust-kernel` is a **bare-metal, multi-tenant, snapshot-native, Linux-ABI cloud OS** written in Rust using a **framekernel** architecture backed by **formal verification**. It runs directly on bare-metal cloud hosts (no nested microVMs, no `virtio-balloon`, no `virtio-pmem`; QEMU/KVM is used only for local dev/CI).
+`rust-kernel` is a **bare-metal, multi-tenant, snapshot-native, Linux-ABI cloud OS** written in Rust using a **framekernel** architecture backed by **formal verification**. It targets and is verified on **AWS bare-metal x86_64 hosts** (Nitro `.metal` instances such as `c8a.metal-24xl` / `c8i.metal`: UEFI boot, ACPI/SMP, IOMMU, NVMe, AWS ENA NIC, serial console; no nested microVMs, no `virtio-balloon`, no `virtio-pmem`).
 
 Its first two target workloads are:
 1. **Jcode Serverless execution environments** (ephemeral agent workspaces, `jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, stdio MCPs, shell hooks) requiring O(1) CoW workspace snapshots and millisecond freeze/thaw.
@@ -49,21 +49,24 @@ Read `docs/ARCHITECTURE.md` before designing or modifying any subsystem.
 
 ## Build, Test, and Verification Loop
 
-This repo relies on a **closed, automated feedback loop** in QEMU (and host unit tests):
+This repo relies on a **three-tier closed feedback loop** culminating in real **AWS bare-metal verification**:
 
-- **Boot & integration test (QEMU + OVMF)**:
+- **1. Local Boot & Integration Loop (QEMU + OVMF)**:
   ```sh
   ./scripts/run-qemu.sh
   ```
-  - Builds `boot-uefi` for `x86_64-unknown-uefi` using `rustup run stable cargo` (because `x86_64-unknown-uefi` is a cross target unsupported on `justrust` hosted) and boots in QEMU with OVMF and `isa-debug-exit`.
+  - Builds `boot-uefi` for `x86_64-unknown-uefi` using `rustup run stable cargo` (because `x86_64-unknown-uefi` is a cross target unsupported on `justrust` hosted) and boots in QEMU with OVMF, COM1 serial, and `isa-debug-exit` (matching AWS Nitro UEFI + NVMe hardware models as closely as possible).
   - Exit code `0x10` via `hal::exit_qemu(0x10)` signals pass (QEMU exit status 33, mapped to 0 by `run-qemu.sh`). Any panic or `hal::exit_qemu(0x11)` fails non-zero.
-- **Host unit tests** (for pure `no_std`-compatible logic crates/modules that can also compile on `x86_64-unknown-linux-gnu`):
-  - Use `justrust test` (and `justrust check` / `justrust clippy`) for host-targeted crates.
+- **2. Host Unit Tests & Formal Verification**:
+  - Use `justrust test` (and `justrust check` / `justrust clippy`) for pure `no_std`-compatible logic crates/modules compiled on `x86_64-unknown-linux-gnu`.
+  - Run Kani / Verus proof suites on `crates/hal` primitives and multi-tenant isolation invariants as proofs are added.
+- **3. AWS Bare-Metal Acceptance Testing (Source of Truth for Hardware)**:
+  - Hardware-facing milestones (UEFI boot + `ExitBootServices`, ACPI/SMP bring-up, NVMe, AWS ENA networking, IOMMU, KPTI/core-scheduling, and production `justrust`/Jcode benchmarks) MUST be verified on **real disposable AWS Nitro `.metal` instances** (UEFI AMI/EBS image boot, automated EC2 serial console / network health checks, and mandatory bounded-TTL auto-termination so test instances never leak spend).
 - **Formatting**:
   - Run `cargo fmt` before committing. Keep builds warning-free.
 
 ### Milestone Discipline
-- Every milestone or subsystem change MUST add or extend an automated test (QEMU boot test, embedded Linux binary test, or host unit test) proving the behavior end-to-end.
+- Every milestone or subsystem change MUST add or extend an automated test (QEMU boot test, host unit test, formal proof, and/or AWS bare-metal verification harness) proving the behavior end-to-end.
 - Keep `docs/ARCHITECTURE.md` and `README.md` milestone checkboxes up to date when a milestone lands.
 
 ---
