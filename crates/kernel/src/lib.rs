@@ -83,6 +83,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     kprintln!("[rust-kernel] LAPIC timer ok: received {ticks} ticks");
     assert!(ticks >= 5, "expected >= 5 LAPIC timer ticks");
 
+    // 4-level paging init + high-half map/translate/R-W/unmap/W^X self-test.
+    let pml4 = hal::paging::init();
+    hal::paging::selftest().expect("4-level paging selftest failed");
+    kprintln!("[rust-kernel] 4-level paging ok: PML4 @ {pml4:#x} (W^X enforced)");
+
     kprintln!("[rust-kernel] M1 self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)
 }

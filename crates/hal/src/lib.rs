@@ -3,6 +3,7 @@
 pub mod acpi;
 pub mod boot;
 pub mod mm;
+pub mod paging;
 pub mod trap;
 
 pub use boot::{BootInfo, MAX_MEMORY_REGIONS, MemoryRegion, PAGE_SIZE};
