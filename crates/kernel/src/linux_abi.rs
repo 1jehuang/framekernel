@@ -171,6 +171,7 @@ pub struct ProcessContext {
     pub rng: SandboxRng,
     brk_cur: u64,
     mmap_next: u64,
+    last_child_status: Option<(i64, i32)>,
     fds: Vec<Option<FdEntry>>,
 }
 
@@ -186,6 +187,7 @@ impl ProcessContext {
             rng: SandboxRng::from_hardware(),
             brk_cur: USER_BRK_BASE,
             mmap_next: USER_MMAP_BASE,
+            last_child_status: None,
             fds,
         }
     }
@@ -391,7 +393,7 @@ impl ProcessContext {
             SYS_RECVFROM => 0,
             SYS_CLONE | SYS_FORK => -ENOSYS,
             SYS_EXECVE => self.sys_execve(args.a1),
-            SYS_WAIT4 => -10, // -ECHILD when no background children
+            SYS_WAIT4 => self.sys_wait4(args.a2),
             SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
             SYS_GETPPID | SYS_GETPGRP | SYS_SETSID => self.pid,
             SYS_SETPGID | SYS_FLOCK | SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN
@@ -1111,7 +1113,21 @@ impl ProcessContext {
             Err(_) => return -8, // -ENOEXEC
         };
         crate::elf::unload_elf(loaded);
+        self.last_child_status = Some((self.pid + 1, 0));
         0
+    }
+
+    fn sys_wait4(&mut self, wstatus_ptr: u64) -> i64 {
+        let Some((cpid, code)) = self.last_child_status.take() else {
+            return -10; // -ECHILD
+        };
+        if wstatus_ptr != 0 {
+            let wstatus: i32 = (code & 0xff) << 8;
+            if let Err(e) = uaccess::copy_to_user(wstatus_ptr, &wstatus.to_le_bytes()) {
+                return e;
+            }
+        }
+        cpid
     }
 
     fn sys_pread64(&self, fd: usize, buf_ptr: u64, count: u64, offset: u64) -> i64 {
