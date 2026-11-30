@@ -9,6 +9,7 @@ mod linux_abi;
 pub mod proc;
 pub mod rng;
 pub mod sched;
+pub mod snapshot;
 pub mod vfs;
 
 use alloc::boxed::Box;

@@ -19,13 +19,13 @@ mod imp {
 
     #[inline]
     fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
-        let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
-        // SAFETY: `cpuid` is always valid on x86_64; `rbx` is preserved via `xchg`/`mov`.
+        let (eax, ebx, ecx, edx): (u32, u64, u32, u32);
+        // SAFETY: `cpuid` is always valid on x86_64; `rbx` is preserved via `xchg`.
         unsafe {
             asm!(
-                "xchg rbx, {tmp}",
+                "xchg rbx, {tmp:r}",
                 "cpuid",
-                "xchg rbx, {tmp}",
+                "xchg rbx, {tmp:r}",
                 tmp = out(reg) ebx,
                 inout("eax") leaf => eax,
                 inout("ecx") subleaf => ecx,
@@ -33,7 +33,7 @@ mod imp {
                 options(nomem, nostack),
             );
         }
-        (eax, ebx, ecx, edx)
+        (eax, ebx as u32, ecx, edx)
     }
 
     pub fn detect_caps() -> CpuMitigationCaps {
