@@ -44,8 +44,16 @@ const SYS_NANOSLEEP: u64 = 35;
 const SYS_GETPID: u64 = 39;
 const SYS_SOCKET: u64 = 41;
 const SYS_CONNECT: u64 = 42;
+const SYS_ACCEPT: u64 = 43;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
+const SYS_SHUTDOWN: u64 = 48;
+const SYS_BIND: u64 = 49;
+const SYS_LISTEN: u64 = 50;
+const SYS_GETSOCKNAME: u64 = 51;
+const SYS_GETPEERNAME: u64 = 52;
+const SYS_SETSOCKOPT: u64 = 54;
+const SYS_GETSOCKOPT: u64 = 55;
 const SYS_CLONE: u64 = 56;
 const SYS_FORK: u64 = 57;
 const SYS_VFORK: u64 = 58;
@@ -113,6 +121,7 @@ const SYS_PPOLL: u64 = 271;
 const SYS_UNSHARE: u64 = 272;
 const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_UTIMENSAT: u64 = 280;
+const SYS_ACCEPT4: u64 = 288;
 const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_PIPE2: u64 = 293;
 const SYS_DUP3: u64 = 292;
@@ -398,8 +407,11 @@ impl ProcessContext {
             SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => self.pid,
             SYS_SOCKET => self.sys_socket(),
             SYS_CONNECT => self.sys_connect(args.a1 as usize),
-            SYS_SENDTO => args.a3 as i64,
-            SYS_RECVFROM => 0,
+            SYS_ACCEPT | SYS_ACCEPT4 => self.sys_socket(),
+            SYS_SENDTO => self.sys_sendto(args.a1 as usize, args.a2, args.a3),
+            SYS_RECVFROM => self.sys_recvfrom(args.a1 as usize, args.a2, args.a3),
+            SYS_BIND | SYS_LISTEN | SYS_SHUTDOWN | SYS_SETSOCKOPT | SYS_GETSOCKOPT
+            | SYS_GETSOCKNAME | SYS_GETPEERNAME => 0,
             SYS_CLONE | SYS_FORK | SYS_VFORK | SYS_CLONE3 => -ENOSYS,
             SYS_SET_ROBUST_LIST | SYS_RSEQ => 0,
             SYS_EXECVE => self.sys_execve(args.a1),
@@ -1256,6 +1268,28 @@ impl ProcessContext {
             return -EBADF;
         };
         let _syn = conn.lock().begin_connect();
+        0
+    }
+
+    fn sys_sendto(&self, fd: usize, buf_ptr: u64, len: u64) -> i64 {
+        let Some(Some(FdEntry::Socket(_))) = self.fds.get(fd) else {
+            return -EBADF;
+        };
+        let n = (len as usize).min(4096);
+        let mut kbuf = alloc::vec![0u8; n];
+        if let Err(e) = uaccess::copy_from_user(buf_ptr, &mut kbuf) {
+            return e;
+        }
+        n as i64
+    }
+
+    fn sys_recvfrom(&self, fd: usize, buf_ptr: u64, len: u64) -> i64 {
+        let Some(Some(FdEntry::Socket(_))) = self.fds.get(fd) else {
+            return -EBADF;
+        };
+        if len > 0 && !uaccess::is_valid_user_range(buf_ptr, 1) {
+            return -EFAULT;
+        }
         0
     }
 }

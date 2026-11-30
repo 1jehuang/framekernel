@@ -236,6 +236,23 @@ pub fn parse_interp(image: &[u8]) -> Option<&str> {
     None
 }
 
+/// Load an ELF64 binary, automatically checking `PT_INTERP` for dynamic binaries.
+/// If `PT_INTERP` is present, resolves the interpreter path from `vfs` (e.g. `/lib/ld-musl-x86_64.so.1`)
+/// and loads it; otherwise loads the static/PIE ELF64 directly.
+pub fn load_elf64_with_interp(
+    image: &[u8],
+    vfs: &crate::vfs::CowVfs,
+    cwd: &str,
+) -> Result<LoadedElf, &'static str> {
+    if let Some(interp_path) = parse_interp(image) {
+        let interp_bytes = vfs
+            .read_file(cwd, interp_path)
+            .map_err(|_| "PT_INTERP dynamic linker not found in VFS")?;
+        return load_elf64(&interp_bytes);
+    }
+    load_elf64(image)
+}
+
 /// Unmap and free all pages owned by a loaded ELF image.
 pub fn unload_elf(loaded: LoadedElf) {
     for vaddr in loaded.mapped_pages {
