@@ -296,6 +296,21 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         );
         kprintln!("[rust-kernel] M6b ok: REAL Rust std + musl libc binary passed in Ring 3!");
 
+        // M13a: Execute real std Rust + musl libc mini-shell script in Ring 3!
+        static MINI_SH_ELF: &[u8] = include_bytes!("../../../target/usertest-mini-sh.elf");
+        let sh_loaded = elf::load_elf64(MINI_SH_ELF).expect("M13a: failed to load mini_sh ELF64");
+        let sh_proc = linux_abi::ProcessContext::new(44, vfs::CowVfs::new(1024 * 1024));
+        linux_abi::set_current_process(sh_proc);
+        let sh_status = hal::syscall::enter_user_mode(
+            sh_loaded.entry_rip,
+            sh_loaded.user_rsp,
+            linux_abi::handle_syscall,
+        );
+        elf::unload_elf(sh_loaded);
+        let _ = linux_abi::take_current_process();
+        assert_eq!(sh_status, 0, "M13a: mini_sh exited non-zero");
+        kprintln!("[rust-kernel] M13a ok: Ring 3 std Rust mini-shell script passed (status=0)!");
+
         // M6c: Verify per-process isolated PML4 address spaces
         let kernel_pml4 = hal::paging::active_pml4();
         let pml4_a = hal::paging::create_user_pml4().expect("M6c: create pml4_a");

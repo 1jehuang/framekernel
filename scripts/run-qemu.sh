@@ -15,6 +15,10 @@ rustup run stable rustc --edition=2024 --target x86_64-unknown-linux-musl -O \
   -C panic=abort -C strip=symbols -C target-feature=+crt-static \
   -C link-arg=-Wl,-Ttext-segment=0x8000000000 -C link-arg=-Wl,--build-id=none \
   "$ROOT/crates/usertest/std_hello.rs" -o "$ROOT/target/usertest-std.elf"
+rustup run stable rustc --edition=2024 --target x86_64-unknown-linux-musl -O \
+  -C panic=abort -C strip=symbols -C target-feature=+crt-static \
+  -C link-arg=-Wl,-Ttext-segment=0x8000000000 -C link-arg=-Wl,--build-id=none \
+  "$ROOT/crates/usertest/mini_sh.rs" -o "$ROOT/target/usertest-mini-sh.elf"
 
 # x86_64-unknown-uefi is a cross target (unsupported on justrust hosted), so build with rustup's cargo.
 if [[ "${RELEASE:-0}" == "1" ]]; then
