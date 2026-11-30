@@ -121,7 +121,22 @@ extern "C" fn rust_start() -> ! {
         }
     }
 
-    write_str("[usertest] getrandom + VFS + pipe2 + brk all passed in Ring 3!\n");
+    // 5. Security hardening: bad user/kernel pointers must return -EFAULT (-14),
+    // and denied syscalls (bpf=321) must return -ENOSYS (-38) without panicking kernel.
+    let efault_k = unsafe { syscall3(SYS_WRITE, 1, 0xffff_8000_0000_0000usize, 16) };
+    if efault_k != -14 {
+        exit(12);
+    }
+    let efault_u = unsafe { syscall3(SYS_WRITE, 1, 0x0000_0000_dead_beefusize, 16) };
+    if efault_u != -14 {
+        exit(13);
+    }
+    let denied_bpf = unsafe { syscall3(321, 0, 0, 0) };
+    if denied_bpf != -38 {
+        exit(14);
+    }
+
+    write_str("[usertest] getrandom + VFS + pipe2 + brk + EFAULT/deny-policy all passed in Ring 3!\n");
     exit(0)
 }
 

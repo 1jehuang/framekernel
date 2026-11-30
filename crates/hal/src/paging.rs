@@ -449,6 +449,13 @@ pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
     }
 }
 
+/// Switch the active address space (`CR3`) to `pml4_phys` and execute hardware
+/// cross-tenant side-channel barriers (`IBPB` + `VERW` when supported).
+pub fn switch_tenant_pml4(pml4_phys: u64, caps: crate::mitigation::CpuMitigationCaps) {
+    crate::mitigation::cross_tenant_barrier(caps);
+    switch_pml4(pml4_phys);
+}
+
 /// Return the currently active PML4 physical address.
 pub fn active_pml4() -> u64 {
     #[cfg(all(target_arch = "x86_64", not(test)))]

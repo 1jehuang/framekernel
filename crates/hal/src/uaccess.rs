@@ -4,19 +4,23 @@
 use crate::boot::PAGE_SIZE;
 use crate::paging;
 
+/// Inclusive lower bound of Ring 3 user virtual addresses (PML4 slot 1; PML4 slot 0 is kernel identity map).
+pub const USER_MIN: u64 = 0x0000_0080_0000_0000;
+
 /// Exclusive upper bound of canonical user virtual addresses on x86_64.
 pub const USER_MAX: u64 = 0x0000_7FFF_FFFF_F000;
 
 /// Linux `EFAULT` errno value.
 pub const EFAULT: i64 = 14;
 
-/// Validate that `[user_ptr, user_ptr + len)` lies strictly within canonical user memory.
+/// Validate that `[user_ptr, user_ptr + len)` lies strictly within canonical Ring 3 user memory
+/// (`[USER_MIN, USER_MAX)`), never overlapping the kernel identity map in PML4[0].
 #[inline]
 pub fn is_valid_user_range(user_ptr: u64, len: usize) -> bool {
     if len == 0 {
-        return user_ptr < USER_MAX;
+        return user_ptr >= USER_MIN && user_ptr < USER_MAX;
     }
-    if user_ptr == 0 {
+    if user_ptr < USER_MIN {
         return false;
     }
     match user_ptr.checked_add(len as u64) {
