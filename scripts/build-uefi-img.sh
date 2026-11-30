@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-rustup run stable cargo build --release -p boot-uefi --target x86_64-unknown-uefi
+RUSTFLAGS="-C target-cpu=x86-64-v3" rustup run stable cargo build --release -p boot-uefi --target x86_64-unknown-uefi
 
 IMG="$ROOT/target/rust-kernel-uefi.img"
 EFI="$ROOT/target/x86_64-unknown-uefi/release/boot-uefi.efi"

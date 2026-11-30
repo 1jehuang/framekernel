@@ -43,11 +43,12 @@ pub struct ProcessEntry {
     pub cpu_stat: ProcCpuStat,
 }
 
-/// Multi-tenant process table enforcing per-tenant PID quotas.
+/// Multi-tenant process table enforcing per-tenant PID quotas in O(1).
 pub struct ProcessTable {
     next_pid: Pid,
     max_pids_per_tenant: usize,
     procs: BTreeMap<Pid, ProcessEntry>,
+    running_per_tenant: BTreeMap<TenantId, usize>,
 }
 
 impl ProcessTable {
@@ -56,14 +57,13 @@ impl ProcessTable {
             next_pid: 1,
             max_pids_per_tenant,
             procs: BTreeMap::new(),
+            running_per_tenant: BTreeMap::new(),
         }
     }
 
+    #[inline]
     pub fn tenant_pid_count(&self, tenant: TenantId) -> usize {
-        self.procs
-            .values()
-            .filter(|p| p.tenant == tenant && p.state == ProcState::Running)
-            .count()
+        self.running_per_tenant.get(&tenant).copied().unwrap_or(0)
     }
 
     /// Spawn an initial root process for a tenant.
@@ -90,6 +90,7 @@ impl ProcessTable {
                 cpu_stat: ProcCpuStat::default(),
             },
         );
+        *self.running_per_tenant.entry(tenant).or_insert(0) += 1;
         Ok(pid)
     }
 
@@ -119,12 +120,18 @@ impl ProcessTable {
                 cpu_stat: ProcCpuStat::default(),
             },
         );
+        *self.running_per_tenant.entry(tenant).or_insert(0) += 1;
         Ok(pid)
     }
 
     /// Mark a process exited with `code`.
     pub fn exit_process(&mut self, pid: Pid, code: i32) -> Result<(), i64> {
         let proc = self.procs.get_mut(&pid).ok_or(-ESRCH)?;
+        if proc.state == ProcState::Running {
+            if let Some(cnt) = self.running_per_tenant.get_mut(&proc.tenant) {
+                *cnt = cnt.saturating_sub(1);
+            }
+        }
         proc.state = ProcState::Exited(code);
         Ok(())
     }
