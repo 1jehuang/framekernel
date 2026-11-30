@@ -1,8 +1,19 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/rust-kernel-icon-dark.svg">
+  <img src="assets/rust-kernel-icon.svg" alt="rust-kernel: a halftone nested frame and core" width="140">
+</picture>
+
 # rust-kernel
 
 **A formally verified, full-Rust Linux-ABI framekernel for zero-VM, high-density multi-tenant bare-metal cloud servers.**
 
-Built with a `#![forbid(unsafe_code)]` **framekernel** architecture, **formal verification** (Kani/Verus), and hardware side-channel mitigations, targeting **AWS bare-metal x86_64 hosts** (Nitro `.metal`: UEFI, ACPI/SMP, IOMMU, NVMe, AWS ENA) without nested microVMs.
+Targeting AWS Nitro `.metal` hosts (UEFI, ACPI/SMP, IOMMU, NVMe, AWS ENA) with `#![forbid(unsafe_code)]`, Kani/Verus proofs, and O(1) CoW snapshots.
+
+[Website](https://jcode.sh/kernel) · [Why](#why-rust-kernel) · [Architecture](#architecture) · [Security](#security-model-what-is-ruled-out-and-what-remains) · [Quick Start](#quick-start) · [Roadmap](#milestone-roadmap)
+
+</div>
 
 ---
 
