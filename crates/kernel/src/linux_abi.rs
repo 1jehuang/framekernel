@@ -15,24 +15,34 @@ use crate::vfs::CowVfs;
 // Linux x86_64 syscall numbers
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
+const SYS_OPEN: u64 = 2;
 const SYS_CLOSE: u64 = 3;
+const SYS_FSTAT: u64 = 5;
+const SYS_POLL: u64 = 7;
 const SYS_LSEEK: u64 = 8;
 const SYS_MMAP: u64 = 9;
+const SYS_MPROTECT: u64 = 10;
 const SYS_MUNMAP: u64 = 11;
 const SYS_BRK: u64 = 12;
+const SYS_RT_SIGACTION: u64 = 13;
+const SYS_RT_SIGPROCMASK: u64 = 14;
+const SYS_IOCTL: u64 = 16;
 const SYS_WRITEV: u64 = 20;
 const SYS_GETPID: u64 = 39;
 const SYS_EXIT: u64 = 60;
 const SYS_UNAME: u64 = 63;
+const SYS_FCNTL: u64 = 72;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
 const SYS_GETUID: u64 = 102;
 const SYS_GETGID: u64 = 104;
 const SYS_GETEUID: u64 = 107;
 const SYS_GETEGID: u64 = 108;
+const SYS_SIGALTSTACK: u64 = 131;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
 const SYS_FUTEX: u64 = 202;
+const SYS_SCHED_GETAFFINITY: u64 = 204;
 const SYS_GETDENTS64: u64 = 217;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_CLOCK_GETTIME: u64 = 228;
@@ -46,6 +56,7 @@ const SYS_UNLINKAT: u64 = 263;
 const SYS_UNSHARE: u64 = 272;
 const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_PIPE2: u64 = 293;
+const SYS_PRLIMIT64: u64 = 302;
 const SYS_GETRANDOM: u64 = 318;
 
 // Linux errno values
@@ -55,6 +66,7 @@ const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 const EMFILE: i64 = 24;
+const ENOTTY: i64 = 25;
 const EPIPE: i64 = 32;
 const ERANGE: i64 = 34;
 const ENOSYS: i64 = 38;
@@ -276,19 +288,28 @@ impl ProcessContext {
         let ret = match args.nr {
             SYS_READ => self.sys_read(args.a1, args.a2, args.a3),
             SYS_WRITE => self.sys_write(args.a1, args.a2, args.a3),
+            SYS_OPEN => self.sys_openat(AT_FDCWD, args.a1, args.a2),
             SYS_CLOSE => self
                 .close_fd(args.a1 as usize)
                 .map(|()| 0)
                 .unwrap_or_else(|e| e),
+            SYS_FSTAT => self.sys_fstat(args.a1 as usize, args.a2),
+            SYS_POLL => 1,
             SYS_LSEEK => self.sys_lseek(args.a1 as usize, args.a2 as i64, args.a3 as u32),
             SYS_MMAP => self.sys_mmap(args.a1, args.a2, args.a3, args.a4),
+            SYS_MPROTECT => 0,
             SYS_MUNMAP => self.sys_munmap(args.a1, args.a2),
             SYS_BRK => self.sys_brk(args.a1),
+            SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK | SYS_FCNTL | SYS_PRLIMIT64 => {
+                0
+            }
+            SYS_IOCTL => -ENOTTY,
             SYS_WRITEV => self.sys_writev(args.a1, args.a2, args.a3),
             SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => self.pid,
             SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
             SYS_ARCH_PRCTL => self.sys_arch_prctl(args.a1, args.a2),
             SYS_FUTEX => self.sys_futex(args.a1, args.a2, args.a3),
+            SYS_SCHED_GETAFFINITY => self.sys_sched_getaffinity(args.a3),
             SYS_GETDENTS64 => 0,
             SYS_CLOCK_GETTIME => self.sys_clock_gettime(args.a2),
             SYS_EXIT | SYS_EXIT_GROUP => return SyscallAction::Exit(args.a1 as i32),
@@ -668,6 +689,39 @@ impl ProcessContext {
             self.vfs = self.vfs.fork();
         }
         0
+    }
+
+    fn sys_fstat(&self, fd: usize, stat_ptr: u64) -> i64 {
+        let Some(Some(entry)) = self.fds.get(fd) else {
+            return -EBADF;
+        };
+        let mut st = [0u8; 144];
+        match entry {
+            FdEntry::ConsoleOut => {
+                let mode: u32 = 0o020666; // S_IFCHR
+                st[24..28].copy_from_slice(&mode.to_le_bytes());
+            }
+            FdEntry::File { path, .. } => {
+                let len = self.vfs.read_file("/", path).map(|d| d.len()).unwrap_or(0) as i64;
+                let mode: u32 = 0o100644; // S_IFREG
+                st[24..28].copy_from_slice(&mode.to_le_bytes());
+                st[48..56].copy_from_slice(&len.to_le_bytes());
+            }
+            _ => {
+                let mode: u32 = 0o010600; // S_IFIFO
+                st[24..28].copy_from_slice(&mode.to_le_bytes());
+            }
+        }
+        uaccess::copy_to_user(stat_ptr, &st)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e)
+    }
+
+    fn sys_sched_getaffinity(&self, mask_ptr: u64) -> i64 {
+        let mask: u64 = 1;
+        uaccess::copy_to_user(mask_ptr, &mask.to_le_bytes())
+            .map(|()| 8)
+            .unwrap_or_else(|e| e)
     }
 }
 

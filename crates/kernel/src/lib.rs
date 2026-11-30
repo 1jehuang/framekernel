@@ -219,6 +219,28 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         kprintln!(
             "[rust-kernel] M3i ok: real rustc Linux ELF64 passed (status=0) + CoW VFS rollback verified"
         );
+
+        // M6b: Execute a REAL full `std` Rust + musl libc ELF64 binary in Ring 3!
+        static STD_ELF: &[u8] = include_bytes!("../../../target/usertest-std.elf");
+        let std_loaded = elf::load_elf64(STD_ELF).expect("M6b: failed to load std ELF64");
+        let std_proc = linux_abi::ProcessContext::new(43, vfs::CowVfs::new(1024 * 1024));
+        linux_abi::set_current_process(std_proc);
+        let std_status = hal::syscall::enter_user_mode(
+            std_loaded.entry_rip,
+            std_loaded.user_rsp,
+            linux_abi::handle_syscall,
+        );
+        elf::unload_elf(std_loaded);
+        assert_eq!(std_status, 0, "M6b: std Rust musl ELF64 exited non-zero");
+        let std_after = linux_abi::take_current_process().expect("M6b: missing process");
+        assert_eq!(
+            &*std_after
+                .vfs
+                .read_file("/workspace", "std_test.txt")
+                .expect("M6b: std::fs::write did not persist"),
+            b"rust-std-on-rust-kernel"
+        );
+        kprintln!("[rust-kernel] M6b ok: REAL Rust std + musl libc binary passed in Ring 3!");
     }
 
     // M6d: Safe Ethernet/IPv4/UDP net stack self-test

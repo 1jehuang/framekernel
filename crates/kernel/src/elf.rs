@@ -147,15 +147,42 @@ pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, &'static str> {
         mapped_pages.push(vaddr);
     }
 
-    // Populate standard Linux x86_64 initial stack layout (16-byte aligned):
-    //   [rsp+0x00] argc = 0
-    //   [rsp+0x08] argv[0] = NULL
-    //   [rsp+0x10] envp[0] = NULL
-    //   [rsp+0x18] auxv: AT_PAGESZ (6) = 4096
-    //   [rsp+0x28] auxv: AT_NULL (0) = 0
-    let user_rsp = USER_STACK_TOP - 64;
-    let init_stack: [u64; 8] = [0, 0, 0, 6, PAGE_SIZE, 0, 0, 0];
-    let mut stack_bytes = [0u8; 64];
+    // Populate standard Linux x86_64 initial stack layout (16-byte aligned) for musl/glibc:
+    //   [USER_STACK_TOP - 32]  16 random bytes (AT_RANDOM target)
+    //   [USER_STACK_TOP - 48]  "rust-kernel\0" (argv[0] target)
+    //   [user_rsp]             argc=1, argv[0], NULL, envp[0]=NULL, auxv (AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_RANDOM, AT_NULL)
+    let rand_addr = USER_STACK_TOP - 32;
+    let argv0_addr = USER_STACK_TOP - 48;
+    let rand_bytes: [u8; 16] = [
+        0x42, 0x19, 0xa7, 0x3c, 0x88, 0xf1, 0x05, 0xd4, 0x91, 0x2b, 0x6e, 0x50, 0xc3, 0x7a, 0xe8,
+        0x11,
+    ];
+    hal::uaccess::copy_to_user(rand_addr, &rand_bytes)
+        .map_err(|_| "failed to write AT_RANDOM bytes")?;
+    hal::uaccess::copy_to_user(argv0_addr, b"rust-kernel\0")
+        .map_err(|_| "failed to write argv[0]")?;
+
+    let phdr_vaddr = 0x0000_0080_0000_0000u64 + phoff as u64;
+    let init_stack: [u64; 16] = [
+        1,          // argc
+        argv0_addr, // argv[0]
+        0,          // argv[1] = NULL
+        0,          // envp[0] = NULL
+        3,          // AT_PHDR
+        phdr_vaddr, // phdr vaddr
+        4,          // AT_PHENT
+        phentsize as u64,
+        5, // AT_PHNUM
+        phnum as u64,
+        6, // AT_PAGESZ
+        PAGE_SIZE,
+        25, // AT_RANDOM
+        rand_addr,
+        0, // AT_NULL
+        0,
+    ];
+    let user_rsp = USER_STACK_TOP - 48 - (init_stack.len() as u64 * 8);
+    let mut stack_bytes = [0u8; 16 * 8];
     for (i, word) in init_stack.iter().enumerate() {
         stack_bytes[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
     }
