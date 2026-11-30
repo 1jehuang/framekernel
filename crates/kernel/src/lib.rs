@@ -1,10 +1,11 @@
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
 mod elf;
 mod linux_abi;
+pub mod vfs;
 
 use alloc::boxed::Box;
 use alloc::string::String;

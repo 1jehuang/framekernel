@@ -23,7 +23,7 @@ pub enum SyscallAction {
 
 pub type SyscallHandler = fn(SyscallArgs) -> SyscallAction;
 
-#[cfg(all(target_arch = "x86_64", not(test)))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod x86_64 {
     use core::arch::{asm, naked_asm};
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -241,18 +241,18 @@ mod x86_64 {
 
 /// Initialize `syscall`/`sysretq` MSRs.
 pub fn init() {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     x86_64::init();
 }
 
 /// Transition to Ring 3 at `(entry_rip, user_rsp)`, dispatching syscalls to `handler`,
 /// and return the exit code once `handler` returns `SyscallAction::Exit(code)`.
 pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -> i32 {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::enter_user_mode(entry_rip, user_rsp, handler)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         let _ = (entry_rip, user_rsp, handler);
         0

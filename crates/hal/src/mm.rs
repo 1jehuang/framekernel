@@ -447,11 +447,11 @@ unsafe impl GlobalAlloc for LockedHeap {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(any(target_os = "uefi", target_os = "none"))]
 #[global_allocator]
 static KERNEL_HEAP: LockedHeap = LockedHeap::empty();
 
-#[cfg(test)]
+#[cfg(not(any(target_os = "uefi", target_os = "none")))]
 static KERNEL_HEAP: LockedHeap = LockedHeap::empty();
 
 #[cfg(test)]

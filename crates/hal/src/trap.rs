@@ -1,6 +1,6 @@
 //! x86_64 GDT, TSS (with IST1 for Double Fault), and IDT exception handling.
 
-#[cfg(all(target_arch = "x86_64", not(test)))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod x86_64 {
     use core::arch::{asm, naked_asm};
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -378,17 +378,17 @@ mod x86_64 {
 
 /// Initialize CPU descriptor tables (GDT, TSS with IST1, IDT).
 pub fn init() {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     x86_64::init();
 }
 
 /// Trigger a controlled `#BP` (`int3`) exception and return the total count handled.
 pub fn trigger_breakpoint_selftest() -> u64 {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::trigger_breakpoint_selftest()
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         0
     }
@@ -396,11 +396,11 @@ pub fn trigger_breakpoint_selftest() -> u64 {
 
 /// Enable the Local APIC periodic timer, wait for `target_ticks` interrupts, and return total ticks.
 pub fn lapic_timer_selftest(lapic_addr: u64, target_ticks: u64) -> u64 {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::lapic_timer_selftest(lapic_addr, target_ticks)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         let _ = (lapic_addr, target_ticks);
         0
