@@ -41,6 +41,15 @@ Multi-tenant cloud compute (AI coding agents, serverless sandboxes, bursty CI/bu
 - **vs. gVisor**: **2x-5x faster** on syscall- and filesystem-heavy workloads (`rustc`, `cargo`, linkers) with native Ring 0 syscalls, direct page cache, and no Go GC pauses.
 - **vs. Raw Linux Containers**: **Container-level (~1x) speed and density** (side-channel mitigations cost ~0-1% on modern AWS `c8a.metal` silicon), while eliminating C kernel-escape CVEs via `#![forbid(unsafe_code)]` + formal verification.
 
+### Security Model: What Is Ruled Out (and What Remains)
+
+| Layer | Security Bug Classes Covered | Runtime Cost |
+| :--- | :--- | :--- |
+| **1. Framekernel (`#![forbid(unsafe_code)]`)** | **Ruled out by construction** across 95%+ of the OS: buffer overflows, out-of-bounds reads/writes, use-after-free, double-free, dangling pointers, and data races (`Send`/`Sync`). | **Zero** (compile-time) |
+| **2. Formal Verification (Kani / Verus)** | **Ruled out by proof**: `crates/hal` MMU/paging/frame-allocator/`uaccess` soundness (no kernel frames writable in Ring 3, W^X, no cross-tenant frame aliasing, canonical bounds + `#PF` recovery) and safe-Rust isolation logic (VFS root containment, PID/FD/IPC isolation, quota enforcement, core scheduling, mandatory CSPRNG re-seeding on fork, panic-freedom on user input). | **Zero** (offline proofs) |
+| **3. Hardware Mitigations** | **Contained, not eliminated**: CPU microarchitectural side-channels (Spectre/SMT/MDS) and PCIe DMA attacks, mitigated via core scheduling (no cross-tenant SMT), `IBPB`/`VERW` on cross-tenant switches, and IOMMU isolation. | **~0-1%** on modern AWS `c8a.metal` |
+| **4. Residual Risks (Out of Scope)** | **Not ruled out by any OS alone**: shared L3/memory-bus/I/O timing noise (covert channels), CPU silicon/microcode/firmware bugs, formal-spec model gaps (mitigated with fuzzing + LTP), and vulnerabilities inside a tenant's own userspace code. | N/A |
+
 `rust-kernel` is built for general-purpose multi-tenant cloud sandboxing, driven by two first-class workloads:
 
 1. **Jcode Serverless Execution Environments**: Ephemeral coding-agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, stdio MCPs, shell hooks) with continuous active-CPU accounting, ~0 idle RAM footprint, O(1) CoW workspace branching/rollback, and millisecond freeze/thaw (with mandatory CSPRNG re-seeding on fork).
