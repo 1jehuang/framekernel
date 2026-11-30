@@ -4,6 +4,7 @@ pub mod acpi;
 pub mod boot;
 pub mod mm;
 pub mod paging;
+pub mod pci;
 pub mod syscall;
 pub mod trap;
 pub mod uaccess;

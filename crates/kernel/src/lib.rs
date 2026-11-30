@@ -87,6 +87,12 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     kprintln!("[rust-kernel] LAPIC timer ok: received {ticks} ticks");
     assert!(ticks >= 5, "expected >= 5 LAPIC timer ticks");
 
+    // PCIe bus enumeration (discovers NVMe / AWS ENA on bare metal and QEMU).
+    let mut pci_devs = [hal::pci::PciDevice::EMPTY; hal::pci::MAX_PCI_DEVICES];
+    let pci_count = hal::pci::enumerate(&mut pci_devs);
+    kprintln!("[rust-kernel] PCIe scan ok: {} devices found", pci_count);
+    assert!(pci_count > 0, "expected PCIe devices on q35/bare-metal");
+
     // 4-level paging init + high-half map/translate/R-W/unmap/W^X self-test.
     let pml4 = hal::paging::init();
     hal::paging::selftest().expect("4-level paging selftest failed");
