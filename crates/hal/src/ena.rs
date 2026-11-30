@@ -89,9 +89,46 @@ pub fn init_admin_queues(info: &EnaInfo, aq_phys: u64, acq_phys: u64) -> Result<
     Ok(())
 }
 
+/// ENA TX Submission Queue Descriptor (16-byte simplified header for bare-metal DMA).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnaTxDesc {
+    pub len_ctrl: u32,
+    pub meta_ctrl: u32,
+    pub buff_addr_lo: u32,
+    pub buff_addr_hi: u32,
+}
+
+impl EnaTxDesc {
+    /// Build a single-buffer ENA TX descriptor for `phys_addr` of length `len`.
+    pub const fn new(phys_addr: u64, len: u16, req_id: u16) -> Self {
+        Self {
+            len_ctrl: (len as u32) | (1 << 24) | (1 << 25), // first + last segment
+            meta_ctrl: (req_id as u32) << 16,
+            buff_addr_lo: phys_addr as u32,
+            buff_addr_hi: (phys_addr >> 32) as u32,
+        }
+    }
+}
+
+/// Ring an ENA TX/RX submission queue doorbell at `doorbell_offset`.
+#[inline]
+pub fn ring_doorbell(info: &EnaInfo, doorbell_offset: usize, tail: u16) {
+    mmio_write32(info.bar0, doorbell_offset, tail as u32);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ena_tx_descriptor_encodes_phys_addr_and_len() {
+        let d = EnaTxDesc::new(0x0000_0001_2345_6000, 1500, 7);
+        assert_eq!(d.buff_addr_lo, 0x2345_6000);
+        assert_eq!(d.buff_addr_hi, 0x1);
+        assert_eq!(d.len_ctrl & 0xffff, 1500);
+        assert_eq!((d.meta_ctrl >> 16) as u16, 7);
+    }
 
     #[test]
     fn non_ena_pci_device_is_rejected() {

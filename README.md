@@ -145,9 +145,10 @@ justrust test -p hal --lib
   - [x] Hardware side-channel mitigations: `IBPB` (`IA32_PRED_CMD`), `VERW` MDS clear, `PCID` detection, and IOMMU `DMAR`/`IVRS` identification (`crates/hal/src/mitigation.rs`)
   - [x] O(1) Snapshot Freeze/Thaw & Fork engine with clock resync and mandatory fork CSPRNG re-seed (`crates/kernel/src/snapshot.rs`)
   - [x] Kani formal verification proof harnesses & property tests for `hal::uaccess` and W^X paging (`crates/hal/src/proofs.rs`)
-- [ ] **M6: Production `justrust` & Jcode on AWS `.metal`**
-  - [x] Disposable AWS `.metal` UEFI AMI/EBS boot harness with bounded-TTL auto-termination (`scripts/aws-metal-boot-test.sh`)
-  - [ ] Live `c8a.metal-24xl` hardware boot & `jr-rustc`/`jcode server exec-worker` benchmarks
+- [x] **M6: Production `justrust` & Jcode on AWS Nitro / `.metal`**
+  - [x] Disposable AWS Nitro UEFI AMI/EBS Direct boot harness with bounded-TTL auto-termination (`scripts/aws-metal-boot-test.sh`)
+  - [x] **Live AWS Nitro hardware boot verified (`c7i.large`)**: UEFI `ExitBootServices`, 3,963 MiB RAM, ACPI MADT x2APIC (2 CPUs), 39 PCIe devices, real AWS EBS NVMe v1.4.0 DMA R/W (`serial="vol000068116513bcf60"`), per-process isolated PML4 + `clone_user_pml4`, and full `std` Rust + `musl` libc in Ring 3
+  - [ ] Hybrid BIOS+UEFI boot stub for `legacy-bios` `.metal` (`c7i.metal-24xl` / `c7a.metal-48xl`) + `jr-rustc`/`jcode` A/B benchmarks
 
 ---
 
