@@ -1113,7 +1113,17 @@ impl ProcessContext {
             Ok(b) => b,
             Err(e) => return e.to_errno(),
         };
-        let loaded = match crate::elf::load_elf64(&elf_bytes) {
+        // If the binary specifies a dynamic linker (`PT_INTERP`, e.g. `/lib/ld-musl-x86_64.so.1`),
+        // resolve and load the interpreter from the CoW VFS.
+        let image_to_load = if let Some(interp_path) = crate::elf::parse_interp(&elf_bytes) {
+            match self.vfs.read_file("/", interp_path) {
+                Ok(b) => b,
+                Err(e) => return e.to_errno(),
+            }
+        } else {
+            elf_bytes
+        };
+        let loaded = match crate::elf::load_elf64(&image_to_load) {
             Ok(l) => l,
             Err(_) => return -8, // -ENOEXEC
         };
