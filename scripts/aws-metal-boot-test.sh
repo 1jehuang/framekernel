@@ -111,7 +111,7 @@ for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
   if echo "$OUT" | grep -q "\[rust-kernel\]"; then
     echo "[aws-metal] SUCCESS: bare-metal serial boot verified on $INSTANCE_TYPE!"
     echo "----------------------------------------------------------------"
-    echo "$OUT" | grep -E "\[rust-kernel\]|\[ring3\]|\[usertest\]|\[std-musl\]" | tail -n 30
+    echo "$OUT" | grep -E "\[rust-kernel\]|\[ring3\]|\[usertest\]|\[std-musl\]|\[bench\]" | tail -n 35
     echo "----------------------------------------------------------------"
     exit 0
   fi
