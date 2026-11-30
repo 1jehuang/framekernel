@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+pub mod bench;
 pub mod cas;
 mod elf;
 mod linux_abi;
@@ -371,6 +372,16 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         (4000, 8080, b"rust-kernel-net".as_slice())
     );
     kprintln!("[rust-kernel] M6d ok: safe Ethernet/IPv4/UDP framing + RFC 1071 checksum verified");
+
+    // M10a: Run RDTSC microbenchmarks
+    let br = bench::run_all(256);
+    kprintln!(
+        "[bench] vfs_snap={} cyc/op | vfs_fork={} cyc/op | cas_hit_4k={} cyc/op | proc_fork={} cyc/op",
+        br.vfs_snapshot_cycles,
+        br.vfs_fork_cycles,
+        br.cas_hit_cycles,
+        br.proc_fork_cycles
+    );
 
     kprintln!("[rust-kernel] M1+M2+M3a-i self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)

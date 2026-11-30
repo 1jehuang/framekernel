@@ -1,5 +1,29 @@
 //! Hardware entropy source (`RDRAND` / `RDTSC` fallback) for CSPRNG seeding and fork re-seeding.
 
+/// Read the x86_64 Time-Stamp Counter (`RDTSC`) for cycle-accurate benchmarking.
+#[inline]
+pub fn rdtsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let lo: u32;
+        let hi: u32;
+        // SAFETY: `rdtsc` is always available on x86_64 and has no memory side effects.
+        unsafe {
+            core::arch::asm!(
+                "rdtsc",
+                out("eax") lo,
+                out("edx") hi,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        ((hi as u64) << 32) | (lo as u64)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
 /// Read 64 bits of hardware entropy from `RDRAND` (with `RDTSC` mixing fallback).
 pub fn hardware_entropy_u64() -> u64 {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
