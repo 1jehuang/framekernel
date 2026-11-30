@@ -127,6 +127,7 @@ Dependency direction is strictly acyclic:
 - **Drivers (AWS Bare-Metal First)**:
   - **Core Hardware (Tested in QEMU & AWS `.metal`)**: COM1 serial UART (`ttyS0` / EC2 serial console), ACPI/MADT/SMP bring-up, PCIe ECAM enumeration, **NVMe** block driver (used on both QEMU `-device nvme` and AWS Nitro EBS/instance-store NVMe), **AWS ENA** NIC driver, and **IOMMU** (Intel VT-d / AMD-Vi) DMA isolation.
   - **QEMU Dev Harness Only**: Minimal `virtio-net`/`virtio-rng` fallback strictly where QEMU cannot emulate AWS ENA directly.
+  - **TCP/IP Stack Decision (`smoltcp`)**: Use `smoltcp` (`no_std`, safe Rust) over `hal::ena` for RFC-compliant TCP/IP, ARP, DHCP, and DNS (1–5 Gbps, sufficient for Jcode Serverless and `justrust-cloud` builds). *Revisit later* if extreme multi-tenant workloads ever require saturating 10–100 Gbps ENA NICs with zero-copy multi-queue RSS/TSO/LRO.
 
 ### 5.2 Unified Memory Manager and Shared CAS Page Cache (`mm`)
 - **Physical Frame Allocator**:
