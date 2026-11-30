@@ -216,7 +216,7 @@ pub fn parse_interp(image: &[u8]) -> Option<&str> {
     let phoff = u64::from_le_bytes(image[32..40].try_into().ok()?) as usize;
     let phentsize = u16::from_le_bytes(image[54..56].try_into().ok()?) as usize;
     let phnum = u16::from_le_bytes(image[56..58].try_into().ok()?) as usize;
-    if phentsize < 56 {
+    if phentsize < 56 || phnum > 64 {
         return None;
     }
     for i in 0..phnum {

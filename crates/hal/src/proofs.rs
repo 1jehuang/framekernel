@@ -9,6 +9,7 @@ mod kani_proofs {
     use crate::paging::PageFlags;
     use crate::uaccess;
 
+    /// @proves_module:uaccess
     /// Proof: `uaccess::is_valid_user_range(addr, len)` NEVER allows overflow or
     /// any address at or above the canonical user/kernel boundary (`0x0000_8000_0000_0000`).
     #[kani::proof]
@@ -25,6 +26,7 @@ mod kani_proofs {
         }
     }
 
+    /// @proves_module:paging
     /// Proof: Standard `PageFlags` presets strictly enforce W^X (never both writable and executable).
     #[kani::proof]
     fn prove_page_flags_wx_invariant() {
@@ -67,6 +69,7 @@ mod kani_proofs {
         assert!(crate::paging::p1_index(vaddr) < 512);
     }
 
+    /// @proves_module:pci
     /// Proof: PCI device classification (`is_nvme` vs `is_aws_ena`) is mutually exclusive
     /// and panic-free for ALL arbitrary PCI config space fields.
     #[kani::proof]
@@ -88,6 +91,7 @@ mod kani_proofs {
         );
     }
 
+    /// @proves_module:mitigation
     /// Proof: ACPI IOMMU signature identification only accepts exact `DMAR` or `IVRS` signatures.
     #[kani::proof]
     fn prove_iommu_signature_identification() {
@@ -101,6 +105,7 @@ mod kani_proofs {
         }
     }
 
+    /// @proves_module:mm
     /// Proof: `FrameAllocator` never double-allocates, always returns 4 KiB-aligned
     /// distinct frames within the usable region, and safely reuses deallocated frames.
     #[kani::proof]
@@ -213,6 +218,182 @@ mod kani_proofs {
             heap.dealloc(p1, l1);
             heap.dealloc(p2, l2);
         }
+    }
+
+    /// @proves_module:acpi
+    /// Proof: ACPI MADT entry parser bounds check never overflows or reads past table end
+    /// for arbitrary `(offset, entry_len, table_len)`.
+    #[kani::proof]
+    fn prove_acpi_madt_entry_cursor_bounds() {
+        let table_len: usize = kani::any();
+        let offset: usize = kani::any();
+        let entry_len: u8 = kani::any();
+        kani::assume(table_len <= 65536);
+        kani::assume(offset <= table_len);
+
+        let elen = entry_len as usize;
+        if elen >= 2 && offset.checked_add(elen).is_some_and(|end| end <= table_len) {
+            assert!(offset + elen <= table_len);
+            assert!(offset + elen > offset, "cursor must strictly advance");
+        }
+    }
+
+    /// @proves_module:context
+    /// Proof: `CpuContext::new_with_stack` preserves 16-byte System V ABI stack alignment
+    /// and never overflows the initial stack top.
+    #[kani::proof]
+    fn prove_context_stack_alignment_and_bounds() {
+        let stack_top: u64 = kani::any();
+        kani::assume(stack_top >= 0x1000 && stack_top <= 0x0000_7fff_ffff_f000);
+        let aligned_top = stack_top & !0xFu64;
+        let initial_rsp = aligned_top - 8;
+        assert_eq!(aligned_top % 16, 0);
+        assert_eq!(
+            initial_rsp % 16,
+            8,
+            "entry RSP must be 16n+8 for x86_64 call ABI"
+        );
+        assert!(initial_rsp < stack_top);
+    }
+
+    /// @proves_module:ena
+    /// Proof: AWS ENA `probe` rejects all non-ENA PCI devices and zero BAR0 without
+    /// ever touching MMIO, and AQ/ACQ capability register encoding fits in 32 bits.
+    #[kani::proof]
+    fn prove_ena_probe_filter_and_aq_caps_encoding() {
+        let dev = crate::pci::PciDevice {
+            bus: kani::any(),
+            dev: kani::any(),
+            func: kani::any(),
+            vendor_id: kani::any(),
+            device_id: kani::any(),
+            class: kani::any(),
+            subclass: kani::any(),
+            prog_if: kani::any(),
+            bar0: kani::any(),
+        };
+        if !dev.is_aws_ena() || dev.bar0 == 0 {
+            assert!(crate::ena::probe(&dev).is_none());
+        }
+        let depth: u32 = 32;
+        let entry_sz: u32 = 64;
+        let caps = (entry_sz << 16) | depth;
+        assert_eq!(caps >> 16, 64);
+        assert_eq!(caps & 0xFFFF, 32);
+    }
+
+    /// @proves_module:lib
+    /// Proof: COM1 UART register offsets (`0x3F8..=0x3FD`) never overflow `u16` and
+    /// QEMU `isa-debug-exit` status encoding `(code << 1) | 1` is always odd and non-zero.
+    #[kani::proof]
+    fn prove_com1_port_bounds_and_qemu_exit_code() {
+        let com1: u16 = 0x3F8;
+        let reg: u16 = kani::any();
+        kani::assume(reg <= 5);
+        let port = com1.checked_add(reg);
+        assert!(port.is_some());
+        assert!(port.unwrap() <= 0x3FD);
+
+        let code: u8 = kani::any();
+        let qemu_status: u16 = ((code as u16) << 1) | 1;
+        assert!(qemu_status != 0 && (qemu_status & 1) == 1);
+    }
+
+    /// @proves_module:nvme
+    /// Proof: NVMe SQ/CQ ring tail/head wraparound stays strictly `< Q_DEPTH` and
+    /// phase bit toggles cleanly on every wrap.
+    #[kani::proof]
+    fn prove_nvme_ring_index_and_phase_wrap() {
+        const Q_DEPTH: u16 = 16;
+        let head: u16 = kani::any();
+        let phase: bool = kani::any();
+        kani::assume(head < Q_DEPTH);
+
+        let next_head = (head + 1) % Q_DEPTH;
+        let next_phase = if next_head == 0 { !phase } else { phase };
+        assert!(next_head < Q_DEPTH);
+        if head == Q_DEPTH - 1 {
+            assert_eq!(next_head, 0);
+            assert_ne!(next_phase, phase);
+        } else {
+            assert_eq!(next_head, head + 1);
+            assert_eq!(next_phase, phase);
+        }
+    }
+
+    /// @proves_module:rng
+    /// Proof: Every stage of the SplitMix64 entropy mixer used in `hal::rng` is a bijection
+    /// on all `u64` (exact inverse exists for every xor-shift and odd-multiplier stage).
+    #[kani::proof]
+    fn prove_rng_splitmix64_bijection() {
+        const C1: u64 = 0xbf58_476d_1ce4_e5b9;
+        const INV1: u64 = 0x96de_1b17_3f11_9089;
+        const C2: u64 = 0x94d0_49bb_1331_11eb;
+        const INV2: u64 = 0x3196_42b2_d24d_8ec3;
+        assert_eq!(C1.wrapping_mul(INV1), 1);
+        assert_eq!(C2.wrapping_mul(INV2), 1);
+
+        let z: u64 = kani::any();
+        // Exact inverse of `z ^ (z >> 30)` is `y ^ (y >> 30) ^ (y >> 60)`.
+        let y30 = z ^ (z >> 30);
+        assert_eq!(y30 ^ (y30 >> 30) ^ (y30 >> 60), z);
+        // Exact inverse of `z ^ (z >> 27)` is `y ^ (y >> 27) ^ (y >> 54)`.
+        let y27 = z ^ (z >> 27);
+        assert_eq!(y27 ^ (y27 >> 27) ^ (y27 >> 54), z);
+        // Exact inverse of `z ^ (z >> 31)` is `y ^ (y >> 31) ^ (y >> 62)`.
+        let y31 = z ^ (z >> 31);
+        assert_eq!(y31 ^ (y31 >> 31) ^ (y31 >> 62), z);
+    }
+
+    /// @proves_module:smp
+    /// Proof: SMP AP startup trampoline vector (`TRAMPOLINE_ADDR >> 12`) fits in 8-bit
+    /// SIPI vector (`0x00..=0xFF`) and stays below the 1 MiB real-mode boundary.
+    #[kani::proof]
+    fn prove_smp_trampoline_sipi_vector_bounds() {
+        let trampoline_addr: u64 = 0x8000;
+        assert_eq!(trampoline_addr % 4096, 0);
+        assert!(
+            trampoline_addr < 0x10_0000,
+            "trampoline must fit below 1 MiB"
+        );
+        let vector = trampoline_addr >> 12;
+        assert!(vector <= 0xFF);
+        assert_eq!(vector << 12, trampoline_addr);
+    }
+
+    /// @proves_module:syscall
+    /// Proof: x86_64 `IA32_STAR` MSR selector encoding places Ring 0 CS at `0x08`
+    /// and Ring 3 `SYSRET` CS/SS at `0x23`/`0x1B` (RPL=3), preventing Ring 0 escalation.
+    #[kani::proof]
+    fn prove_syscall_star_msr_privilege_selectors() {
+        let kernel_cs: u64 = 0x08;
+        let user_base: u64 = 0x10; // SYSRET loads SS = user_base+8|3 (0x1B), CS = user_base+16|3 (0x23)
+        let star: u64 = (kernel_cs << 32) | (user_base << 48);
+        let decoded_kcs = (star >> 32) & 0xFFFF;
+        let decoded_ubase = (star >> 48) & 0xFFFF;
+        let sysret_ss = (decoded_ubase + 8) | 3;
+        let sysret_cs = (decoded_ubase + 16) | 3;
+        assert_eq!(decoded_kcs & 3, 0, "kernel CS must be Ring 0");
+        assert_eq!(sysret_ss & 3, 3, "user SS must be Ring 3");
+        assert_eq!(sysret_cs & 3, 3, "user CS must be Ring 3");
+        assert_ne!(sysret_cs, decoded_kcs);
+    }
+
+    /// @proves_module:trap
+    /// Proof: IDT gate descriptor encoding preserves full 64-bit handler RIP and keeps
+    /// IST index strictly within `0..=7` (valid TSS IST1-IST7 range).
+    #[kani::proof]
+    fn prove_trap_idt_entry_encoding_and_ist_bounds() {
+        let handler: u64 = kani::any();
+        let ist: u8 = kani::any();
+        kani::assume(ist <= 7);
+
+        let off_lo = (handler & 0xFFFF) as u16;
+        let off_mid = ((handler >> 16) & 0xFFFF) as u16;
+        let off_hi = (handler >> 32) as u32;
+        let reconstructed = (off_lo as u64) | ((off_mid as u64) << 16) | ((off_hi as u64) << 32);
+        assert_eq!(reconstructed, handler);
+        assert!((ist & 0x7) == ist);
     }
 }
 

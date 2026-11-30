@@ -34,10 +34,12 @@ impl PciDevice {
         self.class == 0x01 && self.subclass == 0x08 && self.prog_if == 0x02
     }
 
-    /// Amazon Elastic Network Adapter (AWS ENA).
+    /// Amazon Elastic Network Adapter (AWS ENA, PCI Network Controller class 0x02).
     #[inline]
     pub const fn is_aws_ena(&self) -> bool {
-        self.vendor_id == 0x1D0F && (self.device_id == 0xEC20 || self.device_id == 0xEC21)
+        self.class == 0x02
+            && self.vendor_id == 0x1D0F
+            && (self.device_id == 0xEC20 || self.device_id == 0xEC21)
     }
 }
 

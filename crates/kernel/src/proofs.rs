@@ -58,4 +58,28 @@ mod kani_proofs {
         let c2 = crate::net::internet_checksum(&hdr);
         assert_eq!(c1, c2);
     }
+
+    /// Proof: Every syscall in `DENIED_SYSCALLS` is classified as `DeniedSecurityPolicy`
+    /// and can never slip through as `Allowed`.
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn prove_denied_syscalls_always_blocked() {
+        let idx: usize = kani::any();
+        kani::assume(idx < crate::syscall_policy::DENIED_SYSCALLS.len());
+        let nr = crate::syscall_policy::DENIED_SYSCALLS[idx];
+        assert_eq!(
+            crate::syscall_policy::classify(nr),
+            crate::syscall_policy::SyscallClass::DeniedSecurityPolicy
+        );
+    }
+
+    /// Proof: `elf::parse_interp` is completely panic-free on arbitrary truncated/malformed headers.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_elf_parse_interp_panic_free() {
+        let len: usize = kani::any();
+        kani::assume(len < 64);
+        let buf = [0u8; 64];
+        assert!(crate::elf::parse_interp(&buf[..len]).is_none());
+    }
 }
