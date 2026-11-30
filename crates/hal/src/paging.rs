@@ -275,6 +275,35 @@ mod x86_64 {
         mm::dealloc_frame(frame);
         Ok(())
     }
+
+    pub fn active_pml4() -> u64 {
+        read_cr3() & ADDR_MASK
+    }
+
+    /// Allocate a fresh per-process PML4 that shares kernel PML4[0] (identity map)
+    /// while leaving PML4[1] (Ring 3 user space `0x80_0000_0000..`) completely empty.
+    pub fn create_user_pml4() -> Option<u64> {
+        let new_frame = mm::alloc_frame()?;
+        let cur_pml4 = read_cr3() & ADDR_MASK;
+        // SAFETY: Both `cur_pml4` and `new_frame.addr` are valid 4 KiB-aligned
+        // physical frames in the identity-mapped region.
+        unsafe {
+            let src = cur_pml4 as *const u64;
+            let dst = new_frame.addr as *mut u64;
+            core::ptr::write_bytes(dst, 0, 512);
+            // Share kernel low-half identity mapping (PML4 slot 0) only.
+            *dst = *src;
+        }
+        Some(new_frame.addr)
+    }
+
+    /// Switch the active CPU address space to `pml4_phys` (flushes non-global TLB).
+    pub fn switch_pml4(pml4_phys: u64) {
+        // SAFETY: `pml4_phys` is a valid 4 KiB-aligned PML4 frame sharing kernel PML4[0].
+        unsafe {
+            write_cr3(pml4_phys & ADDR_MASK);
+        }
+    }
 }
 
 /// Enable NXE and switch to a kernel-owned writable PML4. Returns the PML4 physical address.
@@ -325,6 +354,42 @@ pub fn translate(vaddr: u64) -> Option<u64> {
     {
         let _ = vaddr;
         None
+    }
+}
+
+/// Allocate a fresh per-process PML4 sharing kernel PML4[0] with an isolated Ring 3 space.
+pub fn create_user_pml4() -> Option<u64> {
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    {
+        x86_64::create_user_pml4()
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    {
+        None
+    }
+}
+
+/// Switch the active address space (`CR3`) to `pml4_phys`.
+pub fn switch_pml4(pml4_phys: u64) {
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    {
+        x86_64::switch_pml4(pml4_phys);
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    {
+        let _ = pml4_phys;
+    }
+}
+
+/// Return the currently active PML4 physical address.
+pub fn active_pml4() -> u64 {
+    #[cfg(all(target_arch = "x86_64", not(test)))]
+    {
+        x86_64::active_pml4()
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    {
+        0
     }
 }
 

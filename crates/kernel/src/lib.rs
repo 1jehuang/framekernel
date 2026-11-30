@@ -241,6 +241,29 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             b"rust-std-on-rust-kernel"
         );
         kprintln!("[rust-kernel] M6b ok: REAL Rust std + musl libc binary passed in Ring 3!");
+
+        // M6c: Verify per-process isolated PML4 address spaces
+        let kernel_pml4 = hal::paging::active_pml4();
+        let pml4_a = hal::paging::create_user_pml4().expect("M6c: create pml4_a");
+        let pml4_b = hal::paging::create_user_pml4().expect("M6c: create pml4_b");
+        let test_va = 0x0000_0080_0500_0000u64;
+        let frame_a = hal::mm::alloc_frame().expect("M6c: alloc frame_a");
+        hal::paging::switch_pml4(pml4_a);
+        hal::paging::map_4k(test_va, frame_a, hal::paging::PageFlags::USER_RW)
+            .expect("M6c: map in pml4_a");
+        assert_eq!(hal::paging::translate(test_va), Some(frame_a.addr));
+        hal::paging::switch_pml4(pml4_b);
+        assert_eq!(
+            hal::paging::translate(test_va),
+            None,
+            "M6c: pml4_b must not see pml4_a user mappings"
+        );
+        hal::paging::switch_pml4(kernel_pml4);
+        kprintln!(
+            "[rust-kernel] M6c ok: per-process isolated PML4 verified ({:#x} vs {:#x})",
+            pml4_a,
+            pml4_b
+        );
     }
 
     // M6d: Safe Ethernet/IPv4/UDP net stack self-test
