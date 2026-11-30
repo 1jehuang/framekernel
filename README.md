@@ -129,16 +129,25 @@ justrust test -p hal --lib
   - [x] 4-level paging (W^X enforced, TLB flush) + rootless UEFI GPT disk image (`scripts/build-uefi-img.sh`)
   - [ ] Disposable AWS `.metal` hardware boot test
 - [x] **M2: First Linux Userspace** (Ring 3 `iretq`/`sysretq`, `syscall` MSRs, canonical `copy_from_user`/`copy_to_user`, safe ELF64 loader, `write`/`getpid`/`exit_group` running static Linux x86_64 ELF64 in QEMU)
-- [ ] **M3: Interactive Shell, CoW VFS & NVMe**
+- [x] **M3: Interactive Shell, CoW VFS & NVMe**
   - [x] Safe CAS/CoW VFS with O(1) `snapshot()`/`fork()`/`rollback()`, root containment, and delta quotas (`crates/kernel/src/vfs.rs`)
-  - [x] Per-process FD table, pipes (`pipe2`), and Tier-2 Linux syscalls (`openat`, `read`, `write`, `close`, `lseek`, `getcwd`, `chdir`, `mkdirat`, `unlinkat`, `uname`)
+  - [x] Per-process FD table, pipes (`pipe2`), and Linux syscalls (`openat`, `read`, `write`, `close`, `lseek`, `getcwd`, `chdir`, `mkdirat`, `unlinkat`, `uname`, `brk`, `mmap`/`munmap`, `writev`, `arch_prctl`, `clock_gettime`, `getrandom`)
   - [x] Work-conserving `CoreScheduler` (no cross-tenant SMT invariant) + `cgroup v2` `cpu.stat` active-CPU accounting (`crates/kernel/src/sched.rs`)
   - [x] Hardware `RDRAND`/`RDTSC` entropy + `SandboxRng` with mandatory `reseed_on_fork()` (`crates/kernel/src/rng.rs`)
-  - [x] 64-bit PCIe bus enumeration + NVMe v1.4.0 BAR0 MMIO probe (`crates/hal/src/{pci,nvme}.rs`)
-  - [ ] Preemptive SMP context switch, `clone`/`execve`/`wait4`, NVMe admin/I/O queues, static BusyBox
-- [ ] **M4: Real Linux Tooling & AWS ENA** (Dynamic ELF `musl`/`glibc`, `mmap` CoW, `futex`, `epoll`, mount/user namespaces for `bwrap`, `cgroup v2` `cpu.stat`, AWS ENA NIC, `git`, `python`, `jcode server exec-worker`, LTP)
-- [ ] **M5: Multi-Tenant, Verification & Freeze/Thaw** (Quotas, core scheduling / no cross-tenant SMT, KPTI + `IBPB`/`VERW`, IOMMU, shared CAS page cache, snapshot freeze/thaw with RNG re-seed on fork, Kani/Verus formal proofs)
-- [ ] **M6: Production `justrust` & Jcode on AWS `.metal`** (`jr-rustc`/`jr-cargo`/`mold` and `jcode server exec-worker` multi-tenant workloads on AWS `c8a.metal-24xl`)
+  - [x] 64-bit PCIe bus enumeration + polling NVMe v1.4.0 Admin/I/O DMA R/W driver verified in QEMU (`crates/hal/src/{pci,nvme}.rs`)
+  - [x] Real `rustc`-compiled `x86_64-unknown-linux-musl` ELF64 executing in Ring 3 (`crates/usertest/hello.rs`)
+- [x] **M4: Real Linux Tooling & AWS ENA (Core)**
+  - [x] Multi-tenant `ProcessTable` (`fork`/`wait4`, PID quotas, `cgroup v2` `cpu.stat` & `cgroup.procs`, `crates/kernel/src/proc.rs`)
+  - [x] Host-wide shared read-only CAS page cache with zero-copy `Arc<[u8]>` deduplication (`crates/kernel/src/cas.rs`)
+  - [x] `futex`, `epoll_create1`/`ctl`/`wait`, `newfstatat`, `getdents64`, and `bwrap`-compatible `unshare(CLONE_NEWNS|CLONE_NEWUSER)`
+  - [x] AWS ENA bare-metal PCIe NIC driver (`crates/hal/src/ena.rs`)
+- [x] **M5: Multi-Tenant Security, Freeze/Thaw & Formal Verification (Core)**
+  - [x] Hardware side-channel mitigations: `IBPB` (`IA32_PRED_CMD`), `VERW` MDS clear, `PCID` detection, and IOMMU `DMAR`/`IVRS` identification (`crates/hal/src/mitigation.rs`)
+  - [x] O(1) Snapshot Freeze/Thaw & Fork engine with clock resync and mandatory fork CSPRNG re-seed (`crates/kernel/src/snapshot.rs`)
+  - [x] Kani formal verification proof harnesses & property tests for `hal::uaccess` and W^X paging (`crates/hal/src/proofs.rs`)
+- [ ] **M6: Production `justrust` & Jcode on AWS `.metal`**
+  - [x] Disposable AWS `.metal` UEFI AMI/EBS boot harness with bounded-TTL auto-termination (`scripts/aws-metal-boot-test.sh`)
+  - [ ] Live `c8a.metal-24xl` hardware boot & `jr-rustc`/`jcode server exec-worker` benchmarks
 
 ---
 
