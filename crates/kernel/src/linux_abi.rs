@@ -17,7 +17,9 @@ const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_OPEN: u64 = 2;
 const SYS_CLOSE: u64 = 3;
+const SYS_STAT: u64 = 4;
 const SYS_FSTAT: u64 = 5;
+const SYS_LSTAT: u64 = 6;
 const SYS_POLL: u64 = 7;
 const SYS_LSEEK: u64 = 8;
 const SYS_MMAP: u64 = 9;
@@ -30,6 +32,7 @@ const SYS_IOCTL: u64 = 16;
 const SYS_PREAD64: u64 = 17;
 const SYS_PWRITE64: u64 = 18;
 const SYS_WRITEV: u64 = 20;
+const SYS_MREMAP: u64 = 25;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
 const SYS_GETPID: u64 = 39;
@@ -44,14 +47,25 @@ const SYS_EXIT: u64 = 60;
 const SYS_WAIT4: u64 = 61;
 const SYS_UNAME: u64 = 63;
 const SYS_FCNTL: u64 = 72;
+const SYS_FLOCK: u64 = 73;
 const SYS_FTRUNCATE: u64 = 77;
 const SYS_GETCWD: u64 = 79;
 const SYS_CHDIR: u64 = 80;
+const SYS_RENAME: u64 = 82;
+const SYS_FCHMOD: u64 = 91;
+const SYS_FCHOWN: u64 = 93;
+const SYS_UMASK: u64 = 95;
 const SYS_GETUID: u64 = 102;
 const SYS_GETGID: u64 = 104;
 const SYS_GETEUID: u64 = 107;
 const SYS_GETEGID: u64 = 108;
+const SYS_SETPGID: u64 = 109;
+const SYS_GETPPID: u64 = 110;
+const SYS_GETPGRP: u64 = 111;
+const SYS_SETSID: u64 = 112;
 const SYS_SIGALTSTACK: u64 = 131;
+const SYS_STATFS: u64 = 137;
+const SYS_FSTATFS: u64 = 138;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
 const SYS_FUTEX: u64 = 202;
@@ -66,8 +80,10 @@ const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_UNLINKAT: u64 = 263;
+const SYS_SYMLINKAT: u64 = 266;
 const SYS_READLINKAT: u64 = 267;
 const SYS_UNSHARE: u64 = 272;
+const SYS_UTIMENSAT: u64 = 280;
 const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_PIPE2: u64 = 293;
 const SYS_DUP3: u64 = 292;
@@ -315,6 +331,7 @@ impl ProcessContext {
                 .close_fd(args.a1 as usize)
                 .map(|()| 0)
                 .unwrap_or_else(|e| e),
+            SYS_STAT | SYS_LSTAT => self.sys_newfstatat(AT_FDCWD, args.a1, args.a2),
             SYS_FSTAT => self.sys_fstat(args.a1 as usize, args.a2),
             SYS_POLL => 1,
             SYS_LSEEK => self.sys_lseek(args.a1 as usize, args.a2 as i64, args.a3 as u32),
@@ -329,6 +346,7 @@ impl ProcessContext {
             SYS_PREAD64 => self.sys_pread64(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_PWRITE64 => self.sys_pwrite64(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_WRITEV => self.sys_writev(args.a1, args.a2, args.a3),
+            SYS_MREMAP => self.sys_mmap(0, args.a3, 3, MAP_ANONYMOUS, -1, 0),
             SYS_DUP => self.sys_dup(args.a1 as usize),
             SYS_DUP2 | SYS_DUP3 => self.sys_dup2(args.a1 as usize, args.a2 as usize),
             SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => self.pid,
@@ -340,6 +358,11 @@ impl ProcessContext {
             SYS_EXECVE => self.sys_execve(args.a1),
             SYS_WAIT4 => -10, // -ECHILD when no background children
             SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
+            SYS_GETPPID | SYS_GETPGRP | SYS_SETSID => self.pid,
+            SYS_SETPGID | SYS_FLOCK | SYS_FCHMOD | SYS_FCHOWN | SYS_UTIMENSAT => 0,
+            SYS_UMASK => 0o022,
+            SYS_STATFS | SYS_FSTATFS => self.sys_statfs(args.a2),
+            SYS_SYMLINKAT => -ENOSYS,
             SYS_ARCH_PRCTL => self.sys_arch_prctl(args.a1, args.a2),
             SYS_FUTEX => self.sys_futex(args.a1, args.a2, args.a3),
             SYS_SCHED_GETAFFINITY => self.sys_sched_getaffinity(args.a3),
@@ -348,11 +371,12 @@ impl ProcessContext {
             SYS_EXIT | SYS_EXIT_GROUP => return SyscallAction::Exit(args.a1 as i32),
             SYS_EPOLL_CREATE1 => self.sys_epoll_create1(),
             SYS_EPOLL_CTL => self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32),
-            SYS_EPOLL_WAIT => 0,
+            SYS_EPOLL_WAIT => self.sys_epoll_wait(args.a1 as usize, args.a2, args.a3 as usize),
             SYS_UNAME => self.sys_uname(args.a1),
             SYS_FTRUNCATE => self.sys_ftruncate(args.a1 as usize, args.a2 as usize),
             SYS_GETCWD => self.sys_getcwd(args.a1, args.a2 as usize),
             SYS_CHDIR => self.sys_chdir(args.a1),
+            SYS_RENAME => self.sys_renameat2(AT_FDCWD, args.a1, AT_FDCWD, args.a2),
             SYS_OPENAT => self.sys_openat(args.a1 as i64, args.a2, args.a3),
             SYS_MKDIRAT => self.sys_mkdirat(args.a1 as i64, args.a2),
             SYS_NEWFSTATAT => self.sys_newfstatat(args.a1 as i64, args.a2, args.a3),
@@ -795,6 +819,63 @@ impl ProcessContext {
             }
             _ => -EINVAL,
         }
+    }
+
+    fn sys_epoll_wait(&self, epfd: usize, events_ptr: u64, maxevents: usize) -> i64 {
+        const EPOLLIN: u32 = 0x1;
+        const EPOLLOUT: u32 = 0x4;
+        if maxevents == 0 {
+            return -EINVAL;
+        }
+        let Some(Some(FdEntry::Epoll(list))) = self.fds.get(epfd) else {
+            return -EBADF;
+        };
+        let watched: Vec<(i32, u32)> = list.lock().clone();
+        let mut ready_count = 0usize;
+        for (target_fd, _) in watched {
+            if ready_count >= maxevents {
+                break;
+            }
+            let Some(Some(entry)) = self.fds.get(target_fd as usize) else {
+                continue;
+            };
+            let revents = match entry {
+                FdEntry::PipeRead(p) => {
+                    if !p.lock().data.is_empty() {
+                        EPOLLIN
+                    } else {
+                        0
+                    }
+                }
+                FdEntry::PipeWrite(_) | FdEntry::ConsoleOut => EPOLLOUT,
+                FdEntry::File { .. } => EPOLLIN | EPOLLOUT,
+                _ => 0,
+            };
+            if revents != 0 {
+                // Linux x86_64 `struct epoll_event` is packed 12 bytes: events(u32) + data(u64).
+                let mut ev = [0u8; 12];
+                ev[0..4].copy_from_slice(&revents.to_le_bytes());
+                ev[4..12].copy_from_slice(&(target_fd as u64).to_le_bytes());
+                if let Err(e) = uaccess::copy_to_user(events_ptr + (ready_count as u64) * 12, &ev) {
+                    return e;
+                }
+                ready_count += 1;
+            }
+        }
+        ready_count as i64
+    }
+
+    fn sys_statfs(&self, buf_ptr: u64) -> i64 {
+        // Linux x86_64 `struct statfs` is 120 bytes: f_type(8) + f_bsize(8) + f_blocks(8) + f_bfree(8) + f_bavail(8)
+        let mut st = [0u8; 120];
+        st[0..8].copy_from_slice(&0x0102_1994u64.to_le_bytes()); // TMPFS_MAGIC
+        st[8..16].copy_from_slice(&4096u64.to_le_bytes());
+        st[16..24].copy_from_slice(&65536u64.to_le_bytes());
+        st[24..32].copy_from_slice(&65536u64.to_le_bytes());
+        st[32..40].copy_from_slice(&65536u64.to_le_bytes());
+        uaccess::copy_to_user(buf_ptr, &st)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e)
     }
 
     fn sys_newfstatat(&self, dirfd: i64, path_ptr: u64, stat_ptr: u64) -> i64 {

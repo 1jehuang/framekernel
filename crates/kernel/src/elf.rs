@@ -206,6 +206,36 @@ pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, &'static str> {
     })
 }
 
+/// Parse `PT_INTERP` (p_type = 3) from an ELF64 image to discover the dynamic linker path
+/// (e.g. `/lib/ld-musl-x86_64.so.1`), if present.
+pub fn parse_interp(image: &[u8]) -> Option<&str> {
+    const PT_INTERP: u32 = 3;
+    if image.len() < 64 || &image[0..4] != b"\x7fELF" || image[4] != 2 {
+        return None;
+    }
+    let phoff = u64::from_le_bytes(image[32..40].try_into().ok()?) as usize;
+    let phentsize = u16::from_le_bytes(image[54..56].try_into().ok()?) as usize;
+    let phnum = u16::from_le_bytes(image[56..58].try_into().ok()?) as usize;
+    if phentsize < 56 {
+        return None;
+    }
+    for i in 0..phnum {
+        let off = phoff.checked_add(i.checked_mul(phentsize)?)?;
+        if off + 56 > image.len() {
+            return None;
+        }
+        let p_type = u32::from_le_bytes(image[off..off + 4].try_into().ok()?);
+        if p_type == PT_INTERP {
+            let p_offset = u64::from_le_bytes(image[off + 8..off + 16].try_into().ok()?) as usize;
+            let p_filesz = u64::from_le_bytes(image[off + 32..off + 40].try_into().ok()?) as usize;
+            let slice = image.get(p_offset..p_offset.checked_add(p_filesz)?)?;
+            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            return core::str::from_utf8(&slice[..end]).ok();
+        }
+    }
+    None
+}
+
 /// Unmap and free all pages owned by a loaded ELF image.
 pub fn unload_elf(loaded: LoadedElf) {
     for vaddr in loaded.mapped_pages {

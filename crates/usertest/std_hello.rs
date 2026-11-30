@@ -18,6 +18,18 @@ fn main() {
     let s = std::fs::read_to_string("/workspace/std_test.txt").unwrap();
     assert_eq!(s, "rust-std-on-rust-kernel");
 
+    // Verify metadata + ftruncate (set_len) + rename (renameat2)
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/workspace/std_test.txt")
+        .unwrap();
+    f.set_len(8).unwrap();
+    drop(f);
+    assert_eq!(std::fs::metadata("/workspace/std_test.txt").unwrap().len(), 8);
+    std::fs::rename("/workspace/std_test.txt", "/workspace/std_renamed.txt").unwrap();
+    assert_eq!(std::fs::read_to_string("/workspace/std_renamed.txt").unwrap(), "rust-std");
+    std::fs::write("/workspace/std_test.txt", "rust-std-on-rust-kernel").unwrap();
+
     // Verify virtual cgroup v2 cpu.stat
     let cpu_stat = std::fs::read_to_string("/sys/fs/cgroup/cpu.stat").unwrap();
     assert!(cpu_stat.contains("usage_usec "));
