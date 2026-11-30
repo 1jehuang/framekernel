@@ -17,11 +17,17 @@ rustup run stable rustc --edition=2024 --target x86_64-unknown-linux-musl -O \
   "$ROOT/crates/usertest/std_hello.rs" -o "$ROOT/target/usertest-std.elf"
 
 # x86_64-unknown-uefi is a cross target (unsupported on justrust hosted), so build with rustup's cargo.
-rustup run stable cargo build -p boot-uefi --target x86_64-unknown-uefi
+if [[ "${RELEASE:-0}" == "1" ]]; then
+  rustup run stable cargo build --release -p boot-uefi --target x86_64-unknown-uefi
+  EFI_BIN="$ROOT/target/x86_64-unknown-uefi/release/boot-uefi.efi"
+else
+  rustup run stable cargo build -p boot-uefi --target x86_64-unknown-uefi
+  EFI_BIN="$ROOT/target/x86_64-unknown-uefi/debug/boot-uefi.efi"
+fi
 
 ESP="$ROOT/target/esp"
 mkdir -p "$ESP/EFI/BOOT"
-cp "$ROOT/target/x86_64-unknown-uefi/debug/boot-uefi.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
+cp "$EFI_BIN" "$ESP/EFI/BOOT/BOOTX64.EFI"
 
 OVMF="/usr/share/edk2/x64/OVMF_CODE.4m.fd"
 if [[ ! -f "$OVMF" ]]; then
