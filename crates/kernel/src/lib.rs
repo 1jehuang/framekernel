@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+pub mod cas;
 mod elf;
 mod linux_abi;
 pub mod proc;
