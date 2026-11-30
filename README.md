@@ -8,14 +8,32 @@ Built with a `#![forbid(unsafe_code)]` **framekernel** architecture, **formal ve
 
 ## Why `rust-kernel`?
 
-Running untrusted, bursty cloud workloads on Linux + microVMs forces expensive trade-offs:
+Multi-tenant cloud compute (AI coding agents, serverless sandboxes, bursty CI/build fleets) is stuck in a three-way trilemma between **native speed**, **elastic density**, and **strong isolation**:
 
-| Architecture | Syscall / I/O Speed | Idle RAM / Tenant | Elastic CPU & RAM Bursting | Multi-Tenant Security |
+- **Raw Linux Containers (Docker / `bwrap`)** give native speed and ~0 MB idle overhead, but share a 30M+ line C kernel with frequent privilege-escalation CVEs and no native freeze/thaw (`overlayfs` + fragile `CRIU`).
+- **MicroVMs + Linux (Firecracker / Cloud Hypervisor)** give strong KVM hardware isolation and full Linux compatibility, but duplicate a guest kernel and page cache per tenant (~150-300 MB idle RAM/VM), pay ~100-200 ms cold starts, and struggle with elastic RAM/CPU sharing (`virtio-balloon` shrink-before-grow latency, OOM risk under spiky `rustc`/linker loads, vCPU hotplug delays, `virtio-pmem`/DAX plumbing).
+- **User-Space Kernels (gVisor)** solve elastic RAM oversubscription and isolate the host kernel, but impose a **2x-10x syscall and filesystem I/O tax** (punishing for `rustc`, `cargo`, linkers, `git`, and `rg`), plus Go GC pauses and Linux ABI edge cases.
+- **MicroVM-Targeted Rust OSes (e.g., Asterinas)** bring Rust memory safety to the guest kernel, but still run inside nested VMs and pay the hypervisor, EPT, and per-VM memory-duplication tax.
+
+### How `rust-kernel` Breaks the Trilemma
+
+`rust-kernel` eliminates the nested hypervisor layer and runs directly on **AWS bare-metal x86_64 servers** (`c8a.metal-24xl`, `c8i.metal`):
+
+1. **Zero-Cost Safety + Formal Verification**: `#![forbid(unsafe_code)]` across 95%+ of the OS (`crates/kernel`) eliminates memory-corruption CVEs at compile time, while **Kani/Verus formal proofs** verify the small `unsafe` HAL TCB (page tables, frame allocator, `uaccess`) and safe-Rust isolation invariants (VFS root containment, quotas, core scheduling, fork RNG re-seeding) with **zero runtime overhead**.
+2. **Hardware Side-Channel Mitigations (~0-1% Tax on Modern Silicon)**: Core scheduling (no cross-tenant SMT), `IBPB`/`VERW` barriers on cross-tenant switches, and IOMMU DMA isolation contain microarchitectural leaks without paying a nested-KVM tax (modern AMD `c8a.metal` / Intel `RDCL_NO` CPUs also need zero KPTI overhead).
+3. **Unified Elastic Resource Sharing**: One physical frame allocator (~0-5 MB idle RAM/tenant), one shared read-only CAS page cache across all tenants, and a work-conserving scheduler that bursts an active build across all 96 cores in microseconds.
+4. **Snapshot-Native by Construction**: Immutable content-addressed VFS trees + CoW overlays + serializable sandbox state give O(1) (<1 ms) workspace branching, rollback, and freeze/thaw to S3/R2.
+
+### Comparison
+
+| Dimension | Linux Containers | gVisor | MicroVMs + Linux (Firecracker / CH) | `rust-kernel` |
 | :--- | :--- | :--- | :--- | :--- |
-| **Linux Containers** | Native | ~0 MB | Instant | Weak (30M+ lines of C, frequent escape CVEs) |
-| **gVisor** | Slow (2x-10x tax) | Low | Instant | Strong (Go user-space kernel) |
-| **MicroVMs + Linux** | Fast (KVM/EPT tax) | ~150-300 MB | Slow (`virtio-balloon` / vCPU hotplug) | Strongest (KVM hardware boundary) |
-| **`rust-kernel`** | **Native (no KVM/EPT)** | **~0-5 MB + 1 shared CAS page cache** | **Instant (microsecond unified allocator & scheduler)** | **Framekernel + Formal Verification + Core Scheduling / KPTI / IOMMU** |
+| **Syscall & VFS Speed** | Native | Slow (2x-10x tax) | Fast (small KVM/EPT tax) | **Native (zero KVM/EPT tax)** |
+| **Idle RAM / Tenant** | ~0 MB | Low (~10-30 MB) | Heavy (~150-300 MB/VM) | **~0-5 MB + 1 shared CAS page cache** |
+| **Cold Start / Bursting** | Sub-ms / Instant | ~10-50 ms / Instant | ~100-200 ms / Slow (`virtio-balloon`) | **Sub-ms / Microsecond 96-core burst** |
+| **Snapshots & Forking** | Bolted-on (`CRIU` + `overlayfs`) | Bolted-on | VM snapshots (heavy RAM dump) | **Native O(1) (<1 ms) CAS/CoW + freeze/thaw** |
+| **Memory Safety & Proofs** | 30M+ lines of C | Go user-space Sentry | 30M+ lines of C guest + VMM | **`#![forbid(unsafe_code)]` + Kani/Verus proofs** |
+| **Multi-Tenant Isolation** | Weak (C kernel CVEs) | Strong | Strongest (KVM hardware boundary) | **Framekernel + Proofs + Core Sched / `IBPB` / IOMMU** |
 
 ### Estimated Efficiency Gains (Target)
 
