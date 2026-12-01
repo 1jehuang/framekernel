@@ -90,6 +90,37 @@ impl ThreadTable {
         }
         woken.len()
     }
+
+    /// Pick the next `Runnable` thread (round-robin after `current_tid`) for yield/timer preemption.
+    pub fn pick_next_runnable(&self, current_tid: Tid) -> Option<Tid> {
+        let mut after = self
+            .threads
+            .iter()
+            .filter(|(tid, t)| **tid > current_tid && t.state == ThreadState::Runnable)
+            .map(|(&tid, _)| tid);
+        if let Some(next) = after.next() {
+            return Some(next);
+        }
+        self.threads
+            .iter()
+            .find(|(_, t)| t.state == ThreadState::Runnable)
+            .map(|(&tid, _)| tid)
+    }
+
+    /// Mark `tid` as `Exited` so it is no longer scheduled.
+    pub fn mark_exited(&mut self, tid: Tid) {
+        if let Some(t) = self.threads.get_mut(&tid) {
+            t.state = ThreadState::Exited;
+        }
+    }
+
+    /// Count of currently `Runnable` threads in this process.
+    pub fn runnable_count(&self) -> usize {
+        self.threads
+            .values()
+            .filter(|t| t.state == ThreadState::Runnable)
+            .count()
+    }
 }
 
 #[cfg(test)]
