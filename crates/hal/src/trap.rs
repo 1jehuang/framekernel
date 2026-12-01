@@ -1,5 +1,17 @@
 //! x86_64 GDT, TSS (with IST1 for Double Fault), and IDT exception handling.
 
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))
+))]
+const PAGE_FAULT_GPR_BYTES: usize = 10 * 8;
+
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))
+))]
+const PAGE_FAULT_FX_BYTES: usize = core::mem::size_of::<crate::syscall::FxState>();
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod x86_64 {
     use core::arch::{asm, naked_asm};
@@ -244,12 +256,20 @@ mod x86_64 {
     static PAGE_FAULT_HANDLER: core::sync::atomic::AtomicUsize =
         core::sync::atomic::AtomicUsize::new(0);
 
+    static PAGE_FAULT_FX_RESET: crate::syscall::FxState = crate::syscall::FxState::new();
+
     pub fn set_page_fault_handler(handler: fn(u64, u64) -> bool) {
         PAGE_FAULT_HANDLER.store(handler as usize, core::sync::atomic::Ordering::Release);
     }
 
     #[unsafe(naked)]
     unsafe extern "sysv64" fn isr_page_fault() {
+        // SAFETY: The interrupt gate supplies a writable kernel stack. Save all
+        // caller-clobbered GPRs plus RBX before using RBX as the original stack
+        // anchor. SysV preserves RBX across Rust dispatch. Align dynamically so
+        // both user and kernel faults get aligned FXSAVE storage and call sites.
+        // Each nested fault owns its own stack image, never a shared FP buffer.
+        // This preserves legacy x87/SSE only, NOT AVX upper/extended state.
         naked_asm!(
             "push rax",
             "push rcx",
@@ -260,9 +280,20 @@ mod x86_64 {
             "push r9",
             "push r10",
             "push r11",
-            "mov rdi, [rsp + 72]", // hardware error code
-            "lea rsi, [rsp + 80]", // &InterruptFrame
+            "push rbx",
+            "mov rbx, rsp",
+            "mov rdi, [rbx + {gpr_bytes}]", // hardware error code
+            "lea rsi, [rbx + {gpr_bytes} + 8]", // &InterruptFrame
+            "and rsp, -16",
+            "sub rsp, {fx_bytes}",
+            "fxsave64 [rsp]",
+            // Do not run Rust with interrupted userspace FP exception masks.
+            "fxrstor64 [rip + {fx_reset}]",
+            "cld",
             "call {handler}",
+            "fxrstor64 [rsp]",
+            "mov rsp, rbx",
+            "pop rbx",
             "pop r11",
             "pop r10",
             "pop r9",
@@ -275,6 +306,9 @@ mod x86_64 {
             "add rsp, 8",          // discard hardware error code
             "iretq",
             handler = sym handle_page_fault,
+            gpr_bytes = const super::PAGE_FAULT_GPR_BYTES,
+            fx_bytes = const super::PAGE_FAULT_FX_BYTES,
+            fx_reset = sym PAGE_FAULT_FX_RESET,
         );
     }
 
@@ -451,5 +485,30 @@ pub fn lapic_timer_selftest(lapic_addr: u64, target_ticks: u64) -> u64 {
     {
         let _ = (lapic_addr, target_ticks);
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_fault_fx_storage_and_call_are_aligned_for_every_entry_rsp() {
+        assert_eq!(PAGE_FAULT_FX_BYTES, 512);
+        assert_eq!(PAGE_FAULT_GPR_BYTES, 80);
+        for residue in 0..16 {
+            let hardware_error_rsp = 0x10000 + residue;
+            let saved_gpr_rsp = hardware_error_rsp - PAGE_FAULT_GPR_BYTES;
+            let fx_rsp = (saved_gpr_rsp & !15) - PAGE_FAULT_FX_BYTES;
+            assert_eq!(fx_rsp % 16, 0);
+            assert!(fx_rsp + PAGE_FAULT_FX_BYTES <= saved_gpr_rsp);
+            assert!(saved_gpr_rsp - (fx_rsp + PAGE_FAULT_FX_BYTES) < 16);
+            // RBX anchors the GPR stack, independent of the alignment padding.
+            assert_eq!(saved_gpr_rsp + PAGE_FAULT_GPR_BYTES, hardware_error_rsp);
+            assert_eq!(
+                saved_gpr_rsp + PAGE_FAULT_GPR_BYTES + 8,
+                hardware_error_rsp + 8
+            );
+        }
     }
 }
