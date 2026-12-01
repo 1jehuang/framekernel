@@ -346,6 +346,11 @@ impl ProcessContext {
 
     pub fn new(pid: i64, vfs: CowVfs) -> Self {
         let mut fds = alloc::vec![None; MAX_FDS];
+        fds[0] = Some(FdEntry::File {
+            path: String::from("/dev/null"),
+            offset: 0,
+            writable: false,
+        });
         fds[1] = Some(FdEntry::ConsoleOut);
         fds[2] = Some(FdEntry::ConsoleOut);
         Self {
@@ -368,7 +373,7 @@ impl ProcessContext {
     }
 
     fn alloc_fd(&mut self, entry: FdEntry) -> Result<usize, i64> {
-        for (i, slot) in self.fds.iter_mut().enumerate().skip(3) {
+        for (i, slot) in self.fds.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(entry);
                 self.fd_cloexec[i] = false;
@@ -2125,6 +2130,14 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdin_is_eof_and_open_reuses_closed_standard_descriptor() {
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        assert_eq!(p.read_fd(0, &mut [0; 1]), Ok(0));
+        p.close_fd(0).unwrap();
+        assert_eq!(p.open_path("/dev/null", 2), Ok(0));
+    }
 
     #[test]
     fn malformed_memory_ranges_fail_before_walking_page_tables() {
