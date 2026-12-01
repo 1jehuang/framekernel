@@ -75,7 +75,16 @@ Verified live on disposable AWS Nitro instances (`./scripts/aws-metal-boot-test.
 | **4 KiB CAS Dedup Hit** | **~98 ns** (`393 cyc/op`, 4-lane vectorized `CasDigest`) | **~5x–20x faster** *(vs. 0.5–2 µs page cache)* | **~50x–200x faster** | **N/A** *(Firecracker duplicates RAM/VM)* |
 | **Boot Image Size** | **2.2 MiB** UEFI GPT image | **~23x–90x smaller** | **~14x smaller** | **~9x–23x smaller** |
 
-*\*Note: `proc_fork` measures `ProcessTable::fork_process` (O(1) CoW VFS fork + mandatory CSPRNG re-seed, without full multi-page user address-space cloning). Full end-to-end `cargo build` + multi-tenant burst benchmarks on AWS hardware will be added once `jr-rustc`/`jr-cargo` runs natively.*
+*\*Note: `proc_fork` measures `ProcessTable::fork_process` (O(1) CoW VFS fork + mandatory CSPRNG re-seed, without full multi-page user address-space cloning).*
+
+### Live Ring 3 Dynamic `glibc` & Unmodified `rustc 1.99.1` Verification (QEMU KVM)
+
+Verified via `./scripts/run-qemu.sh` (real dynamically linked `glibc` + `/lib64/ld-linux-x86-64.so.2` + `/usr/lib/libc.so.6`) and `./scripts/run-qemu-rustc.sh` (unmodified upstream `rustc 1.99.1` + 151 MB `librustc_driver.so` + 199 MB `libLLVM.so.23.1` + `glibc` streamed off NVMe into `CowVfs`):
+
+| Workload | `rust-kernel` (Ring 3, isolated PML4) | Linux Host (same CPU) | Notes |
+| :--- | :--- | :--- | :--- |
+| **`/bin/dyn_hello` (`glibc` + `ld-linux-x86-64.so.2`)** | **Pass (`status=0`)** | Pass (`status=0`) | Full `PT_INTERP` + `openat`/`newfstatat`/`mmap` (`MAP_FIXED` + W^X) |
+| **`rustc --version` (355 MB `librustc_driver` + `libLLVM`)** | **~152 ms** (`608.7M cyc`, `status=0`) | **8.0 ms** (median) | Prints `rustc 1.99.1 (58cf8f9c3 2026-10-13)`; gap is eager 355 MB `mmap` copy vs. demand-paged CAS page cache |
 
 ### Estimated Efficiency Gains (Target)
 
