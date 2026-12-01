@@ -44,6 +44,7 @@ const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
 const SYS_NANOSLEEP: u64 = 35;
 const SYS_GETPID: u64 = 39;
+const SYS_SOCKETPAIR: u64 = 53;
 const SYS_SOCKET: u64 = 41;
 const SYS_CONNECT: u64 = 42;
 const SYS_ACCEPT: u64 = 43;
@@ -173,8 +174,56 @@ struct PipeBuf {
     write_nonblocking: bool,
 }
 
+const PACKET_MAX: usize = 4096;
+const PACKET_SLOTS: usize = 16;
+type Inbox = SpinLock<VecDeque<Vec<u8>>>;
+
+#[derive(Clone)]
+struct LocalSocket {
+    inbox: Arc<Inbox>,
+    peer: alloc::sync::Weak<Inbox>,
+}
+
+impl LocalSocket {
+    fn send(&self, bytes: &[u8]) -> Result<usize, i64> {
+        let peer = self.peer.upgrade().ok_or(-EPIPE)?;
+        if bytes.len() > PACKET_MAX {
+            return Err(-90);
+        } // EMSGSIZE
+        let mut q = peer.lock();
+        if q.len() >= PACKET_SLOTS {
+            return Err(-EAGAIN);
+        }
+        let mut packet = Vec::new();
+        packet.try_reserve_exact(bytes.len()).map_err(|_| -ENOMEM)?;
+        packet.extend_from_slice(bytes);
+        q.try_reserve(1).map_err(|_| -ENOMEM)?;
+        q.push_back(packet);
+        Ok(bytes.len())
+    }
+
+    fn recv(&self, dst: &mut [u8], flags: u64) -> Result<usize, i64> {
+        let mut q = self.inbox.lock();
+        let Some(packet) = q.front() else {
+            return if self.peer.strong_count() == 0 {
+                Ok(0)
+            } else {
+                Err(-EAGAIN)
+            };
+        };
+        let n = dst.len().min(packet.len());
+        dst[..n].copy_from_slice(&packet[..n]);
+        let result = if flags & 32 != 0 { packet.len() } else { n }; // MSG_TRUNC
+        if flags & 2 == 0 {
+            q.pop_front();
+        } // MSG_PEEK
+        Ok(result)
+    }
+}
+
 #[derive(Clone)]
 enum FdEntry {
+    Local(LocalSocket),
     ConsoleOut,
     File {
         path: String,
@@ -285,6 +334,20 @@ impl ProcessContext {
         }
         match self.fds.get(fd as usize).and_then(Option::as_ref) {
             None => POLLNVAL,
+            Some(FdEntry::Local(sock)) => {
+                let input = !sock.inbox.lock().is_empty();
+                match sock.peer.upgrade() {
+                    None => POLLHUP | (events & (POLLIN | POLLOUT)),
+                    Some(peer) => {
+                        (if input { events & POLLIN } else { 0 })
+                            | (if peer.lock().len() < PACKET_SLOTS {
+                                events & POLLOUT
+                            } else {
+                                0
+                            })
+                    }
+                }
+            }
             Some(FdEntry::PipeRead(pipe)) => {
                 let pipe = pipe.lock();
                 (if pipe.data.is_empty() {
@@ -439,6 +502,7 @@ impl ProcessContext {
             .cloned()
             .ok_or(-EBADF)?;
         match entry {
+            FdEntry::Local(sock) => sock.recv(dst, 0),
             FdEntry::ConsoleOut
             | FdEntry::PipeWrite(_)
             | FdEntry::Epoll(_)
@@ -487,6 +551,7 @@ impl ProcessContext {
             .cloned()
             .ok_or(-EBADF)?;
         match entry {
+            FdEntry::Local(sock) => sock.send(src),
             FdEntry::ConsoleOut => {
                 if let Ok(s) = core::str::from_utf8(src) {
                     hal::serial_write_str(s);
@@ -598,11 +663,12 @@ impl ProcessContext {
                 }
             }
             SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => self.pid,
+            SYS_SOCKETPAIR => self.sys_socketpair(args.a1, args.a2, args.a3, args.a4),
             SYS_SOCKET => self.sys_socket(),
             SYS_CONNECT => self.sys_connect(args.a1 as usize),
             SYS_ACCEPT | SYS_ACCEPT4 => self.sys_socket(),
-            SYS_SENDTO => self.sys_sendto(args.a1 as usize, args.a2, args.a3),
-            SYS_RECVFROM => self.sys_recvfrom(args.a1 as usize, args.a2, args.a3),
+            SYS_SENDTO => self.sys_sendto(args.a1 as usize, args.a2, args.a3, args.a4),
+            SYS_RECVFROM => self.sys_recvfrom(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_BIND | SYS_LISTEN | SYS_SHUTDOWN | SYS_SETSOCKOPT | SYS_GETSOCKOPT
             | SYS_GETSOCKNAME | SYS_GETPEERNAME => 0,
             SYS_CLONE => self.sys_clone(args.a1, args.a2, args.a5),
@@ -705,6 +771,11 @@ impl ProcessContext {
     }
 
     fn sys_write(&mut self, fd: u64, buf_ptr: u64, count: u64) -> i64 {
+        if count > PACKET_MAX as u64
+            && matches!(self.fds.get(fd as usize), Some(Some(FdEntry::Local(_))))
+        {
+            return -90;
+        }
         let len = (count as usize).min(4096);
         self.fault_in_range(buf_ptr, len);
         let mut kbuf = alloc::vec![0u8; len];
@@ -1776,6 +1847,57 @@ impl ProcessContext {
             .unwrap_or_else(|e| e.to_errno())
     }
 
+    fn local_pair(&mut self, cloexec: bool) -> Result<(usize, usize), i64> {
+        let a = Arc::new(SpinLock::new(VecDeque::new()));
+        let b = Arc::new(SpinLock::new(VecDeque::new()));
+        let first = self.alloc_fd(FdEntry::Local(LocalSocket {
+            inbox: a.clone(),
+            peer: Arc::downgrade(&b),
+        }))?;
+        let second = match self.alloc_fd(FdEntry::Local(LocalSocket {
+            inbox: b,
+            peer: Arc::downgrade(&a),
+        })) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.fds[first] = None;
+                return Err(e);
+            }
+        };
+        self.fd_cloexec[first] = cloexec;
+        self.fd_cloexec[second] = cloexec;
+        Ok((first, second))
+    }
+
+    fn sys_socketpair(&mut self, domain: u64, kind: u64, protocol: u64, ptr: u64) -> i64 {
+        if domain != 1 {
+            return -97;
+        }
+        if protocol != 0 {
+            return -93;
+        }
+        if kind & !(O_CLOEXEC | 0x800 | 0xf) != 0 {
+            return -EINVAL;
+        }
+        if kind & 0xf != 5 {
+            return -94;
+        }
+        let (a, b) = match self.local_pair(kind & O_CLOEXEC != 0) {
+            Ok(pair) => pair,
+            Err(e) => return e,
+        };
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&(a as i32).to_le_bytes());
+        bytes[4..].copy_from_slice(&(b as i32).to_le_bytes());
+        self.fault_in_range(ptr, 8);
+        if let Err(e) = uaccess::copy_to_user(ptr, &bytes) {
+            let _ = self.close_fd(a);
+            let _ = self.close_fd(b);
+            return e;
+        }
+        0
+    }
+
     fn sys_socket(&mut self) -> i64 {
         let conn = crate::net::TcpConn::new(40000 + self.pid as u16, 0, 0x1000);
         match self.alloc_fd(FdEntry::Socket(Arc::new(SpinLock::new(conn)))) {
@@ -1792,7 +1914,13 @@ impl ProcessContext {
         0
     }
 
-    fn sys_sendto(&self, fd: usize, buf_ptr: u64, len: u64) -> i64 {
+    fn sys_sendto(&mut self, fd: usize, buf_ptr: u64, len: u64, flags: u64) -> i64 {
+        if matches!(self.fds.get(fd), Some(Some(FdEntry::Local(_)))) {
+            if flags & !(0x4000 | 0x40 | 0x80) != 0 {
+                return -95;
+            }
+            return self.sys_write(fd as u64, buf_ptr, len);
+        }
         let Some(Some(FdEntry::Socket(_))) = self.fds.get(fd) else {
             return -EBADF;
         };
@@ -1804,7 +1932,25 @@ impl ProcessContext {
         n as i64
     }
 
-    fn sys_recvfrom(&self, fd: usize, buf_ptr: u64, len: u64) -> i64 {
+    fn sys_recvfrom(&self, fd: usize, buf_ptr: u64, len: u64, flags: u64) -> i64 {
+        if let Some(Some(FdEntry::Local(sock))) = self.fds.get(fd) {
+            if flags & !(2 | 32 | 0x40) != 0 {
+                return -95;
+            }
+            let mut buf = alloc::vec![0; (len as usize).min(PACKET_MAX)];
+            let n = match sock.recv(&mut buf, flags) {
+                Ok(n) => n,
+                Err(e) => return e,
+            };
+            let copied = n.min(buf.len());
+            if copied != 0 {
+                self.fault_in_range(buf_ptr, copied);
+                if let Err(e) = uaccess::copy_to_user(buf_ptr, &buf[..copied]) {
+                    return e;
+                }
+            }
+            return n as i64;
+        }
         let Some(Some(FdEntry::Socket(_))) = self.fds.get(fd) else {
             return -EBADF;
         };
@@ -2236,6 +2382,31 @@ mod tests {
         assert_eq!(process.sys_arch_prctl(ARCH_SET_FS, u64::MAX), -1);
         assert_eq!(process.sys_brk(u64::MAX), USER_BRK_BASE as i64);
         process.fault_in_range(0, usize::MAX);
+    }
+
+    #[test]
+    fn local_seqpacket_bounds_records_and_exec_lifetime() {
+        let mut parent = ProcessContext::new(800, CowVfs::new(4096));
+        let (a, b) = parent.local_pair(true).unwrap();
+        parent.fd_cloexec[b] = false;
+        let mut child = ProcessContext::new(801, CowVfs::new(4096));
+        child.inherit_fds(&parent, true);
+        assert!(child.fds[a].is_none());
+        parent.close_fd(b).unwrap();
+        assert_eq!(parent.write_fd(a, &[0; PACKET_MAX + 1]), Err(-90));
+        for _ in 0..PACKET_SLOTS {
+            parent.write_fd(a, b"hello").unwrap();
+        }
+        assert_eq!(parent.write_fd(a, b"full"), Err(-EAGAIN));
+        let mut buf = [0; 2];
+        assert_eq!(child.read_fd(b, &mut buf), Ok(2));
+        assert_eq!(&buf, b"he");
+        child.write_fd(b, b"reply").unwrap();
+        child.close_fd(b).unwrap();
+        assert_eq!(parent.read_fd(a, &mut buf), Ok(2));
+        assert_eq!(&buf, b"re");
+        assert_eq!(parent.read_fd(a, &mut buf), Ok(0));
+        assert_eq!(parent.write_fd(a, b"closed"), Err(-EPIPE));
     }
 
     #[test]
