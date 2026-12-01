@@ -87,21 +87,54 @@ pub fn write_tar_to_nvme(
     Ok(sectors)
 }
 
-/// Stream `num_sectors` 512-byte blocks from NVMe starting at `start_lba` and mount
-/// the resulting USTAR tar archive into `vfs`.
+/// Import at most `num_sectors` 512-byte blocks, stopping at the first zero
+/// header. Scratch memory is bounded by the largest entry, not the maximum
+/// archive extent. File payloads are still eagerly imported into `CowVfs`.
 pub fn mount_tar_from_nvme(
     mut read_sector: impl FnMut(u64, &mut [u8; 512]) -> Result<(), &'static str>,
     start_lba: u64,
     num_sectors: usize,
     vfs: &mut CowVfs,
 ) -> Result<usize, &'static str> {
-    let mut buf = Vec::with_capacity(num_sectors * 512);
-    let mut sec = [0u8; 512];
-    for i in 0..num_sectors {
-        read_sector(start_lba + i as u64, &mut sec)?;
-        buf.extend_from_slice(&sec);
+    let end = start_lba
+        .checked_add(num_sectors as u64)
+        .ok_or("tar LBA overflow")?;
+    let mut lba = start_lba;
+    let mut mounted = 0;
+    let mut header = [0u8; 512];
+    while lba < end {
+        read_sector(lba, &mut header)?;
+        if header.iter().all(|&b| b == 0) {
+            return Ok(mounted);
+        }
+        if &header[257..262] != b"ustar" {
+            return Err("invalid USTAR header");
+        }
+        let size = parse_octal(&header[124..136]);
+        let sectors = size.checked_add(511).ok_or("tar size overflow")? / 512;
+        let next = lba
+            .checked_add(1)
+            .and_then(|n| n.checked_add(sectors as u64))
+            .filter(|&n| n <= end)
+            .ok_or("truncated tar entry")?;
+        let capacity = sectors
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(512))
+            .ok_or("tar size overflow")?;
+        let mut entry = Vec::new();
+        entry
+            .try_reserve_exact(capacity)
+            .map_err(|_| "OOM reading tar entry")?;
+        entry.extend_from_slice(&header);
+        for sector in (lba + 1)..next {
+            let mut data = [0u8; 512];
+            read_sector(sector, &mut data)?;
+            entry.extend_from_slice(&data);
+        }
+        mounted += mount_tar(vfs, &entry)?;
+        lba = next;
     }
-    mount_tar(vfs, &buf)
+    Ok(mounted)
 }
 
 /// Build a minimal POSIX USTAR tar archive in memory (used for self-tests & initramfs packing).
@@ -220,6 +253,51 @@ impl LazyTarIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvme_import_stops_at_end_marker_without_reading_maximum_extent() {
+        let tar = build_ustar(&[("bin/a", b"hello"), ("bin/b", &[42; 513])]);
+        let mut reads = 0;
+        let mut vfs = CowVfs::new(4096);
+        let count = mount_tar_from_nvme(
+            |lba, out| {
+                let start = (lba - 100) as usize * 512;
+                let bytes = tar.get(start..start + 512).ok_or("read past archive")?;
+                out.copy_from_slice(bytes);
+                reads += 1;
+                Ok(())
+            },
+            100,
+            2_000_000,
+            &mut vfs,
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(reads, 6); // two headers, three payload sectors, first EOF header
+        assert_eq!(&*vfs.read_file("/", "/bin/b").unwrap(), &[42; 513]);
+    }
+
+    #[test]
+    fn nvme_import_rejects_truncated_extent_before_reading_payload() {
+        let tar = build_ustar(&[("bin/a", &[42; 513])]);
+        let mut reads = 0;
+        let result = mount_tar_from_nvme(
+            |_, out| {
+                out.copy_from_slice(&tar[..512]);
+                reads += 1;
+                Ok(())
+            },
+            100,
+            2,
+            &mut CowVfs::new(4096),
+        );
+        assert_eq!(result, Err("truncated tar entry"));
+        assert_eq!(reads, 1);
+        assert_eq!(
+            mount_tar_from_nvme(|_, _| unreachable!(), u64::MAX, 2, &mut CowVfs::new(4096)),
+            Err("tar LBA overflow")
+        );
+    }
 
     #[test]
     fn ustar_roundtrip_mounts_files_into_cow_vfs() {
