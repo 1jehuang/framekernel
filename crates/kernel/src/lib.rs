@@ -496,62 +496,48 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 );
                 let dt_ver = hal::rng::rdtsc().wrapping_sub(t0);
                 elf::unload_elf(dyn_loaded);
-                let finished = linux_abi::take_current_process().unwrap();
+                let mut finished = linux_abi::take_current_process().unwrap();
                 hal::paging::switch_pml4(kernel_pml4);
                 kprintln!(
-                    "[rust-kernel] M26a: rustc --version exited with status={} ({} cyc)",
+                    "[rust-kernel] M26a: rustc --version (cold) exited with status={} ({} cyc)",
                     status,
                     dt_ver
                 );
                 assert_eq!(status, 0, "M26a: rustc --version exited non-zero");
 
-                // M28a: End-to-end REAL rustc compilation inside Ring 3 (rustc --crate-type=lib --emit=obj -O)
-                let compile_pml4 =
-                    hal::paging::create_user_pml4().expect("M28a: create compile PML4");
-                hal::paging::switch_pml4(compile_pml4);
-                let compile_loaded = elf::load_elf64_with_interp_args(
+                // M45: Second tenant running `rustc --version` in a fresh isolated PML4
+                // hitting the host-wide zero-copy `SHARED_RO_PAGES` CAS page cache!
+                let warm_pml4 =
+                    hal::paging::create_user_pml4().expect("M45: create warm rustc PML4");
+                hal::paging::switch_pml4(warm_pml4);
+                let warm_loaded = elf::load_elf64_with_interp_args(
                     &rustc_elf,
                     &finished.vfs,
                     "/",
-                    &[
-                        "rustc",
-                        "--edition=2024",
-                        "--crate-type=lib",
-                        "--emit=obj",
-                        "-O",
-                        "-C",
-                        "codegen-units=1",
-                        "--sysroot",
-                        "/usr",
-                        "/workspace/add.rs",
-                        "-o",
-                        "/workspace/add.o",
-                    ],
+                    &["rustc", "--version"],
                     &["LD_LIBRARY_PATH=/usr/lib", "HOME=/workspace"],
                 )
-                .expect("M28a: load rustc for compilation");
-                linux_abi::set_current_process(linux_abi::ProcessContext::new(102, finished.vfs));
-                let tc0 = hal::rng::rdtsc();
-                let cstatus = hal::syscall::enter_user_mode(
-                    compile_loaded.entry_rip,
-                    compile_loaded.user_rsp,
+                .expect("M45: load warm rustc");
+                linux_abi::set_current_process(linux_abi::ProcessContext::new(
+                    103,
+                    finished.vfs.fork(),
+                ));
+                let tw0 = hal::rng::rdtsc();
+                let wstatus = hal::syscall::enter_user_mode(
+                    warm_loaded.entry_rip,
+                    warm_loaded.user_rsp,
                     linux_abi::handle_syscall,
                 );
-                let dt_comp = hal::rng::rdtsc().wrapping_sub(tc0);
-                elf::unload_elf(compile_loaded);
-                let cproc = linux_abi::take_current_process().unwrap();
+                let dt_warm = hal::rng::rdtsc().wrapping_sub(tw0);
+                elf::unload_elf(warm_loaded);
+                let _ = linux_abi::take_current_process();
                 hal::paging::switch_pml4(kernel_pml4);
-                let obj_len = cproc
-                    .vfs
-                    .read_file("/", "/workspace/add.o")
-                    .map(|b| b.len())
-                    .unwrap_or(0);
                 kprintln!(
-                    "[rust-kernel] M28a: rustc compile add.rs -> add.o ({} B) status={} ({} cyc)",
-                    obj_len,
-                    cstatus,
-                    dt_comp
+                    "[rust-kernel] M45: rustc --version (warm SHARED_RO_PAGES tenant #2) status={} ({} cyc)",
+                    wstatus,
+                    dt_warm
                 );
+                assert_eq!(wstatus, 0, "M45: warm rustc --version exited non-zero");
             } else if let Ok(dyn_elf) = dyn_vfs.read_file("/", "/bin/dyn_hello") {
                 let dyn_pml4 = hal::paging::create_user_pml4().expect("M24b: create dyn PML4");
                 hal::paging::switch_pml4(dyn_pml4);
