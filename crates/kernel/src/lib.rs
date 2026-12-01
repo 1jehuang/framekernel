@@ -58,8 +58,17 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     let bp_count = hal::trap::trigger_breakpoint_selftest();
     assert_eq!(bp_count, 1, "expected #BP handler to run once");
 
-    // Initialize physical frame allocator and 4 MiB kernel heap (1024 * 4 KiB).
-    let (total_frames, heap_pages) = hal::mm::init(boot_info, 8192);
+    // Initialize physical frame allocator and adaptive kernel heap:
+    // 32 MiB on 256 MiB QEMU, 512 MiB on >=1 GiB QEMU/AWS hosts (for rustc/libLLVM rootfs).
+    let usable_bytes: u64 = boot_info.usable_regions().iter().map(|r| r.len).sum();
+    let heap_pages = if usable_bytes >= 1536 * 1024 * 1024 {
+        262_144 // 1024 MiB (1 GiB)
+    } else if usable_bytes >= 1024 * 1024 * 1024 {
+        131_072 // 512 MiB
+    } else {
+        8192 // 32 MiB
+    };
+    let (total_frames, heap_pages) = hal::mm::init(boot_info, heap_pages);
     kprintln!(
         "[rust-kernel] mm init ok: {} total frames ({} MiB), {} MiB kernel heap",
         total_frames,
@@ -207,19 +216,19 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 let nvme_elf_bytes = nvme_vfs.read_file("/", "/bin/hello").unwrap();
                 assert_eq!(&*nvme_elf_bytes, NVME_HELLO_ELF);
 
-                // M24b: If LBA 100 holds a dynamic glibc rootfs tar (QEMU test), mount it into CowVfs.
+                // M24b / M26a: If LBA 100 holds a dynamic glibc or rustc rootfs tar, mount it into CowVfs.
                 let mut probe_sec = [0u8; 512];
                 if ctrl.read_sector(100, &mut probe_sec).is_ok() && &probe_sec[257..262] == b"ustar"
                 {
-                    let mut dvfs = vfs::CowVfs::new(16 * 1024 * 1024);
+                    let mut dvfs = vfs::CowVfs::new(512 * 1024 * 1024);
                     if let Ok(n) = tarfs::mount_tar_from_nvme(
                         |lba, sec| ctrl.read_sector(lba, sec),
                         100,
-                        6000,
+                        800_000,
                         &mut dvfs,
                     ) {
                         kprintln!(
-                            "[rust-kernel] M24b: mounted NVMe glibc rootfs ({} entries from LBA 100)",
+                            "[rust-kernel] M24b: mounted NVMe dynamic rootfs ({} entries from LBA 100)",
                             n
                         );
                         dyn_vfs_opt = Some(dvfs);
@@ -442,9 +451,39 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             exec_pml4
         );
 
-        // M24b-c: Boot REAL dynamically linked glibc ELF64 (/bin/dyn_hello -> /lib64/ld-linux-x86-64.so.2 -> libc.so.6)
+        // M24b-c / M26a: Boot REAL dynamically linked glibc ELF64 (/bin/rustc --version or /bin/dyn_hello)
         if let Some(dyn_vfs) = dyn_vfs_opt {
-            if let Ok(dyn_elf) = dyn_vfs.read_file("/", "/bin/dyn_hello") {
+            if let Ok(rustc_elf) = dyn_vfs.read_file("/", "/bin/rustc") {
+                let dyn_pml4 = hal::paging::create_user_pml4().expect("M26a: create rustc PML4");
+                hal::paging::switch_pml4(dyn_pml4);
+                let dyn_loaded = elf::load_elf64_with_interp_args(
+                    &rustc_elf,
+                    &dyn_vfs,
+                    "/",
+                    &["rustc", "--version"],
+                    &["LD_LIBRARY_PATH=/usr/lib", "HOME=/workspace"],
+                )
+                .expect("M26a: load rustc with PT_INTERP");
+                kprintln!(
+                    "[rust-kernel] M26a: entering Ring 3 rustc --version @ {:#x} rsp={:#x}",
+                    dyn_loaded.entry_rip,
+                    dyn_loaded.user_rsp
+                );
+                linux_abi::set_current_process(linux_abi::ProcessContext::new(101, dyn_vfs));
+                let status = hal::syscall::enter_user_mode(
+                    dyn_loaded.entry_rip,
+                    dyn_loaded.user_rsp,
+                    linux_abi::handle_syscall,
+                );
+                elf::unload_elf(dyn_loaded);
+                let _ = linux_abi::take_current_process();
+                hal::paging::switch_pml4(kernel_pml4);
+                kprintln!(
+                    "[rust-kernel] M26a: rustc --version exited with status={}",
+                    status
+                );
+                assert_eq!(status, 0, "M26a: rustc --version exited non-zero");
+            } else if let Ok(dyn_elf) = dyn_vfs.read_file("/", "/bin/dyn_hello") {
                 let dyn_pml4 = hal::paging::create_user_pml4().expect("M24b: create dyn PML4");
                 hal::paging::switch_pml4(dyn_pml4);
                 let dyn_loaded = elf::load_elf64_with_interp(&dyn_elf, &dyn_vfs, "/")
