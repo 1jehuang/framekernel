@@ -60,17 +60,22 @@ mod x86_64 {
     const EFER_NXE: u64 = 1 << 11;
 
     #[inline]
-    fn read_cr3() -> u64 {
+    pub(super) fn raw_cr3() -> u64 {
         let cr3: u64;
         // SAFETY: Reading CR3 in ring 0 is always valid.
         unsafe {
             asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
         }
-        cr3 & ADDR_MASK
+        cr3
     }
 
     #[inline]
-    unsafe fn write_cr3(pml4_phys: u64) {
+    fn read_cr3() -> u64 {
+        raw_cr3() & ADDR_MASK
+    }
+
+    #[inline]
+    pub(super) unsafe fn write_cr3(pml4_phys: u64) {
         // SAFETY: Caller guarantees `pml4_phys` is a valid, 4 KiB-aligned PML4 table.
         unsafe {
             asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
@@ -161,6 +166,9 @@ mod x86_64 {
         if flags.is_wx_violation() {
             return Err("W^X violation: page cannot be both writable and executable");
         }
+        if fork_mapping_locked(read_cr3()) {
+            return Err("serialized child mappings are immutable");
+        }
         let user_bit = flags.0 & FLAG_USER;
         let p4 = read_cr3();
         // SAFETY: Active CR3 is a valid kernel-owned PML4.
@@ -177,7 +185,7 @@ mod x86_64 {
 
     /// Unmap a 4 KiB virtual page in the active address space and return its mapped frame.
     pub fn unmap_4k(vaddr: u64) -> Option<PhysFrame> {
-        if vaddr % PAGE_SIZE != 0 {
+        if vaddr % PAGE_SIZE != 0 || fork_mapping_locked(read_cr3()) {
             return None;
         }
         let p4 = read_cr3();
@@ -305,59 +313,30 @@ mod x86_64 {
         }
     }
 
-    /// Deep-clone all present 4 KiB Ring 3 pages in PML4 slot 1 (`0x80_0000_0000..`)
-    /// from `src_pml4` into a fresh isolated child PML4 for `fork()`.
-    pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
-        let dst_pml4 = create_user_pml4()?;
-        let saved_cr3 = read_cr3() & ADDR_MASK;
-        // SAFETY: `src_pml4` is a valid identity-mapped PML4 frame.
-        let pml4_e1 = unsafe { *((src_pml4 & ADDR_MASK) as *const u64).add(1) };
-        if (pml4_e1 & FLAG_PRESENT) == 0 {
-            return Some(dst_pml4);
+    pub(super) struct Hardware;
+    impl ForkMemory for Hardware {
+        fn alloc_zero(&mut self) -> Result<u64, &'static str> {
+            let f = mm::alloc_frame().ok_or("OOM cloning address space")?;
+            mm::zero_frame(f);
+            Ok(f.addr)
         }
-        let pdpt = (pml4_e1 & ADDR_MASK) as *const u64;
-        for i3 in 0..512usize {
-            // SAFETY: `pdpt` is a valid identity-mapped page table.
-            let e3 = unsafe { *pdpt.add(i3) };
-            if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE) != 0 {
-                continue;
-            }
-            let pd = (e3 & ADDR_MASK) as *const u64;
-            for i2 in 0..512usize {
-                // SAFETY: `pd` is a valid identity-mapped page table.
-                let e2 = unsafe { *pd.add(i2) };
-                if (e2 & FLAG_PRESENT) == 0 || (e2 & FLAG_HUGE) != 0 {
-                    continue;
-                }
-                let pt = (e2 & ADDR_MASK) as *const u64;
-                for i1 in 0..512usize {
-                    // SAFETY: `pt` is a valid identity-mapped page table.
-                    let e1 = unsafe { *pt.add(i1) };
-                    if (e1 & FLAG_PRESENT) == 0 {
-                        continue;
-                    }
-                    let src_frame = e1 & ADDR_MASK;
-                    let flags = PageFlags(e1 & !ADDR_MASK);
-                    let vaddr = (1u64 << 39)
-                        | ((i3 as u64) << 30)
-                        | ((i2 as u64) << 21)
-                        | ((i1 as u64) << 12);
-                    let new_frame = mm::alloc_frame()?;
-                    // SAFETY: Both `src_frame` and `new_frame.addr` are valid 4 KiB frames.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            src_frame as *const u8,
-                            new_frame.addr as *mut u8,
-                            4096,
-                        );
-                    }
-                    switch_pml4(dst_pml4);
-                    let _ = map_4k(vaddr, new_frame, flags);
-                    switch_pml4(saved_cr3);
-                }
+        fn entry(&self, table: u64, index: usize) -> u64 {
+            // SAFETY: the private walker supplies a live identity-mapped table and index < 512.
+            unsafe { (table as *const u64).add(index).read_volatile() }
+        }
+        fn set(&mut self, table: u64, index: usize, entry: u64) {
+            // SAFETY: construction writes only exclusively owned, inactive cloned tables.
+            unsafe { (table as *mut u64).add(index).write(entry) }
+        }
+        fn copy_leaf(&mut self, src: u64, dst: u64) {
+            // SAFETY: source is a present user RAM frame and destination a distinct fresh frame.
+            unsafe {
+                core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, PAGE_SIZE as usize)
             }
         }
-        Some(dst_pml4)
+        fn free(&mut self, frame: u64) {
+            mm::dealloc_frame(PhysFrame { addr: frame });
+        }
     }
 }
 
@@ -436,15 +415,166 @@ pub fn switch_pml4(pml4_phys: u64) {
     }
 }
 
-/// Deep-clone all present Ring 3 pages in `src_pml4` into a fresh isolated child PML4.
-pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
+// The tree itself is the allocation journal. Every private allocation is linked before
+// the next fallible operation. No table is shared except supervisor PML4[0].
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))
+))]
+mod fork_tree {
+    use super::*;
+    const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+    pub(super) trait ForkMemory {
+        fn alloc_zero(&mut self) -> Result<u64, &'static str>;
+        fn entry(&self, table: u64, index: usize) -> u64;
+        fn set(&mut self, table: u64, index: usize, entry: u64);
+        fn copy_leaf(&mut self, src: u64, dst: u64);
+        fn free(&mut self, frame: u64);
+    }
+    pub(super) fn destroy(m: &mut impl ForkMemory, table: u64, level: usize) {
+        if level != 0 {
+            let indices = if level == 4 { 1..2 } else { 0..512 };
+            for i in indices {
+                let e = m.entry(table, i);
+                if e & FLAG_PRESENT != 0 {
+                    destroy(m, e & ADDRESS, level - 1);
+                }
+            }
+        }
+        m.free(table);
+    }
+    fn populate(
+        m: &mut impl ForkMemory,
+        src: u64,
+        dst: u64,
+        level: usize,
+    ) -> Result<(), &'static str> {
+        let indices = if level == 4 { 1..2 } else { 0..512 };
+        for i in indices {
+            let e = m.entry(src, i);
+            if e & FLAG_PRESENT == 0 {
+                continue;
+            }
+            if e & FLAG_USER == 0
+                || (level > 1 && e & FLAG_HUGE != 0)
+                || (level == 1 && (PageFlags(e).is_wx_violation() || e & (1 << 8) != 0))
+            {
+                return Err("unsupported user mapping in serialized fork");
+            }
+            let child = m.alloc_zero()?;
+            m.set(dst, i, child | (e & !ADDRESS));
+            if level == 1 {
+                m.copy_leaf(e & ADDRESS, child);
+            } else {
+                populate(m, e & ADDRESS, child, level - 1)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn clone_tree(m: &mut impl ForkMemory, src: u64) -> Result<u64, &'static str> {
+        for i in 2..512 {
+            if m.entry(src, i) & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT | FLAG_USER {
+                return Err("user mapping outside reserved fork slot");
+            }
+        }
+        let dst = m.alloc_zero()?;
+        // Firmware can set U/S on the top-level identity-map pointer. Slot 0 is
+        // exclusively kernel space by contract: force supervisor access in the child.
+        let kernel = m.entry(src, 0) & !FLAG_USER;
+        m.set(dst, 0, kernel);
+        if let Err(e) = populate(m, src, dst, 4) {
+            destroy(m, dst, 4);
+            return Err(e);
+        }
+        Ok(dst)
+    }
+}
+use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+use fork_tree::*;
+static SERIAL_CHILD: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+fn fork_mapping_locked(root: u64) -> bool {
+    SERIAL_CHILD.load(Ordering::Acquire) == root
+}
+
+/// CPU-local, single-live-child serialized fork. Private, non-aliased 4 KiB RAM only.
+/// The parent must remain alive and quiescent. Never schedule this child on another CPU.
+/// Child mapping mutations are rejected, including permission changes and unmapping.
+#[must_use]
+pub struct OwnedUserPml4 {
+    parent: u64,
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    original_cr3: u64,
+    child: u64,
+    _local: core::marker::PhantomData<*mut ()>,
+}
+impl OwnedUserPml4 {
+    pub fn activate(&self) -> Result<(), &'static str> {
+        if active_pml4() != self.parent {
+            return Err("fork parent not active");
+        }
+        switch_pml4(self.child);
+        Ok(())
+    }
+    /// Restore original CR3 before releasing private leaves, tables and the root.
+    pub fn restore_and_destroy(self) {
+        drop(self)
+    }
+}
+impl Drop for OwnedUserPml4 {
+    fn drop(&mut self) {
+        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+        if active_pml4() == self.child {
+            // SAFETY: saved intact from this CPU while the serialized parent was active.
+            unsafe {
+                x86_64::write_cr3(self.original_cr3);
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+        destroy(&mut x86_64::Hardware, self.child, 4);
+        SERIAL_CHILD.store(0, Ordering::Release);
+    }
+}
+/// Clone the current CPU's address space without ever switching CR3 during construction.
+pub fn clone_active_user_pml4() -> Result<OwnedUserPml4, &'static str> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        x86_64::clone_user_pml4(src_pml4)
+        SERIAL_CHILD
+            .compare_exchange(0, u64::MAX, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| "serialized fork already in progress")?;
+        let original_cr3 = x86_64::raw_cr3();
+        let parent = original_cr3 & 0x000f_ffff_ffff_f000;
+        match clone_tree(&mut x86_64::Hardware, parent) {
+            Ok(child) => {
+                SERIAL_CHILD.store(child, Ordering::Release);
+                Ok(OwnedUserPml4 {
+                    parent,
+                    original_cr3,
+                    child,
+                    _local: core::marker::PhantomData,
+                })
+            }
+            Err(e) => {
+                SERIAL_CHILD.store(0, Ordering::Release);
+                Err(e)
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    Err("live fork is unavailable on hosted targets")
+}
+/// Legacy unowned clone. Only the active source root is accepted.
+pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
+    if src_pml4 != active_pml4() {
+        return None;
+    }
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        clone_tree(&mut x86_64::Hardware, src_pml4).ok()
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
-        let _ = src_pml4;
         None
     }
 }
@@ -500,5 +630,86 @@ mod tests {
         assert!(!PageFlags::USER_RW.is_wx_violation());
         assert!(PageFlags(FLAG_PRESENT | FLAG_WRITABLE).is_wx_violation());
         assert!(PageFlags(FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER).is_wx_violation());
+    }
+}
+
+#[cfg(test)]
+mod fork_tests {
+    use super::{fork_tree::*, *};
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct Memory {
+        pages: BTreeMap<u64, Box<[u64; 512]>>,
+        next: u64,
+        remaining: usize,
+    }
+    impl ForkMemory for Memory {
+        fn alloc_zero(&mut self) -> Result<u64, &'static str> {
+            self.remaining = self.remaining.checked_sub(1).ok_or("oom")?;
+            self.next += 4096;
+            self.pages.insert(self.next, Box::new([0; 512]));
+            Ok(self.next)
+        }
+        fn entry(&self, t: u64, i: usize) -> u64 {
+            self.pages[&t][i]
+        }
+        fn set(&mut self, t: u64, i: usize, e: u64) {
+            self.pages.get_mut(&t).unwrap()[i] = e;
+        }
+        fn copy_leaf(&mut self, s: u64, d: u64) {
+            let bytes = *self.pages[&s];
+            *self.pages.get_mut(&d).unwrap().as_mut() = bytes;
+        }
+        fn free(&mut self, f: u64) {
+            assert!(self.pages.remove(&f).is_some(), "double free");
+        }
+    }
+    #[test]
+    fn fork_rollback_and_private_clone() {
+        let mut m = Memory {
+            remaining: 100,
+            ..Default::default()
+        };
+        let root = m.alloc_zero().unwrap();
+        m.set(root, 0, 0xabc001); // borrowed supervisor slot, deliberately absent from allocator
+        let mut table = root;
+        for _ in 0..3 {
+            let sub = m.alloc_zero().unwrap();
+            m.set(table, 1, sub | 7);
+            table = sub;
+        }
+        let leaf = m.alloc_zero().unwrap();
+        m.set(table, 1, leaf | PageFlags::USER_RW.0);
+        m.set(leaf, 20, 123);
+        let other = m.alloc_zero().unwrap();
+        m.set(table, 2, other | PageFlags::USER_RX.0);
+        let before = m.pages.clone();
+        for budget in 0..6 {
+            m.remaining = budget;
+            assert!(clone_tree(&mut m, root).is_err());
+            assert_eq!(before, m.pages);
+        }
+        m.remaining = 6;
+        let child = clone_tree(&mut m, root).unwrap();
+        assert_eq!(m.entry(child, 0), m.entry(root, 0));
+        let mut ct = child;
+        for _ in 0..3 {
+            ct = m.entry(ct, 1) & !4095;
+        }
+        let e = m.entry(ct, 1);
+        assert_eq!(e & PageFlags::USER_RW.0, PageFlags::USER_RW.0);
+        let copy = e & 0x000f_ffff_ffff_f000;
+        assert_ne!(copy, leaf);
+        assert_eq!(m.entry(copy, 20), 123);
+        m.set(copy, 20, 456);
+        assert_eq!(m.entry(leaf, 20), 123);
+        destroy(&mut m, child, 4);
+        assert_eq!(m.pages, before);
+        // A later unsupported global mapping must also unwind a previously copied leaf.
+        m.set(table, 2, other | PageFlags::USER_RX.0 | (1 << 8));
+        let before = m.pages.clone();
+        m.remaining = 100;
+        assert!(clone_tree(&mut m, root).is_err());
+        assert_eq!(before, m.pages);
     }
 }
