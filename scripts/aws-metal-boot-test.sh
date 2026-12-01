@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REGION="${AWS_REGION:-us-east-1}"
-INSTANCE_TYPE="${AWS_METAL_TYPE:-c5.metal}"
+INSTANCE_TYPE="${AWS_METAL_TYPE:-c7i.large}"
 MAX_WAIT_SECS="${MAX_WAIT_SECS:-240}"
 INSTANCE_ID=""
 AMI_ID=""
