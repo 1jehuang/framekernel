@@ -413,7 +413,7 @@ impl ProcessContext {
             SYS_POLL => 1,
             SYS_LSEEK => self.sys_lseek(args.a1 as usize, args.a2 as i64, args.a3 as u32),
             SYS_MMAP => self.sys_mmap(args.a1, args.a2, args.a3, args.a4, args.a5 as i64, args.a6),
-            SYS_MPROTECT => 0,
+            SYS_MPROTECT => self.sys_mprotect(args.a1, args.a2, args.a3),
             SYS_MUNMAP => self.sys_munmap(args.a1, args.a2),
             SYS_BRK => self.sys_brk(args.a1),
             SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK | SYS_FCNTL | SYS_PRLIMIT64 => {
@@ -510,6 +510,7 @@ impl ProcessContext {
         let mut kbuf = alloc::vec![0u8; len];
         match self.read_fd(fd as usize, &mut kbuf) {
             Ok(n) => {
+                self.fault_in_range(buf_ptr, n);
                 if let Err(e) = uaccess::copy_to_user(buf_ptr, &kbuf[..n]) {
                     return e;
                 }
@@ -784,6 +785,34 @@ impl ProcessContext {
             file_off: off,
         });
         base as i64
+    }
+
+    fn sys_mprotect(&mut self, addr: u64, len: u64, prot: u64) -> i64 {
+        const PROT_WRITE: u64 = 0x2;
+        const PROT_EXEC: u64 = 0x4;
+        if len == 0 {
+            return 0;
+        }
+        let new_flags = if (prot & PROT_EXEC) != 0 && (prot & PROT_WRITE) == 0 {
+            PageFlags::USER_RX
+        } else {
+            PageFlags::USER_RW
+        };
+        let start = addr & !(PAGE_SIZE - 1);
+        let end = (addr.saturating_add(len).saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
+        let mut page = start;
+        while page < end {
+            if let Some(frame) = paging::unmap_4k(page) {
+                let _ = paging::map_4k(page, frame, new_flags);
+            }
+            page += PAGE_SIZE;
+        }
+        for vma in &mut self.vmas {
+            if vma.start >= start && vma.end <= end {
+                vma.flags = new_flags;
+            }
+        }
+        0
     }
 
     fn sys_munmap(&mut self, addr: u64, len: u64) -> i64 {
@@ -1145,6 +1174,7 @@ impl ProcessContext {
     }
 
     fn sys_newfstatat(&self, dirfd: i64, path_ptr: u64, stat_ptr: u64) -> i64 {
+        self.fault_in_range(stat_ptr, 144);
         let path = match Self::read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
@@ -1189,6 +1219,7 @@ impl ProcessContext {
     }
 
     fn sys_fstat(&self, fd: usize, stat_ptr: u64) -> i64 {
+        self.fault_in_range(stat_ptr, 144);
         let Some(Some(entry)) = self.fds.get(fd) else {
             return -EBADF;
         };
@@ -1199,13 +1230,18 @@ impl ProcessContext {
                 st[24..28].copy_from_slice(&mode.to_le_bytes());
             }
             FdEntry::File { path, .. } => {
-                let len = self.vfs.read_file("/", path).map(|d| d.len()).unwrap_or(0) as i64;
+                let is_dir = self.vfs.is_dir("/", path);
+                let len = if is_dir {
+                    4096i64
+                } else {
+                    self.vfs.read_file("/", path).map(|d| d.len()).unwrap_or(0) as i64
+                };
                 let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
                 for &b in path.as_bytes() {
                     ino ^= b as u64;
                     ino = ino.wrapping_mul(0x1000_0000_01b3);
                 }
-                let mode: u32 = 0o100644; // S_IFREG
+                let mode: u32 = if is_dir { 0o040755 } else { 0o100644 }; // S_IFDIR or S_IFREG
                 st[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
                 st[8..16].copy_from_slice(&(ino | 1).to_le_bytes()); // st_ino
                 st[24..28].copy_from_slice(&mode.to_le_bytes());
