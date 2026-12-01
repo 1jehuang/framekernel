@@ -1358,11 +1358,62 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     if args.nr == SYS_EXECVE {
         return handle_reentrant_execve(args.a1, args.a2, args.a3);
     }
+    const CLONE_THREAD: u64 = 0x10000;
+    if args.nr == SYS_CLONE && (args.a1 & CLONE_THREAD) != 0 && args.a2 != 0 {
+        return handle_reentrant_clone_thread(args.a1, args.a2, args.a3, args.a4, args.a5);
+    }
     let mut guard = CURRENT_PROC.lock();
     match guard.as_mut() {
         Some(proc) => proc.dispatch(args),
         None => SyscallAction::Return(-ENOSYS),
     }
+}
+
+/// Synchronously execute a `CLONE_THREAD` child in Ring 3 on its own user stack + TLS
+/// (`FS.base`), sharing the current address space and `ProcessContext`. When the child
+/// calls `SYS_EXIT`, clears `*child_tidptr = 0` (if `CLONE_CHILD_CLEARTID`), wakes any
+/// futex waiters, restores the parent's `FS.base`, and returns `child_tid` to the parent.
+fn handle_reentrant_clone_thread(
+    flags: u64,
+    child_stack: u64,
+    parent_tidptr: u64,
+    child_tidptr: u64,
+    tls: u64,
+) -> SyscallAction {
+    const CLONE_SETTLS: u64 = 0x0008_0000;
+    const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+
+    let child_rip = hal::syscall::current_user_rip();
+    let parent_fs = hal::syscall::get_fs_base();
+    let child_tid = {
+        let mut guard = CURRENT_PROC.lock();
+        let Some(proc) = guard.as_mut() else {
+            return SyscallAction::Return(-ENOSYS);
+        };
+        proc.threads.spawn_thread(child_stack, tls)
+    };
+    if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
+        let _ = uaccess::copy_to_user(parent_tidptr, &(child_tid as i32).to_le_bytes());
+    }
+    if (flags & CLONE_CHILD_SETTID) != 0 && child_tidptr != 0 {
+        let _ = uaccess::copy_to_user(child_tidptr, &(child_tid as i32).to_le_bytes());
+    }
+    if (flags & CLONE_SETTLS) != 0 {
+        hal::syscall::write_fs_base(tls);
+    }
+    let _child_exit = hal::syscall::enter_user_mode(child_rip, child_stack, handle_syscall);
+    hal::syscall::write_fs_base(parent_fs);
+    if (flags & CLONE_CHILD_CLEARTID) != 0 && child_tidptr != 0 {
+        let _ = uaccess::copy_to_user(child_tidptr, &0i32.to_le_bytes());
+    }
+    if let Some(proc) = CURRENT_PROC.lock().as_mut() {
+        if child_tidptr != 0 {
+            let _ = proc.threads.futex.wake(child_tidptr, 1);
+        }
+    }
+    SyscallAction::Return(child_tid as i64)
 }
 
 /// Read a NULL-terminated array of user-space C strings (for `execve` `argv`/`envp`).

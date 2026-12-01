@@ -60,6 +60,7 @@ mod x86_64 {
 
     static HANDLER_FN: AtomicUsize = AtomicUsize::new(0);
     static SYSCALL_INITIALIZED: AtomicU64 = AtomicU64::new(0);
+    static LAST_USER_RIP: AtomicU64 = AtomicU64::new(0);
 
     unsafe fn wrmsr(msr: u32, val: u64) {
         // SAFETY: Caller guarantees `msr` and `val` are valid in ring 0.
@@ -164,6 +165,7 @@ mod x86_64 {
         }
         // SAFETY: `HANDLER_FN` was stored from a valid `SyscallHandler` function pointer.
         let handler: SyscallHandler = unsafe { core::mem::transmute(ptr) };
+        LAST_USER_RIP.store(frame.rcx, Ordering::Release);
         let args = SyscallArgs {
             nr: frame.rax,
             a1: frame.rdi,
@@ -267,6 +269,15 @@ mod x86_64 {
             status
         }
     }
+
+    pub fn get_fs_base() -> u64 {
+        // SAFETY: Ring 0 reads `IA32_FS_BASE`.
+        unsafe { rdmsr(IA32_FS_BASE) }
+    }
+
+    pub fn current_user_rip() -> u64 {
+        LAST_USER_RIP.load(Ordering::Acquire)
+    }
 }
 
 /// Set the x86_64 `FS.base` MSR for userspace thread-local storage (`arch_prctl(ARCH_SET_FS)`).
@@ -275,6 +286,30 @@ pub fn write_fs_base(addr: u64) {
     x86_64::write_fs_base(addr);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = addr;
+}
+
+/// Read the current user TLS base (`IA32_FS_BASE`).
+pub fn get_fs_base() -> u64 {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::get_fs_base()
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        0
+    }
+}
+
+/// Return the user-space RIP saved on the most recent `syscall` entry.
+pub fn current_user_rip() -> u64 {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::current_user_rip()
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        0
+    }
 }
 
 /// Initialize `syscall`/`sysretq` MSRs.
