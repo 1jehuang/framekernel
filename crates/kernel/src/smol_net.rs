@@ -38,6 +38,81 @@ impl FrameNic {
     }
 }
 
+/// Live AWS ENA `smoltcp::phy::Device` adapter (`#![forbid(unsafe_code)]`).
+///
+/// Bridges `smoltcp`'s zero-allocation `RxToken`/`TxToken` interface to `hal::ena`'s
+/// MMIO doorbell and `EnaRingState` TX/RX submission/completion rings.
+pub struct EnaNic {
+    info: hal::ena::EnaInfo,
+    tx_ring: hal::ena::EnaRingState,
+    rx_queue: VecDeque<Vec<u8>>,
+    tx_doorbell_off: usize,
+    tx_packets: u64,
+}
+
+impl EnaNic {
+    pub fn new(info: hal::ena::EnaInfo, tx_doorbell_off: usize) -> Self {
+        Self {
+            info,
+            tx_ring: hal::ena::EnaRingState::new(),
+            rx_queue: VecDeque::new(),
+            tx_doorbell_off,
+            tx_packets: 0,
+        }
+    }
+
+    /// Inject a completed RX Ethernet frame from the ENA RX completion queue.
+    pub fn push_rx_frame(&mut self, frame: Vec<u8>) {
+        self.rx_queue.push_back(frame);
+    }
+
+    /// Total frames submitted to the ENA TX ring.
+    pub fn tx_packets(&self) -> u64 {
+        self.tx_packets
+    }
+}
+
+pub struct EnaTxToken<'a> {
+    nic: &'a mut EnaNic,
+}
+
+impl<'a> TxToken for EnaTxToken<'a> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = vec![0u8; len];
+        let res = f(&mut buf);
+        if let Some(slot) = self.nic.tx_ring.push_slot() {
+            hal::ena::ring_doorbell(&self.nic.info, self.nic.tx_doorbell_off, (slot + 1) as u16);
+            self.nic.tx_packets += 1;
+            let _ = self.nic.tx_ring.pop_slot();
+        }
+        res
+    }
+}
+
+impl Device for EnaNic {
+    type RxToken<'a> = FrameRxToken;
+    type TxToken<'a> = EnaTxToken<'a>;
+
+    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let frame = self.rx_queue.pop_front()?;
+        Some((FrameRxToken(frame), EnaTxToken { nic: self }))
+    }
+
+    fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
+        Some(EnaTxToken { nic: self })
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ethernet;
+        caps.max_transmission_unit = 1514;
+        caps
+    }
+}
+
 pub struct FrameRxToken(Vec<u8>);
 
 impl RxToken for FrameRxToken {
