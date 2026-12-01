@@ -12,7 +12,39 @@ pub struct SyscallArgs {
     pub a6: u64,
 }
 
-/// Complete Ring 3 x86_64 user-space register snapshot for true multi-thread switching.
+/// Legacy x87/MMX/SSE context in the architectural FXSAVE64 format.
+///
+/// This is deliberately not a complete XSAVE context: AVX upper lanes and other
+/// extended state are NOT preserved across thread switches. The kernel must use
+/// baseline x86_64 codegen without AVX. This is not production AVX isolation.
+/// Bytes are private so safe callers cannot inject reserved MXCSR bits that
+/// would fault FXRSTOR64. A future XSAVE implementation needs CPUID/XCR0 sizing.
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy)]
+pub struct FxState {
+    bytes: [u8; 512],
+}
+
+impl FxState {
+    pub const fn new() -> Self {
+        let mut bytes = [0; 512];
+        // Reset x87 control word (all exceptions masked), empty abridged tag
+        // word, and reset MXCSR. All x87 and XMM payloads start zeroed.
+        bytes[0] = 0x7f;
+        bytes[1] = 0x03;
+        bytes[24] = 0x80;
+        bytes[25] = 0x1f;
+        Self { bytes }
+    }
+}
+
+impl Default for FxState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Ring 3 GPR and legacy x87/SSE snapshot. See `FxState` for AVX limitations.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UserRegs {
@@ -33,6 +65,7 @@ pub struct UserRegs {
     pub rax: u64,
     pub rsp: u64,
     pub fs_base: u64,
+    pub fx_state: FxState,
 }
 
 /// Action returned by the kernel syscall dispatcher.
@@ -85,6 +118,7 @@ mod x86_64 {
 
     static HANDLER_FN: AtomicUsize = AtomicUsize::new(0);
     static SYSCALL_INITIALIZED: AtomicU64 = AtomicU64::new(0);
+    static KERNEL_FX_RESET: FxState = FxState::new();
     static LAST_USER_RIP: AtomicU64 = AtomicU64::new(0);
     static mut LAST_USER_REGS: UserRegs = UserRegs {
         r15: 0,
@@ -104,6 +138,7 @@ mod x86_64 {
         rax: 0,
         rsp: 0,
         fs_base: 0,
+        fx_state: FxState::new(),
     };
 
     unsafe fn wrmsr(msr: u32, val: u64) {
@@ -197,8 +232,18 @@ mod x86_64 {
             "push r13",
             "push r14",
             "push r15",
-            "mov rdi, rsp",
+            // Fifteen pushes leave RSP mod 16 = 8. Reserve 512 bytes plus
+            // eight padding bytes so FXSAVE and the SysV call are aligned.
+            "sub rsp, 520",
+            "fxsave64 [rsp]",
+            // Never run Rust with user-controlled exception masks/rounding.
+            "fxrstor64 [rip + {kernel_fx}]",
+            "lea rdi, [rsp + 520]",
+            "mov rsi, rsp",
+            "cld",
             "call {dispatch}",
+            "fxrstor64 [rsp]",
+            "add rsp, 520",
             "pop r15",
             "pop r14",
             "pop r13",
@@ -217,10 +262,11 @@ mod x86_64 {
             "mov rsp, [rip + SYSCALL_USER_RSP]",
             "sysretq",
             dispatch = sym dispatch_syscall,
+            kernel_fx = sym KERNEL_FX_RESET,
         );
     }
 
-    extern "sysv64" fn dispatch_syscall(frame: &mut SyscallFrame) -> i64 {
+    extern "sysv64" fn dispatch_syscall(frame: &mut SyscallFrame, fx_state: &mut FxState) -> i64 {
         let ptr = HANDLER_FN.load(Ordering::Acquire);
         if ptr == 0 {
             return -38; // -ENOSYS
@@ -248,6 +294,7 @@ mod x86_64 {
                 rax: frame.rax,
                 rsp: SYSCALL_USER_RSP,
                 fs_base: rdmsr(IA32_FS_BASE),
+                fx_state: *fx_state,
             };
         }
         let args = SyscallArgs {
@@ -262,6 +309,7 @@ mod x86_64 {
         match handler(args) {
             SyscallAction::Return(ret) => ret,
             SyscallAction::SwitchThread(next) => {
+                *fx_state = next.fx_state;
                 frame.r15 = next.r15;
                 frame.r14 = next.r14;
                 frame.r13 = next.r13;
@@ -297,6 +345,8 @@ mod x86_64 {
     unsafe extern "sysv64" fn exit_to_kernel() -> ! {
         naked_asm!(
             "mov rsp, [rip + KERNEL_RETURN_RSP]",
+            "fxrstor64 [rsp]",
+            "add rsp, 520",
             "mov eax, [rip + USER_EXIT_CODE]",
             "pop r15",
             "pop r14",
@@ -309,8 +359,14 @@ mod x86_64 {
     }
 
     #[unsafe(naked)]
-    unsafe extern "sysv64" fn enter_user_trampoline(entry_rip: u64, user_rsp: u64) -> i32 {
-        // SysV ABI: rdi = entry_rip, rsi = user_rsp
+    unsafe extern "sysv64" fn enter_user_trampoline(
+        entry_rip: u64,
+        user_rsp: u64,
+        initial_fx: &FxState,
+    ) -> i32 {
+        // SysV ABI: rdi = entry_rip, rsi = user_rsp, rdx = initial FxState.
+        // Preserve the caller kernel FPU context separately from every user
+        // syscall frame, including when entering a child from a parent syscall.
         naked_asm!(
             "push rbp",
             "push rbx",
@@ -318,7 +374,10 @@ mod x86_64 {
             "push r13",
             "push r14",
             "push r15",
+            "sub rsp, 520",
+            "fxsave64 [rsp]",
             "mov [rip + KERNEL_RETURN_RSP], rsp",
+            "fxrstor64 [rdx]",
             "push {user_ds}",
             "push rsi",
             "push {user_rflags}",
@@ -355,7 +414,7 @@ mod x86_64 {
 
     pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -> i32 {
         init();
-        HANDLER_FN.store(handler as usize, Ordering::Release);
+        let saved_handler = HANDLER_FN.swap(handler as usize, Ordering::AcqRel);
         // SAFETY: Save/restore per-invocation syscall/exit RSPs so Ring 3 entry is re-entrant
         // (enabling a Ring 3 parent to synchronously execve a child in an isolated PML4).
         unsafe {
@@ -363,15 +422,21 @@ mod x86_64 {
             let saved_user_rsp = SYSCALL_USER_RSP;
             let saved_kernel_rsp = SYSCALL_KERNEL_RSP;
             let saved_exit_code = USER_EXIT_CODE;
+            let saved_regs = LAST_USER_REGS;
+            let saved_rip = LAST_USER_RIP.load(Ordering::Acquire);
+            let initial_fx = FxState::new();
             if saved_exit_rsp != 0 {
                 // Nested Ring 3 execution: carve out a separate 16 KiB slice of SYSCALL_STACK.
                 SYSCALL_KERNEL_RSP = saved_kernel_rsp.saturating_sub(16 * 1024);
             }
-            let status = enter_user_trampoline(entry_rip, user_rsp);
+            let status = enter_user_trampoline(entry_rip, user_rsp, &initial_fx);
             KERNEL_RETURN_RSP = saved_exit_rsp;
             SYSCALL_USER_RSP = saved_user_rsp;
             SYSCALL_KERNEL_RSP = saved_kernel_rsp;
             USER_EXIT_CODE = saved_exit_code;
+            LAST_USER_REGS = saved_regs;
+            LAST_USER_RIP.store(saved_rip, Ordering::Release);
+            HANDLER_FN.store(saved_handler, Ordering::Release);
             status
         }
     }
@@ -452,5 +517,37 @@ pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -
     {
         let _ = (entry_rip, user_rsp, handler);
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn fxsave_layout_and_sysv_call_alignment() {
+        assert_eq!(size_of::<FxState>(), 512);
+        assert_eq!(align_of::<FxState>(), 16);
+        assert_eq!(offset_of!(UserRegs, fx_state), 144);
+        assert_eq!(size_of::<UserRegs>(), 656);
+        assert_eq!((32 * 1024 - 15 * 8 - 520) % 16, 0);
+        // SysV trampoline entry has RSP mod 16 = 8, then six pushes.
+        assert_eq!((8_i32 - 6 * 8 - 520).rem_euclid(16), 0);
+    }
+
+    #[test]
+    fn default_context_has_clean_architectural_reset_state() {
+        let regs = UserRegs::default();
+        let state = regs.fx_state.bytes;
+        assert_eq!(u16::from_le_bytes([state[0], state[1]]), 0x037f);
+        assert_eq!(
+            u32::from_le_bytes(state[24..28].try_into().unwrap()),
+            0x1f80
+        );
+        assert!(state[2..24].iter().all(|&b| b == 0));
+        assert!(state[28..].iter().all(|&b| b == 0));
+        assert_eq!(regs.rsp, 0);
+        assert_eq!(regs.fs_base, 0);
     }
 }
