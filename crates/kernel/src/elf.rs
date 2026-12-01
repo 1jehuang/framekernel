@@ -281,6 +281,7 @@ pub fn parse_interp(image: &[u8]) -> Option<&str> {
 /// the dynamic linker (e.g. `/lib64/ld-linux-x86-64.so.2` at `0x80_0800_0000`), sets
 /// `AT_PHDR`/`AT_ENTRY` to the main executable and `AT_BASE` to the interpreter, and
 /// returns the interpreter's entry point per Linux x86_64 ELF ABI.
+#[cfg(any(target_os = "uefi", target_os = "none"))]
 pub fn load_elf64_with_interp(
     image: &[u8],
     vfs: &crate::vfs::CowVfs,

@@ -167,6 +167,8 @@ const MAX_FDS: usize = 64;
 struct PipeBuf {
     data: VecDeque<u8>,
     writers: usize,
+    read_nonblocking: bool,
+    write_nonblocking: bool,
 }
 
 #[derive(Clone)]
@@ -230,6 +232,97 @@ pub struct ProcessContext {
 }
 
 impl ProcessContext {
+    fn set_pipe_nonblocking(&self, fd: usize, enabled: bool) -> Result<(), i64> {
+        match self.fds.get(fd).and_then(Option::as_ref).ok_or(-EBADF)? {
+            FdEntry::PipeRead(pipe) => pipe.lock().read_nonblocking = enabled,
+            FdEntry::PipeWrite(pipe) => pipe.lock().write_nonblocking = enabled,
+            _ => return Err(-ENOTTY),
+        }
+        Ok(())
+    }
+
+    fn sys_ioctl(&self, fd: usize, request: u64, argument: u64) -> i64 {
+        if self.fds.get(fd).and_then(Option::as_ref).is_none() {
+            return -EBADF;
+        }
+        match request {
+            0x5421 => {
+                // FIONBIO
+                let mut enabled = [0; 4];
+                if let Err(e) = uaccess::copy_from_user(argument, &mut enabled) {
+                    return e;
+                }
+                self.set_pipe_nonblocking(fd, i32::from_le_bytes(enabled) != 0)
+                    .map(|()| 0)
+                    .unwrap_or_else(|e| e)
+            }
+            0x541b => {
+                // FIONREAD
+                let size = match self.fds[fd].as_ref().unwrap() {
+                    FdEntry::PipeRead(pipe) | FdEntry::PipeWrite(pipe) => pipe.lock().data.len(),
+                    _ => return -ENOTTY,
+                };
+                uaccess::copy_to_user(
+                    argument,
+                    &(size.min(i32::MAX as usize) as i32).to_le_bytes(),
+                )
+                .map(|()| 0)
+                .unwrap_or_else(|e| e)
+            }
+            _ => -ENOTTY,
+        }
+    }
+
+    fn poll_revents(&self, fd: i32, events: u16) -> u16 {
+        const POLLIN: u16 = 1;
+        const POLLOUT: u16 = 4;
+        const POLLHUP: u16 = 0x10;
+        const POLLNVAL: u16 = 0x20;
+        if fd < 0 {
+            return 0;
+        }
+        match self.fds.get(fd as usize).and_then(Option::as_ref) {
+            None => POLLNVAL,
+            Some(FdEntry::PipeRead(pipe)) => {
+                let pipe = pipe.lock();
+                (if pipe.data.is_empty() {
+                    0
+                } else {
+                    events & POLLIN
+                }) | if pipe.writers == 0 { POLLHUP } else { 0 }
+            }
+            Some(FdEntry::PipeWrite(_) | FdEntry::ConsoleOut) => events & POLLOUT,
+            Some(FdEntry::File { .. }) => events & (POLLIN | POLLOUT),
+            _ => 0,
+        }
+    }
+
+    /// Readiness reporting for the serialized process path. Waiting for future
+    /// events still needs the general blocking scheduler and timeout machinery.
+    fn sys_poll(&self, fds_ptr: u64, nfds: u64) -> i64 {
+        if nfds > MAX_FDS as u64 {
+            return -EINVAL;
+        }
+        let mut ready = 0;
+        for index in 0..nfds {
+            let Some(address) = fds_ptr.checked_add(index * 8) else {
+                return -EFAULT;
+            };
+            let mut pollfd = [0; 8];
+            if let Err(e) = uaccess::copy_from_user(address, &mut pollfd) {
+                return e;
+            }
+            let fd = i32::from_le_bytes(pollfd[..4].try_into().unwrap());
+            let events = u16::from_le_bytes(pollfd[4..6].try_into().unwrap());
+            let revents = self.poll_revents(fd, events);
+            if let Err(e) = uaccess::copy_to_user(address + 6, &revents.to_le_bytes()) {
+                return e;
+            }
+            ready += i64::from(revents != 0);
+        }
+        ready
+    }
+
     fn inherit_fds(&mut self, parent: &Self, exec: bool) {
         self.fds = parent.fds.clone();
         self.fd_cloexec = parent.fd_cloexec;
@@ -290,6 +383,8 @@ impl ProcessContext {
         let pipe = Arc::new(SpinLock::new(PipeBuf {
             data: VecDeque::new(),
             writers: 1,
+            read_nonblocking: false,
+            write_nonblocking: false,
         }));
         let rfd = self.alloc_fd(FdEntry::PipeRead(Arc::clone(&pipe)))?;
         match self.alloc_fd(FdEntry::PipeWrite(pipe)) {
@@ -361,6 +456,12 @@ impl ProcessContext {
             }
             FdEntry::PipeRead(pipe) => {
                 let mut p = pipe.lock();
+                if dst.is_empty() {
+                    return Ok(0);
+                }
+                if p.data.is_empty() && p.writers != 0 && p.read_nonblocking {
+                    return Err(-EAGAIN);
+                }
                 let n = p.data.len().min(dst.len());
                 for slot in &mut dst[..n] {
                     *slot = p.data.pop_front().unwrap_or(0);
@@ -455,7 +556,7 @@ impl ProcessContext {
                 .unwrap_or_else(|e| e),
             SYS_STAT | SYS_LSTAT => self.sys_newfstatat(AT_FDCWD, args.a1, args.a2),
             SYS_FSTAT => self.sys_fstat(args.a1 as usize, args.a2),
-            SYS_POLL => 1,
+            SYS_POLL => self.sys_poll(args.a1, args.a2),
             SYS_LSEEK => self.sys_lseek(args.a1 as usize, args.a2 as i64, args.a3 as u32),
             SYS_MMAP => self.sys_mmap(args.a1, args.a2, args.a3, args.a4, args.a5 as i64, args.a6),
             SYS_MPROTECT => self.sys_mprotect(args.a1, args.a2, args.a3),
@@ -465,7 +566,7 @@ impl ProcessContext {
             SYS_FCNTL => self.sys_fcntl(args.a1 as usize, args.a2, args.a3),
             SYS_STATX => self.sys_statx(args.a1 as i64, args.a2, args.a3, args.a5),
             SYS_LINK | SYS_SYMLINK => self.sys_link_copy(args.a1, args.a2),
-            SYS_IOCTL => -ENOTTY,
+            SYS_IOCTL => self.sys_ioctl(args.a1 as usize, args.a2, args.a3),
             SYS_PREAD64 => self.sys_pread64(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_PWRITE64 => self.sys_pwrite64(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_READV => self.sys_readv(args.a1, args.a2, args.a3),
@@ -642,7 +743,7 @@ impl ProcessContext {
     /// Fault in any demand-paged VMA pages covering `[addr, addr + len)` so Ring 0
     /// `uaccess::copy_to_user` succeeds on freshly `mmap`'d stacks/buffers.
     fn fault_in_range(&self, addr: u64, len: usize) {
-        if len == 0 {
+        if len == 0 || !uaccess::is_valid_user_range(addr, len) {
             return;
         }
         let start = addr & !(PAGE_SIZE - 1);
@@ -776,6 +877,11 @@ impl ProcessContext {
         if addr == 0 || addr < USER_BRK_BASE {
             return self.brk_cur as i64;
         }
+        // Keep the brk arena below the fixed initial userspace stack. Invalid
+        // requests return the unchanged break, as required by the raw Linux ABI.
+        if addr > 0x0000_0080_0600_0000 {
+            return self.brk_cur as i64;
+        }
         let old_end = (self.brk_cur + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let new_end = (addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let mut page = old_end;
@@ -801,6 +907,27 @@ impl ProcessContext {
         if len == 0 {
             return -EINVAL;
         }
+        if prot & !7 != 0 {
+            return -EINVAL;
+        }
+        if prot & 6 == 6 {
+            return -13;
+        } // scoped W^X policy: EACCES
+        if off % PAGE_SIZE != 0 {
+            return -EINVAL;
+        }
+        let Some(rounded_len) = len.checked_add(PAGE_SIZE - 1).map(|n| n & !(PAGE_SIZE - 1)) else {
+            return -ENOMEM;
+        };
+        let fixed = flags & MAP_FIXED != 0;
+        if fixed
+            && (addr % PAGE_SIZE != 0 || !uaccess::is_valid_user_range(addr, rounded_len as usize))
+        {
+            return -EINVAL;
+        }
+        if !fixed && !uaccess::is_valid_user_range(self.mmap_next, rounded_len as usize) {
+            return -ENOMEM;
+        }
         let is_anon = (flags & MAP_ANONYMOUS) != 0;
         let file_data = if !is_anon {
             let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd as usize) else {
@@ -821,7 +948,7 @@ impl ProcessContext {
             PageFlags::USER_RW
         };
 
-        let pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
+        let pages = rounded_len / PAGE_SIZE;
         let base = if (flags & MAP_FIXED) != 0 && addr != 0 && (addr % PAGE_SIZE) == 0 {
             addr
         } else {
@@ -852,6 +979,15 @@ impl ProcessContext {
     fn sys_mprotect(&mut self, addr: u64, len: u64, prot: u64) -> i64 {
         const PROT_WRITE: u64 = 0x2;
         const PROT_EXEC: u64 = 0x4;
+        if addr % PAGE_SIZE != 0 || prot & !7 != 0 {
+            return -EINVAL;
+        }
+        if prot & 6 == 6 {
+            return -13;
+        }
+        if !uaccess::is_valid_user_range(addr, len as usize) {
+            return -ENOMEM;
+        }
         if len == 0 {
             return 0;
         }
@@ -878,10 +1014,12 @@ impl ProcessContext {
     }
 
     fn sys_munmap(&mut self, addr: u64, len: u64) -> i64 {
-        if addr % PAGE_SIZE != 0 || len == 0 {
+        if addr % PAGE_SIZE != 0 || len == 0 || !uaccess::is_valid_user_range(addr, len as usize) {
             return -EINVAL;
         }
-        let pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
+        let Some(pages) = len.checked_add(PAGE_SIZE - 1).map(|n| n / PAGE_SIZE) else {
+            return -EINVAL;
+        };
         for i in 0..pages {
             if let Some(frame) = paging::unmap_4k(addr + i * PAGE_SIZE) {
                 mm::dealloc_frame(frame);
@@ -914,6 +1052,9 @@ impl ProcessContext {
 
     fn sys_arch_prctl(&self, code: u64, addr: u64) -> i64 {
         if code == ARCH_SET_FS {
+            if addr >= uaccess::USER_MAX {
+                return -1;
+            } // EPERM, not a noncanonical WRMSR
             syscall::write_fs_base(addr);
             0
         } else {
@@ -1984,6 +2125,65 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_memory_ranges_fail_before_walking_page_tables() {
+        let mut process = ProcessContext::new(900, CowVfs::new(4096));
+        assert_eq!(
+            process.sys_mprotect(
+                0xcbd3_47a0_d6d1_a20c,
+                0x4ead_6ff0_6f49_2355,
+                0x7d41_f133_fe01_e800
+            ),
+            -EINVAL
+        );
+        assert_eq!(
+            process.sys_mprotect(u64::MAX & !(PAGE_SIZE - 1), PAGE_SIZE, 1),
+            -ENOMEM
+        );
+        assert_eq!(process.sys_munmap(0, PAGE_SIZE), -EINVAL);
+        assert_eq!(process.sys_munmap(uaccess::USER_MIN, u64::MAX), -EINVAL);
+        assert_eq!(
+            process.sys_mmap(0, u64::MAX, 3, MAP_ANONYMOUS, -1, 0),
+            -ENOMEM
+        );
+        assert_eq!(process.sys_mmap(0, PAGE_SIZE, 7, MAP_ANONYMOUS, -1, 0), -13);
+        assert_eq!(
+            process.sys_mmap(0, PAGE_SIZE, 3, 0x10 | MAP_ANONYMOUS, -1, 0),
+            -EINVAL
+        );
+        assert_eq!(
+            process.sys_mmap(uaccess::USER_MIN, PAGE_SIZE, 3, MAP_ANONYMOUS, -1, 1),
+            -EINVAL
+        );
+        assert_eq!(process.sys_arch_prctl(ARCH_SET_FS, u64::MAX), -1);
+        assert_eq!(process.sys_brk(u64::MAX), USER_BRK_BASE as i64);
+        process.fault_in_range(0, usize::MAX);
+    }
+
+    #[test]
+    fn pipe_nonblocking_and_poll_report_data_hangup_and_bad_fds() {
+        let mut process = ProcessContext::new(800, CowVfs::new(4096));
+        let (reader, writer) = process.create_pipe().unwrap();
+        assert_eq!(process.poll_revents(reader as i32, 1), 0);
+        process.set_pipe_nonblocking(reader, true).unwrap();
+        let mut buffer = [0; 8];
+        assert_eq!(process.read_fd(reader, &mut buffer), Err(-EAGAIN));
+        assert_eq!(process.read_fd(reader, &mut []), Ok(0));
+        process.write_fd(writer, b"ready").unwrap();
+        assert_eq!(process.poll_revents(reader as i32, 1), 1);
+        assert_eq!(process.poll_revents(reader as i32, 4), 0);
+        process.close_fd(writer).unwrap();
+        assert_eq!(process.poll_revents(reader as i32, 1), 0x11);
+        assert_eq!(process.read_fd(reader, &mut buffer), Ok(5));
+        assert_eq!(process.read_fd(reader, &mut buffer), Ok(0));
+        assert_eq!(process.poll_revents(reader as i32, 0), 0x10);
+        assert_eq!(process.poll_revents(-1, 1), 0);
+        assert_eq!(process.poll_revents(63, 1), 0x20);
+        assert_eq!(process.sys_poll(0, 0), 0);
+        assert_eq!(process.sys_poll(0, MAX_FDS as u64 + 1), -EINVAL);
+        assert_eq!(process.sys_ioctl(63, 0x5421, 0), -EBADF);
+    }
 
     #[test]
     fn descriptor_dup_and_exec_respect_cloexec_and_pipe_writers() {
