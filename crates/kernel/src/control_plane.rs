@@ -34,7 +34,7 @@ pub fn handle_http_request(
     let body = if first_line.starts_with("GET /health") {
         format!(
             "{{\"status\":\"ok\",\"kernel\":\"rust-kernel\",\"procs\":{}}}",
-            procs.len()
+            procs.tenant_pid_count(TenantId(1))
         )
     } else if first_line.starts_with("POST /snapshot") {
         let _snap = vfs.snapshot();
@@ -42,8 +42,7 @@ pub fn handle_http_request(
     } else if first_line.starts_with("POST /fork") {
         rng.reseed_on_fork();
         let child_pid = procs
-            .spawn_root(TenantId(1), vfs.fork(), 64)
-            .map(|p| p.0)
+            .spawn_root(TenantId(1), vfs.fork(), SandboxRng::from_hardware())
             .unwrap_or(0);
         format!("{{\"ok\":true,\"op\":\"fork\",\"pid\":{}}}", child_pid)
     } else {
@@ -103,10 +102,14 @@ pub fn selftest() -> Result<(), &'static str> {
         .map_err(|_| "listen failed")?;
     client_sockets
         .get_mut::<tcp::Socket>(ch)
-        .connect(client_iface.context(), (Ipv4Address::new(10, 0, 0, 1), 8080), 40000)
+        .connect(
+            client_iface.context(),
+            (Ipv4Address::new(10, 0, 0, 1), 8080),
+            40000,
+        )
         .map_err(|_| "connect failed")?;
 
-    let mut procs = ProcessTable::new();
+    let mut procs = ProcessTable::new(64);
     let mut vfs = CowVfs::new(64 * 1024);
     let mut rng = SandboxRng::from_hardware();
     let mut sent_req = false;

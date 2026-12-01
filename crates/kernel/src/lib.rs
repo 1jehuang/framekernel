@@ -6,6 +6,7 @@ extern crate alloc;
 pub mod arena;
 pub mod bench;
 pub mod cas;
+pub mod control_plane;
 mod elf;
 pub mod futex;
 mod linux_abi;
@@ -591,6 +592,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     smol_net::tcp_roundtrip_selftest().expect("smoltcp TCP roundtrip failed");
     kprintln!(
         "[rust-kernel] smoltcp ok: full RFC TCP 3-way handshake + payload roundtrip verified"
+    );
+    control_plane::selftest().expect("M32b: HTTP/1.1 control-plane selftest failed");
+    kprintln!(
+        "[rust-kernel] M32b ok: HTTP/1.1 control-plane (POST /fork over smoltcp TCP) verified"
     );
 
     // M19b-c: Mount a USTAR tar rootfs into CowVfs and verify file retrieval
