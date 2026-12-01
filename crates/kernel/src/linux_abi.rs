@@ -153,7 +153,8 @@ const ENOSYS: i64 = 38;
 
 const ARCH_SET_FS: u64 = 0x1002;
 const MAP_ANONYMOUS: u64 = 0x20;
-const USER_BRK_BASE: u64 = 0x0000_0080_0100_0000;
+// Dedicated heap window above the interpreter and below the mmap arena.
+const USER_BRK_BASE: u64 = 0x0000_0080_0900_0000;
 const USER_MMAP_BASE: u64 = 0x0000_0080_1000_0000;
 
 // Linux open flags
@@ -895,13 +896,20 @@ impl ProcessContext {
         if addr == 0 || addr < USER_BRK_BASE {
             return self.brk_cur as i64;
         }
-        // Keep the brk arena below the fixed initial userspace stack. Invalid
+        // Keep the brk arena below mmap allocations. Invalid
         // requests return the unchanged break, as required by the raw Linux ABI.
-        if addr > 0x0000_0080_0600_0000 {
+        if addr > USER_MMAP_BASE {
             return self.brk_cur as i64;
         }
         let old_end = (self.brk_cur + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let new_end = (addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        // An unusual ELF or MAP_FIXED mapping can occupy the heap window.
+        // Never replace its PTEs while extending the break.
+        if (old_end..new_end).step_by(PAGE_SIZE as usize).any(|p| {
+            paging::translate(p).is_some() || self.vmas.iter().any(|v| v.start <= p && p < v.end)
+        }) {
+            return self.brk_cur as i64;
+        }
         let mut page = old_end;
         while page < new_end {
             let Some(frame) = mm::alloc_frame() else {
