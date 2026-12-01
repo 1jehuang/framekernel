@@ -13,7 +13,7 @@ It is designed for general-purpose multi-tenant cloud sandboxing, starting with 
 
 ### Current Acceptance Boundary (2026-12-01)
 
-This document describes the target architecture, not a claim that all subsystems or production gates have passed. QEMU KVM has verified `rustc --emit=obj` for tiny `no_std` and `std`-using libraries and `cargo --version`. Linking and running the compiled output, `cargo build` / `cargo test`, offline Cargo build scripts, and Jcode builds/execution remain unverified in the guest. The serialized `vfork` subset currently being implemented is not a general process scheduler, and its pending acceptance gate is not passed.
+This document describes the target architecture, not a claim that all subsystems or production gates have passed. QEMU KVM has verified `rustc --emit=obj` for tiny `no_std` and `std`-using libraries and `cargo --version`. A separate fixture compiles, links and executes a Rust `std` program and checks its result file. The serialized `vfork` subset also passes subprocess stdout capture, but is not a general process scheduler. Guest `cargo build`, `cargo test`, offline build scripts and Jcode execution remain unverified.
 
 Existing AWS `c7i.large` and `c8a.24xlarge` observations are from virtualized Nitro instances, not `.metal`. ENA external packet transmission remains unverified. HTTP tests use in-memory `FrameNic`, not an externally connected NIC.
 
@@ -222,7 +222,7 @@ The following are required acceptance gates, not a record that they have all pas
 
 - [x] QEMU KVM object generation for tiny `no_std` and `std` libraries via `rustc --emit=obj`.
 - [x] QEMU KVM `cargo --version`.
-- [ ] Guest compile-link-run with verified output and exit status.
+- [x] Guest compile-link-run with verified output and exit status.
 - [ ] Offline Cargo build and test with vendored dependencies, including compiling and executing a build script and consuming its generated output.
 - [ ] Guest Jcode build and execution, including required tools and subprocess workflows.
 - [ ] Serialized `vfork` subprocess/exec/wait acceptance, separately from general process scheduling and concurrency.
