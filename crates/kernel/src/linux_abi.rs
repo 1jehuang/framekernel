@@ -1439,6 +1439,10 @@ impl ProcessContext {
 }
 
 static CURRENT_PROC: SpinLock<Option<ProcessContext>> = SpinLock::new(None);
+/// Host-wide zero-copy read-only CAS page cache: `(Arc_data_ptr, file_offset) -> PhysFrame`.
+/// Shared across all tenants and isolated PML4s for `USER_RX` `.so`/`.rlib` pages.
+static SHARED_RO_PAGES: SpinLock<alloc::collections::BTreeMap<(usize, usize), mm::PhysFrame>> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
 
 /// Install the active `ProcessContext` before entering Ring 3.
 pub fn set_current_process(proc: ProcessContext) {
@@ -1452,7 +1456,10 @@ pub fn take_current_process() -> Option<ProcessContext> {
 
 /// Demand-paging `#PF` handler registered with `hal::trap::set_page_fault_handler`.
 /// Faults in a single 4 KiB page from the matching `Vma` on first touch.
-pub fn handle_page_fault(cr2: u64, _err: u64) -> bool {
+pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
+    if (err & 1) != 0 {
+        return false;
+    }
     let guard = CURRENT_PROC.lock();
     let Some(proc) = guard.as_ref() else {
         return false;
@@ -1466,6 +1473,31 @@ pub fn handle_page_fault(cr2: u64, _err: u64) -> bool {
         return false;
     };
     let page = cr2 & !(PAGE_SIZE - 1);
+    // M37: Zero-copy shared CAS page cache for read-only/executable file-backed pages.
+    if vma.flags.0 == PageFlags::USER_RX.0 {
+        if let Some(ref data) = vma.file_data {
+            let file_pos = (vma.file_off + (page - vma.start)) as usize;
+            let key = (data.as_ptr() as usize, file_pos);
+            let mut cache = SHARED_RO_PAGES.lock();
+            if let Some(&shared_frame) = cache.get(&key) {
+                return paging::map_4k(page, shared_frame, vma.flags).is_ok();
+            }
+            if let Some(frame) = mm::alloc_frame() {
+                mm::zero_frame(frame);
+                if file_pos < data.len() {
+                    let copy_len = (data.len() - file_pos).min(PAGE_SIZE as usize);
+                    let _ = mm::write_frame(frame, 0, &data[file_pos..file_pos + copy_len]);
+                }
+                if paging::map_4k(page, frame, vma.flags).is_ok() {
+                    cache.insert(key, frame);
+                    return true;
+                }
+                mm::dealloc_frame(frame);
+                return false;
+            }
+            return false;
+        }
+    }
     let Some(frame) = mm::alloc_frame() else {
         return false;
     };
