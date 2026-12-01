@@ -538,6 +538,55 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     dt_warm
                 );
                 assert_eq!(wstatus, 0, "M45: warm rustc --version exited non-zero");
+
+                // M47a: End-to-end REAL rustc compilation inside Ring 3 with true 15-GPR multi-thread switcher!
+                let compile_pml4 =
+                    hal::paging::create_user_pml4().expect("M47a: create compile PML4");
+                hal::paging::switch_pml4(compile_pml4);
+                let compile_loaded = elf::load_elf64_with_interp_args(
+                    &rustc_elf,
+                    &finished.vfs,
+                    "/",
+                    &[
+                        "rustc",
+                        "--edition=2024",
+                        "--crate-type=lib",
+                        "--emit=obj",
+                        "-O",
+                        "-C",
+                        "codegen-units=1",
+                        "--sysroot",
+                        "/usr",
+                        "/workspace/add.rs",
+                        "-o",
+                        "/workspace/add.o",
+                    ],
+                    &["LD_LIBRARY_PATH=/usr/lib", "HOME=/workspace"],
+                )
+                .expect("M47a: load rustc for compilation");
+                linux_abi::set_current_process(linux_abi::ProcessContext::new(102, finished.vfs));
+                let tc0 = hal::rng::rdtsc();
+                let cstatus = hal::syscall::enter_user_mode(
+                    compile_loaded.entry_rip,
+                    compile_loaded.user_rsp,
+                    linux_abi::handle_syscall,
+                );
+                let dt_comp = hal::rng::rdtsc().wrapping_sub(tc0);
+                elf::unload_elf(compile_loaded);
+                let cproc = linux_abi::take_current_process().unwrap();
+                hal::paging::switch_pml4(kernel_pml4);
+                let obj_len = cproc
+                    .vfs
+                    .read_file("/", "/workspace/add.o")
+                    .map(|b| b.len())
+                    .unwrap_or(0);
+                kprintln!(
+                    "[rust-kernel] M47a: rustc compile add.rs -> add.o ({} B) status={} ({} cyc)",
+                    obj_len,
+                    cstatus,
+                    dt_comp
+                );
+                assert_eq!(cstatus, 0, "M47a: rustc compile exited non-zero");
             } else if let Ok(dyn_elf) = dyn_vfs.read_file("/", "/bin/dyn_hello") {
                 let dyn_pml4 = hal::paging::create_user_pml4().expect("M24b: create dyn PML4");
                 hal::paging::switch_pml4(dyn_pml4);
