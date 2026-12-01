@@ -12,11 +12,36 @@ pub struct SyscallArgs {
     pub a6: u64,
 }
 
+/// Complete Ring 3 x86_64 user-space register snapshot for true multi-thread switching.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UserRegs {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub r11: u64, // RFLAGS
+    pub rcx: u64, // RIP
+    pub r9: u64,
+    pub r8: u64,
+    pub r10: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rax: u64,
+    pub rsp: u64,
+    pub fs_base: u64,
+}
+
 /// Action returned by the kernel syscall dispatcher.
 #[derive(Debug, Clone, Copy)]
 pub enum SyscallAction {
     /// Return `ret` in `RAX` to userspace via `sysretq`.
     Return(i64),
+    /// Switch the active Ring 3 thread to `UserRegs` (including `RSP` and `FS.base`) before `sysretq`.
+    SwitchThread(UserRegs),
     /// Terminate the current user task and return `exit_code` to the kernel caller.
     Exit(i32),
 }
@@ -61,6 +86,25 @@ mod x86_64 {
     static HANDLER_FN: AtomicUsize = AtomicUsize::new(0);
     static SYSCALL_INITIALIZED: AtomicU64 = AtomicU64::new(0);
     static LAST_USER_RIP: AtomicU64 = AtomicU64::new(0);
+    static mut LAST_USER_REGS: UserRegs = UserRegs {
+        r15: 0,
+        r14: 0,
+        r13: 0,
+        r12: 0,
+        rbp: 0,
+        rbx: 0,
+        r11: 0,
+        rcx: 0,
+        r9: 0,
+        r8: 0,
+        r10: 0,
+        rdx: 0,
+        rsi: 0,
+        rdi: 0,
+        rax: 0,
+        rsp: 0,
+        fs_base: 0,
+    };
 
     unsafe fn wrmsr(msr: u32, val: u64) {
         // SAFETY: Caller guarantees `msr` and `val` are valid in ring 0.
@@ -115,6 +159,12 @@ mod x86_64 {
 
     #[repr(C)]
     struct SyscallFrame {
+        r15: u64,
+        r14: u64,
+        r13: u64,
+        r12: u64,
+        rbp: u64,
+        rbx: u64,
         r11: u64,
         rcx: u64,
         r9: u64,
@@ -141,8 +191,20 @@ mod x86_64 {
             "push r9",
             "push rcx",
             "push r11",
+            "push rbx",
+            "push rbp",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
             "mov rdi, rsp",
             "call {dispatch}",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
             "pop r11",
             "pop rcx",
             "pop r9",
@@ -158,7 +220,7 @@ mod x86_64 {
         );
     }
 
-    extern "sysv64" fn dispatch_syscall(frame: &SyscallFrame) -> i64 {
+    extern "sysv64" fn dispatch_syscall(frame: &mut SyscallFrame) -> i64 {
         let ptr = HANDLER_FN.load(Ordering::Acquire);
         if ptr == 0 {
             return -38; // -ENOSYS
@@ -166,6 +228,28 @@ mod x86_64 {
         // SAFETY: `HANDLER_FN` was stored from a valid `SyscallHandler` function pointer.
         let handler: SyscallHandler = unsafe { core::mem::transmute(ptr) };
         LAST_USER_RIP.store(frame.rcx, Ordering::Release);
+        // SAFETY: Single-threaded syscall entry on this CPU; snapshot current Ring 3 thread regs.
+        unsafe {
+            LAST_USER_REGS = UserRegs {
+                r15: frame.r15,
+                r14: frame.r14,
+                r13: frame.r13,
+                r12: frame.r12,
+                rbp: frame.rbp,
+                rbx: frame.rbx,
+                r11: frame.r11,
+                rcx: frame.rcx,
+                r9: frame.r9,
+                r8: frame.r8,
+                r10: frame.r10,
+                rdx: frame.rdx,
+                rsi: frame.rsi,
+                rdi: frame.rdi,
+                rax: frame.rax,
+                rsp: SYSCALL_USER_RSP,
+                fs_base: rdmsr(IA32_FS_BASE),
+            };
+        }
         let args = SyscallArgs {
             nr: frame.rax,
             a1: frame.rdi,
@@ -177,6 +261,28 @@ mod x86_64 {
         };
         match handler(args) {
             SyscallAction::Return(ret) => ret,
+            SyscallAction::SwitchThread(next) => {
+                frame.r15 = next.r15;
+                frame.r14 = next.r14;
+                frame.r13 = next.r13;
+                frame.r12 = next.r12;
+                frame.rbp = next.rbp;
+                frame.rbx = next.rbx;
+                frame.r11 = next.r11;
+                frame.rcx = next.rcx;
+                frame.r9 = next.r9;
+                frame.r8 = next.r8;
+                frame.r10 = next.r10;
+                frame.rdx = next.rdx;
+                frame.rsi = next.rsi;
+                frame.rdi = next.rdi;
+                // SAFETY: Switch Ring 3 user RSP and FS.base to the next runnable thread.
+                unsafe {
+                    SYSCALL_USER_RSP = next.rsp;
+                    wrmsr(IA32_FS_BASE, next.fs_base);
+                }
+                next.rax as i64
+            }
             SyscallAction::Exit(code) => {
                 // SAFETY: Unwind directly back to `enter_user_mode` via saved kernel RSP.
                 unsafe {
@@ -277,6 +383,23 @@ mod x86_64 {
 
     pub fn current_user_rip() -> u64 {
         LAST_USER_RIP.load(Ordering::Acquire)
+    }
+
+    pub fn current_user_regs() -> UserRegs {
+        // SAFETY: Read-only copy of the current syscall's saved Ring 3 register snapshot.
+        unsafe { LAST_USER_REGS }
+    }
+}
+
+/// Return the full Ring 3 register snapshot saved on the most recent `syscall` entry.
+pub fn current_user_regs() -> UserRegs {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::current_user_regs()
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        UserRegs::default()
     }
 }
 
