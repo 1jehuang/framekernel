@@ -6,6 +6,7 @@ extern crate alloc;
 pub mod bench;
 pub mod cas;
 mod elf;
+pub mod futex;
 mod linux_abi;
 pub mod net;
 pub mod proc;

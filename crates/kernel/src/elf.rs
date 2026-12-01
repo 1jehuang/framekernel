@@ -173,7 +173,7 @@ pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, &'static str> {
         .map_err(|_| "failed to write argv[0]")?;
 
     let phdr_vaddr = 0x0000_0080_0000_0000u64 + phoff as u64;
-    let init_stack: [u64; 16] = [
+    let init_stack: [u64; 20] = [
         1,          // argc
         argv0_addr, // argv[0]
         0,          // argv[1] = NULL
@@ -186,13 +186,17 @@ pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, &'static str> {
         phnum as u64,
         6, // AT_PAGESZ
         PAGE_SIZE,
+        7, // AT_BASE (0 for static ET_EXEC; load_bias for ET_DYN/PT_INTERP)
+        load_bias,
+        9, // AT_ENTRY
+        entry_rip,
         25, // AT_RANDOM
         rand_addr,
         0, // AT_NULL
         0,
     ];
     let user_rsp = USER_STACK_TOP - 48 - (init_stack.len() as u64 * 8);
-    let mut stack_bytes = [0u8; 16 * 8];
+    let mut stack_bytes = [0u8; 20 * 8];
     for (i, word) in init_stack.iter().enumerate() {
         stack_bytes[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
     }
