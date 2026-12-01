@@ -17,6 +17,7 @@ pub mod smol_net;
 pub mod snapshot;
 pub mod syscall_policy;
 pub mod tarfs;
+pub mod thread;
 pub mod vfs;
 
 #[cfg(test)]

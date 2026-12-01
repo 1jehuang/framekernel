@@ -10,6 +10,7 @@ use hal::syscall::{self, SyscallAction, SyscallArgs};
 use hal::{PAGE_SIZE, uaccess};
 
 use crate::rng::SandboxRng;
+use crate::thread::ThreadTable;
 use crate::vfs::CowVfs;
 
 // Linux x86_64 syscall numbers
@@ -185,6 +186,7 @@ pub struct ProcessContext {
     brk_cur: u64,
     mmap_next: u64,
     last_child_status: Option<(i64, i32)>,
+    pub threads: ThreadTable,
     fds: Vec<Option<FdEntry>>,
 }
 
@@ -201,6 +203,7 @@ impl ProcessContext {
             brk_cur: USER_BRK_BASE,
             mmap_next: USER_MMAP_BASE,
             last_child_status: None,
+            threads: ThreadTable::new(pid as u64),
             fds,
         }
     }
@@ -412,7 +415,8 @@ impl ProcessContext {
             SYS_RECVFROM => self.sys_recvfrom(args.a1 as usize, args.a2, args.a3),
             SYS_BIND | SYS_LISTEN | SYS_SHUTDOWN | SYS_SETSOCKOPT | SYS_GETSOCKOPT
             | SYS_GETSOCKNAME | SYS_GETPEERNAME => 0,
-            SYS_CLONE | SYS_FORK | SYS_VFORK | SYS_CLONE3 => -ENOSYS,
+            SYS_CLONE => self.sys_clone(args.a1, args.a2, args.a5),
+            SYS_FORK | SYS_VFORK | SYS_CLONE3 => -ENOSYS,
             SYS_SET_ROBUST_LIST | SYS_RSEQ => 0,
             SYS_EXECVE => self.sys_execve(args.a1),
             SYS_WAIT4 => self.sys_wait4(args.a2),
@@ -867,7 +871,15 @@ impl ProcessContext {
             .unwrap_or_else(|e| e)
     }
 
-    fn sys_futex(&self, uaddr: u64, op: u64, val: u64) -> i64 {
+    fn sys_clone(&mut self, flags: u64, child_stack: u64, tls: u64) -> i64 {
+        const CLONE_THREAD: u64 = 0x0001_0000;
+        if (flags & CLONE_THREAD) != 0 {
+            return self.threads.spawn_thread(child_stack, tls) as i64;
+        }
+        -ENOSYS
+    }
+
+    fn sys_futex(&mut self, uaddr: u64, op: u64, val: u64) -> i64 {
         const FUTEX_WAIT: u64 = 0;
         const FUTEX_WAKE: u64 = 1;
         match op & 0x7f {
@@ -876,12 +888,16 @@ impl ProcessContext {
                 if let Err(e) = uaccess::copy_from_user(uaddr, &mut cur) {
                     return e;
                 }
-                if u32::from_le_bytes(cur) != val as u32 {
-                    return -EAGAIN;
+                let observed = u32::from_le_bytes(cur);
+                match self
+                    .threads
+                    .futex_wait(self.pid as u64, uaddr, observed, val as u32)
+                {
+                    Ok(()) => 0,
+                    Err(e) => e,
                 }
-                0
             }
-            FUTEX_WAKE => 0,
+            FUTEX_WAKE => self.threads.futex_wake(uaddr, val as usize) as i64,
             _ => -ENOSYS,
         }
     }
