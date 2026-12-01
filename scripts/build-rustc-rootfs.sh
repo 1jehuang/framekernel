@@ -4,7 +4,15 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-STAGE="$ROOT/target/rustc-rootfs"
+# Override only for isolated fixture runs, never share a QEMU build directory.
+STAGE="${RUSTC_ROOTFS_STAGE:-$ROOT/target/rustc-rootfs}"
+ARCHIVE="${RUSTC_ROOTFS_ARCHIVE:-$ROOT/target/rustc-rootfs.tar}"
+VALIDATE_HOST=false
+case "${1:-}" in
+  --validate-host) VALIDATE_HOST=true ;;
+  "") ;;
+  *) echo "usage: $0 [--validate-host]" >&2; exit 2 ;;
+esac
 rm -rf "$STAGE"
 mkdir -p "$STAGE/bin" "$STAGE/lib64" "$STAGE/usr/lib" "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib" "$STAGE/workspace"
 
@@ -23,6 +31,74 @@ for crate in core compiler_builtins alloc std panic_unwind panic_abort unwind li
     [[ -n "$f" ]] && cp -L "$f" "$DSTLIB/lib${crate}.${ext}"
   done
 done
+
+# Prefer the distro ELF linker over Swift's large multi-call binary.
+LINKER="${RUSTC_ROOTFS_LINKER:-/usr/bin/ld.lld}"
+[[ -x "$LINKER" ]] || LINKER="$(command -v ld.lld)"
+cp -L "$LINKER" "$STAGE/bin/ld.lld"
+
+# ldd lists the transitive dynamic closure. Fail on unresolved dependencies.
+copy_shared_deps() {
+  local binary="$1" deps lib
+  deps="$(ldd "$binary")"
+  if [[ "$deps" == *"not found"* ]]; then
+    printf '%s\n' "$deps" >&2
+    return 1
+  fi
+  while IFS= read -r lib; do
+    [[ -n "$lib" ]] || continue
+    cp -L "$lib" "$STAGE/usr/lib/$(basename "$lib")"
+  done < <(printf '%s\n' "$deps" | awk '/=> \// {print $3}')
+}
+copy_shared_deps "$LINKER"
+copy_shared_deps "$RUSTC_BIN"
+copy_shared_deps "$CARGO_BIN"
+cp -L /lib64/ld-linux-x86-64.so.2 "$STAGE/usr/lib/ld-linux-x86-64.so.2"
+
+# Flatten GCC's native search directories into one explicit -Lnative directory.
+# Keep GNU libc/libm linker scripts: --sysroot makes their absolute paths local
+# to the image when performing the controlled host compatibility fixture.
+for name in crt1.o Scrt1.o crti.o crtn.o crtbegin.o crtend.o crtbeginS.o crtendS.o \
+  libc.so libc.so.6 libc.a libc_nonshared.a libm.so libm.so.6 libm.a \
+  libmvec.so libmvec.so.1 libmvec.a libpthread.so.0 libpthread.a \
+  libdl.so.2 libdl.a librt.so.1 librt.a libutil.so.1 libutil.a libgcc.a libgcc_eh.a libgcc_s.so libgcc_s.so.1; do
+  native="$(gcc -print-file-name="$name")"
+  if [[ ! -f "$native" ]]; then
+    echo "missing native linker input: $name ($native)" >&2
+    exit 1
+  fi
+  cp -L "$native" "$STAGE/usr/lib/$name"
+done
+
+cat <<'EOF' > "$STAGE/workspace/std_app.rs"
+use std::collections::HashMap;
+
+fn main() {
+    let mut map: HashMap<String, Vec<u64>> = HashMap::new();
+    for i in 0..64u64 {
+        map.entry(format!("tenant-{}", i % 8)).or_default().push(i * i);
+    }
+    let total: u64 = map.values().flat_map(|v| v.iter()).sum();
+    assert_eq!(total, 85344);
+    let result = format!("std_app total={total} buckets={}\n", map.len());
+    std::fs::write("/workspace/std-result.txt", &result).expect("write result");
+    print!("{result}");
+}
+EOF
+
+# One token per line, directly reusable by a kernel exec argv builder. No cc,
+# shell, GCC driver, host native search path, or Cargo acceptance is implied.
+STD_ARGV=(/bin/rustc /workspace/std_app.rs --edition=2021 --sysroot=/usr
+  --crate-name std_app --crate-type bin -o /workspace/std_app
+  -C linker=/bin/ld.lld -C linker-flavor=ld.lld
+  -C relocation-model=static -C panic=abort -L native=/usr/lib
+  -C link-arg=--sysroot=/ -C link-arg=--dynamic-linker=/lib64/ld-linux-x86-64.so.2
+  -C link-arg=/usr/lib/crt1.o -C link-arg=/usr/lib/crti.o
+  -C link-arg=/usr/lib/crtbegin.o -C link-arg=/usr/lib/crtend.o
+  -C link-arg=/usr/lib/crtn.o)
+printf '%s\n' "${STD_ARGV[@]}" > "$STAGE/workspace/std-rustc.argv"
+printf 'std_app total=85344 buckets=8\n' > "$STAGE/workspace/std-result.expected"
+printf 'rustc=%s\nlinker=%s\n' "$RUSTC_BIN" "$LINKER" > "$STAGE/workspace/toolchain.txt"
 
 cat <<'EOF' > "$STAGE/workspace/std_bench.rs"
 use std::collections::HashMap;
@@ -100,11 +176,20 @@ pub extern "C" fn bench_kernel_workload(seed: u64) -> u64 {
 }
 EOF
 
-# Copy every shared library required by rustc into /usr/lib.
-for lib in $(ldd "$RUSTC_BIN" | awk '/=>/ {print $3}'); do
-  base="$(basename "$lib")"
-  cp -L "$lib" "$STAGE/usr/lib/$base"
-done
+# Direct rustc is intentionally used here, not a project build: this tests the
+# exact staged toolchain/linker ABI in an isolated root with no host libraries.
+if "$VALIDATE_HOST"; then
+  command -v bwrap >/dev/null
+  BWRAP=(bwrap --unshare-all --die-with-parent --bind "$STAGE" / --dev /dev
+    --proc /proc --clearenv --setenv LD_LIBRARY_PATH /usr/lib
+    --setenv PATH /bin --setenv HOME /workspace --chdir /workspace)
+  "${BWRAP[@]}" "${STD_ARGV[@]}"
+  "${BWRAP[@]}" /workspace/std_app
+  cmp "$STAGE/workspace/std-result.expected" "$STAGE/workspace/std-result.txt"
+  # Compile again inside the kernel instead of accidentally accepting host output.
+  rm "$STAGE/workspace/std_app" "$STAGE/workspace/std-result.txt"
+  echo "isolated direct-linker std fixture: PASS"
+fi
 
-tar --format=ustar -C "$STAGE" -cf "$ROOT/target/rustc-rootfs.tar" bin lib64 usr workspace
-ls -lh "$ROOT/target/rustc-rootfs.tar"
+tar --format=ustar -C "$STAGE" -cf "$ARCHIVE" bin lib64 usr workspace
+ls -lh "$ARCHIVE"
