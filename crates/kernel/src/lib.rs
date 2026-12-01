@@ -64,7 +64,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     // Initialize physical frame allocator and adaptive kernel heap:
     // 32 MiB on 256 MiB QEMU, 512 MiB on >=1 GiB QEMU/AWS hosts (for rustc/libLLVM rootfs).
     let usable_bytes: u64 = boot_info.usable_regions().iter().map(|r| r.len).sum();
-    let heap_pages = if usable_bytes >= 1536 * 1024 * 1024 {
+    let heap_pages = if usable_bytes >= 2304 * 1024 * 1024 {
+        393_216 // 1536 MiB (1.5 GiB)
+    } else if usable_bytes >= 1536 * 1024 * 1024 {
         262_144 // 1024 MiB (1 GiB)
     } else if usable_bytes >= 1024 * 1024 * 1024 {
         131_072 // 512 MiB
@@ -241,12 +243,12 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 if ctrl.read_sector(100, &mut probe_sec).is_ok() && &probe_sec[257..262] == b"ustar"
                 {
                     let max_tar_sectors = if heap_pages >= 131_072 {
-                        1_050_000
+                        1_300_000
                     } else {
                         6_000
                     };
                     let mut dvfs = vfs::CowVfs::new(if heap_pages >= 131_072 {
-                        600 * 1024 * 1024
+                        750 * 1024 * 1024
                     } else {
                         16 * 1024 * 1024
                     });
@@ -590,7 +592,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 );
                 let dt_comp = hal::rng::rdtsc().wrapping_sub(tc0);
                 elf::unload_elf(compile_loaded);
-                let cproc = linux_abi::take_current_process().unwrap();
+                let mut cproc = linux_abi::take_current_process().unwrap();
                 hal::paging::switch_pml4(kernel_pml4);
                 let obj_len = cproc
                     .vfs
@@ -604,6 +606,61 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     dt_comp
                 );
                 assert_eq!(cstatus, 0, "M47a: rustc compile exited non-zero");
+
+                // M52: Compile a FULL `std` Rust crate (HashMap + Vec + String + format! + println!)
+                // with unmodified `rustc 1.99.1 -O --emit=obj` inside Ring 3!
+                if cproc.vfs.read_file("/", "/workspace/std_bench.rs").is_ok() {
+                    let std_pml4 =
+                        hal::paging::create_user_pml4().expect("M52: create std compile PML4");
+                    hal::paging::switch_pml4(std_pml4);
+                    let std_loaded = elf::load_elf64_with_interp_args(
+                        &rustc_elf,
+                        &cproc.vfs,
+                        "/",
+                        &[
+                            "rustc",
+                            "--edition=2024",
+                            "--crate-type=lib",
+                            "--emit=obj",
+                            "-O",
+                            "-C",
+                            "codegen-units=1",
+                            "--sysroot",
+                            "/usr",
+                            "/workspace/std_bench.rs",
+                            "-o",
+                            "/workspace/std_bench.o",
+                        ],
+                        &["LD_LIBRARY_PATH=/usr/lib", "HOME=/workspace"],
+                    )
+                    .expect("M52: load rustc for std_bench");
+                    linux_abi::set_current_process(linux_abi::ProcessContext::new(
+                        105,
+                        cproc.vfs.fork(),
+                    ));
+                    let ts0 = hal::rng::rdtsc();
+                    let sstatus = hal::syscall::enter_user_mode(
+                        std_loaded.entry_rip,
+                        std_loaded.user_rsp,
+                        linux_abi::handle_syscall,
+                    );
+                    let dt_std = hal::rng::rdtsc().wrapping_sub(ts0);
+                    elf::unload_elf(std_loaded);
+                    let sproc = linux_abi::take_current_process().unwrap();
+                    hal::paging::switch_pml4(kernel_pml4);
+                    let sobj_len = sproc
+                        .vfs
+                        .read_file("/", "/workspace/std_bench.o")
+                        .map(|b| b.len())
+                        .unwrap_or(0);
+                    kprintln!(
+                        "[rust-kernel] M52: rustc compile FULL std crate std_bench.rs -> std_bench.o ({} B) status={} ({} cyc)",
+                        sobj_len,
+                        sstatus,
+                        dt_std
+                    );
+                    assert_eq!(sstatus, 0, "M52: full std Rust compile exited non-zero");
+                }
 
                 // M48b: Run unmodified upstream `cargo --version` in Ring 3!
                 if let Ok(cargo_elf) = cproc.vfs.read_file("/", "/bin/cargo") {

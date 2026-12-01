@@ -16,13 +16,13 @@ OVMF="/usr/share/edk2/x64/OVMF_CODE.4m.fd"
 [[ -f "$OVMF" ]] || OVMF="/usr/share/ovmf/x64/OVMF_CODE.4m.fd"
 
 NVME_IMG="$ROOT/target/nvme-rustc.img"
-truncate -s 560M "$NVME_IMG"
+truncate -s 700M "$NVME_IMG"
 dd if="$ROOT/target/rustc-rootfs.tar" of="$NVME_IMG" bs=512 seek=100 conv=notrunc status=none
 
 set +e
 qemu-system-x86_64 \
   -machine q35 -enable-kvm -cpu host \
-  -smp 2 -m 2048M \
+  -smp 2 -m 2560M \
   -nographic -serial stdio -monitor none \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
   -drive format=raw,file=fat:rw:"$ESP" \

@@ -14,10 +14,31 @@ SYSROOT="$(rustc --print sysroot)"
 cp -L "$RUSTC_BIN" "$STAGE/bin/rustc"
 cp -L "$CARGO_BIN" "$STAGE/bin/cargo"
 cp -L /lib64/ld-linux-x86-64.so.2 "$STAGE/lib64/ld-linux-x86-64.so.2"
-cp -L "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"/libcore-*.rlib "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/libcore.rlib"
-cp -L "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"/libcore-*.rmeta "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/libcore.rmeta" 2>/dev/null || true
-cp -L "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"/libcompiler_builtins-*.rlib "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/libcompiler_builtins.rlib" 2>/dev/null || true
-cp -L "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"/libcompiler_builtins-*.rmeta "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/libcompiler_builtins.rmeta" 2>/dev/null || true
+# Copy core + std sysroot rlibs/rmetas with short names (<100B for USTAR).
+LIBDIR="$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"
+DSTLIB="$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib"
+for crate in core compiler_builtins alloc std panic_unwind panic_abort unwind libc hashbrown cfg_if rustc_demangle std_detect object memchr addr2line gimli adler2 miniz_oxide rustc_std_workspace_core rustc_std_workspace_alloc rustc_std_workspace_std; do
+  for ext in rlib rmeta; do
+    f=$(ls "$LIBDIR"/lib${crate}-*.${ext} 2>/dev/null | head -n1 || true)
+    [[ -n "$f" ]] && cp -L "$f" "$DSTLIB/lib${crate}.${ext}"
+  done
+done
+
+cat <<'EOF' > "$STAGE/workspace/std_bench.rs"
+use std::collections::HashMap;
+
+#[unsafe(no_mangle)]
+pub fn run_std_bench(n: usize) -> usize {
+    let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let key = format!("tenant-{}", i % 8);
+        map.entry(key).or_default().push(i * i);
+    }
+    let total: usize = map.values().map(|v| v.iter().sum::<usize>()).sum();
+    println!("std_bench total={}", total);
+    total
+}
+EOF
 
 cat <<'EOF' > "$STAGE/workspace/add.rs"
 #![no_std]
