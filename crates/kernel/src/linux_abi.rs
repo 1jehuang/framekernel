@@ -186,6 +186,18 @@ struct Vma {
     file_off: u64,
 }
 
+/// Deferred `CLONE_THREAD` worker spawned by glibc `pthread_create`, executed when
+/// the parent enters `futex(FUTEX_WAIT)` / `sched_yield` (e.g. `pthread_join`).
+#[derive(Clone, Copy)]
+struct PendingThread {
+    tid: u64,
+    rip: u64,
+    rsp: u64,
+    tls: u64,
+    child_tidptr: u64,
+    flags: u64,
+}
+
 /// Per-process Linux ABI state (isolated CoW VFS, CSPRNG, brk/mmap, cwd, and FD table).
 pub struct ProcessContext {
     pub pid: i64,
@@ -198,6 +210,7 @@ pub struct ProcessContext {
     pub threads: ThreadTable,
     fds: Vec<Option<FdEntry>>,
     vmas: Vec<Vma>,
+    pending_thread: Option<PendingThread>,
 }
 
 impl ProcessContext {
@@ -216,6 +229,7 @@ impl ProcessContext {
             threads: ThreadTable::new(pid as u64),
             fds,
             vmas: Vec::new(),
+            pending_thread: None,
         }
     }
 
@@ -507,6 +521,7 @@ impl ProcessContext {
 
     fn sys_write(&mut self, fd: u64, buf_ptr: u64, count: u64) -> i64 {
         let len = (count as usize).min(4096);
+        self.fault_in_range(buf_ptr, len);
         let mut kbuf = alloc::vec![0u8; len];
         if let Err(e) = uaccess::copy_from_user(buf_ptr, &mut kbuf) {
             return e;
@@ -566,6 +581,44 @@ impl ProcessContext {
             .unwrap_or_else(|e| e)
     }
 
+    /// Fault in any demand-paged VMA pages covering `[addr, addr + len)` so Ring 0
+    /// `uaccess::copy_to_user` succeeds on freshly `mmap`'d stacks/buffers.
+    fn fault_in_range(&self, addr: u64, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let start = addr & !(PAGE_SIZE - 1);
+        let end = (addr
+            .saturating_add(len as u64)
+            .saturating_add(PAGE_SIZE - 1))
+            & !(PAGE_SIZE - 1);
+        let mut page = start;
+        while page < end {
+            if paging::translate(page).is_none() {
+                if let Some(vma) = self
+                    .vmas
+                    .iter()
+                    .rev()
+                    .find(|v| page >= v.start && page < v.end)
+                {
+                    if let Some(frame) = mm::alloc_frame() {
+                        mm::zero_frame(frame);
+                        if let Some(ref data) = vma.file_data {
+                            let file_pos = (vma.file_off + (page - vma.start)) as usize;
+                            if file_pos < data.len() {
+                                let copy_len = (data.len() - file_pos).min(PAGE_SIZE as usize);
+                                let _ =
+                                    mm::write_frame(frame, 0, &data[file_pos..file_pos + copy_len]);
+                            }
+                        }
+                        let _ = paging::map_4k(page, frame, vma.flags);
+                    }
+                }
+            }
+            page += PAGE_SIZE;
+        }
+    }
+
     fn sys_getcwd(&self, buf_ptr: u64, size: usize) -> i64 {
         let bytes = self.cwd.as_bytes();
         if size < bytes.len() + 1 {
@@ -574,6 +627,7 @@ impl ProcessContext {
         let mut out = Vec::with_capacity(bytes.len() + 1);
         out.extend_from_slice(bytes);
         out.push(0);
+        self.fault_in_range(buf_ptr, out.len());
         uaccess::copy_to_user(buf_ptr, &out)
             .map(|()| buf_ptr as i64)
             .unwrap_or_else(|e| e)
@@ -816,6 +870,7 @@ impl ProcessContext {
     }
 
     fn sys_getdents64(&mut self, fd: usize, dirp: u64, count: usize) -> i64 {
+        self.fault_in_range(dirp, count);
         let Some(Some(FdEntry::File {
             path,
             offset,
@@ -1397,6 +1452,20 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     if args.nr == SYS_EXECVE {
         return handle_reentrant_execve(args.a1, args.a2, args.a3);
     }
+    const CLONE_THREAD: u64 = 0x10000;
+    if args.nr == SYS_CLONE && (args.a1 & CLONE_THREAD) != 0 && args.a2 != 0 {
+        return queue_clone_thread(args.a1, args.a2, args.a3, args.a4, args.a5);
+    }
+    if args.nr == SYS_FUTEX && ((args.a2 & 0x7f) == 0 || (args.a2 & 0x7f) == 9) {
+        let pending = CURRENT_PROC
+            .lock()
+            .as_mut()
+            .and_then(|p| p.pending_thread.take());
+        if let Some(t) = pending {
+            run_pending_thread(t);
+            return SyscallAction::Return(0);
+        }
+    }
     let mut guard = CURRENT_PROC.lock();
     match guard.as_mut() {
         Some(proc) => proc.dispatch(args),
@@ -1404,52 +1473,56 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     }
 }
 
-/// Synchronously execute a `CLONE_THREAD` child in Ring 3 on its own user stack + TLS
-/// (`FS.base`), sharing the current address space and `ProcessContext`. When the child
-/// calls `SYS_EXIT`, clears `*child_tidptr = 0` (if `CLONE_CHILD_CLEARTID`), wakes any
-/// futex waiters, restores the parent's `FS.base`, and returns `child_tid` to the parent.
-#[allow(dead_code)]
-fn handle_reentrant_clone_thread(
+/// Queue a `CLONE_THREAD` worker so the parent finishes `pthread_create` setup first,
+/// then runs the worker when the parent enters `futex(FUTEX_WAIT)` (e.g. `pthread_join`).
+fn queue_clone_thread(
     flags: u64,
     child_stack: u64,
     parent_tidptr: u64,
     child_tidptr: u64,
     tls: u64,
 ) -> SyscallAction {
-    const CLONE_SETTLS: u64 = 0x0008_0000;
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
-    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
     const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
-
-    let child_rip = hal::syscall::current_user_rip();
-    let parent_fs = hal::syscall::get_fs_base();
-    let child_tid = {
+    let rip = hal::syscall::current_user_rip();
+    let tid = {
         let mut guard = CURRENT_PROC.lock();
         let Some(proc) = guard.as_mut() else {
             return SyscallAction::Return(-ENOSYS);
         };
-        proc.threads.spawn_thread(child_stack, tls)
+        let tid = proc.threads.spawn_thread(child_stack, tls);
+        proc.pending_thread = Some(PendingThread {
+            tid,
+            rip,
+            rsp: child_stack,
+            tls,
+            child_tidptr,
+            flags,
+        });
+        tid
     };
     if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
-        let _ = uaccess::copy_to_user(parent_tidptr, &(child_tid as i32).to_le_bytes());
+        let _ = uaccess::copy_to_user(parent_tidptr, &(tid as i32).to_le_bytes());
     }
     if (flags & CLONE_CHILD_SETTID) != 0 && child_tidptr != 0 {
-        let _ = uaccess::copy_to_user(child_tidptr, &(child_tid as i32).to_le_bytes());
+        let _ = uaccess::copy_to_user(child_tidptr, &(tid as i32).to_le_bytes());
     }
-    if (flags & CLONE_SETTLS) != 0 {
-        hal::syscall::write_fs_base(tls);
+    SyscallAction::Return(tid as i64)
+}
+
+fn run_pending_thread(t: PendingThread) {
+    const CLONE_SETTLS: u64 = 0x0008_0000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    let parent_fs = hal::syscall::get_fs_base();
+    if (t.flags & CLONE_SETTLS) != 0 {
+        hal::syscall::write_fs_base(t.tls);
     }
-    let _child_exit = hal::syscall::enter_user_mode(child_rip, child_stack, handle_syscall);
+    let _ = hal::syscall::enter_user_mode(t.rip, t.rsp, handle_syscall);
     hal::syscall::write_fs_base(parent_fs);
-    if (flags & CLONE_CHILD_CLEARTID) != 0 && child_tidptr != 0 {
-        let _ = uaccess::copy_to_user(child_tidptr, &0i32.to_le_bytes());
+    if (t.flags & CLONE_CHILD_CLEARTID) != 0 && t.child_tidptr != 0 {
+        let _ = uaccess::copy_to_user(t.child_tidptr, &0i32.to_le_bytes());
     }
-    if let Some(proc) = CURRENT_PROC.lock().as_mut() {
-        if child_tidptr != 0 {
-            let _ = proc.threads.futex.wake(child_tidptr, 1);
-        }
-    }
-    SyscallAction::Return(child_tid as i64)
+    let _ = t.tid;
 }
 
 /// Read a NULL-terminated array of user-space C strings (for `execve` `argv`/`envp`).

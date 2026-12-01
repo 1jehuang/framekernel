@@ -12,8 +12,10 @@ RUSTC_BIN="$(rustup which rustc)"
 SYSROOT="$(rustc --print sysroot)"
 cp -L "$RUSTC_BIN" "$STAGE/bin/rustc"
 cp -L /lib64/ld-linux-x86-64.so.2 "$STAGE/lib64/ld-linux-x86-64.so.2"
-cp -L "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"/libcore-*.rlib "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/"
-cp -L "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"/libcompiler_builtins-*.rlib "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/" 2>/dev/null || true
+cp -L "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"/libcore-*.rlib "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/libcore.rlib"
+cp -L "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"/libcore-*.rmeta "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/libcore.rmeta" 2>/dev/null || true
+cp -L "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"/libcompiler_builtins-*.rlib "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/libcompiler_builtins.rlib" 2>/dev/null || true
+cp -L "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"/libcompiler_builtins-*.rmeta "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/libcompiler_builtins.rmeta" 2>/dev/null || true
 
 cat <<'EOF' > "$STAGE/workspace/add.rs"
 #![no_std]
