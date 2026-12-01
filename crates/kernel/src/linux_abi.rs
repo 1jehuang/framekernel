@@ -1381,7 +1381,7 @@ fn handle_reentrant_execve(path_ptr: u64) -> SyscallAction {
         return SyscallAction::Return(-ENOMEM);
     };
     paging::switch_pml4(child_pml4);
-    let loaded = match crate::elf::load_elf64(&elf_bytes) {
+    let loaded = match crate::elf::load_elf64_with_interp(&elf_bytes, &parent.vfs, &parent.cwd) {
         Ok(l) => l,
         Err(_) => {
             paging::switch_pml4(parent_pml4);

@@ -202,6 +202,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     16 + sectors,
                     NVME_HELLO_ELF.len()
                 );
+                // M23b: Save NVMe-mounted /bin/hello bytes for Ring 3 execution after paging::init()
+                let nvme_elf_bytes = nvme_vfs.read_file("/", "/bin/hello").unwrap();
+                assert_eq!(&*nvme_elf_bytes, NVME_HELLO_ELF);
             }
             assert!(!serial_str.is_empty(), "expected non-empty NVMe serial");
         }
