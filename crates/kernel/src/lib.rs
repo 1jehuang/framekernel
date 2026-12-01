@@ -219,6 +219,23 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 let nvme_elf_bytes = nvme_vfs.read_file("/", "/bin/hello").unwrap();
                 assert_eq!(&*nvme_elf_bytes, NVME_HELLO_ELF);
 
+                // M51: Verify LazyTarIndex on-demand NVMe block reads (0 payload bytes loaded at scan time)
+                let lazy_idx = tarfs::LazyTarIndex::scan_nvme(
+                    |lba, sec| ctrl.read_sector(lba, sec),
+                    16,
+                    sectors as u64,
+                )
+                .expect("M51: LazyTarIndex::scan_nvme failed");
+                assert_eq!(lazy_idx.len(), 1);
+                let lazy_hello = lazy_idx
+                    .read_file(|lba, sec| ctrl.read_sector(lba, sec), "/bin/hello")
+                    .expect("M51: LazyTarIndex::read_file failed");
+                assert_eq!(&lazy_hello[..], NVME_HELLO_ELF);
+                kprintln!(
+                    "[rust-kernel] M51 ok: LazyTarIndex on-demand NVMe scan + read verified ({} B)",
+                    lazy_hello.len()
+                );
+
                 // M24b / M26a: If LBA 100 holds a dynamic glibc or rustc rootfs tar, mount it into CowVfs.
                 let mut probe_sec = [0u8; 512];
                 if ctrl.read_sector(100, &mut probe_sec).is_ok() && &probe_sec[257..262] == b"ustar"
