@@ -23,6 +23,60 @@ cat <<'EOF' > "$STAGE/workspace/add.rs"
 #![no_std]
 #[unsafe(no_mangle)]
 pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
+
+pub trait Hasher {
+    fn write_u64(&mut self, v: u64);
+    fn finish(&self) -> u64;
+}
+
+pub struct Fnv1a(u64);
+impl Fnv1a {
+    pub const fn new() -> Self { Self(0xcbf2_9ce4_8422_2325) }
+}
+impl Hasher for Fnv1a {
+    fn write_u64(&mut self, v: u64) {
+        let mut x = v;
+        let mut i = 0;
+        while i < 8 {
+            self.0 ^= x & 0xff;
+            self.0 = self.0.wrapping_mul(0x1000_0000_01b3);
+            x >>= 8;
+            i += 1;
+        }
+    }
+    fn finish(&self) -> u64 { self.0 }
+}
+
+pub fn sort_slice<T: Ord>(a: &mut [T]) {
+    let n = a.len();
+    let mut i = 1;
+    while i < n {
+        let mut j = i;
+        while j > 0 && a[j - 1] > a[j] {
+            a.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bench_kernel_workload(seed: u64) -> u64 {
+    let mut buf = [0u64; 32];
+    let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+    let mut i = 0;
+    while i < 32 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        buf[i] = s;
+        i += 1;
+    }
+    sort_slice(&mut buf);
+    let mut h = Fnv1a::new();
+    for &v in &buf {
+        h.write_u64(v);
+    }
+    h.finish()
+}
 EOF
 
 # Copy every shared library required by rustc into /usr/lib.
