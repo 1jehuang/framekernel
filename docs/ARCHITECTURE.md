@@ -4,12 +4,20 @@
 
 `rust-kernel` is a **bare-metal, multi-tenant, snapshot-native, Linux-ABI cloud OS** written in Rust using a **framekernel** architecture backed by **formal verification**.
 
-Instead of nesting microVMs (Firecracker / Cloud Hypervisor + `virtio-balloon` + `virtio-pmem`) on top of a host Linux kernel, a single `rust-kernel` instance runs directly on **AWS bare-metal x86_64 hosts** (Nitro `.metal` instances such as `c8a.metal-24xl` / `c8i.metal`) and hosts isolated untrusted tenants natively. Local iteration uses QEMU/OVMF, and hardware milestones are verified directly on disposable AWS `.metal` instances.
+Instead of nesting microVMs (Firecracker / Cloud Hypervisor + `virtio-balloon` + `virtio-pmem`) on top of a host Linux kernel, a single `rust-kernel` instance runs directly on **AWS bare-metal x86_64 hosts** (Nitro `.metal` instances such as `c8a.metal-24xl` / `c8i.metal`) and hosts isolated untrusted tenants natively. Local iteration uses QEMU/OVMF. Hardware milestone acceptance requires disposable AWS `.metal` verification and is not implied by existing virtualized Nitro tests.
 
 It is designed for general-purpose multi-tenant cloud sandboxing, starting with two concrete workloads:
 
 1. **Jcode Serverless Execution Environments**: Thousands of mostly-idle coding agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, shell hooks, stdio MCP servers). AI agents spend most of their lifetime blocked waiting on LLM streams, so `rust-kernel` provides **continuous active-CPU accounting**, near-zero idle RAM footprint via a unified physical allocator, O(1) Copy-on-Write workspace branching/rollback (Morph-style parallel agent trajectories), and millisecond freeze/thaw to object storage.
 2. **`justrust-cloud` Multi-Tenant Build Hosts**: Bursty, syscall- and I/O-heavy Rust compilations (`jr-rustc`, LLVM/Cranelift, `wild`/`mold`, `cargo test`) requiring instant microsecond bursting across all host cores and RAM (zero VM ballooning or vCPU hotplug), a single shared read-only CAS page cache for toolchains and prebuilt `rlib`s, `bwrap`-compatible mount/user namespaces, and `cgroup v2` (`cpu.stat`) telemetry.
+
+### Current Acceptance Boundary (2026-12-01)
+
+This document describes the target architecture, not a claim that all subsystems or production gates have passed. QEMU KVM has verified `rustc --emit=obj` for tiny `no_std` and `std`-using libraries and `cargo --version`. Linking and running the compiled output, `cargo build` / `cargo test`, offline Cargo build scripts, and Jcode builds/execution remain unverified in the guest. The serialized `vfork` subset currently being implemented is not a general process scheduler, and its pending acceptance gate is not passed.
+
+Existing AWS `c7i.large` and `c8a.24xlarge` observations are from virtualized Nitro instances, not `.metal`. ENA external packet transmission remains unverified. HTTP tests use in-memory `FrameNic`, not an externally connected NIC.
+
+Guest cycle counts divided by an assumed 4 GHz are not calibrated time. Host subprocess wall time measures different boundaries and cannot establish a speedup against guest counters. Historical microbenchmarks are narrow internal operations, not full production workloads. Linux, gVisor and Firecracker performance ratios remain unmeasured. See the README acceptance checklist and the pending gates below.
 
 ### Explicit Non-Goals
 
@@ -125,7 +133,8 @@ Dependency direction is strictly acyclic:
 - **Safe User Memory Access**:
   - `hal::uaccess::copy_from_user` / `copy_to_user` validate canonical user-half bounds (`addr < USER_MAX`) and register recovery entries in an exception table (`.ex_table`). A `#PF` on an unmapped user pointer jumps to the fixup label and returns `Err(EFAULT)` cleanly without panicking the kernel.
 - **Drivers (AWS Bare-Metal First)**:
-  - **Core Hardware (Tested in QEMU & AWS `.metal`)**: COM1 serial UART (`ttyS0` / EC2 serial console), ACPI/MADT/SMP bring-up, PCIe ECAM enumeration, **NVMe** block driver (used on both QEMU `-device nvme` and AWS Nitro EBS/instance-store NVMe), **AWS ENA** NIC driver, and **IOMMU** (Intel VT-d / AMD-Vi) DMA isolation.
+  - **Target Core Hardware (Acceptance Varies by Device)**: COM1 serial UART (`ttyS0` / EC2 serial console), ACPI/MADT/SMP bring-up, PCIe ECAM enumeration, **NVMe** block driver (used on both QEMU `-device nvme` and AWS Nitro EBS/instance-store NVMe), **AWS ENA** NIC driver, and **IOMMU** (Intel VT-d / AMD-Vi) DMA isolation.
+  - **Current network acceptance**: HTTP is tested only over in-memory `FrameNic`. ENA external packet transmission and external TCP/HTTP remain pending, as does full `.metal` hardware acceptance.
   - **QEMU Dev Harness Only**: Minimal `virtio-net`/`virtio-rng` fallback strictly where QEMU cannot emulate AWS ENA directly.
   - **TCP/IP Stack Decision (`smoltcp`)**: Use `smoltcp` (`no_std`, safe Rust) over `hal::ena` for RFC-compliant TCP/IP, ARP, DHCP, and DNS (1–5 Gbps, sufficient for Jcode Serverless and `justrust-cloud` builds). *Revisit later* if extreme multi-tenant workloads ever require saturating 10–100 Gbps ENA NICs with zero-copy multi-queue RSS/TSO/LRO.
 
@@ -197,7 +206,7 @@ Dependency direction is strictly acyclic:
 
 ## 6. Milestone Roadmap & Verification Gates
 
-Every milestone has a concrete, automated acceptance gate run via QEMU + host tests, and hardware milestones are additionally verified on **real disposable AWS bare-metal instances** (booted from a UEFI EBS/AMI image with EC2 serial console verification and strict auto-termination):
+The following are required acceptance gates, not a record that they have all passed. Hardware gates require **real disposable AWS bare-metal instances** (UEFI EBS/AMI boot, EC2 serial verification and strict auto-termination). Virtualized Nitro observations do not satisfy `.metal` gates:
 
 | Milestone | Scope | Acceptance Gate |
 | :--- | :--- | :--- |
@@ -208,3 +217,15 @@ Every milestone has a concrete, automated acceptance gate run via QEMU + host te
 | **M4: Real Linux Tooling & AWS ENA** | Dynamic ELF (`ld-musl`/`ld-linux`), `mmap` CoW, `futex`, `epoll`, mount/user namespaces (`bwrap`), `cgroup2` (`cpu.stat`), **AWS ENA NIC** + `smoltcp` (VirtIO-net in QEMU) | Unmodified `git`, `rg`, `python3`, `jcode server exec-worker`, and targeted LTP syscall suites pass; real TCP/HTTPS verified over AWS ENA on `.metal` |
 | **M5: Multi-Tenant, Verification & Freeze/Thaw** | Multi-tenant quotas, core scheduling (no cross-tenant SMT), KPTI + `IBPB`/`VERW`, IOMMU isolation, shared CAS page cache, freeze/thaw with RNG re-seed on fork, Kani/Verus proofs | Cross-tenant isolation & formal proof suite pass, 2+ tenants share read-only toolchain frames with zero duplication, freeze/thaw resumes live shell with unique RNG & clean clocks |
 | **M6: Production `justrust` & Jcode on AWS `.metal`** | Run `jr-rustc` + `jr-cargo` + `mold` and `jcode server exec-worker` multi-tenant workloads on AWS `c8a.metal-24xl` | Real Rust crate compiles and passes `cargo test` on AWS bare metal inside isolated tenant sandboxes with instant 96-core bursting and `cgroup2` telemetry |
+
+### Pending Production Acceptance Checklist
+
+- [x] QEMU KVM object generation for tiny `no_std` and `std` libraries via `rustc --emit=obj`.
+- [x] QEMU KVM `cargo --version`.
+- [ ] Guest compile-link-run with verified output and exit status.
+- [ ] Offline Cargo build and test with vendored dependencies, including compiling and executing a build script and consuming its generated output.
+- [ ] Guest Jcode build and execution, including required tools and subprocess workflows.
+- [ ] Serialized `vfork` subprocess/exec/wait acceptance, separately from general process scheduling and concurrency.
+- [ ] ENA external packet transmission and external HTTP/TCP, beyond in-memory `FrameNic` tests.
+- [ ] Disposable AWS `.metal` acceptance of these workloads with bounded-TTL cleanup.
+- [ ] Matched repeated benchmarks with identical inputs, toolchains, hardware, cache state and timing boundaries, calibrated elapsed clocks, sample counts and variability. No speedup claim until these gates pass. gVisor/Firecracker comparisons require their own matched measurements.

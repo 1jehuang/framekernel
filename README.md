@@ -23,77 +23,57 @@ Multi-tenant cloud compute (AI coding agents, serverless sandboxes, bursty CI/bu
 
 - **Raw Linux Containers (Docker / `bwrap`)** give native speed and ~0 MB idle overhead, but share a 30M+ line C kernel with frequent privilege-escalation CVEs and no native freeze/thaw (`overlayfs` + fragile `CRIU`).
 - **MicroVMs + Linux (Firecracker / Cloud Hypervisor)** give strong KVM hardware isolation and full Linux compatibility, but duplicate a guest kernel and page cache per tenant (~150-300 MB idle RAM/VM), pay ~100-200 ms cold starts, and struggle with elastic RAM/CPU sharing (`virtio-balloon` shrink-before-grow latency, OOM risk under spiky `rustc`/linker loads, vCPU hotplug delays, `virtio-pmem`/DAX plumbing).
-- **User-Space Kernels (gVisor)** solve elastic RAM oversubscription and isolate the host kernel, but impose a **2x-10x syscall and filesystem I/O tax** (punishing for `rustc`, `cargo`, linkers, `git`, and `rg`), plus Go GC pauses and Linux ABI edge cases.
+- **User-Space Kernels (gVisor)** isolate the host kernel, but syscall translation, filesystem paths, runtime pauses and Linux ABI coverage can affect workloads. This repository has not measured a matched gVisor comparison.
 - **MicroVM-Targeted Rust OSes (e.g., Asterinas)** bring Rust memory safety to the guest kernel, but still run inside nested VMs and pay the hypervisor, EPT, and per-VM memory-duplication tax.
 
-### How `rust-kernel` Breaks the Trilemma
+### Design Goals: Addressing the Trilemma
 
-`rust-kernel` eliminates the nested hypervisor layer and runs directly on **AWS bare-metal x86_64 servers** (`c8a.metal-24xl`, `c8i.metal`):
+`rust-kernel` targets eliminating the nested hypervisor layer by running directly on **AWS bare-metal x86_64 servers** (`c8a.metal-24xl`, `c8i.metal`):
+
+The following latency, memory and throughput goals are unmeasured at production workload scale. The implemented scheduler policy and process bookkeeping are not evidence of a working general-purpose concurrent process scheduler.
 
 1. **Zero-Cost Safety + Formal Verification**: `#![forbid(unsafe_code)]` across 95%+ of the OS (`crates/kernel`) eliminates memory-corruption CVEs at compile time, while **Kani/Verus formal proofs** verify the small `unsafe` HAL TCB (page tables, frame allocator, `uaccess`) and safe-Rust isolation invariants (VFS root containment, quotas, core scheduling, fork RNG re-seeding) with **zero runtime overhead**.
-2. **Hardware Side-Channel Mitigations (~0-1% Tax on Modern Silicon)**: Core scheduling (no cross-tenant SMT), `IBPB`/`VERW` barriers on cross-tenant switches, and IOMMU DMA isolation contain microarchitectural leaks without paying a nested-KVM tax (modern AMD `c8a.metal` / Intel `RDCL_NO` CPUs also need zero KPTI overhead).
+2. **Hardware Side-Channel Mitigations (Overhead Unmeasured)**: Core scheduling (no cross-tenant SMT), `IBPB`/`VERW` barriers on cross-tenant switches, and IOMMU DMA isolation contain microarchitectural leaks without paying a nested-KVM tax (modern AMD `c8a.metal` / Intel `RDCL_NO` CPUs also need zero KPTI overhead).
 3. **Unified Elastic Resource Sharing**: One physical frame allocator (~0-5 MB idle RAM/tenant), one shared read-only CAS page cache across all tenants, and a work-conserving scheduler that bursts an active build across all 96 cores in microseconds.
 4. **Snapshot-Native by Construction**: Immutable content-addressed VFS trees + CoW overlays + serializable sandbox state give O(1) (<1 ms) workspace branching, rollback, and freeze/thaw to S3/R2.
 
-### Comparison
+### Acceptance Status (2026-12-01)
 
-| Dimension | Linux Containers | gVisor | MicroVMs + Linux (Firecracker / CH) | `rust-kernel` |
-| :--- | :--- | :--- | :--- | :--- |
-| **Syscall & VFS Speed** | Native | Slow (2x-10x tax) | Fast (small KVM/EPT tax) | **Native (zero KVM/EPT tax)** |
-| **Idle RAM / Tenant** | ~0 MB | Low (~10-30 MB) | Heavy (~150-300 MB/VM) | **~0-5 MB + 1 shared CAS page cache** |
-| **Cold Start / Bursting** | Sub-ms / Instant | ~10-50 ms / Instant | ~100-200 ms / Slow (`virtio-balloon`) | **Sub-ms / Microsecond 96-core burst** |
-| **Snapshots & Forking** | Bolted-on (`CRIU` + `overlayfs`) | Bolted-on | VM snapshots (heavy RAM dump) | **Native O(1) (<1 ms) CAS/CoW + freeze/thaw** |
-| **Memory Safety & Proofs** | 30M+ lines of C | Go user-space Sentry | 30M+ lines of C guest + VMM | **`#![forbid(unsafe_code)]` + Kani/Verus proofs** |
-| **Multi-Tenant Isolation** | Weak (C kernel CVEs) | Strong | Strongest (KVM hardware boundary) | **Framekernel + Proofs + Core Sched / `IBPB` / IOMMU** |
+The architecture above is a design target, not a production-readiness or performance claim. Current acceptance is limited to the following:
 
-### Measured AWS Nitro Hardware Results (`c7i.large`)
+- **QEMU KVM**: dynamically linked Linux userspace, `rustc --version`, tiny `no_std` and `std`-using libraries compiled with `rustc --emit=obj`, and `cargo --version` have passed. Object generation does not verify linking or executing the resulting program.
+- **Not yet verified in the guest**: compile-link-run, `cargo build` / `cargo test`, offline Cargo dependencies and build scripts, Jcode builds or execution, and general multi-process scheduling. A serialized `vfork` subset is being implemented, not a general process scheduler, and its pending gate is not counted as passed.
+- **AWS**: reported `c7i.large` and `c8a.24xlarge` boot/NVMe results are on **virtualized Nitro instances, not `.metal`**. The script name `aws-metal-boot-test.sh` does not establish bare-metal acceptance. Disposable `.metal` acceptance remains pending.
+- **Networking**: HTTP tests use in-memory `FrameNic`. External packet transmission through ENA has not been verified, so these tests do not establish external HTTP/TCP connectivity.
 
-Verified live via `./scripts/aws-metal-boot-test.sh` (EBS Direct UEFI AMI on AWS EC2 Nitro `c7i.large`, Intel Sapphire Rapids ~3.2 GHz, real EBS NVMe DMA + x2APIC MADT + Ring 3 `std` Rust `musl`):
+### Recorded Microbenchmarks, Not Production Comparisons
 
-| Benchmark / Metric | Measured on AWS `c7i.large` | Approx. Wall Time (~3.2 GHz) |
-| :--- | :--- | :--- |
-| **CoW VFS `snapshot()`** | **70 cycles/op** | **~22 ns** |
-| **CoW VFS `fork()`** | **36 cycles/op** | **~11 ns** |
-| **Shared CAS 4 KiB hit** | **7,459 cycles/op** | **~2.3 µs** |
-| **Process fork (CoW VFS + CSPRNG re-seed + PID quota)** | **10,897 cycles/op** | **~3.4 µs** |
-| **UEFI GPT Disk Image** | **1.7 MB** (6 x 512 KiB EBS blocks) | ~18s EBS Direct upload |
-| **Formal Verification (`cargo kani`)** | **14/14 proofs verified** (`10/10` HAL, `4/4` kernel) | 0 failures |
+Historical release-mode observations from virtualized Nitro instances:
 
-*(Note: End-to-end `jr-rustc` / `jr-cargo` compile wall-time A/B benchmarks on bare-metal `.metal` hosts are the next milestone once dynamic `ld-musl` + live TCP/ENA networking land.)*
+| Operation | `c8a.24xlarge` (reported cycles/op) | `c7i.large` (reported cycles/op) |
+| :--- | ---: | ---: |
+| CoW VFS `snapshot()` | 49 | 70 |
+| CoW VFS `fork()` | 26 | 37 |
+| Shared CAS 4 KiB hit | 393 | 502 |
+| `ProcessTable::fork_process` | 6,947 | 10,835 |
 
-### Measured Microbenchmarks (AWS Nitro `c8a.24xlarge` 96-vCPU & `c7i.large`)
+`ProcessTable::fork_process` measures bookkeeping, CoW VFS state and RNG reseeding, not full address-space cloning, child execution or `fork` + `wait`. These are narrow internal operations, not end-to-end workspace or process lifecycle benchmarks.
 
-Verified live on disposable AWS Nitro instances (`./scripts/aws-metal-boot-test.sh`) with `RELEASE=1`:
-- **`c8a.24xlarge` (96-vCPU AMD EPYC Turin, 192 GiB RAM, 64 PCIe devices, AWS EBS NVMe)**: `vfs_snap=49 cyc/op` (~12 ns), `vfs_fork=26 cyc/op` (~6.5 ns), `cas_hit_4k=393 cyc/op` (~98 ns), `proc_fork=6,947 cyc/op` (~1.7 µs)
-- **`c7i.large` (Intel Sapphire Rapids, 4 GiB RAM, 39 PCIe devices, AWS EBS NVMe)**: `vfs_snap=70 cyc/op` (~22 ns), `vfs_fork=37 cyc/op` (~12 ns), `cas_hit_4k=502 cyc/op` (~157 ns), `proc_fork=10,835 cyc/op` (~3.4 µs)
+QEMU KVM observations also recorded `rustc --version` at 28.2M cycles (cold) and 27.3M cycles (warm), tiny optimized object generation at 88.0M cycles, and `cargo --version` at 7.3M cycles. **Dividing guest cycles by an assumed 4 GHz is not calibrated elapsed time.** Earlier AWS frequency-based nanosecond estimates likewise are not calibrated timings. Host subprocess wall time has different boundaries, including launcher costs in some runs, and cannot be used to calculate a speedup against these guest counters.
 
-| Operation | `rust-kernel` (`c8a.24xlarge`, measured) | vs. Linux (host, measured) | vs. gVisor (ref) | vs. Firecracker (ref) |
-| :--- | :--- | :--- | :--- | :--- |
-| **Workspace Snapshot** | **~12 ns** (`49 cyc/op`, O(1) CoW VFS) | **~9,750x faster** *(vs. 117 µs tmpfs copy)* | **~80,000x–800,000x faster** | **~400,000x–4M× faster** |
-| **Workspace Fork** | **~6.5 ns** (`26 cyc/op`, O(1) CoW VFS) | **~18,000x faster** *(vs. 117 µs tmpfs copy)* | **~150,000x–1.5M× faster** | **~750,000x–7.5M× faster** |
-| **Process Fork**\* | **~1.7 µs** (`6,947 cyc/op`, VFS fork + CSPRNG reseed) | **~208x faster** *(vs. 354 µs fork+wait)* | **~300x–880x faster** | **~73,000x faster** *(vs. 125 ms boot)* |
-| **4 KiB CAS Dedup Hit** | **~98 ns** (`393 cyc/op`, 4-lane vectorized `CasDigest`) | **~5x–20x faster** *(vs. 0.5–2 µs page cache)* | **~50x–200x faster** | **N/A** *(Firecracker duplicates RAM/VM)* |
-| **Boot Image Size** | **2.2 MiB** UEFI GPT image | **~23x–90x smaller** | **~14x smaller** | **~9x–23x smaller** |
+No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throughput ratio has been established. Comparisons are unmeasured targets until equivalent workloads and timing boundaries are repeated on matched hardware with documented cache state and uncertainty.
 
-*\*Note: `proc_fork` measures `ProcessTable::fork_process` (O(1) CoW VFS fork + mandatory CSPRNG re-seed, without full multi-page user address-space cloning).*
+### Production Acceptance Checklist (Pending Gates)
 
-### Live Ring 3 Dynamic `glibc` & Unmodified `rustc 1.99.1` Verification (QEMU KVM)
-
-Verified via `./scripts/run-qemu.sh` (real dynamically linked `glibc` + `/lib64/ld-linux-x86-64.so.2` + `/usr/lib/libc.so.6`) and `./scripts/run-qemu-rustc.sh` (unmodified upstream `rustc 1.99.1` + 151 MB `librustc_driver.so` + 199 MB `libLLVM.so.23.1` + `glibc` streamed off NVMe into `CowVfs`):
-
-| Workload | `rust-kernel` (Ring 3, isolated PML4) | Linux Host (same CPU) | Notes |
-| :--- | :--- | :--- | :--- |
-| **`/bin/dyn_hello` (`glibc` + `ld-linux-x86-64.so.2`)** | **Pass (`status=0`)** | Pass (`status=0`) | Full `PT_INTERP` + `openat`/`newfstatat`/`mmap` (`MAP_FIXED` + W^X) |
-| **`rustc --version` (cold, 355 MB `librustc_driver` + `libLLVM`)** | **~7.0 ms** (`28.2M cyc`, `status=0`) | **8.0 ms** (median, 7.7 ms min) | **1.14x faster than Linux** (21.5x speedup from demand-paged `#PF` `mmap` vs. 152 ms eager) |
-| **`rustc --version` (warm 2nd tenant, `SHARED_RO_PAGES` CAS)** | **~6.8 ms** (`27.3M cyc`, `status=0`) | **8.0 ms** (median) | **1.18x faster than Linux**, 0 frame duplication across isolated PML4s |
-| **`rustc --emit=obj -O add.rs -> add.o` (968 B ELF64)** | **~22.0 ms** (`88.0M cyc`, `status=0`) | **18.6 ms** (median, 17.2 ms min) | **1.18x of bare-metal Linux** (full multi-threaded `rustc` + MIR + LLVM `-O` codegen in Ring 3!) |
-| **`cargo 1.99.1 --version` (35 MB PIE + `glibc`)** | **~1.8 ms** (`7.3M cyc`, `status=0`) | **20.5 ms** *(via `rustup`)* | Unmodified upstream `cargo 1.99.1` running in isolated PML4 |
-
-### Estimated Efficiency Gains (Target)
-
-- **vs. MicroVMs + Linux (Firecracker / Cloud Hypervisor)**: **2x-4x higher tenant density / lower fleet cost** (~0-5 MB idle RAM vs. ~150-300 MB + 1 shared CAS page cache), **10x-100x faster start & burst latency** (sub-ms start and microsecond 96-core bursting vs. ~100-200 ms VM boot and `virtio-balloon` shrink-before-grow), **~2%-8% faster raw compile/I/O throughput** (no KVM/EPT or VirtIO tax), and **O(1) (<1 ms)** native CoW snapshots.
-- **vs. gVisor**: **2x-5x faster** on syscall- and filesystem-heavy workloads (`rustc`, `cargo`, linkers) with native Ring 0 syscalls, direct page cache, and no Go GC pauses.
-- **vs. Raw Linux Containers**: **Container-level (~1x) speed and density** (side-channel mitigations cost ~0-1% on modern AWS `c8a.metal` silicon), while eliminating C kernel-escape CVEs via `#![forbid(unsafe_code)]` + formal verification.
+- [x] QEMU KVM: tiny `no_std` and `std`-using libraries produce objects with `rustc --emit=obj`.
+- [x] QEMU KVM: `cargo --version` executes successfully.
+- [ ] Compile, link and run a guest executable, checking output and exit status.
+- [ ] Offline `cargo build` and `cargo test` with vendored dependencies, including a build script compiled and executed in the guest and its generated output consumed.
+- [ ] Build and execute Jcode and its required subprocess/tool workflows in the guest.
+- [ ] Verify the serialized `vfork` subset with end-to-end subprocess/exec/wait tests, then separately verify general scheduling and concurrency.
+- [ ] Verify ENA external packet transmission and a real external HTTP/TCP exchange.
+- [ ] Repeat workload acceptance on disposable AWS `.metal` with bounded-TTL termination.
+- [ ] Run matched repeated compile/link/run, Cargo and Jcode benchmarks with identical inputs, toolchains, cache states and timing boundaries, calibrated clocks, sample counts and variability. Measure gVisor/Firecracker separately before claiming ratios.
 
 ### Security Model: What Is Ruled Out (and What Remains)
 
@@ -101,7 +81,7 @@ Verified via `./scripts/run-qemu.sh` (real dynamically linked `glibc` + `/lib64/
 | :--- | :--- | :--- |
 | **1. Framekernel (`#![forbid(unsafe_code)]`)** | **Ruled out by construction** across 95%+ of the OS: buffer overflows, out-of-bounds reads/writes, use-after-free, double-free, dangling pointers, and data races (`Send`/`Sync`). | **Zero** (compile-time) |
 | **2. Formal Verification (Kani / Verus)** | **Ruled out by proof**: `crates/hal` MMU/paging/frame-allocator/`uaccess` soundness (no kernel frames writable in Ring 3, W^X, no cross-tenant frame aliasing, canonical bounds + `#PF` recovery) and safe-Rust isolation logic (VFS root containment, PID/FD/IPC isolation, quota enforcement, core scheduling, mandatory CSPRNG re-seeding on fork, panic-freedom on user input). | **Zero** (offline proofs) |
-| **3. Hardware Mitigations** | **Contained, not eliminated**: CPU microarchitectural side-channels (Spectre/SMT/MDS) and PCIe DMA attacks, mitigated via core scheduling (no cross-tenant SMT), `IBPB`/`VERW` on cross-tenant switches, and IOMMU isolation. | **~0-1%** on modern AWS `c8a.metal` |
+| **3. Hardware Mitigations** | **Contained, not eliminated**: CPU microarchitectural side-channels (Spectre/SMT/MDS) and PCIe DMA attacks, mitigated via core scheduling (no cross-tenant SMT), `IBPB`/`VERW` on cross-tenant switches, and IOMMU isolation. | Unmeasured on target AWS `.metal` hardware |
 | **4. Residual Risks (Out of Scope)** | **Not ruled out by any OS alone**: shared L3/memory-bus/I/O timing noise (covert channels), CPU silicon/microcode/firmware bugs, formal-spec model gaps (mitigated with fuzzing + LTP), and vulnerabilities inside a tenant's own userspace code. | N/A |
 
 `rust-kernel` is built for general-purpose multi-tenant cloud sandboxing, driven by two first-class workloads:
@@ -183,14 +163,14 @@ justrust test -p hal --lib
   - [x] Multi-tenant `ProcessTable` (`fork`/`wait4`, PID quotas, `cgroup v2` `cpu.stat` & `cgroup.procs`, `crates/kernel/src/proc.rs`)
   - [x] Host-wide shared read-only CAS page cache with zero-copy `Arc<[u8]>` deduplication (`crates/kernel/src/cas.rs`)
   - [x] `futex`, `epoll_create1`/`ctl`/`wait`, `newfstatat`, `getdents64`, and `bwrap`-compatible `unshare(CLONE_NEWNS|CLONE_NEWUSER)`
-  - [x] AWS ENA bare-metal PCIe NIC driver (`crates/hal/src/ena.rs`)
+  - [x] AWS ENA PCIe NIC driver implementation (`crates/hal/src/ena.rs`), external packet transmission unverified
 - [x] **M5: Multi-Tenant Security, Freeze/Thaw & Formal Verification (Core)**
   - [x] Hardware side-channel mitigations: `IBPB` (`IA32_PRED_CMD`), `VERW` MDS clear, `PCID` detection, and IOMMU `DMAR`/`IVRS` identification (`crates/hal/src/mitigation.rs`)
   - [x] O(1) Snapshot Freeze/Thaw & Fork engine with clock resync and mandatory fork CSPRNG re-seed (`crates/kernel/src/snapshot.rs`)
   - [x] Kani formal verification proof harnesses & property tests for `hal::uaccess` and W^X paging (`crates/hal/src/proofs.rs`)
-- [x] **M6: Production `justrust` & Jcode on AWS Nitro / `.metal`**
+- [ ] **M6: Production `justrust` & Jcode on AWS `.metal`**
   - [x] Disposable AWS Nitro UEFI AMI/EBS Direct boot harness with bounded-TTL auto-termination (`scripts/aws-metal-boot-test.sh`)
-  - [x] **Live AWS Nitro hardware boot verified (`c7i.large`)**: UEFI `ExitBootServices`, 3,963 MiB RAM, ACPI MADT x2APIC (2 CPUs), 39 PCIe devices, real AWS EBS NVMe v1.4.0 DMA R/W (`serial="vol000068116513bcf60"`), per-process isolated PML4 + `clone_user_pml4`, and full `std` Rust + `musl` libc in Ring 3
+  - [x] **Virtualized AWS Nitro boot verified (`c7i.large`, not `.metal`)**: UEFI `ExitBootServices`, 3,963 MiB RAM, ACPI MADT x2APIC (2 CPUs), 39 PCIe devices, real AWS EBS NVMe v1.4.0 DMA R/W (`serial="vol000068116513bcf60"`), per-process isolated PML4 + `clone_user_pml4`, and full `std` Rust + `musl` libc in Ring 3
   - [ ] Hybrid BIOS+UEFI boot stub for `legacy-bios` `.metal` (`c7i.metal-24xl` / `c7a.metal-48xl`) + `jr-rustc`/`jcode` A/B benchmarks
 
 ---
