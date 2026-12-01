@@ -1,5 +1,6 @@
 //! Linux x86_64 syscall dispatcher, per-process FD table, and pipes (100% safe Rust).
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -139,6 +140,7 @@ const SYS_FACCESSAT2: u64 = 439;
 
 // Linux errno values
 const EBADF: i64 = 9;
+const E2BIG: i64 = 7;
 const EAGAIN: i64 = 11;
 const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
@@ -157,6 +159,7 @@ const USER_MMAP_BASE: u64 = 0x0000_0080_1000_0000;
 // Linux open flags
 const O_CREAT: u64 = 0x40;
 const O_TRUNC: u64 = 0x200;
+const O_CLOEXEC: u64 = 0x80000;
 const AT_FDCWD: i64 = -100;
 
 const MAX_FDS: usize = 64;
@@ -181,6 +184,7 @@ enum FdEntry {
 }
 
 /// Virtual Memory Area for demand-paged `mmap` (O(1) map, 4 KiB lazy `#PF` fault-in).
+#[derive(Clone)]
 struct Vma {
     start: u64,
     end: u64,
@@ -198,6 +202,14 @@ struct SavedThread {
     flags: u64,
 }
 
+/// A vfork caller cannot use its shared user stack until the child execs/exits.
+/// Execution is currently serialized through child exit, not a general process
+/// scheduler. Keep the caller's entire ABI state and syscall return registers.
+struct VforkCaller {
+    process: Box<ProcessContext>,
+    regs: hal::syscall::UserRegs,
+}
+
 /// Per-process Linux ABI state (isolated CoW VFS, CSPRNG, brk/mmap, cwd, and FD table).
 pub struct ProcessContext {
     pub pid: i64,
@@ -209,13 +221,36 @@ pub struct ProcessContext {
     last_child_status: Option<(i64, i32)>,
     pub threads: ThreadTable,
     fds: Vec<Option<FdEntry>>,
+    fd_cloexec: [bool; MAX_FDS],
     vmas: Vec<Vma>,
     active_tid: u64,
     active_clear_tid: u64,
     runnable: VecDeque<SavedThread>,
+    vfork_caller: Option<VforkCaller>,
 }
 
 impl ProcessContext {
+    fn inherit_fds(&mut self, parent: &Self, exec: bool) {
+        self.fds = parent.fds.clone();
+        self.fd_cloexec = parent.fd_cloexec;
+        for fd in 0..self.fds.len() {
+            if exec && self.fd_cloexec[fd] {
+                self.fds[fd] = None;
+                self.fd_cloexec[fd] = false;
+            } else if let Some(FdEntry::PipeWrite(pipe)) = &self.fds[fd] {
+                pipe.lock().writers += 1;
+            }
+        }
+    }
+
+    fn close_all_fds(&mut self) {
+        for fd in 0..self.fds.len() {
+            if self.fds[fd].is_some() {
+                let _ = self.close_fd(fd);
+            }
+        }
+    }
+
     pub fn new(pid: i64, vfs: CowVfs) -> Self {
         let mut fds = alloc::vec![None; MAX_FDS];
         fds[1] = Some(FdEntry::ConsoleOut);
@@ -230,10 +265,12 @@ impl ProcessContext {
             last_child_status: None,
             threads: ThreadTable::new(pid as u64),
             fds,
+            fd_cloexec: [false; MAX_FDS],
             vmas: Vec::new(),
             active_tid: pid as u64,
             active_clear_tid: 0,
             runnable: VecDeque::new(),
+            vfork_caller: None,
         }
     }
 
@@ -241,6 +278,7 @@ impl ProcessContext {
         for (i, slot) in self.fds.iter_mut().enumerate().skip(3) {
             if slot.is_none() {
                 *slot = Some(entry);
+                self.fd_cloexec[i] = false;
                 return Ok(i);
             }
         }
@@ -281,11 +319,13 @@ impl ProcessContext {
             // Verify existence
             self.vfs.read_file("/", &norm).map_err(|e| e.to_errno())?;
         }
-        self.alloc_fd(FdEntry::File {
+        let fd = self.alloc_fd(FdEntry::File {
             path: norm,
             offset: 0,
             writable,
-        })
+        })?;
+        self.fd_cloexec[fd] = flags & O_CLOEXEC != 0;
+        Ok(fd)
     }
 
     /// Read from an open FD into `dst`.
@@ -391,6 +431,7 @@ impl ProcessContext {
     pub fn close_fd(&mut self, fd: usize) -> Result<(), i64> {
         let slot = self.fds.get_mut(fd).ok_or(-EBADF)?;
         let entry = slot.take().ok_or(-EBADF)?;
+        self.fd_cloexec[fd] = false;
         if let FdEntry::PipeWrite(pipe) = entry {
             let mut p = pipe.lock();
             p.writers = p.writers.saturating_sub(1);
@@ -430,13 +471,24 @@ impl ProcessContext {
             SYS_READV => self.sys_readv(args.a1, args.a2, args.a3),
             SYS_WRITEV => self.sys_writev(args.a1, args.a2, args.a3),
             SYS_ACCESS => self.sys_access(args.a1),
-            SYS_PIPE => self.sys_pipe2(args.a1),
+            SYS_PIPE => self.sys_pipe2(args.a1, 0),
             SYS_SELECT | SYS_PSELECT6 | SYS_PPOLL => 1,
             SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP | SYS_PRCTL | SYS_KILL
             | SYS_TGKILL | SYS_SETRLIMIT => 0,
             SYS_MREMAP => self.sys_mmap(0, args.a3, 3, MAP_ANONYMOUS, -1, 0),
             SYS_DUP => self.sys_dup(args.a1 as usize),
-            SYS_DUP2 | SYS_DUP3 => self.sys_dup2(args.a1 as usize, args.a2 as usize),
+            SYS_DUP2 => self.sys_dup2(args.a1 as usize, args.a2 as usize),
+            SYS_DUP3 => {
+                if args.a1 == args.a2 || args.a3 & !O_CLOEXEC != 0 {
+                    -EINVAL
+                } else {
+                    let result = self.sys_dup2(args.a1 as usize, args.a2 as usize);
+                    if result >= 0 {
+                        self.fd_cloexec[result as usize] = args.a3 & O_CLOEXEC != 0;
+                    }
+                    result
+                }
+            }
             SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => self.pid,
             SYS_SOCKET => self.sys_socket(),
             SYS_CONNECT => self.sys_connect(args.a1 as usize),
@@ -489,7 +541,7 @@ impl ProcessContext {
             SYS_FACCESSAT | SYS_FACCESSAT2 => self.sys_access(args.a2),
             SYS_CLOSE_RANGE => self.sys_close_range(args.a1 as usize, args.a2 as usize),
             SYS_UNSHARE => self.sys_unshare(args.a1),
-            SYS_PIPE2 => self.sys_pipe2(args.a1),
+            SYS_PIPE2 => self.sys_pipe2(args.a1, args.a2),
             SYS_RENAMEAT2 => self.sys_renameat2(args.a1 as i64, args.a2, args.a3 as i64, args.a4),
             SYS_GETRANDOM => self.sys_getrandom(args.a1, args.a2),
             _ => -ENOSYS,
@@ -500,8 +552,8 @@ impl ProcessContext {
     fn read_user_cstr(ptr: u64) -> Result<String, i64> {
         let mut out = Vec::new();
         let mut byte = [0u8; 1];
-        for i in 0..256u64 {
-            uaccess::copy_from_user(ptr + i, &mut byte)?;
+        for i in 0..4096u64 {
+            uaccess::copy_from_user(ptr.checked_add(i).ok_or(-EFAULT)?, &mut byte)?;
             if byte[0] == 0 {
                 return String::from_utf8(out).map_err(|_| -EINVAL);
             }
@@ -696,7 +748,10 @@ impl ProcessContext {
             .unwrap_or_else(|e| e.to_errno())
     }
 
-    fn sys_pipe2(&mut self, fds_ptr: u64) -> i64 {
+    fn sys_pipe2(&mut self, fds_ptr: u64, flags: u64) -> i64 {
+        if flags & !O_CLOEXEC != 0 {
+            return -EINVAL;
+        }
         if fds_ptr == 0 {
             return -EFAULT;
         }
@@ -704,6 +759,8 @@ impl ProcessContext {
             Ok(pair) => pair,
             Err(e) => return e,
         };
+        self.fd_cloexec[rfd] = flags & O_CLOEXEC != 0;
+        self.fd_cloexec[wfd] = flags & O_CLOEXEC != 0;
         let mut bytes = [0u8; 8];
         bytes[0..4].copy_from_slice(&(rfd as i32).to_le_bytes());
         bytes[4..8].copy_from_slice(&(wfd as i32).to_le_bytes());
@@ -1187,15 +1244,27 @@ impl ProcessContext {
         match cmd {
             F_DUPFD | F_DUPFD_CLOEXEC => {
                 let min_fd = arg as usize;
+                if min_fd >= self.fds.len() {
+                    return -EINVAL;
+                }
                 let entry = self.fds[fd].clone();
                 for i in min_fd..self.fds.len() {
                     if self.fds[i].is_none() {
+                        if let Some(FdEntry::PipeWrite(pipe)) = &entry {
+                            pipe.lock().writers += 1;
+                        }
                         self.fds[i] = entry;
+                        self.fd_cloexec[i] = cmd == F_DUPFD_CLOEXEC;
                         return i as i64;
                     }
                 }
                 -EMFILE
             }
+            1 => i64::from(self.fd_cloexec[fd]), // F_GETFD
+            2 => {
+                self.fd_cloexec[fd] = arg & 1 != 0;
+                0
+            } // F_SETFD
             _ => 0,
         }
     }
@@ -1454,7 +1523,12 @@ impl ProcessContext {
             return -EBADF;
         };
         match self.alloc_fd(entry) {
-            Ok(fd) => fd as i64,
+            Ok(fd) => {
+                if let Some(FdEntry::PipeWrite(pipe)) = &self.fds[fd] {
+                    pipe.lock().writers += 1;
+                }
+                fd as i64
+            }
             Err(e) => e,
         }
     }
@@ -1469,7 +1543,14 @@ impl ProcessContext {
         if oldfd == newfd {
             return newfd as i64;
         }
+        if self.fds[newfd].is_some() {
+            let _ = self.close_fd(newfd);
+        }
+        if let FdEntry::PipeWrite(pipe) = &entry {
+            pipe.lock().writers += 1;
+        }
         self.fds[newfd] = Some(entry);
+        self.fd_cloexec[newfd] = false;
         newfd as i64
     }
 
@@ -1615,6 +1696,21 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
 
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
+    const CLONE_VFORK_VM_SIGCHLD: u64 = 0x4000 | 0x100 | 17;
+    if args.nr == SYS_VFORK || (args.nr == SYS_CLONE && args.a1 == CLONE_VFORK_VM_SIGCHLD) {
+        return begin_vfork(if args.nr == SYS_CLONE { args.a2 } else { 0 });
+    }
+    if args.nr == SYS_EXIT || args.nr == SYS_EXIT_GROUP {
+        let mut guard = CURRENT_PROC.lock();
+        if guard
+            .as_ref()
+            .is_some_and(|proc| proc.vfork_caller.is_some())
+        {
+            let child = guard.take().expect("checked active vfork child");
+            drop(guard);
+            return finish_vfork(child, args.a1 as i32);
+        }
+    }
     if args.nr == SYS_EXECVE {
         return handle_reentrant_execve(args.a1, args.a2, args.a3);
     }
@@ -1674,6 +1770,65 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     }
 }
 
+fn begin_vfork(child_stack: u64) -> SyscallAction {
+    let Some(mut parent) = take_current_process() else {
+        return SyscallAction::Return(-ENOSYS);
+    };
+    // There is only one waitable child slot today. Never overwrite an unreaped
+    // child or collide with live thread IDs by fabricating another PID.
+    if parent.last_child_status.is_some() {
+        set_current_process(parent);
+        return SyscallAction::Return(-EAGAIN);
+    }
+    let highest_id = parent
+        .runnable
+        .iter()
+        .fold(parent.active_tid, |id, t| id.max(t.tid));
+    let Some(child_pid) = i64::try_from(highest_id)
+        .ok()
+        .and_then(|id| id.checked_add(1))
+    else {
+        set_current_process(parent);
+        return SyscallAction::Return(-EAGAIN);
+    };
+    let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
+    child.cwd = parent.cwd.clone();
+    child.inherit_fds(&parent, false);
+    child.brk_cur = parent.brk_cur;
+    child.mmap_next = parent.mmap_next;
+    child.vmas = parent.vmas.clone();
+    child.rng.reseed_on_fork();
+    let regs = hal::syscall::current_user_regs();
+    let mut child_regs = regs;
+    child_regs.rax = 0;
+    if child_stack != 0 {
+        child_regs.rsp = child_stack;
+    }
+    child.vfork_caller = Some(VforkCaller {
+        process: Box::new(parent),
+        regs,
+    });
+    set_current_process(child);
+    SyscallAction::SwitchThread(child_regs)
+}
+
+fn finish_vfork(mut child: ProcessContext, status: i32) -> SyscallAction {
+    let caller = child.vfork_caller.take().expect("vfork caller exists");
+    let mut parent = *caller.process;
+    child.close_all_fds();
+    // Both processes inhabit the same filesystem namespace. Serialized child
+    // writes must be visible to the parent, including linker output files.
+    parent.vfs = child.vfs;
+    parent.brk_cur = child.brk_cur;
+    parent.mmap_next = child.mmap_next;
+    parent.vmas = child.vmas;
+    parent.last_child_status = Some((child.pid, status));
+    let mut regs = caller.regs;
+    regs.rax = child.pid as u64;
+    set_current_process(parent);
+    SyscallAction::SwitchThread(regs)
+}
+
 /// Queue a `CLONE_THREAD` worker with a full 15-GPR `UserRegs` snapshot (`rax = 0`,
 /// `rsp = child_stack`, `fs_base = tls`) for true `SyscallAction::SwitchThread` switching.
 fn queue_clone_thread(
@@ -1716,27 +1871,28 @@ fn queue_clone_thread(
 }
 
 /// Read a NULL-terminated array of user-space C strings (for `execve` `argv`/`envp`).
-fn read_user_str_array(arr_ptr: u64, max: usize) -> Vec<String> {
+fn read_user_str_array(arr_ptr: u64, max: usize) -> Result<Vec<String>, i64> {
     let mut out = Vec::new();
     if arr_ptr == 0 {
-        return out;
+        return Ok(out);
     }
+    let mut bytes = 0usize;
     for i in 0..max {
         let mut ptr_buf = [0u8; 8];
-        if uaccess::copy_from_user(arr_ptr + (i as u64) * 8, &mut ptr_buf).is_err() {
-            break;
-        }
+        let addr = arr_ptr.checked_add((i as u64) * 8).ok_or(-EFAULT)?;
+        uaccess::copy_from_user(addr, &mut ptr_buf)?;
         let s_ptr = u64::from_le_bytes(ptr_buf);
         if s_ptr == 0 {
-            break;
+            return Ok(out);
         }
-        if let Ok(s) = ProcessContext::read_user_cstr(s_ptr) {
-            out.push(s);
-        } else {
-            break;
+        let s = ProcessContext::read_user_cstr(s_ptr)?;
+        bytes = bytes.checked_add(s.len() + 1).ok_or(-E2BIG)?;
+        if bytes > 32 * 1024 {
+            return Err(-E2BIG);
         }
+        out.push(s);
     }
-    out
+    Err(-E2BIG)
 }
 
 /// Synchronously execute a VFS-loaded ELF64 child in its own isolated per-process PML4,
@@ -1753,11 +1909,23 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
             return SyscallAction::Return(e);
         }
     };
-    let mut argv_owned = read_user_str_array(argv_ptr, 64);
+    let mut argv_owned = match read_user_str_array(argv_ptr, 1024) {
+        Ok(args) => args,
+        Err(e) => {
+            set_current_process(parent);
+            return SyscallAction::Return(e);
+        }
+    };
     if argv_owned.is_empty() {
         argv_owned.push(path.clone());
     }
-    let envp_owned = read_user_str_array(envp_ptr, 64);
+    let envp_owned = match read_user_str_array(envp_ptr, 1024) {
+        Ok(env) => env,
+        Err(e) => {
+            set_current_process(parent);
+            return SyscallAction::Return(e);
+        }
+    };
     let argv_refs: Vec<&str> = argv_owned.iter().map(|s| s.as_str()).collect();
     let envp_refs: Vec<&str> = envp_owned.iter().map(|s| s.as_str()).collect();
 
@@ -1788,16 +1956,26 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
             return SyscallAction::Return(-8); // -ENOEXEC
         }
     };
-    let child_pid = parent.pid + 1;
+    let child_pid = if parent.vfork_caller.is_some() {
+        parent.pid
+    } else {
+        parent.pid + 1
+    };
     let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
     child.cwd = parent.cwd.clone();
-    child.fds = parent.fds.clone();
+    child.inherit_fds(&parent, true);
     child.rng.reseed_on_fork();
     set_current_process(child);
     let status = hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, handle_syscall);
     crate::elf::unload_elf(loaded);
-    let _ = take_current_process();
+    let mut executed = take_current_process().expect("executed child context");
+    executed.close_all_fds();
     paging::switch_pml4(parent_pml4);
+    parent.vfs = executed.vfs;
+    if parent.vfork_caller.is_some() {
+        // A successful exec never returns to the old child's instruction stream.
+        return finish_vfork(parent, status);
+    }
     parent.last_child_status = Some((child_pid, status));
     set_current_process(parent);
     SyscallAction::Return(0)
@@ -1806,6 +1984,64 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_dup_and_exec_respect_cloexec_and_pipe_writers() {
+        let mut parent = ProcessContext::new(700, CowVfs::new(4096));
+        let (_, wfd) = parent.create_pipe().unwrap();
+        let cloexec = parent.sys_fcntl(wfd, 1030, 10) as usize;
+        assert_eq!(cloexec, 10);
+        assert_eq!(parent.sys_fcntl(cloexec, 1, 0), 1);
+        assert_eq!(parent.sys_dup2(cloexec, 1), 1);
+        assert_eq!(parent.sys_fcntl(1, 1, 0), 0);
+        let pipe = match parent.fds[wfd].as_ref().unwrap() {
+            FdEntry::PipeWrite(pipe) => Arc::clone(pipe),
+            _ => unreachable!(),
+        };
+        assert_eq!(pipe.lock().writers, 3);
+        let mut child = ProcessContext::new(701, parent.vfs.fork());
+        child.inherit_fds(&parent, true);
+        assert!(child.fds[cloexec].is_none());
+        assert!(child.fds[1].is_some());
+        assert_eq!(pipe.lock().writers, 5);
+        child.close_all_fds();
+        assert_eq!(pipe.lock().writers, 3);
+        parent.close_all_fds();
+        assert_eq!(pipe.lock().writers, 0);
+    }
+
+    #[test]
+    fn serialized_vfork_preserves_parent_and_publishes_child_writes() {
+        let mut parent = ProcessContext::new(500, CowVfs::new(64 * 1024));
+        let (rfd, wfd) = parent.create_pipe().unwrap();
+        parent.cwd = String::from("/workspace");
+        set_current_process(parent);
+        assert!(matches!(begin_vfork(0), SyscallAction::SwitchThread(regs) if regs.rax == 0));
+        let mut child = take_current_process().unwrap();
+        assert_eq!(child.pid, 501);
+        child.write_fd(wfd, b"captured child stdout").unwrap();
+        child
+            .vfs
+            .write_file("/workspace", "linked-output", b"ELF fixture")
+            .unwrap();
+        child.close_fd(wfd).unwrap();
+        assert!(
+            matches!(finish_vfork(child, 7), SyscallAction::SwitchThread(regs) if regs.rax == 501)
+        );
+        let mut parent = take_current_process().unwrap();
+        assert_eq!(parent.pid, 500);
+        assert_eq!(parent.last_child_status, Some((501, 7)));
+        assert_eq!(
+            &*parent.vfs.read_file("/workspace", "linked-output").unwrap(),
+            b"ELF fixture"
+        );
+        let mut output = [0; 32];
+        let n = parent.read_fd(rfd, &mut output).unwrap();
+        assert_eq!(&output[..n], b"captured child stdout");
+        parent.write_fd(wfd, b"still open").unwrap();
+        assert_eq!(parent.sys_wait4(0), 501);
+        assert_eq!(parent.sys_wait4(0), -10);
+    }
 
     #[test]
     fn process_fd_file_and_pipe_roundtrip() {
