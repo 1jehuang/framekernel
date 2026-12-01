@@ -186,14 +186,11 @@ struct Vma {
     file_off: u64,
 }
 
-/// Deferred `CLONE_THREAD` worker spawned by glibc `pthread_create`, executed when
-/// the parent enters `futex(FUTEX_WAIT)` / `sched_yield` (e.g. `pthread_join`).
+/// Full saved Ring 3 thread state for true multi-thread `SyscallAction::SwitchThread`.
 #[derive(Clone, Copy)]
-struct PendingThread {
+struct SavedThread {
     tid: u64,
-    rip: u64,
-    rsp: u64,
-    tls: u64,
+    regs: hal::syscall::UserRegs,
     child_tidptr: u64,
     flags: u64,
 }
@@ -210,7 +207,9 @@ pub struct ProcessContext {
     pub threads: ThreadTable,
     fds: Vec<Option<FdEntry>>,
     vmas: Vec<Vma>,
-    pending_threads: VecDeque<PendingThread>,
+    active_tid: u64,
+    active_clear_tid: u64,
+    runnable: VecDeque<SavedThread>,
 }
 
 impl ProcessContext {
@@ -229,7 +228,9 @@ impl ProcessContext {
             threads: ThreadTable::new(pid as u64),
             fds,
             vmas: Vec::new(),
-            pending_threads: VecDeque::new(),
+            active_tid: pid as u64,
+            active_clear_tid: 0,
+            runnable: VecDeque::new(),
         }
     }
 
@@ -1528,13 +1529,46 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     if (args.nr == SYS_FUTEX && ((args.a2 & 0x7f) == 0 || (args.a2 & 0x7f) == 9))
         || args.nr == SYS_SCHED_YIELD
     {
-        let pending = CURRENT_PROC
-            .lock()
-            .as_mut()
-            .and_then(|p| p.pending_threads.pop_front());
-        if let Some(t) = pending {
-            run_pending_thread(t);
-            return SyscallAction::Return(0);
+        let mut guard = CURRENT_PROC.lock();
+        if let Some(proc) = guard.as_mut() {
+            if let Some(next) = proc.runnable.pop_front() {
+                let mut cur_regs = hal::syscall::current_user_regs();
+                cur_regs.rax = 0;
+                proc.runnable.push_back(SavedThread {
+                    tid: proc.active_tid,
+                    regs: cur_regs,
+                    child_tidptr: proc.active_clear_tid,
+                    flags: if proc.active_clear_tid != 0 {
+                        0x0020_0000
+                    } else {
+                        0
+                    },
+                });
+                proc.active_tid = next.tid;
+                proc.active_clear_tid = if (next.flags & 0x0020_0000) != 0 {
+                    next.child_tidptr
+                } else {
+                    0
+                };
+                return SyscallAction::SwitchThread(next.regs);
+            }
+        }
+    }
+    if args.nr == SYS_EXIT {
+        let mut guard = CURRENT_PROC.lock();
+        if let Some(proc) = guard.as_mut() {
+            if proc.active_clear_tid != 0 {
+                let _ = uaccess::copy_to_user(proc.active_clear_tid, &0i32.to_le_bytes());
+            }
+            if let Some(next) = proc.runnable.pop_front() {
+                proc.active_tid = next.tid;
+                proc.active_clear_tid = if (next.flags & 0x0020_0000) != 0 {
+                    next.child_tidptr
+                } else {
+                    0
+                };
+                return SyscallAction::SwitchThread(next.regs);
+            }
         }
     }
     let mut guard = CURRENT_PROC.lock();
@@ -1544,8 +1578,8 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     }
 }
 
-/// Queue a `CLONE_THREAD` worker so the parent finishes `pthread_create` setup first,
-/// then runs the worker when the parent enters `futex(FUTEX_WAIT)` (e.g. `pthread_join`).
+/// Queue a `CLONE_THREAD` worker with a full 15-GPR `UserRegs` snapshot (`rax = 0`,
+/// `rsp = child_stack`, `fs_base = tls`) for true `SyscallAction::SwitchThread` switching.
 fn queue_clone_thread(
     flags: u64,
     child_stack: u64,
@@ -1553,20 +1587,24 @@ fn queue_clone_thread(
     child_tidptr: u64,
     tls: u64,
 ) -> SyscallAction {
+    const CLONE_SETTLS: u64 = 0x0008_0000;
     const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
     const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
-    let rip = hal::syscall::current_user_rip();
+    let mut child_regs = hal::syscall::current_user_regs();
+    child_regs.rax = 0;
+    child_regs.rsp = child_stack;
+    if (flags & CLONE_SETTLS) != 0 {
+        child_regs.fs_base = tls;
+    }
     let tid = {
         let mut guard = CURRENT_PROC.lock();
         let Some(proc) = guard.as_mut() else {
             return SyscallAction::Return(-ENOSYS);
         };
         let tid = proc.threads.spawn_thread(child_stack, tls);
-        proc.pending_threads.push_back(PendingThread {
+        proc.runnable.push_back(SavedThread {
             tid,
-            rip,
-            rsp: child_stack,
-            tls,
+            regs: child_regs,
             child_tidptr,
             flags,
         });
@@ -1579,21 +1617,6 @@ fn queue_clone_thread(
         let _ = uaccess::copy_to_user(child_tidptr, &(tid as i32).to_le_bytes());
     }
     SyscallAction::Return(tid as i64)
-}
-
-fn run_pending_thread(t: PendingThread) {
-    const CLONE_SETTLS: u64 = 0x0008_0000;
-    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
-    let parent_fs = hal::syscall::get_fs_base();
-    if (t.flags & CLONE_SETTLS) != 0 {
-        hal::syscall::write_fs_base(t.tls);
-    }
-    let _ = hal::syscall::enter_user_mode(t.rip, t.rsp, handle_syscall);
-    hal::syscall::write_fs_base(parent_fs);
-    if (t.flags & CLONE_CHILD_CLEARTID) != 0 && t.child_tidptr != 0 {
-        let _ = uaccess::copy_to_user(t.child_tidptr, &0i32.to_le_bytes());
-    }
-    let _ = t.tid;
 }
 
 /// Read a NULL-terminated array of user-space C strings (for `execve` `argv`/`envp`).
