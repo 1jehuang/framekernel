@@ -330,6 +330,27 @@ mod driver {
             }
             Ok(())
         }
+
+        /// Read 8 consecutive 512-byte sectors (4 KiB) in a single NVMe DMA command.
+        pub fn read_page(&mut self, lba: u64, out: &mut [u8; 4096]) -> Result<(), &'static str> {
+            let mut cmd = SqEntry::ZERO;
+            cmd.cdw0 = 0x02; // NVM Read
+            cmd.nsid = 1;
+            cmd.prp1 = self.dma_buf.addr;
+            cmd.cdw10 = lba as u32;
+            cmd.cdw11 = (lba >> 32) as u32;
+            cmd.cdw12 = 7; // 0-based: 8 logical blocks (4 KiB)
+            self.io.submit_and_wait(self.bar0, self.dstrd, cmd)?;
+            // SAFETY: `self.dma_buf` is a 4 KiB physical frame holding the 8 DMA'd sectors.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.dma_buf.addr as *const u8,
+                    out.as_mut_ptr(),
+                    4096,
+                );
+            }
+            Ok(())
+        }
     }
 }
 
