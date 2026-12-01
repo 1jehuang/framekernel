@@ -14,6 +14,8 @@ use crate::cas::CasDigest;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VfsError {
+    Busy,
+    NotEmpty,
     NotFound,
     AlreadyExists,
     IsDir,
@@ -26,6 +28,8 @@ impl VfsError {
     /// Convert to negative Linux x86_64 errno.
     pub const fn to_errno(self) -> i64 {
         match self {
+            Self::Busy => -16,          // -EBUSY
+            Self::NotEmpty => -39,      // -ENOTEMPTY
             Self::NotFound => -2,       // -ENOENT
             Self::AlreadyExists => -17, // -EEXIST
             Self::NotDir => -20,        // -ENOTDIR
@@ -78,6 +82,8 @@ pub struct VfsDiffEntry {
 pub struct CowVfs {
     base: Option<Arc<VfsLayer>>,
     overlay: BTreeMap<String, OverlayEntry>,
+    // Live payloads charged to this sandbox, including across snapshot boundaries.
+    charges: BTreeMap<String, usize>,
     delta_bytes: usize,
     max_delta_bytes: usize,
     diff_baseline: Option<VfsSnapshot>,
@@ -89,6 +95,7 @@ impl CowVfs {
         let mut vfs = Self {
             base: None,
             overlay: BTreeMap::new(),
+            charges: BTreeMap::new(),
             delta_bytes: 0,
             max_delta_bytes,
             diff_baseline: None,
@@ -187,6 +194,7 @@ impl CowVfs {
         Self {
             base: snap.layer.clone(),
             overlay: BTreeMap::new(),
+            charges: BTreeMap::new(),
             delta_bytes: 0,
             max_delta_bytes: self.max_delta_bytes,
             diff_baseline: Some(snap),
@@ -197,6 +205,7 @@ impl CowVfs {
     pub fn rollback(&mut self, snap: &VfsSnapshot) {
         self.base = snap.layer.clone();
         self.overlay.clear();
+        self.charges.clear();
         self.delta_bytes = 0;
         self.diff_baseline = Some(snap.clone());
     }
@@ -252,17 +261,14 @@ impl CowVfs {
         if matches!(self.lookup_entry(&path), Some(OverlayEntry::Dir)) {
             return Err(VfsError::IsDir);
         }
-        let old_overlay_len = match self.overlay.get(&path) {
-            Some(OverlayEntry::File(buf)) => buf.len(),
-            _ => 0,
-        };
-        let new_delta = self
-            .delta_bytes
-            .saturating_sub(old_overlay_len)
-            .saturating_add(data.len());
+        let old_charge = self.charges.get(&path).copied().unwrap_or(0);
+        let new_delta = (self.delta_bytes - old_charge)
+            .checked_add(data.len())
+            .ok_or(VfsError::QuotaExceeded)?;
         if new_delta > self.max_delta_bytes {
             return Err(VfsError::QuotaExceeded);
         }
+        self.charges.insert(path.clone(), data.len());
         self.delta_bytes = new_delta;
         self.overlay
             .insert(path, OverlayEntry::File(Arc::from(data)));
@@ -310,8 +316,8 @@ impl CowVfs {
         let path = Self::normalize_path(cwd, raw)?;
         match self.lookup_entry(&path) {
             Some(OverlayEntry::File(_)) => {
-                if let Some(OverlayEntry::File(old)) = self.overlay.remove(&path) {
-                    self.delta_bytes = self.delta_bytes.saturating_sub(old.len());
+                if let Some(charge) = self.charges.remove(&path) {
+                    self.delta_bytes -= charge;
                 }
                 self.overlay.insert(path, OverlayEntry::Whiteout);
                 Ok(())
@@ -319,6 +325,92 @@ impl CowVfs {
             Some(OverlayEntry::Dir) => Err(VfsError::IsDir),
             Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
         }
+    }
+
+    /// Collect subtree entries newest-first, retaining whiteouts until older layers are merged.
+    fn descendants(&self, path: &str) -> BTreeMap<String, OverlayEntry> {
+        let prefix = format!("{path}/");
+        let mut found = BTreeMap::new();
+        let layers = core::iter::successors(self.base.as_deref(), |layer| layer.parent.as_deref());
+        for map in core::iter::once(&self.overlay).chain(layers.map(|l| &l.entries)) {
+            for (key, entry) in map
+                .range(prefix.clone()..)
+                .take_while(|(key, _)| key.starts_with(&prefix))
+            {
+                found.entry(key.clone()).or_insert_with(|| entry.clone());
+            }
+        }
+        found.retain(|_, e| !matches!(e, OverlayEntry::Whiteout));
+        found
+    }
+
+    /// Move a name and its visible subtree. All rejection paths precede the commit.
+    pub fn rename(
+        &mut self,
+        cwd: &str,
+        old: &str,
+        new: &str,
+        noreplace: bool,
+    ) -> Result<(), VfsError> {
+        if old.is_empty() || new.is_empty() {
+            return Err(VfsError::NotFound);
+        }
+        let old = Self::normalize_path(cwd, old)?;
+        let new = Self::normalize_path(cwd, new)?;
+        if old == "/" || new == "/" {
+            return Err(VfsError::Busy);
+        }
+        for path in [&old, &new] {
+            for (slash, _) in path.match_indices('/').skip(1) {
+                match self.lookup_entry(&path[..slash]) {
+                    Some(OverlayEntry::Dir) => (),
+                    None => return Err(VfsError::NotFound),
+                    _ => return Err(VfsError::NotDir),
+                }
+            }
+        }
+        let src = self.lookup_entry(&old).ok_or(VfsError::NotFound)?.clone();
+        let dst = self.lookup_entry(&new);
+        if noreplace && dst.is_some() {
+            return Err(VfsError::AlreadyExists);
+        }
+        if old == new {
+            return Ok(());
+        }
+        let is_dir = matches!(src, OverlayEntry::Dir);
+        if is_dir
+            && new
+                .strip_prefix(&old)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Err(VfsError::InvalidPath);
+        }
+        match (is_dir, dst) {
+            (true, Some(OverlayEntry::File(_))) => return Err(VfsError::NotDir),
+            (false, Some(OverlayEntry::Dir)) => return Err(VfsError::IsDir),
+            (_, Some(OverlayEntry::Dir)) if !self.descendants(&new).is_empty() => {
+                return Err(VfsError::NotEmpty);
+            }
+            _ => (),
+        }
+        let mut moves = if is_dir {
+            self.descendants(&old)
+        } else {
+            BTreeMap::new()
+        };
+        moves.insert(old.clone(), src);
+        for (from, entry) in moves {
+            let to = format!("{new}{}", &from[old.len()..]);
+            if let Some(replaced) = self.charges.remove(&to) {
+                self.delta_bytes -= replaced;
+            }
+            if let Some(charge) = self.charges.remove(&from) {
+                self.charges.insert(to.clone(), charge);
+            }
+            self.overlay.insert(from, OverlayEntry::Whiteout);
+            self.overlay.insert(to, entry);
+        }
+        Ok(())
     }
 
     /// Check if `path` exists as a directory.
@@ -463,6 +555,64 @@ impl CowVfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_subtree_preserves_snapshot_payloads_and_charges() {
+        let mut parent = CowVfs::new(6);
+        parent.mkdir("/tmp", "tree").unwrap();
+        parent.mkdir("/tmp/tree", "sub").unwrap();
+        parent.write_file("/tmp/tree/sub", "a", b"abc").unwrap();
+        parent.write_file("/tmp/tree", "gone", b"old").unwrap();
+        let data = parent.read_file("/tmp/tree/sub", "a").unwrap();
+        let mut v = parent.fork();
+        v.unlink("/tmp/tree", "gone").unwrap();
+        v.write_file("/tmp/tree", "b", b"123456").unwrap();
+        v.mkdir("/tmp", "target").unwrap();
+        let snap = v.snapshot();
+        v.rename("/tmp", "tree", "target", false).unwrap();
+        assert!(Arc::ptr_eq(
+            &data,
+            &v.read_file("/tmp/target/sub", "a").unwrap()
+        ));
+        assert_eq!(v.read_file("/tmp/tree/sub", "a"), Err(VfsError::NotFound));
+        assert_eq!(v.read_file("/tmp/target", "gone"), Err(VfsError::NotFound));
+        assert_eq!(v.delta_bytes(), 6);
+        v.rename("/tmp/target", "sub/a", "b", false).unwrap();
+        assert_eq!(v.delta_bytes(), 0);
+        v.rollback(&snap);
+        assert_eq!(&*v.read_file("/tmp/tree", "b").unwrap(), b"123456");
+        assert_eq!(&*parent.read_file("/tmp/tree", "gone").unwrap(), b"old");
+    }
+
+    #[test]
+    fn rename_errors_do_not_touch_names_or_quota() {
+        let mut v = CowVfs::new(3);
+        v.mkdir("/tmp", "dir").unwrap();
+        v.write_file("/tmp/dir", "f", b"x").unwrap();
+        v.write_file("/tmp", "file", b"xy").unwrap();
+        v.mkdir("/tmp", "other").unwrap();
+        let snap = v.snapshot();
+        for (a, b, exclusive, err) in [
+            ("other", "dir", false, -39),
+            ("dir", "dir/new", false, -22),
+            ("file", "dir", false, -21),
+            ("dir", "file", false, -20),
+            ("file", "other", true, -17),
+            ("file", "file", true, -17),
+            ("file", "file/sub", false, -20),
+            ("file", "missing/sub", false, -2),
+            ("missing", "new", false, -2),
+            ("/", "new", false, -16),
+        ] {
+            assert_eq!(
+                v.rename("/tmp", a, b, exclusive).unwrap_err().to_errno(),
+                err
+            );
+        }
+        v.rename("/tmp", "file", "file", false).unwrap();
+        assert!(v.diff_since(&snap).is_empty());
+        assert_eq!(v.delta_bytes(), 3);
+    }
 
     #[test]
     fn path_normalization_never_escapes_root() {
