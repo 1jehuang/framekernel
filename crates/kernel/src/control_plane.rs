@@ -45,6 +45,41 @@ pub fn handle_http_request(
             .spawn_root(TenantId(1), vfs.fork(), SandboxRng::from_hardware())
             .unwrap_or(0);
         format!("{{\"ok\":true,\"op\":\"fork\",\"pid\":{}}}", child_pid)
+    } else if first_line.starts_with("POST /exec") {
+        // Execute `/bin/hello` from a forked CoW VFS inside a dedicated isolated PML4.
+        let child_vfs = vfs.fork();
+        let exit_status = if let Ok(elf_bytes) = child_vfs.read_file("/", "/bin/hello") {
+            let saved_pml4 = hal::paging::active_pml4();
+            if let Some(pml4) = hal::paging::create_user_pml4() {
+                hal::paging::switch_pml4(pml4);
+                let st = if let Ok(loaded) = crate::elf::load_elf64(&elf_bytes) {
+                    crate::linux_abi::set_current_process(crate::linux_abi::ProcessContext::new(
+                        200, child_vfs,
+                    ));
+                    let code = hal::syscall::enter_user_mode(
+                        loaded.entry_rip,
+                        loaded.user_rsp,
+                        crate::linux_abi::handle_syscall,
+                    );
+                    crate::elf::unload_elf(loaded);
+                    let _ = crate::linux_abi::take_current_process();
+                    code
+                } else {
+                    -8
+                };
+                hal::paging::switch_pml4(saved_pml4);
+                st
+            } else {
+                -12
+            }
+        } else {
+            -2
+        };
+        format!(
+            "{{\"ok\":{},\"op\":\"exec\",\"exit_status\":{}}}",
+            exit_status == 0,
+            exit_status
+        )
     } else {
         return String::from("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found");
     };

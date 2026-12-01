@@ -1318,6 +1318,7 @@ impl ProcessContext {
             return 0;
         }
         let n = (count as usize).min(data.len() - off);
+        self.fault_in_range(buf_ptr, n);
         uaccess::copy_to_user(buf_ptr, &data[off..off + n])
             .map(|()| n as i64)
             .unwrap_or_else(|e| e)
