@@ -133,6 +133,90 @@ pub fn build_ustar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
+/// On-demand NVMe block-indexed USTAR entry (0 bytes of file payload loaded at boot).
+#[derive(Clone, Debug)]
+pub struct LazyTarEntry {
+    pub data_lba: u64,
+    pub size: usize,
+}
+
+/// Lazy NVMe-backed USTAR index for multi-GiB rootfs / `crates.io` caches (`#![forbid(unsafe_code)]`).
+/// Scans only 512-byte USTAR headers at boot (skipping file payloads) and reads individual
+/// files from NVMe LBAs on demand.
+pub struct LazyTarIndex {
+    entries: alloc::collections::BTreeMap<alloc::string::String, LazyTarEntry>,
+}
+
+impl LazyTarIndex {
+    /// Scan USTAR headers starting at `start_lba` without reading file payloads into RAM.
+    pub fn scan_nvme<F>(
+        mut read_sector: F,
+        start_lba: u64,
+        max_sectors: u64,
+    ) -> Result<Self, &'static str>
+    where
+        F: FnMut(u64, &mut [u8; 512]) -> Result<(), &'static str>,
+    {
+        let mut entries = alloc::collections::BTreeMap::new();
+        let mut lba = start_lba;
+        let end_lba = start_lba.saturating_add(max_sectors);
+        let mut hdr = [0u8; 512];
+        while lba < end_lba {
+            read_sector(lba, &mut hdr)?;
+            if hdr.iter().all(|&b| b == 0) {
+                break;
+            }
+            if &hdr[257..262] != b"ustar" {
+                return Err("invalid USTAR header in LazyTarIndex");
+            }
+            let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
+            let name = core::str::from_utf8(&hdr[0..name_end])
+                .unwrap_or("")
+                .trim_start_matches("./")
+                .trim_start_matches('/');
+            let size = parse_octal(&hdr[124..136]);
+            let typeflag = hdr[156];
+            let data_lba = lba + 1;
+            let data_sectors = ((size as u64) + 511) / 512;
+            if (typeflag == b'0' || typeflag == 0) && !name.is_empty() {
+                let mut full = alloc::string::String::from("/");
+                full.push_str(name);
+                entries.insert(full, LazyTarEntry { data_lba, size });
+            }
+            lba = data_lba.saturating_add(data_sectors);
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Read a single file's bytes on demand from NVMe LBAs.
+    pub fn read_file<F>(&self, mut read_sector: F, path: &str) -> Result<Vec<u8>, &'static str>
+    where
+        F: FnMut(u64, &mut [u8; 512]) -> Result<(), &'static str>,
+    {
+        let entry = self.entries.get(path).ok_or("not found in LazyTarIndex")?;
+        let mut out = Vec::with_capacity(entry.size);
+        let mut sec = [0u8; 512];
+        let mut rem = entry.size;
+        let mut lba = entry.data_lba;
+        while rem > 0 {
+            read_sector(lba, &mut sec)?;
+            let take = rem.min(512);
+            out.extend_from_slice(&sec[..take]);
+            rem -= take;
+            lba += 1;
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

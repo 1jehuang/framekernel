@@ -420,9 +420,7 @@ impl ProcessContext {
             SYS_MPROTECT => self.sys_mprotect(args.a1, args.a2, args.a3),
             SYS_MUNMAP => self.sys_munmap(args.a1, args.a2),
             SYS_BRK => self.sys_brk(args.a1),
-            SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK | SYS_PRLIMIT64 | SYS_FLOCK => {
-                0
-            }
+            SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK | SYS_PRLIMIT64 => 0,
             SYS_FCNTL => self.sys_fcntl(args.a1 as usize, args.a2, args.a3),
             SYS_STATX => self.sys_statx(args.a1 as i64, args.a2, args.a3, args.a5),
             SYS_LINK | SYS_SYMLINK => self.sys_link_copy(args.a1, args.a2),
