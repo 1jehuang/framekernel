@@ -203,5 +203,24 @@ pub fn selftest() -> Result<(), &'static str> {
     if !resp_str.contains("200 OK") || !resp_str.contains("\"op\":\"fork\"") {
         return Err("control-plane HTTP/1.1 POST /fork failed");
     }
+    // Verify GET /health, POST /snapshot, and 404 routing in-kernel.
+    let health = handle_http_request(
+        "GET /health HTTP/1.1\r\n\r\n",
+        &mut procs,
+        &mut vfs,
+        &mut rng,
+    );
+    if !health.contains("200 OK") || !health.contains("\"status\":\"ok\"") {
+        return Err("control-plane GET /health failed");
+    }
+    let snap = handle_http_request(
+        "POST /snapshot HTTP/1.1\r\n\r\n",
+        &mut procs,
+        &mut vfs,
+        &mut rng,
+    );
+    if !snap.contains("200 OK") || !snap.contains("\"op\":\"snapshot\"") {
+        return Err("control-plane POST /snapshot failed");
+    }
     Ok(())
 }

@@ -257,6 +257,12 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 ena.bar0,
                 ena.caps,
             );
+            if let Ok(nic) = smol_net::EnaNic::init_live(ena) {
+                kprintln!(
+                    "[rust-kernel] M42 ok: AWS ENA live Admin Queues + TX/RX CQ/SQ initialized (tx_pkts={})",
+                    nic.tx_packets()
+                );
+            }
         }
     }
     assert!(nvme_found, "expected at least 1 NVMe controller");
