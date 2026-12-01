@@ -325,7 +325,7 @@ mod x86_64 {
             unsafe { (table as *const u64).add(index).read_volatile() }
         }
         fn set(&mut self, table: u64, index: usize, entry: u64) {
-            // SAFETY: construction writes only exclusively owned, inactive cloned tables.
+            // SAFETY: clone construction or serialized insertion into an exclusively owned table.
             unsafe { (table as *mut u64).add(index).write(entry) }
         }
         fn copy_leaf(&mut self, src: u64, dst: u64) {
@@ -333,6 +333,10 @@ mod x86_64 {
             unsafe {
                 core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, PAGE_SIZE as usize)
             }
+        }
+        fn fill(&mut self, dst: u64, bytes: &[u8]) {
+            // SAFETY: dst is an unpublished zeroed frame, and bytes fits within it.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len()) }
         }
         fn free(&mut self, frame: u64) {
             mm::dealloc_frame(PhysFrame { addr: frame });
@@ -430,6 +434,77 @@ mod fork_tree {
         fn set(&mut self, table: u64, index: usize, entry: u64);
         fn copy_leaf(&mut self, src: u64, dst: u64);
         fn free(&mut self, frame: u64);
+        fn fill(&mut self, dst: u64, bytes: &[u8]);
+    }
+    pub(super) fn checked_slot(
+        owner: u64,
+        cpu: u64,
+        root: u64,
+        active: u64,
+    ) -> Result<u64, &'static str> {
+        if owner != cpu || owner == u64::MAX || root == 0 || root != active {
+            return Err("serialized child not active on owner CPU");
+        }
+        Ok(root)
+    }
+    pub(super) fn insert(
+        m: &mut impl ForkMemory,
+        root: u64,
+        va: u64,
+        bytes: &[u8],
+        flags: PageFlags,
+    ) -> Result<(), &'static str> {
+        if va >> 39 != 1
+            || va & 4095 != 0
+            || bytes.len() > 4096
+            || !matches!(
+                flags,
+                PageFlags::USER_RW | PageFlags::USER_RX | PageFlags::USER_RO
+            )
+        {
+            return Err("invalid serialized user mapping");
+        }
+        fn descend(
+            m: &mut impl ForkMemory,
+            table: u64,
+            path: &[usize],
+            bytes: &[u8],
+            flags: PageFlags,
+        ) -> Result<(), &'static str> {
+            let index = path[0];
+            let e = m.entry(table, index);
+            if path.len() == 1 {
+                if e != 0 {
+                    return Err("serialized leaf already occupied");
+                }
+                let leaf = m.alloc_zero()?;
+                m.fill(leaf, bytes);
+                m.set(table, index, leaf | flags.0);
+            } else if e == 0 {
+                let sub = m.alloc_zero()?;
+                if let Err(err) = descend(m, sub, &path[1..], bytes, flags) {
+                    m.free(sub);
+                    return Err(err);
+                }
+                m.set(table, index, sub | FLAG_PRESENT | FLAG_USER | FLAG_WRITABLE);
+            } else {
+                if e & (FLAG_PRESENT | FLAG_USER | FLAG_HUGE) != FLAG_PRESENT | FLAG_USER
+                    || (flags == PageFlags::USER_RW && e & FLAG_WRITABLE == 0)
+                    || (flags == PageFlags::USER_RX && e & FLAG_NO_EXECUTE != 0)
+                {
+                    return Err("incompatible ancestor permissions");
+                }
+                descend(m, e & ADDRESS, &path[1..], bytes, flags)?;
+            }
+            Ok(())
+        }
+        descend(
+            m,
+            root,
+            &[1, p3_index(va), p2_index(va), p1_index(va)],
+            bytes,
+            flags,
+        )
     }
     pub(super) fn destroy(m: &mut impl ForkMemory, table: u64, level: usize) {
         if level != 0 {
@@ -564,6 +639,114 @@ pub fn clone_active_user_pml4() -> Result<OwnedUserPml4, &'static str> {
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     Err("live fork is unavailable on hosted targets")
 }
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+mod callback {
+    use super::*;
+    use core::sync::atomic::AtomicBool;
+    // Nonblocking, including re-entry on the owner CPU. SERIAL_CHILD separately
+    // arbitrates with the scoped API. No CPU-local Rust handle crosses threads.
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static PARENT: AtomicU64 = AtomicU64::new(0);
+    static OWNER: AtomicU64 = AtomicU64::new(u64::MAX);
+    struct Guard;
+    impl Guard {
+        fn enter() -> Result<Self, &'static str> {
+            BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .map(|_| Self)
+                .map_err(|_| "fork slot busy")
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::Release)
+        }
+    }
+    fn cpu() -> Result<u64, &'static str> {
+        use core::arch::x86_64::{__cpuid, __cpuid_count};
+        let max = __cpuid(0).eax;
+        for leaf in [0x1f, 0xb] {
+            if max >= leaf {
+                let r = __cpuid_count(leaf, 0);
+                if r.ebx & 0xffff != 0 {
+                    return Ok(r.edx.into());
+                }
+            }
+        }
+        if __cpuid(0x80000000).eax >= 0x8000001e && __cpuid(0x80000001).ecx & (1 << 22) != 0 {
+            return Ok(__cpuid(0x8000001e).eax.into());
+        }
+        let features = __cpuid(1);
+        // On xAPIC-only CPUs the initial 8-bit ID is the full hardware ID.
+        if features.edx & (1 << 9) != 0 && features.ecx & (1 << 21) == 0 {
+            return Ok((features.ebx >> 24).into());
+        }
+        Err("no full-width APIC ID")
+    }
+    pub(super) fn begin() -> Result<(), &'static str> {
+        let _guard = Guard::enter()?;
+        let id = cpu()?;
+        let handle = clone_active_user_pml4()?;
+        handle.activate()?;
+        PARENT.store(handle.original_cr3, Ordering::Relaxed);
+        OWNER.store(id, Ordering::Relaxed);
+        core::mem::forget(handle); // ownership transferred to the guarded slot
+        Ok(())
+    }
+    fn checked() -> Result<u64, &'static str> {
+        let root = SERIAL_CHILD.load(Ordering::Acquire);
+        checked_slot(OWNER.load(Ordering::Relaxed), cpu()?, root, active_pml4())
+    }
+    pub(super) fn end() -> Result<(), &'static str> {
+        let _guard = Guard::enter()?;
+        let root = checked()?;
+        // SAFETY: slot holds this CPU's exact original CR3 and its quiescent parent is live.
+        unsafe { x86_64::write_cr3(PARENT.load(Ordering::Relaxed)) };
+        destroy(&mut x86_64::Hardware, root, 4);
+        OWNER.store(u64::MAX, Ordering::Relaxed);
+        SERIAL_CHILD.store(0, Ordering::Release);
+        Ok(())
+    }
+    pub(super) fn map(va: u64, bytes: &[u8], flags: PageFlags) -> Result<(), &'static str> {
+        let _guard = Guard::enter()?;
+        insert(&mut x86_64::Hardware, checked()?, va, bytes, flags)?;
+        x86_64::flush_tlb(va);
+        Ok(())
+    }
+}
+/// Activate a private clone and retain its ownership until end on this CPU.
+pub fn begin_serialized_fork() -> Result<(), &'static str> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        callback::begin()
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    Err("live fork is unavailable on hosted targets")
+}
+/// Restore the parent and release the clone. Exec must switch back to the clone first.
+pub fn end_serialized_fork() -> Result<(), &'static str> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        callback::end()
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    Err("live fork is unavailable on hosted targets")
+}
+/// Insert a new private, zero-padded user page into the active serialized child.
+pub fn map_serialized_fork_page(
+    vaddr: u64,
+    bytes: &[u8],
+    flags: PageFlags,
+) -> Result<(), &'static str> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        callback::map(vaddr, bytes, flags)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (vaddr, bytes, flags);
+        Err("live fork is unavailable on hosted targets")
+    }
+}
 /// Legacy unowned clone. Only the active source root is accepted.
 pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
     if src_pml4 != active_pml4() {
@@ -660,9 +843,61 @@ mod fork_tests {
             let bytes = *self.pages[&s];
             *self.pages.get_mut(&d).unwrap().as_mut() = bytes;
         }
+        fn fill(&mut self, dst: u64, bytes: &[u8]) {
+            for (i, b) in bytes.iter().enumerate() {
+                self.pages.get_mut(&dst).unwrap()[i / 8] |= (*b as u64) << ((i % 8) * 8);
+            }
+        }
         fn free(&mut self, f: u64) {
             assert!(self.pages.remove(&f).is_some(), "double free");
         }
+    }
+    #[test]
+    fn slot_rejects_foreign_cpu_and_exec_root() {
+        assert!(checked_slot(1, 257, 4096, 4096).is_err());
+        assert!(checked_slot(1, 1, 4096, 8192).is_err());
+        assert!(checked_slot(u64::MAX, 1, 0, 0).is_err());
+        assert_eq!(checked_slot(257, 257, 4096, 4096), Ok(4096));
+    }
+    #[test]
+    fn private_insert_checks_and_rolls_back() {
+        let mut m = Memory {
+            remaining: 1,
+            ..Default::default()
+        };
+        let r = m.alloc_zero().unwrap();
+        let va = 1 << 39;
+        let before = m.pages.clone();
+        for n in 0..4 {
+            m.remaining = n;
+            assert!(insert(&mut m, r, va, &[], PageFlags::USER_RW).is_err());
+            assert_eq!(m.pages, before);
+        }
+        m.remaining = 10;
+        for (addr, flags) in [
+            (va + 1, PageFlags::USER_RW),
+            (va | (1 << 48), PageFlags::USER_RW),
+            (0, PageFlags::USER_RO),
+            (va, PageFlags(7)),
+            (va, PageFlags::KERNEL_RW),
+            (va, PageFlags(0x1005)),
+        ] {
+            assert!(insert(&mut m, r, addr, &[], flags).is_err());
+        }
+        assert!(insert(&mut m, r, va, &[0; 4097], PageFlags::USER_RO).is_err());
+        insert(&mut m, r, va, &[9, 8], PageFlags::USER_RX).unwrap();
+        assert!(insert(&mut m, r, va, &[], PageFlags::USER_RW).is_err());
+        let mut t = r;
+        for i in [1, 0, 0, 0] {
+            t = m.entry(t, i) & 0x000f_ffff_ffff_f000;
+        }
+        assert_eq!(m.entry(t, 0), 0x809);
+        assert!(m.pages[&t][1..].iter().all(|x| *x == 0));
+        let e = m.entry(r, 1);
+        m.set(r, 1, e & !FLAG_WRITABLE);
+        assert!(insert(&mut m, r, va + 4096, &[], PageFlags::USER_RW).is_err());
+        destroy(&mut m, r, 4);
+        assert!(m.pages.is_empty());
     }
     #[test]
     fn fork_rollback_and_private_clone() {
