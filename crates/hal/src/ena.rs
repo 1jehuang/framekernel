@@ -316,6 +316,25 @@ impl EnaAdminCmd {
     }
 }
 
+/// Write a 64-byte `EnaAdminCmd` into the ENA Admin Submission Queue at `aq_phys`
+/// and ring the `ENA_REGS_AQ_DB_OFF` doorbell.
+pub fn submit_admin_cmd(info: &EnaInfo, aq_phys: u64, tail: u16, cmd: EnaAdminCmd) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        let slot = (tail as usize) & 31;
+        let dst =
+            (aq_phys as usize + slot * core::mem::size_of::<EnaAdminCmd>()) as *mut EnaAdminCmd;
+        // SAFETY: `aq_phys` is a 4 KiB DMA frame holding 32 x 64-byte ENA Admin Queue entries
+        // under identity-mapped physical memory.
+        unsafe {
+            core::ptr::write_volatile(dst, cmd);
+        }
+        ring_doorbell(info, ENA_REGS_AQ_DB_OFF, tail.wrapping_add(1));
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = (info, aq_phys, tail, cmd);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
