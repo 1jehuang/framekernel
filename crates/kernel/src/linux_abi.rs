@@ -662,7 +662,10 @@ impl ProcessContext {
         self.brk_cur as i64
     }
 
-    fn sys_mmap(&mut self, _addr: u64, len: u64, _prot: u64, flags: u64, fd: i64, off: u64) -> i64 {
+    fn sys_mmap(&mut self, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off: u64) -> i64 {
+        const MAP_FIXED: u64 = 0x10;
+        const PROT_WRITE: u64 = 0x2;
+        const PROT_EXEC: u64 = 0x4;
         if len == 0 {
             return -EINVAL;
         }
@@ -679,9 +682,23 @@ impl ProcessContext {
             None
         };
 
+        // Enforce W^X: never map both writable and executable.
+        let page_flags = if (prot & PROT_EXEC) != 0 && (prot & PROT_WRITE) == 0 {
+            PageFlags::USER_RX
+        } else {
+            PageFlags::USER_RW
+        };
+
         let pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
-        let base = self.mmap_next;
+        let base = if (flags & MAP_FIXED) != 0 && addr != 0 && (addr % PAGE_SIZE) == 0 {
+            addr
+        } else {
+            let b = self.mmap_next;
+            self.mmap_next = b + pages * PAGE_SIZE;
+            b
+        };
         for i in 0..pages {
+            let va = base + i * PAGE_SIZE;
             let Some(frame) = mm::alloc_frame() else {
                 return -ENOMEM;
             };
@@ -693,12 +710,15 @@ impl ProcessContext {
                     let _ = mm::write_frame(frame, 0, &data[start..start + copy_len]);
                 }
             }
-            if paging::map_4k(base + i * PAGE_SIZE, frame, PageFlags::USER_RW).is_err() {
+            // Replace any existing mapping if MAP_FIXED.
+            if let Some(old) = paging::unmap_4k(va) {
+                mm::dealloc_frame(old);
+            }
+            if paging::map_4k(va, frame, page_flags).is_err() {
                 mm::dealloc_frame(frame);
                 return -ENOMEM;
             }
         }
-        self.mmap_next = base + pages * PAGE_SIZE;
         base as i64
     }
 

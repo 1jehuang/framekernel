@@ -15,6 +15,7 @@ pub mod sched;
 pub mod smol_net;
 pub mod snapshot;
 pub mod syscall_policy;
+pub mod tarfs;
 pub mod vfs;
 
 #[cfg(test)]
@@ -411,6 +412,22 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     kprintln!(
         "[rust-kernel] smoltcp ok: full RFC TCP 3-way handshake + payload roundtrip verified"
     );
+
+    // M19b-c: Mount a USTAR tar rootfs into CowVfs and verify file retrieval
+    {
+        let tar = tarfs::build_ustar(&[
+            ("etc/os-release", b"NAME=rust-kernel\n"),
+            ("bin/init", b"ok"),
+        ]);
+        let mut tvfs = vfs::CowVfs::new(64 * 1024);
+        let n = tarfs::mount_tar(&mut tvfs, &tar).expect("M19: mount_tar failed");
+        assert_eq!(n, 2);
+        assert_eq!(
+            &*tvfs.read_file("/", "/etc/os-release").unwrap(),
+            b"NAME=rust-kernel\n"
+        );
+        kprintln!("[rust-kernel] M19 ok: USTAR tarfs rootfs mount verified ({n} entries)");
+    }
 
     // M10a: Run RDTSC microbenchmarks
     let br = bench::run_all(256);
