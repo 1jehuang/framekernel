@@ -466,7 +466,7 @@ impl ProcessContext {
                 if dst.is_empty() {
                     return Ok(0);
                 }
-                if p.data.is_empty() && p.writers != 0 && p.read_nonblocking {
+                if p.data.is_empty() && p.writers != 0 {
                     return Err(-EAGAIN);
                 }
                 let n = p.data.len().min(dst.len());
@@ -1919,12 +1919,23 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     }
     if (args.nr == SYS_FUTEX && ((args.a2 & 0x7f) == 0 || (args.a2 & 0x7f) == 9))
         || args.nr == SYS_SCHED_YIELD
+        || args.nr == SYS_READ
     {
         let mut guard = CURRENT_PROC.lock();
         if let Some(proc) = guard.as_mut() {
+            let retry_read = args.nr == SYS_READ
+                && args.a3 != 0
+                && matches!(proc.fds.get(args.a1 as usize), Some(Some(FdEntry::PipeRead(pipe))) if { let p = pipe.lock(); p.data.is_empty() && p.writers != 0 && !p.read_nonblocking });
+            if args.nr == SYS_READ && !retry_read {
+                return proc.dispatch(args);
+            }
             if let Some(next) = proc.runnable.pop_front() {
                 let mut cur_regs = hal::syscall::current_user_regs();
                 cur_regs.rax = 0;
+                if retry_read {
+                    cur_regs.rcx -= 2;
+                    cur_regs.rax = SYS_READ;
+                }
                 proc.runnable.push_back(SavedThread {
                     tid: proc.active_tid,
                     regs: cur_regs,
@@ -2232,6 +2243,7 @@ mod tests {
         let mut process = ProcessContext::new(800, CowVfs::new(4096));
         let (reader, writer) = process.create_pipe().unwrap();
         assert_eq!(process.poll_revents(reader as i32, 1), 0);
+        assert_eq!(process.read_fd(reader, &mut [0]), Err(-EAGAIN));
         process.set_pipe_nonblocking(reader, true).unwrap();
         let mut buffer = [0; 8];
         assert_eq!(process.read_fd(reader, &mut buffer), Err(-EAGAIN));
