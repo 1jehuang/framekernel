@@ -220,11 +220,20 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 let mut probe_sec = [0u8; 512];
                 if ctrl.read_sector(100, &mut probe_sec).is_ok() && &probe_sec[257..262] == b"ustar"
                 {
-                    let mut dvfs = vfs::CowVfs::new(512 * 1024 * 1024);
+                    let max_tar_sectors = if heap_pages >= 131_072 {
+                        800_000
+                    } else {
+                        6_000
+                    };
+                    let mut dvfs = vfs::CowVfs::new(if heap_pages >= 131_072 {
+                        512 * 1024 * 1024
+                    } else {
+                        16 * 1024 * 1024
+                    });
                     if let Ok(n) = tarfs::mount_tar_from_nvme(
                         |lba, sec| ctrl.read_sector(lba, sec),
                         100,
-                        800_000,
+                        max_tar_sectors,
                         &mut dvfs,
                     ) {
                         kprintln!(
@@ -470,19 +479,23 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     dyn_loaded.user_rsp
                 );
                 linux_abi::set_current_process(linux_abi::ProcessContext::new(101, dyn_vfs));
+                let t0 = hal::rng::rdtsc();
                 let status = hal::syscall::enter_user_mode(
                     dyn_loaded.entry_rip,
                     dyn_loaded.user_rsp,
                     linux_abi::handle_syscall,
                 );
+                let dt_ver = hal::rng::rdtsc().wrapping_sub(t0);
                 elf::unload_elf(dyn_loaded);
-                let _ = linux_abi::take_current_process();
+                let finished = linux_abi::take_current_process().unwrap();
                 hal::paging::switch_pml4(kernel_pml4);
                 kprintln!(
-                    "[rust-kernel] M26a: rustc --version exited with status={}",
-                    status
+                    "[rust-kernel] M26a: rustc --version exited with status={} ({} cyc)",
+                    status,
+                    dt_ver
                 );
                 assert_eq!(status, 0, "M26a: rustc --version exited non-zero");
+                let _ = finished;
             } else if let Ok(dyn_elf) = dyn_vfs.read_file("/", "/bin/dyn_hello") {
                 let dyn_pml4 = hal::paging::create_user_pml4().expect("M24b: create dyn PML4");
                 hal::paging::switch_pml4(dyn_pml4);
