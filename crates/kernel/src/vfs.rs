@@ -5,6 +5,7 @@
 //! or rolling back a destructive command is O(1) with zero file copying.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -79,6 +80,7 @@ pub struct CowVfs {
     overlay: BTreeMap<String, OverlayEntry>,
     delta_bytes: usize,
     max_delta_bytes: usize,
+    diff_baseline: Option<VfsSnapshot>,
 }
 
 impl CowVfs {
@@ -89,6 +91,7 @@ impl CowVfs {
             overlay: BTreeMap::new(),
             delta_bytes: 0,
             max_delta_bytes,
+            diff_baseline: None,
         };
         vfs.overlay.insert(String::from("/"), OverlayEntry::Dir);
         vfs.overlay.insert(String::from("/dev"), OverlayEntry::Dir);
@@ -96,6 +99,8 @@ impl CowVfs {
         vfs.overlay.insert(String::from("/tmp"), OverlayEntry::Dir);
         vfs.overlay
             .insert(String::from("/workspace"), OverlayEntry::Dir);
+        let init_snap = vfs.snapshot();
+        vfs.diff_baseline = Some(init_snap);
         vfs
     }
 
@@ -180,10 +185,11 @@ impl CowVfs {
     pub fn fork(&mut self) -> Self {
         let snap = self.snapshot();
         Self {
-            base: snap.layer,
+            base: snap.layer.clone(),
             overlay: BTreeMap::new(),
             delta_bytes: 0,
             max_delta_bytes: self.max_delta_bytes,
+            diff_baseline: Some(snap),
         }
     }
 
@@ -192,6 +198,37 @@ impl CowVfs {
         self.base = snap.layer.clone();
         self.overlay.clear();
         self.delta_bytes = 0;
+        self.diff_baseline = Some(snap.clone());
+    }
+
+    /// Snapshot the current state and make it the new baseline for `/proc/self/vfs_diff`.
+    pub fn reset_diff_baseline(&mut self) -> VfsSnapshot {
+        let snap = self.snapshot();
+        self.diff_baseline = Some(snap.clone());
+        snap
+    }
+
+    /// Format O(changed) dirty entries since the current diff baseline for `/proc/self/vfs_diff`.
+    ///
+    /// Line format: `<M|D|R> <size_bytes> <path>\n`
+    pub fn format_proc_vfs_diff(&self) -> String {
+        let empty = VfsSnapshot { layer: None };
+        let baseline = self.diff_baseline.as_ref().unwrap_or(&empty);
+        let mut out = String::new();
+        for entry in self.diff_since(baseline) {
+            match entry.kind {
+                VfsChangeKind::FileModified { size, .. } => {
+                    out.push_str(&format!("M {} {}\n", size, entry.path));
+                }
+                VfsChangeKind::DirCreated => {
+                    out.push_str(&format!("D 0 {}\n", entry.path));
+                }
+                VfsChangeKind::Removed => {
+                    out.push_str(&format!("R 0 {}\n", entry.path));
+                }
+            }
+        }
+        out
     }
 
     /// Create a directory at `path`.
@@ -207,6 +244,11 @@ impl CowVfs {
     /// Write (create or replace) a file at `path`, enforcing `max_delta_bytes`.
     pub fn write_file(&mut self, cwd: &str, raw: &str, data: &[u8]) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
+        // Writing to `/proc/self/vfs_diff` resets the O(changed) dirty-tracking baseline in O(1).
+        if path == "/proc/self/vfs_diff" {
+            self.reset_diff_baseline();
+            return Ok(());
+        }
         if matches!(self.lookup_entry(&path), Some(OverlayEntry::Dir)) {
             return Err(VfsError::IsDir);
         }
@@ -244,6 +286,10 @@ impl CowVfs {
                     b"1 (rust-kernel) R 0 1 1 0 -1 4194304 0 0 0 0 10 2 0 0 20 0 1 0 0 0 0\n"
                         .as_slice(),
                 ));
+            }
+            "/proc/self/vfs_diff" => {
+                let text = self.format_proc_vfs_diff();
+                return Ok(Arc::from(text.as_bytes()));
             }
             "/sys/fs/cgroup/cpu.stat" => {
                 return Ok(Arc::from(
@@ -529,6 +575,30 @@ mod tests {
                 String::from("/workspace/modify.rs"),
                 String::from("/workspace/sub"),
             ]
+        );
+    }
+
+    #[test]
+    fn proc_self_vfs_diff_reports_and_resets_dirty_paths() {
+        let mut vfs = CowVfs::new(1024 * 1024);
+        assert_eq!(&*vfs.read_file("/", "/proc/self/vfs_diff").unwrap(), b"");
+
+        vfs.write_file("/workspace", "lib.rs", b"pub fn x() {}")
+            .unwrap();
+        vfs.mkdir("/workspace", "src").unwrap();
+        let report = vfs.read_file("/", "/proc/self/vfs_diff").unwrap();
+        assert_eq!(&*report, b"M 13 /workspace/lib.rs\nD 0 /workspace/src\n");
+
+        // Reset baseline via normal write (no custom syscall needed).
+        vfs.write_file("/", "/proc/self/vfs_diff", b"reset\n")
+            .unwrap();
+        assert_eq!(&*vfs.read_file("/", "/proc/self/vfs_diff").unwrap(), b"");
+
+        // Subsequent unlink shows up cleanly.
+        vfs.unlink("/workspace", "lib.rs").unwrap();
+        assert_eq!(
+            &*vfs.read_file("/", "/proc/self/vfs_diff").unwrap(),
+            b"R 0 /workspace/lib.rs\n"
         );
     }
 }
