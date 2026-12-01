@@ -131,6 +131,7 @@ const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_PIPE2: u64 = 293;
 const SYS_DUP3: u64 = 292;
 const SYS_PRLIMIT64: u64 = 302;
+const SYS_RENAMEAT: u64 = 264;
 const SYS_RENAMEAT2: u64 = 316;
 const SYS_GETRANDOM: u64 = 318;
 const SYS_RSEQ: u64 = 334;
@@ -649,7 +650,7 @@ impl ProcessContext {
             SYS_GETCWD => self.sys_getcwd(args.a1, args.a2 as usize),
             SYS_CHDIR => self.sys_chdir(args.a1),
             SYS_FCHDIR => self.sys_fchdir(args.a1 as usize),
-            SYS_RENAME => self.sys_renameat2(AT_FDCWD, args.a1, AT_FDCWD, args.a2),
+            SYS_RENAME => self.sys_renameat2(AT_FDCWD, args.a1, AT_FDCWD, args.a2, 0),
             SYS_MKDIR => self.sys_mkdirat(AT_FDCWD, args.a1),
             SYS_RMDIR | SYS_UNLINK => self.sys_unlinkat(AT_FDCWD, args.a1),
             SYS_READLINK => self.sys_readlinkat(args.a1, args.a2, args.a3 as usize),
@@ -662,7 +663,13 @@ impl ProcessContext {
             SYS_CLOSE_RANGE => self.sys_close_range(args.a1 as usize, args.a2 as usize),
             SYS_UNSHARE => self.sys_unshare(args.a1),
             SYS_PIPE2 => self.sys_pipe2(args.a1, args.a2),
-            SYS_RENAMEAT2 => self.sys_renameat2(args.a1 as i64, args.a2, args.a3 as i64, args.a4),
+            SYS_RENAMEAT | SYS_RENAMEAT2 => self.sys_renameat2(
+                args.a1 as i64,
+                args.a2,
+                args.a3 as i64,
+                args.a4,
+                if args.nr == SYS_RENAMEAT2 { args.a5 } else { 0 },
+            ),
             SYS_GETRANDOM => self.sys_getrandom(args.a1, args.a2),
             _ => -ENOSYS,
         };
@@ -1730,27 +1737,43 @@ impl ProcessContext {
         newfd as i64
     }
 
-    fn sys_renameat2(&mut self, olddirfd: i64, old_ptr: u64, newdirfd: i64, new_ptr: u64) -> i64 {
-        if (olddirfd as i32) != -100 || (newdirfd as i32) != -100 {
+    fn rename_base(&self, dirfd: i64, path: &str) -> Result<&str, i64> {
+        if path.starts_with('/') || dirfd as i32 == -100 {
+            return Ok(&self.cwd);
+        }
+        match self.fds.get(dirfd as i32 as usize).and_then(Option::as_ref) {
+            Some(FdEntry::File { path, .. }) if self.vfs.is_dir("/", path) => Ok(path),
+            Some(_) => Err(-20),
+            None => Err(-EBADF),
+        }
+    }
+    fn sys_renameat2(
+        &mut self,
+        olddirfd: i64,
+        old_ptr: u64,
+        newdirfd: i64,
+        new_ptr: u64,
+        flags: u64,
+    ) -> i64 {
+        if flags & !1 != 0 {
             return -EINVAL;
         }
-        let old_path = match Self::read_user_cstr(old_ptr) {
+        let resolve = |fd, ptr| -> Result<String, i64> {
+            let path = Self::read_user_cstr(ptr)?;
+            CowVfs::normalize_path(self.rename_base(fd, &path)?, &path).map_err(|e| e.to_errno())
+        };
+        let old = match resolve(olddirfd, old_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let new_path = match Self::read_user_cstr(new_ptr) {
+        let new = match resolve(newdirfd, new_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let data = match self.vfs.read_file(&self.cwd, &old_path) {
-            Ok(d) => d,
-            Err(e) => return e.to_errno(),
-        };
-        if let Err(e) = self.vfs.write_file(&self.cwd, &new_path, &data) {
-            return e.to_errno();
-        }
-        let _ = self.vfs.unlink(&self.cwd, &old_path);
-        0
+        self.vfs
+            .rename("/", &old, &new, flags == 1)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e.to_errno())
     }
 
     fn sys_socket(&mut self) -> i64 {
