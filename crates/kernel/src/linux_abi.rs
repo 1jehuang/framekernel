@@ -1792,6 +1792,8 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     };
     let child_pid = parent.pid + 1;
     let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
+    child.cwd = parent.cwd.clone();
+    child.fds = parent.fds.clone();
     child.rng.reseed_on_fork();
     set_current_process(child);
     let status = hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, handle_syscall);
