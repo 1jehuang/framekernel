@@ -210,7 +210,7 @@ pub struct ProcessContext {
     pub threads: ThreadTable,
     fds: Vec<Option<FdEntry>>,
     vmas: Vec<Vma>,
-    pending_thread: Option<PendingThread>,
+    pending_threads: VecDeque<PendingThread>,
 }
 
 impl ProcessContext {
@@ -229,7 +229,7 @@ impl ProcessContext {
             threads: ThreadTable::new(pid as u64),
             fds,
             vmas: Vec::new(),
-            pending_thread: None,
+            pending_threads: VecDeque::new(),
         }
     }
 
@@ -1525,11 +1525,13 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     if args.nr == SYS_CLONE && (args.a1 & CLONE_THREAD) != 0 && args.a2 != 0 {
         return queue_clone_thread(args.a1, args.a2, args.a3, args.a4, args.a5);
     }
-    if args.nr == SYS_FUTEX && ((args.a2 & 0x7f) == 0 || (args.a2 & 0x7f) == 9) {
+    if (args.nr == SYS_FUTEX && ((args.a2 & 0x7f) == 0 || (args.a2 & 0x7f) == 9))
+        || args.nr == SYS_SCHED_YIELD
+    {
         let pending = CURRENT_PROC
             .lock()
             .as_mut()
-            .and_then(|p| p.pending_thread.take());
+            .and_then(|p| p.pending_threads.pop_front());
         if let Some(t) = pending {
             run_pending_thread(t);
             return SyscallAction::Return(0);
@@ -1560,7 +1562,7 @@ fn queue_clone_thread(
             return SyscallAction::Return(-ENOSYS);
         };
         let tid = proc.threads.spawn_thread(child_stack, tls);
-        proc.pending_thread = Some(PendingThread {
+        proc.pending_threads.push_back(PendingThread {
             tid,
             rip,
             rsp: child_stack,
