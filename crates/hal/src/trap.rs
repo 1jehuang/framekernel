@@ -53,6 +53,7 @@ mod x86_64 {
     struct IstStack([u8; 16 * 1024]);
 
     static mut DOUBLE_FAULT_STACK: IstStack = IstStack([0; 16 * 1024]);
+    static mut RING0_TRAP_STACK: IstStack = IstStack([0; 16 * 1024]);
     static mut TSS: Tss64 = Tss64::new();
 
     /// 7 u64 entries: null, kcode, kdata, udata, ucode, tss_low, tss_high.
@@ -240,21 +241,56 @@ mod x86_64 {
         exit_qemu(0x11)
     }
 
+    static PAGE_FAULT_HANDLER: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+
+    pub fn set_page_fault_handler(handler: fn(u64, u64) -> bool) {
+        PAGE_FAULT_HANDLER.store(handler as usize, core::sync::atomic::Ordering::Release);
+    }
+
     #[unsafe(naked)]
     unsafe extern "sysv64" fn isr_page_fault() {
         naked_asm!(
-            "pop rdi", // error code
-            "mov rsi, rsp",
+            "push rax",
+            "push rcx",
+            "push rdx",
+            "push rsi",
+            "push rdi",
+            "push r8",
+            "push r9",
+            "push r10",
+            "push r11",
+            "mov rdi, [rsp + 72]", // hardware error code
+            "lea rsi, [rsp + 80]", // &InterruptFrame
             "call {handler}",
+            "pop r11",
+            "pop r10",
+            "pop r9",
+            "pop r8",
+            "pop rdi",
+            "pop rsi",
+            "pop rdx",
+            "pop rcx",
+            "pop rax",
+            "add rsp, 8",          // discard hardware error code
+            "iretq",
             handler = sym handle_page_fault,
         );
     }
 
-    extern "sysv64" fn handle_page_fault(err: u64, frame: &InterruptFrame) -> ! {
+    extern "sysv64" fn handle_page_fault(err: u64, frame: &InterruptFrame) {
         let cr2: u64;
         // SAFETY: Reading CR2 in ring 0 during a page fault is always valid.
         unsafe {
             asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+        }
+        let h_ptr = PAGE_FAULT_HANDLER.load(core::sync::atomic::Ordering::Acquire);
+        if h_ptr != 0 {
+            // SAFETY: `h_ptr` was stored from a valid `fn(u64, u64) -> bool` pointer.
+            let handler: fn(u64, u64) -> bool = unsafe { core::mem::transmute(h_ptr) };
+            if handler(cr2, err) {
+                return;
+            }
         }
         kprintln!(
             "[rust-kernel] FATAL #PF addr={cr2:#x} err={err:#x} rip={:#x}",
@@ -269,6 +305,9 @@ mod x86_64 {
             let ist1_top =
                 (&raw const DOUBLE_FAULT_STACK.0 as usize) + core::mem::size_of::<IstStack>();
             TSS.ist[0] = ist1_top as u64;
+            let ring0_top =
+                (&raw const RING0_TRAP_STACK.0 as usize) + core::mem::size_of::<IstStack>();
+            TSS.rsp[0] = ring0_top as u64;
 
             let tss_addr = &raw const TSS as u64;
             let tss_limit = (core::mem::size_of::<Tss64>() - 1) as u64;
@@ -374,6 +413,14 @@ mod x86_64 {
 
         TIMER_TICKS.load(Ordering::SeqCst)
     }
+}
+
+/// Register a safe kernel page-fault handler (`fn(cr2, err_code) -> handled`).
+pub fn set_page_fault_handler(handler: fn(u64, u64) -> bool) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    x86_64::set_page_fault_handler(handler);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = handler;
 }
 
 /// Initialize CPU descriptor tables (GDT, TSS with IST1, IDT).

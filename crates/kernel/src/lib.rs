@@ -56,6 +56,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     );
 
     hal::trap::init();
+    hal::trap::set_page_fault_handler(linux_abi::handle_page_fault);
     let bp_count = hal::trap::trigger_breakpoint_selftest();
     assert_eq!(bp_count, 1, "expected #BP handler to run once");
 

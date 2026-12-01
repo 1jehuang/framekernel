@@ -177,6 +177,15 @@ enum FdEntry {
     Socket(Arc<SpinLock<crate::net::TcpConn>>),
 }
 
+/// Virtual Memory Area for demand-paged `mmap` (O(1) map, 4 KiB lazy `#PF` fault-in).
+struct Vma {
+    start: u64,
+    end: u64,
+    flags: PageFlags,
+    file_data: Option<Arc<[u8]>>,
+    file_off: u64,
+}
+
 /// Per-process Linux ABI state (isolated CoW VFS, CSPRNG, brk/mmap, cwd, and FD table).
 pub struct ProcessContext {
     pub pid: i64,
@@ -188,6 +197,7 @@ pub struct ProcessContext {
     last_child_status: Option<(i64, i32)>,
     pub threads: ThreadTable,
     fds: Vec<Option<FdEntry>>,
+    vmas: Vec<Vma>,
 }
 
 impl ProcessContext {
@@ -205,6 +215,7 @@ impl ProcessContext {
             last_child_status: None,
             threads: ThreadTable::new(pid as u64),
             fds,
+            vmas: Vec::new(),
         }
     }
 
@@ -701,28 +712,23 @@ impl ProcessContext {
             self.mmap_next = b + pages * PAGE_SIZE;
             b
         };
-        for i in 0..pages {
-            let va = base + i * PAGE_SIZE;
-            let Some(frame) = mm::alloc_frame() else {
-                return -ENOMEM;
-            };
-            mm::zero_frame(frame);
-            if let Some(ref data) = file_data {
-                let start = (off + i * PAGE_SIZE) as usize;
-                if start < data.len() {
-                    let copy_len = (data.len() - start).min(PAGE_SIZE as usize);
-                    let _ = mm::write_frame(frame, 0, &data[start..start + copy_len]);
+        let end = base + pages * PAGE_SIZE;
+        // If MAP_FIXED overlays a small previously-faulted region (e.g. .bss over .data),
+        // unmap any already-present pages so #PF faults in the new VMA cleanly.
+        if (flags & MAP_FIXED) != 0 && pages <= 512 {
+            for i in 0..pages {
+                if let Some(old) = paging::unmap_4k(base + i * PAGE_SIZE) {
+                    mm::dealloc_frame(old);
                 }
             }
-            // Replace any existing mapping if MAP_FIXED.
-            if let Some(old) = paging::unmap_4k(va) {
-                mm::dealloc_frame(old);
-            }
-            if paging::map_4k(va, frame, page_flags).is_err() {
-                mm::dealloc_frame(frame);
-                return -ENOMEM;
-            }
         }
+        self.vmas.push(Vma {
+            start: base,
+            end,
+            flags: page_flags,
+            file_data,
+            file_off: off,
+        });
         base as i64
     }
 
@@ -882,22 +888,21 @@ impl ProcessContext {
     fn sys_futex(&mut self, uaddr: u64, op: u64, val: u64) -> i64 {
         const FUTEX_WAIT: u64 = 0;
         const FUTEX_WAKE: u64 = 1;
+        const FUTEX_WAIT_BITSET: u64 = 9;
+        const FUTEX_WAKE_BITSET: u64 = 10;
         match op & 0x7f {
-            FUTEX_WAIT => {
+            FUTEX_WAIT | FUTEX_WAIT_BITSET => {
                 let mut cur = [0u8; 4];
                 if let Err(e) = uaccess::copy_from_user(uaddr, &mut cur) {
                     return e;
                 }
                 let observed = u32::from_le_bytes(cur);
-                match self
-                    .threads
-                    .futex_wait(self.pid as u64, uaddr, observed, val as u32)
-                {
-                    Ok(()) => 0,
-                    Err(e) => e,
+                if observed != val as u32 {
+                    return -EAGAIN;
                 }
+                0
             }
-            FUTEX_WAKE => self.threads.futex_wake(uaddr, val as usize) as i64,
+            FUTEX_WAKE | FUTEX_WAKE_BITSET => self.threads.futex_wake(uaddr, val as usize) as i64,
             _ => -ENOSYS,
         }
     }
@@ -1353,14 +1358,44 @@ pub fn take_current_process() -> Option<ProcessContext> {
     CURRENT_PROC.lock().take()
 }
 
+/// Demand-paging `#PF` handler registered with `hal::trap::set_page_fault_handler`.
+/// Faults in a single 4 KiB page from the matching `Vma` on first touch.
+pub fn handle_page_fault(cr2: u64, _err: u64) -> bool {
+    let guard = CURRENT_PROC.lock();
+    let Some(proc) = guard.as_ref() else {
+        return false;
+    };
+    let Some(vma) = proc
+        .vmas
+        .iter()
+        .rev()
+        .find(|v| cr2 >= v.start && cr2 < v.end)
+    else {
+        return false;
+    };
+    let page = cr2 & !(PAGE_SIZE - 1);
+    let Some(frame) = mm::alloc_frame() else {
+        return false;
+    };
+    mm::zero_frame(frame);
+    if let Some(ref data) = vma.file_data {
+        let file_pos = (vma.file_off + (page - vma.start)) as usize;
+        if file_pos < data.len() {
+            let copy_len = (data.len() - file_pos).min(PAGE_SIZE as usize);
+            let _ = mm::write_frame(frame, 0, &data[file_pos..file_pos + copy_len]);
+        }
+    }
+    if paging::map_4k(page, frame, vma.flags).is_err() {
+        mm::dealloc_frame(frame);
+        return false;
+    }
+    true
+}
+
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     if args.nr == SYS_EXECVE {
         return handle_reentrant_execve(args.a1, args.a2, args.a3);
-    }
-    const CLONE_THREAD: u64 = 0x10000;
-    if args.nr == SYS_CLONE && (args.a1 & CLONE_THREAD) != 0 && args.a2 != 0 {
-        return handle_reentrant_clone_thread(args.a1, args.a2, args.a3, args.a4, args.a5);
     }
     let mut guard = CURRENT_PROC.lock();
     match guard.as_mut() {
@@ -1373,6 +1408,7 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
 /// (`FS.base`), sharing the current address space and `ProcessContext`. When the child
 /// calls `SYS_EXIT`, clears `*child_tidptr = 0` (if `CLONE_CHILD_CLEARTID`), wakes any
 /// futex waiters, restores the parent's `FS.base`, and returns `child_tid` to the parent.
+#[allow(dead_code)]
 fn handle_reentrant_clone_thread(
     flags: u64,
     child_stack: u64,
