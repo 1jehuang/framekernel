@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+pub mod arena;
 pub mod bench;
 pub mod cas;
 mod elf;
@@ -558,6 +559,34 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             b"NAME=rust-kernel\n"
         );
         kprintln!("[rust-kernel] M19 ok: USTAR tarfs rootfs mount verified ({n} entries)");
+    }
+
+    // Whole-tenant arena bulk teardown self-test (zero leaked physical frames)
+    {
+        let (before_alloc, _) = hal::mm::frame_stats();
+        let mut arenas = arena::ArenaTable::new();
+        let t = sched::TenantId(42);
+        let a = arenas.create(t, 8, vfs::CowVfs::new(64 * 1024));
+        a.vfs_mut()
+            .write_file("/workspace", "build.o", &[0xCCu8; 4096])
+            .expect("arena VFS write");
+        for _ in 0..8 {
+            a.alloc_frame().expect("arena alloc_frame");
+        }
+        assert_eq!(a.alloc_frame(), Err(-arena::ENOMEM));
+        let (mid_alloc, _) = hal::mm::frame_stats();
+        assert_eq!(mid_alloc, before_alloc + 8);
+        let stats = arenas.teardown(t).expect("arena teardown");
+        assert_eq!(stats.frames_reclaimed, 8);
+        assert_eq!(stats.vfs_delta_reclaimed, 4096);
+        let (after_alloc, _) = hal::mm::frame_stats();
+        assert_eq!(after_alloc, before_alloc);
+        kprintln!(
+            "[rust-kernel] arena ok: whole-tenant bulk teardown reclaimed {} frames ({} KiB) + {} B VFS delta, 0 leaks",
+            stats.frames_reclaimed,
+            stats.bytes_reclaimed / 1024,
+            stats.vfs_delta_reclaimed
+        );
     }
 
     // M10a: Run RDTSC microbenchmarks

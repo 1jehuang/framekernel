@@ -169,6 +169,16 @@ impl FrameAllocator {
         }
     }
 
+    /// Bulk-return a slice of previously allocated 4 KiB physical frames in one lock acquisition.
+    ///
+    /// Used by whole-tenant arena teardown to reclaim all of a tenant's frames at once.
+    pub fn dealloc_frames(&mut self, frames: &[PhysFrame]) -> usize {
+        for &frame in frames {
+            self.dealloc_frame(frame);
+        }
+        frames.len()
+    }
+
     pub fn total_frames(&self) -> u64 {
         self.total_frames
     }
@@ -217,6 +227,11 @@ pub fn alloc_frame() -> Option<PhysFrame> {
 /// Return one 4 KiB physical frame to the global allocator.
 pub fn dealloc_frame(frame: PhysFrame) {
     FRAME_ALLOC.lock().dealloc_frame(frame);
+}
+
+/// Bulk-return a slice of 4 KiB physical frames to the global allocator in one lock acquisition.
+pub fn dealloc_frames(frames: &[PhysFrame]) -> usize {
+    FRAME_ALLOC.lock().dealloc_frames(frames)
 }
 
 /// Return `(allocated_frames, total_frames)`.
