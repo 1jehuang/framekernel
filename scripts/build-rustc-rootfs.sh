@@ -55,6 +55,23 @@ copy_shared_deps "$RUSTC_BIN"
 copy_shared_deps "$CARGO_BIN"
 cp -L /lib64/ld-linux-x86-64.so.2 "$STAGE/usr/lib/ld-linux-x86-64.so.2"
 
+# Host-built standalone std fixture, not a project build or Cargo acceptance.
+cat <<'EOF' > "$STAGE/workspace/spawn_probe.rs"
+fn main() {
+    let output = std::process::Command::new("/bin/cargo")
+        .arg("--version")
+        .output()
+        .expect("capture cargo version");
+    assert!(output.status.success(), "cargo failed: {:?}", output);
+    let stdout = String::from_utf8(output.stdout).expect("cargo stdout is UTF-8");
+    assert!(stdout.contains("cargo"), "unexpected cargo stdout: {stdout:?}");
+    println!("spawn_probe captured: {}", stdout.trim_end());
+}
+EOF
+"$RUSTC_BIN" --edition=2021 "$STAGE/workspace/spawn_probe.rs" \
+  -C panic=abort -C linker=/usr/bin/gcc -o "$STAGE/bin/spawn_probe"
+copy_shared_deps "$STAGE/bin/spawn_probe"
+
 # Flatten GCC's native search directories into one explicit -Lnative directory.
 # Keep GNU libc/libm linker scripts: --sysroot makes their absolute paths local
 # to the image when performing the controlled host compatibility fixture.
@@ -183,6 +200,8 @@ if "$VALIDATE_HOST"; then
   BWRAP=(bwrap --unshare-all --die-with-parent --bind "$STAGE" / --dev /dev
     --proc /proc --clearenv --setenv LD_LIBRARY_PATH /usr/lib
     --setenv PATH /bin --setenv HOME /workspace --chdir /workspace)
+  "${BWRAP[@]}" /bin/spawn_probe
+  echo "isolated subprocess capture fixture: PASS"
   "${BWRAP[@]}" "${STD_ARGV[@]}"
   "${BWRAP[@]}" /workspace/std_app
   cmp "$STAGE/workspace/std-result.expected" "$STAGE/workspace/std-result.txt"
