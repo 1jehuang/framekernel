@@ -260,6 +260,62 @@ pub fn ring_doorbell(info: &EnaInfo, doorbell_offset: usize, tail: u16) {
     mmio_write32(info.bar0, doorbell_offset, tail as u32);
 }
 
+/// AWS ENA Admin Queue opcodes (per Amazon ENA hardware spec).
+pub const ENA_ADMIN_CREATE_SQ: u8 = 1;
+pub const ENA_ADMIN_CREATE_CQ: u8 = 2;
+pub const ENA_ADMIN_GET_FEATURE: u8 = 8;
+/// ENA Admin Queue doorbell BAR0 offset (`ENA_REGS_AQ_DB_OFF`).
+pub const ENA_REGS_AQ_DB_OFF: usize = 0x28;
+
+/// 64-byte AWS ENA Admin Queue command descriptor (`#[repr(C)]`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct EnaAdminCmd {
+    pub cmd_id: u16,
+    pub opcode: u8,
+    pub flags: u8,
+    pub words: [u32; 15],
+}
+
+impl EnaAdminCmd {
+    /// Build an `ENA_ADMIN_CREATE_CQ` command for a completion queue at `cq_phys`.
+    pub const fn create_cq(cmd_id: u16, cq_phys: u64, cq_depth: u16, entry_size_words: u8) -> Self {
+        let mut words = [0u32; 15];
+        words[0] = (entry_size_words as u32) << 8;
+        words[1] = cq_depth as u32;
+        words[2] = cq_phys as u32;
+        words[3] = (cq_phys >> 32) as u32;
+        Self {
+            cmd_id,
+            opcode: ENA_ADMIN_CREATE_CQ,
+            flags: 1, // phase bit
+            words,
+        }
+    }
+
+    /// Build an `ENA_ADMIN_CREATE_SQ` command for a TX (`is_tx=true`) or RX (`is_tx=false`) queue.
+    pub const fn create_sq(
+        cmd_id: u16,
+        sq_phys: u64,
+        sq_depth: u16,
+        cq_idx: u16,
+        is_tx: bool,
+    ) -> Self {
+        let mut words = [0u32; 15];
+        let dir = if is_tx { 1u32 << 5 } else { 2u32 << 5 };
+        words[0] = dir | 1; // host memory policy
+        words[1] = (cq_idx as u32) | ((sq_depth as u32) << 16);
+        words[2] = sq_phys as u32;
+        words[3] = (sq_phys >> 32) as u32;
+        Self {
+            cmd_id,
+            opcode: ENA_ADMIN_CREATE_SQ,
+            flags: 1, // phase bit
+            words,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
