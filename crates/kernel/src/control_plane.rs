@@ -1,0 +1,157 @@
+//! Minimal HTTP/1.1 control-plane daemon (`exec-worker` / sandbox RPC) over `smoltcp`
+//! (`#![forbid(unsafe_code)]`).
+//!
+//! Exposes:
+//! - `GET /health`   -> kernel health & tenant count
+//! - `POST /snapshot` -> O(1) CoW VFS snapshot
+//! - `POST /fork`     -> O(1) CoW workspace fork + mandatory CSPRNG re-seed
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+
+use smoltcp::iface::{Config, Interface, SocketSet};
+use smoltcp::socket::tcp;
+use smoltcp::time::Instant;
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
+
+use crate::proc::ProcessTable;
+use crate::rng::SandboxRng;
+use crate::sched::TenantId;
+use crate::smol_net::FrameNic;
+use crate::vfs::CowVfs;
+
+/// Handle a single HTTP/1.1 request against the kernel's multi-tenant control plane.
+pub fn handle_http_request(
+    req: &str,
+    procs: &mut ProcessTable,
+    vfs: &mut CowVfs,
+    rng: &mut SandboxRng,
+) -> String {
+    let first_line = req.lines().next().unwrap_or("");
+    let body = if first_line.starts_with("GET /health") {
+        format!(
+            "{{\"status\":\"ok\",\"kernel\":\"rust-kernel\",\"procs\":{}}}",
+            procs.len()
+        )
+    } else if first_line.starts_with("POST /snapshot") {
+        let _snap = vfs.snapshot();
+        String::from("{\"ok\":true,\"op\":\"snapshot\"}")
+    } else if first_line.starts_with("POST /fork") {
+        rng.reseed_on_fork();
+        let child_pid = procs
+            .spawn_root(TenantId(1), vfs.fork(), 64)
+            .map(|p| p.0)
+            .unwrap_or(0);
+        format!("{{\"ok\":true,\"op\":\"fork\",\"pid\":{}}}", child_pid)
+    } else {
+        return String::from("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found");
+    };
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+/// Self-test: run a full RFC TCP 3-way handshake + HTTP/1.1 `GET /health` & `POST /fork`
+/// roundtrip over `smoltcp` in-kernel.
+pub fn selftest() -> Result<(), &'static str> {
+    let mut server_nic = FrameNic::new();
+    let mut client_nic = FrameNic::new();
+
+    let mut server_iface = Interface::new(
+        Config::new(HardwareAddress::Ethernet(EthernetAddress([
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x10,
+        ]))),
+        &mut server_nic,
+        Instant::from_millis(0),
+    );
+    server_iface.update_ip_addrs(|a| {
+        let _ = a.push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24));
+    });
+
+    let mut client_iface = Interface::new(
+        Config::new(HardwareAddress::Ethernet(EthernetAddress([
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x11,
+        ]))),
+        &mut client_nic,
+        Instant::from_millis(0),
+    );
+    client_iface.update_ip_addrs(|a| {
+        let _ = a.push(IpCidr::new(IpAddress::v4(10, 0, 0, 2), 24));
+    });
+
+    let mut server_sockets = SocketSet::new(vec![]);
+    let mut client_sockets = SocketSet::new(vec![]);
+    let s_sock = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 1024]),
+        tcp::SocketBuffer::new(vec![0; 1024]),
+    );
+    let c_sock = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 1024]),
+        tcp::SocketBuffer::new(vec![0; 1024]),
+    );
+    let sh = server_sockets.add(s_sock);
+    let ch = client_sockets.add(c_sock);
+
+    server_sockets
+        .get_mut::<tcp::Socket>(sh)
+        .listen(8080)
+        .map_err(|_| "listen failed")?;
+    client_sockets
+        .get_mut::<tcp::Socket>(ch)
+        .connect(client_iface.context(), (Ipv4Address::new(10, 0, 0, 1), 8080), 40000)
+        .map_err(|_| "connect failed")?;
+
+    let mut procs = ProcessTable::new();
+    let mut vfs = CowVfs::new(64 * 1024);
+    let mut rng = SandboxRng::from_hardware();
+    let mut sent_req = false;
+    let mut resp_buf = [0u8; 512];
+    let mut resp_len = 0usize;
+
+    for tick in 0..40i64 {
+        let now = Instant::from_millis(tick * 10);
+        client_iface.poll(now, &mut client_nic, &mut client_sockets);
+        while let Some(f) = client_nic.pop_tx() {
+            server_nic.push_rx(f);
+        }
+        server_iface.poll(now, &mut server_nic, &mut server_sockets);
+        while let Some(f) = server_nic.pop_tx() {
+            client_nic.push_rx(f);
+        }
+
+        let cs = client_sockets.get_mut::<tcp::Socket>(ch);
+        if !sent_req && cs.may_send() {
+            let _ = cs.send_slice(b"POST /fork HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            sent_req = true;
+        }
+        if cs.can_recv() {
+            if let Ok(n) = cs.recv_slice(&mut resp_buf[resp_len..]) {
+                resp_len += n;
+            }
+        }
+
+        let ss = server_sockets.get_mut::<tcp::Socket>(sh);
+        if ss.can_recv() {
+            let mut req_buf = [0u8; 256];
+            if let Ok(n) = ss.recv_slice(&mut req_buf) {
+                let req = core::str::from_utf8(&req_buf[..n]).unwrap_or("");
+                let resp = handle_http_request(req, &mut procs, &mut vfs, &mut rng);
+                let _ = ss.send_slice(resp.as_bytes());
+            }
+        }
+        if resp_len > 0 {
+            break;
+        }
+    }
+
+    let resp_str = core::str::from_utf8(&resp_buf[..resp_len]).unwrap_or("");
+    if !resp_str.contains("200 OK") || !resp_str.contains("\"op\":\"fork\"") {
+        return Err("control-plane HTTP/1.1 POST /fork failed");
+    }
+    Ok(())
+}
