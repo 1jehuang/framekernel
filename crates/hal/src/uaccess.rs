@@ -1,7 +1,9 @@
 //! Safe userspace memory access (`copy_from_user` / `copy_to_user`) with
 //! canonical user-range and page-table validation.
 
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 use crate::boot::PAGE_SIZE;
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 use crate::paging;
 
 /// Inclusive lower bound of Ring 3 user virtual addresses (PML4 slot 1; PML4 slot 0 is kernel identity map).
@@ -31,6 +33,7 @@ pub fn is_valid_user_range(user_ptr: u64, len: usize) -> bool {
 
 /// Copy `dst.len()` bytes from userspace address `user_ptr` into kernel slice `dst`.
 /// Returns `Err(-EFAULT)` if the range is non-canonical, overflows, or contains unmapped pages.
+/// Hosted targets reject every nonempty copy because they have no HAL-managed user mappings.
 pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
     if dst.is_empty() {
         return Ok(());
@@ -39,7 +42,7 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
         return Err(-EFAULT);
     }
 
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         let start_page = user_ptr & !(PAGE_SIZE - 1);
         let end_page = (user_ptr + dst.len() as u64 - 1) & !(PAGE_SIZE - 1);
@@ -55,18 +58,18 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
         unsafe {
             core::ptr::copy_nonoverlapping(user_ptr as *const u8, dst.as_mut_ptr(), dst.len());
         }
+        Ok(())
     }
 
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
-        let _ = (PAGE_SIZE, paging::translate(user_ptr));
+        Err(-EFAULT)
     }
-
-    Ok(())
 }
 
 /// Copy `src.len()` bytes from kernel slice `src` to userspace address `user_ptr`.
 /// Returns `Err(-EFAULT)` if the range is non-canonical, overflows, or contains unmapped pages.
+/// Hosted targets reject every nonempty copy because they have no HAL-managed user mappings.
 pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
     if src.is_empty() {
         return Ok(());
@@ -75,7 +78,7 @@ pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
         return Err(-EFAULT);
     }
 
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         let start_page = user_ptr & !(PAGE_SIZE - 1);
         let end_page = (user_ptr + src.len() as u64 - 1) & !(PAGE_SIZE - 1);
@@ -91,19 +94,37 @@ pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
         unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr(), user_ptr as *mut u8, src.len());
         }
+        Ok(())
     }
 
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
-        let _ = (PAGE_SIZE, paging::translate(user_ptr));
+        Err(-EFAULT)
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(any(target_os = "uefi", target_os = "none")))]
+    fn hosted_usercopy_fails_closed_without_modifying_destination() {
+        for ptr in [0, USER_MIN - 1, USER_MIN, USER_MAX - 1, USER_MAX, u64::MAX] {
+            let mut dst = [0xa5; 8];
+            assert_eq!(copy_from_user(ptr, &mut dst), Err(-EFAULT));
+            assert_eq!(dst, [0xa5; 8]);
+            assert_eq!(copy_to_user(ptr, &[1; 8]), Err(-EFAULT));
+        }
+    }
+
+    #[test]
+    fn empty_usercopy_succeeds_even_for_invalid_addresses() {
+        for ptr in [0, USER_MIN, USER_MAX, u64::MAX] {
+            assert_eq!(copy_from_user(ptr, &mut []), Ok(()));
+            assert_eq!(copy_to_user(ptr, &[]), Ok(()));
+        }
+    }
 
     #[test]
     fn user_range_validation() {

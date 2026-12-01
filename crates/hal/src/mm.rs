@@ -201,6 +201,7 @@ const fn align_down(addr: u64, align: u64) -> u64 {
 static FRAME_ALLOC: SpinLock<FrameAllocator> = SpinLock::new(FrameAllocator::empty());
 
 /// Initialize the global physical frame allocator and carve out the initial kernel heap.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
     let mut alloc = FRAME_ALLOC.lock();
     alloc.init_from_boot_info(boot_info);
@@ -217,6 +218,12 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
         KERNEL_HEAP.init(heap_base.addr as usize, heap_bytes);
     }
     (total, heap_pages)
+}
+
+/// Physical heap initialization is unavailable without kernel-owned mappings.
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+pub fn init(_boot_info: &BootInfo, _heap_pages: u64) -> (u64, u64) {
+    panic!("physical heap initialization is unavailable on hosted targets")
 }
 
 /// Allocate one 4 KiB physical frame from the global allocator.
@@ -242,12 +249,12 @@ pub fn frame_stats() -> (u64, u64) {
 
 /// Zero an entire 4 KiB physical frame.
 pub fn zero_frame(frame: PhysFrame) {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     // SAFETY: Caller owns `frame`; under identity mapping `frame.addr` is writable RAM.
     unsafe {
         core::ptr::write_bytes(frame.addr as *mut u8, 0, PAGE_SIZE as usize);
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = frame;
 }
 
@@ -259,7 +266,7 @@ pub fn write_frame(frame: PhysFrame, offset: usize, data: &[u8]) -> Result<(), &
     {
         return Err("write_frame out of bounds");
     }
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     // SAFETY: Caller owns `frame` and `offset + data.len() <= PAGE_SIZE`.
     unsafe {
         core::ptr::copy_nonoverlapping(
@@ -268,8 +275,12 @@ pub fn write_frame(frame: PhysFrame, offset: usize, data: &[u8]) -> Result<(), &
             data.len(),
         );
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
-    let _ = (frame, offset, data);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (frame, offset, data);
+        Err("physical frame writes are unavailable on hosted targets")
+    }
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     Ok(())
 }
 
@@ -469,12 +480,18 @@ unsafe impl GlobalAlloc for LockedHeap {
 #[global_allocator]
 static KERNEL_HEAP: LockedHeap = LockedHeap::empty();
 
-#[cfg(not(any(target_os = "uefi", target_os = "none")))]
-static KERNEL_HEAP: LockedHeap = LockedHeap::empty();
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(any(target_os = "uefi", target_os = "none")))]
+    fn hosted_frame_writes_reject_physical_addresses() {
+        let frame = PhysFrame::new(PAGE_SIZE).unwrap();
+        zero_frame(frame);
+        assert!(write_frame(frame, 0, &[1]).is_err());
+        assert!(write_frame(frame, PAGE_SIZE as usize, &[1]).is_err());
+    }
 
     #[test]
     fn frame_allocator_alloc_dealloc_and_reuse() {

@@ -5,12 +5,6 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-const TRAMPOLINE_ADDR: u64 = 0x8000;
-const SIPI_VECTOR: u32 = (TRAMPOLINE_ADDR >> 12) as u32;
-
-const LAPIC_ICR_LO: usize = 0x300;
-const LAPIC_ICR_HI: usize = 0x310;
-
 /// Number of CPUs online (starts at 1 for the BSP).
 static ONLINE_CPUS: AtomicU32 = AtomicU32::new(1);
 
@@ -19,9 +13,15 @@ pub fn online_cpu_count() -> u32 {
     ONLINE_CPUS.load(Ordering::Acquire)
 }
 
-#[cfg(all(target_arch = "x86_64", not(test)))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod imp {
     use super::*;
+    const TRAMPOLINE_ADDR: u64 = 0x8000;
+    const SIPI_VECTOR: u32 = (TRAMPOLINE_ADDR >> 12) as u32;
+
+    const LAPIC_ICR_LO: usize = 0x300;
+    const LAPIC_ICR_HI: usize = 0x310;
+
     use core::arch::asm;
 
     /// 64-bit AP entry point jumped to from the low-memory trampoline.
@@ -164,7 +164,7 @@ mod imp {
     }
 }
 
-#[cfg(not(all(target_arch = "x86_64", not(test))))]
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
 mod imp {
     pub fn start_aps(_lapic_base: u64, _bsp_apic_id: u8, _apic_ids: &[u8]) -> u32 {
         1

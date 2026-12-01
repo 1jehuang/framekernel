@@ -1,3 +1,33 @@
+//! Hosted hardware rejection regression. A doctest links HAL as a dependency,
+//! without `cfg(test)`, just as hosted kernel tests do.
+//!
+//! ```
+//! # #[cfg(not(any(target_os = "uefi", target_os = "none")))] {
+//! use hal::{mm, paging, uaccess};
+//! let mut dst = [0xa5];
+//! assert_eq!(uaccess::copy_from_user(uaccess::USER_MIN, &mut dst), Err(-14));
+//! assert_eq!(dst, [0xa5]);
+//! assert_eq!(uaccess::copy_to_user(uaccess::USER_MIN, &[1]), Err(-14));
+//! assert_eq!(uaccess::copy_from_user(0, &mut []), Ok(()));
+//! assert_eq!(uaccess::copy_to_user(u64::MAX, &[]), Ok(()));
+//! let frame = mm::PhysFrame::new(4096).unwrap();
+//! mm::zero_frame(frame);
+//! assert!(mm::write_frame(frame, 0, &[1]).is_err());
+//! assert!(paging::map_4k(uaccess::USER_MIN, frame, paging::PageFlags::USER_RW).is_err());
+//! assert_eq!(paging::translate(uaccess::USER_MIN), None);
+//! assert_eq!(paging::unmap_4k(uaccess::USER_MIN), None);
+//! assert_eq!(paging::create_user_pml4(), None);
+//! assert_eq!(paging::clone_user_pml4(4096), None);
+//! assert_eq!(paging::active_pml4(), 0);
+//! paging::switch_pml4(4096);
+//! hal::mitigation::cross_tenant_barrier(hal::mitigation::CpuMitigationCaps {
+//!     ibpb: true, md_clear: true, pcid: true,
+//! });
+//! assert_eq!(hal::smp::start_aps(0xfee0_0000, 0, &[1]), 1);
+//! hal::init();
+//! hal::serial_write_str("hosted logging must not access I/O ports\n");
+//! # }
+//! ```
 #![cfg_attr(not(test), no_std)]
 
 pub mod acpi;
@@ -20,7 +50,7 @@ pub use boot::{BootInfo, MAX_MEMORY_REGIONS, MemoryRegion, PAGE_SIZE};
 use core::fmt;
 
 /// Architecture-specific low-level hardware operations.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod arch {
     use core::arch::asm;
 
@@ -83,6 +113,19 @@ mod arch {
                 asm!("hlt", options(nomem, nostack, preserves_flags));
             }
         }
+    }
+}
+
+// Hosted builds cannot access I/O ports or halt the CPU. Keep logging inert.
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+mod arch {
+    pub fn init_serial() {}
+    pub fn write_serial_byte(_byte: u8) {}
+    pub fn exit_qemu(_code: u8) -> ! {
+        panic!("QEMU exit is unavailable on hosted targets")
+    }
+    pub fn hlt_loop() -> ! {
+        panic!("CPU halt is unavailable on hosted targets")
     }
 }
 

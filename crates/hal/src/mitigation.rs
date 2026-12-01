@@ -10,7 +10,7 @@ pub struct CpuMitigationCaps {
     pub pcid: bool,
 }
 
-#[cfg(all(target_arch = "x86_64", not(test)))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod imp {
     use super::CpuMitigationCaps;
     use core::arch::asm;
@@ -79,7 +79,7 @@ mod imp {
     }
 }
 
-#[cfg(not(all(target_arch = "x86_64", not(test))))]
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
 mod imp {
     use super::CpuMitigationCaps;
     pub fn detect_caps() -> CpuMitigationCaps {

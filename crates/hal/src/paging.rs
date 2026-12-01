@@ -46,7 +46,7 @@ pub const fn p1_index(vaddr: u64) -> usize {
     ((vaddr >> 12) & 0x1FF) as usize
 }
 
-#[cfg(all(target_arch = "x86_64", not(test)))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod x86_64 {
     use core::arch::asm;
 
@@ -363,11 +363,11 @@ mod x86_64 {
 
 /// Enable NXE and switch to a kernel-owned writable PML4. Returns the PML4 physical address.
 pub fn init() -> u64 {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::init()
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         0
     }
@@ -375,24 +375,24 @@ pub fn init() -> u64 {
 
 /// Map a 4 KiB virtual page to `frame` in the active address space.
 pub fn map_4k(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<(), &'static str> {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::map_4k(vaddr, frame, flags)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         let _ = (vaddr, frame, flags);
-        Ok(())
+        Err("page mappings are unavailable on hosted targets")
     }
 }
 
 /// Unmap a 4 KiB virtual page in the active address space.
 pub fn unmap_4k(vaddr: u64) -> Option<PhysFrame> {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::unmap_4k(vaddr)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         let _ = vaddr;
         None
@@ -401,11 +401,11 @@ pub fn unmap_4k(vaddr: u64) -> Option<PhysFrame> {
 
 /// Translate a virtual address in the active address space to its physical address.
 pub fn translate(vaddr: u64) -> Option<u64> {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::translate(vaddr)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         let _ = vaddr;
         None
@@ -414,11 +414,11 @@ pub fn translate(vaddr: u64) -> Option<u64> {
 
 /// Allocate a fresh per-process PML4 sharing kernel PML4[0] with an isolated Ring 3 space.
 pub fn create_user_pml4() -> Option<u64> {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::create_user_pml4()
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         None
     }
@@ -426,11 +426,11 @@ pub fn create_user_pml4() -> Option<u64> {
 
 /// Switch the active address space (`CR3`) to `pml4_phys`.
 pub fn switch_pml4(pml4_phys: u64) {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::switch_pml4(pml4_phys);
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         let _ = pml4_phys;
     }
@@ -438,11 +438,11 @@ pub fn switch_pml4(pml4_phys: u64) {
 
 /// Deep-clone all present Ring 3 pages in `src_pml4` into a fresh isolated child PML4.
 pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::clone_user_pml4(src_pml4)
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         let _ = src_pml4;
         None
@@ -458,11 +458,11 @@ pub fn switch_tenant_pml4(pml4_phys: u64, caps: crate::mitigation::CpuMitigation
 
 /// Return the currently active PML4 physical address.
 pub fn active_pml4() -> u64 {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::active_pml4()
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         0
     }
@@ -470,13 +470,13 @@ pub fn active_pml4() -> u64 {
 
 /// Run the live 4-level paging map/translate/R-W/unmap/W^X self-test.
 pub fn selftest() -> Result<(), &'static str> {
-    #[cfg(all(target_arch = "x86_64", not(test)))]
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::selftest()
     }
-    #[cfg(not(all(target_arch = "x86_64", not(test))))]
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
-        Ok(())
+        Err("live paging self-test is unavailable on hosted targets")
     }
 }
 
