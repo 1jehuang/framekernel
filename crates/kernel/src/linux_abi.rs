@@ -2255,6 +2255,9 @@ fn read_user_str_array(arr_ptr: u64, max: usize) -> Result<Vec<String>, i64> {
 /// with a forked CoW VFS, forwarded `argv`/`envp`, and re-seeded CSPRNG, then restore
 /// the parent process and record the child's exit status for `wait4`.
 fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> SyscallAction {
+    if !hal::syscall::has_user_entry_capacity() {
+        return SyscallAction::Return(-EAGAIN);
+    }
     let Some(mut parent) = take_current_process() else {
         return SyscallAction::Return(-ENOSYS);
     };

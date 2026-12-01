@@ -1,5 +1,16 @@
 //! x86_64 `syscall`/`sysretq` fast path and Ring 3 execution trampoline.
 
+// The serialized BSP execution path reserves a separate downward-growing stack
+// region at each entry depth. Refuse another exec before allocating its image.
+const MAX_ENTRY_DEPTH: usize = 4;
+#[cfg(any(test, target_os = "uefi", target_os = "none"))]
+const ENTRY_STACK_BYTES: usize = 32 * 1024;
+static ENTRY_DEPTH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn has_user_entry_capacity() -> bool {
+    ENTRY_DEPTH.load(core::sync::atomic::Ordering::Acquire) < MAX_ENTRY_DEPTH
+}
+
 /// Raw Linux x86_64 syscall register arguments.
 #[derive(Debug, Clone, Copy)]
 pub struct SyscallArgs {
@@ -103,9 +114,10 @@ mod x86_64 {
     const USER_RFLAGS: u64 = 0x202; // IF=1, reserved bit 1=1
 
     #[repr(align(16))]
-    struct KernelSyscallStack([u8; 32 * 1024]);
+    struct KernelSyscallStack([u8; ENTRY_STACK_BYTES * MAX_ENTRY_DEPTH]);
 
-    static mut SYSCALL_STACK: KernelSyscallStack = KernelSyscallStack([0; 32 * 1024]);
+    static mut SYSCALL_STACK: KernelSyscallStack =
+        KernelSyscallStack([0; ENTRY_STACK_BYTES * MAX_ENTRY_DEPTH]);
 
     #[unsafe(no_mangle)]
     static mut SYSCALL_KERNEL_RSP: u64 = 0;
@@ -414,6 +426,11 @@ mod x86_64 {
 
     pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -> i32 {
         init();
+        let Ok(depth) = ENTRY_DEPTH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_ENTRY_DEPTH).then_some(n + 1)
+        }) else {
+            return -11;
+        };
         let saved_handler = HANDLER_FN.swap(handler as usize, Ordering::AcqRel);
         // SAFETY: Save/restore per-invocation syscall/exit RSPs so Ring 3 entry is re-entrant
         // (enabling a Ring 3 parent to synchronously execve a child in an isolated PML4).
@@ -425,10 +442,8 @@ mod x86_64 {
             let saved_regs = LAST_USER_REGS;
             let saved_rip = LAST_USER_RIP.load(Ordering::Acquire);
             let initial_fx = FxState::new();
-            if saved_exit_rsp != 0 {
-                // Nested Ring 3 execution: carve out a separate 16 KiB slice of SYSCALL_STACK.
-                SYSCALL_KERNEL_RSP = saved_kernel_rsp.saturating_sub(16 * 1024);
-            }
+            let base = &raw const SYSCALL_STACK.0 as u64;
+            SYSCALL_KERNEL_RSP = base + ((MAX_ENTRY_DEPTH - depth) * ENTRY_STACK_BYTES) as u64;
             let status = enter_user_trampoline(entry_rip, user_rsp, &initial_fx);
             KERNEL_RETURN_RSP = saved_exit_rsp;
             SYSCALL_USER_RSP = saved_user_rsp;
@@ -437,6 +452,7 @@ mod x86_64 {
             LAST_USER_REGS = saved_regs;
             LAST_USER_RIP.store(saved_rip, Ordering::Release);
             HANDLER_FN.store(saved_handler, Ordering::Release);
+            ENTRY_DEPTH.fetch_sub(1, Ordering::Release);
             status
         }
     }
@@ -524,6 +540,19 @@ pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -
 mod tests {
     use super::*;
     use core::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn nested_compiler_chain_has_distinct_stack_slices() {
+        let mut end = ENTRY_STACK_BYTES * MAX_ENTRY_DEPTH;
+        for depth in 0..MAX_ENTRY_DEPTH {
+            let top = (MAX_ENTRY_DEPTH - depth) * ENTRY_STACK_BYTES;
+            assert_eq!(top, end);
+            assert_eq!(top % 16, 0);
+            end = top.checked_sub(ENTRY_STACK_BYTES).unwrap();
+        }
+        assert_eq!(end, 0);
+        assert!(MAX_ENTRY_DEPTH >= 3); // Cargo -> rustc -> linker
+    }
 
     #[test]
     fn fxsave_layout_and_sysv_call_alignment() {
