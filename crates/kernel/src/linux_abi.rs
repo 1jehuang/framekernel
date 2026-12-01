@@ -65,6 +65,9 @@ const SYS_KILL: u64 = 62;
 const SYS_UNAME: u64 = 63;
 const SYS_FCNTL: u64 = 72;
 const SYS_FLOCK: u64 = 73;
+const SYS_LINK: u64 = 86;
+const SYS_SYMLINK: u64 = 88;
+const SYS_STATX: u64 = 332;
 const SYS_TRUNCATE: u64 = 76;
 const SYS_FTRUNCATE: u64 = 77;
 const SYS_GETCWD: u64 = 79;
@@ -417,9 +420,12 @@ impl ProcessContext {
             SYS_MPROTECT => self.sys_mprotect(args.a1, args.a2, args.a3),
             SYS_MUNMAP => self.sys_munmap(args.a1, args.a2),
             SYS_BRK => self.sys_brk(args.a1),
-            SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK | SYS_FCNTL | SYS_PRLIMIT64 => {
+            SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK | SYS_PRLIMIT64 | SYS_FLOCK => {
                 0
             }
+            SYS_FCNTL => self.sys_fcntl(args.a1 as usize, args.a2, args.a3),
+            SYS_STATX => self.sys_statx(args.a1 as i64, args.a2, args.a3, args.a5),
+            SYS_LINK | SYS_SYMLINK => self.sys_link_copy(args.a1, args.a2),
             SYS_IOCTL => -ENOTTY,
             SYS_PREAD64 => self.sys_pread64(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_PWRITE64 => self.sys_pwrite64(args.a1 as usize, args.a2, args.a3, args.a4),
@@ -1172,6 +1178,98 @@ impl ProcessContext {
             let _ = self.close_fd(fd);
         }
         0
+    }
+
+    fn sys_fcntl(&mut self, fd: usize, cmd: u64, arg: u64) -> i64 {
+        const F_DUPFD: u64 = 0;
+        const F_DUPFD_CLOEXEC: u64 = 1030;
+        if fd >= self.fds.len() || self.fds[fd].is_none() {
+            return -EBADF;
+        }
+        match cmd {
+            F_DUPFD | F_DUPFD_CLOEXEC => {
+                let min_fd = arg as usize;
+                let entry = self.fds[fd].clone();
+                for i in min_fd..self.fds.len() {
+                    if self.fds[i].is_none() {
+                        self.fds[i] = entry;
+                        return i as i64;
+                    }
+                }
+                -EMFILE
+            }
+            _ => 0,
+        }
+    }
+
+    fn sys_statx(&self, dirfd: i64, path_ptr: u64, _flags: u64, statx_ptr: u64) -> i64 {
+        self.fault_in_range(statx_ptr, 256);
+        let path = match Self::read_user_cstr(path_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let (is_dir, len, norm) = if dirfd >= 0 && path.is_empty() {
+            let Some(Some(FdEntry::File { path: p, .. })) = self.fds.get(dirfd as usize) else {
+                return -EBADF;
+            };
+            let d = self.vfs.is_dir("/", p);
+            let l = if d {
+                4096u64
+            } else {
+                self.vfs
+                    .read_file("/", p)
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0)
+            };
+            (d, l, p.clone())
+        } else {
+            if (dirfd as i32) != -100 {
+                return -EINVAL;
+            }
+            let d = self.vfs.is_dir(&self.cwd, &path);
+            let l = if d {
+                4096u64
+            } else {
+                match self.vfs.read_file(&self.cwd, &path) {
+                    Ok(b) => b.len() as u64,
+                    Err(e) => return e.to_errno(),
+                }
+            };
+            (d, l, path)
+        };
+        let mut stx = [0u8; 256];
+        stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+        let mode: u16 = if is_dir { 0o040755 } else { 0o100644 };
+        stx[28..30].copy_from_slice(&mode.to_le_bytes());
+        let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in norm.as_bytes() {
+            ino ^= b as u64;
+            ino = ino.wrapping_mul(0x1000_0000_01b3);
+        }
+        stx[32..40].copy_from_slice(&(ino | 1).to_le_bytes());
+        stx[40..48].copy_from_slice(&len.to_le_bytes());
+        uaccess::copy_to_user(statx_ptr, &stx)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e)
+    }
+
+    fn sys_link_copy(&mut self, old_ptr: u64, new_ptr: u64) -> i64 {
+        let old_p = match Self::read_user_cstr(old_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let new_p = match Self::read_user_cstr(new_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let data = match self.vfs.read_file(&self.cwd, &old_p) {
+            Ok(d) => d,
+            Err(e) => return e.to_errno(),
+        };
+        self.vfs
+            .write_file(&self.cwd, &new_p, &data)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e.to_errno())
     }
 
     fn sys_newfstatat(&self, dirfd: i64, path_ptr: u64, stat_ptr: u64) -> i64 {
