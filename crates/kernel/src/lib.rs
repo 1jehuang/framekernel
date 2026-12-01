@@ -714,6 +714,18 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     assert_eq!(sstatus, 0, "M52: full std Rust compile exited non-zero");
                 }
 
+                if cproc.vfs.read_file("/", "/bin/fork_private").is_ok() {
+                    let (_, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        109,
+                        "/bin/fork_private",
+                        &["/bin/fork_private"],
+                    );
+                    assert_eq!(status, 0, "fork private memory or wait status failed");
+                    kprintln!(
+                        "[rust-kernel] fork acceptance: child write isolated and status reaped"
+                    );
+                }
                 // M48b: Run unmodified upstream `cargo --version` in Ring 3!
                 if cproc.vfs.read_file("/", "/bin/spawn_probe").is_ok() {
                     let (probe, status) = run_build_fixture(

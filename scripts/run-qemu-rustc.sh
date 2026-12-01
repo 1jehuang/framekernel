@@ -40,6 +40,7 @@ if [[ "$rc" -ne 33 ]]; then
 fi
 for marker in \
   'SSE canary preserved across syscall + demand page fault!' \
+  'fork acceptance: child write isolated and status reaped' \
   'spawn acceptance: Command::output cargo --version passed' \
   'linked std acceptance: compile + link + run + exact result passed' \
   'offline Cargo acceptance: path dependency + build.rs + executable + exact result passed'; do

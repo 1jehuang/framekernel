@@ -259,6 +259,7 @@ struct SavedThread {
 /// Execution is currently serialized through child exit, not a general process
 /// scheduler. Keep the caller's entire ABI state and syscall return registers.
 struct VforkCaller {
+    isolated: bool,
     process: Box<ProcessContext>,
     regs: hal::syscall::UserRegs,
 }
@@ -613,6 +614,15 @@ impl ProcessContext {
     }
 
     pub fn dispatch(&mut self, args: SyscallArgs) -> SyscallAction {
+        if self.isolated_fork_child() {
+            match args.nr {
+                SYS_MMAP | SYS_MREMAP | SYS_MPROTECT | SYS_MUNMAP => {
+                    return SyscallAction::Return(-ENOMEM);
+                }
+                SYS_BRK => return SyscallAction::Return(self.brk_cur as i64),
+                _ => (),
+            }
+        }
         if crate::syscall_policy::classify(args.nr)
             == crate::syscall_policy::SyscallClass::DeniedSecurityPolicy
         {
@@ -839,6 +849,25 @@ impl ProcessContext {
 
     /// Fault in any demand-paged VMA pages covering `[addr, addr + len)` so Ring 0
     /// `uaccess::copy_to_user` succeeds on freshly `mmap`'d stacks/buffers.
+    fn isolated_fork_child(&self) -> bool {
+        self.vfork_caller
+            .as_ref()
+            .is_some_and(|caller| caller.isolated)
+    }
+    fn private_fork_fault(page: u64, vma: &Vma) -> bool {
+        let bytes = vma
+            .file_off
+            .checked_add(page - vma.start)
+            .and_then(|off| usize::try_from(off).ok())
+            .and_then(|off| vma.file_data.as_ref()?.get(off..))
+            .unwrap_or(&[]);
+        paging::map_serialized_fork_page(
+            page,
+            &bytes[..bytes.len().min(PAGE_SIZE as usize)],
+            vma.flags,
+        )
+        .is_ok()
+    }
     fn fault_in_range(&self, addr: u64, len: usize) {
         if len == 0 || !uaccess::is_valid_user_range(addr, len) {
             return;
@@ -857,6 +886,13 @@ impl ProcessContext {
                     .rev()
                     .find(|v| page >= v.start && page < v.end)
                 {
+                    if self.isolated_fork_child() {
+                        if !Self::private_fork_fault(page, vma) {
+                            return;
+                        }
+                        page += PAGE_SIZE;
+                        continue;
+                    }
                     if let Some(frame) = mm::alloc_frame() {
                         mm::zero_frame(frame);
                         if let Some(ref data) = vma.file_data {
@@ -1996,6 +2032,9 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
         return false;
     };
     let page = cr2 & !(PAGE_SIZE - 1);
+    if proc.isolated_fork_child() {
+        return ProcessContext::private_fork_fault(page, vma);
+    }
     // M37: Zero-copy shared CAS page cache for read-only/executable file-backed pages.
     if vma.flags.0 == PageFlags::USER_RX.0 {
         if let Some(ref data) = vma.file_data {
@@ -2042,6 +2081,19 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     const CLONE_VFORK_VM_SIGCHLD: u64 = 0x4000 | 0x100 | 17;
+    // glibc fork uses SIGCHLD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID.
+    // Do not emulate this request with shared vfork memory.
+    if args.nr == SYS_FORK || (args.nr == SYS_CLONE && args.a1 == 0x0120_0011 && args.a2 == 0) {
+        return begin_serialized_child(
+            0,
+            true,
+            if args.nr == SYS_CLONE {
+                Some(args.a4)
+            } else {
+                None
+            },
+        );
+    }
     if args.nr == SYS_VFORK || (args.nr == SYS_CLONE && args.a1 == CLONE_VFORK_VM_SIGCHLD) {
         return begin_vfork(if args.nr == SYS_CLONE { args.a2 } else { 0 });
     }
@@ -2127,6 +2179,9 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
 }
 
 fn begin_vfork(child_stack: u64) -> SyscallAction {
+    begin_serialized_child(child_stack, false, None)
+}
+fn begin_serialized_child(child_stack: u64, isolated: bool, tidptr: Option<u64>) -> SyscallAction {
     let Some(mut parent) = take_current_process() else {
         return SyscallAction::Return(-ENOSYS);
     };
@@ -2147,6 +2202,19 @@ fn begin_vfork(child_stack: u64) -> SyscallAction {
         set_current_process(parent);
         return SyscallAction::Return(-EAGAIN);
     };
+    if isolated {
+        if paging::begin_serialized_fork().is_err() {
+            set_current_process(parent);
+            return SyscallAction::Return(-ENOMEM);
+        }
+        if let Some(ptr) = tidptr {
+            if uaccess::copy_to_user(ptr, &(child_pid as i32).to_le_bytes()).is_err() {
+                paging::end_serialized_fork().expect("fork must return to originating CPU");
+                set_current_process(parent);
+                return SyscallAction::Return(-EFAULT);
+            }
+        }
+    }
     let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
     child.cwd = parent.cwd.clone();
     child.inherit_fds(&parent, false);
@@ -2160,7 +2228,9 @@ fn begin_vfork(child_stack: u64) -> SyscallAction {
     if child_stack != 0 {
         child_regs.rsp = child_stack;
     }
+    child.active_clear_tid = tidptr.unwrap_or(0);
     child.vfork_caller = Some(VforkCaller {
+        isolated,
         process: Box::new(parent),
         regs,
     });
@@ -2175,9 +2245,14 @@ fn finish_vfork(mut child: ProcessContext, status: i32) -> SyscallAction {
     // Both processes inhabit the same filesystem namespace. Serialized child
     // writes must be visible to the parent, including linker output files.
     parent.vfs = child.vfs;
-    parent.brk_cur = child.brk_cur;
-    parent.mmap_next = child.mmap_next;
-    parent.vmas = child.vmas;
+    if caller.isolated {
+        paging::end_serialized_fork()
+            .expect("serialized child must restore parent before teardown");
+    } else {
+        parent.brk_cur = child.brk_cur;
+        parent.mmap_next = child.mmap_next;
+        parent.vmas = child.vmas;
+    }
     parent.last_child_status = Some((child.pid, status));
     let mut regs = caller.regs;
     regs.rax = child.pid as u64;
