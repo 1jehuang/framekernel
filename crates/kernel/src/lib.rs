@@ -174,6 +174,32 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 kprintln!(
                     "[rust-kernel] M6e ok: NVMe-backed CAS block store roundtrip verified (LBA 1)"
                 );
+
+                // M20a-b: Stream a USTAR tar rootfs containing a real Ring 3 ELF64 to/from NVMe (LBA 16+)
+                static NVME_HELLO_ELF: &[u8] = include_bytes!("../../../target/usertest-hello.elf");
+                let tar = tarfs::build_ustar(&[("bin/hello", NVME_HELLO_ELF)]);
+                let sectors =
+                    tarfs::write_tar_to_nvme(|lba, sec| ctrl.write_sector(lba, sec), 16, &tar)
+                        .expect("M20: write_tar_to_nvme failed");
+                let mut nvme_vfs = vfs::CowVfs::new(512 * 1024);
+                let mounted = tarfs::mount_tar_from_nvme(
+                    |lba, sec| ctrl.read_sector(lba, sec),
+                    16,
+                    sectors,
+                    &mut nvme_vfs,
+                )
+                .expect("M20: mount_tar_from_nvme failed");
+                assert_eq!(mounted, 1);
+                assert_eq!(
+                    nvme_vfs.read_file("/", "/bin/hello").unwrap().len(),
+                    NVME_HELLO_ELF.len()
+                );
+                kprintln!(
+                    "[rust-kernel] M20a ok: streamed {} NVMe sectors (LBA 16..{}) into CowVfs tarfs (/bin/hello = {} B)",
+                    sectors,
+                    16 + sectors,
+                    NVME_HELLO_ELF.len()
+                );
             }
             assert!(!serial_str.is_empty(), "expected non-empty NVMe serial");
         }

@@ -68,6 +68,42 @@ pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
     Ok(count)
 }
 
+/// Write `data` (rounded up to 512-byte sectors) to NVMe starting at `start_lba`.
+pub fn write_tar_to_nvme(
+    mut write_sector: impl FnMut(u64, &[u8; 512]) -> Result<(), &'static str>,
+    start_lba: u64,
+    tar: &[u8],
+) -> Result<usize, &'static str> {
+    let mut sectors = 0usize;
+    let mut off = 0usize;
+    while off < tar.len() {
+        let mut sec = [0u8; 512];
+        let len = (tar.len() - off).min(512);
+        sec[..len].copy_from_slice(&tar[off..off + len]);
+        write_sector(start_lba + sectors as u64, &sec)?;
+        sectors += 1;
+        off += 512;
+    }
+    Ok(sectors)
+}
+
+/// Stream `num_sectors` 512-byte blocks from NVMe starting at `start_lba` and mount
+/// the resulting USTAR tar archive into `vfs`.
+pub fn mount_tar_from_nvme(
+    mut read_sector: impl FnMut(u64, &mut [u8; 512]) -> Result<(), &'static str>,
+    start_lba: u64,
+    num_sectors: usize,
+    vfs: &mut CowVfs,
+) -> Result<usize, &'static str> {
+    let mut buf = Vec::with_capacity(num_sectors * 512);
+    let mut sec = [0u8; 512];
+    for i in 0..num_sectors {
+        read_sector(start_lba + i as u64, &mut sec)?;
+        buf.extend_from_slice(&sec);
+    }
+    mount_tar(vfs, &buf)
+}
+
 /// Build a minimal POSIX USTAR tar archive in memory (used for self-tests & initramfs packing).
 pub fn build_ustar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
