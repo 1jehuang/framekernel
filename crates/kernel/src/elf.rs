@@ -241,20 +241,103 @@ pub fn parse_interp(image: &[u8]) -> Option<&str> {
 }
 
 /// Load an ELF64 binary, automatically checking `PT_INTERP` for dynamic binaries.
-/// If `PT_INTERP` is present, resolves the interpreter path from `vfs` (e.g. `/lib/ld-musl-x86_64.so.1`)
-/// and loads it; otherwise loads the static/PIE ELF64 directly.
+/// If `PT_INTERP` is present, maps BOTH the main executable (at `0x80_0000_0000`) AND
+/// the dynamic linker (e.g. `/lib64/ld-linux-x86-64.so.2` at `0x80_0800_0000`), sets
+/// `AT_PHDR`/`AT_ENTRY` to the main executable and `AT_BASE` to the interpreter, and
+/// returns the interpreter's entry point per Linux x86_64 ELF ABI.
 pub fn load_elf64_with_interp(
     image: &[u8],
     vfs: &crate::vfs::CowVfs,
     cwd: &str,
 ) -> Result<LoadedElf, &'static str> {
+    const INTERP_BASE: u64 = 0x0000_0080_0800_0000;
     if let Some(interp_path) = parse_interp(image) {
         let interp_bytes = vfs
             .read_file(cwd, interp_path)
             .map_err(|_| "PT_INTERP dynamic linker not found in VFS")?;
-        return load_elf64(&interp_bytes);
+        let mut main_loaded = load_elf64(image)?;
+        let interp_loaded = load_elf64_at(&interp_bytes, Some(INTERP_BASE))?;
+        // Rewrite AT_BASE (slot 13) on the main user stack to point to INTERP_BASE.
+        let at_base_addr = main_loaded.user_rsp + 13 * 8;
+        hal::uaccess::copy_to_user(at_base_addr, &INTERP_BASE.to_le_bytes())
+            .map_err(|_| "failed to patch AT_BASE for PT_INTERP")?;
+        main_loaded.mapped_pages.extend(interp_loaded.mapped_pages);
+        return Ok(LoadedElf {
+            entry_rip: interp_loaded.entry_rip,
+            user_rsp: main_loaded.user_rsp,
+            mapped_pages: main_loaded.mapped_pages,
+        });
     }
     load_elf64(image)
+}
+
+/// Load a static or PIE ELF64 at an explicit `bias_override` (used for `PT_INTERP`).
+fn load_elf64_at(image: &[u8], bias_override: Option<u64>) -> Result<LoadedElf, &'static str> {
+    if image.len() < 64 || &image[0..4] != b"\x7fELF" || image[4] != 2 || image[5] != 1 {
+        return Err("invalid ELF64 header");
+    }
+    const ET_DYN: u16 = 3;
+    const PIE_LOAD_BASE: u64 = 0x0000_0080_0000_0000;
+    let e_type = read_u16(image, 16).ok_or("missing e_type")?;
+    let load_bias = match bias_override {
+        Some(b) => b,
+        None if e_type == ET_DYN => PIE_LOAD_BASE,
+        None => 0,
+    };
+    let entry_rip = read_u64(image, 24)
+        .ok_or("missing e_entry")?
+        .wrapping_add(load_bias);
+    let phoff = read_u64(image, 32).ok_or("missing e_phoff")? as usize;
+    let phentsize = read_u16(image, 54).ok_or("missing e_phentsize")? as usize;
+    let phnum = read_u16(image, 56).ok_or("missing e_phnum")? as usize;
+    let mut mapped_pages = Vec::new();
+    for i in 0..phnum {
+        let off = phoff + i * phentsize;
+        if read_u32(image, off).ok_or("phdr")? != PT_LOAD {
+            continue;
+        }
+        let p_flags = read_u32(image, off + 4).ok_or("p_flags")?;
+        let p_offset = read_u64(image, off + 8).ok_or("p_offset")? as usize;
+        let p_vaddr = read_u64(image, off + 16)
+            .ok_or("p_vaddr")?
+            .wrapping_add(load_bias);
+        let p_filesz = read_u64(image, off + 32).ok_or("p_filesz")? as usize;
+        let p_memsz = read_u64(image, off + 40).ok_or("p_memsz")?;
+        if p_memsz == 0 {
+            continue;
+        }
+        let mut raw_flags = FLAG_PRESENT | FLAG_USER;
+        if (p_flags & PF_W) != 0 {
+            raw_flags |= FLAG_WRITABLE;
+        }
+        if (p_flags & PF_X) == 0 {
+            raw_flags |= FLAG_NO_EXECUTE;
+        }
+        let flags = PageFlags(raw_flags);
+        let start_page = p_vaddr & !(PAGE_SIZE - 1);
+        let end_page = (p_vaddr + p_memsz + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let mut page = start_page;
+        while page < end_page {
+            let frame = mm::alloc_frame().ok_or("OOM allocating interp frame")?;
+            mm::zero_frame(frame);
+            let copy_start = page.max(p_vaddr);
+            let copy_end = (page + PAGE_SIZE).min(p_vaddr + p_filesz as u64);
+            if copy_end > copy_start {
+                let page_off = (copy_start - page) as usize;
+                let file_off = p_offset + (copy_start - p_vaddr) as usize;
+                let len = (copy_end - copy_start) as usize;
+                mm::write_frame(frame, page_off, &image[file_off..file_off + len])?;
+            }
+            paging::map_4k(page, frame, flags)?;
+            mapped_pages.push(page);
+            page += PAGE_SIZE;
+        }
+    }
+    Ok(LoadedElf {
+        entry_rip,
+        user_rsp: 0,
+        mapped_pages,
+    })
 }
 
 /// Unmap and free all pages owned by a loaded ELF image.
