@@ -9,6 +9,8 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::cas::CasDigest;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VfsError {
     NotFound,
@@ -50,6 +52,24 @@ struct VfsLayer {
 #[derive(Debug, Clone)]
 pub struct VfsSnapshot {
     layer: Option<Arc<VfsLayer>>,
+}
+
+/// Net change to a single path between a base `VfsSnapshot` and a newer `CowVfs` state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VfsChangeKind {
+    /// File created or modified, with its content-addressed digest and byte length.
+    FileModified { digest: CasDigest, size: usize },
+    /// Directory created.
+    DirCreated,
+    /// File removed (whiteout).
+    Removed,
+}
+
+/// A single entry in an O(changed) workspace diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VfsDiffEntry {
+    pub path: String,
+    pub kind: VfsChangeKind,
 }
 
 /// Per-sandbox Copy-on-Write filesystem with quota enforcement.
@@ -118,14 +138,7 @@ impl CowVfs {
         Ok(out)
     }
 
-    fn lookup_entry(&self, path: &str) -> Option<&OverlayEntry> {
-        if let Some(e) = self.overlay.get(path) {
-            return match e {
-                OverlayEntry::Whiteout => None,
-                other => Some(other),
-            };
-        }
-        let mut cur = self.base.as_deref();
+    fn lookup_in_layer<'a>(mut cur: Option<&'a VfsLayer>, path: &str) -> Option<&'a OverlayEntry> {
         while let Some(layer) = cur {
             if let Some(e) = layer.entries.get(path) {
                 return match e {
@@ -136,6 +149,16 @@ impl CowVfs {
             cur = layer.parent.as_deref();
         }
         None
+    }
+
+    fn lookup_entry(&self, path: &str) -> Option<&OverlayEntry> {
+        if let Some(e) = self.overlay.get(path) {
+            return match e {
+                OverlayEntry::Whiteout => None,
+                other => Some(other),
+            };
+        }
+        Self::lookup_in_layer(self.base.as_deref(), path)
     }
 
     /// Freeze the current mutable overlay into an immutable `VfsSnapshot` in O(1).
@@ -270,6 +293,85 @@ impl CowVfs {
         self.write_file(cwd, raw, &data)
     }
 
+    /// Compute the net workspace diff since `base_snap` in **O(changed)** time.
+    ///
+    /// Walks only the active `overlay` and any `VfsLayer`s stacked above `base_snap`,
+    /// stopping immediately at the shared `Arc<VfsLayer>` pointer without scanning
+    /// unchanged base files. Ideal for incremental S3/R2 snapshot sync and zero-scan
+    /// `justrust` dirty detection.
+    pub fn diff_since(&self, base_snap: &VfsSnapshot) -> Vec<VfsDiffEntry> {
+        let mut touched: BTreeMap<&str, &OverlayEntry> = BTreeMap::new();
+
+        // 1. Newest mutations live in the active mutable overlay.
+        for (path, entry) in &self.overlay {
+            touched.insert(path.as_str(), entry);
+        }
+
+        // 2. Walk intermediate immutable layers until we hit `base_snap.layer`.
+        let mut cur = self.base.as_ref();
+        while let Some(layer) = cur {
+            if let Some(base_layer) = base_snap.layer.as_ref() {
+                if Arc::ptr_eq(layer, base_layer) {
+                    break;
+                }
+            }
+            for (path, entry) in &layer.entries {
+                touched.entry(path.as_str()).or_insert(entry);
+            }
+            cur = layer.parent.as_ref();
+        }
+
+        let base_ref = base_snap.layer.as_deref();
+        let mut diff = Vec::with_capacity(touched.len());
+        for (path, entry) in touched {
+            let prev = Self::lookup_in_layer(base_ref, path);
+            match entry {
+                OverlayEntry::File(buf) => {
+                    let digest = CasDigest::of(buf);
+                    let unchanged = matches!(
+                        prev,
+                        Some(OverlayEntry::File(old))
+                            if old.len() == buf.len() && CasDigest::of(old) == digest
+                    );
+                    if !unchanged {
+                        diff.push(VfsDiffEntry {
+                            path: path.to_string(),
+                            kind: VfsChangeKind::FileModified {
+                                digest,
+                                size: buf.len(),
+                            },
+                        });
+                    }
+                }
+                OverlayEntry::Dir => {
+                    if !matches!(prev, Some(OverlayEntry::Dir)) {
+                        diff.push(VfsDiffEntry {
+                            path: path.to_string(),
+                            kind: VfsChangeKind::DirCreated,
+                        });
+                    }
+                }
+                OverlayEntry::Whiteout => {
+                    if prev.is_some() {
+                        diff.push(VfsDiffEntry {
+                            path: path.to_string(),
+                            kind: VfsChangeKind::Removed,
+                        });
+                    }
+                }
+            }
+        }
+        diff
+    }
+
+    /// Zero-scan dirty path list since `base_snap` (for `justrust` / `jr-cargo` dirty detection).
+    pub fn dirty_paths_since(&self, base_snap: &VfsSnapshot) -> Vec<String> {
+        self.diff_since(base_snap)
+            .into_iter()
+            .map(|e| e.path)
+            .collect()
+    }
+
     /// Helper to list direct child names of a directory (useful for tests & `getdents64`).
     pub fn list_dir(&self, cwd: &str, raw: &str) -> Result<Vec<String>, VfsError> {
         let dir = Self::normalize_path(cwd, raw)?;
@@ -374,6 +476,59 @@ mod tests {
         assert_eq!(
             vfs.write_file("/tmp", "too_big.txt", b"1234567890"),
             Err(VfsError::QuotaExceeded)
+        );
+    }
+
+    #[test]
+    fn diff_since_tracks_only_net_changes_in_o_changed() {
+        let mut vfs = CowVfs::new(1024 * 1024);
+        vfs.write_file("/workspace", "unchanged.rs", b"fn keep() {}")
+            .unwrap();
+        vfs.write_file("/workspace", "modify.rs", b"v1").unwrap();
+        vfs.write_file("/workspace", "delete.rs", b"bye").unwrap();
+        let base = vfs.snapshot();
+
+        // Modify across multiple intermediate snapshots + active overlay.
+        vfs.write_file("/workspace", "modify.rs", b"v2").unwrap();
+        let _mid = vfs.snapshot();
+        vfs.write_file("/workspace", "modify.rs", b"v3").unwrap();
+        vfs.write_file("/workspace", "temp.rs", b"ephemeral")
+            .unwrap();
+        vfs.unlink("/workspace", "temp.rs").unwrap();
+        vfs.unlink("/workspace", "delete.rs").unwrap();
+        vfs.mkdir("/workspace", "sub").unwrap();
+        // Rewrite with identical bytes -> should not appear dirty.
+        vfs.write_file("/workspace", "unchanged.rs", b"fn keep() {}")
+            .unwrap();
+
+        let diff = vfs.diff_since(&base);
+        assert_eq!(
+            diff,
+            alloc::vec![
+                VfsDiffEntry {
+                    path: String::from("/workspace/delete.rs"),
+                    kind: VfsChangeKind::Removed,
+                },
+                VfsDiffEntry {
+                    path: String::from("/workspace/modify.rs"),
+                    kind: VfsChangeKind::FileModified {
+                        digest: CasDigest::of(b"v3"),
+                        size: 2,
+                    },
+                },
+                VfsDiffEntry {
+                    path: String::from("/workspace/sub"),
+                    kind: VfsChangeKind::DirCreated,
+                },
+            ]
+        );
+        assert_eq!(
+            vfs.dirty_paths_since(&base),
+            alloc::vec![
+                String::from("/workspace/delete.rs"),
+                String::from("/workspace/modify.rs"),
+                String::from("/workspace/sub"),
+            ]
         );
     }
 }

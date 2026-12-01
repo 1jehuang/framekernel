@@ -4,9 +4,14 @@
 //! and CSPRNG state. Guarantees clean clock resync on thaw and **mandatory CSPRNG
 //! re-seeding on fork** before returning to userspace.
 
+use alloc::collections::BTreeSet;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use crate::cas::{CasDigest, SharedCasCache};
 use crate::rng::SandboxRng;
 use crate::sched::TenantId;
-use crate::vfs::{CowVfs, VfsSnapshot};
+use crate::vfs::{CowVfs, VfsChangeKind, VfsDiffEntry, VfsError, VfsSnapshot};
 
 /// Frozen O(1) snapshot of a tenant workspace.
 #[derive(Clone)]
@@ -69,6 +74,80 @@ pub fn thaw(
     }
 }
 
+/// Incremental delta between a base `TenantSnapshot` and a newer `CowVfs` state.
+///
+/// Contains only the net changed paths/digests and the deduplicated new file blobs
+/// not already present in the shared CAS cache, ready for incremental S3/R2 sync.
+#[derive(Debug, Clone)]
+pub struct IncrementalDelta {
+    pub changes: Vec<VfsDiffEntry>,
+    pub new_blobs: Vec<(CasDigest, Arc<[u8]>)>,
+    pub total_blob_bytes: usize,
+}
+
+/// Export an O(changed) incremental delta since `base`, interning new blobs into `cas`
+/// and skipping blobs already present in `cas` (avoiding redundant S3/R2 uploads).
+pub fn export_incremental_delta(
+    vfs: &CowVfs,
+    base: &TenantSnapshot,
+    cas: &mut SharedCasCache,
+) -> IncrementalDelta {
+    let changes = vfs.diff_since(&base.vfs_snap);
+    let mut new_blobs = Vec::new();
+    let mut seen_digests = BTreeSet::new();
+    let mut total_blob_bytes = 0usize;
+
+    for entry in &changes {
+        if let VfsChangeKind::FileModified { digest, .. } = entry.kind {
+            if seen_digests.insert(digest) && cas.get(&digest).is_none() {
+                if let Ok(bytes) = vfs.read_file("/", &entry.path) {
+                    total_blob_bytes = total_blob_bytes.saturating_add(bytes.len());
+                    let _ = cas.intern(&bytes);
+                    new_blobs.push((digest, bytes));
+                }
+            }
+        }
+    }
+
+    IncrementalDelta {
+        changes,
+        new_blobs,
+        total_blob_bytes,
+    }
+}
+
+/// Apply an `IncrementalDelta` onto a base `CowVfs` (e.g. when thawing on another host
+/// from a manifest + shared CAS cache).
+pub fn apply_incremental_delta(
+    vfs: &mut CowVfs,
+    delta: &IncrementalDelta,
+    cas: &mut SharedCasCache,
+) -> Result<(), VfsError> {
+    for entry in &delta.changes {
+        match entry.kind {
+            VfsChangeKind::DirCreated => match vfs.mkdir("/", &entry.path) {
+                Ok(()) | Err(VfsError::AlreadyExists) => {}
+                Err(e) => return Err(e),
+            },
+            VfsChangeKind::Removed => match vfs.unlink("/", &entry.path) {
+                Ok(()) | Err(VfsError::NotFound) => {}
+                Err(e) => return Err(e),
+            },
+            VfsChangeKind::FileModified { digest, .. } => {
+                let bytes = delta
+                    .new_blobs
+                    .iter()
+                    .find(|(d, _)| *d == digest)
+                    .map(|(_, b)| Arc::clone(b))
+                    .or_else(|| cas.get(&digest))
+                    .ok_or(VfsError::NotFound)?;
+                vfs.write_file("/", &entry.path, &bytes)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,5 +181,52 @@ mod tests {
 
         // Mandatory CSPRNG divergence across forks.
         assert_ne!(t1.rng.next_u64(), t2.rng.next_u64());
+    }
+
+    #[test]
+    fn incremental_delta_sync_dedups_blobs_and_applies_cleanly() {
+        let mut cas = SharedCasCache::new(1024 * 1024);
+        let mut vfs = CowVfs::new(1024 * 1024);
+        vfs.write_file("/workspace", "base.rs", b"unchanged base")
+            .unwrap();
+        vfs.write_file("/workspace", "old.rs", b"remove me")
+            .unwrap();
+        let rng = SandboxRng::from_hardware();
+        let base_snap = freeze(TenantId(1), &mut vfs, &rng, 100);
+
+        // Agent edits two files with identical content + removes one + adds a dir.
+        vfs.write_file("/workspace", "a.rs", b"same content")
+            .unwrap();
+        vfs.write_file("/workspace", "b.rs", b"same content")
+            .unwrap();
+        vfs.unlink("/workspace", "old.rs").unwrap();
+        vfs.mkdir("/workspace", "out").unwrap();
+
+        let delta = export_incremental_delta(&vfs, &base_snap, &mut cas);
+        assert_eq!(delta.changes.len(), 4);
+        // Deduplicated: a.rs and b.rs share one CAS blob.
+        assert_eq!(delta.new_blobs.len(), 1);
+        assert_eq!(delta.total_blob_bytes, b"same content".len());
+
+        // Thaw on a second host from base_snap + apply incremental delta.
+        let mut remote = thaw(&base_snap, TenantId(2), 1024 * 1024, 200, true);
+        apply_incremental_delta(&mut remote.vfs, &delta, &mut cas).unwrap();
+        assert_eq!(
+            &*remote.vfs.read_file("/workspace", "base.rs").unwrap(),
+            b"unchanged base"
+        );
+        assert_eq!(
+            &*remote.vfs.read_file("/workspace", "a.rs").unwrap(),
+            b"same content"
+        );
+        assert_eq!(
+            &*remote.vfs.read_file("/workspace", "b.rs").unwrap(),
+            b"same content"
+        );
+        assert_eq!(
+            remote.vfs.read_file("/workspace", "old.rs").unwrap_err(),
+            VfsError::NotFound
+        );
+        assert!(remote.vfs.is_dir("/workspace", "out"));
     }
 }
