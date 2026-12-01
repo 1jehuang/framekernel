@@ -61,6 +61,46 @@ impl EnaNic {
         }
     }
 
+    /// Initialize live AWS ENA Admin Queues and submit `CREATE_CQ` + `CREATE_SQ`
+    /// commands for TX (queue 0) and RX (queue 1) using freshly allocated 4 KiB DMA frames.
+    pub fn init_live(info: hal::ena::EnaInfo) -> Result<Self, &'static str> {
+        let aq = hal::mm::alloc_frame().ok_or("OOM allocating ENA AQ")?;
+        let acq = hal::mm::alloc_frame().ok_or("OOM allocating ENA ACQ")?;
+        let tx_cq = hal::mm::alloc_frame().ok_or("OOM allocating ENA TX CQ")?;
+        let tx_sq = hal::mm::alloc_frame().ok_or("OOM allocating ENA TX SQ")?;
+        let rx_cq = hal::mm::alloc_frame().ok_or("OOM allocating ENA RX CQ")?;
+        let rx_sq = hal::mm::alloc_frame().ok_or("OOM allocating ENA RX SQ")?;
+        for f in [aq, acq, tx_cq, tx_sq, rx_cq, rx_sq] {
+            hal::mm::zero_frame(f);
+        }
+        hal::ena::init_admin_queues(&info, aq.addr, acq.addr)?;
+        hal::ena::submit_admin_cmd(
+            &info,
+            aq.addr,
+            0,
+            hal::ena::EnaAdminCmd::create_cq(1, tx_cq.addr, 64, 4),
+        );
+        hal::ena::submit_admin_cmd(
+            &info,
+            aq.addr,
+            1,
+            hal::ena::EnaAdminCmd::create_sq(2, tx_sq.addr, 64, 0, true),
+        );
+        hal::ena::submit_admin_cmd(
+            &info,
+            aq.addr,
+            2,
+            hal::ena::EnaAdminCmd::create_cq(3, rx_cq.addr, 64, 4),
+        );
+        hal::ena::submit_admin_cmd(
+            &info,
+            aq.addr,
+            3,
+            hal::ena::EnaAdminCmd::create_sq(4, rx_sq.addr, 64, 1, false),
+        );
+        Ok(Self::new(info, 0x1000))
+    }
+
     /// Inject a completed RX Ethernet frame from the ENA RX completion queue.
     pub fn push_rx_frame(&mut self, frame: Vec<u8>) {
         self.rx_queue.push_back(frame);

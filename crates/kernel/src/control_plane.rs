@@ -46,6 +46,16 @@ pub fn handle_http_request(
             .unwrap_or(0);
         format!("{{\"ok\":true,\"op\":\"fork\",\"pid\":{}}}", child_pid)
     } else if first_line.starts_with("POST /exec") {
+        // Enforce per-tenant PID quota before spawning a Ring 3 sandbox.
+        let child_pid = match procs.spawn_root(TenantId(1), vfs.fork(), SandboxRng::from_hardware())
+        {
+            Ok(pid) => pid,
+            Err(_) => {
+                return String::from(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 27\r\n\r\n{\"error\":\"pid_quota_limit\"}",
+                );
+            }
+        };
         // Execute `/bin/hello` from a forked CoW VFS inside a dedicated isolated PML4.
         let child_vfs = vfs.fork();
         let exit_status = if let Ok(elf_bytes) = child_vfs.read_file("/", "/bin/hello") {
@@ -54,7 +64,8 @@ pub fn handle_http_request(
                 hal::paging::switch_pml4(pml4);
                 let st = if let Ok(loaded) = crate::elf::load_elf64(&elf_bytes) {
                     crate::linux_abi::set_current_process(crate::linux_abi::ProcessContext::new(
-                        200, child_vfs,
+                        child_pid as i64,
+                        child_vfs,
                     ));
                     let code = hal::syscall::enter_user_mode(
                         loaded.entry_rip,
@@ -76,8 +87,9 @@ pub fn handle_http_request(
             -2
         };
         format!(
-            "{{\"ok\":{},\"op\":\"exec\",\"exit_status\":{}}}",
+            "{{\"ok\":{},\"op\":\"exec\",\"pid\":{},\"exit_status\":{}}}",
             exit_status == 0,
+            child_pid,
             exit_status
         )
     } else {
