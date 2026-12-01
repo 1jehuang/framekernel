@@ -59,7 +59,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     assert_eq!(bp_count, 1, "expected #BP handler to run once");
 
     // Initialize physical frame allocator and 4 MiB kernel heap (1024 * 4 KiB).
-    let (total_frames, heap_pages) = hal::mm::init(boot_info, 1024);
+    let (total_frames, heap_pages) = hal::mm::init(boot_info, 8192);
     kprintln!(
         "[rust-kernel] mm init ok: {} total frames ({} MiB), {} MiB kernel heap",
         total_frames,
@@ -130,6 +130,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     kprintln!("[rust-kernel] PCIe scan ok: {} devices found", pci_count);
     assert!(pci_count > 0, "expected PCIe devices on q35/bare-metal");
     let mut nvme_found = false;
+    let mut dyn_vfs_opt: Option<vfs::CowVfs> = None;
     for dev in &pci_devs[..pci_count] {
         if let Some(info) = hal::nvme::probe_controller(dev) {
             kprintln!(
@@ -205,6 +206,25 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 // M23b: Save NVMe-mounted /bin/hello bytes for Ring 3 execution after paging::init()
                 let nvme_elf_bytes = nvme_vfs.read_file("/", "/bin/hello").unwrap();
                 assert_eq!(&*nvme_elf_bytes, NVME_HELLO_ELF);
+
+                // M24b: If LBA 100 holds a dynamic glibc rootfs tar (QEMU test), mount it into CowVfs.
+                let mut probe_sec = [0u8; 512];
+                if ctrl.read_sector(100, &mut probe_sec).is_ok() && &probe_sec[257..262] == b"ustar"
+                {
+                    let mut dvfs = vfs::CowVfs::new(16 * 1024 * 1024);
+                    if let Ok(n) = tarfs::mount_tar_from_nvme(
+                        |lba, sec| ctrl.read_sector(lba, sec),
+                        100,
+                        6000,
+                        &mut dvfs,
+                    ) {
+                        kprintln!(
+                            "[rust-kernel] M24b: mounted NVMe glibc rootfs ({} entries from LBA 100)",
+                            n
+                        );
+                        dyn_vfs_opt = Some(dvfs);
+                    }
+                }
             }
             assert!(!serial_str.is_empty(), "expected non-empty NVMe serial");
         }
@@ -421,6 +441,34 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             "[rust-kernel] M8b ok: executed ELF64 from CoW VFS in isolated PML4 {:#x} (status=0)",
             exec_pml4
         );
+
+        // M24b-c: Boot REAL dynamically linked glibc ELF64 (/bin/dyn_hello -> /lib64/ld-linux-x86-64.so.2 -> libc.so.6)
+        if let Some(dyn_vfs) = dyn_vfs_opt {
+            if let Ok(dyn_elf) = dyn_vfs.read_file("/", "/bin/dyn_hello") {
+                let dyn_pml4 = hal::paging::create_user_pml4().expect("M24b: create dyn PML4");
+                hal::paging::switch_pml4(dyn_pml4);
+                let dyn_loaded = elf::load_elf64_with_interp(&dyn_elf, &dyn_vfs, "/")
+                    .expect("M24b: load_elf64_with_interp");
+                kprintln!(
+                    "[rust-kernel] M24b: entering Ring 3 ld-linux @ {:#x} rsp={:#x}",
+                    dyn_loaded.entry_rip,
+                    dyn_loaded.user_rsp
+                );
+                linux_abi::set_current_process(linux_abi::ProcessContext::new(100, dyn_vfs));
+                let dyn_status = hal::syscall::enter_user_mode(
+                    dyn_loaded.entry_rip,
+                    dyn_loaded.user_rsp,
+                    linux_abi::handle_syscall,
+                );
+                elf::unload_elf(dyn_loaded);
+                let _ = linux_abi::take_current_process();
+                hal::paging::switch_pml4(kernel_pml4);
+                assert_eq!(dyn_status, 0, "M24b: glibc dynamic binary exited non-zero");
+                kprintln!(
+                    "[rust-kernel] M24b ok: REAL dynamically linked glibc + ld-linux-x86-64.so.2 passed (status=0)!"
+                );
+            }
+        }
     }
 
     // M6d: Safe Ethernet/IPv4/UDP net stack self-test

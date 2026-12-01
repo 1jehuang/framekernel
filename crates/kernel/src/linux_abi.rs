@@ -585,7 +585,7 @@ impl ProcessContext {
     }
 
     fn sys_openat(&mut self, dirfd: i64, path_ptr: u64, flags: u64) -> i64 {
-        if dirfd != AT_FDCWD {
+        if (dirfd as i32) != -100 {
             return -ENOSYS;
         }
         let raw = match Self::read_user_cstr(path_ptr) {
@@ -598,7 +598,7 @@ impl ProcessContext {
     }
 
     fn sys_mkdirat(&mut self, dirfd: i64, path_ptr: u64) -> i64 {
-        if dirfd != AT_FDCWD {
+        if (dirfd as i32) != -100 {
             return -ENOSYS;
         }
         let raw = match Self::read_user_cstr(path_ptr) {
@@ -612,7 +612,7 @@ impl ProcessContext {
     }
 
     fn sys_unlinkat(&mut self, dirfd: i64, path_ptr: u64) -> i64 {
-        if dirfd != AT_FDCWD {
+        if (dirfd as i32) != -100 {
             return -ENOSYS;
         }
         let raw = match Self::read_user_cstr(path_ptr) {
@@ -1085,13 +1085,17 @@ impl ProcessContext {
     }
 
     fn sys_newfstatat(&self, dirfd: i64, path_ptr: u64, stat_ptr: u64) -> i64 {
-        if dirfd != AT_FDCWD {
-            return -EINVAL;
-        }
         let path = match Self::read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
+        // glibc implements fstat(fd, &st) via newfstatat(fd, "", &st, AT_EMPTY_PATH).
+        if dirfd >= 0 && path.is_empty() {
+            return self.sys_fstat(dirfd as usize, stat_ptr);
+        }
+        if (dirfd as i32) != -100 {
+            return -EINVAL;
+        }
         let mut st = [0u8; 144];
         if self.vfs.is_dir(&self.cwd, &path) {
             let mode: u32 = 0o040755; // S_IFDIR | 0755
@@ -1136,7 +1140,14 @@ impl ProcessContext {
             }
             FdEntry::File { path, .. } => {
                 let len = self.vfs.read_file("/", path).map(|d| d.len()).unwrap_or(0) as i64;
+                let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in path.as_bytes() {
+                    ino ^= b as u64;
+                    ino = ino.wrapping_mul(0x1000_0000_01b3);
+                }
                 let mode: u32 = 0o100644; // S_IFREG
+                st[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
+                st[8..16].copy_from_slice(&(ino | 1).to_le_bytes()); // st_ino
                 st[24..28].copy_from_slice(&mode.to_le_bytes());
                 st[48..56].copy_from_slice(&len.to_le_bytes());
             }
@@ -1269,7 +1280,7 @@ impl ProcessContext {
     }
 
     fn sys_renameat2(&mut self, olddirfd: i64, old_ptr: u64, newdirfd: i64, new_ptr: u64) -> i64 {
-        if olddirfd != AT_FDCWD || newdirfd != AT_FDCWD {
+        if (olddirfd as i32) != -100 || (newdirfd as i32) != -100 {
             return -EINVAL;
         }
         let old_path = match Self::read_user_cstr(old_ptr) {

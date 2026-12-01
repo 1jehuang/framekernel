@@ -39,9 +39,11 @@ if [[ ! -f "$OVMF" ]]; then
 fi
 
 NVME_IMG="$ROOT/target/nvme-scratch.img"
-if [[ ! -f "$NVME_IMG" ]]; then
-  truncate -s 1M "$NVME_IMG"
+truncate -s 8M "$NVME_IMG"
+if [[ ! -f "$ROOT/target/dyn-rootfs.tar" ]]; then
+  "$ROOT/scripts/build-dyn-rootfs.sh" >/dev/null
 fi
+dd if="$ROOT/target/dyn-rootfs.tar" of="$NVME_IMG" bs=512 seek=100 conv=notrunc status=none
 
 set +e
 qemu-system-x86_64 \
