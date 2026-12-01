@@ -224,12 +224,12 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 if ctrl.read_sector(100, &mut probe_sec).is_ok() && &probe_sec[257..262] == b"ustar"
                 {
                     let max_tar_sectors = if heap_pages >= 131_072 {
-                        950_000
+                        1_050_000
                     } else {
                         6_000
                     };
                     let mut dvfs = vfs::CowVfs::new(if heap_pages >= 131_072 {
-                        512 * 1024 * 1024
+                        600 * 1024 * 1024
                     } else {
                         16 * 1024 * 1024
                     });
@@ -587,6 +587,38 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     dt_comp
                 );
                 assert_eq!(cstatus, 0, "M47a: rustc compile exited non-zero");
+
+                // M48b: Run unmodified upstream `cargo --version` in Ring 3!
+                if let Ok(cargo_elf) = cproc.vfs.read_file("/", "/bin/cargo") {
+                    let cargo_pml4 =
+                        hal::paging::create_user_pml4().expect("M48b: create cargo PML4");
+                    hal::paging::switch_pml4(cargo_pml4);
+                    let cargo_loaded = elf::load_elf64_with_interp_args(
+                        &cargo_elf,
+                        &cproc.vfs,
+                        "/",
+                        &["cargo", "--version"],
+                        &["LD_LIBRARY_PATH=/usr/lib", "HOME=/workspace"],
+                    )
+                    .expect("M48b: load cargo");
+                    linux_abi::set_current_process(linux_abi::ProcessContext::new(104, cproc.vfs));
+                    let tcg0 = hal::rng::rdtsc();
+                    let cg_status = hal::syscall::enter_user_mode(
+                        cargo_loaded.entry_rip,
+                        cargo_loaded.user_rsp,
+                        linux_abi::handle_syscall,
+                    );
+                    let dt_cg = hal::rng::rdtsc().wrapping_sub(tcg0);
+                    elf::unload_elf(cargo_loaded);
+                    let _ = linux_abi::take_current_process();
+                    hal::paging::switch_pml4(kernel_pml4);
+                    kprintln!(
+                        "[rust-kernel] M48b: cargo --version exited with status={} ({} cyc)",
+                        cg_status,
+                        dt_cg
+                    );
+                    assert_eq!(cg_status, 0, "M48b: cargo --version exited non-zero");
+                }
             } else if let Ok(dyn_elf) = dyn_vfs.read_file("/", "/bin/dyn_hello") {
                 let dyn_pml4 = hal::paging::create_user_pml4().expect("M24b: create dyn PML4");
                 hal::paging::switch_pml4(dyn_pml4);

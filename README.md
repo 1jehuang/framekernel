@@ -87,6 +87,7 @@ Verified via `./scripts/run-qemu.sh` (real dynamically linked `glibc` + `/lib64/
 | **`rustc --version` (cold, 355 MB `librustc_driver` + `libLLVM`)** | **~7.0 ms** (`28.2M cyc`, `status=0`) | **8.0 ms** (median, 7.7 ms min) | **1.14x faster than Linux** (21.5x speedup from demand-paged `#PF` `mmap` vs. 152 ms eager) |
 | **`rustc --version` (warm 2nd tenant, `SHARED_RO_PAGES` CAS)** | **~6.8 ms** (`27.3M cyc`, `status=0`) | **8.0 ms** (median) | **1.18x faster than Linux**, 0 frame duplication across isolated PML4s |
 | **`rustc --emit=obj -O add.rs -> add.o` (968 B ELF64)** | **~22.0 ms** (`88.0M cyc`, `status=0`) | **18.6 ms** (median, 17.2 ms min) | **1.18x of bare-metal Linux** (full multi-threaded `rustc` + MIR + LLVM `-O` codegen in Ring 3!) |
+| **`cargo 1.99.1 --version` (35 MB PIE + `glibc`)** | **~1.8 ms** (`7.3M cyc`, `status=0`) | **20.5 ms** *(via `rustup`)* | Unmodified upstream `cargo 1.99.1` running in isolated PML4 |
 
 ### Estimated Efficiency Gains (Target)
 

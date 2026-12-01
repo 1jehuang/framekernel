@@ -16,7 +16,7 @@ OVMF="/usr/share/edk2/x64/OVMF_CODE.4m.fd"
 [[ -f "$OVMF" ]] || OVMF="/usr/share/ovmf/x64/OVMF_CODE.4m.fd"
 
 NVME_IMG="$ROOT/target/nvme-rustc.img"
-truncate -s 512M "$NVME_IMG"
+truncate -s 560M "$NVME_IMG"
 dd if="$ROOT/target/rustc-rootfs.tar" of="$NVME_IMG" bs=512 seek=100 conv=notrunc status=none
 
 set +e

@@ -13,8 +13,8 @@ const PF_X: u32 = 1 << 0;
 const PF_W: u32 = 1 << 1;
 
 /// User stack top in PML4 slot 1 (completely isolated from UEFI identity map in slot 0).
-const USER_STACK_TOP: u64 = 0x0000_0080_0020_0000;
-const USER_STACK_PAGES: u64 = 4; // 16 KiB initial user stack
+const USER_STACK_TOP: u64 = 0x0000_0080_0700_0000;
+const USER_STACK_PAGES: u64 = 32; // 128 KiB initial user stack
 
 #[derive(Debug)]
 pub struct LoadedElf {

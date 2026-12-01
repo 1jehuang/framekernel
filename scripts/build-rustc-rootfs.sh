@@ -9,8 +9,10 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE/bin" "$STAGE/lib64" "$STAGE/usr/lib" "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib" "$STAGE/workspace"
 
 RUSTC_BIN="$(rustup which rustc)"
+CARGO_BIN="$(rustup which cargo)"
 SYSROOT="$(rustc --print sysroot)"
 cp -L "$RUSTC_BIN" "$STAGE/bin/rustc"
+cp -L "$CARGO_BIN" "$STAGE/bin/cargo"
 cp -L /lib64/ld-linux-x86-64.so.2 "$STAGE/lib64/ld-linux-x86-64.so.2"
 cp -L "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"/libcore-*.rlib "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/libcore.rlib"
 cp -L "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"/libcore-*.rmeta "$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib/libcore.rmeta" 2>/dev/null || true
