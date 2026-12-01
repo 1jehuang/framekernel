@@ -1356,7 +1356,7 @@ pub fn take_current_process() -> Option<ProcessContext> {
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     if args.nr == SYS_EXECVE {
-        return handle_reentrant_execve(args.a1);
+        return handle_reentrant_execve(args.a1, args.a2, args.a3);
     }
     let mut guard = CURRENT_PROC.lock();
     match guard.as_mut() {
@@ -1365,10 +1365,34 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     }
 }
 
+/// Read a NULL-terminated array of user-space C strings (for `execve` `argv`/`envp`).
+fn read_user_str_array(arr_ptr: u64, max: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if arr_ptr == 0 {
+        return out;
+    }
+    for i in 0..max {
+        let mut ptr_buf = [0u8; 8];
+        if uaccess::copy_from_user(arr_ptr + (i as u64) * 8, &mut ptr_buf).is_err() {
+            break;
+        }
+        let s_ptr = u64::from_le_bytes(ptr_buf);
+        if s_ptr == 0 {
+            break;
+        }
+        if let Ok(s) = ProcessContext::read_user_cstr(s_ptr) {
+            out.push(s);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Synchronously execute a VFS-loaded ELF64 child in its own isolated per-process PML4,
-/// with a forked CoW VFS and re-seeded CSPRNG, then restore the parent process and record
-/// the child's exit status for `wait4`.
-fn handle_reentrant_execve(path_ptr: u64) -> SyscallAction {
+/// with a forked CoW VFS, forwarded `argv`/`envp`, and re-seeded CSPRNG, then restore
+/// the parent process and record the child's exit status for `wait4`.
+fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> SyscallAction {
     let Some(mut parent) = take_current_process() else {
         return SyscallAction::Return(-ENOSYS);
     };
@@ -1379,6 +1403,14 @@ fn handle_reentrant_execve(path_ptr: u64) -> SyscallAction {
             return SyscallAction::Return(e);
         }
     };
+    let mut argv_owned = read_user_str_array(argv_ptr, 64);
+    if argv_owned.is_empty() {
+        argv_owned.push(path.clone());
+    }
+    let envp_owned = read_user_str_array(envp_ptr, 64);
+    let argv_refs: Vec<&str> = argv_owned.iter().map(|s| s.as_str()).collect();
+    let envp_refs: Vec<&str> = envp_owned.iter().map(|s| s.as_str()).collect();
+
     let elf_bytes = match parent.vfs.read_file(&parent.cwd, &path) {
         Ok(b) => b,
         Err(e) => {
@@ -1392,7 +1424,13 @@ fn handle_reentrant_execve(path_ptr: u64) -> SyscallAction {
         return SyscallAction::Return(-ENOMEM);
     };
     paging::switch_pml4(child_pml4);
-    let loaded = match crate::elf::load_elf64_with_interp(&elf_bytes, &parent.vfs, &parent.cwd) {
+    let loaded = match crate::elf::load_elf64_with_interp_args(
+        &elf_bytes,
+        &parent.vfs,
+        &parent.cwd,
+        &argv_refs,
+        &envp_refs,
+    ) {
         Ok(l) => l,
         Err(_) => {
             paging::switch_pml4(parent_pml4);
