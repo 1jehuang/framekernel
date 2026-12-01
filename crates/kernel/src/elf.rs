@@ -39,7 +39,18 @@ fn read_u64(buf: &[u8], off: usize) -> Option<u64> {
 }
 
 /// Validate and load a static x86_64 ELF64 binary into Ring 3 user pages.
+/// Load a static/PIE ELF64 binary with default `argv = ["rust-kernel"]` and empty `envp`.
 pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, &'static str> {
+    load_elf64_with_args(image, &["rust-kernel"], &[], None)
+}
+
+/// Load a static/PIE ELF64 binary with explicit `argv`, `envp`, and optional `AT_BASE` override.
+pub fn load_elf64_with_args(
+    image: &[u8],
+    argv: &[&str],
+    envp: &[&str],
+    at_base_override: Option<u64>,
+) -> Result<LoadedElf, &'static str> {
     if image.len() < 64 || image[0..4] != ELF_MAGIC {
         return Err("invalid ELF magic");
     }
@@ -162,43 +173,68 @@ pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, &'static str> {
     //   [USER_STACK_TOP - 48]  "rust-kernel\0" (argv[0] target)
     //   [user_rsp]             argc=1, argv[0], NULL, envp[0]=NULL, auxv (AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_RANDOM, AT_NULL)
     let rand_addr = USER_STACK_TOP - 32;
-    let argv0_addr = USER_STACK_TOP - 48;
     let rand_bytes: [u8; 16] = [
         0x42, 0x19, 0xa7, 0x3c, 0x88, 0xf1, 0x05, 0xd4, 0x91, 0x2b, 0x6e, 0x50, 0xc3, 0x7a, 0xe8,
         0x11,
     ];
     hal::uaccess::copy_to_user(rand_addr, &rand_bytes)
         .map_err(|_| "failed to write AT_RANDOM bytes")?;
-    hal::uaccess::copy_to_user(argv0_addr, b"rust-kernel\0")
-        .map_err(|_| "failed to write argv[0]")?;
+
+    // Write all argv and envp NUL-terminated strings below rand_addr.
+    let mut sp = rand_addr;
+    let mut argv_ptrs = Vec::with_capacity(argv.len());
+    for arg in argv {
+        let len = (arg.len() + 1) as u64;
+        sp -= len;
+        hal::uaccess::copy_to_user(sp, arg.as_bytes()).map_err(|_| "write argv")?;
+        hal::uaccess::copy_to_user(sp + arg.len() as u64, &[0u8]).map_err(|_| "write argv nul")?;
+        argv_ptrs.push(sp);
+    }
+    let mut envp_ptrs = Vec::with_capacity(envp.len());
+    for env in envp {
+        let len = (env.len() + 1) as u64;
+        sp -= len;
+        hal::uaccess::copy_to_user(sp, env.as_bytes()).map_err(|_| "write envp")?;
+        hal::uaccess::copy_to_user(sp + env.len() as u64, &[0u8]).map_err(|_| "write envp nul")?;
+        envp_ptrs.push(sp);
+    }
+    // 16-byte align before pushing [argc, argv..., 0, envp..., 0, auxv...].
+    sp &= !0xF;
 
     let phdr_vaddr = 0x0000_0080_0000_0000u64 + phoff as u64;
-    let init_stack: [u64; 20] = [
-        1,          // argc
-        argv0_addr, // argv[0]
-        0,          // argv[1] = NULL
-        0,          // envp[0] = NULL
-        3,          // AT_PHDR
-        phdr_vaddr, // phdr vaddr
-        4,          // AT_PHENT
+    let at_base = at_base_override.unwrap_or(load_bias);
+    let mut words: Vec<u64> = Vec::new();
+    words.push(argv_ptrs.len() as u64);
+    words.extend_from_slice(&argv_ptrs);
+    words.push(0);
+    words.extend_from_slice(&envp_ptrs);
+    words.push(0);
+    words.extend_from_slice(&[
+        3,
+        phdr_vaddr,
+        4,
         phentsize as u64,
-        5, // AT_PHNUM
+        5,
         phnum as u64,
-        6, // AT_PAGESZ
+        6,
         PAGE_SIZE,
-        7, // AT_BASE (0 for static ET_EXEC; load_bias for ET_DYN/PT_INTERP)
-        load_bias,
-        9, // AT_ENTRY
+        7,
+        at_base,
+        9,
         entry_rip,
-        25, // AT_RANDOM
+        25,
         rand_addr,
-        0, // AT_NULL
         0,
-    ];
-    let user_rsp = USER_STACK_TOP - 48 - (init_stack.len() as u64 * 8);
-    let mut stack_bytes = [0u8; 20 * 8];
-    for (i, word) in init_stack.iter().enumerate() {
-        stack_bytes[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+        0,
+    ]);
+    // Ensure final RSP is 16-byte aligned per System V AMD64 ABI.
+    let mut user_rsp = sp - (words.len() as u64 * 8);
+    if (user_rsp & 0xF) != 0 {
+        user_rsp -= 8;
+    }
+    let mut stack_bytes = Vec::with_capacity(words.len() * 8);
+    for w in &words {
+        stack_bytes.extend_from_slice(&w.to_le_bytes());
     }
     hal::uaccess::copy_to_user(user_rsp, &stack_bytes)
         .map_err(|_| "failed to write initial Linux auxv stack")?;
@@ -250,17 +286,24 @@ pub fn load_elf64_with_interp(
     vfs: &crate::vfs::CowVfs,
     cwd: &str,
 ) -> Result<LoadedElf, &'static str> {
+    load_elf64_with_interp_args(image, vfs, cwd, &["rust-kernel"], &[])
+}
+
+/// Load an ELF64 binary with explicit `argv` and `envp`, supporting `PT_INTERP` dynamic linking.
+pub fn load_elf64_with_interp_args(
+    image: &[u8],
+    vfs: &crate::vfs::CowVfs,
+    cwd: &str,
+    argv: &[&str],
+    envp: &[&str],
+) -> Result<LoadedElf, &'static str> {
     const INTERP_BASE: u64 = 0x0000_0080_0800_0000;
     if let Some(interp_path) = parse_interp(image) {
         let interp_bytes = vfs
             .read_file(cwd, interp_path)
             .map_err(|_| "PT_INTERP dynamic linker not found in VFS")?;
-        let mut main_loaded = load_elf64(image)?;
+        let mut main_loaded = load_elf64_with_args(image, argv, envp, Some(INTERP_BASE))?;
         let interp_loaded = load_elf64_at(&interp_bytes, Some(INTERP_BASE))?;
-        // Rewrite AT_BASE (slot 13) on the main user stack to point to INTERP_BASE.
-        let at_base_addr = main_loaded.user_rsp + 13 * 8;
-        hal::uaccess::copy_to_user(at_base_addr, &INTERP_BASE.to_le_bytes())
-            .map_err(|_| "failed to patch AT_BASE for PT_INTERP")?;
         main_loaded.mapped_pages.extend(interp_loaded.mapped_pages);
         return Ok(LoadedElf {
             entry_rip: interp_loaded.entry_rip,
@@ -268,7 +311,7 @@ pub fn load_elf64_with_interp(
             mapped_pages: main_loaded.mapped_pages,
         });
     }
-    load_elf64(image)
+    load_elf64_with_args(image, argv, envp, None)
 }
 
 /// Load a static or PIE ELF64 at an explicit `bias_override` (used for `PT_INTERP`).
