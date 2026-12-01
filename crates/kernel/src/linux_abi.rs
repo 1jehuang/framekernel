@@ -567,7 +567,7 @@ impl ProcessContext {
             SYS_MPROTECT => self.sys_mprotect(args.a1, args.a2, args.a3),
             SYS_MUNMAP => self.sys_munmap(args.a1, args.a2),
             SYS_BRK => self.sys_brk(args.a1),
-            SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK | SYS_PRLIMIT64 => 0,
+            SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK => 0,
             SYS_FCNTL => self.sys_fcntl(args.a1 as usize, args.a2, args.a3),
             SYS_STATX => self.sys_statx(args.a1 as i64, args.a2, args.a3, args.a5),
             SYS_LINK | SYS_SYMLINK => self.sys_link_copy(args.a1, args.a2),
@@ -614,7 +614,20 @@ impl ProcessContext {
             | SYS_UTIMENSAT => 0,
             SYS_UMASK => 0o022,
             SYS_GETTIMEOFDAY => self.sys_clock_gettime(args.a1),
-            SYS_GETRLIMIT => self.sys_getrlimit(args.a2),
+            SYS_GETRLIMIT => self.sys_getrlimit(args.a1, args.a2),
+            SYS_PRLIMIT64 => {
+                if args.a1 != 0 && args.a1 != self.pid as u64 {
+                    -3
+                } else if args.a2 > 15 {
+                    -EINVAL
+                } else if args.a3 != 0 {
+                    -1
+                } else if args.a4 == 0 {
+                    0
+                } else {
+                    self.sys_getrlimit(args.a2, args.a4)
+                }
+            }
             SYS_GETRUSAGE => self.sys_zero_struct(args.a2, 144),
             SYS_SYSINFO => self.sys_zero_struct(args.a1, 112),
             SYS_STATFS | SYS_FSTATFS => self.sys_statfs(args.a2),
@@ -934,6 +947,11 @@ impl ProcessContext {
             return -ENOMEM;
         }
         let is_anon = (flags & MAP_ANONYMOUS) != 0;
+        // The CoW VFS cannot yet keep writable shared file mappings coherent.
+        // Reject the request rather than acknowledge writes that will be lost.
+        if !is_anon && flags & 1 != 0 && prot & 2 != 0 {
+            return -19; // ENODEV: this filesystem cannot map the file this way
+        }
         let file_data = if !is_anon {
             let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd as usize) else {
                 return -EBADF;
@@ -1349,9 +1367,13 @@ impl ProcessContext {
         0
     }
 
-    fn sys_getrlimit(&self, rlim_ptr: u64) -> i64 {
+    fn sys_getrlimit(&self, resource: u64, rlim_ptr: u64) -> i64 {
         let mut buf = [0u8; 16];
-        let limit: u64 = 1024 * 1024 * 64;
+        let limit: u64 = match resource {
+            7 => MAX_FDS as u64,
+            0..=15 => 1024 * 1024 * 64,
+            _ => return -EINVAL,
+        };
         buf[0..8].copy_from_slice(&limit.to_le_bytes());
         buf[8..16].copy_from_slice(&limit.to_le_bytes());
         uaccess::copy_to_user(rlim_ptr, &buf)

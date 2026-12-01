@@ -89,6 +89,7 @@ rustflags = [
     "-C", "panic=abort",
     "-L", "native=/usr/lib",
     "-C", "link-arg=-pie",
+    "-C", "link-arg=--no-mmap-output-file",
     "-C", "link-arg=--sysroot=/",
     "-C", "link-arg=--dynamic-linker=/lib64/ld-linux-x86-64.so.2",
     "-C", "link-arg=/usr/lib/Scrt1.o",

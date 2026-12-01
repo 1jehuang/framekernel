@@ -57,6 +57,40 @@ pub unsafe extern "C" fn _start() -> ! {
 extern "C" fn rust_start() -> ! {
     write_str("[usertest] real rustc x86_64-unknown-linux-musl ELF64 in Ring 3!\n");
 
+    // Linux syscalls and recoverable page faults must not clobber user XMM
+    // registers, even if a Rust kernel handler uses SIMD internally.
+    let canary = [0x1122_3344_5566_7788u64, 0x99aa_bbcc_ddee_ff00];
+    let mut observed = [0u64; 2];
+    unsafe {
+        asm!(
+            "movdqu xmm0, [r8]", "syscall", "movdqu [r9], xmm0",
+            inout("rax") 39usize => _,
+            in("r8") canary.as_ptr(), in("r9") observed.as_mut_ptr(),
+            out("rcx") _, out("r11") _, out("xmm0") _,
+            options(nostack),
+        );
+    }
+    if observed != canary { exit(15); }
+    let page: isize;
+    unsafe {
+        asm!("syscall", inout("rax") 9usize => page,
+            in("rdi") 0usize, in("rsi") 4096usize, in("rdx") 3usize,
+            in("r10") 0x22usize, in("r8") usize::MAX, in("r9") 0usize,
+            out("rcx") _, out("r11") _, options(nostack));
+    }
+    if page < 0 { exit(16); }
+    unsafe {
+        asm!(
+            "movdqu xmm0, [{expected}]", "mov byte ptr [{page}], 7",
+            "movdqu [{observed}], xmm0",
+            expected = in(reg) canary.as_ptr(), page = in(reg) page as usize,
+            observed = in(reg) observed.as_mut_ptr(), out("xmm0") _, options(nostack),
+        );
+    }
+    if observed != canary { exit(17); }
+    if unsafe { syscall3(11, page as usize, 4096, 0) } != 0 { exit(18); }
+    write_str("[usertest] SSE canary preserved across syscall + demand page fault!\n");
+
     // 1. Test getrandom(2)
     let mut rnd = [0u8; 16];
     let n = unsafe { syscall3(SYS_GETRANDOM, rnd.as_mut_ptr() as usize, rnd.len(), 0) };

@@ -108,10 +108,11 @@ EOF
 STD_ARGV=(/bin/rustc /workspace/std_app.rs --edition=2021 --sysroot=/usr
   --crate-name std_app --crate-type bin -o /workspace/std_app
   -C linker=/bin/ld.lld -C linker-flavor=ld.lld
-  -C relocation-model=static -C panic=abort -L native=/usr/lib
+  -C relocation-model=pic -C panic=abort -L native=/usr/lib
+  -C link-arg=-pie -C link-arg=--no-mmap-output-file
   -C link-arg=--sysroot=/ -C link-arg=--dynamic-linker=/lib64/ld-linux-x86-64.so.2
-  -C link-arg=/usr/lib/crt1.o -C link-arg=/usr/lib/crti.o
-  -C link-arg=/usr/lib/crtbegin.o -C link-arg=/usr/lib/crtend.o
+  -C link-arg=/usr/lib/Scrt1.o -C link-arg=/usr/lib/crti.o
+  -C link-arg=/usr/lib/crtbeginS.o -C link-arg=/usr/lib/crtendS.o
   -C link-arg=/usr/lib/crtn.o)
 printf '%s\n' "${STD_ARGV[@]}" > "$STAGE/workspace/std-rustc.argv"
 printf 'std_app total=85344 buckets=8\n' > "$STAGE/workspace/std-result.expected"
@@ -192,6 +193,8 @@ pub extern "C" fn bench_kernel_workload(seed: u64) -> u64 {
     h.finish()
 }
 EOF
+
+"$ROOT/scripts/stage-cargo-fixture.sh" "$STAGE"
 
 # Direct rustc is intentionally used here, not a project build: this tests the
 # exact staged toolchain/linker ABI in an isolated root with no host libraries.

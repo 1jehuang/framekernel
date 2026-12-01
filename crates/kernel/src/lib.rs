@@ -30,6 +30,57 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use hal::{BootInfo, kprintln};
 
+/// Acceptance runner only. The real workload must produce and execute its own
+/// artifacts, not merely exit zero or print a toolchain version string.
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+fn run_build_fixture(
+    vfs: vfs::CowVfs,
+    pid: i64,
+    path: &str,
+    argv: &[&str],
+) -> (linux_abi::ProcessContext, i32) {
+    run_build_fixture_in(vfs, pid, path, argv, "/workspace")
+}
+
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+fn run_build_fixture_in(
+    vfs: vfs::CowVfs,
+    pid: i64,
+    path: &str,
+    argv: &[&str],
+    cwd: &str,
+) -> (linux_abi::ProcessContext, i32) {
+    let image = vfs.read_file("/", path).expect("fixture executable exists");
+    let previous_pml4 = hal::paging::active_pml4();
+    let pml4 = hal::paging::create_user_pml4().expect("fixture PML4");
+    hal::paging::switch_pml4(pml4);
+    let loaded = elf::load_elf64_with_interp_args(
+        &image,
+        &vfs,
+        "/",
+        argv,
+        &[
+            "LD_LIBRARY_PATH=/usr/lib",
+            "HOME=/workspace",
+            "PATH=/bin",
+            "TMPDIR=/workspace",
+            "CARGO_HOME=/workspace/cargo-home",
+            "RUSTC=/bin/rustc",
+        ],
+    )
+    .expect("load acceptance fixture");
+    let mut process = linux_abi::ProcessContext::new(pid, vfs);
+    process.cwd = String::from(cwd);
+    linux_abi::set_current_process(process);
+    kprintln!("[rust-kernel] acceptance entering {}", path);
+    let status =
+        hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, linux_abi::handle_syscall);
+    elf::unload_elf(loaded);
+    let process = linux_abi::take_current_process().expect("fixture context");
+    hal::paging::switch_pml4(previous_pml4);
+    (process, status)
+}
+
 /// Main entry point for the safe Rust core kernel.
 pub fn kmain(boot_info: &BootInfo) -> ! {
     kprintln!("[rust-kernel] boot ok (framekernel, safe core)");
@@ -144,6 +195,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     kprintln!("[rust-kernel] PCIe scan ok: {} devices found", pci_count);
     assert!(pci_count > 0, "expected PCIe devices on q35/bare-metal");
     let mut nvme_found = false;
+    #[cfg(any(target_os = "uefi", target_os = "none"))]
     let mut dyn_vfs_opt: Option<vfs::CowVfs> = None;
     for dev in &pci_devs[..pci_count] {
         if let Some(info) = hal::nvme::probe_controller(dev) {
@@ -243,12 +295,12 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 if ctrl.read_sector(100, &mut probe_sec).is_ok() && &probe_sec[257..262] == b"ustar"
                 {
                     let max_tar_sectors = if heap_pages >= 131_072 {
-                        1_300_000
+                        2_000_000
                     } else {
                         6_000
                     };
                     let mut dvfs = vfs::CowVfs::new(if heap_pages >= 131_072 {
-                        750 * 1024 * 1024
+                        950 * 1024 * 1024
                     } else {
                         16 * 1024 * 1024
                     });
@@ -663,6 +715,103 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 }
 
                 // M48b: Run unmodified upstream `cargo --version` in Ring 3!
+                if cproc.vfs.read_file("/", "/bin/spawn_probe").is_ok() {
+                    let (probe, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        110,
+                        "/bin/spawn_probe",
+                        &["/bin/spawn_probe"],
+                    );
+                    assert_eq!(status, 0, "subprocess capture probe failed");
+                    cproc.vfs = probe.vfs;
+                    kprintln!(
+                        "[rust-kernel] spawn acceptance: Command::output cargo --version passed"
+                    );
+                }
+                if let Ok(argv_file) = cproc.vfs.read_file("/", "/workspace/std-rustc.argv") {
+                    let argv_text = core::str::from_utf8(&argv_file).expect("UTF-8 compiler argv");
+                    let argv: Vec<&str> = argv_text.lines().collect();
+                    assert_eq!(argv.first(), Some(&"/bin/rustc"));
+                    let (compiled, status) =
+                        run_build_fixture(cproc.vfs.fork(), 111, "/bin/rustc", &argv);
+                    assert_eq!(status, 0, "std executable compile/link failed");
+                    let executable = compiled
+                        .vfs
+                        .read_file("/", "/workspace/std_app")
+                        .expect("linker must produce std_app");
+                    assert!(executable.len() >= 64, "truncated executable");
+                    assert_eq!(&executable[..6], b"\x7fELF\x02\x01");
+                    assert!(matches!(
+                        u16::from_le_bytes([executable[16], executable[17]]),
+                        2 | 3
+                    ));
+                    assert_eq!(u16::from_le_bytes([executable[18], executable[19]]), 62);
+                    let (ran, status) = run_build_fixture(
+                        compiled.vfs,
+                        112,
+                        "/workspace/std_app",
+                        &["/workspace/std_app"],
+                    );
+                    assert_eq!(status, 0, "guest-linked std executable failed");
+                    let expected = ran
+                        .vfs
+                        .read_file("/", "/workspace/std-result.expected")
+                        .unwrap();
+                    let actual = ran
+                        .vfs
+                        .read_file("/", "/workspace/std-result.txt")
+                        .expect("std executable did not write its result");
+                    assert_eq!(&*actual, &*expected, "std result mismatch");
+                    cproc.vfs = ran.vfs;
+                    kprintln!(
+                        "[rust-kernel] linked std acceptance: compile + link + run + exact result passed ({} B ELF)",
+                        executable.len()
+                    );
+                }
+                if cproc
+                    .vfs
+                    .read_file("/", "/workspace/cargo-build.argv")
+                    .is_ok()
+                {
+                    let (mut built, status) = run_build_fixture_in(
+                        cproc.vfs.fork(),
+                        120,
+                        "/bin/cargo",
+                        &[
+                            "/bin/cargo",
+                            "build",
+                            "--offline",
+                            "--locked",
+                            "--jobs",
+                            "1",
+                            "--package",
+                            "cargo-fixture",
+                        ],
+                        "/workspace/cargo-fixture",
+                    );
+                    assert_eq!(status, 0, "offline Cargo build failed");
+                    let (ran, status) = run_build_fixture_in(
+                        built.vfs.fork(),
+                        121,
+                        "/workspace/cargo-target/debug/cargo-fixture",
+                        &["/workspace/cargo-target/debug/cargo-fixture"],
+                        "/workspace/cargo-fixture",
+                    );
+                    assert_eq!(status, 0, "Cargo-built executable failed");
+                    let actual = ran
+                        .vfs
+                        .read_file("/", "/workspace/cargo-result.txt")
+                        .expect("Cargo fixture result");
+                    let expected = ran
+                        .vfs
+                        .read_file("/", "/workspace/cargo-result.expected")
+                        .unwrap();
+                    assert_eq!(&*actual, &*expected);
+                    cproc.vfs = ran.vfs;
+                    kprintln!(
+                        "[rust-kernel] offline Cargo acceptance: path dependency + build.rs + executable + exact result passed"
+                    );
+                }
                 if let Ok(cargo_elf) = cproc.vfs.read_file("/", "/bin/cargo") {
                     let cargo_pml4 =
                         hal::paging::create_user_pml4().expect("M48b: create cargo PML4");
