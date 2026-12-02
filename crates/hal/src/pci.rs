@@ -153,6 +153,32 @@ mod x86_64 {
         }
     }
 
+    /// Enable MSI-X with the function-wide mask set (no interrupt can be delivered).
+    /// Some devices (AWS ENA) refuse I/O completion queues unless MSI-X is enabled.
+    /// Returns the table size, or `None` without an MSI-X capability.
+    pub fn enable_msix_masked(d: &PciDevice) -> Option<u16> {
+        // SAFETY: Walks the standard capability list of a present function and sets
+        // MSI-X Enable + Function Mask (bits 15/14 of Message Control) only.
+        unsafe {
+            if (config_read_u32(d.bus, d.dev, d.func, 0x04) >> 16) & 0x10 == 0 {
+                return None;
+            }
+            let mut ptr = (config_read_u32(d.bus, d.dev, d.func, 0x34) & 0xFC) as u8;
+            for _ in 0..48 {
+                if ptr < 0x40 {
+                    return None;
+                }
+                let hdr = config_read_u32(d.bus, d.dev, d.func, ptr);
+                if hdr & 0xFF == 0x11 {
+                    config_write_u32(d.bus, d.dev, d.func, ptr, hdr | (0xC000 << 16));
+                    return Some((((hdr >> 16) & 0x7FF) + 1) as u16);
+                }
+                ptr = ((hdr >> 8) & 0xFC) as u8;
+            }
+            None
+        }
+    }
+
     /// Program memory BAR `idx` of `d` with `addr` (64-bit BARs also write the high
     /// dword) and update `d.bar0` when `idx == 0`. Decode is off while writing.
     pub fn assign_bar(d: &mut PciDevice, idx: u8, addr: u64) {
@@ -260,6 +286,19 @@ pub fn read_config(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     {
         let _ = (bus, dev, func, offset);
         0xFFFF_FFFF
+    }
+}
+
+/// Enable MSI-X fully masked (see the x86_64 backend); `None` if absent.
+pub fn enable_msix_masked(d: &PciDevice) -> Option<u16> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::enable_msix_masked(d)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = d;
+        None
     }
 }
 

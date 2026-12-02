@@ -81,6 +81,30 @@ static LAST_ADMIN_FAILURE: core::sync::atomic::AtomicU32 = core::sync::atomic::A
 static DEV_SUPPORTED_FEATURES: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 
+/// Per-attempt CREATE_CQ diagnostics: `irq << 28 | vector << 24 | status << 16 | ext`.
+static CQ_ATTEMPTS: [core::sync::atomic::AtomicU32; 8] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 8];
+static CQ_ATTEMPT_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static MSIX_TABLE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Failed CREATE_CQ attempts as `(irq << 4 | vector, status, extended_status)`, the
+/// count, and the MSI-X table size (0 = no MSI-X capability).
+pub fn cq_attempts() -> ([(u8, u8, u16); 8], usize, u32) {
+    let mut out = [(0, 0, 0); 8];
+    let n = CQ_ATTEMPT_N
+        .load(core::sync::atomic::Ordering::Relaxed)
+        .min(8);
+    for (i, o) in out.iter_mut().enumerate().take(n) {
+        let v = CQ_ATTEMPTS[i].load(core::sync::atomic::Ordering::Relaxed);
+        *o = ((v >> 24) as u8, (v >> 16) as u8, v as u16);
+    }
+    (
+        out,
+        n,
+        MSIX_TABLE.load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// `(opcode, status, feature_id)` of the last failed ENA admin command, if any.
 pub fn last_admin_failure() -> Option<(u8, u8, u8)> {
     let v = LAST_ADMIN_FAILURE.load(core::sync::atomic::Ordering::Relaxed);
@@ -319,9 +343,11 @@ pub fn admin_create_cq_irq(
     cq_phys: u64,
     depth: u16,
     entry_size: usize,
+    msix_vector: u32,
 ) -> AdminEntry {
     let mut e = admin_create_cq(cmd_id, phase, cq_phys, depth, entry_size);
     e[4] = 1 << 5;
+    e[8..12].copy_from_slice(&msix_vector.to_le_bytes());
     e
 }
 
@@ -606,6 +632,18 @@ impl Ena {
                     return Err("ENA admin completion id mismatch");
                 }
                 if c.status != 0 {
+                    if entry[2] == ADMIN_CREATE_CQ {
+                        let i = CQ_ATTEMPT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        if i < 8 {
+                            CQ_ATTEMPTS[i].store(
+                                ((entry[4] as u32 >> 5) & 1) << 28
+                                    | (entry[8] as u32 & 0xf) << 24
+                                    | (c.status as u32) << 16
+                                    | get_u16(&c.raw, 4) as u32,
+                                core::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                    }
                     LAST_ADMIN_FAILURE.store(
                         diag | (c.status as u32) << 16,
                         core::sync::atomic::Ordering::Relaxed,
@@ -634,6 +672,10 @@ impl Ena {
     pub fn init(info: &EnaInfo) -> Result<Self, &'static str> {
         crate::iommu::attach(&info.pci)?;
         crate::pci::enable_bus_master(&info.pci);
+        MSIX_TABLE.store(
+            crate::pci::enable_msix_masked(&info.pci).map_or(0, |n| n as u32),
+            core::sync::atomic::Ordering::Relaxed,
+        );
         let mut tx_bufs = [PhysFrame::from_raw(0); BUF_FRAMES];
         let mut rx_bufs = [PhysFrame::from_raw(0); BUF_FRAMES];
         for f in tx_bufs.iter_mut().chain(rx_bufs.iter_mut()) {
@@ -717,7 +759,10 @@ impl Ena {
         let c = nic
             .admin(|id, ph| admin_create_cq(id, ph, tx_cq_phys, depth, tx_cq_sz))
             .or_else(|_| {
-                nic.admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz))
+                nic.admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz, 1))
+            })
+            .or_else(|_| {
+                nic.admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz, 0))
             })?;
         let (tx_cq_idx, _, tx_cq_db) = parse_create_cq_resp(&c);
         let c = nic.admin(|id, ph| admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth))?;
@@ -729,7 +774,10 @@ impl Ena {
         let c = nic
             .admin(|id, ph| admin_create_cq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE))
             .or_else(|_| {
-                nic.admin(|id, ph| admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE))
+                nic.admin(|id, ph| admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE, 1))
+            })
+            .or_else(|_| {
+                nic.admin(|id, ph| admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE, 0))
             })?;
         let (rx_cq_idx, _, rx_cq_db) = parse_create_cq_resp(&c);
         let c = nic.admin(|id, ph| admin_create_sq(id, ph, false, rx_cq_idx, rx_sq_phys, depth))?;

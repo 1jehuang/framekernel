@@ -576,12 +576,17 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     );
                     ena_external_http_test(nic);
                 }
-                Err(e) => kprintln!(
-                    "[rust-kernel] ENA init FAILED: {} (last admin failure opcode/status/feature={:?}, supported_features={:#x})",
-                    e,
-                    hal::ena::last_admin_failure(),
-                    hal::ena::supported_features()
-                ),
+                Err(e) => {
+                    let (att, n, msix) = hal::ena::cq_attempts();
+                    kprintln!(
+                        "[rust-kernel] ENA init FAILED: {} (last admin failure opcode/status/feature={:?}, supported_features={:#x}, msix_table={}, cq attempts (irq<<4|vec, status, ext)={:?})",
+                        e,
+                        hal::ena::last_admin_failure(),
+                        hal::ena::supported_features(),
+                        msix,
+                        &att[..n]
+                    );
+                }
             }
         }
     }
