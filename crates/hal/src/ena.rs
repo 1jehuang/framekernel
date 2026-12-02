@@ -1,9 +1,28 @@
 //! AWS Elastic Network Adapter (ENA) bare-metal PCIe driver (`crates/hal`).
 //!
 //! Targets Amazon Nitro `.metal` ENA NICs (PCI vendor `0x1d0f`, devices `0xec20`/`0xec21`).
-//! Implements BAR0 MMIO register probing, device reset, and Admin Queue (AQ/ACQ)
-//! DMA ring initialization.
+//!
+//! Layouts and register offsets follow the upstream Linux `ena_com` definitions
+//! (`ena_regs_defs.h`, `ena_admin_defs.h`, `ena_eth_io_defs.h`):
+//!
+//! * BAR0 register probing with readless MMIO reads (the device DMAs register values
+//!   into a host response buffer, which Nitro uses by default).
+//! * Device reset, Admin Queue / Admin Completion Queue / AENQ setup.
+//! * `GET_FEATURE(DEVICE_ATTRIBUTES)` for the MAC, `SET_FEATURE(MTU)`.
+//! * One host-placement TX queue and one RX queue (`CREATE_CQ` + `CREATE_SQ`), polled
+//!   (no MSI-X), with real descriptor DMA: frames are copied into driver-owned DMA
+//!   buffers, posted via 16-byte SQ descriptors with phase bits, and reclaimed from
+//!   completion queues by phase.
+//!
+//! All descriptor encoding and ring cursor/phase logic is pure and host-tested below,
+//! including a simulated device that consumes and completes descriptors across wraps.
 
+#![cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
+    allow(dead_code, unused_imports)
+)]
+
+use crate::mm::PhysFrame;
 use crate::pci::PciDevice;
 
 /// Amazon Web Services PCI Vendor ID.
@@ -12,21 +31,85 @@ pub const AWS_VENDOR_ID: u16 = 0x1d0f;
 pub const ENA_DEV_PF: u16 = 0xec20;
 pub const ENA_DEV_VF: u16 = 0xec21;
 
-// ENA MMIO register offsets (BAR0)
-const ENA_REG_VERSION: usize = 0x00;
-const ENA_REG_CONTROLLER_VERSION: usize = 0x04;
-const ENA_REG_CAPS: usize = 0x08;
-const ENA_REG_AQ_BASE_LO: usize = 0x10;
-const ENA_REG_AQ_BASE_HI: usize = 0x14;
-const ENA_REG_AQ_CAPS: usize = 0x18;
-const ENA_REG_ACQ_BASE_LO: usize = 0x20;
-const ENA_REG_ACQ_BASE_HI: usize = 0x24;
-const ENA_REG_ACQ_CAPS: usize = 0x28;
-const ENA_REG_DEV_CTL: usize = 0x54;
-const ENA_REG_DEV_STS: usize = 0x58;
+// ENA MMIO register offsets (BAR0), from `ena_regs_defs.h`.
+pub const REG_VERSION: usize = 0x00;
+pub const REG_CONTROLLER_VERSION: usize = 0x04;
+pub const REG_CAPS: usize = 0x08;
+pub const REG_AQ_BASE_LO: usize = 0x10;
+pub const REG_AQ_BASE_HI: usize = 0x14;
+pub const REG_AQ_CAPS: usize = 0x18;
+pub const REG_ACQ_BASE_LO: usize = 0x20;
+pub const REG_ACQ_BASE_HI: usize = 0x24;
+pub const REG_ACQ_CAPS: usize = 0x28;
+pub const REG_AQ_DB: usize = 0x2c;
+pub const REG_AENQ_CAPS: usize = 0x34;
+pub const REG_AENQ_BASE_LO: usize = 0x38;
+pub const REG_AENQ_BASE_HI: usize = 0x3c;
+pub const REG_AENQ_HEAD_DB: usize = 0x40;
+pub const REG_INTR_MASK: usize = 0x4c;
+pub const REG_DEV_CTL: usize = 0x54;
+pub const REG_DEV_STS: usize = 0x58;
+pub const REG_MMIO_REG_READ: usize = 0x5c;
+pub const REG_MMIO_RESP_LO: usize = 0x60;
+pub const REG_MMIO_RESP_HI: usize = 0x64;
 
-/// ENA I/O ring depth (power of 2 for zero-cost masking).
+pub const DEV_STS_READY: u32 = 1 << 0;
+pub const DEV_STS_RESET_IN_PROGRESS: u32 = 1 << 3;
+pub const DEV_CTL_RESET: u32 = 1 << 0;
+/// `ENA_REGS_RESET_NORMAL` reset reason placed in DEV_CTL[31:28].
+const RESET_REASON_NORMAL: u32 = 0;
+
+/// Admin queue opcodes (`enum ena_admin_aq_opcode`).
+pub const ADMIN_CREATE_SQ: u8 = 1;
+pub const ADMIN_DESTROY_SQ: u8 = 2;
+pub const ADMIN_CREATE_CQ: u8 = 3;
+pub const ADMIN_DESTROY_CQ: u8 = 4;
+pub const ADMIN_GET_FEATURE: u8 = 8;
+pub const ADMIN_SET_FEATURE: u8 = 9;
+
+/// Feature IDs (`enum ena_admin_aq_feature_id`).
+pub const FEATURE_DEVICE_ATTRIBUTES: u8 = 1;
+pub const FEATURE_MTU: u8 = 14;
+
+/// Admin queue geometry (64-byte entries).
+pub const ADMIN_ENTRY_SIZE: usize = 64;
+pub const ADMIN_QUEUE_DEPTH: u16 = 32;
+pub const AENQ_DEPTH: u16 = 16;
+
+/// I/O ring depth (power of 2, free-running u16 counters are masked with depth-1).
 pub const ENA_RING_DEPTH: usize = 64;
+/// Per-descriptor packet buffer size. MTU is forced to 1500 so frames fit one buffer.
+pub const BUF_SIZE: usize = 2048;
+pub const ENA_MTU: u32 = 1500;
+const BUFS_PER_FRAME: usize = 4096 / BUF_SIZE;
+const BUF_FRAMES: usize = ENA_RING_DEPTH / BUFS_PER_FRAME;
+
+pub const TX_DESC_SIZE: usize = 16;
+pub const TX_CDESC_SIZE: usize = 8;
+pub const RX_DESC_SIZE: usize = 16;
+pub const RX_CDESC_SIZE: usize = 16;
+
+const DIRECTION_TX: u8 = 1;
+const DIRECTION_RX: u8 = 2;
+const PLACEMENT_HOST: u8 = 1;
+const COMPLETION_POLICY_DESC: u8 = 0;
+
+// TX descriptor bits (`ena_eth_io_tx_desc`).
+const TX_LEN_REQ_ID_HI_SHIFT: u32 = 16;
+const TX_LEN_PHASE: u32 = 1 << 24;
+const TX_LEN_FIRST: u32 = 1 << 26;
+const TX_LEN_LAST: u32 = 1 << 27;
+const TX_LEN_COMP_REQ: u32 = 1 << 28;
+const TX_META_REQ_ID_LO_SHIFT: u32 = 22;
+// RX descriptor ctrl bits (`ena_eth_io_rx_desc`).
+const RX_CTRL_PHASE: u8 = 1 << 0;
+const RX_CTRL_FIRST: u8 = 1 << 2;
+const RX_CTRL_LAST: u8 = 1 << 3;
+const RX_CTRL_COMP_REQ: u8 = 1 << 4;
+// RX completion status bits (`ena_eth_io_rx_cdesc_base`).
+const RX_CDESC_PHASE: u32 = 1 << 24;
+const RX_CDESC_FIRST: u32 = 1 << 26;
+const RX_CDESC_LAST: u32 = 1 << 27;
 
 /// Pure-logic ENA TX/RX ring state (Kani-verifiable index & bounds invariants).
 #[derive(Clone, Copy, Debug)]
@@ -77,9 +160,213 @@ impl EnaRingState {
     }
 }
 
+/// Free-running u16 ring cursor (SQ tail or CQ head) with ENA phase semantics:
+/// phase starts at 1 and flips each time the counter wraps past `depth`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingCursor {
+    pub counter: u16,
+    pub depth: u16,
+}
+
+impl RingCursor {
+    /// `depth` must be a power of two no larger than 32768.
+    pub const fn new(depth: u16) -> Self {
+        Self { counter: 0, depth }
+    }
+    #[inline]
+    pub const fn slot(&self) -> usize {
+        (self.counter & (self.depth - 1)) as usize
+    }
+    #[inline]
+    pub const fn phase(&self) -> bool {
+        (self.counter / self.depth) & 1 == 0
+    }
+    #[inline]
+    pub fn advance(&mut self) {
+        self.counter = self.counter.wrapping_add(1);
+    }
+}
+
+/// Encode an `ena_common_mem_addr` (u32 low, u16 high, u16 reserved) at `out[off..off+8]`.
+#[inline]
+fn put_mem_addr(out: &mut [u8], off: usize, addr: u64) {
+    out[off..off + 4].copy_from_slice(&(addr as u32).to_le_bytes());
+    out[off + 4..off + 6].copy_from_slice(&((addr >> 32) as u16).to_le_bytes());
+    out[off + 6..off + 8].copy_from_slice(&[0, 0]);
+}
+
+#[inline]
+fn get_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+#[inline]
+fn get_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// Encode a host-placement TX descriptor (single buffer, first+last, completion requested).
+pub fn encode_tx_desc(addr: u64, len: u16, req_id: u16, phase: bool) -> [u8; TX_DESC_SIZE] {
+    let len_ctrl = len as u32
+        | (((req_id as u32) >> 10) & 0x3f) << TX_LEN_REQ_ID_HI_SHIFT
+        | TX_LEN_FIRST
+        | TX_LEN_LAST
+        | TX_LEN_COMP_REQ
+        | if phase { TX_LEN_PHASE } else { 0 };
+    let meta_ctrl = ((req_id as u32) & 0x3ff) << TX_META_REQ_ID_LO_SHIFT;
+    // buff_addr_hi_hdr_sz: addr bits [47:32] in [15:0], header_length (0 in host mode) in [31:24].
+    let hi = ((addr >> 32) as u32) & 0xffff;
+    let mut d = [0u8; TX_DESC_SIZE];
+    d[0..4].copy_from_slice(&len_ctrl.to_le_bytes());
+    d[4..8].copy_from_slice(&meta_ctrl.to_le_bytes());
+    d[8..12].copy_from_slice(&(addr as u32).to_le_bytes());
+    d[12..16].copy_from_slice(&hi.to_le_bytes());
+    d
+}
+
+/// Decode a TX completion (`ena_eth_io_tx_cdesc`): `Some(req_id)` once its phase matches.
+pub fn decode_tx_cdesc(c: &[u8; TX_CDESC_SIZE], phase: bool) -> Option<u16> {
+    if ((c[3] & 1) != 0) != phase {
+        return None;
+    }
+    Some(get_u16(c, 0))
+}
+
+/// Encode an RX buffer descriptor (`ena_eth_io_rx_desc`).
+pub fn encode_rx_desc(addr: u64, len: u16, req_id: u16, phase: bool) -> [u8; RX_DESC_SIZE] {
+    let mut d = [0u8; RX_DESC_SIZE];
+    d[0..2].copy_from_slice(&len.to_le_bytes());
+    d[3] = RX_CTRL_FIRST | RX_CTRL_LAST | RX_CTRL_COMP_REQ | if phase { RX_CTRL_PHASE } else { 0 };
+    d[4..6].copy_from_slice(&req_id.to_le_bytes());
+    d[8..12].copy_from_slice(&(addr as u32).to_le_bytes());
+    d[12..14].copy_from_slice(&((addr >> 32) as u16).to_le_bytes());
+    d
+}
+
+/// Decoded RX completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RxCompletion {
+    pub req_id: u16,
+    pub len: u16,
+    pub first: bool,
+    pub last: bool,
+}
+
+/// Decode an RX completion (`ena_eth_io_rx_cdesc_base`) once its phase matches.
+pub fn decode_rx_cdesc(c: &[u8; RX_CDESC_SIZE], phase: bool) -> Option<RxCompletion> {
+    let status = get_u32(c, 0);
+    if ((status & RX_CDESC_PHASE) != 0) != phase {
+        return None;
+    }
+    Some(RxCompletion {
+        len: get_u16(c, 4),
+        req_id: get_u16(c, 6),
+        first: status & RX_CDESC_FIRST != 0,
+        last: status & RX_CDESC_LAST != 0,
+    })
+}
+
+/// 64-byte admin queue entry builder.
+pub type AdminEntry = [u8; ADMIN_ENTRY_SIZE];
+
+fn admin_common(cmd_id: u16, opcode: u8, phase: bool) -> AdminEntry {
+    let mut e = [0u8; ADMIN_ENTRY_SIZE];
+    e[0..2].copy_from_slice(&(cmd_id & 0x0fff).to_le_bytes());
+    e[2] = opcode;
+    e[3] = phase as u8;
+    e
+}
+
+/// `ena_admin_aq_create_cq_cmd` (polled: interrupt mode disabled).
+pub fn admin_create_cq(
+    cmd_id: u16,
+    phase: bool,
+    cq_phys: u64,
+    depth: u16,
+    entry_size: usize,
+) -> AdminEntry {
+    let mut e = admin_common(cmd_id, ADMIN_CREATE_CQ, phase);
+    e[4] = 0; // cq_caps_1: interrupt_mode_enabled = 0
+    e[5] = ((entry_size / 4) as u8) & 0x1f;
+    e[6..8].copy_from_slice(&depth.to_le_bytes());
+    put_mem_addr(&mut e, 12, cq_phys);
+    e
+}
+
+/// `ena_admin_aq_create_sq_cmd` with host placement and per-descriptor completions.
+pub fn admin_create_sq(
+    cmd_id: u16,
+    phase: bool,
+    is_tx: bool,
+    cq_idx: u16,
+    sq_phys: u64,
+    depth: u16,
+) -> AdminEntry {
+    let mut e = admin_common(cmd_id, ADMIN_CREATE_SQ, phase);
+    e[4] = (if is_tx { DIRECTION_TX } else { DIRECTION_RX }) << 5;
+    e[6] = PLACEMENT_HOST | (COMPLETION_POLICY_DESC << 4);
+    e[7] = 1; // is_physically_contiguous
+    e[8..10].copy_from_slice(&cq_idx.to_le_bytes());
+    e[10..12].copy_from_slice(&depth.to_le_bytes());
+    put_mem_addr(&mut e, 12, sq_phys);
+    e
+}
+
+/// `ena_admin_get_feat_cmd` for `feature_id` (current values, inline response).
+pub fn admin_get_feature(cmd_id: u16, phase: bool, feature_id: u8) -> AdminEntry {
+    let mut e = admin_common(cmd_id, ADMIN_GET_FEATURE, phase);
+    e[17] = feature_id;
+    e
+}
+
+/// `ena_admin_set_feat_cmd` for MTU.
+pub fn admin_set_mtu(cmd_id: u16, phase: bool, mtu: u32) -> AdminEntry {
+    let mut e = admin_common(cmd_id, ADMIN_SET_FEATURE, phase);
+    e[17] = FEATURE_MTU;
+    e[20..24].copy_from_slice(&mtu.to_le_bytes());
+    e
+}
+
+/// Decoded admin completion (`ena_admin_acq_common_desc` + raw body).
+#[derive(Clone, Copy, Debug)]
+pub struct AdminCompletion {
+    pub cmd_id: u16,
+    pub status: u8,
+    pub raw: AdminEntry,
+}
+
+pub fn decode_acq_entry(e: &AdminEntry, phase: bool) -> Option<AdminCompletion> {
+    if ((e[3] & 1) != 0) != phase {
+        return None;
+    }
+    Some(AdminCompletion {
+        cmd_id: get_u16(e, 0) & 0x0fff,
+        status: e[2],
+        raw: *e,
+    })
+}
+
+/// Response fields of `CREATE_SQ`: (sq_idx, sq_doorbell_offset).
+pub fn parse_create_sq_resp(c: &AdminCompletion) -> (u16, u32) {
+    (get_u16(&c.raw, 8), get_u32(&c.raw, 12))
+}
+
+/// Response fields of `CREATE_CQ`: (cq_idx, actual_depth, cq_head_db_register_offset).
+pub fn parse_create_cq_resp(c: &AdminCompletion) -> (u16, u16, u32) {
+    (get_u16(&c.raw, 8), get_u16(&c.raw, 10), get_u32(&c.raw, 16))
+}
+
+/// MAC address from a `GET_FEATURE(DEVICE_ATTRIBUTES)` response.
+pub fn parse_dev_attr_mac(c: &AdminCompletion) -> [u8; 6] {
+    let mut m = [0u8; 6];
+    m.copy_from_slice(&c.raw[32..38]);
+    m
+}
+
 /// Probed AWS ENA controller info.
 #[derive(Clone, Copy, Debug)]
 pub struct EnaInfo {
+    pub pci: PciDevice,
     /// Informational copy of BAR0. Never used for MMIO: mutating it cannot
     /// redirect device register writes.
     pub bar0: u64,
@@ -94,14 +381,28 @@ pub struct EnaInfo {
 
 #[inline]
 fn mmio_read32(base: u64, offset: usize) -> u32 {
-    // SAFETY: Caller verified `base` is a valid ENA BAR0 MMIO region.
-    unsafe { core::ptr::read_volatile((base as usize + offset) as *const u32) }
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    // SAFETY: Caller verified `base` is a valid, identity-mapped ENA BAR0 MMIO region and
+    // every offset used by this driver is an aligned register below 0x100.
+    unsafe {
+        core::ptr::read_volatile((base as usize + offset) as *const u32)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (base, offset);
+        0
+    }
 }
 
 #[inline]
 fn mmio_write32(base: u64, offset: usize, val: u32) {
-    // SAFETY: Caller verified `base` is a valid ENA BAR0 MMIO region.
-    unsafe { core::ptr::write_volatile((base as usize + offset) as *mut u32, val) }
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    // SAFETY: Same BAR0/offset invariant as `mmio_read32`.
+    unsafe {
+        core::ptr::write_volatile((base as usize + offset) as *mut u32, val)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = (base, offset, val);
 }
 
 /// Probe an AWS ENA PCIe device from the enumerated PCI bus.
@@ -109,10 +410,11 @@ pub fn probe(dev: &PciDevice) -> Option<EnaInfo> {
     if !dev.is_aws_ena() || dev.bar0 == 0 {
         return None;
     }
-    let ver = mmio_read32(dev.bar0, ENA_REG_VERSION);
-    let ctrl_ver = mmio_read32(dev.bar0, ENA_REG_CONTROLLER_VERSION);
-    let caps = mmio_read32(dev.bar0, ENA_REG_CAPS);
+    let ver = mmio_read32(dev.bar0, REG_VERSION);
+    let ctrl_ver = mmio_read32(dev.bar0, REG_CONTROLLER_VERSION);
+    let caps = mmio_read32(dev.bar0, REG_CAPS);
     Some(EnaInfo {
+        pci: *dev,
         bar0: dev.bar0,
         mmio: dev.bar0,
         version_major: ((ver >> 8) & 0xff) as u8,
@@ -122,400 +424,698 @@ pub fn probe(dev: &PciDevice) -> Option<EnaInfo> {
     })
 }
 
-/// Reset the controller and program the AQ/ACQ base addresses. Private: the
-/// addresses must name HAL-owned DMA frames (see `EnaAdminQueues`).
-fn program_admin_queues(info: &EnaInfo, aq_phys: u64, acq_phys: u64) -> Result<(), &'static str> {
-    // Trigger device reset (bit 0 of DEV_CTL) and wait for DEV_STS bit 0 (ready) to clear.
-    mmio_write32(info.mmio, ENA_REG_DEV_CTL, 1);
-    for _ in 0..100_000 {
-        if (mmio_read32(info.mmio, ENA_REG_DEV_STS) & 1) == 0 {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    mmio_write32(info.mmio, ENA_REG_DEV_CTL, 0);
-
-    mmio_write32(info.mmio, ENA_REG_AQ_BASE_LO, aq_phys as u32);
-    mmio_write32(info.mmio, ENA_REG_AQ_BASE_HI, (aq_phys >> 32) as u32);
-    mmio_write32(info.mmio, ENA_REG_AQ_CAPS, ENA_AQ_CAPS);
-
-    mmio_write32(info.mmio, ENA_REG_ACQ_BASE_LO, acq_phys as u32);
-    mmio_write32(info.mmio, ENA_REG_ACQ_BASE_HI, (acq_phys >> 32) as u32);
-    mmio_write32(info.mmio, ENA_REG_ACQ_CAPS, ENA_AQ_CAPS);
-
-    Ok(())
-}
-
-/// Admin queue depth (entries) and entry size (bytes).
-pub const ENA_AQ_DEPTH: usize = 32;
-pub const ENA_AQ_ENTRY_SIZE: usize = 64;
-const ENA_AQ_CAPS: u32 = ((ENA_AQ_ENTRY_SIZE as u32) << 16) | ENA_AQ_DEPTH as u32;
-/// Depth used for the HAL-created TX/RX I/O queues (16-byte entries, one 4 KiB frame).
-pub const ENA_IO_QUEUE_DEPTH: u16 = 64;
-
-/// Byte offset of admin slot `tail` inside the 4 KiB admin-queue frame.
-/// Always `< 4096 - 64`-bounded and 64-byte aligned (proved below).
+/// Byte offset of admin slot `counter` inside its 4 KiB AQ/ACQ frame.
+/// Always 64-byte aligned with `off + 64 <= 4096` (proved below).
 #[inline]
-pub const fn admin_slot_offset(tail: u16) -> usize {
-    ((tail as usize) & (ENA_AQ_DEPTH - 1)) * ENA_AQ_ENTRY_SIZE
+pub const fn admin_slot_offset(counter: u16) -> usize {
+    ((counter as usize) & (ADMIN_QUEUE_DEPTH as usize - 1)) * ADMIN_ENTRY_SIZE
 }
 
-/// Size of the BAR0 window the HAL will write doorbells into.
+/// Size of the BAR0 window the HAL will write I/O doorbells into.
 pub const ENA_DOORBELL_WINDOW: usize = 0x4000;
 
-/// Admission for a doorbell register offset: 4-byte aligned, inside the
-/// doorbell window and not one of the control registers below `0x1000`
-/// (except the admin-queue doorbell, which the HAL rings itself).
+/// Admission for a device-reported doorbell register offset: 4-byte aligned, inside the
+/// doorbell window and not one of the control registers below `0x1000`.
 #[inline]
 pub const fn doorbell_offset_admitted(offset: usize) -> bool {
     offset.is_multiple_of(4) && offset >= 0x1000 && offset <= ENA_DOORBELL_WINDOW - 4
 }
 
-/// A 4 KiB DMA frame permanently owned by an ENA queue. Not `Clone`/`Copy` and
-/// never exposed, so safe code cannot alias it or hand it to another owner.
-/// Frames are intentionally never returned to the allocator: there is no
-/// device-quiesce/reset-completion proof yet, so freeing could let the device
-/// DMA into memory reissued to another tenant (P0.6).
-#[derive(Debug)]
-struct DmaFrame(crate::mm::PhysFrame);
+/// Byte offset of I/O ring slot `counter` for `entry` sized descriptors (`depth` entries).
+#[inline]
+pub const fn io_slot_offset(counter: u16, entry: usize) -> usize {
+    ((counter as usize) & (ENA_RING_DEPTH - 1)) * entry
+}
 
-impl DmaFrame {
-    fn alloc() -> Result<Self, &'static str> {
+#[inline]
+fn buf_addr(frames: &[PhysFrame; BUF_FRAMES], i: usize) -> u64 {
+    frames[i / BUFS_PER_FRAME].addr + ((i % BUFS_PER_FRAME) * BUF_SIZE) as u64
+}
+
+/// Live polled ENA NIC with one TX and one RX host-placement queue.
+///
+/// DMA frames are intentionally never returned to the allocator: there is no
+/// device-quiesce proof yet, so freeing could let the device DMA into memory
+/// reissued to another tenant (P0.6). `Ena` is not `Clone`, so frames have one owner.
+pub struct Ena {
+    bar0: u64,
+    mac: [u8; 6],
+    mmio_resp: PhysFrame,
+    mmio_seq: u16,
+    aq: PhysFrame,
+    acq: PhysFrame,
+    aenq: PhysFrame,
+    aq_tail: RingCursor,
+    acq_head: RingCursor,
+    next_cmd_id: u16,
+    tx_sq: PhysFrame,
+    tx_cq: PhysFrame,
+    rx_sq: PhysFrame,
+    rx_cq: PhysFrame,
+    tx_bufs: [PhysFrame; BUF_FRAMES],
+    rx_bufs: [PhysFrame; BUF_FRAMES],
+    tx_tail: RingCursor,
+    tx_cq_head: RingCursor,
+    tx_inflight: usize,
+    rx_tail: RingCursor,
+    rx_cq_head: RingCursor,
+    tx_db: u32,
+    rx_db: u32,
+    tx_cq_head_db: u32,
+    rx_cq_head_db: u32,
+    tx_packets: u64,
+    rx_packets: u64,
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+impl Ena {
+    const SPIN_LIMIT: u32 = 50_000_000;
+
+    #[inline]
+    fn wr(&self, reg: usize, v: u32) {
+        mmio_write32(self.bar0, reg, v)
+    }
+
+    /// Readless register read: the device DMAs `{req_id, reg_off, reg_val}` into
+    /// `mmio_resp`. Falls back to a direct MMIO read if the device never answers.
+    fn rd(&mut self, reg: usize) -> u32 {
+        self.mmio_seq = self.mmio_seq.wrapping_add(1);
+        let seq = self.mmio_seq;
+        let resp = self.mmio_resp.addr as *mut u32;
+        // SAFETY: `mmio_resp` is a driver-owned zeroed DMA frame; we write the 8-byte
+        // response slot at its start before handing the request to the device.
+        unsafe { core::ptr::write_volatile(resp, (seq.wrapping_add(0xdead) as u32) & 0xffff) };
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.wr(REG_MMIO_REG_READ, ((reg as u32) << 16) | seq as u32);
+        for _ in 0..1_000_000u32 {
+            // SAFETY: Same owned response slot; the device writes it via DMA.
+            let w0 = unsafe { core::ptr::read_volatile(resp) };
+            if (w0 & 0xffff) as u16 == seq {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                if (w0 >> 16) as usize == reg {
+                    // SAFETY: Second word of the same owned 8-byte response slot.
+                    return unsafe { core::ptr::read_volatile(resp.add(1)) };
+                }
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        mmio_read32(self.bar0, reg)
+    }
+
+    fn alloc() -> Result<PhysFrame, &'static str> {
         let f = crate::mm::alloc_frame().ok_or("OOM allocating ENA DMA frame")?;
         crate::mm::zero_frame(f);
-        Ok(Self(f))
+        Ok(f)
     }
-    #[inline]
-    fn phys(&self) -> u64 {
-        self.0.addr
+
+    fn write_bytes(frame: PhysFrame, off: usize, data: &[u8]) {
+        debug_assert!(off + data.len() <= 4096);
+        // SAFETY: `frame` is a driver-owned, identity-mapped DMA frame and every caller
+        // passes `off + len <= 4096` (ring slot * entry size within one 4 KiB frame).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                (frame.addr as usize + off) as *mut u8,
+                data.len(),
+            );
+        }
     }
-}
 
-/// Owned ENA admin queue pair plus the I/O queue frames it has created.
-/// The only way to submit admin commands; every device-visible address it
-/// programs is a HAL-allocated `DmaFrame`.
-pub struct EnaAdminQueues {
-    info: EnaInfo,
-    aq: DmaFrame,
-    _acq: DmaFrame,
-    tail: u16,
-    io_frames: [Option<DmaFrame>; 4],
-}
+    fn read_bytes<const N: usize>(frame: PhysFrame, off: usize) -> [u8; N] {
+        debug_assert!(off + N <= 4096);
+        // SAFETY: Same owned-frame/bounds invariant as `write_bytes`; read volatile because
+        // the device updates completion entries via DMA.
+        unsafe { core::ptr::read_volatile((frame.addr as usize + off) as *const [u8; N]) }
+    }
 
-impl EnaAdminQueues {
-    /// Allocate AQ/ACQ frames, reset the device and program the admin queues.
+    fn admin(
+        &mut self,
+        mut build: impl FnMut(u16, bool) -> AdminEntry,
+    ) -> Result<AdminCompletion, &'static str> {
+        let cmd_id = self.next_cmd_id & 0x0fff;
+        self.next_cmd_id = self.next_cmd_id.wrapping_add(1);
+        let entry = build(cmd_id, self.aq_tail.phase());
+        Self::write_bytes(self.aq, admin_slot_offset(self.aq_tail.counter), &entry);
+        self.aq_tail.advance();
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.wr(REG_AQ_DB, self.aq_tail.counter as u32);
+        for _ in 0..Self::SPIN_LIMIT {
+            let e: AdminEntry =
+                Self::read_bytes(self.acq, admin_slot_offset(self.acq_head.counter));
+            if let Some(c) = decode_acq_entry(&e, self.acq_head.phase()) {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                self.acq_head.advance();
+                if c.cmd_id != cmd_id {
+                    return Err("ENA admin completion id mismatch");
+                }
+                if c.status != 0 {
+                    return Err("ENA admin command failed");
+                }
+                return Ok(c);
+            }
+            core::hint::spin_loop();
+        }
+        Err("ENA admin command timed out")
+    }
+
+    fn wait_sts(&mut self, mask: u32, set: bool) -> Result<(), &'static str> {
+        for _ in 0..200_000u32 {
+            if (self.rd(REG_DEV_STS) & mask != 0) == set {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err("ENA device status timeout")
+    }
+
+    /// Reset the device, bring up admin queues, and create one TX + one RX I/O queue.
     pub fn init(info: &EnaInfo) -> Result<Self, &'static str> {
-        let aq = DmaFrame::alloc()?;
-        let acq = DmaFrame::alloc()?;
-        program_admin_queues(info, aq.phys(), acq.phys())?;
-        Ok(Self {
-            info: *info,
-            aq,
-            _acq: acq,
-            tail: 0,
-            io_frames: [None, None, None, None],
-        })
+        crate::pci::enable_bus_master(&info.pci);
+        let mut tx_bufs = [PhysFrame { addr: 0 }; BUF_FRAMES];
+        let mut rx_bufs = [PhysFrame { addr: 0 }; BUF_FRAMES];
+        for f in tx_bufs.iter_mut().chain(rx_bufs.iter_mut()) {
+            *f = Self::alloc()?;
+        }
+        let depth = ENA_RING_DEPTH as u16;
+        let mut nic = Self {
+            bar0: info.mmio,
+            mac: [0; 6],
+            mmio_resp: Self::alloc()?,
+            mmio_seq: 0,
+            aq: Self::alloc()?,
+            acq: Self::alloc()?,
+            aenq: Self::alloc()?,
+            aq_tail: RingCursor::new(ADMIN_QUEUE_DEPTH),
+            acq_head: RingCursor::new(ADMIN_QUEUE_DEPTH),
+            next_cmd_id: 1,
+            tx_sq: Self::alloc()?,
+            tx_cq: Self::alloc()?,
+            rx_sq: Self::alloc()?,
+            rx_cq: Self::alloc()?,
+            tx_bufs,
+            rx_bufs,
+            tx_tail: RingCursor::new(depth),
+            tx_cq_head: RingCursor::new(depth),
+            tx_inflight: 0,
+            rx_tail: RingCursor::new(depth),
+            rx_cq_head: RingCursor::new(depth),
+            tx_db: 0,
+            rx_db: 0,
+            tx_cq_head_db: 0,
+            rx_cq_head_db: 0,
+            tx_packets: 0,
+            rx_packets: 0,
+        };
+
+        // Readless MMIO response buffer.
+        nic.wr(REG_MMIO_RESP_LO, nic.mmio_resp.addr as u32);
+        nic.wr(REG_MMIO_RESP_HI, (nic.mmio_resp.addr >> 32) as u32);
+
+        // Device reset (ena_com_dev_reset).
+        if nic.rd(REG_DEV_STS) & DEV_STS_READY == 0 {
+            return Err("ENA device not ready before reset");
+        }
+        nic.wr(REG_DEV_CTL, DEV_CTL_RESET | (RESET_REASON_NORMAL << 28));
+        nic.wr(REG_MMIO_RESP_LO, nic.mmio_resp.addr as u32);
+        nic.wr(REG_MMIO_RESP_HI, (nic.mmio_resp.addr >> 32) as u32);
+        nic.wait_sts(DEV_STS_RESET_IN_PROGRESS, true)?;
+        nic.wr(REG_DEV_CTL, 0);
+        nic.wait_sts(DEV_STS_RESET_IN_PROGRESS, false)?;
+        nic.wait_sts(DEV_STS_READY, true)?;
+
+        // Admin queues (ena_com_admin_init) and AENQ.
+        let aq_caps = ADMIN_QUEUE_DEPTH as u32 | ((ADMIN_ENTRY_SIZE as u32) << 16);
+        nic.wr(REG_AQ_BASE_LO, nic.aq.addr as u32);
+        nic.wr(REG_AQ_BASE_HI, (nic.aq.addr >> 32) as u32);
+        nic.wr(REG_ACQ_BASE_LO, nic.acq.addr as u32);
+        nic.wr(REG_ACQ_BASE_HI, (nic.acq.addr >> 32) as u32);
+        nic.wr(REG_AQ_CAPS, aq_caps);
+        nic.wr(REG_ACQ_CAPS, aq_caps);
+        nic.wr(REG_AENQ_BASE_LO, nic.aenq.addr as u32);
+        nic.wr(REG_AENQ_BASE_HI, (nic.aenq.addr >> 32) as u32);
+        nic.wr(
+            REG_AENQ_CAPS,
+            AENQ_DEPTH as u32 | ((ADMIN_ENTRY_SIZE as u32) << 16),
+        );
+        nic.wr(REG_INTR_MASK, 1); // polled admin queue
+        nic.wr(REG_AENQ_HEAD_DB, AENQ_DEPTH as u32);
+
+        let attr = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_DEVICE_ATTRIBUTES))?;
+        nic.mac = parse_dev_attr_mac(&attr);
+        nic.admin(|id, ph| admin_set_mtu(id, ph, ENA_MTU))?;
+
+        // TX queue.
+        let (tx_cq_sz, tx_sq_phys, tx_cq_phys) = (TX_CDESC_SIZE, nic.tx_sq.addr, nic.tx_cq.addr);
+        let c = nic.admin(|id, ph| admin_create_cq(id, ph, tx_cq_phys, depth, tx_cq_sz))?;
+        let (tx_cq_idx, _, tx_cq_db) = parse_create_cq_resp(&c);
+        let c = nic.admin(|id, ph| admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth))?;
+        nic.tx_db = parse_create_sq_resp(&c).1;
+        nic.tx_cq_head_db = tx_cq_db;
+
+        // RX queue.
+        let (rx_sq_phys, rx_cq_phys) = (nic.rx_sq.addr, nic.rx_cq.addr);
+        let c = nic.admin(|id, ph| admin_create_cq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE))?;
+        let (rx_cq_idx, _, rx_cq_db) = parse_create_cq_resp(&c);
+        let c = nic.admin(|id, ph| admin_create_sq(id, ph, false, rx_cq_idx, rx_sq_phys, depth))?;
+        nic.rx_db = parse_create_sq_resp(&c).1;
+        nic.rx_cq_head_db = rx_cq_db;
+        // Device-provided doorbell offsets are untrusted: admit them before any MMIO.
+        for db in [nic.tx_db, nic.rx_db] {
+            if !doorbell_offset_admitted(db as usize) {
+                return Err("ENA SQ doorbell offset outside admitted window");
+            }
+        }
+        for db in [&mut nic.tx_cq_head_db, &mut nic.rx_cq_head_db] {
+            if *db != 0 && !doorbell_offset_admitted(*db as usize) {
+                *db = 0; // optional register: ignore rather than write out of window
+            }
+        }
+
+        // Post every RX buffer but one (keeps tail != head + depth).
+        for _ in 0..ENA_RING_DEPTH - 1 {
+            nic.post_rx();
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        nic.wr(nic.rx_db as usize, nic.rx_tail.counter as u32);
+        Ok(nic)
     }
 
-    fn submit(&mut self, cmd: EnaAdminCmd) {
-        let off = admin_slot_offset(self.tail);
-        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-        {
-            let dst = (self.aq.phys() as usize + off) as *mut EnaAdminCmd;
-            // SAFETY: `self.aq` is a HAL-owned, identity-mapped 4 KiB frame that no
-            // other owner can name; `admin_slot_offset` is 64-aligned and
-            // `off + 64 <= 4096` (prove_ena_admin_slot_in_frame).
-            unsafe { core::ptr::write_volatile(dst, cmd) };
-            self.tail = self.tail.wrapping_add(1);
-            mmio_write32(self.info.mmio, ENA_REGS_AQ_DB_OFF, self.tail as u32);
+    fn post_rx(&mut self) {
+        let slot = self.rx_tail.slot();
+        let d = encode_rx_desc(
+            buf_addr(&self.rx_bufs, slot),
+            BUF_SIZE as u16,
+            slot as u16,
+            self.rx_tail.phase(),
+        );
+        Self::write_bytes(self.rx_sq, slot * RX_DESC_SIZE, &d);
+        self.rx_tail.advance();
+    }
+
+    fn reap_tx(&mut self) {
+        let mut reaped = false;
+        while self.tx_inflight > 0 {
+            let c: [u8; TX_CDESC_SIZE] = Self::read_bytes(
+                self.tx_cq,
+                io_slot_offset(self.tx_cq_head.counter, TX_CDESC_SIZE),
+            );
+            if decode_tx_cdesc(&c, self.tx_cq_head.phase()).is_none() {
+                break;
+            }
+            self.tx_cq_head.advance();
+            self.tx_inflight -= 1;
+            reaped = true;
         }
-        #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
-        {
-            let _ = (off, cmd, self.aq.phys());
-            self.tail = self.tail.wrapping_add(1);
+        if reaped && self.tx_cq_head_db != 0 {
+            self.wr(self.tx_cq_head_db as usize, self.tx_cq_head.counter as u32);
         }
     }
 
-    /// Create TX (SQ/CQ 0) and RX (SQ/CQ 1) I/O queues over freshly allocated
-    /// HAL-owned frames. Fails without submitting if called twice.
-    pub fn create_io_queues(&mut self) -> Result<(), &'static str> {
-        if self.io_frames.iter().any(Option::is_some) {
-            return Err("ENA I/O queues already created");
+    /// Whether a TX slot is free (reaps completions first).
+    pub fn tx_ready(&mut self) -> bool {
+        self.reap_tx();
+        self.tx_inflight < ENA_RING_DEPTH - 1
+    }
+
+    /// Copy one Ethernet frame into the next TX DMA buffer and ring the SQ doorbell.
+    pub fn transmit(&mut self, frame: &[u8]) -> Result<(), &'static str> {
+        if frame.is_empty() || frame.len() > BUF_SIZE {
+            return Err("ENA frame length out of range");
         }
-        let tx_cq = DmaFrame::alloc()?;
-        let tx_sq = DmaFrame::alloc()?;
-        let rx_cq = DmaFrame::alloc()?;
-        let rx_sq = DmaFrame::alloc()?;
-        let d = ENA_IO_QUEUE_DEPTH;
-        self.submit(EnaAdminCmd::create_cq(1, tx_cq.phys(), d, 4));
-        self.submit(EnaAdminCmd::create_sq(2, tx_sq.phys(), d, 0, true));
-        self.submit(EnaAdminCmd::create_cq(3, rx_cq.phys(), d, 4));
-        self.submit(EnaAdminCmd::create_sq(4, rx_sq.phys(), d, 1, false));
-        self.io_frames = [Some(tx_cq), Some(tx_sq), Some(rx_cq), Some(rx_sq)];
+        if !self.tx_ready() {
+            return Err("ENA TX ring full");
+        }
+        let slot = self.tx_tail.slot();
+        let addr = buf_addr(&self.tx_bufs, slot);
+        // SAFETY: `addr..addr+BUF_SIZE` is a driver-owned DMA buffer and the device does
+        // not read it until the doorbell below publishes the descriptor.
+        unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), addr as *mut u8, frame.len()) };
+        let d = encode_tx_desc(addr, frame.len() as u16, slot as u16, self.tx_tail.phase());
+        Self::write_bytes(
+            self.tx_sq,
+            io_slot_offset(self.tx_tail.counter, TX_DESC_SIZE),
+            &d,
+        );
+        self.tx_tail.advance();
+        self.tx_inflight += 1;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.wr(self.tx_db as usize, self.tx_tail.counter as u32);
+        self.tx_packets += 1;
         Ok(())
     }
 
-    /// Number of admin commands submitted so far.
-    pub fn submitted(&self) -> u16 {
-        self.tail
-    }
-
-    pub fn info(&self) -> &EnaInfo {
-        &self.info
-    }
-}
-
-/// ENA TX/RX DMA ring descriptor (16 bytes, aligned for AWS Nitro ENA I/O queues).
-#[repr(C, align(16))]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct EnaIoDesc {
-    pub len_flags: u32,
-    pub meta_ctrl: u32,
-    pub buff_addr_lo: u32,
-    pub buff_addr_hi: u32,
-}
-
-/// ENA I/O queue doorbell state. Fields are private: the MMIO base comes from a
-/// probed `EnaInfo` and the doorbell offset/depth are admitted at construction.
-pub struct EnaIoRing {
-    mmio: u64,
-    doorbell_offset: usize,
-    tail: u16,
-    depth: u16,
-}
-
-impl EnaIoRing {
-    /// Returns `None` for a zero depth or an unadmitted doorbell offset.
-    pub const fn new(info: &EnaInfo, doorbell_offset: usize, depth: u16) -> Option<Self> {
-        if depth == 0 || !doorbell_offset_admitted(doorbell_offset) {
-            return None;
-        }
-        Some(Self {
-            mmio: info.mmio,
-            doorbell_offset,
-            tail: 0,
-            depth,
-        })
-    }
-
-    #[inline]
-    pub const fn tail(&self) -> u16 {
-        self.tail
-    }
-
-    /// Ring the ENA hardware doorbell after enqueuing a TX/RX descriptor.
-    #[inline]
-    pub fn ring_doorbell(&mut self) {
-        self.tail = next_tail(self.tail, self.depth);
-        mmio_write32(self.mmio, self.doorbell_offset, self.tail as u32);
-    }
-}
-
-/// Next ring tail. `depth` is nonzero by `EnaIoRing::new`; returns 0 otherwise
-/// instead of dividing by zero.
-#[inline]
-pub const fn next_tail(tail: u16, depth: u16) -> u16 {
-    if depth == 0 {
-        return 0;
-    }
-    (((tail as u32) + 1) % depth as u32) as u16
-}
-
-/// ENA TX Submission Queue Descriptor (16-byte simplified header for bare-metal DMA).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct EnaTxDesc {
-    pub len_ctrl: u32,
-    pub meta_ctrl: u32,
-    pub buff_addr_lo: u32,
-    pub buff_addr_hi: u32,
-}
-
-impl EnaTxDesc {
-    /// Build a single-buffer ENA TX descriptor for `phys_addr` of length `len`.
-    pub const fn new(phys_addr: u64, len: u16, req_id: u16) -> Self {
-        Self {
-            len_ctrl: (len as u32) | (1 << 24) | (1 << 25), // first + last segment
-            meta_ctrl: (req_id as u32) << 16,
-            buff_addr_lo: phys_addr as u32,
-            buff_addr_hi: (phys_addr >> 32) as u32,
-        }
-    }
-}
-
-/// ENA RX Submission Queue Descriptor (16-byte bare-metal DMA buffer posting).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct EnaRxDesc {
-    pub len_ctrl: u32,
-    pub req_id: u16,
-    pub reserved: u16,
-    pub buff_addr_lo: u32,
-    pub buff_addr_hi: u32,
-}
-
-impl EnaRxDesc {
-    /// Post a physical RX receive buffer of `len` bytes with phase bit `phase`.
-    pub const fn new(phys_addr: u64, len: u16, req_id: u16, phase: bool) -> Self {
-        let phase_bit = if phase { 1u32 << 24 } else { 0 };
-        Self {
-            len_ctrl: (len as u32) | phase_bit,
-            req_id,
-            reserved: 0,
-            buff_addr_lo: phys_addr as u32,
-            buff_addr_hi: (phys_addr >> 32) as u32,
-        }
-    }
-}
-
-/// ENA RX Completion Queue Entry (16-byte DMA completion descriptor).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct EnaRxCqe {
-    pub status: u32,
-    pub len_req: u32,
-    pub hash: u32,
-    pub meta: u32,
-}
-
-impl EnaRxCqe {
-    /// Returns true if the completion entry's phase bit matches `expected_phase`.
-    #[inline]
-    pub const fn is_ready(&self, expected_phase: bool) -> bool {
-        ((self.status & 1) != 0) == expected_phase
-    }
-
-    /// Received packet length in bytes.
-    #[inline]
-    pub const fn packet_len(&self) -> u16 {
-        (self.len_req & 0xFFFF) as u16
-    }
-
-    /// Request ID of the completed RX buffer.
-    #[inline]
-    pub const fn req_id(&self) -> u16 {
-        (self.len_req >> 16) as u16
-    }
-}
-
-/// Ring an ENA TX/RX submission queue doorbell at an admitted `doorbell_offset`.
-#[inline]
-pub fn ring_doorbell(
-    info: &EnaInfo,
-    doorbell_offset: usize,
-    tail: u16,
-) -> Result<(), &'static str> {
-    if !doorbell_offset_admitted(doorbell_offset) {
-        return Err("ENA doorbell offset outside admitted window");
-    }
-    mmio_write32(info.mmio, doorbell_offset, tail as u32);
-    Ok(())
-}
-
-/// AWS ENA Admin Queue opcodes (per Amazon ENA hardware spec).
-pub const ENA_ADMIN_CREATE_SQ: u8 = 1;
-pub const ENA_ADMIN_CREATE_CQ: u8 = 2;
-pub const ENA_ADMIN_GET_FEATURE: u8 = 8;
-/// ENA Admin Queue doorbell BAR0 offset (`ENA_REGS_AQ_DB_OFF`).
-pub const ENA_REGS_AQ_DB_OFF: usize = 0x28;
-
-/// 64-byte AWS ENA Admin Queue command descriptor (`#[repr(C)]`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct EnaAdminCmd {
-    pub cmd_id: u16,
-    pub opcode: u8,
-    pub flags: u8,
-    pub words: [u32; 15],
-}
-
-impl EnaAdminCmd {
-    /// Build an `ENA_ADMIN_CREATE_CQ` command for a completion queue at `cq_phys`.
-    pub const fn create_cq(cmd_id: u16, cq_phys: u64, cq_depth: u16, entry_size_words: u8) -> Self {
-        let mut words = [0u32; 15];
-        words[0] = (entry_size_words as u32) << 8;
-        words[1] = cq_depth as u32;
-        words[2] = cq_phys as u32;
-        words[3] = (cq_phys >> 32) as u32;
-        Self {
-            cmd_id,
-            opcode: ENA_ADMIN_CREATE_CQ,
-            flags: 1, // phase bit
-            words,
+    /// Poll the RX completion queue; copies at most one received frame into `out`.
+    pub fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
+        loop {
+            let c: [u8; RX_CDESC_SIZE] = Self::read_bytes(
+                self.rx_cq,
+                io_slot_offset(self.rx_cq_head.counter, RX_CDESC_SIZE),
+            );
+            let comp = decode_rx_cdesc(&c, self.rx_cq_head.phase())?;
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            self.rx_cq_head.advance();
+            let id = comp.req_id as usize;
+            let len = comp.len as usize;
+            let got = if comp.first
+                && comp.last
+                && id < ENA_RING_DEPTH
+                && len > 0
+                && len <= out.len().min(BUF_SIZE)
+            {
+                // SAFETY: `id < ENA_RING_DEPTH` selects a driver-owned RX buffer and
+                // `len <= BUF_SIZE` bounds the copy within it.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        buf_addr(&self.rx_bufs, id) as *const u8,
+                        out.as_mut_ptr(),
+                        len,
+                    )
+                };
+                Some(len)
+            } else {
+                None // multi-descriptor or malformed frame: drop
+            };
+            // Recycle: post a fresh buffer at the tail (buffer index == slot, rings move in lockstep).
+            self.post_rx();
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            self.wr(self.rx_db as usize, self.rx_tail.counter as u32);
+            if self.rx_cq_head_db != 0 {
+                self.wr(self.rx_cq_head_db as usize, self.rx_cq_head.counter as u32);
+            }
+            if let Some(n) = got {
+                self.rx_packets += 1;
+                return Some(n);
+            }
         }
     }
 
-    /// Build an `ENA_ADMIN_CREATE_SQ` command for a TX (`is_tx=true`) or RX (`is_tx=false`) queue.
-    pub const fn create_sq(
-        cmd_id: u16,
-        sq_phys: u64,
-        sq_depth: u16,
-        cq_idx: u16,
-        is_tx: bool,
-    ) -> Self {
-        let mut words = [0u32; 15];
-        let dir = if is_tx { 1u32 << 5 } else { 2u32 << 5 };
-        words[0] = dir | 1; // host memory policy
-        words[1] = (cq_idx as u32) | ((sq_depth as u32) << 16);
-        words[2] = sq_phys as u32;
-        words[3] = (sq_phys >> 32) as u32;
-        Self {
-            cmd_id,
-            opcode: ENA_ADMIN_CREATE_SQ,
-            flags: 1, // phase bit
-            words,
-        }
+    /// ENA links are always up once queues exist (link changes arrive via AENQ).
+    pub fn link_up(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+impl Ena {
+    pub fn init(_info: &EnaInfo) -> Result<Self, &'static str> {
+        Err("ENA unavailable on hosted targets")
+    }
+    pub fn transmit(&mut self, _frame: &[u8]) -> Result<(), &'static str> {
+        Err("ENA unavailable on hosted targets")
+    }
+    pub fn tx_ready(&mut self) -> bool {
+        false
+    }
+    pub fn receive(&mut self, _out: &mut [u8]) -> Option<usize> {
+        None
+    }
+    pub fn link_up(&self) -> bool {
+        false
+    }
+}
+
+impl Ena {
+    pub fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+    pub fn tx_packets(&self) -> u64 {
+        self.tx_packets
+    }
+    pub fn rx_packets(&self) -> u64 {
+        self.rx_packets
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
+    use std::vec;
+    use std::vec::Vec;
 
     #[test]
-    fn ena_tx_descriptor_encodes_phys_addr_and_len() {
-        let d = EnaTxDesc::new(0x0000_0001_2345_6000, 1500, 7);
-        assert_eq!(d.buff_addr_lo, 0x2345_6000);
-        assert_eq!(d.buff_addr_hi, 0x1);
-        assert_eq!(d.len_ctrl & 0xFFFF, 1500);
+    fn tx_descriptor_layout_matches_linux_ena_eth_io_tx_desc() {
+        let req_id = 0x0abc; // spans lo (10 bits) and hi (6 bits)
+        let d = encode_tx_desc(0x0000_1234_5678_9000, 1514, req_id, true);
+        let len_ctrl = get_u32(&d, 0);
+        let meta = get_u32(&d, 4);
+        assert_eq!(len_ctrl & 0xffff, 1514);
+        assert_ne!(len_ctrl & TX_LEN_PHASE, 0);
+        assert_ne!(len_ctrl & TX_LEN_FIRST, 0);
+        assert_ne!(len_ctrl & TX_LEN_LAST, 0);
+        assert_ne!(len_ctrl & TX_LEN_COMP_REQ, 0);
+        let hi = (len_ctrl >> 16) & 0x3f;
+        let lo = meta >> 22;
+        assert_eq!((hi << 10) | lo, req_id as u32);
+        assert_eq!(get_u32(&d, 8), 0x5678_9000);
+        assert_eq!(get_u32(&d, 12), 0x1234);
+        let d0 = encode_tx_desc(0, 60, 0, false);
+        assert_eq!(get_u32(&d0, 0) & TX_LEN_PHASE, 0);
     }
 
     #[test]
-    fn ena_rx_descriptor_and_cqe_phase_and_len() {
-        let rx = EnaRxDesc::new(0x0000_0002_1000_0000, 2048, 3, true);
-        assert_eq!(rx.buff_addr_hi, 2);
-        assert_eq!(rx.len_ctrl & 0xFFFF, 2048);
-        assert_ne!(rx.len_ctrl & (1 << 24), 0);
+    fn rx_descriptor_and_completion_layout() {
+        let d = encode_rx_desc(0x0000_0002_1000_0800, 2048, 5, true);
+        assert_eq!(get_u16(&d, 0), 2048);
+        assert_eq!(
+            d[3],
+            RX_CTRL_PHASE | RX_CTRL_FIRST | RX_CTRL_LAST | RX_CTRL_COMP_REQ
+        );
+        assert_eq!(get_u16(&d, 4), 5);
+        assert_eq!(get_u32(&d, 8), 0x1000_0800);
+        assert_eq!(get_u16(&d, 12), 2);
 
-        let cqe = EnaRxCqe {
-            status: 1,
-            len_req: (3u32 << 16) | 512,
-            hash: 0,
-            meta: 0,
-        };
-        assert!(cqe.is_ready(true));
-        assert!(!cqe.is_ready(false));
-        assert_eq!(cqe.packet_len(), 512);
-        assert_eq!(cqe.req_id(), 3);
+        let mut c = [0u8; RX_CDESC_SIZE];
+        assert_eq!(decode_rx_cdesc(&c, true), None);
+        let st = RX_CDESC_PHASE | RX_CDESC_FIRST | RX_CDESC_LAST;
+        c[0..4].copy_from_slice(&st.to_le_bytes());
+        c[4..6].copy_from_slice(&60u16.to_le_bytes());
+        c[6..8].copy_from_slice(&9u16.to_le_bytes());
+        assert_eq!(
+            decode_rx_cdesc(&c, true),
+            Some(RxCompletion {
+                req_id: 9,
+                len: 60,
+                first: true,
+                last: true
+            })
+        );
+        assert_eq!(decode_rx_cdesc(&c, false), None);
     }
 
-    fn fake_info() -> EnaInfo {
-        EnaInfo {
-            bar0: 0,
-            mmio: 0,
-            version_major: 0,
-            version_minor: 0,
-            controller_version: 0,
-            caps: 0,
+    #[test]
+    fn admin_command_layouts() {
+        let cq = admin_create_cq(7, true, 0x0000_0003_0000_1000, 64, RX_CDESC_SIZE);
+        assert_eq!(get_u16(&cq, 0), 7);
+        assert_eq!(cq[2], ADMIN_CREATE_CQ);
+        assert_eq!(cq[3], 1);
+        assert_eq!(cq[5], 4);
+        assert_eq!(get_u16(&cq, 6), 64);
+        assert_eq!(get_u32(&cq, 12), 0x1000);
+        assert_eq!(get_u16(&cq, 16), 3);
+
+        let sq = admin_create_sq(8, false, true, 2, 0x5000, 64);
+        assert_eq!(sq[2], ADMIN_CREATE_SQ);
+        assert_eq!(sq[3], 0);
+        assert_eq!(sq[4] >> 5, DIRECTION_TX);
+        assert_eq!(sq[6] & 0xf, PLACEMENT_HOST);
+        assert_eq!(sq[7] & 1, 1);
+        assert_eq!(get_u16(&sq, 8), 2);
+        assert_eq!(get_u16(&sq, 10), 64);
+        assert_eq!(get_u32(&sq, 12), 0x5000);
+        assert_eq!(
+            admin_create_sq(1, true, false, 0, 0, 64)[4] >> 5,
+            DIRECTION_RX
+        );
+
+        let gf = admin_get_feature(1, true, FEATURE_DEVICE_ATTRIBUTES);
+        assert_eq!(
+            (gf[2], gf[17]),
+            (ADMIN_GET_FEATURE, FEATURE_DEVICE_ATTRIBUTES)
+        );
+        let mtu = admin_set_mtu(2, true, 1500);
+        assert_eq!(
+            (mtu[2], mtu[17], get_u32(&mtu, 20)),
+            (ADMIN_SET_FEATURE, FEATURE_MTU, 1500)
+        );
+
+        let mut resp = [0u8; ADMIN_ENTRY_SIZE];
+        resp[0..2].copy_from_slice(&3u16.to_le_bytes());
+        resp[3] = 1;
+        resp[8..10].copy_from_slice(&4u16.to_le_bytes());
+        resp[12..16].copy_from_slice(&0x1008u32.to_le_bytes());
+        resp[16..20].copy_from_slice(&0x2000u32.to_le_bytes());
+        resp[32..38].copy_from_slice(&[2, 0, 0, 0xaa, 0xbb, 0xcc]);
+        assert!(decode_acq_entry(&resp, false).is_none());
+        let c = decode_acq_entry(&resp, true).unwrap();
+        assert_eq!((c.cmd_id, c.status), (3, 0));
+        assert_eq!(parse_create_sq_resp(&c), (4, 0x1008));
+        assert_eq!(parse_create_cq_resp(&c).2, 0x2000);
+        assert_eq!(parse_dev_attr_mac(&c), [2, 0, 0, 0xaa, 0xbb, 0xcc]);
+    }
+
+    #[test]
+    fn cursor_phase_flips_every_wrap_including_u16_overflow() {
+        let mut c = RingCursor::new(64);
+        assert!(c.phase());
+        for i in 0..64 {
+            assert_eq!(c.slot(), i);
+            c.advance();
+        }
+        assert_eq!(c.slot(), 0);
+        assert!(!c.phase());
+        c.counter = u16::MAX;
+        assert_eq!(c.slot(), 63);
+        assert!(!c.phase());
+        c.advance();
+        assert_eq!((c.slot(), c.phase()), (0, true));
+    }
+
+    /// Simulated ENA device: consumes SQ descriptors up to the doorbell value and writes
+    /// completions with its own phase tracking, exactly as the hardware does.
+    struct FakeDev {
+        sq_head: RingCursor,
+        cq_tail: RingCursor,
+    }
+
+    impl FakeDev {
+        fn new() -> Self {
+            Self {
+                sq_head: RingCursor::new(64),
+                cq_tail: RingCursor::new(64),
+            }
         }
     }
 
     #[test]
-    fn doorbell_admission_rejects_control_registers_and_out_of_window() {
-        let info = fake_info();
+    fn simulated_tx_rx_dma_rings_across_many_wraps() {
+        const D: usize = ENA_RING_DEPTH;
+        let mut tx_sq = vec![0u8; D * TX_DESC_SIZE];
+        let mut tx_cq = vec![0u8; D * TX_CDESC_SIZE];
+        let mut rx_sq = vec![0u8; D * RX_DESC_SIZE];
+        let mut rx_cq = vec![0u8; D * RX_CDESC_SIZE];
+        let mut tx_tail = RingCursor::new(D as u16);
+        let mut tx_cq_head = RingCursor::new(D as u16);
+        let mut rx_tail = RingCursor::new(D as u16);
+        let mut rx_cq_head = RingCursor::new(D as u16);
+        let mut txdev = FakeDev::new();
+        let mut rxdev = FakeDev::new();
+        let mut inflight = 0usize;
+
+        let post_rx = |rx_sq: &mut Vec<u8>, rx_tail: &mut RingCursor| {
+            let s = rx_tail.slot();
+            let d = encode_rx_desc(
+                0x10_0000 + (s * BUF_SIZE) as u64,
+                BUF_SIZE as u16,
+                s as u16,
+                rx_tail.phase(),
+            );
+            rx_sq[s * RX_DESC_SIZE..][..RX_DESC_SIZE].copy_from_slice(&d);
+            rx_tail.advance();
+        };
+        for _ in 0..D - 1 {
+            post_rx(&mut rx_sq, &mut rx_tail);
+        }
+
+        let mut sent = 0u16;
+        let mut received = 0u16;
+        for round in 0..1000u32 {
+            // Driver transmits a burst (bounded by free slots).
+            let burst = (round % 7) as usize + 1;
+            for _ in 0..burst {
+                if inflight >= D - 1 {
+                    break;
+                }
+                let s = tx_tail.slot();
+                let d = encode_tx_desc(
+                    0x20_0000 + (s * BUF_SIZE) as u64,
+                    60 + (sent % 100),
+                    s as u16,
+                    tx_tail.phase(),
+                );
+                tx_sq[s * TX_DESC_SIZE..][..TX_DESC_SIZE].copy_from_slice(&d);
+                tx_tail.advance();
+                inflight += 1;
+                sent = sent.wrapping_add(1);
+            }
+            // Device consumes TX up to doorbell, validates phase/req_id, completes.
+            while txdev.sq_head.counter != tx_tail.counter {
+                let s = txdev.sq_head.slot();
+                let lc = get_u32(&tx_sq[s * TX_DESC_SIZE..], 0);
+                assert_eq!(
+                    (lc & TX_LEN_PHASE) != 0,
+                    txdev.sq_head.phase(),
+                    "stale TX descriptor"
+                );
+                let req =
+                    (((lc >> 16) & 0x3f) << 10) | (get_u32(&tx_sq[s * TX_DESC_SIZE..], 4) >> 22);
+                assert_eq!(req as usize, s);
+                let cs = txdev.cq_tail.slot() * TX_CDESC_SIZE;
+                tx_cq[cs..cs + 2].copy_from_slice(&(req as u16).to_le_bytes());
+                tx_cq[cs + 3] = txdev.cq_tail.phase() as u8;
+                txdev.cq_tail.advance();
+                txdev.sq_head.advance();
+                // Each TX loops back as an RX frame if a buffer is posted.
+                if rxdev.sq_head.counter != rx_tail.counter {
+                    let rs = rxdev.sq_head.slot();
+                    let rd = &rx_sq[rs * RX_DESC_SIZE..][..RX_DESC_SIZE];
+                    assert_eq!(
+                        (rd[3] & RX_CTRL_PHASE) != 0,
+                        rxdev.sq_head.phase(),
+                        "stale RX descriptor"
+                    );
+                    let id = get_u16(rd, 4);
+                    let cs = rxdev.cq_tail.slot() * RX_CDESC_SIZE;
+                    let mut st = RX_CDESC_FIRST | RX_CDESC_LAST;
+                    if rxdev.cq_tail.phase() {
+                        st |= RX_CDESC_PHASE;
+                    }
+                    rx_cq[cs..cs + 4].copy_from_slice(&st.to_le_bytes());
+                    rx_cq[cs + 4..cs + 6].copy_from_slice(&((lc & 0xffff) as u16).to_le_bytes());
+                    rx_cq[cs + 6..cs + 8].copy_from_slice(&id.to_le_bytes());
+                    rxdev.cq_tail.advance();
+                    rxdev.sq_head.advance();
+                }
+            }
+            // Driver reaps TX completions.
+            loop {
+                let s = tx_cq_head.slot() * TX_CDESC_SIZE;
+                let c: [u8; 8] = tx_cq[s..s + 8].try_into().unwrap();
+                match decode_tx_cdesc(&c, tx_cq_head.phase()) {
+                    Some(id) => {
+                        assert_eq!(id as usize, tx_cq_head.slot());
+                        tx_cq_head.advance();
+                        inflight -= 1;
+                    }
+                    None => break,
+                }
+            }
+            // Driver drains RX and recycles buffers.
+            loop {
+                let s = rx_cq_head.slot() * RX_CDESC_SIZE;
+                let c: [u8; 16] = rx_cq[s..s + 16].try_into().unwrap();
+                let Some(comp) = decode_rx_cdesc(&c, rx_cq_head.phase()) else {
+                    break;
+                };
+                assert!(comp.first && comp.last);
+                assert_eq!(comp.req_id as usize, rx_cq_head.slot());
+                assert_eq!(comp.len, 60 + (received % 100));
+                received = received.wrapping_add(1);
+                rx_cq_head.advance();
+                post_rx(&mut rx_sq, &mut rx_tail);
+            }
+        }
+        assert_eq!(inflight, 0);
+        assert_eq!(sent, received);
+        assert!(sent as usize > 20 * D, "test must wrap many times");
+    }
+
+    #[test]
+    fn doorbell_admission_and_slot_offsets() {
         for bad in [
             0,
-            0x28,
+            0x2c,
             0x54,
             0xfff,
             0x1001,
@@ -523,21 +1123,13 @@ mod tests {
             usize::MAX,
         ] {
             assert!(!doorbell_offset_admitted(bad));
-            assert!(ring_doorbell(&info, bad, 1).is_err());
-            assert!(EnaIoRing::new(&info, bad, 64).is_none());
         }
-        assert!(EnaIoRing::new(&info, 0x1000, 0).is_none());
         assert!(doorbell_offset_admitted(0x1000));
-    }
-
-    #[test]
-    fn admin_slot_offsets_stay_in_frame() {
         for t in 0..=u16::MAX {
             let o = admin_slot_offset(t);
-            assert!(o + ENA_AQ_ENTRY_SIZE <= 4096 && o % 64 == 0);
+            assert!(o + ADMIN_ENTRY_SIZE <= 4096 && o % 64 == 0);
+            assert!(io_slot_offset(t, RX_CDESC_SIZE) + RX_CDESC_SIZE <= 4096);
         }
-        assert_eq!(next_tail(63, 64), 0);
-        assert_eq!(next_tail(5, 0), 0);
     }
 
     #[test]
@@ -562,54 +1154,44 @@ mod proofs {
     use super::*;
 
     /// @proves_module:ena
-    /// Every admin slot written by `EnaAdminQueues::submit` lies inside the
-    /// owned 4 KiB AQ frame and is 64-byte aligned.
+    /// Every admin slot the driver writes or polls lies inside its owned 4 KiB frame.
     #[kani::proof]
     fn prove_ena_admin_slot_in_frame() {
-        let tail: u16 = kani::any();
-        let off = admin_slot_offset(tail);
-        assert!(off % ENA_AQ_ENTRY_SIZE == 0);
-        assert!(off + core::mem::size_of::<EnaAdminCmd>() <= 4096);
+        let c: u16 = kani::any();
+        let off = admin_slot_offset(c);
+        assert!(off % ADMIN_ENTRY_SIZE == 0);
+        assert!(off + ADMIN_ENTRY_SIZE <= 4096);
     }
 
     /// @proves_module:ena
-    /// Production doorbell admission: any admitted offset is a 4-byte register
-    /// fully inside the doorbell window and outside the control registers, and
-    /// `ring_doorbell`/`EnaIoRing::new` reject everything else before MMIO.
+    /// I/O descriptor/completion slots of every size used stay inside one 4 KiB frame.
+    #[kani::proof]
+    fn prove_ena_io_slot_in_frame() {
+        let c: u16 = kani::any();
+        for sz in [TX_DESC_SIZE, TX_CDESC_SIZE, RX_DESC_SIZE, RX_CDESC_SIZE] {
+            assert!(io_slot_offset(c, sz) + sz <= 4096);
+        }
+    }
+
+    /// @proves_module:ena
+    /// Any admitted device-reported doorbell is a 4-byte register inside the window and
+    /// outside the control registers.
     #[kani::proof]
     fn prove_ena_doorbell_admission() {
         let off: usize = kani::any();
-        let depth: u16 = kani::any();
-        let info = EnaInfo {
-            bar0: kani::any(),
-            mmio: 0,
-            version_major: 0,
-            version_minor: 0,
-            controller_version: 0,
-            caps: 0,
-        };
         if doorbell_offset_admitted(off) {
             assert!(off >= 0x1000 && off % 4 == 0 && off + 4 <= ENA_DOORBELL_WINDOW);
-        } else {
-            assert!(ring_doorbell(&info, off, 0).is_err());
-            assert!(EnaIoRing::new(&info, off, depth).is_none());
-        }
-        if depth == 0 {
-            assert!(EnaIoRing::new(&info, off, depth).is_none());
         }
     }
 
     /// @proves_module:ena
-    /// `next_tail` never divides by zero and stays below a nonzero depth.
+    /// RX completions can only select an owned buffer slot after the driver's bounds check.
     #[kani::proof]
-    fn prove_ena_next_tail_bounded() {
-        let tail: u16 = kani::any();
-        let depth: u16 = kani::any();
-        let n = next_tail(tail, depth);
-        if depth == 0 {
-            assert!(n == 0);
-        } else {
-            assert!(n < depth);
+    fn prove_ena_rx_buf_index_bounded() {
+        let req_id: u16 = kani::any();
+        let id = req_id as usize;
+        if id < ENA_RING_DEPTH {
+            assert!(id / BUFS_PER_FRAME < BUF_FRAMES);
         }
     }
 }

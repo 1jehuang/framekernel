@@ -40,49 +40,40 @@ impl FrameNic {
 
 /// Live AWS ENA `smoltcp::phy::Device` adapter (`#![forbid(unsafe_code)]`).
 ///
-/// Bridges `smoltcp`'s zero-allocation `RxToken`/`TxToken` interface to `hal::ena`'s
-/// MMIO doorbell and `EnaRingState` TX/RX submission/completion rings.
+/// Wraps `hal::ena::Ena`, which owns the real TX/RX descriptor rings and DMA buffers, so
+/// the same generic `http_get` path used with e1000 in QEMU runs over ENA on Nitro.
 pub struct EnaNic {
-    info: hal::ena::EnaInfo,
-    tx_ring: hal::ena::EnaRingState,
-    rx_queue: VecDeque<Vec<u8>>,
-    tx_doorbell_off: usize,
-    tx_packets: u64,
+    hw: hal::ena::Ena,
 }
 
 impl EnaNic {
-    pub fn new(info: hal::ena::EnaInfo, tx_doorbell_off: usize) -> Self {
-        Self {
-            info,
-            tx_ring: hal::ena::EnaRingState::new(),
-            rx_queue: VecDeque::new(),
-            tx_doorbell_off,
-            tx_packets: 0,
-        }
-    }
-
-    /// Initialize live AWS ENA Admin Queues and create TX/RX I/O queues. All
-    /// device-visible DMA frames are allocated and owned inside `hal::ena`.
+    /// Reset the ENA, bring up admin queues and create polled TX/RX I/O queues.
     pub fn init_live(info: hal::ena::EnaInfo) -> Result<Self, &'static str> {
-        let mut admin = hal::ena::EnaAdminQueues::init(&info)?;
-        admin.create_io_queues()?;
-        Ok(Self::new(info, 0x1000))
+        Ok(Self {
+            hw: hal::ena::Ena::init(&info)?,
+        })
     }
 
-    /// Inject a completed RX Ethernet frame from the ENA RX completion queue.
-    pub fn push_rx_frame(&mut self, frame: Vec<u8>) {
-        self.rx_queue.push_back(frame);
+    pub fn hw(&self) -> &hal::ena::Ena {
+        &self.hw
     }
 
-    /// Total frames submitted to the ENA TX ring.
+    pub fn mac(&self) -> [u8; 6] {
+        self.hw.mac()
+    }
+
+    /// Total frames DMA'd onto the ENA TX ring.
     pub fn tx_packets(&self) -> u64 {
-        self.tx_packets
+        self.hw.tx_packets()
+    }
+
+    /// Total frames received from the ENA RX completion queue.
+    pub fn rx_packets(&self) -> u64 {
+        self.hw.rx_packets()
     }
 }
 
-pub struct EnaTxToken<'a> {
-    nic: &'a mut EnaNic,
-}
+pub struct EnaTxToken<'a>(&'a mut hal::ena::Ena);
 
 impl<'a> TxToken for EnaTxToken<'a> {
     fn consume<R, F>(self, len: usize, f: F) -> R
@@ -91,14 +82,8 @@ impl<'a> TxToken for EnaTxToken<'a> {
     {
         let mut buf = vec![0u8; len];
         let res = f(&mut buf);
-        if let Some(slot) = self.nic.tx_ring.push_slot() {
-            if hal::ena::ring_doorbell(&self.nic.info, self.nic.tx_doorbell_off, (slot + 1) as u16)
-                .is_ok()
-            {
-                self.nic.tx_packets += 1;
-            }
-            let _ = self.nic.tx_ring.pop_slot();
-        }
+        // A full ring drops the frame like a real NIC; TCP retransmission recovers.
+        let _ = self.0.transmit(&buf);
         res
     }
 }
@@ -108,18 +93,25 @@ impl Device for EnaNic {
     type TxToken<'a> = EnaTxToken<'a>;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let frame = self.rx_queue.pop_front()?;
-        Some((FrameRxToken(frame), EnaTxToken { nic: self }))
+        let mut buf = vec![0u8; hal::ena::BUF_SIZE];
+        let n = self.hw.receive(&mut buf)?;
+        buf.truncate(n);
+        Some((FrameRxToken(buf), EnaTxToken(&mut self.hw)))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        Some(EnaTxToken { nic: self })
+        if self.hw.tx_ready() {
+            Some(EnaTxToken(&mut self.hw))
+        } else {
+            None
+        }
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = 1514;
+        caps.max_burst_size = Some(1);
         caps
     }
 }

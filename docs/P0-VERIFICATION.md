@@ -370,17 +370,19 @@ were mutable public MMIO bases, doorbell offsets were unchecked, and
 `EnaIoRing::ring_doorbell` divided by a caller-chosen zero depth.
 
 Now `EnaInfo` carries a private MMIO base set only by `probe` (`bar0` is
-informational). Admin submission exists only as a private method of
-`EnaAdminQueues`, which allocates, zeroes and permanently owns its AQ/ACQ and
-TX/RX queue frames (`DmaFrame`, not `Copy`, never exposed, never freed because
-no device-quiesce proof exists yet). `ring_doorbell` and `EnaIoRing::new` admit
-only 4-byte-aligned offsets in `0x1000..ENA_DOORBELL_WINDOW` and nonzero depths.
+informational). No safe API takes a physical DMA or MMIO address: `hal::ena::Ena`
+(the real TX/RX data path) allocates, zeroes and permanently owns its readless-MMIO,
+AQ/ACQ/AENQ, TX/RX SQ/CQ and packet-buffer frames (never freed because no
+device-quiesce proof exists yet; `Ena` is not `Clone`). Admin submission is private.
+Device-reported SQ doorbell offsets must pass `doorbell_offset_admitted` (4-byte
+aligned, `0x1000..ENA_DOORBELL_WINDOW`) or init fails; inadmissible optional CQ head
+doorbells are ignored. RX completions select a buffer only if `req_id < depth`.
 
-Evidence: Kani `prove_ena_admin_slot_in_frame`, `prove_ena_doorbell_admission`
-and `prove_ena_next_tail_bounded` (all symbolic, production functions), plus the
-existing ENA ring/probe harnesses, all `VERIFICATION:- SUCCESSFUL` with Kani
-0.68.0; hosted tests exhaust every `u16` tail and reject control-register and
-out-of-window doorbells.
+Evidence: Kani `prove_ena_admin_slot_in_frame`, `prove_ena_io_slot_in_frame`,
+`prove_ena_doorbell_admission` and `prove_ena_rx_buf_index_bounded` (symbolic,
+production functions), plus the existing ENA ring/probe harnesses; hosted tests
+exhaust every `u16` counter for slot bounds, reject control-register and
+out-of-window doorbells, and drive a simulated device through >20 TX/RX ring wraps.
 
 Scope: this removes safe arbitrary-write and arbitrary-DMA-target paths from
 the ENA control plane only. TX/RX descriptor encoders (`EnaTxDesc::new`,
