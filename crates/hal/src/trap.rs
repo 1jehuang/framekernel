@@ -189,10 +189,8 @@ mod x86_64 {
     extern "sysv64" fn handle_lapic_timer() {
         TIMER_TICKS.fetch_add(1, Ordering::SeqCst);
         let base = LAPIC_BASE.load(Ordering::Relaxed);
-        // SAFETY: Writing 0 to LAPIC EOI register (offset 0xB0) acknowledges the timer IRQ.
-        unsafe {
-            core::ptr::write_volatile((base + 0xB0) as *mut u32, 0);
-        }
+        // Writing 0 to the EOI register (0xB0 / x2APIC MSR 0x80B) acks the IRQ.
+        crate::lapic::write(base, 0xB0, 0);
     }
 
     #[unsafe(naked)]
@@ -399,6 +397,7 @@ mod x86_64 {
 
     pub fn lapic_timer_selftest(lapic_addr: u64, target_ticks: u64) -> u64 {
         LAPIC_BASE.store(lapic_addr, Ordering::Relaxed);
+        crate::lapic::detect();
         TIMER_TICKS.store(0, Ordering::SeqCst);
 
         // SAFETY: Under UEFI identity mapping, `lapic_addr` is the Local APIC MMIO page.
@@ -409,19 +408,15 @@ mod x86_64 {
             asm!("out 0x21, al", in("al") 0xFFu8, options(nomem, nostack, preserves_flags));
             asm!("out 0xA1, al", in("al") 0xFFu8, options(nomem, nostack, preserves_flags));
 
-            let svr = (lapic_addr + 0xF0) as *mut u32;
-            let lvt_timer = (lapic_addr + 0x320) as *mut u32;
-            let init_count = (lapic_addr + 0x380) as *mut u32;
-            let div_config = (lapic_addr + 0x3E0) as *mut u32;
-
+            use crate::lapic;
             // Enable LAPIC + set spurious vector 0xFF.
-            core::ptr::write_volatile(svr, 0x100 | (LAPIC_SPURIOUS_VECTOR as u32));
+            lapic::write(lapic_addr, 0xF0, 0x100 | (LAPIC_SPURIOUS_VECTOR as u32));
             // Divide by 16.
-            core::ptr::write_volatile(div_config, 0x3);
+            lapic::write(lapic_addr, 0x3E0, 0x3);
             // Periodic mode (bit 17) on vector 0x20.
-            core::ptr::write_volatile(lvt_timer, (1 << 17) | (LAPIC_TIMER_VECTOR as u32));
+            lapic::write(lapic_addr, 0x320, (1 << 17) | (LAPIC_TIMER_VECTOR as u32));
             // Initial count (fast enough for ~ms ticks in QEMU).
-            core::ptr::write_volatile(init_count, 0x1_0000);
+            lapic::write(lapic_addr, 0x380, 0x1_0000);
 
             asm!("sti", options(nomem, nostack, preserves_flags));
             while TIMER_TICKS.load(Ordering::SeqCst) < target_ticks {
@@ -430,8 +425,8 @@ mod x86_64 {
             asm!("cli", options(nomem, nostack, preserves_flags));
 
             // Mask timer (bit 16) and zero initial count.
-            core::ptr::write_volatile(lvt_timer, 1 << 16);
-            core::ptr::write_volatile(init_count, 0);
+            lapic::write(lapic_addr, 0x320, 1 << 16);
+            lapic::write(lapic_addr, 0x380, 0);
         }
 
         TIMER_TICKS.load(Ordering::SeqCst)

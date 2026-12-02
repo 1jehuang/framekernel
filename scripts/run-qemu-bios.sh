@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 "$ROOT/scripts/build-usertests.sh"
-"$ROOT/scripts/build-bios-img.sh"
+"$ROOT/scripts/build-bios-img.sh"  # honours BIOS_KERNEL_CMDLINE (e.g. rk.x2apic)
 NVME_IMG="$ROOT/target/nvme-scratch.img"
 truncate -s 8M "$NVME_IMG"
 if [[ ! -f "$ROOT/target/dyn-rootfs.tar" ]]; then

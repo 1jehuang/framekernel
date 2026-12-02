@@ -285,9 +285,21 @@ pub extern "sysv64" fn bios_main(magic: u32, mbi: u64) -> ! {
         kprintln!("[rust-kernel] bad Multiboot2 magic {magic:#x}");
         hal::exit_qemu(0x11)
     }
+    // `rk.x2apic` emulates AWS SPR+ metal firmware (hand-off in x2APIC) so
+    // QEMU exercises the same MSR-based LAPIC path.
+    if mbi_cmdline(mbi).is_some_and(|c| c.windows(9).any(|w| w == b"rk.x2apic")) {
+        hal::lapic::enable_x2apic();
+    }
     let apic_base = force_xapic_mode();
-    kprintln!("[rust-kernel] IA32_APIC_BASE at handoff = {apic_base:#x}");
-    hal::serial::early_marker("[rk-early] C: xAPIC forced, parsing MBI\n");
+    kprintln!(
+        "[rust-kernel] IA32_APIC_BASE at handoff = {apic_base:#x} ({})",
+        if hal::lapic::is_x2apic() {
+            "x2APIC kept"
+        } else {
+            "xAPIC"
+        }
+    );
+    hal::serial::early_marker("[rk-early] C: LAPIC mode recorded, parsing MBI\n");
     let info = parse_mbi(mbi);
     hal::serial::early_marker("[rk-early] D: MBI parsed, probing ACPI SPCR/PCI\n");
     if let Some(u) = hal::serial::probe_console(info.rsdp_addr) {
@@ -331,45 +343,15 @@ fn mbi_cmdline(mbi: u64) -> Option<&'static [u8]> {
     None
 }
 
-/// Legacy firmware may hand off with the LAPIC in x2APIC mode, in which the
-/// MMIO register window (used by the kernel's ICR/timer code) is inert. Drop
-/// back to xAPIC: x2APIC -> disabled -> xAPIC is the only legal transition.
+/// Record the firmware LAPIC mode and software-enable the LAPIC. Legacy BIOS
+/// on Sapphire Rapids+ `.metal` hands off in (possibly locked) x2APIC mode, so
+/// we stay in whichever mode firmware chose; `hal::lapic` handles both.
+/// Legacy BIOS also leaves SVR.APIC_EN=0, and some APICs then drop outgoing
+/// INIT/SIPI, so enable it with spurious vector 0xFF (UEFI firmware does this).
 /// Returns the original IA32_APIC_BASE value.
 fn force_xapic_mode() -> u64 {
-    const IA32_APIC_BASE: u32 = 0x1b;
-    const EN: u64 = 1 << 11;
-    const EXTD: u64 = 1 << 10;
-    let rdmsr = || {
-        let (lo, hi): (u32, u32);
-        // SAFETY: IA32_APIC_BASE is architectural on all x86_64 CPUs; ring 0.
-        unsafe {
-            core::arch::asm!("rdmsr", in("ecx") IA32_APIC_BASE, out("eax") lo, out("edx") hi, options(nomem, nostack))
-        };
-        (hi as u64) << 32 | lo as u64
-    };
-    let wrmsr = |v: u64| {
-        // SAFETY: only toggles EN/EXTD along the architecturally legal path
-        // during single-threaded early boot before any LAPIC use.
-        unsafe {
-            core::arch::asm!("wrmsr", in("ecx") IA32_APIC_BASE, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nomem, nostack))
-        };
-    };
-    let orig = rdmsr();
-    if orig & EXTD != 0 {
-        wrmsr(orig & !(EN | EXTD));
-        wrmsr((orig & !EXTD) | EN);
-    }
-    // Legacy BIOS leaves the LAPIC software-disabled (SVR.APIC_EN=0); some
-    // virtual/real APICs then drop outgoing INIT/SIPI. Enable it with a
-    // spurious vector of 0xFF (UEFI firmware does this before handoff).
-    let base = rdmsr() & 0xf_ffff_f000;
-    // SAFETY: LAPIC MMIO page is identity-mapped UC (3..4 GiB hole); SVR is
-    // at offset 0xF0. Single-threaded early boot.
-    unsafe {
-        let svr = (base + 0xf0) as *mut u32;
-        let v = core::ptr::read_volatile(svr);
-        core::ptr::write_volatile(svr, v | 0x1ff);
-    }
+    let orig = hal::lapic::detect();
+    hal::lapic::software_enable(orig & 0xf_ffff_f000, 0xff);
     orig
 }
 

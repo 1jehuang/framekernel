@@ -19,9 +19,6 @@ mod imp {
     const TRAMPOLINE_ADDR: u64 = 0x8000;
     const SIPI_VECTOR: u32 = (TRAMPOLINE_ADDR >> 12) as u32;
 
-    const LAPIC_ICR_LO: usize = 0x300;
-    const LAPIC_ICR_HI: usize = 0x310;
-
     use core::arch::asm;
 
     /// 64-bit AP entry point jumped to from the low-memory trampoline.
@@ -36,14 +33,6 @@ mod imp {
     }
 
     #[inline]
-    fn lapic_write(lapic_base: u64, offset: usize, val: u32) {
-        // SAFETY: `lapic_base` is the valid LAPIC MMIO base from ACPI MADT.
-        unsafe {
-            core::ptr::write_volatile((lapic_base as usize + offset) as *mut u32, val);
-        }
-    }
-
-    #[inline]
     fn spin_delay(iters: u32) {
         for _ in 0..iters {
             core::hint::spin_loop();
@@ -53,6 +42,7 @@ mod imp {
     /// Wake all APs listed in `apic_ids` (excluding `bsp_apic_id`) using INIT-SIPI-SIPI.
     /// Returns the total number of online CPUs (BSP + woken APs).
     pub fn start_aps(lapic_base: u64, bsp_apic_id: u8, apic_ids: &[u8]) -> u32 {
+        crate::lapic::detect();
         let cr3: u64;
         // SAFETY: Reading CR3 in Ring 0 is always valid.
         unsafe {
@@ -148,21 +138,18 @@ mod imp {
             }
             expected += 1;
             // INIT IPI
-            lapic_write(lapic_base, LAPIC_ICR_HI, (apic_id as u32) << 24);
-            lapic_write(lapic_base, LAPIC_ICR_LO, 0x0000_4500);
+            crate::lapic::send_ipi(lapic_base, apic_id as u32, 0x0000_4500);
             // MP spec: wait >=10 ms after INIT before SIPI (~1-2M PAUSEs on
             // current Xeons). Legacy-BIOS hosts leave APs in a fresh INIT
             // state, so this delay matters there (UEFI MP services hide it).
             spin_delay(2_000_000);
             // SIPI #1
-            lapic_write(lapic_base, LAPIC_ICR_HI, (apic_id as u32) << 24);
-            lapic_write(lapic_base, LAPIC_ICR_LO, 0x0000_4600 | SIPI_VECTOR);
+            crate::lapic::send_ipi(lapic_base, apic_id as u32, 0x0000_4600 | SIPI_VECTOR);
             spin_delay(200_000);
             // SIPI #2 (Intel MP spec) if the AP has not checked in yet; real
             // hardware and Nitro vCPUs may miss or be slow to act on the first.
             if ONLINE_CPUS.load(Ordering::Acquire) < expected {
-                lapic_write(lapic_base, LAPIC_ICR_HI, (apic_id as u32) << 24);
-                lapic_write(lapic_base, LAPIC_ICR_LO, 0x0000_4600 | SIPI_VECTOR);
+                crate::lapic::send_ipi(lapic_base, apic_id as u32, 0x0000_4600 | SIPI_VECTOR);
             }
             // Wait for this AP to check in
             for _ in 0..50_000_000 {
