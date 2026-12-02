@@ -105,6 +105,73 @@ missing ENA `Default` and the large syscall-action enum). These are not hidden b
 | NVMe / SMP / UART | Local queue-index/phase arithmetic, fixed trampoline vector arithmetic, port and exit-code arithmetic | Production driver/startup assembly, device ownership, MMIO/DMA or AP synchronization |
 | HAL RNG | Local SplitMix64 arithmetic identities | Entropy quality, production RNG correspondence or cryptographic unpredictability |
 
+### Second increment: allocator reclamation and boot-region normalization
+
+The production allocator now rejects misaligned, never-issued, foreign-range and
+already-recycled addresses without decrementing accounting. Boot-map ranges are
+overflow-checked, page-aligned, sorted and unioned before allocation so overlapping
+descriptors do not issue the same frame twice. A corrupt region count is clamped
+to the boot-map array size. This validates metadata, not firmware's claim that a
+range is actually usable and does not overlap live kernel/firmware objects.
+
+When the fixed recycle stack is full, reclamation retains allocated accounting
+and does not forget the address by decrementing its charge. Because public
+`dealloc_frame` still returns no status, callers that do not retry can permanently
+lose this capacity. This was already a finite-recycle-storage limitation; it is
+not a complete reclamation design. Reclamation also scans recorded regions and
+recycled entries rather than providing a constant-time free guarantee.
+
+Three adjacent `mm_proofs.rs` harnesses exercise production code:
+
+- Four symbolic allocate/contiguous-allocate/free operations over two frames,
+  comparing address state and accounting against a reference live set; free
+  addresses range over all `u64`. This is **address state**, not handle ownership.
+- Two length-two-page boot descriptors, each starting at page zero or one of a
+  three-page window, including duplicate/overlapping/reversed order cases.
+- Full recycle stack plus one retained frame, then pop/retry/duplicate-return
+  checks using the Kani capacity of 16, not production capacity 4096.
+
+All three passed again in a **completed** full-gate run. Earlier exploratory runs
+were canceled after excessive solver memory use; those were not reported as
+full-suite passes. The original allocation/reuse harness keeps its same
+2–6-frame input domain with a smaller checked unwind bound of six; unwinding
+assertions remain enabled. Its final run passed in approximately 51 seconds.
+
+Hosted integration passed 30 HAL tests and 44 kernel tests. A QEMU KVM boot with
+both allocator and usercopy changes passed, including frame reuse/clone tests and
+the mandatory P0 usercopy regression marker. Full P0 ownership remains missing:
+`PhysFrame` is still public and `Copy`, so a stale or forged handle naming a
+currently allocated address is indistinguishable from its legitimate owner.
+Safe APIs for frame writes, mapping and root switching still need an enforceable
+capability/lifetime design, not just these reclamation checks.
+
+### Completed integration evidence (December 2, 2026)
+
+```sh
+cargo fmt --all
+./scripts/verify-unsafe.sh
+justrust check -p hal
+justrust test -p hal --lib
+justrust test -p kernel --lib
+```
+
+The combined command completed with exit zero in 165 seconds: **30/30 HAL Kani
+harnesses and 8/8 kernel Kani harnesses**, followed by 30 HAL and 44 kernel hosted
+unit tests. The HAL count includes the baseline 21, six usercopy harnesses and
+three allocator harnesses. The inventory links 14 unsafe-containing modules to
+tags, not to complete soundness proofs. Kani's concurrency warning remains a
+limitation, not a suppressed check. Local full-run output is retained at
+`/tmp/jcode-bg-tasks/492019ckc8.output`; hosted test reports are
+`20261201-161731847-2858212` (HAL) and `20261201-161734362-2858531` (kernel).
+
+The final isolated QEMU KVM run also exited with pass status 33 and required the
+`P0 usercopy regression: RO/supervisor rejection + RW copy + cross-page EFAULT passed`
+serial marker. It built `boot-uefi` with the unsupported-hosted UEFI cross target
+into session scratch storage, preserving the other session's target/ESP images.
+The serial log is at
+`/home/jeremy/.jcode/scratch/p0-usercopy-guest/serial.log`. No AWS instance was
+launched, so no `.metal` acceptance is claimed.
+
 Kani changes `MAX_MEMORY_REGIONS` from 128 to 4 and recycled-frame capacity from
 4096 to 16. These are materially smaller configurations. Bounded successes need
 an explicit generalization argument or production-parameter proofs.
@@ -160,7 +227,9 @@ safe caller can cause invalid physical writes, frees or control transfers.
 - Prove uniqueness for arbitrary legal allocation/free histories, valid
   contiguous extents, accounting conservation and exact-once release. Cover
   full recycle storage, exhaustion, partial construction and error rollback.
-  Current deallocation does not establish provenance or reject duplicate frees.
+  The new reclamation checks establish issued-address membership and reject an
+  already-recycled duplicate, but do not establish ownership of a live allocation
+  or reject a stale handle after the same address has been reallocated.
 - Prove the global lock and interrupt protocol actually serialize every relevant
   access. Sequential Kani lock tests do not justify SMP or IRQ safety.
 - Track an initialization state. Allocation alone does not zero frames. Every

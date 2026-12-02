@@ -72,7 +72,7 @@ graph TD
 
 ### Defense-in-Depth Security Model
 Because `rust-kernel` hosts untrusted tenants directly on bare metal without nested VMs, security rests on three layers:
-1. **Framekernel Safety Boundary (by construction)**: `crates/hal` and `crates/boot-uefi` contain the entire `unsafe` trusted computing base (TCB). `crates/kernel` and all higher OS crates enforce `#![forbid(unsafe_code)]`, ruling out spatial/temporal memory corruption and data races across 95%+ of the OS.
+1. **Framekernel Safety Boundary (by construction)**: project-owned unsafe code belongs in `crates/hal` and `crates/boot-uefi`. `crates/kernel` and higher OS crates enforce `#![forbid(unsafe_code)]`. Their Rust memory-safety guarantees depend on sound HAL/dependency APIs and compiler assumptions. The complete trusted computing base includes relevant unsafe dependencies, boot code and toolchain components. This boundary alone does not prove tenant isolation or panic freedom.
 2. **Formal Verification (Verus / Kani)**:
    - **HAL / MMU soundness**: Prove page tables never map kernel frames writable into Ring 3, enforce W^X, never alias physical frames across tenants (except read-only CAS/CoW frames), never double-allocate frames, and always enforce canonical user bounds + `#PF` recovery in `uaccess`.
    - **Multi-tenant logic invariants**: Prove VFS path resolution cannot escape a tenant root, syscalls cannot access another tenant's PIDs/FDs/IPC, quotas cannot be bypassed, core scheduling never co-schedules different `TenantId`s on SMT siblings, and every snapshot fork re-seeds the CSPRNG before returning to userspace.
@@ -229,5 +229,6 @@ The following are required acceptance gates, not a record that they have all pas
 - [ ] Guest Jcode build and execution, including required tools and subprocess workflows.
 - [ ] Serialized `vfork` subprocess/exec/wait acceptance, separately from general process scheduling and concurrency.
 - [ ] ENA external packet transmission and external HTTP/TCP, beyond in-memory `FrameNic` tests.
+- [ ] Complete the [P0 ownership and isolation obligations](P0-VERIFICATION.md). Current usercopy permission and bounded allocator proofs do not establish end-to-end isolation.
 - [ ] Disposable AWS `.metal` acceptance of these workloads with bounded-TTL cleanup.
 - [ ] Matched repeated benchmarks with identical inputs, toolchains, hardware, cache state and timing boundaries, calibrated elapsed clocks, sample counts and variability. No speedup claim until these gates pass. gVisor/Firecracker comparisons require their own matched measurements.

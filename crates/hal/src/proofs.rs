@@ -109,7 +109,9 @@ mod kani_proofs {
     /// Proof: `FrameAllocator` never double-allocates, always returns 4 KiB-aligned
     /// distinct frames within the usable region, and safely reuses deallocated frames.
     #[kani::proof]
-    #[kani::unwind(10)]
+    // All loops in this history are bounded by the four-region Kani configuration
+    // or its single recycled frame. Unwinding assertions remain enabled.
+    #[kani::unwind(6)]
     fn prove_frame_allocator_no_double_alloc_or_overlap() {
         let pages: u64 = kani::any();
         kani::assume((2..=6).contains(&pages));

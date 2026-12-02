@@ -7,7 +7,7 @@
 
 # rust-kernel
 
-**Formally verified Rust kernel for bare-metal cloud.**
+**Rust framekernel for bare-metal cloud, with incremental formal verification.**
 
 Multi-tenant isolation without VMs or Linux's C attack surface.
 
@@ -32,7 +32,7 @@ Multi-tenant cloud compute (AI coding agents, serverless sandboxes, bursty CI/bu
 
 The following latency, memory and throughput goals are unmeasured at production workload scale. The implemented scheduler policy and process bookkeeping are not evidence of a working general-purpose concurrent process scheduler.
 
-1. **Zero-Cost Safety + Formal Verification**: `#![forbid(unsafe_code)]` across 95%+ of the OS (`crates/kernel`) eliminates memory-corruption CVEs at compile time, while **Kani/Verus formal proofs** verify the small `unsafe` HAL TCB (page tables, frame allocator, `uaccess`) and safe-Rust isolation invariants (VFS root containment, quotas, core scheduling, fork RNG re-seeding) with **zero runtime overhead**.
+1. **Safe-Rust Boundary + Incremental Formal Verification**: `crates/kernel` enforces `#![forbid(unsafe_code)]`. Its memory-safety guarantees still depend on sound HAL APIs and dependencies. Existing **Kani harnesses** cover selected helpers, bounded executions and usercopy permission decisions. Proving the complete unsafe HAL and multi-tenant isolation remains a design goal, not an achieved certification. No Verus implementation proofs are present.
 2. **Hardware Side-Channel Mitigations (Overhead Unmeasured)**: Core scheduling (no cross-tenant SMT), `IBPB`/`VERW` barriers on cross-tenant switches, and IOMMU DMA isolation contain microarchitectural leaks without paying a nested-KVM tax (modern AMD `c8a.metal` / Intel `RDCL_NO` CPUs also need zero KPTI overhead).
 3. **Unified Elastic Resource Sharing**: One physical frame allocator (~0-5 MB idle RAM/tenant), one shared read-only CAS page cache across all tenants, and a work-conserving scheduler that bursts an active build across all 96 cores in microseconds.
 4. **Snapshot-Native by Construction**: Immutable content-addressed VFS trees + CoW overlays + serializable sandbox state give O(1) (<1 ms) workspace branching, rollback, and freeze/thaw to S3/R2.
@@ -76,6 +76,8 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 - [ ] Build and execute Jcode and its required subprocess/tool workflows in the guest.
 - [ ] Verify the serialized `vfork` subset with end-to-end subprocess/exec/wait tests, then separately verify general scheduling and concurrency.
 - [ ] Verify ENA external packet transmission and a real external HTTP/TCP exchange.
+- [x] Narrow P0 proof increments: production usercopy permission decisions and bounded allocator reclamation/region-normalization cases, with Kani, hosted tests and QEMU regressions.
+- [ ] Complete P0 ownership, mapping/usercopy/fault, privilege-transition and DMA isolation proofs. Passing the current harness suite does not close this gate.
 - [ ] Repeat workload acceptance on disposable AWS `.metal` with bounded-TTL termination.
 - [ ] Run matched repeated compile/link/run, Cargo and Jcode benchmarks with identical inputs, toolchains, cache states and timing boundaries, calibrated clocks, sample counts and variability. Measure gVisor/Firecracker separately before claiming ratios.
 
@@ -83,9 +85,9 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 
 | Layer | Security Bug Classes Covered | Runtime Cost |
 | :--- | :--- | :--- |
-| **1. Framekernel (`#![forbid(unsafe_code)]`)** | **Ruled out by construction** across 95%+ of the OS: buffer overflows, out-of-bounds reads/writes, use-after-free, double-free, dangling pointers, and data races (`Send`/`Sync`). | **Zero** (compile-time) |
-| **2. Formal Verification (Kani / Verus)** | **Ruled out by proof**: `crates/hal` MMU/paging/frame-allocator/`uaccess` soundness (no kernel frames writable in Ring 3, W^X, no cross-tenant frame aliasing, canonical bounds + `#PF` recovery) and safe-Rust isolation logic (VFS root containment, PID/FD/IPC isolation, quota enforcement, core scheduling, mandatory CSPRNG re-seeding on fork, panic-freedom on user input). | **Zero** (offline proofs) |
-| **3. Hardware Mitigations** | **Contained, not eliminated**: CPU microarchitectural side-channels (Spectre/SMT/MDS) and PCIe DMA attacks, mitigated via core scheduling (no cross-tenant SMT), `IBPB`/`VERW` on cross-tenant switches, and IOMMU isolation. | Unmeasured on target AWS `.metal` hardware |
+| **1. Framekernel (`#![forbid(unsafe_code)]`)** | The kernel crate cannot contain unsafe code. Rust memory-safety guarantees remain conditional on sound unsafe HAL/dependency APIs and compiler assumptions. Safe Rust alone does not establish tenant authorization or prevent logic errors and panics. | Compile-time enforcement, runtime checking costs depend on operations |
+| **2. Formal Verification (Kani)** | Selected helper properties, bounded allocator executions and production usercopy permission decisions. **Not established:** whole-HAL soundness, complete mapping/usercopy/fault safety or end-to-end multi-tenant isolation. See [P0 scope](docs/P0-VERIFICATION.md). | Offline proof execution, required implementation checks can have runtime cost |
+| **3. Hardware Mitigations (Target)** | Core scheduling, `IBPB`/`VERW`, KPTI and IOMMU isolation require implementation and hardware acceptance evidence. Signature recognition or feature detection does not establish active isolation. | Unmeasured on target AWS `.metal` hardware |
 | **4. Residual Risks (Out of Scope)** | **Not ruled out by any OS alone**: shared L3/memory-bus/I/O timing noise (covert channels), CPU silicon/microcode/firmware bugs, formal-spec model gaps (mitigated with fuzzing + LTP), and vulnerabilities inside a tenant's own userspace code. | N/A |
 
 `rust-kernel` is built for general-purpose multi-tenant cloud sandboxing, driven by two first-class workloads:

@@ -86,10 +86,16 @@ const MAX_RECYCLED_FRAMES: usize = 4096;
 #[cfg(kani)]
 const MAX_RECYCLED_FRAMES: usize = 16;
 
-/// Region-backed physical frame allocator with O(1) recycled free stack.
+/// Region-backed physical frame allocator with O(1) recycled allocation.
+///
+/// Reclamation checks issued-address membership and rejects already recycled frames.
+/// `PhysFrame` remains a public, copyable address, not a linear ownership token:
+/// a stale/forged handle naming a currently allocated frame cannot be distinguished
+/// from its legitimate owner. Callers must still uphold exclusive ownership.
 pub struct FrameAllocator {
     regions: [MemoryRegion; MAX_MEMORY_REGIONS],
     region_count: usize,
+    region_starts: [u64; MAX_MEMORY_REGIONS],
     recycled: [u64; MAX_RECYCLED_FRAMES],
     recycled_count: usize,
     allocated_frames: u64,
@@ -101,6 +107,7 @@ impl FrameAllocator {
         Self {
             regions: [MemoryRegion::EMPTY; MAX_MEMORY_REGIONS],
             region_count: 0,
+            region_starts: [0; MAX_MEMORY_REGIONS],
             recycled: [0; MAX_RECYCLED_FRAMES],
             recycled_count: 0,
             allocated_frames: 0,
@@ -115,15 +122,54 @@ impl FrameAllocator {
         self.allocated_frames = 0;
         self.total_frames = 0;
 
-        for r in info.usable_regions() {
-            let start = align_up(r.start.max(MIN_ALLOC_ADDR), PAGE_SIZE);
-            let end = align_down(r.end(), PAGE_SIZE);
-            if end > start && self.region_count < MAX_MEMORY_REGIONS {
-                let len = end - start;
-                self.regions[self.region_count] = MemoryRegion { start, len };
+        // Treat malformed handoffs conservatively. Overflowing ranges are discarded,
+        // and a corrupt count cannot index outside the fixed boot map.
+        for r in &info.usable_regions[..info.usable_region_count.min(MAX_MEMORY_REGIONS)] {
+            let Some(raw_end) = r.start.checked_add(r.len) else {
+                continue;
+            };
+            let Some(start) = r.start.max(MIN_ALLOC_ADDR).checked_add(PAGE_SIZE - 1) else {
+                continue;
+            };
+            let start = align_down(start, PAGE_SIZE);
+            let end = align_down(raw_end, PAGE_SIZE);
+            if end > start {
+                self.regions[self.region_count] = MemoryRegion {
+                    start,
+                    len: end - start,
+                };
                 self.region_count += 1;
-                self.total_frames += len / PAGE_SIZE;
             }
+        }
+        if self.region_count == 1 {
+            self.region_starts[0] = self.regions[0].start;
+            self.total_frames = self.regions[0].len / PAGE_SIZE;
+            return;
+        }
+        // Sort and union overlaps before any frame is issued. Input order, repeated
+        // descriptors and nested ranges must never cause duplicate allocation.
+        for i in 1..self.region_count {
+            let mut j = i;
+            while j > 0 && self.regions[j].start < self.regions[j - 1].start {
+                self.regions.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        let mut merged = 0;
+        for i in 0..self.region_count {
+            let r = self.regions[i];
+            if merged > 0 && r.start <= self.regions[merged - 1].end() {
+                let last = &mut self.regions[merged - 1];
+                last.len = last.end().max(r.end()) - last.start;
+            } else {
+                self.regions[merged] = r;
+                merged += 1;
+            }
+        }
+        self.region_count = merged;
+        for i in 0..merged {
+            self.region_starts[i] = self.regions[i].start;
+            self.total_frames += self.regions[i].len / PAGE_SIZE;
         }
     }
 
@@ -157,26 +203,47 @@ impl FrameAllocator {
         None
     }
 
-    /// Return a previously allocated 4 KiB physical frame to the free pool.
+    /// Return an issued, not currently recycled frame to the free pool.
+    /// Invalid addresses and duplicate returns are ignored in release builds too.
+    /// If the fixed recycled stack is full, retain the frame as allocated. This
+    /// intentionally leaks capacity unless its owner retries after space opens,
+    /// rather than undercounting ownership or forgetting duplicate-return state.
     pub fn dealloc_frame(&mut self, frame: PhysFrame) {
-        debug_assert!(frame.addr % PAGE_SIZE == 0);
-        if self.allocated_frames > 0 {
-            self.allocated_frames -= 1;
-        }
-        if self.recycled_count < MAX_RECYCLED_FRAMES {
-            self.recycled[self.recycled_count] = frame.addr;
-            self.recycled_count += 1;
-        }
+        self.try_dealloc_frame(frame);
     }
 
-    /// Bulk-return a slice of previously allocated 4 KiB physical frames in one lock acquisition.
-    ///
-    /// Used by whole-tenant arena teardown to reclaim all of a tenant's frames at once.
-    pub fn dealloc_frames(&mut self, frames: &[PhysFrame]) -> usize {
-        for &frame in frames {
-            self.dealloc_frame(frame);
+    fn try_dealloc_frame(&mut self, frame: PhysFrame) -> bool {
+        if frame.addr % PAGE_SIZE != 0 || self.recycled_count == MAX_RECYCLED_FRAMES {
+            return false;
         }
-        frames.len()
+        for i in 0..self.recycled_count {
+            if self.recycled[i] == frame.addr {
+                return false;
+            }
+        }
+        let mut issued = false;
+        for i in 0..self.region_count {
+            if self.region_starts[i] <= frame.addr && frame.addr < self.regions[i].start {
+                issued = true;
+                break;
+            }
+        }
+        if !issued {
+            return false;
+        }
+        self.recycled[self.recycled_count] = frame.addr;
+        self.recycled_count += 1;
+        self.allocated_frames -= 1;
+        true
+    }
+
+    /// Bulk-return frames, reporting only successfully reclaimed frames.
+    pub fn dealloc_frames(&mut self, frames: &[PhysFrame]) -> usize {
+        let mut reclaimed = 0;
+        for &frame in frames {
+            reclaimed += usize::from(self.try_dealloc_frame(frame));
+        }
+        reclaimed
     }
 
     pub fn total_frames(&self) -> u64 {
@@ -519,6 +586,93 @@ mod tests {
     }
 
     #[test]
+    fn reclamation_rejects_unissued_foreign_misaligned_and_duplicate_frames() {
+        let mut info = BootInfo::empty();
+        info.push_usable_region(MIN_ALLOC_ADDR, 4 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::empty();
+        alloc.init_from_boot_info(&info);
+        let first = alloc.alloc_frame().unwrap();
+        for addr in [
+            0,
+            MIN_ALLOC_ADDR - PAGE_SIZE,
+            MIN_ALLOC_ADDR + 1,
+            MIN_ALLOC_ADDR + PAGE_SIZE,
+            MIN_ALLOC_ADDR + 4 * PAGE_SIZE,
+            u64::MAX,
+        ] {
+            alloc.dealloc_frame(PhysFrame { addr });
+            assert_eq!(alloc.allocated_frames(), 1);
+            assert_eq!(alloc.recycled_count, 0);
+        }
+        assert_eq!(alloc.dealloc_frames(&[first, first]), 1);
+        assert_eq!(alloc.allocated_frames(), 0);
+        assert_eq!(alloc.alloc_frame(), Some(first));
+        assert_ne!(alloc.alloc_frame(), Some(first));
+    }
+
+    #[test]
+    fn overlapping_and_malformed_boot_regions_are_safe() {
+        let mut info = BootInfo::empty();
+        for (i, (start, len)) in [
+            (MIN_ALLOC_ADDR + 2 * PAGE_SIZE, 3 * PAGE_SIZE),
+            (MIN_ALLOC_ADDR + 1, 3 * PAGE_SIZE),
+            (MIN_ALLOC_ADDR + 2 * PAGE_SIZE, PAGE_SIZE),
+            (MIN_ALLOC_ADDR + 5 * PAGE_SIZE, PAGE_SIZE),
+            (u64::MAX - PAGE_SIZE, 2 * PAGE_SIZE),
+            (u64::MAX, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            info.usable_regions[i] = MemoryRegion { start, len };
+        }
+        info.usable_region_count = usize::MAX;
+        let mut alloc = FrameAllocator::empty();
+        alloc.init_from_boot_info(&info);
+        assert_eq!(alloc.total_frames(), 5);
+        for index in 1..=5 {
+            assert_eq!(
+                alloc.alloc_frame().unwrap().addr,
+                MIN_ALLOC_ADDR + index * PAGE_SIZE
+            );
+        }
+        assert!(alloc.alloc_frame().is_none());
+        assert_eq!(alloc.allocated_frames(), 5);
+    }
+
+    #[test]
+    fn recycled_overflow_retains_ownership_until_retry() {
+        let mut info = BootInfo::empty();
+        info.push_usable_region(MIN_ALLOC_ADDR, (MAX_RECYCLED_FRAMES as u64 + 1) * PAGE_SIZE);
+        let mut alloc = FrameAllocator::empty();
+        alloc.init_from_boot_info(&info);
+        alloc
+            .alloc_contiguous(MAX_RECYCLED_FRAMES as u64 + 1)
+            .unwrap();
+        for index in 0..MAX_RECYCLED_FRAMES {
+            alloc.dealloc_frame(PhysFrame {
+                addr: MIN_ALLOC_ADDR + index as u64 * PAGE_SIZE,
+            });
+        }
+        let retained = PhysFrame {
+            addr: MIN_ALLOC_ADDR + MAX_RECYCLED_FRAMES as u64 * PAGE_SIZE,
+        };
+        assert_eq!(alloc.dealloc_frames(&[retained, retained]), 0);
+        assert_eq!(alloc.allocated_frames(), 1);
+        let popped = alloc.alloc_frame().unwrap();
+        assert_ne!(popped, retained);
+        assert_eq!(alloc.dealloc_frames(&[retained, retained]), 1);
+        assert_eq!(alloc.allocated_frames(), 1);
+        assert_eq!(alloc.alloc_frame(), Some(retained));
+        for _ in 1..MAX_RECYCLED_FRAMES {
+            let frame = alloc.alloc_frame().unwrap();
+            assert_ne!(frame, retained);
+            assert_ne!(frame, popped);
+        }
+        assert!(alloc.alloc_frame().is_none());
+    }
+
+    #[test]
     fn free_list_heap_alloc_and_coalesce() {
         let mut backing = vec![0u8; 64 * 1024];
         let heap = LockedHeap::empty();
@@ -539,3 +693,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+#[path = "mm_proofs.rs"]
+mod proofs;
