@@ -250,6 +250,20 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     let mut pci_devs = [hal::pci::PciDevice::EMPTY; hal::pci::MAX_PCI_DEVICES];
     let pci_count = hal::pci::enumerate(&mut pci_devs);
     kprintln!("[rust-kernel] PCIe scan ok: {} devices found", pci_count);
+    for d in &pci_devs[..pci_count] {
+        kprintln!(
+            "[pci] {:02x}:{:02x}.{} {:04x}:{:04x} class {:02x}{:02x}{:02x} bar0={:#x}",
+            d.bus,
+            d.dev,
+            d.func,
+            d.vendor_id,
+            d.device_id,
+            d.class,
+            d.subclass,
+            d.prog_if,
+            d.bar0
+        );
+    }
     assert!(pci_count > 0, "expected PCIe devices on q35/bare-metal");
     let mut nvme_found = false;
     #[cfg(any(target_os = "uefi", target_os = "none"))]
@@ -1023,6 +1037,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     }
 
     // M10a: Run RDTSC microbenchmarks
+    let (tsc_hz, tsc_src) = hal::rng::tsc_hz();
+    kprintln!("[bench] tsc_hz={} source={}", tsc_hz, tsc_src);
     let br = bench::run_all(256);
     kprintln!(
         "[bench] vfs_snap={} cyc/op | vfs_fork={} cyc/op | cas_hit_4k={} cyc/op | proc_fork={} cyc/op",
@@ -1031,6 +1047,30 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         br.cas_hit_cycles,
         br.proc_fork_cycles
     );
+    // Repeated samples (min/median/max cycles per op over 11 runs of 256 ops).
+    let mut samples = [br; 11];
+    for s in samples.iter_mut() {
+        *s = bench::run_all(256);
+    }
+    for (name, pick) in [
+        (
+            "vfs_snap",
+            (|r: &bench::BenchReport| r.vfs_snapshot_cycles) as fn(&bench::BenchReport) -> u64,
+        ),
+        ("vfs_fork", |r| r.vfs_fork_cycles),
+        ("cas_hit_4k", |r| r.cas_hit_cycles),
+        ("proc_fork", |r| r.proc_fork_cycles),
+    ] {
+        let mut v = samples.map(|r| pick(&r));
+        v.sort_unstable();
+        kprintln!(
+            "[bench] {} n=11x256 min={} median={} max={} cyc/op",
+            name,
+            v[0],
+            v[5],
+            v[10]
+        );
+    }
 
     kprintln!("[rust-kernel] M1+M2+M3a-i self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)

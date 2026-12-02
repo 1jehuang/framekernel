@@ -1,5 +1,63 @@
 //! Hardware entropy source (`RDRAND` / `RDTSC` fallback) for CSPRNG seeding and fork re-seeding.
 
+/// Invariant-TSC frequency in Hz and how it was obtained, so cycle counts can be
+/// reported as calibrated elapsed time. Prefers CPUID leaf 0x15
+/// (TSC/crystal ratio); falls back to timing ~50 ms of PIT channel 2.
+pub fn tsc_hz() -> (u64, &'static str) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        use core::arch::x86_64::__cpuid;
+        if __cpuid(0).eax >= 0x15 {
+            let l = __cpuid(0x15);
+            if l.eax != 0 && l.ebx != 0 && l.ecx != 0 {
+                return (l.ecx as u64 * l.ebx as u64 / l.eax as u64, "cpuid15");
+            }
+        }
+        return (pit_calibrate(), "pit");
+    }
+    #[allow(unreachable_code)]
+    (0, "unavailable")
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+fn pit_calibrate() -> u64 {
+    use core::arch::asm;
+    const PIT_HZ: u64 = 1_193_182;
+    const TICKS: u16 = 59_659; // ~50 ms
+    let outb = |port: u16, v: u8| {
+        // SAFETY: PIT (0x42/0x43) and port 0x61 gate are architectural legacy
+        // ISA ports; programming channel 2 only drives the (gated-off) speaker.
+        unsafe {
+            asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags))
+        }
+    };
+    let inb = |port: u16| -> u8 {
+        let v: u8;
+        // SAFETY: as above, reading port 0x61 status.
+        unsafe {
+            asm!("in al, dx", in("dx") port, out("al") v, options(nomem, nostack, preserves_flags))
+        };
+        v
+    };
+    let gate = inb(0x61);
+    outb(0x61, (gate & !0x02) | 0x01); // gate on, speaker off
+    outb(0x43, 0b1011_0000); // ch2, lo/hi, mode 0
+    outb(0x42, TICKS as u8);
+    outb(0x42, (TICKS >> 8) as u8);
+    let t0 = rdtsc();
+    let mut spins = 0u64;
+    while inb(0x61) & 0x20 == 0 {
+        spins += 1;
+        if spins > 200_000_000 {
+            outb(0x61, gate);
+            return 0;
+        }
+    }
+    let dt = rdtsc().wrapping_sub(t0);
+    outb(0x61, gate);
+    dt * PIT_HZ / TICKS as u64
+}
+
 /// Read the x86_64 Time-Stamp Counter (`RDTSC`) for cycle-accurate benchmarking.
 #[inline]
 pub fn rdtsc() -> u64 {

@@ -111,10 +111,15 @@ mod x86_64 {
         }
     }
 
-    /// Scan PCI bus 0..=7 and fill `out` with discovered devices. Returns the count found.
+    /// Scan all 256 segment-0 buses and fill `out` with endpoint devices the
+    /// kernel can drive. AWS `.metal` hosts put NVMe/ENA behind root ports on
+    /// high bus numbers and expose hundreds of CPU uncore functions, so bridges
+    /// (class 0x06), base system peripherals (0x08), signal-processing (0x11)
+    /// and unassigned (0xFF) functions are skipped to keep `out` for drivable
+    /// endpoints. Returns the count recorded.
     pub fn enumerate(out: &mut [PciDevice; MAX_PCI_DEVICES]) -> usize {
         let mut count = 0usize;
-        for bus in 0u8..8 {
+        for bus in 0u8..=255 {
             for dev in 0u8..32 {
                 // SAFETY: Reading vendor/device ID at offset 0 for (bus, dev, 0) is always safe.
                 let id0 = unsafe { config_read_u32(bus, dev, 0, 0x00) };
@@ -135,6 +140,9 @@ mod x86_64 {
                     }
                     let device_id = ((id >> 16) & 0xFFFF) as u16;
                     let class_reg = unsafe { config_read_u32(bus, dev, func, 0x08) };
+                    if matches!(class_reg >> 24, 0x06 | 0x08 | 0x11 | 0xFF) {
+                        continue;
+                    }
                     let bar0_lo = unsafe { config_read_u32(bus, dev, func, 0x10) };
                     let bar0 = if (bar0_lo & 0x1) == 0 && (bar0_lo & 0x6) == 0x4 {
                         // 64-bit memory BAR: combine BAR0 (low) and BAR1 (high).
