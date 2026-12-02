@@ -15,7 +15,7 @@ if struct.unpack_from("<Q", core, 0x1F4)[0] != core_lba + 1: fail("diskboot bloc
 if struct.unpack_from("<H", core, 0x1FC)[0] == 0: fail("diskboot blocklist length 0")
 pe = d[0x1BE:0x1CE]
 if any(d[0x1CE:0x1FE]): fail("extra MBR partition entries")
-if layout == "gpt":
+if layout in ("gpt", "hybrid"):
     if core_lba != 2048: fail(f"core LBA {core_lba} != 2048")
     if pe[0] != 0: fail("pMBR active flag set")
     if pe[1:4] != b"\x00\x02\x00" or pe[4] != 0xEE or pe[5:8] != b"\xff\xff\xff": fail(f"pMBR CHS/type {pe.hex()}")
@@ -31,6 +31,13 @@ if layout == "gpt":
     s0, e0 = struct.unpack_from("<QQ", e, 32)
     if s0 != 4096 or e0 != last: fail(f"partition 1 {s0}..{e0} (last usable {last})")
     if any(d[1152:1152 + 128]): fail("unexpected second GPT partition (bios_grub)")
+    esp = bytes.fromhex("28732AC11FF8D211BA4B00A0C93EC93B")
+    if layout == "hybrid":
+        if e[:16] != esp: fail("hybrid partition 1 is not an EFI System Partition")
+        import subprocess
+        ls = subprocess.run(["mdir", "-b", "-i", f"{img}@@{4096*512}", "::/EFI/BOOT"], capture_output=True, text=True).stdout
+        if "BOOTX64.EFI" not in ls.upper(): fail("hybrid ESP lacks /EFI/BOOT/BOOTX64.EFI")
+    elif e[:16] == esp: fail("gpt layout partition 1 unexpectedly ESP")
     if core_lba + struct.unpack_from("<H", core, 0x1FC)[0] >= 4096: fail("core.img overlaps partition")
 else:
     if core_lba != 1: fail(f"core LBA {core_lba} != 1")

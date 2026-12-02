@@ -22,11 +22,14 @@ mkdir -p "$WORK"
 # layout, read from its snapshot block 0/2: protective MBR with CHS 0xFFFFFF and
 # size = disk-1 capped at 0xFFFFFFFF, no active flag, no bios_grub partition,
 # core.img raw at LBA 2048 in the gap, single partition from LBA 4096).
+# BIOS_LAYOUT=hybrid (M6): the gpt layout, but partition 1 is an EFI System
+# Partition that also holds /EFI/BOOT/BOOTX64.EFI, so ONE image boots under
+# legacy BIOS (pMBR boot.img -> core.img -> multiboot2 kernel.elf) and UEFI.
 LAYOUT="${BIOS_LAYOUT:-mbr}"
 # Image size must equal the EBS volume size so the pMBR size field and the
 # backup GPT header match the real disk (aws-metal-boot-test.sh ROOT_GIB).
 IMG_SIZE="${BIOS_IMG_SIZE:-${ROOT_GIB:-1}G}"
-if [[ "$LAYOUT" == gpt ]]; then KPART="hd0,gpt1"; PARTMOD=part_gpt; else KPART="hd0,msdos1"; PARTMOD=part_msdos; fi
+if [[ "$LAYOUT" == gpt || "$LAYOUT" == hybrid ]]; then KPART="hd0,gpt1"; PARTMOD=part_gpt; else KPART="hd0,msdos1"; PARTMOD=part_msdos; fi
 # AWS .metal EC2 serial console is a PCI MMIO 16550A (BAR 0xa1f00000), not COM1.
 # GRUB config: configure it first, then COM1 last so the plain "serial" terminal is COM1.
 # Kernel cmdline. rk.uart=mmio,0xADDR enables the earliest MMIO console marker
@@ -55,9 +58,10 @@ if (( CORE_SECTORS > 2047 )); then echo "core.img too large" >&2; exit 1; fi
 IMG="$ROOT/target/rust-kernel-bios.img"
 rm -f "$IMG"
 truncate -s "$IMG_SIZE" "$IMG"
-if [[ "$LAYOUT" == gpt ]]; then
+if [[ "$LAYOUT" == gpt || "$LAYOUT" == hybrid ]]; then
   CORE_LBA=2048
-  sgdisk -n 1:4096:0 -t 1:0700 -c 1:kernel "$IMG" >/dev/null
+  PTYPE=0700; [[ "$LAYOUT" == hybrid ]] && PTYPE=EF00
+  sgdisk -n 1:4096:0 -t 1:$PTYPE -c 1:kernel "$IMG" >/dev/null
   # Protective MBR exactly like stock AL2: CHS start 0/0/2, end 0xFFFFFF,
   # size = min(disk sectors - 1, 0xFFFFFFFF).
   python3 - "$IMG" <<'PMBR'
@@ -79,6 +83,13 @@ P
 fi
 mformat -i "${IMG}@@${OFFSET}" -F ::
 mcopy -i "${IMG}@@${OFFSET}" "$ELF" ::/kernel.elf
+if [[ "$LAYOUT" == hybrid ]]; then
+  EFI_PROFILE=debug; EFI_ARGS=()
+  if [[ "${RELEASE:-0}" == "1" ]]; then EFI_PROFILE=release; EFI_ARGS+=(--release); fi
+  rustup run stable cargo build "${EFI_ARGS[@]}" -p boot-uefi --target x86_64-unknown-uefi
+  mmd -i "${IMG}@@${OFFSET}" ::/EFI ::/EFI/BOOT
+  mcopy -i "${IMG}@@${OFFSET}" "$ROOT/target/x86_64-unknown-uefi/$EFI_PROFILE/boot-uefi.efi" ::/EFI/BOOT/BOOTX64.EFI
+fi
 # MBR boot code (keep the partition table at 0x1B8..0x1FF intact).
 dd if="$GRUB_DIR/boot.img" of="$IMG" bs=440 count=1 conv=notrunc status=none
 # Patch boot.img's core.img LBA (offset 0x5C) and diskboot's blocklist start

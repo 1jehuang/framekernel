@@ -41,7 +41,13 @@ trap cleanup EXIT
 
 # BOOT_MODE=uefi (default) or bios (GRUB MBR + Multiboot2 via crates/boot-bios).
 BOOT_MODE="${BOOT_MODE:-uefi}"
-if [[ "$BOOT_MODE" == "bios" ]]; then
+if [[ "$BOOT_MODE" == "hybrid" ]]; then
+  # M6: one GPT image with pMBR GRUB + ESP; AMI boot mode uefi-preferred lets EC2
+  # pick UEFI where the instance type supports it and legacy BIOS otherwise.
+  BIOS_LAYOUT=hybrid BIOS_KERNEL_CMDLINE="${BIOS_KERNEL_CMDLINE-rk.uart=mmio,0xa1f00000}" "$ROOT/scripts/build-bios-img.sh"
+  IMG="$ROOT/target/rust-kernel-bios.img"
+  AMI_BOOT_MODE=uefi-preferred
+elif [[ "$BOOT_MODE" == "bios" ]]; then
   BIOS_KERNEL_CMDLINE="${BIOS_KERNEL_CMDLINE-rk.uart=mmio,0xa1f00000}" "$ROOT/scripts/build-bios-img.sh"
   IMG="$ROOT/target/rust-kernel-bios.img"
   AMI_BOOT_MODE=legacy-bios
