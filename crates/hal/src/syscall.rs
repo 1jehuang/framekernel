@@ -92,6 +92,104 @@ pub enum SyscallAction {
 
 pub type SyscallHandler = fn(SyscallArgs) -> SyscallAction;
 
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+/// Registers pushed by `syscall_entry` (layout fixed by the push order).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(kani, derive(kani::Arbitrary, PartialEq, Eq))]
+pub(crate) struct SyscallFrame {
+    pub(crate) r15: u64,
+    pub(crate) r14: u64,
+    pub(crate) r13: u64,
+    pub(crate) r12: u64,
+    pub(crate) rbp: u64,
+    pub(crate) rbx: u64,
+    pub(crate) r11: u64,
+    pub(crate) rcx: u64,
+    pub(crate) r9: u64,
+    pub(crate) r8: u64,
+    pub(crate) r10: u64,
+    pub(crate) rdx: u64,
+    pub(crate) rsi: u64,
+    pub(crate) rdi: u64,
+    pub(crate) rax: u64,
+}
+
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+/// Exit code for a thread whose return image is rejected (128 + SIGSEGV).
+pub(crate) const REJECTED_RETURN_EXIT: i32 = 128 + 11;
+
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+/// What the privileged tail of `dispatch_syscall` must do after the handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SysretPlan {
+    /// `sysretq` with this RAX. `switch` carries the new user RSP and FS.base.
+    Sysret {
+        rax: i64,
+        switch: Option<(u64, u64)>,
+    },
+    /// Unwind to `enter_user_mode` with this exit code; never execute `sysretq`.
+    Exit(i32),
+}
+
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+/// Pure register-image half of the Ring 3 return: rewrites `frame` (popped into
+/// RCX/R11/GPRs before `sysretq`) and `fx`, and decides the privileged action.
+/// Every `Sysret` plan leaves RCX < USER_MAX, a sanitized R11, and (for a switch)
+/// RSP <= USER_MAX and FS.base < USER_MAX. Kani proves this for all inputs.
+pub(crate) fn plan_sysret(
+    frame: &mut SyscallFrame,
+    fx: &mut FxState,
+    action: SyscallAction,
+) -> SysretPlan {
+    match action {
+        SyscallAction::Return(ret) => {
+            // RCX is the hardware-saved address after `syscall`. Userspace cannot
+            // map the guard page below 2^47, but never rely on that for SYSRET.
+            if !crate::privilege::is_user_return_rip(frame.rcx) {
+                return SysretPlan::Exit(REJECTED_RETURN_EXIT);
+            }
+            frame.r11 = crate::privilege::sanitize_user_rflags(frame.r11);
+            SysretPlan::Sysret {
+                rax: ret,
+                switch: None,
+            }
+        }
+        SyscallAction::SwitchThread(next) => {
+            // Never `sysretq` to a noncanonical RIP (Ring 0 #GP on a user RSP)
+            // or WRMSR a noncanonical FS.base. A rejected image kills the task.
+            let Some(ret) =
+                crate::privilege::checked_return_state(next.rcx, next.r11, next.rsp, next.fs_base)
+            else {
+                return SysretPlan::Exit(REJECTED_RETURN_EXIT);
+            };
+            *fx = next.fx_state;
+            *frame = SyscallFrame {
+                r15: next.r15,
+                r14: next.r14,
+                r13: next.r13,
+                r12: next.r12,
+                rbp: next.rbp,
+                rbx: next.rbx,
+                r11: ret.rflags,
+                rcx: ret.rip,
+                r9: next.r9,
+                r8: next.r8,
+                r10: next.r10,
+                rdx: next.rdx,
+                rsi: next.rsi,
+                rdi: next.rdi,
+                rax: frame.rax,
+            };
+            SysretPlan::Sysret {
+                rax: next.rax as i64,
+                switch: Some((ret.rsp, ret.fs_base)),
+            }
+        }
+        SyscallAction::Exit(code) => SysretPlan::Exit(code),
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod x86_64 {
     use core::arch::{asm, naked_asm};
@@ -203,25 +301,6 @@ mod x86_64 {
         }
     }
 
-    #[repr(C)]
-    struct SyscallFrame {
-        r15: u64,
-        r14: u64,
-        r13: u64,
-        r12: u64,
-        rbp: u64,
-        rbx: u64,
-        r11: u64,
-        rcx: u64,
-        r9: u64,
-        r8: u64,
-        r10: u64,
-        rdx: u64,
-        rsi: u64,
-        rdi: u64,
-        rax: u64,
-    }
-
     #[unsafe(naked)]
     unsafe extern "sysv64" fn syscall_entry() {
         // On entry from Ring 3: RCX = user RIP, R11 = user RFLAGS, RSP = user RSP.
@@ -317,50 +396,19 @@ mod x86_64 {
             a5: frame.r8,
             a6: frame.r9,
         };
-        match handler(args) {
-            SyscallAction::Return(ret) => {
-                frame.r11 = crate::privilege::sanitize_user_rflags(frame.r11);
-                ret
-            }
-            SyscallAction::SwitchThread(next) => {
-                // Never `sysretq` to a noncanonical RIP (Ring 0 #GP on a user
-                // RSP) or WRMSR a noncanonical FS.base. A rejected image kills
-                // the task (128 + SIGSEGV) instead of executing the return.
-                let Some(ret) = crate::privilege::checked_return_state(
-                    next.rcx,
-                    next.r11,
-                    next.rsp,
-                    next.fs_base,
-                ) else {
-                    // SAFETY: Unwind directly back to `enter_user_mode` via saved kernel RSP.
+        match plan_sysret(frame, fx_state, handler(args)) {
+            SysretPlan::Sysret { rax, switch } => {
+                if let Some((rsp, fs_base)) = switch {
+                    // SAFETY: plan_sysret admitted RSP <= USER_MAX and a canonical
+                    // user FS.base, so this WRMSR cannot #GP and sysretq is safe.
                     unsafe {
-                        USER_EXIT_CODE = 128 + 11;
-                        exit_to_kernel();
+                        SYSCALL_USER_RSP = rsp;
+                        wrmsr(IA32_FS_BASE, fs_base);
                     }
-                };
-                *fx_state = next.fx_state;
-                frame.r15 = next.r15;
-                frame.r14 = next.r14;
-                frame.r13 = next.r13;
-                frame.r12 = next.r12;
-                frame.rbp = next.rbp;
-                frame.rbx = next.rbx;
-                frame.r11 = ret.rflags;
-                frame.rcx = ret.rip;
-                frame.r9 = next.r9;
-                frame.r8 = next.r8;
-                frame.r10 = next.r10;
-                frame.rdx = next.rdx;
-                frame.rsi = next.rsi;
-                frame.rdi = next.rdi;
-                // SAFETY: Switch Ring 3 user RSP and FS.base to the next runnable thread.
-                unsafe {
-                    SYSCALL_USER_RSP = ret.rsp;
-                    wrmsr(IA32_FS_BASE, ret.fs_base);
                 }
-                next.rax as i64
+                rax
             }
-            SyscallAction::Exit(code) => {
+            SysretPlan::Exit(code) => {
                 // SAFETY: Unwind directly back to `enter_user_mode` via saved kernel RSP.
                 unsafe {
                     USER_EXIT_CODE = code;
@@ -612,5 +660,115 @@ mod tests {
         assert!(state[28..].iter().all(|&b| b == 0));
         assert_eq!(regs.rsp, 0);
         assert_eq!(regs.fs_base, 0);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::privilege::{RFLAGS_IF, RFLAGS_IOPL, RFLAGS_NT, RFLAGS_VM, sanitize_user_rflags};
+    use crate::uaccess::USER_MAX;
+
+    fn any_user_regs() -> UserRegs {
+        let mut fx = FxState::new();
+        // A few symbolic bytes are enough to observe the copy.
+        fx.bytes[0] = kani::any();
+        fx.bytes[511] = kani::any();
+        UserRegs {
+            r15: kani::any(),
+            r14: kani::any(),
+            r13: kani::any(),
+            r12: kani::any(),
+            rbp: kani::any(),
+            rbx: kani::any(),
+            r11: kani::any(),
+            rcx: kani::any(),
+            r9: kani::any(),
+            r8: kani::any(),
+            r10: kani::any(),
+            rdx: kani::any(),
+            rsi: kani::any(),
+            rdi: kani::any(),
+            rax: kani::any(),
+            rsp: kani::any(),
+            fs_base: kani::any(),
+            fx_state: fx,
+        }
+    }
+
+    /// Every `sysretq` the syscall path can execute, for any saved frame and any
+    /// handler action, has RCX < USER_MAX (no Ring 0 #GP on a user RSP), R11 with
+    /// IF set and IOPL/NT/VM clear, and for a thread switch RSP <= USER_MAX and a
+    /// canonical user FS.base for WRMSR. Rejected images exit with 128+SIGSEGV and
+    /// leave the frame untouched. Switched register images are restored exactly.
+    #[kani::proof]
+    fn prove_sysret_plan_admits_only_safe_ring3_state() {
+        let mut frame: SyscallFrame = kani::any();
+        let before = frame;
+        let mut fx = FxState::new();
+        let fx_before = fx.bytes[0];
+        let next = any_user_regs();
+        let action = match kani::any::<u8>() % 3 {
+            0 => SyscallAction::Return(kani::any()),
+            1 => SyscallAction::SwitchThread(next),
+            _ => SyscallAction::Exit(kani::any()),
+        };
+        let plan = plan_sysret(&mut frame, &mut fx, action);
+        match plan {
+            SysretPlan::Sysret { rax, switch } => {
+                assert!(frame.rcx < USER_MAX);
+                assert!(frame.r11 & RFLAGS_IF != 0);
+                assert!(frame.r11 & (RFLAGS_IOPL | RFLAGS_NT | RFLAGS_VM) == 0);
+                match action {
+                    SyscallAction::Return(ret) => {
+                        assert_eq!(rax, ret);
+                        assert!(switch.is_none());
+                        assert_eq!(frame.r11, sanitize_user_rflags(before.r11));
+                        let mut expect = before;
+                        expect.r11 = frame.r11;
+                        assert!(frame == expect, "Return touches only RFLAGS");
+                    }
+                    SyscallAction::SwitchThread(n) => {
+                        let (rsp, fs) = switch.unwrap();
+                        assert!(rsp <= USER_MAX && rsp == n.rsp);
+                        assert!(fs < USER_MAX && fs == n.fs_base);
+                        assert_eq!(rax, n.rax as i64);
+                        assert_eq!(frame.rcx, n.rcx);
+                        assert_eq!(frame.r11, sanitize_user_rflags(n.r11));
+                        assert!(
+                            (
+                                frame.r15, frame.r14, frame.r13, frame.r12, frame.rbp, frame.rbx
+                            ) == (n.r15, n.r14, n.r13, n.r12, n.rbp, n.rbx)
+                        );
+                        assert!(
+                            (
+                                frame.r9, frame.r8, frame.r10, frame.rdx, frame.rsi, frame.rdi
+                            ) == (n.r9, n.r8, n.r10, n.rdx, n.rsi, n.rdi)
+                        );
+                        assert!(fx.bytes[0] == n.fx_state.bytes[0]);
+                        assert!(fx.bytes[511] == n.fx_state.bytes[511]);
+                    }
+                    SyscallAction::Exit(_) => unreachable!(),
+                }
+            }
+            SysretPlan::Exit(code) => {
+                assert!(
+                    frame == before,
+                    "rejected/exit paths leave the frame untouched"
+                );
+                assert!(fx.bytes[0] == fx_before);
+                match action {
+                    SyscallAction::Exit(c) => assert_eq!(code, c),
+                    SyscallAction::Return(_) => {
+                        assert!(before.rcx >= USER_MAX);
+                        assert_eq!(code, REJECTED_RETURN_EXIT);
+                    }
+                    SyscallAction::SwitchThread(n) => {
+                        assert!(n.rcx >= USER_MAX || n.rsp > USER_MAX || n.fs_base >= USER_MAX);
+                        assert_eq!(code, REJECTED_RETURN_EXIT);
+                    }
+                }
+            }
+        }
     }
 }
