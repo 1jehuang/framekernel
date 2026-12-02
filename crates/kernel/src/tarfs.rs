@@ -24,6 +24,35 @@ fn parse_octal(field: &[u8]) -> usize {
     val
 }
 
+/// Decode POSIX USTAR's prefix[155]/name[100] as one relative UTF-8 path.
+/// Return a canonical absolute VFS key (empty for the archive root).
+fn archive_path(hdr: &[u8]) -> Result<String, &'static str> {
+    if &hdr[257..265] != b"ustar\x0000" {
+        return Err("invalid POSIX USTAR header");
+    }
+    fn field(bytes: &[u8]) -> Result<&str, &'static str> {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        core::str::from_utf8(&bytes[..end]).map_err(|_| "invalid tar path encoding")
+    }
+    let prefix = field(&hdr[345..500])?;
+    let name = field(&hdr[..100])?;
+    if name.is_empty() || prefix.starts_with('/') || name.starts_with('/') {
+        return Err("invalid relative tar path");
+    }
+    let mut full = String::new();
+    for part in prefix.split('/').chain(name.split('/')) {
+        match part {
+            "" | "." => continue,
+            ".." => return Err("parent component in tar path"),
+            _ => {
+                full.push('/');
+                full.push_str(part);
+            }
+        }
+    }
+    Ok(full)
+}
+
 /// Mount a POSIX USTAR tar archive into `vfs`, returning the number of files/dirs loaded.
 pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
     let mut off = 0usize;
@@ -33,8 +62,7 @@ pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
         if hdr.iter().all(|&b| b == 0) {
             break;
         }
-        let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
-        let raw_name = core::str::from_utf8(&hdr[0..name_end]).map_err(|_| "invalid tar name")?;
+        let full = archive_path(hdr)?;
         let size = parse_octal(&hdr[124..136]);
         let typeflag = hdr[156];
         off += 512;
@@ -43,20 +71,13 @@ pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
         if data_end > tar.len() {
             return Err("truncated tar entry");
         }
-        let clean = raw_name.trim_start_matches("./").trim_start_matches('/');
-        if !clean.is_empty() {
-            let full = alloc::format!("/{clean}");
-            if typeflag == b'5' || raw_name.ends_with('/') {
-                let _ = vfs.mkdir("/", full.trim_end_matches('/'));
+        if !full.is_empty() {
+            if typeflag == b'5' {
+                let _ = vfs.mkdir("/", &full);
                 count += 1;
             } else if typeflag == 0 || typeflag == b'0' {
-                // Ensure parent directories exist.
-                let mut cur = String::new();
-                let parts: Vec<&str> = clean.split('/').collect();
-                for dir in &parts[..parts.len().saturating_sub(1)] {
-                    cur.push('/');
-                    cur.push_str(dir);
-                    let _ = vfs.mkdir("/", &cur);
+                for (index, _) in full.match_indices('/').skip(1) {
+                    let _ = vfs.mkdir("/", &full[..index]);
                 }
                 vfs.write_file("/", &full, &tar[off..data_end])
                     .map_err(|_| "tar vfs write failed")?;
@@ -142,9 +163,17 @@ pub fn build_ustar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     for &(name, data) in entries {
         let mut hdr = [0u8; 512];
-        let nb = name.as_bytes();
-        let nlen = nb.len().min(100);
-        hdr[0..nlen].copy_from_slice(&nb[..nlen]);
+        let (prefix, leaf) = if name.len() <= 100 {
+            ("", name)
+        } else {
+            let (split, _) = name
+                .rmatch_indices('/')
+                .find(|&(i, _)| i > 0 && i <= 155 && (1..=100).contains(&(name.len() - i - 1)))
+                .expect("fixture path cannot be represented in POSIX USTAR");
+            (&name[..split], &name[split + 1..])
+        };
+        hdr[..leaf.len()].copy_from_slice(leaf.as_bytes());
+        hdr[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
         hdr[100..107].copy_from_slice(b"0000755");
         let sz_str = alloc::format!("{:011o}", data.len());
         hdr[124..135].copy_from_slice(sz_str.as_bytes());
@@ -199,21 +228,12 @@ impl LazyTarIndex {
             if hdr.iter().all(|&b| b == 0) {
                 break;
             }
-            if &hdr[257..262] != b"ustar" {
-                return Err("invalid USTAR header in LazyTarIndex");
-            }
-            let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
-            let name = core::str::from_utf8(&hdr[0..name_end])
-                .unwrap_or("")
-                .trim_start_matches("./")
-                .trim_start_matches('/');
+            let full = archive_path(&hdr)?;
             let size = parse_octal(&hdr[124..136]);
             let typeflag = hdr[156];
             let data_lba = lba + 1;
             let data_sectors = ((size as u64) + 511) / 512;
-            if (typeflag == b'0' || typeflag == 0) && !name.is_empty() {
-                let mut full = alloc::string::String::from("/");
-                full.push_str(name);
+            if (typeflag == b'0' || typeflag == 0) && !full.is_empty() {
                 entries.insert(full, LazyTarEntry { data_lba, size });
             }
             lba = data_lba.saturating_add(data_sectors);
@@ -253,6 +273,50 @@ impl LazyTarIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sectors(tar: &[u8]) -> impl FnMut(u64, &mut [u8; 512]) -> Result<(), &'static str> + '_ {
+        |lba, out| {
+            let start = lba as usize * 512;
+            out.copy_from_slice(tar.get(start..start + 512).ok_or("read past archive")?);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn distinct_full_width_prefixes_preserve_same_leaf_in_both_readers() {
+        let leaf = "z".repeat(100);
+        let first = alloc::format!("{}/{}", "a".repeat(155), leaf);
+        let second = alloc::format!("{}/{}", "b".repeat(155), leaf);
+        let entries: [(&str, &[u8]); 2] = [(&first, b"one"), (&second, b"two")];
+        let tar = build_ustar(&entries);
+        assert_eq!(&tar[..100], leaf.as_bytes());
+        assert_eq!(&tar[345..500], &[b'a'; 155]);
+        let mut vfs = CowVfs::new(4096);
+        assert_eq!(mount_tar(&mut vfs, &tar), Ok(2));
+        let index = LazyTarIndex::scan_nvme(sectors(&tar), 0, (tar.len() / 512) as u64).unwrap();
+        assert_eq!(index.len(), 2);
+        for (name, data) in entries {
+            let path = alloc::format!("/{name}");
+            assert_eq!(&*vfs.read_file("/", &path).unwrap(), data);
+            assert_eq!(index.read_file(sectors(&tar), &path).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn neither_reader_accepts_traversal_in_either_field() {
+        for (prefix, name) in [
+            ("pkg/..", "file"),
+            ("pkg", "x/../file"),
+            ("/pkg", "file"),
+            ("pkg", "/file"),
+        ] {
+            let mut tar = build_ustar(&[(name, b"payload")]);
+            tar[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+            let mut vfs = CowVfs::new(4096);
+            assert!(mount_tar(&mut vfs, &tar).is_err());
+            assert!(LazyTarIndex::scan_nvme(sectors(&tar), 0, 4).is_err());
+        }
+    }
 
     #[test]
     fn nvme_import_stops_at_end_marker_without_reading_maximum_extent() {
