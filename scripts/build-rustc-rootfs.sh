@@ -200,6 +200,7 @@ EOF
 
 "$ROOT/scripts/stage-cargo-fixture.sh" "$STAGE"
 "$ROOT/scripts/stage-cargo-test-fixture.sh" "$STAGE"
+"$ROOT/scripts/stage-cargo-vendor-fixture.sh" "$STAGE"
 
 # Direct rustc is intentionally used here, not a project build: this tests the
 # exact staged toolchain/linker ABI in an isolated root with no host libraries.

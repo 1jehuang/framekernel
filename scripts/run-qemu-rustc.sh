@@ -48,7 +48,8 @@ for marker in \
   'spawn acceptance: Command::output cargo --version passed' \
   'linked std acceptance: compile + link + run + exact result passed' \
   'offline Cargo acceptance: path dependency + build.rs + executable + exact result passed' \
-  'scripted acceptance 20-cargo-test passed'; do
+  'scripted acceptance 20-cargo-test passed' \
+  'scripted acceptance 30-cargo-vendor-test passed'; do
   if ! grep -Fq "$marker" "$SERIAL_LOG"; then
     echo "Missing mandatory acceptance marker: $marker" >&2
     exit 1
