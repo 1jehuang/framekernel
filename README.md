@@ -47,7 +47,7 @@ The architecture above is a design target, not a production-readiness or perform
 - **Offline Cargo build verified in QEMU KVM**: a locked two-crate workspace built with one job, compiled and ran `build.rs`, consumed its generated source, linked the app, and ran it with exact output `cargo_fixture total=85344 count=64`.
 - **Not yet verified in the guest**: `cargo test`, a full vendored registry dependency graph, Jcode builds or execution, and general multi-process scheduling. The serialized `vfork` subset passes a narrower test: `Command::output` launches `cargo --version` and captures its stdout.
 - **AWS**: reported `c7i.large` and `c8a.24xlarge` boot/NVMe results are on **virtualized Nitro instances, not `.metal`**. The script name `aws-metal-boot-test.sh` does not establish bare-metal acceptance. Disposable `.metal` acceptance remains pending.
-- **Networking**: `scripts/run-qemu-net.sh` verifies real external TX/RX, TCP and an HTTP/1.0 GET of a random nonce from a host HTTP server through QEMU's e1000 NIC and user-mode NAT, using the same generic `smoltcp` path (`smol_net::http_get`) intended for ENA. External packet transmission through AWS ENA has not been verified (the current ENA driver does not yet DMA frame data).
+- **Networking**: `scripts/run-qemu-net.sh` verifies real external TX/RX, TCP and an HTTP/1.0 GET of a random nonce from a host HTTP server through QEMU's e1000 NIC and user-mode NAT, using the same generic `smoltcp` path (`smol_net::http_get`) intended for ENA. On AWS `c7i.metal-24xl` (2026-12-02, `BOOT_MODE=hybrid scripts/aws-metal-boot-test.sh`) the ENA driver obtained a VPC DHCP lease and completed real TCP/HTTP GETs to the Nitro instance metadata service over ENA, returning the instance's own id (harness-checked) and public IPv4.
 
 ### Recorded Microbenchmarks, Not Production Comparisons
 
@@ -77,7 +77,7 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 - [x] Verify the serialized `vfork` subset with end-to-end subprocess/exec/wait tests (`crates/usertest/vfork_accept.c`: exit codes, exec failure, pipe capture with EOF, `posix_spawn`, self-signal termination, `ECHILD`).
 - [ ] Separately verify general scheduling and concurrency.
 - [x] Verify external packet transmission and a real external HTTP/TCP exchange in QEMU (e1000 + user NAT, `scripts/run-qemu-net.sh`).
-- [ ] Verify ENA external packet transmission and a real external HTTP/TCP exchange on AWS metal.
+- [x] Verify ENA external packet transmission and a real external HTTP/TCP exchange on AWS metal (DHCP + IMDS HTTP GET on `c7i.metal-24xl`).
 - [x] Narrow P0 proof increments: production usercopy permission/fault-classification decisions and bounded allocator reclamation/region-normalization cases, with Kani, hosted tests and real QEMU copy-fault regressions.
 - [x] Further P0 hardening: bounded production copy-span traversal, checked 4K mapping admission/leaf encoding, and private context stack preparation/layout proofs. Full ownership, lifetime and assembly correctness remain open.
 - [ ] Complete P0 ownership, mapping/usercopy/fault, privilege-transition and DMA isolation proofs. Passing the current harness suite does not close this gate.
@@ -159,7 +159,7 @@ justrust test -p hal --lib
   - [x] Physical 4 KiB frame allocator + `#[global_allocator]` kernel heap (`alloc`) + host unit tests
   - [x] ACPI MADT CPU topology discovery + Local APIC periodic timer interrupts
   - [x] 4-level paging (W^X enforced, TLB flush) + rootless UEFI GPT disk image (`scripts/build-uefi-img.sh`)
-  - [ ] Disposable AWS `.metal` hardware boot test
+  - [x] Disposable AWS `.metal` hardware boot test (`c7i.metal-24xl`, 96/96 CPUs, NVMe, ENA; x86 `.metal` types are `legacy-bios` only, so this boots the hybrid image via its BIOS path; the UEFI path of the same image is QEMU/OVMF-verified)
 - [x] **M2: First Linux Userspace** (Ring 3 `iretq`/`sysretq`, `syscall` MSRs, canonical `copy_from_user`/`copy_to_user`, safe ELF64 loader, `write`/`getpid`/`exit_group` running static Linux x86_64 ELF64 in QEMU)
 - [x] **M3: Interactive Shell, CoW VFS & NVMe**
   - [x] Safe CAS/CoW VFS with O(1) `snapshot()`/`fork()`/`rollback()`, root containment, and delta quotas (`crates/kernel/src/vfs.rs`)
@@ -172,7 +172,7 @@ justrust test -p hal --lib
   - [x] Multi-tenant `ProcessTable` (`fork`/`wait4`, PID quotas, `cgroup v2` `cpu.stat` & `cgroup.procs`, `crates/kernel/src/proc.rs`)
   - [x] Host-wide shared read-only CAS page cache with zero-copy `Arc<[u8]>` deduplication (`crates/kernel/src/cas.rs`)
   - [x] `futex`, `epoll_create1`/`ctl`/`wait`, `newfstatat`, `getdents64`, and `bwrap`-compatible `unshare(CLONE_NEWNS|CLONE_NEWUSER)`
-  - [x] AWS ENA PCIe NIC driver implementation (`crates/hal/src/ena.rs`), external packet transmission unverified
+  - [x] AWS ENA PCIe NIC driver implementation (`crates/hal/src/ena.rs`), external DHCP + TCP/HTTP verified on `c7i.metal-24xl` (firmware-unassigned BAR0 assignment, masked MSI-X, HOST_ATTR host info)
 - [x] **M5: Multi-Tenant Security, Freeze/Thaw & Formal Verification (Core)**
   - [x] Hardware side-channel mitigations: `IBPB` (`IA32_PRED_CMD`), `VERW` MDS clear, `PCID` detection, and IOMMU `DMAR`/`IVRS` identification (`crates/hal/src/mitigation.rs`)
   - [x] Intel VT-d DMA remapping: DMAR parsing, per-device second-level domains for NVMe/e1000/ENA, fault recording, Kani domain-confinement proofs, QEMU `scripts/run-qemu-iommu.sh` (AWS `.metal` acceptance pending)
@@ -181,7 +181,8 @@ justrust test -p hal --lib
 - [ ] **M6: Production `justrust` & Jcode on AWS `.metal`**
   - [x] Disposable AWS Nitro UEFI AMI/EBS Direct boot harness with bounded-TTL auto-termination (`scripts/aws-metal-boot-test.sh`)
   - [x] **Virtualized AWS Nitro boot verified (`c7i.large`, not `.metal`)**: UEFI `ExitBootServices`, 3,963 MiB RAM, ACPI MADT x2APIC (2 CPUs), 39 PCIe devices, real AWS EBS NVMe v1.4.0 DMA R/W (`serial="vol000068116513bcf60"`), per-process isolated PML4 + `clone_user_pml4`, and full `std` Rust + `musl` libc in Ring 3
-  - [ ] Hybrid BIOS+UEFI boot stub for `legacy-bios` `.metal` (`c7i.metal-24xl` / `c7a.metal-48xl`) + `jr-rustc`/`jcode` A/B benchmarks
+  - [x] Hybrid BIOS+UEFI boot image for `legacy-bios` `.metal` (`BIOS_LAYOUT=hybrid`, `scripts/run-qemu-hybrid.sh` boots one image under SeaBIOS and OVMF; `BOOT_MODE=hybrid` boots on `c7i.metal-24xl`)
+  - [ ] `jr-rustc`/`jcode` A/B benchmarks on `.metal`
 
 ---
 

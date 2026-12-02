@@ -17,7 +17,7 @@ P0 memory/privilege isolation remains an open acceptance gate. [P0-VERIFICATION.
 
 This document describes the target architecture, not a claim that all subsystems or production gates have passed. QEMU KVM has verified `rustc --emit=obj` for tiny `no_std` and `std`-using libraries and `cargo --version`. A separate fixture compiles, links and executes a Rust `std` program and checks its result file. The serialized `vfork` subset also passes subprocess stdout capture, but is not a general process scheduler. Guest `cargo build --offline --locked` passes for a two-crate path-dependency workspace with `build.rs`, generated code, linking and exact executable output verification. This does not verify `cargo test`, Jcode, or Linux-relative performance.
 
-Existing AWS `c7i.large` and `c8a.24xlarge` observations are from virtualized Nitro instances, not `.metal`. ENA external packet transmission remains unverified. HTTP tests use in-memory `FrameNic`, not an externally connected NIC.
+Existing AWS `c7i.large` and `c8a.24xlarge` observations are from virtualized Nitro instances, not `.metal`. ENA external TX/RX is verified on `c7i.metal-24xl`: DHCP from the VPC and TCP/HTTP GETs to the instance metadata service over ENA.
 
 Guest cycle counts divided by an assumed 4 GHz are not calibrated time. Host subprocess wall time measures different boundaries and cannot establish a speedup against guest counters. Historical microbenchmarks are narrow internal operations, not full production workloads. Linux, gVisor and Firecracker performance ratios remain unmeasured. See the README acceptance checklist and the pending gates below.
 
@@ -136,7 +136,7 @@ Dependency direction is strictly acyclic:
   - `hal::uaccess::copy_from_user` / `copy_to_user` validate canonical user-half bounds (`addr < USER_MAX`) and register recovery entries in an exception table (`.ex_table`). A `#PF` on an unmapped user pointer jumps to the fixup label and returns `Err(EFAULT)` cleanly without panicking the kernel.
 - **Drivers (AWS Bare-Metal First)**:
   - **Target Core Hardware (Acceptance Varies by Device)**: COM1 serial UART (`ttyS0` / EC2 serial console), ACPI/MADT/SMP bring-up, PCIe ECAM enumeration, **NVMe** block driver (used on both QEMU `-device nvme` and AWS Nitro EBS/instance-store NVMe), **AWS ENA** NIC driver, and **IOMMU** (Intel VT-d / AMD-Vi) DMA isolation.
-  - **Current network acceptance**: HTTP is tested only over in-memory `FrameNic`. ENA external packet transmission and external TCP/HTTP remain pending, as does full `.metal` hardware acceptance.
+  - **Current network acceptance**: external TCP/HTTP is verified over QEMU e1000 (`run-qemu-net.sh`, DHCP + host HTTP server) and over AWS ENA on `c7i.metal-24xl` (DHCP + IMDS). Internet-routed (non-IMDS) exchange and sustained throughput are not yet measured.
   - **QEMU Dev Harness Only**: Minimal `virtio-net`/`virtio-rng` fallback strictly where QEMU cannot emulate AWS ENA directly.
   - **TCP/IP Stack Decision (`smoltcp`)**: Use `smoltcp` (`no_std`, safe Rust) over `hal::ena` for RFC-compliant TCP/IP, ARP, DHCP, and DNS (1–5 Gbps, sufficient for Jcode Serverless and `justrust-cloud` builds). *Revisit later* if extreme multi-tenant workloads ever require saturating 10–100 Gbps ENA NICs with zero-copy multi-queue RSS/TSO/LRO.
 
@@ -229,7 +229,7 @@ The following are required acceptance gates, not a record that they have all pas
 - [ ] Guest Jcode build and execution, including required tools and subprocess workflows.
 - [x] Serialized `vfork` subprocess/exec/wait acceptance (`/bin/vfork_accept` in the QEMU compiler workload boot). Signal support is limited to default-action self-termination via `kill`/`tgkill`.
 - [ ] General process scheduling and concurrency.
-- [ ] ENA external packet transmission and external HTTP/TCP, beyond in-memory `FrameNic` tests.
+- [x] ENA external packet transmission and external HTTP/TCP (DHCP + IMDS on `c7i.metal-24xl`).
 - [x] Narrow P0 software invariants: production usercopy span/permission/fault classification, ordinary 4K leaf admission/encoding, and private context layout/stack preparation. See [exact scopes and exclusions](P0-VERIFICATION.md).
 - [ ] Complete the [P0 ownership and isolation obligations](P0-VERIFICATION.md). Current usercopy, mapping-admission, context-preparation and bounded allocator proofs do not establish end-to-end isolation.
 - [ ] Disposable AWS `.metal` acceptance of these workloads with bounded-TTL cleanup.
