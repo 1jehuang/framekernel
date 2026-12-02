@@ -188,20 +188,18 @@ fn user_page_accessible(
     false
 }
 
-#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-fn validate_copy_pages(addr: u64, len: usize, write: bool) -> Result<(), i64> {
+/// Shared nonempty-span traversal. The caller supplies the permission decision
+/// for each page, so tests and proofs exercise the production early-return loop.
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+fn validate_copy_span(
+    addr: u64,
+    len: usize,
+    mut page_accessible: impl FnMut(u64) -> bool,
+) -> Result<(), i64> {
     let pages = UserPages::new(addr, len).ok_or(-EFAULT)?;
-    let root = paging::active_pml4();
     let mut page = pages.first;
     loop {
-        if !user_page_accessible(root, page, write, |table, index| {
-            // SAFETY: CR3 and the present non-leaf entries are kernel-owned valid
-            // identity-mapped page tables under the current HAL contract. The
-            // walker bounds index below 512. No concurrent table reclamation is
-            // permitted during usercopy. Proving/enforcing that ownership and
-            // synchronization contract remains a separate P0 obligation.
-            Some(unsafe { core::ptr::read_volatile((table as *const u64).add(index)) })
-        }) {
+        if !page_accessible(page) {
             return Err(-EFAULT);
         }
         if page == pages.last {
@@ -209,6 +207,21 @@ fn validate_copy_pages(addr: u64, len: usize, write: bool) -> Result<(), i64> {
         }
         page += PAGE_SIZE;
     }
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+fn validate_copy_pages(addr: u64, len: usize, write: bool) -> Result<(), i64> {
+    let root = paging::active_pml4();
+    validate_copy_span(addr, len, |page| {
+        user_page_accessible(root, page, write, |table, index| {
+            // SAFETY: CR3 and the present non-leaf entries are kernel-owned valid
+            // identity-mapped page tables under the current HAL contract. The
+            // walker bounds index below 512. No concurrent table reclamation is
+            // permitted during usercopy. Proving/enforcing that ownership and
+            // synchronization contract remains a separate P0 obligation.
+            Some(unsafe { core::ptr::read_volatile((table as *const u64).add(index)) })
+        })
+    })
 }
 
 /// Copy `dst.len()` bytes from userspace address `user_ptr` into kernel slice `dst`.
@@ -381,6 +394,55 @@ mod tests {
             Some(entry)
         });
         (allowed, reads)
+    }
+
+    #[test]
+    fn span_validation_visits_every_page_and_stops_at_first_denial() {
+        let first = USER_MIN + PAGE_SIZE;
+        for (addr, len, pages) in [
+            (first, 1, 1),
+            (first, PAGE_SIZE as usize, 1),
+            (first + PAGE_SIZE - 1, 2, 2),
+            (first + 1, PAGE_SIZE as usize * 2, 3),
+            (USER_MAX - 1, 1, 1),
+        ] {
+            for denied in 0..=pages {
+                let mut visits = 0;
+                let base = addr & !(PAGE_SIZE - 1);
+                let result = validate_copy_span(addr, len, |page| {
+                    assert_eq!(page, base + visits as u64 * PAGE_SIZE);
+                    let allowed = visits != denied;
+                    visits += 1;
+                    allowed
+                });
+                assert_eq!(
+                    result,
+                    if denied == pages {
+                        Ok(())
+                    } else {
+                        Err(-EFAULT)
+                    }
+                );
+                assert_eq!(visits, if denied == pages { pages } else { denied + 1 });
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_spans_never_reach_permission_reader() {
+        for (addr, len) in [
+            (USER_MIN, 0),
+            (USER_MIN - 1, 1),
+            (USER_MAX, 1),
+            (USER_MAX - 1, 2),
+            (u64::MAX, 2),
+            (USER_MIN, usize::MAX),
+        ] {
+            assert_eq!(
+                validate_copy_span(addr, len, |_| panic!("invalid span read a page")),
+                Err(-EFAULT)
+            );
+        }
     }
 
     #[test]

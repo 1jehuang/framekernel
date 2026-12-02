@@ -101,6 +101,29 @@ marker. Logs are `serial.log` and `serial-release.log` under
 `/home/jeremy/.jcode/scratch/p0-usercopy-guest/`. The existing deprecated atomic
 warning in `syscall.rs` remains outside this increment.
 
+### Complete-span prevalidation traversal
+
+`validate_copy_span` is now the same generic page-iteration/early-return loop
+used by the guest, hosted tests and Kani, with a supplied per-page permission
+decision. Two additional production-connected harnesses passed:
+
+- `prove_span_traversal_visits_all_pages_or_first_denial` quantifies over arbitrary
+  valid start addresses, lengths 1..8192 bytes and three arbitrary page decisions.
+  At every alignment (up to three pages) it checks exact ordered visits, no
+  out-of-span page access, all-page success, and stopping at the first denial.
+  Unwind 4 includes loop termination assertions, not a disabled bound check.
+- `prove_invalid_span_never_calls_permission_reader` covers arbitrary `u64` start
+  addresses and `usize` lengths that are empty or invalid. It proves `-EFAULT`
+  before any permission callback. Public empty-copy entry points intentionally
+  return success before calling this nonempty-span helper.
+
+Two hosted regressions cover page-edge visits, each possible denial position,
+last-user-byte behavior, overflow and invalid-span rejection without reader calls.
+The bounded traversal proof does **not** establish arbitrary-length loop induction,
+the raw entry reader's validity, immutable permissions, mapping lifetimes or
+composition with the assembly copy under concurrent mutation. The separate
+four-level walker contract still supplies the per-page policy proof.
+
 ### First implementation-connected increment: usercopy permission decisions
 
 Six new harnesses in `crates/hal/src/uaccess_proofs.rs` passed under Kani 0.68.0 /

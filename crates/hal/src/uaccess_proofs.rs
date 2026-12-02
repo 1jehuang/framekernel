@@ -145,3 +145,55 @@ fn prove_permission_walk_enforces_each_ancestor_permission() {
         assert!(trace_walk(USER_MIN, false, entries).0);
     }
 }
+
+/// The production preflight loop, not a stand-in iterator. Bounds permit every
+/// alignment and up to three visited pages. Arbitrary-length induction and raw
+/// reader/mapping lifetime correctness are separate obligations.
+#[kani::proof]
+#[kani::unwind(4)]
+fn prove_span_traversal_visits_all_pages_or_first_denial() {
+    let addr: u64 = kani::any();
+    let len: usize = kani::any();
+    let permissions: [bool; 3] = kani::any();
+    kani::assume(len > 0 && len <= 2 * PAGE_SIZE as usize);
+    kani::assume(is_valid_user_range(addr, len));
+    let first = addr & !(PAGE_SIZE - 1);
+    let last = (addr + len as u64 - 1) & !(PAGE_SIZE - 1);
+    let count = ((last - first) / PAGE_SIZE + 1) as usize;
+    assert!((1..=3).contains(&count));
+    let mut visits = 0;
+    let result = validate_copy_span(addr, len, |page| {
+        assert!(visits < count);
+        assert_eq!(page, first + visits as u64 * PAGE_SIZE);
+        let permitted = permissions[visits];
+        visits += 1;
+        permitted
+    });
+    let expected_visits = if !permissions[0] {
+        1
+    } else if count >= 2 && !permissions[1] {
+        2
+    } else {
+        count
+    };
+    let expected_ok =
+        permissions[0] && (count < 2 || permissions[1]) && (count < 3 || permissions[2]);
+    assert_eq!(visits, expected_visits);
+    assert_eq!(result, if expected_ok { Ok(()) } else { Err(-EFAULT) });
+}
+
+#[kani::proof]
+#[kani::unwind(2)]
+fn prove_invalid_span_never_calls_permission_reader() {
+    let addr: u64 = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len == 0 || !is_valid_user_range(addr, len));
+    let result = validate_copy_span(addr, len, |_| {
+        assert!(
+            false,
+            "invalid span must be rejected before reading any page"
+        );
+        false
+    });
+    assert_eq!(result, Err(-EFAULT));
+}
