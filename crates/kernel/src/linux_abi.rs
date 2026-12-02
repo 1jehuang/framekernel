@@ -626,9 +626,7 @@ impl ProcessContext {
                 _ => (),
             }
         }
-        if crate::syscall_policy::classify(args.nr)
-            == crate::syscall_policy::SyscallClass::DeniedSecurityPolicy
-        {
+        if crate::syscall_policy::is_denied(args.nr) {
             return SyscallAction::Return(-ENOSYS);
         }
         let ret = match args.nr {
@@ -2230,6 +2228,9 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     const CLONE_VFORK_VM_SIGCHLD: u64 = 0x4000 | 0x100 | 17;
+    if crate::syscall_policy::is_denied(args.nr) {
+        return SyscallAction::Return(-ENOSYS);
+    }
     // glibc fork uses SIGCHLD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID.
     // Do not emulate this request with shared vfork memory.
     if args.nr == SYS_FORK || (args.nr == SYS_CLONE && args.a1 == 0x0120_0011 && args.a2 == 0) {
