@@ -360,6 +360,34 @@ sentinel, frame statistics and the target mapping unchanged.
 Scope: only the heap is classified. Kernel image, page tables, stacks, firmware
 and MMIO ranges, and live tenant frames remain forgeable through the same APIs.
 
+### ENA control-plane DMA/MMIO capabilities (December 2, 2026)
+
+Before this change safe code could write any physical address: the public
+`submit_admin_cmd(info, aq_phys, ..)` stored 64 bytes at an arbitrary `aq_phys`,
+`init_admin_queues` and the `create_cq`/`create_sq` submissions pointed the
+device's DMA engine at arbitrary integers, `EnaInfo.bar0` and `EnaIoRing.bar0`
+were mutable public MMIO bases, doorbell offsets were unchecked, and
+`EnaIoRing::ring_doorbell` divided by a caller-chosen zero depth.
+
+Now `EnaInfo` carries a private MMIO base set only by `probe` (`bar0` is
+informational). Admin submission exists only as a private method of
+`EnaAdminQueues`, which allocates, zeroes and permanently owns its AQ/ACQ and
+TX/RX queue frames (`DmaFrame`, not `Copy`, never exposed, never freed because
+no device-quiesce proof exists yet). `ring_doorbell` and `EnaIoRing::new` admit
+only 4-byte-aligned offsets in `0x1000..ENA_DOORBELL_WINDOW` and nonzero depths.
+
+Evidence: Kani `prove_ena_admin_slot_in_frame`, `prove_ena_doorbell_admission`
+and `prove_ena_next_tail_bounded` (all symbolic, production functions), plus the
+existing ENA ring/probe harnesses, all `VERIFICATION:- SUCCESSFUL` with Kani
+0.68.0; hosted tests exhaust every `u16` tail and reject control-register and
+out-of-window doorbells.
+
+Scope: this removes safe arbitrary-write and arbitrary-DMA-target paths from
+the ENA control plane only. TX/RX descriptor encoders (`EnaTxDesc::new`,
+`EnaRxDesc::new`) remain pure encoders of raw addresses (not yet submitted by
+any path), NVMe and e1000 are unchanged, the BAR itself is trusted from PCI
+enumeration, and no IOMMU domain confines the device. P0.6 remains open.
+
 ### Completed integration evidence (December 2, 2026)
 
 ```sh
@@ -569,6 +597,8 @@ Successful serialized vfork is not general scheduler/concurrency acceptance.
 ### P0.6: DMA/IOMMU and device lifetime isolation
 
 **Status: IOMMU signature recognition only, no remapping isolation proof.**
+ENA control-plane DMA targets and MMIO bases are now HAL-owned capabilities
+(see the ENA section above). NVMe/e1000 and data-path descriptors are not.
 
 - Discover **and enable** Intel VT-d/AMD-Vi with validated remapping tables,
   deny-by-default domains, correct requester-ID/alias scope and interrupt

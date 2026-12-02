@@ -61,43 +61,11 @@ impl EnaNic {
         }
     }
 
-    /// Initialize live AWS ENA Admin Queues and submit `CREATE_CQ` + `CREATE_SQ`
-    /// commands for TX (queue 0) and RX (queue 1) using freshly allocated 4 KiB DMA frames.
+    /// Initialize live AWS ENA Admin Queues and create TX/RX I/O queues. All
+    /// device-visible DMA frames are allocated and owned inside `hal::ena`.
     pub fn init_live(info: hal::ena::EnaInfo) -> Result<Self, &'static str> {
-        let aq = hal::mm::alloc_frame().ok_or("OOM allocating ENA AQ")?;
-        let acq = hal::mm::alloc_frame().ok_or("OOM allocating ENA ACQ")?;
-        let tx_cq = hal::mm::alloc_frame().ok_or("OOM allocating ENA TX CQ")?;
-        let tx_sq = hal::mm::alloc_frame().ok_or("OOM allocating ENA TX SQ")?;
-        let rx_cq = hal::mm::alloc_frame().ok_or("OOM allocating ENA RX CQ")?;
-        let rx_sq = hal::mm::alloc_frame().ok_or("OOM allocating ENA RX SQ")?;
-        for f in [aq, acq, tx_cq, tx_sq, rx_cq, rx_sq] {
-            hal::mm::zero_frame(f);
-        }
-        hal::ena::init_admin_queues(&info, aq.addr, acq.addr)?;
-        hal::ena::submit_admin_cmd(
-            &info,
-            aq.addr,
-            0,
-            hal::ena::EnaAdminCmd::create_cq(1, tx_cq.addr, 64, 4),
-        );
-        hal::ena::submit_admin_cmd(
-            &info,
-            aq.addr,
-            1,
-            hal::ena::EnaAdminCmd::create_sq(2, tx_sq.addr, 64, 0, true),
-        );
-        hal::ena::submit_admin_cmd(
-            &info,
-            aq.addr,
-            2,
-            hal::ena::EnaAdminCmd::create_cq(3, rx_cq.addr, 64, 4),
-        );
-        hal::ena::submit_admin_cmd(
-            &info,
-            aq.addr,
-            3,
-            hal::ena::EnaAdminCmd::create_sq(4, rx_sq.addr, 64, 1, false),
-        );
+        let mut admin = hal::ena::EnaAdminQueues::init(&info)?;
+        admin.create_io_queues()?;
         Ok(Self::new(info, 0x1000))
     }
 
@@ -124,8 +92,11 @@ impl<'a> TxToken for EnaTxToken<'a> {
         let mut buf = vec![0u8; len];
         let res = f(&mut buf);
         if let Some(slot) = self.nic.tx_ring.push_slot() {
-            hal::ena::ring_doorbell(&self.nic.info, self.nic.tx_doorbell_off, (slot + 1) as u16);
-            self.nic.tx_packets += 1;
+            if hal::ena::ring_doorbell(&self.nic.info, self.nic.tx_doorbell_off, (slot + 1) as u16)
+                .is_ok()
+            {
+                self.nic.tx_packets += 1;
+            }
             let _ = self.nic.tx_ring.pop_slot();
         }
         res

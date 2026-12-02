@@ -80,7 +80,12 @@ impl EnaRingState {
 /// Probed AWS ENA controller info.
 #[derive(Clone, Copy, Debug)]
 pub struct EnaInfo {
+    /// Informational copy of BAR0. Never used for MMIO: mutating it cannot
+    /// redirect device register writes.
     pub bar0: u64,
+    /// Private MMIO base captured by `probe`. Safe callers cannot construct an
+    /// `EnaInfo` or change this field, so every MMIO access goes to a probed BAR.
+    mmio: u64,
     pub version_major: u8,
     pub version_minor: u8,
     pub controller_version: u32,
@@ -109,6 +114,7 @@ pub fn probe(dev: &PciDevice) -> Option<EnaInfo> {
     let caps = mmio_read32(dev.bar0, ENA_REG_CAPS);
     Some(EnaInfo {
         bar0: dev.bar0,
+        mmio: dev.bar0,
         version_major: ((ver >> 8) & 0xff) as u8,
         version_minor: (ver & 0xff) as u8,
         controller_version: ctrl_ver,
@@ -116,29 +122,147 @@ pub fn probe(dev: &PciDevice) -> Option<EnaInfo> {
     })
 }
 
-/// Reset an ENA controller and configure its Admin Queue (AQ) and Admin Completion Queue (ACQ)
-/// physical DMA ring addresses (64-byte descriptors, 32 entries each).
-pub fn init_admin_queues(info: &EnaInfo, aq_phys: u64, acq_phys: u64) -> Result<(), &'static str> {
+/// Reset the controller and program the AQ/ACQ base addresses. Private: the
+/// addresses must name HAL-owned DMA frames (see `EnaAdminQueues`).
+fn program_admin_queues(info: &EnaInfo, aq_phys: u64, acq_phys: u64) -> Result<(), &'static str> {
     // Trigger device reset (bit 0 of DEV_CTL) and wait for DEV_STS bit 0 (ready) to clear.
-    mmio_write32(info.bar0, ENA_REG_DEV_CTL, 1);
+    mmio_write32(info.mmio, ENA_REG_DEV_CTL, 1);
     for _ in 0..100_000 {
-        if (mmio_read32(info.bar0, ENA_REG_DEV_STS) & 1) == 0 {
+        if (mmio_read32(info.mmio, ENA_REG_DEV_STS) & 1) == 0 {
             break;
         }
         core::hint::spin_loop();
     }
-    mmio_write32(info.bar0, ENA_REG_DEV_CTL, 0);
+    mmio_write32(info.mmio, ENA_REG_DEV_CTL, 0);
 
-    // Program AQ and ACQ 64-bit DMA base addresses and queue depths (32 entries, 64B each).
-    mmio_write32(info.bar0, ENA_REG_AQ_BASE_LO, aq_phys as u32);
-    mmio_write32(info.bar0, ENA_REG_AQ_BASE_HI, (aq_phys >> 32) as u32);
-    mmio_write32(info.bar0, ENA_REG_AQ_CAPS, (64 << 16) | 32);
+    mmio_write32(info.mmio, ENA_REG_AQ_BASE_LO, aq_phys as u32);
+    mmio_write32(info.mmio, ENA_REG_AQ_BASE_HI, (aq_phys >> 32) as u32);
+    mmio_write32(info.mmio, ENA_REG_AQ_CAPS, ENA_AQ_CAPS);
 
-    mmio_write32(info.bar0, ENA_REG_ACQ_BASE_LO, acq_phys as u32);
-    mmio_write32(info.bar0, ENA_REG_ACQ_BASE_HI, (acq_phys >> 32) as u32);
-    mmio_write32(info.bar0, ENA_REG_ACQ_CAPS, (64 << 16) | 32);
+    mmio_write32(info.mmio, ENA_REG_ACQ_BASE_LO, acq_phys as u32);
+    mmio_write32(info.mmio, ENA_REG_ACQ_BASE_HI, (acq_phys >> 32) as u32);
+    mmio_write32(info.mmio, ENA_REG_ACQ_CAPS, ENA_AQ_CAPS);
 
     Ok(())
+}
+
+/// Admin queue depth (entries) and entry size (bytes).
+pub const ENA_AQ_DEPTH: usize = 32;
+pub const ENA_AQ_ENTRY_SIZE: usize = 64;
+const ENA_AQ_CAPS: u32 = ((ENA_AQ_ENTRY_SIZE as u32) << 16) | ENA_AQ_DEPTH as u32;
+/// Depth used for the HAL-created TX/RX I/O queues (16-byte entries, one 4 KiB frame).
+pub const ENA_IO_QUEUE_DEPTH: u16 = 64;
+
+/// Byte offset of admin slot `tail` inside the 4 KiB admin-queue frame.
+/// Always `< 4096 - 64`-bounded and 64-byte aligned (proved below).
+#[inline]
+pub const fn admin_slot_offset(tail: u16) -> usize {
+    ((tail as usize) & (ENA_AQ_DEPTH - 1)) * ENA_AQ_ENTRY_SIZE
+}
+
+/// Size of the BAR0 window the HAL will write doorbells into.
+pub const ENA_DOORBELL_WINDOW: usize = 0x4000;
+
+/// Admission for a doorbell register offset: 4-byte aligned, inside the
+/// doorbell window and not one of the control registers below `0x1000`
+/// (except the admin-queue doorbell, which the HAL rings itself).
+#[inline]
+pub const fn doorbell_offset_admitted(offset: usize) -> bool {
+    offset.is_multiple_of(4) && offset >= 0x1000 && offset <= ENA_DOORBELL_WINDOW - 4
+}
+
+/// A 4 KiB DMA frame permanently owned by an ENA queue. Not `Clone`/`Copy` and
+/// never exposed, so safe code cannot alias it or hand it to another owner.
+/// Frames are intentionally never returned to the allocator: there is no
+/// device-quiesce/reset-completion proof yet, so freeing could let the device
+/// DMA into memory reissued to another tenant (P0.6).
+#[derive(Debug)]
+struct DmaFrame(crate::mm::PhysFrame);
+
+impl DmaFrame {
+    fn alloc() -> Result<Self, &'static str> {
+        let f = crate::mm::alloc_frame().ok_or("OOM allocating ENA DMA frame")?;
+        crate::mm::zero_frame(f);
+        Ok(Self(f))
+    }
+    #[inline]
+    fn phys(&self) -> u64 {
+        self.0.addr
+    }
+}
+
+/// Owned ENA admin queue pair plus the I/O queue frames it has created.
+/// The only way to submit admin commands; every device-visible address it
+/// programs is a HAL-allocated `DmaFrame`.
+pub struct EnaAdminQueues {
+    info: EnaInfo,
+    aq: DmaFrame,
+    _acq: DmaFrame,
+    tail: u16,
+    io_frames: [Option<DmaFrame>; 4],
+}
+
+impl EnaAdminQueues {
+    /// Allocate AQ/ACQ frames, reset the device and program the admin queues.
+    pub fn init(info: &EnaInfo) -> Result<Self, &'static str> {
+        let aq = DmaFrame::alloc()?;
+        let acq = DmaFrame::alloc()?;
+        program_admin_queues(info, aq.phys(), acq.phys())?;
+        Ok(Self {
+            info: *info,
+            aq,
+            _acq: acq,
+            tail: 0,
+            io_frames: [None, None, None, None],
+        })
+    }
+
+    fn submit(&mut self, cmd: EnaAdminCmd) {
+        let off = admin_slot_offset(self.tail);
+        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+        {
+            let dst = (self.aq.phys() as usize + off) as *mut EnaAdminCmd;
+            // SAFETY: `self.aq` is a HAL-owned, identity-mapped 4 KiB frame that no
+            // other owner can name; `admin_slot_offset` is 64-aligned and
+            // `off + 64 <= 4096` (prove_ena_admin_slot_in_frame).
+            unsafe { core::ptr::write_volatile(dst, cmd) };
+            self.tail = self.tail.wrapping_add(1);
+            mmio_write32(self.info.mmio, ENA_REGS_AQ_DB_OFF, self.tail as u32);
+        }
+        #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+        {
+            let _ = (off, cmd, self.aq.phys());
+            self.tail = self.tail.wrapping_add(1);
+        }
+    }
+
+    /// Create TX (SQ/CQ 0) and RX (SQ/CQ 1) I/O queues over freshly allocated
+    /// HAL-owned frames. Fails without submitting if called twice.
+    pub fn create_io_queues(&mut self) -> Result<(), &'static str> {
+        if self.io_frames.iter().any(Option::is_some) {
+            return Err("ENA I/O queues already created");
+        }
+        let tx_cq = DmaFrame::alloc()?;
+        let tx_sq = DmaFrame::alloc()?;
+        let rx_cq = DmaFrame::alloc()?;
+        let rx_sq = DmaFrame::alloc()?;
+        let d = ENA_IO_QUEUE_DEPTH;
+        self.submit(EnaAdminCmd::create_cq(1, tx_cq.phys(), d, 4));
+        self.submit(EnaAdminCmd::create_sq(2, tx_sq.phys(), d, 0, true));
+        self.submit(EnaAdminCmd::create_cq(3, rx_cq.phys(), d, 4));
+        self.submit(EnaAdminCmd::create_sq(4, rx_sq.phys(), d, 1, false));
+        self.io_frames = [Some(tx_cq), Some(tx_sq), Some(rx_cq), Some(rx_sq)];
+        Ok(())
+    }
+
+    /// Number of admin commands submitted so far.
+    pub fn submitted(&self) -> u16 {
+        self.tail
+    }
+
+    pub fn info(&self) -> &EnaInfo {
+        &self.info
+    }
 }
 
 /// ENA TX/RX DMA ring descriptor (16 bytes, aligned for AWS Nitro ENA I/O queues).
@@ -151,30 +275,50 @@ pub struct EnaIoDesc {
     pub buff_addr_hi: u32,
 }
 
-/// ENA I/O queue ring state for raw Ethernet frame TX/RX (pluggable into `smoltcp::phy::Device`).
+/// ENA I/O queue doorbell state. Fields are private: the MMIO base comes from a
+/// probed `EnaInfo` and the doorbell offset/depth are admitted at construction.
 pub struct EnaIoRing {
-    pub bar0: u64,
-    pub doorbell_offset: usize,
-    pub tail: u16,
-    pub depth: u16,
+    mmio: u64,
+    doorbell_offset: usize,
+    tail: u16,
+    depth: u16,
 }
 
 impl EnaIoRing {
-    pub const fn new(bar0: u64, doorbell_offset: usize, depth: u16) -> Self {
-        Self {
-            bar0,
+    /// Returns `None` for a zero depth or an unadmitted doorbell offset.
+    pub const fn new(info: &EnaInfo, doorbell_offset: usize, depth: u16) -> Option<Self> {
+        if depth == 0 || !doorbell_offset_admitted(doorbell_offset) {
+            return None;
+        }
+        Some(Self {
+            mmio: info.mmio,
             doorbell_offset,
             tail: 0,
             depth,
-        }
+        })
+    }
+
+    #[inline]
+    pub const fn tail(&self) -> u16 {
+        self.tail
     }
 
     /// Ring the ENA hardware doorbell after enqueuing a TX/RX descriptor.
     #[inline]
     pub fn ring_doorbell(&mut self) {
-        self.tail = (self.tail + 1) % self.depth;
-        mmio_write32(self.bar0, self.doorbell_offset, self.tail as u32);
+        self.tail = next_tail(self.tail, self.depth);
+        mmio_write32(self.mmio, self.doorbell_offset, self.tail as u32);
     }
+}
+
+/// Next ring tail. `depth` is nonzero by `EnaIoRing::new`; returns 0 otherwise
+/// instead of dividing by zero.
+#[inline]
+pub const fn next_tail(tail: u16, depth: u16) -> u16 {
+    if depth == 0 {
+        return 0;
+    }
+    (((tail as u32) + 1) % depth as u32) as u16
 }
 
 /// ENA TX Submission Queue Descriptor (16-byte simplified header for bare-metal DMA).
@@ -254,10 +398,18 @@ impl EnaRxCqe {
     }
 }
 
-/// Ring an ENA TX/RX submission queue doorbell at `doorbell_offset`.
+/// Ring an ENA TX/RX submission queue doorbell at an admitted `doorbell_offset`.
 #[inline]
-pub fn ring_doorbell(info: &EnaInfo, doorbell_offset: usize, tail: u16) {
-    mmio_write32(info.bar0, doorbell_offset, tail as u32);
+pub fn ring_doorbell(
+    info: &EnaInfo,
+    doorbell_offset: usize,
+    tail: u16,
+) -> Result<(), &'static str> {
+    if !doorbell_offset_admitted(doorbell_offset) {
+        return Err("ENA doorbell offset outside admitted window");
+    }
+    mmio_write32(info.mmio, doorbell_offset, tail as u32);
+    Ok(())
 }
 
 /// AWS ENA Admin Queue opcodes (per Amazon ENA hardware spec).
@@ -316,25 +468,6 @@ impl EnaAdminCmd {
     }
 }
 
-/// Write a 64-byte `EnaAdminCmd` into the ENA Admin Submission Queue at `aq_phys`
-/// and ring the `ENA_REGS_AQ_DB_OFF` doorbell.
-pub fn submit_admin_cmd(info: &EnaInfo, aq_phys: u64, tail: u16, cmd: EnaAdminCmd) {
-    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    {
-        let slot = (tail as usize) & 31;
-        let dst =
-            (aq_phys as usize + slot * core::mem::size_of::<EnaAdminCmd>()) as *mut EnaAdminCmd;
-        // SAFETY: `aq_phys` is a 4 KiB DMA frame holding 32 x 64-byte ENA Admin Queue entries
-        // under identity-mapped physical memory.
-        unsafe {
-            core::ptr::write_volatile(dst, cmd);
-        }
-        ring_doorbell(info, ENA_REGS_AQ_DB_OFF, tail.wrapping_add(1));
-    }
-    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
-    let _ = (info, aq_phys, tail, cmd);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,6 +499,47 @@ mod tests {
         assert_eq!(cqe.req_id(), 3);
     }
 
+    fn fake_info() -> EnaInfo {
+        EnaInfo {
+            bar0: 0,
+            mmio: 0,
+            version_major: 0,
+            version_minor: 0,
+            controller_version: 0,
+            caps: 0,
+        }
+    }
+
+    #[test]
+    fn doorbell_admission_rejects_control_registers_and_out_of_window() {
+        let info = fake_info();
+        for bad in [
+            0,
+            0x28,
+            0x54,
+            0xfff,
+            0x1001,
+            ENA_DOORBELL_WINDOW,
+            usize::MAX,
+        ] {
+            assert!(!doorbell_offset_admitted(bad));
+            assert!(ring_doorbell(&info, bad, 1).is_err());
+            assert!(EnaIoRing::new(&info, bad, 64).is_none());
+        }
+        assert!(EnaIoRing::new(&info, 0x1000, 0).is_none());
+        assert!(doorbell_offset_admitted(0x1000));
+    }
+
+    #[test]
+    fn admin_slot_offsets_stay_in_frame() {
+        for t in 0..=u16::MAX {
+            let o = admin_slot_offset(t);
+            assert!(o + ENA_AQ_ENTRY_SIZE <= 4096 && o % 64 == 0);
+        }
+        assert_eq!(next_tail(63, 64), 0);
+        assert_eq!(next_tail(5, 0), 0);
+    }
+
     #[test]
     fn non_ena_pci_device_is_rejected() {
         let dev = PciDevice {
@@ -380,5 +554,62 @@ mod tests {
             bar0: 0xfebc_0000,
         };
         assert!(probe(&dev).is_none());
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// @proves_module:ena
+    /// Every admin slot written by `EnaAdminQueues::submit` lies inside the
+    /// owned 4 KiB AQ frame and is 64-byte aligned.
+    #[kani::proof]
+    fn prove_ena_admin_slot_in_frame() {
+        let tail: u16 = kani::any();
+        let off = admin_slot_offset(tail);
+        assert!(off % ENA_AQ_ENTRY_SIZE == 0);
+        assert!(off + core::mem::size_of::<EnaAdminCmd>() <= 4096);
+    }
+
+    /// @proves_module:ena
+    /// Production doorbell admission: any admitted offset is a 4-byte register
+    /// fully inside the doorbell window and outside the control registers, and
+    /// `ring_doorbell`/`EnaIoRing::new` reject everything else before MMIO.
+    #[kani::proof]
+    fn prove_ena_doorbell_admission() {
+        let off: usize = kani::any();
+        let depth: u16 = kani::any();
+        let info = EnaInfo {
+            bar0: kani::any(),
+            mmio: 0,
+            version_major: 0,
+            version_minor: 0,
+            controller_version: 0,
+            caps: 0,
+        };
+        if doorbell_offset_admitted(off) {
+            assert!(off >= 0x1000 && off % 4 == 0 && off + 4 <= ENA_DOORBELL_WINDOW);
+        } else {
+            assert!(ring_doorbell(&info, off, 0).is_err());
+            assert!(EnaIoRing::new(&info, off, depth).is_none());
+        }
+        if depth == 0 {
+            assert!(EnaIoRing::new(&info, off, depth).is_none());
+        }
+    }
+
+    /// @proves_module:ena
+    /// `next_tail` never divides by zero and stays below a nonzero depth.
+    #[kani::proof]
+    fn prove_ena_next_tail_bounded() {
+        let tail: u16 = kani::any();
+        let depth: u16 = kani::any();
+        let n = next_tail(tail, depth);
+        if depth == 0 {
+            assert!(n == 0);
+        } else {
+            assert!(n < depth);
+        }
     }
 }
