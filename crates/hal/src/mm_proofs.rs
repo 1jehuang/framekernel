@@ -1,5 +1,7 @@
-//! Bounded production-allocator checks, not an arbitrary-history or linear-ownership proof.
+//! Bounded production-allocator checks (fixed-stack and bitmap recyclers). Linear
+//! ownership outside `hal` is enforced by the type system (`PhysFrame: !Copy`).
 use super::*;
+extern crate alloc;
 
 /// Four operations over two frames, including invalid/duplicate returns and
 /// contiguous allocation. The reference set tracks address state, not handle owners.
@@ -109,13 +111,13 @@ fn recycled_overflow_retains_accounting() {
         );
     }
     let retained = PhysFrame::from_raw(MIN_ALLOC_ADDR + MAX_RECYCLED_FRAMES as u64 * PAGE_SIZE);
-    assert!(!alloc.try_dealloc_frame(retained));
-    assert!(!alloc.try_dealloc_frame(retained));
+    assert!(!alloc.try_dealloc_frame(retained.alias()));
+    assert!(!alloc.try_dealloc_frame(retained.alias()));
     assert_eq!(alloc.allocated_frames(), 1);
     let issued = alloc.alloc_frame().unwrap();
-    assert_ne!(issued, retained);
-    assert!(alloc.try_dealloc_frame(retained));
-    assert!(!alloc.try_dealloc_frame(retained));
+    assert_ne!(issued.addr, retained.addr);
+    assert!(alloc.try_dealloc_frame(retained.alias()));
+    assert!(!alloc.try_dealloc_frame(retained.alias()));
     assert_eq!(alloc.allocated_frames(), 1);
 }
 
@@ -174,5 +176,74 @@ fn phys_frame_new_admits_exactly_aligned() {
             assert!(f == PhysFrame::from_raw(addr));
         }
         None => assert!(addr % PAGE_SIZE != 0),
+    }
+}
+
+/// Bitmap recycler (the production mode after `init_global_bitmap`): an arbitrary
+/// 6-step history of allocations and arbitrary (stale, duplicate, foreign,
+/// misaligned) returns over 3 frames, with a symbolic number of frames first
+/// parked in the fixed stack and migrated by `enable_bitmap`. A frame is never
+/// issued while live, a return succeeds iff the frame is live, and accounting is
+/// conserved. Together with `PhysFrame: !Copy + !Clone` (compile_fail doctests),
+/// code outside `hal` cannot hold two owner tokens for one frame.
+#[kani::proof]
+#[kani::unwind(8)]
+fn bitmap_recycler_never_double_allocates() {
+    const N: usize = 3;
+    let mut info = BootInfo::empty();
+    info.push_usable_region(MIN_ALLOC_ADDR, N as u64 * PAGE_SIZE);
+    let mut alloc = FrameAllocator::empty();
+    alloc.init_from_boot_info(&info);
+    let mut live = [false; N];
+    // Pre-bitmap phase: issue k frames, return a symbolic subset to the stack.
+    let k = kani::any::<u8>() as usize % (N + 1);
+    for i in 0..k {
+        let _ = i;
+        let f = alloc.alloc_frame().unwrap();
+        let index = ((f.addr - MIN_ALLOC_ADDR) / PAGE_SIZE) as usize;
+        assert!(index < N && !live[index]);
+        live[index] = true;
+        if kani::any() {
+            assert!(alloc.try_dealloc_frame(f));
+            live[index] = false;
+        }
+    }
+    let bitmap: &'static mut [u64] = alloc::boxed::Box::leak(alloc::boxed::Box::new([u64::MAX; 1]));
+    assert!(alloc.enable_bitmap(bitmap));
+    assert_eq!(alloc.recycled_count, 0);
+    for _ in 0..6 {
+        if kani::any() {
+            if let Some(frame) = alloc.alloc_frame() {
+                assert!(frame.addr >= MIN_ALLOC_ADDR && frame.addr % PAGE_SIZE == 0);
+                let index = ((frame.addr - MIN_ALLOC_ADDR) / PAGE_SIZE) as usize;
+                assert!(index < N);
+                assert!(!live[index], "frame issued twice");
+                live[index] = true;
+            } else {
+                assert!(live.iter().all(|&l| l), "OOM while a frame was free");
+            }
+        } else {
+            let addr: u64 = kani::any();
+            let valid = addr >= MIN_ALLOC_ADDR
+                && addr < MIN_ALLOC_ADDR + N as u64 * PAGE_SIZE
+                && addr % PAGE_SIZE == 0;
+            let index = ((addr.wrapping_sub(MIN_ALLOC_ADDR)) / PAGE_SIZE) as usize;
+            let expected = valid && live[index];
+            assert_eq!(alloc.try_dealloc_frame(PhysFrame::from_raw(addr)), expected);
+            if expected {
+                live[index] = false;
+            }
+        }
+        let n_live = live.iter().filter(|&&l| l).count() as u64;
+        assert_eq!(alloc.allocated_frames(), n_live);
+        assert_eq!(
+            n_live
+                + alloc.bitmap_free
+                + alloc.regions[..alloc.region_count]
+                    .iter()
+                    .map(|r| r.len / PAGE_SIZE)
+                    .sum::<u64>(),
+            N as u64
+        );
     }
 }

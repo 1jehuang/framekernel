@@ -103,10 +103,11 @@ mod kani_proofs {
         assert!(f2.addr >= base && f2.addr < base + pages * crate::PAGE_SIZE);
         assert_eq!(fa.allocated_frames(), 2);
 
+        let f1_addr = f1.addr;
         fa.dealloc_frame(f1);
         assert_eq!(fa.allocated_frames(), 1);
         let f3 = fa.alloc_frame().expect("reused frame");
-        assert_eq!(f3.addr, f1.addr);
+        assert_eq!(f3.addr, f1_addr);
         assert_eq!(fa.allocated_frames(), 2);
     }
 

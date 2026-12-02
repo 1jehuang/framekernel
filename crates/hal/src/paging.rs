@@ -1249,10 +1249,10 @@ mod mapping_proofs {
     const ROOT: u64 = 0x1000;
 
     /// Data frames are outside the table pool (ownership precondition).
-    fn any_data_frame() -> PhysFrame {
+    fn any_data_frame() -> u64 {
         let pa: u64 = kani::any();
         kani::assume(pa > 0x1000 * N as u64);
-        PhysFrame::from_raw(pa)
+        pa
     }
 
     fn any_page() -> u64 {
@@ -1278,9 +1278,9 @@ mod mapping_proofs {
         let r = map_4k_in(&mut m, ROOT, va, frame, flags);
         assert_eq!(lookup_in(&m, ROOT, other), None);
         match r {
-            Ok(()) => {
+            Ok(_) => {
                 let t = lookup_in(&m, ROOT, va | off).unwrap();
-                assert_eq!(t.phys, frame.addr | off);
+                assert_eq!(t.phys, frame | off);
                 assert!(!(t.writable && !t.no_execute), "effective W^X");
                 assert_eq!(t.user, flags.0 & FLAG_USER != 0);
                 assert_eq!(t.writable, flags.0 & FLAG_WRITABLE != 0);
@@ -1329,16 +1329,16 @@ mod mapping_proofs {
         let target: u64 = kani::any();
         let r = unmap_4k_in(&mut m, ROOT, target);
         if target == va1 {
-            assert_eq!(r, Some(f1.addr));
+            assert_eq!(r, Some(f1));
             assert_eq!(lookup_in(&m, ROOT, va1), None);
-            assert_eq!(translate_in(&m, ROOT, va2), Some(f2.addr));
+            assert_eq!(translate_in(&m, ROOT, va2), Some(f2));
         } else if target == va2 {
-            assert_eq!(r, Some(f2.addr));
-            assert_eq!(translate_in(&m, ROOT, va1), Some(f1.addr));
+            assert_eq!(r, Some(f2));
+            assert_eq!(translate_in(&m, ROOT, va1), Some(f1));
         } else {
             assert_eq!(r, None);
-            assert_eq!(translate_in(&m, ROOT, va1), Some(f1.addr));
-            assert_eq!(translate_in(&m, ROOT, va2), Some(f2.addr));
+            assert_eq!(translate_in(&m, ROOT, va1), Some(f1));
+            assert_eq!(translate_in(&m, ROOT, va2), Some(f2));
         }
     }
 
@@ -1355,7 +1355,7 @@ mod mapping_proofs {
             || (va >= crate::uaccess::USER_MIN
                 && va as u128 + 4096 <= crate::uaccess::USER_MAX as u128);
         let expected = canonical && va % 4096 == 0 && valid_pa && known_flags && wx_ok && user_ok;
-        let result = checked_leaf_4k(va, PhysFrame::from_raw(pa), PageFlags(bits));
+        let result = checked_leaf_4k(va, pa, PageFlags(bits));
         assert_eq!(result.is_ok(), expected);
         if let Ok(leaf) = result {
             assert_eq!(leaf, pa | bits | FLAG_PRESENT);
@@ -1367,7 +1367,7 @@ mod mapping_proofs {
         let va: u64 = kani::any();
         let pa: u64 = kani::any();
         let flags = PageFlags(kani::any());
-        if let Ok(leaf) = checked_leaf_4k(va, PhysFrame::from_raw(pa), flags) {
+        if let Ok(leaf) = checked_leaf_4k(va, pa, flags) {
             assert_eq!(leaf & 0x000f_ffff_ffff_f000, pa);
             assert_eq!(leaf & 7, flags.0 & 7 | FLAG_PRESENT);
             assert_eq!(leaf & FLAG_NO_EXECUTE, flags.0 & FLAG_NO_EXECUTE);
