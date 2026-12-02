@@ -218,6 +218,7 @@ mod tests {
 mod proofs {
     use super::*;
 
+    /// @proves_module:privilege
     /// Production `STAR` and `GDT_TEMPLATE`: `sysretq` lands on DPL3 64-bit
     /// code/data descriptors; `syscall` lands on DPL0 64-bit kernel code/data.
     #[kani::proof]

@@ -261,7 +261,7 @@ pub fn parse_interp(image: &[u8]) -> Option<&str> {
     }
     for i in 0..phnum {
         let off = phoff.checked_add(i.checked_mul(phentsize)?)?;
-        if off + 56 > image.len() {
+        if off.checked_add(56)? > image.len() {
             return None;
         }
         let p_type = u32::from_le_bytes(image[off..off + 4].try_into().ok()?);
@@ -465,4 +465,22 @@ pub fn build_selftest_elf64() -> Vec<u8> {
 
     img[CODE_OFF..CODE_OFF + code.len()].copy_from_slice(&code);
     img
+}
+
+#[cfg(test)]
+mod parse_interp_tests {
+    use super::parse_interp;
+
+    /// Regression found by `prove_elf_parse_interp_panic_free_on_arbitrary_bytes`:
+    /// a hostile `e_phoff` near `usize::MAX` used to overflow `off + 56` and panic.
+    #[test]
+    fn hostile_phoff_returns_none_instead_of_panicking() {
+        let mut img = [0u8; 64];
+        img[0..4].copy_from_slice(b"\x7fELF");
+        img[4] = 2;
+        img[32..40].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        img[54..56].copy_from_slice(&56u16.to_le_bytes());
+        img[56..58].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(parse_interp(&img), None);
+    }
 }

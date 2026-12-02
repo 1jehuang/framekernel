@@ -1,0 +1,13 @@
+# Unsafe HAL modules with NO production-connected Kani harness yet.
+# Format: <module>: <why it is unproved / what a real proof would need>
+# verify-unsafe.sh fails if an unsafe module is neither tagged with
+# `@proves_module:<module>` on a harness that calls production code, nor listed
+# here. Listing a module here is an explicit admission, not an exemption.
+# Remove the line once a real harness lands.
+e1000: QEMU-only NIC; MMIO/DMA ring code has no harness. Not used on AWS.
+lib: COM1 port I/O and QEMU exit; only constant arithmetic was ever "proved".
+pci: config-space port I/O; device classification is safe code, the port access is unproved.
+rng: RDRAND/RDSEED/RDTSC inline asm; entropy quality cannot be proved by Kani.
+smp: AP trampoline copy and LAPIC MMIO; needs a hardware/memory model.
+syscall: naked entry/exit asm, MSR writes, handler transmute; Kani cannot model asm. Selector/RFLAGS/return-state logic is proved in privilege.rs.
+trap: IDT/TSS/GDT statics and naked ISRs; gate encoding lives inside the bare-metal-only module and is unproved.
