@@ -1,20 +1,125 @@
 # Linux x86_64 Syscall Policy (`rust-kernel`)
 
-`rust-kernel` implements a **scoped server/CLI Linux x86_64 ABI** (~120–150 syscalls) enforced at runtime and tested by `crates/kernel/src/syscall_policy.rs`.
+`rust-kernel` implements a **scoped server/CLI Linux x86_64 ABI** (target ~120–150
+syscalls) for unmodified `jr-rustc`, `jr-cargo`, `mold`/`wild`, `bash`, `git`, `rg`,
+`python`, `node` and `jcode server exec-worker`. It does not chase the full ~460-call
+Linux surface.
 
-## 1. Target Supported Surface (~120–150 syscalls)
-Designed to run unmodified `jr-rustc`, `jr-cargo`, `mold`, `bash`, `git`, `rg`, `python`, `node`, and `jcode server exec-worker`:
+**Source of truth:** `crates/kernel/src/syscall_policy.rs`. Its tests drive every
+syscall number 0..512 through the real `ProcessContext::dispatch` and fail when:
 
-- **File & VFS I/O**: `read`, `write`, `writev`, `pread64`, `pwrite64`, `open`, `openat`, `close`, `lseek`, `stat`, `fstat`, `lstat`, `newfstatat`, `getdents64`, `getcwd`, `chdir`, `mkdirat`, `unlinkat`, `rename`, `renameat2`, `ftruncate`, `readlinkat`, `symlinkat`, `statfs`, `fstatfs`, `dup`, `dup2`, `dup3`, `fcntl`, `flock`, `fchmod`, `fchown`, `utimensat`, `umask`, `pipe2`.
-- **Memory & ELF**: `brk`, `mmap` (anonymous + file-backed + CoW), `munmap`, `mprotect`, `mremap`, `arch_prctl` (`ARCH_SET_FS`), `ET_EXEC` / `ET_DYN` (PIE) / `PT_INTERP` (`ld-musl`/`glibc`).
-- **Processes, Threads & Signals**: `clone`, `fork`, `vfork`, `execve`, `wait4`, `exit`, `exit_group`, `getpid`, `getppid`, `gettid`, `set_tid_address`, `getuid`/`gid`/`euid`/`egid`, `getpgrp`, `setpgid`, `setsid`, `futex`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `sigaltstack`, `kill`, `tgkill`, `sched_getaffinity`, `prlimit64`.
-- **Evented I/O & Networking**: `epoll_create1`, `epoll_ctl`, `epoll_wait`, `poll`, `socket`, `bind`, `connect`, `listen`, `accept4`, `sendto`, `recvfrom`, `setsockopt`, `getsockopt`, `shutdown`.
-- **Namespaces, Time & Entropy**: `unshare` (`CLONE_NEWNS | CLONE_NEWUSER`), `clock_gettime`, `nanosleep`, `getrandom`, `uname`, `ioctl` (minimal TTY).
-- **Virtual Files**: `/dev/null`, `/dev/zero`, `/proc/self/stat`, `/proc/self/exe`, `/proc/cpuinfo`, `/proc/meminfo`, `/sys/fs/cgroup/cpu.stat`, `/sys/fs/cgroup/cgroup.procs`.
+- a **denied** or **obsolete** syscall returns anything but `-ENOSYS`;
+- a syscall in `SUPPORTED` returns `-ENOSYS` (listed but not wired up);
+- dispatch handles a syscall that is **not** in `SUPPORTED` (implemented without being classified);
+- a number appears in two buckets, or a **legacy** call names a modern replacement that is neither supported nor planned;
+- this document is missing any classified syscall name or denied number.
 
-## 2. Explicitly Denied Surface (`DENIED_SYSCALLS` in `syscall_policy.rs`)
-Blocked **before** syscall dispatch (returns `-ENOSYS`), shrinking the attack and formal-verification surface:
+To add a syscall: implement it in `linux_abi.rs`, add it to `SUPPORTED` (or move it
+from `PLANNED_SYSCALLS`), and list it here.
 
-- **Kernel/Hardware Control**: `init_module` (175), `finit_module` (313), `delete_module` (176), `kexec_load` (246), `kexec_file_load` (320), `reboot` (169), `iopl` (172), `ioperm` (173), `modify_ldt` (154), host `mount`/`umount2` (165/166).
-- **High-Risk CVE / Side-Channel Surfaces**: `bpf` (321), `io_uring_setup`/`enter`/`register` (425–427), `userfaultfd` (323), `ptrace` (101), `process_vm_readv`/`writev` (310–311), `perf_event_open` (298), `keyctl` (250).
-- **Out-of-Scope**: 32-bit `int 0x80` ABI, desktop GPU/audio/Wi-Fi/Bluetooth/USB HID ioctls.
+## Rules
+
+1. **Modern first.** Implement the modern call (`openat`, `newfstatat`/`statx`,
+   `pipe2`, `dup3`, `accept4`, `renameat2`, `faccessat2`, `ppoll`, `pselect6`,
+   `epoll_pwait2`, `clone3`, `prlimit64`, `clock_gettime`). Implementation lives there.
+2. **Legacy only as a thin shim.** A legacy call is supported only when unmodified
+   glibc/musl/Go/Node/Python binaries still issue it on x86_64, and it must route
+   to its modern implementation. It must not get its own logic.
+3. **Denied and obsolete calls are never implemented.** They are rejected before
+   dispatch with `-ENOSYS`.
+4. **Stubs are debt.** A stub returns success or a fixed value without full
+   semantics. It is tracked so it is replaced by a real implementation when a
+   workload depends on it.
+5. Linux numbers, struct layouts and `errno` values match exactly.
+
+## 1. Supported: modern
+
+Real: `read`, `write`, `close`, `fstat`, `lseek`, `mmap`, `mprotect`, `munmap`,
+`brk`, `rt_sigaction`, `ioctl`, `pread64`, `pwrite64`, `readv`, `writev`, `dup`,
+`getpid`, `socket`, `connect`, `sendto`, `recvfrom`, `socketpair`, `clone`,
+`execve`, `exit`, `wait4`, `uname`, `fcntl`, `ftruncate`, `getcwd`, `chdir`,
+`fchdir`, `getuid`, `getgid`, `geteuid`, `getegid`, `statfs`, `fstatfs`,
+`arch_prctl`, `gettid`, `futex`, `sched_getaffinity`, `getdents64`,
+`set_tid_address`, `clock_gettime`, `clock_getres`, `exit_group`, `epoll_ctl`,
+`openat`, `mkdirat`, `newfstatat`, `unlinkat`, `readlinkat`, `unshare`,
+`epoll_create1`, `dup3`, `pipe2`, `prlimit64`, `renameat2`, `getrandom`, `statx`,
+`close_range`, `faccessat2`.
+
+Stub: `rt_sigprocmask`, `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`,
+`listen`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt`, `kill`,
+`flock`, `fchmod`, `fchown`, `umask`, `getrusage`, `sysinfo`, `setpgid`,
+`getppid`, `setsid`, `sigaltstack`, `prctl`, `clock_nanosleep`, `tgkill`,
+`pselect6`, `ppoll`, `set_robust_list`, `utimensat`, `accept4`, `rseq`.
+
+## 2. Supported: legacy shims (legacy → modern)
+
+| Legacy | Routes to | Status |
+|---|---|---|
+| `open` | `openat` | real |
+| `stat`, `lstat` | `newfstatat` | real |
+| `poll` | `ppoll` | real |
+| `access` | `faccessat2` | real |
+| `pipe` | `pipe2` | real |
+| `select` | `pselect6` | stub |
+| `dup2` | `dup3` | real |
+| `accept` | `accept4` | stub |
+| `truncate` | `ftruncate` | real |
+| `rename` | `renameat2` | real |
+| `mkdir` | `mkdirat` | real |
+| `rmdir`, `unlink` | `unlinkat` | real |
+| `link` | `linkat` | stub (copies) |
+| `symlink` | `symlinkat` | stub (copies) |
+| `readlink` | `readlinkat` | real |
+| `chmod` | `fchmodat` | stub |
+| `chown` | `fchownat` | stub |
+| `gettimeofday` | `clock_gettime` | real |
+| `getrlimit`, `setrlimit` | `prlimit64` | real / stub |
+| `getpgrp` | `getpgid` | real |
+| `fork`, `vfork` | `clone` | real (intercepted in `handle_syscall`) |
+| `epoll_wait` | `epoll_pwait2` | real |
+| `renameat` | `renameat2` | real |
+| `faccessat` | `faccessat2` | real |
+
+## 3. Planned (in scope, currently `-ENOSYS`)
+
+`getpgid`, `pivot_root`, `mount`, `umount2`, `linkat`,
+`symlinkat`, `fchmodat`, `fchownat`, `epoll_pwait`, `eventfd`, `eventfd2`,
+`timerfd_create`, `timerfd_settime`, `signalfd4`, `inotify_init1`, `setns`,
+`clone3`, `epoll_pwait2`. Also needed by the target workloads: `procfs` and
+`cgroup v2` files (`cpu.stat`, `cpu.weight`, `cgroup.procs`, `cgroup.threads`).
+
+**Mount policy.** `mount`, `umount2`, `pivot_root` and `setns` are permitted only
+inside a tenant-private mount namespace created with
+`unshare(CLONE_NEWNS | CLONE_NEWUSER)`, and only for bind mounts, `tmpfs`/`proc`
+and read-only remounts onto that tenant's CoW overlay. They never reach a host
+mount table. This is what `bwrap`-style canonical workspace mounting needs.
+Outside such a namespace they fail with `-EPERM`.
+
+## 4. Denied: security policy (`DENIED_SYSCALLS`)
+
+Rejected before dispatch with `-ENOSYS`. Must never be implemented.
+
+- **Kernel/host control**: `syslog` (103), `vhangup` (153), `modify_ldt` (154),
+  `adjtimex` (159), `acct` (163), `settimeofday` (164), `swapon` (167),
+  `swapoff` (168), `reboot` (169), `iopl` (172), `ioperm` (173), `init_module` (175),
+  `delete_module` (176), `quotactl` (179), `clock_settime` (227), `kexec_load` (246),
+  `clock_adjtime` (305), `finit_module` (313), `kexec_file_load` (320).
+- **High-risk CVE / side-channel / escape surfaces**: `ptrace` (101),
+  `add_key` (248), `request_key` (249), `keyctl` (250), `perf_event_open` (298),
+  `open_by_handle_at` (304), `process_vm_readv` (310), `process_vm_writev` (311),
+  `bpf` (321), `userfaultfd` (323), `io_uring_setup` (425), `io_uring_enter` (426),
+  `io_uring_register` (427).
+
+## 5. Denied: obsolete (`OBSOLETE_SYSCALLS`)
+
+Removed from Linux, never implemented upstream, or meaningless on x86_64. Must
+never be implemented: `uselib` (134), `ustat` (136), `sysfs` (139), `_sysctl` (156),
+`create_module` (174), `get_kernel_syms` (177), `query_module` (178),
+`nfsservctl` (180), `getpmsg` (181), `putpmsg` (182), `afs_syscall` (183),
+`tuxcall` (184), `security` (185), `set_thread_area` (205), `get_thread_area` (211),
+`lookup_dcookie` (212), `epoll_ctl_old` (214), `epoll_wait_old` (215),
+`remap_file_pages` (216), `vserver` (236).
+
+## 6. Out of scope
+
+32-bit `int 0x80` / x32 ABI, and desktop GPU/audio/Wi-Fi/Bluetooth/USB HID ioctls.
