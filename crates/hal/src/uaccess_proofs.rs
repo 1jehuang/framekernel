@@ -1,6 +1,8 @@
 //! Production-connected usercopy obligations. These prove the software P/U/W
 //! decision on arbitrary entry traces, not the validity/lifetime of raw tables,
-//! mapping stability, fault recovery, or the safety of the final memory copy.
+//! mapping stability or the hardware semantics of the copy instruction. The
+//! composition harness models `rep movsb` faults to connect validation, the
+//! production fault classifier and the copy result.
 use super::*;
 
 const ROOT: u64 = 0x1000;
@@ -196,4 +198,115 @@ fn prove_invalid_span_never_calls_permission_reader() {
         false
     });
     assert_eq!(result, Err(-EFAULT));
+}
+
+/// Kernel-text addresses for the modelled copy site (any distinct nonzero pair).
+const SITE_IP: u64 = 0xffff_8000_0010_0000;
+const FIXUP_IP: u64 = 0xffff_8000_0010_0040;
+
+/// End-to-end usercopy composition, both directions, over a 1..=3 byte span that
+/// may straddle a page boundary. Runs production `copy_checked` (range check +
+/// per-page validation + copy + status mapping) and production
+/// `fault::recovery_target`, with `rep movsb` modelled byte-by-byte under
+/// CR0.WP=1 at CPL0. Between validation and the copy each page may be
+/// concurrently unmapped or write-protected (munmap/mprotect race). Proves:
+/// - invalid ranges and denied pages return -EFAULT without running the copy;
+/// - every fault the copy can take is classified recoverable and redirected to
+///   the fixup, so a racing unmap never escalates to a kernel panic;
+/// - Ok implies the full exact copy; Err(-EFAULT) implies only an exact prefix
+///   was transferred and no byte past the faulting one was touched.
+#[kani::proof]
+#[kani::unwind(5)]
+fn prove_usercopy_composition_and_fault_recovery() {
+    let write: bool = kani::any();
+    let len = 1 + (kani::any::<u8>() % 3) as usize;
+    // Start within 2 bytes of the end of the first modelled page, or anywhere
+    // arbitrary (exercises range rejection).
+    let near_boundary: bool = kani::any();
+    let addr: u64 = if near_boundary {
+        USER_MIN + PAGE_SIZE - 1 - u64::from(kani::any::<u8>() % 3)
+    } else {
+        kani::any()
+    };
+    let page0 = USER_MIN;
+    // Per-page state at validation time and during the copy: (present, writable, user).
+    let before: [(bool, bool, bool); 2] = [kani::any(), kani::any()];
+    let mut during = before;
+    for p in &mut during {
+        // Races may only revoke access (unmap or write-protect), never grant it.
+        if kani::any() {
+            p.0 = false;
+        }
+        if kani::any() {
+            p.1 = false;
+        }
+    }
+    let page_index = |a: u64| -> Option<usize> {
+        let i = a.wrapping_sub(page0) / PAGE_SIZE;
+        (a >= page0 && i < 2).then_some(i as usize)
+    };
+    let src: [u8; 3] = kani::any();
+    let mut dst: [u8; 3] = kani::any();
+    let dst_before = dst;
+    let mut copied = 0usize;
+    let mut ran = false;
+    let result = copy_checked(
+        addr,
+        len,
+        |page| match page_index(page) {
+            Some(i) => {
+                let (p, w, u) = before[i];
+                p && u && (w || !write)
+            }
+            // Pages outside the model are unmapped.
+            None => false,
+        },
+        || {
+            ran = true;
+            for k in 0..len {
+                let a = addr + k as u64;
+                let i = page_index(a).expect("validated bytes lie in modelled pages");
+                let (p, w, _u) = during[i];
+                if !p || (write && !w) {
+                    let error = u64::from(p) | if write { 2 } else { 0 };
+                    let site = fault::FaultSite {
+                        fault_ip: SITE_IP,
+                        recovery_ip: FIXUP_IP,
+                        write,
+                    };
+                    let target = fault::recovery_target(site, SITE_IP, 0x08, error, a);
+                    assert_eq!(target, Some(FIXUP_IP), "copy fault not recoverable");
+                    return -EFAULT;
+                }
+                dst[k] = src[k];
+                copied += 1;
+            }
+            0
+        },
+    );
+    let all_ok_before = (0..len).all(|k| {
+        page_index(addr.wrapping_add(k as u64)).is_some_and(|i| {
+            let (p, w, u) = before[i];
+            p && u && (w || !write)
+        })
+    }) && is_valid_user_range(addr, len);
+    assert_eq!(ran, all_ok_before, "copy ran iff every page validated");
+    match result {
+        Ok(()) => {
+            assert_eq!(copied, len);
+            assert!(dst[..len] == src[..len]);
+        }
+        Err(e) => {
+            assert_eq!(e, -EFAULT);
+            assert!(copied < len || !ran);
+            for k in 0..3 {
+                let expect = if k < copied { src[k] } else { dst_before[k] };
+                assert_eq!(dst[k], expect);
+            }
+        }
+    }
+    // With no race, validated copies always complete.
+    if ran && during == before {
+        assert_eq!(result, Ok(()));
+    }
 }

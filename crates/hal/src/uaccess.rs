@@ -209,10 +209,30 @@ fn validate_copy_span(
     }
 }
 
+/// The one composition used by both copy directions: empty copies succeed
+/// without touching memory, every page is validated before `copy` runs, and
+/// the copy status (0 or the fixup's -EFAULT) becomes the result. Kani runs
+/// this exact function with a modelled faulting copy instruction.
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+#[inline(always)]
+fn copy_checked(
+    addr: u64,
+    len: usize,
+    page_accessible: impl FnMut(u64) -> bool,
+    copy: impl FnOnce() -> i64,
+) -> Result<(), i64> {
+    if len == 0 {
+        return Ok(());
+    }
+    validate_copy_span(addr, len, page_accessible)?;
+    let status = copy();
+    if status == 0 { Ok(()) } else { Err(status) }
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-fn validate_copy_pages(addr: u64, len: usize, write: bool) -> Result<(), i64> {
+fn active_page_accessible(write: bool) -> impl FnMut(u64) -> bool {
     let root = paging::active_pml4();
-    validate_copy_span(addr, len, |page| {
+    move |page| {
         user_page_accessible(root, page, write, |table, index| {
             // SAFETY: CR3 and the present non-leaf entries are kernel-owned valid
             // identity-mapped page tables under the current HAL contract. The
@@ -221,7 +241,7 @@ fn validate_copy_pages(addr: u64, len: usize, write: bool) -> Result<(), i64> {
             // synchronization contract remains a separate P0 obligation.
             Some(unsafe { core::ptr::read_volatile((table as *const u64).add(index)) })
         })
-    })
+    }
 }
 
 /// Copy `dst.len()` bytes from userspace address `user_ptr` into kernel slice `dst`.
@@ -236,13 +256,14 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
 
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        validate_copy_pages(user_ptr, dst.len(), false)?;
-        // SAFETY: Every source page passed the user/read permission walk. The
-        // existing HAL contract requires stable mappings and no aliases to the
-        // exclusively borrowed kernel destination during validation and copying.
-        // Ownership enforcement is separate from the instruction-scoped fixup.
-        let status = unsafe { instruction_copy::from_user(dst.as_mut_ptr(), user_ptr, dst.len()) };
-        if status == 0 { Ok(()) } else { Err(status) }
+        let len = dst.len();
+        copy_checked(user_ptr, len, active_page_accessible(false), || {
+            // SAFETY: copy_checked runs this only after every source page passed
+            // the user/read permission walk. `dst` is an exclusively borrowed
+            // kernel buffer of `len` bytes. A concurrent unmap faults at the
+            // registered instruction and is recovered to -EFAULT.
+            unsafe { instruction_copy::from_user(dst.as_mut_ptr(), user_ptr, len) }
+        })
     }
 
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
@@ -264,13 +285,13 @@ pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
 
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        validate_copy_pages(user_ptr, src.len(), true)?;
-        // SAFETY: Every destination page passed the user/write permission walk.
-        // The existing HAL contract requires stable, kernel-disjoint user frames
-        // with no alias to src during validation and copying. Enforcement of
-        // these ownership contracts remains a separate P0 obligation.
-        let status = unsafe { instruction_copy::to_user(user_ptr, src.as_ptr(), src.len()) };
-        if status == 0 { Ok(()) } else { Err(status) }
+        copy_checked(user_ptr, src.len(), active_page_accessible(true), || {
+            // SAFETY: copy_checked runs this only after every destination page
+            // passed the user/write permission walk. `src` is a live kernel
+            // buffer. A concurrent unmap/write-protect faults at the registered
+            // instruction and is recovered to -EFAULT.
+            unsafe { instruction_copy::to_user(user_ptr, src.as_ptr(), src.len()) }
+        })
     }
 
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
