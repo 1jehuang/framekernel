@@ -728,12 +728,16 @@ impl ProcessContext {
             SYS_FCHDIR => self.sys_fchdir(args.a1 as usize),
             SYS_RENAME => self.sys_renameat2(AT_FDCWD, args.a1, AT_FDCWD, args.a2, 0),
             SYS_MKDIR => self.sys_mkdirat(AT_FDCWD, args.a1),
-            SYS_RMDIR | SYS_UNLINK => self.sys_unlinkat(AT_FDCWD, args.a1),
+            SYS_RMDIR | SYS_UNLINK => self.sys_unlinkat(
+                AT_FDCWD,
+                args.a1,
+                if args.nr == SYS_RMDIR { 512 } else { 0 },
+            ),
             SYS_READLINK => self.sys_readlinkat(args.a1, args.a2, args.a3 as usize),
             SYS_OPENAT => self.sys_openat(args.a1 as i64, args.a2, args.a3),
             SYS_MKDIRAT => self.sys_mkdirat(args.a1 as i64, args.a2),
             SYS_NEWFSTATAT => self.sys_newfstatat(args.a1 as i64, args.a2, args.a3),
-            SYS_UNLINKAT => self.sys_unlinkat(args.a1 as i64, args.a2),
+            SYS_UNLINKAT => self.sys_unlinkat(args.a1 as i64, args.a2, args.a3),
             SYS_READLINKAT => self.sys_readlinkat(args.a2, args.a3, args.a4 as usize),
             SYS_FACCESSAT | SYS_FACCESSAT2 => self.sys_access(args.a2),
             SYS_CLOSE_RANGE => self.sys_close_range(args.a1 as usize, args.a2 as usize),
@@ -968,18 +972,27 @@ impl ProcessContext {
             .unwrap_or_else(|e| e.to_errno())
     }
 
-    fn sys_unlinkat(&mut self, dirfd: i64, path_ptr: u64) -> i64 {
-        if (dirfd as i32) != -100 {
-            return -ENOSYS;
+    fn sys_unlinkat(&mut self, dirfd: i64, path_ptr: u64, flags: u64) -> i64 {
+        if flags != 0 && flags != 512 {
+            return -EINVAL;
         }
         let raw = match Self::read_user_cstr(path_ptr) {
-            Ok(s) => s,
+            Ok(p) => p,
             Err(e) => return e,
         };
-        self.vfs
-            .unlink(&self.cwd, &raw)
-            .map(|()| 0)
-            .unwrap_or_else(|e| e.to_errno())
+        if raw.is_empty() {
+            return -2;
+        }
+        let base = match self.rename_base(dirfd, &raw) {
+            Ok(p) => String::from(p),
+            Err(e) => return e,
+        };
+        let result = if flags == 512 {
+            self.vfs.rmdir(&base, &raw)
+        } else {
+            self.vfs.unlink(&base, &raw)
+        };
+        result.map(|()| 0).unwrap_or_else(|e| e.to_errno())
     }
 
     fn sys_pipe2(&mut self, fds_ptr: u64, flags: u64) -> i64 {
@@ -1243,7 +1256,11 @@ impl ProcessContext {
                 .map(|()| n as i64)
                 .unwrap_or_else(|e| e);
         }
-        -2 // -ENOENT
+        if self.vfs.is_dir(&self.cwd, &path) || self.vfs.read_file(&self.cwd, &path).is_ok() {
+            -EINVAL // An existing non-symlink is not a missing pathname.
+        } else {
+            -2
+        }
     }
 
     fn sys_getdents64(&mut self, fd: usize, dirp: u64, count: usize) -> i64 {

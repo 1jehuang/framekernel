@@ -311,6 +311,24 @@ impl CowVfs {
         }
     }
 
+    /// Remove only a visible empty directory, preserving the immutable base.
+    pub fn rmdir(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
+        let path = Self::normalize_path(cwd, raw)?;
+        if path == "/" {
+            return Err(VfsError::Busy);
+        }
+        match self.lookup_entry(&path) {
+            None => return Err(VfsError::NotFound),
+            Some(OverlayEntry::Dir) => (),
+            _ => return Err(VfsError::NotDir),
+        }
+        if !self.descendants(&path).is_empty() {
+            return Err(VfsError::NotEmpty);
+        }
+        self.overlay.insert(path, OverlayEntry::Whiteout);
+        Ok(())
+    }
+
     /// Remove a file at `path` (records a whiteout in the CoW overlay).
     pub fn unlink(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
@@ -555,6 +573,19 @@ impl CowVfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rmdir_checks_visible_children_and_preserves_parent_snapshot() {
+        let mut base = CowVfs::new(1024);
+        base.mkdir("/tmp", "archive").unwrap();
+        base.write_file("/tmp/archive", "obj", b"o").unwrap();
+        let mut child = base.fork();
+        assert_eq!(child.rmdir("/tmp", "archive"), Err(VfsError::NotEmpty));
+        child.unlink("/tmp/archive", "obj").unwrap();
+        child.rmdir("/tmp", "archive").unwrap();
+        assert!(!child.is_dir("/tmp", "archive"));
+        assert!(base.is_dir("/tmp", "archive"));
+    }
 
     #[test]
     fn rename_subtree_preserves_snapshot_payloads_and_charges() {

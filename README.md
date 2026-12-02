@@ -42,7 +42,8 @@ The following latency, memory and throughput goals are unmeasured at production 
 The architecture above is a design target, not a production-readiness or performance claim. Current acceptance is limited to the following:
 
 - **QEMU KVM**: dynamically linked Linux userspace, `rustc --version`, tiny `no_std` and `std`-using libraries compiled with `rustc --emit=obj`, and `cargo --version` have passed. A separate guest test compiles a `std` executable with `rustc`, links it with `ld.lld`, runs it and verifies the exact result `std_app total=85344 buckets=8`.
-- **Not yet verified in the guest**: `cargo build` / `cargo test`, offline Cargo dependencies and build scripts, Jcode builds or execution, and general multi-process scheduling. The serialized `vfork` subset passes a narrower test: `Command::output` launches `cargo --version` and captures its stdout.
+- **Offline Cargo build verified in QEMU KVM**: a locked two-crate workspace built with one job, compiled and ran `build.rs`, consumed its generated source, linked the app, and ran it with exact output `cargo_fixture total=85344 count=64`.
+- **Not yet verified in the guest**: `cargo test`, a full vendored registry dependency graph, Jcode builds or execution, and general multi-process scheduling. The serialized `vfork` subset passes a narrower test: `Command::output` launches `cargo --version` and captures its stdout.
 - **AWS**: reported `c7i.large` and `c8a.24xlarge` boot/NVMe results are on **virtualized Nitro instances, not `.metal`**. The script name `aws-metal-boot-test.sh` does not establish bare-metal acceptance. Disposable `.metal` acceptance remains pending.
 - **Networking**: HTTP tests use in-memory `FrameNic`. External packet transmission through ENA has not been verified, so these tests do not establish external HTTP/TCP connectivity.
 
@@ -68,7 +69,8 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 - [x] QEMU KVM: tiny `no_std` and `std`-using libraries produce objects with `rustc --emit=obj`.
 - [x] QEMU KVM: `cargo --version` executes successfully.
 - [x] Compile, link and run a guest executable, checking output and exit status.
-- [ ] Offline `cargo build` and `cargo test` with vendored dependencies, including a build script compiled and executed in the guest and its generated output consumed.
+- [x] Offline `cargo build` with a path dependency and guest build script, generated code consumed and executable output verified.
+- [ ] Offline `cargo test` and full vendored registry workload.
 - [ ] Build and execute Jcode and its required subprocess/tool workflows in the guest.
 - [ ] Verify the serialized `vfork` subset with end-to-end subprocess/exec/wait tests, then separately verify general scheduling and concurrency.
 - [ ] Verify ENA external packet transmission and a real external HTTP/TCP exchange.
