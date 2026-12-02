@@ -41,6 +41,8 @@ The following latency, memory and throughput goals are unmeasured at production 
 
 The architecture above is a design target, not a production-readiness or performance claim. Current acceptance is limited to the following:
 
+**Security proof status:** P0 memory/privilege isolation is **not verified end to end**. Existing Kani harnesses cover selected helpers, models and bounded executions, not the complete unsafe HAL or multi-tenant isolation. The production usercopy permission walk now has implementation-connected harnesses, but raw-table ownership, mapping stability, fault recovery, context transitions and DMA isolation remain open. See [the P0 obligation ledger](docs/P0-VERIFICATION.md) for exact scope and evidence.
+
 - **QEMU KVM**: dynamically linked Linux userspace, `rustc --version`, tiny `no_std` and `std`-using libraries compiled with `rustc --emit=obj`, and `cargo --version` have passed. A separate guest test compiles a `std` executable with `rustc`, links it with `ld.lld`, runs it and verifies the exact result `std_app total=85344 buckets=8`.
 - **Offline Cargo build verified in QEMU KVM**: a locked two-crate workspace built with one job, compiled and ran `build.rs`, consumed its generated source, linked the app, and ran it with exact output `cargo_fixture total=85344 count=64`.
 - **Not yet verified in the guest**: `cargo test`, a full vendored registry dependency graph, Jcode builds or execution, and general multi-process scheduling. The serialized `vfork` subset passes a narrower test: `Command::output` launches `cargo --version` and captures its stdout.

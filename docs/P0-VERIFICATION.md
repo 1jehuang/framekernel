@@ -1,0 +1,336 @@
+# P0: Memory and Privilege Isolation Verification
+
+## Scope and decision
+
+Assessment date: **2026-12-01**. Source inspected at revision
+`8941ae5d7e035f2b633f878b50254c6dc60bd96e`, including the working checkout.
+Paging, syscall and Linux ABI changes are concurrent work. Function names below
+identify obligations, not a certification of future revisions.
+
+**P0 is not formally verified and is not a production multi-tenant acceptance
+pass.** Existing proofs establish selected helper properties and small bounded
+execution cases. They do not establish soundness of all safe HAL entry points,
+actual four-level address-space isolation, privilege transitions, fault recovery,
+concurrent frame reuse or DMA isolation. A test pass is not a proof, and a proof
+of a model is not automatically a proof of its implementation.
+
+This document refines the target in `docs/ARCHITECTURE.md` sections 3 and 5.1.
+It does not weaken those invariants or authorize exposing the current system to
+mutually distrustful tenants. Read-only sharing and serialized single-CPU fork
+are different contracts from unrestricted concurrent multi-tenant execution.
+
+## Evidence and status vocabulary
+
+- **Implementation helper harness:** invokes a production pure helper. Only its
+  asserted property is covered, with the harness assumptions and bounds.
+- **Bounded implementation harness:** invokes production stateful code over a
+  restricted initial state and finite operation history.
+- **Abstract/model harness:** checks copied arithmetic or a separate model.
+  Implementation refinement is still required.
+- **Test only:** representative executable regression coverage, not exhaustive
+  proof. Bare-metal-only code is not exercised by hosted fallback tests.
+- **Missing:** no implementation-connected proof of the stated obligation was
+  found in the inspected proof sources.
+
+The coordinator's preceding assessment recorded successful Kani runs of **21/21
+HAL** and **8/8 kernel** harnesses, with a warning that concurrency constructs
+are treated sequentially. Those runs establish the assertions in those
+harnesses at their tested revision. They are **not a fresh proof run of this
+working checkout**. Re-run after implementation changes and retain the exact
+revision, tool versions, commands, assumptions, unwinding results and logs.
+
+`crates/hal/src/proofs.rs` and `crates/kernel/src/proofs.rs` contain the baseline
+harnesses inventoried below. New adjacent harness files in concurrent work need
+separate review and execution evidence before updating that baseline. No Verus
+implementation proofs were found. The
+`@proves_module:<name>` tags in `scripts/verify-unsafe.sh` are an inventory check,
+not proof coverage of every unsafe operation in a module. The gate's former
+"100% verified" message has been replaced with an inventory/harness pass message
+and an explicit warning that P0 and whole-module soundness remain unproved.
+
+## What the baseline proofs actually establish
+
+### First implementation-connected increment: usercopy permission decisions
+
+Six new harnesses in `crates/hal/src/uaccess_proofs.rs` passed under Kani 0.68.0 /
+CBMC 6.11.0 on December 2, 2026:
+
+- `prove_user_range_exact_contract`: exact lower/upper bounds and overflow policy.
+- `prove_validated_pages_cover_every_requested_byte`: nonempty range construction,
+  aligned endpoint pages and containment of an arbitrary requested byte.
+- `prove_permission_walk_matches_four_level_contract`: production walk matches an
+  unrolled P/U/W contract for arbitrary four-entry traces, read/write choice and
+  user addresses, including 1 GiB/2 MiB leaves and level-1 PAT handling.
+- `prove_permission_walk_rejects_invalid_roots_and_addresses_without_reading`.
+- `prove_permission_walk_rejects_missing_reader_entry`.
+- `prove_permission_walk_enforces_each_ancestor_permission`.
+
+The guest and harnesses call the same generic permission-walk function with
+different entry readers. The proofs do **not** cover the raw hardware reader,
+physical ownership, reserved-bit validity, table lifetimes, page-loop execution
+for arbitrary-length copies, final copy instructions, fault recovery or concurrent
+mutation. The synthetic reader supplies arbitrary entry traces, not a verified
+physical-memory model. Four finite walk levels are fully unrolled with unwind 6.
+
+Validation commands:
+
+```sh
+cargo kani -p hal --lib --harness 'uaccess::proofs::' --output-format terse
+justrust check -p hal
+justrust test -p hal --lib
+```
+
+Hosted validation passed 27 HAL tests, including four new permission/range tests.
+An isolated UEFI/QEMU KVM boot exited with the pass status (33), executing the real
+usercopy entry points against read-only, supervisor-only, writable and cross-page
+unmapped mappings. This is guest integration evidence, not AWS `.metal` acceptance
+or a proof of the full usercopy operation. The cross-target build reported an
+existing deprecated `AtomicUsize::fetch_update` use in `syscall.rs`.
+Strict hosted Clippy was also attempted; it remains blocked by pre-existing HAL
+lints outside this increment (including context-reference style, heap style,
+missing ENA `Default` and the large syscall-action enum). These are not hidden by a lint suppression.
+
+| Area | Connection and exact scope | Still unproved |
+| --- | --- | --- |
+| User range | Production `is_valid_user_range` on symbolic address/length, asserting checked end and an upper boundary of `0x0000_8000_0000_0000` | The harness does not assert the current tighter `USER_MAX` or `USER_MIN`, zero-length copy semantics, page permissions, actual copying or fault recovery |
+| W^X | Four flag presets, plus production `is_wx_violation` on arbitrary flag bits | Enforcement on every map/protect/ELF/fork path, effective ancestor permissions, aliases and hardware NX/WP state |
+| Page indices | Production four index helpers return values below 512 | Valid backing memory, table ownership, canonical addresses or safe table walks |
+| Page-table isolation | Two independent **four-entry local arrays**, plus index and flag helpers | Does not call `create_user_pml4`, `map_4k`, clone/destroy, switch CR3 or model actual shared subtrees/TLBs |
+| Frame allocator | Production allocator on one region of 2 to 6 pages: allocate twice, free once, allocate once; separate contiguous allocation of 1 to 4 pages from six pages | Arbitrary histories, duplicate/foreign frees, region overlap, reservations, exhaustion, ownership, zeroing and concurrency |
+| Heap | Production `LockedHeap`: 256-byte aligned backing buffer, two allocations of 16 or 32 bytes at alignment 8, then frees | General layouts, fragmentation, arbitrary histories, invalid API use, reinitialization and concurrency |
+| Spinlock | Production sequential lock/read/mutate/unlock over one value | Concurrent exclusion, memory-order correctness, interrupt re-entry or deadlock freedom |
+| Syscall / context / trap | Local STAR selector arithmetic, local initial-stack arithmetic and local IDT encode/decode arithmetic | Actual constructors, installed descriptors, assembly, user-return validation or stack lifetimes |
+| PCI / IOMMU | Production PCI classification exclusivity and exact DMAR/IVRS signature recognition | Valid MMIO access, remapping tables, enabled translation or device isolation |
+| ENA | Production ring-state helper over four push/pop choices; rejected-device probe path; local admin-capability arithmetic | General wraparound histories, valid-device MMIO, DMA descriptors/buffers and external networking |
+| NVMe / SMP / UART | Local queue-index/phase arithmetic, fixed trampoline vector arithmetic, port and exit-code arithmetic | Production driver/startup assembly, device ownership, MMIO/DMA or AP synchronization |
+| HAL RNG | Local SplitMix64 arithmetic identities | Entropy quality, production RNG correspondence or cryptographic unpredictability |
+
+Kani changes `MAX_MEMORY_REGIONS` from 128 to 4 and recycled-frame capacity from
+4096 to 16. These are materially smaller configurations. Bounded successes need
+an explicit generalization argument or production-parameter proofs.
+
+Kernel harnesses do not close P0 by composition. Quota checked-add, clock
+saturating-subtract and same-tenant SMT comparison are local expressions, not
+proofs of resource creation, freeze/thaw or actual scheduling. VFS containment
+uses six abstract tokens rather than the resolver, and its `has_dotdot` flag is
+never set true. Syscall denial checks the production classifier but not dispatcher
+coverage. ELF interpreter parsing receives only zero-filled slices shorter than
+64 bytes, not arbitrary malformed contents. Checksum determinism calls the
+production function but does not establish protocol correctness. Fork RNG calls
+production methods with hosted entropy and checks an epoch plus one output pair,
+not lifecycle coverage or cryptographic security.
+
+## Ordered missing obligations
+
+The order below gives a dependency order for implementation proofs, not a
+promise that one subsystem can be accepted while its prerequisites remain open.
+Every proof must name the production function or refinement relation it covers.
+
+### P0.1: Establish ownership and a sound safe HAL boundary
+
+**Status: missing implementation proof.** Begin here because higher safe Rust
+relies on these contracts.
+
+1. Define disjoint physical states: unavailable/firmware/MMIO, kernel image,
+   page-table, kernel heap/stack, tenant-private, read-only shared CAS/CoW and
+   device-owned DMA. State who may read, write, map, free and transfer each.
+2. Make safe APIs enforce their preconditions, rather than leaving them in a
+   `SAFETY` comment. `PhysFrame` currently has a public address and is `Copy`.
+   `zero_frame`, `write_frame`, deallocation, raw-root switching and mapping
+   therefore need ownership/provenance enforcement. Alignment is not ownership.
+3. `CpuContext` currently exposes registers publicly, and its safe stack
+   constructor writes through a caller-supplied integer address. Its safe switch
+   accepts a context with a caller-controlled stack pointer. Prove or redesign
+   the safe contract so safe Rust cannot manufacture an invalid stack/context.
+4. Include initialization/reinitialization, teardown, stale handles, duplicate
+   handles and error paths. A `# Safety` section on a safe function does not
+   make arbitrary safe calls sound.
+
+**Required evidence:** capability/state invariants linked to actual exported
+APIs, negative safe-call regression tests, and implementation proofs that no
+safe caller can cause invalid physical writes, frees or control transfers.
+
+### P0.2: Allocator correctness, reservations and zero-before-exposure
+
+**Status: narrow bounded allocator harnesses only.**
+
+- Validate or normalize BootInfo regions: non-overlap, overflow-safe alignment,
+  bounded counts, actual usable RAM, exclusion of live boot/kernel/firmware
+  objects and stable identity/direct-map reachability.
+- Prove uniqueness for arbitrary legal allocation/free histories, valid
+  contiguous extents, accounting conservation and exact-once release. Cover
+  full recycle storage, exhaustion, partial construction and error rollback.
+  Current deallocation does not establish provenance or reject duplicate frees.
+- Prove the global lock and interrupt protocol actually serialize every relevant
+  access. Sequential Kani lock tests do not justify SMP or IRQ safety.
+- Track an initialization state. Allocation alone does not zero frames. Every
+  byte exposed to a different tenant, including ELF padding, BSS, partial final
+  pages and failed/retried mappings, must be initialized before publication.
+- Prove heap backing ownership, alignment/split/coalesce invariants, valid
+  `GlobalAlloc` behavior and no overlap with page tables, stacks or DMA buffers.
+
+**Required evidence:** production allocator state proofs, explicit assumptions
+for valid deallocation, zeroing-to-publication proof, and reuse/OOM regression
+tests. Capacity reductions need a stated generalization argument.
+
+### P0.3: Real page-table operations and mapping lifecycle
+
+**Status: helper proofs and tests, not an implementation isolation proof.**
+
+- Cover `map_4k`, `unmap_4k`, `translate`, `create_user_pml4`, root switching and
+  all permission changes. Prove canonical/aligned addresses, valid frame ranges,
+  reserved-bit validation and effective permissions at **every** level.
+- No user mapping may reach kernel frames, page tables, another tenant's private
+  frames or MMIO. W^X must hold across writable aliases as well as individual
+  leaves. Shared frames require explicit immutable ownership/refcounts and
+  private-copy-before-write, not two independent model arrays.
+- Prove existing mapping replacement, huge-page encounters, ancestor permission
+  promotion, OOM rollback and destruction preserve tree and ownership invariants.
+  Current generic mapping takes raw frame/root values and can overwrite leaves.
+- Prove TLB ordering before reuse, including remote shootdown, PCID tagging and
+  global entries. Local `invlpg` and CR3 writes alone are not an SMP lifetime
+  proof. KPTI and PCID detection are not proof of enabled, correct isolation.
+- For the serialized fork tree, connect production `ForkMemory` traversal tests
+  to the unsafe `Hardware` implementation. Establish its assumed acyclic,
+  non-aliased private 4 KiB RAM tree and rejection of unsupported huge/global
+  leaves. Show every partial allocation is reclaimed exactly once.
+- Prove parent lifetime/quiescence, owner-CPU checks, child activation, exec root
+  transitions and restoration-before-destruction. Include callback re-entry,
+  failure cleanup and all alternate APIs. A non-Send scoped handle does not by
+  itself prove the global callback protocol or prevent interrupt interleaving.
+
+**Required evidence:** production walker/clone/destroy proofs with an explicit
+memory model, fault-injection tests at each allocation, and QEMU mapping and
+serialized fork tests. Existing hosted mock-memory tests cover selected actual
+fork algorithms, not hardware page-table semantics or arbitrary inputs.
+
+### P0.4: Usercopy, recoverable faults and concurrent address-space mutation
+
+**Status: baseline range helper proof and hosted fail-closed tests. Concurrent
+work adds a shared production permission walker and associated harnesses. Full
+copy/fault correctness remains open.**
+
+At the inspected base revision, bare-metal copy paths validated the range,
+checked `translate` for presence, then used raw `copy_nonoverlapping` without
+checking user/supervisor or write permissions. Concurrent work in `uaccess.rs`
+replaces that presence-only test with `user_page_accessible`, checking P/U at
+every walked level and W for writes, shared between the hardware reader and
+host/proof models. This is a meaningful implementation-connected step, not proof
+of physical ownership, stable mappings, reserved-bit validity or fault recovery.
+Its new proof and test results must be recorded separately when available.
+
+There is still no usercopy exception-table fixup in the inspected paths. The
+trap handler invokes an optional page-fault callback, then calls
+`exit_qemu(0x11)` if unhandled. This does not establish the architecture's
+promised recoverable `EFAULT` boundary.
+
+Required implementation obligations:
+
+1. Validate the complete span, effective USER bits, writable destinations and
+   readable source policy. Cover page edges, empty slices, overflow, huge pages,
+   guard pages and noncanonical pointers. State null/zero-length ABI semantics.
+2. Prove source/destination lifetime and non-overlap for Rust copying primitives,
+   including aliases through physical/direct mappings. Numeric user bounds alone
+   do not justify `copy_nonoverlapping`.
+3. Pin mappings or synchronize against unmap/protect/CoW/teardown on every CPU
+   from validation through copy. Also prevent migration or root switching from
+   changing the address space being checked.
+4. Provide a proved recovery path for faults inside the copy only, preserving
+   kernel stacks/registers and returning Linux `EFAULT`. Specify allowed partial
+   copies. Distinguish a tenant fault from an internal kernel fault.
+5. Connect syscall buffer validation, strings, iovecs and structure fields to
+   these APIs. A wrapper proof is insufficient if an alternate path bypasses it.
+
+**Required evidence:** implementation-connected usercopy/fixup proofs plus QEMU
+fault injection for absent, protected, supervisor-only, cross-page and raced
+mappings. Hosted code deliberately rejects nonempty copies and cannot test this.
+
+### P0.5: Syscall, trap, context and CPU-local state
+
+**Status: encoding/model harnesses and selected layout/alignment tests only.**
+
+- Prove actual entry/exit assembly matches Rust struct layouts and ABIs, preserves
+  required GPRs and flags, uses valid bounded aligned stacks, and handles nested
+  entry, IRQ/NMI/exception frames and stack exhaustion without memory corruption.
+- Validate all user-controlled RIP/RSP/RFLAGS and TLS bases before privileged
+  instructions. Noncanonical SYSRET targets or invalid MSR values must not crash
+  the kernel or permit privilege escalation. Include signal/thread restore paths.
+- Prove register scrubbing/isolation across tenants, including FS/GS, kernel GS
+  transitions where used, debug registers and floating-point/vector state.
+  `FxState` explicitly covers legacy x87/SSE, **not complete XSAVE/AVX state**.
+  A baseline codegen assumption is not proof that tenant extended state is isolated.
+- Current syscall stacks/return pointers/saved registers and trap GDT/TSS/IDT
+  include global mutable storage. Prove a serialized BSP-only entry contract
+  enforced at every entry point, or supply real per-CPU state and a migration,
+  preemption and interrupt protocol. An atomic nesting counter is not CPU-local
+  ownership or mutual exclusion for the surrounding mutable state.
+- Prove per-CPU MSR/descriptor installation and AP bring-up, including correct
+  TSS/IST ownership. Connect tenant selection, core-scheduling topology and
+  supported IBPB/VERW barriers to every actual cross-tenant return path.
+
+**Required evidence:** assembly contracts or verified refinement, layout checks,
+invalid-return/fault tests, nested exec tests and multi-CPU adversarial tests.
+Successful serialized vfork is not general scheduler/concurrency acceptance.
+
+### P0.6: DMA/IOMMU and device lifetime isolation
+
+**Status: IOMMU signature recognition only, no remapping isolation proof.**
+
+- Discover **and enable** Intel VT-d/AMD-Vi with validated remapping tables,
+  deny-by-default domains, correct requester-ID/alias scope and interrupt
+  remapping as required by the hardware/security model.
+- Prove device access is limited to explicit owned DMA buffers. Queue addresses,
+  lengths and MMIO BARs must be validated capabilities, not untrusted integers.
+  The inspected ENA APIs accept raw physical queue addresses, and NVMe submits
+  physical PRP buffers. Descriptor arithmetic does not enforce ownership.
+- Prove publication/completion ordering, CPU/device alias rules, buffer lifetime,
+  queue bounds, reset/timeout/error cleanup, invalidation completion and no free
+  or cross-tenant reuse while DMA is possible. Include freeze/thaw quiescence.
+- Fail closed if remapping or required isolation features cannot be established.
+  ACPI table identification and a DMA roundtrip are not an isolation test.
+
+**Required evidence:** implementation-connected domain/buffer state proofs,
+malicious descriptor/completion tests, and disposable AWS `.metal` DMA and
+interrupt-isolation acceptance with bounded-TTL cleanup. Virtualized Nitro and
+QEMU results do not satisfy the bare-metal gate.
+
+## Explicit trust assumptions and remaining external validation
+
+1. Rust compiler, assembler/linker, Kani/CBMC and any future proof engine behave
+   according to their documented semantics. Pin versions and inspect unsupported
+   features, unwind limits, stubs and cfg substitutions. A sequential proof
+   cannot silently stand in for a concurrent memory model.
+2. Firmware/UEFI handoff, ACPI/PCI discovery and boot image authenticity need a
+   stated trust boundary. If initially trusted, enumerate the necessary facts
+   about region validity, reserved memory, MMIO layout and initial mappings.
+   Otherwise validate them before unsafe access. Identity-mapped physical RAM is
+   a current implementation assumption, not the target HHDM design itself.
+3. CPU/MMU, cache coherency, interrupt delivery, IOMMU and device behavior must
+   match an explicit hardware model. State CPU feature requirements and reject
+   unsupported configurations. Silicon/firmware bugs and physical attacks are
+   not eliminated by source-level proofs.
+4. Do not assume away tenant-triggerable races, malformed inputs, OOM or device
+   errors. Single-CPU/serialized restrictions are acceptable only as enforced
+   temporary scope restrictions, not claims of full multi-tenant correctness.
+5. Hardware entropy and a cryptographic RNG construction require independent
+   security justification. SplitMix bijectivity and xoshiro256** output divergence
+   do not prove a CSPRNG, collision freedom or reseeding on every user-return path.
+6. Microarchitectural noninterference is not implied by architectural mapping
+   isolation. Core scheduling, barriers and KPTI need their own implementation
+   and hardware assumptions. No claim of eliminating every timing channel is made.
+7. AWS `.metal` tests validate hardware assumptions and integration, not universal
+   correctness. Proofs do not substitute for those tests or for Linux ABI and
+   end-to-end workload acceptance.
+
+## Closure checklist
+
+- [ ] Each safe HAL primitive has an enforceable ownership contract and proof.
+- [ ] Allocator, zeroing, mapping/reuse and teardown compose without hidden gaps.
+- [ ] Usercopy permissions, synchronization and recoverable faults are proved.
+- [ ] Actual entry/return/context code and CPU-local state are covered.
+- [ ] DMA domains and buffer ownership are implemented and proved.
+- [ ] Proof logs identify revision, configurations, bounds and trusted assumptions.
+- [ ] QEMU hostile-input/regression tests and AWS `.metal` gates pass separately.
+
+Until these close, report individual helper/bounded proof results by name. Do
+not report P0, an entire unsafe module or multi-tenant isolation as verified.

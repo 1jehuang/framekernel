@@ -281,6 +281,7 @@ mod x86_64 {
         }
 
         mm::dealloc_frame(frame);
+        crate::uaccess::selftest()?;
         Ok(())
     }
 

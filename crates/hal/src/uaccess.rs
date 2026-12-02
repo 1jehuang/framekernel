@@ -1,9 +1,9 @@
 //! Safe userspace memory access (`copy_from_user` / `copy_to_user`) with
 //! canonical user-range and page-table validation.
 
-#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
 use crate::boot::PAGE_SIZE;
-#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
 use crate::paging;
 
 /// Inclusive lower bound of Ring 3 user virtual addresses (PML4 slot 1; PML4 slot 0 is kernel identity map).
@@ -20,7 +20,7 @@ pub const EFAULT: i64 = 14;
 #[inline]
 pub fn is_valid_user_range(user_ptr: u64, len: usize) -> bool {
     if len == 0 {
-        return user_ptr >= USER_MIN && user_ptr < USER_MAX;
+        return (USER_MIN..USER_MAX).contains(&user_ptr);
     }
     if user_ptr < USER_MIN {
         return false;
@@ -31,30 +31,113 @@ pub fn is_valid_user_range(user_ptr: u64, len: usize) -> bool {
     }
 }
 
+/// Inclusive page bounds for a validated nonempty user range.
+/// Kept private so a caller cannot bypass the byte-range validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+struct UserPages {
+    first: u64,
+    last: u64,
+}
+
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+impl UserPages {
+    #[inline]
+    fn new(addr: u64, len: usize) -> Option<Self> {
+        if len == 0 || !is_valid_user_range(addr, len) {
+            return None;
+        }
+        Some(Self {
+            first: addr & !(PAGE_SIZE - 1),
+            last: (addr + len as u64 - 1) & !(PAGE_SIZE - 1),
+        })
+    }
+}
+
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+const TABLE_ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+
+/// Walk the *same* four-level permission algorithm in the guest, tests and Kani.
+/// The reader supplies one entry from a valid table and must keep mappings stable.
+/// This establishes P/U/W checks, not frame ownership, reserved-bit validity,
+/// protection-key handling, SMAP handling or synchronization with concurrent unmap.
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+#[inline]
+fn user_page_accessible(
+    root: u64,
+    addr: u64,
+    write: bool,
+    mut read_entry: impl FnMut(u64, usize) -> Option<u64>,
+) -> bool {
+    if !is_valid_user_range(addr, 1) || root == 0 || root & TABLE_ADDRESS_MASK != root {
+        return false;
+    }
+    let mut table = root;
+    for shift in [39, 30, 21, 12] {
+        let index = ((addr >> shift) & 0x1ff) as usize;
+        let Some(entry) = read_entry(table, index) else {
+            return false;
+        };
+        let required = paging::FLAG_PRESENT
+            | paging::FLAG_USER
+            | if write { paging::FLAG_WRITABLE } else { 0 };
+        if entry & required != required {
+            return false;
+        }
+        // At level 1 bit 7 is PAT, not a huge-page marker.
+        if shift == 12 {
+            return true;
+        }
+        if entry & paging::FLAG_HUGE != 0 {
+            // PS is reserved at PML4 level. Only 1 GiB and 2 MiB leaves stop early.
+            return shift == 30 || shift == 21;
+        }
+        table = entry & TABLE_ADDRESS_MASK;
+        if table == 0 {
+            return false;
+        }
+    }
+    false
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+fn validate_copy_pages(addr: u64, len: usize, write: bool) -> Result<(), i64> {
+    let pages = UserPages::new(addr, len).ok_or(-EFAULT)?;
+    let root = paging::active_pml4();
+    let mut page = pages.first;
+    loop {
+        if !user_page_accessible(root, page, write, |table, index| {
+            // SAFETY: CR3 and the present non-leaf entries are kernel-owned valid
+            // identity-mapped page tables under the current HAL contract. The
+            // walker bounds index below 512. No concurrent table reclamation is
+            // permitted during usercopy. Proving/enforcing that ownership and
+            // synchronization contract remains a separate P0 obligation.
+            Some(unsafe { core::ptr::read_volatile((table as *const u64).add(index)) })
+        }) {
+            return Err(-EFAULT);
+        }
+        if page == pages.last {
+            return Ok(());
+        }
+        page += PAGE_SIZE;
+    }
+}
+
 /// Copy `dst.len()` bytes from userspace address `user_ptr` into kernel slice `dst`.
-/// Returns `Err(-EFAULT)` if the range is non-canonical, overflows, or contains unmapped pages.
+/// Returns `Err(-EFAULT)` for invalid ranges or absent/supervisor-only pages.
 /// Hosted targets reject every nonempty copy because they have no HAL-managed user mappings.
 pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
     if dst.is_empty() {
         return Ok(());
     }
-    if !is_valid_user_range(user_ptr, dst.len()) {
-        return Err(-EFAULT);
-    }
 
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        let start_page = user_ptr & !(PAGE_SIZE - 1);
-        let end_page = (user_ptr + dst.len() as u64 - 1) & !(PAGE_SIZE - 1);
-        let mut page = start_page;
-        while page <= end_page {
-            if paging::translate(page).is_none() {
-                return Err(-EFAULT);
-            }
-            page += PAGE_SIZE;
-        }
-        // SAFETY: Every page in `[user_ptr, user_ptr + dst.len())` is verified present
-        // in the active page table and strictly below `USER_MAX`.
+        validate_copy_pages(user_ptr, dst.len(), false)?;
+        // SAFETY: Every source page passed the user/read permission walk. The
+        // existing HAL contract requires stable mappings and no aliases to the
+        // exclusively borrowed kernel destination during validation and copying.
+        // Fault recovery and enforcement of these contracts are not proved here.
         unsafe {
             core::ptr::copy_nonoverlapping(user_ptr as *const u8, dst.as_mut_ptr(), dst.len());
         }
@@ -63,34 +146,26 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
 
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
+        let _ = user_ptr;
         Err(-EFAULT)
     }
 }
 
 /// Copy `src.len()` bytes from kernel slice `src` to userspace address `user_ptr`.
-/// Returns `Err(-EFAULT)` if the range is non-canonical, overflows, or contains unmapped pages.
+/// Returns `Err(-EFAULT)` for invalid ranges or absent/supervisor/read-only pages.
 /// Hosted targets reject every nonempty copy because they have no HAL-managed user mappings.
 pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
     if src.is_empty() {
         return Ok(());
     }
-    if !is_valid_user_range(user_ptr, src.len()) {
-        return Err(-EFAULT);
-    }
 
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        let start_page = user_ptr & !(PAGE_SIZE - 1);
-        let end_page = (user_ptr + src.len() as u64 - 1) & !(PAGE_SIZE - 1);
-        let mut page = start_page;
-        while page <= end_page {
-            if paging::translate(page).is_none() {
-                return Err(-EFAULT);
-            }
-            page += PAGE_SIZE;
-        }
-        // SAFETY: Every page in `[user_ptr, user_ptr + src.len())` is verified present
-        // in the active page table and strictly below `USER_MAX`.
+        validate_copy_pages(user_ptr, src.len(), true)?;
+        // SAFETY: Every destination page passed the user/write permission walk.
+        // The existing HAL contract requires stable, kernel-disjoint user frames
+        // with no alias to src during validation and copying. Fault recovery and
+        // enforcement of these ownership contracts are separate P0 obligations.
         unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr(), user_ptr as *mut u8, src.len());
         }
@@ -99,13 +174,157 @@ pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
 
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
+        let _ = user_ptr;
         Err(-EFAULT)
     }
+}
+
+/// Guest regression for the real CR3 reader and copy entry points.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub(crate) fn selftest() -> Result<(), &'static str> {
+    use crate::mm;
+    use paging::PageFlags;
+
+    let addr = USER_MIN + 0x1234_5000;
+    if paging::translate(addr).is_some() || paging::translate(addr + PAGE_SIZE).is_some() {
+        return Err("usercopy test addresses already mapped");
+    }
+    let frame = mm::alloc_frame().ok_or("OOM in usercopy selftest")?;
+    mm::zero_frame(frame);
+    let result = (|| {
+        mm::write_frame(frame, 0, &[0x5a]).map_err(|_| "usercopy seed failed")?;
+        paging::map_4k(addr, frame, PageFlags::USER_RO)?;
+        let mut byte = [0];
+        if copy_from_user(addr, &mut byte) != Ok(()) || byte != [0x5a] {
+            return Err("usercopy read-only read failed");
+        }
+        if copy_to_user(addr, &[0xa5]) != Err(-EFAULT) {
+            return Err("usercopy accepted read-only destination");
+        }
+        paging::map_4k(addr, frame, PageFlags::KERNEL_RW)?;
+        byte = [0x77];
+        if copy_from_user(addr, &mut byte) != Err(-EFAULT)
+            || byte != [0x77]
+            || copy_to_user(addr, &[0xa5]) != Err(-EFAULT)
+        {
+            return Err("usercopy accepted supervisor mapping");
+        }
+        paging::map_4k(addr, frame, PageFlags::USER_RW)?;
+        if copy_to_user(addr, &[0xa5]) != Ok(())
+            || copy_from_user(addr, &mut byte) != Ok(())
+            || byte != [0xa5]
+        {
+            return Err("usercopy writable roundtrip failed");
+        }
+        let mut boundary = [0x77; 2];
+        if copy_from_user(addr + PAGE_SIZE - 1, &mut boundary) != Err(-EFAULT)
+            || boundary != [0x77; 2]
+            || copy_to_user(addr + PAGE_SIZE - 1, &[1, 2]) != Err(-EFAULT)
+        {
+            return Err("usercopy did not reject unmapped trailing page");
+        }
+        Ok(())
+    })();
+    let unmapped = paging::unmap_4k(addr);
+    if unmapped != Some(frame) {
+        // Do not recycle a frame whose mapping state cannot be established.
+        return Err("usercopy selftest failed to unmap owned frame");
+    }
+    mm::dealloc_frame(frame);
+    if result.is_ok() {
+        crate::kprintln!(
+            "[rust-kernel] P0 usercopy regression: RO/supervisor rejection + RW copy + cross-page EFAULT passed"
+        );
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn walk(entries: [u64; 4], write: bool) -> (bool, usize) {
+        let mut reads = 0;
+        let allowed = user_page_accessible(0x1000, USER_MIN, write, |_, index| {
+            assert!(index < 512);
+            let entry = entries[reads];
+            reads += 1;
+            Some(entry)
+        });
+        (allowed, reads)
+    }
+
+    #[test]
+    fn usercopy_checks_present_user_and_write_at_every_level() {
+        // Exhaust all P/W/U combinations at all four levels, not just leaf PTEs.
+        for bits in 0u64..4096 {
+            let entries = core::array::from_fn(|level| 0x2000 | ((bits >> (level * 3)) & 7));
+            for write in [false, true] {
+                let required = if write { 7 } else { 5 };
+                let expected = entries.iter().all(|entry| entry & required == required);
+                assert_eq!(walk(entries, write).0, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn usercopy_huge_leaf_permissions_and_pat_are_distinguished() {
+        let valid = 0x2000 | paging::FLAG_PRESENT | paging::FLAG_USER | paging::FLAG_WRITABLE;
+        for level in 0..4 {
+            let mut entries = [valid; 4];
+            entries[level] |= paging::FLAG_HUGE;
+            let (allowed, reads) = walk(entries, true);
+            assert_eq!(allowed, level != 0);
+            assert_eq!(reads, if level == 0 { 1 } else { level + 1 });
+        }
+        let mut entries = [valid; 4];
+        entries[0] &= !paging::FLAG_USER;
+        entries[1] |= paging::FLAG_HUGE;
+        assert_eq!(walk(entries, false), (false, 1));
+        entries = [valid; 4];
+        entries[1] |= paging::FLAG_HUGE;
+        entries[1] &= !paging::FLAG_WRITABLE;
+        assert_eq!(walk(entries, false), (true, 2));
+        assert_eq!(walk(entries, true), (false, 2));
+    }
+
+    #[test]
+    fn invalid_range_root_and_missing_tables_fail_closed() {
+        for addr in [0, USER_MIN - 1, USER_MAX, u64::MAX] {
+            assert!(!user_page_accessible(0x1000, addr, false, |_, _| {
+                panic!("invalid address must not read a table")
+            }));
+        }
+        for root in [0, 1, 0x1001, 1u64 << 63] {
+            assert!(!user_page_accessible(root, USER_MIN, false, |_, _| {
+                panic!("invalid root must not read a table")
+            }));
+        }
+        assert!(!user_page_accessible(0x1000, USER_MIN, false, |_, _| None));
+        assert_eq!(walk([5; 4], false), (false, 1));
+    }
+
+    #[test]
+    fn validated_pages_include_cross_page_and_last_user_byte() {
+        assert_eq!(UserPages::new(USER_MIN, 0), None);
+        assert_eq!(UserPages::new(USER_MIN - 1, 1), None);
+        assert_eq!(UserPages::new(u64::MAX, 2), None);
+        assert_eq!(UserPages::new(USER_MAX, 1), None);
+        assert_eq!(
+            UserPages::new(USER_MIN + PAGE_SIZE - 1, 2),
+            Some(UserPages {
+                first: USER_MIN,
+                last: USER_MIN + PAGE_SIZE
+            })
+        );
+        assert_eq!(
+            UserPages::new(USER_MAX - 1, 1),
+            Some(UserPages {
+                first: USER_MAX - PAGE_SIZE,
+                last: USER_MAX - PAGE_SIZE
+            })
+        );
+    }
 
     #[test]
     #[cfg(not(any(target_os = "uefi", target_os = "none")))]
@@ -136,3 +355,7 @@ mod tests {
         assert!(is_valid_user_range(USER_MIN, 4096));
     }
 }
+
+#[cfg(kani)]
+#[path = "uaccess_proofs.rs"]
+mod proofs;

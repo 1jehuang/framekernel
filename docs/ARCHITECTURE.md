@@ -13,6 +13,8 @@ It is designed for general-purpose multi-tenant cloud sandboxing, starting with 
 
 ### Current Acceptance Boundary (2026-12-01)
 
+P0 memory/privilege isolation remains an open acceptance gate. [P0-VERIFICATION.md](P0-VERIFICATION.md) inventories actual proof scope and the remaining ownership, usercopy/fault, privilege-transition and DMA obligations. Production usercopy permission-decision harnesses do not establish whole-copy safety or end-to-end multi-tenant isolation.
+
 This document describes the target architecture, not a claim that all subsystems or production gates have passed. QEMU KVM has verified `rustc --emit=obj` for tiny `no_std` and `std`-using libraries and `cargo --version`. A separate fixture compiles, links and executes a Rust `std` program and checks its result file. The serialized `vfork` subset also passes subprocess stdout capture, but is not a general process scheduler. Guest `cargo build --offline --locked` passes for a two-crate path-dependency workspace with `build.rs`, generated code, linking and exact executable output verification. This does not verify `cargo test`, Jcode, or Linux-relative performance.
 
 Existing AWS `c7i.large` and `c8a.24xlarge` observations are from virtualized Nitro instances, not `.metal`. ENA external packet transmission remains unverified. HTTP tests use in-memory `FrameNic`, not an externally connected NIC.
