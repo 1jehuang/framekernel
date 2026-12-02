@@ -9,3 +9,7 @@ smoltcp = { version = "0.12", default-features = false, features = ["alloc", "me
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[features]
+jcode-workload = []
+workload-bench = []

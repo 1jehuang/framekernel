@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Matched Linux baseline for the guest rustc/Cargo workload on the same AWS
+# .metal instance type. Boots stock Amazon Linux 2023, attaches the SAME
+# rustc-rootfs.tar (identical rustc/cargo/ld.lld/glibc binaries and inputs) as
+# a second EBS volume, extracts it, and runs the same argv/env inside a chroot
+# pinned to one CPU (the rust-kernel guest runs workloads on one CPU). Each
+# sample starts from a fresh copy of the pristine /workspace (outside the timed
+# region), mirroring the guest's fresh CoW fork per sample. Results go to the
+# EC2 serial console as `[linux-bench]` lines. Instance self-terminates and a
+# detached TTL guard enforces the bound.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REGION="${AWS_REGION:-us-east-1}"
+INSTANCE_TYPE="${AWS_METAL_TYPE:-c7i.metal-24xl}"
+MAX_WAIT_SECS="${MAX_WAIT_SECS:-2400}"
+SAMPLES="${SAMPLES:-7}"
+ROOTFS_TAR="${ROOTFS_TAR:-$ROOT/target/rustc-rootfs.tar}"
+INSTANCE_ID=""; DATA_SNAP_ID=""
+
+cleanup() {
+  [[ -n "$INSTANCE_ID" ]] && aws ec2 terminate-instances --region "$REGION" --instance-ids "$INSTANCE_ID" >/dev/null 2>&1 || true
+  if [[ -n "$DATA_SNAP_ID" ]]; then
+    for _ in 1 2 3 4 5 6; do
+      aws ec2 delete-snapshot --region "$REGION" --snapshot-id "$DATA_SNAP_ID" >/dev/null 2>&1 && break
+      sleep 20
+    done
+  fi
+}
+trap cleanup EXIT
+
+AMI=$(aws ssm get-parameter --region "$REGION" \
+  --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
+  --query Parameter.Value --output text)
+echo "[linux-baseline] AL2023 AMI $AMI on $INSTANCE_TYPE"
+
+DATA_GIB=$(( ($(stat -c %s "$ROOTFS_TAR") + 51200) / 1073741824 + 1 ))
+DATA_IMG="$ROOT/target/aws-rootfs-data.img"
+rm -f "$DATA_IMG"; truncate -s "${DATA_GIB}G" "$DATA_IMG"
+dd if="$ROOTFS_TAR" of="$DATA_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
+TAR_SHA=$(sha256sum "$ROOTFS_TAR" | cut -c1-16)
+DATA_SNAP_ID=$(aws ebs start-snapshot --region "$REGION" --volume-size "$DATA_GIB" \
+  --description rust-kernel-linux-baseline-data --tags Key=rk:test,Value=rust-kernel \
+  --query SnapshotId --output text)
+N=$("$ROOT/scripts/ebs-direct-upload.py" "$DATA_IMG" "$DATA_SNAP_ID" "$REGION")
+aws ebs complete-snapshot --region "$REGION" --snapshot-id "$DATA_SNAP_ID" --changed-blocks-count "$N" >/dev/null
+aws ec2 wait snapshot-completed --region "$REGION" --snapshot-ids "$DATA_SNAP_ID"
+echo "[linux-baseline] data snapshot $DATA_SNAP_ID ready (tar sha256 $TAR_SHA)"
+
+USERDATA=$(cat <<EOF
+#!/bin/bash
+exec > >(tee /dev/kmsg /dev/ttyS0) 2>&1
+log() { echo "[linux-bench] \$*"; }
+log "boot ok kernel=\$(uname -r) cpus=\$(nproc) tar_sha=$TAR_SHA"
+DEV=\$(lsblk -dpno NAME,SIZE | awk '\$2=="${DATA_GIB}G"{print \$1; exit}')
+mkdir -p /rk0
+tail -c +51201 "\$DEV" | tar -x -C /rk0 2>/dev/null || true
+mkdir -p /rk0/proc /rk0/dev /rk0/tmp; mount -t proc proc /rk0/proc; mount --bind /dev /rk0/dev
+ENV="LD_LIBRARY_PATH=/usr/lib HOME=/workspace PATH=/bin TMPDIR=/workspace CARGO_HOME=/workspace/cargo-home RUSTC=/bin/rustc"
+fresh() { rm -rf /rk0/workspace.run; cp -a /rk0/workspace /rk0/workspace.run; mount --bind /rk0/workspace.run /rk0/workspace; }
+done_() { umount /rk0/workspace; }
+run() { # name cwd argv...
+  local name=\$1 cwd=\$2; shift 2
+  for i in \$(seq 0 $SAMPLES); do
+    fresh
+    t0=\$(date +%s%N)
+    LD_LIBRARY_PATH=/usr/lib taskset -c 2 chroot /rk0 /bin/env -i -C "\$cwd" \$ENV "\$@" >/dev/null 2>/tmp/err; rc=\$?
+    t1=\$(date +%s%N)
+    done_
+    [ \$i -eq 0 ] && { log "\$name warmup rc=\$rc ns=\$((t1-t0))"; continue; }
+    log "\$name sample=\$i rc=\$rc ns=\$((t1-t0))"
+    [ \$rc -ne 0 ] && head -c 400 /tmp/err
+  done
+}
+# The rootfs has no shell; host coreutils env (dynamically linked against the
+# rootfs glibc via LD_LIBRARY_PATH) sets cwd/env and execs the tool.
+cp /usr/bin/env /rk0/bin/env
+run rustc_version / /bin/rustc --version
+run std_link / \$(tr '\n' ' ' < /rk0/workspace/std-rustc.argv)
+run cargo_build /workspace/cargo-fixture /bin/cargo build --offline --locked --jobs 1 --package cargo-fixture
+log "done"
+sleep 5; shutdown -h now
+EOF
+)
+
+INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" --image-id "$AMI" --instance-type "$INSTANCE_TYPE" \
+  --instance-initiated-shutdown-behavior terminate --user-data "$USERDATA" \
+  --block-device-mappings "DeviceName=/dev/sdb,Ebs={SnapshotId=$DATA_SNAP_ID,VolumeType=gp3,VolumeSize=$DATA_GIB,Iops=16000,Throughput=1000,DeleteOnTermination=true}" \
+  --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=rust-kernel},{Key=rk:expires,Value=$(( $(date +%s) + MAX_WAIT_SECS + 600 ))},{Key=Name,Value=rk-linux-baseline}]" \
+  --query 'Instances[0].InstanceId' --output text)
+echo "[linux-baseline] launched $INSTANCE_ID"
+DEADLINE=$(( $(date +%s) + MAX_WAIT_SECS + 180 ))
+setsid nohup "$ROOT/scripts/aws-ttl-guard.sh" "$REGION" "$INSTANCE_ID" "$DEADLINE" "" "" >/dev/null 2>&1 < /dev/null &
+
+LOG="$ROOT/target/linux-baseline-$INSTANCE_ID.log"
+for i in $(seq 1 $((MAX_WAIT_SECS / 15))); do
+  aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query Output --output text > "$LOG" 2>/dev/null || true
+  if grep -q "\[linux-bench\] done" "$LOG"; then
+    grep "\[linux-bench\]" "$LOG" | sed 's/^.*\[linux-bench\]/[linux-bench]/' | sort -u
+    exit 0
+  fi
+  sleep 15
+done
+echo "[linux-baseline] FAILED: timeout (log $LOG)" >&2
+tail -30 "$LOG" >&2
+exit 1

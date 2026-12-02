@@ -7,3 +7,6 @@ edition = "2024"
 hal = { path = "../hal" }
 kernel = { path = "../kernel" }
 
+
+[features]
+workload-bench = ["kernel/workload-bench"]

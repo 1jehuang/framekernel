@@ -30,6 +30,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use hal::{BootInfo, kprintln};
 
+/// Extra clean-build samples per workload (`workload-bench` feature).
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+const WORKLOAD_BENCH_REPEATS: usize = if cfg!(feature = "workload-bench") {
+    7
+} else {
+    0
+};
+
 /// Acceptance runner only. The real workload must produce and execute its own
 /// artifacts, not merely exit zero or print a toolchain version string.
 #[cfg(any(target_os = "uefi", target_os = "none"))]
@@ -50,6 +58,7 @@ fn run_build_fixture_in(
     argv: &[&str],
     cwd: &str,
 ) -> (linux_abi::ProcessContext, i32) {
+    let t0 = hal::rng::rdtsc();
     let image = vfs.read_file("/", path).expect("fixture executable exists");
     let previous_pml4 = hal::paging::active_pml4();
     let pml4 = hal::paging::create_user_pml4().expect("fixture PML4");
@@ -78,6 +87,13 @@ fn run_build_fixture_in(
     elf::unload_elf(loaded);
     let process = linux_abi::take_current_process().expect("fixture context");
     hal::paging::switch_pml4(previous_pml4);
+    kprintln!(
+        "[workload] {} {} status={} cycles={}",
+        path,
+        argv.get(1).copied().unwrap_or(""),
+        status,
+        hal::rng::rdtsc().wrapping_sub(t0)
+    );
     (process, status)
 }
 
@@ -818,6 +834,12 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     let argv_text = core::str::from_utf8(&argv_file).expect("UTF-8 compiler argv");
                     let argv: Vec<&str> = argv_text.lines().collect();
                     assert_eq!(argv.first(), Some(&"/bin/rustc"));
+                    // `workload-bench`: repeated clean compile+link samples,
+                    // each on a fresh CoW fork of the pre-build rootfs.
+                    for _ in 0..WORKLOAD_BENCH_REPEATS {
+                        let (_, st) = run_build_fixture(cproc.vfs.fork(), 111, "/bin/rustc", &argv);
+                        assert_eq!(st, 0, "std compile/link bench sample failed");
+                    }
                     let (compiled, status) =
                         run_build_fixture(cproc.vfs.fork(), 111, "/bin/rustc", &argv);
                     assert_eq!(status, 0, "std executable compile/link failed");
