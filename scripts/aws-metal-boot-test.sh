@@ -148,6 +148,7 @@ echo "[aws-metal] launching disposable $INSTANCE_TYPE ($AMI_ID) with bounded TTL
 INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" \
   --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
   --instance-initiated-shutdown-behavior terminate \
+  --metadata-options HttpTokens=optional,HttpEndpoint=enabled \
   --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=rust-kernel},{Key=rk:expires,Value=$(( $(date +%s) + MAX_WAIT_SECS + 600 ))},{Key=Name,Value=rk-test-$BOOT_MODE}]" \
   --query 'Instances[0].InstanceId' --output text)
 echo "[aws-metal] instance launched: $INSTANCE_ID"
@@ -164,8 +165,14 @@ for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
     if [[ "$INSTANCE_TYPE" == *metal* ]]; then KIND="bare-metal"; else KIND="NON-METAL (virtualized Nitro, interim evidence only)"; fi
     echo "[aws-metal] SUCCESS: $KIND serial boot verified on $INSTANCE_TYPE!"
     echo "----------------------------------------------------------------"
-    echo "$OUT" | grep -E "\[rust-kernel\]|\[ring3\]|\[usertest\]|\[std-musl\]|\[bench\]" | tail -n 35
+    echo "$OUT" | grep -E "\[rust-kernel\]|\[ring3\]|\[usertest\]|\[std-musl\]|\[bench\]|ENA" | tail -n 35
     echo "----------------------------------------------------------------"
+    echo "$OUT" | grep -a "ENA" || true
+    if echo "$OUT" | grep -q "ENA NET ok: external HTTP GET /latest/meta-data/instance-id status=\"HTTP/1.0 200 OK\".*body=\"$INSTANCE_ID\""; then
+      echo "[aws-metal] ENA external TCP/HTTP verified: kernel fetched its own instance-id $INSTANCE_ID from IMDS"
+    elif [[ "${REQUIRE_ENA_HTTP:-0}" == 1 ]]; then
+      echo "[aws-metal] FAILED: ENA external HTTP exchange not verified" >&2; exit 1
+    fi
     exit 0
   fi
   echo "[aws-metal] waiting for serial console output ($((i * 10))s / ${MAX_WAIT_SECS}s)..."

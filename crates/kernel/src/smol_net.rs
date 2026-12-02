@@ -230,6 +230,43 @@ pub struct Ipv4Config {
     pub gateway: [u8; 4],
 }
 
+/// Acquire an IPv4 lease with DHCPv4 over any `smoltcp` Ethernet device (QEMU slirp,
+/// AWS VPC DHCP via ENA). Returns the leased address/prefix/router and the lease's
+/// first DNS server (if any). Fails closed after `timeout_ms` virtual milliseconds.
+pub fn dhcp_acquire<D: Device>(
+    dev: &mut D,
+    mac: [u8; 6],
+    timeout_ms: i64,
+    spin_per_ms: u32,
+) -> Result<(Ipv4Config, Option<[u8; 4]>), &'static str> {
+    use smoltcp::socket::dhcpv4;
+    let mut iface = Interface::new(
+        Config::new(HardwareAddress::Ethernet(EthernetAddress(mac))),
+        dev,
+        Instant::from_millis(0),
+    );
+    let mut socks = SocketSet::new(vec![]);
+    let h = socks.add(dhcpv4::Socket::new());
+    for ms in 0..timeout_ms {
+        iface.poll(Instant::from_millis(ms), dev, &mut socks);
+        if let Some(dhcpv4::Event::Configured(cfg)) = socks.get_mut::<dhcpv4::Socket>(h).poll() {
+            let gw = cfg.router.ok_or("DHCP lease without router")?;
+            return Ok((
+                Ipv4Config {
+                    addr: cfg.address.address().octets(),
+                    prefix: cfg.address.prefix_len(),
+                    gateway: gw.octets(),
+                },
+                cfg.dns_servers.first().map(|d| d.octets()),
+            ));
+        }
+        for _ in 0..spin_per_ms {
+            core::hint::spin_loop();
+        }
+    }
+    Err("DHCP lease timed out")
+}
+
 /// Perform a real HTTP/1.0 GET over any `smoltcp` Ethernet device (e1000 in QEMU, ENA on
 /// AWS) and return the full response bytes once the server closes the connection.
 ///

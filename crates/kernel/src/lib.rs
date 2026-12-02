@@ -117,11 +117,15 @@ fn e1000_external_http_test(dev: &hal::pci::PciDevice) {
         hw.link_up()
     );
     let mut nic = smol_net::E1000Nic::new(hw);
-    let cfg = smol_net::Ipv4Config {
-        addr: [10, 0, 2, 15],
-        prefix: 24,
-        gateway: [10, 0, 2, 2],
-    };
+    let (cfg, dns) = smol_net::dhcp_acquire(&mut nic, mac, 20_000, 20_000)
+        .unwrap_or_else(|e| panic!("e1000 DHCP failed: {}", e));
+    kprintln!(
+        "[rust-kernel] NET ok: DHCP lease {:?}/{} gw {:?} dns {:?}",
+        cfg.addr,
+        cfg.prefix,
+        cfg.gateway,
+        dns
+    );
     match smol_net::http_get(
         &mut nic,
         mac,
@@ -152,6 +156,80 @@ fn e1000_external_http_test(dev: &hal::pci::PciDevice) {
             nic.hw().tx_packets(),
             nic.hw().rx_packets()
         ),
+    }
+}
+
+/// AWS ENA external exchange: DHCP lease from the VPC, then a real TCP/HTTP GET to the
+/// Nitro instance metadata service (IMDSv1, link-local, reached through the ENA data path).
+/// Failures are reported, never fatal, so non-ENA boots and diagnostics keep running.
+fn ena_external_http_test(mut nic: smol_net::EnaNic) {
+    let mac = nic.mac();
+    kprintln!(
+        "[rust-kernel] ENA mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0],
+        mac[1],
+        mac[2],
+        mac[3],
+        mac[4],
+        mac[5]
+    );
+    let (cfg, dns) = match smol_net::dhcp_acquire(&mut nic, mac, 30_000, 20_000) {
+        Ok(v) => v,
+        Err(e) => {
+            kprintln!(
+                "[rust-kernel] ENA NET FAILED: {} (tx_pkts={} rx_pkts={})",
+                e,
+                nic.tx_packets(),
+                nic.rx_packets()
+            );
+            return;
+        }
+    };
+    kprintln!(
+        "[rust-kernel] ENA NET ok: DHCP lease {:?}/{} gw {:?} dns {:?} (tx_pkts={} rx_pkts={})",
+        cfg.addr,
+        cfg.prefix,
+        cfg.gateway,
+        dns,
+        nic.tx_packets(),
+        nic.rx_packets()
+    );
+    for path in [
+        "/latest/meta-data/instance-id",
+        "/latest/meta-data/public-ipv4",
+    ] {
+        match smol_net::http_get(
+            &mut nic,
+            mac,
+            cfg,
+            ([169, 254, 169, 254], 80),
+            "169.254.169.254",
+            path,
+            20_000,
+            20_000,
+        ) {
+            Ok(resp) => {
+                let text = core::str::from_utf8(&resp).unwrap_or("<non-utf8>");
+                let status = text.lines().next().unwrap_or("");
+                let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+                kprintln!(
+                    "[rust-kernel] ENA NET ok: external HTTP GET {} status=\"{}\" bytes={} tx_pkts={} rx_pkts={} body=\"{}\"",
+                    path,
+                    status,
+                    resp.len(),
+                    nic.tx_packets(),
+                    nic.rx_packets(),
+                    body
+                );
+            }
+            Err(e) => kprintln!(
+                "[rust-kernel] ENA NET FAILED: HTTP GET {}: {} (tx_pkts={} rx_pkts={})",
+                path,
+                e,
+                nic.tx_packets(),
+                nic.rx_packets()
+            ),
+        }
     }
 }
 
@@ -440,11 +518,15 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 ena.bar0,
                 ena.caps,
             );
-            if let Ok(nic) = smol_net::EnaNic::init_live(ena) {
-                kprintln!(
-                    "[rust-kernel] M42 ok: AWS ENA live Admin Queues + TX/RX CQ/SQ initialized (tx_pkts={})",
-                    nic.tx_packets()
-                );
+            match smol_net::EnaNic::init_live(ena) {
+                Ok(nic) => {
+                    kprintln!(
+                        "[rust-kernel] M42 ok: AWS ENA live Admin Queues + TX/RX CQ/SQ initialized (tx_pkts={})",
+                        nic.tx_packets()
+                    );
+                    ena_external_http_test(nic);
+                }
+                Err(e) => kprintln!("[rust-kernel] ENA init FAILED: {}", e),
             }
         }
     }

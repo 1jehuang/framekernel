@@ -2114,6 +2114,35 @@ pub fn take_current_process() -> Option<ProcessContext> {
 /// Demand-paging `#PF` handler registered with `hal::trap::set_page_fault_handler`.
 /// Faults in a single 4 KiB page from the matching `Vma` on first touch.
 pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
+    let ok = handle_page_fault_inner(cr2, err);
+    if !ok {
+        let guard = CURRENT_PROC.lock();
+        if let Some(p) = guard.as_ref() {
+            let mapped = paging::translate(cr2 & !(PAGE_SIZE - 1)).is_some();
+            hal::kprintln!(
+                "[pf-diag] pid={} tid={} cr2={:#x} err={:#x} mapped={} alloc_frames={}",
+                p.pid,
+                p.active_tid,
+                cr2,
+                err,
+                mapped,
+                mm::frame_stats().0
+            );
+            for v in p.vmas.iter().filter(|v| cr2 >= v.start && cr2 < v.end) {
+                hal::kprintln!(
+                    "[pf-diag]   vma {:#x}-{:#x} flags={:#x} file={}",
+                    v.start,
+                    v.end,
+                    v.flags.0,
+                    v.file_data.is_some()
+                );
+            }
+        }
+    }
+    ok
+}
+
+fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
     if (err & 1) != 0 {
         return false;
     }
@@ -2148,7 +2177,18 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
     };
     let page = cr2 & !(PAGE_SIZE - 1);
     if proc.isolated_fork_child() {
-        return ProcessContext::private_fork_fault(page, vma);
+        let ok = ProcessContext::private_fork_fault(page, vma);
+        if !ok {
+            hal::kprintln!(
+                "[pf-diag] pid={} cr2={:#x} private fork fault failed vma={:#x}-{:#x} flags={:#x}",
+                proc.pid,
+                cr2,
+                vma.start,
+                vma.end,
+                vma.flags.0
+            );
+        }
+        return ok;
     }
     // M37: Zero-copy shared CAS page cache for read-only/executable file-backed pages.
     if vma.flags.0 == PageFlags::USER_RX.0 {
