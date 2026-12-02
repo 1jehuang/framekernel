@@ -202,6 +202,7 @@ fn ena_external_http_test(mut nic: smol_net::EnaNic) {
         nic.tx_packets(),
         nic.rx_packets()
     );
+    let mut imds_public_ip: Option<alloc::string::String> = None;
     for path in [
         "/latest/meta-data/instance-id",
         "/latest/meta-data/public-ipv4",
@@ -220,6 +221,9 @@ fn ena_external_http_test(mut nic: smol_net::EnaNic) {
                 let text = core::str::from_utf8(&resp).unwrap_or("<non-utf8>");
                 let status = text.lines().next().unwrap_or("");
                 let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+                if path.ends_with("public-ipv4") {
+                    imds_public_ip = Some(alloc::string::String::from(body));
+                }
                 kprintln!(
                     "[rust-kernel] ENA NET ok: external HTTP GET {} status=\"{}\" bytes={} tx_pkts={} rx_pkts={} body=\"{}\"",
                     path,
@@ -238,6 +242,45 @@ fn ena_external_http_test(mut nic: smol_net::EnaNic) {
                 nic.rx_packets()
             ),
         }
+    }
+    // Internet-routed exchange (beyond link-local IMDS): resolve a public AWS
+    // endpoint through the VPC resolver, then GET it via the VPC gateway. The
+    // body echoes our public source IP, cross-checked against IMDS.
+    let host = "checkip.amazonaws.com";
+    let Some(dns) = dns else {
+        kprintln!("[rust-kernel] ENA NET FAILED: internet test: DHCP lease has no DNS server");
+        return;
+    };
+    let addr = match smol_net::dns_resolve_a(&mut nic, mac, cfg, dns, host, 20_000, 20_000) {
+        Ok(a) => a,
+        Err(e) => {
+            kprintln!("[rust-kernel] ENA NET FAILED: DNS {}: {}", host, e);
+            return;
+        }
+    };
+    match smol_net::http_get(&mut nic, mac, cfg, (addr, 80), host, "/", 20_000, 20_000) {
+        Ok(resp) => {
+            let text = core::str::from_utf8(&resp).unwrap_or("<non-utf8>");
+            let status = text.lines().next().unwrap_or("");
+            let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+            let matches = imds_public_ip.as_deref() == Some(body);
+            kprintln!(
+                "[rust-kernel] ENA NET ok: internet HTTP GET http://{}/ via {:?} status=\"{}\" body=\"{}\" matches_imds_public_ip={} tx_pkts={} rx_pkts={}",
+                host,
+                addr,
+                status,
+                body,
+                matches,
+                nic.tx_packets(),
+                nic.rx_packets()
+            );
+        }
+        Err(e) => kprintln!(
+            "[rust-kernel] ENA NET FAILED: internet HTTP GET {} via {:?}: {}",
+            host,
+            addr,
+            e
+        ),
     }
 }
 
@@ -509,8 +552,16 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     "[rust-kernel] M51 ok: LazyTarIndex on-demand NVMe scan + read verified ({} B)",
                     lazy_hello.len()
                 );
-
-                // M24b / M26a: If LBA 100 holds a dynamic glibc or rustc rootfs tar, mount it into CowVfs.
+            }
+            // M24b / M26a: If LBA 100 holds a dynamic glibc or rustc rootfs tar, mount it into CowVfs.
+            // Read-only, and probed on every controller (QEMU scratch disk or an AWS
+            // EBS rootfs volume), so the workload rootfs does not need to share the
+            // boot disk. The hybrid boot image keeps LBA 34..2047 zeroed, so the
+            // boot volume never matches. All destructive write tests above stay
+            // gated on the QEMU `rustkernel` serial.
+            #[cfg(any(target_os = "uefi", target_os = "none"))]
+            if dyn_vfs_opt.is_none() {
+                let mut ctrl = hal::nvme::NvmeController::init(dev).expect("M24b: nvme init");
                 let mut probe_sec = [0u8; 512];
                 if ctrl.read_sector(100, &mut probe_sec).is_ok() && &probe_sec[257..262] == b"ustar"
                 {
@@ -549,8 +600,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         &mut dvfs,
                     ) {
                         kprintln!(
-                            "[rust-kernel] M24b: mounted NVMe dynamic rootfs ({} entries from LBA 100)",
-                            n
+                            "[rust-kernel] M24b: mounted NVMe dynamic rootfs ({} entries from LBA 100, serial \"{}\")",
+                            n,
+                            serial_str
                         );
                         dyn_vfs_opt = Some(dvfs);
                     }

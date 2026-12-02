@@ -361,6 +361,122 @@ pub fn http_get<D: Device>(
     Err("http exchange timed out")
 }
 
+/// Build a minimal recursive DNS A query for `name` with transaction id `id`.
+pub fn build_dns_query(id: u16, name: &str) -> Result<Vec<u8>, &'static str> {
+    let mut q = Vec::with_capacity(18 + name.len());
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]); // RD, QDCOUNT=1
+    for label in name.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err("invalid DNS name");
+        }
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 1, 0, 1]); // root, QTYPE=A, QCLASS=IN
+    Ok(q)
+}
+
+fn skip_dns_name(m: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        let len = *m.get(i)? as usize;
+        if len == 0 {
+            return Some(i + 1);
+        }
+        if len & 0xc0 == 0xc0 {
+            return Some(i + 2);
+        }
+        i += 1 + len;
+    }
+}
+
+/// Return the first A record from a DNS response matching transaction `id`.
+pub fn parse_dns_a(id: u16, m: &[u8]) -> Result<[u8; 4], &'static str> {
+    if m.len() < 12 || m[0..2] != id.to_be_bytes() || m[2] & 0x80 == 0 {
+        return Err("not a DNS response for this query");
+    }
+    if m[3] & 0x0f != 0 {
+        return Err("DNS error rcode");
+    }
+    let qd = u16::from_be_bytes([m[4], m[5]]);
+    let an = u16::from_be_bytes([m[6], m[7]]);
+    let mut i = 12;
+    for _ in 0..qd {
+        i = skip_dns_name(m, i).ok_or("truncated DNS question")? + 4;
+    }
+    for _ in 0..an {
+        i = skip_dns_name(m, i).ok_or("truncated DNS answer")?;
+        let h = m.get(i..i + 10).ok_or("truncated DNS answer")?;
+        let ty = u16::from_be_bytes([h[0], h[1]]);
+        let class = u16::from_be_bytes([h[2], h[3]]);
+        let rdlen = u16::from_be_bytes([h[8], h[9]]) as usize;
+        let rd = m.get(i + 10..i + 10 + rdlen).ok_or("truncated DNS rdata")?;
+        if ty == 1 && class == 1 && rdlen == 4 {
+            return Ok([rd[0], rd[1], rd[2], rd[3]]);
+        }
+        i += 10 + rdlen;
+    }
+    Err("no A record in DNS response")
+}
+
+/// Resolve `name` to an IPv4 address with a UDP DNS query to `dns` over any
+/// `smoltcp` Ethernet device, resending once per virtual second until `timeout_ms`.
+pub fn dns_resolve_a<D: Device>(
+    dev: &mut D,
+    mac: [u8; 6],
+    ip: Ipv4Config,
+    dns: [u8; 4],
+    name: &str,
+    timeout_ms: i64,
+    spin_per_ms: u32,
+) -> Result<[u8; 4], &'static str> {
+    use smoltcp::socket::udp;
+    let mut iface = Interface::new(
+        Config::new(HardwareAddress::Ethernet(EthernetAddress(mac))),
+        dev,
+        Instant::from_millis(0),
+    );
+    let [a, b, c, d] = ip.addr;
+    iface.update_ip_addrs(|addrs| {
+        let _ = addrs.push(IpCidr::new(IpAddress::v4(a, b, c, d), ip.prefix));
+    });
+    let [g0, g1, g2, g3] = ip.gateway;
+    iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(g0, g1, g2, g3))
+        .map_err(|_| "default route table full")?;
+    let mut socks = SocketSet::new(vec![]);
+    let h = socks.add(udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048]),
+    ));
+    socks
+        .get_mut::<udp::Socket>(h)
+        .bind(49152 + (hal::rng::rdtsc() as u16 & 0x3fff))
+        .map_err(|_| "udp bind failed")?;
+    let id = hal::rng::rdtsc() as u16;
+    let query = build_dns_query(id, name)?;
+    let [d0, d1, d2, d3] = dns;
+    let server = (Ipv4Address::new(d0, d1, d2, d3), 53);
+    let mut buf = [0u8; 2048];
+    for ms in 0..timeout_ms {
+        iface.poll(Instant::from_millis(ms), dev, &mut socks);
+        let s = socks.get_mut::<udp::Socket>(h);
+        if ms % 1000 == 0 && s.can_send() {
+            let _ = s.send_slice(&query, server);
+        }
+        while let Ok((n, _)) = s.recv_slice(&mut buf) {
+            if let Ok(addr) = parse_dns_a(id, &buf[..n]) {
+                return Ok(addr);
+            }
+        }
+        for _ in 0..spin_per_ms {
+            core::hint::spin_loop();
+        }
+    }
+    Err("DNS lookup timed out")
+}
+
 /// Per-process `smoltcp` loopback TCP stack (client + server interfaces wired together
 /// so Ring 3 `socket`/`bind`/`listen`/`connect`/`sendto`/`recvfrom` work end-to-end).
 pub struct SmolNetStack {
@@ -553,6 +669,27 @@ pub fn tcp_roundtrip_selftest() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_query_and_compressed_a_answer_roundtrip() {
+        let q = build_dns_query(0xbeef, "checkip.amazonaws.com").unwrap();
+        assert_eq!(&q[..4], &[0xbe, 0xef, 0x01, 0x00]);
+        assert_eq!(q[12], 7);
+        assert_eq!(&q[q.len() - 5..], &[0, 0, 1, 0, 1]);
+        assert!(build_dns_query(1, "a..b").is_err());
+        // Response: echo question, CNAME answer then A answer (both name-compressed).
+        let mut r = q.clone();
+        r[2] = 0x81;
+        r[3] = 0x80;
+        r[7] = 2;
+        r.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 12]);
+        r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 3, 4, 5, 6]);
+        assert_eq!(parse_dns_a(0xbeef, &r), Ok([3, 4, 5, 6]));
+        assert!(parse_dns_a(0xbeee, &r).is_err());
+        assert!(parse_dns_a(0xbeef, &r[..r.len() - 2]).is_err());
+        r[3] = 0x83; // NXDOMAIN
+        assert!(parse_dns_a(0xbeef, &r).is_err());
+    }
 
     /// Device whose far side is a full smoltcp HTTP server (10.0.2.2:18080), so
     /// `http_get` runs its real ARP + TCP + HTTP state machine end-to-end on the host.

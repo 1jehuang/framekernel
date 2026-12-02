@@ -166,6 +166,9 @@ echo "[aws-metal] TTL guard armed (log /tmp/rk-aws-guard-$INSTANCE_ID.log)"
 for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
   OUT=$(aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query 'Output' --output text 2>/dev/null || true)
   printf '%s\n' "$OUT" > "/tmp/rk-console-$INSTANCE_ID.log"
+  # get-console-output --latest is a 64 KiB window: keep every snapshot so
+  # markers that scroll out early are still checkable.
+  printf '%s\n' "$OUT" >> "/tmp/rk-console-$INSTANCE_ID.all.log"
   # Wait for the full self-test (and [bench] line), not just the first marker.
   if echo "$OUT" | grep -qE "${SUCCESS_PATTERN:-self-tests passed}"; then
     if [[ "$INSTANCE_TYPE" == *metal* ]]; then KIND="bare-metal"; else KIND="NON-METAL (virtualized Nitro, interim evidence only)"; fi
@@ -178,6 +181,20 @@ for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
       echo "[aws-metal] ENA external TCP/HTTP verified: kernel fetched its own instance-id $INSTANCE_ID from IMDS"
     elif [[ "${REQUIRE_ENA_HTTP:-0}" == 1 ]]; then
       echo "[aws-metal] FAILED: ENA external HTTP exchange not verified" >&2; exit 1
+    fi
+    if echo "$OUT" | grep -q 'ENA NET ok: internet HTTP GET http://checkip.amazonaws.com/ .*matches_imds_public_ip=true'; then
+      echo "[aws-metal] ENA internet TCP/HTTP verified: DNS + GET checkip.amazonaws.com via VPC gateway echoed the instance public IP"
+    elif [[ "${REQUIRE_ENA_HTTP:-0}" == 1 ]]; then
+      echo "[aws-metal] FAILED: ENA internet-routed HTTP exchange not verified" >&2; exit 1
+    fi
+    if [[ -n "${REQUIRE_MARKERS:-}" ]]; then
+      IFS='|' read -ra MARKS <<< "$REQUIRE_MARKERS"
+      for m in "${MARKS[@]}"; do
+        if ! grep -Fq "$m" "/tmp/rk-console-$INSTANCE_ID.all.log"; then
+          echo "[aws-metal] FAILED: missing required marker: $m" >&2; exit 1
+        fi
+        echo "[aws-metal] marker ok: $m"
+      done
     fi
     exit 0
   fi
