@@ -76,6 +76,7 @@ mod imp {
             core::ptr::write_volatile(gdt.add(1), 0x00AF_9A00_0000_FFFF); // 64-bit code
             core::ptr::write_volatile(gdt.add(2), 0x00CF_9200_0000_FFFF); // data
 
+            core::ptr::write_volatile(0x8F48 as *mut u8, 0);
             core::ptr::write_volatile(0x8F38 as *mut u16, 23u16);
             core::ptr::write_unaligned(0x8F3A as *mut u32, 0x8F20u32);
 
@@ -88,10 +89,11 @@ mod imp {
             //   mov eax, cr0; or eax, 0x80000001 (PG|PE); mov cr0, eax
             //   jmp 0x08:0x8040
             #[rustfmt::skip]
-            let code16: [u8; 64] = [
+            let code16: [u8; 69] = [
                 0xFA,                               // cli
                 0x31, 0xC0,                         // xor ax, ax
                 0x8E, 0xD8,                         // mov ds, ax
+                0xC6, 0x06, 0x48, 0x8F, 0x01,       // mov byte [0x8F48], 1 (progress)
                 0x8E, 0xC0,                         // mov es, ax
                 0x8E, 0xD0,                         // mov ss, ax
                 0x0F, 0x01, 0x16, 0x38, 0x8F,       // lgdt [0x8F38]
@@ -107,7 +109,7 @@ mod imp {
                 0x0F, 0x20, 0xC0,                   // mov eax, cr0
                 0x66, 0x0D, 0x01, 0x00, 0x00, 0x80, // or eax, 0x80000001 (PG|PE)
                 0x0F, 0x22, 0xC0,                   // mov cr0, eax
-                0xEA, 0x40, 0x80, 0x08, 0x00,       // jmp 0x08:0x8040
+                0xEA, 0x80, 0x80, 0x08, 0x00,       // jmp 0x08:0x8080
             ];
             core::ptr::copy_nonoverlapping(
                 code16.as_ptr(),
@@ -115,13 +117,14 @@ mod imp {
                 code16.len(),
             );
 
-            // 64-bit trampoline at 0x8040:
+            // 64-bit trampoline at 0x8080:
             //   mov ax, 0x10; mov ds, ax; mov es, ax; mov ss, ax
             //   mov rsp, [0x8F10]
             //   mov rax, [0x8F08]
             //   jmp rax
             #[rustfmt::skip]
-            let code64: [u8; 29] = [
+            let code64: [u8; 37] = [
+                0xC6, 0x04, 0x25, 0x48, 0x8F, 0x00, 0x00, 0x02, // mov byte [0x8F48], 2
                 0x66, 0xB8, 0x10, 0x00,                         // mov ax, 0x10
                 0x8E, 0xD8,                                     // mov ds, ax
                 0x8E, 0xC0,                                     // mov es, ax
@@ -133,7 +136,7 @@ mod imp {
             ];
             core::ptr::copy_nonoverlapping(
                 code64.as_ptr(),
-                (TRAMPOLINE_ADDR + 0x40) as *mut u8,
+                (TRAMPOLINE_ADDR + 0x80) as *mut u8,
                 code64.len(),
             );
         }
@@ -147,20 +150,37 @@ mod imp {
             // INIT IPI
             lapic_write(lapic_base, LAPIC_ICR_HI, (apic_id as u32) << 24);
             lapic_write(lapic_base, LAPIC_ICR_LO, 0x0000_4500);
-            spin_delay(50_000);
+            // MP spec: wait >=10 ms after INIT before SIPI (~1-2M PAUSEs on
+            // current Xeons). Legacy-BIOS hosts leave APs in a fresh INIT
+            // state, so this delay matters there (UEFI MP services hide it).
+            spin_delay(2_000_000);
             // SIPI #1
             lapic_write(lapic_base, LAPIC_ICR_HI, (apic_id as u32) << 24);
             lapic_write(lapic_base, LAPIC_ICR_LO, 0x0000_4600 | SIPI_VECTOR);
-            spin_delay(50_000);
+            spin_delay(200_000);
+            // SIPI #2 (Intel MP spec) if the AP has not checked in yet; real
+            // hardware and Nitro vCPUs may miss or be slow to act on the first.
+            if ONLINE_CPUS.load(Ordering::Acquire) < expected {
+                lapic_write(lapic_base, LAPIC_ICR_HI, (apic_id as u32) << 24);
+                lapic_write(lapic_base, LAPIC_ICR_LO, 0x0000_4600 | SIPI_VECTOR);
+            }
             // Wait for this AP to check in
-            for _ in 0..500_000 {
+            for _ in 0..50_000_000 {
                 if ONLINE_CPUS.load(Ordering::Acquire) >= expected {
                     break;
                 }
                 core::hint::spin_loop();
             }
         }
-        ONLINE_CPUS.load(Ordering::Acquire)
+        let online = ONLINE_CPUS.load(Ordering::Acquire);
+        if online < expected {
+            // SAFETY: 0x8F48 is the trampoline progress byte in the mailbox page.
+            let stage = unsafe { core::ptr::read_volatile(0x8F48 as *const u8) };
+            crate::kprintln!(
+                "[rust-kernel] SMP: {online}/{expected} online; AP trampoline progress byte={stage} (0=never ran real-mode code, 1=real mode, 2=reached long mode)"
+            );
+        }
+        online
     }
 }
 

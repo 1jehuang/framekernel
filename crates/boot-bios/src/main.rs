@@ -63,6 +63,10 @@ _start32:
     inc ecx
     cmp ecx, 512
     jne 1b
+    // 3..4 GiB is the PCI/LAPIC/IOAPIC MMIO hole: map it UC (PCD|PWT).
+    // Legacy BIOS MTRRs need not cover it, and WB-cached LAPIC ICR writes
+    // never reach the APIC (APs then never receive INIT/SIPI).
+    or dword ptr [BIOS_PDPT + 3*8], 0x18
     jmp 4f
 
 2:
@@ -89,6 +93,13 @@ _start32:
     inc ecx
     cmp ecx, 2048
     jne 5b
+    // UC for the 3..4 GiB MMIO hole (see above).
+    mov ecx, 1536
+7:
+    or dword ptr [BIOS_PDS + ecx*8], 0x18
+    inc ecx
+    cmp ecx, 2048
+    jne 7b
 
 4:
     mov eax, offset BIOS_PML4
@@ -206,7 +217,10 @@ fn parse_mbi(mbi: u64) -> BootInfo {
                     let len = rd64(e + 8);
                     let kind = rd32(e + 16);
                     if kind == 1 {
-                        let start = base.max(PAGE_SIZE).next_multiple_of(PAGE_SIZE);
+                        // Keep all of conventional memory (<1 MiB) out of the allocator: the
+                        // SMP trampoline/mailbox lives at 0x8000..0xA000 and BIOS data
+                        // (EBDA, IVT/BDA) must not be handed out as frames.
+                        let start = base.max(0x10_0000).next_multiple_of(PAGE_SIZE);
                         let end = base.saturating_add(len) & !(PAGE_SIZE - 1);
                         push_excluding(
                             &mut info,
@@ -259,8 +273,52 @@ pub extern "sysv64" fn bios_main(magic: u32, mbi: u64) -> ! {
         kprintln!("[rust-kernel] bad Multiboot2 magic {magic:#x}");
         hal::exit_qemu(0x11)
     }
+    let apic_base = force_xapic_mode();
+    kprintln!("[rust-kernel] IA32_APIC_BASE at handoff = {apic_base:#x}");
     let info = parse_mbi(mbi);
     kernel::kmain(&info)
+}
+
+/// Legacy firmware may hand off with the LAPIC in x2APIC mode, in which the
+/// MMIO register window (used by the kernel's ICR/timer code) is inert. Drop
+/// back to xAPIC: x2APIC -> disabled -> xAPIC is the only legal transition.
+/// Returns the original IA32_APIC_BASE value.
+fn force_xapic_mode() -> u64 {
+    const IA32_APIC_BASE: u32 = 0x1b;
+    const EN: u64 = 1 << 11;
+    const EXTD: u64 = 1 << 10;
+    let rdmsr = || {
+        let (lo, hi): (u32, u32);
+        // SAFETY: IA32_APIC_BASE is architectural on all x86_64 CPUs; ring 0.
+        unsafe {
+            core::arch::asm!("rdmsr", in("ecx") IA32_APIC_BASE, out("eax") lo, out("edx") hi, options(nomem, nostack))
+        };
+        (hi as u64) << 32 | lo as u64
+    };
+    let wrmsr = |v: u64| {
+        // SAFETY: only toggles EN/EXTD along the architecturally legal path
+        // during single-threaded early boot before any LAPIC use.
+        unsafe {
+            core::arch::asm!("wrmsr", in("ecx") IA32_APIC_BASE, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nomem, nostack))
+        };
+    };
+    let orig = rdmsr();
+    if orig & EXTD != 0 {
+        wrmsr(orig & !(EN | EXTD));
+        wrmsr((orig & !EXTD) | EN);
+    }
+    // Legacy BIOS leaves the LAPIC software-disabled (SVR.APIC_EN=0); some
+    // virtual/real APICs then drop outgoing INIT/SIPI. Enable it with a
+    // spurious vector of 0xFF (UEFI firmware does this before handoff).
+    let base = rdmsr() & 0xf_ffff_f000;
+    // SAFETY: LAPIC MMIO page is identity-mapped UC (3..4 GiB hole); SVR is
+    // at offset 0xF0. Single-threaded early boot.
+    unsafe {
+        let svr = (base + 0xf0) as *mut u32;
+        let v = core::ptr::read_volatile(svr);
+        core::ptr::write_volatile(svr, v | 0x1ff);
+    }
+    orig
 }
 
 #[panic_handler]
