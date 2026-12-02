@@ -48,6 +48,47 @@ not proof coverage of every unsafe operation in a module. The gate's former
 "100% verified" message has been replaced with an inventory/harness pass message
 and an explicit warning that P0 and whole-module soundness remain unproved.
 
+### Harness cleanup (2026-12-01)
+
+Harnesses that did not call production code were removed rather than counted:
+
+- HAL: `prove_page_table_indices_in_bounds`, `prove_pci_device_classification_soundness`,
+  `prove_acpi_madt_entry_cursor_bounds`, `prove_com1_port_bounds_and_qemu_exit_code`,
+  `prove_nvme_ring_index_and_phase_wrap`, `prove_rng_splitmix64_bijection`,
+  `prove_smp_trampoline_sipi_vector_bounds`, `prove_syscall_star_msr_privilege_selectors`,
+  `prove_trap_idt_entry_encoding_and_ist_bounds` and the misleadingly named
+  `prove_4level_page_table_isolation_and_wx` (a 4-entry array model, not page tables).
+  These checked constants or copied arithmetic. Production NVMe ring, ENA and
+  STAR/GDT harnesses already exist in `nvme.rs`, `ena.rs` and `privilege.rs`.
+- Kernel: quota, clock-resync and SMT-pairing harnesses (copied arithmetic or
+  tautologies), an IPv4 checksum determinism check, an ELF harness that only
+  tried an all-zero buffer, and a VFS "containment" harness that never called
+  `normalize_path` and asserted a variable it always set to `false`.
+
+Replacements that exercise production code:
+
+- `acpi::proofs::prove_madt_parser_panic_free_and_bounded`: the MADT walk is now
+  the safe slice parser `acpi::parse_madt_bytes`; arbitrary firmware bytes are
+  panic-free and record at most one CPU per 8 entry bytes.
+
+Writing an ELF harness exposed a real bug in `elf::parse_interp`: a hostile
+`e_phoff` near `usize::MAX` overflowed `off + 56` and panicked the kernel. It is
+fixed with `checked_add` and covered by a regression unit test.
+
+Attempted and not yet tractable (each timed out after 15 to 25 min in CBMC, so
+they were not committed and the properties remain covered by tests only):
+
+- production `elf::parse_interp` panic-freedom on arbitrary 64-byte images;
+- production `CowVfs::normalize_path` root containment (String/`split` cost);
+- production `CoreScheduler::schedule_core_pair` SMT tenant pairing (`BTreeMap`
+  needs unwind >= 12). Both are better targets for Verus or for refactoring the
+  decision logic into small pure functions.
+
+`scripts/verify-unsafe.sh` now requires every unsafe HAL module to have either a
+production-connected `@proves_module` harness or an explicit entry in
+`scripts/unsafe-proof-ledger.txt`. Currently 9/16 have harnesses and 7
+(`e1000`, `lib`, `pci`, `rng`, `smp`, `syscall`, `trap`) are listed as unproved.
+
 ## What the baseline proofs actually establish
 
 ### Instruction-scoped usercopy fault recovery
