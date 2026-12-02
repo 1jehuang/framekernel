@@ -73,6 +73,24 @@ pub const FEATURE_MTU: u8 = 14;
 
 /// Admin queue geometry (64-byte entries).
 pub const ADMIN_ENTRY_SIZE: usize = 64;
+
+/// Diagnostics for bring-up on real hardware: the last failed admin command as
+/// `opcode << 24 | status << 16 | feature_id << 8`, and the device's
+/// `supported_features` bitmap from DEVICE_ATTRIBUTES.
+static LAST_ADMIN_FAILURE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static DEV_SUPPORTED_FEATURES: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+/// `(opcode, status, feature_id)` of the last failed ENA admin command, if any.
+pub fn last_admin_failure() -> Option<(u8, u8, u8)> {
+    let v = LAST_ADMIN_FAILURE.load(core::sync::atomic::Ordering::Relaxed);
+    (v != 0).then_some(((v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8))
+}
+
+/// ENA DEVICE_ATTRIBUTES `supported_features` bitmap (0 until read).
+pub fn supported_features() -> u32 {
+    DEV_SUPPORTED_FEATURES.load(core::sync::atomic::Ordering::Relaxed)
+}
 pub const ADMIN_QUEUE_DEPTH: u16 = 32;
 pub const AENQ_DEPTH: u16 = 16;
 
@@ -286,10 +304,24 @@ pub fn admin_create_cq(
     entry_size: usize,
 ) -> AdminEntry {
     let mut e = admin_common(cmd_id, ADMIN_CREATE_CQ, phase);
-    e[4] = 0; // cq_caps_1: interrupt_mode_enabled = 0
+    e[4] = 0; // cq_caps_1: interrupt_mode_enabled = 0 (see admin_create_cq_irq)
     e[5] = ((entry_size / 4) as u8) & 0x1f;
     e[6..8].copy_from_slice(&depth.to_le_bytes());
     put_mem_addr(&mut e, 12, cq_phys);
+    e
+}
+
+/// `admin_create_cq` with `interrupt_mode_enabled` and MSI-X vector 0. MSI-X stays
+/// disabled in PCI config space, so the device cannot signal; completions are polled.
+pub fn admin_create_cq_irq(
+    cmd_id: u16,
+    phase: bool,
+    cq_phys: u64,
+    depth: u16,
+    entry_size: usize,
+) -> AdminEntry {
+    let mut e = admin_create_cq(cmd_id, phase, cq_phys, depth, entry_size);
+    e[4] = 1 << 5;
     e
 }
 
@@ -557,6 +589,7 @@ impl Ena {
         let cmd_id = self.next_cmd_id & 0x0fff;
         self.next_cmd_id = self.next_cmd_id.wrapping_add(1);
         let entry = build(cmd_id, self.aq_tail.phase());
+        let diag = (entry[2] as u32) << 24 | (entry[17] as u32) << 8;
         Self::write_bytes(self.aq, admin_slot_offset(self.aq_tail.counter), &entry);
         self.aq_tail.advance();
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -568,15 +601,22 @@ impl Ena {
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                 self.acq_head.advance();
                 if c.cmd_id != cmd_id {
+                    LAST_ADMIN_FAILURE
+                        .store(diag | 0xff << 16, core::sync::atomic::Ordering::Relaxed);
                     return Err("ENA admin completion id mismatch");
                 }
                 if c.status != 0 {
+                    LAST_ADMIN_FAILURE.store(
+                        diag | (c.status as u32) << 16,
+                        core::sync::atomic::Ordering::Relaxed,
+                    );
                     return Err("ENA admin command failed");
                 }
                 return Ok(c);
             }
             core::hint::spin_loop();
         }
+        LAST_ADMIN_FAILURE.store(diag | 0xfe << 16, core::sync::atomic::Ordering::Relaxed);
         Err("ENA admin command timed out")
     }
 
@@ -665,11 +705,20 @@ impl Ena {
 
         let attr = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_DEVICE_ATTRIBUTES))?;
         nic.mac = parse_dev_attr_mac(&attr);
-        nic.admin(|id, ph| admin_set_mtu(id, ph, ENA_MTU))?;
+        DEV_SUPPORTED_FEATURES.store(
+            get_u32(&attr.raw, 16),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        // MTU is optional (the device default is 1500); Linux only sets it on change.
+        let _ = nic.admin(|id, ph| admin_set_mtu(id, ph, ENA_MTU));
 
         // TX queue.
         let (tx_cq_sz, tx_sq_phys, tx_cq_phys) = (TX_CDESC_SIZE, nic.tx_sq.addr, nic.tx_cq.addr);
-        let c = nic.admin(|id, ph| admin_create_cq(id, ph, tx_cq_phys, depth, tx_cq_sz))?;
+        let c = nic
+            .admin(|id, ph| admin_create_cq(id, ph, tx_cq_phys, depth, tx_cq_sz))
+            .or_else(|_| {
+                nic.admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz))
+            })?;
         let (tx_cq_idx, _, tx_cq_db) = parse_create_cq_resp(&c);
         let c = nic.admin(|id, ph| admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth))?;
         nic.tx_db = parse_create_sq_resp(&c).1;
@@ -677,7 +726,11 @@ impl Ena {
 
         // RX queue.
         let (rx_sq_phys, rx_cq_phys) = (nic.rx_sq.addr, nic.rx_cq.addr);
-        let c = nic.admin(|id, ph| admin_create_cq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE))?;
+        let c = nic
+            .admin(|id, ph| admin_create_cq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE))
+            .or_else(|_| {
+                nic.admin(|id, ph| admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE))
+            })?;
         let (rx_cq_idx, _, rx_cq_db) = parse_create_cq_resp(&c);
         let c = nic.admin(|id, ph| admin_create_sq(id, ph, false, rx_cq_idx, rx_sq_phys, depth))?;
         nic.rx_db = parse_create_sq_resp(&c).1;

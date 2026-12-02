@@ -82,7 +82,11 @@ fn run_build_fixture_in(
     let mut process = linux_abi::ProcessContext::new(pid, vfs);
     process.cwd = String::from(cwd);
     linux_abi::set_current_process(process);
-    kprintln!("[rust-kernel] acceptance entering {}", path);
+    kprintln!(
+        "[rust-kernel] acceptance entering {} heap={}K",
+        path,
+        hal::mm::heap_in_use() / 1024
+    );
     let status =
         hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, linux_abi::handle_syscall);
     elf::unload_elf(loaded);
@@ -90,13 +94,14 @@ fn run_build_fixture_in(
     hal::paging::switch_pml4(previous_pml4);
     hal::paging::destroy_user_pml4(pml4).expect("release fixture address space");
     kprintln!(
-        "[workload] {} {} status={} cycles={} frames_in_use={} shared_ro={}",
+        "[workload] {} {} status={} cycles={} frames_in_use={} shared_ro={} heap={}K",
         path,
         argv.get(1).copied().unwrap_or(""),
         status,
         hal::rng::rdtsc().wrapping_sub(t0),
         hal::mm::frame_stats().0,
-        linux_abi::shared_ro_frames()
+        linux_abi::shared_ro_frames(),
+        hal::mm::heap_in_use() / 1024
     );
     (process, status)
 }
@@ -273,6 +278,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     let heap_pages = if cfg!(feature = "jcode-workload") && usable_bytes >= 12 * 1024 * 1024 * 1024
     {
         1_572_864 // 6 GiB for this explicit benchmark fixture only
+    } else if usable_bytes >= 3840 * 1024 * 1024 {
+        655_360 // 2560 MiB: rootfs + vendored-registry Cargo workloads
     } else if usable_bytes >= 2304 * 1024 * 1024 {
         393_216 // 1536 MiB (1.5 GiB)
     } else if usable_bytes >= 1536 * 1024 * 1024 {
@@ -569,7 +576,12 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     );
                     ena_external_http_test(nic);
                 }
-                Err(e) => kprintln!("[rust-kernel] ENA init FAILED: {}", e),
+                Err(e) => kprintln!(
+                    "[rust-kernel] ENA init FAILED: {} (last admin failure opcode/status/feature={:?}, supported_features={:#x})",
+                    e,
+                    hal::ena::last_admin_failure(),
+                    hal::ena::supported_features()
+                ),
             }
         }
     }
