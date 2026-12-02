@@ -843,6 +843,18 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 if cproc
                     .vfs
                     .read_file("/", "/workspace/cargo-build.argv")
+                if cproc.vfs.read_file("/", "/bin/vfork_accept").is_ok() {
+                    let (_, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        113,
+                        "/bin/vfork_accept",
+                        &["/bin/vfork_accept"],
+                    );
+                    assert_eq!(status, 0, "vfork subprocess/exec/wait acceptance failed");
+                    kprintln!(
+                        "[rust-kernel] vfork acceptance: exit codes, exec, pipes, posix_spawn, signals, ECHILD passed"
+                    );
+                }
                     .is_ok()
                 {
                     let (mut built, status) = run_build_fixture_in(

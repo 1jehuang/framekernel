@@ -74,7 +74,8 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 - [x] Offline `cargo build` with a path dependency and guest build script, generated code consumed and executable output verified.
 - [ ] Offline `cargo test` and full vendored registry workload.
 - [ ] Build and execute Jcode and its required subprocess/tool workflows in the guest.
-- [ ] Verify the serialized `vfork` subset with end-to-end subprocess/exec/wait tests, then separately verify general scheduling and concurrency.
+- [x] Verify the serialized `vfork` subset with end-to-end subprocess/exec/wait tests (`crates/usertest/vfork_accept.c`: exit codes, exec failure, pipe capture with EOF, `posix_spawn`, self-signal termination, `ECHILD`).
+- [ ] Separately verify general scheduling and concurrency.
 - [x] Verify external packet transmission and a real external HTTP/TCP exchange in QEMU (e1000 + user NAT, `scripts/run-qemu-net.sh`).
 - [ ] Verify ENA external packet transmission and a real external HTTP/TCP exchange on AWS metal.
 - [x] Narrow P0 proof increments: production usercopy permission/fault-classification decisions and bounded allocator reclamation/region-normalization cases, with Kani, hosted tests and real QEMU copy-fault regressions.

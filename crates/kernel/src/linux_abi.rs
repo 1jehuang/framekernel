@@ -281,6 +281,8 @@ pub struct ProcessContext {
     active_clear_tid: u64,
     runnable: VecDeque<SavedThread>,
     vfork_caller: Option<VforkCaller>,
+    /// Signals whose disposition is not `SIG_DFL` (bit `n` = signal `n`).
+    sig_non_default: u64,
 }
 
 impl ProcessContext {
@@ -435,6 +437,7 @@ impl ProcessContext {
             active_clear_tid: 0,
             runnable: VecDeque::new(),
             vfork_caller: None,
+            sig_non_default: 0,
         }
     }
 
@@ -644,7 +647,8 @@ impl ProcessContext {
             SYS_MPROTECT => self.sys_mprotect(args.a1, args.a2, args.a3),
             SYS_MUNMAP => self.sys_munmap(args.a1, args.a2),
             SYS_BRK => self.sys_brk(args.a1),
-            SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK => 0,
+            SYS_RT_SIGACTION => self.sys_rt_sigaction(args.a1, args.a2),
+            SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK => 0,
             SYS_FCNTL => self.sys_fcntl(args.a1 as usize, args.a2, args.a3),
             SYS_STATX => self.sys_statx(args.a1 as i64, args.a2, args.a3, args.a5),
             SYS_LINK | SYS_SYMLINK => self.sys_link_copy(args.a1, args.a2),
@@ -716,7 +720,7 @@ impl ProcessContext {
             SYS_GETDENTS64 => self.sys_getdents64(args.a1 as usize, args.a2, args.a3 as usize),
             SYS_CLOCK_GETTIME => self.sys_clock_gettime(args.a2),
             SYS_CLOCK_GETRES => self.sys_clock_getres(args.a2),
-            SYS_EXIT | SYS_EXIT_GROUP => return SyscallAction::Exit(args.a1 as i32),
+            SYS_EXIT | SYS_EXIT_GROUP => return SyscallAction::Exit(args.a1 as i32 & 0xff),
             SYS_EPOLL_CREATE1 => self.sys_epoll_create1(),
             SYS_EPOLL_CTL => self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32),
             SYS_EPOLL_WAIT => self.sys_epoll_wait(args.a1 as usize, args.a2, args.a3 as usize),
@@ -1770,7 +1774,7 @@ impl ProcessContext {
             return -10; // -ECHILD
         };
         if wstatus_ptr != 0 {
-            let wstatus: i32 = (code & 0xff) << 8;
+            let wstatus = linux_wait_status(code);
             if let Err(e) = uaccess::copy_to_user(wstatus_ptr, &wstatus.to_le_bytes()) {
                 return e;
             }
@@ -1819,6 +1823,29 @@ impl ProcessContext {
             content.resize(off + len, 0);
         }
         content[off..off + len].copy_from_slice(&kbuf);
+    /// Record only whether a signal leaves `SIG_DFL`; handlers are not delivered yet.
+    fn sys_rt_sigaction(&mut self, sig: u64, act_ptr: u64) -> i64 {
+        if !(1..64).contains(&sig) || sig == SIGKILL || sig == SIGSTOP {
+            return if act_ptr == 0 && (1..64).contains(&sig) {
+                0
+            } else {
+                -EINVAL
+            };
+        }
+        if act_ptr != 0 {
+            let mut handler = [0u8; 8];
+            if let Err(e) = uaccess::copy_from_user(act_ptr, &mut handler) {
+                return e;
+            }
+            if u64::from_le_bytes(handler) == 0 {
+                self.sig_non_default &= !(1 << sig);
+            } else {
+                self.sig_non_default |= 1 << sig;
+            }
+        }
+        0
+    }
+
         match self.vfs.write_file("/", &path, &content) {
             Ok(()) => len as i64,
             Err(e) => e.to_errno(),
@@ -2114,16 +2141,18 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     if args.nr == SYS_VFORK || (args.nr == SYS_CLONE && args.a1 == CLONE_VFORK_VM_SIGCHLD) {
         return begin_vfork(if args.nr == SYS_CLONE { args.a2 } else { 0 });
     }
-    if args.nr == SYS_EXIT || args.nr == SYS_EXIT_GROUP {
-        let mut guard = CURRENT_PROC.lock();
-        if guard
+    if args.nr == SYS_KILL || args.nr == SYS_TGKILL {
+        if let Some(status) = self_kill_terminates(&args) {
+            return exit_current(status);
+        }
+    }
+    if (args.nr == SYS_EXIT || args.nr == SYS_EXIT_GROUP)
+        && CURRENT_PROC
+            .lock()
             .as_ref()
             .is_some_and(|proc| proc.vfork_caller.is_some())
-        {
-            let child = guard.take().expect("checked active vfork child");
-            drop(guard);
-            return finish_vfork(child, args.a1 as i32);
-        }
+    {
+        return exit_current(args.a1 as i32 & 0xff);
     }
     if args.nr == SYS_EXECVE {
         return handle_reentrant_execve(args.a1, args.a2, args.a3);
@@ -2249,6 +2278,58 @@ fn begin_serialized_child(child_stack: u64, isolated: bool, tidptr: Option<u64>)
     child.vfork_caller = Some(VforkCaller {
         isolated,
         process: Box::new(parent),
+/// Internal marker for "terminated by signal" in serialized child statuses.
+/// Exit codes are masked to 8 bits, so they never carry this bit.
+const SIGNALED: i32 = 0x1_0000;
+const SIGKILL: u64 = 9;
+const SIGSTOP: u64 = 19;
+
+/// Linux `wait4` status word for an internal child status.
+fn linux_wait_status(code: i32) -> i32 {
+    if code & SIGNALED != 0 {
+        code & 0x7f
+    } else {
+        (code & 0xff) << 8
+    }
+}
+
+/// Signals whose default action terminates the process (no core/stop/ignore split).
+fn default_terminates(sig: u64) -> bool {
+    matches!(sig, 1..=16 | 24..=27 | 29..=31 | 34..=64)
+}
+
+/// `kill`/`tgkill` aimed at the caller with a default-disposition terminating
+/// signal. Other targets remain accepted no-ops until real delivery exists.
+fn self_kill_terminates(args: &SyscallArgs) -> Option<i32> {
+    let guard = CURRENT_PROC.lock();
+    let proc = guard.as_ref()?;
+    let (target, sig) = if args.nr == SYS_KILL {
+        (args.a1 as i64 as i32, args.a2)
+    } else {
+        if args.a1 as i64 as i32 as i64 != proc.pid {
+            return None;
+        }
+        (args.a2 as i64 as i32, args.a3)
+    };
+    let own = target == 0 || target as i64 == proc.pid || target as u64 == proc.active_tid;
+    let caught = sig < 64 && proc.sig_non_default & (1 << sig) != 0;
+    (own && default_terminates(sig) && (sig == SIGKILL || !caught)).then_some(SIGNALED | sig as i32)
+}
+
+/// Terminate the current process, resuming a serialized vfork parent if any.
+fn exit_current(status: i32) -> SyscallAction {
+    let mut guard = CURRENT_PROC.lock();
+    if guard
+        .as_ref()
+        .is_some_and(|proc| proc.vfork_caller.is_some())
+    {
+        let child = guard.take().expect("checked active vfork child");
+        drop(guard);
+        return finish_vfork(child, status);
+    }
+    SyscallAction::Exit(status)
+}
+
         regs,
     });
     set_current_process(child);
@@ -2292,6 +2373,7 @@ fn queue_clone_thread(
     let mut child_regs = hal::syscall::current_user_regs();
     child_regs.rax = 0;
     child_regs.rsp = child_stack;
+    child.sig_non_default = parent.sig_non_default;
     if (flags & CLONE_SETTLS) != 0 {
         child_regs.fs_base = tls;
     }
@@ -2610,3 +2692,10 @@ mod tests {
         proc.close_fd(rfd).unwrap();
     }
 }
+
+    #[test]
+    fn wait_status_encodes_exit_codes_and_signals() {
+        assert_eq!(linux_wait_status(7), 7 << 8);
+        assert_eq!(linux_wait_status(SIGNALED | 15), 15);
+        assert!(default_terminates(15) && !default_terminates(17) && !default_terminates(20));
+    }

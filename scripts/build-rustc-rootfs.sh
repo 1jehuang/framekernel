@@ -73,6 +73,8 @@ EOF
 copy_shared_deps "$STAGE/bin/spawn_probe"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/fork_private.c" -o "$STAGE/bin/fork_private"
 copy_shared_deps "$STAGE/bin/fork_private"
+gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/vfork_accept.c" -o "$STAGE/bin/vfork_accept"
+copy_shared_deps "$STAGE/bin/vfork_accept"
 
 # Flatten GCC's native search directories into one explicit -Lnative directory.
 # Keep GNU libc/libm linker scripts: --sysroot makes their absolute paths local
@@ -206,6 +208,7 @@ if "$VALIDATE_HOST"; then
     --proc /proc --clearenv --setenv LD_LIBRARY_PATH /usr/lib
     --setenv PATH /bin --setenv HOME /workspace --chdir /workspace)
   "${BWRAP[@]}" /bin/fork_private
+  "${BWRAP[@]}" /bin/vfork_accept
   "${BWRAP[@]}" /bin/spawn_probe
   echo "isolated subprocess capture fixture: PASS"
   "${BWRAP[@]}" "${STD_ARGV[@]}"
