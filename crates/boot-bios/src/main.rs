@@ -276,6 +276,13 @@ pub extern "sysv64" fn bios_main(magic: u32, mbi: u64) -> ! {
     let apic_base = force_xapic_mode();
     kprintln!("[rust-kernel] IA32_APIC_BASE at handoff = {apic_base:#x}");
     let info = parse_mbi(mbi);
+    if let Some(u) = hal::serial::probe_console(info.rsdp_addr) {
+        kprintln!(
+            "[rust-kernel] MMIO console uart at {:#x} stride {}",
+            u.base,
+            u.stride
+        );
+    }
     kernel::kmain(&info)
 }
 

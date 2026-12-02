@@ -21,6 +21,13 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, system_table: *mut c_
             }
         };
 
+    if let Some(u) = hal::serial::probe_console(boot_info.rsdp_addr) {
+        kprintln!(
+            "[rust-kernel] MMIO console uart at {:#x} stride {}",
+            u.base,
+            u.stride
+        );
+    }
     kernel::kmain(&boot_info)
 }
 

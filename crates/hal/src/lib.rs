@@ -43,6 +43,7 @@ pub mod pci;
 pub mod privilege;
 pub mod proofs;
 pub mod rng;
+pub mod serial;
 pub mod smp;
 pub mod syscall;
 pub mod trap;
@@ -143,6 +144,12 @@ pub fn serial_write_str(s: &str) {
             arch::write_serial_byte(b'\r');
         }
         arch::write_serial_byte(b);
+    }
+    for b in s.bytes() {
+        if b == b'\n' {
+            serial::mirror_byte(b'\r');
+        }
+        serial::mirror_byte(b);
     }
 }
 

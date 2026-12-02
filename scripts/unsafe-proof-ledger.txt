@@ -11,3 +11,4 @@ rng: RDRAND/RDSEED/RDTSC inline asm; entropy quality cannot be proved by Kani.
 smp: AP trampoline copy and LAPIC MMIO; needs a hardware/memory model.
 syscall: naked entry/exit asm, MSR writes, handler transmute; Kani cannot model asm. Selector/RFLAGS/return-state logic is proved in privilege.rs.
 trap: IDT/TSS/GDT statics and naked ISRs; gate encoding lives inside the bare-metal-only module and is unproved.
+serial: MMIO 16550 volatile register access, firmware SPCR/RSDT reads and PCI config port I/O; SPCR parsing, register stride and PCI BAR decode are host unit-tested, raw MMIO is unproved.
