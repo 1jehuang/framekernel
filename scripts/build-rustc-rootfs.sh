@@ -25,7 +25,7 @@ cp -L /lib64/ld-linux-x86-64.so.2 "$STAGE/lib64/ld-linux-x86-64.so.2"
 # Copy core + std sysroot rlibs/rmetas with short names (<100B for USTAR).
 LIBDIR="$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/lib"
 DSTLIB="$STAGE/usr/lib/rustlib/x86_64-unknown-linux-gnu/lib"
-for crate in core compiler_builtins alloc std panic_unwind panic_abort unwind libc hashbrown cfg_if rustc_demangle std_detect object memchr addr2line gimli adler2 miniz_oxide rustc_std_workspace_core rustc_std_workspace_alloc rustc_std_workspace_std; do
+for crate in core compiler_builtins alloc std panic_unwind panic_abort unwind libc hashbrown cfg_if rustc_demangle std_detect object memchr addr2line gimli adler2 miniz_oxide rustc_std_workspace_core rustc_std_workspace_alloc rustc_std_workspace_std test getopts proc_macro rustc_literal_escaper; do
   for ext in rlib rmeta; do
     f=$(ls "$LIBDIR"/lib${crate}-*.${ext} 2>/dev/null | head -n1 || true)
     [[ -n "$f" ]] && cp -L "$f" "$DSTLIB/lib${crate}.${ext}"
@@ -199,6 +199,7 @@ pub extern "C" fn bench_kernel_workload(seed: u64) -> u64 {
 EOF
 
 "$ROOT/scripts/stage-cargo-fixture.sh" "$STAGE"
+"$ROOT/scripts/stage-cargo-test-fixture.sh" "$STAGE"
 
 # Direct rustc is intentionally used here, not a project build: this tests the
 # exact staged toolchain/linker ABI in an isolated root with no host libraries.
@@ -219,5 +220,14 @@ if "$VALIDATE_HOST"; then
   echo "isolated direct-linker std fixture: PASS"
 fi
 
+if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
+  grep -Fxq 'source=a644a30ea54c4f41955623905aa0b9400eb00a81' "$JCODE_INPUT_STAGE/input-manifest"
+  mkdir -p "$STAGE/workspace/j"
+  cp -a --reflink=auto "$JCODE_INPUT_STAGE/source" "$JCODE_INPUT_STAGE/dependencies" "$STAGE/workspace/j/"
+  cfg="$STAGE/workspace/j/source/.cargo/config.toml"
+  sed -n '/^\[source.crates-io\]/,$p' "$cfg" > "$STAGE/workspace/j/sources.toml"
+  sed 's@/workspace/cargo-target@/workspace/j-target@g' "$STAGE/workspace/cargo-fixture/.cargo/config.toml" > "$cfg"
+  cat "$STAGE/workspace/j/sources.toml" >> "$cfg"
+fi
 tar --format=ustar -C "$STAGE" -cf "$ARCHIVE" bin lib64 usr workspace
 ls -lh "$ARCHIVE"

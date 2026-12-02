@@ -1,0 +1,944 @@
+//! Intel VT-d DMA remapping (second-level translation, legacy root/context tables).
+//!
+//! Each attached PCI device gets its own protection domain (`did`) with a
+//! private second-level page table. Drivers grant DMA frames with
+//! [`map_dma`]; the IOVA equals the frame's physical address so driver
+//! descriptors are unchanged, but the device can only reach frames granted to
+//! its own domain. Every other access faults and is recorded by the hardware
+//! fault-recording registers ([`poll_faults`]).
+//!
+//! Isolation invariant (proved for the production logic with Kani below):
+//! a frame is owned by at most one domain at a time ([`DmaLedger`]), IOMMU
+//! page-table frames are owned by the reserved domain 0 and can never be
+//! granted to a device, and [`IommuSpace::translate`] of any IOVA in a domain
+//! only ever yields a frame that domain owns.
+//!
+//! Devices not attached have no context entry and are fully blocked once
+//! translation is enabled. Interrupt remapping and queued invalidation are not
+//! used (register-based invalidation, polled drivers).
+
+use crate::pci::PciDevice;
+
+pub const PAGE: u64 = 4096;
+/// Domain id reserved for IOMMU-internal structures (root/context/page tables).
+pub const DID_IOMMU: u16 = 0;
+pub const MAX_DOMAINS: usize = 16;
+pub const MAX_DMA_FRAMES: usize = 1024;
+
+const PTE_R: u64 = 1 << 0;
+const PTE_W: u64 = 1 << 1;
+const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmaError {
+    /// Frame already owned by another domain (or by IOMMU structures).
+    Conflict,
+    /// Ledger capacity exhausted.
+    Full,
+    /// IOVA beyond the domain's address width or misaligned.
+    BadAddress,
+    /// Page-table frame allocation failed.
+    NoMemory,
+}
+
+impl DmaError {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DmaError::Conflict => "IOMMU: frame owned by another DMA domain",
+            DmaError::Full => "IOMMU: DMA ledger full",
+            DmaError::BadAddress => "IOMMU: DMA address outside domain width",
+            DmaError::NoMemory => "IOMMU: OOM allocating page table",
+        }
+    }
+}
+
+/// PCI requester id (`bus << 8 | dev << 3 | func`).
+#[inline]
+pub const fn source_id(bus: u8, dev: u8, func: u8) -> u16 {
+    ((bus as u16) << 8) | (((dev & 0x1f) as u16) << 3) | ((func & 7) as u16)
+}
+
+/// Legacy-mode root entry (lower 64 bits) pointing at a bus's context table.
+#[inline]
+pub const fn root_entry(ctx_table: u64) -> u64 {
+    (ctx_table & PTE_ADDR_MASK) | 1
+}
+
+/// Legacy-mode context entry `(lo, hi)`: present, translation type 0
+/// (untranslated requests only), second-level root `slpt`, address width
+/// `aw` (1 = 3-level/39-bit, 2 = 4-level/48-bit) and domain `did`.
+#[inline]
+pub const fn context_entry(slpt: u64, did: u16, aw: u8) -> (u64, u64) {
+    (
+        (slpt & PTE_ADDR_MASK) | 1,
+        (aw as u64 & 7) | ((did as u64) << 8),
+    )
+}
+
+/// Decode a context entry back into `(slpt, did)` if present.
+#[inline]
+pub const fn decode_context_entry(lo: u64, hi: u64) -> Option<(u64, u16)> {
+    if lo & 1 == 0 {
+        return None;
+    }
+    Some((lo & PTE_ADDR_MASK, ((hi >> 8) & 0xffff) as u16))
+}
+
+/// Exclusive frame-number -> domain ownership ledger.
+pub struct DmaLedger<const N: usize> {
+    pfn: [u64; N],
+    did: [u16; N],
+    len: usize,
+}
+
+impl<const N: usize> Default for DmaLedger<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> DmaLedger<N> {
+    pub const fn new() -> Self {
+        Self {
+            pfn: [0; N],
+            did: [0; N],
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn owner(&self, pfn: u64) -> Option<u16> {
+        (0..self.len)
+            .find(|&i| self.pfn[i] == pfn)
+            .map(|i| self.did[i])
+    }
+
+    /// Grant `pfn` to `did`. Idempotent for the same domain; fails if any
+    /// other domain (including [`DID_IOMMU`]) owns it.
+    pub fn grant(&mut self, did: u16, pfn: u64) -> Result<(), DmaError> {
+        match self.owner(pfn) {
+            Some(d) if d == did => Ok(()),
+            Some(_) => Err(DmaError::Conflict),
+            None if self.len == N => Err(DmaError::Full),
+            None => {
+                self.pfn[self.len] = pfn;
+                self.did[self.len] = did;
+                self.len += 1;
+                Ok(())
+            }
+        }
+    }
+
+    /// Revoke `pfn` from `did`; returns whether it was owned by `did`.
+    pub fn revoke(&mut self, did: u16, pfn: u64) -> bool {
+        let Some(i) = (0..self.len).find(|&i| self.pfn[i] == pfn && self.did[i] == did) else {
+            return false;
+        };
+        self.len -= 1;
+        self.pfn[i] = self.pfn[self.len];
+        self.did[i] = self.did[self.len];
+        true
+    }
+}
+
+/// Physical memory holding IOMMU page tables (512 x u64 per table frame).
+pub trait TableMem {
+    fn read(&self, table: u64, idx: usize) -> u64;
+    fn write(&mut self, table: u64, idx: usize, val: u64);
+    /// A zeroed 4 KiB table frame, or `None` on OOM.
+    fn alloc_table(&mut self) -> Option<u64>;
+}
+
+/// A domain's second-level page table root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Domain {
+    pub did: u16,
+    pub root: u64,
+    /// 3 (39-bit) or 4 (48-bit) levels.
+    pub levels: u8,
+}
+
+impl Domain {
+    #[inline]
+    pub const fn width_bits(&self) -> u32 {
+        12 + 9 * self.levels as u32
+    }
+
+    #[inline]
+    pub const fn context_aw(&self) -> u8 {
+        self.levels - 2
+    }
+}
+
+#[inline]
+const fn level_index(iova: u64, level: u8) -> usize {
+    ((iova >> (12 + 9 * (level as u64 - 1))) & 0x1ff) as usize
+}
+
+/// Ledger + page-table memory: the only path that writes domain page tables.
+pub struct IommuSpace<M: TableMem, const N: usize> {
+    pub mem: M,
+    pub ledger: DmaLedger<N>,
+}
+
+impl<M: TableMem, const N: usize> IommuSpace<M, N> {
+    pub const fn new(mem: M) -> Self {
+        Self {
+            mem,
+            ledger: DmaLedger::new(),
+        }
+    }
+
+    /// Allocate an IOMMU-internal table frame, owned by [`DID_IOMMU`].
+    pub fn alloc_table(&mut self) -> Result<u64, DmaError> {
+        let t = self.mem.alloc_table().ok_or(DmaError::NoMemory)?;
+        if t & (PAGE - 1) != 0 {
+            return Err(DmaError::BadAddress);
+        }
+        self.ledger.grant(DID_IOMMU, t >> 12)?;
+        Ok(t)
+    }
+
+    /// Create an empty domain. `did` must not be [`DID_IOMMU`].
+    pub fn new_domain(&mut self, did: u16, levels: u8) -> Result<Domain, DmaError> {
+        if did == DID_IOMMU || !(levels == 3 || levels == 4) {
+            return Err(DmaError::BadAddress);
+        }
+        Ok(Domain {
+            did,
+            root: self.alloc_table()?,
+            levels,
+        })
+    }
+
+    /// Identity-map `frame` (IOVA = physical address) into `dom`, granting
+    /// exclusive ownership first. Fails closed without touching tables.
+    pub fn map(&mut self, dom: &Domain, frame: u64, write: bool) -> Result<(), DmaError> {
+        if dom.did == DID_IOMMU
+            || frame & (PAGE - 1) != 0
+            || frame >> dom.width_bits() != 0
+            || frame & !PTE_ADDR_MASK != 0
+        {
+            return Err(DmaError::BadAddress);
+        }
+        self.ledger.grant(dom.did, frame >> 12)?;
+        let mut table = dom.root;
+        let mut level = dom.levels;
+        while level > 1 {
+            let idx = level_index(frame, level);
+            let e = self.mem.read(table, idx);
+            table = if e & (PTE_R | PTE_W) != 0 {
+                e & PTE_ADDR_MASK
+            } else {
+                let next = match self.alloc_table() {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.ledger.revoke(dom.did, frame >> 12);
+                        return Err(err);
+                    }
+                };
+                self.mem.write(table, idx, next | PTE_R | PTE_W);
+                next
+            };
+            level -= 1;
+        }
+        let leaf = frame | PTE_R | if write { PTE_W } else { 0 };
+        self.mem.write(table, level_index(frame, 1), leaf);
+        Ok(())
+    }
+
+    /// Remove `frame` from `dom`. Returns whether it was mapped there.
+    pub fn unmap(&mut self, dom: &Domain, frame: u64) -> bool {
+        if self.ledger.owner(frame >> 12) != Some(dom.did) || dom.did == DID_IOMMU {
+            return false;
+        }
+        let Some(table) = self.leaf_table(dom, frame) else {
+            return false;
+        };
+        self.mem.write(table, level_index(frame, 1), 0);
+        self.ledger.revoke(dom.did, frame >> 12)
+    }
+
+    fn leaf_table(&self, dom: &Domain, iova: u64) -> Option<u64> {
+        if iova >> dom.width_bits() != 0 {
+            return None;
+        }
+        let mut table = dom.root;
+        let mut level = dom.levels;
+        while level > 1 {
+            let e = self.mem.read(table, level_index(iova, level));
+            if e & (PTE_R | PTE_W) == 0 {
+                return None;
+            }
+            table = e & PTE_ADDR_MASK;
+            level -= 1;
+        }
+        Some(table)
+    }
+
+    /// Software walk mirroring the hardware: `(physical address, writable)`.
+    pub fn translate(&self, dom: &Domain, iova: u64) -> Option<(u64, bool)> {
+        let table = self.leaf_table(dom, iova)?;
+        let e = self.mem.read(table, level_index(iova, 1));
+        if e & (PTE_R | PTE_W) == 0 {
+            return None;
+        }
+        Some(((e & PTE_ADDR_MASK) | (iova & (PAGE - 1)), e & PTE_W != 0))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware (bare-metal x86_64) implementation.
+// ---------------------------------------------------------------------------
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+mod hw {
+    use super::*;
+    use crate::dmar::{DmarInfo, MAX_DRHD};
+    use crate::mm::{self, SpinLock};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    const REG_CAP: u64 = 0x08;
+    const REG_ECAP: u64 = 0x10;
+    const REG_GCMD: u64 = 0x18;
+    const REG_GSTS: u64 = 0x1c;
+    const REG_RTADDR: u64 = 0x20;
+    const REG_CCMD: u64 = 0x28;
+    const REG_FSTS: u64 = 0x34;
+    const REG_FECTL: u64 = 0x38;
+    const GCMD_TE: u32 = 1 << 31;
+    const GCMD_SRTP: u32 = 1 << 30;
+    /// Persistent GSTS bits that must be echoed back into GCMD (TE, QIE, IRE, CFI).
+    const GSTS_PERSIST: u32 = 0x9680_0000;
+
+    pub(super) static RSDP: AtomicU64 = AtomicU64::new(0);
+
+    /// Identity-mapped physical page-table memory.
+    pub(super) struct PhysMem {
+        coherent: bool,
+    }
+
+    fn clflush(addr: u64) {
+        // SAFETY: `addr` lies in an identity-mapped IOMMU table frame owned by
+        // this module; `clflush` only writes back a cache line.
+        unsafe {
+            core::arch::asm!("clflush [{0}]", in(reg) addr, options(nostack, preserves_flags))
+        };
+    }
+
+    impl TableMem for PhysMem {
+        fn read(&self, table: u64, idx: usize) -> u64 {
+            // SAFETY: `table` is an IOMMU-owned 4 KiB table frame (ledger DID_IOMMU)
+            // under identity mapping and `idx < 512` (9-bit index).
+            unsafe { core::ptr::read_volatile((table + (idx as u64 & 0x1ff) * 8) as *const u64) }
+        }
+        fn write(&mut self, table: u64, idx: usize, val: u64) {
+            let p = table + (idx as u64 & 0x1ff) * 8;
+            // SAFETY: As in `read`; only IOMMU-owned table frames are written.
+            unsafe { core::ptr::write_volatile(p as *mut u64, val) };
+            if !self.coherent {
+                clflush(p);
+            }
+        }
+        fn alloc_table(&mut self) -> Option<u64> {
+            let f = mm::alloc_frame()?;
+            mm::zero_frame(f);
+            if !self.coherent {
+                for off in (0..PAGE).step_by(64) {
+                    clflush(f.addr + off);
+                }
+            }
+            Some(f.addr)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Unit {
+        base: u64,
+        root: u64,
+        levels: u8,
+        iotlb: u64,
+        fro: u64,
+        nfr: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Attached {
+        sid: u16,
+        unit: usize,
+        dom: Domain,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Phase {
+        Uninit,
+        Absent,
+        Active,
+    }
+
+    pub(super) struct State {
+        phase: Phase,
+        dmar: Option<DmarInfo>,
+        units: [Option<Unit>; MAX_DRHD],
+        attached: [Option<Attached>; MAX_DOMAINS],
+        space: IommuSpace<PhysMem, MAX_DMA_FRAMES>,
+    }
+
+    pub(super) static STATE: SpinLock<State> = SpinLock::new(State {
+        phase: Phase::Uninit,
+        dmar: None,
+        units: [None; MAX_DRHD],
+        attached: [None; MAX_DOMAINS],
+        space: IommuSpace::new(PhysMem { coherent: true }),
+    });
+
+    #[inline]
+    fn r32(base: u64, off: u64) -> u32 {
+        // SAFETY: `base` is a DMAR-reported, page-aligned VT-d register block
+        // (identity-mapped MMIO) and `off` is a documented register offset.
+        unsafe { core::ptr::read_volatile((base + off) as *const u32) }
+    }
+    #[inline]
+    fn w32(base: u64, off: u64, v: u32) {
+        // SAFETY: As in `r32`.
+        unsafe { core::ptr::write_volatile((base + off) as *mut u32, v) }
+    }
+    #[inline]
+    fn r64(base: u64, off: u64) -> u64 {
+        // SAFETY: As in `r32`; 64-bit registers are 8-byte aligned.
+        unsafe { core::ptr::read_volatile((base + off) as *const u64) }
+    }
+    #[inline]
+    fn w64(base: u64, off: u64, v: u64) {
+        // SAFETY: As in `r64`.
+        unsafe { core::ptr::write_volatile((base + off) as *mut u64, v) }
+    }
+
+    fn wait(mut done: impl FnMut() -> bool) -> Result<(), &'static str> {
+        for _ in 0..10_000_000u32 {
+            if done() {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err("IOMMU: register handshake timed out")
+    }
+
+    fn gcmd(u: &Unit, bit: u32, set: bool) -> Result<(), &'static str> {
+        let sts = r32(u.base, REG_GSTS) & GSTS_PERSIST;
+        let cmd = if set { sts | bit } else { sts & !bit };
+        w32(u.base, REG_GCMD, cmd);
+        if bit == GCMD_SRTP {
+            return wait(|| r32(u.base, REG_GSTS) & bit != 0);
+        }
+        wait(|| (r32(u.base, REG_GSTS) & bit != 0) == set)
+    }
+
+    fn flush(u: &Unit) -> Result<(), &'static str> {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        // Global context-cache invalidation (ICC=1, CIRG=01).
+        w64(u.base, REG_CCMD, (1 << 63) | (1 << 61));
+        wait(|| r64(u.base, REG_CCMD) & (1 << 63) == 0)?;
+        // Global IOTLB invalidation (IVT=1, IIRG=01, drain reads/writes).
+        w64(
+            u.base,
+            u.iotlb,
+            (1 << 63) | (1 << 60) | (1 << 49) | (1 << 48),
+        );
+        wait(|| r64(u.base, u.iotlb) & (1 << 63) == 0)
+    }
+
+    fn init_unit(
+        space: &mut IommuSpace<PhysMem, MAX_DMA_FRAMES>,
+        base: u64,
+    ) -> Result<Unit, &'static str> {
+        let cap = r64(base, REG_CAP);
+        let ecap = r64(base, REG_ECAP);
+        let sagaw = (cap >> 8) & 0x1f;
+        let levels = if sagaw & 0b100 != 0 {
+            4
+        } else if sagaw & 0b010 != 0 {
+            3
+        } else {
+            return Err("IOMMU: no supported second-level AGAW");
+        };
+        if ecap & 1 == 0 {
+            space.mem.coherent = false;
+        }
+        let root = space.alloc_table().map_err(DmaError::as_str)?;
+        let u = Unit {
+            base,
+            root,
+            levels,
+            iotlb: ((ecap >> 8) & 0x3ff) * 16 + 8,
+            fro: ((cap >> 24) & 0x3ff) * 16,
+            nfr: ((cap >> 40) & 0xff) + 1,
+        };
+        // Polled fault reporting: mask the fault event interrupt, clear stale faults.
+        w32(base, REG_FECTL, 1 << 31);
+        w32(base, REG_FSTS, r32(base, REG_FSTS));
+        if r32(base, REG_GSTS) & GCMD_TE != 0 {
+            gcmd(&u, GCMD_TE, false)?;
+        }
+        w64(base, REG_RTADDR, root);
+        gcmd(&u, GCMD_SRTP, true)?;
+        flush(&u)?;
+        gcmd(&u, GCMD_TE, true)?;
+        Ok(u)
+    }
+
+    fn init(st: &mut State) {
+        st.phase = Phase::Absent;
+        let rsdp = RSDP.load(Ordering::Acquire);
+        let Some((crate::mitigation::IommuKind::IntelVtd, addr)) =
+            crate::acpi::find_iommu_table(rsdp)
+        else {
+            return;
+        };
+        // SAFETY: `addr` is the firmware DMAR table; its header length field
+        // lies at +4 and the table occupies `len` bytes of reserved memory.
+        let len = unsafe { core::ptr::read_unaligned((addr + 4) as *const u32) } as usize;
+        // SAFETY: as above; the safe parser bounds every access within `len`.
+        let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len.min(64 * 1024)) };
+        let Some(info) = crate::dmar::parse_dmar_bytes(bytes) else {
+            crate::kprintln!("[rust-kernel] IOMMU: malformed DMAR table; DMA remapping disabled");
+            return;
+        };
+        for (i, d) in info.units().iter().enumerate() {
+            match init_unit(&mut st.space, d.reg_base) {
+                Ok(u) => {
+                    crate::kprintln!(
+                        "[rust-kernel] IOMMU: VT-d unit {i} at {:#x} translating ({}-level, include_all={}, {} fault regs)",
+                        u.base,
+                        u.levels,
+                        d.include_all,
+                        u.nfr
+                    );
+                    st.units[i] = Some(u);
+                }
+                Err(e) => crate::kprintln!(
+                    "[rust-kernel] IOMMU: unit {i} at {:#x} failed: {e}",
+                    d.reg_base
+                ),
+            }
+        }
+        st.dmar = Some(info);
+        if st.units.iter().any(Option::is_some) {
+            st.phase = Phase::Active;
+        }
+    }
+
+    fn ensure(st: &mut State) {
+        if st.phase == Phase::Uninit {
+            init(st);
+        }
+    }
+
+    fn find(st: &State, sid: u16) -> Option<Attached> {
+        st.attached.iter().flatten().find(|a| a.sid == sid).copied()
+    }
+
+    pub(super) fn attach(dev: &PciDevice) -> Result<bool, &'static str> {
+        let mut st = STATE.lock();
+        ensure(&mut st);
+        if st.phase != Phase::Active {
+            return Ok(false);
+        }
+        let sid = source_id(dev.bus, dev.dev, dev.func);
+        if find(&st, sid).is_some() {
+            return Ok(true);
+        }
+        let info = st.dmar.ok_or("IOMMU: missing DMAR")?;
+        let ui = info
+            .unit_for(dev.bus, dev.dev, dev.func)
+            .ok_or("IOMMU: device not covered by any remapping unit")?;
+        let unit = st.units[ui].ok_or("IOMMU: device's remapping unit failed to initialize")?;
+        let slot = st
+            .attached
+            .iter()
+            .position(Option::is_none)
+            .ok_or("IOMMU: too many DMA domains")?;
+        let did = slot as u16 + 1;
+        let dom = st
+            .space
+            .new_domain(did, unit.levels)
+            .map_err(DmaError::as_str)?;
+        // Firmware-reserved regions this device must keep reaching (RMRR).
+        for r in info.rmrrs() {
+            if r.scopes()
+                .iter()
+                .any(|s| s.matches(dev.bus, dev.dev, dev.func))
+            {
+                let mut a = r.base & !(PAGE - 1);
+                while a <= r.limit {
+                    st.space.map(&dom, a, true).map_err(DmaError::as_str)?;
+                    a += PAGE;
+                }
+            }
+        }
+        // Context table for this bus (shared per unit), then the device's entry.
+        let rt = unit.root;
+        let mut ctx = st.space.mem.read(rt, dev.bus as usize * 2) & PTE_ADDR_MASK;
+        if ctx == 0 {
+            ctx = st.space.alloc_table().map_err(DmaError::as_str)?;
+            st.space.mem.write(rt, dev.bus as usize * 2 + 1, 0);
+            st.space
+                .mem
+                .write(rt, dev.bus as usize * 2, root_entry(ctx));
+        }
+        let devfn = (sid & 0xff) as usize;
+        let (lo, hi) = context_entry(dom.root, did, dom.context_aw());
+        st.space.mem.write(ctx, devfn * 2 + 1, hi);
+        st.space.mem.write(ctx, devfn * 2, lo);
+        flush(&unit)?;
+        st.attached[slot] = Some(Attached { sid, unit: ui, dom });
+        crate::kprintln!(
+            "[rust-kernel] IOMMU: attached {:02x}:{:02x}.{} to domain {did}",
+            dev.bus,
+            dev.dev,
+            dev.func
+        );
+        Ok(true)
+    }
+
+    pub(super) fn map(dev: &PciDevice, frame: u64, write: bool) -> Result<(), &'static str> {
+        let mut st = STATE.lock();
+        if st.phase != Phase::Active {
+            return Ok(());
+        }
+        let a = find(&st, source_id(dev.bus, dev.dev, dev.func))
+            .ok_or("IOMMU: DMA map for unattached device")?;
+        st.space
+            .map(&a.dom, frame, write)
+            .map_err(DmaError::as_str)?;
+        let u = st.units[a.unit].ok_or("IOMMU: unit gone")?;
+        flush(&u)
+    }
+
+    pub(super) fn unmap(dev: &PciDevice, frame: u64) -> bool {
+        let mut st = STATE.lock();
+        let Some(a) = find(&st, source_id(dev.bus, dev.dev, dev.func)) else {
+            return false;
+        };
+        let ok = st.space.unmap(&a.dom, frame);
+        if let Some(u) = st.units[a.unit] {
+            let _ = flush(&u);
+        }
+        ok
+    }
+
+    pub(super) fn translates(dev: &PciDevice) -> bool {
+        let st = STATE.lock();
+        st.phase == Phase::Active && find(&st, source_id(dev.bus, dev.dev, dev.func)).is_some()
+    }
+
+    pub(super) fn poll_faults() -> usize {
+        let st = STATE.lock();
+        let mut n = 0;
+        for u in st.units.iter().flatten() {
+            for i in 0..u.nfr {
+                let off = u.fro + i * 16;
+                let hi = r64(u.base, off + 8);
+                if hi & (1 << 63) == 0 {
+                    continue;
+                }
+                let lo = r64(u.base, off);
+                let sid = hi as u16;
+                crate::kprintln!(
+                    "[rust-kernel] IOMMU fault: sid {:02x}:{:02x}.{} {} addr {:#x} reason {:#x}",
+                    sid >> 8,
+                    (sid >> 3) & 0x1f,
+                    sid & 7,
+                    if hi & (1 << 62) != 0 { "read" } else { "write" },
+                    lo & PTE_ADDR_MASK,
+                    (hi >> 32) & 0xff
+                );
+                // F is write-1-to-clear.
+                w32(u.base, off + 12, 1 << 31);
+                n += 1;
+            }
+            // Clear primary pending / overflow status.
+            w32(u.base, REG_FSTS, r32(u.base, REG_FSTS));
+        }
+        n
+    }
+}
+
+/// Record the ACPI RSDP so the IOMMU can locate `DMAR` lazily on first attach.
+pub fn set_rsdp(rsdp: u64) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    hw::RSDP.store(rsdp, core::sync::atomic::Ordering::Release);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = rsdp;
+}
+
+/// Give `dev` its own DMA domain (initializing VT-d on first use). Returns
+/// `Ok(true)` if DMA from `dev` is now translated, `Ok(false)` if no VT-d
+/// IOMMU is present. Must precede enabling bus mastering.
+pub fn attach(dev: &PciDevice) -> Result<bool, &'static str> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return hw::attach(dev);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = dev;
+        Ok(false)
+    }
+}
+
+/// Grant `frame` to `dev`'s domain (IOVA = physical address). No-op without an IOMMU.
+pub fn map_dma(
+    dev: &PciDevice,
+    frame: crate::mm::PhysFrame,
+    write: bool,
+) -> Result<(), &'static str> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return hw::map(dev, frame.addr, write);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (dev, frame, write);
+        Ok(())
+    }
+}
+
+/// Revoke `frame` from `dev`'s domain and flush the IOTLB.
+pub fn unmap_dma(dev: &PciDevice, frame: crate::mm::PhysFrame) -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return hw::unmap(dev, frame.addr);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (dev, frame);
+        false
+    }
+}
+
+/// Whether DMA from `dev` is currently confined by VT-d translation.
+pub fn translates(dev: &PciDevice) -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return hw::translates(dev);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = dev;
+        false
+    }
+}
+
+/// Log and clear recorded DMA remapping faults; returns how many were pending.
+pub fn poll_faults() -> usize {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return hw::poll_faults();
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct SimMem {
+        cells: HashMap<(u64, usize), u64>,
+        next: u64,
+        limit: usize,
+    }
+
+    impl TableMem for SimMem {
+        fn read(&self, t: u64, i: usize) -> u64 {
+            *self.cells.get(&(t, i)).unwrap_or(&0)
+        }
+        fn write(&mut self, t: u64, i: usize, v: u64) {
+            assert!(i < 512);
+            self.cells.insert((t, i), v);
+        }
+        fn alloc_table(&mut self) -> Option<u64> {
+            if self.limit == 0 {
+                return None;
+            }
+            self.limit -= 1;
+            self.next += 1;
+            Some(0x4000_0000 + self.next * PAGE)
+        }
+    }
+
+    fn space() -> IommuSpace<SimMem, 64> {
+        IommuSpace::new(SimMem {
+            limit: 32,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn domains_only_reach_their_own_frames() {
+        let mut s = space();
+        let a = s.new_domain(1, 4).unwrap();
+        let b = s.new_domain(2, 3).unwrap();
+        s.map(&a, 0x1000, true).unwrap();
+        s.map(&a, 0x20_0000, false).unwrap();
+        s.map(&b, 0x2000, true).unwrap();
+        assert_eq!(s.translate(&a, 0x1010), Some((0x1010, true)));
+        assert_eq!(s.translate(&a, 0x20_0000), Some((0x20_0000, false)));
+        assert_eq!(s.translate(&a, 0x2000), None);
+        assert_eq!(s.translate(&b, 0x1000), None);
+        // Exclusive ownership: B cannot take A's frame, nobody can take a table frame.
+        assert_eq!(s.map(&b, 0x1000, true), Err(DmaError::Conflict));
+        assert_eq!(s.map(&b, a.root, true), Err(DmaError::Conflict));
+        assert_eq!(s.map(&b, 0x1001, true), Err(DmaError::BadAddress));
+        assert_eq!(s.map(&b, 1 << 39, true), Err(DmaError::BadAddress));
+        assert!(s.unmap(&a, 0x1000));
+        assert_eq!(s.translate(&a, 0x1000), None);
+        s.map(&b, 0x1000, true).unwrap();
+        assert!(!s.unmap(&a, 0x1000));
+        assert!(s.new_domain(DID_IOMMU, 4).is_err());
+    }
+
+    #[test]
+    fn oom_during_map_leaves_no_grant() {
+        let mut s = IommuSpace::<SimMem, 8>::new(SimMem {
+            limit: 2,
+            ..Default::default()
+        });
+        let a = s.new_domain(1, 4).unwrap();
+        assert_eq!(s.map(&a, 0x5000, true), Err(DmaError::NoMemory));
+        assert_eq!(s.ledger.owner(5), None);
+    }
+
+    #[test]
+    fn entry_encodings_roundtrip() {
+        assert_eq!(source_id(0, 3, 0), 0x18);
+        let (lo, hi) = context_entry(0x1234_5000, 7, 2);
+        assert_eq!(decode_context_entry(lo, hi), Some((0x1234_5000, 7)));
+        assert_eq!(hi & 7, 2);
+        assert_eq!(root_entry(0x9000), 0x9001);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Sparse model memory: up to `C` written cells over at most `T` tables
+    /// at `TBASE + k * 4096`, a region the harness treats as IOMMU-owned.
+    struct ModelMem<const C: usize> {
+        key: [(u64, usize); C],
+        val: [u64; C],
+        n: usize,
+        tables: usize,
+        max_tables: usize,
+    }
+
+    const TBASE: u64 = 0x100_0000;
+
+    impl<const C: usize> TableMem for ModelMem<C> {
+        fn read(&self, t: u64, i: usize) -> u64 {
+            assert!(t >= TBASE && ((t - TBASE) >> 12) < self.tables as u64 && i < 512);
+            let mut k = 0;
+            while k < self.n {
+                if self.key[k] == (t, i) {
+                    return self.val[k];
+                }
+                k += 1;
+            }
+            0
+        }
+        fn write(&mut self, t: u64, i: usize, v: u64) {
+            assert!(t >= TBASE && ((t - TBASE) >> 12) < self.tables as u64 && i < 512);
+            let mut k = 0;
+            while k < self.n {
+                if self.key[k] == (t, i) {
+                    self.val[k] = v;
+                    return;
+                }
+                k += 1;
+            }
+            assert!(self.n < C);
+            self.key[self.n] = (t, i);
+            self.val[self.n] = v;
+            self.n += 1;
+        }
+        fn alloc_table(&mut self) -> Option<u64> {
+            if self.tables == self.max_tables {
+                return None;
+            }
+            self.tables += 1;
+            Some(TBASE + ((self.tables as u64 - 1) << 12))
+        }
+    }
+
+    /// @proves_module:iommu
+    /// Domain isolation: after arbitrary map attempts by two domains (arbitrary
+    /// frames, including IOMMU table frames), any IOVA that domain A translates
+    /// resolves to a frame the ledger says A exclusively owns, never a frame of
+    /// domain B or of the IOMMU's own page tables.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_device_mapping_confined_to_domain() {
+        let mut s: IommuSpace<ModelMem<8>, 10> = IommuSpace::new(ModelMem {
+            key: [(0, 0); 8],
+            val: [0; 8],
+            n: 0,
+            tables: 0,
+            max_tables: 8,
+        });
+        let a = s.new_domain(1, 3).unwrap();
+        let b = s.new_domain(2, 3).unwrap();
+        for _ in 0..2 {
+            let who: bool = kani::any();
+            let frame: u64 = kani::any();
+            let w: bool = kani::any();
+            let _ = s.map(if who { &a } else { &b }, frame, w);
+        }
+        let iova: u64 = kani::any();
+        if let Some((pa, _)) = s.translate(&a, iova) {
+            assert!(s.ledger.owner(pa >> 12) == Some(a.did));
+            assert!(pa >> 12 == iova >> 12);
+        }
+    }
+
+    /// @proves_module:iommu
+    /// The ownership ledger never lets two domains own one frame.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_ledger_exclusive() {
+        let mut l: DmaLedger<3> = DmaLedger::new();
+        let pfn: u64 = kani::any();
+        for _ in 0..3 {
+            let did: u16 = kani::any();
+            let p: u64 = kani::any();
+            if kani::any() {
+                let _ = l.grant(did, p);
+            } else {
+                let _ = l.revoke(did, p);
+            }
+        }
+        let d1: u16 = kani::any();
+        let d2: u16 = kani::any();
+        kani::assume(d1 != d2);
+        let first = l.grant(d1, pfn).is_ok();
+        let second = l.grant(d2, pfn).is_ok();
+        assert!(!(first && second));
+    }
+
+    /// @proves_module:iommu
+    /// Context entries name exactly the domain's table and id; devfn slots of
+    /// distinct devices on one bus never collide.
+    #[kani::proof]
+    fn prove_context_entry_and_slot_encoding() {
+        let slpt: u64 = kani::any();
+        let did: u16 = kani::any();
+        let aw: u8 = kani::any();
+        kani::assume(slpt & !PTE_ADDR_MASK == 0);
+        let (lo, hi) = context_entry(slpt, did, aw);
+        assert!(decode_context_entry(lo, hi) == Some((slpt, did)));
+        let (b1, d1, f1): (u8, u8, u8) = (kani::any(), kani::any(), kani::any());
+        let (d2, f2): (u8, u8) = (kani::any(), kani::any());
+        kani::assume(d1 < 32 && d2 < 32 && f1 < 8 && f2 < 8 && (d1, f1) != (d2, f2));
+        assert!(source_id(b1, d1, f1) != source_id(b1, d2, f2));
+    }
+}

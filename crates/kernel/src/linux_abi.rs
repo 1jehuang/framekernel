@@ -757,6 +757,30 @@ impl ProcessContext {
             SYS_GETRANDOM => self.sys_getrandom(args.a1, args.a2),
             _ => -ENOSYS,
         };
+        #[cfg(feature = "jcode-workload")]
+        if self.pid >= 130 && args.nr == SYS_READ {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static READS: AtomicU64 = AtomicU64::new(0);
+            let n = READS.fetch_add(1, Ordering::Relaxed);
+            if n % 4096 == 0 {
+                let (kind, off) = match self.fds.get(args.a1 as usize).and_then(Option::as_ref) {
+                    Some(FdEntry::File { path, offset, .. }) => (path.as_str(), *offset),
+                    Some(FdEntry::PipeRead(_)) => ("pipe", 0),
+                    Some(FdEntry::Local(_)) => ("local socket", 0),
+                    _ => ("other", 0),
+                };
+                hal::kprintln!(
+                    "[jcode-read] pid={} tid={} fd={} source={} offset={} request={} ret={}",
+                    self.pid,
+                    self.active_tid,
+                    args.a1,
+                    kind,
+                    off,
+                    args.a3,
+                    ret
+                );
+            }
+        }
         SyscallAction::Return(ret)
     }
 
@@ -774,6 +798,32 @@ impl ProcessContext {
     }
 
     fn sys_read(&mut self, fd: u64, buf_ptr: u64, count: u64) -> i64 {
+        // Cargo reads vendored sources in 64 KiB chunks. Borrow the immutable
+        // payload directly; do not allocate a bounce buffer or consume the fd
+        // offset if copying to user memory fails.
+        if let Some(Some(FdEntry::File { path, offset, .. })) = self.fds.get(fd as usize) {
+            let data = match self.vfs.read_file("/", path) {
+                Ok(data) => data,
+                Err(e) => return e.to_errno(),
+            };
+            let start = *offset;
+            let n = data
+                .len()
+                .saturating_sub(start)
+                .min(count as usize)
+                .min(64 * 1024);
+            if n == 0 {
+                return 0;
+            }
+            self.fault_in_range(buf_ptr, n);
+            if let Err(e) = uaccess::copy_to_user(buf_ptr, &data[start..start + n]) {
+                return e;
+            }
+            if let Some(Some(FdEntry::File { offset, .. })) = self.fds.get_mut(fd as usize) {
+                *offset = start + n;
+            }
+            return n as i64;
+        }
         let len = (count as usize).min(4096);
         let mut kbuf = alloc::vec![0u8; len];
         match self.read_fd(fd as usize, &mut kbuf) {
@@ -1295,7 +1345,11 @@ impl ProcessContext {
             }
             let d_ino = (idx as u64) + 2;
             let d_off = (idx as u64) + 1;
-            let d_type: u8 = 8; // DT_REG
+            let d_type: u8 = if self.vfs.is_dir(&path, &entries[idx]) {
+                4
+            } else {
+                8
+            }; // DT_DIR / DT_REG
             out.extend_from_slice(&d_ino.to_le_bytes());
             out.extend_from_slice(&d_off.to_le_bytes());
             out.extend_from_slice(&(reclen as u16).to_le_bytes());
@@ -1769,6 +1823,29 @@ impl ProcessContext {
         0
     }
 
+    /// Record only whether a signal leaves `SIG_DFL`; handlers are not delivered yet.
+    fn sys_rt_sigaction(&mut self, sig: u64, act_ptr: u64) -> i64 {
+        if !(1..64).contains(&sig) || sig == SIGKILL || sig == SIGSTOP {
+            return if act_ptr == 0 && (1..64).contains(&sig) {
+                0
+            } else {
+                -EINVAL
+            };
+        }
+        if act_ptr != 0 {
+            let mut handler = [0u8; 8];
+            if let Err(e) = uaccess::copy_from_user(act_ptr, &mut handler) {
+                return e;
+            }
+            if u64::from_le_bytes(handler) == 0 {
+                self.sig_non_default &= !(1 << sig);
+            } else {
+                self.sig_non_default |= 1 << sig;
+            }
+        }
+        0
+    }
+
     fn sys_wait4(&mut self, wstatus_ptr: u64) -> i64 {
         let Some((cpid, code)) = self.last_child_status.take() else {
             return -10; // -ECHILD
@@ -1823,29 +1900,6 @@ impl ProcessContext {
             content.resize(off + len, 0);
         }
         content[off..off + len].copy_from_slice(&kbuf);
-    /// Record only whether a signal leaves `SIG_DFL`; handlers are not delivered yet.
-    fn sys_rt_sigaction(&mut self, sig: u64, act_ptr: u64) -> i64 {
-        if !(1..64).contains(&sig) || sig == SIGKILL || sig == SIGSTOP {
-            return if act_ptr == 0 && (1..64).contains(&sig) {
-                0
-            } else {
-                -EINVAL
-            };
-        }
-        if act_ptr != 0 {
-            let mut handler = [0u8; 8];
-            if let Err(e) = uaccess::copy_from_user(act_ptr, &mut handler) {
-                return e;
-            }
-            if u64::from_le_bytes(handler) == 0 {
-                self.sig_non_default &= !(1 << sig);
-            } else {
-                self.sig_non_default |= 1 << sig;
-            }
-        }
-        0
-    }
-
         match self.vfs.write_file("/", &path, &content) {
             Ok(()) => len as i64,
             Err(e) => e.to_errno(),
@@ -2065,6 +2119,7 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
     }
     let guard = CURRENT_PROC.lock();
     let Some(proc) = guard.as_ref() else {
+        hal::kprintln!("[pf-diag] cr2={:#x} no current proc", cr2);
         return false;
     };
     let Some(vma) = proc
@@ -2073,6 +2128,22 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
         .rev()
         .find(|v| cr2 >= v.start && cr2 < v.end)
     else {
+        hal::kprintln!(
+            "[pf-diag] pid={} cr2={:#x} no vma; nvmas={}",
+            proc.pid,
+            cr2,
+            proc.vmas.len()
+        );
+        for v in proc.vmas.iter() {
+            if v.end + 0x4000_0000 > cr2 && v.start < cr2 + 0x4000_0000 {
+                hal::kprintln!(
+                    "[pf-diag]   vma {:#x}-{:#x} flags={:#x}",
+                    v.start,
+                    v.end,
+                    v.flags.0
+                );
+            }
+        }
         return false;
     };
     let page = cr2 & !(PAGE_SIZE - 1);
@@ -2224,60 +2295,6 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     }
 }
 
-fn begin_vfork(child_stack: u64) -> SyscallAction {
-    begin_serialized_child(child_stack, false, None)
-}
-fn begin_serialized_child(child_stack: u64, isolated: bool, tidptr: Option<u64>) -> SyscallAction {
-    let Some(mut parent) = take_current_process() else {
-        return SyscallAction::Return(-ENOSYS);
-    };
-    // There is only one waitable child slot today. Never overwrite an unreaped
-    // child or collide with live thread IDs by fabricating another PID.
-    if parent.last_child_status.is_some() {
-        set_current_process(parent);
-        return SyscallAction::Return(-EAGAIN);
-    }
-    let highest_id = parent
-        .runnable
-        .iter()
-        .fold(parent.active_tid, |id, t| id.max(t.tid));
-    let Some(child_pid) = i64::try_from(highest_id)
-        .ok()
-        .and_then(|id| id.checked_add(1))
-    else {
-        set_current_process(parent);
-        return SyscallAction::Return(-EAGAIN);
-    };
-    if isolated {
-        if paging::begin_serialized_fork().is_err() {
-            set_current_process(parent);
-            return SyscallAction::Return(-ENOMEM);
-        }
-        if let Some(ptr) = tidptr {
-            if uaccess::copy_to_user(ptr, &(child_pid as i32).to_le_bytes()).is_err() {
-                paging::end_serialized_fork().expect("fork must return to originating CPU");
-                set_current_process(parent);
-                return SyscallAction::Return(-EFAULT);
-            }
-        }
-    }
-    let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
-    child.cwd = parent.cwd.clone();
-    child.inherit_fds(&parent, false);
-    child.brk_cur = parent.brk_cur;
-    child.mmap_next = parent.mmap_next;
-    child.vmas = parent.vmas.clone();
-    child.rng.reseed_on_fork();
-    let regs = hal::syscall::current_user_regs();
-    let mut child_regs = regs;
-    child_regs.rax = 0;
-    if child_stack != 0 {
-        child_regs.rsp = child_stack;
-    }
-    child.active_clear_tid = tidptr.unwrap_or(0);
-    child.vfork_caller = Some(VforkCaller {
-        isolated,
-        process: Box::new(parent),
 /// Internal marker for "terminated by signal" in serialized child statuses.
 /// Exit codes are masked to 8 bits, so they never carry this bit.
 const SIGNALED: i32 = 0x1_0000;
@@ -2330,6 +2347,61 @@ fn exit_current(status: i32) -> SyscallAction {
     SyscallAction::Exit(status)
 }
 
+fn begin_vfork(child_stack: u64) -> SyscallAction {
+    begin_serialized_child(child_stack, false, None)
+}
+fn begin_serialized_child(child_stack: u64, isolated: bool, tidptr: Option<u64>) -> SyscallAction {
+    let Some(mut parent) = take_current_process() else {
+        return SyscallAction::Return(-ENOSYS);
+    };
+    // There is only one waitable child slot today. Never overwrite an unreaped
+    // child or collide with live thread IDs by fabricating another PID.
+    if parent.last_child_status.is_some() {
+        set_current_process(parent);
+        return SyscallAction::Return(-EAGAIN);
+    }
+    let highest_id = parent
+        .runnable
+        .iter()
+        .fold(parent.active_tid, |id, t| id.max(t.tid));
+    let Some(child_pid) = i64::try_from(highest_id)
+        .ok()
+        .and_then(|id| id.checked_add(1))
+    else {
+        set_current_process(parent);
+        return SyscallAction::Return(-EAGAIN);
+    };
+    if isolated {
+        if paging::begin_serialized_fork().is_err() {
+            set_current_process(parent);
+            return SyscallAction::Return(-ENOMEM);
+        }
+        if let Some(ptr) = tidptr {
+            if uaccess::copy_to_user(ptr, &(child_pid as i32).to_le_bytes()).is_err() {
+                paging::end_serialized_fork().expect("fork must return to originating CPU");
+                set_current_process(parent);
+                return SyscallAction::Return(-EFAULT);
+            }
+        }
+    }
+    let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
+    child.cwd = parent.cwd.clone();
+    child.inherit_fds(&parent, false);
+    child.brk_cur = parent.brk_cur;
+    child.mmap_next = parent.mmap_next;
+    child.vmas = parent.vmas.clone();
+    child.sig_non_default = parent.sig_non_default;
+    child.rng.reseed_on_fork();
+    let regs = hal::syscall::current_user_regs();
+    let mut child_regs = regs;
+    child_regs.rax = 0;
+    if child_stack != 0 {
+        child_regs.rsp = child_stack;
+    }
+    child.active_clear_tid = tidptr.unwrap_or(0);
+    child.vfork_caller = Some(VforkCaller {
+        isolated,
+        process: Box::new(parent),
         regs,
     });
     set_current_process(child);
@@ -2373,7 +2445,6 @@ fn queue_clone_thread(
     let mut child_regs = hal::syscall::current_user_regs();
     child_regs.rax = 0;
     child_regs.rsp = child_stack;
-    child.sig_non_default = parent.sig_non_default;
     if (flags & CLONE_SETTLS) != 0 {
         child_regs.fs_base = tls;
     }
@@ -2670,6 +2741,16 @@ mod tests {
     }
 
     #[test]
+    fn failed_regular_read_does_not_consume_file_offset() {
+        let mut p = ProcessContext::new(1, CowVfs::new(131072));
+        let fd = p.open_path("/workspace/input", O_CREAT | 2).unwrap();
+        p.write_fd(fd, &[1; 8192]).unwrap();
+        assert_eq!(p.sys_lseek(fd, 0, 0), 0);
+        assert_eq!(p.sys_read(fd as u64, 0, 65536), -EFAULT);
+        assert_eq!(p.sys_lseek(fd, 0, 1), 0);
+    }
+
+    #[test]
     fn process_fd_file_and_pipe_roundtrip() {
         let vfs = CowVfs::new(64 * 1024);
         let mut proc = ProcessContext::new(1, vfs);
@@ -2691,7 +2772,6 @@ mod tests {
         proc.close_fd(wfd).unwrap();
         proc.close_fd(rfd).unwrap();
     }
-}
 
     #[test]
     fn wait_status_encodes_exit_codes_and_signals() {
@@ -2699,3 +2779,4 @@ mod tests {
         assert_eq!(linux_wait_status(SIGNALED | 15), 15);
         assert!(default_terminates(15) && !default_terminates(17) && !default_terminates(20));
     }
+}

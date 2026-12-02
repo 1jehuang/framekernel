@@ -335,7 +335,7 @@ missing ENA `Default` and the large syscall-action enum). These are not hidden b
 | Heap | Production `LockedHeap`: 256-byte aligned backing buffer, two allocations of 16 or 32 bytes at alignment 8, then frees | General layouts, fragmentation, arbitrary histories, invalid API use, reinitialization and concurrency |
 | Spinlock | Production sequential lock/read/mutate/unlock over one value | Concurrent exclusion, memory-order correctness, interrupt re-entry or deadlock freedom |
 | Syscall / context / trap | Superseded for STAR/GDT/return admission by `privilege.rs` proofs. Baseline: local STAR selector arithmetic, local initial-stack arithmetic and local IDT encode/decode arithmetic | Actual constructors, installed descriptors, assembly, user-return validation or stack lifetimes |
-| PCI / IOMMU | Production PCI classification exclusivity and exact DMAR/IVRS signature recognition | Valid MMIO access, remapping tables, enabled translation or device isolation |
+| PCI / IOMMU | Production PCI classification exclusivity, exact DMAR/IVRS signature recognition, panic-free bounded DMAR parsing, exclusive DMA frame ledger, context-entry/source-id encoding, and domain confinement of the production VT-d second-level table builder/walker (two domains, two arbitrary map attempts, 3-level model memory) | Hardware MMIO/invalidation protocol, IOTLB coherence, AMD-Vi, interrupt remapping, ATS/PASID, RMRR policy and `.metal` acceptance |
 | ENA | Production ring-state helper over four push/pop choices; rejected-device probe path; local admin-capability arithmetic | General wraparound histories, valid-device MMIO, DMA descriptors/buffers and external networking |
 | NVMe / SMP / UART | Local queue-index/phase arithmetic, fixed trampoline vector arithmetic, port and exit-code arithmetic | Production driver/startup assembly, device ownership, MMIO/DMA or AP synchronization |
 | HAL RNG | Local SplitMix64 arithmetic identities | Entropy quality, production RNG correspondence or cryptographic unpredictability |
@@ -733,3 +733,26 @@ QEMU results do not satisfy the bare-metal gate.
 
 Until these close, report individual helper/bounded proof results by name. Do
 not report P0, an entire unsafe module or multi-tenant isolation as verified.
+
+### Intel VT-d DMA remapping (December 2, 2026)
+
+`hal::dmar` parses the ACPI DMAR table (DRHD units, device scopes, RMRRs) with
+a safe bounded parser. `hal::iommu` initializes each DRHD unit lazily on the
+first driver `attach`: root table, per-bus context tables, one domain (DID) with
+a private second-level page table per attached PCI function, register-based
+global context/IOTLB invalidation, `TE` enable, and polled fault-recording
+registers (`poll_faults`). NVMe, e1000 and ENA call `iommu::attach` before bus
+mastering and `iommu::map_dma` for every queue/buffer frame (IOVA = PA).
+Unattached devices have no context entry and are blocked. A `DmaLedger` gives
+every frame at most one owner, and IOMMU table frames belong to reserved DID 0.
+
+Evidence: hosted tests over a simulated table memory; Kani
+`prove_device_mapping_confined_to_domain`, `prove_ledger_exclusive`,
+`prove_context_entry_and_slot_encoding`, `prove_dmar_parser_panic_free_and_bounded`;
+`scripts/run-qemu-iommu.sh` (QEMU `-device intel-iommu`) boots the full suite
+with NVMe translated and requires a recorded remapping fault and untouched
+memory for an NVMe Identify aimed at an unmapped frame; `IOMMU=1
+scripts/run-qemu-net.sh` passes external e1000 HTTP through VT-d.
+Scope/gaps: if VT-d init fails the kernel logs it and DMA stays untranslated
+(fail-open for boot robustness); no AMD-Vi (c8a); no interrupt remapping;
+not yet verified on `.metal`. P0.6 remains open until hardware acceptance.

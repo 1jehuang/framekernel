@@ -31,9 +31,17 @@ if [[ ! -f "$ROOT/target/dyn-rootfs.tar" ]]; then
 fi
 dd if="$ROOT/target/dyn-rootfs.tar" of="$NVME_IMG" bs=512 seek=100 conv=notrunc status=none
 
+# IOMMU=1 adds an emulated Intel VT-d unit (DMAR). It must precede the PCI
+# devices it translates.
+IOMMU_ARGS=()
+if [[ "${IOMMU:-0}" == "1" ]]; then
+  IOMMU_ARGS=(-device intel-iommu,aw-bits=48)
+fi
+
 set +e
 qemu-system-x86_64 \
   -machine q35 \
+  "${IOMMU_ARGS[@]}" \
   -smp 2 \
   -m 256M \
   -nographic \

@@ -543,25 +543,18 @@ impl CowVfs {
         };
         let mut seen: BTreeMap<String, bool> = BTreeMap::new();
         // Walk from newest (overlay) to oldest (base chain); first decision wins.
-        for (k, v) in &self.overlay {
-            if let Some(rest) = k.strip_prefix(&prefix) {
+        let layers = core::iter::successors(self.base.as_deref(), |layer| layer.parent.as_deref());
+        for map in core::iter::once(&self.overlay).chain(layers.map(|l| &l.entries)) {
+            for (k, v) in map
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+            {
+                let rest = &k[prefix.len()..];
                 if !rest.is_empty() && !rest.contains('/') {
                     seen.entry(rest.to_string())
                         .or_insert(!matches!(v, OverlayEntry::Whiteout));
                 }
             }
-        }
-        let mut cur = self.base.as_deref();
-        while let Some(layer) = cur {
-            for (k, v) in &layer.entries {
-                if let Some(rest) = k.strip_prefix(&prefix) {
-                    if !rest.is_empty() && !rest.contains('/') {
-                        seen.entry(rest.to_string())
-                            .or_insert(!matches!(v, OverlayEntry::Whiteout));
-                    }
-                }
-            }
-            cur = layer.parent.as_deref();
         }
         Ok(seen
             .into_iter()

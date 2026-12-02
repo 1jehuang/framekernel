@@ -175,6 +175,7 @@ justrust test -p hal --lib
   - [x] AWS ENA PCIe NIC driver implementation (`crates/hal/src/ena.rs`), external packet transmission unverified
 - [x] **M5: Multi-Tenant Security, Freeze/Thaw & Formal Verification (Core)**
   - [x] Hardware side-channel mitigations: `IBPB` (`IA32_PRED_CMD`), `VERW` MDS clear, `PCID` detection, and IOMMU `DMAR`/`IVRS` identification (`crates/hal/src/mitigation.rs`)
+  - [x] Intel VT-d DMA remapping: DMAR parsing, per-device second-level domains for NVMe/e1000/ENA, fault recording, Kani domain-confinement proofs, QEMU `scripts/run-qemu-iommu.sh` (AWS `.metal` acceptance pending)
   - [x] O(1) Snapshot Freeze/Thaw & Fork engine with clock resync and mandatory fork CSPRNG re-seed (`crates/kernel/src/snapshot.rs`)
   - [x] Kani formal verification proof harnesses & property tests for `hal::uaccess` and W^X paging (`crates/hal/src/proofs.rs`)
 - [ ] **M6: Production `justrust` & Jcode on AWS `.metal`**

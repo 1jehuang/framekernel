@@ -7,7 +7,11 @@ cd "$ROOT"
 "$ROOT/scripts/build-usertests.sh"
 "$ROOT/scripts/build-rustc-rootfs.sh"
 
-rustup run stable cargo build --release -p boot-uefi --target x86_64-unknown-uefi
+features=(); ram=2560M; disk=1G; wall=180
+if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
+  features=(--features jcode-workload); ram=16G; disk=4G; wall=1800
+fi
+rustup run stable cargo build "${features[@]}" --release -p boot-uefi --target x86_64-unknown-uefi
 ESP="$ROOT/target/esp"
 mkdir -p "$ESP/EFI/BOOT"
 cp "$ROOT/target/x86_64-unknown-uefi/release/boot-uefi.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
@@ -16,14 +20,14 @@ OVMF="/usr/share/edk2/x64/OVMF_CODE.4m.fd"
 [[ -f "$OVMF" ]] || OVMF="/usr/share/ovmf/x64/OVMF_CODE.4m.fd"
 
 NVME_IMG="$ROOT/target/nvme-rustc.img"
-truncate -s 1G "$NVME_IMG"
-dd if="$ROOT/target/rustc-rootfs.tar" of="$NVME_IMG" bs=512 seek=100 conv=notrunc status=none
+truncate -s "$disk" "$NVME_IMG"
+dd if="$ROOT/target/rustc-rootfs.tar" of="$NVME_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
 
 SERIAL_LOG="$ROOT/target/qemu-rustc.serial.log"
 set +e
-timeout "${QEMU_TIMEOUT_SECONDS:-180}" qemu-system-x86_64 \
+timeout "${QEMU_TIMEOUT_SECONDS:-$wall}" qemu-system-x86_64 \
   -machine q35 -enable-kvm -cpu host \
-  -smp 2 -m 2560M \
+  -smp 2 -m "$ram" \
   -nographic -serial stdio -monitor none \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
   -drive format=raw,file=fat:rw:"$ESP" \
@@ -49,4 +53,7 @@ for marker in \
     exit 1
   fi
 done
+if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
+  grep -Fq 'Jcode acceptance: offline build and version smoke test passed' "$SERIAL_LOG"
+fi
 echo "Compiler workload acceptance: PASS (serial: $SERIAL_LOG)"

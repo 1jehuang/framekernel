@@ -15,6 +15,7 @@ pub mod proc;
 pub mod proofs;
 pub mod rng;
 pub mod sched;
+mod scripted;
 pub mod smol_net;
 pub mod snapshot;
 pub mod syscall_policy;
@@ -188,7 +189,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     // Initialize physical frame allocator and adaptive kernel heap:
     // 32 MiB on 256 MiB QEMU, 512 MiB on >=1 GiB QEMU/AWS hosts (for rustc/libLLVM rootfs).
     let usable_bytes: u64 = boot_info.usable_regions().iter().map(|r| r.len).sum();
-    let heap_pages = if usable_bytes >= 2304 * 1024 * 1024 {
+    let heap_pages = if cfg!(feature = "jcode-workload") && usable_bytes >= 12 * 1024 * 1024 * 1024
+    {
+        1_572_864 // 6 GiB for this explicit benchmark fixture only
+    } else if usable_bytes >= 2304 * 1024 * 1024 {
         393_216 // 1536 MiB (1.5 GiB)
     } else if usable_bytes >= 1536 * 1024 * 1024 {
         262_144 // 1024 MiB (1 GiB)
@@ -381,18 +385,36 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 let mut probe_sec = [0u8; 512];
                 if ctrl.read_sector(100, &mut probe_sec).is_ok() && &probe_sec[257..262] == b"ustar"
                 {
-                    let max_tar_sectors = if heap_pages >= 131_072 {
+                    let max_tar_sectors = if cfg!(feature = "jcode-workload") {
+                        8_388_608
+                    } else if heap_pages >= 131_072 {
                         2_000_000
                     } else {
                         6_000
                     };
-                    let mut dvfs = vfs::CowVfs::new(if heap_pages >= 131_072 {
+                    let mut dvfs = vfs::CowVfs::new(if cfg!(feature = "jcode-workload") {
+                        4 * 1024 * 1024 * 1024
+                    } else if heap_pages >= 131_072 {
                         950 * 1024 * 1024
                     } else {
                         16 * 1024 * 1024
                     });
+                    let mut cache = [0u8; 4096];
+                    let mut cached = None;
                     if let Ok(n) = tarfs::mount_tar_from_nvme(
-                        |lba, sec| ctrl.read_sector(lba, sec),
+                        |lba, sec| {
+                            let base = lba & !7;
+                            if cached != Some(base) {
+                                if ctrl.read_page(base, &mut cache).is_err() {
+                                    cached = None;
+                                    return ctrl.read_sector(lba, sec);
+                                }
+                                cached = Some(base);
+                            }
+                            let offset = (lba - base) as usize * 512;
+                            sec.copy_from_slice(&cache[offset..offset + 512]);
+                            Ok(())
+                        },
                         100,
                         max_tar_sectors,
                         &mut dvfs,
@@ -632,6 +654,42 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
 
         // M24b-c / M26a: Boot REAL dynamically linked glibc ELF64 (/bin/rustc --version or /bin/dyn_hello)
         if let Some(dyn_vfs) = dyn_vfs_opt {
+            #[cfg(feature = "jcode-workload")]
+            let mut dyn_vfs = dyn_vfs;
+            #[cfg(feature = "jcode-workload")]
+            {
+                let (mut built, status) = run_build_fixture_in(
+                    dyn_vfs.fork(),
+                    130,
+                    "/bin/cargo",
+                    &[
+                        "/bin/cargo",
+                        "build",
+                        "--offline",
+                        "--locked",
+                        "--jobs",
+                        "1",
+                        "--package",
+                        "jcode",
+                        "--bin",
+                        "jcode",
+                    ],
+                    "/workspace/j/source",
+                );
+                assert_eq!(status, 0, "Jcode build failed");
+                let bin = "/workspace/j-target/debug/jcode";
+                let (_, status) = run_build_fixture_in(
+                    built.vfs.fork(),
+                    131,
+                    bin,
+                    &[bin, "--version"],
+                    "/workspace/j/source",
+                );
+                assert_eq!(status, 0, "guest-built Jcode smoke test failed");
+                kprintln!(
+                    "[rust-kernel] Jcode acceptance: offline build and version smoke test passed"
+                );
+            }
             if let Ok(rustc_elf) = dyn_vfs.read_file("/", "/bin/rustc") {
                 let dyn_pml4 = hal::paging::create_user_pml4().expect("M26a: create rustc PML4");
                 hal::paging::switch_pml4(dyn_pml4);
@@ -816,6 +874,18 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         "[rust-kernel] fork acceptance: child write isolated and status reaped"
                     );
                 }
+                if cproc.vfs.read_file("/", "/bin/vfork_accept").is_ok() {
+                    let (_, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        113,
+                        "/bin/vfork_accept",
+                        &["/bin/vfork_accept"],
+                    );
+                    assert_eq!(status, 0, "vfork subprocess/exec/wait acceptance failed");
+                    kprintln!(
+                        "[rust-kernel] vfork acceptance: exit codes, exec, pipes, posix_spawn, signals, ECHILD passed"
+                    );
+                }
                 // M48b: Run unmodified upstream `cargo --version` in Ring 3!
                 if cproc.vfs.read_file("/", "/bin/spawn_probe").is_ok() {
                     let (probe, status) = run_build_fixture(
@@ -879,20 +949,27 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 if cproc
                     .vfs
                     .read_file("/", "/workspace/cargo-build.argv")
-                if cproc.vfs.read_file("/", "/bin/vfork_accept").is_ok() {
-                    let (_, status) = run_build_fixture(
-                        cproc.vfs.fork(),
-                        113,
-                        "/bin/vfork_accept",
-                        &["/bin/vfork_accept"],
-                    );
-                    assert_eq!(status, 0, "vfork subprocess/exec/wait acceptance failed");
-                    kprintln!(
-                        "[rust-kernel] vfork acceptance: exit codes, exec, pipes, posix_spawn, signals, ECHILD passed"
-                    );
-                }
                     .is_ok()
                 {
+                    for _ in 0..WORKLOAD_BENCH_REPEATS {
+                        let (_, st) = run_build_fixture_in(
+                            cproc.vfs.fork(),
+                            120,
+                            "/bin/cargo",
+                            &[
+                                "/bin/cargo",
+                                "build",
+                                "--offline",
+                                "--locked",
+                                "--jobs",
+                                "1",
+                                "--package",
+                                "cargo-fixture",
+                            ],
+                            "/workspace/cargo-fixture",
+                        );
+                        assert_eq!(st, 0, "Cargo bench sample failed");
+                    }
                     let (mut built, status) = run_build_fixture_in(
                         cproc.vfs.fork(),
                         120,
@@ -930,6 +1007,13 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     cproc.vfs = ran.vfs;
                     kprintln!(
                         "[rust-kernel] offline Cargo acceptance: path dependency + build.rs + executable + exact result passed"
+                    );
+                }
+                let scripted_passed = scripted::run_all(&mut cproc.vfs, WORKLOAD_BENCH_REPEATS);
+                if scripted_passed > 0 {
+                    kprintln!(
+                        "[rust-kernel] scripted acceptance: {} workload(s) passed",
+                        scripted_passed
                     );
                 }
                 if let Ok(cargo_elf) = cproc.vfs.read_file("/", "/bin/cargo") {

@@ -239,6 +239,9 @@ mod driver {
             if !dev.is_nvme() || dev.bar0 == 0 {
                 return Err("not a valid NVMe PCIe device");
             }
+            // Own DMA domain before bus mastering: with VT-d active the device
+            // can only reach the queue and buffer frames mapped below.
+            crate::iommu::attach(dev)?;
             pci::enable_bus_master(dev);
             let bar0 = dev.bar0;
 
@@ -270,6 +273,9 @@ mod driver {
             let io = QueuePair::new(1)?;
             let dma_buf = mm::alloc_frame().ok_or("OOM allocating NVMe DMA buffer")?;
             mm::zero_frame(dma_buf);
+            for f in [admin.sq, admin.cq, io.sq, io.cq, dma_buf] {
+                crate::iommu::map_dma(dev, f, true)?;
+            }
 
             // Program AQA (0x24), ASQ (0x28), ACQ (0x30), then enable CC (0x14).
             let aqa = (((QUEUE_DEPTH - 1) as u32) << 16) | ((QUEUE_DEPTH - 1) as u32);
@@ -341,6 +347,32 @@ mod driver {
             Ok(serial)
         }
 
+        /// IOMMU negative test: Identify into a frame never mapped into this
+        /// device's domain must fail and leave a recorded DMA remapping fault.
+        /// Returns the number of faults observed.
+        pub fn unmapped_dma_probe(&mut self) -> Result<usize, &'static str> {
+            let stray = mm::alloc_frame().ok_or("OOM allocating IOMMU probe frame")?;
+            mm::zero_frame(stray);
+            let _ = crate::iommu::poll_faults();
+            let mut cmd = SqEntry::ZERO;
+            cmd.cdw0 = 0x06;
+            cmd.prp1 = stray.addr;
+            cmd.cdw10 = 1;
+            let res = self.admin.submit_and_wait(self.bar0, self.dstrd, cmd);
+            // SAFETY: `stray` is our exclusively owned 4 KiB frame.
+            let touched = unsafe { core::ptr::read_volatile((stray.addr + 4) as *const u32) } != 0;
+            let faults = crate::iommu::poll_faults();
+            mm::dealloc_frame(stray);
+            // The device may still report success (QEMU drops failed DMA
+            // writes silently); what matters is that memory stayed untouched
+            // and the remapping hardware recorded the blocked access.
+            let _ = res;
+            if touched || faults == 0 {
+                return Err("IOMMU did not block NVMe DMA to an unmapped frame");
+            }
+            Ok(faults)
+        }
+
         /// Write one 512-byte sector to namespace 1 at `lba`.
         pub fn write_sector(&mut self, lba: u64, data: &[u8; 512]) -> Result<(), &'static str> {
             mm::write_frame(self.dma_buf, 0, data)?;
@@ -410,6 +442,12 @@ pub fn selftest(dev: &PciDevice) -> Result<[u8; 20], &'static str> {
     {
         let mut ctrl = driver::NvmeController::init(dev)?;
         let serial = ctrl.identify_serial()?;
+        if crate::iommu::translates(dev) {
+            let faults = ctrl.unmapped_dma_probe()?;
+            crate::kprintln!(
+                "[rust-kernel] IOMMU ok: VT-d blocked NVMe DMA to unmapped frame ({faults} fault(s) recorded)"
+            );
+        }
 
         if serial.starts_with(b"rustkernel") {
             let mut tx = [0u8; 512];

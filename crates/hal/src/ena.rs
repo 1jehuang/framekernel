@@ -523,9 +523,10 @@ impl Ena {
         mmio_read32(self.bar0, reg)
     }
 
-    fn alloc() -> Result<PhysFrame, &'static str> {
+    fn alloc(dev: &PciDevice) -> Result<PhysFrame, &'static str> {
         let f = crate::mm::alloc_frame().ok_or("OOM allocating ENA DMA frame")?;
         crate::mm::zero_frame(f);
+        crate::iommu::map_dma(dev, f, true)?;
         Ok(f)
     }
 
@@ -591,28 +592,29 @@ impl Ena {
 
     /// Reset the device, bring up admin queues, and create one TX + one RX I/O queue.
     pub fn init(info: &EnaInfo) -> Result<Self, &'static str> {
+        crate::iommu::attach(&info.pci)?;
         crate::pci::enable_bus_master(&info.pci);
         let mut tx_bufs = [PhysFrame::from_raw(0); BUF_FRAMES];
         let mut rx_bufs = [PhysFrame::from_raw(0); BUF_FRAMES];
         for f in tx_bufs.iter_mut().chain(rx_bufs.iter_mut()) {
-            *f = Self::alloc()?;
+            *f = Self::alloc(&info.pci)?;
         }
         let depth = ENA_RING_DEPTH as u16;
         let mut nic = Self {
             bar0: info.mmio,
             mac: [0; 6],
-            mmio_resp: Self::alloc()?,
+            mmio_resp: Self::alloc(&info.pci)?,
             mmio_seq: 0,
-            aq: Self::alloc()?,
-            acq: Self::alloc()?,
-            aenq: Self::alloc()?,
+            aq: Self::alloc(&info.pci)?,
+            acq: Self::alloc(&info.pci)?,
+            aenq: Self::alloc(&info.pci)?,
             aq_tail: RingCursor::new(ADMIN_QUEUE_DEPTH),
             acq_head: RingCursor::new(ADMIN_QUEUE_DEPTH),
             next_cmd_id: 1,
-            tx_sq: Self::alloc()?,
-            tx_cq: Self::alloc()?,
-            rx_sq: Self::alloc()?,
-            rx_cq: Self::alloc()?,
+            tx_sq: Self::alloc(&info.pci)?,
+            tx_cq: Self::alloc(&info.pci)?,
+            rx_sq: Self::alloc(&info.pci)?,
+            rx_cq: Self::alloc(&info.pci)?,
             tx_bufs,
             rx_bufs,
             tx_tail: RingCursor::new(depth),

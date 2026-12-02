@@ -6,3 +6,6 @@ edition = "2024"
 [dependencies]
 hal = { path = "../hal" }
 kernel = { path = "../kernel" }
+
+[features]
+jcode-workload = ["kernel/jcode-workload"]

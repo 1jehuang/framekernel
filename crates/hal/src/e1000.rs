@@ -143,10 +143,12 @@ impl E1000 {
         if !is_e1000(dev) || dev.bar0 == 0 {
             return Err("not an e1000 device");
         }
+        crate::iommu::attach(dev)?;
         crate::pci::enable_bus_master(dev);
         let alloc = || -> Result<PhysFrame, &'static str> {
             let f = mm::alloc_frame().ok_or("OOM allocating e1000 DMA frame")?;
             mm::zero_frame(f);
+            crate::iommu::map_dma(dev, f, true)?;
             Ok(f)
         };
         let rx_ring = alloc()?;
