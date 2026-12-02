@@ -14,6 +14,7 @@ MAX_WAIT_SECS="${MAX_WAIT_SECS:-240}"
 INSTANCE_ID=""
 AMI_ID=""
 SNAP_ID=""
+DATA_SNAP_ID=""
 
 cleanup() {
   if [[ -n "$INSTANCE_ID" ]]; then
@@ -26,6 +27,10 @@ cleanup() {
   if [[ -n "$AMI_ID" ]]; then
     echo "[aws-metal] deregistering temporary AMI $AMI_ID..."
     aws ec2 deregister-image --region "$REGION" --image-id "$AMI_ID" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$DATA_SNAP_ID" ]]; then
+    echo "[aws-metal] deleting workload data snapshot $DATA_SNAP_ID..."
+    aws ec2 delete-snapshot --region "$REGION" --snapshot-id "$DATA_SNAP_ID" >/dev/null 2>&1 || true
   fi
   if [[ -n "$SNAP_ID" ]]; then
     echo "[aws-metal] deleting temporary snapshot $SNAP_ID..."
@@ -109,12 +114,32 @@ aws ebs complete-snapshot --region "$REGION" --snapshot-id "$SNAP_ID" \
 echo "[aws-metal] waiting for snapshot $SNAP_ID to become available..."
 aws ec2 wait snapshot-completed --region "$REGION" --snapshot-ids "$SNAP_ID"
 
+# Optional second NVMe volume carrying a USTAR rootfs at LBA 100 (the kernel
+# probes every NVMe namespace there), e.g. ROOTFS_TAR=target/rustc-rootfs.tar
+# for the rustc/Cargo workload acceptance suite.
+EXTRA_BDM=""
+if [[ -n "${ROOTFS_TAR:-}" ]]; then
+  DATA_GIB="${DATA_GIB:-$(( ($(stat -c %s "$ROOTFS_TAR") + 51200) / 1073741824 + 1 ))}"
+  DATA_IMG="$ROOT/target/aws-rootfs-data.img"
+  rm -f "$DATA_IMG"; truncate -s "${DATA_GIB}G" "$DATA_IMG"
+  dd if="$ROOTFS_TAR" of="$DATA_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
+  DATA_SNAP_ID=$(aws ebs start-snapshot --region "$REGION" --volume-size "$DATA_GIB" \
+    --description "rust-kernel-rootfs-data" --tags Key=rk:test,Value=rust-kernel \
+    --query 'SnapshotId' --output text)
+  echo "[aws-metal] uploading ${DATA_GIB} GiB rootfs data volume to $DATA_SNAP_ID..."
+  N=$("$ROOT/scripts/ebs-direct-upload.py" "$DATA_IMG" "$DATA_SNAP_ID" "$REGION")
+  aws ebs complete-snapshot --region "$REGION" --snapshot-id "$DATA_SNAP_ID" --changed-blocks-count "$N" >/dev/null
+  aws ec2 wait snapshot-completed --region "$REGION" --snapshot-ids "$DATA_SNAP_ID"
+  echo "[aws-metal] rootfs data snapshot ready ($N blocks)"
+  EXTRA_BDM=" DeviceName=/dev/sdb,Ebs={SnapshotId=$DATA_SNAP_ID,VolumeType=gp3,VolumeSize=$DATA_GIB,Iops=16000,Throughput=1000,DeleteOnTermination=true}"
+fi
+
 AMI_ID=$(aws ec2 register-image --region "$REGION" \
   --name "rust-kernel-$BOOT_MODE-$(date +%s)" \
   --architecture x86_64 --boot-mode "$AMI_BOOT_MODE" --ena-support \
   --virtualization-type hvm \
   --root-device-name /dev/xvda \
-  --block-device-mappings "DeviceName=/dev/xvda,Ebs={SnapshotId=$SNAP_ID,VolumeType=gp3,VolumeSize=${ROOT_GIB:-1},DeleteOnTermination=true}" \
+  --block-device-mappings "DeviceName=/dev/xvda,Ebs={SnapshotId=$SNAP_ID,VolumeType=gp3,VolumeSize=${ROOT_GIB:-1},DeleteOnTermination=true}$EXTRA_BDM" \
   --tag-specifications "ResourceType=image,Tags=[{Key=rk:test,Value=rust-kernel}]" \
   --query 'ImageId' --output text)
 echo "[aws-metal] registered UEFI AMI: $AMI_ID"
