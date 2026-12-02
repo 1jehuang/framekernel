@@ -127,6 +127,7 @@ echo "[aws-metal] TTL guard armed (log /tmp/rk-aws-guard-$INSTANCE_ID.log)"
 
 for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
   OUT=$(aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query 'Output' --output text 2>/dev/null || true)
+  printf '%s\n' "$OUT" > "/tmp/rk-console-$INSTANCE_ID.log"
   if echo "$OUT" | grep -q "\[rust-kernel\]"; then
     if [[ "$INSTANCE_TYPE" == *metal* ]]; then KIND="bare-metal"; else KIND="NON-METAL (virtualized Nitro, interim evidence only)"; fi
     echo "[aws-metal] SUCCESS: $KIND serial boot verified on $INSTANCE_TYPE!"
