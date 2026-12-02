@@ -31,8 +31,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$ROOT/scripts/build-uefi-img.sh"
-IMG="$ROOT/target/rust-kernel-uefi.img"
+# BOOT_MODE=uefi (default) or bios (GRUB MBR + Multiboot2 via crates/boot-bios).
+BOOT_MODE="${BOOT_MODE:-uefi}"
+if [[ "$BOOT_MODE" == "bios" ]]; then
+  "$ROOT/scripts/build-bios-img.sh"
+  IMG="$ROOT/target/rust-kernel-bios.img"
+  AMI_BOOT_MODE=legacy-bios
+else
+  "$ROOT/scripts/build-uefi-img.sh"
+  IMG="$ROOT/target/rust-kernel-uefi.img"
+  AMI_BOOT_MODE=uefi
+fi
 
 if [[ "${1:-}" == "--dry-run" ]]; then
   echo "[aws-metal] dry-run ok: UEFI GPT image ready at $IMG (target: $INSTANCE_TYPE in $REGION, max TTL ${MAX_WAIT_SECS}s)"
@@ -91,8 +100,8 @@ echo "[aws-metal] waiting for snapshot $SNAP_ID to become available..."
 aws ec2 wait snapshot-completed --region "$REGION" --snapshot-ids "$SNAP_ID"
 
 AMI_ID=$(aws ec2 register-image --region "$REGION" \
-  --name "rust-kernel-uefi-$(date +%s)" \
-  --architecture x86_64 --boot-mode uefi --ena-support \
+  --name "rust-kernel-$BOOT_MODE-$(date +%s)" \
+  --architecture x86_64 --boot-mode "$AMI_BOOT_MODE" --ena-support \
   --virtualization-type hvm \
   --root-device-name /dev/xvda \
   --block-device-mappings "DeviceName=/dev/xvda,Ebs={SnapshotId=$SNAP_ID,VolumeType=gp3,VolumeSize=1,DeleteOnTermination=true}" \
@@ -105,6 +114,8 @@ INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" \
   --instance-initiated-shutdown-behavior terminate \
   --query 'Instances[0].InstanceId' --output text)
 echo "[aws-metal] instance launched: $INSTANCE_ID"
+# Hard TTL guard independent of this shell (survives SIGKILL of the harness).
+nohup setsid bash -c "sleep $((MAX_WAIT_SECS + 300)); aws ec2 terminate-instances --region $REGION --instance-ids $INSTANCE_ID" >/dev/null 2>&1 &
 
 for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
   OUT=$(aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query 'Output' --output text 2>/dev/null || true)
