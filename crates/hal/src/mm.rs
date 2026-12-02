@@ -124,6 +124,13 @@ pub struct FrameAllocator {
     recycled_count: usize,
     allocated_frames: u64,
     total_frames: u64,
+    /// Optional unbounded recycling: one bit per frame from `bitmap_base`
+    /// (set = recycled and free). Replaces the fixed stack once enabled, so
+    /// reclamation never silently leaks capacity and duplicates are O(1).
+    bitmap: Option<&'static mut [u64]>,
+    bitmap_base: u64,
+    bitmap_hint: usize,
+    bitmap_free: u64,
 }
 
 impl FrameAllocator {
@@ -136,7 +143,45 @@ impl FrameAllocator {
             recycled_count: 0,
             allocated_frames: 0,
             total_frames: 0,
+            bitmap: None,
+            bitmap_base: 0,
+            bitmap_hint: 0,
+            bitmap_free: 0,
         }
+    }
+
+    /// Physical span `[base, end)` covered by every region (issued or not).
+    pub fn span(&self) -> (u64, u64) {
+        let mut base = u64::MAX;
+        let mut end = 0;
+        for i in 0..self.region_count {
+            base = base.min(self.region_starts[i]);
+            end = end.max(self.regions[i].start + self.regions[i].len);
+        }
+        if base > end { (0, 0) } else { (base, end) }
+    }
+
+    /// Switch recycling to a zeroed bitmap covering `span()`. Frames already in
+    /// the fixed stack migrate into it. Rejected if too small or already enabled.
+    pub fn enable_bitmap(&mut self, bitmap: &'static mut [u64]) -> bool {
+        let (base, end) = self.span();
+        let frames = (end - base) / PAGE_SIZE;
+        if self.bitmap.is_some() || (bitmap.len() as u64) * 64 < frames {
+            return false;
+        }
+        bitmap.iter_mut().for_each(|w| *w = 0);
+        self.bitmap_base = base;
+        self.bitmap = Some(bitmap);
+        self.bitmap_hint = 0;
+        self.bitmap_free = 0;
+        let pending = self.recycled_count;
+        self.recycled_count = 0;
+        for i in 0..pending {
+            let addr = self.recycled[i];
+            self.allocated_frames += 1;
+            self.try_dealloc_frame(PhysFrame::from_raw(addr));
+        }
+        true
     }
 
     /// Initialize from `BootInfo`, clamping all usable ranges to >= 1 MiB and 4 KiB alignment.
@@ -199,6 +244,23 @@ impl FrameAllocator {
 
     /// Allocate a single 4 KiB physical frame.
     pub fn alloc_frame(&mut self) -> Option<PhysFrame> {
+        if self.bitmap_free > 0 {
+            if let Some(bm) = self.bitmap.as_deref_mut() {
+                let mut i = self.bitmap_hint;
+                while i < bm.len() && bm[i] == 0 {
+                    i += 1;
+                }
+                if i < bm.len() {
+                    let bit = bm[i].trailing_zeros() as u64;
+                    bm[i] &= bm[i] - 1;
+                    self.bitmap_hint = i;
+                    self.bitmap_free -= 1;
+                    self.allocated_frames += 1;
+                    let addr = self.bitmap_base + (i as u64 * 64 + bit) * PAGE_SIZE;
+                    return Some(PhysFrame::from_raw(addr));
+                }
+            }
+        }
         if self.recycled_count > 0 {
             self.recycled_count -= 1;
             let addr = self.recycled[self.recycled_count];
@@ -257,7 +319,28 @@ impl FrameAllocator {
     }
 
     fn try_dealloc_frame(&mut self, frame: PhysFrame) -> bool {
-        if frame.addr % PAGE_SIZE != 0 || self.recycled_count == MAX_RECYCLED_FRAMES {
+        if frame.addr % PAGE_SIZE != 0 {
+            return false;
+        }
+        if self.bitmap.is_some() {
+            let issued = (0..self.region_count)
+                .any(|i| self.region_starts[i] <= frame.addr && frame.addr < self.regions[i].start);
+            let Some(index) = frame.addr.checked_sub(self.bitmap_base) else {
+                return false;
+            };
+            let index = (index / PAGE_SIZE) as usize;
+            let bm = self.bitmap.as_deref_mut().expect("checked bitmap");
+            let (word, bit) = (index / 64, 1u64 << (index % 64));
+            if !issued || word >= bm.len() || bm[word] & bit != 0 {
+                return false;
+            }
+            bm[word] |= bit;
+            self.bitmap_hint = self.bitmap_hint.min(word);
+            self.bitmap_free += 1;
+            self.allocated_frames -= 1;
+            return true;
+        }
+        if self.recycled_count == MAX_RECYCLED_FRAMES {
             return false;
         }
         for i in 0..self.recycled_count {
@@ -365,6 +448,18 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
     let heap_bytes = (heap_pages * PAGE_SIZE) as usize;
     HEAP_RESERVED_START.store(heap_base.addr, Ordering::Release);
     HEAP_RESERVED_END.store(heap_base.addr + heap_pages * PAGE_SIZE, Ordering::Release);
+    // Unbounded O(1) frame recycling: one bit per frame across the RAM span.
+    let (span_base, span_end) = alloc.span();
+    let words = ((span_end - span_base) / PAGE_SIZE).div_ceil(64);
+    let bitmap_pages = (words * 8).div_ceil(PAGE_SIZE);
+    if let Some(bitmap) = alloc.alloc_contiguous(bitmap_pages) {
+        // SAFETY: `bitmap` is `bitmap_pages` freshly issued, identity-mapped,
+        // contiguous frames owned exclusively by the allocator for the kernel's
+        // lifetime; `words * 8 <= bitmap_pages * PAGE_SIZE`, and u64 alignment holds.
+        let slice =
+            unsafe { core::slice::from_raw_parts_mut(bitmap.addr as *mut u64, words as usize) };
+        alloc.enable_bitmap(slice);
+    }
     drop(alloc);
 
     // SAFETY: Under UEFI identity mapping, `heap_base.addr` is directly writable
@@ -416,6 +511,23 @@ pub fn zero_frame(frame: PhysFrame) {
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = frame;
+}
+
+/// Copy all 4 KiB of `src` into `dst` (private copy-on-write break).
+pub fn copy_frame(dst: PhysFrame, src: PhysFrame) -> Result<(), &'static str> {
+    if dst == src || !frame_write_admitted(dst) || !src.addr.is_multiple_of(PAGE_SIZE) {
+        return Err("copy_frame rejected aliased, misaligned or kernel-reserved frame");
+    }
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    // SAFETY: both frames are distinct, 4 KiB-aligned identity-mapped RAM; caller owns `dst`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            src.addr as *const u8,
+            dst.addr as *mut u8,
+            PAGE_SIZE as usize,
+        );
+    }
+    Ok(())
 }
 
 /// Copy `data` into `frame` at byte `offset` (must fit within `PAGE_SIZE`).
@@ -612,6 +724,13 @@ impl FreeListHeap {
     }
 }
 
+static HEAP_IN_USE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Bytes currently allocated from the kernel heap (requested sizes).
+pub fn heap_in_use() -> usize {
+    HEAP_IN_USE.load(Ordering::Relaxed)
+}
+
 pub struct LockedHeap(SpinLock<FreeListHeap>);
 
 impl LockedHeap {
@@ -630,10 +749,15 @@ impl LockedHeap {
 // SAFETY: LockedHeap serializes all allocations/deallocations via SpinLock.
 unsafe impl GlobalAlloc for LockedHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.0.lock().alloc(layout)
+        let p = self.0.lock().alloc(layout);
+        if !p.is_null() {
+            HEAP_IN_USE.fetch_add(layout.size(), Ordering::Relaxed);
+        }
+        p
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        HEAP_IN_USE.fetch_sub(layout.size(), Ordering::Relaxed);
         // SAFETY: Caller upholds GlobalAlloc::dealloc contract.
         unsafe { self.0.lock().dealloc(ptr, layout) };
     }
@@ -654,6 +778,42 @@ mod tests {
         zero_frame(frame);
         assert!(write_frame(frame, 0, &[1]).is_err());
         assert!(write_frame(frame, PAGE_SIZE as usize, &[1]).is_err());
+    }
+
+    #[test]
+    fn bitmap_recycling_reclaims_beyond_fixed_stack_and_rejects_duplicates() {
+        let mut info = BootInfo::empty();
+        let n = (MAX_RECYCLED_FRAMES as u64) * 3;
+        info.push_usable_region(0x20_0000, n * PAGE_SIZE);
+        info.push_usable_region(0x100_0000_0000, 64 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::empty();
+        alloc.init_from_boot_info(&info);
+        let pre = alloc.alloc_frame().unwrap();
+        alloc.dealloc_frame(pre); // sits in the fixed stack, must migrate
+        let (base, end) = alloc.span();
+        let words = ((end - base) / PAGE_SIZE).div_ceil(64) as usize;
+        assert!(!alloc.enable_bitmap(Box::leak(vec![0u64; words - 1].into_boxed_slice())));
+        assert!(alloc.enable_bitmap(Box::leak(vec![u64::MAX; words].into_boxed_slice())));
+        assert_eq!(alloc.allocated_frames(), 0);
+        let frames: Vec<_> = (0..n).map(|_| alloc.alloc_frame().unwrap()).collect();
+        assert!(alloc.alloc_frame().unwrap().addr >= 0x100_0000_0000);
+        assert_eq!(alloc.allocated_frames(), n + 1);
+        for &f in &frames {
+            alloc.dealloc_frame(f);
+        }
+        assert_eq!(alloc.allocated_frames(), 1, "every frame reclaimed");
+        alloc.dealloc_frame(frames[7]);
+        alloc.dealloc_frame(PhysFrame::from_raw(0x20_0000 + n * PAGE_SIZE + PAGE_SIZE));
+        assert_eq!(alloc.allocated_frames(), 1, "duplicate/unissued ignored");
+        let mut again: Vec<_> = (0..n).map(|_| alloc.alloc_frame().unwrap().addr).collect();
+        again.sort();
+        again.dedup();
+        assert_eq!(again.len() as u64, n, "no frame issued twice");
+        assert!(
+            again
+                .iter()
+                .all(|&a| a >= 0x20_0000 && a < 0x20_0000 + n * PAGE_SIZE)
+        );
     }
 
     #[test]

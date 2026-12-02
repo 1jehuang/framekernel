@@ -1173,7 +1173,7 @@ impl ProcessContext {
         // unmap any already-present pages so #PF faults in the new VMA cleanly.
         if (flags & MAP_FIXED) != 0 && pages <= 512 {
             for i in 0..pages {
-                if let Some(old) = paging::unmap_4k(base + i * PAGE_SIZE) {
+                if let Some(old) = paging::unmap_owned_4k(base + i * PAGE_SIZE) {
                     mm::dealloc_frame(old);
                 }
             }
@@ -1212,8 +1212,19 @@ impl ProcessContext {
         let end = (addr.saturating_add(len).saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
         let mut page = start;
         while page < end {
-            if let Some(frame) = paging::unmap_4k(page) {
-                let _ = paging::map_4k(page, frame, new_flags);
+            if let Some((frame, shared)) = paging::unmap_4k_entry(page) {
+                if !shared {
+                    let _ = paging::map_4k(page, frame, new_flags);
+                } else if new_flags.0 & hal::paging::FLAG_WRITABLE == 0 {
+                    let _ = paging::map_4k_shared(page, frame, new_flags);
+                } else if let Some(private) = mm::alloc_frame() {
+                    // Break sharing: never make a cross-tenant cache frame writable.
+                    if mm::copy_frame(private, frame).is_err()
+                        || paging::map_4k(page, private, new_flags).is_err()
+                    {
+                        mm::dealloc_frame(private);
+                    }
+                }
             }
             page += PAGE_SIZE;
         }
@@ -1233,7 +1244,7 @@ impl ProcessContext {
             return -EINVAL;
         };
         for i in 0..pages {
-            if let Some(frame) = paging::unmap_4k(addr + i * PAGE_SIZE) {
+            if let Some(frame) = paging::unmap_owned_4k(addr + i * PAGE_SIZE) {
                 mm::dealloc_frame(frame);
             }
         }
@@ -2098,8 +2109,17 @@ impl ProcessContext {
 static CURRENT_PROC: SpinLock<Option<ProcessContext>> = SpinLock::new(None);
 /// Host-wide zero-copy read-only CAS page cache: `(Arc_data_ptr, file_offset) -> PhysFrame`.
 /// Shared across all tenants and isolated PML4s for `USER_RX` `.so`/`.rlib` pages.
-static SHARED_RO_PAGES: SpinLock<alloc::collections::BTreeMap<(usize, usize), mm::PhysFrame>> =
-    SpinLock::new(alloc::collections::BTreeMap::new());
+/// Each entry pins its source `Arc` so the address key can never be reused by
+/// a different file's bytes while the cached frame is live.
+#[allow(clippy::type_complexity)]
+static SHARED_RO_PAGES: SpinLock<
+    alloc::collections::BTreeMap<(usize, usize), (mm::PhysFrame, Arc<[u8]>)>,
+> = SpinLock::new(alloc::collections::BTreeMap::new());
+
+/// Frames held by the cross-tenant shared read-only page cache.
+pub fn shared_ro_frames() -> usize {
+    SHARED_RO_PAGES.lock().len()
+}
 
 /// Install the active `ProcessContext` before entering Ring 3.
 pub fn set_current_process(proc: ProcessContext) {
@@ -2114,32 +2134,7 @@ pub fn take_current_process() -> Option<ProcessContext> {
 /// Demand-paging `#PF` handler registered with `hal::trap::set_page_fault_handler`.
 /// Faults in a single 4 KiB page from the matching `Vma` on first touch.
 pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
-    let ok = handle_page_fault_inner(cr2, err);
-    if !ok {
-        let guard = CURRENT_PROC.lock();
-        if let Some(p) = guard.as_ref() {
-            let mapped = paging::translate(cr2 & !(PAGE_SIZE - 1)).is_some();
-            hal::kprintln!(
-                "[pf-diag] pid={} tid={} cr2={:#x} err={:#x} mapped={} alloc_frames={}",
-                p.pid,
-                p.active_tid,
-                cr2,
-                err,
-                mapped,
-                mm::frame_stats().0
-            );
-            for v in p.vmas.iter().filter(|v| cr2 >= v.start && cr2 < v.end) {
-                hal::kprintln!(
-                    "[pf-diag]   vma {:#x}-{:#x} flags={:#x} file={}",
-                    v.start,
-                    v.end,
-                    v.flags.0,
-                    v.file_data.is_some()
-                );
-            }
-        }
-    }
-    ok
+    handle_page_fault_inner(cr2, err)
 }
 
 fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
@@ -2148,7 +2143,6 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
     }
     let guard = CURRENT_PROC.lock();
     let Some(proc) = guard.as_ref() else {
-        hal::kprintln!("[pf-diag] cr2={:#x} no current proc", cr2);
         return false;
     };
     let Some(vma) = proc
@@ -2196,8 +2190,8 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
             let file_pos = (vma.file_off + (page - vma.start)) as usize;
             let key = (data.as_ptr() as usize, file_pos);
             let mut cache = SHARED_RO_PAGES.lock();
-            if let Some(&shared_frame) = cache.get(&key) {
-                return paging::map_4k(page, shared_frame, vma.flags).is_ok();
+            if let Some(&(shared_frame, _)) = cache.get(&key) {
+                return paging::map_4k_shared(page, shared_frame, vma.flags).is_ok();
             }
             if let Some(frame) = mm::alloc_frame() {
                 mm::zero_frame(frame);
@@ -2205,8 +2199,8 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
                     let copy_len = (data.len() - file_pos).min(PAGE_SIZE as usize);
                     let _ = mm::write_frame(frame, 0, &data[file_pos..file_pos + copy_len]);
                 }
-                if paging::map_4k(page, frame, vma.flags).is_ok() {
-                    cache.insert(key, frame);
+                if paging::map_4k_shared(page, frame, vma.flags).is_ok() {
+                    cache.insert(key, (frame, data.clone()));
                     return true;
                 }
                 mm::dealloc_frame(frame);
@@ -2596,6 +2590,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
         Ok(l) => l,
         Err(_) => {
             paging::switch_pml4(parent_pml4);
+            let _ = paging::destroy_user_pml4(child_pml4);
             set_current_process(parent);
             return SyscallAction::Return(-8); // -ENOEXEC
         }
@@ -2615,6 +2610,8 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     let mut executed = take_current_process().expect("executed child context");
     executed.close_all_fds();
     paging::switch_pml4(parent_pml4);
+    let _ = paging::destroy_user_pml4(child_pml4);
+
     parent.vfs = executed.vfs;
     if parent.vfork_caller.is_some() {
         // A successful exec never returns to the old child's instruction stream.

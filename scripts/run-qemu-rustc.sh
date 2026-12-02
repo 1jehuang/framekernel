@@ -7,7 +7,7 @@ cd "$ROOT"
 "$ROOT/scripts/build-usertests.sh"
 "$ROOT/scripts/build-rustc-rootfs.sh"
 
-features=(); ram=2560M; disk=1G; wall=180
+features=(); ram=6144M; disk=1G; wall=180
 if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
   features=(--features jcode-workload); ram=16G; disk=4G; wall=1800
 fi
@@ -47,7 +47,8 @@ for marker in \
   'fork acceptance: child write isolated and status reaped' \
   'spawn acceptance: Command::output cargo --version passed' \
   'linked std acceptance: compile + link + run + exact result passed' \
-  'offline Cargo acceptance: path dependency + build.rs + executable + exact result passed'; do
+  'offline Cargo acceptance: path dependency + build.rs + executable + exact result passed' \
+  'scripted acceptance 20-cargo-test passed'; do
   if ! grep -Fq "$marker" "$SERIAL_LOG"; then
     echo "Missing mandatory acceptance marker: $marker" >&2
     exit 1

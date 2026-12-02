@@ -7,6 +7,9 @@ pub const FLAG_WRITABLE: u64 = 1 << 1;
 pub const FLAG_USER: u64 = 1 << 2;
 pub const FLAG_HUGE: u64 = 1 << 7;
 pub const FLAG_NO_EXECUTE: u64 = 1 << 63;
+/// Software (AVL) bit: leaf frame is owned by a cross-address-space cache, not
+/// by this page table. Teardown and `unmap_owned_4k` never free such frames.
+pub const FLAG_SHARED: u64 = 1 << 9;
 
 /// Page mapping flags with explicit W^X check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,118 +163,120 @@ mod x86_64 {
         new_frame.addr
     }
 
-    unsafe fn next_table_or_alloc(
-        table_phys: u64,
-        index: usize,
-        intermediate_flags: u64,
-    ) -> Result<u64, &'static str> {
-        // SAFETY: `table_phys` is a valid 4 KiB page table under identity mapping.
-        let entries = unsafe { core::slice::from_raw_parts_mut(table_phys as *mut u64, 512) };
-        let entry = entries[index];
-        if (entry & FLAG_PRESENT) != 0 {
-            if (entry & FLAG_HUGE) != 0 {
-                return Err("cannot descend into huge page");
-            }
-            // Ensure intermediate permissions allow USER/WRITABLE if requested.
-            entries[index] = entry | intermediate_flags;
-            return Ok(entry & ADDR_MASK);
+    /// Identity-mapped hardware page-table memory for the shared safe walker.
+    pub(super) struct ActiveTables;
+    impl walk::TableMemory for ActiveTables {
+        fn read(&self, table: u64, index: usize) -> u64 {
+            // SAFETY: the walker only passes the active root, a table taken from a
+            // present non-huge entry, or a fresh table; index < 512 by construction.
+            unsafe { (table as *const u64).add(index & 511).read_volatile() }
         }
-        let frame = mm::alloc_frame().ok_or("OOM allocating page table")?;
-        // SAFETY: Newly allocated 4 KiB frame is exclusively ours; zero it before linking.
-        unsafe {
-            core::ptr::write_bytes(frame.addr as *mut u8, 0, PAGE_SIZE as usize);
+        fn write(&mut self, table: u64, index: usize, entry: u64) {
+            // SAFETY: as for `read`; the caller holds the only mutator of the active tree.
+            unsafe { (table as *mut u64).add(index & 511).write_volatile(entry) }
         }
-        entries[index] = frame.addr | FLAG_PRESENT | FLAG_WRITABLE | intermediate_flags;
-        Ok(frame.addr)
+        fn alloc_table(&mut self) -> Option<u64> {
+            let frame = mm::alloc_frame()?;
+            // SAFETY: newly allocated frame is exclusively ours; zero it before linking.
+            unsafe { core::ptr::write_bytes(frame.addr as *mut u8, 0, PAGE_SIZE as usize) };
+            Some(frame.addr)
+        }
     }
 
     /// Map a 4 KiB virtual page to `frame` in the active address space.
     pub fn map_4k(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<(), &'static str> {
-        let leaf = checked_leaf_4k(vaddr, frame, flags)?;
+        checked_leaf_4k(vaddr, frame, flags)?;
         if mm::is_kernel_reserved_frame(frame) {
             return Err("kernel-reserved frame cannot be mapped");
         }
         if fork_mapping_locked(read_cr3()) {
             return Err("serialized child mappings are immutable");
         }
-        let user_bit = flags.0 & FLAG_USER;
-        let p4 = read_cr3();
-        // SAFETY: Active CR3 is a valid kernel-owned PML4.
-        unsafe {
-            let p3 = next_table_or_alloc(p4, p4_index(vaddr), user_bit)?;
-            let p2 = next_table_or_alloc(p3, p3_index(vaddr), user_bit)?;
-            let p1 = next_table_or_alloc(p2, p2_index(vaddr), user_bit)?;
-            let pt = core::slice::from_raw_parts_mut(p1 as *mut u64, 512);
-            pt[p1_index(vaddr)] = leaf;
-        }
+        walk::map_4k_in(&mut ActiveTables, read_cr3(), vaddr, frame, flags)?;
         flush_tlb(vaddr);
+        Ok(())
+    }
+
+    /// Map a cache-owned frame; the leaf carries `FLAG_SHARED`.
+    pub fn map_4k_shared(
+        vaddr: u64,
+        frame: PhysFrame,
+        flags: PageFlags,
+    ) -> Result<(), &'static str> {
+        if mm::is_kernel_reserved_frame(frame) {
+            return Err("kernel-reserved frame cannot be mapped");
+        }
+        if fork_mapping_locked(read_cr3()) {
+            return Err("serialized child mappings are immutable");
+        }
+        walk::map_4k_soft_in(
+            &mut ActiveTables,
+            read_cr3(),
+            vaddr,
+            frame,
+            flags,
+            FLAG_SHARED,
+        )?;
+        flush_tlb(vaddr);
+        Ok(())
+    }
+
+    /// Unmap and return `(frame, shared)`.
+    pub fn unmap_4k_entry(vaddr: u64) -> Option<(PhysFrame, bool)> {
+        if fork_mapping_locked(read_cr3()) {
+            return None;
+        }
+        let e = walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), vaddr)?;
+        flush_tlb(vaddr);
+        Some((PhysFrame::new(e & walk::ADDR)?, e & FLAG_SHARED != 0))
+    }
+
+    /// Free every user leaf (except `FLAG_SHARED`), every user table and the root.
+    pub fn destroy_user_pml4(root: u64) -> Result<(), &'static str> {
+        let root = root & ADDR_MASK;
+        if root == read_cr3() || SERIAL_CHILD.load(Ordering::Acquire) == root || root == 0 {
+            return Err("cannot destroy active or serialized-fork address space");
+        }
+        fn free_level(table: u64, level: usize) {
+            for i in 0..512 {
+                // SAFETY: `table` is a live, no-longer-active user page table frame.
+                let e = unsafe { (table as *const u64).add(i).read_volatile() };
+                if e & FLAG_PRESENT == 0 {
+                    continue;
+                }
+                if level > 1 && e & FLAG_HUGE == 0 {
+                    free_level(e & ADDR_MASK, level - 1);
+                } else if level == 1 && e & FLAG_SHARED == 0 {
+                    mm::dealloc_frame(PhysFrame::from_raw(e & ADDR_MASK));
+                }
+            }
+            mm::dealloc_frame(PhysFrame::from_raw(table));
+        }
+        // Slot 0 is the shared kernel identity map; slots 1..256 are user space.
+        for slot in 1..256 {
+            // SAFETY: `root` is an inactive PML4 frame created by `create_user_pml4`.
+            let e = unsafe { (root as *const u64).add(slot).read_volatile() };
+            if e & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT | FLAG_USER && e & FLAG_HUGE == 0 {
+                free_level(e & ADDR_MASK, 3);
+            }
+        }
+        mm::dealloc_frame(PhysFrame::from_raw(root));
         Ok(())
     }
 
     /// Unmap a 4 KiB virtual page in the active address space and return its mapped frame.
     pub fn unmap_4k(vaddr: u64) -> Option<PhysFrame> {
-        if !is_canonical_address(vaddr) || vaddr % PAGE_SIZE != 0 || fork_mapping_locked(read_cr3())
-        {
+        if fork_mapping_locked(read_cr3()) {
             return None;
         }
-        let p4 = read_cr3();
-        // SAFETY: Walking present entries of the active 4-level page table.
-        unsafe {
-            let e4 = *(p4 as *const u64).add(p4_index(vaddr));
-            if (e4 & FLAG_PRESENT) == 0 {
-                return None;
-            }
-            let e3 = *((e4 & ADDR_MASK) as *const u64).add(p3_index(vaddr));
-            if (e3 & FLAG_PRESENT) == 0 || (e3 & FLAG_HUGE) != 0 {
-                return None;
-            }
-            let e2 = *((e3 & ADDR_MASK) as *const u64).add(p2_index(vaddr));
-            if (e2 & FLAG_PRESENT) == 0 || (e2 & FLAG_HUGE) != 0 {
-                return None;
-            }
-            let p1_entry = ((e2 & ADDR_MASK) as *mut u64).add(p1_index(vaddr));
-            let e1 = *p1_entry;
-            if (e1 & FLAG_PRESENT) == 0 {
-                return None;
-            }
-            *p1_entry = 0;
-            flush_tlb(vaddr);
-            PhysFrame::new(e1 & ADDR_MASK)
-        }
+        let pa = walk::unmap_4k_in(&mut ActiveTables, read_cr3(), vaddr)?;
+        flush_tlb(vaddr);
+        PhysFrame::new(pa)
     }
 
-    /// Translate a 4 KiB virtual address in the active address space to its physical address.
+    /// Translate a virtual address in the active address space to its physical address.
     pub fn translate(vaddr: u64) -> Option<u64> {
-        if !is_canonical_address(vaddr) {
-            return None;
-        }
-        let p4 = read_cr3();
-        // SAFETY: Walking present entries of the active 4-level page table.
-        unsafe {
-            let e4 = *(p4 as *const u64).add(p4_index(vaddr));
-            if (e4 & FLAG_PRESENT) == 0 {
-                return None;
-            }
-            let e3 = *((e4 & ADDR_MASK) as *const u64).add(p3_index(vaddr));
-            if (e3 & FLAG_PRESENT) == 0 {
-                return None;
-            }
-            if (e3 & FLAG_HUGE) != 0 {
-                return Some((e3 & 0x000F_FFFF_C000_0000) | (vaddr & 0x3FFF_FFFF));
-            }
-            let e2 = *((e3 & ADDR_MASK) as *const u64).add(p2_index(vaddr));
-            if (e2 & FLAG_PRESENT) == 0 {
-                return None;
-            }
-            if (e2 & FLAG_HUGE) != 0 {
-                return Some((e2 & 0x000F_FFFF_FFE0_0000) | (vaddr & 0x1F_FFFF));
-            }
-            let e1 = *((e2 & ADDR_MASK) as *const u64).add(p1_index(vaddr));
-            if (e1 & FLAG_PRESENT) == 0 {
-                return None;
-            }
-            Some((e1 & ADDR_MASK) | (vaddr & 0xFFF))
-        }
+        walk::translate_in(&ActiveTables, read_cr3(), vaddr)
     }
 
     /// Self-test: map a fresh frame at a high virtual address, write/read through it,
@@ -445,6 +450,51 @@ pub fn unmap_4k(vaddr: u64) -> Option<PhysFrame> {
     }
 }
 
+/// Map a frame owned by a cross-tenant cache (never freed by unmap/teardown).
+pub fn map_4k_shared(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<(), &'static str> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::map_4k_shared(vaddr, frame, flags)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (vaddr, frame, flags);
+        Err("page mappings are unavailable on hosted targets")
+    }
+}
+
+/// Unmap a 4 KiB page, returning its frame and whether it is cache-owned (`FLAG_SHARED`).
+pub fn unmap_4k_entry(vaddr: u64) -> Option<(PhysFrame, bool)> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::unmap_4k_entry(vaddr)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = vaddr;
+        None
+    }
+}
+
+/// Unmap a 4 KiB page and return its frame only if this address space owns it.
+pub fn unmap_owned_4k(vaddr: u64) -> Option<PhysFrame> {
+    unmap_4k_entry(vaddr).and_then(|(f, shared)| (!shared).then_some(f))
+}
+
+/// Release an inactive user address space: private leaves, tables and root.
+/// Frames mapped with `map_4k_shared` stay owned by their cache.
+pub fn destroy_user_pml4(root: u64) -> Result<(), &'static str> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::destroy_user_pml4(root)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = root;
+        Err("page tables are unavailable on hosted targets")
+    }
+}
+
 /// Translate a virtual address in the active address space to its physical address.
 pub fn translate(vaddr: u64) -> Option<u64> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -479,6 +529,165 @@ pub fn switch_pml4(pml4_phys: u64) {
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         let _ = pml4_phys;
+    }
+}
+
+/// Safe, memory-model-generic 4-level walker used by the production `map_4k`,
+/// `unmap_4k` and `translate`. The x86 backend supplies identity-mapped table
+/// access, Kani harnesses supply a bounded model memory, and both run this exact code.
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+pub(crate) mod walk {
+    use super::*;
+    pub(crate) const ADDR: u64 = 0x000f_ffff_ffff_f000;
+
+    /// Page-table frame access. `read`/`write` are only called on `root` or on a
+    /// table address taken from a present, non-huge entry, or returned by `alloc_table`.
+    pub(crate) trait TableMemory {
+        fn read(&self, table: u64, index: usize) -> u64;
+        fn write(&mut self, table: u64, index: usize, entry: u64);
+        /// A fresh, exclusively owned, zero-filled table frame.
+        fn alloc_table(&mut self) -> Option<u64>;
+    }
+
+    fn next_or_alloc<M: TableMemory>(
+        m: &mut M,
+        table: u64,
+        index: usize,
+        user_bit: u64,
+    ) -> Result<u64, &'static str> {
+        let entry = m.read(table, index);
+        if entry & FLAG_PRESENT != 0 {
+            if entry & FLAG_HUGE != 0 {
+                return Err("cannot descend into huge page");
+            }
+            // Promote USER on the ancestor if a user leaf is being installed.
+            if entry & user_bit != user_bit {
+                m.write(table, index, entry | user_bit);
+            }
+            return Ok(entry & ADDR);
+        }
+        let fresh = m.alloc_table().ok_or("OOM allocating page table")?;
+        m.write(
+            table,
+            index,
+            fresh | FLAG_PRESENT | FLAG_WRITABLE | user_bit,
+        );
+        Ok(fresh)
+    }
+
+    /// Admit and install a 4 KiB leaf under `root`. Replaces an existing 4K leaf.
+    pub(crate) fn map_4k_in<M: TableMemory>(
+        m: &mut M,
+        root: u64,
+        vaddr: u64,
+        frame: PhysFrame,
+        flags: PageFlags,
+    ) -> Result<(), &'static str> {
+        map_4k_soft_in(m, root, vaddr, frame, flags, 0)
+    }
+
+    /// `map_4k_in` plus software-only leaf bits (`FLAG_SHARED`).
+    pub(crate) fn map_4k_soft_in<M: TableMemory>(
+        m: &mut M,
+        root: u64,
+        vaddr: u64,
+        frame: PhysFrame,
+        flags: PageFlags,
+        soft: u64,
+    ) -> Result<(), &'static str> {
+        if soft & !FLAG_SHARED != 0 {
+            return Err("unsupported software leaf bits");
+        }
+        let leaf = checked_leaf_4k(vaddr, frame, flags)? | soft;
+        let user_bit = flags.0 & FLAG_USER;
+        let p3 = next_or_alloc(m, root, p4_index(vaddr), user_bit)?;
+        let p2 = next_or_alloc(m, p3, p3_index(vaddr), user_bit)?;
+        let p1 = next_or_alloc(m, p2, p2_index(vaddr), user_bit)?;
+        m.write(p1, p1_index(vaddr), leaf);
+        Ok(())
+    }
+
+    /// Remove a present 4 KiB leaf and return its frame address.
+    pub(crate) fn unmap_4k_in<M: TableMemory>(m: &mut M, root: u64, vaddr: u64) -> Option<u64> {
+        unmap_4k_entry_in(m, root, vaddr).map(|e| e & ADDR)
+    }
+
+    /// Remove a present 4 KiB leaf and return the whole former entry.
+    pub(crate) fn unmap_4k_entry_in<M: TableMemory>(
+        m: &mut M,
+        root: u64,
+        vaddr: u64,
+    ) -> Option<u64> {
+        if !is_canonical_address(vaddr) || vaddr & 4095 != 0 {
+            return None;
+        }
+        let mut table = root;
+        for idx in [p4_index(vaddr), p3_index(vaddr), p2_index(vaddr)] {
+            let e = m.read(table, idx);
+            if e & FLAG_PRESENT == 0 || e & FLAG_HUGE != 0 {
+                return None;
+            }
+            table = e & ADDR;
+        }
+        let e1 = m.read(table, p1_index(vaddr));
+        if e1 & FLAG_PRESENT == 0 {
+            return None;
+        }
+        m.write(table, p1_index(vaddr), 0);
+        Some(e1)
+    }
+
+    /// Effective translation: physical address and permissions ANDed (U, W) or
+    /// ORed (NX) across every level, as the MMU computes them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Translation {
+        pub phys: u64,
+        pub user: bool,
+        pub writable: bool,
+        pub no_execute: bool,
+    }
+
+    pub(crate) fn lookup_in<M: TableMemory>(m: &M, root: u64, vaddr: u64) -> Option<Translation> {
+        if !is_canonical_address(vaddr) {
+            return None;
+        }
+        let mut and_bits = FLAG_USER | FLAG_WRITABLE;
+        let mut nx = false;
+        let mut table = root;
+        let idx = [
+            p4_index(vaddr),
+            p3_index(vaddr),
+            p2_index(vaddr),
+            p1_index(vaddr),
+        ];
+        for (level, &i) in idx.iter().enumerate() {
+            let e = m.read(table, i);
+            if e & FLAG_PRESENT == 0 {
+                return None;
+            }
+            and_bits &= e;
+            nx |= e & FLAG_NO_EXECUTE != 0;
+            let huge_mask = match level {
+                1 if e & FLAG_HUGE != 0 => Some(0x3FFF_FFFFu64),
+                2 if e & FLAG_HUGE != 0 => Some(0x1F_FFFFu64),
+                3 => Some(0xFFFu64),
+                _ => None,
+            };
+            if let Some(off) = huge_mask {
+                return Some(Translation {
+                    phys: (e & ADDR & !off) | (vaddr & off),
+                    user: and_bits & FLAG_USER != 0,
+                    writable: and_bits & FLAG_WRITABLE != 0,
+                    no_execute: nx,
+                });
+            }
+            table = e & ADDR;
+        }
+        None
+    }
+
+    pub(crate) fn translate_in<M: TableMemory>(m: &M, root: u64, vaddr: u64) -> Option<u64> {
+        lookup_in(m, root, vaddr).map(|t| t.phys)
     }
 }
 
@@ -910,7 +1119,165 @@ mod tests {
 
 #[cfg(kani)]
 mod mapping_proofs {
+    use super::walk::*;
     use super::*;
+
+    /// Bounded model: `N` table frames at 0x1000*(k+1). Frame 0 is the root.
+    /// Any access to a non-table address is a proof failure, so the walker is
+    /// proved never to treat a data frame (or arbitrary entry bits) as a table.
+    const N: usize = 7;
+    const C: usize = 8;
+    /// Sparse cells: unwritten entries read as zero (fresh tables are zeroed).
+    struct Model {
+        key: [(u64, usize); C],
+        val: [u64; C],
+        n: usize,
+        used: usize,
+    }
+    impl Model {
+        fn new() -> Self {
+            Self {
+                key: [(0, 0); C],
+                val: [0; C],
+                n: 0,
+                used: 1,
+            }
+        }
+        fn check(&self, table: u64, index: usize) {
+            assert!(table % 4096 == 0 && table >= 0x1000);
+            assert!(table / 0x1000 <= self.used as u64 && index < 512);
+        }
+    }
+    impl TableMemory for Model {
+        fn read(&self, table: u64, index: usize) -> u64 {
+            self.check(table, index);
+            let mut k = 0;
+            while k < self.n {
+                if self.key[k] == (table, index) {
+                    return self.val[k];
+                }
+                k += 1;
+            }
+            0
+        }
+        fn write(&mut self, table: u64, index: usize, entry: u64) {
+            self.check(table, index);
+            let mut k = 0;
+            while k < self.n {
+                if self.key[k] == (table, index) {
+                    self.val[k] = entry;
+                    return;
+                }
+                k += 1;
+            }
+            assert!(self.n < C);
+            self.key[self.n] = (table, index);
+            self.val[self.n] = entry;
+            self.n += 1;
+        }
+        fn alloc_table(&mut self) -> Option<u64> {
+            if self.used == N || kani::any() {
+                return None; // nondeterministic OOM at every allocation
+            }
+            self.used += 1;
+            Some(0x1000 * self.used as u64)
+        }
+    }
+    const ROOT: u64 = 0x1000;
+
+    /// Data frames are outside the table pool (ownership precondition).
+    fn any_data_frame() -> PhysFrame {
+        let pa: u64 = kani::any();
+        kani::assume(pa > 0x1000 * N as u64);
+        PhysFrame::from_raw(pa)
+    }
+
+    fn any_page() -> u64 {
+        let va: u64 = kani::any();
+        kani::assume(va & 4095 == 0);
+        va
+    }
+
+    /// @proves_module:paging
+    /// Production `walk::map_4k_in` (used by `paging::map_4k`): on success the
+    /// requested page translates to exactly the frame with effective W^X, U iff
+    /// requested, and no other page becomes mapped. On failure nothing is mapped.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_map_4k_exact_effect_and_wx() {
+        let mut m = Model::new();
+        let va = any_page();
+        let frame = any_data_frame();
+        let flags = PageFlags(kani::any());
+        let off: u64 = kani::any::<u64>() & 4095;
+        let other: u64 = kani::any();
+        kani::assume(other >> 12 != va >> 12);
+        let r = map_4k_in(&mut m, ROOT, va, frame, flags);
+        assert_eq!(lookup_in(&m, ROOT, other), None);
+        match r {
+            Ok(()) => {
+                let t = lookup_in(&m, ROOT, va | off).unwrap();
+                assert_eq!(t.phys, frame.addr | off);
+                assert!(!(t.writable && !t.no_execute), "effective W^X");
+                assert_eq!(t.user, flags.0 & FLAG_USER != 0);
+                assert_eq!(t.writable, flags.0 & FLAG_WRITABLE != 0);
+                if t.user {
+                    assert!(crate::uaccess::is_valid_user_range(va, 4096));
+                }
+            }
+            Err(_) => assert_eq!(lookup_in(&m, ROOT, va | off), None),
+        }
+    }
+
+    /// @proves_module:paging
+    /// Non-interference: installing a second mapping (possibly sharing ancestor
+    /// tables) never changes the frame or the W/NX permissions of an existing one,
+    /// and a kernel mapping never becomes user-accessible because of a user map.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_map_4k_preserves_other_mappings() {
+        let mut m = Model::new();
+        let (va1, f1, fl1) = (any_page(), any_data_frame(), PageFlags(kani::any()));
+        kani::assume(map_4k_in(&mut m, ROOT, va1, f1, fl1).is_ok());
+        let before = lookup_in(&m, ROOT, va1).unwrap();
+        let va2 = any_page();
+        kani::assume(va2 != va1);
+        let _ = map_4k_in(&mut m, ROOT, va2, any_data_frame(), PageFlags(kani::any()));
+        let after = lookup_in(&m, ROOT, va1).unwrap();
+        assert_eq!(after.phys, before.phys);
+        assert_eq!(after.writable, before.writable);
+        assert_eq!(after.no_execute, before.no_execute);
+        // Kernel 4K leaves (U clear) stay supervisor-only regardless of ancestor promotion.
+        assert_eq!(after.user, before.user);
+    }
+
+    /// @proves_module:paging
+    /// `walk::unmap_4k_in` (used by `paging::unmap_4k`) returns exactly the mapped
+    /// frame, removes only the target page, and leaves every other mapping intact.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_unmap_4k_exact_effect() {
+        let mut m = Model::new();
+        let (va1, f1) = (any_page(), any_data_frame());
+        let (va2, f2) = (any_page(), any_data_frame());
+        kani::assume(va1 != va2);
+        kani::assume(map_4k_in(&mut m, ROOT, va1, f1, PageFlags::USER_RW).is_ok());
+        kani::assume(map_4k_in(&mut m, ROOT, va2, f2, PageFlags::USER_RO).is_ok());
+        let target: u64 = kani::any();
+        let r = unmap_4k_in(&mut m, ROOT, target);
+        if target == va1 {
+            assert_eq!(r, Some(f1.addr));
+            assert_eq!(lookup_in(&m, ROOT, va1), None);
+            assert_eq!(translate_in(&m, ROOT, va2), Some(f2.addr));
+        } else if target == va2 {
+            assert_eq!(r, Some(f2.addr));
+            assert_eq!(translate_in(&m, ROOT, va1), Some(f1.addr));
+        } else {
+            assert_eq!(r, None);
+            assert_eq!(translate_in(&m, ROOT, va1), Some(f1.addr));
+            assert_eq!(translate_in(&m, ROOT, va2), Some(f2.addr));
+        }
+    }
 
     #[kani::proof]
     fn prove_leaf_admission_exact_contract() {
