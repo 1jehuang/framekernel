@@ -60,7 +60,7 @@ echo "[aws-metal] snapshot started: $SNAP_ID"
 
 # Upload non-zero 512 KiB blocks via EBS Direct API
 CHANGED_BLOCKS=$(python3 - "$IMG" "$SNAP_ID" "$REGION" <<'PY'
-import base64, hashlib, subprocess, sys, tempfile
+import base64, hashlib, subprocess, sys, tempfile, time
 
 img_path, snap_id, region = sys.argv[1], sys.argv[2], sys.argv[3]
 BLOCK = 512 * 1024
@@ -80,7 +80,8 @@ with open(img_path, "rb") as f:
             with tempfile.NamedTemporaryFile() as tf:
                 tf.write(chunk)
                 tf.flush()
-                subprocess.run([
+                for attempt in range(5):
+                  r = subprocess.run([
                     "aws", "ebs", "put-snapshot-block",
                     "--region", region,
                     "--snapshot-id", snap_id,
@@ -89,7 +90,12 @@ with open(img_path, "rb") as f:
                     "--data-length", str(BLOCK),
                     "--checksum", csum,
                     "--checksum-algorithm", "SHA256",
-                ], check=True, stdout=subprocess.DEVNULL)
+                  ], stdout=subprocess.DEVNULL)
+                  if r.returncode == 0:
+                    break
+                  time.sleep(2 ** attempt)
+                else:
+                  sys.exit(f"put-snapshot-block {idx} failed after retries")
             count += 1
         idx += 1
 
