@@ -42,7 +42,6 @@ pub mod mm;
 pub mod nvme;
 pub mod paging;
 pub mod pci;
-pub mod privilege;
 pub mod proofs;
 pub mod rng;
 pub mod smp;

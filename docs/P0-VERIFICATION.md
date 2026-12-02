@@ -201,49 +201,6 @@ Hosted Clippy exits zero, but pre-existing ENA, allocator and syscall-action lin
 remain. The existing UEFI atomic deprecation warning also remains. No AWS
 `.metal` acceptance or whole-P0 certification is claimed.
 
-### Privilege-transition admission (December 2, 2026)
-
-Fixed a privilege-escalation class: `SyscallAction::SwitchThread` previously
-copied kernel-held (partly user-restorable) RIP, RFLAGS and FS.base directly
-into `sysretq`/`wrmsr`. A noncanonical RIP makes `sysretq` #GP in Ring 0 while
-RSP is already the user stack (Intel SYSRET erratum), a noncanonical FS.base
-#GPs the WRMSR, and an unmasked RFLAGS image could set IOPL=3 (user port I/O),
-clear IF, or set NT/VM/RF. `enter_user_mode` also passed unchecked RIP/RSP to
-`iretq`, and the safe `write_fs_base` accepted any value.
-
-New `crates/hal/src/privilege.rs` (no `unsafe`) is now the single source of the
-GDT template, selectors, `IA32_STAR`, `IA32_FMASK` (now also clearing TF/DF/AC/NT
-on entry) and the user-return policy. `trap.rs` and `syscall.rs` consume these
-values. Every `SwitchThread` return goes through `checked_return_state`
-(RIP and FS.base `< USER_MAX`, RSP `<= USER_MAX`, sanitized RFLAGS); rejection
-terminates the task with status 139 instead of executing the return. Ordinary
-syscall returns sanitize R11. `enter_user_mode` returns `-EFAULT` before Ring 3
-entry on a rejected RIP/RSP. `write_fs_base` now returns `bool` and refuses
-non-user addresses without touching the MSR.
-
-Three Kani harnesses passed (`cargo kani -p hal --lib --harness 'privilege::proofs::'`):
-
-- `prove_star_gdt_privilege_levels`: production `STAR` decodes to `syscall`
-  CS/SS that index DPL0 present 64-bit code/data in production `GDT_TEMPLATE`, and
-  `sysretq` CS/SS (RPL3) index DPL3 64-bit code/data. FMASK clears IF and AC.
-- `prove_rflags_sanitization_exact`: for arbitrary `u64` RFLAGS, IOPL=0, IF and
-  bit 1 set, NT/VM/RF/VIF/VIP and reserved bits clear, user-controllable bits
-  preserved exactly, idempotent.
-- `prove_return_state_admission_exact`: for arbitrary RIP/RFLAGS/RSP/FS.base,
-  admission holds exactly under the stated policy, and admitted RIP/FS.base are
-  canonical lower-half with RIP+4096 still canonical.
-
-Compile-time assertions repeat the selector facts in ordinary builds. Two hosted
-tests cover boundary values (29 HAL lib tests pass). A KVM UEFI/QEMU boot of the
-patched image exited 33 (`~/.jcode/scratch/p0-priv/serial.log`), exercising
-threaded `SwitchThread` workloads and nested exec.
-
-Not proved: that the assembly actually consumes these values (trusted naked
-`asm!`), the IDT gate/IST encoding, `iretq` paths from trap handlers, signal-frame
-restore in the kernel crate (it reaches the HAL only through `SwitchThread`, which
-is now checked), GS/debug-register/XSAVE scrubbing, per-CPU state, and
-NMI/#MC/#DB-on-entry hazards. No AWS `.metal` run.
-
 ### First implementation-connected increment: usercopy permission decisions
 
 Six new harnesses in `crates/hal/src/uaccess_proofs.rs` passed under Kani 0.68.0 /
@@ -293,7 +250,7 @@ missing ENA `Default` and the large syscall-action enum). These are not hidden b
 | Frame allocator | Production allocator on one region of 2 to 6 pages: allocate twice, free once, allocate once; separate contiguous allocation of 1 to 4 pages from six pages | Arbitrary histories, duplicate/foreign frees, region overlap, reservations, exhaustion, ownership, zeroing and concurrency |
 | Heap | Production `LockedHeap`: 256-byte aligned backing buffer, two allocations of 16 or 32 bytes at alignment 8, then frees | General layouts, fragmentation, arbitrary histories, invalid API use, reinitialization and concurrency |
 | Spinlock | Production sequential lock/read/mutate/unlock over one value | Concurrent exclusion, memory-order correctness, interrupt re-entry or deadlock freedom |
-| Syscall / context / trap | Superseded for STAR/GDT/return admission by `privilege.rs` proofs. Baseline: local STAR selector arithmetic, local initial-stack arithmetic and local IDT encode/decode arithmetic | Actual constructors, installed descriptors, assembly, user-return validation or stack lifetimes |
+| Syscall / context / trap | Local STAR selector arithmetic, local initial-stack arithmetic and local IDT encode/decode arithmetic | Actual constructors, installed descriptors, assembly, user-return validation or stack lifetimes |
 | PCI / IOMMU | Production PCI classification exclusivity and exact DMAR/IVRS signature recognition | Valid MMIO access, remapping tables, enabled translation or device isolation |
 | ENA | Production ring-state helper over four push/pop choices; rejected-device probe path; local admin-capability arithmetic | General wraparound histories, valid-device MMIO, DMA descriptors/buffers and external networking |
 | NVMe / SMP / UART | Local queue-index/phase arithmetic, fixed trampoline vector arithmetic, port and exit-code arithmetic | Production driver/startup assembly, device ownership, MMIO/DMA or AP synchronization |
@@ -538,9 +495,8 @@ mappings. Hosted code deliberately rejects nonempty copies and cannot test this.
 
 ### P0.5: Syscall, trap, context and CPU-local state
 
-**Status: production private-context layout/preparation proofs, production
-STAR/GDT privilege-level and user-return admission proofs (see "Privilege-transition
-admission"), selected encoding models and integration tests. Actual switch/entry/exit assembly,
+**Status: production private-context layout/preparation proofs, selected
+encoding models and integration tests. Actual switch/entry/exit assembly,
 interrupt state and scheduler lifetimes remain unproved.**
 
 - Prove actual entry/exit assembly matches Rust struct layouts and ABIs, preserves

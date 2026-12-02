@@ -227,8 +227,7 @@ The following are required acceptance gates, not a record that they have all pas
 - [x] Guest compile-link-run with verified output and exit status.
 - [ ] Offline Cargo build and test with vendored dependencies, including compiling and executing a build script and consuming its generated output.
 - [ ] Guest Jcode build and execution, including required tools and subprocess workflows.
-- [x] Serialized `vfork` subprocess/exec/wait acceptance (`/bin/vfork_accept` in the QEMU compiler workload boot). Signal support is limited to default-action self-termination via `kill`/`tgkill`.
-- [ ] General process scheduling and concurrency.
+- [ ] Serialized `vfork` subprocess/exec/wait acceptance, separately from general process scheduling and concurrency.
 - [ ] ENA external packet transmission and external HTTP/TCP, beyond in-memory `FrameNic` tests.
 - [x] Narrow P0 software invariants: production usercopy span/permission/fault classification, ordinary 4K leaf admission/encoding, and private context layout/stack preparation. See [exact scopes and exclusions](P0-VERIFICATION.md).
 - [ ] Complete the [P0 ownership and isolation obligations](P0-VERIFICATION.md). Current usercopy, mapping-admission, context-preparation and bounded allocator proofs do not establish end-to-end isolation.

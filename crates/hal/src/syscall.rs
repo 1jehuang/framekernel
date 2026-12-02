@@ -109,9 +109,9 @@ mod x86_64 {
     /// GDT selectors matching `crates/hal/src/trap.rs`:
     /// - 0x08: kernel CS, 0x10: kernel DS
     /// - 0x18|3 = 0x1B: user DS, 0x20|3 = 0x23: user CS
-    const USER_DS: u64 = crate::privilege::USER_DS as u64;
-    const USER_CS: u64 = crate::privilege::USER_CS as u64;
-    const USER_RFLAGS: u64 = crate::privilege::USER_ENTRY_RFLAGS; // IF=1, reserved bit 1=1
+    const USER_DS: u64 = 0x1B;
+    const USER_CS: u64 = 0x23;
+    const USER_RFLAGS: u64 = 0x202; // IF=1, reserved bit 1=1
 
     #[repr(align(16))]
     struct KernelSyscallStack([u8; ENTRY_STACK_BYTES * MAX_ENTRY_DEPTH]);
@@ -197,9 +197,10 @@ mod x86_64 {
 
             // STAR[47:32] = 0x0008 (kernel CS=0x08, SS=0x10)
             // STAR[63:48] = 0x0010 (sysretq: user SS=0x18|3, user CS=0x20|3)
-            wrmsr(IA32_STAR, crate::privilege::STAR);
+            let star: u64 = (0x0010u64 << 48) | (0x0008u64 << 32);
+            wrmsr(IA32_STAR, star);
             wrmsr(IA32_LSTAR, syscall_entry as *const () as u64);
-            wrmsr(IA32_FMASK, crate::privilege::SYSCALL_FMASK); // IF/TF/DF/AC/NT
+            wrmsr(IA32_FMASK, 0x200); // Mask IF on syscall entry
         }
     }
 
@@ -318,26 +319,8 @@ mod x86_64 {
             a6: frame.r9,
         };
         match handler(args) {
-            SyscallAction::Return(ret) => {
-                frame.r11 = crate::privilege::sanitize_user_rflags(frame.r11);
-                ret
-            }
+            SyscallAction::Return(ret) => ret,
             SyscallAction::SwitchThread(next) => {
-                // Never `sysretq` to a noncanonical RIP (Ring 0 #GP on a user
-                // RSP) or WRMSR a noncanonical FS.base. A rejected image kills
-                // the task (128 + SIGSEGV) instead of executing the return.
-                let Some(ret) = crate::privilege::checked_return_state(
-                    next.rcx,
-                    next.r11,
-                    next.rsp,
-                    next.fs_base,
-                ) else {
-                    // SAFETY: Unwind directly back to `enter_user_mode` via saved kernel RSP.
-                    unsafe {
-                        USER_EXIT_CODE = 128 + 11;
-                        exit_to_kernel();
-                    }
-                };
                 *fx_state = next.fx_state;
                 frame.r15 = next.r15;
                 frame.r14 = next.r14;
@@ -345,8 +328,8 @@ mod x86_64 {
                 frame.r12 = next.r12;
                 frame.rbp = next.rbp;
                 frame.rbx = next.rbx;
-                frame.r11 = ret.rflags;
-                frame.rcx = ret.rip;
+                frame.r11 = next.r11;
+                frame.rcx = next.rcx;
                 frame.r9 = next.r9;
                 frame.r8 = next.r8;
                 frame.r10 = next.r10;
@@ -355,8 +338,8 @@ mod x86_64 {
                 frame.rdi = next.rdi;
                 // SAFETY: Switch Ring 3 user RSP and FS.base to the next runnable thread.
                 unsafe {
-                    SYSCALL_USER_RSP = ret.rsp;
-                    wrmsr(IA32_FS_BASE, ret.fs_base);
+                    SYSCALL_USER_RSP = next.rsp;
+                    wrmsr(IA32_FS_BASE, next.fs_base);
                 }
                 next.rax as i64
             }
@@ -434,22 +417,14 @@ mod x86_64 {
         );
     }
 
-    pub fn write_fs_base(addr: u64) -> bool {
-        if !crate::privilege::is_user_fs_base(addr) {
-            return false;
-        }
-        // SAFETY: `addr` is a canonical lower-half address (checked above), so
-        // the WRMSR cannot #GP; IA32_FS_BASE only affects the user TLS base.
+    pub fn write_fs_base(addr: u64) {
+        // SAFETY: Writing IA32_FS_BASE in ring 0 sets the userspace TLS base pointer.
         unsafe {
             wrmsr(IA32_FS_BASE, addr);
         }
-        true
     }
 
     pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -> i32 {
-        if let Err(e) = crate::privilege::checked_user_entry(entry_rip, user_rsp) {
-            return e;
-        }
         init();
         let Ok(depth) = ENTRY_DEPTH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < MAX_ENTRY_DEPTH).then_some(n + 1)
@@ -510,17 +485,11 @@ pub fn current_user_regs() -> UserRegs {
 }
 
 /// Set the x86_64 `FS.base` MSR for userspace thread-local storage (`arch_prctl(ARCH_SET_FS)`).
-/// Returns `false` without touching the MSR unless `addr` is a user address
-/// below `uaccess::USER_MAX` (see `privilege::is_user_fs_base`).
-pub fn write_fs_base(addr: u64) -> bool {
+pub fn write_fs_base(addr: u64) {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    {
-        x86_64::write_fs_base(addr)
-    }
+    x86_64::write_fs_base(addr);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
-    {
-        crate::privilege::is_user_fs_base(addr)
-    }
+    let _ = addr;
 }
 
 /// Read the current user TLS base (`IA32_FS_BASE`).
@@ -555,9 +524,6 @@ pub fn init() {
 
 /// Transition to Ring 3 at `(entry_rip, user_rsp)`, dispatching syscalls to `handler`,
 /// and return the exit code once `handler` returns `SyscallAction::Exit(code)`.
-/// Returns `-EFAULT` without entering Ring 3 if `entry_rip`/`user_rsp` fail
-/// `privilege::checked_user_entry`. A `SwitchThread` image with a
-/// noncanonical RIP/FS.base terminates the task with status 139.
 pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -> i32 {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {

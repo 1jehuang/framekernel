@@ -19,7 +19,9 @@ mod x86_64 {
 
     use crate::{exit_qemu, kprintln};
 
-    use crate::privilege::{KERNEL_CS, KERNEL_DS, TSS_SEL};
+    const KERNEL_CS: u16 = 0x08;
+    const KERNEL_DS: u16 = 0x10;
+    const TSS_SEL: u16 = 0x28;
     const DOUBLE_FAULT_IST_INDEX: u8 = 1;
     const LAPIC_TIMER_VECTOR: u8 = 0x20;
     const LAPIC_SPURIOUS_VECTOR: u8 = 0xFF;
@@ -70,7 +72,20 @@ mod x86_64 {
     #[repr(align(16))]
     struct Gdt([u64; 7]);
 
-    static mut GDT: Gdt = Gdt(crate::privilege::GDT_TEMPLATE);
+    static mut GDT: Gdt = Gdt([
+        0,
+        // 0x08: 64-bit kernel code (P=1, DPL=0, S=1, Type=0xA, L=1)
+        0x00AF_9A00_0000_FFFF,
+        // 0x10: 64-bit kernel data (P=1, DPL=0, S=1, Type=0x2)
+        0x00CF_9200_0000_FFFF,
+        // 0x18: 64-bit user data (P=1, DPL=3, S=1, Type=0x2)
+        0x00CF_F200_0000_FFFF,
+        // 0x20: 64-bit user code (P=1, DPL=3, S=1, Type=0xA, L=1)
+        0x00AF_FA00_0000_FFFF,
+        // 0x28..0x37: 64-bit TSS descriptor (filled at runtime)
+        0,
+        0,
+    ]);
 
     #[repr(C)]
     #[derive(Clone, Copy)]
