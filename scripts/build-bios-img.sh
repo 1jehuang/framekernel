@@ -67,6 +67,8 @@ c = bytearray(open(core, "rb").read())
 c[0x1F4:0x1FC] = struct.pack("<Q", lba + 1)
 with open(img, "r+b") as f:
     f.seek(0x5C); f.write(struct.pack("<Q", lba))
+    # Match grub-install/grub-bios-setup: NOP the floppy drive-check jump.
+    f.seek(0x66); f.write(b"\x90\x90")
     f.seek(lba * 512); f.write(c)
 PY
 echo "Built legacy BIOS ($LAYOUT) disk image: $IMG (kernel $(du -h "$ELF" | cut -f1))"
