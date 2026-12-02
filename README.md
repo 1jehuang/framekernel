@@ -183,7 +183,10 @@ justrust test -p hal --lib
 
 ## License
 
-`rust-kernel` is dual-licensed:
-
-- **Open Source**: Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** (see [LICENSE](LICENSE)). Personal use, academic use, and open-source use under AGPL-3.0 are free.
-- **Commercial License**: If you want to use, modify, or integrate `rust-kernel` in a proprietary product or commercial network service without complying with AGPL-3.0's copyleft source-disclosure requirements, a separate commercial license is available. Contact the maintainer for commercial licensing terms.
+This version is source-available under the [Business Source License 1.1](LICENSE).
+Non-production use, including company evaluation, is free. Personal, noncommercial
+production use is also free. For other production use before the change date,
+contact the maintainer for a commercial license. Each version switches to the
+[MIT License](LICENSE-MIT) four years after its first public distribution under BSL.
+Previously published AGPLv3 versions remain available under their original terms.
+Third-party components retain their own licenses.
