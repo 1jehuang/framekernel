@@ -159,7 +159,7 @@ justrust test -p hal --lib
   - [x] Physical 4 KiB frame allocator + `#[global_allocator]` kernel heap (`alloc`) + host unit tests
   - [x] ACPI MADT CPU topology discovery + Local APIC periodic timer interrupts
   - [x] 4-level paging (W^X enforced, TLB flush) + rootless UEFI GPT disk image (`scripts/build-uefi-img.sh`)
-  - [x] Disposable AWS `.metal` hardware boot test (`c7i.metal-24xl`, 96/96 CPUs, NVMe, ENA; x86 `.metal` types are `legacy-bios` only, so this boots the hybrid image via its BIOS path; the UEFI path of the same image is QEMU/OVMF-verified)
+  - [x] Disposable AWS `.metal` hardware boot test (`c7i.metal-24xl`, serial + NVMe + ENA; x86 `.metal` types are `legacy-bios` only, so this boots the hybrid image via its BIOS path; the UEFI path of the same image is QEMU/OVMF-verified)
 - [x] **M2: First Linux Userspace** (Ring 3 `iretq`/`sysretq`, `syscall` MSRs, canonical `copy_from_user`/`copy_to_user`, safe ELF64 loader, `write`/`getpid`/`exit_group` running static Linux x86_64 ELF64 in QEMU)
 - [x] **M3: Interactive Shell, CoW VFS & NVMe**
   - [x] Safe CAS/CoW VFS with O(1) `snapshot()`/`fork()`/`rollback()`, root containment, and delta quotas (`crates/kernel/src/vfs.rs`)
