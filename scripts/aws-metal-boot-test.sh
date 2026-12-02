@@ -109,7 +109,8 @@ echo "[aws-metal] instance launched: $INSTANCE_ID"
 for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
   OUT=$(aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query 'Output' --output text 2>/dev/null || true)
   if echo "$OUT" | grep -q "\[rust-kernel\]"; then
-    echo "[aws-metal] SUCCESS: bare-metal serial boot verified on $INSTANCE_TYPE!"
+    if [[ "$INSTANCE_TYPE" == *metal* ]]; then KIND="bare-metal"; else KIND="NON-METAL (virtualized Nitro, interim evidence only)"; fi
+    echo "[aws-metal] SUCCESS: $KIND serial boot verified on $INSTANCE_TYPE!"
     echo "----------------------------------------------------------------"
     echo "$OUT" | grep -E "\[rust-kernel\]|\[ring3\]|\[usertest\]|\[std-musl\]|\[bench\]" | tail -n 35
     echo "----------------------------------------------------------------"
