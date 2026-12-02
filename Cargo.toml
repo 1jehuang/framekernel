@@ -4,6 +4,7 @@ members = [
     "crates/hal",
     "crates/kernel",
     "crates/boot-uefi",
+    "crates/boot-bios",
 ]
 
 [profile.dev]
