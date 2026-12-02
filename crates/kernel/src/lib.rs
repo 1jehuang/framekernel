@@ -81,6 +81,63 @@ fn run_build_fixture_in(
     (process, status)
 }
 
+/// QEMU external-network acceptance test: real e1000 TX/RX + TCP + HTTP/1.0 GET to the
+/// host through QEMU user networking (`10.0.2.2:18080`, served by `run-qemu-net.sh`).
+fn e1000_external_http_test(dev: &hal::pci::PciDevice) {
+    let hw = match hal::e1000::E1000::init(dev) {
+        Ok(hw) => hw,
+        Err(e) => panic!("e1000 init failed: {}", e),
+    };
+    let mac = hw.mac();
+    kprintln!(
+        "[rust-kernel] e1000 ok: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link_up={}",
+        mac[0],
+        mac[1],
+        mac[2],
+        mac[3],
+        mac[4],
+        mac[5],
+        hw.link_up()
+    );
+    let mut nic = smol_net::E1000Nic::new(hw);
+    let cfg = smol_net::Ipv4Config {
+        addr: [10, 0, 2, 15],
+        prefix: 24,
+        gateway: [10, 0, 2, 2],
+    };
+    match smol_net::http_get(
+        &mut nic,
+        mac,
+        cfg,
+        ([10, 0, 2, 2], 18080),
+        "10.0.2.2",
+        "/rust-kernel-net-probe",
+        20_000,
+        20_000,
+    ) {
+        Ok(resp) => {
+            let text = core::str::from_utf8(&resp).unwrap_or("<non-utf8>");
+            let status = text.lines().next().unwrap_or("");
+            let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+            kprintln!(
+                "[rust-kernel] NET ok: external HTTP GET status=\"{}\" bytes={} tx_pkts={} rx_pkts={} body=\"{}\"",
+                status,
+                resp.len(),
+                nic.hw().tx_packets(),
+                nic.hw().rx_packets(),
+                body
+            );
+            assert!(status.contains(" 200 "), "external HTTP GET was not 200");
+        }
+        Err(e) => panic!(
+            "external HTTP GET failed: {} (tx_pkts={} rx_pkts={})",
+            e,
+            nic.hw().tx_packets(),
+            nic.hw().rx_packets()
+        ),
+    }
+}
+
 /// Main entry point for the safe Rust core kernel.
 pub fn kmain(boot_info: &BootInfo) -> ! {
     kprintln!("[rust-kernel] boot ok (framekernel, safe core)");
@@ -319,6 +376,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 }
             }
             assert!(!serial_str.is_empty(), "expected non-empty NVMe serial");
+        }
+        if hal::e1000::is_e1000(dev) {
+            e1000_external_http_test(dev);
         }
         if let Some(ena) = hal::ena::probe(dev) {
             kprintln!(

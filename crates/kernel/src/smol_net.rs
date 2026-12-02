@@ -200,6 +200,167 @@ impl Device for FrameNic {
     }
 }
 
+/// `smoltcp::phy::Device` over the HAL Intel e1000 driver (QEMU-testable external NIC).
+pub struct E1000Nic {
+    hw: hal::e1000::E1000,
+}
+
+impl E1000Nic {
+    pub fn new(hw: hal::e1000::E1000) -> Self {
+        Self { hw }
+    }
+
+    pub fn hw(&self) -> &hal::e1000::E1000 {
+        &self.hw
+    }
+}
+
+pub struct E1000TxToken<'a>(&'a mut hal::e1000::E1000);
+
+impl<'a> TxToken for E1000TxToken<'a> {
+    fn consume<R, F>(self, len: usize, f: F) -> R
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let mut buf = vec![0u8; len];
+        let res = f(&mut buf);
+        // smoltcp has no TX error channel; a full ring drops the frame like a real NIC,
+        // and TCP retransmission recovers.
+        let _ = self.0.transmit(&buf);
+        res
+    }
+}
+
+impl Device for E1000Nic {
+    type RxToken<'a> = FrameRxToken;
+    type TxToken<'a> = E1000TxToken<'a>;
+
+    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        let mut buf = vec![0u8; hal::e1000::BUF_SIZE];
+        let n = self.hw.receive(&mut buf)?;
+        buf.truncate(n);
+        Some((FrameRxToken(buf), E1000TxToken(&mut self.hw)))
+    }
+
+    fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
+        if self.hw.tx_ready() {
+            Some(E1000TxToken(&mut self.hw))
+        } else {
+            None
+        }
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.max_transmission_unit = 1514;
+        caps.max_burst_size = Some(1);
+        caps.medium = Medium::Ethernet;
+        caps
+    }
+}
+
+/// Static IPv4 configuration for an external interface.
+#[derive(Clone, Copy, Debug)]
+pub struct Ipv4Config {
+    pub addr: [u8; 4],
+    pub prefix: u8,
+    pub gateway: [u8; 4],
+}
+
+/// Perform a real HTTP/1.0 GET over any `smoltcp` Ethernet device (e1000 in QEMU, ENA on
+/// AWS) and return the full response bytes once the server closes the connection.
+///
+/// `spin_per_ms` busy-wait iterations approximate one millisecond of stack time; the
+/// exchange fails closed after `timeout_ms` virtual milliseconds.
+pub fn http_get<D: Device>(
+    dev: &mut D,
+    mac: [u8; 6],
+    ip: Ipv4Config,
+    server: ([u8; 4], u16),
+    host: &str,
+    path: &str,
+    timeout_ms: i64,
+    spin_per_ms: u32,
+) -> Result<Vec<u8>, &'static str> {
+    let mut iface = Interface::new(
+        Config::new(HardwareAddress::Ethernet(EthernetAddress(mac))),
+        dev,
+        Instant::from_millis(0),
+    );
+    let [a, b, c, d] = ip.addr;
+    iface.update_ip_addrs(|addrs| {
+        let _ = addrs.push(IpCidr::new(IpAddress::v4(a, b, c, d), ip.prefix));
+    });
+    let [g0, g1, g2, g3] = ip.gateway;
+    iface
+        .routes_mut()
+        .add_default_ipv4_route(Ipv4Address::new(g0, g1, g2, g3))
+        .map_err(|_| "default route table full")?;
+
+    let mut socks = SocketSet::new(vec![]);
+    let h = socks.add(tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 16384]),
+        tcp::SocketBuffer::new(vec![0; 4096]),
+    ));
+    let [s0, s1, s2, s3] = server.0;
+    socks
+        .get_mut::<tcp::Socket>(h)
+        .connect(
+            iface.context(),
+            (Ipv4Address::new(s0, s1, s2, s3), server.1),
+            49152 + (hal::rng::rdtsc() as u16 & 0x3fff),
+        )
+        .map_err(|_| "tcp connect failed")?;
+
+    let mut request = Vec::new();
+    for part in [
+        "GET ",
+        path,
+        " HTTP/1.0\r\nHost: ",
+        host,
+        "\r\nConnection: close\r\n\r\n",
+    ] {
+        request.extend_from_slice(part.as_bytes());
+    }
+    let mut sent = 0usize;
+    let mut response = Vec::new();
+    let mut was_open = false;
+    for ms in 0..timeout_ms {
+        iface.poll(Instant::from_millis(ms), dev, &mut socks);
+        let s = socks.get_mut::<tcp::Socket>(h);
+        if s.may_send() {
+            was_open = true;
+            if sent < request.len() {
+                sent += s
+                    .send_slice(&request[sent..])
+                    .map_err(|_| "tcp send failed")?;
+            }
+        }
+        while s.can_recv() {
+            s.recv(|buf| {
+                response.extend_from_slice(buf);
+                (buf.len(), ())
+            })
+            .map_err(|_| "tcp recv failed")?;
+        }
+        if was_open && !s.may_recv() && sent == request.len() {
+            s.close();
+            iface.poll(Instant::from_millis(ms), dev, &mut socks);
+            if response.is_empty() {
+                return Err("http server closed without a response");
+            }
+            return Ok(response);
+        }
+        if !was_open && ms > 0 && s.state() == tcp::State::Closed {
+            return Err("tcp connection refused or reset");
+        }
+        for _ in 0..spin_per_ms {
+            core::hint::spin_loop();
+        }
+    }
+    Err("http exchange timed out")
+}
+
 /// Per-process `smoltcp` loopback TCP stack (client + server interfaces wired together
 /// so Ring 3 `socket`/`bind`/`listen`/`connect`/`sendto`/`recvfrom` work end-to-end).
 pub struct SmolNetStack {
@@ -392,6 +553,144 @@ pub fn tcp_roundtrip_selftest() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Device whose far side is a full smoltcp HTTP server (10.0.2.2:18080), so
+    /// `http_get` runs its real ARP + TCP + HTTP state machine end-to-end on the host.
+    struct HttpPeerDev {
+        server_nic: FrameNic,
+        iface: Interface,
+        socks: SocketSet<'static>,
+        h: smoltcp::iface::SocketHandle,
+        tick: i64,
+        served: bool,
+    }
+
+    impl HttpPeerDev {
+        fn new() -> Self {
+            let mut server_nic = FrameNic::new();
+            let mut iface = Interface::new(
+                Config::new(HardwareAddress::Ethernet(EthernetAddress([
+                    2, 0, 0, 0, 0, 9,
+                ]))),
+                &mut server_nic,
+                Instant::from_millis(0),
+            );
+            iface.update_ip_addrs(|a| {
+                a.push(IpCidr::new(IpAddress::v4(10, 0, 2, 2), 24)).unwrap();
+            });
+            let mut socks = SocketSet::new(vec![]);
+            let h = socks.add(tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; 4096]),
+                tcp::SocketBuffer::new(vec![0; 4096]),
+            ));
+            socks.get_mut::<tcp::Socket>(h).listen(18080).unwrap();
+            Self {
+                server_nic,
+                iface,
+                socks,
+                h,
+                tick: 0,
+                served: false,
+            }
+        }
+
+        fn step(&mut self) {
+            self.tick += 1;
+            let now = Instant::from_millis(self.tick);
+            self.iface.poll(now, &mut self.server_nic, &mut self.socks);
+            let s = self.socks.get_mut::<tcp::Socket>(self.h);
+            let mut req = Vec::new();
+            while s.can_recv() {
+                s.recv(|b| {
+                    req.extend_from_slice(b);
+                    (b.len(), ())
+                })
+                .unwrap();
+            }
+            if !self.served && req.starts_with(b"GET /probe HTTP/1.0\r\n") {
+                s.send_slice(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nnonce")
+                    .unwrap();
+                s.close();
+                self.served = true;
+            }
+            self.iface.poll(now, &mut self.server_nic, &mut self.socks);
+        }
+    }
+
+    struct PeerTx<'a>(&'a mut FrameNic);
+    impl<'a> TxToken for PeerTx<'a> {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            let mut buf = vec![0u8; len];
+            let r = f(&mut buf);
+            self.0.push_rx(buf);
+            r
+        }
+    }
+
+    impl Device for HttpPeerDev {
+        type RxToken<'a> = FrameRxToken;
+        type TxToken<'a> = PeerTx<'a>;
+        fn receive(&mut self, _t: Instant) -> Option<(FrameRxToken, PeerTx<'_>)> {
+            self.step();
+            let f = self.server_nic.pop_tx()?;
+            Some((FrameRxToken(f), PeerTx(&mut self.server_nic)))
+        }
+        fn transmit(&mut self, _t: Instant) -> Option<PeerTx<'_>> {
+            Some(PeerTx(&mut self.server_nic))
+        }
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut caps = DeviceCapabilities::default();
+            caps.max_transmission_unit = 1514;
+            caps.medium = Medium::Ethernet;
+            caps
+        }
+    }
+
+    #[test]
+    fn http_get_full_exchange_against_smoltcp_server() {
+        let mut dev = HttpPeerDev::new();
+        let cfg = Ipv4Config {
+            addr: [10, 0, 2, 15],
+            prefix: 24,
+            gateway: [10, 0, 2, 2],
+        };
+        let resp = http_get(
+            &mut dev,
+            [2, 0, 0, 0, 0, 1],
+            cfg,
+            ([10, 0, 2, 2], 18080),
+            "h",
+            "/probe",
+            5000,
+            0,
+        )
+        .expect("http_get");
+        assert!(resp.starts_with(b"HTTP/1.0 200 OK\r\n"));
+        assert!(resp.ends_with(b"\r\n\r\nnonce"));
+    }
+
+    #[test]
+    fn http_get_times_out_without_peer() {
+        let mut nic = FrameNic::new();
+        let cfg = Ipv4Config {
+            addr: [10, 0, 2, 15],
+            prefix: 24,
+            gateway: [10, 0, 2, 2],
+        };
+        assert_eq!(
+            http_get(
+                &mut nic,
+                [2, 0, 0, 0, 0, 1],
+                cfg,
+                ([10, 0, 2, 2], 1),
+                "h",
+                "/",
+                200,
+                0
+            ),
+            Err("http exchange timed out")
+        );
+    }
 
     #[test]
     fn smoltcp_full_tcp_handshake_and_payload_roundtrip() {
