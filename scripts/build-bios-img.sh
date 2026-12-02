@@ -29,6 +29,9 @@ IMG_SIZE="${BIOS_IMG_SIZE:-${ROOT_GIB:-1}G}"
 if [[ "$LAYOUT" == gpt ]]; then KPART="hd0,gpt1"; PARTMOD=part_gpt; else KPART="hd0,msdos1"; PARTMOD=part_msdos; fi
 # AWS .metal EC2 serial console is a PCI MMIO 16550A (BAR 0xa1f00000), not COM1.
 # GRUB config: configure it first, then COM1 last so the plain "serial" terminal is COM1.
+# Kernel cmdline. rk.uart=mmio,0xADDR enables the earliest MMIO console marker
+# (set by aws-metal-boot-test.sh; empty for QEMU where that address is unmapped).
+BIOS_KERNEL_CMDLINE="${BIOS_KERNEL_CMDLINE:-}"
 cat > "$WORK/grub-embed.cfg" <<CFG
 echo "[grub] core.img running (console)"
 serial --port=mmio,a1f00000 --speed=115200
@@ -39,7 +42,7 @@ terminal_output --append serial_mmio,a1f00000
 echo "[grub] serial consoles: com0 + mmio,a1f00000"
 set timeout=0
 echo "[grub] loading rust-kernel multiboot2 from $KPART"
-multiboot2 ($KPART)/kernel.elf
+multiboot2 ($KPART)/kernel.elf $BIOS_KERNEL_CMDLINE
 boot
 echo "[grub] boot failed, powering off"
 halt

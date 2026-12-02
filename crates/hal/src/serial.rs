@@ -343,6 +343,10 @@ pub fn probe_console(rsdp: Option<u64>) -> Option<ConsoleUart> {
         if u.base < 0x8000_0000 {
             return None;
         }
+        if active_mmio().is_some_and(|a| a.base == u.base) {
+            // Already installed from the cmdline early console; keep its setup.
+            return Some(u);
+        }
         hw::init_mmio(&u);
         Some(u)
     }
@@ -350,6 +354,64 @@ pub fn probe_console(rsdp: Option<u64>) -> Option<ConsoleUart> {
     {
         let _ = rsdp;
         None
+    }
+}
+
+/// Parse an explicit early console from a kernel command line:
+/// `rk.uart=mmio,0xADDR` (8-bit registers, stride 1) or
+/// `rk.uart=mmio32,0xADDR` (32-bit registers, stride 4). Only addresses at or
+/// above 2 GiB (the PCI MMIO window) are accepted.
+pub fn parse_uart_cmdline(cmdline: &[u8]) -> Option<ConsoleUart> {
+    let arg = cmdline
+        .split(|&b| b == b' ' || b == b'\t' || b == 0)
+        .find_map(|w| w.strip_prefix(b"rk.uart="))?;
+    let comma = arg.iter().position(|&b| b == b',')?;
+    let (kind, addr) = (&arg[..comma], &arg[comma + 1..]);
+    let (stride, access) = match kind {
+        b"mmio" => (1, 1),
+        b"mmio32" => (4, 4),
+        _ => return None,
+    };
+    let hex = addr
+        .strip_prefix(b"0x")
+        .or_else(|| addr.strip_prefix(b"0X"))
+        .unwrap_or(addr);
+    if hex.is_empty() || hex.len() > 16 {
+        return None;
+    }
+    let mut base = 0u64;
+    for &c in hex {
+        base = base << 4 | (c as char).to_digit(16)? as u64;
+    }
+    if base < 0x8000_0000 || base % stride as u64 != 0 {
+        return None;
+    }
+    Some(ConsoleUart {
+        space: GAS_SYSTEM_MEMORY,
+        base,
+        stride,
+        access,
+        baud: 0,
+    })
+}
+
+/// Install the MMIO console named by `rk.uart=` on the command line, if any.
+/// Never touches MMIO unless the bootloader explicitly passed an address, so
+/// QEMU (where the metal address is unmapped) is unaffected by default.
+pub fn early_console_from_cmdline(cmdline: &[u8]) -> Option<ConsoleUart> {
+    let u = parse_uart_cmdline(cmdline)?;
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    hw::init_mmio(&u);
+    Some(u)
+}
+
+/// Write a raw boot-progress marker to the MMIO console only (no-op when none).
+pub fn early_marker(s: &str) {
+    for b in s.bytes() {
+        if b == b'\n' {
+            mirror_byte(b'\r');
+        }
+        mirror_byte(b);
     }
 }
 
@@ -369,6 +431,20 @@ mod tests {
         t[44..52].copy_from_slice(&addr.to_le_bytes());
         t[58] = baud;
         t
+    }
+
+    #[test]
+    fn cmdline_uart() {
+        let u = parse_uart_cmdline(b"foo rk.uart=mmio,0xa1f00000 bar").unwrap();
+        assert_eq!((u.base, u.stride, u.access), (0xa1f0_0000, 1, 1));
+        let u = parse_uart_cmdline(b"rk.uart=mmio32,FE000000\0").unwrap();
+        assert_eq!((u.base, u.stride, u.access), (0xfe00_0000, 4, 4));
+        assert!(parse_uart_cmdline(b"").is_none());
+        assert!(parse_uart_cmdline(b"rk.uart=io,0x3f8").is_none());
+        assert!(parse_uart_cmdline(b"rk.uart=mmio,0x1000").is_none());
+        assert!(parse_uart_cmdline(b"rk.uart=mmio,0xzz").is_none());
+        assert!(parse_uart_cmdline(b"rk.uart=mmio,0x11111111111111111").is_none());
+        assert!(parse_uart_cmdline(b"rk.uart=mmio32,0xa1f00001").is_none());
     }
 
     #[test]

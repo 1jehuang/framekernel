@@ -267,7 +267,19 @@ fn push_excluding(info: &mut BootInfo, start: u64, end: u64, holes: &[(u64, u64)
 
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn bios_main(magic: u32, mbi: u64) -> ! {
+    // Very first Rust code: bring up the cmdline-named MMIO UART (AWS metal
+    // EC2 serial console) before anything else can hang silently.
+    if magic == MB2_BOOTLOADER_MAGIC {
+        if let Some(cmd) = mbi_cmdline(mbi) {
+            if hal::serial::early_console_from_cmdline(cmd).is_some() {
+                hal::serial::early_marker(
+                    "[rk-early] A: bios_main entered (long mode, paging on)\n",
+                );
+            }
+        }
+    }
     hal::init();
+    hal::serial::early_marker("[rk-early] B: hal::init done (COM1/GDT)\n");
     kprintln!("[rust-kernel] legacy BIOS boot via Multiboot2 (long mode, identity map ok)");
     if magic != MB2_BOOTLOADER_MAGIC {
         kprintln!("[rust-kernel] bad Multiboot2 magic {magic:#x}");
@@ -275,7 +287,9 @@ pub extern "sysv64" fn bios_main(magic: u32, mbi: u64) -> ! {
     }
     let apic_base = force_xapic_mode();
     kprintln!("[rust-kernel] IA32_APIC_BASE at handoff = {apic_base:#x}");
+    hal::serial::early_marker("[rk-early] C: xAPIC forced, parsing MBI\n");
     let info = parse_mbi(mbi);
+    hal::serial::early_marker("[rk-early] D: MBI parsed, probing ACPI SPCR/PCI\n");
     if let Some(u) = hal::serial::probe_console(info.rsdp_addr) {
         kprintln!(
             "[rust-kernel] MMIO console uart at {:#x} stride {}",
@@ -283,7 +297,38 @@ pub extern "sysv64" fn bios_main(magic: u32, mbi: u64) -> ! {
             u.stride
         );
     }
+    hal::serial::early_marker("[rk-early] E: entering kernel::kmain\n");
     kernel::kmain(&info)
+}
+
+/// Locate the Multiboot2 command-line tag (type 1) without parsing anything else.
+fn mbi_cmdline(mbi: u64) -> Option<&'static [u8]> {
+    if mbi == 0 {
+        return None;
+    }
+    let total = rd32(mbi) as u64;
+    if !(16..=1 << 20).contains(&total) {
+        return None;
+    }
+    let end = mbi + total;
+    let mut tag = mbi + 8;
+    while tag + 8 <= end {
+        let ty = rd32(tag);
+        let size = rd32(tag + 4) as u64;
+        if ty == 0 || size < 8 || tag + size > end {
+            return None;
+        }
+        if ty == 1 {
+            let len = (size - 8) as usize;
+            // SAFETY: the tag lies within the bounds-checked MBI in
+            // identity-mapped low RAM, which GRUB leaves intact and parse_mbi
+            // reserves from the frame allocator.
+            let s = unsafe { core::slice::from_raw_parts((tag + 8) as *const u8, len) };
+            return Some(s.split(|&b| b == 0).next().unwrap_or(&[]));
+        }
+        tag = (tag + size).next_multiple_of(8);
+    }
+    None
 }
 
 /// Legacy firmware may hand off with the LAPIC in x2APIC mode, in which the
