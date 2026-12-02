@@ -18,10 +18,15 @@ ELF="$ROOT/target/bios/x86_64-unknown-none/$PROFILE_DIR/boot-bios"
 GRUB_DIR=/usr/lib/grub/i386-pc
 WORK="$ROOT/target/bios-img"
 mkdir -p "$WORK"
-# BIOS_LAYOUT=mbr (default) or gpt (protective MBR + bios_grub partition,
-# the layout Amazon Linux legacy-BIOS AMIs use).
+# BIOS_LAYOUT=mbr (default) or gpt (the stock Amazon Linux 2 legacy-BIOS AMI
+# layout, read from its snapshot block 0/2: protective MBR with CHS 0xFFFFFF and
+# size = disk-1 capped at 0xFFFFFFFF, no active flag, no bios_grub partition,
+# core.img raw at LBA 2048 in the gap, single partition from LBA 4096).
 LAYOUT="${BIOS_LAYOUT:-mbr}"
-if [[ "$LAYOUT" == gpt ]]; then KPART="hd0,gpt2"; PARTMOD=part_gpt; else KPART="hd0,msdos1"; PARTMOD=part_msdos; fi
+# Image size must equal the EBS volume size so the pMBR size field and the
+# backup GPT header match the real disk (aws-metal-boot-test.sh ROOT_GIB).
+IMG_SIZE="${BIOS_IMG_SIZE:-${ROOT_GIB:-1}G}"
+if [[ "$LAYOUT" == gpt ]]; then KPART="hd0,gpt1"; PARTMOD=part_gpt; else KPART="hd0,msdos1"; PARTMOD=part_msdos; fi
 cat > "$WORK/grub-embed.cfg" <<CFG
 echo "[grub] core.img running (console)"
 serial --unit=0 --speed=115200
@@ -41,16 +46,26 @@ if (( CORE_SECTORS > 2047 )); then echo "core.img too large" >&2; exit 1; fi
 
 IMG="$ROOT/target/rust-kernel-bios.img"
 rm -f "$IMG"
-truncate -s 64M "$IMG"
+truncate -s "$IMG_SIZE" "$IMG"
 if [[ "$LAYOUT" == gpt ]]; then
   CORE_LBA=2048
-  sgdisk -n 1:2048:4095 -t 1:EF02 -c 1:bios_grub -n 2:4096:0 -t 2:0700 -c 2:kernel "$IMG" >/dev/null
+  sgdisk -n 1:4096:0 -t 1:0700 -c 1:kernel "$IMG" >/dev/null
+  # Protective MBR exactly like stock AL2: CHS start 0/0/2, end 0xFFFFFF,
+  # size = min(disk sectors - 1, 0xFFFFFFFF).
+  python3 - "$IMG" <<'PMBR'
+import os, struct, sys
+p = sys.argv[1]; n = os.path.getsize(p) // 512
+with open(p, "r+b") as f:
+    f.seek(0x1BE)
+    f.write(bytes([0x00, 0x00, 0x02, 0x00, 0xEE, 0xFF, 0xFF, 0xFF]) + struct.pack("<II", 1, min(n - 1, 0xFFFFFFFF)))
+PMBR
   OFFSET=$((4096 * 512))
 else
   CORE_LBA=1
+  # Kernel FAT partition is 64 MiB; the rest of the disk stays unallocated.
   sfdisk --quiet "$IMG" <<'P'
 label: dos
-start=2048, type=c, bootable
+start=2048, size=131072, type=c, bootable
 P
   OFFSET=$((2048 * 512))
 fi
@@ -72,3 +87,4 @@ with open(img, "r+b") as f:
     f.seek(lba * 512); f.write(c)
 PY
 echo "Built legacy BIOS ($LAYOUT) disk image: $IMG (kernel $(du -h "$ELF" | cut -f1))"
+python3 "$ROOT/scripts/check-bios-img.py" "$IMG" "$LAYOUT"
