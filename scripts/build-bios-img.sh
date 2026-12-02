@@ -26,9 +26,11 @@ set timeout=0
 echo "[grub] loading rust-kernel multiboot2"
 multiboot2 (hd0,msdos1)/kernel.elf
 boot
+echo "[grub] boot failed, powering off"
+halt
 CFG
 grub-mkimage -O i386-pc -o "$WORK/core.img" -c "$WORK/grub-embed.cfg" -p "(hd0,msdos1)/boot/grub" \
-  biosdisk part_msdos fat multiboot2 serial terminal echo boot
+  biosdisk part_msdos fat multiboot2 serial terminal echo boot halt
 CORE_SECTORS=$(( ($(stat -c %s "$WORK/core.img") + 511) / 512 ))
 if (( CORE_SECTORS > 2047 )); then echo "core.img too large" >&2; exit 1; fi
 

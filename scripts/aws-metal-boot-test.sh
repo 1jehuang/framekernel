@@ -18,7 +18,10 @@ SNAP_ID=""
 cleanup() {
   if [[ -n "$INSTANCE_ID" ]]; then
     echo "[aws-metal] terminating disposable instance $INSTANCE_ID..."
-    aws ec2 terminate-instances --region "$REGION" --instance-ids "$INSTANCE_ID" >/dev/null 2>&1 || true
+    for t in 1 2 3 4 5; do
+      aws ec2 terminate-instances --region "$REGION" --instance-ids "$INSTANCE_ID" >/dev/null 2>&1 && break
+      sleep $(( t * 5 ))
+    done
   fi
   if [[ -n "$AMI_ID" ]]; then
     echo "[aws-metal] deregistering temporary AMI $AMI_ID..."
@@ -50,7 +53,8 @@ fi
 
 echo "[aws-metal] starting 1 GiB EBS Direct snapshot in $REGION..."
 SNAP_ID=$(aws ebs start-snapshot --region "$REGION" --volume-size 1 \
-  --description "rust-kernel-uefi-boot-test" \
+  --description "rust-kernel-$BOOT_MODE-boot-test" \
+  --tags Key=rk:test,Value=rust-kernel \
   --query 'SnapshotId' --output text)
 echo "[aws-metal] snapshot started: $SNAP_ID"
 
@@ -105,6 +109,7 @@ AMI_ID=$(aws ec2 register-image --region "$REGION" \
   --virtualization-type hvm \
   --root-device-name /dev/xvda \
   --block-device-mappings "DeviceName=/dev/xvda,Ebs={SnapshotId=$SNAP_ID,VolumeType=gp3,VolumeSize=1,DeleteOnTermination=true}" \
+  --tag-specifications "ResourceType=image,Tags=[{Key=rk:test,Value=rust-kernel}]" \
   --query 'ImageId' --output text)
 echo "[aws-metal] registered UEFI AMI: $AMI_ID"
 
@@ -112,10 +117,13 @@ echo "[aws-metal] launching disposable $INSTANCE_TYPE ($AMI_ID) with bounded TTL
 INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" \
   --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
   --instance-initiated-shutdown-behavior terminate \
+  --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=rust-kernel},{Key=rk:expires,Value=$(( $(date +%s) + MAX_WAIT_SECS + 600 ))},{Key=Name,Value=rk-test-$BOOT_MODE}]" \
   --query 'Instances[0].InstanceId' --output text)
 echo "[aws-metal] instance launched: $INSTANCE_ID"
 # Hard TTL guard independent of this shell (survives SIGKILL of the harness).
-nohup setsid bash -c "sleep $((MAX_WAIT_SECS + 300)); aws ec2 terminate-instances --region $REGION --instance-ids $INSTANCE_ID" >/dev/null 2>&1 &
+DEADLINE=$(( $(date +%s) + MAX_WAIT_SECS + ${GUARD_GRACE_SECS:-180} ))
+setsid nohup "$ROOT/scripts/aws-ttl-guard.sh" "$REGION" "$INSTANCE_ID" "$DEADLINE" "$AMI_ID" "$SNAP_ID" >/dev/null 2>&1 < /dev/null &
+echo "[aws-metal] TTL guard armed (log /tmp/rk-aws-guard-$INSTANCE_ID.log)"
 
 for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
   OUT=$(aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query 'Output' --output text 2>/dev/null || true)
