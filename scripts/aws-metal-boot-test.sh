@@ -52,7 +52,7 @@ if [[ "${1:-}" == "--dry-run" ]]; then
 fi
 
 echo "[aws-metal] starting 1 GiB EBS Direct snapshot in $REGION..."
-SNAP_ID=$(aws ebs start-snapshot --region "$REGION" --volume-size 1 \
+SNAP_ID=$(aws ebs start-snapshot --region "$REGION" --volume-size "${ROOT_GIB:-1}" \
   --description "rust-kernel-$BOOT_MODE-boot-test" \
   --tags Key=rk:test,Value=rust-kernel \
   --query 'SnapshotId' --output text)
@@ -114,7 +114,7 @@ AMI_ID=$(aws ec2 register-image --region "$REGION" \
   --architecture x86_64 --boot-mode "$AMI_BOOT_MODE" --ena-support \
   --virtualization-type hvm \
   --root-device-name /dev/xvda \
-  --block-device-mappings "DeviceName=/dev/xvda,Ebs={SnapshotId=$SNAP_ID,VolumeType=gp3,VolumeSize=1,DeleteOnTermination=true}" \
+  --block-device-mappings "DeviceName=/dev/xvda,Ebs={SnapshotId=$SNAP_ID,VolumeType=gp3,VolumeSize=${ROOT_GIB:-1},DeleteOnTermination=true}" \
   --tag-specifications "ResourceType=image,Tags=[{Key=rk:test,Value=rust-kernel}]" \
   --query 'ImageId' --output text)
 echo "[aws-metal] registered UEFI AMI: $AMI_ID"
