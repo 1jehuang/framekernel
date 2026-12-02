@@ -88,12 +88,15 @@ fn run_build_fixture_in(
     elf::unload_elf(loaded);
     let process = linux_abi::take_current_process().expect("fixture context");
     hal::paging::switch_pml4(previous_pml4);
+    hal::paging::destroy_user_pml4(pml4).expect("release fixture address space");
     kprintln!(
-        "[workload] {} {} status={} cycles={}",
+        "[workload] {} {} status={} cycles={} frames_in_use={} shared_ro={}",
         path,
         argv.get(1).copied().unwrap_or(""),
         status,
-        hal::rng::rdtsc().wrapping_sub(t0)
+        hal::rng::rdtsc().wrapping_sub(t0),
+        hal::mm::frame_stats().0,
+        linux_abi::shared_ro_frames()
     );
     (process, status)
 }
@@ -363,6 +366,46 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         );
     }
     assert!(pci_count > 0, "expected PCIe devices on q35/bare-metal");
+    // Legacy-BIOS Nitro .metal firmware leaves the ENA BAR0 unassigned: size it and
+    // place it inside the upstream bridge window (like Linux's resource assignment).
+    for d in pci_devs[..pci_count].iter_mut() {
+        if !d.is_aws_ena() || d.bar0 != 0 {
+            continue;
+        }
+        let mut br = [hal::pci::PciBridge {
+            bus: 0,
+            dev: 0,
+            func: 0,
+            secondary: 0,
+            subordinate: 0,
+            mem: None,
+            pref: None,
+        }; 64];
+        let nb = hal::pci::bridges(&mut br);
+        for b in br[..nb]
+            .iter()
+            .filter(|b| b.secondary <= d.bus && d.bus <= b.subordinate)
+        {
+            kprintln!(
+                "[pci] bridge {:02x}:{:02x}.{} bus {:02x}-{:02x} mem={:x?} pref={:x?}",
+                b.bus,
+                b.dev,
+                b.func,
+                b.secondary,
+                b.subordinate,
+                b.mem,
+                b.pref
+            );
+        }
+        for i in 0..6 {
+            let (raw, size) = hal::pci::probe_bar(d, i);
+            kprintln!("[pci] ENA BAR{} raw={:#x} size={:#x}", i, raw, size);
+        }
+        match hal::pci::assign_unassigned_bar0(d, &br[..nb]) {
+            Ok(a) => kprintln!("[pci] ENA BAR0 assigned at {:#x}", a),
+            Err(e) => kprintln!("[pci] ENA BAR0 assignment FAILED: {}", e),
+        }
+    }
     let mut nvme_found = false;
     #[cfg(any(target_os = "uefi", target_os = "none"))]
     let mut dyn_vfs_opt: Option<vfs::CowVfs> = None;
@@ -799,6 +842,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 elf::unload_elf(dyn_loaded);
                 let mut finished = linux_abi::take_current_process().unwrap();
                 hal::paging::switch_pml4(kernel_pml4);
+                hal::paging::destroy_user_pml4(dyn_pml4).expect("release address space");
                 kprintln!(
                     "[rust-kernel] M26a: rustc --version (cold) exited with status={} ({} cyc)",
                     status,
@@ -833,6 +877,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 elf::unload_elf(warm_loaded);
                 let _ = linux_abi::take_current_process();
                 hal::paging::switch_pml4(kernel_pml4);
+                hal::paging::destroy_user_pml4(warm_pml4).expect("release address space");
                 kprintln!(
                     "[rust-kernel] M45: rustc --version (warm SHARED_RO_PAGES tenant #2) status={} ({} cyc)",
                     wstatus,
@@ -876,6 +921,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 elf::unload_elf(compile_loaded);
                 let mut cproc = linux_abi::take_current_process().unwrap();
                 hal::paging::switch_pml4(kernel_pml4);
+                hal::paging::destroy_user_pml4(compile_pml4).expect("release address space");
                 let obj_len = cproc
                     .vfs
                     .read_file("/", "/workspace/add.o")
@@ -930,6 +976,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     elf::unload_elf(std_loaded);
                     let sproc = linux_abi::take_current_process().unwrap();
                     hal::paging::switch_pml4(kernel_pml4);
+                    hal::paging::destroy_user_pml4(std_pml4).expect("release address space");
                     let sobj_len = sproc
                         .vfs
                         .read_file("/", "/workspace/std_bench.o")
@@ -1121,6 +1168,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     elf::unload_elf(cargo_loaded);
                     let _ = linux_abi::take_current_process();
                     hal::paging::switch_pml4(kernel_pml4);
+                    hal::paging::destroy_user_pml4(cargo_pml4).expect("release address space");
                     kprintln!(
                         "[rust-kernel] M48b: cargo --version exited with status={} ({} cyc)",
                         cg_status,
@@ -1147,6 +1195,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 elf::unload_elf(dyn_loaded);
                 let _ = linux_abi::take_current_process();
                 hal::paging::switch_pml4(kernel_pml4);
+                hal::paging::destroy_user_pml4(dyn_pml4).expect("release address space");
                 assert_eq!(dyn_status, 0, "M24b: glibc dynamic binary exited non-zero");
                 kprintln!(
                     "[rust-kernel] M24b ok: REAL dynamically linked glibc + ld-linux-x86-64.so.2 passed (status=0)!"
