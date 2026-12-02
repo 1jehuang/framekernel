@@ -18,34 +18,55 @@ ELF="$ROOT/target/bios/x86_64-unknown-none/$PROFILE_DIR/boot-bios"
 GRUB_DIR=/usr/lib/grub/i386-pc
 WORK="$ROOT/target/bios-img"
 mkdir -p "$WORK"
-cat > "$WORK/grub-embed.cfg" <<'CFG'
+# BIOS_LAYOUT=mbr (default) or gpt (protective MBR + bios_grub partition,
+# the layout Amazon Linux legacy-BIOS AMIs use).
+LAYOUT="${BIOS_LAYOUT:-mbr}"
+if [[ "$LAYOUT" == gpt ]]; then KPART="hd0,gpt2"; PARTMOD=part_gpt; else KPART="hd0,msdos1"; PARTMOD=part_msdos; fi
+cat > "$WORK/grub-embed.cfg" <<CFG
+echo "[grub] core.img running (console)"
 serial --unit=0 --speed=115200
 terminal_input serial console
 terminal_output serial console
 set timeout=0
-echo "[grub] loading rust-kernel multiboot2"
-multiboot2 (hd0,msdos1)/kernel.elf
+echo "[grub] loading rust-kernel multiboot2 from $KPART"
+multiboot2 ($KPART)/kernel.elf
 boot
 echo "[grub] boot failed, powering off"
 halt
 CFG
-grub-mkimage -O i386-pc -o "$WORK/core.img" -c "$WORK/grub-embed.cfg" -p "(hd0,msdos1)/boot/grub" \
-  biosdisk part_msdos fat multiboot2 serial terminal echo boot halt
+grub-mkimage -O i386-pc -o "$WORK/core.img" -c "$WORK/grub-embed.cfg" -p "($KPART)/boot/grub" \
+  biosdisk $PARTMOD fat multiboot2 serial terminal echo boot halt
 CORE_SECTORS=$(( ($(stat -c %s "$WORK/core.img") + 511) / 512 ))
 if (( CORE_SECTORS > 2047 )); then echo "core.img too large" >&2; exit 1; fi
 
 IMG="$ROOT/target/rust-kernel-bios.img"
 rm -f "$IMG"
 truncate -s 64M "$IMG"
-sfdisk --quiet "$IMG" <<'P'
+if [[ "$LAYOUT" == gpt ]]; then
+  CORE_LBA=2048
+  sgdisk -n 1:2048:4095 -t 1:EF02 -c 1:bios_grub -n 2:4096:0 -t 2:0700 -c 2:kernel "$IMG" >/dev/null
+  OFFSET=$((4096 * 512))
+else
+  CORE_LBA=1
+  sfdisk --quiet "$IMG" <<'P'
 label: dos
 start=2048, type=c, bootable
 P
-OFFSET=$((2048 * 512))
+  OFFSET=$((2048 * 512))
+fi
 mformat -i "${IMG}@@${OFFSET}" -F ::
 mcopy -i "${IMG}@@${OFFSET}" "$ELF" ::/kernel.elf
-# MBR: boot.img code (keep the partition table at 0x1BE..0x1FF intact).
+# MBR boot code (keep the partition table at 0x1B8..0x1FF intact).
 dd if="$GRUB_DIR/boot.img" of="$IMG" bs=440 count=1 conv=notrunc status=none
-# boot.img default kernel sector = 1, which is where core.img goes.
-dd if="$WORK/core.img" of="$IMG" bs=512 seek=1 conv=notrunc status=none
-echo "Built legacy BIOS MBR disk image: $IMG (kernel $(du -h "$ELF" | cut -f1))"
+# Patch boot.img's core.img LBA (offset 0x5C) and diskboot's blocklist start
+# (offset 0x1F4) so the image works wherever core.img lives.
+python3 - "$IMG" "$WORK/core.img" "$CORE_LBA" <<'PY'
+import struct, sys
+img, core, lba = sys.argv[1], sys.argv[2], int(sys.argv[3])
+c = bytearray(open(core, "rb").read())
+c[0x1F4:0x1FC] = struct.pack("<Q", lba + 1)
+with open(img, "r+b") as f:
+    f.seek(0x5C); f.write(struct.pack("<Q", lba))
+    f.seek(lba * 512); f.write(c)
+PY
+echo "Built legacy BIOS ($LAYOUT) disk image: $IMG (kernel $(du -h "$ELF" | cut -f1))"
