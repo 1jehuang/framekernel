@@ -51,12 +51,47 @@ pub fn probe_controller(dev: &PciDevice) -> Option<NvmeInfo> {
     }
 }
 
+/// NVMe queue depth used by the HAL driver (entries per queue).
+pub const NVME_QUEUE_DEPTH: u16 = 16;
+/// BAR0 window the HAL will write doorbells into. Device-reported CAP.DSTRD
+/// values that would place a used doorbell outside it are rejected at init.
+pub const NVME_DOORBELL_WINDOW: u64 = 0x4000;
+
+/// BAR0 offset of the SQ-tail (`completion == false`) or CQ-head doorbell of
+/// `qid` for doorbell stride `dstrd`, or `None` if `dstrd` is not a valid
+/// 4-bit CAP field or the register would leave `NVME_DOORBELL_WINDOW`.
+#[inline]
+pub const fn nvme_doorbell_offset(qid: u16, completion: bool, dstrd: u64) -> Option<u64> {
+    if dstrd > 15 {
+        return None;
+    }
+    let idx = 2 * qid as u64 + completion as u64;
+    let off = 0x1000 + idx * (4u64 << dstrd);
+    if off + 4 <= NVME_DOORBELL_WINDOW {
+        Some(off)
+    } else {
+        None
+    }
+}
+
+/// Byte offset of SQ slot `tail` (64-byte entries) inside the owned 4 KiB SQ frame.
+#[inline]
+pub const fn nvme_sq_slot_offset(tail: u16) -> usize {
+    (tail % NVME_QUEUE_DEPTH) as usize * 64
+}
+
+/// Byte offset of CQ slot `head` (16-byte entries) inside the owned 4 KiB CQ frame.
+#[inline]
+pub const fn nvme_cq_slot_offset(head: u16) -> usize {
+    (head % NVME_QUEUE_DEPTH) as usize * 16
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod driver {
     use crate::mm::{self, PhysFrame};
     use crate::pci::{self, PciDevice};
 
-    const QUEUE_DEPTH: u16 = 16;
+    const QUEUE_DEPTH: u16 = super::NVME_QUEUE_DEPTH;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -140,14 +175,17 @@ mod driver {
 
             // SAFETY: `self.sq.addr` is our exclusively owned 4 KiB submission queue.
             unsafe {
-                let sq_ptr = (self.sq.addr as *mut SqEntry).add(self.sq_tail as usize);
+                let sq_ptr = (self.sq.addr as usize + super::nvme_sq_slot_offset(self.sq_tail))
+                    as *mut SqEntry;
                 core::ptr::write_volatile(sq_ptr, cmd);
             }
             self.sq_tail = (self.sq_tail + 1) % QUEUE_DEPTH;
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
             // Ring SQ tail doorbell: offset 0x1000 + (2 * qid) * (4 << dstrd).
-            let sq_db = bar0 + 0x1000 + (2 * self.qid as u64) * (4u64 << dstrd);
+            let sq_db = bar0
+                + super::nvme_doorbell_offset(self.qid, false, dstrd)
+                    .ok_or("NVMe doorbell outside admitted window")?;
             // SAFETY: Valid NVMe submission queue tail doorbell MMIO register.
             unsafe {
                 core::ptr::write_volatile(sq_db as *mut u32, self.sq_tail as u32);
@@ -158,7 +196,8 @@ mod driver {
                 // SAFETY: `self.cq.addr` is our exclusively owned 4 KiB completion queue.
                 let cqe = unsafe {
                     core::ptr::read_volatile(
-                        (self.cq.addr as *const CqEntry).add(self.cq_head as usize),
+                        (self.cq.addr as usize + super::nvme_cq_slot_offset(self.cq_head))
+                            as *const CqEntry,
                     )
                 };
                 let phase = ((cqe.status_cid >> 16) & 1) != 0;
@@ -169,7 +208,9 @@ mod driver {
                         self.cq_head = 0;
                         self.cq_phase = !self.cq_phase;
                     }
-                    let cq_db = bar0 + 0x1000 + (2 * self.qid as u64 + 1) * (4u64 << dstrd);
+                    let cq_db = bar0
+                        + super::nvme_doorbell_offset(self.qid, true, dstrd)
+                            .ok_or("NVMe doorbell outside admitted window")?;
                     // SAFETY: Valid NVMe completion queue head doorbell MMIO register.
                     unsafe {
                         core::ptr::write_volatile(cq_db as *mut u32, self.cq_head as u32);
@@ -219,6 +260,11 @@ mod driver {
                 }
                 dstrd
             };
+            // Fail closed before enabling the controller if a used doorbell
+            // (admin qid 0, I/O qid 1) would fall outside the admitted window.
+            if super::nvme_doorbell_offset(1, true, dstrd).is_none() {
+                return Err("NVMe CAP.DSTRD places doorbells outside admitted window");
+            }
 
             let mut admin = QueuePair::new(0)?;
             let io = QueuePair::new(1)?;
@@ -388,5 +434,55 @@ pub fn selftest(dev: &PciDevice) -> Result<[u8; 20], &'static str> {
     {
         let _ = dev;
         Ok(*b"rustkernel          ")
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn doorbells_and_slots_stay_in_bounds() {
+        assert_eq!(nvme_doorbell_offset(0, false, 0), Some(0x1000));
+        assert_eq!(nvme_doorbell_offset(1, true, 0), Some(0x100c));
+        assert_eq!(nvme_doorbell_offset(1, true, 15), None);
+        assert_eq!(nvme_doorbell_offset(0, false, 16), None);
+        for t in 0..=u16::MAX {
+            assert!(nvme_sq_slot_offset(t) + 64 <= 4096);
+            assert!(nvme_cq_slot_offset(t) + 16 <= 4096);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// @proves_module:nvme
+    /// Every doorbell the driver writes is a 4-byte register inside
+    /// `0x1000..NVME_DOORBELL_WINDOW` for any device-reported CAP.DSTRD and
+    /// queue id, and arithmetic never overflows.
+    #[kani::proof]
+    fn prove_nvme_doorbell_in_window() {
+        let qid: u16 = kani::any();
+        let completion: bool = kani::any();
+        let dstrd: u64 = kani::any();
+        if let Some(off) = nvme_doorbell_offset(qid, completion, dstrd) {
+            assert!(off >= 0x1000 && off % 4 == 0 && off + 4 <= NVME_DOORBELL_WINDOW);
+        }
+        if dstrd > 15 {
+            assert!(nvme_doorbell_offset(qid, completion, dstrd).is_none());
+        }
+    }
+
+    /// @proves_module:nvme
+    /// SQ/CQ slot accesses stay inside their owned 4 KiB frames, entry-aligned.
+    #[kani::proof]
+    fn prove_nvme_queue_slots_in_frame() {
+        let i: u16 = kani::any();
+        let sq = nvme_sq_slot_offset(i);
+        let cq = nvme_cq_slot_offset(i);
+        assert!(sq % 64 == 0 && sq + 64 <= 4096);
+        assert!(cq % 16 == 0 && cq + 16 <= 4096);
     }
 }

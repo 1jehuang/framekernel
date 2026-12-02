@@ -388,6 +388,21 @@ the ENA control plane only. TX/RX descriptor encoders (`EnaTxDesc::new`,
 any path), NVMe and e1000 are unchanged, the BAR itself is trusted from PCI
 enumeration, and no IOMMU domain confines the device. P0.6 remains open.
 
+### NVMe doorbell and queue-slot admission (December 2, 2026)
+
+The NVMe driver already keeps its SQ/CQ/data frames private. Its doorbell
+address was computed from the device-reported CAP.DSTRD with no bound, so a
+malicious or buggy controller could steer MMIO writes up to ~0x41000 past BAR0.
+`nvme_doorbell_offset` now rejects DSTRD > 15 and any doorbell outside
+`0x1000..NVME_DOORBELL_WINDOW`; `NvmeController::init` fails closed before
+enabling the controller, and every submit/completion uses it. SQ/CQ slot
+addresses go through `nvme_sq_slot_offset`/`nvme_cq_slot_offset`.
+
+Evidence: Kani `prove_nvme_doorbell_in_window` (symbolic qid, DSTRD, direction)
+and `prove_nvme_queue_slots_in_frame` succeed; hosted test exhausts all `u16`
+cursors; `hal` checks for `x86_64-unknown-uefi`. Scope: BAR size itself is
+trusted from enumeration and no IOMMU confines the device.
+
 ### Completed integration evidence (December 2, 2026)
 
 ```sh
