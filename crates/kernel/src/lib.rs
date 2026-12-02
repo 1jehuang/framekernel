@@ -587,6 +587,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         msix,
                         &att[..n]
                     );
+                    kprintln!(
+                        "[rust-kernel] ENA bring-up diag (aenq, host_attr, maxq_ext status, maxq_ext dwords)={:x?}",
+                        hal::ena::bringup_diag()
+                    );
                 }
             }
         }

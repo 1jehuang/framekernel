@@ -70,6 +70,9 @@ pub const ADMIN_SET_FEATURE: u8 = 9;
 /// Feature IDs (`enum ena_admin_aq_feature_id`).
 pub const FEATURE_DEVICE_ATTRIBUTES: u8 = 1;
 pub const FEATURE_MTU: u8 = 14;
+pub const FEATURE_MAX_QUEUES_EXT: u8 = 7;
+pub const FEATURE_AENQ_CONFIG: u8 = 26;
+pub const FEATURE_HOST_ATTR_CONFIG: u8 = 28;
 
 /// Admin queue geometry (64-byte entries).
 pub const ADMIN_ENTRY_SIZE: usize = 64;
@@ -103,6 +106,16 @@ pub fn cq_attempts() -> ([(u8, u8, u16); 8], usize, u32) {
         n,
         MSIX_TABLE.load(core::sync::atomic::Ordering::Relaxed),
     )
+}
+
+/// Bring-up words: [0] AENQ_CONFIG status, [1] HOST_ATTR status, [2] MAX_QUEUES_EXT
+/// status, [3..11] MAX_QUEUES_EXT response dwords 8..40.
+static BRINGUP: [core::sync::atomic::AtomicU32; 12] =
+    [const { core::sync::atomic::AtomicU32::new(0xdead) }; 12];
+
+/// Snapshot of ENA bring-up diagnostic words (see `BRINGUP`).
+pub fn bringup_diag() -> [u32; 12] {
+    core::array::from_fn(|i| BRINGUP[i].load(core::sync::atomic::Ordering::Relaxed))
 }
 
 /// `(opcode, status, feature_id)` of the last failed ENA admin command, if any.
@@ -375,6 +388,36 @@ pub fn admin_get_feature(cmd_id: u16, phase: bool, feature_id: u8) -> AdminEntry
     let mut e = admin_common(cmd_id, ADMIN_GET_FEATURE, phase);
     e[17] = feature_id;
     e
+}
+
+/// `ena_admin_set_feat_cmd` for AENQ_CONFIG (enabled event groups).
+pub fn admin_set_aenq(cmd_id: u16, phase: bool, groups: u32) -> AdminEntry {
+    let mut e = admin_common(cmd_id, ADMIN_SET_FEATURE, phase);
+    e[17] = FEATURE_AENQ_CONFIG;
+    e[20..24].copy_from_slice(&groups.to_le_bytes());
+    e
+}
+
+/// `ena_admin_set_feat_cmd` for HOST_ATTR_CONFIG pointing at an `ena_admin_host_info` page.
+pub fn admin_set_host_attr(cmd_id: u16, phase: bool, info_phys: u64) -> AdminEntry {
+    let mut e = admin_common(cmd_id, ADMIN_SET_FEATURE, phase);
+    e[17] = FEATURE_HOST_ATTR_CONFIG;
+    put_mem_addr(&mut e, 20, info_phys);
+    e
+}
+
+/// Fill an `ena_admin_host_info` (os_type Linux-compatible, spec 2.0, driver 2.8.0).
+pub fn encode_host_info(bdf: u16, num_cpus: u16) -> [u8; 196] {
+    let mut h = [0u8; 196];
+    h[0..4].copy_from_slice(&1u32.to_le_bytes()); // ENA_ADMIN_OS_LINUX
+    h[4..15].copy_from_slice(b"rust-kernel");
+    h[136..140].copy_from_slice(b"6.1\0");
+    h[168..172].copy_from_slice(&0x0006_0100u32.to_le_bytes());
+    h[172..176].copy_from_slice(&(2u32 | 8 << 8).to_le_bytes());
+    h[184..186].copy_from_slice(&0x0200u16.to_le_bytes());
+    h[186..188].copy_from_slice(&bdf.to_le_bytes());
+    h[188..190].copy_from_slice(&num_cpus.to_le_bytes());
+    h
 }
 
 /// `ena_admin_set_feat_cmd` for MTU.
@@ -751,6 +794,37 @@ impl Ena {
             get_u32(&attr.raw, 16),
             core::sync::atomic::Ordering::Relaxed,
         );
+        // Linux-faithful bring-up before I/O queues: AENQ groups, host info, queue limits.
+        let st = |r: &Result<AdminCompletion, &'static str>| match r {
+            Ok(_) => 0,
+            Err(_) => last_admin_failure().map_or(0xffff, |f| f.1 as u32),
+        };
+        let groups = nic
+            .admin(|id, ph| admin_get_feature(id, ph, FEATURE_AENQ_CONFIG))
+            .map(|c| get_u32(&c.raw, 8))
+            .unwrap_or(0);
+        let r = nic.admin(|id, ph| admin_set_aenq(id, ph, groups));
+        BRINGUP[0].store(st(&r), core::sync::atomic::Ordering::Relaxed);
+        let host = Self::alloc(&info.pci)?;
+        let p = &info.pci;
+        let bdf = (p.bus as u16) << 8 | (p.dev as u16) << 3 | p.func as u16;
+        Self::write_bytes(&host, 0, &encode_host_info(bdf, 1));
+        let r = nic.admin(|id, ph| admin_set_host_attr(id, ph, host.addr));
+        BRINGUP[1].store(st(&r), core::sync::atomic::Ordering::Relaxed);
+        let r = nic.admin(|id, ph| {
+            let mut e = admin_get_feature(id, ph, FEATURE_MAX_QUEUES_EXT);
+            e[18] = 1; // feature_version
+            e
+        });
+        BRINGUP[2].store(st(&r), core::sync::atomic::Ordering::Relaxed);
+        if let Ok(c) = &r {
+            for i in 0..9 {
+                BRINGUP[3 + i].store(
+                    get_u32(&c.raw, 8 + 4 * i),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        }
         // MTU is optional (the device default is 1500); Linux only sets it on change.
         let _ = nic.admin(|id, ph| admin_set_mtu(id, ph, ENA_MTU));
 
