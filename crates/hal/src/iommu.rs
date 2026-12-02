@@ -902,6 +902,36 @@ mod proofs {
     }
 
     /// @proves_module:iommu
+    /// Revocation: a foreign domain cannot unmap (or steal) another domain's
+    /// frame, and after the owner unmaps, the device can no longer reach it and
+    /// the frame is free for exactly one new owner. Read-only maps stay read-only.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_unmap_revokes_device_access() {
+        let mut s: IommuSpace<ModelMem<8>, 10> = IommuSpace::new(ModelMem {
+            key: [(0, 0); 8],
+            val: [0; 8],
+            n: 0,
+            tables: 0,
+            max_tables: 8,
+        });
+        let a = s.new_domain(1, 3).unwrap();
+        let b = s.new_domain(2, 3).unwrap();
+        let frame: u64 = kani::any();
+        let w: bool = kani::any();
+        kani::assume(s.map(&a, frame, w).is_ok());
+        let off: u64 = kani::any::<u64>() & (PAGE - 1);
+        assert!(s.translate(&a, frame | off) == Some((frame | off, w)));
+        assert!(!s.unmap(&b, frame));
+        assert!(s.map(&b, frame, kani::any()).is_err());
+        assert!(s.translate(&b, frame | off).is_none());
+        assert!(s.translate(&a, frame | off) == Some((frame | off, w)));
+        assert!(s.unmap(&a, frame));
+        assert!(s.translate(&a, frame | off).is_none());
+        assert!(s.ledger.owner(frame >> 12).is_none());
+    }
+
+    /// @proves_module:iommu
     /// The ownership ledger never lets two domains own one frame.
     #[kani::proof]
     #[kani::unwind(5)]

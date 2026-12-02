@@ -756,3 +756,51 @@ scripts/run-qemu-net.sh` passes external e1000 HTTP through VT-d.
 Scope/gaps: if VT-d init fails the kernel logs it and DMA stays untranslated
 (fail-open for boot robustness); no AMD-Vi (c8a); no interrupt remapping;
 not yet verified on `.metal`. P0.6 remains open until hardware acceptance.
+
+### Shared page-table walker and IOMMU revocation (December 2, 2026)
+
+**Refactor.** `paging::walk` is a safe, generic 4-level walker over a
+`TableMemory` trait (`read`/`write`/`alloc_table`). Production `paging::map_4k`,
+`unmap_4k` and `translate` on x86_64 are now thin wrappers that run exactly
+`walk::map_4k_in` / `unmap_4k_in` / `translate_in` over `ActiveTables`
+(identity-mapped volatile access, the only remaining `unsafe` in that path),
+plus admission (`is_kernel_reserved_frame`, serialized-fork lock) and `invlpg`.
+Kani harnesses instantiate the same generic code with a bounded sparse model
+memory whose `read`/`write` assert they only touch allocated table frames.
+
+**New Kani harnesses (all SUCCESSFUL):**
+
+| Harness | Property (production code under test) | Time |
+|---|---|---|
+| `paging::mapping_proofs::prove_map_4k_exact_effect_and_wx` | For any VA, frame, flag bits and nondeterministic OOM at every table allocation: on success `va|off` translates to exactly `frame|off`, effective permissions (ANDed U/W, ORed NX over all 4 levels) satisfy W^X, U iff requested, user leaves only in the user range; no other page becomes mapped; on failure the page is unmapped; the walker never reads/writes a non-table frame. | 3.7 s |
+| `paging::mapping_proofs::prove_map_4k_preserves_other_mappings` | Installing a second mapping (shared ancestors, USER promotion, OOM) never changes an existing mapping's frame, W, NX or U. A supervisor leaf never becomes user-accessible. | 8.3 s |
+| `paging::mapping_proofs::prove_unmap_4k_exact_effect` | `unmap_4k_in` returns exactly the mapped frame for the target, `None` for any other address, and leaves other mappings intact. | 12.6 s |
+| `iommu::proofs::prove_unmap_revokes_device_access` | Production `IommuSpace`: a foreign domain can neither unmap nor map another domain's frame; after the owner unmaps, the device translation is gone and the ledger frees the frame. Read-only maps stay read-only. | 45 s |
+
+Non-vacuity check: replacing the admitted leaf in `walk::map_4k_soft_in` with
+raw `frame|flags|P` makes `prove_map_4k_exact_effect_and_wx` FAIL on six
+assertions (W^X, phys, user range, stray mapping), then restored.
+
+Configuration: Kani 0.68.0, CBMC 6.11.0, `cargo kani -p hal --lib`, base
+revision noted in the commit introducing this section; model bounds: 7 table
+frames, 8 written entries (two mappings), unwind 10. Regression:
+`./scripts/run-qemu.sh` and `./scripts/run-qemu-iommu.sh` pass with the refactor.
+`lapic` was added to `scripts/unsafe-proof-ledger.txt` (it had unsafe code and
+neither harness nor ledger entry, so `verify-unsafe.sh` failed at step 2).
+
+**Still unproved (honest scope):**
+- Proofs are bounded (two mappings, fresh root). Arbitrary pre-existing trees,
+  firmware huge-page trees, and `create_user_pml4`/`clone`/`destroy` are not
+  covered by these harnesses. `ActiveTables` correctness (identity map, the
+  tree being acyclic and exclusively owned) is a trusted assumption.
+- `map_4k` still replaces an existing leaf silently (the old frame leaks/aliases
+  unless the caller unmaps first). Proved: replacement affects only that VA.
+- Cross-address-space aliasing: the walker does not know frame ownership, so
+  two tenants mapping the same `PhysFrame` is prevented only by allocator
+  discipline. `PhysFrame` is still `Copy`; stale handles to a reallocated
+  frame remain undetectable (P0.1 linear ownership remains open).
+- TLB: only local `invlpg`; no remote shootdown/PCID proof.
+- IOMMU: still fail-open if VT-d init fails, no AMD-Vi, no interrupt remapping,
+  and nothing stops `mm::dealloc_frame` of a frame still DMA-mapped.
+- Privilege transitions: admission/sanitization logic is proved (see above);
+  entry/exit assembly, `sysretq`/`iretq` and per-CPU state remain unproved.
