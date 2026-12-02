@@ -40,7 +40,7 @@ fn frame_reclamation_bounded_sequence() {
                 && addr < MIN_ALLOC_ADDR + 2 * PAGE_SIZE
                 && addr % PAGE_SIZE == 0;
             let expected = valid && live[((addr - MIN_ALLOC_ADDR) / PAGE_SIZE) as usize];
-            assert_eq!(alloc.try_dealloc_frame(PhysFrame { addr }), expected);
+            assert_eq!(alloc.try_dealloc_frame(PhysFrame::from_raw(addr)), expected);
             if valid {
                 live[((addr - MIN_ALLOC_ADDR) / PAGE_SIZE) as usize] = false;
             }
@@ -104,13 +104,11 @@ fn recycled_overflow_retains_accounting() {
         .alloc_contiguous(MAX_RECYCLED_FRAMES as u64 + 1)
         .unwrap();
     for i in 0..MAX_RECYCLED_FRAMES {
-        assert!(alloc.try_dealloc_frame(PhysFrame {
-            addr: MIN_ALLOC_ADDR + i as u64 * PAGE_SIZE
-        }));
+        assert!(
+            alloc.try_dealloc_frame(PhysFrame::from_raw(MIN_ALLOC_ADDR + i as u64 * PAGE_SIZE))
+        );
     }
-    let retained = PhysFrame {
-        addr: MIN_ALLOC_ADDR + MAX_RECYCLED_FRAMES as u64 * PAGE_SIZE,
-    };
+    let retained = PhysFrame::from_raw(MIN_ALLOC_ADDR + MAX_RECYCLED_FRAMES as u64 * PAGE_SIZE);
     assert!(!alloc.try_dealloc_frame(retained));
     assert!(!alloc.try_dealloc_frame(retained));
     assert_eq!(alloc.allocated_frames(), 1);
@@ -135,7 +133,7 @@ fn reserved_frames_never_reclaimed_or_reissued() {
     let end = reserved.addr + 2 * PAGE_SIZE;
     let addr: u64 = kani::any();
     kani::assume(addr >= reserved.addr && addr < end);
-    assert!(!alloc.try_dealloc_frame(PhysFrame { addr }));
+    assert!(!alloc.try_dealloc_frame(PhysFrame::from_raw(addr)));
     assert_eq!(alloc.allocated_frames(), 2);
     for _ in 0..3 {
         if let Some(frame) = alloc.alloc_frame() {
@@ -161,5 +159,20 @@ fn page_overlap_predicate_exact() {
     }
     if start >= end {
         assert!(!page_overlaps_range(addr, start, end));
+    }
+}
+
+/// HAL-internal `PhysFrame::new` admits exactly 4 KiB-aligned addresses and
+/// preserves them; `from_raw` is the only other constructor (crate-private).
+#[kani::proof]
+fn phys_frame_new_admits_exactly_aligned() {
+    let addr: u64 = kani::any();
+    match PhysFrame::new(addr) {
+        Some(f) => {
+            assert!(addr % PAGE_SIZE == 0);
+            assert!(f.addr == addr);
+            assert!(f == PhysFrame::from_raw(addr));
+        }
+        None => assert!(addr % PAGE_SIZE != 0),
     }
 }

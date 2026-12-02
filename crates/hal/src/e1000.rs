@@ -151,8 +151,8 @@ impl E1000 {
         };
         let rx_ring = alloc()?;
         let tx_ring = alloc()?;
-        let mut rx_bufs = [PhysFrame { addr: 0 }; BUF_FRAMES];
-        let mut tx_bufs = [PhysFrame { addr: 0 }; BUF_FRAMES];
+        let mut rx_bufs = [PhysFrame::from_raw(0); BUF_FRAMES];
+        let mut tx_bufs = [PhysFrame::from_raw(0); BUF_FRAMES];
         for f in rx_bufs.iter_mut().chain(tx_bufs.iter_mut()) {
             *f = alloc()?;
         }

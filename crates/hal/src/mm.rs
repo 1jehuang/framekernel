@@ -11,16 +11,40 @@ use crate::boot::{BootInfo, MAX_MEMORY_REGIONS, MemoryRegion, PAGE_SIZE};
 const MIN_ALLOC_ADDR: u64 = 0x10_0000;
 
 /// A 4 KiB-aligned physical memory frame.
+///
+/// Unforgeable outside `hal`: the private `_cap` field forbids struct literals in
+/// other crates and every constructor is `pub(crate)`, so safe kernel code can
+/// only obtain a `PhysFrame` from the allocator (or another HAL API that issued
+/// it). `addr` stays readable for diagnostics.
+///
+/// ```compile_fail
+/// let _forged = hal::mm::PhysFrame { addr: 0x1000 };
+/// ```
+/// ```compile_fail
+/// let _forged = hal::mm::PhysFrame::new(0x1000);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PhysFrame {
     pub addr: u64,
+    _cap: (),
 }
 
 impl PhysFrame {
+    /// HAL-internal: wrap a raw physical address. Callers must ensure the
+    /// address names a frame they own (allocator output, PTE contents, tests).
     #[inline]
-    pub const fn new(addr: u64) -> Option<Self> {
+    pub(crate) const fn from_raw(addr: u64) -> Self {
+        Self { addr, _cap: () }
+    }
+
+    #[inline]
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
+        allow(dead_code)
+    )]
+    pub(crate) const fn new(addr: u64) -> Option<Self> {
         if addr % PAGE_SIZE == 0 {
-            Some(Self { addr })
+            Some(Self::from_raw(addr))
         } else {
             None
         }
@@ -179,7 +203,7 @@ impl FrameAllocator {
             self.recycled_count -= 1;
             let addr = self.recycled[self.recycled_count];
             self.allocated_frames += 1;
-            return Some(PhysFrame { addr });
+            return Some(PhysFrame::from_raw(addr));
         }
         self.alloc_contiguous(1)
     }
@@ -197,7 +221,7 @@ impl FrameAllocator {
                 r.start += needed;
                 r.len -= needed;
                 self.allocated_frames += count;
-                return Some(PhysFrame { addr });
+                return Some(PhysFrame::from_raw(addr));
             }
         }
         None
@@ -672,7 +696,7 @@ mod tests {
             MIN_ALLOC_ADDR + 4 * PAGE_SIZE,
             u64::MAX,
         ] {
-            alloc.dealloc_frame(PhysFrame { addr });
+            alloc.dealloc_frame(PhysFrame::from_raw(addr));
             assert_eq!(alloc.allocated_frames(), 1);
             assert_eq!(alloc.recycled_count, 0);
         }
@@ -722,13 +746,11 @@ mod tests {
             .alloc_contiguous(MAX_RECYCLED_FRAMES as u64 + 1)
             .unwrap();
         for index in 0..MAX_RECYCLED_FRAMES {
-            alloc.dealloc_frame(PhysFrame {
-                addr: MIN_ALLOC_ADDR + index as u64 * PAGE_SIZE,
-            });
+            alloc.dealloc_frame(PhysFrame::from_raw(
+                MIN_ALLOC_ADDR + index as u64 * PAGE_SIZE,
+            ));
         }
-        let retained = PhysFrame {
-            addr: MIN_ALLOC_ADDR + MAX_RECYCLED_FRAMES as u64 * PAGE_SIZE,
-        };
+        let retained = PhysFrame::from_raw(MIN_ALLOC_ADDR + MAX_RECYCLED_FRAMES as u64 * PAGE_SIZE);
         assert_eq!(alloc.dealloc_frames(&[retained, retained]), 0);
         assert_eq!(alloc.allocated_frames(), 1);
         let popped = alloc.alloc_frame().unwrap();
@@ -752,7 +774,7 @@ mod tests {
         alloc.init_from_boot_info(&info);
         let heap = alloc.reserve_contiguous(2).unwrap();
         for addr in [heap.addr, heap.addr + PAGE_SIZE] {
-            assert!(!alloc.try_dealloc_frame(PhysFrame { addr }));
+            assert!(!alloc.try_dealloc_frame(PhysFrame::from_raw(addr)));
         }
         let a = alloc.alloc_frame().unwrap();
         let b = alloc.alloc_frame().unwrap();

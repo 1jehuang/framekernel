@@ -301,9 +301,7 @@ mod x86_64 {
             (test_vaddr, frame, PageFlags::USER_RO),
             (
                 test_vaddr,
-                PhysFrame {
-                    addr: frame.addr | 1,
-                },
+                PhysFrame::from_raw(frame.addr | 1),
                 PageFlags::KERNEL_RW,
             ),
         ] {
@@ -404,7 +402,7 @@ mod x86_64 {
             unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len()) }
         }
         fn free(&mut self, frame: u64) {
-            mm::dealloc_frame(PhysFrame { addr: frame });
+            mm::dealloc_frame(PhysFrame::from_raw(frame));
         }
     }
 }
@@ -865,7 +863,7 @@ mod tests {
     #[test]
     fn mapping_admission_rejects_address_injection_and_invalid_inputs() {
         let va = crate::uaccess::USER_MIN;
-        let frame = PhysFrame { addr: 0x2000 };
+        let frame = PhysFrame::from_raw(0x2000);
         assert_eq!(
             checked_leaf_4k(va, frame, PageFlags::USER_RW),
             Ok(0x2000 | PageFlags::USER_RW.0)
@@ -874,7 +872,7 @@ mod tests {
             assert!(checked_leaf_4k(va, frame, PageFlags(PageFlags::USER_RW.0 | flags)).is_err());
         }
         for addr in [0, 1, 0x2001, 1 << 52, 1 << 63] {
-            assert!(checked_leaf_4k(va, PhysFrame { addr }, PageFlags::USER_RW).is_err());
+            assert!(checked_leaf_4k(va, PhysFrame::from_raw(addr), PageFlags::USER_RW).is_err());
         }
         for addr in [
             va + 1,
@@ -927,7 +925,7 @@ mod mapping_proofs {
             || (va >= crate::uaccess::USER_MIN
                 && va as u128 + 4096 <= crate::uaccess::USER_MAX as u128);
         let expected = canonical && va % 4096 == 0 && valid_pa && known_flags && wx_ok && user_ok;
-        let result = checked_leaf_4k(va, PhysFrame { addr: pa }, PageFlags(bits));
+        let result = checked_leaf_4k(va, PhysFrame::from_raw(pa), PageFlags(bits));
         assert_eq!(result.is_ok(), expected);
         if let Ok(leaf) = result {
             assert_eq!(leaf, pa | bits | FLAG_PRESENT);
@@ -939,7 +937,7 @@ mod mapping_proofs {
         let va: u64 = kani::any();
         let pa: u64 = kani::any();
         let flags = PageFlags(kani::any());
-        if let Ok(leaf) = checked_leaf_4k(va, PhysFrame { addr: pa }, flags) {
+        if let Ok(leaf) = checked_leaf_4k(va, PhysFrame::from_raw(pa), flags) {
             assert_eq!(leaf & 0x000f_ffff_ffff_f000, pa);
             assert_eq!(leaf & 7, flags.0 & 7 | FLAG_PRESENT);
             assert_eq!(leaf & FLAG_NO_EXECUTE, flags.0 & FLAG_NO_EXECUTE);

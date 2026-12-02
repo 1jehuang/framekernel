@@ -10,10 +10,8 @@
 //! assert_eq!(uaccess::copy_to_user(uaccess::USER_MIN, &[1]), Err(-14));
 //! assert_eq!(uaccess::copy_from_user(0, &mut []), Ok(()));
 //! assert_eq!(uaccess::copy_to_user(u64::MAX, &[]), Ok(()));
-//! let frame = mm::PhysFrame::new(4096).unwrap();
-//! mm::zero_frame(frame);
-//! assert!(mm::write_frame(frame, 0, &[1]).is_err());
-//! assert!(paging::map_4k(uaccess::USER_MIN, frame, paging::PageFlags::USER_RW).is_err());
+//! // Frames are unforgeable outside `hal`; the hosted allocator issues none.
+//! assert!(mm::alloc_frame().is_none());
 //! assert_eq!(paging::translate(uaccess::USER_MIN), None);
 //! assert_eq!(paging::unmap_4k(uaccess::USER_MIN), None);
 //! assert_eq!(paging::create_user_pml4(), None);

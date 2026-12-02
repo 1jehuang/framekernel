@@ -592,8 +592,8 @@ impl Ena {
     /// Reset the device, bring up admin queues, and create one TX + one RX I/O queue.
     pub fn init(info: &EnaInfo) -> Result<Self, &'static str> {
         crate::pci::enable_bus_master(&info.pci);
-        let mut tx_bufs = [PhysFrame { addr: 0 }; BUF_FRAMES];
-        let mut rx_bufs = [PhysFrame { addr: 0 }; BUF_FRAMES];
+        let mut tx_bufs = [PhysFrame::from_raw(0); BUF_FRAMES];
+        let mut rx_bufs = [PhysFrame::from_raw(0); BUF_FRAMES];
         for f in tx_bufs.iter_mut().chain(rx_bufs.iter_mut()) {
             *f = Self::alloc()?;
         }

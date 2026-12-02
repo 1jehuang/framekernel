@@ -405,6 +405,23 @@ and `prove_nvme_queue_slots_in_frame` succeed; hosted test exhausts all `u16`
 cursors; `hal` checks for `x86_64-unknown-uefi`. Scope: BAR size itself is
 trusted from enumeration and no IOMMU confines the device.
 
+### PhysFrame construction capability (December 2, 2026)
+
+`PhysFrame` now has a private `_cap` field and only `pub(crate)` constructors
+(`from_raw`, `new`), so code outside `hal` can no longer forge a frame handle by
+struct literal or `PhysFrame::new`. Kernel crates obtain frames only from HAL
+APIs that issued them (allocator, tenant arena via the allocator).
+
+Evidence: `compile_fail` doctests on `PhysFrame` (struct literal and `new` from
+another crate), Kani `phys_frame_new_admits_exactly_aligned` plus the existing
+allocator harnesses re-run successfully, hosted tests, and a passing QEMU boot.
+
+Residual (not closed): `addr` is still a public mutable field and `PhysFrame`
+is `Copy`, so safe code can still retarget (`f.addr = x`) or duplicate a handle
+it legitimately holds. Making `addr` private needs three read sites in
+`crates/kernel/src/lib.rs` switched to an accessor; removing `Copy` (linear
+ownership) needs arena, paging and `linux_abi.rs` redesign.
+
 ### Completed integration evidence (December 2, 2026)
 
 ```sh
