@@ -34,6 +34,8 @@ pub mod acpi;
 pub mod boot;
 pub mod context;
 pub mod ena;
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+mod heap_guard_selftest;
 pub mod mitigation;
 pub mod mm;
 pub mod nvme;

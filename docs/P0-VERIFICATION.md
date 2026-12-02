@@ -296,6 +296,27 @@ currently allocated address is indistinguishable from its legitimate owner.
 Safe APIs for frame writes, mapping and root switching still need an enforceable
 capability/lifetime design, not just these reclamation checks.
 
+### Kernel-heap frame reservation (December 2, 2026)
+
+The first physical state is now enforced: the boot kernel heap. `mm::init` is
+one-shot (later calls return `(0, 0)` without touching the allocator or heap).
+The heap is carved by `FrameAllocator::reserve_contiguous`, which is valid only
+before any ordinary allocation and moves the region's issued-range start past
+the reservation, so forged handles naming heap frames are never reclaimable or
+reissued. Immutable heap bounds are published once; `zero_frame`, `write_frame`
+(also rejecting misaligned frames) and the ordinary `map_4k` refuse any frame
+overlapping them.
+
+Evidence: Kani `reserved_frames_never_reclaimed_or_reissued` (arbitrary forged
+address in a two-frame reservation, subsequent allocations, boot-only reservation)
+and `page_overlap_predicate_exact` (arbitrary 64-bit address/range); hosted
+edge tests; and a guest regression (`heap_guard_selftest`) that forges a handle
+to a live page-aligned `Box` and checks zero/write/dealloc/map/re-init leave its
+sentinel, frame statistics and the target mapping unchanged.
+
+Scope: only the heap is classified. Kernel image, page tables, stacks, firmware
+and MMIO ranges, and live tenant frames remain forgeable through the same APIs.
+
 ### Completed integration evidence (December 2, 2026)
 
 ```sh
@@ -356,6 +377,8 @@ relies on these contracts.
    `SAFETY` comment. `PhysFrame` currently has a public address and is `Copy`.
    `zero_frame`, `write_frame`, deallocation, raw-root switching and mapping
    therefore need ownership/provenance enforcement. Alignment is not ownership.
+   The kernel heap is the first enforced state (see the reservation section);
+   all other states remain unenforced.
 3. The former public `CpuContext` register image and safe arbitrary-stack/switch
    APIs have been removed from the public surface. Preparation and raw switching
    are private unsafe operations used only by a guarded fixed-stack selftest.

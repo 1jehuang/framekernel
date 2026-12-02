@@ -3,7 +3,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::boot::{BootInfo, MAX_MEMORY_REGIONS, MemoryRegion, PAGE_SIZE};
 
@@ -203,6 +203,26 @@ impl FrameAllocator {
         None
     }
 
+    /// Permanently carve `count` frames for a boot-time owner such as the kernel heap.
+    ///
+    /// Only valid before any ordinary allocation. Reserved frames remain counted as
+    /// allocated but are excluded from the issued range, so forged handles naming
+    /// them can never be reclaimed and later handed to another owner.
+    pub fn reserve_contiguous(&mut self, count: u64) -> Option<PhysFrame> {
+        if self.allocated_frames != 0 || self.recycled_count != 0 {
+            return None;
+        }
+        let frame = self.alloc_contiguous(count)?;
+        for i in 0..self.region_count {
+            if self.region_starts[i] == frame.addr {
+                self.region_starts[i] = self.regions[i].start;
+                return Some(frame);
+            }
+        }
+        // Unreachable for a fresh allocator: alloc_contiguous returns a region start.
+        None
+    }
+
     /// Return an issued, not currently recycled frame to the free pool.
     /// Invalid addresses and duplicate returns are ignored in release builds too.
     /// If the fixed recycled stack is full, retain the frame as allocated. This
@@ -267,16 +287,60 @@ const fn align_down(addr: u64, align: u64) -> u64 {
 
 static FRAME_ALLOC: SpinLock<FrameAllocator> = SpinLock::new(FrameAllocator::empty());
 
+/// One-shot guard for global allocator and heap initialization.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+static MM_INITIALIZED: AtomicBool = AtomicBool::new(false);
+/// Physical byte range `[start, end)` permanently owned by the kernel heap.
+/// Published once before the heap is usable, never changed afterward.
+static HEAP_RESERVED_START: AtomicU64 = AtomicU64::new(0);
+static HEAP_RESERVED_END: AtomicU64 = AtomicU64::new(0);
+
+/// True when the 4 KiB page containing `addr` overlaps `[start, end)`.
+#[inline]
+pub(crate) const fn page_overlaps_range(addr: u64, start: u64, end: u64) -> bool {
+    let page = align_down(addr, PAGE_SIZE);
+    let page_end = page.saturating_add(PAGE_SIZE);
+    start < end && page < end && start < page_end
+}
+
+/// True if `frame` names memory permanently reserved for the kernel heap.
+///
+/// This rejects one concrete class of forged handles. It does not establish
+/// ownership of other live frames (tenant pages, page tables, stacks, image).
+#[inline]
+pub fn is_kernel_reserved_frame(frame: PhysFrame) -> bool {
+    page_overlaps_range(
+        frame.addr,
+        HEAP_RESERVED_START.load(Ordering::Acquire),
+        HEAP_RESERVED_END.load(Ordering::Acquire),
+    )
+}
+
+/// Admission for public raw frame writes: aligned and not kernel-reserved.
+#[inline]
+fn frame_write_admitted(frame: PhysFrame) -> bool {
+    frame.addr.is_multiple_of(PAGE_SIZE) && !is_kernel_reserved_frame(frame)
+}
+
 /// Initialize the global physical frame allocator and carve out the initial kernel heap.
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
+    // Reinitialization would reissue live frames and re-seat the live heap.
+    if MM_INITIALIZED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return (0, 0);
+    }
     let mut alloc = FRAME_ALLOC.lock();
     alloc.init_from_boot_info(boot_info);
     let total = alloc.total_frames();
     let heap_base = alloc
-        .alloc_contiguous(heap_pages)
+        .reserve_contiguous(heap_pages)
         .expect("insufficient physical RAM for initial kernel heap");
     let heap_bytes = (heap_pages * PAGE_SIZE) as usize;
+    HEAP_RESERVED_START.store(heap_base.addr, Ordering::Release);
+    HEAP_RESERVED_END.store(heap_base.addr + heap_pages * PAGE_SIZE, Ordering::Release);
     drop(alloc);
 
     // SAFETY: Under UEFI identity mapping, `heap_base.addr` is directly writable
@@ -315,7 +379,12 @@ pub fn frame_stats() -> (u64, u64) {
 }
 
 /// Zero an entire 4 KiB physical frame.
+///
+/// Misaligned and kernel-heap frames are ignored rather than written.
 pub fn zero_frame(frame: PhysFrame) {
+    if !frame_write_admitted(frame) {
+        return;
+    }
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     // SAFETY: Caller owns `frame`; under identity mapping `frame.addr` is writable RAM.
     unsafe {
@@ -332,6 +401,9 @@ pub fn write_frame(frame: PhysFrame, offset: usize, data: &[u8]) -> Result<(), &
         .is_none_or(|end| end > PAGE_SIZE as usize)
     {
         return Err("write_frame out of bounds");
+    }
+    if !frame_write_admitted(frame) {
+        return Err("write_frame rejected misaligned or kernel-reserved frame");
     }
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     // SAFETY: Caller owns `frame` and `offset + data.len() <= PAGE_SIZE`.
@@ -670,6 +742,38 @@ mod tests {
             assert_ne!(frame, popped);
         }
         assert!(alloc.alloc_frame().is_none());
+    }
+
+    #[test]
+    fn reserved_boot_frames_are_permanent() {
+        let mut info = BootInfo::empty();
+        info.push_usable_region(MIN_ALLOC_ADDR, 4 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::empty();
+        alloc.init_from_boot_info(&info);
+        let heap = alloc.reserve_contiguous(2).unwrap();
+        for addr in [heap.addr, heap.addr + PAGE_SIZE] {
+            assert!(!alloc.try_dealloc_frame(PhysFrame { addr }));
+        }
+        let a = alloc.alloc_frame().unwrap();
+        let b = alloc.alloc_frame().unwrap();
+        assert!(a.addr >= heap.addr + 2 * PAGE_SIZE && b.addr >= heap.addr + 2 * PAGE_SIZE);
+        assert!(alloc.alloc_frame().is_none());
+        assert_eq!(alloc.dealloc_frames(&[a, b]), 2);
+        assert_eq!(alloc.allocated_frames(), 2);
+        assert!(alloc.reserve_contiguous(1).is_none());
+    }
+
+    #[test]
+    fn page_overlap_edges() {
+        let (s, e) = (0x20_0000, 0x20_2000);
+        assert!(page_overlaps_range(s, s, e));
+        assert!(page_overlaps_range(s + 0x1fff, s, e));
+        assert!(page_overlaps_range(s + 0x1001, s, e));
+        assert!(!page_overlaps_range(s - 1, s + 1, e));
+        assert!(!page_overlaps_range(s - PAGE_SIZE, s, e));
+        assert!(!page_overlaps_range(e, s, e));
+        assert!(!page_overlaps_range(u64::MAX, s, e));
+        assert!(!page_overlaps_range(s, 0, 0));
     }
 
     #[test]

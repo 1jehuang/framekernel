@@ -188,6 +188,9 @@ mod x86_64 {
     /// Map a 4 KiB virtual page to `frame` in the active address space.
     pub fn map_4k(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<(), &'static str> {
         let leaf = checked_leaf_4k(vaddr, frame, flags)?;
+        if mm::is_kernel_reserved_frame(frame) {
+            return Err("kernel-reserved frame cannot be mapped");
+        }
         if fork_mapping_locked(read_cr3()) {
             return Err("serialized child mappings are immutable");
         }
@@ -339,6 +342,10 @@ mod x86_64 {
 
         mm::dealloc_frame(frame);
         crate::uaccess::selftest()?;
+        crate::heap_guard_selftest::run()?;
+        crate::kprintln!(
+            "[rust-kernel] P0 heap frame guard: forged heap frames rejected by write/zero/dealloc/map/reinit"
+        );
         Ok(())
     }
 

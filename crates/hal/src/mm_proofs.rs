@@ -120,3 +120,46 @@ fn recycled_overflow_retains_accounting() {
     assert!(!alloc.try_dealloc_frame(retained));
     assert_eq!(alloc.allocated_frames(), 1);
 }
+
+/// Boot reservation is permanent: no arbitrary forged address inside the reserved
+/// range is reclaimable, and later allocations never return reserved frames.
+#[kani::proof]
+#[kani::unwind(6)]
+fn reserved_frames_never_reclaimed_or_reissued() {
+    let mut info = BootInfo::empty();
+    info.push_usable_region(MIN_ALLOC_ADDR, 4 * PAGE_SIZE);
+    let mut alloc = FrameAllocator::empty();
+    alloc.init_from_boot_info(&info);
+    let reserved = alloc.reserve_contiguous(2).unwrap();
+    assert_eq!(reserved.addr, MIN_ALLOC_ADDR);
+    let end = reserved.addr + 2 * PAGE_SIZE;
+    let addr: u64 = kani::any();
+    kani::assume(addr >= reserved.addr && addr < end);
+    assert!(!alloc.try_dealloc_frame(PhysFrame { addr }));
+    assert_eq!(alloc.allocated_frames(), 2);
+    for _ in 0..3 {
+        if let Some(frame) = alloc.alloc_frame() {
+            assert!(!page_overlaps_range(frame.addr, reserved.addr, end));
+            assert!(alloc.try_dealloc_frame(frame));
+        }
+    }
+    // Reservation is boot-only.
+    assert!(alloc.reserve_contiguous(1).is_none());
+}
+
+/// Overlap predicate is exact for arbitrary addresses and nonempty ranges.
+#[kani::proof]
+fn page_overlap_predicate_exact() {
+    let addr: u64 = kani::any();
+    let start: u64 = kani::any();
+    let end: u64 = kani::any();
+    let page = addr & !(PAGE_SIZE - 1);
+    let expected = start < end && page < end && start < page.saturating_add(PAGE_SIZE);
+    assert_eq!(page_overlaps_range(addr, start, end), expected);
+    if start < end && addr >= start && addr < end {
+        assert!(page_overlaps_range(addr, start, end));
+    }
+    if start >= end {
+        assert!(!page_overlaps_range(addr, start, end));
+    }
+}
