@@ -139,7 +139,7 @@ pub fn load_elf64_with_args(
         let mut page = start_page;
         while page < end_page {
             let frame = mm::alloc_frame().ok_or("OOM allocating ELF segment frame")?;
-            mm::zero_frame(frame);
+            mm::zero_frame(&frame);
 
             // Copy overlapping file bytes into this page.
             let seg_file_end = p_vaddr + p_filesz as u64;
@@ -149,7 +149,7 @@ pub fn load_elf64_with_args(
                 let page_off = (copy_start - page) as usize;
                 let file_off = p_offset + (copy_start - p_vaddr) as usize;
                 let len = (copy_end - copy_start) as usize;
-                mm::write_frame(frame, page_off, &image[file_off..file_off + len])?;
+                mm::write_frame(&frame, page_off, &image[file_off..file_off + len])?;
             }
 
             paging::map_4k(page, frame, flags)?;
@@ -163,7 +163,7 @@ pub fn load_elf64_with_args(
     for i in 0..USER_STACK_PAGES {
         let vaddr = stack_base + i * PAGE_SIZE;
         let frame = mm::alloc_frame().ok_or("OOM allocating user stack frame")?;
-        mm::zero_frame(frame);
+        mm::zero_frame(&frame);
         paging::map_4k(vaddr, frame, PageFlags::USER_RW)?;
         mapped_pages.push(vaddr);
     }
@@ -363,14 +363,14 @@ fn load_elf64_at(image: &[u8], bias_override: Option<u64>) -> Result<LoadedElf, 
         let mut page = start_page;
         while page < end_page {
             let frame = mm::alloc_frame().ok_or("OOM allocating interp frame")?;
-            mm::zero_frame(frame);
+            mm::zero_frame(&frame);
             let copy_start = page.max(p_vaddr);
             let copy_end = (page + PAGE_SIZE).min(p_vaddr + p_filesz as u64);
             if copy_end > copy_start {
                 let page_off = (copy_start - page) as usize;
                 let file_off = p_offset + (copy_start - p_vaddr) as usize;
                 let len = (copy_end - copy_start) as usize;
-                mm::write_frame(frame, page_off, &image[file_off..file_off + len])?;
+                mm::write_frame(&frame, page_off, &image[file_off..file_off + len])?;
             }
             paging::map_4k(page, frame, flags)?;
             mapped_pages.push(page);

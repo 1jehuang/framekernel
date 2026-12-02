@@ -33,13 +33,13 @@ impl PageFlags {
 /// This prevents malformed addresses/flags from selecting an unintended leaf.
 /// It does not establish physical ownership or the CPU's MAXPHYADDR capability.
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
-fn checked_leaf_4k(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<u64, &'static str> {
+fn checked_leaf_4k(vaddr: u64, frame: u64, flags: PageFlags) -> Result<u64, &'static str> {
     const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
     const SUPPORTED: u64 = FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE;
     if !is_canonical_address(vaddr) || vaddr & 4095 != 0 {
         return Err("noncanonical or unaligned 4K virtual address");
     }
-    if frame.addr == 0 || frame.addr & ADDRESS != frame.addr {
+    if frame == 0 || frame & ADDRESS != frame {
         return Err("invalid 4K physical address encoding");
     }
     if flags.0 & !SUPPORTED != 0 || flags.is_wx_violation() {
@@ -48,7 +48,7 @@ fn checked_leaf_4k(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<u64
     if flags.0 & FLAG_USER != 0 && !crate::uaccess::is_valid_user_range(vaddr, 4096) {
         return Err("user mapping outside supported user range");
     }
-    Ok(frame.addr | flags.0 | FLAG_PRESENT)
+    Ok(frame | flags.0 | FLAG_PRESENT)
 }
 
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
@@ -183,52 +183,89 @@ mod x86_64 {
         }
     }
 
-    /// Map a 4 KiB virtual page to `frame` in the active address space.
-    pub fn map_4k(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<(), &'static str> {
-        checked_leaf_4k(vaddr, frame, flags)?;
-        if mm::is_kernel_reserved_frame(frame) {
-            return Err("kernel-reserved frame cannot be mapped");
+    /// Release a leaf replaced or removed from the active tree. Private leaves
+    /// return to the allocator; `FLAG_SHARED` leaves stay owned by their cache.
+    fn release_leaf(entry: u64) {
+        if entry & FLAG_PRESENT != 0 && entry & FLAG_SHARED == 0 {
+            mm::dealloc_frame(PhysFrame::from_raw(entry & ADDR_MASK));
         }
-        if fork_mapping_locked(read_cr3()) {
-            return Err("serialized child mappings are immutable");
-        }
-        walk::map_4k_in(&mut ActiveTables, read_cr3(), vaddr, frame, flags)?;
-        flush_tlb(vaddr);
-        Ok(())
     }
 
-    /// Map a cache-owned frame; the leaf carries `FLAG_SHARED`.
-    pub fn map_4k_shared(
+    /// HAL-internal mapping that borrows the frame: admission, walk and flush,
+    /// returning the replaced leaf entry (0 if none) without releasing anything.
+    pub(crate) fn map_4k_borrowed(
         vaddr: u64,
-        frame: PhysFrame,
+        frame: &PhysFrame,
         flags: PageFlags,
-    ) -> Result<(), &'static str> {
+    ) -> Result<u64, &'static str> {
         if mm::is_kernel_reserved_frame(frame) {
             return Err("kernel-reserved frame cannot be mapped");
         }
         if fork_mapping_locked(read_cr3()) {
             return Err("serialized child mappings are immutable");
         }
-        walk::map_4k_soft_in(
+        let old = walk::map_4k_in(&mut ActiveTables, read_cr3(), vaddr, frame.addr, flags)?;
+        flush_tlb(vaddr);
+        Ok(old)
+    }
+
+    /// Map a 4 KiB virtual page to `frame`, consuming the owner token: the page
+    /// table now owns the frame. On error the frame is returned to the allocator.
+    /// A replaced private leaf is freed after the TLB flush.
+    pub fn map_4k(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<(), &'static str> {
+        match map_4k_borrowed(vaddr, &frame, flags) {
+            Ok(old) => {
+                if old & ADDR_MASK != frame.addr {
+                    release_leaf(old);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if !mm::is_kernel_reserved_frame(&frame) {
+                    mm::dealloc_frame(frame);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Map a cache-owned shared frame read-only; the leaf carries `FLAG_SHARED`.
+    pub fn map_4k_shared(
+        vaddr: u64,
+        frame: mm::SharedFrame,
+        flags: PageFlags,
+    ) -> Result<(), &'static str> {
+        if flags.0 & FLAG_WRITABLE != 0 {
+            return Err("shared frames are read-only");
+        }
+        if fork_mapping_locked(read_cr3()) {
+            return Err("serialized child mappings are immutable");
+        }
+        let old = walk::map_4k_soft_in(
             &mut ActiveTables,
             read_cr3(),
             vaddr,
-            frame,
+            frame.addr,
             flags,
             FLAG_SHARED,
         )?;
         flush_tlb(vaddr);
+        release_leaf(old);
         Ok(())
     }
 
-    /// Unmap and return `(frame, shared)`.
-    pub fn unmap_4k_entry(vaddr: u64) -> Option<(PhysFrame, bool)> {
+    /// Unmap and return the leaf as an owned or shared frame.
+    pub fn unmap_4k_entry(vaddr: u64) -> Option<Unmapped> {
         if fork_mapping_locked(read_cr3()) {
             return None;
         }
         let e = walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), vaddr)?;
         flush_tlb(vaddr);
-        Some((PhysFrame::new(e & walk::ADDR)?, e & FLAG_SHARED != 0))
+        Some(if e & FLAG_SHARED != 0 {
+            Unmapped::Shared(mm::SharedFrame::from_raw(e & ADDR_MASK))
+        } else {
+            Unmapped::Owned(PhysFrame::from_raw(e & ADDR_MASK))
+        })
     }
 
     /// Free every user leaf (except `FLAG_SHARED`), every user table and the root.
@@ -264,14 +301,12 @@ mod x86_64 {
         Ok(())
     }
 
-    /// Unmap a 4 KiB virtual page in the active address space and return its mapped frame.
+    /// Unmap a 4 KiB page; returns the frame only if this address space owned it.
     pub fn unmap_4k(vaddr: u64) -> Option<PhysFrame> {
-        if fork_mapping_locked(read_cr3()) {
-            return None;
+        match unmap_4k_entry(vaddr)? {
+            Unmapped::Owned(f) => Some(f),
+            Unmapped::Shared(_) => None,
         }
-        let pa = walk::unmap_4k_in(&mut ActiveTables, read_cr3(), vaddr)?;
-        flush_tlb(vaddr);
-        PhysFrame::new(pa)
     }
 
     /// Translate a virtual address in the active address space to its physical address.
@@ -287,30 +322,32 @@ mod x86_64 {
 
         // W^X must be rejected.
         let wx = PageFlags(FLAG_PRESENT | FLAG_WRITABLE);
-        if map_4k(test_vaddr, frame, wx).is_ok() {
+        if map_4k_borrowed(test_vaddr, &frame, wx).is_ok() {
             return Err("W^X check failed to reject writable+executable page");
         }
 
-        map_4k(test_vaddr, frame, PageFlags::KERNEL_RW)?;
+        map_4k_borrowed(test_vaddr, &frame, PageFlags::KERNEL_RW)?;
         if translate(test_vaddr) != Some(frame.addr) {
             return Err("translate() mismatch after map_4k");
         }
 
         for (addr, candidate, flags) in [
-            (test_vaddr ^ (1 << 48), frame, PageFlags::KERNEL_RW),
+            (test_vaddr ^ (1 << 48), frame.alias(), PageFlags::KERNEL_RW),
             (
                 test_vaddr,
-                frame,
+                frame.alias(),
                 PageFlags(PageFlags::KERNEL_RW.0 | 0x1000),
             ),
-            (test_vaddr, frame, PageFlags::USER_RO),
+            (test_vaddr, frame.alias(), PageFlags::USER_RO),
             (
                 test_vaddr,
                 PhysFrame::from_raw(frame.addr | 1),
                 PageFlags::KERNEL_RW,
             ),
         ] {
-            if map_4k(addr, candidate, flags).is_ok() || translate(test_vaddr) != Some(frame.addr) {
+            if map_4k_borrowed(addr, &candidate, flags).is_ok()
+                || translate(test_vaddr) != Some(frame.addr)
+            {
                 return Err("malformed mapping accepted or changed existing leaf");
             }
         }
@@ -385,7 +422,7 @@ mod x86_64 {
     impl ForkMemory for Hardware {
         fn alloc_zero(&mut self) -> Result<u64, &'static str> {
             let f = mm::alloc_frame().ok_or("OOM cloning address space")?;
-            mm::zero_frame(f);
+            mm::zero_frame(&f);
             Ok(f.addr)
         }
         fn entry(&self, table: u64, index: usize) -> u64 {
@@ -437,6 +474,16 @@ pub fn map_4k(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<(), &'st
     }
 }
 
+/// HAL-internal borrowed mapping for selftests (see `x86_64::map_4k_borrowed`).
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub(crate) fn map_4k_borrowed(
+    vaddr: u64,
+    frame: &PhysFrame,
+    flags: PageFlags,
+) -> Result<u64, &'static str> {
+    x86_64::map_4k_borrowed(vaddr, frame, flags)
+}
+
 /// Unmap a 4 KiB virtual page in the active address space.
 pub fn unmap_4k(vaddr: u64) -> Option<PhysFrame> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -451,7 +498,11 @@ pub fn unmap_4k(vaddr: u64) -> Option<PhysFrame> {
 }
 
 /// Map a frame owned by a cross-tenant cache (never freed by unmap/teardown).
-pub fn map_4k_shared(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<(), &'static str> {
+pub fn map_4k_shared(
+    vaddr: u64,
+    frame: crate::mm::SharedFrame,
+    flags: PageFlags,
+) -> Result<(), &'static str> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::map_4k_shared(vaddr, frame, flags)
@@ -463,8 +514,16 @@ pub fn map_4k_shared(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<(
     }
 }
 
-/// Unmap a 4 KiB page, returning its frame and whether it is cache-owned (`FLAG_SHARED`).
-pub fn unmap_4k_entry(vaddr: u64) -> Option<(PhysFrame, bool)> {
+/// A leaf removed from an address space: the owner token of a private frame,
+/// or a (non-owning) shared cache frame.
+#[derive(Debug)]
+pub enum Unmapped {
+    Owned(PhysFrame),
+    Shared(crate::mm::SharedFrame),
+}
+
+/// Unmap a 4 KiB page, returning its owned or cache-shared frame.
+pub fn unmap_4k_entry(vaddr: u64) -> Option<Unmapped> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::unmap_4k_entry(vaddr)
@@ -478,7 +537,7 @@ pub fn unmap_4k_entry(vaddr: u64) -> Option<(PhysFrame, bool)> {
 
 /// Unmap a 4 KiB page and return its frame only if this address space owns it.
 pub fn unmap_owned_4k(vaddr: u64) -> Option<PhysFrame> {
-    unmap_4k_entry(vaddr).and_then(|(f, shared)| (!shared).then_some(f))
+    unmap_4k(vaddr)
 }
 
 /// Release an inactive user address space: private leaves, tables and root.
@@ -536,6 +595,7 @@ pub fn switch_pml4(pml4_phys: u64) {
 /// `unmap_4k` and `translate`. The x86 backend supplies identity-mapped table
 /// access, Kani harnesses supply a bounded model memory, and both run this exact code.
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+#[cfg_attr(not(any(target_os = "uefi", target_os = "none")), allow(dead_code))]
 pub(crate) mod walk {
     use super::*;
     pub(crate) const ADDR: u64 = 0x000f_ffff_ffff_f000;
@@ -580,21 +640,22 @@ pub(crate) mod walk {
         m: &mut M,
         root: u64,
         vaddr: u64,
-        frame: PhysFrame,
+        frame: u64,
         flags: PageFlags,
-    ) -> Result<(), &'static str> {
+    ) -> Result<u64, &'static str> {
         map_4k_soft_in(m, root, vaddr, frame, flags, 0)
     }
 
-    /// `map_4k_in` plus software-only leaf bits (`FLAG_SHARED`).
+    /// `map_4k_in` plus software-only leaf bits (`FLAG_SHARED`). Returns the
+    /// replaced leaf entry (0 if the slot was empty) so the caller can release it.
     pub(crate) fn map_4k_soft_in<M: TableMemory>(
         m: &mut M,
         root: u64,
         vaddr: u64,
-        frame: PhysFrame,
+        frame: u64,
         flags: PageFlags,
         soft: u64,
-    ) -> Result<(), &'static str> {
+    ) -> Result<u64, &'static str> {
         if soft & !FLAG_SHARED != 0 {
             return Err("unsupported software leaf bits");
         }
@@ -603,11 +664,13 @@ pub(crate) mod walk {
         let p3 = next_or_alloc(m, root, p4_index(vaddr), user_bit)?;
         let p2 = next_or_alloc(m, p3, p3_index(vaddr), user_bit)?;
         let p1 = next_or_alloc(m, p2, p2_index(vaddr), user_bit)?;
+        let old = m.read(p1, p1_index(vaddr));
         m.write(p1, p1_index(vaddr), leaf);
-        Ok(())
+        Ok(if old & FLAG_PRESENT != 0 { old } else { 0 })
     }
 
     /// Remove a present 4 KiB leaf and return its frame address.
+    #[cfg_attr(not(any(test, kani)), allow(dead_code))]
     pub(crate) fn unmap_4k_in<M: TableMemory>(m: &mut M, root: u64, vaddr: u64) -> Option<u64> {
         unmap_4k_entry_in(m, root, vaddr).map(|e| e & ADDR)
     }
@@ -1072,7 +1135,7 @@ mod tests {
     #[test]
     fn mapping_admission_rejects_address_injection_and_invalid_inputs() {
         let va = crate::uaccess::USER_MIN;
-        let frame = PhysFrame::from_raw(0x2000);
+        let frame = 0x2000;
         assert_eq!(
             checked_leaf_4k(va, frame, PageFlags::USER_RW),
             Ok(0x2000 | PageFlags::USER_RW.0)
@@ -1081,7 +1144,7 @@ mod tests {
             assert!(checked_leaf_4k(va, frame, PageFlags(PageFlags::USER_RW.0 | flags)).is_err());
         }
         for addr in [0, 1, 0x2001, 1 << 52, 1 << 63] {
-            assert!(checked_leaf_4k(va, PhysFrame::from_raw(addr), PageFlags::USER_RW).is_err());
+            assert!(checked_leaf_4k(va, addr, PageFlags::USER_RW).is_err());
         }
         for addr in [
             va + 1,
@@ -1252,7 +1315,7 @@ mod mapping_proofs {
     }
 
     /// @proves_module:paging
-    /// `walk::unmap_4k_in` (used by `paging::unmap_4k`) returns exactly the mapped
+    /// `walk::unmap_4k_in` (same walk as `unmap_4k_entry_in`, used by `paging::unmap_4k`) returns exactly the mapped
     /// frame, removes only the target page, and leaves every other mapping intact.
     #[kani::proof]
     #[kani::unwind(10)]

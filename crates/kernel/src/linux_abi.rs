@@ -950,13 +950,16 @@ impl ProcessContext {
                         continue;
                     }
                     if let Some(frame) = mm::alloc_frame() {
-                        mm::zero_frame(frame);
+                        mm::zero_frame(&frame);
                         if let Some(ref data) = vma.file_data {
                             let file_pos = (vma.file_off + (page - vma.start)) as usize;
                             if file_pos < data.len() {
                                 let copy_len = (data.len() - file_pos).min(PAGE_SIZE as usize);
-                                let _ =
-                                    mm::write_frame(frame, 0, &data[file_pos..file_pos + copy_len]);
+                                let _ = mm::write_frame(
+                                    &frame,
+                                    0,
+                                    &data[file_pos..file_pos + copy_len],
+                                );
                             }
                         }
                         let _ = paging::map_4k(page, frame, vma.flags);
@@ -1094,9 +1097,9 @@ impl ProcessContext {
             let Some(frame) = mm::alloc_frame() else {
                 return self.brk_cur as i64;
             };
-            mm::zero_frame(frame);
+            mm::zero_frame(&frame);
+            // map_4k consumes the frame and frees it on error.
             if paging::map_4k(page, frame, PageFlags::USER_RW).is_err() {
-                mm::dealloc_frame(frame);
                 return self.brk_cur as i64;
             }
             page += PAGE_SIZE;
@@ -1210,19 +1213,26 @@ impl ProcessContext {
         let end = (addr.saturating_add(len).saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
         let mut page = start;
         while page < end {
-            if let Some((frame, shared)) = paging::unmap_4k_entry(page) {
-                if !shared {
+            match paging::unmap_4k_entry(page) {
+                Some(paging::Unmapped::Owned(frame)) => {
                     let _ = paging::map_4k(page, frame, new_flags);
-                } else if new_flags.0 & hal::paging::FLAG_WRITABLE == 0 {
+                }
+                Some(paging::Unmapped::Shared(frame))
+                    if new_flags.0 & hal::paging::FLAG_WRITABLE == 0 =>
+                {
                     let _ = paging::map_4k_shared(page, frame, new_flags);
-                } else if let Some(private) = mm::alloc_frame() {
+                }
+                Some(paging::Unmapped::Shared(frame)) => {
                     // Break sharing: never make a cross-tenant cache frame writable.
-                    if mm::copy_frame(private, frame).is_err()
-                        || paging::map_4k(page, private, new_flags).is_err()
-                    {
-                        mm::dealloc_frame(private);
+                    if let Some(private) = mm::alloc_frame() {
+                        if mm::copy_frame(&private, frame).is_ok() {
+                            let _ = paging::map_4k(page, private, new_flags);
+                        } else {
+                            mm::dealloc_frame(private);
+                        }
                     }
                 }
+                None => {}
             }
             page += PAGE_SIZE;
         }
@@ -2111,7 +2121,7 @@ static CURRENT_PROC: SpinLock<Option<ProcessContext>> = SpinLock::new(None);
 /// a different file's bytes while the cached frame is live.
 #[allow(clippy::type_complexity)]
 static SHARED_RO_PAGES: SpinLock<
-    alloc::collections::BTreeMap<(usize, usize), (mm::PhysFrame, Arc<[u8]>)>,
+    alloc::collections::BTreeMap<(usize, usize), (mm::SharedFrame, Arc<[u8]>)>,
 > = SpinLock::new(alloc::collections::BTreeMap::new());
 
 /// Frames held by the cross-tenant shared read-only page cache.
@@ -2192,17 +2202,15 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
                 return paging::map_4k_shared(page, shared_frame, vma.flags).is_ok();
             }
             if let Some(frame) = mm::alloc_frame() {
-                mm::zero_frame(frame);
+                mm::zero_frame(&frame);
                 if file_pos < data.len() {
                     let copy_len = (data.len() - file_pos).min(PAGE_SIZE as usize);
-                    let _ = mm::write_frame(frame, 0, &data[file_pos..file_pos + copy_len]);
+                    let _ = mm::write_frame(&frame, 0, &data[file_pos..file_pos + copy_len]);
                 }
-                if paging::map_4k_shared(page, frame, vma.flags).is_ok() {
-                    cache.insert(key, (frame, data.clone()));
-                    return true;
-                }
-                mm::dealloc_frame(frame);
-                return false;
+                // The cache takes ownership; cached frames are never freed.
+                let shared = frame.into_shared();
+                cache.insert(key, (shared, data.clone()));
+                return paging::map_4k_shared(page, shared, vma.flags).is_ok();
             }
             return false;
         }
@@ -2210,19 +2218,16 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
     let Some(frame) = mm::alloc_frame() else {
         return false;
     };
-    mm::zero_frame(frame);
+    mm::zero_frame(&frame);
     if let Some(ref data) = vma.file_data {
         let file_pos = (vma.file_off + (page - vma.start)) as usize;
         if file_pos < data.len() {
             let copy_len = (data.len() - file_pos).min(PAGE_SIZE as usize);
-            let _ = mm::write_frame(frame, 0, &data[file_pos..file_pos + copy_len]);
+            let _ = mm::write_frame(&frame, 0, &data[file_pos..file_pos + copy_len]);
         }
     }
-    if paging::map_4k(page, frame, vma.flags).is_err() {
-        mm::dealloc_frame(frame);
-        return false;
-    }
-    true
+    // map_4k consumes the frame and frees it on error.
+    paging::map_4k(page, frame, vma.flags).is_ok()
 }
 
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.

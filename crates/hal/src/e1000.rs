@@ -134,7 +134,7 @@ impl E1000 {
         unsafe { core::ptr::write_volatile((self.bar0 + reg) as *mut u32, val) }
     }
 
-    fn desc_ptr(ring: PhysFrame, i: usize) -> *mut [u8; 16] {
+    fn desc_ptr(ring: &PhysFrame, i: usize) -> *mut [u8; 16] {
         (ring.addr as usize + (i % RING_LEN) * 16) as *mut [u8; 16]
     }
 
@@ -147,14 +147,14 @@ impl E1000 {
         crate::pci::enable_bus_master(dev);
         let alloc = || -> Result<PhysFrame, &'static str> {
             let f = mm::alloc_frame().ok_or("OOM allocating e1000 DMA frame")?;
-            mm::zero_frame(f);
-            crate::iommu::map_dma(dev, f, true)?;
+            mm::zero_frame(&f);
+            crate::iommu::map_dma(dev, &f, true)?;
             Ok(f)
         };
         let rx_ring = alloc()?;
         let tx_ring = alloc()?;
-        let mut rx_bufs = [PhysFrame::from_raw(0); BUF_FRAMES];
-        let mut tx_bufs = [PhysFrame::from_raw(0); BUF_FRAMES];
+        let mut rx_bufs = core::array::from_fn(|_| PhysFrame::from_raw(0));
+        let mut tx_bufs = core::array::from_fn(|_| PhysFrame::from_raw(0));
         for f in rx_bufs.iter_mut().chain(tx_bufs.iter_mut()) {
             *f = alloc()?;
         }
@@ -208,24 +208,24 @@ impl E1000 {
             d[..8].copy_from_slice(&buf_addr(&nic.rx_bufs, i).to_le_bytes());
             // SAFETY: `rx_ring` is a zeroed DMA frame owned by this driver and
             // `i < RING_LEN` keeps the 16-byte descriptor within the 4 KiB frame.
-            unsafe { core::ptr::write_volatile(Self::desc_ptr(nic.rx_ring, i), d) };
+            unsafe { core::ptr::write_volatile(Self::desc_ptr(&nic.rx_ring, i), d) };
             let mut t = encode_tx_desc(buf_addr(&nic.tx_bufs, i), 0);
             t[12] = DESC_DD; // free slot sentinel
             // SAFETY: Same ownership/bounds invariant for the TX ring.
-            unsafe { core::ptr::write_volatile(Self::desc_ptr(nic.tx_ring, i), t) };
+            unsafe { core::ptr::write_volatile(Self::desc_ptr(&nic.tx_ring, i), t) };
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
         let ring_bytes = (RING_LEN * 16) as u32;
-        nic.wr(REG_RDBAL, rx_ring.addr as u32);
-        nic.wr(REG_RDBAH, (rx_ring.addr >> 32) as u32);
+        nic.wr(REG_RDBAL, nic.rx_ring.addr as u32);
+        nic.wr(REG_RDBAH, (nic.rx_ring.addr >> 32) as u32);
         nic.wr(REG_RDLEN, ring_bytes);
         nic.wr(REG_RDH, 0);
         nic.wr(REG_RDT, (RING_LEN - 1) as u32);
         nic.wr(REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
 
-        nic.wr(REG_TDBAL, tx_ring.addr as u32);
-        nic.wr(REG_TDBAH, (tx_ring.addr >> 32) as u32);
+        nic.wr(REG_TDBAL, nic.tx_ring.addr as u32);
+        nic.wr(REG_TDBAH, (nic.tx_ring.addr >> 32) as u32);
         nic.wr(REG_TDLEN, ring_bytes);
         nic.wr(REG_TDH, 0);
         nic.wr(REG_TDT, 0);
@@ -241,7 +241,7 @@ impl E1000 {
         }
         let i = self.tx_next;
         // SAFETY: `i < RING_LEN`; descriptor lies within the owned TX ring frame.
-        let cur = unsafe { core::ptr::read_volatile(Self::desc_ptr(self.tx_ring, i)) };
+        let cur = unsafe { core::ptr::read_volatile(Self::desc_ptr(&self.tx_ring, i)) };
         if cur[12] & DESC_DD == 0 {
             return Err("e1000 TX ring full");
         }
@@ -251,7 +251,7 @@ impl E1000 {
         unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), addr as *mut u8, frame.len()) };
         let d = encode_tx_desc(addr, frame.len() as u16);
         // SAFETY: Same descriptor bounds as above.
-        unsafe { core::ptr::write_volatile(Self::desc_ptr(self.tx_ring, i), d) };
+        unsafe { core::ptr::write_volatile(Self::desc_ptr(&self.tx_ring, i), d) };
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.tx_next = (i + 1) % RING_LEN;
         self.wr(REG_TDT, self.tx_next as u32);
@@ -262,7 +262,7 @@ impl E1000 {
     /// Whether the next TX slot is free.
     pub fn tx_ready(&self) -> bool {
         // SAFETY: Descriptor index bounded by RING_LEN within owned TX ring frame.
-        let cur = unsafe { core::ptr::read_volatile(Self::desc_ptr(self.tx_ring, self.tx_next)) };
+        let cur = unsafe { core::ptr::read_volatile(Self::desc_ptr(&self.tx_ring, self.tx_next)) };
         cur[12] & DESC_DD != 0
     }
 
@@ -271,7 +271,7 @@ impl E1000 {
         loop {
             let i = self.rx_next;
             // SAFETY: Descriptor index bounded by RING_LEN within owned RX ring frame.
-            let d = unsafe { core::ptr::read_volatile(Self::desc_ptr(self.rx_ring, i)) };
+            let d = unsafe { core::ptr::read_volatile(Self::desc_ptr(&self.rx_ring, i)) };
             let res = decode_rx_desc(&d)?;
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             let got = match res {
@@ -292,7 +292,7 @@ impl E1000 {
             let mut fresh = [0u8; 16];
             fresh[..8].copy_from_slice(&buf_addr(&self.rx_bufs, i).to_le_bytes());
             // SAFETY: Same RX descriptor bounds; hand the slot back to the device.
-            unsafe { core::ptr::write_volatile(Self::desc_ptr(self.rx_ring, i), fresh) };
+            unsafe { core::ptr::write_volatile(Self::desc_ptr(&self.rx_ring, i), fresh) };
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.wr(REG_RDT, i as u32);
             self.rx_next = (i + 1) % RING_LEN;

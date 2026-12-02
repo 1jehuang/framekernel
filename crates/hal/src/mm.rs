@@ -23,7 +23,15 @@ const MIN_ALLOC_ADDR: u64 = 0x10_0000;
 /// ```compile_fail
 /// let _forged = hal::mm::PhysFrame::new(0x1000);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// ```compile_fail
+/// // Linear: a frame handle cannot be duplicated, so no two owners (or a stale
+/// // copy after `dealloc_frame`) can exist through safe code.
+/// fn dup(f: hal::mm::PhysFrame) -> (hal::mm::PhysFrame, hal::mm::PhysFrame) { (f, f) }
+/// ```
+/// ```compile_fail
+/// fn dup(f: &hal::mm::PhysFrame) -> hal::mm::PhysFrame { f.clone() }
+/// ```
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PhysFrame {
     pub addr: u64,
     _cap: (),
@@ -37,17 +45,59 @@ impl PhysFrame {
         Self { addr, _cap: () }
     }
 
+    /// HAL-internal duplicate for trusted driver/DMA bookkeeping that keeps a
+    /// device-lifetime frame in several places. Never exposed outside `hal`.
+    #[inline]
+    #[cfg_attr(
+        not(any(test, target_os = "uefi", target_os = "none")),
+        allow(dead_code)
+    )]
+    pub(crate) const fn alias(&self) -> Self {
+        Self::from_raw(self.addr)
+    }
+
+    /// Permanently convert an exclusively owned frame into a shared, read-only,
+    /// never-freed frame (cross-tenant CAS page cache). Consumes the owner token,
+    /// so the frame can never return to the allocator or be written via safe APIs.
+    #[inline]
+    pub fn into_shared(self) -> SharedFrame {
+        SharedFrame {
+            addr: self.addr,
+            _cap: (),
+        }
+    }
+
     #[inline]
     #[cfg_attr(
         not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
         allow(dead_code)
     )]
+    #[cfg_attr(not(any(test, kani)), allow(dead_code))]
     pub(crate) const fn new(addr: u64) -> Option<Self> {
         if addr % PAGE_SIZE == 0 {
             Some(Self::from_raw(addr))
         } else {
             None
         }
+    }
+}
+
+/// A permanently shared, immutable frame (only obtainable from
+/// [`PhysFrame::into_shared`]). Copyable because it confers no write or free right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SharedFrame {
+    pub addr: u64,
+    _cap: (),
+}
+
+impl SharedFrame {
+    #[inline]
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
+        allow(dead_code)
+    )]
+    pub(crate) const fn from_raw(addr: u64) -> Self {
+        Self { addr, _cap: () }
     }
 }
 
@@ -365,9 +415,9 @@ impl FrameAllocator {
     }
 
     /// Bulk-return frames, reporting only successfully reclaimed frames.
-    pub fn dealloc_frames(&mut self, frames: &[PhysFrame]) -> usize {
+    pub fn dealloc_frames(&mut self, frames: impl IntoIterator<Item = PhysFrame>) -> usize {
         let mut reclaimed = 0;
-        for &frame in frames {
+        for frame in frames {
             reclaimed += usize::from(self.try_dealloc_frame(frame));
         }
         reclaimed
@@ -415,7 +465,7 @@ pub(crate) const fn page_overlaps_range(addr: u64, start: u64, end: u64) -> bool
 /// This rejects one concrete class of forged handles. It does not establish
 /// ownership of other live frames (tenant pages, page tables, stacks, image).
 #[inline]
-pub fn is_kernel_reserved_frame(frame: PhysFrame) -> bool {
+pub fn is_kernel_reserved_frame(frame: &PhysFrame) -> bool {
     page_overlaps_range(
         frame.addr,
         HEAP_RESERVED_START.load(Ordering::Acquire),
@@ -425,7 +475,7 @@ pub fn is_kernel_reserved_frame(frame: PhysFrame) -> bool {
 
 /// Admission for public raw frame writes: aligned and not kernel-reserved.
 #[inline]
-fn frame_write_admitted(frame: PhysFrame) -> bool {
+fn frame_write_admitted(frame: &PhysFrame) -> bool {
     frame.addr.is_multiple_of(PAGE_SIZE) && !is_kernel_reserved_frame(frame)
 }
 
@@ -487,7 +537,7 @@ pub fn dealloc_frame(frame: PhysFrame) {
 }
 
 /// Bulk-return a slice of 4 KiB physical frames to the global allocator in one lock acquisition.
-pub fn dealloc_frames(frames: &[PhysFrame]) -> usize {
+pub fn dealloc_frames(frames: impl IntoIterator<Item = PhysFrame>) -> usize {
     FRAME_ALLOC.lock().dealloc_frames(frames)
 }
 
@@ -500,7 +550,7 @@ pub fn frame_stats() -> (u64, u64) {
 /// Zero an entire 4 KiB physical frame.
 ///
 /// Misaligned and kernel-heap frames are ignored rather than written.
-pub fn zero_frame(frame: PhysFrame) {
+pub fn zero_frame(frame: &PhysFrame) {
     if !frame_write_admitted(frame) {
         return;
     }
@@ -514,8 +564,8 @@ pub fn zero_frame(frame: PhysFrame) {
 }
 
 /// Copy all 4 KiB of `src` into `dst` (private copy-on-write break).
-pub fn copy_frame(dst: PhysFrame, src: PhysFrame) -> Result<(), &'static str> {
-    if dst == src || !frame_write_admitted(dst) || !src.addr.is_multiple_of(PAGE_SIZE) {
+pub fn copy_frame(dst: &PhysFrame, src: SharedFrame) -> Result<(), &'static str> {
+    if dst.addr == src.addr || !frame_write_admitted(dst) || !src.addr.is_multiple_of(PAGE_SIZE) {
         return Err("copy_frame rejected aliased, misaligned or kernel-reserved frame");
     }
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -531,7 +581,7 @@ pub fn copy_frame(dst: PhysFrame, src: PhysFrame) -> Result<(), &'static str> {
 }
 
 /// Copy `data` into `frame` at byte `offset` (must fit within `PAGE_SIZE`).
-pub fn write_frame(frame: PhysFrame, offset: usize, data: &[u8]) -> Result<(), &'static str> {
+pub fn write_frame(frame: &PhysFrame, offset: usize, data: &[u8]) -> Result<(), &'static str> {
     if offset
         .checked_add(data.len())
         .is_none_or(|end| end > PAGE_SIZE as usize)
@@ -567,6 +617,9 @@ struct FreeBlock {
     size: usize,
     next: Option<NonNull<FreeBlock>>,
 }
+
+/// Requests at least this large are placed top-down to limit fragmentation.
+const LARGE_ALLOC_BYTES: usize = 64 * 1024;
 
 struct FreeListHeap {
     head: Option<NonNull<FreeBlock>>,
@@ -606,6 +659,10 @@ impl FreeListHeap {
         let min_align = core::mem::align_of::<FreeBlock>();
         let size = layout.size().max(min_size);
         let align = layout.align().max(min_align);
+
+        if size >= LARGE_ALLOC_BYTES {
+            return self.alloc_large_top_down(size, align);
+        }
 
         let mut prev: Option<NonNull<FreeBlock>> = None;
         let mut cur = self.head;
@@ -655,6 +712,76 @@ impl FreeListHeap {
         }
 
         ptr::null_mut()
+    }
+
+    /// Carve a large allocation from the top of the highest-address free block that fits.
+    ///
+    /// Small objects are placed first-fit from low addresses, so segregating large, short-lived
+    /// buffers (file images, growing VFS payloads) at the top keeps them from splintering the
+    /// heap into blocks too small for the next large request.
+    fn alloc_large_top_down(&mut self, size: usize, align: usize) -> *mut u8 {
+        let min_size = core::mem::size_of::<FreeBlock>();
+        let min_align = core::mem::align_of::<FreeBlock>();
+        let mut best: Option<(Option<NonNull<FreeBlock>>, NonNull<FreeBlock>, usize)> = None;
+        let mut prev: Option<NonNull<FreeBlock>> = None;
+        let mut cur = self.head;
+        while let Some(node_ptr) = cur {
+            // SAFETY: Every node on the free list is a valid `FreeBlock`.
+            let node = unsafe { node_ptr.as_ref() };
+            let block_start = node_ptr.as_ptr() as usize;
+            let block_end = block_start + node.size;
+            if let Some(top) = block_end.checked_sub(size) {
+                let alloc_start = top & !(align - 1);
+                if alloc_start >= block_start {
+                    best = Some((prev, node_ptr, alloc_start));
+                }
+            }
+            prev = cur;
+            cur = node.next;
+        }
+        let Some((prev, node_ptr, alloc_start)) = best else {
+            return ptr::null_mut();
+        };
+        // SAFETY: `node_ptr` is a valid free-list node found above.
+        let (block_start, block_end, next_node) = unsafe {
+            let n = node_ptr.as_ref();
+            (
+                node_ptr.as_ptr() as usize,
+                node_ptr.as_ptr() as usize + n.size,
+                n.next,
+            )
+        };
+        if let Some(mut p) = prev {
+            // SAFETY: `p` is a valid free-list node.
+            unsafe { p.as_mut().next = next_node };
+        } else {
+            self.head = next_node;
+        }
+        let tail_start = align_up((alloc_start + size) as u64, min_align as u64) as usize;
+        if block_end > tail_start && block_end - tail_start >= min_size {
+            // SAFETY: Trailing region is unused and aligned for FreeBlock.
+            unsafe { self.push_free(tail_start, block_end - tail_start) };
+        }
+        if alloc_start - block_start >= min_size {
+            // SAFETY: Leading region is unused and aligned for FreeBlock.
+            unsafe { self.push_free(block_start, alloc_start - block_start) };
+        }
+        alloc_start as *mut u8
+    }
+
+    /// Returns (free block count, total free bytes, largest free block).
+    fn free_stats(&self) -> (usize, usize, usize) {
+        let (mut n, mut total, mut largest) = (0, 0, 0);
+        let mut cur = self.head;
+        while let Some(node_ptr) = cur {
+            // SAFETY: Every node on the free list is a valid `FreeBlock`.
+            let node = unsafe { node_ptr.as_ref() };
+            n += 1;
+            total += node.size;
+            largest = largest.max(node.size);
+            cur = node.next;
+        }
+        (n, total, largest)
     }
 
     /// # Safety
@@ -749,9 +876,20 @@ impl LockedHeap {
 // SAFETY: LockedHeap serializes all allocations/deallocations via SpinLock.
 unsafe impl GlobalAlloc for LockedHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = self.0.lock().alloc(layout);
+        let mut heap = self.0.lock();
+        let p = heap.alloc(layout);
         if !p.is_null() {
             HEAP_IN_USE.fetch_add(layout.size(), Ordering::Relaxed);
+        } else {
+            let (blocks, free, largest) = heap.free_stats();
+            crate::kprintln!(
+                "[heap] alloc of {} bytes failed: in_use={} free={} blocks={} largest={}",
+                layout.size(),
+                heap_in_use(),
+                free,
+                blocks,
+                largest
+            );
         }
         p
     }
@@ -775,9 +913,9 @@ mod tests {
     #[cfg(not(any(target_os = "uefi", target_os = "none")))]
     fn hosted_frame_writes_reject_physical_addresses() {
         let frame = PhysFrame::new(PAGE_SIZE).unwrap();
-        zero_frame(frame);
-        assert!(write_frame(frame, 0, &[1]).is_err());
-        assert!(write_frame(frame, PAGE_SIZE as usize, &[1]).is_err());
+        zero_frame(&frame);
+        assert!(write_frame(&frame, 0, &[1]).is_err());
+        assert!(write_frame(&frame, PAGE_SIZE as usize, &[1]).is_err());
     }
 
     #[test]
@@ -798,11 +936,11 @@ mod tests {
         let frames: Vec<_> = (0..n).map(|_| alloc.alloc_frame().unwrap()).collect();
         assert!(alloc.alloc_frame().unwrap().addr >= 0x100_0000_0000);
         assert_eq!(alloc.allocated_frames(), n + 1);
-        for &f in &frames {
-            alloc.dealloc_frame(f);
+        for f in &frames {
+            alloc.dealloc_frame(f.alias());
         }
         assert_eq!(alloc.allocated_frames(), 1, "every frame reclaimed");
-        alloc.dealloc_frame(frames[7]);
+        alloc.dealloc_frame(frames[7].alias());
         alloc.dealloc_frame(PhysFrame::from_raw(0x20_0000 + n * PAGE_SIZE + PAGE_SIZE));
         assert_eq!(alloc.allocated_frames(), 1, "duplicate/unissued ignored");
         let mut again: Vec<_> = (0..n).map(|_| alloc.alloc_frame().unwrap().addr).collect();
@@ -834,11 +972,12 @@ mod tests {
         assert_eq!(f2.addr, 0x20_1000);
         assert_eq!(alloc.allocated_frames(), 2);
 
+        let f1_addr = f1.addr;
         alloc.dealloc_frame(f1);
         assert_eq!(alloc.allocated_frames(), 1);
 
         let f3 = alloc.alloc_frame().unwrap();
-        assert_eq!(f3.addr, f1.addr, "deallocated frame should be reused");
+        assert_eq!(f3.addr, f1_addr, "deallocated frame should be reused");
     }
 
     #[test]
@@ -860,10 +999,10 @@ mod tests {
             assert_eq!(alloc.allocated_frames(), 1);
             assert_eq!(alloc.recycled_count, 0);
         }
-        assert_eq!(alloc.dealloc_frames(&[first, first]), 1);
+        assert_eq!(alloc.dealloc_frames([first.alias(), first.alias()]), 1);
         assert_eq!(alloc.allocated_frames(), 0);
-        assert_eq!(alloc.alloc_frame(), Some(first));
-        assert_ne!(alloc.alloc_frame(), Some(first));
+        assert_eq!(alloc.alloc_frame().map(|f| f.addr), Some(first.addr));
+        assert_ne!(alloc.alloc_frame().map(|f| f.addr), Some(first.addr));
     }
 
     #[test]
@@ -911,13 +1050,19 @@ mod tests {
             ));
         }
         let retained = PhysFrame::from_raw(MIN_ALLOC_ADDR + MAX_RECYCLED_FRAMES as u64 * PAGE_SIZE);
-        assert_eq!(alloc.dealloc_frames(&[retained, retained]), 0);
+        assert_eq!(
+            alloc.dealloc_frames([retained.alias(), retained.alias()]),
+            0
+        );
         assert_eq!(alloc.allocated_frames(), 1);
         let popped = alloc.alloc_frame().unwrap();
         assert_ne!(popped, retained);
-        assert_eq!(alloc.dealloc_frames(&[retained, retained]), 1);
+        assert_eq!(
+            alloc.dealloc_frames([retained.alias(), retained.alias()]),
+            1
+        );
         assert_eq!(alloc.allocated_frames(), 1);
-        assert_eq!(alloc.alloc_frame(), Some(retained));
+        assert_eq!(alloc.alloc_frame().map(|f| f.addr), Some(retained.addr));
         for _ in 1..MAX_RECYCLED_FRAMES {
             let frame = alloc.alloc_frame().unwrap();
             assert_ne!(frame, retained);
@@ -940,7 +1085,7 @@ mod tests {
         let b = alloc.alloc_frame().unwrap();
         assert!(a.addr >= heap.addr + 2 * PAGE_SIZE && b.addr >= heap.addr + 2 * PAGE_SIZE);
         assert!(alloc.alloc_frame().is_none());
-        assert_eq!(alloc.dealloc_frames(&[a, b]), 2);
+        assert_eq!(alloc.dealloc_frames([a, b]), 2);
         assert_eq!(alloc.allocated_frames(), 2);
         assert!(alloc.reserve_contiguous(1).is_none());
     }
@@ -976,6 +1121,42 @@ mod tests {
             let p3 = heap.alloc(big);
             assert!(!p3.is_null());
             heap.dealloc(p3, big);
+        }
+    }
+
+    #[test]
+    fn large_allocs_stay_unfragmented_by_interleaved_small_allocs() {
+        let mut backing = vec![0u8; 8 * 1024 * 1024];
+        let heap = LockedHeap::empty();
+        let small = Layout::from_size_align(64, 8).unwrap();
+        let mut smalls = Vec::new();
+        // SAFETY: `backing` is exclusively owned for the duration of this test.
+        unsafe {
+            heap.init(backing.as_mut_ptr() as usize, backing.len());
+            // Grow a buffer like a VFS file under repeated appends, leaving a small
+            // long-lived allocation behind after every step.
+            let mut cur: Option<(*mut u8, Layout)> = None;
+            for step in 1..=24usize {
+                let l = Layout::from_size_align(step * 128 * 1024, 16).unwrap();
+                let p = heap.alloc(l);
+                assert!(!p.is_null(), "step {step} failed");
+                if let Some((op, ol)) = cur.take() {
+                    heap.dealloc(op, ol);
+                }
+                cur = Some((p, l));
+                smalls.push(heap.alloc(small));
+            }
+            let (p, l) = cur.unwrap();
+            heap.dealloc(p, l);
+            // Small objects stayed low, so every large free coalesced into one block.
+            let (_, free, largest) = heap.0.lock().free_stats();
+            assert!(
+                largest * 10 >= free * 9,
+                "fragmented: free={free} largest={largest}"
+            );
+            for s in smalls {
+                heap.dealloc(s, small);
+            }
         }
     }
 }

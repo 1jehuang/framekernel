@@ -291,10 +291,10 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
         return Err("usercopy test addresses already mapped");
     }
     let frame = mm::alloc_frame().ok_or("OOM in usercopy selftest")?;
-    mm::zero_frame(frame);
+    mm::zero_frame(&frame);
     let result = (|| {
-        mm::write_frame(frame, 0, &[0x5a]).map_err(|_| "usercopy seed failed")?;
-        paging::map_4k(addr, frame, PageFlags::USER_RO)?;
+        mm::write_frame(&frame, 0, &[0x5a]).map_err(|_| "usercopy seed failed")?;
+        paging::map_4k_borrowed(addr, &frame, PageFlags::USER_RO)?;
         let mut byte = [0];
         if copy_from_user(addr, &mut byte) != Ok(()) || byte != [0x5a] {
             return Err("usercopy read-only read failed");
@@ -322,7 +322,7 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
         if copy_from_user(addr, &mut byte) != Ok(()) || byte != [0x5a] {
             return Err("protected usercopy changed read-only payload");
         }
-        paging::map_4k(addr, frame, PageFlags::KERNEL_RW)?;
+        paging::map_4k_borrowed(addr, &frame, PageFlags::KERNEL_RW)?;
         byte = [0x77];
         if copy_from_user(addr, &mut byte) != Err(-EFAULT)
             || byte != [0x77]
@@ -330,7 +330,7 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
         {
             return Err("usercopy accepted supervisor mapping");
         }
-        paging::map_4k(addr, frame, PageFlags::USER_RW)?;
+        paging::map_4k_borrowed(addr, &frame, PageFlags::USER_RW)?;
         if copy_to_user(addr, &[0xa5]) != Ok(())
             || copy_from_user(addr, &mut byte) != Ok(())
             || byte != [0xa5]
@@ -344,7 +344,7 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
         {
             return Err("usercopy did not reject unmapped trailing page");
         }
-        mm::write_frame(frame, PAGE_SIZE as usize - 1, &[0x6b])
+        mm::write_frame(&frame, PAGE_SIZE as usize - 1, &[0x6b])
             .map_err(|_| "usercopy boundary seed failed")?;
         // SAFETY: Only the first user byte is mapped. The valid two-byte kernel
         // buffers remain live across the real fault, and the assembly contract
@@ -368,7 +368,7 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
         Ok(())
     })();
     let unmapped = paging::unmap_4k(addr);
-    if unmapped != Some(frame) {
+    if unmapped.map(|f| f.addr) != Some(frame.addr) {
         // Do not recycle a frame whose mapping state cannot be established.
         return Err("usercopy selftest failed to unmap owned frame");
     }

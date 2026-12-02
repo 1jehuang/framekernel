@@ -583,12 +583,12 @@ impl Ena {
 
     fn alloc(dev: &PciDevice) -> Result<PhysFrame, &'static str> {
         let f = crate::mm::alloc_frame().ok_or("OOM allocating ENA DMA frame")?;
-        crate::mm::zero_frame(f);
-        crate::iommu::map_dma(dev, f, true)?;
+        crate::mm::zero_frame(&f);
+        crate::iommu::map_dma(dev, &f, true)?;
         Ok(f)
     }
 
-    fn write_bytes(frame: PhysFrame, off: usize, data: &[u8]) {
+    fn write_bytes(frame: &PhysFrame, off: usize, data: &[u8]) {
         debug_assert!(off + data.len() <= 4096);
         // SAFETY: `frame` is a driver-owned, identity-mapped DMA frame and every caller
         // passes `off + len <= 4096` (ring slot * entry size within one 4 KiB frame).
@@ -601,7 +601,7 @@ impl Ena {
         }
     }
 
-    fn read_bytes<const N: usize>(frame: PhysFrame, off: usize) -> [u8; N] {
+    fn read_bytes<const N: usize>(frame: &PhysFrame, off: usize) -> [u8; N] {
         debug_assert!(off + N <= 4096);
         // SAFETY: Same owned-frame/bounds invariant as `write_bytes`; read volatile because
         // the device updates completion entries via DMA.
@@ -616,13 +616,13 @@ impl Ena {
         self.next_cmd_id = self.next_cmd_id.wrapping_add(1);
         let entry = build(cmd_id, self.aq_tail.phase());
         let diag = (entry[2] as u32) << 24 | (entry[17] as u32) << 8;
-        Self::write_bytes(self.aq, admin_slot_offset(self.aq_tail.counter), &entry);
+        Self::write_bytes(&self.aq, admin_slot_offset(self.aq_tail.counter), &entry);
         self.aq_tail.advance();
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.wr(REG_AQ_DB, self.aq_tail.counter as u32);
         for _ in 0..Self::SPIN_LIMIT {
             let e: AdminEntry =
-                Self::read_bytes(self.acq, admin_slot_offset(self.acq_head.counter));
+                Self::read_bytes(&self.acq, admin_slot_offset(self.acq_head.counter));
             if let Some(c) = decode_acq_entry(&e, self.acq_head.phase()) {
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
                 self.acq_head.advance();
@@ -676,8 +676,8 @@ impl Ena {
             crate::pci::enable_msix_masked(&info.pci).map_or(0, |n| n as u32),
             core::sync::atomic::Ordering::Relaxed,
         );
-        let mut tx_bufs = [PhysFrame::from_raw(0); BUF_FRAMES];
-        let mut rx_bufs = [PhysFrame::from_raw(0); BUF_FRAMES];
+        let mut tx_bufs = core::array::from_fn(|_| PhysFrame::from_raw(0));
+        let mut rx_bufs = core::array::from_fn(|_| PhysFrame::from_raw(0));
         for f in tx_bufs.iter_mut().chain(rx_bufs.iter_mut()) {
             *f = Self::alloc(&info.pci)?;
         }
@@ -812,7 +812,7 @@ impl Ena {
             slot as u16,
             self.rx_tail.phase(),
         );
-        Self::write_bytes(self.rx_sq, slot * RX_DESC_SIZE, &d);
+        Self::write_bytes(&self.rx_sq, slot * RX_DESC_SIZE, &d);
         self.rx_tail.advance();
     }
 
@@ -820,7 +820,7 @@ impl Ena {
         let mut reaped = false;
         while self.tx_inflight > 0 {
             let c: [u8; TX_CDESC_SIZE] = Self::read_bytes(
-                self.tx_cq,
+                &self.tx_cq,
                 io_slot_offset(self.tx_cq_head.counter, TX_CDESC_SIZE),
             );
             if decode_tx_cdesc(&c, self.tx_cq_head.phase()).is_none() {
@@ -856,7 +856,7 @@ impl Ena {
         unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), addr as *mut u8, frame.len()) };
         let d = encode_tx_desc(addr, frame.len() as u16, slot as u16, self.tx_tail.phase());
         Self::write_bytes(
-            self.tx_sq,
+            &self.tx_sq,
             io_slot_offset(self.tx_tail.counter, TX_DESC_SIZE),
             &d,
         );
@@ -872,7 +872,7 @@ impl Ena {
     pub fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
         loop {
             let c: [u8; RX_CDESC_SIZE] = Self::read_bytes(
-                self.rx_cq,
+                &self.rx_cq,
                 io_slot_offset(self.rx_cq_head.counter, RX_CDESC_SIZE),
             );
             let comp = decode_rx_cdesc(&c, self.rx_cq_head.phase())?;

@@ -27,12 +27,12 @@ pub(crate) fn run() -> Result<(), &'static str> {
         return Err("heap guard selftest address already mapped");
     }
 
-    mm::zero_frame(frame);
+    mm::zero_frame(&frame);
     if heap_page.0.iter().any(|&byte| byte != SENTINEL) {
         return Err("zero_frame modified a forged kernel-heap frame");
     }
 
-    let write_result = mm::write_frame(frame, 0, &[0x55]);
+    let write_result = mm::write_frame(&frame, 0, &[0x55]);
     if heap_page.0.iter().any(|&byte| byte != SENTINEL) {
         return Err("write_frame modified a forged kernel-heap frame");
     }
@@ -41,7 +41,7 @@ pub(crate) fn run() -> Result<(), &'static str> {
     }
 
     let before_dealloc = mm::frame_stats();
-    mm::dealloc_frame(frame);
+    mm::dealloc_frame(frame.alias());
     if mm::frame_stats() != before_dealloc {
         return Err("dealloc_frame changed stats for a kernel-heap frame");
     }
@@ -49,7 +49,8 @@ pub(crate) fn run() -> Result<(), &'static str> {
         return Err("dealloc_frame modified a forged kernel-heap frame");
     }
 
-    let map_result = paging::map_4k(TEST_ADDR, frame, paging::PageFlags::USER_RW);
+    let map_result =
+        paging::map_4k_borrowed(TEST_ADDR, &frame, paging::PageFlags::USER_RW).map(|_| ());
     if paging::translate(TEST_ADDR).is_some() {
         return Err("map_4k exposed a forged kernel-heap frame to userspace");
     }

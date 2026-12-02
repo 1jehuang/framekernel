@@ -150,8 +150,8 @@ mod driver {
         fn new(qid: u16) -> Result<Self, &'static str> {
             let sq = mm::alloc_frame().ok_or("OOM allocating NVMe SQ")?;
             let cq = mm::alloc_frame().ok_or("OOM allocating NVMe CQ")?;
-            mm::zero_frame(sq);
-            mm::zero_frame(cq);
+            mm::zero_frame(&sq);
+            mm::zero_frame(&cq);
             Ok(Self {
                 qid,
                 sq,
@@ -272,8 +272,8 @@ mod driver {
             let mut admin = QueuePair::new(0)?;
             let io = QueuePair::new(1)?;
             let dma_buf = mm::alloc_frame().ok_or("OOM allocating NVMe DMA buffer")?;
-            mm::zero_frame(dma_buf);
-            for f in [admin.sq, admin.cq, io.sq, io.cq, dma_buf] {
+            mm::zero_frame(&dma_buf);
+            for f in [&admin.sq, &admin.cq, &io.sq, &io.cq, &dma_buf] {
                 crate::iommu::map_dma(dev, f, true)?;
             }
 
@@ -328,7 +328,7 @@ mod driver {
 
         /// Issue Identify Controller (opcode 0x06, CNS=1) and return the 20-byte ASCII serial.
         pub fn identify_serial(&mut self) -> Result<[u8; 20], &'static str> {
-            mm::zero_frame(self.dma_buf);
+            mm::zero_frame(&self.dma_buf);
             let mut cmd = SqEntry::ZERO;
             cmd.cdw0 = 0x06; // Identify
             cmd.prp1 = self.dma_buf.addr;
@@ -352,7 +352,7 @@ mod driver {
         /// Returns the number of faults observed.
         pub fn unmapped_dma_probe(&mut self) -> Result<usize, &'static str> {
             let stray = mm::alloc_frame().ok_or("OOM allocating IOMMU probe frame")?;
-            mm::zero_frame(stray);
+            mm::zero_frame(&stray);
             let _ = crate::iommu::poll_faults();
             let mut cmd = SqEntry::ZERO;
             cmd.cdw0 = 0x06;
@@ -375,7 +375,7 @@ mod driver {
 
         /// Write one 512-byte sector to namespace 1 at `lba`.
         pub fn write_sector(&mut self, lba: u64, data: &[u8; 512]) -> Result<(), &'static str> {
-            mm::write_frame(self.dma_buf, 0, data)?;
+            mm::write_frame(&self.dma_buf, 0, data)?;
             let mut cmd = SqEntry::ZERO;
             cmd.cdw0 = 0x01; // NVM Write
             cmd.nsid = 1;
@@ -389,7 +389,7 @@ mod driver {
 
         /// Read one 512-byte sector from namespace 1 at `lba`.
         pub fn read_sector(&mut self, lba: u64, out: &mut [u8; 512]) -> Result<(), &'static str> {
-            mm::zero_frame(self.dma_buf);
+            mm::zero_frame(&self.dma_buf);
             let mut cmd = SqEntry::ZERO;
             cmd.cdw0 = 0x02; // NVM Read
             cmd.nsid = 1;

@@ -79,12 +79,13 @@ impl TenantArena {
     }
 
     /// Allocate one 4 KiB physical frame from the global HAL allocator into this tenant's arena.
-    pub fn alloc_frame(&mut self) -> Result<PhysFrame, i64> {
+    /// The arena keeps the owner token; the caller gets the physical address.
+    pub fn alloc_frame(&mut self) -> Result<u64, i64> {
         self.alloc_frame_with(hal::mm::alloc_frame)
     }
 
     /// Allocate one 4 KiB physical frame using a custom frame provider (for host tests / proofs).
-    pub fn alloc_frame_with<F>(&mut self, mut provider: F) -> Result<PhysFrame, i64>
+    pub fn alloc_frame_with<F>(&mut self, mut provider: F) -> Result<u64, i64>
     where
         F: FnMut() -> Option<PhysFrame>,
     {
@@ -92,8 +93,9 @@ impl TenantArena {
             return Err(-ENOMEM);
         }
         let frame = provider().ok_or(-ENOMEM)?;
+        let addr = frame.addr;
         self.frames.push(frame);
-        Ok(frame)
+        Ok(addr)
     }
 
     /// Tear down the entire tenant arena in bulk: returns all physical frames to the global
@@ -105,16 +107,15 @@ impl TenantArena {
     /// Tear down the entire tenant arena using a custom bulk deallocator (for host tests).
     pub fn teardown_with<F>(mut self, mut bulk_dealloc: F) -> TeardownStats
     where
-        F: FnMut(&[PhysFrame]) -> usize,
+        F: FnMut(Vec<PhysFrame>) -> usize,
     {
         let tenant = self.tenant;
         let vfs_delta_reclaimed = self.vfs.delta_bytes();
         let frames_reclaimed = if self.frames.is_empty() {
             0
         } else {
-            bulk_dealloc(&self.frames)
+            bulk_dealloc(core::mem::take(&mut self.frames))
         };
-        self.frames.clear();
         TeardownStats {
             tenant,
             frames_reclaimed,
@@ -167,7 +168,7 @@ impl ArenaTable {
         bulk_dealloc: F,
     ) -> Result<TeardownStats, i64>
     where
-        F: FnMut(&[PhysFrame]) -> usize,
+        F: FnMut(Vec<PhysFrame>) -> usize,
     {
         let arena = self.arenas.remove(&tenant).ok_or(-ENOENT)?;
         Ok(arena.teardown_with(bulk_dealloc))

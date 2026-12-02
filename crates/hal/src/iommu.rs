@@ -349,7 +349,7 @@ mod hw {
         }
         fn alloc_table(&mut self) -> Option<u64> {
             let f = mm::alloc_frame()?;
-            mm::zero_frame(f);
+            mm::zero_frame(&f);
             if !self.coherent {
                 for off in (0..PAGE).step_by(64) {
                     clflush(f.addr + off);
@@ -695,7 +695,7 @@ pub fn attach(dev: &PciDevice) -> Result<bool, &'static str> {
 /// Grant `frame` to `dev`'s domain (IOVA = physical address). No-op without an IOMMU.
 pub fn map_dma(
     dev: &PciDevice,
-    frame: crate::mm::PhysFrame,
+    frame: &crate::mm::PhysFrame,
     write: bool,
 ) -> Result<(), &'static str> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -708,7 +708,7 @@ pub fn map_dma(
 }
 
 /// Revoke `frame` from `dev`'s domain and flush the IOTLB.
-pub fn unmap_dma(dev: &PciDevice, frame: crate::mm::PhysFrame) -> bool {
+pub fn unmap_dma(dev: &PciDevice, frame: &crate::mm::PhysFrame) -> bool {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     return hw::unmap(dev, frame.addr);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
