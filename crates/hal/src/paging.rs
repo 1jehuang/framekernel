@@ -26,6 +26,33 @@ impl PageFlags {
     }
 }
 
+/// Admission policy for the ordinary 4 KiB mapper, before any table mutation.
+/// This prevents malformed addresses/flags from selecting an unintended leaf.
+/// It does not establish physical ownership or the CPU's MAXPHYADDR capability.
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+fn checked_leaf_4k(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<u64, &'static str> {
+    const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+    const SUPPORTED: u64 = FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE;
+    if !is_canonical_address(vaddr) || vaddr & 4095 != 0 {
+        return Err("noncanonical or unaligned 4K virtual address");
+    }
+    if frame.addr == 0 || frame.addr & ADDRESS != frame.addr {
+        return Err("invalid 4K physical address encoding");
+    }
+    if flags.0 & !SUPPORTED != 0 || flags.is_wx_violation() {
+        return Err("unsupported or W^X-violating 4K flags");
+    }
+    if flags.0 & FLAG_USER != 0 && !crate::uaccess::is_valid_user_range(vaddr, 4096) {
+        return Err("user mapping outside supported user range");
+    }
+    Ok(frame.addr | flags.0 | FLAG_PRESENT)
+}
+
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+const fn is_canonical_address(addr: u64) -> bool {
+    addr <= 0x0000_7fff_ffff_ffff || addr >= 0xffff_8000_0000_0000
+}
+
 #[inline]
 pub const fn p4_index(vaddr: u64) -> usize {
     ((vaddr >> 39) & 0x1FF) as usize
@@ -160,12 +187,7 @@ mod x86_64 {
 
     /// Map a 4 KiB virtual page to `frame` in the active address space.
     pub fn map_4k(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<(), &'static str> {
-        if vaddr % PAGE_SIZE != 0 {
-            return Err("vaddr not page-aligned");
-        }
-        if flags.is_wx_violation() {
-            return Err("W^X violation: page cannot be both writable and executable");
-        }
+        let leaf = checked_leaf_4k(vaddr, frame, flags)?;
         if fork_mapping_locked(read_cr3()) {
             return Err("serialized child mappings are immutable");
         }
@@ -177,7 +199,7 @@ mod x86_64 {
             let p2 = next_table_or_alloc(p3, p3_index(vaddr), user_bit)?;
             let p1 = next_table_or_alloc(p2, p2_index(vaddr), user_bit)?;
             let pt = core::slice::from_raw_parts_mut(p1 as *mut u64, 512);
-            pt[p1_index(vaddr)] = (frame.addr & ADDR_MASK) | flags.0 | FLAG_PRESENT;
+            pt[p1_index(vaddr)] = leaf;
         }
         flush_tlb(vaddr);
         Ok(())
@@ -185,7 +207,8 @@ mod x86_64 {
 
     /// Unmap a 4 KiB virtual page in the active address space and return its mapped frame.
     pub fn unmap_4k(vaddr: u64) -> Option<PhysFrame> {
-        if vaddr % PAGE_SIZE != 0 || fork_mapping_locked(read_cr3()) {
+        if !is_canonical_address(vaddr) || vaddr % PAGE_SIZE != 0 || fork_mapping_locked(read_cr3())
+        {
             return None;
         }
         let p4 = read_cr3();
@@ -216,6 +239,9 @@ mod x86_64 {
 
     /// Translate a 4 KiB virtual address in the active address space to its physical address.
     pub fn translate(vaddr: u64) -> Option<u64> {
+        if !is_canonical_address(vaddr) {
+            return None;
+        }
         let p4 = read_cr3();
         // SAFETY: Walking present entries of the active 4-level page table.
         unsafe {
@@ -261,6 +287,37 @@ mod x86_64 {
         if translate(test_vaddr) != Some(frame.addr) {
             return Err("translate() mismatch after map_4k");
         }
+
+        for (addr, candidate, flags) in [
+            (test_vaddr ^ (1 << 48), frame, PageFlags::KERNEL_RW),
+            (
+                test_vaddr,
+                frame,
+                PageFlags(PageFlags::KERNEL_RW.0 | 0x1000),
+            ),
+            (test_vaddr, frame, PageFlags::USER_RO),
+            (
+                test_vaddr,
+                PhysFrame {
+                    addr: frame.addr | 1,
+                },
+                PageFlags::KERNEL_RW,
+            ),
+        ] {
+            if map_4k(addr, candidate, flags).is_ok() || translate(test_vaddr) != Some(frame.addr) {
+                return Err("malformed mapping accepted or changed existing leaf");
+            }
+        }
+        let noncanonical_alias = test_vaddr ^ (1 << 48);
+        if translate(noncanonical_alias).is_some()
+            || unmap_4k(noncanonical_alias).is_some()
+            || translate(test_vaddr) != Some(frame.addr)
+        {
+            return Err("noncanonical lookup/unmap aliased live leaf");
+        }
+        crate::kprintln!(
+            "[rust-kernel] P0 mapping admission: malformed requests preserve live leaf"
+        );
 
         // SAFETY: `test_vaddr` is freshly mapped to our exclusively owned `frame` with KERNEL_RW.
         let read_back = unsafe {
@@ -799,6 +856,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mapping_admission_rejects_address_injection_and_invalid_inputs() {
+        let va = crate::uaccess::USER_MIN;
+        let frame = PhysFrame { addr: 0x2000 };
+        assert_eq!(
+            checked_leaf_4k(va, frame, PageFlags::USER_RW),
+            Ok(0x2000 | PageFlags::USER_RW.0)
+        );
+        for flags in [0x1000, FLAG_HUGE, 1 << 8, 1 << 59, 1 << 62] {
+            assert!(checked_leaf_4k(va, frame, PageFlags(PageFlags::USER_RW.0 | flags)).is_err());
+        }
+        for addr in [0, 1, 0x2001, 1 << 52, 1 << 63] {
+            assert!(checked_leaf_4k(va, PhysFrame { addr }, PageFlags::USER_RW).is_err());
+        }
+        for addr in [
+            va + 1,
+            va | (1 << 48),
+            0xffff_0000_0000_0000,
+            0,
+            crate::uaccess::USER_MAX,
+        ] {
+            assert!(checked_leaf_4k(addr, frame, PageFlags::USER_RW).is_err());
+        }
+        assert!(checked_leaf_4k(0xffff_8000_0000_0000, frame, PageFlags::KERNEL_RW).is_ok());
+        assert!(
+            checked_leaf_4k(crate::uaccess::USER_MAX - 4096, frame, PageFlags::USER_RX).is_ok()
+        );
+    }
+
+    #[test]
     fn page_table_indices() {
         let vaddr: u64 = 0xFFFF_9000_0040_2000;
         assert_eq!(p4_index(vaddr), 288);
@@ -814,6 +900,44 @@ mod tests {
         assert!(!PageFlags::USER_RW.is_wx_violation());
         assert!(PageFlags(FLAG_PRESENT | FLAG_WRITABLE).is_wx_violation());
         assert!(PageFlags(FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER).is_wx_violation());
+    }
+}
+
+#[cfg(kani)]
+mod mapping_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_leaf_admission_exact_contract() {
+        let va: u64 = kani::any();
+        let pa: u64 = kani::any();
+        let bits: u64 = kani::any();
+        let canonical = va >> 47 == 0 || va >> 47 == 0x1ffff;
+        let valid_pa = pa != 0 && pa < (1 << 52) && pa % 4096 == 0;
+        let known_flags = bits & !(FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE) == 0;
+        let wx_ok = bits & FLAG_WRITABLE == 0 || bits & FLAG_NO_EXECUTE != 0;
+        let user_ok = bits & FLAG_USER == 0
+            || (va >= crate::uaccess::USER_MIN
+                && va as u128 + 4096 <= crate::uaccess::USER_MAX as u128);
+        let expected = canonical && va % 4096 == 0 && valid_pa && known_flags && wx_ok && user_ok;
+        let result = checked_leaf_4k(va, PhysFrame { addr: pa }, PageFlags(bits));
+        assert_eq!(result.is_ok(), expected);
+        if let Ok(leaf) = result {
+            assert_eq!(leaf, pa | bits | FLAG_PRESENT);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_leaf_flags_cannot_change_physical_address() {
+        let va: u64 = kani::any();
+        let pa: u64 = kani::any();
+        let flags = PageFlags(kani::any());
+        if let Ok(leaf) = checked_leaf_4k(va, PhysFrame { addr: pa }, flags) {
+            assert_eq!(leaf & 0x000f_ffff_ffff_f000, pa);
+            assert_eq!(leaf & 7, flags.0 & 7 | FLAG_PRESENT);
+            assert_eq!(leaf & FLAG_NO_EXECUTE, flags.0 & FLAG_NO_EXECUTE);
+            assert_eq!(leaf & !(0x000f_ffff_ffff_f000 | 7 | FLAG_NO_EXECUTE), 0);
+        }
     }
 }
 

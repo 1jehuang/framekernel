@@ -259,23 +259,10 @@ mod kani_proofs {
         }
     }
 
-    /// @proves_module:context
-    /// Proof: `CpuContext::new_with_stack` preserves 16-byte System V ABI stack alignment
-    /// and never overflows the initial stack top.
-    #[kani::proof]
-    fn prove_context_stack_alignment_and_bounds() {
-        let stack_top: u64 = kani::any();
-        kani::assume(stack_top >= 0x1000 && stack_top <= 0x0000_7fff_ffff_f000);
-        let aligned_top = stack_top & !0xFu64;
-        let initial_rsp = aligned_top - 8;
-        assert_eq!(aligned_top % 16, 0);
-        assert_eq!(
-            initial_rsp % 16,
-            8,
-            "entry RSP must be 16n+8 for x86_64 call ABI"
-        );
-        assert!(initial_rsp < stack_top);
-    }
+    // @proves_module:context
+    // Production layout, checked return-slot bounds/alignment and actual stack
+    // preparation are proved in context::proofs. The old arithmetic-only
+    // harness checked pre-ret alignment as though it were function-entry RSP.
 
     /// @proves_module:ena
     /// Proof: AWS ENA `probe` rejects all non-ENA PCI devices and zero BAR0 without

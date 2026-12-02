@@ -77,6 +77,7 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 - [ ] Verify the serialized `vfork` subset with end-to-end subprocess/exec/wait tests, then separately verify general scheduling and concurrency.
 - [ ] Verify ENA external packet transmission and a real external HTTP/TCP exchange.
 - [x] Narrow P0 proof increments: production usercopy permission/fault-classification decisions and bounded allocator reclamation/region-normalization cases, with Kani, hosted tests and real QEMU copy-fault regressions.
+- [x] Further P0 hardening: bounded production copy-span traversal, checked 4K mapping admission/leaf encoding, and private context stack preparation/layout proofs. Full ownership, lifetime and assembly correctness remain open.
 - [ ] Complete P0 ownership, mapping/usercopy/fault, privilege-transition and DMA isolation proofs. Passing the current harness suite does not close this gate.
 - [ ] Repeat workload acceptance on disposable AWS `.metal` with bounded-TTL termination.
 - [ ] Run matched repeated compile/link/run, Cargo and Jcode benchmarks with identical inputs, toolchains, cache states and timing boundaries, calibrated clocks, sample counts and variability. Measure gVisor/Firecracker separately before claiming ratios.

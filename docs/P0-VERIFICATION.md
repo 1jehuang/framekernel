@@ -124,6 +124,83 @@ the raw entry reader's validity, immutable permissions, mapping lifetimes or
 composition with the assembly copy under concurrent mutation. The separate
 four-level walker contract still supplies the per-page policy proof.
 
+### Private context boundary and actual stack preparation
+
+The former safe public arbitrary-stack constructor/switch and forgeable/clonable
+register image are no longer public. Only the fixed-stack `selftest` remains safe
+and exported. Its nonblocking atomic guard rejects concurrent/reentrant calls,
+uses raw context pointers rather than references crossing suspension, and retains
+private pinned static storage. This is **not** a public scheduler implementation.
+
+The first-entry return slot was corrected from aligned-top minus 8 to aligned-top
+minus 16: the switch's `ret` consumes 8 bytes, so the actual SysV entry RSP is now
+8 modulo 16. The old arithmetic-only harness had incorrectly tested the *saved*
+RSP as though it were the *post-ret entry* RSP. It has been removed rather than
+retained as misleading evidence. Three replacement Kani harnesses passed:
+
+- `prove_context_register_layout_matches_assembly` checks the actual `repr(C)`
+  register image's size, alignment and every assembly-accessed offset. The same
+  facts are enforced by compile-time assertions in ordinary builds.
+- `prove_production_return_slot_bounds_and_alignment` checks the exact production
+  helper on arbitrary `usize` base/length, including overflow, underflow and the
+  post-ret alignment contract.
+- `prove_actual_stack_frame_preparation` calls the real constructor on a 128-byte
+  subslice of a 160-byte backing array with arbitrary fill, alignment shift and
+  observed byte. It checks only the correct return-slot bytes changed, untouched
+  guard bytes, the saved RSP and zeroed callee-saved registers. Unwind 10 covers
+  the 8-byte preparation, not actual execution on this small test stack.
+
+Four hosted context tests and two negative compile-fail doctests passed. The
+selftest guard test executes actual host context switches after rejecting reentry.
+Naked assembly semantics, atomic concurrency reasoning, interrupt/preemption
+state, arbitrary stack usage, cross-CPU migration and scheduler lifetimes remain
+unproved. Those limitations are not erased by correct layout/preparation.
+
+### Ordinary 4K mapping admission and leaf encoding
+
+`map_4k` now calls production `checked_leaf_4k` before any page-table access or
+mutation. It rejects noncanonical/unaligned virtual addresses, zero/unaligned or
+out-of-52-bit physical encodings, unsupported flags, W^X violations and USER
+mappings outside the supported user range. Allowed flags are only P/W/U/NX, so
+raw `PageFlags` cannot inject address, global, huge/PAT, protection-key or other
+unsupported bits. The final leaf uses the checked encoding, not unchecked flags.
+`translate` and `unmap_4k` also reject noncanonical aliases before walking tables.
+
+Two Kani harnesses passed on arbitrary `u64` virtual address, physical address and
+flag bits: `prove_leaf_admission_exact_contract` and
+`prove_leaf_flags_cannot_change_physical_address`. They establish the exact
+software admission/encoding policy, not hardware table mutation or ownership.
+Hosted tests cover injected address bits, unsupported flags, malformed physical
+addresses, canonical boundaries and the last valid user page. The guest test
+submits malformed requests against a live leaf and checks that they fail without
+changing it, including noncanonical translate/unmap aliases.
+
+The fixed 52-bit format bound does not establish the CPU's actual MAXPHYADDR,
+firmware RAM reservations or physical provenance. Forged live frames, aliasing,
+leaf replacement, shared ancestors, NX/WP state and TLB lifetime still need their
+own implementation-connected proofs. This admission policy is not P0 isolation.
+
+### Combined traversal, context and mapping integration evidence
+
+The full verification gate plus hosted check/tests completed with exit zero in
+162 seconds on December 2, 2026: **38/38 HAL and 8/8 kernel Kani harnesses**, then
+**42 HAL tests/doctests and 44 kernel library tests**. This replaces one misleading
+baseline context model harness with three actual layout/preparation harnesses and
+adds two span-traversal plus two mapping-admission harnesses. The unsafe-module
+inventory remains 14 tagged modules, explicitly not whole-module certification.
+Full output: `/tmp/jcode-bg-tasks/66839108ap.output`.
+
+Both debug and release UEFI/QEMU KVM boots exited 33, including actual context
+switches and required usercopy-fault and malformed-mapping serial markers.
+After the touched raw-pointer lint cleanup, hosted checks/tests, all five affected
+context/mapping Kani harnesses and the optimized guest boot passed again. Logs:
+`/tmp/jcode-bg-tasks/884782b81n.output` and
+`/home/jeremy/.jcode/scratch/p0-usercopy-guest/serial-final-release.log`.
+Debug guest evidence is `serial-final-debug.log` in the same scratch directory.
+Hosted Clippy exits zero, but pre-existing ENA, allocator and syscall-action lints
+remain. The existing UEFI atomic deprecation warning also remains. No AWS
+`.metal` acceptance or whole-P0 certification is claimed.
+
 ### First implementation-connected increment: usercopy permission decisions
 
 Six new harnesses in `crates/hal/src/uaccess_proofs.rs` passed under Kani 0.68.0 /
@@ -279,10 +356,13 @@ relies on these contracts.
    `SAFETY` comment. `PhysFrame` currently has a public address and is `Copy`.
    `zero_frame`, `write_frame`, deallocation, raw-root switching and mapping
    therefore need ownership/provenance enforcement. Alignment is not ownership.
-3. `CpuContext` currently exposes registers publicly, and its safe stack
-   constructor writes through a caller-supplied integer address. Its safe switch
-   accepts a context with a caller-controlled stack pointer. Prove or redesign
-   the safe contract so safe Rust cannot manufacture an invalid stack/context.
+3. The former public `CpuContext` register image and safe arbitrary-stack/switch
+   APIs have been removed from the public surface. Preparation and raw switching
+   are private unsafe operations used only by a guarded fixed-stack selftest.
+   Checked return-slot arithmetic, actual bounded preparation and concrete layout
+   now have production-connected proofs. A future scheduler still needs enforced
+   stack ownership, suspension lifetimes, CPU exclusivity and complete context
+   restore proofs. Privatizing this selftest machinery is not that scheduler API.
 4. Include initialization/reinitialization, teardown, stale handles, duplicate
    handles and error paths. A `# Safety` section on a safe function does not
    make arbitrary safe calls sound.
@@ -318,7 +398,8 @@ tests. Capacity reductions need a stated generalization argument.
 
 ### P0.3: Real page-table operations and mapping lifecycle
 
-**Status: helper proofs and tests, not an implementation isolation proof.**
+**Status: production 4K admission/encoding and usercopy permission-decision
+proofs plus selected fork tests, not an implementation isolation proof.**
 
 - Cover `map_4k`, `unmap_4k`, `translate`, `create_user_pml4`, root switching and
   all permission changes. Prove canonical/aligned addresses, valid frame ranges,
@@ -391,7 +472,9 @@ mappings. Hosted code deliberately rejects nonempty copies and cannot test this.
 
 ### P0.5: Syscall, trap, context and CPU-local state
 
-**Status: encoding/model harnesses and selected layout/alignment tests only.**
+**Status: production private-context layout/preparation proofs, selected
+encoding models and integration tests. Actual switch/entry/exit assembly,
+interrupt state and scheduler lifetimes remain unproved.**
 
 - Prove actual entry/exit assembly matches Rust struct layouts and ABIs, preserves
   required GPRs and flags, uses valid bounded aligned stacks, and handles nested

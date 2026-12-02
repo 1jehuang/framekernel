@@ -229,6 +229,7 @@ The following are required acceptance gates, not a record that they have all pas
 - [ ] Guest Jcode build and execution, including required tools and subprocess workflows.
 - [ ] Serialized `vfork` subprocess/exec/wait acceptance, separately from general process scheduling and concurrency.
 - [ ] ENA external packet transmission and external HTTP/TCP, beyond in-memory `FrameNic` tests.
-- [ ] Complete the [P0 ownership and isolation obligations](P0-VERIFICATION.md). Current usercopy permission and bounded allocator proofs do not establish end-to-end isolation.
+- [x] Narrow P0 software invariants: production usercopy span/permission/fault classification, ordinary 4K leaf admission/encoding, and private context layout/stack preparation. See [exact scopes and exclusions](P0-VERIFICATION.md).
+- [ ] Complete the [P0 ownership and isolation obligations](P0-VERIFICATION.md). Current usercopy, mapping-admission, context-preparation and bounded allocator proofs do not establish end-to-end isolation.
 - [ ] Disposable AWS `.metal` acceptance of these workloads with bounded-TTL cleanup.
 - [ ] Matched repeated benchmarks with identical inputs, toolchains, hardware, cache state and timing boundaries, calibrated elapsed clocks, sample counts and variability. No speedup claim until these gates pass. gVisor/Firecracker comparisons require their own matched measurements.
