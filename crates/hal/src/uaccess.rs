@@ -1,5 +1,5 @@
 //! Safe userspace memory access (`copy_from_user` / `copy_to_user`) with
-//! canonical user-range and page-table validation.
+//! canonical user-range and page-table validation plus instruction-scoped #PF recovery.
 
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
 use crate::boot::PAGE_SIZE;
@@ -14,6 +14,94 @@ pub const USER_MAX: u64 = 0x0000_7FFF_FFFF_F000;
 
 /// Linux `EFAULT` errno value.
 pub const EFAULT: i64 = 14;
+
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+#[path = "uaccess_fault.rs"]
+mod fault;
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+mod instruction_copy {
+    use core::arch::{asm, naked_asm};
+
+    // SAFETY: These routines are entered only by the wrappers below with valid
+    // kernel buffers and user addresses in RDI/RSI, a byte count in RCX and DF=0.
+    // The first instruction's exact address is the immutable exception-table key.
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn from_user_site() -> i64 {
+        naked_asm!("rep movsb", "xor eax, eax", "ret");
+    }
+
+    // SAFETY: Same register contract as from_user_site. The distinct success
+    // encoding prevents identical-code folding from merging directional sites.
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn to_user_site() -> i64 {
+        naked_asm!("rep movsb", "mov eax, 0", "ret");
+    }
+
+    // SAFETY: A recognized #PF redirects here with the copy call's original
+    // return address still on its stack. Return EFAULT to that caller, not to an
+    // attacker-selected address. No shared recovery state or stack slot is used.
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn return_efault() -> i64 {
+        naked_asm!("mov rax, {error}", "ret", error = const -super::EFAULT);
+    }
+
+    pub(super) unsafe fn from_user(dst: *mut u8, src: u64, len: usize) -> i64 {
+        let result: i64;
+        // SAFETY: Caller supplies an exclusively writable kernel destination and
+        // a user source span. Ordinary data faults at rep movsb are recoverable.
+        // The explicit ABI clobbers cover the helper and its trap-recovery path.
+        unsafe {
+            asm!(
+                "cld", "call {site}", site = sym from_user_site,
+                inlateout("rdi") dst => _, inlateout("rsi") src => _,
+                inlateout("rcx") len => _, lateout("rax") result,
+                clobber_abi("sysv64"),
+            );
+        }
+        result
+    }
+
+    pub(super) unsafe fn to_user(dst: u64, src: *const u8, len: usize) -> i64 {
+        let result: i64;
+        // SAFETY: Caller supplies a valid kernel source and a user destination
+        // span. Register, stack and fault-recovery contracts match from_user.
+        unsafe {
+            asm!(
+                "cld", "call {site}", site = sym to_user_site,
+                inlateout("rdi") dst => _, inlateout("rsi") src => _,
+                inlateout("rcx") len => _, lateout("rax") result,
+                clobber_abi("sysv64"),
+            );
+        }
+        result
+    }
+
+    pub(super) fn recovery(rip: u64, cs: u64, error: u64, addr: u64) -> Option<u64> {
+        for (fault_ip, write) in [
+            (from_user_site as *const () as u64, false),
+            (to_user_site as *const () as u64, true),
+        ] {
+            let site = super::fault::FaultSite {
+                fault_ip,
+                recovery_ip: return_efault as *const () as u64,
+                write,
+            };
+            if let Some(target) = super::fault::recovery_target(site, rip, cs, error, addr) {
+                return Some(target);
+            }
+        }
+        None
+    }
+}
+
+/// Called before the general page-fault callback, which may take process locks
+/// already held by a syscall doing usercopy. No callback/lock is needed to fix up
+/// a fault at one of the two exact kernel copy instructions.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub(crate) fn fault_recovery_target(rip: u64, cs: u64, error: u64, addr: u64) -> Option<u64> {
+    instruction_copy::recovery(rip, cs, error, addr)
+}
 
 /// Validate that `[user_ptr, user_ptr + len)` lies strictly within canonical Ring 3 user memory
 /// (`[USER_MIN, USER_MAX)`), never overlapping the kernel identity map in PML4[0].
@@ -125,6 +213,8 @@ fn validate_copy_pages(addr: u64, len: usize, write: bool) -> Result<(), i64> {
 
 /// Copy `dst.len()` bytes from userspace address `user_ptr` into kernel slice `dst`.
 /// Returns `Err(-EFAULT)` for invalid ranges or absent/supervisor-only pages.
+/// A recoverable copy-instruction fault may leave a copied prefix in `dst`.
+/// Recovery does not pin mappings or establish physical-frame ownership.
 /// Hosted targets reject every nonempty copy because they have no HAL-managed user mappings.
 pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
     if dst.is_empty() {
@@ -137,11 +227,9 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
         // SAFETY: Every source page passed the user/read permission walk. The
         // existing HAL contract requires stable mappings and no aliases to the
         // exclusively borrowed kernel destination during validation and copying.
-        // Fault recovery and enforcement of these contracts are not proved here.
-        unsafe {
-            core::ptr::copy_nonoverlapping(user_ptr as *const u8, dst.as_mut_ptr(), dst.len());
-        }
-        Ok(())
+        // Ownership enforcement is separate from the instruction-scoped fixup.
+        let status = unsafe { instruction_copy::from_user(dst.as_mut_ptr(), user_ptr, dst.len()) };
+        if status == 0 { Ok(()) } else { Err(status) }
     }
 
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
@@ -153,6 +241,8 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
 
 /// Copy `src.len()` bytes from kernel slice `src` to userspace address `user_ptr`.
 /// Returns `Err(-EFAULT)` for invalid ranges or absent/supervisor/read-only pages.
+/// A recoverable copy-instruction fault may leave a copied prefix in userspace.
+/// Recovery does not pin mappings or establish physical-frame ownership.
 /// Hosted targets reject every nonempty copy because they have no HAL-managed user mappings.
 pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
     if src.is_empty() {
@@ -164,12 +254,10 @@ pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
         validate_copy_pages(user_ptr, src.len(), true)?;
         // SAFETY: Every destination page passed the user/write permission walk.
         // The existing HAL contract requires stable, kernel-disjoint user frames
-        // with no alias to src during validation and copying. Fault recovery and
-        // enforcement of these ownership contracts are separate P0 obligations.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), user_ptr as *mut u8, src.len());
-        }
-        Ok(())
+        // with no alias to src during validation and copying. Enforcement of
+        // these ownership contracts remains a separate P0 obligation.
+        let status = unsafe { instruction_copy::to_user(user_ptr, src.as_ptr(), src.len()) };
+        if status == 0 { Ok(()) } else { Err(status) }
     }
 
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
@@ -201,6 +289,26 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
         if copy_to_user(addr, &[0xa5]) != Err(-EFAULT) {
             return Err("usercopy accepted read-only destination");
         }
+        // Deliberately bypass prevalidation in this private HAL regression so a
+        // real #PF must return through the fixed assembly instruction's fixup.
+        // SAFETY: The kernel byte buffers are valid and nonoverlapping. The user
+        // test addresses are canonical and reserved for this single boot test.
+        // Missing/protected memory is precisely the supported assembly failure.
+        unsafe {
+            if instruction_copy::to_user(addr, [0xa5].as_ptr(), 1) != -EFAULT {
+                return Err("usercopy write-protection fault did not recover");
+            }
+            byte = [0x77];
+            if instruction_copy::from_user(byte.as_mut_ptr(), addr + PAGE_SIZE, 1) != -EFAULT
+                || byte != [0x77]
+                || instruction_copy::to_user(addr + PAGE_SIZE, [0xa5].as_ptr(), 1) != -EFAULT
+            {
+                return Err("usercopy absent-page fault did not recover");
+            }
+        }
+        if copy_from_user(addr, &mut byte) != Ok(()) || byte != [0x5a] {
+            return Err("protected usercopy changed read-only payload");
+        }
         paging::map_4k(addr, frame, PageFlags::KERNEL_RW)?;
         byte = [0x77];
         if copy_from_user(addr, &mut byte) != Err(-EFAULT)
@@ -223,6 +331,27 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
         {
             return Err("usercopy did not reject unmapped trailing page");
         }
+        mm::write_frame(frame, PAGE_SIZE as usize - 1, &[0x6b])
+            .map_err(|_| "usercopy boundary seed failed")?;
+        // SAFETY: Only the first user byte is mapped. The valid two-byte kernel
+        // buffers remain live across the real fault, and the assembly contract
+        // permits partial progress before returning EFAULT.
+        unsafe {
+            if instruction_copy::from_user(boundary.as_mut_ptr(), addr + PAGE_SIZE - 1, 2)
+                != -EFAULT
+                || boundary != [0x6b, 0x77]
+                || instruction_copy::to_user(addr + PAGE_SIZE - 1, [0x4d, 0xe3].as_ptr(), 2)
+                    != -EFAULT
+            {
+                return Err("usercopy partial cross-page fault did not recover");
+            }
+        }
+        if copy_from_user(addr + PAGE_SIZE - 1, &mut byte) != Ok(()) || byte != [0x4d] {
+            return Err("usercopy partial write progress mismatch");
+        }
+        crate::kprintln!(
+            "[rust-kernel] P0 usercopy fault fixup: protected/absent/partial-copy EFAULT passed"
+        );
         Ok(())
     })();
     let unmapped = paging::unmap_4k(addr);

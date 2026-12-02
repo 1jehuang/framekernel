@@ -41,7 +41,7 @@ The following latency, memory and throughput goals are unmeasured at production 
 
 The architecture above is a design target, not a production-readiness or performance claim. Current acceptance is limited to the following:
 
-**Security proof status:** P0 memory/privilege isolation is **not verified end to end**. Existing Kani harnesses cover selected helpers, models and bounded executions, not the complete unsafe HAL or multi-tenant isolation. The production usercopy permission walk now has implementation-connected harnesses, but raw-table ownership, mapping stability, fault recovery, context transitions and DMA isolation remain open. See [the P0 obligation ledger](docs/P0-VERIFICATION.md) for exact scope and evidence.
+**Security proof status:** P0 memory/privilege isolation is **not verified end to end**. Existing Kani harnesses cover selected helpers, models and bounded executions, not the complete unsafe HAL or multi-tenant isolation. The production usercopy permission walk now has implementation-connected harnesses, but raw-table ownership, mapping stability, full fault/assembly correctness, context transitions and DMA isolation remain open. Instruction-scoped fault classification now has proofs and real QEMU fault-injection coverage. See [the P0 obligation ledger](docs/P0-VERIFICATION.md) for exact scope and evidence.
 
 - **QEMU KVM**: dynamically linked Linux userspace, `rustc --version`, tiny `no_std` and `std`-using libraries compiled with `rustc --emit=obj`, and `cargo --version` have passed. A separate guest test compiles a `std` executable with `rustc`, links it with `ld.lld`, runs it and verifies the exact result `std_app total=85344 buckets=8`.
 - **Offline Cargo build verified in QEMU KVM**: a locked two-crate workspace built with one job, compiled and ran `build.rs`, consumed its generated source, linked the app, and ran it with exact output `cargo_fixture total=85344 count=64`.
@@ -76,7 +76,7 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 - [ ] Build and execute Jcode and its required subprocess/tool workflows in the guest.
 - [ ] Verify the serialized `vfork` subset with end-to-end subprocess/exec/wait tests, then separately verify general scheduling and concurrency.
 - [ ] Verify ENA external packet transmission and a real external HTTP/TCP exchange.
-- [x] Narrow P0 proof increments: production usercopy permission decisions and bounded allocator reclamation/region-normalization cases, with Kani, hosted tests and QEMU regressions.
+- [x] Narrow P0 proof increments: production usercopy permission/fault-classification decisions and bounded allocator reclamation/region-normalization cases, with Kani, hosted tests and real QEMU copy-fault regressions.
 - [ ] Complete P0 ownership, mapping/usercopy/fault, privilege-transition and DMA isolation proofs. Passing the current harness suite does not close this gate.
 - [ ] Repeat workload acceptance on disposable AWS `.metal` with bounded-TTL termination.
 - [ ] Run matched repeated compile/link/run, Cargo and Jcode benchmarks with identical inputs, toolchains, cache states and timing boundaries, calibrated clocks, sample counts and variability. Measure gVisor/Firecracker separately before claiming ratios.
@@ -86,7 +86,7 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 | Layer | Security Bug Classes Covered | Runtime Cost |
 | :--- | :--- | :--- |
 | **1. Framekernel (`#![forbid(unsafe_code)]`)** | The kernel crate cannot contain unsafe code. Rust memory-safety guarantees remain conditional on sound unsafe HAL/dependency APIs and compiler assumptions. Safe Rust alone does not establish tenant authorization or prevent logic errors and panics. | Compile-time enforcement, runtime checking costs depend on operations |
-| **2. Formal Verification (Kani)** | Selected helper properties, bounded allocator executions and production usercopy permission decisions. **Not established:** whole-HAL soundness, complete mapping/usercopy/fault safety or end-to-end multi-tenant isolation. See [P0 scope](docs/P0-VERIFICATION.md). | Offline proof execution, required implementation checks can have runtime cost |
+| **2. Formal Verification (Kani)** | Selected helper properties, bounded allocator executions and production usercopy permission and fault-classification decisions. **Not established:** whole-HAL soundness, complete mapping/usercopy/fault safety or end-to-end multi-tenant isolation. See [P0 scope](docs/P0-VERIFICATION.md). | Offline proof execution, required implementation checks can have runtime cost |
 | **3. Hardware Mitigations (Target)** | Core scheduling, `IBPB`/`VERW`, KPTI and IOMMU isolation require implementation and hardware acceptance evidence. Signature recognition or feature detection does not establish active isolation. | Unmeasured on target AWS `.metal` hardware |
 | **4. Residual Risks (Out of Scope)** | **Not ruled out by any OS alone**: shared L3/memory-bus/I/O timing noise (covert channels), CPU silicon/microcode/firmware bugs, formal-spec model gaps (mitigated with fuzzing + LTP), and vulnerabilities inside a tenant's own userspace code. | N/A |
 

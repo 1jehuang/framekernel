@@ -50,6 +50,57 @@ and an explicit warning that P0 and whole-module soundness remain unproved.
 
 ## What the baseline proofs actually establish
 
+### Instruction-scoped usercopy fault recovery
+
+On December 2, 2026, two additional Kani harnesses in
+`crates/hal/src/uaccess_fault.rs` passed against the exact classifier used by the
+real #PF handler:
+
+- `fixup_decision_exact_contract`: arbitrary instruction/recovery metadata, RIP,
+  CS, error code and fault address produce exactly the specified allow/deny result.
+- `fixup_cannot_redirect_other_faults_or_choose_user_target`: with trusted fixed
+  metadata, successful recovery returns only that fixed target for a matching
+  kernel copy instruction and an ordinary user-address read/write data fault.
+
+The classifier rejects mismatched instruction addresses or direction, non-kernel
+CS privilege, invalid site metadata, addresses outside the user range, and all
+error bits other than present/write. It does not prove the assembly implementation
+or establish that arbitrary metadata points into kernel text. Actual metadata is
+private and derived from linker-resolved naked-function addresses, not user input.
+No mutable per-CPU/global fixup slot is introduced. Recovery precedes process
+callbacks so an expected copy fault does not recursively acquire their locks.
+
+Focused commands:
+
+```sh
+cargo kani -p hal --harness 'uaccess::fault::proofs::'
+justrust check -p hal
+justrust test -p hal
+```
+
+Hosted tests passed, including two new policy tests. An isolated UEFI/QEMU KVM boot
+exited 33 and required the marker
+`P0 usercopy fault fixup: protected/absent/partial-copy EFAULT passed`.
+The private guest regression deliberately bypasses permission prevalidation to
+force actual write-protection and absent-page faults, verifies that the kernel
+continues with `-EFAULT`, and checks prefix-copy behavior in both directions
+across a mapped/unmapped page boundary. Normal public entry-point permission
+regressions also still pass. These are actual trap/copy integration tests, not
+an assembly proof, concurrency proof or AWS `.metal` acceptance. Kernel buffer
+lifetimes, physical aliasing, mapping ownership/stability and trap restoration
+under arbitrary nesting remain P0 obligations. Public APIs document that a
+recoverable mid-copy fault can leave a copied prefix.
+
+The final complete `verify-unsafe.sh` / hosted check+test command exited zero in
+147 seconds: **32/32 HAL and 8/8 kernel Kani harnesses**, then **32 HAL and 44
+kernel library tests**. Full local output:
+`/tmp/jcode-bg-tasks/098887o0ck.output`. Hosted library-test reports:
+`20261201-162725112-2874757` (HAL) and `20261201-162725401-2874795` (kernel).
+Both debug and optimized release UEFI boots exited 33 with the required fault
+marker. Logs are `serial.log` and `serial-release.log` under
+`/home/jeremy/.jcode/scratch/p0-usercopy-guest/`. The existing deprecated atomic
+warning in `syscall.rs` remains outside this increment.
+
 ### First implementation-connected increment: usercopy permission decisions
 
 Six new harnesses in `crates/hal/src/uaccess_proofs.rs` passed under Kani 0.68.0 /
@@ -275,32 +326,33 @@ fork algorithms, not hardware page-table semantics or arbitrary inputs.
 
 ### P0.4: Usercopy, recoverable faults and concurrent address-space mutation
 
-**Status: baseline range helper proof and hosted fail-closed tests. Concurrent
-work adds a shared production permission walker and associated harnesses. Full
-copy/fault correctness remains open.**
+**Status: production range/permission decisions and immutable fault-classification
+policy have implementation-connected proofs. Actual #PF recovery has QEMU evidence.
+Complete copy/fault correctness and concurrent mapping safety remain open.**
 
-At the inspected base revision, bare-metal copy paths validated the range,
-checked `translate` for presence, then used raw `copy_nonoverlapping` without
-checking user/supervisor or write permissions. Concurrent work in `uaccess.rs`
-replaces that presence-only test with `user_page_accessible`, checking P/U at
-every walked level and W for writes, shared between the hardware reader and
-host/proof models. This is a meaningful implementation-connected step, not proof
-of physical ownership, stable mappings, reserved-bit validity or fault recovery.
-Its new proof and test results must be recorded separately when available.
+The guest copy paths now validate the entire span and effective P/U permissions
+at every walked level, plus W for writes. They copy through two assembly `rep movsb`
+sites instead of Rust `copy_nonoverlapping`. The page-fault handler recognizes
+only these exact instruction addresses and redirects ordinary supervisor-mode
+user-address data faults to a fixed `-EFAULT` return stub, before invoking the
+process callback. Immutable linker-derived metadata avoids a shared mutable fixup
+slot across CPUs or nested calls. This does not pin mappings or prove frame ownership.
 
-There is still no usercopy exception-table fixup in the inspected paths. The
-trap handler invokes an optional page-fault callback, then calls
-`exit_qemu(0x11)` if unhandled. This does not establish the architecture's
-promised recoverable `EFAULT` boundary.
+The common classification function is Kani-checked. Actual instruction encoding,
+linker metadata, trap-frame layout, register/stack restoration and `iretq` remain
+trusted implementation obligations, not machine-code proofs. QEMU fault injection
+covers protected writes, absent reads/writes and partial copies across a page edge;
+it does not establish raced-unmap or arbitrary-interleaving correctness.
 
 Required implementation obligations:
 
 1. Validate the complete span, effective USER bits, writable destinations and
    readable source policy. Cover page edges, empty slices, overflow, huge pages,
    guard pages and noncanonical pointers. State null/zero-length ABI semantics.
-2. Prove source/destination lifetime and non-overlap for Rust copying primitives,
-   including aliases through physical/direct mappings. Numeric user bounds alone
-   do not justify `copy_nonoverlapping`.
+2. Prove source/destination lifetime and aliasing discipline, including aliases
+   through physical/direct mappings and concurrent Rust references. Assembly
+   copying removes the `copy_nonoverlapping` intrinsic but does not make mapping
+   arbitrary Rust objects into userspace sound.
 3. Pin mappings or synchronize against unmap/protect/CoW/teardown on every CPU
    from validation through copy. Also prevent migration or root switching from
    changing the address space being checked.

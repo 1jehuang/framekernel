@@ -312,11 +312,15 @@ mod x86_64 {
         );
     }
 
-    extern "sysv64" fn handle_page_fault(err: u64, frame: &InterruptFrame) {
+    extern "sysv64" fn handle_page_fault(err: u64, frame: &mut InterruptFrame) {
         let cr2: u64;
         // SAFETY: Reading CR2 in ring 0 during a page fault is always valid.
         unsafe {
             asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+        }
+        if let Some(target) = crate::uaccess::fault_recovery_target(frame.rip, frame.cs, err, cr2) {
+            frame.rip = target;
+            return;
         }
         let h_ptr = PAGE_FAULT_HANDLER.load(core::sync::atomic::Ordering::Acquire);
         if h_ptr != 0 {
