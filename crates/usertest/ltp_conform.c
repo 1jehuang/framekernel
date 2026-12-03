@@ -819,10 +819,8 @@ static int t_mmap_shared_file_xproc(void) {
     pid_t k = fork();
     CHECK(k >= 0);
     if (k == 0) {
-        char cmd[200];
-        snprintf(cmd, sizeof cmd, "tail -c +201 %s | head -c 7", path);
         dup2(p[1], 1);
-        execl("/bin/sh", "sh", "-c", cmd, (char *)0);
+        execl("/proc/self/exe", "ltp_conform", "--cat-at", path, (char *)0);
         _exit(127);
     }
     close(p[1]);
@@ -2033,6 +2031,11 @@ static int is_xfail(const char *n) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--cat-at")) { /* 7 bytes at offset 200 */
+        char b[7];
+        int fd = open(argv[2], O_RDONLY);
+        return fd >= 0 && pread(fd, b, 7, 200) == 7 && write(1, b, 7) == 7 ? 0 : 1;
+    }
     if (argc > 1 && !strcmp(argv[1], "--exec-probe"))
         return argc == 3 && !strcmp(argv[2], "a b") && getenv("LTPX") && !strcmp(getenv("LTPX"), "1") ? 77 : 1;
     if (argc > 1) {
