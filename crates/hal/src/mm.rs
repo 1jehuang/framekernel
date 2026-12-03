@@ -697,7 +697,7 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
         // contiguous frames owned exclusively by the allocator for the kernel's
         // lifetime; `words * 8 <= bitmap_pages * PAGE_SIZE`, and u64 alignment holds.
         let slice =
-            unsafe { core::slice::from_raw_parts_mut(bitmap.addr as *mut u64, words as usize) };
+            unsafe { core::slice::from_raw_parts_mut(crate::phys::ptr::<u64>(bitmap.addr), words as usize) };
         if alloc.enable_bitmap(slice) {
             let sum_words = words.div_ceil(64);
             let sum_pages = (sum_words * 8).div_ceil(PAGE_SIZE);
@@ -705,7 +705,7 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
                 // SAFETY: as for the bitmap: fresh, exclusively owned,
                 // identity-mapped contiguous frames; `sum_words * 8` fits.
                 let sum = unsafe {
-                    core::slice::from_raw_parts_mut(sum.addr as *mut u64, sum_words as usize)
+                    core::slice::from_raw_parts_mut(crate::phys::ptr::<u64>(sum.addr), sum_words as usize)
                 };
                 alloc.enable_summary(sum);
             }
@@ -716,7 +716,7 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
     // SAFETY: Under UEFI identity mapping, `heap_base.addr` is directly writable
     // physical RAM exclusively owned by the kernel heap.
     unsafe {
-        KERNEL_HEAP.init(heap_base.addr as usize, heap_bytes);
+        KERNEL_HEAP.init(crate::phys::p2v(heap_base.addr) as usize, heap_bytes);
     }
     (total, heap_pages)
 }
@@ -806,7 +806,7 @@ pub fn zero_frame(frame: &PhysFrame) {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     // SAFETY: Caller owns `frame`; under identity mapping `frame.addr` is writable RAM.
     unsafe {
-        core::ptr::write_bytes(frame.addr as *mut u8, 0, PAGE_SIZE as usize);
+        core::ptr::write_bytes(crate::phys::ptr::<u8>(frame.addr), 0, PAGE_SIZE as usize);
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = frame;
@@ -821,8 +821,8 @@ pub fn copy_frame(dst: &PhysFrame, src: SharedFrame) -> Result<(), &'static str>
     // SAFETY: both frames are distinct, 4 KiB-aligned identity-mapped RAM; caller owns `dst`.
     unsafe {
         core::ptr::copy_nonoverlapping(
-            src.addr as *const u8,
-            dst.addr as *mut u8,
+            crate::phys::ptr::<u8>(src.addr) as *const u8,
+            crate::phys::ptr::<u8>(dst.addr),
             PAGE_SIZE as usize,
         );
     }
@@ -845,7 +845,7 @@ pub fn write_frame(frame: &PhysFrame, offset: usize, data: &[u8]) -> Result<(), 
     unsafe {
         core::ptr::copy_nonoverlapping(
             data.as_ptr(),
-            (frame.addr as usize + offset) as *mut u8,
+            crate::phys::ptr::<u8>(frame.addr + offset as u64),
             data.len(),
         );
     }

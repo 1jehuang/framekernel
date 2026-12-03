@@ -63,14 +63,14 @@ pub fn parse_topology(rsdp_addr: u64) -> Option<CpuTopology> {
         return None;
     }
     // SAFETY: Under UEFI identity mapping, `rsdp_addr` points to firmware-provided ACPI RSDP.
-    let v1 = unsafe { core::ptr::read_unaligned(rsdp_addr as *const RsdpV1) };
+    let v1 = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<RsdpV1>((rsdp_addr) as u64)) };
     if &v1.signature != b"RSD PTR " {
         return None;
     }
 
     let madt_addr = if v1.revision >= 2 {
         // SAFETY: ACPI 2.0+ RSDP extends RsdpV1 with xsdt_addr.
-        let v2 = unsafe { core::ptr::read_unaligned(rsdp_addr as *const RsdpV2) };
+        let v2 = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<RsdpV2>((rsdp_addr) as u64)) };
         find_table_xsdt(v2.xsdt_addr, *b"APIC")
     } else {
         find_table_rsdt(v1.rsdt_addr as u64, *b"APIC")
@@ -84,7 +84,7 @@ fn find_table_xsdt(xsdt_addr: u64, sig: [u8; 4]) -> Option<u64> {
         return None;
     }
     // SAFETY: `xsdt_addr` is a valid firmware ACPI XSDT header.
-    let hdr = unsafe { core::ptr::read_unaligned(xsdt_addr as *const SdtHeader) };
+    let hdr = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<SdtHeader>((xsdt_addr) as u64)) };
     let hdr_size = core::mem::size_of::<SdtHeader>();
     if &hdr.signature != b"XSDT" || (hdr.length as usize) < hdr_size {
         return None;
@@ -93,12 +93,12 @@ fn find_table_xsdt(xsdt_addr: u64, sig: [u8; 4]) -> Option<u64> {
     let base = (xsdt_addr as usize) + hdr_size;
     for i in 0..entries {
         // SAFETY: Entry `i` lies within `hdr.length`.
-        let addr = unsafe { core::ptr::read_unaligned((base + i * 8) as *const u64) };
+        let addr = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<u64>((base + i * 8) as u64)) };
         if addr == 0 {
             continue;
         }
         // SAFETY: Each XSDT entry points to a valid SDT header.
-        let th = unsafe { core::ptr::read_unaligned(addr as *const SdtHeader) };
+        let th = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<SdtHeader>((addr) as u64)) };
         if th.signature == sig {
             return Some(addr);
         }
@@ -111,7 +111,7 @@ fn find_table_rsdt(rsdt_addr: u64, sig: [u8; 4]) -> Option<u64> {
         return None;
     }
     // SAFETY: `rsdt_addr` is a valid firmware ACPI RSDT header.
-    let hdr = unsafe { core::ptr::read_unaligned(rsdt_addr as *const SdtHeader) };
+    let hdr = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<SdtHeader>((rsdt_addr) as u64)) };
     let hdr_size = core::mem::size_of::<SdtHeader>();
     if &hdr.signature != b"RSDT" || (hdr.length as usize) < hdr_size {
         return None;
@@ -120,12 +120,12 @@ fn find_table_rsdt(rsdt_addr: u64, sig: [u8; 4]) -> Option<u64> {
     let base = (rsdt_addr as usize) + hdr_size;
     for i in 0..entries {
         // SAFETY: Entry `i` lies within `hdr.length`.
-        let addr = unsafe { core::ptr::read_unaligned((base + i * 4) as *const u32) } as u64;
+        let addr = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<u32>((base + i * 4) as u64)) } as u64;
         if addr == 0 {
             continue;
         }
         // SAFETY: Each RSDT entry points to a valid SDT header.
-        let th = unsafe { core::ptr::read_unaligned(addr as *const SdtHeader) };
+        let th = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<SdtHeader>((addr) as u64)) };
         if th.signature == sig {
             return Some(addr);
         }
@@ -137,7 +137,7 @@ fn find_table_rsdt(rsdt_addr: u64, sig: [u8; 4]) -> Option<u64> {
 fn parse_madt(madt_addr: u64) -> Option<CpuTopology> {
     // SAFETY: `madt_addr` points to the firmware-provided ACPI MADT table, whose
     // header is at least `size_of::<SdtHeader>()` bytes.
-    let hdr = unsafe { core::ptr::read_unaligned(madt_addr as *const SdtHeader) };
+    let hdr = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<SdtHeader>((madt_addr) as u64)) };
     let total_len = hdr.length as usize;
     if total_len < core::mem::size_of::<SdtHeader>() {
         return None;
@@ -145,7 +145,7 @@ fn parse_madt(madt_addr: u64) -> Option<CpuTopology> {
     // SAFETY: ACPI guarantees the MADT occupies `hdr.length` contiguous bytes of
     // firmware-reserved memory that stays mapped and unmodified during boot. All
     // further parsing goes through the bounds-checked safe slice parser below.
-    let table = unsafe { core::slice::from_raw_parts(madt_addr as *const u8, total_len) };
+    let table = unsafe { core::slice::from_raw_parts(crate::phys::ptr::<u8>(madt_addr as u64), total_len) };
     let topo = parse_madt_bytes(table)?;
     if topo.cpu_count == 0 {
         crate::kprintln!(
@@ -243,13 +243,13 @@ pub fn find_iommu_table(rsdp_addr: u64) -> Option<(crate::mitigation::IommuKind,
         return None;
     }
     // SAFETY: `rsdp_addr` was provided by UEFI firmware as an ACPI RSDP.
-    let v1 = unsafe { core::ptr::read_unaligned(rsdp_addr as *const RsdpV1) };
+    let v1 = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<RsdpV1>((rsdp_addr) as u64)) };
     if &v1.signature != b"RSD PTR " {
         return None;
     }
     let (use_xsdt, root_addr) = if v1.revision >= 2 {
         // SAFETY: Revision >= 2 guarantees RSDP v2 layout with `xsdt_address`.
-        let v2 = unsafe { core::ptr::read_unaligned(rsdp_addr as *const RsdpV2) };
+        let v2 = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<RsdpV2>((rsdp_addr) as u64)) };
         if v2.xsdt_addr != 0 {
             (true, v2.xsdt_addr)
         } else {
@@ -291,7 +291,7 @@ fn log_signatures(name: &str, root: u64, width: usize) {
         return;
     }
     // SAFETY: `root` is the firmware XSDT/RSDT address from the RSDP.
-    let hdr = unsafe { core::ptr::read_unaligned(root as *const SdtHeader) };
+    let hdr = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<SdtHeader>((root) as u64)) };
     let hdr_size = core::mem::size_of::<SdtHeader>();
     if (hdr.length as usize) < hdr_size {
         crate::kprintln!("[rust-kernel] ACPI {name} tables: (bad header)");
@@ -305,16 +305,16 @@ fn log_signatures(name: &str, root: u64, width: usize) {
         // SAFETY: Entry `i` lies within `hdr.length` of the root table.
         let addr = unsafe {
             if width == 8 {
-                core::ptr::read_unaligned(at as *const u64)
+                core::ptr::read_unaligned(crate::phys::ptr::<u64>((at) as u64))
             } else {
-                core::ptr::read_unaligned(at as *const u32) as u64
+                core::ptr::read_unaligned(crate::phys::ptr::<u32>((at) as u64)) as u64
             }
         };
         if addr == 0 {
             continue;
         }
         // SAFETY: Each root-table entry points to an SDT header.
-        let th = unsafe { core::ptr::read_unaligned(addr as *const SdtHeader) };
+        let th = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<SdtHeader>((addr) as u64)) };
         for (j, b) in th.signature.iter().enumerate() {
             line[n * 5 + j] = if b.is_ascii_graphic() { *b } else { b'?' };
         }
