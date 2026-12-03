@@ -155,6 +155,11 @@ static int snapshot_accept(void) {
         bad |= (ts_ns(&mv) < ts_ns(&m1)) << 5;               /* vDSO and syscall agree */
         bad |= (syscall(SYS_getrandom, r, 16, 0) != 16) << 6;
         bad |= (write(p[1], r, 16) != 16) << 6;
+        /* Own filesystem namespace: frozen files, private writes. */
+        char fb[8] = {0};
+        int cf = open("/workspace/snap.txt", O_RDWR);
+        bad |= (cf < 0 || read(cf, fb, 8) != 6 || memcmp(fb, "before", 6) != 0) << 7;
+        bad |= (cf < 0 || pwrite(cf, "clone!", 6, 0) != 6 || close(cf) != 0) << 7;
         _exit(bad ? 100 + bad : 42);
     }
     CHECK(id > 0);
@@ -175,6 +180,9 @@ static int snapshot_accept(void) {
     CHECK(read(p[0], r1, 16) == 16 && read(p[0], r2, 16) == 16);
     CHECK(memcmp(r1, r2, 16) != 0); /* CSPRNG re-seeded per thaw */
     CHECK(snap_mem == 99);          /* parent unaffected by the clones */
+    char pb[8] = {0};
+    f = open("/workspace/snap.txt", O_RDONLY); /* clones' writes stayed private */
+    CHECK(f >= 0 && read(f, pb, 8) == 6 && close(f) == 0 && memcmp(pb, "after!", 6) == 0);
     CHECK(syscall(SYS_ioctl, sc, RK_ROLLBACK, id) == 0);
     char buf[8] = {0};
     f = open("/workspace/snap.txt", O_RDONLY);

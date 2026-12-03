@@ -50,6 +50,9 @@ pub(super) struct TaskMeta {
     pub vfork_parent: Option<i64>,
     /// Deadline of an in-progress timed wait (poll/epoll timeout, nanosleep).
     pub wait_deadline: Option<u64>,
+    /// Filesystem namespace: 0 is the session's; each snapshot thaw starts a
+    /// new one that its fork/exec descendants share.
+    pub ns: u64,
 }
 
 struct Parked {
@@ -67,6 +70,57 @@ pub(super) struct Sched {
     base: u64,
     preempts: u64,
     switches: u64,
+    /// Filesystem namespaces whose tasks are all parked (the running task
+    /// holds its own namespace in `ProcessContext::vfs`).
+    namespaces: BTreeMap<u64, CowVfs>,
+    /// Live task count per thawed namespace (`ns != 0`).
+    ns_refs: BTreeMap<u64, usize>,
+}
+
+/// Move the filesystem namespace from the outgoing task (`from_ns`,
+/// `from_vfs`) to `to`: a plain move within one namespace, otherwise park
+/// the outgoing namespace (unless `from_dead` was its last task) and take
+/// `to`'s.
+fn hand_vfs(
+    s: &mut Sched,
+    from_ns: u64,
+    from_vfs: &mut CowVfs,
+    from_dead: bool,
+    to: &mut ProcessContext,
+) {
+    let taken = core::mem::replace(from_vfs, CowVfs::new(0));
+    if from_ns == to.task.ns {
+        to.vfs = taken;
+        return;
+    }
+    if !(from_dead && from_ns != 0 && !s.ns_refs.contains_key(&from_ns)) {
+        s.namespaces.insert(from_ns, taken);
+    }
+    to.vfs = s
+        .namespaces
+        .remove(&to.task.ns)
+        .expect("parked namespace of a runnable task");
+}
+
+/// One more task in namespace `ns`.
+fn ns_get(s: &mut Sched, ns: u64) {
+    if ns != 0 {
+        *s.ns_refs.entry(ns).or_insert(0) += 1;
+    }
+}
+
+/// A task in namespace `ns` died; drop the namespace with its last task.
+fn ns_put(s: &mut Sched, ns: u64) {
+    if ns == 0 {
+        return;
+    }
+    if let Some(n) = s.ns_refs.get_mut(&ns) {
+        *n -= 1;
+        if *n == 0 {
+            s.ns_refs.remove(&ns);
+            s.namespaces.remove(&ns);
+        }
+    }
 }
 
 static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
@@ -77,6 +131,8 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     base: 0,
     preempts: 0,
     switches: 0,
+    namespaces: BTreeMap::new(),
+    ns_refs: BTreeMap::new(),
 });
 
 /// Bumped by every syscall that is not a pure wait/retry, so a process
@@ -202,7 +258,8 @@ fn switch_out(
     let mut cur = g.take().expect("current");
     cur.flush_wbuf();
     let mut n = s.parked.remove(&next).expect("runnable task is parked");
-    n.proc.vfs = core::mem::replace(&mut cur.vfs, CowVfs::new(0));
+    let ns = cur.task.ns;
+    hand_vfs(&mut s, ns, &mut cur.vfs, false, &mut n.proc);
     let pml4 = n.proc.task.pml4;
     s.parked.insert(cur.pid, Parked { proc: cur, regs });
     s.switches += 1;
@@ -504,6 +561,7 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
     child.task.pml4 = child_pml4;
     child.task.owns_pml4 = true;
     child.active_clear_tid = tidptr.unwrap_or(0);
+    ns_get(&mut s, child.task.ns);
     let mut child_regs = regs;
     child_regs.rax = 0;
     s.parked.insert(
@@ -534,6 +592,7 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
     child.task.pml4 = parent.task.pml4;
     child.task.owns_pml4 = false;
     child.task.vfork_parent = Some(parent.pid);
+    ns_get(&mut s, child.task.ns);
     child.vfs = core::mem::replace(&mut parent.vfs, CowVfs::new(0));
     let mut child_regs = regs;
     child_regs.rax = 0;
@@ -568,6 +627,7 @@ fn spawn_child_context(parent: &ProcessContext, pid: i64) -> ProcessContext {
     child.mono_lag = parent.mono_lag;
     child.rng.reseed_on_fork();
     child.task.parent = parent.pid;
+    child.task.ns = parent.task.ns;
     child
 }
 
@@ -605,6 +665,7 @@ pub(super) fn exec_replace(
     }
     old.close_all_fds();
     new.task.parent = old.task.parent;
+    new.task.ns = old.task.ns;
     new.rlimits = old.rlimits;
     new.real_timer = old.real_timer;
     new.mono_lag = old.mono_lag;
@@ -679,6 +740,8 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
             base: 0,
             preempts: s.preempts,
             switches: s.switches,
+            namespaces: BTreeMap::new(),
+            ns_refs: BTreeMap::new(),
         };
         return SyscallAction::Exit(status);
     }
@@ -701,7 +764,9 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     let next = pick(&mut s);
     let mut dead = g.take().expect("current");
     let mut n = s.parked.remove(&next).expect("runnable task is parked");
-    n.proc.vfs = core::mem::replace(&mut dead.vfs, CowVfs::new(0));
+    let ns = dead.task.ns;
+    ns_put(&mut s, ns);
+    hand_vfs(&mut s, ns, &mut dead.vfs, true, &mut n.proc);
     let pml4 = n.proc.task.pml4;
     teardown_space(&mut dead.task, pml4);
     s.switches += 1;
@@ -788,6 +853,7 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
         return Some(0);
     }
     let mut p = s.parked.remove(&pid).expect("checked");
+    ns_put(&mut s, p.proc.task.ns);
     p.proc.close_all_fds();
     release_vfork(&mut s, &mut p.proc);
     let active = paging::active_pml4();

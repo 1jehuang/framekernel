@@ -10,8 +10,9 @@
 //! first return to Ring 3. The clone resumes at the frozen syscall with
 //! `rax = 0`, exactly like a fork child.
 //!
-//! The session shares one filesystem namespace (see `tasks.rs`), so file
-//! rollback is a tenant-level `rollback` of that namespace, not per clone.
+//! Each clone gets its own filesystem namespace (`TaskMeta::ns`), an O(1)
+//! CoW fork of the frozen files shared by its fork/exec descendants and
+//! dropped with its last task. `ROLLBACK` resets the caller's namespace.
 
 use super::*;
 
@@ -34,6 +35,8 @@ struct LiveSnapshot {
 
 static SNAPSHOTS: SpinLock<BTreeMap<u64, LiveSnapshot>> = SpinLock::new(BTreeMap::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Thawed filesystem namespace ids (0 is the session's own).
+static NEXT_NS: AtomicU64 = AtomicU64::new(1);
 /// `[acct]` timings: last freeze / thaw cost in ns.
 static LAST_FREEZE_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_THAW_NS: AtomicU64 = AtomicU64::new(0);
@@ -130,6 +133,12 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         .proc
         .mono_lag
         .saturating_add(now_ns().saturating_sub(snap.frozen_mono_ns));
+    // Its own filesystem namespace, starting at the frozen files (O(1)).
+    let ns = NEXT_NS.fetch_add(1, Ordering::Relaxed);
+    child.task.ns = ns;
+    let vfs = cur.vfs.fork_from(&snap.vfs);
+    s.namespaces.insert(ns, vfs);
+    ns_get(&mut s, ns);
     let regs = snap.regs;
     drop(snaps);
     s.parked.insert(pid, Parked { proc: child, regs });

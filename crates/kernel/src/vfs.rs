@@ -206,6 +206,19 @@ impl CowVfs {
         }
     }
 
+    /// A new independent namespace starting at `snap`, with this namespace's
+    /// delta quota, in O(1) (snapshot thaw: one namespace per clone).
+    pub fn fork_from(&self, snap: &VfsSnapshot) -> Self {
+        Self {
+            base: snap.layer.clone(),
+            overlay: BTreeMap::new(),
+            charges: BTreeMap::new(),
+            delta_bytes: 0,
+            max_delta_bytes: self.max_delta_bytes,
+            diff_baseline: Some(snap.clone()),
+        }
+    }
+
     /// Roll back this sandbox to an earlier `VfsSnapshot` in O(1).
     pub fn rollback(&mut self, snap: &VfsSnapshot) {
         self.base = snap.layer.clone();
