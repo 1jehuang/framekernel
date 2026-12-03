@@ -482,7 +482,7 @@ impl ProcessContext {
     pub fn open_path(&mut self, path: &str, flags: u64) -> Result<usize, i64> {
         let norm = CowVfs::normalize_path(&self.cwd, path).map_err(|e| e.to_errno())?;
         let writable = (flags & 0x3) != 0;
-        if (flags & O_CREAT) != 0 && self.vfs.read_file("/", &norm).is_err() {
+        if (flags & O_CREAT) != 0 && self.file_data("/", &norm).is_err() {
             self.vfs
                 .write_file("/", &norm, &[])
                 .map_err(|e| e.to_errno())?;
@@ -494,7 +494,7 @@ impl ProcessContext {
             // Allow opening directories read-only for `getdents64`.
         } else {
             // Verify existence
-            self.vfs.read_file("/", &norm).map_err(|e| e.to_errno())?;
+            self.file_data("/", &norm).map_err(|e| e.to_errno())?;
         }
         let fd = self.alloc_fd(FdEntry::File {
             path: norm,
@@ -524,7 +524,7 @@ impl ProcessContext {
                 offset,
                 writable,
             } => {
-                let data = self.vfs.read_file("/", &path).map_err(|e| e.to_errno())?;
+                let data = self.file_data("/", &path).map_err(|e| e.to_errno())?;
                 if offset >= data.len() {
                     return Ok(0);
                 }
@@ -628,6 +628,19 @@ impl ProcessContext {
             SYS_MMAP => args.a4 & MAP_ANONYMOUS == 0 && !fd_is_other(args.a5),
             _ => true,
         }
+    }
+
+    /// Read file contents as the process sees them, including bytes still
+    /// pending in the write-back buffer. Every in-kernel reader goes through
+    /// this so Linux read-after-write semantics hold on all paths, not only
+    /// those routed via `dispatch`'s flush-on-observe rule.
+    fn file_data(&self, cwd: &str, raw: &str) -> Result<Arc<[u8]>, crate::vfs::VfsError> {
+        if let Some((wpath, buf)) = self.wbuf.as_ref() {
+            if CowVfs::normalize_path(cwd, raw).is_ok_and(|p| p == *wpath) {
+                return Ok(buf.to_arc());
+            }
+        }
+        self.vfs.read_file(cwd, raw)
     }
 
     /// Publish the pending write-back buffer into the VFS.
@@ -901,7 +914,7 @@ impl ProcessContext {
         // payload directly; do not allocate a bounce buffer or consume the fd
         // offset if copying to user memory fails.
         if let Some(Some(FdEntry::File { path, offset, .. })) = self.fds.get(fd as usize) {
-            let data = match self.vfs.read_file("/", path) {
+            let data = match self.file_data("/", path) {
                 Ok(data) => data,
                 Err(e) => return e.to_errno(),
             };
@@ -991,7 +1004,7 @@ impl ProcessContext {
         {
             let file_len = match &self.wbuf {
                 Some((p, b)) if *p == path => b.len(),
-                _ => self.vfs.read_file("/", &path).map(|b| b.len()).unwrap_or(0),
+                _ => self.file_data("/", &path).map(|b| b.len()).unwrap_or(0),
             } as i64;
             let next = match whence {
                 0 => offset,              // SEEK_SET
@@ -1170,6 +1183,7 @@ impl ProcessContext {
             Ok(p) => String::from(p),
             Err(e) => return e,
         };
+        self.flush_wbuf();
         let result = if flags == 512 {
             self.vfs.rmdir(&base, &raw)
         } else {
@@ -1274,7 +1288,7 @@ impl ProcessContext {
             let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd as usize) else {
                 return -EBADF;
             };
-            match self.vfs.read_file("/", path) {
+            match self.file_data("/", path) {
                 Ok(d) => Some(d),
                 Err(e) => return e.to_errno(),
             }
@@ -1485,7 +1499,7 @@ impl ProcessContext {
                 .map(|()| n as i64)
                 .unwrap_or_else(|e| e);
         }
-        if self.vfs.is_dir(&self.cwd, &path) || self.vfs.read_file(&self.cwd, &path).is_ok() {
+        if self.vfs.is_dir(&self.cwd, &path) || self.file_data(&self.cwd, &path).is_ok() {
             -EINVAL // An existing non-symlink is not a missing pathname.
         } else {
             -2
@@ -1678,7 +1692,7 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if self.vfs.is_dir(&self.cwd, &path) || self.vfs.read_file(&self.cwd, &path).is_ok() {
+        if self.vfs.is_dir(&self.cwd, &path) || self.file_data(&self.cwd, &path).is_ok() {
             0
         } else {
             -2 // -ENOENT
@@ -1837,7 +1851,7 @@ impl ProcessContext {
             let l = if d {
                 4096u64
             } else {
-                match self.vfs.read_file(&self.cwd, &path) {
+                match self.file_data(&self.cwd, &path) {
                     Ok(b) => b.len() as u64,
                     Err(e) => return e.to_errno(),
                 }
@@ -1869,7 +1883,7 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let data = match self.vfs.read_file(&self.cwd, &old_p) {
+        let data = match self.file_data(&self.cwd, &old_p) {
             Ok(d) => d,
             Err(e) => return e.to_errno(),
         };
@@ -1897,7 +1911,7 @@ impl ProcessContext {
             let mode: u32 = 0o040755; // S_IFDIR | 0755
             st[24..28].copy_from_slice(&mode.to_le_bytes());
         } else {
-            let data = match self.vfs.read_file(&self.cwd, &path) {
+            let data = match self.file_data(&self.cwd, &path) {
                 Ok(d) => d,
                 Err(e) => return e.to_errno(),
             };
@@ -1919,6 +1933,7 @@ impl ProcessContext {
         }
         if (flags & CLONE_NEWNS) != 0 {
             // Isolate mount namespace via O(1) CoW VFS fork.
+            self.flush_wbuf();
             self.vfs = self.vfs.fork();
         }
         0
@@ -1940,7 +1955,7 @@ impl ProcessContext {
                 let len = if is_dir {
                     4096i64
                 } else {
-                    self.vfs.read_file("/", path).map(|d| d.len()).unwrap_or(0) as i64
+                    self.file_data("/", path).map(|d| d.len()).unwrap_or(0) as i64
                 };
                 let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
                 for &b in path.as_bytes() {
@@ -1975,14 +1990,14 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let elf_bytes = match self.vfs.read_file(&self.cwd, &path) {
+        let elf_bytes = match self.file_data(&self.cwd, &path) {
             Ok(b) => b,
             Err(e) => return e.to_errno(),
         };
         // If the binary specifies a dynamic linker (`PT_INTERP`, e.g. `/lib/ld-musl-x86_64.so.1`),
         // resolve and load the interpreter from the CoW VFS.
         let image_to_load = if let Some(interp_path) = crate::elf::parse_interp(&elf_bytes) {
-            match self.vfs.read_file("/", interp_path) {
+            match self.file_data("/", interp_path) {
                 Ok(b) => b,
                 Err(e) => return e.to_errno(),
             }
@@ -2038,7 +2053,7 @@ impl ProcessContext {
         let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd) else {
             return -EBADF;
         };
-        let data = match self.vfs.read_file("/", path) {
+        let data = match self.file_data("/", path) {
             Ok(d) => d,
             Err(e) => return e.to_errno(),
         };
@@ -2708,6 +2723,7 @@ fn begin_serialized_child(child_stack: u64, isolated: bool, tidptr: Option<u64>)
             }
         }
     }
+    parent.flush_wbuf();
     let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
     child.cwd = parent.cwd.clone();
     child.exe = parent.exe.clone();
@@ -2888,6 +2904,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     };
     // execve keeps the caller's PID (including a vfork child's own PID).
     let child_pid = parent.pid;
+    parent.flush_wbuf();
     let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
     child.cwd = parent.cwd.clone();
     child.exe = CowVfs::normalize_path(&parent.cwd, &path).unwrap_or(path);
@@ -3069,6 +3086,24 @@ mod tests {
         parent.write_fd(wfd, b"still open").unwrap();
         assert_eq!(parent.sys_wait4(0), 501);
         assert_eq!(parent.sys_wait4(0), -10);
+    }
+
+    #[test]
+    fn direct_paths_observe_pending_writes() {
+        let mut p = ProcessContext::new(1, CowVfs::new(1 << 20));
+        let fd = p.open_path("/workspace/out", O_CREAT | 2).unwrap();
+        p.write_fd(fd, &[7; 70_000]).unwrap();
+        // lseek(SEEK_END) and read via a second fd see buffered bytes.
+        assert_eq!(p.sys_lseek(fd, 0, 2), 70_000);
+        let fd2 = p.open_path("/workspace/out", 0).unwrap();
+        let mut b = [0u8; 4];
+        assert_eq!(p.read_fd(fd2, &mut b).unwrap(), 4);
+        assert_eq!(b, [7; 4]);
+        p.flush_wbuf();
+        assert_eq!(
+            p.vfs.read_file("/", "/workspace/out").unwrap().len(),
+            70_000
+        );
     }
 
     #[test]
