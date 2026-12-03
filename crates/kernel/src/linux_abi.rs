@@ -620,6 +620,10 @@ impl ProcessContext {
         match args.nr {
             SYS_WRITE | SYS_PWRITE64 | SYS_WRITEV | SYS_LSEEK | SYS_CLOSE | SYS_RT_SIGPROCMASK
             | SYS_MADVISE | SYS_GETPID | SYS_CLOCK_GETTIME | SYS_MUNMAP | SYS_BRK => false,
+            // Memory/thread/signal/time syscalls that never read file
+            // contents: mprotect, rt_sigaction, sched_yield, nanosleep,
+            // sigaltstack, gettid, futex, set_robust_list, getrandom.
+            10 | 13 | 24 | 35 | 131 | 186 | 202 | 273 | 318 => false,
             SYS_READ | SYS_PREAD64 | SYS_READV => !fd_is_other(args.a1),
             SYS_MMAP => args.a4 & MAP_ANONYMOUS == 0 && !fd_is_other(args.a5),
             _ => true,
@@ -1354,29 +1358,47 @@ impl ProcessContext {
                 }
             },
         );
-        // Split partially covered VMAs so later faults use the new protection.
-        let mut out = Vec::with_capacity(self.vmas.len() + 2);
-        for vma in self.vmas.drain(..) {
+        // Split partially covered VMAs in place (order is significant: the
+        // newest overlapping VMA wins), so later faults use the new
+        // protection. Rebuilding the whole list cost ~90k cycles per call.
+        let mut i = 0;
+        while i < self.vmas.len() {
+            let vma = &mut self.vmas[i];
             if vma.end <= start || vma.start >= end {
-                out.push(vma);
+                i += 1;
                 continue;
             }
-            let piece = |lo: u64, hi: u64, flags: PageFlags| Vma {
-                start: lo,
-                end: hi,
+            let (lo, hi, old_flags) = (vma.start, vma.end, vma.flags);
+            let piece = |vma: &Vma, a: u64, b: u64, flags: PageFlags| Vma {
+                start: a,
+                end: b,
                 flags,
                 file_data: vma.file_data.clone(),
-                file_off: vma.file_off + (lo - vma.start),
+                file_off: vma.file_off + (a - vma.start),
             };
-            if vma.start < start {
-                out.push(piece(vma.start, start, vma.flags));
+            let tail = (hi > end).then(|| piece(vma, end, hi, old_flags));
+            let mid_lo = lo.max(start);
+            vma.file_off += mid_lo - lo;
+            vma.start = mid_lo;
+            vma.end = hi.min(end);
+            vma.flags = new_flags;
+            if lo < start {
+                let head = Vma {
+                    start: lo,
+                    end: start,
+                    flags: old_flags,
+                    file_data: self.vmas[i].file_data.clone(),
+                    file_off: self.vmas[i].file_off - (start - lo),
+                };
+                self.vmas.insert(i, head);
+                i += 1;
             }
-            out.push(piece(vma.start.max(start), vma.end.min(end), new_flags));
-            if vma.end > end {
-                out.push(piece(end, vma.end, vma.flags));
+            i += 1;
+            if let Some(t) = tail {
+                self.vmas.insert(i, t);
+                i += 1;
             }
         }
-        self.vmas = out;
         0
     }
 
