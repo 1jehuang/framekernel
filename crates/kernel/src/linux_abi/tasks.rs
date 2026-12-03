@@ -63,8 +63,9 @@ struct Parked {
 pub(super) struct Sched {
     parked: BTreeMap<i64, Parked>,
     rq: RunQueue,
-    /// `(parent, pid, status)` of exited, unreaped children.
-    zombies: Vec<(i64, i64, i32)>,
+    /// `(parent, pid, status, vpid)` of exited, unreaped children (`vpid`:
+    /// the pid its parent sees, see `ProcessContext::vpid`).
+    zombies: Vec<(i64, i64, i32, i64)>,
     root: Option<i64>,
     /// The root's caller-owned PML4 (restored before the session returns).
     base: u64,
@@ -132,6 +133,36 @@ fn hand_vfs(
         .namespaces
         .remove(&to.task.ns)
         .expect("parked namespace of a runnable task");
+}
+
+/// Map a pid as seen from namespace `ns` to the global pid: a process tree
+/// thawed from a snapshot keeps its frozen pids (`vpid`) inside its own
+/// namespace. Pids not frozen there (and namespace 0) are already global.
+fn resolve_vpid(s: &Sched, ns: u64, pid: i64) -> i64 {
+    if ns == 0 || pid <= 0 {
+        return pid;
+    }
+    s.parked
+        .values()
+        .map(|p| &p.proc)
+        .find(|p| p.task.ns == ns && p.vpid == pid && p.pid != pid)
+        .map_or(pid, |p| p.pid)
+}
+
+/// The pid a parent in namespace `pns` knows `child` by: its frozen `vpid`
+/// inside one thawed namespace, its global pid across namespaces (a thaw's
+/// caller sees the pid `THAW` returned).
+fn seen_by_parent(pns: Option<u64>, child: &ProcessContext) -> i64 {
+    if child.task.ns != 0 && pns == Some(child.task.ns) {
+        child.vpid
+    } else {
+        child.pid
+    }
+}
+
+/// `pid` as seen by the caller (its namespace's vpid), for `COLLECT`.
+pub(super) fn resolve_pid_current(pid: i64) -> i64 {
+    with_session(|p, s| resolve_vpid(s, p.task.ns, pid)).unwrap_or(pid)
 }
 
 /// One more task in namespace `ns`.
@@ -782,7 +813,9 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     }
     let parent = cur.task.parent;
     s.mailbox.retain(|e| e.1 != pid);
-    s.zombies.push((parent, pid, status));
+    let pns = s.parked.get(&parent).map(|p| p.proc.task.ns);
+    let seen = seen_by_parent(pns, cur);
+    s.zombies.push((parent, pid, status, seen));
     let root = s.root.unwrap_or(parent);
     for p in s.parked.values_mut() {
         if p.proc.task.parent == pid {
@@ -820,18 +853,26 @@ pub(super) fn prepare_wait(args: &SyscallArgs, want: i64, nohang: bool) -> Optio
             return None;
         }
         let me = proc.pid;
+        let vwant = want;
+        let want = resolve_vpid(s, proc.task.ns, want);
         let matches = |pid: i64| want == -1 || want == pid;
-        if let Some(i) = s.zombies.iter().position(|z| z.0 == me && matches(z.1)) {
+        // A child's vpid is unique among its siblings (frozen pids, or its
+        // global pid), so a dead frozen child is found by its vpid.
+        if let Some(i) = s
+            .zombies
+            .iter()
+            .position(|z| z.0 == me && (matches(z.1) || z.3 == vwant))
+        {
             // `waitid(WNOWAIT)` reports a zombie but leaves it waitable.
             const WNOWAIT: u64 = 0x0100_0000;
             if nr == SYS_WAITID && args.a4 & WNOWAIT != 0 {
                 let z = s.zombies[i];
-                proc.last_child_status = Some((z.1, z.2));
+                proc.last_child_status = Some((z.3, z.2));
                 return None;
             }
             let z = s.zombies.remove(i);
             s.mailbox.retain(|e| e.0 != z.1);
-            proc.last_child_status = Some((z.1, z.2));
+            proc.last_child_status = Some((z.3, z.2));
             return None;
         }
         let live = s
@@ -866,6 +907,7 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
     let mut s = SCHED.lock();
     let cur = g.as_mut()?;
     ensure_session(cur, &mut s);
+    let pid = resolve_vpid(&s, cur.task.ns, pid);
     let p = s.parked.get(&pid)?;
     if sig == 0 {
         return Some(0);
@@ -909,7 +951,13 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
         p.proc.task.loaded = None;
     }
     let parent = p.proc.task.parent;
-    s.zombies.push((parent, pid, SIGNALED | sig as i32));
+    let pns = if parent == cur.pid {
+        Some(cur.task.ns)
+    } else {
+        s.parked.get(&parent).map(|q| q.proc.task.ns)
+    };
+    let seen = seen_by_parent(pns, &p.proc);
+    s.zombies.push((parent, pid, SIGNALED | sig as i32, seen));
     s.rq.remove((pid, 0));
     s.rq.wake(WaitOn::ChildOf(parent));
     Some(0)
