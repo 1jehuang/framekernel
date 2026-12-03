@@ -214,6 +214,7 @@ DIRTY=0; REV=HEAD
 while [[ "${1:-}" == --* ]]; do
   case "$1" in
     --dirty) DIRTY=1; shift ;;
+    --rust) JOB_RUST=$2; shift 2 ;;
     --rev) REV=$2; shift 2 ;;
     *) log "unknown flag $1"; exit 2 ;;
   esac
@@ -244,7 +245,10 @@ if (( DIRTY )); then
 fi
 log "job $JOB on $ip: $*"
 set +e
-"${RS[@]}" ubuntu@"$ip" RK_IMAGE="${RK_IMAGE:-rk-arch}" KANI_JOBS="${KANI_JOBS:-}" bash /usr/local/bin/rk-job "$JOB" "$SHA" "$DIRTY" "$@"
+# --rust VER / JOB_RUST=VER: per-job toolchain (cached on the runner); the
+# image's pinned toolchain is only the default.
+WRAP=(); [[ -n "${JOB_RUST:-}" ]] && WRAP=(scripts/cloud-rust-wrap.sh "$JOB_RUST")
+"${RS[@]}" ubuntu@"$ip" RK_IMAGE="${RK_IMAGE:-rk-arch}" KANI_JOBS="${KANI_JOBS:-}" bash /usr/local/bin/rk-job "$JOB" "$SHA" "$DIRTY" "${WRAP[@]}" "$@"
 rc=$?
 set -e
 mkdir -p "$ROOT/target/cloud-qemu/$JOB"
