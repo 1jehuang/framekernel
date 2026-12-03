@@ -541,8 +541,9 @@ pub(crate) mod x86_64 {
         crate::xstate::init_cpu(true);
         crate::debugreg::init_cpu(true);
         crate::kprintln!(
-            "[rust-kernel] P0.5 xstate scrub: initial image resets XMM/YMM/MXCSR ok={} (xsave={})",
+            "[rust-kernel] P0.5 xstate scrub: initial image resets XMM/YMM/MXCSR ok={} control_detects_leak={} (xsave={})",
             xstate_scrub_selftest(),
+            xstate_scrub_control_detects_leak(),
             crate::xstate::enabled()
         );
         crate::uaccess::init_access_protection(true);
@@ -673,6 +674,16 @@ pub(crate) mod x86_64 {
     /// `true` iff XMM0 = 0, YMM0[255:128] is in init state (XSTATE_BV.AVX = 0)
     /// or zero, and MXCSR = 0x1F80. The caller's live state is preserved.
     pub fn xstate_scrub_selftest() -> bool {
+        xstate_scrub_check(true)
+    }
+
+    /// Negative control: identical check with the scrub load skipped. It must
+    /// report `false`, proving the selftest can observe leaked state.
+    pub fn xstate_scrub_control_detects_leak() -> bool {
+        !xstate_scrub_check(false)
+    }
+
+    fn xstate_scrub_check(scrub: bool) -> bool {
         use crate::xstate::{XSAVE_AVX_OFFSET, XSAVE_HEADER_OFFSET};
         let xsave = crate::xstate::enabled();
         let mut saved = FxState::new();
@@ -686,7 +697,9 @@ pub(crate) mod x86_64 {
             dirty.bytes[XSAVE_HEADER_OFFSET] = 0b111;
         }
         load_live_fx(&dirty);
-        load_live_fx(&FxState::new());
+        if scrub {
+            load_live_fx(&FxState::new());
+        }
         let mut out = FxState {
             bytes: [0xAA; 1024],
         };

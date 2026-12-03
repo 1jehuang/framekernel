@@ -722,8 +722,9 @@ interrupt state and scheduler lifetimes remain unproved.**
   `xstate_scrub_selftest` (XRSTOR/XSAVE only, so the soft-float check still
   passes) loads a dirty XMM0/YMM0-high/MXCSR image, then the initial image, and
   checks they were reset: ok=true on the XSAVE path (`run-qemu-xstate-scrub.sh`,
-  -cpu max) and the FXSAVE path (default run-qemu.sh), cloud runner rc=0. The
-  selftest has no negative control, and inherited-state paths (fork,
+  -cpu max) and the FXSAVE path (default run-qemu.sh), cloud runner rc=0. A
+  negative control (same check with the scrub load skipped) reports the leak:
+  `control_detects_leak=true` on both paths. Inherited-state paths (fork,
   SwitchThread) restore same-tenant images by design.
   Debug registers: `hal::debugreg::init_cpu` resets DR0-3/DR6/DR7 to
   architectural reset values on the BSP and every AP before user code (no

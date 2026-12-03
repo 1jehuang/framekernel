@@ -11,6 +11,6 @@ QEMU_EXTRA_ARGS="${QEMU_EXTRA_ARGS:--cpu max}" "$ROOT/scripts/run-qemu.sh" | tee
 rc=${PIPESTATUS[0]}
 set -e
 [[ $rc -eq 0 ]] || { echo "FAIL: kernel suite rc=$rc" >&2; exit 1; }
-grep -q 'xstate scrub: initial image resets XMM/YMM/MXCSR ok=true (xsave=true)' "$LOG" ||
+grep -q 'xstate scrub: initial image resets XMM/YMM/MXCSR ok=true control_detects_leak=true (xsave=true)' "$LOG" ||
   { echo "FAIL: extended state not scrubbed (or XSAVE path not exercised)" >&2; exit 1; }
 echo "PASS: XMM/YMM/MXCSR reset by the initial Ring 3 image (XSAVE path), suite rc=0"
