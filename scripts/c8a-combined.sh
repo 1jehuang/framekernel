@@ -9,9 +9,11 @@
 #      identical workloads), each on its own c8a.metal Spot instance.
 # aws-reap.sh runs at the end regardless (it never touches jcode:managed).
 #
-# usage: scripts/c8a-combined.sh REV
-#        scripts/c8a-combined.sh --dry-run [REV] [SERIAL_LOG...]
-# --dry-run launches nothing: prints the plan and cost estimate and validates
+# usage: scripts/c8a-combined.sh [--dry-run] [REV] [SERIAL_LOG...]   (default: dry run)
+#        scripts/c8a-combined.sh --launch REV                     (the ONLY way to spend)
+# Any other flag, in any position, exits 2. --launch takes exactly one REV and
+# no serial logs; --launch and --dry-run together exit 2.
+# The dry run launches nothing: prints the plan and cost estimate and validates
 # the marker checks against recorded serial logs (concatenated, so markers from
 # separate prior runs can be combined). Exit 0 iff every marker is found.
 # Env: AWS_METAL_TYPE (c8a.metal-24xl) SAMPLES (30) EXPECT_APS (95 live; any
@@ -20,9 +22,27 @@
 # exceeds it) EBS_USD (3) {RK,LINUX,GVISOR,FC}_SAMPLE_SECS TTL_FLOOR_SECS.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DRY=0; [[ "${1:-}" == --dry-run ]] && { DRY=1; shift; }
+usage() { sed -n '12,26p' "$0" >&2; exit 2; }
+LAUNCH=0 DRYFLAG=0 POS=()
+for a in "$@"; do
+  case "$a" in
+    --launch) LAUNCH=1 ;;
+    --dry-run) DRYFLAG=1 ;;
+    --) ;;
+    -*) echo "[combined] unknown flag: $a" >&2; usage ;;
+    *) POS+=("$a") ;;
+  esac
+done
+(( LAUNCH && DRYFLAG )) && { echo "[combined] --launch and --dry-run are exclusive" >&2; usage; }
+if (( LAUNCH )); then
+  (( ${#POS[@]} == 1 )) || { echo "[combined] --launch needs exactly one REV (got ${#POS[@]} args)" >&2; usage; }
+  DRY=0
+else
+  DRY=1
+fi
+set -- ${POS[@]+"${POS[@]}"}
 REV=${1:-}; shift || true
-[[ $DRY == 1 || -n $REV ]] || { sed -n '2,20p' "$0"; exit 2; }
+[[ $DRY == 1 ]] && echo "[combined] DRY RUN (default; real launch needs --launch REV)"
 [[ -z $REV ]] && REV=$(git -C "$ROOT" rev-parse --short=12 HEAD)
 REV=$(git -C "$ROOT" rev-parse --short=12 "$REV^{commit}") || { echo "[combined] unknown rev" >&2; exit 2; }
 export AWS_METAL_TYPE="${AWS_METAL_TYPE:-c8a.metal-24xl}" SAMPLES="${SAMPLES:-30}" SPOT="${SPOT:-1}"
@@ -125,8 +145,15 @@ fi
 
 OUT="$ROOT/target/combined-$(date +%Y%m%d-%H%M%S)-$REV"; mkdir -p "$OUT"
 trap '"$ROOT/scripts/aws-reap.sh" >> "$OUT/reap.log" 2>&1 || true' EXIT
-J=$(BIOS_FEATURES=jcode-workload "$ROOT/scripts/cloud-qemu.sh" --rev "$REV" scripts/build-combined-inputs-job.sh 2>&1 \
-    | tee "$OUT/runner.log" | sed -nE 's/.*job ([^ ]+) rc=0.*/\1/p' | tail -1)
+# Abort (Ctrl-C / kill) must stop every descendant: killing only this shell
+# once orphaned aws-metal-boot-test.sh mid-upload (2026-12-03 incident).
+kill_tree() { local c; for c in $(pgrep -P "$1"); do kill_tree "$c"; done; kill -TERM "$1" 2>/dev/null; }
+trap 'echo "[combined] aborted: stopping all children" >&2; for c in $(pgrep -P $$); do kill_tree "$c"; done; exit 130' INT TERM HUP
+# Long steps run as background jobs + `wait` so the INT/TERM trap fires at once
+# (bash defers traps until a foreground child exits).
+BIOS_FEATURES=jcode-workload "$ROOT/scripts/cloud-qemu.sh" --rev "$REV" scripts/build-combined-inputs-job.sh \
+  > "$OUT/runner.log" 2>&1 & wait $!
+J=$(sed -nE 's/.*job ([^ ]+) rc=0.*/\1/p' "$OUT/runner.log" | tail -1)
 [[ -n $J ]] || { echo "[combined] runner build failed (see $OUT/runner.log)"; exit 1; }
 D="$ROOT/target/cloud-qemu/$J"
 zstd -dqf "$D/rust-kernel-bios.img.zst" -o "$D/rust-kernel-bios.img"
@@ -135,13 +162,14 @@ echo "[combined] phase 1: acceptance on $AWS_METAL_TYPE"
 SUCCESS_PATTERN='Jcode acceptance: exec-worker|FATAL|panicked|\[verdict\].*ena=fail' \
   PREBUILT_IMG="$D/rust-kernel-bios.img" ROOTFS_TAR="$D/rustc-rootfs.tar" BOOT_MODE=hybrid \
   BIOS_FEATURES=jcode-workload MAX_WAIT_SECS="$ACCEPT_TTL" \
-  "$ROOT/scripts/aws-metal-boot-test.sh" > "$OUT/accept.log" 2>&1; arc=$?
+  "$ROOT/scripts/aws-metal-boot-test.sh" > "$OUT/accept.log" 2>&1 & wait $!; arc=$?
 I=$(sed -nE 's/.*instance launched: (i-[0-9a-f]+).*/\1/p' "$OUT/accept.log" | head -1)
 [[ -n $I ]] && cp "/tmp/rk-console-$I.all.log" "$OUT/accept-console.log" 2>/dev/null
 [[ -s $OUT/accept-console.log ]] || { echo "[combined] phase 1: no console (rc=$arc, see $OUT/accept.log)"; exit 1; }
 check_markers "$OUT/accept-console.log" "${EXPECT_APS:-95}" | tee "$OUT/markers.txt"; miss=${PIPESTATUS[0]}
 (( miss == 0 )) || { echo "[combined] phase 1 FAILED ($miss missing, harness rc=$arc); phase 2 not launched"; exit 1; }
 echo "[combined] phase 1 PASS; phase 2: 4-way n=$SAMPLES"
-RUNNER_BUILD=1 BENCH_REV="$REV" "$ROOT/scripts/aws-4way-bench.sh" 2>&1 | tee "$OUT/4way.log"; brc=${PIPESTATUS[0]}
+RUNNER_BUILD=1 BENCH_REV="$REV" "$ROOT/scripts/aws-4way-bench.sh" > "$OUT/4way.log" 2>&1 & wait $!; brc=$?
+cat "$OUT/4way.log"
 echo "[combined] done rev=$REV phase1=PASS 4way_rc=$brc out=$OUT"
 exit "$brc"
