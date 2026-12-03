@@ -329,6 +329,14 @@ fn record(tag: &str, f: [u64; REC_FIELDS - 3]) {
         REC[i * REC_FIELDS + k].store(*x, Relaxed);
     }
     NREC_USED.store(i as u64 + 1, Relaxed);
+    // Stream each sample as it completes so a harness TTL kill keeps the
+    // samples already done (the host appends every console snapshot).
+    hal::kprintln!(
+        "[bench-sample] {} i={} cyc={}",
+        unpack_tag(t),
+        i,
+        f[0]
+    );
 }
 
 fn median(v: &mut [u64]) -> u64 {

@@ -93,16 +93,21 @@ EOF
   setsid nohup "$ROOT/scripts/aws-ttl-guard.sh" "$REGION" "$INSTANCE_ID" "$deadline" "" "" >/dev/null 2>&1 < /dev/null &
 
   local log="$ROOT/target/$NAME-$INSTANCE_ID.log"
+  # get-console-output --latest is a 64 KiB window: append every snapshot so
+  # each sample line survives scrolling, and emit what completed even when the
+  # TTL kills the run (the report then shows those workloads as n<SAMPLES).
+  : > "$log"
+  emit() { grep -aE "\[(gvisor|fc)[a-z-]*\]" "$log" | sed -E 's/^.*(\[(gvisor|fc)[a-z-]*\])/\1/' | awk '!s[$0]++'; }
   for _ in $(seq 1 $((MAX_WAIT_SECS / 15))); do
-    aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query Output --output text > "$log" 2>/dev/null || true
-    if grep -q "\[$NAME\] done" "$log"; then
-      grep -E "\[(gvisor|fc)[a-z-]*\]" "$log" | sed -E 's/^.*(\[(gvisor|fc)[a-z-]*\])/\1/' | awk '!s[$0]++'
-      grep -q "n=0 FAILED" "$log" && { echo "[$NAME] FAILED: a workload never succeeded (log $log)" >&2; exit 1; }
+    aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query Output --output text >> "$log" 2>/dev/null || true
+    if grep -aq "\[$NAME\] done" "$log"; then
+      emit
+      grep -aq "n=0 FAILED" "$log" && { echo "[$NAME] FAILED: a workload never succeeded (log $log)" >&2; exit 1; }
       exit 0
     fi
     sleep 15
   done
-  echo "[$NAME] FAILED: timeout (log $log)" >&2
-  tail -30 "$log" >&2
+  echo "[$NAME] PARTIAL: timeout; streamed samples so far follow (log $log)" >&2
+  emit
   exit 1
 }

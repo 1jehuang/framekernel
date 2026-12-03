@@ -78,6 +78,6 @@ if [[ "${DRY_RUN:-0}" != 1 ]]; then
   "$ROOT/scripts/aws-reap.sh" >> "$OUT/reap.log" 2>&1 || true
   ID=$(grep -o 'i-[0-9a-f]\{17\}' "$OUT/rk.log" | head -1)
   [[ -n "$ID" ]] && cp "/tmp/rk-console-$ID.all.log" "$OUT/rk-console.log"
-  { echo "<!-- $(cat "$OUT/stamp") -->"; python3 "$ROOT/scripts/bench-table.py" "$OUT/rk-console.log" "$OUT/linux.log" "$OUT/gvisor.log" "$OUT/fc.log"; } | tee "$OUT/table.md"
+  { echo "<!-- $(cat "$OUT/stamp") -->"; SAMPLES="$SAMPLES" python3 "$ROOT/scripts/bench-table.py" "$OUT/rk-console.log" "$OUT/linux.log" "$OUT/gvisor.log" "$OUT/fc.log"; } | tee "$OUT/table.md"
 fi
 exit $rc

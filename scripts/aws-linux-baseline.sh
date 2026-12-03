@@ -95,8 +95,10 @@ sleep 5; shutdown -h now
 EOF
 )
 
+# SPOT=1: one-time Spot (terminate on interruption), SPOT_MAX_PRICE caps USD/h; TTL guard/reap unchanged.
+SPOT_ARGS=(); [[ "${SPOT:-0}" == 1 ]] && SPOT_ARGS=(--instance-market-options "MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate${SPOT_MAX_PRICE:+,MaxPrice=$SPOT_MAX_PRICE}}")
 INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" --image-id "$AMI" --instance-type "$INSTANCE_TYPE" \
-  --instance-initiated-shutdown-behavior terminate --user-data "$USERDATA" \
+  --instance-initiated-shutdown-behavior terminate ${SPOT_ARGS[@]+"${SPOT_ARGS[@]}"} --user-data "$USERDATA" \
   --block-device-mappings "DeviceName=/dev/sdb,Ebs={SnapshotId=$DATA_SNAP_ID,VolumeType=gp3,VolumeSize=$DATA_GIB,Iops=16000,Throughput=1000,DeleteOnTermination=true}" \
   --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=framekernel},{Key=rk:expires,Value=$(( $(date +%s) + MAX_WAIT_SECS + 600 ))},{Key=Name,Value=fk-linux-baseline}]" \
   --query 'Instances[0].InstanceId' --output text)
@@ -105,14 +107,18 @@ DEADLINE=$(( $(date +%s) + MAX_WAIT_SECS + 180 ))
 setsid nohup "$ROOT/scripts/aws-ttl-guard.sh" "$REGION" "$INSTANCE_ID" "$DEADLINE" "" "" >/dev/null 2>&1 < /dev/null &
 
 LOG="$ROOT/target/linux-baseline-$INSTANCE_ID.log"
+# get-console-output --latest is a 64 KiB window: append every snapshot so each
+# sample line survives scrolling, and emit what completed even on a TTL kill.
+: > "$LOG"
+emit() { grep -a "\[linux-bench\]" "$LOG" | sed 's/^.*\[linux-bench\]/[linux-bench]/' | awk '!s[$0]++'; }
 for i in $(seq 1 $((MAX_WAIT_SECS / 15))); do
-  aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query Output --output text > "$LOG" 2>/dev/null || true
-  if grep -q "\[linux-bench\] done" "$LOG"; then
-    grep "\[linux-bench\]" "$LOG" | sed 's/^.*\[linux-bench\]/[linux-bench]/' | sort -u
+  aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query Output --output text >> "$LOG" 2>/dev/null || true
+  if grep -aq "\[linux-bench\] done" "$LOG"; then
+    emit
     exit 0
   fi
   sleep 15
 done
-echo "[linux-baseline] FAILED: timeout (log $LOG)" >&2
-tail -30 "$LOG" >&2
+echo "[linux-baseline] PARTIAL: timeout; streamed samples so far follow (log $LOG)" >&2
+emit
 exit 1

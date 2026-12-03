@@ -15,6 +15,7 @@ extrapolated.
 """
 import re
 import statistics as st
+import os
 import sys
 
 # baseline workload name -> guest [bench-summary] label
@@ -31,8 +32,18 @@ SYSTEMS = [
 
 
 def guest(path):
-    hz, out = None, {}
+    hz, out, runs, last = None, {}, {}, None
     for line in open(path, errors="replace"):
+        # Streamed per-sample lines; the first of each consecutive run is the
+        # acceptance sample (excluded, as in [bench-summary]).
+        m = re.search(r"\[bench-sample\] (\S+) i=(\d+) cyc=(\d+)", line)
+        if m and (m.group(1), m.group(2)) not in runs.get("_seen", set()):
+            runs.setdefault("_seen", set()).add((m.group(1), m.group(2)))
+            if last != m.group(1):
+                runs[m.group(1)] = []  # first sample of a run: acceptance
+            else:
+                runs[m.group(1)].append(int(m.group(3)))
+            last = m.group(1)
         m = re.search(r"\[bench\] tsc_hz=(\d+)", line)
         if m:
             hz = int(m.group(1))
@@ -41,6 +52,10 @@ def guest(path):
             out[m.group(1)] = (int(m.group(3)), int(m.group(2)))  # last wins
     if hz is None:
         sys.exit("guest log has no [bench] tsc_hz= line")
+    # Truncated run (TTL kill): no summary, use the streamed samples.
+    for k, v in runs.items():
+        if k != "_seen" and k not in out and v:
+            out[k] = (st.median(v), len(v))
     return {k: (c * 1e3 / hz, n) for k, (c, n) in out.items()}
 
 
@@ -66,6 +81,14 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     g, b = guest(sys.argv[1]), baselines(sys.argv[2:])
+    want = int(os.environ.get("SAMPLES", "0"))
+    short = []
+
+    def cell(ms, n, who):
+        if want and n < want:
+            short.append(who)
+            return f"{ms:.1f} (n={n}<{want})"
+        return f"{ms:.1f} ({n})"
     systems = [(t, n) for t, n in SYSTEMS if t in b]
     names = []
     for t, _ in systems:
@@ -76,14 +99,16 @@ def main():
     for w in [n for n in names if n not in RETIRED]:
         label = GUEST_LABEL.get(w, w.removeprefix("scripted_"))
         rk = g.get(label)
-        row = [w, f"{rk[0]:.1f} ({rk[1]})" if rk else "-"]
+        row = [w, cell(rk[0], rk[1], f"rust-kernel/{w}") if rk else "-"]
         ratios = []
         for t, _ in systems:
             xs = b[t].get(w)
             med = st.median(xs) if xs else None
-            row.append(f"{med:.1f} ({len(xs)})" if xs else "-")
+            row.append(cell(med, len(xs), f"{t}/{w}") if xs else "-")
             ratios.append(f"{med / rk[0]:.2f}" if xs and rk else "-")
         print("| " + " | ".join(row + ratios) + " |")
+    if short:
+        print(f"\nSHORT RUN (n<{want}, e.g. TTL kill; medians cover completed samples only): " + ", ".join(short))
     for w, note in RETIRED.items():
         rk = g.get(w.removeprefix("scripted_"))
         if rk or any(w in b[t] for t, _ in systems):
