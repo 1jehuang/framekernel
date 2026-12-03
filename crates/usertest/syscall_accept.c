@@ -180,10 +180,11 @@ static int snapshot_accept(void) {
     f = open("/workspace/snap.txt", O_RDONLY);
     CHECK(f >= 0 && read(f, buf, 8) == 6 && close(f) == 0);
     CHECK(memcmp(buf, "before", 6) == 0);
-    unsigned long stats[3];
+    unsigned long stats[4];
     CHECK(syscall(SYS_ioctl, sc, RK_STATS, stats) == 0);
     CHECK(stats[0] > 0 && stats[1] > 0 && stats[2] == 1);
-    printf("[acct] snapshot freeze_ns=%lu thaw_ns=%lu\n", stats[0], stats[1]);
+    printf("[acct] snapshot freeze_ns=%lu thaw_ns=%lu thaw_pml4_ns=%lu\n", stats[0],
+           stats[1], stats[3]);
     CHECK(raw_err(syscall(SYS_ioctl, sc, RK_THAW, id + 1000)) == -ENOENT);
     CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
     CHECK(raw_err(syscall(SYS_ioctl, sc, RK_DROP, id)) == -ENOENT);

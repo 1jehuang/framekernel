@@ -4165,8 +4165,8 @@ pub(crate) fn seed_realtime(unix_ns: u64) {
 pub(crate) const SNAPSHOT_CTL: &str = "/proc/rk/snapshot";
 /// `ioctl`s on [`SNAPSHOT_CTL`] (`'R' 'K'` + op). FREEZE returns the snapshot
 /// id (0 in thawed clones); THAW(id) the clone pid; ROLLBACK(id) resets the
-/// session namespace; DROP(id) frees it; STATS writes `u64[3]`
-/// `{last_freeze_ns, last_thaw_ns, live}` to `arg`.
+/// session namespace; DROP(id) frees it; STATS writes `u64[4]`
+/// `{last_freeze_ns, last_thaw_ns, live, thaw_pml4_ns}` to `arg`.
 const RK_SNAP_FREEZE: u64 = 0x524b_0001;
 const RK_SNAP_THAW: u64 = 0x524b_0002;
 const RK_SNAP_ROLLBACK: u64 = 0x524b_0003;
@@ -4190,7 +4190,7 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
         RK_SNAP_ROLLBACK => SyscallAction::Return(tasks::rollback_files(args.a3)),
         RK_SNAP_DROP => SyscallAction::Return(tasks::drop_snapshot(args.a3, pid)),
         _ => {
-            let mut out = [0u8; 24];
+            let mut out = [0u8; 32];
             for (i, v) in tasks::snapshot_stats().into_iter().enumerate() {
                 out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
             }
@@ -4220,6 +4220,7 @@ pub(crate) fn rtc_unix_seconds() -> Option<u64> {
 /// more than the RTC's 1 s resolution (a snapshot moved hosts or the host
 /// clock was stepped); otherwise keep the finer TSC-derived wall clock so
 /// REALTIME never jitters backward on a same-host thaw. Returns whether it stepped.
+#[allow(dead_code)] // phase 3 cross-boot restore
 pub(crate) fn resync_realtime() -> bool {
     let Some(secs) = rtc_unix_seconds() else {
         return false;

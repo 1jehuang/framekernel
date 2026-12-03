@@ -37,6 +37,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// `[acct]` timings: last freeze / thaw cost in ns.
 static LAST_FREEZE_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_THAW_NS: AtomicU64 = AtomicU64::new(0);
+/// Of `LAST_THAW_NS`: the CoW PML4 clone (+ lagged vvar remap).
+static LAST_THAW_PML4_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Upper bound on live snapshots per kernel (each pins a PML4 and frames).
 const MAX_SNAPSHOTS: usize = 64;
@@ -97,6 +99,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         return SyscallAction::Return(-EPERM);
     }
     // Clone the frozen tree: clone_user_pml4 only reads the active root.
+    let tp = now_ns();
     let active = paging::active_pml4();
     paging::switch_pml4(snap.pml4);
     let child_pml4 = paging::clone_user_pml4(snap.pml4);
@@ -106,6 +109,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         crate::vdso::use_lagged_vvar_current();
     }
     paging::switch_pml4(active);
+    LAST_THAW_PML4_NS.store(now_ns().saturating_sub(tp), Ordering::Relaxed);
     let Some(child_pml4) = child_pml4 else {
         return SyscallAction::Return(-ENOMEM);
     };
@@ -119,12 +123,13 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     // Clocks (Linux suspend semantics, timens style): the frozen interval
     // is excluded from the clone's CLOCK_MONOTONIC, so it resumes at the
     // value it had at freeze and never goes backward; BOOTTIME and REALTIME
-    // include it. REALTIME is resynced to the RTC if it drifted.
+    // include it. A live (same-boot) thaw keeps REALTIME: it is the same
+    // TSC-anchored wall clock, and a CMOS read cost ~0.57 ms per thaw. Only
+    // a cross-boot restore (phase 3) calls `resync_realtime`.
     child.mono_lag = snap
         .proc
         .mono_lag
         .saturating_add(now_ns().saturating_sub(snap.frozen_mono_ns));
-    super::super::resync_realtime();
     let regs = snap.regs;
     drop(snaps);
     s.parked.insert(pid, Parked { proc: child, regs });
@@ -133,12 +138,13 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     SyscallAction::Return(pid)
 }
 
-/// `[acct]` stats: `[last_freeze_ns, last_thaw_ns, live_snapshots]`.
-pub(in crate::linux_abi) fn stats() -> [u64; 3] {
+/// `[acct]` stats: `[last_freeze_ns, last_thaw_ns, live_snapshots, thaw_pml4_ns]`.
+pub(in crate::linux_abi) fn stats() -> [u64; 4] {
     [
         LAST_FREEZE_NS.load(Ordering::Relaxed),
         LAST_THAW_NS.load(Ordering::Relaxed),
         SNAPSHOTS.lock().len() as u64,
+        LAST_THAW_PML4_NS.load(Ordering::Relaxed),
     ]
 }
 
