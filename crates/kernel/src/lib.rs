@@ -17,6 +17,7 @@ pub mod mounts;
 pub mod net;
 pub mod ownership;
 pub mod proc;
+pub mod procmaps;
 pub mod proofs;
 pub mod quota;
 pub mod rng;
