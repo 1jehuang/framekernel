@@ -43,13 +43,17 @@ Real: `read`, `write`, `close`, `fstat`, `lseek`, `mmap`, `mprotect`, `munmap`,
 `set_tid_address`, `clock_gettime`, `clock_getres`, `exit_group`, `epoll_ctl`,
 `openat`, `mkdirat`, `newfstatat`, `unlinkat`, `readlinkat`, `unshare`,
 `epoll_create1`, `dup3`, `pipe2`, `prlimit64`, `renameat2`, `getrandom`, `statx`,
-`close_range`, `faccessat2`.
+`close_range`, `faccessat2`, `madvise` (`MADV_DONTNEED` drops/zeroes pages),
+`fsync`, `fdatasync`, `syncfs`, `sync_file_range` (memory-backed VFS: flush
+write-back buffer).
 
 Stub: `rt_sigprocmask`, `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`,
 `listen`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt`, `kill`,
 `flock`, `fchmod`, `fchown`, `umask`, `getrusage`, `sysinfo`, `setpgid`,
 `getppid`, `setsid`, `sigaltstack`, `prctl`, `clock_nanosleep`, `tgkill`,
-`pselect6`, `ppoll`, `set_robust_list`, `utimensat`, `accept4`, `rseq`.
+`pselect6`, `ppoll`, `set_robust_list`, `utimensat`, `accept4`, `rseq`,
+`getpgid`, `getsid` (single session/group per process), `linkat` (copies,
+`AT_FDCWD` only).
 
 ## 2. Supported: legacy shims (legacy → modern)
 
@@ -72,7 +76,7 @@ Stub: `rt_sigprocmask`, `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`
 | `readlink` | `readlinkat` | real |
 | `chmod` | `fchmodat` | stub |
 | `chown` | `fchownat` | stub |
-| `gettimeofday` | `clock_gettime` | real |
+| `gettimeofday`, `time` | `clock_gettime` | real |
 | `getrlimit`, `setrlimit` | `prlimit64` | real / stub |
 | `getpgrp` | `getpgid` | real |
 | `fork`, `vfork` | `clone` | real (intercepted in `handle_syscall`) |
@@ -82,7 +86,7 @@ Stub: `rt_sigprocmask`, `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`
 
 ## 3. Planned (in scope, currently `-ENOSYS`)
 
-`getpgid`, `pivot_root`, `mount`, `umount2`, `linkat`,
+`pivot_root`, `mount`, `umount2`,
 `symlinkat`, `fchmodat`, `fchownat`, `epoll_pwait`, `eventfd`, `eventfd2`,
 `timerfd_create`, `timerfd_settime`, `signalfd4`, `inotify_init1`, `setns`,
 `clone3`, `epoll_pwait2`. Also needed by the target workloads: `procfs` and

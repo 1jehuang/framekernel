@@ -141,6 +141,15 @@ const SYS_RSEQ: u64 = 334;
 const SYS_CLONE3: u64 = 435;
 const SYS_CLOSE_RANGE: u64 = 436;
 const SYS_FACCESSAT2: u64 = 439;
+const SYS_MADVISE: u64 = 28;
+const SYS_FSYNC: u64 = 74;
+const SYS_FDATASYNC: u64 = 75;
+const SYS_GETPGID: u64 = 121;
+const SYS_GETSID: u64 = 124;
+const SYS_TIME: u64 = 201;
+const SYS_SYNC_FILE_RANGE: u64 = 277;
+const SYS_SYNCFS: u64 = 306;
+const SYS_LINKAT: u64 = 265;
 
 // Linux errno values
 const EBADF: i64 = 9;
@@ -622,7 +631,6 @@ impl ProcessContext {
     fn syscall_observes_wbuf(&self, args: &SyscallArgs) -> bool {
         const SYS_CLOSE: u64 = 3;
         const SYS_RT_SIGPROCMASK: u64 = 14;
-        const SYS_MADVISE: u64 = 28;
         const SYS_GETPID: u64 = 39;
         const SYS_CLOCK_GETTIME: u64 = 228;
         let Some((wpath, _)) = self.wbuf.as_ref() else {
@@ -842,6 +850,33 @@ impl ProcessContext {
             SYS_SYSINFO => self.sys_zero_struct(args.a1, 112),
             SYS_STATFS | SYS_FSTATFS => self.sys_statfs(args.a2),
             SYS_SYMLINKAT => -ENOSYS,
+            SYS_FSYNC | SYS_FDATASYNC | SYS_SYNCFS => self.sys_fsync(args.a1),
+            SYS_SYNC_FILE_RANGE => {
+                if args.a4 & !7 != 0 {
+                    -EINVAL
+                } else {
+                    self.sys_fsync(args.a1)
+                }
+            }
+            SYS_MADVISE => self.sys_madvise(args.a1, args.a2, args.a3),
+            SYS_GETPGID | SYS_GETSID => {
+                if args.a1 == 0 || args.a1 == self.pid as u64 {
+                    self.pid
+                } else {
+                    -crate::proc::ESRCH
+                }
+            }
+            SYS_TIME => self.sys_time(args.a1),
+            SYS_LINKAT => {
+                // Only AT_FDCWD-relative, no-flag links (what cargo/cc use).
+                if (args.a1 as i32) != -100 || (args.a3 as i32) != -100 {
+                    -EINVAL
+                } else if args.a5 & !0x1400 != 0 {
+                    -EINVAL
+                } else {
+                    self.sys_link_copy(args.a2, args.a4)
+                }
+            }
             SYS_ARCH_PRCTL => self.sys_arch_prctl(args.a1, args.a2),
             SYS_FUTEX => self.sys_futex(args.a1, args.a2, args.a3),
             SYS_SCHED_GETAFFINITY => self.sys_sched_getaffinity(args.a3),
@@ -885,6 +920,23 @@ impl ProcessContext {
             SYS_GETRANDOM => self.sys_getrandom(args.a1, args.a2),
             _ => -ENOSYS,
         };
+        #[cfg(feature = "syscall-trace")]
+        if ret < 0 && self.exe.ends_with("clang") {
+            let p = match args.nr {
+                257 | 262 | 267 | 269 | 332 => Self::read_user_cstr(args.a2).unwrap_or_default(),
+                2 | 4 | 6 | 21 | 89 => Self::read_user_cstr(args.a1).unwrap_or_default(),
+                _ => String::new(),
+            };
+            hal::kprintln!(
+                "[clang-err] pid={} nr={} a1={:#x} a3={:#x} ret={} path={}",
+                self.pid,
+                args.nr,
+                args.a1,
+                args.a3,
+                ret,
+                p
+            );
+        }
         #[cfg(feature = "jcode-workload")]
         if ret == -ENOSYS || (ret == -EAGAIN && args.nr != 0 && args.nr != 202) {
             hal::kprintln!(
@@ -1491,6 +1543,53 @@ impl ProcessContext {
         0
     }
 
+    /// `madvise(2)`. Pure hints succeed. `MADV_DONTNEED` keeps Linux's
+    /// zero-fill/refault guarantee: VMA-backed pages are dropped (the next
+    /// fault re-demand-pages zeroes or file data), eagerly mapped pages
+    /// (brk/ELF bss) are zeroed in place. Unmapped holes give ENOMEM.
+    fn sys_madvise(&mut self, addr: u64, len: u64, advice: u64) -> i64 {
+        const MADV_DONTNEED: u64 = 4;
+        if addr % PAGE_SIZE != 0 {
+            return -EINVAL;
+        }
+        let Some(end) = len
+            .checked_add(PAGE_SIZE - 1)
+            .map(|n| n & !(PAGE_SIZE - 1))
+            .and_then(|n| addr.checked_add(n))
+        else {
+            return -EINVAL;
+        };
+        if end > uaccess::USER_MAX {
+            return -EINVAL;
+        }
+        match advice {
+            // NORMAL RANDOM SEQUENTIAL WILLNEED FREE DONTFORK DOFORK MERGEABLE
+            // UNMERGEABLE HUGEPAGE NOHUGEPAGE DONTDUMP DODUMP KEEPONFORK COLD
+            // PAGEOUT. MADV_FREE may legally keep contents.
+            0..=3 | 8 | 10..=17 | 19..=21 => {}
+            MADV_DONTNEED => {}
+            _ => return -EINVAL,
+        }
+        let mut hole = false;
+        let mut p = addr;
+        while p < end {
+            let in_vma = self.vmas.iter().any(|v| v.start <= p && p < v.end);
+            if advice == MADV_DONTNEED {
+                if in_vma {
+                    paging::unmap_owned_range(p, 1, mm::dealloc_frame);
+                } else if paging::translate(p).is_some() {
+                    let _ = uaccess::copy_to_user(p, &[0u8; PAGE_SIZE as usize]);
+                } else {
+                    hole = true;
+                }
+            } else if !in_vma && paging::translate(p).is_none() {
+                hole = true;
+            }
+            p += PAGE_SIZE;
+        }
+        if hole { -ENOMEM } else { 0 }
+    }
+
     fn sys_writev(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         let count = (iovcnt as usize).min(64);
         let mut total = 0i64;
@@ -1526,9 +1625,7 @@ impl ProcessContext {
     }
 
     fn sys_clock_gettime(&self, tp_ptr: u64) -> i64 {
-        use core::sync::atomic::{AtomicU64, Ordering};
-        static MONO_NS: AtomicU64 = AtomicU64::new(1_000_000_000);
-        let ns = MONO_NS.fetch_add(1_000, Ordering::Relaxed);
+        let ns = mono_ns();
         let secs = (ns / 1_000_000_000) as i64;
         let nsec = (ns % 1_000_000_000) as i64;
         let mut ts = [0u8; 16];
@@ -1537,6 +1634,30 @@ impl ProcessContext {
         uaccess::copy_to_user(tp_ptr, &ts)
             .map(|()| 0)
             .unwrap_or_else(|e| e)
+    }
+
+    /// `time(2)`: seconds from the same clock as `clock_gettime`.
+    fn sys_time(&self, tloc: u64) -> i64 {
+        let secs = (mono_ns() / 1_000_000_000) as i64;
+        if tloc != 0 {
+            if let Err(e) = uaccess::copy_to_user(tloc, &secs.to_le_bytes()) {
+                return e;
+            }
+        }
+        secs
+    }
+
+    /// `fsync`/`fdatasync`/`syncfs`: the VFS is memory-backed, so durability
+    /// is immediate once buffered writes are published. EBADF / EINVAL as Linux.
+    fn sys_fsync(&mut self, fd: u64) -> i64 {
+        match self.fds.get(fd as usize) {
+            Some(Some(FdEntry::File { .. })) => {
+                self.flush_wbuf();
+                0
+            }
+            Some(Some(_)) => -EINVAL,
+            _ => -EBADF,
+        }
     }
 
     fn sys_ftruncate(&mut self, fd: usize, new_len: usize) -> i64 {
@@ -1945,6 +2066,9 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
+        if self.file_data(&self.cwd, &new_p).is_ok() || self.vfs.is_dir(&self.cwd, &new_p) {
+            return -17; // EEXIST
+        }
         let data = match self.file_data(&self.cwd, &old_p) {
             Ok(d) => d,
             Err(e) => return e.to_errno(),
@@ -2962,6 +3086,13 @@ fn queue_clone_thread(
         let _ = uaccess::copy_to_user(child_tidptr, &(tid as i32).to_le_bytes());
     }
     SyscallAction::Return(tid as i64)
+}
+
+/// Monotonic stub clock shared by `clock_gettime`, `gettimeofday` and `time`.
+fn mono_ns() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static MONO_NS: AtomicU64 = AtomicU64::new(1_000_000_000);
+    MONO_NS.fetch_add(1_000, Ordering::Relaxed)
 }
 
 /// Read a NULL-terminated array of user-space C strings (for `execve` `argv`/`envp`).

@@ -1234,6 +1234,18 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         "[rust-kernel] ET_EXEC acceptance: fixed p_vaddr load ok, 0x400000 non-PIE runs"
                     );
                 }
+                if cproc.vfs.read_file("/", "/bin/syscall_accept").is_ok() {
+                    let (_, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        116,
+                        "/bin/syscall_accept",
+                        &["/bin/syscall_accept"],
+                    );
+                    assert_eq!(status, 0, "toolchain syscall acceptance failed");
+                    kprintln!(
+                        "[rust-kernel] syscall acceptance: fsync family, madvise DONTNEED zero-fill, getpgid/getsid, time, linkat"
+                    );
+                }
                 // M48b: Run unmodified upstream `cargo --version` in Ring 3!
                 if cproc.vfs.read_file("/", "/bin/spawn_probe").is_ok() {
                     let (probe, status) = run_build_fixture(

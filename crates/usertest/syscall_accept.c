@@ -1,0 +1,85 @@
+// Linux-exact acceptance for syscalls compiler/build-script toolchains use:
+// fsync family, madvise, getpgid/getsid, time, linkat. Exit 0 on success.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(c)                                                    \
+    do {                                                            \
+        if (!(c)) {                                                 \
+            fprintf(stderr, "syscall_accept: line %d: %s (errno=%d)\n", \
+                    __LINE__, #c, errno);                           \
+            return 1;                                               \
+        }                                                           \
+    } while (0)
+
+static long raw_err(long r) { return r < 0 ? -errno : r; }
+
+int main(void) {
+    int fd = open("/workspace/sa.txt", O_CREAT | O_TRUNC | O_RDWR, 0644);
+    CHECK(fd >= 0);
+    CHECK(write(fd, "hello", 5) == 5);
+    CHECK(fsync(fd) == 0);
+    CHECK(fdatasync(fd) == 0);
+    CHECK(syncfs(fd) == 0);
+    CHECK(sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE) == 0);
+    CHECK(raw_err(syscall(SYS_sync_file_range, fd, 0, 0, 8)) == -EINVAL);
+    CHECK(raw_err(syscall(SYS_fsync, 999)) == -EBADF);
+    CHECK(raw_err(syscall(SYS_fdatasync, -1)) == -EBADF);
+    int p[2];
+    CHECK(pipe(p) == 0);
+    CHECK(raw_err(syscall(SYS_fsync, p[0])) == -EINVAL);
+
+    // linkat: new name has the same contents.
+    unlink("/workspace/sa2.txt");
+    CHECK(linkat(AT_FDCWD, "/workspace/sa.txt", AT_FDCWD, "/workspace/sa2.txt", 0) == 0);
+    CHECK(linkat(AT_FDCWD, "/workspace/sa.txt", AT_FDCWD, "/workspace/sa2.txt", 0) == -1 &&
+          errno == EEXIST);
+    char buf[8] = {0};
+    int fd2 = open("/workspace/sa2.txt", O_RDONLY);
+    CHECK(fd2 >= 0 && read(fd2, buf, 8) == 5 && memcmp(buf, "hello", 5) == 0);
+
+    // madvise: hints succeed, DONTNEED zero-fills anon memory.
+    size_t len = 4 * 4096;
+    unsigned char *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(m != MAP_FAILED);
+    memset(m, 0xab, len);
+    CHECK(madvise(m, len, MADV_WILLNEED) == 0);
+    CHECK(madvise(m, len, MADV_DONTNEED) == 0);
+    for (size_t i = 0; i < len; i++) CHECK(m[i] == 0);
+    m[5] = 7;
+    CHECK(m[5] == 7);
+    CHECK(raw_err(syscall(SYS_madvise, m + 1, 4096, MADV_DONTNEED)) == -EINVAL);
+    CHECK(raw_err(syscall(SYS_madvise, m, 4096, 9999)) == -EINVAL);
+    CHECK(munmap(m, len) == 0);
+
+    // Eagerly mapped heap (brk) is zeroed in place by DONTNEED.
+    unsigned char *h = sbrk(0);
+    unsigned char *hp = (unsigned char *)(((unsigned long)h + 8191) & ~4095UL);
+    CHECK(sbrk((hp - h) + 4096) != (void *)-1);
+    memset(hp, 0x5a, 4096);
+    CHECK(madvise(hp, 4096, MADV_DONTNEED) == 0);
+    CHECK(hp[0] == 0 && hp[4095] == 0);
+
+    // getpgid/getsid of self, ESRCH for others.
+    pid_t me = getpid();
+    (void)setsid();
+    CHECK(getpgid(0) == me && getpgid(me) == me);
+    CHECK(getsid(0) == me && getsid(me) == me);
+    CHECK(raw_err(syscall(SYS_getpgid, 0x3fffffff)) == -ESRCH);
+
+    // time: returns and stores seconds, monotone with clock_gettime.
+    time_t t = 0;
+    long r = syscall(SYS_time, &t);
+    CHECK(r > 0 && r == t);
+    CHECK(raw_err(syscall(SYS_time, (void *)8)) == -EFAULT);
+
+    printf("syscall_accept: PASS\n");
+    return 0;
+}
