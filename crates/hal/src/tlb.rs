@@ -95,6 +95,44 @@ pub fn shootdown<A: Initiator>(generation: &mut u64, a: &mut A, va: u64, spins: 
     all_acked(a, me, g)
 }
 
+/// Hooks for a CPU waiting to become the (single) shootdown initiator.
+pub trait Waiter {
+    /// Try to take the initiator lock.
+    fn try_acquire(&mut self) -> bool;
+    /// This CPU is inside a pinned usercopy (must never acknowledge).
+    fn pinned(&self) -> bool;
+    /// A request addressed to this CPU is not yet acknowledged.
+    fn pending(&self) -> bool;
+    /// Run [`respond`] for this CPU.
+    fn answer(&mut self);
+}
+
+/// Outcome of one lock-wait step.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wait {
+    Acquired,
+    Retry,
+    /// Pinned and the lock is busy: give up (the caller leaks the old frame)
+    /// rather than spin while the holder waits for this CPU's ack.
+    GiveUp,
+}
+
+/// One step of the initiator lock wait. A pinned CPU never answers a request
+/// (it may be mid-copy through the old translation); an unpinned one answers
+/// requests addressed to it so two initiators never wait on each other.
+pub fn acquire_step<W: Waiter>(w: &mut W) -> Wait {
+    if w.try_acquire() {
+        return Wait::Acquired;
+    }
+    if w.pinned() {
+        return Wait::GiveUp;
+    }
+    if w.pending() {
+        w.answer();
+    }
+    Wait::Retry
+}
+
 /// IPI handler body: flush everything, then acknowledge.
 pub fn respond<R: Responder>(r: &mut R, cpu: usize) {
     let g = r.read_gen();
@@ -114,6 +152,8 @@ static NCPUS: AtomicU32 = AtomicU32::new(0);
 static LAPIC: AtomicU64 = AtomicU64::new(0xFEE0_0000);
 static SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+/// Per-CPU pinned-usercopy depth.
+static PINNED: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static LOCK: crate::mm::SpinLock<u64> = crate::mm::SpinLock::new(0);
 
 /// Remote shootdowns completed / failed so far.
@@ -267,12 +307,19 @@ pub fn flush_page(va: u64) -> bool {
     // Liveness: a would-be initiator (possibly with interrupts off) keeps
     // answering the current holder's request while it waits for the lock, so
     // two initiators can never wait on each other.
-    let mut generation = loop {
-        if let Some(g) = LOCK.try_lock() {
-            break g;
+    let mut w = X86Waiter { me, guard: None };
+    loop {
+        match acquire_step(&mut w) {
+            Wait::Acquired => break,
+            Wait::Retry => core::hint::spin_loop(),
+            Wait::GiveUp => {
+                FAILED.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
         }
-        service_pending(me);
-        core::hint::spin_loop();
+    }
+    let Some(mut generation) = w.guard else {
+        return false;
     };
     let mut a = X86 { me };
     let remote = registered_cpus() > 1;
@@ -289,13 +336,26 @@ pub fn flush_page(va: u64) -> bool {
     ok
 }
 
-/// Answer an outstanding request addressed to `me` (no-op if acked).
-fn service_pending(me: usize) {
-    if me < MAX_CPUS
-        && ONLINE[me].load(Ordering::Acquire)
-        && ACK[me].load(Ordering::Acquire) < REQ_GEN.load(Ordering::SeqCst)
-    {
-        respond(&mut X86Responder, me);
+struct X86Waiter {
+    me: usize,
+    guard: Option<crate::mm::SpinLockGuard<'static, u64>>,
+}
+
+impl Waiter for X86Waiter {
+    fn try_acquire(&mut self) -> bool {
+        self.guard = LOCK.try_lock();
+        self.guard.is_some()
+    }
+    fn pinned(&self) -> bool {
+        self.me < MAX_CPUS && PINNED[self.me].load(Ordering::Acquire) != 0
+    }
+    fn pending(&self) -> bool {
+        self.me < MAX_CPUS
+            && ONLINE[self.me].load(Ordering::Acquire)
+            && ACK[self.me].load(Ordering::Acquire) < REQ_GEN.load(Ordering::SeqCst)
+    }
+    fn answer(&mut self) {
+        respond(&mut X86Responder, self.me);
     }
 }
 
@@ -310,7 +370,10 @@ pub fn flush_all_cpus() -> bool {
 
 /// IPI handler entry (called from the `TLB_VECTOR` interrupt stub).
 pub extern "sysv64" fn handle_ipi() {
-    respond(&mut X86Responder, self_index());
+    let me = self_index();
+    if me < MAX_CPUS && PINNED[me].load(Ordering::Acquire) == 0 {
+        respond(&mut X86Responder, me);
+    }
     crate::lapic::write(LAPIC.load(Ordering::Relaxed), 0xB0, 0);
 }
 
@@ -319,7 +382,14 @@ pub extern "sysv64" fn handle_ipi() {
 #[inline(always)]
 pub fn pinned_usercopy<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    return hw::irq_off(f);
+    return hw::irq_off(|| {
+        // Inside the interrupts-off window, so `me` cannot change under us.
+        let me = self_index().min(MAX_CPUS - 1);
+        PINNED[me].fetch_add(1, Ordering::AcqRel);
+        let r = f();
+        PINNED[me].fetch_sub(1, Ordering::AcqRel);
+        r
+    });
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     f()
 }
@@ -366,6 +436,11 @@ mod proofs {
         /// Generation of the PTE change under test.
         g_change: u64,
         responder_cpu: usize,
+        /// CPU spinning in `acquire_step` as a second initiator (interrupts
+        /// off, so IPIs are not delivered to it).
+        waiting: [bool; N],
+        /// Liveness mode: `relax` runs every other CPU fairly.
+        fair: bool,
     }
 
     impl Model {
@@ -400,9 +475,15 @@ mod proofs {
                     }
                 }
                 2 => self.in_copy[c] = false,
+                // A waiting initiator runs one production lock-wait step
+                // (the lock is held by CPU 0); a pinned one may be mid-copy.
+                3 if self.waiting[c] => {
+                    self.responder_cpu = c;
+                    let _ = acquire_step(self);
+                }
                 // The IPI is delivered only with interrupts enabled.
                 _ => {
-                    if self.pending[c] && !self.in_copy[c] {
+                    if self.pending[c] && !self.in_copy[c] && !self.waiting[c] {
                         self.pending[c] = false;
                         self.responder_cpu = c;
                         respond(self, c);
@@ -410,6 +491,22 @@ mod proofs {
                 }
             }
             self.check();
+        }
+    }
+
+    impl Waiter for Model {
+        fn try_acquire(&mut self) -> bool {
+            false // CPU 0 holds the lock for the whole shootdown.
+        }
+        fn pinned(&self) -> bool {
+            self.in_copy[self.responder_cpu]
+        }
+        fn pending(&self) -> bool {
+            self.ack[self.responder_cpu] < self.req
+        }
+        fn answer(&mut self) {
+            let c = self.responder_cpu;
+            respond(self, c);
         }
     }
 
@@ -450,7 +547,25 @@ mod proofs {
             self.ack[cpu]
         }
         fn relax(&mut self) {
-            self.step();
+            if !self.fair {
+                self.step();
+                return;
+            }
+            // Fair round: every other CPU finishes its copy, then either takes
+            // the IPI (interrupts on) or runs one lock-wait step.
+            let mut c = 1;
+            while c < N {
+                self.in_copy[c] = false;
+                self.responder_cpu = c;
+                if self.waiting[c] {
+                    let _ = acquire_step(self);
+                } else if self.pending[c] {
+                    self.pending[c] = false;
+                    respond(self, c);
+                }
+                self.check();
+                c += 1;
+            }
         }
     }
 
@@ -473,6 +588,8 @@ mod proofs {
             req: 0,
             g_change: 0,
             responder_cpu: 0,
+            waiting: [false, kani::any(), kani::any()],
+            fair: false,
         };
         // Non-target CPUs registered after the change: they flushed on
         // registration and so start clean.
@@ -503,5 +620,66 @@ mod proofs {
                 c += 1;
             }
         }
+    }
+
+    /// @proves_module:tlb
+    /// Bounded liveness of production `shootdown` + `acquire_step` with two
+    /// initiators: CPU 0 holds the lock; CPUs 1 and 2 are each arbitrarily a
+    /// second initiator spinning with interrupts off, or idle, and may start
+    /// inside a pinned copy. Under fair scheduling the shootdown is always
+    /// acknowledged within 2 waits (no deadlock), and safety still holds.
+    /// Removing the answer in `acquire_step` makes it FAIL.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_two_initiators_never_deadlock() {
+        let mut m = Model {
+            target: [true, true, true],
+            pte_present: false,
+            cached: [true, kani::any(), kani::any()],
+            in_copy: [false, kani::any(), kani::any()],
+            pending: [false; N],
+            ack: [0; N],
+            req: 0,
+            g_change: 0,
+            responder_cpu: 0,
+            waiting: [false, kani::any(), kani::any()],
+            fair: true,
+        };
+        let mut c = 1;
+        while c < N {
+            if m.in_copy[c] {
+                m.cached[c] = true;
+            }
+            c += 1;
+        }
+        let mut generation: u64 = kani::any();
+        kani::assume(generation < u64::MAX - 1);
+        assert!(shootdown(&mut generation, &mut m, 0x4000, 2));
+        assert!(!m.cached[1] && !m.cached[2]);
+    }
+
+    /// @proves_module:tlb
+    /// A pinned CPU never acknowledges from the lock wait: `acquire_step`
+    /// gives up instead. Dropping the pinned check makes this FAIL.
+    #[kani::proof]
+    fn prove_pinned_waiter_never_acks() {
+        let mut m = Model {
+            target: [true, true, true],
+            pte_present: false,
+            cached: [false, true, false],
+            in_copy: [false, true, false],
+            pending: [false; N],
+            ack: [0; N],
+            req: kani::any(),
+            g_change: 0,
+            responder_cpu: 1,
+            waiting: [false, true, false],
+            fair: false,
+        };
+        kani::assume(m.req > 0);
+        m.g_change = m.req;
+        assert_eq!(acquire_step(&mut m), Wait::GiveUp);
+        assert_eq!(m.ack[1], 0);
+        assert!(m.in_copy[1] && m.cached[1]);
     }
 }
