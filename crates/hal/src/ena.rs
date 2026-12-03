@@ -397,11 +397,68 @@ pub fn admin_get_feature(cmd_id: u16, phase: bool, feature_id: u8) -> AdminEntry
 }
 
 /// `ena_admin_set_feat_cmd` for AENQ_CONFIG (enabled event groups).
-pub fn admin_set_aenq(cmd_id: u16, phase: bool, groups: u32) -> AdminEntry {
+/// Body is `ena_admin_feature_aenq_desc {supported_groups, enabled_groups}`: the
+/// enabled mask goes at byte 24 (Linux trace), masked to the groups Linux enables.
+pub fn admin_set_aenq(cmd_id: u16, phase: bool, supported: u32) -> AdminEntry {
     let mut e = admin_common(cmd_id, ADMIN_SET_FEATURE, phase);
     e[17] = FEATURE_AENQ_CONFIG;
-    e[20..24].copy_from_slice(&groups.to_le_bytes());
+    e[24..28].copy_from_slice(&(supported & AENQ_GROUPS_LINUX).to_le_bytes());
     e
+}
+
+/// AENQ groups Linux enables: all but REFRESH_CAPABILITIES (bit 5).
+pub const AENQ_GROUPS_LINUX: u32 = 0xdf;
+pub const FEATURE_RSS_HASH_FUNCTION: u8 = 10;
+pub const FEATURE_20: u8 = 20;
+pub const FEATURE_HW_TIMESTAMP: u8 = 31;
+/// `sizeof(ena_admin_feature_rss_flow_hash_control)`: key_parts, reserved, key[10].
+pub const RSS_HASH_CTRL_SIZE: usize = 48;
+const AQ_CTRL_DATA_INDIRECT: u8 = 1 << 2;
+const RSS_TOEPLITZ: u32 = 1;
+
+/// `GET_FEATURE` with a feature_version (Linux `ena_com_get_feature`).
+pub fn admin_get_feature_v(cmd_id: u16, phase: bool, feature_id: u8, ver: u8) -> AdminEntry {
+    let mut e = admin_get_feature(cmd_id, phase, feature_id);
+    e[18] = ver;
+    e
+}
+
+fn ctrl_buf(e: &mut AdminEntry, phys: u64, len: u32) {
+    e[3] |= AQ_CTRL_DATA_INDIRECT;
+    e[4..8].copy_from_slice(&len.to_le_bytes());
+    put_mem_addr(e, 8, phys);
+}
+
+/// `GET_FEATURE(RSS_HASH_FUNCTION)` reading the key into `key_phys` (Linux
+/// `ena_com_get_hash_function` during `ena_com_rss_init`).
+pub fn admin_get_rss_hash_fn(cmd_id: u16, phase: bool, key_phys: u64) -> AdminEntry {
+    let mut e = admin_get_feature(cmd_id, phase, FEATURE_RSS_HASH_FUNCTION);
+    ctrl_buf(&mut e, key_phys, RSS_HASH_CTRL_SIZE as u32);
+    e
+}
+
+/// `SET_FEATURE(RSS_HASH_FUNCTION)`: Toeplitz, init_val 0xffffffff, key from `key_phys`.
+pub fn admin_set_rss_hash_fn(cmd_id: u16, phase: bool, key_phys: u64) -> AdminEntry {
+    let mut e = admin_common(cmd_id, ADMIN_SET_FEATURE, phase);
+    e[17] = FEATURE_RSS_HASH_FUNCTION;
+    ctrl_buf(&mut e, key_phys, RSS_HASH_CTRL_SIZE as u32);
+    e[24..28].copy_from_slice(&(1u32 << RSS_TOEPLITZ).to_le_bytes());
+    e[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+    e
+}
+
+/// `ena_admin_feature_rss_flow_hash_control` with a fixed 40-byte Toeplitz key
+/// (the well-known Microsoft RSS verification key; Linux uses a random one).
+pub fn encode_rss_hash_ctrl() -> [u8; RSS_HASH_CTRL_SIZE] {
+    const KEY: [u8; 40] = [
+        0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f,
+        0xb0, 0xd0, 0xca, 0x2b, 0xcb, 0xae, 0x7b, 0x30, 0xb4, 0x77, 0xcb, 0x2d, 0xa3, 0x80, 0x30,
+        0xf2, 0x0c, 0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa,
+    ];
+    let mut b = [0u8; RSS_HASH_CTRL_SIZE];
+    b[0..4].copy_from_slice(&10u32.to_le_bytes());
+    b[8..].copy_from_slice(&KEY);
+    b
 }
 
 /// `ena_admin_set_feat_cmd` for HOST_ATTR_CONFIG pointing at an `ena_admin_host_info` page.
@@ -1026,18 +1083,11 @@ impl Ena {
             get_u32(&attr.raw, 16),
             core::sync::atomic::Ordering::Relaxed,
         );
-        // Linux-faithful bring-up before I/O queues: AENQ groups, queue limits.
-        let groups = nic
-            .admin(|id, ph| admin_get_feature(id, ph, FEATURE_AENQ_CONFIG))
-            .map(|c| get_u32(&c.raw, 8))
-            .unwrap_or(0);
-        let r = nic.admin(|id, ph| admin_set_aenq(id, ph, groups));
-        BRINGUP[0].store(st(&r), core::sync::atomic::Ordering::Relaxed);
-        let r = nic.admin(|id, ph| {
-            let mut e = admin_get_feature(id, ph, FEATURE_MAX_QUEUES_EXT);
-            e[18] = 1; // feature_version
-            e
-        });
+        // Linux pre-create sequence, in the captured order (docs/traces/
+        // ena-linux-c8a.large-al2023.txt): GET MAX_QUEUES_EXT v1, GET AENQ, GET
+        // STATELESS_OFFLOAD, GET LLQ v1, GET AENQ, SET AENQ, SET LLQ, GET 31 v1,
+        // GET 20, GET RSS_IND_TABLE v1, GET/GET/SET RSS hash fn, SET HOST_ATTR, SET MTU.
+        let r = nic.admin(|id, ph| admin_get_feature_v(id, ph, FEATURE_MAX_QUEUES_EXT, 1));
         BRINGUP[2].store(st(&r), core::sync::atomic::Ordering::Relaxed);
         if let Ok(c) = &r {
             for i in 0..9 {
@@ -1047,32 +1097,37 @@ impl Ena {
                 );
             }
         }
-        // LLQ negotiation probe (ena_com_get_dev_attr_feat): Linux reads the LLQ
-        // feature only when DEVICE_ATTRIBUTES advertises it (supported_features bit
-        // 4) and otherwise uses host placement, as this driver does. The response
-        // lands in the admin trace; the device-memory TX path is not implemented.
-        // Linux's remaining ena_com_get_dev_attr_feat / ena_com_rss_init GETs, each
-        // only when advertised: HW hints, stateless offload, RSS indirection table.
-        for f in [
-            FEATURE_HW_HINTS,
-            FEATURE_STATELESS_OFFLOAD,
-            FEATURE_RSS_IND_TABLE,
-        ] {
-            if supported_features() & (1 << f) != 0 {
-                let _ = nic.admin(|id, ph| admin_get_feature(id, ph, f));
-            }
-        }
-        // Linux issues GET LLQ (feature_version 1) unconditionally and tolerates
-        // EOPNOTSUPP; the response lands in the admin trace.
+        let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_AENQ_CONFIG));
+        let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_STATELESS_OFFLOAD));
         let llq = nic
-            .admin(|id, ph| {
-                let mut e = admin_get_feature(id, ph, FEATURE_LLQ);
-                e[18] = 1;
-                e
-            })
+            .admin(|id, ph| admin_get_feature_v(id, ph, FEATURE_LLQ, 1))
             .ok()
             .map(|c| parse_llq_caps(&c));
-        // MTU is optional (the device default is 1500); Linux only sets it on change.
+        let groups = nic
+            .admin(|id, ph| admin_get_feature(id, ph, FEATURE_AENQ_CONFIG))
+            .map(|c| get_u32(&c.raw, 8))
+            .unwrap_or(0);
+        let r = nic.admin(|id, ph| admin_set_aenq(id, ph, groups));
+        BRINGUP[0].store(st(&r), core::sync::atomic::Ordering::Relaxed);
+        // LLQ (device-placement TX) exactly as Linux: configured before any queue
+        // exists, whenever the device offers our geometry and BAR2 is mapped.
+        let mem_bar = crate::pci::bar_base(&info.pci, ENA_MEM_BAR);
+        let llq_on = match (llq, mem_bar) {
+            (Some(caps), Some(_)) if caps.usable(depth) => nic
+                .admin(|id, ph| admin_set_llq(id, ph, caps.accel_supported))
+                .is_ok(),
+            _ => false,
+        };
+        let _ = nic.admin(|id, ph| admin_get_feature_v(id, ph, FEATURE_HW_TIMESTAMP, 1));
+        let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_20));
+        let _ = nic.admin(|id, ph| admin_get_feature_v(id, ph, FEATURE_RSS_IND_TABLE, 1));
+        let rss_key = Self::alloc(&info.pci)?;
+        let _ = nic.admin(|id, ph| admin_get_rss_hash_fn(id, ph, rss_key.addr));
+        let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_RSS_HASH_FUNCTION));
+        Self::write_bytes(&rss_key, 0, &encode_rss_hash_ctrl());
+        let _ = nic.admin(|id, ph| admin_set_rss_hash_fn(id, ph, rss_key.addr));
+        let _ = nic.admin(|id, ph| admin_set_host_attr(id, ph, host.addr));
+        // MTU is optional (the device default is 1500).
         let _ = nic.admin(|id, ph| admin_set_mtu(id, ph, ENA_MTU));
 
         // TX queue. CREATE_CQ order is Linux's (interrupt mode, IO vector 1) first:
@@ -1087,17 +1142,11 @@ impl Ena {
                 nic.admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz, 0))
             })?;
         let (tx_cq_idx, _, tx_cq_db) = parse_create_cq_resp(&c);
-        // Host-placement TX first (the path proven on c7i.metal). If the device
-        // refuses it (c8a.metal: status 6; Linux there uses LLQ), negotiate LLQ
-        // exactly as Linux does and create the TX SQ in device placement.
-        let host_tx =
-            nic.admin(|id, ph| admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth));
-        let mem_bar = crate::pci::bar_base(&info.pci, ENA_MEM_BAR);
-        let tx = match (host_tx, llq, mem_bar) {
-            (Ok(c), ..) => Ok(c),
-            (Err(_), Some(caps), Some(bar)) if caps.usable(depth) => nic
-                .admin(|id, ph| admin_set_llq(id, ph, caps.accel_supported))
-                .and_then(|_| nic.admin(|id, ph| admin_create_sq_llq(id, ph, tx_cq_idx, depth)))
+        // With LLQ configured, TX is device placement (Linux sq_caps_2 = 0x03);
+        // host placement is the fallback (the path proven on c7i.metal).
+        let llq_tx = match mem_bar {
+            Some(bar) if llq_on => nic
+                .admin(|id, ph| admin_create_sq_llq(id, ph, tx_cq_idx, depth))
                 .and_then(|c| {
                     let off = parse_create_sq_llq_offset(&c) as u64;
                     if off + depth as u64 * LLQ_ENTRY_SIZE as u64 > LLQ_BAR_WINDOW {
@@ -1106,8 +1155,11 @@ impl Ena {
                     nic.llq_base = bar + off;
                     Ok(c)
                 }),
-            (Err(e), ..) => Err(e),
+            _ => Err("ENA LLQ unavailable"),
         };
+        let tx = llq_tx.or_else(|_| {
+            nic.admin(|id, ph| admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth))
+        });
         let c = match tx {
             Ok(c) => c,
             Err(e) => {
@@ -1658,6 +1710,75 @@ mod tests {
         );
         assert_eq!(get_u16(&admin_set_llq(9, true, 3), 48), 3);
         assert_eq!(get_u16(&admin_set_llq(9, true, 1), 48), 1);
+    }
+
+    /// Compare the first 48 bytes (the trace's width) against a Linux command.
+    fn assert_linux(ours: AdminEntry, linux: &str) {
+        assert_eq!(&ours[..48], &trace_bytes(linux)[..48], "vs Linux: {linux}");
+    }
+
+    #[test]
+    fn pre_create_sequence_matches_linux_trace() {
+        // GET MAX_QUEUES_EXT v1, GET LLQ v1, GET HW_TIMESTAMP v1, GET 20, GET RSS_IND v1.
+        assert_linux(
+            admin_get_feature_v(2, true, FEATURE_MAX_QUEUES_EXT, 1),
+            "02 00 08 01 00 00 00 00 00 00 00 00 00 00 00 00 00 07 01",
+        );
+        assert_linux(
+            admin_get_feature_v(5, true, FEATURE_LLQ, 1),
+            "05 00 08 01 00 00 00 00 00 00 00 00 00 00 00 00 00 04 01",
+        );
+        assert_linux(
+            admin_get_feature(3, true, FEATURE_AENQ_CONFIG),
+            "03 00 08 01 00 00 00 00 00 00 00 00 00 00 00 00 00 1a",
+        );
+        assert_linux(
+            admin_get_feature(4, true, FEATURE_STATELESS_OFFLOAD),
+            "04 00 08 01 00 00 00 00 00 00 00 00 00 00 00 00 00 0b",
+        );
+        assert_linux(
+            admin_get_feature_v(0xa, true, FEATURE_HW_TIMESTAMP, 1),
+            "0a 00 08 01 00 00 00 00 00 00 00 00 00 00 00 00 00 1f 01",
+        );
+        assert_linux(
+            admin_get_feature(0xb, true, FEATURE_20),
+            "0b 00 08 01 00 00 00 00 00 00 00 00 00 00 00 00 00 14",
+        );
+        assert_linux(
+            admin_get_feature_v(0xc, true, FEATURE_RSS_IND_TABLE, 1),
+            "0c 00 08 01 00 00 00 00 00 00 00 00 00 00 00 00 00 0c 01",
+        );
+        // SET AENQ: device supports 0xff, Linux enables 0xdf at byte 24.
+        assert_linux(
+            admin_set_aenq(8, true, 0xff),
+            "08 00 09 01 00 00 00 00 00 00 00 00 00 00 00 00 00 1a 00 00 00 00 00 00 df",
+        );
+        // RSS hash function: GET indirect, GET, SET Toeplitz init 0xffffffff.
+        let key = 0x1_0608_0000;
+        assert_linux(
+            admin_get_rss_hash_fn(0xd, true, key),
+            "0d 00 08 05 30 00 00 00 00 00 08 06 01 00 00 00 00 0a",
+        );
+        assert_linux(
+            admin_get_feature(0xe, true, FEATURE_RSS_HASH_FUNCTION),
+            "0e 00 08 01 00 00 00 00 00 00 00 00 00 00 00 00 00 0a",
+        );
+        assert_linux(
+            admin_set_rss_hash_fn(0xf, true, key),
+            "0f 00 09 05 30 00 00 00 00 00 08 06 01 00 00 00 00 0a 00 00 00 00 00 00 \
+             02 00 00 00 ff ff ff ff",
+        );
+        let k = encode_rss_hash_ctrl();
+        assert_eq!(get_u32(&k, 0), 10);
+        // HOST_ATTR (first send; Linux's second adds a debug area we do not have).
+        assert_linux(
+            admin_set_host_attr(0, true, 0x1_013e_7000),
+            "00 00 09 01 00 00 00 00 00 00 00 00 00 00 00 00 00 1c 00 00 00 70 3e 01 01",
+        );
+        assert_linux(
+            admin_set_mtu(0x11, true, 9001),
+            "11 00 09 01 00 00 00 00 00 00 00 00 00 00 00 00 00 0e 00 00 29 23",
+        );
     }
 
     #[test]
