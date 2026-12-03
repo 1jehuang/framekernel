@@ -130,6 +130,27 @@ pub fn unix_seconds(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<
 /// Wall-clock offset (ns) from boot, set from the RTC and on thaw.
 static REALTIME_OFFSET: AtomicU64 = AtomicU64::new(0);
 
+/// Boot TSC conversion `mult | shift << 32` (0 until first use).
+static TSC_MULT_SHIFT: AtomicU64 = AtomicU64::new(0);
+
+/// The single TSC to ns conversion shared by the kernel clock and the vDSO
+/// (`ns = tsc * mult >> shift`), so syscall and vDSO reads never disagree.
+pub fn tsc_mult_shift() -> (u32, u32) {
+    let mut v = TSC_MULT_SHIFT.load(Ordering::Relaxed);
+    if v == 0 {
+        let p = ClockParams::new(hal::rng::tsc_hz().0.max(1_000_000), 0, 0, 0);
+        v = p.mult as u64 | (p.shift as u64) << 32;
+        TSC_MULT_SHIFT.store(v, Ordering::Relaxed);
+    }
+    (v as u32, (v >> 32) as u32)
+}
+
+/// Nanoseconds since TSC zero for `tsc`, exactly as the vDSO computes it.
+pub fn tsc_to_ns(tsc: u64) -> u64 {
+    let (mult, shift) = tsc_mult_shift();
+    ((tsc as u128 * mult as u128) >> shift) as u64
+}
+
 /// Set `CLOCK_REALTIME` so that `now_mono_ns` corresponds to `unix_ns`.
 /// Called at boot from the RTC and after snapshot thaw/fork resync.
 pub fn set_realtime(unix_ns: u64, now_mono_ns: u64) {

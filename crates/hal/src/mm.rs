@@ -101,6 +101,56 @@ impl SharedFrame {
     }
 }
 
+/// A kernel-written page published read-only to every user address space (the
+/// vDSO `vvar` clock page). The owner keeps sole write access through aligned
+/// volatile word stores (user readers use a seqcount); [`Self::shared`] hands
+/// out read-only, never-freed aliases for `map_4k_shared`. The frame is never
+/// returned to the allocator (it lives for the kernel's lifetime).
+pub struct PublishedFrame {
+    frame: PhysFrame,
+}
+
+impl PublishedFrame {
+    /// Take ownership of `frame` forever and zero it.
+    pub fn new(frame: PhysFrame) -> Self {
+        zero_frame(&frame);
+        Self { frame }
+    }
+
+    /// Read-only alias for mapping into user address spaces.
+    pub fn shared(&self) -> SharedFrame {
+        SharedFrame::from_raw(self.frame.addr)
+    }
+
+    /// Single-instruction volatile store of `v` at 8-byte-aligned `offset`.
+    pub fn store_u64(&self, offset: usize, v: u64) -> Result<(), &'static str> {
+        if !offset.is_multiple_of(8) || offset + 8 > PAGE_SIZE as usize {
+            return Err("published store misaligned or out of bounds");
+        }
+        if !frame_write_admitted(&self.frame) {
+            return Err("published frame rejected");
+        }
+        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+        {
+            // SAFETY: we own the frame (identity/direct-mapped RAM) and `offset` is
+            // 8-aligned within it, so this is one aligned in-bounds u64 store. Users
+            // only map it read-only and the kernel never forms references into it.
+            unsafe {
+                core::ptr::write_volatile(
+                    crate::phys::ptr::<u8>(self.frame.addr + offset as u64) as *mut u64,
+                    v,
+                );
+            }
+            Ok(())
+        }
+        #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+        {
+            let _ = v;
+            Err("physical frame writes are unavailable on hosted targets")
+        }
+    }
+}
+
 /// Simple spinlock for early single-core / SMP-safe kernel access.
 pub struct SpinLock<T> {
     locked: AtomicBool,
