@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Boot the full QEMU suite behind an emulated AMD-Vi IOMMU (IVRS) and require
+# that NVMe DMA is translated through a per-device domain, that DMA to a frame
+# outside the domain is blocked and logged in the event log, and that the
+# DMA-pin selftest still holds.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOG="$ROOT/target/qemu-amd-iommu-serial.log"
+mkdir -p "$ROOT/target"
+set +e
+IOMMU=amd "$ROOT/scripts/run-qemu.sh" | tee "$LOG"
+rc=${PIPESTATUS[0]}
+set -e
+[[ $rc -eq 0 ]] || { echo "FAIL: kernel boot rc=$rc" >&2; exit 1; }
+grep -q 'IOMMU: AMD-Vi unit 0 at .* translating' "$LOG" || { echo "FAIL: AMD-Vi not enabled" >&2; exit 1; }
+grep -q 'IOMMU: attached .* to domain .* (AMD-Vi)' "$LOG" || { echo "FAIL: no device attached to an AMD-Vi domain" >&2; exit 1; }
+grep -q 'IOMMU ok: AMD-Vi blocked NVMe DMA to unmapped frame' "$LOG" || { echo "FAIL: unmapped DMA not blocked" >&2; exit 1; }
+grep -q 'P0 DMA pin' "$LOG" || { echo "FAIL: DMA pin selftest missing" >&2; exit 1; }
+if grep -q 'fail-closed\|DMA untranslated' "$LOG"; then echo "FAIL: IOMMU fell back" >&2; exit 1; fi
+echo "PASS: AMD-Vi DMA remapping confines NVMe to its domain"

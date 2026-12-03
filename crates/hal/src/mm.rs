@@ -636,6 +636,12 @@ pub fn alloc_frame() -> Option<PhysFrame> {
     FRAME_ALLOC.lock().alloc_frame()
 }
 
+/// Allocate `count` physically contiguous frames (first frame returned) from
+/// never-issued RAM. For long-lived hardware structures (AMD-Vi device table).
+pub fn alloc_contiguous(count: u64) -> Option<PhysFrame> {
+    FRAME_ALLOC.lock().alloc_contiguous(count)
+}
+
 /// Return one 4 KiB physical frame to the global allocator.
 pub fn dealloc_frame(frame: PhysFrame) {
     FRAME_ALLOC.lock().dealloc_frame(frame);

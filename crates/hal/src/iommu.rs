@@ -156,13 +156,61 @@ pub trait TableMem {
     fn alloc_table(&mut self) -> Option<u64>;
 }
 
-/// A domain's second-level page table root.
+/// Page-table entry encoding of a domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PteFormat {
+    /// Intel VT-d second-level: R=bit0, W=bit1.
+    Vtd,
+    /// AMD-Vi v1 host page table: PR=bit0, NextLevel=bits 9-11
+    /// (0 for a leaf), IR=bit61, IW=bit62.
+    AmdV1,
+}
+
+const AMD_PR: u64 = 1 << 0;
+const AMD_IR: u64 = 1 << 61;
+const AMD_IW: u64 = 1 << 62;
+
+impl PteFormat {
+    #[inline]
+    const fn present(self, e: u64) -> bool {
+        match self {
+            PteFormat::Vtd => e & (PTE_R | PTE_W) != 0,
+            PteFormat::AmdV1 => e & AMD_PR != 0,
+        }
+    }
+    #[inline]
+    const fn writable(self, e: u64) -> bool {
+        match self {
+            PteFormat::Vtd => e & PTE_W != 0,
+            PteFormat::AmdV1 => e & AMD_IW != 0,
+        }
+    }
+    /// Non-leaf entry at `level` (> 1) pointing at `next`.
+    #[inline]
+    pub const fn table(self, next: u64, level: u8) -> u64 {
+        match self {
+            PteFormat::Vtd => next | PTE_R | PTE_W,
+            PteFormat::AmdV1 => next | AMD_PR | AMD_IR | AMD_IW | (((level as u64 - 1) & 7) << 9),
+        }
+    }
+    /// Leaf entry for `frame`.
+    #[inline]
+    pub const fn leaf(self, frame: u64, write: bool) -> u64 {
+        match self {
+            PteFormat::Vtd => frame | PTE_R | if write { PTE_W } else { 0 },
+            PteFormat::AmdV1 => frame | AMD_PR | AMD_IR | if write { AMD_IW } else { 0 },
+        }
+    }
+}
+
+/// A domain's DMA page table root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Domain {
     pub did: u16,
     pub root: u64,
     /// 3 (39-bit) or 4 (48-bit) levels.
     pub levels: u8,
+    pub fmt: PteFormat,
 }
 
 impl Domain {
@@ -208,6 +256,16 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
 
     /// Create an empty domain. `did` must not be [`DID_IOMMU`].
     pub fn new_domain(&mut self, did: u16, levels: u8) -> Result<Domain, DmaError> {
+        self.new_domain_fmt(did, levels, PteFormat::Vtd)
+    }
+
+    /// Create an empty domain with an explicit page-table format.
+    pub fn new_domain_fmt(
+        &mut self,
+        did: u16,
+        levels: u8,
+        fmt: PteFormat,
+    ) -> Result<Domain, DmaError> {
         if did == DID_IOMMU || !(levels == 3 || levels == 4) {
             return Err(DmaError::BadAddress);
         }
@@ -215,6 +273,7 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
             did,
             root: self.alloc_table()?,
             levels,
+            fmt,
         })
     }
 
@@ -234,7 +293,7 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
         while level > 1 {
             let idx = level_index(frame, level);
             let e = self.mem.read(table, idx);
-            table = if e & (PTE_R | PTE_W) != 0 {
+            table = if dom.fmt.present(e) {
                 e & PTE_ADDR_MASK
             } else {
                 let next = match self.alloc_table() {
@@ -244,12 +303,12 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
                         return Err(err);
                     }
                 };
-                self.mem.write(table, idx, next | PTE_R | PTE_W);
+                self.mem.write(table, idx, dom.fmt.table(next, level));
                 next
             };
             level -= 1;
         }
-        let leaf = frame | PTE_R | if write { PTE_W } else { 0 };
+        let leaf = dom.fmt.leaf(frame, write);
         self.mem.write(table, level_index(frame, 1), leaf);
         Ok(())
     }
@@ -274,7 +333,7 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
         let mut level = dom.levels;
         while level > 1 {
             let e = self.mem.read(table, level_index(iova, level));
-            if e & (PTE_R | PTE_W) == 0 {
+            if !dom.fmt.present(e) {
                 return None;
             }
             table = e & PTE_ADDR_MASK;
@@ -287,10 +346,13 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
     pub fn translate(&self, dom: &Domain, iova: u64) -> Option<(u64, bool)> {
         let table = self.leaf_table(dom, iova)?;
         let e = self.mem.read(table, level_index(iova, 1));
-        if e & (PTE_R | PTE_W) == 0 {
+        if !dom.fmt.present(e) {
             return None;
         }
-        Some(((e & PTE_ADDR_MASK) | (iova & (PAGE - 1)), e & PTE_W != 0))
+        Some((
+            (e & PTE_ADDR_MASK) | (iova & (PAGE - 1)),
+            dom.fmt.writable(e),
+        ))
     }
 }
 
@@ -324,6 +386,7 @@ pub(crate) fn admit(
 mod hw {
     use super::*;
     use crate::dmar::{DmarInfo, MAX_DRHD};
+    use crate::ivrs::{IvrsInfo, MAX_IVHD};
     use crate::mm::{self, SpinLock};
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -416,9 +479,18 @@ mod hw {
         None => false,
     };
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Vtd,
+        Amd,
+    }
+
     pub(super) struct State {
         phase: Phase,
+        kind: Kind,
         dmar: Option<DmarInfo>,
+        ivrs: Option<IvrsInfo>,
+        amd: [Option<AmdUnit>; MAX_IVHD],
         units: [Option<Unit>; MAX_DRHD],
         attached: [Option<Attached>; MAX_DOMAINS],
         space: IommuSpace<PhysMem, MAX_DMA_FRAMES>,
@@ -426,7 +498,10 @@ mod hw {
 
     pub(super) static STATE: SpinLock<State> = SpinLock::new(State {
         phase: Phase::Uninit,
+        kind: Kind::Vtd,
         dmar: None,
+        ivrs: None,
+        amd: [None; MAX_IVHD],
         units: [None; MAX_DRHD],
         attached: [None; MAX_DOMAINS],
         space: IommuSpace::new(PhysMem { coherent: true }),
@@ -530,10 +605,13 @@ mod hw {
     fn init(st: &mut State) {
         st.phase = Phase::Absent;
         let rsdp = RSDP.load(Ordering::Acquire);
-        let Some((crate::mitigation::IommuKind::IntelVtd, addr)) =
-            crate::acpi::find_iommu_table(rsdp)
-        else {
-            return;
+        let addr = match crate::acpi::find_iommu_table(rsdp) {
+            Some((crate::mitigation::IommuKind::IntelVtd, addr)) => addr,
+            Some((crate::mitigation::IommuKind::AmdVi, addr)) => {
+                st.kind = Kind::Amd;
+                return amd_init(st, addr);
+            }
+            _ => return,
         };
         // SAFETY: `addr` is the firmware DMAR table; its header length field
         // lies at +4 and the table occupies `len` bytes of reserved memory.
@@ -576,6 +654,309 @@ mod hw {
         }
     }
 
+    // ---------------------------------------------------------------------
+    // AMD-Vi (IVRS): device table + command buffer + event log.
+    // ---------------------------------------------------------------------
+
+    const AMD_DEVTAB: u64 = 0x00;
+    const AMD_CMDBUF: u64 = 0x08;
+    const AMD_EVTLOG: u64 = 0x10;
+    const AMD_CTRL: u64 = 0x18;
+    const AMD_EFR: u64 = 0x30;
+    const AMD_CMD_HEAD: u64 = 0x2000;
+    const AMD_CMD_TAIL: u64 = 0x2008;
+    const AMD_EVT_HEAD: u64 = 0x2010;
+    const AMD_EVT_TAIL: u64 = 0x2018;
+    const AMD_STATUS: u64 = 0x2020;
+    const CTRL_IOMMU_EN: u64 = 1 << 0;
+    const CTRL_EVTLOG_EN: u64 = 1 << 2;
+    const CTRL_COHERENT: u64 = 1 << 10;
+    const CTRL_CMDBUF_EN: u64 = 1 << 12;
+    /// 256-entry (4 KiB) ring: length field 8 in bits 59:56.
+    const RING_LEN_256: u64 = 8 << 56;
+    const RING_BYTES: u64 = 4096;
+    const DTE_V: u64 = 1 << 0;
+    const DTE_TV: u64 = 1 << 1;
+    const DTE_IR: u64 = 1 << 61;
+    const DTE_IW: u64 = 1 << 62;
+    const AMD_LEVELS: u8 = 4;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct AmdUnit {
+        base: u64,
+        /// Physically contiguous device table (32-byte entries).
+        dt: u64,
+        dt_pages: u64,
+        cmd: u64,
+        evt: u64,
+        /// COMPLETION_WAIT store target (8-byte aligned, IOMMU-owned).
+        sem: u64,
+        inv_all: bool,
+    }
+
+    impl AmdUnit {
+        fn entries(&self) -> u64 {
+            self.dt_pages * PAGE / 32
+        }
+        fn owns_table_frame(&self, frame: u64) -> bool {
+            frame >= self.dt && frame < self.dt + self.dt_pages * PAGE
+        }
+    }
+
+    fn mem_w64(addr: u64, v: u64) {
+        // SAFETY: `addr` is 8-byte aligned inside an identity-mapped frame owned
+        // by this module (device table, command ring or semaphore).
+        unsafe { core::ptr::write_volatile(addr as *mut u64, v) }
+    }
+    fn mem_r64(addr: u64) -> u64 {
+        // SAFETY: As in `mem_w64`.
+        unsafe { core::ptr::read_volatile(addr as *const u64) }
+    }
+
+    /// Blocked DTE: V=1, TV=1, Mode=0, IR=IW=0 (all DMA denied).
+    fn dte_write(u: &AmdUnit, devid: u16, q0: u64, did: u16) {
+        let e = u.dt + devid as u64 * 32;
+        mem_w64(e + 24, 0);
+        mem_w64(e + 16, 0);
+        mem_w64(e + 8, did as u64);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        mem_w64(e, q0);
+    }
+
+    fn amd_submit(u: &AmdUnit, cmd: [u32; 4]) -> Result<(), &'static str> {
+        let tail = r64(u.base, AMD_CMD_TAIL) & (RING_BYTES - 16);
+        let next = (tail + 16) % RING_BYTES;
+        wait(|| r64(u.base, AMD_CMD_HEAD) & (RING_BYTES - 16) != next)?;
+        let slot = u.cmd + tail;
+        mem_w64(slot, cmd[0] as u64 | (cmd[1] as u64) << 32);
+        mem_w64(slot + 8, cmd[2] as u64 | (cmd[3] as u64) << 32);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        w64(u.base, AMD_CMD_TAIL, next);
+        Ok(())
+    }
+
+    /// COMPLETION_WAIT with store: returns once every earlier command finished.
+    fn amd_sync(u: &AmdUnit) -> Result<(), &'static str> {
+        mem_w64(u.sem, 0);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        amd_submit(
+            u,
+            [
+                (u.sem as u32 & !7) | 1,
+                ((u.sem >> 32) as u32 & 0x000f_ffff) | (1 << 28),
+                1,
+                0,
+            ],
+        )?;
+        wait(|| mem_r64(u.sem) == 1).map_err(|_| "IOMMU: AMD-Vi completion wait timed out")
+    }
+
+    fn amd_inv_dte(u: &AmdUnit, devid: u16) -> Result<(), &'static str> {
+        amd_submit(u, [devid as u32, 2 << 28, 0, 0])
+    }
+
+    /// INVALIDATE_IOMMU_PAGES for the whole domain (S=1, PDE=1, all-ones address).
+    fn amd_inv_dom(u: &AmdUnit, did: u16) -> Result<(), &'static str> {
+        amd_submit(u, [0, did as u32 | (3 << 28), 0xffff_f000 | 3, 0x7fff_ffff])
+    }
+
+    fn amd_init_unit(
+        space: &mut IommuSpace<PhysMem, MAX_DMA_FRAMES>,
+        base: u64,
+        max_devid: u16,
+    ) -> Result<AmdUnit, &'static str> {
+        let efr = r64(base, AMD_EFR);
+        let ctrl = r64(base, AMD_CTRL);
+        w64(
+            base,
+            AMD_CTRL,
+            ctrl & !(CTRL_IOMMU_EN | CTRL_EVTLOG_EN | CTRL_CMDBUF_EN),
+        );
+        let dt_pages = ((max_devid as u64 + 1) * 32).div_ceil(PAGE).clamp(1, 512);
+        let dt = mm::alloc_contiguous(dt_pages)
+            .ok_or("IOMMU: OOM allocating AMD-Vi device table")?
+            .addr;
+        let cmd = space.alloc_table().map_err(DmaError::as_str)?;
+        let evt = space.alloc_table().map_err(DmaError::as_str)?;
+        let sem = space.alloc_table().map_err(DmaError::as_str)?;
+        let u = AmdUnit {
+            base,
+            dt,
+            dt_pages,
+            cmd,
+            evt,
+            sem,
+            inv_all: efr & (1 << 6) != 0,
+        };
+        // Fail closed: every DeviceID starts blocked, not pass-through (V=0).
+        for devid in 0..u.entries() {
+            dte_write(&u, devid as u16, DTE_V | DTE_TV, 0);
+        }
+        w64(base, AMD_DEVTAB, dt | (dt_pages - 1));
+        w64(base, AMD_CMDBUF, cmd | RING_LEN_256);
+        w64(base, AMD_EVTLOG, evt | RING_LEN_256);
+        for r in [AMD_CMD_HEAD, AMD_CMD_TAIL, AMD_EVT_HEAD, AMD_EVT_TAIL] {
+            w64(base, r, 0);
+        }
+        // Clear stale overflow / event-interrupt status (W1C).
+        w64(base, AMD_STATUS, 0b11);
+        let on = (ctrl & !(CTRL_IOMMU_EN | CTRL_EVTLOG_EN | CTRL_CMDBUF_EN))
+            | CTRL_COHERENT
+            | CTRL_EVTLOG_EN
+            | CTRL_CMDBUF_EN;
+        w64(base, AMD_CTRL, on);
+        w64(base, AMD_CTRL, on | CTRL_IOMMU_EN);
+        // Drop anything firmware left cached.
+        if u.inv_all {
+            amd_submit(&u, [0, 8 << 28, 0, 0])?;
+        } else {
+            for devid in 0..u.entries() {
+                amd_inv_dte(&u, devid as u16)?;
+                if devid % 128 == 127 {
+                    amd_sync(&u)?;
+                }
+            }
+        }
+        amd_sync(&u)?;
+        Ok(u)
+    }
+
+    fn amd_init(st: &mut State, addr: u64) {
+        // SAFETY: `addr` is the firmware IVRS table; its header length field
+        // lies at +4 and the table occupies `len` bytes of reserved memory.
+        let len = unsafe { core::ptr::read_unaligned((addr + 4) as *const u32) } as usize;
+        // SAFETY: as above; the safe parser bounds every access within `len`.
+        let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len.min(64 * 1024)) };
+        let Some(info) = crate::ivrs::parse_ivrs_bytes(bytes) else {
+            crate::kprintln!(
+                "[rust-kernel] IOMMU: malformed IVRS table; fail-closed, no bus mastering"
+            );
+            st.phase = Phase::Failed;
+            return;
+        };
+        let max = info.max_devid();
+        for (i, h) in info.units().iter().enumerate() {
+            match amd_init_unit(&mut st.space, h.reg_base, max) {
+                Ok(u) => {
+                    crate::kprintln!(
+                        "[rust-kernel] IOMMU: AMD-Vi unit {i} at {:#x} translating ({}-level, devtab {} pages, select_all={})",
+                        u.base,
+                        AMD_LEVELS,
+                        u.dt_pages,
+                        h.all
+                    );
+                    st.amd[i] = Some(u);
+                }
+                Err(e) => crate::kprintln!(
+                    "[rust-kernel] IOMMU: AMD-Vi unit {i} at {:#x} failed: {e}",
+                    h.reg_base
+                ),
+            }
+        }
+        st.ivrs = Some(info);
+        if st.amd.iter().any(Option::is_some) {
+            st.phase = Phase::Active;
+        } else {
+            crate::kprintln!(
+                "[rust-kernel] IOMMU: no AMD-Vi unit initialized; fail-closed, no bus mastering"
+            );
+            st.phase = Phase::Failed;
+        }
+    }
+
+    fn amd_attach(st: &mut State, dev: &PciDevice, sid: u16) -> Result<bool, &'static str> {
+        let info = st.ivrs.ok_or("IOMMU: missing IVRS")?;
+        let ui = info
+            .unit_for(sid)
+            .ok_or("IOMMU: device not covered by any AMD-Vi unit")?;
+        let unit = st.amd[ui].ok_or("IOMMU: device's AMD-Vi unit failed to initialize")?;
+        if sid as u64 >= unit.entries() {
+            return Err("IOMMU: DeviceID beyond AMD-Vi device table");
+        }
+        let slot = st
+            .attached
+            .iter()
+            .position(Option::is_none)
+            .ok_or("IOMMU: too many DMA domains")?;
+        let did = slot as u16 + 1;
+        let dom = st
+            .space
+            .new_domain_fmt(did, AMD_LEVELS, PteFormat::AmdV1)
+            .map_err(DmaError::as_str)?;
+        // Firmware unity-mapped blocks (IVMD) this device must keep reaching.
+        for r in info.unity() {
+            if r.all || (r.devs.start <= sid && sid <= r.devs.end) {
+                let mut a = r.base & !(PAGE - 1);
+                while a <= r.limit {
+                    st.space.map(&dom, a, r.write).map_err(DmaError::as_str)?;
+                    a += PAGE;
+                }
+            }
+        }
+        let q0 = DTE_V
+            | DTE_TV
+            | ((AMD_LEVELS as u64) << 9)
+            | (dom.root & PTE_ADDR_MASK)
+            | DTE_IR
+            | DTE_IW;
+        dte_write(&unit, sid, q0, did);
+        amd_inv_dte(&unit, sid)?;
+        amd_inv_dom(&unit, did)?;
+        amd_sync(&unit)?;
+        st.attached[slot] = Some(Attached { sid, unit: ui, dom });
+        crate::kprintln!(
+            "[rust-kernel] IOMMU: attached {:02x}:{:02x}.{} to domain {did} (AMD-Vi)",
+            dev.bus,
+            dev.dev,
+            dev.func
+        );
+        Ok(true)
+    }
+
+    /// Invalidate `a`'s cached translations and wait for completion.
+    fn flush_attached(st: &State, a: &Attached) -> Result<(), &'static str> {
+        match st.kind {
+            Kind::Vtd => flush(&st.units[a.unit].ok_or("IOMMU: unit gone")?),
+            Kind::Amd => {
+                let u = st.amd[a.unit].ok_or("IOMMU: unit gone")?;
+                amd_inv_dom(&u, a.dom.did)?;
+                amd_sync(&u)
+            }
+        }
+    }
+
+    fn amd_poll_faults(st: &State) -> usize {
+        let mut n = 0;
+        for u in st.amd.iter().flatten() {
+            let mut head = r64(u.base, AMD_EVT_HEAD) & (RING_BYTES - 16);
+            let tail = r64(u.base, AMD_EVT_TAIL) & (RING_BYTES - 16);
+            while head != tail {
+                let lo = mem_r64(u.evt + head);
+                let addr = mem_r64(u.evt + head + 8);
+                let code = (lo >> 60) & 0xf;
+                let sid = lo as u16;
+                crate::kprintln!(
+                    "[rust-kernel] IOMMU fault: sid {:02x}:{:02x}.{} {} addr {:#x} reason {:#x}",
+                    sid >> 8,
+                    (sid >> 3) & 0x1f,
+                    sid & 7,
+                    if (lo >> 32) & (1 << 21) != 0 {
+                        "write"
+                    } else {
+                        "read"
+                    },
+                    addr & PTE_ADDR_MASK,
+                    code
+                );
+                head = (head + 16) % RING_BYTES;
+                n += 1;
+            }
+            w64(u.base, AMD_EVT_HEAD, head);
+            w64(u.base, AMD_STATUS, 0b11);
+        }
+        n
+    }
+
     fn ensure(st: &mut State) {
         if st.phase == Phase::Uninit {
             init(st);
@@ -605,6 +986,9 @@ mod hw {
         let sid = source_id(dev.bus, dev.dev, dev.func);
         if find(&st, sid).is_some() {
             return Ok(true);
+        }
+        if st.kind == Kind::Amd {
+            return amd_attach(&mut st, dev, sid);
         }
         let info = st.dmar.ok_or("IOMMU: missing DMAR")?;
         let ui = info
@@ -669,11 +1053,13 @@ mod hw {
         }
         let a = find(&st, source_id(dev.bus, dev.dev, dev.func))
             .ok_or("IOMMU: DMA map for unattached device")?;
+        if st.amd.iter().flatten().any(|u| u.owns_table_frame(frame)) {
+            return Err(DmaError::Conflict.as_str());
+        }
         st.space
             .map(&a.dom, frame, write)
             .map_err(DmaError::as_str)?;
-        let u = st.units[a.unit].ok_or("IOMMU: unit gone")?;
-        flush(&u)
+        flush_attached(&st, &a)
     }
 
     /// True iff, on return, `dev` can no longer reach `frame`: either no
@@ -690,10 +1076,7 @@ mod hw {
         if !st.space.unmap(&a.dom, frame) {
             return false;
         }
-        match st.units[a.unit] {
-            Some(u) => flush(&u).is_ok(),
-            None => false,
-        }
+        flush_attached(&st, &a).is_ok()
     }
 
     /// Whether `dev`'s domain currently has a translation for `frame`.
@@ -706,6 +1089,13 @@ mod hw {
             .is_some_and(|a| st.space.translate(&a.dom, frame).is_some())
     }
 
+    pub(super) fn kind_name() -> &'static str {
+        match STATE.lock().kind {
+            Kind::Vtd => "VT-d",
+            Kind::Amd => "AMD-Vi",
+        }
+    }
+
     pub(super) fn translates(dev: &PciDevice) -> bool {
         let st = STATE.lock();
         st.phase == Phase::Active && find(&st, source_id(dev.bus, dev.dev, dev.func)).is_some()
@@ -713,6 +1103,9 @@ mod hw {
 
     pub(super) fn poll_faults() -> usize {
         let st = STATE.lock();
+        if st.kind == Kind::Amd {
+            return amd_poll_faults(&st);
+        }
         let mut n = 0;
         for u in st.units.iter().flatten() {
             for i in 0..u.nfr {
@@ -820,6 +1213,14 @@ pub fn translates(dev: &PciDevice) -> bool {
         let _ = dev;
         false
     }
+}
+
+/// "VT-d" or "AMD-Vi": which remapping hardware is in use.
+pub fn kind_name() -> &'static str {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return hw::kind_name();
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    "none"
 }
 
 /// Log and clear recorded DMA remapping faults; returns how many were pending.
@@ -990,8 +1391,14 @@ mod proofs {
             tables: 0,
             max_tables: 8,
         });
-        let a = s.new_domain(1, 3).unwrap();
-        let b = s.new_domain(2, 3).unwrap();
+        // Both hardware formats (VT-d second level and AMD-Vi v1).
+        let fmt = if kani::any() {
+            PteFormat::Vtd
+        } else {
+            PteFormat::AmdV1
+        };
+        let a = s.new_domain_fmt(1, 3, fmt).unwrap();
+        let b = s.new_domain_fmt(2, 3, fmt).unwrap();
         for _ in 0..2 {
             let who: bool = kani::any();
             let frame: u64 = kani::any();
@@ -1019,8 +1426,14 @@ mod proofs {
             tables: 0,
             max_tables: 8,
         });
-        let a = s.new_domain(1, 3).unwrap();
-        let b = s.new_domain(2, 3).unwrap();
+        // Both hardware formats (VT-d second level and AMD-Vi v1).
+        let fmt = if kani::any() {
+            PteFormat::Vtd
+        } else {
+            PteFormat::AmdV1
+        };
+        let a = s.new_domain_fmt(1, 3, fmt).unwrap();
+        let b = s.new_domain_fmt(2, 3, fmt).unwrap();
         let frame: u64 = kani::any();
         let w: bool = kani::any();
         kani::assume(s.map(&a, frame, w).is_ok());

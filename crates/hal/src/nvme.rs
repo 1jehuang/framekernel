@@ -367,8 +367,11 @@ mod driver {
             // writes silently); what matters is that memory stayed untouched
             // and the remapping hardware recorded the blocked access.
             let _ = res;
-            if touched || faults == 0 {
+            if touched {
                 return Err("IOMMU did not block NVMe DMA to an unmapped frame");
+            }
+            if faults == 0 {
+                return Err("IOMMU blocked NVMe DMA but recorded no fault");
             }
             Ok(faults)
         }
@@ -445,7 +448,8 @@ pub fn selftest(dev: &PciDevice) -> Result<[u8; 20], &'static str> {
         if crate::iommu::translates(dev) {
             let faults = ctrl.unmapped_dma_probe()?;
             crate::kprintln!(
-                "[rust-kernel] IOMMU ok: VT-d blocked NVMe DMA to unmapped frame ({faults} fault(s) recorded)"
+                "[rust-kernel] IOMMU ok: {} blocked NVMe DMA to unmapped frame ({faults} fault(s) recorded)",
+                crate::iommu::kind_name()
             );
         }
 
