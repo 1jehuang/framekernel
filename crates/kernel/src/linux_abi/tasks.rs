@@ -817,6 +817,19 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     let pns = s.parked.get(&parent).map(|p| p.proc.task.ns);
     let seen = seen_by_parent(pns, cur);
     s.zombies.push((parent, pid, status, seen));
+    // SIGCHLD to a parent that catches it (tokio's child reaper without
+    // pidfd); default/ignored SIGCHLD is discarded like Linux.
+    if let Some(p) = s.parked.get_mut(&parent) {
+        let h = p.proc.sigact.get(16).map_or(signal::SIG_DFL, |a| a.handler);
+        if h != signal::SIG_DFL && h != signal::SIG_IGN {
+            p.proc.post_signal(17, None);
+            let in_vfork = p.proc.task.vfork_parent.is_some();
+            if !in_vfork && s.rq.is_blocked((parent, 0)) {
+                s.rq.remove((parent, 0));
+                s.rq.enqueue((parent, 0));
+            }
+        }
+    }
     let root = s.root.unwrap_or(parent);
     for p in s.parked.values_mut() {
         if p.proc.task.parent == pid {

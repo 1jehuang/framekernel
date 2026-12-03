@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use hal::mm::{self, SpinLock};
 use hal::paging::{self, PageFlags};
 use hal::syscall::{self, SyscallAction, SyscallArgs};
-use hal::{uaccess, PAGE_SIZE};
+use hal::{PAGE_SIZE, uaccess};
 
 use crate::filedata::FileData;
 use crate::rng::SandboxRng;
@@ -1270,10 +1270,15 @@ impl ProcessContext {
         {
             use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
             static T: AtomicU64 = AtomicU64::new(0);
-            if args.nr == 0 && args.a1 == 0 && ret > 0 {
-                T.store(600, Relaxed);
+            if args.nr == 0 && args.a1 == 0 && ret > 150 {
+                T.store(6000, Relaxed);
             }
-            if T.load(Relaxed) > 0 && args.nr != 435 {
+            if T.load(Relaxed) > 0
+                && !matches!(
+                    args.nr,
+                    435 | 232 | 9 | 10 | 12 | 21 | 257 | 262 | 5 | 13 | 14 | 102 | 104 | 107 | 108
+                )
+            {
                 T.fetch_sub(1, Relaxed);
                 hal::kprintln!(
                     "[jtrace] pid={} tid={} nr={} a1={:#x} a2={:#x} a3={:#x} ret={}",
@@ -2002,11 +2007,7 @@ impl ProcessContext {
             }
             p += PAGE_SIZE;
         }
-        if hole {
-            -ENOMEM
-        } else {
-            0
-        }
+        if hole { -ENOMEM } else { 0 }
     }
 
     fn sys_writev(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
@@ -2593,6 +2594,34 @@ impl ProcessContext {
                 // F_SETFL: O_NONBLOCK reaches pipes, eventfds and local sockets.
                 let _ = self.set_pipe_nonblocking(fd, arg & 0o4000 != 0);
                 0
+            }
+            3 => {
+                // F_GETFL: access mode (+ O_NONBLOCK); stdio's fdopen checks it.
+                let nb = 0o4000;
+                match self.fds[fd].as_ref().expect("checked") {
+                    FdEntry::File { writable, .. } => {
+                        if *writable {
+                            2
+                        } else {
+                            0
+                        }
+                    }
+                    FdEntry::PipeRead(p) => {
+                        if p.lock().read_nonblocking {
+                            nb
+                        } else {
+                            0
+                        }
+                    }
+                    FdEntry::PipeWrite(p) => 1 | if p.lock().write_nonblocking { nb } else { 0 },
+                    FdEntry::ConsoleOut => 1,
+                    FdEntry::EventFd(e) => 2 | if e.lock().nonblocking { nb } else { 0 },
+                    FdEntry::Local(s) => {
+                        let on = s.nonblocking.load(core::sync::atomic::Ordering::Relaxed);
+                        2 | if on { nb } else { 0 }
+                    }
+                    _ => 2,
+                }
             }
             _ => 0,
         }
@@ -4329,7 +4358,7 @@ fn raise_alarm(p: &mut ProcessContext) {
 /// the unslept time in `*rem` (relative sleeps), or a transparent restart
 /// (untimed futex under SA_RESTART). `None` means block as usual.
 pub(super) fn signal_interrupt(args: &SyscallArgs, timed: bool) -> Option<SyscallAction> {
-    use crate::timedwait::{on_signal, OnSignal};
+    use crate::timedwait::{OnSignal, on_signal};
     let mut guard = CURRENT_PROC.lock();
     let proc = guard.as_mut()?;
     raise_alarm(proc);
