@@ -263,12 +263,21 @@ impl<T> SpinLock<T> {
     }
 
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        let mut spins: u32 = 0;
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             core::hint::spin_loop();
+            // A CPU spinning here (often with interrupts off) may be the very
+            // CPU a shootdown initiator holding this lock is waiting on: answer
+            // pending TLB requests so the initiator cannot time out on us.
+            // Pinned usercopies still never answer (`service_pending`).
+            spins = spins.wrapping_add(1);
+            if spins % 256 == 0 {
+                crate::tlb::service_pending();
+            }
         }
         SpinLockGuard { lock: self }
     }

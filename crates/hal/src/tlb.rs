@@ -466,9 +466,18 @@ pub fn flush_all_cpus_scoped(user_only: bool) -> bool {
 /// waiting for an AP's Ring 3 job), so the AP's shootdowns still complete.
 pub fn service_pending() {
     let me = self_index();
-    let w = X86Waiter { me, guard: None };
-    if w.pending() && !w.pinned() {
-        respond(&mut X86Responder, me);
+    let mut w = X86Waiter { me, guard: None };
+    spin_wait_step(&mut w);
+}
+
+/// One poll from any busy-wait loop that may run with interrupts off (the
+/// contended `SpinLock::lock` loop, BSP waits): answer a request addressed to
+/// this CPU unless it is inside a pinned usercopy. Without this, a CPU spinning
+/// on a lock held by the initiator never acknowledges and the shootdown times
+/// out (frame leaked).
+pub fn spin_wait_step<W: Waiter>(w: &mut W) {
+    if !w.pinned() && w.pending() {
+        w.answer();
     }
 }
 
@@ -1162,5 +1171,113 @@ mod tso_proofs {
             }
             c += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod spin_wait_tests {
+    use super::*;
+    use core::cell::RefCell;
+
+    /// Two CPUs: 0 initiates while holding some kernel lock; 1 spins on that
+    /// lock with interrupts off, so IPIs are never delivered to it. Its only
+    /// chance to acknowledge is the poll in its lock loop (`spin_wait_step`),
+    /// which runs whenever the initiator relaxes.
+    struct Cpus {
+        req: u64,
+        ack: [u64; 2],
+        cached: [bool; 2],
+        pinned: bool,
+        /// CPU 1's lock loop polls `spin_wait_step` (the fix).
+        polls: bool,
+    }
+
+    struct Init<'a>(&'a RefCell<Cpus>);
+    struct Spinner<'a>(&'a RefCell<Cpus>);
+
+    impl Initiator for Init<'_> {
+        fn cpus(&self) -> usize {
+            2
+        }
+        fn self_index(&self) -> usize {
+            0
+        }
+        fn is_target(&self, _cpu: usize) -> bool {
+            true
+        }
+        fn local_flush(&mut self, _va: u64) {
+            self.0.borrow_mut().cached[0] = false;
+        }
+        fn publish(&mut self, generation: u64) {
+            self.0.borrow_mut().req = generation;
+        }
+        fn send_ipi(&mut self, _cpu: usize) {
+            // CPU 1 has interrupts off: the IPI stays pending, never handled.
+        }
+        fn acked(&self, cpu: usize) -> u64 {
+            self.0.borrow().ack[cpu]
+        }
+        fn relax(&mut self) {
+            if self.0.borrow().polls {
+                spin_wait_step(&mut Spinner(self.0));
+            }
+        }
+    }
+
+    impl Waiter for Spinner<'_> {
+        fn try_acquire(&mut self) -> bool {
+            false
+        }
+        fn pinned(&self) -> bool {
+            self.0.borrow().pinned
+        }
+        fn pending(&self) -> bool {
+            let s = self.0.borrow();
+            s.ack[1] < s.req
+        }
+        fn answer(&mut self) {
+            let mut s = self.0.borrow_mut();
+            // `respond`: read the generation, flush, then acknowledge it.
+            let g = s.req;
+            s.cached[1] = false;
+            s.ack[1] = g;
+        }
+    }
+
+    fn run(polls: bool, pinned: bool) -> (bool, Cpus) {
+        let cpus = RefCell::new(Cpus {
+            req: 0,
+            ack: [0; 2],
+            cached: [true; 2],
+            pinned,
+            polls,
+        });
+        let mut generation = 0;
+        let ok = shootdown(&mut generation, &mut Init(&cpus), 0x4000, 1000);
+        (ok, cpus.into_inner())
+    }
+
+    #[test]
+    fn lock_spinner_with_irqs_off_acks_via_poll() {
+        let (ok, s) = run(true, false);
+        assert!(ok, "spinner must acknowledge from its lock loop");
+        assert!(!s.cached[1], "acknowledged CPU must have flushed");
+    }
+
+    #[test]
+    fn without_poll_lock_spinner_times_out() {
+        // The SMP3b failure: "TLB shootdown: CPU did not acknowledge".
+        let (ok, s) = run(false, false);
+        assert!(!ok);
+        assert_eq!(s.ack[1], 0);
+    }
+
+    #[test]
+    fn pinned_spinner_never_acks() {
+        // Mid-usercopy through the old translation: leaking beats acking.
+        let (ok, s) = run(true, true);
+        assert!(!ok);
+        assert_eq!(s.ack[1], 0);
+        assert!(s.cached[1]);
     }
 }
