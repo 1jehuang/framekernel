@@ -290,6 +290,8 @@ pub struct ProcessContext {
     active_tid: u64,
     active_clear_tid: u64,
     runnable: VecDeque<SavedThread>,
+    /// Sibling threads parked in an untimed `FUTEX_WAIT`, keyed by uaddr.
+    futex_parked: Vec<(u64, SavedThread)>,
     /// Scheduler task metadata (parent, PML4, timed wait).
     task: tasks::TaskMeta,
     /// `rt_sigaction` dispositions, index `sig - 1`.
@@ -459,6 +461,7 @@ impl ProcessContext {
             active_tid: pid as u64,
             active_clear_tid: 0,
             runnable: VecDeque::new(),
+            futex_parked: Vec::new(),
             task: tasks::TaskMeta::default(),
             wbuf: None,
             sigact: alloc::vec![crate::signal::SigAction::default(); 64].into_boxed_slice(),
@@ -1777,9 +1780,28 @@ impl ProcessContext {
                 }
                 0
             }
-            FUTEX_WAKE | FUTEX_WAKE_BITSET => self.threads.futex_wake(uaddr, val as usize) as i64,
+            FUTEX_WAKE | FUTEX_WAKE_BITSET => {
+                let n = self.threads.futex_wake(uaddr, val as usize);
+                (n + self.wake_parked(uaddr, (val as usize).saturating_sub(n))) as i64
+            }
             _ => -ENOSYS,
         }
+    }
+
+    /// Move up to `max` threads parked on `uaddr` back to the run list.
+    fn wake_parked(&mut self, uaddr: u64, max: usize) -> usize {
+        let mut woken = 0;
+        let mut i = 0;
+        while i < self.futex_parked.len() && woken < max {
+            if self.futex_parked[i].0 == uaddr {
+                let (_, t) = self.futex_parked.remove(i);
+                self.runnable.push_back(t);
+                woken += 1;
+            } else {
+                i += 1;
+            }
+        }
+        woken
     }
 
     fn sys_epoll_create1(&mut self) -> i64 {
@@ -3085,6 +3107,11 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     if crate::syscall_policy::is_denied(args.nr) {
         return SyscallAction::Return(-ENOSYS);
     }
+    if !tasks::is_wait_nr(args.nr)
+        || (args.nr == SYS_FUTEX && args.a2 & 0x7f != 0 && args.a2 & 0x7f != 9)
+    {
+        tasks::PROGRESS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
     // glibc fork uses SIGCHLD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID.
     if args.nr == SYS_FORK || (args.nr == SYS_CLONE && args.a1 == 0x0120_0011 && args.a2 == 0) {
         return tasks::fork_process(if args.nr == SYS_CLONE {
@@ -3147,7 +3174,49 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                     _ => false,
                 };
             if is_read && !retry_read {
+                tasks::PROGRESS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return proc.dispatch(args);
+            }
+            // Untimed FUTEX_WAIT with a runnable sibling: park this thread on
+            // the futex instead of spin-rotating until a timer tick.
+            if args.nr == SYS_FUTEX && args.a4 == 0 && !proc.runnable.is_empty() {
+                let mut cur = [0u8; 4];
+                if let Err(e) = proc.copy_in(args.a1, &mut cur) {
+                    return SyscallAction::Return(e);
+                }
+                if u32::from_le_bytes(cur) != args.a3 as u32 {
+                    return SyscallAction::Return(-EAGAIN);
+                }
+                let next = proc.runnable.pop_front().expect("nonempty");
+                let mut regs = hal::syscall::current_user_regs();
+                regs.rax = 0;
+                let t = SavedThread {
+                    tid: proc.active_tid,
+                    regs,
+                    child_tidptr: proc.active_clear_tid,
+                    flags: if proc.active_clear_tid != 0 {
+                        0x0020_0000
+                    } else {
+                        0
+                    },
+                };
+                proc.futex_parked.push((args.a1, t));
+                proc.active_tid = next.tid;
+                proc.active_clear_tid = if (next.flags & 0x0020_0000) != 0 {
+                    next.child_tidptr
+                } else {
+                    0
+                };
+                return SyscallAction::SwitchThread(next.regs);
+            }
+            // Every thread is only waiting: block the process instead of
+            // rotating until the next timer tick.
+            if (retry_read || args.nr == SYS_FUTEX)
+                && !proc.runnable.is_empty()
+                && tasks::idle_rotation(proc)
+            {
+                drop(guard);
+                return tasks::block_process_and_retry(args.nr, &[tasks::IO]);
             }
             if let Some(next) = proc.runnable.pop_front() {
                 let mut cur_regs = hal::syscall::current_user_regs();
@@ -3188,6 +3257,8 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         if let Some(proc) = guard.as_mut() {
             if proc.active_clear_tid != 0 {
                 let _ = proc.copy_out(proc.active_clear_tid, &0i32.to_le_bytes());
+                let tid_addr = proc.active_clear_tid;
+                proc.wake_parked(tid_addr, usize::MAX);
             }
             if let Some(next) = proc.runnable.pop_front() {
                 proc.active_tid = next.tid;

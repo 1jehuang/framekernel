@@ -67,6 +67,18 @@ for marker in \
     exit 1
   fi
 done
+# Scheduler regression guard: a blocked task must switch away at once, not
+# spin until the 4 ms tick. Spinning shows up as idle~ cycles and preempts.
+for w in build 20-cargo-test 30-cargo-vendor-test; do
+  line=$(grep -F "[bench-summary] $w n=" "$SERIAL_LOG" | head -n1)
+  med=$(sed -E 's/.* med=([0-9]+).*/\1/' <<<"$line")
+  idle=$(sed -E 's/.* idle~=([0-9]+).*/\1/' <<<"$line")
+  pre=$(sed -nE 's/.* preempts=([0-9]+).*/\1/p' <<<"$line")
+  if [[ -z "$med" || -z "$idle" ]] || (( idle * 20 > med )) || (( ${pre:-0} > 60 )); then
+    echo "Scheduler regression: $w idle~=$idle of $med cyc, preempts=${pre:-?}" >&2
+    exit 1
+  fi
+done
 if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
   grep -Fq 'Jcode acceptance: offline build and version smoke test passed' "$SERIAL_LOG"
   grep -Fq 'Jcode acceptance: exec-worker bash/git/rg tool workflow passed' "$SERIAL_LOG"

@@ -34,6 +34,10 @@ pub(super) fn alloc_pid() -> i64 {
 #[derive(Default)]
 pub(super) struct TaskMeta {
     pub parent: i64,
+    /// `PROGRESS` value at the last idle thread rotation, and how many idle
+    /// rotations happened since (see [`idle_rotation`]).
+    pub rot_mark: u64,
+    pub rot_count: u32,
     /// This task's PML4 (0 until the session adopts the root task).
     pub pml4: u64,
     /// Whether exit must destroy `pml4` (false for the root's caller-owned
@@ -73,6 +77,43 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     preempts: 0,
     switches: 0,
 });
+
+/// Bumped by every syscall that is not a pure wait/retry, so a process
+/// whose threads only rotate between waits can be detected.
+pub(super) static PROGRESS: AtomicU64 = AtomicU64::new(0);
+
+/// Waits and clock reads that make no progress on their own.
+pub(super) fn is_wait_nr(nr: u64) -> bool {
+    matches!(
+        nr,
+        SYS_FUTEX
+            | SYS_READ
+            | SYS_RECVFROM
+            | SYS_SCHED_YIELD
+            | SYS_CLOCK_GETTIME
+            | SYS_POLL
+            | SYS_PPOLL
+            | SYS_EPOLL_WAIT
+            | SYS_EPOLL_PWAIT
+    )
+}
+
+/// Record an idle thread rotation; `true` once every sibling has had a turn
+/// without any progress syscall, i.e. all threads are waiting and the whole
+/// process should block instead of spinning until the next timer tick.
+pub(super) fn idle_rotation(proc: &mut ProcessContext) -> bool {
+    let p = PROGRESS.load(Ordering::Relaxed);
+    if proc.task.rot_mark != p {
+        proc.task.rot_mark = p;
+        proc.task.rot_count = 0;
+    }
+    proc.task.rot_count += 1;
+    if proc.task.rot_count as usize > proc.runnable.len() + 1 {
+        proc.task.rot_count = 0;
+        return true;
+    }
+    false
+}
 
 /// Monotonic nanoseconds from the invariant TSC.
 pub(crate) fn now_ns() -> u64 {
@@ -168,12 +209,33 @@ fn switch_out(
 
 /// Block the caller on `on` and re-issue syscall `nr` when woken.
 pub(super) fn block_and_retry(nr: u64, on: &[WaitOn], deadline: Option<u64>) -> SyscallAction {
+    block_and_retry_inner(nr, on, deadline, true)
+}
+
+/// [`block_and_retry`] that blocks the whole process even if siblings are
+/// queued (they are all waiting too).
+pub(super) fn block_process_and_retry(nr: u64, on: &[WaitOn]) -> SyscallAction {
+    block_and_retry_inner(nr, on, None, false)
+}
+
+fn block_and_retry_inner(
+    nr: u64,
+    on: &[WaitOn],
+    deadline: Option<u64>,
+    rotate: bool,
+) -> SyscallAction {
     let mut regs = hal::syscall::current_user_regs();
     regs.rcx -= 2;
     regs.rax = nr;
     // A sibling thread can run: rotate within the process instead.
-    if let Some(a) = rotate_thread(regs) {
-        return a;
+    let spinning = CURRENT_PROC
+        .lock()
+        .as_mut()
+        .is_some_and(|p| !p.runnable.is_empty() && idle_rotation(p));
+    if rotate && !spinning {
+        if let Some(a) = rotate_thread(regs) {
+            return a;
+        }
     }
     match switch_out(regs, Some((on, deadline)), false) {
         Some((r, pml4)) => SyscallAction::SwitchTask { regs: r, pml4 },
