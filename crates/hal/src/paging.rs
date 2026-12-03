@@ -106,6 +106,8 @@ mod x86_64 {
 
     #[inline]
     pub(super) unsafe fn write_cr3(pml4_phys: u64) {
+        // Shootdown scope: mark this CPU before it can cache a user root.
+        crate::tlb::note_cr3(pml4_phys & ADDR_MASK);
         // SAFETY: Caller guarantees `pml4_phys` is a valid, 4 KiB-aligned PML4 table.
         unsafe {
             asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
@@ -117,7 +119,24 @@ mod x86_64 {
     /// the old frame must then never be released.
     #[inline]
     pub fn flush_tlb(vaddr: u64) -> bool {
-        crate::tlb::flush_page(vaddr)
+        crate::tlb::flush_page_scoped(vaddr, user_scope(vaddr))
+    }
+
+    /// `vaddr` is in a user root's private half (PML4 slots 1..256, never
+    /// shared with the kernel root) and the active root is a user root.
+    #[inline]
+    fn user_scope(vaddr: u64) -> bool {
+        let k = crate::tlb::kernel_root();
+        (1u64 << 39..1u64 << 47).contains(&vaddr) && k != 0 && read_cr3() != k
+    }
+
+    /// Batched full flush for changes confined to the active user root's user half.
+    fn flush_active_user_cpus(start: u64, pages: u64) -> bool {
+        let end = pages
+            .checked_mul(PAGE_SIZE)
+            .and_then(|len| start.checked_add(len))
+            .unwrap_or(u64::MAX);
+        crate::tlb::flush_all_cpus_scoped(user_scope(start) && end <= 1u64 << 47)
     }
 
     fn enable_nxe() {
@@ -158,6 +177,7 @@ mod x86_64 {
             );
             // Reserve PML4 slot 1 (0x0000_0080_0000_0000..0x0000_0100_0000_0000) cleanly for Ring 3.
             *(new_frame.addr as *mut u64).add(1) = 0;
+            crate::tlb::set_kernel_root(new_frame.addr);
             write_cr3(new_frame.addr);
         }
         new_frame.addr
@@ -286,7 +306,8 @@ mod x86_64 {
         }
         // Paging-structure caches on other CPUs may still reference these
         // tables: free nothing until every CPU acknowledged a full flush.
-        if !crate::tlb::flush_all_cpus() {
+        let user_root = root != crate::tlb::kernel_root() && crate::tlb::kernel_root() != 0;
+        if !crate::tlb::flush_all_cpus_scoped(user_root) {
             return Err("TLB shootdown not acknowledged; address space leaked");
         }
         fn free_level(table: u64, level: usize) {
@@ -347,7 +368,7 @@ mod x86_64 {
                     .iter()
                     .fold(true, |ok, &(va, _)| flush_tlb(va) && ok)
             } else {
-                crate::tlb::flush_all_cpus()
+                flush_active_user_cpus(start, pages)
             };
             if ok {
                 for &(_, e) in &cleared[..n] {
@@ -413,7 +434,7 @@ mod x86_64 {
                     .iter()
                     .fold(true, |ok, &(va, _, _)| flush_tlb(va) && ok)
             } else {
-                crate::tlb::flush_all_cpus()
+                flush_active_user_cpus(start, pages)
             };
             if ok {
                 for &(va, e, broken) in &touched[..n] {

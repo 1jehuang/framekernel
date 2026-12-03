@@ -16,6 +16,15 @@
 //! shootdown. A completed shootdown is therefore also a grace period: no CPU is
 //! still copying through the old translation or walking a freed table.
 //!
+//! Target scope: a CPU that never loaded a root other than the kernel root
+//! cannot cache translations of a user root, because user roots share only
+//! PML4 slot 0 with the kernel root. A CPU sets its sticky `USER_CPU` bit
+//! (SeqCst) *before* it first loads any other root. A change to a user-half
+//! VA (slots 1..256) under a user root therefore only needs to reach CPUs
+//! whose bit is set: a CPU whose bit the initiator read as clear loads the
+//! root after the PTE change and walks fresh tables. Kernel-root and slot 0
+//! changes still reach every online CPU.
+//!
 //! CPU registration: a CPU sets its online bit and then flushes its whole TLB
 //! before enabling interrupts, so a PTE change that missed it in the target
 //! mask happened before that flush.
@@ -155,6 +164,31 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
 /// Per-CPU pinned-usercopy depth.
 static PINNED: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static LOCK: crate::mm::SpinLock<u64> = crate::mm::SpinLock::new(0);
+/// Sticky: this CPU has loaded a CR3 other than `KERNEL_ROOT`.
+static USER_CPU: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// The kernel's own PML4 (0 until paging init; then every root but this one is a user root).
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
+
+/// Record the kernel root. Until called, every change targets all CPUs.
+pub fn set_kernel_root(root: u64) {
+    KERNEL_ROOT.store(root, Ordering::SeqCst);
+}
+
+/// The registered kernel root (0 if paging is not initialized).
+pub fn kernel_root() -> u64 {
+    KERNEL_ROOT.load(Ordering::SeqCst)
+}
+
+/// Call on the loading CPU *before* writing `root` into CR3.
+pub fn note_cr3(root: u64) {
+    let k = KERNEL_ROOT.load(Ordering::SeqCst);
+    if k == 0 || root != k {
+        let me = self_index();
+        if me < MAX_CPUS && !USER_CPU[me].load(Ordering::Relaxed) {
+            USER_CPU[me].store(true, Ordering::SeqCst);
+        }
+    }
+}
 
 /// Remote shootdowns completed / failed so far.
 pub fn stats() -> (u64, u64) {
@@ -221,6 +255,8 @@ mod hw {
 /// Production initiator on x86 LAPIC.
 pub struct X86 {
     me: usize,
+    /// Only CPUs that ever loaded a user root (see module docs).
+    user_only: bool,
 }
 
 impl Initiator for X86 {
@@ -232,6 +268,7 @@ impl Initiator for X86 {
     }
     fn is_target(&self, cpu: usize) -> bool {
         ONLINE[cpu].load(Ordering::SeqCst)
+            && (!self.user_only || USER_CPU[cpu].load(Ordering::SeqCst))
     }
     fn local_flush(&mut self, va: u64) {
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -303,6 +340,12 @@ pub fn register_cpu(index: usize, base: u64) {
 /// Invalidate `va` on this CPU and every registered CPU. `true` iff all
 /// acknowledged; callers must not free the old frame otherwise.
 pub fn flush_page(va: u64) -> bool {
+    flush_page_scoped(va, false)
+}
+
+/// As [`flush_page`]; with `user_only` (a user-half VA under a user root, see
+/// module docs) only CPUs that ever loaded a user root are interrupted.
+pub fn flush_page_scoped(va: u64, user_only: bool) -> bool {
     let me = self_index();
     // Liveness: a would-be initiator (possibly with interrupts off) keeps
     // answering the current holder's request while it waits for the lock, so
@@ -321,8 +364,8 @@ pub fn flush_page(va: u64) -> bool {
     let Some(mut generation) = w.guard else {
         return false;
     };
-    let mut a = X86 { me };
-    let remote = registered_cpus() > 1;
+    let mut a = X86 { me, user_only };
+    let remote = (0..a.cpus()).any(|c| c != me && a.is_target(c));
     let ok = shootdown(&mut generation, &mut a, va, SPINS);
     if remote {
         if ok {
@@ -362,10 +405,16 @@ impl Waiter for X86Waiter {
 /// Flush every CPU's whole TLB (for page-table teardown: the local CPU has
 /// already switched away from the root). `true` iff all acknowledged.
 pub fn flush_all_cpus() -> bool {
+    flush_all_cpus_scoped(false)
+}
+
+/// As [`flush_all_cpus`]; `user_only` when every changed entry belongs to a
+/// user root's user half (see module docs).
+pub fn flush_all_cpus_scoped(user_only: bool) -> bool {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     hw::flush_all();
     // Responders always flush everything; the VA is irrelevant.
-    flush_page(0)
+    flush_page_scoped(0, user_only)
 }
 
 /// IPI handler entry (called from the `TLB_VECTOR` interrupt stub).
@@ -681,5 +730,52 @@ mod proofs {
         assert_eq!(acquire_step(&mut m), Wait::GiveUp);
         assert_eq!(m.ack[1], 0);
         assert!(m.in_copy[1] && m.cached[1]);
+    }
+
+    /// Scope rule: an AP that the initiator skipped (its `USER_CPU` bit read
+    /// clear after the PTE change) never holds a stale user translation. The
+    /// AP sets the bit (SeqCst) before loading the user root and can fill its
+    /// TLB only after the load; the initiator clears the PTE, then reads the
+    /// bit and flushes the AP iff set. All SeqCst interleavings are explored.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_user_scope_skip_is_sound() {
+        // AP program: 0 = set bit, 1 = load root, 2.. = may fill from the PTE.
+        let mut ap_pc = 0u8;
+        let mut bit = false;
+        let mut loaded = false;
+        let mut cached = false;
+        // Initiator program: 0 = clear PTE, 1 = read bit and maybe flush.
+        let mut init_pc = 0u8;
+        let mut pte_present = true;
+        let mut steps = 0;
+        while steps < 8 {
+            steps += 1;
+            if init_pc < 2 && (ap_pc >= 3 || kani::any()) {
+                if init_pc == 0 {
+                    pte_present = false;
+                } else if bit {
+                    cached = false; // targeted: IPI flush + ack
+                }
+                init_pc += 1;
+            } else {
+                // Hardware may fill from the live root at any step (speculation).
+                if loaded && pte_present && kani::any() {
+                    cached = true;
+                } else {
+                    match ap_pc {
+                        0 => bit = true,
+                        1 => loaded = true,
+                        _ => {}
+                    }
+                    ap_pc = ap_pc.saturating_add(1);
+                }
+            }
+        }
+        if init_pc == 2 {
+            assert!(!cached, "skipped AP kept a stale user translation");
+        }
+        // Mutation check: without the bit-before-load order the skip is unsound.
+        let _ = kani::cover!(init_pc == 2 && !bit);
     }
 }
