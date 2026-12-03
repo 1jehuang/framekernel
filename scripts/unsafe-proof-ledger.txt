@@ -4,6 +4,6 @@
 # `@proves_module:<module>` on a harness that calls production code, nor listed
 # here. Listing a module here is an explicit admission, not an exemption.
 # Remove the line once a real harness lands.
-e1000: QEMU-only NIC; MMIO/DMA ring code has no harness. Not used on AWS.
-lib: COM1 port I/O and QEMU exit; only constant arithmetic was ever "proved".
-syscall: naked entry/exit asm, MSR writes, handler transmute; Kani cannot model asm. Selector/RFLAGS/return-state logic is proved in privilege.rs.
+e1000: QEMU-only NIC (run-qemu-net.sh); MMIO/DMA ring code has no harness. Never probed on AWS (ENA). Out of P0 metal scope; must not ship enabled on metal.
+lib: four asm instructions (out/in/hlt) on constant ports COM1 0x3F8..0x3FD and isa-debug-exit 0xF4; no data-dependent logic to prove. Trusted.
+syscall: naked entry/exit asm, MSR writes, handler transmute; Kani cannot model asm. Return-state logic proved (plan_sysret, privilege.rs); asm text audited by host tests (frame layout, pop/push mirror, stack switch, GPR scrub), not proved.

@@ -960,3 +960,48 @@ themselves, which remain trusted:
 Still `UNPROVED` in the ledger: `e1000` (QEMU-only), `lib` (COM1/`isa-debug-exit`
 port I/O, no logic) and `syscall` (naked entry/exit asm; selector/RFLAGS logic is
 proved in `privilege`).
+
+### `protect_range` shared leaves and the syscall asm boundary (December 3, 2026)
+
+**`paging::proofs::prove_protect_range_never_makes_shared_leaf_writable`** (boar
+ca7f275). The per-page body of `protect_range` is now the generic
+`walk::protect_page_in`, which the harness calls directly. Starting from a
+`FLAG_SHARED` leaf (read-only, as `map_4k_shared` requires), for any requested
+flags the leaf is never writable afterwards. A write request unmaps it and
+reports `broken` for CoW; any other request keeps the frame and the shared bit.
+Mutation checks: dropping the shared check fails ("shared leaf became
+writable"), and so does dropping the new flag pre-check. **Found a bug:**
+`protect_range` unmapped first and ignored a failed reinstall, so flags
+`checked_leaf_4k` refuses (W^X, unsupported bits) silently dropped the page and
+leaked a private frame. Flags are now validated before anything is unmapped,
+and a refused request leaves the mapping untouched. The `mprotect` caller only
+passes `USER_RX`/`USER_RW` today, so no userspace path triggered it.
+
+**Syscall entry/exit asm (trust boundary, audited, not proved).** Kani cannot
+execute `naked_asm!`. Two host tests parse the asm text that is actually
+assembled (via `include_str!`) and check it against the Rust types:
+- `syscall_entry_asm_matches_frame_and_restores_user_state` checks the
+  following:
+  - The stack switch is the first instruction.
+  - The 15 pushes produce exactly the `offset_of!` layout of `SyscallFrame`.
+  - The pops mirror the pushes, with only RAX skipped (it holds the return value).
+  - FXSAVE/FXRSTOR bracket the 520-byte area, and `rdi`/`rsi` point at the
+    frame and FX area.
+  - The user RSP is reloaded only right before `sysretq`.
+  - The call is 16-byte aligned at every entry depth.
+- `enter_and_exit_asm_mirror_and_scrub_kernel_registers` checks the following:
+  - `exit_to_kernel` pops the callee-saved registers in the exact reverse of
+    the trampoline's pushes.
+  - Both sides use the same FX area.
+  - The iretq frame is SS, RSP, RFLAGS, CS, RIP with RPL-3 selectors.
+  - All 15 GPRs are zeroed right before `iretq`, so no kernel value reaches Ring 3.
+
+What remains trusted: CPU semantics of `syscall`/`sysretq`/`iretq`, MSR values
+(the STAR/FMASK constants are proved in `privilege`), and the `HANDLER_FN`
+transmute (only ever stored from a `SyscallHandler`).
+
+**Ledger, final state.** The 3 remaining entries are documented trust
+boundaries, not missing proofs:
+- `lib`: 4 constant-port instructions.
+- `syscall`: asm, audited as described above.
+- `e1000`: QEMU-only and never probed on metal, so out of P0 scope.

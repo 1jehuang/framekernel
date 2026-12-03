@@ -660,6 +660,155 @@ mod tests {
         assert_eq!((8_i32 - 6 * 8 - 520).rem_euclid(16), 0);
     }
 
+    /// Instructions of the naked function `name`, read from this file's source,
+    /// so the audit checks the asm that is actually assembled.
+    fn naked_asm_of(name: &str) -> std::vec::Vec<std::string::String> {
+        let src = include_str!("syscall.rs");
+        let start = src
+            .find(&std::format!("unsafe extern \"sysv64\" fn {name}("))
+            .expect("naked fn");
+        let body = &src[start..];
+        let body = &body[body.find("naked_asm!(").unwrap()..];
+        let body = &body[..body.find("\n        );").unwrap()];
+        body.lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                let l = l.strip_prefix('"')?;
+                Some(l[..l.find('"')?].to_string())
+            })
+            .collect()
+    }
+
+    fn regs(insns: &[std::string::String], op: &str) -> std::vec::Vec<std::string::String> {
+        insns
+            .iter()
+            .filter_map(|i| i.strip_prefix(op).map(|r| r.trim().to_string()))
+            .collect()
+    }
+
+    const FRAME_FIELDS: [&str; 15] = [
+        "r15", "r14", "r13", "r12", "rbp", "rbx", "r11", "rcx", "r9", "r8", "r10", "rdx", "rsi",
+        "rdi", "rax",
+    ];
+
+    fn frame_offset(f: &str) -> usize {
+        match f {
+            "r15" => offset_of!(SyscallFrame, r15),
+            "r14" => offset_of!(SyscallFrame, r14),
+            "r13" => offset_of!(SyscallFrame, r13),
+            "r12" => offset_of!(SyscallFrame, r12),
+            "rbp" => offset_of!(SyscallFrame, rbp),
+            "rbx" => offset_of!(SyscallFrame, rbx),
+            "r11" => offset_of!(SyscallFrame, r11),
+            "rcx" => offset_of!(SyscallFrame, rcx),
+            "r9" => offset_of!(SyscallFrame, r9),
+            "r8" => offset_of!(SyscallFrame, r8),
+            "r10" => offset_of!(SyscallFrame, r10),
+            "rdx" => offset_of!(SyscallFrame, rdx),
+            "rsi" => offset_of!(SyscallFrame, rsi),
+            "rdi" => offset_of!(SyscallFrame, rdi),
+            "rax" => offset_of!(SyscallFrame, rax),
+            _ => panic!("unknown {f}"),
+        }
+    }
+
+    /// Trust-boundary audit of `syscall_entry`: the push order yields exactly
+    /// the `SyscallFrame` layout dispatch reads, pops mirror pushes (RAX is the
+    /// only register not restored, it carries the return value), the stack is
+    /// switched before any push and back to the user RSP only right before
+    /// `sysretq`, FXSAVE/the call are 16-byte aligned, and `rdi` points at the frame.
+    #[test]
+    fn syscall_entry_asm_matches_frame_and_restores_user_state() {
+        let a = naked_asm_of("syscall_entry");
+        assert_eq!(a[0], "mov [rip + SYSCALL_USER_RSP], rsp");
+        assert_eq!(a[1], "mov rsp, [rip + SYSCALL_KERNEL_RSP]");
+        let pushes = regs(&a, "push ");
+        assert_eq!(pushes.len(), 15);
+        assert_eq!(size_of::<SyscallFrame>(), 15 * 8);
+        // The last push lands at the lowest address (offset 0).
+        for (k, r) in pushes.iter().enumerate() {
+            assert_eq!(frame_offset(r), (14 - k) * 8, "slot of {r}");
+        }
+        let mut sorted = pushes.clone();
+        sorted.sort();
+        let mut want: std::vec::Vec<_> = FRAME_FIELDS.iter().map(|s| s.to_string()).collect();
+        want.sort();
+        assert_eq!(sorted, want);
+        let pops = regs(&a, "pop ");
+        let mut mirror = pushes.clone();
+        mirror.reverse();
+        mirror.pop(); // rax: skipped with `add rsp, 8`
+        assert_eq!(pops, mirror);
+        assert!(a.iter().any(|i| i.starts_with("add rsp, 8")));
+        // Every pushed byte is released before the user RSP is reloaded.
+        let n = a.len();
+        assert_eq!(a[n - 2], "mov rsp, [rip + SYSCALL_USER_RSP]");
+        assert_eq!(a[n - 1], "sysretq");
+        let sub = a.iter().position(|i| i == "sub rsp, 520").unwrap();
+        let add = a.iter().position(|i| i == "add rsp, 520").unwrap();
+        assert_eq!(a[sub + 1], "fxsave64 [rsp]");
+        assert_eq!(a[add - 1], "fxrstor64 [rsp]");
+        assert!(a.contains(&"lea rdi, [rsp + 520]".to_string()));
+        assert!(a.contains(&"mov rsi, rsp".to_string()));
+        assert!(a.contains(&"cld".to_string()));
+        // Kernel stack tops are 16-aligned; 15 pushes + 520 keep FXSAVE and the
+        // SysV call aligned at every entry depth.
+        for depth in 0..MAX_ENTRY_DEPTH {
+            let top = (MAX_ENTRY_DEPTH - depth) * ENTRY_STACK_BYTES;
+            assert_eq!((top - 15 * 8 - 520) % 16, 0);
+        }
+        // No stack-relative access other than the frame/FX area (no hidden slots).
+        assert!(!a.iter().any(|i| i.contains("rsp -")));
+    }
+
+    /// `enter_user_trampoline`/`exit_to_kernel` pair: callee-saved registers
+    /// are restored in mirror order, the iretq frame is SS,RSP,RFLAGS,CS,RIP
+    /// with ring-3 selectors, and every GPR is zeroed before `iretq` so no
+    /// kernel value reaches Ring 3.
+    #[test]
+    fn enter_and_exit_asm_mirror_and_scrub_kernel_registers() {
+        let t = naked_asm_of("enter_user_trampoline");
+        let x = naked_asm_of("exit_to_kernel");
+        let saved: std::vec::Vec<_> = regs(&t, "push ")
+            .into_iter()
+            .take_while(|r| !r.starts_with('{'))
+            .collect();
+        assert_eq!(saved, ["rbp", "rbx", "r12", "r13", "r14", "r15"]);
+        let mut mirror = saved.clone();
+        mirror.reverse();
+        assert_eq!(regs(&x, "pop "), mirror);
+        assert_eq!(x[0], "mov rsp, [rip + KERNEL_RETURN_RSP]");
+        assert_eq!(x.last().unwrap(), "ret");
+        let save = t
+            .iter()
+            .position(|i| i == "mov [rip + KERNEL_RETURN_RSP], rsp")
+            .unwrap();
+        assert_eq!(t[save - 1], "fxsave64 [rsp]");
+        assert_eq!(t[save - 2], "sub rsp, 520");
+        assert_eq!(x[1], "fxrstor64 [rsp]");
+        assert_eq!(x[2], "add rsp, 520");
+        let iret: std::vec::Vec<_> = regs(&t, "push ").into_iter().skip(6).collect();
+        assert_eq!(
+            iret,
+            ["{user_ds}", "rsi", "{user_rflags}", "{user_cs}", "rdi"]
+        );
+        assert_eq!(crate::privilege::USER_CS & 3, 3);
+        assert_eq!(crate::privilege::USER_DS & 3, 3);
+        let zeroed: std::vec::Vec<_> = regs(&t, "xor ");
+        for r in [
+            "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12",
+            "r13", "r14", "r15",
+        ] {
+            assert!(
+                zeroed.contains(&std::format!("{r}, {r}")),
+                "{r} not scrubbed"
+            );
+        }
+        let last_xor = t.iter().rposition(|i| i.starts_with("xor ")).unwrap();
+        assert_eq!(t[last_xor + 1], "iretq");
+        assert_eq!(t.last().unwrap(), "iretq");
+    }
+
     #[test]
     fn default_context_has_clean_architectural_reset_state() {
         let regs = UserRegs::default();

@@ -396,7 +396,6 @@ mod x86_64 {
         if fork_mapping_locked(read_cr3()) {
             return;
         }
-        let writable = flags.0 & FLAG_WRITABLE != 0;
         let mut touched = [(0u64, 0u64, false); CHUNK];
         let mut i = 0;
         while i < pages {
@@ -405,24 +404,10 @@ mod x86_64 {
                 let va = start + i * PAGE_SIZE;
                 i += 1;
                 let root = read_cr3();
-                let Some(e) = walk::unmap_4k_entry_in(&mut ActiveTables, root, va) else {
-                    continue;
-                };
-                let shared = e & FLAG_SHARED != 0;
-                if shared && writable {
-                    touched[n] = (va, e, true);
+                if let Some(t) = walk::protect_page_in(&mut ActiveTables, root, va, flags) {
+                    touched[n] = t;
                 } else {
-                    let soft = e & FLAG_SHARED;
-                    // Reinstalls the same frame: tables already exist, cannot fail.
-                    let _ = walk::map_4k_soft_in(
-                        &mut ActiveTables,
-                        root,
-                        va,
-                        e & ADDR_MASK,
-                        flags,
-                        soft,
-                    );
-                    touched[n] = (va, e, false);
+                    continue;
                 }
                 n += 1;
             }
@@ -836,6 +821,29 @@ pub(crate) mod walk {
         let old = m.read(p1, p1_index(vaddr));
         m.write(p1, p1_index(vaddr), leaf);
         Ok(if old & FLAG_PRESENT != 0 { old } else { 0 })
+    }
+
+    /// One page of `protect_range`: rewrite a present 4 KiB leaf's protection
+    /// in place. A `FLAG_SHARED` leaf (frame owned by the shared CAS cache) is
+    /// never made writable: when write access is requested it is unmapped
+    /// instead and reported as `broken = true` so the caller can CoW-break it
+    /// after the TLB flush is acknowledged. Returns `(va, old_entry, broken)`.
+    pub(crate) fn protect_page_in<M: TableMemory>(
+        m: &mut M,
+        root: u64,
+        va: u64,
+        flags: PageFlags,
+    ) -> Option<(u64, u64, bool)> {
+        // Reject flags the reinstall would refuse *before* unmapping, so a bad
+        // request never silently drops (and leaks) a mapped frame.
+        checked_leaf_4k(va, 0x1000, flags).ok()?;
+        let e = unmap_4k_entry_in(m, root, va)?;
+        if e & FLAG_SHARED != 0 && flags.0 & FLAG_WRITABLE != 0 {
+            return Some((va, e, true));
+        }
+        // Reinstalls the same frame: tables already exist, cannot fail.
+        let _ = map_4k_soft_in(m, root, va, e & ADDR, flags, e & FLAG_SHARED);
+        Some((va, e, false))
     }
 
     /// Remove a present 4 KiB leaf and return its frame address.
@@ -1433,6 +1441,43 @@ mod mapping_proofs {
         let va: u64 = kani::any();
         kani::assume(va & 4095 == 0);
         va
+    }
+
+    /// @proves_module:paging
+    /// Production `walk::protect_page_in` (the per-page body of
+    /// `paging::protect_range`, boar ca7f275): a leaf installed by
+    /// `map_4k_soft_in(.., FLAG_SHARED)` is never writable afterwards, for any
+    /// requested flags. Write requests unmap it and report `broken`; other
+    /// requests keep the frame and the shared bit. Unrelated pages are untouched.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_protect_range_never_makes_shared_leaf_writable() {
+        let mut m = Model::new();
+        let va = any_page();
+        let frame = any_data_frame();
+        let init = PageFlags(kani::any());
+        // `map_4k_shared` refuses writable flags (inductive base case).
+        kani::assume(init.0 & FLAG_WRITABLE == 0);
+        kani::assume(map_4k_soft_in(&mut m, ROOT, va, frame, init, FLAG_SHARED).is_ok());
+        let flags = PageFlags(kani::any());
+        let before = lookup_in(&m, ROOT, va).unwrap();
+        let Some(r) = protect_page_in(&mut m, ROOT, va, flags) else {
+            // Refused flags leave the mapping exactly as it was.
+            let t = lookup_in(&m, ROOT, va).unwrap();
+            assert_eq!((t.phys, t.writable), (before.phys, before.writable));
+            assert!(!t.writable);
+            return;
+        };
+        assert_eq!(r.0, va);
+        assert!(r.1 & FLAG_SHARED != 0);
+        match lookup_in(&m, ROOT, va) {
+            Some(t) => {
+                assert!(!t.writable, "shared leaf became writable");
+                assert_eq!(t.phys, frame);
+                assert!(!r.2);
+            }
+            None => assert!(r.2 && flags.0 & FLAG_WRITABLE != 0),
+        }
     }
 
     /// @proves_module:paging
