@@ -41,9 +41,18 @@ if [[ "${RUNNER_BUILD:-0}" == 1 ]]; then
 else
   [[ "${SKIP_ROOTFS_BUILD:-0}" == 1 ]] || { "$ROOT/scripts/build-usertests.sh" >/dev/null && "$ROOT/scripts/build-rustc-rootfs.sh" >/dev/null; } || { echo "[4way] usertests/rootfs build failed" >&2; exit 1; }
 fi
+# The stamp must name the rev the measured image was built from, not local HEAD.
+# RUNNER_BUILD sets it; with a caller-supplied PREBUILT_IMG, IMAGE_REV is required.
+HEAD_REV=$REV
+if [[ "${RUNNER_BUILD:-0}" == 1 ]]; then IMAGE_REV="$REV"
+elif [[ -n "${PREBUILT_IMG:-}" ]]; then
+  [[ -n "${IMAGE_REV:-}" ]] || { echo "[4way] PREBUILT_IMG needs IMAGE_REV=<rev the image and rootfs were built at>" >&2; exit 2; }
+else IMAGE_REV="$REV"; fi
+REV="$IMAGE_REV"
 OUT="$ROOT/target/4way-$(date +%Y%m%d-%H%M%S)-$REV"; mkdir -p "$OUT"
 TAR_SHA=$(sha256sum "$ROOTFS_TAR" | cut -c1-16)
-printf 'rev=%s tar_sha256=%s type=%s samples=%s date=%s\n' "$REV" "$TAR_SHA" "$AWS_METAL_TYPE" "$SAMPLES" "$(date -u +%FT%TZ)" | tee "$OUT/stamp"
+IMG_SHA=$(sha256sum "${PREBUILT_IMG:-/dev/null}" | cut -c1-16)
+printf 'rev=%s img_sha256=%s tar_sha256=%s launch_head=%s type=%s samples=%s date=%s\n' "$REV" "$IMG_SHA" "$TAR_SHA" "$HEAD_REV" "$AWS_METAL_TYPE" "$SAMPLES" "$(date -u +%FT%TZ)" | tee "$OUT/stamp"
 BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="$RK_BOOT_MODE" MAX_WAIT_SECS="${RK_MAX_WAIT_SECS:-2400}" \
   "$ROOT/scripts/aws-metal-boot-test.sh" > "$OUT/rk.log" 2>&1 & P1=$!
 MAX_WAIT_SECS=2400 "$ROOT/scripts/aws-linux-baseline.sh" > "$OUT/linux.log" 2>&1 & P2=$!
