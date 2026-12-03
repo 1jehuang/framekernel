@@ -747,6 +747,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     let pml4 = hal::paging::init();
     hal::paging::selftest().expect("4-level paging selftest failed");
     kprintln!("[rust-kernel] 4-level paging ok: PML4 @ {pml4:#x} (W^X enforced)");
+    #[cfg(feature = "stack-guard-test")]
+    {
+        kprintln!("[stack-guard-test] overflowing the depth-0 syscall stack");
+        hal::syscall::overflow_syscall_stack_for_test();
+    }
 
     // M2+M3: Install a sandboxed ProcessContext with CoW VFS and run Ring 3 Linux ELF64.
     let mut vfs = vfs::CowVfs::new(4 * 1024 * 1024);

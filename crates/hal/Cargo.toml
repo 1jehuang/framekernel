@@ -5,3 +5,7 @@ edition = "2024"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[features]
+# Test build: deliberately overflow a guarded kernel stack and pass on #DF.
+stack-guard-test = []

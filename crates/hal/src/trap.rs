@@ -86,7 +86,7 @@ pub(crate) const fn tss_descriptor(addr: u64, limit: u64) -> (u64, u64) {
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-mod x86_64 {
+pub(crate) mod x86_64 {
     use core::arch::{asm, naked_asm};
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -108,11 +108,30 @@ mod x86_64 {
         base: u64,
     }
 
-    #[repr(align(16))]
-    struct IstStack([u8; 16 * 1024]);
+    /// 16 KiB of usable stack above a 4 KiB unmapped guard page (lowest page,
+    /// installed by `paging::init`).
+    #[repr(align(4096))]
+    struct IstStack([u8; 20 * 1024]);
 
-    static mut DOUBLE_FAULT_STACK: IstStack = IstStack([0; 16 * 1024]);
-    static mut RING0_TRAP_STACK: IstStack = IstStack([0; 16 * 1024]);
+    static mut DOUBLE_FAULT_STACK: IstStack = IstStack([0; 20 * 1024]);
+    static mut RING0_TRAP_STACK: IstStack = IstStack([0; 20 * 1024]);
+
+    /// Guard pages of the #DF IST stack and the Ring 3 -> Ring 0 trap stack.
+    pub(crate) fn guard_pages() -> [u64; 2] {
+        [
+            &raw const DOUBLE_FAULT_STACK as u64,
+            &raw const RING0_TRAP_STACK as u64,
+        ]
+    }
+
+    /// Whether `rsp` lies in (or just above) a registered stack guard page.
+    fn in_stack_guard(rsp: u64) -> bool {
+        let syscall = crate::syscall::x86_64::guard_pages();
+        guard_pages()
+            .iter()
+            .chain(syscall.iter())
+            .any(|&g| rsp >= g && rsp < g + 4096 + 64)
+    }
     static mut TSS: Tss64 = Tss64::new();
 
     /// 7 u64 entries: null, kcode, kdata, udata, ucode, tss_low, tss_high.
@@ -284,6 +303,15 @@ mod x86_64 {
     }
 
     extern "sysv64" fn handle_double_fault(err: u64, frame: &InterruptFrame) -> ! {
+        if in_stack_guard(frame.rsp) {
+            kprintln!(
+                "[rust-kernel] FATAL kernel stack overflow into guard page: #DF rip={:#x} rsp={:#x}",
+                frame.rip,
+                frame.rsp
+            );
+            #[cfg(feature = "stack-guard-test")]
+            exit_qemu(0x10);
+        }
         kprintln!(
             "[rust-kernel] FATAL #DF err={err:#x} rip={:#x} rsp={:#x}",
             frame.rip,

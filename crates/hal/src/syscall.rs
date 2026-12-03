@@ -194,6 +194,17 @@ pub(crate) fn plan_sysret(
     }
 }
 
+/// Test build only: overflow the depth-0 syscall stack into its guard page.
+/// Passes (QEMU exit 0x10) only if the guard turns the overflow into #DF.
+#[cfg(all(
+    feature = "stack-guard-test",
+    target_arch = "x86_64",
+    any(target_os = "uefi", target_os = "none")
+))]
+pub fn overflow_syscall_stack_for_test() {
+    x86_64::overflow_syscall_stack()
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 pub(crate) mod x86_64 {
     use core::arch::{asm, naked_asm};
@@ -215,8 +226,37 @@ pub(crate) mod x86_64 {
     const USER_CS: u64 = crate::privilege::USER_CS as u64;
     const USER_RFLAGS: u64 = crate::privilege::USER_ENTRY_RFLAGS; // IF=1, reserved bit 1=1
 
-    #[repr(align(16))]
+    /// One slice per entry depth. The lowest page of every slice is an unmapped
+    /// guard page (installed by `paging::init`), so an overflow of depth `d`
+    /// faults (#PF, then #DF on IST1) instead of corrupting depth `d + 1`.
+    #[repr(align(4096))]
     struct KernelSyscallStack([u8; ENTRY_STACK_BYTES * MAX_ENTRY_DEPTH]);
+
+    /// Guard page (lowest page) of every syscall-stack slice.
+    pub(crate) fn guard_pages() -> [u64; MAX_ENTRY_DEPTH] {
+        let base = &raw const SYSCALL_STACK as u64;
+        core::array::from_fn(|d| base + (d * ENTRY_STACK_BYTES) as u64)
+    }
+
+    /// Test-build only: run on the depth-0 syscall slice and push until the
+    /// guard page faults. The CPU cannot push the #PF frame onto the guard
+    /// either, so this must end in the IST1 #DF handler.
+    #[cfg(feature = "stack-guard-test")]
+    pub(crate) fn overflow_syscall_stack() -> ! {
+        let top = &raw const SYSCALL_STACK as u64 + (MAX_ENTRY_DEPTH * ENTRY_STACK_BYTES) as u64;
+        // SAFETY: deliberately exhausts a stack that no live frame uses (no
+        // user task is running); control never returns (the #DF handler exits).
+        unsafe {
+            asm!(
+                "mov rsp, {top}",
+                "2:",
+                "push rax",
+                "jmp 2b",
+                top = in(reg) top,
+                options(noreturn),
+            )
+        }
+    }
 
     static mut SYSCALL_STACK: KernelSyscallStack =
         KernelSyscallStack([0; ENTRY_STACK_BYTES * MAX_ENTRY_DEPTH]);

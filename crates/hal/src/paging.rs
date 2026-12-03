@@ -180,7 +180,41 @@ mod x86_64 {
             crate::tlb::set_kernel_root(new_frame.addr);
             write_cr3(new_frame.addr);
         }
+        install_stack_guards(new_frame.addr);
         new_frame.addr
+    }
+
+    /// Unmap the guard page below every kernel syscall and IST stack in the
+    /// kernel root's PML4[0] identity map. Runs once from `init`, before any
+    /// user PML4 copies slot 0, so every later address space shares the
+    /// guarded tables. Firmware tables are only read: the path to each guard
+    /// is cloned (and huge leaves split) into kernel-owned frames.
+    fn install_stack_guards(root: u64) {
+        let syscall = crate::syscall::x86_64::guard_pages();
+        let trap = crate::trap::x86_64::guard_pages();
+        let mut guards = [0u64; 8];
+        let n = syscall.len() + trap.len();
+        guards[..syscall.len()].copy_from_slice(&syscall);
+        guards[syscall.len()..n].copy_from_slice(&trap);
+        let mut m = ActiveTables;
+        let slot0 = walk::TableMemory::read(&m, root, 0);
+        let new_pdpt = walk::guard_pages_in(&mut m, slot0 & walk::ADDR, &guards[..n])
+            .expect("installing kernel stack guard pages");
+        walk::TableMemory::write(&mut m, root, 0, (slot0 & !walk::ADDR) | new_pdpt);
+        // SAFETY: the new PML4[0] subtree translates every address exactly as
+        // before except the guard pages, which no live frame uses (stacks grow
+        // down from their tops). Toggling CR4.PGE flushes all TLB entries,
+        // including global ones, so the guards take effect on this CPU now.
+        unsafe {
+            let cr4: u64;
+            asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            asm!("mov cr4, {}", in(reg) cr4 ^ (1 << 7), options(nostack, preserves_flags));
+            asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+        }
+        for g in &guards[..n] {
+            assert!(translate(*g).is_none(), "stack guard page still mapped");
+        }
+        crate::kprintln!("[rust-kernel] stack guards: {n} unmapped pages below syscall/IST stacks");
     }
 
     /// Identity-mapped hardware page-table memory for the shared safe walker.
@@ -882,6 +916,98 @@ pub(crate) mod walk {
         0
     }
 
+    /// Entries of a new table reproducing huge leaf `e` one level down. A 1 GiB
+    /// leaf becomes 512 2 MiB leaves (PS and PAT at bit 12 kept); a 2 MiB leaf
+    /// becomes 512 4 KiB leaves (PS cleared, PAT moved from bit 12 to bit 7).
+    /// Attribute bits 0..6, 8..11 and 52..63 (incl. NX) are copied verbatim.
+    pub(crate) fn split_huge_entries(e: u64, gib: bool) -> [u64; 512] {
+        const HIGH: u64 = 0xfff0_0000_0000_0000;
+        let mut out = [0u64; 512];
+        if gib {
+            let base = e & 0x000f_ffff_c000_0000;
+            let attrs = (e & 0x1fff) | (e & HIGH);
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = (base + ((i as u64) << 21)) | attrs;
+            }
+        } else {
+            let base = e & 0x000f_ffff_ffe0_0000;
+            let pat = (e >> 12) & 1;
+            let attrs = (e & 0xf7f) | (pat << 7) | (e & HIGH);
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = (base + ((i as u64) << 12)) | attrs;
+            }
+        }
+        out
+    }
+
+    /// Return a table at `index` of `table` that this batch owns: split a huge
+    /// leaf, or clone a borrowed (firmware) table once. Never mutates a table
+    /// it does not own, so read-only firmware tables are only read.
+    fn owned_child<M: TableMemory>(
+        m: &mut M,
+        table: u64,
+        index: usize,
+        gib: bool,
+        owned: &mut [u64; 64],
+        n: &mut usize,
+    ) -> Result<u64, &'static str> {
+        let e = m.read(table, index);
+        if e & FLAG_PRESENT == 0 {
+            return Err("guard page is not mapped");
+        }
+        let next = e & ADDR;
+        if e & FLAG_HUGE == 0 && owned[..*n].contains(&next) {
+            return Ok(next);
+        }
+        if *n == owned.len() {
+            return Err("too many guard tables");
+        }
+        let fresh = m.alloc_table().ok_or("OOM allocating guard table")?;
+        let entries = if e & FLAG_HUGE != 0 {
+            split_huge_entries(e, gib)
+        } else {
+            core::array::from_fn(|i| m.read(next, i))
+        };
+        for (i, &x) in entries.iter().enumerate() {
+            m.write(fresh, i, x);
+        }
+        // Non-leaf entry: keep P/W/U/PWT/PCD/A and NX, drop PS/PAT/D/G.
+        let link = (e & 0x3f) | (e & FLAG_NO_EXECUTE) | fresh;
+        m.write(table, index, link);
+        owned[*n] = fresh;
+        *n += 1;
+        Ok(fresh)
+    }
+
+    /// Build a copy of the PML4[0] subtree `pdpt` in which every page of
+    /// `guards` is unmapped and every other address translates exactly as
+    /// before. Only tables allocated here are written. Returns the new PDPT.
+    pub(crate) fn guard_pages_in<M: TableMemory>(
+        m: &mut M,
+        pdpt: u64,
+        guards: &[u64],
+    ) -> Result<u64, &'static str> {
+        let new_pdpt = m.alloc_table().ok_or("OOM allocating guard table")?;
+        for i in 0..512 {
+            let x = m.read(pdpt, i);
+            m.write(new_pdpt, i, x);
+        }
+        let mut owned = [0u64; 64];
+        let mut n = 0;
+        for &va in guards {
+            if va & 4095 != 0 || p4_index(va) != 0 || !is_canonical_address(va) {
+                return Err("guard page outside the PML4[0] identity map");
+            }
+            let pd = owned_child(m, new_pdpt, p3_index(va), true, &mut owned, &mut n)?;
+            let pt = owned_child(m, pd, p2_index(va), false, &mut owned, &mut n)?;
+            if m.read(pt, p1_index(va)) & FLAG_PRESENT == 0 {
+                return Err("guard page is not mapped");
+            }
+            m.write(pt, p1_index(va), 0);
+        }
+        Ok(new_pdpt)
+    }
+
     /// Remove a present 4 KiB leaf and return the whole former entry.
     pub(crate) fn unmap_4k_entry_in<M: TableMemory>(
         m: &mut M,
@@ -1371,6 +1497,129 @@ mod tests {
             self.t.insert(self.next, [0; 512]);
             Some(self.next)
         }
+    }
+
+    /// Effective (phys, PWT, PCD, PAT, G, D, W, U, NX) of `va`, as the MMU sees it.
+    fn effective(m: &Tables, root: u64, va: u64) -> Option<(u64, [bool; 8])> {
+        use walk::TableMemory;
+        let mut t = root;
+        let (mut w, mut u, mut nx) = (true, true, false);
+        for (lvl, idx) in [p4_index(va), p3_index(va), p2_index(va), p1_index(va)]
+            .into_iter()
+            .enumerate()
+        {
+            let e = m.read(t, idx);
+            if e & FLAG_PRESENT == 0 {
+                return None;
+            }
+            w &= e & FLAG_WRITABLE != 0;
+            u &= e & FLAG_USER != 0;
+            nx |= e & FLAG_NO_EXECUTE != 0;
+            let (leaf, off, pat) = match lvl {
+                1 | 2 if e & FLAG_HUGE != 0 => (
+                    true,
+                    if lvl == 1 { 0x3fff_ffff } else { 0x1f_ffff },
+                    1 << 12,
+                ),
+                3 => (true, 0xfff, 1 << 7),
+                _ => (false, 0, 0),
+            };
+            if leaf {
+                // Bit 12 is PAT in huge leaves, an address bit in 4 KiB leaves.
+                let addr_mask = if lvl == 3 {
+                    walk::ADDR
+                } else {
+                    walk::ADDR & !(1 << 12)
+                };
+                let phys = (e & addr_mask & !off) + (va & off);
+                let a = |b: u64| e & b != 0;
+                return Some((
+                    phys,
+                    [a(1 << 3), a(1 << 4), a(pat), a(1 << 8), a(1 << 6), w, u, nx],
+                ));
+            }
+            t = e & walk::ADDR;
+        }
+        None
+    }
+
+    #[test]
+    fn guard_pages_split_huge_maps_without_changing_other_translations() {
+        use walk::{TableMemory, guard_pages_in};
+        let mut m = Tables::default();
+        let root = m.alloc_table().unwrap();
+        let pdpt = m.alloc_table().unwrap();
+        m.write(root, 0, pdpt | 0x3);
+        // [0] 1 GiB leaf: write-combining-ish PAT|PWT, global, dirty, NX.
+        m.write(
+            pdpt,
+            0,
+            0x0 | 0x1
+                | 0x2
+                | FLAG_HUGE
+                | (1 << 12)
+                | (1 << 3)
+                | (1 << 8)
+                | (1 << 6)
+                | FLAG_NO_EXECUTE,
+        );
+        // [1] PD of 2 MiB leaves (uncached on odd entries).
+        let pd = m.alloc_table().unwrap();
+        m.write(pdpt, 1, pd | 0x3);
+        for i in 0..512u64 {
+            let pcd = if i % 2 == 1 { 1 << 4 } else { 0 };
+            m.write(
+                pd,
+                i as usize,
+                (0x4000_0000 + (i << 21)) | 0x3 | FLAG_HUGE | pcd,
+            );
+        }
+        // [2] PD -> PT of 4 KiB leaves (borrowed firmware tables).
+        let pd2 = m.alloc_table().unwrap();
+        let pt2 = m.alloc_table().unwrap();
+        m.write(pdpt, 2, pd2 | 0x3);
+        m.write(pd2, 0, pt2 | 0x3);
+        for i in 0..512u64 {
+            m.write(pt2, i as usize, (0x9000_0000 + (i << 12)) | 0x1 | (1 << 7));
+        }
+        let before = m.t.clone();
+        let guards = [
+            0x0012_3000,
+            0x0012_5000,
+            0x4000_0000 + 0x20_0000 * 3 + 0x7000,
+            0x8000_0000 + 0x1000,
+        ];
+        let new_pdpt = guard_pages_in(&mut m, pdpt, &guards).unwrap();
+        // Borrowed (firmware) tables are never written.
+        for (addr, table) in &before {
+            assert_eq!(&m.t[addr], table, "borrowed table {addr:#x} mutated");
+        }
+        let root2 = m.alloc_table().unwrap();
+        m.write(root2, 0, new_pdpt | 0x3);
+        for &g in &guards {
+            assert!(effective(&m, root, g).is_some());
+            assert_eq!(effective(&m, root2, g), None, "guard {g:#x} still mapped");
+        }
+        // Every other page in the touched 2 MiB regions and a stride elsewhere.
+        let mut probes = std::vec::Vec::new();
+        for &g in &guards {
+            let base = g & !0x1f_ffff;
+            probes.extend((0..512).map(|i| base + i * 0x1000));
+        }
+        probes.extend((0..3 * 512).map(|i| i * 0x20_0000 + 0x3000));
+        for va in probes {
+            if guards.contains(&va) {
+                continue;
+            }
+            assert_eq!(
+                effective(&m, root, va),
+                effective(&m, root2, va),
+                "va {va:#x}"
+            );
+        }
+        assert!(guard_pages_in(&mut m, pdpt, &[0x0012_3001]).is_err());
+        assert!(guard_pages_in(&mut m, pdpt, &[0x80_0000_0000]).is_err());
+        assert!(guard_pages_in(&mut m, pdpt, &[0xC000_0000]).is_err()); // unmapped
     }
 
     #[test]
