@@ -220,6 +220,7 @@ const O_CREAT: u64 = 0x40;
 const O_DIRECTORY_FLAG: u64 = 0x1_0000;
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 const O_TRUNC: u64 = 0x200;
+const O_EXCL: u64 = 0x80;
 const O_CLOEXEC: u64 = 0x80000;
 const O_NONBLOCK_FLAG: u64 = 0o4000;
 const O_DIRECT_FLAG: u64 = 0o40000;
@@ -1206,11 +1207,22 @@ impl ProcessContext {
     pub fn open_path_mode(&mut self, path: &str, flags: u64, mode: u16) -> Result<usize, i64> {
         let norm = CowVfs::normalize_path(&self.cwd, path).map_err(|e| e.to_errno())?;
         let writable = (flags & 0x3) != 0;
+        // O_CREAT|O_EXCL on any existing name (file or directory): EEXIST.
+        if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL
+            && (self.vfs.is_dir("/", &norm) || self.file_data("/", &norm).is_ok())
+        {
+            return Err(-17);
+        }
         if (flags & O_CREAT) != 0 && self.file_data("/", &norm).is_err() {
             self.vfs
                 .write_file_mode("/", &norm, &[], mode & 0o7777 & !0o022)
                 .map_err(|e| e.to_errno())?;
-        } else if (flags & O_TRUNC) != 0 && writable {
+        } else if (flags & O_TRUNC) != 0 && !self.vfs.is_dir("/", &norm) {
+            // Linux truncates even for O_RDONLY|O_TRUNC (permission permitting).
+            self.file_data("/", &norm).map_err(|e| match e.to_errno() {
+                -2 => self.missing_path_errno(&norm),
+                errno => errno,
+            })?;
             self.vfs
                 .write_file("/", &norm, &[])
                 .map_err(|e| e.to_errno())?;
@@ -7165,6 +7177,23 @@ mod tests {
         p.sigact[9].handler = 0x4000;
         assert_eq!(queue_self_signal(&mut p, &a(SYS_TKILL, 11, 10, 0)), 0);
         assert_eq!(p.runnable[0].sig_pending, signal::sigbit(10));
+    }
+
+    #[test]
+    fn open_excl_is_eexist_and_rdonly_trunc_truncates() {
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        let fd = p.open_path("/tmp/e", O_CREAT | O_EXCL | 2).unwrap();
+        p.close_fd(fd).unwrap();
+        p.vfs.write_file("/", "/tmp/e", b"abc").unwrap();
+        assert_eq!(p.open_path("/tmp/e", O_CREAT | O_EXCL | 2), Err(-17));
+        assert_eq!(p.open_path("/tmp", O_CREAT | O_EXCL), Err(-17));
+        // O_EXCL without O_CREAT is ignored for regular files.
+        let fd = p.open_path("/tmp/e", O_EXCL).unwrap();
+        p.close_fd(fd).unwrap();
+        let fd = p.open_path("/tmp/e", O_TRUNC).unwrap();
+        p.close_fd(fd).unwrap();
+        assert_eq!(p.file_data("/", "/tmp/e").unwrap().len(), 0);
+        assert_eq!(p.open_path("/tmp/missing", O_TRUNC), Err(-2));
     }
 
     #[test]

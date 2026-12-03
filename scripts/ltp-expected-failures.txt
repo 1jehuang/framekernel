@@ -1,7 +1,6 @@
 # Expected failures for scripts/run-qemu-ltp.sh (crates/usertest/ltp_conform.c).
 # One case name per line, then a short reason. An XPASS means the bug is fixed:
 # delete the line. A FAIL not listed here fails the gate.
-open01	# 67: S_ISREG(st.st_mode) && (st.st_mode & 0777) == (0640 & ~022 & 0777) (errno=0)
 open_cloexec	# 105: fd >= 0 && (fcntl(fd, F_GETFL) & O_APPEND) (errno=10)
 stat01	# 150: lstat(s, &a) == 0 && S_ISLNK(a.st_mode) && a.st_size == (off_t)strlen(p) (errno=9)
 statx01	# 165: sx.stx_size == 7 && S_ISREG(sx.stx_mode) && sx.stx_nlink == 1 (errno=10)
