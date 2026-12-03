@@ -111,7 +111,13 @@ pgrep -f '^bash /usr/local/bin/rk-job' >/dev/null && { touch /srv/rk/last-activi
 last=\$(stat -c %Y /srv/rk/last-activity 2>/dev/null || echo 0)
 up=\$(cut -d. -f1 /proc/uptime)
 (( up > $IDLE_MIN*60 && \$(date +%s) - last > $IDLE_MIN*60 )) && { logger rk-idle-check: idle, powering off; shutdown -h now; }
-find /srv/rk/jobs -mindepth 1 -maxdepth 1 -mmin +720 -exec rm -rf {} + 2>/dev/null
+# Prune finished job dirs (outputs are rsynced back): >120 min old, or >45 min
+# when the disk is over 80% full. Never touch a dir whose rk-job is still running.
+use=\$(df --output=pcent /srv/rk | tail -1 | tr -dc 0-9)
+age=120; (( use > 80 )) && age=45
+for d in \$(find /srv/rk/jobs -mindepth 1 -maxdepth 1 -mmin +\$age 2>/dev/null); do
+  pgrep -f "rk-job \$(basename "\$d") " >/dev/null || rm -rf "\$d"
+done
 exit 0
 EOS
 cat > /usr/local/bin/rk-job <<'EOS'
