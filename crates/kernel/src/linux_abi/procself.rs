@@ -265,7 +265,7 @@ fn map_line(start: u64, end: u64, f: u64, off: u64, path: Option<&str>) -> MapLi
         offset: if path.is_some() { off } else { 0 },
         dev_major: 0,
         dev_minor: if path.is_some() { 1 } else { 0 },
-        inode: path.map_or(0, super::path_ino),
+        inode: path.map_or(0, crate::vfs::path_ino),
         name: path.unwrap_or(""),
     }
 }

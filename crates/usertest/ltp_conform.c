@@ -1219,6 +1219,41 @@ static int t_rename01(void) {
     FAILS(unlink(d), EISDIR);
     return 0;
 }
+/* st_ino: stable across stat calls and rewrites, same through fstat, shared
+ * by a hard link, carried by rename (rename-over gives the target the
+ * source's number), and never reused by a new file at a vacated name. */
+static int t_stat_ino(void) {
+    char a[128], b[128], l[128];
+    struct stat s1, s2, sl, sb;
+    mkpath(a, "ia");
+    mkpath(b, "ib");
+    mkpath(l, "il");
+    unlink(a), unlink(b), unlink(l);
+    int fd = open(a, O_CREAT | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    CHECK(write(fd, "x", 1) == 1);
+    CHECK(stat(a, &s1) == 0 && stat(a, &s2) == 0);
+    CHECK(s1.st_ino == s2.st_ino && s1.st_ino != 0);
+    CHECK(fstat(fd, &s2) == 0 && s2.st_ino == s1.st_ino);
+    CHECK(pwrite(fd, "yy", 2, 0) == 2);
+    close(fd);
+    CHECK(stat(a, &s2) == 0 && s2.st_ino == s1.st_ino);
+    close(open(b, O_CREAT | O_WRONLY, 0600));
+    CHECK(stat(b, &sb) == 0 && sb.st_ino != s1.st_ino);
+    CHECK(link(a, l) == 0);
+    CHECK(stat(l, &sl) == 0 && sl.st_ino == s1.st_ino);
+    CHECK(lstat(l, &sl) == 0 && sl.st_ino == s1.st_ino);
+    CHECK(rename(l, b) == 0);
+    CHECK(stat(b, &s2) == 0 && s2.st_ino == s1.st_ino && s2.st_ino != sb.st_ino);
+    CHECK(unlink(a) == 0);
+    CHECK(stat(b, &s2) == 0 && s2.st_ino == s1.st_ino);
+    close(open(a, O_CREAT | O_WRONLY, 0600));
+    close(open(l, O_CREAT | O_WRONLY, 0600));
+    CHECK(stat(a, &s2) == 0 && s2.st_ino != s1.st_ino);
+    CHECK(stat(l, &sl) == 0 && sl.st_ino != s1.st_ino && sl.st_ino != s2.st_ino);
+    unlink(a), unlink(b), unlink(l);
+    return 0;
+}
 static int t_rw_iov(void) {
     char p[128];
     mkpath(p, "iov");
@@ -1575,6 +1610,7 @@ static const struct tcase cases[] = {
     {"rlimit01", t_rlimit01},
     {"chdir01", t_chdir01},
     {"rename01", t_rename01},
+    {"stat_ino", t_stat_ino},
     {"rw_iov", t_rw_iov},
     {"access01", t_access_faccessat},
     {"proc_self", t_proc_self},

@@ -3356,8 +3356,8 @@ impl ProcessContext {
         let mut idx = offset.get();
         while idx < total {
             let (name, d_ino, is_dir): (&[u8], u64, bool) = match idx {
-                0 => (b".", path_ino(&path), true),
-                1 => (b"..", path_ino(&parent), true),
+                0 => (b".", self.vfs.ino(&path), true),
+                1 => (b"..", self.vfs.ino(&parent), true),
                 _ => {
                     let n = &entries[idx - 2];
                     let full = if path.ends_with('/') {
@@ -3365,7 +3365,7 @@ impl ProcessContext {
                     } else {
                         alloc::format!("{path}/{n}")
                     };
-                    (n.as_bytes(), path_ino(&full), self.vfs.is_dir(&path, n))
+                    (n.as_bytes(), self.vfs.ino(&full), self.vfs.is_dir(&path, n))
                 }
             };
             // struct linux_dirent64: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + name + NUL, 8B aligned
@@ -4143,7 +4143,7 @@ impl ProcessContext {
                     stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
                     stx[16..20].copy_from_slice(&1u32.to_le_bytes());
                     stx[28..30].copy_from_slice(&0o120777u16.to_le_bytes());
-                    stx[32..40].copy_from_slice(&path_ino(&p).to_le_bytes());
+                    stx[32..40].copy_from_slice(&self.vfs.ino(&p).to_le_bytes());
                     stx[140..144].copy_from_slice(&1u32.to_le_bytes());
                     stx[40..48].copy_from_slice(&(len as u64).to_le_bytes());
                     return self
@@ -4208,7 +4208,7 @@ impl ProcessContext {
         // stx_nlink, as `fstat` reports it (dirs 2, files 1).
         let nlink: u32 = if is_dir { 2 } else { 1 };
         stx[16..20].copy_from_slice(&nlink.to_le_bytes());
-        stx[32..40].copy_from_slice(&path_ino(&norm).to_le_bytes());
+        stx[32..40].copy_from_slice(&self.vfs.ino(&norm).to_le_bytes());
         stx[140..144].copy_from_slice(&1u32.to_le_bytes()); // stx_dev_minor (st_dev 1)
         stx[40..48].copy_from_slice(&len.to_le_bytes());
         self.copy_out(statx_ptr, &stx)
@@ -4272,6 +4272,7 @@ impl ProcessContext {
         self.vfs
             .write_file_arc(&self.cwd, &new_p, data)
             .and_then(|()| self.vfs.chmod(&self.cwd, &new_p, mode))
+            .and_then(|()| self.vfs.link_ino(&self.cwd, &old_p, &new_p))
             .map(|()| 0)
             .unwrap_or_else(|e| e.to_errno())
     }
@@ -4293,7 +4294,7 @@ impl ProcessContext {
         if flags & AT_SYMLINK_NOFOLLOW != 0 {
             if let Some(len) = self.lstat_link(&path) {
                 st[0..8].copy_from_slice(&1u64.to_le_bytes());
-                st[8..16].copy_from_slice(&path_ino(&path).to_le_bytes());
+                st[8..16].copy_from_slice(&self.vfs.ino(&path).to_le_bytes());
                 st[16..24].copy_from_slice(&1u64.to_le_bytes());
                 st[24..28].copy_from_slice(&0o120777u32.to_le_bytes());
                 st[48..56].copy_from_slice(&(len as i64).to_le_bytes());
@@ -4308,7 +4309,7 @@ impl ProcessContext {
         // and cargo dedupe files and directories by it.
         if let Ok(norm) = crate::vfs::CowVfs::normalize_path(&self.cwd, &path) {
             st[0..8].copy_from_slice(&1u64.to_le_bytes());
-            st[8..16].copy_from_slice(&path_ino(&norm).to_le_bytes());
+            st[8..16].copy_from_slice(&self.vfs.ino(&norm).to_le_bytes());
             st[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
             st[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
         }
@@ -4455,7 +4456,7 @@ impl ProcessContext {
                 } else {
                     self.file_data("/", path).map(|d| d.len()).unwrap_or(0) as i64
                 };
-                let ino = path_ino(path);
+                let ino = self.vfs.ino(path);
                 let mode = pmode.unwrap_or_else(|| node_mode(&self.vfs, "/", path));
                 st[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
                 st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
@@ -7727,16 +7728,6 @@ fn queue_clone_thread(
         let _ = copy_out_current(child_tidptr, &(tid as i32).to_le_bytes());
     }
     SyscallAction::Return(tid as i64)
-}
-
-/// Stable nonzero inode number for a normalized VFS path (FNV-1a).
-fn path_ino(norm: &str) -> u64 {
-    let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in norm.as_bytes() {
-        ino ^= b as u64;
-        ino = ino.wrapping_mul(0x1000_0000_01b3);
-    }
-    ino | 1
 }
 
 /// Monotonic clock shared by `clock_gettime`, `gettimeofday` and `time`:

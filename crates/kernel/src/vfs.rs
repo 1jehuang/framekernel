@@ -98,6 +98,30 @@ pub struct VfsSnapshot {
     layer: Option<Arc<VfsLayer>>,
     /// Some layer may hold a symlink (paths need the component walk).
     links: bool,
+    /// The [`VfsState::inos`] table at capture time.
+    inos: Inos,
+}
+
+/// Inode numbers that differ from [`path_ino`] (renamed, linked, or names
+/// whose hash moved away). `Arc` so snapshots and forks stay O(1).
+type Inos = Arc<BTreeMap<String, u64>>;
+
+/// Default inode number of a normalized path (FNV-1a, odd, nonzero). Names
+/// never renamed or linked keep it, so `st_ino` is stable across stats.
+pub fn path_ino(norm: &str) -> u64 {
+    let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in norm.as_bytes() {
+        ino ^= b as u64;
+        ino = ino.wrapping_mul(0x1000_0000_01b3);
+    }
+    ino | 1
+}
+
+/// A never-before-issued inode number (even, so disjoint from [`path_ino`]).
+fn fresh_ino() -> u64 {
+    use core::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed) << 1
 }
 
 /// Net change to a single path between a base `VfsSnapshot` and a newer `CowVfs` state.
@@ -431,6 +455,21 @@ impl CowVfs {
     pub fn snapshot(&mut self) -> VfsSnapshot {
         self.inner.lock().snapshot()
     }
+    /// `st_ino`/`d_ino` of an already-canonical namespace path: stable
+    /// across stats, shared by hard links, carried across rename.
+    pub fn ino(&self, norm: &str) -> u64 {
+        match self.translate(norm.to_string(), false) {
+            Ok(p) => self.inner.lock().ino(&p),
+            Err(_) => path_ino(norm),
+        }
+    }
+    /// Give the (already created) link `new` the inode number of `old`.
+    pub fn link_ino(&mut self, cwd: &str, old: &str, new: &str) -> Result<(), VfsError> {
+        let o = self.xl_at(cwd, old, false, true)?;
+        let n = self.xl_at(cwd, new, true, false)?;
+        self.inner.lock().link_ino(&o, &n);
+        Ok(())
+    }
     pub fn fork(&mut self) -> Self {
         let s = self.inner.lock().fork();
         let mut v = Self::wrap(s);
@@ -712,6 +751,11 @@ struct VfsState {
     /// Sticky: a symlink was ever created in this tree (or its base).
     /// While false, path resolution keeps the lexical fast path.
     links: bool,
+    /// `st_ino` overrides. Invariant: a path's default hash is only ever
+    /// held by another name if this path has an entry here (rename leaves a
+    /// fresh tombstone, link pins the source, unlink of a pinned name
+    /// re-freshens it), so no two live names collide.
+    inos: Inos,
 }
 
 /// A sandbox's CoW delta usage against its quotas (`statfs`).
@@ -739,6 +783,7 @@ impl VfsState {
             max_inodes: DEFAULT_MAX_INODES,
             diff_baseline: None,
             links: false,
+            inos: Inos::default(),
         };
         vfs.overlay
             .insert(String::from("/"), OverlayEntry::Dir(0o755));
@@ -805,6 +850,7 @@ impl VfsState {
         VfsSnapshot {
             layer: self.base.clone(),
             links: self.links,
+            inos: self.inos.clone(),
         }
     }
 
@@ -818,8 +864,9 @@ impl VfsState {
             delta_bytes: 0,
             max_delta_bytes: self.max_delta_bytes,
             max_inodes: self.max_inodes,
-            diff_baseline: Some(snap),
             links: self.links,
+            inos: snap.inos.clone(),
+            diff_baseline: Some(snap),
         }
     }
 
@@ -835,6 +882,7 @@ impl VfsState {
             max_inodes: self.max_inodes,
             diff_baseline: Some(snap.clone()),
             links: snap.links,
+            inos: snap.inos.clone(),
         }
     }
 
@@ -846,6 +894,31 @@ impl VfsState {
         self.delta_bytes = 0;
         self.diff_baseline = Some(snap.clone());
         self.links = snap.links;
+        self.inos = snap.inos.clone();
+    }
+
+    /// `st_ino` of the normalized path `norm`.
+    pub fn ino(&self, norm: &str) -> u64 {
+        self.inos
+            .get(norm)
+            .copied()
+            .unwrap_or_else(|| path_ino(norm))
+    }
+
+    /// The name `path` stops naming its inode: if its number was ever
+    /// pinned or moved, later files there get a fresh one.
+    fn forget_ino(&mut self, path: &str) {
+        if self.inos.contains_key(path) {
+            Arc::make_mut(&mut self.inos).insert(path.to_string(), fresh_ino());
+        }
+    }
+
+    /// Hard link `new` to `old`'s inode number (both normalized).
+    pub fn link_ino(&mut self, old: &str, new: &str) {
+        let ino = self.ino(old);
+        let t = Arc::make_mut(&mut self.inos);
+        t.insert(old.to_string(), ino);
+        t.insert(new.to_string(), ino);
     }
 
     /// Snapshot the current state and make it the new baseline for `/proc/self/vfs_diff`.
@@ -862,6 +935,7 @@ impl VfsState {
         let empty = VfsSnapshot {
             layer: None,
             links: false,
+            inos: Inos::default(),
         };
         let baseline = self.diff_baseline.as_ref().unwrap_or(&empty);
         let mut out = String::new();
@@ -1278,6 +1352,7 @@ impl VfsState {
             return Err(VfsError::NotEmpty);
         }
         self.charges.remove(&path);
+        self.forget_ino(&path);
         self.hide(path);
         Ok(())
     }
@@ -1301,11 +1376,13 @@ impl VfsState {
                 if let Some(charge) = self.charges.remove(&path) {
                     self.delta_bytes -= charge;
                 }
+                self.forget_ino(&path);
                 self.hide(path);
                 Ok(())
             }
             Some(OverlayEntry::Socket(..)) => {
                 self.charges.remove(&path);
+                self.forget_ino(&path);
                 self.hide(path);
                 Ok(())
             }
@@ -1405,8 +1482,10 @@ impl VfsState {
         if self.charges.len().saturating_add(copied_up) > self.max_inodes {
             return Err(VfsError::QuotaExceeded);
         }
+        let mut renumber = Vec::with_capacity(moves.len());
         for (from, entry) in moves {
             let to = format!("{new}{}", &from[old.len()..]);
+            renumber.push((self.ino(&from), from.clone(), to.clone()));
             if let Some(replaced) = self.charges.remove(&to) {
                 self.delta_bytes -= replaced;
             }
@@ -1414,6 +1493,13 @@ impl VfsState {
             self.charges.insert(to.clone(), charge);
             self.hide(from);
             self.overlay.insert(to, entry);
+        }
+        // The inode keeps its number under the new name; each vacated name
+        // gets a fresh one so its old hash (now carried by `to`) is not reused.
+        let t = Arc::make_mut(&mut self.inos);
+        for (ino, from, to) in renumber {
+            t.insert(from, fresh_ino());
+            t.insert(to, ino);
         }
         Ok(())
     }
@@ -1935,6 +2021,47 @@ mod tests {
         v.rollback(&snap);
         assert_eq!(&*v.read_file("/tmp/tree", "b").unwrap(), b"123456");
         assert_eq!(&*parent.read_file("/tmp/tree", "gone").unwrap(), b"old");
+    }
+
+    #[test]
+    fn ino_stable_shared_by_links_carried_by_rename() {
+        let mut v = CowVfs::new(1 << 20);
+        v.mkdir("/tmp", "d").unwrap();
+        v.write_file("/tmp", "a", b"1").unwrap();
+        v.write_file("/tmp", "b", b"2").unwrap();
+        v.write_file("/tmp/d", "x", b"3").unwrap();
+        let (a, b, x) = (v.ino("/tmp/a"), v.ino("/tmp/b"), v.ino("/tmp/d/x"));
+        assert_eq!(a, path_ino("/tmp/a"));
+        assert_ne!(a, b);
+        // Rewrites keep the number.
+        v.write_file("/tmp", "a", b"11").unwrap();
+        assert_eq!(v.ino("/tmp/a"), a);
+        // Hard link shares it; unlinking the source keeps the link's.
+        v.write_file("/tmp", "l", b"11").unwrap();
+        v.link_ino("/tmp", "a", "l").unwrap();
+        assert_eq!(v.ino("/tmp/l"), a);
+        v.unlink("/tmp", "a").unwrap();
+        v.write_file("/tmp", "a", b"new").unwrap();
+        assert_ne!(v.ino("/tmp/a"), a);
+        assert_eq!(v.ino("/tmp/l"), a);
+        // Rename-over: the target takes the source's number; the vacated
+        // name never hands its old hash to a new file.
+        let snap = v.snapshot();
+        v.rename("/tmp", "l", "b", false).unwrap();
+        assert_eq!(v.ino("/tmp/b"), a);
+        v.write_file("/tmp", "l", b"").unwrap();
+        assert!(![a, b].contains(&v.ino("/tmp/l")));
+        // Directory rename carries descendants.
+        v.rename("/tmp", "d", "e", false).unwrap();
+        assert_eq!(v.ino("/tmp/e/x"), x);
+        v.mkdir("/tmp", "d").unwrap();
+        v.write_file("/tmp/d", "x", b"").unwrap();
+        assert_ne!(v.ino("/tmp/d/x"), x);
+        // Rollback restores the numbering of the snapshot.
+        v.rollback(&snap);
+        assert_eq!(v.ino("/tmp/l"), a);
+        assert_eq!(v.ino("/tmp/b"), b);
+        assert_eq!(v.ino("/tmp/d/x"), x);
     }
 
     #[test]
