@@ -40,6 +40,12 @@ mod instruction_copy {
     pub(crate) fn init_cpu(bsp: bool) {
         use core::arch::x86_64::{__cpuid, __cpuid_count};
         if bsp {
+            // The boot selftest enables protection before the lazy syscall
+            // init; probe CPUID once so the second BSP call is a CR4 replay.
+            static PROBED: AtomicU8 = AtomicU8::new(0);
+            if PROBED.swap(1, Ordering::AcqRel) != 0 {
+                return;
+            }
             if __cpuid(0).eax < 7 {
                 return;
             }
@@ -425,6 +431,9 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
     use crate::mm;
     use paging::PageFlags;
 
+    // Enable SMEP/SMAP on the BSP now (idempotent) so the probe below runs
+    // with the same CR4 the kernel uses for every later usercopy.
+    init_access_protection(true);
     let addr = USER_MIN + 0x1234_5000;
     if paging::translate(addr).is_some() || paging::translate(addr + PAGE_SIZE).is_some() {
         return Err("usercopy test addresses already mapped");
