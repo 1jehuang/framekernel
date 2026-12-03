@@ -245,6 +245,18 @@ pub type SyscallHandler = fn(SyscallArgs) -> SyscallAction;
 /// and returns the task to resume plus its PML4, or `None` to keep running.
 pub type PreemptHook = fn(&UserRegs) -> Option<(UserRegs, u64)>;
 
+/// Fatal Ring 3 trap (signal number): retire the current task and return the
+/// next one to run, or `None` to end the whole user entry.
+pub type UserFaultHook = fn(i32) -> Option<(UserRegs, u64)>;
+
+/// Register (or clear) the fatal user-trap hook.
+pub fn set_user_fault_hook(hook: Option<UserFaultHook>) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    x86_64::set_user_fault_hook(hook);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = hook;
+}
+
 /// Register (or clear) the Ring 3 timer-preemption hook.
 pub fn set_preempt_hook(hook: Option<PreemptHook>) {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -269,7 +281,7 @@ pub(crate) struct PreemptFrame {
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
 /// Registers pushed by `syscall_entry` (layout fixed by the push order).
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[cfg_attr(kani, derive(kani::Arbitrary, PartialEq, Eq))]
 pub(crate) struct SyscallFrame {
     pub(crate) r15: u64,
@@ -811,6 +823,11 @@ pub(crate) mod x86_64 {
         let Some((next, pml4)) = hook(&cur) else {
             return;
         };
+        load_next_image(frame, &next, pml4);
+    }
+
+    /// Make `frame` resume `next` in `pml4`: CR3, FP/AVX, FS.base, every GPR.
+    fn load_next_image(frame: &mut PreemptFrame, next: &UserRegs, pml4: u64) {
         let Some(ret) =
             crate::privilege::checked_return_state(next.rcx, next.r11, next.rsp, next.fs_base)
         else {
@@ -846,6 +863,42 @@ pub(crate) mod x86_64 {
         frame.rip = ret.rip;
         frame.rflags = ret.rflags;
         frame.rsp = ret.rsp;
+    }
+
+    static USER_FAULT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn set_user_fault_hook(hook: Option<UserFaultHook>) {
+        USER_FAULT_HOOK.store(hook.map_or(0, |h| h as usize), Ordering::Release);
+    }
+
+    /// A Ring 3 trap is fatal for the current task (`sig`). If the kernel's
+    /// hook retires it and names another runnable task, resume that task
+    /// directly and never return; otherwise return so the caller terminates
+    /// the whole user entry as before.
+    pub(crate) fn kill_current_from_trap(sig: i32) {
+        let ptr = USER_FAULT_HOOK.load(Ordering::Acquire);
+        if ptr == 0 {
+            return;
+        }
+        // SAFETY: stored from a valid `UserFaultHook` by `set_user_fault_hook`.
+        let hook: UserFaultHook = unsafe { core::mem::transmute(ptr) };
+        let Some((next, pml4)) = hook(sig) else {
+            return;
+        };
+        let mut img = PreemptFrame {
+            g: SyscallFrame::default(),
+            rip: 0,
+            cs: USER_CS,
+            rflags: 0,
+            rsp: 0,
+            ss: USER_DS,
+        };
+        load_next_image(&mut img, &next, pml4);
+        // SAFETY: load_next_image admitted RIP/RSP/RFLAGS via
+        // checked_return_state (or terminated); CS/SS are the Ring 3
+        // selectors. We run on the TSS RSP0 trap stack with IF clear, and
+        // nothing on it needs unwinding (same as terminate_user_from_trap).
+        unsafe { iret_resume(&img) }
     }
 
     #[unsafe(naked)]

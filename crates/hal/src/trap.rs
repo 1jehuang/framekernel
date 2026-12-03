@@ -108,13 +108,14 @@ pub(crate) mod x86_64 {
         base: u64,
     }
 
-    /// 16 KiB of usable stack above a 4 KiB unmapped guard page (lowest page,
-    /// installed by `paging::init`).
+    /// 64 KiB of usable stack above a 4 KiB unmapped guard page (lowest page,
+    /// installed by `paging::init`). Fatal user traps retire the task and
+    /// pick the next one on this stack.
     #[repr(align(4096))]
-    struct IstStack([u8; 20 * 1024]);
+    struct IstStack([u8; 68 * 1024]);
 
-    static mut DOUBLE_FAULT_STACK: IstStack = IstStack([0; 20 * 1024]);
-    static mut RING0_TRAP_STACK: IstStack = IstStack([0; 20 * 1024]);
+    static mut DOUBLE_FAULT_STACK: IstStack = IstStack([0; 68 * 1024]);
+    static mut RING0_TRAP_STACK: IstStack = IstStack([0; 68 * 1024]);
 
     /// Guard pages of the #DF IST stack and the Ring 3 -> Ring 0 trap stack.
     pub(crate) fn guard_pages() -> [u64; 2] {
@@ -400,6 +401,7 @@ pub(crate) mod x86_64 {
                 "[rust-kernel] user #GP err={err:#x} rip={:#x}: SIGSEGV",
                 frame.rip
             );
+            crate::syscall::x86_64::kill_current_from_trap(11);
             crate::syscall::x86_64::terminate_user_from_trap(code);
         }
         kprintln!(
@@ -493,6 +495,7 @@ pub(crate) mod x86_64 {
                 "[rust-kernel] user #PF addr={cr2:#x} err={err:#x} rip={:#x}: SIGSEGV",
                 frame.rip
             );
+            crate::syscall::x86_64::kill_current_from_trap(11);
             crate::syscall::x86_64::terminate_user_from_trap(code);
         }
         kprintln!(
