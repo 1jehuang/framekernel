@@ -250,17 +250,7 @@ if "$VALIDATE_HOST"; then
   echo "isolated direct-linker std fixture: PASS"
 fi
 
-if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
-  grep -Fxq 'source=a644a30ea54c4f41955623905aa0b9400eb00a81' "$JCODE_INPUT_STAGE/input-manifest"
-  mkdir -p "$STAGE/workspace/j"
-  cp -a --reflink=auto "$JCODE_INPUT_STAGE/source" "$JCODE_INPUT_STAGE/dependencies" "$STAGE/workspace/j/"
-  cfg="$STAGE/workspace/j/source/.cargo/config.toml"
-  sed -n '/^\[source.crates-io\]/,$p' "$cfg" > "$STAGE/workspace/j/sources.toml"
-  # Proc-macros link with -shared, so route links through the PIE-stripping shim.
-  sed -e 's@/workspace/cargo-target@/workspace/j-target@g' \
-    -e 's@linker=/bin/ld.lld@linker=/bin/lld-wrap@' \
-    "$STAGE/workspace/cargo-fixture/.cargo/config.toml" > "$cfg"
-  cat "$STAGE/workspace/j/sources.toml" >> "$cfg"
+stage_c_toolchain() {
   # Jcode's -sys crates (aws-lc, ring, zstd, sqlite, openssl) compile C in
   # build scripts, so stage a compile-only clang, llvm-ar and the headers.
   CLANG="$(readlink -f /usr/bin/clang)"
@@ -278,6 +268,35 @@ if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
       cp -L "$h" "$STAGE$h"
     done
   for l in libssl.so libcrypto.so; do cp -L "/usr/lib/$l" "$STAGE/usr/lib/$l"; done
+}
+
+# Fast repro for the guest C toolchain: CLANG_PROBE=1 adds clang plus tiny
+# header-search workloads to the small rustc rootfs (no Jcode inputs needed).
+if [[ -n "${CLANG_PROBE:-}" ]]; then
+  stage_c_toolchain
+  P="$STAGE/workspace/cprobe"
+  mkdir -p "$P/inc/openssl"
+  echo '#define PROBE_OK 1' > "$P/inc/openssl/probe.h"
+  printf '#include <stdio.h>\n#include <openssl/probe.h>\nint probe(void) { return PROBE_OK; }\n' > "$P/a.c"
+  printf '%s\n' /workspace/cprobe /usr/bin/clang -v -E -I /workspace/cprobe/inc a.c \
+    > "$STAGE/workspace/acceptance.d/50-clang-search.run"
+  printf '%s\n' /workspace/cprobe /usr/bin/clang -O0 -fPIC -m64 --target=x86_64-unknown-linux-gnu \
+    -std=c99 -I /workspace/cprobe/inc -c a.c -o /workspace/cprobe/a.o \
+    > "$STAGE/workspace/acceptance.d/51-clang-compile.run"
+fi
+
+if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
+  grep -Fxq 'source=a644a30ea54c4f41955623905aa0b9400eb00a81' "$JCODE_INPUT_STAGE/input-manifest"
+  mkdir -p "$STAGE/workspace/j"
+  cp -a --reflink=auto "$JCODE_INPUT_STAGE/source" "$JCODE_INPUT_STAGE/dependencies" "$STAGE/workspace/j/"
+  cfg="$STAGE/workspace/j/source/.cargo/config.toml"
+  sed -n '/^\[source.crates-io\]/,$p' "$cfg" > "$STAGE/workspace/j/sources.toml"
+  # Proc-macros link with -shared, so route links through the PIE-stripping shim.
+  sed -e 's@/workspace/cargo-target@/workspace/j-target@g' \
+    -e 's@linker=/bin/ld.lld@linker=/bin/lld-wrap@' \
+    "$STAGE/workspace/cargo-fixture/.cargo/config.toml" > "$cfg"
+  cat "$STAGE/workspace/j/sources.toml" >> "$cfg"
+  stage_c_toolchain
   cat >> "$cfg" <<'EOF'
 
 [env]

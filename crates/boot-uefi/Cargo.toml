@@ -15,5 +15,6 @@ kernel = { path = "../kernel" }
 
 [features]
 jcode-workload = ["kernel/jcode-workload"]
+syscall-trace = ["kernel/syscall-trace"]
 stack-guard-test = ["kernel/stack-guard-test"]
 stack-guard-test-boot = ["kernel/stack-guard-test-boot"]

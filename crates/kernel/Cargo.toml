@@ -12,6 +12,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [features]
 jcode-workload = []
+syscall-trace = []
 workload-bench = []
 stack-guard-test = ["hal/stack-guard-test"]
 # Overflow the BSP boot stack instead (also exits 0x10 on the guard #DF).

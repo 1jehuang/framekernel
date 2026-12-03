@@ -17,6 +17,7 @@ features=(); ram=6144M; disk=1G; wall=180
 if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
   features=(--features jcode-workload); ram=16G; disk=4G; wall=1800
 fi
+[[ -n "${CLANG_PROBE:-}" ]] && features+=(--features syscall-trace)
 rustup run stable cargo build "${features[@]}" --release -p boot-uefi --target x86_64-unknown-uefi
 ESP="$RUN_DIR/esp"
 mkdir -p "$ESP/EFI/BOOT"
