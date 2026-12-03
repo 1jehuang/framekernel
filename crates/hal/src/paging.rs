@@ -387,6 +387,12 @@ mod x86_64 {
         if fork_mapping_locked(read_cr3()) {
             return Err("serialized child mappings are immutable");
         }
+        // P2.4: a DMA-pinned frame never becomes user-reachable (dmaguard).
+        if flags.0 & FLAG_USER != 0
+            && crate::dmaguard::claim_user(frame.addr) == crate::dmaguard::Claim::Conflict
+        {
+            return Err("user mapping of a DMA-pinned frame");
+        }
         let old = walk::map_4k_in(&mut ActiveTables, read_cr3(), vaddr, frame.addr, flags)?;
         // x86 never caches a non-present translation (SDM 4.10.2.3), and a fresh
         // intermediate table only replaced a non-present parent: filling a hole
@@ -430,6 +436,11 @@ mod x86_64 {
         }
         if fork_mapping_locked(read_cr3()) {
             return Err("serialized child mappings are immutable");
+        }
+        if flags.0 & FLAG_USER != 0
+            && crate::dmaguard::claim_user(frame.addr) == crate::dmaguard::Claim::Conflict
+        {
+            return Err("user mapping of a DMA-pinned frame");
         }
         if !mm::shared_inc(frame) {
             return Err("shared frame is no longer live");
