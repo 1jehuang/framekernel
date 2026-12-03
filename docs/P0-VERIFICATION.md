@@ -821,7 +821,13 @@ in-table entries; 0.2 s) and `prove_ivrs_parser_panic_free_and_bounded`
 (80-byte arbitrary table, capacities 2 under Kani; 848 s) as counterparts of
 the context-entry and DMAR parser proofs. `scripts/run-qemu-amd-iommu.sh`
 passed on the cloud runner (unmapped NVMe DMA blocked, 255 faults recorded).
-Not modeled: AMD command-ring/COMPLETION_WAIT invalidation ordering.
+Not modeled: AMD command-ring/COMPLETION_WAIT invalidation ordering. First `.metal` AMD-Vi
+evidence (c8a.metal, rev 545b26d, default fail-closed build, disposable
+instance terminated): 4 AMD-Vi units translating, NVMe 05:00.0 in domain 1 with
+its stray Identify to an unmapped frame blocked (1 IOMMU fault) and `nvme_ok=1`,
+ENA 46:00.0 attached to domain 2. The run failed overall because ENA CREATE_SQ
+returned status 6 with no IOMMU fault (a separate open ENA issue), so this is
+partial hardware evidence, not P0.6 acceptance.
 Gaps: no interrupt remapping; not yet verified on `.metal`. P0.6 remains open until hardware acceptance.
 
 ### Shared page-table walker and IOMMU revocation (December 2, 2026)
