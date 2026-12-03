@@ -561,6 +561,9 @@ pub(crate) mod x86_64 {
                 IdtEntry::interrupt_gate(isr_lapic_timer as *const () as usize, 0);
             IDT.0[LAPIC_SPURIOUS_VECTOR as usize] =
                 IdtEntry::interrupt_gate(isr_spurious as *const () as usize, 0);
+            // Remapped 8259 spurious IRQ7/IRQ15 (see `disable_legacy_pic`): no EOI.
+            IDT.0[0x37] = IdtEntry::interrupt_gate(isr_spurious as *const () as usize, 0);
+            IDT.0[0x3F] = IdtEntry::interrupt_gate(isr_spurious as *const () as usize, 0);
             IDT.0[crate::tlb::TLB_VECTOR as usize] =
                 IdtEntry::interrupt_gate(isr_tlb_shootdown as *const () as usize, 0);
 
@@ -596,16 +599,41 @@ pub(crate) mod x86_64 {
         }
     }
 
+    /// Take the legacy 8259 PICs out of the interrupt path. An IMR mask alone is
+    /// not enough: the PIC still raises spurious IRQ7/IRQ15, which with the reset
+    /// vector base 8 arrives as vector 15 (an exception slot with no gate) and
+    /// faulted as #GP(0x7b) on c8a.metal right after the LAPIC was enabled. So
+    /// remap both PICs to 0x30..0x3F (outside the exception range), mask them,
+    /// and mask LAPIC LVT LINT0 (where firmware routes the PIC as ExtINT).
+    fn disable_legacy_pic(lapic_addr: u64) {
+        // SAFETY: standard 8259A ICW1-4 init on ports 0x20/0x21/0xA0/0xA1, then
+        // OCW1 mask-all; ring 0 port I/O with no memory effects. Idempotent.
+        unsafe {
+            for (port, val) in [
+                (0x20u16, 0x11u8), // ICW1: init, ICW4 needed
+                (0xA0, 0x11),
+                (0x21, 0x30), // ICW2: master base 0x30
+                (0xA1, 0x38), // ICW2: slave base 0x38
+                (0x21, 0x04), // ICW3: slave on IRQ2
+                (0xA1, 0x02),
+                (0x21, 0x01), // ICW4: 8086 mode
+                (0xA1, 0x01),
+                (0x21, 0xFF), // OCW1: mask all
+                (0xA1, 0xFF),
+            ] {
+                asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
+            }
+        }
+        let lint0 = crate::lapic::read(lapic_addr, 0x350);
+        crate::lapic::write(lapic_addr, 0x350, lint0 | (1 << 16));
+    }
+
     pub fn start_preempt_timer(lapic_addr: u64, initial_count: u32) {
         LAPIC_BASE.store(lapic_addr, Ordering::Relaxed);
         TIMER_ARMED.store(apic_id(lapic_addr) + 1, Ordering::Release);
         crate::lapic::detect();
         use crate::lapic;
-        // SAFETY: masking the legacy PIC is idempotent port I/O.
-        unsafe {
-            asm!("out 0x21, al", in("al") 0xFFu8, options(nomem, nostack, preserves_flags));
-            asm!("out 0xA1, al", in("al") 0xFFu8, options(nomem, nostack, preserves_flags));
-        }
+        disable_legacy_pic(lapic_addr);
         lapic::write(lapic_addr, 0xF0, 0x100 | (LAPIC_SPURIOUS_VECTOR as u32));
         lapic::write(lapic_addr, 0x3E0, 0x3);
         lapic::write(lapic_addr, 0x320, (1 << 17) | (LAPIC_TIMER_VECTOR as u32));
@@ -630,9 +658,8 @@ pub(crate) mod x86_64 {
         // We mask legacy 8259 PIC IRQs, enable the LAPIC SVR, configure the periodic timer,
         // wait for `target_ticks` interrupts, then mask the timer and disable interrupts.
         unsafe {
-            // Mask all legacy 8259 PIC IRQs so only LAPIC interrupts fire.
-            asm!("out 0x21, al", in("al") 0xFFu8, options(nomem, nostack, preserves_flags));
-            asm!("out 0xA1, al", in("al") 0xFFu8, options(nomem, nostack, preserves_flags));
+            // Legacy 8259 PICs off (remapped, masked, LINT0 masked).
+            disable_legacy_pic(lapic_addr);
 
             use crate::lapic;
             // Enable LAPIC + set spurious vector 0xFF.
