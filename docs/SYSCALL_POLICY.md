@@ -42,7 +42,7 @@ Real: `read`, `write`, `close`, `fstat`, `lseek`, `mmap`, `mprotect`, `munmap`,
 `arch_prctl`, `gettid`, `futex`, `sched_getaffinity`, `getdents64`,
 `set_tid_address`, `clock_gettime`, `clock_getres`, `exit_group`, `epoll_ctl`,
 `openat`, `mkdirat`, `newfstatat`, `unlinkat`, `readlinkat`, `unshare`,
-`epoll_create1`, `eventfd`, `eventfd2`, `dup3`, `pipe2`, `prlimit64`, `renameat2`, `getrandom`, `statx`,
+`epoll_create`, `epoll_create1`, `eventfd`, `eventfd2`, `dup3`, `pipe2`, `prlimit64`, `renameat2`, `getrandom`, `statx`,
 `close_range`, `faccessat2`, `fchmod`, `fchmodat`, `fchmodat2` (stored 07777
 bits carried through snapshots; every task is root, so no setuid strip on write),
 `madvise` (`MADV_DONTNEED` drops/zeroes pages),

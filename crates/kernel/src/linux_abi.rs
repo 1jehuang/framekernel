@@ -166,6 +166,7 @@ const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_UTIMENSAT: u64 = 280;
 const SYS_ACCEPT4: u64 = 288;
 const SYS_EPOLL_CREATE1: u64 = 291;
+const SYS_EPOLL_CREATE: u64 = 213;
 const SYS_PIPE2: u64 = 293;
 const SYS_DUP3: u64 = 292;
 const SYS_PRLIMIT64: u64 = 302;
@@ -753,6 +754,8 @@ pub struct ProcessContext {
     /// Set by a user #PF that hit cgroup `memory.max`: the fault-kill hook
     /// then delivers SIGKILL (memcg OOM kill) instead of SIGSEGV.
     memcg_oom: core::sync::atomic::AtomicBool,
+    /// prctl(2) state: comm, pdeathsig, no_new_privs, dumpable, ...
+    pub(crate) prctl: prctl::PrctlState,
 }
 
 impl ProcessContext {
@@ -1157,6 +1160,7 @@ impl ProcessContext {
             real_timer: crate::timedwait::RealTimer::default(),
             mono_lag: 0,
             memcg_oom: core::sync::atomic::AtomicBool::new(false),
+            prctl: prctl::PrctlState::new(),
         }
     }
 
@@ -1240,7 +1244,11 @@ impl ProcessContext {
         for (i, _) in norm.match_indices('/').skip(1) {
             let prefix = &norm[..i];
             if !self.vfs.is_dir("/", prefix) {
-                return if self.file_data("/", prefix).is_ok() { -20 } else { -2 };
+                return if self.file_data("/", prefix).is_ok() {
+                    -20
+                } else {
+                    -2
+                };
             }
         }
         -2
@@ -1416,7 +1424,11 @@ impl ProcessContext {
             let path = CowVfs::normalize_path(cwd, raw)?;
             if path == CGROUP_PROCS_PATH || path == CGROUP_THREADS_PATH {
                 let (procs, threads) = tasks::cgroup_members(self);
-                let ids = if path == CGROUP_PROCS_PATH { procs } else { threads };
+                let ids = if path == CGROUP_PROCS_PATH {
+                    procs
+                } else {
+                    threads
+                };
                 let mut text = String::new();
                 for id in ids {
                     text.push_str(&alloc::format!("{id}\n"));
@@ -1466,7 +1478,11 @@ impl ProcessContext {
             let s = core::str::from_utf8(src).map_err(|_| -EINVAL)?;
             let id: i64 = s.trim().parse().map_err(|_| -EINVAL)?;
             let (procs, threads) = tasks::cgroup_members(self);
-            let set = if path == CGROUP_PROCS_PATH { procs } else { threads };
+            let set = if path == CGROUP_PROCS_PATH {
+                procs
+            } else {
+                threads
+            };
             if id != 0 && !set.contains(&id) {
                 return Err(-crate::proc::ESRCH);
             }
@@ -1523,8 +1539,13 @@ impl ProcessContext {
         user_ptr: u64,
         len: usize,
     ) -> Result<usize, i64> {
-        if [MEMORY_MAX_PATH, PIDS_MAX_PATH, FILE_MAX_PATH, CPU_WEIGHT_PATH]
-            .contains(&path)
+        if [
+            MEMORY_MAX_PATH,
+            PIDS_MAX_PATH,
+            FILE_MAX_PATH,
+            CPU_WEIGHT_PATH,
+        ]
+        .contains(&path)
             || path == CGROUP_PROCS_PATH
             || path == CGROUP_THREADS_PATH
             || self.vfs.is_ns_control("/", path)
@@ -1632,7 +1653,8 @@ impl ProcessContext {
             SYS_SELECT | SYS_PSELECT6 => self.sys_select(args.a1, args.a2, args.a3, args.a4),
             SYS_PPOLL => self.sys_poll(args.a1, args.a2),
             SYS_KILL | SYS_TGKILL | SYS_TKILL => queue_self_signal(self, &args),
-            SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP | SYS_PRCTL => 0,
+            SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => 0,
+            SYS_PRCTL => self.sys_prctl(args.a1, args.a2, args.a3, args.a4, args.a5),
             SYS_SETRLIMIT => self.sys_prlimit64(0, args.a1, args.a2, 0),
             SYS_MREMAP => self.sys_mremap(args.a1, args.a2, args.a3, args.a4),
             SYS_DUP => self.sys_dup(args.a1 as usize),
@@ -1795,6 +1817,14 @@ impl ProcessContext {
             SYS_CLOCK_GETRES => self.sys_clock_getres(args.a1, args.a2),
             SYS_EXIT | SYS_EXIT_GROUP => return SyscallAction::Exit(args.a1 as i32 & 0xff),
             SYS_EPOLL_CREATE1 => self.sys_epoll_create1(args.a1),
+            // epoll_create(size): size is only checked to be positive.
+            SYS_EPOLL_CREATE => {
+                if args.a1 as i32 <= 0 {
+                    -EINVAL
+                } else {
+                    self.sys_epoll_create1(0)
+                }
+            }
             SYS_EVENTFD => self.sys_eventfd2(args.a1, 0),
             SYS_EVENTFD2 => self.sys_eventfd2(args.a1, args.a2),
             SYS_EPOLL_CTL => {
@@ -1825,7 +1855,11 @@ impl ProcessContext {
             SYS_READLINKAT => self.sys_readlinkat(args.a2, args.a3, args.a4 as usize),
             SYS_FACCESSAT | SYS_FACCESSAT2 => {
                 // faccessat (269) has no flags argument; faccessat2 does.
-                let flags = if args.nr == SYS_FACCESSAT2 { args.a4 } else { 0 };
+                let flags = if args.nr == SYS_FACCESSAT2 {
+                    args.a4
+                } else {
+                    0
+                };
                 match argcheck::access_args(args.a3, flags) {
                     Ok(()) => self.sys_access(args.a2),
                     Err(e) => e,
@@ -2526,7 +2560,10 @@ impl ProcessContext {
         if !is_anon && flags & 1 != 0 && prot & 2 != 0 {
             // do_mmap: a writable shared map of a file not open for write is
             // EACCES, checked before the filesystem's mmap op.
-            if let Some(Some(FdEntry::File { writable: false, .. })) = self.fds.get(fd as usize) {
+            if let Some(Some(FdEntry::File {
+                writable: false, ..
+            })) = self.fds.get(fd as usize)
+            {
                 return -13;
             }
             return -19; // ENODEV: this filesystem cannot map the file this way
@@ -3166,6 +3203,37 @@ impl ProcessContext {
         }
     }
 
+    fn sys_prctl(&mut self, option: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+        match prctl::prctl(&mut self.prctl, option, a2, a3, a4, a5) {
+            prctl::Op::Ret(v) => v,
+            prctl::Op::ReadName(ptr) => {
+                // strncpy_from_user of TASK_COMM_LEN - 1 bytes: stop at the
+                // first unreadable byte only if no NUL came before it.
+                let mut name = [0u8; 16];
+                for i in 0..15 {
+                    let mut b = [0u8; 1];
+                    if let Err(e) = self.copy_in(ptr + i as u64, &mut b) {
+                        return e;
+                    }
+                    name[i] = b[0];
+                    if b[0] == 0 {
+                        break;
+                    }
+                }
+                self.prctl.set_comm(&name);
+                0
+            }
+            prctl::Op::WriteName(ptr) => {
+                let comm = self.prctl.comm;
+                self.copy_out(ptr, &comm).map(|()| 0).unwrap_or_else(|e| e)
+            }
+            prctl::Op::WriteInt(ptr, v) => self
+                .copy_out(ptr, &v.to_le_bytes())
+                .map(|()| 0)
+                .unwrap_or_else(|e| e),
+        }
+    }
+
     fn sys_epoll_create1(&mut self, flags: u64) -> i64 {
         // Linux: EPOLL_CLOEXEC (== O_CLOEXEC) is the only flag.
         if flags & !O_CLOEXEC != 0 {
@@ -3186,15 +3254,22 @@ impl ProcessContext {
         const EPOLL_CTL_MOD: i32 = 3;
         const ENOENT: i64 = 2;
         const EEXIST: i64 = 17;
-        let Some(Some(FdEntry::Epoll(list))) = self.fds.get(epfd) else {
-            return -EBADF;
+        let list = match self.fds.get(epfd) {
+            Some(Some(FdEntry::Epoll(list))) => list,
+            // A valid fd that is not an epoll instance: EINVAL.
+            Some(Some(_)) => return -EINVAL,
+            _ => return -EBADF,
         };
         let list = list.clone();
         if target_fd as usize == epfd {
             return -EINVAL;
         }
-        if !matches!(self.fds.get(target_fd as usize), Some(Some(_))) {
-            return -EBADF;
+        match self.fds.get(target_fd as usize) {
+            Some(Some(_)) if op == EPOLL_CTL_DEL => {}
+            // Regular files and directories have no f_op->poll: EPERM.
+            Some(Some(FdEntry::File { .. })) => return -1,
+            Some(Some(_)) => {}
+            _ => return -EBADF,
         }
         // Linux x86_64 `struct epoll_event` is packed: events(u32) + data(u64).
         let mut ev = [0u8; 12];
@@ -3271,8 +3346,11 @@ impl ProcessContext {
         if maxevents == 0 || maxevents > i32::MAX as usize / 12 {
             return -EINVAL;
         }
-        let Some(Some(FdEntry::Epoll(list))) = self.fds.get(epfd) else {
-            return -EBADF;
+        let list = match self.fds.get(epfd) {
+            Some(Some(FdEntry::Epoll(list))) => list,
+            // A valid fd that is not an epoll instance: EINVAL.
+            Some(Some(_)) => return -EINVAL,
+            _ => return -EBADF,
         };
         let mut guard = list.lock();
         let mut ready_count = 0usize;
@@ -4932,6 +5010,7 @@ fn truncated_slot(fds: &[Option<FdEntry>]) -> bool {
 pub(crate) mod argcheck;
 mod inet_sys;
 mod mount_sys;
+pub(crate) mod prctl;
 mod tasks;
 mod unix_sys;
 pub(crate) use inet_sys::attach_external as attach_external_nic;
@@ -6037,6 +6116,71 @@ pub fn user_fault_hook(sig: i32) -> Option<(hal::syscall::UserRegs, u64)> {
         _ => None,
     }
 }
+/// `hal` synchronous-fault hook (Linux `force_sig_fault`): if the task has
+/// a handler for the fault signal and does not block it, build an
+/// `rt_sigframe` (siginfo si_code/si_addr, sigcontext trapno/err/cr2, full
+/// interrupted GPR + FP image) and return the handler entry registers.
+/// Otherwise reset a blocked/ignored disposition to SIG_DFL and return
+/// `None`, so `user_fault_hook` applies the default (fatal) action.
+pub fn user_signal_hook(
+    f: &hal::syscall::UserFault,
+    regs: &hal::syscall::UserRegs,
+) -> Option<hal::syscall::UserRegs> {
+    let sig = f.sig as u64;
+    if !(1..=64).contains(&sig) {
+        return None;
+    }
+    let mut guard = cur_proc().lock();
+    let proc = guard.as_mut()?;
+    // A #PF at cgroup memory.max is a memcg OOM kill, never a catchable SIGSEGV.
+    if proc.memcg_oom.load(core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let bit = signal::sigbit(sig);
+    let act = proc.sigact[sig as usize - 1];
+    let force_default = |proc: &mut ProcessContext| {
+        proc.sigact[sig as usize - 1] = signal::SigAction::default();
+        proc.sig_blocked &= !bit;
+    };
+    if !signal::fault_uses_handler(act.handler, proc.sig_blocked, sig) {
+        force_default(proc);
+        return None;
+    }
+    let (fp_img, fp_len) = regs.fx_state.to_sigframe();
+    let (frame, fp) = signal::frame_layout(regs.rsp, fp_len as u64);
+    let old_mask = proc.sig_blocked;
+    let info = signal::fault_siginfo(f);
+    let mut bytes = signal::build_frame(regs, act.restorer, fp, fp_len > 512, old_mask, &info);
+    signal::set_fault_context(&mut bytes, f);
+    let ok = act.flags & signal::SA_RESTORER != 0
+        && proc.copy_out(fp, &fp_img[..fp_len]).is_ok()
+        && proc.copy_out(frame, &bytes).is_ok();
+    if !ok {
+        // Linux: an unwritable frame is a forced (uncatchable) SIGSEGV.
+        force_default(proc);
+        return None;
+    }
+    let mut block = act.mask;
+    if act.flags & signal::SA_NODEFER == 0 {
+        block |= bit;
+    }
+    proc.sig_blocked = (old_mask | block) & !signal::UNBLOCKABLE;
+    if act.flags & signal::SA_RESETHAND != 0 {
+        proc.sigact[sig as usize - 1] = signal::SigAction::default();
+    }
+    let mut h = *regs;
+    h.rcx = act.handler;
+    h.rsp = frame;
+    h.rdi = sig;
+    h.rsi = frame + signal::INFO_OFF;
+    h.rdx = frame + signal::UC_OFF;
+    h.rax = 0;
+    h.r11 &= !(1 << 10 | 1 << 8 | 1 << 18); // clear DF, TF, AC
+    h.iret = false;
+    h.fx_state = hal::syscall::FxState::new();
+    Some(h)
+}
+
 const SIGKILL: u64 = 9;
 const SIGSTOP: u64 = 19;
 
@@ -7038,12 +7182,26 @@ mod tests {
         assert!(a > 0);
         let a = a as u64;
         assert_eq!(
-            p.sys_mmap(a + PAGE_SIZE, PAGE_SIZE, 1, MAP_ANONYMOUS | 2 | MAP_FIXED_NOREPLACE, -1, 0),
+            p.sys_mmap(
+                a + PAGE_SIZE,
+                PAGE_SIZE,
+                1,
+                MAP_ANONYMOUS | 2 | MAP_FIXED_NOREPLACE,
+                -1,
+                0
+            ),
             -17
         );
         let past = a + 8 * PAGE_SIZE;
         assert_eq!(
-            p.sys_mmap(past, PAGE_SIZE, 1, MAP_ANONYMOUS | 2 | MAP_FIXED_NOREPLACE, -1, 0),
+            p.sys_mmap(
+                past,
+                PAGE_SIZE,
+                1,
+                MAP_ANONYMOUS | 2 | MAP_FIXED_NOREPLACE,
+                -1,
+                0
+            ),
             past as i64
         );
     }

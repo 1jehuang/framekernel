@@ -207,6 +207,7 @@ pub const SUPPORTED: &[Supported] = &[
     l(201, "time", "clock_gettime"),
     m(202, "futex"),
     m(204, "sched_getaffinity"),
+    m(213, "epoll_create"),
     m(217, "getdents64"),
     m(218, "set_tid_address"),
     m(228, "clock_gettime"),

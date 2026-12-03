@@ -105,7 +105,8 @@ pub(super) fn cgroup_members(cur: &ProcessContext) -> (Vec<i64>, Vec<i64>) {
     let mut threads = Vec::new();
     let others = s.parked.values().map(|p| &p.proc);
     for p in core::iter::once(cur).chain(others) {
-        if p.task.ns != cur.task.ns || (p.pid != cur.pid && s.zombies.iter().any(|z| z.1 == p.pid)) {
+        if p.task.ns != cur.task.ns || (p.pid != cur.pid && s.zombies.iter().any(|z| z.1 == p.pid))
+        {
             continue;
         }
         procs.push(p.vpid);
@@ -830,6 +831,7 @@ fn spawn_child_context(parent: &ProcessContext, pid: i64) -> ProcessContext {
     let mut child = ProcessContext::new(pid, parent.vfs.share());
     child.cwd = parent.cwd.clone();
     child.exe = parent.exe.clone();
+    child.prctl = parent.prctl.for_child();
     child.inherit_fds(parent, false);
     child.brk_cur = parent.brk_cur;
     child.mmap_next = parent.mmap_next;
