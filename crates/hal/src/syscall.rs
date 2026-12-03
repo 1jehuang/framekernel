@@ -100,8 +100,9 @@ const _: () = {
     assert!(core::mem::offset_of!(EntryCpu, ucr3) == 56);
     assert!(core::mem::offset_of!(EntryCpu, exit) == ENTRY_CPU_EXIT);
     assert!(core::mem::size_of::<EntryCpu>() == 256);
-    assert!(core::mem::size_of::<PreemptFrame>() == 160);
 };
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+const _: () = assert!(core::mem::size_of::<PreemptFrame>() == 160);
 
 /// User x87/SSE/AVX context in the standard (non-compacted) XSAVE format.
 ///
