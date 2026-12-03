@@ -71,6 +71,9 @@ pub const ADMIN_SET_FEATURE: u8 = 9;
 pub const FEATURE_DEVICE_ATTRIBUTES: u8 = 1;
 pub const FEATURE_MTU: u8 = 14;
 pub const FEATURE_LLQ: u8 = 4;
+pub const FEATURE_HW_HINTS: u8 = 3;
+pub const FEATURE_STATELESS_OFFLOAD: u8 = 11;
+pub const FEATURE_RSS_IND_TABLE: u8 = 12;
 pub const FEATURE_MAX_QUEUES_EXT: u8 = 7;
 pub const FEATURE_AENQ_CONFIG: u8 = 26;
 pub const FEATURE_HOST_ATTR_CONFIG: u8 = 28;
@@ -414,12 +417,18 @@ pub fn encode_host_info(bdf: u16, num_cpus: u16) -> [u8; 196] {
     let mut h = [0u8; 196];
     h[0..4].copy_from_slice(&1u32.to_le_bytes()); // ENA_ADMIN_OS_LINUX
     h[4..15].copy_from_slice(b"rust-kernel");
-    h[136..140].copy_from_slice(b"6.1\0");
+    h[132..136].copy_from_slice(&0x0006_0100u32.to_le_bytes()); // os_dist
+    h[136..141].copy_from_slice(b"6.1.0");
     h[168..172].copy_from_slice(&0x0006_0100u32.to_le_bytes());
     h[172..176].copy_from_slice(&(2u32 | 8 << 8).to_le_bytes());
     h[184..186].copy_from_slice(&0x0200u16.to_le_bytes());
     h[186..188].copy_from_slice(&bdf.to_le_bytes());
     h[188..190].copy_from_slice(&num_cpus.to_le_bytes());
+    // driver_supported_features, as Linux advertises minus rx_offset (bit 1, which
+    // would let the device place RX data at an offset) and PHC (bit 8): interrupt
+    // moderation (2), rx buffer mirroring (3), RSS configurable key (4), rx page
+    // reuse (6). None changes the wire format of what this driver consumes.
+    h[192..196].copy_from_slice(&(1u32 << 2 | 1 << 3 | 1 << 4 | 1 << 6).to_le_bytes());
     h
 }
 
@@ -760,6 +769,10 @@ impl Ena {
         // is cleared. Per-vector masks stay set, so nothing is ever delivered (the
         // driver polls); the device only sees a programmed, enabled table, which
         // c8a.metal's ENA may require before CREATE_SQ (status 6 otherwise).
+        // Real, deliverable MSI-X like Linux: vectors 0 (admin/AENQ) and 1 (IO
+        // pair 0) target this CPU's LAPIC at DEVICE_IRQ_VECTOR (an EOI-only
+        // handler) and are unmasked; the driver still polls completions.
+        let msi_addr = 0xFEE0_0000u32 | (crate::lapic::current_apic_id() & 0xff) << 12;
         if let Some((table, n)) = crate::pci::msix_table(&info.pci) {
             for v in 0..n.min(2) as u64 {
                 let e = table + 16 * v;
@@ -767,7 +780,10 @@ impl Ena {
                 // MSI-X table BAR window (BIR/offset from its capability); MSI-X
                 // table entries are four aligned dwords.
                 unsafe {
-                    for (i, val) in [0xFEE0_0000u32, 0, 0xFF, 1].into_iter().enumerate() {
+                    for (i, val) in [msi_addr, 0, crate::lapic::DEVICE_IRQ_VECTOR as u32, 0]
+                        .into_iter()
+                        .enumerate()
+                    {
                         core::ptr::write_volatile(crate::phys::ptr::<u32>(e + 4 * i as u64), val);
                     }
                 }
@@ -840,7 +856,7 @@ impl Ena {
             REG_AENQ_CAPS,
             AENQ_DEPTH as u32 | ((ADMIN_ENTRY_SIZE as u32) << 16),
         );
-        nic.wr(REG_INTR_MASK, 1); // polled admin queue
+        nic.wr(REG_INTR_MASK, 0); // Linux: admin interrupts unmasked (we still poll)
         nic.wr(REG_AENQ_HEAD_DB, AENQ_DEPTH as u32);
 
         let attr = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_DEVICE_ATTRIBUTES))?;
@@ -863,7 +879,14 @@ impl Ena {
         let host = Self::alloc(&info.pci)?;
         let p = &info.pci;
         let bdf = (p.bus as u16) << 8 | (p.dev as u16) << 3 | p.func as u16;
-        Self::write_bytes(&host, 0, &encode_host_info(bdf, 1));
+        Self::write_bytes(
+            &host,
+            0,
+            &encode_host_info(
+                bdf,
+                crate::smp::online_cpu_count().min(u16::MAX as u32) as u16,
+            ),
+        );
         let r = nic.admin(|id, ph| admin_set_host_attr(id, ph, host.addr));
         BRINGUP[1].store(st(&r), core::sync::atomic::Ordering::Relaxed);
         let r = nic.admin(|id, ph| {
@@ -884,6 +907,17 @@ impl Ena {
         // feature only when DEVICE_ATTRIBUTES advertises it (supported_features bit
         // 4) and otherwise uses host placement, as this driver does. The response
         // lands in the admin trace; the device-memory TX path is not implemented.
+        // Linux's remaining ena_com_get_dev_attr_feat / ena_com_rss_init GETs, each
+        // only when advertised: HW hints, stateless offload, RSS indirection table.
+        for f in [
+            FEATURE_HW_HINTS,
+            FEATURE_STATELESS_OFFLOAD,
+            FEATURE_RSS_IND_TABLE,
+        ] {
+            if supported_features() & (1 << f) != 0 {
+                let _ = nic.admin(|id, ph| admin_get_feature(id, ph, f));
+            }
+        }
         if supported_features() & (1 << FEATURE_LLQ) != 0 {
             let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_LLQ));
         }
@@ -902,7 +936,24 @@ impl Ena {
                 nic.admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz, 0))
             })?;
         let (tx_cq_idx, _, tx_cq_db) = parse_create_cq_resp(&c);
-        let c = nic.admin(|id, ph| admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth))?;
+        let c =
+            match nic.admin(|id, ph| admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth)) {
+                Ok(c) => c,
+                Err(e) => {
+                    // Diagnostic probe: is host-placement RX also refused? Both
+                    // commands land in the admin trace; the TX error is returned.
+                    let (rx_sq_phys, rx_cq_phys) = (nic.rx_sq.addr, nic.rx_cq.addr);
+                    if let Ok(c) = nic.admin(|id, ph| {
+                        admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE, 1)
+                    }) {
+                        let rx_cq_idx = parse_create_cq_resp(&c).0;
+                        let _ = nic.admin(|id, ph| {
+                            admin_create_sq(id, ph, false, rx_cq_idx, rx_sq_phys, depth)
+                        });
+                    }
+                    return Err(e);
+                }
+            };
         nic.tx_db = parse_create_sq_resp(&c).1;
         nic.tx_cq_head_db = tx_cq_db;
 
