@@ -413,6 +413,10 @@ fn eventfd_semantics() {
         check("epoll first both", wait() == [0xE7, 0x1E]);
         // Edge fired once; level keeps reporting.
         check("epoll et no repeat", wait() == [0x1E]);
+        // A new write while still readable is a new edge (mio's waker).
+        sys(1, [efd, 1u64.to_le_bytes().as_ptr() as i64, 8, 0, 0, 0]);
+        check("epoll et write edge", wait() == [0xE7, 0x1E]);
+        check("epoll et write once", wait() == [0x1E]);
         let mut buf = [0u8; 8];
         sys(0, [efd, buf.as_mut_ptr() as i64, 8, 0, 0, 0]);
         let (r, e) = sys(0, [efd, buf.as_mut_ptr() as i64, 8, 0, 0, 0]);

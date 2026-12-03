@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use hal::mm::{self, SpinLock};
 use hal::paging::{self, PageFlags};
 use hal::syscall::{self, SyscallAction, SyscallArgs};
-use hal::{PAGE_SIZE, uaccess};
+use hal::{uaccess, PAGE_SIZE};
 
 use crate::filedata::FileData;
 use crate::rng::SandboxRng;
@@ -199,6 +199,8 @@ struct EpollItem {
     /// `EPOLLET`: readiness bits already reported and not since re-armed
     /// (by the condition dropping, or an `EAGAIN` on the fd).
     reported: u32,
+    /// `EPOLLET`: backlog seen at the last scan (see `fd_level`).
+    level: u64,
 }
 
 /// Linux `eventfd` counter (`EFD_SEMAPHORE` / `EFD_NONBLOCK` semantics).
@@ -1265,9 +1267,36 @@ impl ProcessContext {
             );
         }
         #[cfg(feature = "jcode-workload")]
+        {
+            use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static T: AtomicU64 = AtomicU64::new(0);
+            if args.nr == 0 && args.a1 == 0 && ret > 0 {
+                T.store(600, Relaxed);
+            }
+            if T.load(Relaxed) > 0 && args.nr != 435 {
+                T.fetch_sub(1, Relaxed);
+                hal::kprintln!(
+                    "[jtrace] pid={} tid={} nr={} a1={:#x} a2={:#x} a3={:#x} ret={}",
+                    self.pid,
+                    self.active_tid,
+                    args.nr,
+                    args.a1,
+                    args.a2,
+                    args.a3,
+                    ret
+                );
+            }
+        }
+        #[cfg(feature = "jcode-workload")]
         if matches!(args.nr, 0 | 230 | 232) {
-            static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-            let n = N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            static N: [core::sync::atomic::AtomicU64; 3] =
+                [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+            let slot = match args.nr {
+                0 => 0,
+                230 => 1,
+                _ => 2,
+            };
+            let n = N[slot].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             if n % (1 << 20) < 6 {
                 hal::kprintln!(
                     "[jcode-spin] n={} pid={} nr={} a1={:#x} a2={:#x} a3={:#x} a4={:#x} ret={}",
@@ -1973,7 +2002,11 @@ impl ProcessContext {
             }
             p += PAGE_SIZE;
         }
-        if hole { -ENOMEM } else { 0 }
+        if hole {
+            -ENOMEM
+        } else {
+            0
+        }
     }
 
     fn sys_writev(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
@@ -2278,6 +2311,7 @@ impl ProcessContext {
                     events,
                     data,
                     reported: 0,
+                    level: 0,
                 });
                 0
             }
@@ -2287,6 +2321,7 @@ impl ProcessContext {
                     events,
                     data,
                     reported: 0,
+                    level: 0,
                 };
                 0
             }
@@ -2311,6 +2346,17 @@ impl ProcessContext {
         }
     }
 
+    /// Pending-input amount on `fd` (eventfd count, pipe/socket backlog),
+    /// whose growth is a new edge for `EPOLLET`.
+    fn fd_level(&self, fd: i32) -> u64 {
+        match self.fds.get(fd as usize).and_then(Option::as_ref) {
+            Some(FdEntry::EventFd(ev)) => ev.lock().count,
+            Some(FdEntry::PipeRead(p)) => p.lock().data.len() as u64,
+            Some(FdEntry::Local(s)) => s.inbox.lock().len() as u64,
+            _ => 0,
+        }
+    }
+
     fn sys_epoll_wait(&self, epfd: usize, events_ptr: u64, maxevents: usize) -> i64 {
         const EPOLLERR_HUP: u32 = 0x8 | 0x10;
         const EPOLLET: u32 = 1 << 31;
@@ -2332,6 +2378,14 @@ impl ProcessContext {
             let mut revents = u32::from(self.poll_revents(item.fd, want) & !0x20);
             if item.events & EPOLLET != 0 {
                 // Edge: a bit fires when it rises; bits that dropped re-arm.
+                // Linux also queues an edge on every new write while already
+                // readable (mio's eventfd waker never drains it): a grown
+                // eventfd count / pipe or socket backlog re-arms IN.
+                let level = self.fd_level(item.fd);
+                if level > item.level {
+                    item.reported &= !1;
+                }
+                item.level = level;
                 item.reported &= revents;
                 let fresh = revents & !item.reported;
                 item.reported |= revents;
@@ -3748,6 +3802,19 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                     tasks::FutexWait::Legacy => {}
                 }
             }
+            #[cfg(feature = "jcode-workload")]
+            if retry_read {
+                static R: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+                if R.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % (1 << 20) < 4 {
+                    hal::kprintln!(
+                        "[jcode-retry] nr={} a1={:#x} tid={} runnable={}",
+                        args.nr,
+                        args.a1,
+                        proc.active_tid,
+                        proc.runnable.len()
+                    );
+                }
+            }
             // Every thread is only waiting: block the process instead of
             // rotating until the next timer tick.
             if (retry_read || args.nr == SYS_FUTEX)
@@ -3792,7 +3859,22 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         }
         drop(guard);
         match proc_level {
-            Some(true) => return tasks::block_and_retry(args.nr, &[tasks::IO], None),
+            Some(true) => {
+                #[cfg(feature = "jcode-workload")]
+                {
+                    static B: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+                    if B.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % (1 << 20) < 4 {
+                        hal::kprintln!(
+                            "[jcode-block] nr={} a1={:#x} a2={:#x} a3={:#x}",
+                            args.nr,
+                            args.a1,
+                            args.a2,
+                            args.a3
+                        );
+                    }
+                }
+                return tasks::block_and_retry(args.nr, &[tasks::IO], None);
+            }
             Some(false) if args.nr == SYS_SCHED_YIELD => return tasks::yield_process(),
             _ => {}
         }
@@ -4247,7 +4329,7 @@ fn raise_alarm(p: &mut ProcessContext) {
 /// the unslept time in `*rem` (relative sleeps), or a transparent restart
 /// (untimed futex under SA_RESTART). `None` means block as usual.
 pub(super) fn signal_interrupt(args: &SyscallArgs, timed: bool) -> Option<SyscallAction> {
-    use crate::timedwait::{OnSignal, on_signal};
+    use crate::timedwait::{on_signal, OnSignal};
     let mut guard = CURRENT_PROC.lock();
     let proc = guard.as_mut()?;
     raise_alarm(proc);
