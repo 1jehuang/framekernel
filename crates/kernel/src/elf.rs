@@ -768,11 +768,21 @@ fn map_ro_segment_shared(
     }
 }
 
-/// Unmap and free all pages owned by a loaded ELF image.
+/// Unmap and free all pages owned by a loaded ELF image, and drop the
+/// `[vvar]`/`[vdso]` shared mappings `load_elf64` added (one shared-frame
+/// reference each), so a long-lived address space that ran a fixture does
+/// not pin them.
 pub fn unload_elf(loaded: LoadedElf) {
     for vaddr in loaded.mapped_pages {
         if let Some(frame) = paging::unmap_4k(vaddr) {
             mm::dealloc_frame(frame);
+        }
+    }
+    for va in [crate::vdso::VVAR_ADDR, crate::vdso::VDSO_ADDR] {
+        // A shared leaf's reference is dropped inside; an owned frame here
+        // would be a foreign mapping, returned to the allocator.
+        if let Some(paging::Unmapped::Owned(f)) = paging::unmap_4k_entry(va) {
+            mm::dealloc_frame(f);
         }
     }
 }
