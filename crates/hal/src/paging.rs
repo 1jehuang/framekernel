@@ -171,12 +171,12 @@ mod x86_64 {
         // are valid 4 KiB physical pages.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                old_pml4 as *const u8,
-                new_frame.addr as *mut u8,
+                crate::phys::ptr::<u8>(old_pml4) as *const u8,
+                crate::phys::ptr::<u8>(new_frame.addr),
                 PAGE_SIZE as usize,
             );
             // Reserve PML4 slot 1 (0x0000_0080_0000_0000..0x0000_0100_0000_0000) cleanly for Ring 3.
-            *(new_frame.addr as *mut u64).add(1) = 0;
+            *(crate::phys::ptr::<u64>(new_frame.addr)).add(1) = 0;
             crate::tlb::set_kernel_root(new_frame.addr);
             write_cr3(new_frame.addr);
         }
@@ -237,16 +237,26 @@ mod x86_64 {
         fn read(&self, table: u64, index: usize) -> u64 {
             // SAFETY: the walker only passes the active root, a table taken from a
             // present non-huge entry, or a fresh table; index < 512 by construction.
-            unsafe { (table as *const u64).add(index & 511).read_volatile() }
+            unsafe {
+                (crate::phys::ptr::<u64>(table) as *const u64)
+                    .add(index & 511)
+                    .read_volatile()
+            }
         }
         fn write(&mut self, table: u64, index: usize, entry: u64) {
             // SAFETY: as for `read`; the caller holds the only mutator of the active tree.
-            unsafe { (table as *mut u64).add(index & 511).write_volatile(entry) }
+            unsafe {
+                (crate::phys::ptr::<u64>(table))
+                    .add(index & 511)
+                    .write_volatile(entry)
+            }
         }
         fn alloc_table(&mut self) -> Option<u64> {
             let frame = mm::alloc_frame()?;
             // SAFETY: newly allocated frame is exclusively ours; zero it before linking.
-            unsafe { core::ptr::write_bytes(frame.addr as *mut u8, 0, PAGE_SIZE as usize) };
+            unsafe {
+                core::ptr::write_bytes(crate::phys::ptr::<u8>(frame.addr), 0, PAGE_SIZE as usize)
+            };
             Some(frame.addr)
         }
     }
@@ -361,7 +371,11 @@ mod x86_64 {
         fn free_level(table: u64, level: usize) {
             for i in 0..512 {
                 // SAFETY: `table` is a live, no-longer-active user page table frame.
-                let e = unsafe { (table as *const u64).add(i).read_volatile() };
+                let e = unsafe {
+                    (crate::phys::ptr::<u64>(table) as *const u64)
+                        .add(i)
+                        .read_volatile()
+                };
                 if e & FLAG_PRESENT == 0 {
                     continue;
                 }
@@ -376,7 +390,11 @@ mod x86_64 {
         // Slot 0 is the shared kernel identity map; slots 1..256 are user space.
         for slot in 1..256 {
             // SAFETY: `root` is an inactive PML4 frame created by `create_user_pml4`.
-            let e = unsafe { (root as *const u64).add(slot).read_volatile() };
+            let e = unsafe {
+                (crate::phys::ptr::<u64>(root) as *const u64)
+                    .add(slot)
+                    .read_volatile()
+            };
             if e & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT | FLAG_USER && e & FLAG_HUGE == 0 {
                 free_level(e & ADDR_MASK, 3);
             }
@@ -582,8 +600,8 @@ mod x86_64 {
         // SAFETY: Both `cur_pml4` and `new_frame.addr` are valid 4 KiB-aligned
         // physical frames in the identity-mapped region.
         unsafe {
-            let src = cur_pml4 as *const u64;
-            let dst = new_frame.addr as *mut u64;
+            let src = crate::phys::ptr::<u64>(cur_pml4) as *const u64;
+            let dst = crate::phys::ptr::<u64>(new_frame.addr);
             core::ptr::write_bytes(dst, 0, 512);
             // Share kernel low-half identity mapping (PML4 slot 0) only.
             *dst = *src;
@@ -608,21 +626,35 @@ mod x86_64 {
         }
         fn entry(&self, table: u64, index: usize) -> u64 {
             // SAFETY: the private walker supplies a live identity-mapped table and index < 512.
-            unsafe { (table as *const u64).add(index).read_volatile() }
+            unsafe {
+                (crate::phys::ptr::<u64>(table) as *const u64)
+                    .add(index)
+                    .read_volatile()
+            }
         }
         fn set(&mut self, table: u64, index: usize, entry: u64) {
             // SAFETY: clone construction or serialized insertion into an exclusively owned table.
-            unsafe { (table as *mut u64).add(index).write(entry) }
+            unsafe { (crate::phys::ptr::<u64>(table)).add(index).write(entry) }
         }
         fn copy_leaf(&mut self, src: u64, dst: u64) {
             // SAFETY: source is a present user RAM frame and destination a distinct fresh frame.
             unsafe {
-                core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, PAGE_SIZE as usize)
+                core::ptr::copy_nonoverlapping(
+                    crate::phys::ptr::<u8>(src) as *const u8,
+                    crate::phys::ptr::<u8>(dst),
+                    PAGE_SIZE as usize,
+                )
             }
         }
         fn fill(&mut self, dst: u64, bytes: &[u8]) {
             // SAFETY: dst is an unpublished zeroed frame, and bytes fits within it.
-            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len()) }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    crate::phys::ptr::<u8>(dst),
+                    bytes.len(),
+                )
+            }
         }
         fn free(&mut self, frame: u64) {
             mm::dealloc_frame(PhysFrame::from_raw(frame));

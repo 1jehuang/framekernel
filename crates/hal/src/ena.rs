@@ -486,7 +486,7 @@ fn mmio_read32(base: u64, offset: usize) -> u32 {
     // SAFETY: Caller verified `base` is a valid, identity-mapped ENA BAR0 MMIO region and
     // every offset used by this driver is an aligned register below 0x100.
     unsafe {
-        core::ptr::read_volatile((base as usize + offset) as *const u32)
+        core::ptr::read_volatile(crate::phys::ptr::<u32>((base as usize + offset) as u64))
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
@@ -500,7 +500,10 @@ fn mmio_write32(base: u64, offset: usize, val: u32) {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     // SAFETY: Same BAR0/offset invariant as `mmio_read32`.
     unsafe {
-        core::ptr::write_volatile((base as usize + offset) as *mut u32, val)
+        core::ptr::write_volatile(
+            crate::phys::ptr::<u32>((base as usize + offset) as u64),
+            val,
+        )
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = (base, offset, val);
@@ -602,7 +605,7 @@ impl Ena {
     fn rd(&mut self, reg: usize) -> u32 {
         self.mmio_seq = self.mmio_seq.wrapping_add(1);
         let seq = self.mmio_seq;
-        let resp = self.mmio_resp.addr as *mut u32;
+        let resp = crate::phys::ptr::<u32>(self.mmio_resp.addr);
         // SAFETY: `mmio_resp` is a driver-owned zeroed DMA frame; we write the 8-byte
         // response slot at its start before handing the request to the device.
         unsafe { core::ptr::write_volatile(resp, (seq.wrapping_add(0xdead) as u32) & 0xffff) };
@@ -638,7 +641,7 @@ impl Ena {
         unsafe {
             core::ptr::copy_nonoverlapping(
                 data.as_ptr(),
-                (frame.addr as usize + off) as *mut u8,
+                crate::phys::ptr::<u8>((frame.addr as usize + off) as u64),
                 data.len(),
             );
         }
@@ -648,7 +651,11 @@ impl Ena {
         debug_assert!(off + N <= 4096);
         // SAFETY: Same owned-frame/bounds invariant as `write_bytes`; read volatile because
         // the device updates completion entries via DMA.
-        unsafe { core::ptr::read_volatile((frame.addr as usize + off) as *const [u8; N]) }
+        unsafe {
+            core::ptr::read_volatile(crate::phys::ptr::<[u8; N]>(
+                (frame.addr as usize + off) as u64,
+            ))
+        }
     }
 
     fn admin(
@@ -927,7 +934,13 @@ impl Ena {
         let addr = buf_addr(&self.tx_bufs, slot);
         // SAFETY: `addr..addr+BUF_SIZE` is a driver-owned DMA buffer and the device does
         // not read it until the doorbell below publishes the descriptor.
-        unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), addr as *mut u8, frame.len()) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                frame.as_ptr(),
+                crate::phys::ptr::<u8>(addr),
+                frame.len(),
+            )
+        };
         let d = encode_tx_desc(addr, frame.len() as u16, slot as u16, self.tx_tail.phase());
         Self::write_bytes(
             &self.tx_sq,
@@ -964,7 +977,7 @@ impl Ena {
                 // `len <= BUF_SIZE` bounds the copy within it.
                 unsafe {
                     core::ptr::copy_nonoverlapping(
-                        buf_addr(&self.rx_bufs, id) as *const u8,
+                        crate::phys::ptr::<u8>(buf_addr(&self.rx_bufs, id)) as *const u8,
                         out.as_mut_ptr(),
                         len,
                     )

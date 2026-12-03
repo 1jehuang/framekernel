@@ -103,12 +103,12 @@ mod imp {
         fn mmio_read(&mut self, addr: usize) -> u32 {
             // SAFETY: `addr` = identity-mapped UC LAPIC page + 16-byte-aligned
             // register offset below 0x400 (proved in-page by `proofs`).
-            unsafe { core::ptr::read_volatile(addr as *const u32) }
+            unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(addr as u64) as *const u32) }
         }
         #[inline]
         fn mmio_write(&mut self, addr: usize, v: u32) {
             // SAFETY: as in `mmio_read`.
-            unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
+            unsafe { core::ptr::write_volatile(crate::phys::ptr::<u32>(addr as u64), v) }
         }
     }
 

@@ -239,7 +239,9 @@ fn active_page_accessible(write: bool) -> impl FnMut(u64) -> bool {
             // walker bounds index below 512. No concurrent table reclamation is
             // permitted during usercopy. Proving/enforcing that ownership and
             // synchronization contract remains a separate P0 obligation.
-            Some(unsafe { core::ptr::read_volatile((table as *const u64).add(index)) })
+            Some(unsafe {
+                core::ptr::read_volatile((crate::phys::ptr::<u64>(table) as *const u64).add(index))
+            })
         })
     }
 }

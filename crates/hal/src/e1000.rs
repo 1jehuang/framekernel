@@ -131,17 +131,17 @@ impl E1000 {
     fn rd(&self, reg: u64) -> u32 {
         // SAFETY: `bar0` is the device's identity-mapped 128 KiB MMIO BAR and every
         // register offset used by this driver is a 4-byte aligned offset below 0x6000.
-        unsafe { core::ptr::read_volatile((self.bar0 + reg) as *const u32) }
+        unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(self.bar0 + reg)) }
     }
 
     #[inline]
     fn wr(&self, reg: u64, val: u32) {
         // SAFETY: Same BAR/offset invariant as `rd`.
-        unsafe { core::ptr::write_volatile((self.bar0 + reg) as *mut u32, val) }
+        unsafe { core::ptr::write_volatile(crate::phys::ptr::<u32>(self.bar0 + reg), val) }
     }
 
     fn desc_ptr(ring: &PhysFrame, i: usize) -> *mut [u8; 16] {
-        (ring.addr as usize + (i % RING_LEN) * 16) as *mut [u8; 16]
+        crate::phys::ptr::<[u8; 16]>(ring.addr + ((i % RING_LEN) * 16) as u64)
     }
 
     /// Reset the controller, program rings and enable RX/TX. Polled mode (all IRQs masked).
@@ -259,7 +259,13 @@ impl E1000 {
         let addr = buf_addr(&self.tx_bufs, i);
         // SAFETY: `addr..addr+BUF_SIZE` is a driver-owned DMA buffer half-frame and
         // `frame.len() <= BUF_SIZE`; the device does not read it until TDT advances.
-        unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), addr as *mut u8, frame.len()) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                frame.as_ptr(),
+                crate::phys::ptr::<u8>(addr),
+                frame.len(),
+            )
+        };
         let d = encode_tx_desc(addr, frame.len() as u16);
         // SAFETY: Same descriptor bounds as above.
         unsafe { core::ptr::write_volatile(Self::desc_ptr(&self.tx_ring, i), d) };
@@ -291,7 +297,7 @@ impl E1000 {
                     // the driver-owned RX buffer for slot `i`.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
-                            buf_addr(&self.rx_bufs, i) as *const u8,
+                            crate::phys::ptr::<u8>(buf_addr(&self.rx_bufs, i)) as *const u8,
                             out.as_mut_ptr(),
                             len,
                         )

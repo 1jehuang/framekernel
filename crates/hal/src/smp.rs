@@ -163,7 +163,11 @@ mod imp {
         // SAFETY: Low memory 0x8000..0x9000 is identity-mapped and unused after
         // ExitBootServices; the page image is validated by `proofs`.
         unsafe {
-            core::ptr::copy_nonoverlapping(page.as_ptr(), TRAMPOLINE_ADDR as *mut u8, page.len());
+            core::ptr::copy_nonoverlapping(
+                page.as_ptr(),
+                crate::phys::ptr::<u8>(TRAMPOLINE_ADDR),
+                page.len(),
+            );
         }
 
         let mut expected = 1u32;
@@ -182,7 +186,7 @@ mod imp {
             // checked in (or timed out) and no longer reads it.
             unsafe {
                 core::ptr::write_volatile(
-                    (TRAMPOLINE_ADDR + MB_STACK as u64) as *mut u64,
+                    crate::phys::ptr::<u64>(TRAMPOLINE_ADDR + MB_STACK as u64),
                     ap_stack_top(stack.addr, AP_STACK_PAGES + 1),
                 )
             };
@@ -213,7 +217,9 @@ mod imp {
         if online < expected {
             // SAFETY: 0x8F48 is the trampoline progress byte in the mailbox page.
             let stage = unsafe {
-                core::ptr::read_volatile((TRAMPOLINE_ADDR + MB_PROGRESS as u64) as *const u8)
+                core::ptr::read_volatile(crate::phys::ptr::<u8>(
+                    TRAMPOLINE_ADDR + MB_PROGRESS as u64,
+                ))
             };
             crate::kprintln!(
                 "[rust-kernel] SMP: {online}/{expected} online; AP trampoline progress byte={stage} (0=never ran real-mode code, 1=real mode, 2=reached long mode)"
