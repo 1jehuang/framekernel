@@ -13,6 +13,7 @@ pub mod filedata;
 pub mod futex;
 pub mod inet;
 mod linux_abi;
+pub mod mounts;
 pub mod net;
 pub mod ownership;
 pub mod proc;

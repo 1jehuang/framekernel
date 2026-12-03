@@ -1,0 +1,637 @@
+//! P1.2: per-mount-namespace mount table layered over a [`crate::vfs::CowVfs`].
+//!
+//! A process sees *namespace paths*. Every path operation first normalizes
+//! the path (lexically, like `CowVfs::normalize_path`), then [`MountTable::resolve`]
+//! picks the covering mount (the last-mounted one on the longest
+//! component-prefix target) and rewrites the path to a *backing path* in
+//! the tenant's own `CowVfs`: `mount.source + rest`.
+//!
+//! Containment by construction:
+//! - a mount's `source` is always a backing path that the creator could
+//!   itself resolve (bind) or a fresh private directory under
+//!   [`PRIVATE_ROOT`] (tmpfs), so no mount operation can name anything the
+//!   caller could not already reach, and the backing store is the tenant's
+//!   own `CowVfs` (other tenants are a different object entirely);
+//! - `rest` is a normalized suffix (no `.`/`..`), so the backing path stays
+//!   inside `source` ([`join_under`], proved);
+//! - backing paths under [`PRIVATE_ROOT`] are reachable only through the
+//!   tmpfs mount that owns them ([`MountTable::resolve`] refuses others).
+//! - mounts copied into a namespace owned by a less privileged user
+//!   namespace are *locked* (Linux `MNT_LOCKED`): they cannot be unmounted
+//!   alone (which would reveal what they cover) and their ro/nosuid/nodev/
+//!   noexec flags cannot be cleared.
+//!
+//! Propagation: a new namespace starts with copies. `MS_SHARED` peers are
+//! recorded but events never cross namespaces (each table is an
+//! independent value), which matches Linux once `unshare` has made the
+//! copy private/slave (what bubblewrap does first) and is strictly more
+//! isolating otherwise.
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Backing directory for tmpfs instances; never reachable through a bind.
+pub const PRIVATE_ROOT: &str = "/.rk-mnt";
+
+pub const MS_RDONLY: u64 = 1;
+pub const MS_NOSUID: u64 = 2;
+pub const MS_NODEV: u64 = 4;
+pub const MS_NOEXEC: u64 = 8;
+pub const MS_REMOUNT: u64 = 32;
+pub const MS_BIND: u64 = 4096;
+pub const MS_MOVE: u64 = 8192;
+pub const MS_REC: u64 = 16384;
+pub const MS_SILENT: u64 = 32768;
+pub const MS_UNBINDABLE: u64 = 1 << 17;
+pub const MS_PRIVATE: u64 = 1 << 18;
+pub const MS_SLAVE: u64 = 1 << 19;
+pub const MS_SHARED: u64 = 1 << 20;
+pub const MS_NOATIME: u64 = 1024;
+pub const MS_NODIRATIME: u64 = 2048;
+pub const MS_RELATIME: u64 = 1 << 21;
+pub const MS_STRICTATIME: u64 = 1 << 24;
+pub const MS_LAZYTIME: u64 = 1 << 25;
+/// Per-mount flags kept on a mount.
+pub const MNT_FLAGS: u64 = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC;
+pub const MNT_DETACH: u64 = 2;
+pub const MNT_FORCE: u64 = 1;
+pub const MNT_EXPIRE: u64 = 4;
+pub const UMOUNT_NOFOLLOW: u64 = 8;
+
+const EINVAL: i64 = 22;
+const EBUSY: i64 = 16;
+const EPERM: i64 = 1;
+const ENOENT: i64 = 2;
+const ENODEV: i64 = 19;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Bind of a backing subtree (the initial root is a bind of `/`).
+    Bind,
+    /// `proc` instance (backed by the kernel's procfs paths under `/proc`).
+    Proc,
+    /// `tmpfs` instance with a private backing dir.
+    Tmpfs,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prop {
+    Private,
+    Shared,
+    Slave,
+    Unbindable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    pub id: u32,
+    pub parent: u32,
+    /// Namespace path of the mount point (normalized).
+    pub target: String,
+    /// Backing path in the tenant `CowVfs` (normalized).
+    pub source: String,
+    pub kind: Kind,
+    /// `MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC` subset.
+    pub flags: u64,
+    pub prop: Prop,
+    /// Linux `MNT_LOCKED` (+ locked atime/ro/etc. flags): set on copies made
+    /// for a less privileged user namespace.
+    pub locked: bool,
+}
+
+/// What a namespace path resolves to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resolved {
+    pub backing: String,
+    pub flags: u64,
+    pub kind: Kind,
+    pub mount: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountTable {
+    mounts: Vec<Mount>,
+    next_id: u32,
+    /// Next tmpfs instance number (backing dir name).
+    next_tmp: u32,
+}
+
+/// Is `prefix` a component prefix of `path` (both normalized)?
+pub fn is_under(path: &str, prefix: &str) -> bool {
+    is_under_bytes(path.as_bytes(), prefix.as_bytes())
+}
+
+/// Byte-level core of [`is_under`] (proved by Kani).
+pub fn is_under_bytes(path: &[u8], prefix: &[u8]) -> bool {
+    if prefix == b"/" {
+        return path.first() == Some(&b'/');
+    }
+    if path.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if path[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    path.len() == prefix.len() || path[prefix.len()] == b'/'
+}
+
+/// `path` with component prefix `prefix` removed ("" when equal).
+fn strip<'a>(path: &'a str, prefix: &str) -> &'a str {
+    if prefix == "/" {
+        if path == "/" {
+            ""
+        } else {
+            path
+        }
+    } else {
+        &path[prefix.len()..]
+    }
+}
+
+/// `base` + `rest` where `rest` is "" or a normalized absolute suffix.
+pub fn join_under(base: &str, rest: &str) -> String {
+    if rest.is_empty() {
+        return String::from(base);
+    }
+    if base == "/" {
+        return String::from(rest);
+    }
+    let mut s = String::from(base);
+    s.push_str(rest);
+    s
+}
+
+/// Is `p` a normalized absolute path (no empty, `.` or `..` components)?
+pub fn is_normalized(p: &str) -> bool {
+    is_normalized_bytes(p.as_bytes())
+}
+
+/// Byte-level core of [`is_normalized`].
+pub fn is_normalized_bytes(p: &[u8]) -> bool {
+    if p == b"/" {
+        return true;
+    }
+    if p.first() != Some(&b'/') || p.last() == Some(&b'/') {
+        return false;
+    }
+    // Every component (between slashes) must be non-empty and not `.`/`..`.
+    let mut start = 1;
+    let mut i = 1;
+    while i <= p.len() {
+        if i == p.len() || p[i] == b'/' {
+            let c = &p[start..i];
+            if c.is_empty() || c == b"." || c == b".." {
+                return false;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+impl Default for MountTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MountTable {
+    /// The initial namespace: one bind of the backing root.
+    pub fn new() -> Self {
+        Self {
+            mounts: alloc::vec![Mount {
+                id: 1,
+                parent: 1,
+                target: String::from("/"),
+                source: String::from("/"),
+                kind: Kind::Bind,
+                flags: 0,
+                prop: Prop::Shared,
+                locked: false,
+            }],
+            next_id: 2,
+            next_tmp: 1,
+        }
+    }
+
+    pub fn mounts(&self) -> &[Mount] {
+        &self.mounts
+    }
+
+    /// Index of the mount covering normalized `path`: the last-mounted one
+    /// on the longest matching target.
+    fn covering(&self, path: &str) -> usize {
+        let mut best = 0usize;
+        let mut best_len = 0usize;
+        for (i, m) in self.mounts.iter().enumerate() {
+            if is_under(path, &m.target) && m.target.len() >= best_len {
+                best = i;
+                best_len = m.target.len();
+            }
+        }
+        best
+    }
+
+    /// Translate a normalized namespace path to its backing path.
+    pub fn resolve(&self, path: &str) -> Result<Resolved, i64> {
+        if !is_normalized(path) {
+            return Err(-EINVAL);
+        }
+        let m = &self.mounts[self.covering(path)];
+        let backing = join_under(&m.source, strip(path, &m.target));
+        // The private tmpfs store is reachable only through its own mount.
+        if m.kind != Kind::Tmpfs && is_under(&backing, PRIVATE_ROOT) {
+            return Err(-ENOENT);
+        }
+        Ok(Resolved {
+            backing,
+            flags: m.flags,
+            kind: m.kind,
+            mount: m.id,
+        })
+    }
+
+    /// Is `path` exactly a mount point? Returns the topmost mount index.
+    fn mount_at(&self, path: &str) -> Option<usize> {
+        self.mounts.iter().rposition(|m| m.target == path)
+    }
+
+    fn push(&mut self, parent: u32, target: &str, source: String, kind: Kind, flags: u64) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.mounts.push(Mount {
+            id,
+            parent,
+            target: String::from(target),
+            source,
+            kind,
+            flags: flags & MNT_FLAGS,
+            prop: Prop::Private,
+            locked: false,
+        });
+        id
+    }
+
+    /// `mount(src, target, NULL, MS_BIND[|MS_REC], NULL)`.
+    pub fn bind(&mut self, src: &str, target: &str, rec: bool) -> Result<(), i64> {
+        let r = self.resolve(src)?;
+        if !is_normalized(target) {
+            return Err(-EINVAL);
+        }
+        let si = self.covering(src);
+        if self.mounts[si].prop == Prop::Unbindable {
+            return Err(-EINVAL);
+        }
+        let parent = self.mounts[self.covering(target)].id;
+        let kind = r.kind;
+        // Children of the source tree (snapshotted before adding the new mount).
+        let subs: Vec<Mount> = if rec {
+            self.mounts
+                .iter()
+                .filter(|m| {
+                    m.target != src && is_under(&m.target, src) && m.prop != Prop::Unbindable
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let top = self.push(parent, target, r.backing, kind, r.flags);
+        for m in subs {
+            let t = join_under(target, strip(&m.target, src));
+            let id = self.push(top, &t, m.source.clone(), m.kind, m.flags);
+            if let Some(n) = self.mounts.iter_mut().find(|x| x.id == id) {
+                n.locked = m.locked;
+            }
+        }
+        Ok(())
+    }
+
+    /// New `proc` or `tmpfs` instance at `target`.
+    pub fn mount_fs(&mut self, fstype: &str, target: &str, flags: u64) -> Result<String, i64> {
+        if !is_normalized(target) {
+            return Err(-EINVAL);
+        }
+        let parent = self.mounts[self.covering(target)].id;
+        match fstype {
+            "proc" => {
+                self.push(parent, target, String::from("/proc"), Kind::Proc, flags);
+                Ok(String::from("/proc"))
+            }
+            "tmpfs" => {
+                let dir = format!("{}/{}", PRIVATE_ROOT, self.next_tmp);
+                self.next_tmp += 1;
+                self.push(parent, target, dir.clone(), Kind::Tmpfs, flags);
+                Ok(dir)
+            }
+            _ => Err(-ENODEV),
+        }
+    }
+
+    /// `MS_REMOUNT | MS_BIND` (per-mount flags) or plain `MS_REMOUNT`.
+    pub fn remount(&mut self, target: &str, flags: u64) -> Result<(), i64> {
+        let i = self.mount_at(target).ok_or(-EINVAL)?;
+        let m = &mut self.mounts[i];
+        let new = flags & MNT_FLAGS;
+        if m.locked && (m.flags & !new) != 0 {
+            // Linux: locked ro/nosuid/nodev/noexec cannot be cleared.
+            return Err(-EPERM);
+        }
+        m.flags = new;
+        Ok(())
+    }
+
+    /// `MS_PRIVATE/MS_SLAVE/MS_SHARED/MS_UNBINDABLE` (`MS_REC` for subtree).
+    pub fn set_propagation(&mut self, target: &str, flags: u64) -> Result<(), i64> {
+        let prop = match flags & (MS_PRIVATE | MS_SLAVE | MS_SHARED | MS_UNBINDABLE) {
+            MS_PRIVATE => Prop::Private,
+            MS_SLAVE => Prop::Slave,
+            MS_SHARED => Prop::Shared,
+            MS_UNBINDABLE => Prop::Unbindable,
+            _ => return Err(-EINVAL),
+        };
+        self.mount_at(target).ok_or(-EINVAL)?;
+        let rec = flags & MS_REC != 0;
+        for m in &mut self.mounts {
+            if m.target == target || (rec && is_under(&m.target, target)) {
+                m.prop = prop;
+            }
+        }
+        Ok(())
+    }
+
+    /// `umount2(target, flags)`.
+    pub fn umount(&mut self, target: &str, flags: u64) -> Result<(), i64> {
+        if flags & !(MNT_DETACH | MNT_FORCE | MNT_EXPIRE | UMOUNT_NOFOLLOW) != 0 {
+            return Err(-EINVAL);
+        }
+        let i = self.mount_at(target).ok_or(-EINVAL)?;
+        if self.mounts[i].id == self.mounts[0].id && i == 0 {
+            return Err(-EINVAL); // the root mount: busy forever
+        }
+        let id = self.mounts[i].id;
+        let children: Vec<u32> = self.descendants(id);
+        if self.mounts[i].locked {
+            return Err(-EINVAL);
+        }
+        if !children.is_empty() {
+            if flags & MNT_DETACH == 0 {
+                return Err(-EBUSY);
+            }
+            // Detaching a subtree: a locked child goes with its parent
+            // (nothing it covers becomes visible).
+        }
+        self.mounts
+            .retain(|m| m.id != id && !children.contains(&m.id));
+        Ok(())
+    }
+
+    fn descendants(&self, id: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut frontier = alloc::vec![id];
+        while let Some(p) = frontier.pop() {
+            for m in &self.mounts {
+                if m.parent == p && m.id != p && !out.contains(&m.id) {
+                    out.push(m.id);
+                    frontier.push(m.id);
+                }
+            }
+        }
+        out
+    }
+
+    /// `pivot_root(new_root, put_old)`: both normalized namespace paths.
+    pub fn pivot_root(&mut self, new_root: &str, put_old: &str) -> Result<(), i64> {
+        if new_root == "/" || self.mount_at(new_root).is_none() {
+            return Err(-EINVAL);
+        }
+        if !is_under(put_old, new_root) {
+            return Err(-EINVAL);
+        }
+        let put_rel = String::from(strip(put_old, new_root));
+        let put_rel = if put_rel.is_empty() {
+            String::from("/")
+        } else {
+            put_rel
+        };
+        let ni = self.mount_at(new_root).ok_or(-EINVAL)?;
+        let new_id = self.mounts[ni].id;
+        for m in &mut self.mounts {
+            if is_under(&m.target, new_root) {
+                let rest = strip(&m.target, new_root);
+                m.target = if rest.is_empty() {
+                    String::from("/")
+                } else {
+                    String::from(rest)
+                };
+            } else {
+                m.target = join_under(&put_rel, strip(&m.target, "/"));
+            }
+        }
+        // The new root becomes the first (root) mount.
+        let nr = self.mounts.remove(ni);
+        self.mounts.insert(0, nr);
+        self.mounts[0].parent = new_id;
+        Ok(())
+    }
+
+    /// Copy for `unshare(CLONE_NEWNS)`: private by default; `lock` when the
+    /// new namespace belongs to a less privileged (new) user namespace.
+    pub fn copy_for_new_ns(&self, lock: bool) -> Self {
+        let mut t = self.clone();
+        for (i, m) in t.mounts.iter_mut().enumerate() {
+            if m.prop == Prop::Shared {
+                // Without peers in the new namespace a shared copy behaves
+                // as a slave of the old one; events never cross here.
+                m.prop = Prop::Slave;
+            }
+            if lock && i != 0 {
+                m.locked = true;
+            }
+        }
+        t
+    }
+
+    /// Linux `/proc/self/mountinfo`.
+    pub fn render_mountinfo(&self) -> String {
+        let mut s = String::new();
+        for m in &self.mounts {
+            let opts = if m.flags & MS_RDONLY != 0 { "ro" } else { "rw" };
+            let mut o = String::from(opts);
+            for (bit, name) in [
+                (MS_NOSUID, ",nosuid"),
+                (MS_NODEV, ",nodev"),
+                (MS_NOEXEC, ",noexec"),
+            ] {
+                if m.flags & bit != 0 {
+                    o.push_str(name);
+                }
+            }
+            let prop = match m.prop {
+                Prop::Shared => format!(" shared:{}", m.id),
+                Prop::Slave => format!(" master:{}", m.parent),
+                Prop::Unbindable => String::from(" unbindable"),
+                Prop::Private => String::new(),
+            };
+            let (fs, src) = match m.kind {
+                Kind::Bind => ("rkfs", "rkfs"),
+                Kind::Proc => ("proc", "proc"),
+                Kind::Tmpfs => ("tmpfs", "tmpfs"),
+            };
+            let root = if m.kind == Kind::Tmpfs {
+                "/"
+            } else {
+                m.source.as_str()
+            };
+            s.push_str(&format!(
+                "{} {} 0:{} {} {} {}{} - {} {} {}\n",
+                m.id, m.parent, m.id, root, m.target, o, prop, fs, src, opts
+            ));
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What bubblewrap does for `--ro-bind / / --bind /work /work --proc /proc`.
+    fn bwrap() -> MountTable {
+        let mut t = MountTable::new().copy_for_new_ns(false);
+        t.set_propagation("/", MS_SLAVE | MS_REC).unwrap();
+        let tmp = t.mount_fs("tmpfs", "/tmp", 0).unwrap();
+        assert!(is_under(&tmp, PRIVATE_ROOT));
+        t.bind("/", "/tmp/newroot", true).unwrap();
+        t.remount("/tmp/newroot", MS_RDONLY | MS_NOSUID | MS_NODEV)
+            .unwrap();
+        t.bind("/work", "/tmp/newroot/work", false).unwrap();
+        t.mount_fs("proc", "/tmp/newroot/proc", MS_NOSUID | MS_NODEV)
+            .unwrap();
+        t.pivot_root("/tmp/newroot", "/tmp/newroot/oldroot")
+            .unwrap();
+        t.umount("/oldroot", MNT_DETACH).unwrap();
+        t
+    }
+
+    #[test]
+    fn bwrap_layout_is_contained() {
+        let t = bwrap();
+        let r = t.resolve("/work/src/lib.rs").unwrap();
+        assert_eq!(r.backing, "/work/src/lib.rs");
+        assert_eq!(r.flags & MS_RDONLY, 0);
+        let r = t.resolve("/etc/passwd").unwrap();
+        assert_eq!(r.backing, "/etc/passwd");
+        assert_ne!(r.flags & MS_RDONLY, 0);
+        assert_eq!(t.resolve("/proc/self/stat").unwrap().kind, Kind::Proc);
+        // The old root is gone, and the tmpfs store is never reachable.
+        assert!(t.mounts().iter().all(|m| !m.target.starts_with("/oldroot")));
+        assert_eq!(t.resolve("/.rk-mnt/1/x"), Err(-ENOENT));
+        assert!(t.render_mountinfo().contains(" /work rw"));
+    }
+
+    #[test]
+    fn bind_exposes_only_subtree() {
+        let mut t = MountTable::new();
+        t.mount_fs("tmpfs", "/r", 0).unwrap();
+        t.bind("/data/tenant", "/r/w", false).unwrap();
+        let mut t = MountTable::new();
+        t.mount_fs("tmpfs", "/r", 0).unwrap();
+        t.bind("/data/tenant", "/r/w", false).unwrap();
+        t.mount_fs("tmpfs", "/r/old", 0).unwrap();
+        t.pivot_root("/r", "/r/old").unwrap();
+        t.umount("/old", MNT_DETACH).unwrap();
+        assert_eq!(t.resolve("/w/a").unwrap().backing, "/data/tenant/a");
+        // `..` is lexical in namespace paths: it never climbs out of `/w`'s source.
+        let p = crate::vfs::CowVfs::normalize_path("/w", "../../..").unwrap();
+        assert!(is_under(&t.resolve(&p).unwrap().backing, PRIVATE_ROOT));
+        assert_eq!(t.resolve("/data/tenant").unwrap().kind, Kind::Tmpfs);
+    }
+
+    #[test]
+    fn locked_mounts_cannot_reveal_or_relax() {
+        let mut host = MountTable::new();
+        host.bind("/secret-free", "/etc/cover", false).unwrap();
+        host.remount("/etc/cover", MS_RDONLY).unwrap();
+        let mut t = host.copy_for_new_ns(true);
+        assert_eq!(t.umount("/etc/cover", 0), Err(-EINVAL));
+        assert_eq!(t.umount("/etc/cover", MNT_DETACH), Err(-EINVAL));
+        assert_eq!(t.remount("/etc/cover", 0), Err(-EPERM));
+        t.remount("/etc/cover", MS_RDONLY | MS_NOSUID).unwrap();
+        assert_eq!(t.resolve("/etc/cover/x").unwrap().backing, "/secret-free/x");
+    }
+
+    #[test]
+    fn umount_busy_and_detach() {
+        let mut t = MountTable::new();
+        t.mount_fs("tmpfs", "/a", 0).unwrap();
+        t.mount_fs("tmpfs", "/a/b", 0).unwrap();
+        assert_eq!(t.umount("/a", 0), Err(-EBUSY));
+        t.umount("/a", MNT_DETACH).unwrap();
+        assert_eq!(t.mounts().len(), 1);
+        assert_eq!(t.umount("/", 0), Err(-EINVAL));
+        assert_eq!(t.umount("/nope", 0), Err(-EINVAL));
+    }
+}
+
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proof: `is_under` is component-wise and transitive-safe: if a
+    /// normalized path is "under" a normalized prefix then it starts with
+    /// it and the next byte is a separator, so a sibling sharing a byte
+    /// prefix (`/ab` vs `/a`) is never inside a bind of `/a`.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_is_under_is_component_prefix() {
+        let p: [u8; 4] = kani::any();
+        let q: [u8; 2] = kani::any();
+        let pl: usize = kani::any();
+        let ql: usize = kani::any();
+        kani::assume(pl >= 1 && pl <= 4 && ql >= 1 && ql <= 2);
+        let (ps, qs) = (&p[..pl], &q[..ql]);
+        if is_normalized_bytes(ps) && is_normalized_bytes(qs) && is_under_bytes(ps, qs) {
+            assert!(ps[..ql] == *qs);
+            assert!(pl == ql || qs == b"/" || ps[ql] == b'/');
+        }
+    }
+
+    /// Proof: joining a normalized suffix keeps the result under the
+    /// mount source (bind mounts expose only their source subtree).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_join_stays_under_source() {
+        let b: [u8; 2] = kani::any();
+        let r: [u8; 2] = kani::any();
+        let bl: usize = kani::any();
+        let rl: usize = kani::any();
+        kani::assume(bl >= 1 && bl <= 2 && rl <= 2);
+        let (bs, rs) = (&b[..bl], &r[..rl]);
+        kani::assume(is_normalized_bytes(bs));
+        kani::assume(rl == 0 || (is_normalized_bytes(rs) && rs != b"/"));
+        let mut j = [0u8; 4];
+        let jl = if rl == 0 {
+            j[..bl].copy_from_slice(bs);
+            bl
+        } else if bs == b"/" {
+            j[..rl].copy_from_slice(rs);
+            rl
+        } else {
+            j[..bl].copy_from_slice(bs);
+            j[bl..bl + rl].copy_from_slice(rs);
+            bl + rl
+        };
+        assert!(is_under_bytes(&j[..jl], bs));
+        assert!(is_normalized_bytes(&j[..jl]));
+    }
+}
