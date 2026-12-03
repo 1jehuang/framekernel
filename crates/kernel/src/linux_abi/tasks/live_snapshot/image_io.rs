@@ -18,7 +18,7 @@
 
 use super::*;
 use crate::snapshot_image::{
-    PROT_RO, PROT_RW, PROT_RX, PageBody, ProcImage, SnapImage, VmaPainter,
+    PROT_NONE, PROT_RO, PROT_RW, PROT_RX, PageBody, ProcImage, SnapImage, VmaPainter,
 };
 use crate::snapshot_seal::{self, SealError};
 use hal::privilege;
@@ -62,10 +62,9 @@ const REG_WORDS: usize = 20;
 const STATE_WORDS: usize = 6;
 
 fn prot_of(f: PageFlags) -> u64 {
-    // PROT_NONE (no present bit) must never round-trip as executable. The
-    // image format has no PROT_NONE code yet, so it restores read-only.
+    // PROT_NONE (no present bit) round-trips as PROT_NONE, never as RX.
     if f.0 & paging::FLAG_PRESENT == 0 {
-        PROT_RO
+        PROT_NONE
     } else if f.0 & paging::FLAG_WRITABLE != 0 {
         PROT_RW
     } else if f.0 & paging::FLAG_NO_EXECUTE == 0 {
@@ -79,7 +78,19 @@ fn flags_of(prot: u64) -> PageFlags {
     match prot {
         PROT_RW => PageFlags::USER_RW,
         PROT_RX => PageFlags::USER_RX,
+        PROT_NONE => PageFlags(0),
         _ => PageFlags::USER_RO,
+    }
+}
+
+/// Leaf flags for a captured page. A PROT_NONE VMA can still hold pages that
+/// were present before mprotect(PROT_NONE); the live kernel keeps those
+/// USER_RO (known P0.4 gap), and restore mirrors that rather than mapping a
+/// supervisor leaf (which the mapper refuses in the user half).
+fn leaf_flags_of(prot: u64) -> PageFlags {
+    match prot {
+        PROT_NONE => PageFlags::USER_RO,
+        p => flags_of(p),
     }
 }
 
@@ -786,7 +797,7 @@ fn build_space(img: &SnapImage, pi: &ProcImage, files: &[FileRef]) -> Result<u64
         while pi.vmas[vi].end <= *va {
             vi += 1; // validate_user: every page lies in a VMA, in order
         }
-        let flags = flags_of(pi.vmas[vi].flags);
+        let flags = leaf_flags_of(pi.vmas[vi].flags);
         if let PageBody::File { file, off } = *body {
             // decode: `file` indexes `img.files`, resolved 1:1 into `files`.
             let data = &files[file as usize];

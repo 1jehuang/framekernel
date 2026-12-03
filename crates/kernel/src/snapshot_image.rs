@@ -50,6 +50,9 @@ pub enum ImageError {
 pub const PROT_RO: u64 = 0;
 pub const PROT_RW: u64 = 1;
 pub const PROT_RX: u64 = 2;
+/// No-access VMA (Linux PROT_NONE). Restored with no present bit, so faults
+/// and usercopy are denied; never decoded as executable.
+pub const PROT_NONE: u64 = 3;
 
 impl ProcImage {
     /// Re-validate every address-space field as untrusted user input:
@@ -65,7 +68,7 @@ impl ProcImage {
                 && v.start < v.end
                 && v.start >= prev_end
                 && v.end <= user_max
-                && v.flags <= PROT_RX
+                && v.flags <= PROT_NONE
                 && v.file
                     .as_ref()
                     .is_none_or(|(p, off)| p.starts_with('/') && off % page == 0);
@@ -170,7 +173,7 @@ pub enum PageBody {
 pub struct VmaRecord {
     pub start: u64,
     pub end: u64,
-    /// Protection code: [`PROT_RO`], [`PROT_RW`] or [`PROT_RX`] (never raw
+    /// Protection code: [`PROT_RO`], [`PROT_RW`], [`PROT_RX`] or [`PROT_NONE`] (never raw
     /// page-table bits).
     pub flags: u64,
     /// File-backed mapping: VFS path and file offset of `start`.
@@ -618,6 +621,8 @@ mod tests {
         assert_eq!(bad(&|p| p.vmas[1].start = 0x40_1000), inv); // overlap
         assert_eq!(bad(&|p| p.vmas.swap(0, 1)), inv); // unsorted
         assert_eq!(bad(&|p| p.vmas[0].flags = 0x8000_0000_0000_0007), inv); // raw PTE bits
+        assert_eq!(bad(&|p| p.vmas[0].flags = PROT_NONE + 1), inv); // unknown code
+        assert_eq!(bad(&|p| p.vmas[0].flags = PROT_NONE), Ok(())); // no-access VMA
         assert_eq!(
             bad(&|p| p.vmas[0].file = Some((String::from("rel"), 0))),
             inv
