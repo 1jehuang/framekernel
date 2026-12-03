@@ -62,7 +62,11 @@ pub fn load_elf64_with_args(
 fn phdr_vaddr(image: &[u8], phoff: usize, phentsize: usize, phnum: usize, bias: u64) -> u64 {
     let ph = |i: usize| {
         let o = phoff.checked_add(i.checked_mul(phentsize)?)?;
-        Some((read_u32(image, o)?, read_u64(image, o + 8)?, read_u64(image, o + 16)?))
+        Some((
+            read_u32(image, o)?,
+            read_u64(image, o + 8)?,
+            read_u64(image, o + 16)?,
+        ))
     };
     let mut first_load = None;
     for i in 0..phnum {
