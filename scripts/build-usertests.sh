@@ -15,6 +15,11 @@ rustup run stable rustc --edition=2024 --target x86_64-unknown-linux-musl -O \
   -C link-arg=-Wl,-Ttext-segment=0x8000000000 -C link-arg=-Wl,--build-id=none \
   "$ROOT/crates/usertest/syscall_hammer.rs" -o "$ROOT/target/usertest-syscall-hammer.elf"
 rustup run stable rustc --edition=2024 --target x86_64-unknown-linux-musl -O \
+  -C panic=abort -C relocation-model=pic -C link-self-contained=no \
+  -C link-arg=-nostdlib -C link-arg=-static \
+  -C link-arg=-Wl,-Ttext-segment=0x8000000000 -C link-arg=-Wl,--build-id=none \
+  "$ROOT/crates/usertest/gs_base.rs" -o "$ROOT/target/usertest-gs-base.elf"
+rustup run stable rustc --edition=2024 --target x86_64-unknown-linux-musl -O \
   -C panic=abort -C strip=symbols -C target-feature=+crt-static \
   -C link-arg=-Wl,-Ttext-segment=0x8000000000 -C link-arg=-Wl,--build-id=none \
   "$ROOT/crates/usertest/std_hello.rs" -o "$ROOT/target/usertest-std.elf"

@@ -999,6 +999,34 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             );
         }
 
+        // P0.5: user GS.base via arch_prctl, preserved across swapgs pairs,
+        // kernel bases refused. Run twice: the second run's initial GS = 0
+        // shows a previous task's GS does not leak into a fresh one.
+        {
+            static GS_ELF: &[u8] = include_bytes!("../../../target/usertest-gs-base.elf");
+            for run in 0..2 {
+                let loaded = elf::load_elf64(GS_ELF).expect("P0.5: gs ELF");
+                linux_abi::set_current_process(linux_abi::ProcessContext::new(
+                    45,
+                    vfs::CowVfs::new(64 * 1024),
+                ));
+                let status = hal::syscall::enter_user_mode(
+                    loaded.entry_rip,
+                    loaded.user_rsp,
+                    linux_abi::handle_syscall,
+                );
+                elf::unload_elf(loaded);
+                let _ = linux_abi::take_current_process();
+                assert_eq!(
+                    status, 0,
+                    "P0.5: user GS.base step {status} failed (run {run})"
+                );
+            }
+            kprintln!(
+                "[rust-kernel] P0.5 user GS ok: ARCH_SET/GET_GS through gs: across 1000 syscalls, kernel bases EPERM, fresh task GS=0 (2 runs)"
+            );
+        }
+
         // P0.5/SMP3: `resume_user` enters Ring 3 at a full register image in
         // an explicit PML4 (the AP scheduler's entry), with plan_sysret's
         // validation: a rejected image must return -EINVAL without entering.

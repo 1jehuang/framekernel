@@ -267,6 +267,9 @@ pub struct UserRegs {
     pub rax: u64,
     pub rsp: u64,
     pub fs_base: u64,
+    /// User GS.base (`arch_prctl(ARCH_SET_GS)`). Restored on every switch;
+    /// a value that is not a canonical user address loads as 0.
+    pub gs_base: u64,
     /// Live RCX/R11 of an interrupted (preempted) task. `rcx`/`r11` above
     /// always mean RIP/RFLAGS; these are only used when `iret` is set.
     pub user_rcx: u64,
@@ -715,6 +718,7 @@ pub(crate) mod x86_64 {
                 rax: 0,
                 rsp: 0,
                 fs_base: 0,
+                gs_base: 0,
                 user_rcx: 0,
                 user_r11: 0,
                 iret: false,
@@ -995,6 +999,8 @@ pub(crate) mod x86_64 {
             (*r).rax = frame.rax;
             (*r).rsp = (*ec_gs()).user_rsp;
             (*r).fs_base = rdmsr(IA32_FS_BASE);
+            // After syscall_entry's swapgs the user GS.base is parked here.
+            (*r).gs_base = rdmsr(IA32_KERNEL_GS_BASE);
         }
         let args = SyscallArgs {
             nr: frame.rax,
@@ -1007,7 +1013,14 @@ pub(crate) mod x86_64 {
         };
         // SAFETY: switch_fx is only touched on this CPU's syscall path.
         let switch_fx = unsafe { &mut *(&raw mut (*u).switch_fx) };
-        match plan_sysret(frame, switch_fx, handler(args)) {
+        let action = handler(args);
+        let next_gs = match action {
+            SyscallAction::SwitchThread(r) | SyscallAction::SwitchTask { regs: r, .. } => {
+                user_gs(r.gs_base)
+            }
+            _ => 0,
+        };
+        match plan_sysret(frame, switch_fx, action) {
             SysretPlan::Sysret {
                 rax,
                 switch,
@@ -1024,6 +1037,9 @@ pub(crate) mod x86_64 {
                     unsafe {
                         (*ec_gs()).user_rsp = rsp;
                         wrmsr(IA32_FS_BASE, fs_base);
+                        // user_gs: a canonical user address or 0; the
+                        // exit swapgs moves it into GS.base.
+                        wrmsr(IA32_KERNEL_GS_BASE, next_gs);
                     }
                     if let Some((rcx, r11)) = iret {
                         resume_via_iret(frame, rax, rsp, rcx, r11);
@@ -1126,6 +1142,9 @@ pub(crate) mod x86_64 {
             rsp: frame.rsp,
             // SAFETY: Ring 0 read of IA32_FS_BASE.
             fs_base: unsafe { rdmsr(IA32_FS_BASE) },
+            // Interrupts from Ring 3 do not swapgs: GS.base is the user's.
+            // SAFETY: Ring 0 read of IA32_GS_BASE.
+            gs_base: unsafe { rdmsr(IA32_GS_BASE) },
             user_rcx: g.rcx,
             user_r11: g.r11,
             iret: true,
@@ -1150,6 +1169,9 @@ pub(crate) mod x86_64 {
         load_live_fx(&next.fx_state);
         // SAFETY: checked_return_state admitted a canonical user FS.base.
         unsafe { wrmsr(IA32_FS_BASE, ret.fs_base) };
+        // SAFETY: user_gs yields a canonical user address or 0 (no #GP);
+        // returning to Ring 3 without swapgs, GS.base is the user's.
+        unsafe { wrmsr(IA32_GS_BASE, user_gs(next.gs_base)) };
         let (rcx, r11) = if next.iret {
             (next.user_rcx, next.user_r11)
         } else {
@@ -1524,6 +1546,9 @@ pub(crate) mod x86_64 {
             // CS/SS are the Ring 3 selectors; `e` is this CPU's slot.
             unsafe {
                 wrmsr(IA32_FS_BASE, img.fs_base);
+                // run_user parked the slot in KERNEL_GS; GS.base is the
+                // user's (canonical user or 0, see user_gs).
+                wrmsr(IA32_GS_BASE, user_gs(regs.gs_base));
                 resume_user_trampoline(&frame, 0, &fx, e)
             }
         })
@@ -1592,6 +1617,35 @@ pub(crate) mod x86_64 {
         unsafe { rdmsr(IA32_FS_BASE) }
     }
 
+    /// GS.base a switch may load: a canonical user address outside the
+    /// entry slots, else 0 (never a kernel pointer, never a WRMSR #GP).
+    fn user_gs(g: u64) -> u64 {
+        let (lo, n) = entry_slots();
+        if crate::privilege::is_user_gs_base(g, lo, n) {
+            g
+        } else {
+            0
+        }
+    }
+
+    /// Syscall path only: the user GS.base is parked in KERNEL_GS_BASE
+    /// between syscall_entry's swapgs and the exit swapgs.
+    pub fn write_gs_base(addr: u64) -> bool {
+        let (lo, n) = entry_slots();
+        if !crate::privilege::is_user_gs_base(addr, lo, n) {
+            return false;
+        }
+        // SAFETY: canonical user address (checked), so WRMSR cannot #GP; the
+        // exit swapgs makes it the Ring 3 GS.base.
+        unsafe { wrmsr(IA32_KERNEL_GS_BASE, addr) };
+        true
+    }
+
+    pub fn get_gs_base() -> u64 {
+        // SAFETY: Ring 0 read; on the syscall path this is the user GS.base.
+        unsafe { rdmsr(IA32_KERNEL_GS_BASE) }
+    }
+
     pub fn current_user_rip() -> u64 {
         // SAFETY: atomic in this CPU's own slot.
         unsafe { (*cu()).rip.load(Ordering::Acquire) }
@@ -1630,6 +1684,31 @@ pub fn write_fs_base(addr: u64) -> bool {
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         crate::privilege::is_user_fs_base(addr)
+    }
+}
+
+/// `arch_prctl(ARCH_SET_GS)` from a syscall handler: set the Ring 3 GS.base
+/// for the sysret. `false` (untouched) unless `addr` is a user address.
+pub fn write_gs_base(addr: u64) -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::write_gs_base(addr)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        crate::privilege::is_user_fs_base(addr)
+    }
+}
+
+/// `arch_prctl(ARCH_GET_GS)` from a syscall handler.
+pub fn get_gs_base() -> u64 {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::get_gs_base()
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        0
     }
 }
 

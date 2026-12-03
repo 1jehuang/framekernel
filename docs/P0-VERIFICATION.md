@@ -802,7 +802,14 @@ interrupt state and scheduler lifetimes remain unproved.**
   usertest through it in a fresh user root (status=0, bad RIP -> -EINVAL).
   Still BSP-only: `allow_ap_entry` stays
   false and APs keep SYSCALL off until an AP Ring 3 syscall loop passes
-  under -smp 4; no Ring 3 GS-switch (ARCH_SET_GS) test yet.
+  under -smp 4. User GS.base: `arch_prctl(ARCH_SET_GS/ARCH_GET_GS/
+  ARCH_GET_FS)` (EPERM for kernel/noncanonical bases via
+  `is_user_gs_base`); `UserRegs.gs_base` is saved on syscall entry/preempt
+  and restored on SwitchThread/SwitchTask/preempt/`resume_user` (non-user
+  values load as 0). `usertest-gs-base` reads through `gs:` across 1000
+  syscalls and runs twice to show a fresh task starts with GS=0 (boot log
+  `P0.5 user GS ok`). Live snapshot images do not yet carry GS.base
+  (restores as 0).
 - Prove per-CPU MSR/descriptor installation and AP bring-up, including correct
   TSS/IST ownership. Connect tenant selection, core-scheduling topology and
   supported IBPB/VERW barriers to every actual cross-tenant return path.
