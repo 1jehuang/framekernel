@@ -2426,9 +2426,11 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
     // the fault is mapped from the cache in one go (file data is resident).
     if vma.flags.0 == PageFlags::USER_RX.0 || vma.flags.0 == PageFlags::USER_RO.0 {
         if let Some(ref data) = vma.file_data {
-            // Measured: a 16-page window mapped 118k unused pages per cargo build
-            // and slowed it; keep the window at one page until VMAs are indexed.
-            const FAULT_AROUND: u64 = PAGE_SIZE;
+            // Fault-around maps only neighbours already resident in the shared
+            // cache: no allocation or copy for pages that may never be used
+            // (an earlier allocate-on-around variant mapped 118k unused pages
+            // per cargo build and was slower).
+            const FAULT_AROUND: u64 = 16 * PAGE_SIZE;
             let lo = (page & !(FAULT_AROUND - 1)).max(vma.start);
             let hi = ((page & !(FAULT_AROUND - 1)) + FAULT_AROUND).min(vma.end);
             let mut cache = SHARED_RO_PAGES.lock();
@@ -2436,17 +2438,18 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
             let mut p = lo;
             // Only fill neighbors whose topmost (newest) VMA is this one:
             // MAP_FIXED overlays (ld.so segments over a whole-file mapping)
-            // must keep their own protection.
-            let shadowed = |p: u64| {
-                !core::ptr::eq(
-                    proc.vmas
-                        .iter()
-                        .rev()
-                        .find(|v| p >= v.start && p < v.end)
-                        .unwrap_or(vma),
-                    vma,
-                )
-            };
+            // must keep their own protection. Newer VMAs sit later in `vmas`.
+            let idx = proc
+                .vmas
+                .iter()
+                .rposition(|v| core::ptr::eq(v, vma))
+                .unwrap_or(proc.vmas.len());
+            let overlays: alloc::vec::Vec<(u64, u64)> = proc.vmas[idx + 1..]
+                .iter()
+                .filter(|v| v.start < hi && v.end > lo)
+                .map(|v| (v.start, v.end))
+                .collect();
+            let shadowed = |p: u64| overlays.iter().any(|&(s, e)| p >= s && p < e);
             while p < hi {
                 if p != page && (paging::translate(p).is_some() || shadowed(p)) {
                     p += PAGE_SIZE;
@@ -2456,6 +2459,9 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
                 let key = (data.as_ptr() as usize, file_pos);
                 let shared = if let Some(&(f, _)) = cache.get(&key) {
                     f
+                } else if p != page {
+                    p += PAGE_SIZE;
+                    continue;
                 } else {
                     let Some(frame) = mm::alloc_frame() else {
                         if p == page {
