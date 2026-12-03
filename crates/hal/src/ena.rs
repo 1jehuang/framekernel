@@ -698,6 +698,21 @@ impl Ena {
                         diag | (c.status as u32) << 16,
                         core::sync::atomic::Ordering::Relaxed,
                     );
+                    // Bring-up trace for real hardware: every failed admin command, its
+                    // extended status, and whether the IOMMU recorded a DMA fault for it
+                    // (an unmapped ring would surface as status 6 "unknown error").
+                    let faults = crate::iommu::poll_faults();
+                    crate::kprintln!(
+                        "[ena] admin fail op={} feat={} status={} ext={:#x} caps={:#04x}/{:#04x}/{:#04x} iommu_faults={}",
+                        entry[2],
+                        entry[17],
+                        c.status,
+                        get_u16(&c.raw, 4),
+                        entry[4],
+                        entry[6],
+                        entry[7],
+                        faults
+                    );
                     return Err("ENA admin command failed");
                 }
                 return Ok(c);
