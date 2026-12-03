@@ -57,6 +57,29 @@ pub fn load_elf64_with_args(
 
 /// As `load_elf64_with_args`; with `shared` (the same bytes as a VFS `Arc`),
 /// read-only segments map zero-copy from the cross-tenant page cache.
+/// Linux `AT_PHDR`: `PT_PHDR`'s address if present, else the first
+/// `PT_LOAD`'s load address (`p_vaddr - p_offset`) plus `e_phoff`, biased.
+fn phdr_vaddr(image: &[u8], phoff: usize, phentsize: usize, phnum: usize, bias: u64) -> u64 {
+    let ph = |i: usize| {
+        let o = phoff.checked_add(i.checked_mul(phentsize)?)?;
+        Some((read_u32(image, o)?, read_u64(image, o + 8)?, read_u64(image, o + 16)?))
+    };
+    let mut first_load = None;
+    for i in 0..phnum {
+        match ph(i) {
+            Some((6, _, vaddr)) => return vaddr.wrapping_add(bias),
+            Some((PT_LOAD, off, vaddr)) if first_load.is_none() => {
+                first_load = Some(vaddr.wrapping_sub(off))
+            }
+            _ => {}
+        }
+    }
+    first_load
+        .unwrap_or(0)
+        .wrapping_add(phoff as u64)
+        .wrapping_add(bias)
+}
+
 fn load_elf64_shared(
     image: &[u8],
     shared: Option<&Arc<[u8]>>,
@@ -220,7 +243,7 @@ fn load_elf64_shared(
     // 16-byte align before pushing [argc, argv..., 0, envp..., 0, auxv...].
     sp &= !0xF;
 
-    let phdr_vaddr = 0x0000_0080_0000_0000u64 + phoff as u64;
+    let phdr_vaddr = phdr_vaddr(image, phoff, phentsize, phnum, load_bias);
     let at_base = at_base_override.unwrap_or(load_bias);
     let mut words: Vec<u64> = Vec::new();
     words.push(argv_ptrs.len() as u64);
@@ -390,9 +413,9 @@ fn load_elf64_at(
     if phentsize < 56 || phnum == 0 {
         return Err("invalid ELF program header table");
     }
-    // ET_EXEC loads at its fixed p_vaddr (bias 0). Addresses below USER_MIN
-    // are the kernel's shared PML4[0] identity map: reject (ENOEXEC) rather
-    // than ever mapping user pages over kernel memory.
+    // ET_EXEC loads at its fixed p_vaddr (bias 0), e.g. 0x400000. Addresses
+    // below USER_MIN (Linux mmap_min_addr) or outside the user half are
+    // rejected (ENOEXEC).
     if !uaccess::is_valid_user_range(entry_rip, 1) {
         return Err("ELF entry outside user range");
     }

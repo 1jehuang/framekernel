@@ -236,8 +236,7 @@ if "$VALIDATE_HOST"; then
   "${BWRAP[@]}" /bin/fork_private
   "${BWRAP[@]}" /bin/vfork_accept
   "${BWRAP[@]}" /bin/xstate_accept
-  # Linux runs the 0x400000 image too: exit 1 (see exec_nopie.c).
-  "${BWRAP[@]}" /bin/exec_nopie || [[ $? -eq 1 ]]
+  "${BWRAP[@]}" /bin/exec_nopie
   "${BWRAP[@]}" /bin/spawn_probe
   echo "isolated subprocess capture fixture: PASS"
   "${BWRAP[@]}" "${STD_ARGV[@]}"

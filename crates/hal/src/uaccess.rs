@@ -6,10 +6,14 @@ use crate::boot::PAGE_SIZE;
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
 use crate::paging;
 
-/// Inclusive lower bound of Ring 3 user virtual addresses (PML4 slot 1; PML4 slot 0 is kernel identity map).
-pub const USER_MIN: u64 = 0x0000_0080_0000_0000;
+/// Inclusive lower bound of Ring 3 user virtual addresses: Linux's default
+/// `vm.mmap_min_addr` (64 KiB), so page 0 and the low 64 KiB stay unmapped.
+/// The kernel lives only in the kernel half (PML4[256..511]) on every boot
+/// path, so the whole lower half from here up is user space.
+pub const USER_MIN: u64 = 0x0000_0000_0001_0000;
 
-/// Exclusive upper bound of canonical user virtual addresses on x86_64.
+/// Exclusive upper bound of canonical user virtual addresses on x86_64
+/// (Linux `TASK_SIZE`: one guard page below the canonical hole).
 pub const USER_MAX: u64 = 0x0000_7FFF_FFFF_F000;
 
 /// Linux `EFAULT` errno value.
@@ -573,7 +577,9 @@ mod tests {
         assert!(!is_valid_user_range(0xFFFF_8000_0000_0000, 16));
         assert!(!is_valid_user_range(USER_MAX - 8, 16));
         assert!(!is_valid_user_range(u64::MAX, 1));
-        assert!(!is_valid_user_range(0x40_0000, 4096));
+        assert!(!is_valid_user_range(USER_MIN - 4096, 4096));
+        // Classic non-PIE ET_EXEC base, as on Linux.
+        assert!(is_valid_user_range(0x40_0000, 4096));
         assert!(is_valid_user_range(USER_MIN, 4096));
     }
 }

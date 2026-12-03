@@ -1230,7 +1230,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     assert_eq!(status, 0, "static non-PIE ET_EXEC acceptance failed");
                     cproc.vfs = nopie.vfs;
                     kprintln!(
-                        "[rust-kernel] ET_EXEC acceptance: fixed p_vaddr load ok, kernel-range image -> ENOEXEC"
+                        "[rust-kernel] ET_EXEC acceptance: fixed p_vaddr load ok, 0x400000 non-PIE runs"
                     );
                 }
                 // M48b: Run unmodified upstream `cargo --version` in Ring 3!
