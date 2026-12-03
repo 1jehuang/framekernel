@@ -3348,6 +3348,19 @@ impl ProcessContext {
                 p = run_end;
                 continue;
             }
+            // Skip absent page-table subtrees in one step: walking a huge
+            // unmapped range page by page was a P3.1 fuzz-found DoS
+            // (madvise(0, 128 TiB) spun for hours). Unmapped => ENOMEM.
+            let skip = paging::absent_span_pages(p);
+            if skip > 0 {
+                hole = true;
+                let next_vma = self.vmas.iter().map(|v| v.start).filter(|&s| s > p).min();
+                p = p
+                    .saturating_add(skip.saturating_mul(PAGE_SIZE))
+                    .min(end)
+                    .min(next_vma.unwrap_or(u64::MAX));
+                continue;
+            }
             if advice == MADV_DONTNEED {
                 if paging::translate(p).is_some() {
                     let _ = self.copy_out(p, &[0u8; PAGE_SIZE as usize]);
@@ -3481,9 +3494,13 @@ impl ProcessContext {
     }
 
     fn sys_ftruncate(&mut self, fd: usize, new_len: usize) -> i64 {
-        let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd).cloned() else {
+        let Some(Some(FdEntry::File { path, writable, .. })) = self.fds.get(fd).cloned() else {
             return -EBADF;
         };
+        // Linux: a negative length or a fd not open for writing is EINVAL.
+        if (new_len as i64) < 0 || !writable {
+            return -EINVAL;
+        }
         let shm = shm_file::lookup(&self.vfs, &path);
         if let Some(o) = &shm {
             o.writeback();
@@ -4059,6 +4076,9 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
+        if (new_len as i64) < 0 {
+            return -EINVAL;
+        }
         let live = shm_file::all_in(&self.vfs);
         for o in &live {
             o.writeback();

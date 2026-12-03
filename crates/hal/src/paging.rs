@@ -944,6 +944,10 @@ mod x86_64 {
         walk::occupied_mask_in(&ActiveTables, read_cr3(), start, pages)
     }
 
+    pub fn absent_span_pages(vaddr: u64) -> u64 {
+        walk::absent_span_pages(&ActiveTables, read_cr3(), vaddr)
+    }
+
     pub fn for_each_user_page(f: &mut dyn FnMut(u64, PageFlags)) -> Result<(), &'static str> {
         const KEEP: u64 =
             FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE | FLAG_PROT_NONE;
@@ -1884,6 +1888,26 @@ pub fn occupied_mask(start: u64, pages: u64) -> u64 {
     {
         let _ = (start, pages);
         0
+    }
+}
+
+/// Number of 4 KiB pages from page-aligned `vaddr` that are certainly
+/// unmapped in the active address space because a whole PML4/PDPT/PD subtree
+/// is absent (0 if `vaddr` may be mapped). Lets range walks over sparse user
+/// space (`madvise`, `mprotect`) skip holes in O(levels) instead of O(pages).
+pub fn absent_span_pages(vaddr: u64) -> u64 {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::absent_span_pages(vaddr)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        // Hosted builds have no user page tables: the lower half is a hole.
+        if vaddr & 4095 != 0 || vaddr >= 1 << 47 {
+            0
+        } else {
+            ((1u64 << 47) - vaddr) / 4096
+        }
     }
 }
 

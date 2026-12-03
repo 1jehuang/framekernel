@@ -75,6 +75,55 @@ pub fn parse_index(blob: &[u8], tar_lba: u64) -> Result<Vec<IndexEntry>, &'stati
     }
     parse_entries(&blob[..body], count, tar_lba)
 }
+/// Fixed part of one `.rk-index` entry at `off`, bounds-checked.
+pub(crate) struct EntryHdr {
+    pub kind: u8,
+    pub mode: u16,
+    pub size: u64,
+    pub rel: u64,
+    pub sha: [u8; 32],
+    /// Path bytes, non-empty and inside `blob`.
+    pub path: core::ops::Range<usize>,
+    /// 8-aligned offset of the next entry; `off < next <= round8(blob.len())`.
+    pub next: usize,
+}
+
+/// One step of the `parse_entries` walk: decode the entry at `off` without
+/// allocating. Panic-free for every `blob`/`off` (Kani-proved).
+pub(crate) fn entry_hdr(blob: &[u8], off: usize) -> Result<EntryHdr, &'static str> {
+    let fixed = off
+        .checked_add(ENT_FIXED)
+        .and_then(|e| blob.get(off..e))
+        .ok_or("rk-index: truncated entry")?;
+    let u16_at = |i: usize| u16::from_le_bytes([fixed[i], fixed[i + 1]]);
+    let u64_at = |i: usize| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&fixed[i..i + 8]);
+        u64::from_le_bytes(b)
+    };
+    let plen = usize::from(u16_at(4));
+    let start = off + ENT_FIXED;
+    let end = start + plen; // plen < 2^16 and start <= blob.len(): no overflow
+    if plen == 0 || end > blob.len() {
+        return Err("rk-index: bad path length");
+    }
+    let mut sha = [0u8; 32];
+    sha.copy_from_slice(&fixed[24..56]);
+    Ok(EntryHdr {
+        kind: fixed[0],
+        mode: u16_at(2) & 0o7777,
+        size: u64_at(8),
+        rel: u64_at(16),
+        sha,
+        path: start..end,
+        next: (end + 7) & !7,
+    })
+}
+
+/// An index path must be absolute with no `..` component.
+pub(crate) fn index_path_ok(path: &str) -> bool {
+    path.starts_with('/') && !path.split('/').any(|c| c == "..")
+}
 
 /// Decode the authenticated index body (`body = blob[..body_len]`, header
 /// included). Split from [`parse_index`] so the entry decoder is model
@@ -94,44 +143,33 @@ pub(crate) fn parse_entries(
     out.try_reserve_exact(count).map_err(|_| "rk-index: OOM")?;
     let mut off = HDR;
     for _ in 0..count {
-        if off.checked_add(ENT_FIXED).is_none_or(|e| e > body) {
-            return Err("rk-index: truncated entry");
-        }
-        let kind = blob[off];
-        let mode = le(blob, off + 2, 2) as u16 & 0o7777;
-        let plen = le(blob, off + 4, 2) as usize;
-        let size = le(blob, off + 8, 8);
-        let rel = le(blob, off + 16, 8);
-        let mut sha = [0u8; 32];
-        sha.copy_from_slice(&blob[off + 24..off + 56]);
-        let pend = off + ENT_FIXED + plen;
-        if plen == 0 || pend > body {
-            return Err("rk-index: bad path length");
-        }
-        let path = core::str::from_utf8(&blob[off + ENT_FIXED..pend])
-            .map_err(|_| "rk-index: path not UTF-8")?;
-        if !path.starts_with('/') || path.split('/').any(|c| c == "..") {
+        // Loop invariant (proved per step by `prove_rk_index_entry_hdr_contained`):
+        // HDR <= off <= body and `off` strictly increases, so the walk ends.
+        let e = entry_hdr(blob, off)?;
+        let path =
+            core::str::from_utf8(&blob[e.path.clone()]).map_err(|_| "rk-index: path not UTF-8")?;
+        if !index_path_ok(path) {
             return Err("rk-index: path not absolute");
         }
         let path = String::from(path);
-        out.push(match kind {
+        out.push(match e.kind {
             0 => {
-                let lba = tar_lba.checked_add(rel).ok_or("rk-index: LBA overflow")?;
-                size.checked_add(511).ok_or("rk-index: size overflow")?;
+                let lba = tar_lba.checked_add(e.rel).ok_or("rk-index: LBA overflow")?;
+                e.size.checked_add(511).ok_or("rk-index: size overflow")?;
                 IndexEntry::File {
                     path,
-                    mode,
+                    mode: e.mode,
                     file: LazyFile {
                         lba,
-                        size,
-                        sha256: sha,
+                        size: e.size,
+                        sha256: e.sha,
                     },
                 }
             }
-            1 => IndexEntry::Dir { path, mode },
+            1 => IndexEntry::Dir { path, mode: e.mode },
             _ => return Err("rk-index: unknown kind"),
         });
-        off = (pend + 7) & !7;
+        off = e.next;
     }
     if off != body {
         return Err("rk-index: trailing bytes");
@@ -440,6 +478,40 @@ mod tests {
     }
 }
 
-// P3.1: `parse_entries` / `index_member_size` Kani harnesses exceed CBMC's
-// 64 GiB budget (see docs/VERIFICATION-ROADMAP.md P3.1); covered by the
-// `rk_index` cargo-fuzz target and the regression tests above.
+/// P3.1: `parse_entries` is a loop of `entry_hdr` steps plus `index_path_ok`;
+/// each step is proved here (the whole loop with `Vec`/`String` exceeds CBMC's
+/// 64 GiB budget). Together with `off < next` and `next <= round8(len)` these
+/// give termination and containment for the whole walk; the `rk_index`
+/// cargo-fuzz target covers the composition.
+#[cfg(kani)]
+mod kani_entry_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_rk_index_entry_hdr_contained() {
+        let blob: [u8; 64] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= blob.len());
+        let off: usize = kani::any();
+        if let Ok(e) = entry_hdr(&blob[..len], off) {
+            assert!(e.path.start == off + ENT_FIXED);
+            assert!(e.path.start < e.path.end && e.path.end <= len);
+            assert!(e.next > off && e.next % 8 == 0 && e.next <= (len + 7) & !7);
+            assert!(e.mode <= 0o7777);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_rk_index_path_ok_rejects_relative_and_dotdot() {
+        let b: [u8; 4] = kani::any();
+        if let Ok(p) = core::str::from_utf8(&b) {
+            if index_path_ok(p) {
+                assert!(b[0] == b'/');
+                // No `..` component at any position: "/../", "//..".
+                assert!(!(b[1] == b'.' && b[2] == b'.' && b[3] == b'/'));
+                assert!(!(b[1] == b'/' && b[2] == b'.' && b[3] == b'.'));
+            }
+        }
+    }
+}

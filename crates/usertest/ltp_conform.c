@@ -763,6 +763,38 @@ static int t_mmap01(void) {
     FAILS((long)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0), EACCES);
     return 0;
 }
+// ftruncate03/04 + P3.1: a huge grow must fail cleanly (or, on a sparse host
+// filesystem, succeed) and never take the kernel down. Host Linux returns 0
+// (sparse ext4/tmpfs) or EFBIG past s_maxbytes; a quota-bounded tenant fs
+// returns ENOSPC/EDQUOT. Either way the size is unchanged on failure.
+static int ft_grow_ok(int fd, off_t len) {
+    errno = 0;
+    int r = ftruncate(fd, len);
+    struct stat st;
+    if (fstat(fd, &st)) return 0;
+    if (r == 0) return st.st_size == len && ftruncate(fd, 5) == 0;
+    return (errno == EFBIG || errno == ENOSPC || errno == EDQUOT) && st.st_size == 5;
+}
+static int t_ftruncate_quota(void) {
+    char path[128];
+    mkpath(path, "ftq");
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    CHECK(fd >= 0 && write(fd, "hello", 5) == 5);
+    FAILS(ftruncate(fd, -1), EINVAL);
+    CHECK(ft_grow_ok(fd, (off_t)1 << 40));
+    CHECK(ft_grow_ok(fd, (off_t)INT64_MAX));
+    CHECK(ft_grow_ok(fd, (off_t)INT64_MAX - 4095));
+    // Still usable: a modest grow zero-fills, a shrink keeps the prefix.
+    CHECK(ftruncate(fd, 8192) == 0);
+    char buf[16];
+    CHECK(pread(fd, buf, 8, 4096) == 8 && !memcmp(buf, "\0\0\0\0\0\0\0\0", 8));
+    CHECK(ftruncate(fd, 3) == 0 && pread(fd, buf, 16, 0) == 3 && !memcmp(buf, "hel", 3));
+    int ro = open(path, O_RDONLY);
+    FAILS(ftruncate(ro, 1 << 20), EINVAL);
+    close(ro);
+    close(fd);
+    return 0;
+}
 static int t_mmap_shared(void) {
     char path[128];
     mkpath(path, "mms");
@@ -1964,6 +1996,7 @@ static const struct tcase cases[] = {
     {"getpid01", t_getpid01},
     {"kill01", t_kill01},
     {"mmap01", t_mmap01},
+    {"ftruncate_quota", t_ftruncate_quota},
     {"mmap_shared", t_mmap_shared},
     {"mmap_shared_file_xproc", t_mmap_shared_file_xproc},
     {"msync_args", t_msync_args},

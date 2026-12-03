@@ -272,3 +272,26 @@ fn fuzz_elf_structured_phdrs_never_panic() {
         let _ = elf::parse_interp(&img[..]);
     }
 }
+
+/// P3.1 dispatch-fuzzer finding (timeout-2371ccb5): `madvise` over a huge
+/// unmapped range walked it one 4 KiB page at a time (~2^35 iterations for
+/// 128 TiB), a tenant-triggerable kernel hang. Absent page-table subtrees are
+/// now skipped in one step; the call returns ENOMEM (unmapped) immediately.
+#[test]
+fn madvise_huge_unmapped_range_returns_enomem_without_spinning() {
+    let mut proc = ProcessContext::new(7, CowVfs::new(4096));
+    let t = std::time::Instant::now();
+    for advice in [4u64, 0, 3] {
+        let args = SyscallArgs {
+            nr: 28,
+            a1: 0xf3_0000_0000,
+            a2: 0x5100_0000_3500,
+            a3: advice,
+            a4: 0,
+            a5: 0,
+            a6: 0,
+        };
+        assert!(matches!(proc.dispatch(args), SyscallAction::Return(-12)));
+    }
+    assert!(t.elapsed() < std::time::Duration::from_secs(1));
+}

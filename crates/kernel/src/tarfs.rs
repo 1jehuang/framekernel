@@ -27,7 +27,7 @@ fn parse_octal(field: &[u8]) -> usize {
 /// Decode POSIX USTAR's prefix[155]/name[100] as one relative UTF-8 path.
 /// Return a canonical absolute VFS key (empty for the archive root).
 fn archive_path(hdr: &[u8]) -> Result<String, &'static str> {
-    if &hdr[257..265] != b"ustar\x0000" {
+    if !has_ustar_magic(hdr) {
         return Err("invalid POSIX USTAR header");
     }
     join_path(ustar_field(&hdr[345..500])?, ustar_field(&hdr[..100])?)
@@ -39,6 +39,21 @@ fn ustar_field(bytes: &[u8]) -> Result<&str, &'static str> {
     core::str::from_utf8(&bytes[..end]).map_err(|_| "invalid tar path encoding")
 }
 
+/// One path component of a tar member: `Ok(true)` keeps it, `Ok(false)`
+/// skips it (`""`/`"."`), `..` is rejected. Every kept component is
+/// non-empty and slash-free, so the joined key stays inside the mount root.
+fn component(part: &str) -> Result<bool, &'static str> {
+    match part {
+        "" | "." => Ok(false),
+        ".." => Err("parent component in tar path"),
+        _ => Ok(true),
+    }
+}
+
+fn has_ustar_magic(hdr: &[u8]) -> bool {
+    hdr.get(257..265) == Some(b"ustar\x0000".as_slice())
+}
+
 /// Join USTAR `prefix` and `name` into a canonical absolute VFS key,
 /// rejecting absolute and `..` components.
 fn join_path(prefix: &str, name: &str) -> Result<String, &'static str> {
@@ -47,13 +62,9 @@ fn join_path(prefix: &str, name: &str) -> Result<String, &'static str> {
     }
     let mut full = String::new();
     for part in prefix.split('/').chain(name.split('/')) {
-        match part {
-            "" | "." => continue,
-            ".." => return Err("parent component in tar path"),
-            _ => {
-                full.push('/');
-                full.push_str(part);
-            }
+        if component(part)? {
+            full.push('/');
+            full.push_str(part);
         }
     }
     Ok(full)
@@ -396,8 +407,10 @@ mod kani_proofs {
         assert!(parse_octal(&f) < 1usize << 36);
     }
 
-    /// `ustar_field` is proved; `join_path` and the 512-byte `archive_path`
-    /// exceed CBMC's memory budget and are covered by the `tar` fuzzer.
+    /// `archive_path` = `has_ustar_magic` + `ustar_field` x2 + `join_path`,
+    /// and `join_path` is a fold of `component` steps; each step is proved
+    /// (`has_ustar_magic` is panic-free by construction: it uses `get`)
+    /// (the whole `String`-building fold exceeds CBMC's memory budget).
     #[kani::proof]
     #[kani::unwind(10)]
     fn prove_tar_ustar_field_panic_free() {
@@ -406,6 +419,23 @@ mod kani_proofs {
         kani::assume(len <= f.len());
         if let Ok(s) = ustar_field(&f[..len]) {
             assert!(s.len() <= len && !s.as_bytes().contains(&0));
+        }
+    }
+
+    /// Containment step: a kept component is never `..`, never empty and
+    /// contains no `/`, so `/`-joining kept components cannot escape the root.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_tar_component_contained() {
+        let b: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= b.len() && !b[..len].contains(&b'/'));
+        if let Ok(p) = core::str::from_utf8(&b[..len]) {
+            match component(p) {
+                Ok(true) => assert!(!p.is_empty() && p != "." && p != ".."),
+                Ok(false) => assert!(p.is_empty() || p == "."),
+                Err(_) => assert!(p == ".."),
+            }
         }
     }
 }
