@@ -484,6 +484,9 @@ impl VfsState {
                 return pseudo(b"processor\t: 0\nvendor_id\t: rust-kernel\n".as_slice());
             }
             "/proc/meminfo" => return pseudo(b"MemTotal:       2097152 kB\n".as_slice()),
+            // Linux default heuristic overcommit. jemalloc (rustc) reads this at init;
+            // a missing file makes it assume no overcommit and purge differently.
+            "/proc/sys/vm/overcommit_memory" => return pseudo(b"0\n".as_slice()),
             "/proc/self/stat" => {
                 return pseudo(
                     b"1 (rust-kernel) R 0 1 1 0 -1 4194304 0 0 0 0 10 2 0 0 20 0 1 0 0 0 0\n"
@@ -788,6 +791,17 @@ impl VfsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_sys_vm_overcommit_memory_reads_linux_default() {
+        let vfs = CowVfs::new(1024);
+        assert_eq!(
+            &*vfs
+                .read_file("/", "/proc/sys/vm/overcommit_memory")
+                .unwrap(),
+            b"0\n"
+        );
+    }
 
     #[test]
     fn share_aliases_namespace_and_fork_isolates() {
