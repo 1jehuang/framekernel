@@ -4,7 +4,9 @@
 // region at each entry depth. Refuse another exec before allocating its image.
 const MAX_ENTRY_DEPTH: usize = 4;
 #[cfg(any(test, target_os = "uefi", target_os = "none"))]
-const ENTRY_STACK_BYTES: usize = 64 * 1024;
+/// One depth slice: an unmapped 4 KiB guard page plus 64 KiB of usable stack
+/// (dev builds of the rustc/std-musl suites need more than 60 KiB at depth 0).
+const ENTRY_STACK_BYTES: usize = 68 * 1024;
 static ENTRY_DEPTH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 pub fn has_user_entry_capacity() -> bool {

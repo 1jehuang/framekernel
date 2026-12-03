@@ -46,6 +46,7 @@ pub mod ivrs;
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
     allow(dead_code)
 )]
+pub mod kstack;
 pub mod lapic;
 pub mod memtype;
 pub mod mitigation;

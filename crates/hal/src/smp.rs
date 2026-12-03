@@ -173,15 +173,17 @@ mod imp {
             }
             expected += 1;
             // Private stack per AP (the IPI handler runs on it).
-            let Some(stack) = crate::mm::alloc_contiguous(AP_STACK_PAGES) else {
+            // One extra lowest page becomes an unmapped guard (paging::init).
+            let Some(stack) = crate::mm::alloc_contiguous(AP_STACK_PAGES + 1) else {
                 break;
             };
+            crate::kstack::register_ap_guard(stack.addr);
             // SAFETY: 0x8F10 is the mailbox stack slot; the previous AP has
             // checked in (or timed out) and no longer reads it.
             unsafe {
                 core::ptr::write_volatile(
                     (TRAMPOLINE_ADDR + MB_STACK as u64) as *mut u64,
-                    ap_stack_top(stack.addr, AP_STACK_PAGES),
+                    ap_stack_top(stack.addr, AP_STACK_PAGES + 1),
                 )
             };
             core::mem::forget(stack);

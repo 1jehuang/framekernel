@@ -294,6 +294,19 @@ fn ena_external_http_test(mut nic: smol_net::EnaNic) {
 }
 
 /// Main entry point for the safe Rust core kernel.
+/// Test build only: recurse with 4 KiB frames until the boot stack guard faults.
+#[cfg(feature = "stack-guard-test-boot")]
+#[inline(never)]
+fn boot_stack_overflow(depth: u64) -> u64 {
+    let mut frame = [0u8; 4096];
+    frame[0] = depth as u8;
+    let frame = core::hint::black_box(frame);
+    if depth == 0 {
+        return frame[0] as u64;
+    }
+    boot_stack_overflow(depth - 1) + core::hint::black_box(frame[4095]) as u64
+}
+
 pub fn kmain(boot_info: &BootInfo) -> ! {
     kprintln!("[rust-kernel] boot ok (framekernel, safe core)");
     kprintln!(
@@ -747,7 +760,12 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     let pml4 = hal::paging::init();
     hal::paging::selftest().expect("4-level paging selftest failed");
     kprintln!("[rust-kernel] 4-level paging ok: PML4 @ {pml4:#x} (W^X enforced)");
-    #[cfg(feature = "stack-guard-test")]
+    #[cfg(feature = "stack-guard-test-boot")]
+    {
+        kprintln!("[stack-guard-test] overflowing the BSP boot stack");
+        let _ = boot_stack_overflow(u64::MAX);
+    }
+    #[cfg(all(feature = "stack-guard-test", not(feature = "stack-guard-test-boot")))]
     {
         kprintln!("[stack-guard-test] overflowing the depth-0 syscall stack");
         hal::syscall::overflow_syscall_stack_for_test();

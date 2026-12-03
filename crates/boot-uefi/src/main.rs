@@ -29,7 +29,22 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, system_table: *mut c_
             u.stride
         );
     }
-    kernel::kmain(&boot_info)
+    // Leave the firmware's unguarded stack: kmain runs on a static stack
+    // with an unmapped guard page below it.
+    let boot_info = park_boot_info(boot_info);
+    hal::kstack::run_on_boot_stack(kmain_on_boot_stack, boot_info as *const _ as usize)
+}
+
+/// `BootInfo` must outlive the abandoned firmware stack frame.
+fn park_boot_info(info: hal::boot::BootInfo) -> &'static hal::boot::BootInfo {
+    static mut SLOT: core::mem::MaybeUninit<hal::boot::BootInfo> = core::mem::MaybeUninit::uninit();
+    // SAFETY: called once on the BSP before any other code reads SLOT.
+    unsafe { (*(&raw mut SLOT)).write(info) }
+}
+
+extern "sysv64" fn kmain_on_boot_stack(info: usize) -> ! {
+    // SAFETY: `info` is the &'static BootInfo passed by efi_main above.
+    kernel::kmain(unsafe { &*(info as *const hal::boot::BootInfo) })
 }
 
 #[panic_handler]

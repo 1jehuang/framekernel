@@ -192,13 +192,22 @@ mod x86_64 {
     fn install_stack_guards(root: u64) {
         let syscall = crate::syscall::x86_64::guard_pages();
         let trap = crate::trap::x86_64::guard_pages();
-        let mut guards = [0u64; 8];
-        let n = syscall.len() + trap.len();
-        guards[..syscall.len()].copy_from_slice(&syscall);
-        guards[syscall.len()..n].copy_from_slice(&trap);
+        let mut buf = [0u64; 16 + crate::acpi::MAX_CPUS];
+        let mut n = 0;
+        for g in syscall.iter().chain(trap.iter()) {
+            buf[n] = *g;
+            n += 1;
+        }
+        crate::kstack::for_each_guard(|g| {
+            if n < buf.len() {
+                buf[n] = g;
+                n += 1;
+            }
+        });
+        let guards = &buf[..n];
         let mut m = ActiveTables;
         let slot0 = walk::TableMemory::read(&m, root, 0);
-        let new_pdpt = walk::guard_pages_in(&mut m, slot0 & walk::ADDR, &guards[..n])
+        let new_pdpt = walk::guard_pages_in(&mut m, slot0 & walk::ADDR, guards)
             .expect("installing kernel stack guard pages");
         walk::TableMemory::write(&mut m, root, 0, (slot0 & !walk::ADDR) | new_pdpt);
         // SAFETY: the new PML4[0] subtree translates every address exactly as
@@ -211,10 +220,15 @@ mod x86_64 {
             asm!("mov cr4, {}", in(reg) cr4 ^ (1 << 7), options(nostack, preserves_flags));
             asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
         }
-        for g in &guards[..n] {
+        // APs are already online and may hold a huge-page TLB entry covering
+        // their guard; flush every CPU so no stale translation survives.
+        assert!(crate::tlb::flush_all_cpus(), "stack guard TLB shootdown");
+        for g in guards {
             assert!(translate(*g).is_none(), "stack guard page still mapped");
         }
-        crate::kprintln!("[rust-kernel] stack guards: {n} unmapped pages below syscall/IST stacks");
+        crate::kprintln!(
+            "[rust-kernel] stack guards: {n} unmapped pages below syscall/IST/boot/AP stacks"
+        );
     }
 
     /// Identity-mapped hardware page-table memory for the shared safe walker.

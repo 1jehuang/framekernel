@@ -131,6 +131,7 @@ pub(crate) mod x86_64 {
             .iter()
             .chain(syscall.iter())
             .any(|&g| rsp >= g && rsp < g + 4096 + 64)
+            || crate::kstack::in_guard(rsp)
     }
     static mut TSS: Tss64 = Tss64::new();
 
