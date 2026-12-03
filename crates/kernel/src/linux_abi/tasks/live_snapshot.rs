@@ -120,6 +120,8 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     // Re-seeds the CSPRNG (spawn_child_context) before any Ring 3 return.
     let mut child = spawn_child_context(&snap.proc, pid);
     child.vmas = snap.proc.vmas.clone();
+    // Pipes/sockets reaching live processes outside the clone are cut.
+    child.sever_external_fds();
     child.task.parent = cur.pid;
     child.task.pml4 = child_pml4;
     child.task.owns_pml4 = true;

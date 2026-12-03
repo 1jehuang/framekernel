@@ -170,6 +170,7 @@ const EINVAL: i64 = 22;
 const EMFILE: i64 = 24;
 const ENOTTY: i64 = 25;
 const EPIPE: i64 = 32;
+const ECONNRESET: i64 = 104;
 const ERANGE: i64 = 34;
 const ENOSYS: i64 = 38;
 const ENOSPC: i64 = 28;
@@ -255,6 +256,8 @@ enum FdEntry {
     PipeWrite(Arc<SpinLock<PipeBuf>>),
     Epoll(Arc<SpinLock<Vec<(i32, u32)>>>),
     Socket(Arc<SpinLock<crate::net::TcpConn>>),
+    /// A socket whose connection was cut by a snapshot thaw: `ECONNRESET`.
+    Reset,
 }
 
 /// Virtual Memory Area for demand-paged `mmap` (O(1) map, 4 KiB lazy `#PF` fault-in).
@@ -509,6 +512,101 @@ impl ProcessContext {
         }
     }
 
+    /// Snapshot thaw: give this clone private copies of the pipes, socket
+    /// pairs and epoll sets whose every end it holds, and cut the rest, which
+    /// still connect to live processes outside the clone. A cut pipe write end
+    /// gets `EPIPE`, a cut read end EOF after its buffered bytes, a cut socket
+    /// pair end `EPIPE` on send and EOF on recv, a cut TCP socket
+    /// `ECONNRESET`. Old pipe write ends release their writer counts.
+    fn sever_external_fds(&mut self) {
+        use alloc::collections::BTreeMap;
+        let key = |e: &FdEntry| match e {
+            FdEntry::PipeRead(p) | FdEntry::PipeWrite(p) => Arc::as_ptr(p) as usize,
+            _ => 0,
+        };
+        // Pipes with both ends here: old buffer -> (has read, has write).
+        let mut ends: BTreeMap<usize, (bool, bool)> = BTreeMap::new();
+        let mut inboxes: BTreeMap<usize, ()> = BTreeMap::new();
+        for e in self.fds.iter().flatten() {
+            match e {
+                FdEntry::PipeRead(_) => ends.entry(key(e)).or_default().0 = true,
+                FdEntry::PipeWrite(_) => ends.entry(key(e)).or_default().1 = true,
+                FdEntry::Local(s) => {
+                    inboxes.insert(Arc::as_ptr(&s.inbox) as usize, ());
+                }
+                _ => {}
+            }
+        }
+        let mut pipes: BTreeMap<usize, Arc<SpinLock<PipeBuf>>> = BTreeMap::new();
+        let mut boxes: BTreeMap<usize, Arc<Inbox>> = BTreeMap::new();
+        let copy_inbox = |s: &LocalSocket, boxes: &mut BTreeMap<usize, Arc<Inbox>>| {
+            let k = Arc::as_ptr(&s.inbox) as usize;
+            boxes
+                .entry(k)
+                .or_insert_with(|| Arc::new(SpinLock::new(s.inbox.lock().clone())))
+                .clone()
+        };
+        for fd in 0..self.fds.len() {
+            let Some(e) = self.fds[fd].take() else {
+                continue;
+            };
+            self.fds[fd] = Some(match e {
+                FdEntry::PipeRead(ref old) | FdEntry::PipeWrite(ref old) => {
+                    let k = key(&e);
+                    let internal = ends.get(&k).is_some_and(|&(r, w)| r && w);
+                    let is_write = matches!(e, FdEntry::PipeWrite(_));
+                    let new = pipes
+                        .entry(k)
+                        .or_insert_with(|| {
+                            let o = old.lock();
+                            Arc::new(SpinLock::new(PipeBuf {
+                                data: if is_write && !internal {
+                                    VecDeque::new()
+                                } else {
+                                    o.data.clone()
+                                },
+                                writers: 0,
+                                read_nonblocking: o.read_nonblocking,
+                                write_nonblocking: o.write_nonblocking,
+                            }))
+                        })
+                        .clone();
+                    if is_write {
+                        let mut o = old.lock();
+                        o.writers = o.writers.saturating_sub(1);
+                        if internal {
+                            new.lock().writers += 1;
+                        }
+                        FdEntry::PipeWrite(new)
+                    } else {
+                        FdEntry::PipeRead(new)
+                    }
+                }
+                FdEntry::Local(s) => {
+                    let inbox = copy_inbox(&s, &mut boxes);
+                    let peer = match s.peer.upgrade() {
+                        Some(p) if inboxes.contains_key(&(Arc::as_ptr(&p) as usize)) => {
+                            let pk = Arc::as_ptr(&p) as usize;
+                            let pb = boxes
+                                .entry(pk)
+                                .or_insert_with(|| Arc::new(SpinLock::new(p.lock().clone())))
+                                .clone();
+                            Arc::downgrade(&pb)
+                        }
+                        _ => alloc::sync::Weak::new(),
+                    };
+                    FdEntry::Local(LocalSocket { inbox, peer })
+                }
+                FdEntry::Epoll(list) => {
+                    let copy = list.lock().clone();
+                    FdEntry::Epoll(Arc::new(SpinLock::new(copy)))
+                }
+                FdEntry::Socket(_) => FdEntry::Reset,
+                other => other,
+            });
+        }
+    }
+
     fn close_all_fds(&mut self) {
         for fd in 0..self.fds.len() {
             if self.fds[fd].is_some() {
@@ -622,6 +720,7 @@ impl ProcessContext {
             .ok_or(-EBADF)?;
         match entry {
             FdEntry::Local(sock) => sock.recv(dst, 0),
+            FdEntry::Reset => Err(-ECONNRESET),
             FdEntry::ConsoleOut
             | FdEntry::PipeWrite(_)
             | FdEntry::Epoll(_)
@@ -678,6 +777,7 @@ impl ProcessContext {
                 Ok(src.len())
             }
             FdEntry::PipeRead(_) | FdEntry::Epoll(_) | FdEntry::Socket(_) => Err(-EBADF),
+            FdEntry::Reset => Err(-ECONNRESET),
             FdEntry::PipeWrite(pipe) => {
                 let mut p = pipe.lock();
                 if p.writers == 0 {
@@ -2889,6 +2989,9 @@ impl ProcessContext {
             }
             return self.sys_write(fd as u64, buf_ptr, len);
         }
+        if matches!(self.fds.get(fd), Some(Some(FdEntry::Reset))) {
+            return -ECONNRESET;
+        }
         let Some(Some(FdEntry::Socket(_))) = self.fds.get(fd) else {
             return -EBADF;
         };
@@ -2917,6 +3020,9 @@ impl ProcessContext {
                 }
             }
             return n as i64;
+        }
+        if matches!(self.fds.get(fd), Some(Some(FdEntry::Reset))) {
+            return -ECONNRESET;
         }
         let Some(Some(FdEntry::Socket(_))) = self.fds.get(fd) else {
             return -EBADF;

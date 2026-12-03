@@ -137,6 +137,17 @@ static int snapshot_accept(void) {
     CHECK(f >= 0 && write(f, "before", 6) == 6 && close(f) == 0);
     int p[2];
     CHECK(pipe(p) == 0);
+    int q[2]; /* q[1] alone reaches the clone: an external pipe end */
+    CHECK(pipe(q) == 0);
+    pid_t reader = fork(); /* holds the read end outside the frozen process */
+    CHECK(reader >= 0);
+    if (reader == 0) {
+        char y = 0;
+        close(q[1]);
+        _exit(read(q[0], &y, 1) == 1 ? y : 1);
+    }
+    CHECK(close(q[0]) == 0);
+    signal(SIGPIPE, SIG_IGN);
     snap_mem = 41;
     struct timespec m0, b0;
     CHECK(clock_gettime(CLOCK_MONOTONIC, &m0) == 0);
@@ -154,13 +165,17 @@ static int snapshot_accept(void) {
         bad |= (ts_ns(&b1) - ts_ns(&b0) < 200000000L) << 4;  /* BOOTTIME includes it */
         bad |= (ts_ns(&mv) < ts_ns(&m1)) << 5;               /* vDSO and syscall agree */
         bad |= (syscall(SYS_getrandom, r, 16, 0) != 16) << 6;
-        bad |= (write(p[1], r, 16) != 16) << 6;
+        /* p: both ends frozen, so a private copy; q[1]: cut. */
+        unsigned char back[16];
+        bad |= (write(p[1], r, 16) != 16 || read(p[0], back, 16) != 16) << 6;
+        bad |= (memcmp(r, back, 16) != 0) << 6;
+        bad |= (write(q[1], "x", 1) != -1 || errno != EPIPE) << 0;
         /* Own filesystem namespace: frozen files, private writes. */
         char fb[8] = {0};
         int cf = open("/workspace/snap.txt", O_RDWR);
         bad |= (cf < 0 || read(cf, fb, 8) != 6 || memcmp(fb, "before", 6) != 0) << 7;
         bad |= (cf < 0 || pwrite(cf, "clone!", 6, 0) != 6 || close(cf) != 0) << 7;
-        _exit(bad ? 100 + bad : 42);
+        _exit(bad ? 100 + bad : r[0] % 90);
     }
     CHECK(id > 0);
     snap_mem = 99;
@@ -168,17 +183,23 @@ static int snapshot_accept(void) {
     CHECK(f >= 0 && write(f, "after!", 6) == 6 && close(f) == 0);
     struct timespec nap = {0, 200000000L};
     CHECK(nanosleep(&nap, NULL) == 0);
-    long c1 = syscall(SYS_ioctl, sc, RK_THAW, id);
-    long c2 = syscall(SYS_ioctl, sc, RK_THAW, id);
-    CHECK(c1 > 0 && c2 > 0 && c1 != c2);
-    int st;
-    CHECK(waitpid(c1, &st, 0) == c1 && WIFEXITED(st));
-    if (WEXITSTATUS(st) != 42) fprintf(stderr, "snapshot clone exit %d\n", WEXITSTATUS(st));
-    CHECK(WEXITSTATUS(st) == 42);
-    CHECK(waitpid(c2, &st, 0) == c2 && WIFEXITED(st) && WEXITSTATUS(st) == 42);
-    unsigned char r1[16], r2[16];
-    CHECK(read(p[0], r1, 16) == 16 && read(p[0], r2, 16) == 16);
-    CHECK(memcmp(r1, r2, 16) != 0); /* CSPRNG re-seeded per thaw */
+    long c[3];
+    int code[3], st;
+    for (int i = 0; i < 3; i++) CHECK((c[i] = syscall(SYS_ioctl, sc, RK_THAW, id)) > 0);
+    CHECK(c[0] != c[1] && c[1] != c[2]);
+    for (int i = 0; i < 3; i++) {
+        CHECK(waitpid(c[i], &st, 0) == c[i] && WIFEXITED(st));
+        code[i] = WEXITSTATUS(st);
+        if (code[i] >= 90) fprintf(stderr, "snapshot clone exit %d\n", code[i]);
+        CHECK(code[i] < 90);
+    }
+    CHECK(code[0] != code[1] || code[1] != code[2]); /* CSPRNG re-seeded per thaw */
+    /* The parent's own pipes are untouched by the clones. */
+    char x;
+    CHECK(write(q[1], "y", 1) == 1);
+    CHECK(waitpid(reader, &st, 0) == reader && WIFEXITED(st) && WEXITSTATUS(st) == 'y');
+    CHECK(write(p[1], "z", 1) == 1 && read(p[0], &x, 1) == 1 && x == 'z');
+    close(q[1]);
     CHECK(snap_mem == 99);          /* parent unaffected by the clones */
     char pb[8] = {0};
     f = open("/workspace/snap.txt", O_RDONLY); /* clones' writes stayed private */
