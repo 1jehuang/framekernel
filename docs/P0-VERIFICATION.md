@@ -665,9 +665,15 @@ private file page and a fork-inherited buffer. If lazy CoW lands,
 `fault_in_range` must handle write faults on present RO leaves.
 
 PROT_NONE (1e8563e): the VMA has no present bit, faults and usercopy are denied,
-and snapshot restore never maps it RX. Known gap: mprotect(PROT_NONE) over pages
-that are already present leaves them readable (`USER_RO`), because there is no
-not-present PTE encoding yet. Snapshot images carry `PROT_NONE = 3` (7a01c61).
+and snapshot restore never maps it RX. mprotect(PROT_NONE) over pages that are
+already present (574a619) rewrites them as non-present `USER_NONE` leaves
+(software bit 10, NX) that keep their frame: user access SIGSEGVs, usercopy
+returns EFAULT, fork copies the data, and mprotect back restores it
+(syscall_accept, cloud acceptance PASS). Snapshot capture reads these leaves
+through `paging::read_prot_none_page`, and restore reinstalls `USER_NONE`.
+Kani `prove_leaf_admission_exact_contract` covers the encoding. Images carry
+`PROT_NONE = 3` (7a01c61). Open: a pipe read() that fails with EFAULT drops the
+pipe data, whereas Linux keeps it unconsumed.
 
 Raced unmap (f9e4927): `syscall_accept` runs pwrite/pread on a 2-page region
 while a sibling thread munmaps, remaps and write-protects it 3000 times under
