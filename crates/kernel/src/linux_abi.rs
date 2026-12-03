@@ -2024,7 +2024,7 @@ impl ProcessContext {
             {
                 mono_ns()
             }
-            crate::clock::Base::Mono => mono_ns().saturating_sub(self.mono_lag),
+            crate::clock::Base::Mono => mono_ns().wrapping_sub(self.mono_lag),
             crate::clock::Base::Cpu => mono_ns(),
         };
         self.copy_out(tp_ptr, &crate::clock::timespec(ns))
@@ -3896,7 +3896,7 @@ fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
                 && args.a1 == crate::clock::CLOCK_MONOTONIC
             {
                 // The caller's MONOTONIC lags the shared timeline by mono_lag.
-                ns.saturating_add(tasks::current_mono_lag())
+                ns.wrapping_add(tasks::current_mono_lag())
             } else {
                 ns
             };
@@ -4693,7 +4693,6 @@ pub(crate) fn rtc_unix_seconds() -> Option<u64> {
 /// more than the RTC's 1 s resolution (a snapshot moved hosts or the host
 /// clock was stepped); otherwise keep the finer TSC-derived wall clock so
 /// REALTIME never jitters backward on a same-host thaw. Returns whether it stepped.
-#[allow(dead_code)] // phase 3 cross-boot restore
 pub(crate) fn resync_realtime() -> bool {
     let Some(secs) = rtc_unix_seconds() else {
         return false;

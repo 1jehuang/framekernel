@@ -519,7 +519,7 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
     let fresh = || {
         // Absolute BITSET deadlines are on the caller's (lagged) MONOTONIC.
         let ts = if args.a2 & 0x7f == timedwait::FUTEX_WAIT_BITSET {
-            ts.map(|t| t.saturating_add(lag))
+            ts.map(|t| t.wrapping_add(lag))
         } else {
             ts
         };

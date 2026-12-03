@@ -231,7 +231,8 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     // value they had at freeze and never go backward; BOOTTIME and REALTIME
     // include it. A live (same-boot) thaw keeps REALTIME: it is the same
     // TSC-anchored wall clock, and a CMOS read cost ~0.57 ms per thaw. Only
-    // a cross-boot restore (phase 3) calls `resync_realtime`.
+    // an IMPORT (possibly cross-boot) calls `resync_realtime`. `mono_lag` is
+    // wrapping: an imported clone on a younger boot leads instead of lags.
     let frozen_for = now_ns().saturating_sub(snap.frozen_mono_ns);
     // Its own filesystem namespace, starting at the frozen files (O(1)),
     // shared by the whole thawed tree.
@@ -242,7 +243,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     for ((src, regs, parent), pml4) in srcs.zip(spaces) {
         let pid = alloc_pid();
         let mut child = capture(src, pid);
-        child.mono_lag = src.mono_lag.saturating_add(frozen_for);
+        child.mono_lag = src.mono_lag.wrapping_add(frozen_for);
         // Sibling timeouts exclude the frozen interval, like CLOCK_MONOTONIC.
         let shift = |d: &mut Option<u64>| *d = d.map(|t| t.saturating_add(frozen_for));
         for t in child.runnable.iter_mut() {

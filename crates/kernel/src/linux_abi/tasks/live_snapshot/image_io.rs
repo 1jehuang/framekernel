@@ -143,11 +143,13 @@ fn regs_from_blob(b: &[u8]) -> Option<UserRegs> {
     })
 }
 
-fn state_blob(p: &ProcessContext) -> Vec<u8> {
+/// `frozen`: the kernel MONOTONIC at freeze. The image records the process's
+/// own MONOTONIC view (`frozen - lag`), which is boot-independent.
+fn state_blob(p: &ProcessContext, frozen: u64) -> Vec<u8> {
     let mut v = alloc::vec![
         p.brk_cur,
         p.mmap_next,
-        p.mono_lag,
+        frozen.wrapping_sub(p.mono_lag),
         p.sig_blocked,
         p.active_clear_tid,
         p.sigact.len() as u64,
@@ -159,8 +161,10 @@ fn state_blob(p: &ProcessContext) -> Vec<u8> {
 }
 
 /// Apply an untrusted state blob to `p`: user-range cursors, handlers that
-/// are SIG_DFL/SIG_IGN or user code, a MONOTONIC lag no larger than the
-/// frozen clock.
+/// are SIG_DFL/SIG_IGN or user code. The process's MONOTONIC continues from
+/// its frozen view at `mono_ns` (the import time), even on a younger boot
+/// whose clock is behind it: the lag then wraps (a lead; every user of
+/// `mono_lag` is wrapping arithmetic).
 fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
     if b.len() < STATE_WORDS * 8 || b.len() % 8 != 0 {
         return None;
@@ -172,7 +176,7 @@ fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
     }
     let user = |a: u64| a <= hal::uaccess::USER_MAX;
     let code = |a: u64| a == 0 || privilege::is_user_return_rip(a);
-    if !user(w(0)) || !user(w(1)) || w(2) > mono_ns || !code(w(4)) {
+    if !user(w(0)) || !user(w(1)) || w(2) > i64::MAX as u64 || !code(w(4)) {
         return None;
     }
     let mut acts = p.sigact.clone();
@@ -191,7 +195,7 @@ fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
     }
     p.brk_cur = w(0);
     p.mmap_next = w(1);
-    p.mono_lag = w(2);
+    p.mono_lag = mono_ns.wrapping_sub(w(2));
     p.sig_blocked = w(3) & !((1 << (9 - 1)) | (1 << (19 - 1))); // never SIGKILL/SIGSTOP
     p.active_clear_tid = w(4);
     p.sigact = acts;
@@ -637,7 +641,7 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
             vpid: p.vpid,
             blobs: alloc::vec![
                 regs_blob(regs),
-                state_blob(p),
+                state_blob(p, frozen),
                 threads_blob(p, frozen),
                 fds_blob(p, &mut objs)?,
             ],
@@ -745,7 +749,10 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     if zombies.iter().any(|z| vpids.insert(z.1, ()).is_some()) {
         return Err(-EINVAL);
     }
-    let mono_ns = img.mono_ns.min(now_ns());
+    // The image may come from another boot (another host, a stepped wall
+    // clock): REALTIME resyncs to the RTC when it is off by > 1 s.
+    crate::linux_abi::resync_realtime();
+    let mono_ns = now_ns();
 
     let mut g = CURRENT_PROC.lock();
     let mut s = SCHED.lock();
@@ -901,17 +908,22 @@ mod tests {
         let mut p = ProcessContext::new(7, CowVfs::new(0));
         p.sigact[10].handler = 0x40_2000;
         p.mono_lag = 5;
-        let b = state_blob(&p);
+        let b = state_blob(&p, 1_000); // view 995
         let mut q = ProcessContext::new(8, CowVfs::new(0));
-        assert!(apply_state(&mut q, &b, 10).is_some());
+        assert!(apply_state(&mut q, &b, 10_000).is_some());
         assert_eq!(q.sigact[10].handler, 0x40_2000);
-        assert!(apply_state(&mut q, &b, 4).is_none()); // lag beyond frozen clock
+        assert_eq!(10_000u64.wrapping_sub(q.mono_lag), 995);
+        // A younger boot (clock behind the view): MONOTONIC still resumes at 995.
+        assert!(apply_state(&mut q, &b, 4).is_some());
+        assert_eq!(4u64.wrapping_sub(q.mono_lag), 995);
+        assert_eq!(9u64.wrapping_sub(q.mono_lag), 1_000);
         let set = |i: usize, v: u64| {
             let mut b = b.clone();
             b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
             let mut q = ProcessContext::new(8, CowVfs::new(0));
             apply_state(&mut q, &b, 10)
         };
+        assert!(set(2, u64::MAX).is_none()); // view beyond any timespec
         let h10 = STATE_WORDS + 4 * 10;
         assert!(set(h10, 0xffff_8000_0000_1000).is_none()); // kernel handler
         assert!(set(h10 + 2, 0xffff_8000_0000_1000).is_none()); // kernel restorer
