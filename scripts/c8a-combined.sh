@@ -22,7 +22,7 @@
 # exceeds it) EBS_USD (3) {RK,LINUX,GVISOR,FC}_SAMPLE_SECS TTL_FLOOR_SECS.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-usage() { sed -n '12,26p' "$0" >&2; exit 2; }
+usage() { sed -n '12,22p' "$0" >&2; exit 2; }
 LAUNCH=0 DRYFLAG=0 POS=()
 for a in "$@"; do
   case "$a" in
