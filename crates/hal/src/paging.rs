@@ -221,11 +221,18 @@ mod x86_64 {
                 && translate(crate::phys::p2v(new_frame.addr)) == Some(new_frame.addr),
             "kernel root reachable only through the direct map"
         );
+        // The AP trampoline page (and all of low memory) is unmapped: user
+        // roots copy only the kernel half of this root.
+        assert!(
+            !high || (translate(0x8000).is_none() && translate(0).is_none()),
+            "AP trampoline still mapped after SMP init"
+        );
         crate::kprintln!(
             "[rust-kernel] direct map: physical memory at {:#x} (PML4[256..511]); low identity map {}",
             crate::phys::DIRECT_MAP_BASE,
             if high { "dropped" } else { "kept (BIOS entry)" }
         );
+        crate::boottime::mark(crate::boottime::Phase::Paging);
         new_frame.addr
     }
 

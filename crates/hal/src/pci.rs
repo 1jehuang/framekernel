@@ -479,7 +479,9 @@ pub fn place_bar(win: (u64, u64), size: u64, used: &[(u64, u64)]) -> Option<u64>
 pub fn enumerate(out: &mut [PciDevice; MAX_PCI_DEVICES]) -> usize {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        x86_64::enumerate(out)
+        let n = x86_64::enumerate(out);
+        crate::boottime::mark(crate::boottime::Phase::PciScan);
+        n
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {

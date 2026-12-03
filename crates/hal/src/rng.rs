@@ -23,7 +23,8 @@ pub fn tsc_hz() -> (u64, &'static str) {
 fn pit_calibrate() -> u64 {
     use core::arch::asm;
     const PIT_HZ: u64 = 1_193_182;
-    const TICKS: u16 = 59_659; // ~50 ms
+    // ~10 ms: one PIT tick of error is 0.008%, well below TSC drift specs.
+    const TICKS: u16 = 11_932;
     let outb = |port: u16, v: u8| {
         // SAFETY: PIT (0x42/0x43) and port 0x61 gate are architectural legacy
         // ISA ports; programming channel 2 only drives the (gated-off) speaker.

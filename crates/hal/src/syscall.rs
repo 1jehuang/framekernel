@@ -1057,6 +1057,7 @@ pub(crate) mod x86_64 {
             return e;
         }
         init();
+        crate::boottime::first_user();
         let Ok(depth) = ENTRY_DEPTH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < MAX_ENTRY_DEPTH).then_some(n + 1)
         }) else {

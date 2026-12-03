@@ -30,6 +30,7 @@
 
 pub mod acpi;
 pub mod boot;
+pub mod boottime;
 pub mod context;
 pub mod dmar;
 pub mod e1000;
@@ -138,6 +139,7 @@ mod arch {
     }
 
     pub fn exit_qemu(code: u8) -> ! {
+        crate::boottime::report();
         // SAFETY: Port 0xF4 is QEMU's `isa-debug-exit` port when configured with iobase=0xf4.
         unsafe {
             outb(QEMU_DEBUG_EXIT, code);

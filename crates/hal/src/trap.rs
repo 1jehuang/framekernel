@@ -726,7 +726,9 @@ pub fn stop_preempt_timer() -> u64 {
 pub fn lapic_timer_selftest(lapic_addr: u64, target_ticks: u64) -> u64 {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        x86_64::lapic_timer_selftest(lapic_addr, target_ticks)
+        let r = x86_64::lapic_timer_selftest(lapic_addr, target_ticks);
+        crate::boottime::mark(crate::boottime::Phase::TimerSelftest);
+        r
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {

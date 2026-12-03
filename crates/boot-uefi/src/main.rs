@@ -16,8 +16,10 @@ pub extern "efiapi" fn efi_main(image_handle: *mut c_void, system_table: *mut c_
 
 /// `efi_main`, continued on the kernel-half alias of the image and stack.
 extern "sysv64" fn efi_main_high(image_handle: usize, system_table: usize) -> ! {
+    hal::boottime::handoff();
     let (image_handle, system_table) = (image_handle as *mut c_void, system_table as *mut c_void);
     hal::init();
+    hal::boottime::mark(hal::boottime::Phase::HalInit);
     let (base, size) = hal::highhalf::image();
     if !hal::highhalf::running_high() || base < hal::phys::DIRECT_MAP_BASE {
         kprintln!("[rust-kernel] FATAL: kernel not running from its kernel-half alias");
@@ -34,6 +36,7 @@ extern "sysv64" fn efi_main_high(image_handle: usize, system_table: usize) -> ! 
                 hal::exit_qemu(0x11)
             }
         };
+    hal::boottime::mark(hal::boottime::Phase::ExitBootServices);
 
     hal::iommu::set_rsdp(boot_info.rsdp_addr.unwrap_or(0));
     if let Some(u) = hal::serial::probe_console(boot_info.rsdp_addr) {

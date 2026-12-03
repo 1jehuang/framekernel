@@ -134,13 +134,6 @@ mod imp {
     /// Pages per AP stack.
     const AP_STACK_PAGES: u64 = 4;
 
-    #[inline]
-    fn spin_delay(iters: u32) {
-        for _ in 0..iters {
-            core::hint::spin_loop();
-        }
-    }
-
     /// Wake all APs listed in `apic_ids` (excluding `bsp_apic_id`) using INIT-SIPI-SIPI.
     /// Returns the total number of online CPUs (BSP + woken APs).
     pub fn start_aps(lapic_base: u64, bsp_apic_id: u8, apic_ids: &[u8]) -> u32 {
@@ -170,6 +163,16 @@ mod imp {
             );
         }
 
+        // INIT every AP up front and pay the MP-spec 10 ms INIT->SIPI delay
+        // once, not per AP: an INITed AP waits for its SIPI indefinitely.
+        // All delays are TSC-timed (PAUSE loops trap under KVM and vary
+        // 10x across CPU generations).
+        for &apic_id in apic_ids {
+            if apic_id != bsp_apic_id {
+                crate::lapic::send_ipi(lapic_base, apic_id as u32, 0x0000_4500);
+            }
+        }
+        crate::boottime::delay_us(10_000);
         let mut expected = 1u32;
         for &apic_id in apic_ids {
             if apic_id == bsp_apic_id {
@@ -191,27 +194,24 @@ mod imp {
                 )
             };
             core::mem::forget(stack);
-            // INIT IPI
-            crate::lapic::send_ipi(lapic_base, apic_id as u32, 0x0000_4500);
-            // MP spec: wait >=10 ms after INIT before SIPI (~1-2M PAUSEs on
-            // current Xeons). Legacy-BIOS hosts leave APs in a fresh INIT
-            // state, so this delay matters there (UEFI MP services hide it).
-            spin_delay(2_000_000);
+            let online = || ONLINE_CPUS.load(Ordering::Acquire) >= expected;
+            let wait_us = |micros: u64| {
+                let t0 = crate::rng::rdtsc();
+                let cycles = micros * (crate::boottime::hz() / 1_000_000).max(1);
+                while !online() && crate::rng::rdtsc().wrapping_sub(t0) < cycles {
+                    core::hint::spin_loop();
+                }
+            };
             // SIPI #1
             crate::lapic::send_ipi(lapic_base, apic_id as u32, 0x0000_4600 | SIPI_VECTOR);
-            spin_delay(200_000);
+            wait_us(200);
             // SIPI #2 (Intel MP spec) if the AP has not checked in yet; real
             // hardware and Nitro vCPUs may miss or be slow to act on the first.
-            if ONLINE_CPUS.load(Ordering::Acquire) < expected {
+            if !online() {
                 crate::lapic::send_ipi(lapic_base, apic_id as u32, 0x0000_4600 | SIPI_VECTOR);
             }
-            // Wait for this AP to check in
-            for _ in 0..50_000_000 {
-                if ONLINE_CPUS.load(Ordering::Acquire) >= expected {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
+            // Wait (up to 1 s) for this AP to check in.
+            wait_us(1_000_000);
         }
         let online = ONLINE_CPUS.load(Ordering::Acquire);
         if online < expected {
@@ -225,6 +225,7 @@ mod imp {
                 "[rust-kernel] SMP: {online}/{expected} online; AP trampoline progress byte={stage} (0=never ran real-mode code, 1=real mode, 2=reached long mode)"
             );
         }
+        crate::boottime::mark(crate::boottime::Phase::Smp);
         online
     }
 }
