@@ -145,6 +145,9 @@ mod driver {
         cq_head: u16,
         cq_phase: bool,
         next_cid: u16,
+        /// CQ created with IEN on a deliverable MSI-X vector and waits may
+        /// halt (see `NvmeController::set_irq_wait`).
+        irq: bool,
     }
 
     impl QueuePair {
@@ -161,6 +164,7 @@ mod driver {
                 cq_head: 0,
                 cq_phase: true,
                 next_cid: 1,
+                irq: false,
             })
         }
 
@@ -193,8 +197,16 @@ mod driver {
                 core::ptr::write_volatile(sq_db as *mut u32, self.sq_tail as u32);
             }
 
-            // Poll completion queue entry for phase bit flip.
-            for _ in 0..5_000_000u32 {
+            // Wait for the CQ phase bit to flip: halt until an interrupt in
+            // IRQ mode (MSI-X, or the caller's backstop timer), else spin.
+            // The caller runs with IF=0, so a completion's MSI arriving
+            // between the check and `sti; hlt` is delivered by the `hlt`.
+            let mut spins = 0u64;
+            let mut wakes = 0u32;
+            let res = loop {
+                if spins >= 5_000_000 || wakes >= super::NVME_MAX_IRQ_WAKES {
+                    break Err("NVMe command timed out");
+                }
                 // SAFETY: `self.cq.addr` is our exclusively owned 4 KiB completion queue.
                 let cqe = unsafe {
                     core::ptr::read_volatile(
@@ -219,13 +231,24 @@ mod driver {
                         core::ptr::write_volatile(cq_db as *mut u32, self.cq_head as u32);
                     }
                     if status != 0 {
-                        return Err("NVMe command completed with non-zero status");
+                        break Err("NVMe command completed with non-zero status");
                     }
-                    return Ok(cqe.dw0);
+                    break Ok(cqe.dw0);
                 }
-                core::hint::spin_loop();
+                if self.irq && crate::trap::idle_until_interrupt() {
+                    wakes += 1;
+                } else {
+                    spins += 1;
+                    core::hint::spin_loop();
+                }
+            };
+            if self.irq {
+                use core::sync::atomic::Ordering::Relaxed;
+                super::IRQ_CMDS.fetch_add(1, Relaxed);
+                super::IRQ_WAKES.fetch_add(wakes as u64, Relaxed);
+                super::IRQ_POLL_SPINS.fetch_add(spins, Relaxed);
             }
-            Err("NVMe command timed out")
+            res
         }
     }
 
@@ -242,6 +265,8 @@ mod driver {
         prp_list: PhysFrame,
         /// Owning device: `Drop` quiesces it and revokes every DMA mapping.
         dev: PciDevice,
+        /// IO CQ 1 raises MSI-X vector 1 (IEN=1) at `DEVICE_IRQ_VECTOR`.
+        io_irq_capable: bool,
     }
 
     /// Return a controller frame to the pool. A frame the device may reach is
@@ -293,6 +318,18 @@ mod driver {
 
     impl NvmeController {
         pub fn init(dev: &PciDevice) -> Result<Self, &'static str> {
+            Self::init_with(dev, false)
+        }
+
+        /// As [`Self::init`], with IO CQ 1 interrupt-enabled on MSI-X vector 1
+        /// when the device allows it (`irq_capable`). Only for callers that
+        /// then wait in IRQ mode (`set_irq_wait`), so no stray completion
+        /// interrupt is left pending for an unrelated later waiter.
+        pub fn init_irq(dev: &PciDevice) -> Result<Self, &'static str> {
+            Self::init_with(dev, true)
+        }
+
+        fn init_with(dev: &PciDevice, want_irq: bool) -> Result<Self, &'static str> {
             if !dev.is_nvme() || dev.bar0 == 0 {
                 return Err("not a valid NVMe PCIe device");
             }
@@ -343,6 +380,7 @@ mod driver {
                 bulk: alloc::vec::Vec::with_capacity(BULK_PAGES),
                 prp_list,
                 dev: *dev,
+                io_irq_capable: false,
             };
             for f in [
                 &me.admin.sq,
@@ -389,13 +427,21 @@ mod driver {
                 }
             }
 
-            // Create I/O Completion Queue 1 (Admin opcode 0x05).
+            // Create I/O Completion Queue 1 (Admin opcode 0x05), interrupt
+            // enabled on MSI-X vector 1 when the table could be programmed;
+            // fall back to a polled CQ if the device refuses that.
+            let irq = want_irq && super::program_msix(dev);
             let mut create_cq = SqEntry::ZERO;
             create_cq.cdw0 = 0x05;
             create_cq.prp1 = me.io.cq.addr;
             create_cq.cdw10 = (((QUEUE_DEPTH - 1) as u32) << 16) | 1; // QSIZE | QID=1
-            create_cq.cdw11 = 1; // PC=1 (physically contiguous)
-            me.admin.submit_and_wait(bar0, dstrd, create_cq)?;
+            create_cq.cdw11 = super::nvme_create_cq_cdw11(irq);
+            if irq && me.admin.submit_and_wait(bar0, dstrd, create_cq).is_ok() {
+                me.io_irq_capable = true;
+            } else {
+                create_cq.cdw11 = super::nvme_create_cq_cdw11(false);
+                me.admin.submit_and_wait(bar0, dstrd, create_cq)?;
+            }
 
             // Create I/O Submission Queue 1 (Admin opcode 0x01) paired with CQID 1.
             let mut create_sq = SqEntry::ZERO;
@@ -418,6 +464,19 @@ mod driver {
                 }
             }
             Ok(me)
+        }
+
+        /// Whether IO completions raise a deliverable MSI-X interrupt.
+        pub fn irq_capable(&self) -> bool {
+            self.io_irq_capable
+        }
+
+        /// Halt (instead of spinning) while waiting for IO completions. Needs
+        /// an armed timer as backstop (`trap::idle_until_interrupt`); without
+        /// one waits still spin. Returns whether IRQ waits are now on.
+        pub fn set_irq_wait(&mut self, on: bool) -> bool {
+            self.io.irq = on && self.io_irq_capable;
+            self.io.irq
         }
 
         /// Issue Identify Controller (opcode 0x06, CNS=1) and return the 20-byte ASCII serial.
@@ -654,6 +713,68 @@ mod driver {
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 pub use driver::NvmeController;
 
+/// Program MSI-X vectors 0 (admin, IEN=0 so never raised) and 1 (IO CQ 1)
+/// to this CPU at `DEVICE_IRQ_VECTOR`, through interrupt remapping when on.
+/// `false` if the function has no usable MSI-X table or no message route.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+fn program_msix(dev: &PciDevice) -> bool {
+    if crate::pci::enable_msix_masked(dev).unwrap_or(0) < 2 {
+        return false;
+    }
+    let dest = (crate::lapic::current_apic_id() & 0xff) as u8;
+    let Ok((addr, data)) = crate::iommu::msi_route(dev, crate::lapic::DEVICE_IRQ_VECTOR, dest)
+    else {
+        return false;
+    };
+    let Some((table, n)) = crate::pci::msix_table(dev) else {
+        return false;
+    };
+    if n < 2 {
+        return false;
+    }
+    for v in 0..2u64 {
+        let e = table + 16 * v;
+        // SAFETY: `e` is entry `v` < table size inside the device's own MSI-X
+        // table BAR window (BIR/offset from its capability); entries are four
+        // aligned dwords. Vector control 0 unmasks the entry.
+        unsafe {
+            for (i, val) in [addr, 0, data, 0].into_iter().enumerate() {
+                core::ptr::write_volatile(crate::phys::ptr::<u32>(e + 4 * i as u64), val);
+            }
+        }
+    }
+    crate::pci::msix_unmask_function(dev)
+}
+
+/// Hard bound on halts per command in IRQ mode (each is bounded by the
+/// caller's backstop timer tick).
+pub const NVME_MAX_IRQ_WAKES: u32 = 64;
+
+static IRQ_CMDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static IRQ_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static IRQ_POLL_SPINS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// IRQ-mode IO commands, halts taken while waiting, and spin iterations
+/// (non-zero spins in IRQ mode mean a wait could not halt).
+pub fn irq_stats() -> (u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (
+        IRQ_CMDS.load(Relaxed),
+        IRQ_WAKES.load(Relaxed),
+        IRQ_POLL_SPINS.load(Relaxed),
+    )
+}
+
+/// CDW11 of Create I/O Completion Queue: PC=1, plus IEN=1 and IV=1 (MSI-X
+/// vector 1) in interrupt mode (NVMe base spec, Figure "Create I/O CQ").
+pub const fn nvme_create_cq_cdw11(irq: bool) -> u32 {
+    if irq {
+        (1 << 16) | (1 << 1) | 1
+    } else {
+        1
+    }
+}
+
 /// Run a live NVMe Identify + Write + Read roundtrip self-test on `dev`.
 /// Returns the 20-byte ASCII serial number on success.
 pub fn selftest(dev: &PciDevice) -> Result<[u8; 20], &'static str> {
@@ -713,6 +834,15 @@ mod layout_tests {
             assert!(nvme_sq_slot_offset(t) + 64 <= 4096);
             assert!(nvme_cq_slot_offset(t) + 16 <= 4096);
         }
+    }
+
+    #[test]
+    fn create_cq_interrupt_fields() {
+        assert_eq!(nvme_create_cq_cdw11(false), 1);
+        let c = nvme_create_cq_cdw11(true);
+        assert_eq!(c & 1, 1, "PC");
+        assert_eq!((c >> 1) & 1, 1, "IEN");
+        assert_eq!(c >> 16, 1, "IV = MSI-X vector 1 (0 is admin)");
     }
 
     #[test]

@@ -31,6 +31,7 @@ ACCEPT_TTL="${ACCEPT_MAX_WAIT_SECS:-5400}"
 ENA_STALE_MARKER="${ENA_STALE_MARKER:-P0.6 ENA stale DMA ok}"
 ENA_IRQ_RE="${ENA_IRQ_RE:-ENA irq_live=true nic_1ms_polls=0 device_irqs=[1-9]}"
 ENA_ATTACH_MARKER="${ENA_ATTACH_MARKER:-NET: ENA attached to the AF_INET socket stack}"
+NVME_IRQ_RE="${NVME_IRQ_RE:-NVMe irq_live=true polls=0 irq_cmds=[1-9][0-9]* irq_wakes=[0-9]+ device_irqs=[1-9]}"
 JCODE_MARKERS=("Jcode acceptance: offline build and version smoke test passed"
                "Jcode acceptance: exec-worker bash/git/rg tool workflow passed")
 
@@ -57,6 +58,8 @@ check_markers() {
   # ENA handed to userspace sockets (chick): fresh queues passed a health GET.
   if grep -aqF "$ENA_ATTACH_MARKER" "$log"; then echo "  ok   ena-attach: $ENA_ATTACH_MARKER"
   else echo "  MISS ena-attach: $ENA_ATTACH_MARKER"; grep -aoE 'ENA attach FAILED[^\r]*' "$log" | head -2 | sed 's/^/       /'; miss=$((miss+1)); fi
+  if grep -aqE "$NVME_IRQ_RE" "$log"; then echo "  ok   nvme-irq: $(grep -aoE "$NVME_IRQ_RE" "$log" | head -1)"
+  else echo "  MISS nvme-irq: $NVME_IRQ_RE"; grep -aoE 'NVMe (irq_live=[^\r]*FAILED|A/B[^\r]*)' "$log" | head -2 | sed 's/^/       /'; miss=$((miss+1)); fi
   return $miss
 }
 
@@ -84,7 +87,7 @@ plan() {
   echo "[combined] plan rev=$REV type=$AWS_METAL_TYPE region=$REGION spot=$SPOT samples=$SAMPLES spot_now=\$$NOW/h bid_cap=\$$SPOT_MAX_PRICE/h"
   echo "  0. runner: cloud-qemu --rev $REV build-combined-inputs-job.sh (BIOS_FEATURES=jcode-workload)"
   echo "  1. acceptance: 1x $AWS_METAL_TYPE, TTL ${ACCEPT_TTL}s+${G}s guard; markers:"
-  printf '       %s\n' "${JCODE_MARKERS[@]}" "P0.5 AP Ring 3: gate open, N/N APs armed ... N/N APs (N=${EXPECT_APS:-95})" "[verdict] ena=ok" "$ENA_STALE_MARKER" "/$ENA_IRQ_RE/" "$ENA_ATTACH_MARKER"
+  printf '       %s\n' "${JCODE_MARKERS[@]}" "P0.5 AP Ring 3: gate open, N/N APs armed ... N/N APs (N=${EXPECT_APS:-95})" "[verdict] ena=ok" "$ENA_STALE_MARKER" "/$ENA_IRQ_RE/" "$ENA_ATTACH_MARKER" "/$NVME_IRQ_RE/"
   echo "  2. if 1 passed: aws-4way-bench.sh RUNNER_BUILD=1 BENCH_REV=$REV SAMPLES=$SAMPLES, 4x $AWS_METAL_TYPE in parallel"
   echo "       TTL = per-sample(s) x $SAMPLES x 1.5, floor ${TTL_FLOOR_SECS}s: rk ${RK_SAMPLE_SECS}->$(ttl "$RK_SAMPLE_SECS")s linux ${LINUX_SAMPLE_SECS}->$(ttl "$LINUX_SAMPLE_SECS")s gvisor ${GVISOR_SAMPLE_SECS}->$(ttl "$GVISOR_SAMPLE_SECS")s fc ${FC_SAMPLE_SECS}->$(ttl "$FC_SAMPLE_SECS")s (+${G}s guard each)"
   echo "  3. aws-reap.sh (skips jcode:managed); table: target/4way-*-$REV/table.md"

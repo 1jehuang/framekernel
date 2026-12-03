@@ -261,6 +261,69 @@ fn e1000_external_http_test(dev: &hal::pci::PciDevice) {
     kprintln!("[rust-kernel] NET: e1000 attached to the AF_INET socket stack");
 }
 
+/// Interrupt-driven NVMe completion marker for the M24b rootfs stream:
+/// `NVMe irq_live=true polls=0 irq_cmds=N irq_wakes=W device_irqs=D`.
+/// `polls` counts waits that had to spin instead of halting; the backstop
+/// tick is ~seconds, so D > 0 with polls=0 means the CQ's MSI-X woke the
+/// waiter. Fatal on the QEMU scratch disk (CI gate); metal greps it.
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+fn nvme_irq_marker(live: bool, irq0: u64, nv0: (u64, u64, u64), serial: &str) {
+    let (c, w, s) = hal::nvme::irq_stats();
+    let (cmds, wakes, polls) = (c - nv0.0, w - nv0.1, s - nv0.2);
+    let irqs = hal::trap::device_irqs() - irq0;
+    let ok = live && cmds > 0 && polls == 0 && irqs > 0;
+    kprintln!(
+        "[rust-kernel] NVMe irq_live={live} polls={polls} irq_cmds={cmds} irq_wakes={wakes} device_irqs={irqs}{}",
+        if ok { "" } else { " FAILED" }
+    );
+    if serial == "rustkernel" {
+        assert!(ok, "NVMe interrupt-driven completions not live");
+    }
+}
+
+/// Read-latency A/B on the M24b rootfs head: `N` alternating poll / IRQ
+/// reads of one readahead window at LBA 100, medians in microseconds.
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+fn nvme_irq_ab(ctrl: &mut hal::nvme::NvmeController, buf: &mut [u8]) {
+    const N: usize = 11;
+    if !ctrl.irq_capable() {
+        kprintln!("[rust-kernel] NVMe A/B skipped: IO CQ not interrupt-capable");
+        return;
+    }
+    let mut t = [[0u64; N]; 2];
+    hal::trap::start_preempt_timer(hal::trap::lapic_base(), 0x1000_0000);
+    for i in 0..N {
+        for (mode, irq) in [(0, false), (1, true)] {
+            ctrl.set_irq_wait(irq);
+            let t0 = hal::rng::rdtsc();
+            let ok = if buf.len() > 4096 {
+                ctrl.read_pages(100, buf).is_ok()
+            } else {
+                let page: &mut [u8; 4096] = (&mut buf[..4096]).try_into().unwrap();
+                ctrl.read_page(100, page).is_ok()
+            };
+            t[mode][i] = if ok {
+                clock::tsc_to_ns(hal::rng::rdtsc().wrapping_sub(t0)) / 1_000
+            } else {
+                u64::MAX
+            };
+        }
+    }
+    hal::trap::stop_preempt_timer();
+    ctrl.set_irq_wait(false);
+    for m in &mut t {
+        m.sort_unstable();
+    }
+    kprintln!(
+        "[rust-kernel] NVMe A/B read {} KiB x{N}: poll median={}us min={}us, irq median={}us min={}us",
+        buf.len() / 1024,
+        t[0][N / 2],
+        t[0][0],
+        t[1][N / 2],
+        t[1][0]
+    );
+}
+
 /// Interrupt-driven NIC completion probe: one HTTP GET with the CPU halted
 /// between polls (`http_get` with `spin_per_ms == 0`). The LAPIC tick is armed
 /// with a period far longer than the exchange (~seconds), so a GET that
@@ -964,7 +1027,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             // gated on the QEMU `rustkernel` serial.
             #[cfg(any(target_os = "uefi", target_os = "none"))]
             if dyn_vfs_opt.is_none() {
-                let mut ctrl = hal::nvme::NvmeController::init(dev).expect("M24b: nvme init");
+                let mut ctrl =
+                    hal::nvme::NvmeController::init_irq(dev).expect("M24b: nvme init");
                 let mut probe_sec = [0u8; 512];
                 if ctrl.read_sector(100, &mut probe_sec).is_ok() && &probe_sec[257..262] == b"ustar"
                 {
@@ -990,6 +1054,15 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     let win_sectors = (win / 512) as u64;
                     let mut cache = alloc::vec![0u8; win];
                     let mut cached = None;
+                    nvme_irq_ab(&mut ctrl, &mut cache);
+                    // Interrupt-driven completions for the rootfs stream: the
+                    // waiter halts until the CQ's MSI-X (slow backstop tick).
+                    let irq_live = ctrl.set_irq_wait(true);
+                    if irq_live {
+                        hal::trap::start_preempt_timer(hal::trap::lapic_base(), 0x1000_0000);
+                    }
+                    let (irq_before, nv_before) =
+                        (hal::trap::device_irqs(), hal::nvme::irq_stats());
                     let t0 = hal::rng::rdtsc();
                     let mut cmds = 0u64;
                     if let Ok(n) = tarfs::mount_tar_from_nvme(
@@ -1028,6 +1101,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         );
                         dyn_vfs_opt = Some(dvfs);
                     }
+                    if irq_live {
+                        hal::trap::stop_preempt_timer();
+                    }
+                    ctrl.set_irq_wait(false);
+                    nvme_irq_marker(irq_live, irq_before, nv_before, serial_str);
                 }
             }
             assert!(!serial_str.is_empty(), "expected non-empty NVMe serial");
