@@ -43,7 +43,9 @@ Real: `read`, `write`, `close`, `fstat`, `lseek`, `mmap`, `mprotect`, `munmap`,
 `set_tid_address`, `clock_gettime`, `clock_getres`, `exit_group`, `epoll_ctl`,
 `openat`, `mkdirat`, `newfstatat`, `unlinkat`, `readlinkat`, `unshare`,
 `epoll_create1`, `eventfd`, `eventfd2`, `dup3`, `pipe2`, `prlimit64`, `renameat2`, `getrandom`, `statx`,
-`close_range`, `faccessat2`, `madvise` (`MADV_DONTNEED` drops/zeroes pages),
+`close_range`, `faccessat2`, `fchmod`, `fchmodat`, `fchmodat2` (stored 07777
+bits carried through snapshots; every task is root, so no setuid strip on write),
+`madvise` (`MADV_DONTNEED` drops/zeroes pages),
 `fsync`, `fdatasync`, `syncfs`, `sync_file_range` (memory-backed VFS: flush
 write-back buffer), `waitid` (`P_ALL`/`P_PID`/`P_PGID`, `WNOWAIT`), `sendfile`, `copy_file_range`
 (regular-file source; same-file overlap is `EINVAL`), `preadv`, `pwritev`,
@@ -62,7 +64,7 @@ unslept time to `rem`; poll/select are never restarted), and an untimed
 
 Stub: `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`,
 `listen`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt`, `kill`,
-`flock`, `fchmod`, `fchown`, `umask`, `getrusage`, `sysinfo`, `setpgid`,
+`flock`, `fchown`, `umask`, `getrusage`, `sysinfo`, `setpgid`,
 `getppid`, `setsid`, `sigaltstack`, `prctl`, `clock_nanosleep`, `tgkill`,
 `pselect6`, `ppoll`, `set_robust_list`, `utimensat`, `accept4`, `rseq`,
 `getpgid`, `getsid` (single session/group per process), `linkat` (copies,
@@ -87,7 +89,7 @@ Stub: `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`,
 | `link` | `linkat` | stub (copies) |
 | `symlink` | `symlinkat` | stub (copies) |
 | `readlink` | `readlinkat` | real |
-| `chmod` | `fchmodat` | stub |
+| `chmod` | `fchmodat` | real |
 | `chown` | `fchownat` | stub |
 | `gettimeofday`, `time` | `clock_gettime` | real |
 | `getrlimit`, `setrlimit` | `prlimit64` | real / stub |
@@ -100,7 +102,7 @@ Stub: `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`,
 ## 3. Planned (in scope, currently `-ENOSYS`)
 
 `pivot_root`, `mount`, `umount2`,
-`symlinkat`, `fchmodat`, `fchownat`,
+`symlinkat`, `fchownat`,
 `timerfd_create`, `timerfd_settime`, `signalfd4`, `inotify_init1`, `setns`,
 `clone3`, `epoll_pwait2`. Also needed by the target workloads: `procfs` and
 `cgroup v2` files (`cpu.stat`, `cpu.weight`, `cgroup.procs`, `cgroup.threads`).

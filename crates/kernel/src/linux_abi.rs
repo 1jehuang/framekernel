@@ -95,6 +95,8 @@ const SYS_UNLINK: u64 = 87;
 const SYS_READLINK: u64 = 89;
 const SYS_CHMOD: u64 = 90;
 const SYS_FCHMOD: u64 = 91;
+const SYS_FCHMODAT: u64 = 268;
+const SYS_FCHMODAT2: u64 = 452;
 const SYS_CHOWN: u64 = 92;
 const SYS_FCHOWN: u64 = 93;
 const SYS_UMASK: u64 = 95;
@@ -140,19 +142,11 @@ const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
 
-/// `st_mode` of a regular file. The CoW VFS keeps no permission bits yet
-/// (chmod is accepted as a no-op), so executability follows content the way
-/// execve already does: ELF images and `#!` scripts report 0755, everything
-/// else 0644. git's helper lookup (is_executable: S_ISREG + S_IXUSR) and
-/// shells' PATH search depend on the bit.
-fn reg_mode(d: &crate::filedata::FileData) -> u32 {
-    let mut magic = [0u8; 4];
-    let n = d.read_at(0, &mut magic);
-    if (n == 4 && magic == *b"\x7fELF") || (n >= 2 && magic[..2] == *b"#!") {
-        0o100755
-    } else {
-        0o100644
-    }
+/// `st_mode` of a regular file: `S_IFREG` plus the stored permission bits
+/// (tar headers, `O_CREAT` mode under umask, chmod). git's helper lookup
+/// (S_ISREG + S_IXUSR) and shells' PATH search depend on the x bit.
+fn reg_mode(vfs: &CowVfs, cwd: &str, path: &str) -> u32 {
+    0o100000 | u32::from(vfs.file_mode(cwd, path).unwrap_or(0o644))
 }
 const SYS_UNLINKAT: u64 = 263;
 const SYS_SYMLINKAT: u64 = 266;
@@ -1192,11 +1186,16 @@ impl ProcessContext {
 
     /// Open a file in this process's CoW VFS.
     pub fn open_path(&mut self, path: &str, flags: u64) -> Result<usize, i64> {
+        self.open_path_mode(path, flags, 0o666)
+    }
+
+    /// `open` with the `O_CREAT` mode argument (masked by the fixed umask 022).
+    pub fn open_path_mode(&mut self, path: &str, flags: u64, mode: u16) -> Result<usize, i64> {
         let norm = CowVfs::normalize_path(&self.cwd, path).map_err(|e| e.to_errno())?;
         let writable = (flags & 0x3) != 0;
         if (flags & O_CREAT) != 0 && self.file_data("/", &norm).is_err() {
             self.vfs
-                .write_file("/", &norm, &[])
+                .write_file_mode("/", &norm, &[], mode & 0o7777 & !0o022)
                 .map_err(|e| e.to_errno())?;
         } else if (flags & O_TRUNC) != 0 && writable {
             self.vfs
@@ -1566,7 +1565,7 @@ impl ProcessContext {
         let ret = match args.nr {
             SYS_READ => self.sys_read(args.a1, args.a2, args.a3),
             SYS_WRITE => self.sys_write(args.a1, args.a2, args.a3),
-            SYS_OPEN => self.sys_openat(AT_FDCWD, args.a1, args.a2),
+            SYS_OPEN => self.sys_openat(AT_FDCWD, args.a1, args.a2, args.a3),
             SYS_CLOSE => self
                 .close_fd(args.a1 as usize)
                 .map(|()| 0)
@@ -1712,8 +1711,11 @@ impl ProcessContext {
             SYS_SPLICE => self.sys_splice(&args),
             SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
             SYS_GETPPID | SYS_GETPGRP | SYS_SETSID => self.pid,
-            SYS_SETPGID | SYS_FLOCK | SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN
-            | SYS_UTIMENSAT => 0,
+            SYS_SETPGID | SYS_FLOCK | SYS_CHOWN | SYS_FCHOWN | SYS_UTIMENSAT => 0,
+            SYS_CHMOD => self.sys_fchmodat(AT_FDCWD, args.a1, args.a2, 0),
+            SYS_FCHMODAT => self.sys_fchmodat(args.a1 as i64, args.a2, args.a3, 0),
+            SYS_FCHMODAT2 => self.sys_fchmodat(args.a1 as i64, args.a2, args.a3, args.a4),
+            SYS_FCHMOD => self.sys_fchmod(args.a1, args.a2),
             SYS_UMASK => 0o022,
             SYS_GETTIMEOFDAY => self.sys_gettimeofday(args.a1),
             SYS_GETRLIMIT => self.sys_getrlimit(args.a1, args.a2),
@@ -1778,7 +1780,7 @@ impl ProcessContext {
                 if args.nr == SYS_RMDIR { 512 } else { 0 },
             ),
             SYS_READLINK => self.sys_readlinkat(args.a1, args.a2, args.a3 as usize),
-            SYS_OPENAT => self.sys_openat(args.a1 as i64, args.a2, args.a3),
+            SYS_OPENAT => self.sys_openat(args.a1 as i64, args.a2, args.a3, args.a4),
             SYS_MKDIRAT => self.sys_mkdirat(args.a1 as i64, args.a2),
             SYS_NEWFSTATAT => self.sys_newfstatat(args.a1 as i64, args.a2, args.a3),
             SYS_UNLINKAT => self.sys_unlinkat(args.a1 as i64, args.a2, args.a3),
@@ -2263,7 +2265,7 @@ impl ProcessContext {
         CowVfs::normalize_path(self.rename_base(dirfd, &raw)?, &raw).map_err(|e| e.to_errno())
     }
 
-    fn sys_openat(&mut self, dirfd: i64, path_ptr: u64, flags: u64) -> i64 {
+    fn sys_openat(&mut self, dirfd: i64, path_ptr: u64, flags: u64, mode: u64) -> i64 {
         let raw = match self
             .read_user_cstr(path_ptr)
             .and_then(|r| self.at_path(dirfd, r))
@@ -2271,9 +2273,55 @@ impl ProcessContext {
             Ok(s) => s,
             Err(e) => return e,
         };
-        self.open_path(&raw, flags)
+        self.open_path_mode(&raw, flags, mode as u16)
             .map(|fd| fd as i64)
             .unwrap_or_else(|e| e)
+    }
+
+    /// chmod(2)/fchmodat(2)/fchmodat2(2). Every task is root (CAP_FOWNER),
+    /// so no ownership check; bits outside 07777 are ignored like Linux.
+    fn sys_fchmodat(&mut self, dirfd: i64, path_ptr: u64, mode: u64, flags: u64) -> i64 {
+        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+            return -EINVAL;
+        }
+        let raw = match self.read_user_cstr(path_ptr) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            return self.sys_fchmod(dirfd as u64, mode);
+        }
+        let raw = match self.at_path(dirfd, raw) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        self.chmod_path(&raw, mode)
+    }
+
+    fn sys_fchmod(&mut self, fd: u64, mode: u64) -> i64 {
+        match self.fds.get(fd as usize) {
+            Some(Some(FdEntry::File { path, .. })) => {
+                let path = path.clone();
+                self.chmod_path(&path, mode)
+            }
+            // Pipes, sockets, console: Linux changes the anonymous inode.
+            Some(Some(_)) => 0,
+            _ => -EBADF,
+        }
+    }
+
+    fn chmod_path(&mut self, raw: &str, mode: u64) -> i64 {
+        // A pending write-back buffer must land first so chmod applies to it.
+        self.flush_wbuf();
+        self.vfs
+            .chmod(&self.cwd, raw, (mode & 0o7777) as u16)
+            .map(|()| 0)
+            .unwrap_or_else(|e| match e {
+                crate::vfs::VfsError::IsSocket => 0,
+                e => e.to_errno(),
+            })
     }
 
     fn sys_mkdirat(&mut self, dirfd: i64, path_ptr: u64) -> i64 {
@@ -3521,7 +3569,7 @@ impl ProcessContext {
         } else if sock {
             0o140755 // S_IFSOCK
         } else {
-            self.file_data("/", &norm).map(|d| reg_mode(&d)).unwrap_or(0o100644) as u16
+            reg_mode(&self.vfs, "/", &norm) as u16
         };
         stx[28..30].copy_from_slice(&mode.to_le_bytes());
         stx[32..40].copy_from_slice(&path_ino(&norm).to_le_bytes());
@@ -3589,7 +3637,7 @@ impl ProcessContext {
                 Err(e) => return e.to_errno(),
             };
             // Linux x86_64 `struct stat` is 144 bytes; st_mode @ offset 24, st_size @ offset 48.
-            let mode: u32 = reg_mode(&data);
+            let mode: u32 = reg_mode(&self.vfs, &self.cwd, &path);
             st[24..28].copy_from_slice(&mode.to_le_bytes());
             st[48..56].copy_from_slice(&(data.len() as i64).to_le_bytes());
         }
@@ -3633,7 +3681,7 @@ impl ProcessContext {
                 let mode: u32 = if is_dir {
                     0o040755
                 } else {
-                    self.file_data("/", path).map(|d| reg_mode(&d)).unwrap_or(0o100644)
+                    reg_mode(&self.vfs, "/", path)
                 };
                 st[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
                 st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino

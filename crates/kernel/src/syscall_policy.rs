@@ -171,8 +171,8 @@ pub const SUPPORTED: &[Supported] = &[
     l(87, "unlink", "unlinkat"),
     ls(88, "symlink", "symlinkat"),
     l(89, "readlink", "readlinkat"),
-    ls(90, "chmod", "fchmodat"),
-    ms(91, "fchmod"),
+    l(90, "chmod", "fchmodat"),
+    m(91, "fchmod"),
     ls(92, "chown", "fchownat"),
     ms(93, "fchown"),
     ms(95, "umask"),
@@ -218,6 +218,7 @@ pub const SUPPORTED: &[Supported] = &[
     l(264, "renameat", "renameat2"),
     ms(265, "linkat"),
     m(267, "readlinkat"),
+    m(268, "fchmodat"),
     l(269, "faccessat", "faccessat2"),
     ms(270, "pselect6"),
     ms(271, "ppoll"),
@@ -247,6 +248,7 @@ pub const SUPPORTED: &[Supported] = &[
     ms(334, "rseq"),
     m(436, "close_range"),
     m(439, "faccessat2"),
+    m(452, "fchmodat2"),
 ];
 
 /// Supported syscalls whose primary path is intercepted by `linux_abi::handle_syscall`
@@ -326,7 +328,6 @@ pub const PLANNED_SYSCALLS: &[(u64, &str)] = &[
     (165, "mount"),
     (166, "umount2"),
     (266, "symlinkat"),
-    (268, "fchmodat"),
     (260, "fchownat"),
     (283, "timerfd_create"),
     (286, "timerfd_settime"),

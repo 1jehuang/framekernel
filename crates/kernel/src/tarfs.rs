@@ -82,7 +82,8 @@ pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
                 for (index, _) in full.match_indices('/').skip(1) {
                     let _ = vfs.mkdir("/", &full[..index]);
                 }
-                vfs.write_file("/", &full, &tar[off..data_end])
+                let mode = parse_octal(&hdr[100..108]) as u16 & 0o7777;
+                vfs.write_file_mode("/", &full, &tar[off..data_end], mode)
                     .map_err(|_| "tar vfs write failed")?;
                 count += 1;
             }

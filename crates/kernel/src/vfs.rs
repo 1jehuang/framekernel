@@ -56,7 +56,9 @@ impl VfsError {
 
 #[derive(Debug, Clone)]
 enum OverlayEntry {
-    File(FileRef),
+    /// A regular file: shared payload plus its permission bits (`0o7777`).
+    /// Mode lives beside the payload so chmod copies up O(1) (no data copy).
+    File(FileRef, u16),
     Dir,
     /// An `S_IFSOCK` inode from AF_UNIX `bind`, naming a live socket by id.
     Socket(u64),
@@ -162,6 +164,21 @@ impl CowVfs {
     }
     pub fn write_file_arc(&mut self, cwd: &str, raw: &str, data: FileRef) -> Result<(), VfsError> {
         self.inner.lock().write_file_arc(cwd, raw, data)
+    }
+    pub fn write_file_mode(
+        &mut self,
+        cwd: &str,
+        raw: &str,
+        data: &[u8],
+        mode: u16,
+    ) -> Result<(), VfsError> {
+        self.inner.lock().write_file_mode(cwd, raw, data, mode)
+    }
+    pub fn file_mode(&self, cwd: &str, raw: &str) -> Result<u16, VfsError> {
+        self.inner.lock().file_mode(cwd, raw)
+    }
+    pub fn chmod(&mut self, cwd: &str, raw: &str, mode: u16) -> Result<(), VfsError> {
+        self.inner.lock().chmod(cwd, raw, mode)
     }
     pub fn read_file(&self, cwd: &str, raw: &str) -> Result<FileRef, VfsError> {
         self.inner.lock().read_file(cwd, raw)
@@ -430,7 +447,7 @@ impl VfsState {
         for (slash, _) in path.match_indices('/').skip(1) {
             match self.lookup_entry(&path[..slash]) {
                 Some(OverlayEntry::Dir) => (),
-                Some(OverlayEntry::File(_) | OverlayEntry::Socket(_)) => {
+                Some(OverlayEntry::File(..) | OverlayEntry::Socket(_)) => {
                     return Err(VfsError::NotDir);
                 }
                 Some(OverlayEntry::Whiteout) | None => return Err(VfsError::NotFound),
@@ -510,16 +527,74 @@ impl VfsState {
     }
 
     /// `write_file` taking ownership of an already shared payload (no copy).
+    /// Keeps an existing file's permission bits; a new file gets 0644
+    /// (0666 under the fixed umask 022).
     pub fn write_file_arc(&mut self, cwd: &str, raw: &str, data: FileRef) -> Result<(), VfsError> {
+        self.write_file_inner(cwd, raw, data, None)
+    }
+
+    /// Create or replace a file with explicit permission bits (tar headers,
+    /// `open(O_CREAT, mode)` after umask).
+    pub fn write_file_mode(
+        &mut self,
+        cwd: &str,
+        raw: &str,
+        data: &[u8],
+        mode: u16,
+    ) -> Result<(), VfsError> {
+        let data = FileData::from_bytes(data).ok_or(VfsError::QuotaExceeded)?;
+        self.write_file_inner(cwd, raw, Arc::new(data), Some(mode & 0o7777))
+    }
+
+    /// Permission bits (`0o7777`) of a regular file.
+    pub fn file_mode(&self, cwd: &str, raw: &str) -> Result<u16, VfsError> {
+        let path = Self::normalize_path(cwd, raw)?;
+        match self.lookup_entry(&path) {
+            Some(OverlayEntry::File(_, mode)) => Ok(*mode),
+            Some(OverlayEntry::Dir) => Err(VfsError::IsDir),
+            Some(OverlayEntry::Socket(_)) => Err(VfsError::IsSocket),
+            Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
+        }
+    }
+
+    /// `chmod` a regular file: an O(1) metadata copy-up sharing the payload.
+    /// Only the new name is an inode charge; bytes stay charged where they were.
+    pub fn chmod(&mut self, cwd: &str, raw: &str, mode: u16) -> Result<(), VfsError> {
+        let path = Self::normalize_path(cwd, raw)?;
+        let data = match self.lookup_entry(&path) {
+            Some(OverlayEntry::File(data, _)) => Arc::clone(data),
+            // Directory and socket modes are not stored yet; Linux accepts them.
+            Some(OverlayEntry::Dir | OverlayEntry::Socket(_)) => return Ok(()),
+            Some(OverlayEntry::Whiteout) | None => return Err(VfsError::NotFound),
+        };
+        if !self.charges.contains_key(&path) {
+            self.admit_name(&path)?;
+            self.charges.insert(path.clone(), 0);
+        }
+        self.overlay
+            .insert(path, OverlayEntry::File(data, mode & 0o7777));
+        Ok(())
+    }
+
+    fn write_file_inner(
+        &mut self,
+        cwd: &str,
+        raw: &str,
+        data: FileRef,
+        mode: Option<u16>,
+    ) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
         // Writing to `/proc/self/vfs_diff` resets the O(changed) dirty-tracking baseline in O(1).
         if path == "/proc/self/vfs_diff" {
             self.reset_diff_baseline();
             return Ok(());
         }
-        if matches!(self.lookup_entry(&path), Some(OverlayEntry::Dir)) {
-            return Err(VfsError::IsDir);
-        }
+        let old_mode = match self.lookup_entry(&path) {
+            Some(OverlayEntry::Dir) => return Err(VfsError::IsDir),
+            Some(OverlayEntry::File(_, m)) => Some(*m),
+            _ => None,
+        };
+        let mode = mode.or(old_mode).unwrap_or(0o644);
         let old_charge = self.charges.get(&path).copied().unwrap_or(0);
         let new_delta = (self.delta_bytes - old_charge)
             .checked_add(data.len())
@@ -530,7 +605,7 @@ impl VfsState {
         self.admit_name(&path)?;
         self.charges.insert(path.clone(), data.len());
         self.delta_bytes = new_delta;
-        self.overlay.insert(path, OverlayEntry::File(data));
+        self.overlay.insert(path, OverlayEntry::File(data, mode));
         Ok(())
     }
 
@@ -609,7 +684,7 @@ impl VfsState {
             _ => {}
         }
         match self.lookup_entry(&path) {
-            Some(OverlayEntry::File(buf)) => Ok(Arc::clone(buf)),
+            Some(OverlayEntry::File(buf, _)) => Ok(Arc::clone(buf)),
             Some(OverlayEntry::Dir) => Err(VfsError::IsDir),
             Some(OverlayEntry::Socket(_)) => Err(VfsError::IsSocket),
             Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
@@ -650,7 +725,7 @@ impl VfsState {
     pub fn unlink(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
         match self.lookup_entry(&path) {
-            Some(OverlayEntry::File(_)) => {
+            Some(OverlayEntry::File(..)) => {
                 if let Some(charge) = self.charges.remove(&path) {
                     self.delta_bytes -= charge;
                 }
@@ -726,7 +801,7 @@ impl VfsState {
             return Err(VfsError::InvalidPath);
         }
         match (is_dir, dst) {
-            (true, Some(OverlayEntry::File(_) | OverlayEntry::Socket(_))) => {
+            (true, Some(OverlayEntry::File(..) | OverlayEntry::Socket(_))) => {
                 return Err(VfsError::NotDir);
             }
             (false, Some(OverlayEntry::Dir)) => return Err(VfsError::IsDir),
@@ -821,12 +896,13 @@ impl VfsState {
         for (path, entry) in touched {
             let prev = Self::lookup_in_layer(base_ref, path);
             match entry {
-                OverlayEntry::File(buf) => {
+                OverlayEntry::File(buf, mode) => {
                     let digest = buf.digest();
+                    // A chmod alone is a change too (git tracks the x bit).
                     let unchanged = matches!(
                         prev,
-                        Some(OverlayEntry::File(old))
-                            if old.len() == buf.len() && old.digest() == digest
+                        Some(OverlayEntry::File(old, old_mode))
+                            if old_mode == mode && old.len() == buf.len() && old.digest() == digest
                     );
                     if !unchanged {
                         diff.push(VfsDiffEntry {
@@ -955,6 +1031,43 @@ mod tests {
         assert_eq!(c.usage().max_inodes, 3);
     }
     use super::*;
+
+    #[test]
+    fn chmod_x_bit_round_trips_across_snapshots() {
+        let mut v = CowVfs::new(1 << 20);
+        v.write_file_mode("/", "/workspace/run.sh", b"#!/bin/sh\n", 0o644)
+            .unwrap();
+        let plain = v.snapshot();
+        v.chmod("/", "/workspace/run.sh", 0o755).unwrap();
+        let exec = v.snapshot();
+        assert_eq!(v.file_mode("/", "/workspace/run.sh"), Ok(0o755));
+        // Rewriting content keeps the mode (Linux keeps the inode).
+        v.write_file("/", "/workspace/run.sh", b"#!/bin/sh\nexit 0\n")
+            .unwrap();
+        assert_eq!(v.file_mode("/", "/workspace/run.sh"), Ok(0o755));
+        // A mode-only change shows in the diff; payload pages stay shared.
+        let d = v.fork_from(&exec).diff_since(&plain);
+        assert_eq!(d.len(), 1);
+        v.chmod("/", "/workspace/run.sh", 0o644).unwrap();
+        assert_eq!(v.file_mode("/", "/workspace/run.sh"), Ok(0o644));
+        v.rollback(&exec);
+        assert_eq!(v.file_mode("/", "/workspace/run.sh"), Ok(0o755));
+        assert_eq!(
+            &*v.read_file("/", "/workspace/run.sh").unwrap(),
+            b"#!/bin/sh\n"
+        );
+        v.rollback(&plain);
+        assert_eq!(v.file_mode("/", "/workspace/run.sh"), Ok(0o644));
+        let mut f = v.fork_from(&exec);
+        assert_eq!(f.file_mode("/", "/workspace/run.sh"), Ok(0o755));
+        f.chmod("/", "/workspace/run.sh", 0o4755).unwrap();
+        assert_eq!(f.file_mode("/", "/workspace/run.sh"), Ok(0o4755));
+        assert_eq!(v.file_mode("/", "/workspace/run.sh"), Ok(0o644));
+        assert_eq!(f.chmod("/", "/nope", 0o755), Err(VfsError::NotFound));
+        // New files default to 0644.
+        v.write_file("/", "/tmp/n", b"x").unwrap();
+        assert_eq!(v.file_mode("/", "/tmp/n"), Ok(0o644));
+    }
 
     #[test]
     fn proc_sys_vm_overcommit_memory_reads_linux_default() {

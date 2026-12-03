@@ -1500,10 +1500,48 @@ static int select_wakeup_accept(void) {
     return 0;
 }
 
+/* Stored permission bits: O_CREAT mode under umask, chmod/fchmod/fchmodat,
+   and a content rewrite keeping the mode. */
+static int chmod_mode_accept(void) {
+    const char *p = "/workspace/mode.sh";
+    struct stat st;
+    umask(022);
+    unlink(p);
+    int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0777);
+    CHECK(fd >= 0);
+    CHECK(fstat(fd, &st) == 0 && (st.st_mode & 07777) == 0755 && S_ISREG(st.st_mode));
+    CHECK(fchmod(fd, 0640) == 0);
+    CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0640);
+    CHECK(write(fd, "#!/bin/sh\n", 10) == 10);
+    close(fd);
+    CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0640);
+    CHECK(chmod(p, 0755) == 0);
+    CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0755 && (st.st_mode & S_IXUSR));
+    CHECK(syscall(SYS_fchmodat, AT_FDCWD, p, 0100644) == 0);
+    CHECK(stat(p, &st) == 0 && st.st_mode == (S_IFREG | 0644));
+    fd = open(p, O_WRONLY | O_TRUNC);
+    CHECK(fd >= 0 && write(fd, "x", 1) == 1);
+    close(fd);
+    CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0644 && st.st_size == 1);
+    /* Re-creating an existing file with O_CREAT keeps its mode. */
+    fd = open(p, O_CREAT | O_WRONLY, 0777);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0644);
+    errno = 0;
+    CHECK(chmod("/workspace/no-such-mode", 0755) == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(fchmod(9999, 0755) == -1 && errno == EBADF);
+    CHECK(unlink(p) == 0);
+    return 0;
+}
+
 int main(void) {
     if (hostile_paths_accept() != 0)
         return 1;
     if (select_wakeup_accept() != 0)
+        return 1;
+    if (chmod_mode_accept() != 0)
         return 1;
     int fd = open("/workspace/sa.txt", O_CREAT | O_TRUNC | O_RDWR, 0644);
     CHECK(fd >= 0);
