@@ -179,7 +179,7 @@ justrust test -p hal --lib
 ## Milestone Roadmap
 
 - [x] **M0: Boot & Serial Bring-up** (UEFI -> HAL -> `#![forbid(unsafe_code)]` kernel -> COM1 serial -> clean QEMU exit)
-- [ ] **M1: Memory, Traps & AWS Bare-Metal Boot**
+- [x] **M1: Memory, Traps & AWS Bare-Metal Boot**
   - [x] UEFI `GetMemoryMap` + `ExitBootServices` + ACPI RSDP handoff (`BootInfo`)
   - [x] x86_64 GDT, TSS (IST1 `#DF` stack), IDT (`#BP`, `#DF`, `#GP`, `#PF`)
   - [x] Physical 4 KiB frame allocator + `#[global_allocator]` kernel heap (`alloc`) + host unit tests
