@@ -323,6 +323,9 @@ struct LocalSocket {
     stream: bool,
     /// `SOCK_NONBLOCK` / `O_NONBLOCK`, shared by dup'd descriptors.
     nonblocking: Arc<core::sync::atomic::AtomicBool>,
+    /// Name/listener state of a socket from `socket(AF_UNIX)` (None for
+    /// socketpair ends).
+    unix: Option<Arc<unix_sys::UnixMeta>>,
 }
 
 impl LocalSocket {
@@ -672,6 +675,16 @@ impl ProcessContext {
         }
         match self.fds.get(fd as usize).and_then(Option::as_ref) {
             None => POLLNVAL,
+            Some(FdEntry::Local(sock))
+                if sock.unix.as_ref().and_then(|m| m.listening()).is_some() =>
+            {
+                let l = sock.unix.as_ref().and_then(|m| m.listening());
+                if l.is_some_and(|l| l.has_pending()) {
+                    events & POLLIN
+                } else {
+                    0
+                }
+            }
             Some(FdEntry::Local(sock)) => {
                 let input = !sock.inbox.lock().is_empty();
                 match sock.peer.upgrade() {
@@ -918,6 +931,8 @@ impl ProcessContext {
                             nonblocking: Arc::new(core::sync::atomic::AtomicBool::new(
                                 s.nonblocking.load(core::sync::atomic::Ordering::Relaxed),
                             )),
+                            // Names and listeners stay with the original.
+                            unix: None,
                         })
                     }
                     FdEntry::Epoll(list) => FdEntry::Epoll(
@@ -1400,7 +1415,26 @@ impl ProcessContext {
             // Linux: the caller's thread id (== pid only for the leader).
             SYS_GETTID | SYS_SET_TID_ADDRESS => self.active_tid as i64,
             SYS_SOCKETPAIR => self.sys_socketpair(args.a1, args.a2, args.a3, args.a4),
+            SYS_SOCKET if args.a1 == 1 => self.sys_unix_socket(args.a2),
             SYS_SOCKET => self.sys_socket(args.a1, args.a2, args.a3),
+            SYS_CONNECT | SYS_ACCEPT | SYS_ACCEPT4 | SYS_BIND | SYS_LISTEN | SYS_GETSOCKNAME
+            | SYS_GETPEERNAME
+                if self.unix_meta(args.a1).is_some() =>
+            {
+                match args.nr {
+                    SYS_CONNECT => self.sys_unix_connect(args.a1, args.a2, args.a3),
+                    SYS_ACCEPT => self.sys_unix_accept(args.a1, args.a2, args.a3, 0),
+                    SYS_ACCEPT4 => self.sys_unix_accept(args.a1, args.a2, args.a3, args.a4),
+                    SYS_BIND => self.sys_unix_bind(args.a1, args.a2, args.a3),
+                    SYS_LISTEN => self.sys_unix_listen(args.a1, args.a2),
+                    _ => {
+                        self.sys_unix_getname(args.a1, args.a2, args.a3, args.nr == SYS_GETPEERNAME)
+                    }
+                }
+            }
+            SYS_SENDTO if args.a5 != 0 && self.unix_meta(args.a1).is_some() => {
+                self.sys_unix_sendto_addr(args.a1, args.a2, args.a3, args.a5, args.a6)
+            }
             SYS_CONNECT => self.sys_connect(args.a1 as usize, args.a2, args.a3),
             SYS_ACCEPT => self.sys_accept4(args.a1 as usize, args.a2, args.a3, 0),
             SYS_ACCEPT4 => self.sys_accept4(args.a1 as usize, args.a2, args.a3, args.a4),
@@ -3920,12 +3954,14 @@ impl ProcessContext {
             peer: Arc::downgrade(&b),
             stream,
             nonblocking: nb(),
+            unix: None,
         }))?;
         let second = match self.alloc_fd(FdEntry::Local(LocalSocket {
             inbox: b,
             peer: Arc::downgrade(&a),
             stream,
             nonblocking: nb(),
+            unix: None,
         })) {
             Ok(fd) => fd,
             Err(e) => {
@@ -3948,10 +3984,11 @@ impl ProcessContext {
         if kind & !(O_CLOEXEC | 0x800 | 0xf) != 0 {
             return -EINVAL;
         }
-        // SOCK_STREAM (1) or SOCK_SEQPACKET (5); tokio's signal driver uses stream.
+        // SOCK_STREAM (1), SOCK_DGRAM (2) or SOCK_SEQPACKET (5); tokio's
+        // signal driver uses stream.
         let stream = match kind & 0xf {
             1 => true,
-            5 => false,
+            2 | 5 => false,
             _ => return -94,
         };
         let (a, b) = match self.local_pair_kind(kind & O_CLOEXEC != 0, stream, kind & 0x800 != 0) {
@@ -4442,6 +4479,7 @@ fn truncated_slot(fds: &[Option<FdEntry>]) -> bool {
 
 mod inet_sys;
 mod tasks;
+mod unix_sys;
 pub use tasks::{preempt_hook, sched_counters};
 
 /// The process running on each CPU (SMP: indexed by `hal::percpu::cpu_id`).
@@ -5039,6 +5077,17 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                     }
                     // AF_INET: try first, wait only on EAGAIN (below).
                     Some(Some(FdEntry::Socket(f))) if args.nr != SYS_SPLICE => inet_sys::blocks(f),
+                    // A named AF_UNIX listener waits for a connection.
+                    Some(Some(FdEntry::Local(sock)))
+                        if matches!(args.nr, SYS_ACCEPT | SYS_ACCEPT4) =>
+                    {
+                        !sock.nonblocking.load(core::sync::atomic::Ordering::Relaxed)
+                            && sock
+                                .unix
+                                .as_ref()
+                                .and_then(|m| m.listening())
+                                .is_some_and(|l| !l.has_pending())
+                    }
                     // A full pipe: try first, wait only on EAGAIN (below).
                     Some(Some(FdEntry::PipeWrite(p))) if args.nr == SYS_WRITE => {
                         !p.lock().write_nonblocking

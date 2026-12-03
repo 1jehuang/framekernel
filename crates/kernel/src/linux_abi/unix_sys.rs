@@ -1,0 +1,434 @@
+//! Named AF_UNIX sockets (`socket(AF_UNIX, ...)` + `bind`/`listen`/
+//! `accept`/`connect`/`sendto`) over the socketpair core ([`LocalSocket`]).
+//!
+//! A connected socket is an ordinary [`LocalSocket`] pair, so read/write,
+//! sendmsg/recvmsg (SCM_RIGHTS), poll and epoll work unchanged. Unconnected
+//! sockets carry a shared [`UnixMeta`] (bound name, listener queue) that
+//! `dup`/`fork` share. Names live in one registry holding weak references:
+//! filesystem names keyed by their absolute path and abstract names (a
+//! leading NUL) by their bytes. A name is released when its socket closes.
+//!
+//! Known gaps: the registry is global, like the AF_INET stack (no per-tenant
+//! network namespace yet). A path name is not visible as an `S_IFSOCK` VFS
+//! node. `connect` on a descriptor copy made by fork before the connect
+//! leaves the other copy unconnected. Datagram receivers see no sender
+//! address.
+
+use super::*;
+use alloc::collections::BTreeMap;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+const AF_UNIX: u16 = 1;
+const SUN_PATH_MAX: usize = 108;
+const EADDRINUSE: i64 = 98;
+const ENOENT: i64 = 2;
+const ECONNREFUSED: i64 = 111;
+const EISCONN: i64 = 106;
+const ENOTCONN: i64 = 107;
+const EOPNOTSUPP: i64 = 95;
+const EPROTOTYPE: i64 = 91;
+
+/// Pending connections of a listening socket: server ends plus the
+/// connecting socket's name.
+pub(super) struct Listener {
+    pending: SpinLock<VecDeque<(LocalSocket, Option<Vec<u8>>)>>,
+    backlog: AtomicU64,
+}
+
+/// A registered name: the owning socket (alive while any descriptor of it
+/// is) and, for a datagram socket, its receive queue.
+struct Entry {
+    owner: alloc::sync::Weak<UnixMeta>,
+    dgram: alloc::sync::Weak<Inbox>,
+}
+
+/// What `connect`/`sendto` found under a name.
+enum Bound {
+    Listener(Option<Arc<Listener>>),
+    Dgram(alloc::sync::Weak<Inbox>),
+}
+
+static NAMES: SpinLock<BTreeMap<Vec<u8>, Entry>> = SpinLock::new(BTreeMap::new());
+static AUTOBIND: AtomicU64 = AtomicU64::new(0);
+
+/// State shared by every descriptor of one named-capable AF_UNIX socket.
+pub(super) struct UnixMeta {
+    /// 1 = SOCK_STREAM, 2 = SOCK_DGRAM, 5 = SOCK_SEQPACKET.
+    ty: u8,
+    /// `sun_path` bytes as bound (abstract names start with NUL).
+    name: SpinLock<Option<Vec<u8>>>,
+    peer_name: SpinLock<Option<Vec<u8>>>,
+    listener: SpinLock<Option<Arc<Listener>>>,
+    /// Registry key this socket holds (released on last close).
+    key: SpinLock<Option<Vec<u8>>>,
+}
+
+impl UnixMeta {
+    fn new(ty: u8) -> Arc<Self> {
+        Arc::new(Self {
+            ty,
+            name: SpinLock::new(None),
+            peer_name: SpinLock::new(None),
+            listener: SpinLock::new(None),
+            key: SpinLock::new(None),
+        })
+    }
+
+    /// The listener of a listening socket, if any.
+    pub(super) fn listening(&self) -> Option<Arc<Listener>> {
+        self.listener.lock().clone()
+    }
+}
+
+impl Drop for UnixMeta {
+    fn drop(&mut self) {
+        if let Some(k) = self.key.lock().take() {
+            let mut names = NAMES.lock();
+            if names
+                .get(&k)
+                .is_some_and(|e| core::ptr::eq(e.owner.as_ptr(), self))
+            {
+                names.remove(&k);
+            }
+        }
+    }
+}
+
+impl Listener {
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.lock().is_empty()
+    }
+}
+
+/// Parse a `sockaddr_un`: returns (registry key, `sun_path` bytes as given).
+/// An empty name (`addrlen == 2`) is `None` (autobind).
+fn parse_name(cwd: &str, raw: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, i64> {
+    if raw.len() < 2 || u16::from_le_bytes([raw[0], raw[1]]) != AF_UNIX {
+        return Err(-EINVAL);
+    }
+    let path = &raw[2..];
+    if path.is_empty() {
+        return Ok(None);
+    }
+    if path[0] == 0 {
+        return Ok(Some((path.to_vec(), path.to_vec())));
+    }
+    let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+    let p = core::str::from_utf8(&path[..end]).map_err(|_| -EINVAL)?;
+    if p.is_empty() {
+        return Err(-EINVAL);
+    }
+    let abs = CowVfs::normalize_path(cwd, p).map_err(|_| -ENOENT)?;
+    Ok(Some((abs.into_bytes(), path[..end].to_vec())))
+}
+
+/// Encode a `sockaddr_un` for `name` (unnamed: the family only).
+fn encode_name(name: Option<&[u8]>) -> Vec<u8> {
+    let mut v = Vec::from(AF_UNIX.to_le_bytes());
+    if let Some(n) = name {
+        v.extend_from_slice(n);
+        if n.first() != Some(&0) {
+            v.push(0);
+        }
+    }
+    v
+}
+
+impl ProcessContext {
+    /// The AF_UNIX metadata of `fd`, when it is a socket from `socket(2)`.
+    pub(super) fn unix_meta(&self, fd: u64) -> Option<(LocalSocket, Arc<UnixMeta>)> {
+        match self.fds.get(fd as usize) {
+            Some(Some(FdEntry::Local(s))) => s.unix.clone().map(|m| (s.clone(), m)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn sys_unix_socket(&mut self, ty: u64) -> i64 {
+        const SOCK_NONBLOCK: u64 = 0x800;
+        if ty & !(SOCK_NONBLOCK | O_CLOEXEC | 0xf) != 0 {
+            return -EINVAL;
+        }
+        let kind = (ty & 0xf) as u8;
+        if !matches!(kind, 1 | 2 | 5) {
+            return -94; // ESOCKTNOSUPPORT
+        }
+        let sock = LocalSocket {
+            inbox: Arc::new(SpinLock::new(VecDeque::new())),
+            peer: alloc::sync::Weak::new(),
+            stream: kind == 1,
+            nonblocking: Arc::new(AtomicBool::new(ty & SOCK_NONBLOCK != 0)),
+            unix: Some(UnixMeta::new(kind)),
+        };
+        match self.alloc_fd(FdEntry::Local(sock)) {
+            Ok(fd) => {
+                self.fd_cloexec[fd] = ty & O_CLOEXEC != 0;
+                fd as i64
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn read_sun(&self, addr: u64, len: u64) -> Result<Vec<u8>, i64> {
+        if len < 2 || len > (2 + SUN_PATH_MAX) as u64 {
+            return Err(-EINVAL);
+        }
+        let mut raw = alloc::vec![0u8; len as usize];
+        self.copy_in(addr, &mut raw)?;
+        Ok(raw)
+    }
+
+    fn unix_register(
+        &self,
+        sock: &LocalSocket,
+        m: &Arc<UnixMeta>,
+        key: Vec<u8>,
+        name: Vec<u8>,
+    ) -> i64 {
+        let mut cur = m.name.lock();
+        if cur.is_some() {
+            return -EINVAL;
+        }
+        let mut names = NAMES.lock();
+        if names.get(&key).is_some_and(|e| e.owner.strong_count() != 0) {
+            return -EADDRINUSE;
+        }
+        let entry = Entry {
+            owner: Arc::downgrade(m),
+            dgram: Arc::downgrade(&sock.inbox),
+        };
+        names.insert(key.clone(), entry);
+        *cur = Some(name);
+        *m.key.lock() = Some(key);
+        0
+    }
+
+    pub(super) fn sys_unix_bind(&mut self, fd: u64, addr: u64, len: u64) -> i64 {
+        let Some((sock, m)) = self.unix_meta(fd) else {
+            return -EBADF;
+        };
+        let raw = match self.read_sun(addr, len) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let (key, name) = match parse_name(&self.cwd, &raw) {
+            Ok(Some(kn)) => kn,
+            Ok(None) => {
+                let n = AUTOBIND.fetch_add(1, Ordering::Relaxed);
+                let mut v = alloc::vec![0u8];
+                v.extend_from_slice(alloc::format!("{:05x}", n & 0xfffff).as_bytes());
+                (v.clone(), v)
+            }
+            Err(e) => return e,
+        };
+        self.unix_register(&sock, &m, key, name)
+    }
+
+    pub(super) fn sys_unix_listen(&mut self, fd: u64, backlog: u64) -> i64 {
+        let Some((_, m)) = self.unix_meta(fd) else {
+            return -EBADF;
+        };
+        if m.ty == 2 {
+            return -EOPNOTSUPP;
+        }
+        if m.peer_name.lock().is_some() {
+            return -EINVAL;
+        }
+        let backlog = (backlog as i32).clamp(1, 4096) as u64;
+        let mut l = m.listener.lock();
+        if let Some(l) = l.as_ref() {
+            l.backlog.store(backlog, Ordering::Relaxed);
+            return 0;
+        }
+        let new = Arc::new(Listener {
+            pending: SpinLock::new(VecDeque::new()),
+            backlog: AtomicU64::new(backlog),
+        });
+        *l = Some(new);
+        0
+    }
+
+    pub(super) fn sys_unix_accept(&mut self, fd: u64, addr: u64, len_ptr: u64, flags: u64) -> i64 {
+        const SOCK_NONBLOCK: u64 = 0x800;
+        if flags & !(SOCK_NONBLOCK | O_CLOEXEC) != 0 {
+            return -EINVAL;
+        }
+        let Some((_, m)) = self.unix_meta(fd) else {
+            return -EBADF;
+        };
+        let Some(l) = m.listening() else {
+            return -EINVAL;
+        };
+        if addr != 0 && !uaccess::is_valid_user_range(len_ptr, 4) {
+            return -EFAULT;
+        }
+        let Some((mut s, peer_name)) = l.pending.lock().pop_front() else {
+            return -EAGAIN;
+        };
+        s.nonblocking = Arc::new(AtomicBool::new(flags & SOCK_NONBLOCK != 0));
+        let nfd = match self.alloc_fd(FdEntry::Local(s)) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        self.fd_cloexec[nfd] = flags & O_CLOEXEC != 0;
+        if addr != 0 {
+            if let Err(e) = self.put_sun(addr, len_ptr, peer_name.as_deref()) {
+                let _ = self.close_fd(nfd);
+                return e;
+            }
+        }
+        nfd as i64
+    }
+
+    fn put_sun(&self, addr: u64, len_ptr: u64, name: Option<&[u8]>) -> Result<(), i64> {
+        let mut lb = [0u8; 4];
+        self.copy_in(len_ptr, &mut lb)?;
+        let avail = i32::from_le_bytes(lb);
+        if avail < 0 {
+            return Err(-EINVAL);
+        }
+        let raw = encode_name(name);
+        let n = (avail as usize).min(raw.len());
+        if n != 0 {
+            self.copy_out(addr, &raw[..n])?;
+        }
+        self.copy_out(len_ptr, &(raw.len() as i32).to_le_bytes())
+    }
+
+    fn unix_lookup(&self, addr: u64, len: u64, ty: u8) -> Result<(Vec<u8>, Bound), i64> {
+        let raw = self.read_sun(addr, len)?;
+        let (key, name) = parse_name(&self.cwd, &raw)?.ok_or(-EINVAL)?;
+        let (owner, dgram) = {
+            let names = NAMES.lock();
+            match names
+                .get(&key)
+                .and_then(|e| Some((e.owner.upgrade()?, e.dgram.clone())))
+            {
+                Some(found) => found,
+                None if key.first() == Some(&0) => return Err(-ECONNREFUSED),
+                None => return Err(-ENOENT),
+            }
+        };
+        if owner.ty != ty {
+            // Linux: a path socket of another type is EPROTOTYPE, while the
+            // abstract namespace is keyed by type, so nothing listens.
+            return Err(if key.first() == Some(&0) { -ECONNREFUSED } else { -EPROTOTYPE });
+        }
+        let b = if ty == 2 {
+            Bound::Dgram(dgram)
+        } else {
+            Bound::Listener(owner.listening())
+        };
+        Ok((name, b))
+    }
+
+    pub(super) fn sys_unix_connect(&mut self, fd: u64, addr: u64, len: u64) -> i64 {
+        let Some((mut sock, m)) = self.unix_meta(fd) else {
+            return -EBADF;
+        };
+        if m.listening().is_some() {
+            return -EINVAL;
+        }
+        if m.ty != 2 && sock.peer.strong_count() != 0 {
+            return -EISCONN;
+        }
+        let (name, bound) = match self.unix_lookup(addr, len, m.ty) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        match bound {
+            Bound::Dgram(inbox) => {
+                if inbox.strong_count() == 0 {
+                    return -ECONNREFUSED;
+                }
+                sock.peer = inbox;
+            }
+            Bound::Listener(l) => {
+                let Some(l) = l else {
+                    return -ECONNREFUSED;
+                };
+                let mut q = l.pending.lock();
+                if q.len() as u64 >= l.backlog.load(Ordering::Relaxed) {
+                    return -EAGAIN;
+                }
+                let server_meta = UnixMeta::new(m.ty);
+                *server_meta.name.lock() = Some(name.clone());
+                *server_meta.peer_name.lock() = m.name.lock().clone();
+                let server_inbox: Arc<Inbox> = Arc::new(SpinLock::new(VecDeque::new()));
+                sock.peer = Arc::downgrade(&server_inbox);
+                let server = LocalSocket {
+                    inbox: server_inbox,
+                    peer: Arc::downgrade(&sock.inbox),
+                    stream: sock.stream,
+                    nonblocking: Arc::new(AtomicBool::new(false)),
+                    unix: Some(server_meta),
+                };
+                q.push_back((server, m.name.lock().clone()));
+            }
+        }
+        *m.peer_name.lock() = Some(name);
+        self.fds[fd as usize] = Some(FdEntry::Local(sock));
+        0
+    }
+
+    pub(super) fn sys_unix_getname(&mut self, fd: u64, addr: u64, len_ptr: u64, peer: bool) -> i64 {
+        let Some((sock, m)) = self.unix_meta(fd) else {
+            return -EBADF;
+        };
+        if peer && (sock.peer.strong_count() == 0 || m.peer_name.lock().is_none()) {
+            if m.ty == 2 || sock.peer.strong_count() == 0 {
+                return -ENOTCONN;
+            }
+        }
+        let name = if peer {
+            m.peer_name.lock().clone()
+        } else {
+            m.name.lock().clone()
+        };
+        if addr == 0 {
+            return -EFAULT;
+        }
+        self.put_sun(addr, len_ptr, name.as_deref())
+            .map(|()| 0)
+            .unwrap_or_else(|e| e)
+    }
+
+    /// `sendto` with a destination on an AF_UNIX datagram socket.
+    pub(super) fn sys_unix_sendto_addr(
+        &mut self,
+        fd: u64,
+        buf: u64,
+        len: u64,
+        addr: u64,
+        alen: u64,
+    ) -> i64 {
+        let Some((sock, m)) = self.unix_meta(fd) else {
+            return -EBADF;
+        };
+        if m.ty != 2 {
+            return if sock.peer.strong_count() != 0 {
+                -EISCONN
+            } else {
+                -EOPNOTSUPP
+            };
+        }
+        let inbox = match self.unix_lookup(addr, alen, 2) {
+            Ok((_, Bound::Dgram(i))) => i,
+            Ok(_) => return -EPROTOTYPE,
+            Err(e) => return e,
+        };
+        if len as usize > PACKET_MAX {
+            return -90;
+        }
+        let mut kbuf = alloc::vec![0u8; len as usize];
+        if let Err(e) = self.copy_in(buf, &mut kbuf) {
+            return e;
+        }
+        let tmp = LocalSocket {
+            peer: inbox,
+            ..sock
+        };
+        tmp.send(&kbuf)
+            .map(|n| n as i64)
+            .unwrap_or_else(|e| if e == -EPIPE { -ECONNREFUSED } else { e })
+    }
+}

@@ -18,6 +18,8 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -658,6 +660,99 @@ static int snapshot_tree_accept(int via_image) {
     close(b[1]);
     close(e);
     close(sc);
+    return 0;
+}
+
+/* Named AF_UNIX: a path-bound stream listener with a forked client
+   (blocking accept, getsockname/getpeername, EADDRINUSE, rebind after
+   close), abstract SOCK_SEQPACKET record boundaries, abstract datagrams via
+   sendto, and ENOENT/ECONNREFUSED for missing names. */
+static int unix_named(void) {
+    int status;
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    strcpy(a.sun_path, "/tmp/fk-unix.sock");
+    socklen_t al = offsetof(struct sockaddr_un, sun_path) + strlen(a.sun_path) + 1;
+    int ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(ls >= 0);
+    CHECK(bind(ls, (struct sockaddr *)&a, al) == 0);
+    int dup_ls = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(bind(dup_ls, (struct sockaddr *)&a, al) == -1 && errno == EADDRINUSE);
+    CHECK(listen(ls, 4) == 0);
+    pid_t c = fork();
+    CHECK(c >= 0);
+    if (c == 0) {
+        int s = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (s < 0 || connect(s, (struct sockaddr *)&a, al) != 0) _exit(10);
+        if (write(s, "ping", 4) != 4) _exit(11);
+        char r[8];
+        if (read(s, r, sizeof r) != 4 || memcmp(r, "pong", 4)) _exit(12);
+        _exit(0);
+    }
+    struct sockaddr_un pa;
+    socklen_t pl = sizeof pa;
+    int s = accept(ls, (struct sockaddr *)&pa, &pl);
+    CHECK(s >= 0 && pa.sun_family == AF_UNIX && pl == sizeof(sa_family_t));
+    char buf[8];
+    CHECK(read(s, buf, sizeof buf) == 4 && memcmp(buf, "ping", 4) == 0);
+    CHECK(write(s, "pong", 4) == 4);
+    struct sockaddr_un na;
+    socklen_t nl = sizeof na;
+    CHECK(getsockname(ls, (struct sockaddr *)&na, &nl) == 0 && nl == al);
+    CHECK(strcmp(na.sun_path, "/tmp/fk-unix.sock") == 0);
+    nl = sizeof na;
+    CHECK(getsockname(s, (struct sockaddr *)&na, &nl) == 0 && strcmp(na.sun_path, a.sun_path) == 0);
+    CHECK(waitpid(c, &status, 0) == c && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(read(s, buf, sizeof buf) == 0); /* client gone: EOF */
+    close(s);
+    close(ls);
+    unlink(a.sun_path); /* Linux leaves the socket inode behind */
+    CHECK(bind(dup_ls, (struct sockaddr *)&a, al) == 0); /* name released */
+    close(dup_ls);
+
+    /* abstract SEQPACKET keeps record boundaries */
+    struct sockaddr_un ab = {.sun_family = AF_UNIX};
+    memcpy(ab.sun_path, "\0fk-seq", 7);
+    socklen_t abl = offsetof(struct sockaddr_un, sun_path) + 7;
+    int sl = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0);
+    CHECK(sl >= 0 && bind(sl, (struct sockaddr *)&ab, abl) == 0 && listen(sl, 1) == 0);
+    int cs = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0);
+    CHECK(connect(cs, (struct sockaddr *)&ab, abl) == 0);
+    struct sockaddr_un pn;
+    socklen_t pnl = sizeof pn;
+    CHECK(getpeername(cs, (struct sockaddr *)&pn, &pnl) == 0 && pnl == abl);
+    CHECK(memcmp(pn.sun_path, "\0fk-seq", 7) == 0);
+    int ss = accept4(sl, NULL, NULL, SOCK_NONBLOCK);
+    CHECK(ss >= 0);
+    CHECK(accept4(sl, NULL, NULL, SOCK_NONBLOCK) == -1 && errno == EAGAIN);
+    CHECK(send(cs, "ab", 2, 0) == 2 && send(cs, "cde", 3, 0) == 3);
+    CHECK(recv(ss, buf, sizeof buf, 0) == 2 && recv(ss, buf, sizeof buf, 0) == 3);
+    int st = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(connect(st, (struct sockaddr *)&ab, abl) == -1 && errno == ECONNREFUSED);
+    close(st);
+    close(cs);
+    close(ss);
+    close(sl);
+
+    /* abstract datagrams */
+    struct sockaddr_un db = {.sun_family = AF_UNIX};
+    memcpy(db.sun_path, "\0fk-dgram", 9);
+    socklen_t dbl = offsetof(struct sockaddr_un, sun_path) + 9;
+    int dr = socket(AF_UNIX, SOCK_DGRAM, 0), ds = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(dr >= 0 && ds >= 0 && bind(dr, (struct sockaddr *)&db, dbl) == 0);
+    CHECK(sendto(ds, "one", 3, 0, (struct sockaddr *)&db, dbl) == 3);
+    CHECK(connect(ds, (struct sockaddr *)&db, dbl) == 0 && send(ds, "two!", 4, 0) == 4);
+    CHECK(recv(dr, buf, sizeof buf, 0) == 3 && recv(dr, buf, sizeof buf, 0) == 4);
+    close(dr);
+    close(ds);
+
+    /* missing names */
+    int m = socket(AF_UNIX, SOCK_STREAM, 0);
+    strcpy(a.sun_path, "/tmp/fk-nope.sock");
+    CHECK(connect(m, (struct sockaddr *)&a, al) == -1 && errno == ENOENT);
+    memcpy(ab.sun_path, "\0fk-nope", 8);
+    CHECK(connect(m, (struct sockaddr *)&ab, offsetof(struct sockaddr_un, sun_path) + 8) == -1 &&
+          errno == ECONNREFUSED);
+    close(m);
     return 0;
 }
 
@@ -1580,6 +1675,7 @@ int main(void) {
     CHECK(msg_iov_accept() == 0);
     CHECK(splice_accept() == 0);
     CHECK(inet_accept() == 0);
+    CHECK(unix_named() == 0);
     CHECK(raced_unmap_accept() == 0);
     printf("syscall_accept: PASS\n");
     return 0;
