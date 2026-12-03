@@ -458,17 +458,19 @@ mod driver {
         /// using a PRP list over the pre-mapped bounce frames.
         pub fn read_pages(&mut self, lba: u64, out: &mut [u8]) -> Result<(), &'static str> {
             let pages = out.len() / 4096;
-            if out.len() % 4096 != 0 || pages == 0 || pages > self.bulk.len() {
+            if out.len() % 4096 != 0 {
                 return Err("NVMe read_pages: bad length");
             }
+            let plan = super::nvme_prp_plan(pages, self.bulk.len())
+                .ok_or("NVMe read_pages: bad length")?;
             let mut cmd = SqEntry::ZERO;
             cmd.cdw0 = 0x02; // NVM Read
             cmd.nsid = 1;
             cmd.prp1 = self.bulk[0].addr;
-            if pages == 2 {
-                cmd.prp2 = self.bulk[1].addr;
-            } else if pages > 2 {
-                for (i, f) in self.bulk[1..pages].iter().enumerate() {
+            if let super::Prp2::Direct(j) = plan.prp2 {
+                cmd.prp2 = self.bulk[j].addr;
+            } else if let super::Prp2::List(n) = plan.prp2 {
+                for (i, f) in self.bulk[1..1 + n].iter().enumerate() {
                     // SAFETY: `prp_list` is our exclusively owned 4 KiB frame; at
                     // most 255 (< 512) 8-byte entries are written.
                     unsafe {
@@ -479,7 +481,7 @@ mod driver {
             }
             cmd.cdw10 = lba as u32;
             cmd.cdw11 = (lba >> 32) as u32;
-            cmd.cdw12 = (pages * 8 - 1) as u32; // 0-based count of 512 B blocks
+            cmd.cdw12 = plan.nlb as u32; // 0-based count of 512 B blocks
             self.io.submit_and_wait(self.bar0, self.dstrd, cmd)?;
             for (chunk, f) in out.chunks_exact_mut(4096).zip(&self.bulk) {
                 // SAFETY: each bulk frame is an owned 4 KiB frame the command
@@ -575,6 +577,44 @@ mod layout_tests {
     }
 }
 
+/// PRP2 field of a multi-page read over the pre-mapped bounce frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prp2 {
+    /// One page: PRP2 unused.
+    None,
+    /// Two pages: PRP2 is bounce frame `.0`.
+    Direct(usize),
+    /// More: PRP2 is the PRP-list frame holding bounce frames `1..=n`.
+    List(usize),
+}
+
+/// Plan for `read_pages`: PRP1 is always bounce frame 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrpPlan {
+    pub prp2: Prp2,
+    /// 0-based 512-byte block count (CDW12 NLB, 16 bits).
+    pub nlb: u16,
+}
+
+/// Bounce-frame layout for a `pages`-page read with `bulk_len` mapped frames.
+/// `None` if the request is empty, exceeds the mapped frames, or would not fit
+/// one 4 KiB PRP list / the 16-bit NLB field.
+#[inline]
+pub const fn nvme_prp_plan(pages: usize, bulk_len: usize) -> Option<PrpPlan> {
+    if pages == 0 || pages > bulk_len || pages > 512 {
+        return None;
+    }
+    let prp2 = match pages {
+        1 => Prp2::None,
+        2 => Prp2::Direct(1),
+        n => Prp2::List(n - 1),
+    };
+    Some(PrpPlan {
+        prp2,
+        nlb: (pages * 8 - 1) as u16,
+    })
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;
@@ -605,5 +645,31 @@ mod proofs {
         let cq = nvme_cq_slot_offset(i);
         assert!(sq % 64 == 0 && sq + 64 <= 4096);
         assert!(cq % 16 == 0 && cq + 16 <= 4096);
+    }
+
+    /// @proves_module:nvme
+    /// PRP-list read path (bc71142): every PRP the device sees names one of the
+    /// first `pages` bounce frames (all IOMMU-mapped at init and owned for the
+    /// driver lifetime), the list stays inside its 4 KiB frame, the transfer is
+    /// exactly `pages` * 4 KiB, and the 16-bit NLB does not truncate.
+    #[kani::proof]
+    fn prove_nvme_prp_plan_confined_to_mapped_bounce_frames() {
+        let pages: usize = kani::any();
+        let bulk_len: usize = kani::any();
+        if let Some(p) = nvme_prp_plan(pages, bulk_len) {
+            assert!(pages >= 1 && pages <= bulk_len);
+            assert!((p.nlb as usize + 1) * 512 == pages * 4096);
+            match p.prp2 {
+                Prp2::None => assert!(pages == 1),
+                Prp2::Direct(j) => assert!(pages == 2 && j == 1 && j < bulk_len),
+                Prp2::List(n) => {
+                    assert!(pages > 2 && n == pages - 1);
+                    // list slots 0..n hold bounce frames 1..=n
+                    assert!(n * 8 <= 4096 && 1 + n <= bulk_len);
+                }
+            }
+        } else {
+            assert!(pages == 0 || pages > bulk_len || pages > 512);
+        }
     }
 }
