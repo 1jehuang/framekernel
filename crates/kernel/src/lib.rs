@@ -1173,6 +1173,19 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         "[rust-kernel] vfork acceptance: exit codes, exec, pipes, posix_spawn, signals, ECHILD passed"
                     );
                 }
+                if cproc.vfs.read_file("/", "/bin/xstate_accept").is_ok() {
+                    let (_, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        114,
+                        "/bin/xstate_accept",
+                        &["/bin/xstate_accept"],
+                    );
+                    assert_eq!(status, 0, "XSAVE/AVX state isolation acceptance failed");
+                    kprintln!(
+                        "[rust-kernel] xstate acceptance: avx={} fork copies YMM, switch preserves it, exec starts at init",
+                        hal::xstate::enabled()
+                    );
+                }
                 // M48b: Run unmodified upstream `cargo --version` in Ring 3!
                 if cproc.vfs.read_file("/", "/bin/spawn_probe").is_ok() {
                     let (probe, status) = run_build_fixture(

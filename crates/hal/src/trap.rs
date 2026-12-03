@@ -10,7 +10,9 @@ const PAGE_FAULT_GPR_BYTES: usize = 10 * 8;
     test,
     all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))
 ))]
-const PAGE_FAULT_FX_BYTES: usize = core::mem::size_of::<crate::syscall::FxState>();
+// The page-fault path saves only the 512-byte FXSAVE legacy region: the kernel
+// never executes VEX code, so live user YMM upper halves survive untouched.
+const PAGE_FAULT_FX_BYTES: usize = 512;
 
 #[repr(C, packed)]
 pub(crate) struct Tss64 {

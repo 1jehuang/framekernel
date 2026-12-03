@@ -1,0 +1,139 @@
+//! XSAVE-managed user FPU/SIMD state (x87 | SSE | AVX).
+//!
+//! Userspace (glibc ifuncs, rustc, LLVM) selects AVX/AVX2 code paths only when
+//! CPUID reports OSXSAVE and XCR0 enables the YMM component. This module
+//! enables exactly x87|SSE|AVX when the CPU supports it and the standard-format
+//! XSAVE area for that mask fits in [`crate::syscall::FxState`]. AVX-512 and
+//! every other component stay disabled, so no ZMM/opmask/AMX state exists that
+//! could leak between tenants.
+//!
+//! The user state is saved with `XSAVE64` on every syscall entry and restored
+//! with `XRSTOR64` before `sysretq` and on first entry to Ring 3. Fresh tasks and
+//! execs restore [`crate::syscall::FxState::new`], whose XSTATE_BV leaves the
+//! AVX bit clear, so the processor loads the architectural init state (zero
+//! upper YMM halves). Fork copies the saved image. The kernel itself never
+//! executes VEX instructions, so traps that only `FXSAVE` (page fault) cannot
+//! disturb the live user YMM upper halves.
+
+/// XCR0 components this kernel manages: x87 (0), SSE (1), AVX (2).
+pub const XCR0_MANAGED: u64 = 0b111;
+/// Size of the standard-format XSAVE area for [`XCR0_MANAGED`]:
+/// 512 legacy + 64 header + 256 YMM_Hi128 at architectural offset 576.
+pub const XSAVE_AVX_BYTES: usize = 832;
+/// Byte offset of the XSAVE header (XSTATE_BV) in the save area.
+pub const XSAVE_HEADER_OFFSET: usize = 512;
+/// Architectural offset of the AVX (YMM_Hi128) component in standard format.
+pub const XSAVE_AVX_OFFSET: u32 = 576;
+
+/// 1 when CR4.OSXSAVE is set and XCR0 = [`XCR0_MANAGED`] (read by entry asm).
+pub(crate) static XSAVE_ON: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Pure enable decision from CPUID values: leaf 1 ECX, leaf 0xD sub-leaf 0 EAX
+/// (supported XCR0 low bits), and leaf 0xD sub-leaf 2 EAX/EBX (AVX size and
+/// offset). Returns the XCR0 value to program, or `None` to stay on FXSAVE.
+pub fn plan_xcr0(
+    leaf1_ecx: u32,
+    d0_eax: u32,
+    d2_eax: u32,
+    d2_ebx: u32,
+    area: usize,
+) -> Option<u64> {
+    const XSAVE: u32 = 1 << 26;
+    const AVX: u32 = 1 << 28;
+    if leaf1_ecx & XSAVE == 0 || leaf1_ecx & AVX == 0 {
+        return None;
+    }
+    if u64::from(d0_eax) & XCR0_MANAGED != XCR0_MANAGED {
+        return None;
+    }
+    // The AVX component must sit where the standard format puts it and fit.
+    if d2_ebx != XSAVE_AVX_OFFSET || (d2_ebx as usize).checked_add(d2_eax as usize)? > area {
+        return None;
+    }
+    Some(XCR0_MANAGED)
+}
+
+/// Whether user YMM state is XSAVE-managed on this CPU.
+pub fn enabled() -> bool {
+    XSAVE_ON.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// Enable XSAVE/AVX on the calling CPU. The BSP decides; APs replay the same
+/// XCR0 so every CPU agrees with the entry code's static choice.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub fn init_cpu(bsp: bool) {
+    use core::arch::asm;
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    use core::sync::atomic::Ordering;
+    let xcr0 = if bsp {
+        // SAFETY: CPUID leaves 1 and 0xD are architectural; leaf 0xD is only
+        // queried after leaf 1 reports XSAVE (checked by plan_xcr0 on its ECX).
+        let l1 = unsafe { __cpuid(1) };
+        if l1.ecx & (1 << 26) == 0 {
+            return;
+        }
+        // SAFETY: as above, XSAVE is reported so leaf 0xD is valid.
+        let (d0, d2) = unsafe { (__cpuid_count(0xD, 0), __cpuid_count(0xD, 2)) };
+        let area = core::mem::size_of::<crate::syscall::FxState>();
+        let Some(x) = plan_xcr0(l1.ecx, d0.eax, d2.eax, d2.ebx, area) else {
+            return;
+        };
+        x
+    } else if enabled() {
+        XCR0_MANAGED
+    } else {
+        return;
+    };
+    // SAFETY: CPUID reported XSAVE and AVX, so CR4.OSXSAVE (bit 18) is a valid
+    // CR4 bit and XSETBV with XCR0 = x87|SSE|AVX is a supported value (bits 0
+    // and 1 together with 2 as required by the SDM). Ring 0, interrupts on this
+    // CPU cannot observe a half-written state because no FP code runs between.
+    unsafe {
+        asm!(
+            "mov {t}, cr4",
+            "or {t}, {osx}",
+            "mov cr4, {t}",
+            t = out(reg) _,
+            osx = const 1u64 << 18,
+            options(nostack, preserves_flags),
+        );
+        asm!(
+            "xsetbv",
+            in("ecx") 0u32,
+            in("eax") xcr0 as u32,
+            in("edx") (xcr0 >> 32) as u32,
+            options(nostack, preserves_flags),
+        );
+    }
+    if bsp {
+        // SAFETY: CPUID 0xD.0 EBX now reports the area size for the new XCR0.
+        let need = unsafe { __cpuid_count(0xD, 0) }.ebx as usize;
+        assert!(need <= core::mem::size_of::<crate::syscall::FxState>());
+        XSAVE_ON.store(1, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ECX: u32 = (1 << 26) | (1 << 28);
+
+    #[test]
+    fn enables_avx_only_with_full_support() {
+        assert_eq!(plan_xcr0(ECX, 0xe7, 256, 576, 1024), Some(0b111));
+        assert_eq!(plan_xcr0(ECX & !(1 << 28), 7, 256, 576, 1024), None);
+        assert_eq!(plan_xcr0(ECX & !(1 << 26), 7, 256, 576, 1024), None);
+        assert_eq!(plan_xcr0(ECX, 3, 256, 576, 1024), None);
+        assert_eq!(plan_xcr0(ECX, 7, 256, 640, 1024), None);
+        assert_eq!(plan_xcr0(ECX, 7, 256, 576, 800), None);
+    }
+
+    #[test]
+    fn avx512_is_never_enabled() {
+        // Even when the CPU supports opmask/ZMM (bits 5..7), only 0b111 is set.
+        assert_eq!(plan_xcr0(ECX, 0x2e7, 256, 576, 1024), Some(XCR0_MANAGED));
+        assert_eq!(XSAVE_AVX_OFFSET as usize + 256, XSAVE_AVX_BYTES);
+        assert!(XSAVE_AVX_BYTES <= core::mem::size_of::<crate::syscall::FxState>());
+    }
+}

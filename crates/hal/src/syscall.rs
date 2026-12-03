@@ -4,7 +4,7 @@
 // region at each entry depth. Refuse another exec before allocating its image.
 const MAX_ENTRY_DEPTH: usize = 4;
 #[cfg(any(test, target_os = "uefi", target_os = "none"))]
-const ENTRY_STACK_BYTES: usize = 32 * 1024;
+const ENTRY_STACK_BYTES: usize = 64 * 1024;
 static ENTRY_DEPTH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 pub fn has_user_entry_capacity() -> bool {
@@ -23,28 +23,32 @@ pub struct SyscallArgs {
     pub a6: u64,
 }
 
-/// Legacy x87/MMX/SSE context in the architectural FXSAVE64 format.
+/// User x87/SSE/AVX context in the standard (non-compacted) XSAVE format.
 ///
-/// This is deliberately not a complete XSAVE context: AVX upper lanes and other
-/// extended state are NOT preserved across thread switches. The kernel must use
-/// baseline x86_64 codegen without AVX. This is not production AVX isolation.
-/// Bytes are private so safe callers cannot inject reserved MXCSR bits that
-/// would fault FXRSTOR64. A future XSAVE implementation needs CPUID/XCR0 sizing.
-#[repr(C, align(16))]
+/// The first 512 bytes are the FXSAVE64 legacy region, so CPUs without AVX use
+/// FXSAVE/FXRSTOR on the same image. With `xstate::enabled()`, the syscall path
+/// uses XSAVE/XRSTOR for XCR0 = x87|SSE|AVX (832 bytes, sized from CPUID 0xD at
+/// boot). AVX-512 is never enabled. The kernel must use baseline x86_64 codegen
+/// without VEX. Bytes are private so safe callers cannot inject reserved MXCSR
+/// or XSAVE header bits that would fault FXRSTOR64/XRSTOR64.
+#[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
 pub struct FxState {
-    bytes: [u8; 512],
+    bytes: [u8; 1024],
 }
 
 impl FxState {
     pub const fn new() -> Self {
-        let mut bytes = [0; 512];
+        let mut bytes = [0; 1024];
         // Reset x87 control word (all exceptions masked), empty abridged tag
         // word, and reset MXCSR. All x87 and XMM payloads start zeroed.
         bytes[0] = 0x7f;
         bytes[1] = 0x03;
         bytes[24] = 0x80;
         bytes[25] = 0x1f;
+        // XSAVE header: XSTATE_BV = x87|SSE from this image, AVX bit clear so
+        // XRSTOR loads zero upper YMM halves. XCOMP_BV and reserved bytes are 0.
+        bytes[crate::xstate::XSAVE_HEADER_OFFSET] = 0b011;
         Self { bytes }
     }
 }
@@ -284,6 +288,7 @@ pub(crate) mod x86_64 {
         if SYSCALL_INITIALIZED.swap(1, Ordering::SeqCst) != 0 {
             return;
         }
+        crate::xstate::init_cpu(true);
         // SAFETY: Single-threaded early init in ring 0.
         unsafe {
             let stack_top = (&raw const SYSCALL_STACK.0 as u64)
@@ -322,18 +327,40 @@ pub(crate) mod x86_64 {
             "push r13",
             "push r14",
             "push r15",
-            // Fifteen pushes leave RSP mod 16 = 8. Reserve 512 bytes plus
-            // eight padding bytes so FXSAVE and the SysV call are aligned.
-            "sub rsp, 520",
+            // RBP (already saved in the frame) anchors the frame; the FP area
+            // below it is 64-byte aligned as XSAVE requires.
+            "mov rbp, rsp",
+            "and rsp, -64",
+            "sub rsp, {fx_bytes}",
+            "cmp byte ptr [rip + {xsave_on}], 0",
+            "je 2f",
+            "mov eax, {xcr0}",
+            "xor edx, edx",
+            "xsave64 [rsp]",
+            // Run the kernel with clean upper YMM (no SSE/AVX transition stalls).
+            "vzeroupper",
+            "jmp 3f",
+            "2:",
             "fxsave64 [rsp]",
+            "3:",
             // Never run Rust with user-controlled exception masks/rounding.
             "fxrstor64 [rip + {kernel_fx}]",
-            "lea rdi, [rsp + 520]",
+            "mov rdi, rbp",
             "mov rsi, rsp",
             "cld",
             "call {dispatch}",
+            "cmp byte ptr [rip + {xsave_on}], 0",
+            "je 4f",
+            "mov rcx, rax", // RCX is reloaded from the frame below
+            "mov eax, {xcr0}",
+            "xor edx, edx",
+            "xrstor64 [rsp]",
+            "mov rax, rcx",
+            "jmp 5f",
+            "4:",
             "fxrstor64 [rsp]",
-            "add rsp, 520",
+            "5:",
+            "mov rsp, rbp",
             "pop r15",
             "pop r14",
             "pop r13",
@@ -353,6 +380,9 @@ pub(crate) mod x86_64 {
             "sysretq",
             dispatch = sym dispatch_syscall,
             kernel_fx = sym KERNEL_FX_RESET,
+            fx_bytes = const core::mem::size_of::<FxState>(),
+            xsave_on = sym crate::xstate::XSAVE_ON,
+            xcr0 = const crate::xstate::XCR0_MANAGED,
         );
     }
 
@@ -467,7 +497,18 @@ pub(crate) mod x86_64 {
             "sub rsp, 520",
             "fxsave64 [rsp]",
             "mov [rip + KERNEL_RETURN_RSP], rsp",
-            "fxrstor64 [rdx]",
+            // Load the fresh task image. With XSAVE its XSTATE_BV has AVX clear,
+            // so XRSTOR puts the YMM upper halves in their zero init state.
+            "mov rcx, rdx",
+            "cmp byte ptr [rip + {xsave_on}], 0",
+            "je 2f",
+            "mov eax, {xcr0}",
+            "xor edx, edx",
+            "xrstor64 [rcx]",
+            "jmp 3f",
+            "2:",
+            "fxrstor64 [rcx]",
+            "3:",
             "push {user_ds}",
             "push rsi",
             "push {user_rflags}",
@@ -492,6 +533,8 @@ pub(crate) mod x86_64 {
             user_ds = const USER_DS,
             user_cs = const USER_CS,
             user_rflags = const USER_RFLAGS,
+            xsave_on = sym crate::xstate::XSAVE_ON,
+            xcr0 = const crate::xstate::XCR0_MANAGED,
         );
     }
 
@@ -651,11 +694,12 @@ mod tests {
 
     #[test]
     fn fxsave_layout_and_sysv_call_alignment() {
-        assert_eq!(size_of::<FxState>(), 512);
-        assert_eq!(align_of::<FxState>(), 16);
-        assert_eq!(offset_of!(UserRegs, fx_state), 144);
-        assert_eq!(size_of::<UserRegs>(), 656);
-        assert_eq!((32 * 1024 - 15 * 8 - 520) % 16, 0);
+        assert_eq!(size_of::<FxState>(), 1024);
+        assert_eq!(align_of::<FxState>(), 64);
+        assert!(size_of::<FxState>() >= crate::xstate::XSAVE_AVX_BYTES);
+        assert_eq!(offset_of!(UserRegs, fx_state), 192);
+        assert_eq!(offset_of!(UserRegs, fx_state) % 64, 0);
+        assert_eq!(size_of::<UserRegs>(), 1216);
         // SysV trampoline entry has RSP mod 16 = 8, then six pushes.
         assert_eq!((8_i32 - 6 * 8 - 520).rem_euclid(16), 0);
     }
@@ -744,18 +788,33 @@ mod tests {
         let n = a.len();
         assert_eq!(a[n - 2], "mov rsp, [rip + SYSCALL_USER_RSP]");
         assert_eq!(a[n - 1], "sysretq");
-        let sub = a.iter().position(|i| i == "sub rsp, 520").unwrap();
-        let add = a.iter().position(|i| i == "add rsp, 520").unwrap();
-        assert_eq!(a[sub + 1], "fxsave64 [rsp]");
-        assert_eq!(a[add - 1], "fxrstor64 [rsp]");
-        assert!(a.contains(&"lea rdi, [rsp + 520]".to_string()));
+        // RBP anchors the frame; the FP area is 64-byte aligned below it and
+        // released by restoring RSP from RBP before the pops.
+        let anchor = a.iter().position(|i| i == "mov rbp, rsp").unwrap();
+        assert_eq!(a[anchor - 1], "push r15");
+        assert_eq!(a[anchor + 1], "and rsp, -64");
+        assert_eq!(a[anchor + 2], "sub rsp, {fx_bytes}");
+        let xsave = a.iter().position(|i| i == "xsave64 [rsp]").unwrap();
+        let fxsave = a.iter().position(|i| i == "fxsave64 [rsp]").unwrap();
+        let call = a.iter().position(|i| i == "call {dispatch}").unwrap();
+        let xrstor = a.iter().position(|i| i == "xrstor64 [rsp]").unwrap();
+        let fxrstor = a.iter().position(|i| i == "fxrstor64 [rsp]").unwrap();
+        assert!(anchor < xsave && xsave < fxsave && fxsave < call);
+        assert!(call < xrstor && xrstor < fxrstor);
+        assert_eq!(a[xsave - 2], "mov eax, {xcr0}");
+        assert_eq!(a[xsave - 1], "xor edx, edx");
+        assert_eq!(a[xrstor - 2], "mov eax, {xcr0}");
+        assert_eq!(a[xrstor - 3], "mov rcx, rax");
+        assert_eq!(a[xrstor + 1], "mov rax, rcx");
+        assert_eq!(a[fxrstor + 2], "mov rsp, rbp");
+        assert_eq!(a[fxrstor + 3], "pop r15");
+        assert!(a.contains(&"mov rdi, rbp".to_string()));
         assert!(a.contains(&"mov rsi, rsp".to_string()));
         assert!(a.contains(&"cld".to_string()));
-        // Kernel stack tops are 16-aligned; 15 pushes + 520 keep FXSAVE and the
-        // SysV call aligned at every entry depth.
+        // RBP is callee-saved in SysV, so it still anchors the frame after the call.
         for depth in 0..MAX_ENTRY_DEPTH {
             let top = (MAX_ENTRY_DEPTH - depth) * ENTRY_STACK_BYTES;
-            assert_eq!((top - 15 * 8 - 520) % 16, 0);
+            assert_eq!(top % 64, 0);
         }
         // No stack-relative access other than the frame/FX area (no hidden slots).
         assert!(!a.iter().any(|i| i.contains("rsp -")));
@@ -813,6 +872,10 @@ mod tests {
     fn default_context_has_clean_architectural_reset_state() {
         let regs = UserRegs::default();
         let state = regs.fx_state.bytes;
+        // XSTATE_BV = x87|SSE: XRSTOR zeroes the YMM upper halves of fresh tasks.
+        assert_eq!(state[512], 0b011);
+        assert!(state[513..].iter().all(|&b| b == 0));
+        let state = &state[..512];
         assert_eq!(u16::from_le_bytes([state[0], state[1]]), 0x037f);
         assert_eq!(
             u32::from_le_bytes(state[24..28].try_into().unwrap()),

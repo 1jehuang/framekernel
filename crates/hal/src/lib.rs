@@ -78,6 +78,7 @@ pub mod tlb;
 )]
 pub mod trap;
 pub mod uaccess;
+pub mod xstate;
 
 pub use boot::{BootInfo, MAX_MEMORY_REGIONS, MemoryRegion, PAGE_SIZE};
 use core::fmt;
