@@ -97,6 +97,13 @@ RUN rustup toolchain install $RUST_VER --profile minimal -c rust-src,rustfmt,cli
   && rustup default stable && rustup run stable rustc -V
 EOS
 docker build -q -t rk-arch -f /srv/rk/Dockerfile /srv/rk >/var/log/rk-docker.log 2>&1
+cat > /srv/rk/Dockerfile.kani <<'EOS'
+FROM rk-arch
+RUN cargo install --locked kani-verifier && cargo kani setup
+# herd7 for scripts/run-litmus.sh (verify-unsafe.sh step 5)
+RUN sudo pacman -S --noconfirm --needed opam ocaml && opam init -y -q --disable-sandboxing --bare \\
+  && opam switch create -y herd ocaml-system && opam install -y --switch=herd herdtools7 && opam clean -a
+EOS
 cat > /usr/local/bin/rk-idle-check <<'EOS'
 #!/bin/bash
 # Power off (instance shutdown behavior = stop) after $IDLE_MIN min without a job.
@@ -121,7 +128,7 @@ echo "[rk-job] \$JOB rev=\$(git -C \$D/src rev-parse --short HEAD)\$([[ \$DIRTY 
 IMG=\${RK_IMAGE:-rk-arch}
 if [[ \$IMG == rk-kani ]] && ! docker image inspect rk-kani >/dev/null 2>&1; then
   echo "[rk-job] building rk-kani image (first use, ~10 min)"
-  printf 'FROM rk-arch\\nRUN cargo install --locked kani-verifier && cargo kani setup\\n' | docker build -q -t rk-kani - || exit 98
+  docker build -q -t rk-kani -f /srv/rk/Dockerfile.kani /srv/rk || exit 98
 fi
 docker run --rm --name "rk-\$JOB" --init --network host --device /dev/kvm -u 1000:1000 --group-add "\$(stat -c %g /dev/kvm)" \\
   -v /srv/rk:/srv/rk -v /srv/rk/cargo-registry:/home/rk/.cargo/registry -w \$D/src \\

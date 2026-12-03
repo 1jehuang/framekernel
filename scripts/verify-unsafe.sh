@@ -58,11 +58,13 @@ if [[ "$MISSING" -gt 0 ]]; then
   exit 1
 fi
 
+# Without justrust (e.g. the cloud-qemu --mem64 rk-kani container) run cargo kani directly.
+if command -v justrust >/dev/null 2>&1; then KANI=(justrust verify); else KANI=(cargo kani); fi
 echo "=== [3/5] Running Kani (justrust verify: hosted by default, memory-capped jobs) on crates/hal ==="
-justrust verify -p hal --lib --output-format terse --jobs "${KANI_JOBS:-16}"
+"${KANI[@]}" -p hal --lib --output-format terse --jobs "${KANI_JOBS:-16}"
 
 echo "=== [4/5] Running Kani (justrust verify: hosted by default, memory-capped jobs) on crates/kernel ==="
-justrust verify -p kernel --lib --output-format terse --jobs "${KANI_JOBS:-16}"
+"${KANI[@]}" -p kernel --lib --output-format terse --jobs "${KANI_JOBS:-16}"
 
 echo "=== [5/5] x86-TSO litmus tests for the TLB shootdown protocol (herd7) ==="
 ./scripts/run-litmus.sh
