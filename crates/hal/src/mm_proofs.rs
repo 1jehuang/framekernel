@@ -440,6 +440,7 @@ fn charge_accounting_matches_model() {
             0 => match alloc.alloc_charged() {
                 Ok(f) => {
                     assert!(before < alloc.charge_limit, "charged over memory.max");
+                    assert!(alloc.charged_frames <= alloc.charge_limit, "current > max after charge");
                     let j = ((f.addr - MIN_ALLOC_ADDR) / PAGE_SIZE) as usize;
                     assert!(j < N && !owned[j]);
                     owned[j] = true;
@@ -480,6 +481,19 @@ fn charge_accounting_matches_model() {
         assert_eq!(alloc.charged_frames, pop);
         assert_eq!(pop, charged.iter().filter(|&&c| c).count() as u64);
     }
+    // Tenant exit: every frame it still owns is freed; the counter returns to
+    // zero (its value before launch) without underflow.
+    for i in 0..N {
+        if owned[i] {
+            let before = alloc.charged_frames;
+            assert!(
+                alloc.try_dealloc_frame(PhysFrame::from_raw(MIN_ALLOC_ADDR + i as u64 * PAGE_SIZE))
+            );
+            assert_eq!(alloc.charged_frames, before - charged[i] as u64);
+        }
+    }
+    assert_eq!(alloc.charged_frames, 0, "exit restores memory.current");
+    assert_eq!(alloc.charged.as_deref().unwrap()[0], 0);
 }
 
 /// P0.2 composition: production bitmap allocator + `scrub_before_exposure`
