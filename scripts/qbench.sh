@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# qbench: KVM A/B of the release BIOS-path workload-bench for one or more revs.
+# usage: scripts/qbench.sh REV...   (e.g. scripts/qbench.sh fe532dd^ e736d2d)
+# Per rev: git archive -> fresh tree, build usertests + rustc rootfs + BIOS image
+# (workload-bench), boot in QEMU (2 vCPU, 6 GiB, NVMe boot+rootfs disks), then
+# print the [bench-summary] medians in Mcyc. Logs: $OUT/qb-REV.{build,serial}.log
+# with OUT=${JOB_OUT:-target/qbench}. Heavy (~20 min/rev): on the laptop prefer
+#   scripts/cloud-qemu.sh scripts/qbench.sh REV...
+# KVM timings are A/B evidence only; AWS .metal is the source of truth.
+set -u
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT="${JOB_OUT:-$ROOT/target/qbench}"; mkdir -p "$OUT"
+WORK="${QBENCH_WORK:-$ROOT/target/qbench-work}"
+SMP="${QBENCH_SMP:-2}" MEM="${QBENCH_MEM:-6144M}"
+fail=0
+for R in "$@"; do
+  tag=$(echo "$R" | tr -c 'A-Za-z0-9._-\n' '_')
+  D="$WORK/$tag"; mkdir -p "$D"
+  find "$D" -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+  git -C "$ROOT" archive "$R" | tar -x -m -C "$D" || { echo "== $R: bad rev"; fail=1; continue; }
+  (
+    cd "$D"
+    ./scripts/build-usertests.sh >/dev/null 2>&1
+    ./scripts/build-rustc-rootfs.sh >/dev/null 2>&1
+    RELEASE=1 BIOS_FEATURES=workload-bench BIOS_LAYOUT=hybrid BIOS_IMG_SIZE=256M ./scripts/build-bios-img.sh
+  ) > "$OUT/qb-$tag.build.log" 2>&1 || { echo "== $R build failed (see $OUT/qb-$tag.build.log)"; fail=1; continue; }
+  RUN="$D/run"; mkdir -p "$RUN"
+  cp "$D/target/rust-kernel-bios.img" "$RUN/boot.img"
+  rm -f "$RUN/bd.img" "$RUN/rf.img"; truncate -s 64M "$RUN/bd.img"; truncate -s 1G "$RUN/rf.img"
+  dd if="$D/target/rustc-rootfs.tar" of="$RUN/rf.img" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
+  timeout 1500 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp "$SMP" -m "$MEM" -nographic -serial stdio -monitor none \
+    -drive file="$RUN/boot.img",format=raw,if=ide,snapshot=on \
+    -drive file="$RUN/bd.img",format=raw,if=none,id=a -device nvme,serial=bootdisk-sim,drive=a \
+    -drive file="$RUN/rf.img",format=raw,if=none,id=b -device nvme,serial=ebs-rootfs,drive=b \
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$OUT/qb-$tag.serial.log" 2>&1
+  rc=$?
+  echo "== $R rc=$rc profile=$(grep -ao 'build profile: [a-z]*' "$OUT/qb-$tag.serial.log" | head -1)"
+  grep -a "^\[bench-summary\]" "$OUT/qb-$tag.serial.log" | python3 -c "
+import sys,re
+for l in sys.stdin:
+  m=re.search(r'\] (\S+) n=(\d+) first=\d+ med=(\d+) min=(\d+) max=(\d+) user=(\d+) sys=(\d+) fault=(\d+)',l)
+  if not m or int(m[2])<2: continue
+  ex=' '.join(re.findall(r'(?:idle~|switches|preempts)=\S+',l))
+  print(f'   {m[1]:<24} med/min/max/user/sys/fault', ' '.join(f'{int(x)/1e6:.1f}' for x in m.groups()[2:]),'Mcyc',ex)"
+  rm -rf "$RUN"
+done
+exit $fail

@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# Shared cloud QEMU/KVM runner: one persistent c8i (EC2 nested virtualization)
+# instance that runs heavy QEMU jobs (run-qemu.sh, run-qemu-rustc.sh, qbench,
+# Jcode build) instead of the laptop. Metal stays the source of truth for
+# benchmark numbers; this runner is for correctness runs and A/B comparisons.
+#
+# usage:
+#   scripts/cloud-qemu.sh [--dirty] [--rev REV] <script> [args...]
+#       Push the tree to the runner, run <script> (repo-relative, e.g.
+#       scripts/run-qemu.sh) in a fresh per-job checkout, stream the log, and
+#       exit with the job's exit code. Default tree is HEAD (committed);
+#       --rev runs another commit; --dirty overlays the working tree
+#       (tracked + untracked, not ignored) on top of HEAD.
+#       Files the job writes to $JOB_OUT (exported) are copied back to
+#       target/cloud-qemu/<job>/.
+#   scripts/cloud-qemu.sh up|status|ssh|stop|terminate
+#
+# Lifetime: tagged rk:test=rust-kernel + rk:role=cloud-qemu, rk:expires = launch
+# + 10 h (aws-reap.sh terminates after that; a detached aws-ttl-guard.sh does
+# the same from this machine). On the runner, a systemd timer powers the
+# instance off (instance-initiated shutdown = stop) after 30 min without a
+# running job; the next cloud-qemu.sh call starts it again (caches kept).
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REGION="${AWS_REGION:-us-east-1}"
+TYPE="${CLOUD_QEMU_TYPE:-c8i.4xlarge}"
+TTL_SECS="${CLOUD_QEMU_TTL_SECS:-36000}"
+IDLE_MIN="${CLOUD_QEMU_IDLE_MIN:-30}"
+DISK_GIB="${CLOUD_QEMU_DISK_GIB:-200}"
+SG_NAME=rk-cloud-qemu
+KEY="${CLOUD_QEMU_KEY:-$HOME/.ssh/id_ed25519}"
+SSH_OPTS=(-i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
+          -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o ConnectTimeout=10)
+log() { echo "[cloud-qemu] $*" >&2; }
+
+find_instance() {
+  aws ec2 describe-instances --region "$REGION" \
+    --filters Name=tag:rk:role,Values=cloud-qemu Name=tag:rk:test,Values=rust-kernel \
+              Name=instance-state-name,Values=pending,running,stopping,stopped \
+    --query 'Reservations[].Instances[].[InstanceId,State.Name,PublicIpAddress]' --output text | head -1
+}
+
+ensure_sg() {
+  local vpc sg ip
+  vpc=$(aws ec2 describe-vpcs --region "$REGION" --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)
+  sg=$(aws ec2 describe-security-groups --region "$REGION" --filters Name=group-name,Values=$SG_NAME Name=vpc-id,Values="$vpc" \
+       --query 'SecurityGroups[0].GroupId' --output text)
+  if [[ "$sg" == None || -z "$sg" ]]; then
+    sg=$(aws ec2 create-security-group --region "$REGION" --group-name $SG_NAME --vpc-id "$vpc" \
+         --description "rust-kernel cloud QEMU runner (ssh from operator IP only)" \
+         --tag-specifications 'ResourceType=security-group,Tags=[{Key=rk:test,Value=rust-kernel}]' --query GroupId --output text)
+  fi
+  ip=$(curl -fsS https://checkip.amazonaws.com)
+  aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$sg" \
+    --ip-permissions "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$ip/32,Description=cloud-qemu-operator}]" >/dev/null 2>&1 || true
+  echo "$sg"
+}
+
+userdata() {
+  cat <<EOF
+#!/bin/bash
+set -x
+U=ubuntu; H=/home/\$U
+echo '$(cat "$KEY.pub")' >> \$H/.ssh/authorized_keys
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q
+apt-get install -yq qemu-system-x86 ovmf build-essential musl-tools python3 rsync git curl \
+  dosfstools mtools gdisk e2fsprogs xxd jq >/var/log/rk-apt.log 2>&1
+usermod -aG kvm \$U; chmod 666 /dev/kvm || true
+install -d -o \$U -g \$U /srv/rk /srv/rk/jobs
+sudo -u \$U git init -q --bare /srv/rk/repo.git
+# Jobs run in an Arch Linux container so host paths, glibc, clang/lld, grub
+# and OVMF match the dev laptops the repo scripts are written for.
+apt-get install -yq docker.io >>/var/log/rk-apt.log 2>&1
+usermod -aG docker \$U
+install -d -o \$U -g \$U /srv/rk/cargo-registry
+cat > /srv/rk/Dockerfile <<'EOS'
+FROM archlinux:latest
+RUN pacman -Syu --noconfirm --needed base-devel git rsync python qemu-base edk2-ovmf clang lld llvm grub mtools dosfstools gptfdisk util-linux e2fsprogs zstd xz jq vim curl musl rustup sudo && pacman -Scc --noconfirm
+RUN useradd -m -u 1000 -G kvm rk 2>/dev/null || (groupadd -f kvm && useradd -m -u 1000 -G kvm rk); echo 'rk ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/rk
+USER rk
+RUN rustup toolchain install stable --profile minimal -c rust-src,rustfmt,clippy -t x86_64-unknown-linux-musl,x86_64-unknown-none,x86_64-unknown-uefi && rustup default stable
+EOS
+docker build -q -t rk-arch -f /srv/rk/Dockerfile /srv/rk >/var/log/rk-docker.log 2>&1
+cat > /usr/local/bin/rk-idle-check <<'EOS'
+#!/bin/bash
+# Power off (instance shutdown behavior = stop) after $IDLE_MIN min without a job.
+pgrep -f '^bash /usr/local/bin/rk-job' >/dev/null && { touch /srv/rk/last-activity; exit 0; }
+last=\$(stat -c %Y /srv/rk/last-activity 2>/dev/null || echo 0)
+up=\$(cut -d. -f1 /proc/uptime)
+(( up > $IDLE_MIN*60 && \$(date +%s) - last > $IDLE_MIN*60 )) && { logger rk-idle-check: idle, powering off; shutdown -h now; }
+find /srv/rk/jobs -mindepth 1 -maxdepth 1 -mmin +720 -exec rm -rf {} + 2>/dev/null
+exit 0
+EOS
+cat > /usr/local/bin/rk-job <<'EOS'
+#!/bin/bash
+# rk-job JOB REV DIRTY(0|1) SCRIPT [ARGS...]: fresh checkout of REV from the
+# shared bare repo into its own dir (optionally overlay the rsynced dirty tree),
+# then run SCRIPT. Each job has a private dir, so concurrent jobs never collide.
+set -uo pipefail
+JOB=\$1 REV=\$2 DIRTY=\$3; shift 3
+D=/srv/rk/jobs/\$JOB; mkdir -p \$D/out; touch /srv/rk/last-activity
+git clone -q --shared --no-checkout /srv/rk/repo.git \$D/src 2>/dev/null; git -C \$D/src checkout -q "\$REV" || exit 97
+if [[ \$DIRTY == 1 ]]; then rsync -a \$D/dirty/ \$D/src/ || exit 97; fi
+echo "[rk-job] \$JOB rev=\$(git -C \$D/src rev-parse --short HEAD)\$([[ \$DIRTY == 1 ]] && echo -dirty) host=\$(hostname) nproc=\$(nproc) script=\$*"
+docker run --rm --name "rk-\$JOB" --init --network host --device /dev/kvm -u 1000:1000 --group-add "\$(stat -c %g /dev/kvm)" \\
+  -v /srv/rk:/srv/rk -v /srv/rk/cargo-registry:/home/rk/.cargo/registry -w \$D/src \\
+  -e JOB_OUT=\$D/out -e CARGO_TERM_COLOR=never -e CARGO_NET_OFFLINE -e RELEASE -e BIOS_FEATURES rk-arch "\$@"; rc=\$?
+touch /srv/rk/last-activity
+echo "[rk-job] \$JOB rc=\$rc"; exit \$rc
+EOS
+chmod 755 /usr/local/bin/rk-idle-check /usr/local/bin/rk-job
+cat > /etc/systemd/system/rk-idle.service <<'EOS'
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/rk-idle-check
+EOS
+cat > /etc/systemd/system/rk-idle.timer <<'EOS'
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target
+EOS
+touch /srv/rk/last-activity; chown ubuntu /srv/rk/last-activity; chmod 666 /srv/rk/last-activity
+systemctl daemon-reload; systemctl enable --now rk-idle.timer
+touch /srv/rk/ready
+EOF
+}
+
+wait_ssh() {
+  local ip=$1
+  for _ in $(seq 1 90); do
+    ssh "${SSH_OPTS[@]}" ubuntu@"$ip" 'test -f /srv/rk/ready && { touch /srv/rk/last-activity || true; }' 2>/dev/null && return 0
+    sleep 10
+  done
+  log "runner $ip not ready after 15 min"; return 1
+}
+
+up() {
+  local iid state ip
+  # Serialize find-or-launch across agents on this machine (one shared runner).
+  exec 9>"${TMPDIR:-/tmp}/rk-cloud-qemu.lock"; flock 9
+  read -r iid state ip <<<"$(find_instance)" || true
+  ensure_sg >/dev/null
+  if [[ -z "${iid:-}" ]]; then
+    local sg ami exp
+    sg=$(ensure_sg)
+    ami=$(aws ec2 describe-images --region "$REGION" --owners 099720109477 \
+      --filters 'Name=name,Values=ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*' \
+      --query 'sort_by(Images,&CreationDate)[-1].ImageId' --output text)
+    exp=$(( $(date +%s) + TTL_SECS ))
+    iid=$(aws ec2 run-instances --region "$REGION" --image-id "$ami" --instance-type "$TYPE" \
+      --cpu-options NestedVirtualization=enabled \
+      --security-group-ids "$sg" --instance-initiated-shutdown-behavior stop \
+      --user-data "$(userdata)" \
+      --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=$DISK_GIB,VolumeType=gp3,Iops=6000,Throughput=500,DeleteOnTermination=true}" \
+      --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=rust-kernel},{Key=rk:role,Value=cloud-qemu},{Key=rk:expires,Value=$exp},{Key=Name,Value=rk-cloud-qemu}]" \
+      --query 'Instances[0].InstanceId' --output text)
+    log "launched $iid ($TYPE, nested virt, expires $(date -d @"$exp" +%FT%T))"
+    setsid nohup "$ROOT/scripts/aws-ttl-guard.sh" "$REGION" "$iid" "$exp" "" "" >/dev/null 2>&1 </dev/null &
+  elif [[ "$state" == stopped || "$state" == stopping ]]; then
+    aws ec2 wait instance-stopped --region "$REGION" --instance-ids "$iid"
+    aws ec2 start-instances --region "$REGION" --instance-ids "$iid" >/dev/null
+    log "starting stopped runner $iid"
+  fi
+  aws ec2 wait instance-running --region "$REGION" --instance-ids "$iid"
+  ip=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$iid" \
+       --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+  flock -u 9
+  wait_ssh "$ip"
+  echo "$ip"
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  ""|-h|--help) sed -n 2,22p "$0"; exit 0 ;;
+  up) up; exit ;;
+  status) find_instance; exit ;;
+  ssh) shift; ip=$(up); exec ssh "${SSH_OPTS[@]}" ubuntu@"$ip" "$@" ;;
+  stop|terminate)
+    read -r iid _ <<<"$(find_instance)"; [[ -n "${iid:-}" ]] || { log "no runner"; exit 0; }
+    aws ec2 "$cmd"-instances --region "$REGION" --instance-ids "$iid" >/dev/null; log "$cmd $iid"; exit 0 ;;
+esac
+
+DIRTY=0; REV=HEAD
+while [[ "${1:-}" == --* ]]; do
+  case "$1" in
+    --dirty) DIRTY=1; shift ;;
+    --rev) REV=$2; shift 2 ;;
+    *) log "unknown flag $1"; exit 2 ;;
+  esac
+done
+[[ $# -ge 1 ]] || { log "missing <script>"; exit 2; }
+SHA=$(git -C "$ROOT" rev-parse --verify "$REV^{commit}")
+JOB="$(date -u +%Y%m%dT%H%M%S)-${USER:-u}-${JCODE_SESSION_NAME:-$$}-$RANDOM"
+ip=$(up)
+RS=(ssh "${SSH_OPTS[@]}")
+# Push every local branch/tag ref plus the job commit into a per-job ref so
+# concurrent pushes from several agents never fight over one ref name.
+export GIT_SSH_COMMAND="ssh ${SSH_OPTS[*]}"
+git -C "$ROOT" push -q --force "ubuntu@$ip:/srv/rk/repo.git" "$SHA:refs/jobs/$JOB"
+# qbench-style jobs take extra revs as args; push those too when they resolve.
+for a in "${@:2}"; do
+  s=$(git -C "$ROOT" rev-parse -q --verify "$a^{commit}" 2>/dev/null) || continue
+  git -C "$ROOT" push -q --force "ubuntu@$ip:/srv/rk/repo.git" "$s:refs/jobs/$JOB-$s" || true
+done
+if (( DIRTY )); then
+  (cd "$ROOT" && git ls-files -z -c -o --exclude-standard) |
+    rsync -a --mkpath --from0 --files-from=- -e "ssh ${SSH_OPTS[*]}" "$ROOT/" "ubuntu@$ip:/srv/rk/jobs/$JOB/dirty/"
+fi
+log "job $JOB on $ip: $*"
+set +e
+"${RS[@]}" ubuntu@"$ip" bash /usr/local/bin/rk-job "$JOB" "$SHA" "$DIRTY" "$@"
+rc=$?
+set -e
+mkdir -p "$ROOT/target/cloud-qemu/$JOB"
+rsync -a -e "ssh ${SSH_OPTS[*]}" "ubuntu@$ip:/srv/rk/jobs/$JOB/out/" "$ROOT/target/cloud-qemu/$JOB/" 2>/dev/null || true
+log "job $JOB rc=$rc (outputs: target/cloud-qemu/$JOB/)"
+exit $rc
