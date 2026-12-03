@@ -72,3 +72,22 @@ A/B runs (3852bbc vs 300dbcb, cf0abef~1 vs cf0abef), 20 boots per side:
 Every boot with the change has a lower shared_hit cost than every base boot
 except one (5414). About 8.3k shared_hit faults per build put the saving at
 roughly 17 Mcyc, which is below the noise of total sys.
+
+## Negative: per-VA local flush for 9..32-page unmap batches (1896d8d, not landed)
+
+The change sent one shootdown round per unmap batch of up to 32 pages, and
+invalidated each page locally (INVLPG/INVPCID-addr, both PCIDs) instead of
+doing one full local flush. QEMU nested KVM, `run-qemu-rustc`, base cd0f4cc
+(5e4731e root scoping), 20 boots per side, two interleaved jobs:
+
+| metric | diff (median) | 95% bootstrap CI |
+|---|---|---|
+| kernel-side sys, Mcyc | +101 | [+7, +191] |
+| syscall cycles, Mcyc | +76 | [+26, +159] |
+| user cycles, Mcyc | +11 | [-22, +28] |
+| page faults / TLB shootdowns | identical (97032 / 1267) | |
+
+The number of remote rounds did not change. Under nested KVM, up to 64
+per-VA local invalidations cost more than one full local flush. Retry on
+metal, where INVPCID does not trap, and only together with per-VA remote
+responders.
