@@ -4,9 +4,11 @@
 # them via $JOB_OUT, so aws-4way-bench.sh RUNNER_BUILD=1 needs no local cargo.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# Arg "snap": SNAP_BENCH=1 rootfs (live-snapshot workload; env does not
-# cross cloud-qemu.sh, args do).
-[[ "${1:-}" == snap ]] && export SNAP_BENCH=1
+# Args "snap" / "forkrss": SNAP_BENCH=1 / FORKRSS_BENCH=1 rootfs (live-snapshot
+# and RSS-scaled fork workloads; env does not cross cloud-qemu.sh, args do).
+for a in "$@"; do
+  case "$a" in snap) export SNAP_BENCH=1 ;; forkrss) export FORKRSS_BENCH=1 ;; esac
+done
 "$ROOT/scripts/build-usertests.sh" >/dev/null
 "$ROOT/scripts/build-rustc-rootfs.sh" >/dev/null
 BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="${BOOT_MODE:-hybrid}" \

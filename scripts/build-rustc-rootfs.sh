@@ -145,6 +145,18 @@ mkdir -p "$STAGE/workspace/acceptance.d"
 printf '%s\n' /workspace /bin/getpid_bench "${GETPID_ITERS:-200000}" "${GETPID_SAMPLES:-15}" \
   > "$STAGE/workspace/acceptance.d/30-getpid.run"
 : > "$STAGE/workspace/acceptance.d/30-getpid.once"
+# RSS-scaled fork bench (fork_rss.c, FORKRSS_BENCH=1 4-way flag): ONE static
+# binary run once per platform (.once: rk runs it like snap_bench; .raw: the
+# baseline runners run it once and pass its FORKRSS lines through tagged).
+if [[ "${FORKRSS_BENCH:-0}" == 1 ]]; then
+  mkdir -p "$STAGE/workspace/acceptance.d"
+  gcc -O2 -Wall -Werror -static "$ROOT/crates/usertest/fork_rss.c" -o "$STAGE/bin/fork_rss_bench"
+  # shellcheck disable=SC2086
+  printf '%s\n' /workspace /bin/fork_rss_bench "n=${FORKRSS_N:-30}" ${FORKRSS_SIZES:-64 512 2048} \
+    > "$STAGE/workspace/acceptance.d/72-forkrss.run"
+  : > "$STAGE/workspace/acceptance.d/72-forkrss.once"
+  : > "$STAGE/workspace/acceptance.d/72-forkrss.raw"
+fi
 # NET_CURL=1 (run-qemu-net-curl.sh): the host's real curl, run in the guest
 # against the host through the e1000 + AF_INET socket path.
 if [[ -n "${NET_CURL:-}" ]]; then

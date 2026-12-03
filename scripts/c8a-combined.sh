@@ -70,7 +70,10 @@ export RK_SAMPLE_SECS LINUX_SAMPLE_SECS GVISOR_SAMPLE_SECS FC_SAMPLE_SECS TTL_FL
 # SNAP_EXTRA_SECS to every instance: 2 sizes x SNAP_SAMPLES checkpoint rounds.
 : "${SNAP_BENCH:=0}" "${SNAP_EXTRA_SECS:=1200}"
 export SNAP_BENCH SNAP_EXTRA_SECS
-ttl() { local t=$(( $1 * SAMPLES * 3 / 2 )); (( t > TTL_FLOOR_SECS )) || t=$TTL_FLOOR_SECS; [[ "$SNAP_BENCH" == 1 ]] && t=$((t + SNAP_EXTRA_SECS)); echo "$t"; }
+# FORKRSS_BENCH (default ON here): fork_rss 64/512/2048 MB, n=30, all 4 systems.
+: "${FORKRSS_BENCH:=1}" "${FORKRSS_EXTRA_SECS:=600}"
+export FORKRSS_BENCH FORKRSS_EXTRA_SECS
+ttl() { local t=$(( $1 * SAMPLES * 3 / 2 )); (( t > TTL_FLOOR_SECS )) || t=$TTL_FLOOR_SECS; [[ "$SNAP_BENCH" == 1 ]] && t=$((t + SNAP_EXTRA_SECS)); [[ "$FORKRSS_BENCH" == 1 ]] && t=$((t + FORKRSS_EXTRA_SECS)); echo "$t"; }
 G=180  # TTL guard grace per instance
 MAX_USD="${MAX_USD:-15}" EBS_USD="${EBS_USD:-3}"
 # Worst case is priced at the Spot bid cap, which every launch passes as MaxPrice,
@@ -84,7 +87,7 @@ export SPOT_MAX_PRICE="${SPOT_MAX_PRICE:-1.60}"
 plan() {
   local acc=$((ACCEPT_TTL+G)) rk=$(( $(ttl "$RK_SAMPLE_SECS")+G )) li=$(( $(ttl "$LINUX_SAMPLE_SECS")+G ))
   local gv=$(( $(ttl "$GVISOR_SAMPLE_SECS")+G )) fc=$(( $(ttl "$FC_SAMPLE_SECS")+G ))
-  echo "[combined] plan rev=$REV type=$AWS_METAL_TYPE region=$REGION spot=$SPOT samples=$SAMPLES spot_now=\$$NOW/h bid_cap=\$$SPOT_MAX_PRICE/h"
+  echo "[combined] plan rev=$REV type=$AWS_METAL_TYPE region=$REGION spot=$SPOT samples=$SAMPLES snap=$SNAP_BENCH forkrss=$FORKRSS_BENCH spot_now=\$$NOW/h bid_cap=\$$SPOT_MAX_PRICE/h"
   echo "  0. runner: cloud-qemu --rev $REV build-combined-inputs-job.sh (BIOS_FEATURES=jcode-workload)"
   echo "  1. acceptance: 1x $AWS_METAL_TYPE, TTL ${ACCEPT_TTL}s+${G}s guard; markers:"
   printf '       %s\n' "${JCODE_MARKERS[@]}" "P0.5 AP Ring 3: gate open, N/N APs armed ... N/N APs (N=${EXPECT_APS:-95})" "[verdict] ena=ok" "$ENA_STALE_MARKER" "/$ENA_IRQ_RE/" "$ENA_ATTACH_MARKER" "/$NVME_IRQ_RE/"

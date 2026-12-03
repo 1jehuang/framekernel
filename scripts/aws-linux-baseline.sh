@@ -88,6 +88,12 @@ run cargo_build /workspace/cargo-fixture /bin/cargo build --offline --locked --j
 # Same scripted acceptance workloads the guest runs (acceptance.d/NAME.run:
 # cwd on line 1, argv after), e.g. 20-cargo-test, 30-cargo-vendor-test.
 for f in /rk0/workspace/acceptance.d/*.run; do
+  if [ -e "\${f%.run}.raw" ]; then # self-sampling (fork_rss): once, output tagged
+    s=\$(basename \$f .run); fresh
+    LD_LIBRARY_PATH=/usr/lib taskset -c 2 chroot /rk0 /bin/env -i -C "\$(head -n1 \$f)" \$ENV \$(tail -n +2 \$f | tr '\n' ' ') 2>/tmp/err | while read -r l; do log "\$l"; done; rc=\${PIPESTATUS[0]}
+    log "raw_\$s rc=\$rc sha=\$(sha256sum /rk0\$(sed -n 2p \$f) | cut -c1-16)"; done_
+    continue
+  fi
   [ -e "\${f%.run}.once" ] && continue # rk-internal sampled (snap_bench)
   run "scripted_\$(basename \$f .run)" "\$(head -n1 \$f)" \$(tail -n +2 \$f | tr '\n' ' ')
 done

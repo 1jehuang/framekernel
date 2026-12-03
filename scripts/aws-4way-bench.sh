@@ -34,7 +34,7 @@ if [[ "${RUNNER_BUILD:-0}" == 1 ]]; then
   # No local cargo (operator laptop): build image + rootfs on the cloud runner at
   # this exact clean rev and use them as PREBUILT_IMG / ROOTFS_TAR.
   [[ "$REV" != *-dirty ]] || { echo "[4way] RUNNER_BUILD builds HEAD only; uncommitted changes would not be in the run" >&2; exit 2; }
-  J=$(BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" "$ROOT/scripts/cloud-qemu.sh" --rev "$REV" scripts/build-4way-inputs-job.sh $([[ "${SNAP_BENCH:-0}" == 1 ]] && echo snap) 2>&1 \
+  J=$(BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" "$ROOT/scripts/cloud-qemu.sh" --rev "$REV" scripts/build-4way-inputs-job.sh $([[ "${SNAP_BENCH:-0}" == 1 ]] && echo snap) $([[ "${FORKRSS_BENCH:-0}" == 1 ]] && echo forkrss) 2>&1 \
       | tee /dev/stderr | sed -nE 's/.*job ([^ ]+) rc=0.*/\1/p' | tail -1)
   [[ -n "$J" ]] || { echo "[4way] runner input build failed" >&2; exit 1; }
   D="$ROOT/target/cloud-qemu/$J"
@@ -67,7 +67,9 @@ printf 'rev=%s img_sha256=%s tar_sha256=%s launch_head=%s type=%s samples=%s dat
 # SNAP_BENCH=1 (live-snapshot workload, scripts/snap-bench-host.py) adds
 # SNAP_EXTRA_SECS to every instance: 2 sizes x SNAP_SAMPLES checkpoint rounds.
 : "${SNAP_BENCH:=0}" "${SNAP_EXTRA_SECS:=1200}"
-ttl() { local t=$(( $1 * SAMPLES * 3 / 2 )); (( t > TTL_FLOOR_SECS )) || t=$TTL_FLOOR_SECS; [[ "$SNAP_BENCH" == 1 ]] && t=$((t + SNAP_EXTRA_SECS)); echo "$t"; }
+# FORKRSS_BENCH=1 (fork_rss 64/512/2048 MB RSS, n=30, once per system) adds FORKRSS_EXTRA_SECS.
+: "${FORKRSS_BENCH:=0}" "${FORKRSS_EXTRA_SECS:=600}"
+ttl() { local t=$(( $1 * SAMPLES * 3 / 2 )); (( t > TTL_FLOOR_SECS )) || t=$TTL_FLOOR_SECS; [[ "$SNAP_BENCH" == 1 ]] && t=$((t + SNAP_EXTRA_SECS)); [[ "$FORKRSS_BENCH" == 1 ]] && t=$((t + FORKRSS_EXTRA_SECS)); echo "$t"; }
 BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="$RK_BOOT_MODE" MAX_WAIT_SECS="${RK_MAX_WAIT_SECS:-$(ttl "$RK_SAMPLE_SECS")}" \
   "$ROOT/scripts/aws-metal-boot-test.sh" > "$OUT/rk.log" 2>&1 & P1=$!
 MAX_WAIT_SECS="${LINUX_MAX_WAIT_SECS:-$(ttl "$LINUX_SAMPLE_SECS")}" "$ROOT/scripts/aws-linux-baseline.sh" > "$OUT/linux.log" 2>&1 & P2=$!
@@ -84,6 +86,9 @@ if [[ "${DRY_RUN:-0}" != 1 ]]; then
   { echo "<!-- $(cat "$OUT/stamp") -->"; SAMPLES="$SAMPLES" python3 "$ROOT/scripts/bench-table.py" "$OUT/rk-console.log" "$OUT/linux.log" "$OUT/gvisor.log" "$OUT/fc.log"; } | tee "$OUT/table.md"
   if [[ "$SNAP_BENCH" == 1 ]]; then
     { echo; echo "### Live snapshot (Jcode-style workspace)"; SAMPLES="$SAMPLES" python3 "$ROOT/scripts/snap-table.py" "$OUT/rk-console.log" "$OUT/linux.log" "$OUT/gvisor.log" "$OUT/fc.log"; } | tee -a "$OUT/table.md"
+  fi
+  if [[ "$FORKRSS_BENCH" == 1 ]]; then
+    { echo; echo "### Fork latency vs RSS (fork_rss, identical static binary)"; python3 "$ROOT/scripts/forkrss-table.py" "$OUT/rk-console.log" "$OUT/linux.log" "$OUT/gvisor.log" "$OUT/fc.log"; } | tee -a "$OUT/table.md"
   fi
 fi
 exit $rc

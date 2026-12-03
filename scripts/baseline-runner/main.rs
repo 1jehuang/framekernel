@@ -50,6 +50,38 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+fn run_raw(tag: &str, p: &Path) {
+    let text = fs::read_to_string(p).unwrap_or_default();
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let cwd = lines.next().unwrap_or("/").to_string();
+    let argv: Vec<&str> = lines.collect();
+    let stem = p.file_stem().unwrap().to_string_lossy();
+    if argv.is_empty() {
+        return;
+    }
+    let _ = fs::remove_dir_all("/workspace");
+    copy_tree(Path::new("/workspace.pristine"), Path::new("/workspace")).expect("fresh workspace");
+    match Command::new(argv[0])
+        .args(&argv[1..])
+        .current_dir(&cwd)
+        .env_clear()
+        .envs(ENV.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(o) => {
+            for l in String::from_utf8_lossy(&o.stdout).lines() {
+                log(tag, l);
+            }
+            log(
+                tag,
+                &format!("raw_{stem} rc={}", o.status.code().unwrap_or(128)),
+            );
+        }
+        Err(e) => log(tag, &format!("raw_{stem} rc=127 {}: {e} (cwd {cwd})", argv[0])),
+    }
+}
+
 fn log(tag: &str, s: &str) {
     let mut o = std::io::stdout().lock();
     let _ = writeln!(o, "[{tag}] {s}");
@@ -229,6 +261,13 @@ fn main() {
         .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
         .unwrap_or_default();
     specs.retain(|p| p.extension().is_some_and(|e| e == "run"));
+    // NAME.once + NAME.raw: a self-sampling bench (fork_rss) run ONCE, its
+    // stdout passed through tagged (the same static binary the guest runs).
+    let raw: Vec<_> = specs
+        .iter()
+        .filter(|p| p.with_extension("raw").exists())
+        .cloned()
+        .collect();
     // NAME.once: rk-internal sampled bench (snap_bench rk); its matched
     // comparison runs on the host (scripts/snap-bench-host.py), not here.
     specs.retain(|p| !p.with_extension("once").exists());
@@ -255,6 +294,9 @@ fn main() {
         let has = if chk.is_some() { "checked" } else { "rc-only" };
         log(&tag, &format!("scripted_{stem} verify={has}"));
         run(&tag, samples, &format!("scripted_{stem}"), &cwd, &argv, chk);
+    }
+    for p in raw {
+        run_raw(&tag, &p);
     }
     log(&tag, "done");
     if init {
