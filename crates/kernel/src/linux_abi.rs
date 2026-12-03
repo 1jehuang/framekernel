@@ -1386,6 +1386,9 @@ impl ProcessContext {
             return n as i64;
         }
         let len = (count as usize).min(4096);
+        if let Some(Some(FdEntry::PipeRead(pipe))) = self.fds.get(fd as usize) {
+            return self.pipe_read_to_user(Arc::clone(pipe), buf_ptr, len);
+        }
         let mut kbuf = alloc::vec![0u8; len];
         match self.read_fd(fd as usize, &mut kbuf) {
             Ok(n) => {
@@ -1396,6 +1399,39 @@ impl ProcessContext {
             }
             Err(e) => e,
         }
+    }
+
+    /// Pipe read like Linux `pipe_read`: bytes leave the pipe only once they
+    /// reached user memory. A fault after a partial copy returns the count
+    /// copied; a fault before any byte returns EFAULT with the pipe intact.
+    /// The pipe lock is held across the copy so a concurrent reader cannot
+    /// take the same bytes.
+    fn pipe_read_to_user(&mut self, pipe: Arc<SpinLock<PipeBuf>>, buf_ptr: u64, len: usize) -> i64 {
+        let mut p = pipe.lock();
+        if len == 0 {
+            return 0;
+        }
+        if p.data.is_empty() {
+            return if p.writers != 0 { -EAGAIN } else { 0 };
+        }
+        let n = p.data.len().min(len);
+        let kbuf: alloc::vec::Vec<u8> = p.data.iter().take(n).copied().collect();
+        let mut done = 0usize;
+        let mut err = 0i64;
+        while done < n {
+            let at = buf_ptr.wrapping_add(done as u64);
+            let chunk = ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(n - done);
+            if let Err(e) = self.copy_out(at, &kbuf[done..done + chunk]) {
+                err = e;
+                break;
+            }
+            done += chunk;
+        }
+        p.data.drain(..done);
+        if done == 0 {
+            return err;
+        }
+        done as i64
     }
 
     fn sys_write(&mut self, fd: u64, buf_ptr: u64, count: u64) -> i64 {

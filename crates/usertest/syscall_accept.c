@@ -469,6 +469,58 @@ static int snapshot_image_accept(void) {
     return 0;
 }
 
+/* 3b'': a present page made PROT_NONE survives freeze -> EXPORT -> IMPORT ->
+   THAW: in the clone it still faults (SIGSEGV for user access, EFAULT for
+   usercopy), and mprotect back exposes the original contents. */
+static int snapshot_protnone_accept(void) {
+    unsigned char *g = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(g != MAP_FAILED);
+    for (int i = 0; i < 4096; i++) g[4096 + i] = (unsigned char)(i * 11 + 5);
+    g[0] = 9;
+    CHECK(mprotect(g + 4096, 4096, PROT_NONE) == 0);
+    int sc = open("/proc/rk/snapshot", O_RDONLY);
+    CHECK(sc >= 0);
+    long id = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
+    if (id == 0) { /* the imported clone */
+        int bad = g[0] != 9;
+        bad |= (raw_err(syscall(SYS_getcwd, g + 4096, 64)) != -EFAULT) << 1;
+        for (int k = 0; k < 2; k++) {
+            pid_t c = fork();
+            if (c == 0) {
+                if (k == 0) (void)*(volatile unsigned char *)(g + 4096);
+                else *(volatile unsigned char *)(g + 4096) = 1;
+                _exit(7);
+            }
+            int st;
+            bad |= (waitpid(c, &st, 0) != c || !WIFSIGNALED(st) || WTERMSIG(st) != SIGSEGV) << 2;
+        }
+        bad |= (mprotect(g + 4096, 4096, PROT_READ | PROT_WRITE) != 0) << 3;
+        for (int i = 0; i < 4096; i++) bad |= (g[4096 + i] != (unsigned char)(i * 11 + 5)) << 4;
+        _exit(bad ? 100 + bad : 42);
+    }
+    CHECK(id > 0);
+    unsigned long cap = 64 << 20;
+    unsigned char *img = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(img != MAP_FAILED);
+    struct { unsigned long id, buf, len; } ex = {(unsigned long)id, (unsigned long)img, cap};
+    long n = syscall(SYS_ioctl, sc, RK_EXPORT, &ex);
+    CHECK(n > 0);
+    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
+    struct { unsigned long buf, len; } im = {(unsigned long)img, (unsigned long)n};
+    long id2 = syscall(SYS_ioctl, sc, RK_IMPORT, &im);
+    CHECK(id2 > 0);
+    int st;
+    long c = syscall(SYS_ioctl, sc, RK_THAW, id2);
+    CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st));
+    if (WEXITSTATUS(st) != 42) fprintf(stderr, "protnone clone exit %d\n", WEXITSTATUS(st));
+    CHECK(WEXITSTATUS(st) == 42);
+    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id2) == 0);
+    munmap(img, cap);
+    munmap(g, 8192);
+    close(sc);
+    return 0;
+}
+
 /* 3b': pages of a file mapping are recorded as (path, offset, digest):
    IMPORT restores them from the file, and refuses (EINVAL) once the file
    changed or vanished. */
@@ -954,6 +1006,14 @@ int main(void) {
         }
         CHECK(mprotect(g + 4096, 4096, PROT_READ | PROT_WRITE) == 0);
         CHECK(memcmp(g + 4096, "protnone-ok", 11) == 0);
+        /* The EFAULT read above left "overwrite!!" in the pipe (Linux). */
+        char drain[11];
+        CHECK(read(pfd[0], drain, 11) == 11 && memcmp(drain, "overwrite!!", 11) == 0);
+        /* Partial copy: 6 bytes fit before the PROT_NONE page, so read
+         * returns 6 and the rest stays queued. */
+        CHECK(write(pfd[1], "abcdefghij", 10) == 10);
+        CHECK(read(pfd[0], g + 8192 - 6, 10) == 6 && memcmp(g + 8192 - 6, "abcdef", 6) == 0);
+        CHECK(read(pfd[0], drain, 10) == 4 && memcmp(drain, "ghij", 4) == 0);
         close(pfd[0]);
         close(pfd[1]);
         CHECK(munmap(g, 12288) == 0);
@@ -1079,6 +1139,7 @@ int main(void) {
     CHECK(snapshot_tree_accept(1) == 0);
     CHECK(snapshot_image_accept() == 0);
     CHECK(snapshot_image_file_accept() == 0);
+    CHECK(snapshot_protnone_accept() == 0);
     CHECK(mmap_fresh_files_accept() == 0);
     CHECK(raced_unmap_accept() == 0);
     printf("syscall_accept: PASS\n");
