@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
@@ -271,6 +272,59 @@ static int snapshot_accept(void) {
     CHECK(raw_err(syscall(SYS_ioctl, sc, RK_DROP, id)) == -ENOENT);
     close(p[0]);
     close(p[1]);
+    close(sc);
+    return 0;
+}
+
+/* 2c: freeze a two-thread process whose worker is parked in a futex
+   (pthread_cond_wait). Each clone wakes its own copy of the worker. */
+static pthread_mutex_t st_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t st_cv = PTHREAD_COND_INITIALIZER;
+static int st_go, st_waiting, st_out;
+
+static void *st_worker(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&st_mu);
+    st_waiting = 1;
+    while (!st_go) pthread_cond_wait(&st_cv, &st_mu);
+    st_out = st_go * 2;
+    pthread_mutex_unlock(&st_mu);
+    return NULL;
+}
+
+static int st_release(pthread_t w, int go) {
+    pthread_mutex_lock(&st_mu);
+    st_go = go;
+    pthread_cond_broadcast(&st_cv);
+    pthread_mutex_unlock(&st_mu);
+    return pthread_join(w, NULL) == 0 ? st_out : -1;
+}
+
+static int snapshot_threads_accept(void) {
+    int sc = open("/proc/rk/snapshot", O_RDONLY);
+    CHECK(sc >= 0);
+    pthread_t w;
+    CHECK(pthread_create(&w, NULL, st_worker, NULL) == 0);
+    for (;;) { /* the worker holds the mutex until it sleeps in the cond */
+        pthread_mutex_lock(&st_mu);
+        int ready = st_waiting;
+        pthread_mutex_unlock(&st_mu);
+        if (ready) break;
+        sched_yield();
+    }
+    long id = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
+    if (id == 0) _exit(st_release(w, 21) == 42 ? 42 : 1); /* a clone */
+    CHECK(id > 0);
+    long c[2];
+    int st;
+    for (int i = 0; i < 2; i++) CHECK((c[i] = syscall(SYS_ioctl, sc, RK_THAW, id)) > 0);
+    for (int i = 0; i < 2; i++) {
+        CHECK(waitpid(c[i], &st, 0) == c[i] && WIFEXITED(st));
+        if (WEXITSTATUS(st) != 42) fprintf(stderr, "thread clone exit %d\n", WEXITSTATUS(st));
+        CHECK(WEXITSTATUS(st) == 42);
+    }
+    CHECK(st_release(w, 5) == 10); /* the parent's own worker is untouched */
+    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
     close(sc);
     return 0;
 }
@@ -560,6 +614,7 @@ int main(void) {
     }
 
     CHECK(snapshot_accept() == 0);
+    CHECK(snapshot_threads_accept() == 0);
     printf("syscall_accept: PASS\n");
     return 0;
 }

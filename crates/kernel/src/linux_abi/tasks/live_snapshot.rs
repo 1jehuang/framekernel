@@ -1,6 +1,6 @@
 //! Live freeze/thaw/fork of a running process (ARCHITECTURE §5.4, phase 1).
 //!
-//! `freeze` captures the calling single-threaded process at its syscall
+//! `freeze` captures the calling process (all its threads) at its syscall
 //! boundary: register image (including the XSAVE area in `UserRegs`), a CoW
 //! clone of its user PML4 (PTE copy only, frames shared read-only), the VMA
 //! list, brk/mmap cursors, rlimits, signal state, cwd/exe and FD table, plus
@@ -54,8 +54,8 @@ pub(in crate::linux_abi) fn freeze() -> SyscallAction {
     let Some(cur) = g.as_mut() else {
         return SyscallAction::Return(-ENOSYS);
     };
-    if !cur.futex_parked.is_empty() || !cur.runnable.is_empty() || cur.task.vfork_parent.is_some() {
-        // Phase 1: a single-threaded task that owns its address space.
+    if cur.task.vfork_parent.is_some() {
+        // A vfork child borrows its parent's address space.
         return SyscallAction::Return(-EINVAL);
     }
     let mut snaps = SNAPSHOTS.lock();
@@ -68,6 +68,14 @@ pub(in crate::linux_abi) fn freeze() -> SyscallAction {
     cur.flush_wbuf();
     let mut tmpl = spawn_child_context(cur, 0);
     tmpl.vmas = cur.vmas.clone();
+    // Every thread: the caller resumes from `regs`; its siblings keep their
+    // saved state (runnable, or parked in FUTEX_WAIT) and their tids, which
+    // live in the frozen memory (pthread structs, robust/PI futex words).
+    tmpl.threads = cur.threads.clone();
+    tmpl.active_tid = cur.active_tid;
+    tmpl.active_clear_tid = cur.active_clear_tid;
+    tmpl.runnable = cur.runnable.clone();
+    tmpl.futex_parked = cur.futex_parked.clone();
     regs.rax = 0;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     snaps.insert(
@@ -120,6 +128,21 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     // Re-seeds the CSPRNG (spawn_child_context) before any Ring 3 return.
     let mut child = spawn_child_context(&snap.proc, pid);
     child.vmas = snap.proc.vmas.clone();
+    let frozen_for = now_ns().saturating_sub(snap.frozen_mono_ns);
+    child.threads = snap.proc.threads.clone();
+    child.active_tid = snap.proc.active_tid;
+    child.active_clear_tid = snap.proc.active_clear_tid;
+    child.runnable = snap.proc.runnable.clone();
+    child.futex_parked = snap.proc.futex_parked.clone();
+    // Sibling timeouts exclude the frozen interval, like CLOCK_MONOTONIC.
+    let shift = |d: &mut Option<u64>| *d = d.map(|t| t.saturating_add(frozen_for));
+    for t in child.runnable.iter_mut() {
+        shift(&mut t.wait_deadline);
+    }
+    for (_, d, t) in child.futex_parked.iter_mut() {
+        shift(d);
+        shift(&mut t.wait_deadline);
+    }
     // Pipes/sockets reaching live processes outside the clone are cut.
     child.sever_external_fds();
     child.task.parent = cur.pid;

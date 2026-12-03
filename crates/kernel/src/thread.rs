@@ -24,6 +24,7 @@ pub struct ThreadEntry {
     pub state: ThreadState,
 }
 
+#[derive(Clone)]
 pub struct ThreadTable {
     next_tid: Tid,
     pub threads: BTreeMap<Tid, ThreadEntry>,

@@ -12,7 +12,7 @@ pub type Tid = u64;
 pub const EAGAIN: i64 = 11;
 
 /// Per-address-space futex wait queue.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct FutexQueue {
     waiters: BTreeMap<u64, VecDeque<Tid>>,
 }
