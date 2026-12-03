@@ -841,6 +841,13 @@ impl FrameAllocator {
             self.dma_pins[i].free_deferred = true;
             return false;
         }
+        // Fork CoW (P2.4): a frame still mapped by another address space is
+        // only unreferenced here; the final mapping's owner frees it. Shared
+        // frames are user-mapped, so never DMA-pinned (dmaguard): the pin
+        // deferral above cannot apply to them.
+        if crate::cowref::put(frame.addr) == crate::cowref::Put::Shared {
+            return false;
+        }
         if self.bitmap.is_some() {
             let issued = (0..self.region_count)
                 .any(|i| self.region_starts[i] <= frame.addr && frame.addr < self.regions[i].start);
@@ -1080,6 +1087,30 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
         assert!(
             crate::dmaguard::install(tags, span_base),
             "dmaguard table rejected"
+        );
+        // Fork CoW sharer counts (cowref): one u32 per frame of the span.
+        let cow_pages = (frames * 4).div_ceil(PAGE_SIZE);
+        let cow = alloc
+            .alloc_contiguous(cow_pages)
+            .expect("insufficient contiguous RAM for the CoW count table");
+        // SAFETY: fresh, exclusively owned, identity-mapped contiguous frames
+        // kept for the kernel's lifetime; zeroed before the slice exists.
+        // `AtomicU32` has the size and alignment of `u32`, so zeroed words are
+        // valid `AtomicU32(0)`; `frames * 4` bytes fit in `cow_pages` pages.
+        let cow: &'static [core::sync::atomic::AtomicU32] = unsafe {
+            core::ptr::write_bytes(
+                crate::phys::ptr::<u8>(cow.addr),
+                0,
+                (cow_pages * PAGE_SIZE) as usize,
+            );
+            core::slice::from_raw_parts(
+                crate::phys::ptr::<core::sync::atomic::AtomicU32>(cow.addr),
+                frames as usize,
+            )
+        };
+        assert!(
+            crate::cowref::install(cow, span_base),
+            "cowref table rejected"
         );
     }
     drop(alloc);
