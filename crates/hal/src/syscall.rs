@@ -971,11 +971,6 @@ pub(crate) mod x86_64 {
         let u = cu();
         // SAFETY: atomics in this CPU's own slot.
         let ptr = unsafe { (*u).handler.load(Ordering::Acquire) };
-        if ptr == 0 {
-            return -38; // -ENOSYS
-        }
-        // SAFETY: the handler slot was stored from a valid `SyscallHandler` function pointer.
-        let handler: SyscallHandler = unsafe { core::mem::transmute(ptr) };
         // SAFETY: atomic in this CPU's own slot.
         unsafe { (*u).rip.store(frame.rcx, Ordering::Release) };
         // SAFETY: Single-threaded syscall entry on this CPU; snapshot current
@@ -1013,7 +1008,16 @@ pub(crate) mod x86_64 {
         };
         // SAFETY: switch_fx is only touched on this CPU's syscall path.
         let switch_fx = unsafe { &mut *(&raw mut (*u).switch_fx) };
-        let action = handler(args);
+        // No handler: -ENOSYS, still through plan_sysret so RCX/R11 are
+        // admitted/sanitized on every path that reaches `sysretq`
+        // (scripts/verify-entry-asm.py relies on this).
+        let action = if ptr == 0 {
+            SyscallAction::Return(-38)
+        } else {
+            // SAFETY: the handler slot was stored from a valid `SyscallHandler` function pointer.
+            let handler: SyscallHandler = unsafe { core::mem::transmute(ptr) };
+            handler(args)
+        };
         let next_gs = match action {
             SyscallAction::SwitchThread(r) | SyscallAction::SwitchTask { regs: r, .. } => {
                 user_gs(r.gs_base)

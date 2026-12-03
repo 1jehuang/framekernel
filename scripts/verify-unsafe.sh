@@ -16,7 +16,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-echo "=== [1/5] Checking strict framekernel boundary (crates/kernel) ==="
+echo "=== [1/6] Checking strict framekernel boundary (crates/kernel) ==="
 if ! grep -q '#!\[forbid(unsafe_code)\]' crates/kernel/src/lib.rs; then
   echo "FAIL: crates/kernel/src/lib.rs missing #![forbid(unsafe_code)]" >&2
   exit 1
@@ -29,7 +29,7 @@ if [[ -n "$KERNEL_UNSAFE" ]]; then
 fi
 echo "OK: crates/kernel has 0 unsafe tokens and #![forbid(unsafe_code)]"
 
-echo "=== [2/5] Auditing every unsafe-containing module in crates/hal/src/ ==="
+echo "=== [2/6] Auditing every unsafe-containing module in crates/hal/src/ ==="
 MISSING=0
 TOTAL=0
 PROVED=0
@@ -60,14 +60,23 @@ fi
 
 # Without justrust (e.g. the cloud-qemu --mem64 rk-kani container) run cargo kani directly.
 if command -v justrust >/dev/null 2>&1; then KANI=(justrust verify); else KANI=(cargo kani); fi
-echo "=== [3/5] Running Kani (justrust verify: hosted by default, memory-capped jobs) on crates/hal ==="
+echo "=== [3/6] Running Kani (justrust verify: hosted by default, memory-capped jobs) on crates/hal ==="
 "${KANI[@]}" -p hal --lib --output-format terse --jobs "${KANI_JOBS:-16}"
 
-echo "=== [4/5] Running Kani (justrust verify: hosted by default, memory-capped jobs) on crates/kernel ==="
+echo "=== [4/6] Running Kani (justrust verify: hosted by default, memory-capped jobs) on crates/kernel ==="
 "${KANI[@]}" -p kernel --lib --output-format terse --jobs "${KANI_JOBS:-16}"
 
-echo "=== [5/5] x86-TSO litmus tests for the TLB shootdown protocol (herd7) ==="
+echo "=== [5/6] x86-TSO litmus tests for the TLB shootdown protocol (herd7) ==="
 ./scripts/run-litmus.sh
+
+echo "=== [6/6] Entry/exit machine code: translation validation of the built image ==="
+if [[ "${RK_SKIP_ENTRY_ASM:-0}" == 1 ]]; then
+  echo "SKIPPED (RK_SKIP_ENTRY_ASM=1): run scripts/verify-entry-asm.py --build where the UEFI target and llvm-pdbutil exist" >&2
+else
+  python3 scripts/verify-entry-asm.py --build
+  B=target/verify-entry-asm/x86_64-unknown-uefi/release
+  python3 scripts/verify-entry-asm.py --selftest "$B/boot-uefi.efi" "$B/boot_uefi.pdb"
+fi
 
 echo "=== PASS: ${PROVED}/${TOTAL} unsafe modules have harnesses (${UNPROVED} unproved) and all current Kani harnesses passed. ==="
 echo "This does NOT certify whole-module soundness, concurrent correctness, P0 isolation or production multi-tenant safety."
