@@ -50,3 +50,24 @@ the HW_HINTS, offload and RSS GETs; TX vs RX direction; IOMMU (zero faults).
   in the public Linux or DPDK headers. Status 6 = `ENA_ADMIN_UNKNOWN_ERROR`, and no public source
   documents a cause. Device caps 0x1f include bit 3 EXTENDED_RESET_REASONS and bit 4 CDESC_MBZ.
   None of these is a mandatory SET_FEATURE.
+
+## Linux reference capture (c8a.large, AL2023 6.18, ena 2.17.4g)
+
+`scripts/aws-ena-linux-trace.sh` (bpftrace on `ena_com_execute_admin_command`, PCI
+unbind/bind). Decoded trace: `docs/traces/ena-linux-c8a.large-al2023.txt`. Cost ~$0.10.
+
+Findings vs our trace:
+1. Linux's GET DEVICE_ATTRIBUTES returns supported_features **0xf4305df6**. Ours gets 0xd4205986.
+   The extra bits (4 LLQ, 5, 6, 10, 20, 29) appear after Linux's SET HOST_ATTR, so the device
+   gates them on host_info `driver_supported_features`. Our 0x5c hides LLQ.
+2. Linux creates **TX SQs with placement DEV (LLQ)**: `sq_caps_2=0x03`. RX SQs use HOST (0x01),
+   matching our encoding byte for byte (`40 00 01 01`, cq_idx, depth, ring address).
+3. Before CREATE_*, Linux sends: SET AENQ 0xdf, SET LLQ (feat 4, v1), GET HW_TIMESTAMP(31),
+   GET 20, GET RSS ind table(12), GET/SET RSS hash (10), SET HOST_ATTR again (with debug area),
+   and SET MTU 9001 (14).
+4. Linux CREATE_CQ: `cq_caps_1=0x20` (interrupt mode), entry words 2 (TX) / 4 (RX), depth 1024,
+   msix 1..N. Responses match ours (head_db 0, unmask 0x1008/0x1028).
+
+Hypothesis (untested): c8a's device needs the LLQ negotiation (host feature bit + SET LLQ) and
+rejects SQ creation, including RX, until it happens. Next: copy Linux's
+driver_supported_features exactly, then GET/SET LLQ, then TX in DEV placement.
