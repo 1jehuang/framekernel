@@ -15,6 +15,11 @@ const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1 << 0;
 const PF_W: u32 = 1 << 1;
 
+/// ET_DYN (PIE) load bias. It sits high in PML4 slot 1 (the serialized fork
+/// clones only slots 0-1), far above the fixed stack/interp/brk/VVAR window at
+/// `0x80_0000_0000` and the upward mmap area: a large PIE (a debug `jcode`
+/// spans ~206 MiB) must never overlap the main-thread stack.
+pub(crate) const PIE_LOAD_BASE: u64 = 0x0000_00E0_0000_0000;
 /// User stack top in PML4 slot 1 (completely isolated from UEFI identity map in slot 0).
 pub(crate) const USER_STACK_TOP: u64 = 0x0000_0080_0700_0000;
 pub(crate) const USER_STACK_PAGES: u64 = 32; // 128 KiB eagerly mapped
@@ -201,8 +206,8 @@ fn load_elf64_shared<I: Image + ?Sized>(
     }
     let e_type = read_u16(image, 16).ok_or("truncated ELF header")?;
     let load_bias: u64 = match e_type {
-        2 => 0,                     // ET_EXEC
-        3 => 0x0000_0080_0000_0000, // ET_DYN (PIE)
+        2 => 0,             // ET_EXEC
+        3 => PIE_LOAD_BASE, // ET_DYN (PIE)
         _ => return Err("ELF is not ET_EXEC or ET_DYN"),
     };
     let machine = read_u16(image, 18).ok_or("truncated ELF header")?;
@@ -440,7 +445,7 @@ pub fn parse_interp<I: Image + ?Sized>(image: &I) -> Option<String> {
 }
 
 /// Load an ELF64 binary, automatically checking `PT_INTERP` for dynamic binaries.
-/// If `PT_INTERP` is present, maps BOTH the main executable (at `0x80_0000_0000`) AND
+/// If `PT_INTERP` is present, maps BOTH the main executable (at `PIE_LOAD_BASE`) AND
 /// the dynamic linker (e.g. `/lib64/ld-linux-x86-64.so.2` at `0x80_0800_0000`), sets
 /// `AT_PHDR`/`AT_ENTRY` to the main executable and `AT_BASE` to the interpreter, and
 /// returns the interpreter's entry point per Linux x86_64 ELF ABI.
@@ -513,7 +518,6 @@ fn load_elf64_at<I: Image + ?Sized>(
         return Err("invalid ELF64 header");
     }
     const ET_DYN: u16 = 3;
-    const PIE_LOAD_BASE: u64 = 0x0000_0080_0000_0000;
     let e_type = read_u16(image, 16).ok_or("missing e_type")?;
     let load_bias = match bias_override {
         Some(b) => b,
