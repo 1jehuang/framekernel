@@ -775,8 +775,15 @@ interrupt state and scheduler lifetimes remain unproved.**
   SWITCH_FX, the handler and entry depth are now per-CPU too (`CpuUser`
   slots and a per-CPU depth counter indexed by `percpu::cpu_id`, ~2 KiB
   BSS per slot); run-qemu.sh, smp4-entry, xstate-scrub and stackguard pass
-  (cloud runner rc=0). Still global and still BSP-only: the single
-  TSS/IST; no Ring 3 GS-switch test and no AP Ring 3 run yet.
+  (cloud runner rc=0). Per-CPU TSS/IST: each AP loads its own GDT + TSS
+  (`ap_install_tss`) whose #DF (IST1), NMI (IST2, new) and RSP0 stacks are
+  freshly allocated with unmapped guard pages; the BSP TSS gained the NMI
+  IST and IDT vector 2 now routes to a counting `isr_nmi`. smp4 logs `3 APs
+  with private TSS/IST (#DF, NMI, RSP0), NMI gate ok=true` (`int 2` through
+  the IST2 gate) and 40 guard pages (10 BSP + 3 x 10 AP); stackguard passes.
+  No real NMI IPI is tested yet. Still BSP-only: `allow_ap_entry` stays
+  false and APs keep SYSCALL off until an AP Ring 3 syscall loop passes
+  under -smp 4; no Ring 3 GS-switch test yet.
 - Prove per-CPU MSR/descriptor installation and AP bring-up, including correct
   TSS/IST ownership. Connect tenant selection, core-scheduling topology and
   supported IBPB/VERW barriers to every actual cross-tenant return path.

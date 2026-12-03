@@ -95,6 +95,9 @@ pub(crate) mod x86_64 {
     use super::{IdtEntry, Tss64};
     use crate::privilege::{KERNEL_CS, KERNEL_DS, TSS_SEL};
     const DOUBLE_FAULT_IST_INDEX: u8 = 1;
+    /// NMIs run on their own IST stack so an NMI that lands on a bad or
+    /// half-switched kernel RSP (e.g. right after `syscall`) is still safe.
+    const NMI_IST_INDEX: u8 = 2;
     const LAPIC_TIMER_VECTOR: u8 = 0x20;
     const LAPIC_SPURIOUS_VECTOR: u8 = 0xFF;
 
@@ -116,13 +119,100 @@ pub(crate) mod x86_64 {
 
     static mut DOUBLE_FAULT_STACK: IstStack = IstStack([0; 68 * 1024]);
     static mut RING0_TRAP_STACK: IstStack = IstStack([0; 68 * 1024]);
+    static mut NMI_STACK: IstStack = IstStack([0; 68 * 1024]);
 
-    /// Guard pages of the #DF IST stack and the Ring 3 -> Ring 0 trap stack.
-    pub(crate) fn guard_pages() -> [u64; 2] {
+    /// Guard pages of the BSP #DF/NMI IST stacks and Ring 3 -> Ring 0 trap stack.
+    pub(crate) fn guard_pages() -> [u64; 3] {
         [
             &raw const DOUBLE_FAULT_STACK as u64,
             &raw const RING0_TRAP_STACK as u64,
+            &raw const NMI_STACK as u64,
         ]
+    }
+
+    /// NMIs taken (any CPU).
+    pub(super) static NMI_COUNT: AtomicU64 = AtomicU64::new(0);
+
+    /// NMI: count and return. Runs on IST2; touches no GS/per-CPU state.
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn isr_nmi() {
+        naked_asm!(
+            "lock inc qword ptr [rip + {n}]",
+            "iretq",
+            n = sym NMI_COUNT,
+        );
+    }
+
+    /// Per-AP GDT + TSS (the TSS descriptor lives in the GDT and `ltr` marks
+    /// it busy, so neither can be shared). Index = `percpu::cpu_id`.
+    static mut AP_GDT: [Gdt; crate::tlb::MAX_CPUS] =
+        [const { Gdt(crate::privilege::GDT_TEMPLATE) }; crate::tlb::MAX_CPUS];
+    static mut AP_TSS: [Tss64; crate::tlb::MAX_CPUS] =
+        [const { Tss64::new() }; crate::tlb::MAX_CPUS];
+    /// Three guarded IST-size stacks (#DF, RSP0, NMI) parked for the next AP.
+    static PENDING_AP_TRAP_STACKS: AtomicU64 = AtomicU64::new(0);
+    /// APs that loaded a private TSS whose #DF/NMI/RSP0 stacks are distinct.
+    pub(super) static AP_PRIVATE_TSS: AtomicU64 = AtomicU64::new(0);
+    const IST_PAGES: u64 = (core::mem::size_of::<IstStack>() / 4096) as u64;
+
+    /// BSP, before an AP's SIPI: allocate its #DF, RSP0 and NMI stacks, each
+    /// with an unmapped lowest guard page (registered for `paging::init`).
+    pub fn ap_prepare_trap_stacks() -> bool {
+        let Some(st) = crate::mm::alloc_contiguous(3 * IST_PAGES) else {
+            PENDING_AP_TRAP_STACKS.store(0, Ordering::Release);
+            return false;
+        };
+        for k in 0..3 {
+            crate::kstack::register_ap_guard(st.addr + k * IST_PAGES * 4096);
+        }
+        PENDING_AP_TRAP_STACKS.store(crate::phys::p2v(st.addr), Ordering::Release);
+        core::mem::forget(st);
+        true
+    }
+
+    /// AP (after `percpu::init_cpu`): build this CPU's GDT/TSS from the parked
+    /// stacks and load them. Without stacks the AP keeps the shared GDT and no
+    /// TR, so it must not run Ring 3 (`ap_has_private_tss` stays false).
+    pub fn ap_install_tss(index: usize) -> bool {
+        let base = PENDING_AP_TRAP_STACKS.swap(0, Ordering::AcqRel);
+        if base == 0 || index == 0 || index >= crate::tlb::MAX_CPUS {
+            return false;
+        }
+        let top = |k: u64| base + (k + 1) * IST_PAGES * 4096;
+        // SAFETY: slot `index` belongs to this AP alone (indices are unique
+        // per online CPU) and is written before the GDT/TR load that makes the
+        // CPU use it. The descriptors are the BSP template plus a TSS
+        // descriptor for this slot; CS/DS selectors are unchanged, so the
+        // live segment caches stay valid across `lgdt`.
+        unsafe {
+            let tss = &raw mut AP_TSS[index];
+            (*tss).ist[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = top(0);
+            (*tss).rsp[0] = top(1);
+            (*tss).ist[(NMI_IST_INDEX - 1) as usize] = top(2);
+            let gdt = &raw mut AP_GDT[index];
+            let (lo, hi) =
+                super::tss_descriptor(tss as u64, (core::mem::size_of::<Tss64>() - 1) as u64);
+            (*gdt).0[5] = lo;
+            (*gdt).0[6] = hi;
+            let gdt_ptr = DescriptorTablePointer {
+                limit: (core::mem::size_of::<Gdt>() - 1) as u16,
+                base: gdt as u64,
+            };
+            asm!(
+                "lgdt [{p}]",
+                "ltr {t:x}",
+                p = in(reg) &gdt_ptr,
+                t = in(reg) TSS_SEL,
+                options(nostack, preserves_flags),
+            );
+            let tr: u16;
+            asm!("str {:x}", out(reg) tr, options(nomem, nostack, preserves_flags));
+            let ok = tr == TSS_SEL && top(0) != top(1) && top(1) != top(2);
+            if ok {
+                AP_PRIVATE_TSS.fetch_add(1, Ordering::AcqRel);
+            }
+            ok
+        }
     }
 
     /// Whether `rsp` lies in (or just above) a registered stack guard page.
@@ -637,6 +727,8 @@ pub(crate) mod x86_64 {
             let ring0_top =
                 (&raw const RING0_TRAP_STACK.0 as usize) + core::mem::size_of::<IstStack>();
             TSS.rsp[0] = ring0_top as u64;
+            TSS.ist[(NMI_IST_INDEX - 1) as usize] =
+                (&raw const NMI_STACK.0 as u64) + core::mem::size_of::<IstStack>() as u64;
 
             let tss_addr = &raw const TSS as u64;
             let tss_limit = (core::mem::size_of::<Tss64>() - 1) as u64;
@@ -670,6 +762,7 @@ pub(crate) mod x86_64 {
                 out("rax") _,
             );
 
+            IDT.0[2] = IdtEntry::interrupt_gate(isr_nmi as *const () as usize, NMI_IST_INDEX);
             IDT.0[3] = IdtEntry::interrupt_gate(isr_breakpoint as *const () as usize, 0);
             IDT.0[8] = IdtEntry::interrupt_gate(
                 isr_double_fault as *const () as usize,
@@ -705,6 +798,16 @@ pub(crate) mod x86_64 {
             asm!("int3", options(nomem, nostack));
         }
         BREAKPOINT_COUNT.load(Ordering::SeqCst)
+    }
+
+    /// `int 2` through the NMI gate (IST2) on the calling CPU; returns
+    /// whether the handler ran on the NMI IST and returned.
+    pub fn nmi_gate_selftest() -> bool {
+        let before = NMI_COUNT.load(Ordering::Acquire);
+        // SAFETY: vector 2 is an interrupt gate to `isr_nmi`, which only
+        // increments a counter and `iretq`s.
+        unsafe { asm!("int 2", options(nomem, nostack)) };
+        NMI_COUNT.load(Ordering::Acquire) == before + 1
     }
 
     /// Arm the periodic LAPIC timer (divide 16, `initial_count` bus ticks,
@@ -832,6 +935,36 @@ pub fn set_user_fault_exit_code(code: i32) {
 pub fn ap_load_tables() {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     x86_64::ap_load_tables();
+}
+
+/// BSP: allocate the next AP's guarded #DF/RSP0/NMI stacks.
+pub fn ap_prepare_trap_stacks() -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::ap_prepare_trap_stacks();
+    #[allow(unreachable_code)]
+    false
+}
+
+/// AP: load a private GDT/TSS built from the parked stacks.
+pub fn ap_install_tss(index: usize) -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::ap_install_tss(index);
+    #[allow(unreachable_code)]
+    {
+        let _ = index;
+        false
+    }
+}
+
+/// `(APs with a private TSS/IST, NMI gate selftest ok on the caller)`.
+pub fn trap_tables_report() -> (u64, bool) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return (
+        x86_64::AP_PRIVATE_TSS.load(core::sync::atomic::Ordering::Acquire),
+        x86_64::nmi_gate_selftest(),
+    );
+    #[allow(unreachable_code)]
+    (0, false)
 }
 
 /// Initialize CPU descriptor tables (GDT, TSS with IST1, IDT).

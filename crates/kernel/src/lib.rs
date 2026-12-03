@@ -448,6 +448,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             "[rust-kernel] P0.5 syscall stacks: {} distinct per-AP guarded stacks",
             hal::syscall::distinct_syscall_stacks(online as usize)
         );
+        let (private_tss, nmi_ok) = hal::trap::trap_tables_report();
+        kprintln!(
+            "[rust-kernel] P0.5 trap tables: {private_tss} APs with private TSS/IST (#DF, NMI, RSP0), NMI gate ok={nmi_ok}"
+        );
         report_memtypes();
         let resched_acks = hal::percpu::resched_selftest();
         kprintln!(

@@ -124,6 +124,7 @@ mod imp {
         crate::tlb::register_cpu(index, base);
         crate::percpu::init_cpu(index, false);
         crate::syscall::ap_claim_syscall_stack();
+        crate::trap::ap_install_tss(index);
         ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
         loop {
             // SAFETY: AP is parked in Ring 0 with interrupts enabled only to
@@ -194,6 +195,7 @@ mod imp {
             crate::kstack::register_ap_guard(stack.addr);
             // Private guarded syscall stack, claimed by the AP at check-in.
             crate::syscall::ap_prepare_syscall_stack();
+            crate::trap::ap_prepare_trap_stacks();
             // SAFETY: 0x8F10 is the mailbox stack slot; the previous AP has
             // checked in (or timed out) and no longer reads it.
             unsafe {
