@@ -1403,17 +1403,95 @@ static int t_unlink_quota(void) {
     return 0;
 }
 
+/* O_TMPFILE (Linux open(2)): an unnamed regular file in a directory, nlink
+ * 0, named later by linkat(AT_EMPTY_PATH) or the /proc/self/fd magic link
+ * (AT_SYMLINK_FOLLOW) unless opened O_EXCL. AT_EMPTY_PATH by an
+ * unprivileged caller is ENOENT on Linux (CAP_DAC_READ_SEARCH). */
 static int t_tmpfile(void) {
-    char buf[4] = {0};
-    struct stat st;
-    int fd = open(tmpdir, O_TMPFILE | O_RDWR, 0600);
-    if (fd < 0) {
-        CHECK(errno == EOPNOTSUPP || errno == EISDIR);
-        return 0;
-    }
-    CHECK(fstat(fd, &st) == 0 && st.st_nlink == 0 && S_ISREG(st.st_mode));
+    char buf[8] = {0}, a[128], b[128], c[128], missing[128], link[64], tgt[256];
+    struct stat st, sa;
+    mkpath(a, "tmpa");
+    mkpath(b, "tmpb");
+    mkpath(c, "tmpc");
+    mkpath(missing, "tmpnodir");
+    unlink(a);
+    unlink(b);
+    unlink(c);
+    rmdir(missing);
+    errno = 0;
+    CHECK(open(tmpdir, O_TMPFILE | O_RDONLY, 0600) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(open(tmpdir, 020000000 | O_RDWR, 0600) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(open(tmpdir, O_TMPFILE | O_CREAT | O_RDWR, 0600) == -1 && errno == EINVAL);
+    errno = 0;
+    CHECK(open(missing, O_TMPFILE | O_RDWR, 0600) == -1 && errno == ENOENT);
+    int f = open(a, O_CREAT | O_RDWR, 0600);
+    CHECK(f >= 0);
+    close(f);
+    errno = 0;
+    CHECK(open(a, O_TMPFILE | O_RDWR, 0600) == -1 && errno == ENOTDIR);
+    unlink(a);
+
+    int fd = open(tmpdir, O_TMPFILE | O_RDWR, 0640);
+    CHECK(fd >= 0);
+    CHECK(fstat(fd, &st) == 0 && st.st_nlink == 0 && S_ISREG(st.st_mode) && st.st_size == 0);
+    CHECK((st.st_mode & 0777) == 0640);
     CHECK(write(fd, "tmp", 3) == 3 && pread(fd, buf, 3, 0) == 3 && memcmp(buf, "tmp", 3) == 0);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, tgt, sizeof tgt - 1);
+    CHECK(n > 0);
+    tgt[n] = 0;
+    CHECK(strstr(tgt, " (deleted)") != NULL && strncmp(tgt, tmpdir, strlen(tmpdir)) == 0);
+    /* not a name in the directory */
+    DIR *d = opendir(tmpdir);
+    CHECK(d != NULL);
+    for (struct dirent *e; (e = readdir(d));) CHECK(e->d_name[0] != '#');
+    closedir(d);
+    /* name it through the magic link */
+    CHECK(linkat(AT_FDCWD, link, AT_FDCWD, a, AT_SYMLINK_FOLLOW) == 0);
+    CHECK(stat(a, &sa) == 0 && sa.st_ino == st.st_ino && sa.st_nlink == 1 && sa.st_size == 3);
+    CHECK(fstat(fd, &st) == 0 && st.st_nlink == 1);
+    /* now an ordinary file: the fd writes reach the name */
+    CHECK(pwrite(fd, "X", 1, 0) == 1);
+    f = open(a, O_RDONLY);
+    CHECK(f >= 0 && read(f, buf, 3) == 3 && memcmp(buf, "Xmp", 3) == 0);
+    close(f);
+    /* AT_EMPTY_PATH: root may link by fd (another hard link here) */
+    errno = 0;
+    int r = linkat(fd, "", AT_FDCWD, b, AT_EMPTY_PATH);
+    if (geteuid() == 0) CHECK(r == 0);
+    else CHECK(r == 0 || errno == ENOENT);
+    /* existing name: EEXIST */
+    errno = 0;
+    CHECK(linkat(AT_FDCWD, link, AT_FDCWD, a, AT_SYMLINK_FOLLOW) == -1 && errno == EEXIST);
     close(fd);
+    unlink(a);
+    unlink(b);
+
+    /* O_EXCL: never linkable */
+    fd = open(tmpdir, O_TMPFILE | O_WRONLY | O_EXCL, 0600);
+    CHECK(fd >= 0);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    errno = 0;
+    CHECK(linkat(AT_FDCWD, link, AT_FDCWD, c, AT_SYMLINK_FOLLOW) == -1 && errno == ENOENT);
+    CHECK(access(c, F_OK) == -1);
+    close(fd);
+    /* an unlinked ordinary file cannot be relinked either */
+    fd = open(a, O_CREAT | O_RDWR, 0600);
+    CHECK(fd >= 0 && unlink(a) == 0);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    errno = 0;
+    CHECK(linkat(AT_FDCWD, link, AT_FDCWD, c, AT_SYMLINK_FOLLOW) == -1 && errno == ENOENT);
+    close(fd);
+    /* a tmpfile closed unnamed leaves nothing behind */
+    fd = open(tmpdir, O_TMPFILE | O_RDWR, 0600);
+    CHECK(fd >= 0 && write(fd, "gone", 4) == 4);
+    close(fd);
+    d = opendir(tmpdir);
+    CHECK(d != NULL);
+    for (struct dirent *e; (e = readdir(d));) CHECK(e->d_name[0] != '#');
+    closedir(d);
     return 0;
 }
 

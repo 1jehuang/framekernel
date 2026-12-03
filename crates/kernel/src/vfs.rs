@@ -328,6 +328,22 @@ impl CowVfs {
     ) -> Result<(String, Arc<OpenToken>), VfsError> {
         self.inner.lock().adopt_orphan(last, data, mode)
     }
+    /// `O_TMPFILE` in namespace directory `dir`; see [`VfsState::tmpfile`].
+    pub fn tmpfile(
+        &self,
+        dir: &str,
+        mode: u16,
+        linkable: bool,
+    ) -> Result<(String, Arc<OpenToken>), VfsError> {
+        let d = self.xl_at("/", dir, false, true)?;
+        self.inner.lock().tmpfile(&d, mode, linkable)
+    }
+    /// Name handle `key`'s file at `new` (`cwd`-relative); see
+    /// [`VfsState::link_handle`].
+    pub fn link_handle(&self, key: &str, cwd: &str, new: &str) -> Result<(), VfsError> {
+        let n = self.xl_at(cwd, new, true, false)?;
+        self.inner.lock().link_handle(key, &n)
+    }
     /// See [`VfsState::orphan_payload`].
     pub fn orphan_payload(&self, key: &str) -> Option<(FileRef, u16)> {
         self.inner.lock().orphan_payload(key)
@@ -886,6 +902,9 @@ struct OpenIno {
     /// The last name it had (`/proc/self/fd` readlink of a deleted file).
     last: String,
     refs: Vec<alloc::sync::Weak<OpenToken>>,
+    /// An `O_TMPFILE` (without `O_EXCL`) never linked yet: `linkat` may
+    /// give it a name (Linux `I_LINKABLE`).
+    linkable: bool,
 }
 
 /// Prefix of fd handle keys. NUL never occurs in user paths, so the keys
@@ -1212,6 +1231,7 @@ impl VfsState {
                 name: String::from(norm),
                 last: String::from(norm),
                 refs: Vec::new(),
+                linkable: false,
             });
         o.refs.retain(|w| w.strong_count() > 0);
         o.refs.push(Arc::downgrade(&tok));
@@ -1237,6 +1257,82 @@ impl VfsState {
         data: FileRef,
         mode: u16,
     ) -> Result<(String, Arc<OpenToken>), VfsError> {
+        self.new_orphan(Some(last), data, mode, false)
+    }
+
+    /// `O_TMPFILE` in directory `dir`: an empty open orphan (nlink 0) that
+    /// `linkat` can name unless opened with `O_EXCL` (`!linkable`).
+    pub fn tmpfile(
+        &mut self,
+        dir: &str,
+        mode: u16,
+        linkable: bool,
+    ) -> Result<(String, Arc<OpenToken>), VfsError> {
+        match self.lookup_entry(dir) {
+            Some(OverlayEntry::Dir(_)) => (),
+            None | Some(OverlayEntry::Whiteout) => return Err(VfsError::NotFound),
+            _ => return Err(VfsError::NotDir),
+        }
+        self.new_orphan(None, Arc::new(FileData::new()), mode, linkable)
+            .map(|(k, t)| {
+                // Linux names it `<dir>/#<ino>` in /proc/self/fd.
+                let ino = key_ino(&k, HANDLE_PREFIX).expect("handle key");
+                let o = Arc::make_mut(&mut self.open).opens.get_mut(&ino).expect("new");
+                o.last = if dir == "/" {
+                    format!("/#{ino}")
+                } else {
+                    format!("{dir}/#{ino}")
+                };
+                (k, t)
+            })
+    }
+
+    /// `linkat(fd, "", AT_EMPTY_PATH)` / `linkat("/proc/self/fd/N",
+    /// AT_SYMLINK_FOLLOW)`: name the file of handle `key` at `new`. A linked
+    /// file gets another hard link; an unlinked one only if it is a never
+    /// linked `O_TMPFILE` (else ENOENT, like Linux).
+    pub fn link_handle(&mut self, key: &str, new: &str) -> Result<(), VfsError> {
+        let ino = key_ino(key, HANDLE_PREFIX).ok_or(VfsError::NotFound)?;
+        let o = self.open.opens.get(&ino).ok_or(VfsError::NotFound)?;
+        let name = o.name.clone();
+        if !name.starts_with(ORPHAN_PREFIX) {
+            return self.link("/", &name, new);
+        }
+        if !o.linkable {
+            return Err(VfsError::NotFound);
+        }
+        let new = Self::normalize_path("/", new)?;
+        if new.starts_with("/\0") || self.lookup_entry(&new).is_some() {
+            return Err(VfsError::AlreadyExists);
+        }
+        if let Some(slash) = new.rfind('/') {
+            match self.lookup_entry(if slash == 0 { "/" } else { &new[..slash] }) {
+                Some(OverlayEntry::Dir(_)) => (),
+                None => return Err(VfsError::NotFound),
+                _ => return Err(VfsError::NotDir),
+            }
+        }
+        self.admit_name(&new)?;
+        let t = Arc::make_mut(&mut self.open);
+        let entry = t.orphans.remove(&name).ok_or(VfsError::NotFound)?;
+        let o = t.opens.get_mut(&ino).expect("checked");
+        o.name = new.clone();
+        o.last = new.clone();
+        o.linkable = false;
+        let c = self.charges.remove(&name).unwrap_or(0);
+        self.charges.insert(new.clone(), c);
+        self.overlay.insert(new.clone(), entry);
+        Arc::make_mut(&mut self.inos).by_path.insert(new, ino);
+        Ok(())
+    }
+
+    fn new_orphan(
+        &mut self,
+        last: Option<&str>,
+        data: FileRef,
+        mode: u16,
+        linkable: bool,
+    ) -> Result<(String, Arc<OpenToken>), VfsError> {
         self.sweep();
         if self.delta_bytes.saturating_add(data.len()) > self.max_delta_bytes {
             return Err(VfsError::QuotaExceeded);
@@ -1254,8 +1350,9 @@ impl VfsState {
             ino,
             OpenIno {
                 name: key,
-                last: String::from(last),
+                last: String::from(last.unwrap_or("")),
                 refs: alloc::vec![Arc::downgrade(&tok)],
+                linkable,
             },
         );
         Ok((format!("{HANDLE_PREFIX}{ino}"), tok))
@@ -2830,6 +2927,34 @@ mod tests {
         g.reap();
         assert_eq!(g.usage().bytes, 0);
         assert!(v.fork().resolve_handle(&key).is_err());
+    }
+
+    #[test]
+    fn tmpfile_links_once_unless_excl_and_frees_unnamed() {
+        let mut v = VfsState::new(1 << 20);
+        v.mkdir("/", "/tmp").ok();
+        assert_eq!(v.tmpfile("/nope", 0o600, true).err(), Some(VfsError::NotFound));
+        let (key, tok) = v.tmpfile("/tmp", 0o600, true).unwrap();
+        let o = v.resolve_handle(&key).unwrap();
+        assert_eq!(v.nlink(&o), 0);
+        v.write_file("/", &o, b"abc").unwrap();
+        assert!(v.list_dir("/", "/tmp").unwrap().is_empty());
+        assert_eq!(v.usage().bytes, 3);
+        v.link_handle(&key, "/tmp/n").unwrap();
+        assert_eq!(v.read_file("/", "/tmp/n").unwrap().to_vec(), b"abc");
+        assert_eq!(v.resolve_handle(&key).unwrap(), "/tmp/n");
+        assert_eq!(v.ino("/tmp/n"), handle_ino(&key).unwrap());
+        drop(tok);
+        v.reap();
+        assert_eq!(v.usage().bytes, 3, "named: survives the close");
+        // O_EXCL: ENOENT; unnamed close frees it.
+        let (k2, t2) = v.tmpfile("/tmp", 0o600, false).unwrap();
+        assert_eq!(v.link_handle(&k2, "/tmp/m").err(), Some(VfsError::NotFound));
+        let o2 = v.resolve_handle(&k2).unwrap();
+        v.write_file("/", &o2, b"zz").unwrap();
+        drop(t2);
+        v.reap();
+        assert_eq!(v.usage().bytes, 3);
     }
 
     #[test]

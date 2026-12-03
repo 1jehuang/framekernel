@@ -1349,6 +1349,43 @@ mod tests {
     }
 
     #[test]
+    fn orphan_fds_export_with_payload_and_oversize_fails_cleanly() {
+        let mut p = ProcessContext::new(7, CowVfs::new(256 << 20));
+        p.vfs.write_file("/", "/tmp/o", b"frozen").unwrap();
+        let fd = p.open_path("/tmp/o", 2).unwrap();
+        p.vfs.unlink("/", "/tmp/o").unwrap();
+        let snap = p.vfs.snapshot();
+        let mut objs = ObjOut::default();
+        let b = fds_blob(&p, &mut objs, Some(&snap)).expect("orphan exports");
+        let o = objects_from_blob(&objs.finish()).expect("valid");
+        let mut q = ProcessContext::new(9, CowVfs::new(4096));
+        apply_fds(&mut q, &b, &o).expect("imports");
+        let Some(FdEntry::File { path, .. }) = &q.fds[fd] else {
+            panic!("file fd")
+        };
+        assert_eq!(q.vfs.read_file("/", path).unwrap().to_vec(), b"frozen");
+        assert_eq!(q.fd_name(path), (String::from("/tmp/o"), true));
+        assert_eq!(q.vfs.usage().bytes, 6);
+        // Over the importer's delta quota: refused, nothing charged.
+        let mut tiny = ProcessContext::new(10, CowVfs::new(4));
+        assert!(apply_fds(&mut tiny, &b, &o).is_none());
+        assert_eq!(tiny.vfs.usage().bytes, 0);
+        // An orphan past MAX_ORPHAN_BYTES: export fails with ENOMEM (never
+        // truncates); the snapshot and the live fd are untouched.
+        let big = alloc::vec![1u8; MAX_ORPHAN_BYTES + 1];
+        p.vfs.write_file("/", "/tmp/big", &big).unwrap();
+        let bfd = p.open_path("/tmp/big", 2).unwrap();
+        p.vfs.unlink("/", "/tmp/big").unwrap();
+        let snap = p.vfs.snapshot();
+        let mut objs = ObjOut::default();
+        assert_eq!(fds_blob(&p, &mut objs, Some(&snap)).err(), Some(-ENOMEM));
+        let Some(FdEntry::File { path, .. }) = &p.fds[bfd] else {
+            panic!("file fd")
+        };
+        assert_eq!(p.vfs.read_file("/", path).unwrap().len(), MAX_ORPHAN_BYTES + 1);
+    }
+
+    #[test]
     fn shared_file_descriptions_survive_export_import() {
         // Parent and forked child share one OFD (plus a dup in the child).
         let mut p = ProcessContext::new(7, CowVfs::new(4096));

@@ -204,6 +204,8 @@ const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 const EOPNOTSUPP: i64 = 95;
+/// `__O_TMPFILE` (glibc's `O_TMPFILE` adds `O_DIRECTORY`).
+const O_TMPFILE_BIT: u64 = 0o20000000;
 const EMFILE: i64 = 24;
 /// Tenant `fs.file-max` reached (Linux: system file table full).
 const ENFILE: i64 = 23;
@@ -1354,6 +1356,9 @@ impl ProcessContext {
 
     /// `open` with the `O_CREAT` mode argument (masked by the fixed umask 022).
     pub fn open_path_mode(&mut self, path: &str, flags: u64, mode: u16) -> Result<usize, i64> {
+        if flags & O_TMPFILE_BIT != 0 {
+            return self.open_tmpfile(path, flags, mode);
+        }
         let norm = if self.vfs.has_links() {
             // Linux walk: links followed (the final one unless O_NOFOLLOW),
             // `..` after a link relative to its target, contained in `/`.
@@ -1428,6 +1433,41 @@ impl ProcessContext {
             path: norm,
             offset,
             writable,
+        })?;
+        self.fd_cloexec[fd] = flags & O_CLOEXEC != 0;
+        Ok(fd)
+    }
+
+    /// `open(dir, O_TMPFILE | O_RDWR|O_WRONLY)`: an unnamed regular file in
+    /// `dir` (nlink 0, freed at last close); `linkat` can name it unless
+    /// `O_EXCL` was given. Linux errnos: EINVAL without write access, with
+    /// `O_CREAT` or without `O_DIRECTORY`; ENOENT/ENOTDIR for `dir`.
+    fn open_tmpfile(&mut self, path: &str, flags: u64, mode: u16) -> Result<usize, i64> {
+        let acc = flags & 3;
+        if flags & O_DIRECTORY_FLAG == 0 || flags & O_CREAT != 0 || acc == 0 || acc == 3 {
+            return Err(-EINVAL);
+        }
+        let dir = if self.vfs.has_links() {
+            self.vfs.resolve_path(&self.cwd, path, true)
+        } else {
+            CowVfs::normalize_path(&self.cwd, path)
+        }
+        .map_err(|e| e.to_errno())?;
+        let (key, tok) = self
+            .vfs
+            .tmpfile(&dir, mode & 0o7777 & !0o022, flags & O_EXCL == 0)
+            .map_err(|e| match e.to_errno() {
+                -2 => self.missing_path_errno(&dir),
+                errno => errno,
+            })?;
+        let offset = FileOff::new(0);
+        offset.set_append(flags & O_APPEND_FLAG != 0);
+        offset.set_acc(flags);
+        offset.hold(tok);
+        let fd = self.alloc_fd(FdEntry::File {
+            path: key,
+            offset,
+            writable: true,
         })?;
         self.fd_cloexec[fd] = flags & O_CLOEXEC != 0;
         Ok(fd)
@@ -2035,16 +2075,7 @@ impl ProcessContext {
                 }
             }
             SYS_TIME => self.sys_time(args.a1),
-            SYS_LINKAT => {
-                // Only AT_FDCWD-relative, no-flag links (what cargo/cc use).
-                if (args.a1 as i32) != -100 || (args.a3 as i32) != -100 {
-                    -EINVAL
-                } else if args.a5 & !0x1400 != 0 {
-                    -EINVAL
-                } else {
-                    self.sys_link(args.a2, args.a4, args.a5 & 0x400 != 0)
-                }
-            }
+            SYS_LINKAT => self.sys_linkat(args.a1 as i64, args.a2, args.a3 as i64, args.a4, args.a5),
             SYS_ARCH_PRCTL => self.sys_arch_prctl(args.a1, args.a2),
             SYS_FUTEX => self.sys_futex(args.a1, args.a2, args.a3),
             SYS_SCHED_GETAFFINITY => self.sys_sched_getaffinity(args.a3),
@@ -4339,6 +4370,64 @@ impl ProcessContext {
         };
         // The new name must see bytes still pending in the write-back buffer.
         self.flush_wbuf();
+        self.vfs
+            .link(&self.cwd, &old_p, &new_p, follow)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e.to_errno())
+    }
+
+    /// `linkat`: dirfd-relative names, `AT_SYMLINK_FOLLOW`, and naming an
+    /// open file by fd (`AT_EMPTY_PATH` with `""`, or the followed magic
+    /// link `/proc/self/fd/N`), which is how an `O_TMPFILE` gets a name.
+    fn sys_linkat(&mut self, olddirfd: i64, old_ptr: u64, newdirfd: i64, new_ptr: u64, flags: u64) -> i64 {
+        const AT_SYMLINK_FOLLOW: u64 = 0x400;
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+            return -EINVAL;
+        }
+        let follow = flags & AT_SYMLINK_FOLLOW != 0;
+        let (old_raw, new_raw) = match (self.read_user_cstr(old_ptr), self.read_user_cstr(new_ptr)) {
+            (Ok(o), Ok(n)) => (o, n),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
+        let new_p = match self.at_path(newdirfd, new_raw) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        // The open file named by fd, if the old name is one.
+        let by_fd = if old_raw.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 || olddirfd as i32 == -100 {
+                return -2; // ENOENT
+            }
+            Some(olddirfd)
+        } else if follow {
+            let pid = alloc::format!("/proc/{}/fd/", self.vpid);
+            old_raw
+                .strip_prefix("/proc/self/fd/")
+                .or_else(|| old_raw.strip_prefix(pid.as_str()))
+                .and_then(|n| n.parse::<i64>().ok())
+        } else {
+            None
+        };
+        self.flush_wbuf();
+        if let Some(fd) = by_fd {
+            let path = match self.fds.get(fd as usize) {
+                Some(Some(FdEntry::File { path, .. })) => path.clone(),
+                // Pipes, sockets, ...: another filesystem.
+                Some(Some(_)) => return -18, // EXDEV
+                _ => return -EBADF,
+            };
+            let r = if path.starts_with(crate::vfs::HANDLE_PREFIX) {
+                self.vfs.link_handle(&path, &self.cwd, &new_p)
+            } else {
+                self.vfs.link(&self.cwd, &path, &new_p, true)
+            };
+            return r.map(|()| 0).unwrap_or_else(|e| e.to_errno());
+        }
+        let old_p = match self.at_path(olddirfd, old_raw) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         self.vfs
             .link(&self.cwd, &old_p, &new_p, follow)
             .map(|()| 0)
