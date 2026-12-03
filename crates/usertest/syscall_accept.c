@@ -128,6 +128,8 @@ static long ts_ns(const struct timespec *t) { return t->tv_sec * 1000000000L + t
 #define RK_ROLLBACK 0x524b0003UL
 #define RK_DROP 0x524b0004UL
 #define RK_STATS 0x524b0005UL
+#define RK_POST 0x524b0006UL
+#define RK_COLLECT 0x524b0007UL
 static volatile long snap_mem;
 static int snapshot_accept(void) {
     CHECK(raw_err(syscall(SYS_ioctl, 1, RK_FREEZE, 0)) == -ENOTTY);
@@ -175,7 +177,8 @@ static int snapshot_accept(void) {
         int cf = open("/workspace/snap.txt", O_RDWR);
         bad |= (cf < 0 || read(cf, fb, 8) != 6 || memcmp(fb, "before", 6) != 0) << 7;
         bad |= (cf < 0 || pwrite(cf, "clone!", 6, 0) != 6 || close(cf) != 0) << 7;
-        _exit(bad ? 100 + bad : r[0] % 90);
+        long pr = syscall(SYS_ioctl, sc, RK_POST, r);
+        _exit(bad ? 100 + bad : pr != 0 ? 60 + (int)(-raw_err(pr) & 31) : 42);
     }
     CHECK(id > 0);
     snap_mem = 99;
@@ -190,10 +193,17 @@ static int snapshot_accept(void) {
     for (int i = 0; i < 3; i++) {
         CHECK(waitpid(c[i], &st, 0) == c[i] && WIFEXITED(st));
         code[i] = WEXITSTATUS(st);
-        if (code[i] >= 90) fprintf(stderr, "snapshot clone exit %d\n", code[i]);
-        CHECK(code[i] < 90);
+        if (code[i] != 42) fprintf(stderr, "snapshot clone exit %d\n", code[i]);
+        CHECK(code[i] == 42);
     }
-    CHECK(code[0] != code[1] || code[1] != code[2]); /* CSPRNG re-seeded per thaw */
+    struct { unsigned long pid; unsigned char r[16]; } m[3];
+    for (int i = 0; i < 3; i++) {
+        m[i].pid = c[i];
+        CHECK(syscall(SYS_ioctl, sc, RK_COLLECT, &m[i]) == 0);
+    }
+    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_COLLECT, &m[0])) == -ENOENT); /* consumed */
+    /* CSPRNG re-seeded per thaw: 128-bit draws all differ. */
+    CHECK(memcmp(m[0].r, m[1].r, 16) && memcmp(m[1].r, m[2].r, 16) && memcmp(m[0].r, m[2].r, 16));
     /* The parent's own pipes are untouched by the clones. */
     char x;
     CHECK(write(q[1], "y", 1) == 1);

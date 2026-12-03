@@ -3383,7 +3383,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     if args.nr == SYS_VFORK || (args.nr == SYS_CLONE && args.a1 == CLONE_VFORK_VM_SIGCHLD) {
         return tasks::vfork_process(if args.nr == SYS_CLONE { args.a2 } else { 0 });
     }
-    if args.nr == SYS_IOCTL && (RK_SNAP_FREEZE..=RK_SNAP_STATS).contains(&args.a2) {
+    if args.nr == SYS_IOCTL && (RK_SNAP_FREEZE..=RK_SNAP_COLLECT).contains(&args.a2) {
         if let Some(action) = snapshot_ioctl(&args) {
             return action;
         }
@@ -4280,15 +4280,24 @@ const RK_SNAP_THAW: u64 = 0x524b_0002;
 const RK_SNAP_ROLLBACK: u64 = 0x524b_0003;
 const RK_SNAP_DROP: u64 = 0x524b_0004;
 const RK_SNAP_STATS: u64 = 0x524b_0005;
+/// A thawed clone posts a 16-byte result for its parent (pipes to the
+/// parent are cut on thaw): `arg` points at the bytes.
+const RK_SNAP_POST: u64 = 0x524b_0006;
+/// The parent collects a child's posted result: `arg` points at
+/// `{ u64 pid; u8 data[16]; }`. `ENOENT` if that child posted nothing.
+const RK_SNAP_COLLECT: u64 = 0x524b_0007;
+/// Posted results: `(poster pid, its parent, bytes)`, bounded.
+static SNAP_MAILBOX: SpinLock<Vec<(i64, i64, [u8; 16])>> = SpinLock::new(Vec::new());
+const SNAP_MAILBOX_MAX: usize = 64;
 
 /// Snapshot `ioctl`s, handled before `CURRENT_PROC` is taken for dispatch.
 /// `None`: `fd` is not the control file (normal `ioctl` path, `ENOTTY`).
 fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
-    let pid = {
+    let (pid, ppid) = {
         let g = CURRENT_PROC.lock();
         let p = g.as_ref()?;
         match p.fds.get(args.a1 as usize).and_then(Option::as_ref) {
-            Some(FdEntry::File { path, .. }) if path == SNAPSHOT_CTL => p.pid,
+            Some(FdEntry::File { path, .. }) if path == SNAPSHOT_CTL => (p.pid, p.task.parent),
             _ => return None,
         }
     };
@@ -4297,7 +4306,42 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
         RK_SNAP_THAW => tasks::thaw(args.a3),
         RK_SNAP_ROLLBACK => SyscallAction::Return(tasks::rollback_files(args.a3)),
         RK_SNAP_DROP => SyscallAction::Return(tasks::drop_snapshot(args.a3, pid)),
-        _ => {
+        RK_SNAP_POST => {
+            let mut b = [0u8; 16];
+            SyscallAction::Return(match copy_in_current(args.a3, &mut b) {
+                Err(e) => e,
+                Ok(()) => {
+                    let mut m = SNAP_MAILBOX.lock();
+                    m.retain(|e| e.0 != pid);
+                    if m.len() >= SNAP_MAILBOX_MAX {
+                        -ENOSPC
+                    } else {
+                        m.push((pid, ppid, b));
+                        0
+                    }
+                }
+            })
+        }
+        RK_SNAP_COLLECT => {
+            let mut req = [0u8; 24];
+            if let Err(e) = copy_in_current(args.a3, &mut req) {
+                return Some(SyscallAction::Return(e));
+            }
+            let want = i64::from_le_bytes(req[..8].try_into().expect("8 bytes"));
+            let mut m = SNAP_MAILBOX.lock();
+            let Some(i) = m.iter().position(|e| e.0 == want && e.1 == pid) else {
+                return Some(SyscallAction::Return(-2)); // ENOENT
+            };
+            req[8..].copy_from_slice(&m[i].2);
+            SyscallAction::Return(match copy_out_current(args.a3, &req) {
+                Ok(()) => {
+                    m.swap_remove(i);
+                    0
+                }
+                Err(e) => e,
+            })
+        }
+        RK_SNAP_STATS => {
             let mut out = [0u8; 32];
             for (i, v) in tasks::snapshot_stats().into_iter().enumerate() {
                 out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
@@ -4307,6 +4351,7 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
                 Err(e) => e,
             })
         }
+        _ => SyscallAction::Return(-EINVAL),
     })
 }
 
