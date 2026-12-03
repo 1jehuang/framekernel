@@ -905,7 +905,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     crate::linux_abi::resync_realtime();
     let mono_ns = now_ns();
 
-    let mut g = CURRENT_PROC.lock();
+    let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
     let cur = g.as_mut().ok_or(-ENOSYS)?;
     ensure_session(cur, &mut s);

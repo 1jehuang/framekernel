@@ -4355,7 +4355,15 @@ fn truncated_slot(fds: &[Option<FdEntry>]) -> bool {
 mod tasks;
 pub use tasks::{preempt_hook, sched_counters};
 
-static CURRENT_PROC: SpinLock<Option<ProcessContext>> = SpinLock::new(None);
+/// The process running on each CPU (SMP: indexed by `hal::percpu::cpu_id`).
+static CURRENT_PROCS: [SpinLock<Option<ProcessContext>>; hal::percpu::MAX_CPUS] =
+    [const { SpinLock::new(None) }; hal::percpu::MAX_CPUS];
+
+/// This CPU's current-process slot.
+#[inline]
+pub(crate) fn cur_proc() -> &'static SpinLock<Option<ProcessContext>> {
+    &CURRENT_PROCS[hal::percpu::cpu_id()]
+}
 /// Host-wide zero-copy read-only CAS page cache: `(Arc_data_ptr, file_offset) -> PhysFrame`.
 /// Shared across all tenants and isolated PML4s for `USER_RX` `.so`/`.rlib` pages.
 /// Each entry pins its source `Arc` so the address key can never be reused by
@@ -4474,12 +4482,12 @@ fn sweep_shared_ro_locked(cache: &mut SharedRoPages) -> usize {
 
 /// Install the active `ProcessContext` before entering Ring 3.
 pub fn set_current_process(proc: ProcessContext) {
-    *CURRENT_PROC.lock() = Some(proc);
+    *cur_proc().lock() = Some(proc);
 }
 
 /// Take back the active `ProcessContext` after Ring 3 exits.
 pub fn take_current_process() -> Option<ProcessContext> {
-    let mut p = CURRENT_PROC.lock().take();
+    let mut p = cur_proc().lock().take();
     if let Some(p) = p.as_mut() {
         p.flush_wbuf();
     }
@@ -4498,7 +4506,7 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
     };
     crate::stats::fault(kind, crate::stats::exit(frame));
     if !ok && (err & 1) != 0 {
-        if let Some(p) = CURRENT_PROC.lock().as_ref() {
+        if let Some(p) = cur_proc().lock().as_ref() {
             hal::kprintln!(
                 "[pf-diag] pid={} exe={} cr2={:#x} err={:#x} protection fault",
                 p.pid,
@@ -4561,7 +4569,7 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
     if (err & 1) != 0 {
         return (false, Fault::Failed);
     }
-    let guard = CURRENT_PROC.lock();
+    let guard = cur_proc().lock();
     let Some(proc) = guard.as_ref() else {
         return (false, Fault::Failed);
     };
@@ -4809,7 +4817,7 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     let frame = crate::stats::enter();
     let nr = args.nr;
-    if let Some(p) = CURRENT_PROC.lock().as_mut() {
+    if let Some(p) = cur_proc().lock().as_mut() {
         if p.wbuf.is_some() && p.syscall_observes_wbuf(&args) {
             p.flush_wbuf();
         }
@@ -4868,7 +4876,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         }
     }
     if args.nr == SYS_KILL && (args.a1 as i64) > 0 {
-        let (me, vme) = CURRENT_PROC
+        let (me, vme) = cur_proc()
             .lock()
             .as_ref()
             .map_or((0, 0), |p| (p.pid, p.vpid));
@@ -4892,7 +4900,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         || args.nr == SYS_RECVMSG
         || args.nr == SYS_SPLICE
     {
-        let mut guard = CURRENT_PROC.lock();
+        let mut guard = cur_proc().lock();
         let mut proc_level = None;
         if let Some(proc) = guard.as_mut() {
             const MSG_DONTWAIT: u64 = 0x40;
@@ -5033,7 +5041,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         }
     }
     if args.nr == SYS_EXIT {
-        let mut guard = CURRENT_PROC.lock();
+        let mut guard = cur_proc().lock();
         if let Some(proc) = guard.as_mut() {
             if proc.active_clear_tid != 0 {
                 let _ = proc.copy_out(proc.active_clear_tid, &0i32.to_le_bytes());
@@ -5054,7 +5062,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             }
         }
     }
-    let mut guard = CURRENT_PROC.lock();
+    let mut guard = cur_proc().lock();
     let action = match guard.as_mut() {
         Some(proc) => proc.dispatch(args),
         None => SyscallAction::Return(-ENOSYS),
@@ -5066,7 +5074,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
 /// `copy_from_user` with demand-fault retry against the current process, for
 /// call sites that do not hold `CURRENT_PROC` (must not be called under it).
 fn copy_in_current(addr: u64, dst: &mut [u8]) -> Result<(), i64> {
-    uaccess::copy_from_user(addr, dst).or_else(|_| match CURRENT_PROC.lock().as_ref() {
+    uaccess::copy_from_user(addr, dst).or_else(|_| match cur_proc().lock().as_ref() {
         Some(p) => p.copy_in(addr, dst),
         None => Err(-EFAULT),
     })
@@ -5074,7 +5082,7 @@ fn copy_in_current(addr: u64, dst: &mut [u8]) -> Result<(), i64> {
 
 /// `copy_to_user` counterpart of [`copy_in_current`].
 fn copy_out_current(addr: u64, src: &[u8]) -> Result<(), i64> {
-    uaccess::copy_to_user(addr, src).or_else(|_| match CURRENT_PROC.lock().as_ref() {
+    uaccess::copy_to_user(addr, src).or_else(|_| match cur_proc().lock().as_ref() {
         Some(p) => p.copy_out(addr, src),
         None => Err(-EFAULT),
     })
@@ -5206,7 +5214,7 @@ fn blocking_epilogue(args: &SyscallArgs, action: SyscallAction) -> SyscallAction
         return action;
     };
     if ret != 0 || timeout == Some(0) {
-        let d = CURRENT_PROC
+        let d = cur_proc()
             .lock()
             .as_mut()
             .and_then(|p| p.task.wait_deadline.take());
@@ -5290,7 +5298,7 @@ const SIGSTOP: u64 = 19;
 /// is one cgroup, and the faulting task is the one we can kill without
 /// another task's state, so it is the victim. Returns whether to SIGKILL.
 fn memcg_oom_kill_current() -> bool {
-    let oom = CURRENT_PROC.lock().as_ref().is_some_and(|p| {
+    let oom = cur_proc().lock().as_ref().is_some_and(|p| {
         p.memcg_oom
             .swap(false, core::sync::atomic::Ordering::Relaxed)
     });
@@ -5318,7 +5326,7 @@ fn default_terminates(sig: u64) -> bool {
 /// `kill`/`tgkill` aimed at the caller with a default-disposition terminating
 /// signal. Other targets remain accepted no-ops until real delivery exists.
 fn self_kill_terminates(args: &SyscallArgs) -> Option<i32> {
-    let guard = CURRENT_PROC.lock();
+    let guard = cur_proc().lock();
     let proc = guard.as_ref()?;
     let (sig, tid) = signal_target(proc, args)?;
     let handler = proc.sigact[sig as usize - 1].handler;
@@ -5479,7 +5487,7 @@ impl ProcessContext {
 /// `handle_syscall` frame (the nested-exec chain is stack-bound in debug).
 #[inline(never)]
 fn maybe_deliver_signal(ret: i64, action: &mut SyscallAction) {
-    let (pending, oom) = CURRENT_PROC.lock().as_ref().map_or((false, false), |p| {
+    let (pending, oom) = cur_proc().lock().as_ref().map_or((false, false), |p| {
         (
             p.ready_signals() != 0,
             p.memcg_oom.load(core::sync::atomic::Ordering::Relaxed),
@@ -5515,7 +5523,7 @@ fn raise_alarm(p: &mut ProcessContext) {
 /// (untimed futex under SA_RESTART). `None` means block as usual.
 pub(super) fn signal_interrupt(args: &SyscallArgs, timed: bool) -> Option<SyscallAction> {
     use crate::timedwait::{on_signal, OnSignal};
-    let mut guard = CURRENT_PROC.lock();
+    let mut guard = cur_proc().lock();
     let proc = guard.as_mut()?;
     raise_alarm(proc);
     let ready = proc.ready_signals();
@@ -5571,7 +5579,7 @@ pub(super) fn signal_interrupt(args: &SyscallArgs, timed: bool) -> Option<Syscal
 fn sys_itimer(args: &SyscallArgs) -> i64 {
     const ITIMER_REAL: u64 = 0;
     let now = tasks::now_ns();
-    let mut guard = CURRENT_PROC.lock();
+    let mut guard = cur_proc().lock();
     let Some(proc) = guard.as_mut() else {
         return -ENOSYS;
     };
@@ -5630,7 +5638,7 @@ fn sys_itimer(args: &SyscallArgs) -> i64 {
 
 #[inline(never)]
 fn deliver_pending_signal(ret: i64, out: &mut SyscallAction, rewind: bool) {
-    let mut guard = CURRENT_PROC.lock();
+    let mut guard = cur_proc().lock();
     let Some(proc) = guard.as_mut() else { return };
     let ready = proc.ready_signals();
     if ready == 0 {
@@ -5698,7 +5706,7 @@ fn sys_rt_sigreturn() -> SyscallAction {
     let base = hal::syscall::current_user_regs();
     let mut uc = [0u8; signal::UC_SIZE];
     let restored = {
-        let mut guard = CURRENT_PROC.lock();
+        let mut guard = cur_proc().lock();
         let Some(proc) = guard.as_mut() else {
             return SyscallAction::Exit(SIGSEGV_STATUS);
         };
@@ -5763,7 +5771,7 @@ fn queue_clone_thread(
         child_regs.fs_base = tls;
     }
     let tid = {
-        let mut guard = CURRENT_PROC.lock();
+        let mut guard = cur_proc().lock();
         let Some(proc) = guard.as_mut() else {
             return SyscallAction::Return(-ENOSYS);
         };
@@ -5855,7 +5863,7 @@ const RK_SNAP_IMPORT: u64 = 0x524b_0009;
 /// `None`: `fd` is not the control file (normal `ioctl` path, `ENOTTY`).
 fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
     let (pid, ppid) = {
-        let g = CURRENT_PROC.lock();
+        let g = cur_proc().lock();
         let p = g.as_ref()?;
         match p.fds.get(args.a1 as usize).and_then(Option::as_ref) {
             Some(FdEntry::File { path, .. }) if path == SNAPSHOT_CTL => (p.pid, p.task.parent),

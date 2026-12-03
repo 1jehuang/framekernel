@@ -108,7 +108,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
         return SyscallAction::Return(-EINVAL);
     }
     let mut regs = hal::syscall::current_user_regs();
-    let mut g = CURRENT_PROC.lock();
+    let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
     let Some(cur) = g.as_mut() else {
         return SyscallAction::Return(-ENOSYS);
@@ -199,7 +199,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
 /// snapshot, its descendants under it); returns the root clone's pid.
 pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     let t0 = now_ns();
-    let mut g = CURRENT_PROC.lock();
+    let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
     let Some(cur) = g.as_mut() else {
         return SyscallAction::Return(-ENOSYS);
@@ -300,7 +300,7 @@ pub(in crate::linux_abi) fn stats() -> [u64; 4] {
 
 /// Roll the session namespace back to snapshot `id`'s files.
 pub(in crate::linux_abi) fn rollback_files(id: u64) -> i64 {
-    let mut g = CURRENT_PROC.lock();
+    let mut g = cur_proc().lock();
     let Some(cur) = g.as_mut() else {
         return -ENOSYS;
     };

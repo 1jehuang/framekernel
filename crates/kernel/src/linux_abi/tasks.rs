@@ -273,7 +273,7 @@ pub(super) fn begin_session(proc: &mut ProcessContext) {
 }
 
 pub(super) fn with_session<R>(f: impl FnOnce(&mut ProcessContext, &mut Sched) -> R) -> Option<R> {
-    let mut g = CURRENT_PROC.lock();
+    let mut g = cur_proc().lock();
     let proc = g.as_mut()?;
     let mut s = SCHED.lock();
     ensure_session(proc, &mut s);
@@ -317,7 +317,7 @@ fn switch_out(
     block: Option<(&[WaitOn], Option<u64>)>,
     preempt: bool,
 ) -> Option<(UserRegs, u64)> {
-    let mut g = CURRENT_PROC.lock();
+    let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
     let cur = g.as_mut()?;
     ensure_session(cur, &mut s);
@@ -366,7 +366,7 @@ fn block_and_retry_inner(
     // Wake siblings whose timed futex wait expired, and never sleep past
     // the earliest deadline of any sibling (parked or retrying).
     let mut deadline = deadline;
-    let spinning = CURRENT_PROC.lock().as_mut().is_some_and(|p| {
+    let spinning = cur_proc().lock().as_mut().is_some_and(|p| {
         expire_parked(p, now_ns());
         let parked = p.futex_parked.iter().filter_map(|e| e.1);
         let queued = p.runnable.iter().filter_map(|t| t.wait_deadline);
@@ -390,7 +390,7 @@ fn block_and_retry_inner(
 
 /// Park the active thread (`regs`) and resume the next runnable sibling.
 fn rotate_thread(regs: UserRegs) -> Option<SyscallAction> {
-    let mut g = CURRENT_PROC.lock();
+    let mut g = cur_proc().lock();
     let proc = g.as_mut()?;
     let next = proc.runnable.pop_front()?;
     proc.runnable.push_back(SavedThread {
@@ -470,7 +470,7 @@ pub(super) fn user_clock_ns() -> u64 {
 /// `mono_lag` of the current process (0 if none). Must not be called with
 /// `CURRENT_PROC` held.
 pub(super) fn current_mono_lag() -> u64 {
-    CURRENT_PROC.lock().as_ref().map_or(0, |p| p.mono_lag)
+    cur_proc().lock().as_ref().map_or(0, |p| p.mono_lag)
 }
 
 mod live_snapshot;
@@ -600,7 +600,7 @@ pub fn preempt_hook(regs: &UserRegs) -> Option<(UserRegs, u64)> {
             return None;
         }
     }
-    if CURRENT_PROC.try_lock().is_none() {
+    if cur_proc().try_lock().is_none() {
         return None;
     }
     switch_out(*regs, None, true)
@@ -610,7 +610,7 @@ pub fn preempt_hook(regs: &UserRegs) -> Option<(UserRegs, u64)> {
 /// cloned PML4 and runs concurrently; the parent gets the child's pid.
 pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
     let regs = hal::syscall::current_user_regs();
-    let mut g = CURRENT_PROC.lock();
+    let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
     let Some(parent) = g.as_mut() else {
         return SyscallAction::Return(-ENOSYS);
@@ -655,7 +655,7 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
 /// address space and runs first; the caller blocks until it execs or exits.
 pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
     let mut regs = hal::syscall::current_user_regs();
-    let mut g = CURRENT_PROC.lock();
+    let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
     let Some(parent) = g.as_mut() else {
         return SyscallAction::Return(-ENOSYS);
@@ -762,7 +762,7 @@ pub(super) fn exec_replace(
         ..UserRegs::default()
     };
     drop(s);
-    *CURRENT_PROC.lock() = Some(new);
+    *cur_proc().lock() = Some(new);
     SyscallAction::SwitchTask { regs, pml4 }
 }
 
@@ -779,7 +779,7 @@ fn teardown_space(task: &mut TaskMeta, resume_pml4: u64) {
 
 /// The current process exits with internal `status`.
 pub(super) fn exit_process(status: i32) -> SyscallAction {
-    let mut g = CURRENT_PROC.lock();
+    let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
     let Some(cur) = g.as_mut() else {
         return SyscallAction::Exit(status);
@@ -918,7 +918,7 @@ pub(super) fn prepare_wait(args: &SyscallArgs, want: i64, nohang: bool) -> Optio
         if let Some(a) = super::signal_interrupt(args, false) {
             return Some(a);
         }
-        let me = CURRENT_PROC.lock().as_ref().map_or(0, |p| p.pid);
+        let me = cur_proc().lock().as_ref().map_or(0, |p| p.pid);
         return Some(block_and_retry(nr, &[WaitOn::ChildOf(me)], None));
     }
     Some(r)
@@ -928,7 +928,7 @@ pub(super) fn prepare_wait(args: &SyscallArgs, want: i64, nohang: bool) -> Optio
 /// dispositions terminate it at once; caught signals are queued and wake it;
 /// ignored ones are dropped. Returns `None` if `pid` is not a parked task.
 pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
-    let mut g = CURRENT_PROC.lock();
+    let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
     let cur = g.as_mut()?;
     ensure_session(cur, &mut s);
