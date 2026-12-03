@@ -1410,6 +1410,7 @@ shootdown.
 | Harness | Property (production code) | Time |
 |---|---|---|
 | `mm::proofs::frame_lifecycle_zeroed_unique_and_tlb_safe` | Production bitmap allocator + `scrub_before_exposure` + map (token consumed by a leaf) + tenant stores/loads + unmap via `reclaim_leaf` with a symbolic shootdown ack + `try_dealloc_frame`. 2 tenants, 3 frames with arbitrary initial contents, 7 arbitrary steps (unwind 9). A frame is zero when first exposed, never issued while mapped or while a stale translation may reach it, a tenant never reads another tenant's bytes, and a frame is returned only after leaf clear + ack. Mutations: no-op scrub FAILS ("exposed a dirty frame"); ignoring `acked` in `reclaim_leaf` FAILS ("freed a frame a stale TLB may reach"). | 13 s |
+| `mm::proofs::boot_map_normalization_exact` | Production `FrameAllocator::init_from_boot_info` on a fully symbolic BootInfo (all `MAX_MEMORY_REGIONS` regions with arbitrary start/len, arbitrary count; unwind 6). Normalized regions are page-aligned, sorted, disjoint, sum consistently, and a page is in the output iff it was a whole page of usable RAM in the input: the boot-region normalizer never invents or drops RAM, so it is a sound PhysFrame mint source (P0.1). Hosted (16 GiB cap) OOMs; run on the cloud-qemu `--mem64` rk-kani runner. | 1694 s (mem64, r8i.2xlarge) |
 | `mm::proofs::bitmap_recycler_never_double_allocates` | Re-run unchanged, passes. | ~110 s |
 
 Run with `justrust verify -p hal --harness ...` on the hosted runner (Kani

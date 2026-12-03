@@ -1151,6 +1151,41 @@ pub(crate) fn dma_pin_selftest() -> Result<(), &'static str> {
         return Err("stale unpin/pin of a free frame accepted");
     }
     crate::kprintln!("[rust-kernel] P0 DMA pin: deferred free until last IOMMU revocation passed");
+    dma_user_exclusion_selftest()
+}
+
+/// Guest regression (P2.4 dmaguard): a user-claimed frame is refused for
+/// DMA, and a DMA-pinned frame is refused for user mapping, through the real
+/// `dma_pin` and `paging::map_4k_borrowed` entry points.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+fn dma_user_exclusion_selftest() -> Result<(), &'static str> {
+    use crate::dmaguard::{claim_user, Claim};
+    let u = alloc_frame().ok_or("OOM in DMA/user exclusion selftest")?;
+    if claim_user(u.addr) != Claim::Ok {
+        return Err("fresh frame refused a user claim");
+    }
+    if dma_pin(&u) {
+        return Err("dma_pin accepted a user-mapped frame");
+    }
+    dealloc_frame(u);
+
+    let d = alloc_frame().ok_or("OOM in DMA/user exclusion selftest")?;
+    if !dma_pin(&d) {
+        return Err("dma_pin refused a fresh frame");
+    }
+    if claim_user(d.addr) != Claim::Conflict {
+        return Err("user claim accepted a DMA-pinned frame");
+    }
+    const TEST_ADDR: u64 = 0x2345_7000;
+    if crate::paging::map_4k_borrowed(TEST_ADDR, &d, crate::paging::PageFlags::USER_RO).is_ok() {
+        return Err("user mapping of a DMA-pinned frame accepted");
+    }
+    let addr = d.addr;
+    dealloc_frame(d);
+    if !dma_unpin(addr) {
+        return Err("DMA/user exclusion selftest unpin failed");
+    }
+    crate::kprintln!("[rust-kernel] P2.4 dmaguard: user-mapped frame refused for DMA, DMA-pinned frame refused for user map");
     Ok(())
 }
 
