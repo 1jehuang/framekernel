@@ -96,6 +96,34 @@ fn pids_teardown(s: &mut Sched, expected: u64) {
     }
 }
 
+/// cgroup v2 `cgroup.procs` / `cgroup.threads` of the tenant cgroup as
+/// `cur` sees it: live processes (zombies have left the cgroup, as on
+/// Linux) in `cur`'s pid namespace, by the ids that namespace uses, sorted.
+pub(super) fn cgroup_members(cur: &ProcessContext) -> (Vec<i64>, Vec<i64>) {
+    let s = SCHED.lock();
+    let mut procs = Vec::new();
+    let mut threads = Vec::new();
+    let others = s.parked.values().map(|p| &p.proc);
+    for p in core::iter::once(cur).chain(others) {
+        if p.task.ns != cur.task.ns || (p.pid != cur.pid && s.zombies.iter().any(|z| z.1 == p.pid)) {
+            continue;
+        }
+        procs.push(p.vpid);
+        threads.extend(
+            p.threads
+                .threads
+                .values()
+                .filter(|t| t.state != crate::thread::ThreadState::Exited)
+                .map(|t| t.tid as i64),
+        );
+    }
+    procs.sort_unstable();
+    procs.dedup();
+    threads.sort_unstable();
+    threads.dedup();
+    (procs, threads)
+}
+
 /// Default per-session (tenant) `pids.max`.
 pub(super) const PIDS_MAX: u64 = 4096;
 
@@ -373,7 +401,8 @@ fn pick(s: &mut Sched) -> i64 {
         match s.rq.next_deadline() {
             Some(d) => {
                 // HLT through whole ticks; spin only the sub-tick remainder
-                // so short sleeps stay precise.
+                // so short sleeps stay precise. Not tenant CPU usage.
+                let t0 = hal::rng::rdtsc();
                 while now_ns() < d {
                     if d - now_ns() <= IDLE_SPIN_NS || !hal::trap::idle_until_interrupt() {
                         core::hint::spin_loop();
@@ -382,6 +411,7 @@ fn pick(s: &mut Sched) -> i64 {
                         IDLE_WAKES.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                crate::stats::idle(hal::rng::rdtsc().wrapping_sub(t0));
             }
             None => {
                 s.rq.wake_all();

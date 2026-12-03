@@ -118,12 +118,26 @@ pub fn exit((d, t0): (usize, u64)) -> u64 {
 
 static USER_CYC: AtomicU64 = AtomicU64::new(0);
 
+/// cgroup v2 `cpu.stat` accounting of the running tenant, in TSC cycles:
+/// Ring 3 time, kernel time (syscalls + faults, exclusive), and the part of
+/// that kernel time the CPU sat idle waiting (scheduler halt/spin with
+/// nothing runnable). Unlike the workload profile these are only cleared at
+/// tenant launch ([`cpu_reset`]), so they are monotonic for billing.
+/// Ring 3 time is live: tenant wall time since launch minus kernel time,
+/// so a reader mid-run (a billing poll) sees user time still accruing.
+/// Interrupt handling between syscalls lands in user time, as tick-based
+/// Linux accounting charges it to the interrupted context.
+static CPU_START: AtomicU64 = AtomicU64::new(0);
+static CPU_KERN: AtomicU64 = AtomicU64::new(0);
+static CPU_IDLE: AtomicU64 = AtomicU64::new(0);
+
 /// Run Ring 3 (`enter_user_mode`) and charge its exclusive time as user time.
 #[inline]
 pub fn user<R>(f: impl FnOnce() -> R) -> R {
     let frame = enter();
     let r = f();
-    USER_CYC.fetch_add(exit(frame), Relaxed);
+    let cyc = exit(frame);
+    USER_CYC.fetch_add(cyc, Relaxed);
     r
 }
 
@@ -132,12 +146,105 @@ pub fn syscall(nr: u64, cycles: u64) {
     let i = (nr as usize).min(NSYS - 1);
     SYS_COUNT[i].fetch_add(1, Relaxed);
     SYS_CYC[i].fetch_add(cycles, Relaxed);
+    CPU_KERN.fetch_add(cycles, Relaxed);
 }
 
 #[inline]
 pub fn fault(kind: Fault, cycles: u64) {
     FAULT_COUNT[kind as usize].fetch_add(1, Relaxed);
     FAULT_CYC[kind as usize].fetch_add(cycles, Relaxed);
+    CPU_KERN.fetch_add(cycles, Relaxed);
+}
+
+/// Idle-wait cycles inside a syscall (nothing runnable): not CPU usage.
+#[inline]
+pub fn idle(cycles: u64) {
+    CPU_IDLE.fetch_add(cycles, Relaxed);
+}
+
+/// A new tenant cgroup starts at zero usage and the default weight.
+pub fn cpu_reset() {
+    CPU_KERN.store(0, Relaxed);
+    CPU_IDLE.store(0, Relaxed);
+    CPU_START.store(hal::rng::rdtsc(), Relaxed);
+    CPU_WEIGHT.store(CPU_WEIGHT_DFL, Relaxed);
+}
+
+/// cgroup v2 `cpu.weight` (Linux `CGROUP_WEIGHT_{MIN,DFL,MAX}`). Recorded
+/// for the control plane; one tenant runs per host session, so it has no
+/// sibling to be weighted against yet.
+const CPU_WEIGHT_DFL: u64 = 100;
+static CPU_WEIGHT: AtomicU64 = AtomicU64::new(CPU_WEIGHT_DFL);
+
+pub fn cpu_weight() -> u64 {
+    CPU_WEIGHT.load(Relaxed)
+}
+
+/// Linux `cpu_weight_write_u64` + kernfs parsing: a decimal in 1..=10000
+/// (surrounding whitespace allowed), else `ERANGE`; non-numbers `EINVAL`.
+pub fn parse_cpu_weight(src: &[u8]) -> Result<u64, i64> {
+    let s = core::str::from_utf8(src).map_err(|_| -22)?.trim();
+    let w: u64 = s.parse().map_err(|_| -22)?;
+    if (1..=10_000).contains(&w) { Ok(w) } else { Err(-34) }
+}
+
+pub fn set_cpu_weight(w: u64) {
+    CPU_WEIGHT.store(w, Relaxed);
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_weight_parses_like_linux() {
+        assert_eq!(parse_cpu_weight(b"100\n"), Ok(100));
+        assert_eq!(parse_cpu_weight(b"1"), Ok(1));
+        assert_eq!(parse_cpu_weight(b"10000\n"), Ok(10_000));
+        assert_eq!(parse_cpu_weight(b"0\n"), Err(-34));
+        assert_eq!(parse_cpu_weight(b"10001"), Err(-34));
+        assert_eq!(parse_cpu_weight(b"max"), Err(-22));
+        assert_eq!(parse_cpu_weight(b"-5"), Err(-22));
+    }
+
+    /// Golden: the key sequence of Linux 7.2 `cpu.stat` in a cgroup with the
+    /// cpu controller (captured from the host), and usage = user + system.
+    #[test]
+    fn cpu_stat_matches_linux_layout() {
+        let t = render_cpu_stat(7, 5);
+        let keys: alloc::vec::Vec<&str> =
+            t.lines().map(|l| l.split(' ').next().unwrap()).collect();
+        assert_eq!(
+            keys,
+            [
+                "usage_usec", "user_usec", "system_usec", "nice_usec",
+                "core_sched.force_idle_usec", "nr_periods", "nr_throttled",
+                "throttled_usec", "nr_bursts", "burst_usec"
+            ]
+        );
+        assert!(t.starts_with("usage_usec 12\nuser_usec 7\nsystem_usec 5\n"));
+        assert!(t.ends_with("burst_usec 0\n") && t.lines().all(|l| l.split(' ').count() == 2));
+    }
+}
+
+/// `(user, system)` cycles: system excludes idle waits.
+pub fn cpu_usage_cycles() -> (u64, u64) {
+    let kern = CPU_KERN.load(Relaxed);
+    let wall = hal::rng::rdtsc().wrapping_sub(CPU_START.load(Relaxed));
+    (wall.saturating_sub(kern), kern.saturating_sub(CPU_IDLE.load(Relaxed)))
+}
+
+/// Linux `cpu.stat` text for `(user, system)` microseconds (cgroup with the
+/// cpu controller enabled; key order as Linux 6.x/7.x prints it). No CFS
+/// bandwidth limit or burst exists, so those counters are zero, as on Linux
+/// without `cpu.max`.
+pub fn render_cpu_stat(user_usec: u64, system_usec: u64) -> alloc::string::String {
+    alloc::format!(
+        "usage_usec {}\nuser_usec {user_usec}\nsystem_usec {system_usec}\nnice_usec 0\n\
+         core_sched.force_idle_usec 0\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\n\
+         nr_bursts 0\nburst_usec 0\n",
+        user_usec + system_usec
+    )
 }
 
 #[inline]
@@ -156,6 +263,8 @@ pub fn reset() {
         a.store(0, Relaxed);
     }
     USER_CYC.store(0, Relaxed);
+    // Each workload launch is a fresh tenant cgroup.
+    cpu_reset();
     DEPTH.store(0, Relaxed);
     for a in FAULT_COUNT.iter().chain(FAULT_CYC.iter()).chain(CTR.iter()) {
         a.store(0, Relaxed);

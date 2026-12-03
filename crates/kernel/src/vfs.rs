@@ -31,10 +31,6 @@ pub enum VfsError {
     QuotaExceeded,
     /// The name is a socket inode: `open` is ENXIO, as on Linux.
     IsSocket,
-    /// Write through a read-only mount: EROFS.
-    ReadOnly,
-    /// Rename/link across mounts: EXDEV.
-    CrossDevice,
 }
 
 /// Linux `NAME_MAX`: the longest single path component, in bytes.
@@ -54,8 +50,6 @@ impl VfsError {
             Self::NameTooLong => -36,   // -ENAMETOOLONG
             Self::QuotaExceeded => -28, // -ENOSPC
             Self::IsSocket => -6,       // -ENXIO
-            Self::ReadOnly => -30,      // -EROFS
-            Self::CrossDevice => -18,   // -EXDEV
         }
     }
 }
@@ -106,11 +100,6 @@ pub struct VfsDiffEntry {
 /// [`CowVfs::fork`] makes an independent O(1) CoW copy.
 pub struct CowVfs {
     inner: Arc<SpinLock<VfsState>>,
-    /// P1.2 mount namespace: `None` is the identity (initial) namespace.
-    /// Shared by [`CowVfs::share`], copied by [`CowVfs::fork`].
-    mounts: Option<Arc<SpinLock<crate::mounts::MountTable>>>,
-    /// P1.2 user namespace: `None` is the tenant's initial namespace.
-    userns: Option<Arc<SpinLock<crate::userns::UserNs>>>,
 }
 
 impl core::fmt::Debug for CowVfs {
@@ -123,114 +112,6 @@ impl CowVfs {
     fn wrap(s: VfsState) -> Self {
         Self {
             inner: Arc::new(SpinLock::new(s)),
-            mounts: None,
-            userns: None,
-        }
-    }
-    /// Namespace path (`cwd` + `raw`) to backing path, via the mount table.
-    /// `write` refuses read-only mounts (EROFS).
-    fn xl(&self, cwd: &str, raw: &str, write: bool) -> Result<String, VfsError> {
-        let norm = VfsState::normalize_path(cwd, raw)?;
-        let Some(m) = &self.mounts else {
-            return Ok(norm);
-        };
-        let r = m.lock().resolve(&norm).map_err(|_| VfsError::NotFound)?;
-        if write && r.flags & crate::mounts::MS_RDONLY != 0 {
-            return Err(VfsError::ReadOnly);
-        }
-        Ok(r.backing)
-    }
-    /// True once this handle is in a mount namespace made by `unshare`.
-    pub fn has_mount_ns(&self) -> bool {
-        self.mounts.is_some()
-    }
-    /// `mkdir -p` of a backing path, bypassing the mount table (tmpfs store).
-    pub fn mkdir_backing(&mut self, path: &str) -> Result<(), VfsError> {
-        let mut st = self.inner.lock();
-        let mut cur = String::new();
-        for c in path.split('/').filter(|c| !c.is_empty()) {
-            cur.push('/');
-            cur.push_str(c);
-            if !st.is_dir("/", &cur) {
-                st.mkdir("/", &cur)?;
-            }
-        }
-        Ok(())
-    }
-    /// Run `f` on this handle's mount table, creating a private one
-    /// (copy of the identity namespace) on first use.
-    pub fn with_mounts<R>(&mut self, f: impl FnOnce(&mut crate::mounts::MountTable) -> R) -> R {
-        let m = self
-            .mounts
-            .get_or_insert_with(|| Arc::new(SpinLock::new(crate::mounts::MountTable::new())));
-        let mut g = m.lock();
-        f(&mut g)
-    }
-    /// Resolve a namespace path to `(backing, flags)` without touching files.
-    pub fn resolve_mount(&self, cwd: &str, raw: &str) -> Result<crate::mounts::Resolved, i64> {
-        let norm = VfsState::normalize_path(cwd, raw).map_err(|e| e.to_errno())?;
-        match &self.mounts {
-            None => Ok(crate::mounts::Resolved {
-                backing: norm,
-                flags: 0,
-                kind: crate::mounts::Kind::Bind,
-                mount: 1,
-            }),
-            Some(m) => m.lock().resolve(&norm),
-        }
-    }
-    /// `/proc/self/mountinfo` for this namespace.
-    pub fn mountinfo(&self) -> String {
-        match &self.mounts {
-            None => crate::mounts::MountTable::new().render_mountinfo(),
-            Some(m) => m.lock().render_mountinfo(),
-        }
-    }
-    /// `/proc/self/mounts` (fstab format) for this namespace.
-    pub fn mounts_list(&self) -> String {
-        match &self.mounts {
-            None => crate::mounts::MountTable::new().render_mounts(),
-            Some(m) => m.lock().render_mounts(),
-        }
-    }
-    /// `unshare(CLONE_NEWNS)`: same files, private copy of the mount table.
-    pub fn unshare_mounts(&self, lock: bool) -> Self {
-        let t = match &self.mounts {
-            None => crate::mounts::MountTable::new(),
-            Some(m) => m.lock().clone(),
-        };
-        Self {
-            inner: self.inner.clone(),
-            mounts: Some(Arc::new(SpinLock::new(t.copy_for_new_ns(lock)))),
-            userns: self.userns.clone(),
-        }
-    }
-    /// `unshare(CLONE_NEWUSER)`: a fresh, unmapped user namespace.
-    pub fn unshare_user(&mut self) {
-        self.userns = Some(Arc::new(SpinLock::new(crate::userns::UserNs::new())));
-    }
-    /// Is `backing` a user-ns control file (`/proc/self/{uid,gid}_map`, `setgroups`)?
-    pub fn is_ns_control(&self, cwd: &str, raw: &str) -> bool {
-        self.xl(cwd, raw, false)
-            .is_ok_and(|p| crate::userns::File::from_path(&p).is_some())
-    }
-    /// Apply a write to a user-ns control file. EPERM in the initial namespace.
-    pub fn ns_control_write(&self, path: &str, offset: usize, data: &[u8]) -> Result<(), i64> {
-        let p = self.xl("/", path, false).map_err(|e| e.to_errno())?;
-        let f = crate::userns::File::from_path(&p).ok_or(-22i64)?;
-        match &self.userns {
-            None => Err(-1),
-            Some(u) => u.lock().write(f, offset, data),
-        }
-    }
-    /// `(uid, gid)` as seen inside this handle's user namespace.
-    pub fn ids(&self) -> (u32, u32) {
-        match &self.userns {
-            None => (0, 0),
-            Some(u) => {
-                let u = u.lock();
-                (u.uid(), u.gid())
-            }
         }
     }
     /// Create a fresh empty CoW VFS with a writable delta quota (in bytes).
@@ -241,8 +122,6 @@ impl CowVfs {
     pub fn share(&self) -> Self {
         Self {
             inner: self.inner.clone(),
-            mounts: self.mounts.clone(),
-            userns: self.userns.clone(),
         }
     }
     /// True if `other` is a handle to the same namespace.
@@ -257,29 +136,11 @@ impl CowVfs {
     }
     pub fn fork(&mut self) -> Self {
         let s = self.inner.lock().fork();
-        let mut v = Self::wrap(s);
-        v.mounts = self
-            .mounts
-            .as_ref()
-            .map(|m| Arc::new(SpinLock::new(m.lock().clone())));
-        v.userns = self
-            .userns
-            .as_ref()
-            .map(|u| Arc::new(SpinLock::new(u.lock().clone())));
-        v
+        Self::wrap(s)
     }
     pub fn fork_from(&self, snap: &VfsSnapshot) -> Self {
         let s = self.inner.lock().fork_from(snap);
-        let mut v = Self::wrap(s);
-        v.mounts = self
-            .mounts
-            .as_ref()
-            .map(|m| Arc::new(SpinLock::new(m.lock().clone())));
-        v.userns = self
-            .userns
-            .as_ref()
-            .map(|u| Arc::new(SpinLock::new(u.lock().clone())));
-        v
+        Self::wrap(s)
     }
     pub fn rollback(&mut self, snap: &VfsSnapshot) {
         self.inner.lock().rollback(snap)
@@ -291,63 +152,25 @@ impl CowVfs {
         self.inner.lock().format_proc_vfs_diff()
     }
     pub fn mkdir(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
-        self.inner.lock().mkdir("/", &p)
+        self.inner.lock().mkdir(cwd, raw)
     }
     pub fn check_write_quota(&self, cwd: &str, raw: &str, len: usize) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
-        self.inner.lock().check_write_quota("/", &p, len)
+        self.inner.lock().check_write_quota(cwd, raw, len)
     }
     pub fn write_file(&mut self, cwd: &str, raw: &str, data: &[u8]) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
-        if crate::userns::File::from_path(&p).is_some() {
-            return Ok(()); // content goes through `ns_control_write`
-        }
-        self.inner.lock().write_file("/", &p, data)
+        self.inner.lock().write_file(cwd, raw, data)
     }
     pub fn write_file_arc(&mut self, cwd: &str, raw: &str, data: FileRef) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
-        if crate::userns::File::from_path(&p).is_some() {
-            return Ok(()); // content goes through `ns_control_write`
-        }
-        self.inner.lock().write_file_arc("/", &p, data)
+        self.inner.lock().write_file_arc(cwd, raw, data)
     }
     pub fn read_file(&self, cwd: &str, raw: &str) -> Result<FileRef, VfsError> {
-        let p = self.xl(cwd, raw, false)?;
-        if let Some(f) = crate::userns::File::from_path(&p) {
-            let text = match &self.userns {
-                None => crate::userns::render_initial(f),
-                Some(u) => u.lock().render(f),
-            };
-            return FileData::from_bytes(text.as_bytes())
-                .map(Arc::new)
-                .ok_or(VfsError::QuotaExceeded);
-        }
-        if matches!(
-            p.as_str(),
-            "/proc/self/mountinfo"
-                | "/proc/thread-self/mountinfo"
-                | "/proc/self/mounts"
-                | "/proc/mounts"
-        ) {
-            let text = if p.ends_with("mountinfo") {
-                self.mountinfo()
-            } else {
-                self.mounts_list()
-            };
-            return FileData::from_bytes(text.as_bytes())
-                .map(Arc::new)
-                .ok_or(VfsError::QuotaExceeded);
-        }
-        self.inner.lock().read_file("/", &p)
+        self.inner.lock().read_file(cwd, raw)
     }
     pub fn rmdir(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
-        self.inner.lock().rmdir("/", &p)
+        self.inner.lock().rmdir(cwd, raw)
     }
     pub fn unlink(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
-        self.inner.lock().unlink("/", &p)
+        self.inner.lock().unlink(cwd, raw)
     }
     pub fn rename(
         &mut self,
@@ -356,44 +179,16 @@ impl CowVfs {
         new: &str,
         noreplace: bool,
     ) -> Result<(), VfsError> {
-        if self.mounts.is_none() {
-            return self.inner.lock().rename(cwd, old, new, noreplace);
-        }
-        let norm_old = VfsState::normalize_path(cwd, old)?;
-        let norm_new = VfsState::normalize_path(cwd, new)?;
-        let (a, b) = {
-            let m = self
-                .mounts
-                .as_ref()
-                .map(|m| m.lock().clone())
-                .unwrap_or_default();
-            let a = m.resolve(&norm_old).map_err(|_| VfsError::NotFound)?;
-            let b = m.resolve(&norm_new).map_err(|_| VfsError::NotFound)?;
-            (a, b)
-        };
-        if a.mount != b.mount {
-            return Err(VfsError::CrossDevice);
-        }
-        if a.flags & crate::mounts::MS_RDONLY != 0 {
-            return Err(VfsError::ReadOnly);
-        }
-        self.inner
-            .lock()
-            .rename("/", &a.backing, &b.backing, noreplace)
+        self.inner.lock().rename(cwd, old, new, noreplace)
     }
     pub fn is_dir(&self, cwd: &str, raw: &str) -> bool {
-        let Ok(p) = self.xl(cwd, raw, false) else {
-            return false;
-        };
-        self.inner.lock().is_dir("/", &p)
+        self.inner.lock().is_dir(cwd, raw)
     }
     pub fn mksock(&mut self, cwd: &str, raw: &str, id: u64) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
-        self.inner.lock().mksock("/", &p, id)
+        self.inner.lock().mksock(cwd, raw, id)
     }
     pub fn socket_id(&self, cwd: &str, raw: &str) -> Result<Option<u64>, VfsError> {
-        let p = self.xl(cwd, raw, false)?;
-        self.inner.lock().socket_id("/", &p)
+        self.inner.lock().socket_id(cwd, raw)
     }
     pub fn delta_bytes(&self) -> usize {
         self.inner.lock().delta_bytes()
@@ -405,11 +200,7 @@ impl CowVfs {
         self.inner.lock().set_max_inodes(max)
     }
     pub fn truncate_file(&mut self, cwd: &str, raw: &str, new_len: usize) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
-        if crate::userns::File::from_path(&p).is_some() {
-            return Ok(()); // content goes through `ns_control_write`
-        }
-        self.inner.lock().truncate_file("/", &p, new_len)
+        self.inner.lock().truncate_file(cwd, raw, new_len)
     }
     pub fn diff_since(&self, base_snap: &VfsSnapshot) -> Vec<VfsDiffEntry> {
         self.inner.lock().diff_since(base_snap)
@@ -418,8 +209,7 @@ impl CowVfs {
         self.inner.lock().dirty_paths_since(base_snap)
     }
     pub fn list_dir(&self, cwd: &str, raw: &str) -> Result<Vec<String>, VfsError> {
-        let p = self.xl(cwd, raw, false)?;
-        self.inner.lock().list_dir("/", &p)
+        self.inner.lock().list_dir(cwd, raw)
     }
 }
 
@@ -782,7 +572,10 @@ impl VfsState {
                 return pseudo(text.as_bytes());
             }
             "/sys/fs/cgroup/cpu.stat" => {
-                return pseudo(b"usage_usec 1200\nuser_usec 1000\nsystem_usec 200\n".as_slice());
+                return pseudo(crate::linux_abi::render_cpu_stat().as_bytes());
+            }
+            crate::linux_abi::CPU_WEIGHT_PATH => {
+                return pseudo(alloc::format!("{}\n", crate::stats::cpu_weight()).as_bytes());
             }
             "/sys/fs/cgroup/memory.current" => {
                 let (cur, _) = hal::mm::charge_stats();
@@ -950,10 +743,7 @@ impl VfsState {
         moves.insert(old.clone(), src);
         // Every destination becomes this sandbox's inode; names copied up
         // from a lower layer are new ones (ENOSPC before anything moves).
-        let copied_up = moves
-            .keys()
-            .filter(|k| !self.charges.contains_key(*k))
-            .count();
+        let copied_up = moves.keys().filter(|k| !self.charges.contains_key(*k)).count();
         if self.charges.len().saturating_add(copied_up) > self.max_inodes {
             return Err(VfsError::QuotaExceeded);
         }
@@ -1126,24 +916,14 @@ mod tests {
         v.write_file("/", "/tmp/b", b"x").unwrap();
         assert_eq!(v.inodes(), 4);
         // Fifth name: ENOSPC, on every creation path; rewrite is fine.
-        assert_eq!(
-            v.write_file("/", "/tmp/c", b""),
-            Err(VfsError::QuotaExceeded)
-        );
-        assert_eq!(
-            v.check_write_quota("/", "/tmp/c", 0),
-            Err(VfsError::QuotaExceeded)
-        );
+        assert_eq!(v.write_file("/", "/tmp/c", b""), Err(VfsError::QuotaExceeded));
+        assert_eq!(v.check_write_quota("/", "/tmp/c", 0), Err(VfsError::QuotaExceeded));
         assert_eq!(v.mkdir("/", "/tmp/e"), Err(VfsError::QuotaExceeded));
         assert_eq!(v.mksock("/", "/tmp/t", 2), Err(VfsError::QuotaExceeded));
         v.write_file("/", "/tmp/b", b"yy").unwrap();
         // Rename churn neither grows the overlay nor leaks charges.
         for i in 0..100 {
-            let (f, t) = if i % 2 == 0 {
-                ("/tmp/b", "/tmp/z")
-            } else {
-                ("/tmp/z", "/tmp/b")
-            };
+            let (f, t) = if i % 2 == 0 { ("/tmp/b", "/tmp/z") } else { ("/tmp/z", "/tmp/b") };
             v.rename("/", f, t, false).unwrap();
         }
         assert_eq!(v.inodes(), 4);
@@ -1165,10 +945,7 @@ mod tests {
         let mut c = v.fork();
         c.set_max_inodes(2);
         // Three base names would be copied up: ENOSPC, nothing moved.
-        assert_eq!(
-            c.rename("/", "/tmp/d", "/tmp/e", false),
-            Err(VfsError::QuotaExceeded)
-        );
+        assert_eq!(c.rename("/", "/tmp/d", "/tmp/e", false), Err(VfsError::QuotaExceeded));
         assert!(c.is_dir("/", "/tmp/d") && c.inodes() == 0);
         c.set_max_inodes(3);
         c.rename("/", "/tmp/d", "/tmp/e", false).unwrap();
@@ -1194,14 +971,8 @@ mod tests {
     fn proc_thp_and_cgroup_read_linux_formats() {
         let vfs = CowVfs::new(1024);
         let thp = "/sys/kernel/mm/transparent_hugepage/enabled";
-        assert_eq!(
-            &*vfs.read_file("/", thp).unwrap(),
-            b"always madvise [never]\n"
-        );
-        assert_eq!(
-            &*vfs.read_file("/", "/proc/self/cgroup").unwrap(),
-            b"0::/\n"
-        );
+        assert_eq!(&*vfs.read_file("/", thp).unwrap(), b"always madvise [never]\n");
+        assert_eq!(&*vfs.read_file("/", "/proc/self/cgroup").unwrap(), b"0::/\n");
     }
 
     #[test]

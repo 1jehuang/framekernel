@@ -145,7 +145,11 @@ pub fn is_under_bytes(path: &[u8], prefix: &[u8]) -> bool {
 /// `path` with component prefix `prefix` removed ("" when equal).
 fn strip<'a>(path: &'a str, prefix: &str) -> &'a str {
     if prefix == "/" {
-        if path == "/" { "" } else { path }
+        if path == "/" {
+            ""
+        } else {
+            path
+        }
     } else {
         &path[prefix.len()..]
     }
@@ -364,25 +368,6 @@ impl MountTable {
         Ok(())
     }
 
-    /// `mount(src, target, NULL, MS_MOVE, NULL)`: move the mount at `src`
-    /// (and its subtree) to `target`.
-    pub fn move_mount(&mut self, src: &str, target: &str) -> Result<(), i64> {
-        let i = self.mount_at(src).ok_or(-EINVAL)?;
-        if i == 0 || self.mounts[i].locked || is_under(target, src) {
-            return Err(-EINVAL);
-        }
-        let id = self.mounts[i].id;
-        let sub = self.descendants(id);
-        let parent = self.mounts[self.covering(target)].id;
-        for m in &mut self.mounts {
-            if m.id == id || sub.contains(&m.id) {
-                m.target = join_under(target, strip(&m.target, src));
-            }
-        }
-        self.mounts[i].parent = parent;
-        Ok(())
-    }
-
     /// `umount2(target, flags)`.
     pub fn umount(&mut self, target: &str, flags: u64) -> Result<(), i64> {
         if flags & !(MNT_DETACH | MNT_FORCE | MNT_EXPIRE | UMOUNT_NOFOLLOW) != 0 {
@@ -473,30 +458,6 @@ impl MountTable {
             }
         }
         t
-    }
-
-    /// Linux `/proc/self/mounts`.
-    pub fn render_mounts(&self) -> String {
-        let mut s = String::new();
-        for m in &self.mounts {
-            let fs = match m.kind {
-                Kind::Bind => "rkfs",
-                Kind::Proc => "proc",
-                Kind::Tmpfs => "tmpfs",
-            };
-            let mut o = String::from(if m.flags & MS_RDONLY != 0 { "ro" } else { "rw" });
-            for (bit, name) in [
-                (MS_NOSUID, ",nosuid"),
-                (MS_NODEV, ",nodev"),
-                (MS_NOEXEC, ",noexec"),
-            ] {
-                if m.flags & bit != 0 {
-                    o.push_str(name);
-                }
-            }
-            s.push_str(&format!("{} {} {} {} 0 0\n", fs, m.target, fs, o));
-        }
-        s
     }
 
     /// Linux `/proc/self/mountinfo`.

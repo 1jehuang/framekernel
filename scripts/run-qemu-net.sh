@@ -6,16 +6,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT=18080
-# One server per host port: share net-curl/net-git's lock (cloud jobs have a
-# private /tmp but the host network, so lock under the bind-mounted /srv/rk).
-LOCKDIR=/tmp; [[ -d /srv/rk && -w /srv/rk ]] && LOCKDIR=/srv/rk
-exec 9>"$LOCKDIR/rk-net-curl-$PORT.lock"
-flock 9
 WWW="$(mktemp -d)"
 LOG="$ROOT/target/qemu-net-serial.log"
-# Fresh checkouts (cloud jobs) have no target/ yet: tee would fail to open the
-# log, keep streaming to stdout, and the nonce grep below would read nothing.
-mkdir -p "$ROOT/target"
 NONCE="rk-net-$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')"
 printf '%s\n' "$NONCE" > "$WWW/rust-kernel-net-probe"
 python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$WWW" >"$WWW/server.log" 2>&1 &

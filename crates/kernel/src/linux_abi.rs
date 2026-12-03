@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use hal::mm::{self, SpinLock};
 use hal::paging::{self, PageFlags};
 use hal::syscall::{self, SyscallAction, SyscallArgs};
-use hal::{PAGE_SIZE, uaccess};
+use hal::{uaccess, PAGE_SIZE};
 
 use crate::filedata::FileData;
 use crate::rng::SandboxRng;
@@ -1382,6 +1382,21 @@ impl ProcessContext {
     /// this so Linux read-after-write semantics hold on all paths, not only
     /// those routed via `dispatch`'s flush-on-observe rule.
     fn file_data(&self, cwd: &str, raw: &str) -> Result<FileRef, crate::vfs::VfsError> {
+        // Per-reader cgroup membership files: need the caller's pid namespace.
+        if raw.ends_with("cgroup.procs") || raw.ends_with("cgroup.threads") {
+            let path = CowVfs::normalize_path(cwd, raw)?;
+            if path == CGROUP_PROCS_PATH || path == CGROUP_THREADS_PATH {
+                let (procs, threads) = tasks::cgroup_members(self);
+                let ids = if path == CGROUP_PROCS_PATH { procs } else { threads };
+                let mut text = String::new();
+                for id in ids {
+                    text.push_str(&alloc::format!("{id}\n"));
+                }
+                let data = FileData::from_bytes(text.as_bytes())
+                    .ok_or(crate::vfs::VfsError::QuotaExceeded)?;
+                return Ok(Arc::new(data));
+            }
+        }
         if let Some((wpath, buf)) = self.wbuf.as_ref() {
             if CowVfs::normalize_path(cwd, raw).is_ok_and(|p| p == *wpath) {
                 // O(pages) refcount bumps; pages stay shared until rewritten.
@@ -1401,15 +1416,27 @@ impl ProcessContext {
     /// Write `src` at `offset` of regular file `path` through the write-back
     /// buffer, enforcing the VFS delta quota before growing. Returns the end offset.
     fn buffered_write(&mut self, path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
-        if self.vfs.is_ns_control("/", path) {
-            self.vfs.ns_control_write(path, offset, src)?;
-            return offset.checked_add(src.len()).ok_or(-EINVAL);
-        }
         if path == FILE_MAX_PATH {
             let s = core::str::from_utf8(src).map_err(|_| -EINVAL)?;
             let n: u64 = s.trim().parse().map_err(|_| -EINVAL)?;
             // The tenant may lower its own limit, never lift the ceiling.
             KOBJS.set_max(n.min(FILE_MAX));
+            return offset.checked_add(src.len()).ok_or(-EINVAL);
+        }
+        if path == CPU_WEIGHT_PATH {
+            crate::stats::set_cpu_weight(crate::stats::parse_cpu_weight(src)?);
+            return offset.checked_add(src.len()).ok_or(-EINVAL);
+        }
+        if path == CGROUP_PROCS_PATH || path == CGROUP_THREADS_PATH {
+            // Migrating into the tenant's only cgroup: a member is already
+            // there (no-op); anything else is not visible (ESRCH).
+            let s = core::str::from_utf8(src).map_err(|_| -EINVAL)?;
+            let id: i64 = s.trim().parse().map_err(|_| -EINVAL)?;
+            let (procs, threads) = tasks::cgroup_members(self);
+            let set = if path == CGROUP_PROCS_PATH { procs } else { threads };
+            if id != 0 && !set.contains(&id) {
+                return Err(-crate::proc::ESRCH);
+            }
             return offset.checked_add(src.len()).ok_or(-EINVAL);
         }
         if path == PIDS_MAX_PATH {
@@ -1463,13 +1490,13 @@ impl ProcessContext {
         user_ptr: u64,
         len: usize,
     ) -> Result<usize, i64> {
-        if path == MEMORY_MAX_PATH
-            || path == PIDS_MAX_PATH
-            || path == FILE_MAX_PATH
-            || self.vfs.is_ns_control("/", path)
+        if [MEMORY_MAX_PATH, PIDS_MAX_PATH, FILE_MAX_PATH, CPU_WEIGHT_PATH]
+            .contains(&path)
+            || path == CGROUP_PROCS_PATH
+            || path == CGROUP_THREADS_PATH
         {
             // Control file: tiny write, parse it instead of buffering.
-            let mut kbuf = [0u8; 256];
+            let mut kbuf = [0u8; 32];
             let src = kbuf.get_mut(..len).ok_or(-EINVAL)?;
             self.copy_in(user_ptr, src)?;
             return self.buffered_write(path, offset, src);
@@ -1680,8 +1707,7 @@ impl ProcessContext {
             SYS_SENDFILE => self.sys_sendfile(args.a1 as usize, args.a2 as usize, args.a3, args.a4),
             SYS_COPY_FILE_RANGE => self.sys_copy_file_range(&args),
             SYS_SPLICE => self.sys_splice(&args),
-            SYS_GETUID | SYS_GETEUID => self.vfs.ids().0 as i64,
-            SYS_GETGID | SYS_GETEGID => self.vfs.ids().1 as i64,
+            SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
             SYS_GETPPID | SYS_GETPGRP | SYS_SETSID => self.pid,
             SYS_SETPGID | SYS_FLOCK | SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN
             | SYS_UTIMENSAT => 0,
@@ -1734,9 +1760,7 @@ impl ProcessContext {
                 self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32, args.a4)
             }
             // epoll_pwait: the sigmask (a5) is not applied during the wait.
-            SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
-                self.sys_epoll_wait(args.a1 as usize, args.a2, args.a3 as usize)
-            }
+            SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => self.sys_epoll_wait(args.a1 as usize, args.a2, args.a3 as usize),
             SYS_UNAME => self.sys_uname(args.a1),
             SYS_TRUNCATE => self.sys_truncate(args.a1, args.a2 as usize),
             SYS_FTRUNCATE => self.sys_ftruncate(args.a1 as usize, args.a2 as usize),
@@ -1759,9 +1783,6 @@ impl ProcessContext {
             SYS_FACCESSAT | SYS_FACCESSAT2 => self.sys_access(args.a2),
             SYS_CLOSE_RANGE => self.sys_close_range(args.a1 as usize, args.a2 as usize),
             SYS_UNSHARE => self.sys_unshare(args.a1),
-            SYS_MOUNT => self.sys_mount(args.a1, args.a2, args.a3, args.a4),
-            SYS_UMOUNT2 => self.sys_umount2(args.a1, args.a2),
-            SYS_PIVOT_ROOT => self.sys_pivot_root(args.a1, args.a2),
             SYS_PIPE2 => self.sys_pipe2(args.a1, args.a2),
             SYS_RENAMEAT | SYS_RENAMEAT2 => self.sys_renameat2(
                 args.a1 as i64,
@@ -3556,15 +3577,10 @@ impl ProcessContext {
         if (flags & !(CLONE_NEWNS | CLONE_NEWUSER)) != 0 {
             return -EINVAL;
         }
-        if (flags & CLONE_NEWUSER) != 0 {
-            self.vfs.unshare_user();
-        }
         if (flags & CLONE_NEWNS) != 0 {
-            // New mount namespace: same files, private copy of the mount
-            // table (Linux: MS_SHARED copies become slaves). Mounts copied
-            // into a new user namespace are locked (MNT_LOCKED).
+            // Isolate mount namespace via O(1) CoW VFS fork.
             self.flush_wbuf();
-            self.vfs = self.vfs.unshare_mounts((flags & CLONE_NEWUSER) != 0);
+            self.vfs = self.vfs.fork();
         }
         0
     }
@@ -4788,16 +4804,14 @@ fn truncated_slot(fds: &[Option<FdEntry>]) -> bool {
 }
 
 mod inet_sys;
-mod mount_sys;
 mod tasks;
 mod unix_sys;
 pub(crate) use inet_sys::attach_external as attach_external_nic;
 pub(crate) use inet_sys::external_dns;
 pub(crate) use inet_sys::nic_poll_arms;
-use mount_sys::{SYS_MOUNT, SYS_PIVOT_ROOT, SYS_UMOUNT2};
-pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
 pub(crate) use tasks::{idle_spins, idle_wakes};
 pub use tasks::{preempt_hook, sched_counters};
+pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
 
 /// The process running on each CPU (SMP: indexed by `hal::percpu::cpu_id`).
 static CURRENT_PROCS: [SpinLock<Option<ProcessContext>>; hal::percpu::MAX_CPUS] =
@@ -5062,6 +5076,16 @@ pub(crate) static MEMCG_OOM_KILLS: core::sync::atomic::AtomicU64 =
 
 pub(crate) const MEMORY_MAX_PATH: &str = "/sys/fs/cgroup/memory.max";
 pub(crate) const PIDS_MAX_PATH: &str = "/sys/fs/cgroup/pids.max";
+pub(crate) const CPU_WEIGHT_PATH: &str = "/sys/fs/cgroup/cpu.weight";
+pub(crate) const CGROUP_PROCS_PATH: &str = "/sys/fs/cgroup/cgroup.procs";
+pub(crate) const CGROUP_THREADS_PATH: &str = "/sys/fs/cgroup/cgroup.threads";
+
+/// The tenant cgroup's `cpu.stat`: Ring 3 and non-idle kernel time.
+pub(crate) fn render_cpu_stat() -> String {
+    let (u, s) = crate::stats::cpu_usage_cycles();
+    let us = |c: u64| crate::clock::tsc_to_ns(c) / 1000;
+    crate::stats::render_cpu_stat(us(u), us(s))
+}
 
 /// Parse a cgroup v2 `pids.max` write: `max` or a task count.
 pub(crate) fn parse_pids_max(src: &[u8]) -> Option<u64> {
@@ -5692,11 +5716,7 @@ fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
             // Linux: valid clocks without an nsleep op (THREAD_CPUTIME,
             // MONOTONIC_RAW, *_COARSE) fail EOPNOTSUPP; unknown ids EINVAL.
             if args.nr == SYS_CLOCK_NANOSLEEP && !matches!(args.a1, 0 | 1 | 7) {
-                let e = if matches!(args.a1, 3..=6) {
-                    EOPNOTSUPP
-                } else {
-                    EINVAL
-                };
+                let e = if matches!(args.a1, 3..=6) { EOPNOTSUPP } else { EINVAL };
                 return Some(SyscallAction::Return(-e));
             }
             let ns = match timespec_ns(ptr) {
@@ -5884,6 +5904,71 @@ pub fn user_fault_hook(sig: i32) -> Option<(hal::syscall::UserRegs, u64)> {
         _ => None,
     }
 }
+/// `hal` synchronous-fault hook (Linux `force_sig_fault`): if the task has
+/// a handler for the fault signal and does not block it, build an
+/// `rt_sigframe` (siginfo si_code/si_addr, sigcontext trapno/err/cr2, full
+/// interrupted GPR + FP image) and return the handler entry registers.
+/// Otherwise reset a blocked/ignored disposition to SIG_DFL and return
+/// `None`, so `user_fault_hook` applies the default (fatal) action.
+pub fn user_signal_hook(
+    f: &hal::syscall::UserFault,
+    regs: &hal::syscall::UserRegs,
+) -> Option<hal::syscall::UserRegs> {
+    let sig = f.sig as u64;
+    if !(1..=64).contains(&sig) {
+        return None;
+    }
+    let mut guard = cur_proc().lock();
+    let proc = guard.as_mut()?;
+    // A #PF at cgroup memory.max is a memcg OOM kill, never a catchable SIGSEGV.
+    if proc.memcg_oom.load(core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let bit = signal::sigbit(sig);
+    let act = proc.sigact[sig as usize - 1];
+    let force_default = |proc: &mut ProcessContext| {
+        proc.sigact[sig as usize - 1] = signal::SigAction::default();
+        proc.sig_blocked &= !bit;
+    };
+    if !signal::fault_uses_handler(act.handler, proc.sig_blocked, sig) {
+        force_default(proc);
+        return None;
+    }
+    let (fp_img, fp_len) = regs.fx_state.to_sigframe();
+    let (frame, fp) = signal::frame_layout(regs.rsp, fp_len as u64);
+    let old_mask = proc.sig_blocked;
+    let info = signal::fault_siginfo(f);
+    let mut bytes = signal::build_frame(regs, act.restorer, fp, fp_len > 512, old_mask, &info);
+    signal::set_fault_context(&mut bytes, f);
+    let ok = act.flags & signal::SA_RESTORER != 0
+        && proc.copy_out(fp, &fp_img[..fp_len]).is_ok()
+        && proc.copy_out(frame, &bytes).is_ok();
+    if !ok {
+        // Linux: an unwritable frame is a forced (uncatchable) SIGSEGV.
+        force_default(proc);
+        return None;
+    }
+    let mut block = act.mask;
+    if act.flags & signal::SA_NODEFER == 0 {
+        block |= bit;
+    }
+    proc.sig_blocked = (old_mask | block) & !signal::UNBLOCKABLE;
+    if act.flags & signal::SA_RESETHAND != 0 {
+        proc.sigact[sig as usize - 1] = signal::SigAction::default();
+    }
+    let mut h = *regs;
+    h.rcx = act.handler;
+    h.rsp = frame;
+    h.rdi = sig;
+    h.rsi = frame + signal::INFO_OFF;
+    h.rdx = frame + signal::UC_OFF;
+    h.rax = 0;
+    h.r11 &= !(1 << 10 | 1 << 8 | 1 << 18); // clear DF, TF, AC
+    h.iret = false;
+    h.fx_state = hal::syscall::FxState::new();
+    Some(h)
+}
+
 const SIGKILL: u64 = 9;
 const SIGSTOP: u64 = 19;
 
@@ -6138,7 +6223,7 @@ fn raise_alarm(p: &mut ProcessContext) {
 /// the unslept time in `*rem` (relative sleeps), or a transparent restart
 /// (untimed futex under SA_RESTART). `None` means block as usual.
 pub(super) fn signal_interrupt(args: &SyscallArgs, timed: bool) -> Option<SyscallAction> {
-    use crate::timedwait::{OnSignal, on_signal};
+    use crate::timedwait::{on_signal, OnSignal};
     let mut guard = cur_proc().lock();
     let proc = guard.as_mut()?;
     raise_alarm(proc);

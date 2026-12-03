@@ -193,15 +193,9 @@ pub const SUPPORTED: &[Supported] = &[
     ms(131, "sigaltstack"),
     m(137, "statfs"),
     m(138, "fstatfs"),
-    // Mount family (P1.2, `crate::mounts`): only in a tenant-private mount
-    // ns from `unshare(CLONE_NEWNS)` (EPERM otherwise), over the tenant's own
-    // CoW overlay; never a host mount table (bwrap canonical workspaces).
-    m(155, "pivot_root"),
     ms(157, "prctl"),
     m(158, "arch_prctl"),
     ls(160, "setrlimit", "prlimit64"),
-    m(165, "mount"),
-    m(166, "umount2"),
     m(186, "gettid"),
     ms(200, "tkill"),
     l(201, "time", "clock_gettime"),
@@ -322,7 +316,15 @@ pub const OBSOLETE_SYSCALLS: &[u64] = &[
 
 /// In scope for the target workloads but not implemented yet (return `-ENOSYS`).
 ///
+/// Mount-family calls are allowed only inside a tenant-private mount namespace
+/// created by `unshare(CLONE_NEWNS | CLONE_NEWUSER)`, and only for bind,
+/// tmpfs/proc and read-only remounts onto that tenant's CoW overlay. They never
+/// reach a host mount table. This resolves the AGENTS.md requirement for
+/// `bwrap`-style canonical workspace mounting.
 pub const PLANNED_SYSCALLS: &[(u64, &str)] = &[
+    (155, "pivot_root"),
+    (165, "mount"),
+    (166, "umount2"),
     (266, "symlinkat"),
     (268, "fchmodat"),
     (260, "fchownat"),

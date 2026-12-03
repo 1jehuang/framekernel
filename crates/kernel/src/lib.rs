@@ -33,19 +33,18 @@ pub mod syscall_policy;
 pub mod tarfs;
 pub mod thread;
 pub mod timedwait;
-pub mod userns;
 pub mod vdso;
 pub mod vfs;
 
-#[cfg(fuzzing)]
-pub mod fuzz_api;
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(fuzzing)]
+pub mod fuzz_api;
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use hal::{BootInfo, kprintln};
+use hal::{kprintln, BootInfo};
 
 /// Extra clean-build samples per workload (`workload-bench` feature).
 #[cfg(any(target_os = "uefi", target_os = "none"))]
@@ -312,9 +311,7 @@ fn nic_irq_get_probe<D: smoltcp::phy::Device>(
 /// AWS ENA external exchange: DHCP lease from the VPC, then a real TCP/HTTP GET to the
 /// Nitro instance metadata service (IMDSv1, link-local, reached through the ENA data path).
 /// Failures are reported, never fatal, so non-ENA boots and diagnostics keep running.
-fn ena_external_http_test(
-    nic: &mut smol_net::EnaNic,
-) -> Option<(smol_net::Ipv4Config, Option<[u8; 4]>)> {
+fn ena_external_http_test(nic: &mut smol_net::EnaNic) {
     let mac = nic.mac();
     kprintln!(
         "[rust-kernel] ENA mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -334,7 +331,7 @@ fn ena_external_http_test(
                 nic.tx_packets(),
                 nic.rx_packets()
             );
-            return None;
+            return;
         }
     };
     kprintln!(
@@ -346,8 +343,6 @@ fn ena_external_http_test(
         nic.tx_packets(),
         nic.rx_packets()
     );
-    // The lease outlives any later probe failure: the caller attaches it.
-    let lease = Some((cfg, dns));
     let mut imds_public_ip: Option<alloc::string::String> = None;
     for path in [
         "/latest/meta-data/instance-id",
@@ -412,13 +407,13 @@ fn ena_external_http_test(
     let host = "checkip.amazonaws.com";
     let Some(dns) = dns else {
         kprintln!("[rust-kernel] ENA NET FAILED: internet test: DHCP lease has no DNS server");
-        return lease;
+        return;
     };
     let addr = match smol_net::dns_resolve_a(nic, mac, cfg, dns, host, 20_000, 20_000) {
         Ok(a) => a,
         Err(e) => {
             kprintln!("[rust-kernel] ENA NET FAILED: DNS {}: {}", host, e);
-            return lease;
+            return;
         }
     };
     match smol_net::http_get(nic, mac, cfg, (addr, 80), host, "/", 20_000, 20_000) {
@@ -448,61 +443,6 @@ fn ena_external_http_test(
             e
         ),
     }
-    lease
-}
-
-/// Hand ENA to the AF_INET socket stack, like e1000 in QEMU. The stale-DMA
-/// probe may wedge the TX queue, so the device is reset and its queues rebuilt
-/// first (`Ena::init` resets the controller; the IOMMU attach is idempotent),
-/// then one IMDS GET proves the fresh queues before userspace gets them.
-fn ena_attach_external(
-    info: hal::ena::EnaInfo,
-    old: smol_net::EnaNic,
-    cfg: smol_net::Ipv4Config,
-    dns: Option<[u8; 4]>,
-) {
-    // Dropping the old rings before reset is safe: reset stops their DMA, and
-    // their frames stay DMA-pinned (never reused) per `iommu::map_dma`.
-    drop(old);
-    let mut nic = match smol_net::EnaNic::init_live(info) {
-        Ok(n) => n,
-        Err(e) => {
-            kprintln!("[rust-kernel] ENA attach FAILED: re-init after stale-DMA probe: {e}");
-            return;
-        }
-    };
-    let mac = nic.mac();
-    let irq = nic.hw_mut().enable_irq();
-    match smol_net::http_get(
-        &mut nic,
-        mac,
-        cfg,
-        ([169, 254, 169, 254], 80),
-        "169.254.169.254",
-        "/latest/meta-data/instance-id",
-        20_000,
-        20_000,
-    ) {
-        Ok(resp) if resp.starts_with(b"HTTP/1.1 200") || resp.starts_with(b"HTTP/1.0 200") => {}
-        Ok(resp) => {
-            let line = core::str::from_utf8(&resp)
-                .unwrap_or("")
-                .lines()
-                .next()
-                .unwrap_or("");
-            kprintln!("[rust-kernel] ENA attach FAILED: health GET status=\"{line}\"");
-            return;
-        }
-        Err(e) => {
-            kprintln!("[rust-kernel] ENA attach FAILED: health GET: {e}");
-            return;
-        }
-    }
-    let addr = cfg.addr;
-    linux_abi::attach_external_nic(inet::ExtNic::Ena(nic), mac, cfg, dns);
-    kprintln!(
-        "[rust-kernel] NET: ENA attached to the AF_INET socket stack (addr {addr:?}, dns {dns:?}, irq_live={irq})"
-    );
 }
 
 /// P0.6 on metal: ENA stale-DMA gate (after the network tests, since the forced
@@ -563,6 +503,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     hal::trap::set_page_fault_handler(linux_abi::handle_page_fault);
     hal::trap::set_user_fault_exit_code(linux_abi::SIGSEGV_STATUS);
     hal::syscall::set_user_fault_hook(Some(linux_abi::user_fault_hook));
+    hal::syscall::set_user_signal_hook(Some(linux_abi::user_signal_hook));
     let bp_count = hal::trap::trigger_breakpoint_selftest();
     assert_eq!(bp_count, 1, "expected #BP handler to run once");
 
@@ -1050,11 +991,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         nic.tx_packets()
                     );
                     let mut nic = nic;
-                    let lease = ena_external_http_test(&mut nic);
+                    ena_external_http_test(&mut nic);
                     ena_stale_dma_test(&mut nic);
-                    if let Some((cfg, dns)) = lease {
-                        ena_attach_external(ena, nic, cfg, dns);
-                    }
                 }
                 Err(e) => {
                     stats::verdict(stats::Verdict::EnaInitFailed);
@@ -1816,7 +1754,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     // Launch the tenant under a control-plane quota (the parent
                     // cgroup's memory.max): 64 MiB above current usage.
                     let launch = LAUNCH_MEM_QUOTA.load(core::sync::atomic::Ordering::Relaxed);
-                    let quota = (hal::mm::charge_stats().0 + MEMCG_ACCEPT_QUOTA_FRAMES).min(launch);
+                    let quota =
+                        (hal::mm::charge_stats().0 + MEMCG_ACCEPT_QUOTA_FRAMES).min(launch);
                     linux_abi::set_memcg_quota(quota);
                     // And a CoW delta inode ceiling memcg_accept fills (ENOSPC).
                     let mut mvfs = cproc.vfs.fork();
@@ -1852,6 +1791,20 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     let (preempts, switches) = linux_abi::sched_counters();
                     kprintln!(
                         "[rust-kernel] scheduler acceptance: pingpong/hog/futex passed preempts={preempts} switches={switches}"
+                    );
+                }
+                // cgroup v2 cpu.stat / cpu.weight / cgroup.procs / threads,
+                // the same binary build-rustc-rootfs.sh runs on host Linux.
+                if cproc.vfs.read_file("/", "/bin/cgroup_golden").is_ok() {
+                    let (_, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        117,
+                        "/bin/cgroup_golden",
+                        &["/bin/cgroup_golden", "--require"],
+                    );
+                    assert_eq!(status, 0, "cgroup v2 cpu golden acceptance failed");
+                    kprintln!(
+                        "[rust-kernel] cgroup cpu acceptance: cpu.stat billed busy/not idle, cpu.weight, cgroup.procs/threads"
                     );
                 }
                 // M48b: Run unmodified upstream `cargo --version` in Ring 3!

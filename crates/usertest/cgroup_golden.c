@@ -1,0 +1,197 @@
+/* cgroup v2 cpu / membership files, checked identically on host Linux (the
+ * golden run, from build-rustc-rootfs.sh) and inside rust-kernel:
+ *   cpu.stat      exact Linux key sequence, usage = user + system, busy CPU
+ *                 is billed, (with --require) sleeping is not;
+ *   cpu.weight    default 100, 1..10000 accepted, ERANGE/EINVAL otherwise;
+ *   cgroup.procs  sorted-or-not set holding this process and a live child,
+ *                 not the reaped child; cgroup.threads holds both threads.
+ * Without --require (host) files the host cgroup lacks are skipped and
+ * usage is only bounded below (other processes share the host cgroup). */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(n, cond)                                                        \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            fprintf(stderr, "cgroup_golden: check %d failed (errno %d)\n", n, \
+                    errno);                                                   \
+            exit(n);                                                          \
+        }                                                                     \
+    } while (0)
+
+static char dir[600];
+
+static int slurp(const char *name, char *buf, size_t cap) {
+    char p[700];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) return -1;
+    size_t n = 0;
+    ssize_t r;
+    while (n < cap - 1 && (r = read(fd, buf + n, cap - 1 - n)) > 0) n += r;
+    close(fd);
+    buf[n] = 0;
+    return 0;
+}
+
+static int put(const char *name, const char *text) {
+    char p[700];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    int fd = open(p, O_WRONLY);
+    if (fd < 0) return -1;
+    ssize_t r = write(fd, text, strlen(text));
+    int e = errno;
+    close(fd);
+    errno = e;
+    return r == (ssize_t)strlen(text) ? 0 : -1;
+}
+
+static const char *GOLDEN[] = {"usage_usec", "user_usec", "system_usec",
+                               "nice_usec", "core_sched.force_idle_usec",
+                               "nr_periods", "nr_throttled", "throttled_usec",
+                               "nr_bursts", "burst_usec"};
+#define NGOLD 10
+
+/* Parse cpu.stat; returns the number of keys, all in golden order. */
+static int cpu_stat(long long *v) {
+    static char buf[2048];
+    CHECK(1, slurp("cpu.stat", buf, sizeof buf) == 0);
+    int k = 0;
+    for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
+        char key[64];
+        long long x;
+        CHECK(2, sscanf(line, "%63s %lld", key, &x) == 2);
+        CHECK(3, k < NGOLD && strcmp(key, GOLDEN[k]) == 0);
+        v[k++] = x;
+    }
+    return k;
+}
+
+static int has_id(const char *file, long id) {
+    static char buf[65536];
+    CHECK(20, slurp(file, buf, sizeof buf) == 0);
+    for (char *l = strtok(buf, "\n"); l; l = strtok(NULL, "\n")) {
+        char *end;
+        long x = strtol(l, &end, 10);
+        CHECK(21, *end == 0 && x > 0);
+        if (x == id) return 1;
+    }
+    return 0;
+}
+
+static long long now_us(clockid_t c) {
+    struct timespec t;
+    clock_gettime(c, &t);
+    return t.tv_sec * 1000000LL + t.tv_nsec / 1000;
+}
+
+static volatile long tid2;
+static int gate[2];
+static void *second(void *a) {
+    char c;
+    tid2 = syscall(SYS_gettid);
+    if (read(gate[0], &c, 1) != 1) return NULL;
+    return a;
+}
+
+int main(int argc, char **argv) {
+    int require = argc > 1 && strcmp(argv[1], "--require") == 0;
+    char cg[512] = {0};
+    int fd = open("/proc/self/cgroup", O_RDONLY);
+    CHECK(4, fd >= 0 && read(fd, cg, sizeof cg - 1) > 0);
+    close(fd);
+    CHECK(4, strncmp(cg, "0::/", 4) == 0);
+    cg[strcspn(cg, "\n")] = 0;
+    snprintf(dir, sizeof dir, "/sys/fs/cgroup%s", strcmp(cg + 3, "/") ? cg + 3 : "");
+
+    long long a[NGOLD], b[NGOLD];
+    int k = cpu_stat(a);
+    /* Linux prints usage/user/system/nice/force_idle always and the
+     * bandwidth keys only with the cpu controller enabled. */
+    CHECK(5, k == 5 || k == NGOLD);
+    if (require) CHECK(5, k == NGOLD);
+    CHECK(6, llabs(a[0] - a[1] - a[2]) <= 1000);
+
+    /* Busy: ~300 ms of user CPU is billed. */
+    long long c0 = now_us(CLOCK_PROCESS_CPUTIME_ID), w0 = now_us(CLOCK_MONOTONIC);
+    static volatile unsigned long spin;
+    /* Pure Ring 3 work between the (syscall) clock reads. */
+    while (now_us(CLOCK_PROCESS_CPUTIME_ID) - c0 < 300000)
+        for (int i = 0; i < 1000000; i++) spin = spin + 1;
+    long long busy = now_us(CLOCK_PROCESS_CPUTIME_ID) - c0;
+    long long wall = now_us(CLOCK_MONOTONIC) - w0;
+    cpu_stat(b);
+    if (b[0] - a[0] < busy * 8 / 10 || b[1] - a[1] < busy * 8 / 10)
+        fprintf(stderr, "cgroup_golden: busy=%lld wall=%lld usage %lld->%lld user %lld->%lld sys %lld->%lld\n",
+            busy, wall, a[0], b[0], a[1], b[1], a[2], b[2]);
+    CHECK(7, b[0] >= a[0] && b[1] >= a[1] && b[2] >= a[2]);
+    CHECK(8, b[0] - a[0] >= busy * 8 / 10);
+    if (require) CHECK(8, b[0] - a[0] <= wall + 20000 && b[1] - a[1] >= busy * 8 / 10);
+
+    /* Idle: 300 ms asleep is not CPU usage. */
+    struct timespec ts = {0, 300000000};
+    nanosleep(&ts, NULL);
+    long long c[NGOLD];
+    cpu_stat(c);
+    CHECK(9, c[0] >= b[0]);
+    if (require) CHECK(9, c[0] - b[0] < 30000);
+    printf("cgroup_golden: cpu.stat keys=%d busy=%lldus billed=%lldus idle_billed=%lldus\n",
+           k, busy, b[0] - a[0], c[0] - b[0]);
+
+    /* cpu.weight */
+    char w[64];
+    if (slurp("cpu.weight", w, sizeof w) == 0) {
+        CHECK(10, strcmp(w, "100\n") == 0 || !require);
+        if (put("cpu.weight", "50\n") == 0) {
+            CHECK(11, slurp("cpu.weight", w, sizeof w) == 0 && strcmp(w, "50\n") == 0);
+            CHECK(12, put("cpu.weight", "0\n") < 0 && errno == ERANGE);
+            CHECK(12, put("cpu.weight", "10001\n") < 0 && errno == ERANGE);
+            CHECK(13, put("cpu.weight", "abc\n") < 0 && errno == EINVAL);
+            CHECK(14, put("cpu.weight", "100\n") == 0);
+            printf("cgroup_golden: cpu.weight ok\n");
+        } else {
+            CHECK(11, !require);
+        }
+    } else {
+        CHECK(10, !require);
+    }
+
+    /* Membership. */
+    CHECK(15, has_id("cgroup.procs", getpid()));
+    int p[2];
+    CHECK(16, pipe(p) == 0);
+    pid_t kid = fork();
+    CHECK(16, kid >= 0);
+    if (kid == 0) {
+        char ch;
+        close(p[1]);
+        _exit(read(p[0], &ch, 1) == 0 ? 0 : 1);
+    }
+    close(p[0]);
+    CHECK(17, has_id("cgroup.procs", kid));
+    close(p[1]);
+    int st;
+    CHECK(18, waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(18, !has_id("cgroup.procs", kid));
+    if (put("cgroup.procs", "0\n") != 0) CHECK(19, !require);
+
+    pthread_t th;
+    CHECK(22, pipe(gate) == 0 && pthread_create(&th, NULL, second, NULL) == 0);
+    while (!tid2) sched_yield();
+    CHECK(23, has_id("cgroup.threads", syscall(SYS_gettid)));
+    CHECK(23, has_id("cgroup.threads", tid2));
+    CHECK(23, !has_id("cgroup.procs", tid2));
+    CHECK(24, write(gate[1], "x", 1) == 1 && pthread_join(th, NULL) == 0);
+    printf("cgroup_golden: cgroup.procs/cgroup.threads membership ok\n");
+    printf("cgroup_golden: all checks passed (%s)\n", require ? "required" : "host golden");
+    return 0;
+}

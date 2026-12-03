@@ -123,8 +123,6 @@ pub struct Stack {
 /// polling stays statically dispatched.
 pub enum ExtNic {
     E1000(crate::smol_net::E1000Nic),
-    /// AWS ENA on Nitro metal, attached after its boot DHCP + IMDS GET.
-    Ena(crate::smol_net::EnaNic),
     /// Host tests: frames moved by hand to a peer interface.
     #[cfg(test)]
     Frames(crate::smol_net::FrameNic),
@@ -235,7 +233,6 @@ impl Stack {
             for _ in 0..64 {
                 let r = match &mut e.nic {
                     ExtNic::E1000(n) => e.iface.poll(now, n, &mut e.set),
-                    ExtNic::Ena(n) => e.iface.poll(now, n, &mut e.set),
                     #[cfg(test)]
                     ExtNic::Frames(n) => e.iface.poll(now, n, &mut e.set),
                 };
@@ -272,7 +269,6 @@ impl Stack {
         let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         let mut iface = match &mut nic {
             ExtNic::E1000(n) => Interface::new(config, n, now),
-            ExtNic::Ena(n) => Interface::new(config, n, now),
             #[cfg(test)]
             ExtNic::Frames(n) => Interface::new(config, n, now),
         };
