@@ -198,6 +198,11 @@ mod imp {
                 }
             });
         });
+        // The kernel half now maps all firmware-mapped memory on this (the
+        // only) CPU, and every later root copies it: hand out direct-map
+        // addresses from the first `p2v` on, so no heap, MMIO or table pointer
+        // ever names the low identity map.
+        crate::phys::enable_direct_map();
         let _ = n;
         let hi_f = f as usize as u64;
         let hi_f = relocate_value(hi_f, base, size);

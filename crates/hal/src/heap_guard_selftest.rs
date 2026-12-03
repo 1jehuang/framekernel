@@ -17,9 +17,9 @@ pub(crate) fn run() -> Result<(), &'static str> {
     const TEST_ADDR: u64 = USER_MIN + 0x2345_6000;
 
     let heap_page = Box::new(HeapPage([SENTINEL; 4096]));
-    // The guest currently identity-maps the kernel heap. Alignment makes this
-    // look like a physical frame, but it remains owned by the heap allocator.
-    let frame = mm::PhysFrame::from_raw(heap_page.0.as_ptr() as u64);
+    // The heap lives in the kernel direct map; its physical address, page
+    // aligned, looks like a frame but remains owned by the heap allocator.
+    let frame = mm::PhysFrame::from_raw(crate::phys::v2p(heap_page.0.as_ptr() as u64));
     if frame.addr % 4096 != 0 {
         return Err("heap guard selftest allocation is not page aligned");
     }
