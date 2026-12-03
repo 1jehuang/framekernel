@@ -132,15 +132,17 @@ pub fn apply_incremental_delta(
 ) -> Result<(), VfsError> {
     for entry in &delta.changes {
         match entry.kind {
-            VfsChangeKind::DirCreated => match vfs.mkdir("/", &entry.path) {
-                Ok(()) | Err(VfsError::AlreadyExists) => {}
+            VfsChangeKind::DirCreated { mode } => match vfs.mkdir_mode("/", &entry.path, mode) {
+                Ok(()) => {}
+                // An existing directory whose mode changed.
+                Err(VfsError::AlreadyExists) => vfs.chmod("/", &entry.path, mode)?,
                 Err(e) => return Err(e),
             },
             VfsChangeKind::Removed => match vfs.unlink("/", &entry.path) {
                 Ok(()) | Err(VfsError::NotFound) => {}
                 Err(e) => return Err(e),
             },
-            VfsChangeKind::FileModified { digest, .. } => {
+            VfsChangeKind::FileModified { digest, mode, .. } => {
                 let bytes = delta
                     .new_blobs
                     .iter()
@@ -148,7 +150,7 @@ pub fn apply_incremental_delta(
                     .map(|(_, b)| Arc::clone(b))
                     .or_else(|| cas.get(&digest))
                     .ok_or(VfsError::NotFound)?;
-                vfs.write_file("/", &entry.path, &bytes)?;
+                vfs.write_file_mode("/", &entry.path, &bytes, mode)?;
             }
         }
     }
@@ -259,6 +261,40 @@ mod tests {
 
         // Mandatory CSPRNG divergence across forks.
         assert_ne!(t1.rng.next_u64(), t2.rng.next_u64());
+    }
+
+    #[test]
+    fn incremental_delta_carries_file_and_dir_modes() {
+        let mut cas = SharedCasCache::new(1024 * 1024);
+        let mut vfs = CowVfs::new(1024 * 1024);
+        vfs.write_file("/workspace", "run.sh", b"#!/bin/sh")
+            .unwrap();
+        vfs.mkdir("/workspace", "priv").unwrap();
+        let rng = SandboxRng::from_hardware();
+        let base_snap = freeze(TenantId(1), &mut vfs, &rng, 100);
+
+        // Mode-only changes on existing inodes, plus a new 0700 dir.
+        vfs.chmod("/workspace", "run.sh", 0o755).unwrap();
+        vfs.chmod("/workspace", "priv", 0o700).unwrap();
+        vfs.mkdir_mode("/workspace", "secret", 0o700).unwrap();
+        let delta = export_incremental_delta(&vfs, &base_snap, &mut cas);
+        assert_eq!(delta.changes.len(), 3);
+
+        let mut remote = thaw(&base_snap, TenantId(2), 1024 * 1024, 200, true);
+        apply_incremental_delta(&mut remote.vfs, &delta, &mut cas).unwrap();
+        assert_eq!(
+            remote.vfs.st_mode("/workspace", "run.sh").unwrap(),
+            0o100755
+        );
+        assert_eq!(remote.vfs.st_mode("/workspace", "priv").unwrap(), 0o040700);
+        assert_eq!(
+            remote.vfs.st_mode("/workspace", "secret").unwrap(),
+            0o040700
+        );
+        assert_eq!(
+            &*remote.vfs.read_file("/workspace", "run.sh").unwrap(),
+            b"#!/bin/sh"
+        );
     }
 
     #[test]
