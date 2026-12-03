@@ -20,7 +20,7 @@ echo "[ena-linux] start $(uname -r)"
 ( sleep 900; poweroff -f ) &
 dnf install -y -q bpftrace >/dev/null 2>&1 || echo "[ena-linux] bpftrace install failed"
 modinfo ena | grep -E '^(version|filename)' | sed 's/^/[ena-linux] /'
-lspci -nn | grep -i 'ena\|1d0f' | sed 's/^/[ena-linux] /'
+lspci -nn | grep -i ethernet | sed 's/^/[ena-linux] /'
 cat > /tmp/t.bt <<'BT'
 kprobe:ena_com_execute_admin_command { @cmd[tid] = arg1; @comp[tid] = arg3; }
 kretprobe:ena_com_execute_admin_command /@cmd[tid]/ {
@@ -30,14 +30,18 @@ kretprobe:ena_com_execute_admin_command /@cmd[tid]/ {
 }
 BT
 BPFTRACE_MAX_STRLEN=200 bpftrace /tmp/t.bt > /tmp/bt.log 2>&1 &
-sleep 8
-modprobe -r ena; modprobe ena
+sleep 20
+# unbind/bind, not modprobe -r: kprobes on module symbols die with the module.
+BDF=$(basename "$(readlink -f /sys/class/net/*/device | grep -m1 .)")
+echo "[ena-linux] rebind $BDF"
+echo "$BDF" > /sys/bus/pci/drivers/ena/unbind; sleep 2
+echo "$BDF" > /sys/bus/pci/drivers/ena/bind
 sleep 15
 kill -INT %2 2>/dev/null || pkill -INT bpftrace; sleep 2
-cat /tmp/bt.log
+grep -a ena-linux /tmp/bt.log; grep -av ena-linux /tmp/bt.log | head -5 | sed 's/^/[ena-linux] bt /'
 dmesg | grep -i ena | tail -30 | sed 's/^/[ena-linux] dmesg /'
 echo "[ena-linux] done"
-sync; poweroff -f
+sync; sleep 60; poweroff -f
 EOF
 )
 INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" --image-id "$AMI" --instance-type "$TYPE" \

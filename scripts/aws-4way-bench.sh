@@ -25,7 +25,9 @@ fi
 OUT="$ROOT/target/4way-$(date +%Y%m%d-%H%M%S)-$REV"; mkdir -p "$OUT"
 TAR_SHA=$(sha256sum "$ROOTFS_TAR" | cut -c1-16)
 printf 'rev=%s tar_sha256=%s type=%s samples=%s date=%s\n' "$REV" "$TAR_SHA" "$AWS_METAL_TYPE" "$SAMPLES" "$(date -u +%FT%TZ)" | tee "$OUT/stamp"
-BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE=bios MAX_WAIT_SECS="${RK_MAX_WAIT_SECS:-2400}" \
+# c8a (AMD Nitro) is UEFI-only: boot the BIOS image via hybrid (uefi-preferred) AMI.
+case "$AWS_METAL_TYPE" in c7i*) RK_BOOT_MODE_DEFAULT=bios ;; *) RK_BOOT_MODE_DEFAULT=hybrid ;; esac
+BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="${RK_BOOT_MODE:-$RK_BOOT_MODE_DEFAULT}" MAX_WAIT_SECS="${RK_MAX_WAIT_SECS:-2400}" \
   "$ROOT/scripts/aws-metal-boot-test.sh" > "$OUT/rk.log" 2>&1 & P1=$!
 MAX_WAIT_SECS=2400 "$ROOT/scripts/aws-linux-baseline.sh" > "$OUT/linux.log" 2>&1 & P2=$!
 MAX_WAIT_SECS=4800 "$ROOT/scripts/aws-gvisor-baseline.sh" > "$OUT/gvisor.log" 2>&1 & P3=$!
