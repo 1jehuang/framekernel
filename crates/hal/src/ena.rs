@@ -412,7 +412,16 @@ pub fn admin_set_host_attr(cmd_id: u16, phase: bool, info_phys: u64) -> AdminEnt
     e
 }
 
-/// Fill an `ena_admin_host_info` (os_type Linux-compatible, spec 2.0, driver 2.8.0).
+/// Fill an `ena_admin_host_info` (os_type Linux, spec 2.0, driver_version as
+/// amzn-drivers 2.18.0g: devices gate features on the advertised driver).
+/// amzn-drivers 2.18.0 `driver_version`: major | minor << 8 | subminor << 16 | 'g' << 24.
+pub const HOST_DRIVER_VERSION: u32 = 2 | 18 << 8 | (b'g' as u32) << 24;
+/// `driver_supported_features`: Linux 2.18 advertises bits 1-4 and 6-9. We omit
+/// rx_offset (1: device may offset RX data), PHC (8) and debug-area-ext (9), none
+/// of which this driver consumes. Kept: interrupt moderation (2), rx buffer
+/// mirroring (3), RSS configurable key (4), rx page reuse (6), TX IPv6 csum (7).
+pub const HOST_DRIVER_FEATURES: u32 = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 6 | 1 << 7;
+
 pub fn encode_host_info(bdf: u16, num_cpus: u16) -> [u8; 196] {
     let mut h = [0u8; 196];
     h[0..4].copy_from_slice(&1u32.to_le_bytes()); // ENA_ADMIN_OS_LINUX
@@ -420,15 +429,11 @@ pub fn encode_host_info(bdf: u16, num_cpus: u16) -> [u8; 196] {
     h[132..136].copy_from_slice(&0x0006_0100u32.to_le_bytes()); // os_dist
     h[136..141].copy_from_slice(b"6.1.0");
     h[168..172].copy_from_slice(&0x0006_0100u32.to_le_bytes());
-    h[172..176].copy_from_slice(&(2u32 | 8 << 8).to_le_bytes());
+    h[172..176].copy_from_slice(&HOST_DRIVER_VERSION.to_le_bytes());
     h[184..186].copy_from_slice(&0x0200u16.to_le_bytes());
     h[186..188].copy_from_slice(&bdf.to_le_bytes());
     h[188..190].copy_from_slice(&num_cpus.to_le_bytes());
-    // driver_supported_features, as Linux advertises minus rx_offset (bit 1, which
-    // would let the device place RX data at an offset) and PHC (bit 8): interrupt
-    // moderation (2), rx buffer mirroring (3), RSS configurable key (4), rx page
-    // reuse (6). None changes the wire format of what this driver consumes.
-    h[192..196].copy_from_slice(&(1u32 << 2 | 1 << 3 | 1 << 4 | 1 << 6).to_le_bytes());
+    h[192..196].copy_from_slice(&HOST_DRIVER_FEATURES.to_le_bytes());
     h
 }
 
@@ -859,23 +864,13 @@ impl Ena {
         nic.wr(REG_INTR_MASK, 0); // Linux: admin interrupts unmasked (we still poll)
         nic.wr(REG_AENQ_HEAD_DB, AENQ_DEPTH as u32);
 
-        let attr = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_DEVICE_ATTRIBUTES))?;
-        nic.mac = parse_dev_attr_mac(&attr);
-        DEV_SUPPORTED_FEATURES.store(
-            get_u32(&attr.raw, 16),
-            core::sync::atomic::Ordering::Relaxed,
-        );
-        // Linux-faithful bring-up before I/O queues: AENQ groups, host info, queue limits.
         let st = |r: &Result<AdminCompletion, &'static str>| match r {
             Ok(_) => 0,
             Err(_) => last_admin_failure().map_or(0xffff, |f| f.1 as u32),
         };
-        let groups = nic
-            .admin(|id, ph| admin_get_feature(id, ph, FEATURE_AENQ_CONFIG))
-            .map(|c| get_u32(&c.raw, 8))
-            .unwrap_or(0);
-        let r = nic.admin(|id, ph| admin_set_aenq(id, ph, groups));
-        BRINGUP[0].store(st(&r), core::sync::atomic::Ordering::Relaxed);
+        // Linux order (captured on c8a, docs/ena-c8a-bringup.md): SET HOST_ATTR first.
+        // The device gates the supported_features it reports in DEVICE_ATTRIBUTES
+        // (LLQ among them) on the host_info it has seen.
         let host = Self::alloc(&info.pci)?;
         let p = &info.pci;
         let bdf = (p.bus as u16) << 8 | (p.dev as u16) << 3 | p.func as u16;
@@ -889,6 +884,19 @@ impl Ena {
         );
         let r = nic.admin(|id, ph| admin_set_host_attr(id, ph, host.addr));
         BRINGUP[1].store(st(&r), core::sync::atomic::Ordering::Relaxed);
+        let attr = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_DEVICE_ATTRIBUTES))?;
+        nic.mac = parse_dev_attr_mac(&attr);
+        DEV_SUPPORTED_FEATURES.store(
+            get_u32(&attr.raw, 16),
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        // Linux-faithful bring-up before I/O queues: AENQ groups, queue limits.
+        let groups = nic
+            .admin(|id, ph| admin_get_feature(id, ph, FEATURE_AENQ_CONFIG))
+            .map(|c| get_u32(&c.raw, 8))
+            .unwrap_or(0);
+        let r = nic.admin(|id, ph| admin_set_aenq(id, ph, groups));
+        BRINGUP[0].store(st(&r), core::sync::atomic::Ordering::Relaxed);
         let r = nic.admin(|id, ph| {
             let mut e = admin_get_feature(id, ph, FEATURE_MAX_QUEUES_EXT);
             e[18] = 1; // feature_version
@@ -918,9 +926,13 @@ impl Ena {
                 let _ = nic.admin(|id, ph| admin_get_feature(id, ph, f));
             }
         }
-        if supported_features() & (1 << FEATURE_LLQ) != 0 {
-            let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_LLQ));
-        }
+        // Linux issues GET LLQ (feature_version 1) unconditionally and tolerates
+        // EOPNOTSUPP; the response lands in the admin trace.
+        let _ = nic.admin(|id, ph| {
+            let mut e = admin_get_feature(id, ph, FEATURE_LLQ);
+            e[18] = 1;
+            e
+        });
         // MTU is optional (the device default is 1500); Linux only sets it on change.
         let _ = nic.admin(|id, ph| admin_set_mtu(id, ph, ENA_MTU));
 
@@ -1443,6 +1455,18 @@ mod tests {
             bar0: 0xfebc_0000,
         };
         assert!(probe(&dev).is_none());
+    }
+
+    #[test]
+    fn host_info_matches_linux_driver_identity() {
+        let h = encode_host_info(0x2700, 4);
+        // driver_version 2.18.0 'g' (amzn-drivers master; AL2023 c8a ran 2.17.4g).
+        assert_eq!(&h[172..176], &[2, 18, 0, b'g']);
+        let f = u32::from_le_bytes(h[192..196].try_into().unwrap());
+        assert_eq!(f, 0xdc);
+        // Never claim features whose wire format this driver does not handle.
+        assert_eq!(f & (1 << 1 | 1 << 8 | 1 << 9), 0);
+        assert_eq!(u16::from_le_bytes([h[186], h[187]]), 0x2700);
     }
 }
 
