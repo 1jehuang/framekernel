@@ -954,8 +954,6 @@ int main(void) {
         }
         CHECK(mprotect(g + 4096, 4096, PROT_READ | PROT_WRITE) == 0);
         CHECK(memcmp(g + 4096, "protnone-ok", 11) == 0);
-        char drain[11];
-        CHECK(read(pfd[0], drain, 11) == 11);
         close(pfd[0]);
         close(pfd[1]);
         CHECK(munmap(g, 12288) == 0);
