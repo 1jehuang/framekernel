@@ -110,6 +110,18 @@ def failures(paths):
     return out
 
 
+# How each system runs the workloads (privilege, root, sysctls). Printed above
+# the table so namespace rows (46-mount-ns, 47-bwrap) are read correctly.
+PRIVILEGE = (
+    "Privilege: rust-kernel: workloads run as uid 0 in the guest, user/mount namespaces native. "
+    "AL2023: uid 0 via EC2 user-data, chroot /rk0, no sysctl changes; NAME.userns rows "
+    "(46-mount-ns, 47-bwrap) instead nsenter a pivot_root'ed mount namespace rooted at /rk0, "
+    "because Linux denies CLONE_NEWUSER to chrooted processes. gVisor: runsc as root, "
+    "stock flags except --network=none, workloads uid 0 in the sandbox. Firecracker: "
+    "rk-bench-runner as uid 0 guest init on the firecracker-ci vmlinux-6.1 kernel, default sysctls."
+)
+
+
 # Retired workloads: historical rows stay readable but are labeled, never compared.
 RETIRED = {
     "scripted_43-timed-waits": "RETIRED: rk-only, invalid on Linux (non-Linux errno asserts); see 44-timed-waits-linux",
@@ -137,6 +149,7 @@ def main():
     for t, w in fails:  # workloads that failed on every sample of a system
         if t in b and w not in names:
             names.append(w)
+    print(PRIVILEGE + "\n")
     hdr = ["workload", "rust-kernel"] + [n for _, n in systems] + [f"{n}/rk" for _, n in systems]
     print("| " + " | ".join(hdr) + " |")
     print("|" + "---|" * len(hdr))
@@ -162,6 +175,8 @@ def main():
                 n, rc, err = fails[(t, w)]
                 notes.append(f"{dict(SYSTEMS)[t]} {w}: {n} samples rc={rc}" + (f": `{err}`" if err else ""))
                 what = "unsupported in runsc" if t.startswith("gvisor") else "failed"
+                if t.startswith("gvisor") and "mount_setattr" in err:
+                    what = "unsupported (gVisor: mount_setattr ENOSYS)"
                 row.append(f"{what} [{len(notes)}]")
             else:
                 row.append(cell(med, len(xs), f"{t}/{w}") if xs else "-")

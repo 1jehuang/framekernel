@@ -142,6 +142,11 @@ printf '[package]\nname = "bwproj"\n' > "$STAGE/workspace/bwproj/Cargo.toml"
 printf '%s\n' /workspace/bwproj /usr/bin/bwrap --unshare-user --uid 0 --gid 0 \
   --dev-bind / / --bind /workspace/bwproj /work/canon --chdir /work/canon \
   -- /usr/bin/test -f Cargo.toml > "$STAGE/workspace/acceptance.d/47-bwrap.run"
+# NAME.userns: needs unshare(CLONE_NEWUSER). The AL2023 loop runs these via
+# nsenter into a pivot_root'ed namespace instead of chroot (a chrooted process,
+# even root, gets EPERM). Other runners ignore the marker.
+: > "$STAGE/workspace/acceptance.d/46-mount-ns.userns"
+: > "$STAGE/workspace/acceptance.d/47-bwrap.userns"
 # Live-snapshot workspace bench (snap_bench.c). Always staged; the run spec
 # exists only with SNAP_BENCH=1 (4-way flag) and runs once per size (.once:
 # the program samples internally, SNAP_SAMPLES freeze/thaw/fork rounds).

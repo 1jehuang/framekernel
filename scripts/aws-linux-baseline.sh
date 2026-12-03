@@ -48,6 +48,17 @@ DEV=\$(lsblk -dpno NAME,SIZE | awk '\$2=="${DATA_GIB}G"{print \$1; exit}')
 mkdir -p /rk0
 tail -c +51201 "\$DEV" | tar -x -C /rk0 2>/dev/null || true
 mkdir -p /rk0/proc /rk0/dev /rk0/tmp; mount -t proc proc /rk0/proc; mount --bind /dev /rk0/dev
+# NAME.userns specs (mount/user namespaces, e.g. bwrap) cannot run under chroot:
+# Linux refuses unshare(CLONE_NEWUSER) with EPERM for any chrooted process,
+# root included. For those only, a holder process keeps a mount namespace whose
+# real root is /rk0 (pivot_root, slave of /rk0 so fresh()'s per-sample
+# workspace bind propagates in) and the sample enters it with nsenter -m -r
+# instead of chroot, so it sees exactly what a normal root shell on a host sees.
+# Privilege: everything runs as root (EC2 user-data); no sysctl changes.
+mount --rbind /rk0 /rk0; mount --make-rshared /rk0; mkdir -p /rk0/.oldroot
+cp /usr/bin/sleep /rk0/bin/sleep
+unshare -m --propagation slave bash -c 'cd /rk0 && pivot_root . .oldroot && LD_LIBRARY_PATH=/usr/lib exec /bin/sleep infinity' & UH=\$!
+sleep 1; [ -e /proc/\$UH/root/workspace ] || log "WARN userns holder failed; NAME.userns specs will fail"
 ENV="LD_LIBRARY_PATH=/usr/lib HOME=/workspace PATH=/bin TMPDIR=/workspace CARGO_HOME=/workspace/cargo-home RUSTC=/bin/rustc"
 fresh() { rm -rf /rk0/workspace.run; cp -a /rk0/workspace /rk0/workspace.run; mount --bind /rk0/workspace.run /rk0/workspace; }
 done_() { umount /rk0/workspace; }
@@ -65,7 +76,7 @@ cpu_ns() { times > /tmp/times; local u s; { read -r _; read -r u s; } < /tmp/tim
 # Nothing new runs inside t0..t1.
 WORKLOAD_TIMEOUT=\${WORKLOAD_TIMEOUT:-1800} WD_ROOT=\${WD_ROOT:-/rk0} WD_SELF=\$\$
 wd_kill() { local p; for p in /proc/[0-9]*; do p=\${p#/proc/}
-  [ "\$p" = 1 ] || [ "\$p" = "\$WD_SELF" ] || [ "\$p" = "\${WD:-}" ] || [ "\$p" = "\$BASHPID" ] && continue
+  [ "\$p" = 1 ] || [ "\$p" = "\$WD_SELF" ] || [ "\$p" = "\${WD:-}" ] || [ "\$p" = "\$BASHPID" ] || [ "\$p" = "\${UH:-}" ] && continue
   [ /proc/\$p/root -ef "\$WD_ROOT" ] && kill -9 \$p 2>/dev/null; done; true; }
 : > /tmp/wd.busy; rm -f /tmp/wd.fifo; mkfifo /tmp/wd.fifo
 ( while :; do read -r -t 1 _ <> /tmp/wd.fifo; s=; read -r s < /tmp/wd.busy
@@ -76,15 +87,22 @@ taskset -p -c 0 \$WD >/dev/null 2>&1 || true
 wd_start() { rm -f /tmp/wd.fired; printf '%(%s)T\n' -1 > /tmp/wd.busy; }
 wd_stop() { : > /tmp/wd.busy; wd_kill; }
 # WATCHDOG-END
-run() { # name cwd argv...
+run() { # name cwd argv...   (USERNS=1: enter the pivoted namespace, not chroot)
   local name=\$1 cwd=\$2; shift 2
+  [ "\${USERNS:-0}" = 1 ] && log "\$name root=nsenter-pivot (chroot blocks CLONE_NEWUSER) uid=0"
   for i in \$(seq 0 $SAMPLES); do
     fresh
     cpu_ns; u0=\$CU s0=\$CS
     wd_start
+    if [ "\${USERNS:-0}" = 1 ]; then
+    t0=\$(date +%s%N)
+    LD_LIBRARY_PATH=/usr/lib taskset -c 2 nsenter -t \$UH -m -r /bin/env -i -C "\$cwd" \$ENV "\$@" >/dev/null 2>/tmp/err; rc=\$?
+    t1=\$(date +%s%N)
+    else
     t0=\$(date +%s%N)
     LD_LIBRARY_PATH=/usr/lib taskset -c 2 chroot /rk0 /bin/env -i -C "\$cwd" \$ENV "\$@" >/dev/null 2>/tmp/err; rc=\$?
     t1=\$(date +%s%N)
+    fi
     cpu_ns
     wd_stop
     done_
@@ -114,8 +132,10 @@ for f in /rk0/workspace/acceptance.d/*.run; do
   fi
   [ -e "\${f%.run}.once" ] && continue # rk-internal sampled (snap_bench)
   [ -e "\${f%.run}.rkonly" ] && { log "[bench-summary] scripted_\$(basename \$f .run) n=0 SKIPPED rk-only"; continue; } # rk-guest-only acceptance
-  run "scripted_\$(basename \$f .run)" "\$(head -n1 \$f)" \$(tail -n +2 \$f | tr '\n' ' ')
+  USERNS=0; [ -e "\${f%.run}.userns" ] && USERNS=1
+  USERNS=\$USERNS run "scripted_\$(basename \$f .run)" "\$(head -n1 \$f)" \$(tail -n +2 \$f | tr '\n' ' ')
 done
+kill \$UH 2>/dev/null; umount -l /rk0 2>/dev/null # drop the rbind; the original proc/dev mounts remain for below
 # Live-snapshot bench (CRIU), only in a SNAP_BENCH=1 rootfs.
 umount /rk0/dev /rk0/proc 2>/dev/null || true
 [ -f /rk0/opt/snap/run.sh ] && bash /rk0/opt/snap/run.sh criu /rk0
