@@ -865,6 +865,9 @@ pub struct ProcessContext {
     /// Set by a user #PF that hit cgroup `memory.max`: the fault-kill hook
     /// then delivers SIGKILL (memcg OOM kill) instead of SIGSEGV.
     memcg_oom: core::sync::atomic::AtomicBool,
+    /// Set by a user #PF on a shared file page wholly past EOF: the fault
+    /// signal is SIGBUS/BUS_ADRERR (Linux `VM_FAULT_SIGBUS`), not SIGSEGV.
+    fault_sigbus: core::sync::atomic::AtomicBool,
     /// prctl(2) state: comm, pdeathsig, no_new_privs, dumpable, ...
     pub(crate) prctl: prctl::PrctlState,
 }
@@ -1313,6 +1316,7 @@ impl ProcessContext {
             real_timer: crate::timedwait::RealTimer::default(),
             mono_lag: 0,
             memcg_oom: core::sync::atomic::AtomicBool::new(false),
+            fault_sigbus: core::sync::atomic::AtomicBool::new(false),
             prctl: prctl::PrctlState::new(),
         }
     }
@@ -3238,6 +3242,17 @@ impl ProcessContext {
         }
     }
 
+    /// After a truncate of `o`'s file: pages wholly past the new EOF leave
+    /// every mapping (later access is SIGBUS), the rest re-read the file.
+    fn shm_after_truncate(&self, o: &Arc<shm_anon::ShmObject>) {
+        let len = o.file_data().map_or(0, |d| d.len());
+        let first = len.div_ceil(PAGE_SIZE as usize) as u64;
+        if o.has_from(first) {
+            tasks::shm_truncate_mappers(self, o, first);
+        }
+        o.refresh(0, usize::MAX);
+    }
+
     /// `msync(2)`: v1 writes back synchronously for MS_ASYNC too.
     fn sys_msync(&mut self, addr: u64, len: u64, flags: u64) -> i64 {
         const MS_ASYNC: u64 = 1;
@@ -3511,7 +3526,7 @@ impl ProcessContext {
             .map(|()| 0)
             .unwrap_or_else(|e| e.to_errno());
         if let Some(o) = shm {
-            o.refresh(0, usize::MAX);
+            self.shm_after_truncate(&o);
         }
         r
     }
@@ -4089,7 +4104,7 @@ impl ProcessContext {
             .map(|()| 0)
             .unwrap_or_else(|e| e.to_errno());
         for o in live {
-            o.refresh(0, usize::MAX);
+            self.shm_after_truncate(&o);
         }
         r
     }
@@ -6408,6 +6423,8 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
     let Some(proc) = guard.as_ref() else {
         return (false, Fault::Failed);
     };
+    proc.fault_sigbus
+        .store(false, core::sync::atomic::Ordering::Relaxed);
     let r = resolve_fault(proc, cr2, true);
     if r.1 == Fault::MemcgOom {
         proc.memcg_oom
@@ -6646,13 +6663,17 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
     if let Some(ref shm) = vma.shm {
         // MAP_SHARED: every sharer maps the object's one frame. A file
         // object's page is first copied from the file (VFS lock taken and
-        // dropped before the object's); past EOF there is no page (Linux
-        // SIGBUS; v1 delivers SIGSEGV).
+        // dropped before the object's); a page wholly past EOF is SIGBUS
+        // (BUS_ADRERR) for a user access, EFAULT for usercopy.
         let index = (vma.file_off + (page - vma.start)) / PAGE_SIZE;
         let data = if shm.file.is_some() {
             match shm.file_data() {
                 Some(d) if (index as usize) < d.len().div_ceil(PAGE_SIZE as usize) => Some(d),
-                _ => return (false, Fault::Failed),
+                _ => {
+                    proc.fault_sigbus
+                        .store(true, core::sync::atomic::Ordering::Relaxed);
+                    return (false, Fault::Failed);
+                }
             }
         } else {
             None
@@ -7443,8 +7464,14 @@ pub const SIGSEGV_STATUS: i32 = SIGNALED | 11;
 /// action of an unhandled SIGSEGV); keep running the rest of the session.
 pub fn user_fault_hook(sig: i32) -> Option<(hal::syscall::UserRegs, u64)> {
     // A #PF at cgroup memory.max is a memcg OOM kill: SIGKILL, not SIGSEGV.
+    let bus = cur_proc().lock().as_ref().is_some_and(|p| {
+        p.fault_sigbus
+            .swap(false, core::sync::atomic::Ordering::Relaxed)
+    });
     let sig = if memcg_oom_kill_current() {
         SIGKILL as i32
+    } else if bus && sig == 11 {
+        SIGBUS as i32
     } else {
         sig
     };
@@ -7468,6 +7495,23 @@ pub fn user_signal_hook(
     f: &hal::syscall::UserFault,
     regs: &hal::syscall::UserRegs,
 ) -> Option<hal::syscall::UserRegs> {
+    let bus = cur_proc()
+        .lock()
+        .as_ref()
+        .is_some_and(|p| p.fault_sigbus.load(core::sync::atomic::Ordering::Relaxed));
+    // A shared file page past EOF: SIGBUS, BUS_ADRERR, si_addr = the address.
+    let bus_fault;
+    let f = if bus && f.sig == 11 {
+        bus_fault = hal::syscall::UserFault {
+            sig: SIGBUS as i32,
+            code: 2,
+            addr: f.cr2,
+            ..*f
+        };
+        &bus_fault
+    } else {
+        f
+    };
     let sig = f.sig as u64;
     if !(1..=64).contains(&sig) {
         return None;
@@ -7524,6 +7568,7 @@ pub fn user_signal_hook(
 }
 
 const SIGKILL: u64 = 9;
+const SIGBUS: u64 = 7;
 const SIGSTOP: u64 = 19;
 
 /// If the current process hit cgroup `memory.max` (user #PF or a syscall's

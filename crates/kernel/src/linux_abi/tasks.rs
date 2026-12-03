@@ -1335,3 +1335,52 @@ mod reseed_tests {
         }
     }
 }
+
+/// A shrinking truncate of a file with shared mappings (Linux
+/// `unmap_mapping_range`): unmap every page at index `>= first` of `obj`
+/// from every address space mapping it (the caller's and each parked
+/// task's, switching to its PML4 as teardown does), so later accesses
+/// fault and get SIGBUS, then drop the object's frames there.
+pub(super) fn shm_truncate_mappers(
+    cur: &ProcessContext,
+    obj: &alloc::sync::Arc<super::shm_anon::ShmObject>,
+    first: u64,
+) {
+    let cut = |p: &ProcessContext| {
+        for v in &p.vmas {
+            if !v
+                .shm
+                .as_ref()
+                .is_some_and(|o| alloc::sync::Arc::ptr_eq(o, obj))
+            {
+                continue;
+            }
+            let skip = (first * PAGE_SIZE).saturating_sub(v.file_off);
+            let lo = v.start.saturating_add(skip);
+            if lo < v.end {
+                paging::unmap_owned_range(lo, (v.end - lo) / PAGE_SIZE, mm::dealloc_frame);
+            }
+        }
+    };
+    cut(cur);
+    let s = SCHED.lock();
+    let active = paging::active_pml4();
+    for p in s.parked.values() {
+        let p = &p.proc;
+        if p.task.pml4 == 0
+            || p.task.pml4 == active
+            || !p.vmas.iter().any(|v| {
+                v.shm
+                    .as_ref()
+                    .is_some_and(|o| alloc::sync::Arc::ptr_eq(o, obj))
+            })
+        {
+            continue;
+        }
+        paging::switch_pml4(p.task.pml4);
+        cut(p);
+    }
+    paging::switch_pml4(active);
+    drop(s);
+    obj.truncate_from(first);
+}

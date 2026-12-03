@@ -20,6 +20,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -864,6 +865,62 @@ static int t_mmap_shared_file_xproc(void) {
     CHECK(munmap(m, 2 * 4096) == 0);
     struct stat sb;
     CHECK(pread(fd, b, 1, 4097) == 1 && b[0] == 'u' && fstat(fd, &sb) == 0 && sb.st_size == 8192);
+    close(fd);
+    return 0;
+}
+// A shared file page wholly past EOF is SIGBUS/BUS_ADRERR with si_addr
+// the faulting address; the partial last page reads zeros past EOF; a
+// syscall touching the page fails EFAULT; ftruncate growth makes it valid.
+static sigjmp_buf bus_jb;
+static volatile siginfo_t bus_si;
+static void bus_handler(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    bus_si.si_signo = sig;
+    bus_si.si_code = si->si_code;
+    bus_si.si_addr = si->si_addr;
+    siglongjmp(bus_jb, 1);
+}
+static int t_mmap_sigbus(void) {
+    char path[128];
+    mkpath(path, "mmbus");
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    CHECK(fd >= 0 && write(fd, "eof", 3) == 3);
+    char *m = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(m != MAP_FAILED);
+    CHECK(m[0] == 'e' && m[3] == 0 && m[4095] == 0);
+    struct sigaction sa = {0}, old;
+    sa.sa_sigaction = bus_handler;
+    sa.sa_flags = SA_SIGINFO;
+    CHECK(sigaction(SIGBUS, &sa, &old) == 0);
+    volatile char *p = m + 4096 + 5;
+    if (sigsetjmp(bus_jb, 1) == 0) {
+        (void)*p;
+        CHECK(!"no SIGBUS on read past EOF");
+    }
+    CHECK(bus_si.si_signo == SIGBUS && bus_si.si_code == BUS_ADRERR && bus_si.si_addr == (void *)p);
+    bus_si.si_signo = 0;
+    if (sigsetjmp(bus_jb, 1) == 0) {
+        *p = 1;
+        CHECK(!"no SIGBUS on write past EOF");
+    }
+    CHECK(bus_si.si_signo == SIGBUS && bus_si.si_addr == (void *)p);
+    FAILS(write(1, m + 4096, 1), EFAULT);
+    CHECK(sigaction(SIGBUS, &old, NULL) == 0);
+    CHECK(ftruncate(fd, 2 * 4096) == 0 && m[4096 + 5] == 0);
+    m[4096] = 'g';
+    char b;
+    CHECK(pread(fd, &b, 1, 4096) == 1 && b == 'g');
+    /* default action: killed by SIGBUS */
+    CHECK(ftruncate(fd, 3) == 0);
+    pid_t c = fork();
+    CHECK(c >= 0);
+    if (c == 0) {
+        (void)*(volatile char *)(m + 4096);
+        _exit(0);
+    }
+    int st;
+    CHECK(waitpid(c, &st, 0) == c && WIFSIGNALED(st) && WTERMSIG(st) == SIGBUS);
+    CHECK(munmap(m, 2 * 4096) == 0);
     close(fd);
     return 0;
 }
@@ -2000,6 +2057,7 @@ static const struct tcase cases[] = {
     {"mmap_shared", t_mmap_shared},
     {"mmap_shared_file_xproc", t_mmap_shared_file_xproc},
     {"msync_args", t_msync_args},
+    {"mmap_sigbus", t_mmap_sigbus},
     {"mmap_shared_anon", t_mmap_shared_anon},
     {"mmap_shared_anon_unmap", t_mmap_shared_anon_unmap},
     {"mmap_fixed_noreplace", t_mmap_fixed_noreplace},

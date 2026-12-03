@@ -77,6 +77,20 @@ impl ShmObject {
         Ok(fresh)
     }
 
+    /// Drop the object's pages at index `>= first` (a shrinking truncate;
+    /// the caller has unmapped them everywhere first).
+    pub(crate) fn truncate_from(&self, first: u64) {
+        let gone = self.pages.lock().split_off(&first);
+        for owner in gone.into_values() {
+            owner.release();
+        }
+    }
+
+    /// Whether any page at index `>= first` is resident.
+    pub(crate) fn has_from(&self, first: u64) -> bool {
+        self.pages.lock().range(first..).next().is_some()
+    }
+
     /// Pages allocated so far (tests, accounting).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resident(&self) -> usize {
