@@ -52,6 +52,12 @@ pub(crate) struct EntryCpu {
     /// Base of this CPU's `MAX_ENTRY_DEPTH` guarded syscall-stack slices
     /// (lowest page of each is the unmapped guard); 0 = no stack, entry refused.
     pub(crate) stack_base: u64,
+    /// KPTI: CR3 the entry stubs load on Ring 3 -> Ring 0 (`gs:[48]`), or 0
+    /// when the running root has no user shadow (no switch).
+    pub(crate) kcr3: u64,
+    /// KPTI: CR3 the exit stubs load before returning to Ring 3 (`gs:[56]`):
+    /// the shadow root with the user PCID, or 0 (no switch).
+    pub(crate) ucr3: u64,
 }
 
 impl EntryCpu {
@@ -65,6 +71,8 @@ impl EntryCpu {
             _pad: 0,
             self_ptr: 0,
             stack_base: 0,
+            kcr3: 0,
+            ucr3: 0,
         }
     }
 }
@@ -78,6 +86,8 @@ const _: () = {
     assert!(core::mem::offset_of!(EntryCpu, exit_code) == 24);
     assert!(core::mem::offset_of!(EntryCpu, self_ptr) == ENTRY_CPU_SELF);
     assert!(core::mem::offset_of!(EntryCpu, stack_base) == 40);
+    assert!(core::mem::offset_of!(EntryCpu, kcr3) == 48);
+    assert!(core::mem::offset_of!(EntryCpu, ucr3) == 56);
     assert!(core::mem::size_of::<EntryCpu>() == 64);
 };
 
@@ -604,6 +614,7 @@ pub(crate) mod x86_64 {
     /// before/after its `swapgs`, the trampoline before `iretq`), GS.base is
     /// this CPU's slot (`install_entry_cpu`). Paranoid IST entries (NMI, #DF)
     /// rely on it: `privilege::paranoid_needs_swapgs`.
+    #[unsafe(link_section = ".kdata")]
     pub(crate) static mut ENTRY_CPU: [EntryCpu; crate::tlb::MAX_CPUS] =
         [const { EntryCpu::new() }; crate::tlb::MAX_CPUS];
     /// Byte size of the `ENTRY_CPU` slot range.
@@ -665,6 +676,19 @@ pub(crate) mod x86_64 {
     /// Address range of the entry slots (for paranoid entry and GS policy).
     pub fn entry_slots() -> (u64, u64) {
         (&raw const ENTRY_CPU as u64, ENTRY_CPU_BYTES as u64)
+    }
+
+    /// KPTI: publish this CPU's (kernel, user) CR3 pair for the entry/exit
+    /// stubs (0, 0 = no switch). Called by `paging::switch_pml4` with IF
+    /// clear or before any Ring 3 entry on this CPU.
+    pub(crate) fn set_cr3_pair(kcr3: u64, ucr3: u64) {
+        let e = ec();
+        // SAFETY: plain stores into this CPU's own slot; the stubs read it
+        // only on this CPU.
+        unsafe {
+            (*e).kcr3 = kcr3;
+            (*e).ucr3 = ucr3;
+        }
     }
 
     /// Syscall stack handed from `smp::start_aps` to the next AP to check in.

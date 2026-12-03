@@ -66,6 +66,26 @@ pub fn parse_headers(hdr: &[u8]) -> Option<PeLayout> {
     })
 }
 
+/// `(rva, virtual_size)` of the PE section called `name` (at most 8 bytes),
+/// from the DOS + PE32+ headers at the start of a loaded image.
+pub fn find_section(hdr: &[u8], name: &[u8]) -> Option<(u32, u32)> {
+    if name.len() > 8 {
+        return None;
+    }
+    parse_headers(hdr)?;
+    let pe = rd32(hdr, 0x3c)? as usize;
+    let count = rd16(hdr, pe + 6)? as usize;
+    let opt_size = rd16(hdr, pe + 20)? as usize;
+    let table = pe + 24 + opt_size;
+    (0..count).find_map(|i| {
+        let s = table + 40 * i;
+        let raw = hdr.get(s..s + 8)?;
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(8);
+        (&raw[..end] == name).then_some(())?;
+        Some((rd32(hdr, s + 12)?, rd32(hdr, s + 8)?))
+    })
+}
+
 /// Visit every DIR64 slot RVA in a base-relocation directory. `None` on a
 /// malformed directory or an unsupported relocation type (nothing visited
 /// after the error matters: callers validate before patching).
@@ -158,6 +178,14 @@ mod imp {
     pub fn image() -> (u64, u64) {
         let base = &raw const __ImageBase as u64;
         (base, layout(base).size_of_image as u64)
+    }
+
+    /// Virtual span `(start, len)` of the running image's section `name`.
+    pub fn section(name: &[u8]) -> Option<(u64, u64)> {
+        let base = &raw const __ImageBase as u64;
+        // SAFETY: as in `layout`: the first image page holds the headers.
+        let hdr = unsafe { core::slice::from_raw_parts(base as *const u8, 4096) };
+        find_section(hdr, name).map(|(rva, len)| (base + rva as u64, len as u64))
     }
 
     fn layout(base: u64) -> PeLayout {
@@ -320,7 +348,7 @@ mod imp {
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-pub use imp::{enter, enter_elf, image, running_high};
+pub use imp::{enter, enter_elf, image, running_high, section};
 
 #[cfg(test)]
 mod tests {
@@ -423,6 +451,37 @@ mod tests {
         );
         h[opt + 1] = 0x01; // 0x10b: PE32
         assert_eq!(parse_headers(&h), None);
+    }
+
+    #[test]
+    fn finds_named_sections() {
+        let mut h = vec![0u8; 1024];
+        h[0..2].copy_from_slice(b"MZ");
+        h[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        h[0x80..0x84].copy_from_slice(b"PE\0\0");
+        h[0x86..0x88].copy_from_slice(&2u16.to_le_bytes());
+        h[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+        let opt = 0x80 + 24;
+        h[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        h[opt + 56..opt + 60].copy_from_slice(&0x10000u32.to_le_bytes());
+        let t = opt + 240;
+        for (i, (n, rva, sz)) in [
+            (&b".text\0\0\0"[..], 0x1000u32, 0x800u32),
+            (b".kentry\0", 0x8000, 0xeef),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let s = t + 40 * i;
+            h[s..s + 8].copy_from_slice(n);
+            h[s + 8..s + 12].copy_from_slice(&sz.to_le_bytes());
+            h[s + 12..s + 16].copy_from_slice(&rva.to_le_bytes());
+        }
+        assert_eq!(find_section(&h, b".kentry"), Some((0x8000, 0xeef)));
+        assert_eq!(find_section(&h, b".text"), Some((0x1000, 0x800)));
+        assert_eq!(find_section(&h, b".kdata"), None);
+        assert_eq!(find_section(&h, b".kentryXX"), None);
+        assert_eq!(find_section(&h[..t + 50], b".kentry"), None);
     }
 }
 

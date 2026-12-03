@@ -485,8 +485,10 @@ pub(crate) mod x86_64 {
 
     /// Per-AP GDT + TSS (the TSS descriptor lives in the GDT and `ltr` marks
     /// it busy, so neither can be shared). Index = `percpu::cpu_id`.
+    #[unsafe(link_section = ".kdata")]
     static mut AP_GDT: [Gdt; crate::tlb::MAX_CPUS] =
         [const { Gdt(crate::privilege::GDT_TEMPLATE) }; crate::tlb::MAX_CPUS];
+    #[unsafe(link_section = ".kdata")]
     static mut AP_TSS: [Tss64; crate::tlb::MAX_CPUS] =
         [const { Tss64::new() }; crate::tlb::MAX_CPUS];
     /// Three guarded IST-size stacks (#DF, RSP0, NMI) parked for the next AP.
@@ -565,17 +567,53 @@ pub(crate) mod x86_64 {
             .any(|&g| rsp >= g && rsp < g + 4096 + 64)
             || crate::kstack::in_guard(rsp)
     }
+    /// Top (exclusive) of every Ring 3 -> Ring 0 hardware-push stack loaded
+    /// in a TSS (RSP0 and the #DF/NMI ISTs) on the BSP and every AP with a
+    /// private TSS. KPTI maps the page below each top in the user tables:
+    /// the CPU pushes the interrupt frame there before the CR3 switch.
+    pub(crate) fn entry_stack_tops(mut f: impl FnMut(u64)) {
+        let mut each = |tss: *const Tss64| {
+            // SAFETY: reads of plain fields of a static TSS (packed: unaligned
+            // reads). Written only during bring-up before the AP goes online.
+            let (rsp0, ist) = unsafe {
+                (
+                    (&raw const (*tss).rsp).read_unaligned()[0],
+                    (&raw const (*tss).ist).read_unaligned(),
+                )
+            };
+            for top in [
+                rsp0,
+                ist[(DOUBLE_FAULT_IST_INDEX - 1) as usize],
+                ist[(NMI_IST_INDEX - 1) as usize],
+            ] {
+                if top != 0 {
+                    f(top);
+                }
+            }
+        };
+        each(&raw const TSS);
+        for i in 1..crate::tlb::MAX_CPUS {
+            // SAFETY: in-bounds address of a static; no reference formed.
+            each(unsafe { &raw const AP_TSS[i] });
+        }
+    }
+
+    // KPTI: hardware reads the IDT/GDT/TSS under the user CR3, so they live
+    // in `.kdata`, the only data section the user page tables map.
+    #[unsafe(link_section = ".kdata")]
     static mut TSS: Tss64 = Tss64::new();
 
     /// 7 u64 entries: null, kcode, kdata, udata, ucode, tss_low, tss_high.
     #[repr(align(16))]
     struct Gdt([u64; 7]);
 
+    #[unsafe(link_section = ".kdata")]
     static mut GDT: Gdt = Gdt(crate::privilege::GDT_TEMPLATE);
 
     #[repr(align(16))]
     struct Idt([IdtEntry; 256]);
 
+    #[unsafe(link_section = ".kdata")]
     static mut IDT: Idt = Idt([IdtEntry::MISSING; 256]);
 
     #[repr(C)]
@@ -1210,6 +1248,10 @@ pub(crate) mod x86_64 {
         // SAFETY: Reading CR2 in ring 0 during a page fault is always valid.
         unsafe {
             asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+        }
+        // KPTI: a Ring 3 fault may only mean the shadow's PML4 slot is stale.
+        if frame.cs & 3 == 3 && crate::paging::kpti_sync_fault(cr2) {
+            return;
         }
         if let Some(target) = crate::uaccess::fault_recovery_target(frame.rip, frame.cs, err, cr2) {
             frame.rip = target;

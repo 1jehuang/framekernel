@@ -272,6 +272,18 @@ mod x86_64 {
             core::arch::x86_64::__cpuid_count(7, 0).ebx >> 10 & 1,
             raw_cr3() & 0xfff
         );
+        match kpti::build() {
+            Ok(n) => {
+                // The entry/exit stubs do not switch CR3 yet (KPTI 3/n):
+                // shadows are built and checked, but Ring 3 still runs on
+                // the full root.
+                kpti::ON.store(false, Ordering::Release);
+                crate::kprintln!(
+                    "[rust-kernel] KPTI: shadow tables built ({n} kernel pages mapped); CR3 switch pending"
+                );
+            }
+            Err(e) => crate::kprintln!("[rust-kernel] KPTI: off ({e})"),
+        }
         crate::boottime::mark(crate::boottime::Phase::Paging);
         new_frame.addr()
     }
@@ -536,7 +548,11 @@ mod x86_64 {
             mm::dealloc_frame(PhysFrame::from_cleared_leaf(table));
         }
         // Every CPU dropped all PCIDs' entries above: the PCID may be reused.
-        pcid::TABLE.release(root);
+        let shadow = pcid::TABLE.release(root);
+        if shadow != 0 {
+            // Borrowed lower half; only the shadow PML4 frame is owned.
+            mm::dealloc_frame(PhysFrame::from_cleared_leaf(shadow));
+        }
         // Slots 0..256 are user space (the kernel lives only in 256..511).
         for slot in 0..256 {
             // SAFETY: `root` is an inactive PML4 frame created by `create_user_pml4`.
@@ -877,8 +893,30 @@ mod x86_64 {
         }
         // A fresh frame cannot still own a PCID: `destroy_user_pml4` releases
         // it before freeing the root, and leaked roots are never reissued.
-        pcid::TABLE.assign(new_frame.addr());
-        Some(new_frame.addr())
+        let root = new_frame.addr();
+        if !register_user_root(root) {
+            mm::dealloc_frame(new_frame);
+            return None;
+        }
+        Some(root)
+    }
+
+    /// Give a fresh user root (never loaded on any CPU) its PCID and, with
+    /// KPTI built, its shadow. False only on OOM (nothing left assigned).
+    pub(super) fn register_user_root(root: u64) -> bool {
+        pcid::TABLE.assign(root);
+        if let Some(s) = kpti::new_shadow(root) {
+            if !pcid::TABLE.set_shadow(root, s) {
+                // PCIDs exhausted: no slot to hold it, run without KPTI
+                // isolation is not allowed, so fail the allocation.
+                mm::dealloc_frame(PhysFrame::from_cleared_leaf(s));
+                return false;
+            }
+        } else if kpti::ON.load(Ordering::Acquire) {
+            pcid::TABLE.release(root);
+            return false;
+        }
+        true
     }
 
     /// Switch the active CPU address space to `pml4_phys`. A root with an
@@ -897,6 +935,24 @@ mod x86_64 {
         // and p <= MAX_KPCID.
         unsafe {
             write_cr3(pcid::cr3_value(root, p, on));
+        }
+        let shadow = if kpti::ON.load(Ordering::Relaxed) {
+            pcid::TABLE.shadow(root)
+        } else {
+            0
+        };
+        if shadow != 0 {
+            let u = if on {
+                p | crate::tlb::KPTI_USER_PCID_BIT
+            } else {
+                0
+            };
+            crate::syscall::x86_64::set_cr3_pair(
+                pcid::cr3_value(root, p, on),
+                pcid::cr3_value(shadow, u, on),
+            );
+        } else {
+            crate::syscall::x86_64::set_cr3_pair(0, 0);
         }
     }
 
@@ -939,6 +995,160 @@ mod x86_64 {
             };
         }
         true
+    }
+
+    /// KPTI user page tables ("shadow roots").
+    ///
+    /// Every PCID-tagged user root gets a shadow PML4 whose lower half
+    /// (0..256) mirrors the root's user PML4 entries (the same PDPTs, so
+    /// lower-level changes need no sync) and whose kernel half is a shared
+    /// template mapping only what Ring 3 -> Ring 0 transitions touch before
+    /// the entry stub switches to the full root: `.kentry` (entry/exit text,
+    /// RX), `.kdata` (ENTRY_CPU, GDT/IDT/TSS, RW NX), and the top page of
+    /// every TSS stack (RSP0, #DF/NMI IST), where the CPU pushes the frame.
+    /// Ring 3 runs on the shadow with PCID `k | KPTI_USER_PCID_BIT`.
+    pub(super) mod kpti {
+        use super::*;
+        use core::sync::atomic::AtomicBool;
+
+        /// Root frame holding the template kernel half (0 = not built).
+        static TEMPLATE: AtomicU64 = AtomicU64::new(0);
+        /// Whether entry/exit stubs switch CR3 (set once the template is
+        /// built and the stubs are KPTI-aware).
+        pub(in super::super) static ON: AtomicBool = AtomicBool::new(false);
+
+        fn map_span(t: u64, start: u64, len: u64, flags: PageFlags) -> Result<u64, &'static str> {
+            let first = start & !(PAGE_SIZE - 1);
+            let end = (start + len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            let mut va = first;
+            while va < end {
+                if va < 0xffff_8000_0000_0000 {
+                    return Err("KPTI span outside the kernel half");
+                }
+                let pa = translate(va).ok_or("KPTI span not mapped")? & !(PAGE_SIZE - 1);
+                walk::map_4k_in(&mut ActiveTables, t, va, pa, flags)?;
+                va += PAGE_SIZE;
+            }
+            Ok((end - first) / PAGE_SIZE)
+        }
+
+        /// Build the shared kernel half once all TSS stacks exist (APs are
+        /// prepared before `paging::init`). Returns the number of 4 KiB
+        /// kernel pages mapped into every user address space.
+        pub(in super::super) fn build() -> Result<u64, &'static str> {
+            let t = mm::alloc_frame().ok_or("OOM building KPTI template")?;
+            mm::zero_frame(&t);
+            // Lives for the whole boot: every shadow copies its kernel half.
+            let t = core::mem::ManuallyDrop::new(t).addr();
+            let text = crate::highhalf::section(b".kentry").ok_or("no .kentry section")?;
+            let data = crate::highhalf::section(b".kdata").ok_or("no .kdata section")?;
+            let mut n = map_span(t, text.0, text.1, PageFlags(FLAG_PRESENT))?;
+            n += map_span(t, data.0, data.1, PageFlags::KERNEL_RW)?;
+            let mut err = None;
+            crate::trap::x86_64::entry_stack_tops(|top| {
+                match map_span(t, top - PAGE_SIZE, PAGE_SIZE, PageFlags::KERNEL_RW) {
+                    Ok(k) => n += k,
+                    Err(e) => err = Some(e),
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            TEMPLATE.store(t, Ordering::Release);
+            Ok(n)
+        }
+
+        /// A fresh shadow root for `root`: template kernel half, `root`'s
+        /// user half. None before `build` or on OOM.
+        pub(in super::super) fn new_shadow(root: u64) -> Option<u64> {
+            let t = TEMPLATE.load(Ordering::Acquire);
+            if t == 0 {
+                return None;
+            }
+            let s = mm::alloc_frame()?;
+            let s_addr = s.addr();
+            core::mem::forget(s);
+            // SAFETY: `s_addr` is a fresh exclusively owned frame; `root` and
+            // `t` are live PML4 frames (read only). All are direct-mapped.
+            unsafe {
+                let dst = crate::phys::ptr::<u64>(s_addr);
+                let tp = crate::phys::ptr::<u64>(t) as *const u64;
+                let rp = crate::phys::ptr::<u64>(root) as *const u64;
+                for i in 0..512 {
+                    let e = if i < crate::phys::KERNEL_HALF_SLOT {
+                        rp.add(i).read_volatile()
+                    } else {
+                        tp.add(i).read_volatile()
+                    };
+                    dst.add(i).write_volatile(e);
+                }
+            }
+            Some(s_addr)
+        }
+
+        /// Copy `root`'s PML4 entry covering user `va` into `shadow` if they
+        /// differ (a PDPT added or its USER bit promoted after the shadow
+        /// was made). Returns whether anything changed (retry the access).
+        pub(in super::super) fn sync_user_slot(root: u64, shadow: u64, va: u64) -> bool {
+            let i = p4_index(va);
+            if i >= crate::phys::KERNEL_HALF_SLOT || shadow == 0 {
+                return false;
+            }
+            let mut m = ActiveTables;
+            let want = walk::TableMemory::read(&m, root, i);
+            if walk::TableMemory::read(&m, shadow, i) == want {
+                return false;
+            }
+            walk::TableMemory::write(&mut m, shadow, i, want);
+            true
+        }
+
+        /// Boot check of the shadow layout on a scratch user root: entry
+        /// text/data and a stack top translate identically, kernel heap and
+        /// the root's own frame do not, and a user page appears after sync.
+        pub(in super::super) fn selftest() -> Result<(), &'static str> {
+            if TEMPLATE.load(Ordering::Acquire) == 0 {
+                return Ok(());
+            }
+            let root = super::create_user_pml4().ok_or("OOM in KPTI selftest")?;
+            let shadow = pcid::TABLE.shadow(root);
+            let res = (|| {
+                if shadow == 0 {
+                    return Err("user root has no KPTI shadow");
+                }
+                let m = ActiveTables;
+                let text = crate::highhalf::section(b".kentry").ok_or("no .kentry")?;
+                let slots = crate::syscall::x86_64::entry_slots();
+                for va in [text.0, slots.0, slots.0 + slots.1 - 1] {
+                    if walk::translate_in(&m, shadow, va) != walk::translate_in(&m, root, va) {
+                        return Err("KPTI shadow misses entry text/data");
+                    }
+                }
+                let mut top_ok = true;
+                crate::trap::x86_64::entry_stack_tops(|top| {
+                    top_ok &= walk::translate_in(&m, shadow, top - 8).is_some();
+                });
+                let heap = crate::phys::p2v(root);
+                if !top_ok || walk::translate_in(&m, shadow, heap).is_some() {
+                    return Err("KPTI shadow maps the wrong kernel pages");
+                }
+                let va = 0x7f00_0000_0000u64;
+                let f = mm::alloc_frame().ok_or("OOM in KPTI selftest")?;
+                let pa = f.addr();
+                core::mem::forget(f);
+                walk::map_4k_in(&mut ActiveTables, root, va, pa, PageFlags::USER_RW)?;
+                if walk::translate_in(&m, shadow, va).is_some()
+                    || !sync_user_slot(root, shadow, va)
+                    || walk::translate_in(&m, shadow, va) != Some(pa)
+                    || sync_user_slot(root, shadow, va)
+                {
+                    return Err("KPTI shadow user-half sync");
+                }
+                Ok(())
+            })();
+            super::destroy_user_pml4(root)?;
+            res
+        }
     }
 
     pub(super) struct Hardware;
@@ -1249,6 +1459,21 @@ pub(crate) fn ap_enable_nxe() {
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 pub(crate) fn ap_enable_pcid() -> bool {
     x86_64::enable_pcid(false)
+}
+
+/// KPTI: on a Ring 3 #PF at `va`, refresh the active root's shadow PML4
+/// slot if it lags the root. True if it changed (just retry the access).
+pub fn kpti_sync_fault(va: u64) -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        let root = active_pml4();
+        x86_64::kpti::sync_user_slot(root, pcid::TABLE.shadow(root), va)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = va;
+        false
+    }
 }
 
 /// Switch the active address space (`CR3`) to `pml4_phys`.
@@ -2065,7 +2290,12 @@ pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
     }
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        clone_tree(&mut x86_64::Hardware, src_pml4).ok()
+        let child = clone_tree(&mut x86_64::Hardware, src_pml4).ok()?;
+        if !x86_64::register_user_root(child) {
+            destroy(&mut x86_64::Hardware, child, 4);
+            return None;
+        }
+        Some(child)
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
@@ -2096,7 +2326,8 @@ pub fn active_pml4() -> u64 {
 pub fn selftest() -> Result<(), &'static str> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        x86_64::selftest()
+        x86_64::selftest()?;
+        x86_64::kpti::selftest()
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
@@ -2965,12 +3196,15 @@ pub mod pcid {
     /// Open-addressed table: slot `p` (1..SLOTS) holds the root owning PCID `p`.
     pub struct Table {
         roots: [AtomicU64; SLOTS],
+        /// KPTI shadow root of the root in the same slot (0 = none).
+        shadows: [AtomicU64; SLOTS],
     }
 
     impl Table {
         pub const fn new() -> Self {
             Self {
                 roots: [const { AtomicU64::new(0) }; SLOTS],
+                shadows: [const { AtomicU64::new(0) }; SLOTS],
             }
         }
 
@@ -3014,16 +3248,38 @@ pub mod pcid {
                 .map(|s| s as u16)
         }
 
-        /// Free `root`'s PCID. Caller: after an acknowledged all-PCID flush.
-        pub fn release(&self, root: u64) {
+        /// Attach KPTI shadow `s` to `root` (which must hold a PCID).
+        pub fn set_shadow(&self, root: u64, s: u64) -> bool {
+            match self.lookup(root) {
+                Some(p) => {
+                    self.shadows[p as usize].store(s, Ordering::Release);
+                    true
+                }
+                None => false,
+            }
+        }
+
+        /// KPTI shadow of `root` (0 = none).
+        #[inline]
+        pub fn shadow(&self, root: u64) -> u64 {
+            self.lookup(root)
+                .map_or(0, |p| self.shadows[p as usize].load(Ordering::Acquire))
+        }
+
+        /// Free `root`'s PCID, returning its KPTI shadow (0 = none) for the
+        /// caller to free. Caller: after an acknowledged all-PCID flush.
+        pub fn release(&self, root: u64) -> u64 {
             if let Some(p) = self.lookup(root) {
+                let s = self.shadows[p as usize].swap(0, Ordering::AcqRel);
                 let _ = self.roots[p as usize].compare_exchange(
                     root,
                     0,
                     Ordering::AcqRel,
                     Ordering::Relaxed,
                 );
+                return s;
             }
+            0
         }
     }
 
