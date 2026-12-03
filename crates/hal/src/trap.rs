@@ -1988,9 +1988,14 @@ mod tests {
             "pop rdx",
             "pop rcx",
             "pop rax",
-            "iretq",
         ];
         assert_eq!(&a[n - tail.len()..], tail);
+        // The exit is the paranoid KPTI iretq (restores the entry CR3), which
+        // is a macro and so not in the quoted-string listing.
+        let src = include_str!("trap.rs");
+        let body = &src[src.find("unsafe extern \"sysv64\" fn isr_nmi(").unwrap()..];
+        let body = &body[..body.find("\n        );").unwrap()];
+        assert!(body.contains("\"pop rax\",\n            kpti_paranoid_iretq!(),"));
         assert_eq!(a.iter().filter(|i| *i == "swapgs").count(), 2);
         // rbx is only read between the decision and the exit.
         for i in &a[s + 2..n - tail.len()] {

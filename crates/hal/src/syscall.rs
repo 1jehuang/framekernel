@@ -2179,7 +2179,23 @@ mod tests {
         let pops: std::vec::Vec<_> = regs(&res[cut..], "pop ");
         let want: std::vec::Vec<_> = FRAME_FIELDS.iter().map(|s| s.to_string()).collect();
         assert_eq!(pops, want);
-        assert_eq!(res[cut], "mov rsp, rdi");
+        // KPTI: the image is copied into the `.kdata` exit area and popped
+        // from there after the user CR3 is loaded.
+        assert_eq!(
+            &res[cut..cut + 10],
+            [
+                "mov rsi, rdi",
+                "lea rdi, [r9 + {exit}]",
+                "mov ecx, 20",
+                "cld",
+                "rep movsq",
+                "lea rsp, [r9 + {exit}]",
+                "mov rax, [r9 + 56]",
+                "test rax, rax",
+                "jz 95f",
+                "mov cr3, rax",
+            ]
+        );
         assert_eq!(res.last().unwrap(), "iretq");
         assert_eq!(size_of::<SyscallFrame>(), 15 * 8);
     }
@@ -2317,7 +2333,19 @@ mod tests {
         let a = naked_asm_of("syscall_entry");
         assert_eq!(a[0], "swapgs");
         assert_eq!(a[1], "mov qword ptr gs:[8], rsp");
-        assert_eq!(a[2], "mov rsp, qword ptr gs:[0]");
+        // KPTI: the kernel CR3 (gs:[48], 0 = KPTI off) is loaded through RSP
+        // as scratch before the kernel stack, the first non-shadow memory.
+        assert_eq!(
+            &a[2..8],
+            [
+                "mov rsp, qword ptr gs:[48]",
+                "test rsp, rsp",
+                "jz 91f",
+                "mov cr3, rsp",
+                "91:",
+                "mov rsp, qword ptr gs:[0]",
+            ]
+        );
         let pushes = regs(&a, "push ");
         assert_eq!(pushes.len(), 15);
         assert_eq!(size_of::<SyscallFrame>(), 15 * 8);
