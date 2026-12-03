@@ -1328,8 +1328,12 @@ impl ProcessContext {
         if len == 0 {
             return 0;
         }
+        // PROT_READ/PROT_NONE stay read-only: mapping them writable broke
+        // CAS sharing (an eager 4 KiB copy per shared page, e.g. ld.so RELRO).
         let new_flags = if (prot & PROT_EXEC) != 0 && (prot & PROT_WRITE) == 0 {
             PageFlags::USER_RX
+        } else if prot & PROT_WRITE == 0 {
+            PageFlags::USER_RO
         } else {
             PageFlags::USER_RW
         };

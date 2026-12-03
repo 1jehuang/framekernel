@@ -357,8 +357,10 @@ mod x86_64 {
                 if let Some(e) = walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), va) {
                     cleared[n] = (va, e);
                     n += 1;
+                    i += 1;
+                } else {
+                    i += walk::absent_span_pages(&ActiveTables, read_cr3(), va).max(1);
                 }
-                i += 1;
             }
             if n == 0 {
                 continue;
@@ -402,11 +404,12 @@ mod x86_64 {
             let mut n = 0;
             while i < pages && n < CHUNK {
                 let va = start + i * PAGE_SIZE;
-                i += 1;
                 let root = read_cr3();
                 if let Some(t) = walk::protect_page_in(&mut ActiveTables, root, va, flags) {
                     touched[n] = t;
+                    i += 1;
                 } else {
+                    i += walk::absent_span_pages(&ActiveTables, root, va).max(1);
                     continue;
                 }
                 n += 1;
@@ -850,6 +853,33 @@ pub(crate) mod walk {
     #[cfg_attr(not(any(test, kani)), allow(dead_code))]
     pub(crate) fn unmap_4k_in<M: TableMemory>(m: &mut M, root: u64, vaddr: u64) -> Option<u64> {
         unmap_4k_entry_in(m, root, vaddr).map(|e| e & ADDR)
+    }
+
+    /// Pages from `vaddr` (4 KiB aligned) to the end of the absent
+    /// upper-level entry covering it (a missing PML4E/PDPTE/PDE), or 0 if a
+    /// leaf table covers `vaddr`. Range walkers use it to skip unpopulated
+    /// 512 GiB / 1 GiB / 2 MiB spans instead of walking every 4 KiB page.
+    pub(crate) fn absent_span_pages<M: TableMemory>(m: &M, root: u64, vaddr: u64) -> u64 {
+        if !is_canonical_address(vaddr) || vaddr & 4095 != 0 {
+            return 0;
+        }
+        let mut table = root;
+        for (idx, shift) in [
+            (p4_index(vaddr), 39),
+            (p3_index(vaddr), 30),
+            (p2_index(vaddr), 21),
+        ] {
+            let e = m.read(table, idx);
+            if e & FLAG_PRESENT == 0 {
+                let size = 1u64 << shift;
+                return ((vaddr | (size - 1)) - vaddr + 1) / 0x1000;
+            }
+            if e & FLAG_HUGE != 0 {
+                return 0;
+            }
+            table = e & ADDR;
+        }
+        0
     }
 
     /// Remove a present 4 KiB leaf and return the whole former entry.
@@ -1313,6 +1343,54 @@ pub fn selftest() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Tables {
+        t: std::collections::BTreeMap<u64, [u64; 512]>,
+        next: u64,
+    }
+    impl walk::TableMemory for Tables {
+        fn read(&self, table: u64, index: usize) -> u64 {
+            self.t[&table][index]
+        }
+        fn write(&mut self, table: u64, index: usize, entry: u64) {
+            self.t.get_mut(&table).unwrap()[index] = entry;
+        }
+        fn alloc_table(&mut self) -> Option<u64> {
+            self.next += 0x1000;
+            self.t.insert(self.next, [0; 512]);
+            Some(self.next)
+        }
+    }
+
+    #[test]
+    fn absent_span_skips_exactly_the_unpopulated_region() {
+        use walk::{TableMemory, absent_span_pages, map_4k_in};
+        let mut m = Tables::default();
+        let root = m.alloc_table().unwrap();
+        let va = 0x4000_0000_0000u64 + 0x20_0000 * 3 + 0x5000;
+        // Empty root: skip to the end of the 512 GiB PML4 slot.
+        assert_eq!(
+            absent_span_pages(&m, root, va),
+            (0x80_0000_0000 - (va % 0x80_0000_0000)) / 4096
+        );
+        map_4k_in(&mut m, root, va, 0x9000_0000, PageFlags::USER_RW).unwrap();
+        // Leaf table exists: never skip (even for absent leaves in it).
+        assert_eq!(absent_span_pages(&m, root, va), 0);
+        assert_eq!(absent_span_pages(&m, root, va + 0x1000), 0);
+        // Next 2 MiB has no PDE: skip exactly to its end.
+        let next = (va | 0x1f_ffff) + 1 + 0x3000;
+        assert_eq!(absent_span_pages(&m, root, next), 512 - 3);
+        // Skipping never passes a mapped page.
+        let mut p = va - 0x20_0000 * 3;
+        let mut seen = false;
+        while p < va + 0x40_0000 {
+            seen |= p == va;
+            p += absent_span_pages(&m, root, p).max(1) * 4096;
+        }
+        assert!(seen);
+        assert_eq!(absent_span_pages(&m, root, va + 1), 0);
+    }
 
     #[test]
     fn mapping_admission_rejects_address_injection_and_invalid_inputs() {
