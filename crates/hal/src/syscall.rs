@@ -2265,6 +2265,7 @@ mod proofs {
             rax: kani::any(),
             rsp: kani::any(),
             fs_base: kani::any(),
+            gs_base: kani::any(),
             user_rcx: kani::any(),
             user_r11: kani::any(),
             iret: kani::any(),
