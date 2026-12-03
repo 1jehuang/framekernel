@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -552,6 +553,25 @@ static int t_futex_xproc_cow(void) {
     int *f = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(f != MAP_FAILED);
     return xproc_wait(f, FUTEX_WAIT, FUTEX_WAKE, 0);
+}
+static volatile int mt_done;
+static void *mt_sibling(void *a) {
+    (void)a;
+    while (!mt_done) usleep(2000);
+    return NULL;
+}
+// The waiter is one thread of a multi-threaded process (a sibling keeps
+// running), so it parks per-thread rather than blocking the whole process.
+static int t_futex_xproc_mt(void) {
+    int *f = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(f != MAP_FAILED);
+    pthread_t th;
+    mt_done = 0;
+    CHECK(pthread_create(&th, NULL, mt_sibling, NULL) == 0);
+    int r = xproc_wait(f, FUTEX_WAIT, FUTEX_WAKE, 1);
+    mt_done = 1;
+    pthread_join(th, NULL);
+    return r;
 }
 static int t_futex_bitset(void) {
     int f = 0;
@@ -1512,6 +1532,7 @@ static const struct tcase cases[] = {
     {"futex_xproc_shared", t_futex_xproc_shared},
     {"futex_xproc_private", t_futex_xproc_private},
     {"futex_xproc_cow", t_futex_xproc_cow},
+    {"futex_xproc_mt", t_futex_xproc_mt},
     {"futex_bitset", t_futex_bitset},
     {"fork01", t_fork01},
     {"fork_nested", t_fork_nested},

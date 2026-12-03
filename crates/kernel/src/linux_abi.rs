@@ -3449,11 +3449,7 @@ impl ProcessContext {
                 // waiting on the same physical word.
                 if op & futex_shared::FUTEX_PRIVATE_FLAG == 0 && n < max {
                     if let Some(k) = self.futex_shared_key(uaddr) {
-                        let w = futex_shared::SHARED.lock().wake(k, max - n, self.pid);
-                        if w > 0 {
-                            tasks::kick_io();
-                        }
-                        n += w;
+                        n += tasks::futex_wake_shared(k, max - n, self.pid);
                     }
                 }
                 n as i64

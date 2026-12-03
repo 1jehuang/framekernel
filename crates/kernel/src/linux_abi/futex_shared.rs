@@ -20,6 +20,9 @@ struct Waiter {
     /// Physical address of the futex word (frame base + offset).
     key: u64,
     woken: bool,
+    /// `Some(uaddr)`: a thread of a multi-threaded process parked in its
+    /// `futex_parked` on `uaddr` (woken by moving it to its run list).
+    parked: Option<u64>,
 }
 
 /// FIFO of shared waiters (Linux wakes in queue order).
@@ -58,15 +61,32 @@ impl Table {
             return Armed::Woken;
         }
         match self.0.iter_mut().find(|w| w.pid == pid && w.tid == tid) {
-            Some(w) => w.key = key,
+            Some(w) => {
+                w.key = key;
+                w.parked = None;
+            }
             None => self.0.push(Waiter {
                 pid,
                 tid,
                 key,
                 woken: false,
+                parked: None,
             }),
         }
         Armed::Waiting
+    }
+
+    /// Register thread `(pid, tid)` parked in its process's `futex_parked`
+    /// on `uaddr` (replacing any older entry of the same thread).
+    pub(super) fn arm_parked(&mut self, pid: i64, tid: u64, key: u64, uaddr: u64) {
+        self.cancel(pid, tid);
+        self.0.push(Waiter {
+            pid,
+            tid,
+            key,
+            woken: false,
+            parked: Some(uaddr),
+        });
     }
 
     /// The wait ended another way (EAGAIN, ETIMEDOUT, EINTR): forget it.
@@ -80,16 +100,35 @@ impl Table {
     }
 
     /// Wake up to `max` waiters on `key` outside process `waker`; returns
-    /// how many were woken.
-    pub(super) fn wake(&mut self, key: u64, max: usize, waker: i64) -> usize {
+    /// how many were woken. A parked thread is woken by `unpark(pid, tid,
+    /// uaddr)`, which returns false if it is no longer parked there (it timed
+    /// out, took a signal or was woken by its own process): such stale
+    /// entries are dropped without counting.
+    pub(super) fn wake(
+        &mut self,
+        key: u64,
+        max: usize,
+        waker: i64,
+        mut unpark: impl FnMut(i64, u64, u64) -> bool,
+    ) -> usize {
         let mut n = 0;
-        for w in self.0.iter_mut() {
-            if n == max {
-                break;
+        let mut i = 0;
+        while i < self.0.len() && n < max {
+            let w = self.0[i];
+            if w.key != key || w.woken || w.pid == waker {
+                i += 1;
+                continue;
             }
-            if w.key == key && !w.woken && w.pid != waker {
-                w.woken = true;
-                n += 1;
+            match w.parked {
+                None => {
+                    self.0[i].woken = true;
+                    n += 1;
+                    i += 1;
+                }
+                Some(uaddr) => {
+                    self.0.remove(i);
+                    n += usize::from(unpark(w.pid, w.tid, uaddr));
+                }
             }
         }
         n
@@ -105,6 +144,41 @@ pub(super) static SHARED: SpinLock<Table> = SpinLock::new(Table::new());
 mod tests {
     use super::*;
 
+    fn never(_: i64, _: u64, _: u64) -> bool {
+        panic!("no parked waiter expected")
+    }
+
+    #[test]
+    fn parked_threads_unpark_in_fifo_and_stale_entries_steal_nothing() {
+        let mut t = Table::new();
+        t.arm_parked(10, 11, 0x5000, 0x7000);
+        t.arm_parked(10, 12, 0x5000, 0x7000);
+        t.arm(20, 20, 0x5000);
+        t.arm_parked(30, 31, 0x5000, 0x9000);
+        // tid 11 already left futex_parked (stale): dropped, not counted.
+        let mut seen = alloc::vec::Vec::new();
+        let n = t.wake(0x5000, 2, 99, |p, tid, ua| {
+            seen.push((p, tid, ua));
+            tid != 11
+        });
+        assert_eq!(n, 2);
+        assert_eq!(seen, [(10, 11, 0x7000), (10, 12, 0x7000)]);
+        // The stale entry did not count, so the single-threaded waiter was
+        // the second wake; the other process's parked thread is next.
+        assert!(t.take_woken(20, 20));
+        assert_eq!(
+            t.wake(0x5000, 9, 99, |p, tid, ua| (p, tid, ua) == (30, 31, 0x9000)),
+            1
+        );
+        assert_eq!(t.wake(0x5000, 9, 99, never), 0);
+        // Re-parking replaces the old entry; purge drops parked threads too.
+        t.arm_parked(40, 41, 0x6000, 0x1000);
+        t.arm_parked(40, 41, 0x6000, 0x2000);
+        assert_eq!(t.0.len(), 1);
+        t.purge(40);
+        assert_eq!(t.wake(0x6000, 9, 99, never), 0);
+    }
+
     #[test]
     fn wake_marks_fifo_and_retry_consumes_once() {
         let mut t = Table::new();
@@ -115,27 +189,31 @@ mod tests {
         assert_eq!(t.arm(10, 1, 0x5004), Armed::Waiting);
         assert_eq!(t.0.len(), 3);
         // Wake one: the oldest waiter on the key, never another key.
-        assert_eq!(t.wake(0x5004, 1, 99), 1);
+        assert_eq!(t.wake(0x5004, 1, 99, never), 1);
         assert_eq!(t.arm(11, 1, 0x5004), Armed::Waiting);
         assert_eq!(t.arm(10, 1, 0x5004), Armed::Woken);
         assert_eq!(t.arm(10, 1, 0x5004), Armed::Waiting, "consumed once");
         // Already-woken waiters are not counted twice.
-        assert_eq!(t.wake(0x5004, usize::MAX, 99), 2);
-        assert_eq!(t.wake(0x5004, usize::MAX, 99), 0);
-        assert_eq!(t.wake(0x6000, 0, 99), 0);
+        assert_eq!(t.wake(0x5004, usize::MAX, 99, never), 2);
+        assert_eq!(t.wake(0x5004, usize::MAX, 99, never), 0);
+        assert_eq!(t.wake(0x6000, 0, 99, never), 0);
     }
 
     #[test]
     fn waker_never_counts_its_own_process_and_cancel_purge_forget() {
         let mut t = Table::new();
         t.arm(10, 1, 0x5000);
-        assert_eq!(t.wake(0x5000, 1, 10), 0);
+        assert_eq!(t.wake(0x5000, 1, 10, never), 0);
         t.cancel(10, 1);
-        assert_eq!(t.wake(0x5000, 1, 99), 0, "cancelled waiter steals no wake");
+        assert_eq!(
+            t.wake(0x5000, 1, 99, never),
+            0,
+            "cancelled waiter steals no wake"
+        );
         t.arm(10, 1, 0x5000);
         t.arm(10, 2, 0x5000);
         t.purge(10);
-        assert_eq!(t.wake(0x5000, usize::MAX, 99), 0);
+        assert_eq!(t.wake(0x5000, usize::MAX, 99, never), 0);
         assert!(!t.take_woken(10, 1));
     }
 }

@@ -669,7 +669,8 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
     // A non-PRIVATE wait already woken by another process returns 0 even if
     // the word changed since (Linux: the wakeup dequeued us).
     let me = (proc.pid, proc.active_tid);
-    let shared = args.a2 & futex_shared::FUTEX_PRIVATE_FLAG == 0 && proc.runnable.is_empty();
+    let nonpriv = args.a2 & futex_shared::FUTEX_PRIVATE_FLAG == 0;
+    let shared = nonpriv && proc.runnable.is_empty();
     if shared && futex_shared::SHARED.lock().take_woken(me.0, me.1) {
         proc.task.wait_deadline = None;
         return FutexWait::Act(SyscallAction::Return(0));
@@ -717,6 +718,12 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
                 0
             },
         };
+        // A shared word: other processes' wakes reach this parked thread.
+        if let Some(k) = nonpriv.then(|| proc.futex_shared_key(args.a1)).flatten() {
+            futex_shared::SHARED
+                .lock()
+                .arm_parked(me.0, me.1, k, args.a1);
+        }
         proc.futex_parked.push((args.a1, t.deadline(), saved));
         proc.active_tid = next.tid;
         proc.sig_blocked = next.sig_blocked;
@@ -970,12 +977,36 @@ fn teardown_space(task: &mut TaskMeta, resume_pml4: u64) {
     }
 }
 
-/// A shared futex waker marked a blocked process woken: make I/O waiters
-/// runnable now (they re-check) instead of at the next task switch.
-pub(super) fn kick_io() {
-    if let Some(mut s) = SCHED.try_lock() {
+/// Cross-process `FUTEX_WAKE` of up to `max` waiters on shared word `key`
+/// (see `futex_shared`). Parked threads of other processes move to their
+/// run list (rax = 0) and their process is made runnable; blocked
+/// single-threaded waiters are marked woken and I/O waiters are kicked so
+/// they re-check now instead of at the next task switch.
+pub(super) fn futex_wake_shared(key: u64, max: usize, waker: i64) -> usize {
+    let mut g = SCHED.lock();
+    let s = &mut *g;
+    let n = futex_shared::SHARED
+        .lock()
+        .wake(key, max, waker, |pid, tid, uaddr| {
+            let Some(p) = s.parked.get_mut(&pid) else {
+                return false;
+            };
+            let parked = &mut p.proc.futex_parked;
+            let Some(i) = parked.iter().position(|e| e.2.tid == tid && e.0 == uaddr) else {
+                return false;
+            };
+            let (_, _, t) = parked.remove(i);
+            p.proc.runnable.push_back(t);
+            if s.rq.is_blocked((pid, 0)) {
+                s.rq.remove((pid, 0));
+                s.rq.enqueue((pid, 0));
+            }
+            true
+        });
+    if n > 0 {
         s.rq.wake(IO);
     }
+    n
 }
 
 /// The current process exits with internal `status`.
