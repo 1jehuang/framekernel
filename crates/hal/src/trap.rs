@@ -1254,6 +1254,15 @@ pub(crate) mod x86_64 {
             return;
         }
         if let Some(target) = crate::uaccess::fault_recovery_target(frame.rip, frame.cs, err, cr2) {
+            // Fork CoW: a kernel usercopy write (P|W, ring 0) into a CoW user
+            // page is broken here, lock-free, and the copy instruction
+            // retried, as Linux does. Needs CR0.WP=1 (asserted at boot).
+            if err & 3 == 3
+                && frame.cs & 3 == 0
+                && crate::paging::cow_fault(cr2) == crate::paging::CowFault::Resolved
+            {
+                return;
+            }
             frame.rip = target;
             return;
         }

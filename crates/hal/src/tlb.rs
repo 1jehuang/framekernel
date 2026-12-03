@@ -471,6 +471,17 @@ pub fn register_cpu(index: usize, base: u64) {
     hw::flush_all();
 }
 
+/// Invalidate `va` on this CPU only, in both KPTI PCIDs. For permission
+/// upgrades (a CoW leaf made writable in place): other CPUs holding the old,
+/// stricter translation just refault and find the new entry.
+pub fn flush_page_local(va: u64) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    for op in plan_local_dual(hw::caps(), va, hw::current_pcid()) {
+        hw::exec(op);
+    }
+    let _ = va;
+}
+
 /// Invalidate `va` on this CPU and every registered CPU. `true` iff all
 /// acknowledged; callers must not free the old frame otherwise.
 pub fn flush_page(va: u64) -> bool {

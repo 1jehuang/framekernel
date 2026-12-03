@@ -16,6 +16,58 @@ pub const FLAG_SHARED: u64 = 1 << 9;
 /// entry keeps its frame, which this table still owns: teardown, unmap, move,
 /// fork and re-protect treat it as a live leaf. Never set on table entries.
 pub const FLAG_PROT_NONE: u64 = 1 << 10;
+/// Software (AVL) bit: fork copy-on-write (P2.4). The leaf's private frame
+/// may be mapped by other address spaces too (`cowref` counts the extra
+/// mappings), so the hardware Writable bit is clear. A write fault breaks the
+/// share in [`cow_fault`]: reuse in place if no other mapping remains, else
+/// copy. The frame is still owned by this table for teardown (freeing goes
+/// through `cowref::put`). Never set together with `FLAG_SHARED`.
+pub const FLAG_COW: u64 = 1 << 11;
+/// Ignored bit 52: the logical (VMA) write permission of a `FLAG_COW` leaf,
+/// whose hardware Writable bit is clear. Only meaningful with `FLAG_COW`.
+pub const FLAG_COW_W: u64 = 1 << 52;
+/// Ignored bits 53..=58: a generation bumped on every fork write-protect of a
+/// `FLAG_COW` leaf, so a fault's compare-exchange against an entry read before
+/// a concurrent fork shared the frame again fails instead of re-enabling W
+/// (the ABA a no-op re-mark would allow).
+pub const COW_GEN_MASK: u64 = 0x3f << 53;
+const COW_GEN_ONE: u64 = 1 << 53;
+/// All software bits a `FLAG_COW` leaf may carry.
+pub const COW_SOFT: u64 = FLAG_COW | FLAG_COW_W | COW_GEN_MASK;
+
+/// Write-protect a private leaf for fork CoW: clear W, set `FLAG_COW`, keep
+/// the logical write permission in `FLAG_COW_W`, bump the generation.
+#[inline]
+pub const fn cow_mark_entry(e: u64) -> u64 {
+    let w = if e & (FLAG_WRITABLE | FLAG_COW_W) != 0 {
+        FLAG_COW_W
+    } else {
+        0
+    };
+    let generation = (e & COW_GEN_MASK).wrapping_add(COW_GEN_ONE) & COW_GEN_MASK;
+    (e & !(FLAG_WRITABLE | COW_SOFT)) | FLAG_COW | w | generation
+}
+
+/// The writable private leaf that replaces a broken `FLAG_COW` leaf `e`,
+/// mapping `frame` (the same frame when reused in place).
+#[inline]
+pub const fn cow_break_entry(e: u64, frame: u64) -> u64 {
+    const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+    (e & !(ADDR | COW_SOFT)) | (frame & ADDR) | FLAG_WRITABLE
+}
+
+/// Outcome of [`cow_fault`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CowFault {
+    /// Not a writable CoW leaf: the fault is a genuine protection error.
+    NotCow,
+    /// The leaf is writable now (broken here or by a racing CPU): retry.
+    Resolved,
+    /// cgroup `memory.max` refused the copy (memcg OOM: SIGKILL).
+    OverLimit,
+    /// No free frame for the copy.
+    NoMemory,
+}
 
 /// A live 4 KiB leaf: hardware-present, or a PROT_NONE leaf holding a frame.
 /// Only meaningful for level-1 entries (tables never carry `FLAG_PROT_NONE`).
@@ -188,6 +240,32 @@ mod x86_64 {
                 options(nomem, nostack, preserves_flags),
             );
         }
+        enable_write_protect();
+    }
+
+    /// CR0.WP: ring 0 honours read-only user leaves, so a kernel usercopy
+    /// write into a fork CoW page faults (and is broken) instead of silently
+    /// writing a frame another address space still maps. APs come out of
+    /// INIT-SIPI with WP=0, so every CPU sets it (via `enable_nxe`).
+    fn enable_write_protect() {
+        const CR0_WP: u64 = 1 << 16;
+        let cr0: u64;
+        // SAFETY: reading CR0 in ring 0 has no side effects.
+        unsafe { asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags)) };
+        if cr0 & CR0_WP == 0 {
+            // SAFETY: setting WP only makes supervisor writes honour R/W in
+            // the page tables; every kernel mapping the kernel writes is
+            // writable (highhalf clears WP itself around its one exception).
+            unsafe { asm!("mov cr0, {}", in(reg) cr0 | CR0_WP, options(nostack, preserves_flags)) };
+        }
+    }
+
+    /// Whether this CPU has CR0.WP set (boot selftest / CoW precondition).
+    pub fn write_protect_enabled() -> bool {
+        let cr0: u64;
+        // SAFETY: reading CR0 in ring 0 has no side effects.
+        unsafe { asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags)) };
+        cr0 & (1 << 16) != 0
     }
 
     /// Enable NXE and clone the firmware PML4 into a kernel-owned writable frame.
@@ -755,7 +833,13 @@ mod x86_64 {
         const KEEP: u64 =
             FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE | FLAG_PROT_NONE;
         walk::for_each_user_leaf_in(&ActiveTables, read_cr3(), &mut |va, e| {
-            f(va, PageFlags(e & KEEP))
+            // A CoW leaf reports its logical (VMA) write permission.
+            let w = if e & (FLAG_COW | FLAG_COW_W) == FLAG_COW | FLAG_COW_W {
+                FLAG_WRITABLE
+            } else {
+                0
+            };
+            f(va, PageFlags((e & KEEP) | w))
         })
     }
 
@@ -1273,6 +1357,159 @@ mod x86_64 {
         fn unshare(&mut self, frame: u64) {
             mm::shared_dec(mm::SharedFrame::from_shared_leaf(frame));
         }
+        fn cow_share(&mut self, frame: u64) -> bool {
+            // User-mapped frames are never DMA-pinned (dmaguard), so the
+            // alias cannot hand a device-visible frame to a second tenant.
+            crate::cowref::share(frame)
+        }
+        fn cow_mark(&mut self, table: u64, index: usize, expect: u64) -> Result<u64, u64> {
+            let marked = cow_mark_entry(expect);
+            // SAFETY: `table` is a live identity-mapped page-table frame of the
+            // fork source and index < 512, so the slot is a valid, 8-byte
+            // aligned u64 for the table's lifetime. The CPU's A/D updates to
+            // it are locked RMWs, so an atomic compare-exchange is the only
+            // sound way to rewrite a live entry without losing them.
+            let slot = unsafe {
+                core::sync::atomic::AtomicU64::from_ptr(crate::phys::ptr::<u64>(table).add(index))
+            };
+            slot.compare_exchange(expect, marked, Ordering::AcqRel, Ordering::Acquire)
+                .map(|_| marked)
+        }
+    }
+
+    /// The live level-1 slot mapping `va` in `root` (4 KiB leaves only).
+    fn leaf_slot(root: u64, va: u64) -> Option<&'static core::sync::atomic::AtomicU64> {
+        let mut table = root & ADDR_MASK;
+        for shift in [39u32, 30, 21] {
+            let i = ((va >> shift) & 511) as usize;
+            // SAFETY: `table` is a live page-table frame reached from the
+            // active root through present non-huge entries; i < 512.
+            let e = unsafe {
+                (crate::phys::ptr::<u64>(table) as *const u64)
+                    .add(i)
+                    .read_volatile()
+            };
+            if e & FLAG_PRESENT == 0 || e & FLAG_HUGE != 0 {
+                return None;
+            }
+            table = e & ADDR_MASK;
+        }
+        let i = ((va >> 12) & 511) as usize;
+        // SAFETY: as above; the level-1 table stays live while the active root
+        // maps it (tables of a live root are only freed at teardown, after the
+        // root stopped being active everywhere).
+        Some(unsafe {
+            core::sync::atomic::AtomicU64::from_ptr(crate::phys::ptr::<u64>(table).add(i))
+        })
+    }
+
+    /// Break fork CoW on a write fault at `va` in the active address space.
+    /// Lock-free: the leaf is replaced with a compare-exchange, so a racing
+    /// fault or fork on another CPU makes this attempt retry, never double-map.
+    pub fn cow_fault(va: u64) -> CowFault {
+        let root = read_cr3();
+        if fork_mapping_locked(root) || !(crate::uaccess::USER_MIN..1u64 << 47).contains(&va) {
+            return CowFault::NotCow;
+        }
+        let va = va & !(PAGE_SIZE - 1);
+        let Some(slot) = leaf_slot(root, va) else {
+            return CowFault::NotCow;
+        };
+        loop {
+            let e = slot.load(Ordering::Acquire);
+            if e & (FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER)
+                == FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER
+            {
+                // Already broken by another CPU: a stale read-only TLB entry.
+                flush_local(va);
+                return CowFault::Resolved;
+            }
+            if e & (FLAG_PRESENT | FLAG_USER | FLAG_COW | FLAG_COW_W)
+                != FLAG_PRESENT | FLAG_USER | FLAG_COW | FLAG_COW_W
+            {
+                return CowFault::NotCow;
+            }
+            let old = e & ADDR_MASK;
+            if !crate::cowref::is_shared(old) {
+                // Sole mapping left: re-enable W in place. Upgrading needs only
+                // a local invalidation (other CPUs refault and see W).
+                if slot
+                    .compare_exchange(
+                        e,
+                        cow_break_entry(e, old),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    flush_local(va);
+                    return CowFault::Resolved;
+                }
+                continue;
+            }
+            let new = match mm::alloc_frame_charged() {
+                Ok(f) => f,
+                Err(mm::ChargeErr::OverLimit) => return CowFault::OverLimit,
+                Err(mm::ChargeErr::NoMemory) => return CowFault::NoMemory,
+            };
+            if crate::dmaguard::claim_user(new.addr()) != crate::dmaguard::Claim::Ok {
+                mm::dealloc_frame(new);
+                return CowFault::NoMemory;
+            }
+            // SAFETY: `old` is a live user frame (this leaf holds a reference)
+            // and `new` a distinct, freshly allocated, unpublished frame; the
+            // kernel direct map covers all RAM.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    crate::phys::ptr::<u8>(old) as *const u8,
+                    crate::phys::ptr::<u8>(new.addr()),
+                    PAGE_SIZE as usize,
+                )
+            };
+            let ne = cow_break_entry(e, new.addr());
+            if slot
+                .compare_exchange(e, ne, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                mm::dealloc_frame(new);
+                continue;
+            }
+            // The leaf owns `new` now. Other CPUs may still cache the old
+            // read-only translation: drop this mapping's reference on `old`
+            // only once every CPU acknowledged; otherwise leak it.
+            core::mem::forget(new);
+            cow_break_commit(va, old);
+            return CowFault::Resolved;
+        }
+    }
+
+    /// Release the broken leaf's old frame reference after a shootdown of
+    /// `va`. `false`: not acknowledged, the reference is leaked (never freed
+    /// while a stale TLB entry could still read it). chick owns hardening.
+    pub(super) fn cow_break_commit(va: u64, old: u64) -> bool {
+        if flush_tlb(va) {
+            mm::dealloc_frame(PhysFrame::from_cleared_leaf(old));
+            true
+        } else {
+            COW_LEAKED_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            false
+        }
+    }
+
+    /// After a CoW fork marked the active parent's leaves read-only: every
+    /// CPU must drop cached writable translations before the share is relied
+    /// on. `false` fails the fork. chick owns scoping this to the parent's CPUs.
+    pub(super) fn cow_downgrade_flush(_root: u64) -> bool {
+        crate::tlb::flush_all_cpus_scoped(true)
+    }
+
+    /// CoW-broken frames leaked because a TLB shootdown was not acknowledged.
+    pub(super) static COW_LEAKED_FRAMES: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+
+    #[inline]
+    fn flush_local(va: u64) {
+        crate::tlb::flush_page_local(va);
     }
 }
 
@@ -1448,6 +1685,20 @@ pub fn destroy_user_pml4(root: u64) -> Result<(), &'static str> {
     }
 }
 
+/// Break fork copy-on-write for a write fault at `va` in the active address
+/// space (see [`FLAG_COW`]). Lock-free; safe to call from the #PF path.
+pub fn cow_fault(va: u64) -> CowFault {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::cow_fault(va)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = va;
+        CowFault::NotCow
+    }
+}
+
 /// Translate a virtual address in the active address space to its physical address.
 pub fn translate(vaddr: u64) -> Option<u64> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -1619,7 +1870,9 @@ pub(crate) mod walk {
         flags: PageFlags,
         soft: u64,
     ) -> Result<u64, &'static str> {
-        if soft & !FLAG_SHARED != 0 {
+        if soft & !(FLAG_SHARED | COW_SOFT) != 0
+            || (soft & FLAG_COW != 0 && (soft & FLAG_SHARED != 0 || flags.0 & FLAG_WRITABLE != 0))
+        {
             return Err("unsupported software leaf bits");
         }
         let leaf = checked_leaf_4k(vaddr, frame, flags)? | soft;
@@ -1668,7 +1921,14 @@ pub(crate) mod walk {
         let Some(e) = leaf_entry_in(m, root, src) else {
             return Ok(None);
         };
-        let prev = map_4k_soft_in(m, root, dst, e & ADDR, PageFlags(e & KEEP), e & FLAG_SHARED)?;
+        let prev = map_4k_soft_in(
+            m,
+            root,
+            dst,
+            e & ADDR,
+            PageFlags(e & KEEP),
+            e & (FLAG_SHARED | COW_SOFT),
+        )?;
         let removed = unmap_4k_entry_in(m, root, src);
         debug_assert_eq!(removed, Some(e));
         Ok(Some(prev))
@@ -1708,6 +1968,20 @@ pub(crate) mod walk {
         let e = unmap_4k_entry_in(m, root, va)?;
         if e & FLAG_SHARED != 0 && flags.0 & FLAG_WRITABLE != 0 {
             return Some((va, e, true));
+        }
+        if e & FLAG_COW != 0 {
+            // Fork CoW: the frame may still be shared, so W stays clear and
+            // the new permission is recorded in `FLAG_COW_W`; a write breaks
+            // the share in `cow_fault`.
+            let w = if flags.0 & FLAG_WRITABLE != 0 {
+                FLAG_COW_W
+            } else {
+                0
+            };
+            let soft = (e & (FLAG_COW | COW_GEN_MASK)) | w;
+            let ro = PageFlags(flags.0 & !FLAG_WRITABLE);
+            let _ = map_4k_soft_in(m, root, va, e & ADDR, ro, soft);
+            return Some((va, e, false));
         }
         // Reinstalls the same frame: tables already exist, cannot fail.
         let _ = map_4k_soft_in(m, root, va, e & ADDR, flags, e & FLAG_SHARED);
@@ -1986,6 +2260,20 @@ mod fork_tree {
         fn share(&mut self, frame: u64) -> bool;
         /// Drop a shared leaf's reference (its table is being destroyed).
         fn unshare(&mut self, frame: u64);
+        /// Take one more CoW mapping reference on a private leaf frame
+        /// (`cowref::share`); `false` if it cannot (the leaf is copied).
+        fn cow_share(&mut self, frame: u64) -> bool;
+        /// Atomically replace `table[index]` with `cow_mark_entry(expect)` if
+        /// it still equals `expect`. `Ok(marked)` or `Err(current)`.
+        fn cow_mark(&mut self, table: u64, index: usize, expect: u64) -> Result<u64, u64> {
+            let cur = self.entry(table, index);
+            if cur != expect {
+                return Err(cur);
+            }
+            let marked = cow_mark_entry(expect);
+            self.set(table, index, marked);
+            Ok(marked)
+        }
     }
     pub(super) fn checked_slot(
         owner: u64,
@@ -2087,10 +2375,44 @@ mod fork_tree {
         src: u64,
         dst: u64,
         level: usize,
+        cow: bool,
     ) -> Result<(), &'static str> {
         let indices = if level == 4 { 0..2 } else { 0..512 };
         for i in indices {
-            let e = m.entry(src, i);
+            let mut e = m.entry(src, i);
+            // Fork CoW (P2.4): alias a present private leaf in both trees,
+            // write-protected, one more `cowref` reference, instead of
+            // copying it. The source entry is re-marked with a compare-
+            // exchange: a concurrent CoW break on another CPU of the parent
+            // may have replaced its frame since `e` was read, in which case
+            // the reference just taken is dropped and the new entry retried.
+            // The caller flushes every CPU's TLB (`cow_downgrade_flush`)
+            // before either side can rely on the write protection.
+            if cow && level == 1 {
+                let mut aliased = false;
+                while e & (FLAG_PRESENT | FLAG_USER | FLAG_SHARED | FLAG_HUGE | (1 << 8))
+                    == FLAG_PRESENT | FLAG_USER
+                    && !PageFlags(e).is_wx_violation()
+                    && m.cow_share(e & ADDRESS)
+                {
+                    match m.cow_mark(src, i, e) {
+                        Ok(marked) => {
+                            m.set(dst, i, marked);
+                            aliased = true;
+                            break;
+                        }
+                        Err(now) => {
+                            // Drop the reference (frees it if a racing
+                            // break already released the other mapping).
+                            m.free(e & ADDRESS);
+                            e = now;
+                        }
+                    }
+                }
+                if aliased {
+                    continue;
+                }
+            }
             let live = if level == 1 {
                 leaf_live(e)
             } else {
@@ -2122,7 +2444,7 @@ mod fork_tree {
             if level == 1 {
                 m.copy_leaf(e & ADDRESS, child);
             } else {
-                populate(m, e & ADDRESS, child, level - 1)?;
+                populate(m, e & ADDRESS, child, level - 1, cow)?;
             }
         }
         Ok(())
@@ -2132,7 +2454,13 @@ mod fork_tree {
     fn is_shared_ro_leaf(e: u64) -> bool {
         e & (FLAG_SHARED | FLAG_WRITABLE) == FLAG_SHARED
     }
-    pub(super) fn clone_tree(m: &mut impl ForkMemory, src: u64) -> Result<u64, &'static str> {
+    /// `cow`: alias private leaves copy-on-write (live fork) instead of
+    /// copying them (the serialized child, whose mappings are immutable).
+    pub(super) fn clone_tree(
+        m: &mut impl ForkMemory,
+        src: u64,
+        cow: bool,
+    ) -> Result<u64, &'static str> {
         for i in 2..512 {
             if m.entry(src, i) & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT | FLAG_USER {
                 return Err("user mapping outside reserved fork slots");
@@ -2154,7 +2482,7 @@ mod fork_tree {
                 m.set(dst, i, e & !FLAG_USER);
             }
         }
-        if let Err(e) = populate(m, src, dst, 4) {
+        if let Err(e) = populate(m, src, dst, 4, cow) {
             destroy(m, dst, 4);
             return Err(e);
         }
@@ -2217,7 +2545,7 @@ pub fn clone_active_user_pml4() -> Result<OwnedUserPml4, &'static str> {
             .map_err(|_| "serialized fork already in progress")?;
         let original_cr3 = x86_64::raw_cr3();
         let parent = original_cr3 & 0x000f_ffff_ffff_f000;
-        match clone_tree(&mut x86_64::Hardware, parent) {
+        match clone_tree(&mut x86_64::Hardware, parent, false) {
             Ok(child) => {
                 SERIAL_CHILD.store(child, Ordering::Release);
                 Ok(OwnedUserPml4 {
@@ -2356,7 +2684,20 @@ pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
     }
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        let child = clone_tree(&mut x86_64::Hardware, src_pml4).ok()?;
+        let child = match clone_tree(&mut x86_64::Hardware, src_pml4, true) {
+            Ok(c) => c,
+            Err(e) => {
+                crate::kprintln!("[rust-kernel] fork clone failed: {e}");
+                return None;
+            }
+        };
+        // Fork CoW write-protected the parent's private leaves in place:
+        // no CPU may keep a writable translation of a now-shared frame.
+        if !x86_64::cow_downgrade_flush(src_pml4) {
+            crate::kprintln!("[rust-kernel] fork CoW downgrade flush not acknowledged");
+            destroy(&mut x86_64::Hardware, child, 4);
+            return None;
+        }
         if !x86_64::register_user_root(child) {
             destroy(&mut x86_64::Hardware, child, 4);
             return None;
@@ -3081,6 +3422,8 @@ mod fork_tests {
         remaining: usize,
         /// Extra references taken on shared frames by fork aliases.
         shared: BTreeMap<u64, u32>,
+        /// Extra CoW mappings per private frame (`cowref` model).
+        cow: BTreeMap<u64, u32>,
     }
     impl ForkMemory for Memory {
         fn alloc_zero(&mut self) -> Result<u64, &'static str> {
@@ -3105,7 +3448,19 @@ mod fork_tests {
             }
         }
         fn free(&mut self, f: u64) {
+            // `cowref::put` in `mm::dealloc_frame`: drop an extra mapping first.
+            if let Some(c) = self.cow.get_mut(&f) {
+                *c -= 1;
+                if *c == 0 {
+                    self.cow.remove(&f);
+                }
+                return;
+            }
             assert!(self.pages.remove(&f).is_some(), "double free");
+        }
+        fn cow_share(&mut self, f: u64) -> bool {
+            *self.cow.entry(f).or_default() += 1;
+            true
         }
         fn share(&mut self, f: u64) -> bool {
             *self.shared.entry(f).or_default() += 1;
@@ -3191,11 +3546,11 @@ mod fork_tests {
         let before = m.pages.clone();
         for budget in 0..6 {
             m.remaining = budget;
-            assert!(clone_tree(&mut m, root).is_err());
+            assert!(clone_tree(&mut m, root, false).is_err());
             assert_eq!(before, m.pages);
         }
         m.remaining = 6;
-        let child = clone_tree(&mut m, root).unwrap();
+        let child = clone_tree(&mut m, root, false).unwrap();
         assert_eq!(m.entry(child, 0), m.entry(root, 0));
         let mut ct = child;
         for _ in 0..3 {
@@ -3217,7 +3572,7 @@ mod fork_tests {
         m.set(table, 3, shared | PageFlags::USER_RO.0 | FLAG_SHARED);
         let before = m.pages.clone();
         m.remaining = 6;
-        let child = clone_tree(&mut m, root).unwrap();
+        let child = clone_tree(&mut m, root, false).unwrap();
         let mut ct = child;
         for _ in 0..3 {
             ct = m.entry(ct, 1) & !4095;
@@ -3233,8 +3588,82 @@ mod fork_tests {
         m.set(table, 2, other | PageFlags::USER_RX.0 | (1 << 8));
         let before = m.pages.clone();
         m.remaining = 100;
-        assert!(clone_tree(&mut m, root).is_err());
+        assert!(clone_tree(&mut m, root, false).is_err());
         assert_eq!(before, m.pages);
+    }
+    #[test]
+    fn cow_entries_never_writable_and_break_clears_soft_bits() {
+        let rw = 0x5000 | PageFlags::USER_RW.0;
+        let a = cow_mark_entry(rw);
+        assert_eq!(
+            a & (FLAG_WRITABLE | FLAG_COW | FLAG_COW_W),
+            FLAG_COW | FLAG_COW_W
+        );
+        let b = cow_mark_entry(a);
+        assert_ne!(a, b, "re-marking must bump the generation (ABA)");
+        assert_eq!(b & !COW_GEN_MASK, a & !COW_GEN_MASK);
+        let ro = cow_mark_entry(0x5000 | PageFlags::USER_RX.0);
+        assert_eq!(ro & (FLAG_WRITABLE | FLAG_COW_W), 0);
+        let mut g = a;
+        for _ in 0..200 {
+            g = cow_mark_entry(g);
+            assert_eq!(g & FLAG_WRITABLE, 0);
+            assert_eq!(g & 0x000f_ffff_ffff_f000, 0x5000);
+        }
+        let w = cow_break_entry(b, 0x9000);
+        assert_eq!(w & COW_SOFT, 0);
+        assert_eq!(w, 0x9000 | PageFlags::USER_RW.0);
+    }
+    #[test]
+    fn fork_cow_aliases_private_leaves_without_copying() {
+        let mut m = Memory {
+            remaining: 100,
+            ..Default::default()
+        };
+        let root = m.alloc_zero().unwrap();
+        let mut table = root;
+        for _ in 0..3 {
+            let sub = m.alloc_zero().unwrap();
+            m.set(table, 1, sub | 7);
+            table = sub;
+        }
+        let leaf = m.alloc_zero().unwrap();
+        m.set(table, 1, leaf | PageFlags::USER_RW.0);
+        m.set(leaf, 20, 123);
+        let text = m.alloc_zero().unwrap();
+        m.set(table, 2, text | PageFlags::USER_RX.0);
+        let none = m.alloc_zero().unwrap();
+        m.set(
+            table,
+            3,
+            none | FLAG_PROT_NONE | FLAG_USER | FLAG_NO_EXECUTE,
+        );
+        let pages_before = m.pages.len();
+        // Root + 3 tables + one copy of the PROT_NONE leaf: no data copies.
+        m.remaining = 5;
+        let child = clone_tree(&mut m, root, true).unwrap();
+        assert_eq!(m.pages.len(), pages_before + 5);
+        let mut ct = child;
+        for _ in 0..3 {
+            ct = m.entry(ct, 1) & !4095;
+        }
+        for (i, f, w) in [(1, leaf, FLAG_COW_W), (2, text, 0)] {
+            let (p, c) = (m.entry(table, i), m.entry(ct, i));
+            assert_eq!(p, c, "parent and child share one marked entry");
+            assert_eq!(p & 0x000f_ffff_ffff_f000, f);
+            assert_eq!(p & (FLAG_WRITABLE | FLAG_COW | FLAG_COW_W), FLAG_COW | w);
+            assert_eq!(m.cow.get(&f), Some(&1));
+        }
+        assert_ne!(m.entry(ct, 3) & 0x000f_ffff_ffff_f000, none);
+        // Second fork of an already-CoW parent: one more reference each.
+        m.remaining = 5;
+        let child2 = clone_tree(&mut m, root, true).unwrap();
+        assert_eq!(m.cow.get(&leaf), Some(&2));
+        destroy(&mut m, child, 4);
+        destroy(&mut m, child2, 4);
+        assert!(m.cow.is_empty(), "destroy drops exactly the aliases");
+        assert_eq!(m.pages.len(), pages_before);
+        assert_eq!(m.entry(leaf, 20), 123);
     }
 }
 

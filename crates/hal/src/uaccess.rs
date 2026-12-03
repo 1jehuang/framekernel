@@ -283,7 +283,16 @@ fn user_page_accessible(
         let required = paging::FLAG_PRESENT
             | paging::FLAG_USER
             | if write { paging::FLAG_WRITABLE } else { 0 };
-        if entry & required != required {
+        // Fork CoW: a level-1 leaf with logical W (`FLAG_COW_W`) is writable;
+        // the copy's write fault breaks the share in the trap handler.
+        let cow_ok = shift == 12
+            && write
+            && entry & (paging::FLAG_COW | paging::FLAG_COW_W)
+                == paging::FLAG_COW | paging::FLAG_COW_W;
+        if entry & required != required
+            && !(cow_ok
+                && entry & (required & !paging::FLAG_WRITABLE) == required & !paging::FLAG_WRITABLE)
+        {
             return false;
         }
         // At level 1 bit 7 is PAT, not a huge-page marker.
@@ -407,6 +416,19 @@ pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
     {
         // Usercopy pin: no TLB shootdown can complete (and so no frame or
         // page table can be released) while this walk + copy runs.
+        // Fork CoW: break shared pages up front, outside the usercopy pin, so
+        // the old frame's TLB shootdown can complete and free it. A share
+        // re-created by a racing fork is still broken by the trap path.
+        let end = user_ptr.saturating_add(src.len() as u64);
+        let mut page = user_ptr & !(PAGE_SIZE - 1);
+        while page < end {
+            if let paging::CowFault::OverLimit | paging::CowFault::NoMemory =
+                paging::cow_fault(page)
+            {
+                return Err(-EFAULT);
+            }
+            page += PAGE_SIZE;
+        }
         crate::tlb::pinned_usercopy(|| {
             copy_checked(user_ptr, src.len(), active_page_accessible(true), || {
                 // SAFETY: copy_checked runs this only after every destination page

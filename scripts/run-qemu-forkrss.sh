@@ -21,7 +21,8 @@ XFAIL="$ROOT/scripts/ltp-expected-failures.txt"
 gcc -O2 -Wall -Werror -Wno-stringop-overflow -Wno-array-bounds -Wno-nonnull -static \
   "$ROOT/crates/usertest/fork_rss.c" -o "$RUSTC_ROOTFS_STAGE/bin/fork_rss"
 
-printf '%s\n' /workspace /bin/fork_rss 64 512 2048 \
+# FORKRSS_N=<runs> overrides the per-size sample count (default 15).
+printf '%s\n' /workspace /bin/fork_rss ${FORKRSS_N:+n=$FORKRSS_N} 64 512 2048 \
   > "$RUSTC_ROOTFS_STAGE/workspace/acceptance.d/05-forkrss.run"
 # Isolate the gate from unrelated boot acceptance: drop the optional fixture
 # binaries lib.rs runs only when present, and every other scripted workload.

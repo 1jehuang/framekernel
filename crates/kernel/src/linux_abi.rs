@@ -5615,6 +5615,22 @@ static STACK_GROWTH: Vma = Vma {
 fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
     use crate::stats::Fault;
     if (err & 1) != 0 {
+        // Present + write: a fork copy-on-write leaf (P2.4). Broken in the
+        // HAL without process locks; a refused copy charge is the memcg OOM
+        // (SIGKILL), never a panic.
+        if (err & 2) != 0 {
+            match paging::cow_fault(cr2) {
+                paging::CowFault::Resolved => return (true, Fault::ForkCow),
+                paging::CowFault::OverLimit => {
+                    if let Some(p) = cur_proc().lock().as_ref() {
+                        p.memcg_oom
+                            .store(true, core::sync::atomic::Ordering::Relaxed);
+                    }
+                    return (false, Fault::MemcgOom);
+                }
+                paging::CowFault::NoMemory | paging::CowFault::NotCow => {}
+            }
+        }
         return (false, Fault::Failed);
     }
     let guard = cur_proc().lock();
