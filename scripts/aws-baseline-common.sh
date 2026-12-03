@@ -29,7 +29,7 @@ trap cleanup EXIT
 
 build_runner() {
   mkdir -p "$ROOT/target/baseline"
-  RUNNER_BIN="$ROOT/target/baseline/rk-bench-runner"
+  RUNNER_BIN="$ROOT/target/baseline/rk-bench-runner-$$"  # per-pid: launchers may run concurrently
   rustc --edition 2021 --target x86_64-unknown-linux-musl -C opt-level=2 -C strip=symbols \
     -C target-feature=+crt-static -o "$RUNNER_BIN" "$ROOT/scripts/baseline-runner/main.rs"
 }
@@ -64,7 +64,7 @@ EOF
   if [[ "${DRY_RUN:-0}" == 1 ]]; then
     echo "[$NAME] DRY_RUN: image ok (runner @$RUNNER_OFF len $RUNNER_LEN, user-data ${#userdata} B)"
     bash -n <<<"$userdata" && echo "[$NAME] DRY_RUN: user-data parses"
-    rm -f "$img"; exit 0
+    rm -f "$img" "$RUNNER_BIN"; exit 0
   fi
   local ami
   ami=$(aws ssm get-parameter --region "$REGION" \

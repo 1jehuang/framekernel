@@ -28,6 +28,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ "${DRY_RUN:-0}" == 1 ]]; then
+  [[ -f "$ROOTFS_TAR" ]] || { echo "[linux-baseline] DRY_RUN: missing $ROOTFS_TAR" >&2; exit 1; }
+  tar -tf "$ROOTFS_TAR" | grep -q 'workspace/std-rustc.argv' || { echo "[linux-baseline] DRY_RUN: tar lacks std-rustc.argv" >&2; exit 1; }
+  echo "[linux-baseline] DRY_RUN ok: $ROOTFS_TAR ($(tar -tf "$ROOTFS_TAR" | grep -c 'acceptance.d/.*\.run$') acceptance specs) on $INSTANCE_TYPE"
+  exit 0
+fi
 AMI=$(aws ssm get-parameter --region "$REGION" \
   --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
   --query Parameter.Value --output text)

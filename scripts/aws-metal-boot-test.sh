@@ -71,8 +71,9 @@ else
   AMI_BOOT_MODE=uefi
 fi
 
-if [[ "${1:-}" == "--dry-run" ]]; then
-  echo "[aws-metal] dry-run ok: UEFI GPT image ready at $IMG (target: $INSTANCE_TYPE in $REGION, max TTL ${MAX_WAIT_SECS}s)"
+if [[ "${1:-}" == "--dry-run" || "${DRY_RUN:-0}" == 1 ]]; then
+  [[ -z "${ROOTFS_TAR:-}" || -f "$ROOTFS_TAR" ]] || { echo "[aws-metal] dry-run: missing ROOTFS_TAR $ROOTFS_TAR" >&2; exit 1; }
+  echo "[aws-metal] dry-run ok: $BOOT_MODE image ready at $IMG (rootfs ${ROOTFS_TAR:-none}; target: $INSTANCE_TYPE in $REGION, max TTL ${MAX_WAIT_SECS}s)"
   exit 0
 fi
 
