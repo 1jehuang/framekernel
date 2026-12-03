@@ -664,7 +664,21 @@ pub fn flush_root_cpus(root: u64) -> bool {
     flush_page_targets(0, true, root)
 }
 
+/// Root filter for a shootdown: 0 (no filter) for the kernel root, whose
+/// translations no root set tracks. Before paging init (`kernel == 0`) no
+/// user root exists, so `root` is kept.
+fn scoped_root(root: u64, kernel: u64) -> u64 {
+    if kernel != 0 && root == kernel {
+        0
+    } else {
+        root
+    }
+}
+
 fn flush_page_targets(va: u64, user_only: bool, root: u64) -> bool {
+    // The kernel root is never noted in a root set, so scoping by it would
+    // skip every remote CPU: treat it (and 0) as "every user CPU".
+    let root = scoped_root(root, KERNEL_ROOT.load(Ordering::SeqCst));
     let me = self_index();
     // Liveness: a would-be initiator (possibly with interrupts off) keeps
     // answering the current holder's request while it waits for the lock, so
@@ -2050,6 +2064,19 @@ mod rootset_proofs {
 mod rootset_tests {
     use super::rootset::{self, SLOTS};
     use super::rootset_model::*;
+
+    #[test]
+    fn kernel_root_is_never_a_scope() {
+        let k = 0x1000;
+        assert_eq!(
+            super::scoped_root(k, k),
+            0,
+            "kernel root targets every user CPU"
+        );
+        assert_eq!(super::scoped_root(0, k), 0);
+        assert_eq!(super::scoped_root(0x5000, 0), 0x5000);
+        assert_eq!(super::scoped_root(0x5000, k), 0x5000);
+    }
 
     fn quiet(_: &mut M) -> u8 {
         0
