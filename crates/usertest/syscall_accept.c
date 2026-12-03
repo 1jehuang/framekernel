@@ -1,12 +1,14 @@
 // Linux-exact acceptance for syscalls compiler/build-script toolchains use:
 // fsync family, madvise, getpgid/getsid, time, linkat. Exit 0 on success.
 #define _GNU_SOURCE
+#include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/auxv.h>
 #include <sys/sendfile.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -145,6 +147,29 @@ int main(void) {
     CHECK(sendfile(ofd, sfd, NULL, 0) == 0);
     close(sfd);
     close(ofd);
+
+    // AT_HWCAP = CPUID.1:EDX; AT_HWCAP2 only HWCAP2_FSGSBASE, and only if
+    // rdfsbase actually works (checked against arch_prctl).
+    // Raw auxv (glibc's getauxval(AT_HWCAP) is rewritten to HWCAP_X86_64).
+    unsigned long raw_hw = 0, raw_hw2 = ~0UL;
+    {
+        char **e = environ;
+        while (*e) e++;
+        for (unsigned long *av = (unsigned long *)(e + 1); av[0]; av += 2) {
+            if (av[0] == AT_HWCAP) raw_hw = av[1];
+            if (av[0] == AT_HWCAP2) raw_hw2 = av[1];
+        }
+    }
+    unsigned ea, eb, ec, ed;
+    __cpuid(1, ea, eb, ec, ed);
+    CHECK(raw_hw == ed);
+    unsigned long hw2 = getauxval(AT_HWCAP2);
+    CHECK(raw_hw2 == hw2 && (hw2 & ~2UL) == 0);
+    if (hw2 & 2) {
+        unsigned long fsb, want;
+        __asm__ volatile("rdfsbase %0" : "=r"(fsb));
+        CHECK(syscall(SYS_arch_prctl, 0x1003, &want) == 0 && fsb == want);
+    }
 
     printf("syscall_accept: PASS\n");
     return 0;
