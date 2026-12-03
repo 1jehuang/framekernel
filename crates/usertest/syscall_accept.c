@@ -858,7 +858,7 @@ int main(void) {
          * in both; read() must not return EFAULT. */
         int pfd[2];
         CHECK(pipe(pfd) == 0);
-        int fd = open("/proc/self/exe", O_RDONLY);
+        int fd = open("/bin/syscall_accept", O_RDONLY);
         CHECK(fd >= 0);
         volatile unsigned char *m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
         CHECK(m != MAP_FAILED);

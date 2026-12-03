@@ -357,13 +357,14 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
         if copy_from_user(addr, &mut byte) != Ok(()) || byte != [0x5a] {
             return Err("protected usercopy changed read-only payload");
         }
-        paging::map_4k_borrowed(addr, &frame, PageFlags::KERNEL_RW)?;
+        // The mapper refuses supervisor leaves in the user half (P0.4
+        // invariant; the walker's U check is covered by unit/Kani proofs).
+        if paging::map_4k_borrowed(addr, &frame, PageFlags::KERNEL_RW).is_ok() {
+            return Err("mapper admitted a supervisor leaf in the user half");
+        }
         byte = [0x77];
-        if copy_from_user(addr, &mut byte) != Err(-EFAULT)
-            || byte != [0x77]
-            || copy_to_user(addr, &[0xa5]) != Err(-EFAULT)
-        {
-            return Err("usercopy accepted supervisor mapping");
+        if copy_from_user(addr, &mut byte) != Ok(()) || byte != [0x5a] {
+            return Err("rejected supervisor remap disturbed the user leaf");
         }
         paging::map_4k_borrowed(addr, &frame, PageFlags::USER_RW)?;
         if copy_to_user(addr, &[0xa5]) != Ok(())

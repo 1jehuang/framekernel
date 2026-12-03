@@ -48,6 +48,12 @@ fn checked_leaf_4k(vaddr: u64, frame: u64, flags: PageFlags) -> Result<u64, &'st
     if flags.0 & FLAG_USER != 0 && !crate::uaccess::is_valid_user_range(vaddr, 4096) {
         return Err("user mapping outside supported user range");
     }
+    // P0.4 usercopy invariant: the lower half is user space only. A present
+    // supervisor leaf there would let a CPL0 copy (no SMAP fault on U=0)
+    // silently reach a kernel frame after the user-range walk validated it.
+    if flags.0 & FLAG_USER == 0 && vaddr < 0x0000_8000_0000_0000 {
+        return Err("supervisor mapping in the user half");
+    }
     Ok(frame | flags.0 | FLAG_PRESENT)
 }
 
@@ -1900,7 +1906,16 @@ mod tests {
         for va in [0x7f_0000_1000u64, 0x40_0000, 0x40_1000, 0x80_0000_0000] {
             walk::map_4k_soft_in(&mut m, root, va, 0x10_0000 + (va & 0xfff_f000), rw, 0).unwrap();
         }
-        walk::map_4k_soft_in(&mut m, root, 0x50_0000, 0x20_0000, PageFlags::KERNEL_RW, 0).unwrap();
+        // A supervisor leaf in the user half can no longer be admitted by the
+        // mapper (P0.4), so forge one directly to test the walker's skip.
+        walk::map_4k_soft_in(&mut m, root, 0x50_0000, 0x20_0000, rw, 0).unwrap();
+        let mut t = root;
+        for shift in [39, 30, 21] {
+            t = m.read(t, ((0x50_0000u64 >> shift) & 511) as usize) & 0x000f_ffff_ffff_f000;
+        }
+        let i = ((0x50_0000u64 >> 12) & 511) as usize;
+        let e = m.read(t, i);
+        m.write(t, i, e & !FLAG_USER);
         let mut seen = std::vec::Vec::new();
         walk::for_each_user_leaf_in(&m, root, &mut |va, e| {
             seen.push((va, e & FLAG_WRITABLE != 0))
@@ -2115,6 +2130,10 @@ mod tests {
             assert!(checked_leaf_4k(addr, frame, PageFlags::USER_RW).is_err());
         }
         assert!(checked_leaf_4k(0xffff_8000_0000_0000, frame, PageFlags::KERNEL_RW).is_ok());
+        for addr in [0, 0x1000, va, crate::uaccess::USER_MAX, 0x0000_7fff_ffff_f000] {
+            assert!(checked_leaf_4k(addr, frame, PageFlags::KERNEL_RW).is_err());
+            assert!(checked_leaf_4k(addr, frame, PageFlags::KERNEL_RO).is_err());
+        }
         assert!(
             checked_leaf_4k(crate::uaccess::USER_MAX - 4096, frame, PageFlags::USER_RX).is_ok()
         );
@@ -2394,9 +2413,14 @@ mod mapping_proofs {
         let valid_pa = pa != 0 && pa < (1 << 52) && pa % 4096 == 0;
         let known_flags = bits & !(FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE) == 0;
         let wx_ok = bits & FLAG_WRITABLE == 0 || bits & FLAG_NO_EXECUTE != 0;
-        let user_ok = bits & FLAG_USER == 0
-            || (va >= crate::uaccess::USER_MIN
-                && va as u128 + 4096 <= crate::uaccess::USER_MAX as u128);
+        let in_user_range =
+            va >= crate::uaccess::USER_MIN && va as u128 + 4096 <= crate::uaccess::USER_MAX as u128;
+        // USER iff lower half (and then within the supported user range).
+        let user_ok = if bits & FLAG_USER != 0 {
+            in_user_range
+        } else {
+            va >= 0x0000_8000_0000_0000
+        };
         let expected = canonical && va % 4096 == 0 && valid_pa && known_flags && wx_ok && user_ok;
         let result = checked_leaf_4k(va, pa, PageFlags(bits));
         assert_eq!(result.is_ok(), expected);
