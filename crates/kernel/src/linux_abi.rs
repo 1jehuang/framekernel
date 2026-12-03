@@ -1361,6 +1361,12 @@ impl ProcessContext {
     /// Write `src` at `offset` of regular file `path` through the write-back
     /// buffer, enforcing the VFS delta quota before growing. Returns the end offset.
     fn buffered_write(&mut self, path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
+        if path == PIDS_MAX_PATH {
+            let n = parse_pids_max(src).ok_or(-EINVAL)?;
+            // The tenant's own value; the control-plane ceiling still holds.
+            tasks::set_pids_max(n.min(tasks::PIDS_MAX));
+            return offset.checked_add(src.len()).ok_or(-EINVAL);
+        }
         if path == MEMORY_MAX_PATH {
             let frames = parse_memory_max(src).ok_or(-EINVAL)?;
             // Linux hierarchy: the tenant cgroup's own value is stored as
@@ -1406,7 +1412,7 @@ impl ProcessContext {
         user_ptr: u64,
         len: usize,
     ) -> Result<usize, i64> {
-        if path == MEMORY_MAX_PATH {
+        if path == MEMORY_MAX_PATH || path == PIDS_MAX_PATH {
             // Control file: tiny write, parse it instead of buffering.
             let mut kbuf = [0u8; 32];
             let src = kbuf.get_mut(..len).ok_or(-EINVAL)?;
@@ -4924,6 +4930,25 @@ pub(crate) static MEMCG_OOM_KILLS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
 pub(crate) const MEMORY_MAX_PATH: &str = "/sys/fs/cgroup/memory.max";
+pub(crate) const PIDS_MAX_PATH: &str = "/sys/fs/cgroup/pids.max";
+
+/// Parse a cgroup v2 `pids.max` write: `max` or a task count.
+pub(crate) fn parse_pids_max(src: &[u8]) -> Option<u64> {
+    let s = core::str::from_utf8(src).ok()?;
+    let s = s.strip_suffix('\n').unwrap_or(s).trim();
+    if s == "max" {
+        Some(u64::MAX)
+    } else {
+        s.parse().ok()
+    }
+}
+
+/// `(pids.current, pids.max)` file text. The effective max is never above
+/// the control-plane ceiling, so it is always a number.
+pub(crate) fn render_pids() -> (String, String) {
+    let (cur, max) = tasks::pids_stats();
+    (alloc::format!("{}\n", cur), alloc::format!("{}\n", max))
+}
 
 /// Control-plane quota in frames (`u64::MAX` = none): the parent cgroup's
 /// `memory.max`, which the tenant can neither read nor lift.

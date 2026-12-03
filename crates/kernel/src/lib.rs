@@ -17,6 +17,7 @@ pub mod net;
 pub mod ownership;
 pub mod proc;
 pub mod proofs;
+pub mod quota;
 pub mod rng;
 pub mod runq;
 pub mod sched;

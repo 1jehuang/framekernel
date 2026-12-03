@@ -178,6 +178,51 @@ int main(int argc, char **argv) {
     CHECK(21, set_max("1000000\n") == 0);
     CHECK(22, read_text(CG "memory.max", buf, sizeof buf) == 0 && !strcmp(buf, "999424\n"));
     CHECK(23, set_max("max\n") == 0);
+
+    /* 6. pids.max (rust-kernel only): forks are charged at creation and
+     * fail with EAGAIN at the limit, a zombie stays charged until reaped,
+     * reaping releases every charge, and "max" stays under the ceiling. */
+    if (require) {
+        long base = read_long(CG "pids.current");
+        CHECK(30, base >= 0);
+        int fd = open(CG "pids.max", O_WRONLY);
+        CHECK(31, fd >= 0);
+        snprintf(buf, sizeof buf, "%ld\n", base + 5);
+        CHECK(31, write(fd, buf, strlen(buf)) == (ssize_t)strlen(buf));
+        close(fd);
+        int gate[2];
+        CHECK(32, pipe(gate) == 0);
+        pid_t kids[16];
+        int n = 0;
+        for (; n < 16; n++) {
+            pid_t k = fork();
+            if (k == 0) {
+                char c;
+                close(gate[1]);
+                (void)read(gate[0], &c, 1);
+                _exit(0);
+            }
+            if (k < 0) break;
+            kids[n] = k;
+        }
+        CHECK(33, n == 5 && errno == EAGAIN);
+        CHECK(34, read_long(CG "pids.current") == base + 5);
+        close(gate[1]);
+        close(gate[0]);
+        /* Exited but unreaped: still charged. */
+        CHECK(35, waitpid(kids[0], &st, 0) == kids[0]);
+        CHECK(36, read_long(CG "pids.current") == base + 4);
+        for (int i = 1; i < n; i++) CHECK(37, waitpid(kids[i], &st, 0) == kids[i]);
+        CHECK(38, read_long(CG "pids.current") == base);
+        fd = open(CG "pids.max", O_WRONLY);
+        CHECK(39, fd >= 0 && write(fd, "max\n", 4) == 4);
+        close(fd);
+        long max = read_long(CG "pids.max");
+        CHECK(39, max > base + 5 && max <= 4096);
+        pid = fork();
+        if (pid == 0) _exit(0);
+        CHECK(40, pid > 0 && waitpid(pid, &st, 0) == pid);
+    }
     printf("memcg_accept: memory.max OOM kill (fault, read, write, quota), uncharge, parsing ok (oom_kill=%ld)\n",
            oom_kills());
     return 0;

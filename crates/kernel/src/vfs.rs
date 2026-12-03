@@ -504,6 +504,12 @@ impl VfsState {
                 let (cur, _) = hal::mm::charge_stats();
                 return pseudo(alloc::format!("{}\n", cur * hal::PAGE_SIZE).as_bytes());
             }
+            "/sys/fs/cgroup/pids.current" => {
+                return pseudo(crate::linux_abi::render_pids().0.as_bytes());
+            }
+            crate::linux_abi::PIDS_MAX_PATH => {
+                return pseudo(crate::linux_abi::render_pids().1.as_bytes());
+            }
             crate::linux_abi::MEMORY_MAX_PATH => {
                 let max =
                     crate::linux_abi::MEMCG_TENANT_MAX.load(core::sync::atomic::Ordering::Relaxed);

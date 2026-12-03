@@ -1,0 +1,320 @@
+//! Per-tenant quota charging (P1.4 / P3.2 in `docs/VERIFICATION-ROADMAP.md`).
+//!
+//! Strictly `#![forbid(unsafe_code)]` (crate-wide). One [`Counter`] per
+//! resource is charged *before* the object it accounts for is created, and
+//! uncharged exactly once when that object is destroyed. A multi-step
+//! creation path charges through a [`Txn`]: if any step fails, dropping the
+//! transaction rolls back every charge it made, so a failed allocation never
+//! leaks quota. Session/tenant teardown releases everything with
+//! [`Counter::reset`].
+//!
+//! Production users:
+//! - `pids`: `linux_abi::tasks` (fork, vfork, snapshot thaw, zombie reap,
+//!   session teardown). Linux `pids.max` semantics: a task stays charged until
+//!   it is reaped, so unreaped zombies are bounded too.
+//! - memory: `hal::mm::FrameAllocator::alloc_charged` (cgroup `memory.max`,
+//!   proved by `hal::mm_proofs::charge_accounting_matches_model`).
+//! - fds: per-process fixed `MAX_FDS` table (`EMFILE`), so the tenant total is
+//!   bounded by `pids.max * MAX_FDS`.
+//! - disk delta: `vfs::CowVfs` delta quota (`ENOSPC`).
+
+/// Tenant-triggerable resource kinds charged at creation time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resource {
+    Pids = 0,
+    Fds = 1,
+    MemFrames = 2,
+    DiskBytes = 3,
+}
+
+pub const NRES: usize = 4;
+
+/// Why a charge was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaErr {
+    /// `used + n` would exceed `max` (or overflow).
+    OverLimit,
+}
+
+/// One resource's usage against its limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counter {
+    used: u64,
+    max: u64,
+}
+
+impl Counter {
+    pub const fn new(max: u64) -> Self {
+        Self { used: 0, max }
+    }
+
+    pub const fn used(&self) -> u64 {
+        self.used
+    }
+
+    pub const fn max(&self) -> u64 {
+        self.max
+    }
+
+    /// Charge `n` units, or change nothing and fail if it would exceed `max`.
+    #[inline]
+    pub fn try_charge(&mut self, n: u64) -> Result<(), QuotaErr> {
+        match self.used.checked_add(n) {
+            Some(v) if v <= self.max => {
+                self.used = v;
+                Ok(())
+            }
+            _ => Err(QuotaErr::OverLimit),
+        }
+    }
+
+    /// Refund `n` units previously charged. Refunding more than is charged
+    /// is a kernel accounting bug: it is refused (returns `false`) rather
+    /// than wrapping, so usage can never go negative.
+    #[inline]
+    pub fn uncharge(&mut self, n: u64) -> bool {
+        match self.used.checked_sub(n) {
+            Some(v) => {
+                self.used = v;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Set the limit. Lowering it below current usage is allowed (Linux
+    /// cgroup semantics): further charges fail until usage drops.
+    pub fn set_max(&mut self, max: u64) {
+        self.max = max;
+    }
+
+    /// Tenant teardown: every charged object is gone; release all of it.
+    /// Returns how much was released.
+    pub fn reset(&mut self) -> u64 {
+        core::mem::replace(&mut self.used, 0)
+    }
+}
+
+/// A tenant's counters for every [`Resource`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TenantQuota {
+    c: [Counter; NRES],
+}
+
+impl TenantQuota {
+    pub const fn new(max: [u64; NRES]) -> Self {
+        Self {
+            c: [
+                Counter::new(max[0]),
+                Counter::new(max[1]),
+                Counter::new(max[2]),
+                Counter::new(max[3]),
+            ],
+        }
+    }
+
+    pub fn get(&self, r: Resource) -> &Counter {
+        &self.c[r as usize]
+    }
+
+    pub fn get_mut(&mut self, r: Resource) -> &mut Counter {
+        &mut self.c[r as usize]
+    }
+
+    /// Begin a multi-resource charge that rolls back unless committed.
+    pub fn begin(&mut self) -> Txn<'_> {
+        Txn {
+            q: self,
+            charged: [0; NRES],
+            committed: false,
+        }
+    }
+
+    /// Release a committed charge exactly once (consumes the receipt).
+    pub fn release(&mut self, r: Receipt) {
+        for (i, n) in r.0.iter().enumerate() {
+            self.c[i].uncharge(*n);
+        }
+    }
+
+    /// Tenant teardown: release every counter.
+    pub fn reset(&mut self) {
+        for c in self.c.iter_mut() {
+            c.reset();
+        }
+    }
+}
+
+/// What a committed [`Txn`] charged; hand it back to
+/// [`TenantQuota::release`] when the objects are destroyed. Not `Clone`, so
+/// a charge cannot be refunded twice.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a dropped receipt leaks quota until tenant teardown"]
+pub struct Receipt(pub [u64; NRES]);
+
+/// An all-or-nothing charge across resources. Dropping it uncommitted
+/// (including on an early `?` return) refunds every charge it made.
+pub struct Txn<'a> {
+    q: &'a mut TenantQuota,
+    charged: [u64; NRES],
+    committed: bool,
+}
+
+impl Txn<'_> {
+    /// Charge `n` units of `r`; on failure nothing changes for this step,
+    /// and earlier steps are refunded when the transaction is dropped.
+    pub fn charge(&mut self, r: Resource, n: u64) -> Result<(), QuotaErr> {
+        let i = r as usize;
+        // The counter's own used >= charged[i], so this cannot overflow
+        // after a successful try_charge.
+        self.q.c[i].try_charge(n)?;
+        self.charged[i] += n;
+        Ok(())
+    }
+
+    pub fn commit(mut self) -> Receipt {
+        self.committed = true;
+        Receipt(self.charged)
+    }
+}
+
+impl Drop for Txn<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            for (i, n) in self.charged.iter().enumerate() {
+                self.q.c[i].uncharge(*n);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_step_rolls_back_every_charge() {
+        let mut q = TenantQuota::new([2, 10, 10, 10]);
+        {
+            let mut t = q.begin();
+            t.charge(Resource::Fds, 3).unwrap();
+            t.charge(Resource::Pids, 2).unwrap();
+            assert_eq!(t.charge(Resource::Pids, 1), Err(QuotaErr::OverLimit));
+        }
+        assert_eq!(q, TenantQuota::new([2, 10, 10, 10]));
+        let mut t = q.begin();
+        t.charge(Resource::Pids, 2).unwrap();
+        let r = t.commit();
+        assert_eq!(q.get(Resource::Pids).used(), 2);
+        q.release(r);
+        assert_eq!(q, TenantQuota::new([2, 10, 10, 10]));
+    }
+
+    #[test]
+    fn counter_refuses_overflow_and_underflow() {
+        let mut c = Counter::new(u64::MAX);
+        c.try_charge(u64::MAX).unwrap();
+        assert!(c.try_charge(1).is_err());
+        assert_eq!(c.used(), u64::MAX);
+        c.set_max(1);
+        assert!(c.try_charge(0).is_err());
+        assert_eq!(c.reset(), u64::MAX);
+        assert_eq!(c.used(), 0);
+    }
+}
+
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn res(k: u8) -> Resource {
+        match k % 4 {
+            0 => Resource::Pids,
+            1 => Resource::Fds,
+            2 => Resource::MemFrames,
+            _ => Resource::DiskBytes,
+        }
+    }
+
+    /// Any charge either succeeds within the limit (used' = used + n <= max)
+    /// or changes nothing; uncharge never goes negative; a successful
+    /// charge followed by its uncharge restores the counter exactly.
+    #[kani::proof]
+    fn prove_counter_bounded_and_conserving() {
+        let mut c = Counter {
+            used: kani::any(),
+            max: kani::any(),
+        };
+        let before = c;
+        let n: u64 = kani::any();
+        match c.try_charge(n) {
+            Ok(()) => {
+                assert!(c.used <= c.max);
+                assert_eq!(c.used, before.used + n);
+                assert!(c.uncharge(n));
+                assert_eq!(c, before);
+            }
+            Err(_) => assert_eq!(c, before),
+        }
+        let m: u64 = kani::any();
+        let u = c.used;
+        if c.uncharge(m) {
+            assert!(m <= u && c.used == u - m);
+        } else {
+            assert!(m > u && c.used == u);
+        }
+    }
+
+    /// Rollback/conservation: a transaction of up to 4 symbolic charges
+    /// across resources leaves the quota exactly as it found it when dropped
+    /// uncommitted (success or failure partway), and when committed, releasing
+    /// the receipt restores it exactly. A committed charge never exceeds any
+    /// limit that held when it was made.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_txn_rolls_back_or_releases_exactly() {
+        let mut q = TenantQuota::new([kani::any(), kani::any(), kani::any(), kani::any()]);
+        for i in 0..NRES {
+            q.c[i].used = kani::any();
+            kani::assume(q.c[i].used <= q.c[i].max);
+        }
+        let start = q;
+        let commit: bool = kani::any();
+        let receipt = {
+            let mut t = q.begin();
+            let mut ok = true;
+            for _ in 0..4 {
+                if t.charge(res(kani::any()), kani::any()).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && commit { Some(t.commit()) } else { None }
+        };
+        match receipt {
+            None => assert_eq!(q, start),
+            Some(r) => {
+                for i in 0..NRES {
+                    assert!(q.c[i].used <= q.c[i].max);
+                    assert_eq!(q.c[i].used, start.c[i].used + r.0[i]);
+                }
+                q.release(r);
+                assert_eq!(q, start);
+            }
+        }
+    }
+
+    /// Teardown releases everything, whatever was charged.
+    #[kani::proof]
+    fn prove_reset_releases_all() {
+        let mut q = TenantQuota::new([kani::any(), kani::any(), kani::any(), kani::any()]);
+        for i in 0..NRES {
+            q.c[i].used = kani::any();
+        }
+        q.reset();
+        for i in 0..NRES {
+            assert_eq!(q.c[i].used, 0);
+        }
+    }
+}

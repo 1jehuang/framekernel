@@ -76,6 +76,24 @@ pub(super) struct Sched {
     /// Snapshot result mailbox `(poster, its parent, bytes)`: freed when
     /// collected, when the parent reaps the poster, or when the parent exits.
     mailbox: Vec<(i64, i64, [u8; 16])>,
+    /// cgroup `pids`: non-root tasks of this session (live or unreaped
+    /// zombie), charged before creation (fork/vfork/thaw), uncharged when
+    /// reaped, reset at session teardown.
+    pids: crate::quota::Counter,
+}
+
+/// Default per-session (tenant) `pids.max`.
+pub(super) const PIDS_MAX: u64 = 4096;
+
+/// `(pids.current, pids.max)` of this session.
+pub(super) fn pids_stats() -> (u64, u64) {
+    let s = SCHED.lock();
+    (s.pids.used(), s.pids.max())
+}
+
+/// Set this session's `pids.max` (lowering below usage only blocks forks).
+pub(super) fn set_pids_max(max: u64) {
+    SCHED.lock().pids.set_max(max);
 }
 
 /// Entries one parent may hold uncollected (`ENOSPC` beyond).
@@ -167,6 +185,7 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     switches: 0,
     ns_refs: BTreeMap::new(),
     mailbox: Vec::new(),
+    pids: crate::quota::Counter::new(PIDS_MAX),
 });
 
 /// Bumped by every syscall that is not a pure wait/retry, so a process
@@ -602,8 +621,14 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
         return SyscallAction::Return(-ENOSYS);
     };
     ensure_session(parent, &mut s);
+    // pids.max: charged before anything is created; every failure below
+    // refunds it.
+    if s.pids.try_charge(1).is_err() {
+        return SyscallAction::Return(-EAGAIN);
+    }
     let active = paging::active_pml4();
     let Some(child_pml4) = paging::clone_user_pml4(active) else {
+        s.pids.uncharge(1);
         return SyscallAction::Return(-ENOMEM);
     };
     let pid = alloc_pid();
@@ -614,6 +639,7 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
         paging::switch_pml4(active);
         if r.is_err() {
             let _ = paging::destroy_user_pml4(child_pml4);
+            s.pids.uncharge(1);
             return SyscallAction::Return(-EFAULT);
         }
     }
@@ -647,6 +673,9 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
         return SyscallAction::Return(-ENOSYS);
     };
     ensure_session(parent, &mut s);
+    if s.pids.try_charge(1).is_err() {
+        return SyscallAction::Return(-EAGAIN);
+    }
     parent.flush_wbuf();
     let pid = alloc_pid();
     let mut child = spawn_child_context(parent, pid);
@@ -805,6 +834,9 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
             switches: s.switches,
             ns_refs: BTreeMap::new(),
             mailbox: Vec::new(),
+            // Every non-root task and zombie is gone: release the session's
+            // pids and restore the default limit.
+            pids: crate::quota::Counter::new(PIDS_MAX),
         };
         return SyscallAction::Exit(status);
     }
@@ -880,6 +912,8 @@ pub(super) fn prepare_wait(args: &SyscallArgs, want: i64, nohang: bool) -> Optio
                 return None;
             }
             let z = s.zombies.remove(i);
+            // Reaped: the task's pids charge is released exactly once.
+            s.pids.uncharge(1);
             s.mailbox.retain(|e| e.0 != z.1);
             proc.last_child_status = Some((z.3, z.2));
             return None;

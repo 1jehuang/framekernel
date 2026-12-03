@@ -213,6 +213,12 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         return SyscallAction::Return(-EPERM);
     }
     let tp = now_ns();
+    // pids.max: the whole thawed tree (members and frozen zombies) is
+    // charged up front, all or nothing; a failed clone refunds it.
+    let ntasks = 1 + snap.members.len() as u64 + snap.zombies.len() as u64;
+    if s.pids.try_charge(ntasks).is_err() {
+        return SyscallAction::Return(-EAGAIN);
+    }
     let mut spaces: Vec<u64> = Vec::with_capacity(1 + snap.members.len());
     for m4 in core::iter::once(snap.pml4).chain(snap.members.iter().map(|m| m.pml4)) {
         match clone_space(m4, true) {
@@ -221,6 +227,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
                 for c in spaces {
                     let _ = paging::destroy_user_pml4(c);
                 }
+                s.pids.uncharge(ntasks);
                 return SyscallAction::Return(-ENOMEM);
             }
         }

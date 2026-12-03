@@ -61,9 +61,30 @@ quota even when memory isolation is perfect.
 
 ### P1.4: Quota charging
 
-- Existing harness (not a completed item) `prove_quota_accounting_no_overflow_or_bypass`
-      (`crates/kernel/src/proofs.rs`). Scope still to be reviewed:
-      confirm whether it calls production charging code or a model.
+- The old `prove_quota_accounting_no_overflow_or_bypass` harness no longer
+      exists (removed with the copied-arithmetic harnesses on 2026-12-01).
+- Done (partial): `crates/kernel/src/quota.rs` is the production charging
+      primitive. Kani (`scripts/kani-harness.sh kernel ...`, all pass):
+      `prove_counter_bounded_and_conserving` (a charge succeeds only within
+      `max`, never overflows, uncharge never goes negative, charge+uncharge
+      restores exactly), `prove_txn_rolls_back_or_releases_exactly` (a
+      multi-resource charge that fails or is dropped partway leaves every
+      counter as it was; a committed one is released exactly), and
+      `prove_reset_releases_all` (teardown).
+- Done: cgroup `pids.max` per session (`linux_abi::tasks`): fork, vfork and
+      snapshot thaw (whole tree incl. frozen zombies) charge before creating
+      anything and refund on every failure path (`ENOMEM`, `EFAULT`); a task
+      stays charged until reaped; session teardown resets. Tenant writes to
+      `/sys/fs/cgroup/pids.max` are clamped to the control-plane ceiling
+      `PIDS_MAX` (4096). QEMU: `memcg_accept` checks 30-40 (EAGAIN at the
+      limit, zombie still charged, reaping returns `pids.current` to base).
+- Memory: `hal::mm::FrameAllocator::alloc_charged` + Kani
+      `charge_accounting_matches_model` (`memory.max`).
+- Open: `CLONE_THREAD` threads are not charged to `pids` yet (thread exit
+      does not remove `ThreadTable` entries, so a live-thread count is not
+      maintained); FDs are bounded per process (`MAX_FDS`, `EMFILE`) but not
+      charged to a tenant counter; proof that the production call sites
+      (not just the primitive) conserve `pids.current == live + zombie tasks`.
 - [ ] Prove memory, PID, FD and disk-delta quotas are charged at creation time on
       every allocation path, refunded exactly once on success, failure and
       cleanup, and never go negative or overflow.
@@ -137,6 +158,10 @@ Depends on P0 to P2. These are the performance and robustness guarantees.
 ### P3.2: Bounded resource use and cleanup
 
 - [ ] Prove every tenant-triggerable allocation is bounded by a quota.
+      Status: processes/zombies (`pids.max`), frames (`memory.max`), disk delta
+      (`CowVfs` quota) and fds (`MAX_FDS` per process, so `pids.max * MAX_FDS`
+      per tenant) are bounded. Gap: threads, pipes/sockets buffers, VFS
+      metadata objects.
 - [ ] Prove process exit and tenant teardown release every frame, fd and kernel
       object (no leaks).
 
