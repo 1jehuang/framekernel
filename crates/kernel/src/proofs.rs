@@ -48,10 +48,10 @@ mod kani_proofs {
         let buf: [u8; 40] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
-        // Fix the magic so CBMC explores the body parser, not just BadMagic.
+        // Fix the magic (v3 or legacy v2) so CBMC explores the body parser.
         let mut b = buf;
         if kani::any() {
-            b[..8].copy_from_slice(b"RKSNAP\0\x01");
+            b[..8].copy_from_slice(if kani::any() { b"RKSNAP\0\x03" } else { b"RKSNAP\0\x02" });
         }
         if let Ok(img) = SnapImage::decode(&b[..len]) {
             assert!(img.procs.len() <= len);
