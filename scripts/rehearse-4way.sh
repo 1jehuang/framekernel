@@ -19,6 +19,9 @@ J=$(sed -nE 's/.*\[rk-job\] ([^ ]+) rc=.*/\1/p' "$OUT/job.log" | tail -1)
 cp "$ROOT/target/cloud-qemu/$J/"{rk-console.log,linux.ud,gvisor.ud,fc.ud} "$OUT/" 2>/dev/null
 grep -a '\[rehearse\]' "$OUT/job.log"
 H=/srv/rk/jobs/$J/stage
+# Part 2 needs part 1's runner (job dir): never let ssh launch a fresh one.
+export RK_NO_LAUNCH=1
+"$ROOT/scripts/cloud-qemu.sh" ssh "test -d $H" || { echo "[rehearse] runner or $H gone (replaced between steps?): rerun"; exit 1; }
 "$ROOT/scripts/cloud-qemu.sh" ssh "bash $H/rehearse-4way-host.sh $H" 2>&1 | tee "$OUT/host.log"
 "$ROOT/scripts/cloud-qemu.sh" ssh "cd $H && tar -c *.log" | tar -x -C "$OUT"
 "$ROOT/scripts/cloud-qemu.sh" ssh "sudo rm -rf $H" || true

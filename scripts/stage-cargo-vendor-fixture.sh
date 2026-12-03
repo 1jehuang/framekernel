@@ -96,10 +96,17 @@ fn writes_result() {
     .unwrap();
 }
 EOF
-# Lock + vendor on the host from the local Cargo cache only.
+# Lock + vendor on the host from the local Cargo cache. A fresh host (e.g. a
+# replacement cloud-qemu runner with an empty registry volume) lacks the pinned
+# crates: fill the cache once with an online fetch, unless offline is forced.
 (
   cd "$FIX"
-  cargo generate-lockfile --offline --quiet
+  if ! cargo generate-lockfile --offline --quiet 2>/dev/null; then
+    [[ "${CARGO_NET_OFFLINE:-}" == true ]] && { echo "stage-cargo-vendor-fixture: pinned crates not in Cargo cache and CARGO_NET_OFFLINE=true" >&2; exit 1; }
+    echo "stage-cargo-vendor-fixture: priming Cargo cache (one-time network fetch)" >&2
+    cargo generate-lockfile --quiet
+    cargo fetch --locked --quiet
+  fi
   cargo vendor --offline --locked --versioned-dirs --quiet vendor > /dev/null
 )
 cat > "$FIX/.cargo/config.toml" <<'EOF'

@@ -14,6 +14,7 @@
 #       Files the job writes to $JOB_OUT (exported) are copied back to
 #       target/cloud-qemu/<job>/.
 #   scripts/cloud-qemu.sh up|status|ssh|stop|terminate
+#       RK_NO_LAUNCH=1: fail (rc 3) instead of launching when no runner exists.
 #   scripts/cloud-qemu.sh --mem64 ...   same, on a separate r8i.2xlarge (64 GiB)
 #       runner; RK_IMAGE=rk-kani selects an image with cargo-kani installed,
 #       e.g. RK_IMAGE=rk-kani KANI_JOBS=1 scripts/cloud-qemu.sh --mem64 scripts/verify-unsafe.sh
@@ -170,6 +171,11 @@ up() {
   exec 9>"${TMPDIR:-/tmp}/rk-$ROLE.lock"; flock 9
   read -r iid state ip <<<"$(find_instance)" || true
   ensure_sg >/dev/null
+  if [[ -z "${iid:-}" && "${RK_NO_LAUNCH:-0}" == 1 ]]; then
+    # Callers that need an existing runner's state (job dirs) must not get a
+    # fresh, empty instance silently.
+    log "no $ROLE runner and RK_NO_LAUNCH=1: not launching one"; return 3
+  fi
   if [[ -z "${iid:-}" ]]; then
     local sg ami exp
     sg=$(ensure_sg)
@@ -204,7 +210,7 @@ case "$cmd" in
   ""|-h|--help) sed -n 2,22p "$0"; exit 0 ;;
   up) up; exit ;;
   status) find_instance; exit ;;
-  ssh) shift; ip=$(up); exec ssh "${SSH_OPTS[@]}" ubuntu@"$ip" "$@" ;;
+  ssh) shift; ip=$(up) || exit $?; exec ssh "${SSH_OPTS[@]}" ubuntu@"$ip" "$@" ;;
   stop|terminate)
     read -r iid _ <<<"$(find_instance)"; [[ -n "${iid:-}" ]] || { log "no runner"; exit 0; }
     aws ec2 "$cmd"-instances --region "$REGION" --instance-ids "$iid" >/dev/null; log "$cmd $iid"; exit 0 ;;
