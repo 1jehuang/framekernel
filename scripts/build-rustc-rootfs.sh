@@ -103,6 +103,10 @@ printf 'threads joined=60 mutex=8000 atomic=8000 pingpong=100 chan=314850 pipe=P
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/orphan_teardown.c" -o "$STAGE/bin/orphan_teardown"
 copy_shared_deps "$STAGE/bin/orphan_teardown"
 printf '%s\n' /workspace /bin/orphan_teardown > "$STAGE/workspace/acceptance.d/46-orphan-teardown.run"
+# NAME.rkonly: rk-guest acceptance only. Its blocked survivors are reaped by the
+# rk session-root teardown; baselines without a pid namespace would leak them
+# (and hang gVisor/FC's piped-stderr runner), so baselines skip it.
+: > "$STAGE/workspace/acceptance.d/46-orphan-teardown.rkonly"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/fork_private.c" -o "$STAGE/bin/fork_private"
 copy_shared_deps "$STAGE/bin/fork_private"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/vfork_accept.c" -o "$STAGE/bin/vfork_accept"

@@ -271,6 +271,16 @@ fn main() {
     // NAME.once: rk-internal sampled bench (snap_bench rk); its matched
     // comparison runs on the host (scripts/snap-bench-host.py), not here.
     specs.retain(|p| !p.with_extension("once").exists());
+    // NAME.rkonly: rk-guest-only acceptance (e.g. orphan_teardown leaves
+    // blocked survivors only rk's session teardown reaps); not a baseline row.
+    specs.retain(|p| {
+        let skip = p.with_extension("rkonly").exists();
+        if skip {
+            let s = p.file_stem().unwrap().to_string_lossy();
+            log(&tag, &format!("[bench-summary] scripted_{s} n=0 SKIPPED rk-only"));
+        }
+        !skip
+    });
     specs.sort();
     for p in specs {
         let text = fs::read_to_string(&p).unwrap_or_default();

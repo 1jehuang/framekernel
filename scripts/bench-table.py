@@ -113,6 +113,7 @@ def failures(paths):
 # Retired workloads: historical rows stay readable but are labeled, never compared.
 RETIRED = {
     "scripted_43-timed-waits": "RETIRED: rk-only, invalid on Linux (non-Linux errno asserts); see 44-timed-waits-linux",
+    "scripted_46-orphan-teardown": "rk-only acceptance (session-root teardown of blocked survivors); baselines skip it (NAME.rkonly)",
 }
 
 

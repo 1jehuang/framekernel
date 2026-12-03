@@ -87,6 +87,7 @@ for f in /rk0/workspace/acceptance.d/*.run; do
     continue
   fi
   [ -e "\${f%.run}.once" ] && continue # rk-internal sampled (snap_bench)
+  [ -e "\${f%.run}.rkonly" ] && { log "[bench-summary] scripted_\$(basename \$f .run) n=0 SKIPPED rk-only"; continue; } # rk-guest-only acceptance
   run "scripted_\$(basename \$f .run)" "\$(head -n1 \$f)" \$(tail -n +2 \$f | tr '\n' ' ')
 done
 # Live-snapshot bench (CRIU), only in a SNAP_BENCH=1 rootfs.
