@@ -723,6 +723,10 @@ impl FrameAllocator {
         if !self.is_issued_live(frame.addr) {
             return false;
         }
+        // Never hand a user-mapped frame to a device (P2.4 exclusion).
+        if crate::dmaguard::claim_dma(frame.addr) == crate::dmaguard::Claim::Conflict {
+            return false;
+        }
         if let Some(i) = self.pin_slot(frame.addr) {
             let Some(c) = self.dma_pins[i].count.checked_add(1) else {
                 return false;
@@ -781,7 +785,18 @@ impl FrameAllocator {
         !self.recycled[..self.recycled_count].contains(&addr)
     }
 
+    /// Free `frame`; on success its DMA/user exclusion tags are cleared
+    /// (`dmaguard::on_free`), only here, once its exclusive owner gave it back.
     fn try_dealloc_frame(&mut self, frame: PhysFrame) -> bool {
+        let addr = frame.addr;
+        let freed = self.try_dealloc_frame_inner(frame);
+        if freed {
+            crate::dmaguard::on_free(addr);
+        }
+        freed
+    }
+
+    fn try_dealloc_frame_inner(&mut self, frame: PhysFrame) -> bool {
         if frame.addr % PAGE_SIZE != 0 {
             return false;
         }
@@ -1004,6 +1019,30 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
             core::slice::from_raw_parts_mut(crate::phys::ptr::<u64>(charge.addr), words as usize)
         };
         assert!(alloc.enable_charge(charge), "memory charge map rejected");
+        // DMA/user exclusion tags (dmaguard): 2 bits per frame of the span,
+        // installed before any device is enabled or user page mapped.
+        let frames = (span_end - span_base) / PAGE_SIZE;
+        let tag_words = crate::dmaguard::words_for(frames);
+        let tag_pages = (tag_words as u64 * 8).div_ceil(PAGE_SIZE);
+        let tags = alloc
+            .alloc_contiguous(tag_pages)
+            .expect("insufficient contiguous RAM for the DMA guard table");
+        // SAFETY: fresh, exclusively owned, identity-mapped contiguous frames
+        // kept for the kernel's lifetime; zeroed here before the slice exists.
+        // `AtomicU64` has the size and alignment of `u64`, so the zeroed words
+        // are valid `AtomicU64(0)` values; `tag_words * 8` fits in the pages.
+        let tags: &'static [core::sync::atomic::AtomicU64] = unsafe {
+            core::ptr::write_bytes(
+                crate::phys::ptr::<u8>(tags.addr),
+                0,
+                (tag_pages * PAGE_SIZE) as usize,
+            );
+            core::slice::from_raw_parts(
+                crate::phys::ptr::<core::sync::atomic::AtomicU64>(tags.addr),
+                tag_words,
+            )
+        };
+        assert!(crate::dmaguard::install(tags, span_base), "dmaguard table rejected");
     }
     drop(alloc);
 
