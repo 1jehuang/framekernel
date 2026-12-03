@@ -460,7 +460,9 @@ if [[ -n "${JCODE_PREBUILT:-}" && -z "${JCODE_INPUT_STAGE:-}" ]]; then
   printf '%s\n' /workspace/j/source /bin/jcode-exec-smoke /workspace/j-target/debug/jcode \
     /workspace/smoke > "$STAGE/workspace/acceptance.d/61-jexec-diag.run"
 fi
-tar --format=ustar -C "$STAGE" -cf "$ARCHIVE" bin lib64 usr workspace
+# opt/ holds the baseline-side snap bench (SNAP_BENCH=1); without it every
+# baseline snap column is silently empty (found by scripts/rehearse-4way.sh).
+tar --format=ustar -C "$STAGE" -cf "$ARCHIVE" bin lib64 usr workspace $([[ -d "$STAGE/opt" ]] && echo opt)
 # M-lazy-1: prepend the .rk-index member (boot mounts from it alone).
 python3 "$ROOT/scripts/rk-tar-index.py" "$ARCHIVE"
 ls -lh "$ARCHIVE"
