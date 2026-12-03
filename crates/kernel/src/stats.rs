@@ -182,6 +182,7 @@ pub fn report(tag: &str, total: u64) {
     let idle = SYS_CYC[24].load(Relaxed) + SYS_CYC[202].load(Relaxed);
     let user = USER_CYC.load(Relaxed);
     let other = total.saturating_sub(sys_total + fault_total + user);
+    record(tag, total, user, sys_total, fault_total, idle);
     let pct = |x: u64| if total == 0 { 0 } else { x * 100 / total };
     hal::kprintln!(
         "[acct] {} total={} user={} ({}%) exec_setup+teardown={} ({}%) syscalls={} n={} ({}%) faults={} n={} ({}%) idle~={}",
@@ -237,4 +238,112 @@ pub fn report(tag: &str, total: u64) {
         line,
         shoot.wrapping_sub(TLB_BASE.load(Relaxed))
     );
+}
+
+/// Per-sample records kept so a compact summary can be re-printed at the end
+/// of the run. On AWS the serial console is only readable as a 64 KiB window,
+/// so per-sample lines from a fast release kernel can scroll out before the
+/// harness polls; the end-of-run summary always survives.
+const NREC: usize = 256;
+const REC_FIELDS: usize = 8; // tag[0..3], total, user, sys, fault, idle
+static REC: [AtomicU64; NREC * REC_FIELDS] = [const { AtomicU64::new(0) }; NREC * REC_FIELDS];
+static NREC_USED: AtomicU64 = AtomicU64::new(0);
+
+fn pack_tag(tag: &str) -> [u64; 3] {
+    let mut b = [0u8; 24];
+    let n = tag.len().min(24);
+    b[..n].copy_from_slice(&tag.as_bytes()[tag.len() - n..]);
+    let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    [w(0), w(1), w(2)]
+}
+
+fn unpack_tag(t: [u64; 3]) -> alloc::string::String {
+    let mut b = [0u8; 24];
+    for (i, w) in t.iter().enumerate() {
+        b[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    let end = b.iter().position(|&c| c == 0).unwrap_or(24);
+    alloc::string::String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+#[cfg_attr(not(any(target_os = "uefi", target_os = "none")), allow(dead_code))]
+static LABEL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Group the following workload samples under `label` in the end-of-run
+/// summary (e.g. the acceptance.d stem), instead of their argv tag. `None`
+/// restores argv tags.
+pub fn set_summary_label(label: Option<&str>) {
+    let t = label.map(pack_tag).unwrap_or([0; 3]);
+    for (a, w) in LABEL.iter().zip(t) {
+        a.store(w, Relaxed);
+    }
+}
+
+fn record(tag: &str, total: u64, user: u64, sys: u64, fault: u64, idle: u64) {
+    let i = NREC_USED.load(Relaxed) as usize;
+    if i >= NREC {
+        return;
+    }
+    let l = [
+        LABEL[0].load(Relaxed),
+        LABEL[1].load(Relaxed),
+        LABEL[2].load(Relaxed),
+    ];
+    let t = if l[0] != 0 { l } else { pack_tag(tag) };
+    let v = [t[0], t[1], t[2], total, user, sys, fault, idle];
+    for (k, x) in v.iter().enumerate() {
+        REC[i * REC_FIELDS + k].store(*x, Relaxed);
+    }
+    NREC_USED.store(i as u64 + 1, Relaxed);
+}
+
+fn median(v: &mut [u64]) -> u64 {
+    v.sort_unstable();
+    if v.is_empty() { 0 } else { v[v.len() / 2] }
+}
+
+/// Re-print every run of consecutive same-tag workload samples as one line:
+/// sample count, wall-cycle median/min/max, and the median user/syscall/fault/
+/// exec-other/idle split. The first sample of a run is the acceptance run and
+/// is reported separately as `first=`; the statistics cover the rest.
+pub fn print_summary() {
+    let n = (NREC_USED.load(Relaxed) as usize).min(NREC);
+    let get = |i: usize, k: usize| REC[i * REC_FIELDS + k].load(Relaxed);
+    let tag_of = |i: usize| [get(i, 0), get(i, 1), get(i, 2)];
+    let mut i = 0;
+    while i < n {
+        let mut j = i + 1;
+        while j < n && tag_of(j) == tag_of(i) {
+            j += 1;
+        }
+        let s = if j - i > 1 { i + 1 } else { i };
+        let col = |k: usize| (s..j).map(|r| get(r, k)).collect::<alloc::vec::Vec<u64>>();
+        let mut tot = col(3);
+        let (mn, mx) = (
+            *tot.iter().min().unwrap_or(&0),
+            *tot.iter().max().unwrap_or(&0),
+        );
+        let mt = median(&mut tot);
+        let (mu, ms, mf, mi) = (
+            median(&mut col(4)),
+            median(&mut col(5)),
+            median(&mut col(6)),
+            median(&mut col(7)),
+        );
+        hal::kprintln!(
+            "[bench-summary] {} n={} first={} med={} min={} max={} user={} sys={} fault={} other={} idle~={} cyc",
+            unpack_tag(tag_of(i)),
+            j - s,
+            get(i, 3),
+            mt,
+            mn,
+            mx,
+            mu,
+            ms,
+            mf,
+            mt.saturating_sub(mu + ms + mf),
+            mi
+        );
+        i = j;
+    }
 }

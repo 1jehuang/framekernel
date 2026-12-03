@@ -57,11 +57,13 @@ pub fn run_all(base: &mut CowVfs, repeats: usize) -> usize {
             stem,
             repeats + 1
         );
+        crate::stats::set_summary_label(Some(stem));
         for _ in 0..repeats {
             let (_, st) = crate::run_build_fixture_in(base.fork(), pid, argv[0], &argv, cwd);
             assert_eq!(st, 0, "scripted workload bench sample failed");
         }
         let (done, status) = crate::run_build_fixture_in(base.fork(), pid, argv[0], &argv, cwd);
+        crate::stats::set_summary_label(None);
         assert_eq!(status, 0, "scripted workload {stem} exited non-zero");
         if let Ok(check) = base.read_file("/", &alloc::format!("{DIR}/{stem}.check")) {
             let check = String::from_utf8(check.to_vec()).expect("UTF-8 check spec");

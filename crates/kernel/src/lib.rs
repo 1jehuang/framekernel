@@ -1450,6 +1450,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         );
     }
 
+    stats::print_summary();
     kprintln!("[rust-kernel] M1+M2+M3a-i self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)
 }
