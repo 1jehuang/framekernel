@@ -198,26 +198,33 @@ mod x86_64 {
             write_cr3(new_frame.addr);
         }
         install_stack_guards(new_frame.addr);
+        // Drop the firmware identity map (PML4[0]) from the kernel root: the
+        // kernel runs, and addresses memory, only through the kernel half
+        // since `highhalf::enter`, and the APs were started (the only user of
+        // the low trampoline page) before this root existed. Every CPU is on
+        // this root or a user root copied from it after the shootdown below.
+        // The legacy BIOS entry still runs from its low link address and
+        // keeps the identity map until it moves to the kernel half too.
+        let high = crate::highhalf::running_high();
+        if high {
+            // SAFETY: the live kernel root; nothing translates through slot 0.
+            unsafe { crate::phys::ptr::<u64>(new_frame.addr).write_volatile(0) };
+            assert!(crate::tlb::flush_all_cpus(), "identity map TLB shootdown");
+        }
         // install_stack_guards ended with an all-CPU shootdown; every AP adopts
         // the kernel root in its IPI handler, so the direct map is live on all
         // online CPUs and every later root copies the kernel half.
         crate::phys::enable_direct_map();
-        // SAFETY: both addresses translate to the live kernel root frame.
-        let (lo, hi) = unsafe {
-            (
-                (new_frame.addr as *const u64).add(256).read_volatile(),
-                crate::phys::ptr::<u64>(new_frame.addr)
-                    .add(256)
-                    .read_volatile(),
-            )
-        };
+        // The low identity map is gone from every root.
         assert!(
-            lo == hi && hi & FLAG_PRESENT != 0,
-            "kernel direct map alias"
+            (translate(new_frame.addr).is_none() || !high)
+                && translate(crate::phys::p2v(new_frame.addr)) == Some(new_frame.addr),
+            "kernel root reachable only through the direct map"
         );
         crate::kprintln!(
-            "[rust-kernel] direct map: physical memory at {:#x} (PML4[256..511])",
-            crate::phys::DIRECT_MAP_BASE
+            "[rust-kernel] direct map: physical memory at {:#x} (PML4[256..511]); low identity map {}",
+            crate::phys::DIRECT_MAP_BASE,
+            if high { "dropped" } else { "kept (BIOS entry)" }
         );
         new_frame.addr
     }
@@ -274,7 +281,10 @@ mod x86_64 {
         // their guard; flush every CPU so no stale translation survives.
         assert!(crate::tlb::flush_all_cpus(), "stack guard TLB shootdown");
         for g in guards {
-            assert!(translate(*g).is_none(), "stack guard page still mapped");
+            assert!(
+                translate(crate::phys::p2v(*g)).is_none(),
+                "stack guard page still mapped"
+            );
         }
         crate::kprintln!(
             "[rust-kernel] stack guards: {n} unmapped pages below syscall/IST/boot/AP stacks"
@@ -643,8 +653,8 @@ mod x86_64 {
         read_cr3() & ADDR_MASK
     }
 
-    /// Allocate a fresh per-process PML4 that shares kernel PML4[0] (identity map)
-    /// while leaving PML4[1] (Ring 3 user space `0x80_0000_0000..`) completely empty.
+    /// Allocate a fresh per-process PML4 that shares the kernel half
+    /// (PML4[256..511]) and leaves the lower half empty.
     pub fn create_user_pml4() -> Option<u64> {
         let new_frame = mm::alloc_frame()?;
         let cur_pml4 = read_cr3() & ADDR_MASK;
@@ -654,8 +664,9 @@ mod x86_64 {
             let src = crate::phys::ptr::<u64>(cur_pml4) as *const u64;
             let dst = crate::phys::ptr::<u64>(new_frame.addr);
             core::ptr::write_bytes(dst, 0, 512);
-            // Share kernel low-half identity mapping (PML4 slot 0) and the
-            // kernel-half direct map (slots 256..511).
+            // Share the kernel-half direct map (slots 256..511) and slot 0,
+            // which is empty once the kernel runs from the kernel half (only
+            // the legacy BIOS entry still keeps a low identity map there).
             *dst = *src;
             for i in crate::phys::KERNEL_HALF_SLOT..512 {
                 *dst.add(i) = *src.add(i) & !FLAG_USER;

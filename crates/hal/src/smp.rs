@@ -187,7 +187,7 @@ mod imp {
             unsafe {
                 core::ptr::write_volatile(
                     crate::phys::ptr::<u64>(TRAMPOLINE_ADDR + MB_STACK as u64),
-                    ap_stack_top(stack.addr, AP_STACK_PAGES + 1),
+                    crate::phys::p2v(ap_stack_top(stack.addr, AP_STACK_PAGES + 1)),
                 )
             };
             core::mem::forget(stack);
