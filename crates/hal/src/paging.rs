@@ -651,6 +651,13 @@ mod x86_64 {
         walk::translate_in(&ActiveTables, read_cr3(), vaddr)
     }
 
+    pub fn for_each_user_page(f: &mut dyn FnMut(u64, PageFlags)) -> Result<(), &'static str> {
+        const KEEP: u64 = FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE;
+        walk::for_each_user_leaf_in(&ActiveTables, read_cr3(), &mut |va, e| {
+            f(va, PageFlags(e & KEEP))
+        })
+    }
+
     /// Self-test: map a fresh frame at a high virtual address, write/read through it,
     /// verify translation, unmap it, and free the frame.
     pub fn selftest() -> Result<(), &'static str> {
@@ -957,6 +964,21 @@ pub fn translate(vaddr: u64) -> Option<u64> {
     {
         let _ = vaddr;
         None
+    }
+}
+
+/// Visit every present 4 KiB user page of the active address space in
+/// ascending order with its effective leaf flags (present/writable/user/NX).
+/// Used to serialize a snapshot's address space (switch to it first).
+pub fn for_each_user_page(f: &mut dyn FnMut(u64, PageFlags)) -> Result<(), &'static str> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::for_each_user_page(f)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = f;
+        Err("page tables are unavailable on hosted targets")
     }
 }
 
@@ -1357,6 +1379,43 @@ pub(crate) mod walk {
 
     pub(crate) fn translate_in<M: TableMemory>(m: &M, root: u64, vaddr: u64) -> Option<u64> {
         lookup_in(m, root, vaddr).map(|t| t.phys)
+    }
+
+    /// Visit every present 4 KiB user leaf of the lower half under `root` in
+    /// ascending address order as `(vaddr, leaf entry)`. Supervisor-only
+    /// subtrees are skipped; a huge user leaf is an error (never created for
+    /// user space). Read-only: no table is modified.
+    pub(crate) fn for_each_user_leaf_in<M: TableMemory>(
+        m: &M,
+        root: u64,
+        f: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), &'static str> {
+        fn rec<M: TableMemory>(
+            m: &M,
+            table: u64,
+            level: usize,
+            base: u64,
+            f: &mut dyn FnMut(u64, u64),
+        ) -> Result<(), &'static str> {
+            let n = if level == 4 { 256 } else { 512 };
+            let shift = 12 + 9 * (level as u64 - 1);
+            for i in 0..n {
+                let e = m.read(table, i);
+                if e & (FLAG_PRESENT | FLAG_USER) != FLAG_PRESENT | FLAG_USER {
+                    continue;
+                }
+                let va = base | ((i as u64) << shift);
+                if level == 1 {
+                    f(va, e);
+                } else if e & FLAG_HUGE != 0 && level < 4 {
+                    return Err("huge user leaf");
+                } else {
+                    rec(m, e & ADDR, level - 1, va, f)?;
+                }
+            }
+            Ok(())
+        }
+        rec(m, root, 4, 0, f)
     }
 }
 
@@ -1784,6 +1843,32 @@ mod tests {
             self.t.insert(self.next, [0; 512]);
             Some(self.next)
         }
+    }
+
+    #[test]
+    fn user_leaf_walk_is_ordered_and_skips_supervisor() {
+        use walk::TableMemory;
+        let mut m = Tables::default();
+        let root = m.alloc_table().unwrap();
+        let rw = PageFlags::USER_RW;
+        for va in [0x7f_0000_1000u64, 0x40_0000, 0x40_1000, 0x80_0000_0000] {
+            walk::map_4k_soft_in(&mut m, root, va, 0x10_0000 + (va & 0xfff_f000), rw, 0).unwrap();
+        }
+        walk::map_4k_soft_in(&mut m, root, 0x50_0000, 0x20_0000, PageFlags::KERNEL_RW, 0).unwrap();
+        let mut seen = std::vec::Vec::new();
+        walk::for_each_user_leaf_in(&m, root, &mut |va, e| {
+            seen.push((va, e & FLAG_WRITABLE != 0))
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                (0x40_0000, true),
+                (0x40_1000, true),
+                (0x7f_0000_1000, true),
+                (0x80_0000_0000, true)
+            ]
+        );
     }
 
     #[test]
