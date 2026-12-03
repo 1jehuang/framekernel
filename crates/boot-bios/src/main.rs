@@ -32,7 +32,7 @@ _start32:
     cld
     mov edi, eax
     mov esi, ebx
-    mov esp, offset BIOS_BOOT_STACK_TOP
+    mov esp, offset ABS_BIOS_BOOT_STACK_TOP
 
     // PML4[0..64] -> 64 contiguous PDPTs (identity 0..64 TiB with 1 GiB pages).
     // Firmware may place 64-bit PCI BARs far above RAM (SeaBIOS with >4 GiB RAM
@@ -41,10 +41,10 @@ _start32:
 8:
     mov eax, ecx
     shl eax, 12
-    add eax, offset BIOS_PDPT
+    add eax, offset ABS_BIOS_PDPT
     or eax, 0x3
-    mov dword ptr [BIOS_PML4 + ecx*8], eax
-    mov dword ptr [BIOS_PML4 + ecx*8 + 4], 0
+    mov dword ptr [ABS_BIOS_PML4 + ecx*8], eax
+    mov dword ptr [ABS_BIOS_PML4 + ecx*8 + 4], 0
     inc ecx
     cmp ecx, 64
     jne 8b
@@ -67,15 +67,15 @@ _start32:
     or eax, 0x83
     mov edx, ecx
     shr edx, 2
-    mov dword ptr [BIOS_PDPT + ecx*8], eax
-    mov dword ptr [BIOS_PDPT + ecx*8 + 4], edx
+    mov dword ptr [ABS_BIOS_PDPT + ecx*8], eax
+    mov dword ptr [ABS_BIOS_PDPT + ecx*8 + 4], edx
     inc ecx
     cmp ecx, 32768
     jne 1b
     // 3..4 GiB is the PCI/LAPIC/IOAPIC MMIO hole: map it UC (PCD|PWT).
     // Legacy BIOS MTRRs need not cover it, and WB-cached LAPIC ICR writes
     // never reach the APIC (APs then never receive INIT/SIPI).
-    or dword ptr [BIOS_PDPT + 3*8], 0x18
+    or dword ptr [ABS_BIOS_PDPT + 3*8], 0x18
     jmp 4f
 
 2:
@@ -84,9 +84,9 @@ _start32:
 3:
     mov eax, ecx
     shl eax, 12
-    add eax, offset BIOS_PDS
+    add eax, offset ABS_BIOS_PDS
     or eax, 0x3
-    mov dword ptr [BIOS_PDPT + ecx*8], eax
+    mov dword ptr [ABS_BIOS_PDPT + ecx*8], eax
     inc ecx
     cmp ecx, 4
     jne 3b
@@ -97,21 +97,21 @@ _start32:
     or eax, 0x83
     mov edx, ecx
     shr edx, 11
-    mov dword ptr [BIOS_PDS + ecx*8], eax
-    mov dword ptr [BIOS_PDS + ecx*8 + 4], edx
+    mov dword ptr [ABS_BIOS_PDS + ecx*8], eax
+    mov dword ptr [ABS_BIOS_PDS + ecx*8 + 4], edx
     inc ecx
     cmp ecx, 2048
     jne 5b
     // UC for the 3..4 GiB MMIO hole (see above).
     mov ecx, 1536
 7:
-    or dword ptr [BIOS_PDS + ecx*8], 0x18
+    or dword ptr [ABS_BIOS_PDS + ecx*8], 0x18
     inc ecx
     cmp ecx, 2048
     jne 7b
 
 4:
-    mov eax, offset BIOS_PML4
+    mov eax, offset ABS_BIOS_PML4
     mov cr3, eax
     mov eax, cr4
     or eax, (1 << 5)          // PAE
@@ -125,13 +125,14 @@ _start32:
     and eax, ~(1 << 2)        // clear EM
     or eax, (1 << 31) | (1 << 16) | (1 << 1) | 1 // PG | WP | MP | PE
     mov cr0, eax
-    lgdt [bios_gdt_ptr]
-    // ljmp 0x08:bios_long_mode (hand-encoded ptr16:32 far jump)
+    lgdt [ABS_bios_gdt_ptr]
+    // ljmp 0x08:ABS_bios_long_mode (hand-encoded ptr16:32 far jump)
     .byte 0xEA
-    .long bios_long_mode
+    .long ABS_bios_long_mode
     .short 0x08
 
     .code64
+    .global bios_long_mode
 bios_long_mode:
     mov ax, 0x10
     mov ds, ax
@@ -140,7 +141,7 @@ bios_long_mode:
     xor ax, ax
     mov fs, ax
     mov gs, ax
-    mov rsp, offset BIOS_BOOT_STACK_TOP
+    lea rsp, [rip + BIOS_BOOT_STACK_TOP]
     and rsp, -16
     // rdi = magic, rsi = mbi phys (zero-extended by 32-bit moves)
     call bios_main
@@ -149,19 +150,21 @@ bios_long_mode:
     jmp 6b
 
     .balign 8
+    .global bios_gdt, bios_gdt_ptr
 bios_gdt:
     .quad 0
     .quad 0x00af9a000000ffff
     .quad 0x00cf92000000ffff
 bios_gdt_ptr:
     .short 23
-    .long bios_gdt
+    .long ABS_bios_gdt
 
     .section .bss.bios_boot, "aw", @nobits
     .balign 4096
     .global BIOS_PML4
 BIOS_PML4:
     .skip 4096
+    .global BIOS_PDPT, BIOS_PDS, BIOS_BOOT_STACK_TOP
 BIOS_PDPT:
     .skip 4096 * 64
 BIOS_PDS:
@@ -175,7 +178,10 @@ BIOS_BOOT_STACK_TOP:
 );
 
 unsafe extern "C" {
+    static __kernel_start: u8;
     static __kernel_end: u8;
+    static __rela_start: u8;
+    static __rela_end: u8;
 }
 
 /// Copy of the firmware RSDP, kept inside the (reserved) kernel image so the
@@ -199,7 +205,7 @@ fn rd64(addr: u64) -> u64 {
 fn parse_mbi(mbi: u64) -> BootInfo {
     let mut info = BootInfo::empty();
     // SAFETY: linker-provided symbol, only its address is taken.
-    let kernel_end = (&raw const __kernel_end) as u64;
+    let kernel_end = hal::phys::v2p((&raw const __kernel_end) as u64);
     let total = rd32(mbi) as u64;
     let mbi_end = mbi + total;
     // Reserve the kernel image and the MBI page range itself.
@@ -254,7 +260,7 @@ fn parse_mbi(mbi: u64) -> BootInfo {
         unsafe {
             let dst = (&raw mut RSDP_COPY.0) as *mut u8;
             core::ptr::copy_nonoverlapping(src as *const u8, dst, len);
-            info.rsdp_addr = Some(dst as u64);
+            info.rsdp_addr = Some(hal::phys::v2p(dst as u64));
         }
     }
     info
@@ -274,8 +280,26 @@ fn push_excluding(info: &mut BootInfo, start: u64, end: u64, holes: &[(u64, u64)
     info.push_usable_region(start, end - start);
 }
 
+/// Entered from the 32-bit trampoline at the low link address: move to the
+/// kernel-half alias (same as the UEFI entry) before any other code runs.
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn bios_main(magic: u32, mbi: u64) -> ! {
+    let lo = (&raw const __kernel_start) as u64;
+    let hi = (&raw const __kernel_end) as u64;
+    let (rs, re) = (
+        (&raw const __rela_start) as u64,
+        (&raw const __rela_end) as u64,
+    );
+    // SAFETY: linker-bounded `.rela.dyn` of this image, loaded with it.
+    let rela = unsafe { core::slice::from_raw_parts(rs as *const u8, (re - rs) as usize) };
+    // SAFETY: first Rust code on the BSP (interrupts off, no AP), statics
+    // untouched since load, and the trampoline's identity map fills slots
+    // 0..63 with the kernel half empty.
+    unsafe { hal::highhalf::enter_elf(rela, lo, hi, bios_main_high, magic as usize, mbi as usize) }
+}
+
+extern "sysv64" fn bios_main_high(magic: usize, mbi: usize) -> ! {
+    let (magic, mbi) = (magic as u32, mbi as u64);
     // Very first Rust code: bring up the cmdline-named MMIO UART (AWS metal
     // EC2 serial console) before anything else can hang silently.
     if magic == MB2_BOOTLOADER_MAGIC {
@@ -289,7 +313,14 @@ pub extern "sysv64" fn bios_main(magic: u32, mbi: u64) -> ! {
     }
     hal::init();
     hal::serial::early_marker("[rk-early] B: hal::init done (COM1/GDT)\n");
-    kprintln!("[rust-kernel] legacy BIOS boot via Multiboot2 (long mode, identity map ok)");
+    kprintln!(
+        "[rust-kernel] legacy BIOS boot via Multiboot2 (high half: image at {:#x})",
+        (&raw const __kernel_start) as u64
+    );
+    if !hal::highhalf::running_high() {
+        kprintln!("[rust-kernel] BIOS entry not running from the kernel half");
+        hal::exit_qemu(0x11)
+    }
     if magic != MB2_BOOTLOADER_MAGIC {
         kprintln!("[rust-kernel] bad Multiboot2 magic {magic:#x}");
         hal::exit_qemu(0x11)

@@ -10,10 +10,29 @@ PROFILE_DIR=debug
 CARGO_ARGS=()
 if [[ "${RELEASE:-0}" == "1" ]]; then PROFILE_DIR=release; CARGO_ARGS+=(--release); fi
 # x86_64-unknown-none is a cross target, so build with rustup's cargo (same as UEFI).
-RUSTFLAGS="${BIOS_RUSTFLAGS:-} -C relocation-model=static -C link-arg=-T$ROOT/crates/boot-bios/linker.ld -C link-arg=--no-pie" \
+RUSTFLAGS="${BIOS_RUSTFLAGS:-} -C relocation-model=pic -C link-arg=-T$ROOT/crates/boot-bios/linker.ld -C link-arg=--pie -C link-arg=--apply-dynamic-relocs -C link-arg=--no-dynamic-linker" \
   CARGO_TARGET_DIR="$ROOT/target/bios" \
   rustup run stable cargo build "${CARGO_ARGS[@]}" -p boot-bios --target x86_64-unknown-none ${BIOS_FEATURES:+--features "$BIOS_FEATURES"}
 ELF="$ROOT/target/bios/x86_64-unknown-none/$PROFILE_DIR/boot-bios"
+# The kernel is a static-pie (it relocates itself into the kernel half), but
+# GRUB's multiboot2 loader only accepts ET_EXEC: it is loaded at its link
+# address either way, so mark it ET_EXEC (e_type at offset 16).
+# GRUB also refuses any SHT_RELA/SHT_REL section ("ELF files with relocs");
+# the kernel applies .rela.dyn itself, so retype it SHT_PROGBITS.
+python3 - "$ELF" <<'ELFFIX'
+import struct, sys
+p = sys.argv[1]
+with open(p, "r+b") as f:
+    b = bytearray(f.read())
+    struct.pack_into("<H", b, 16, 2)  # ET_EXEC
+    shoff, = struct.unpack_from("<Q", b, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", b, 0x3A)
+    for i in range(shnum):
+        o = shoff + i * shentsize + 4
+        if struct.unpack_from("<I", b, o)[0] in (4, 9):
+            struct.pack_into("<I", b, o, 1)
+    f.seek(0); f.write(b)
+ELFFIX
 
 GRUB_DIR=/usr/lib/grub/i386-pc
 WORK="$ROOT/target/bios-img"

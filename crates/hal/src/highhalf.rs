@@ -110,6 +110,40 @@ pub fn relocate_value(v: u64, base: u64, size: u64) -> u64 {
     }
 }
 
+/// ELF `R_X86_64_RELATIVE`.
+pub const R_X86_64_RELATIVE: u32 = 8;
+
+/// Walk an ELF64 `.rela.dyn` table of a static-pie image linked (and loaded)
+/// at `[lo, hi)`: calls `f(slot_va, link_value)` for each entry. Validates
+/// the whole table first: every entry must be `R_X86_64_RELATIVE` with its
+/// 8-byte slot inside the image, else `None` and `f` is never called.
+pub fn for_each_relative(
+    rela: &[u8],
+    lo: u64,
+    hi: u64,
+    mut f: impl FnMut(u64, u64),
+) -> Option<usize> {
+    if rela.len() % 24 != 0 {
+        return None;
+    }
+    let ent = |c: &[u8]| {
+        let q = |o: usize| u64::from_le_bytes(c[o..o + 8].try_into().unwrap());
+        (q(0), q(8), q(16))
+    };
+    for c in rela.chunks_exact(24) {
+        let (off, info, _) = ent(c);
+        if info as u32 != R_X86_64_RELATIVE || off < lo || off.checked_add(8).is_none_or(|e| e > hi)
+        {
+            return None;
+        }
+    }
+    for c in rela.chunks_exact(24) {
+        let (off, _, add) = ent(c);
+        f(off, add);
+    }
+    Some(rela.len() / 24)
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod imp {
     use super::*;
@@ -173,20 +207,7 @@ mod imp {
         // Validate the whole directory before touching anything.
         let n = for_each_dir64(relocs, l.size_of_image, |_| {}).expect("malformed PE relocations");
         with_wp_clear(|| {
-            for i in 0..255 {
-                // SAFETY: the firmware PML4 is identity mapped (UEFI contract);
-                // slot `256 + i` is empty (asserted) so no live translation
-                // changes, and the new entry reuses the identity tables
-                // supervisor-only, so the alias has identical memory types.
-                unsafe {
-                    let lo = pml4.add(i).read_volatile();
-                    let hi = pml4.add(256 + i);
-                    assert!(hi.read_volatile() & 1 == 0, "firmware maps the kernel half");
-                    if lo & 1 != 0 {
-                        hi.write_volatile(lo & !(1 << 2));
-                    }
-                }
-            }
+            mirror_low(pml4);
             for_each_dir64(relocs, l.size_of_image, |rva| {
                 let p = (base + rva as u64) as *mut u64;
                 // SAFETY: `rva + 8 <= SizeOfImage` (checked); the slot is part
@@ -204,8 +225,35 @@ mod imp {
         // ever names the low identity map.
         crate::phys::enable_direct_map();
         let _ = n;
-        let hi_f = f as usize as u64;
-        let hi_f = relocate_value(hi_f, base, size);
+        // SAFETY: see `jump_high`; the image was relocated above.
+        unsafe { jump_high(relocate_value(f as usize as u64, base, size), a, b) }
+    }
+
+    /// Mirror PML4 slots 0..254 into 256..510 supervisor-only.
+    fn mirror_low(pml4: *mut u64) {
+        for i in 0..255 {
+            // SAFETY: the boot PML4 is identity mapped (UEFI contract, and the
+            // BIOS entry's own tables); slot `256 + i` is empty (asserted) so
+            // no live translation changes, and the new entry reuses the
+            // identity tables supervisor-only, so the alias has identical
+            // memory types.
+            unsafe {
+                let lo = pml4.add(i).read_volatile();
+                let hi = pml4.add(256 + i);
+                assert!(hi.read_volatile() & 1 == 0, "firmware maps the kernel half");
+                if lo & 1 != 0 {
+                    hi.write_volatile(lo & !(1 << 2));
+                }
+            }
+        }
+    }
+
+    /// Continue at `hi_f(a, b)` on the high alias of the current stack.
+    ///
+    /// # Safety
+    /// `hi_f` is the relocated high alias of a never-returning function, and
+    /// the current stack and code are mirrored into the kernel half.
+    unsafe fn jump_high(hi_f: u64, a: usize, b: usize) -> ! {
         // SAFETY: the high alias maps the same frames as the current low code
         // and stack (mirrored above), so after adding DIRECT_MAP_BASE to RSP
         // and jumping to `f`'s alias execution continues on the same memory.
@@ -226,6 +274,42 @@ mod imp {
         }
     }
 
+    /// Static-pie ELF variant of [`enter`] for the legacy BIOS entry: the
+    /// image `[lo, hi)` runs at its link address with an identity map, and
+    /// `rela` is its `.rela.dyn` (only `R_X86_64_RELATIVE`, link-time values
+    /// already applied in place).
+    ///
+    /// # Safety
+    /// Same as [`enter`]: BSP, interrupts off, no AP running, no pointer
+    /// static rewritten since load, identity map in slots 0..254 with the
+    /// kernel half empty, and `rela` is the running image's own table.
+    pub unsafe fn enter_elf(
+        rela: &[u8],
+        lo: u64,
+        hi: u64,
+        f: extern "sysv64" fn(usize, usize) -> !,
+        a: usize,
+        b: usize,
+    ) -> ! {
+        let cr3: u64;
+        // SAFETY: reading CR3 has no side effects.
+        unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+        mirror_low((cr3 & 0x000f_ffff_ffff_f000) as *mut u64);
+        let size = hi - lo;
+        let n = for_each_relative(rela, lo, hi, |_, _| {}).expect("malformed ELF relocations");
+        with_wp_clear(|| {
+            for_each_relative(rela, lo, hi, |off, v| {
+                // SAFETY: the slot lies inside the loaded image (validated)
+                // and is writable with CR0.WP clear; only image pointers move.
+                unsafe { (off as *mut u64).write_unaligned(relocate_value(v, lo, size)) };
+            });
+        });
+        crate::phys::enable_direct_map();
+        let _ = n;
+        // SAFETY: relocated and mirrored above.
+        unsafe { jump_high(relocate_value(f as usize as u64, lo, size), a, b) }
+    }
+
     /// True when executing from the kernel-half alias.
     pub fn running_high() -> bool {
         let rip: u64;
@@ -236,7 +320,7 @@ mod imp {
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-pub use imp::{enter, image, running_high};
+pub use imp::{enter, enter_elf, image, running_high};
 
 #[cfg(test)]
 mod tests {
@@ -284,6 +368,37 @@ mod tests {
         assert_eq!(relocate_value(b + s - 1, b, s), b + s - 1 + DIRECT_MAP_BASE);
         assert_eq!(relocate_value(b + s, b, s), b + s);
         assert_eq!(relocate_value(0, b, s), 0);
+    }
+
+    #[test]
+    fn relative_relocs_validated_before_use() {
+        let e = |off: u64, ty: u64, add: u64| {
+            let mut v = off.to_le_bytes().to_vec();
+            v.extend(ty.to_le_bytes());
+            v.extend(add.to_le_bytes());
+            v
+        };
+        let mut t = e(0x1000, 8, 0x1234);
+        t.extend(e(0x1ff8, 8, 7));
+        let mut seen = Vec::new();
+        assert_eq!(
+            for_each_relative(&t, 0x1000, 0x2000, |o, v| seen.push((o, v))),
+            Some(2)
+        );
+        assert_eq!(seen, [(0x1000, 0x1234), (0x1ff8, 7)]);
+        // Slot crossing the image end, wrong type, or truncated: nothing applied.
+        for bad in [
+            e(0x1ffc, 8, 0),
+            e(0x1000, 1, 0),
+            e(0x1000, 8, 0)[..20].to_vec(),
+        ] {
+            let mut t2 = t.clone();
+            t2.extend(bad);
+            assert_eq!(
+                for_each_relative(&t2, 0x1000, 0x2000, |_, _| panic!()),
+                None
+            );
+        }
     }
 
     #[test]
