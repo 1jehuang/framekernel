@@ -10,10 +10,11 @@ use hal::paging::{self, PageFlags};
 use hal::syscall::{self, SyscallAction, SyscallArgs};
 use hal::{PAGE_SIZE, uaccess};
 
+use crate::filedata::FileData;
 use crate::rng::SandboxRng;
 use crate::signal;
 use crate::thread::ThreadTable;
-use crate::vfs::CowVfs;
+use crate::vfs::{CowVfs, FileRef};
 
 // Linux x86_64 syscall numbers
 const SYS_READ: u64 = 0;
@@ -167,6 +168,7 @@ const ENOTTY: i64 = 25;
 const EPIPE: i64 = 32;
 const ERANGE: i64 = 34;
 const ENOSYS: i64 = 38;
+const ENOSPC: i64 = 28;
 
 const ARCH_SET_FS: u64 = 0x1002;
 const MAP_ANONYMOUS: u64 = 0x20;
@@ -257,7 +259,7 @@ struct Vma {
     start: u64,
     end: u64,
     flags: PageFlags,
-    file_data: Option<Arc<[u8]>>,
+    file_data: Option<FileRef>,
     file_off: u64,
 }
 
@@ -305,7 +307,7 @@ pub struct ProcessContext {
     /// Write-back buffer for the one regular file being written: sequential
     /// `write`/`pwrite64` append in amortized O(1) instead of re-copying the
     /// whole file per call. Flushed into the VFS before any other syscall.
-    wbuf: Option<(String, crate::wbuf::ChunkBuf)>,
+    wbuf: Option<(String, FileData)>,
 }
 
 impl ProcessContext {
@@ -550,8 +552,7 @@ impl ProcessContext {
                 if offset >= data.len() {
                     return Ok(0);
                 }
-                let n = (data.len() - offset).min(dst.len());
-                dst[..n].copy_from_slice(&data[offset..offset + n]);
+                let n = data.read_at(offset, dst);
                 self.fds[fd] = Some(FdEntry::File {
                     path,
                     offset: offset + n,
@@ -654,10 +655,11 @@ impl ProcessContext {
     /// pending in the write-back buffer. Every in-kernel reader goes through
     /// this so Linux read-after-write semantics hold on all paths, not only
     /// those routed via `dispatch`'s flush-on-observe rule.
-    fn file_data(&self, cwd: &str, raw: &str) -> Result<Arc<[u8]>, crate::vfs::VfsError> {
+    fn file_data(&self, cwd: &str, raw: &str) -> Result<FileRef, crate::vfs::VfsError> {
         if let Some((wpath, buf)) = self.wbuf.as_ref() {
             if CowVfs::normalize_path(cwd, raw).is_ok_and(|p| p == *wpath) {
-                return Ok(buf.to_arc());
+                // O(pages) refcount bumps; pages stay shared until rewritten.
+                return Ok(Arc::new(buf.clone()));
             }
         }
         self.vfs.read_file(cwd, raw)
@@ -666,7 +668,7 @@ impl ProcessContext {
     /// Publish the pending write-back buffer into the VFS.
     pub fn flush_wbuf(&mut self) {
         if let Some((path, data)) = self.wbuf.take() {
-            let _ = self.vfs.write_file_arc("/", &path, data.to_arc());
+            let _ = self.vfs.write_file_arc("/", &path, Arc::new(data));
         }
     }
 
@@ -680,9 +682,9 @@ impl ProcessContext {
             let existing = match self.vfs.read_file("/", path) {
                 Ok(d) => {
                     crate::stats::add(crate::stats::Ctr::WbufReload, d.len() as u64);
-                    crate::wbuf::ChunkBuf::from_slice(&d)
+                    FileData::clone(&d)
                 }
-                Err(crate::vfs::VfsError::NotFound) => crate::wbuf::ChunkBuf::default(),
+                Err(crate::vfs::VfsError::NotFound) => FileData::new(),
                 Err(e) => return Err(e.to_errno()),
             };
             self.wbuf = Some((String::from(path), existing));
@@ -695,10 +697,7 @@ impl ProcessContext {
                 .map_err(|e| e.to_errno())?;
         }
         let (_, buf) = self.wbuf.as_mut().unwrap();
-        if end > buf.len() {
-            buf.resize(end);
-        }
-        buf.write_at(offset, src);
+        buf.write_at(offset, src).ok_or(-ENOSPC)?;
         crate::stats::add(crate::stats::Ctr::WriteBytes, src.len() as u64);
         Ok(end)
     }
@@ -725,12 +724,13 @@ impl ProcessContext {
         }
         let (_, buf) = self.wbuf.as_mut().ok_or(-EBADF)?;
         if end > buf.len() {
-            buf.resize(end);
+            buf.set_len(end).ok_or(-ENOSPC)?;
         }
-        let copy = |buf: &mut crate::wbuf::ChunkBuf| -> Result<(), i64> {
+        let copy = |buf: &mut FileData| -> Result<(), i64> {
             buf.try_for_each_mut(offset, end, |o, dst| {
                 uaccess::copy_from_user(user_ptr + o as u64, dst)
             })
+            .unwrap_or(Err(-ENOSPC))
         };
         if copy(buf).is_err() {
             // Demand-fault the source and retry once (see `copy_in`).
@@ -738,7 +738,9 @@ impl ProcessContext {
             let (_, buf) = self.wbuf.as_mut().ok_or(-EBADF)?;
             if let Err(e) = copy(buf) {
                 // Never leave a zero-filled extension behind a failed write.
-                buf.truncate(old_len);
+                if buf.len() > old_len {
+                    let _ = buf.set_len(old_len);
+                }
                 return Err(e);
             }
         }
@@ -981,7 +983,7 @@ impl ProcessContext {
             if n == 0 {
                 return 0;
             }
-            if let Err(e) = self.copy_out(buf_ptr, &data[start..start + n]) {
+            if let Err(e) = self.copy_out_file(buf_ptr, &data, start, n) {
                 return e;
             }
             if let Some(Some(FdEntry::File { offset, .. })) = self.fds.get_mut(fd as usize) {
@@ -1102,12 +1104,14 @@ impl ProcessContext {
         false
     }
     fn private_fork_fault(page: u64, vma: &Vma) -> bool {
-        let bytes = vma
+        let mut buf = alloc::vec![0u8; PAGE_SIZE as usize];
+        let n = vma
             .file_off
             .checked_add(page - vma.start)
             .and_then(|off| usize::try_from(off).ok())
-            .and_then(|off| vma.file_data.as_ref()?.get(off..))
-            .unwrap_or(&[]);
+            .zip(vma.file_data.as_ref())
+            .map_or(0, |(off, d)| d.read_at(off, &mut buf));
+        let bytes = &buf[..n];
         paging::map_serialized_fork_page(
             page,
             &bytes[..bytes.len().min(PAGE_SIZE as usize)],
@@ -1141,6 +1145,28 @@ impl ProcessContext {
             self.fault_in_range(user_ptr, dst.len());
             uaccess::copy_from_user(user_ptr, dst)
         })
+    }
+
+    /// Copy `n` bytes of `data` from `off` to user memory page by page,
+    /// straight from the file frames (no bounce buffer).
+    fn copy_out_file(
+        &self,
+        user_ptr: u64,
+        data: &FileData,
+        off: usize,
+        n: usize,
+    ) -> Result<(), i64> {
+        let mut done = 0;
+        while done < n {
+            let src = data.chunk(off + done);
+            let k = src.len().min(n - done);
+            if k == 0 {
+                return Err(-EFAULT);
+            }
+            self.copy_out(user_ptr + done as u64, &src[..k])?;
+            done += k;
+        }
+        Ok(())
     }
 
     /// `copy_to_user` with the same demand-fault retry as `copy_in`.
@@ -2122,8 +2148,9 @@ impl ProcessContext {
             Ok(d) => d,
             Err(e) => return e.to_errno(),
         };
+        // Share the frames: the copy diverges per page on the next write.
         self.vfs
-            .write_file(&self.cwd, &new_p, &data)
+            .write_file_arc(&self.cwd, &new_p, data)
             .map(|()| 0)
             .unwrap_or_else(|e| e.to_errno())
     }
@@ -2237,7 +2264,7 @@ impl ProcessContext {
         // If the binary specifies a dynamic linker (`PT_INTERP`, e.g. `/lib/ld-musl-x86_64.so.1`),
         // resolve and load the interpreter from the CoW VFS.
         let image_to_load = if let Some(interp_path) = crate::elf::parse_interp(&elf_bytes) {
-            match self.file_data("/", interp_path) {
+            match self.file_data("/", &interp_path) {
                 Ok(b) => b,
                 Err(e) => return e.to_errno(),
             }
@@ -2430,7 +2457,8 @@ impl ProcessContext {
             .saturating_sub(start)
             .min(count as usize)
             .min(1 << 20);
-        let chunk: Vec<u8> = data[start.min(data.len())..start.min(data.len()) + n].to_vec();
+        let mut chunk: Vec<u8> = alloc::vec![0u8; n];
+        data.read_at(start, &mut chunk);
         drop(data);
         let out_end = match self.fds.get(out_fd).cloned() {
             Some(Some(FdEntry::File {
@@ -2577,7 +2605,7 @@ impl ProcessContext {
             return 0;
         }
         let n = (count as usize).min(data.len() - off);
-        self.copy_out(buf_ptr, &data[off..off + n])
+        self.copy_out_file(buf_ptr, &data, off, n)
             .map(|()| n as i64)
             .unwrap_or_else(|e| e)
     }
@@ -2797,32 +2825,24 @@ static CURRENT_PROC: SpinLock<Option<ProcessContext>> = SpinLock::new(None);
 /// a different file's bytes while the cached frame is live.
 #[allow(clippy::type_complexity)]
 static SHARED_RO_PAGES: SpinLock<
-    alloc::collections::BTreeMap<(usize, usize), (mm::SharedFrame, Arc<[u8]>)>,
+    alloc::collections::BTreeMap<(usize, usize), (mm::SharedFrame, FileRef)>,
 > = SpinLock::new(alloc::collections::BTreeMap::new());
 
 /// Map file page `file_pos` of `data` read-only at `va` from the shared
 /// cross-tenant page cache, filling the cache on a miss. Returns `Some(hit)`.
 pub(crate) fn map_shared_file_page(
-    data: &Arc<[u8]>,
+    data: &FileRef,
     file_pos: usize,
     va: u64,
     flags: PageFlags,
 ) -> Option<bool> {
-    let key = (data.as_ptr() as usize, file_pos);
+    let key = (Arc::as_ptr(data) as usize, file_pos);
     let mut cache = SHARED_RO_PAGES.lock();
     let (shared, hit) = if let Some(&(f, _)) = cache.get(&key) {
         (f, true)
     } else {
         let frame = mm::alloc_frame()?;
-        let copy_len = data.len().saturating_sub(file_pos).min(PAGE_SIZE as usize);
-        if copy_len < PAGE_SIZE as usize {
-            mm::zero_frame(&frame);
-            crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
-        }
-        if copy_len > 0 {
-            let _ = mm::write_frame(&frame, 0, &data[file_pos..file_pos + copy_len]);
-            crate::stats::add(crate::stats::Ctr::CopyBytes, copy_len as u64);
-        }
+        fill_file_frame(&frame, data, file_pos);
         // The cache takes ownership; cached frames are never freed.
         let shared = frame.into_shared();
         cache.insert(key, (shared, data.clone()));
@@ -2830,6 +2850,33 @@ pub(crate) fn map_shared_file_page(
     };
     paging::map_4k_shared(va, shared, flags).ok()?;
     Some(hit)
+}
+
+/// Copy file bytes `[file_pos, file_pos + PAGE)` (clipped at EOF) into the
+/// start of `frame`; the rest of the frame is left as is. Returns bytes copied.
+fn copy_file_page(frame: &mm::PhysFrame, data: &FileData, file_pos: usize) -> usize {
+    let mut done = 0;
+    while done < PAGE_SIZE as usize {
+        let src = data.chunk(file_pos + done);
+        let k = src.len().min(PAGE_SIZE as usize - done);
+        if k == 0 {
+            break;
+        }
+        let _ = mm::write_frame(frame, done, &src[..k]);
+        done += k;
+    }
+    crate::stats::add(crate::stats::Ctr::CopyBytes, done as u64);
+    done
+}
+
+/// Fill a fresh `frame` with file page `file_pos` of `data`, zeroing any
+/// part past EOF.
+fn fill_file_frame(frame: &mm::PhysFrame, data: &FileData, file_pos: usize) {
+    if data.len().saturating_sub(file_pos) < PAGE_SIZE as usize {
+        mm::zero_frame(frame);
+        crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
+    }
+    copy_file_page(frame, data, file_pos);
 }
 
 /// Frames held by the cross-tenant shared read-only page cache.
@@ -3017,7 +3064,7 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
                     continue;
                 }
                 let file_pos = (vma.file_off + (p - vma.start)) as usize;
-                let key = (data.as_ptr() as usize, file_pos);
+                let key = (Arc::as_ptr(data) as usize, file_pos);
                 let shared = if let Some(&(f, _)) = cache.get(&key) {
                     f
                 } else if p != page {
@@ -3030,15 +3077,7 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
                         }
                         break;
                     };
-                    let copy_len = data.len().saturating_sub(file_pos).min(PAGE_SIZE as usize);
-                    if copy_len < PAGE_SIZE as usize {
-                        mm::zero_frame(&frame);
-                        crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
-                    }
-                    if copy_len > 0 {
-                        let _ = mm::write_frame(&frame, 0, &data[file_pos..file_pos + copy_len]);
-                        crate::stats::add(crate::stats::Ctr::CopyBytes, copy_len as u64);
-                    }
+                    fill_file_frame(&frame, data, file_pos);
                     if p == page {
                         kind = Fault::SharedMiss;
                     }
@@ -3066,11 +3105,7 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
     crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
     if let Some(ref data) = vma.file_data {
         let file_pos = (vma.file_off + (page - vma.start)) as usize;
-        if file_pos < data.len() {
-            let copy_len = (data.len() - file_pos).min(PAGE_SIZE as usize);
-            let _ = mm::write_frame(&frame, 0, &data[file_pos..file_pos + copy_len]);
-            crate::stats::add(crate::stats::Ctr::CopyBytes, copy_len as u64);
-        }
+        copy_file_page(&frame, data, file_pos);
     }
     let kind = if vma.file_data.is_some() {
         Fault::FilePrivate

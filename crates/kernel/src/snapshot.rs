@@ -102,8 +102,14 @@ pub fn export_incremental_delta(
             if seen_digests.insert(digest) && cas.get(&digest).is_none() {
                 if let Ok(bytes) = vfs.read_file("/", &entry.path) {
                     total_blob_bytes = total_blob_bytes.saturating_add(bytes.len());
-                    let _ = cas.intern(&bytes);
-                    new_blobs.push((digest, bytes));
+                    // Export blobs are contiguous (upload format); this
+                    // cold path is the only place file frames are joined.
+                    let v = bytes.to_vec();
+                    let blob = match cas.intern(&v) {
+                        Some((_, a)) => a,
+                        None => Arc::from(v),
+                    };
+                    new_blobs.push((digest, blob));
                 }
             }
         }

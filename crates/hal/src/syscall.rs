@@ -3,12 +3,13 @@
 // The serialized BSP execution path reserves a separate downward-growing stack
 // region at each entry depth. Refuse another exec before allocating its image.
 // Six covers cargo -> build script -> gcc driver -> collect2 -> ld (and
-// clang -> cc1 -> as) with one spare; each slice costs 68 KiB of BSS.
+// clang -> cc1 -> as) with one spare; each slice costs 100 KiB of BSS.
 const MAX_ENTRY_DEPTH: usize = 6;
 #[cfg(any(test, target_os = "uefi", target_os = "none"))]
-/// One depth slice: an unmapped 4 KiB guard page plus 64 KiB of usable stack
-/// (dev builds of the rustc/std-musl suites need more than 60 KiB at depth 0).
-const ENTRY_STACK_BYTES: usize = 68 * 1024;
+/// One depth slice: an unmapped 4 KiB guard page plus 96 KiB of usable stack.
+/// Dev builds of the std-musl nested execve path (handle_syscall_inner ~26 KiB +
+/// reentrant execve ~12 KiB + fork/switch_out frames) exceeded 64 KiB.
+const ENTRY_STACK_BYTES: usize = 100 * 1024;
 static ENTRY_DEPTH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 pub fn has_user_entry_capacity() -> bool {

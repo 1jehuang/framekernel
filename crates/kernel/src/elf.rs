@@ -1,5 +1,7 @@
 //! Safe ELF64 static executable loader for x86_64 Linux binaries.
 
+use crate::vfs::FileRef;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use hal::paging::{FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_USER, FLAG_WRITABLE, PageFlags};
@@ -28,30 +30,119 @@ pub struct LoadedElf {
     pub mapped_pages: Vec<u64>,
 }
 
-fn read_u16(buf: &[u8], off: usize) -> Option<u16> {
-    let bytes: [u8; 2] = buf.get(off..off + 2)?.try_into().ok()?;
-    Some(u16::from_le_bytes(bytes))
+/// A random-access ELF file image: a contiguous slice (embedded fixtures)
+/// or frame-backed VFS file data, read without materialising the whole file.
+pub trait Image {
+    fn len(&self) -> usize;
+    /// Fill `dst` from `off`; `false` if the range is out of bounds.
+    fn read(&self, off: usize, dst: &mut [u8]) -> bool;
 }
 
-fn read_u32(buf: &[u8], off: usize) -> Option<u32> {
-    let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
+impl Image for [u8] {
+    fn len(&self) -> usize {
+        <[u8]>::len(self)
+    }
+    fn read(&self, off: usize, dst: &mut [u8]) -> bool {
+        match off.checked_add(dst.len()).and_then(|e| self.get(off..e)) {
+            Some(src) => {
+                dst.copy_from_slice(src);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
-fn read_u64(buf: &[u8], off: usize) -> Option<u64> {
-    let bytes: [u8; 8] = buf.get(off..off + 8)?.try_into().ok()?;
-    Some(u64::from_le_bytes(bytes))
+impl<const N: usize> Image for [u8; N] {
+    fn len(&self) -> usize {
+        N
+    }
+    fn read(&self, off: usize, dst: &mut [u8]) -> bool {
+        self[..].read(off, dst)
+    }
+}
+
+impl Image for Vec<u8> {
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    fn read(&self, off: usize, dst: &mut [u8]) -> bool {
+        self[..].read(off, dst)
+    }
+}
+
+impl Image for crate::filedata::FileData {
+    fn len(&self) -> usize {
+        crate::filedata::FileData::len(self)
+    }
+    fn read(&self, off: usize, dst: &mut [u8]) -> bool {
+        off.checked_add(dst.len())
+            .is_some_and(|e| e <= Image::len(self))
+            && self.read_at(off, dst) == dst.len()
+    }
+}
+
+impl<T: Image + ?Sized> Image for Arc<T> {
+    fn len(&self) -> usize {
+        (**self).len()
+    }
+    fn read(&self, off: usize, dst: &mut [u8]) -> bool {
+        (**self).read(off, dst)
+    }
+}
+
+fn read_n<const N: usize, I: Image + ?Sized>(img: &I, off: usize) -> Option<[u8; N]> {
+    let mut b = [0u8; N];
+    img.read(off, &mut b).then_some(b)
+}
+
+fn read_u16<I: Image + ?Sized>(img: &I, off: usize) -> Option<u16> {
+    read_n(img, off).map(u16::from_le_bytes)
+}
+
+fn read_u32<I: Image + ?Sized>(img: &I, off: usize) -> Option<u32> {
+    read_n(img, off).map(u32::from_le_bytes)
+}
+
+fn read_u64<I: Image + ?Sized>(img: &I, off: usize) -> Option<u64> {
+    read_n(img, off).map(u64::from_le_bytes)
+}
+
+/// `e_ident[0..6]` (magic, class, data), or `None` if shorter than an ELF header.
+fn ident<I: Image + ?Sized>(img: &I) -> Option<[u8; 6]> {
+    if img.len() < 64 {
+        return None;
+    }
+    read_n(img, 0)
+}
+
+/// Copy file bytes `[file_off, file_off + len)` into `frame` at `page_off`.
+fn copy_to_frame<I: Image + ?Sized>(
+    img: &I,
+    frame: &mm::PhysFrame,
+    page_off: usize,
+    file_off: usize,
+    len: usize,
+) -> Result<(), &'static str> {
+    // Heap, not stack: the exec path is already deep and 4 KiB frames here
+    // overflowed the kernel stack guard.
+    let mut buf = alloc::vec![0u8; PAGE_SIZE as usize];
+    let buf = buf.get_mut(..len).ok_or("ELF copy exceeds a page")?;
+    if !img.read(file_off, buf) {
+        return Err("ELF segment out of file bounds");
+    }
+    mm::write_frame(frame, page_off, buf)
 }
 
 /// Validate and load a static x86_64 ELF64 binary into Ring 3 user pages.
 /// Load a static/PIE ELF64 binary with default `argv = ["rust-kernel"]` and empty `envp`.
-pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, &'static str> {
+pub fn load_elf64<I: Image + ?Sized>(image: &I) -> Result<LoadedElf, &'static str> {
     load_elf64_with_args(image, &["rust-kernel"], &[], None)
 }
 
 /// Load a static/PIE ELF64 binary with explicit `argv`, `envp`, and optional `AT_BASE` override.
-pub fn load_elf64_with_args(
-    image: &[u8],
+pub fn load_elf64_with_args<I: Image + ?Sized>(
+    image: &I,
     argv: &[&str],
     envp: &[&str],
     at_base_override: Option<u64>,
@@ -63,7 +154,13 @@ pub fn load_elf64_with_args(
 /// read-only segments map zero-copy from the cross-tenant page cache.
 /// Linux `AT_PHDR`: `PT_PHDR`'s address if present, else the first
 /// `PT_LOAD`'s load address (`p_vaddr - p_offset`) plus `e_phoff`, biased.
-fn phdr_vaddr(image: &[u8], phoff: usize, phentsize: usize, phnum: usize, bias: u64) -> u64 {
+fn phdr_vaddr<I: Image + ?Sized>(
+    image: &I,
+    phoff: usize,
+    phentsize: usize,
+    phnum: usize,
+    bias: u64,
+) -> u64 {
     let ph = |i: usize| {
         let o = phoff.checked_add(i.checked_mul(phentsize)?)?;
         Some((
@@ -88,17 +185,18 @@ fn phdr_vaddr(image: &[u8], phoff: usize, phentsize: usize, phnum: usize, bias: 
         .wrapping_add(bias)
 }
 
-fn load_elf64_shared(
-    image: &[u8],
-    shared: Option<&Arc<[u8]>>,
+fn load_elf64_shared<I: Image + ?Sized>(
+    image: &I,
+    shared: Option<&FileRef>,
     argv: &[&str],
     envp: &[&str],
     at_base_override: Option<u64>,
 ) -> Result<LoadedElf, &'static str> {
-    if image.len() < 64 || image[0..4] != ELF_MAGIC {
+    let id = ident(image).ok_or("invalid ELF magic")?;
+    if id[0..4] != ELF_MAGIC {
         return Err("invalid ELF magic");
     }
-    if image[4] != ELFCLASS64 || image[5] != ELFDATA2LSB {
+    if id[4] != ELFCLASS64 || id[5] != ELFDATA2LSB {
         return Err("unsupported ELF class/endianness");
     }
     let e_type = read_u16(image, 16).ok_or("truncated ELF header")?;
@@ -198,7 +296,7 @@ fn load_elf64_shared(
                 let page_off = (copy_start - page) as usize;
                 let file_off = p_offset + (copy_start - p_vaddr) as usize;
                 let len = (copy_end - copy_start) as usize;
-                mm::write_frame(&frame, page_off, &image[file_off..file_off + len])?;
+                copy_to_frame(image, &frame, page_off, file_off, len)?;
             }
 
             paging::map_4k(page, frame, flags)?;
@@ -302,14 +400,15 @@ fn load_elf64_shared(
 
 /// Parse `PT_INTERP` (p_type = 3) from an ELF64 image to discover the dynamic linker path
 /// (e.g. `/lib/ld-musl-x86_64.so.1`), if present.
-pub fn parse_interp(image: &[u8]) -> Option<&str> {
+pub fn parse_interp<I: Image + ?Sized>(image: &I) -> Option<String> {
     const PT_INTERP: u32 = 3;
-    if image.len() < 64 || &image[0..4] != b"\x7fELF" || image[4] != 2 {
+    let id = ident(image)?;
+    if &id[0..4] != b"\x7fELF" || id[4] != 2 {
         return None;
     }
-    let phoff = u64::from_le_bytes(image[32..40].try_into().ok()?) as usize;
-    let phentsize = u16::from_le_bytes(image[54..56].try_into().ok()?) as usize;
-    let phnum = u16::from_le_bytes(image[56..58].try_into().ok()?) as usize;
+    let phoff = read_u64(image, 32)? as usize;
+    let phentsize = read_u16(image, 54)? as usize;
+    let phnum = read_u16(image, 56)? as usize;
     if phentsize < 56 || phnum > 64 {
         return None;
     }
@@ -318,13 +417,20 @@ pub fn parse_interp(image: &[u8]) -> Option<&str> {
         if off.checked_add(56)? > image.len() {
             return None;
         }
-        let p_type = u32::from_le_bytes(image[off..off + 4].try_into().ok()?);
+        let p_type = read_u32(image, off)?;
         if p_type == PT_INTERP {
-            let p_offset = u64::from_le_bytes(image[off + 8..off + 16].try_into().ok()?) as usize;
-            let p_filesz = u64::from_le_bytes(image[off + 32..off + 40].try_into().ok()?) as usize;
-            let slice = image.get(p_offset..p_offset.checked_add(p_filesz)?)?;
-            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-            return core::str::from_utf8(&slice[..end]).ok();
+            let p_offset = read_u64(image, off + 8)? as usize;
+            let p_filesz = read_u64(image, off + 32)? as usize;
+            if p_filesz > 4096 {
+                return None; // PATH_MAX
+            }
+            let mut buf = alloc::vec![0u8; p_filesz];
+            if !image.read(p_offset, &mut buf) {
+                return None;
+            }
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            buf.truncate(end);
+            return String::from_utf8(buf).ok();
         }
     }
     None
@@ -336,8 +442,8 @@ pub fn parse_interp(image: &[u8]) -> Option<&str> {
 /// `AT_PHDR`/`AT_ENTRY` to the main executable and `AT_BASE` to the interpreter, and
 /// returns the interpreter's entry point per Linux x86_64 ELF ABI.
 #[cfg(any(target_os = "uefi", target_os = "none"))]
-pub fn load_elf64_with_interp(
-    image: &[u8],
+pub fn load_elf64_with_interp<I: Image + ?Sized>(
+    image: &I,
     vfs: &crate::vfs::CowVfs,
     cwd: &str,
 ) -> Result<LoadedElf, &'static str> {
@@ -345,8 +451,8 @@ pub fn load_elf64_with_interp(
 }
 
 /// Load an ELF64 binary with explicit `argv` and `envp`, supporting `PT_INTERP` dynamic linking.
-pub fn load_elf64_with_interp_args(
-    image: &[u8],
+pub fn load_elf64_with_interp_args<I: Image + ?Sized>(
+    image: &I,
     vfs: &crate::vfs::CowVfs,
     cwd: &str,
     argv: &[&str],
@@ -358,7 +464,7 @@ pub fn load_elf64_with_interp_args(
 /// As `load_elf64_with_interp_args`, mapping read-only segments of the
 /// executable and its `PT_INTERP` zero-copy from the shared page cache.
 pub fn load_elf64_with_interp_args_shared(
-    image: &Arc<[u8]>,
+    image: &FileRef,
     vfs: &crate::vfs::CowVfs,
     cwd: &str,
     argv: &[&str],
@@ -367,9 +473,9 @@ pub fn load_elf64_with_interp_args_shared(
     load_interp_inner(image, Some(image), vfs, cwd, argv, envp)
 }
 
-fn load_interp_inner(
-    image: &[u8],
-    shared: Option<&Arc<[u8]>>,
+fn load_interp_inner<I: Image + ?Sized>(
+    image: &I,
+    shared: Option<&FileRef>,
     vfs: &crate::vfs::CowVfs,
     cwd: &str,
     argv: &[&str],
@@ -378,7 +484,7 @@ fn load_interp_inner(
     const INTERP_BASE: u64 = 0x0000_0080_0800_0000;
     if let Some(interp_path) = parse_interp(image) {
         let interp_bytes = vfs
-            .read_file(cwd, interp_path)
+            .read_file(cwd, &interp_path)
             .map_err(|_| "PT_INTERP dynamic linker not found in VFS")?;
         let mut main_loaded = load_elf64_shared(image, shared, argv, envp, Some(INTERP_BASE))?;
         let interp_shared = shared.map(|_| &interp_bytes);
@@ -394,12 +500,13 @@ fn load_interp_inner(
 }
 
 /// Load a static or PIE ELF64 at an explicit `bias_override` (used for `PT_INTERP`).
-fn load_elf64_at(
-    image: &[u8],
-    shared: Option<&Arc<[u8]>>,
+fn load_elf64_at<I: Image + ?Sized>(
+    image: &I,
+    shared: Option<&FileRef>,
     bias_override: Option<u64>,
 ) -> Result<LoadedElf, &'static str> {
-    if image.len() < 64 || &image[0..4] != b"\x7fELF" || image[4] != 2 || image[5] != 1 {
+    let id = ident(image).ok_or("bad interp ELF")?;
+    if &id[0..4] != b"\x7fELF" || id[4] != 2 || id[5] != 1 {
         return Err("invalid ELF64 header");
     }
     const ET_DYN: u16 = 3;
@@ -487,7 +594,7 @@ fn load_elf64_at(
                 let page_off = (copy_start - page) as usize;
                 let file_off = p_offset + (copy_start - p_vaddr) as usize;
                 let len = (copy_end - copy_start) as usize;
-                mm::write_frame(&frame, page_off, &image[file_off..file_off + len])?;
+                copy_to_frame(image, &frame, page_off, file_off, len)?;
             }
             paging::map_4k(page, frame, flags)?;
             crate::stats::add(crate::stats::Ctr::ElfEagerPages, 1);
@@ -507,7 +614,7 @@ fn load_elf64_at(
 /// not applicable. Shared leaves are never freed by `unload_elf` or teardown.
 #[allow(clippy::too_many_arguments)]
 fn map_ro_segment_shared(
-    shared: Option<&Arc<[u8]>>,
+    shared: Option<&FileRef>,
     writable: bool,
     p_offset: usize,
     p_vaddr: u64,

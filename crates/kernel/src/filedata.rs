@@ -25,6 +25,37 @@ impl core::fmt::Debug for FileData {
     }
 }
 
+impl PartialEq<[u8]> for FileData {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.len == other.len()
+            && (0..self.pages.len())
+                .all(|i| self.page(i) == &other[i * PAGE..(i * PAGE + PAGE).min(self.len)])
+    }
+}
+
+impl PartialEq for FileData {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len
+            && (0..self.pages.len()).all(|i| {
+                Arc::ptr_eq(&self.pages[i], &other.pages[i]) || self.page(i) == other.page(i)
+            })
+    }
+}
+
+impl Eq for FileData {}
+
+impl<const N: usize> PartialEq<[u8; N]> for FileData {
+    fn eq(&self, other: &[u8; N]) -> bool {
+        *self == other[..]
+    }
+}
+
+impl PartialEq<Vec<u8>> for FileData {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        *self == other[..]
+    }
+}
+
 impl FileData {
     pub const fn new() -> Self {
         Self {
@@ -110,7 +141,48 @@ impl FileData {
         Some(())
     }
 
-    /// Contiguous copy (ELF parsing and other whole-file consumers).
+    /// The contiguous run of file bytes starting at `off`, up to the end of
+    /// its page (empty at or past EOF). Iterate with it to avoid a bounce copy.
+    pub fn chunk(&self, off: usize) -> &[u8] {
+        if off >= self.len {
+            return &[];
+        }
+        &self.page(off / PAGE)[off % PAGE..]
+    }
+
+    /// Visit `[start, end)` (which must lie within `len`) as writable
+    /// page-bounded slices, breaking CoW sharing only for touched pages.
+    /// `f` gets the offset relative to `start`. Fails with `None` on OOM.
+    pub fn try_for_each_mut<E>(
+        &mut self,
+        start: usize,
+        end: usize,
+        mut f: impl FnMut(usize, &mut [u8]) -> Result<(), E>,
+    ) -> Option<Result<(), E>> {
+        debug_assert!(start <= end && end <= self.len);
+        let mut pos = start;
+        while pos < end {
+            let n = (PAGE - pos % PAGE).min(end - pos);
+            let page = self.page_mut(pos / PAGE)?;
+            if let Err(e) = f(pos - start, &mut page[pos % PAGE..pos % PAGE + n]) {
+                return Some(Err(e));
+            }
+            pos += n;
+        }
+        Some(Ok(()))
+    }
+
+    /// Frames backing this file (one per page).
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Content digest, equal to `CasDigest::of(&self.to_vec())` without the copy.
+    pub fn digest(&self) -> crate::cas::CasDigest {
+        crate::cas::CasDigest::of_chunks((0..self.pages.len()).map(|i| self.page(i)))
+    }
+
+    /// Contiguous copy (tests and cold whole-file consumers).
     pub fn to_vec(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(self.len);
         for i in 0..self.pages.len() {
@@ -150,6 +222,37 @@ mod tests {
         assert_eq!(f.read_at(4100, &mut b), 0);
         assert!(f.page(0)[..4090].iter().all(|&x| x == 0));
         assert_eq!(f.page(1), b"6789");
+    }
+
+    #[test]
+    fn digest_matches_contiguous() {
+        for n in [0, 5, PAGE, PAGE + 33, 3 * PAGE - 1] {
+            let v: Vec<u8> = (0..n).map(|i| (i * 7) as u8).collect();
+            let f = FileData::from_bytes(&v).unwrap();
+            assert_eq!(f.digest(), crate::cas::CasDigest::of(&v));
+        }
+    }
+
+    #[test]
+    fn chunk_and_for_each_mut_cow() {
+        let mut a = FileData::from_bytes(&[3u8; 2 * PAGE + 5]).unwrap();
+        let b = a.clone();
+        assert_eq!(a.chunk(PAGE - 2).len(), 2);
+        assert_eq!(a.chunk(2 * PAGE).len(), 5);
+        assert!(a.chunk(2 * PAGE + 5).is_empty());
+        let mut seen = Vec::new();
+        a.try_for_each_mut::<()>(PAGE - 1, PAGE + 1, |o, s| {
+            seen.push((o, s.len()));
+            s.fill(9);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(seen, [(0, 1), (1, 1)]);
+        assert_eq!(a.to_vec()[PAGE - 2..PAGE + 2], [3, 9, 9, 3]);
+        assert!(*b.to_vec() == [3u8; 2 * PAGE + 5][..]);
+        assert!(a != b.to_vec()[..] && b == b.to_vec()[..]);
+        assert!(Arc::ptr_eq(&a.pages[2], &b.pages[2]));
     }
 
     #[test]

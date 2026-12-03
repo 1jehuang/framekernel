@@ -26,7 +26,6 @@ pub mod syscall_policy;
 pub mod tarfs;
 pub mod thread;
 pub mod vfs;
-pub mod wbuf;
 
 #[cfg(test)]
 mod fuzz_tests;
@@ -1299,7 +1298,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     );
                 }
                 if let Ok(argv_file) = cproc.vfs.read_file("/", "/workspace/std-rustc.argv") {
-                    let argv_text = core::str::from_utf8(&argv_file).expect("UTF-8 compiler argv");
+                    let argv_bytes = argv_file.to_vec();
+                    let argv_text = core::str::from_utf8(&argv_bytes).expect("UTF-8 compiler argv");
                     let argv: Vec<&str> = argv_text.lines().collect();
                     assert_eq!(argv.first(), Some(&"/bin/rustc"));
                     // `workload-bench`: repeated clean compile+link samples,
@@ -1314,7 +1314,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     let executable = compiled
                         .vfs
                         .read_file("/", "/workspace/std_app")
-                        .expect("linker must produce std_app");
+                        .expect("linker must produce std_app")
+                        .to_vec();
                     assert!(executable.len() >= 64, "truncated executable");
                     assert_eq!(&executable[..6], b"\x7fELF\x02\x01");
                     assert!(matches!(
@@ -1528,7 +1529,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         }
         assert_eq!(a.alloc_frame(), Err(-arena::ENOMEM));
         let (mid_alloc, _) = hal::mm::frame_stats();
-        assert_eq!(mid_alloc, before_alloc + 8);
+        // 8 arena frames + 1 frame of tmpfs file data for build.o.
+        assert_eq!(mid_alloc, before_alloc + 9);
         let stats = arenas.teardown(t).expect("arena teardown");
         assert_eq!(stats.frames_reclaimed, 8);
         assert_eq!(stats.vfs_delta_reclaimed, 4096);

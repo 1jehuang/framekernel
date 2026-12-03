@@ -11,6 +11,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::cas::CasDigest;
+use crate::filedata::FileData;
+
+/// Shared, frame-backed file contents (O(1) clone; per-page CoW on write).
+pub type FileRef = Arc<FileData>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VfsError {
@@ -42,7 +46,7 @@ impl VfsError {
 
 #[derive(Debug, Clone)]
 enum OverlayEntry {
-    File(Arc<[u8]>),
+    File(FileRef),
     Dir,
     Whiteout,
 }
@@ -263,16 +267,13 @@ impl CowVfs {
 
     /// Write (create or replace) a file at `path`, enforcing `max_delta_bytes`.
     pub fn write_file(&mut self, cwd: &str, raw: &str, data: &[u8]) -> Result<(), VfsError> {
-        self.write_file_arc(cwd, raw, Arc::from(data))
+        // Out of frames is ENOSPC, as for Linux tmpfs.
+        let data = FileData::from_bytes(data).ok_or(VfsError::QuotaExceeded)?;
+        self.write_file_arc(cwd, raw, Arc::new(data))
     }
 
     /// `write_file` taking ownership of an already shared payload (no copy).
-    pub fn write_file_arc(
-        &mut self,
-        cwd: &str,
-        raw: &str,
-        data: Arc<[u8]>,
-    ) -> Result<(), VfsError> {
+    pub fn write_file_arc(&mut self, cwd: &str, raw: &str, data: FileRef) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
         // Writing to `/proc/self/vfs_diff` resets the O(changed) dirty-tracking baseline in O(1).
         if path == "/proc/self/vfs_diff" {
@@ -296,31 +297,32 @@ impl CowVfs {
     }
 
     /// Read a file (including built-in `/dev/null`, `/dev/zero`, `/proc/*` pseudo-files).
-    pub fn read_file(&self, cwd: &str, raw: &str) -> Result<Arc<[u8]>, VfsError> {
+    pub fn read_file(&self, cwd: &str, raw: &str) -> Result<FileRef, VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
+        let pseudo = |b: &[u8]| {
+            FileData::from_bytes(b)
+                .map(Arc::new)
+                .ok_or(VfsError::QuotaExceeded)
+        };
         match path.as_str() {
-            "/dev/null" => return Ok(Arc::from(&[][..])),
-            "/dev/zero" => return Ok(Arc::from(&[0u8; 64][..])),
+            "/dev/null" => return pseudo(&[][..]),
+            "/dev/zero" => return pseudo(&[0u8; 64][..]),
             "/proc/cpuinfo" => {
-                return Ok(Arc::from(
-                    b"processor\t: 0\nvendor_id\t: rust-kernel\n".as_slice(),
-                ));
+                return pseudo(b"processor\t: 0\nvendor_id\t: rust-kernel\n".as_slice());
             }
-            "/proc/meminfo" => return Ok(Arc::from(b"MemTotal:       2097152 kB\n".as_slice())),
+            "/proc/meminfo" => return pseudo(b"MemTotal:       2097152 kB\n".as_slice()),
             "/proc/self/stat" => {
-                return Ok(Arc::from(
+                return pseudo(
                     b"1 (rust-kernel) R 0 1 1 0 -1 4194304 0 0 0 0 10 2 0 0 20 0 1 0 0 0 0\n"
                         .as_slice(),
-                ));
+                );
             }
             "/proc/self/vfs_diff" => {
                 let text = self.format_proc_vfs_diff();
-                return Ok(Arc::from(text.as_bytes()));
+                return pseudo(text.as_bytes());
             }
             "/sys/fs/cgroup/cpu.stat" => {
-                return Ok(Arc::from(
-                    b"usage_usec 1200\nuser_usec 1000\nsystem_usec 200\n".as_slice(),
-                ));
+                return pseudo(b"usage_usec 1200\nuser_usec 1000\nsystem_usec 200\n".as_slice());
             }
             _ => {}
         }
@@ -464,9 +466,10 @@ impl CowVfs {
 
     /// Truncate or zero-extend a file to `new_len` bytes.
     pub fn truncate_file(&mut self, cwd: &str, raw: &str, new_len: usize) -> Result<(), VfsError> {
-        let mut data = self.read_file(cwd, raw)?.to_vec();
-        data.resize(new_len, 0);
-        self.write_file(cwd, raw, &data)
+        // O(pages) refcount copy; only the new tail page is materialised.
+        let mut data = FileData::clone(&*self.read_file(cwd, raw)?);
+        data.set_len(new_len).ok_or(VfsError::QuotaExceeded)?;
+        self.write_file_arc(cwd, raw, Arc::new(data))
     }
 
     /// Compute the net workspace diff since `base_snap` in **O(changed)** time.
@@ -503,11 +506,11 @@ impl CowVfs {
             let prev = Self::lookup_in_layer(base_ref, path);
             match entry {
                 OverlayEntry::File(buf) => {
-                    let digest = CasDigest::of(buf);
+                    let digest = buf.digest();
                     let unchanged = matches!(
                         prev,
                         Some(OverlayEntry::File(old))
-                            if old.len() == buf.len() && CasDigest::of(old) == digest
+                            if old.len() == buf.len() && old.digest() == digest
                     );
                     if !unchanged {
                         diff.push(VfsDiffEntry {
