@@ -159,7 +159,7 @@ EOF
 wait_ssh() {
   local ip=$1
   for _ in $(seq 1 90); do
-    ssh "${SSH_OPTS[@]}" ubuntu@"$ip" 'test -f /srv/rk/ready && { touch /srv/rk/last-activity || true; }' 2>/dev/null && return 0
+    ssh -n "${SSH_OPTS[@]}" ubuntu@"$ip" 'test -f /srv/rk/ready && { touch /srv/rk/last-activity || true; }' 2>/dev/null && return 0
     sleep 10
   done
   log "runner $ip not ready after 15 min"; return 1
