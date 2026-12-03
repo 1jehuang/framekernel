@@ -263,8 +263,18 @@ pub fn register_cpu(index: usize, base: u64) {
 /// Invalidate `va` on this CPU and every registered CPU. `true` iff all
 /// acknowledged; callers must not free the old frame otherwise.
 pub fn flush_page(va: u64) -> bool {
-    let mut generation = LOCK.lock();
-    let mut a = X86 { me: self_index() };
+    let me = self_index();
+    // Liveness: a would-be initiator (possibly with interrupts off) keeps
+    // answering the current holder's request while it waits for the lock, so
+    // two initiators can never wait on each other.
+    let mut generation = loop {
+        if let Some(g) = LOCK.try_lock() {
+            break g;
+        }
+        service_pending(me);
+        core::hint::spin_loop();
+    };
+    let mut a = X86 { me };
     let remote = registered_cpus() > 1;
     let ok = shootdown(&mut generation, &mut a, va, SPINS);
     if remote {
@@ -277,6 +287,25 @@ pub fn flush_page(va: u64) -> bool {
         }
     }
     ok
+}
+
+/// Answer an outstanding request addressed to `me` (no-op if acked).
+fn service_pending(me: usize) {
+    if me < MAX_CPUS
+        && ONLINE[me].load(Ordering::Acquire)
+        && ACK[me].load(Ordering::Acquire) < REQ_GEN.load(Ordering::SeqCst)
+    {
+        respond(&mut X86Responder, me);
+    }
+}
+
+/// Flush every CPU's whole TLB (for page-table teardown: the local CPU has
+/// already switched away from the root). `true` iff all acknowledged.
+pub fn flush_all_cpus() -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    hw::flush_all();
+    // Responders always flush everything; the VA is irrelevant.
+    flush_page(0)
 }
 
 /// IPI handler entry (called from the `TLB_VECTOR` interrupt stub).

@@ -875,12 +875,16 @@ These supersede the "dealloc of a DMA-mapped frame", "fail-open", "no AMD-Vi",
 - The Kani model of the shootdown is sequentially consistent. x86-TSO plus the
   SeqCst/Acquire/Release atomics used is argued, not proved. The IPI, `invlpg`,
   the CR4.PGE flush and the `cli` pin are trusted hardware semantics.
-- Two CPUs that initiate shootdowns with interrupts off can wait on each other
-  until the timeout. That is safe (frames leak) but not live. Responders flush
-  everything instead of the targeted PCID/VA.
-- `destroy_user_pml4` and serialized-fork teardown free tables without a
-  shootdown. They rely on the root not being loaded on another CPU, which holds
-  today because APs only idle. User threads on APs need this closed first.
+- *Initiator liveness (fixed in a later commit):* a would-be initiator now waits
+  with `try_lock` and answers any request addressed to itself while it waits, so
+  two initiators with interrupts off cannot wait on each other. This is argued,
+  not proved. Responders flush everything instead of the targeted PCID/VA. A CPU
+  that faults inside a pinned copy and then initiates a shootdown can ack while
+  its copy is in flight. Safety then rests on the proved usercopy fault recovery
+  (a removed page faults to EFAULT), not on the pin.
+- *Teardown (fixed):* `destroy_user_pml4` and serialized-fork `end` now free
+  tables only after `tlb::flush_all_cpus` is acknowledged; otherwise the tree is
+  leaked. The QEMU arena teardown still reclaims with 0 leaks.
 - So far the shootdown has been exercised only with 1 idle AP in QEMU. Nothing has
   been run on `.metal` yet; dove's run 8 (c7i.metal-24xl) covers IOMMU/DMA-pin
   markers at a558b6e but predates the shootdown. No interrupt remapping or

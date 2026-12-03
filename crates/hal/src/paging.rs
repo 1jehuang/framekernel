@@ -281,6 +281,11 @@ mod x86_64 {
         if root == read_cr3() || SERIAL_CHILD.load(Ordering::Acquire) == root || root == 0 {
             return Err("cannot destroy active or serialized-fork address space");
         }
+        // Paging-structure caches on other CPUs may still reference these
+        // tables: free nothing until every CPU acknowledged a full flush.
+        if !crate::tlb::flush_all_cpus() {
+            return Err("TLB shootdown not acknowledged; address space leaked");
+        }
         fn free_level(table: u64, level: usize) {
             for i in 0..512 {
                 // SAFETY: `table` is a live, no-longer-active user page table frame.
@@ -1044,7 +1049,10 @@ mod callback {
         let root = checked()?;
         // SAFETY: slot holds this CPU's exact original CR3 and its quiescent parent is live.
         unsafe { x86_64::write_cr3(PARENT.load(Ordering::Relaxed)) };
-        destroy(&mut x86_64::Hardware, root, 4);
+        // Free the child tables only after every CPU dropped cached walks.
+        if crate::tlb::flush_all_cpus() {
+            destroy(&mut x86_64::Hardware, root, 4);
+        }
         OWNER.store(u64::MAX, Ordering::Relaxed);
         SERIAL_CHILD.store(0, Ordering::Release);
         Ok(())
