@@ -1144,7 +1144,7 @@ static const struct tcase cases[] = {
     {"proc_self", t_proc_self},
 };
 
-static char xfail[4096];
+static char xfail[16384];
 static int is_xfail(const char *n) {
     size_t l = strlen(n);
     for (char *p = xfail; (p = strstr(p, n)); p += l)
@@ -1158,10 +1158,14 @@ int main(int argc, char **argv) {
         return argc == 3 && !strcmp(argv[2], "a b") && getenv("LTPX") && !strcmp(getenv("LTPX"), "1") ? 77 : 1;
     if (argc > 1) {
         int fd = open(argv[1], O_RDONLY);
+        size_t n = 0;
+        ssize_t r = 0;
         if (fd >= 0) {
-            read(fd, xfail, sizeof xfail - 1);
+            while (n < sizeof xfail - 1 && (r = read(fd, xfail + n, sizeof xfail - 1 - n)) > 0)
+                n += r;
             close(fd);
         }
+        printf("LTP xfail-list %s fd=%d bytes=%zu errno=%d\n", argv[1], fd, n, fd < 0 || r < 0 ? errno : 0);
     }
     setvbuf(stdout, NULL, _IONBF, 0);
     umask(022);
