@@ -56,16 +56,41 @@ done_() { umount /rk0/workspace; }
 # subshell has fresh rusage), hence the temp file. Sets CU/CS in ns.
 tons() { local m=\${2%%m*} r=\${2#*m}; r=\${r%s}; printf -v "\$1" '%d' \$(( (m*60 + 10#\${r%.*})*1000000000 + 10#\${r#*.}*1000000 )); }
 cpu_ns() { times > /tmp/times; local u s; { read -r _; read -r u s; } < /tmp/times; tons CU \$u; tons CS \$s; }
+# WATCHDOG-BEGIN per-workload hard timeout. One watchdog loop, started once and
+# pinned to CPU 0 (workloads run on CPU 2), wakes each second with builtins
+# only (no fork). wd_start (before t0) stamps /tmp/wd.busy; if a sample runs
+# past WORKLOAD_TIMEOUT the loop SIGKILLs every process rooted at WD_ROOT (the
+# chroot), so it returns and is logged TIMEOUT. wd_stop (after t1 and cpu_ns)
+# clears the stamp and reaps survivors the workload left behind (e.g. orphans).
+# Nothing new runs inside t0..t1.
+WORKLOAD_TIMEOUT=\${WORKLOAD_TIMEOUT:-1800} WD_ROOT=\${WD_ROOT:-/rk0} WD_SELF=\$\$
+wd_kill() { local p; for p in /proc/[0-9]*; do p=\${p#/proc/}
+  [ "\$p" = 1 ] || [ "\$p" = "\$WD_SELF" ] || [ "\$p" = "\${WD:-}" ] || [ "\$p" = "\$BASHPID" ] && continue
+  [ /proc/\$p/root -ef "\$WD_ROOT" ] && kill -9 \$p 2>/dev/null; done; true; }
+: > /tmp/wd.busy; rm -f /tmp/wd.fifo; mkfifo /tmp/wd.fifo
+( while :; do read -r -t 1 _ <> /tmp/wd.fifo; s=; read -r s < /tmp/wd.busy
+    printf -v now '%(%s)T' -1
+    if [ -n "\$s" ] && (( now - s >= WORKLOAD_TIMEOUT )); then : > /tmp/wd.fired; : > /tmp/wd.busy; wd_kill; fi
+  done ) & WD=\$!
+taskset -p -c 0 \$WD >/dev/null 2>&1 || true
+wd_start() { rm -f /tmp/wd.fired; printf '%(%s)T\n' -1 > /tmp/wd.busy; }
+wd_stop() { : > /tmp/wd.busy; wd_kill; }
+# WATCHDOG-END
 run() { # name cwd argv...
   local name=\$1 cwd=\$2; shift 2
   for i in \$(seq 0 $SAMPLES); do
     fresh
     cpu_ns; u0=\$CU s0=\$CS
+    wd_start
     t0=\$(date +%s%N)
     LD_LIBRARY_PATH=/usr/lib taskset -c 2 chroot /rk0 /bin/env -i -C "\$cwd" \$ENV "\$@" >/dev/null 2>/tmp/err; rc=\$?
     t1=\$(date +%s%N)
     cpu_ns
+    wd_stop
     done_
+    if [ -e /tmp/wd.fired ]; then
+      log "\$name sample=\$i rc=124 TIMEOUT ns=\$((t1-t0))"; log "[bench-summary] \$name n=0 TIMEOUT"; return
+    fi
     [ \$i -eq 0 ] && { log "\$name warmup rc=\$rc ns=\$((t1-t0))"; continue; }
     log "\$name sample=\$i rc=\$rc ns=\$((t1-t0)) user_ns=\$((CU-u0)) sys_ns=\$((CS-s0))"
     [ \$rc -ne 0 ] && head -c 400 /tmp/err
@@ -81,8 +106,9 @@ run cargo_build /workspace/cargo-fixture /bin/cargo build --offline --locked --j
 # cwd on line 1, argv after), e.g. 20-cargo-test, 30-cargo-vendor-test.
 for f in /rk0/workspace/acceptance.d/*.run; do
   if [ -e "\${f%.run}.raw" ]; then # self-sampling (fork_rss): once, output tagged
-    s=\$(basename \$f .run); fresh
+    s=\$(basename \$f .run); fresh; wd_start
     LD_LIBRARY_PATH=/usr/lib taskset -c 2 chroot /rk0 /bin/env -i -C "\$(head -n1 \$f)" \$ENV \$(tail -n +2 \$f | tr '\n' ' ') 2>/tmp/err | while read -r l; do log "\$l"; done; rc=\${PIPESTATUS[0]}
+    wd_stop; [ -e /tmp/wd.fired ] && rc="124 TIMEOUT"
     log "raw_\$s rc=\$rc sha=\$(sha256sum /rk0\$(sed -n 2p \$f) | cut -c1-16)"; done_
     continue
   fi

@@ -195,6 +195,20 @@ echo "[aws-metal] TTL guard armed (log /tmp/rk-aws-guard-$INSTANCE_ID.log)"
 
 for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
   OUT=$(aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query 'Output' --output text 2>/dev/null || true)
+  # Per-workload hard timeout for the rk guest: if the serial console has not
+  # changed for RK_STALL_SECS (default 1800, the baselines' per-workload limit),
+  # one workload is hung. Record TIMEOUT with the last line and stop (the EXIT
+  # trap terminates the instance) instead of burning the rest of the TTL.
+  sum=$(printf '%s' "$OUT" | md5sum | cut -c1-32)
+  if [[ -n "$OUT" && "$sum" == "${last_sum:-}" ]]; then
+    if (( $(date +%s) - stall_since >= ${RK_STALL_SECS:-1800} )); then
+      echo "[aws-metal] TIMEOUT: no console progress for ${RK_STALL_SECS:-1800}s; last line: $(printf '%s\n' "$OUT" | grep -av '^\s*$' | tail -n 1)" >&2
+      printf '%s\n' "$OUT" >> "/tmp/rk-console-$INSTANCE_ID.all.log"
+      exit 1
+    fi
+  else
+    last_sum=$sum; stall_since=$(date +%s)
+  fi
   printf '%s\n' "$OUT" > "/tmp/rk-console-$INSTANCE_ID.log"
   # get-console-output --latest is a 64 KiB window: keep every snapshot so
   # markers that scroll out early are still checkable.

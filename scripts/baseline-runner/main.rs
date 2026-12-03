@@ -16,7 +16,71 @@ use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Per-workload hard timeout (`--timeout=SECS`, default 1800). A separate
+/// watchdog PROCESS (this binary re-run with `--watchdog`) checks once a second
+/// for STATE, which the runner writes (a sample generation number) before t0
+/// and removes after the sample ends. It never needs waking: an in-runner
+/// thread (+10 us/sample) and a pipe wake-up at t0 (+5.7 us) both showed up in
+/// an n=800 A/A, a plain file write does not. If one generation stays current
+/// past the limit, it creates FIRED and SIGKILLs every other process in the
+/// sandbox/VM (only the runner is legitimate), so the hung sample returns, is
+/// logged TIMEOUT, and the workload is abandoned. Nothing is added inside the
+/// timed spawn..exit window.
+const STATE: &str = "/dev/.rk-wd-state";
+const FIRED: &str = "/dev/.rk-wd-fired";
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn getpid() -> i32;
+    fn getppid() -> i32;
+}
+
+fn watchdog_main(limit: Duration) -> ! {
+    // SAFETY: getpid/getppid have no preconditions.
+    let (me, parent) = unsafe { (getpid(), getppid()) };
+    let (mut seen, mut since) = (String::new(), Instant::now());
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        // SAFETY: getppid has no preconditions. Exit once the runner is gone.
+        if unsafe { getppid() } != parent {
+            std::process::exit(0);
+        }
+        let cur = fs::read_to_string(STATE).unwrap_or_default();
+        if cur.is_empty() || cur != seen {
+            (seen, since) = (cur, Instant::now());
+            continue;
+        }
+        if since.elapsed() >= limit {
+            let _ = fs::write(FIRED, b"1");
+            for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+                let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
+                if pid != me && pid != parent && pid != 1 {
+                    // SAFETY: kill(2) with a concrete pid and SIGKILL; worst case ESRCH.
+                    unsafe { kill(pid, 9) };
+                }
+            }
+            since = Instant::now(); // re-arm until the runner moves on
+        }
+    }
+}
+
+static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn wd(b: u8) {
+    if b == b'S' {
+        let _ = fs::remove_file(FIRED);
+        let g = GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = fs::write(STATE, g.to_string());
+    } else {
+        let _ = fs::remove_file(STATE);
+    }
+}
+
+fn fired() -> bool {
+    Path::new(FIRED).exists()
+}
 
 extern "C" {
     fn mount(src: *const u8, tgt: *const u8, fs: *const u8, flags: u64, data: *const u8) -> i32;
@@ -61,13 +125,20 @@ fn run_raw(tag: &str, p: &Path) {
     }
     let _ = fs::remove_dir_all("/workspace");
     copy_tree(Path::new("/workspace.pristine"), Path::new("/workspace")).expect("fresh workspace");
-    match Command::new(argv[0])
+    wd(b'S');
+    let out = Command::new(argv[0])
         .args(&argv[1..])
         .current_dir(&cwd)
         .env_clear()
         .envs(ENV.iter().copied())
         .stdin(Stdio::null())
-        .output()
+        .output();
+    wd(b'E');
+    if fired() {
+        log(tag, &format!("raw_{stem} rc=124 TIMEOUT"));
+        return;
+    }
+    match out
     {
         Ok(o) => {
             for l in String::from_utf8_lossy(&o.stdout).lines() {
@@ -124,6 +195,7 @@ fn run(tag: &str, samples: u32, name: &str, cwd: &str, argv: &[String], check: O
         let _ = fs::remove_dir_all("/workspace");
         copy_tree(Path::new("/workspace.pristine"), Path::new("/workspace"))
             .expect("fresh workspace");
+        wd(b'S');
         let t0 = Instant::now();
         let st = Command::new(&argv[0])
             .args(&argv[1..])
@@ -135,10 +207,16 @@ fn run(tag: &str, samples: u32, name: &str, cwd: &str, argv: &[String], check: O
             .stderr(Stdio::piped())
             .output();
         let ns = t0.elapsed().as_nanos();
+        wd(b'E');
         let (mut rc, mut err) = match st {
             Ok(o) => (o.status.code().unwrap_or(128), o.stderr),
             Err(e) => (127, e.to_string().into_bytes()),
         };
+        if fired() {
+            log(tag, &format!("{name} sample={i} rc=124 TIMEOUT ns={ns}"));
+            log(tag, &format!("[bench-summary] {name} n=0 TIMEOUT"));
+            return;
+        }
         if rc == 0 {
             if let Some(c) = &check {
                 if let Err(m) = verify(c) {
@@ -185,6 +263,13 @@ fn main() {
     let tag = a.get(1).cloned().unwrap_or_else(|| "baseline-bench".into());
     let samples: u32 = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(7);
     let init = a.iter().any(|s| s == "--init");
+    let limit = a
+        .iter()
+        .find_map(|s| s.strip_prefix("--timeout=")?.parse().ok())
+        .unwrap_or(1800u64);
+    if a.iter().any(|s| s == "--watchdog") {
+        watchdog_main(Duration::from_secs(limit));
+    }
     if init {
         // SAFETY: musl mount(2) with static NUL-terminated strings, flags 0, no data.
         unsafe {
@@ -203,6 +288,15 @@ fn main() {
                 core::ptr::null(),
             );
         }
+    }
+    // Watchdog after /proc is mounted (it scans /proc to kill hung work).
+    if Command::new(&a[0])
+        .args(["x", "0", "--watchdog", &format!("--timeout={limit}")])
+        .stdin(Stdio::null())
+        .spawn()
+        .is_err()
+    {
+        log(&tag, "WARN watchdog spawn failed; no per-workload timeout");
     }
     let cpus = fs::read_to_string("/proc/cpuinfo")
         .map(|s| s.matches("processor").count())
