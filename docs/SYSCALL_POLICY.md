@@ -47,7 +47,7 @@ Real: `read`, `write`, `close`, `fstat`, `lseek`, `mmap`, `mprotect`, `munmap`,
 `fsync`, `fdatasync`, `syncfs`, `sync_file_range` (memory-backed VFS: flush
 write-back buffer), `waitid` (`P_ALL`/`P_PID`/`P_PGID`, `WNOWAIT`), `sendfile`, `copy_file_range`
 (regular-file source; same-file overlap is `EINVAL`), `preadv`, `pwritev`,
-`preadv2`, `pwritev2`, `sendmsg`, `recvmsg` (AF_UNIX with `SCM_RIGHTS`;
+`preadv2`, `pwritev2`, `epoll_pwait` (sigmask not applied), `sendmmsg`, `sendmsg`, `recvmsg` (AF_UNIX with `SCM_RIGHTS`;
 blocking recvmsg waits for a sender), `splice`
 (pipe to/from file or socket; blocks on an empty pipe), `rt_sigprocmask`,
 `rt_sigreturn` (Linux `rt_sigframe` with XSAVE `_fpstate` + `fpx_sw_bytes`;
@@ -100,7 +100,7 @@ Stub: `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`,
 ## 3. Planned (in scope, currently `-ENOSYS`)
 
 `pivot_root`, `mount`, `umount2`,
-`symlinkat`, `fchmodat`, `fchownat`, `epoll_pwait`,
+`symlinkat`, `fchmodat`, `fchownat`,
 `timerfd_create`, `timerfd_settime`, `signalfd4`, `inotify_init1`, `setns`,
 `clone3`, `epoll_pwait2`. Also needed by the target workloads: `procfs` and
 `cgroup v2` files (`cpu.stat`, `cpu.weight`, `cgroup.procs`, `cgroup.threads`).
