@@ -74,21 +74,24 @@ copy_shared_deps "$STAGE/bin/spawn_probe"
 "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/concurrency.rs" \
   -C linker=/usr/bin/gcc -o "$STAGE/bin/concurrency_probe"
 copy_shared_deps "$STAGE/bin/concurrency_probe"
-# Scheduler probe: staged now; its acceptance spec (45-sched) is enabled once
-# the preemptive scheduler lands, because without it the hog case never ends.
+# Scheduler probe: run directly by the kernel (scheduler acceptance marker).
 "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/sched_probe.rs" \
   -C linker=/usr/bin/gcc -o "$STAGE/bin/sched_probe"
+"$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/realloc_probe.rs" \
+  -C linker=/usr/bin/gcc -o "$STAGE/bin/realloc_probe"
+copy_shared_deps "$STAGE/bin/realloc_probe"
 "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/lld_wrap.rs" \
   -C linker=/usr/bin/gcc -o "$STAGE/bin/lld-wrap"
 copy_shared_deps "$STAGE/bin/lld-wrap"
 # The Jcode build links proc-macros through lld-wrap, which execve()s in place.
 mkdir -p "$STAGE/workspace/acceptance.d"
 printf '%s\n' /workspace /bin/lld-wrap --version > "$STAGE/workspace/acceptance.d/45-lld-wrap.run"
+printf '%s\n' /workspace /bin/realloc_probe > "$STAGE/workspace/acceptance.d/42-realloc.run"
 printf '%s\n' /workspace /bin/concurrency_probe /workspace/concurrency-result.txt \
   > "$STAGE/workspace/acceptance.d/40-concurrency.run"
 printf '%s\n' /workspace/concurrency-result.txt /workspace/concurrency-result.expected \
   > "$STAGE/workspace/acceptance.d/40-concurrency.check"
-printf 'threads joined=60 mutex=8000 atomic=8000 pingpong=100 chan=314850 pipe=PIPE OK fed=FED AFTER SPAWN realloc=19999900000 echo_status=0 exit7=7 segv_signal=11\n' \
+printf 'threads joined=60 mutex=8000 atomic=8000 pingpong=100 chan=314850 pipe=PIPE OK fed=FED AFTER SPAWN echo_status=0 exit7=7 segv_signal=11\n' \
   > "$STAGE/workspace/concurrency-result.expected"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/fork_private.c" -o "$STAGE/bin/fork_private"
 copy_shared_deps "$STAGE/bin/fork_private"

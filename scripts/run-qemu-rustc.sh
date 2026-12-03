@@ -59,6 +59,7 @@ for marker in \
   'scripted acceptance 30-cargo-vendor-test passed' \
   'scripted acceptance 40-concurrency passed' \
   'scripted acceptance 35-cargo-proc-macro passed' \
+  'scripted acceptance 42-realloc passed' \
   'scripted acceptance 45-lld-wrap passed' \
   'scheduler acceptance: pingpong/hog/futex passed'; do
   if ! grep -Fq "$marker" "$SERIAL_LOG"; then
