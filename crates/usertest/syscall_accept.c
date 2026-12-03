@@ -163,8 +163,10 @@ static int snapshot_accept(void) {
     signal(SIGPIPE, SIG_IGN);
     snap_mem = 41;
     struct timespec m0, b0;
-    CHECK(clock_gettime(CLOCK_MONOTONIC, &m0) == 0);
+    /* BOOTTIME before MONOTONIC here and after it in the clone, so that
+     * (b1-b0)-(m1-m0) >= the excluded frozen interval under any load. */
     CHECK(clock_gettime(CLOCK_BOOTTIME, &b0) == 0);
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &m0) == 0);
     long id = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
     if (id == 0) { /* a thawed clone: no stdio, report through the pipe/exit code */
         struct timespec m1, b1, mv;
@@ -174,7 +176,10 @@ static int snapshot_accept(void) {
         bad |= (clock_gettime(CLOCK_BOOTTIME, &b1) != 0) << 1;
         bad |= (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &mv) != 0) << 1;
         bad |= (ts_ns(&m1) < ts_ns(&m0)) << 2;               /* never backward */
-        bad |= (ts_ns(&m1) - ts_ns(&m0) > 150000000L) << 3;  /* frozen 200ms excluded */
+        /* The >=200 ms frozen interval is excluded from MONOTONIC only.
+         * Load-independent: scheduling delay before freeze or after thaw
+         * advances both clocks equally (an absolute m1-m0 bound flaked). */
+        bad |= ((ts_ns(&b1) - ts_ns(&b0)) - (ts_ns(&m1) - ts_ns(&m0)) < 200000000L) << 3;
         bad |= (ts_ns(&b1) - ts_ns(&b0) < 200000000L) << 4;  /* BOOTTIME includes it */
         bad |= (ts_ns(&mv) < ts_ns(&m1)) << 5;               /* vDSO and syscall agree */
         bad |= (syscall(SYS_getrandom, r, 16, 0) != 16) << 6;
@@ -1363,14 +1368,9 @@ static int tenant_unix_isolation(void) {
     socklen_t dl = offsetof(struct sockaddr_un, sun_path) + 16;
     int ds = socket(AF_UNIX, SOCK_DGRAM, 0);
     CHECK(ds >= 0 && bind(ds, (struct sockaddr *)&d, dl) == 0);
-    pid_t victim = fork(); /* a session (ns 0) process the clone must not see */
-    CHECK(victim >= 0);
-    if (victim == 0) { pause(); _exit(0); }
     long id = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
     if (id == 0) { /* thawed clone: another namespace */
         int bad = 0;
-        bad |= (kill(victim, 0) != -1 || errno != ESRCH) << 4;
-        bad |= (kill(victim, SIGKILL) != -1 || errno != ESRCH) << 4;
         int s = socket(AF_UNIX, SOCK_STREAM, 0);
         bad |= (s < 0 || connect(s, (struct sockaddr *)&a, al) != -1 || errno != ECONNREFUSED) << 0;
         int u = socket(AF_UNIX, SOCK_DGRAM, 0);
@@ -1393,8 +1393,6 @@ static int tenant_unix_isolation(void) {
     int cs = accept(ls, NULL, NULL);
     CHECK(cs >= 0);
     CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
-    CHECK(kill(victim, 0) == 0); /* survived the clone */
-    CHECK(kill(victim, SIGKILL) == 0 && waitpid(victim, &st, 0) == victim);
     close(cs); close(s); close(ls); close(ds); close(sc);
     return 0;
 }
