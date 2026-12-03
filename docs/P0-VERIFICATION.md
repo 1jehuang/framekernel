@@ -1232,3 +1232,32 @@ Commits in this pass:
 - b0e2d40: hwcap ledger.
 
 Blockers and trust assumptions are listed in ARCHITECTURE.
+
+### Snapshot seal and decode, memcg charge, PROT_NONE, shared refcounts (2026-12-03, cloud `--mem64` runner)
+
+Kani results:
+
+| Commit | Harness | Status | Time |
+|---|---|---|---|
+| 89933bc | `shared_refs::prove_step_exact` | pass | 0.06 s |
+| 89933bc | `shared_refs::prove_ref_table_matches_model` | pass | 244 s |
+| b85afcb | `mm::charge_accounting_matches_model` | pass | 20 s |
+| 8490d2f | `paging::mapping_proofs::prove_user_none_round_trip` | pass | 19 s |
+| 5fa3b40 | `mm::full_stack_bump_coalesce_never_reissues` | pass | 153 s |
+| f6287f1 | iommu `prove_unmap_revokes_device_access` | pass | 211 s |
+| f6287f1 | iommu `prove_device_mapping_confined_to_domain` | pass | 127 s |
+| f6287f1 | `prove_ledger_exclusive` | pass | 9 s |
+| (this pass) | `dmar::prove_dmar_parser_panic_free_and_bounded` | pass | 571 s |
+| 130993e | kernel `prove_snapshot_decode_panic_free_and_bounded` | see the gate log | |
+| 130993e | kernel `prove_snapshot_seal_open_rejects_short` | see the gate log | |
+
+The three iommu harnesses passed at unchanged bounds once f6287f1 replaced the ledger's `copy_within` with element loops.
+
+**Trust assumption (HMAC-SHA256):** HMAC-SHA256 correctness is not proved by Kani.
+- `snapshot_seal.rs` uses an in-tree SHA-256 and HMAC, not RustCrypto.
+- Its correctness rests on known-answer host tests (`sha256_known_answers`, and `hmac_rfc4231_case2_style_key` using the RFC 4231 test case 2 inputs) plus the tamper and wrong-tenant host test.
+- A Kani round trip through the hash exceeded 50 minutes on 64 GiB, so tenant binding is host-tested only.
+- Kani proves only the length and parse path.
+- Replacing the in-tree hash with the audited RustCrypto `sha2`/`hmac` crates is recommended.
+
+**Infra note:** on the 30 GiB cloud runner, `RK_IMAGE=rk-kani` fails its docker build (rc 98). All of these runs used `--mem64`.
