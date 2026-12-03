@@ -1,0 +1,205 @@
+//! Writable file-backed `MAP_SHARED` (docs/design/shared-file-mmap.md, v1).
+//!
+//! One [`ShmObject`] per (namespace, inode) with a live shared mapping: the
+//! inode's page cache. Its frames are authoritative while it lives; the VFS
+//! payload (`FileData`) is brought up to date ("writeback") before anything
+//! reads the payload (`read`, `exec`, snapshots), and `write`/`truncate`
+//! push their bytes into the frames ("refresh"). Faults copy a page of the
+//! file into a fresh charged frame on first touch; the read-only CAS frames
+//! of the file are never mapped writable.
+//!
+//! The object names its file by fd handle (inode identity), so a rename
+//! while mapped writes back to the new name and an unlink while mapped
+//! writes into the orphan (freed with the last reference, as on Linux).
+//! It holds the inode open (`OpenToken`) for as long as any VMA maps it.
+//!
+//! Lock order: VFS, then the object's page table. Writeback copies frames
+//! out under the page lock and writes the VFS after dropping it.
+
+use super::shm_anon::ShmObject;
+use crate::filedata::FileData;
+use crate::vfs::{CowVfs, OpenToken};
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use hal::mm::SpinLock;
+
+const PAGE: usize = 4096;
+
+/// The file side of a shared file object.
+pub(crate) struct FileBack {
+    /// Fd handle key of the inode (`vfs::HANDLE_PREFIX`).
+    pub(crate) key: String,
+    vfs: CowVfs,
+    _open: Arc<OpenToken>,
+}
+
+/// Live objects by `(CowVfs::ns_id, handle key)`. The object holds a
+/// `share()` of its namespace, so an id is never reused while listed.
+static REG: SpinLock<BTreeMap<(usize, String), Weak<ShmObject>>> = SpinLock::new(BTreeMap::new());
+/// Entries in `REG` (fast path: no shared file mapping anywhere).
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// The live object of file `key` in `vfs`'s namespace, if any.
+pub(crate) fn lookup(vfs: &CowVfs, key: &str) -> Option<Arc<ShmObject>> {
+    if LIVE.load(Ordering::Relaxed) == 0 || !key.starts_with(crate::vfs::HANDLE_PREFIX) {
+        return None;
+    }
+    REG.lock()
+        .get(&(vfs.ns_id(), String::from(key)))
+        .and_then(Weak::upgrade)
+}
+
+/// Every live object of `vfs`'s namespace (freeze/snapshot writeback).
+pub(crate) fn all_in(vfs: &CowVfs) -> Vec<Arc<ShmObject>> {
+    if LIVE.load(Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    let ns = vfs.ns_id();
+    REG.lock()
+        .iter()
+        .filter(|((n, _), _)| *n == ns)
+        .filter_map(|(_, w)| w.upgrade())
+        .collect()
+}
+
+/// The object of file `key`, created if none is live. `None` if `key` is
+/// not an open regular file handle.
+pub(crate) fn get_or_create(vfs: &CowVfs, key: &str) -> Option<Arc<ShmObject>> {
+    if !key.starts_with(crate::vfs::HANDLE_PREFIX) {
+        return None;
+    }
+    let mut reg = REG.lock();
+    reg.retain(|_, w| w.strong_count() > 0);
+    let k = (vfs.ns_id(), String::from(key));
+    if let Some(o) = reg.get(&k).and_then(Weak::upgrade) {
+        return Some(o);
+    }
+    let open = vfs.rehold(key)?;
+    let obj = Arc::new(ShmObject::new_file(FileBack {
+        key: String::from(key),
+        vfs: vfs.share(),
+        _open: open,
+    }));
+    reg.insert(k, Arc::downgrade(&obj));
+    LIVE.store(reg.len(), Ordering::Relaxed);
+    Some(obj)
+}
+
+impl ShmObject {
+    /// Current payload of the backing file.
+    pub(crate) fn file_data(&self) -> Option<Arc<FileData>> {
+        let f = self.file.as_ref()?;
+        f.vfs.read_file("/", &f.key).ok()
+    }
+
+    /// Bring the VFS payload up to date with the frames (msync, munmap,
+    /// exit, freeze, and before any read of the payload). Only pages whose
+    /// bytes differ are rewritten; the file length never changes here.
+    pub(crate) fn writeback(&self) {
+        let Some(f) = self.file.as_ref() else {
+            return;
+        };
+        let snap: Vec<(u64, alloc::boxed::Box<[u8; PAGE]>)> = {
+            let pages = self.pages();
+            pages
+                .iter()
+                .map(|(&i, o)| {
+                    let mut b = alloc::boxed::Box::new([0u8; PAGE]);
+                    o.read_page(&mut b);
+                    (i, b)
+                })
+                .collect()
+        };
+        if snap.is_empty() {
+            return;
+        }
+        let Ok(data) = f.vfs.read_file("/", &f.key) else {
+            return;
+        };
+        let mut out: Option<FileData> = None;
+        for (i, b) in &snap {
+            let cur = data.page(*i as usize);
+            if cur.is_empty() || cur == &b[..cur.len()] {
+                continue;
+            }
+            let nd = out.get_or_insert_with(|| FileData::clone(&data));
+            let _ = nd.write_at(*i as usize * PAGE, &b[..cur.len()]);
+        }
+        if let Some(nd) = out {
+            // The file's delta was charged when the writable mapping was
+            // made (`materialize`), and the length is unchanged: no quota
+            // failure is possible here.
+            let _ = f.vfs.share().write_file_arc("/", &f.key, Arc::new(nd));
+        }
+    }
+
+    /// Copy the payload's bytes of `[lo, hi)` into the frames that hold them
+    /// (after `write`/`truncate` changed the payload). Bytes past EOF read
+    /// as zero, as on Linux after a shrink.
+    pub(crate) fn refresh(&self, lo: usize, hi: usize) {
+        let Some(data) = self.file_data() else {
+            return;
+        };
+        let pages = self.pages();
+        let first = (lo / PAGE) as u64;
+        for (&i, o) in pages.range(first..) {
+            let start = i as usize * PAGE;
+            if start >= hi {
+                break;
+            }
+            let mut b = [0u8; PAGE];
+            let cur = data.page(i as usize);
+            b[..cur.len()].copy_from_slice(cur);
+            let _ = o.write_page(0, &b);
+        }
+    }
+}
+
+/// Charge a file's full payload to the namespace's delta now, so writeback
+/// of a later shared store can never fail on quota (design section 8).
+pub(crate) fn materialize(vfs: &CowVfs, key: &str) -> Result<(), crate::vfs::VfsError> {
+    let data = vfs.read_file("/", key)?;
+    vfs.share().write_file_arc("/", key, data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_is_per_namespace_and_follows_the_inode() {
+        let mut v = CowVfs::new(1 << 20);
+        v.write_file("/", "/tmp/m", b"abc").unwrap();
+        let (key, tok) = v.open_handle("/tmp/m").unwrap();
+        assert!(lookup(&v, &key).is_none());
+        let o = get_or_create(&v, &key).unwrap();
+        assert!(Arc::ptr_eq(&o, &lookup(&v, &key).unwrap()));
+        assert!(Arc::ptr_eq(&o, &get_or_create(&v.share(), &key).unwrap()));
+        let other = v.fork();
+        assert!(lookup(&other, &key).is_none());
+        assert_eq!(all_in(&v).len(), 1);
+        // The object keeps the inode open after the fd closes; a rename
+        // while mapped still names the same file.
+        drop(tok);
+        v.rename("/", "/tmp/m", "/tmp/n", false).unwrap();
+        assert_eq!(&*o.file_data().unwrap().to_vec(), b"abc");
+        assert!(get_or_create(&v, "/tmp/n").is_none());
+        drop(o);
+        assert!(lookup(&v, &key).is_none());
+    }
+
+    #[test]
+    fn materialize_charges_the_payload_once() {
+        let mut v = CowVfs::new(1 << 20);
+        v.write_file("/", "/tmp/m", &[1u8; 5000]).unwrap();
+        let (key, _t) = v.open_handle("/tmp/m").unwrap();
+        let before = v.usage().bytes;
+        materialize(&v, &key).unwrap();
+        assert_eq!(v.usage().bytes, before);
+        let tiny = CowVfs::new(16);
+        assert!(materialize(&tiny, "/\0i/1").is_err());
+    }
+}

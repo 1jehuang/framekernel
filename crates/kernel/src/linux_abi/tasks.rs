@@ -1016,6 +1016,9 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     let Some(cur) = g.as_mut() else {
         return SyscallAction::Exit(status);
     };
+    // Stores through shared file mappings reach the file at exit (Linux
+    // writes back the page cache; here the frames die with the last VMA).
+    cur.writeback_shared_files(0, u64::MAX);
     if s.root.is_none() {
         // A session that never forked: only the root's own threads can be
         // charged. Audit and release them like a full teardown.

@@ -123,6 +123,7 @@ pub const SUPPORTED: &[Supported] = &[
     ls(23, "select", "pselect6"),
     ms(24, "sched_yield"),
     ms(25, "mremap"),
+    m(26, "msync"),
     m(28, "madvise"),
     m(32, "dup"),
     l(33, "dup2", "dup3"),

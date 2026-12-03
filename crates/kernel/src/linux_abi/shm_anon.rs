@@ -16,6 +16,9 @@ use hal::mm::{self, ShmOwner, SpinLock};
 
 pub(crate) struct ShmObject {
     pages: SpinLock<BTreeMap<u64, ShmOwner>>,
+    /// `Some` for a `MAP_SHARED` file mapping (see `shm_file`): the page
+    /// cache of that inode, written back into the VFS.
+    pub(crate) file: Option<super::shm_file::FileBack>,
 }
 
 /// Why a shared page could not be provided.
@@ -29,22 +32,40 @@ impl ShmObject {
     pub(crate) fn new() -> Self {
         Self {
             pages: SpinLock::new(BTreeMap::new()),
+            file: None,
         }
     }
 
+    pub(crate) fn new_file(file: super::shm_file::FileBack) -> Self {
+        Self {
+            pages: SpinLock::new(BTreeMap::new()),
+            file: Some(file),
+        }
+    }
+
+    /// The page table of the object (file writeback and coherence).
+    pub(crate) fn pages(&self) -> hal::mm::SpinLockGuard<'_, BTreeMap<u64, ShmOwner>> {
+        self.pages.lock()
+    }
+
     /// Map page `index` of the object at user address `va` with `flags`,
-    /// allocating it on first use. `Ok(true)` if this call allocated.
+    /// allocating it on first use (filled by `fill`, else zeroed).
+    /// `Ok(true)` if this call allocated.
     pub(crate) fn fault(
         &self,
         index: u64,
         va: u64,
         flags: hal::paging::PageFlags,
+        fill: Option<&dyn Fn(&mm::PhysFrame)>,
     ) -> Result<bool, ShmErr> {
         let mut pages = self.pages.lock();
         let mut fresh = false;
         if !pages.contains_key(&index) {
             let frame = mm::alloc_frame_charged().map_err(ShmErr::Charge)?;
             mm::zero_frame(&frame);
+            if let Some(fill) = fill {
+                fill(&frame);
+            }
             let owner = frame.into_shm().map_err(|f| {
                 mm::dealloc_frame(f);
                 ShmErr::Full

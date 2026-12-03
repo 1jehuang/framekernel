@@ -777,6 +777,78 @@ static int t_mmap_shared(void) {
     CHECK(pwrite(fd, "W", 1, 0) == 1 && m[0] == 'W');
     return 0;
 }
+// Two processes, separate opens: stores are seen by pread in the other and
+// pwrite is seen by the other's mapping, both ways; a child that stores and
+// exits without msync still reaches the file; msync then exec'd cat sees it.
+static int t_mmap_shared_file_xproc(void) {
+    char path[128];
+    mkpath(path, "mmx");
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    CHECK(fd >= 0 && ftruncate(fd, 2 * 4096) == 0);
+    char *m = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(m != MAP_FAILED);
+    int go[2], done[2];
+    CHECK(pipe(go) == 0 && pipe(done) == 0);
+    pid_t c = fork();
+    CHECK(c >= 0);
+    if (c == 0) {
+        int f2 = open(path, O_RDWR);
+        char *n = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f2, 0);
+        char b[4] = {0}, x;
+        if (n == MAP_FAILED) _exit(1);
+        n[4096] = 'k';                            /* child store */
+        if (write(done[1], "x", 1) != 1 || read(go[0], &x, 1) != 1) _exit(2);
+        if (n[0] != 'p') _exit(3);                /* parent's store */
+        if (pread(f2, b, 1, 1) != 1 || b[0] != 'w') _exit(4); /* parent's pwrite */
+        n[100] = 'z';                             /* no msync, then exit */
+        _exit(0);
+    }
+    char x, b[2] = {0};
+    CHECK(read(done[0], &x, 1) == 1);
+    CHECK(pread(fd, b, 1, 4096) == 1 && b[0] == 'k');
+    m[0] = 'p';
+    CHECK(pwrite(fd, "w", 1, 1) == 1 && m[1] == 'w');
+    CHECK(write(go[1], "x", 1) == 1);
+    int st;
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(m[100] == 'z' && pread(fd, b, 1, 100) == 1 && b[0] == 'z');
+    memcpy(m + 200, "viacat\n", 7);
+    CHECK(msync(m, 4096, MS_SYNC) == 0);
+    int p[2];
+    CHECK(pipe(p) == 0);
+    pid_t k = fork();
+    CHECK(k >= 0);
+    if (k == 0) {
+        char cmd[200];
+        snprintf(cmd, sizeof cmd, "tail -c +201 %s | head -c 7", path);
+        dup2(p[1], 1);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)0);
+        _exit(127);
+    }
+    close(p[1]);
+    char out[16] = {0};
+    CHECK(read(p[0], out, sizeof out) == 7 && !memcmp(out, "viacat\n", 7));
+    CHECK(waitpid(k, &st, 0) == k && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    /* munmap writes back; the size never changes through a mapping. */
+    m[4097] = 'u';
+    CHECK(munmap(m, 2 * 4096) == 0);
+    struct stat sb;
+    CHECK(pread(fd, b, 1, 4097) == 1 && b[0] == 'u' && fstat(fd, &sb) == 0 && sb.st_size == 8192);
+    close(fd);
+    return 0;
+}
+// msync argument checks (Linux mm/msync.c).
+static int t_msync_args(void) {
+    char *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(m != MAP_FAILED);
+    CHECK(msync(m, 4096, MS_ASYNC) == 0 && msync(m, 4096, MS_INVALIDATE) == 0);
+    FAILS(msync(m + 1, 4096, MS_SYNC), EINVAL);
+    FAILS(msync(m, 4096, MS_SYNC | MS_ASYNC), EINVAL);
+    FAILS(msync(m, 4096, 8), EINVAL);
+    CHECK(munmap(m, 4096) == 0);
+    FAILS(msync(m, 4096, MS_SYNC), ENOMEM);
+    return 0;
+}
 // MAP_SHARED|MAP_ANONYMOUS survives fork as one object: pages touched before
 // the fork, pages first touched by the child and pages first touched by the
 // parent after the fork are all the same frames in both processes.
@@ -1895,6 +1967,8 @@ static const struct tcase cases[] = {
     {"kill01", t_kill01},
     {"mmap01", t_mmap01},
     {"mmap_shared", t_mmap_shared},
+    {"mmap_shared_file_xproc", t_mmap_shared_file_xproc},
+    {"msync_args", t_msync_args},
     {"mmap_shared_anon", t_mmap_shared_anon},
     {"mmap_shared_anon_unmap", t_mmap_shared_anon_unmap},
     {"mmap_fixed_noreplace", t_mmap_fixed_noreplace},

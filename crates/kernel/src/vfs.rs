@@ -594,6 +594,10 @@ impl CowVfs {
         VfsState::normalize_path(cwd, raw)
     }
     pub fn snapshot(&mut self) -> VfsSnapshot {
+        // Stores through live shared file mappings are part of the files.
+        for o in crate::linux_abi::shm_file::all_in(self) {
+            o.writeback();
+        }
         self.inner.lock().snapshot()
     }
     /// `st_ino`/`d_ino` of an already-canonical namespace path: stable

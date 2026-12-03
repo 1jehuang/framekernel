@@ -55,6 +55,7 @@ queues), `epoll_create`, `epoll_create1`, `eventfd`, `eventfd2`, `dup3`, `pipe2`
 bits carried through snapshots; writes and truncates strip S_ISUID, and S_ISGID
 with S_IXGRP, only when a user namespace leaves the caller without CAP_FSETID),
 `madvise` (`MADV_DONTNEED` drops/zeroes pages),
+`msync` (writes shared file mappings back to the VFS; `MS_ASYNC` is synchronous),
 `fsync`, `fdatasync`, `syncfs`, `sync_file_range` (memory-backed VFS: flush
 write-back buffer), `waitid` (`P_ALL`/`P_PID`/`P_PGID`, `WNOWAIT`), `sendfile`, `copy_file_range`
 (regular-file source; same-file overlap is `EINVAL`), `preadv`, `pwritev`,

@@ -184,6 +184,52 @@ impl ShmOwner {
     pub fn release(self) {
         shared_dec(SharedFrame::from_raw(self.addr));
     }
+
+    /// Copy the page's 4 KiB into `buf` (file `MAP_SHARED` writeback). Other
+    /// address spaces may be storing to it concurrently: the copy is a
+    /// byte snapshot, as Linux writeback of a mapped page is.
+    pub fn read_page(&self, buf: &mut [u8; PAGE_SIZE as usize]) {
+        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+        // SAFETY: `self` is a live owner reference (registered in
+        // SHARED_REFS by `into_shm`, released only by consuming `self`), so
+        // `addr` is a 4 KiB-aligned identity-mapped RAM frame that cannot be
+        // freed or reused while `&self` exists. User stores racing the copy
+        // only change which bytes are seen; u8 has no invalid values. A
+        // volatile-free byte copy of RAM that user mode may write is the
+        // same as `copy_from_user` of a shared page.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                crate::phys::ptr::<u8>(self.addr) as *const u8,
+                buf.as_mut_ptr(),
+                PAGE_SIZE as usize,
+            );
+        }
+        #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+        buf.fill(0);
+    }
+
+    /// Store `data` at byte `offset` of the page (a `write(2)` into a file
+    /// that has a live shared mapping). `Err` if it does not fit.
+    pub fn write_page(&self, offset: usize, data: &[u8]) -> Result<(), &'static str> {
+        if offset
+            .checked_add(data.len())
+            .is_none_or(|end| end > PAGE_SIZE as usize)
+        {
+            return Err("write_page out of bounds");
+        }
+        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+        // SAFETY: as in `read_page`, the owner reference keeps `addr` a live
+        // user RAM frame (never a CAS or kernel frame: `into_shm` only takes
+        // exclusively owned allocator frames); `offset + len <= PAGE_SIZE`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                crate::phys::ptr::<u8>(self.addr + offset as u64),
+                data.len(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl PhysFrame {

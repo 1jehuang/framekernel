@@ -185,6 +185,7 @@ const SYS_CLONE3: u64 = 435;
 const SYS_CLOSE_RANGE: u64 = 436;
 const SYS_FACCESSAT2: u64 = 439;
 const SYS_MADVISE: u64 = 28;
+const SYS_MSYNC: u64 = 26;
 const SYS_FSYNC: u64 = 74;
 const SYS_FDATASYNC: u64 = 75;
 const SYS_GETPGID: u64 = 121;
@@ -1699,6 +1700,14 @@ impl ProcessContext {
                 }
             }
         }
+        // A file with live shared mappings: their stores are the newest bytes.
+        if let Some(o) = shm_file::lookup(&self.vfs, raw) {
+            o.writeback();
+        } else if !raw.starts_with(crate::vfs::HANDLE_PREFIX) {
+            for o in shm_file::all_in(&self.vfs) {
+                o.writeback();
+            }
+        }
         if let Some((wpath, buf)) = self.wbuf.as_ref() {
             if CowVfs::normalize_path(cwd, raw).is_ok_and(|p| p == *wpath) {
                 // O(pages) refcount bumps; pages stay shared until rewritten.
@@ -1718,6 +1727,31 @@ impl ProcessContext {
     /// Write `src` at `offset` of regular file `path` through the write-back
     /// buffer, enforcing the VFS delta quota before growing. Returns the end offset.
     fn buffered_write(&mut self, path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
+        let shm = self.shm_write_begin(path);
+        let r = self.buffered_write_raw(path, offset, src);
+        self.shm_write_end(shm, offset, src.len());
+        r
+    }
+
+    /// A write into a file with live shared mappings bypasses the write-back
+    /// buffer: the mappings' stores are written back first (the write lands
+    /// on the newest bytes), and the written range is pushed into their
+    /// frames after (`shm_write_end`), so mappers see it at once.
+    fn shm_write_begin(&mut self, path: &str) -> Option<Arc<shm_anon::ShmObject>> {
+        let o = shm_file::lookup(&self.vfs, path)?;
+        self.flush_wbuf();
+        o.writeback();
+        Some(o)
+    }
+
+    fn shm_write_end(&mut self, shm: Option<Arc<shm_anon::ShmObject>>, offset: usize, len: usize) {
+        if let Some(o) = shm {
+            self.flush_wbuf();
+            o.refresh(offset, offset.saturating_add(len));
+        }
+    }
+
+    fn buffered_write_raw(&mut self, path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
         if self.vfs.is_ns_control("/", path) {
             self.vfs.ns_control_write(path, offset, src)?;
             return offset.checked_add(src.len()).ok_or(-EINVAL);
@@ -1794,6 +1828,19 @@ impl ProcessContext {
     /// `buffered_write` reading the `len` source bytes directly from user
     /// memory at `user_ptr`. On `EFAULT` the file is left unchanged.
     fn buffered_write_from_user(
+        &mut self,
+        path: &str,
+        offset: usize,
+        user_ptr: u64,
+        len: usize,
+    ) -> Result<usize, i64> {
+        let shm = self.shm_write_begin(path);
+        let r = self.buffered_write_from_user_raw(path, offset, user_ptr, len);
+        self.shm_write_end(shm, offset, len);
+        r
+    }
+
+    fn buffered_write_from_user_raw(
         &mut self,
         path: &str,
         offset: usize,
@@ -2067,6 +2114,7 @@ impl ProcessContext {
                 }
             }
             SYS_MADVISE => self.sys_madvise(args.a1, args.a2, args.a3),
+            SYS_MSYNC => self.sys_msync(args.a1, args.a2, args.a3),
             SYS_GETPGID | SYS_GETSID => {
                 if args.a1 == 0 || args.a1 == self.pid as u64 {
                     self.pid
@@ -2836,18 +2884,36 @@ impl ProcessContext {
             return -ENOMEM;
         }
         let is_anon = (flags & MAP_ANONYMOUS) != 0;
-        // The CoW VFS cannot yet keep writable shared file mappings coherent.
-        // Reject the request rather than acknowledge writes that will be lost.
-        if !is_anon && flags & 1 != 0 && prot & 2 != 0 {
-            // do_mmap: a writable shared map of a file not open for write is
-            // EACCES, checked before the filesystem's mmap op.
-            if let Some(Some(FdEntry::File {
-                writable: false, ..
-            })) = self.fds.get(fd as usize)
-            {
-                return -13;
+        // Writable MAP_SHARED of a file: the inode's shared page object
+        // (`shm_file`). A read-only shared map joins a live object too, so it
+        // sees stores made through other mappings.
+        let mut file_shm = None;
+        if !is_anon && flags & 1 != 0 {
+            let Some(Some(FdEntry::File { path, writable, .. })) = self.fds.get(fd as usize) else {
+                return -EBADF;
+            };
+            let (path, writable) = (path.clone(), *writable);
+            if prot & 2 != 0 {
+                // do_mmap: a writable shared map of a file not open for
+                // write is EACCES, checked before the filesystem's mmap op.
+                if !writable {
+                    return -13;
+                }
+                if !path.starts_with(crate::vfs::HANDLE_PREFIX) {
+                    return -19; // ENODEV: not a regular file of the VFS
+                }
+                self.flush_wbuf();
+                // Charge the payload now: writeback can then never fail.
+                if shm_file::materialize(&self.vfs, &path).is_err() {
+                    return -ENOMEM;
+                }
+                file_shm = shm_file::get_or_create(&self.vfs, &path);
+                if file_shm.is_none() {
+                    return -19;
+                }
+            } else if let Some(o) = shm_file::lookup(&self.vfs, &path) {
+                file_shm = Some(o);
             }
-            return -19; // ENODEV: this filesystem cannot map the file this way
         }
         let (file_data, file_path) = if !is_anon {
             let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd as usize) else {
@@ -2897,14 +2963,15 @@ impl ProcessContext {
         }
         // MAP_SHARED|MAP_ANONYMOUS: one shmem object, page index from offset 0.
         // Its PROT_READ is really read-only (shared with other processes).
-        let shm = (is_anon && flags & 1 != 0).then(|| Arc::new(shm_anon::ShmObject::new()));
+        let anon_shm = file_shm.is_none() && is_anon && flags & 1 != 0;
+        let shm = file_shm.or_else(|| anon_shm.then(|| Arc::new(shm_anon::ShmObject::new())));
         let (page_flags, off) = if shm.is_some() {
             let f = if prot == 1 {
                 PageFlags::USER_RO
             } else {
                 page_flags
             };
-            (f, 0)
+            (f, if anon_shm { 0 } else { off })
         } else {
             (page_flags, off)
         };
@@ -3157,10 +3224,52 @@ impl ProcessContext {
         0
     }
 
+    /// Write back every shared file object mapped in `[start, end)` (munmap,
+    /// msync, exit, exec): their stores become the VFS payload.
+    pub(crate) fn writeback_shared_files(&self, start: u64, end: u64) {
+        let mut done: Vec<*const shm_anon::ShmObject> = Vec::new();
+        for v in self.vmas.iter().filter(|v| v.start < end && start < v.end) {
+            if let Some(o) = v.shm.as_ref().filter(|o| o.file.is_some()) {
+                if !done.contains(&Arc::as_ptr(o)) {
+                    done.push(Arc::as_ptr(o));
+                    o.writeback();
+                }
+            }
+        }
+    }
+
+    /// `msync(2)`: v1 writes back synchronously for MS_ASYNC too.
+    fn sys_msync(&mut self, addr: u64, len: u64, flags: u64) -> i64 {
+        const MS_ASYNC: u64 = 1;
+        const MS_INVALIDATE: u64 = 2;
+        const MS_SYNC: u64 = 4;
+        if addr % PAGE_SIZE != 0
+            || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
+            || flags & (MS_ASYNC | MS_SYNC) == MS_ASYNC | MS_SYNC
+        {
+            return -EINVAL;
+        }
+        let Some(end) = len
+            .checked_add(PAGE_SIZE - 1)
+            .map(|n| n & !(PAGE_SIZE - 1))
+            .and_then(|n| addr.checked_add(n))
+        else {
+            return -ENOMEM;
+        };
+        if !uaccess::is_valid_user_range(addr, (end - addr) as usize)
+            || !self.range_is_mapped(addr, end)
+        {
+            return -ENOMEM;
+        }
+        self.writeback_shared_files(addr, end);
+        0
+    }
+
     /// Remove `[start, end)` from the VMA list, trimming or splitting
     /// partially covered VMAs, so later faults there SIGSEGV (Linux) and the
     /// unmapped file's `FileRef` is released.
     fn drop_vmas(&mut self, start: u64, end: u64) {
+        self.writeback_shared_files(start, end);
         let mut i = 0;
         while i < self.vmas.len() {
             let v = &mut self.vmas[i];
@@ -3358,8 +3467,12 @@ impl ProcessContext {
     /// is immediate once buffered writes are published. EBADF / EINVAL as Linux.
     fn sys_fsync(&mut self, fd: u64) -> i64 {
         match self.fds.get(fd as usize) {
-            Some(Some(FdEntry::File { .. })) => {
+            Some(Some(FdEntry::File { path, .. })) => {
+                let o = shm_file::lookup(&self.vfs, path);
                 self.flush_wbuf();
+                if let Some(o) = o {
+                    o.writeback();
+                }
                 0
             }
             Some(Some(_)) => -EINVAL,
@@ -3371,10 +3484,19 @@ impl ProcessContext {
         let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd).cloned() else {
             return -EBADF;
         };
-        self.vfs
+        let shm = shm_file::lookup(&self.vfs, &path);
+        if let Some(o) = &shm {
+            o.writeback();
+        }
+        let r = self
+            .vfs
             .truncate_file("/", &path, new_len)
             .map(|()| 0)
-            .unwrap_or_else(|e| e.to_errno())
+            .unwrap_or_else(|e| e.to_errno());
+        if let Some(o) = shm {
+            o.refresh(0, usize::MAX);
+        }
+        r
     }
 
     fn sys_readlinkat(&self, dirfd: i64, path_ptr: u64, buf_ptr: u64, bufsiz: usize) -> i64 {
@@ -3937,10 +4059,19 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
-        self.vfs
+        let live = shm_file::all_in(&self.vfs);
+        for o in &live {
+            o.writeback();
+        }
+        let r = self
+            .vfs
             .truncate_file(&self.cwd, &path, new_len)
             .map(|()| 0)
-            .unwrap_or_else(|e| e.to_errno())
+            .unwrap_or_else(|e| e.to_errno());
+        for o in live {
+            o.refresh(0, usize::MAX);
+        }
+        r
     }
 
     fn sys_fchdir(&mut self, fd: usize) -> i64 {
@@ -4658,6 +4789,7 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
+        self.writeback_shared_files(0, u64::MAX);
         let elf_bytes = match self.file_data(&self.cwd, &path) {
             Ok(b) => b,
             Err(e) => return e.to_errno(),
@@ -5968,6 +6100,7 @@ mod mount_sys;
 pub(crate) mod prctl;
 mod procself;
 mod shm_anon;
+pub(crate) mod shm_file;
 mod tasks;
 mod unix_sys;
 pub(crate) use inet_sys::attach_external as attach_external_nic;
@@ -6490,6 +6623,33 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
         }
         return (ok, Fault::ForkCow);
     }
+    if let Some(ref shm) = vma.shm {
+        // MAP_SHARED: every sharer maps the object's one frame. A file
+        // object's page is first copied from the file (VFS lock taken and
+        // dropped before the object's); past EOF there is no page (Linux
+        // SIGBUS; v1 delivers SIGSEGV).
+        let index = (vma.file_off + (page - vma.start)) / PAGE_SIZE;
+        let data = if shm.file.is_some() {
+            match shm.file_data() {
+                Some(d) if (index as usize) < d.len().div_ceil(PAGE_SIZE as usize) => Some(d),
+                _ => return (false, Fault::Failed),
+            }
+        } else {
+            None
+        };
+        let fill = data.as_ref().map(|d| {
+            move |f: &mm::PhysFrame| {
+                copy_file_page(f, d, (index * PAGE_SIZE) as usize);
+            }
+        });
+        let fill_ref = fill.as_ref().map(|f| f as &dyn Fn(&mm::PhysFrame));
+        return match shm.fault(index, page, vma.flags, fill_ref) {
+            Ok(_) if data.is_some() => (true, Fault::FilePrivate),
+            Ok(_) => (true, Fault::Anon),
+            Err(shm_anon::ShmErr::Charge(e)) => (false, memcg_fault(e)),
+            Err(shm_anon::ShmErr::Full) => (false, Fault::Failed),
+        };
+    }
     // M37: Zero-copy shared CAS page cache for read-only/executable file-backed
     // pages, with Linux-style fault-around: the aligned 16-page window around
     // the fault is mapped from the cache in one go (file data is resident).
@@ -6588,15 +6748,6 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
             }
             return (true, kind);
         }
-    }
-    if let Some(ref shm) = vma.shm {
-        // MAP_SHARED anonymous: every sharer maps the object's one frame.
-        let index = (vma.file_off + (page - vma.start)) / PAGE_SIZE;
-        return match shm.fault(index, page, vma.flags) {
-            Ok(_) => (true, Fault::Anon),
-            Err(shm_anon::ShmErr::Charge(e)) => (false, memcg_fault(e)),
-            Err(shm_anon::ShmErr::Full) => (false, Fault::Failed),
-        };
     }
     let frame = match alloc_frame_reclaim() {
         Ok(f) => f,

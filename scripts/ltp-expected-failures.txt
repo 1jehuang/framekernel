@@ -2,4 +2,3 @@
 # One case name per line, then a short reason. An XPASS means the bug is fixed:
 # delete the line. A FAIL not listed here fails the gate.
 clone01	# 529: c > 0 (errno=38)
-mmap_shared	# writable MAP_SHARED file mapping: ENODEV (CoW VFS)
