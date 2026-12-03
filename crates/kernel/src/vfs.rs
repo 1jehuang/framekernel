@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 
 use crate::cas::CasDigest;
 use crate::filedata::FileData;
+use hal::mm::SpinLock;
 
 /// Shared, frame-backed file contents (O(1) clone; per-page CoW on write).
 pub type FileRef = Arc<FileData>;
@@ -82,8 +83,115 @@ pub struct VfsDiffEntry {
 }
 
 /// Per-sandbox Copy-on-Write filesystem with quota enforcement.
-#[derive(Debug)]
+///
+/// A cheap handle: [`CowVfs::share`] gives another handle to the same
+/// namespace (processes in one mount namespace on different CPUs), while
+/// [`CowVfs::fork`] makes an independent O(1) CoW copy.
 pub struct CowVfs {
+    inner: Arc<SpinLock<VfsState>>,
+}
+
+impl core::fmt::Debug for CowVfs {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CowVfs").finish_non_exhaustive()
+    }
+}
+
+impl CowVfs {
+    fn wrap(s: VfsState) -> Self {
+        Self {
+            inner: Arc::new(SpinLock::new(s)),
+        }
+    }
+    /// Create a fresh empty CoW VFS with a writable delta quota (in bytes).
+    pub fn new(max_delta_bytes: usize) -> Self {
+        Self::wrap(VfsState::new(max_delta_bytes))
+    }
+    /// Another handle to this same namespace (shared, not copied).
+    pub fn share(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+    /// True if `other` is a handle to the same namespace.
+    pub fn same_ns(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+    pub fn normalize_path(cwd: &str, raw: &str) -> Result<String, VfsError> {
+        VfsState::normalize_path(cwd, raw)
+    }
+    pub fn snapshot(&mut self) -> VfsSnapshot {
+        self.inner.lock().snapshot()
+    }
+    pub fn fork(&mut self) -> Self {
+        let s = self.inner.lock().fork();
+        Self::wrap(s)
+    }
+    pub fn fork_from(&self, snap: &VfsSnapshot) -> Self {
+        let s = self.inner.lock().fork_from(snap);
+        Self::wrap(s)
+    }
+    pub fn rollback(&mut self, snap: &VfsSnapshot) {
+        self.inner.lock().rollback(snap)
+    }
+    pub fn reset_diff_baseline(&mut self) -> VfsSnapshot {
+        self.inner.lock().reset_diff_baseline()
+    }
+    pub fn format_proc_vfs_diff(&self) -> String {
+        self.inner.lock().format_proc_vfs_diff()
+    }
+    pub fn mkdir(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
+        self.inner.lock().mkdir(cwd, raw)
+    }
+    pub fn check_write_quota(&self, cwd: &str, raw: &str, len: usize) -> Result<(), VfsError> {
+        self.inner.lock().check_write_quota(cwd, raw, len)
+    }
+    pub fn write_file(&mut self, cwd: &str, raw: &str, data: &[u8]) -> Result<(), VfsError> {
+        self.inner.lock().write_file(cwd, raw, data)
+    }
+    pub fn write_file_arc(&mut self, cwd: &str, raw: &str, data: FileRef) -> Result<(), VfsError> {
+        self.inner.lock().write_file_arc(cwd, raw, data)
+    }
+    pub fn read_file(&self, cwd: &str, raw: &str) -> Result<FileRef, VfsError> {
+        self.inner.lock().read_file(cwd, raw)
+    }
+    pub fn rmdir(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
+        self.inner.lock().rmdir(cwd, raw)
+    }
+    pub fn unlink(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
+        self.inner.lock().unlink(cwd, raw)
+    }
+    pub fn rename(
+        &mut self,
+        cwd: &str,
+        old: &str,
+        new: &str,
+        noreplace: bool,
+    ) -> Result<(), VfsError> {
+        self.inner.lock().rename(cwd, old, new, noreplace)
+    }
+    pub fn is_dir(&self, cwd: &str, raw: &str) -> bool {
+        self.inner.lock().is_dir(cwd, raw)
+    }
+    pub fn delta_bytes(&self) -> usize {
+        self.inner.lock().delta_bytes()
+    }
+    pub fn truncate_file(&mut self, cwd: &str, raw: &str, new_len: usize) -> Result<(), VfsError> {
+        self.inner.lock().truncate_file(cwd, raw, new_len)
+    }
+    pub fn diff_since(&self, base_snap: &VfsSnapshot) -> Vec<VfsDiffEntry> {
+        self.inner.lock().diff_since(base_snap)
+    }
+    pub fn dirty_paths_since(&self, base_snap: &VfsSnapshot) -> Vec<String> {
+        self.inner.lock().dirty_paths_since(base_snap)
+    }
+    pub fn list_dir(&self, cwd: &str, raw: &str) -> Result<Vec<String>, VfsError> {
+        self.inner.lock().list_dir(cwd, raw)
+    }
+}
+
+#[derive(Debug)]
+struct VfsState {
     base: Option<Arc<VfsLayer>>,
     overlay: BTreeMap<String, OverlayEntry>,
     // Live payloads charged to this sandbox, including across snapshot boundaries.
@@ -93,7 +201,7 @@ pub struct CowVfs {
     diff_baseline: Option<VfsSnapshot>,
 }
 
-impl CowVfs {
+impl VfsState {
     /// Create a fresh empty CoW VFS with a writable delta quota (in bytes).
     pub fn new(max_delta_bytes: usize) -> Self {
         let mut vfs = Self {
@@ -630,6 +738,23 @@ impl CowVfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_aliases_namespace_and_fork_isolates() {
+        let mut a = CowVfs::new(1024);
+        let mut b = a.share();
+        assert!(a.same_ns(&b));
+        b.write_file("/tmp", "x", b"1").unwrap();
+        assert_eq!(&*a.read_file("/tmp", "x").unwrap(), b"1");
+        assert_eq!(a.delta_bytes(), 1);
+        let mut c = a.fork();
+        assert!(!c.same_ns(&a));
+        c.write_file("/tmp", "y", b"2").unwrap();
+        assert!(b.read_file("/tmp", "y").is_err());
+        a.unlink("/tmp", "x").unwrap();
+        assert!(b.read_file("/tmp", "x").is_err());
+        assert_eq!(&*c.read_file("/tmp", "x").unwrap(), b"1");
+    }
 
     #[test]
     fn rmdir_checks_visible_children_and_preserves_parent_snapshot() {

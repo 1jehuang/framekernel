@@ -71,9 +71,6 @@ pub(super) struct Sched {
     base: u64,
     preempts: u64,
     switches: u64,
-    /// Filesystem namespaces whose tasks are all parked (the running task
-    /// holds its own namespace in `ProcessContext::vfs`).
-    namespaces: BTreeMap<u64, CowVfs>,
     /// Live task count per thawed namespace (`ns != 0`).
     ns_refs: BTreeMap<u64, usize>,
     /// Snapshot result mailbox `(poster, its parent, bytes)`: freed when
@@ -108,31 +105,6 @@ pub(super) fn mailbox_collect(me: i64, child: i64, take: bool) -> Option<[u8; 16
         s.mailbox.swap_remove(i);
     }
     Some(b)
-}
-
-/// Move the filesystem namespace from the outgoing task (`from_ns`,
-/// `from_vfs`) to `to`: a plain move within one namespace, otherwise park
-/// the outgoing namespace (unless `from_dead` was its last task) and take
-/// `to`'s.
-fn hand_vfs(
-    s: &mut Sched,
-    from_ns: u64,
-    from_vfs: &mut CowVfs,
-    from_dead: bool,
-    to: &mut ProcessContext,
-) {
-    let taken = core::mem::replace(from_vfs, CowVfs::new(0));
-    if from_ns == to.task.ns {
-        to.vfs = taken;
-        return;
-    }
-    if !(from_dead && from_ns != 0 && !s.ns_refs.contains_key(&from_ns)) {
-        s.namespaces.insert(from_ns, taken);
-    }
-    to.vfs = s
-        .namespaces
-        .remove(&to.task.ns)
-        .expect("parked namespace of a runnable task");
 }
 
 /// Map a pid as seen from namespace `ns` to the global pid: a process tree
@@ -181,7 +153,6 @@ fn ns_put(s: &mut Sched, ns: u64) {
         *n -= 1;
         if *n == 0 {
             s.ns_refs.remove(&ns);
-            s.namespaces.remove(&ns);
         }
     }
 }
@@ -194,7 +165,6 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     base: 0,
     preempts: 0,
     switches: 0,
-    namespaces: BTreeMap::new(),
     ns_refs: BTreeMap::new(),
     mailbox: Vec::new(),
 });
@@ -333,8 +303,6 @@ fn switch_out(
     let mut cur = g.take().expect("current");
     cur.flush_wbuf();
     let mut n = s.parked.remove(&next).expect("runnable task is parked");
-    let ns = cur.task.ns;
-    hand_vfs(&mut s, ns, &mut cur.vfs, false, &mut n.proc);
     let pml4 = n.proc.task.pml4;
     s.parked.insert(cur.pid, Parked { proc: cur, regs });
     s.switches += 1;
@@ -669,7 +637,7 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
     child.task.owns_pml4 = false;
     child.task.vfork_parent = Some(parent.pid);
     ns_get(&mut s, child.task.ns);
-    child.vfs = core::mem::replace(&mut parent.vfs, CowVfs::new(0));
+    child.vfs = parent.vfs.share();
     let mut child_regs = regs;
     child_regs.rax = 0;
     if child_stack != 0 {
@@ -691,7 +659,7 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
 
 /// Common child construction for fork/vfork (fds, signals, cwd, CSPRNG).
 fn spawn_child_context(parent: &ProcessContext, pid: i64) -> ProcessContext {
-    let mut child = ProcessContext::new(pid, CowVfs::new(0));
+    let mut child = ProcessContext::new(pid, parent.vfs.share());
     child.cwd = parent.cwd.clone();
     child.exe = parent.exe.clone();
     child.inherit_fds(parent, false);
@@ -753,7 +721,7 @@ pub(super) fn exec_replace(
     new.task.pml4 = pml4;
     new.task.owns_pml4 = true;
     new.task.loaded = Some(loaded);
-    new.vfs = core::mem::replace(&mut old.vfs, CowVfs::new(0));
+    new.vfs = old.vfs.share();
     let regs = UserRegs {
         rcx: new.task.loaded.as_ref().map_or(0, |l| l.entry_rip),
         rsp: new.task.loaded.as_ref().map_or(0, |l| l.user_rsp),
@@ -817,7 +785,6 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
             base: 0,
             preempts: s.preempts,
             switches: s.switches,
-            namespaces: BTreeMap::new(),
             ns_refs: BTreeMap::new(),
             mailbox: Vec::new(),
         };
@@ -860,7 +827,6 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     let mut n = s.parked.remove(&next).expect("runnable task is parked");
     let ns = dead.task.ns;
     ns_put(&mut s, ns);
-    hand_vfs(&mut s, ns, &mut dead.vfs, true, &mut n.proc);
     let pml4 = n.proc.task.pml4;
     teardown_space(&mut dead.task, pml4);
     s.switches += 1;

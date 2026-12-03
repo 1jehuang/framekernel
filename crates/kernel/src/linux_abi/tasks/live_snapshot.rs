@@ -237,6 +237,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     // Its own filesystem namespace, starting at the frozen files (O(1)),
     // shared by the whole thawed tree.
     let ns = NEXT_NS.fetch_add(1, Ordering::Relaxed);
+    let vfs = cur.vfs.fork_from(&snap.vfs);
     let srcs = core::iter::once((&snap.proc, snap.regs, usize::MAX))
         .chain(snap.members.iter().map(|m| (&m.proc, m.regs, m.parent)));
     let mut tree: Vec<(ProcessContext, UserRegs)> = Vec::with_capacity(spaces.len());
@@ -261,6 +262,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         child.task.pml4 = pml4;
         child.task.owns_pml4 = true;
         child.task.ns = ns;
+        child.vfs = vfs.share();
         ns_get(&mut s, ns);
         tree.push((child, regs));
     }
@@ -275,8 +277,6 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         let mut procs: Vec<&mut ProcessContext> = tree.iter_mut().map(|t| &mut t.0).collect();
         ProcessContext::sever_external_fds(&mut procs);
     }
-    let vfs = cur.vfs.fork_from(&snap.vfs);
-    s.namespaces.insert(ns, vfs);
     drop(snaps);
     let root = tree[0].0.pid;
     for (proc, regs) in tree {
