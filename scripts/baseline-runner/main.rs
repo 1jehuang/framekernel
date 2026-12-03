@@ -56,7 +56,37 @@ fn log(tag: &str, s: &str) {
     let _ = o.flush();
 }
 
-fn run(tag: &str, samples: u32, name: &str, cwd: &str, argv: &[String]) {
+/// Post-sample output check, outside the timed region. Mirrors the guest:
+/// optionally run a built executable, then require byte-equal files.
+struct Check {
+    exec: Option<(&'static str, &'static str)>, // (program, cwd)
+    actual: String,
+    expected: String,
+}
+
+fn verify(c: &Check) -> Result<(), String> {
+    if let Some((prog, cwd)) = c.exec {
+        let st = Command::new(prog)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(ENV.iter().copied())
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("{prog}: {e}"))?;
+        if !st.status.success() {
+            return Err(format!("{prog} exited {:?}", st.status.code()));
+        }
+    }
+    let a = fs::read(&c.actual).map_err(|e| format!("{}: {e}", c.actual))?;
+    let e = fs::read(&c.expected).map_err(|e| format!("{}: {e}", c.expected))?;
+    if a == e {
+        Ok(())
+    } else {
+        Err(format!("{} != {}", c.actual, c.expected))
+    }
+}
+
+fn run(tag: &str, samples: u32, name: &str, cwd: &str, argv: &[String], check: Option<Check>) {
     let mut ok: Vec<f64> = Vec::new();
     for i in 0..=samples {
         let _ = fs::remove_dir_all("/workspace");
@@ -73,10 +103,18 @@ fn run(tag: &str, samples: u32, name: &str, cwd: &str, argv: &[String]) {
             .stderr(Stdio::piped())
             .output();
         let ns = t0.elapsed().as_nanos();
-        let (rc, err) = match st {
+        let (mut rc, mut err) = match st {
             Ok(o) => (o.status.code().unwrap_or(128), o.stderr),
             Err(e) => (127, e.to_string().into_bytes()),
         };
+        if rc == 0 {
+            if let Some(c) = &check {
+                if let Err(m) = verify(c) {
+                    rc = 200; // check failure: not counted as a good sample
+                    err = format!("check failed: {m}").into_bytes();
+                }
+            }
+        }
         if i == 0 {
             log(tag, &format!("{name} warmup rc={rc} ns={ns}"));
         } else {
@@ -152,10 +190,16 @@ fn main() {
         "rustc_version",
         "/",
         &s(&["/bin/rustc", "--version"]),
+        None,
     );
     if let Ok(argv) = fs::read_to_string("/workspace.pristine/std-rustc.argv") {
         let argv: Vec<String> = argv.split_whitespace().map(String::from).collect();
-        run(&tag, samples, "std_link", "/", &argv);
+        let chk = Check {
+            exec: Some(("/workspace/std_app", "/")),
+            actual: "/workspace/std-result.txt".into(),
+            expected: "/workspace/std-result.expected".into(),
+        };
+        run(&tag, samples, "std_link", "/", &argv, Some(chk));
     }
     run(
         &tag,
@@ -172,6 +216,14 @@ fn main() {
             "--package",
             "cargo-fixture",
         ]),
+        Some(Check {
+            exec: Some((
+                "/workspace/cargo-target/debug/cargo-fixture",
+                "/workspace/cargo-fixture",
+            )),
+            actual: "/workspace/cargo-result.txt".into(),
+            expected: "/workspace/cargo-result.expected".into(),
+        }),
     );
     let mut specs: Vec<_> = fs::read_dir("/workspace.pristine/acceptance.d")
         .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
@@ -187,7 +239,19 @@ fn main() {
             continue;
         }
         let stem = p.file_stem().unwrap().to_string_lossy();
-        run(&tag, samples, &format!("scripted_{stem}"), &cwd, &argv);
+        let chk = fs::read_to_string(p.with_extension("check"))
+            .ok()
+            .and_then(|c| {
+                let mut l = c.lines().map(str::trim).filter(|l| !l.is_empty());
+                Some(Check {
+                    exec: None,
+                    actual: l.next()?.into(),
+                    expected: l.next()?.into(),
+                })
+            });
+        let has = if chk.is_some() { "checked" } else { "rc-only" };
+        log(&tag, &format!("scripted_{stem} verify={has}"));
+        run(&tag, samples, &format!("scripted_{stem}"), &cwd, &argv, chk);
     }
     log(&tag, "done");
     if init {
