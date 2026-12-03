@@ -50,6 +50,13 @@ pub fn run_all(base: &mut CowVfs, repeats: usize) -> usize {
         let text = String::from_utf8(spec.to_vec()).expect("UTF-8 workload spec");
         let (cwd, argv) = parse_run(&text).expect("malformed acceptance.d spec");
         let pid = 200 + i as i64;
+        // Labels the following `[workload]` lines so metal runs can be
+        // matched to aws-linux-baseline.sh's scripted_<stem> samples.
+        kprintln!(
+            "[workload-bench] scripted_{} begin samples={}",
+            stem,
+            repeats + 1
+        );
         for _ in 0..repeats {
             let (_, st) = crate::run_build_fixture_in(base.fork(), pid, argv[0], &argv, cwd);
             assert_eq!(st, 0, "scripted workload bench sample failed");
