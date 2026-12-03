@@ -2118,3 +2118,7 @@ mod tests {
 #[cfg(kani)]
 #[path = "mm_proofs.rs"]
 mod proofs;
+
+#[cfg(kani)]
+#[path = "mm_smp_proofs.rs"]
+mod smp_proofs;
