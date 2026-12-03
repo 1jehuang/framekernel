@@ -2648,25 +2648,29 @@ impl ProcessContext {
         let mut hole = false;
         let mut p = addr;
         while p < end {
-            let in_vma = self.vmas.iter().any(|v| v.start <= p && p < v.end);
+            // VMA-backed runs are dropped as one range: absent page-table
+            // spans are skipped and the TLB flush is batched (jemalloc purges
+            // multi-MiB extents; per-page walks + flushes made this O(len)).
+            if let Some(v) = self.vmas.iter().find(|v| v.start <= p && p < v.end) {
+                let run_end = v.end.min(end);
+                if advice == MADV_DONTNEED {
+                    paging::unmap_owned_range(p, (run_end - p) / PAGE_SIZE, mm::dealloc_frame);
+                }
+                p = run_end;
+                continue;
+            }
             if advice == MADV_DONTNEED {
-                if in_vma {
-                    paging::unmap_owned_range(p, 1, mm::dealloc_frame);
-                } else if paging::translate(p).is_some() {
+                if paging::translate(p).is_some() {
                     let _ = self.copy_out(p, &[0u8; PAGE_SIZE as usize]);
                 } else {
                     hole = true;
                 }
-            } else if !in_vma && paging::translate(p).is_none() {
+            } else if paging::translate(p).is_none() {
                 hole = true;
             }
             p += PAGE_SIZE;
         }
-        if hole {
-            -ENOMEM
-        } else {
-            0
-        }
+        if hole { -ENOMEM } else { 0 }
     }
 
     fn sys_writev(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
