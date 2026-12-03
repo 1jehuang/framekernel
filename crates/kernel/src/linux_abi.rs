@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use hal::mm::{self, SpinLock};
 use hal::paging::{self, PageFlags};
 use hal::syscall::{self, SyscallAction, SyscallArgs};
-use hal::{PAGE_SIZE, uaccess};
+use hal::{uaccess, PAGE_SIZE};
 
 use crate::filedata::FileData;
 use crate::rng::SandboxRng;
@@ -56,6 +56,12 @@ const SYS_CONNECT: u64 = 42;
 const SYS_ACCEPT: u64 = 43;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
+const SYS_SENDMSG: u64 = 46;
+const SYS_RECVMSG: u64 = 47;
+const SYS_PREADV: u64 = 295;
+const SYS_PWRITEV: u64 = 296;
+const SYS_PREADV2: u64 = 327;
+const SYS_PWRITEV2: u64 = 328;
 const SYS_SHUTDOWN: u64 = 48;
 const SYS_BIND: u64 = 49;
 const SYS_LISTEN: u64 = 50;
@@ -220,7 +226,72 @@ struct PipeBuf {
 
 const PACKET_MAX: usize = 4096;
 const PACKET_SLOTS: usize = 16;
-type Inbox = SpinLock<VecDeque<Vec<u8>>>;
+type Inbox = SpinLock<VecDeque<Packet>>;
+
+/// One queued AF_UNIX send: its bytes plus SCM_RIGHTS descriptors in flight.
+/// An in-flight pipe write end counts as a writer (like the `struct file`
+/// reference Linux holds), so it is released when the packet is dropped
+/// undelivered and duplicated when a peek or snapshot copies the packet.
+#[derive(Default)]
+struct Packet {
+    data: Vec<u8>,
+    rights: Vec<FdEntry>,
+}
+
+impl Packet {
+    fn new(data: Vec<u8>) -> Self {
+        Packet {
+            data,
+            rights: Vec::new(),
+        }
+    }
+}
+
+fn dup_rights(rights: &[FdEntry]) -> Vec<FdEntry> {
+    for e in rights {
+        if let FdEntry::PipeWrite(p) = e {
+            p.lock().writers += 1;
+        }
+    }
+    rights.to_vec()
+}
+
+fn release_rights(rights: Vec<FdEntry>) {
+    for e in rights {
+        if let FdEntry::PipeWrite(p) = e {
+            let mut p = p.lock();
+            p.writers = p.writers.saturating_sub(1);
+        }
+    }
+}
+
+impl Clone for Packet {
+    fn clone(&self) -> Self {
+        Packet {
+            data: self.data.clone(),
+            rights: dup_rights(&self.rights),
+        }
+    }
+}
+
+impl Drop for Packet {
+    fn drop(&mut self) {
+        release_rights(core::mem::take(&mut self.rights));
+    }
+}
+
+impl core::ops::Deref for Packet {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.data
+    }
+}
+
+impl core::ops::DerefMut for Packet {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.data
+    }
+}
 
 #[derive(Clone)]
 struct LocalSocket {
@@ -252,8 +323,69 @@ impl LocalSocket {
         packet.try_reserve_exact(bytes.len()).map_err(|_| -ENOMEM)?;
         packet.extend_from_slice(bytes);
         q.try_reserve(1).map_err(|_| -ENOMEM)?;
-        q.push_back(packet);
+        q.push_back(Packet::new(packet));
         Ok(bytes.len())
+    }
+
+    /// `send` carrying SCM_RIGHTS: the descriptors ride with these bytes.
+    /// On error the rights are released (the caller's references stay).
+    fn send_rights(&self, bytes: &[u8], rights: Vec<FdEntry>) -> Result<usize, i64> {
+        let rights = dup_rights(&rights);
+        let Some(peer) = self.peer.upgrade() else {
+            release_rights(rights);
+            return Err(-EPIPE);
+        };
+        let bytes = if self.stream {
+            &bytes[..bytes.len().min(PACKET_MAX)]
+        } else {
+            bytes
+        };
+        if bytes.len() > PACKET_MAX {
+            release_rights(rights);
+            return Err(-90);
+        }
+        let mut q = peer.lock();
+        if q.len() >= PACKET_SLOTS || q.try_reserve(1).is_err() {
+            drop(q);
+            release_rights(rights);
+            return Err(-EAGAIN);
+        }
+        q.push_back(Packet {
+            data: bytes.to_vec(),
+            rights,
+        });
+        Ok(bytes.len())
+    }
+
+    /// `SOCK_SEQPACKET` receive of one record to user memory, like Linux
+    /// `unix_dgram_recvmsg`: the record (and its rights) is dequeued even if
+    /// the copy faults, unless MSG_PEEK. Returns (copied ok, bytes copied,
+    /// record length, rights).
+    fn recv_record_to(
+        &self,
+        max: usize,
+        flags: u64,
+        put: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<(bool, usize, usize, Vec<FdEntry>), i64> {
+        let mut q = self.inbox.lock();
+        let Some(packet) = q.front_mut() else {
+            return if self.peer.strong_count() == 0 {
+                Ok((true, 0, 0, Vec::new()))
+            } else {
+                Err(-EAGAIN)
+            };
+        };
+        let n = max.min(packet.len());
+        let ok = put(&packet[..n]);
+        let full = packet.len();
+        let rights = if flags & 2 != 0 {
+            dup_rights(&packet.rights)
+        } else {
+            let r = core::mem::take(&mut packet.rights);
+            q.pop_front();
+            r
+        };
+        Ok((ok, n, full, rights))
     }
 
     fn recv(&self, dst: &mut [u8], flags: u64) -> Result<usize, i64> {
@@ -298,16 +430,19 @@ impl LocalSocket {
     /// many bytes landed; only those are consumed (none under MSG_PEEK). The
     /// inbox lock is held throughout so no other reader takes the same bytes.
     /// `Ok(None)` when nothing landed because the first copy faulted.
+    /// Rights ride with the first byte of their send: they are taken (or
+    /// duplicated under MSG_PEEK) once a byte of that send lands, and the
+    /// read stops after such a send, as Linux does.
     fn recv_stream_to(
         &self,
         max: usize,
         flags: u64,
         mut put: impl FnMut(usize, &[u8]) -> usize,
-    ) -> Result<Option<usize>, i64> {
+    ) -> Result<(Option<usize>, Vec<FdEntry>), i64> {
         let mut q = self.inbox.lock();
         if q.is_empty() {
             return if self.peer.strong_count() == 0 {
-                Ok(Some(0))
+                Ok((Some(0), Vec::new()))
             } else {
                 Err(-EAGAIN)
             };
@@ -315,10 +450,19 @@ impl LocalSocket {
         let peek = flags & 2 != 0;
         let mut n = 0;
         let mut i = 0;
+        let mut rights = Vec::new();
         while n < max && i < q.len() {
             let take = q[i].len().min(max - n);
             let got = put(n, &q[i][..take]);
             n += got;
+            let had_rights = got > 0 && !q[i].rights.is_empty();
+            if had_rights {
+                rights = if peek {
+                    dup_rights(&q[i].rights)
+                } else {
+                    core::mem::take(&mut q[i].rights)
+                };
+            }
             if peek {
                 i += 1;
             } else if got == q[i].len() {
@@ -327,10 +471,13 @@ impl LocalSocket {
                 q[i].drain(..got);
             }
             if got < take {
-                return Ok((n != 0).then_some(n));
+                return Ok(((n != 0).then_some(n), rights));
+            }
+            if had_rights {
+                break;
             }
         }
-        Ok(Some(n))
+        Ok((Some(n), rights))
     }
 }
 
@@ -1208,6 +1355,30 @@ impl ProcessContext {
             SYS_ACCEPT | SYS_ACCEPT4 => self.sys_socket(),
             SYS_SENDTO => self.sys_sendto(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_RECVFROM => self.sys_recvfrom(args.a1 as usize, args.a2, args.a3, args.a4),
+            SYS_SENDMSG => self.sys_sendmsg(args.a1 as usize, args.a2, args.a3),
+            SYS_RECVMSG => self.sys_recvmsg(args.a1 as usize, args.a2, args.a3),
+            SYS_PREADV | SYS_PREADV2 => {
+                let v2 = args.nr == SYS_PREADV2;
+                self.sys_preadv(
+                    args.a1 as usize,
+                    args.a2,
+                    args.a3,
+                    args.a4,
+                    if v2 { args.a6 } else { 0 },
+                    v2,
+                )
+            }
+            SYS_PWRITEV | SYS_PWRITEV2 => {
+                let v2 = args.nr == SYS_PWRITEV2;
+                self.sys_pwritev(
+                    args.a1 as usize,
+                    args.a2,
+                    args.a3,
+                    args.a4,
+                    if v2 { args.a6 } else { 0 },
+                    v2,
+                )
+            }
             SYS_BIND | SYS_LISTEN | SYS_SHUTDOWN | SYS_SETSOCKOPT | SYS_GETSOCKOPT
             | SYS_GETSOCKNAME | SYS_GETPEERNAME => 0,
             SYS_CLONE => self.sys_clone(args.a1, args.a2, args.a5),
@@ -1500,8 +1671,15 @@ impl ProcessContext {
             got
         });
         match r {
-            Ok(Some(n)) => n as i64,
-            Ok(None) => err,
+            // read()/recv() have no control buffer: rights are discarded.
+            Ok((Some(n), rights)) => {
+                release_rights(rights);
+                n as i64
+            }
+            Ok((None, rights)) => {
+                release_rights(rights);
+                err
+            }
             Err(e) => e,
         }
     }
@@ -2222,7 +2400,11 @@ impl ProcessContext {
             }
             p += PAGE_SIZE;
         }
-        if hole { -ENOMEM } else { 0 }
+        if hole {
+            -ENOMEM
+        } else {
+            0
+        }
     }
 
     fn sys_writev(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
@@ -3626,6 +3808,424 @@ impl ProcessContext {
         }
         0
     }
+
+    /// Read a user iovec array (Linux `import_iovec`): more than UIO_MAXIOV
+    /// entries is `too_many`, an unreadable array EFAULT, and the summed
+    /// length must fit in `ssize_t` (EINVAL).
+    fn import_iovecs(&self, iov_ptr: u64, cnt: u64, too_many: i64) -> Result<Vec<(u64, u64)>, i64> {
+        if cnt > 1024 {
+            return Err(too_many);
+        }
+        let mut raw = alloc::vec![0u8; cnt as usize * 16];
+        self.copy_in(iov_ptr, &mut raw)?;
+        let mut total = 0u64;
+        let mut out = Vec::with_capacity(cnt as usize);
+        for iov in raw.chunks_exact(16) {
+            let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
+            let len = u64::from_le_bytes(iov[8..16].try_into().unwrap());
+            total = total
+                .checked_add(len)
+                .filter(|&t| t <= i64::MAX as u64)
+                .ok_or(-EINVAL)?;
+            out.push((base, len));
+        }
+        Ok(out)
+    }
+
+    /// Copy `bytes` to logical offset `off` of an iovec list, page-chunked;
+    /// returns how many landed before the first fault and its errno.
+    fn scatter_out(&self, iovs: &[(u64, u64)], mut off: usize, bytes: &[u8]) -> (usize, i64) {
+        let mut done = 0;
+        for &(base, len) in iovs {
+            let len = len as usize;
+            if off >= len {
+                off -= len;
+                continue;
+            }
+            let take = (len - off).min(bytes.len() - done);
+            let (got, e) =
+                self.copy_out_prefix(base.wrapping_add(off as u64), &bytes[done..done + take]);
+            done += got;
+            if e != 0 {
+                return (done, e);
+            }
+            off = 0;
+            if done == bytes.len() {
+                break;
+            }
+        }
+        (done, 0)
+    }
+
+    /// recvmsg(2) on an AF_UNIX socketpair: scatter into `msg_iov`, deliver
+    /// SCM_RIGHTS into `msg_control` (MSG_CTRUNC when it does not fit), and
+    /// keep stream bytes that fail to reach user memory queued.
+    fn sys_recvmsg(&mut self, fd: usize, msg_ptr: u64, flags: u64) -> i64 {
+        const MSG_PEEK: u64 = 2;
+        const MSG_CTRUNC: u32 = 8;
+        const MSG_TRUNC: u64 = 0x20;
+        const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+        let sock = match self.fds.get(fd) {
+            Some(Some(FdEntry::Local(s))) => s.clone(),
+            Some(Some(FdEntry::Reset)) => return -ECONNRESET,
+            Some(Some(FdEntry::Socket(_))) => return -EOPNOTSUPP,
+            Some(Some(_)) => return -88, // ENOTSOCK
+            _ => return -EBADF,
+        };
+        if flags & 1 != 0 {
+            return -EOPNOTSUPP; // MSG_OOB
+        }
+        let mut hdr = [0u8; 56];
+        if let Err(e) = self.copy_in(msg_ptr, &mut hdr) {
+            return e;
+        }
+        let word = |o: usize| u64::from_le_bytes(hdr[o..o + 8].try_into().unwrap());
+        let (iov_ptr, iov_cnt, ctl_ptr, ctl_len) = (word(16), word(24), word(32), word(40));
+        let iovs = match self.import_iovecs(iov_ptr, iov_cnt, -90) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let total = iovs.iter().map(|&(_, l)| l).sum::<u64>().min(1 << 20) as usize;
+        let mut err = -EFAULT;
+        let mut msg_flags = 0u32;
+        let (n, rights) = if sock.stream {
+            match sock.recv_stream_to(total, flags & MSG_PEEK, |off, bytes| {
+                let (got, e) = self.scatter_out(&iovs, off, bytes);
+                if e != 0 {
+                    err = e;
+                }
+                got
+            }) {
+                Ok((Some(n), r)) => (n as i64, r),
+                Ok((None, r)) => {
+                    release_rights(r);
+                    return err;
+                }
+                Err(e) => return e,
+            }
+        } else {
+            match sock.recv_record_to(total, flags & MSG_PEEK, |bytes| {
+                let (got, e) = self.scatter_out(&iovs, 0, bytes);
+                if e != 0 {
+                    err = e;
+                }
+                got == bytes.len()
+            }) {
+                Ok((false, _, _, r)) => {
+                    release_rights(r);
+                    return err;
+                }
+                Ok((true, n, full, r)) => {
+                    if full > n {
+                        msg_flags |= MSG_TRUNC as u32;
+                    }
+                    ((if flags & MSG_TRUNC != 0 { full } else { n }) as i64, r)
+                }
+                Err(e) => return e,
+            }
+        };
+        let ctl_out =
+            match self.deliver_rights(rights, ctl_ptr, ctl_len, flags & MSG_CMSG_CLOEXEC != 0) {
+                Ok((used, truncated)) => {
+                    if truncated {
+                        msg_flags |= MSG_CTRUNC;
+                    }
+                    used
+                }
+                Err(e) => return e,
+            };
+        // Unnamed socketpair peer: msg_namelen 0; then controllen and flags.
+        if self.copy_out(msg_ptr + 8, &0u32.to_le_bytes()).is_err()
+            || self.copy_out(msg_ptr + 40, &ctl_out.to_le_bytes()).is_err()
+            || self
+                .copy_out(msg_ptr + 48, &msg_flags.to_le_bytes())
+                .is_err()
+        {
+            return -EFAULT;
+        }
+        n
+    }
+
+    /// Install received SCM_RIGHTS like Linux `scm_detach_fds`: as many as
+    /// fit in the control buffer (and the fd table) become new descriptors,
+    /// the rest are dropped with MSG_CTRUNC. Returns (controllen, truncated).
+    fn deliver_rights(
+        &mut self,
+        rights: Vec<FdEntry>,
+        ctl_ptr: u64,
+        ctl_len: u64,
+        cloexec: bool,
+    ) -> Result<(u64, bool), i64> {
+        if rights.is_empty() {
+            return Ok((0, false));
+        }
+        let fit = if ctl_len < 16 {
+            0
+        } else {
+            ((ctl_len - 16) / 4) as usize
+        };
+        let mut truncated = rights.len() > fit;
+        let mut fds = Vec::new();
+        let mut rest = Vec::new();
+        for e in rights {
+            if fds.len() < fit && !truncated_slot(&self.fds) {
+                match self.alloc_fd(e) {
+                    Ok(fd) => {
+                        self.fd_cloexec[fd] = cloexec;
+                        fds.push(fd);
+                    }
+                    Err(_) => truncated = true,
+                }
+            } else {
+                rest.push(e);
+            }
+        }
+        release_rights(rest);
+        if fds.is_empty() {
+            return Ok((0, truncated));
+        }
+        let len = 16 + 4 * fds.len();
+        let mut cmsg = alloc::vec![0u8; len];
+        cmsg[0..8].copy_from_slice(&(len as u64).to_le_bytes());
+        cmsg[8..12].copy_from_slice(&1i32.to_le_bytes()); // SOL_SOCKET
+        cmsg[12..16].copy_from_slice(&1i32.to_le_bytes()); // SCM_RIGHTS
+        for (i, fd) in fds.iter().enumerate() {
+            cmsg[16 + 4 * i..20 + 4 * i].copy_from_slice(&(*fd as i32).to_le_bytes());
+        }
+        if let Err(e) = self.copy_out(ctl_ptr, &cmsg) {
+            for fd in fds {
+                let _ = self.close_fd(fd);
+            }
+            return Err(e);
+        }
+        let space = 16 + ((4 * fds.len() as u64 + 7) & !7);
+        Ok((space.min(ctl_len), truncated))
+    }
+
+    /// sendmsg(2) on an AF_UNIX socketpair: gather `msg_iov`, attach
+    /// SCM_RIGHTS from `msg_control` (SCM_CREDENTIALS is accepted and
+    /// ignored), and send as one write.
+    fn sys_sendmsg(&mut self, fd: usize, msg_ptr: u64, flags: u64) -> i64 {
+        let sock = match self.fds.get(fd) {
+            Some(Some(FdEntry::Local(s))) => s.clone(),
+            Some(Some(FdEntry::Reset)) => return -ECONNRESET,
+            Some(Some(FdEntry::Socket(_))) => return -EOPNOTSUPP,
+            Some(Some(_)) => return -88, // ENOTSOCK
+            _ => return -EBADF,
+        };
+        if flags & 1 != 0 {
+            return -EOPNOTSUPP; // MSG_OOB
+        }
+        let mut hdr = [0u8; 56];
+        if let Err(e) = self.copy_in(msg_ptr, &mut hdr) {
+            return e;
+        }
+        let word = |o: usize| u64::from_le_bytes(hdr[o..o + 8].try_into().unwrap());
+        let namelen = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let (iov_ptr, iov_cnt, ctl_ptr, ctl_len) = (word(16), word(24), word(32), word(40));
+        let iovs = match self.import_iovecs(iov_ptr, iov_cnt, -90) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if namelen != 0 && sock.stream {
+            return -106; // EISCONN: a socketpair end is connected
+        }
+        // Control messages (Linux `__scm_send`).
+        let mut rights = Vec::new();
+        if ctl_len != 0 {
+            if ctl_len > 64 * 1024 {
+                return -105; // ENOBUFS
+            }
+            let mut ctl = alloc::vec![0u8; ctl_len as usize];
+            if let Err(e) = self.copy_in(ctl_ptr, &mut ctl) {
+                return e;
+            }
+            let mut off = 0usize;
+            while off + 16 <= ctl.len() {
+                let clen = u64::from_le_bytes(ctl[off..off + 8].try_into().unwrap()) as usize;
+                if clen < 16 || clen > ctl.len() - off {
+                    return -EINVAL;
+                }
+                let level = i32::from_le_bytes(ctl[off + 8..off + 12].try_into().unwrap());
+                let kind = i32::from_le_bytes(ctl[off + 12..off + 16].try_into().unwrap());
+                if level == 1 {
+                    match kind {
+                        1 => {
+                            for c in ctl[off + 16..off + clen].chunks_exact(4) {
+                                let n = i32::from_le_bytes(c.try_into().unwrap());
+                                let Some(Some(e)) =
+                                    usize::try_from(n).ok().and_then(|n| self.fds.get(n))
+                                else {
+                                    return -EBADF;
+                                };
+                                rights.push(e.clone());
+                            }
+                            if rights.len() > 253 {
+                                return -EINVAL; // SCM_MAX_FD
+                            }
+                        }
+                        2 if clen == 16 + 12 => {}
+                        _ => return -EINVAL,
+                    }
+                }
+                off += (clen + 7) & !7;
+            }
+        }
+        let total: u64 = iovs.iter().map(|&(_, l)| l).sum();
+        if !sock.stream && total > PACKET_MAX as u64 {
+            return -90; // EMSGSIZE
+        }
+        let cap = (total as usize).min(PACKET_MAX);
+        let mut bytes = Vec::with_capacity(cap);
+        for &(base, len) in &iovs {
+            let take = (len as usize).min(cap - bytes.len());
+            if take == 0 {
+                continue;
+            }
+            let at = bytes.len();
+            bytes.resize(at + take, 0);
+            if let Err(e) = self.copy_in(base, &mut bytes[at..]) {
+                return e;
+            }
+        }
+        if sock.stream && bytes.is_empty() {
+            return 0; // a stream send of 0 bytes carries no rights
+        }
+        let r = if rights.is_empty() {
+            sock.send(&bytes)
+        } else {
+            sock.send_rights(&bytes, rights)
+        };
+        r.map(|n| n as i64).unwrap_or_else(|e| e)
+    }
+
+    /// preadv/preadv2(2): positional scatter read of a regular file. A fault
+    /// returns the bytes read so far (EFAULT if none), like Linux.
+    fn sys_preadv(
+        &mut self,
+        fd: usize,
+        iov_ptr: u64,
+        cnt: u64,
+        pos: u64,
+        flags: u64,
+        v2: bool,
+    ) -> i64 {
+        if flags & !0x1f != 0 {
+            return -EOPNOTSUPP;
+        }
+        if v2 && pos as i64 == -1 {
+            return self.sys_readv(fd as u64, iov_ptr, cnt);
+        }
+        let path = match self.fds.get(fd) {
+            Some(Some(FdEntry::File { path, .. })) => path.clone(),
+            Some(Some(_)) => return -29, // ESPIPE
+            _ => return -EBADF,
+        };
+        if (pos as i64) < 0 {
+            return -EINVAL;
+        }
+        let iovs = match self.import_iovecs(iov_ptr, cnt, -EINVAL) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let data = match self.file_data("/", &path) {
+            Ok(d) => d,
+            Err(e) => return e.to_errno(),
+        };
+        let mut off = pos as usize;
+        let mut total = 0usize;
+        for (base, len) in iovs {
+            let mut done = 0usize;
+            let want = (len as usize).min(data.len().saturating_sub(off));
+            while done < want {
+                let at = base.wrapping_add(done as u64);
+                let chunk = ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(want - done);
+                if let Err(e) = self.copy_out_file(at, &data, off, chunk) {
+                    return if total + done > 0 {
+                        (total + done) as i64
+                    } else {
+                        e
+                    };
+                }
+                done += chunk;
+                off += chunk;
+            }
+            total += done;
+            if done < len as usize {
+                break; // end of file
+            }
+        }
+        total as i64
+    }
+
+    /// pwritev/pwritev2(2): positional gather write to a regular file. A
+    /// fault writes what was gathered before it (EFAULT if nothing).
+    fn sys_pwritev(
+        &mut self,
+        fd: usize,
+        iov_ptr: u64,
+        cnt: u64,
+        pos: u64,
+        flags: u64,
+        v2: bool,
+    ) -> i64 {
+        if flags & !0x1f != 0 {
+            return -EOPNOTSUPP;
+        }
+        if v2 && pos as i64 == -1 {
+            return self.sys_writev(fd as u64, iov_ptr, cnt);
+        }
+        let path = match self.fds.get(fd) {
+            Some(Some(FdEntry::File {
+                path,
+                writable: true,
+                ..
+            })) => path.clone(),
+            Some(Some(FdEntry::File { .. })) => return -EBADF,
+            Some(Some(_)) => return -29, // ESPIPE
+            _ => return -EBADF,
+        };
+        if (pos as i64) < 0 {
+            return -EINVAL;
+        }
+        let iovs = match self.import_iovecs(iov_ptr, cnt, -EINVAL) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let mut bytes = Vec::new();
+        let mut fault = 0;
+        'gather: for (base, len) in iovs {
+            let mut done = 0u64;
+            while done < len {
+                let at = base.wrapping_add(done);
+                let chunk = (PAGE_SIZE - (at & (PAGE_SIZE - 1))).min(len - done) as usize;
+                let start = bytes.len();
+                if bytes.try_reserve(chunk).is_err() {
+                    fault = -ENOMEM;
+                    break 'gather;
+                }
+                bytes.resize(start + chunk, 0);
+                if let Err(e) = self.copy_in(at, &mut bytes[start..]) {
+                    bytes.truncate(start);
+                    fault = e;
+                    break 'gather;
+                }
+                done += chunk as u64;
+            }
+        }
+        if bytes.is_empty() {
+            return fault;
+        }
+        match self.buffered_write(&path, pos as usize, &bytes) {
+            Ok(_) => bytes.len() as i64,
+            Err(e) => e,
+        }
+    }
+}
+
+/// The fd table is full (no slot for another received descriptor).
+fn truncated_slot(fds: &[Option<FdEntry>]) -> bool {
+    fds.iter().all(|s| s.is_some())
 }
 
 mod tasks;
@@ -4170,10 +4770,16 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         let mut proc_level = None;
         if let Some(proc) = guard.as_mut() {
             const MSG_DONTWAIT: u64 = 0x40;
-            let is_read = args.nr == SYS_READ || args.nr == SYS_RECVFROM;
+            let is_read = args.nr == SYS_READ || args.nr == SYS_RECVFROM || args.nr == SYS_RECVMSG;
+            // recvmsg has (fd, msg, flags); read/recvfrom have (fd, buf, len, flags).
+            let (len_nonzero, rflags) = if args.nr == SYS_RECVMSG {
+                (true, args.a3)
+            } else {
+                (args.a3 != 0, args.a4)
+            };
             let retry_read = is_read
-                && args.a3 != 0
-                && (args.nr == SYS_READ || args.a4 & MSG_DONTWAIT == 0)
+                && len_nonzero
+                && (args.nr == SYS_READ || rflags & MSG_DONTWAIT == 0)
                 && match proc.fds.get(args.a1 as usize) {
                     Some(Some(FdEntry::PipeRead(pipe))) if args.nr == SYS_READ => {
                         let p = pipe.lock();
@@ -4773,7 +5379,7 @@ fn raise_alarm(p: &mut ProcessContext) {
 /// the unslept time in `*rem` (relative sleeps), or a transparent restart
 /// (untimed futex under SA_RESTART). `None` means block as usual.
 pub(super) fn signal_interrupt(args: &SyscallArgs, timed: bool) -> Option<SyscallAction> {
-    use crate::timedwait::{OnSignal, on_signal};
+    use crate::timedwait::{on_signal, OnSignal};
     let mut guard = CURRENT_PROC.lock();
     let proc = guard.as_mut()?;
     raise_alarm(proc);

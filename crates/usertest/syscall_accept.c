@@ -647,6 +647,148 @@ static int snapshot_tree_accept(int via_image) {
     return 0;
 }
 
+/* preadv/pwritev(2) and AF_UNIX sendmsg/recvmsg with SCM_RIGHTS, MSG_PEEK,
+   MSG_DONTWAIT, MSG_CTRUNC, MSG_TRUNC and MSG_CMSG_CLOEXEC; no data or
+   rights are lost when the receive buffer faults. */
+static int send_fd(int s, const char *b, size_t n, int fd) {
+    char ctl[CMSG_SPACE(sizeof(int))];
+    memset(ctl, 0, sizeof ctl);
+    struct iovec io = {(void *)b, n};
+    struct msghdr m = {0};
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    m.msg_control = ctl;
+    m.msg_controllen = sizeof ctl;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd, sizeof(int));
+    return (int)sendmsg(s, &m, 0);
+}
+
+/* recvmsg into (buf, n) with room for one fd; returns bytes, sets *fd
+   (-1 if none) and *flags. */
+static long recv_fd(int s, void *buf, size_t n, int *fd, int *flags, int rflags, size_t ctl_len) {
+    char ctl[CMSG_SPACE(sizeof(int))];
+    memset(ctl, 0, sizeof ctl);
+    struct iovec io = {buf, n};
+    struct msghdr m = {0};
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    m.msg_control = ctl_len ? ctl : NULL;
+    m.msg_controllen = ctl_len;
+    long r = recvmsg(s, &m, rflags);
+    *fd = -1;
+    *flags = m.msg_flags;
+    if (r >= 0 && ctl_len) {
+        struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+        if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+            c->cmsg_len == CMSG_LEN(sizeof(int)))
+            memcpy(fd, CMSG_DATA(c), sizeof(int));
+    }
+    return r < 0 ? -errno : r;
+}
+
+static int msg_iov_accept(void) {
+    unsigned char *none = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(none != MAP_FAILED);
+    char a[16], b[16];
+
+    /* preadv/pwritev: positional, file offset untouched. */
+    int f = open("/tmp/preadv_file", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(f >= 0);
+    CHECK(write(f, "0123456789abcdef", 16) == 16);
+    CHECK(lseek(f, 2, SEEK_SET) == 2);
+    struct iovec w[2] = {{"XY", 2}, {"ZW", 2}};
+    CHECK(pwritev(f, w, 2, 4) == 4);
+    memset(a, 0, sizeof a);
+    memset(b, 0, sizeof b);
+    struct iovec r[2] = {{a, 3}, {b, 5}};
+    CHECK(preadv(f, r, 2, 3) == 8 && memcmp(a, "3XY", 3) == 0 && memcmp(b, "ZW89a", 5) == 0);
+    CHECK(lseek(f, 0, SEEK_CUR) == 2);
+    struct iovec tail[1] = {{a, 16}};
+    CHECK(preadv(f, tail, 1, 14) == 2 && memcmp(a, "ef", 2) == 0);
+    CHECK(preadv(f, tail, 1, 99) == 0);
+    CHECK(raw_err(syscall(SYS_preadv, f, r, 2, -1L, 0)) == -EINVAL);
+    /* preadv2 with offset -1 reads at (and advances) the file position. */
+    struct iovec one[1] = {{a, 2}};
+    CHECK(syscall(SYS_preadv2, f, one, 1, -1L, 0, 0) == 2 && memcmp(a, "23", 2) == 0);
+    CHECK(lseek(f, 0, SEEK_CUR) == 4);
+    /* A fault in the second segment returns the first segment's count. */
+    struct iovec rf[2] = {{a, 3}, {none, 4}};
+    CHECK(preadv(f, rf, 2, 0) == 3 && memcmp(a, "012", 3) == 0);
+    struct iovec wf[2] = {{"QQ", 2}, {none, 4}};
+    CHECK(pwritev(f, wf, 2, 0) == 2);
+    CHECK(pread(f, a, 4, 0) == 4 && memcmp(a, "QQ23", 4) == 0);
+    struct iovec bad[1] = {{none, 4}};
+    CHECK(raw_err(preadv(f, bad, 1, 0)) == -EFAULT);
+    CHECK(raw_err(preadv(f, (struct iovec *)none, 1, 0)) == -EFAULT);
+    close(f);
+    int pf[2];
+    CHECK(pipe(pf) == 0);
+    CHECK(raw_err(preadv(pf[0], r, 2, 0)) == -ESPIPE);
+    CHECK(raw_err(pwritev(pf[1], w, 2, 0)) == -ESPIPE);
+
+    /* SCM_RIGHTS over SOCK_STREAM: pass the pipe's write end. */
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    int fd, fl;
+    CHECK(recv_fd(sv[0], a, 4, &fd, &fl, MSG_DONTWAIT, CMSG_SPACE(4)) == -EAGAIN);
+    CHECK(send_fd(sv[1], "fd!", 3, pf[1]) == 3);
+    close(pf[1]);
+    /* A faulting receive keeps both the bytes and the descriptor queued. */
+    CHECK(recv_fd(sv[0], none, 3, &fd, &fl, 0, CMSG_SPACE(4)) == -EFAULT);
+    /* MSG_PEEK sees the bytes and a duplicate of the descriptor. */
+    CHECK(recv_fd(sv[0], a, 3, &fd, &fl, MSG_PEEK, CMSG_SPACE(4)) == 3 && fd >= 0);
+    close(fd);
+    CHECK(recv_fd(sv[0], a, 3, &fd, &fl, MSG_CMSG_CLOEXEC, CMSG_SPACE(4)) == 3);
+    CHECK(memcmp(a, "fd!", 3) == 0 && fd >= 0 && fl == 0);
+    CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    CHECK(write(fd, "via", 3) == 3 && read(pf[0], b, 3) == 3 && memcmp(b, "via", 3) == 0);
+    close(fd);
+    CHECK(read(pf[0], b, 3) == 0); /* last writer gone: EOF */
+    close(pf[0]);
+
+    /* No control buffer: the descriptor is dropped with MSG_CTRUNC and
+       releases its pipe reference. */
+    CHECK(pipe(pf) == 0);
+    CHECK(send_fd(sv[1], "c", 1, pf[1]) == 1);
+    close(pf[1]);
+    CHECK(recv_fd(sv[0], a, 1, &fd, &fl, 0, 0) == 1 && fd == -1 && (fl & MSG_CTRUNC));
+    CHECK(read(pf[0], b, 1) == 0);
+    close(pf[0]);
+    CHECK(send_fd(sv[1], "x", 1, 999) == -1 && errno == EBADF);
+    /* Stream bytes cross sends; a scatter list gets them in order. */
+    CHECK(write(sv[1], "hello", 5) == 5 && write(sv[1], "world", 5) == 5);
+    {
+        struct iovec io[2] = {{a, 3}, {b, 7}};
+        struct msghdr m = {0};
+        m.msg_iov = io;
+        m.msg_iovlen = 2;
+        CHECK(recvmsg(sv[0], &m, 0) == 10 && memcmp(a, "hel", 3) == 0 && memcmp(b, "loworld", 7) == 0);
+    }
+    close(sv[0]);
+    close(sv[1]);
+
+    /* SOCK_SEQPACKET: records, MSG_TRUNC, gather send. */
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0);
+    {
+        struct iovec io[2] = {{"rec", 3}, {"ord", 3}};
+        struct msghdr m = {0};
+        m.msg_iov = io;
+        m.msg_iovlen = 2;
+        CHECK(sendmsg(sv[1], &m, 0) == 6);
+        CHECK(write(sv[1], "next", 4) == 4);
+        CHECK(recv_fd(sv[0], a, 4, &fd, &fl, 0, 0) == 4 && memcmp(a, "reco", 4) == 0 && (fl & MSG_TRUNC));
+        CHECK(recv_fd(sv[0], a, 16, &fd, &fl, 0, 0) == 4 && memcmp(a, "next", 4) == 0 && fl == 0);
+    }
+    close(sv[0]);
+    close(sv[1]);
+    munmap(none, 4096);
+    return 0;
+}
+
 /* Read-only file mmaps go through the cross-tenant shared page cache.
  * Mapping a stream of fresh files (each unlinked after use) must keep
  * memory bounded: 4096 x 64 KiB = 256 MiB of distinct pages exceeds the
@@ -1168,6 +1310,7 @@ int main(void) {
     CHECK(snapshot_image_file_accept() == 0);
     CHECK(snapshot_protnone_accept() == 0);
     CHECK(mmap_fresh_files_accept() == 0);
+    CHECK(msg_iov_accept() == 0);
     CHECK(raced_unmap_accept() == 0);
     printf("syscall_accept: PASS\n");
     return 0;
