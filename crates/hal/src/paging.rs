@@ -194,6 +194,30 @@ mod x86_64 {
         }
     }
 
+    /// Median TSC cycles of one NOFLUSH reload of the live CR3 (same root and
+    /// PCID), the unit cost KPTI pays twice per syscall round trip. `None`
+    /// without CR4.PCIDE (a reload would then flush the TLB).
+    pub(super) fn cr3_noflush_cycles() -> Option<u64> {
+        if !pcide() {
+            return None;
+        }
+        let v = raw_cr3() | pcid::CR3_NOFLUSH;
+        let mut s = [0u64; 15];
+        for x in s.iter_mut() {
+            let t0 = crate::rng::rdtsc();
+            for _ in 0..64 {
+                // SAFETY: `v` is the live CR3 (same PML4, same PCID) with
+                // NOFLUSH, so translations and cached TLB state are unchanged.
+                unsafe {
+                    asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags));
+                }
+            }
+            *x = (crate::rng::rdtsc() - t0) / 64;
+        }
+        s.sort_unstable();
+        Some(s[7])
+    }
+
     /// Invalidate `vaddr` on every CPU (local `invlpg` + acknowledged IPI
     /// shootdown). `false` means some CPU may still cache the old translation:
     /// the old frame must then never be released.
@@ -2762,6 +2786,12 @@ pub fn selftest() -> Result<(), &'static str> {
             crate::kprintln!(
                 "[rust-kernel] KPTI selftest ok: shadow tables map only the entry allowlist; CR3 switch live"
             );
+            if let Some(c) = x86_64::cr3_noflush_cycles() {
+                crate::kprintln!(
+                    "[bench] cr3_noflush_reload median={} cyc (KPTI pays 2 per syscall)",
+                    c
+                );
+            }
         }
         Ok(())
     }
