@@ -133,6 +133,7 @@ const SYS_TKILL: u64 = 200;
 const SYS_WAITID: u64 = 247;
 const SYS_SENDFILE: u64 = 40;
 const SYS_COPY_FILE_RANGE: u64 = 326;
+const SYS_SPLICE: u64 = 275;
 const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
@@ -1389,6 +1390,7 @@ impl ProcessContext {
             SYS_WAITID => self.sys_waitid(args.a1, args.a2, args.a3, args.a4),
             SYS_SENDFILE => self.sys_sendfile(args.a1 as usize, args.a2 as usize, args.a3, args.a4),
             SYS_COPY_FILE_RANGE => self.sys_copy_file_range(&args),
+            SYS_SPLICE => self.sys_splice(&args),
             SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
             SYS_GETPPID | SYS_GETPGRP | SYS_SETSID => self.pid,
             SYS_SETPGID | SYS_FLOCK | SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN
@@ -3489,6 +3491,13 @@ impl ProcessContext {
         if args.a6 != 0 {
             return -EINVAL;
         }
+        // Linux resolves both descriptors (EBADF) before reading the
+        // offsets (EFAULT).
+        for fd in [in_fd, out_fd] {
+            if !matches!(self.fds.get(fd), Some(Some(_))) {
+                return -EBADF;
+            }
+        }
         let (in_off, out_off) = match (self.read_loff(in_ptr), self.read_loff(out_ptr)) {
             (Ok(a), Ok(b)) => (a, b),
             (Err(e), _) | (_, Err(e)) => return e,
@@ -3543,6 +3552,121 @@ impl ProcessContext {
                 n as i64
             }
             Err(e) => e,
+        }
+    }
+
+    /// `splice(fd_in, *off_in, fd_out, *off_out, len, flags)`: one side must
+    /// be a pipe (Linux `do_splice`). Pipe bytes are drained only after they
+    /// reach the destination, so a failed write loses nothing. A blocking
+    /// splice from an empty pipe with live writers is retried by `dispatch`.
+    fn sys_splice(&mut self, args: &SyscallArgs) -> i64 {
+        // SPLICE_F_NONBLOCK (2) is honored by the blocking retry in dispatch.
+        let (in_fd, in_ptr, out_fd, out_ptr, len, flags) = (
+            args.a1 as usize,
+            args.a2,
+            args.a3 as usize,
+            args.a4,
+            args.a5,
+            args.a6,
+        );
+        if flags & !0xf != 0 {
+            return -EINVAL;
+        }
+        let (Some(Some(src)), Some(Some(dst))) =
+            (self.fds.get(in_fd).cloned(), self.fds.get(out_fd).cloned())
+        else {
+            return -EBADF;
+        };
+        match (&src, &dst) {
+            (FdEntry::PipeRead(pipe), _) => {
+                if in_ptr != 0 {
+                    return -29; // ESPIPE
+                }
+                if let FdEntry::PipeWrite(o) = &dst {
+                    if out_ptr != 0 {
+                        return -29;
+                    }
+                    if Arc::ptr_eq(pipe, o) {
+                        return -EINVAL;
+                    }
+                }
+                let out_off = match &dst {
+                    FdEntry::File { .. } => match self.read_loff(out_ptr) {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    },
+                    FdEntry::PipeRead(_) => return -EBADF,
+                    _ if out_ptr != 0 => return -29,
+                    _ => None,
+                };
+                if len == 0 {
+                    return 0;
+                }
+                let chunk: Vec<u8> = {
+                    let p = pipe.lock();
+                    if p.data.is_empty() {
+                        return if p.writers == 0 { 0 } else { -EAGAIN };
+                    }
+                    let n = p.data.len().min(len as usize).min(1 << 16);
+                    p.data.iter().take(n).copied().collect()
+                };
+                let wrote = match dst {
+                    FdEntry::File {
+                        path,
+                        offset,
+                        writable: true,
+                    } => {
+                        let at = out_off.unwrap_or(offset);
+                        if let Err(e) = self.buffered_write(&path, at, &chunk) {
+                            return e;
+                        }
+                        if out_ptr != 0 {
+                            if let Err(e) =
+                                self.copy_out(out_ptr, &((at + chunk.len()) as i64).to_le_bytes())
+                            {
+                                return e;
+                            }
+                        } else {
+                            self.set_fd_offset(out_fd, at + chunk.len());
+                        }
+                        chunk.len()
+                    }
+                    FdEntry::File { .. } => return -EBADF,
+                    _ => match self.write_fd(out_fd, &chunk) {
+                        Ok(w) => w,
+                        Err(e) => return e,
+                    },
+                };
+                pipe.lock().data.drain(..wrote);
+                wrote as i64
+            }
+            (_, FdEntry::PipeWrite(_)) => {
+                if out_ptr != 0 {
+                    return -29;
+                }
+                if !matches!(src, FdEntry::File { .. }) {
+                    return -EINVAL;
+                }
+                let in_off = match self.read_loff(in_ptr) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                // A pipe holds at most 16 pages (Linux default pipe size).
+                match self.splice_file(in_fd, in_off, out_fd, None, len.min(1 << 16)) {
+                    Ok((n, in_end, _)) => {
+                        if in_ptr != 0 {
+                            if let Err(e) = self.copy_out(in_ptr, &(in_end as i64).to_le_bytes()) {
+                                return e;
+                            }
+                        } else {
+                            self.set_fd_offset(in_fd, in_end);
+                        }
+                        n as i64
+                    }
+                    Err(e) => e,
+                }
+            }
+            _ => -EINVAL,
         }
     }
 
@@ -4766,27 +4890,36 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         || args.nr == SYS_READ
         || args.nr == SYS_RECVFROM
     {
-        let mut guard = CURRENT_PROC.lock();
+        let mut guard = cur_proc().lock();
         let mut proc_level = None;
         if let Some(proc) = guard.as_mut() {
             const MSG_DONTWAIT: u64 = 0x40;
-            let is_read = args.nr == SYS_READ || args.nr == SYS_RECVFROM || args.nr == SYS_RECVMSG;
-            // recvmsg has (fd, msg, flags); read/recvfrom have (fd, buf, len, flags).
-            let (len_nonzero, rflags) = if args.nr == SYS_RECVMSG {
-                (true, args.a3)
-            } else {
-                (args.a3 != 0, args.a4)
+            let is_read = args.nr == SYS_READ
+                || args.nr == SYS_RECVFROM
+                || args.nr == SYS_RECVMSG
+                || args.nr == SYS_SPLICE;
+            // recvmsg has (fd, msg, flags); splice (fd, off, fd, off, len,
+            // flags); read/recvfrom have (fd, buf, len, flags).
+            let (len_nonzero, rflags) = match args.nr {
+                SYS_RECVMSG => (true, args.a3),
+                SYS_SPLICE => (
+                    args.a5 != 0,
+                    if args.a6 & 2 != 0 { MSG_DONTWAIT } else { 0 },
+                ),
+                _ => (args.a3 != 0, args.a4),
             };
             let retry_read = is_read
                 && len_nonzero
                 && (args.nr == SYS_READ || rflags & MSG_DONTWAIT == 0)
                 && match proc.fds.get(args.a1 as usize) {
-                    Some(Some(FdEntry::PipeRead(pipe))) if args.nr == SYS_READ => {
+                    Some(Some(FdEntry::PipeRead(pipe)))
+                        if args.nr == SYS_READ || args.nr == SYS_SPLICE =>
+                    {
                         let p = pipe.lock();
                         p.data.is_empty() && p.writers != 0 && !p.read_nonblocking
                     }
                     // std's spawn reports exec errors over a SEQPACKET socketpair.
-                    Some(Some(FdEntry::Local(sock))) => {
+                    Some(Some(FdEntry::Local(sock))) if args.nr != SYS_SPLICE => {
                         sock.inbox.lock().is_empty()
                             && sock.peer.strong_count() != 0
                             && !sock.nonblocking.load(core::sync::atomic::Ordering::Relaxed)

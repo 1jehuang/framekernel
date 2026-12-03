@@ -647,6 +647,57 @@ static int snapshot_tree_accept(int via_image) {
     return 0;
 }
 
+/* splice(2) between pipes, files and sockets; copy_file_range checks the
+   descriptors before the offset pointers (EBADF before EFAULT). */
+static int splice_accept(void) {
+    char buf[32];
+    int f = open("/tmp/splice_src", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int g = open("/tmp/splice_dst", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(f >= 0 && g >= 0);
+    CHECK(write(f, "splice-data-0123", 16) == 16);
+    int p[2];
+    CHECK(pipe(p) == 0);
+    /* file -> pipe with an explicit offset: fd offset untouched. */
+    loff_t off = 7;
+    CHECK(splice(f, &off, p[1], NULL, 4, 0) == 4 && off == 11);
+    CHECK(lseek(f, 0, SEEK_CUR) == 16);
+    /* pipe -> file at its fd offset. */
+    CHECK(splice(p[0], NULL, g, NULL, 64, 0) == 4);
+    CHECK(lseek(g, 0, SEEK_CUR) == 4);
+    CHECK(pread(g, buf, 4, 0) == 4 && memcmp(buf, "data", 4) == 0);
+    /* Empty pipe: SPLICE_F_NONBLOCK is EAGAIN; no writers is EOF. */
+    CHECK(raw_err(splice(p[0], NULL, g, NULL, 4, SPLICE_F_NONBLOCK)) == -EAGAIN);
+    /* Offsets on a pipe end are ESPIPE; no pipe at all is EINVAL. */
+    CHECK(raw_err(splice(p[0], &off, g, NULL, 4, 0)) == -ESPIPE);
+    CHECK(raw_err(splice(f, NULL, p[1], &off, 4, 0)) == -ESPIPE);
+    CHECK(raw_err(splice(f, NULL, g, NULL, 4, 0)) == -EINVAL);
+    CHECK(raw_err(splice(p[0], NULL, p[1], NULL, 4, 0)) == -EINVAL);
+    CHECK(raw_err(splice(99, NULL, p[1], NULL, 4, 0)) == -EBADF);
+    CHECK(raw_err(splice(p[0], NULL, g, NULL, 4, 0x100)) == -EINVAL);
+    /* pipe -> read-only file fails and leaves the bytes in the pipe. */
+    int ro = open("/tmp/splice_src", O_RDONLY);
+    CHECK(write(p[1], "keep", 4) == 4);
+    CHECK(raw_err(splice(p[0], NULL, ro, NULL, 4, 0)) == -EBADF);
+    /* pipe -> socket, then the bytes are gone from the pipe. */
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    CHECK(splice(p[0], NULL, sv[0], NULL, 64, 0) == 4);
+    CHECK(read(sv[1], buf, 4) == 4 && memcmp(buf, "keep", 4) == 0);
+    CHECK(raw_err(splice(p[0], NULL, g, NULL, 4, SPLICE_F_NONBLOCK)) == -EAGAIN);
+    close(p[1]);
+    CHECK(splice(p[0], NULL, g, NULL, 4, 0) == 0);
+    /* copy_file_range: EBADF wins over a bad offset pointer. */
+    CHECK(raw_err(syscall(SYS_copy_file_range, 99, (void *)8, g, NULL, 4, 0)) == -EBADF);
+    CHECK(raw_err(syscall(SYS_copy_file_range, f, (void *)8, g, NULL, 4, 0)) == -EFAULT);
+    close(sv[0]);
+    close(sv[1]);
+    close(p[0]);
+    close(ro);
+    close(f);
+    close(g);
+    return 0;
+}
+
 /* preadv/pwritev(2) and AF_UNIX sendmsg/recvmsg with SCM_RIGHTS, MSG_PEEK,
    MSG_DONTWAIT, MSG_CTRUNC, MSG_TRUNC and MSG_CMSG_CLOEXEC; no data or
    rights are lost when the receive buffer faults. */
@@ -1311,6 +1362,7 @@ int main(void) {
     CHECK(snapshot_protnone_accept() == 0);
     CHECK(mmap_fresh_files_accept() == 0);
     CHECK(msg_iov_accept() == 0);
+    CHECK(splice_accept() == 0);
     CHECK(raced_unmap_accept() == 0);
     printf("syscall_accept: PASS\n");
     return 0;
