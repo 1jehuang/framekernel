@@ -969,8 +969,10 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         for (_, mut p) in parked {
             p.proc.close_all_fds();
             paging::switch_pml4(p.proc.task.pml4);
-            teardown_space(&mut p.proc.task, paging::active_pml4());
-            paging::switch_pml4(base);
+            // Resume on `base`: `destroy_user_pml4` refuses the active root,
+            // so resuming on the task's own PML4 leaked every survivor's
+            // address space (and its shared-frame references).
+            teardown_space(&mut p.proc.task, base);
         }
         if cur.task.owns_pml4 {
             // The root exec'd into its own PML4; hand the caller its own back.
