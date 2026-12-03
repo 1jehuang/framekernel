@@ -44,6 +44,17 @@ BOOT_MODE="${BOOT_MODE:-uefi}"
 # Benchmarks must measure an optimized kernel: default to the release profile
 # (RELEASE=0 opts back into the unoptimized dev build for debugging).
 export RELEASE="${RELEASE:-1}"
+# Fail closed on metal: a kernel built for AWS refuses bus mastering if no
+# DMAR/IVRS is found. Only the labeled IOMMU-off perf A/B arm (BIOS_FEATURES
+# containing iommu-off) opts out; anything else must set RK_REQUIRE_IOMMU=0
+# explicitly.
+if [[ "${BIOS_FEATURES:-}" == *iommu-off* ]]; then
+  export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
+  echo "[aws-metal] IOMMU-OFF perf arm (not isolation acceptance)"
+else
+  export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-1}"
+fi
+echo "[aws-metal] RK_REQUIRE_IOMMU=$RK_REQUIRE_IOMMU"
 if [[ "$BOOT_MODE" == "hybrid" ]]; then
   # M6: one GPT image with pMBR GRUB + ESP; AMI boot mode uefi-preferred lets EC2
   # pick UEFI where the instance type supports it and legacy BIOS otherwise.
