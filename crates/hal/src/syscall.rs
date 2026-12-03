@@ -406,7 +406,15 @@ pub(crate) mod x86_64 {
     /// Save the live user FPU/SIMD registers into `fx` (XSAVE64 or FXSAVE64).
     #[inline(always)]
     fn save_live_fx(fx: &mut FxState) {
-        if crate::xstate::enabled() {
+        if crate::xstate::compacted() {
+            // SAFETY: as below; XSAVEC64 writes at most the standard-format
+            // size (compacted is never larger) and the whole 64-byte header.
+            unsafe {
+                asm!("xsavec64 [{a}]", a = in(reg) fx.bytes.as_mut_ptr(),
+                    in("eax") crate::xstate::XCR0_MANAGED as u32, in("edx") 0u32,
+                    options(nostack, preserves_flags));
+            }
+        } else if crate::xstate::enabled() {
             // SAFETY: `fx` is a 64-byte aligned 1024-byte area, large enough for
             // XCR0 = x87|SSE|AVX (checked against CPUID 0xD at boot). XSAVE only
             // writes the area and reads XCR0-enabled register state.
@@ -592,7 +600,13 @@ pub(crate) mod x86_64 {
             "mov r8, rdx",
             "mov eax, {xcr0}",
             "xor edx, edx",
+            "cmp byte ptr [rip + {xsave_on}], {xsavec}",
+            "je 6f",
             "xsave64 [rsp]",
+            "jmp 7f",
+            "6:",
+            "xsavec64 [rsp]",
+            "7:",
             "mov rdx, r8",
             "jmp 5f",
             "4:",
@@ -639,6 +653,7 @@ pub(crate) mod x86_64 {
             xcr0 = const crate::xstate::XCR0_MANAGED,
             fx_bytes = const core::mem::size_of::<FxState>(),
             area = const core::mem::size_of::<FxState>() + 64,
+            xsavec = const crate::xstate::XSAVE_MODE_XSAVEC,
         );
     }
 
@@ -950,7 +965,11 @@ mod tests {
         let xs = t.iter().position(|i| i == "xsave64 [rsp]").unwrap();
         assert!(t[..xs].contains(&"and rsp, -64".to_string()));
         assert!(t[..xs].contains(&"mov [rsp + {fx_bytes}], rax".to_string()));
-        assert_eq!(t[xs + 1], "mov rdx, r8");
+        assert_eq!(t[xs + 1], "jmp 7f");
+        let xc = t.iter().position(|i| i == "xsavec64 [rsp]").unwrap();
+        assert!(xc > xs && xc < save);
+        assert_eq!(t[xc + 1], "7:");
+        assert_eq!(t[xc + 2], "mov rdx, r8");
         for off in (512..576).step_by(8) {
             let z = format!("mov qword ptr [rsp + {off}], 0");
             assert!(t[..xs].contains(&z), "XSAVE header byte {off} not zeroed");

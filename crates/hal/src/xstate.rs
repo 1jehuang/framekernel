@@ -30,7 +30,16 @@ pub const XSAVE_HEADER_OFFSET: usize = 512;
 /// Architectural offset of the AVX (YMM_Hi128) component in standard format.
 pub const XSAVE_AVX_OFFSET: u32 = 576;
 
-/// 1 when CR4.OSXSAVE is set and XCR0 = [`XCR0_MANAGED`] (read by entry asm).
+/// 0: FXSAVE. 1: CR4.OSXSAVE set and XCR0 = [`XCR0_MANAGED`], save with
+/// XSAVE64. 2: as 1, but save with XSAVEC64 (read by entry asm).
+///
+/// XSAVEC (CPUID 0xD.1 EAX[1]) writes the compacted format and skips
+/// components in their init state (no AVX upper halves for a thread that
+/// never touched YMM, no x87 block for SSE-only code), so context switches
+/// and fork move less state. XRSTOR64 accepts both formats (XCOMP_BV[63]),
+/// so the standard-format `FxState::new` image stays valid. XSAVEC has no
+/// "modified" optimization (unlike XSAVEOPT), so it never relies on a save
+/// area still matching the last XRSTOR: every save is self-contained.
 pub(crate) static XSAVE_ON: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// Pure enable decision from CPUID values: leaf 1 ECX, leaf 0xD sub-leaf 0 EAX
@@ -56,6 +65,24 @@ pub fn plan_xcr0(
         return None;
     }
     Some(XCR0_MANAGED)
+}
+
+/// [`XSAVE_ON`] value selecting XSAVEC64 saves.
+pub const XSAVE_MODE_XSAVEC: u8 = 2;
+
+/// Whether saves use the compacted XSAVEC64 form.
+#[inline]
+pub fn compacted() -> bool {
+    XSAVE_ON.load(core::sync::atomic::Ordering::Relaxed) == XSAVE_MODE_XSAVEC
+}
+
+/// Pure save-instruction choice from CPUID 0xD sub-leaf 1 EAX.
+pub fn plan_save_mode(d1_eax: u32) -> u8 {
+    if d1_eax & (1 << 1) != 0 {
+        XSAVE_MODE_XSAVEC
+    } else {
+        1
+    }
 }
 
 /// Whether user YMM state is XSAVE-managed on this CPU.
@@ -112,7 +139,7 @@ pub fn init_cpu(bsp: bool) {
         // CPUID 0xD.0 EBX now reports the area size for the new XCR0.
         let need = __cpuid_count(0xD, 0).ebx as usize;
         assert!(need <= core::mem::size_of::<crate::syscall::FxState>());
-        XSAVE_ON.store(1, Ordering::Release);
+        XSAVE_ON.store(plan_save_mode(__cpuid_count(0xD, 1).eax), Ordering::Release);
     }
 }
 
@@ -121,6 +148,14 @@ mod tests {
     use super::*;
 
     const ECX: u32 = (1 << 26) | (1 << 28);
+
+    #[test]
+    fn xsavec_only_when_cpuid_reports_it() {
+        assert_eq!(plan_save_mode(0b0010), XSAVE_MODE_XSAVEC);
+        assert_eq!(plan_save_mode(0b1111), XSAVE_MODE_XSAVEC);
+        assert_eq!(plan_save_mode(0b0001), 1);
+        assert_eq!(plan_save_mode(0), 1);
+    }
 
     #[test]
     fn enables_avx_only_with_full_support() {

@@ -1216,8 +1216,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     );
                     assert_eq!(status, 0, "XSAVE/AVX state isolation acceptance failed");
                     kprintln!(
-                        "[rust-kernel] xstate acceptance: avx={} fork copies YMM, switch preserves it, exec starts at init",
-                        hal::xstate::enabled()
+                        "[rust-kernel] xstate acceptance: avx={} xsavec={} fork copies YMM, switch preserves it, exec starts at init",
+                        hal::xstate::enabled(),
+                        hal::xstate::compacted()
                     );
                 }
                 if cproc.vfs.read_file("/", "/bin/exec_nopie").is_ok() {
