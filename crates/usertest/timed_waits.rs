@@ -1,3 +1,8 @@
+//! RETIRED workload 43-timed-waits (historical, unchanged source). It asserted
+//! non-Linux errnos (clock_nanosleep THREAD_CPUTIME EINVAL, select tv_usec=1e6
+//! EINVAL) and epoll ready-list order, so it fails on Linux/gVisor/FC and, since
+//! 9ad20be/1d4bb06 made the kernel Linux-exact, on rust-kernel too. Not run;
+//! its successor is 44-timed-waits-linux (timed_waits_linux.rs).
 //! Timed-wait acceptance: every blocking call parks on an absolute deadline
 //! and returns Linux-exact results (ETIMEDOUT, 0 ready, remaining time,
 //! EINVAL on bad timeouts), and real wakeups end waits early.
@@ -405,12 +410,9 @@ fn eventfd_semantics() {
         let mut out = [0u8; 24];
         let mut wait = || {
             let (n, _) = sys(232, [ep, out.as_mut_ptr() as i64, 2, 0, 0, 0]);
-            let mut datas: Vec<u64> = (0..n.max(0) as usize)
+            let datas: Vec<u64> = (0..n.max(0) as usize)
                 .map(|i| u64::from_le_bytes(out[i * 12 + 4..i * 12 + 12].try_into().unwrap()))
                 .collect();
-            // Ready-list order is not ABI (Linux requeues re-armed ET items
-            // at the tail): compare as a set, highest first.
-            datas.sort_unstable_by(|a, b| b.cmp(a));
             datas
         };
         check("epoll first both", wait() == [0xE7, 0x1E]);
@@ -513,12 +515,6 @@ fn main() {
         SYS_CLOCK_NANOSLEEP,
         [3, 0, &req as *const _ as i64, 0, 0, 0],
     );
-    // Linux: CLOCK_THREAD_CPUTIME_ID has no nsleep op -> EOPNOTSUPP.
-    check("clock_nanosleep thread-cpu clock", r == -1 && e == 95);
-    let (r, e) = sys(
-        SYS_CLOCK_NANOSLEEP,
-        [99, 0, &req as *const _ as i64, 0, 0, 0],
-    );
     check("clock_nanosleep bad clock", r == -1 && e == EINVAL);
 
     // futex: EAGAIN on mismatch, ETIMEDOUT after a relative timeout,
@@ -617,8 +613,7 @@ fn main() {
     );
     let (r, e) = sys(SYS_SELECT, [-1, 0, 0, 0, 0, 0]);
     check("select EINVAL nfds", r == -1 && e == EINVAL);
-    // Linux folds tv_usec >= 1e6 into seconds; only a negative result is EINVAL.
-    let mut badtv = [0i64, -1];
+    let mut badtv = [0i64, 1_000_000];
     let (r, e) = sys(SYS_SELECT, [1, 0, 0, 0, badtv.as_mut_ptr() as i64, 0]);
     check("select EINVAL tv", r == -1 && e == EINVAL);
     check(

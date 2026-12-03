@@ -56,6 +56,12 @@ def baselines(paths):
     return data
 
 
+# Retired workloads: historical rows stay readable but are labeled, never compared.
+RETIRED = {
+    "scripted_43-timed-waits": "RETIRED: rk-only, invalid on Linux (non-Linux errno asserts); see 44-timed-waits-linux",
+}
+
+
 def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
@@ -67,7 +73,7 @@ def main():
     hdr = ["workload", "rust-kernel"] + [n for _, n in systems] + [f"{n}/rk" for _, n in systems]
     print("| " + " | ".join(hdr) + " |")
     print("|" + "---|" * len(hdr))
-    for w in names:
+    for w in [n for n in names if n not in RETIRED]:
         label = GUEST_LABEL.get(w, w.removeprefix("scripted_"))
         rk = g.get(label)
         row = [w, f"{rk[0]:.1f} ({rk[1]})" if rk else "-"]
@@ -78,6 +84,10 @@ def main():
             row.append(f"{med:.1f} ({len(xs)})" if xs else "-")
             ratios.append(f"{med / rk[0]:.2f}" if xs and rk else "-")
         print("| " + " | ".join(row + ratios) + " |")
+    for w, note in RETIRED.items():
+        rk = g.get(w.removeprefix("scripted_"))
+        if rk or any(w in b[t] for t, _ in systems):
+            print(f"\n{w}: {note}" + (f" (rk median {rk[0]:.1f} ms, n={rk[1]})" if rk else ""))
 
 
 if __name__ == "__main__":

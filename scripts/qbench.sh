@@ -59,7 +59,7 @@ for l in sys.stdin:
   # a page when fault-around timing touches a new page of a live file.
   # Keys include label= so the two cargo test fixtures differ. The first
   # sample is warm-up (lazy cache fills/sweeps); repeats 2.. must be flat.
-  leaks=$(grep -a '^\[workload\] \(/bin/\(lld-wrap\|concurrency_probe\|realloc_probe\|timed_waits\) \|/bin/cargo \(build\|test\) \)' "$OUT/qb-$tag.serial.log" | awk '{match($0,/frames_in_use=[0-9]+/); f=substr($0,RSTART+14,RLENGTH-14)+0; if(match($0,/shared_ro=[0-9]+/)) f-=substr($0,RSTART+10,RLENGTH-10); l=""; if(match($0,/label=[^ ]*/)) l=substr($0,RSTART+6,RLENGTH-6); k=$2" "$3"/"l; n[k]++; if(n[k]>2 && f!=last[k]) printf "%s +%d ", k, f-last[k]; last[k]=f}')
+  leaks=$(grep -a '^\[workload\] \(/bin/\(lld-wrap\|concurrency_probe\|realloc_probe\|timed_waits_linux\) \|/bin/cargo \(build\|test\) \)' "$OUT/qb-$tag.serial.log" | awk '{match($0,/frames_in_use=[0-9]+/); f=substr($0,RSTART+14,RLENGTH-14)+0; if(match($0,/shared_ro=[0-9]+/)) f-=substr($0,RSTART+10,RLENGTH-10); l=""; if(match($0,/label=[^ ]*/)) l=substr($0,RSTART+6,RLENGTH-6); k=$2" "$3"/"l; n[k]++; if(n[k]>2 && f!=last[k]) printf "%s +%d ", k, f-last[k]; last[k]=f}')
   if [[ -n "$leaks" ]]; then echo "== $R FRAME LEAK across repeats: $leaks"; fail=1; fi
   # The shared_ro cache must never more than double (floor 4096 entries, +64
   # slack) across one workload: the auto-sweep bound. Repeats must be flat.

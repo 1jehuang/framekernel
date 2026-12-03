@@ -80,9 +80,11 @@ copy_shared_deps "$STAGE/bin/concurrency_probe"
 "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/realloc_probe.rs" \
   -C linker=/usr/bin/gcc -o "$STAGE/bin/realloc_probe"
 copy_shared_deps "$STAGE/bin/realloc_probe"
-"$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/timed_waits.rs" \
-  -C linker=/usr/bin/gcc -o "$STAGE/bin/timed_waits"
-copy_shared_deps "$STAGE/bin/timed_waits"
+# 43-timed-waits (timed_waits.rs) is retired: it asserted non-Linux semantics.
+# Its Linux-exact successor is a new workload id, 44-timed-waits-linux.
+"$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/timed_waits_linux.rs" \
+  -C linker=/usr/bin/gcc -o "$STAGE/bin/timed_waits_linux"
+copy_shared_deps "$STAGE/bin/timed_waits_linux"
 "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/lld_wrap.rs" \
   -C linker=/usr/bin/gcc -o "$STAGE/bin/lld-wrap"
 copy_shared_deps "$STAGE/bin/lld-wrap"
@@ -90,7 +92,7 @@ copy_shared_deps "$STAGE/bin/lld-wrap"
 mkdir -p "$STAGE/workspace/acceptance.d"
 printf '%s\n' /workspace /bin/lld-wrap --version > "$STAGE/workspace/acceptance.d/45-lld-wrap.run"
 printf '%s\n' /workspace /bin/realloc_probe > "$STAGE/workspace/acceptance.d/42-realloc.run"
-printf '%s\n' /workspace /bin/timed_waits > "$STAGE/workspace/acceptance.d/43-timed-waits.run"
+printf '%s\n' /workspace /bin/timed_waits_linux > "$STAGE/workspace/acceptance.d/44-timed-waits-linux.run"
 printf '%s\n' /workspace /bin/concurrency_probe /workspace/concurrency-result.txt \
   > "$STAGE/workspace/acceptance.d/40-concurrency.run"
 printf '%s\n' /workspace/concurrency-result.txt /workspace/concurrency-result.expected \
