@@ -38,13 +38,29 @@ struct Blocked {
 /// Default time slice before a CPU-bound task is preempted.
 pub const SLICE_NS: u64 = 4_000_000;
 
-#[derive(Default)]
 pub struct RunQueue {
     ready: VecDeque<TaskKey>,
     blocked: BTreeMap<TaskKey, Blocked>,
     /// Active CPU charged per task, in TSC-derived nanoseconds.
     cpu_ns: BTreeMap<TaskKey, u64>,
-    current: Option<(TaskKey, u64)>,
+    /// Per-CPU running task and the time it was dispatched.
+    current: [Option<(TaskKey, u64)>; NCPU],
+}
+
+/// CPUs the scheduler tracks (matches `hal::percpu::MAX_CPUS`).
+pub const NCPU: usize = hal::percpu::MAX_CPUS;
+
+/// The calling CPU (always 0 in host tests).
+#[inline]
+fn this_cpu() -> usize {
+    #[cfg(test)]
+    {
+        0
+    }
+    #[cfg(not(test))]
+    {
+        hal::percpu::cpu_id()
+    }
 }
 
 impl RunQueue {
@@ -53,14 +69,14 @@ impl RunQueue {
             ready: VecDeque::new(),
             blocked: BTreeMap::new(),
             cpu_ns: BTreeMap::new(),
-            current: None,
+            current: [None; NCPU],
         }
     }
 
     /// Make a new or woken task runnable (idempotent).
     pub fn enqueue(&mut self, t: TaskKey) {
         self.blocked.remove(&t);
-        if !self.ready.contains(&t) && self.current.map(|c| c.0) != Some(t) {
+        if !self.ready.contains(&t) && !self.is_running(t) {
             self.ready.push_back(t);
         }
     }
@@ -129,14 +145,21 @@ impl RunQueue {
     pub fn remove(&mut self, t: TaskKey) {
         self.ready.retain(|x| *x != t);
         self.blocked.remove(&t);
-        if self.current.map(|c| c.0) == Some(t) {
-            self.current = None;
+        for c in self.current.iter_mut() {
+            if c.map(|c| c.0) == Some(t) {
+                *c = None;
+            }
         }
     }
 
+    /// True if `t` is the running task of some CPU.
+    pub fn is_running(&self, t: TaskKey) -> bool {
+        self.current.iter().any(|c| c.map(|c| c.0) == Some(t))
+    }
+
     /// Stop charging the running task at `now_ns` and requeue it if still runnable.
-    fn put_current(&mut self, now_ns: u64) {
-        if let Some((t, since)) = self.current.take() {
+    fn put_current(&mut self, cpu: usize, now_ns: u64) {
+        if let Some((t, since)) = self.current[cpu].take() {
             *self.cpu_ns.entry(t).or_default() += now_ns.saturating_sub(since);
             if !self.blocked.contains_key(&t) {
                 self.ready.push_back(t);
@@ -147,17 +170,39 @@ impl RunQueue {
     /// Pick the next task to run at `now_ns`. The previous current task
     /// (if still runnable) goes to the back: round-robin.
     pub fn pick_next(&mut self, now_ns: u64) -> Option<TaskKey> {
+        self.pick_next_on(this_cpu(), now_ns)
+    }
+
+    /// [`Self::pick_next`] for CPU `cpu`.
+    pub fn pick_next_on(&mut self, cpu: usize, now_ns: u64) -> Option<TaskKey> {
         self.expire(now_ns);
-        self.put_current(now_ns);
+        self.put_current(cpu, now_ns);
         let t = self.ready.pop_front()?;
-        self.current = Some((t, now_ns));
+        self.current[cpu] = Some((t, now_ns));
         Some(t)
+    }
+
+    /// Give up CPU `cpu` without picking (it goes idle); the task is
+    /// requeued unless blocked.
+    pub fn release_on(&mut self, cpu: usize, now_ns: u64) {
+        self.put_current(cpu, now_ns);
+    }
+
+    /// CPUs in `0..online` with no running task (resched IPI targets when
+    /// work is queued).
+    pub fn idle_cpus(&self, online: usize) -> impl Iterator<Item = usize> + '_ {
+        (0..online.min(NCPU)).filter(|c| self.current[*c].is_none())
     }
 
     /// Timer tick: true if the current task used its slice and others wait.
     pub fn should_preempt(&mut self, now_ns: u64) -> bool {
+        self.should_preempt_on(this_cpu(), now_ns)
+    }
+
+    /// [`Self::should_preempt`] for CPU `cpu`.
+    pub fn should_preempt_on(&mut self, cpu: usize, now_ns: u64) -> bool {
         self.expire(now_ns);
-        match self.current {
+        match self.current[cpu] {
             Some((_, since)) => !self.ready.is_empty() && now_ns.saturating_sub(since) >= SLICE_NS,
             None => !self.ready.is_empty(),
         }
@@ -165,14 +210,18 @@ impl RunQueue {
 
     /// Charge the running task up to `now_ns` without switching (accounting reads).
     pub fn charge(&mut self, now_ns: u64) {
-        if let Some((t, since)) = self.current.as_mut() {
+        for (t, since) in self.current.iter_mut().flatten() {
             *self.cpu_ns.entry(*t).or_default() += now_ns.saturating_sub(*since);
             *since = now_ns;
         }
     }
 
+    /// The calling CPU's running task.
     pub fn current(&self) -> Option<TaskKey> {
-        self.current.map(|c| c.0)
+        self.current_on(this_cpu())
+    }
+    pub fn current_on(&self, cpu: usize) -> Option<TaskKey> {
+        self.current[cpu].map(|c| c.0)
     }
     pub fn cpu_ns(&self, t: TaskKey) -> u64 {
         self.cpu_ns.get(&t).copied().unwrap_or(0)
@@ -279,5 +328,30 @@ mod tests {
         rq.remove((1, 1));
         assert_eq!(rq.pick_next(6), None);
         assert_eq!(rq.cpu_ns((1, 1)), 5);
+    }
+
+    #[test]
+    fn per_cpu_current_runs_distinct_tasks_concurrently() {
+        let mut rq = RunQueue::new();
+        rq.enqueue((1, 0));
+        rq.enqueue((2, 0));
+        rq.enqueue((3, 0));
+        assert_eq!(rq.pick_next_on(0, 0), Some((1, 0)));
+        assert_eq!(rq.pick_next_on(1, 0), Some((2, 0)));
+        // A running task is never queued twice (no double dispatch).
+        rq.enqueue((1, 0));
+        rq.enqueue((2, 0));
+        assert_eq!(rq.runnable(), 1);
+        assert_eq!(rq.idle_cpus(4).collect::<Vec<_>>(), [2, 3]);
+        assert!(!rq.should_preempt_on(1, SLICE_NS - 1));
+        assert!(rq.should_preempt_on(1, SLICE_NS));
+        assert_eq!(rq.pick_next_on(1, SLICE_NS), Some((3, 0)));
+        assert_eq!(rq.current_on(0), Some((1, 0)));
+        rq.block((1, 0), &[WaitOn::Sleep], None);
+        rq.release_on(0, 2 * SLICE_NS);
+        assert_eq!(rq.current_on(0), None);
+        assert_eq!(rq.pick_next_on(0, 2 * SLICE_NS), Some((2, 0)));
+        assert_eq!(rq.cpu_ns((1, 0)), 2 * SLICE_NS);
+        assert_eq!(rq.cpu_ns((2, 0)), SLICE_NS);
     }
 }
