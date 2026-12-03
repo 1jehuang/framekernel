@@ -278,6 +278,25 @@ int main(void) {
         unsigned long want = 0;
         for (int d = 1; d <= 1024; d++) want += (unsigned long)(long)(char)d;
         CHECK(stack_dive(1024) == want);  // ~4 MiB of stack, demand-zero
+        CHECK(rl.rlim_max == RLIM_INFINITY);
+        struct rlimit bad = {2, 1}, small = {1UL << 20, RLIM_INFINITY}, got;
+        CHECK(raw_err(syscall(SYS_prlimit64, 0, RLIMIT_STACK, &bad, NULL)) == -EINVAL);
+        CHECK(raw_err(syscall(SYS_prlimit64, 0, 99, NULL, &got)) == -EINVAL);
+        CHECK(raw_err(syscall(SYS_prlimit64, 0x7ffffff, RLIMIT_STACK, NULL, &got)) == -ESRCH);
+        /* Beyond RLIMIT_STACK the grow-down fault is SIGSEGV, not growth. */
+        pid_t sc = fork();
+        if (sc == 0) {
+            if (setrlimit(RLIMIT_STACK, &small) != 0) _exit(3);
+            if (getrlimit(RLIMIT_STACK, &got) != 0 || got.rlim_cur != 1UL << 20) _exit(4);
+            stack_dive(1800);  /* ~7 MiB: past the parent's 4 MiB, under 8 */
+            _exit(5);
+        }
+        int sst;
+        CHECK(waitpid(sc, &sst, 0) == sc && WIFSIGNALED(sst) && WTERMSIG(sst) == SIGSEGV);
+        /* prlimit64 swaps atomically and the limit is inherited by fork. */
+        CHECK(syscall(SYS_prlimit64, 0, RLIMIT_STACK, &small, &got) == 0 && got.rlim_cur == 8UL << 20);
+        CHECK(getrlimit(RLIMIT_STACK, &got) == 0 && got.rlim_cur == 1UL << 20);
+        CHECK(setrlimit(RLIMIT_STACK, &rl) == 0);
     }
 
     {
