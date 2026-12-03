@@ -311,6 +311,8 @@ pub extern "sysv64" fn bios_main(magic: u32, mbi: u64) -> ! {
     hal::serial::early_marker("[rk-early] C: LAPIC mode recorded, parsing MBI\n");
     let info = parse_mbi(mbi);
     hal::serial::early_marker("[rk-early] D: MBI parsed, probing ACPI SPCR/PCI\n");
+    // Same as boot-uefi: the IOMMU driver finds DMAR/IVRS via this RSDP.
+    hal::iommu::set_rsdp(info.rsdp_addr.unwrap_or(0));
     if let Some(u) = hal::serial::probe_console(info.rsdp_addr) {
         kprintln!(
             "[rust-kernel] MMIO console uart at {:#x} stride {}",
