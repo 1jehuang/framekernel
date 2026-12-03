@@ -48,6 +48,10 @@ for l in sys.stdin:
   if not m or int(m[2])<2: continue
   ex=' '.join(re.findall(r'(?:idle~|switches|preempts)=\S+',l))
   print(f'   {m[1]:<24} med/min/max/user/sys/fault', ' '.join(f'{int(x)/1e6:.1f}' for x in m.groups()[2:]),'Mcyc',ex)"
+  # Frame-leak gate: workloads that keep no tmpfs output must return every
+  # frame between repeats (fe532dd leaked ~908 frames per root execve).
+  leaks=$(grep -a '^\[workload\] /bin/\(lld-wrap\|concurrency_probe\|realloc_probe\|timed_waits\) ' "$OUT/qb-$tag.serial.log" | awk '{match($0,/frames_in_use=[0-9]+/); f=substr($0,RSTART+14,RLENGTH-14)+0; if(($2) in last && f!=last[$2]) printf "%s +%d ", $2, f-last[$2]; last[$2]=f}')
+  if [[ -n "$leaks" ]]; then echo "== $R FRAME LEAK across repeats: $leaks"; fail=1; fi
   rm -rf "$RUN"
 done
 exit $fail

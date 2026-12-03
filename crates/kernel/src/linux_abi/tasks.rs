@@ -261,6 +261,17 @@ fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
     }
 }
 
+/// Start a scheduler session for `proc` while its own (caller) PML4 is still
+/// active. `execve` must call this before switching to the new image's PML4:
+/// otherwise `ensure_session` would record the new PML4 as the session base,
+/// the root's exit would tear down the active space as both "own" and "base",
+/// and the caller's original image would be unloaded under the wrong CR3
+/// (leaking its frames).
+pub(super) fn begin_session(proc: &mut ProcessContext) {
+    let mut s = SCHED.lock();
+    ensure_session(proc, &mut s);
+}
+
 pub(super) fn with_session<R>(f: impl FnOnce(&mut ProcessContext, &mut Sched) -> R) -> Option<R> {
     let mut g = CURRENT_PROC.lock();
     let proc = g.as_mut()?;

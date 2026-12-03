@@ -4902,6 +4902,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
         set_current_process(parent);
         return SyscallAction::Return(-EAGAIN);
     }
+    tasks::begin_session(&mut parent);
     let parent_pml4 = paging::active_pml4();
     let Some(child_pml4) = paging::create_user_pml4() else {
         set_current_process(parent);
