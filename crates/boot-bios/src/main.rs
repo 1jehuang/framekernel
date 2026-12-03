@@ -34,11 +34,20 @@ _start32:
     mov esi, ebx
     mov esp, offset BIOS_BOOT_STACK_TOP
 
-    // PML4[0] -> PDPT
-    mov eax, offset BIOS_PDPT
+    // PML4[0..64] -> 64 contiguous PDPTs (identity 0..64 TiB with 1 GiB pages).
+    // Firmware may place 64-bit PCI BARs far above RAM (SeaBIOS with >4 GiB RAM
+    // uses e.g. 0xe00_0000_0000), so the map must cover the full physical space.
+    xor ecx, ecx
+8:
+    mov eax, ecx
+    shl eax, 12
+    add eax, offset BIOS_PDPT
     or eax, 0x3
-    mov dword ptr [BIOS_PML4], eax
-    mov dword ptr [BIOS_PML4 + 4], 0
+    mov dword ptr [BIOS_PML4 + ecx*8], eax
+    mov dword ptr [BIOS_PML4 + ecx*8 + 4], 0
+    inc ecx
+    cmp ecx, 64
+    jne 8b
 
     // CPUID 0x80000001.EDX[26] = 1 GiB pages
     push edi
@@ -50,7 +59,7 @@ _start32:
     test edx, (1 << 26)
     jz 2f
 
-    // 512 x 1 GiB identity pages (0..512 GiB)
+    // 64 x 512 x 1 GiB identity pages (0..64 TiB)
     xor ecx, ecx
 1:
     mov eax, ecx
@@ -61,7 +70,7 @@ _start32:
     mov dword ptr [BIOS_PDPT + ecx*8], eax
     mov dword ptr [BIOS_PDPT + ecx*8 + 4], edx
     inc ecx
-    cmp ecx, 512
+    cmp ecx, 32768
     jne 1b
     // 3..4 GiB is the PCI/LAPIC/IOAPIC MMIO hole: map it UC (PCD|PWT).
     // Legacy BIOS MTRRs need not cover it, and WB-cached LAPIC ICR writes
@@ -154,7 +163,7 @@ bios_gdt_ptr:
 BIOS_PML4:
     .skip 4096
 BIOS_PDPT:
-    .skip 4096
+    .skip 4096 * 64
 BIOS_PDS:
     .skip 4096 * 4
     .balign 16

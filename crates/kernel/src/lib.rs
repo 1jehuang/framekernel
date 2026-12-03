@@ -696,7 +696,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
 
     // M3i: Execute real rustc-compiled x86_64-unknown-linux-musl ELF64 in Ring 3
     // Exercises getrandom(2), CoW VFS openat/write/lseek/read/close, pipe2(2), and brk(2).
-    #[cfg(target_os = "uefi")]
+    #[cfg(any(target_os = "uefi", target_os = "none"))]
     {
         static USERTEST_ELF: &[u8] = include_bytes!("../../../target/usertest-hello.elf");
         let loaded = elf::load_elf64(USERTEST_ELF).expect("M3i: failed to load usertest ELF64");
