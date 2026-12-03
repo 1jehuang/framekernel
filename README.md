@@ -95,19 +95,19 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
     | lld-wrap --version (45) | 22.6 [22.4-23.2] | 22.5 [22.3-23.1] | 8.5 [8.3-9.2] |
 
     VT-d translation costs no measurable time on these workloads (on/off medians within 0.1%). The guest is 2.6x to 6.2x slower than Linux on the compile workloads and 2.4x faster on the concurrency probe. These numbers cover one instance per configuration and are not a general speed claim.
-  - **Release-kernel data point** (18e58a8, `build profile: release`, IOMMU on, `c7i.metal-24xl` legacy BIOS; AL2023 baseline from the 2d3bdf9 round on the same instance type and the same `rustc-rootfs.tar`, 1 CPU; n=7 after 1 warm-up; median [min-max] ms; guest per-workload split from the end-of-run `[bench-summary]` line):
+  - **Release-kernel data point** (821d7dd, `build profile: release`, IOMMU + ENA verdict gating on, `c7i.metal-24xl` legacy BIOS; AL2023 baseline from the 2d3bdf9 round on the same instance type and the same `rustc-rootfs.tar`, 1 CPU; n=7 after 1 warm-up; median [min-max] ms; guest per-workload split from the end-of-run `[bench-summary]` line):
 
     | Workload | rust-kernel | guest user / syscall / fault ms | AL2023 |
     |---|---|---|---|
-    | rustc std_app.rs (compile+link) | 104.1 [103.9-107.2] | 85.9 / 6.6 / 10.0 | 68.8 [63.0-74.6] |
-    | cargo build | 219.7 [219.0-220.3] | 155.0 / 35.9 / 27.2 | 131.1 [130.1-133.3] |
-    | cargo test (20) | 442.1 [441.6-442.4] | 311.7 / 74.7 / 54.0 | 242.1 [241.8-243.1] |
-    | cargo vendor test (30) | 1829.3 [1828.3-1830.1] | 1568.7 / 143.7 / 114.9 | 1503.6 [1501.9-1505.0] |
-    | cargo proc-macro (35) | 215.3 [214.9-215.7] | 153.6 / 35.5 / 24.7 | 134.2 [133.5-136.0] |
-    | concurrency probe (40) | 20.4 [20.4-20.5] | 16.9 / 2.7 / 0.1 | 84.0 [81.6-196.5] |
-    | lld-wrap --version (45) | 11.0 [10.9-11.5] | 8.3 / 1.0 / 1.1 | 8.4 [8.2-9.0] |
+    | rustc std_app.rs (compile+link) | 102.8 [102.6-105.9] | 85.1 / 6.5 / 9.9 | 68.8 [63.0-74.6] |
+    | cargo build | 213.7 [213.5-214.5] | 151.3 / 34.5 / 26.4 | 131.1 [130.1-133.3] |
+    | cargo test (20) | 433.3 [433.0-433.8] | 306.6 / 72.7 / 52.5 | 242.1 [241.8-243.1] |
+    | cargo vendor test (30) | 1809.7 [1808.2-1810.5] | 1558.9 / 136.9 / 111.8 | 1503.6 [1501.9-1505.0] |
+    | cargo proc-macro (35) | 211.4 [211.1-211.8] | 151.4 / 34.3 / 24.1 | 134.2 [133.5-136.0] |
+    | concurrency probe (40) | 21.9 [21.8-21.9] | 16.4 / 4.6 / 0.1 | 84.0 [81.6-196.5] |
+    | lld-wrap --version (45) | 11.1 [10.9-11.5] | 8.4 / 1.0 / 1.1 | 8.4 [8.2-9.0] |
 
-    The release guest is 1.2x to 1.8x slower than Linux on the compile workloads and 4.1x faster on the concurrency probe. Most of the gap is user-mode time. One instance per configuration; not a general speed claim.
+    The release guest is 1.2x to 1.8x slower than Linux on the compile workloads and 3.8x faster on the concurrency probe. Versus the previous 18e58a8 point, compile workloads are 1-3% faster; the concurrency probe is 7% slower (syscall 2.7 -> 4.6 ms). End-of-run verdict: VT-d attached=3, dma_ledger=96/4096, nvme_ok=2, ENA IMDS + internet HTTP ok. Most of the gap is user-mode time. One instance per configuration; not a general speed claim.
 - [ ] Run matched repeated compile/link/run, Cargo and Jcode benchmarks with identical inputs, toolchains, cache states and timing boundaries, calibrated clocks, sample counts and variability. Measure gVisor/Firecracker separately before claiming ratios.
 
 ### Security Model: What Is Ruled Out (and What Remains)
