@@ -26,10 +26,15 @@ pub enum VfsError {
     IsDir,
     NotDir,
     InvalidPath,
+    /// A component exceeds `NAME_MAX` (255 bytes): ENAMETOOLONG, as on Linux.
+    NameTooLong,
     QuotaExceeded,
     /// The name is a socket inode: `open` is ENXIO, as on Linux.
     IsSocket,
 }
+
+/// Linux `NAME_MAX`: the longest single path component, in bytes.
+pub const NAME_MAX: usize = 255;
 
 impl VfsError {
     /// Convert to negative Linux x86_64 errno.
@@ -42,6 +47,7 @@ impl VfsError {
             Self::NotDir => -20,        // -ENOTDIR
             Self::IsDir => -21,         // -EISDIR
             Self::InvalidPath => -22,   // -EINVAL
+            Self::NameTooLong => -36,   // -ENAMETOOLONG
             Self::QuotaExceeded => -28, // -ENOSPC
             Self::IsSocket => -6,       // -ENXIO
         }
@@ -236,9 +242,18 @@ impl VfsState {
 
     /// Normalize a path relative to `cwd`, strictly clamping `..` at `/`.
     /// Guarantees the resolved path always starts with `/` and can never escape root.
+    ///
+    /// Linux errno parity: an empty path is ENOENT and any component longer
+    /// than `NAME_MAX` is ENAMETOOLONG, even if a later `..` would cancel it.
     pub fn normalize_path(cwd: &str, raw: &str) -> Result<String, VfsError> {
-        if raw.is_empty() || raw.contains('\0') {
+        if raw.is_empty() {
+            return Err(VfsError::NotFound);
+        }
+        if raw.contains('\0') {
             return Err(VfsError::InvalidPath);
+        }
+        if raw.split('/').any(|seg| seg.len() > NAME_MAX) {
+            return Err(VfsError::NameTooLong);
         }
         let mut parts: Vec<&str> = Vec::new();
         if !raw.starts_with('/') {
@@ -925,6 +940,49 @@ mod tests {
         assert_eq!(CowVfs::normalize_path("/", "../../..").unwrap(), "/");
     }
 
+    /// Exhaustive bounded model check of the production `normalize_path`:
+    /// every raw path up to 7 bytes over the hostile alphabet `/ . a`, against
+    /// several canonical cwds / dirfd bases.
+    #[test]
+    fn normalize_path_contained_exhaustive() {
+        let alphabet = [b'/', b'.', b'a'];
+        let bases = ["/", "/workspace", "/workspace/a/b", "/a"];
+        let mut raw = Vec::new();
+        for len in 0..=7u32 {
+            for mut n in 0..3usize.pow(len) {
+                raw.clear();
+                for _ in 0..len {
+                    raw.push(alphabet[n % 3]);
+                    n /= 3;
+                }
+                let raw = core::str::from_utf8(&raw).unwrap();
+                for base in bases {
+                    proof_support::check_normalize(base, raw);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_path_linux_errnos() {
+        let long = "x".repeat(NAME_MAX + 1);
+        let ok = "x".repeat(NAME_MAX);
+        assert_eq!(CowVfs::normalize_path("/", "").unwrap_err().to_errno(), -2);
+        assert_eq!(
+            CowVfs::normalize_path("/", &long).unwrap_err().to_errno(),
+            -36
+        );
+        // Linux rejects the long component before `..` can cancel it.
+        let cancelled = alloc::format!("/{long}/..");
+        assert_eq!(
+            CowVfs::normalize_path("/", &cancelled)
+                .unwrap_err()
+                .to_errno(),
+            -36
+        );
+        assert!(CowVfs::normalize_path("/", &ok).is_ok());
+    }
+
     #[test]
     fn cow_fork_and_rollback_are_isolated() {
         let mut parent = CowVfs::new(1024 * 1024);
@@ -1048,5 +1106,88 @@ mod tests {
             &*vfs.read_file("/", "/proc/self/vfs_diff").unwrap(),
             b"R 0 /workspace/lib.rs\n"
         );
+    }
+}
+
+/// Shared containment oracle for the host exhaustive test and the Kani
+/// harness. Both call the production `VfsState::normalize_path`.
+#[cfg(any(test, kani))]
+mod proof_support {
+    use super::{NAME_MAX, VfsState};
+
+    /// Postconditions of `normalize_path(base, raw)` for a canonical `base`
+    /// (a cwd or a dirfd's path):
+    /// 1. the result is absolute and canonical: starts with `/`, has no empty,
+    ///    `.` or `..` component and no trailing slash, so no later lookup can
+    ///    walk above the tenant's namespace root `/`;
+    /// 2. it is a fixed point (normalizing it again changes nothing);
+    /// 3. a relative path without `..` stays under `base` (dirfd containment);
+    ///    an absolute path ignores `base` entirely.
+    pub(super) fn check_normalize(base: &str, raw: &str) {
+        match VfsState::normalize_path(base, raw) {
+            Ok(out) => {
+                assert!(out.starts_with('/'));
+                if out != "/" {
+                    assert!(!out.ends_with('/'));
+                    for seg in out[1..].split('/') {
+                        assert!(!seg.is_empty() && seg != "." && seg != "..");
+                        assert!(seg.len() <= NAME_MAX);
+                    }
+                }
+                assert_eq!(VfsState::normalize_path("/", &out).as_deref(), Ok(&*out));
+                assert_eq!(VfsState::normalize_path(base, &out).as_deref(), Ok(&*out));
+                let has_dotdot = raw.split('/').any(|s| s == "..");
+                if !raw.starts_with('/') && !has_dotdot {
+                    assert!(
+                        out == base
+                            || (out.starts_with(base)
+                                && (base == "/" || out.as_bytes()[base.len()] == b'/'))
+                    );
+                }
+                if raw.starts_with('/') {
+                    assert_eq!(
+                        VfsState::normalize_path("/elsewhere", raw).as_deref(),
+                        Ok(&*out)
+                    );
+                }
+            }
+            Err(e) => {
+                assert!(
+                    raw.is_empty()
+                        || raw.contains('\0')
+                        || raw.split('/').any(|s| s.len() > NAME_MAX),
+                    "unexpected {e:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    /// Proof (P1.1): for every raw path of up to 6 arbitrary bytes drawn from
+    /// the hostile alphabet `/ . a \0` and every canonical base among `/`,
+    /// `/w`, `/w/a`, production `normalize_path` yields a canonical absolute
+    /// path that cannot name anything above the tenant root, is idempotent,
+    /// and keeps `..`-free relative `*at` lookups under their dirfd.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_normalize_path_contained() {
+        const N: usize = 6;
+        let len: usize = kani::any();
+        kani::assume(len <= N);
+        let mut bytes = [0u8; N];
+        for b in bytes.iter_mut() {
+            let c: u8 = kani::any();
+            kani::assume(c == b'/' || c == b'.' || c == b'a' || c == 0);
+            *b = c;
+        }
+        let raw = core::str::from_utf8(&bytes[..len]).unwrap();
+        let base = match kani::any::<u8>() % 3 {
+            0 => "/",
+            1 => "/w",
+            _ => "/w/a",
+        };
+        super::proof_support::check_normalize(base, raw);
     }
 }
