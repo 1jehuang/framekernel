@@ -77,7 +77,9 @@ copy_shared_deps "$STAGE/bin/concurrency_probe"
 "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/lld_wrap.rs" \
   -C linker=/usr/bin/gcc -o "$STAGE/bin/lld-wrap"
 copy_shared_deps "$STAGE/bin/lld-wrap"
+# The Jcode build links proc-macros through lld-wrap, which execve()s in place.
 mkdir -p "$STAGE/workspace/acceptance.d"
+printf '%s\n' /workspace /bin/lld-wrap --version > "$STAGE/workspace/acceptance.d/45-lld-wrap.run"
 printf '%s\n' /workspace /bin/concurrency_probe /workspace/concurrency-result.txt \
   > "$STAGE/workspace/acceptance.d/40-concurrency.run"
 printf '%s\n' /workspace/concurrency-result.txt /workspace/concurrency-result.expected \

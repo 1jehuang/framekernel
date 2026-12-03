@@ -2163,10 +2163,13 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
         .find(|v| cr2 >= v.start && cr2 < v.end)
     else {
         hal::kprintln!(
-            "[pf-diag] pid={} cr2={:#x} no vma; nvmas={}",
+            "[pf-diag] pid={} exe={} cr2={:#x} no vma; nvmas={} mmap_next={:#x} brk={:#x}",
             proc.pid,
+            proc.exe,
             cr2,
-            proc.vmas.len()
+            proc.vmas.len(),
+            proc.mmap_next,
+            proc.brk_cur
         );
         for v in proc.vmas.iter() {
             if v.end + 0x4000_0000 > cr2 && v.start < cr2 + 0x4000_0000 {
@@ -2605,11 +2608,8 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
             return SyscallAction::Return(-8); // -ENOEXEC
         }
     };
-    let child_pid = if parent.vfork_caller.is_some() {
-        parent.pid
-    } else {
-        parent.pid + 1
-    };
+    // execve keeps the caller's PID (including a vfork child's own PID).
+    let child_pid = parent.pid;
     let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
     child.cwd = parent.cwd.clone();
     child.exe = CowVfs::normalize_path(&parent.cwd, &path).unwrap_or(path);
@@ -2628,9 +2628,12 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
         // A successful exec never returns to the old child's instruction stream.
         return finish_vfork(parent, status);
     }
-    parent.last_child_status = Some((child_pid, status));
+    // Linux: a successful execve never returns; the process now exits with the
+    // new image's status. Returning 0 would resume the old image on a torn-down
+    // address space.
+    parent.close_all_fds();
     set_current_process(parent);
-    SyscallAction::Return(0)
+    SyscallAction::Exit(status)
 }
 
 #[cfg(test)]
