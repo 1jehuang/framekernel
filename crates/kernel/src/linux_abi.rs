@@ -213,11 +213,21 @@ type Inbox = SpinLock<VecDeque<Vec<u8>>>;
 struct LocalSocket {
     inbox: Arc<Inbox>,
     peer: alloc::sync::Weak<Inbox>,
+    /// `SOCK_STREAM`: reads span and split queued chunks (no boundaries).
+    stream: bool,
+    /// `SOCK_NONBLOCK` / `O_NONBLOCK`, shared by dup'd descriptors.
+    nonblocking: Arc<core::sync::atomic::AtomicBool>,
 }
 
 impl LocalSocket {
     fn send(&self, bytes: &[u8]) -> Result<usize, i64> {
         let peer = self.peer.upgrade().ok_or(-EPIPE)?;
+        // A stream write is short instead of EMSGSIZE.
+        let bytes = if self.stream {
+            &bytes[..bytes.len().min(PACKET_MAX)]
+        } else {
+            bytes
+        };
         if bytes.len() > PACKET_MAX {
             return Err(-90);
         } // EMSGSIZE
@@ -235,6 +245,25 @@ impl LocalSocket {
 
     fn recv(&self, dst: &mut [u8], flags: u64) -> Result<usize, i64> {
         let mut q = self.inbox.lock();
+        if self.stream && !q.is_empty() {
+            let peek = flags & 2 != 0;
+            let mut n = 0;
+            let mut i = 0;
+            while n < dst.len() && i < q.len() {
+                let chunk = &q[i];
+                let take = chunk.len().min(dst.len() - n);
+                dst[n..n + take].copy_from_slice(&chunk[..take]);
+                n += take;
+                if peek {
+                    i += 1;
+                } else if take == q[i].len() {
+                    q.pop_front();
+                } else {
+                    q[i].drain(..take);
+                }
+            }
+            return Ok(n);
+        }
         let Some(packet) = q.front() else {
             return if self.peer.strong_count() == 0 {
                 Ok(0)
@@ -349,6 +378,9 @@ impl ProcessContext {
             FdEntry::PipeRead(pipe) => pipe.lock().read_nonblocking = enabled,
             FdEntry::PipeWrite(pipe) => pipe.lock().write_nonblocking = enabled,
             FdEntry::EventFd(ev) => ev.lock().nonblocking = enabled,
+            FdEntry::Local(sock) => sock
+                .nonblocking
+                .store(enabled, core::sync::atomic::Ordering::Relaxed),
             _ => return Err(-ENOTTY),
         }
         Ok(())
@@ -615,7 +647,14 @@ impl ProcessContext {
                         }
                         _ => alloc::sync::Weak::new(),
                     };
-                    FdEntry::Local(LocalSocket { inbox, peer })
+                    FdEntry::Local(LocalSocket {
+                        inbox,
+                        peer,
+                        stream: s.stream,
+                        nonblocking: Arc::new(core::sync::atomic::AtomicBool::new(
+                            s.nonblocking.load(core::sync::atomic::Ordering::Relaxed),
+                        )),
+                    })
                 }
                 FdEntry::Epoll(list) => {
                     let copy = list.lock().clone();
@@ -2365,6 +2404,11 @@ impl ProcessContext {
                 self.fd_cloexec[fd] = arg & 1 != 0;
                 0
             } // F_SETFD
+            4 => {
+                // F_SETFL: O_NONBLOCK reaches pipes, eventfds and local sockets.
+                let _ = self.set_pipe_nonblocking(fd, arg & 0o4000 != 0);
+                0
+            }
             _ => 0,
         }
     }
@@ -2996,15 +3040,29 @@ impl ProcessContext {
     }
 
     fn local_pair(&mut self, cloexec: bool) -> Result<(usize, usize), i64> {
+        self.local_pair_kind(cloexec, false, false)
+    }
+
+    fn local_pair_kind(
+        &mut self,
+        cloexec: bool,
+        stream: bool,
+        nonblock: bool,
+    ) -> Result<(usize, usize), i64> {
+        let nb = || Arc::new(core::sync::atomic::AtomicBool::new(nonblock));
         let a = Arc::new(SpinLock::new(VecDeque::new()));
         let b = Arc::new(SpinLock::new(VecDeque::new()));
         let first = self.alloc_fd(FdEntry::Local(LocalSocket {
             inbox: a.clone(),
             peer: Arc::downgrade(&b),
+            stream,
+            nonblocking: nb(),
         }))?;
         let second = match self.alloc_fd(FdEntry::Local(LocalSocket {
             inbox: b,
             peer: Arc::downgrade(&a),
+            stream,
+            nonblocking: nb(),
         })) {
             Ok(fd) => fd,
             Err(e) => {
@@ -3027,10 +3085,13 @@ impl ProcessContext {
         if kind & !(O_CLOEXEC | 0x800 | 0xf) != 0 {
             return -EINVAL;
         }
-        if kind & 0xf != 5 {
-            return -94;
-        }
-        let (a, b) = match self.local_pair(kind & O_CLOEXEC != 0) {
+        // SOCK_STREAM (1) or SOCK_SEQPACKET (5); tokio's signal driver uses stream.
+        let stream = match kind & 0xf {
+            1 => true,
+            5 => false,
+            _ => return -94,
+        };
+        let (a, b) = match self.local_pair_kind(kind & O_CLOEXEC != 0, stream, kind & 0x800 != 0) {
             Ok(pair) => pair,
             Err(e) => return e,
         };
@@ -3511,7 +3572,9 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                     }
                     // std's spawn reports exec errors over a SEQPACKET socketpair.
                     Some(Some(FdEntry::Local(sock))) => {
-                        sock.inbox.lock().is_empty() && sock.peer.strong_count() != 0
+                        sock.inbox.lock().is_empty()
+                            && sock.peer.strong_count() != 0
+                            && !sock.nonblocking.load(core::sync::atomic::Ordering::Relaxed)
                     }
                     _ => false,
                 };

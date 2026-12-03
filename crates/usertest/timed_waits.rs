@@ -382,6 +382,33 @@ fn eventfd_semantics() {
     sys(3, [fd, 0, 0, 0, 0, 0]);
     sys(3, [sem, 0, 0, 0, 0, 0]);
     println!("timed_waits: eventfd2 counter/semaphore/poll ok");
+
+    // AF_UNIX SOCK_STREAM socketpair (tokio's signal driver): no boundaries.
+    let mut sv = [0i32; 2];
+    let (r, _) = sys(53, [1, 1 | 0o4000, 0, sv.as_mut_ptr() as i64, 0, 0]);
+    check("socketpair stream", r == 0);
+    let (a, b) = (sv[0] as i64, sv[1] as i64);
+    sys(1, [a, b"abc".as_ptr() as i64, 3, 0, 0, 0]);
+    sys(1, [a, b"de".as_ptr() as i64, 2, 0, 0, 0]);
+    let mut s4 = [0u8; 4];
+    let (r, _) = sys(0, [b, s4.as_mut_ptr() as i64, 4, 0, 0, 0]);
+    check("stream read spans writes", r == 4 && &s4 == b"abcd");
+    let (r, _) = sys(0, [b, s4.as_mut_ptr() as i64, 4, 0, 0, 0]);
+    check("stream read remainder", r == 1 && s4[0] == b'e');
+    let (r, e) = sys(0, [b, s4.as_mut_ptr() as i64, 4, 0, 0, 0]);
+    check("stream SOCK_NONBLOCK EAGAIN", r == -1 && e == 11);
+    let mut ev = [0i32; 2];
+    let (r, _) = sys(53, [1, 1, 0, ev.as_mut_ptr() as i64, 0, 0]);
+    check("socketpair blocking", r == 0);
+    let (r, _) = sys(72, [ev[0] as i64, 4, 0o4000, 0, 0, 0]);
+    check("F_SETFL O_NONBLOCK", r == 0);
+    let (r, e) = sys(0, [ev[0] as i64, s4.as_mut_ptr() as i64, 4, 0, 0, 0]);
+    check("F_SETFL nonblock EAGAIN", r == -1 && e == 11);
+    sys(3, [ev[0] as i64, 0, 0, 0, 0, 0]);
+    sys(3, [ev[1] as i64, 0, 0, 0, 0, 0]);
+    sys(3, [a, 0, 0, 0, 0, 0]);
+    sys(3, [b, 0, 0, 0, 0, 0]);
+    println!("timed_waits: AF_UNIX stream socketpair ok");
 }
 
 fn main() {
