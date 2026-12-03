@@ -28,6 +28,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REGION="${AWS_REGION:-us-east-1}"
 # --mem64 (first arg) selects a second runner for memory-heavy jobs (Kani).
 ROLE=cloud-qemu; DEF_TYPE=c8i.4xlarge
+RUST_VER="${CLOUD_QEMU_RUST:-$(rustup run stable rustc -V | awk '{print $2}')}"
 if [[ "${1:-}" == --mem64 ]]; then ROLE=cloud-qemu-mem; DEF_TYPE=r8i.2xlarge; shift; fi
 TYPE="${CLOUD_QEMU_TYPE:-$DEF_TYPE}"
 TTL_SECS="${CLOUD_QEMU_TTL_SECS:-36000}"
@@ -85,7 +86,11 @@ FROM archlinux:latest
 RUN pacman -Syu --noconfirm --needed base-devel git rsync python qemu-base edk2-ovmf clang lld llvm grub mtools dosfstools gptfdisk util-linux e2fsprogs zstd xz jq vim curl musl rustup sudo && pacman -Scc --noconfirm
 RUN useradd -m -u 1000 -G kvm rk 2>/dev/null || (groupadd -f kvm && useradd -m -u 1000 -G kvm rk); echo 'rk ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/rk
 USER rk
-RUN rustup toolchain install stable --profile minimal -c rust-src,rustfmt,clippy -t x86_64-unknown-linux-musl,x86_64-unknown-none,x86_64-unknown-uefi && rustup default stable
+# Pin "stable" to the operator's stable rustc (the guest rootfs packs the host
+# rustc/cargo, so a newer cargo would change the workload under test).
+RUN rustup toolchain install $RUST_VER --profile minimal -c rust-src,rustfmt,clippy -t x86_64-unknown-linux-musl,x86_64-unknown-none,x86_64-unknown-uefi \\
+  && cd ~/.rustup/toolchains && rm -rf stable-x86_64-unknown-linux-gnu && ln -s $RUST_VER-x86_64-unknown-linux-gnu stable-x86_64-unknown-linux-gnu \\
+  && rustup default stable && rustup run stable rustc -V
 EOS
 docker build -q -t rk-arch -f /srv/rk/Dockerfile /srv/rk >/var/log/rk-docker.log 2>&1
 cat > /usr/local/bin/rk-idle-check <<'EOS'
