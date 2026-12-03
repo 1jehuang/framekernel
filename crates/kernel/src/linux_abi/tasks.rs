@@ -352,6 +352,18 @@ fn block_and_retry_inner(
         !p.runnable.is_empty() && idle_rotation(p)
     });
     if rotate && !spinning {
+        // Rotating among this process's threads must not starve other
+        // processes: a retry loop spends nearly all its time in the kernel,
+        // where the timer tick cannot preempt it (a cargo build script
+        // spun forever on a pipe read while its clang child never ran).
+        let slice_up = SCHED
+            .try_lock()
+            .is_some_and(|mut s| s.root.is_some() && s.rq.should_preempt(now_ns()));
+        if slice_up {
+            if let Some((r, pml4)) = switch_out(regs, None, true) {
+                return SyscallAction::SwitchTask { regs: r, pml4 };
+            }
+        }
         if let Some(a) = rotate_thread(regs) {
             return a;
         }

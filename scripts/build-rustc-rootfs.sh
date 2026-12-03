@@ -290,7 +290,18 @@ stage_c_toolchain() {
       mkdir -p "$STAGE$(dirname "$h")"
       cp -L "$h" "$STAGE$h"
     done
-  for l in libssl.so libcrypto.so; do cp -L "/usr/lib/$l" "$STAGE/usr/lib/$l"; done
+  # The link-time names plus the runtime sonames (libssl.so.4 ...) that the
+  # built jcode binary loads.
+  for l in /usr/lib/libssl.so /usr/lib/libssl.so.* /usr/lib/libcrypto.so /usr/lib/libcrypto.so.*; do
+    if [[ -e "$l" ]]; then cp -L "$l" "$STAGE$l"; fi
+  done
+  # Their own runtime deps, plus the -sys libs jcode links dynamically.
+  for l in /usr/lib/libssl.so.* /usr/lib/libcrypto.so.*; do
+    if [[ -e "$l" ]]; then copy_shared_deps "$l"; fi
+  done
+  for l in /usr/lib/libbrotli{common,dec,enc}.so* /usr/lib/libz.so* /usr/lib/libzstd.so*; do
+    if [[ -e "$l" ]]; then cp -L "$l" "$STAGE$l"; fi
+  done
 }
 
 # Fast repro for the guest C toolchain: CLANG_PROBE=1 adds clang plus tiny
