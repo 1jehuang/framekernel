@@ -888,8 +888,12 @@ These supersede the "dealloc of a DMA-mapped frame", "fail-open", "no AMD-Vi",
 - *Teardown (fixed):* `destroy_user_pml4` and serialized-fork `end` now free
   tables only after `tlb::flush_all_cpus` is acknowledged; otherwise the tree is
   leaked. The QEMU arena teardown still reclaims with 0 leaks.
-- So far the shootdown has been exercised only with 1 idle AP in QEMU. Nothing has
-  been run on `.metal` yet; dove's run 8 (c7i.metal-24xl) covers IOMMU/DMA-pin
-  markers at a558b6e but predates the shootdown. No interrupt remapping or
+- *Metal (dove run 9, 85f99d6, c7i.metal-24xl, legacy BIOS):* `P0 TLB shootdown
+  ok: acked by 95 APs`, no IOMMU faults, all 4 scripted workloads pass. But the
+  BIOS ACPI exposes no DMAR, so NVMe/ENA (0a:00.0, 1d:00.0, 32:00.0) run
+  `DMA untranslated (dev mode)`: **IOMMU enforcement is not exercised on metal**.
+  Every x86 `.metal` type in us-east-1 is legacy-BIOS only (EC2 rejected a UEFI
+  AMI). af6e133's ACPI signature dump will confirm whether DMAR is absent; probing
+  VT-d hardware without a DMAR table is not attempted (unsafe, unspecified). No interrupt remapping or
   ATS/PASID. `hal` can still forge frames (`from_raw`).
 - The P0 box stays unchecked.
