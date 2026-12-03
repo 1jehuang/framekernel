@@ -65,10 +65,13 @@ quota even when memory isolation is perfect.
       workload cycles (cargo build +0.026%, cargo test +0.007%, rustc
       +0.033%), below the A/A layout-noise floor (3a12e1c vs padded
       602866c, n=24/40: p50 within +/-2.5%). No measurable cost (bound 0.05%).
-- [ ] Cover `*at` syscalls with `dirfd`, including `AT_FDCWD` and fds opened
-      before a root change. Partial: `dirfd` and `AT_FDCWD` bases are
-      covered by the Kani harness (any canonical base) and the QEMU test
-      below; fds opened before `pivot_root` are not yet covered.
+- [x] Cover `*at` syscalls with `dirfd`, including `AT_FDCWD` and fds opened
+      before a root change. `dirfd` and `AT_FDCWD` bases are covered by the
+      Kani harness (any canonical base) and the QEMU test below. pivot_root
+      remaps open fds and cwd with `mounts::pivot_remap` (c024c8f), whose
+      output is a normalized absolute path (unit test), so the Kani harness
+      covers it; mount_accept checks openat/faccessat from pre-pivot dirfds,
+      including `..` chains stopping at the new root. Gates green at c024c8f.
 - [x] Hostile-path regression tests in QEMU: `hostile_paths_accept` in
       `crates/usertest/syscall_accept.c` (`..` above root, `//`, `/./`,
       `openat`/`mkdirat` with dirfd escaping via `..`, absolute path
