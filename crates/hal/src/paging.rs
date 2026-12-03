@@ -317,6 +317,48 @@ mod x86_64 {
     }
 
     /// Unmap a 4 KiB page; returns the frame only if this address space owned it.
+    /// Unmap `pages` 4 KiB pages from `start`, batching invalidation per
+    /// chunk of up to 512 present leaves (per-page shootdowns for <= 8, one
+    /// full flush otherwise). Private frames go to `free` only after every CPU
+    /// acknowledged; on a failed shootdown they are leaked, never reused.
+    pub fn unmap_owned_range(start: u64, pages: u64, mut free: impl FnMut(PhysFrame)) {
+        const PER_PAGE_LIMIT: usize = 8;
+        const CHUNK: usize = 512;
+        if fork_mapping_locked(read_cr3()) {
+            return;
+        }
+        let mut cleared = [(0u64, 0u64); CHUNK];
+        let mut i = 0;
+        while i < pages {
+            let mut n = 0;
+            while i < pages && n < CHUNK {
+                let va = start + i * PAGE_SIZE;
+                if let Some(e) = walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), va) {
+                    cleared[n] = (va, e);
+                    n += 1;
+                }
+                i += 1;
+            }
+            if n == 0 {
+                continue;
+            }
+            let ok = if n <= PER_PAGE_LIMIT {
+                cleared[..n]
+                    .iter()
+                    .fold(true, |ok, &(va, _)| flush_tlb(va) && ok)
+            } else {
+                crate::tlb::flush_all_cpus()
+            };
+            if ok {
+                for &(_, e) in &cleared[..n] {
+                    if e & FLAG_SHARED == 0 {
+                        free(PhysFrame::from_raw(e & ADDR_MASK));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn unmap_4k(vaddr: u64) -> Option<PhysFrame> {
         match unmap_4k_entry(vaddr)? {
             Unmapped::Owned(f) => Some(f),
@@ -554,6 +596,15 @@ pub fn unmap_4k_entry(vaddr: u64) -> Option<Unmapped> {
 /// Unmap a 4 KiB page and return its frame only if this address space owns it.
 pub fn unmap_owned_4k(vaddr: u64) -> Option<PhysFrame> {
     unmap_4k(vaddr)
+}
+
+/// Unmap a page range with batched TLB invalidation; private frames are passed
+/// to `free` only after every CPU acknowledged.
+pub fn unmap_owned_range(start: u64, pages: u64, mut free: impl FnMut(PhysFrame)) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    x86_64::unmap_owned_range(start, pages, &mut free);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = (start, pages, &mut free);
 }
 
 /// Release an inactive user address space: private leaves, tables and root.

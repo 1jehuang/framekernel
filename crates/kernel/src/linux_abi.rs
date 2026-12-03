@@ -1321,11 +1321,7 @@ impl ProcessContext {
         let Some(pages) = len.checked_add(PAGE_SIZE - 1).map(|n| n / PAGE_SIZE) else {
             return -EINVAL;
         };
-        for i in 0..pages {
-            if let Some(frame) = paging::unmap_owned_4k(addr + i * PAGE_SIZE) {
-                mm::dealloc_frame(frame);
-            }
-        }
+        paging::unmap_owned_range(addr, pages, mm::dealloc_frame);
         0
     }
 
