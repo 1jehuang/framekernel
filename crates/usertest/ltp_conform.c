@@ -1178,7 +1178,8 @@ int main(int argc, char **argv) {
         snprintf(tmpdir, sizeof tmpdir, "%s/ltp-%s", base ? base : "/tmp", t->name);
         mkdir(tmpdir, 0755);
         int mp[2];
-        pipe2(mp, O_NONBLOCK);
+        pipe(mp);  // the runner itself avoids pipe2 flags (pipe01 tests them)
+        fcntl(mp[0], F_SETFL, O_NONBLOCK);
         pid_t c = fork();
         if (c == 0) {
             setpgid(0, 0);

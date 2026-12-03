@@ -181,6 +181,7 @@ const EOPNOTSUPP: i64 = 95;
 const EMFILE: i64 = 24;
 const ENOTTY: i64 = 25;
 const EPIPE: i64 = 32;
+const ESPIPE: i64 = 29;
 const ECONNRESET: i64 = 104;
 const ERANGE: i64 = 34;
 const ENOSYS: i64 = 38;
@@ -199,6 +200,8 @@ const USER_MMAP_BASE: u64 = 0x0000_0080_1000_0000;
 const O_CREAT: u64 = 0x40;
 const O_TRUNC: u64 = 0x200;
 const O_CLOEXEC: u64 = 0x80000;
+const O_NONBLOCK_FLAG: u64 = 0o4000;
+const O_DIRECT_FLAG: u64 = 0o40000;
 const AT_FDCWD: i64 = -100;
 
 const MAX_FDS: usize = 64;
@@ -1671,13 +1674,14 @@ impl ProcessContext {
             SYS_CLOCK_GETTIME => self.sys_clock_gettime(args.a1, args.a2),
             SYS_CLOCK_GETRES => self.sys_clock_getres(args.a1, args.a2),
             SYS_EXIT | SYS_EXIT_GROUP => return SyscallAction::Exit(args.a1 as i32 & 0xff),
-            SYS_EPOLL_CREATE1 => self.sys_epoll_create1(),
+            SYS_EPOLL_CREATE1 => self.sys_epoll_create1(args.a1),
             SYS_EVENTFD => self.sys_eventfd2(args.a1, 0),
             SYS_EVENTFD2 => self.sys_eventfd2(args.a1, args.a2),
             SYS_EPOLL_CTL => {
                 self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32, args.a4)
             }
-            SYS_EPOLL_WAIT => self.sys_epoll_wait(args.a1 as usize, args.a2, args.a3 as usize),
+            // epoll_pwait: the sigmask (a5) is not applied during the wait.
+            SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => self.sys_epoll_wait(args.a1 as usize, args.a2, args.a3 as usize),
             SYS_UNAME => self.sys_uname(args.a1),
             SYS_TRUNCATE => self.sys_truncate(args.a1, args.a2 as usize),
             SYS_FTRUNCATE => self.sys_ftruncate(args.a1 as usize, args.a2 as usize),
@@ -2000,6 +2004,15 @@ impl ProcessContext {
                 writable,
             });
             next
+        } else if matches!(
+            entry,
+            FdEntry::PipeRead(_)
+                | FdEntry::PipeWrite(_)
+                | FdEntry::Socket(_)
+                | FdEntry::Local(_)
+                | FdEntry::Reset
+        ) {
+            -ESPIPE
         } else {
             -EINVAL
         }
@@ -2210,7 +2223,9 @@ impl ProcessContext {
     }
 
     fn sys_pipe2(&mut self, fds_ptr: u64, flags: u64) -> i64 {
-        if flags & !O_CLOEXEC != 0 {
+        // Linux pipe2 flags: O_CLOEXEC, O_NONBLOCK, O_DIRECT (packet mode,
+        // accepted; stream semantics are a valid subset for 1-write reads).
+        if flags & !(O_CLOEXEC | O_NONBLOCK_FLAG | O_DIRECT_FLAG) != 0 {
             return -EINVAL;
         }
         if fds_ptr == 0 {
@@ -2222,6 +2237,10 @@ impl ProcessContext {
         };
         self.fd_cloexec[rfd] = flags & O_CLOEXEC != 0;
         self.fd_cloexec[wfd] = flags & O_CLOEXEC != 0;
+        if flags & O_NONBLOCK_FLAG != 0 {
+            let _ = self.set_pipe_nonblocking(rfd, true);
+            let _ = self.set_pipe_nonblocking(wfd, true);
+        }
         let mut bytes = [0u8; 8];
         bytes[0..4].copy_from_slice(&(rfd as i32).to_le_bytes());
         bytes[4..8].copy_from_slice(&(wfd as i32).to_le_bytes());
@@ -2877,6 +2896,10 @@ impl ProcessContext {
         const FUTEX_WAKE: u64 = 1;
         const FUTEX_WAIT_BITSET: u64 = 9;
         const FUTEX_WAKE_BITSET: u64 = 10;
+        // Linux: the futex word must be 4-byte aligned (EINVAL).
+        if uaddr & 3 != 0 {
+            return -EINVAL;
+        }
         match op & 0x7f {
             FUTEX_WAIT | FUTEX_WAIT_BITSET => {
                 let mut cur = [0u8; 4];
@@ -2933,9 +2956,16 @@ impl ProcessContext {
         }
     }
 
-    fn sys_epoll_create1(&mut self) -> i64 {
+    fn sys_epoll_create1(&mut self, flags: u64) -> i64 {
+        // Linux: EPOLL_CLOEXEC (== O_CLOEXEC) is the only flag.
+        if flags & !O_CLOEXEC != 0 {
+            return -EINVAL;
+        }
         match self.alloc_fd(FdEntry::Epoll(Arc::new(SpinLock::new(Vec::new())))) {
-            Ok(fd) => fd as i64,
+            Ok(fd) => {
+                self.fd_cloexec[fd] = flags & O_CLOEXEC != 0;
+                fd as i64
+            }
             Err(e) => e,
         }
     }
@@ -3295,7 +3325,16 @@ impl ProcessContext {
                     _ => 2,
                 }
             }
-            _ => 0,
+            // F_GETPIPE_SZ: the fixed pipe capacity; EBADF-like EINVAL otherwise.
+            1032 => match self.fds[fd].as_ref().expect("checked") {
+                FdEntry::PipeRead(_) | FdEntry::PipeWrite(_) => PIPE_CAP as i64,
+                _ => -EINVAL,
+            },
+            // Accepted no-ops: locks (5-7), owner/signal (8-11, 15, 16),
+            // OFD locks (36-38), leases/notify (1024-1026), pipe resize (1031),
+            // seals (1033, 1034), rw hints (1035-1038).
+            5..=11 | 15 | 16 | 36..=38 | 1024..=1026 | 1031 | 1033..=1038 => 0,
+            _ => -EINVAL,
         }
     }
 
@@ -6778,6 +6817,26 @@ mod tests {
         assert_eq!(process.sys_poll(0, 0), 0);
         assert_eq!(process.sys_poll(0, MAX_FDS as u64 + 1), -EINVAL);
         assert_eq!(process.sys_ioctl(63, 0x5421, 0), -EBADF);
+    }
+
+    #[test]
+    fn ltp_conformance_fd_errnos_match_linux() {
+        // scripts/run-qemu-ltp.sh cases fcntl01, pipe01, epoll01, futex_wait01.
+        let mut p = ProcessContext::new(810, CowVfs::new(4096));
+        let (r, w) = p.create_pipe().unwrap();
+        assert_eq!(p.sys_fcntl(r, 0x7fff, 0), -EINVAL);
+        assert_eq!(p.sys_fcntl(r, 1032, 0), PIPE_CAP as i64);
+        assert_eq!(p.sys_fcntl(w, 1032, 0), PIPE_CAP as i64);
+        assert_eq!(p.sys_fcntl(r, 6, 0), 0);
+        assert_eq!(p.sys_lseek(r, 0, 0), -ESPIPE);
+        assert_eq!(p.sys_lseek(w, 0, 1), -ESPIPE);
+        assert_eq!(p.sys_pipe2(0, 0x4), -EINVAL);
+        assert_eq!(p.sys_epoll_create1(1), -EINVAL);
+        let ep = p.sys_epoll_create1(O_CLOEXEC);
+        assert!(ep >= 0 && p.fd_cloexec[ep as usize]);
+        let ep2 = p.sys_epoll_create1(0);
+        assert!(ep2 >= 0 && !p.fd_cloexec[ep2 as usize]);
+        assert_eq!(p.sys_futex(0x1001, 0x80, 0), -EINVAL);
     }
 
     #[test]
