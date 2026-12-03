@@ -6,7 +6,8 @@
 #      `@proves_module:<module>` tag on a harness that calls production code
 #      (anywhere in crates/hal/src) or is listed as UNPROVED in
 #      scripts/unsafe-proof-ledger.txt.
-#   3. Every `#[kani::proof]` harness in BOTH `hal` and `kernel` PASSES under `cargo kani`.
+#   3. Every `#[kani::proof]` harness in BOTH `hal` and `kernel` PASSES under `justrust verify` (cargo kani,
+#      hosted by default; pass JUSTRUST_REMOTE=off or edit for --local).
 #   4. The herd7 x86-TSO litmus tests in scripts/litmus match expect.txt.
 # A module tag is an inventory link, NOT evidence that every unsafe operation or
 # its safe API contract has been proved. See docs/P0-VERIFICATION.md for scope.
@@ -57,11 +58,11 @@ if [[ "$MISSING" -gt 0 ]]; then
   exit 1
 fi
 
-echo "=== [3/5] Running cargo kani on crates/hal ==="
-cargo kani -p hal --lib --output-format terse --jobs "${KANI_JOBS:-16}"
+echo "=== [3/5] Running Kani (justrust verify: hosted by default, memory-capped jobs) on crates/hal ==="
+justrust verify -p hal --lib --output-format terse --jobs "${KANI_JOBS:-16}"
 
-echo "=== [4/5] Running cargo kani on crates/kernel ==="
-cargo kani -p kernel --lib --output-format terse --jobs "${KANI_JOBS:-16}"
+echo "=== [4/5] Running Kani (justrust verify: hosted by default, memory-capped jobs) on crates/kernel ==="
+justrust verify -p kernel --lib --output-format terse --jobs "${KANI_JOBS:-16}"
 
 echo "=== [5/5] x86-TSO litmus tests for the TLB shootdown protocol (herd7) ==="
 ./scripts/run-litmus.sh
