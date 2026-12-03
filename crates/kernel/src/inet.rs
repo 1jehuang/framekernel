@@ -1,0 +1,984 @@
+//! AF_INET sockets over smoltcp.
+//!
+//! [`Stack`] owns one smoltcp [`Interface`] on a loopback device (127.0.0.1/8)
+//! and every TCP/UDP socket in it. [`Sock`] is the per-descriptor state a
+//! file descriptor holds; all operations take the stack explicitly so the
+//! syscall layer decides locking and blocking. Every operation is
+//! nonblocking: a would-block result is `-EAGAIN` (or `-EINPROGRESS` for a
+//! nonblocking connect), and the caller retries after a wakeup.
+//!
+//! Errors are negative Linux errnos so they flow straight to userspace.
+
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
+use smoltcp::phy::{Loopback, Medium};
+use smoltcp::socket::{tcp, udp};
+use smoltcp::time::Instant;
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
+
+pub const EPIPE: i64 = -32;
+pub const EAGAIN: i64 = -11;
+pub const EINVAL: i64 = -22;
+pub const EDESTADDRREQ: i64 = -89;
+pub const EMSGSIZE: i64 = -90;
+pub const EOPNOTSUPP: i64 = -95;
+pub const EAFNOSUPPORT: i64 = -97;
+pub const EADDRINUSE: i64 = -98;
+pub const EADDRNOTAVAIL: i64 = -99;
+pub const ENETUNREACH: i64 = -101;
+pub const ECONNRESET: i64 = -104;
+pub const EISCONN: i64 = -106;
+pub const ENOTCONN: i64 = -107;
+pub const ECONNREFUSED: i64 = -111;
+pub const EALREADY: i64 = -114;
+pub const EINPROGRESS: i64 = -115;
+
+const AF_INET: u16 = 2;
+const TCP_BUF: usize = 64 * 1024;
+const UDP_SLOTS: usize = 32;
+const UDP_BUF: usize = 64 * 1024;
+/// Largest UDP payload over IPv4.
+const UDP_MAX: usize = 65507;
+const EPHEMERAL: core::ops::RangeInclusive<u16> = 32768..=60999;
+const MAX_BACKLOG: usize = 64;
+
+/// `SOCK_STREAM` (TCP) or `SOCK_DGRAM` (UDP).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Stream,
+    Dgram,
+}
+
+/// Port reservations for one protocol.
+#[derive(Clone, Copy, Debug)]
+struct PortUse {
+    holders: u32,
+    listening: bool,
+    reuse: bool,
+}
+
+#[derive(Debug)]
+enum State {
+    /// TCP socket with no smoltcp socket yet (fresh or only bound).
+    Idle,
+    /// `listen`: a pool of smoltcp listeners stands in for the backlog.
+    Listening { pool: Vec<SocketHandle> },
+    /// Connecting or connected TCP.
+    Tcp(SocketHandle),
+    /// UDP socket (created on bind, connect or first send).
+    Udp(SocketHandle),
+    /// Closed; nothing left.
+    Closed,
+}
+
+/// One AF_INET socket descriptor's state.
+#[derive(Debug)]
+pub struct Sock {
+    pub kind: Kind,
+    state: State,
+    /// Address from `bind` (or the implicit ephemeral bind).
+    local: Option<IpEndpoint>,
+    /// UDP default destination from `connect`.
+    peer: Option<IpEndpoint>,
+    /// Port reservation held (released on close).
+    port_held: bool,
+    pub nonblocking: bool,
+    /// Pending error for `SO_ERROR` (cleared when read).
+    pub so_error: i64,
+    pub reuseaddr: bool,
+    pub nodelay: bool,
+    /// A connect is in flight and has not been reported yet.
+    connecting: bool,
+    shut_rd: bool,
+    shut_wr: bool,
+}
+
+/// Readiness bits, matching `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP`/`POLLRDHUP`.
+pub const POLLIN: u16 = 0x1;
+pub const POLLOUT: u16 = 0x4;
+pub const POLLERR: u16 = 0x8;
+pub const POLLHUP: u16 = 0x10;
+pub const POLLRDHUP: u16 = 0x2000;
+
+/// The network stack: interface, loopback device and every socket.
+pub struct Stack {
+    iface: Interface,
+    dev: Loopback,
+    set: SocketSet<'static>,
+    now_ms: u64,
+    next_eph: u16,
+    tcp_ports: BTreeMap<u16, PortUse>,
+    udp_ports: BTreeMap<u16, PortUse>,
+    /// Closed TCP sockets still draining FIN/ACK; freed once closed.
+    draining: Vec<SocketHandle>,
+}
+
+fn loopback_ip() -> Ipv4Address {
+    Ipv4Address::new(127, 0, 0, 1)
+}
+
+/// Parse a `struct sockaddr_in`.
+pub fn parse_sockaddr(raw: &[u8]) -> Result<IpEndpoint, i64> {
+    if raw.len() < 2 {
+        return Err(EINVAL);
+    }
+    if u16::from_le_bytes([raw[0], raw[1]]) != AF_INET {
+        return Err(EAFNOSUPPORT);
+    }
+    if raw.len() < 16 {
+        return Err(EINVAL);
+    }
+    let port = u16::from_be_bytes([raw[2], raw[3]]);
+    let ip = Ipv4Address::new(raw[4], raw[5], raw[6], raw[7]);
+    Ok(IpEndpoint::new(IpAddress::Ipv4(ip), port))
+}
+
+/// Encode a `struct sockaddr_in`.
+pub fn encode_sockaddr(ep: IpEndpoint) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..2].copy_from_slice(&AF_INET.to_le_bytes());
+    out[2..4].copy_from_slice(&ep.port.to_be_bytes());
+    let IpAddress::Ipv4(ip) = ep.addr;
+    out[4..8].copy_from_slice(&ip.octets());
+    out
+}
+
+fn unspecified(port: u16) -> IpEndpoint {
+    IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::UNSPECIFIED), port)
+}
+
+/// Route a destination: `0.0.0.0` means this host (Linux), loopback is
+/// local, anything else has no route yet.
+fn route(ep: IpEndpoint) -> Result<IpEndpoint, i64> {
+    let IpAddress::Ipv4(ip) = ep.addr;
+    if ip.is_unspecified() {
+        return Ok(IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), ep.port));
+    }
+    if ip.octets()[0] == 127 {
+        if ip != loopback_ip() {
+            return Err(ENETUNREACH);
+        }
+        return Ok(ep);
+    }
+    Err(ENETUNREACH)
+}
+
+impl Sock {
+    pub fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            state: State::Idle,
+            local: None,
+            peer: None,
+            port_held: false,
+            nonblocking: false,
+            so_error: 0,
+            reuseaddr: false,
+            nodelay: false,
+            connecting: false,
+            shut_rd: false,
+            shut_wr: false,
+        }
+    }
+
+    pub fn is_listening(&self) -> bool {
+        matches!(self.state, State::Listening { .. })
+    }
+}
+
+impl Stack {
+    pub fn new(now_ms: u64) -> Self {
+        let mut dev = Loopback::new(Medium::Ip);
+        let mut iface = Interface::new(
+            Config::new(HardwareAddress::Ip),
+            &mut dev,
+            Instant::from_millis(now_ms as i64),
+        );
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(loopback_ip()), 8));
+        });
+        Self {
+            iface,
+            dev,
+            set: SocketSet::new(Vec::new()),
+            now_ms,
+            next_eph: *EPHEMERAL.start(),
+            tcp_ports: BTreeMap::new(),
+            udp_ports: BTreeMap::new(),
+            draining: Vec::new(),
+        }
+    }
+
+    /// Advance time and move packets until the loopback is quiet.
+    pub fn poll(&mut self, now_ms: u64) {
+        self.now_ms = self.now_ms.max(now_ms);
+        let now = Instant::from_millis(self.now_ms as i64);
+        for _ in 0..64 {
+            let r = self.iface.poll(now, &mut self.dev, &mut self.set);
+            if r == PollResult::None {
+                break;
+            }
+        }
+        let set = &mut self.set;
+        self.draining.retain(|&h| {
+            let done = matches!(
+                set.get::<tcp::Socket>(h).state(),
+                tcp::State::Closed | tcp::State::TimeWait
+            );
+            if done {
+                set.remove(h);
+            }
+            !done
+        });
+    }
+
+    fn pump(&mut self) {
+        let now = self.now_ms;
+        self.poll(now);
+    }
+
+    fn ports(&mut self, kind: Kind) -> &mut BTreeMap<u16, PortUse> {
+        match kind {
+            Kind::Stream => &mut self.tcp_ports,
+            Kind::Dgram => &mut self.udp_ports,
+        }
+    }
+
+    /// Reserve `port` (0 picks an ephemeral one).
+    fn reserve(&mut self, kind: Kind, port: u16, reuse: bool) -> Result<u16, i64> {
+        if port != 0 {
+            let ports = self.ports(kind);
+            match ports.get_mut(&port) {
+                Some(u) if u.listening || !(u.reuse && reuse) => return Err(EADDRINUSE),
+                Some(u) => u.holders += 1,
+                None => {
+                    ports.insert(
+                        port,
+                        PortUse {
+                            holders: 1,
+                            listening: false,
+                            reuse,
+                        },
+                    );
+                }
+            }
+            return Ok(port);
+        }
+        let span = (EPHEMERAL.end() - EPHEMERAL.start()) as u32 + 1;
+        for _ in 0..span {
+            let p = self.next_eph;
+            self.next_eph = if p == *EPHEMERAL.end() {
+                *EPHEMERAL.start()
+            } else {
+                p + 1
+            };
+            if !self.ports(kind).contains_key(&p) {
+                self.ports(kind).insert(
+                    p,
+                    PortUse {
+                        holders: 1,
+                        listening: false,
+                        reuse,
+                    },
+                );
+                return Ok(p);
+            }
+        }
+        Err(EADDRNOTAVAIL)
+    }
+
+    fn release(&mut self, kind: Kind, port: u16, listening: bool) {
+        let ports = self.ports(kind);
+        if let Some(u) = ports.get_mut(&port) {
+            if listening {
+                u.listening = false;
+            }
+            u.holders = u.holders.saturating_sub(1);
+            if u.holders == 0 {
+                ports.remove(&port);
+            }
+        }
+    }
+
+    fn new_tcp(&mut self, nodelay: bool) -> SocketHandle {
+        let mut s = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; TCP_BUF]),
+            tcp::SocketBuffer::new(vec![0u8; TCP_BUF]),
+        );
+        s.set_ack_delay(None);
+        s.set_nagle_enabled(!nodelay);
+        self.set.add(s)
+    }
+
+    fn new_udp(&mut self) -> SocketHandle {
+        let s = udp::Socket::new(
+            udp::PacketBuffer::new(
+                vec![udp::PacketMetadata::EMPTY; UDP_SLOTS],
+                vec![0u8; UDP_BUF],
+            ),
+            udp::PacketBuffer::new(
+                vec![udp::PacketMetadata::EMPTY; UDP_SLOTS],
+                vec![0u8; UDP_BUF],
+            ),
+        );
+        self.set.add(s)
+    }
+
+    /// `bind(2)`.
+    pub fn bind(&mut self, s: &mut Sock, ep: IpEndpoint) -> Result<(), i64> {
+        if s.local.is_some() || !matches!(s.state, State::Idle) {
+            return Err(EINVAL);
+        }
+        let IpAddress::Ipv4(ip) = ep.addr;
+        if !ip.is_unspecified() && ip != loopback_ip() {
+            return Err(EADDRNOTAVAIL);
+        }
+        let port = self.reserve(s.kind, ep.port, s.reuseaddr)?;
+        s.port_held = true;
+        s.local = Some(IpEndpoint::new(ep.addr, port));
+        if s.kind == Kind::Dgram {
+            self.udp_open(s)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_bound(&mut self, s: &mut Sock) -> Result<IpEndpoint, i64> {
+        if let Some(l) = s.local {
+            return Ok(l);
+        }
+        let port = self.reserve(s.kind, 0, s.reuseaddr)?;
+        s.port_held = true;
+        let l = unspecified(port);
+        s.local = Some(l);
+        Ok(l)
+    }
+
+    fn udp_open(&mut self, s: &mut Sock) -> Result<SocketHandle, i64> {
+        if let State::Udp(h) = s.state {
+            return Ok(h);
+        }
+        let local = self.ensure_bound(s)?;
+        let h = self.new_udp();
+        self.set
+            .get_mut::<udp::Socket>(h)
+            .bind(local.port)
+            .map_err(|_| EINVAL)?;
+        s.state = State::Udp(h);
+        Ok(h)
+    }
+
+    /// `listen(2)`.
+    pub fn listen(&mut self, s: &mut Sock, backlog: i32) -> Result<(), i64> {
+        if s.kind != Kind::Stream {
+            return Err(EOPNOTSUPP);
+        }
+        // Linux queues backlog + 1 connections.
+        let want = (backlog.max(0) as usize + 1).min(MAX_BACKLOG);
+        match &mut s.state {
+            State::Idle => {}
+            State::Listening { pool } => {
+                // Re-listen adjusts the backlog.
+                let port = s.local.map_or(0, |l| l.port);
+                while pool.len() < want {
+                    let h = self.new_tcp(s.nodelay);
+                    let _ = self.set.get_mut::<tcp::Socket>(h).listen(port);
+                    pool.push(h);
+                }
+                return Ok(());
+            }
+            _ => return Err(EINVAL),
+        }
+        let local = self.ensure_bound(s)?;
+        if let Some(u) = self.tcp_ports.get_mut(&local.port) {
+            if u.listening || u.holders > 1 {
+                return Err(EADDRINUSE);
+            }
+            u.listening = true;
+        }
+        let mut pool = Vec::with_capacity(want);
+        for _ in 0..want {
+            let h = self.new_tcp(s.nodelay);
+            self.set
+                .get_mut::<tcp::Socket>(h)
+                .listen(local.port)
+                .map_err(|_| EINVAL)?;
+            pool.push(h);
+        }
+        s.state = State::Listening { pool };
+        Ok(())
+    }
+
+    /// `accept(2)`: a connected socket and its peer address.
+    pub fn accept(&mut self, s: &mut Sock) -> Result<(Sock, IpEndpoint), i64> {
+        self.pump();
+        let nodelay = s.nodelay;
+        let State::Listening { pool } = &mut s.state else {
+            return Err(EINVAL);
+        };
+        let ready = pool.iter().position(|&h| {
+            let t = self.set.get::<tcp::Socket>(h);
+            !matches!(
+                t.state(),
+                tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed
+            )
+        });
+        let Some(i) = ready else {
+            return Err(EAGAIN);
+        };
+        let h = pool.remove(i);
+        let port = s.local.map_or(0, |l| l.port);
+        let fresh = {
+            let mut t = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0u8; TCP_BUF]),
+                tcp::SocketBuffer::new(vec![0u8; TCP_BUF]),
+            );
+            t.set_ack_delay(None);
+            t.set_nagle_enabled(!nodelay);
+            let _ = t.listen(port);
+            self.set.add(t)
+        };
+        pool.push(fresh);
+        let t = self.set.get::<tcp::Socket>(h);
+        let local = t.local_endpoint().unwrap_or(unspecified(port));
+        let peer = t.remote_endpoint().unwrap_or(unspecified(0));
+        if let Some(u) = self.tcp_ports.get_mut(&port) {
+            u.holders += 1;
+        }
+        let mut c = Sock::new(Kind::Stream);
+        c.state = State::Tcp(h);
+        c.local = Some(local);
+        c.port_held = true;
+        c.nodelay = nodelay;
+        Ok((c, peer))
+    }
+
+    /// `connect(2)`. Blocking callers retry on `-EAGAIN`.
+    pub fn connect(&mut self, s: &mut Sock, ep: IpEndpoint) -> Result<(), i64> {
+        if s.kind == Kind::Dgram {
+            let dst = route(ep)?;
+            self.udp_open(s)?;
+            s.peer = Some(dst);
+            return Ok(());
+        }
+        match s.state {
+            State::Idle => {}
+            State::Listening { .. } => return Err(EISCONN),
+            State::Closed => return Err(EINVAL),
+            State::Udp(_) => unreachable!("stream socket with UDP state"),
+            State::Tcp(h) => {
+                self.pump();
+                let st = self.set.get::<tcp::Socket>(h).state();
+                return match st {
+                    tcp::State::SynSent | tcp::State::SynReceived => {
+                        if s.nonblocking {
+                            Err(EALREADY)
+                        } else {
+                            Err(EAGAIN)
+                        }
+                    }
+                    tcp::State::Closed if s.connecting => {
+                        s.connecting = false;
+                        s.so_error = 0;
+                        Err(ECONNREFUSED)
+                    }
+                    tcp::State::Closed => Err(ECONNREFUSED),
+                    _ if s.connecting => {
+                        s.connecting = false;
+                        if s.nonblocking { Err(EISCONN) } else { Ok(()) }
+                    }
+                    _ => Err(EISCONN),
+                };
+            }
+        }
+        let dst = route(ep)?;
+        let local = self.ensure_bound(s)?;
+        let h = self.new_tcp(s.nodelay);
+        let r = self.set.get_mut::<tcp::Socket>(h).connect(
+            self.iface.context(),
+            dst,
+            IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), local.port),
+        );
+        if r.is_err() {
+            self.set.remove(h);
+            return Err(EADDRNOTAVAIL);
+        }
+        s.local = Some(IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), local.port));
+        s.state = State::Tcp(h);
+        s.connecting = true;
+        self.pump();
+        match self.set.get::<tcp::Socket>(h).state() {
+            tcp::State::Established => {
+                s.connecting = false;
+                Ok(())
+            }
+            tcp::State::Closed => {
+                s.connecting = false;
+                Err(ECONNREFUSED)
+            }
+            _ if s.nonblocking => Err(EINPROGRESS),
+            _ => Err(EAGAIN),
+        }
+    }
+
+    /// `send`/`sendto`. `dst` is ignored for connected TCP (Linux).
+    pub fn send(
+        &mut self,
+        s: &mut Sock,
+        data: &[u8],
+        dst: Option<IpEndpoint>,
+    ) -> Result<usize, i64> {
+        if s.shut_wr {
+            return Err(EPIPE);
+        }
+        match s.kind {
+            Kind::Dgram => {
+                let dst = match dst {
+                    Some(d) => route(d)?,
+                    None => s.peer.ok_or(EDESTADDRREQ)?,
+                };
+                if data.len() > UDP_MAX {
+                    return Err(EMSGSIZE);
+                }
+                let h = self.udp_open(s)?;
+                let u = self.set.get_mut::<udp::Socket>(h);
+                if !u.can_send() {
+                    return Err(EAGAIN);
+                }
+                u.send_slice(data, dst).map_err(|_| EAGAIN)?;
+                self.pump();
+                Ok(data.len())
+            }
+            Kind::Stream => {
+                let State::Tcp(h) = s.state else {
+                    return Err(if s.is_listening() || matches!(s.state, State::Idle) {
+                        ENOTCONN
+                    } else {
+                        EPIPE
+                    });
+                };
+                self.pump();
+                let t = self.set.get_mut::<tcp::Socket>(h);
+                match t.state() {
+                    tcp::State::SynSent | tcp::State::SynReceived => return Err(EAGAIN),
+                    tcp::State::Closed if s.connecting => return Err(ECONNREFUSED),
+                    _ => {}
+                }
+                if !t.may_send() {
+                    return Err(if t.state() == tcp::State::Closed {
+                        ECONNRESET
+                    } else {
+                        EPIPE
+                    });
+                }
+                let n = t.send_slice(data).map_err(|_| EPIPE)?;
+                if n == 0 && !data.is_empty() {
+                    return Err(EAGAIN);
+                }
+                self.pump();
+                Ok(n)
+            }
+        }
+    }
+
+    /// `recv`/`recvfrom`: bytes read and the sender. `peek` leaves data
+    /// queued. A UDP datagram larger than `buf` is truncated and the
+    /// full length is returned in `.2` (for `MSG_TRUNC`).
+    pub fn recv(
+        &mut self,
+        s: &mut Sock,
+        buf: &mut [u8],
+        peek: bool,
+    ) -> Result<(usize, Option<IpEndpoint>, usize), i64> {
+        self.pump();
+        match s.state {
+            State::Udp(h) => {
+                let u = self.set.get_mut::<udp::Socket>(h);
+                let r = if peek {
+                    u.peek().map(|(d, m)| (d, *m))
+                } else {
+                    u.recv()
+                };
+                match r {
+                    Ok((data, meta)) => {
+                        let n = data.len().min(buf.len());
+                        buf[..n].copy_from_slice(&data[..n]);
+                        Ok((n, Some(meta.endpoint), data.len()))
+                    }
+                    Err(_) if s.shut_rd => Ok((0, None, 0)),
+                    Err(_) => Err(EAGAIN),
+                }
+            }
+            State::Idle if s.kind == Kind::Dgram => Err(EAGAIN),
+            State::Tcp(h) => {
+                let t = self.set.get_mut::<tcp::Socket>(h);
+                if t.can_recv() {
+                    let n = if peek {
+                        t.peek_slice(buf)
+                    } else {
+                        t.recv_slice(buf)
+                    }
+                    .map_err(|_| ECONNRESET)?;
+                    self.pump();
+                    return Ok((n, None, n));
+                }
+                match t.state() {
+                    tcp::State::SynSent | tcp::State::SynReceived => Err(EAGAIN),
+                    _ if s.shut_rd || !t.may_recv() => Ok((0, None, 0)),
+                    _ => Err(EAGAIN),
+                }
+            }
+            _ => Err(ENOTCONN),
+        }
+    }
+
+    /// `shutdown(2)`: `how` is SHUT_RD (0), SHUT_WR (1) or SHUT_RDWR (2).
+    pub fn shutdown(&mut self, s: &mut Sock, how: i32) -> Result<(), i64> {
+        if !(0..=2).contains(&how) {
+            return Err(EINVAL);
+        }
+        match s.state {
+            State::Tcp(h) => {
+                if how != 1 {
+                    s.shut_rd = true;
+                }
+                if how != 0 && !s.shut_wr {
+                    s.shut_wr = true;
+                    self.set.get_mut::<tcp::Socket>(h).close();
+                    self.pump();
+                }
+                Ok(())
+            }
+            State::Udp(_) if s.peer.is_some() => {
+                s.shut_rd |= how != 1;
+                s.shut_wr |= how != 0;
+                Ok(())
+            }
+            _ => Err(ENOTCONN),
+        }
+    }
+
+    /// Release the socket (last descriptor closed).
+    pub fn close(&mut self, s: &mut Sock) {
+        let listening = s.is_listening();
+        match core::mem::replace(&mut s.state, State::Closed) {
+            State::Tcp(h) => {
+                let t = self.set.get_mut::<tcp::Socket>(h);
+                if t.can_recv() {
+                    // Unread data: reset like Linux.
+                    t.abort();
+                } else {
+                    t.close();
+                }
+                self.draining.push(h);
+            }
+            State::Listening { pool } => {
+                for h in pool {
+                    self.set.get_mut::<tcp::Socket>(h).abort();
+                    self.draining.push(h);
+                }
+            }
+            State::Udp(h) => {
+                self.set.remove(h);
+            }
+            State::Idle | State::Closed => {}
+        }
+        if s.port_held {
+            s.port_held = false;
+            if let Some(l) = s.local {
+                self.release(s.kind, l.port, listening);
+            }
+        }
+        self.pump();
+    }
+
+    /// `getsockname`.
+    pub fn local_addr(&self, s: &Sock) -> IpEndpoint {
+        if let State::Tcp(h) = s.state {
+            if let Some(l) = self.set.get::<tcp::Socket>(h).local_endpoint() {
+                return l;
+            }
+        }
+        s.local.unwrap_or(unspecified(0))
+    }
+
+    /// `getpeername`.
+    pub fn peer_addr(&self, s: &Sock) -> Result<IpEndpoint, i64> {
+        match s.state {
+            State::Tcp(h) => {
+                let t = self.set.get::<tcp::Socket>(h);
+                match t.state() {
+                    tcp::State::SynSent | tcp::State::SynReceived | tcp::State::Closed => {
+                        Err(ENOTCONN)
+                    }
+                    _ => t.remote_endpoint().ok_or(ENOTCONN),
+                }
+            }
+            State::Udp(_) => s.peer.ok_or(ENOTCONN),
+            _ => Err(ENOTCONN),
+        }
+    }
+
+    /// `TCP_NODELAY`.
+    pub fn set_nodelay(&mut self, s: &mut Sock, on: bool) {
+        s.nodelay = on;
+        if let State::Tcp(h) = s.state {
+            self.set.get_mut::<tcp::Socket>(h).set_nagle_enabled(!on);
+        }
+    }
+
+    /// `SO_ERROR`: the pending error, cleared on read.
+    pub fn take_error(&mut self, s: &mut Sock) -> i64 {
+        self.pump();
+        if let State::Tcp(h) = s.state {
+            if s.connecting && self.set.get::<tcp::Socket>(h).state() == tcp::State::Closed {
+                s.connecting = false;
+                return ECONNREFUSED;
+            }
+        }
+        core::mem::take(&mut s.so_error)
+    }
+
+    /// poll/epoll readiness.
+    pub fn readiness(&mut self, s: &Sock) -> u16 {
+        self.pump();
+        match &s.state {
+            State::Listening { pool } => {
+                let any = pool.iter().any(|&h| {
+                    !matches!(
+                        self.set.get::<tcp::Socket>(h).state(),
+                        tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed
+                    )
+                });
+                if any { POLLIN } else { 0 }
+            }
+            State::Tcp(h) => {
+                let t = self.set.get::<tcp::Socket>(*h);
+                let mut r = 0;
+                match t.state() {
+                    tcp::State::SynSent | tcp::State::SynReceived => return 0,
+                    tcp::State::Closed if s.connecting => return POLLOUT | POLLERR | POLLHUP,
+                    _ => {}
+                }
+                if t.can_recv() || !t.may_recv() || s.shut_rd {
+                    r |= POLLIN;
+                }
+                if !t.may_recv() {
+                    r |= POLLRDHUP;
+                }
+                if t.can_send() || !t.may_send() {
+                    r |= POLLOUT;
+                }
+                if t.state() == tcp::State::Closed || (!t.may_send() && !t.may_recv()) {
+                    r |= POLLHUP;
+                }
+                r
+            }
+            State::Udp(h) => {
+                let u = self.set.get::<udp::Socket>(*h);
+                let mut r = 0;
+                if u.can_recv() || s.shut_rd {
+                    r |= POLLIN;
+                }
+                if u.can_send() {
+                    r |= POLLOUT;
+                }
+                r
+            }
+            State::Idle if s.kind == Kind::Dgram => POLLOUT,
+            State::Idle => POLLOUT | POLLHUP,
+            State::Closed => POLLHUP,
+        }
+    }
+
+    /// Number of live smoltcp sockets (leak checks).
+    pub fn socket_count(&self) -> usize {
+        self.set.iter().count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lo(port: u16) -> IpEndpoint {
+        IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), port)
+    }
+
+    fn connect_pair(st: &mut Stack, port: u16) -> (Sock, Sock, Sock) {
+        let mut l = Sock::new(Kind::Stream);
+        st.bind(&mut l, lo(port)).unwrap();
+        st.listen(&mut l, 4).unwrap();
+        let mut c = Sock::new(Kind::Stream);
+        c.nonblocking = true;
+        let r = st.connect(&mut c, lo(port));
+        assert!(r == Ok(()) || r == Err(EINPROGRESS), "{r:?}");
+        let (a, peer) = st.accept(&mut l).unwrap();
+        assert_eq!(peer, st.local_addr(&c));
+        (l, c, a)
+    }
+
+    #[test]
+    fn sockaddr_roundtrip_and_errors() {
+        let ep = lo(8080);
+        assert_eq!(parse_sockaddr(&encode_sockaddr(ep)), Ok(ep));
+        assert_eq!(parse_sockaddr(&[10, 0]), Err(EAFNOSUPPORT));
+        assert_eq!(parse_sockaddr(&[2, 0, 0]), Err(EINVAL));
+        assert_eq!(parse_sockaddr(&[]), Err(EINVAL));
+    }
+
+    #[test]
+    fn tcp_loopback_echo_and_eof() {
+        let mut st = Stack::new(0);
+        let (mut l, mut c, mut a) = connect_pair(&mut st, 7000);
+        assert_eq!(st.connect(&mut c, lo(7000)), Err(EISCONN));
+        assert_eq!(st.send(&mut c, b"ping", None), Ok(4));
+        let mut buf = [0u8; 16];
+        assert_eq!(st.recv(&mut a, &mut buf, true).unwrap().0, 4);
+        assert_eq!(st.recv(&mut a, &mut buf, false).unwrap().0, 4);
+        assert_eq!(&buf[..4], b"ping");
+        assert_eq!(st.recv(&mut a, &mut buf, false), Err(EAGAIN));
+        assert_eq!(st.send(&mut a, b"pong!", None), Ok(5));
+        assert_eq!(st.recv(&mut c, &mut buf, false).unwrap().0, 5);
+        assert_eq!(st.peer_addr(&a).unwrap(), st.local_addr(&c));
+        assert_eq!(st.peer_addr(&c).unwrap(), lo(7000));
+        // Half close: the peer reads EOF, can still send back.
+        st.shutdown(&mut c, 1).unwrap();
+        assert_eq!(st.recv(&mut a, &mut buf, false).unwrap().0, 0);
+        assert_ne!(st.readiness(&a) & POLLRDHUP, 0);
+        assert_eq!(st.send(&mut c, b"x", None), Err(EPIPE));
+        assert_eq!(st.send(&mut a, b"late", None), Ok(4));
+        assert_eq!(st.recv(&mut c, &mut buf, false).unwrap().0, 4);
+        st.close(&mut a);
+        st.close(&mut c);
+        st.close(&mut l);
+        st.poll(10_000);
+        assert_eq!(st.socket_count(), 0);
+        assert!(st.tcp_ports.is_empty());
+    }
+
+    #[test]
+    fn connect_refused_and_errors() {
+        let mut st = Stack::new(0);
+        let mut c = Sock::new(Kind::Stream);
+        assert_eq!(st.connect(&mut c, lo(9)), Err(ECONNREFUSED));
+        let mut n = Sock::new(Kind::Stream);
+        n.nonblocking = true;
+        let r = st.connect(&mut n, lo(9));
+        assert!(r == Err(ECONNREFUSED) || r == Err(EINPROGRESS));
+        let mut u = Sock::new(Kind::Stream);
+        assert_eq!(
+            st.connect(
+                &mut u,
+                IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)), 80)
+            ),
+            Err(ENETUNREACH)
+        );
+        let mut buf = [0u8; 4];
+        assert_eq!(st.recv(&mut u, &mut buf, false), Err(ENOTCONN));
+        assert_eq!(st.send(&mut u, b"x", None), Err(ENOTCONN));
+        assert_eq!(st.peer_addr(&u), Err(ENOTCONN));
+        assert_eq!(st.shutdown(&mut u, 1), Err(ENOTCONN));
+        assert_eq!(st.shutdown(&mut u, 7), Err(EINVAL));
+    }
+
+    #[test]
+    fn bind_conflicts_and_reuseaddr() {
+        let mut st = Stack::new(0);
+        let mut a = Sock::new(Kind::Stream);
+        st.bind(&mut a, lo(5000)).unwrap();
+        assert_eq!(st.bind(&mut a, lo(5001)), Err(EINVAL));
+        let mut b = Sock::new(Kind::Stream);
+        assert_eq!(st.bind(&mut b, lo(5000)), Err(EADDRINUSE));
+        let mut x = Sock::new(Kind::Stream);
+        assert_eq!(
+            st.bind(
+                &mut x,
+                IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(10, 1, 1, 1)), 1)
+            ),
+            Err(EADDRNOTAVAIL)
+        );
+        st.close(&mut a);
+        st.bind(&mut b, lo(5000)).unwrap();
+        // UDP ports are separate from TCP ones.
+        let mut u = Sock::new(Kind::Dgram);
+        st.bind(&mut u, lo(5000)).unwrap();
+        // SO_REUSEADDR on both lets two non-listening sockets share a port.
+        let mut r1 = Sock::new(Kind::Stream);
+        r1.reuseaddr = true;
+        st.bind(&mut r1, lo(5100)).unwrap();
+        let mut r2 = Sock::new(Kind::Stream);
+        r2.reuseaddr = true;
+        st.bind(&mut r2, lo(5100)).unwrap();
+        assert_eq!(st.listen(&mut r1, 1), Err(EADDRINUSE));
+        // Ephemeral bind fills in a port.
+        let mut e = Sock::new(Kind::Stream);
+        st.bind(&mut e, unspecified(0)).unwrap();
+        assert!(EPHEMERAL.contains(&st.local_addr(&e).port));
+    }
+
+    #[test]
+    fn backlog_accepts_several_and_readiness() {
+        let mut st = Stack::new(0);
+        let mut l = Sock::new(Kind::Stream);
+        st.bind(&mut l, lo(6000)).unwrap();
+        st.listen(&mut l, 2).unwrap();
+        assert_eq!(st.readiness(&l), 0);
+        let mut buf = [0u8; 4];
+        let mut rs = Vec::new();
+        let mut cs: Vec<Sock> = (0..4)
+            .map(|_| {
+                let mut c = Sock::new(Kind::Stream);
+                c.nonblocking = true;
+                rs.push(st.connect(&mut c, lo(6000)));
+                c
+            })
+            .collect();
+        assert_eq!(st.readiness(&l), POLLIN);
+        let (mut a1, _) = st.accept(&mut l).unwrap();
+        let (mut a2, _) = st.accept(&mut l).unwrap();
+        let (mut a3, _) = st.accept(&mut l).unwrap();
+        // Past backlog + 1 a loopback SYN finds no listener and is reset.
+        // Known gap: Linux drops it so the client retries.
+        assert_eq!(rs[3], Err(ECONNREFUSED));
+        assert_eq!(st.accept(&mut l).err(), Some(EAGAIN));
+        assert_eq!(st.send(&mut cs[0], b"one", None), Ok(3));
+        assert_ne!(st.readiness(&a1) & POLLIN, 0);
+        assert_eq!(st.readiness(&a2) & POLLIN, 0);
+        assert_ne!(st.readiness(&a2) & POLLOUT, 0);
+        assert_eq!(st.recv(&mut a1, &mut buf, false).unwrap().0, 3);
+        for c in cs.iter_mut() {
+            st.close(c);
+        }
+        st.close(&mut a1);
+        st.close(&mut a2);
+        st.close(&mut a3);
+        st.close(&mut l);
+    }
+
+    #[test]
+    fn udp_sendto_recvfrom_connect_trunc() {
+        let mut st = Stack::new(0);
+        let mut srv = Sock::new(Kind::Dgram);
+        st.bind(&mut srv, lo(5353)).unwrap();
+        let mut cli = Sock::new(Kind::Dgram);
+        assert_eq!(st.send(&mut cli, b"x", None), Err(EDESTADDRREQ));
+        assert_eq!(st.send(&mut cli, b"hello", Some(lo(5353))), Ok(5));
+        let mut buf = [0u8; 3];
+        let (n, from, full) = st.recv(&mut srv, &mut buf, false).unwrap();
+        assert_eq!((n, full, &buf[..]), (3, 5, &b"hel"[..]));
+        assert_eq!(from, Some(st.local_addr(&cli)).map(|l| lo(l.port)));
+        assert_eq!(st.recv(&mut srv, &mut buf, false), Err(EAGAIN));
+        st.connect(&mut cli, lo(5353)).unwrap();
+        assert_eq!(st.send(&mut cli, b"ab", None), Ok(2));
+        let mut big = [0u8; 8];
+        assert_eq!(st.recv(&mut srv, &mut big, true).unwrap().0, 2);
+        assert_eq!(st.recv(&mut srv, &mut big, false).unwrap().0, 2);
+        assert_eq!(st.peer_addr(&cli), Ok(lo(5353)));
+        st.close(&mut cli);
+        st.close(&mut srv);
+        assert_eq!(st.socket_count(), 0);
+        assert!(st.udp_ports.is_empty());
+    }
+}

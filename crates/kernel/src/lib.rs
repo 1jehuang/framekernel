@@ -11,6 +11,7 @@ pub mod control_plane;
 mod elf;
 pub mod filedata;
 pub mod futex;
+pub mod inet;
 mod linux_abi;
 pub mod net;
 pub mod proc;
