@@ -82,6 +82,19 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 - [x] Further P0 hardening: bounded production copy-span traversal, checked 4K mapping admission/leaf encoding, and private context stack preparation/layout proofs. Full ownership, lifetime and assembly correctness remain open.
 - [ ] Complete P0 ownership, mapping/usercopy/fault, privilege-transition and DMA isolation proofs. Passing the current harness suite does not close this gate.
 - [x] Repeat workload acceptance on disposable AWS `.metal` with bounded-TTL termination (run 15, 780a03a, `c7i.metal-24xl` legacy BIOS, IOMMU on: NVMe rootfs, rustc, cargo build/test/run and the concurrency probe all exit 0; instance terminated, AMI/snapshots deleted). The Jcode guest workload is not included yet.
+  - Matched data point (56b950b, `c7i.metal-24xl`, guest legacy BIOS with `workload-bench` vs AL2023 6.18 with `scripts/aws-linux-baseline.sh` and the same `rustc-rootfs.tar` pinned to 1 CPU; 7 samples each after 1 warm-up; median [min-max] ms; guest ms from TSC at 2.4 GHz):
+
+    | Workload | rust-kernel IOMMU on | rust-kernel IOMMU off | AL2023 |
+    |---|---|---|---|
+    | rustc std_app.rs (compile+link) | 278.6 [278.3-281.4] | 278.5 [278.2-281.4] | 68.7 [62.9-73.6] |
+    | cargo build | 749.7 [749.2-749.8] | 750.3 [749.5-750.7] | 131.0 [130.1-132.6] |
+    | cargo test (20) | 1515.5 [1514.6-1515.7] | 1516.4 [1515.0-1520.7] | 243.1 [241.6-245.7] |
+    | cargo vendor test (30) | 3907.6 [3904.0-3913.2] | 3909.3 [3904.2-3912.4] (n=6, 1 line lost from the console) | 1505.4 [1503.3-1507.8] |
+    | cargo proc-macro (35, `cargo run`) | 671.8 [671.6-673.3] | 672.7 [672.2-674.0] | 134.1 [133.5-134.6] |
+    | concurrency probe (40) | 34.3 [34.3-34.4] | 34.3 [34.2-34.3] | 83.3 [80.6-160.9] |
+    | lld-wrap --version (45) | 22.6 [22.4-23.2] | 22.5 [22.3-23.1] | 8.5 [8.3-9.2] |
+
+    VT-d translation costs no measurable time on these workloads (on/off medians within 0.1%). The guest is 2.6x to 6.2x slower than Linux on the compile workloads and 2.4x faster on the concurrency probe. These numbers cover one instance per configuration and are not a general speed claim.
 - [ ] Run matched repeated compile/link/run, Cargo and Jcode benchmarks with identical inputs, toolchains, cache states and timing boundaries, calibrated clocks, sample counts and variability. Measure gVisor/Firecracker separately before claiming ratios.
 
 ### Security Model: What Is Ruled Out (and What Remains)
