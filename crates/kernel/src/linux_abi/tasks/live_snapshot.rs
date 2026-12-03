@@ -31,6 +31,10 @@ struct LiveSnapshot {
     frozen_mono_ns: u64,
     /// Pid that took the snapshot: only it (or its descendants' thaws) may use it.
     owner: i64,
+    /// Frozen descendants, parents first (empty unless `FREEZE_TREE`).
+    members: Vec<Member>,
+    /// Unreaped zombies of the tree: `(parent index, vpid, status)`.
+    zombies: Vec<(usize, i64, i32)>,
 }
 
 static SNAPSHOTS: SpinLock<BTreeMap<u64, LiveSnapshot>> = SpinLock::new(BTreeMap::new());
@@ -46,17 +50,95 @@ static LAST_THAW_PML4_NS: AtomicU64 = AtomicU64::new(0);
 /// Upper bound on live snapshots per kernel (each pins a PML4 and frames).
 const MAX_SNAPSHOTS: usize = 64;
 
-/// Freeze the caller. Returns the snapshot id; a thawed clone sees 0.
-pub(in crate::linux_abi) fn freeze() -> SyscallAction {
+/// A frozen descendant of the snapshot's root process (`FREEZE_TREE`).
+struct Member {
+    proc: ProcessContext,
+    /// Its parked register image: a preempted point, or a blocking syscall
+    /// rewound for re-issue (continuation-style, see `tasks`).
+    regs: UserRegs,
+    pml4: u64,
+    /// Index of its parent in `[root, members..]`.
+    parent: usize,
+}
+
+/// Template of `p` for a snapshot or clone `pid`: everything but the address
+/// space, including every thread (the caller resumes from its own regs; its
+/// siblings keep their saved state, runnable or parked in `FUTEX_WAIT`, and
+/// their tids, which live in the frozen memory).
+fn capture(p: &ProcessContext, pid: i64) -> ProcessContext {
+    // Re-seeds the CSPRNG (spawn_child_context) before any Ring 3 return.
+    let mut c = spawn_child_context(p, pid);
+    c.vmas = p.vmas.clone();
+    c.threads = p.threads.clone();
+    c.active_tid = p.active_tid;
+    // Per-clone pid namespace: it keeps seeing the frozen pid and tids.
+    c.vpid = p.vpid;
+    c.active_clear_tid = p.active_clear_tid;
+    c.runnable = p.runnable.clone();
+    c.futex_parked = p.futex_parked.clone();
+    c.mono_lag = p.mono_lag;
+    c
+}
+
+/// CoW clone of the user address space rooted at `pml4` (read while active).
+fn clone_space(pml4: u64, lagged_vvar: bool) -> Option<u64> {
+    let active = paging::active_pml4();
+    paging::switch_pml4(pml4);
+    let c = paging::clone_user_pml4(pml4);
+    if let (Some(c), true) = (c, lagged_vvar) {
+        // The clone's MONOTONIC lags: its vDSO must take the syscall.
+        paging::switch_pml4(c);
+        crate::vdso::use_lagged_vvar_current();
+    }
+    paging::switch_pml4(active);
+    c
+}
+
+/// `FREEZE` flag: also freeze every live descendant process (a process tree).
+pub(in crate::linux_abi) const FREEZE_TREE: u64 = 1;
+
+/// Freeze the caller (with `FREEZE_TREE`, also its live descendants).
+/// Returns the snapshot id; a thawed clone sees 0.
+pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
     let t0 = now_ns();
+    if flags & !FREEZE_TREE != 0 {
+        return SyscallAction::Return(-EINVAL);
+    }
     let mut regs = hal::syscall::current_user_regs();
     let mut g = CURRENT_PROC.lock();
+    let mut s = SCHED.lock();
     let Some(cur) = g.as_mut() else {
         return SyscallAction::Return(-ENOSYS);
     };
+    ensure_session(cur, &mut s);
     if cur.task.vfork_parent.is_some() {
         // A vfork child borrows its parent's address space.
         return SyscallAction::Return(-EINVAL);
+    }
+    // Descendants in tree order (a parent before its children).
+    let mut order: Vec<i64> = Vec::new();
+    let mut tree_zombies: Vec<(usize, i64, i32)> = Vec::new();
+    if flags & FREEZE_TREE != 0 {
+        let mut i = 0;
+        let mut pids = alloc::vec![cur.pid];
+        while i < pids.len() {
+            let parent = pids[i];
+            for p in s.parked.values() {
+                if p.proc.task.parent == parent {
+                    // vfork pairs share one address space; other namespaces
+                    // are not part of this snapshot's files.
+                    if p.proc.task.vfork_parent.is_some() || p.proc.task.ns != cur.task.ns {
+                        return SyscallAction::Return(-EINVAL);
+                    }
+                    pids.push(p.proc.pid);
+                }
+            }
+            for z in s.zombies.iter().filter(|z| z.0 == parent) {
+                tree_zombies.push((i, z.3, z.2));
+            }
+            i += 1;
+        }
+        order = pids.split_off(1);
     }
     let mut snaps = SNAPSHOTS.lock();
     if snaps.len() >= MAX_SNAPSHOTS {
@@ -65,18 +147,32 @@ pub(in crate::linux_abi) fn freeze() -> SyscallAction {
     let Some(pml4) = paging::clone_user_pml4(paging::active_pml4()) else {
         return SyscallAction::Return(-ENOMEM);
     };
+    let mut members: Vec<Member> = Vec::with_capacity(order.len());
+    let mut index = alloc::vec![cur.pid];
+    for pid in &order {
+        let p = &s.parked[pid];
+        let Some(m4) = clone_space(p.proc.task.pml4, false) else {
+            for m in members {
+                let _ = paging::destroy_user_pml4(m.pml4);
+            }
+            let _ = paging::destroy_user_pml4(pml4);
+            return SyscallAction::Return(-ENOMEM);
+        };
+        let parent = index
+            .iter()
+            .position(|&x| x == p.proc.task.parent)
+            .expect("tree order");
+        members.push(Member {
+            proc: capture(&p.proc, 0),
+            regs: p.regs,
+            pml4: m4,
+            parent,
+        });
+        index.push(*pid);
+    }
+    drop(s);
     cur.flush_wbuf();
-    let mut tmpl = spawn_child_context(cur, 0);
-    tmpl.vmas = cur.vmas.clone();
-    // Every thread: the caller resumes from `regs`; its siblings keep their
-    // saved state (runnable, or parked in FUTEX_WAIT) and their tids, which
-    // live in the frozen memory (pthread structs, robust/PI futex words).
-    tmpl.threads = cur.threads.clone();
-    tmpl.active_tid = cur.active_tid;
-    tmpl.vpid = cur.vpid;
-    tmpl.active_clear_tid = cur.active_clear_tid;
-    tmpl.runnable = cur.runnable.clone();
-    tmpl.futex_parked = cur.futex_parked.clone();
+    let tmpl = capture(cur, 0);
     regs.rax = 0;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     snaps.insert(
@@ -88,13 +184,16 @@ pub(in crate::linux_abi) fn freeze() -> SyscallAction {
             vfs: cur.vfs.snapshot(),
             frozen_mono_ns: t0,
             owner: cur.pid,
+            members,
+            zombies: tree_zombies,
         },
     );
     LAST_FREEZE_NS.store(now_ns().saturating_sub(t0), Ordering::Relaxed);
     SyscallAction::Return(id as i64)
 }
 
-/// Spawn a runnable child of the caller from snapshot `id`; returns its pid.
+/// Spawn a runnable child of the caller from snapshot `id` (and, for a tree
+/// snapshot, its descendants under it); returns the root clone's pid.
 pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     let t0 = now_ns();
     let mut g = CURRENT_PROC.lock();
@@ -110,69 +209,79 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     if snap.owner != cur.pid {
         return SyscallAction::Return(-EPERM);
     }
-    // Clone the frozen tree: clone_user_pml4 only reads the active root.
     let tp = now_ns();
-    let active = paging::active_pml4();
-    paging::switch_pml4(snap.pml4);
-    let child_pml4 = paging::clone_user_pml4(snap.pml4);
-    if let Some(c) = child_pml4 {
-        // The clone's MONOTONIC lags: its vDSO must take the syscall.
-        paging::switch_pml4(c);
-        crate::vdso::use_lagged_vvar_current();
+    let mut spaces: Vec<u64> = Vec::with_capacity(1 + snap.members.len());
+    for m4 in core::iter::once(snap.pml4).chain(snap.members.iter().map(|m| m.pml4)) {
+        match clone_space(m4, true) {
+            Some(c) => spaces.push(c),
+            None => {
+                for c in spaces {
+                    let _ = paging::destroy_user_pml4(c);
+                }
+                return SyscallAction::Return(-ENOMEM);
+            }
+        }
     }
-    paging::switch_pml4(active);
     LAST_THAW_PML4_NS.store(now_ns().saturating_sub(tp), Ordering::Relaxed);
-    let Some(child_pml4) = child_pml4 else {
-        return SyscallAction::Return(-ENOMEM);
-    };
-    let pid = alloc_pid();
-    // Re-seeds the CSPRNG (spawn_child_context) before any Ring 3 return.
-    let mut child = spawn_child_context(&snap.proc, pid);
-    child.vmas = snap.proc.vmas.clone();
-    let frozen_for = now_ns().saturating_sub(snap.frozen_mono_ns);
-    child.threads = snap.proc.threads.clone();
-    child.active_tid = snap.proc.active_tid;
-    // Per-clone pid namespace: it keeps seeing the frozen pid and tids.
-    child.vpid = snap.proc.vpid;
-    child.active_clear_tid = snap.proc.active_clear_tid;
-    child.runnable = snap.proc.runnable.clone();
-    child.futex_parked = snap.proc.futex_parked.clone();
-    // Sibling timeouts exclude the frozen interval, like CLOCK_MONOTONIC.
-    let shift = |d: &mut Option<u64>| *d = d.map(|t| t.saturating_add(frozen_for));
-    for t in child.runnable.iter_mut() {
-        shift(&mut t.wait_deadline);
-    }
-    for (_, d, t) in child.futex_parked.iter_mut() {
-        shift(d);
-        shift(&mut t.wait_deadline);
-    }
-    // Pipes/sockets reaching live processes outside the clone are cut.
-    child.sever_external_fds();
-    child.task.parent = cur.pid;
-    child.task.pml4 = child_pml4;
-    child.task.owns_pml4 = true;
     // Clocks (Linux suspend semantics, timens style): the frozen interval
-    // is excluded from the clone's CLOCK_MONOTONIC, so it resumes at the
-    // value it had at freeze and never goes backward; BOOTTIME and REALTIME
+    // is excluded from the clones' CLOCK_MONOTONIC, so they resume at the
+    // value they had at freeze and never go backward; BOOTTIME and REALTIME
     // include it. A live (same-boot) thaw keeps REALTIME: it is the same
     // TSC-anchored wall clock, and a CMOS read cost ~0.57 ms per thaw. Only
     // a cross-boot restore (phase 3) calls `resync_realtime`.
-    child.mono_lag = snap
-        .proc
-        .mono_lag
-        .saturating_add(now_ns().saturating_sub(snap.frozen_mono_ns));
-    // Its own filesystem namespace, starting at the frozen files (O(1)).
+    let frozen_for = now_ns().saturating_sub(snap.frozen_mono_ns);
+    // Its own filesystem namespace, starting at the frozen files (O(1)),
+    // shared by the whole thawed tree.
     let ns = NEXT_NS.fetch_add(1, Ordering::Relaxed);
-    child.task.ns = ns;
+    let srcs = core::iter::once((&snap.proc, snap.regs, usize::MAX))
+        .chain(snap.members.iter().map(|m| (&m.proc, m.regs, m.parent)));
+    let mut tree: Vec<(ProcessContext, UserRegs)> = Vec::with_capacity(spaces.len());
+    for ((src, regs, parent), pml4) in srcs.zip(spaces) {
+        let pid = alloc_pid();
+        let mut child = capture(src, pid);
+        child.mono_lag = src.mono_lag.saturating_add(frozen_for);
+        // Sibling timeouts exclude the frozen interval, like CLOCK_MONOTONIC.
+        let shift = |d: &mut Option<u64>| *d = d.map(|t| t.saturating_add(frozen_for));
+        for t in child.runnable.iter_mut() {
+            shift(&mut t.wait_deadline);
+        }
+        for (_, d, t) in child.futex_parked.iter_mut() {
+            shift(d);
+            shift(&mut t.wait_deadline);
+        }
+        child.task.parent = if parent == usize::MAX {
+            cur.pid
+        } else {
+            tree[parent].0.pid
+        };
+        child.task.pml4 = pml4;
+        child.task.owns_pml4 = true;
+        child.task.ns = ns;
+        ns_get(&mut s, ns);
+        tree.push((child, regs));
+    }
+    // Frozen zombies stay waitable by their (cloned) parents.
+    for &(parent, vpid, status) in &snap.zombies {
+        let zp = tree[parent].0.pid;
+        s.zombies.push((zp, alloc_pid(), status, vpid));
+    }
+    // Pipes/sockets reaching live processes outside the tree are cut; those
+    // between its members are copied and stay connected.
+    {
+        let mut procs: Vec<&mut ProcessContext> = tree.iter_mut().map(|t| &mut t.0).collect();
+        ProcessContext::sever_external_fds(&mut procs);
+    }
     let vfs = cur.vfs.fork_from(&snap.vfs);
     s.namespaces.insert(ns, vfs);
-    ns_get(&mut s, ns);
-    let regs = snap.regs;
     drop(snaps);
-    s.parked.insert(pid, Parked { proc: child, regs });
-    s.rq.enqueue((pid, 0));
+    let root = tree[0].0.pid;
+    for (proc, regs) in tree {
+        let pid = proc.pid;
+        s.parked.insert(pid, Parked { proc, regs });
+        s.rq.enqueue((pid, 0));
+    }
     LAST_THAW_NS.store(now_ns().saturating_sub(t0), Ordering::Relaxed);
-    SyscallAction::Return(pid)
+    SyscallAction::Return(root)
 }
 
 /// `[acct]` stats: `[last_freeze_ns, last_thaw_ns, live_snapshots, thaw_pml4_ns]`.
@@ -214,8 +323,15 @@ pub(in crate::linux_abi) fn drop_snapshot(id: u64, caller: i64) -> i64 {
     let mut snap = snaps.remove(&id).expect("checked above");
     drop(snaps);
     snap.proc.close_all_fds();
-    if paging::destroy_user_pml4(snap.pml4).is_err() {
-        return -EBUSY;
+    let mut r = 0;
+    for m in snap.members.iter_mut() {
+        m.proc.close_all_fds();
+        if paging::destroy_user_pml4(m.pml4).is_err() {
+            r = -EBUSY;
+        }
     }
-    0
+    if paging::destroy_user_pml4(snap.pml4).is_err() {
+        r = -EBUSY;
+    }
+    r
 }

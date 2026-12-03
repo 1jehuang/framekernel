@@ -22,6 +22,8 @@ mod scripted;
 mod signal;
 pub mod smol_net;
 pub mod snapshot;
+pub mod snapshot_image;
+pub mod snapshot_seal;
 pub mod stats;
 pub mod syscall_policy;
 pub mod tarfs;

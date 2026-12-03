@@ -580,13 +580,14 @@ impl ProcessContext {
         }
     }
 
-    /// Snapshot thaw: give this clone private copies of the pipes, socket
-    /// pairs and epoll sets whose every end it holds, and cut the rest, which
-    /// still connect to live processes outside the clone. A cut pipe write end
+    /// Snapshot thaw of a process tree: give the clones private copies of the
+    /// pipes, socket pairs, eventfds and epoll sets whose every end the tree
+    /// holds (shared consistently between its members), and cut the rest,
+    /// which still connect to live processes outside it. A cut pipe write end
     /// gets `EPIPE`, a cut read end EOF after its buffered bytes, a cut socket
     /// pair end `EPIPE` on send and EOF on recv, a cut TCP socket
     /// `ECONNRESET`. Old pipe write ends release their writer counts.
-    fn sever_external_fds(&mut self) {
+    pub(super) fn sever_external_fds(tree: &mut [&mut ProcessContext]) {
         use alloc::collections::BTreeMap;
         let key = |e: &FdEntry| match e {
             FdEntry::PipeRead(p) | FdEntry::PipeWrite(p) => Arc::as_ptr(p) as usize,
@@ -595,7 +596,7 @@ impl ProcessContext {
         // Pipes with both ends here: old buffer -> (has read, has write).
         let mut ends: BTreeMap<usize, (bool, bool)> = BTreeMap::new();
         let mut inboxes: BTreeMap<usize, ()> = BTreeMap::new();
-        for e in self.fds.iter().flatten() {
+        for e in tree.iter().flat_map(|p| p.fds.iter().flatten()) {
             match e {
                 FdEntry::PipeRead(_) => ends.entry(key(e)).or_default().0 = true,
                 FdEntry::PipeWrite(_) => ends.entry(key(e)).or_default().1 = true,
@@ -607,6 +608,8 @@ impl ProcessContext {
         }
         let mut pipes: BTreeMap<usize, Arc<SpinLock<PipeBuf>>> = BTreeMap::new();
         let mut boxes: BTreeMap<usize, Arc<Inbox>> = BTreeMap::new();
+        let mut events: BTreeMap<usize, Arc<SpinLock<EventCounter>>> = BTreeMap::new();
+        let mut epolls = BTreeMap::new();
         let copy_inbox = |s: &LocalSocket, boxes: &mut BTreeMap<usize, Arc<Inbox>>| {
             let k = Arc::as_ptr(&s.inbox) as usize;
             boxes
@@ -614,71 +617,88 @@ impl ProcessContext {
                 .or_insert_with(|| Arc::new(SpinLock::new(s.inbox.lock().clone())))
                 .clone()
         };
-        for fd in 0..self.fds.len() {
-            let Some(e) = self.fds[fd].take() else {
-                continue;
-            };
-            self.fds[fd] = Some(match e {
-                FdEntry::PipeRead(ref old) | FdEntry::PipeWrite(ref old) => {
-                    let k = key(&e);
-                    let internal = ends.get(&k).is_some_and(|&(r, w)| r && w);
-                    let is_write = matches!(e, FdEntry::PipeWrite(_));
-                    let new = pipes
-                        .entry(k)
-                        .or_insert_with(|| {
-                            let o = old.lock();
-                            Arc::new(SpinLock::new(PipeBuf {
-                                data: if is_write && !internal {
-                                    VecDeque::new()
-                                } else {
-                                    o.data.clone()
-                                },
-                                writers: 0,
-                                read_nonblocking: o.read_nonblocking,
-                                write_nonblocking: o.write_nonblocking,
-                            }))
-                        })
-                        .clone();
-                    if is_write {
-                        let mut o = old.lock();
-                        o.writers = o.writers.saturating_sub(1);
-                        if internal {
-                            new.lock().writers += 1;
+        for proc in tree.iter_mut() {
+            for fd in 0..proc.fds.len() {
+                let Some(e) = proc.fds[fd].take() else {
+                    continue;
+                };
+                proc.fds[fd] = Some(match e {
+                    FdEntry::PipeRead(ref old) | FdEntry::PipeWrite(ref old) => {
+                        let k = key(&e);
+                        let internal = ends.get(&k).is_some_and(|&(r, w)| r && w);
+                        let is_write = matches!(e, FdEntry::PipeWrite(_));
+                        let new = pipes
+                            .entry(k)
+                            .or_insert_with(|| {
+                                let o = old.lock();
+                                Arc::new(SpinLock::new(PipeBuf {
+                                    data: if is_write && !internal {
+                                        VecDeque::new()
+                                    } else {
+                                        o.data.clone()
+                                    },
+                                    writers: 0,
+                                    read_nonblocking: o.read_nonblocking,
+                                    write_nonblocking: o.write_nonblocking,
+                                }))
+                            })
+                            .clone();
+                        if is_write {
+                            let mut o = old.lock();
+                            o.writers = o.writers.saturating_sub(1);
+                            if internal {
+                                new.lock().writers += 1;
+                            }
+                            FdEntry::PipeWrite(new)
+                        } else {
+                            FdEntry::PipeRead(new)
                         }
-                        FdEntry::PipeWrite(new)
-                    } else {
-                        FdEntry::PipeRead(new)
                     }
-                }
-                FdEntry::Local(s) => {
-                    let inbox = copy_inbox(&s, &mut boxes);
-                    let peer = match s.peer.upgrade() {
-                        Some(p) if inboxes.contains_key(&(Arc::as_ptr(&p) as usize)) => {
-                            let pk = Arc::as_ptr(&p) as usize;
-                            let pb = boxes
-                                .entry(pk)
-                                .or_insert_with(|| Arc::new(SpinLock::new(p.lock().clone())))
-                                .clone();
-                            Arc::downgrade(&pb)
-                        }
-                        _ => alloc::sync::Weak::new(),
-                    };
-                    FdEntry::Local(LocalSocket {
-                        inbox,
-                        peer,
-                        stream: s.stream,
-                        nonblocking: Arc::new(core::sync::atomic::AtomicBool::new(
-                            s.nonblocking.load(core::sync::atomic::Ordering::Relaxed),
-                        )),
-                    })
-                }
-                FdEntry::Epoll(list) => {
-                    let copy = list.lock().clone();
-                    FdEntry::Epoll(Arc::new(SpinLock::new(copy)))
-                }
-                FdEntry::Socket(_) => FdEntry::Reset,
-                other => other,
-            });
+                    FdEntry::Local(s) => {
+                        let inbox = copy_inbox(&s, &mut boxes);
+                        let peer = match s.peer.upgrade() {
+                            Some(p) if inboxes.contains_key(&(Arc::as_ptr(&p) as usize)) => {
+                                let pk = Arc::as_ptr(&p) as usize;
+                                let pb = boxes
+                                    .entry(pk)
+                                    .or_insert_with(|| Arc::new(SpinLock::new(p.lock().clone())))
+                                    .clone();
+                                Arc::downgrade(&pb)
+                            }
+                            _ => alloc::sync::Weak::new(),
+                        };
+                        FdEntry::Local(LocalSocket {
+                            inbox,
+                            peer,
+                            stream: s.stream,
+                            nonblocking: Arc::new(core::sync::atomic::AtomicBool::new(
+                                s.nonblocking.load(core::sync::atomic::Ordering::Relaxed),
+                            )),
+                        })
+                    }
+                    FdEntry::Epoll(list) => FdEntry::Epoll(
+                        epolls
+                            .entry(Arc::as_ptr(&list) as usize)
+                            .or_insert_with(|| Arc::new(SpinLock::new(list.lock().clone())))
+                            .clone(),
+                    ),
+                    FdEntry::EventFd(ev) => FdEntry::EventFd(
+                        events
+                            .entry(Arc::as_ptr(&ev) as usize)
+                            .or_insert_with(|| {
+                                let e = ev.lock();
+                                Arc::new(SpinLock::new(EventCounter {
+                                    count: e.count,
+                                    semaphore: e.semaphore,
+                                    nonblocking: e.nonblocking,
+                                }))
+                            })
+                            .clone(),
+                    ),
+                    FdEntry::Socket(_) => FdEntry::Reset,
+                    other => other,
+                });
+            }
         }
     }
 
@@ -4536,7 +4556,7 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
         }
     };
     Some(match args.a2 {
-        RK_SNAP_FREEZE => tasks::freeze(),
+        RK_SNAP_FREEZE => tasks::freeze(args.a3),
         RK_SNAP_THAW => tasks::thaw(args.a3),
         RK_SNAP_ROLLBACK => SyscallAction::Return(tasks::rollback_files(args.a3)),
         RK_SNAP_DROP => SyscallAction::Return(tasks::drop_snapshot(args.a3, pid)),
@@ -4553,6 +4573,7 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
                 return Some(SyscallAction::Return(e));
             }
             let want = i64::from_le_bytes(req[..8].try_into().expect("8 bytes"));
+            let want = tasks::resolve_pid_current(want);
             let Some(b) = tasks::mailbox_collect(pid, want, false) else {
                 return Some(SyscallAction::Return(-2)); // ENOENT
             };
