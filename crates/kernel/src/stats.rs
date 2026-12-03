@@ -5,8 +5,9 @@
 //! each acceptance workload can print where its wall time went. `reset()` at
 //! workload start, `report()` at the end. User time is derived as total
 //! minus kernel (syscall + fault) time; the kernel has no idle loop during a
-//! serialized workload, so idle is reported as the time spent blocked in
-//! `sched_yield`/futex-wait syscalls.
+//! serialized workload, so idle is reported as the exclusive time spent in
+//! `sched_yield`/futex syscalls. All cycles are exclusive of nested frames
+//! (a child run inside the parent's execve is not charged to execve).
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -77,6 +78,50 @@ pub fn now() -> u64 {
     hal::rng::rdtsc()
 }
 
+// Nesting stack: execve/vfork run the child to completion inside the parent's
+// syscall, and usercopy can fault inside a syscall. Each frame records the
+// time spent in nested frames so every counter reports *exclusive* cycles.
+const MAXD: usize = 16;
+static DEPTH: AtomicU64 = AtomicU64::new(0);
+static INNER: [AtomicU64; MAXD + 1] = [const { AtomicU64::new(0) }; MAXD + 1];
+
+/// Enter a kernel frame; returns `(depth, t0)` for `exit`.
+#[inline]
+pub fn enter() -> (usize, u64) {
+    let d = DEPTH.fetch_add(1, Relaxed) as usize;
+    if d < MAXD {
+        INNER[d + 1].store(0, Relaxed);
+    }
+    (d, now())
+}
+
+/// Leave a kernel frame; returns exclusive cycles.
+#[inline]
+pub fn exit((d, t0): (usize, u64)) -> u64 {
+    let elapsed = now().wrapping_sub(t0);
+    DEPTH.fetch_sub(1, Relaxed);
+    let inner = if d < MAXD {
+        INNER[d + 1].load(Relaxed)
+    } else {
+        0
+    };
+    if d <= MAXD {
+        INNER[d].fetch_add(elapsed, Relaxed);
+    }
+    elapsed.saturating_sub(inner)
+}
+
+static USER_CYC: AtomicU64 = AtomicU64::new(0);
+
+/// Run Ring 3 (`enter_user_mode`) and charge its exclusive time as user time.
+#[inline]
+pub fn user<R>(f: impl FnOnce() -> R) -> R {
+    let frame = enter();
+    let r = f();
+    USER_CYC.fetch_add(exit(frame), Relaxed);
+    r
+}
+
 #[inline]
 pub fn syscall(nr: u64, cycles: u64) {
     let i = (nr as usize).min(NSYS - 1);
@@ -102,6 +147,8 @@ pub fn reset() {
     for a in SYS_COUNT.iter().chain(SYS_CYC.iter()) {
         a.store(0, Relaxed);
     }
+    USER_CYC.store(0, Relaxed);
+    DEPTH.store(0, Relaxed);
     for a in FAULT_COUNT.iter().chain(FAULT_CYC.iter()).chain(CTR.iter()) {
         a.store(0, Relaxed);
     }
@@ -130,15 +177,18 @@ pub fn report(tag: &str, total: u64) {
         fault_total += FAULT_CYC[i].load(Relaxed);
         fault_n += FAULT_COUNT[i].load(Relaxed);
     }
-    let idle = SYS_CYC[24].load(Relaxed) + SYS_CYC[202].load(Relaxed) / 2;
-    let kernel = sys_total + fault_total;
+    let idle = SYS_CYC[24].load(Relaxed) + SYS_CYC[202].load(Relaxed);
+    let user = USER_CYC.load(Relaxed);
+    let other = total.saturating_sub(sys_total + fault_total + user);
     let pct = |x: u64| if total == 0 { 0 } else { x * 100 / total };
     hal::kprintln!(
-        "[acct] {} total={} user~={} ({}%) syscalls={} n={} ({}%) faults={} n={} ({}%) idle~={}",
+        "[acct] {} total={} user={} ({}%) exec_setup+teardown={} ({}%) syscalls={} n={} ({}%) faults={} n={} ({}%) idle~={}",
         tag,
         total,
-        total.saturating_sub(kernel),
-        pct(total.saturating_sub(kernel)),
+        user,
+        pct(user),
+        other,
+        pct(other),
         sys_total,
         sys_n,
         pct(sys_total),

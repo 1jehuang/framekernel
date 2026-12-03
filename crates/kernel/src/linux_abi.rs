@@ -2177,14 +2177,14 @@ pub fn take_current_process() -> Option<ProcessContext> {
 /// Demand-paging `#PF` handler registered with `hal::trap::set_page_fault_handler`.
 /// Faults in a single 4 KiB page from the matching `Vma` on first touch.
 pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
-    let t0 = crate::stats::now();
+    let frame = crate::stats::enter();
     let (ok, kind) = handle_page_fault_inner(cr2, err);
     let kind = if ok {
         kind
     } else {
         crate::stats::Fault::Failed
     };
-    crate::stats::fault(kind, crate::stats::now().wrapping_sub(t0));
+    crate::stats::fault(kind, crate::stats::exit(frame));
     if !ok && (err & 1) != 0 {
         if let Some(p) = CURRENT_PROC.lock().as_ref() {
             hal::kprintln!(
@@ -2305,7 +2305,7 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
 
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
-    let t0 = crate::stats::now();
+    let frame = crate::stats::enter();
     let nr = args.nr;
     if !matches!(nr, SYS_WRITE | SYS_PWRITE64 | SYS_WRITEV | SYS_LSEEK) {
         if let Some(p) = CURRENT_PROC.lock().as_mut() {
@@ -2313,7 +2313,7 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
         }
     }
     let action = handle_syscall_inner(args);
-    crate::stats::syscall(nr, crate::stats::now().wrapping_sub(t0));
+    crate::stats::syscall(nr, crate::stats::exit(frame));
     action
 }
 
@@ -2698,7 +2698,9 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     child.inherit_fds(&parent, true);
     child.rng.reseed_on_fork();
     set_current_process(child);
-    let status = hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, handle_syscall);
+    let status = crate::stats::user(|| {
+        hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, handle_syscall)
+    });
     crate::elf::unload_elf(loaded);
     let mut executed = take_current_process().expect("executed child context");
     executed.close_all_fds();

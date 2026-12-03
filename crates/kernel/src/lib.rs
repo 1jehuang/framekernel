@@ -90,8 +90,9 @@ fn run_build_fixture_in(
         path,
         hal::mm::heap_in_use() / 1024
     );
-    let status =
-        hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, linux_abi::handle_syscall);
+    let status = stats::user(|| {
+        hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, linux_abi::handle_syscall)
+    });
     elf::unload_elf(loaded);
     let process = linux_abi::take_current_process().expect("fixture context");
     hal::paging::switch_pml4(previous_pml4);
@@ -109,10 +110,7 @@ fn run_build_fixture_in(
         linux_abi::shared_ro_frames(),
         hal::mm::heap_in_use() / 1024
     );
-    stats::report(
-        argv.get(1).copied().unwrap_or(path),
-        hal::rng::rdtsc().wrapping_sub(t0),
-    );
+    stats::report(argv.get(1).copied().unwrap_or(path), cycles);
     (process, status)
 }
 
