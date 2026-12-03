@@ -148,6 +148,13 @@ const SYS_NEWFSTATAT: u64 = 262;
 fn reg_mode(vfs: &CowVfs, cwd: &str, path: &str) -> u32 {
     0o100000 | u32::from(vfs.file_mode(cwd, path).unwrap_or(0o644))
 }
+
+/// Full `st_mode` of any VFS inode: type bits plus stored permissions for
+/// regular files, directories (mkdir mode, chmod) and AF_UNIX socket inodes.
+fn node_mode(vfs: &CowVfs, cwd: &str, path: &str) -> u32 {
+    vfs.st_mode(cwd, path)
+        .unwrap_or_else(|_| reg_mode(vfs, cwd, path))
+}
 const SYS_UNLINKAT: u64 = 263;
 const SYS_SYMLINKAT: u64 = 266;
 const SYS_READLINKAT: u64 = 267;
@@ -1804,7 +1811,7 @@ impl ProcessContext {
             SYS_CHDIR => self.sys_chdir(args.a1),
             SYS_FCHDIR => self.sys_fchdir(args.a1 as usize),
             SYS_RENAME => self.sys_renameat2(AT_FDCWD, args.a1, AT_FDCWD, args.a2, 0),
-            SYS_MKDIR => self.sys_mkdirat(AT_FDCWD, args.a1),
+            SYS_MKDIR => self.sys_mkdirat(AT_FDCWD, args.a1, args.a2),
             SYS_RMDIR | SYS_UNLINK => self.sys_unlinkat(
                 AT_FDCWD,
                 args.a1,
@@ -1812,7 +1819,7 @@ impl ProcessContext {
             ),
             SYS_READLINK => self.sys_readlinkat(args.a1, args.a2, args.a3 as usize),
             SYS_OPENAT => self.sys_openat(args.a1 as i64, args.a2, args.a3, args.a4),
-            SYS_MKDIRAT => self.sys_mkdirat(args.a1 as i64, args.a2),
+            SYS_MKDIRAT => self.sys_mkdirat(args.a1 as i64, args.a2, args.a3),
             SYS_NEWFSTATAT => self.sys_newfstatat(args.a1 as i64, args.a2, args.a3),
             SYS_UNLINKAT => self.sys_unlinkat(args.a1 as i64, args.a2, args.a3),
             SYS_READLINKAT => self.sys_readlinkat(args.a2, args.a3, args.a4 as usize),
@@ -2358,13 +2365,10 @@ impl ProcessContext {
         self.vfs
             .chmod(&self.cwd, raw, (mode & 0o7777) as u16)
             .map(|()| 0)
-            .unwrap_or_else(|e| match e {
-                crate::vfs::VfsError::IsSocket => 0,
-                e => e.to_errno(),
-            })
+            .unwrap_or_else(|e| e.to_errno())
     }
 
-    fn sys_mkdirat(&mut self, dirfd: i64, path_ptr: u64) -> i64 {
+    fn sys_mkdirat(&mut self, dirfd: i64, path_ptr: u64, mode: u64) -> i64 {
         let raw = match self
             .read_user_cstr(path_ptr)
             .and_then(|r| self.at_path(dirfd, r))
@@ -2372,8 +2376,9 @@ impl ProcessContext {
             Ok(s) => s,
             Err(e) => return e,
         };
+        // Linux mkdir(2): mode & ~umask & 0o7777 (umask is fixed at 022).
         self.vfs
-            .mkdir(&self.cwd, &raw)
+            .mkdir_mode(&self.cwd, &raw, (mode & 0o7777 & !0o022) as u16)
             .map(|()| 0)
             .unwrap_or_else(|e| e.to_errno())
     }
@@ -3609,14 +3614,8 @@ impl ProcessContext {
         };
         let mut stx = [0u8; 256];
         stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
-        let sock = matches!(self.vfs.socket_id("/", &norm), Ok(Some(_)));
-        let mode: u16 = if is_dir {
-            0o040755
-        } else if sock {
-            0o140755 // S_IFSOCK
-        } else {
-            reg_mode(&self.vfs, "/", &norm) as u16
-        };
+        let _ = is_dir;
+        let mode = node_mode(&self.vfs, "/", &norm) as u16;
         stx[28..30].copy_from_slice(&mode.to_le_bytes());
         stx[32..40].copy_from_slice(&path_ino(&norm).to_le_bytes());
         stx[140..144].copy_from_slice(&1u32.to_le_bytes()); // stx_dev_minor (st_dev 1)
@@ -3671,11 +3670,10 @@ impl ProcessContext {
             st[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
             st[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
         }
-        if self.vfs.is_dir(&self.cwd, &path) {
-            let mode: u32 = 0o040755; // S_IFDIR | 0755
-            st[24..28].copy_from_slice(&mode.to_le_bytes());
-        } else if matches!(self.vfs.socket_id(&self.cwd, &path), Ok(Some(_))) {
-            let mode: u32 = 0o140755; // S_IFSOCK | 0755 (bind's default under umask 022)
+        if self.vfs.is_dir(&self.cwd, &path)
+            || matches!(self.vfs.socket_id(&self.cwd, &path), Ok(Some(_)))
+        {
+            let mode = node_mode(&self.vfs, &self.cwd, &path);
             st[24..28].copy_from_slice(&mode.to_le_bytes());
         } else {
             let data = match self.file_data(&self.cwd, &path) {
@@ -3729,11 +3727,7 @@ impl ProcessContext {
                     self.file_data("/", path).map(|d| d.len()).unwrap_or(0) as i64
                 };
                 let ino = path_ino(path);
-                let mode: u32 = if is_dir {
-                    0o040755
-                } else {
-                    reg_mode(&self.vfs, "/", path)
-                };
+                let mode = node_mode(&self.vfs, "/", path);
                 st[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
                 st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
                 st[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink

@@ -65,9 +65,11 @@ enum OverlayEntry {
     /// A regular file: shared payload plus its permission bits (`0o7777`).
     /// Mode lives beside the payload so chmod copies up O(1) (no data copy).
     File(FileRef, u16),
-    Dir,
-    /// An `S_IFSOCK` inode from AF_UNIX `bind`, naming a live socket by id.
-    Socket(u64),
+    /// A directory and its permission bits.
+    Dir(u16),
+    /// An `S_IFSOCK` inode from AF_UNIX `bind`, naming a live socket by id,
+    /// with its permission bits (0777 & ~umask at bind).
+    Socket(u64, u16),
     Whiteout,
 }
 
@@ -86,10 +88,15 @@ pub struct VfsSnapshot {
 /// Net change to a single path between a base `VfsSnapshot` and a newer `CowVfs` state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VfsChangeKind {
-    /// File created or modified, with its content-addressed digest and byte length.
-    FileModified { digest: CasDigest, size: usize },
-    /// Directory created.
-    DirCreated,
+    /// File created or modified (content or mode), with its content-addressed
+    /// digest, byte length and permission bits.
+    FileModified {
+        digest: CasDigest,
+        size: usize,
+        mode: u16,
+    },
+    /// Directory created, or its permission bits changed.
+    DirCreated { mode: u16 },
     /// File removed (whiteout).
     Removed,
 }
@@ -296,6 +303,14 @@ impl CowVfs {
         let p = self.xl(cwd, raw, true)?;
         self.inner.lock().mkdir("/", &p)
     }
+    pub fn mkdir_mode(&mut self, cwd: &str, raw: &str, mode: u16) -> Result<(), VfsError> {
+        let p = self.xl(cwd, raw, true)?;
+        self.inner.lock().mkdir_mode("/", &p, mode)
+    }
+    pub fn st_mode(&self, cwd: &str, raw: &str) -> Result<u32, VfsError> {
+        let p = self.xl(cwd, raw, false)?;
+        self.inner.lock().st_mode("/", &p)
+    }
     pub fn check_write_quota(&self, cwd: &str, raw: &str, len: usize) -> Result<(), VfsError> {
         let p = self.xl(cwd, raw, true)?;
         self.inner.lock().check_write_quota("/", &p, len)
@@ -483,12 +498,16 @@ impl VfsState {
             max_inodes: DEFAULT_MAX_INODES,
             diff_baseline: None,
         };
-        vfs.overlay.insert(String::from("/"), OverlayEntry::Dir);
-        vfs.overlay.insert(String::from("/dev"), OverlayEntry::Dir);
-        vfs.overlay.insert(String::from("/proc"), OverlayEntry::Dir);
-        vfs.overlay.insert(String::from("/tmp"), OverlayEntry::Dir);
         vfs.overlay
-            .insert(String::from("/workspace"), OverlayEntry::Dir);
+            .insert(String::from("/"), OverlayEntry::Dir(0o755));
+        vfs.overlay
+            .insert(String::from("/dev"), OverlayEntry::Dir(0o755));
+        vfs.overlay
+            .insert(String::from("/proc"), OverlayEntry::Dir(0o755));
+        vfs.overlay
+            .insert(String::from("/tmp"), OverlayEntry::Dir(0o755));
+        vfs.overlay
+            .insert(String::from("/workspace"), OverlayEntry::Dir(0o755));
         let init_snap = vfs.snapshot();
         vfs.diff_baseline = Some(init_snap);
         vfs
@@ -500,46 +519,11 @@ impl VfsState {
     /// Linux errno parity: an empty path is ENOENT and any component longer
     /// than `NAME_MAX` is ENAMETOOLONG, even if a later `..` would cancel it.
     pub fn normalize_path(cwd: &str, raw: &str) -> Result<String, VfsError> {
-        if raw.is_empty() {
-            return Err(VfsError::NotFound);
-        }
-        if raw.contains('\0') {
-            return Err(VfsError::InvalidPath);
-        }
-        if raw.split('/').any(|seg| seg.len() > NAME_MAX) {
-            return Err(VfsError::NameTooLong);
-        }
-        let mut parts: Vec<&str> = Vec::new();
-        if !raw.starts_with('/') {
-            for seg in cwd.split('/') {
-                if !seg.is_empty() && seg != "." {
-                    if seg == ".." {
-                        parts.pop();
-                    } else {
-                        parts.push(seg);
-                    }
-                }
-            }
-        }
-        for seg in raw.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." {
-                parts.pop();
-            } else {
-                parts.push(seg);
-            }
-        }
-        if parts.is_empty() {
-            return Ok(String::from("/"));
-        }
-        let mut out = String::new();
-        for p in parts {
-            out.push('/');
-            out.push_str(p);
-        }
-        Ok(out)
+        let mut out = alloc::vec![0u8; cwd.len() + raw.len() + 2];
+        let n = normalize_bytes(cwd.as_bytes(), raw.as_bytes(), &mut out)?;
+        out.truncate(n);
+        // Only whole `/`-delimited components of valid UTF-8 were copied.
+        String::from_utf8(out).map_err(|_| VfsError::InvalidPath)
     }
 
     fn lookup_in_layer<'a>(mut cur: Option<&'a VfsLayer>, path: &str) -> Option<&'a OverlayEntry> {
@@ -637,7 +621,7 @@ impl VfsState {
                 VfsChangeKind::FileModified { size, .. } => {
                     out.push_str(&format!("M {} {}\n", size, entry.path));
                 }
-                VfsChangeKind::DirCreated => {
+                VfsChangeKind::DirCreated { .. } => {
                     out.push_str(&format!("D 0 {}\n", entry.path));
                 }
                 VfsChangeKind::Removed => {
@@ -648,8 +632,13 @@ impl VfsState {
         out
     }
 
-    /// Create a directory at `path`.
+    /// Create a directory at `path` (0755, `mkdir -m` under umask 022).
     pub fn mkdir(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
+        self.mkdir_mode(cwd, raw, 0o755)
+    }
+
+    /// `mkdir(2)` with explicit permission bits (already umask-masked).
+    pub fn mkdir_mode(&mut self, cwd: &str, raw: &str, mode: u16) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
         if self.lookup_entry(&path).is_some() {
             return Err(VfsError::AlreadyExists);
@@ -659,8 +648,8 @@ impl VfsState {
         // to create parents; succeeding here left orphaned subtrees.
         for (slash, _) in path.match_indices('/').skip(1) {
             match self.lookup_entry(&path[..slash]) {
-                Some(OverlayEntry::Dir) => (),
-                Some(OverlayEntry::File(..) | OverlayEntry::Socket(_)) => {
+                Some(OverlayEntry::Dir(_)) => (),
+                Some(OverlayEntry::File(..) | OverlayEntry::Socket(..)) => {
                     return Err(VfsError::NotDir);
                 }
                 Some(OverlayEntry::Whiteout) | None => return Err(VfsError::NotFound),
@@ -668,7 +657,7 @@ impl VfsState {
         }
         self.admit_name(&path)?;
         self.charges.insert(path.clone(), 0);
-        self.overlay.insert(path, OverlayEntry::Dir);
+        self.overlay.insert(path, OverlayEntry::Dir(mode & 0o7777));
         Ok(())
     }
 
@@ -700,14 +689,14 @@ impl VfsState {
         }
         for (slash, _) in path.match_indices('/').skip(1) {
             match self.lookup_entry(&path[..slash]) {
-                Some(OverlayEntry::Dir) => (),
+                Some(OverlayEntry::Dir(_)) => (),
                 Some(_) => return Err(VfsError::NotDir),
                 None => return Err(VfsError::NotFound),
             }
         }
         self.admit_name(&path)?;
         self.charges.insert(path.clone(), 0);
-        self.overlay.insert(path, OverlayEntry::Socket(id));
+        self.overlay.insert(path, OverlayEntry::Socket(id, 0o755));
         Ok(())
     }
 
@@ -715,7 +704,7 @@ impl VfsState {
     pub fn socket_id(&self, cwd: &str, raw: &str) -> Result<Option<u64>, VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
         match self.lookup_entry(&path) {
-            Some(OverlayEntry::Socket(id)) => Ok(Some(*id)),
+            Some(OverlayEntry::Socket(id, _)) => Ok(Some(*id)),
             Some(_) => Ok(None),
             None => Err(VfsError::NotFound),
         }
@@ -764,28 +753,39 @@ impl VfsState {
         let path = Self::normalize_path(cwd, raw)?;
         match self.lookup_entry(&path) {
             Some(OverlayEntry::File(_, mode)) => Ok(*mode),
-            Some(OverlayEntry::Dir) => Err(VfsError::IsDir),
-            Some(OverlayEntry::Socket(_)) => Err(VfsError::IsSocket),
+            Some(OverlayEntry::Dir(_)) => Err(VfsError::IsDir),
+            Some(OverlayEntry::Socket(..)) => Err(VfsError::IsSocket),
             Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
         }
     }
 
-    /// `chmod` a regular file: an O(1) metadata copy-up sharing the payload.
+    /// Full Linux `st_mode` (type and permission bits) of a VFS inode.
+    pub fn st_mode(&self, cwd: &str, raw: &str) -> Result<u32, VfsError> {
+        let path = Self::normalize_path(cwd, raw)?;
+        match self.lookup_entry(&path) {
+            Some(OverlayEntry::File(_, m)) => Ok(0o100000 | u32::from(*m)),
+            Some(OverlayEntry::Dir(m)) => Ok(0o040000 | u32::from(*m)),
+            Some(OverlayEntry::Socket(_, m)) => Ok(0o140000 | u32::from(*m)),
+            Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
+        }
+    }
+
+    /// `chmod`: an O(1) metadata copy-up (file payloads stay shared).
     /// Only the new name is an inode charge; bytes stay charged where they were.
     pub fn chmod(&mut self, cwd: &str, raw: &str, mode: u16) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
-        let data = match self.lookup_entry(&path) {
-            Some(OverlayEntry::File(data, _)) => Arc::clone(data),
-            // Directory and socket modes are not stored yet; Linux accepts them.
-            Some(OverlayEntry::Dir | OverlayEntry::Socket(_)) => return Ok(()),
+        let mode = mode & 0o7777;
+        let entry = match self.lookup_entry(&path) {
+            Some(OverlayEntry::File(data, _)) => OverlayEntry::File(Arc::clone(data), mode),
+            Some(OverlayEntry::Dir(_)) => OverlayEntry::Dir(mode),
+            Some(OverlayEntry::Socket(id, _)) => OverlayEntry::Socket(*id, mode),
             Some(OverlayEntry::Whiteout) | None => return Err(VfsError::NotFound),
         };
         if !self.charges.contains_key(&path) {
             self.admit_name(&path)?;
             self.charges.insert(path.clone(), 0);
         }
-        self.overlay
-            .insert(path, OverlayEntry::File(data, mode & 0o7777));
+        self.overlay.insert(path, entry);
         Ok(())
     }
 
@@ -803,7 +803,7 @@ impl VfsState {
             return Ok(());
         }
         let old_mode = match self.lookup_entry(&path) {
-            Some(OverlayEntry::Dir) => return Err(VfsError::IsDir),
+            Some(OverlayEntry::Dir(_)) => return Err(VfsError::IsDir),
             Some(OverlayEntry::File(_, m)) => Some(*m),
             _ => None,
         };
@@ -898,8 +898,8 @@ impl VfsState {
         }
         match self.lookup_entry(&path) {
             Some(OverlayEntry::File(buf, _)) => Ok(Arc::clone(buf)),
-            Some(OverlayEntry::Dir) => Err(VfsError::IsDir),
-            Some(OverlayEntry::Socket(_)) => Err(VfsError::IsSocket),
+            Some(OverlayEntry::Dir(_)) => Err(VfsError::IsDir),
+            Some(OverlayEntry::Socket(..)) => Err(VfsError::IsSocket),
             Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
         }
     }
@@ -912,7 +912,7 @@ impl VfsState {
         }
         match self.lookup_entry(&path) {
             None => return Err(VfsError::NotFound),
-            Some(OverlayEntry::Dir) => (),
+            Some(OverlayEntry::Dir(_)) => (),
             _ => return Err(VfsError::NotDir),
         }
         if !self.descendants(&path).is_empty() {
@@ -945,12 +945,12 @@ impl VfsState {
                 self.hide(path);
                 Ok(())
             }
-            Some(OverlayEntry::Socket(_)) => {
+            Some(OverlayEntry::Socket(..)) => {
                 self.charges.remove(&path);
                 self.hide(path);
                 Ok(())
             }
-            Some(OverlayEntry::Dir) => Err(VfsError::IsDir),
+            Some(OverlayEntry::Dir(_)) => Err(VfsError::IsDir),
             Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
         }
     }
@@ -991,7 +991,7 @@ impl VfsState {
         for path in [&old, &new] {
             for (slash, _) in path.match_indices('/').skip(1) {
                 match self.lookup_entry(&path[..slash]) {
-                    Some(OverlayEntry::Dir) => (),
+                    Some(OverlayEntry::Dir(_)) => (),
                     None => return Err(VfsError::NotFound),
                     _ => return Err(VfsError::NotDir),
                 }
@@ -1005,7 +1005,7 @@ impl VfsState {
         if old == new {
             return Ok(());
         }
-        let is_dir = matches!(src, OverlayEntry::Dir);
+        let is_dir = matches!(src, OverlayEntry::Dir(_));
         if is_dir
             && new
                 .strip_prefix(&old)
@@ -1014,11 +1014,11 @@ impl VfsState {
             return Err(VfsError::InvalidPath);
         }
         match (is_dir, dst) {
-            (true, Some(OverlayEntry::File(..) | OverlayEntry::Socket(_))) => {
+            (true, Some(OverlayEntry::File(..) | OverlayEntry::Socket(..))) => {
                 return Err(VfsError::NotDir);
             }
-            (false, Some(OverlayEntry::Dir)) => return Err(VfsError::IsDir),
-            (_, Some(OverlayEntry::Dir)) if !self.descendants(&new).is_empty() => {
+            (false, Some(OverlayEntry::Dir(_))) => return Err(VfsError::IsDir),
+            (_, Some(OverlayEntry::Dir(_))) if !self.descendants(&new).is_empty() => {
                 return Err(VfsError::NotEmpty);
             }
             _ => (),
@@ -1055,7 +1055,7 @@ impl VfsState {
     pub fn is_dir(&self, cwd: &str, raw: &str) -> bool {
         Self::normalize_path(cwd, raw)
             .ok()
-            .is_some_and(|p| matches!(self.lookup_entry(&p), Some(OverlayEntry::Dir)))
+            .is_some_and(|p| matches!(self.lookup_entry(&p), Some(OverlayEntry::Dir(_))))
     }
 
     pub fn delta_bytes(&self) -> usize {
@@ -1126,20 +1126,21 @@ impl VfsState {
                             kind: VfsChangeKind::FileModified {
                                 digest,
                                 size: buf.len(),
+                                mode: *mode,
                             },
                         });
                     }
                 }
-                OverlayEntry::Dir => {
-                    if !matches!(prev, Some(OverlayEntry::Dir)) {
+                OverlayEntry::Dir(mode) => {
+                    if !matches!(prev, Some(OverlayEntry::Dir(m)) if m == mode) {
                         diff.push(VfsDiffEntry {
                             path: path.to_string(),
-                            kind: VfsChangeKind::DirCreated,
+                            kind: VfsChangeKind::DirCreated { mode: *mode },
                         });
                     }
                 }
                 // Socket inodes name live kernel objects: not workspace content.
-                OverlayEntry::Socket(_) => {}
+                OverlayEntry::Socket(..) => {}
                 OverlayEntry::Whiteout => {
                     if prev.is_some() {
                         diff.push(VfsDiffEntry {
@@ -1164,7 +1165,7 @@ impl VfsState {
     /// Helper to list direct child names of a directory (useful for tests & `getdents64`).
     pub fn list_dir(&self, cwd: &str, raw: &str) -> Result<Vec<String>, VfsError> {
         let dir = Self::normalize_path(cwd, raw)?;
-        if !matches!(self.lookup_entry(&dir), Some(OverlayEntry::Dir)) {
+        if !matches!(self.lookup_entry(&dir), Some(OverlayEntry::Dir(_))) {
             return Err(VfsError::NotDir);
         }
         let prefix = if dir == "/" {
@@ -1565,11 +1566,12 @@ mod tests {
                     kind: VfsChangeKind::FileModified {
                         digest: CasDigest::of(b"v3"),
                         size: 2,
+                        mode: 0o644,
                     },
                 },
                 VfsDiffEntry {
                     path: String::from("/workspace/sub"),
-                    kind: VfsChangeKind::DirCreated,
+                    kind: VfsChangeKind::DirCreated { mode: 0o755 },
                 },
             ]
         );
@@ -1606,6 +1608,72 @@ mod tests {
             b"R 0 /workspace/lib.rs\n"
         );
     }
+}
+
+/// Byte-level core of `normalize_path` (production code; the Kani harness
+/// `prove_normalize_path_contained` targets it directly). Writes the
+/// canonical absolute form of `raw` resolved against `cwd` into
+/// `out[..n]` and returns `n`: components are appended as `/name`, `..`
+/// truncates back to the previous `/` and clamps at the root, so the result
+/// can never name anything above `/`. `out` must hold
+/// `cwd.len() + raw.len() + 2` bytes; a shorter buffer is `EINVAL`, never a
+/// panic. Fixed buffer, no allocation: cheap on the syscall hot path and
+/// tractable for CBMC.
+pub(crate) fn normalize_bytes(cwd: &[u8], raw: &[u8], out: &mut [u8]) -> Result<usize, VfsError> {
+    if raw.is_empty() {
+        return Err(VfsError::NotFound);
+    }
+    if raw.contains(&0) {
+        return Err(VfsError::InvalidPath);
+    }
+    if out.len() < cwd.len() + raw.len() + 2 {
+        return Err(VfsError::InvalidPath);
+    }
+    let mut n = 0;
+    if raw[0] != b'/' {
+        n = push_components(cwd, out, n, false)?;
+    }
+    n = push_components(raw, out, n, true)?;
+    if n == 0 {
+        out[0] = b'/';
+        n = 1;
+    }
+    Ok(n)
+}
+
+fn push_components(
+    path: &[u8],
+    out: &mut [u8],
+    mut n: usize,
+    check_len: bool,
+) -> Result<usize, VfsError> {
+    let mut start = 0;
+    let mut i = 0;
+    while i <= path.len() {
+        if i == path.len() || path[i] == b'/' {
+            let len = i - start;
+            if check_len && len > NAME_MAX {
+                return Err(VfsError::NameTooLong);
+            }
+            let dot = len >= 1 && path[start] == b'.';
+            if len == 2 && dot && path[start + 1] == b'.' {
+                while n > 0 && out[n - 1] != b'/' {
+                    n -= 1;
+                }
+                n = n.saturating_sub(1);
+            } else if len != 0 && !(len == 1 && dot) {
+                if n + 1 + len > out.len() {
+                    return Err(VfsError::InvalidPath);
+                }
+                out[n] = b'/';
+                out[n + 1..n + 1 + len].copy_from_slice(&path[start..i]);
+                n += 1 + len;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    Ok(n)
 }
 
 /// Shared containment oracle for the host exhaustive test and the Kani
@@ -1665,15 +1733,19 @@ mod proof_support {
 
 #[cfg(kani)]
 mod kani_proofs {
-    /// Proof (P1.1): for every raw path of up to 6 arbitrary bytes drawn from
-    /// the hostile alphabet `/ . a \0` and every canonical base among `/`,
-    /// `/w`, `/w/a`, production `normalize_path` yields a canonical absolute
-    /// path that cannot name anything above the tenant root, is idempotent,
-    /// and keeps `..`-free relative `*at` lookups under their dirfd.
+    use crate::mounts::{is_normalized_bytes, is_under_bytes};
+
+    /// Proof (P1.1): for every raw path of up to 6 bytes over the hostile
+    /// alphabet `/ . a \0` and every canonical base among `/`, `/w`, `/w/a`
+    /// (cwd or dirfd path), the production core `normalize_bytes` either
+    /// fails with the Linux errno class or yields a path satisfying
+    /// `mounts::is_normalized_bytes` (absolute, no empty/`.`/`..` component,
+    /// so nothing above the tenant root), and a relative path without `..`
+    /// stays `is_under_bytes` its base. Composes with the mount-table proofs.
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(14)]
     fn prove_normalize_path_contained() {
-        const N: usize = 5;
+        const N: usize = 6;
         let len: usize = kani::any();
         kani::assume(len <= N);
         let mut bytes = [0u8; N];
@@ -1682,12 +1754,37 @@ mod kani_proofs {
             kani::assume(c == b'/' || c == b'.' || c == b'a' || c == 0);
             *b = c;
         }
-        let raw = core::str::from_utf8(&bytes[..len]).unwrap();
-        let base = match kani::any::<u8>() % 3 {
-            0 => "/",
-            1 => "/w",
-            _ => "/w/a",
+        let raw = &bytes[..len];
+        let base: &[u8] = match kani::any::<u8>() % 3 {
+            0 => b"/",
+            1 => b"/w",
+            _ => b"/w/a",
         };
-        super::proof_support::check_normalize(base, raw, false);
+        let mut buf = [0u8; 4 + N + 2];
+        match super::normalize_bytes(base, raw, &mut buf) {
+            Ok(n) => {
+                let out = &buf[..n];
+                assert!(is_normalized_bytes(out));
+                let mut dotdot = false;
+                let mut i = 0;
+                while i + 1 < len {
+                    if raw[i] == b'.'
+                        && raw[i + 1] == b'.'
+                        && (i == 0 || raw[i - 1] == b'/')
+                        && (i + 2 == len || raw[i + 2] == b'/')
+                    {
+                        dotdot = true;
+                    }
+                    i += 1;
+                }
+                if len > 0 && raw[0] != b'/' && !dotdot {
+                    assert!(is_under_bytes(out, base));
+                }
+            }
+            Err(e) => assert!(
+                (len == 0 && e == super::VfsError::NotFound)
+                    || (raw.contains(&0) && e == super::VfsError::InvalidPath)
+            ),
+        }
     }
 }
