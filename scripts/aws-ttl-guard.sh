@@ -20,11 +20,14 @@ for attempt in $(seq 1 200); do
   # Refuse to touch anything not tagged as ours.
   tag=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
     --query "Reservations[0].Instances[0].Tags[?Key=='rk:test'].Value | [0]" --output text 2>/dev/null || echo "")
-  if [[ "$tag" == rust-kernel ]]; then
+  jm=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
+    --query "Reservations[0].Instances[0].Tags[?Key=='jcode:managed'].Value | [0]" --output text 2>/dev/null || echo None)
+  if [[ -n "$jm" && "$jm" != None ]]; then echo "[guard] $IID is jcode:managed, refusing"; exit 1; fi
+  if [[ "$tag" == rust-kernel || "$tag" == framekernel ]]; then
     echo "[guard] attempt $attempt: state=$state, terminating"
     aws ec2 terminate-instances --region "$REGION" --instance-ids "$IID" >/dev/null 2>&1 || true
   elif [[ "$state" != unknown ]]; then
-    echo "[guard] $IID not tagged rk:test=rust-kernel (tag=$tag), refusing"; exit 1
+    echo "[guard] $IID not tagged rk:test=rust-kernel|framekernel (tag=$tag), refusing"; exit 1
   fi
   sleep "$delay"; delay=$(( delay * 2 > 300 ? 300 : delay * 2 ))
 done

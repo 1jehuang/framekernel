@@ -47,7 +47,7 @@ rm -f "$DATA_IMG"; truncate -s "${DATA_GIB}G" "$DATA_IMG"
 dd if="$ROOTFS_TAR" of="$DATA_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
 TAR_SHA=$(sha256sum "$ROOTFS_TAR" | cut -c1-16)
 DATA_SNAP_ID=$(aws ebs start-snapshot --region "$REGION" --volume-size "$DATA_GIB" \
-  --description rust-kernel-linux-baseline-data --tags Key=rk:test,Value=rust-kernel \
+  --description framekernel-linux-baseline-data --tags Key=rk:test,Value=framekernel \
   --query SnapshotId --output text)
 N=$("$ROOT/scripts/ebs-direct-upload.py" "$DATA_IMG" "$DATA_SNAP_ID" "$REGION"); rm -f "$DATA_IMG"
 aws ebs complete-snapshot --region "$REGION" --snapshot-id "$DATA_SNAP_ID" --changed-blocks-count "$N" >/dev/null
@@ -98,7 +98,7 @@ EOF
 INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" --image-id "$AMI" --instance-type "$INSTANCE_TYPE" \
   --instance-initiated-shutdown-behavior terminate --user-data "$USERDATA" \
   --block-device-mappings "DeviceName=/dev/sdb,Ebs={SnapshotId=$DATA_SNAP_ID,VolumeType=gp3,VolumeSize=$DATA_GIB,Iops=16000,Throughput=1000,DeleteOnTermination=true}" \
-  --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=rust-kernel},{Key=rk:expires,Value=$(( $(date +%s) + MAX_WAIT_SECS + 600 ))},{Key=Name,Value=rk-linux-baseline}]" \
+  --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=framekernel},{Key=rk:expires,Value=$(( $(date +%s) + MAX_WAIT_SECS + 600 ))},{Key=Name,Value=fk-linux-baseline}]" \
   --query 'Instances[0].InstanceId' --output text)
 echo "[linux-baseline] launched $INSTANCE_ID"
 DEADLINE=$(( $(date +%s) + MAX_WAIT_SECS + 180 ))

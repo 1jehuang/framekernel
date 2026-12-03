@@ -46,7 +46,7 @@ retry() { local i; for i in 1 2 3 4 5; do "$@" && return 0; log "retry $i: $1 fa
 
 find_instance() {
   aws ec2 describe-instances --region "$REGION" \
-    --filters Name=tag:rk:role,Values=$ROLE Name=tag:rk:test,Values=rust-kernel \
+    --filters Name=tag:rk:role,Values=$ROLE Name=tag:rk:test,Values=rust-kernel,framekernel \
               Name=instance-state-name,Values=pending,running,stopping,stopped \
     --query 'Reservations[].Instances[].[InstanceId,State.Name,PublicIpAddress]' --output text | head -1
 }
@@ -59,7 +59,7 @@ ensure_sg() {
   if [[ "$sg" == None || -z "$sg" ]]; then
     sg=$(aws ec2 create-security-group --region "$REGION" --group-name $SG_NAME --vpc-id "$vpc" \
          --description "rust-kernel cloud QEMU runner (ssh from operator IP only)" \
-         --tag-specifications 'ResourceType=security-group,Tags=[{Key=rk:test,Value=rust-kernel}]' --query GroupId --output text)
+         --tag-specifications 'ResourceType=security-group,Tags=[{Key=rk:test,Value=framekernel}]' --query GroupId --output text)
   fi
   ip=$(curl -fsS https://checkip.amazonaws.com)
   aws ec2 authorize-security-group-ingress --region "$REGION" --group-id "$sg" \
@@ -182,7 +182,7 @@ up() {
       --security-group-ids "$sg" --instance-initiated-shutdown-behavior stop \
       --user-data "$(userdata)" \
       --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=$DISK_GIB,VolumeType=gp3,Iops=6000,Throughput=500,DeleteOnTermination=true}" \
-      --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=rust-kernel},{Key=rk:role,Value=$ROLE},{Key=rk:expires,Value=$exp},{Key=Name,Value=rk-$ROLE}]" \
+      --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=framekernel},{Key=rk:role,Value=$ROLE},{Key=rk:expires,Value=$exp},{Key=Name,Value=fk-$ROLE}]" \
       --query 'Instances[0].InstanceId' --output text)
     log "launched $iid ($TYPE, nested virt, expires $(date -d @"$exp" +%FT%T))"
     setsid nohup "$ROOT/scripts/aws-ttl-guard.sh" "$REGION" "$iid" "$exp" "" "" >/dev/null 2>&1 </dev/null &

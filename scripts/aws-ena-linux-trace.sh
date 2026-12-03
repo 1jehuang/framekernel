@@ -46,7 +46,7 @@ EOF
 )
 INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" --image-id "$AMI" --instance-type "$TYPE" \
   --instance-initiated-shutdown-behavior terminate --user-data "$USERDATA" \
-  --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=rust-kernel},{Key=rk:expires,Value=$(( $(date +%s) + MAX_WAIT_SECS + 600 ))},{Key=Name,Value=rk-ena-linux-trace}]" \
+  --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=framekernel},{Key=rk:expires,Value=$(( $(date +%s) + MAX_WAIT_SECS + 600 ))},{Key=Name,Value=fk-ena-linux-trace}]" \
   --query 'Instances[0].InstanceId' --output text)
 echo "[ena-trace] $TYPE $AMI launched $INSTANCE_ID"
 setsid nohup "$ROOT/scripts/aws-ttl-guard.sh" "$REGION" "$INSTANCE_ID" "$(( $(date +%s) + MAX_WAIT_SECS ))" "" "" >/dev/null 2>&1 < /dev/null &

@@ -88,8 +88,8 @@ fi
 
 echo "[aws-metal] starting 1 GiB EBS Direct snapshot in $REGION..."
 SNAP_ID=$(aws ebs start-snapshot --region "$REGION" --volume-size "${ROOT_GIB:-1}" \
-  --description "rust-kernel-$BOOT_MODE-boot-test" \
-  --tags Key=rk:test,Value=rust-kernel \
+  --description "framekernel-$BOOT_MODE-boot-test" \
+  --tags Key=rk:test,Value=framekernel \
   --query 'SnapshotId' --output text)
 echo "[aws-metal] snapshot started: $SNAP_ID"
 
@@ -158,7 +158,7 @@ if [[ -n "${ROOTFS_TAR:-}" ]]; then
   rm -f "$DATA_IMG"; truncate -s "${DATA_GIB}G" "$DATA_IMG"
   dd if="$ROOTFS_TAR" of="$DATA_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
   DATA_SNAP_ID=$(aws ebs start-snapshot --region "$REGION" --volume-size "$DATA_GIB" \
-    --description "rust-kernel-rootfs-data" --tags Key=rk:test,Value=rust-kernel \
+    --description "framekernel-rootfs-data" --tags Key=rk:test,Value=framekernel \
     --query 'SnapshotId' --output text)
   echo "[aws-metal] uploading ${DATA_GIB} GiB rootfs data volume to $DATA_SNAP_ID..."
   N=$("$ROOT/scripts/ebs-direct-upload.py" "$DATA_IMG" "$DATA_SNAP_ID" "$REGION"); rm -f "$DATA_IMG"
@@ -169,12 +169,12 @@ if [[ -n "${ROOTFS_TAR:-}" ]]; then
 fi
 
 AMI_ID=$(aws ec2 register-image --region "$REGION" \
-  --name "rust-kernel-$BOOT_MODE-$(date +%s)-$$-$RANDOM" \
+  --name "framekernel-$BOOT_MODE-$(date +%s)-$$-$RANDOM" \
   --architecture x86_64 --boot-mode "$AMI_BOOT_MODE" --ena-support \
   --virtualization-type hvm \
   --root-device-name /dev/xvda \
   --block-device-mappings "DeviceName=/dev/xvda,Ebs={SnapshotId=$SNAP_ID,VolumeType=gp3,VolumeSize=${ROOT_GIB:-1},DeleteOnTermination=true}" ${EXTRA_BDM:+"$EXTRA_BDM"} \
-  --tag-specifications "ResourceType=image,Tags=[{Key=rk:test,Value=rust-kernel}]" \
+  --tag-specifications "ResourceType=image,Tags=[{Key=rk:test,Value=framekernel}]" \
   --query 'ImageId' --output text)
 echo "[aws-metal] registered UEFI AMI: $AMI_ID"
 
@@ -183,7 +183,7 @@ INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" \
   --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
   --instance-initiated-shutdown-behavior terminate \
   --metadata-options HttpTokens=optional,HttpEndpoint=enabled \
-  --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=rust-kernel},{Key=rk:expires,Value=$(( $(date +%s) + MAX_WAIT_SECS + 600 ))},{Key=Name,Value=rk-test-$BOOT_MODE}]" \
+  --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=framekernel},{Key=rk:expires,Value=$(( $(date +%s) + MAX_WAIT_SECS + 600 ))},{Key=Name,Value=fk-test-$BOOT_MODE}]" \
   --query 'Instances[0].InstanceId' --output text)
 echo "[aws-metal] instance launched: $INSTANCE_ID"
 # Hard TTL guard independent of this shell (survives SIGKILL of the harness).

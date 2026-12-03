@@ -74,7 +74,7 @@ EOF
     --query Parameter.Value --output text)
   echo "[$NAME] AL2023 AMI $ami on $INSTANCE_TYPE"
   DATA_SNAP_ID=$(aws ebs start-snapshot --region "$REGION" --volume-size "$DATA_GIB" \
-    --description "rust-kernel-$NAME-data" --tags Key=rk:test,Value=rust-kernel \
+    --description "framekernel-$NAME-data" --tags Key=rk:test,Value=framekernel \
     --query SnapshotId --output text)
   local n; n=$("$ROOT/scripts/ebs-direct-upload.py" "$img" "$DATA_SNAP_ID" "$REGION"); rm -f "$img"
   aws ebs complete-snapshot --region "$REGION" --snapshot-id "$DATA_SNAP_ID" --changed-blocks-count "$n" >/dev/null
@@ -84,7 +84,7 @@ EOF
   INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" --image-id "$ami" --instance-type "$INSTANCE_TYPE" \
     --instance-initiated-shutdown-behavior terminate --user-data "$userdata" \
     --block-device-mappings "DeviceName=/dev/sdb,Ebs={SnapshotId=$DATA_SNAP_ID,VolumeType=gp3,VolumeSize=$DATA_GIB,Iops=16000,Throughput=1000,DeleteOnTermination=true}" \
-    --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=rust-kernel},{Key=rk:expires,Value=$(( $(date +%s) + MAX_WAIT_SECS + 600 ))},{Key=Name,Value=rk-$NAME}]" \
+    --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=framekernel},{Key=rk:expires,Value=$(( $(date +%s) + MAX_WAIT_SECS + 600 ))},{Key=Name,Value=fk-$NAME}]" \
     --query 'Instances[0].InstanceId' --output text)
   echo "[$NAME] launched $INSTANCE_ID"
   local deadline=$(( $(date +%s) + MAX_WAIT_SECS + 180 ))
