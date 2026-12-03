@@ -478,6 +478,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             online.saturating_sub(1),
             hal::percpu::ap_entry_allowed()
         );
+        ap_ring3_probe(online as usize);
         match hal::tlb::selftest() {
             Ok(n) => kprintln!("[rust-kernel] P0 TLB shootdown ok: acked by {n} APs"),
             Err(e) => panic!("{e}"),
@@ -1884,6 +1885,111 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     );
     kprintln!("[rust-kernel] M1+M2+M3a-i self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)
+}
+
+/// CPU the AP Ring 3 probe job is posted to (`usize::MAX` = none).
+static AP_PROBE_CPU: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+/// User root the probe runs in.
+static AP_PROBE_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Exit status of the last AP probe run.
+static AP_PROBE_STATUS: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+/// Syscalls the probe saw, and how many arrived on a CPU other than the target.
+static AP_PROBE_SYSCALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static AP_PROBE_WRONG_CPU: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Minimal handler for the AP probe ELF (getpid, write, exit_group). It never
+/// touches `linux_abi` global process state; it only checks which CPU the
+/// syscall entered on.
+fn ap_probe_syscall(a: hal::syscall::SyscallArgs) -> hal::syscall::SyscallAction {
+    use core::sync::atomic::Ordering;
+    AP_PROBE_SYSCALLS.fetch_add(1, Ordering::AcqRel);
+    if hal::percpu::cpu_id() != AP_PROBE_CPU.load(Ordering::Acquire) {
+        AP_PROBE_WRONG_CPU.fetch_add(1, Ordering::AcqRel);
+    }
+    match a.nr {
+        39 => hal::syscall::SyscallAction::Return(hal::percpu::cpu_id() as i64),
+        1 => hal::syscall::SyscallAction::Return(a.a3 as i64),
+        60 | 231 => hal::syscall::SyscallAction::Exit(a.a1 as i32),
+        _ => hal::syscall::SyscallAction::Return(-38), // ENOSYS
+    }
+}
+
+/// AP idle hook: run the posted probe job if it targets this CPU.
+fn ap_probe_hook() {
+    use core::sync::atomic::Ordering;
+    let me = hal::percpu::cpu_id();
+    if AP_PROBE_CPU.load(Ordering::Acquire) != me {
+        return;
+    }
+    let elf_bytes = elf::build_selftest_elf64();
+    // Run in a fresh user root the BSP built from its own kernel half (the
+    // AP's boot root still has the low identity map), as a dispatched task
+    // would.
+    let root = AP_PROBE_ROOT.load(Ordering::Acquire);
+    let old = hal::paging::active_pml4();
+    hal::paging::switch_pml4(root);
+    let status = match elf::load_elf64(&elf_bytes) {
+        Ok(loaded) => {
+            let s =
+                hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, ap_probe_syscall);
+            elf::unload_elf(loaded);
+            s as i64
+        }
+        Err(e) => {
+            kprintln!("[rust-kernel] P0.5 AP Ring 3: ELF load failed on CPU {me}: {e}");
+            -8 // ENOEXEC
+        }
+    };
+    hal::paging::switch_pml4(old);
+    AP_PROBE_STATUS.store(status, Ordering::Release);
+    AP_PROBE_CPU.store(usize::MAX, Ordering::Release);
+}
+
+/// P0.5: open the AP Ring 3 gate and run a Ring 3 ELF on every AP in turn,
+/// with every syscall checked to enter on that AP's own per-CPU state.
+fn ap_ring3_probe(online: usize) {
+    use core::sync::atomic::Ordering;
+    if online < 2 {
+        return;
+    }
+    hal::percpu::set_ap_idle_hook(ap_probe_hook);
+    assert!(hal::percpu::allow_ap_entry(), "AP entry gate did not open");
+    let mut spins = 0u64;
+    while hal::syscall::ap_armed_count() < online - 1 && spins < 50_000_000 {
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    let armed = hal::syscall::ap_armed_count();
+    let mut ran = 0;
+    for cpu in 1..online {
+        AP_PROBE_STATUS.store(i64::MIN, Ordering::Release);
+        let root = hal::paging::create_user_pml4().expect("AP probe user root");
+        AP_PROBE_ROOT.store(root, Ordering::Release);
+        AP_PROBE_CPU.store(cpu, Ordering::Release);
+        hal::percpu::send_resched_ipi(cpu);
+        let mut spins = 0u64;
+        while AP_PROBE_CPU.load(Ordering::Acquire) == cpu && spins < 100_000_000 {
+            // The BSP runs with IF clear here; keep answering the AP's
+            // TLB shootdowns (ELF unmap) so neither side stalls.
+            hal::tlb::service_pending();
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        let st = AP_PROBE_STATUS.load(Ordering::Acquire);
+        AP_PROBE_CPU.store(usize::MAX, Ordering::Release);
+        hal::paging::destroy_user_pml4(root).expect("AP probe root teardown");
+        assert_eq!(st, 42, "AP {cpu} Ring 3 probe exit status");
+        ran += 1;
+    }
+    let calls = AP_PROBE_SYSCALLS.load(Ordering::Acquire);
+    let wrong = AP_PROBE_WRONG_CPU.load(Ordering::Acquire);
+    assert_eq!(wrong, 0, "AP probe syscall entered on the wrong CPU");
+    kprintln!(
+        "[rust-kernel] P0.5 AP Ring 3: gate open, {armed}/{} APs armed, user ELF exited 42 on {ran}/{} APs ({calls} syscalls, {wrong} on wrong CPU)",
+        online - 1,
+        online - 1
+    );
 }
 
 /// Metal diagnostic: MTRR/PAT state, the effective memory type of kernel

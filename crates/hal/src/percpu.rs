@@ -8,9 +8,10 @@
 //! at bring-up, falling back to an APIC-id lookup. TSC_AUX is Ring 3 readable
 //! by design (Linux `getcpu` uses it); it holds only the index.
 //!
-//! Ring 3 entry on APs stays gated (`allow_ap_entry`) until the per-CPU
-//! syscall stack/state lands; with the gate closed, APs keep SYSCALL off and
-//! only run the idle hook if one is installed and the gate is open.
+//! Ring 3 entry on APs is gated by `allow_ap_entry`. Closed (boot default),
+//! APs keep SYSCALL off and `enter_user_mode` refuses them. Once opened, each
+//! AP arms its SYSCALL MSRs on its next wakeup (per-CPU stack, GS slot, TSS
+//! and IST were set up at bring-up), then runs the scheduler idle hook.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -136,14 +137,22 @@ pub fn set_ap_idle_hook(hook: fn()) {
     AP_IDLE_HOOK.store(hook as usize, Ordering::Release);
 }
 
-/// Lift the BSP-only Ring 3 entry gate. Not yet supported: Ring 3 state is
-/// still global, so this returns `false` and the gate stays closed until the
-/// per-CPU syscall stack/state lands.
+/// Lift the BSP-only Ring 3 entry gate and kick every AP so it arms
+/// SYSCALL. Returns whether the gate is open (false on a host build).
 pub fn allow_ap_entry() -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        AP_ENTRY_ALLOWED.store(true, Ordering::Release);
+        for c in 1..online() {
+            send_resched_ipi(c);
+        }
+        true
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     false
 }
 
-/// Whether APs may run Ring 3 (always `false` for now; see `allow_ap_entry`).
+/// Whether APs may run Ring 3 (see `allow_ap_entry`).
 pub fn ap_entry_allowed() -> bool {
     AP_ENTRY_ALLOWED.load(Ordering::Acquire)
 }
@@ -151,6 +160,10 @@ pub fn ap_entry_allowed() -> bool {
 /// AP idle step: run the scheduler hook if entry is allowed and one is set.
 pub(crate) fn ap_idle_step() {
     if !ap_entry_allowed() {
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    if !crate::syscall::ap_enable_syscall() {
         return;
     }
     let h = AP_IDLE_HOOK.load(Ordering::Acquire);

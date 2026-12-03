@@ -1511,6 +1511,56 @@ pub(crate) mod x86_64 {
 
     pub(super) static AP_SYSCALL_DISABLED: AtomicU64 = AtomicU64::new(0);
     pub(super) static NON_BSP_ENTRY_REFUSED: AtomicU64 = AtomicU64::new(0);
+    /// CPUs whose SYSCALL MSRs point at the shared per-CPU (`gs:`) entry.
+    static AP_ARMED: [core::sync::atomic::AtomicBool; crate::tlb::MAX_CPUS] =
+        [const { core::sync::atomic::AtomicBool::new(false) }; crate::tlb::MAX_CPUS];
+
+    /// AP, once `percpu::allow_ap_entry` opened the gate: program this
+    /// CPU's SYSCALL MSRs. Requires a private syscall stack in this CPU's
+    /// entry slot (claimed at bring-up); otherwise SYSCALL stays off.
+    pub fn ap_enable_syscall() -> bool {
+        let me = crate::percpu::cpu_id();
+        if me == 0 || me >= crate::tlb::MAX_CPUS {
+            return false;
+        }
+        if AP_ARMED[me].load(Ordering::Acquire) {
+            return true;
+        }
+        let e = install_entry_cpu();
+        // SAFETY: read of this CPU's own slot.
+        if unsafe { (*e).stack_base } == 0 {
+            return false;
+        }
+        // SAFETY: Ring 0 on this AP; same MSR values the BSP's `init`
+        // programs. The entry stub is per-CPU via swapgs + `gs:` slot, and
+        // `run_user` sets kernel_rsp from this CPU's own stack before Ring 3.
+        unsafe {
+            wrmsr(IA32_STAR, crate::privilege::STAR);
+            wrmsr(IA32_LSTAR, syscall_entry as *const () as u64);
+            wrmsr(IA32_FMASK, crate::privilege::SYSCALL_FMASK);
+            wrmsr(IA32_EFER, rdmsr(IA32_EFER) | EFER_SCE);
+        }
+        AP_ARMED[me].store(true, Ordering::Release);
+        true
+    }
+
+    /// Number of APs with SYSCALL armed.
+    pub fn ap_armed_count() -> usize {
+        AP_ARMED
+            .iter()
+            .filter(|a| a.load(Ordering::Acquire))
+            .count()
+    }
+
+    fn entry_cpu_ok() -> bool {
+        if on_bsp() {
+            return true;
+        }
+        let me = crate::percpu::cpu_id();
+        crate::percpu::ap_entry_allowed()
+            && me < crate::tlb::MAX_CPUS
+            && AP_ARMED[me].load(Ordering::Acquire)
+    }
 
     pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -> i32 {
         if let Err(e) = crate::privilege::checked_user_entry(entry_rip, user_rsp) {
@@ -1558,12 +1608,14 @@ pub(crate) mod x86_64 {
     /// CPU gate, nesting depth, per-CPU slot save/restore, GS pair; `go`
     /// runs the trampoline and returns the exit code.
     fn run_user(handler: SyscallHandler, go: impl FnOnce(*mut EntryCpu) -> i32) -> i32 {
-        if !on_bsp() {
-            // Global syscall stack/state: refuse rather than corrupt the BSP's.
+        if !entry_cpu_ok() {
+            // AP gate closed or this AP has no armed per-CPU entry.
             NON_BSP_ENTRY_REFUSED.fetch_add(1, Ordering::AcqRel);
             return -1; // EPERM
         }
-        init();
+        if on_bsp() {
+            init();
+        }
         crate::boottime::first_user();
         let Ok(depth) =
             super::entry_depth().fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -1757,6 +1809,20 @@ pub fn ap_disable_syscall() {
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 pub fn ap_prepare_syscall_stack() -> bool {
     x86_64::ap_prepare_syscall_stack()
+}
+
+/// AP: arm SYSCALL on the calling AP (gate must be open; see `percpu`).
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub fn ap_enable_syscall() -> bool {
+    x86_64::ap_enable_syscall()
+}
+
+/// Number of APs with SYSCALL armed for Ring 3 entry.
+pub fn ap_armed_count() -> usize {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::ap_armed_count();
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    0
 }
 
 /// AP: bind the parked syscall stack to this CPU's entry slot.

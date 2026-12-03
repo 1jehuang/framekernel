@@ -461,6 +461,17 @@ pub fn flush_all_cpus_scoped(user_only: bool) -> bool {
     flush_page_scoped(0, user_only)
 }
 
+/// Answer a pending shootdown addressed to the calling CPU, if any. For a
+/// CPU that busy-waits on another CPU with interrupts off (e.g. the BSP
+/// waiting for an AP's Ring 3 job), so the AP's shootdowns still complete.
+pub fn service_pending() {
+    let me = self_index();
+    let w = X86Waiter { me, guard: None };
+    if w.pending() && !w.pinned() {
+        respond(&mut X86Responder, me);
+    }
+}
+
 /// IPI handler entry (called from the `TLB_VECTOR` interrupt stub).
 pub extern "sysv64" fn handle_ipi() {
     let me = self_index();

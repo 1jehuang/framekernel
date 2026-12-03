@@ -167,7 +167,7 @@ mod x86_64 {
         crate::tlb::flush_all_cpus_scoped(user_scope(start) && end <= 1u64 << 47)
     }
 
-    fn enable_nxe() {
+    pub(crate) fn enable_nxe() {
         // SAFETY: Setting IA32_EFER.NXE (bit 11) in ring 0 enables the NX page-table bit.
         unsafe {
             let low: u32;
@@ -1117,6 +1117,13 @@ pub const fn user_root_entry(i: usize, k: u64) -> u64 {
     } else {
         0
     }
+}
+
+/// AP bring-up: set IA32_EFER.NXE. INIT/SIPI resets EFER, so without this
+/// every NX leaf (user stacks, data) is a reserved-bit #PF on the AP.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub(crate) fn ap_enable_nxe() {
+    x86_64::enable_nxe();
 }
 
 /// Switch the active address space (`CR3`) to `pml4_phys`.

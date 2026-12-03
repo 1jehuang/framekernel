@@ -109,6 +109,7 @@ mod imp {
 
     /// 64-bit AP entry point jumped to from the low-memory trampoline.
     extern "C" fn ap_entry64() -> ! {
+        crate::paging::ap_enable_nxe();
         crate::trap::ap_load_tables();
         crate::xstate::init_cpu(false);
         crate::debugreg::init_cpu(false);
