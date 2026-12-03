@@ -396,7 +396,8 @@ impl ProcessContext {
         if owner.ty != ty {
             // Linux: a path socket of another type is EPROTOTYPE, while the
             // abstract namespace is keyed by type, so nothing listens.
-            return Err(if key.first() == Some(&2) { // abstract_key tag
+            return Err(if key.first() == Some(&2) {
+                // abstract_key tag
                 -ECONNREFUSED
             } else {
                 -EPROTOTYPE

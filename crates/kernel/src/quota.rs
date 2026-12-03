@@ -95,6 +95,69 @@ impl Counter {
     }
 }
 
+/// A session's `pids` ledger: the only interface `linux_abi::tasks` uses to
+/// account tasks (processes and `CLONE_THREAD` threads). Linux `pids.max`
+/// semantics: a process stays charged as a zombie until reaped; a thread is
+/// released when it exits, when `execve` kills it (de_thread) or when its
+/// process exits. Invariant (proved by `prove_pid_ledger_matches_tasks`):
+/// `used() == live processes + their extra threads + zombies`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskLedger {
+    c: Counter,
+}
+
+impl TaskLedger {
+    pub const fn new(max: u64) -> Self {
+        Self { c: Counter::new(max) }
+    }
+
+    pub const fn used(&self) -> u64 {
+        self.c.used()
+    }
+
+    pub const fn max(&self) -> u64 {
+        self.c.max()
+    }
+
+    pub fn set_max(&mut self, max: u64) {
+        self.c.set_max(max);
+    }
+
+    /// Charge `n` tasks about to be created (fork, vfork, clone thread, thaw
+    /// of an `n`-task tree), before anything is created.
+    #[inline]
+    pub fn spawn(&mut self, n: u64) -> Result<(), QuotaErr> {
+        self.c.try_charge(n)
+    }
+
+    /// Creation failed after [`Self::spawn`]: refund exactly that charge.
+    #[inline]
+    pub fn abort_spawn(&mut self, n: u64) {
+        self.c.uncharge(n);
+    }
+
+    /// `n` threads are gone (thread exit, exec de_thread, or a process
+    /// exiting with `n` extra threads; its main task becomes a zombie).
+    #[inline]
+    pub fn threads_gone(&mut self, n: u64) {
+        self.c.uncharge(n);
+    }
+
+    /// A zombie was reaped: its task's charge is released exactly once.
+    #[inline]
+    pub fn reap(&mut self) {
+        self.c.uncharge(1);
+    }
+
+    /// Session end with `expected` tasks still alive: release everything,
+    /// restore `max`, and report whether the charge matched (leak audit).
+    pub fn teardown(&mut self, expected: u64, max: u64) -> bool {
+        let ok = self.c.reset() == expected;
+        self.c.set_max(max);
+        ok
+    }
+}
+
 /// A tenant's counters for every [`Resource`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TenantQuota {
@@ -303,6 +366,85 @@ mod kani_proofs {
                 assert_eq!(q, start);
             }
         }
+    }
+
+    /// Ghost-counter proof of the `pids` state machine. A symbolic sequence
+    /// of fork / clone-thread / thread-exit / exec / exit / reap events on up
+    /// to 3 process slots, driven only through the production
+    /// [`TaskLedger`] API with the counts `linux_abi::tasks` passes, keeps
+    /// `used == live + extra threads + zombies`, never exceeds `max` on a
+    /// successful spawn, and teardown audits exactly that count and leaves 0.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_pid_ledger_matches_tasks() {
+        const N: usize = 3;
+        // Ghost state per slot: 0 empty, 1 live, 2 zombie; extra threads.
+        let mut st = [0u8; N];
+        let mut thr = [0u64; N];
+        let max: u64 = kani::any();
+        kani::assume(max <= 8);
+        let mut l = TaskLedger::new(max);
+        let ghost = |st: &[u8; N], thr: &[u64; N]| -> u64 {
+            let mut g = 0;
+            for i in 0..N {
+                if st[i] != 0 {
+                    g += 1 + thr[i];
+                }
+            }
+            g
+        };
+        for _ in 0..8 {
+            let i = (kani::any::<u8>() as usize) % N;
+            match kani::any::<u8>() % 7 {
+                // fork/vfork into an empty slot; creation may still fail.
+                0 if st[i] == 0 => {
+                    if l.spawn(1).is_ok() {
+                        assert!(l.used() <= l.max());
+                        if kani::any() {
+                            st[i] = 1;
+                        } else {
+                            l.abort_spawn(1);
+                        }
+                    }
+                }
+                // clone(CLONE_THREAD) in a live process.
+                1 if st[i] == 1 => {
+                    if l.spawn(1).is_ok() {
+                        assert!(l.used() <= l.max());
+                        thr[i] += 1;
+                    }
+                }
+                // A non-last thread calls exit.
+                2 if st[i] == 1 && thr[i] > 0 => {
+                    l.threads_gone(1);
+                    thr[i] -= 1;
+                }
+                // execve kills every other thread.
+                3 if st[i] == 1 => {
+                    l.threads_gone(thr[i]);
+                    thr[i] = 0;
+                }
+                // exit_group / kill: process becomes a zombie.
+                4 if st[i] == 1 => {
+                    l.threads_gone(thr[i]);
+                    thr[i] = 0;
+                    st[i] = 2;
+                }
+                // wait4 reaps a zombie.
+                5 if st[i] == 2 => {
+                    l.reap();
+                    st[i] = 0;
+                }
+                // pids.max write (tenant may lower it below usage).
+                6 => l.set_max(kani::any::<u64>() % 9),
+                _ => {}
+            }
+            assert_eq!(l.used(), ghost(&st, &thr));
+        }
+        let g = ghost(&st, &thr);
+        assert!(l.teardown(g, max));
+        assert_eq!(l.used(), 0);
+        assert_eq!(l.max(), max);
     }
 
     /// Teardown releases everything, whatever was charged.

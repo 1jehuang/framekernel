@@ -381,8 +381,8 @@ fn load_elf64_shared<I: Image + ?Sized>(
         }
         while page < end_page {
             // Charged: p_memsz is tenant-controlled (a huge .bss must hit memory.max).
-            let frame = mm::alloc_frame_charged().map_err(|_| "OOM allocating ELF segment frame")?;
-            mm::zero_frame(&frame);
+            let frame =
+                mm::alloc_frame_charged().map_err(|_| "OOM allocating ELF segment frame")?;
 
             // Copy overlapping file bytes into this page.
             let seg_file_end = p_vaddr + p_filesz as u64;
@@ -407,7 +407,6 @@ fn load_elf64_shared<I: Image + ?Sized>(
     for i in 0..USER_STACK_PAGES {
         let vaddr = stack_base + i * PAGE_SIZE;
         let frame = mm::alloc_frame_charged().map_err(|_| "OOM allocating user stack frame")?;
-        mm::zero_frame(&frame);
         paging::map_4k(vaddr, frame, PageFlags::USER_RW)?;
         mapped_pages.push(vaddr);
     }
@@ -696,7 +695,6 @@ fn load_elf64_at<I: Image + ?Sized>(
         }
         while page < end_page {
             let frame = mm::alloc_frame_charged().map_err(|_| "OOM allocating interp frame")?;
-            mm::zero_frame(&frame);
             let copy_start = page.max(p_vaddr);
             let copy_end = (page + PAGE_SIZE).min(p_vaddr + p_filesz as u64);
             if copy_end > copy_start {

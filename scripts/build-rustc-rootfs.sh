@@ -138,6 +138,20 @@ if [[ -n "${NET_CURL:-}" ]]; then
   cp -L "$(command -v curl)" "$STAGE/bin/curl"
   copy_shared_deps "$STAGE/bin/curl"
 fi
+# NET_GIT=<dir> (run-qemu-net-git.sh): the host's git + its https remote
+# helper, plus the fixture's URL and CA (<dir>/url, <dir>/ca.pem) that the
+# kernel's `git clone https://` fixture reads from /workspace/net-git.
+if [[ -n "${NET_GIT:-}" ]]; then
+  GITCORE="$(git --exec-path)"
+  mkdir -p "$STAGE$GITCORE" "$STAGE/workspace/net-git"
+  cp -L "$(command -v git)" "$STAGE/bin/git"
+  copy_shared_deps "$STAGE/bin/git"
+  for t in git git-remote-https git-remote-http; do
+    cp -L "$GITCORE/$t" "$STAGE$GITCORE/$t"
+    copy_shared_deps "$STAGE$GITCORE/$t"
+  done
+  cp "$NET_GIT/url" "$NET_GIT/ca.pem" "$STAGE/workspace/net-git/"
+fi
 gcc -O2 -static -no-pie "$ROOT/crates/usertest/nopie_static.c" -o "$STAGE/bin/nopie_lo"
 gcc -O2 -DNOSTDLIB -nostdlib -static -no-pie -fno-pic -mcmodel=large \
   -Wl,-Ttext-segment=0x9000000000 "$ROOT/crates/usertest/nopie_static.c" -o "$STAGE/bin/nopie_hi"

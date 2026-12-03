@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use hal::mm::{self, SpinLock};
 use hal::paging::{self, PageFlags};
 use hal::syscall::{self, SyscallAction, SyscallArgs};
-use hal::{uaccess, PAGE_SIZE};
+use hal::{PAGE_SIZE, uaccess};
 
 use crate::filedata::FileData;
 use crate::rng::SandboxRng;
@@ -139,6 +139,21 @@ const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
+
+/// `st_mode` of a regular file. The CoW VFS keeps no permission bits yet
+/// (chmod is accepted as a no-op), so executability follows content the way
+/// execve already does: ELF images and `#!` scripts report 0755, everything
+/// else 0644. git's helper lookup (is_executable: S_ISREG + S_IXUSR) and
+/// shells' PATH search depend on the bit.
+fn reg_mode(d: &crate::filedata::FileData) -> u32 {
+    let mut magic = [0u8; 4];
+    let n = d.read_at(0, &mut magic);
+    if (n == 4 && magic == *b"\x7fELF") || (n >= 2 && magic[..2] == *b"#!") {
+        0o100755
+    } else {
+        0o100644
+    }
+}
 const SYS_UNLINKAT: u64 = 263;
 const SYS_SYMLINKAT: u64 = 266;
 const SYS_READLINKAT: u64 = 267;
@@ -1678,7 +1693,9 @@ impl ProcessContext {
                 self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32, args.a4)
             }
             // epoll_pwait: the sigmask (a5) is not applied during the wait.
-            SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => self.sys_epoll_wait(args.a1 as usize, args.a2, args.a3 as usize),
+            SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
+                self.sys_epoll_wait(args.a1 as usize, args.a2, args.a3 as usize)
+            }
             SYS_UNAME => self.sys_uname(args.a1),
             SYS_TRUNCATE => self.sys_truncate(args.a1, args.a2 as usize),
             SYS_FTRUNCATE => self.sys_ftruncate(args.a1 as usize, args.a2 as usize),
@@ -1757,8 +1774,14 @@ impl ProcessContext {
                     args.nr,
                     435 | 232 | 9 | 10 | 12 | 21 | 257 | 262 | 5 | 13 | 14 | 102 | 104 | 107 | 108
                 )
+                || (self.pid as u64 != tasks::DUMP_SKIP.load(Relaxed)
+                    && tasks::DUMP_TRACE.load(Relaxed) > 0)
             {
-                T.fetch_sub(1, Relaxed);
+                if T.load(Relaxed) > 0 {
+                    T.fetch_sub(1, Relaxed);
+                } else {
+                    tasks::DUMP_TRACE.fetch_sub(1, Relaxed);
+                }
                 hal::kprintln!(
                     "[jtrace] pid={} tid={} nr={} a1={:#x} a2={:#x} a3={:#x} ret={}",
                     self.pid,
@@ -2273,7 +2296,6 @@ impl ProcessContext {
             let Ok(frame) = mm::alloc_frame_charged() else {
                 return self.brk_cur as i64;
             };
-            mm::zero_frame(&frame);
             // map_4k consumes the frame and frees it on error.
             if paging::map_4k(page, frame, PageFlags::USER_RW).is_err() {
                 return self.brk_cur as i64;
@@ -2662,11 +2684,7 @@ impl ProcessContext {
             }
             p += PAGE_SIZE;
         }
-        if hole {
-            -ENOMEM
-        } else {
-            0
-        }
+        if hole { -ENOMEM } else { 0 }
     }
 
     fn sys_writev(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
@@ -3396,7 +3414,9 @@ impl ProcessContext {
         } else if sock {
             0o140755 // S_IFSOCK
         } else {
-            0o100644
+            self.file_data("/", &norm)
+                .map(|d| reg_mode(&d))
+                .unwrap_or(0o100644) as u16
         };
         stx[28..30].copy_from_slice(&mode.to_le_bytes());
         stx[32..40].copy_from_slice(&path_ino(&norm).to_le_bytes());
@@ -3464,7 +3484,7 @@ impl ProcessContext {
                 Err(e) => return e.to_errno(),
             };
             // Linux x86_64 `struct stat` is 144 bytes; st_mode @ offset 24, st_size @ offset 48.
-            let mode: u32 = 0o100644; // S_IFREG | 0644
+            let mode: u32 = reg_mode(&data);
             st[24..28].copy_from_slice(&mode.to_le_bytes());
             st[48..56].copy_from_slice(&(data.len() as i64).to_le_bytes());
         }
@@ -3505,7 +3525,13 @@ impl ProcessContext {
                     self.file_data("/", path).map(|d| d.len()).unwrap_or(0) as i64
                 };
                 let ino = path_ino(path);
-                let mode: u32 = if is_dir { 0o040755 } else { 0o100644 }; // S_IFDIR or S_IFREG
+                let mode: u32 = if is_dir {
+                    0o040755
+                } else {
+                    self.file_data("/", path)
+                        .map(|d| reg_mode(&d))
+                        .unwrap_or(0o100644)
+                };
                 st[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
                 st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
                 st[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
@@ -4703,9 +4729,9 @@ mod unix_sys;
 pub(crate) use inet_sys::attach_external as attach_external_nic;
 pub(crate) use inet_sys::external_dns;
 pub(crate) use inet_sys::nic_poll_arms;
+pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
 pub(crate) use tasks::{idle_spins, idle_wakes};
 pub use tasks::{preempt_hook, sched_counters};
-pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
 
 /// The process running on each CPU (SMP: indexed by `hal::percpu::cpu_id`).
 static CURRENT_PROCS: [SpinLock<Option<ProcessContext>>; hal::percpu::MAX_CPUS] =
@@ -4804,13 +4830,9 @@ fn copy_file_page(frame: &mm::PhysFrame, data: &FileData, file_pos: usize) -> us
     done
 }
 
-/// Fill a fresh `frame` with file page `file_pos` of `data`, zeroing any
-/// part past EOF.
+/// Fill a fresh (HAL-zeroed) `frame` with file page `file_pos` of `data`;
+/// the part past EOF stays zero.
 fn fill_file_frame(frame: &mm::PhysFrame, data: &FileData, file_pos: usize) {
-    if data.len().saturating_sub(file_pos) < PAGE_SIZE as usize {
-        mm::zero_frame(frame);
-        crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
-    }
     copy_file_page(frame, data, file_pos);
 }
 
@@ -4888,6 +4910,35 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
         crate::stats::Fault::Failed
     };
     crate::stats::fault(kind, crate::stats::exit(frame));
+    #[cfg(feature = "jcode-workload")]
+    if !ok && (err & 1) == 0 {
+        if let Some(p) = cur_proc().lock().as_ref() {
+            let below = p
+                .vmas
+                .iter()
+                .filter(|v| v.start <= cr2)
+                .max_by_key(|v| v.start);
+            let above = p
+                .vmas
+                .iter()
+                .filter(|v| v.start > cr2)
+                .min_by_key(|v| v.start);
+            hal::kprintln!(
+                "[pf-diag] pid={} exe={} cr2={:#x} err={:#x} kind={} frames={:?} charge={:?} heap={} below={:x?} above={:x?} nvmas={}",
+                p.pid,
+                p.exe,
+                cr2,
+                err,
+                kind as u8,
+                mm::frame_stats(),
+                mm::charge_stats(),
+                mm::heap_in_use(),
+                below.map(|v| (v.start, v.end, v.flags.0)),
+                above.map(|v| (v.start, v.end, v.flags.0)),
+                p.vmas.len()
+            );
+        }
+    }
     if !ok && (err & 1) != 0 {
         if let Some(p) = cur_proc().lock().as_ref() {
             hal::kprintln!(
@@ -5200,7 +5251,6 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
         Ok(f) => f,
         Err(e) => return (false, memcg_fault(e)),
     };
-    mm::zero_frame(&frame);
     crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
     if let Some(ref data) = vma.file_data {
         let file_pos = (vma.file_off + (page - vma.start)) as usize;
@@ -5421,7 +5471,11 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             #[cfg(feature = "jcode-workload")]
             if retry_read {
                 static R: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-                if R.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % (1 << 20) < 4 {
+                let n = R.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if n == 1 << 26 {
+                    tasks::debug_dump(proc);
+                }
+                if n % (1 << 20) < 4 {
                     hal::kprintln!(
                         "[jcode-retry] nr={} a1={:#x} tid={} runnable={}",
                         args.nr,
@@ -5585,7 +5639,11 @@ fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
             // Linux: valid clocks without an nsleep op (THREAD_CPUTIME,
             // MONOTONIC_RAW, *_COARSE) fail EOPNOTSUPP; unknown ids EINVAL.
             if args.nr == SYS_CLOCK_NANOSLEEP && !matches!(args.a1, 0 | 1 | 7) {
-                let e = if matches!(args.a1, 3..=6) { EOPNOTSUPP } else { EINVAL };
+                let e = if matches!(args.a1, 3..=6) {
+                    EOPNOTSUPP
+                } else {
+                    EINVAL
+                };
                 return Some(SyscallAction::Return(-e));
             }
             let ns = match timespec_ns(ptr) {
@@ -6004,7 +6062,7 @@ fn raise_alarm(p: &mut ProcessContext) {
 /// the unslept time in `*rem` (relative sleeps), or a transparent restart
 /// (untimed futex under SA_RESTART). `None` means block as usual.
 pub(super) fn signal_interrupt(args: &SyscallArgs, timed: bool) -> Option<SyscallAction> {
-    use crate::timedwait::{on_signal, OnSignal};
+    use crate::timedwait::{OnSignal, on_signal};
     let mut guard = cur_proc().lock();
     let proc = guard.as_mut()?;
     raise_alarm(proc);
