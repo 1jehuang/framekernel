@@ -1255,4 +1255,37 @@ mod tso_proofs {
             assert_eq!(m.ack[k], before[k]);
         }
     }
+
+    /// @proves_module:tlb
+    /// Responder independence (the frame condition behind the all-N liveness
+    /// composition), on the production `respond` + `X86Responder` over the
+    /// production `REQ_GEN` / `ACK` statics: responding on CPU `c` writes
+    /// exactly `ACK[c] := REQ_GEN`, leaves every other `ACK[k]` and `REQ_GEN`
+    /// unchanged, and its result does not depend on any other ack slot. Since
+    /// responders only read `REQ_GEN` (never written by a responder) and write
+    /// disjoint slots, any interleaving of responders commutes, so the per-CPU
+    /// fair-round lemma holds for each CPU regardless of the others.
+    /// (`flush_all` touches only the executing CPU's TLB: `mov cr3`/`invpcid`.)
+    #[kani::proof]
+    #[kani::unwind(258)]
+    fn prove_respond_frame_condition() {
+        let g: u64 = kani::any();
+        REQ_GEN.store(g, Ordering::SeqCst);
+        let mut before = [0u64; MAX_CPUS];
+        let mut k = 0;
+        while k < MAX_CPUS {
+            let v: u64 = kani::any();
+            ACK[k].store(v, Ordering::Relaxed);
+            before[k] = v;
+            k += 1;
+        }
+        let c: usize = kani::any();
+        kani::assume(c < MAX_CPUS);
+        respond(&mut X86Responder, c);
+        assert_eq!(REQ_GEN.load(Ordering::SeqCst), g);
+        assert_eq!(ACK[c].load(Ordering::Relaxed), g);
+        let j: usize = kani::any();
+        kani::assume(j < MAX_CPUS && j != c);
+        assert_eq!(ACK[j].load(Ordering::Relaxed), before[j]);
+    }
 }

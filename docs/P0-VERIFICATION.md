@@ -902,9 +902,12 @@ QEMU results do not satisfy the bare-metal gate.
    fair-round lemma as its `relax`. That lemma is proved only in the 3-CPU TSO
    harness. Lifting it to N CPUs relies on each responder touching only its own
    TLB and its own `ACK[c]` slot, which is checked by code inspection, not by a
-   proof. To close the gap, mechanize it, either with a parameterized TSO model
-   or with a Kani frame-condition harness on `respond` over the production
-   statics.
+   proof. **Partly closed:** `prove_respond_frame_condition` (Kani, production
+   `respond` + `X86Responder` over the production `REQ_GEN`/`ACK` statics, any
+   CPU index up to 256) proves that a response writes exactly `ACK[c] := REQ_GEN`
+   and leaves every other slot and `REQ_GEN` unchanged, so responders commute. What
+   remains trusted: `flush_all` touches only the local TLB (a hardware fact), and the
+   commutation argument itself, which is still on paper.
 
 ## Closure checklist
 
@@ -1202,7 +1205,18 @@ image and locates every naked entry stub through the PDB publics:
 `isr_*`. It disassembles each stub, checks that the mnemonics match the
 `naked_asm!` source and that call targets match the `sym` operands, and then
 symbolically executes every path over a fail-closed x86 subset. Any unmodelled
-instruction is a failure. Result: **20 contracts, 53 paths, 0 failures**.
+instruction is a failure. Result after wolf's 101a0b9 (Ring 3 fault stubs with
+FXSAVE, plus the 13 macro-generated `isr_exc_*` stubs): **33 contracts, 139 paths,
+0 failures**. The 101a0b9 stubs did not regress. On the `user_trap` path the
+checker requires that:
+- the FXSAVE area is 16-byte aligned, disjoint from the PreemptFrame, and at the
+  call RSP;
+- the reset FP image is loaded before Rust runs;
+- the user image is reloaded on every `iretq` path, except when `user_trap`
+  returned nonzero after installing a new image;
+- `user_trap` gets the PreemptFrame, the IDT vector, and the CPU error code
+  (or 0);
+- RBP survives the call.
 Contracts:
 - `swapgs` pairing. A GS access requires a kernel GS slot, and the NMI paths
   handle both incoming GS states.
@@ -1228,7 +1242,7 @@ with DF possibly set from user mode (interrupt gates do not clear DF), and
 `isr_double_fault`/`isr_general_protection` called their handlers with
 RSP ≡ 8 (mod 16).
 
-Non-vacuity: `--selftest` applies 18 mutants to the real instruction streams:
+Non-vacuity: `--selftest` applies 23 mutants (5 of them on the FXSAVE path) to the real instruction streams:
 each `swapgs` dropped, swapped pops, `sysretq` RSP taken from the kernel stack,
 missing RCX/R11 reloads, a misaligned call, a dropped `clac`/`cld`, a wrong `iretq`
 CS/RFLAGS, a GPR not zeroed, and an unsaved return RSP. All are rejected,
