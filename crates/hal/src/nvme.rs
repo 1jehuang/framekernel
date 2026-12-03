@@ -26,8 +26,8 @@ pub fn probe_controller(dev: &PciDevice) -> Option<NvmeInfo> {
         // SAFETY: Under UEFI identity mapping, `bar0_phys` is the NVMe controller's
         // MMIO register block (`CAP` at +0x00, `VS` at +0x08).
         let (cap, vs) = unsafe {
-            let cap = core::ptr::read_volatile(bar0_phys as *const u64);
-            let vs = core::ptr::read_volatile((bar0_phys + 0x08) as *const u32);
+            let cap = core::ptr::read_volatile(crate::phys::ptr::<u64>(bar0_phys));
+            let vs = core::ptr::read_volatile(crate::phys::ptr::<u32>(bar0_phys + 0x08));
             (cap, vs)
         };
         Some(NvmeInfo {
@@ -176,7 +176,8 @@ mod driver {
 
             // SAFETY: `self.sq.addr` is our exclusively owned 4 KiB submission queue.
             unsafe {
-                let sq_ptr = (self.sq.addr as usize + super::nvme_sq_slot_offset(self.sq_tail))
+                let sq_ptr = (crate::phys::p2v(self.sq.addr) as usize
+                    + super::nvme_sq_slot_offset(self.sq_tail))
                     as *mut SqEntry;
                 core::ptr::write_volatile(sq_ptr, cmd);
             }
@@ -197,7 +198,8 @@ mod driver {
                 // SAFETY: `self.cq.addr` is our exclusively owned 4 KiB completion queue.
                 let cqe = unsafe {
                     core::ptr::read_volatile(
-                        (self.cq.addr as usize + super::nvme_cq_slot_offset(self.cq_head))
+                        (crate::phys::p2v(self.cq.addr) as usize
+                            + super::nvme_cq_slot_offset(self.cq_head))
                             as *const CqEntry,
                     )
                 };
@@ -228,6 +230,7 @@ mod driver {
     }
 
     pub struct NvmeController {
+        /// Kernel-virtual (direct-map) address of the BAR0 register block.
         bar0: u64,
         dstrd: u64,
         admin: QueuePair,
@@ -297,7 +300,7 @@ mod driver {
             // can only reach the queue and buffer frames mapped below.
             crate::iommu::attach(dev)?;
             pci::enable_bus_master(dev);
-            let bar0 = dev.bar0;
+            let bar0 = crate::phys::p2v(dev.bar0);
 
             // SAFETY: Reading NVMe CAP (0x00) and resetting CC (0x14) / polling CSTS (0x1C).
             let dstrd = unsafe {
@@ -406,7 +409,8 @@ mod driver {
             // minimum page size; 0 = unlimited).
             me.identify_serial()?;
             // SAFETY: `dma_buf` holds the 4 KiB Identify Controller structure just DMA'd.
-            let mdts = unsafe { core::ptr::read_volatile((me.dma_buf.addr + 77) as *const u8) };
+            let mdts =
+                unsafe { core::ptr::read_volatile(crate::phys::ptr::<u8>(me.dma_buf.addr + 77)) };
             if mdts != 0 && mdts < 20 {
                 let keep = me.bulk.len().min(1usize << mdts);
                 for f in me.bulk.drain(keep..).collect::<alloc::vec::Vec<_>>() {
@@ -429,7 +433,7 @@ mod driver {
             // SAFETY: Identify Controller data structure places 20-byte serial at offset 4..24.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    (self.dma_buf.addr as *const u8).add(4),
+                    (crate::phys::ptr::<u8>(self.dma_buf.addr)).add(4),
                     serial.as_mut_ptr(),
                     20,
                 );
@@ -450,7 +454,8 @@ mod driver {
             cmd.cdw10 = 1;
             let res = self.admin.submit_and_wait(self.bar0, self.dstrd, cmd);
             // SAFETY: `stray` is our exclusively owned 4 KiB frame.
-            let touched = unsafe { core::ptr::read_volatile((stray.addr + 4) as *const u32) } != 0;
+            let touched =
+                unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(stray.addr + 4)) } != 0;
             let faults = crate::iommu::poll_faults();
             mm::dealloc_frame(stray);
             // The device may still report success (QEMU drops failed DMA
@@ -494,7 +499,7 @@ mod driver {
             // SAFETY: `self.dma_buf` holds the 512 bytes DMA'd by the NVMe controller.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    self.dma_buf.addr as *const u8,
+                    crate::phys::ptr::<u8>(self.dma_buf.addr) as *const u8,
                     out.as_mut_ptr(),
                     512,
                 );
@@ -532,7 +537,10 @@ mod driver {
                     // SAFETY: `prp_list` is our exclusively owned 4 KiB frame; at
                     // most 255 (< 512) 8-byte entries are written.
                     unsafe {
-                        core::ptr::write_volatile((self.prp_list.addr as *mut u64).add(i), f.addr);
+                        core::ptr::write_volatile(
+                            (crate::phys::ptr::<u64>(self.prp_list.addr)).add(i),
+                            f.addr,
+                        );
                     }
                 }
                 cmd.prp2 = self.prp_list.addr;
@@ -545,7 +553,11 @@ mod driver {
                 // SAFETY: each bulk frame is an owned 4 KiB frame the command
                 // completed DMA into; `chunk` is exactly 4096 bytes.
                 unsafe {
-                    core::ptr::copy_nonoverlapping(f.addr as *const u8, chunk.as_mut_ptr(), 4096);
+                    core::ptr::copy_nonoverlapping(
+                        crate::phys::ptr::<u8>(f.addr) as *const u8,
+                        chunk.as_mut_ptr(),
+                        4096,
+                    );
                 }
             }
             Ok(())
@@ -564,7 +576,7 @@ mod driver {
             // SAFETY: `self.dma_buf` is a 4 KiB physical frame holding the 8 DMA'd sectors.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    self.dma_buf.addr as *const u8,
+                    crate::phys::ptr::<u8>(self.dma_buf.addr) as *const u8,
                     out.as_mut_ptr(),
                     4096,
                 );
