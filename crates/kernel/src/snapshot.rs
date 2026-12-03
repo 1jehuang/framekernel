@@ -130,7 +130,12 @@ pub fn apply_incremental_delta(
     delta: &IncrementalDelta,
     cas: &mut SharedCasCache,
 ) -> Result<(), VfsError> {
-    for entry in &delta.changes {
+    // Links last: their targets must already hold the final content.
+    let (links, rest): (Vec<_>, Vec<_>) = delta
+        .changes
+        .iter()
+        .partition(|e| matches!(e.kind, VfsChangeKind::Linked { .. }));
+    for entry in rest.into_iter().chain(links) {
         match entry.kind {
             VfsChangeKind::DirCreated { mode } => match vfs.mkdir_mode("/", &entry.path, mode) {
                 Ok(()) => {}
@@ -149,6 +154,13 @@ pub fn apply_incremental_delta(
                 Ok(()) | Err(VfsError::NotFound) => {}
                 Err(e) => return Err(e),
             },
+            VfsChangeKind::Linked { ref to, .. } => {
+                match vfs.unlink("/", &entry.path) {
+                    Ok(()) | Err(VfsError::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+                vfs.link("/", to, &entry.path, false)?;
+            }
             VfsChangeKind::FileModified { digest, mode, .. } => {
                 let bytes = delta
                     .new_blobs
@@ -302,6 +314,38 @@ mod tests {
             &*remote.vfs.read_file("/workspace", "run.sh").unwrap(),
             b"#!/bin/sh"
         );
+    }
+
+    #[test]
+    fn incremental_delta_keeps_hard_links_shared() {
+        let mut cas = SharedCasCache::new(1024 * 1024);
+        let mut vfs = CowVfs::new(1024 * 1024);
+        vfs.write_file("/workspace", "z", b"old").unwrap();
+        let rng = SandboxRng::from_hardware();
+        let base_snap = freeze(TenantId(1), &mut vfs, &rng, 100);
+
+        // New inode with two new names; a new name (sorting first) for an
+        // unchanged base file.
+        vfs.write_file("/workspace", "a", b"new").unwrap();
+        vfs.link("/workspace", "a", "b", false).unwrap();
+        vfs.link("/workspace", "z", "y", false).unwrap();
+        let delta = export_incremental_delta(&vfs, &base_snap, &mut cas);
+        let kinds: Vec<_> = delta.changes.iter().map(|e| (&*e.path, &e.kind)).collect();
+        assert!(kinds.iter().any(|(p, k)| *p == "/workspace/b"
+            && matches!(k, VfsChangeKind::Linked { to, .. } if to == "/workspace/a")));
+        assert!(kinds.iter().any(|(p, k)| *p == "/workspace/y"
+            && matches!(k, VfsChangeKind::Linked { to, .. } if to == "/workspace/z")));
+        assert_eq!(delta.new_blobs.len(), 1);
+
+        let mut remote = thaw(&base_snap, TenantId(2), 1024 * 1024, 200, true);
+        apply_incremental_delta(&mut remote.vfs, &delta, &mut cas).unwrap();
+        for (p, n) in [("a", 2), ("b", 2), ("y", 2), ("z", 2)] {
+            assert_eq!(remote.vfs.nlink(&alloc::format!("/workspace/{p}")), n, "{p}");
+        }
+        assert_eq!(&*remote.vfs.read_file("/workspace", "b").unwrap(), b"new");
+        // Shared inode: a write through one name shows through the other.
+        remote.vfs.write_file("/workspace", "y", b"via-y").unwrap();
+        assert_eq!(&*remote.vfs.read_file("/workspace", "z").unwrap(), b"via-y");
     }
 
     #[test]

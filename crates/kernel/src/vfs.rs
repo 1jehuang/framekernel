@@ -197,6 +197,10 @@ pub enum VfsChangeKind {
     SymlinkCreated { target: Vec<u8> },
     /// File removed (whiteout).
     Removed,
+    /// A hard link: this path names the same inode as `to` (a live name,
+    /// either in the diff or unchanged since the base). Applied after every
+    /// other change, so `to` already has its final content.
+    Linked { to: String, size: usize },
 }
 
 /// A single entry in an O(changed) workspace diff.
@@ -1467,6 +1471,10 @@ impl VfsState {
                 VfsChangeKind::Removed => {
                     out.push_str(&format!("R 0 {}\n", entry.path));
                 }
+                // Content changed at this path too (dirty detection).
+                VfsChangeKind::Linked { size, .. } => {
+                    out.push_str(&format!("M {} {}\n", size, entry.path));
+                }
             }
         }
         out
@@ -2199,7 +2207,43 @@ impl VfsState {
                 }
             }
         }
+        self.link_diff(&mut diff);
         diff
+    }
+
+    /// Hard links in a diff: every changed name of a multi-name inode but
+    /// its canonical (smallest live) name becomes `Linked` to it, so applying
+    /// the delta keeps one inode (sharing, `st_nlink`) instead of copies.
+    fn link_diff(&self, diff: &mut [VfsDiffEntry]) {
+        if self.inos.names.is_empty() {
+            return;
+        }
+        let changed: alloc::collections::BTreeSet<String> =
+            diff.iter().map(|e| e.path.clone()).collect();
+        for e in diff.iter_mut() {
+            let VfsChangeKind::FileModified { size, .. } = e.kind else {
+                continue;
+            };
+            let Some(names) = self.inos.names.get(&self.ino(&e.path)) else {
+                continue;
+            };
+            let live = |n: &&String| {
+                matches!(
+                    self.lookup_entry(n),
+                    Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..))
+                )
+            };
+            // Prefer a name the receiver already has (unchanged since the
+            // base), else the smallest changed one (it carries the bytes).
+            let canon = names
+                .iter()
+                .filter(live)
+                .find(|n| !changed.contains(*n))
+                .or_else(|| names.iter().find(live));
+            if let Some(c) = canon.filter(|c| **c != e.path) {
+                e.kind = VfsChangeKind::Linked { to: c.clone(), size };
+            }
+        }
     }
 
     /// Zero-scan dirty path list since `base_snap` (for `justrust` / `jr-cargo` dirty detection).
