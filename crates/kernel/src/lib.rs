@@ -2142,6 +2142,25 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         "[rust-kernel] spawn acceptance: Command::output cargo --version passed"
                     );
                 }
+                // `workload-bench`: warm `rustc --version` samples (matches the
+                // baselines' rustc_version row; first one is the acceptance run).
+                if WORKLOAD_BENCH_REPEATS > 0 {
+                    stats::set_summary_label(Some("rustc_version"));
+                    for i in 0..=WORKLOAD_BENCH_REPEATS {
+                        let (_, st) = bench_sample(|| {
+                            run_build_fixture(
+                                cproc.vfs.fork(),
+                                110,
+                                "/bin/rustc",
+                                &["/bin/rustc", "--version"],
+                            )
+                        });
+                        if st != 0 {
+                            acceptance_fail("rustc --version bench sample", i, st);
+                        }
+                    }
+                    stats::set_summary_label(None);
+                }
                 if let Ok(argv_file) = cproc.vfs.read_file("/", "/workspace/std-rustc.argv") {
                     let argv_bytes = argv_file.to_vec();
                     let argv_text = core::str::from_utf8(&argv_bytes).expect("UTF-8 compiler argv");

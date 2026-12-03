@@ -80,6 +80,36 @@ def baselines(paths):
     return data
 
 
+def failures(paths):
+    """(system, workload) -> (failed samples, rc, first stderr line) for
+    samples with rc != 0; the launchers print up to 400 B of stderr after a
+    failed sample, as the next line(s) with the same tag."""
+    out, seen = {}, set()
+    for p in paths:
+        pend = None
+        for line in open(p, errors="replace"):
+            m = re.search(r"\[([a-z0-9-]+-bench)\] (.*)$", line.rstrip())
+            if not m:
+                continue
+            t, rest = m.groups()
+            s = re.match(r"(\S+) sample=(\d+) rc=(\d+) ns=", rest)
+            if s:
+                pend = None
+                if s.group(3) != "0" and (t, s.group(1), s.group(2)) not in seen:
+                    seen.add((t, s.group(1), s.group(2)))
+                    n, rc, err = out.get((t, s.group(1)), (0, s.group(3), ""))
+                    out[(t, s.group(1))] = (n + 1, rc, err)
+                    pend = (t, s.group(1))
+            elif pend and pend[0] == t:
+                # Only the line right after the failed sample is its stderr.
+                n, rc, err = out[pend]
+                if not err and rest.strip() and not re.match(
+                        r"\S+ (warmup|verify)|\[bench-summary\]|FORKRSS|raw_", rest):
+                    out[pend] = (n, rc, rest.strip()[:160])
+                pend = None
+    return out
+
+
 # Retired workloads: historical rows stay readable but are labeled, never compared.
 RETIRED = {
     "scripted_43-timed-waits": "RETIRED: rk-only, invalid on Linux (non-Linux errno asserts); see 44-timed-waits-linux",
@@ -90,6 +120,7 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     g, b = guest(sys.argv[1]), baselines(sys.argv[2:])
+    fails, notes = failures(sys.argv[2:]), []
     want = int(os.environ.get("SAMPLES", "30"))
     short = []
 
@@ -102,6 +133,9 @@ def main():
     names = []
     for t, _ in systems:
         names += [w for w in b[t] if w not in names]
+    for t, w in fails:  # workloads that failed on every sample of a system
+        if t in b and w not in names:
+            names.append(w)
     hdr = ["workload", "rust-kernel"] + [n for _, n in systems] + [f"{n}/rk" for _, n in systems]
     print("| " + " | ".join(hdr) + " |")
     print("|" + "---|" * len(hdr))
@@ -122,11 +156,20 @@ def main():
         for t, _ in systems:
             xs = b[t].get(w)
             med = st.median(xs) if xs else None
-            row.append(cell(med, len(xs), f"{t}/{w}") if xs else "-")
+            if not xs and (t, w) in fails:
+                # Every sample failed: say so (with the error) instead of a blank.
+                n, rc, err = fails[(t, w)]
+                notes.append(f"{dict(SYSTEMS)[t]} {w}: {n} samples rc={rc}" + (f": `{err}`" if err else ""))
+                what = "unsupported in runsc" if t.startswith("gvisor") else "failed"
+                row.append(f"{what} [{len(notes)}]")
+            else:
+                row.append(cell(med, len(xs), f"{t}/{w}") if xs else "-")
             if xs:
                 dist.append([w, dict(SYSTEMS)[t]] + benchstats.row(xs, want))
             ratios.append(f"{med / rk[0]:.2f}" if xs and rk else "-")
         print("| " + " | ".join(row + ratios) + " |")
+    for i, n in enumerate(notes, 1):
+        print(f"\n[{i}] {n}" if i == 1 else f"[{i}] {n}")
     if dist:
         print("\n### Per-row distribution (ms)\n")
         hdr = ["workload", "system"] + benchstats.HEADER

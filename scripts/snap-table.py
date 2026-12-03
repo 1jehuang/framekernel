@@ -67,7 +67,8 @@ def main():
             for t, _ in systems:
                 xs = data.get((t, s, metric))
                 if not xs:
-                    row.append("-")
+                    # CRIU cannot restore a second copy beside the live one.
+                    row.append("n/a: pid clash" if (t, metric) == ("linux-snap", "fork") else "-")
                     continue
                 med[t] = st.median(xs)
                 flag = f"n={len(xs)}<{want}" if want and len(xs) < want else str(len(xs))
