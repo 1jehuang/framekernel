@@ -726,8 +726,8 @@ Successful serialized vfork is not general scheduler/concurrency acceptance.
 
 **Status: VT-d/AMD-Vi remapping with per-device domains (see "Intel VT-d DMA
 remapping" below), bounded VT-d domain/ledger proofs and a proved, QEMU-tested
-fail-closed admission policy, AMD-Vi DTE/IVRS parity proofs, deny-by-default VT-d interrupt remapping
-(QEMU-tested). No AMD-Vi interrupt remapping,
+fail-closed admission policy, AMD-Vi DTE/IVRS parity proofs, deny-by-default VT-d and AMD-Vi interrupt
+remapping (QEMU-tested). No
 data-path descriptor capabilities or `.metal` acceptance.**
 ENA control-plane DMA targets and MMIO bases are now HAL-owned capabilities
 (see the ENA section above). NVMe/e1000 and data-path descriptors are not.
@@ -847,7 +847,14 @@ compat format never treated as remappable, QI tail and wait encoding) passed in
 0.23 s; host test `vtd_ir_encoding`; `scripts/run-qemu-iommu-ir.sh`
 (intel-iommu,intremap=on) and `IOMMU=1 run-qemu.sh` both passed on the cloud
 runner with "interrupt remapping on". Not modeled: QI hardware ordering.
-Gaps: no AMD-Vi interrupt remapping; not yet verified on `.metal`. P0.6 remains open until hardware acceptance.
+AMD-Vi interrupt remapping: every DTE quadword 2 carries IV=1, IntCtl=00
+(target abort), no INIT/ExtInt/NMI/LINT pass-through and a shared all-zero
+256-entry IRT (RemapEn=0), followed by INVALIDATE_INTERRUPT_TABLE (or
+INVALIDATE_IOMMU_ALL). Kani `prove_amd_interrupt_remapping_encoding` passed in
+0.06 s; host test `amd_ir_encoding`; `scripts/run-qemu-amd-iommu-ir.sh`
+(amd-iommu,intremap=on) and `run-qemu-amd-iommu.sh` both passed on the cloud
+runner with DMA confinement intact.
+Gaps: interrupt remapping not yet verified on `.metal`. P0.6 remains open until hardware acceptance.
 
 ### Shared page-table walker and IOMMU revocation (December 2, 2026)
 

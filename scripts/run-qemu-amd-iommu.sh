@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="$ROOT/target/qemu-amd-iommu-serial.log"
 mkdir -p "$ROOT/target"
 set +e
-IOMMU=amd "$ROOT/scripts/run-qemu.sh" | tee "$LOG"
+IOMMU="${AMD_IOMMU_MODE:-amd}" "$ROOT/scripts/run-qemu.sh" | tee "$LOG"
 rc=${PIPESTATUS[0]}
 set -e
 [[ $rc -eq 0 ]] || { echo "FAIL: kernel boot rc=$rc" >&2; exit 1; }
@@ -17,4 +17,5 @@ grep -q 'IOMMU: attached .* to domain .* (AMD-Vi)' "$LOG" || { echo "FAIL: no de
 grep -q 'IOMMU ok: AMD-Vi blocked NVMe DMA to unmapped frame' "$LOG" || { echo "FAIL: unmapped DMA not blocked" >&2; exit 1; }
 grep -q 'P0 DMA pin' "$LOG" || { echo "FAIL: DMA pin selftest missing" >&2; exit 1; }
 if grep -q 'fail-closed\|DMA untranslated' "$LOG"; then echo "FAIL: IOMMU fell back" >&2; exit 1; fi
+grep -q 'AMD-Vi unit at .* interrupt remapping on' "$LOG" || { echo "FAIL: AMD-Vi IR DTEs not installed" >&2; exit 1; }
 echo "PASS: AMD-Vi DMA remapping confines NVMe to its domain"

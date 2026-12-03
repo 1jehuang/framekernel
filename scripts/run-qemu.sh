@@ -48,6 +48,8 @@ if [[ "${IOMMU:-0}" == "1" ]]; then
 elif [[ "${IOMMU:-0}" == "ir" ]]; then
   # VT-d with interrupt remapping (ECAP.IR + QI); TCG so no split irqchip.
   IOMMU_ARGS=(-device intel-iommu,aw-bits=48,intremap=on)
+elif [[ "${IOMMU:-0}" == "amdir" ]]; then
+  IOMMU_ARGS=(-device amd-iommu,dma-remap=on,intremap=on)
 elif [[ "${IOMMU:-0}" == "amd" ]]; then
   IOMMU_ARGS=(-device amd-iommu,dma-remap=on)
 fi

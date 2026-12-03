@@ -114,6 +114,37 @@ pub const fn decode_amd_dte(q0: u64, q1: u64) -> Option<(u64, u8, u16)> {
     Some((q0 & PTE_ADDR_MASK, mode, (q1 & 0xffff) as u16))
 }
 
+/// AMD-Vi DTE quadword 2 interrupt fields (spec bits 128..191).
+pub const DTE_IV: u64 = 1 << 0;
+const DTE_INTTABLEN_SHIFT: u32 = 1;
+const DTE_IRT_MASK: u64 = 0x000f_ffff_ffff_ffc0;
+const DTE_INTCTL_SHIFT: u32 = 60;
+/// InitPass, EIntPass, NMIPass, Lint0Pass, Lint1Pass.
+const DTE_PASS_BITS: u64 = (0b111 << 56) | (0b11 << 62);
+/// Interrupt table length exponent: 2^8 = 256 32-bit IRTEs (1 KiB).
+pub const AMD_IRT_LEN_LOG2: u8 = 8;
+
+/// Deny-by-default AMD-Vi DTE quadword 2: interrupt map valid (IV=1), table
+/// `irt` of 2^`len_log2` entries, IntCtl=00 (fixed/arbitrated interrupts are
+/// target-aborted unless remapped) and no INIT/ExtInt/NMI/LINT pass-through.
+/// With an all-zero table every entry has RemapEn=0, so no device interrupt
+/// reaches a CPU.
+#[inline]
+pub const fn amd_dte_intr(irt: u64, len_log2: u8) -> u64 {
+    DTE_IV | (((len_log2 as u64) & 0xf) << DTE_INTTABLEN_SHIFT) | (irt & DTE_IRT_MASK)
+}
+
+/// Decode quadword 2 to `(irt, len_log2)` only if it confines interrupts:
+/// IV set, IntCtl=00 and every pass-through bit clear. `None` means the
+/// device's interrupts are not remapped deny-by-default.
+#[inline]
+pub const fn decode_amd_dte_intr(q2: u64) -> Option<(u64, u8)> {
+    if q2 & DTE_IV == 0 || (q2 >> DTE_INTCTL_SHIFT) & 3 != 0 || q2 & DTE_PASS_BITS != 0 {
+        return None;
+    }
+    Some((q2 & DTE_IRT_MASK, ((q2 >> DTE_INTTABLEN_SHIFT) & 0xf) as u8))
+}
+
 /// Byte offset of `devid`'s 32-byte entry in a device table of `entries`
 /// entries, or `None` if out of range.
 #[inline]
@@ -957,6 +988,8 @@ mod hw {
         /// COMPLETION_WAIT store target (8-byte aligned, IOMMU-owned).
         sem: u64,
         inv_all: bool,
+        /// Shared all-zero interrupt remapping table (every IRTE RemapEn=0).
+        irt: u64,
     }
 
     impl AmdUnit {
@@ -994,7 +1027,7 @@ mod hw {
         };
         let e = u.dt + off;
         mem_w64(e + 24, 0);
-        mem_w64(e + 16, 0);
+        mem_w64(e + 16, amd_dte_intr(u.irt, AMD_IRT_LEN_LOG2));
         mem_w64(e + 8, did as u64);
         core::sync::atomic::fence(Ordering::SeqCst);
         mem_w64(e, q0);
@@ -1056,7 +1089,9 @@ mod hw {
         let cmd = space.alloc_table().map_err(DmaError::as_str)?;
         let evt = space.alloc_table().map_err(DmaError::as_str)?;
         let sem = space.alloc_table().map_err(DmaError::as_str)?;
+        let irt = space.alloc_table().map_err(DmaError::as_str)?;
         let u = AmdUnit {
+            irt,
             base,
             dt,
             dt_pages,
@@ -1089,12 +1124,19 @@ mod hw {
         } else {
             for devid in 0..u.entries() {
                 amd_inv_dte(&u, devid as u16)?;
-                if devid % 128 == 127 {
+                // INVALIDATE_INTERRUPT_TABLE: drop cached remapping state.
+                amd_submit(&u, [devid as u32, 5 << 28, 0, 0])?;
+                if devid % 64 == 63 {
                     amd_sync(&u)?;
                 }
             }
         }
         amd_sync(&u)?;
+        crate::kprintln!(
+            "[rust-kernel] IOMMU: AMD-Vi unit at {:#x} interrupt remapping on ({} devids, empty IRT, IntCtl=abort, no pass-through)",
+            base,
+            u.entries()
+        );
         Ok(u)
     }
 
@@ -1403,6 +1445,7 @@ mod hw {
     pub(super) fn ir_units() -> usize {
         let st = STATE.lock();
         st.units.iter().flatten().filter(|u| u.irt != 0).count()
+            + st.amd.iter().flatten().filter(|u| u.irt != 0).count()
     }
 
     pub(super) fn translates(dev: &PciDevice) -> bool {
@@ -1569,6 +1612,15 @@ mod tests {
         assert_eq!(admit(true, false, false), Ok(true));
         assert_eq!(admit(false, false, false), Ok(false));
         assert!(admit(false, false, true).is_err());
+    }
+
+    #[test]
+    fn amd_ir_encoding() {
+        let q2 = amd_dte_intr(0x1234_5000, AMD_IRT_LEN_LOG2);
+        assert_eq!(decode_amd_dte_intr(q2), Some((0x1234_5000, 8)));
+        assert_eq!(decode_amd_dte_intr(0), None);
+        assert_eq!(decode_amd_dte_intr(q2 | (1 << 60)), None);
+        assert_eq!(decode_amd_dte_intr(q2 | (1 << 58)), None);
     }
 
     #[test]
@@ -1855,6 +1907,24 @@ mod proofs {
         let first = l.grant(d1, pfn).is_ok();
         let second = l.grant(d2, pfn).is_ok();
         assert!(!(first && second));
+    }
+
+    /// @proves_module:iommu
+    /// AMD-Vi deny-by-default interrupt DTE word roundtrips; any IntCtl or
+    /// pass-through bit makes it non-confining.
+    #[kani::proof]
+    fn prove_amd_interrupt_remapping_encoding() {
+        let irt: u64 = kani::any();
+        kani::assume(irt & 0xfff == 0 && irt < 1 << 52);
+        let n: u8 = kani::any();
+        kani::assume(n <= 0xb);
+        let q2 = amd_dte_intr(irt, n);
+        assert!(decode_amd_dte_intr(q2) == Some((irt, n)));
+        // Any IntCtl other than abort, or any pass-through bit, is rejected.
+        let x: u64 = kani::any();
+        kani::assume(x != 0 && x & !((3 << 60) | (0b111 << 56) | (0b11 << 62)) == 0);
+        assert!(decode_amd_dte_intr(q2 | x).is_none());
+        assert!(decode_amd_dte_intr(0).is_none());
     }
 
     /// @proves_module:iommu
