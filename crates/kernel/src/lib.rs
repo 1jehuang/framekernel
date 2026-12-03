@@ -101,6 +101,9 @@ fn run_build_fixture_in(
     process.cwd = String::from(cwd);
     process.exe = String::from(path);
     linux_abi::set_current_process(process);
+    // Release files the previous runs' dropped VFS forks left in the shared
+    // page cache (their target/ outputs).
+    linux_abi::sweep_shared_ro();
     kprintln!(
         "[rust-kernel] acceptance entering {} heap={}K",
         path,
@@ -116,7 +119,7 @@ fn run_build_fixture_in(
     let cycles = hal::rng::rdtsc().wrapping_sub(t0);
     let tsc_hz = hal::rng::tsc_hz().0.max(1);
     kprintln!(
-        "[workload] {} {} status={} cycles={} ms={} frames_in_use={} shared_ro={} heap={}K",
+        "[workload] {} {} status={} cycles={} ms={} frames_in_use={} shared_ro={} shared_ro_orphaned={} heap={}K",
         path,
         argv.get(1).copied().unwrap_or(""),
         status,
@@ -124,6 +127,7 @@ fn run_build_fixture_in(
         (cycles as u128 * 1000 / tsc_hz as u128) as u64,
         hal::mm::frame_stats().0,
         linux_abi::shared_ro_frames(),
+        linux_abi::shared_ro_orphaned(),
         hal::mm::heap_in_use() / 1024
     );
     stats::report(argv.get(1).copied().unwrap_or(path), cycles);

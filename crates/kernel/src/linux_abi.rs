@@ -3482,6 +3482,35 @@ pub fn shared_ro_frames() -> usize {
     SHARED_RO_PAGES.lock().len()
 }
 
+/// Shared frames whose file died: unreachable, but still not reusable until
+/// `hal::mm` can free a `SharedFrame` (needs a per-frame map count).
+static SHARED_RO_ORPHANED: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Drop cache entries whose file is held by nothing but the cache. No VFS
+/// can open it and no VMA maps it (every shared-frame PTE lives under a VMA
+/// holding the same `FileRef`), so the pinned file bytes are released.
+/// Entries are removed, not kept: once the `Arc` is freed its address key
+/// may be reused by another file. Returns the entries dropped.
+pub fn sweep_shared_ro() -> usize {
+    let mut cache = SHARED_RO_PAGES.lock();
+    let before = cache.len();
+    // Every cached page of a file holds its own clone of the `FileRef`.
+    let mut held: alloc::collections::BTreeMap<usize, usize> = alloc::collections::BTreeMap::new();
+    for &(ptr, _) in cache.keys() {
+        *held.entry(ptr).or_default() += 1;
+    }
+    cache.retain(|&(ptr, _), (_, data)| Arc::strong_count(data) > held[&ptr]);
+    let gone = before - cache.len();
+    SHARED_RO_ORPHANED.fetch_add(gone, core::sync::atomic::Ordering::Relaxed);
+    gone
+}
+
+/// Shared frames orphaned by [`sweep_shared_ro`] so far.
+pub fn shared_ro_orphaned() -> usize {
+    SHARED_RO_ORPHANED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Install the active `ProcessContext` before entering Ring 3.
 pub fn set_current_process(proc: ProcessContext) {
     *CURRENT_PROC.lock() = Some(proc);
