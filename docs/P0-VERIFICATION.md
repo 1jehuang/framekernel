@@ -837,7 +837,12 @@ by `map_dma` and translated in the device's domain) before the doorbell, and
 `NvmeController::stale_dma_probe` grants a frame, DMAs into it, revokes it,
 then checks the gate refuses it and a forced descriptor is blocked by the IOMMU
 with memory untouched ("P0.6 stale DMA ok" in `run-qemu-iommu.sh`,
-`run-qemu-iommu-ir.sh`: 1 fault; `run-qemu-amd-iommu.sh`: 255 faults). e1000
+`run-qemu-iommu-ir.sh`: 1 fault; `run-qemu-amd-iommu.sh`: 255 faults). On
+`.metal` at rev cef42df (default fail-closed build, disposable instances
+terminated and reaped): c7i.metal-24xl (i-0b5e2b12a7c527d56, VT-d, 8 units
+with interrupt remapping on) and c8a.metal-24xl (i-02960c7381655099f, AMD-Vi,
+4 units with IR on) both logged "P0.6 stale DMA ok" (1 fault each), the
+unmapped-frame NVMe probe blocked, `nvme_ok=1 ena=ok` and self-tests passed. e1000
 and ENA data-path descriptors are not yet gated.
 
 - Discover **and enable** Intel VT-d/AMD-Vi with validated remapping tables,
