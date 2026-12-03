@@ -116,6 +116,8 @@ const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_CTL: u64 = 233;
 const SYS_TGKILL: u64 = 234;
 const SYS_WAITID: u64 = 247;
+const SYS_SENDFILE: u64 = 40;
+const SYS_COPY_FILE_RANGE: u64 = 326;
 const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
@@ -827,6 +829,8 @@ impl ProcessContext {
             SYS_EXECVE => self.sys_execve(args.a1),
             SYS_WAIT4 => self.sys_wait4(args.a2),
             SYS_WAITID => self.sys_waitid(args.a1, args.a2, args.a3, args.a4),
+            SYS_SENDFILE => self.sys_sendfile(args.a1 as usize, args.a2 as usize, args.a3, args.a4),
+            SYS_COPY_FILE_RANGE => self.sys_copy_file_range(&args),
             SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
             SYS_GETPPID | SYS_GETPGRP | SYS_SETSID => self.pid,
             SYS_SETPGID | SYS_FLOCK | SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN
@@ -2295,6 +2299,183 @@ impl ProcessContext {
             self.last_child_status = None;
         }
         0
+    }
+
+    /// Read a user `loff_t` (NULL means "use the fd offset").
+    fn read_loff(ptr: u64) -> Result<Option<usize>, i64> {
+        if ptr == 0 {
+            return Ok(None);
+        }
+        let mut b = [0u8; 8];
+        uaccess::copy_from_user(ptr, &mut b)?;
+        let v = i64::from_le_bytes(b);
+        if v < 0 {
+            return Err(-EINVAL);
+        }
+        Ok(Some(v as usize))
+    }
+
+    /// Shared core of `sendfile`/`copy_file_range`: copy up to `count` bytes
+    /// from regular file `in_fd` (at `in_off` or its fd offset) to `out_fd`.
+    /// `out_off` of `Some` writes positionally (out must be a regular file).
+    fn splice_file(
+        &mut self,
+        in_fd: usize,
+        in_off: Option<usize>,
+        out_fd: usize,
+        out_off: Option<usize>,
+        count: u64,
+    ) -> Result<(usize, usize, usize), i64> {
+        let Some(Some(FdEntry::File {
+            path: in_path,
+            offset: in_cur,
+            ..
+        })) = self.fds.get(in_fd).cloned()
+        else {
+            return Err(match self.fds.get(in_fd) {
+                Some(Some(_)) => -EINVAL,
+                _ => -EBADF,
+            });
+        };
+        let data = self.file_data("/", &in_path).map_err(|e| e.to_errno())?;
+        let start = in_off.unwrap_or(in_cur);
+        let n = data
+            .len()
+            .saturating_sub(start)
+            .min(count as usize)
+            .min(1 << 20);
+        let chunk: Vec<u8> = data[start.min(data.len())..start.min(data.len()) + n].to_vec();
+        drop(data);
+        let out_end = match self.fds.get(out_fd).cloned() {
+            Some(Some(FdEntry::File {
+                path,
+                offset,
+                writable: true,
+            })) => {
+                let at = out_off.unwrap_or(offset);
+                if n > 0 {
+                    self.buffered_write(&path, at, &chunk)?;
+                }
+                at + n
+            }
+            Some(Some(FdEntry::File { .. })) | None | Some(None) => return Err(-EBADF),
+            Some(Some(_)) if out_off.is_some() => return Err(-EINVAL),
+            Some(Some(_)) => {
+                let mut done = 0;
+                while done < n {
+                    match self.write_fd(out_fd, &chunk[done..]) {
+                        Ok(0) => break,
+                        Ok(w) => done += w,
+                        Err(e) if done == 0 => return Err(e),
+                        Err(_) => break,
+                    }
+                }
+                return Ok((done, start + done, 0));
+            }
+        };
+        Ok((n, start + n, out_end))
+    }
+
+    /// `sendfile(out_fd, in_fd, *offset, count)`.
+    fn sys_sendfile(&mut self, out_fd: usize, in_fd: usize, off_ptr: u64, count: u64) -> i64 {
+        let in_off = match Self::read_loff(off_ptr) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let out_is_file = matches!(self.fds.get(out_fd), Some(Some(FdEntry::File { .. })));
+        match self.splice_file(in_fd, in_off, out_fd, None, count) {
+            Ok((n, in_end, out_end)) => {
+                if off_ptr != 0 {
+                    if let Err(e) = uaccess::copy_to_user(off_ptr, &(in_end as i64).to_le_bytes()) {
+                        return e;
+                    }
+                } else {
+                    self.set_fd_offset(in_fd, in_end);
+                }
+                if out_is_file {
+                    self.set_fd_offset(out_fd, out_end);
+                }
+                n as i64
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// `copy_file_range(fd_in, *off_in, fd_out, *off_out, len, flags)`.
+    fn sys_copy_file_range(&mut self, args: &SyscallArgs) -> i64 {
+        let (in_fd, in_ptr, out_fd, out_ptr) =
+            (args.a1 as usize, args.a2, args.a3 as usize, args.a4);
+        if args.a6 != 0 {
+            return -EINVAL;
+        }
+        let (in_off, out_off) = match (Self::read_loff(in_ptr), Self::read_loff(out_ptr)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
+        for fd in [in_fd, out_fd] {
+            match self.fds.get(fd) {
+                Some(Some(FdEntry::File { .. })) => {}
+                Some(Some(_)) => return -EINVAL,
+                _ => return -EBADF,
+            }
+        }
+        let paths = (self.fd_path(in_fd), self.fd_path(out_fd));
+        if let (Some(a), Some(b)) = &paths {
+            if a == b {
+                let (
+                    Some(Some(FdEntry::File { offset: ic, .. })),
+                    Some(Some(FdEntry::File { offset: oc, .. })),
+                ) = (self.fds.get(in_fd), self.fds.get(out_fd))
+                else {
+                    return -EBADF;
+                };
+                let (i, o, len) = (
+                    in_off.unwrap_or(*ic),
+                    out_off.unwrap_or(*oc),
+                    args.a5 as usize,
+                );
+                if i < o.saturating_add(len) && o < i.saturating_add(len) {
+                    return -EINVAL;
+                }
+            }
+        }
+        match self.splice_file(
+            in_fd,
+            in_off,
+            out_fd,
+            Some(out_off.unwrap_or_else(|| match self.fds.get(out_fd) {
+                Some(Some(FdEntry::File { offset, .. })) => *offset,
+                _ => 0,
+            })),
+            args.a5,
+        ) {
+            Ok((n, in_end, out_end)) => {
+                for (ptr, fd, end) in [(in_ptr, in_fd, in_end), (out_ptr, out_fd, out_end)] {
+                    if ptr != 0 {
+                        if let Err(e) = uaccess::copy_to_user(ptr, &(end as i64).to_le_bytes()) {
+                            return e;
+                        }
+                    } else {
+                        self.set_fd_offset(fd, end);
+                    }
+                }
+                n as i64
+            }
+            Err(e) => e,
+        }
+    }
+
+    fn fd_path(&self, fd: usize) -> Option<String> {
+        match self.fds.get(fd) {
+            Some(Some(FdEntry::File { path, .. })) => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    fn set_fd_offset(&mut self, fd: usize, to: usize) {
+        if let Some(Some(FdEntry::File { offset, .. })) = self.fds.get_mut(fd) {
+            *offset = to;
+        }
     }
 
     fn sys_pread64(&self, fd: usize, buf_ptr: u64, count: u64, offset: u64) -> i64 {

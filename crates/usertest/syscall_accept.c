@@ -7,6 +7,7 @@
 #include <string.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/sendfile.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
@@ -123,6 +124,27 @@ int main(void) {
     CHECK(waitid(P_ALL, 0, &si, WEXITED) == 0 && si.si_pid == c && si.si_status == 3);
     CHECK(waitid(P_ALL, 0, &si, WEXITED) == -1 && errno == ECHILD);
     CHECK(waitid(P_ALL, 0, &si, 0) == -1 && errno == EINVAL);
+
+    // sendfile / copy_file_range between regular files.
+    int sfd = open("/workspace/sa_src", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(sfd >= 0 && write(sfd, "hello world", 11) == 11);
+    int ofd = open("/workspace/sa_dst", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(ofd >= 0);
+    off_t so = 6;
+    CHECK(sendfile(ofd, sfd, &so, 100) == 5 && so == 11);
+    CHECK(lseek(sfd, 0, SEEK_CUR) == 11);
+    CHECK(lseek(sfd, 0, SEEK_SET) == 0);
+    CHECK(copy_file_range(sfd, NULL, ofd, NULL, 5, 0) == 5);
+    CHECK(lseek(sfd, 0, SEEK_CUR) == 5 && lseek(ofd, 0, SEEK_CUR) == 10);
+    char cb[16] = {0};
+    CHECK(pread(ofd, cb, sizeof cb, 0) == 10 && memcmp(cb, "worldhello", 10) == 0);
+    loff_t a = 0, b = 2;
+    CHECK(copy_file_range(sfd, &a, sfd, &b, 4, 0) == -1 && errno == EINVAL);
+    CHECK(copy_file_range(sfd, &a, ofd, &b, 4, 1) == -1 && errno == EINVAL);
+    CHECK(copy_file_range(sfd, NULL, 999, NULL, 4, 0) == -1 && errno == EBADF);
+    CHECK(sendfile(ofd, sfd, NULL, 0) == 0);
+    close(sfd);
+    close(ofd);
 
     printf("syscall_accept: PASS\n");
     return 0;
