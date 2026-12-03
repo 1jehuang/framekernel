@@ -21,7 +21,14 @@ const BUF_FRAMES: usize = RING_LEN / BUFS_PER_FRAME;
 
 const REG_CTRL: u64 = 0x0000;
 const REG_STATUS: u64 = 0x0008;
+const REG_ICR: u64 = 0x00C0;
+const REG_IMS: u64 = 0x00D0;
 const REG_IMC: u64 = 0x00D8;
+const IMS_TXDW: u32 = 1 << 0;
+const IMS_LSC: u32 = 1 << 2;
+const IMS_RXDMT0: u32 = 1 << 4;
+const IMS_RXO: u32 = 1 << 6;
+const IMS_RXT0: u32 = 1 << 7;
 const REG_RCTL: u64 = 0x0100;
 const REG_TCTL: u64 = 0x0400;
 const REG_TIPG: u64 = 0x0410;
@@ -53,12 +60,13 @@ const TX_CMD_RS: u8 = 1 << 3;
 const DESC_DD: u8 = 1 << 0;
 const RX_EOP: u8 = 1 << 1;
 
-/// QEMU `-device e1000` (82540EM) and common 8254x desktop/server parts.
+/// QEMU `-device e1000` (82540EM), common 8254x parts, and the 82574L
+/// (QEMU `-device e1000e`, which adds MSI/MSI-X; legacy descriptors still work).
 #[inline]
 pub const fn is_e1000(dev: &PciDevice) -> bool {
     dev.vendor_id == 0x8086
         && dev.class == 0x02
-        && matches!(dev.device_id, 0x100E | 0x100F | 0x1004 | 0x100C)
+        && matches!(dev.device_id, 0x100E | 0x100F | 0x1004 | 0x100C | 0x10D3)
 }
 
 /// CPUID.1:ECX[31]: set by hypervisors, clear on bare metal.
@@ -146,7 +154,8 @@ impl E1000 {
         crate::phys::ptr::<[u8; 16]>(ring.addr + ((i % RING_LEN) * 16) as u64)
     }
 
-    /// Reset the controller, program rings and enable RX/TX. Polled mode (all IRQs masked).
+    /// Reset the controller, program rings and enable RX/TX, MSI-driven when
+    /// the function has MSI (see `enable_irq`), else polled with IRQs masked.
     pub fn init(dev: &PciDevice) -> Result<Self, &'static str> {
         if !is_e1000(dev) || dev.bar0 == 0 {
             return Err("not an e1000 device");
@@ -255,7 +264,34 @@ impl E1000 {
         nic.wr(REG_TDT, 0);
         nic.wr(REG_TIPG, 0x0060_200A);
         nic.wr(REG_TCTL, TCTL_EN | TCTL_PSP | (0x10 << 4) | (0x40 << 12));
+        nic.enable_irq();
         Ok(nic)
+    }
+
+    /// Interrupt-driven completions: route one MSI (through the IOMMU's
+    /// interrupt remapping when on) to this CPU's `DEVICE_IRQ_VECTOR`, register
+    /// ICR as the handler's read-to-clear ack, and unmask RX timer / RX
+    /// overrun / descriptor-minimum / TX written-back / link change. Without
+    /// an MSI capability or route everything stays masked and the stack polls.
+    fn enable_irq(&self) {
+        let dest = (crate::lapic::current_apic_id() & 0xff) as u8;
+        let Ok((addr, data)) =
+            crate::iommu::msi_route(&self.dev, crate::lapic::DEVICE_IRQ_VECTOR, dest)
+        else {
+            crate::trap::set_net_irq_live(false);
+            return;
+        };
+        if !crate::pci::enable_msi(&self.dev, addr, data as u16) {
+            crate::trap::set_net_irq_live(false);
+            return;
+        }
+        let _ = self.rd(REG_ICR);
+        crate::trap::set_device_irq_ack(self.bar0 + REG_ICR);
+        self.wr(
+            REG_IMS,
+            IMS_TXDW | IMS_LSC | IMS_RXDMT0 | IMS_RXO | IMS_RXT0,
+        );
+        crate::trap::set_net_irq_live(true);
     }
 
     /// Copy one Ethernet frame into the next TX slot and ring the tail doorbell.
