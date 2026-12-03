@@ -1,13 +1,11 @@
 # Expected failures for scripts/run-qemu-ltp.sh (crates/usertest/ltp_conform.c).
 # One case name per line, then a short reason. An XPASS means the bug is fixed:
 # delete the line. A FAIL not listed here fails the gate.
-open_cloexec	# 105: fd >= 0 && (fcntl(fd, F_GETFL) & O_APPEND) (errno=10)
 stat01	# 150: lstat(s, &a) == 0 && S_ISLNK(a.st_mode) && a.st_size == (off_t)strlen(p) (errno=9)
 statx01	# 165: sx.stx_size == 7 && S_ISREG(sx.stx_mode) && sx.stx_nlink == 1 (errno=10)
 readlink01	# 178: symlink(p, l) == 0 (errno=2)
 getdents01	# 229: seen == 40 && dot == 1 && dotdot == 1 (errno=10)
 fcntl_lock	# 284: waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0 (errno=10)
-dup01	# 305: lseek(b, 0, SEEK_CUR) == 3 (errno=22)
 futex_wait01	# 462: (errno = 0, (futex((int *)((char *)&f + 1), (0 | 128), 1, &t, ((void *)0), 0)) == -1 && errno == (22)) (errno=
 futex_wake_shared	# killed by signal 14
 futex_bitset	# 490: (errno = 0, (futex(&f, (9 | 128), 0, &now, ((void *)0), 0)) == -1 && errno == (22)) (errno=110)

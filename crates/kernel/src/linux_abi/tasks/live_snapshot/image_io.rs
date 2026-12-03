@@ -431,7 +431,12 @@ fn fds_blob(p: &ProcessContext, objs: &mut ObjOut) -> Result<Vec<u8>, i64> {
                 path,
                 offset,
                 writable,
-            } => (FD_FILE, *offset as u64, *writable as u64, path.as_bytes()),
+            } => (
+                FD_FILE,
+                offset.get() as u64,
+                *writable as u64 | (offset.append() as u64) << 1,
+                path.as_bytes(),
+            ),
             FdEntry::PipeRead(PipeReader(pp, _)) | FdEntry::PipeWrite(pp) => {
                 let id = objs.id(Arc::as_ptr(pp) as usize, |o| {
                     let g = pp.lock();
@@ -547,13 +552,15 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
             FD_CONSOLE => FdEntry::ConsoleOut,
             FD_FILE => {
                 let path = core::str::from_utf8(path).ok()?;
-                if !path.starts_with('/') || path.contains('\0') || y > 1 || x > i64::MAX as u64 {
+                if !path.starts_with('/') || path.contains('\0') || y > 3 || x > i64::MAX as u64 {
                     return None;
                 }
+                let offset = FileOff::new(x as usize);
+                offset.set_append(y & 2 != 0);
                 FdEntry::File {
                     path: String::from(path),
-                    offset: x as usize,
-                    writable: y == 1,
+                    offset,
+                    writable: y & 1 == 1,
                 }
             }
             FD_PIPE_R | FD_PIPE_W => match obj()? {

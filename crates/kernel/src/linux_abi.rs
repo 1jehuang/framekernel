@@ -221,6 +221,7 @@ const O_DIRECTORY_FLAG: u64 = 0x1_0000;
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 const O_TRUNC: u64 = 0x200;
 const O_EXCL: u64 = 0x80;
+const O_APPEND_FLAG: u64 = 0o2000;
 const O_CLOEXEC: u64 = 0x80000;
 const O_NONBLOCK_FLAG: u64 = 0o4000;
 const O_DIRECT_FLAG: u64 = 0o40000;
@@ -648,13 +649,58 @@ impl LocalSocket {
     }
 }
 
+/// Shared part of a Linux "open file description": `dup`, `dup2`,
+/// `fcntl(F_DUPFD)` and `fork` share one offset and the `O_APPEND`
+/// status flag, while `open` creates a fresh one.
+#[derive(Clone, Default)]
+struct FileOff(Arc<FilePos>);
+
+#[derive(Default)]
+struct FilePos {
+    off: core::sync::atomic::AtomicUsize,
+    append: core::sync::atomic::AtomicBool,
+    /// `O_ACCMODE` + 1 as opened (0 = unknown: derive from `writable`).
+    acc: core::sync::atomic::AtomicU8,
+}
+
+impl FileOff {
+    fn new(off: usize) -> Self {
+        let f = Self::default();
+        f.set(off);
+        f
+    }
+    #[inline]
+    fn get(&self) -> usize {
+        self.0.off.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    #[inline]
+    fn set(&self, v: usize) {
+        self.0.off.store(v, core::sync::atomic::Ordering::Relaxed)
+    }
+    #[inline]
+    fn append(&self) -> bool {
+        self.0.append.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    fn set_acc(&self, accmode: u64) {
+        self.0.acc.store(
+            (accmode & 3) as u8 + 1,
+            core::sync::atomic::Ordering::Relaxed,
+        )
+    }
+    fn set_append(&self, on: bool) {
+        self.0
+            .append
+            .store(on, core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 #[derive(Clone)]
 enum FdEntry {
     Local(LocalSocket),
     ConsoleOut,
     File {
         path: String,
-        offset: usize,
+        offset: FileOff,
         writable: bool,
     },
     PipeRead(PipeReader),
@@ -1012,6 +1058,7 @@ impl ProcessContext {
         let mut boxes: BTreeMap<usize, Arc<Inbox>> = BTreeMap::new();
         let mut events: BTreeMap<usize, Arc<SpinLock<EventCounter>>> = BTreeMap::new();
         let mut epolls = BTreeMap::new();
+        let mut files: BTreeMap<usize, FileOff> = BTreeMap::new();
         let copy_inbox = |s: &LocalSocket, boxes: &mut BTreeMap<usize, Arc<Inbox>>| {
             let k = Arc::as_ptr(&s.inbox) as usize;
             boxes
@@ -1109,6 +1156,28 @@ impl ProcessContext {
                             .clone(),
                     ),
                     FdEntry::Socket(_) => FdEntry::Reset,
+                    // Open file descriptions: private copies, still shared
+                    // between the clones that shared them before.
+                    FdEntry::File {
+                        path,
+                        offset,
+                        writable,
+                    } => FdEntry::File {
+                        path,
+                        offset: files
+                            .entry(Arc::as_ptr(&offset.0) as usize)
+                            .or_insert_with(|| {
+                                let n = FileOff::new(offset.get());
+                                n.set_append(offset.append());
+                                n.0.acc.store(
+                                    offset.0.acc.load(core::sync::atomic::Ordering::Relaxed),
+                                    core::sync::atomic::Ordering::Relaxed,
+                                );
+                                n
+                            })
+                            .clone(),
+                        writable,
+                    },
                     other => other,
                 });
             }
@@ -1127,7 +1196,7 @@ impl ProcessContext {
         let mut fds = alloc::vec![None; MAX_FDS];
         fds[0] = Some(FdEntry::File {
             path: String::from("/dev/null"),
-            offset: 0,
+            offset: FileOff::new(0),
             writable: false,
         });
         fds[1] = Some(FdEntry::ConsoleOut);
@@ -1240,9 +1309,12 @@ impl ProcessContext {
                 return Err(-20);
             }
         }
+        let offset = FileOff::new(0);
+        offset.set_append(flags & O_APPEND_FLAG != 0);
+        offset.set_acc(flags);
         let fd = self.alloc_fd(FdEntry::File {
             path: norm,
-            offset: 0,
+            offset,
             writable,
         })?;
         self.fd_cloexec[fd] = flags & O_CLOEXEC != 0;
@@ -1284,16 +1356,14 @@ impl ProcessContext {
                 offset,
                 writable,
             } => {
+                let _ = writable;
                 let data = self.file_data("/", &path).map_err(|e| e.to_errno())?;
-                if offset >= data.len() {
+                let at = offset.get();
+                if at >= data.len() {
                     return Ok(0);
                 }
-                let n = data.read_at(offset, dst);
-                self.fds[fd] = Some(FdEntry::File {
-                    path,
-                    offset: offset + n,
-                    writable,
-                });
+                let n = data.read_at(at, dst);
+                offset.set(at + n);
                 Ok(n)
             }
             FdEntry::EventFd(ev) => {
@@ -1387,12 +1457,9 @@ impl ProcessContext {
                 if !writable {
                     return Err(-EBADF);
                 }
-                let end = self.buffered_write(&path, offset, src)?;
-                self.fds[fd] = Some(FdEntry::File {
-                    path,
-                    offset: end,
-                    writable,
-                });
+                let at = self.write_pos(&path, &offset);
+                let end = self.buffered_write(&path, at, src)?;
+                offset.set(end);
                 Ok(src.len())
             }
         }
@@ -2012,7 +2079,7 @@ impl ProcessContext {
                 Ok(data) => data,
                 Err(e) => return e.to_errno(),
             };
-            let start = *offset;
+            let start = offset.get();
             let n = data
                 .len()
                 .saturating_sub(start)
@@ -2024,8 +2091,8 @@ impl ProcessContext {
             if let Err(e) = self.copy_out_file(buf_ptr, &data, start, n) {
                 return e;
             }
-            if let Some(Some(FdEntry::File { offset, .. })) = self.fds.get_mut(fd as usize) {
-                *offset = start + n;
+            if let Some(Some(FdEntry::File { offset, .. })) = self.fds.get(fd as usize) {
+                offset.set(start + n);
             }
             return n as i64;
         }
@@ -2136,13 +2203,10 @@ impl ProcessContext {
         })) = self.fds.get(fd as usize).cloned()
         {
             // Zero-bounce fast path: user bytes go straight into the buffer.
-            return match self.buffered_write_from_user(&path, offset, buf_ptr, len) {
+            let at = self.write_pos(&path, &offset);
+            return match self.buffered_write_from_user(&path, at, buf_ptr, len) {
                 Ok(end) => {
-                    self.fds[fd as usize] = Some(FdEntry::File {
-                        path,
-                        offset: end,
-                        writable: true,
-                    });
+                    offset.set(end);
                     len as i64
                 }
                 Err(e) => e,
@@ -2179,19 +2243,16 @@ impl ProcessContext {
                 _ => self.file_data("/", &path).map(|b| b.len()).unwrap_or(0),
             } as i64;
             let next = match whence {
-                0 => offset,              // SEEK_SET
-                1 => cur as i64 + offset, // SEEK_CUR
-                2 => file_len + offset,   // SEEK_END
+                0 => offset,                    // SEEK_SET
+                1 => cur.get() as i64 + offset, // SEEK_CUR
+                2 => file_len + offset,         // SEEK_END
                 _ => return -EINVAL,
             };
             if next < 0 {
                 return -EINVAL;
             }
-            self.fds[fd] = Some(FdEntry::File {
-                path,
-                offset: next as usize,
-                writable,
-            });
+            let _ = (path, writable);
+            cur.set(next as usize);
             next
         } else if matches!(
             entry,
@@ -3092,11 +3153,12 @@ impl ProcessContext {
             Ok(e) => e,
             Err(e) => return e.to_errno(),
         };
-        if offset >= entries.len() {
+        let _ = writable;
+        if offset.get() >= entries.len() {
             return 0;
         }
         let mut out = Vec::new();
-        let mut idx = offset;
+        let mut idx = offset.get();
         while idx < entries.len() {
             let name = entries[idx].as_bytes();
             // struct linux_dirent64: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + name + NUL, 8B aligned
@@ -3128,11 +3190,7 @@ impl ProcessContext {
         if let Err(e) = self.copy_out(dirp, &out) {
             return e;
         }
-        self.fds[fd] = Some(FdEntry::File {
-            path,
-            offset: idx,
-            writable,
-        });
+        offset.set(idx);
         out.len() as i64
     }
 
@@ -3613,18 +3671,34 @@ impl ProcessContext {
             4 => {
                 // F_SETFL: O_NONBLOCK reaches pipes, eventfds and local sockets.
                 let _ = self.set_pipe_nonblocking(fd, arg & 0o4000 != 0);
+                if let Some(Some(FdEntry::File { offset, .. })) = self.fds.get(fd) {
+                    offset.set_append(arg & O_APPEND_FLAG != 0);
+                }
                 0
             }
             3 => {
                 // F_GETFL: access mode (+ O_NONBLOCK); stdio's fdopen checks it.
                 let nb = 0o4000;
                 match self.fds[fd].as_ref().expect("checked") {
-                    FdEntry::File { writable, .. } => {
-                        if *writable {
-                            2
+                    FdEntry::File {
+                        writable, offset, ..
+                    } => {
+                        let app = if offset.append() {
+                            O_APPEND_FLAG as i64
                         } else {
                             0
-                        }
+                        };
+                        let acc = match offset.0.acc.load(core::sync::atomic::Ordering::Relaxed) {
+                            0 => {
+                                if *writable {
+                                    2
+                                } else {
+                                    0
+                                }
+                            }
+                            a => i64::from(a - 1),
+                        };
+                        app | acc
                     }
                     FdEntry::PipeRead(p) => {
                         if p.lock().read_nonblocking {
@@ -4061,7 +4135,7 @@ impl ProcessContext {
             });
         };
         let data = self.file_data("/", &in_path).map_err(|e| e.to_errno())?;
-        let start = in_off.unwrap_or(in_cur);
+        let start = in_off.unwrap_or(in_cur.get());
         let n = data
             .len()
             .saturating_sub(start)
@@ -4076,7 +4150,7 @@ impl ProcessContext {
                 offset,
                 writable: true,
             })) => {
-                let at = out_off.unwrap_or(offset);
+                let at = out_off.unwrap_or_else(|| self.write_pos(&path, &offset));
                 if n > 0 {
                     self.buffered_write(&path, at, &chunk)?;
                 }
@@ -4161,8 +4235,8 @@ impl ProcessContext {
                     return -EBADF;
                 };
                 let (i, o, len) = (
-                    in_off.unwrap_or(*ic),
-                    out_off.unwrap_or(*oc),
+                    in_off.unwrap_or(ic.get()),
+                    out_off.unwrap_or(oc.get()),
                     args.a5 as usize,
                 );
                 if i < o.saturating_add(len) && o < i.saturating_add(len) {
@@ -4175,7 +4249,7 @@ impl ProcessContext {
             in_off,
             out_fd,
             Some(out_off.unwrap_or_else(|| match self.fds.get(out_fd) {
-                Some(Some(FdEntry::File { offset, .. })) => *offset,
+                Some(Some(FdEntry::File { offset, .. })) => offset.get(),
                 _ => 0,
             })),
             args.a5,
@@ -4257,7 +4331,7 @@ impl ProcessContext {
                         offset,
                         writable: true,
                     } => {
-                        let at = out_off.unwrap_or(offset);
+                        let at = out_off.unwrap_or_else(|| self.write_pos(&path, &offset));
                         if let Err(e) = self.buffered_write(&path, at, &chunk) {
                             return e;
                         }
@@ -4318,9 +4392,21 @@ impl ProcessContext {
         }
     }
 
+    /// Write position for a plain write: end of file under O_APPEND
+    /// (Linux re-reads i_size under the inode lock), else the fd offset.
+    fn write_pos(&self, path: &str, offset: &FileOff) -> usize {
+        if !offset.append() {
+            return offset.get();
+        }
+        match &self.wbuf {
+            Some((p, b)) if p == path => b.len(),
+            _ => self.file_data("/", path).map(|b| b.len()).unwrap_or(0),
+        }
+    }
+
     fn set_fd_offset(&mut self, fd: usize, to: usize) {
-        if let Some(Some(FdEntry::File { offset, .. })) = self.fds.get_mut(fd) {
-            *offset = to;
+        if let Some(Some(FdEntry::File { offset, .. })) = self.fds.get(fd) {
+            offset.set(to);
         }
     }
 
@@ -7185,6 +7271,35 @@ mod tests {
         p.sigact[9].handler = 0x4000;
         assert_eq!(queue_self_signal(&mut p, &a(SYS_TKILL, 11, 10, 0)), 0);
         assert_eq!(p.runnable[0].sig_pending, signal::sigbit(10));
+    }
+
+    #[test]
+    fn dup_shares_offset_and_append_and_thaw_privatizes_it() {
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        let a = p.open_path("/tmp/d", O_CREAT | 2).unwrap();
+        let b = p.sys_dup(a) as usize;
+        assert_eq!(p.write_fd(a, b"xyz"), Ok(3));
+        assert_eq!(p.sys_lseek(b, 0, 1), 3);
+        assert_eq!(p.sys_lseek(b, 1, 0), 1);
+        assert_eq!(p.sys_lseek(a, 0, 1), 1);
+        // A second open() is a new description with its own offset.
+        let c = p.open_path("/tmp/d", 2).unwrap();
+        assert_eq!(p.sys_lseek(c, 0, 1), 0);
+        // O_APPEND: F_GETFL reports it and writes go to EOF after a seek.
+        let w = p.open_path("/tmp/d", 1 | O_APPEND_FLAG).unwrap();
+        assert_eq!(p.sys_fcntl(w, 3, 0), 1 | O_APPEND_FLAG as i64);
+        assert_eq!(p.sys_lseek(w, 0, 0), 0);
+        assert_eq!(p.write_fd(w, b"ab"), Ok(2));
+        assert_eq!(p.sys_lseek(w, 0, 1), 5);
+        assert_eq!(p.sys_fcntl(w, 4, 0), 0);
+        assert_eq!(p.sys_fcntl(w, 3, 0), 1);
+        // Thaw clones get a private (but internally shared) description.
+        let mut q = ProcessContext::new(11, p.vfs.share());
+        q.inherit_fds(&p, false);
+        ProcessContext::sever_external_fds(&mut [&mut q]);
+        assert_eq!(q.sys_lseek(a, 4, 0), 4);
+        assert_eq!(q.sys_lseek(b, 0, 1), 4);
+        assert_eq!(p.sys_lseek(a, 0, 1), 1);
     }
 
     #[test]
