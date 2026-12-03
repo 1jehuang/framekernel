@@ -57,6 +57,7 @@ const SYS_ACCEPT: u64 = 43;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
 const SYS_SENDMSG: u64 = 46;
+const SYS_SENDMMSG: u64 = 307;
 const SYS_RECVMSG: u64 = 47;
 const SYS_PREADV: u64 = 295;
 const SYS_PWRITEV: u64 = 296;
@@ -1585,6 +1586,7 @@ impl ProcessContext {
                 args.a6,
             ),
             SYS_SENDMSG => self.sys_sendmsg(args.a1 as usize, args.a2, args.a3),
+            SYS_SENDMMSG => self.sys_sendmmsg(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_RECVMSG => self.sys_recvmsg(args.a1 as usize, args.a2, args.a3),
             SYS_PREADV | SYS_PREADV2 => {
                 let v2 = args.nr == SYS_PREADV2;
@@ -4400,6 +4402,33 @@ impl ProcessContext {
         Ok((space.min(ctl_len), truncated))
     }
 
+    /// sendmmsg(2), like Linux `__sys_sendmmsg`: each `mmsghdr` is sent as
+    /// a sendmsg and its `msg_len` filled in. An error on the first message
+    /// is returned; after that the count sent so far (glibc's DNS stub
+    /// sends its A and AAAA queries this way).
+    fn sys_sendmmsg(&mut self, fd: usize, vec: u64, vlen: u64, flags: u64) -> i64 {
+        const MMSGHDR: u64 = 64;
+        let vlen = vlen.min(1024); // UIO_MAXIOV
+        match self.fds.get(fd) {
+            Some(Some(FdEntry::Local(_) | FdEntry::Socket(_) | FdEntry::Reset)) => {}
+            Some(Some(_)) => return -88, // ENOTSOCK
+            _ => return -EBADF,
+        }
+        let mut sent = 0u64;
+        while sent < vlen {
+            let hdr = vec.wrapping_add(sent * MMSGHDR);
+            let r = self.sys_sendmsg(fd, hdr, flags);
+            if r < 0 {
+                return if sent == 0 { r } else { sent as i64 };
+            }
+            if let Err(e) = self.copy_out(hdr + 56, &(r as u32).to_le_bytes()) {
+                return if sent == 0 { e } else { sent as i64 };
+            }
+            sent += 1;
+        }
+        sent as i64
+    }
+
     /// sendmsg(2) on an AF_UNIX socketpair: gather `msg_iov`, attach
     /// SCM_RIGHTS from `msg_control` (SCM_CREDENTIALS is accepted and
     /// ignored), and send as one write.
@@ -4630,6 +4659,7 @@ mod inet_sys;
 mod tasks;
 mod unix_sys;
 pub(crate) use inet_sys::attach_external as attach_external_nic;
+pub(crate) use inet_sys::external_dns;
 pub use tasks::{preempt_hook, sched_counters};
 
 /// The process running on each CPU (SMP: indexed by `hal::percpu::cpu_id`).
@@ -5805,6 +5835,7 @@ impl ProcessContext {
         let flags = match args.nr {
             SYS_SENDTO => args.a4,
             SYS_SENDMSG => args.a3,
+            SYS_SENDMMSG => args.a4,
             SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_PWRITEV | SYS_PWRITEV2 | SYS_SPLICE
             | SYS_SENDFILE => 0,
             _ => return,

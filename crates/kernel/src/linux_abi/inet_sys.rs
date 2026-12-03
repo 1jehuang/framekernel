@@ -22,8 +22,22 @@ fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> R {
 
 /// Hand the external NIC (with its DHCP lease) to the socket stack:
 /// non-loopback destinations then route through it.
-pub(crate) fn attach_external(nic: inet::ExtNic, mac: [u8; 6], cfg: crate::smol_net::Ipv4Config) {
+pub(crate) fn attach_external(
+    nic: inet::ExtNic,
+    mac: [u8; 6],
+    cfg: crate::smol_net::Ipv4Config,
+    dns: Option<[u8; 4]>,
+) {
     with_stack(|st| st.attach_ext(nic, mac, cfg));
+    *EXT_DNS.lock() = dns;
+}
+
+/// The DHCP lease's DNS server, for provisioning a tenant `/etc/resolv.conf`
+/// (Linux leaves this to the DHCP client in userspace).
+static EXT_DNS: SpinLock<Option<[u8; 4]>> = SpinLock::new(None);
+
+pub(crate) fn external_dns() -> Option<[u8; 4]> {
+    *EXT_DNS.lock()
 }
 
 /// NIC polling period while sockets wait on the external interface.
@@ -571,7 +585,9 @@ impl ProcessContext {
                 Err(e) => e,
             },
             // TCP_KEEPIDLE/KEEPINTVL/KEEPCNT, IP_TOS: accepted, no effect.
-            (6, 4 | 5 | 6) | (0, 1) => int(self).map(|_| 0).unwrap_or_else(|e| e),
+            // IP_RECVERR (glibc's DNS stub needs it): accepted; no ICMP
+            // errors reach the error queue yet.
+            (6, 4 | 5 | 6) | (0, 1 | 11) => int(self).map(|_| 0).unwrap_or_else(|e| e),
             _ => ENOPROTOOPT,
         }
     }

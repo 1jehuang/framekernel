@@ -1004,6 +1004,23 @@ static int inet_accept(void) {
     CHECK(recvfrom(u1, r, sizeof r, MSG_DONTWAIT, NULL, NULL) == -1 && errno == EAGAIN);
     CHECK(sendto(u1, "back", 4, 0, (struct sockaddr *)&from, fl2) == 4);
     CHECK(recv(u2, r, sizeof r, 0) == 4 && memcmp(r, "back", 4) == 0);
+    /* sendmmsg (glibc's DNS stub sends A + AAAA this way): msg_len filled */
+    CHECK(connect(u2, (struct sockaddr *)&b1, sizeof b1) == 0);
+    struct iovec mi[2] = {{"query-a", 7}, {"aaaa", 4}};
+    struct mmsghdr mm[2];
+    memset(mm, 0, sizeof mm);
+    mm[0].msg_hdr.msg_iov = &mi[0];
+    mm[0].msg_hdr.msg_iovlen = 1;
+    mm[1].msg_hdr.msg_iov = &mi[1];
+    mm[1].msg_hdr.msg_iovlen = 1;
+    CHECK(sendmmsg(u2, mm, 2, MSG_NOSIGNAL) == 2 && mm[0].msg_len == 7 && mm[1].msg_len == 4);
+    CHECK(recv(u1, r, sizeof r, 0) == 7 && memcmp(r, "query-a", 7) == 0);
+    CHECK(recv(u1, r, sizeof r, 0) == 4 && memcmp(r, "aaaa", 4) == 0);
+    CHECK(sendmmsg(u2, mm, 0, 0) == 0);
+    one = 1;
+    CHECK(setsockopt(u2, SOL_IP, IP_RECVERR, &one, sizeof one) == 0);
+    CHECK(raw_err(syscall(SYS_sendmmsg, u2, (void *)8, 1, 0)) == -EFAULT);
+    CHECK(raw_err(syscall(SYS_sendmmsg, 1000, mm, 1, 0)) == -EBADF);
     close(u1);
     close(u2);
     return 0;

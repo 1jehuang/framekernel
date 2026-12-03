@@ -228,7 +228,7 @@ fn e1000_external_http_test(dev: &hal::pci::PciDevice) {
         ),
     }
     // Userspace AF_INET sockets reach non-loopback addresses through it.
-    linux_abi::attach_external_nic(inet::ExtNic::E1000(nic), mac, cfg);
+    linux_abi::attach_external_nic(inet::ExtNic::E1000(nic), mac, cfg, dns);
     kprintln!("[rust-kernel] NET: e1000 attached to the AF_INET socket stack");
 }
 
@@ -1531,21 +1531,31 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 }
                 if cproc.vfs.read_file("/", "/bin/curl").is_ok() {
                     // Real curl through AF_INET -> smoltcp -> e1000 -> QEMU
-                    // slirp to the host's server (run-qemu-net-curl.sh).
-                    let (_, status) = run_build_fixture(
-                        cproc.vfs.fork(),
-                        118,
-                        "/bin/curl",
-                        &[
+                    // slirp to the host's server (run-qemu-net-curl.sh):
+                    // first by address, then by a wildcard-DNS hostname that
+                    // glibc resolves over UDP via the lease's DNS server
+                    // (provisioned as /etc/resolv.conf, like a DHCP client).
+                    let mut vfs = cproc.vfs.fork();
+                    if let Some(d) = linux_abi::external_dns() {
+                        let _ = vfs.mkdir("/", "/etc");
+                        let conf =
+                            alloc::format!("nameserver {}.{}.{}.{}\n", d[0], d[1], d[2], d[3]);
+                        vfs.write_file("/", "/etc/resolv.conf", conf.as_bytes())
+                            .expect("write /etc/resolv.conf");
+                    }
+                    for (pid, url) in [
+                        (118, "http://10.0.2.2:18080/rust-kernel-net-probe"),
+                        (119, "http://10.0.2.2.sslip.io:18080/rust-kernel-net-probe"),
+                    ] {
+                        let (_, status) = run_build_fixture(
+                            vfs.fork(),
+                            pid,
                             "/bin/curl",
-                            "-sS",
-                            "--max-time",
-                            "30",
-                            "http://10.0.2.2:18080/rust-kernel-net-probe",
-                        ],
-                    );
-                    kprintln!("[rust-kernel] NET curl exit status={status}");
-                    assert_eq!(status, 0, "guest curl to the host failed");
+                            &["/bin/curl", "-sS", "--max-time", "30", url],
+                        );
+                        kprintln!("[rust-kernel] NET curl {url} exit status={status}");
+                        assert_eq!(status, 0, "guest curl {url} failed");
+                    }
                 }
                 if cproc.vfs.read_file("/", "/bin/memcg_accept").is_ok() {
                     // Launch the tenant under a control-plane quota (the parent

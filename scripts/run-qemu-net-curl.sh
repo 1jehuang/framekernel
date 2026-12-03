@@ -28,9 +28,10 @@ LOG="$RUN_DIR/qemu-rustc.serial.log"
 echo "--- host server log ---"; cat "$WWW/server.log"
 [[ $rc -eq 0 ]] || { echo "FAIL: guest run rc=$rc" >&2; exit 1; }
 grep -q 'NET: e1000 attached to the AF_INET socket stack' "$LOG" || { echo "FAIL: e1000 not attached" >&2; exit 1; }
-grep -q 'NET curl exit status=0' "$LOG" || { echo "FAIL: guest curl did not exit 0" >&2; exit 1; }
+grep -q 'NET curl http://10.0.2.2:18080/[^ ]* exit status=0' "$LOG" || { echo "FAIL: guest curl by address did not exit 0" >&2; exit 1; }
+grep -q 'NET curl http://10.0.2.2.sslip.io:18080/[^ ]* exit status=0' "$LOG" || { echo "FAIL: guest curl by hostname (DNS) did not exit 0" >&2; exit 1; }
 # The kernel probe prints body="NONCE"; curl's own stdout is the bare line.
 grep -q "^$NONCE" "$LOG" || { echo "FAIL: curl output lacks nonce $NONCE" >&2; exit 1; }
 n=$(grep -c 'GET /rust-kernel-net-probe' "$WWW/server.log" || true)
-[[ $n -ge 2 ]] || { echo "FAIL: host server saw $n request(s), want kernel probe + curl" >&2; exit 1; }
-echo "PASS: guest curl fetched $NONCE from the host over AF_INET + e1000 ($n requests)"
+[[ $n -ge 3 ]] || { echo "FAIL: host server saw $n request(s), want kernel probe + 2 curls" >&2; exit 1; }
+echo "PASS: guest curl fetched $NONCE from the host over AF_INET + e1000, by address and via DNS ($n requests)"
