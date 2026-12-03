@@ -1536,7 +1536,35 @@ static int chmod_mode_accept(void) {
     return 0;
 }
 
+/* Path strings at a page edge: a NUL as the last byte before an unmapped page
+   is a valid path (no over-read faults), a string running into the unmapped
+   page is EFAULT, and 4096 bytes without a NUL is ENAMETOOLONG. */
+static int path_page_edge_accept(void) {
+    char *m = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(m != MAP_FAILED);
+    CHECK(munmap(m + 4096, 4096) == 0);
+    char *edge = m + 4096 - 11;
+    memcpy(edge, "/workspace", 11);
+    CHECK(chdir(edge) == 0);
+    CHECK(chdir("/") == 0);
+    memcpy(m + 4096 - 10, "/workspace", 10); /* no NUL before the hole */
+    CHECK(raw_err(syscall(SYS_chdir, m + 4096 - 10)) == -EFAULT);
+    CHECK(raw_err(syscall(SYS_openat, AT_FDCWD, m + 4096 - 10, O_RDONLY)) == -EFAULT);
+    char *big = m + 2 * 4096;
+    CHECK(munmap(m, 4096) == 0);
+    char *l = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(l != MAP_FAILED);
+    memset(l, 'a', 2 * 4096);
+    l[0] = '/';
+    CHECK(raw_err(syscall(SYS_openat, AT_FDCWD, l + 100, O_RDONLY)) == -ENAMETOOLONG);
+    CHECK(munmap(l, 2 * 4096) == 0);
+    CHECK(munmap(big, 4096) == 0);
+    return 0;
+}
+
 int main(void) {
+    if (path_page_edge_accept() != 0)
+        return 1;
     if (hostile_paths_accept() != 0)
         return 1;
     if (select_wakeup_accept() != 0)

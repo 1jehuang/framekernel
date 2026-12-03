@@ -1983,14 +1983,22 @@ impl ProcessContext {
     }
 
     fn read_user_cstr(&self, ptr: u64) -> Result<String, i64> {
-        let mut out = Vec::new();
-        let mut byte = [0u8; 1];
-        for i in 0..4096u64 {
-            self.copy_in(ptr.checked_add(i).ok_or(-EFAULT)?, &mut byte)?;
-            if byte[0] == 0 {
+        // Copy in chunks that never cross a page boundary, so a chunk can only
+        // fault on a page the byte-wise scan would also have touched (a NUL
+        // just before an unmapped page still succeeds, like strncpy_from_user).
+        const PATH_MAX: usize = 4096;
+        let mut out = Vec::with_capacity(128);
+        let mut chunk = [0u8; 256];
+        while out.len() < PATH_MAX {
+            let addr = ptr.checked_add(out.len() as u64).ok_or(-EFAULT)?;
+            let to_page_end = 4096 - (addr & 4095) as usize;
+            let n = to_page_end.min(chunk.len()).min(PATH_MAX - out.len());
+            self.copy_in(addr, &mut chunk[..n])?;
+            if let Some(z) = chunk[..n].iter().position(|&b| b == 0) {
+                out.extend_from_slice(&chunk[..z]);
                 return String::from_utf8(out).map_err(|_| -EINVAL);
             }
-            out.push(byte[0]);
+            out.extend_from_slice(&chunk[..n]);
         }
         Err(-36) // -ENAMETOOLONG: no NUL within PATH_MAX, as Linux getname().
     }
