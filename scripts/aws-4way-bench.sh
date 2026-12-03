@@ -27,14 +27,14 @@ RK_BOOT_MODE="${RK_BOOT_MODE:-$RK_BOOT_MODE_DEFAULT}"
 if [[ "${RUNNER_BUILD:-0}" == 1 ]]; then
   # No local cargo (operator laptop): build image + rootfs on the cloud runner at
   # this exact clean rev and use them as PREBUILT_IMG / ROOTFS_TAR.
-  [[ "$REV" != *-dirty ]] || { echo "[4way] RUNNER_BUILD needs a clean, pushed HEAD" >&2; exit 2; }
+  [[ "$REV" != *-dirty ]] || { echo "[4way] RUNNER_BUILD builds HEAD only; uncommitted changes would not be in the run" >&2; exit 2; }
   J=$(BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" "$ROOT/scripts/cloud-qemu.sh" --rev "$REV" scripts/build-4way-inputs-job.sh 2>&1 \
       | tee /dev/stderr | sed -nE 's/.*job ([^ ]+) rc=0.*/\1/p' | tail -1)
   [[ -n "$J" ]] || { echo "[4way] runner input build failed" >&2; exit 1; }
   D="$ROOT/target/cloud-qemu/$J"
   zstd -dqf "$D/rust-kernel-bios.img.zst" -o "$D/rust-kernel-bios.img"
   zstd -dqf "$D/rustc-rootfs.tar.zst" -o "$D/rustc-rootfs.tar"
-  export PREBUILT_IMG="$D/rust-kernel-bios.img" ROOTFS_TAR="$D/rustc-rootfs.tar"
+  export PREBUILT_IMG="$D/rust-kernel-bios.img" ROOTFS_TAR="$D/rustc-rootfs.tar" RK_BENCH_RUNNER="$D/rk-bench-runner"
   # The runner image is the hybrid (pMBR GRUB + ESP) layout; its uefi-preferred AMI
   # boots legacy BIOS on c7i and UEFI on c8a.
   RK_BOOT_MODE=hybrid

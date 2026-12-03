@@ -11,4 +11,6 @@ BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="${BOOT_MODE:-hybrid}
   "$ROOT/scripts/aws-metal-boot-test.sh"
 zstd -q -T0 -f "$ROOT/target/rust-kernel-bios.img" -o "${JOB_OUT:?}/rust-kernel-bios.img.zst"
 zstd -q -T0 -f "$ROOT/target/rustc-rootfs.tar" -o "$JOB_OUT/rustc-rootfs.tar.zst"
+rustc --edition 2021 --target x86_64-unknown-linux-musl -C opt-level=2 -C strip=symbols \
+  -C target-feature=+crt-static -o "$JOB_OUT/rk-bench-runner" "$ROOT/scripts/baseline-runner/main.rs"
 ls -la "$JOB_OUT"

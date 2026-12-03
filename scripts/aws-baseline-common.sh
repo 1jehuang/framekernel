@@ -28,6 +28,8 @@ cleanup() {
 trap cleanup EXIT
 
 build_runner() {
+  # Prebuilt (e.g. by build-4way-inputs-job.sh on the cloud runner): no local rustc.
+  if [[ -n "${RK_BENCH_RUNNER:-}" ]]; then RUNNER_BIN="$RK_BENCH_RUNNER"; return 0; fi
   mkdir -p "$ROOT/target/baseline"
   RUNNER_BIN="$ROOT/target/baseline/rk-bench-runner-$$"  # per-pid: launchers may run concurrently
   rustc --edition 2021 --target x86_64-unknown-linux-musl -C opt-level=2 -C strip=symbols \
