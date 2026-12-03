@@ -800,9 +800,16 @@ interrupt state and scheduler lifetimes remain unproved.**
   load; Kani `prove_resume_plan_matches_sysret_validation` shows it admits
   exactly what `plan_sysret` admits, and the boot suite runs the musl
   usertest through it in a fresh user root (status=0, bad RIP -> -EINVAL).
-  Still BSP-only: `allow_ap_entry` stays
-  false and APs keep SYSCALL off until an AP Ring 3 syscall loop passes
-  under -smp 4. User GS.base: `arch_prctl(ARCH_SET_GS/ARCH_GET_GS/
+  AP entry gate open (1ff4af0): APs boot with SYSCALL off (0 refused);
+  `allow_ap_entry` then lets each AP arm STAR/LSTAR/FMASK/EFER.SCE on its
+  own per-CPU slot and stack (`ap_enable_syscall`; `run_user` admits an AP
+  only if the gate is open and that AP is armed). Bring-up now sets
+  EFER.NXE on APs (INIT resets it; NX leaves were reserved-bit #PFs).
+  `run-qemu-smp4-entry.sh` requires `P0.5 AP Ring 3: gate open, 3/3 APs
+  armed, user ELF exited 42 on 3/3 APs (9 syscalls, 0 on wrong CPU)` with
+  the full suite rc=0. Scheduler dispatch of real tasks onto APs (SMP3,
+  guppy) and the global `linux_abi` process state are still pending, so
+  no tenant workload runs on APs yet. User GS.base: `arch_prctl(ARCH_SET_GS/ARCH_GET_GS/
   ARCH_GET_FS)` (EPERM for kernel/noncanonical bases via
   `is_user_gs_base`); `UserRegs.gs_base` is saved on syscall entry/preempt
   and restored on SwitchThread/SwitchTask/preempt/`resume_user` (non-user
