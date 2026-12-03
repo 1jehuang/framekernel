@@ -35,4 +35,44 @@ mod kani_proofs {
         assert_eq!(child.fork_epoch(), before_epoch.wrapping_add(1));
         assert_ne!(parent.next_u64(), child.next_u64());
     }
+
+    /// Proof: `SnapImage::decode` never panics on arbitrary (tenant-file) bytes
+    /// up to 40 long, and every allocation it makes is bounded by the input:
+    /// a decoded image never has more processes, VMAs or pages than input bytes.
+    /// (Page bodies need >= 4128 bytes, so the body loop is excluded at this
+    /// size; its bounds are the same `count`/`take` primitives exercised here.)
+    #[kani::proof]
+    #[kani::unwind(42)]
+    fn prove_snapshot_decode_panic_free_and_bounded() {
+        use crate::snapshot_image::SnapImage;
+        let buf: [u8; 40] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        // Fix the magic so CBMC explores the body parser, not just BadMagic.
+        let mut b = buf;
+        if kani::any() {
+            b[..8].copy_from_slice(b"RKSNAP\0\x01");
+        }
+        if let Ok(img) = SnapImage::decode(&b[..len]) {
+            assert!(img.procs.len() <= len);
+            for p in &img.procs {
+                assert!(p.vmas.len() <= len && p.pages.len() <= len && p.blobs.len() <= len);
+            }
+        }
+    }
+
+    /// Proof: `snapshot_seal::open` rejects every input too short to hold a
+    /// tenant id and tag (0..39 bytes) with `BadMac`, without panicking. Tenant binding through HMAC-SHA256 is too
+    /// large for CBMC and is covered by host tests (crypto is a trust
+    /// assumption, see P0-VERIFICATION).
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn prove_snapshot_seal_open_rejects_short() {
+        use crate::snapshot_seal::{SealError, TAG, open};
+        let key: [u8; 32] = [7; 32];
+        let short: [u8; 8 + TAG] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n < 8 + TAG);
+        assert_eq!(open(&key, kani::any(), &short[..n]), Err(SealError::BadMac));
+    }
 }

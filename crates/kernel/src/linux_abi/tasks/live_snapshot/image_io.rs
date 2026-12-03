@@ -166,6 +166,8 @@ fn regs_from_blob(b: &[u8]) -> Option<UserRegs> {
         rax: w(14),
         rsp,
         fs_base: fs,
+        // Not in the image format yet: GS.base restores as 0.
+        gs_base: 0,
         user_rcx: w(17),
         user_r11: w(18),
         iret,

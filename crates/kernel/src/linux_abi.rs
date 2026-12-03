@@ -186,6 +186,9 @@ const ENOSYS: i64 = 38;
 const ENOSPC: i64 = 28;
 
 const ARCH_SET_FS: u64 = 0x1002;
+const ARCH_SET_GS: u64 = 0x1001;
+const ARCH_GET_FS: u64 = 0x1003;
+const ARCH_GET_GS: u64 = 0x1004;
 const MAP_ANONYMOUS: u64 = 0x20;
 // Dedicated heap window above the interpreter and below the mmap arena.
 const USER_BRK_BASE: u64 = 0x0000_0080_0900_0000;
@@ -2468,14 +2471,34 @@ impl ProcessContext {
     }
 
     fn sys_arch_prctl(&self, code: u64, addr: u64) -> i64 {
-        if code == ARCH_SET_FS {
-            if addr >= uaccess::USER_MAX {
-                return -1;
-            } // EPERM, not a noncanonical WRMSR
-            syscall::write_fs_base(addr);
-            0
-        } else {
-            -EINVAL
+        match code {
+            ARCH_SET_FS => {
+                if addr >= uaccess::USER_MAX {
+                    return -1;
+                } // EPERM, not a noncanonical WRMSR
+                syscall::write_fs_base(addr);
+                0
+            }
+            // Same policy as FS (hal rejects kernel/noncanonical -> EPERM).
+            ARCH_SET_GS => {
+                if syscall::write_gs_base(addr) {
+                    0
+                } else {
+                    -1
+                }
+            }
+            ARCH_GET_FS | ARCH_GET_GS => {
+                let v = if code == ARCH_GET_FS {
+                    syscall::get_fs_base()
+                } else {
+                    syscall::get_gs_base()
+                };
+                match self.copy_out(addr, &v.to_le_bytes()) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
+            }
+            _ => -EINVAL,
         }
     }
 
