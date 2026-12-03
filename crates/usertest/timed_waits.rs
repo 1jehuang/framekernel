@@ -510,6 +510,12 @@ fn main() {
         SYS_CLOCK_NANOSLEEP,
         [3, 0, &req as *const _ as i64, 0, 0, 0],
     );
+    // Linux: CLOCK_THREAD_CPUTIME_ID has no nsleep op -> EOPNOTSUPP.
+    check("clock_nanosleep thread-cpu clock", r == -1 && e == 95);
+    let (r, e) = sys(
+        SYS_CLOCK_NANOSLEEP,
+        [99, 0, &req as *const _ as i64, 0, 0, 0],
+    );
     check("clock_nanosleep bad clock", r == -1 && e == EINVAL);
 
     // futex: EAGAIN on mismatch, ETIMEDOUT after a relative timeout,

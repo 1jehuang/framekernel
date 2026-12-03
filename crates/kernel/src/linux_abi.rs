@@ -169,6 +169,7 @@ const EAGAIN: i64 = 11;
 const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
+const EOPNOTSUPP: i64 = 95;
 const EMFILE: i64 = 24;
 const ENOTTY: i64 = 25;
 const EPIPE: i64 = 32;
@@ -4293,8 +4294,11 @@ fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
                 (args.a2, args.a3)
             };
             // CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME share one clock.
+            // Linux: valid clocks without an nsleep op (THREAD_CPUTIME,
+            // MONOTONIC_RAW, *_COARSE) fail EOPNOTSUPP; unknown ids EINVAL.
             if args.nr == SYS_CLOCK_NANOSLEEP && !matches!(args.a1, 0 | 1 | 7) {
-                return Some(SyscallAction::Return(-EINVAL));
+                let e = if matches!(args.a1, 3..=6) { EOPNOTSUPP } else { EINVAL };
+                return Some(SyscallAction::Return(-e));
             }
             let ns = match timespec_ns(ptr) {
                 Ok(ns) => ns,
