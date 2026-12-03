@@ -617,6 +617,77 @@ static int mmap_fresh_files_accept(void) {
     return 0;
 }
 
+/* P0.4 SMP raced-unmap injection: one thread pwrite()s from / pread()s into
+   a 2-page region while another thread munmaps, remaps (fresh 'B'-filled
+   anonymous pages) and write-protects it. Every syscall must return a full or
+   partial count or -EFAULT (never another errno, never a kernel panic), and
+   any byte copied out of the region must be 'B' or 0: never another frame's
+   contents. Runs under QEMU -smp 2. */
+#define RACE_LEN 8192
+static volatile int race_stop;
+static unsigned char *race_region;
+
+static void *race_mutator(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 3000 && !race_stop; i++) {
+        munmap(race_region, RACE_LEN);
+        void *m = mmap(race_region, RACE_LEN, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (m == MAP_FAILED)
+            return (void *)1;
+        memset(m, 'B', RACE_LEN);
+        if (i & 1)
+            mprotect(m, RACE_LEN, PROT_READ);
+    }
+    race_stop = 1;
+    return NULL;
+}
+
+static int raced_unmap_accept(void) {
+    void *m = mmap(NULL, RACE_LEN, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(m != MAP_FAILED);
+    race_region = m;
+    memset(m, 'B', RACE_LEN);
+    int fd = open("/tmp/raced_unmap", O_CREAT | O_TRUNC | O_RDWR, 0644);
+    CHECK(fd >= 0);
+    static unsigned char seed[RACE_LEN];
+    memset(seed, 'B', sizeof seed);
+    CHECK(pwrite(fd, seed, sizeof seed, 0) == (ssize_t)sizeof seed);
+    pthread_t t;
+    race_stop = 0;
+    CHECK(pthread_create(&t, NULL, race_mutator, NULL) == 0);
+    static unsigned char back[RACE_LEN];
+    long ok = 0, efault = 0, iters = 0;
+    while (!race_stop) {
+        iters++;
+        ssize_t w = pwrite(fd, race_region, RACE_LEN, RACE_LEN);
+        if (w < 0) {
+            CHECK(errno == EFAULT);
+            efault++;
+        } else {
+            CHECK(w <= RACE_LEN);
+            ok++;
+            CHECK(pread(fd, back, (size_t)w, RACE_LEN) == w);
+            for (ssize_t k = 0; k < w; k++)
+                CHECK(back[k] == 'B' || back[k] == 0);
+        }
+        ssize_t r = pread(fd, race_region, RACE_LEN, 0);
+        if (r < 0)
+            CHECK(errno == EFAULT);
+        else
+            CHECK(r <= RACE_LEN);
+    }
+    void *ret;
+    CHECK(pthread_join(t, &ret) == 0);
+    CHECK(ret == NULL);
+    munmap(race_region, RACE_LEN);
+    close(fd);
+    unlink("/tmp/raced_unmap");
+    printf("syscall_accept: raced unmap iters=%ld ok=%ld efault=%ld\n", iters, ok, efault);
+    return 0;
+}
+
 int main(void) {
     int fd = open("/workspace/sa.txt", O_CREAT | O_TRUNC | O_RDWR, 0644);
     CHECK(fd >= 0);
@@ -972,6 +1043,7 @@ int main(void) {
     CHECK(snapshot_image_accept() == 0);
     CHECK(snapshot_image_file_accept() == 0);
     CHECK(mmap_fresh_files_accept() == 0);
+    CHECK(raced_unmap_accept() == 0);
     printf("syscall_accept: PASS\n");
     return 0;
 }
