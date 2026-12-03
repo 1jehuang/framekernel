@@ -2702,7 +2702,7 @@ impl ProcessContext {
         let mut page = old_end;
         while page < new_end {
             // Charged: at memory.max brk fails (glibc reports ENOMEM).
-            let Ok(frame) = mm::alloc_frame_charged() else {
+            let Ok(frame) = alloc_frame_reclaim() else {
                 return self.brk_cur as i64;
             };
             mm::zero_frame(&frame);
@@ -2940,7 +2940,7 @@ impl ProcessContext {
             },
             |page, frame| {
                 // Break sharing: never make a cross-tenant cache frame writable.
-                if let Ok(private) = mm::alloc_frame_charged() {
+                if let Ok(private) = alloc_frame_reclaim() {
                     if mm::copy_frame(&private, frame).is_ok() {
                         let _ = paging::map_4k(page, private, new_flags);
                     } else {
@@ -5929,6 +5929,16 @@ fn fill_file_frame(frame: &mm::PhysFrame, data: &FileData, file_pos: usize) {
     copy_file_page(frame, data, file_pos);
 }
 
+/// Charge a frame, reclaiming before failing as Linux does: at `memory.max`
+/// (or out of RAM) drop shared read-only cache pages no file or mapping
+/// still references, then retry once. Callers must not hold the cache lock.
+fn alloc_frame_reclaim() -> Result<mm::PhysFrame, mm::ChargeErr> {
+    mm::alloc_frame_charged().or_else(|_| {
+        sweep_shared_ro();
+        mm::alloc_frame_charged()
+    })
+}
+
 /// Frames held by the cross-tenant shared read-only page cache.
 pub fn shared_ro_frames() -> usize {
     SHARED_RO_PAGES.lock().len()
@@ -6389,7 +6399,7 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
                     p += PAGE_SIZE;
                     continue;
                 } else {
-                    let frame = match mm::alloc_frame_charged() {
+                    let frame = match alloc_frame_reclaim() {
                         Ok(f) => f,
                         Err(e) => return (false, memcg_fault(e)),
                     };
@@ -6432,7 +6442,7 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
             Err(shm_anon::ShmErr::Full) => (false, Fault::Failed),
         };
     }
-    let frame = match mm::alloc_frame_charged() {
+    let frame = match alloc_frame_reclaim() {
         Ok(f) => f,
         Err(e) => return (false, memcg_fault(e)),
     };

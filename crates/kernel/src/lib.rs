@@ -91,6 +91,13 @@ static LAUNCH_MEM_QUOTA: core::sync::atomic::AtomicU64 =
 /// tenant (64 MiB). memcg_accept relies on this exact headroom.
 #[cfg(any(target_os = "uefi", target_os = "none"))]
 const MEMCG_ACCEPT_QUOTA_FRAMES: u64 = 16384;
+/// Frames the Jcode acceptance may keep after its tree is dropped (64 MiB:
+/// heap growth, page tables, live cache of the base rootfs).
+#[cfg(feature = "jcode-workload")]
+const JCODE_LEAK_BOUND_FRAMES: u64 = 16384;
+/// Allowed shared_ro growth between two identical Jcode builds (4 MiB).
+#[cfg(feature = "jcode-workload")]
+const JCODE_RO_DRIFT_FRAMES: u64 = 1024;
 
 /// CoW delta inode ceiling for the memcg_accept tenant (statfs f_files).
 #[cfg(any(target_os = "uefi", target_os = "none"))]
@@ -1688,40 +1695,83 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 .read_file("/", "/workspace/j/source/Cargo.toml")
                 .is_ok()
             {
-                let (mut built, status) = run_build_fixture_in(
-                    dyn_vfs.fork(),
-                    130,
-                    "/bin/cargo",
-                    &[
+                linux_abi::sweep_shared_ro();
+                // Live shared read-only cache (toolchain pages still mapped
+                // by the base layer) is retained by design, not leaked. So it
+                // cannot hide a leak, it must fit in the base layer's file
+                // bytes and stay stable across a repeated identical build.
+                let base_pages = dyn_vfs.delta_bytes() as u64 / 4096;
+                let ro_before = linux_abi::shared_ro_frames() as u64;
+                let frames_before = hal::mm::frame_stats().0;
+                let private_before = frames_before.saturating_sub(ro_before);
+                let mut ro_prev = None;
+                for round in 0..2 {
+                    let (mut built, status) = run_build_fixture_in(
+                        dyn_vfs.fork(),
+                        130,
                         "/bin/cargo",
-                        "build",
-                        "--offline",
-                        "--locked",
-                        "--jobs",
-                        "1",
-                        "--package",
-                        "jcode",
-                        "--bin",
-                        "jcode",
-                    ],
-                    "/workspace/j/source",
-                );
-                assert_eq!(status, 0, "Jcode build failed");
-                let bin = "/workspace/j-target/debug/jcode";
-                let (_, status) = run_build_fixture_in(
-                    built.vfs.fork(),
-                    131,
-                    "/bin/jcode-exec-smoke",
-                    &["/bin/jcode-exec-smoke", bin, "/workspace/smoke"],
-                    "/workspace",
-                );
-                assert_eq!(status, 0, "guest-built Jcode exec-worker smoke failed");
-                kprintln!(
-                    "[rust-kernel] Jcode acceptance: offline build and version smoke test passed"
-                );
-                kprintln!(
-                    "[rust-kernel] Jcode acceptance: exec-worker bash/git/rg tool workflow passed"
-                );
+                        &[
+                            "/bin/cargo",
+                            "build",
+                            "--offline",
+                            "--locked",
+                            "--jobs",
+                            "1",
+                            "--package",
+                            "jcode",
+                            "--bin",
+                            "jcode",
+                        ],
+                        "/workspace/j/source",
+                    );
+                    assert_eq!(status, 0, "Jcode build failed");
+                    if round == 0 {
+                        let bin = "/workspace/j-target/debug/jcode";
+                        let (_, status) = run_build_fixture_in(
+                            built.vfs.fork(),
+                            131,
+                            "/bin/jcode-exec-smoke",
+                            &["/bin/jcode-exec-smoke", bin, "/workspace/smoke"],
+                            "/workspace",
+                        );
+                        assert_eq!(status, 0, "guest-built Jcode exec-worker smoke failed");
+                        kprintln!(
+                            "[rust-kernel] Jcode acceptance: offline build and version smoke test passed"
+                        );
+                        kprintln!(
+                            "[rust-kernel] Jcode acceptance: exec-worker bash/git/rg tool workflow passed"
+                        );
+                    }
+                    // Leak check: once the build tree is dropped and dead
+                    // cache reclaimed, the workload hands back what it took.
+                    drop(built);
+                    linux_abi::sweep_shared_ro();
+                    let frames_after = hal::mm::frame_stats().0;
+                    let ro_after = linux_abi::shared_ro_frames() as u64;
+                    kprintln!(
+                        "[rust-kernel] Jcode acceptance: round {round} frames {frames_before} -> {frames_after} after drop+reclaim (shared_ro {ro_before} -> {ro_after}, base layer {base_pages} pages)"
+                    );
+                    let private_after = frames_after.saturating_sub(ro_after);
+                    assert!(
+                        private_after <= private_before + JCODE_LEAK_BOUND_FRAMES,
+                        "Jcode workload leaked {} non-cache frames",
+                        private_after.saturating_sub(private_before)
+                    );
+                    // A lower-layer (mounted image) base has no delta bytes to
+                    // bound by; the round-to-round drift check below still
+                    // catches a cache leak.
+                    assert!(
+                        base_pages == 0 || ro_after <= base_pages + JCODE_LEAK_BOUND_FRAMES,
+                        "shared_ro cache {ro_after} exceeds base layer {base_pages} pages"
+                    );
+                    if let Some(prev) = ro_prev {
+                        assert!(
+                            ro_after <= prev + JCODE_RO_DRIFT_FRAMES,
+                            "shared_ro cache grew across identical builds: {prev} -> {ro_after}"
+                        );
+                    }
+                    ro_prev = Some(ro_after);
+                }
             }
             if let Ok(rustc_elf) = dyn_vfs.read_file("/", "/bin/rustc") {
                 let dyn_pml4 = hal::paging::create_user_pml4().expect("M26a: create rustc PML4");
@@ -2094,6 +2144,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 if cproc.vfs.read_file("/", "/bin/memcg_accept").is_ok() {
                     // Launch the tenant under a control-plane quota (the parent
                     // cgroup's memory.max): 64 MiB above current usage.
+                    // Measure the base after reclaiming dead page cache (earlier
+                    // workloads' dropped files): otherwise it is swept mid-test,
+                    // uncharged, and silently widens the tenant's headroom.
+                    linux_abi::sweep_shared_ro();
                     let launch = LAUNCH_MEM_QUOTA.load(core::sync::atomic::Ordering::Relaxed);
                     let quota = (hal::mm::charge_stats().0 + MEMCG_ACCEPT_QUOTA_FRAMES).min(launch);
                     linux_abi::set_memcg_quota(quota);

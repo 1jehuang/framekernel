@@ -77,8 +77,10 @@ for marker in \
 done
 # Scheduler regression guard: a blocked task must switch away at once, not
 # spin until the 4 ms tick. Spinning shows up as idle~ cycles and preempts.
+# The fixture `build` is the last one: Jcode acceptance first runs 10-minute
+# Jcode builds also labeled `build`, whose tick preempts scale with length.
 for w in build 20-cargo-test 30-cargo-vendor-test; do
-  line=$(grep -F "[bench-summary] $w n=" "$SERIAL_LOG" | head -n1)
+  line=$(grep -F "[bench-summary] $w n=" "$SERIAL_LOG" | tail -n1)
   med=$(sed -E 's/.* med=([0-9]+).*/\1/' <<<"$line")
   idle=$(sed -E 's/.* idle~=([0-9]+).*/\1/' <<<"$line")
   pre=$(sed -nE 's/.* preempts=([0-9]+).*/\1/p' <<<"$line")
