@@ -23,8 +23,17 @@ gcc -O2 -Wall -Werror -Wno-stringop-overflow -Wno-array-bounds -Wno-nonnull -sta
 cp "$XFAIL" "$RUSTC_ROOTFS_STAGE/workspace/ltp-xfail"
 printf '%s\n' /workspace /bin/ltp_conform /workspace/ltp-xfail \
   > "$RUSTC_ROOTFS_STAGE/workspace/acceptance.d/05-ltp.run"
-tar --format=ustar -C "$RUSTC_ROOTFS_STAGE" -rf "$RUSTC_ROOTFS_ARCHIVE" \
-  bin/ltp_conform workspace/ltp-xfail workspace/acceptance.d/05-ltp.run
+# Isolate the gate from unrelated boot acceptance: drop the optional fixture
+# binaries lib.rs runs only when present, and every other scripted workload.
+# LTP_FULL_BOOT=1 keeps them (the full rootfs, as run-qemu-rustc.sh boots).
+if [[ -z "${LTP_FULL_BOOT:-}" ]]; then
+  for b in fork_private vfork_accept xstate_accept xstate_fresh exec_nopie syscall_accept \
+           memcg_accept sched_probe spawn_probe curl; do
+    rm -f "$RUSTC_ROOTFS_STAGE/bin/$b"
+  done
+  find "$RUSTC_ROOTFS_STAGE/workspace/acceptance.d" -type f ! -name '05-ltp.run' -delete
+fi
+tar --format=ustar -C "$RUSTC_ROOTFS_STAGE" -cf "$RUSTC_ROOTFS_ARCHIVE" bin lib64 usr workspace
 
 rustup run stable cargo build --release -p boot-uefi --target x86_64-unknown-uefi
 ESP="$RUN_DIR/esp"
