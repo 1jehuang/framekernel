@@ -47,10 +47,24 @@ quota even when memory isolation is perfect.
       (also idempotence, base independence of absolute paths);
       `normalize_path_linux_errnos`: empty ENOENT, component > NAME_MAX and
       path >= PATH_MAX ENAMETOOLONG (Linux-exact, checked against Linux).
-- [ ] Prove symlink resolution stays contained, including absolute targets,
-      chains, loops (`ELOOP`) and dangling links. Not applicable yet: the VFS
-      has no symlink inodes (`symlinkat` is ENOSYS, `symlink` copies).
-      Must land with symlink support.
+- [x] Prove symlink resolution stays contained, including absolute targets,
+      chains, loops (`ELOOP`) and dangling links. Landed with real
+      `S_IFLNK` inodes in b454699 (`symlinkat`, `readlinkat`, `lstat`,
+      `O_NOFOLLOW`, `AT_SYMLINK_NOFOLLOW`; snapshot-native via
+      `SymlinkCreated` deltas). Kani `vfs::kani_proofs::prove_wired_walk_contained`
+      (the production `walk_node` over real `OverlayEntry`s) and
+      `pathwalk::prove_walk_contained` VERIFIED at 717305e (mem64, unwind 14:
+      raw <= 3 bytes over `/ . a`, cwd `/` or `/a`, targets `/`, `..`, `/..`,
+      `a`, <= 2 expansions). QEMU `hostile_symlinks_accept` in
+      `syscall_accept` (absolute targets, `../` chains, ELOOP loops,
+      dangling links, concurrent mid-walk swap: 3000/3000 swap hits);
+      run-qemu, rustc, LTP (stat01/readlink01 now pass) and xboot green.
+      Cost: no benchmarked workload creates a link, so all stay on the
+      lexical fast path. In-guest rdtsc per resolve, base 3a12e1c vs
+      b454699 over every qbench workload: delta x calls <= 0.05% of
+      workload cycles (cargo build +0.026%, cargo test +0.007%, rustc
+      +0.033%), below the A/A layout-noise floor (3a12e1c vs padded
+      602866c, n=24/40: p50 within +/-2.5%). No measurable cost (bound 0.05%).
 - [ ] Cover `*at` syscalls with `dirfd`, including `AT_FDCWD` and fds opened
       before a root change. Partial: `dirfd` and `AT_FDCWD` bases are
       covered by the Kani harness (any canonical base) and the QEMU test
