@@ -885,6 +885,16 @@ impl ProcessContext {
             SYS_GETRANDOM => self.sys_getrandom(args.a1, args.a2),
             _ => -ENOSYS,
         };
+        #[cfg(feature = "jcode-workload")]
+        if ret == -ENOSYS || (ret == -EAGAIN && args.nr != 0 && args.nr != 202) {
+            hal::kprintln!(
+                "[jcode-errno] pid={} nr={} a1={:#x} ret={}",
+                self.pid,
+                args.nr,
+                args.a1,
+                ret
+            );
+        }
         SyscallAction::Return(ret)
     }
 
@@ -1133,11 +1143,16 @@ impl ProcessContext {
         0
     }
 
-    fn sys_openat(&mut self, dirfd: i64, path_ptr: u64, flags: u64) -> i64 {
-        if (dirfd as i32) != -100 {
-            return -ENOSYS;
+    /// Resolve `path` relative to `dirfd` into an absolute path (the `*at` family).
+    fn at_path(&self, dirfd: i64, raw: String) -> Result<String, i64> {
+        if raw.starts_with('/') || dirfd as i32 == -100 {
+            return Ok(raw);
         }
-        let raw = match Self::read_user_cstr(path_ptr) {
+        CowVfs::normalize_path(self.rename_base(dirfd, &raw)?, &raw).map_err(|e| e.to_errno())
+    }
+
+    fn sys_openat(&mut self, dirfd: i64, path_ptr: u64, flags: u64) -> i64 {
+        let raw = match Self::read_user_cstr(path_ptr).and_then(|r| self.at_path(dirfd, r)) {
             Ok(s) => s,
             Err(e) => return e,
         };
@@ -1147,10 +1162,7 @@ impl ProcessContext {
     }
 
     fn sys_mkdirat(&mut self, dirfd: i64, path_ptr: u64) -> i64 {
-        if (dirfd as i32) != -100 {
-            return -ENOSYS;
-        }
-        let raw = match Self::read_user_cstr(path_ptr) {
+        let raw = match Self::read_user_cstr(path_ptr).and_then(|r| self.at_path(dirfd, r)) {
             Ok(s) => s,
             Err(e) => return e,
         };

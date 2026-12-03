@@ -258,6 +258,35 @@ if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
     -e 's@linker=/bin/ld.lld@linker=/bin/lld-wrap@' \
     "$STAGE/workspace/cargo-fixture/.cargo/config.toml" > "$cfg"
   cat "$STAGE/workspace/j/sources.toml" >> "$cfg"
+  # Jcode's -sys crates (aws-lc, ring, zstd, sqlite, openssl) compile C in
+  # build scripts, so stage a compile-only clang, llvm-ar and the headers.
+  CLANG="$(readlink -f /usr/bin/clang)"
+  cver="$("$CLANG" -dumpversion | cut -d. -f1)"
+  mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib/clang/$cver" "$STAGE/usr/include"
+  cp -L "$CLANG" "$STAGE/usr/bin/clang"
+  cp -L /usr/bin/llvm-ar "$STAGE/usr/bin/llvm-ar"
+  copy_shared_deps "$STAGE/usr/bin/clang"
+  copy_shared_deps "$STAGE/usr/bin/llvm-ar"
+  cp -rL "/usr/lib/clang/$cver/include" "$STAGE/usr/lib/clang/$cver/"
+  pacman -Qlq glibc linux-api-headers openssl zlib zstd \
+    | grep '^/usr/include/.*[^/]$' \
+    | while IFS= read -r h; do
+      mkdir -p "$STAGE$(dirname "$h")"
+      cp -L "$h" "$STAGE$h"
+    done
+  for l in libssl.so libcrypto.so; do cp -L "/usr/lib/$l" "$STAGE/usr/lib/$l"; done
+  cat >> "$cfg" <<'EOF'
+
+[env]
+CC = "/usr/bin/clang"
+AR = "/usr/bin/llvm-ar"
+OPENSSL_DIR = "/usr"
+OPENSSL_NO_PKG_CONFIG = "1"
+EOF
+  # Metal/AL2023 bench harness: one argv token per line, cwd first.
+  printf '%s\n' /workspace/j/source /bin/cargo build --offline --locked --jobs 1 \
+    --target-dir /workspace/j-target --package jcode --bin jcode \
+    > "$STAGE/workspace/acceptance.d/60-jcode-build.run"
 fi
 tar --format=ustar -C "$STAGE" -cf "$ARCHIVE" bin lib64 usr workspace
 ls -lh "$ARCHIVE"
