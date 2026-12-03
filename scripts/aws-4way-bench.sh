@@ -73,14 +73,27 @@ printf 'rev=%s img_sha256=%s tar_sha256=%s launch_head=%s type=%s samples=%s dat
 # FORKRSS_BENCH=1 (fork_rss 64/512/2048 MB RSS, n=30, once per system) adds FORKRSS_EXTRA_SECS.
 : "${FORKRSS_BENCH:=0}" "${FORKRSS_EXTRA_SECS:=600}"
 ttl() { local t=$(( $1 * SAMPLES * 3 / 2 )); (( t > TTL_FLOOR_SECS )) || t=$TTL_FLOOR_SECS; [[ "$SNAP_BENCH" == 1 ]] && t=$((t + SNAP_EXTRA_SECS)); [[ "$FORKRSS_BENCH" == 1 ]] && t=$((t + FORKRSS_EXTRA_SECS)); echo "$t"; }
-BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="$RK_BOOT_MODE" MAX_WAIT_SECS="${RK_MAX_WAIT_SECS:-$(ttl "$RK_SAMPLE_SECS")}" \
-  "$ROOT/scripts/aws-metal-boot-test.sh" > "$OUT/rk.log" 2>&1 & P1=$!
-MAX_WAIT_SECS="${LINUX_MAX_WAIT_SECS:-$(ttl "$LINUX_SAMPLE_SECS")}" "$ROOT/scripts/aws-linux-baseline.sh" > "$OUT/linux.log" 2>&1 & P2=$!
-MAX_WAIT_SECS="${GVISOR_MAX_WAIT_SECS:-$(ttl "$GVISOR_SAMPLE_SECS")}" "$ROOT/scripts/aws-gvisor-baseline.sh" > "$OUT/gvisor.log" 2>&1 & P3=$!
-MAX_WAIT_SECS="${FC_MAX_WAIT_SECS:-$(ttl "$FC_SAMPLE_SECS")}" "$ROOT/scripts/aws-firecracker-baseline.sh" > "$OUT/fc.log" 2>&1 & P4=$!
-rc=0
-for n in "rk:$P1" "linux:$P2" "gvisor:$P3" "fc:$P4"; do
-  wait "${n#*:}" && echo "[4way] ${n%%:*} ok" || { echo "[4way] ${n%%:*} FAILED (see $OUT/${n%%:*}.log)"; tail -5 "$OUT/${n%%:*}.log"; rc=1; }
+run_sys() {
+  case $1 in
+    rk) BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="$RK_BOOT_MODE" MAX_WAIT_SECS="${RK_MAX_WAIT_SECS:-$(ttl "$RK_SAMPLE_SECS")}" \
+          "$ROOT/scripts/aws-metal-boot-test.sh" ;;
+    linux) MAX_WAIT_SECS="${LINUX_MAX_WAIT_SECS:-$(ttl "$LINUX_SAMPLE_SECS")}" "$ROOT/scripts/aws-linux-baseline.sh" ;;
+    gvisor) MAX_WAIT_SECS="${GVISOR_MAX_WAIT_SECS:-$(ttl "$GVISOR_SAMPLE_SECS")}" "$ROOT/scripts/aws-gvisor-baseline.sh" ;;
+    fc) MAX_WAIT_SECS="${FC_MAX_WAIT_SECS:-$(ttl "$FC_SAMPLE_SECS")}" "$ROOT/scripts/aws-firecracker-baseline.sh" ;;
+  esac > "$OUT/$1.log" 2>&1
+}
+# WAVE_SIZE (default 4 = all parallel): run at most this many instances at
+# once, e.g. when the Spot vCPU quota only fits 1-2 metal hosts. c8a-combined.sh
+# derives it from the quota preflight. Longest (rk) goes first.
+WAVE_SIZE="${WAVE_SIZE:-4}"; (( WAVE_SIZE >= 1 )) || WAVE_SIZE=1
+rc=0; SYS=(rk gvisor linux fc)
+for ((w = 0; w < ${#SYS[@]}; w += WAVE_SIZE)); do
+  wave=("${SYS[@]:w:WAVE_SIZE}"); pids=()
+  (( WAVE_SIZE < ${#SYS[@]} )) && echo "[4way] wave $((w / WAVE_SIZE + 1)): ${wave[*]}"
+  for s in "${wave[@]}"; do run_sys "$s" & pids+=("$s:$!"); done
+  for n in "${pids[@]}"; do
+    wait "${n#*:}" && echo "[4way] ${n%%:*} ok" || { echo "[4way] ${n%%:*} FAILED (see $OUT/${n%%:*}.log)"; tail -5 "$OUT/${n%%:*}.log"; rc=1; }
+  done
 done
 if [[ "${DRY_RUN:-0}" != 1 ]]; then
   "$ROOT/scripts/aws-reap.sh" >> "$OUT/reap.log" 2>&1 || true

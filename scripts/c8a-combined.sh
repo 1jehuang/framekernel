@@ -111,7 +111,7 @@ plan() {
   echo "  0. runner: cloud-qemu --rev $REV build-combined-inputs-job.sh (BIOS_FEATURES=jcode-workload)"
   echo "  1. acceptance: 1x $AWS_METAL_TYPE, TTL ${ACCEPT_TTL}s+${G}s guard; markers:"
   printf '       %s\n' "${JCODE_MARKERS[@]}" "P0.5 AP Ring 3: gate open, N/N APs armed ... N/N APs (N=${EXPECT_APS:-95})" "[verdict] ena=ok" "$ENA_STALE_MARKER" "/$ENA_IRQ_RE/" "$ENA_ATTACH_MARKER" "/$NVME_IRQ_RE/"
-  echo "  2. if 1 passed: aws-4way-bench.sh RUNNER_BUILD=1 BENCH_REV=$REV SAMPLES=$SAMPLES, 4x $AWS_METAL_TYPE in parallel"
+  echo "  2. if 1 passed: aws-4way-bench.sh RUNNER_BUILD=1 BENCH_REV=$REV SAMPLES=$SAMPLES, 4x $AWS_METAL_TYPE (parallel up to the quota preflight's wave size)"
   echo "       TTL = per-sample(s) x $SAMPLES x 1.5, floor ${TTL_FLOOR_SECS}s: rk ${RK_SAMPLE_SECS}->$(ttl "$RK_SAMPLE_SECS")s linux ${LINUX_SAMPLE_SECS}->$(ttl "$LINUX_SAMPLE_SECS")s gvisor ${GVISOR_SAMPLE_SECS}->$(ttl "$GVISOR_SAMPLE_SECS")s fc ${FC_SAMPLE_SECS}->$(ttl "$FC_SAMPLE_SECS")s (+${G}s guard each)"
   echo "  3. aws-reap.sh (skips jcode:managed); table: target/4way-*-$REV/table.md"
   python3 - "$NOW" "$SPOT_MAX_PRICE" "$EBS_USD" "$MAX_USD" "$acc" "$rk" "$li" "$gv" "$fc" <<'PY'
@@ -130,6 +130,40 @@ PY
 }
 
 plan || { echo "[combined] REFUSING: worst case over MAX_USD=$MAX_USD (lower TTLs or raise MAX_USD)" >&2; exit 3; }
+# Quota preflight, before any EBS upload: the 2026-12-03 launch spent ~50 min
+# uploading, then hit MaxSpotInstanceCountExceeded (Spot vCPU quota 32 vs 96).
+# Standard-family Spot vCPU quota (L-34B43A08) minus running Spot standard
+# vCPUs must fit >= 1 instance; phase 2 runs in waves of what fits (max 4).
+quota_preflight() {
+  local code=L-34B43A08 vcpu quota used=0 t n v free lf=(Name=instance-lifecycle,Values=spot)
+  [[ $SPOT == 1 ]] || { code=L-1216C47A; lf=(); }  # on-demand standard vCPUs
+  vcpu=$(aws ec2 describe-instance-types --region "$REGION" --instance-types "$AWS_METAL_TYPE" \
+    --query 'InstanceTypes[0].VCpuInfo.DefaultVCpus' --output text 2>/dev/null)
+  quota=$(aws service-quotas get-service-quota --region "$REGION" --service-code ec2 --quota-code "$code" \
+    --query 'Quota.Value' --output text 2>/dev/null)
+  [[ $vcpu =~ ^[0-9]+$ && $quota =~ ^[0-9.]+$ ]] || { echo "[combined] quota preflight: cannot read vCPUs/quota ($vcpu/$quota)"; return 2; }
+  quota=${quota%.*}
+  while read -r t n; do
+    [[ -n $t && $t =~ ^[acdhimrtz] ]] || continue
+    v=$(aws ec2 describe-instance-types --region "$REGION" --instance-types "$t" \
+      --query 'InstanceTypes[0].VCpuInfo.DefaultVCpus' --output text 2>/dev/null)
+    used=$(( used + ${v:-0} * n ))
+  done < <(aws ec2 describe-instances --region "$REGION" \
+      --filters Name=instance-state-name,Values=pending,running "${lf[@]}" \
+      --query 'Reservations[].Instances[].InstanceType' --output text 2>/dev/null | tr '\t' '\n' | sort | uniq -c | awk '{print $2, $1}')
+  free=$(( quota - used )); WAVE_SIZE=$(( free / vcpu )); (( WAVE_SIZE > 4 )) && WAVE_SIZE=4
+  echo "[combined] quota preflight ($code): quota=${quota} vCPU, in use=${used}, free=${free}; $AWS_METAL_TYPE=${vcpu} vCPU -> fits $(( free / vcpu ))"
+  (( WAVE_SIZE >= 1 )) || { echo "[combined] quota preflight: not even 1 instance fits (need ${vcpu}, free ${free})"; return 4; }
+  echo "[combined] phase 2 plan: $(( (4 + WAVE_SIZE - 1) / WAVE_SIZE )) wave(s) of <= $WAVE_SIZE (rk first; waves add wall time, not instance-hours)"
+  export WAVE_SIZE
+}
+if [[ "${QUOTA_PREFLIGHT:-1}" == 1 ]]; then
+  quota_preflight; qrc=$?
+  if (( qrc )); then
+    [[ $DRY == 1 ]] && echo "[combined] dry-run: launch would be REFUSED by quota preflight (rc=$qrc)" \
+      || { echo "[combined] REFUSING: quota preflight failed (rc=$qrc); nothing uploaded or launched" >&2; exit 4; }
+  fi
+fi
 if [[ $DRY == 1 ]]; then
   for t in aws-metal-boot-test.sh aws-4way-bench.sh aws-baseline-common.sh aws-linux-baseline.sh \
            aws-gvisor-baseline.sh aws-firecracker-baseline.sh aws-reap.sh aws-ttl-guard.sh build-combined-inputs-job.sh; do
