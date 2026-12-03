@@ -705,9 +705,55 @@ static int unix_named(void) {
     CHECK(read(s, buf, sizeof buf) == 0); /* client gone: EOF */
     close(s);
     close(ls);
-    unlink(a.sun_path); /* Linux leaves the socket inode behind */
+    /* the inode outlives the socket: stat S_IFSOCK, open ENXIO, stale
+       connect ECONNREFUSED, rebind EADDRINUSE until unlinked */
+    struct stat sst;
+    CHECK(stat(a.sun_path, &sst) == 0 && S_ISSOCK(sst.st_mode));
+    CHECK(access(a.sun_path, F_OK) == 0);
+    CHECK(open(a.sun_path, O_RDONLY) == -1 && errno == ENXIO);
+    int stale = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(connect(stale, (struct sockaddr *)&a, al) == -1 && errno == ECONNREFUSED);
+    close(stale);
+    CHECK(bind(dup_ls, (struct sockaddr *)&a, al) == -1 && errno == EADDRINUSE);
+    CHECK(unlink(a.sun_path) == 0);
+    CHECK(stat(a.sun_path, &sst) == -1 && errno == ENOENT);
     CHECK(bind(dup_ls, (struct sockaddr *)&a, al) == 0); /* name released */
     close(dup_ls);
+    CHECK(unlink(a.sun_path) == 0);
+
+    /* connect and shutdown live in the open file description: a dup made
+       before connect is connected too, and SHUT_WR through one copy gives
+       the peer EOF and the other copy EPIPE */
+    {
+        int l2 = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(bind(l2, (struct sockaddr *)&a, al) == 0 && listen(l2, 1) == 0);
+        int c1 = socket(AF_UNIX, SOCK_STREAM, 0);
+        int c2 = dup(c1);
+        CHECK(connect(c1, (struct sockaddr *)&a, al) == 0);
+        int sv = accept(l2, NULL, NULL);
+        CHECK(sv >= 0);
+        CHECK(write(c2, "via-dup", 7) == 7);
+        CHECK(read(sv, buf, sizeof buf) == 7 && memcmp(buf, "via-dup", 7) == 0);
+        nl = sizeof na;
+        CHECK(getpeername(c2, (struct sockaddr *)&na, &nl) == 0 && strcmp(na.sun_path, a.sun_path) == 0);
+        CHECK(shutdown(c1, SHUT_WR) == 0);
+        CHECK(read(sv, buf, sizeof buf) == 0);
+        signal(SIGPIPE, SIG_IGN);
+        CHECK(write(c2, "x", 1) == -1 && errno == EPIPE);
+        signal(SIGPIPE, SIG_DFL);
+        CHECK(write(sv, "back", 4) == 4); /* the other direction still works */
+        CHECK(read(c2, buf, sizeof buf) == 4);
+        CHECK(shutdown(c2, SHUT_RD) == 0 && read(c1, buf, sizeof buf) == 0);
+        int un = socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(shutdown(un, SHUT_RDWR) == 0); /* Linux: no ENOTCONN for AF_UNIX */
+        CHECK(shutdown(un, 3) == -1 && errno == EINVAL);
+        close(un);
+        close(sv);
+        close(c1);
+        close(c2);
+        close(l2);
+        CHECK(unlink(a.sun_path) == 0);
+    }
 
     /* abstract SEQPACKET keeps record boundaries */
     struct sockaddr_un ab = {.sun_family = AF_UNIX};

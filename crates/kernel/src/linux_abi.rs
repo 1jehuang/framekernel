@@ -315,10 +315,60 @@ impl core::ops::DerefMut for Packet {
     }
 }
 
+/// Connection state of one AF_UNIX open file description, shared by every
+/// dup/fork copy of it (Linux keeps it in the `struct sock`).
+struct Link {
+    peer: alloc::sync::Weak<Inbox>,
+    /// This end's inbox gets no more data: the peer did SHUT_WR, or we did
+    /// SHUT_RD. Reads drain what is queued, then see EOF.
+    rx_eof: Arc<core::sync::atomic::AtomicBool>,
+    /// The peer's `rx_eof`: set by our SHUT_WR (and the peer's SHUT_RD).
+    tx_eof: Arc<core::sync::atomic::AtomicBool>,
+}
+
+impl Link {
+    fn new(peer: alloc::sync::Weak<Inbox>) -> Arc<SpinLock<Link>> {
+        Arc::new(SpinLock::new(Link {
+            peer,
+            rx_eof: Arc::default(),
+            tx_eof: Arc::default(),
+        }))
+    }
+
+    /// Two linked ends: `a` sends into `b_inbox` and vice versa.
+    fn pair(
+        a_peer: alloc::sync::Weak<Inbox>,
+        b_peer: alloc::sync::Weak<Inbox>,
+    ) -> (Arc<SpinLock<Link>>, Arc<SpinLock<Link>>) {
+        let (a, b) = Self::pair_raw(a_peer, b_peer);
+        (Arc::new(SpinLock::new(a)), Arc::new(SpinLock::new(b)))
+    }
+
+    fn pair_raw(
+        a_peer: alloc::sync::Weak<Inbox>,
+        b_peer: alloc::sync::Weak<Inbox>,
+    ) -> (Link, Link) {
+        let x: Arc<core::sync::atomic::AtomicBool> = Arc::default();
+        let y: Arc<core::sync::atomic::AtomicBool> = Arc::default();
+        let a = Link {
+            peer: a_peer,
+            rx_eof: x.clone(),
+            tx_eof: y.clone(),
+        };
+        let b = Link {
+            peer: b_peer,
+            rx_eof: y,
+            tx_eof: x,
+        };
+        (a, b)
+    }
+}
+
 #[derive(Clone)]
 struct LocalSocket {
     inbox: Arc<Inbox>,
-    peer: alloc::sync::Weak<Inbox>,
+    /// Peer and shutdown state, shared by dup'd/forked descriptors.
+    link: Arc<SpinLock<Link>>,
     /// `SOCK_STREAM`: reads span and split queued chunks (no boundaries).
     stream: bool,
     /// `SOCK_NONBLOCK` / `O_NONBLOCK`, shared by dup'd descriptors.
@@ -329,8 +379,39 @@ struct LocalSocket {
 }
 
 impl LocalSocket {
+    fn peer(&self) -> alloc::sync::Weak<Inbox> {
+        self.link.lock().peer.clone()
+    }
+
+    /// The receiving side sees EOF once the queue drains: the peer is gone or
+    /// shut down its writes (or we shut down our reads).
+    fn eof(&self) -> bool {
+        let l = self.link.lock();
+        let rx = l.rx_eof.load(core::sync::atomic::Ordering::Acquire);
+        // A datagram socket has no connection to lose: it waits for senders.
+        if self.unix.as_ref().is_some_and(|m| m.is_dgram()) {
+            return rx;
+        }
+        l.peer.strong_count() == 0 || rx
+    }
+
+    /// Where sends go, or EPIPE after SHUT_WR / a vanished peer.
+    fn sink(&self) -> Result<Arc<Inbox>, i64> {
+        let l = self.link.lock();
+        if l.tx_eof.load(core::sync::atomic::Ordering::Acquire) && self.unix_connected_stream() {
+            return Err(-EPIPE);
+        }
+        l.peer.upgrade().ok_or(-EPIPE)
+    }
+
+    /// SHUT_WR applies to connection-oriented sockets; a datagram socket's
+    /// `connect` target is not a connection.
+    fn unix_connected_stream(&self) -> bool {
+        self.unix.as_ref().is_none_or(|m| !m.is_dgram())
+    }
+
     fn send(&self, bytes: &[u8]) -> Result<usize, i64> {
-        let peer = self.peer.upgrade().ok_or(-EPIPE)?;
+        let peer = self.sink()?;
         // A stream write is short instead of EMSGSIZE.
         let bytes = if self.stream {
             &bytes[..bytes.len().min(PACKET_MAX)]
@@ -356,7 +437,7 @@ impl LocalSocket {
     /// On error the rights are released (the caller's references stay).
     fn send_rights(&self, bytes: &[u8], rights: Vec<FdEntry>) -> Result<usize, i64> {
         let rights = dup_rights(&rights);
-        let Some(peer) = self.peer.upgrade() else {
+        let Ok(peer) = self.sink() else {
             release_rights(rights);
             return Err(-EPIPE);
         };
@@ -392,9 +473,10 @@ impl LocalSocket {
         flags: u64,
         put: impl FnOnce(&[u8]) -> bool,
     ) -> Result<(bool, usize, usize, Vec<FdEntry>), i64> {
+        let eof = self.eof();
         let mut q = self.inbox.lock();
         let Some(packet) = q.front_mut() else {
-            return if self.peer.strong_count() == 0 {
+            return if eof {
                 Ok((true, 0, 0, Vec::new()))
             } else {
                 Err(-EAGAIN)
@@ -435,11 +517,8 @@ impl LocalSocket {
             return Ok(n);
         }
         let Some(packet) = q.front() else {
-            return if self.peer.strong_count() == 0 {
-                Ok(0)
-            } else {
-                Err(-EAGAIN)
-            };
+            drop(q);
+            return if self.eof() { Ok(0) } else { Err(-EAGAIN) };
         };
         let n = dst.len().min(packet.len());
         dst[..n].copy_from_slice(&packet[..n]);
@@ -464,9 +543,10 @@ impl LocalSocket {
         flags: u64,
         mut put: impl FnMut(usize, &[u8]) -> usize,
     ) -> Result<(Option<usize>, Vec<FdEntry>), i64> {
+        let eof = self.eof();
         let mut q = self.inbox.lock();
         if q.is_empty() {
-            return if self.peer.strong_count() == 0 {
+            return if eof {
                 Ok((Some(0), Vec::new()))
             } else {
                 Err(-EAGAIN)
@@ -686,9 +766,11 @@ impl ProcessContext {
                 }
             }
             Some(FdEntry::Local(sock)) => {
-                let input = !sock.inbox.lock().is_empty();
-                match sock.peer.upgrade() {
-                    None => POLLHUP | (events & (POLLIN | POLLOUT)),
+                let input = !sock.inbox.lock().is_empty() || sock.eof();
+                match sock.sink().ok() {
+                    None if sock.eof() => POLLHUP | (events & (POLLIN | POLLOUT)),
+                    // SHUT_WR (or an unconnected socket): readable side only.
+                    None => (if input { events & POLLIN } else { 0 }) | (events & POLLOUT),
                     Some(peer) => {
                         (if input { events & POLLIN } else { 0 })
                             | (if peer.lock().len() < PACKET_SLOTS {
@@ -913,7 +995,7 @@ impl ProcessContext {
                     }
                     FdEntry::Local(s) => {
                         let inbox = copy_inbox(&s, &mut boxes);
-                        let peer = match s.peer.upgrade() {
+                        let peer = match s.peer().upgrade() {
                             Some(p) if inboxes.contains_key(&(Arc::as_ptr(&p) as usize)) => {
                                 let pk = Arc::as_ptr(&p) as usize;
                                 let pb = boxes
@@ -926,7 +1008,7 @@ impl ProcessContext {
                         };
                         FdEntry::Local(LocalSocket {
                             inbox,
-                            peer,
+                            link: Link::new(peer),
                             stream: s.stream,
                             nonblocking: Arc::new(core::sync::atomic::AtomicBool::new(
                                 s.nonblocking.load(core::sync::atomic::Ordering::Relaxed),
@@ -1440,6 +1522,14 @@ impl ProcessContext {
             SYS_ACCEPT4 => self.sys_accept4(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_BIND => self.sys_bind(args.a1 as usize, args.a2, args.a3),
             SYS_LISTEN => self.sys_listen(args.a1 as usize, args.a2),
+            SYS_SHUTDOWN
+                if matches!(
+                    self.fds.get(args.a1 as usize),
+                    Some(Some(FdEntry::Local(_)))
+                ) =>
+            {
+                self.sys_local_shutdown(args.a1 as usize, args.a2)
+            }
             SYS_SHUTDOWN => self.sys_shutdown(args.a1 as usize, args.a2),
             SYS_GETSOCKNAME => self.sys_getname(args.a1 as usize, args.a2, args.a3, false),
             SYS_GETPEERNAME => self.sys_getname(args.a1 as usize, args.a2, args.a3, true),
@@ -2660,7 +2750,10 @@ impl ProcessContext {
                 .map(|()| n as i64)
                 .unwrap_or_else(|e| e);
         }
-        if self.vfs.is_dir(&self.cwd, &path) || self.file_data(&self.cwd, &path).is_ok() {
+        if self.vfs.is_dir(&self.cwd, &path)
+            || self.file_data(&self.cwd, &path).is_ok()
+            || self.vfs.socket_id(&self.cwd, &path).is_ok()
+        {
             -EINVAL // An existing non-symlink is not a missing pathname.
         } else {
             -2
@@ -2963,7 +3056,10 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if self.vfs.is_dir(&self.cwd, &path) || self.file_data(&self.cwd, &path).is_ok() {
+        if self.vfs.is_dir(&self.cwd, &path)
+            || self.file_data(&self.cwd, &path).is_ok()
+            || self.vfs.socket_id(&self.cwd, &path).is_ok()
+        {
             0
         } else {
             -2 // -ENOENT
@@ -3209,8 +3305,8 @@ impl ProcessContext {
                 Err(e) => return e,
             };
             let d = self.vfs.is_dir(&self.cwd, &path);
-            let l = if d {
-                4096u64
+            let l = if d || matches!(self.vfs.socket_id(&self.cwd, &path), Ok(Some(_))) {
+                if d { 4096u64 } else { 0 }
             } else {
                 match self.file_data(&self.cwd, &path) {
                     Ok(b) => b.len() as u64,
@@ -3221,7 +3317,14 @@ impl ProcessContext {
         };
         let mut stx = [0u8; 256];
         stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
-        let mode: u16 = if is_dir { 0o040755 } else { 0o100644 };
+        let sock = matches!(self.vfs.socket_id("/", &norm), Ok(Some(_)));
+        let mode: u16 = if is_dir {
+            0o040755
+        } else if sock {
+            0o140755 // S_IFSOCK
+        } else {
+            0o100644
+        };
         stx[28..30].copy_from_slice(&mode.to_le_bytes());
         stx[32..40].copy_from_slice(&path_ino(&norm).to_le_bytes());
         stx[140..144].copy_from_slice(&1u32.to_le_bytes()); // stx_dev_minor (st_dev 1)
@@ -3278,6 +3381,9 @@ impl ProcessContext {
         }
         if self.vfs.is_dir(&self.cwd, &path) {
             let mode: u32 = 0o040755; // S_IFDIR | 0755
+            st[24..28].copy_from_slice(&mode.to_le_bytes());
+        } else if matches!(self.vfs.socket_id(&self.cwd, &path), Ok(Some(_))) {
+            let mode: u32 = 0o140755; // S_IFSOCK | 0755 (bind's default under umask 022)
             st[24..28].copy_from_slice(&mode.to_le_bytes());
         } else {
             let data = match self.file_data(&self.cwd, &path) {
@@ -3949,16 +4055,17 @@ impl ProcessContext {
         let nb = || Arc::new(core::sync::atomic::AtomicBool::new(nonblock));
         let a = Arc::new(SpinLock::new(VecDeque::new()));
         let b = Arc::new(SpinLock::new(VecDeque::new()));
+        let (la, lb) = Link::pair(Arc::downgrade(&b), Arc::downgrade(&a));
         let first = self.alloc_fd(FdEntry::Local(LocalSocket {
             inbox: a.clone(),
-            peer: Arc::downgrade(&b),
+            link: la,
             stream,
             nonblocking: nb(),
             unix: None,
         }))?;
         let second = match self.alloc_fd(FdEntry::Local(LocalSocket {
             inbox: b,
-            peer: Arc::downgrade(&a),
+            link: lb,
             stream,
             nonblocking: nb(),
             unix: None,
@@ -5072,7 +5179,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                         if matches!(args.nr, SYS_READ | SYS_RECVFROM | SYS_RECVMSG) =>
                     {
                         sock.inbox.lock().is_empty()
-                            && sock.peer.strong_count() != 0
+                            && !sock.eof()
                             && !sock.nonblocking.load(core::sync::atomic::Ordering::Relaxed)
                     }
                     // AF_INET: try first, wait only on EAGAIN (below).

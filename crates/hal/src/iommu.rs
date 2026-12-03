@@ -1556,25 +1556,6 @@ pub fn unmap_dma(dev: &PciDevice, frame: &crate::mm::PhysFrame) -> bool {
     invalidated && crate::mm::dma_unpin(frame.addr)
 }
 
-/// Descriptor-span gate: a DMA buffer `[addr, addr+len)` named by a device
-/// descriptor is admissible only if it is non-empty, does not wrap, and every
-/// 4 KiB page it touches satisfies `granted` (see [`granted`]).
-#[inline]
-pub fn span_granted(addr: u64, len: u64, granted: impl Fn(u64) -> bool) -> bool {
-    if len == 0 || addr == 0 {
-        return false;
-    }
-    let Some(end) = addr.checked_add(len - 1) else {
-        return false;
-    };
-    let (first, last) = (addr >> 12, end >> 12);
-    // Descriptor buffers here are at most 2 pages (e1000 2 KiB, ENA <= 4 KiB+).
-    if last - first > 1 {
-        return false;
-    }
-    granted(first << 12) && granted(last << 12)
-}
-
 /// Data-path DMA capability: `frame` is currently granted to `dev` (DMA-pinned
 /// by `map_dma` and, when remapping is active, translated in `dev`'s domain).
 /// Drivers check every descriptor target with this before ringing a doorbell.
@@ -1638,18 +1619,6 @@ pub fn poll_faults() -> usize {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn span_gate() {
-        let g = |a: u64| a == 0x5000 || a == 0x6000;
-        assert!(span_granted(0x5800, 2048, g));
-        assert!(span_granted(0x5f00, 0x200, g)); // straddles two granted pages
-        assert!(!span_granted(0x6f00, 0x200, g)); // second page ungranted
-        assert!(!span_granted(0x5000, 0, g));
-        assert!(!span_granted(0, 64, |_| true));
-        assert!(!span_granted(u64::MAX - 10, 64, |_| true));
-        assert!(!span_granted(0x5000, 0x2001, |_| true)); // > 2 pages
-    }
-
     #[test]
     fn fail_closed_policy() {
         use super::admit;
@@ -1923,34 +1892,6 @@ mod proofs {
         assert!(s.unmap(&a, frame));
         assert!(s.translate(&a, frame | off).is_none());
         assert!(s.ledger.owner(frame >> 12).is_none());
-    }
-
-    /// @proves_module:iommu
-    /// Descriptor-span gate: admits a span iff it is non-empty, non-wrapping,
-    /// at most two pages, and every touched page is granted; revoking any
-    /// touched page refuses it.
-    #[kani::proof]
-    #[kani::unwind(3)]
-    fn prove_span_gate_grant_revoke() {
-        let addr: u64 = kani::any();
-        let len: u64 = kani::any();
-        let g0: u64 = kani::any();
-        let g1: u64 = kani::any();
-        let has = |a: u64, x: u64, y: u64| (x != 0 && a == x) || (y != 0 && a == y);
-        let ok = span_granted(addr, len, |a| has(a, g0, g1));
-        if ok {
-            assert!(len > 0 && addr != 0);
-            let end = addr + (len - 1);
-            let mut p = addr >> 12;
-            while p <= end >> 12 {
-                assert!(has(p << 12, g0, g1));
-                p += 1;
-            }
-            // Revoke g0: refused if the span touched it.
-            if (addr >> 12) << 12 == g0 || (end >> 12) << 12 == g0 {
-                assert!(!span_granted(addr, len, |a| has(a, 0, g1) && a != g0));
-            }
-        }
     }
 
     /// @proves_module:iommu

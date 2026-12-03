@@ -4,14 +4,18 @@
 //! A connected socket is an ordinary [`LocalSocket`] pair, so read/write,
 //! sendmsg/recvmsg (SCM_RIGHTS), poll and epoll work unchanged. Unconnected
 //! sockets carry a shared [`UnixMeta`] (bound name, listener queue) that
-//! `dup`/`fork` share. Names live in one registry holding weak references:
-//! filesystem names keyed by their absolute path and abstract names (a
-//! leading NUL) by their bytes. A name is released when its socket closes.
+//! `dup`/`fork` share, and connection/shutdown state lives in the shared
+//! [`Link`], so every copy of a descriptor sees a later `connect`.
 //!
-//! Known gaps: the registry is global, like the AF_INET stack (no per-tenant
-//! network namespace yet). A path name is not visible as an `S_IFSOCK` VFS
-//! node. `connect` on a descriptor copy made by fork before the connect
-//! leaves the other copy unconnected. Datagram receivers see no sender
+//! A path name is an `S_IFSOCK` inode in the caller's VFS namespace naming a
+//! socket id, so `stat`/`unlink`/rename work and `connect` resolves through
+//! the namespace (a path outside it cannot reach the socket). As on Linux the
+//! inode outlives the socket until unlinked. Abstract names (a leading NUL)
+//! are keyed by their bytes. Both live in one registry of weak references,
+//! released when the socket closes.
+//!
+//! Known gaps: abstract names are global, like the AF_INET stack (no
+//! per-tenant network namespace yet). Datagram receivers see no sender
 //! address.
 
 use super::*;
@@ -50,6 +54,14 @@ enum Bound {
 
 static NAMES: SpinLock<BTreeMap<Vec<u8>, Entry>> = SpinLock::new(BTreeMap::new());
 static AUTOBIND: AtomicU64 = AtomicU64::new(0);
+/// Socket inode ids (registry key `[1, id...]`, disjoint from abstract keys).
+static INODE_IDS: AtomicU64 = AtomicU64::new(1);
+
+fn inode_key(id: u64) -> Vec<u8> {
+    let mut k = alloc::vec![1u8];
+    k.extend_from_slice(&id.to_le_bytes());
+    k
+}
 
 /// State shared by every descriptor of one named-capable AF_UNIX socket.
 pub(super) struct UnixMeta {
@@ -78,6 +90,10 @@ impl UnixMeta {
     pub(super) fn listening(&self) -> Option<Arc<Listener>> {
         self.listener.lock().clone()
     }
+
+    pub(super) fn is_dgram(&self) -> bool {
+        self.ty == 2
+    }
 }
 
 impl Drop for UnixMeta {
@@ -100,9 +116,17 @@ impl Listener {
     }
 }
 
-/// Parse a `sockaddr_un`: returns (registry key, `sun_path` bytes as given).
+/// A parsed `sockaddr_un` name.
+enum SunName {
+    /// Abstract: the registry key is the bytes themselves.
+    Abstract(Vec<u8>),
+    /// A filesystem path (as given, without the NUL).
+    Path(String),
+}
+
+/// Parse a `sockaddr_un`: returns (name, `sun_path` bytes as given).
 /// An empty name (`addrlen == 2`) is `None` (autobind).
-fn parse_name(cwd: &str, raw: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, i64> {
+fn parse_name(raw: &[u8]) -> Result<Option<(SunName, Vec<u8>)>, i64> {
     if raw.len() < 2 || u16::from_le_bytes([raw[0], raw[1]]) != AF_UNIX {
         return Err(-EINVAL);
     }
@@ -111,15 +135,14 @@ fn parse_name(cwd: &str, raw: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, i64> 
         return Ok(None);
     }
     if path[0] == 0 {
-        return Ok(Some((path.to_vec(), path.to_vec())));
+        return Ok(Some((SunName::Abstract(path.to_vec()), path.to_vec())));
     }
     let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
     let p = core::str::from_utf8(&path[..end]).map_err(|_| -EINVAL)?;
     if p.is_empty() {
         return Err(-EINVAL);
     }
-    let abs = CowVfs::normalize_path(cwd, p).map_err(|_| -ENOENT)?;
-    Ok(Some((abs.into_bytes(), path[..end].to_vec())))
+    Ok(Some((SunName::Path(String::from(p)), path[..end].to_vec())))
 }
 
 /// Encode a `sockaddr_un` for `name` (unnamed: the family only).
@@ -154,7 +177,7 @@ impl ProcessContext {
         }
         let sock = LocalSocket {
             inbox: Arc::new(SpinLock::new(VecDeque::new())),
-            peer: alloc::sync::Weak::new(),
+            link: Link::new(alloc::sync::Weak::new()),
             stream: kind == 1,
             nonblocking: Arc::new(AtomicBool::new(ty & SOCK_NONBLOCK != 0)),
             unix: Some(UnixMeta::new(kind)),
@@ -210,8 +233,21 @@ impl ProcessContext {
             Ok(r) => r,
             Err(e) => return e,
         };
-        let (key, name) = match parse_name(&self.cwd, &raw) {
-            Ok(Some(kn)) => kn,
+        if m.name.lock().is_some() {
+            return -EINVAL;
+        }
+        let (key, name) = match parse_name(&raw) {
+            Ok(Some((SunName::Abstract(k), n))) => (k, n),
+            Ok(Some((SunName::Path(p), n))) => {
+                // Linux creates the inode first: an existing name (even a
+                // stale socket) is EADDRINUSE until unlinked.
+                let id = INODE_IDS.fetch_add(1, Ordering::Relaxed);
+                match self.vfs.mksock(&self.cwd, &p, id) {
+                    Ok(()) => (inode_key(id), n),
+                    Err(crate::vfs::VfsError::AlreadyExists) => return -EADDRINUSE,
+                    Err(e) => return e.to_errno(),
+                }
+            }
             Ok(None) => {
                 let n = AUTOBIND.fetch_add(1, Ordering::Relaxed);
                 let mut v = alloc::vec![0u8];
@@ -296,7 +332,15 @@ impl ProcessContext {
 
     fn unix_lookup(&self, addr: u64, len: u64, ty: u8) -> Result<(Vec<u8>, Bound), i64> {
         let raw = self.read_sun(addr, len)?;
-        let (key, name) = parse_name(&self.cwd, &raw)?.ok_or(-EINVAL)?;
+        let (key, name) = match parse_name(&raw)?.ok_or(-EINVAL)? {
+            (SunName::Abstract(k), n) => (k, n),
+            (SunName::Path(p), n) => match self.vfs.socket_id(&self.cwd, &p) {
+                Ok(Some(id)) => (inode_key(id), n),
+                // Linux: connecting to a non-socket inode is ECONNREFUSED.
+                Ok(None) => return Err(-ECONNREFUSED),
+                Err(e) => return Err(e.to_errno()),
+            },
+        };
         let (owner, dgram) = {
             let names = NAMES.lock();
             match names
@@ -304,14 +348,18 @@ impl ProcessContext {
                 .and_then(|e| Some((e.owner.upgrade()?, e.dgram.clone())))
             {
                 Some(found) => found,
-                None if key.first() == Some(&0) => return Err(-ECONNREFUSED),
-                None => return Err(-ENOENT),
+                // A stale inode or a missing abstract name: nobody listens.
+                None => return Err(-ECONNREFUSED),
             }
         };
         if owner.ty != ty {
             // Linux: a path socket of another type is EPROTOTYPE, while the
             // abstract namespace is keyed by type, so nothing listens.
-            return Err(if key.first() == Some(&0) { -ECONNREFUSED } else { -EPROTOTYPE });
+            return Err(if key.first() == Some(&0) {
+                -ECONNREFUSED
+            } else {
+                -EPROTOTYPE
+            });
         }
         let b = if ty == 2 {
             Bound::Dgram(dgram)
@@ -322,13 +370,13 @@ impl ProcessContext {
     }
 
     pub(super) fn sys_unix_connect(&mut self, fd: u64, addr: u64, len: u64) -> i64 {
-        let Some((mut sock, m)) = self.unix_meta(fd) else {
+        let Some((sock, m)) = self.unix_meta(fd) else {
             return -EBADF;
         };
         if m.listening().is_some() {
             return -EINVAL;
         }
-        if m.ty != 2 && sock.peer.strong_count() != 0 {
+        if m.ty != 2 && sock.peer().strong_count() != 0 {
             return -EISCONN;
         }
         let (name, bound) = match self.unix_lookup(addr, len, m.ty) {
@@ -340,7 +388,7 @@ impl ProcessContext {
                 if inbox.strong_count() == 0 {
                     return -ECONNREFUSED;
                 }
-                sock.peer = inbox;
+                sock.link.lock().peer = inbox;
             }
             Bound::Listener(l) => {
                 let Some(l) = l else {
@@ -354,10 +402,13 @@ impl ProcessContext {
                 *server_meta.name.lock() = Some(name.clone());
                 *server_meta.peer_name.lock() = m.name.lock().clone();
                 let server_inbox: Arc<Inbox> = Arc::new(SpinLock::new(VecDeque::new()));
-                sock.peer = Arc::downgrade(&server_inbox);
+                let (client_link, server_link) =
+                    Link::pair_raw(Arc::downgrade(&server_inbox), Arc::downgrade(&sock.inbox));
+                // Every descriptor copy shares `link`, so all of them connect.
+                *sock.link.lock() = client_link;
                 let server = LocalSocket {
                     inbox: server_inbox,
-                    peer: Arc::downgrade(&sock.inbox),
+                    link: Arc::new(SpinLock::new(server_link)),
                     stream: sock.stream,
                     nonblocking: Arc::new(AtomicBool::new(false)),
                     unix: Some(server_meta),
@@ -366,7 +417,6 @@ impl ProcessContext {
             }
         }
         *m.peer_name.lock() = Some(name);
-        self.fds[fd as usize] = Some(FdEntry::Local(sock));
         0
     }
 
@@ -374,8 +424,8 @@ impl ProcessContext {
         let Some((sock, m)) = self.unix_meta(fd) else {
             return -EBADF;
         };
-        if peer && (sock.peer.strong_count() == 0 || m.peer_name.lock().is_none()) {
-            if m.ty == 2 || sock.peer.strong_count() == 0 {
+        if peer && (sock.peer().strong_count() == 0 || m.peer_name.lock().is_none()) {
+            if m.ty == 2 || sock.peer().strong_count() == 0 {
                 return -ENOTCONN;
             }
         }
@@ -405,7 +455,7 @@ impl ProcessContext {
             return -EBADF;
         };
         if m.ty != 2 {
-            return if sock.peer.strong_count() != 0 {
+            return if sock.peer().strong_count() != 0 {
                 -EISCONN
             } else {
                 -EOPNOTSUPP
@@ -424,11 +474,35 @@ impl ProcessContext {
             return e;
         }
         let tmp = LocalSocket {
-            peer: inbox,
+            link: Link::new(inbox),
             ..sock
         };
         tmp.send(&kbuf)
             .map(|n| n as i64)
             .unwrap_or_else(|e| if e == -EPIPE { -ECONNREFUSED } else { e })
+    }
+}
+
+impl ProcessContext {
+    /// `shutdown(2)` on an AF_UNIX socket. The state is in the shared
+    /// [`Link`], so it applies to every descriptor copy, and the peer sees
+    /// EOF after SHUT_WR (and EPIPE writing after our SHUT_RD), as on Linux.
+    /// Like Linux, an unconnected socket is not an error.
+    pub(super) fn sys_local_shutdown(&mut self, fd: usize, how: u64) -> i64 {
+        let Some(Some(FdEntry::Local(sock))) = self.fds.get(fd) else {
+            return -EBADF;
+        };
+        if how > 2 {
+            return -EINVAL;
+        }
+        // Linux's unix_shutdown never reports ENOTCONN.
+        let l = sock.link.lock();
+        if how != 1 {
+            l.rx_eof.store(true, Ordering::Release);
+        }
+        if how != 0 {
+            l.tx_eof.store(true, Ordering::Release);
+        }
+        0
     }
 }

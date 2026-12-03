@@ -27,6 +27,8 @@ pub enum VfsError {
     NotDir,
     InvalidPath,
     QuotaExceeded,
+    /// The name is a socket inode: `open` is ENXIO, as on Linux.
+    IsSocket,
 }
 
 impl VfsError {
@@ -41,6 +43,7 @@ impl VfsError {
             Self::IsDir => -21,         // -EISDIR
             Self::InvalidPath => -22,   // -EINVAL
             Self::QuotaExceeded => -28, // -ENOSPC
+            Self::IsSocket => -6,       // -ENXIO
         }
     }
 }
@@ -49,6 +52,8 @@ impl VfsError {
 enum OverlayEntry {
     File(FileRef),
     Dir,
+    /// An `S_IFSOCK` inode from AF_UNIX `bind`, naming a live socket by id.
+    Socket(u64),
     Whiteout,
 }
 
@@ -172,6 +177,12 @@ impl CowVfs {
     }
     pub fn is_dir(&self, cwd: &str, raw: &str) -> bool {
         self.inner.lock().is_dir(cwd, raw)
+    }
+    pub fn mksock(&mut self, cwd: &str, raw: &str, id: u64) -> Result<(), VfsError> {
+        self.inner.lock().mksock(cwd, raw, id)
+    }
+    pub fn socket_id(&self, cwd: &str, raw: &str) -> Result<Option<u64>, VfsError> {
+        self.inner.lock().socket_id(cwd, raw)
     }
     pub fn delta_bytes(&self) -> usize {
         self.inner.lock().delta_bytes()
@@ -378,12 +389,42 @@ impl VfsState {
         for (slash, _) in path.match_indices('/').skip(1) {
             match self.lookup_entry(&path[..slash]) {
                 Some(OverlayEntry::Dir) => (),
-                Some(OverlayEntry::File(_)) => return Err(VfsError::NotDir),
+                Some(OverlayEntry::File(_) | OverlayEntry::Socket(_)) => {
+                    return Err(VfsError::NotDir);
+                }
                 Some(OverlayEntry::Whiteout) | None => return Err(VfsError::NotFound),
             }
         }
         self.overlay.insert(path, OverlayEntry::Dir);
         Ok(())
+    }
+
+    /// AF_UNIX `bind`: create a socket inode at `path` (EEXIST if the name
+    /// exists, ENOENT/ENOTDIR for a bad parent), like Linux `mknod(S_IFSOCK)`.
+    pub fn mksock(&mut self, cwd: &str, raw: &str, id: u64) -> Result<(), VfsError> {
+        let path = Self::normalize_path(cwd, raw)?;
+        if path == "/" || self.lookup_entry(&path).is_some() {
+            return Err(VfsError::AlreadyExists);
+        }
+        for (slash, _) in path.match_indices('/').skip(1) {
+            match self.lookup_entry(&path[..slash]) {
+                Some(OverlayEntry::Dir) => (),
+                Some(_) => return Err(VfsError::NotDir),
+                None => return Err(VfsError::NotFound),
+            }
+        }
+        self.overlay.insert(path, OverlayEntry::Socket(id));
+        Ok(())
+    }
+
+    /// The socket id named by `path`: `Ok(None)` for a non-socket name.
+    pub fn socket_id(&self, cwd: &str, raw: &str) -> Result<Option<u64>, VfsError> {
+        let path = Self::normalize_path(cwd, raw)?;
+        match self.lookup_entry(&path) {
+            Some(OverlayEntry::Socket(id)) => Ok(Some(*id)),
+            Some(_) => Ok(None),
+            None => Err(VfsError::NotFound),
+        }
     }
 
     /// Check that replacing `path` with `len` bytes stays within the delta quota.
@@ -478,6 +519,7 @@ impl VfsState {
         match self.lookup_entry(&path) {
             Some(OverlayEntry::File(buf)) => Ok(Arc::clone(buf)),
             Some(OverlayEntry::Dir) => Err(VfsError::IsDir),
+            Some(OverlayEntry::Socket(_)) => Err(VfsError::IsSocket),
             Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
         }
     }
@@ -508,6 +550,10 @@ impl VfsState {
                 if let Some(charge) = self.charges.remove(&path) {
                     self.delta_bytes -= charge;
                 }
+                self.overlay.insert(path, OverlayEntry::Whiteout);
+                Ok(())
+            }
+            Some(OverlayEntry::Socket(_)) => {
                 self.overlay.insert(path, OverlayEntry::Whiteout);
                 Ok(())
             }
@@ -575,7 +621,9 @@ impl VfsState {
             return Err(VfsError::InvalidPath);
         }
         match (is_dir, dst) {
-            (true, Some(OverlayEntry::File(_))) => return Err(VfsError::NotDir),
+            (true, Some(OverlayEntry::File(_) | OverlayEntry::Socket(_))) => {
+                return Err(VfsError::NotDir);
+            }
             (false, Some(OverlayEntry::Dir)) => return Err(VfsError::IsDir),
             (_, Some(OverlayEntry::Dir)) if !self.descendants(&new).is_empty() => {
                 return Err(VfsError::NotEmpty);
@@ -679,6 +727,8 @@ impl VfsState {
                         });
                     }
                 }
+                // Socket inodes name live kernel objects: not workspace content.
+                OverlayEntry::Socket(_) => {}
                 OverlayEntry::Whiteout => {
                     if prev.is_some() {
                         diff.push(VfsDiffEntry {

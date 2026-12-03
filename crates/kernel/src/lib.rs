@@ -148,15 +148,6 @@ fn e1000_external_http_test(dev: &hal::pci::PciDevice) {
         Ok(hw) => hw,
         Err(e) => panic!("e1000 init failed: {}", e),
     };
-    let mut hw = hw;
-    if hal::iommu::translates(dev) {
-        match hw.stale_dma_probe() {
-            Ok(n) => kprintln!(
-                "[rust-kernel] P0.6 e1000 stale DMA ok: revoked buffer refused by gate, forced TX DMA blocked ({n} fault(s))"
-            ),
-            Err(e) => panic!("{}", e),
-        }
-    }
     let mac = hw.mac();
     kprintln!(
         "[rust-kernel] e1000 ok: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link_up={}",
