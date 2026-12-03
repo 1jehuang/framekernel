@@ -666,6 +666,39 @@ impl ProcessContext {
         Ok(end)
     }
 
+    /// `buffered_write` reading the `len` source bytes directly from user
+    /// memory at `user_ptr`. On `EFAULT` the file is left unchanged.
+    fn buffered_write_from_user(
+        &mut self,
+        path: &str,
+        offset: usize,
+        user_ptr: u64,
+        len: usize,
+    ) -> Result<usize, i64> {
+        // Establish the buffer (and quota) with an empty write at `offset`.
+        let old_len = {
+            self.buffered_write(path, 0, &[])?;
+            self.wbuf.as_ref().map_or(0, |(_, b)| b.len())
+        };
+        let end = offset.checked_add(len).ok_or(-EINVAL)?;
+        if end > old_len {
+            self.vfs
+                .check_write_quota("/", path, end)
+                .map_err(|e| e.to_errno())?;
+        }
+        let (_, buf) = self.wbuf.as_mut().ok_or(-EBADF)?;
+        if end > buf.len() {
+            buf.resize(end, 0);
+        }
+        if let Err(e) = uaccess::copy_from_user(user_ptr, &mut buf[offset..end]) {
+            // Never leave a zero-filled extension behind a failed write.
+            buf.truncate(old_len);
+            return Err(e);
+        }
+        crate::stats::add(crate::stats::Ctr::WriteBytes, len as u64);
+        Ok(end)
+    }
+
     /// Close an open FD.
     pub fn close_fd(&mut self, fd: usize) -> Result<(), i64> {
         let slot = self.fds.get_mut(fd).ok_or(-EBADF)?;
@@ -911,6 +944,25 @@ impl ProcessContext {
         };
         let len = (count as usize).min(cap);
         self.fault_in_range(buf_ptr, len);
+        if let Some(Some(FdEntry::File {
+            path,
+            offset,
+            writable: true,
+        })) = self.fds.get(fd as usize).cloned()
+        {
+            // Zero-bounce fast path: user bytes go straight into the buffer.
+            return match self.buffered_write_from_user(&path, offset, buf_ptr, len) {
+                Ok(end) => {
+                    self.fds[fd as usize] = Some(FdEntry::File {
+                        path,
+                        offset: end,
+                        writable: true,
+                    });
+                    len as i64
+                }
+                Err(e) => e,
+            };
+        }
         let mut kbuf = alloc::vec![0u8; len];
         if let Err(e) = uaccess::copy_from_user(buf_ptr, &mut kbuf) {
             return e;

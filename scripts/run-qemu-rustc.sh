@@ -33,7 +33,7 @@ SERIAL_LOG="$RUN_DIR/qemu-rustc.serial.log"
 set +e
 timeout "${QEMU_TIMEOUT_SECONDS:-$wall}" qemu-system-x86_64 \
   -machine q35 -enable-kvm -cpu host \
-  -smp 2 -m "$ram" \
+  -smp 2 -m "$ram" ${RUSTC_QEMU_PREALLOC:+-mem-prealloc} \
   -nographic -serial stdio -monitor none \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
   -drive format=raw,file=fat:rw:"$ESP" \
