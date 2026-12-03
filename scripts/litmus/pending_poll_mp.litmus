@@ -1,0 +1,8 @@
+X86 pending_poll_mp
+"Waiter::pending/answer on a would-be initiator spinning for the lock. P0 = initiator A: clear PTE, publish REQ_GEN (XCHG). P1 = initiator B with interrupts off: poll REQ_GEN (SeqCst load = MOV), on a new generation flush + re-walk, ack. Forbidden: B answers the new generation with a stale walk."
+{ pte=1; gen=0; }
+ P0             | P1            ;
+ MOV [pte],$0   | MOV EAX,[gen] ;
+ MOV EAX,$1     | MOV EBX,[pte] ;
+ XCHG [gen],EAX |               ;
+exists (1:EAX=1 /\ 1:EBX=1)

@@ -1,0 +1,7 @@
+# litmus file -> expected herd7 x86tso observation
+shootdown_mp Never
+shootdown_mp_mut Sometimes
+register_sb Never
+register_sb_mut Sometimes
+free_after_ack_lb Never
+pending_poll_mp Never

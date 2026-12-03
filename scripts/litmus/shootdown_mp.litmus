@@ -1,0 +1,9 @@
+X86 shootdown_mp
+"tlb::shootdown vs tlb::respond. P0 = initiator: clear PTE (plain store), publish REQ_GEN (SeqCst store = XCHG), poll ACK (Acquire = MOV). P1 = responder IPI: read REQ_GEN, flush, re-walk PTE (modelled as a load of pte after the flush), ACK = the generation it read (Release = MOV). Forbidden: responder sees the new generation or the initiator sees the ack, yet the re-walk returns the stale PTE."
+{ pte=1; gen=0; ack=0; }
+ P0             | P1            ;
+ MOV [pte],$0   | MOV EAX,[gen] ;
+ MOV EAX,$1     | MOV EBX,[pte] ;
+ XCHG [gen],EAX | MOV [ack],EAX  ;
+ MOV EBX,[ack]  |               ;
+exists (1:EAX=1 /\ 1:EBX=1 \/ 0:EBX=1 /\ 1:EBX=1)

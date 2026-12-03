@@ -889,11 +889,74 @@ These supersede the "dealloc of a DMA-mapped frame", "fail-open", "no AMD-Vi",
   tables only after `tlb::flush_all_cpus` is acknowledged; otherwise the tree is
   leaked. The QEMU arena teardown still reclaims with 0 leaks.
 - *Metal (dove run 9, 85f99d6, c7i.metal-24xl, legacy BIOS):* `P0 TLB shootdown
-  ok: acked by 95 APs`, no IOMMU faults, all 4 scripted workloads pass. But the
-  BIOS ACPI exposes no DMAR, so NVMe/ENA (0a:00.0, 1d:00.0, 32:00.0) run
-  `DMA untranslated (dev mode)`: **IOMMU enforcement is not exercised on metal**.
-  Every x86 `.metal` type in us-east-1 is legacy-BIOS only (EC2 rejected a UEFI
-  AMI). af6e133's ACPI signature dump will confirm whether DMAR is absent; probing
-  VT-d hardware without a DMAR table is not attempted (unsafe, unspecified). No interrupt remapping or
+  ok: acked by 95 APs`, no IOMMU faults, all 4 scripted workloads pass. NVMe/ENA
+  ran `DMA untranslated (dev mode)` because boot-bios never passed the RSDP to
+  the kernel, so the DMAR was not found. **Correction (dove run 11):** the DMAR
+  exists on BIOS metal: 8 VT-d units (0x9e7fc000 .. 0xfaffc000), none
+  INCLUDE_PCI_ALL. HEAD then panicked `device not covered by any remapping
+  unit`: NVMe 0c:00.0 sits behind 06:01.0 -> 07:00.0 -> 08:00.3 and ENA 32:00.0
+  behind 08:05.1, but the matcher only compared the scope's first hop.
+  *Fix:* `dmar::DeviceScope` keeps the whole path; `resolve` walks hops through
+  bridge secondary buses (`BridgeLookup`, read from PCI config 0x0C/0x18 on hw);
+  sub-hierarchy scopes cover the bridge and every bus in
+  secondary..subordinate, endpoint scopes match exactly. Host tests use a
+  synthetic 8-unit c7i DMAR with these bridge paths
+  (`c7i_metal_devices_behind_pcie_switches_are_covered`,
+  `multi_hop_endpoint_scope_resolves_through_bridges`,
+  `include_all_still_catches_unclaimed_devices`). An uncovered device is now
+  fail-closed (NVMe logs `disabled ... no bus mastering`, no panic). **IOMMU
+  enforcement on metal awaits dove's acceptance run on this commit.** No interrupt remapping or
   ATS/PASID. `hal` can still forge frames (`from_raw`).
 - The P0 box stays unchecked.
+
+### x86-TSO litmus tests and six more unsafe modules (December 3, 2026)
+
+**x86-TSO (herd7 7.56.3, `x86tso.cat`).** `scripts/run-litmus.sh` (step 5/5 of
+`verify-unsafe.sh`) runs `scripts/litmus/*.litmus`, which mirror the shootdown's
+cross-CPU accesses. Each run must match `expect.txt`, and every safety test has a
+mutated twin that must be reachable, so no test passes vacuously:
+
+| Test | Mirrors | Result | Mutation (must be reachable) |
+|---|---|---|---|
+| `shootdown_mp` | PTE clear, then `REQ_GEN` SeqCst store (XCHG), then ACK poll; responder reads gen, re-walks, acks the gen it read | stale walk after gen/ack observed: **Never** | `shootdown_mp_mut`: publish before PTE clear, **Sometimes** |
+| `register_sb` | `register_cpu`: `ONLINE` SeqCst store (XCHG) then flush, vs. initiator PTE clear + XCHG + `is_target` load | initiator skips the AP while it walks stale: **Never** | `register_sb_mut`: `ONLINE` with Release (plain MOV), **Sometimes**. The SeqCst store is load-bearing |
+| `pending_poll_mp` | `Waiter::pending` poll by a would-be initiator | **Never** | (same shape as `shootdown_mp_mut`) |
+| `free_after_ack_lb` | frame reuse after ack vs. an in-flight read through the old mapping | **Never** | n/a (load buffering is forbidden by TSO) |
+
+No ordering bug was found. Assumptions: (a) LLVM lowers a Rust SeqCst store to
+`XCHG` on x86_64 and Acquire/Release to plain `MOV`. (b) The TLB is not a memory
+location in `x86tso.cat`, so flush-before-ack is covered by the Kani `tlb` harnesses
+and the litmus tests cover only memory ordering. (c) A page walk is modelled as an
+ordinary load after the flush. IPI delivery ordering relative to prior stores
+(SDM: a `WRMSR` to the x2APIC ICR is not serializing) is not relied on, because
+responders read `REQ_GEN` after taking the IPI and the poll loop covers late delivery.
+
+**Boar's demand-fault fast path (`paging`):** `map_4k_*` skips the shootdown only
+when the replaced PTE was not present. This is sound because x86 never caches
+not-present entries (SDM 4.10.2). A present-to-present change, an unmap or a
+permission downgrade must still flush. This is reviewed, not proved.
+
+**Ledger: 9 to 3 unproved modules.** The unsafe code in `pci`, `lapic`, `smp`,
+`rng`, `trap` and `serial` is now driven by generic, pure protocol code that the
+harnesses call directly. Kani cannot execute the raw asm/MMIO primitives
+themselves, which remain trusted:
+
+| Harness | Property |
+|---|---|
+| `pci::proofs::prove_probe_bar_restores_and_sizes` | BAR sizing writes all-ones only with decode off, touches only command/BAR dwords, restores both exactly and returns the true size. **Found a bug:** a 64-bit BAR of exactly 4 GiB was reported unimplemented. Fixed. |
+| `pci::proofs::prove_assign_bar_decode_off_and_preserves_flags` | BAR programming happens with decode off; type bits are kept; only Memory Space is newly enabled |
+| `pci::proofs::prove_msix_enable_only_sets_enable_and_mask` | Against an arbitrary (malicious) capability list: terminates, makes at most one write, and that write only sets MSI-X Enable + Function Mask |
+| `pci::proofs::prove_config_address_injective` | CONFIG_ADDRESS is injective and sets no reserved bits (dev/func are now masked) |
+| `lapic::proofs::prove_detect_never_leaves_x2apic` | `IA32_APIC_BASE` is never written with EXTD cleared, and EN is set afterwards |
+| `lapic::proofs::prove_register_access_in_bounds` | xAPIC MMIO stays in the 4 KiB page and is aligned; x2APIC uses only MSRs 0x800..=0x83F |
+| `lapic::proofs::prove_ipi_icr_ordering` | xAPIC writes ICR high before ICR low (the trigger); x2APIC does a single ICR write |
+| `smp::proofs::prove_boot_page_consistent` | Every absolute operand in the AP trampoline machine code points at the right mailbox slot; code and mailbox do not overlap; GDTR/GDT descriptors are valid; SIPI vector is correct. CR3 above 4 GiB is now refused instead of silently truncated. |
+| `smp::proofs::prove_ap_stack_top_in_allocation` | Each AP stack top is 16-aligned and inside its allocation |
+| `rng::proofs::prove_rdrand_use_is_guarded_and_bounded` | RDRAND only runs if CPUID advertises it, at most 8 tries, and a CF=0 value never leaks (entropy quality is out of scope) |
+| `trap::proofs::prove_interrupt_gate_encoding` | Handler address round-trips; selector is the production ring-0 64-bit CS; gate is present with DPL 0, interrupt type and IST <= 7 |
+| `trap::proofs::prove_tss_descriptor_encoding` | TSS base/limit round-trip, type 0x89, size 104, I/O bitmap past the limit (no user port I/O) |
+| `serial::proofs::prove_spcr_window_sound` / `prove_pci_and_cmdline_window_sound` | Any UART accepted from SPCR, PCI or the command line has an in-window, aligned, non-straddling, overflow-free register window. **Hardening:** SPCR dword access on a byte-stride UART is clamped to byte access. |
+
+Still `UNPROVED` in the ledger: `e1000` (QEMU-only), `lib` (COM1/`isa-debug-exit`
+port I/O, no logic) and `syscall` (naked entry/exit asm; selector/RFLAGS logic is
+proved in `privilege`).

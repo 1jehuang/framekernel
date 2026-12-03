@@ -635,6 +635,17 @@ mod hw {
                         d.include_all,
                         u.nfr
                     );
+                    for sc in d.scopes() {
+                        let n = (sc.path_len as usize).min(crate::dmar::MAX_PATH);
+                        crate::kprintln!(
+                            "[rust-kernel] IOMMU:   unit {i} scope kind={} start_bus={:02x} path={:02x?} -> {:?}",
+                            sc.kind,
+                            sc.bus,
+                            &sc.path[..n],
+                            sc.resolve(&PciBridges)
+                                .map(|t| (t, PciBridges.bridge(t.0, t.1, t.2)))
+                        );
+                    }
                     st.units[i] = Some(u);
                 }
                 Err(e) => crate::kprintln!(
@@ -864,6 +875,22 @@ mod hw {
         }
     }
 
+    /// Live config-space bridge lookup for DMAR device-scope path walks.
+    struct PciBridges;
+    use crate::dmar::BridgeLookup as _;
+    impl crate::dmar::BridgeLookup for PciBridges {
+        fn bridge(&self, bus: u8, dev: u8, func: u8) -> Option<(u8, u8)> {
+            if crate::pci::read_config(bus, dev, func, 0x00) & 0xFFFF == 0xFFFF {
+                return None;
+            }
+            if (crate::pci::read_config(bus, dev, func, 0x0C) >> 16) & 0x7F != 1 {
+                return None;
+            }
+            let v = crate::pci::read_config(bus, dev, func, 0x18);
+            Some((((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8))
+        }
+    }
+
     fn amd_attach(st: &mut State, dev: &PciDevice, sid: u16) -> Result<bool, &'static str> {
         let info = st.ivrs.ok_or("IOMMU: missing IVRS")?;
         let ui = info
@@ -992,7 +1019,7 @@ mod hw {
         }
         let info = st.dmar.ok_or("IOMMU: missing DMAR")?;
         let ui = info
-            .unit_for(dev.bus, dev.dev, dev.func)
+            .unit_for_with(&PciBridges, dev.bus, dev.dev, dev.func)
             .ok_or("IOMMU: device not covered by any remapping unit")?;
         let unit = st.units[ui].ok_or("IOMMU: device's remapping unit failed to initialize")?;
         let slot = st
@@ -1009,7 +1036,7 @@ mod hw {
         for r in info.rmrrs() {
             if r.scopes()
                 .iter()
-                .any(|s| s.matches(dev.bus, dev.dev, dev.func))
+                .any(|s| s.covers(&PciBridges, dev.bus, dev.dev, dev.func))
             {
                 let mut a = r.base & !(PAGE - 1);
                 while a <= r.limit {

@@ -1,0 +1,7 @@
+X86 free_after_ack_lb
+"Frame reuse after ack. P0 = initiator: read ACK, then reuse the freed frame (write new tenant data). P1 = responder: a read through the old translation (in-flight copy), then ACK. Forbidden: ack observed and the old-translation read sees the new tenant's data."
+{ frame=0; ack=0; }
+ P0             | P1              ;
+ MOV EAX,[ack]  | MOV EBX,[frame] ;
+ MOV [frame],$2 | MOV [ack],$1    ;
+exists (0:EAX=1 /\ 1:EBX=2)

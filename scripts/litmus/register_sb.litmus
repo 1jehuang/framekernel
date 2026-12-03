@@ -1,0 +1,9 @@
+X86 register_sb
+"tlb::register_cpu vs a concurrent shootdown. P0 = initiator: clear PTE, publish REQ_GEN (XCHG), read ONLINE[c] (is_target, SeqCst load). P1 = registering AP: ONLINE=true (SeqCst store = XCHG), flush, then walk the PTE. Forbidden: initiator skips the AP (ONLINE=0) while the AP still walks the stale PTE."
+{ pte=1; gen=0; online=0; }
+ P0             | P1               ;
+ MOV [pte],$0   | MOV EAX,$1       ;
+ MOV EAX,$1     | XCHG [online],EAX ;
+ XCHG [gen],EAX | MOV EBX,[pte]    ;
+ MOV EBX,[online] |                ;
+exists (0:EBX=0 /\ 1:EBX=1)

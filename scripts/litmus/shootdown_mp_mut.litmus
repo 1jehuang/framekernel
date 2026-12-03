@@ -1,0 +1,9 @@
+X86 shootdown_mp_mut
+"MUTATION of shootdown_mp: the initiator publishes REQ_GEN before clearing the PTE. herd7 must report a responder that saw the new generation re-walking the stale PTE (Sometimes). The TLB itself is not a memory location in x86tso.cat; flush-before-ack is covered by the Kani tlb harnesses."
+{ pte=1; gen=0; ack=0; }
+ P0             | P1            ;
+ MOV EAX,$1     | MOV EAX,[gen] ;
+ XCHG [gen],EAX | MOV EBX,[pte] ;
+ MOV [pte],$0   | MOV [ack],EAX ;
+ MOV EBX,[ack]  |               ;
+exists (1:EAX=1 /\ 1:EBX=1)

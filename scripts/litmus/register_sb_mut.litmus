@@ -1,0 +1,9 @@
+X86 register_sb_mut
+"MUTATION of register_sb: ONLINE published with a Release (plain MOV) store instead of SeqCst. herd7 must report the stale walk as reachable (Sometimes), showing the SeqCst store is load-bearing."
+{ pte=1; gen=0; online=0; }
+ P0             | P1              ;
+ MOV [pte],$0   | MOV [online],$1 ;
+ MOV EAX,$1     | MOV EBX,[pte]   ;
+ XCHG [gen],EAX |                 ;
+ MOV EBX,[online] |               ;
+exists (0:EBX=0 /\ 1:EBX=1)

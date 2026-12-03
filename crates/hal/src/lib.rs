@@ -36,21 +36,45 @@ pub mod e1000;
 pub mod ena;
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod heap_guard_selftest;
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
+    allow(dead_code)
+)]
 pub mod iommu;
 pub mod ivrs;
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
+    allow(dead_code)
+)]
 pub mod lapic;
 pub mod mitigation;
 pub mod mm;
 pub mod nvme;
 pub mod paging;
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
+    allow(dead_code)
+)]
 pub mod pci;
 pub mod privilege;
 pub mod proofs;
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
+    allow(dead_code)
+)]
 pub mod rng;
 pub mod serial;
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
+    allow(dead_code)
+)]
 pub mod smp;
 pub mod syscall;
 pub mod tlb;
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
+    allow(dead_code)
+)]
 pub mod trap;
 pub mod uaccess;
 

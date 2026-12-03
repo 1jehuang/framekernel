@@ -520,8 +520,22 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 info.bar0_phys,
                 info.max_queue_entries,
             );
+            // Fail closed, never panic: an IOMMU refusal (device not covered
+            // by any remapping unit, unit failed) leaves bus mastering off
+            // and the controller unused.
+            let serial = match hal::nvme::selftest(dev) {
+                Ok(s) => s,
+                Err(e) => {
+                    kprintln!(
+                        "[rust-kernel] NVMe {:02x}:{:02x}.{} disabled: {e} (fail-closed, no bus mastering)",
+                        dev.bus,
+                        dev.dev,
+                        dev.func
+                    );
+                    continue;
+                }
+            };
             nvme_found = true;
-            let serial = hal::nvme::selftest(dev).expect("NVMe Identify/R/W selftest failed");
             let serial_str = core::str::from_utf8(&serial).unwrap_or("?").trim();
             kprintln!("[rust-kernel] NVMe DMA R/W ok: serial=\"{serial_str}\"");
 
