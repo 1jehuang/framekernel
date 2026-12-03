@@ -1520,7 +1520,8 @@ mod proofs {
     }
 
     /// @proves_module:iommu
-    /// The ownership ledger never lets two domains own one frame.
+    /// The ownership ledger never lets two domains own one frame, and stays
+    /// sorted (strictly increasing frame numbers) after any grant/revoke mix.
     #[kani::proof]
     #[kani::unwind(5)]
     fn prove_ledger_exclusive() {
@@ -1534,6 +1535,12 @@ mod proofs {
             } else {
                 let _ = l.revoke(did, p);
             }
+        }
+        // The sorted ledger (2ed7587) stays strictly increasing, which is
+        // what makes its binary-search lookups exact.
+        assert!(l.len <= 3);
+        for i in 1..l.len {
+            assert!(l.pfn[i - 1] < l.pfn[i]);
         }
         let d1: u16 = kani::any();
         let d2: u16 = kani::any();

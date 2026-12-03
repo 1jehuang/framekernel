@@ -178,8 +178,10 @@ const MAX_DMA_PINS: usize = 2;
 /// Hash buckets for the O(1) unpinned fast path (power of two).
 #[cfg(not(kani))]
 const PIN_BUCKETS: usize = 1024;
+// Kani: one bucket, so every frame in the proofs collides and the per-bucket
+// counts (not just distinct buckets) are what `is_dma_pinned` relies on.
 #[cfg(kani)]
-const PIN_BUCKETS: usize = 4;
+const PIN_BUCKETS: usize = 1;
 
 #[inline]
 fn pin_bucket(addr: u64) -> usize {

@@ -882,12 +882,12 @@ pub fn create_user_pml4() -> Option<u64> {
 }
 
 /// PML4 entry `i` of a fresh user root copied from kernel root entry `k`:
-/// the kernel half (256..511) and the BIOS-only low identity slot 0 are
-/// shared supervisor-only (USER cleared, so Ring 3 can never reach them), and
-/// the user slots 1..255 start empty.
+/// the kernel half (256..511) is shared supervisor-only (USER cleared, so
+/// Ring 3 can never reach it), and the whole lower half 0..255 (user space
+/// since USER_MIN = 0x10000, 4f54950) starts empty.
 #[inline]
 pub const fn user_root_entry(i: usize, k: u64) -> u64 {
-    if i == 0 || i >= crate::phys::KERNEL_HALF_SLOT {
+    if i >= crate::phys::KERNEL_HALF_SLOT {
         k & !FLAG_USER
     } else {
         0
@@ -1921,8 +1921,8 @@ mod mapping_proofs {
     /// @proves_module:paging
     /// Production `user_root_entry` (every slot of `create_user_pml4`): for
     /// any kernel root, a fresh user root has no USER bit in the kernel half
-    /// (PML4[256..511]) or the low identity slot 0, so Ring 3 can never reach
-    /// a kernel mapping through it, and the user slots 1..255 start empty.
+    /// (PML4[256..511]), so Ring 3 can never reach a kernel mapping through
+    /// it, and the user half 0..255 starts empty (no kernel entry leaks in).
     /// Kernel-half entries are otherwise shared bit-for-bit.
     #[kani::proof]
     fn prove_user_root_kernel_half_supervisor_only() {
@@ -1930,7 +1930,7 @@ mod mapping_proofs {
         kani::assume(i < 512);
         let k: u64 = kani::any();
         let e = super::user_root_entry(i, k);
-        if i == 0 || i >= 256 {
+        if i >= 256 {
             assert!(e & FLAG_USER == 0);
             assert!(e == k & !FLAG_USER);
         } else {

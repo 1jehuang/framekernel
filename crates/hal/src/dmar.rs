@@ -4,9 +4,24 @@
 //! Firmware tables are untrusted input: arbitrary bytes never panic, never read
 //! outside the slice and never record more than the fixed capacities below.
 
+#[cfg(not(kani))]
 pub const MAX_DRHD: usize = 8;
+/// Proof bound: smaller capacity keeps CBMC tractable; every capacity check
+/// uses the same constant, so the bounds argument is structural.
+#[cfg(kani)]
+pub const MAX_DRHD: usize = 2;
+#[cfg(not(kani))]
 pub const MAX_SCOPES: usize = 16;
+/// Proof bound: smaller capacity keeps CBMC tractable; every capacity check
+/// uses the same constant, so the bounds argument is structural.
+#[cfg(kani)]
+pub const MAX_SCOPES: usize = 2;
+#[cfg(not(kani))]
 pub const MAX_RMRR: usize = 8;
+/// Proof bound: smaller capacity keeps CBMC tractable; every capacity check
+/// uses the same constant, so the bounds argument is structural.
+#[cfg(kani)]
+pub const MAX_RMRR: usize = 2;
 /// Device-scope path hops kept (PCIe switch trees on `.metal` use 2-4).
 pub const MAX_PATH: usize = 6;
 
@@ -490,12 +505,15 @@ mod proofs {
 
     /// @proves_module:dmar
     /// The production DMAR parser is panic-free on arbitrary firmware bytes
-    /// (48-byte prefix plus 16 structure bytes), stays within capacity, and
-    /// only records page-aligned non-zero remapping register bases.
+    /// (48-byte prefix plus 24 structure bytes: enough for a DRHD carrying one
+    /// 1-hop device scope), stays within capacity, and only records page-aligned
+    /// non-zero remapping register bases. Under Kani the table capacities are
+    /// 2 (see `MAX_DRHD`); the 64-byte/8-scope-slot version stopped finishing
+    /// once scopes grew a 6-hop path (dbdad85: >2 h, previously 715 s).
     #[kani::proof]
     #[kani::unwind(8)]
     fn prove_dmar_parser_panic_free_and_bounded() {
-        let mut buf: [u8; 64] = kani::any();
+        let mut buf: [u8; 72] = kani::any();
         buf[0..4].copy_from_slice(b"DMAR");
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
@@ -505,6 +523,31 @@ mod proofs {
             for u in info.units() {
                 assert!(u.reg_base != 0 && u.reg_base & 0xfff == 0);
                 assert!(u.scope_count <= MAX_SCOPES);
+                for sc in u.scopes() {
+                    assert!(sc.path_len as usize <= MAX_PATH && sc.path_len >= 1);
+                }
+            }
+        }
+    }
+
+    /// @proves_module:dmar
+    /// Device-scope parsing alone, at production path length (MAX_PATH = 6): any 16 scope
+    /// bytes yield at most `MAX_SCOPES` scopes with 1..=MAX_PATH hops, and
+    /// device/function fields are masked to 5/3 bits.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_dmar_scope_parser_bounded() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let mut out = Drhd::EMPTY.scopes;
+        let n = parse_scopes(&buf[..len], &mut out);
+        assert!(n <= MAX_SCOPES);
+        for sc in &out[..n] {
+            let h = sc.path_len as usize;
+            assert!(h >= 1 && h <= MAX_PATH);
+            for &(d, f) in &sc.path[..h] {
+                assert!(d < 32 && f < 8);
             }
         }
     }
