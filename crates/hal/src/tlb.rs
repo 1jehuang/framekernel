@@ -219,6 +219,11 @@ mod hw {
     }
 
     pub(super) fn flush_all() {
+        exec(super::plan_all(caps()));
+    }
+
+    /// Toggle CR4.PGE: invalidates every TLB entry on this CPU.
+    fn cr4_pge_toggle() {
         // SAFETY: Toggling CR4.PGE invalidates every TLB entry on this CPU,
         // including global pages and all PCIDs (SDM 4.10.4.1); it has no
         // other architectural effect when PGE is restored.
@@ -248,6 +253,87 @@ mod hw {
     pub(super) fn invlpg(va: u64) {
         // SAFETY: `invlpg` only invalidates a TLB entry.
         unsafe { asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) };
+    }
+
+    fn cpuid7_ebx() -> u32 {
+        let (max, ebx): (u32, u64);
+        // SAFETY: CPUID is unprivileged and side-effect free; RBX is saved
+        // and restored around it because LLVM may reserve it.
+        unsafe {
+            asm!("xchg rbx, {t:r}", "cpuid", "xchg rbx, {t:r}", t = out(reg) _,
+                inout("eax") 0u32 => max, inout("ecx") 0u32 => _, lateout("edx") _,
+                options(nomem, nostack));
+        }
+        if max < 7 {
+            return 0;
+        }
+        // SAFETY: as above; leaf 7 exists (max >= 7).
+        unsafe {
+            asm!("xchg rbx, {t:r}", "cpuid", "xchg rbx, {t:r}", t = out(reg) ebx,
+                inout("eax") 7u32 => _, inout("ecx") 0u32 => _, lateout("edx") _,
+                options(nomem, nostack));
+        }
+        ebx as u32
+    }
+
+    /// 0 = not probed, else 1 | (invpcid << 1).
+    static INVPCID_CAP: AtomicU32 = AtomicU32::new(0);
+
+    /// INVPCID support (cached CPUID.07H:EBX[10]) and live CR4.PCIDE.
+    pub(super) fn caps() -> super::FlushCaps {
+        let mut c = INVPCID_CAP.load(Ordering::Relaxed);
+        if c == 0 {
+            c = 1 | (((cpuid7_ebx() >> 10) & 1) << 1);
+            INVPCID_CAP.store(c, Ordering::Relaxed);
+        }
+        let cr4: u64;
+        // SAFETY: reading CR4 has no side effects.
+        unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+        super::FlushCaps {
+            invpcid: c & 2 != 0,
+            pcide: cr4 & (1 << 17) != 0,
+        }
+    }
+
+    /// The PCID in CR3[11:0] (0 when PCIDE is off).
+    pub(super) fn current_pcid() -> u16 {
+        let cr3: u64;
+        // SAFETY: reading CR3 has no side effects.
+        unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+        (cr3 & 0xfff) as u16
+    }
+
+    fn invpcid(kind: u64, pcid: u16, va: u64) {
+        let desc: [u64; 2] = [pcid as u64, va];
+        // SAFETY: only reached for plans from `plan_*`, which emit INVPCID
+        // only when CPUID reports it, with PCID <= 0xfff, a canonical VA for
+        // type 0, and PCIDE=1 for types 0/1 (proved in `pcid_proofs`), so no
+        // #GP. INVPCID only invalidates TLB/paging-structure caches.
+        unsafe {
+            asm!("invpcid {}, [{}]", in(reg) kind, in(reg) desc.as_ptr(),
+                options(nostack, preserves_flags, readonly));
+        }
+    }
+
+    pub(super) fn exec(op: super::FlushOp) {
+        use super::FlushOp::*;
+        match op {
+            Invlpg(va) => invlpg(va),
+            InvpcidAddr { pcid, va } => invpcid(0, pcid, va),
+            InvpcidCtx(pcid) => invpcid(1, pcid, 0),
+            InvpcidAll => invpcid(2, 0, 0),
+            InvpcidAllNonGlobal => invpcid(3, 0, 0),
+            Cr3Reload => {
+                // SAFETY: rewriting CR3 with its own value (bit 63 clear)
+                // keeps the same root and PCID and only drops non-global
+                // translations of the current PCID.
+                unsafe {
+                    asm!("mov {t}, cr3", "mov cr3, {t}", t = out(reg) _,
+                        options(nostack, preserves_flags));
+                }
+            }
+            Cr4PgeToggle => cr4_pge_toggle(),
+        }
     }
 
     /// Run `f` with interrupts disabled, restoring the previous IF.
@@ -286,8 +372,12 @@ impl Initiator for X86 {
             && (!self.user_only || USER_CPU[cpu].load(Ordering::SeqCst))
     }
     fn local_flush(&mut self, va: u64) {
+        // KPTI: `invlpg` only reaches the current PCID, so also flush the
+        // partner (kernel <-> user) PCID's entry for `va`.
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-        hw::invlpg(va);
+        for op in plan_local_dual(hw::caps(), va, hw::current_pcid()) {
+            hw::exec(op);
+        }
         let _ = va;
     }
     fn publish(&mut self, generation: u64) {
@@ -502,6 +592,310 @@ pub fn pinned_usercopy<R>(f: impl FnOnce() -> R) -> R {
     });
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     f()
+}
+
+/// Local flush primitives available on this CPU.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FlushCaps {
+    /// CPUID.07H:EBX[10].
+    pub invpcid: bool,
+    /// CR4.PCIDE (bit 17).
+    pub pcide: bool,
+}
+
+/// One local TLB invalidation instruction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FlushOp {
+    /// `invlpg`: `va` in the current PCID, plus a global entry for `va`.
+    Invlpg(u64),
+    /// INVPCID type 0: non-global `va` in `pcid`.
+    InvpcidAddr { pcid: u16, va: u64 },
+    /// INVPCID type 1: every non-global entry of `pcid`.
+    InvpcidCtx(u16),
+    /// INVPCID type 2: everything, globals included.
+    InvpcidAll,
+    /// INVPCID type 3: every non-global entry of every PCID.
+    InvpcidAllNonGlobal,
+    /// `mov cr3, cr3` (bit 63 clear): non-global entries of the current PCID.
+    Cr3Reload,
+    /// CR4.PGE toggle: everything, every PCID.
+    Cr4PgeToggle,
+}
+
+/// KPTI pairs: the user PCID is the kernel PCID with this bit set (Linux's
+/// convention), so a CPU always knows the partner of its current PCID.
+pub const KPTI_USER_PCID_BIT: u16 = 1 << 11;
+const PCID_MAX: u16 = 0xfff;
+
+fn canonical(va: u64) -> bool {
+    (((va as i64) << 16) >> 16) as u64 == va
+}
+
+/// Invalidate non-global `va` in `pcid` (`current` is the PCID in CR3).
+/// Never emits an instruction that would #GP on `c`; over-flushes instead.
+pub fn plan_addr(c: FlushCaps, pcid: u16, va: u64, current: u16) -> FlushOp {
+    if !c.pcide || pcid == current {
+        FlushOp::Invlpg(va)
+    } else if c.invpcid && pcid <= PCID_MAX && canonical(va) {
+        FlushOp::InvpcidAddr { pcid, va }
+    } else {
+        FlushOp::Cr4PgeToggle
+    }
+}
+
+/// Invalidate every non-global entry of `pcid`.
+pub fn plan_ctx(c: FlushCaps, pcid: u16, current: u16) -> FlushOp {
+    if !c.pcide {
+        FlushOp::Cr3Reload
+    } else if c.invpcid && pcid <= PCID_MAX {
+        FlushOp::InvpcidCtx(pcid)
+    } else if pcid == current {
+        FlushOp::Cr3Reload
+    } else {
+        FlushOp::Cr4PgeToggle
+    }
+}
+
+/// Invalidate every non-global entry of every PCID (all user mappings).
+pub fn plan_all_nonglobal(c: FlushCaps) -> FlushOp {
+    if c.invpcid {
+        FlushOp::InvpcidAllNonGlobal
+    } else if c.pcide {
+        FlushOp::Cr4PgeToggle
+    } else {
+        FlushOp::Cr3Reload
+    }
+}
+
+/// Invalidate everything, globals and every PCID (the shootdown responder).
+pub fn plan_all(c: FlushCaps) -> FlushOp {
+    if c.invpcid {
+        FlushOp::InvpcidAll
+    } else {
+        FlushOp::Cr4PgeToggle
+    }
+}
+
+/// Initiator's local flush of `va`: the current PCID and its KPTI partner.
+pub fn plan_local_dual(c: FlushCaps, va: u64, current: u16) -> [FlushOp; 2] {
+    [
+        plan_addr(c, current, va, current),
+        plan_addr(c, current ^ KPTI_USER_PCID_BIT, va, current),
+    ]
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+fn run_local(op: impl FnOnce(FlushCaps, u16) -> FlushOp) {
+    let c = hw::caps();
+    hw::exec(op(c, hw::current_pcid()));
+}
+
+/// Local: drop every non-global entry of `pcid` on this CPU.
+pub fn invpcid_single_ctx(pcid: u16) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    run_local(|c, cur| plan_ctx(c, pcid, cur));
+    let _ = pcid;
+}
+
+/// Local: drop non-global `va` in `pcid` on this CPU.
+pub fn invpcid_addr(pcid: u16, va: u64) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    run_local(|c, cur| plan_addr(c, pcid, va, cur));
+    let _ = (pcid, va);
+}
+
+/// Local: drop every user (non-global) translation of every PCID.
+pub fn flush_user_pcid_all() {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    run_local(|c, _| plan_all_nonglobal(c));
+}
+
+/// Local: drop everything, globals included.
+pub fn invpcid_all() {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    run_local(|c, _| plan_all(c));
+}
+
+/// SDM model shared by host tests and Kani: does `op`, run with `c` and CR3
+/// PCID `current`, invalidate a cached entry (`pcid`, `va`, `global`)?
+/// Second result: is `op` legal on `c` (no #GP / #UD)?
+#[cfg(any(test, kani))]
+fn model(
+    op: FlushOp,
+    c: FlushCaps,
+    current: u16,
+    pcid: u16,
+    va: u64,
+    global: bool,
+) -> (bool, bool) {
+    use FlushOp::*;
+    let pc = if c.pcide { pcid } else { 0 };
+    let cur = if c.pcide { current } else { 0 };
+    match op {
+        Invlpg(v) => (v == va && (global || pc == cur), true),
+        InvpcidAddr { pcid: p, va: v } => (
+            v == va && p == pc && !global,
+            c.invpcid && c.pcide && p <= PCID_MAX && canonical(v),
+        ),
+        InvpcidCtx(p) => (p == pc && !global, c.invpcid && c.pcide && p <= PCID_MAX),
+        InvpcidAll => (true, c.invpcid),
+        InvpcidAllNonGlobal => (!global, c.invpcid),
+        Cr3Reload => (!global && pc == cur, true),
+        Cr4PgeToggle => (true, true),
+    }
+}
+
+#[cfg(test)]
+mod pcid_tests {
+    use super::*;
+    const ALL_CAPS: [FlushCaps; 4] = [
+        FlushCaps {
+            invpcid: false,
+            pcide: false,
+        },
+        FlushCaps {
+            invpcid: false,
+            pcide: true,
+        },
+        FlushCaps {
+            invpcid: true,
+            pcide: false,
+        },
+        FlushCaps {
+            invpcid: true,
+            pcide: true,
+        },
+    ];
+
+    #[test]
+    fn prefers_invpcid_and_falls_back() {
+        let full = FlushCaps {
+            invpcid: true,
+            pcide: true,
+        };
+        let nopcid = FlushCaps {
+            invpcid: false,
+            pcide: true,
+        };
+        let k = 5;
+        let u = k | KPTI_USER_PCID_BIT;
+        assert_eq!(
+            plan_addr(full, u, 0x4000, k),
+            FlushOp::InvpcidAddr {
+                pcid: u,
+                va: 0x4000
+            }
+        );
+        assert_eq!(plan_addr(nopcid, u, 0x4000, k), FlushOp::Cr4PgeToggle);
+        assert_eq!(plan_ctx(full, u, k), FlushOp::InvpcidCtx(u));
+        assert_eq!(plan_ctx(nopcid, k, k), FlushOp::Cr3Reload);
+        assert_eq!(plan_all(full), FlushOp::InvpcidAll);
+        assert_eq!(plan_all(nopcid), FlushOp::Cr4PgeToggle);
+        assert_eq!(plan_all_nonglobal(full), FlushOp::InvpcidAllNonGlobal);
+        assert_eq!(plan_all_nonglobal(ALL_CAPS[0]), FlushOp::Cr3Reload);
+        // Non-canonical VA would #GP under INVPCID type 0.
+        assert_eq!(
+            plan_addr(full, u, 0x8000_0000_0000, k),
+            FlushOp::Cr4PgeToggle
+        );
+    }
+
+    #[test]
+    fn dual_flush_hits_both_kpti_pcids() {
+        for c in ALL_CAPS {
+            for k in [0u16, 1, 7, 0x7ff] {
+                for cur in [k, k | KPTI_USER_PCID_BIT] {
+                    let ops = plan_local_dual(c, 0x7000_1000, cur);
+                    for p in [k, k | KPTI_USER_PCID_BIT] {
+                        for g in [false, true] {
+                            assert!(ops.iter().all(|&o| model(o, c, cur, p, 0x7000_1000, g).1));
+                            assert!(
+                                ops.iter().any(|&o| model(o, c, cur, p, 0x7000_1000, g).0),
+                                "{c:?} cur={cur} pcid={p} global={g}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn responder_flush_covers_every_pcid_and_global() {
+        for c in ALL_CAPS {
+            for p in [0u16, 3, 0x803, 0xfff] {
+                for g in [false, true] {
+                    assert_eq!(model(plan_all(c), c, 0, p, 0x1000, g), (true, true));
+                    let ng = model(plan_all_nonglobal(c), c, 0, p, 0x1000, g);
+                    assert!(ng.1 && (g || ng.0));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod pcid_proofs {
+    use super::*;
+
+    fn any_caps() -> FlushCaps {
+        FlushCaps {
+            invpcid: kani::any(),
+            pcide: kani::any(),
+        }
+    }
+
+    /// @proves_module:tlb
+    /// `plan_addr` is legal and invalidates non-global (`pcid`, `va`).
+    #[kani::proof]
+    fn prove_plan_addr_sound() {
+        let c = any_caps();
+        let (pcid, va, cur): (u16, u64, u16) = (kani::any(), kani::any(), kani::any());
+        kani::assume(cur <= PCID_MAX);
+        let (hit, legal) = model(plan_addr(c, pcid, va, cur), c, cur, pcid, va, false);
+        assert!(legal && hit);
+    }
+
+    /// @proves_module:tlb
+    /// `plan_ctx` is legal and invalidates every non-global entry of `pcid`.
+    #[kani::proof]
+    fn prove_plan_ctx_sound() {
+        let c = any_caps();
+        let (pcid, va, cur): (u16, u64, u16) = (kani::any(), kani::any(), kani::any());
+        kani::assume(cur <= PCID_MAX && pcid <= PCID_MAX);
+        let (hit, legal) = model(plan_ctx(c, pcid, cur), c, cur, pcid, va, false);
+        assert!(legal && hit);
+    }
+
+    /// @proves_module:tlb
+    /// The responder's flush and the all-user flush are legal and complete.
+    #[kani::proof]
+    fn prove_plan_all_sound() {
+        let c = any_caps();
+        let (pcid, va, cur, g): (u16, u64, u16, bool) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        kani::assume(cur <= PCID_MAX);
+        assert_eq!(model(plan_all(c), c, cur, pcid, va, g), (true, true));
+        let (hit, legal) = model(plan_all_nonglobal(c), c, cur, pcid, va, g);
+        assert!(legal && (g || hit));
+    }
+
+    /// @proves_module:tlb
+    /// KPTI: the initiator's local flush invalidates `va` in both the current
+    /// PCID and its partner, global or not, without illegal instructions.
+    #[kani::proof]
+    fn prove_local_dual_covers_kpti_pair() {
+        let c = any_caps();
+        let (va, cur, g, user): (u64, u16, bool, bool) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        kani::assume(cur <= PCID_MAX);
+        let p = if user { cur ^ KPTI_USER_PCID_BIT } else { cur };
+        let ops = plan_local_dual(c, va, cur);
+        let a = model(ops[0], c, cur, p, va, g);
+        let b = model(ops[1], c, cur, p, va, g);
+        assert!(a.1 && b.1);
+        assert!(a.0 || b.0);
+    }
 }
 
 /// Guest selftest: a shootdown reaches and is acknowledged by every AP.
