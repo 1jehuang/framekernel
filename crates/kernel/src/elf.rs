@@ -173,7 +173,7 @@ pub fn load_elf64_with_args<I: Image + ?Sized>(
 /// read-only segments map zero-copy from the cross-tenant page cache.
 /// Linux `AT_PHDR`: `PT_PHDR`'s address if present, else the first
 /// `PT_LOAD`'s load address (`p_vaddr - p_offset`) plus `e_phoff`, biased.
-fn phdr_vaddr<I: Image + ?Sized>(
+pub(crate) fn phdr_vaddr<I: Image + ?Sized>(
     image: &I,
     phoff: usize,
     phentsize: usize,
@@ -182,6 +182,7 @@ fn phdr_vaddr<I: Image + ?Sized>(
 ) -> u64 {
     let ph = |i: usize| {
         let o = phoff.checked_add(i.checked_mul(phentsize)?)?;
+        o.checked_add(24)?;
         Some((
             read_u32(image, o)?,
             read_u64(image, o + 8)?,
@@ -204,13 +205,32 @@ fn phdr_vaddr<I: Image + ?Sized>(
         .wrapping_add(bias)
 }
 
-fn load_elf64_shared<I: Image + ?Sized>(
-    image: &I,
-    shared: Option<&FileRef>,
-    argv: &[&str],
-    envp: &[&str],
-    at_base_override: Option<u64>,
-) -> Result<LoadedElf, &'static str> {
+/// Validated ELF64 file header fields used by the loader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ehdr {
+    pub entry_rip: u64,
+    pub phoff: usize,
+    pub phentsize: usize,
+    pub phnum: usize,
+    pub load_bias: u64,
+}
+
+/// A validated `PT_LOAD` program header (bias applied). Invariants proven in
+/// `kani_proofs`: `[p_offset, p_offset + p_filesz)` lies inside the image,
+/// `p_filesz <= p_memsz != 0`, `[p_vaddr, p_vaddr + p_memsz)` is a valid user
+/// range (so page rounding cannot overflow) and the flags are not W+X.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoadPhdr {
+    pub p_offset: usize,
+    pub p_vaddr: u64,
+    pub p_filesz: usize,
+    pub p_memsz: u64,
+    pub writable: bool,
+    pub flags: PageFlags,
+}
+
+/// Parse and validate the ELF64 header. Pure: no allocation, no mapping.
+pub(crate) fn parse_ehdr<I: Image + ?Sized>(image: &I) -> Result<Ehdr, &'static str> {
     let id = ident(image).ok_or("invalid ELF magic")?;
     if id[0..4] != ELF_MAGIC {
         return Err("invalid ELF magic");
@@ -228,75 +248,123 @@ fn load_elf64_shared<I: Image + ?Sized>(
     if machine != EM_X86_64 {
         return Err("ELF is not x86_64");
     }
-
     let entry_rip = read_u64(image, 24)
         .ok_or("missing e_entry")?
         .wrapping_add(load_bias);
     let phoff = read_u64(image, 32).ok_or("missing e_phoff")? as usize;
     let phentsize = read_u16(image, 54).ok_or("missing e_phentsize")? as usize;
     let phnum = read_u16(image, 56).ok_or("missing e_phnum")? as usize;
-
     if phentsize < 56 || phnum == 0 {
         return Err("invalid ELF program header table");
     }
     if !uaccess::is_valid_user_range(entry_rip, 1) {
         return Err("ELF entry outside user range");
     }
+    Ok(Ehdr {
+        entry_rip,
+        phoff,
+        phentsize,
+        phnum,
+        load_bias,
+    })
+}
+
+/// Read program header `i` and validate it if it is a non-empty `PT_LOAD`.
+/// `Ok(None)` for other types or `p_memsz == 0`. Pure and overflow-free.
+pub(crate) fn read_load_phdr<I: Image + ?Sized>(
+    image: &I,
+    phoff: usize,
+    phentsize: usize,
+    i: usize,
+    load_bias: u64,
+) -> Result<Option<LoadPhdr>, &'static str> {
+    let off = i
+        .checked_mul(phentsize)
+        .and_then(|d| phoff.checked_add(d))
+        .filter(|o| o.checked_add(56).is_some())
+        .ok_or("program header offset overflow")?;
+    let p_type = read_u32(image, off).ok_or("truncated phdr")?;
+    if p_type != PT_LOAD {
+        return Ok(None);
+    }
+    let p_flags = read_u32(image, off + 4).ok_or("truncated p_flags")?;
+    let p_offset = read_u64(image, off + 8).ok_or("truncated p_offset")? as usize;
+    let p_vaddr = read_u64(image, off + 16)
+        .ok_or("truncated p_vaddr")?
+        .wrapping_add(load_bias);
+    let p_filesz = read_u64(image, off + 32).ok_or("truncated p_filesz")? as usize;
+    let p_memsz = read_u64(image, off + 40).ok_or("truncated p_memsz")?;
+    if p_memsz == 0 {
+        return Ok(None);
+    }
+    if (p_filesz as u64) > p_memsz {
+        return Err("ELF p_filesz > p_memsz");
+    }
+    if p_offset
+        .checked_add(p_filesz)
+        .is_none_or(|e| e > image.len())
+    {
+        return Err("ELF segment out of file bounds");
+    }
+    if usize::try_from(p_memsz).is_err() || !uaccess::is_valid_user_range(p_vaddr, p_memsz as usize)
+    {
+        return Err("ELF segment outside user range");
+    }
+    let writable = (p_flags & PF_W) != 0;
+    let mut raw_flags = FLAG_PRESENT | FLAG_USER;
+    if writable {
+        raw_flags |= FLAG_WRITABLE;
+    }
+    if (p_flags & PF_X) == 0 {
+        raw_flags |= FLAG_NO_EXECUTE;
+    }
+    let flags = PageFlags(raw_flags);
+    if flags.is_wx_violation() {
+        return Err("ELF PT_LOAD violates W^X");
+    }
+    Ok(Some(LoadPhdr {
+        p_offset,
+        p_vaddr,
+        p_filesz,
+        p_memsz,
+        writable,
+        flags,
+    }))
+}
+
+fn load_elf64_shared<I: Image + ?Sized>(
+    image: &I,
+    shared: Option<&FileRef>,
+    argv: &[&str],
+    envp: &[&str],
+    at_base_override: Option<u64>,
+) -> Result<LoadedElf, &'static str> {
+    let Ehdr {
+        entry_rip,
+        phoff,
+        phentsize,
+        phnum,
+        load_bias,
+    } = parse_ehdr(image)?;
 
     let mut mapped_pages = Vec::new();
     let mut file_segs = Vec::new();
 
     for i in 0..phnum {
-        let off = phoff
-            .checked_add(i * phentsize)
-            .ok_or("program header offset overflow")?;
-        let p_type = read_u32(image, off).ok_or("truncated phdr")?;
-        if p_type != PT_LOAD {
+        let Some(LoadPhdr {
+            p_offset,
+            p_vaddr,
+            p_filesz,
+            p_memsz,
+            writable,
+            flags,
+        }) = read_load_phdr(image, phoff, phentsize, i, load_bias)?
+        else {
             continue;
-        }
-        let p_flags = read_u32(image, off + 4).ok_or("truncated p_flags")?;
-        let p_offset = read_u64(image, off + 8).ok_or("truncated p_offset")? as usize;
-        let p_vaddr = read_u64(image, off + 16)
-            .ok_or("truncated p_vaddr")?
-            .wrapping_add(load_bias);
-        let p_filesz = read_u64(image, off + 32).ok_or("truncated p_filesz")? as usize;
-        let p_memsz = read_u64(image, off + 40).ok_or("truncated p_memsz")?;
-
-        if p_memsz == 0 {
-            continue;
-        }
-        if (p_filesz as u64) > p_memsz {
-            return Err("ELF p_filesz > p_memsz");
-        }
-        if p_offset
-            .checked_add(p_filesz)
-            .is_none_or(|e| e > image.len())
-        {
-            return Err("ELF segment out of file bounds");
-        }
-        if !uaccess::is_valid_user_range(p_vaddr, p_memsz as usize) {
-            return Err("ELF segment outside user range");
-        }
-
-        let writable = (p_flags & PF_W) != 0;
-        let executable = (p_flags & PF_X) != 0;
-        let mut raw_flags = FLAG_PRESENT | FLAG_USER;
-        if writable {
-            raw_flags |= FLAG_WRITABLE;
-        }
-        if !executable {
-            raw_flags |= FLAG_NO_EXECUTE;
-        }
-        let flags = PageFlags(raw_flags);
-        if flags.is_wx_violation() {
-            return Err("ELF PT_LOAD violates W^X");
-        }
+        };
 
         let start_page = p_vaddr & !(PAGE_SIZE - 1);
-        let end_vaddr = p_vaddr
-            .checked_add(p_memsz)
-            .ok_or("segment vaddr overflow")?;
-        let end_page = (end_vaddr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let end_page = (p_vaddr + p_memsz + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
 
         let mut page = start_page;
         if map_ro_segment_shared(
@@ -796,5 +864,46 @@ mod parse_interp_tests {
         img[54..56].copy_from_slice(&56u16.to_le_bytes());
         img[56..58].copy_from_slice(&1u16.to_le_bytes());
         assert_eq!(parse_interp(&img), None);
+    }
+}
+
+/// P3.1: the ELF header/program-header validators that `load_elf64*` runs
+/// before touching page tables never panic on arbitrary bytes, and every
+/// accepted `PT_LOAD` satisfies the bounds the mapping loop relies on.
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_elf_ehdr_parse_panic_free() {
+        let buf: [u8; 72] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Ok(h) = parse_ehdr(&buf[..len]) {
+            assert!(len >= 64);
+            assert!(h.phentsize >= 56 && h.phnum >= 1);
+            assert!(uaccess::is_valid_user_range(h.entry_rip, 1));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_elf_load_phdr_panic_free_and_bounded() {
+        let buf: [u8; 64] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let img = &buf[..len];
+        let bias = if kani::any() { 0 } else { PIE_LOAD_BASE };
+        let r = read_load_phdr(img, kani::any(), kani::any(), kani::any(), bias);
+        if let Ok(Some(p)) = r {
+            assert!(p.p_offset + p.p_filesz <= len);
+            assert!(p.p_memsz != 0 && p.p_filesz as u64 <= p.p_memsz);
+            assert!(uaccess::is_valid_user_range(p.p_vaddr, p.p_memsz as usize));
+            // Page rounding in the loader cannot overflow.
+            assert!(p.p_vaddr.checked_add(p.p_memsz + PAGE_SIZE - 1).is_some());
+            assert!(!p.flags.is_wx_violation());
+        }
     }
 }

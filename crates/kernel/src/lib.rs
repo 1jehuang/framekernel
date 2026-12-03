@@ -37,6 +37,8 @@ pub mod vfs;
 
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(fuzzing)]
+pub mod fuzz_api;
 
 use alloc::boxed::Box;
 use alloc::string::String;

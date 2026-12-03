@@ -375,3 +375,35 @@ mod tests {
         assert_eq!(&*vfs.read_file("/", "/etc/motd").unwrap(), b"rust-kernel");
     }
 }
+
+/// P3.1: USTAR header field decoders never panic on arbitrary header bytes.
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(13)]
+    fn prove_tar_parse_octal_panic_free_and_bounded() {
+        let f: [u8; 12] = kani::any();
+        assert!(parse_octal(&f) < 1usize << 36);
+    }
+
+    /// Symbolic name/prefix heads and magic; the rest of the header is zero.
+    #[kani::proof]
+    #[kani::unwind(160)]
+    fn prove_tar_archive_path_panic_free_and_contained() {
+        let mut hdr = [0u8; 512];
+        let name: [u8; 6] = kani::any();
+        let prefix: [u8; 3] = kani::any();
+        hdr[..6].copy_from_slice(&name);
+        hdr[345..348].copy_from_slice(&prefix);
+        if kani::any() {
+            hdr[257..265].copy_from_slice(b"ustar\x0000");
+        }
+        if let Ok(p) = archive_path(&hdr) {
+            assert!(p.is_empty() || p.starts_with('/'));
+            assert!(!p.split('/').any(|c| c == ".."));
+        }
+    }
+}

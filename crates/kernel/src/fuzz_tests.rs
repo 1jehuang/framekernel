@@ -168,3 +168,107 @@ fn fuzz_net_parsers_never_panic() {
     }
     let _ = String::from("fuzz-complete");
 }
+
+#[test]
+fn fuzz_ustar_mount_never_panics_and_stays_in_quota() {
+    use crate::tarfs;
+    let mut rng = FuzzRng::new(0x7A20_0001);
+    let seed = tarfs::build_ustar(&[("bin/sh", b"#!x"), ("a/b/c.txt", b"hello world")]);
+    for iter in 0..2_000 {
+        let mut tar = seed.clone();
+        // Mutate a few bytes, biased towards header fields.
+        for _ in 0..1 + (rng.next_u64() % 8) {
+            let i = if iter % 2 == 0 {
+                (rng.next_u64() as usize) % 512
+            } else {
+                (rng.next_u64() as usize) % tar.len()
+            };
+            tar[i] = rng.next_u64() as u8;
+        }
+        let cut = (rng.next_u64() as usize) % (tar.len() + 1);
+        let mut vfs = CowVfs::new(4096);
+        let _ = tarfs::mount_tar(&mut vfs, &tar[..cut]);
+        assert!(vfs.delta_bytes() <= 4096);
+        let mut vfs = CowVfs::new(4096);
+        let n = tar.len().div_ceil(512);
+        let _ = tarfs::mount_tar_from_nvme(
+            |lba, s| {
+                let o = lba as usize * 512;
+                let e = (o + 512).min(tar.len());
+                s.fill(0);
+                s[..e - o].copy_from_slice(&tar[o..e]);
+                Ok(())
+            },
+            0,
+            n,
+            &mut vfs,
+        );
+    }
+}
+
+#[test]
+fn fuzz_snapshot_image_decode_never_panics() {
+    use crate::snapshot_image::SnapImage;
+    let mut rng = FuzzRng::new(0x5A4D_0003);
+    let mut buf = [0u8; 512];
+    for iter in 0..4_000 {
+        let len = (rng.next_u64() as usize) % buf.len();
+        rng.fill_bytes(&mut buf[..len]);
+        if iter % 2 == 0 && len >= 8 {
+            buf[..8].copy_from_slice(b"RKSNAP\0\x03");
+            // Small counts so the body parser is reached.
+            for b in buf[8..len.min(64)].iter_mut() {
+                *b &= 0x03;
+            }
+        }
+        let _ = SnapImage::decode(&buf[..len]);
+    }
+}
+
+/// Regression (P3.1): a program header table placed at the very top of the
+/// address space used to overflow `off + 8` in `phdr_vaddr` / the loader.
+#[test]
+fn elf_phdr_offset_at_usize_max_is_rejected_not_panicking() {
+    let mut img = [0u8; 128];
+    img[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    img[16] = 2; // ET_EXEC
+    img[18] = 62; // x86_64
+    img[24..32].copy_from_slice(&0x40_0000u64.to_le_bytes());
+    img[32..40].copy_from_slice(&(u64::MAX - 4).to_le_bytes()); // e_phoff
+    img[54] = 56;
+    img[56] = 1;
+    assert!(elf::load_elf64(&img[..]).is_err());
+    assert_eq!(elf::parse_interp(&img[..]), None);
+    for phoff in [u64::MAX - 60, u64::MAX - 20, u64::MAX] {
+        assert!(elf::read_load_phdr(&img[..], phoff as usize, 56, 0, 0).is_err());
+    }
+    let _ = elf::phdr_vaddr(&img[..], (u64::MAX - 4) as usize, 56, 1, 0);
+}
+
+#[test]
+fn fuzz_elf_structured_phdrs_never_panic() {
+    let mut rng = FuzzRng::new(0xE1F6_4002);
+    let mut img = [0u8; 256];
+    for _ in 0..4_000 {
+        rng.fill_bytes(&mut img);
+        img[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        img[16] = 2 + (rng.next_u64() % 2) as u8;
+        img[17] = 0;
+        img[18..20].copy_from_slice(&62u16.to_le_bytes());
+        img[32..40].copy_from_slice(&64u64.to_le_bytes());
+        img[54..56].copy_from_slice(&56u16.to_le_bytes());
+        img[56..58].copy_from_slice(&(1 + rng.next_u64() % 3).to_le_bytes()[..2]);
+        let ph = elf::parse_ehdr(&img[..]);
+        if let Ok(h) = ph {
+            for i in 0..h.phnum {
+                if let Ok(Some(p)) =
+                    elf::read_load_phdr(&img[..], h.phoff, h.phentsize, i, h.load_bias)
+                {
+                    assert!(p.p_offset + p.p_filesz <= img.len());
+                    assert!(p.p_filesz as u64 <= p.p_memsz);
+                }
+            }
+        }
+        let _ = elf::parse_interp(&img[..]);
+    }
+}

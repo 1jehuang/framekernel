@@ -1,0 +1,36 @@
+[package]
+name = "kernel-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kernel = { path = ".." }
+
+# Standalone: not a member of the kernel workspace.
+[workspace]
+
+[[bin]]
+name = "elf"
+path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tar"
+path = "fuzz_targets/tar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_image"
+path = "fuzz_targets/snapshot_image.rs"
+test = false
+doc = false
+bench = false

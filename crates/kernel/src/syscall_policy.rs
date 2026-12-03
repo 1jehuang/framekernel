@@ -505,3 +505,14 @@ mod tests {
         }
     }
 }
+
+/// P3.1: classifying any 64-bit syscall number never panics.
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod kani_p31 {
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn prove_classify_total_on_any_nr() {
+        let _ = super::classify(kani::any());
+    }
+}
