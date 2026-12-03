@@ -500,46 +500,11 @@ impl VfsState {
     /// Linux errno parity: an empty path is ENOENT and any component longer
     /// than `NAME_MAX` is ENAMETOOLONG, even if a later `..` would cancel it.
     pub fn normalize_path(cwd: &str, raw: &str) -> Result<String, VfsError> {
-        if raw.is_empty() {
-            return Err(VfsError::NotFound);
-        }
-        if raw.contains('\0') {
-            return Err(VfsError::InvalidPath);
-        }
-        if raw.split('/').any(|seg| seg.len() > NAME_MAX) {
-            return Err(VfsError::NameTooLong);
-        }
-        let mut parts: Vec<&str> = Vec::new();
-        if !raw.starts_with('/') {
-            for seg in cwd.split('/') {
-                if !seg.is_empty() && seg != "." {
-                    if seg == ".." {
-                        parts.pop();
-                    } else {
-                        parts.push(seg);
-                    }
-                }
-            }
-        }
-        for seg in raw.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." {
-                parts.pop();
-            } else {
-                parts.push(seg);
-            }
-        }
-        if parts.is_empty() {
-            return Ok(String::from("/"));
-        }
-        let mut out = String::new();
-        for p in parts {
-            out.push('/');
-            out.push_str(p);
-        }
-        Ok(out)
+        let mut out = alloc::vec![0u8; cwd.len() + raw.len() + 2];
+        let n = normalize_bytes(cwd.as_bytes(), raw.as_bytes(), &mut out)?;
+        out.truncate(n);
+        // Only whole `/`-delimited components of valid UTF-8 were copied.
+        String::from_utf8(out).map_err(|_| VfsError::InvalidPath)
     }
 
     fn lookup_in_layer<'a>(mut cur: Option<&'a VfsLayer>, path: &str) -> Option<&'a OverlayEntry> {
@@ -1608,6 +1573,72 @@ mod tests {
     }
 }
 
+/// Byte-level core of `normalize_path` (production code; the Kani harness
+/// `prove_normalize_path_contained` targets it directly). Writes the
+/// canonical absolute form of `raw` resolved against `cwd` into
+/// `out[..n]` and returns `n`: components are appended as `/name`, `..`
+/// truncates back to the previous `/` and clamps at the root, so the result
+/// can never name anything above `/`. `out` must hold
+/// `cwd.len() + raw.len() + 2` bytes; a shorter buffer is `EINVAL`, never a
+/// panic. Fixed buffer, no allocation: cheap on the syscall hot path and
+/// tractable for CBMC.
+pub(crate) fn normalize_bytes(cwd: &[u8], raw: &[u8], out: &mut [u8]) -> Result<usize, VfsError> {
+    if raw.is_empty() {
+        return Err(VfsError::NotFound);
+    }
+    if raw.contains(&0) {
+        return Err(VfsError::InvalidPath);
+    }
+    if out.len() < cwd.len() + raw.len() + 2 {
+        return Err(VfsError::InvalidPath);
+    }
+    let mut n = 0;
+    if raw[0] != b'/' {
+        n = push_components(cwd, out, n, false)?;
+    }
+    n = push_components(raw, out, n, true)?;
+    if n == 0 {
+        out[0] = b'/';
+        n = 1;
+    }
+    Ok(n)
+}
+
+fn push_components(
+    path: &[u8],
+    out: &mut [u8],
+    mut n: usize,
+    check_len: bool,
+) -> Result<usize, VfsError> {
+    let mut start = 0;
+    let mut i = 0;
+    while i <= path.len() {
+        if i == path.len() || path[i] == b'/' {
+            let len = i - start;
+            if check_len && len > NAME_MAX {
+                return Err(VfsError::NameTooLong);
+            }
+            let dot = len >= 1 && path[start] == b'.';
+            if len == 2 && dot && path[start + 1] == b'.' {
+                while n > 0 && out[n - 1] != b'/' {
+                    n -= 1;
+                }
+                n = n.saturating_sub(1);
+            } else if len != 0 && !(len == 1 && dot) {
+                if n + 1 + len > out.len() {
+                    return Err(VfsError::InvalidPath);
+                }
+                out[n] = b'/';
+                out[n + 1..n + 1 + len].copy_from_slice(&path[start..i]);
+                n += 1 + len;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    Ok(n)
+}
+
 /// Shared containment oracle for the host exhaustive test and the Kani
 /// harness. Both call the production `VfsState::normalize_path`.
 #[cfg(any(test, kani))]
@@ -1665,15 +1696,19 @@ mod proof_support {
 
 #[cfg(kani)]
 mod kani_proofs {
-    /// Proof (P1.1): for every raw path of up to 6 arbitrary bytes drawn from
-    /// the hostile alphabet `/ . a \0` and every canonical base among `/`,
-    /// `/w`, `/w/a`, production `normalize_path` yields a canonical absolute
-    /// path that cannot name anything above the tenant root, is idempotent,
-    /// and keeps `..`-free relative `*at` lookups under their dirfd.
+    use crate::mounts::{is_normalized_bytes, is_under_bytes};
+
+    /// Proof (P1.1): for every raw path of up to 6 bytes over the hostile
+    /// alphabet `/ . a \0` and every canonical base among `/`, `/w`, `/w/a`
+    /// (cwd or dirfd path), the production core `normalize_bytes` either
+    /// fails with the Linux errno class or yields a path satisfying
+    /// `mounts::is_normalized_bytes` (absolute, no empty/`.`/`..` component,
+    /// so nothing above the tenant root), and a relative path without `..`
+    /// stays `is_under_bytes` its base. Composes with the mount-table proofs.
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(14)]
     fn prove_normalize_path_contained() {
-        const N: usize = 5;
+        const N: usize = 6;
         let len: usize = kani::any();
         kani::assume(len <= N);
         let mut bytes = [0u8; N];
@@ -1682,12 +1717,37 @@ mod kani_proofs {
             kani::assume(c == b'/' || c == b'.' || c == b'a' || c == 0);
             *b = c;
         }
-        let raw = core::str::from_utf8(&bytes[..len]).unwrap();
-        let base = match kani::any::<u8>() % 3 {
-            0 => "/",
-            1 => "/w",
-            _ => "/w/a",
+        let raw = &bytes[..len];
+        let base: &[u8] = match kani::any::<u8>() % 3 {
+            0 => b"/",
+            1 => b"/w",
+            _ => b"/w/a",
         };
-        super::proof_support::check_normalize(base, raw, false);
+        let mut buf = [0u8; 4 + N + 2];
+        match super::normalize_bytes(base, raw, &mut buf) {
+            Ok(n) => {
+                let out = &buf[..n];
+                assert!(is_normalized_bytes(out));
+                let mut dotdot = false;
+                let mut i = 0;
+                while i + 1 < len {
+                    if raw[i] == b'.'
+                        && raw[i + 1] == b'.'
+                        && (i == 0 || raw[i - 1] == b'/')
+                        && (i + 2 == len || raw[i + 2] == b'/')
+                    {
+                        dotdot = true;
+                    }
+                    i += 1;
+                }
+                if len > 0 && raw[0] != b'/' && !dotdot {
+                    assert!(is_under_bytes(out, base));
+                }
+            }
+            Err(e) => assert!(
+                (len == 0 && e == super::VfsError::NotFound)
+                    || (raw.contains(&0) && e == super::VfsError::InvalidPath)
+            ),
+        }
     }
 }

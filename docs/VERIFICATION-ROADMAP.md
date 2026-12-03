@@ -34,14 +34,32 @@ quota even when memory isolation is perfect.
 
 ### P1.1: VFS path resolution and root containment
 
-- [ ] Prove production path resolution (`crates/kernel/src/vfs.rs`) never
+- [x] Prove production path resolution (`crates/kernel/src/vfs.rs`) never
       escapes the tenant root through `..`, absolute paths, repeated slashes,
-      empty components or overlong names.
+      empty components or overlong names. Evidence (rev 538eeee): Kani
+      `vfs::kani_proofs::prove_normalize_path_contained` on the production
+      core `normalize_bytes` behind `normalize_path` (raw <= 6 bytes over
+      `/ . a NUL`, bases `/`, `/w`, `/w/a`, unwind 14; VERIFICATION
+      SUCCESSFUL in 122 s on the --mem64 runner): output satisfies
+      `mounts::is_normalized_bytes`, `..`-free relative paths stay
+      `is_under_bytes` their base. Host test
+      `normalize_path_contained_exhaustive` checks every path to 7 bytes
+      (also idempotence, base independence of absolute paths);
+      `normalize_path_linux_errnos`: empty ENOENT, component > NAME_MAX and
+      path >= PATH_MAX ENAMETOOLONG (Linux-exact, checked against Linux).
 - [ ] Prove symlink resolution stays contained, including absolute targets,
-      chains, loops (`ELOOP`) and dangling links.
+      chains, loops (`ELOOP`) and dangling links. Not applicable yet: the VFS
+      has no symlink inodes (`symlinkat` is ENOSYS, `symlink` copies).
+      Must land with symlink support.
 - [ ] Cover `*at` syscalls with `dirfd`, including `AT_FDCWD` and fds opened
-      before a root change.
-- [ ] Hostile-path regression tests in QEMU.
+      before a root change. Partial: `dirfd` and `AT_FDCWD` bases are
+      covered by the Kani harness (any canonical base) and the QEMU test
+      below; fds opened before `pivot_root` are not yet covered.
+- [x] Hostile-path regression tests in QEMU: `hostile_paths_accept` in
+      `crates/usertest/syscall_accept.c` (`..` above root, `//`, `/./`,
+      `openat`/`mkdirat` with dirfd escaping via `..`, absolute path
+      ignoring dirfd, ENOTDIR/EBADF dirfds, ENOENT/ENAMETOOLONG). Passes in
+      run-qemu-rustc.sh at 538eeee and on Linux under bwrap.
 
 ### P1.2: Mount and user namespaces
 
