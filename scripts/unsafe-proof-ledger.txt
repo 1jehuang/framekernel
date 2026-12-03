@@ -6,4 +6,4 @@
 # Remove the line once a real harness lands.
 e1000: QEMU-only NIC (run-qemu-net.sh); MMIO/DMA ring code has no harness. Never probed on AWS (ENA). Out of P0 metal scope; E1000::init refuses when CPUID.1:ECX[31] (hypervisor) is clear, so it cannot run on bare metal.
 lib: four asm instructions (out/in/hlt) on constant ports COM1 0x3F8..0x3FD and isa-debug-exit 0xF4; no data-dependent logic to prove. Trusted.
-syscall: naked entry/exit asm, MSR writes, handler transmute; Kani cannot model asm. Return-state logic proved (plan_sysret, privilege.rs); asm text audited by host tests (frame layout, pop/push mirror, stack switch, GPR scrub), not proved.
+syscall: naked entry/exit asm, MSR writes, handler transmute; Kani cannot model asm. Return-state logic proved (plan_sysret, privilege.rs); asm text audited by host tests (frame layout, pop/push mirror, stack switch, GPR scrub), not proved. Since a2f1b6b also XSAVE64/vzeroupper/XRSTOR64 (FXSAVE64 fallback) on a 64-byte-aligned 1024-byte FxState with RBP frame anchor, and enter_user_trampoline XRSTOR64 of an initial image (XSTATE_BV=3); the instruction semantics are trusted, the XCR0 choice is proved in xstate.

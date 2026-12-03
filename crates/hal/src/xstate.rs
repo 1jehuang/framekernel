@@ -66,14 +66,12 @@ pub fn init_cpu(bsp: bool) {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
     use core::sync::atomic::Ordering;
     let xcr0 = if bsp {
-        // SAFETY: CPUID leaves 1 and 0xD are architectural; leaf 0xD is only
-        // queried after leaf 1 reports XSAVE (checked by plan_xcr0 on its ECX).
-        let l1 = unsafe { __cpuid(1) };
+        // CPUID leaf 0xD is only queried after leaf 1 reports XSAVE.
+        let l1 = __cpuid(1);
         if l1.ecx & (1 << 26) == 0 {
             return;
         }
-        // SAFETY: as above, XSAVE is reported so leaf 0xD is valid.
-        let (d0, d2) = unsafe { (__cpuid_count(0xD, 0), __cpuid_count(0xD, 2)) };
+        let (d0, d2) = (__cpuid_count(0xD, 0), __cpuid_count(0xD, 2));
         let area = core::mem::size_of::<crate::syscall::FxState>();
         let Some(x) = plan_xcr0(l1.ecx, d0.eax, d2.eax, d2.ebx, area) else {
             return;
@@ -106,8 +104,8 @@ pub fn init_cpu(bsp: bool) {
         );
     }
     if bsp {
-        // SAFETY: CPUID 0xD.0 EBX now reports the area size for the new XCR0.
-        let need = unsafe { __cpuid_count(0xD, 0) }.ebx as usize;
+        // CPUID 0xD.0 EBX now reports the area size for the new XCR0.
+        let need = __cpuid_count(0xD, 0).ebx as usize;
         assert!(need <= core::mem::size_of::<crate::syscall::FxState>());
         XSAVE_ON.store(1, Ordering::Release);
     }
@@ -135,5 +133,29 @@ mod tests {
         assert_eq!(plan_xcr0(ECX, 0x2e7, 256, 576, 1024), Some(XCR0_MANAGED));
         assert_eq!(XSAVE_AVX_OFFSET as usize + 256, XSAVE_AVX_BYTES);
         assert!(XSAVE_AVX_BYTES <= core::mem::size_of::<crate::syscall::FxState>());
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// @proves_module:xstate
+    /// For any CPUID values, `init_cpu` only ever programs XCR0 = x87|SSE|AVX
+    /// (never AVX-512 or other components), only when CPUID advertises XSAVE,
+    /// AVX and all three components, and only when the AVX component lies
+    /// inside the 1024-byte `FxState` save area that entry asm uses.
+    #[kani::proof]
+    fn prove_xcr0_plan_is_supported_and_fits_save_area() {
+        let (ecx, d0, d2a, d2b): (u32, u32, u32, u32) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        let area = core::mem::size_of::<crate::syscall::FxState>();
+        if let Some(x) = plan_xcr0(ecx, d0, d2a, d2b, area) {
+            assert!(x == 0b111);
+            assert!(ecx & (1 << 26) != 0 && ecx & (1 << 28) != 0);
+            assert!(d0 & 0b111 == 0b111);
+            assert!(d2b as usize == 576 && d2b as usize + d2a as usize <= area);
+            assert!(XSAVE_HEADER_OFFSET + 64 <= area);
+        }
     }
 }
