@@ -16,3 +16,6 @@ kernel = { path = "../kernel" }
 
 [features]
 workload-bench = ["kernel/workload-bench"]
+# Perf-bench only: do not hand the RSDP to hal::iommu, so DMA stays
+# untranslated. Never use for isolation acceptance runs.
+iommu-off = []

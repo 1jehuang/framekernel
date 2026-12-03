@@ -312,7 +312,10 @@ pub extern "sysv64" fn bios_main(magic: u32, mbi: u64) -> ! {
     let info = parse_mbi(mbi);
     hal::serial::early_marker("[rk-early] D: MBI parsed, probing ACPI SPCR/PCI\n");
     // Same as boot-uefi: the IOMMU driver finds DMAR/IVRS via this RSDP.
+    #[cfg(not(feature = "iommu-off"))]
     hal::iommu::set_rsdp(info.rsdp_addr.unwrap_or(0));
+    #[cfg(feature = "iommu-off")]
+    kprintln!("[rust-kernel] iommu=off (perf-bench build; NOT an isolation acceptance run)");
     if let Some(u) = hal::serial::probe_console(info.rsdp_addr) {
         kprintln!(
             "[rust-kernel] MMIO console uart at {:#x} stride {}",
