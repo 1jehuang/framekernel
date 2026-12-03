@@ -9,3 +9,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 [features]
 # Test build: deliberately overflow a guarded kernel stack and pass on #DF.
 stack-guard-test = []
+# Test build: an AP streams NMIs at the BSP during the whole boot suite.
+nmi-user-test = []

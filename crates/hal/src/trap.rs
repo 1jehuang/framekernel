@@ -132,15 +132,65 @@ pub(crate) mod x86_64 {
 
     /// NMIs taken (any CPU).
     pub(super) static NMI_COUNT: AtomicU64 = AtomicU64::new(0);
+    /// NMIs whose interrupted context was Ring 3 (frame CS RPL 3).
+    pub(super) static NMI_USER: AtomicU64 = AtomicU64::new(0);
+    /// RSP at the most recent NMI handler entry (for the IST2 check).
+    pub(super) static NMI_LAST_RSP: AtomicU64 = AtomicU64::new(0);
+    /// Set once the per-AP NMI self-test is done (gates the test-only storm,
+    /// whose BSP NMIs would race `NMI_LAST_RSP`).
+    pub static NMI_SELFTEST_DONE: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    /// NMI IST2 stack top of each AP (index = `percpu::cpu_id`).
+    static AP_NMI_TOP: [AtomicU64; crate::tlb::MAX_CPUS] =
+        [const { AtomicU64::new(0) }; crate::tlb::MAX_CPUS];
 
-    /// NMI: count and return. Runs on IST2; touches no GS/per-CPU state.
+    /// NMI: record, count and return. Runs on IST2; touches no GS/per-CPU
+    /// state and only memory-destination instructions, so no GPR is changed.
     #[unsafe(naked)]
     unsafe extern "sysv64" fn isr_nmi() {
         naked_asm!(
+            "mov qword ptr [rip + {last}], rsp",
+            "test byte ptr [rsp + 8], 3",
+            "jz 2f",
+            "lock inc qword ptr [rip + {user}]",
+            "2:",
             "lock inc qword ptr [rip + {n}]",
             "iretq",
+            last = sym NMI_LAST_RSP,
+            user = sym NMI_USER,
             n = sym NMI_COUNT,
         );
+    }
+
+    /// Whether `rsp` lies inside the NMI IST stack whose top is `top`
+    /// (above its guard page).
+    pub(crate) const fn on_nmi_stack(rsp: u64, top: u64) -> bool {
+        let usable = (core::mem::size_of::<IstStack>() - 4096) as u64;
+        top != 0 && rsp < top && rsp >= top - usable
+    }
+
+    /// Send a real NMI IPI to each AP in turn (they are parked in Ring 0),
+    /// and count the APs where it was taken on that AP's own IST2 stack.
+    pub fn nmi_ap_selftest() -> usize {
+        let n = crate::percpu::online();
+        let mut ok = 0;
+        for c in 1..n {
+            let before = NMI_COUNT.load(Ordering::Acquire);
+            crate::tlb::send_nmi(c);
+            let mut spins = 0u64;
+            while NMI_COUNT.load(Ordering::Acquire) == before && spins < 50_000_000 {
+                core::hint::spin_loop();
+                spins += 1;
+            }
+            let rsp = NMI_LAST_RSP.load(Ordering::Acquire);
+            if NMI_COUNT.load(Ordering::Acquire) == before + 1
+                && on_nmi_stack(rsp, AP_NMI_TOP[c].load(Ordering::Acquire))
+            {
+                ok += 1;
+            }
+        }
+        NMI_SELFTEST_DONE.store(true, Ordering::Release);
+        ok
     }
 
     /// Per-AP GDT + TSS (the TSS descriptor lives in the GDT and `ltr` marks
@@ -189,6 +239,7 @@ pub(crate) mod x86_64 {
             (*tss).ist[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = top(0);
             (*tss).rsp[0] = top(1);
             (*tss).ist[(NMI_IST_INDEX - 1) as usize] = top(2);
+            AP_NMI_TOP[index].store(top(2), Ordering::Release);
             let gdt = &raw mut AP_GDT[index];
             let (lo, hi) =
                 super::tss_descriptor(tss as u64, (core::mem::size_of::<Tss64>() - 1) as u64);
@@ -954,6 +1005,25 @@ pub fn ap_install_tss(index: usize) -> bool {
         let _ = index;
         false
     }
+}
+
+/// Real NMI IPIs to every AP; number taken on that AP's own IST2 stack.
+pub fn nmi_ap_selftest() -> usize {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::nmi_ap_selftest();
+    #[allow(unreachable_code)]
+    0
+}
+
+/// `(NMIs taken, NMIs that interrupted Ring 3)`.
+pub fn nmi_counts() -> (u64, u64) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return (
+        x86_64::NMI_COUNT.load(core::sync::atomic::Ordering::Acquire),
+        x86_64::NMI_USER.load(core::sync::atomic::Ordering::Acquire),
+    );
+    #[allow(unreachable_code)]
+    (0, 0)
 }
 
 /// `(APs with a private TSS/IST, NMI gate selftest ok on the caller)`.

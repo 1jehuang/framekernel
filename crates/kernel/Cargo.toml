@@ -16,5 +16,6 @@ jcode-bench = []
 syscall-trace = []
 workload-bench = []
 stack-guard-test = ["hal/stack-guard-test"]
+nmi-user-test = ["hal/nmi-user-test"]
 # Overflow the BSP boot stack instead (also exits 0x10 on the guard #DF).
 stack-guard-test-boot = ["hal/stack-guard-test"]

@@ -126,6 +126,23 @@ mod imp {
         crate::syscall::ap_claim_syscall_stack();
         crate::trap::ap_install_tss(index);
         ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
+        // Test build: CPU 1 sends the BSP an NMI about every 200 us for the
+        // whole run, so NMIs land in Ring 3 and in kernel code alike.
+        #[cfg(feature = "nmi-user-test")]
+        if index == 1 {
+            // SAFETY: same IDT/IPI state as the `sti; hlt` park below; with
+            // IF set this AP still takes shootdown and resched IPIs.
+            unsafe { asm!("sti", options(nomem, nostack)) };
+            while !crate::trap::x86_64::NMI_SELFTEST_DONE
+                .load(core::sync::atomic::Ordering::Acquire)
+            {
+                core::hint::spin_loop();
+            }
+            loop {
+                crate::boottime::delay_us(200);
+                crate::tlb::send_nmi(0);
+            }
+        }
         loop {
             // SAFETY: AP is parked in Ring 0 with interrupts enabled only to
             // take shootdown/resched IPIs (IDT loaded above); `sti; hlt` is atomic.

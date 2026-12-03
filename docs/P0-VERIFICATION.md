@@ -781,7 +781,14 @@ interrupt state and scheduler lifetimes remain unproved.**
   IST and IDT vector 2 now routes to a counting `isr_nmi`. smp4 logs `3 APs
   with private TSS/IST (#DF, NMI, RSP0), NMI gate ok=true` (`int 2` through
   the IST2 gate) and 40 guard pages (10 BSP + 3 x 10 AP); stackguard passes.
-  No real NMI IPI is tested yet. Still BSP-only: `allow_ap_entry` stays
+  Real NMI IPIs (ICR delivery mode NMI): smp4 sends one to each AP and logs
+  `taken on own IST2 by 3/3 APs`; `scripts/run-qemu-nmi.sh` (-smp 2,
+  feature `nmi-user-test`) has AP 1 send the BSP an NMI every ~200 us for
+  the whole suite and requires >100 NMIs with some interrupting Ring 3
+  (observed 4399 NMIs, 204 in Ring 3, suite rc=0). The handler does not
+  touch GS, so NMIs inside the swapgs window are safe by construction;
+  no NMI was proved to land exactly in that window, and no #MC/#DB-on-entry
+  test exists. Still BSP-only: `allow_ap_entry` stays
   false and APs keep SYSCALL off until an AP Ring 3 syscall loop passes
   under -smp 4; no Ring 3 GS-switch test yet.
 - Prove per-CPU MSR/descriptor installation and AP bring-up, including correct

@@ -16,10 +16,10 @@ fi
 
 # x86_64-unknown-uefi is a cross target (unsupported on justrust hosted), so build with rustup's cargo.
 if [[ "${RELEASE:-0}" == "1" ]]; then
-  rustup run stable cargo build --release -p boot-uefi --target x86_64-unknown-uefi
+  rustup run stable cargo build --release -p boot-uefi --target x86_64-unknown-uefi ${FEATURES:+--features "$FEATURES"}
   EFI_BIN="$ROOT/target/x86_64-unknown-uefi/release/boot-uefi.efi"
 else
-  rustup run stable cargo build -p boot-uefi --target x86_64-unknown-uefi
+  rustup run stable cargo build -p boot-uefi --target x86_64-unknown-uefi ${FEATURES:+--features "$FEATURES"}
   EFI_BIN="$ROOT/target/x86_64-unknown-uefi/debug/boot-uefi.efi"
 fi
 "$ROOT/scripts/check-kernel-softfloat.sh" "$EFI_BIN"

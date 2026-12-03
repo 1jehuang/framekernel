@@ -19,6 +19,8 @@ grep -q 'P0.5 syscall stacks: 3 distinct per-AP guarded stacks' "$LOG" ||
     { echo "FAIL: per-AP syscall stacks" >&2; exit 1; }
 grep -q 'P0.5 trap tables: 3 APs with private TSS/IST (#DF, NMI, RSP0), NMI gate ok=true' "$LOG" ||
     { echo "FAIL: per-AP TSS/IST" >&2; exit 1; }
+grep -q 'P0.5 NMI IPI: taken on own IST2 by 3/3 APs (kernel context)' "$LOG" ||
+    { echo "FAIL: NMI IPI on AP IST2" >&2; exit 1; }
 grep -q 'TLB shootdown ok: acked by 3 APs' "$LOG" || { echo "FAIL: shootdown" >&2; exit 1; }
 grep -q 'P0.5 percpu: ids consistent=true resched IPI acked by 3/3 APs, ap_entry_allowed=false' "$LOG" ||
   { echo "FAIL: per-CPU identity / resched IPI" >&2; exit 1; }

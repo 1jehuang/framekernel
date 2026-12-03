@@ -453,6 +453,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         kprintln!(
             "[rust-kernel] P0.5 trap tables: {private_tss} APs with private TSS/IST (#DF, NMI, RSP0), NMI gate ok={nmi_ok}"
         );
+        kprintln!(
+            "[rust-kernel] P0.5 NMI IPI: taken on own IST2 by {}/{} APs (kernel context)",
+            hal::trap::nmi_ap_selftest(),
+            online.saturating_sub(1)
+        );
         report_memtypes();
         let resched_acks = hal::percpu::resched_selftest();
         kprintln!(
@@ -1741,6 +1746,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
 
     stats::print_summary();
     stats::print_verdicts();
+    let (nmis, user_nmis) = hal::trap::nmi_counts();
+    kprintln!("[rust-kernel] P0.5 NMI totals: {nmis} taken, {user_nmis} in Ring 3");
     kprintln!("[rust-kernel] M1+M2+M3a-i self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)
 }
