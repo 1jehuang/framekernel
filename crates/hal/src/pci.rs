@@ -544,9 +544,25 @@ pub fn assign_unassigned_bar0(
     if d.bar0 != 0 {
         return Ok(d.bar0);
     }
-    let (raw, size) = probe_bar(d, 0);
+    assign_unassigned_bar(d, 0, bridges, used)
+}
+
+/// Assign memory BAR `bir` (left at zero by firmware) inside its nearest
+/// upstream bridge window: 64-bit prefetchable BARs go to the prefetchable
+/// window, others to the non-prefetchable one. c8a.metal UEFI firmware leaves
+/// the ENA device-memory BAR2 (LLQ rings) unassigned, so LLQ needs this.
+pub fn assign_unassigned_bar(
+    d: &mut PciDevice,
+    bir: u8,
+    bridges: &[PciBridge],
+    used: &[(u64, u64)],
+) -> Result<u64, &'static str> {
+    if bir > 5 {
+        return Err("BAR index out of range");
+    }
+    let (raw, size) = probe_bar(d, bir);
     if size == 0 || raw & 1 == 1 {
-        return Err("BAR0 unimplemented or I/O");
+        return Err("BAR unimplemented or I/O");
     }
     let is64 = raw & 0x6 == 0x4;
     let prefetch = raw & 0x8 != 0;
@@ -561,12 +577,12 @@ pub fn assign_unassigned_bar0(
         (_, Some(p), None) if prefetch => p,
         _ => return Err("upstream bridge has no usable window"),
     };
-    let addr = place_bar(win, size, used).ok_or("BAR0 does not fit upstream window")?;
+    let addr = place_bar(win, size, used).ok_or("BAR does not fit upstream window")?;
     if addr + size - 1 > win.1 || (!is64 && addr + size > 1 << 32) {
-        return Err("BAR0 does not fit upstream window");
+        return Err("BAR does not fit upstream window");
     }
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    x86_64::assign_bar(d, 0, addr);
+    x86_64::assign_bar(d, bir, addr);
     Ok(addr)
 }
 

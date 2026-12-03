@@ -490,11 +490,23 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     // The same holds for hot-attached EBS NVMe data volumes (e.g. the workload rootfs).
     let mut used = [(0u64, 0u64); hal::pci::MAX_PCI_DEVICES];
     let mut nused = 0;
+    // Every assigned memory BAR (not just BAR0) is off-limits when placing.
+    let mut used_hi = [(0u64, 0u64); 4 * hal::pci::MAX_PCI_DEVICES];
+    let mut nused_hi = 0;
     for d in &pci_devs[..pci_count] {
         if d.bar0 != 0 {
             let (_, size) = hal::pci::probe_bar(d, 0);
             used[nused] = (d.bar0, d.bar0 + size.max(1) - 1);
             nused += 1;
+        }
+        for bir in 1..6u8 {
+            if let Some(base) = hal::pci::bar_base(d, bir) {
+                let (_, size) = hal::pci::probe_bar(d, bir);
+                if size != 0 && nused_hi < used_hi.len() {
+                    used_hi[nused_hi] = (base, base + size - 1);
+                    nused_hi += 1;
+                }
+            }
         }
     }
     for d in pci_devs[..pci_count].iter_mut() {
@@ -555,6 +567,52 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             }
             Err(e) => kprintln!(
                 "[pci] {:02x}:{:02x}.{} BAR0 assignment FAILED: {}",
+                d.bus,
+                d.dev,
+                d.func,
+                e
+            ),
+        }
+    }
+    // c8a.metal firmware also leaves the ENA device-memory BAR2 (LLQ rings,
+    // 64-bit prefetchable) at zero; without it TX falls back to host placement,
+    // which that device refuses (CREATE_SQ status 6). Assign it like Linux.
+    for d in pci_devs[..pci_count].iter_mut() {
+        if !d.is_aws_ena() || hal::pci::bar_base(d, 2).is_some() {
+            continue;
+        }
+        let mut br = [hal::pci::PciBridge {
+            bus: 0,
+            dev: 0,
+            func: 0,
+            secondary: 0,
+            subordinate: 0,
+            mem: None,
+            pref: None,
+        }; 64];
+        let nb = hal::pci::bridges(&mut br);
+        let mut all = [(0u64, 0u64); 5 * hal::pci::MAX_PCI_DEVICES];
+        let n = nused + nused_hi;
+        all[..nused].copy_from_slice(&used[..nused]);
+        all[nused..n].copy_from_slice(&used_hi[..nused_hi]);
+        match hal::pci::assign_unassigned_bar(d, 2, &br[..nb], &all[..n]) {
+            Ok(a) => {
+                let (_, size) = hal::pci::probe_bar(d, 2);
+                if nused_hi < used_hi.len() {
+                    used_hi[nused_hi] = (a, a + size.max(1) - 1);
+                    nused_hi += 1;
+                }
+                kprintln!(
+                    "[pci] {:02x}:{:02x}.{} BAR2 assigned at {:#x} (size {:#x})",
+                    d.bus,
+                    d.dev,
+                    d.func,
+                    a,
+                    size
+                );
+            }
+            Err(e) => kprintln!(
+                "[pci] {:02x}:{:02x}.{} BAR2 assignment FAILED: {}",
                 d.bus,
                 d.dev,
                 d.func,
