@@ -220,7 +220,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         + snap.zombies.len() as u64
         + extra_threads(&snap.proc)
         + snap.members.iter().map(|m| extra_threads(&m.proc)).sum::<u64>();
-    if s.pids.try_charge(ntasks).is_err() {
+    if s.pids.spawn(ntasks).is_err() {
         return SyscallAction::Return(-EAGAIN);
     }
     let mut spaces: Vec<u64> = Vec::with_capacity(1 + snap.members.len());
@@ -231,7 +231,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
                 for c in spaces {
                     let _ = paging::destroy_user_pml4(c);
                 }
-                s.pids.uncharge(ntasks);
+                s.pids.abort_spawn(ntasks);
                 return SyscallAction::Return(-ENOMEM);
             }
         }
