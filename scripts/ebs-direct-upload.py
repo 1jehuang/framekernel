@@ -26,17 +26,19 @@ def put(img, snap, region, idx):
     with tempfile.NamedTemporaryFile() as tf:
         tf.write(chunk)
         tf.flush()
-        for attempt in range(6):
+        err = b""
+        for attempt in range(10):
             r = subprocess.run(
                 ["aws", "ebs", "put-snapshot-block", "--region", region,
                  "--snapshot-id", snap, "--block-index", str(idx),
                  "--block-data", tf.name, "--data-length", str(BLOCK),
                  "--checksum", csum, "--checksum-algorithm", "SHA256"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             if r.returncode == 0:
                 return
-            time.sleep(2 ** attempt)
-    raise SystemExit(f"put-snapshot-block {idx} failed after retries")
+            err = r.stderr
+            time.sleep(min(2 ** attempt, 30))
+    raise SystemExit(f"put-snapshot-block {idx} failed after retries: {err.decode(errors='replace').strip()}")
 
 
 def main():
