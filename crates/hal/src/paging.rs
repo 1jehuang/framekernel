@@ -1013,6 +1013,50 @@ mod x86_64 {
 
         /// Root frame holding the template kernel half (0 = not built).
         static TEMPLATE: AtomicU64 = AtomicU64::new(0);
+        /// Kernel pages `build` mapped (the allowlist size).
+        static MAPPED: AtomicU64 = AtomicU64::new(0);
+
+        fn in_span(va: u64, start: u64, len: u64) -> bool {
+            let first = start & !(PAGE_SIZE - 1);
+            va >= first && va < start + len
+        }
+
+        /// The KPTI allowlist: `.kentry`, `.kdata`, each TSS stack top page.
+        fn allowed(va: u64) -> bool {
+            let sec =
+                |n: &[u8]| crate::highhalf::section(n).is_some_and(|(s, l)| in_span(va, s, l));
+            let mut top = false;
+            crate::trap::x86_64::entry_stack_tops(|t| top |= in_span(va, t - PAGE_SIZE, PAGE_SIZE));
+            sec(b".kentry") || sec(b".kdata") || top
+        }
+
+        /// Visit the VA of every present leaf (any size counted per 4 KiB
+        /// page would hide huge leaves, so a huge leaf reports its base
+        /// and is itself a violation: `build` maps only 4 KiB pages).
+        fn for_each_kernel_leaf(root: u64, f: &mut impl FnMut(u64)) {
+            fn rec(m: &ActiveTables, t: u64, level: u32, base: u64, f: &mut impl FnMut(u64)) {
+                for i in 0..512usize {
+                    let e = walk::TableMemory::read(m, t, i);
+                    if e & FLAG_PRESENT == 0 {
+                        continue;
+                    }
+                    let va = base | (i as u64) << (12 + 9 * (level - 1));
+                    if level == 1 || e & FLAG_HUGE != 0 {
+                        f(if level == 1 { va } else { u64::MAX });
+                    } else {
+                        rec(m, e & ADDR_MASK, level - 1, va, f);
+                    }
+                }
+            }
+            let m = ActiveTables;
+            for i in crate::phys::KERNEL_HALF_SLOT..512 {
+                let e = walk::TableMemory::read(&m, root, i);
+                if e & FLAG_PRESENT != 0 {
+                    let va = 0xffff_0000_0000_0000 | (i as u64) << 39;
+                    rec(&m, e & ADDR_MASK, 3, va, f);
+                }
+            }
+        }
         /// Whether entry/exit stubs switch CR3 (set once the template is
         /// built and the stubs are KPTI-aware).
         pub(in super::super) static ON: AtomicBool = AtomicBool::new(false);
@@ -1054,6 +1098,10 @@ mod x86_64 {
             if let Some(e) = err {
                 return Err(e);
             }
+            // Distinct pages actually present (spans may share a page).
+            let mut n = 0u64;
+            for_each_kernel_leaf(t, &mut |_| n += 1);
+            MAPPED.store(n, Ordering::Release);
             TEMPLATE.store(t, Ordering::Release);
             Ok(n)
         }
@@ -1128,6 +1176,24 @@ mod x86_64 {
                 crate::trap::x86_64::entry_stack_tops(|top| {
                     top_ok &= walk::translate_in(&m, shadow, top - 8).is_some();
                 });
+                // Allowlist: every present kernel-half leaf of the shadow is
+                // an entry text/data page or an entry stack top, and the
+                // count equals what `build` mapped.
+                let mut leaves = 0u64;
+                let mut stray = None;
+                for_each_kernel_leaf(shadow, &mut |va| {
+                    leaves += 1;
+                    if !allowed(va) {
+                        stray = Some(va);
+                    }
+                });
+                if let Some(va) = stray {
+                    crate::kprintln!("[rust-kernel] KPTI: stray kernel page {va:#x} in shadow");
+                    return Err("KPTI shadow maps a non-allowlisted kernel page");
+                }
+                if leaves != MAPPED.load(Ordering::Acquire) {
+                    return Err("KPTI shadow kernel-page count mismatch");
+                }
                 let heap = crate::phys::p2v(root);
                 if !top_ok || walk::translate_in(&m, shadow, heap).is_some() {
                     return Err("KPTI shadow maps the wrong kernel pages");
