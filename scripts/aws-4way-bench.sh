@@ -59,13 +59,17 @@ OUT="$ROOT/target/4way-$(date +%Y%m%d-%H%M%S)-$REV"; mkdir -p "$OUT"
 TAR_SHA=$(sha256sum "$ROOTFS_TAR" | cut -c1-16)
 IMG_SHA=$(sha256sum "${PREBUILT_IMG:-/dev/null}" | cut -c1-16)
 printf 'rev=%s img_sha256=%s tar_sha256=%s launch_head=%s type=%s samples=%s date=%s\n' "$REV" "$IMG_SHA" "$TAR_SHA" "$HEAD_REV" "$AWS_METAL_TYPE" "$SAMPLES" "$(date -u +%FT%TZ)" | tee "$OUT/stamp"
-# TTLs were sized for SAMPLES=7 (1 warm-up + 7): scale them with the sample count.
-ttl() { local t=$(( $1 * (SAMPLES + 1) / 8 )); (( t > $1 )) && echo "$t" || echo "$1"; }
-BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="$RK_BOOT_MODE" MAX_WAIT_SECS="${RK_MAX_WAIT_SECS:-$(ttl 2400)}" \
+# TTL = measured per-sample wall secs x SAMPLES x 1.5, floor TTL_FLOOR_SECS (boot,
+# setup). Per-sample secs: launch-to-done / 8 iterations of the n=7 c7i.metal run
+# (target/4way-20261203-041028-*): rk 448s, linux ~83s, fc ~83s, gvisor (both
+# platforms) ~170s. Same formula as scripts/c8a-combined.sh's spend guard.
+: "${RK_SAMPLE_SECS:=56}" "${LINUX_SAMPLE_SECS:=11}" "${GVISOR_SAMPLE_SECS:=22}" "${FC_SAMPLE_SECS:=11}" "${TTL_FLOOR_SECS:=900}"
+ttl() { local t=$(( $1 * SAMPLES * 3 / 2 )); (( t > TTL_FLOOR_SECS )) && echo "$t" || echo "$TTL_FLOOR_SECS"; }
+BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="$RK_BOOT_MODE" MAX_WAIT_SECS="${RK_MAX_WAIT_SECS:-$(ttl "$RK_SAMPLE_SECS")}" \
   "$ROOT/scripts/aws-metal-boot-test.sh" > "$OUT/rk.log" 2>&1 & P1=$!
-MAX_WAIT_SECS="${LINUX_MAX_WAIT_SECS:-$(ttl 2400)}" "$ROOT/scripts/aws-linux-baseline.sh" > "$OUT/linux.log" 2>&1 & P2=$!
-MAX_WAIT_SECS="${GVISOR_MAX_WAIT_SECS:-$(ttl 4800)}" "$ROOT/scripts/aws-gvisor-baseline.sh" > "$OUT/gvisor.log" 2>&1 & P3=$!
-MAX_WAIT_SECS="${FC_MAX_WAIT_SECS:-$(ttl 2400)}" "$ROOT/scripts/aws-firecracker-baseline.sh" > "$OUT/fc.log" 2>&1 & P4=$!
+MAX_WAIT_SECS="${LINUX_MAX_WAIT_SECS:-$(ttl "$LINUX_SAMPLE_SECS")}" "$ROOT/scripts/aws-linux-baseline.sh" > "$OUT/linux.log" 2>&1 & P2=$!
+MAX_WAIT_SECS="${GVISOR_MAX_WAIT_SECS:-$(ttl "$GVISOR_SAMPLE_SECS")}" "$ROOT/scripts/aws-gvisor-baseline.sh" > "$OUT/gvisor.log" 2>&1 & P3=$!
+MAX_WAIT_SECS="${FC_MAX_WAIT_SECS:-$(ttl "$FC_SAMPLE_SECS")}" "$ROOT/scripts/aws-firecracker-baseline.sh" > "$OUT/fc.log" 2>&1 & P4=$!
 rc=0
 for n in "rk:$P1" "linux:$P2" "gvisor:$P3" "fc:$P4"; do
   wait "${n#*:}" && echo "[4way] ${n%%:*} ok" || { echo "[4way] ${n%%:*} FAILED (see $OUT/${n%%:*}.log)"; tail -5 "$OUT/${n%%:*}.log"; rc=1; }

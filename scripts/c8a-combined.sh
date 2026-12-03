@@ -16,7 +16,8 @@
 # separate prior runs can be combined). Exit 0 iff every marker is found.
 # Env: AWS_METAL_TYPE (c8a.metal-24xl) SAMPLES (30) EXPECT_APS (95 live; any
 # N/N in dry-run) ENA_STALE_MARKER ACCEPT_MAX_WAIT_SECS (5400) SPOT (1)
-# SPOT_PRICE (USD/h; default: current us-east-1 min, else 1.45).
+# SPOT_MAX_PRICE (bid cap USD/h, 1.60) MAX_USD (15: refuse if TTL-capped worst case
+# exceeds it) EBS_USD (3) {RK,LINUX,GVISOR,FC}_SAMPLE_SECS TTL_FLOOR_SECS.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DRY=0; [[ "${1:-}" == --dry-run ]] && { DRY=1; shift; }
@@ -51,40 +52,46 @@ check_markers() {
   return $miss
 }
 
-# TTLs exactly as aws-4way-bench.sh scales them.
-ttl() { local t=$(( $1 * (SAMPLES + 1) / 8 )); (( t > $1 )) && echo "$t" || echo "$1"; }
+# TTLs exactly as aws-4way-bench.sh computes them (measured per-sample x SAMPLES x 1.5).
+: "${RK_SAMPLE_SECS:=56}" "${LINUX_SAMPLE_SECS:=11}" "${GVISOR_SAMPLE_SECS:=22}" "${FC_SAMPLE_SECS:=11}" "${TTL_FLOOR_SECS:=900}"
+export RK_SAMPLE_SECS LINUX_SAMPLE_SECS GVISOR_SAMPLE_SECS FC_SAMPLE_SECS TTL_FLOOR_SECS
+ttl() { local t=$(( $1 * SAMPLES * 3 / 2 )); (( t > TTL_FLOOR_SECS )) && echo "$t" || echo "$TTL_FLOOR_SECS"; }
 G=180  # TTL guard grace per instance
-PRICE="${SPOT_PRICE:-}"
-if [[ -z $PRICE ]]; then
-  PRICE=$(aws ec2 describe-spot-price-history --region "$REGION" --instance-types "$AWS_METAL_TYPE" \
-    --product-descriptions Linux/UNIX --start-time "$(date -u +%FT%TZ)" \
-    --query 'min(SpotPriceHistory[].SpotPrice)' --output text 2>/dev/null) || PRICE=
-  [[ $PRICE =~ ^[0-9.]+$ ]] || PRICE=1.45
-fi
+MAX_USD="${MAX_USD:-15}" EBS_USD="${EBS_USD:-3}"
+# Worst case is priced at the Spot bid cap, which every launch passes as MaxPrice,
+# so no AZ can bill more than this per hour.
+NOW=$(aws ec2 describe-spot-price-history --region "$REGION" --instance-types "$AWS_METAL_TYPE" \
+  --product-descriptions Linux/UNIX --start-time "$(date -u +%FT%TZ)" \
+  --query 'min(SpotPriceHistory[].SpotPrice)' --output text 2>/dev/null) || NOW=
+[[ $NOW =~ ^[0-9.]+$ ]] || NOW=unknown
+export SPOT_MAX_PRICE="${SPOT_MAX_PRICE:-1.60}"
+[[ $SPOT == 1 ]] || { echo "[combined] SPOT=0 not budgeted; refusing" >&2; exit 2; }
 plan() {
-  local acc=$((ACCEPT_TTL+G)) rk=$(( $(ttl 2400)+G )) li=$(( $(ttl 2400)+G )) gv=$(( $(ttl 4800)+G )) fc=$(( $(ttl 2400)+G ))
-  local cap=$(( acc+rk+li+gv+fc ))
-  echo "[combined] plan rev=$REV type=$AWS_METAL_TYPE region=$REGION spot=$SPOT samples=$SAMPLES price=\$$PRICE/h"
+  local acc=$((ACCEPT_TTL+G)) rk=$(( $(ttl "$RK_SAMPLE_SECS")+G )) li=$(( $(ttl "$LINUX_SAMPLE_SECS")+G ))
+  local gv=$(( $(ttl "$GVISOR_SAMPLE_SECS")+G )) fc=$(( $(ttl "$FC_SAMPLE_SECS")+G ))
+  echo "[combined] plan rev=$REV type=$AWS_METAL_TYPE region=$REGION spot=$SPOT samples=$SAMPLES spot_now=\$$NOW/h bid_cap=\$$SPOT_MAX_PRICE/h"
   echo "  0. runner: cloud-qemu --rev $REV build-combined-inputs-job.sh (BIOS_FEATURES=jcode-workload)"
   echo "  1. acceptance: 1x $AWS_METAL_TYPE, TTL ${ACCEPT_TTL}s+${G}s guard; markers:"
   printf '       %s\n' "${JCODE_MARKERS[@]}" "P0.5 AP Ring 3: gate open, N/N APs armed ... N/N APs (N=${EXPECT_APS:-95})" "[verdict] ena=ok" "$ENA_STALE_MARKER"
   echo "  2. if 1 passed: aws-4way-bench.sh RUNNER_BUILD=1 BENCH_REV=$REV SAMPLES=$SAMPLES, 4x $AWS_METAL_TYPE in parallel"
-  echo "       TTL rk=$(ttl 2400)s linux=$(ttl 2400)s gvisor=$(ttl 4800)s fc=$(ttl 2400)s (+${G}s guard each)"
+  echo "       TTL = per-sample(s) x $SAMPLES x 1.5, floor ${TTL_FLOOR_SECS}s: rk ${RK_SAMPLE_SECS}->$(ttl "$RK_SAMPLE_SECS")s linux ${LINUX_SAMPLE_SECS}->$(ttl "$LINUX_SAMPLE_SECS")s gvisor ${GVISOR_SAMPLE_SECS}->$(ttl "$GVISOR_SAMPLE_SECS")s fc ${FC_SAMPLE_SECS}->$(ttl "$FC_SAMPLE_SECS")s (+${G}s guard each)"
   echo "  3. aws-reap.sh (skips jcode:managed); table: target/4way-*-$REV/table.md"
-  python3 - "$PRICE" "$acc" "$rk" "$li" "$gv" "$fc" <<'PY'
+  python3 - "$NOW" "$SPOT_MAX_PRICE" "$EBS_USD" "$MAX_USD" "$acc" "$rk" "$li" "$gv" "$fc" <<'PY'
 import sys
-p=float(sys.argv[1]); acc,rk,li,gv,fc=(int(x)/3600 for x in sys.argv[2:])
-cap=acc+rk+li+gv+fc
-# Expected: phase 1 ~45 min (Jcode from-source build); phase 2 each system ~60% of its TTL
-# (n=7 c7i run: linux/fc ~50 min of 40-min-per-8-iterations budget scaled; gvisor runs 2 platforms).
-exp=0.75+0.6*(rk+li+gv+fc)
-print(f"[combined] cost: expected ~{exp:.1f} instance-h = ~${exp*p:.0f}; TTL-capped worst case {cap:.1f} instance-h = ${cap*p:.0f}"
-      f" (spot ${p:.2f}/h; +EBS gp3 16k IOPS + snapshots, < $3)")
-print(f"[combined] phase-1 fail stops spend at <= {acc:.1f} instance-h = ${acc*p:.0f}")
+now,cap_p,ebs,mx=sys.argv[1],float(sys.argv[2]),float(sys.argv[3]),float(sys.argv[4])
+acc,rk,li,gv,fc=(int(x)/3600 for x in sys.argv[5:])
+h=acc+rk+li+gv+fc; worst=h*cap_p+ebs
+p=float(now) if now!="unknown" else cap_p
+exp=0.75+0.5*(rk+li+gv+fc)
+print(f"[combined] cost: expected ~{exp:.1f} instance-h = ~${exp*p+ebs/2:.2f} at spot now; "
+      f"worst case (all TTLs, bid cap) {h:.2f} instance-h x ${cap_p:.2f} + ${ebs:.0f} EBS = ${worst:.2f}")
+print(f"[combined] phase-1 fail stops spend at <= ${acc*cap_p+ebs/2:.2f}")
+print(f"[combined] spend guard: worst ${worst:.2f} {'<=' if worst<=mx else '>'} MAX_USD ${mx:.2f}")
+sys.exit(0 if worst<=mx else 3)
 PY
 }
 
-plan
+plan || { echo "[combined] REFUSING: worst case over MAX_USD=$MAX_USD (lower TTLs or raise MAX_USD)" >&2; exit 3; }
 if [[ $DRY == 1 ]]; then
   for t in aws-metal-boot-test.sh aws-4way-bench.sh aws-baseline-common.sh aws-linux-baseline.sh \
            aws-gvisor-baseline.sh aws-firecracker-baseline.sh aws-reap.sh aws-ttl-guard.sh build-combined-inputs-job.sh; do

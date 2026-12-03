@@ -179,8 +179,8 @@ AMI_ID=$(aws ec2 register-image --region "$REGION" \
 echo "[aws-metal] registered UEFI AMI: $AMI_ID"
 
 echo "[aws-metal] launching disposable $INSTANCE_TYPE ($AMI_ID) with bounded TTL (${MAX_WAIT_SECS}s)..."
-# SPOT=1: one-time Spot (terminate on interruption); TTL guard/reap unchanged.
-SPOT_ARGS=(); [[ "${SPOT:-0}" == 1 ]] && SPOT_ARGS=(--instance-market-options 'MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}')
+# SPOT=1: one-time Spot (terminate on interruption), SPOT_MAX_PRICE caps USD/h; TTL guard/reap unchanged.
+SPOT_ARGS=(); [[ "${SPOT:-0}" == 1 ]] && SPOT_ARGS=(--instance-market-options "MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate${SPOT_MAX_PRICE:+,MaxPrice=$SPOT_MAX_PRICE}}")
 INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" \
   --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
   --instance-initiated-shutdown-behavior terminate ${SPOT_ARGS[@]+"${SPOT_ARGS[@]}"} \
