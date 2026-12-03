@@ -1498,6 +1498,16 @@ int main(void) {
     CHECK(raw_err(syscall(SYS_madvise, m, 4096, 9999)) == -EINVAL);
     CHECK(munmap(m, len) == 0);
 
+    /* DONTNEED over [vma][hole][vma]: both VMAs zeroed, hole gives ENOMEM
+       (Linux madvise_walk_vmas applies per VMA, then reports the gap). */
+    unsigned char *dh = mmap(0, 48 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(dh != MAP_FAILED);
+    memset(dh, 0x5a, 48 * 4096);
+    CHECK(munmap(dh + 16 * 4096, 4096) == 0);
+    CHECK(raw_err(syscall(SYS_madvise, dh, 48 * 4096, MADV_DONTNEED)) == -ENOMEM);
+    CHECK(dh[0] == 0 && dh[15 * 4096 + 4095] == 0 && dh[17 * 4096] == 0 && dh[48 * 4096 - 1] == 0);
+    CHECK(munmap(dh, 48 * 4096) == 0);
+
     /* mremap grow+move keeps contents (PTE move) and leaves holes zero. */
     size_t mrl = 64 * 4096;
     unsigned char *mr = mmap(0, mrl, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
