@@ -16,7 +16,7 @@ import sys
 
 SYSTEMS = [
     ("rk-snap", "rust-kernel"),
-    ("linux-snap", "Linux CRIU"),
+    ("linux-snap", "host-kernel CRIU*"),
     ("gvisor-systrap-snap", "gVisor systrap"),
     ("gvisor-kvm-snap", "gVisor KVM"),
     ("fc-snap", "Firecracker"),
@@ -49,7 +49,9 @@ def main():
     if not data:
         print("(no live-snapshot samples)")
     short = []
-    others = [(t, n) for t, n in systems if t != "rk-snap"]
+    # CRIU is userspace checkpoint/restore on the host kernel, not a sandbox
+    # snapshot: shown for reference, never as a ratio against rk.
+    others = [(t, n) for t, n in systems if t not in ("rk-snap", "linux-snap")]
     hdr = ["size", "metric"] + [n for _, n in systems] + [f"{n}/rk" for _, n in others]
     if data:
         print("| " + " | ".join(hdr) + " |")
@@ -76,6 +78,10 @@ def main():
           "fork = a second concurrent restore of the same snapshot; first_cmd = thaw start "
           "to the restored tree finishing `git status` + target/ freshness walk; cmd = that "
           "command alone.")
+    if any(t == "linux-snap" for t, _ in systems):
+        print("\n*host-kernel CRIU: userspace checkpoint/restore (criu 4.x) of the same tree "
+              "on the bare host Linux kernel, no isolation boundary and no fork. Reference "
+              "only: not a like-for-like peer of rk's in-kernel snapshot, so no ratio column.")
     for n in notes:
         print(f"\n{n}")
 
