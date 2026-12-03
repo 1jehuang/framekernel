@@ -45,6 +45,14 @@ const WORKLOAD_BENCH_REPEATS: usize = if cfg!(feature = "workload-bench") {
     0
 };
 
+/// Report a failed workload sample as a structured acceptance failure
+/// (parsed by run-qemu-rustc.sh) and fail the run, instead of panicking.
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+fn acceptance_fail(what: &str, sample: usize, status: i32) -> ! {
+    kprintln!("[acceptance] FAIL {what} sample={sample} status={status}");
+    hal::exit_qemu(0x11)
+}
+
 /// Acceptance runner only. The real workload must produce and execute its own
 /// artifacts, not merely exit zero or print a toolchain version string.
 #[cfg(any(target_os = "uefi", target_os = "none"))]
@@ -1306,9 +1314,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     assert_eq!(argv.first(), Some(&"/bin/rustc"));
                     // `workload-bench`: repeated clean compile+link samples,
                     // each on a fresh CoW fork of the pre-build rootfs.
-                    for _ in 0..WORKLOAD_BENCH_REPEATS {
+                    for i in 0..WORKLOAD_BENCH_REPEATS {
                         let (_, st) = run_build_fixture(cproc.vfs.fork(), 111, "/bin/rustc", &argv);
-                        assert_eq!(st, 0, "std compile/link bench sample failed");
+                        if st != 0 {
+                            acceptance_fail("rustc bench sample", i, st);
+                        }
                     }
                     let (compiled, status) =
                         run_build_fixture(cproc.vfs.fork(), 111, "/bin/rustc", &argv);
@@ -1352,7 +1362,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     .read_file("/", "/workspace/cargo-build.argv")
                     .is_ok()
                 {
-                    for _ in 0..WORKLOAD_BENCH_REPEATS {
+                    for i in 0..WORKLOAD_BENCH_REPEATS {
                         let (_, st) = run_build_fixture_in(
                             cproc.vfs.fork(),
                             120,
@@ -1369,7 +1379,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                             ],
                             "/workspace/cargo-fixture",
                         );
-                        assert_eq!(st, 0, "Cargo bench sample failed");
+                        if st != 0 {
+                            acceptance_fail("cargo bench sample", i, st);
+                        }
                     }
                     let (mut built, status) = run_build_fixture_in(
                         cproc.vfs.fork(),

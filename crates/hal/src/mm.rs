@@ -791,14 +791,20 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
     let (span_base, span_end) = alloc.span();
     let words = ((span_end - span_base) / PAGE_SIZE).div_ceil(64);
     let bitmap_pages = (words * 8).div_ceil(PAGE_SIZE);
-    if let Some(bitmap) = alloc.alloc_contiguous(bitmap_pages) {
+    // Mandatory: without it, frees beyond the fixed recycle stack could only
+    // be counted as unreclaimed. Boot fails loudly rather than run leaky.
+    let bitmap = alloc
+        .alloc_contiguous(bitmap_pages)
+        .expect("insufficient contiguous RAM for the frame bitmap");
+    {
         // SAFETY: `bitmap` is `bitmap_pages` freshly issued, identity-mapped,
         // contiguous frames owned exclusively by the allocator for the kernel's
         // lifetime; `words * 8 <= bitmap_pages * PAGE_SIZE`, and u64 alignment holds.
         let slice = unsafe {
             core::slice::from_raw_parts_mut(crate::phys::ptr::<u64>(bitmap.addr), words as usize)
         };
-        if alloc.enable_bitmap(slice) {
+        assert!(alloc.enable_bitmap(slice), "frame bitmap rejected");
+        {
             let sum_words = words.div_ceil(64);
             let sum_pages = (sum_words * 8).div_ceil(PAGE_SIZE);
             if let Some(sum) = alloc.alloc_contiguous(sum_pages) {
@@ -1336,6 +1342,40 @@ mod tests {
         zero_frame(&frame);
         assert!(write_frame(&frame, 0, &[1]).is_err());
         assert!(write_frame(&frame, PAGE_SIZE as usize, &[1]).is_err());
+    }
+
+    #[test]
+    fn bitmap_reuses_more_than_stack_of_scattered_frees() {
+        let mut info = BootInfo::empty();
+        let n = (MAX_RECYCLED_FRAMES as u64) * 4;
+        info.push_usable_region(0x20_0000, n * PAGE_SIZE);
+        let mut alloc = FrameAllocator::empty();
+        alloc.init_from_boot_info(&info);
+        let (base, end) = alloc.span();
+        let words = ((end - base) / PAGE_SIZE).div_ceil(64) as usize;
+        assert!(alloc.enable_bitmap(Box::leak(vec![0u64; words].into_boxed_slice())));
+        assert!(alloc.enable_summary(Box::leak(vec![0u64; words.div_ceil(64)].into_boxed_slice())));
+        let frames: Vec<u64> = (0..n).map(|_| alloc.alloc_frame().unwrap().addr).collect();
+        assert!(alloc.alloc_frame().is_none(), "RAM exhausted");
+        // Free a scattered, non-adjacent subset (odd indices, permuted order):
+        // 2x the fixed stack, none adjacent to a bump pointer.
+        let mut freed: Vec<u64> = frames.iter().copied().skip(1).step_by(2).collect();
+        let k = freed.len();
+        assert!(k > MAX_RECYCLED_FRAMES);
+        for i in 0..k {
+            freed.swap(i, (i * 7919) % k);
+        }
+        for &a in &freed {
+            alloc.dealloc_frame(PhysFrame::from_raw(a));
+        }
+        assert_eq!(alloc.unreclaimed_frames(), 0);
+        assert_eq!(alloc.allocated_frames(), n - k as u64);
+        // Every freed frame is reissued exactly once; held frames never are.
+        let mut again: Vec<u64> = (0..k).map(|_| alloc.alloc_frame().unwrap().addr).collect();
+        assert!(alloc.alloc_frame().is_none());
+        again.sort();
+        freed.sort();
+        assert_eq!(again, freed);
     }
 
     #[test]

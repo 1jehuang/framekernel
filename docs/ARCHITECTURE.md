@@ -195,6 +195,7 @@ Dependency direction is strictly acyclic:
     2. **Device Quiescing**: All VirtIO queues (`blk`, `net`, `vsock`, `balloon`) drain/quiesce before freeze and reinitialize cleanly on restore.
     3. **Mandatory RNG Re-Seeding on Fork**: Every snapshot restore/fork MUST re-seed the kernel CSPRNG from `virtio-rng` / hardware `RDRAND`/`RDSEED` before returning to userspace so forked parallel agent sandboxes never share identical TLS nonces, UUIDs, or temp filenames.
   - Network sockets and transient external pipes are either quiesced or cleanly invalidated (`EPIPE`/`ECONNRESET`) per policy on thaw.
+  - **Status (open)**: `snapshot::freeze`/`thaw` currently model only VFS + RNG + a monotonic offset and are not called by the running kernel. There is no live process/RAM freeze/thaw path yet (no serialized register context, VMA/dirty-page capture, or FD table). When it lands, thaw must call `linux_abi::seed_realtime` (republishes the vDSO vvar page) and re-seed the CSPRNG before returning to Ring 3.
 
 ### 5.5 Linux x86_64 ABI Layer (`linux_abi`)
 - **Executable Loading**:
