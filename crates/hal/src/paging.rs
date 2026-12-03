@@ -1053,7 +1053,7 @@ mod fork_tree {
             let indices = if level == 4 { 1..2 } else { 0..512 };
             for i in indices {
                 let e = m.entry(table, i);
-                if e & FLAG_PRESENT != 0 {
+                if e & FLAG_PRESENT != 0 && !(level == 1 && is_shared_ro_leaf(e)) {
                     destroy(m, e & ADDRESS, level - 1);
                 }
             }
@@ -1078,6 +1078,12 @@ mod fork_tree {
             {
                 return Err("unsupported user mapping in serialized fork");
             }
+            if level == 1 && is_shared_ro_leaf(e) {
+                // Immutable cross-tenant cache frame (never writable, never
+                // freed): alias it instead of copying 4 KiB per page.
+                m.set(dst, i, e);
+                continue;
+            }
             let child = m.alloc_zero()?;
             m.set(dst, i, child | (e & !ADDRESS));
             if level == 1 {
@@ -1087,6 +1093,10 @@ mod fork_tree {
             }
         }
         Ok(())
+    }
+    /// A cache-owned shared leaf: aliased by fork, never freed by destroy.
+    fn is_shared_ro_leaf(e: u64) -> bool {
+        e & (FLAG_SHARED | FLAG_WRITABLE) == FLAG_SHARED
     }
     pub(super) fn clone_tree(m: &mut impl ForkMemory, src: u64) -> Result<u64, &'static str> {
         for i in 2..512 {
@@ -1797,6 +1807,22 @@ mod fork_tests {
         assert_eq!(m.entry(leaf, 20), 123);
         destroy(&mut m, child, 4);
         assert_eq!(m.pages, before);
+        // Shared read-only cache leaves are aliased (no copy) and never freed.
+        m.remaining = 1;
+        let shared = m.alloc_zero().unwrap();
+        m.set(table, 3, shared | PageFlags::USER_RO.0 | FLAG_SHARED);
+        let before = m.pages.clone();
+        m.remaining = 6;
+        let child = clone_tree(&mut m, root).unwrap();
+        let mut ct = child;
+        for _ in 0..3 {
+            ct = m.entry(ct, 1) & !4095;
+        }
+        assert_eq!(m.entry(ct, 3), m.entry(table, 3));
+        destroy(&mut m, child, 4);
+        assert_eq!(m.pages, before);
+        m.set(table, 3, 0);
+        m.free(shared);
         // A later unsupported global mapping must also unwind a previously copied leaf.
         m.set(table, 2, other | PageFlags::USER_RX.0 | (1 << 8));
         let before = m.pages.clone();
