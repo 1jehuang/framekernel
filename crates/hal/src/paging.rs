@@ -1508,7 +1508,15 @@ mod x86_64 {
     /// `va`. `false`: not acknowledged, the reference is leaked (never freed
     /// while a stale TLB entry could still read it). chick owns hardening.
     pub(super) fn cow_break_commit(va: u64, old: u64) -> bool {
-        if flush_tlb(va) {
+        // The faulting CPU runs the broken root: only CPUs that may cache
+        // that root can hold the old read-only translation.
+        let root = read_cr3();
+        let flushed = if user_scope(va) {
+            crate::tlb::flush_page_root(va, root)
+        } else {
+            flush_tlb(va)
+        };
+        if flushed {
             mm::dealloc_frame(PhysFrame::from_cleared_leaf(old));
             true
         } else {
@@ -1519,9 +1527,14 @@ mod x86_64 {
 
     /// After a CoW fork marked the active parent's leaves read-only: every
     /// CPU must drop cached writable translations before the share is relied
-    /// on. `false` fails the fork. chick owns scoping this to the parent's CPUs.
-    pub(super) fn cow_downgrade_flush(_root: u64) -> bool {
-        crate::tlb::flush_all_cpus_scoped(true)
+    /// on. `false` fails the fork. Scoped to CPUs that may cache `root`
+    /// (`tlb::rootset`); 0 / the kernel root falls back to every user CPU.
+    pub(super) fn cow_downgrade_flush(root: u64) -> bool {
+        let k = crate::tlb::kernel_root();
+        if root == 0 || k == 0 || root & ADDR_MASK == k {
+            return crate::tlb::flush_all_cpus_scoped(true);
+        }
+        crate::tlb::flush_root_cpus(root & ADDR_MASK)
     }
 
     /// CoW-broken frames leaked because a TLB shootdown was not acknowledged.

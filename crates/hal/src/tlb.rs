@@ -187,7 +187,150 @@ pub fn note_cr3(root: u64) {
         if me < MAX_CPUS && !USER_CPU[me].load(Ordering::Relaxed) {
             USER_CPU[me].store(true, Ordering::SeqCst);
         }
+        if me < MAX_CPUS {
+            rootset::note(&mut CpuRoots(me), root);
+        }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Per-root target scope (CoW fork downgrade / CoW break of one address space).
+// ---------------------------------------------------------------------------
+
+/// Roots each CPU may hold translations for since its last full flush
+/// (PCID-tagged entries outlive a CR3 switch away). `0` = free slot.
+const ROOT_SLOTS: usize = 4;
+static ROOTS: [[AtomicU64; ROOT_SLOTS]; MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; ROOT_SLOTS] }; MAX_CPUS];
+/// Sticky until the next full flush: a root did not fit in `ROOTS`, so this
+/// CPU may hold anything (always targeted).
+static ROOTS_OVF: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Last root `note_cr3` recorded on this CPU (possibly not loaded yet).
+static LAST_NOTED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Per-CPU root set protocol, shared by production ([`CpuRoots`]) and the
+/// Kani model. Invariant (`prove_root_scope_skip_is_sound`): a CPU that may
+/// cache translations of root `r` has `holds(r)`. `note` runs before the CR3
+/// load (SeqCst), `prune` only right after a full local flush, and only on
+/// the CPU itself (IPI context), so it may interrupt `note` at any step.
+pub mod rootset {
+    pub const SLOTS: usize = super::ROOT_SLOTS;
+
+    pub trait Slots {
+        fn get(&self, i: usize) -> u64;
+        fn cas_free(&mut self, i: usize, root: u64) -> bool;
+        fn set(&mut self, i: usize, v: u64);
+        fn ovf(&self) -> bool;
+        fn set_ovf(&mut self, v: bool);
+        fn last(&self) -> u64;
+        fn set_last(&mut self, root: u64);
+    }
+
+    /// Record `root` before it is loaded into CR3.
+    pub fn note<S: Slots>(s: &mut S, root: u64) {
+        if root == 0 {
+            return;
+        }
+        // First: a prune interrupting the rest of this keeps `last`.
+        s.set_last(root);
+        loop {
+            let mut free = None;
+            let mut i = 0;
+            while i < SLOTS {
+                let v = s.get(i);
+                if v == root {
+                    return;
+                }
+                if v == 0 && free.is_none() {
+                    free = Some(i);
+                }
+                i += 1;
+            }
+            match free {
+                Some(i) if s.cas_free(i, root) => return,
+                // Raced with a prune on this CPU: rescan.
+                Some(_) => continue,
+                None => {
+                    s.set_ovf(true);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// After this CPU flushed every PCID: only the loaded root `cur` and a
+    /// root being noted (`last`) can be cached from now on. Kept values are
+    /// written before anything is cleared.
+    pub fn prune<S: Slots>(s: &mut S, cur: u64, kernel: u64) {
+        let last = s.last();
+        let keep = |r: u64| if r == kernel { 0 } else { r };
+        let (a, b) = (keep(cur), keep(last));
+        let b = if b == a { 0 } else { b };
+        s.set(0, a);
+        s.set(1, b);
+        let mut i = 2;
+        while i < SLOTS {
+            s.set(i, 0);
+            i += 1;
+        }
+        s.set_ovf(false);
+    }
+
+    /// May this CPU hold translations of `root`?
+    pub fn holds<S: Slots>(s: &S, root: u64) -> bool {
+        if s.ovf() {
+            return true;
+        }
+        let mut i = 0;
+        while i < SLOTS {
+            if s.get(i) == root {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+struct CpuRoots(usize);
+
+impl rootset::Slots for CpuRoots {
+    fn get(&self, i: usize) -> u64 {
+        ROOTS[self.0][i].load(Ordering::SeqCst)
+    }
+    fn cas_free(&mut self, i: usize, root: u64) -> bool {
+        ROOTS[self.0][i]
+            .compare_exchange(0, root, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+    fn set(&mut self, i: usize, v: u64) {
+        ROOTS[self.0][i].store(v, Ordering::SeqCst);
+    }
+    fn ovf(&self) -> bool {
+        ROOTS_OVF[self.0].load(Ordering::SeqCst)
+    }
+    fn set_ovf(&mut self, v: bool) {
+        ROOTS_OVF[self.0].store(v, Ordering::SeqCst);
+    }
+    fn last(&self) -> u64 {
+        LAST_NOTED[self.0].load(Ordering::SeqCst)
+    }
+    fn set_last(&mut self, root: u64) {
+        LAST_NOTED[self.0].store(root, Ordering::SeqCst);
+    }
+}
+
+/// Right after a full flush of the calling CPU's TLB (every PCID).
+fn prune_roots(me: usize) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    if me < MAX_CPUS {
+        rootset::prune(
+            &mut CpuRoots(me),
+            hw::current_root(),
+            KERNEL_ROOT.load(Ordering::SeqCst),
+        );
+    }
+    let _ = me;
 }
 
 /// Remote shootdowns completed / failed so far.
@@ -295,6 +438,14 @@ mod hw {
         }
     }
 
+    /// The PML4 physical address in CR3 (PCID and NOFLUSH bits masked).
+    pub(super) fn current_root() -> u64 {
+        let cr3: u64;
+        // SAFETY: reading CR3 has no side effects.
+        unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+        cr3 & 0x000f_ffff_ffff_f000
+    }
+
     /// The PCID in CR3[11:0] (0 when PCIDE is off).
     pub(super) fn current_pcid() -> u16 {
         let cr3: u64;
@@ -358,6 +509,8 @@ pub struct X86 {
     me: usize,
     /// Only CPUs that ever loaded a user root (see module docs).
     user_only: bool,
+    /// Nonzero: only CPUs that may cache this root ([`rootset::holds`]).
+    root: u64,
 }
 
 impl Initiator for X86 {
@@ -370,6 +523,7 @@ impl Initiator for X86 {
     fn is_target(&self, cpu: usize) -> bool {
         ONLINE[cpu].load(Ordering::SeqCst)
             && (!self.user_only || USER_CPU[cpu].load(Ordering::SeqCst))
+            && (self.root == 0 || rootset::holds(&CpuRoots(cpu), self.root))
     }
     fn local_flush(&mut self, va: u64) {
         // KPTI: `invlpg` only reaches the current PCID, so also flush the
@@ -408,6 +562,7 @@ impl Responder for X86Responder {
     fn flush_all(&mut self) {
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
         hw::flush_all();
+        prune_roots(self_index());
     }
     fn ack(&mut self, cpu: usize, generation: u64) {
         ACK[cpu].store(generation, Ordering::Release);
@@ -469,6 +624,7 @@ pub fn register_cpu(index: usize, base: u64) {
     ONLINE[index].store(true, Ordering::SeqCst);
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     hw::flush_all();
+    prune_roots(index);
 }
 
 /// Invalidate `va` on this CPU only, in both KPTI PCIDs. For permission
@@ -491,6 +647,24 @@ pub fn flush_page(va: u64) -> bool {
 /// As [`flush_page`]; with `user_only` (a user-half VA under a user root, see
 /// module docs) only CPUs that ever loaded a user root are interrupted.
 pub fn flush_page_scoped(va: u64, user_only: bool) -> bool {
+    flush_page_targets(va, user_only, 0)
+}
+
+/// As [`flush_page_scoped`] for a user-half `va` of `root`: only CPUs that
+/// may cache `root` (see [`rootset`]) are interrupted.
+pub fn flush_page_root(va: u64, root: u64) -> bool {
+    flush_page_targets(va, true, root)
+}
+
+/// Every CPU that may cache `root` drops all its translations (a whole
+/// address space was downgraded, e.g. CoW fork). `true` iff all acknowledged.
+pub fn flush_root_cpus(root: u64) -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    hw::flush_all();
+    flush_page_targets(0, true, root)
+}
+
+fn flush_page_targets(va: u64, user_only: bool, root: u64) -> bool {
     let me = self_index();
     // Liveness: a would-be initiator (possibly with interrupts off) keeps
     // answering the current holder's request while it waits for the lock, so
@@ -509,7 +683,11 @@ pub fn flush_page_scoped(va: u64, user_only: bool) -> bool {
     let Some(mut generation) = w.guard else {
         return false;
     };
-    let mut a = X86 { me, user_only };
+    let mut a = X86 {
+        me,
+        user_only,
+        root,
+    };
     let remote = (0..a.cpus()).any(|c| c != me && a.is_target(c));
     let ok = shootdown(&mut generation, &mut a, va, SPINS);
     if remote {
@@ -927,6 +1105,11 @@ pub fn selftest() -> Result<usize, &'static str> {
         {
             return Err("TLB shootdown: an AP's ack is behind the request");
         }
+    }
+    // Per-root scope: a root no CPU ever loaded interrupts nobody.
+    let before = stats().0;
+    if !flush_root_cpus(0x000f_ffff_ffff_f000) || stats().0 != before {
+        return Err("per-root shootdown targeted a CPU that never loaded the root");
     }
     Ok(n.saturating_sub(1))
 }
@@ -1692,5 +1875,209 @@ mod tso_proofs {
         let j: usize = kani::any();
         kani::assume(j < MAX_CPUS && j != c);
         assert_eq!(ACK[j].load(Ordering::Relaxed), before[j]);
+    }
+}
+
+/// Model of one CPU's root set for [`rootset`]: every slot access first runs
+/// `hook`, where the other actors may step: the hardware walker fills from
+/// the loaded root, a shootdown IPI interrupts (full flush + `prune`), and
+/// the initiator clears root `R`'s PTE and then evaluates `holds(R)`.
+/// Modeling assumption: the initiator's `holds` read is one atomic step.
+/// Under x86-TSO the reader can see a mix of old and new slot values from a
+/// concurrent `prune`, but `prune` writes the kept roots before it clears
+/// anything, so every mix still contains every root that may be cached.
+#[cfg(any(kani, test))]
+mod rootset_model {
+    use super::rootset::{self, SLOTS, Slots};
+
+    pub const K: u64 = 0x1000;
+    pub const R: u64 = 0x2000;
+
+    pub struct M {
+        pub slots: [u64; SLOTS],
+        pub ovf: bool,
+        pub last: u64,
+        pub cur: u64,
+        pub cached_r: bool,
+        pub pte: bool,
+        pub init_pc: u8,
+        pub in_irq: bool,
+        pub irqs: u8,
+        pub choice: fn(&mut M) -> u8,
+    }
+
+    struct Raw<'a>(&'a M);
+    impl Slots for Raw<'_> {
+        fn get(&self, i: usize) -> u64 {
+            self.0.slots[i]
+        }
+        fn cas_free(&mut self, _: usize, _: u64) -> bool {
+            unreachable!()
+        }
+        fn set(&mut self, _: usize, _: u64) {}
+        fn ovf(&self) -> bool {
+            self.0.ovf
+        }
+        fn set_ovf(&mut self, _: bool) {}
+        fn last(&self) -> u64 {
+            self.0.last
+        }
+        fn set_last(&mut self, _: u64) {}
+    }
+
+    impl M {
+        pub fn new(choice: fn(&mut M) -> u8) -> Self {
+            M {
+                slots: [0; SLOTS],
+                ovf: false,
+                last: 0,
+                cur: K,
+                cached_r: false,
+                pte: true,
+                init_pc: 0,
+                in_irq: false,
+                irqs: 0,
+                choice,
+            }
+        }
+        pub fn initiator_step(&mut self) {
+            match self.init_pc {
+                0 => self.pte = false,
+                1 => {
+                    if rootset::holds(&Raw(self), R) {
+                        self.cached_r = false; // targeted: IPI flush + ack
+                    }
+                }
+                _ => return,
+            }
+            self.init_pc += 1;
+        }
+        pub fn irq_prune(&mut self) {
+            self.in_irq = true;
+            self.irqs += 1;
+            self.cached_r = false; // full flush of every PCID
+            let cur = self.cur;
+            rootset::prune(self, cur, K);
+            self.in_irq = false;
+        }
+        pub fn hook(&mut self) {
+            match (self.choice)(self) {
+                1 if self.cur == R && self.pte => self.cached_r = true,
+                2 => self.initiator_step(),
+                3 if !self.in_irq && self.irqs < 2 => self.irq_prune(),
+                _ => {}
+            }
+        }
+        /// `write_cr3`: note (with hooks inside), then load.
+        pub fn switch(&mut self, root: u64) {
+            if root != K {
+                rootset::note(self, root);
+            }
+            self.hook();
+            self.cur = root;
+        }
+    }
+
+    impl Slots for M {
+        fn get(&self, i: usize) -> u64 {
+            self.slots[i]
+        }
+        fn cas_free(&mut self, i: usize, root: u64) -> bool {
+            self.hook();
+            if self.slots[i] == 0 {
+                self.slots[i] = root;
+                true
+            } else {
+                false
+            }
+        }
+        fn set(&mut self, i: usize, v: u64) {
+            self.hook();
+            self.slots[i] = v;
+        }
+        fn ovf(&self) -> bool {
+            self.ovf
+        }
+        fn set_ovf(&mut self, v: bool) {
+            self.hook();
+            self.ovf = v;
+        }
+        fn last(&self) -> u64 {
+            self.last
+        }
+        fn set_last(&mut self, root: u64) {
+            self.hook();
+            self.last = root;
+        }
+    }
+}
+
+#[cfg(kani)]
+mod rootset_proofs {
+    use super::rootset_model::*;
+
+    fn any_choice(_: &mut M) -> u8 {
+        kani::any()
+    }
+
+    /// Per-root scope: a CPU the initiator skipped (`holds(R)` false after
+    /// the PTE change) never keeps a stale translation of `R`, across any
+    /// interleaving of root switches (enough to overflow the slots), IPI
+    /// prunes interrupting `note` at every slot access, and walker fills.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_root_scope_skip_is_sound() {
+        let mut m = M::new(any_choice);
+        let roots = [R, 0x3000, 0x4000, 0x5000, 0x6000, K];
+        let mut n = 0;
+        while n < 4 {
+            n += 1;
+            let i: usize = kani::any();
+            kani::assume(i < roots.len());
+            m.switch(roots[i]);
+            m.hook();
+        }
+        while m.init_pc < 2 {
+            m.initiator_step();
+        }
+        assert!(!m.cached_r, "skipped CPU kept a stale translation of R");
+        // Non-vacuity: the skip happens and so does a stale-prone fill.
+        kani::cover!(m.init_pc == 2 && m.cur == R);
+    }
+}
+
+#[cfg(test)]
+mod rootset_tests {
+    use super::rootset::{self, SLOTS};
+    use super::rootset_model::*;
+
+    fn quiet(_: &mut M) -> u8 {
+        0
+    }
+
+    #[test]
+    fn note_prune_holds() {
+        let mut m = M::new(quiet);
+        assert!(!rootset::holds(&m, R));
+        m.switch(R);
+        assert!(rootset::holds(&m, R));
+        m.switch(0x3000);
+        // R's PCID-tagged entries may survive the switch away.
+        assert!(rootset::holds(&m, R));
+        m.irq_prune();
+        assert!(!rootset::holds(&m, R), "a full flush drops R");
+        assert!(rootset::holds(&m, 0x3000), "loaded root kept");
+        for r in 1..=(SLOTS as u64 + 1) {
+            m.switch(0x10_0000 * r);
+        }
+        assert!(
+            m.ovf && rootset::holds(&m, 0xdead_0000),
+            "overflow targets all"
+        );
+        m.irq_prune();
+        assert!(!m.ovf && !rootset::holds(&m, 0xdead_0000));
+        m.switch(K);
+        m.irq_prune();
+        assert!(m.slots.iter().all(|&s| s != K), "kernel root never tracked");
     }
 }
