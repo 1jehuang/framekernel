@@ -162,11 +162,35 @@ const MAX_RECYCLED_FRAMES: usize = 16;
 
 /// Region-backed physical frame allocator with O(1) recycled allocation.
 ///
+/// Frames a device may currently DMA to (see `dma_pin`).
+#[cfg(not(kani))]
+const MAX_DMA_PINS: usize = 1024;
+#[cfg(kani)]
+const MAX_DMA_PINS: usize = 2;
+
+/// One DMA-pinned frame: outstanding device mappings and whether its owner
+/// already asked to free it (the free completes on the last unpin).
+#[derive(Clone, Copy)]
+struct DmaPin {
+    addr: u64,
+    count: u32,
+    free_deferred: bool,
+}
+
+impl DmaPin {
+    const EMPTY: Self = Self {
+        addr: 0,
+        count: 0,
+        free_deferred: false,
+    };
+}
+
 /// Reclamation checks issued-address membership and rejects already recycled frames.
-/// `PhysFrame` remains a public, copyable address, not a linear ownership token:
-/// a stale/forged handle naming a currently allocated frame cannot be distinguished
-/// from its legitimate owner. Callers must still uphold exclusive ownership.
+/// Outside `hal`, `PhysFrame` is a linear (non-`Copy`) owner token. Frames that
+/// a device may DMA to are pinned and never returned to the free pool until every
+/// device mapping is revoked and its IOTLB invalidation has completed.
 pub struct FrameAllocator {
+    dma_pins: [DmaPin; MAX_DMA_PINS],
     regions: [MemoryRegion; MAX_MEMORY_REGIONS],
     region_count: usize,
     region_starts: [u64; MAX_MEMORY_REGIONS],
@@ -186,6 +210,7 @@ pub struct FrameAllocator {
 impl FrameAllocator {
     pub const fn empty() -> Self {
         Self {
+            dma_pins: [DmaPin::EMPTY; MAX_DMA_PINS],
             regions: [MemoryRegion::EMPTY; MAX_MEMORY_REGIONS],
             region_count: 0,
             region_starts: [0; MAX_MEMORY_REGIONS],
@@ -368,8 +393,88 @@ impl FrameAllocator {
         self.try_dealloc_frame(frame);
     }
 
+    /// Index of the live pin for `addr`, if any.
+    fn pin_slot(&self, addr: u64) -> Option<usize> {
+        self.dma_pins
+            .iter()
+            .position(|p| p.count != 0 && p.addr == addr)
+    }
+
+    /// Whether a device may currently DMA to `addr`.
+    pub fn is_dma_pinned(&self, addr: u64) -> bool {
+        self.pin_slot(addr).is_some()
+    }
+
+    /// Record one more device mapping of an allocated frame. Must precede the
+    /// IOMMU map (and bus mastering without an IOMMU). Fails if the frame is not
+    /// currently issued or the pin table is full; the caller must not map then.
+    pub fn dma_pin(&mut self, frame: &PhysFrame) -> bool {
+        if !self.is_issued_live(frame.addr) {
+            return false;
+        }
+        if let Some(i) = self.pin_slot(frame.addr) {
+            let Some(c) = self.dma_pins[i].count.checked_add(1) else {
+                return false;
+            };
+            self.dma_pins[i].count = c;
+            return true;
+        }
+        let Some(i) = self.dma_pins.iter().position(|p| p.count == 0) else {
+            return false;
+        };
+        self.dma_pins[i] = DmaPin {
+            addr: frame.addr,
+            count: 1,
+            free_deferred: false,
+        };
+        true
+    }
+
+    /// Drop one device mapping. Call only after the IOMMU unmap *and* IOTLB
+    /// invalidation completed (or the device is quiesced without an IOMMU). If
+    /// the owner already freed the frame, the deferred free happens now.
+    /// Returns false for a frame that was not pinned.
+    pub fn dma_unpin(&mut self, addr: u64) -> bool {
+        let Some(i) = self.pin_slot(addr) else {
+            return false;
+        };
+        self.dma_pins[i].count -= 1;
+        if self.dma_pins[i].count == 0 {
+            let deferred = self.dma_pins[i].free_deferred;
+            self.dma_pins[i] = DmaPin::EMPTY;
+            if deferred {
+                self.try_dealloc_frame(PhysFrame::from_raw(addr));
+            }
+        }
+        true
+    }
+
+    /// Issued and not currently free (recycled stack or bitmap).
+    fn is_issued_live(&self, addr: u64) -> bool {
+        if addr % PAGE_SIZE != 0
+            || !(0..self.region_count)
+                .any(|i| self.region_starts[i] <= addr && addr < self.regions[i].start)
+        {
+            return false;
+        }
+        if let Some(bm) = self.bitmap.as_deref() {
+            let Some(index) = addr.checked_sub(self.bitmap_base) else {
+                return false;
+            };
+            let index = (index / PAGE_SIZE) as usize;
+            return index / 64 < bm.len() && bm[index / 64] & (1 << (index % 64)) == 0;
+        }
+        !self.recycled[..self.recycled_count].contains(&addr)
+    }
+
     fn try_dealloc_frame(&mut self, frame: PhysFrame) -> bool {
         if frame.addr % PAGE_SIZE != 0 {
+            return false;
+        }
+        if let Some(i) = self.pin_slot(frame.addr) {
+            // A device may still write this frame: defer the free until the
+            // last IOMMU revocation completes. Never hand it to another owner.
+            self.dma_pins[i].free_deferred = true;
             return false;
         }
         if self.bitmap.is_some() {
@@ -534,6 +639,48 @@ pub fn alloc_frame() -> Option<PhysFrame> {
 /// Return one 4 KiB physical frame to the global allocator.
 pub fn dealloc_frame(frame: PhysFrame) {
     FRAME_ALLOC.lock().dealloc_frame(frame);
+}
+
+/// Pin `frame` for device DMA (see `FrameAllocator::dma_pin`).
+pub(crate) fn dma_pin(frame: &PhysFrame) -> bool {
+    FRAME_ALLOC.lock().dma_pin(frame)
+}
+
+/// Release one DMA pin after revocation + invalidation completed.
+pub(crate) fn dma_unpin(addr: u64) -> bool {
+    FRAME_ALLOC.lock().dma_unpin(addr)
+}
+
+/// Guest regression: a DMA-pinned frame survives its owner's free and is
+/// returned to the pool only by the final unpin.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub(crate) fn dma_pin_selftest() -> Result<(), &'static str> {
+    let f = alloc_frame().ok_or("OOM in DMA pin selftest")?;
+    let addr = f.addr;
+    let (before, _) = frame_stats();
+    if !dma_pin(&f) || !dma_pin(&f) {
+        return Err("dma_pin rejected an allocated frame");
+    }
+    dealloc_frame(f);
+    if frame_stats().0 != before || !is_dma_pinned(addr) {
+        return Err("free of a DMA-pinned frame was not deferred");
+    }
+    if !dma_unpin(addr) || frame_stats().0 != before {
+        return Err("first unpin released a still-mapped frame");
+    }
+    if !dma_unpin(addr) || frame_stats().0 != before - 1 || is_dma_pinned(addr) {
+        return Err("final unpin did not complete the deferred free");
+    }
+    if dma_unpin(addr) || dma_pin(&PhysFrame::from_raw(addr)) {
+        return Err("stale unpin/pin of a free frame accepted");
+    }
+    crate::kprintln!("[rust-kernel] P0 DMA pin: deferred free until last IOMMU revocation passed");
+    Ok(())
+}
+
+/// Whether a device may currently DMA to `addr`.
+pub fn is_dma_pinned(addr: u64) -> bool {
+    FRAME_ALLOC.lock().is_dma_pinned(addr)
 }
 
 /// Bulk-return a slice of 4 KiB physical frames to the global allocator in one lock acquisition.
@@ -978,6 +1125,28 @@ mod tests {
 
         let f3 = alloc.alloc_frame().unwrap();
         assert_eq!(f3.addr, f1_addr, "deallocated frame should be reused");
+    }
+
+    #[test]
+    fn dma_pinned_frames_are_never_reissued_until_unpinned() {
+        let mut info = BootInfo::empty();
+        info.push_usable_region(MIN_ALLOC_ADDR, 2 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::empty();
+        alloc.init_from_boot_info(&info);
+        let f = alloc.alloc_frame().unwrap();
+        let addr = f.addr;
+        assert!(alloc.dma_pin(&f));
+        alloc.dealloc_frame(f);
+        assert_eq!(alloc.allocated_frames(), 1);
+        let g = alloc.alloc_frame().unwrap();
+        assert_ne!(g.addr, addr);
+        assert!(
+            alloc.alloc_frame().is_none(),
+            "pinned frame must not be reissued"
+        );
+        assert!(alloc.dma_unpin(addr));
+        assert_eq!(alloc.alloc_frame().map(|f| f.addr), Some(addr));
+        assert!(!alloc.dma_pin(&PhysFrame::from_raw(addr + 16 * PAGE_SIZE)));
     }
 
     #[test]

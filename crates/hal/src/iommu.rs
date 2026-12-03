@@ -622,16 +622,34 @@ mod hw {
         flush(&u)
     }
 
+    /// True iff, on return, `dev` can no longer reach `frame`: either no
+    /// translation is active (device quiesced by caller), or the PTE was removed
+    /// and the context/IOTLB invalidation completed.
     pub(super) fn unmap(dev: &PciDevice, frame: u64) -> bool {
         let mut st = STATE.lock();
+        if st.phase != Phase::Active {
+            return true;
+        }
         let Some(a) = find(&st, source_id(dev.bus, dev.dev, dev.func)) else {
             return false;
         };
-        let ok = st.space.unmap(&a.dom, frame);
-        if let Some(u) = st.units[a.unit] {
-            let _ = flush(&u);
+        if !st.space.unmap(&a.dom, frame) {
+            return false;
         }
-        ok
+        match st.units[a.unit] {
+            Some(u) => flush(&u).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Whether `dev`'s domain currently has a translation for `frame`.
+    pub(super) fn maps(dev: &PciDevice, frame: u64) -> bool {
+        let st = STATE.lock();
+        if st.phase != Phase::Active {
+            return true;
+        }
+        find(&st, source_id(dev.bus, dev.dev, dev.func))
+            .is_some_and(|a| st.space.translate(&a.dom, frame).is_some())
     }
 
     pub(super) fn translates(dev: &PciDevice) -> bool {
@@ -698,24 +716,45 @@ pub fn map_dma(
     frame: &crate::mm::PhysFrame,
     write: bool,
 ) -> Result<(), &'static str> {
-    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    return hw::map(dev, frame.addr, write);
-    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
-    {
-        let _ = (dev, frame, write);
-        Ok(())
+    // Pin first: from here until a completed revocation the frame can never be
+    // freed to another owner, with or without IOMMU translation.
+    if !crate::mm::dma_pin(frame) {
+        return Err("DMA map of a frame that is not allocated (or pin table full)");
     }
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    let r = hw::map(dev, frame.addr, write);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let r = {
+        let _ = (dev, write);
+        Ok(())
+    };
+    if r.is_err() {
+        // A failed map may have installed the PTE before a failed flush; only
+        // unpin if the device certainly cannot reach the frame.
+        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+        let revoked = !hw::maps(dev, frame.addr);
+        #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+        let revoked = true;
+        if revoked {
+            crate::mm::dma_unpin(frame.addr);
+        }
+    }
+    r
 }
 
-/// Revoke `frame` from `dev`'s domain and flush the IOTLB.
+/// Revoke `frame` from `dev`'s domain and flush the IOTLB. The DMA pin is
+/// released only once the invalidation completed; if it did not, the frame stays
+/// pinned (leaked) rather than reusable while a stale IOTLB entry may exist.
+/// Without an IOMMU the caller must have quiesced the device for this frame.
 pub fn unmap_dma(dev: &PciDevice, frame: &crate::mm::PhysFrame) -> bool {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    return hw::unmap(dev, frame.addr);
+    let invalidated = hw::unmap(dev, frame.addr);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
-    {
-        let _ = (dev, frame);
-        false
-    }
+    let invalidated = {
+        let _ = dev;
+        true
+    };
+    invalidated && crate::mm::dma_unpin(frame.addr)
 }
 
 /// Whether DMA from `dev` is currently confined by VT-d translation.

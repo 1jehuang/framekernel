@@ -383,6 +383,7 @@ mod x86_64 {
         mm::dealloc_frame(frame);
         crate::uaccess::selftest()?;
         crate::heap_guard_selftest::run()?;
+        mm::dma_pin_selftest()?;
         crate::kprintln!(
             "[rust-kernel] P0 heap frame guard: forged heap frames rejected by write/zero/dealloc/map/reinit"
         );

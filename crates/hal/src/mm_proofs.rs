@@ -247,3 +247,75 @@ fn bitmap_recycler_never_double_allocates() {
         );
     }
 }
+
+/// DMA pinning composed with the bitmap recycler: an arbitrary 6-step history of
+/// alloc, pin (map_dma), unpin (completed IOMMU revocation) and owner free over 2
+/// frames. A frame with an outstanding device mapping is never reissued, an
+/// owner's free of a pinned frame is deferred (not lost), the last unpin
+/// completes it, and pins on unissued frames are refused.
+#[kani::proof]
+#[kani::unwind(8)]
+fn dma_pinned_frames_never_reissued() {
+    const N: usize = 2;
+    let mut info = BootInfo::empty();
+    info.push_usable_region(MIN_ALLOC_ADDR, N as u64 * PAGE_SIZE);
+    let mut alloc = FrameAllocator::empty();
+    alloc.init_from_boot_info(&info);
+    if kani::any() {
+        let bm: &'static mut [u64] = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u64; 1]));
+        assert!(alloc.enable_bitmap(bm));
+    }
+    // Reference model per frame: owned by software, device pin count, free requested.
+    let mut owned = [false; N];
+    let mut pins = [0u32; N];
+    let mut freed = [false; N];
+    for _ in 0..6 {
+        let i = kani::any::<bool>() as usize;
+        let addr = MIN_ALLOC_ADDR + i as u64 * PAGE_SIZE;
+        match kani::any::<u8>() % 4 {
+            0 => {
+                if let Some(f) = alloc.alloc_frame() {
+                    let j = ((f.addr - MIN_ALLOC_ADDR) / PAGE_SIZE) as usize;
+                    assert!(j < N);
+                    assert!(
+                        !owned[j] && pins[j] == 0,
+                        "reissued a live or DMA-pinned frame"
+                    );
+                    owned[j] = true;
+                    freed[j] = false;
+                }
+            }
+            1 => {
+                let live = owned[i] || pins[i] > 0;
+                let ok = alloc.dma_pin(&PhysFrame::from_raw(addr));
+                if !live {
+                    assert!(!ok, "pinned a free frame");
+                }
+                if ok {
+                    pins[i] += 1;
+                }
+            }
+            2 => {
+                let ok = alloc.dma_unpin(addr);
+                assert_eq!(ok, pins[i] > 0);
+                if ok {
+                    pins[i] -= 1;
+                }
+            }
+            _ => {
+                if owned[i] {
+                    alloc.dealloc_frame(PhysFrame::from_raw(addr));
+                    owned[i] = false;
+                    freed[i] = true;
+                }
+            }
+        }
+        // Allocated = frames owned by software or still reachable by a device.
+        let held = (0..N).filter(|&j| owned[j] || pins[j] > 0).count() as u64;
+        assert_eq!(alloc.allocated_frames(), held);
+        for j in 0..N {
+            let a = MIN_ALLOC_ADDR + j as u64 * PAGE_SIZE;
+            assert_eq!(alloc.is_dma_pinned(a), pins[j] > 0);
+        }
+    }
+}
