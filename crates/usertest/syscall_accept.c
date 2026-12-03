@@ -769,6 +769,49 @@ static int inet_accept(void) {
         close(l2);
     }
 
+    /* Pipes: `yes | head -1` ends (the writer blocks on the full pipe, then
+       dies of SIGPIPE when the last reader, inherited by fork and dup'd,
+       closes); SIG_IGN gives EPIPE and poll reports POLLERR. */
+    {
+        int pp[2];
+        CHECK(pipe(pp) == 0);
+        pid_t y = fork();
+        CHECK(y >= 0);
+        if (y == 0) {
+            signal(SIGPIPE, SIG_DFL);
+            close(pp[0]);
+            char line[256];
+            memset(line, 'y', sizeof line);
+            for (;;)
+                if (write(pp[1], line, sizeof line) < 0) _exit(40);
+        }
+        close(pp[1]);
+        int rd2 = dup(pp[0]);
+        CHECK(rd2 >= 0);
+        pid_t h = fork(); /* inherits both read ends, reads a while */
+        CHECK(h >= 0);
+        if (h == 0) {
+            char c;
+            _exit(read(rd2, &c, 1) == 1 ? 0 : 41);
+        }
+        CHECK(waitpid(h, &status, 0) == h && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        struct timespec nap = {0, 20 * 1000 * 1000};
+        nanosleep(&nap, NULL); /* writer fills 64 KiB and blocks */
+        char c;
+        CHECK(read(pp[0], &c, 1) == 1 && c == 'y');
+        close(pp[0]);
+        close(rd2);
+        CHECK(waitpid(y, &status, 0) == y && WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE);
+
+        CHECK(pipe(pp) == 0);
+        close(pp[0]);
+        signal(SIGPIPE, SIG_IGN);
+        struct pollfd pf = {.fd = pp[1], .events = POLLOUT};
+        CHECK(poll(&pf, 1, 0) == 1 && (pf.revents & POLLERR));
+        CHECK(write(pp[1], "x", 1) == -1 && errno == EPIPE); /* SIGPIPE ignored */
+        close(pp[1]);
+    }
+
     /* UDP */
     int u1 = socket(AF_INET, SOCK_DGRAM, 0), u2 = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(u1 >= 0 && u2 >= 0);

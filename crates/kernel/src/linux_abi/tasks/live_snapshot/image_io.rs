@@ -420,7 +420,7 @@ fn fds_blob(p: &ProcessContext, objs: &mut ObjOut) -> Result<Vec<u8>, i64> {
                 offset,
                 writable,
             } => (FD_FILE, *offset as u64, *writable as u64, path.as_bytes()),
-            FdEntry::PipeRead(pp) | FdEntry::PipeWrite(pp) => {
+            FdEntry::PipeRead(PipeReader(pp, _)) | FdEntry::PipeWrite(pp) => {
                 let id = objs.id(Arc::as_ptr(pp) as usize, |o| {
                     let g = pp.lock();
                     let (a, c) = g.data.as_slices();
@@ -464,7 +464,9 @@ fn fds_blob(p: &ProcessContext, objs: &mut ObjOut) -> Result<Vec<u8>, i64> {
 }
 
 enum Obj {
-    Pipe(Arc<SpinLock<PipeBuf>>),
+    /// The buffer and its read-end liveness token (only imported read ends
+    /// keep it, so a pipe with no reader in the image gives `EPIPE`).
+    Pipe(Arc<SpinLock<PipeBuf>>, Arc<()>),
     Event(Arc<SpinLock<EventCounter>>),
 }
 
@@ -480,12 +482,17 @@ fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
         let data = r.bytes(MAX_PIPE_BYTES)?;
         let flag = |v: u64| (v <= 1).then_some(v == 1);
         out.push(match k {
-            OBJ_PIPE if c == 0 => Obj::Pipe(Arc::new(SpinLock::new(PipeBuf {
-                data: data.iter().copied().collect(),
-                writers: 0,
-                read_nonblocking: flag(a)?,
-                write_nonblocking: flag(bb)?,
-            }))),
+            OBJ_PIPE if c == 0 => {
+                let token = Arc::new(());
+                let buf = Arc::new(SpinLock::new(PipeBuf {
+                    data: data.iter().copied().collect(),
+                    writers: 0,
+                    readers: Arc::downgrade(&token),
+                    read_nonblocking: flag(a)?,
+                    write_nonblocking: flag(bb)?,
+                }));
+                Obj::Pipe(buf, token)
+            }
             // eventfd counters never reach u64::MAX (write returns EINVAL).
             OBJ_EVENT if data.is_empty() && a < u64::MAX => {
                 Obj::Event(Arc::new(SpinLock::new(EventCounter {
@@ -536,8 +543,10 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
                 }
             }
             FD_PIPE_R | FD_PIPE_W => match obj()? {
-                Obj::Pipe(pp) if kind == FD_PIPE_R => FdEntry::PipeRead(pp.clone()),
-                Obj::Pipe(pp) => FdEntry::PipeWrite(pp.clone()),
+                Obj::Pipe(pp, t) if kind == FD_PIPE_R => {
+                    FdEntry::PipeRead(PipeReader(pp.clone(), t.clone()))
+                }
+                Obj::Pipe(pp, _) => FdEntry::PipeWrite(pp.clone()),
                 _ => return None,
             },
             FD_EVENT => match obj()? {

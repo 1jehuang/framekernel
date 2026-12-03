@@ -75,11 +75,15 @@ pub(super) fn revents(f: &InetFile, events: u16) -> u16 {
     r & (events | inet::POLLERR | inet::POLLHUP)
 }
 
-/// Whether `fd` of the current process is an AF_INET socket (the blocking
-/// syscall gate only routes `write` through itself for these).
-pub(super) fn is_inet_fd(fd: u64) -> bool {
+/// Whether `fd` of the current process is an AF_INET socket or a pipe write
+/// end (the blocking syscall gate only routes `write` through itself for
+/// these).
+pub(super) fn is_blocking_write_fd(fd: u64) -> bool {
     cur_proc().lock().as_ref().is_some_and(|p| {
-        matches!(p.fds.get(fd as usize), Some(Some(FdEntry::Socket(_))))
+        matches!(
+            p.fds.get(fd as usize),
+            Some(Some(FdEntry::Socket(_) | FdEntry::PipeWrite(_)))
+        )
     })
 }
 

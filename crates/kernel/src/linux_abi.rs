@@ -221,9 +221,27 @@ struct EventCounter {
     nonblocking: bool,
 }
 
+/// Linux default pipe capacity (16 pages); a blocking writer waits for room.
+const PIPE_CAP: usize = 64 * 1024;
+
+/// A pipe read end: the buffer plus a liveness token (see `PipeBuf::readers`).
+#[derive(Clone)]
+struct PipeReader(Arc<SpinLock<PipeBuf>>, Arc<()>);
+
+impl core::ops::Deref for PipeReader {
+    type Target = Arc<SpinLock<PipeBuf>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 struct PipeBuf {
     data: VecDeque<u8>,
     writers: usize,
+    /// Liveness of the read ends: every [`PipeReader`] (in an fd table, an
+    /// in-flight SCM_RIGHTS packet or a snapshot) holds the strong side, so
+    /// the last close, exit or drop makes writers see `EPIPE`.
+    readers: alloc::sync::Weak<()>,
     read_nonblocking: bool,
     write_nonblocking: bool,
 }
@@ -494,7 +512,7 @@ enum FdEntry {
         offset: usize,
         writable: bool,
     },
-    PipeRead(Arc<SpinLock<PipeBuf>>),
+    PipeRead(PipeReader),
     PipeWrite(Arc<SpinLock<PipeBuf>>),
     /// Interest list: (fd, events, user data, last reported edge-triggered bits).
     Epoll(Arc<SpinLock<Vec<EpollItem>>>),
@@ -627,7 +645,9 @@ impl ProcessContext {
             0x541b => {
                 // FIONREAD
                 let size = match self.fds[fd].as_ref().unwrap() {
-                    FdEntry::PipeRead(pipe) | FdEntry::PipeWrite(pipe) => pipe.lock().data.len(),
+                    FdEntry::PipeRead(PipeReader(pipe, _)) | FdEntry::PipeWrite(pipe) => {
+                        pipe.lock().data.len()
+                    }
                     _ => return -ENOTTY,
                 };
                 self.copy_out(
@@ -644,6 +664,7 @@ impl ProcessContext {
     fn poll_revents(&self, fd: i32, events: u16) -> u16 {
         const POLLIN: u16 = 1;
         const POLLOUT: u16 = 4;
+        const POLLERR_BIT: u16 = 8;
         const POLLHUP: u16 = 0x10;
         const POLLNVAL: u16 = 0x20;
         if fd < 0 {
@@ -673,7 +694,17 @@ impl ProcessContext {
                     events & POLLIN
                 }) | if pipe.writers == 0 { POLLHUP } else { 0 }
             }
-            Some(FdEntry::PipeWrite(_) | FdEntry::ConsoleOut) => events & POLLOUT,
+            Some(FdEntry::PipeWrite(pipe)) => {
+                let p = pipe.lock();
+                if p.writers == 0 || p.readers.strong_count() == 0 {
+                    POLLERR_BIT | (events & POLLOUT)
+                } else if p.data.len() < PIPE_CAP {
+                    events & POLLOUT
+                } else {
+                    0
+                }
+            }
+            Some(FdEntry::ConsoleOut) => events & POLLOUT,
             Some(FdEntry::File { .. }) => events & (POLLIN | POLLOUT),
             Some(FdEntry::EventFd(ev)) => {
                 let c = ev.lock().count;
@@ -798,7 +829,7 @@ impl ProcessContext {
     pub(super) fn sever_external_fds(tree: &mut [&mut ProcessContext]) {
         use alloc::collections::BTreeMap;
         let key = |e: &FdEntry| match e {
-            FdEntry::PipeRead(p) | FdEntry::PipeWrite(p) => Arc::as_ptr(p) as usize,
+            FdEntry::PipeRead(PipeReader(p, _)) | FdEntry::PipeWrite(p) => Arc::as_ptr(p) as usize,
             _ => 0,
         };
         // Pipes with both ends here: old buffer -> (has read, has write).
@@ -814,7 +845,7 @@ impl ProcessContext {
                 _ => {}
             }
         }
-        let mut pipes: BTreeMap<usize, Arc<SpinLock<PipeBuf>>> = BTreeMap::new();
+        let mut pipes: BTreeMap<usize, (Arc<SpinLock<PipeBuf>>, Arc<()>)> = BTreeMap::new();
         let mut boxes: BTreeMap<usize, Arc<Inbox>> = BTreeMap::new();
         let mut events: BTreeMap<usize, Arc<SpinLock<EventCounter>>> = BTreeMap::new();
         let mut epolls = BTreeMap::new();
@@ -831,24 +862,29 @@ impl ProcessContext {
                     continue;
                 };
                 proc.fds[fd] = Some(match e {
-                    FdEntry::PipeRead(ref old) | FdEntry::PipeWrite(ref old) => {
+                    FdEntry::PipeRead(PipeReader(ref old, _)) | FdEntry::PipeWrite(ref old) => {
                         let k = key(&e);
                         let internal = ends.get(&k).is_some_and(|&(r, w)| r && w);
                         let is_write = matches!(e, FdEntry::PipeWrite(_));
-                        let new = pipes
+                        let (new, token) = pipes
                             .entry(k)
                             .or_insert_with(|| {
                                 let o = old.lock();
-                                Arc::new(SpinLock::new(PipeBuf {
+                                // Read ends inside the tree share this token;
+                                // without one, the map drop leaves writers EPIPE.
+                                let token = Arc::new(());
+                                let buf = Arc::new(SpinLock::new(PipeBuf {
                                     data: if is_write && !internal {
                                         VecDeque::new()
                                     } else {
                                         o.data.clone()
                                     },
                                     writers: 0,
+                                    readers: Arc::downgrade(&token),
                                     read_nonblocking: o.read_nonblocking,
                                     write_nonblocking: o.write_nonblocking,
-                                }))
+                                }));
+                                (buf, token)
                             })
                             .clone();
                         if is_write {
@@ -859,7 +895,7 @@ impl ProcessContext {
                             }
                             FdEntry::PipeWrite(new)
                         } else {
-                            FdEntry::PipeRead(new)
+                            FdEntry::PipeRead(PipeReader(new, token))
                         }
                     }
                     FdEntry::Local(s) => {
@@ -972,13 +1008,15 @@ impl ProcessContext {
 
     /// Create an in-kernel pipe pair, returning `(read_fd, write_fd)`.
     pub fn create_pipe(&mut self) -> Result<(usize, usize), i64> {
+        let token = Arc::new(());
         let pipe = Arc::new(SpinLock::new(PipeBuf {
             data: VecDeque::new(),
             writers: 1,
+            readers: Arc::downgrade(&token),
             read_nonblocking: false,
             write_nonblocking: false,
         }));
-        let rfd = self.alloc_fd(FdEntry::PipeRead(Arc::clone(&pipe)))?;
+        let rfd = self.alloc_fd(FdEntry::PipeRead(PipeReader(Arc::clone(&pipe), token)))?;
         match self.alloc_fd(FdEntry::PipeWrite(pipe)) {
             Ok(wfd) => Ok((rfd, wfd)),
             Err(e) => {
@@ -1112,12 +1150,18 @@ impl ProcessContext {
             }
             FdEntry::PipeWrite(pipe) => {
                 let mut p = pipe.lock();
-                if p.writers == 0 {
+                if p.writers == 0 || p.readers.strong_count() == 0 {
                     return Err(-EPIPE);
                 }
-                crate::stats::add(crate::stats::Ctr::PipeBytes, src.len() as u64);
-                p.data.extend(src.iter().copied());
-                Ok(src.len())
+                // Bounded like Linux: a full pipe short-writes, then EAGAIN
+                // (a blocking `write` waits for the reader in the gate).
+                let n = src.len().min(PIPE_CAP.saturating_sub(p.data.len()));
+                if n == 0 && !src.is_empty() {
+                    return Err(-EAGAIN);
+                }
+                crate::stats::add(crate::stats::Ctr::PipeBytes, n as u64);
+                p.data.extend(src[..n].iter().copied());
+                Ok(n)
             }
             FdEntry::File {
                 path,
@@ -4944,7 +4988,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         || args.nr == SYS_RECVFROM
         || args.nr == SYS_RECVMSG
         || args.nr == SYS_SPLICE
-        || (args.nr == SYS_WRITE && inet_sys::is_inet_fd(args.a1))
+        || (args.nr == SYS_WRITE && inet_sys::is_blocking_write_fd(args.a1))
         || matches!(
             args.nr,
             SYS_ACCEPT | SYS_ACCEPT4 | SYS_CONNECT | SYS_SENDTO | SYS_SENDMSG
@@ -4995,6 +5039,10 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                     }
                     // AF_INET: try first, wait only on EAGAIN (below).
                     Some(Some(FdEntry::Socket(f))) if args.nr != SYS_SPLICE => inet_sys::blocks(f),
+                    // A full pipe: try first, wait only on EAGAIN (below).
+                    Some(Some(FdEntry::PipeWrite(p))) if args.nr == SYS_WRITE => {
+                        !p.lock().write_nonblocking
+                    }
                     _ => false,
                 };
             let inet = matches!(
@@ -5007,7 +5055,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             }
             // recvmsg/splice validate their arguments (ESPIPE, EINVAL, EBADF,
             // ...) before waiting, so try once and only block on EAGAIN.
-            if retry_read && (inet || matches!(args.nr, SYS_RECVMSG | SYS_SPLICE)) {
+            if retry_read && (inet || matches!(args.nr, SYS_RECVMSG | SYS_SPLICE | SYS_WRITE)) {
                 match proc.dispatch(args) {
                     SyscallAction::Return(r) if r == -EAGAIN => {}
                     other => {
@@ -6444,6 +6492,33 @@ mod tests {
         assert_eq!(process.sys_poll(0, 0), 0);
         assert_eq!(process.sys_poll(0, MAX_FDS as u64 + 1), -EINVAL);
         assert_eq!(process.sys_ioctl(63, 0x5421, 0), -EBADF);
+    }
+
+    #[test]
+    fn pipe_writer_gets_epipe_after_last_reader_incl_dup_and_fork() {
+        let mut parent = ProcessContext::new(702, CowVfs::new(4096));
+        let (rfd, wfd) = parent.create_pipe().unwrap();
+        let dup = parent.sys_dup(rfd) as usize;
+        let mut child = ProcessContext::new(703, parent.vfs.fork());
+        child.inherit_fds(&parent, false);
+        assert_eq!(parent.close_fd(rfd), Ok(()));
+        assert_eq!(parent.close_fd(dup), Ok(()));
+        // The child's inherited read ends keep the pipe open.
+        assert_eq!(parent.write_fd(wfd, b"hi"), Ok(2));
+        assert_eq!(parent.poll_revents(wfd as i32, 4), 4);
+        child.close_all_fds();
+        assert_eq!(parent.write_fd(wfd, b"hi"), Err(-EPIPE));
+        assert_ne!(parent.poll_revents(wfd as i32, 4) & 8, 0);
+    }
+
+    #[test]
+    fn pipe_is_bounded_at_linux_capacity() {
+        let mut p = ProcessContext::new(704, CowVfs::new(4096));
+        let (_r, w) = p.create_pipe().unwrap();
+        let big = alloc::vec![7u8; PIPE_CAP + 100];
+        assert_eq!(p.write_fd(w, &big), Ok(PIPE_CAP));
+        assert_eq!(p.write_fd(w, b"x"), Err(-EAGAIN));
+        assert_eq!(p.poll_revents(w as i32, 4), 0);
     }
 
     #[test]
