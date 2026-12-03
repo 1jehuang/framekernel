@@ -625,6 +625,7 @@ static int mmap_fresh_files_accept(void) {
    contents. Runs under QEMU -smp 2. */
 #define RACE_LEN 8192
 static volatile int race_stop;
+static volatile long race_mut_iters;
 static unsigned char *race_region;
 
 static void *race_mutator(void *arg) {
@@ -640,6 +641,7 @@ static void *race_mutator(void *arg) {
         memset(m, 'B', RACE_LEN);
         if (i & 1)
             mprotect(m, RACE_LEN, PROT_READ);
+        race_mut_iters = i + 1;
     }
     race_stop = 1;
     return NULL;
@@ -664,7 +666,8 @@ static int raced_unmap_accept(void) {
     long ok = 0, efault = 0, iters = 0;
     while (!race_stop) {
         if (++iters > 2000000) {
-            fprintf(stderr, "syscall_accept: raced unmap mutator never finished (iters=%ld)\n", iters);
+            fprintf(stderr, "syscall_accept: raced unmap mutator never finished (iters=%ld mutator=%ld)\n",
+                    iters, race_mut_iters);
             return 1;
         }
         ssize_t w = pwrite(fd, race_region, RACE_LEN, RACE_LEN);
@@ -678,6 +681,8 @@ static int raced_unmap_accept(void) {
             for (ssize_t k = 0; k < w; k++)
                 CHECK(back[k] == 'B' || back[k] == 0);
         }
+        if ((iters & 63) == 0)
+            sched_yield();
         ssize_t r = pread(fd, race_region, RACE_LEN, 0);
         if (r < 0)
             CHECK(errno == EFAULT);
