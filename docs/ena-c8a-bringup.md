@@ -22,9 +22,9 @@ GET  max_q_ext v1  ok  16 tx/rx sq/cq, depth tx 0x400, rx 0x2000 (was 0x800 with
 GET  offload(11)   ok  tx=0x3 rx=0x7
 GET  rss_ind(12)   ok  min=7 max=7
 SET  mtu 1500      ok
-CREATE_CQ TX irq vec1 8B depth256 -> ok  cq_idx=1 depth=256 head_db=0x1008
+CREATE_CQ TX irq vec1 8B depth256 -> ok  cq_idx=1 depth=256 numa_off=0 head_db=0 unmask=0x1008
 CREATE_SQ TX host desc contig cq1 depth256 -> status 6
-CREATE_CQ RX irq vec1 16B depth256 -> ok  cq_idx=0 depth=256 head_db=0x1008
+CREATE_CQ RX irq vec1 16B depth256 -> ok  cq_idx=0 depth=256 numa_off=0 head_db=0 unmask=0x1008
 CREATE_SQ RX host desc contig cq0 depth256 -> status 6
 ```
 MSI-X vectors 0/1 are unmasked and target the BSP at `DEVICE_IRQ_VECTOR` (0xF3, EOI only).
@@ -35,8 +35,8 @@ Polled vs interrupt CQ; masked vs live MSI-X; ring depth 64 vs 256; host_info fi
 the HW_HINTS, offload and RSS GETs; TX vs RX direction; IOMMU (zero faults).
 
 ## Anomalies for the next round
-1. Both CQs report the **same** `cq_head_db_register_offset` 0x1008. Their cq_idx are 1 then 0,
-   but Linux sees 0 for its first IO CQ.
+1. (Corrected decode.) Both CQs report `cq_head_db_register_offset` 0 and the **same**
+   `cq_interrupt_unmask_register_offset` 0x1008. Their cq_idx are 1 then 0.
 2. `max_rx_sq_depth` changed with `driver_supported_features`. The device acts on host_info.
 3. LLQ is not advertised, so Linux would also use host placement. A Linux AL2023 boot on c8a with
    `ena` debug (`dyndbg`) or the DPDK/FreeBSD admin trace is the cheapest ground truth.
@@ -46,4 +46,7 @@ the HW_HINTS, offload and RSS GETs; TX vs RX direction; IOMMU (zero faults).
 - Boot AL2023 on c8a.metal-24xl and capture the real ena admin sequence. Check `ethtool -l`, the
   dyndbg output for `ena_com_create_io_sq`, and any extra admin commands (e.g. SET_FEATURE 20/21/30/31
   from supported bits 21, 30, 31).
-- Feature ids 21/30/31 are advertised but unknown to us. Check newer `ena_admin_defs.h`.
+- Feature ids (current DPDK `ena_admin_defs.h`): 31 = HW_TIMESTAMP (optional). 21 and 30 are not
+  in the public Linux or DPDK headers. Status 6 = `ENA_ADMIN_UNKNOWN_ERROR`, and no public source
+  documents a cause. Device caps 0x1f include bit 3 EXTENDED_RESET_REASONS and bit 4 CDESC_MBZ.
+  None of these is a mandatory SET_FEATURE.
