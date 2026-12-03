@@ -802,6 +802,60 @@ static int t_sigchld_ign(void) {
     CHECK(waitpid(c, &st, 0) == -1 && errno == ECHILD);
     return 0;
 }
+// Synchronous CPU exceptions: #UD -> SIGILL/ILL_ILLOPN, #DE -> SIGFPE/FPE_INTDIV,
+// both with si_addr = faulting RIP (Linux arch/x86/kernel/traps.c).
+static void do_ud2(void) { __asm__ volatile("ud2"); }
+static void do_idiv0(void) {
+    volatile int z = 0;
+    int r;
+    __asm__ volatile("cltd; idivl %1" : "=a"(r) : "r"(z), "a"(1) : "edx");
+    (void)r;
+}
+static int fault_sig_of(void (*fn)(void)) {
+    pid_t c = fork();
+    if (c == 0) {
+        fn();
+        _exit(0);
+    }
+    int st;
+    if (waitpid(c, &st, 0) != c || !WIFSIGNALED(st)) return -1;
+    return WTERMSIG(st);
+}
+static int t_sig_ud2(void) {
+    CHECK(fault_sig_of(do_ud2) == SIGILL);
+    return 0;
+}
+static int t_sig_idiv0(void) {
+    CHECK(fault_sig_of(do_idiv0) == SIGFPE);
+    return 0;
+}
+static volatile int got_sig, got_code;
+static void info_handler(int sig, siginfo_t *si, void *uc) {
+    got_sig = sig;
+    got_code = si->si_code;
+    _exit(si->si_signo == sig && si->si_addr != NULL ? 40 + si->si_code : 1);
+    (void)uc;
+}
+static int handled_code(int sig, void (*fn)(void)) {
+    pid_t c = fork();
+    if (c == 0) {
+        struct sigaction sa = {.sa_sigaction = info_handler, .sa_flags = SA_SIGINFO};
+        sigaction(sig, &sa, NULL);
+        fn();
+        _exit(2);
+    }
+    int st;
+    if (waitpid(c, &st, 0) != c || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st) - 40;
+}
+static int t_sig_ud2_info(void) {
+    CHECK(handled_code(SIGILL, do_ud2) == ILL_ILLOPN);
+    return 0;
+}
+static int t_sig_idiv0_info(void) {
+    CHECK(handled_code(SIGFPE, do_idiv0) == FPE_INTDIV);
+    return 0;
+}
 static int t_sigaltstack01(void) {
     stack_t ss = {.ss_sp = malloc(SIGSTKSZ), .ss_size = SIGSTKSZ}, old;
     CHECK(sigaltstack(&ss, &old) == 0 && (old.ss_flags & SS_DISABLE));
@@ -1123,6 +1177,10 @@ static const struct tcase cases[] = {
     {"rt_sigprocmask01", t_rt_sigprocmask01},
     {"rt_sigqueueinfo01", t_rt_sigqueueinfo},
     {"sigchld_ign", t_sigchld_ign},
+    {"sig_ud2", t_sig_ud2},
+    {"sig_idiv0", t_sig_idiv0},
+    {"sig_ud2_info", t_sig_ud2_info},
+    {"sig_idiv0_info", t_sig_idiv0_info},
     {"sigaltstack01", t_sigaltstack01},
     {"sigsuspend01", t_sigsuspend01},
     {"eintr_read", t_eintr_read},
