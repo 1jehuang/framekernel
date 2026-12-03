@@ -722,6 +722,14 @@ interrupt state and scheduler lifetimes remain unproved.**
   enforced at every entry point, or supply real per-CPU state and a migration,
   preemption and interrupt protocol. An atomic nesting counter is not CPU-local
   ownership or mutual exclusion for the surrounding mutable state.
+  BSP-only entry contract (enforced, not yet per-CPU): APs never run Ring 3
+  (they park in `sti; hlt` for shootdown IPIs). Each AP clears EFER.SCE and
+  LSTAR at bring-up, so `syscall` on an AP is #UD rather than an entry onto
+  the BSP's global syscall stack, and `enter_user_mode` returns -EPERM unless
+  IA32_APIC_BASE.BSP is set. `scripts/run-qemu-smp4-entry.sh` (-smp 4, cloud
+  runner): 4/4 online, 3 APs SYSCALL off, 0 refused entries, shootdowns acked
+  by 3 APs, full suite rc=0. Real per-CPU syscall stacks/state remain open
+  until the scheduler runs tasks on APs.
 - Prove per-CPU MSR/descriptor installation and AP bring-up, including correct
   TSS/IST ownership. Connect tenant selection, core-scheduling topology and
   supported IBPB/VERW barriers to every actual cross-tenant return path.

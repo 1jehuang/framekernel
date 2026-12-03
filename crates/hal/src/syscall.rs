@@ -1055,9 +1055,45 @@ pub(crate) mod x86_64 {
         true
     }
 
+    /// IA32_APIC_BASE.BSP: set only on the bootstrap processor.
+    fn on_bsp() -> bool {
+        // SAFETY: Ring 0 read of an architectural MSR present on every x86_64 CPU.
+        unsafe { rdmsr(0x1B) & (1 << 8) != 0 }
+    }
+
+    /// APs never run Ring 3: the syscall stack and saved user state in this
+    /// module are single global instances, valid only under the serialized
+    /// BSP-only entry contract. Make `syscall` on an AP raise #UD (EFER.SCE
+    /// clear, LSTAR 0) instead of entering on the BSP's stack.
+    pub fn ap_disable_syscall() {
+        // SAFETY: Ring 0 on the calling AP during bring-up; clearing SCE only
+        // disables SYSCALL/SYSRET, and LSTAR is unused while SCE is clear.
+        unsafe {
+            wrmsr(IA32_EFER, rdmsr(IA32_EFER) & !EFER_SCE);
+            wrmsr(IA32_LSTAR, 0);
+        }
+        if rdmsr_efer_sce() {
+            return;
+        }
+        AP_SYSCALL_DISABLED.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn rdmsr_efer_sce() -> bool {
+        // SAFETY: Ring 0 read of IA32_EFER.
+        unsafe { rdmsr(IA32_EFER) & EFER_SCE != 0 }
+    }
+
+    pub(super) static AP_SYSCALL_DISABLED: AtomicU64 = AtomicU64::new(0);
+    pub(super) static NON_BSP_ENTRY_REFUSED: AtomicU64 = AtomicU64::new(0);
+
     pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -> i32 {
         if let Err(e) = crate::privilege::checked_user_entry(entry_rip, user_rsp) {
             return e;
+        }
+        if !on_bsp() {
+            // Global syscall stack/state: refuse rather than corrupt the BSP's.
+            NON_BSP_ENTRY_REFUSED.fetch_add(1, Ordering::AcqRel);
+            return -1; // EPERM
         }
         init();
         crate::boottime::first_user();
@@ -1172,6 +1208,24 @@ pub fn init() {
 /// Returns `-EFAULT` without entering Ring 3 if `entry_rip`/`user_rsp` fail
 /// `privilege::checked_user_entry`. A `SwitchThread` image with a
 /// noncanonical RIP/FS.base terminates the task with status 139.
+/// Disable SYSCALL on the calling AP (BSP-only entry contract).
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub fn ap_disable_syscall() {
+    x86_64::ap_disable_syscall()
+}
+
+/// BSP-only entry contract evidence: `(APs with SYSCALL disabled, refused
+/// non-BSP Ring 3 entries)`.
+pub fn bsp_only_entry_stats() -> (u64, u64) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return (
+        x86_64::AP_SYSCALL_DISABLED.load(core::sync::atomic::Ordering::Acquire),
+        x86_64::NON_BSP_ENTRY_REFUSED.load(core::sync::atomic::Ordering::Acquire),
+    );
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    (0, 0)
+}
+
 pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -> i32 {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {

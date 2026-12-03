@@ -112,6 +112,7 @@ mod imp {
         crate::trap::ap_load_tables();
         crate::xstate::init_cpu(false);
         crate::debugreg::init_cpu(false);
+        crate::syscall::ap_disable_syscall();
         crate::uaccess::init_access_protection(false);
         let base = AP_LAPIC.load(Ordering::Acquire);
         if X2APIC_BSP.load(Ordering::Acquire) {

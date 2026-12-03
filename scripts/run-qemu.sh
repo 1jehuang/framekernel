@@ -58,7 +58,7 @@ set +e
 qemu-system-x86_64 \
   -machine q35 \
   "${IOMMU_ARGS[@]}" \
-  -smp 2 \
+  -smp "${SMP:-2}" \
   -m 256M \
   -nographic \
   -serial stdio \

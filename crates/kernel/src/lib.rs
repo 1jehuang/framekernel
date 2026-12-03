@@ -376,9 +376,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     let usable_bytes: u64 = boot_info.usable_regions().iter().map(|r| r.len).sum();
     let heap_pages = if cfg!(feature = "jcode-workload") && usable_bytes >= 15 * 1024 * 1024 * 1024
     {
-        // The RAM-backed VFS holds the whole Jcode target dir (464+ crates
-        // exhausted 6 GiB); leave ~4.5 GiB of frames for rustc/clang/ld.
-        2_883_584 // 11 GiB for this explicit benchmark fixture only
+        // VFS file data now lives in frames, not the heap: a full honest
+        // Jcode build peaks at ~70 MiB of heap, and the old 11 GiB heap left
+        // too few frames, so rustc (aws-sdk-bedrock) hit a frame-OOM SIGSEGV.
+        524_288 // 2 GiB
     } else if cfg!(feature = "jcode-workload") && usable_bytes >= 12 * 1024 * 1024 * 1024 {
         1_572_864 // 6 GiB
     } else if usable_bytes >= 3840 * 1024 * 1024 {
@@ -438,8 +439,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         let ids = topo.apic_ids();
         let online = hal::smp::start_aps(topo.lapic_addr, ids[0], ids);
         kprintln!(
-            "[rust-kernel] SMP bring-up ok: {online}/{} CPUs online",
-            topo.cpu_count
+            "[rust-kernel] SMP bring-up ok: {online}/{} CPUs online (BSP-only entry: {} APs SYSCALL off, {} refused)",
+            topo.cpu_count,
+            hal::syscall::bsp_only_entry_stats().0,
+            hal::syscall::bsp_only_entry_stats().1
         );
         report_memtypes();
         match hal::tlb::selftest() {
