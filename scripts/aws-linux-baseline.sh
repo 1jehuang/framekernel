@@ -57,8 +57,8 @@ mkdir -p /rk0/proc /rk0/dev /rk0/tmp; mount -t proc proc /rk0/proc; mount --bind
 # Privilege: everything runs as root (EC2 user-data); no sysctl changes.
 mount --rbind /rk0 /rk0; mount --make-rshared /rk0; mkdir -p /rk0/.oldroot
 cp /usr/bin/sleep /rk0/bin/sleep
-unshare -m --propagation slave bash -c 'cd /rk0 && pivot_root . .oldroot && LD_LIBRARY_PATH=/usr/lib exec /bin/sleep infinity' & UH=\$!
-sleep 1; [ -e /proc/\$UH/root/workspace ] || log "WARN userns holder failed; NAME.userns specs will fail"
+unshare -m --propagation slave bash -c 'cd /rk0 && pivot_root . .oldroot && /.oldroot/lib64/ld-linux-x86-64.so.2 --library-path /.oldroot/usr/lib64 /.oldroot/usr/bin/umount -l /.oldroot; LD_LIBRARY_PATH=/usr/lib exec /bin/sleep infinity' & UH=\$!
+sleep 1; [ -e /proc/\$UH/root/workspace ] && ! [ -e /proc/\$UH/root/.oldroot/usr ] || log "WARN userns holder failed; NAME.userns specs will fail"
 ENV="LD_LIBRARY_PATH=/usr/lib HOME=/workspace PATH=/bin TMPDIR=/workspace CARGO_HOME=/workspace/cargo-home RUSTC=/bin/rustc"
 fresh() { rm -rf /rk0/workspace.run; cp -a /rk0/workspace /rk0/workspace.run; mount --bind /rk0/workspace.run /rk0/workspace; }
 done_() { umount /rk0/workspace; }

@@ -52,7 +52,9 @@ static int exists(const char *p) {
 static int pivot(const char *a, const char *b) { return syscall(SYS_pivot_root, a, b); }
 
 static void child(void) {
-  char buf[8192];
+  /* static + 64 KiB: a real Linux host can inherit dozens of mounts, and the
+   * /proc/self/mountinfo checks below must see all of it. */
+  static char buf[65536];
   /* Unprivileged-style: the initial namespace is immutable. On Linux as
    * real root this would succeed, so only check under our kernel. */
   uid_t uid = getuid();
