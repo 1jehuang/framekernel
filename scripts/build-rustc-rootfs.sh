@@ -84,7 +84,7 @@ printf '%s\n' /workspace /bin/concurrency_probe /workspace/concurrency-result.tx
   > "$STAGE/workspace/acceptance.d/40-concurrency.run"
 printf '%s\n' /workspace/concurrency-result.txt /workspace/concurrency-result.expected \
   > "$STAGE/workspace/acceptance.d/40-concurrency.check"
-printf 'threads joined=60 mutex=8000 atomic=8000 pingpong=100 chan=314850 pipe=PIPE OK echo_status=0 exit7=7\n' \
+printf 'threads joined=60 mutex=8000 atomic=8000 pingpong=100 chan=314850 pipe=PIPE OK echo_status=0 exit7=7 segv_signal=11\n' \
   > "$STAGE/workspace/concurrency-result.expected"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/fork_private.c" -o "$STAGE/bin/fork_private"
 copy_shared_deps "$STAGE/bin/fork_private"

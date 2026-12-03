@@ -2356,6 +2356,8 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
 /// Internal marker for "terminated by signal" in serialized child statuses.
 /// Exit codes are masked to 8 bits, so they never carry this bit.
 const SIGNALED: i32 = 0x1_0000;
+/// Internal status of a process killed by an unresolved user fault (SIGSEGV).
+pub const SIGSEGV_STATUS: i32 = SIGNALED | 11;
 const SIGKILL: u64 = 9;
 const SIGSTOP: u64 = 19;
 

@@ -191,7 +191,7 @@ pub(crate) fn plan_sysret(
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-mod x86_64 {
+pub(crate) mod x86_64 {
     use core::arch::{asm, naked_asm};
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -433,6 +433,19 @@ mod x86_64 {
             "pop rbp",
             "ret",
         );
+    }
+
+    /// Abandon the interrupted Ring 3 context and return `code` from the
+    /// innermost `enter_user_mode`. Only for traps whose frame CS has RPL 3.
+    pub(crate) fn terminate_user_from_trap(code: i32) -> ! {
+        debug_assert!(ENTRY_DEPTH.load(Ordering::Acquire) > 0);
+        // SAFETY: the caller observed a Ring 3 trap frame, so we are inside an
+        // `enter_user_mode` invocation whose trampoline stored a valid
+        // KERNEL_RETURN_RSP frame; nothing on the trap stack must be unwound.
+        unsafe {
+            USER_EXIT_CODE = code;
+            exit_to_kernel();
+        }
     }
 
     #[unsafe(naked)]

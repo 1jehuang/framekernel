@@ -290,6 +290,14 @@ mod x86_64 {
     }
 
     extern "sysv64" fn handle_general_protection(err: u64, frame: &InterruptFrame) -> ! {
+        let code = USER_FAULT_EXIT_CODE.load(core::sync::atomic::Ordering::Acquire);
+        if frame.cs & 3 == 3 && code != 0 {
+            kprintln!(
+                "[rust-kernel] user #GP err={err:#x} rip={:#x}: SIGSEGV",
+                frame.rip
+            );
+            crate::syscall::x86_64::terminate_user_from_trap(code);
+        }
         kprintln!(
             "[rust-kernel] FATAL #GP err={err:#x} rip={:#x} rsp={:#x}",
             frame.rip,
@@ -375,12 +383,23 @@ mod x86_64 {
                 return;
             }
         }
+        let code = USER_FAULT_EXIT_CODE.load(core::sync::atomic::Ordering::Acquire);
+        if frame.cs & 3 == 3 && code != 0 {
+            kprintln!(
+                "[rust-kernel] user #PF addr={cr2:#x} err={err:#x} rip={:#x}: SIGSEGV",
+                frame.rip
+            );
+            crate::syscall::x86_64::terminate_user_from_trap(code);
+        }
         kprintln!(
             "[rust-kernel] FATAL #PF addr={cr2:#x} err={err:#x} rip={:#x}",
             frame.rip
         );
         exit_qemu(0x11)
     }
+
+    pub(super) static USER_FAULT_EXIT_CODE: core::sync::atomic::AtomicI32 =
+        core::sync::atomic::AtomicI32::new(0);
 
     pub fn init() {
         // SAFETY: Single-threaded early boot; initializing static GDT, TSS, and IDT once.
@@ -503,6 +522,16 @@ pub fn set_page_fault_handler(handler: fn(u64, u64) -> bool) {
     x86_64::set_page_fault_handler(handler);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = handler;
+}
+
+/// Set the `enter_user_mode` status returned when a Ring 3 `#PF`/`#GP` is not
+/// resolved by the page-fault handler (the kernel's "killed by SIGSEGV").
+/// Zero (the default) keeps the fatal halt.
+pub fn set_user_fault_exit_code(code: i32) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    x86_64::USER_FAULT_EXIT_CODE.store(code, core::sync::atomic::Ordering::Release);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = code;
 }
 
 /// Load the shared GDT/IDT on an application processor.
