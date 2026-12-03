@@ -298,6 +298,28 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
 // Hardware (bare-metal x86_64) implementation.
 // ---------------------------------------------------------------------------
 
+/// Pure fail-closed policy: may a device be attached and given bus
+/// mastering in `phase`? `Ok(true)` = translated, `Ok(false)` = untranslated
+/// dev mode, `Err` = refuse bus mastering.
+pub(crate) fn admit(
+    phase_active: bool,
+    phase_failed: bool,
+    require: bool,
+) -> Result<bool, &'static str> {
+    if phase_failed {
+        return Err(
+            "IOMMU: DMAR advertised but remapping failed to initialize; refusing bus mastering (fail-closed)",
+        );
+    }
+    if phase_active {
+        return Ok(true);
+    }
+    if require {
+        return Err("IOMMU: no DMAR on this host and RK_REQUIRE_IOMMU=1; refusing bus mastering");
+    }
+    Ok(false)
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod hw {
     use super::*;
@@ -381,7 +403,18 @@ mod hw {
         Uninit,
         Absent,
         Active,
+        /// The host advertises DMA remapping but it could not be brought up.
+        /// Fail closed: no device may be given bus mastering.
+        Failed,
     }
+
+    /// Build-time switch (`RK_REQUIRE_IOMMU=1`): a host without any DMAR
+    /// table is also refused. Default builds keep the explicit no-IOMMU dev
+    /// mode (plain QEMU) so devices still work there.
+    const REQUIRE_IOMMU: bool = match option_env!("RK_REQUIRE_IOMMU") {
+        Some(v) => matches!(v.as_bytes(), [b'1']),
+        None => false,
+    };
 
     pub(super) struct State {
         phase: Phase,
@@ -508,7 +541,10 @@ mod hw {
         // SAFETY: as above; the safe parser bounds every access within `len`.
         let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len.min(64 * 1024)) };
         let Some(info) = crate::dmar::parse_dmar_bytes(bytes) else {
-            crate::kprintln!("[rust-kernel] IOMMU: malformed DMAR table; DMA remapping disabled");
+            crate::kprintln!(
+                "[rust-kernel] IOMMU: malformed DMAR table; fail-closed, no bus mastering"
+            );
+            st.phase = Phase::Failed;
             return;
         };
         for (i, d) in info.units().iter().enumerate() {
@@ -532,6 +568,11 @@ mod hw {
         st.dmar = Some(info);
         if st.units.iter().any(Option::is_some) {
             st.phase = Phase::Active;
+        } else {
+            crate::kprintln!(
+                "[rust-kernel] IOMMU: no remapping unit initialized; fail-closed, no bus mastering"
+            );
+            st.phase = Phase::Failed;
         }
     }
 
@@ -548,7 +589,17 @@ mod hw {
     pub(super) fn attach(dev: &PciDevice) -> Result<bool, &'static str> {
         let mut st = STATE.lock();
         ensure(&mut st);
-        if st.phase != Phase::Active {
+        if !super::admit(
+            st.phase == Phase::Active,
+            st.phase == Phase::Failed,
+            REQUIRE_IOMMU,
+        )? {
+            crate::kprintln!(
+                "[rust-kernel] IOMMU: no DMAR; {:02x}:{:02x}.{} DMA untranslated (dev mode)",
+                dev.bus,
+                dev.dev,
+                dev.func
+            );
             return Ok(false);
         }
         let sid = source_id(dev.bus, dev.dev, dev.func);
@@ -610,6 +661,9 @@ mod hw {
 
     pub(super) fn map(dev: &PciDevice, frame: u64, write: bool) -> Result<(), &'static str> {
         let mut st = STATE.lock();
+        if st.phase == Phase::Failed {
+            return Err("IOMMU: fail-closed");
+        }
         if st.phase != Phase::Active {
             return Ok(());
         }
@@ -778,6 +832,17 @@ pub fn poll_faults() -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fail_closed_policy() {
+        use super::admit;
+        assert!(admit(false, true, false).is_err());
+        assert!(admit(false, true, true).is_err());
+        assert!(admit(true, true, false).is_err());
+        assert_eq!(admit(true, false, false), Ok(true));
+        assert_eq!(admit(false, false, false), Ok(false));
+        assert!(admit(false, false, true).is_err());
+    }
+
     use super::*;
     use std::collections::HashMap;
 
