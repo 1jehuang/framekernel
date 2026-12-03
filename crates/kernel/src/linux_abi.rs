@@ -209,6 +209,8 @@ const USER_MMAP_BASE: u64 = 0x0000_0080_1000_0000;
 
 // Linux open flags
 const O_CREAT: u64 = 0x40;
+const O_DIRECTORY_FLAG: u64 = 0x1_0000;
+const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 const O_TRUNC: u64 = 0x200;
 const O_CLOEXEC: u64 = 0x80000;
 const O_NONBLOCK_FLAG: u64 = 0o4000;
@@ -1204,8 +1206,16 @@ impl ProcessContext {
         } else if !writable && self.vfs.is_dir("/", &norm) {
             // Allow opening directories read-only for `getdents64`.
         } else {
-            // Verify existence
-            self.file_data("/", &norm).map_err(|e| e.to_errno())?;
+            // Verify existence. ENOENT becomes ENOTDIR when a path prefix is
+            // a regular file (Linux path walk).
+            self.file_data("/", &norm).map_err(|e| match e.to_errno() {
+                -2 => self.missing_path_errno(&norm),
+                errno => errno,
+            })?;
+            // O_DIRECTORY on a non-directory.
+            if flags & O_DIRECTORY_FLAG != 0 {
+                return Err(-20);
+            }
         }
         let fd = self.alloc_fd(FdEntry::File {
             path: norm,
@@ -1214,6 +1224,19 @@ impl ProcessContext {
         })?;
         self.fd_cloexec[fd] = flags & O_CLOEXEC != 0;
         Ok(fd)
+    }
+
+    /// Errno for a lookup that found nothing at `norm` (absolute,
+    /// normalized): ENOTDIR if some proper prefix is a non-directory,
+    /// else ENOENT. Error path only.
+    fn missing_path_errno(&self, norm: &str) -> i64 {
+        for (i, _) in norm.match_indices('/').skip(1) {
+            let prefix = &norm[..i];
+            if !self.vfs.is_dir("/", prefix) {
+                return if self.file_data("/", prefix).is_ok() { -20 } else { -2 };
+            }
+        }
+        -2
     }
 
     /// Read from an open FD into `dst`.
@@ -2251,7 +2274,13 @@ impl ProcessContext {
             Err(e) => return e.to_errno(),
         };
         if !self.vfs.is_dir("/", &norm) {
-            return -2; // -ENOENT
+            // A regular file (or a file used as a directory on the way) is
+            // ENOTDIR, a missing name ENOENT, as Linux path walk reports.
+            return if self.file_data("/", &norm).is_ok() {
+                -20
+            } else {
+                self.missing_path_errno(&norm)
+            };
         }
         self.cwd = norm;
         0
@@ -2449,7 +2478,10 @@ impl ProcessContext {
         if let Err(e) = argcheck::mmap_type(flags) {
             return e;
         }
-        let fixed = flags & MAP_FIXED != 0;
+        // MAP_FIXED_NOREPLACE places exactly at `addr` like MAP_FIXED but
+        // fails with EEXIST instead of replacing an existing mapping.
+        let noreplace = flags & MAP_FIXED_NOREPLACE != 0;
+        let fixed = flags & MAP_FIXED != 0 || noreplace;
         #[cfg(feature = "jcode-workload")]
         if fixed
             && addr < crate::elf::USER_STACK_TOP
@@ -2508,7 +2540,7 @@ impl ProcessContext {
         };
 
         let pages = rounded_len / PAGE_SIZE;
-        let base = if (flags & MAP_FIXED) != 0 && addr != 0 && (addr % PAGE_SIZE) == 0 {
+        let base = if fixed && addr != 0 && (addr % PAGE_SIZE) == 0 {
             addr
         } else {
             let b = self.mmap_next;
@@ -2516,6 +2548,9 @@ impl ProcessContext {
             b
         };
         let end = base + pages * PAGE_SIZE;
+        if noreplace && self.vmas.iter().any(|v| v.start < end && base < v.end) {
+            return -17; // EEXIST
+        }
         // If MAP_FIXED overlays a small previously-faulted region (e.g. .bss over .data),
         // unmap any already-present pages so #PF faults in the new VMA cleanly.
         if (flags & MAP_FIXED) != 0 && pages <= 512 {
@@ -7035,6 +7070,31 @@ mod tests {
         p.sigact[9].handler = 0x4000;
         assert_eq!(queue_self_signal(&mut p, &a(SYS_TKILL, 11, 10, 0)), 0);
         assert_eq!(p.runnable[0].sig_pending, signal::sigbit(10));
+    }
+
+    #[test]
+    fn path_walk_through_a_file_is_enotdir_and_fixed_noreplace_is_eexist() {
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        let fd = p.open_path("/tmp/f", O_CREAT | 1).unwrap();
+        p.close_fd(fd).unwrap();
+        assert_eq!(p.open_path("/tmp/f/sub", 0), Err(-20));
+        assert_eq!(p.open_path("/tmp/f", O_DIRECTORY_FLAG), Err(-20));
+        assert_eq!(p.open_path("/tmp/nonexist/x", 0), Err(-2));
+        assert!(p.open_path("/tmp", O_DIRECTORY_FLAG).is_ok());
+        assert_eq!(p.missing_path_errno("/tmp/f/a/b"), -20);
+        assert_eq!(p.missing_path_errno("/nonexistent/x"), -2);
+        let a = p.sys_mmap(0, 3 * PAGE_SIZE, 3, MAP_ANONYMOUS | 2, -1, 0);
+        assert!(a > 0);
+        let a = a as u64;
+        assert_eq!(
+            p.sys_mmap(a + PAGE_SIZE, PAGE_SIZE, 1, MAP_ANONYMOUS | 2 | MAP_FIXED_NOREPLACE, -1, 0),
+            -17
+        );
+        let past = a + 8 * PAGE_SIZE;
+        assert_eq!(
+            p.sys_mmap(past, PAGE_SIZE, 1, MAP_ANONYMOUS | 2 | MAP_FIXED_NOREPLACE, -1, 0),
+            past as i64
+        );
     }
 
     #[test]
