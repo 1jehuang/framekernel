@@ -45,6 +45,8 @@ int main(int argc, char **argv) {
       long long t1 = now_ns();
       waitpid(c, 0, 0);
       long long t2 = now_ns();
+      // Per-sample line (fork return / round trip, us) for p10/p90 + CI in forkrss-table.py.
+      printf("FORKRSS_S mb=%zu i=%d fork_us=%lld rt_us=%lld\n", mb, k, (t1 - t0) / 1000, (t2 - t0) / 1000);
       f[ok] = (t1 - t0) / 1000; r[ok] = (t2 - t0) / 1000; ok++;
     }
     qsort(f, ok, sizeof f[0], cmp); qsort(r, ok, sizeof r[0], cmp);

@@ -9,7 +9,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 S="${1:-100}" N="${2:-5}"
-T=$(tar -C "$ROOT" -cz crates/usertest/snap_bench.c scripts/snap-bench-host.py scripts/snap-table.py | base64 -w0)
+T=$(tar -C "$ROOT" -cz crates/usertest/snap_bench.c scripts/snap-bench-host.py scripts/snap-table.py scripts/benchstats.py | base64 -w0)
 "$ROOT/scripts/cloud-qemu.sh" --mem64 ssh "set -o pipefail; d=\$(mktemp -d); echo $T | base64 -d | tar -xz -C \$d
 sudo docker run --rm --privileged -v \$d:/src:ro -v /dev/shm:/dev/shm archlinux:latest bash -c \
   'pacman -Sy --noconfirm -q criu git gcc python >/dev/null 2>&1 && gcc -O2 -static /src/crates/usertest/snap_bench.c -o /sb \

@@ -9,7 +9,10 @@ BASELINE_LOG: any of aws-linux-baseline ([linux-bench]), aws-gvisor-baseline
   ([gvisor-systrap-bench], [gvisor-kvm-bench]), aws-firecracker-baseline
   ([fc-bench]) outputs; per-sample `NAME sample=I rc=0 ns=` lines.
 
-Cells are median ms (n). Ratio columns are baseline_median / rust-kernel_median
+Cells are median ms (n). A second table gives every (workload, system) row
+n, p10/p50/p90, a distribution-free 95% CI of the median and an n<SAMPLES flag
+(scripts/benchstats.py); SAMPLES defaults to 30. rk rows need the streamed
+[bench-sample] lines for percentiles/CI; summary-only rk rows show p50 only. Ratio columns are baseline_median / rust-kernel_median
 (>1.00 means rust-kernel is faster). Missing data prints '-'; nothing is
 extrapolated.
 """
@@ -17,6 +20,9 @@ import re
 import statistics as st
 import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import benchstats  # noqa: E402
 
 # baseline workload name -> guest [bench-summary] label
 GUEST_LABEL = {
@@ -56,7 +62,10 @@ def guest(path):
     for k, v in runs.items():
         if k != "_seen" and k not in out and v:
             out[k] = (st.median(v), len(v))
-    return {k: (c * 1e3 / hz, n) for k, (c, n) in out.items()}
+    ms = 1e3 / hz
+    samples = {k: [c * ms for c in v] for k, v in runs.items() if k != "_seen" and v}
+    return {k: (c * ms, n, samples.get(k) if samples.get(k) and len(samples[k]) == n else None)
+            for k, (c, n) in out.items()}
 
 
 def baselines(paths):
@@ -81,7 +90,7 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     g, b = guest(sys.argv[1]), baselines(sys.argv[2:])
-    want = int(os.environ.get("SAMPLES", "0"))
+    want = int(os.environ.get("SAMPLES", "30"))
     short = []
 
     def cell(ms, n, who):
@@ -96,19 +105,40 @@ def main():
     hdr = ["workload", "rust-kernel"] + [n for _, n in systems] + [f"{n}/rk" for _, n in systems]
     print("| " + " | ".join(hdr) + " |")
     print("|" + "---|" * len(hdr))
+    dist = []
     for w in [n for n in names if n not in RETIRED]:
         label = GUEST_LABEL.get(w, w.removeprefix("scripted_"))
         rk = g.get(label)
         row = [w, cell(rk[0], rk[1], f"rust-kernel/{w}") if rk else "-"]
+        if rk and rk[2]:
+            dist.append([w, "rust-kernel"] + benchstats.row(rk[2], want))
+        elif rk:
+            d = benchstats.row([], want)
+            d[0], d[2] = str(rk[1]), f"{rk[0]:.1f}"
+            d[4] = "- (summary only)"
+            d[5] = f"n<{want}" if want and rk[1] < want else ""
+            dist.append([w, "rust-kernel"] + d)
         ratios = []
         for t, _ in systems:
             xs = b[t].get(w)
             med = st.median(xs) if xs else None
             row.append(cell(med, len(xs), f"{t}/{w}") if xs else "-")
+            if xs:
+                dist.append([w, dict(SYSTEMS)[t]] + benchstats.row(xs, want))
             ratios.append(f"{med / rk[0]:.2f}" if xs and rk else "-")
         print("| " + " | ".join(row + ratios) + " |")
+    if dist:
+        print("\n### Per-row distribution (ms)\n")
+        hdr = ["workload", "system"] + benchstats.HEADER
+        print("| " + " | ".join(hdr) + " |")
+        print("|" + "---|" * len(hdr))
+        for d in dist:
+            print("| " + " | ".join(d) + " |")
+        print("\n" + benchstats.NOTE)
     if short:
-        print(f"\nSHORT RUN (n<{want}, e.g. TTL kill; medians cover completed samples only): " + ", ".join(short))
+        total = sum(1 for d in dist)
+        who = f"ALL {total} rows" if len(short) >= total else ", ".join(short)
+        print(f"\nSHORT RUN (n<{want}, e.g. TTL kill or a short SAMPLES run; medians cover completed samples only): {who}")
     for w, note in RETIRED.items():
         rk = g.get(w.removeprefix("scripted_"))
         if rk or any(w in b[t] for t, _ in systems):

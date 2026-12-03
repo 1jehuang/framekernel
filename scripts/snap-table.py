@@ -8,11 +8,16 @@ the guest, scripts/snap-bench-host.py on the baseline hosts). Cells are
 median ms (n); '-' = no data (e.g. CRIU unavailable, or fork for CRIU, which
 cannot restore a second concurrent copy). With SAMPLES set, cells with fewer
 samples are flagged n<SAMPLES (TTL kill). Ratio columns: system / rk.
+A second table gives every (size, metric, system) row n, p10/p50/p90 and a 95%
+CI of the median (scripts/benchstats.py); SAMPLES defaults to 30.
 """
 import os
 import re
 import statistics as st
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import benchstats  # noqa: E402
 
 SYSTEMS = [
     ("rk-snap", "rust-kernel"),
@@ -43,7 +48,7 @@ def main():
                 note = re.sub(r"^.*?(\[[a-z-]+\])", r"\1", line.strip())
                 if note not in notes:
                     notes.append(note)
-    want = int(os.environ.get("SAMPLES", "0"))
+    want = int(os.environ.get("SAMPLES", "30"))
     systems = [(t, n) for t, n in SYSTEMS if any(k[0] == t for k in data)]
     sizes = sorted({k[1] for k in data})
     if not data:
@@ -72,6 +77,18 @@ def main():
             rk = med.get("rk-snap")
             row += [f"{med[t] / rk:.1f}x" if t in med and rk else "-" for t, _ in others]
             print("| " + " | ".join(row) + " |")
+    if data:
+        print("\n### Per-row distribution (ms)\n")
+        hdr = ["size", "metric", "system"] + benchstats.HEADER
+        print("| " + " | ".join(hdr) + " |")
+        print("|" + "---|" * len(hdr))
+        for s in sizes:
+            for metric in METRICS:
+                for t, n in systems:
+                    xs = data.get((t, s, metric))
+                    if xs:
+                        print("| " + " | ".join([f"{s} MB", metric, n] + benchstats.row(xs, want, "{:.3f}")) + " |")
+        print("\n" + benchstats.NOTE)
     if short:
         print(f"\nSHORT RUN (n<{want}; medians cover completed samples only): " + ", ".join(short))
     print("\nfreeze = checkpoint of the running 3-process tree; thaw = restore to running; "
