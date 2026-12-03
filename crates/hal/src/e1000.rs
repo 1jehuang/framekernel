@@ -118,6 +118,8 @@ pub struct E1000 {
     tx_next: usize,
     tx_packets: u64,
     rx_packets: u64,
+    /// Owning device: every descriptor target is checked against its grants.
+    dev: PciDevice,
 }
 
 #[inline]
@@ -180,6 +182,7 @@ impl E1000 {
             tx_next: 0,
             tx_packets: 0,
             rx_packets: 0,
+            dev: *dev,
         };
 
         nic.wr(REG_IMC, 0xFFFF_FFFF);
@@ -215,6 +218,11 @@ impl E1000 {
         }
 
         for i in 0..RING_LEN {
+            if !nic.gate(buf_addr(&nic.rx_bufs, i), BUF_SIZE as u64)
+                || !nic.gate(buf_addr(&nic.tx_bufs, i), BUF_SIZE as u64)
+            {
+                return Err("e1000 DMA buffer not granted to device");
+            }
             let mut d = [0u8; 16];
             d[..8].copy_from_slice(&buf_addr(&nic.rx_bufs, i).to_le_bytes());
             // SAFETY: `rx_ring` is a zeroed DMA frame owned by this driver and
@@ -228,6 +236,11 @@ impl E1000 {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
         let ring_bytes = (RING_LEN * 16) as u32;
+        if !nic.gate(nic.rx_ring.addr, ring_bytes as u64)
+            || !nic.gate(nic.tx_ring.addr, ring_bytes as u64)
+        {
+            return Err("e1000 descriptor ring not granted to device");
+        }
         nic.wr(REG_RDBAL, nic.rx_ring.addr as u32);
         nic.wr(REG_RDBAH, (nic.rx_ring.addr >> 32) as u32);
         nic.wr(REG_RDLEN, ring_bytes);
@@ -257,6 +270,9 @@ impl E1000 {
             return Err("e1000 TX ring full");
         }
         let addr = buf_addr(&self.tx_bufs, i);
+        if !self.gate(addr, frame.len() as u64) {
+            return Err("e1000 TX buffer not granted to device");
+        }
         // SAFETY: `addr..addr+BUF_SIZE` is a driver-owned DMA buffer half-frame and
         // `frame.len() <= BUF_SIZE`; the device does not read it until TDT advances.
         unsafe {
@@ -307,7 +323,14 @@ impl E1000 {
                 _ => None,
             };
             let mut fresh = [0u8; 16];
-            fresh[..8].copy_from_slice(&buf_addr(&self.rx_bufs, i).to_le_bytes());
+            let rb = buf_addr(&self.rx_bufs, i);
+            if !self.gate(rb, BUF_SIZE as u64) {
+                // Never hand the device a revoked buffer: leave the slot
+                // owned by software (the ring shrinks rather than leaks).
+                self.rx_next = (i + 1) % RING_LEN;
+                return got;
+            }
+            fresh[..8].copy_from_slice(&rb.to_le_bytes());
             // SAFETY: Same RX descriptor bounds; hand the slot back to the device.
             unsafe { core::ptr::write_volatile(Self::desc_ptr(&self.rx_ring, i), fresh) };
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -318,6 +341,72 @@ impl E1000 {
                 return Some(len);
             }
         }
+    }
+
+    /// Descriptor gate: `[addr, addr+len)` is granted to this device.
+    fn gate(&self, addr: u64, len: u64) -> bool {
+        let dev = self.dev;
+        crate::iommu::span_granted(addr, len, |p| crate::iommu::granted(&dev, p))
+    }
+
+    /// P0.6 stale-buffer test: grant a frame, revoke it, then (1) the
+    /// descriptor gate must refuse it and (2) a forced TX descriptor naming
+    /// it must be blocked by the IOMMU (fault recorded). Returns faults.
+    /// Call only while remapping translates this device.
+    pub fn stale_dma_probe(&mut self) -> Result<usize, &'static str> {
+        let f = mm::alloc_frame().ok_or("OOM allocating e1000 stale probe frame")?;
+        mm::zero_frame(&f);
+        if crate::iommu::map_dma(&self.dev, &f, false).is_err() {
+            mm::dealloc_frame(f);
+            return Err("e1000 stale probe: map_dma failed");
+        }
+        let was = self.gate(f.addr, 64);
+        if !crate::iommu::unmap_dma(&self.dev, &f) {
+            return Err("e1000 stale probe: revocation incomplete (frame leaked)");
+        }
+        let refused = !self.gate(f.addr, 64);
+        let i = self.tx_next;
+        // SAFETY: `i < RING_LEN`; descriptor lies within the owned TX ring frame.
+        let cur = unsafe { core::ptr::read_volatile(Self::desc_ptr(&self.tx_ring, i)) };
+        if cur[12] & DESC_DD == 0 {
+            mm::dealloc_frame(f);
+            return Err("e1000 stale probe: TX ring busy");
+        }
+        let _ = crate::iommu::poll_faults();
+        // Bypass the gate: model a buggy/hostile descriptor naming the
+        // revoked frame; only the IOMMU stands between it and memory.
+        let d = encode_tx_desc(f.addr, 64);
+        // SAFETY: same descriptor bounds as `transmit`.
+        unsafe { core::ptr::write_volatile(Self::desc_ptr(&self.tx_ring, i), d) };
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.tx_next = (i + 1) % RING_LEN;
+        self.wr(REG_TDT, self.tx_next as u32);
+        let mut faults = 0;
+        for _ in 0..2_000_000u32 {
+            faults += crate::iommu::poll_faults();
+            // SAFETY: as above.
+            let c = unsafe { core::ptr::read_volatile(Self::desc_ptr(&self.tx_ring, i)) };
+            if c[12] & DESC_DD != 0 && faults > 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        // Point the slot back at its own granted buffer (still marked free).
+        let mut t = encode_tx_desc(buf_addr(&self.tx_bufs, i), 0);
+        t[12] = DESC_DD;
+        // SAFETY: same descriptor bounds.
+        unsafe { core::ptr::write_volatile(Self::desc_ptr(&self.tx_ring, i), t) };
+        mm::dealloc_frame(f);
+        if !was {
+            return Err("e1000 stale probe: granted frame not admitted");
+        }
+        if !refused {
+            return Err("e1000 stale probe: gate admitted a revoked frame");
+        }
+        if faults == 0 {
+            return Err("e1000 stale probe: forced DMA recorded no IOMMU fault");
+        }
+        Ok(faults)
     }
 
     pub fn link_up(&self) -> bool {
@@ -341,6 +430,10 @@ impl E1000 {
     }
     pub fn link_up(&self) -> bool {
         false
+    }
+
+    pub fn stale_dma_probe(&mut self) -> Result<usize, &'static str> {
+        Err("e1000 unsupported on this target")
     }
 }
 

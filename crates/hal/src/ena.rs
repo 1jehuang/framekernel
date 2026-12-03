@@ -798,6 +798,8 @@ pub struct Ena {
     rx_cq_head_db: u32,
     tx_packets: u64,
     rx_packets: u64,
+    /// Owning device: every descriptor buffer is checked against its grants.
+    dev: PciDevice,
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -1022,6 +1024,7 @@ impl Ena {
             rx_cq_head_db: 0,
             tx_packets: 0,
             rx_packets: 0,
+            dev: info.pci,
         };
 
         // Readless MMIO response buffer.
@@ -1215,10 +1218,21 @@ impl Ena {
         Ok(nic)
     }
 
+    /// Descriptor gate: `[addr, addr+len)` is granted to this device.
+    fn gate(&self, addr: u64, len: u64) -> bool {
+        let dev = self.dev;
+        crate::iommu::span_granted(addr, len, |p| crate::iommu::granted(&dev, p))
+    }
+
     fn post_rx(&mut self) {
         let slot = self.rx_tail.slot();
+        let addr = buf_addr(&self.rx_bufs, slot);
+        if !self.gate(addr, BUF_SIZE as u64) {
+            // Never publish a revoked buffer; the RX ring runs one short.
+            return;
+        }
         let d = encode_rx_desc(
-            buf_addr(&self.rx_bufs, slot),
+            addr,
             BUF_SIZE as u16,
             slot as u16,
             self.rx_tail.phase(),
@@ -1262,6 +1276,10 @@ impl Ena {
         }
         let slot = self.tx_tail.slot();
         let addr = buf_addr(&self.tx_bufs, slot);
+        // LLQ entries also carry `addr` for bytes past the inline header.
+        if !self.gate(addr, frame.len() as u64) {
+            return Err("ENA TX buffer not granted to device");
+        }
         // SAFETY: `addr..addr+BUF_SIZE` is a driver-owned DMA buffer and the device does
         // not read it until the doorbell below publishes the descriptor.
         unsafe {
