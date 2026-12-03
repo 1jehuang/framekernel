@@ -71,19 +71,24 @@ pub(crate) const CAPACITY: usize = 1 << 17;
 #[cfg(kani)]
 pub(crate) const CAPACITY: usize = 4;
 
+#[derive(Clone, Copy)]
+struct Slot {
+    addr: u64,
+    count: u32,
+}
+
 /// Fixed-capacity map: frame address -> reference count (> 0).
 pub(crate) struct RefTable<const N: usize> {
-    /// 0 = empty slot (frame 0 is never handed out).
-    addrs: [u64; N],
-    counts: [u32; N],
+    /// Address and count share one slot so a probe touches one cache line.
+    /// `addr == 0` = empty slot (frame 0 is never handed out).
+    slots: [Slot; N],
     len: usize,
 }
 
 impl<const N: usize> RefTable<N> {
     pub(crate) const fn new() -> Self {
         Self {
-            addrs: [0; N],
-            counts: [0; N],
+            slots: [Slot { addr: 0, count: 0 }; N],
             len: 0,
         }
     }
@@ -105,10 +110,10 @@ impl<const N: usize> RefTable<N> {
         let mut i = Self::home(addr);
         let mut probes = 0;
         while probes < N {
-            if self.addrs[i] == addr {
+            if self.slots[i].addr == addr {
                 return Some(i);
             }
-            if self.addrs[i] == 0 {
+            if self.slots[i].addr == 0 {
                 return None;
             }
             i = (i + 1) % N;
@@ -119,7 +124,7 @@ impl<const N: usize> RefTable<N> {
 
     /// Current count (0 if untracked).
     pub(crate) fn count(&self, addr: u64) -> u32 {
-        self.find(addr).map_or(0, |i| self.counts[i])
+        self.find(addr).map_or(0, |i| self.slots[i].count)
     }
 
     /// Start tracking `addr` with one (owner) reference. Fails if it is
@@ -129,11 +134,10 @@ impl<const N: usize> RefTable<N> {
             return false;
         }
         let mut i = Self::home(addr);
-        while self.addrs[i] != 0 {
+        while self.slots[i].addr != 0 {
             i = (i + 1) % N;
         }
-        self.addrs[i] = addr;
-        self.counts[i] = 1;
+        self.slots[i] = Slot { addr, count: 1 };
         self.len += 1;
         true
     }
@@ -143,9 +147,9 @@ impl<const N: usize> RefTable<N> {
         let Some(i) = self.find(addr) else {
             return Err(RefErr::Untracked);
         };
-        let r = step(self.counts[i], op)?;
+        let r = step(self.slots[i].count, op)?;
         match r {
-            RefStep::Keep(c) => self.counts[i] = c,
+            RefStep::Keep(c) => self.slots[i].count = c,
             RefStep::Free => self.remove_slot(i),
         }
         Ok(r)
@@ -154,13 +158,12 @@ impl<const N: usize> RefTable<N> {
     /// Backward-shift deletion: keeps every remaining key reachable from its
     /// home slot without tombstones.
     fn remove_slot(&mut self, mut hole: usize) {
-        self.addrs[hole] = 0;
-        self.counts[hole] = 0;
+        self.slots[hole] = Slot { addr: 0, count: 0 };
         self.len -= 1;
         let mut j = (hole + 1) % N;
         let mut probes = 0;
-        while probes < N && self.addrs[j] != 0 {
-            let h = Self::home(self.addrs[j]);
+        while probes < N && self.slots[j].addr != 0 {
+            let h = Self::home(self.slots[j].addr);
             // Move `j` into the hole unless its home lies cyclically in
             // (hole, j], where it is still reachable.
             let reachable = if hole <= j {
@@ -169,10 +172,8 @@ impl<const N: usize> RefTable<N> {
                 hole < h || h <= j
             };
             if !reachable {
-                self.addrs[hole] = self.addrs[j];
-                self.counts[hole] = self.counts[j];
-                self.addrs[j] = 0;
-                self.counts[j] = 0;
+                self.slots[hole] = self.slots[j];
+                self.slots[j] = Slot { addr: 0, count: 0 };
                 hole = j;
             }
             j = (j + 1) % N;
