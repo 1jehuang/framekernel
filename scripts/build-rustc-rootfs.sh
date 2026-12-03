@@ -132,6 +132,13 @@ if [[ "${SNAP_BENCH:-0}" == 1 ]]; then
   printf 'SNAP_SIZES="%s"\nSNAP_RSS_MB=%s\nSNAP_SAMPLES=%s\n' "${SNAP_SIZES:-100 2048}" \
     "${SNAP_RSS_MB:-64}" "${SNAP_SAMPLES:-30}" > "$STAGE/opt/snap/params"
 fi
+# Raw `syscall` getpid round-trip bench (getpid_bench.c, KPTI/PCID A/B).
+# Always staged and run once (.once: it samples internally); ~0.1 s.
+gcc -O2 -Wall -Werror -static "$ROOT/crates/usertest/getpid_bench.c" -o "$STAGE/bin/getpid_bench"
+mkdir -p "$STAGE/workspace/acceptance.d"
+printf '%s\n' /workspace /bin/getpid_bench "${GETPID_ITERS:-200000}" "${GETPID_SAMPLES:-15}" \
+  > "$STAGE/workspace/acceptance.d/30-getpid.run"
+: > "$STAGE/workspace/acceptance.d/30-getpid.once"
 # RSS-scaled fork bench (fork_rss.c, FORKRSS_BENCH=1 4-way flag): ONE static
 # binary run once per platform (.once: rk runs it like snap_bench; .raw: the
 # baseline runners run it once and pass its FORKRSS lines through tagged).

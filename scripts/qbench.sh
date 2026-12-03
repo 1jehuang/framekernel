@@ -51,6 +51,7 @@ for l in sys.stdin:
   if not m or int(m[2])<2: continue
   ex=' '.join(re.findall(r'(?:idle~|switches|preempts)=\S+',l))
   print(f'   {m[1]:<24} med/min/max/user/sys/fault', ' '.join(f'{int(x)/1e6:.1f}' for x in m.groups()[2:]),'Mcyc',ex)"
+  grep -a '\[getpid-bench\] summary' "$OUT/qb-$tag.serial.log" | sed 's/^.*\[getpid-bench\]/   getpid_raw/'
   # Frame-leak gate: workloads must return every frame between repeats
   # (fe532dd leaked ~908 frames per root execve). cargo build/test write
   # target/ into a VFS fork dropped after each repeat; the mmapped outputs'
