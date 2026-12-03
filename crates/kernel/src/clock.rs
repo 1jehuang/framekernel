@@ -161,6 +161,23 @@ pub fn realtime_offset_ns() -> u64 {
     REALTIME_OFFSET.load(Ordering::Acquire)
 }
 
+/// A process's `CLOCK_MONOTONIC` at host monotonic time `host_ns`, given its
+/// lag behind the shared timeline (`ProcessContext::mono_lag`, wrapping).
+#[inline]
+pub const fn guest_mono(host_ns: u64, mono_lag: u64) -> u64 {
+    host_ns.wrapping_sub(mono_lag)
+}
+
+/// `mono_lag` of a clone thawed at host time `now_ns` from a process frozen
+/// at host time `frozen_ns` with lag `src_lag`: the frozen interval is
+/// excluded (Linux suspend semantics), so the clone resumes at exactly the
+/// `CLOCK_MONOTONIC` value it had at freeze on every path, including a thaw
+/// whose host clock is behind the freeze clock (cross-boot import).
+#[inline]
+pub const fn thaw_mono_lag(src_lag: u64, frozen_ns: u64, now_ns: u64) -> u64 {
+    src_lag.wrapping_add(now_ns.wrapping_sub(frozen_ns))
+}
+
 /// Split ns into a Linux `struct timespec` (`tv_sec`, `tv_nsec`).
 pub fn timespec(ns: u64) -> [u8; 16] {
     let mut ts = [0u8; 16];
@@ -242,5 +259,43 @@ mod tests {
         assert_eq!(&timeval(1_500_000_123)[8..], &500_000i64.to_le_bytes());
         set_realtime(10_000, 4_000);
         assert_eq!(realtime_offset_ns(), 6_000);
+    }
+}
+
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{guest_mono, thaw_mono_lag};
+
+    /// P2.4: for every lag, freeze time and thaw time (any order, any wrap),
+    /// a thawed clone's `CLOCK_MONOTONIC` equals its value at freeze, so a
+    /// thaw never moves it backward; afterwards it advances exactly with the
+    /// host clock (no drift) until 2^64 ns (~584 years) elapse.
+    #[kani::proof]
+    fn prove_thaw_clock_resumes_exactly_and_never_goes_back() {
+        let (lag, frozen, now): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
+        let at_freeze = guest_mono(frozen, lag);
+        let new_lag = thaw_mono_lag(lag, frozen, now);
+        assert_eq!(guest_mono(now, new_lag), at_freeze);
+        let dt: u64 = kani::any();
+        kani::assume(at_freeze.checked_add(dt).is_some());
+        assert_eq!(guest_mono(now.wrapping_add(dt), new_lag), at_freeze + dt);
+        assert!(guest_mono(now.wrapping_add(dt), new_lag) >= at_freeze);
+    }
+
+    /// Repeated freeze/thaw chains compose: thawing a thawed clone still
+    /// resumes at its own frozen value.
+    #[kani::proof]
+    fn prove_thaw_clock_chain_composes() {
+        let (lag, f1, n1, f2, n2): (u64, u64, u64, u64, u64) = (
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+        );
+        let l1 = thaw_mono_lag(lag, f1, n1);
+        let l2 = thaw_mono_lag(l1, f2, n2);
+        assert_eq!(guest_mono(n2, l2), guest_mono(f2, l1));
     }
 }

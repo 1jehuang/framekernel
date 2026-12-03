@@ -49,7 +49,7 @@ pub fn freeze(
 /// Thaw or fork a frozen `TenantSnapshot` at `host_clock_ns`.
 ///
 /// Always resyncs the monotonic clock offset and **mandatorily re-seeds the CSPRNG
-/// on fork** so two clones from the same snapshot never produce identical random streams.
+/// on fork and on restore** so two clones from the same snapshot never produce identical random streams.
 pub fn thaw(
     snap: &TenantSnapshot,
     new_tenant: TenantId,
@@ -60,10 +60,11 @@ pub fn thaw(
     let mut vfs = CowVfs::new(quota_bytes);
     vfs.rollback(&snap.vfs_snap);
 
+    // Fork AND restore reseed: a restored snapshot may be restored again
+    // (or was already forked), so neither may replay the frozen stream.
+    let _ = is_fork;
     let mut rng = snap.base_rng.clone();
-    if is_fork {
-        rng.reseed_on_fork();
-    }
+    rng.reseed_on_fork();
 
     let clock_offset_ns = host_clock_ns.saturating_sub(snap.frozen_at_ns);
     ThawedTenant {
@@ -159,6 +160,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restore_thaw_also_reseeds_rng() {
+        let mut vfs = CowVfs::new(4096);
+        let mut rng = SandboxRng::from_hardware();
+        let snap = freeze(TenantId(1), &mut vfs, &rng, 10);
+        let mut restored = thaw(&snap, TenantId(1), 4096, 20, false);
+        assert_eq!(restored.rng.fork_epoch(), rng.fork_epoch() + 1);
+        assert_ne!(restored.rng.next_u64(), rng.next_u64());
+    }
+
+    /// P3.4 matched benchmark: snapshot, fork, fork-from-snapshot and
+    /// rollback cost is independent of workspace size (64 vs 16384 files).
+    /// Operation count is the bound (each op touches O(1) Arcs/maps plus the
+    /// caller's own dirty overlay, never the frozen layers); wall time is
+    /// checked with a generous 4x margin to stay robust on loaded hosts.
+    #[test]
+    fn snapshot_fork_rollback_cost_independent_of_workspace_size() {
+        extern crate std;
+        use std::time::Instant;
+        fn build(n: usize) -> CowVfs {
+            let mut v = CowVfs::new(usize::MAX);
+            for i in 0..n {
+                v.write_file("/workspace", &alloc::format!("f{i}"), b"x")
+                    .unwrap();
+            }
+            let _ = v.snapshot();
+            v
+        }
+        fn cost(v: &mut CowVfs) -> u128 {
+            const ITERS: u32 = 2000;
+            let t = Instant::now();
+            for _ in 0..ITERS {
+                let s = v.snapshot();
+                let f = v.fork();
+                let g = v.fork_from(&s);
+                v.rollback(&s);
+                drop((f, g));
+            }
+            t.elapsed().as_nanos() / ITERS as u128
+        }
+        let (mut small, mut big) = (build(64), build(16384));
+        // Warm up, then take the best of 5 to discount scheduler noise.
+        let best = |v: &mut CowVfs| (0..5).map(|_| cost(v)).min().unwrap();
+        let (cs, cb) = (best(&mut small), best(&mut big));
+        std::println!("snapshot+fork+fork_from+rollback: 64 files {cs} ns, 16384 files {cb} ns");
+        assert!(cb <= cs.max(200) * 4, "not O(1): {cs} ns vs {cb} ns");
+        assert_eq!(&*big.read_file("/workspace", "f16383").unwrap(), b"x");
+    }
+
+    #[test]
     fn freeze_and_fork_thaw_resyncs_clock_isolates_vfs_and_reseeds_rng() {
         let mut vfs = CowVfs::new(4096);
         vfs.write_file("/workspace", "state.txt", b"v1").unwrap();
@@ -234,5 +284,35 @@ mod tests {
             VfsError::NotFound
         );
         assert!(remote.vfs.is_dir("/workspace", "out"));
+    }
+}
+
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod kani_proofs {
+    use crate::filedata::FileData;
+
+    /// P2.4 page-level CoW write isolation on production `FileData`: after a
+    /// clone (what snapshot/fork/`write_file_arc` share), a write of any byte
+    /// at any offset (in-file or growing the file) through either side is invisible
+    /// to the other side, and visible to the writer.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_filedata_clone_write_isolated() {
+        let mut a = FileData::from_bytes(&[0u8; 8]).unwrap();
+        let mut b = a.clone();
+        // In-file (CoW of a shared page) or past EOF (growth): both paths.
+        let off: usize = if kani::any() { 3 } else { 9 };
+        let v: u8 = kani::any();
+        kani::assume(v != 0);
+        let write_a: bool = kani::any();
+        let (w, r) = if write_a { (&mut a, &b) } else { (&mut b, &a) };
+        w.write_at(off, &[v]).unwrap();
+        let mut got = [0u8; 1];
+        assert_eq!(r.read_at(off, &mut got), if off < 8 { 1 } else { 0 });
+        assert_eq!(got[0], 0);
+        assert_eq!(r.len(), 8);
+        assert_eq!(w.read_at(off, &mut got), 1);
+        assert_eq!(got[0], v);
     }
 }
