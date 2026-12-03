@@ -41,6 +41,51 @@ pub enum ImageError {
     /// A process's parent index does not name an earlier process.
     BadTree,
     TrailingBytes,
+    /// A field a tenant could not have produced through the syscall ABI
+    /// (kernel addresses, overlapping or unaligned VMAs, unknown protection,
+    /// pages outside every VMA).
+    Invalid,
+}
+
+pub const PROT_RO: u64 = 0;
+pub const PROT_RW: u64 = 1;
+pub const PROT_RX: u64 = 2;
+
+impl ProcImage {
+    /// Re-validate every address-space field as untrusted user input:
+    /// page-aligned, non-empty, sorted, non-overlapping VMAs inside
+    /// `[user_min, user_max)` with a known protection and an absolute file
+    /// path, and every page inside a VMA. Runs even on authenticated images.
+    pub fn validate_user(&self, user_min: u64, user_max: u64) -> Result<(), ImageError> {
+        let page = PAGE as u64;
+        let mut prev_end = user_min;
+        for v in &self.vmas {
+            let ok = v.start % page == 0
+                && v.end % page == 0
+                && v.start < v.end
+                && v.start >= prev_end
+                && v.end <= user_max
+                && v.flags <= PROT_RX
+                && v.file
+                    .as_ref()
+                    .is_none_or(|(p, off)| p.starts_with('/') && off % page == 0);
+            if !ok {
+                return Err(ImageError::Invalid);
+            }
+            prev_end = v.end;
+        }
+        // Pages are strictly increasing (decode checks), so one merge pass.
+        let mut vi = 0;
+        for &(va, _) in &self.pages {
+            while vi < self.vmas.len() && self.vmas[vi].end <= va {
+                vi += 1;
+            }
+            if vi == self.vmas.len() || va < self.vmas[vi].start {
+                return Err(ImageError::Invalid);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One user page of a process.
@@ -54,6 +99,8 @@ pub enum PageBody {
 pub struct VmaRecord {
     pub start: u64,
     pub end: u64,
+    /// Protection code: [`PROT_RO`], [`PROT_RW`] or [`PROT_RX`] (never raw
+    /// page-table bits).
     pub flags: u64,
     /// File-backed mapping: VFS path and file offset of `start`.
     pub file: Option<(String, u64)>,
@@ -321,13 +368,13 @@ mod tests {
                     VmaRecord {
                         start: 0x40_0000,
                         end: 0x40_2000,
-                        flags: 5,
+                        flags: PROT_RX,
                         file: Some((String::from("/bin/x"), 0x1000)),
                     },
                     VmaRecord {
                         start: 0x7fff_0000,
                         end: 0x8000_0000,
-                        flags: 3,
+                        flags: PROT_RW,
                         file: None,
                     },
                 ],
@@ -379,6 +426,43 @@ mod tests {
         let mut b = bytes.clone();
         b[8 + 8 + 8 + 32 + 7] ^= 1; // first body's byte 7
         assert_eq!(SnapImage::decode(&b), Err(ImageError::BadPage));
+    }
+
+    #[test]
+    fn user_validation() {
+        const MIN: u64 = 0x1_0000;
+        const MAX: u64 = 0x7fff_ffff_f000;
+        let img = sample();
+        for p in &img.procs {
+            assert_eq!(p.validate_user(MIN, MAX), Ok(()));
+        }
+        let bad = |f: &dyn Fn(&mut ProcImage)| {
+            let mut p = img.procs[0].clone();
+            f(&mut p);
+            p.validate_user(MIN, MAX)
+        };
+        let inv = Err(ImageError::Invalid);
+        assert_eq!(bad(&|p| p.vmas[1].end = 0xffff_8000_0000_0000), inv); // kernel half
+        assert_eq!(bad(&|p| p.vmas[1].end = MAX + 0x1000), inv);
+        assert_eq!(bad(&|p| p.vmas[0].start = 0), inv); // below USER_MIN
+        assert_eq!(bad(&|p| p.vmas[0].start = 0x40_0800), inv); // unaligned
+        assert_eq!(bad(&|p| p.vmas[0].end = p.vmas[0].start), inv); // empty
+        assert_eq!(bad(&|p| p.vmas[1].start = 0x40_1000), inv); // overlap
+        assert_eq!(bad(&|p| p.vmas.swap(0, 1)), inv); // unsorted
+        assert_eq!(bad(&|p| p.vmas[0].flags = 0x8000_0000_0000_0007), inv); // raw PTE bits
+        assert_eq!(
+            bad(&|p| p.vmas[0].file = Some((String::from("rel"), 0))),
+            inv
+        );
+        assert_eq!(
+            bad(&|p| p.vmas[0].file = Some((String::from("/x"), 3))),
+            inv
+        );
+        assert_eq!(bad(&|p| p.pages.push((0x9000_0000, PageBody::Zero))), inv); // no VMA
+        assert_eq!(
+            bad(&|p| p.pages.insert(0, (0x3f_f000, PageBody::Zero))),
+            inv
+        );
     }
 
     #[test]
