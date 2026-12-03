@@ -6328,34 +6328,55 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
                 .map(|v| (v.start, v.end))
                 .collect();
             let shadowed = |p: u64| overlays.iter().any(|&(s, e)| p >= s && p < e);
+            // One leaf-table walk for the window's occupancy and one ordered
+            // range scan of the cache for its resident neighbours (instead of
+            // a page walk + BTreeMap lookup per page under the global lock).
+            let npages = (hi - lo) / PAGE_SIZE;
+            let occupied = paging::occupied_mask(lo, npages);
+            let ptr = Arc::as_ptr(data) as usize;
+            let pos_lo = (vma.file_off + (lo - vma.start)) as usize;
+            let pos_hi = pos_lo + (hi - lo) as usize;
+            let mut resident = [None; 16];
+            let mut swept = false;
+            for (&(_, pos), (o, _)) in cache.range((ptr, pos_lo)..(ptr, pos_hi)) {
+                let off = pos - pos_lo;
+                if off % PAGE_SIZE as usize == 0 {
+                    resident[off / PAGE_SIZE as usize] = Some(o.frame());
+                }
+            }
             while p < hi {
-                if p != page && (paging::translate(p).is_some() || shadowed(p)) {
+                let i = ((p - lo) / PAGE_SIZE) as usize;
+                if p != page && (occupied >> i & 1 != 0 || shadowed(p)) {
                     p += PAGE_SIZE;
                     continue;
                 }
-                let file_pos = (vma.file_off + (p - vma.start)) as usize;
-                let key = (Arc::as_ptr(data) as usize, file_pos);
-                let shared = if let Some((o, _)) = cache.get(&key) {
-                    o.frame()
+                let file_pos = pos_lo + i * PAGE_SIZE as usize;
+                let key = (ptr, file_pos);
+                // A miss insert may sweep the cache: after it, re-look up.
+                let hit = if swept {
+                    cache.get(&key).map(|(o, _)| o.frame())
+                } else {
+                    resident[i]
+                };
+                let shared = if let Some(f) = hit {
+                    f
                 } else if p != page {
                     p += PAGE_SIZE;
                     continue;
                 } else {
                     let frame = match mm::alloc_frame_charged() {
                         Ok(f) => f,
-                        Err(e) if p == page => return (false, memcg_fault(e)),
-                        Err(_) => break,
+                        Err(e) => return (false, memcg_fault(e)),
                     };
                     fill_file_frame(&frame, data, file_pos);
-                    if p == page {
-                        kind = Fault::SharedMiss;
-                    }
+                    kind = Fault::SharedMiss;
                     // The cache takes the owner reference.
                     match frame.into_shared() {
                         Ok(owner) => {
                             let shared = owner.frame();
                             cache.insert(key, (owner, data.clone()));
                             shared_ro_inserted(&mut cache);
+                            swept = true;
                             shared
                         }
                         // Reference table full: a private read-only copy.

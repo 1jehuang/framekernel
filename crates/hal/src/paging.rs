@@ -855,6 +855,10 @@ mod x86_64 {
         walk::translate_in(&ActiveTables, read_cr3(), vaddr)
     }
 
+    pub fn occupied_mask(start: u64, pages: u64) -> u64 {
+        walk::occupied_mask_in(&ActiveTables, read_cr3(), start, pages)
+    }
+
     pub fn for_each_user_page(f: &mut dyn FnMut(u64, PageFlags)) -> Result<(), &'static str> {
         const KEEP: u64 =
             FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE | FLAG_PROT_NONE;
@@ -1757,6 +1761,22 @@ pub fn translate(vaddr: u64) -> Option<u64> {
     }
 }
 
+/// Occupancy bitmap of `pages` (<= 64) consecutive 4 KiB pages from `start`
+/// in the active address space: bit `i` is set iff page `i` has a huge
+/// mapping or a live leaf (present or PROT_NONE). A superset of
+/// `translate(..).is_some()`, in one table walk for windows inside 2 MiB.
+pub fn occupied_mask(start: u64, pages: u64) -> u64 {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::occupied_mask(start, pages)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (start, pages);
+        0
+    }
+}
+
 /// Contents of a PROT_NONE user leaf in the active address space.
 pub fn read_prot_none_page(va: u64, buf: &mut [u8; 4096]) -> Result<(), &'static str> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -2037,6 +2057,56 @@ pub(crate) mod walk {
     #[cfg_attr(not(any(test, kani)), allow(dead_code))]
     pub(crate) fn unmap_4k_in<M: TableMemory>(m: &mut M, root: u64, vaddr: u64) -> Option<u64> {
         unmap_4k_entry_in(m, root, vaddr).map(|e| e & ADDR)
+    }
+
+    /// Bit `i` set iff page `start + i*4K` (i < `n` <= 64) is occupied: a
+    /// huge mapping, or a live 4 KiB leaf (present or PROT_NONE). A superset
+    /// of `translate_in(..).is_some()`. One upper-level walk when the window
+    /// lies in a single 2 MiB leaf table, else a per-page fallback.
+    pub(crate) fn occupied_mask_in<M: TableMemory>(m: &M, root: u64, start: u64, n: u64) -> u64 {
+        let n = n.min(64);
+        if n == 0 {
+            return 0;
+        }
+        let all = u64::MAX >> (64 - n);
+        let last = start.wrapping_add((n - 1) * 0x1000);
+        if start & 4095 != 0
+            || last < start
+            || !is_canonical_address(start)
+            || !is_canonical_address(last)
+            || start >> 21 != last >> 21
+        {
+            let mut mask = 0;
+            for i in 0..n {
+                let va = start.wrapping_add(i * 0x1000);
+                if lookup_in(m, root, va).is_some() || leaf_entry_in(m, root, va).is_some() {
+                    mask |= 1 << i;
+                }
+            }
+            return mask;
+        }
+        let mut table = root;
+        for (level, idx) in [p4_index(start), p3_index(start), p2_index(start)]
+            .into_iter()
+            .enumerate()
+        {
+            let e = m.read(table, idx);
+            if e & FLAG_PRESENT == 0 {
+                return 0;
+            }
+            if level > 0 && e & FLAG_HUGE != 0 {
+                return all;
+            }
+            table = e & ADDR;
+        }
+        let first = p1_index(start);
+        let mut mask = 0;
+        for i in 0..n as usize {
+            if leaf_live(m.read(table, first + i)) {
+                mask |= 1 << i;
+            }
+        }
+        mask
     }
 
     /// Pages from `vaddr` (4 KiB aligned) to the end of the absent
@@ -3041,6 +3111,45 @@ mod tests {
         assert!(guard_pages_in(&mut m, pdpt, &[0x0012_3001]).is_err());
         assert!(guard_pages_in(&mut m, pdpt, &[0x80_0000_0000]).is_err());
         assert!(guard_pages_in(&mut m, pdpt, &[0xC000_0000]).is_err()); // unmapped
+    }
+
+    #[test]
+    fn occupied_mask_matches_per_page_walk() {
+        use walk::{
+            TableMemory, leaf_entry_in, map_4k_in, occupied_mask_in, protect_page_in, translate_in,
+        };
+        let mut m = Tables::default();
+        let root = m.alloc_table().unwrap();
+        let base = 0x40_0000u64 - 8 * 4096; // window can straddle a 2 MiB boundary
+        for (k, f) in [
+            (0u64, PageFlags::USER_RO),
+            (3, PageFlags::USER_RX),
+            (9, PageFlags::USER_RW),
+            (15, PageFlags::USER_RO),
+        ] {
+            map_4k_in(&mut m, root, base + k * 4096, 0x100_0000 + k * 4096, f).unwrap();
+        }
+        for start in [base, base + 4096, base + 8 * 4096, 0x40_0000, 0x7f00_0000] {
+            for n in [1u64, 7, 16, 64] {
+                let mask = occupied_mask_in(&m, root, start, n);
+                for i in 0..n {
+                    let va = start + i * 4096;
+                    let want = translate_in(&m, root, va).is_some()
+                        || leaf_entry_in(&m, root, va).is_some();
+                    assert_eq!(mask >> i & 1 == 1, want, "start={start:#x} i={i}");
+                }
+                if n < 64 {
+                    assert_eq!(mask >> n, 0);
+                }
+            }
+        }
+        // A PROT_NONE leaf counts as occupied (it is not `translate`-visible).
+        let pn = base + 5 * 4096;
+        map_4k_in(&mut m, root, pn, 0x200_0000, PageFlags::USER_RO).unwrap();
+        assert!(protect_page_in(&mut m, root, pn, PageFlags::USER_NONE).is_some());
+        assert_eq!(translate_in(&m, root, pn), None);
+        assert_eq!(occupied_mask_in(&m, root, base, 16) >> 5 & 1, 1);
+        assert_eq!(occupied_mask_in(&m, root, base, 0), 0);
     }
 
     #[test]
