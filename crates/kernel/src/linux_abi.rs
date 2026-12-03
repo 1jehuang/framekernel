@@ -920,8 +920,8 @@ impl ProcessContext {
         #[cfg(feature = "syscall-trace")]
         if ret < 0 && self.exe.ends_with("clang") {
             let p = match args.nr {
-                257 | 262 | 267 | 269 | 332 => Self::read_user_cstr(args.a2).unwrap_or_default(),
-                2 | 4 | 6 | 21 | 89 => Self::read_user_cstr(args.a1).unwrap_or_default(),
+                257 | 262 | 267 | 269 | 332 => self.read_user_cstr(args.a2).unwrap_or_default(),
+                2 | 4 | 6 | 21 | 89 => self.read_user_cstr(args.a1).unwrap_or_default(),
                 _ => String::new(),
             };
             hal::kprintln!(
@@ -947,11 +947,11 @@ impl ProcessContext {
         SyscallAction::Return(ret)
     }
 
-    fn read_user_cstr(ptr: u64) -> Result<String, i64> {
+    fn read_user_cstr(&self, ptr: u64) -> Result<String, i64> {
         let mut out = Vec::new();
         let mut byte = [0u8; 1];
         for i in 0..4096u64 {
-            uaccess::copy_from_user(ptr.checked_add(i).ok_or(-EFAULT)?, &mut byte)?;
+            self.copy_in(ptr.checked_add(i).ok_or(-EFAULT)?, &mut byte)?;
             if byte[0] == 0 {
                 return String::from_utf8(out).map_err(|_| -EINVAL);
             }
@@ -1162,7 +1162,7 @@ impl ProcessContext {
     }
 
     fn sys_chdir(&mut self, path_ptr: u64) -> i64 {
-        let raw = match Self::read_user_cstr(path_ptr) {
+        let raw = match self.read_user_cstr(path_ptr) {
             Ok(s) => s,
             Err(e) => return e,
         };
@@ -1186,7 +1186,10 @@ impl ProcessContext {
     }
 
     fn sys_openat(&mut self, dirfd: i64, path_ptr: u64, flags: u64) -> i64 {
-        let raw = match Self::read_user_cstr(path_ptr).and_then(|r| self.at_path(dirfd, r)) {
+        let raw = match self
+            .read_user_cstr(path_ptr)
+            .and_then(|r| self.at_path(dirfd, r))
+        {
             Ok(s) => s,
             Err(e) => return e,
         };
@@ -1196,7 +1199,10 @@ impl ProcessContext {
     }
 
     fn sys_mkdirat(&mut self, dirfd: i64, path_ptr: u64) -> i64 {
-        let raw = match Self::read_user_cstr(path_ptr).and_then(|r| self.at_path(dirfd, r)) {
+        let raw = match self
+            .read_user_cstr(path_ptr)
+            .and_then(|r| self.at_path(dirfd, r))
+        {
             Ok(s) => s,
             Err(e) => return e,
         };
@@ -1210,7 +1216,7 @@ impl ProcessContext {
         if flags != 0 && flags != 512 {
             return -EINVAL;
         }
-        let raw = match Self::read_user_cstr(path_ptr) {
+        let raw = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -1661,7 +1667,7 @@ impl ProcessContext {
     }
 
     fn sys_readlinkat(&self, path_ptr: u64, buf_ptr: u64, bufsiz: usize) -> i64 {
-        let path = match Self::read_user_cstr(path_ptr) {
+        let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -1861,7 +1867,7 @@ impl ProcessContext {
     }
 
     fn sys_access(&self, path_ptr: u64) -> i64 {
-        let path = match Self::read_user_cstr(path_ptr) {
+        let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -1903,7 +1909,7 @@ impl ProcessContext {
     }
 
     fn sys_truncate(&mut self, path_ptr: u64, new_len: usize) -> i64 {
-        let path = match Self::read_user_cstr(path_ptr) {
+        let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -2032,7 +2038,7 @@ impl ProcessContext {
     }
 
     fn sys_statx(&self, dirfd: i64, path_ptr: u64, _flags: u64, statx_ptr: u64) -> i64 {
-        let path = match Self::read_user_cstr(path_ptr) {
+        let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -2079,11 +2085,11 @@ impl ProcessContext {
     }
 
     fn sys_link_copy(&mut self, old_ptr: u64, new_ptr: u64) -> i64 {
-        let old_p = match Self::read_user_cstr(old_ptr) {
+        let old_p = match self.read_user_cstr(old_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let new_p = match Self::read_user_cstr(new_ptr) {
+        let new_p = match self.read_user_cstr(new_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -2101,7 +2107,7 @@ impl ProcessContext {
     }
 
     fn sys_newfstatat(&self, dirfd: i64, path_ptr: u64, stat_ptr: u64) -> i64 {
-        let path = match Self::read_user_cstr(path_ptr) {
+        let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -2198,7 +2204,7 @@ impl ProcessContext {
     }
 
     fn sys_execve(&mut self, path_ptr: u64) -> i64 {
-        let path = match Self::read_user_cstr(path_ptr) {
+        let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -2360,12 +2366,12 @@ impl ProcessContext {
     }
 
     /// Read a user `loff_t` (NULL means "use the fd offset").
-    fn read_loff(ptr: u64) -> Result<Option<usize>, i64> {
+    fn read_loff(&self, ptr: u64) -> Result<Option<usize>, i64> {
         if ptr == 0 {
             return Ok(None);
         }
         let mut b = [0u8; 8];
-        uaccess::copy_from_user(ptr, &mut b)?;
+        self.copy_in(ptr, &mut b)?;
         let v = i64::from_le_bytes(b);
         if v < 0 {
             return Err(-EINVAL);
@@ -2436,7 +2442,7 @@ impl ProcessContext {
 
     /// `sendfile(out_fd, in_fd, *offset, count)`.
     fn sys_sendfile(&mut self, out_fd: usize, in_fd: usize, off_ptr: u64, count: u64) -> i64 {
-        let in_off = match Self::read_loff(off_ptr) {
+        let in_off = match self.read_loff(off_ptr) {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -2466,7 +2472,7 @@ impl ProcessContext {
         if args.a6 != 0 {
             return -EINVAL;
         }
-        let (in_off, out_off) = match (Self::read_loff(in_ptr), Self::read_loff(out_ptr)) {
+        let (in_off, out_off) = match (self.read_loff(in_ptr), self.read_loff(out_ptr)) {
             (Ok(a), Ok(b)) => (a, b),
             (Err(e), _) | (_, Err(e)) => return e,
         };
@@ -2630,7 +2636,7 @@ impl ProcessContext {
             return -EINVAL;
         }
         let resolve = |fd, ptr| -> Result<String, i64> {
-            let path = Self::read_user_cstr(ptr)?;
+            let path = self.read_user_cstr(ptr)?;
             CowVfs::normalize_path(self.rename_base(fd, &path)?, &path).map_err(|e| e.to_errno())
         };
         let old = match resolve(olddirfd, old_ptr) {
@@ -3203,9 +3209,26 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     blocking_epilogue(&args, action)
 }
 
+/// `copy_from_user` with demand-fault retry against the current process, for
+/// call sites that do not hold `CURRENT_PROC` (must not be called under it).
+fn copy_in_current(addr: u64, dst: &mut [u8]) -> Result<(), i64> {
+    uaccess::copy_from_user(addr, dst).or_else(|_| match CURRENT_PROC.lock().as_ref() {
+        Some(p) => p.copy_in(addr, dst),
+        None => Err(-EFAULT),
+    })
+}
+
+/// `copy_to_user` counterpart of [`copy_in_current`].
+fn copy_out_current(addr: u64, src: &[u8]) -> Result<(), i64> {
+    uaccess::copy_to_user(addr, src).or_else(|_| match CURRENT_PROC.lock().as_ref() {
+        Some(p) => p.copy_out(addr, src),
+        None => Err(-EFAULT),
+    })
+}
+
 fn timespec_ns(ptr: u64) -> Result<u64, i64> {
     let mut ts = [0u8; 16];
-    uaccess::copy_from_user(ptr, &mut ts)?;
+    copy_in_current(ptr, &mut ts)?;
     let sec = i64::from_le_bytes(ts[..8].try_into().unwrap());
     let nsec = i64::from_le_bytes(ts[8..].try_into().unwrap());
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
@@ -3469,7 +3492,7 @@ fn sys_rt_sigreturn() -> SyscallAction {
         let Some(proc) = guard.as_mut() else {
             return SyscallAction::Exit(SIGSEGV_STATUS);
         };
-        if uaccess::copy_from_user(base.rsp, &mut uc).is_err() {
+        if proc.copy_in(base.rsp, &mut uc).is_err() {
             None
         } else {
             let r = signal::parse_ucontext(&uc, &base);
@@ -3477,7 +3500,7 @@ fn sys_rt_sigreturn() -> SyscallAction {
             let n = hal::syscall::FxState::sigframe_size();
             let fx = if r.fpstate == 0 {
                 Some(hal::syscall::FxState::new())
-            } else if uaccess::copy_from_user(r.fpstate, &mut fp[..n]).is_ok() {
+            } else if proc.copy_in(r.fpstate, &mut fp[..n]).is_ok() {
                 hal::syscall::FxState::from_sigframe(&fp[..n])
             } else {
                 None
@@ -3544,10 +3567,10 @@ fn queue_clone_thread(
         tid
     };
     if (flags & CLONE_PARENT_SETTID) != 0 && parent_tidptr != 0 {
-        let _ = uaccess::copy_to_user(parent_tidptr, &(tid as i32).to_le_bytes());
+        let _ = copy_out_current(parent_tidptr, &(tid as i32).to_le_bytes());
     }
     if (flags & CLONE_CHILD_SETTID) != 0 && child_tidptr != 0 {
-        let _ = uaccess::copy_to_user(child_tidptr, &(tid as i32).to_le_bytes());
+        let _ = copy_out_current(child_tidptr, &(tid as i32).to_le_bytes());
     }
     SyscallAction::Return(tid as i64)
 }
@@ -3570,7 +3593,11 @@ fn mono_ns() -> u64 {
 }
 
 /// Read a NULL-terminated array of user-space C strings (for `execve` `argv`/`envp`).
-fn read_user_str_array(arr_ptr: u64, max: usize) -> Result<Vec<String>, i64> {
+fn read_user_str_array(
+    proc: &ProcessContext,
+    arr_ptr: u64,
+    max: usize,
+) -> Result<Vec<String>, i64> {
     let mut out = Vec::new();
     if arr_ptr == 0 {
         return Ok(out);
@@ -3579,12 +3606,12 @@ fn read_user_str_array(arr_ptr: u64, max: usize) -> Result<Vec<String>, i64> {
     for i in 0..max {
         let mut ptr_buf = [0u8; 8];
         let addr = arr_ptr.checked_add((i as u64) * 8).ok_or(-EFAULT)?;
-        uaccess::copy_from_user(addr, &mut ptr_buf)?;
+        proc.copy_in(addr, &mut ptr_buf)?;
         let s_ptr = u64::from_le_bytes(ptr_buf);
         if s_ptr == 0 {
             return Ok(out);
         }
-        let s = ProcessContext::read_user_cstr(s_ptr)?;
+        let s = proc.read_user_cstr(s_ptr)?;
         bytes = bytes.checked_add(s.len() + 1).ok_or(-E2BIG)?;
         if bytes > 32 * 1024 {
             return Err(-E2BIG);
@@ -3601,14 +3628,14 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     let Some(mut parent) = take_current_process() else {
         return SyscallAction::Return(-ENOSYS);
     };
-    let path = match ProcessContext::read_user_cstr(path_ptr) {
+    let path = match parent.read_user_cstr(path_ptr) {
         Ok(p) => p,
         Err(e) => {
             set_current_process(parent);
             return SyscallAction::Return(e);
         }
     };
-    let mut argv_owned = match read_user_str_array(argv_ptr, 1024) {
+    let mut argv_owned = match read_user_str_array(&parent, argv_ptr, 1024) {
         Ok(args) => args,
         Err(e) => {
             set_current_process(parent);
@@ -3618,7 +3645,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     if argv_owned.is_empty() {
         argv_owned.push(path.clone());
     }
-    let envp_owned = match read_user_str_array(envp_ptr, 1024) {
+    let envp_owned = match read_user_str_array(&parent, envp_ptr, 1024) {
         Ok(env) => env,
         Err(e) => {
             set_current_process(parent);
