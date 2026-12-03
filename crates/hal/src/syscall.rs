@@ -28,6 +28,47 @@ pub struct SyscallArgs {
     pub a6: u64,
 }
 
+/// Per-CPU Ring 3 entry slot, read by the entry/exit assembly via `gs:`.
+#[repr(C, align(64))]
+pub(crate) struct EntryCpu {
+    /// Top of this CPU's current syscall stack slice (`gs:[0]`).
+    pub(crate) kernel_rsp: u64,
+    /// User RSP saved by `syscall_entry` / loaded before `sysretq` (`gs:[8]`).
+    pub(crate) user_rsp: u64,
+    /// Kernel RSP `exit_to_kernel` unwinds to (`gs:[16]`).
+    pub(crate) return_rsp: u64,
+    /// Exit status `exit_to_kernel` returns (`gs:[24]`).
+    pub(crate) exit_code: i32,
+    _pad: u32,
+    /// Address of this slot (`gs:[32]`), so Rust can find it without RDMSR.
+    pub(crate) self_ptr: u64,
+}
+
+impl EntryCpu {
+    #[allow(dead_code)]
+    pub(crate) const fn new() -> Self {
+        Self {
+            kernel_rsp: 0,
+            user_rsp: 0,
+            return_rsp: 0,
+            exit_code: 0,
+            _pad: 0,
+            self_ptr: 0,
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) const ENTRY_CPU_SELF: usize = 32;
+const _: () = {
+    assert!(core::mem::offset_of!(EntryCpu, kernel_rsp) == 0);
+    assert!(core::mem::offset_of!(EntryCpu, user_rsp) == 8);
+    assert!(core::mem::offset_of!(EntryCpu, return_rsp) == 16);
+    assert!(core::mem::offset_of!(EntryCpu, exit_code) == 24);
+    assert!(core::mem::offset_of!(EntryCpu, self_ptr) == ENTRY_CPU_SELF);
+    assert!(core::mem::size_of::<EntryCpu>() == 64);
+};
+
 /// User x87/SSE/AVX context in the standard (non-compacted) XSAVE format.
 ///
 /// The first 512 bytes are the FXSAVE64 legacy region, so CPUs without AVX use
@@ -465,14 +506,61 @@ pub(crate) mod x86_64 {
     static mut SYSCALL_STACK: KernelSyscallStack =
         KernelSyscallStack([0; ENTRY_STACK_BYTES * MAX_ENTRY_DEPTH]);
 
-    #[unsafe(no_mangle)]
-    static mut SYSCALL_KERNEL_RSP: u64 = 0;
-    #[unsafe(no_mangle)]
-    static mut SYSCALL_USER_RSP: u64 = 0;
-    #[unsafe(no_mangle)]
-    static mut KERNEL_RETURN_RSP: u64 = 0;
-    #[unsafe(no_mangle)]
-    static mut USER_EXIT_CODE: i32 = 0;
+    /// Per-CPU Ring 3 entry slots. `syscall_entry` reaches the calling
+    /// CPU's slot as `gs:[offset]` after `swapgs`: while Ring 3 runs,
+    /// IA32_KERNEL_GS_BASE holds the slot address and GS.base holds the user
+    /// value (always 0: no ARCH_SET_GS, CR4.FSGSBASE off), so a user selector
+    /// load into GS can never redirect the kernel's per-CPU accesses. Rust code
+    /// finds the slot by `percpu::cpu_id()` and never trusts GS.base.
+    static mut ENTRY_CPU: [EntryCpu; crate::tlb::MAX_CPUS] =
+        [const { EntryCpu::new() }; crate::tlb::MAX_CPUS];
+    const IA32_GS_BASE: u32 = 0xC000_0101;
+    const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
+
+    /// The calling CPU's entry slot.
+    #[inline(always)]
+    fn ec() -> *mut EntryCpu {
+        let i = crate::percpu::cpu_id().min(crate::tlb::MAX_CPUS - 1);
+        // SAFETY: in-bounds address of a static; no reference is formed.
+        unsafe { &raw mut ENTRY_CPU[i] }
+    }
+
+    /// Syscall path only (between `swapgs` pairs): the slot via GS.base.
+    #[inline(always)]
+    fn ec_gs() -> *mut EntryCpu {
+        let p: u64;
+        // SAFETY: on the syscall path `syscall_entry` executed `swapgs`, so
+        // GS.base is this CPU's slot; this reads its self-pointer field.
+        unsafe {
+            asm!("mov {}, qword ptr gs:[{off}]", out(reg) p, off = const ENTRY_CPU_SELF,
+                options(nostack, preserves_flags, readonly));
+        }
+        p as *mut EntryCpu
+    }
+
+    fn rd_gs_pair() -> (u64, u64) {
+        // SAFETY: Ring 0 reads of architectural MSRs.
+        unsafe { (rdmsr(IA32_GS_BASE), rdmsr(IA32_KERNEL_GS_BASE)) }
+    }
+
+    fn wr_gs_pair(gs: u64, kgs: u64) {
+        // SAFETY: Ring 0; both values are canonical (0 or a kernel static
+        // address, or a pair previously read from these MSRs), so WRMSR
+        // cannot #GP. The kernel itself never addresses memory via GS outside
+        // the syscall path, which restores this pair around nested entries.
+        unsafe {
+            wrmsr(IA32_GS_BASE, gs);
+            wrmsr(IA32_KERNEL_GS_BASE, kgs);
+        }
+    }
+
+    /// Initialise the calling CPU's entry slot self-pointer.
+    pub(crate) fn install_entry_cpu() -> *mut EntryCpu {
+        let e = ec();
+        // SAFETY: plain store into this CPU's own slot.
+        unsafe { (*e).self_ptr = e as u64 };
+        e
+    }
 
     static HANDLER_FN: AtomicUsize = AtomicUsize::new(0);
     static SYSCALL_INITIALIZED: AtomicU64 = AtomicU64::new(0);
@@ -551,7 +639,7 @@ pub(crate) mod x86_64 {
         unsafe {
             let stack_top = (&raw const SYSCALL_STACK.0 as u64)
                 + (core::mem::size_of::<KernelSyscallStack>() as u64);
-            SYSCALL_KERNEL_RSP = stack_top;
+            (*install_entry_cpu()).kernel_rsp = stack_top;
 
             let efer = rdmsr(IA32_EFER) | EFER_SCE;
             wrmsr(IA32_EFER, efer);
@@ -568,8 +656,9 @@ pub(crate) mod x86_64 {
     unsafe extern "sysv64" fn syscall_entry() {
         // On entry from Ring 3: RCX = user RIP, R11 = user RFLAGS, RSP = user RSP.
         naked_asm!(
-            "mov [rip + SYSCALL_USER_RSP], rsp",
-            "mov rsp, [rip + SYSCALL_KERNEL_RSP]",
+            "swapgs",
+            "mov qword ptr gs:[8], rsp",
+            "mov rsp, qword ptr gs:[0]",
             "push rax",
             "push rdi",
             "push rsi",
@@ -610,7 +699,8 @@ pub(crate) mod x86_64 {
             "pop rsi",
             "pop rdi",
             "add rsp, 8", // skip saved rax (return value is in rax)
-            "mov rsp, [rip + SYSCALL_USER_RSP]",
+            "mov rsp, qword ptr gs:[8]",
+            "swapgs",
             "sysretq",
             dispatch = sym dispatch_syscall,
         );
@@ -757,7 +847,7 @@ pub(crate) mod x86_64 {
             (*r).rsi = frame.rsi;
             (*r).rdi = frame.rdi;
             (*r).rax = frame.rax;
-            (*r).rsp = SYSCALL_USER_RSP;
+            (*r).rsp = (*ec_gs()).user_rsp;
             (*r).fs_base = rdmsr(IA32_FS_BASE);
         }
         let args = SyscallArgs {
@@ -786,7 +876,7 @@ pub(crate) mod x86_64 {
                     // SAFETY: plan_sysret admitted RSP <= USER_MAX and a canonical
                     // user FS.base, so this WRMSR cannot #GP and sysretq is safe.
                     unsafe {
-                        SYSCALL_USER_RSP = rsp;
+                        (*ec_gs()).user_rsp = rsp;
                         wrmsr(IA32_FS_BASE, fs_base);
                     }
                     if let Some((rcx, r11)) = iret {
@@ -798,8 +888,9 @@ pub(crate) mod x86_64 {
             SysretPlan::Exit(code) => {
                 // SAFETY: Unwind directly back to `enter_user_mode` via saved kernel RSP.
                 unsafe {
-                    USER_EXIT_CODE = code;
-                    exit_to_kernel();
+                    let e = ec_gs();
+                    (*e).exit_code = code;
+                    exit_to_kernel(e);
                 }
             }
         }
@@ -821,7 +912,11 @@ pub(crate) mod x86_64 {
         // SAFETY: plan_sysret admitted RIP/RSP/RFLAGS (same checks as
         // sysretq); CS/SS are the Ring 3 selectors. IF is clear on the
         // syscall path, so abandoning this stack cannot race an interrupt.
-        unsafe { iret_resume(&img) }
+        // `swapgs` undoes the entry swap exactly as `sysretq`'s path does.
+        unsafe {
+            asm!("swapgs", options(nostack, preserves_flags));
+            iret_resume(&img)
+        }
     }
 
     /// Load every GPR from `img.g` and `iretq` to `img`'s Ring 3 frame.
@@ -974,9 +1069,9 @@ pub(crate) mod x86_64 {
     }
 
     #[unsafe(naked)]
-    unsafe extern "sysv64" fn exit_to_kernel() -> ! {
+    unsafe extern "sysv64" fn exit_to_kernel(e: *mut EntryCpu) -> ! {
         naked_asm!(
-            "mov rsp, [rip + KERNEL_RETURN_RSP]",
+            "mov rsp, [rdi + 16]",
             // Reload the FP state live at entry (the parent's user state for a
             // nested entry), then drop the aligned save area.
             "cmp byte ptr [rip + {xsave_on}], 0",
@@ -989,7 +1084,7 @@ pub(crate) mod x86_64 {
             "fxrstor64 [rsp]",
             "3:",
             "mov rsp, [rsp + {fx_bytes}]",
-            "mov eax, [rip + USER_EXIT_CODE]",
+            "mov eax, [rdi + 24]",
             "pop r15",
             "pop r14",
             "pop r13",
@@ -1009,10 +1104,11 @@ pub(crate) mod x86_64 {
         debug_assert!(ENTRY_DEPTH.load(Ordering::Acquire) > 0);
         // SAFETY: the caller observed a Ring 3 trap frame, so we are inside an
         // `enter_user_mode` invocation whose trampoline stored a valid
-        // KERNEL_RETURN_RSP frame; nothing on the trap stack must be unwound.
+        // return_rsp frame; nothing on the trap stack must be unwound.
         unsafe {
-            USER_EXIT_CODE = code;
-            exit_to_kernel();
+            let e = ec();
+            (*e).exit_code = code;
+            exit_to_kernel(e);
         }
     }
 
@@ -1021,8 +1117,10 @@ pub(crate) mod x86_64 {
         entry_rip: u64,
         user_rsp: u64,
         initial_fx: &FxState,
+        e: *mut EntryCpu,
     ) -> i32 {
-        // SysV ABI: rdi = entry_rip, rsi = user_rsp, rdx = initial FxState.
+        // SysV ABI: rdi = entry_rip, rsi = user_rsp, rdx = initial FxState,
+        // rcx = this CPU's entry slot (untouched until its return_rsp store).
         // Preserve the caller kernel FPU context separately from every user
         // syscall frame, including when entering a child from a parent syscall.
         naked_asm!(
@@ -1067,7 +1165,7 @@ pub(crate) mod x86_64 {
             "4:",
             "fxsave64 [rsp]",
             "5:",
-            "mov [rip + KERNEL_RETURN_RSP], rsp",
+            "mov [rcx + 16], rsp",
             // Load the fresh task image. With XSAVE its XSTATE_BV has AVX clear,
             // so XRSTOR puts the YMM upper halves in their zero init state.
             "mov rcx, rdx",
@@ -1175,20 +1273,27 @@ pub(crate) mod x86_64 {
         // SAFETY: Save/restore per-invocation syscall/exit RSPs so Ring 3 entry is re-entrant
         // (enabling a Ring 3 parent to synchronously execve a child in an isolated PML4).
         unsafe {
-            let saved_exit_rsp = KERNEL_RETURN_RSP;
-            let saved_user_rsp = SYSCALL_USER_RSP;
-            let saved_kernel_rsp = SYSCALL_KERNEL_RSP;
-            let saved_exit_code = USER_EXIT_CODE;
+            let e = install_entry_cpu();
+            let saved_gs = rd_gs_pair();
+            let saved_exit_rsp = (*e).return_rsp;
+            let saved_user_rsp = (*e).user_rsp;
+            let saved_kernel_rsp = (*e).kernel_rsp;
+            let saved_exit_code = (*e).exit_code;
             let saved_regs = LAST_USER_REGS;
             let saved_rip = LAST_USER_RIP.load(Ordering::Acquire);
             let initial_fx = FxState::new();
             let base = &raw const SYSCALL_STACK.0 as u64;
-            SYSCALL_KERNEL_RSP = base + ((MAX_ENTRY_DEPTH - depth) * ENTRY_STACK_BYTES) as u64;
-            let status = enter_user_trampoline(entry_rip, user_rsp, &initial_fx);
-            KERNEL_RETURN_RSP = saved_exit_rsp;
-            SYSCALL_USER_RSP = saved_user_rsp;
-            SYSCALL_KERNEL_RSP = saved_kernel_rsp;
-            USER_EXIT_CODE = saved_exit_code;
+            (*e).kernel_rsp = base + ((MAX_ENTRY_DEPTH - depth) * ENTRY_STACK_BYTES) as u64;
+            // Ring 3 runs with GS.base = 0 (user) and the slot parked in
+            // KERNEL_GS_BASE for `syscall_entry`'s swapgs. Restoring the pair
+            // afterwards keeps an outer syscall's sysret swapgs balanced.
+            wr_gs_pair(0, e as u64);
+            let status = enter_user_trampoline(entry_rip, user_rsp, &initial_fx, e);
+            wr_gs_pair(saved_gs.0, saved_gs.1);
+            (*e).return_rsp = saved_exit_rsp;
+            (*e).user_rsp = saved_user_rsp;
+            (*e).kernel_rsp = saved_kernel_rsp;
+            (*e).exit_code = saved_exit_code;
             LAST_USER_REGS = saved_regs;
             LAST_USER_RIP.store(saved_rip, Ordering::Release);
             HANDLER_FN.store(saved_handler, Ordering::Release);
@@ -1475,8 +1580,9 @@ mod tests {
     #[test]
     fn syscall_entry_asm_matches_frame_and_restores_user_state() {
         let a = naked_asm_of("syscall_entry");
-        assert_eq!(a[0], "mov [rip + SYSCALL_USER_RSP], rsp");
-        assert_eq!(a[1], "mov rsp, [rip + SYSCALL_KERNEL_RSP]");
+        assert_eq!(a[0], "swapgs");
+        assert_eq!(a[1], "mov qword ptr gs:[8], rsp");
+        assert_eq!(a[2], "mov rsp, qword ptr gs:[0]");
         let pushes = regs(&a, "push ");
         assert_eq!(pushes.len(), 15);
         assert_eq!(size_of::<SyscallFrame>(), 15 * 8);
@@ -1497,8 +1603,10 @@ mod tests {
         assert!(a.iter().any(|i| i.starts_with("add rsp, 8")));
         // Every pushed byte is released before the user RSP is reloaded.
         let n = a.len();
-        assert_eq!(a[n - 2], "mov rsp, [rip + SYSCALL_USER_RSP]");
+        assert_eq!(a[n - 3], "mov rsp, qword ptr gs:[8]");
+        assert_eq!(a[n - 2], "swapgs");
         assert_eq!(a[n - 1], "sysretq");
+        assert_eq!(a.iter().filter(|i| *i == "swapgs").count(), 2);
         // Lazy FP: RBP anchors the frame, RSP is 16-byte aligned for the call,
         // no FP state is saved or loaded on the hot path (the kernel is
         // soft-float), and RSP is restored from RBP before the pops.
@@ -1541,12 +1649,9 @@ mod tests {
         let mut mirror = saved.clone();
         mirror.reverse();
         assert_eq!(regs(&x, "pop "), mirror);
-        assert_eq!(x[0], "mov rsp, [rip + KERNEL_RETURN_RSP]");
+        assert_eq!(x[0], "mov rsp, [rdi + 16]");
         assert_eq!(x.last().unwrap(), "ret");
-        let save = t
-            .iter()
-            .position(|i| i == "mov [rip + KERNEL_RETURN_RSP], rsp")
-            .unwrap();
+        let save = t.iter().position(|i| i == "mov [rcx + 16], rsp").unwrap();
         // The live (parent user) FP state is saved in full, AVX included, in a
         // 64-byte aligned area whose slot after it holds the caller RSP.
         assert_eq!(t[save - 1], "5:");

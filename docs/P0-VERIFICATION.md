@@ -753,8 +753,19 @@ interrupt state and scheduler lifetimes remain unproved.**
   IA32_TSC_AUX/RDTSCP (APIC-id fallback), per-CPU need_resched, current_tenant,
   resched IPI on vector 0xF4, AP idle hook, and an `allow_ap_entry` gate that
   currently refuses. -smp 4 cloud run: ids consistent on all CPUs, resched IPI
-  acked by 3/3 APs, gate closed; -smp 1/2 rc=0. The GS-based per-CPU syscall
-  stack/state and swapgs entry are not yet implemented.
+  acked by 3/3 APs, gate closed; -smp 1/2 rc=0.
+  swapgs entry: the syscall kernel RSP, user RSP, return RSP and exit code
+  now live in a per-CPU `EntryCpu` slot (one per `MAX_CPUS`, layout pinned
+  by const asserts). `syscall_entry` does `swapgs` first and before
+  `sysretq` (the iret resume path swaps too), reaching the slot as `gs:[n]`;
+  Ring 3 runs with GS.base=0 and the slot in KERNEL_GS_BASE, so a user
+  `mov gs` cannot redirect kernel accesses. Rust code finds the slot by
+  `percpu::cpu_id()`, the trampoline/exit asm take it as an argument, and
+  `enter_user_mode` saves/restores the GS MSR pair so nested entry stays
+  balanced. Host asm-audit tests check the swapgs pair; run-qemu.sh,
+  smp4-entry and xstate-scrub pass on the cloud runner. Still global and
+  still BSP-only: the syscall stack array, saved user regs/RIP, SWITCH_FX,
+  handler/depth, and the single TSS/IST; no Ring 3 GS-switch test yet.
 - Prove per-CPU MSR/descriptor installation and AP bring-up, including correct
   TSS/IST ownership. Connect tenant selection, core-scheduling topology and
   supported IBPB/VERW barriers to every actual cross-tenant return path.
