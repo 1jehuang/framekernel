@@ -27,7 +27,7 @@ run_one() { # name
   echo "[rehearse-host] $n: start $(date -u +%T) dev=$loop"
   sudo docker run --rm --name "rk-rehearse-$n-$$" --privileged --network host -v /dev:/dev \
     -v /var/run/docker.sock:/var/run/docker.sock -v "$O:$O" amazonlinux:2023 bash -c \
-    "dnf install -y -q tar gzip bzip2 util-linux procps-ng python3 e2fsprogs findutils coreutils docker >/dev/null 2>&1; bash $s" \
+    "dnf install -y -q --allowerasing tar gzip bzip2 util-linux procps-ng python3 e2fsprogs findutils coreutils docker >/dev/null || { echo '[rehearse-host] dnf install failed'; exit 1; }; bash $s" \
     > "$O/$n.raw.log" 2>&1
   echo "[rehearse-host] $n: exit $? $(date -u +%T)"
   sudo losetup -d "$loop"; sudo rm -rf "$w"

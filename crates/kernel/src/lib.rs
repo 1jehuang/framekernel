@@ -1162,7 +1162,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         // dir (incremental) outgrows 4 GiB; frames hold the data.
                         9 * 1024 * 1024 * 1024
                     } else if heap_pages >= 131_072 {
-                        950 * 1024 * 1024
+                        // 4 GiB: the 2048 MiB snap bench workspace (plus its
+                        // checkpoint churn) must fit; 950 MiB gave ENOSPC.
+                        4 * 1024 * 1024 * 1024
                     } else {
                         16 * 1024 * 1024
                     });
