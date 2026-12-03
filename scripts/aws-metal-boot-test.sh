@@ -126,6 +126,8 @@ aws ec2 wait snapshot-completed --region "$REGION" --snapshot-ids "$SNAP_ID"
 EXTRA_BDM=""
 if [[ -n "${ROOTFS_TAR:-}" ]]; then
   DATA_GIB="${DATA_GIB:-$(( ($(stat -c %s "$ROOTFS_TAR") + 51200) / 1073741824 + 1 ))}"
+  # gp3 Iops=16000 requires >= 32 GiB (500 IOPS/GiB); identical to aws-linux-baseline.sh.
+  (( DATA_GIB >= 32 )) || DATA_GIB=32
   DATA_IMG="$ROOT/target/aws-rootfs-data.img"
   rm -f "$DATA_IMG"; truncate -s "${DATA_GIB}G" "$DATA_IMG"
   dd if="$ROOTFS_TAR" of="$DATA_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
@@ -137,7 +139,7 @@ if [[ -n "${ROOTFS_TAR:-}" ]]; then
   aws ebs complete-snapshot --region "$REGION" --snapshot-id "$DATA_SNAP_ID" --changed-blocks-count "$N" >/dev/null
   aws ec2 wait snapshot-completed --region "$REGION" --snapshot-ids "$DATA_SNAP_ID"
   echo "[aws-metal] rootfs data snapshot ready ($N blocks)"
-  EXTRA_BDM=" DeviceName=/dev/sdb,Ebs={SnapshotId=$DATA_SNAP_ID,VolumeType=gp3,VolumeSize=$DATA_GIB,Iops=16000,Throughput=1000,DeleteOnTermination=true}"
+  EXTRA_BDM="DeviceName=/dev/sdb,Ebs={SnapshotId=$DATA_SNAP_ID,VolumeType=gp3,VolumeSize=$DATA_GIB,Iops=16000,Throughput=1000,DeleteOnTermination=true}"
 fi
 
 AMI_ID=$(aws ec2 register-image --region "$REGION" \
@@ -145,7 +147,7 @@ AMI_ID=$(aws ec2 register-image --region "$REGION" \
   --architecture x86_64 --boot-mode "$AMI_BOOT_MODE" --ena-support \
   --virtualization-type hvm \
   --root-device-name /dev/xvda \
-  --block-device-mappings "DeviceName=/dev/xvda,Ebs={SnapshotId=$SNAP_ID,VolumeType=gp3,VolumeSize=${ROOT_GIB:-1},DeleteOnTermination=true}$EXTRA_BDM" \
+  --block-device-mappings "DeviceName=/dev/xvda,Ebs={SnapshotId=$SNAP_ID,VolumeType=gp3,VolumeSize=${ROOT_GIB:-1},DeleteOnTermination=true}" ${EXTRA_BDM:+"$EXTRA_BDM"} \
   --tag-specifications "ResourceType=image,Tags=[{Key=rk:test,Value=rust-kernel}]" \
   --query 'ImageId' --output text)
 echo "[aws-metal] registered UEFI AMI: $AMI_ID"

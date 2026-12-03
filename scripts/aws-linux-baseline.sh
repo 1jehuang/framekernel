@@ -34,6 +34,8 @@ AMI=$(aws ssm get-parameter --region "$REGION" \
 echo "[linux-baseline] AL2023 AMI $AMI on $INSTANCE_TYPE"
 
 DATA_GIB=$(( ($(stat -c %s "$ROOTFS_TAR") + 51200) / 1073741824 + 1 ))
+# gp3 Iops=16000 requires >= 32 GiB (500 IOPS/GiB); identical to aws-metal-boot-test.sh.
+(( DATA_GIB >= 32 )) || DATA_GIB=32
 DATA_IMG="$ROOT/target/aws-rootfs-data.img"
 rm -f "$DATA_IMG"; truncate -s "${DATA_GIB}G" "$DATA_IMG"
 dd if="$ROOTFS_TAR" of="$DATA_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
