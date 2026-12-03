@@ -676,7 +676,11 @@ Kani `prove_leaf_admission_exact_contract` covers the encoding. Images carry
 that in the imported clone the page still SIGSEGVs and EFAULTs and that its
 contents survive mprotect back. Pipe read() is Linux-exact (b3877ad): bytes that
 fail to reach user memory stay in the pipe, and a partial copy returns the
-count copied (syscall_accept, cloud acceptance PASS).
+count copied (syscall_accept, cloud acceptance PASS). 834e858 extends this to
+readv (iovec array imported first, so a bad array is EFAULT with nothing
+consumed) and AF_UNIX SOCK_STREAM read/recv. SOCK_SEQPACKET drops a record
+whose copy faults, as Linux `unix_dgram_recvmsg` does. preadv, splice and
+recvmsg are not implemented (ENOSYS), so they cannot lose data this way.
 
 Raced unmap (f9e4927): `syscall_accept` runs pwrite/pread on a 2-page region
 while a sibling thread munmaps, remaps and write-protects it 3000 times under
