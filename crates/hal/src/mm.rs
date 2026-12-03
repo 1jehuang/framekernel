@@ -232,6 +232,8 @@ pub struct FrameAllocator {
     bitmap_base: u64,
     bitmap_hint: usize,
     bitmap_free: u64,
+    /// Stack-only mode: frees dropped because the stack was full (see dealloc).
+    unreclaimed_frames: u64,
     /// Optional summary: bit `w` set iff `bitmap[w] != 0`. Lets `alloc_frame`
     /// skip fully allocated words 64 at a time, so a free at a low address
     /// (which lowers the hint) never makes the next allocation scan the
@@ -256,6 +258,7 @@ impl FrameAllocator {
             bitmap_base: 0,
             bitmap_hint: 0,
             bitmap_free: 0,
+            unreclaimed_frames: 0,
             summary: None,
         }
     }
@@ -464,9 +467,10 @@ impl FrameAllocator {
 
     /// Return an issued, not currently recycled frame to the free pool.
     /// Invalid addresses and duplicate returns are ignored in release builds too.
-    /// If the fixed recycled stack is full, retain the frame as allocated. This
-    /// intentionally leaks capacity unless its owner retries after space opens,
-    /// rather than undercounting ownership or forgetting duplicate-return state.
+    /// With the bitmap (always enabled by `mm::init`) every valid free is
+    /// reclaimed. In stack-only mode a full stack returns the frame to its
+    /// region's bump range when adjacent (coalescing recycled neighbours);
+    /// otherwise it stays allocated and is counted in `unreclaimed_frames`.
     pub fn dealloc_frame(&mut self, frame: PhysFrame) {
         self.try_dealloc_frame(frame);
     }
@@ -582,28 +586,63 @@ impl FrameAllocator {
             self.allocated_frames -= 1;
             return true;
         }
-        if self.recycled_count == MAX_RECYCLED_FRAMES {
-            return false;
-        }
         for i in 0..self.recycled_count {
             if self.recycled[i] == frame.addr {
                 return false;
             }
         }
-        let mut issued = false;
-        for i in 0..self.region_count {
-            if self.region_starts[i] <= frame.addr && frame.addr < self.regions[i].start {
-                issued = true;
-                break;
+        let Some(region) = (0..self.region_count)
+            .find(|&i| self.region_starts[i] <= frame.addr && frame.addr < self.regions[i].start)
+        else {
+            return false;
+        };
+        if self.recycled_count == MAX_RECYCLED_FRAMES {
+            // Stack full: the frame directly below a region's bump pointer goes
+            // back to that never-issued region, then any recycled frames that
+            // became adjacent follow it. Never lose a frame that can be merged.
+            if frame.addr + PAGE_SIZE == self.regions[region].start {
+                self.regions[region].start = frame.addr;
+                self.regions[region].len += PAGE_SIZE;
+                self.allocated_frames -= 1;
+                self.coalesce_into_bump(region);
+                return true;
             }
-        }
-        if !issued {
+            // Only reachable without the bitmap (mm::init always enables it):
+            // counted, never silently dropped, and never reissued.
+            self.unreclaimed_frames += 1;
             return false;
         }
         self.recycled[self.recycled_count] = frame.addr;
         self.recycled_count += 1;
         self.allocated_frames -= 1;
         true
+    }
+
+    /// Move recycled frames adjacent to `region`'s bump pointer back into the
+    /// never-issued range (swap-remove from the stack). Keeps each frame in
+    /// exactly one place: recycled XOR above the bump pointer.
+    fn coalesce_into_bump(&mut self, region: usize) {
+        let mut i = 0;
+        while i < self.recycled_count {
+            let addr = self.recycled[i];
+            if addr + PAGE_SIZE == self.regions[region].start
+                && addr >= self.region_starts[region]
+                && self.pin_slot(addr).is_none()
+            {
+                self.regions[region].start = addr;
+                self.regions[region].len += PAGE_SIZE;
+                self.recycled_count -= 1;
+                self.recycled[i] = self.recycled[self.recycled_count];
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Frames freed while the stack was full and not mergeable (stack-only mode).
+    pub fn unreclaimed_frames(&self) -> u64 {
+        self.unreclaimed_frames
     }
 
     /// Bulk-return frames, reporting only successfully reclaimed frames.
@@ -1384,39 +1423,43 @@ mod tests {
     }
 
     #[test]
-    fn recycled_overflow_retains_ownership_until_retry() {
+    fn recycled_overflow_returns_adjacent_frames_to_bump_and_counts_the_rest() {
+        let n = MAX_RECYCLED_FRAMES as u64;
+        let frame = |i: u64| PhysFrame::from_raw(MIN_ALLOC_ADDR + i * PAGE_SIZE);
         let mut info = BootInfo::empty();
-        info.push_usable_region(MIN_ALLOC_ADDR, (MAX_RECYCLED_FRAMES as u64 + 1) * PAGE_SIZE);
+        info.push_usable_region(MIN_ALLOC_ADDR, (n + 2) * PAGE_SIZE);
         let mut alloc = FrameAllocator::empty();
         alloc.init_from_boot_info(&info);
-        alloc
-            .alloc_contiguous(MAX_RECYCLED_FRAMES as u64 + 1)
-            .unwrap();
-        for index in 0..MAX_RECYCLED_FRAMES {
-            alloc.dealloc_frame(PhysFrame::from_raw(
-                MIN_ALLOC_ADDR + index as u64 * PAGE_SIZE,
-            ));
+        alloc.alloc_contiguous(n + 2).unwrap();
+        // Fill the stack with frames 1..=n, leaving 0 and n+1 allocated.
+        for i in 1..=n {
+            alloc.dealloc_frame(frame(i));
         }
-        let retained = PhysFrame::from_raw(MIN_ALLOC_ADDR + MAX_RECYCLED_FRAMES as u64 * PAGE_SIZE);
+        assert_eq!(alloc.allocated_frames(), 2);
+        // Frame 0 is not adjacent to the bump pointer: kept owned and counted.
         assert_eq!(
-            alloc.dealloc_frames([retained.alias(), retained.alias()]),
+            alloc.dealloc_frames([frame(0).alias(), frame(0).alias()]),
             0
         );
-        assert_eq!(alloc.allocated_frames(), 1);
-        let popped = alloc.alloc_frame().unwrap();
-        assert_ne!(popped, retained);
+        assert_eq!(alloc.unreclaimed_frames(), 2);
+        assert_eq!(alloc.allocated_frames(), 2);
+        // Frame n+1 sits directly below the bump pointer: it and every recycled
+        // frame that becomes adjacent (n, n-1, ..., 1) coalesce back into it.
         assert_eq!(
-            alloc.dealloc_frames([retained.alias(), retained.alias()]),
+            alloc.dealloc_frames([frame(n + 1).alias(), frame(n + 1).alias()]),
             1
         );
         assert_eq!(alloc.allocated_frames(), 1);
-        assert_eq!(alloc.alloc_frame().map(|f| f.addr), Some(retained.addr));
-        for _ in 1..MAX_RECYCLED_FRAMES {
-            let frame = alloc.alloc_frame().unwrap();
-            assert_ne!(frame, retained);
-            assert_ne!(frame, popped);
+        assert_eq!(alloc.recycled_count, 0, "stack drained into the bump range");
+        // Every frame except the still-owned frame 0 is issued exactly once.
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(f) = alloc.alloc_frame() {
+            assert_ne!(f.addr, frame(0).addr);
+            assert!(seen.insert(f.addr));
         }
-        assert!(alloc.alloc_frame().is_none());
+        assert_eq!(seen.len() as u64, n + 1);
+        // Frame 0 is still reclaimable now that the stack has room again.
+        assert_eq!(alloc.dealloc_frames([frame(0)]), 1);
     }
 
     #[test]

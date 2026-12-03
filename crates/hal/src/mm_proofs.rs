@@ -94,30 +94,35 @@ fn overlapping_boot_regions_never_double_allocate() {
     assert!(alloc.alloc_frame().is_none());
 }
 
-/// Capacity-specific overflow check, using the production cfg(kani) stack bound.
+/// Capacity-specific overflow check, using the production cfg(kani) stack bound:
+/// with a full stack, a non-adjacent free stays owned (counted, never reissued);
+/// a free directly below the bump pointer is reclaimed and coalesces every
+/// adjacent recycled frame back into the never-issued range without loss.
 #[kani::proof]
-#[kani::unwind(20)]
+// Coalescing rescans the stack after each merge: <= N*(N+1)/2 + N iterations.
+#[kani::unwind(160)]
 fn recycled_overflow_retains_accounting() {
+    let n = MAX_RECYCLED_FRAMES as u64;
+    let frame = |i: u64| PhysFrame::from_raw(MIN_ALLOC_ADDR + i * PAGE_SIZE);
     let mut info = BootInfo::empty();
-    info.push_usable_region(MIN_ALLOC_ADDR, (MAX_RECYCLED_FRAMES as u64 + 1) * PAGE_SIZE);
+    info.push_usable_region(MIN_ALLOC_ADDR, (n + 2) * PAGE_SIZE);
     let mut alloc = FrameAllocator::empty();
     alloc.init_from_boot_info(&info);
-    alloc
-        .alloc_contiguous(MAX_RECYCLED_FRAMES as u64 + 1)
-        .unwrap();
-    for i in 0..MAX_RECYCLED_FRAMES {
-        assert!(
-            alloc.try_dealloc_frame(PhysFrame::from_raw(MIN_ALLOC_ADDR + i as u64 * PAGE_SIZE))
-        );
+    alloc.alloc_contiguous(n + 2).unwrap();
+    for i in 1..=n {
+        assert!(alloc.try_dealloc_frame(frame(i)));
     }
-    let retained = PhysFrame::from_raw(MIN_ALLOC_ADDR + MAX_RECYCLED_FRAMES as u64 * PAGE_SIZE);
-    assert!(!alloc.try_dealloc_frame(retained.alias()));
-    assert!(!alloc.try_dealloc_frame(retained.alias()));
+    assert!(!alloc.try_dealloc_frame(frame(0)));
+    assert!(!alloc.try_dealloc_frame(frame(0)));
+    assert_eq!(alloc.allocated_frames(), 2);
+    assert!(alloc.try_dealloc_frame(frame(n + 1)));
+    assert!(!alloc.try_dealloc_frame(frame(n + 1)));
     assert_eq!(alloc.allocated_frames(), 1);
+    assert_eq!(alloc.recycled_count, 0);
     let issued = alloc.alloc_frame().unwrap();
-    assert_ne!(issued.addr, retained.addr);
-    assert!(alloc.try_dealloc_frame(retained.alias()));
-    assert!(!alloc.try_dealloc_frame(retained.alias()));
+    assert_ne!(issued.addr, frame(0).addr);
+    assert_eq!(issued.addr, frame(1).addr);
+    assert!(alloc.try_dealloc_frame(frame(0)));
     assert_eq!(alloc.allocated_frames(), 1);
 }
 
