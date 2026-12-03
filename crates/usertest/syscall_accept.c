@@ -787,7 +787,33 @@ static int unix_named(void) {
     CHECK(dr >= 0 && ds >= 0 && bind(dr, (struct sockaddr *)&db, dbl) == 0);
     CHECK(sendto(ds, "one", 3, 0, (struct sockaddr *)&db, dbl) == 3);
     CHECK(connect(ds, (struct sockaddr *)&db, dbl) == 0 && send(ds, "two!", 4, 0) == 4);
-    CHECK(recv(dr, buf, sizeof buf, 0) == 3 && recv(dr, buf, sizeof buf, 0) == 4);
+    /* the sender address: unnamed (length 0), then a bound name, truncated
+       to the caller's buffer with the full length reported */
+    struct sockaddr_un from;
+    socklen_t fl = sizeof from;
+    memset(&from, 0x55, sizeof from);
+    CHECK(recvfrom(dr, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl) == 3 && fl == 0);
+    CHECK(recv(dr, buf, sizeof buf, 0) == 4);
+    struct sockaddr_un dsn = {.sun_family = AF_UNIX};
+    memcpy(dsn.sun_path, "\0fk-dsrc", 8);
+    CHECK(bind(ds, (struct sockaddr *)&dsn, offsetof(struct sockaddr_un, sun_path) + 8) == 0);
+    CHECK(send(ds, "abc", 3, 0) == 3 && send(ds, "de", 2, 0) == 2 && send(ds, "f", 1, 0) == 1);
+    fl = sizeof from;
+    CHECK(recvfrom(dr, buf, sizeof buf, MSG_PEEK, (struct sockaddr *)&from, &fl) == 3);
+    CHECK(fl == offsetof(struct sockaddr_un, sun_path) + 8 && from.sun_family == AF_UNIX &&
+          memcmp(from.sun_path, "\0fk-dsrc", 8) == 0);
+    fl = sizeof from;
+    CHECK(recvfrom(dr, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl) == 3 && fl == 10);
+    memset(&from, 0x55, sizeof from);
+    fl = 4;
+    CHECK(recvfrom(dr, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl) == 2 && fl == 10);
+    CHECK(from.sun_family == AF_UNIX && from.sun_path[0] == 0 && from.sun_path[1] == 'f' &&
+          (unsigned char)from.sun_path[2] == 0x55);
+    struct iovec dio = {buf, sizeof buf};
+    struct msghdr dm = {.msg_name = &from, .msg_namelen = sizeof from, .msg_iov = &dio,
+                        .msg_iovlen = 1};
+    CHECK(recvmsg(dr, &dm, 0) == 1 && dm.msg_namelen == 10 &&
+          memcmp(from.sun_path, "\0fk-dsrc", 8) == 0);
     close(dr);
     close(ds);
 

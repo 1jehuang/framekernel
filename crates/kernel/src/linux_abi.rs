@@ -258,13 +258,17 @@ type Inbox = SpinLock<VecDeque<Packet>>;
 struct Packet {
     data: Vec<u8>,
     rights: Vec<FdEntry>,
+    /// Bound `sun_path` of a named datagram/seqpacket sender (what Linux
+    /// `recvfrom`/`recvmsg` report as the source); `None` when unbound.
+    from: Option<Vec<u8>>,
 }
 
 impl Packet {
-    fn new(data: Vec<u8>) -> Self {
+    fn new(data: Vec<u8>, from: Option<Vec<u8>>) -> Self {
         Packet {
             data,
             rights: Vec::new(),
+            from,
         }
     }
 }
@@ -292,6 +296,7 @@ impl Clone for Packet {
         Packet {
             data: self.data.clone(),
             rights: dup_rights(&self.rights),
+            from: self.from.clone(),
         }
     }
 }
@@ -410,6 +415,15 @@ impl LocalSocket {
         self.unix.as_ref().is_none_or(|m| !m.is_dgram())
     }
 
+    /// The source address a receiver sees: a named socket's bound name for
+    /// record-oriented sends (Linux copies it from the sending sock).
+    fn sender_name(&self) -> Option<Vec<u8>> {
+        if self.stream {
+            return None;
+        }
+        self.unix.as_ref()?.bound_name()
+    }
+
     fn send(&self, bytes: &[u8]) -> Result<usize, i64> {
         let peer = self.sink()?;
         // A stream write is short instead of EMSGSIZE.
@@ -429,7 +443,7 @@ impl LocalSocket {
         packet.try_reserve_exact(bytes.len()).map_err(|_| -ENOMEM)?;
         packet.extend_from_slice(bytes);
         q.try_reserve(1).map_err(|_| -ENOMEM)?;
-        q.push_back(Packet::new(packet));
+        q.push_back(Packet::new(packet, self.sender_name()));
         Ok(bytes.len())
     }
 
@@ -459,6 +473,7 @@ impl LocalSocket {
         q.push_back(Packet {
             data: bytes.to_vec(),
             rights,
+            from: self.sender_name(),
         });
         Ok(bytes.len())
     }
@@ -472,12 +487,12 @@ impl LocalSocket {
         max: usize,
         flags: u64,
         put: impl FnOnce(&[u8]) -> bool,
-    ) -> Result<(bool, usize, usize, Vec<FdEntry>), i64> {
+    ) -> Result<(bool, usize, usize, Vec<FdEntry>, Option<Vec<u8>>), i64> {
         let eof = self.eof();
         let mut q = self.inbox.lock();
         let Some(packet) = q.front_mut() else {
             return if eof {
-                Ok((true, 0, 0, Vec::new()))
+                Ok((true, 0, 0, Vec::new(), None))
             } else {
                 Err(-EAGAIN)
             };
@@ -485,6 +500,7 @@ impl LocalSocket {
         let n = max.min(packet.len());
         let ok = put(&packet[..n]);
         let full = packet.len();
+        let from = packet.from.clone();
         let rights = if flags & 2 != 0 {
             dup_rights(&packet.rights)
         } else {
@@ -492,10 +508,15 @@ impl LocalSocket {
             q.pop_front();
             r
         };
-        Ok((ok, n, full, rights))
+        Ok((ok, n, full, rights, from))
     }
 
     fn recv(&self, dst: &mut [u8], flags: u64) -> Result<usize, i64> {
+        self.recv_from(dst, flags).map(|r| r.0)
+    }
+
+    /// `recv` plus the record's sender name (always `None` for streams).
+    fn recv_from(&self, dst: &mut [u8], flags: u64) -> Result<(usize, Option<Vec<u8>>), i64> {
         let mut q = self.inbox.lock();
         if self.stream && !q.is_empty() {
             let peek = flags & 2 != 0;
@@ -514,19 +535,24 @@ impl LocalSocket {
                     q[i].drain(..take);
                 }
             }
-            return Ok(n);
+            return Ok((n, None));
         }
         let Some(packet) = q.front() else {
             drop(q);
-            return if self.eof() { Ok(0) } else { Err(-EAGAIN) };
+            return if self.eof() {
+                Ok((0, None))
+            } else {
+                Err(-EAGAIN)
+            };
         };
+        let from = packet.from.clone();
         let n = dst.len().min(packet.len());
         dst[..n].copy_from_slice(&packet[..n]);
         let result = if flags & 32 != 0 { packet.len() } else { n }; // MSG_TRUNC
         if flags & 2 == 0 {
             q.pop_front();
         } // MSG_PEEK
-        Ok(result)
+        Ok((result, from))
     }
 
     /// `SOCK_STREAM` receive straight to user memory, like Linux
@@ -4150,13 +4176,18 @@ impl ProcessContext {
             // SOCK_SEQPACKET: like Linux `unix_dgram_recvmsg`, a record whose
             // copy faults is still dequeued.
             let mut buf = alloc::vec![0; (len as usize).min(PACKET_MAX)];
-            let n = match sock.recv(&mut buf, flags) {
-                Ok(n) => n,
+            let (n, from) = match sock.recv_from(&mut buf, flags) {
+                Ok(r) => r,
                 Err(e) => return e,
             };
             let copied = n.min(buf.len());
             if copied != 0 {
                 if let Err(e) = self.copy_out(buf_ptr, &buf[..copied]) {
+                    return e;
+                }
+            }
+            if addr != 0 {
+                if let Err(e) = self.put_sender(addr, alen, from.as_deref()) {
                     return e;
                 }
             }
@@ -4244,6 +4275,7 @@ impl ProcessContext {
         let total = iovs.iter().map(|&(_, l)| l).sum::<u64>().min(1 << 20) as usize;
         let mut err = -EFAULT;
         let mut msg_flags = 0u32;
+        let mut from = None;
         let (n, rights) = if sock.stream {
             match sock.recv_stream_to(total, flags & MSG_PEEK, |off, bytes| {
                 let (got, e) = self.scatter_out(&iovs, off, bytes);
@@ -4267,14 +4299,15 @@ impl ProcessContext {
                 }
                 got == bytes.len()
             }) {
-                Ok((false, _, _, r)) => {
+                Ok((false, _, _, r, _)) => {
                     release_rights(r);
                     return err;
                 }
-                Ok((true, n, full, r)) => {
+                Ok((true, n, full, r, f)) => {
                     if full > n {
                         msg_flags |= MSG_TRUNC as u32;
                     }
+                    from = f;
                     ((if flags & MSG_TRUNC != 0 { full } else { n }) as i64, r)
                 }
                 Err(e) => return e,
@@ -4290,9 +4323,15 @@ impl ProcessContext {
                 }
                 Err(e) => return e,
             };
-        // Unnamed socketpair peer: msg_namelen 0; then controllen and flags.
-        if self.copy_out(msg_ptr + 8, &0u32.to_le_bytes()).is_err()
-            || self.copy_out(msg_ptr + 40, &ctl_out.to_le_bytes()).is_err()
+        // Linux `___sys_recvmsg`: the source address only when msg_name is
+        // set (msg_namelen 0 for an unnamed sender); then controllen, flags.
+        let name_ptr = word(0);
+        if name_ptr != 0 {
+            if let Err(e) = self.put_sender(name_ptr, msg_ptr + 8, from.as_deref()) {
+                return e;
+            }
+        }
+        if self.copy_out(msg_ptr + 40, &ctl_out.to_le_bytes()).is_err()
             || self
                 .copy_out(msg_ptr + 48, &msg_flags.to_le_bytes())
                 .is_err()

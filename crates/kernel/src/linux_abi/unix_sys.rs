@@ -15,8 +15,8 @@
 //! released when the socket closes.
 //!
 //! Known gaps: abstract names are global, like the AF_INET stack (no
-//! per-tenant network namespace yet). Datagram receivers see no sender
-//! address.
+//! per-tenant network namespace yet). Stream receivers see no sender
+//! address (Linux reports the peer's name there too).
 
 use super::*;
 use alloc::collections::BTreeMap;
@@ -93,6 +93,11 @@ impl UnixMeta {
 
     pub(super) fn is_dgram(&self) -> bool {
         self.ty == 2
+    }
+
+    /// The bound `sun_path` bytes, if any.
+    pub(super) fn bound_name(&self) -> Option<Vec<u8>> {
+        self.name.lock().clone()
     }
 }
 
@@ -313,6 +318,29 @@ impl ProcessContext {
             }
         }
         nfd as i64
+    }
+
+    /// Report a received record's source like Linux `move_addr_to_user`:
+    /// the name truncated to `*len_ptr`, then the full length stored. An
+    /// unnamed sender has length 0.
+    pub(super) fn put_sender(
+        &self,
+        addr: u64,
+        len_ptr: u64,
+        name: Option<&[u8]>,
+    ) -> Result<(), i64> {
+        let raw = name.map(|n| encode_name(Some(n))).unwrap_or_default();
+        let mut lb = [0u8; 4];
+        self.copy_in(len_ptr, &mut lb)?;
+        let avail = i32::from_le_bytes(lb);
+        if avail < 0 {
+            return Err(-EINVAL);
+        }
+        let n = (avail as usize).min(raw.len());
+        if n != 0 {
+            self.copy_out(addr, &raw[..n])?;
+        }
+        self.copy_out(len_ptr, &(raw.len() as u32).to_le_bytes())
     }
 
     fn put_sun(&self, addr: u64, len_ptr: u64, name: Option<&[u8]>) -> Result<(), i64> {
