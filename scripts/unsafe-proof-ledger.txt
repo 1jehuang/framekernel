@@ -10,3 +10,5 @@ syscall: naked entry/exit asm, MSR writes, handler transmute; Kani cannot model 
 kstack: one stack-switch asm (mov rsp/call, never returns) onto a static guarded boot stack, entered once (AcqRel flag). No data-dependent logic. Trusted.
 memtype: read-only RDMSR of MTRR cap/def/var MSRs and a CR0 read for boot diagnostics; nvar clamped to 16 before indexing. No writes. Trusted.
 hwcap: one read-only CR4 read (no writes, nomem) to report AT_HWCAP2 FSGSBASE; CPUID values pass through. Trusted.
+pagebuf: two slice views (from_raw_parts[_mut]) of exactly one owned, zeroed 4 KiB PhysFrame via its direct-map alias; LEN == PAGE_SIZE, aliasing governed by &self/&mut self. Soundness reduces to linear PhysFrame ownership (trust assumption, see P0-VERIFICATION). Trusted.
+rtc: fixed-port CMOS reads (out 0x70 with NMI-disable bit, in 0x71), nomem/nostack; no memory effects, decoding is pure and host-tested. Trusted (same class as fixed-port lib asm).
