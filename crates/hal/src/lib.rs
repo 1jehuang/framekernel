@@ -53,6 +53,7 @@ pub mod mitigation;
 pub mod mm;
 pub mod nvme;
 pub mod paging;
+pub mod phys;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
     allow(dead_code)
