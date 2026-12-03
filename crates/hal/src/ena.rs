@@ -850,13 +850,14 @@ impl Ena {
         // MTU is optional (the device default is 1500); Linux only sets it on change.
         let _ = nic.admin(|id, ph| admin_set_mtu(id, ph, ENA_MTU));
 
-        // TX queue.
+        // TX queue. CREATE_CQ order is Linux's (interrupt mode, IO vector 1) first:
+        // c8a.metal's ENA rejects the polled variant with status 6, and a failed
+        // CREATE_CQ ahead of CREATE_SQ there was followed by CREATE_SQ status 6
+        // with no IOMMU fault, so never lead with a command the device may refuse.
         let (tx_cq_sz, tx_sq_phys, tx_cq_phys) = (TX_CDESC_SIZE, nic.tx_sq.addr, nic.tx_cq.addr);
         let c = nic
-            .admin(|id, ph| admin_create_cq(id, ph, tx_cq_phys, depth, tx_cq_sz))
-            .or_else(|_| {
-                nic.admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz, 1))
-            })
+            .admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz, 1))
+            .or_else(|_| nic.admin(|id, ph| admin_create_cq(id, ph, tx_cq_phys, depth, tx_cq_sz)))
             .or_else(|_| {
                 nic.admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz, 0))
             })?;
@@ -868,9 +869,9 @@ impl Ena {
         // RX queue.
         let (rx_sq_phys, rx_cq_phys) = (nic.rx_sq.addr, nic.rx_cq.addr);
         let c = nic
-            .admin(|id, ph| admin_create_cq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE))
+            .admin(|id, ph| admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE, 1))
             .or_else(|_| {
-                nic.admin(|id, ph| admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE, 1))
+                nic.admin(|id, ph| admin_create_cq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE))
             })
             .or_else(|_| {
                 nic.admin(|id, ph| admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE, 0))
