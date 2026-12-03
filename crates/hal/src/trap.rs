@@ -14,6 +14,98 @@ const PAGE_FAULT_GPR_BYTES: usize = 10 * 8;
 // never executes VEX code, so live user YMM upper halves survive untouched.
 const PAGE_FAULT_FX_BYTES: usize = 512;
 
+/// Linux signal numbers and `si_code`s for synchronous CPU exceptions.
+pub mod fault_sig {
+    pub const SIGILL: i32 = 4;
+    pub const SIGBUS: i32 = 7;
+    pub const SIGFPE: i32 = 8;
+    pub const SIGSEGV: i32 = 11;
+    pub const ILL_ILLOPN: i32 = 2;
+    pub const FPE_INTDIV: i32 = 1;
+    pub const FPE_FLTDIV: i32 = 3;
+    pub const FPE_FLTOVF: i32 = 4;
+    pub const FPE_FLTUND: i32 = 5;
+    pub const FPE_FLTRES: i32 = 6;
+    pub const FPE_FLTINV: i32 = 7;
+    pub const BUS_ADRALN: i32 = 1;
+    pub const SI_KERNEL: i32 = 0x80;
+}
+
+/// Exception vectors that get a dedicated "other user exception" gate (all
+/// architectural faults/traps besides NMI, #BP, #DF, #GP and #PF, which have
+/// their own entries). Without a gate the CPU raises #GP(vector*8+2|1),
+/// turning `ud2` or `idiv 0` into SIGSEGV.
+pub const EXTRA_EXCEPTION_VECTORS: [u8; 13] = [0, 1, 4, 5, 6, 7, 10, 11, 12, 16, 17, 18, 19];
+
+/// Vectors among `EXTRA_EXCEPTION_VECTORS` whose CPU frame carries an error code.
+pub const fn exception_has_error_code(vector: u8) -> bool {
+    matches!(vector, 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30)
+}
+
+/// Mnemonic for a CPU exception vector (FATAL kernel-mode reports).
+pub const fn exception_name(vector: u8) -> &'static str {
+    match vector {
+        0 => "#DE",
+        1 => "#DB",
+        2 => "NMI",
+        3 => "#BP",
+        4 => "#OF",
+        5 => "#BR",
+        6 => "#UD",
+        7 => "#NM",
+        8 => "#DF",
+        10 => "#TS",
+        11 => "#NP",
+        12 => "#SS",
+        13 => "#GP",
+        14 => "#PF",
+        16 => "#MF",
+        17 => "#AC",
+        18 => "#MC",
+        19 => "#XM",
+        _ => "#??",
+    }
+}
+
+/// Linux `fpu__exception_code`: the highest-priority unmasked, raised
+/// exception in `status` (x87 SW or MXCSR flags, bits 0..5) given the mask
+/// bits `masks` (x87 CW bits 0..5, or MXCSR bits 7..12 shifted down).
+pub const fn fpu_si_code(status: u32, masks: u32) -> i32 {
+    use fault_sig::*;
+    let err = status & !masks & 0x3f;
+    if err & 0x001 != 0 {
+        FPE_FLTINV
+    } else if err & 0x004 != 0 {
+        FPE_FLTDIV
+    } else if err & 0x008 != 0 {
+        FPE_FLTOVF
+    } else if err & 0x012 != 0 {
+        FPE_FLTUND
+    } else if err & 0x020 != 0 {
+        FPE_FLTRES
+    } else {
+        0
+    }
+}
+
+/// Linux x86_64 mapping of a Ring 3 CPU exception to `(signo, si_code,
+/// si_addr_is_rip)`, matching arch/x86/kernel/traps.c. `fp_status`/`fp_masks`
+/// are the x87 SW/CW (vector 16) or MXCSR flags/masks (vector 19).
+pub const fn user_exception_signal(vector: u8, fp_status: u32, fp_masks: u32) -> (i32, i32, bool) {
+    use fault_sig::*;
+    match vector {
+        0 => (SIGFPE, FPE_INTDIV, true),
+        6 => (SIGILL, ILL_ILLOPN, true),
+        16 | 19 => (SIGFPE, fpu_si_code(fp_status, fp_masks), true),
+        17 => (SIGBUS, BUS_ADRALN, false),
+        // #DB without a debugger is SIGTRAP in Linux; with no ptrace here a
+        // stray single-step (user TF) is TRAP_TRACE-killed the same way.
+        1 => (5, 2, true),
+        // #OF, #BR, #NM, #TS, #NP, #SS, #MC: force_sig(SIGSEGV) (SI_KERNEL).
+        _ => (SIGSEGV, SI_KERNEL, false),
+    }
+}
+
 #[repr(C, packed)]
 pub(crate) struct Tss64 {
     _reserved0: u32,
@@ -390,6 +482,7 @@ pub(crate) mod x86_64 {
             "push r10",
             "push r11",
             "lea rdi, [rsp + 9*8]",
+            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             "pop r11",
             "pop r10",
@@ -478,6 +571,7 @@ pub(crate) mod x86_64 {
             "push r9",
             "push r10",
             "push r11",
+            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             "pop r11",
             "pop r10",
@@ -519,6 +613,14 @@ pub(crate) mod x86_64 {
     }
 
     extern "sysv64" fn device_irq_handler() {
+        let icr = super::DEVICE_IRQ_ACK.load(Ordering::Acquire);
+        if icr != 0 {
+            // SAFETY: `icr` was registered by a NIC driver as its own mapped
+            // interrupt-cause register (read-to-clear, side effect intended).
+            unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(icr) as *const u32) };
+        }
+        super::DEVICE_IRQS.fetch_add(1, Ordering::Relaxed);
+        super::DEVICE_IRQ_PENDING.store(true, Ordering::Release);
         crate::lapic::eoi();
     }
 
@@ -542,6 +644,7 @@ pub(crate) mod x86_64 {
             "push r9",
             "push r10",
             "push r11",
+            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             "pop r11",
             "pop r10",
@@ -577,6 +680,7 @@ pub(crate) mod x86_64 {
             "push r9",
             "push r10",
             "push r11",
+            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             "pop r11",
             "pop r10",
@@ -609,6 +713,7 @@ pub(crate) mod x86_64 {
             "push r9",
             "push r10",
             "push r11",
+            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             "pop r11",
             "pop r10",
@@ -695,6 +800,9 @@ pub(crate) mod x86_64 {
             "pop rax",
             "pop rdi", // error code (always 0)
             "mov rsi, rsp",
+            // Noreturn handler: realign for SysV (RSP is 8 mod 16 after `pop rdi`).
+            "and rsp, -16",
+            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             handler = sym handle_double_fault,
             smap = sym crate::uaccess::SMAP_ACTIVE,
@@ -733,6 +841,9 @@ pub(crate) mod x86_64 {
             "90:",
             "pop rdi", // error code
             "mov rsi, rsp",
+            // Noreturn handler: realign for SysV (RSP is 8 mod 16 after `pop rdi`).
+            "and rsp, -16",
+            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             handler = sym handle_general_protection,
             smap = sym crate::uaccess::SMAP_ACTIVE,
@@ -751,6 +862,112 @@ pub(crate) mod x86_64 {
         }
         kprintln!(
             "[rust-kernel] FATAL #GP err={err:#x} rip={:#x} rsp={:#x}",
+            frame.rip,
+            frame.rsp
+        );
+        exit_qemu(0x11)
+    }
+
+    /// One entry per `EXTRA_EXCEPTION_VECTORS` vector: normalize the frame to
+    /// `[error code][InterruptFrame]` (a dummy 0 when the CPU pushes none) and
+    /// call the noreturn `handle_cpu_exception(vector, err, frame)`.
+    macro_rules! exception_entry {
+        ($name:ident, $vec:expr, $has_err:expr) => {
+            #[unsafe(naked)]
+            unsafe extern "sysv64" fn $name() {
+                naked_asm!(
+                    // SMAP: clear a user/usercopy RFLAGS.AC (as isr_general_protection).
+                    "cmp byte ptr [rip + {smap}], 0",
+                    "je 90f",
+                    "clac",
+                    "90:",
+                    ".if {has_err} == 0",
+                    "push 0",
+                    ".endif",
+                    "pop rsi", // error code
+                    "mov rdx, rsp", // &InterruptFrame
+                    "mov edi, {vec}",
+                    // Noreturn handler: realign for SysV.
+                    "and rsp, -16",
+                    "cld",
+                    "call {handler}",
+                    "ud2",
+                    handler = sym handle_cpu_exception,
+                    smap = sym crate::uaccess::SMAP_ACTIVE,
+                    vec = const $vec,
+                    has_err = const $has_err as u32,
+                );
+            }
+        };
+    }
+    exception_entry!(isr_exc_de, 0, false);
+    exception_entry!(isr_exc_db, 1, false);
+    exception_entry!(isr_exc_of, 4, false);
+    exception_entry!(isr_exc_br, 5, false);
+    exception_entry!(isr_exc_ud, 6, false);
+    exception_entry!(isr_exc_nm, 7, false);
+    exception_entry!(isr_exc_ts, 10, true);
+    exception_entry!(isr_exc_np, 11, true);
+    exception_entry!(isr_exc_ss, 12, true);
+    exception_entry!(isr_exc_mf, 16, false);
+    exception_entry!(isr_exc_ac, 17, true);
+    exception_entry!(isr_exc_mc, 18, false);
+    exception_entry!(isr_exc_xm, 19, false);
+
+    fn extra_exception_entries() -> [(u8, usize); 13] {
+        [
+            (0, isr_exc_de as *const () as usize),
+            (1, isr_exc_db as *const () as usize),
+            (4, isr_exc_of as *const () as usize),
+            (5, isr_exc_br as *const () as usize),
+            (6, isr_exc_ud as *const () as usize),
+            (7, isr_exc_nm as *const () as usize),
+            (10, isr_exc_ts as *const () as usize),
+            (11, isr_exc_np as *const () as usize),
+            (12, isr_exc_ss as *const () as usize),
+            (16, isr_exc_mf as *const () as usize),
+            (17, isr_exc_ac as *const () as usize),
+            (18, isr_exc_mc as *const () as usize),
+            (19, isr_exc_xm as *const () as usize),
+        ]
+    }
+
+    extern "sysv64" fn handle_cpu_exception(vector: u32, err: u64, frame: &InterruptFrame) -> ! {
+        let vector = vector as u8;
+        let name = super::exception_name(vector);
+        let (mut status, mut masks) = (0u32, 0u32);
+        if vector == 19 {
+            let mut mxcsr = 0u32;
+            // SAFETY: STMXCSR stores the 4-byte MXCSR to a valid local; SSE
+            // is enabled (CR4.OSFXSR) since #XM can only arise with it on.
+            unsafe {
+                asm!("stmxcsr [{}]", in(reg) &raw mut mxcsr, options(nostack, preserves_flags))
+            };
+            status = mxcsr & 0x3f;
+            masks = (mxcsr >> 7) & 0x3f;
+        } else if vector == 16 {
+            let (mut sw, mut cw) = (0u16, 0u16);
+            // SAFETY: FNSTSW/FNSTCW store 2 bytes each to valid locals and do
+            // not raise pending x87 exceptions (no-wait forms).
+            unsafe {
+                asm!("fnstsw [{}]", "fnstcw [{}]", in(reg) &raw mut sw, in(reg) &raw mut cw, options(nostack, preserves_flags))
+            };
+            status = u32::from(sw);
+            masks = u32::from(cw);
+        }
+        let code = USER_FAULT_EXIT_CODE.load(core::sync::atomic::Ordering::Acquire);
+        if frame.cs & 3 == 3 && code != 0 {
+            let (sig, si_code, addr_is_rip) = super::user_exception_signal(vector, status, masks);
+            kprintln!(
+                "[rust-kernel] user {name} err={err:#x} rip={:#x}: signo={sig} si_code={si_code:#x} si_addr={:#x}",
+                frame.rip,
+                if addr_is_rip { frame.rip } else { 0 }
+            );
+            crate::syscall::x86_64::kill_current_from_trap(sig);
+            crate::syscall::x86_64::terminate_user_from_trap(code);
+        }
+        kprintln!(
+            "[rust-kernel] FATAL {name} (vector {vector}) err={err:#x} rip={:#x} rsp={:#x}",
             frame.rip,
             frame.rsp
         );
@@ -905,6 +1122,9 @@ pub(crate) mod x86_64 {
                 out("rax") _,
             );
 
+            for (vector, entry) in extra_exception_entries() {
+                IDT.0[vector as usize] = IdtEntry::interrupt_gate(entry, 0);
+            }
             IDT.0[2] = IdtEntry::interrupt_gate(isr_nmi as *const () as usize, NMI_IST_INDEX);
             IDT.0[3] = IdtEntry::interrupt_gate(isr_breakpoint as *const () as usize, 0);
             IDT.0[8] = IdtEntry::interrupt_gate(
@@ -1210,6 +1430,43 @@ pub fn idle_until_interrupt() -> bool {
     false
 }
 
+/// Device MSI/MSI-X deliveries on `DEVICE_IRQ_VECTOR` since boot.
+static DEVICE_IRQS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Set by the device IRQ handler, consumed by the scheduler's idle loop.
+static DEVICE_IRQ_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// Physical address of a read-to-clear interrupt cause register the handler
+/// reads to re-arm the device (e1000 ICR); 0 = none.
+static DEVICE_IRQ_ACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Register a NIC's read-to-clear cause register (hal drivers only).
+pub(crate) fn set_device_irq_ack(phys: u64) {
+    DEVICE_IRQ_ACK.store(phys, core::sync::atomic::Ordering::Release);
+}
+
+/// True once the external NIC's RX/TX completions raise a live MSI, so I/O
+/// waiters may sleep until an interrupt instead of polling.
+static NET_IRQ_LIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_net_irq_live(live: bool) {
+    NET_IRQ_LIVE.store(live, core::sync::atomic::Ordering::Release);
+}
+
+/// Whether NIC completions are interrupt-driven (see `set_net_irq_live`).
+pub fn net_irq_live() -> bool {
+    NET_IRQ_LIVE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Total device interrupts delivered.
+pub fn device_irqs() -> u64 {
+    DEVICE_IRQS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Consume the "a device interrupt arrived" flag (idle-loop wakeups).
+pub fn take_device_irq() -> bool {
+    DEVICE_IRQ_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel)
+}
+
 /// LAPIC MMIO base recorded by the last timer setup (0xFEE0_0000 default).
 pub fn lapic_base() -> u64 {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -1244,6 +1501,49 @@ pub fn lapic_timer_selftest(lapic_addr: u64, target_ticks: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_exceptions_map_to_linux_signals() {
+        use fault_sig::*;
+        assert_eq!(user_exception_signal(0, 0, 0), (SIGFPE, FPE_INTDIV, true));
+        assert_eq!(user_exception_signal(6, 0, 0), (SIGILL, ILL_ILLOPN, true));
+        assert_eq!(user_exception_signal(17, 0, 0), (SIGBUS, BUS_ADRALN, false));
+        for v in [4, 5, 7, 10, 11, 12, 18] {
+            assert_eq!(user_exception_signal(v, 0, 0), (SIGSEGV, SI_KERNEL, false));
+        }
+        // MXCSR ZE raised, all others masked -> FPE_FLTDIV; masked raise -> 0.
+        assert_eq!(
+            user_exception_signal(19, 0x4, 0x3f & !0x4),
+            (SIGFPE, FPE_FLTDIV, true)
+        );
+        assert_eq!(fpu_si_code(0x4, 0x3f), 0);
+        // Priority: invalid beats divide-by-zero; denormal counts as underflow.
+        assert_eq!(fpu_si_code(0x5, 0), FPE_FLTINV);
+        assert_eq!(fpu_si_code(0x2, 0), FPE_FLTUND);
+        assert_eq!(fpu_si_code(0x28, 0), FPE_FLTOVF);
+        assert_eq!(fpu_si_code(0x20, 0), FPE_FLTRES);
+    }
+
+    #[test]
+    fn every_architectural_exception_has_a_gate() {
+        // 2/3/8/13/14 have dedicated entries; 9/15/20+ are reserved/unused.
+        let mut covered: std::vec::Vec<u8> = EXTRA_EXCEPTION_VECTORS.to_vec();
+        covered.extend([2, 3, 8, 13, 14]);
+        for v in [
+            0u8, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19,
+        ] {
+            assert!(covered.contains(&v), "vector {v} has no IDT gate");
+            assert_ne!(exception_name(v), "#??");
+        }
+        let src = include_str!("trap.rs");
+        for v in EXTRA_EXCEPTION_VECTORS {
+            let has = exception_has_error_code(v);
+            assert!(
+                src.contains(&std::format!(", {v}, {has});")),
+                "exception_entry for vector {v} must use has_err={has}"
+            );
+        }
+    }
 
     fn trap_naked_asm(name: &str) -> std::vec::Vec<std::string::String> {
         let src = include_str!("trap.rs");

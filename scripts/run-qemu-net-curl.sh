@@ -7,6 +7,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT=18080
+# The guest's URLs hard-code the port, so concurrent jobs on one host must
+# take turns (a second server would die with EADDRINUSE and the guest's
+# connect would be refused).
+exec 9>"/tmp/rk-net-curl-$PORT.lock"
+flock 9
 WWW="$(mktemp -d)"
 NONCE="rk-curl-$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')"
 # The kernel's own boot-time e1000 probe fetches the same path first.
@@ -14,11 +19,18 @@ printf '%s\n' "$NONCE" > "$WWW/rust-kernel-net-probe"
 python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$WWW" >"$WWW/server.log" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null || true; rm -rf "$WWW"' EXIT
-for _ in $(seq 50); do curl -sf "http://127.0.0.1:$PORT/rust-kernel-net-probe" >/dev/null && break; sleep 0.1; done
+# Readiness must come from *this* server (the nonce matches and it is still
+# alive): a leftover server from another job would otherwise answer here
+# while ours died with EADDRINUSE.
+for _ in $(seq 50); do [[ "$(curl -sf "http://127.0.0.1:$PORT/rust-kernel-net-probe")" == "$NONCE" ]] && break; sleep 0.1; done
+kill -0 $SRV 2>/dev/null || { echo "FAIL: host server on :$PORT did not start" >&2; cat "$WWW/server.log" >&2; exit 1; }
 : > "$WWW/server.log"
 
 export NET_CURL=1
-export RUSTC_QEMU_EXTRA="-netdev user,id=n0 -device e1000,netdev=n0"
+# e1000e (82574L): legacy rings like e1000 plus MSI, so RX/TX completions are
+# interrupt-driven (QEMU's 82540EM e1000 has no MSI and falls back to polling).
+NIC_MODEL="${NIC_MODEL:-e1000e}"
+export RUSTC_QEMU_EXTRA="-netdev user,id=n0 -device $NIC_MODEL,netdev=n0"
 RUN_DIR="${RUSTC_QEMU_RUN_DIR:-$ROOT/target}"
 set +e
 "$ROOT/scripts/run-qemu-rustc.sh"
@@ -34,4 +46,17 @@ grep -q 'NET curl http://10.0.2.2.sslip.io:18080/[^ ]* exit status=0' "$LOG" || 
 grep -q "^$NONCE" "$LOG" || { echo "FAIL: curl output lacks nonce $NONCE" >&2; exit 1; }
 n=$(grep -c 'GET /rust-kernel-net-probe' "$WWW/server.log" || true)
 [[ $n -ge 3 ]] || { echo "FAIL: host server saw $n request(s), want kernel probe + 2 curls" >&2; exit 1; }
-echo "PASS: guest curl fetched $NONCE from the host over AF_INET + e1000, by address and via DNS ($n requests)"
+idle=$(grep -o 'NET idle: .*' "$LOG" | head -1 || true)
+[[ -n "$idle" ]] || { echo "FAIL: no idle-socket measurement" >&2; exit 1; }
+echo "$idle"
+if [[ "$NIC_MODEL" == e1000e ]]; then
+  # Polling disabled: the NIC is interrupt-driven, waiters got no 1 ms poll
+  # deadline, and CPU 0 halted (wakeups bounded by the 4 ms tick, not 1 ms).
+  [[ "$idle" == *"irq_live=true"* ]] || { echo "FAIL: NIC MSI not live" >&2; exit 1; }
+  [[ "$idle" =~ device_irqs=([0-9]+) ]] && (( BASH_REMATCH[1] > 0 )) || { echo "FAIL: no device interrupts" >&2; exit 1; }
+  [[ "$idle" == *"nic_1ms_polls=0 "* ]] || { echo "FAIL: 1 ms NIC polling still armed" >&2; exit 1; }
+  [[ "$idle" =~ over\ ([0-9]+)\ ms.*hlt_wakes=([0-9]+) ]] || { echo "FAIL: unparsable idle line" >&2; exit 1; }
+  ms=${BASH_REMATCH[1]}; wakes=${BASH_REMATCH[2]}
+  (( ms >= 1500 && wakes * 2 < ms )) || { echo "FAIL: $wakes idle wakeups in $ms ms (>= one per 2 ms)" >&2; exit 1; }
+fi
+echo "PASS: guest curl fetched $NONCE from the host over AF_INET + $NIC_MODEL, by address and via DNS ($n requests)"

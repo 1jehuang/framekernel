@@ -856,11 +856,9 @@ fn build_space(img: &SnapImage, pi: &ProcImage, files: &[FileRef]) -> Result<u64
             built = Err(-ENOMEM);
             break;
         };
-        match img.body(body) {
-            Some(data) => {
-                let _ = mm::write_frame(&frame, 0, data);
-            }
-            None => mm::zero_frame(&frame),
+        // HAL frames arrive zeroed: only data pages need writing.
+        if let Some(data) = img.body(body) {
+            let _ = mm::write_frame(&frame, 0, data);
         }
         if matches!(body, PageBody::Data(_)) {
             crate::stats::add(crate::stats::Ctr::CopyBytes, PAGE_SIZE);

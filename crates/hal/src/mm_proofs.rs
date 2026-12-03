@@ -564,3 +564,59 @@ fn frame_lifecycle_zeroed_unique_and_tlb_safe() {
         }
     }
 }
+
+/// P0.2 BootInfo normalization: for an ARBITRARY firmware map (every one of the
+/// cfg(kani) `MAX_MEMORY_REGIONS` = 4 descriptors has a fully symbolic u64
+/// start and len, so unaligned, overlapping, nested, duplicate, reversed,
+/// zero-length, below-1MiB and address-overflowing descriptors are all
+/// covered) and an arbitrary (possibly corrupt) count, the production
+/// `init_from_boot_info` yields regions that are page-aligned, at or above
+/// `MIN_ALLOC_ADDR`, sorted, pairwise disjoint and non-adjacent, with
+/// `total_frames` equal to their sum. A symbolic probe frame is in the
+/// normalized set iff it lies entirely inside some in-count, non-overflowing
+/// input descriptor at or above `MIN_ALLOC_ADDR`: normalization never invents
+/// RAM and never drops usable RAM.
+#[kani::proof]
+#[kani::unwind(6)]
+fn boot_map_normalization_exact() {
+    let mut info = BootInfo::empty();
+    for i in 0..MAX_MEMORY_REGIONS {
+        info.usable_regions[i] = MemoryRegion {
+            start: kani::any(),
+            len: kani::any(),
+        };
+    }
+    info.usable_region_count = kani::any();
+    let mut alloc = FrameAllocator::empty();
+    alloc.init_from_boot_info(&info);
+    let n = alloc.region_count;
+    assert!(n <= MAX_MEMORY_REGIONS);
+    let mut sum = 0u64;
+    for i in 0..n {
+        let r = alloc.regions[i];
+        assert!(r.start % PAGE_SIZE == 0 && r.len % PAGE_SIZE == 0 && r.len > 0);
+        assert!(r.start >= MIN_ALLOC_ADDR && r.start.checked_add(r.len).is_some());
+        assert_eq!(alloc.region_starts[i], r.start);
+        if i > 0 {
+            assert!(alloc.regions[i - 1].end() < r.start, "unsorted/overlapping");
+        }
+        sum += r.len / PAGE_SIZE;
+    }
+    assert_eq!(alloc.total_frames(), sum);
+    // Exactness on a symbolic page.
+    let p: u64 = kani::any::<u64>() & !(PAGE_SIZE - 1);
+    let in_out = (0..n).any(|i| {
+        let r = alloc.regions[i];
+        p >= r.start && p - r.start < r.len
+    });
+    let count = info.usable_region_count.min(MAX_MEMORY_REGIONS);
+    let in_in = p >= MIN_ALLOC_ADDR
+        && (0..count).any(|i| {
+            let r = info.usable_regions[i];
+            match (r.start.checked_add(r.len), p.checked_add(PAGE_SIZE)) {
+                (Some(end), Some(pe)) => p >= r.start && pe <= end,
+                _ => false,
+            }
+        });
+    assert_eq!(in_out, in_in, "normalization invented or dropped RAM");
+}

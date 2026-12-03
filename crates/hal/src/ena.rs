@@ -647,6 +647,17 @@ pub fn parse_create_cq_resp(c: &AdminCompletion) -> (u16, u16, u32) {
     (get_u16(&c.raw, 8), get_u16(&c.raw, 10), get_u32(&c.raw, 16))
 }
 
+/// `cq_interrupt_unmask_register_offset` of a `CREATE_CQ` response
+/// (`ena_admin_acq_create_cq_resp_desc`, after `numa_node_register_offset`
+/// and `cq_head_db_register_offset`).
+pub fn parse_create_cq_unmask(c: &AdminCompletion) -> u32 {
+    get_u32(&c.raw, 20)
+}
+
+/// `ENA_ETH_IO_INTR_REG_INTR_UNMASK_MASK`: re-arm a CQ's MSI-X after its
+/// completions were consumed (no interrupt moderation delays).
+pub const INTR_REG_UNMASK: u32 = 1 << 30;
+
 /// MAC address from a `GET_FEATURE(DEVICE_ATTRIBUTES)` response.
 pub fn parse_dev_attr_mac(c: &AdminCompletion) -> [u8; 6] {
     let mut m = [0u8; 6];
@@ -796,6 +807,9 @@ pub struct Ena {
     rx_db: u32,
     tx_cq_head_db: u32,
     rx_cq_head_db: u32,
+    /// CQ interrupt unmask registers (0 = that CQ is polled, no interrupt).
+    tx_cq_unmask: u32,
+    rx_cq_unmask: u32,
     tx_packets: u64,
     rx_packets: u64,
     /// Owning device: every descriptor buffer is checked against its grants.
@@ -969,9 +983,20 @@ impl Ena {
         // driver polls); the device only sees a programmed, enabled table, which
         // c8a.metal's ENA may require before CREATE_SQ (status 6 otherwise).
         // Real, deliverable MSI-X like Linux: vectors 0 (admin/AENQ) and 1 (IO
-        // pair 0) target this CPU's LAPIC at DEVICE_IRQ_VECTOR (an EOI-only
-        // handler) and are unmasked; the driver still polls completions.
-        let msi_addr = 0xFEE0_0000u32 | (crate::lapic::current_apic_id() & 0xff) << 12;
+        // pair 0) target this CPU's LAPIC at DEVICE_IRQ_VECTOR, routed through
+        // a source-validated interrupt-remapping entry when IR is on, and are
+        // unmasked. IO completions are interrupt-driven once both CQs exist in
+        // interrupt mode (see `rearm_irq`); otherwise the 1 ms poll remains.
+        let dest = (crate::lapic::current_apic_id() & 0xff) as u8;
+        let (msi_addr, msi_data) =
+            crate::iommu::msi_route(&info.pci, crate::lapic::DEVICE_IRQ_VECTOR, dest)
+                .unwrap_or_else(|e| {
+                    crate::kprintln!("[rust-kernel] ENA: MSI-X remap failed ({e}); compat message");
+                    (
+                        0xFEE0_0000 | (dest as u32) << 12,
+                        crate::lapic::DEVICE_IRQ_VECTOR as u32,
+                    )
+                });
         if let Some((table, n)) = crate::pci::msix_table(&info.pci) {
             for v in 0..n.min(2) as u64 {
                 let e = table + 16 * v;
@@ -979,10 +1004,7 @@ impl Ena {
                 // MSI-X table BAR window (BIR/offset from its capability); MSI-X
                 // table entries are four aligned dwords.
                 unsafe {
-                    for (i, val) in [msi_addr, 0, crate::lapic::DEVICE_IRQ_VECTOR as u32, 0]
-                        .into_iter()
-                        .enumerate()
-                    {
+                    for (i, val) in [msi_addr, 0, msi_data, 0].into_iter().enumerate() {
                         core::ptr::write_volatile(crate::phys::ptr::<u32>(e + 4 * i as u64), val);
                     }
                 }
@@ -1022,6 +1044,8 @@ impl Ena {
             rx_db: 0,
             tx_cq_head_db: 0,
             rx_cq_head_db: 0,
+            tx_cq_unmask: 0,
+            rx_cq_unmask: 0,
             tx_packets: 0,
             rx_packets: 0,
             dev: info.pci,
@@ -1138,13 +1162,23 @@ impl Ena {
         // CREATE_CQ ahead of CREATE_SQ there was followed by CREATE_SQ status 6
         // with no IOMMU fault, so never lead with a command the device may refuse.
         let (tx_cq_sz, tx_sq_phys, tx_cq_phys) = (TX_CDESC_SIZE, nic.tx_sq.addr, nic.tx_cq.addr);
+        let mut tx_irq = true;
         let c = nic
             .admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz, 1))
-            .or_else(|_| nic.admin(|id, ph| admin_create_cq(id, ph, tx_cq_phys, depth, tx_cq_sz)))
             .or_else(|_| {
+                tx_irq = false;
+                nic.admin(|id, ph| admin_create_cq(id, ph, tx_cq_phys, depth, tx_cq_sz))
+            })
+            .or_else(|_| {
+                tx_irq = true;
                 nic.admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz, 0))
             })?;
         let (tx_cq_idx, _, tx_cq_db) = parse_create_cq_resp(&c);
+        let tx_cq_unmask = if tx_irq {
+            parse_create_cq_unmask(&c)
+        } else {
+            0
+        };
         // With LLQ configured, TX is device placement (Linux sq_caps_2 = 0x03);
         // host placement is the fallback (the path proven on c7i.metal).
         let llq_tx = match mem_bar {
@@ -1182,18 +1216,27 @@ impl Ena {
         };
         nic.tx_db = parse_create_sq_resp(&c).1;
         nic.tx_cq_head_db = tx_cq_db;
+        nic.tx_cq_unmask = tx_cq_unmask;
 
         // RX queue.
         let (rx_sq_phys, rx_cq_phys) = (nic.rx_sq.addr, nic.rx_cq.addr);
+        let mut rx_irq = true;
         let c = nic
             .admin(|id, ph| admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE, 1))
             .or_else(|_| {
+                rx_irq = false;
                 nic.admin(|id, ph| admin_create_cq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE))
             })
             .or_else(|_| {
+                rx_irq = true;
                 nic.admin(|id, ph| admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE, 0))
             })?;
         let (rx_cq_idx, _, rx_cq_db) = parse_create_cq_resp(&c);
+        nic.rx_cq_unmask = if rx_irq {
+            parse_create_cq_unmask(&c)
+        } else {
+            0
+        };
         let c = nic.admin(|id, ph| admin_create_sq(id, ph, false, rx_cq_idx, rx_sq_phys, depth))?;
         nic.rx_db = parse_create_sq_resp(&c).1;
         nic.rx_cq_head_db = rx_cq_db;
@@ -1203,7 +1246,12 @@ impl Ena {
                 return Err("ENA SQ doorbell offset outside admitted window");
             }
         }
-        for db in [&mut nic.tx_cq_head_db, &mut nic.rx_cq_head_db] {
+        for db in [
+            &mut nic.tx_cq_head_db,
+            &mut nic.rx_cq_head_db,
+            &mut nic.tx_cq_unmask,
+            &mut nic.rx_cq_unmask,
+        ] {
             if *db != 0 && !doorbell_offset_admitted(*db as usize) {
                 *db = 0; // optional register: ignore rather than write out of window
             }
@@ -1304,6 +1352,38 @@ impl Ena {
         Ok(())
     }
 
+    /// Whether both IO CQs raise MSI-X (vector 0/1 at `DEVICE_IRQ_VECTOR`) and
+    /// can be re-armed: completions then wake the idle CPU, no 1 ms poll.
+    pub fn irq_capable(&self) -> bool {
+        self.tx_cq_unmask != 0
+            && self.rx_cq_unmask != 0
+            && MSIX_TABLE.load(core::sync::atomic::Ordering::Relaxed) >= 2
+    }
+
+    /// Re-arm both CQ interrupts (Linux `ena_unmask_interrupt`) once their
+    /// completions are drained. The device masks a CQ's interrupt when it
+    /// fires; unmasking with completions still pending fires it again, so a
+    /// frame landing between the drain and this write is not lost.
+    fn rearm_irq(&mut self) {
+        if self.tx_cq_unmask == 0 || self.rx_cq_unmask == 0 {
+            return;
+        }
+        self.reap_tx();
+        self.wr(self.tx_cq_unmask as usize, INTR_REG_UNMASK);
+        self.wr(self.rx_cq_unmask as usize, INTR_REG_UNMASK);
+    }
+
+    /// Switch IO completions to interrupt-driven wakeups if the device
+    /// accepted interrupt-mode CQs. Returns whether the IRQ path is live.
+    pub fn enable_irq(&mut self) -> bool {
+        if !self.irq_capable() {
+            return false;
+        }
+        self.rearm_irq();
+        crate::trap::set_net_irq_live(true);
+        true
+    }
+
     /// Poll the RX completion queue; copies at most one received frame into `out`.
     pub fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
         loop {
@@ -1311,7 +1391,11 @@ impl Ena {
                 &self.rx_cq,
                 io_slot_offset(self.rx_cq_head.counter, RX_CDESC_SIZE),
             );
-            let comp = decode_rx_cdesc(&c, self.rx_cq_head.phase())?;
+            let Some(comp) = decode_rx_cdesc(&c, self.rx_cq_head.phase()) else {
+                // Drained: re-arm the CQ interrupts before the caller sleeps.
+                self.rearm_irq();
+                return None;
+            };
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.rx_cq_head.advance();
             let id = comp.req_id as usize;
@@ -1436,6 +1520,12 @@ impl Ena {
         None
     }
     pub fn link_up(&self) -> bool {
+        false
+    }
+    pub fn irq_capable(&self) -> bool {
+        false
+    }
+    pub fn enable_irq(&mut self) -> bool {
         false
     }
     pub fn iommu_translated(&self) -> bool {
@@ -1606,12 +1696,18 @@ mod tests {
         resp[8..10].copy_from_slice(&4u16.to_le_bytes());
         resp[12..16].copy_from_slice(&0x1008u32.to_le_bytes());
         resp[16..20].copy_from_slice(&0x2000u32.to_le_bytes());
+        resp[20..24].copy_from_slice(&0x2004u32.to_le_bytes());
         resp[32..38].copy_from_slice(&[2, 0, 0, 0xaa, 0xbb, 0xcc]);
         assert!(decode_acq_entry(&resp, false).is_none());
         let c = decode_acq_entry(&resp, true).unwrap();
         assert_eq!((c.cmd_id, c.status), (3, 0));
         assert_eq!(parse_create_sq_resp(&c), (4, 0x1008));
         assert_eq!(parse_create_cq_resp(&c).2, 0x2000);
+        // Linux ena_admin_acq_create_cq_resp_desc: the unmask register follows
+        // the head doorbell; it must pass the same doorbell-window admission.
+        assert_eq!(parse_create_cq_unmask(&c), 0x2004);
+        assert!(doorbell_offset_admitted(parse_create_cq_unmask(&c) as usize));
+        assert_eq!(INTR_REG_UNMASK, 0x4000_0000);
         assert_eq!(parse_dev_attr_mac(&c), [2, 0, 0, 0xaa, 0xbb, 0xcc]);
     }
 

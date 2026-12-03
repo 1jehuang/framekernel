@@ -8,6 +8,7 @@ extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -271,11 +272,26 @@ pub fn dhcp_acquire<D: Device>(
     Err("DHCP lease timed out")
 }
 
+/// Interrupt-driven `http_get` waits (`spin_per_ms == 0`) that halted until an
+/// interrupt, and those that could not halt (no armed tick) and busy-polled.
+static IRQ_WAIT_WAKES: AtomicU64 = AtomicU64::new(0);
+static IRQ_WAIT_SPINS: AtomicU64 = AtomicU64::new(0);
+
+pub fn irq_wait_wakes() -> u64 {
+    IRQ_WAIT_WAKES.load(Ordering::Relaxed)
+}
+
+pub fn irq_wait_spins() -> u64 {
+    IRQ_WAIT_SPINS.load(Ordering::Relaxed)
+}
+
 /// Perform a real HTTP/1.0 GET over any `smoltcp` Ethernet device (e1000 in QEMU, ENA on
 /// AWS) and return the full response bytes once the server closes the connection.
 ///
 /// `spin_per_ms` busy-wait iterations approximate one millisecond of stack time; the
-/// exchange fails closed after `timeout_ms` virtual milliseconds.
+/// exchange fails closed after `timeout_ms` virtual milliseconds. `spin_per_ms == 0`
+/// is interrupt-driven: between polls the CPU halts until the next interrupt (a
+/// NIC completion MSI or the scheduler tick) and stack time is the real TSC clock.
 pub fn http_get<D: Device>(
     dev: &mut D,
     mac: [u8; 6],
@@ -329,7 +345,9 @@ pub fn http_get<D: Device>(
     let mut sent = 0usize;
     let mut response = Vec::new();
     let mut was_open = false;
-    for ms in 0..timeout_ms {
+    let t0 = hal::rng::rdtsc();
+    let mut ms = 0i64;
+    while ms < timeout_ms {
         iface.poll(Instant::from_millis(ms), dev, &mut socks);
         let s = socks.get_mut::<tcp::Socket>(h);
         if s.may_send() {
@@ -358,8 +376,24 @@ pub fn http_get<D: Device>(
         if !was_open && ms > 0 && s.state() == tcp::State::Closed {
             return Err("tcp connection refused or reset");
         }
-        for _ in 0..spin_per_ms {
-            core::hint::spin_loop();
+        if spin_per_ms == 0 {
+            // A completion that interrupted since the last poll is consumed
+            // here; only with none pending may the CPU halt (`sti; hlt` is
+            // atomic, so a later one still wakes it).
+            if hal::trap::take_device_irq() {
+                // Consumed a pending completion: poll again without halting.
+            } else if hal::trap::idle_until_interrupt() {
+                IRQ_WAIT_WAKES.fetch_add(1, Ordering::Relaxed);
+            } else {
+                IRQ_WAIT_SPINS.fetch_add(1, Ordering::Relaxed);
+                core::hint::spin_loop();
+            }
+            ms = (crate::clock::tsc_to_ns(hal::rng::rdtsc().wrapping_sub(t0)) / 1_000_000) as i64;
+        } else {
+            for _ in 0..spin_per_ms {
+                core::hint::spin_loop();
+            }
+            ms += 1;
         }
     }
     Err("http exchange timed out")

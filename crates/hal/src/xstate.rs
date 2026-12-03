@@ -123,6 +123,9 @@ pub fn mxcsr_mask() -> u32 {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+static BSP_DECIDED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Enable XSAVE/AVX on the calling CPU. The BSP decides; APs replay the same
 /// XCR0 so every CPU agrees with the entry code's static choice.
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -130,6 +133,16 @@ pub fn init_cpu(bsp: bool) {
     use core::arch::asm;
     use core::arch::x86_64::{__cpuid, __cpuid_count};
     use core::sync::atomic::Ordering;
+    if bsp {
+        BSP_DECIDED.store(true, Ordering::Release);
+    } else {
+        // Regression guard: an AP woken before the BSP picks the save mode
+        // keeps OSXSAVE clear and later #UDs on XSAVEC. Fail at bring-up.
+        assert!(
+            BSP_DECIDED.load(Ordering::Acquire),
+            "AP xstate init before the BSP chose the XSAVE mode"
+        );
+    }
     let xcr0 = if bsp {
         // CPUID leaf 0xD is only queried after leaf 1 reports XSAVE.
         let l1 = __cpuid(1);
@@ -173,6 +186,22 @@ pub fn init_cpu(bsp: bool) {
         let need = __cpuid_count(0xD, 0).ebx as usize;
         assert!(need <= core::mem::size_of::<crate::syscall::FxState>());
         XSAVE_ON.store(plan_save_mode(__cpuid_count(0xD, 1).eax), Ordering::Release);
+    } else {
+        // Regression guard: an AP that missed OSXSAVE/XCR0 #UDs on its first
+        // XSAVE/XSAVEC in a context switch. Fail loudly at bring-up instead.
+        let cr4: u64;
+        let (lo, hi): (u32, u32);
+        // SAFETY: Ring 0 CR4 read; XGETBV(0) is valid since OSXSAVE was set above.
+        unsafe {
+            asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi,
+                options(nomem, nostack, preserves_flags));
+        }
+        let got = (u64::from(hi) << 32) | u64::from(lo);
+        assert!(
+            cr4 & (1 << 18) != 0 && got == XCR0_MANAGED,
+            "AP xstate mismatch: CR4={cr4:#x} XCR0={got:#x} want {XCR0_MANAGED:#x}"
+        );
     }
 }
 
