@@ -1353,6 +1353,72 @@ impl Ena {
     pub fn link_up(&self) -> bool {
         true
     }
+
+    /// Whether this NIC's DMA is IOMMU-translated (the P0.6 probe needs it).
+    pub fn iommu_translated(&self) -> bool {
+        crate::iommu::translates(&self.dev)
+    }
+
+    /// P0.6 stale-DMA probe (live, after the network acceptance tests): grant a
+    /// frame, revoke it, check the descriptor gate refuses it, then bypass the
+    /// gate with a TX descriptor naming the revoked frame (a buggy or hostile
+    /// driver) and require the IOMMU to block the device's read with a fault.
+    /// The probe frame is freed only after a completed revocation.
+    pub fn stale_dma_probe(&mut self) -> Result<usize, &'static str> {
+        let f = crate::mm::alloc_frame().ok_or("OOM allocating ENA stale probe frame")?;
+        crate::mm::zero_frame(&f);
+        if crate::iommu::map_dma(&self.dev, &f, false).is_err() {
+            crate::mm::dealloc_frame(f);
+            return Err("ENA stale probe: map_dma failed");
+        }
+        let was = self.gate(f.addr, STALE_PROBE_LEN as u64);
+        if !crate::iommu::unmap_dma(&self.dev, &f) {
+            return Err("ENA stale probe: revocation incomplete (frame leaked)");
+        }
+        let refused = !self.gate(f.addr, STALE_PROBE_LEN as u64);
+        if !self.tx_ready() {
+            crate::mm::dealloc_frame(f);
+            return Err("ENA stale probe: TX ring busy");
+        }
+        let _ = crate::iommu::poll_faults();
+        let slot = self.tx_tail.slot();
+        if self.llq_base != 0 {
+            let frame = [0u8; STALE_PROBE_LEN];
+            // Inline header comes from `frame`; the rest is fetched from the
+            // revoked frame (header offset is inside it).
+            let e = encode_llq_tx_entry(&frame, f.addr, slot as u16, self.tx_tail.phase());
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            llq_write_entry(self.llq_base + (slot * LLQ_ENTRY_SIZE) as u64, &e);
+        } else {
+            let d = encode_tx_desc(
+                f.addr,
+                STALE_PROBE_LEN as u16,
+                slot as u16,
+                self.tx_tail.phase(),
+            );
+            Self::write_bytes(
+                &self.tx_sq,
+                io_slot_offset(self.tx_tail.counter, TX_DESC_SIZE),
+                &d,
+            );
+        }
+        self.tx_tail.advance();
+        self.tx_inflight += 1;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.wr(self.tx_db as usize, self.tx_tail.counter as u32);
+        let mut faults = 0;
+        for _ in 0..Self::SPIN_LIMIT {
+            faults += crate::iommu::poll_faults();
+            self.reap_tx();
+            if faults > 0 && self.tx_inflight == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        // The probe frame stays revoked; it is safe to reissue now.
+        crate::mm::dealloc_frame(f);
+        stale_probe_verdict(was, refused, faults)
+    }
 }
 
 #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
@@ -1372,6 +1438,12 @@ impl Ena {
     pub fn link_up(&self) -> bool {
         false
     }
+    pub fn iommu_translated(&self) -> bool {
+        false
+    }
+    pub fn stale_dma_probe(&mut self) -> Result<usize, &'static str> {
+        Err("ENA unavailable on hosted targets")
+    }
 }
 
 impl Ena {
@@ -1386,12 +1458,61 @@ impl Ena {
     }
 }
 
+/// P0.6 stale-DMA probe: TX length for the forced descriptor. It exceeds the LLQ
+/// inline header, so even in LLQ mode the device must DMA-read `addr` (the
+/// revoked frame) for the bytes past the header; fits one 2 KiB TX buffer.
+pub const STALE_PROBE_LEN: usize = 1024;
+const _: () = assert!(STALE_PROBE_LEN > LLQ_MAX_HEADER && STALE_PROBE_LEN <= BUF_SIZE);
+
+/// Verdict of the P0.6 ENA stale-DMA probe: the frame was admitted while
+/// granted, refused by the descriptor gate after revocation, and the forced
+/// (gate-bypassing) DMA to it was blocked by the IOMMU with >= 1 fault.
+pub fn stale_probe_verdict(
+    granted_admitted: bool,
+    revoked_refused: bool,
+    faults: usize,
+) -> Result<usize, &'static str> {
+    if !granted_admitted {
+        return Err("ENA stale probe: granted frame not admitted");
+    }
+    if !revoked_refused {
+        return Err("ENA stale probe: gate admitted a revoked frame");
+    }
+    if faults == 0 {
+        return Err("ENA stale probe: forced DMA recorded no IOMMU fault");
+    }
+    Ok(faults)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     extern crate std;
     use std::vec;
     use std::vec::Vec;
+
+    #[test]
+    fn stale_probe_verdict_requires_admit_refuse_and_fault() {
+        assert_eq!(stale_probe_verdict(true, true, 2), Ok(2));
+        assert!(stale_probe_verdict(false, true, 1).is_err());
+        assert!(stale_probe_verdict(true, false, 1).is_err());
+        assert!(stale_probe_verdict(true, true, 0).is_err());
+    }
+
+    #[test]
+    fn stale_probe_llq_entry_forces_dma_from_revoked_frame() {
+        let revoked = 0x0000_0012_3456_7000u64;
+        let e = encode_llq_tx_entry(&[0u8; STALE_PROBE_LEN], revoked, 3, true);
+        let rest = get_u32(&e, 16) & 0xffff;
+        let lo = get_u32(&e, 24) as u64;
+        let hi = (get_u32(&e, 28) & 0xffff) as u64;
+        assert_eq!(rest as usize, STALE_PROBE_LEN - LLQ_MAX_HEADER);
+        let addr = hi << 32 | lo;
+        assert!(
+            addr >= revoked && addr < revoked + 4096,
+            "DMA must target the revoked frame"
+        );
+    }
 
     #[test]
     fn tx_descriptor_layout_matches_linux_ena_eth_io_tx_desc() {

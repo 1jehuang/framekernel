@@ -40,7 +40,7 @@ mod fuzz_tests;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use hal::{BootInfo, kprintln};
+use hal::{kprintln, BootInfo};
 
 /// Extra clean-build samples per workload (`workload-bench` feature).
 #[cfg(any(target_os = "uefi", target_os = "none"))]
@@ -236,7 +236,7 @@ fn e1000_external_http_test(dev: &hal::pci::PciDevice) {
 /// AWS ENA external exchange: DHCP lease from the VPC, then a real TCP/HTTP GET to the
 /// Nitro instance metadata service (IMDSv1, link-local, reached through the ENA data path).
 /// Failures are reported, never fatal, so non-ENA boots and diagnostics keep running.
-fn ena_external_http_test(mut nic: smol_net::EnaNic) {
+fn ena_external_http_test(nic: &mut smol_net::EnaNic) {
     let mac = nic.mac();
     kprintln!(
         "[rust-kernel] ENA mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -247,7 +247,7 @@ fn ena_external_http_test(mut nic: smol_net::EnaNic) {
         mac[4],
         mac[5]
     );
-    let (cfg, dns) = match smol_net::dhcp_acquire(&mut nic, mac, 30_000, 20_000) {
+    let (cfg, dns) = match smol_net::dhcp_acquire(nic, mac, 30_000, 20_000) {
         Ok(v) => v,
         Err(e) => {
             kprintln!(
@@ -274,7 +274,7 @@ fn ena_external_http_test(mut nic: smol_net::EnaNic) {
         "/latest/meta-data/public-ipv4",
     ] {
         match smol_net::http_get(
-            &mut nic,
+            nic,
             mac,
             cfg,
             ([169, 254, 169, 254], 80),
@@ -321,14 +321,14 @@ fn ena_external_http_test(mut nic: smol_net::EnaNic) {
         kprintln!("[rust-kernel] ENA NET FAILED: internet test: DHCP lease has no DNS server");
         return;
     };
-    let addr = match smol_net::dns_resolve_a(&mut nic, mac, cfg, dns, host, 20_000, 20_000) {
+    let addr = match smol_net::dns_resolve_a(nic, mac, cfg, dns, host, 20_000, 20_000) {
         Ok(a) => a,
         Err(e) => {
             kprintln!("[rust-kernel] ENA NET FAILED: DNS {}: {}", host, e);
             return;
         }
     };
-    match smol_net::http_get(&mut nic, mac, cfg, (addr, 80), host, "/", 20_000, 20_000) {
+    match smol_net::http_get(nic, mac, cfg, (addr, 80), host, "/", 20_000, 20_000) {
         Ok(resp) => {
             let text = core::str::from_utf8(&resp).unwrap_or("<non-utf8>");
             let status = text.lines().next().unwrap_or("");
@@ -354,6 +354,21 @@ fn ena_external_http_test(mut nic: smol_net::EnaNic) {
             addr,
             e
         ),
+    }
+}
+
+/// P0.6 on metal: ENA stale-DMA gate (after the network tests, since the forced
+/// DMA fault may leave the TX queue unusable).
+fn ena_stale_dma_test(nic: &mut smol_net::EnaNic) {
+    if !nic.hw().iommu_translated() {
+        kprintln!("[rust-kernel] P0.6 ENA stale DMA skipped: ENA not IOMMU-translated");
+        return;
+    }
+    match nic.hw_mut().stale_dma_probe() {
+        Ok(n) => kprintln!(
+            "[rust-kernel] P0.6 ENA stale DMA ok: revoked buffer refused by gate, forced TX DMA blocked ({n} fault(s))"
+        ),
+        Err(e) => kprintln!("[rust-kernel] P0.6 ENA stale DMA FAILED: {e}"),
     }
 }
 
@@ -879,7 +894,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         "[rust-kernel] M42 ok: AWS ENA live Admin Queues + TX/RX CQ/SQ initialized (tx_pkts={})",
                         nic.tx_packets()
                     );
-                    ena_external_http_test(nic);
+                    let mut nic = nic;
+                    ena_external_http_test(&mut nic);
+                    ena_stale_dma_test(&mut nic);
                 }
                 Err(e) => {
                     stats::verdict(stats::Verdict::EnaInitFailed);

@@ -58,6 +58,10 @@ impl EnaNic {
         &self.hw
     }
 
+    pub fn hw_mut(&mut self) -> &mut hal::ena::Ena {
+        &mut self.hw
+    }
+
     pub fn mac(&self) -> [u8; 6] {
         self.hw.mac()
     }
