@@ -848,6 +848,8 @@ These supersede the "dealloc of a DMA-mapped frame", "fail-open", "no AMD-Vi",
 | `mm::proofs::dma_pinned_frames_never_reissued` | `iommu::map_dma` pins a frame in the production `DmaPin` table; `dealloc_frame` of a pinned frame is deferred, and `unmap_dma` unpins only after the PTE is removed and the IOTLB flush succeeded. Over arbitrary map/unmap/free/alloc sequences, a pinned frame is never reissued. Disabling the deferred-free check makes it FAIL. | 274 s |
 | `iommu` domain harnesses (`prove_device_mapping_confined_to_domain`, `prove_unmap_revokes_device_access`) | Now take a symbolic `PteFormat {Vtd, AmdV1}`, so both the VT-d and AMD-Vi v1 table builders/walkers are covered. | 23 s (both) |
 | `tlb::proofs::prove_shootdown_ack_implies_no_stale_translation` | Production `tlb::shootdown` and `tlb::respond` (generic over the platform hooks) against a 3-CPU model with nondeterministic TLB fills, pinned usercopies (interrupts off, so no IPI delivery) and IPI delivery. If `shootdown` returns `true`, no target CPU caches the unmapped translation or is copying through it; every acknowledgement satisfies the same invariant. Mutations: ack before flush FAILS; returning before all acks FAILS. | 0.6 s |
+| `tlb::proofs::prove_two_initiators_never_deadlock` | Production `shootdown` + `acquire_step`: CPU 0 holds the lock, CPUs 1 and 2 are each symbolically a second initiator spinning with interrupts off (or idle, or inside a pinned copy). Under fair scheduling the shootdown is acknowledged within 2 waits. Mutation: removing the answer-while-waiting in `acquire_step` FAILS. | 0.4 s |
+| `tlb::proofs::prove_pinned_waiter_never_acks` | A waiter that is inside a pinned copy gives up instead of acking, so its copy is never left racing a freed frame. Mutation: dropping the pinned check FAILS this and the safety harness. | <0.1 s |
 
 **Implementation.**
 - *IOMMU fail-closed:* `Phase::Failed` (malformed DMAR/IVRS or no unit initialized)
@@ -877,8 +879,9 @@ These supersede the "dealloc of a DMA-mapped frame", "fail-open", "no AMD-Vi",
   the CR4.PGE flush and the `cli` pin are trusted hardware semantics.
 - *Initiator liveness (fixed in a later commit):* a would-be initiator now waits
   with `try_lock` and answers any request addressed to itself while it waits, so
-  two initiators with interrupts off cannot wait on each other. This is argued,
-  not proved. Responders flush everything instead of the targeted PCID/VA. A CPU
+  two initiators with interrupts off cannot wait on each other. Bounded
+  liveness for two concurrent initiators is now Kani-proved (above), under a
+  fairness assumption and 3 CPUs; unbounded/N-CPU liveness is argued. Responders flush everything instead of the targeted PCID/VA. A CPU
   that faults inside a pinned copy and then initiates a shootdown can ack while
   its copy is in flight. Safety then rests on the proved usercopy fault recovery
   (a removed page faults to EFAULT), not on the pin.
