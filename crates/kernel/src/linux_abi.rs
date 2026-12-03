@@ -4425,7 +4425,7 @@ fn select_remaining(args: &SyscallArgs, deadline: Option<u64>) {
 fn timeval_ns(ptr: u64) -> Result<u64, i64> {
     let mut tv = [0u8; 16];
     copy_in_current(ptr, &mut tv)?;
-    crate::timedwait::timeval_ns(
+    crate::timedwait::select_timeval_ns(
         i64::from_le_bytes(tv[..8].try_into().unwrap()),
         i64::from_le_bytes(tv[8..].try_into().unwrap()),
     )

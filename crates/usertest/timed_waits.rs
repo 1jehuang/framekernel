@@ -405,9 +405,12 @@ fn eventfd_semantics() {
         let mut out = [0u8; 24];
         let mut wait = || {
             let (n, _) = sys(232, [ep, out.as_mut_ptr() as i64, 2, 0, 0, 0]);
-            let datas: Vec<u64> = (0..n.max(0) as usize)
+            let mut datas: Vec<u64> = (0..n.max(0) as usize)
                 .map(|i| u64::from_le_bytes(out[i * 12 + 4..i * 12 + 12].try_into().unwrap()))
                 .collect();
+            // Ready-list order is not ABI (Linux requeues re-armed ET items
+            // at the tail): compare as a set, highest first.
+            datas.sort_unstable_by(|a, b| b.cmp(a));
             datas
         };
         check("epoll first both", wait() == [0xE7, 0x1E]);
@@ -614,7 +617,8 @@ fn main() {
     );
     let (r, e) = sys(SYS_SELECT, [-1, 0, 0, 0, 0, 0]);
     check("select EINVAL nfds", r == -1 && e == EINVAL);
-    let mut badtv = [0i64, 1_000_000];
+    // Linux folds tv_usec >= 1e6 into seconds; only a negative result is EINVAL.
+    let mut badtv = [0i64, -1];
     let (r, e) = sys(SYS_SELECT, [1, 0, 0, 0, badtv.as_mut_ptr() as i64, 0]);
     check("select EINVAL tv", r == -1 && e == EINVAL);
     check(

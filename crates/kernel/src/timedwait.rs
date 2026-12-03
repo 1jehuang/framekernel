@@ -73,6 +73,20 @@ pub fn timeval_ns(sec: i64, usec: i64) -> Result<u64, i64> {
         .saturating_add(usec as u64 * 1_000))
 }
 
+/// `select` timeout like Linux `kern_select`: `tv_usec` is folded into
+/// seconds (`sec + usec / 1e6`, `usec % 1e6`), so `tv_usec >= 1e6` is valid;
+/// EINVAL only if the folded value is negative.
+pub fn select_timeval_ns(sec: i64, usec: i64) -> Result<u64, i64> {
+    let s = sec.saturating_add(usec / 1_000_000);
+    let u = usec % 1_000_000;
+    if s < 0 || u < 0 {
+        return Err(-EINVAL);
+    }
+    Ok((s as u64)
+        .saturating_mul(NSEC_PER_SEC)
+        .saturating_add(u as u64 * 1_000))
+}
+
 pub fn ns_to_timespec(ns: u64) -> (i64, i64) {
     ((ns / NSEC_PER_SEC) as i64, (ns % NSEC_PER_SEC) as i64)
 }
@@ -263,6 +277,11 @@ mod tests {
         assert_eq!(timespec_ns(i64::MAX, 999_999_999), Ok(u64::MAX));
         assert_eq!(timeval_ns(2, 500_000), Ok(2_500_000_000));
         assert_eq!(timeval_ns(0, 1_000_000), Err(-EINVAL));
+        assert_eq!(select_timeval_ns(0, 1_000_000), Ok(1_000_000_000));
+        assert_eq!(select_timeval_ns(1, 2_500_000), Ok(3_500_000_000));
+        assert_eq!(select_timeval_ns(0, -1), Err(-EINVAL));
+        assert_eq!(select_timeval_ns(1, -1_000_000), Ok(0));
+        assert_eq!(select_timeval_ns(-1, 0), Err(-EINVAL));
         assert_eq!(ns_to_timespec(3_000_000_007), (3, 7));
         assert_eq!(ns_to_timeval(3_000_001_999), (3, 1));
     }
