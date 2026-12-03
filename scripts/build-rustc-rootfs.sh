@@ -93,6 +93,11 @@ copy_shared_deps "$STAGE/bin/vfork_accept"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/xstate_accept.c" -o "$STAGE/bin/xstate_accept"
 copy_shared_deps "$STAGE/bin/xstate_accept"
 gcc -nostdlib -static-pie -fPIE "$ROOT/crates/usertest/xstate_fresh.S" -o "$STAGE/bin/xstate_fresh"
+gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/exec_nopie.c" -o "$STAGE/bin/exec_nopie"
+copy_shared_deps "$STAGE/bin/exec_nopie"
+gcc -O2 -static -no-pie "$ROOT/crates/usertest/nopie_static.c" -o "$STAGE/bin/nopie_lo"
+gcc -O2 -DNOSTDLIB -nostdlib -static -no-pie -fno-pic -mcmodel=large \
+  -Wl,-Ttext-segment=0x9000000000 "$ROOT/crates/usertest/nopie_static.c" -o "$STAGE/bin/nopie_hi"
 
 # Flatten GCC's native search directories into one explicit -Lnative directory.
 # Keep GNU libc/libm linker scripts: --sysroot makes their absolute paths local
@@ -231,6 +236,8 @@ if "$VALIDATE_HOST"; then
   "${BWRAP[@]}" /bin/fork_private
   "${BWRAP[@]}" /bin/vfork_accept
   "${BWRAP[@]}" /bin/xstate_accept
+  # Linux runs the 0x400000 image too: exit 1 (see exec_nopie.c).
+  "${BWRAP[@]}" /bin/exec_nopie || [[ $? -eq 1 ]]
   "${BWRAP[@]}" /bin/spawn_probe
   echo "isolated subprocess capture fixture: PASS"
   "${BWRAP[@]}" "${STD_ARGV[@]}"

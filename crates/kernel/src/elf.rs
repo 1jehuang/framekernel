@@ -381,9 +381,26 @@ fn load_elf64_at(
     let phoff = read_u64(image, 32).ok_or("missing e_phoff")? as usize;
     let phentsize = read_u16(image, 54).ok_or("missing e_phentsize")? as usize;
     let phnum = read_u16(image, 56).ok_or("missing e_phnum")? as usize;
+    if e_type != 2 && e_type != ET_DYN {
+        return Err("ELF is not ET_EXEC or ET_DYN");
+    }
+    if read_u16(image, 18) != Some(EM_X86_64) {
+        return Err("ELF is not x86_64");
+    }
+    if phentsize < 56 || phnum == 0 {
+        return Err("invalid ELF program header table");
+    }
+    // ET_EXEC loads at its fixed p_vaddr (bias 0). Addresses below USER_MIN
+    // are the kernel's shared PML4[0] identity map: reject (ENOEXEC) rather
+    // than ever mapping user pages over kernel memory.
+    if !uaccess::is_valid_user_range(entry_rip, 1) {
+        return Err("ELF entry outside user range");
+    }
     let mut mapped_pages = Vec::new();
     for i in 0..phnum {
-        let off = phoff + i * phentsize;
+        let off = phoff
+            .checked_add(i.checked_mul(phentsize).ok_or("phdr overflow")?)
+            .ok_or("phdr overflow")?;
         if read_u32(image, off).ok_or("phdr")? != PT_LOAD {
             continue;
         }
@@ -396,6 +413,18 @@ fn load_elf64_at(
         let p_memsz = read_u64(image, off + 40).ok_or("p_memsz")?;
         if p_memsz == 0 {
             continue;
+        }
+        if (p_filesz as u64) > p_memsz {
+            return Err("ELF p_filesz > p_memsz");
+        }
+        if p_offset
+            .checked_add(p_filesz)
+            .is_none_or(|e| e > image.len())
+        {
+            return Err("ELF segment out of file bounds");
+        }
+        if !uaccess::is_valid_user_range(p_vaddr, p_memsz as usize) {
+            return Err("ELF segment outside user range");
         }
         let mut raw_flags = FLAG_PRESENT | FLAG_USER;
         if (p_flags & PF_W) != 0 {

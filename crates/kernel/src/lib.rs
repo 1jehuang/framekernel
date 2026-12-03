@@ -1191,6 +1191,19 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         hal::xstate::enabled()
                     );
                 }
+                if cproc.vfs.read_file("/", "/bin/exec_nopie").is_ok() {
+                    let (nopie, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        115,
+                        "/bin/exec_nopie",
+                        &["/bin/exec_nopie"],
+                    );
+                    assert_eq!(status, 0, "static non-PIE ET_EXEC acceptance failed");
+                    cproc.vfs = nopie.vfs;
+                    kprintln!(
+                        "[rust-kernel] ET_EXEC acceptance: fixed p_vaddr load ok, kernel-range image -> ENOEXEC"
+                    );
+                }
                 // M48b: Run unmodified upstream `cargo --version` in Ring 3!
                 if cproc.vfs.read_file("/", "/bin/spawn_probe").is_ok() {
                     let (probe, status) = run_build_fixture(
