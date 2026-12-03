@@ -266,6 +266,22 @@ pub fn add(c: Ctr, n: u64) {
 }
 
 static TLB_BASE: AtomicU64 = AtomicU64::new(0);
+/// `hal::tlb::cycle_stats()` at `reset()`: per kind (rounds, cycles), then
+/// responder (answers, cycles).
+const TLB_CYC_N: usize = hal::tlb::KINDS * 2 + 2;
+static TLB_CYC_BASE: [AtomicU64; TLB_CYC_N] = [const { AtomicU64::new(0) }; TLB_CYC_N];
+
+fn tlb_cycle_snapshot() -> [u64; TLB_CYC_N] {
+    let (k, r) = hal::tlb::cycle_stats();
+    let mut s = [0; TLB_CYC_N];
+    for (i, (n, c)) in k.iter().enumerate() {
+        s[2 * i] = *n;
+        s[2 * i + 1] = *c;
+    }
+    s[TLB_CYC_N - 2] = r.0;
+    s[TLB_CYC_N - 1] = r.1;
+    s
+}
 /// `linux_abi::sched_counters()` (preempts, switches) at `reset()`, so each
 /// workload record carries its own scheduler deltas.
 static SCHED_BASE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -284,6 +300,9 @@ pub fn reset() {
     }
     #[cfg(any(target_os = "uefi", target_os = "none"))]
     TLB_BASE.store(hal::tlb::stats().0, Relaxed);
+    for (b, v) in TLB_CYC_BASE.iter().zip(tlb_cycle_snapshot()) {
+        b.store(v, Relaxed);
+    }
     let (p, w) = crate::linux_abi::sched_counters();
     SCHED_BASE[0].store(p, Relaxed);
     SCHED_BASE[1].store(w, Relaxed);
@@ -383,6 +402,25 @@ pub fn report(tag: &str, total: u64) {
         line,
         shoot.wrapping_sub(TLB_BASE.load(Relaxed))
     );
+    // Per-shootdown cost by kind: initiator cycles per remote round (lock
+    // wait + local flush + IPI + ack spin) and responder cycles per answer.
+    let now = tlb_cycle_snapshot();
+    let d = |i: usize| now[i].wrapping_sub(TLB_CYC_BASE[i].load(Relaxed));
+    let mut tl = alloc::string::String::new();
+    for (k, name) in hal::tlb::KIND_NAMES.iter().enumerate() {
+        let (n, c) = (d(2 * k), d(2 * k + 1));
+        if n != 0 {
+            tl.push_str(&alloc::format!(" {}=n{}/cyc{}/avg{}", name, n, c, c / n));
+        }
+    }
+    let (rn, rc) = (d(TLB_CYC_N - 2), d(TLB_CYC_N - 1));
+    hal::kprintln!(
+        "[acct]   tlb_cycles{} resp=n{}/cyc{}/avg{}",
+        tl,
+        rn,
+        rc,
+        rc.checked_div(rn).unwrap_or(0)
+    );
 }
 
 /// Per-sample records kept so a compact summary can be re-printed at the end
@@ -458,7 +496,11 @@ fn record(tag: &str, f: [u64; REC_FIELDS - 3]) {
 
 fn median(v: &mut [u64]) -> u64 {
     v.sort_unstable();
-    if v.is_empty() { 0 } else { v[v.len() / 2] }
+    if v.is_empty() {
+        0
+    } else {
+        v[v.len() / 2]
+    }
 }
 
 /// Re-print every run of consecutive same-tag workload samples as one line:

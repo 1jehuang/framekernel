@@ -652,13 +652,13 @@ pub fn flush_page(va: u64) -> bool {
 /// As [`flush_page`]; with `user_only` (a user-half VA under a user root, see
 /// module docs) only CPUs that ever loaded a user root are interrupted.
 pub fn flush_page_scoped(va: u64, user_only: bool) -> bool {
-    flush_page_targets(va, user_only, 0)
+    flush_page_targets(va, user_only, 0, Kind::Page)
 }
 
 /// As [`flush_page_scoped`] for a user-half `va` of `root`: only CPUs that
 /// may cache `root` (see [`rootset`]) are interrupted.
 pub fn flush_page_root(va: u64, root: u64) -> bool {
-    flush_page_targets(va, true, root)
+    flush_page_targets(va, true, root, Kind::PageRoot)
 }
 
 /// Every CPU that may cache `root` drops all its translations (a whole
@@ -666,7 +666,61 @@ pub fn flush_page_root(va: u64, root: u64) -> bool {
 pub fn flush_root_cpus(root: u64) -> bool {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     hw::flush_all();
-    flush_page_targets(0, true, root)
+    flush_page_targets(0, true, root, Kind::RootFull)
+}
+
+/// Shootdown kinds for the per-round cycle accounting ([`cycle_stats`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// One VA, every (user) CPU.
+    Page = 0,
+    /// One VA, CPUs that may cache one root.
+    PageRoot = 1,
+    /// Several VAs in one round (ranged flush).
+    Range = 2,
+    /// Whole TLB, every (user) CPU.
+    Full = 3,
+    /// Whole TLB, CPUs that may cache one root.
+    RootFull = 4,
+}
+/// Number of [`Kind`]s.
+pub const KINDS: usize = 5;
+/// `[acct]` names, indexed by `Kind as usize`.
+pub const KIND_NAMES: [&str; KINDS] = ["page", "page_root", "range", "full", "root_full"];
+/// Per kind: remote rounds and initiator cycles (lock wait + local flush +
+/// IPI + ack spin). Only rounds that interrupted another CPU count.
+static KIND_N: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+static KIND_CYC: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+/// Responder side: answered requests and cycles spent flushing + acking.
+static RESP_N: AtomicU64 = AtomicU64::new(0);
+static RESP_CYC: AtomicU64 = AtomicU64::new(0);
+
+/// Per-kind `(rounds, initiator_cycles)` and responder `(answers, cycles)`.
+/// Monotonic; callers diff two snapshots.
+pub fn cycle_stats() -> ([(u64, u64); KINDS], (u64, u64)) {
+    let mut k = [(0, 0); KINDS];
+    for (i, s) in k.iter_mut().enumerate() {
+        *s = (
+            KIND_N[i].load(Ordering::Relaxed),
+            KIND_CYC[i].load(Ordering::Relaxed),
+        );
+    }
+    (
+        k,
+        (
+            RESP_N.load(Ordering::Relaxed),
+            RESP_CYC.load(Ordering::Relaxed),
+        ),
+    )
+}
+
+/// `respond` plus responder cycle accounting.
+#[inline]
+fn respond_timed(me: usize) {
+    let t0 = crate::rng::rdtsc();
+    respond(&mut X86Responder, me);
+    RESP_CYC.fetch_add(crate::rng::rdtsc().wrapping_sub(t0), Ordering::Relaxed);
+    RESP_N.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Root filter for a shootdown: 0 (no filter) for the kernel root, whose
@@ -680,7 +734,8 @@ fn scoped_root(root: u64, kernel: u64) -> u64 {
     }
 }
 
-fn flush_page_targets(va: u64, user_only: bool, root: u64) -> bool {
+fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
+    let t0 = crate::rng::rdtsc();
     // The kernel root is never noted in a root set, so scoping by it would
     // skip every remote CPU: treat it (and 0) as "every user CPU".
     let root = scoped_root(root, KERNEL_ROOT.load(Ordering::SeqCst));
@@ -710,6 +765,8 @@ fn flush_page_targets(va: u64, user_only: bool, root: u64) -> bool {
     let remote = (0..a.cpus()).any(|c| c != me && a.is_target(c));
     let ok = shootdown(&mut generation, &mut a, va, SPINS);
     if remote {
+        KIND_CYC[kind as usize].fetch_add(crate::rng::rdtsc().wrapping_sub(t0), Ordering::Relaxed);
+        KIND_N[kind as usize].fetch_add(1, Ordering::Relaxed);
         if ok {
             SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
         } else if FAILED.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -740,7 +797,7 @@ impl Waiter for X86Waiter {
             && ACK[self.me].load(Ordering::Acquire) < REQ_GEN.load(Ordering::SeqCst)
     }
     fn answer(&mut self) {
-        respond(&mut X86Responder, self.me);
+        respond_timed(self.me);
     }
 }
 
@@ -756,7 +813,7 @@ pub fn flush_all_cpus_scoped(user_only: bool) -> bool {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     hw::flush_all();
     // Responders always flush everything; the VA is irrelevant.
-    flush_page_scoped(0, user_only)
+    flush_page_targets(0, user_only, 0, Kind::Full)
 }
 
 /// Answer a pending shootdown addressed to the calling CPU, if any. For a
@@ -766,7 +823,7 @@ pub fn service_pending() {
     let me = self_index();
     let w = X86Waiter { me, guard: None };
     if w.pending() && !w.pinned() {
-        respond(&mut X86Responder, me);
+        respond_timed(me);
     }
 }
 
@@ -780,7 +837,7 @@ pub extern "sysv64" fn handle_ipi() {
         hw::adopt_kernel_root(k);
     }
     if me < MAX_CPUS && PINNED[me].load(Ordering::Acquire) == 0 {
-        respond(&mut X86Responder, me);
+        respond_timed(me);
     }
     crate::lapic::write(LAPIC.load(Ordering::Relaxed), 0xB0, 0);
 }
@@ -1907,7 +1964,7 @@ mod tso_proofs {
 /// anything, so every mix still contains every root that may be cached.
 #[cfg(any(kani, test))]
 mod rootset_model {
-    use super::rootset::{self, SLOTS, Slots};
+    use super::rootset::{self, Slots, SLOTS};
 
     pub const K: u64 = 0x1000;
     pub const R: u64 = 0x2000;
