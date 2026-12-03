@@ -852,6 +852,37 @@ int main(void) {
     }
 
     {
+        /* copy_out into pages whose writability changed: a private file
+         * mapping read while PROT_READ (shared CAS page) then made writable,
+         * and an inherited touched buffer in a fork child. Linux breaks CoW
+         * in both; read() must not return EFAULT. */
+        int pfd[2];
+        CHECK(pipe(pfd) == 0);
+        int fd = open("/proc/self/exe", O_RDONLY);
+        CHECK(fd >= 0);
+        volatile unsigned char *m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+        CHECK(m != MAP_FAILED);
+        CHECK(m[1] == 'E');
+        CHECK(mprotect((void *)m, 4096, PROT_READ | PROT_WRITE) == 0);
+        CHECK(write(pfd[1], "cow", 3) == 3);
+        CHECK(read(pfd[0], (void *)m, 3) == 3 && m[0] == 'c' && m[2] == 'w');
+        static char inherited[64] = "parent";
+        pid_t c = fork();
+        if (c == 0) {
+            if (write(pfd[1], "child", 5) != 5) _exit(2);
+            if (read(pfd[0], inherited, 5) != 5) _exit(3);
+            _exit(memcmp(inherited, "child", 5) == 0 ? 0 : 4);
+        }
+        int st;
+        CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        CHECK(memcmp(inherited, "parent", 6) == 0);
+        munmap((void *)m, 4096);
+        close(fd);
+        close(pfd[0]);
+        close(pfd[1]);
+    }
+
+    {
         unsigned a1, b1, c1, d1;
         __cpuid(1, a1, b1, c1, d1);
         sig_avx = (c1 & (1u << 28)) && (c1 & (1u << 27));
