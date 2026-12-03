@@ -91,6 +91,32 @@ pub fn kill_siginfo(sig: u64, code: i32, pid: i64) -> [u8; 128] {
     si
 }
 
+/// `siginfo_t` for a synchronous fault (`force_sig_fault`): si_signo,
+/// si_errno = 0, si_code, si_addr.
+pub fn fault_siginfo(f: &hal::syscall::UserFault) -> [u8; 128] {
+    let mut si = [0u8; 128];
+    si[0..4].copy_from_slice(&f.sig.to_le_bytes());
+    si[8..12].copy_from_slice(&f.code.to_le_bytes());
+    si[16..24].copy_from_slice(&f.addr.to_le_bytes());
+    si
+}
+
+/// Record the trap in the frame's `sigcontext` (err, trapno, cr2), as Linux
+/// `setup_sigcontext` does from `current->thread`.
+pub fn set_fault_context(frame: &mut [u8; FRAME_SIZE as usize], f: &hal::syscall::UserFault) {
+    let m = UC_OFF as usize + MCTX;
+    frame[m + 152..m + 160].copy_from_slice(&f.err.to_le_bytes());
+    frame[m + 160..m + 168].copy_from_slice(&f.trapno.to_le_bytes());
+    frame[m + 176..m + 184].copy_from_slice(&f.cr2.to_le_bytes());
+}
+
+/// Linux `force_sig_fault` disposition: deliver to the handler only when
+/// one is installed and the signal is not blocked; a blocked or ignored
+/// synchronous fault is reset to SIG_DFL (and unblocked) and kills.
+pub const fn fault_uses_handler(handler: u64, blocked: u64, sig: u64) -> bool {
+    handler != SIG_DFL && handler != SIG_IGN && blocked & sigbit(sig) == 0
+}
+
 /// Addresses chosen for a frame interrupting user stack pointer `rsp`.
 pub const fn frame_layout(rsp: u64, fp_len: u64) -> (u64, u64) {
     let sp = rsp.wrapping_sub(128);
@@ -116,9 +142,16 @@ pub fn build_frame(
     // uc_stack: no sigaltstack configured.
     f[uc + 24..uc + 28].copy_from_slice(&SS_DISABLE.to_le_bytes());
     let m = uc + MCTX;
+    // `rcx`/`r11` mean RIP/RFLAGS; an interrupted (`iret`) image also has
+    // live RCX/R11 values, which Linux saves in their own sigcontext slots.
+    let (rcx, r11) = if regs.iret {
+        (regs.user_rcx, regs.user_r11)
+    } else {
+        (regs.rcx, regs.r11)
+    };
     let gprs = [
-        regs.r8, regs.r9, regs.r10, regs.r11, regs.r12, regs.r13, regs.r14, regs.r15, regs.rdi,
-        regs.rsi, regs.rbp, regs.rbx, regs.rdx, regs.rax, regs.rcx, regs.rsp, regs.rcx, regs.r11,
+        regs.r8, regs.r9, regs.r10, r11, regs.r12, regs.r13, regs.r14, regs.r15, regs.rdi,
+        regs.rsi, regs.rbp, regs.rbx, regs.rdx, regs.rax, rcx, regs.rsp, regs.rcx, regs.r11,
     ];
     for (i, v) in gprs.into_iter().enumerate() {
         f[m + i * 8..m + i * 8 + 8].copy_from_slice(&v.to_le_bytes());
@@ -160,8 +193,13 @@ pub fn parse_ucontext(uc: &[u8; UC_SIZE], base: &UserRegs) -> Restored {
     r.rdx = g(12);
     r.rax = g(13);
     r.rsp = g(15);
-    r.rcx = g(16); // RIP (SYSRET returns through RCX)
-    r.r11 = g(17); // RFLAGS (sanitized by the HAL before SYSRET)
+    r.rcx = g(16); // RIP
+    r.r11 = g(17); // RFLAGS (sanitized by the HAL before return)
+    // Restore every GPR, including RCX/R11, like Linux `restore_sigcontext`
+    // (a fault handler may return into code that still uses them).
+    r.user_rcx = g(14);
+    r.user_r11 = g(3);
+    r.iret = true;
     Restored {
         regs: r,
         fpstate: w(MCTX + 184),
@@ -172,6 +210,53 @@ pub fn parse_ucontext(uc: &[u8; UC_SIZE], base: &UserRegs) -> Restored {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fault_frame_carries_siginfo_trap_context_and_live_rcx_r11() {
+        let regs = UserRegs {
+            rcx: 0x40_1234,     // RIP
+            r11: 0x10246,       // RFLAGS
+            user_rcx: 0xc0ffee, // live RCX
+            user_r11: 0x5a5a,   // live R11
+            rsp: 0x7fff_f000,
+            iret: true,
+            ..UserRegs::default()
+        };
+        let f = hal::syscall::UserFault {
+            sig: 8,
+            code: 1,
+            addr: 0x40_1234,
+            trapno: 0,
+            err: 0,
+            cr2: 0,
+        };
+        let info = fault_siginfo(&f);
+        let mut fr = build_frame(&regs, 0x40_2000, 0, false, 0, &info);
+        set_fault_context(&mut fr, &hal::syscall::UserFault { trapno: 14, err: 6, cr2: 0xdead, ..f });
+        let i = INFO_OFF as usize;
+        assert_eq!(&fr[i..i + 4], &8i32.to_le_bytes());
+        assert_eq!(&fr[i + 8..i + 12], &1i32.to_le_bytes());
+        assert_eq!(&fr[i + 16..i + 24], &0x40_1234u64.to_le_bytes());
+        let m = UC_OFF as usize + MCTX;
+        let w = |o: usize| u64::from_le_bytes(fr[m + o..m + o + 8].try_into().unwrap());
+        assert_eq!((w(152), w(160), w(176)), (6, 14, 0xdead));
+        let uc: [u8; UC_SIZE] = fr[8..8 + UC_SIZE].try_into().unwrap();
+        let r = parse_ucontext(&uc, &UserRegs::default());
+        assert!(r.regs.iret);
+        assert_eq!(
+            (r.regs.rcx, r.regs.r11, r.regs.user_rcx, r.regs.user_r11),
+            (0x40_1234, 0x10246, 0xc0ffee, 0x5a5a)
+        );
+    }
+
+    #[test]
+    fn force_sig_fault_disposition() {
+        assert!(fault_uses_handler(0x40_1000, 0, 11));
+        assert!(!fault_uses_handler(SIG_DFL, 0, 11));
+        assert!(!fault_uses_handler(SIG_IGN, 0, 11));
+        assert!(!fault_uses_handler(0x40_1000, sigbit(11), 11));
+        assert!(fault_uses_handler(0x40_1000, sigbit(10), 11));
+    }
 
     #[test]
     fn layout_matches_linux() {

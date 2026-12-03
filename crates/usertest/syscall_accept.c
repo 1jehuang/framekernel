@@ -11,6 +11,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/auxv.h>
+#include <sys/select.h>
 #include <sys/sendfile.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -1458,8 +1459,51 @@ static int hostile_paths_accept(void) {
     return 0;
 }
 
+/* A pselect6 that blocks must still see the fd the caller asked about when a
+   sibling thread makes it ready (curl's threaded resolver waits exactly
+   like this). Then a real timeout returns 0 with the set cleared. */
+static int sel_efd;
+static void *sel_waker(void *arg) {
+    (void)arg;
+    struct timespec d = {0, 50 * 1000 * 1000};
+    nanosleep(&d, NULL);
+    unsigned long long one = 1;
+    if (write(sel_efd, &one, 8) != 8)
+        return (void *)1;
+    return NULL;
+}
+
+static int select_wakeup_accept(void) {
+    sel_efd = (int)syscall(SYS_eventfd2, 0, O_NONBLOCK | O_CLOEXEC);
+    CHECK(sel_efd >= 0);
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, sel_waker, NULL) == 0);
+    fd_set rd;
+    FD_ZERO(&rd);
+    FD_SET(sel_efd, &rd);
+    struct timespec to = {5, 0}, t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int r = pselect(sel_efd + 1, &rd, NULL, NULL, &to, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    void *tr;
+    CHECK(pthread_join(t, &tr) == 0 && tr == NULL);
+    CHECK(r == 1 && FD_ISSET(sel_efd, &rd));
+    CHECK(t1.tv_sec - t0.tv_sec < 3);
+    unsigned long long v;
+    CHECK(read(sel_efd, &v, 8) == 8 && v == 1);
+    FD_ZERO(&rd);
+    FD_SET(sel_efd, &rd);
+    struct timespec short_to = {0, 20 * 1000 * 1000};
+    CHECK(pselect(sel_efd + 1, &rd, NULL, NULL, &short_to, NULL) == 0);
+    CHECK(!FD_ISSET(sel_efd, &rd));
+    close(sel_efd);
+    return 0;
+}
+
 int main(void) {
     if (hostile_paths_accept() != 0)
+        return 1;
+    if (select_wakeup_accept() != 0)
         return 1;
     int fd = open("/workspace/sa.txt", O_CREAT | O_TRUNC | O_RDWR, 0644);
     CHECK(fd >= 0);

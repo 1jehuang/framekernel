@@ -110,6 +110,15 @@ mod imp {
     /// 64-bit AP entry point jumped to from the low-memory trampoline.
     extern "C" fn ap_entry64() -> ! {
         crate::paging::ap_enable_nxe();
+        let want = AP_CR4.load(Ordering::Acquire);
+        // SAFETY: `want` holds only CR4 feature bits the BSP already runs
+        // with on identical hardware (PGE, OSFXSR, OSXMMEXCPT, UMIP,
+        // FSGSBASE); setting them in Ring 0 changes no memory mapping.
+        unsafe {
+            let cr4: u64;
+            asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            asm!("mov cr4, {}", in(reg) cr4 | want, options(nostack, preserves_flags));
+        }
         crate::trap::ap_load_tables();
         crate::xstate::init_cpu(false);
         crate::debugreg::init_cpu(false);
@@ -155,6 +164,12 @@ mod imp {
     }
 
     static AP_LAPIC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    /// BSP CR4 feature bits every AP must replay: the trampoline sets only
+    /// PAE, and without OSFXSR/OSXMMEXCPT any user SSE instruction on an AP
+    /// raises #UD. PGE/UMIP/FSGSBASE keep the CPUs identical. (OSXSAVE is
+    /// set by `xstate::init_cpu`, SMEP/SMAP by `uaccess`, PCIDE by paging.)
+    static AP_CR4: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    const AP_CR4_INHERIT: u64 = (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 16);
     static X2APIC_BSP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     /// Pages per AP stack.
     const AP_STACK_PAGES: u64 = 4;
@@ -175,10 +190,13 @@ mod imp {
         // Kernel GS invariant on the BSP before any AP can send it an NMI.
         crate::syscall::x86_64::install_entry_cpu();
         let cr3: u64;
-        // SAFETY: Reading CR3 in Ring 0 is always valid.
+        let bsp_cr4: u64;
+        // SAFETY: Reading CR3/CR4 in Ring 0 is always valid.
         unsafe {
             asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+            asm!("mov {}, cr4", out(reg) bsp_cr4, options(nomem, nostack));
         }
+        AP_CR4.store(bsp_cr4 & AP_CR4_INHERIT, Ordering::Release);
 
         // Refuse to start APs if CR3 does not fit the 32-bit mailbox slot
         // (the real-mode trampoline loads CR3 with a 32-bit `mov`).

@@ -306,6 +306,31 @@ pub type PreemptHook = fn(&UserRegs) -> Option<(UserRegs, u64)>;
 /// next one to run, or `None` to end the whole user entry.
 pub type UserFaultHook = fn(i32) -> Option<(UserRegs, u64)>;
 
+/// A synchronous Ring 3 CPU fault, already mapped to its Linux signal
+/// (`force_sig_fault` arguments plus the `sigcontext` trapno/err/cr2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserFault {
+    pub sig: i32,
+    pub code: i32,
+    pub addr: u64,
+    pub trapno: u64,
+    pub err: u64,
+    pub cr2: u64,
+}
+
+/// Synchronous-fault delivery hook: given the fault and the full faulting
+/// image (`iret` set), return the registers to resume the same task in its
+/// handler, or `None` for the default action (the `UserFaultHook` kill).
+pub type UserSignalHook = fn(&UserFault, &UserRegs) -> Option<UserRegs>;
+
+/// Register (or clear) the synchronous user-fault signal delivery hook.
+pub fn set_user_signal_hook(hook: Option<UserSignalHook>) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    x86_64::set_user_signal_hook(hook);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = hook;
+}
+
 /// Register (or clear) the fatal user-trap hook.
 pub fn set_user_fault_hook(hook: Option<UserFaultHook>) {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -1126,8 +1151,20 @@ pub(crate) mod x86_64 {
         }
         // SAFETY: stored from a valid `PreemptHook` by `set_preempt_hook`.
         let hook: PreemptHook = unsafe { core::mem::transmute(ptr) };
+        let mut cur = capture_user_image(frame);
+        // Soft-float kernel: the live FPU still holds the interrupted state.
+        save_live_fx(&mut cur.fx_state);
+        let Some((next, pml4)) = hook(&cur) else {
+            return;
+        };
+        load_next_image(frame, &next, pml4);
+    }
+
+    /// The full interrupted Ring 3 image of a GPR-saving trap entry, minus
+    /// the FP state (the caller saves the live FPU when it needs it).
+    fn capture_user_image(frame: &PreemptFrame) -> UserRegs {
         let g = frame.g;
-        let mut cur = UserRegs {
+        UserRegs {
             r15: g.r15,
             r14: g.r14,
             r13: g.r13,
@@ -1153,13 +1190,66 @@ pub(crate) mod x86_64 {
             user_r11: g.r11,
             iret: true,
             fx_state: FxState::new(),
+        }
+    }
+
+    static USER_SIGNAL_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn set_user_signal_hook(hook: Option<UserSignalHook>) {
+        USER_SIGNAL_HOOK.store(hook.map_or(0, |h| h as usize), Ordering::Release);
+    }
+
+    /// Synchronous Ring 3 fault (`frame` = every GPR + iret frame, IF clear),
+    /// entered from the trap stubs' user path. A resolved page fault returns
+    /// to retry; otherwise the kernel hook may redirect this task into its
+    /// signal handler, else the task gets the signal's default action.
+    /// `fx` is the stub's FXSAVE of the interrupted Ring 3 x87/SSE state (live
+    /// registers hold a reset image). Returns 1 when a new user image with
+    /// its own FP state was loaded (the stub must not restore `fx`), else 0.
+    pub(crate) extern "sysv64" fn user_trap(
+        frame: &mut PreemptFrame,
+        vector: u64,
+        err: u64,
+        fx: *const u8,
+    ) -> u64 {
+        let vector = vector as u8;
+        // SAFETY: the stub passes its own 16-byte aligned 512-byte FXSAVE
+        // area, live and unaliased for this call.
+        let fx_img: &[u8; 512] = unsafe { &*fx.cast::<[u8; 512]>() };
+        let Some(fault) = crate::trap::user_trap_fault(vector, err, frame.rip, fx_img) else {
+            return 0; // demand-paged / CoW fault resolved: retry the instruction
         };
-        // Soft-float kernel: the live FPU still holds the interrupted state.
-        save_live_fx(&mut cur.fx_state);
-        let Some((next, pml4)) = hook(&cur) else {
-            return;
-        };
-        load_next_image(frame, &next, pml4);
+        let code = crate::trap::user_fault_exit_code();
+        if code == 0 {
+            crate::trap::fatal_exception(vector, err, frame.rip, frame.rsp);
+        }
+        crate::kprintln!(
+            "[rust-kernel] user {} err={err:#x} rip={:#x} addr={:#x}: signo={} si_code={:#x}",
+            crate::trap::exception_name(vector),
+            frame.rip,
+            fault.addr,
+            fault.sig,
+            fault.code
+        );
+        let ptr = USER_SIGNAL_HOOK.load(Ordering::Acquire);
+        if ptr != 0 {
+            // SAFETY: stored from a valid `UserSignalHook` by `set_user_signal_hook`.
+            let hook: UserSignalHook = unsafe { core::mem::transmute(ptr) };
+            // SAFETY: `fx` is the stub's 16-byte aligned 512-byte FXSAVE of
+            // valid user state; restoring it lets XSAVE capture x87/SSE plus
+            // the untouched AVX upper state in one image.
+            unsafe {
+                asm!("fxrstor64 [{}]", in(reg) fx, options(nostack, preserves_flags, readonly))
+            };
+            let mut cur = capture_user_image(frame);
+            save_live_fx(&mut cur.fx_state);
+            if let Some(next) = hook(&fault, &cur) {
+                load_next_image(frame, &next, crate::paging::active_pml4());
+                return 1;
+            }
+        }
+        kill_current_from_trap(fault.sig);
+        terminate_user_from_trap(code);
     }
 
     /// Make `frame` resume `next` in `pml4`: CR3, FP/AVX, FS.base, every GPR.

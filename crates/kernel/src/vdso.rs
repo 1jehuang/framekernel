@@ -62,7 +62,6 @@ pub fn init(user_clock_offset_ns: u64) {
     ) else {
         return;
     };
-    hal::mm::zero_frame(&t);
     if hal::mm::write_frame(&t, 0, IMAGE).is_err() {
         return;
     }

@@ -13,7 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -292,6 +295,50 @@ int main(int argc, char **argv) {
         CHECK(54, fd >= 0 && write(fd, "max\n", 4) == 4);
         close(fd);
         printf("memcg_accept: pids.max fork/thread/fork-bomb charging ok\n");
+    }
+    /* fs.file-max: tenant kernel objects (pipes, eventfds, sockets) are
+     * charged at creation (ENFILE at the limit) and released on close/exit.
+     * Only where the tenant may set its own limit (rust-kernel). */
+    int fm = open("/proc/sys/fs/file-max", O_WRONLY);
+    if (fm >= 0) {
+        char nr[64];
+        long a0 = read_long("/proc/sys/fs/file-nr");
+        CHECK(60, a0 >= 0);
+        char lim[32];
+        snprintf(lim, sizeof lim, "%ld\n", a0 + 10);
+        CHECK(61, write(fm, lim, strlen(lim)) == (ssize_t)strlen(lim));
+        close(fm);
+        int p[8][2], np = 0;
+        while (np < 8 && pipe(p[np]) == 0) np++;
+        CHECK(62, np == 5 && errno == ENFILE);
+        CHECK(63, read_long("/proc/sys/fs/file-nr") == a0 + 10);
+        int sv[2];
+        CHECK(64, eventfd(0, 0) < 0 && errno == ENFILE);
+        CHECK(64, socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0 && errno == ENFILE);
+        CHECK(64, socket(AF_INET, SOCK_STREAM, 0) < 0 && errno == ENFILE);
+        /* A dup shares the object: no new charge. */
+        int d = dup(p[0][0]);
+        CHECK(65, d >= 0 && read_long("/proc/sys/fs/file-nr") == a0 + 10);
+        close(d);
+        for (int i = 0; i < np; i++) { close(p[i][0]); close(p[i][1]); }
+        CHECK(66, read_long("/proc/sys/fs/file-nr") == a0);
+        /* A child's objects die with it (exit releases every charge). */
+        pid_t c = fork();
+        CHECK(67, c >= 0);
+        if (c == 0) {
+            int q[2];
+            for (int i = 0; i < 4; i++) if (pipe(q) != 0) _exit(1);
+            _exit(read_long("/proc/sys/fs/file-nr") == a0 + 8 ? 0 : 2);
+        }
+        int cst;
+        CHECK(67, waitpid(c, &cst, 0) == c && WIFEXITED(cst) && WEXITSTATUS(cst) == 0);
+        CHECK(68, read_long("/proc/sys/fs/file-nr") == a0);
+        /* The tenant cannot lift the control-plane ceiling. */
+        fm = open("/proc/sys/fs/file-max", O_WRONLY);
+        CHECK(69, fm >= 0 && write(fm, "100000000\n", 10) == 10);
+        close(fm);
+        CHECK(69, read_text("/proc/sys/fs/file-max", nr, sizeof nr) == 0 && atol(nr) < 100000000 && atol(nr) > a0);
+        printf("memcg_accept: fs.file-max kernel-object charging ok (ENFILE, dup, close, exit)\n");
     }
     printf("memcg_accept: memory.max OOM kill (fault, read, write, quota), uncharge, parsing ok (oom_kill=%ld)\n",
            oom_kills());

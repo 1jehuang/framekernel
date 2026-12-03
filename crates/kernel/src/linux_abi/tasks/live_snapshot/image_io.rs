@@ -502,6 +502,7 @@ fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
                     readers: Arc::downgrade(&token),
                     read_nonblocking: flag(a)?,
                     write_nonblocking: flag(bb)?,
+                    _kobj: crate::linux_abi::KOBJS.charge_forced(2),
                 }));
                 Obj::Pipe(buf, token)
             }
@@ -511,6 +512,7 @@ fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
                     count: a,
                     semaphore: flag(bb)?,
                     nonblocking: flag(c)?,
+                    _kobj: crate::linux_abi::KOBJS.charge_forced(1),
                 })))
             }
             _ => return None,
@@ -856,11 +858,9 @@ fn build_space(img: &SnapImage, pi: &ProcImage, files: &[FileRef]) -> Result<u64
             built = Err(-ENOMEM);
             break;
         };
-        match img.body(body) {
-            Some(data) => {
-                let _ = mm::write_frame(&frame, 0, data);
-            }
-            None => mm::zero_frame(&frame),
+        // HAL frames arrive zeroed: only data pages need writing.
+        if let Some(data) = img.body(body) {
+            let _ = mm::write_frame(&frame, 0, data);
         }
         if matches!(body, PageBody::Data(_)) {
             crate::stats::add(crate::stats::Ctr::CopyBytes, PAGE_SIZE);

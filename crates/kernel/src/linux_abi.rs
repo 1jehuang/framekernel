@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use hal::mm::{self, SpinLock};
 use hal::paging::{self, PageFlags};
 use hal::syscall::{self, SyscallAction, SyscallArgs};
-use hal::{uaccess, PAGE_SIZE};
+use hal::{PAGE_SIZE, uaccess};
 
 use crate::filedata::FileData;
 use crate::rng::SandboxRng;
@@ -139,6 +139,21 @@ const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
+
+/// `st_mode` of a regular file. The CoW VFS keeps no permission bits yet
+/// (chmod is accepted as a no-op), so executability follows content the way
+/// execve already does: ELF images and `#!` scripts report 0755, everything
+/// else 0644. git's helper lookup (is_executable: S_ISREG + S_IXUSR) and
+/// shells' PATH search depend on the bit.
+fn reg_mode(d: &crate::filedata::FileData) -> u32 {
+    let mut magic = [0u8; 4];
+    let n = d.read_at(0, &mut magic);
+    if (n == 4 && magic == *b"\x7fELF") || (n >= 2 && magic[..2] == *b"#!") {
+        0o100755
+    } else {
+        0o100644
+    }
+}
 const SYS_UNLINKAT: u64 = 263;
 const SYS_SYMLINKAT: u64 = 266;
 const SYS_READLINKAT: u64 = 267;
@@ -179,6 +194,8 @@ const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 const EOPNOTSUPP: i64 = 95;
 const EMFILE: i64 = 24;
+/// Tenant `fs.file-max` reached (Linux: system file table full).
+const ENFILE: i64 = 23;
 const ENOTTY: i64 = 25;
 const EPIPE: i64 = 32;
 const ESPIPE: i64 = 29;
@@ -223,6 +240,8 @@ struct EventCounter {
     count: u64,
     semaphore: bool,
     nonblocking: bool,
+    /// Its `fs.file-max` charge, released when the counter drops.
+    _kobj: crate::quota::KObj,
 }
 
 /// Linux default pipe capacity (16 pages); a blocking writer waits for room.
@@ -248,6 +267,8 @@ struct PipeBuf {
     readers: alloc::sync::Weak<()>,
     read_nonblocking: bool,
     write_nonblocking: bool,
+    /// Its `fs.file-max` charge (2: a read and a write file).
+    _kobj: crate::quota::KObj,
 }
 
 const PACKET_MAX: usize = 4096;
@@ -333,6 +354,9 @@ struct Link {
     rx_eof: Arc<core::sync::atomic::AtomicBool>,
     /// The peer's `rx_eof`: set by our SHUT_WR (and the peer's SHUT_RD).
     tx_eof: Arc<core::sync::atomic::AtomicBool>,
+    /// This end's `fs.file-max` charge (set by the creating syscall; the
+    /// link lives exactly as long as the socket end).
+    kobj: Option<crate::quota::KObj>,
 }
 
 impl Link {
@@ -341,6 +365,7 @@ impl Link {
             peer,
             rx_eof: Arc::default(),
             tx_eof: Arc::default(),
+            kobj: None,
         }))
     }
 
@@ -363,11 +388,13 @@ impl Link {
             peer: a_peer,
             rx_eof: x.clone(),
             tx_eof: y.clone(),
+            kobj: None,
         };
         let b = Link {
             peer: b_peer,
             rx_eof: y,
             tx_eof: x,
+            kobj: None,
         };
         (a, b)
     }
@@ -921,6 +948,13 @@ impl ProcessContext {
                 }
             }
         }
+        // Nothing ready: leave the caller's sets intact. A blocking select
+        // re-runs this handler on wake, and it must still see the fds the
+        // caller asked about. `select_zero_sets` clears them only when
+        // select really returns 0 (timeout), as Linux does.
+        if ready == 0 {
+            return 0;
+        }
         for (set, ptr) in out.iter().zip([rd, wr, ex]) {
             if ptr != 0 {
                 if let Err(e) = self.copy_out(ptr, &set[..len]) {
@@ -1005,6 +1039,7 @@ impl ProcessContext {
                                     readers: Arc::downgrade(&token),
                                     read_nonblocking: o.read_nonblocking,
                                     write_nonblocking: o.write_nonblocking,
+                                    _kobj: KOBJS.charge_forced(2),
                                 }));
                                 (buf, token)
                             })
@@ -1033,9 +1068,11 @@ impl ProcessContext {
                             }
                             _ => alloc::sync::Weak::new(),
                         };
+                        let link = Link::new(peer);
+                        link.lock().kobj = Some(KOBJS.charge_forced(1));
                         FdEntry::Local(LocalSocket {
                             inbox,
-                            link: Link::new(peer),
+                            link,
                             stream: s.stream,
                             nonblocking: Arc::new(core::sync::atomic::AtomicBool::new(
                                 s.nonblocking.load(core::sync::atomic::Ordering::Relaxed),
@@ -1059,6 +1096,7 @@ impl ProcessContext {
                                     count: e.count,
                                     semaphore: e.semaphore,
                                     nonblocking: e.nonblocking,
+                                    _kobj: KOBJS.charge_forced(1),
                                 }))
                             })
                             .clone(),
@@ -1132,6 +1170,7 @@ impl ProcessContext {
 
     /// Create an in-kernel pipe pair, returning `(read_fd, write_fd)`.
     pub fn create_pipe(&mut self) -> Result<(usize, usize), i64> {
+        let kobj = KOBJS.charge(2).map_err(|_| -ENFILE)?;
         let token = Arc::new(());
         let pipe = Arc::new(SpinLock::new(PipeBuf {
             data: VecDeque::new(),
@@ -1139,6 +1178,7 @@ impl ProcessContext {
             readers: Arc::downgrade(&token),
             read_nonblocking: false,
             write_nonblocking: false,
+            _kobj: kobj,
         }));
         let rfd = self.alloc_fd(FdEntry::PipeRead(PipeReader(Arc::clone(&pipe), token)))?;
         match self.alloc_fd(FdEntry::PipeWrite(pipe)) {
@@ -1361,6 +1401,13 @@ impl ProcessContext {
     /// Write `src` at `offset` of regular file `path` through the write-back
     /// buffer, enforcing the VFS delta quota before growing. Returns the end offset.
     fn buffered_write(&mut self, path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
+        if path == FILE_MAX_PATH {
+            let s = core::str::from_utf8(src).map_err(|_| -EINVAL)?;
+            let n: u64 = s.trim().parse().map_err(|_| -EINVAL)?;
+            // The tenant may lower its own limit, never lift the ceiling.
+            KOBJS.set_max(n.min(FILE_MAX));
+            return offset.checked_add(src.len()).ok_or(-EINVAL);
+        }
         if path == PIDS_MAX_PATH {
             let n = parse_pids_max(src).ok_or(-EINVAL)?;
             // The tenant's own value; the control-plane ceiling still holds.
@@ -1412,7 +1459,7 @@ impl ProcessContext {
         user_ptr: u64,
         len: usize,
     ) -> Result<usize, i64> {
-        if path == MEMORY_MAX_PATH || path == PIDS_MAX_PATH {
+        if path == MEMORY_MAX_PATH || path == PIDS_MAX_PATH || path == FILE_MAX_PATH {
             // Control file: tiny write, parse it instead of buffering.
             let mut kbuf = [0u8; 32];
             let src = kbuf.get_mut(..len).ok_or(-EINVAL)?;
@@ -1678,7 +1725,9 @@ impl ProcessContext {
                 self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32, args.a4)
             }
             // epoll_pwait: the sigmask (a5) is not applied during the wait.
-            SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => self.sys_epoll_wait(args.a1 as usize, args.a2, args.a3 as usize),
+            SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
+                self.sys_epoll_wait(args.a1 as usize, args.a2, args.a3 as usize)
+            }
             SYS_UNAME => self.sys_uname(args.a1),
             SYS_TRUNCATE => self.sys_truncate(args.a1, args.a2 as usize),
             SYS_FTRUNCATE => self.sys_ftruncate(args.a1 as usize, args.a2 as usize),
@@ -1757,8 +1806,14 @@ impl ProcessContext {
                     args.nr,
                     435 | 232 | 9 | 10 | 12 | 21 | 257 | 262 | 5 | 13 | 14 | 102 | 104 | 107 | 108
                 )
+                || (self.pid as u64 != tasks::DUMP_SKIP.load(Relaxed)
+                    && tasks::DUMP_TRACE.load(Relaxed) > 0)
             {
-                T.fetch_sub(1, Relaxed);
+                if T.load(Relaxed) > 0 {
+                    T.fetch_sub(1, Relaxed);
+                } else {
+                    tasks::DUMP_TRACE.fetch_sub(1, Relaxed);
+                }
                 hal::kprintln!(
                     "[jtrace] pid={} tid={} nr={} a1={:#x} a2={:#x} a3={:#x} ret={}",
                     self.pid,
@@ -2273,7 +2328,6 @@ impl ProcessContext {
             let Ok(frame) = mm::alloc_frame_charged() else {
                 return self.brk_cur as i64;
             };
-            mm::zero_frame(&frame);
             // map_4k consumes the frame and frees it on error.
             if paging::map_4k(page, frame, PageFlags::USER_RW).is_err() {
                 return self.brk_cur as i64;
@@ -2943,10 +2997,14 @@ impl ProcessContext {
         if flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | O_CLOEXEC) != 0 {
             return -EINVAL;
         }
+        let Ok(kobj) = KOBJS.charge(1) else {
+            return -ENFILE;
+        };
         let ev = EventCounter {
             count: initval & 0xffff_ffff,
             semaphore: flags & EFD_SEMAPHORE != 0,
             nonblocking: flags & EFD_NONBLOCK != 0,
+            _kobj: kobj,
         };
         match self.alloc_fd(FdEntry::EventFd(Arc::new(SpinLock::new(ev)))) {
             Ok(fd) => {
@@ -3400,7 +3458,9 @@ impl ProcessContext {
         } else if sock {
             0o140755 // S_IFSOCK
         } else {
-            0o100644
+            self.file_data("/", &norm)
+                .map(|d| reg_mode(&d))
+                .unwrap_or(0o100644) as u16
         };
         stx[28..30].copy_from_slice(&mode.to_le_bytes());
         stx[32..40].copy_from_slice(&path_ino(&norm).to_le_bytes());
@@ -3468,7 +3528,7 @@ impl ProcessContext {
                 Err(e) => return e.to_errno(),
             };
             // Linux x86_64 `struct stat` is 144 bytes; st_mode @ offset 24, st_size @ offset 48.
-            let mode: u32 = 0o100644; // S_IFREG | 0644
+            let mode: u32 = reg_mode(&data);
             st[24..28].copy_from_slice(&mode.to_le_bytes());
             st[48..56].copy_from_slice(&(data.len() as i64).to_le_bytes());
         }
@@ -3509,7 +3569,13 @@ impl ProcessContext {
                     self.file_data("/", path).map(|d| d.len()).unwrap_or(0) as i64
                 };
                 let ino = path_ino(path);
-                let mode: u32 = if is_dir { 0o040755 } else { 0o100644 }; // S_IFDIR or S_IFREG
+                let mode: u32 = if is_dir {
+                    0o040755
+                } else {
+                    self.file_data("/", path)
+                        .map(|d| reg_mode(&d))
+                        .unwrap_or(0o100644)
+                };
                 st[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
                 st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
                 st[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
@@ -4129,10 +4195,14 @@ impl ProcessContext {
         stream: bool,
         nonblock: bool,
     ) -> Result<(usize, usize), i64> {
+        let ka = KOBJS.charge(1).map_err(|_| -ENFILE)?;
+        let kb = KOBJS.charge(1).map_err(|_| -ENFILE)?;
         let nb = || Arc::new(core::sync::atomic::AtomicBool::new(nonblock));
         let a = Arc::new(SpinLock::new(VecDeque::new()));
         let b = Arc::new(SpinLock::new(VecDeque::new()));
         let (la, lb) = Link::pair(Arc::downgrade(&b), Arc::downgrade(&a));
+        la.lock().kobj = Some(ka);
+        lb.lock().kobj = Some(kb);
         let first = self.alloc_fd(FdEntry::Local(LocalSocket {
             inbox: a.clone(),
             link: la,
@@ -4707,9 +4777,9 @@ mod unix_sys;
 pub(crate) use inet_sys::attach_external as attach_external_nic;
 pub(crate) use inet_sys::external_dns;
 pub(crate) use inet_sys::nic_poll_arms;
+pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
 pub(crate) use tasks::{idle_spins, idle_wakes};
 pub use tasks::{preempt_hook, sched_counters};
-pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
 
 /// The process running on each CPU (SMP: indexed by `hal::percpu::cpu_id`).
 static CURRENT_PROCS: [SpinLock<Option<ProcessContext>>; hal::percpu::MAX_CPUS] =
@@ -4808,13 +4878,9 @@ fn copy_file_page(frame: &mm::PhysFrame, data: &FileData, file_pos: usize) -> us
     done
 }
 
-/// Fill a fresh `frame` with file page `file_pos` of `data`, zeroing any
-/// part past EOF.
+/// Fill a fresh (HAL-zeroed) `frame` with file page `file_pos` of `data`;
+/// the part past EOF stays zero.
 fn fill_file_frame(frame: &mm::PhysFrame, data: &FileData, file_pos: usize) {
-    if data.len().saturating_sub(file_pos) < PAGE_SIZE as usize {
-        mm::zero_frame(frame);
-        crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
-    }
     copy_file_page(frame, data, file_pos);
 }
 
@@ -4892,6 +4958,35 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
         crate::stats::Fault::Failed
     };
     crate::stats::fault(kind, crate::stats::exit(frame));
+    #[cfg(feature = "jcode-workload")]
+    if !ok && (err & 1) == 0 {
+        if let Some(p) = cur_proc().lock().as_ref() {
+            let below = p
+                .vmas
+                .iter()
+                .filter(|v| v.start <= cr2)
+                .max_by_key(|v| v.start);
+            let above = p
+                .vmas
+                .iter()
+                .filter(|v| v.start > cr2)
+                .min_by_key(|v| v.start);
+            hal::kprintln!(
+                "[pf-diag] pid={} exe={} cr2={:#x} err={:#x} kind={} frames={:?} charge={:?} heap={} below={:x?} above={:x?} nvmas={}",
+                p.pid,
+                p.exe,
+                cr2,
+                err,
+                kind as u8,
+                mm::frame_stats(),
+                mm::charge_stats(),
+                mm::heap_in_use(),
+                below.map(|v| (v.start, v.end, v.flags.0)),
+                above.map(|v| (v.start, v.end, v.flags.0)),
+                p.vmas.len()
+            );
+        }
+    }
     if !ok && (err & 1) != 0 {
         if let Some(p) = cur_proc().lock().as_ref() {
             hal::kprintln!(
@@ -4988,6 +5083,21 @@ pub(crate) fn parse_pids_max(src: &[u8]) -> Option<u64> {
 
 /// `(pids.current, pids.max)` file text. The effective max is never above
 /// the control-plane ceiling, so it is always a number.
+/// Per-tenant ceiling on open kernel objects (`fs.file-max`).
+pub(crate) const FILE_MAX: u64 = 16384;
+pub(crate) const FILE_MAX_PATH: &str = "/proc/sys/fs/file-max";
+/// The tenant's kernel-object ledger: pipes, eventfds, AF_UNIX/AF_INET
+/// sockets hold a [`crate::quota::KObj`] for their lifetime (`ENFILE`).
+pub(crate) static KOBJS: crate::quota::ObjLedger = crate::quota::ObjLedger::new(FILE_MAX);
+
+/// `/proc/sys/fs/file-nr` (allocated, free, max) and `file-max` text.
+pub(crate) fn render_file_nr() -> (String, String) {
+    (
+        alloc::format!("{}\t0\t{}\n", KOBJS.used(), KOBJS.max()),
+        alloc::format!("{}\n", KOBJS.max()),
+    )
+}
+
 pub(crate) fn render_pids() -> (String, String) {
     let (cur, max) = tasks::pids_stats();
     (alloc::format!("{}\n", cur), alloc::format!("{}\n", max))
@@ -5204,7 +5314,6 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
         Ok(f) => f,
         Err(e) => return (false, memcg_fault(e)),
     };
-    mm::zero_frame(&frame);
     crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
     if let Some(ref data) = vma.file_data {
         let file_pos = (vma.file_off + (page - vma.start)) as usize;
@@ -5425,7 +5534,11 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             #[cfg(feature = "jcode-workload")]
             if retry_read {
                 static R: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-                if R.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % (1 << 20) < 4 {
+                let n = R.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if n == 1 << 26 {
+                    tasks::debug_dump(proc);
+                }
+                if n % (1 << 20) < 4 {
                     hal::kprintln!(
                         "[jcode-retry] nr={} a1={:#x} tid={} runnable={}",
                         args.nr,
@@ -5589,7 +5702,11 @@ fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
             // Linux: valid clocks without an nsleep op (THREAD_CPUTIME,
             // MONOTONIC_RAW, *_COARSE) fail EOPNOTSUPP; unknown ids EINVAL.
             if args.nr == SYS_CLOCK_NANOSLEEP && !matches!(args.a1, 0 | 1 | 7) {
-                let e = if matches!(args.a1, 3..=6) { EOPNOTSUPP } else { EINVAL };
+                let e = if matches!(args.a1, 3..=6) {
+                    EOPNOTSUPP
+                } else {
+                    EINVAL
+                };
                 return Some(SyscallAction::Return(-e));
             }
             let ns = match timespec_ns(ptr) {
@@ -5683,6 +5800,9 @@ fn blocking_epilogue(args: &SyscallArgs, action: SyscallAction) -> SyscallAction
             .lock()
             .as_mut()
             .and_then(|p| p.task.wait_deadline.take());
+        if ret == 0 {
+            select_zero_sets(args);
+        }
         select_remaining(args, d);
         return action;
     }
@@ -5691,10 +5811,30 @@ fn blocking_epilogue(args: &SyscallArgs, action: SyscallAction) -> SyscallAction
             .unwrap_or_else(|| tasks::block_and_retry(args.nr, &[tasks::IO], d)),
         Some(Err(())) => {
             // Deadline passed with nothing ready: `select` reports 0 left.
+            select_zero_sets(args);
             select_remaining(args, Some(0));
             action
         }
         _ => action,
+    }
+}
+
+/// A `select`/`pselect6` that returns 0 clears every fd_set it was given.
+/// `sys_select` leaves them alone while nothing is ready so a blocked
+/// retry still sees the caller's request.
+fn select_zero_sets(args: &SyscallArgs) {
+    if !matches!(args.nr, SYS_SELECT | SYS_PSELECT6) {
+        return;
+    }
+    let Ok(n) = crate::timedwait::select_nfds(args.a1 as i64, MAX_FDS) else {
+        return;
+    };
+    let zero = [0u8; MAX_FDS / 8 + 8];
+    let len = crate::timedwait::fdset_bytes(n);
+    for ptr in [args.a2, args.a3, args.a4] {
+        if ptr != 0 {
+            let _ = copy_out_current(ptr, &zero[..len]);
+        }
     }
 }
 
@@ -5754,6 +5894,71 @@ pub fn user_fault_hook(sig: i32) -> Option<(hal::syscall::UserRegs, u64)> {
         _ => None,
     }
 }
+/// `hal` synchronous-fault hook (Linux `force_sig_fault`): if the task has
+/// a handler for the fault signal and does not block it, build an
+/// `rt_sigframe` (siginfo si_code/si_addr, sigcontext trapno/err/cr2, full
+/// interrupted GPR + FP image) and return the handler entry registers.
+/// Otherwise reset a blocked/ignored disposition to SIG_DFL and return
+/// `None`, so `user_fault_hook` applies the default (fatal) action.
+pub fn user_signal_hook(
+    f: &hal::syscall::UserFault,
+    regs: &hal::syscall::UserRegs,
+) -> Option<hal::syscall::UserRegs> {
+    let sig = f.sig as u64;
+    if !(1..=64).contains(&sig) {
+        return None;
+    }
+    let mut guard = cur_proc().lock();
+    let proc = guard.as_mut()?;
+    // A #PF at cgroup memory.max is a memcg OOM kill, never a catchable SIGSEGV.
+    if proc.memcg_oom.load(core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let bit = signal::sigbit(sig);
+    let act = proc.sigact[sig as usize - 1];
+    let force_default = |proc: &mut ProcessContext| {
+        proc.sigact[sig as usize - 1] = signal::SigAction::default();
+        proc.sig_blocked &= !bit;
+    };
+    if !signal::fault_uses_handler(act.handler, proc.sig_blocked, sig) {
+        force_default(proc);
+        return None;
+    }
+    let (fp_img, fp_len) = regs.fx_state.to_sigframe();
+    let (frame, fp) = signal::frame_layout(regs.rsp, fp_len as u64);
+    let old_mask = proc.sig_blocked;
+    let info = signal::fault_siginfo(f);
+    let mut bytes = signal::build_frame(regs, act.restorer, fp, fp_len > 512, old_mask, &info);
+    signal::set_fault_context(&mut bytes, f);
+    let ok = act.flags & signal::SA_RESTORER != 0
+        && proc.copy_out(fp, &fp_img[..fp_len]).is_ok()
+        && proc.copy_out(frame, &bytes).is_ok();
+    if !ok {
+        // Linux: an unwritable frame is a forced (uncatchable) SIGSEGV.
+        force_default(proc);
+        return None;
+    }
+    let mut block = act.mask;
+    if act.flags & signal::SA_NODEFER == 0 {
+        block |= bit;
+    }
+    proc.sig_blocked = (old_mask | block) & !signal::UNBLOCKABLE;
+    if act.flags & signal::SA_RESETHAND != 0 {
+        proc.sigact[sig as usize - 1] = signal::SigAction::default();
+    }
+    let mut h = *regs;
+    h.rcx = act.handler;
+    h.rsp = frame;
+    h.rdi = sig;
+    h.rsi = frame + signal::INFO_OFF;
+    h.rdx = frame + signal::UC_OFF;
+    h.rax = 0;
+    h.r11 &= !(1 << 10 | 1 << 8 | 1 << 18); // clear DF, TF, AC
+    h.iret = false;
+    h.fx_state = hal::syscall::FxState::new();
+    Some(h)
+}
+
 const SIGKILL: u64 = 9;
 const SIGSTOP: u64 = 19;
 
@@ -6008,7 +6213,7 @@ fn raise_alarm(p: &mut ProcessContext) {
 /// the unslept time in `*rem` (relative sleeps), or a transparent restart
 /// (untimed futex under SA_RESTART). `None` means block as usual.
 pub(super) fn signal_interrupt(args: &SyscallArgs, timed: bool) -> Option<SyscallAction> {
-    use crate::timedwait::{on_signal, OnSignal};
+    use crate::timedwait::{OnSignal, on_signal};
     let mut guard = cur_proc().lock();
     let proc = guard.as_mut()?;
     raise_alarm(proc);

@@ -82,13 +82,16 @@ pub(crate) struct InetFile {
     /// Bytes of the current blocking stream send already queued: the call
     /// restarts until all of it is sent (Linux blocks the whole `send`).
     wr_done: SpinLock<usize>,
+    /// Its `fs.file-max` charge.
+    _kobj: crate::quota::KObj,
 }
 
 impl InetFile {
-    fn new(s: Sock) -> Arc<Self> {
+    fn new(s: Sock, kobj: crate::quota::KObj) -> Arc<Self> {
         Arc::new(Self {
             sock: SpinLock::new(s),
             wr_done: SpinLock::new(0),
+            _kobj: kobj,
         })
     }
 }
@@ -205,9 +208,12 @@ impl ProcessContext {
             (1 | 2, _) => return EPROTONOSUPPORT,
             _ => return -94, // ESOCKTNOSUPPORT
         };
+        let Ok(kobj) = super::KOBJS.charge(1) else {
+            return -super::ENFILE;
+        };
         let mut s = Sock::new(kind);
         s.nonblocking = ty & SOCK_NONBLOCK != 0;
-        let f = InetFile::new(s);
+        let f = InetFile::new(s, kobj);
         match self.alloc_fd(FdEntry::Socket(f)) {
             Ok(fd) => {
                 self.fd_cloexec[fd] = ty & SOCK_CLOEXEC != 0;
@@ -257,6 +263,10 @@ impl ProcessContext {
         if addr != 0 && !uaccess::is_valid_user_range(len_ptr, 4) {
             return -EFAULT;
         }
+        // Charged before dequeuing, so ENFILE leaves the connection queued.
+        let Ok(kobj) = super::KOBJS.charge(1) else {
+            return -super::ENFILE;
+        };
         let (mut c, peer) = {
             let mut s = f.sock.lock();
             if s.kind != Kind::Stream {
@@ -268,7 +278,7 @@ impl ProcessContext {
             }
         };
         c.nonblocking = flags & SOCK_NONBLOCK != 0;
-        let nf = InetFile::new(c);
+        let nf = InetFile::new(c, kobj);
         let nfd = match self.alloc_fd(FdEntry::Socket(nf)) {
             Ok(n) => n,
             Err(e) => return e, // dropping `nf` closes the connection

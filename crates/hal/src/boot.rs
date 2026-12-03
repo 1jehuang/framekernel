@@ -33,6 +33,9 @@ pub struct BootInfo {
     /// Where the snapshot sealing host key came from (the key itself lives in
     /// [`host_key`], never in `BootInfo`).
     pub host_key: HostKeySource,
+    /// Control-plane tenant memory quota (`RkMemMax`), applied at launch as
+    /// the parent cgroup's `memory.max`.
+    pub mem_quota: MemQuotaSource,
 }
 
 /// Provenance of the snapshot-image sealing host key.
@@ -46,6 +49,42 @@ pub enum HostKeySource {
     Rejected(&'static str),
 }
 
+/// Provenance of the control-plane tenant memory quota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemQuotaSource {
+    /// No `RkMemMax`: no control-plane quota.
+    None,
+    /// `RkMemMax` loaded: quota in 4 KiB frames.
+    Firmware(u64),
+    /// `RkMemMax` present but refused; no quota applied.
+    Rejected(&'static str),
+}
+
+/// UEFI variable attribute bits used by loader variables.
+pub const EFI_VARIABLE_BOOTSERVICE_ACCESS: u32 = 0x2;
+pub const EFI_VARIABLE_RUNTIME_ACCESS: u32 = 0x4;
+
+/// Validate a read of `RkMemMax` (8-byte little-endian byte count,
+/// boot-services-only) and convert it to whole frames, rounding down as
+/// cgroup v2 `memory.max` does. A runtime-visible variable is refused: a
+/// tenant could otherwise rewrite its own quota through the OS.
+pub fn parse_mem_quota(attrs: u32, data: &[u8]) -> MemQuotaSource {
+    if attrs & EFI_VARIABLE_RUNTIME_ACCESS != 0 {
+        return MemQuotaSource::Rejected("RkMemMax has RUNTIME_ACCESS");
+    }
+    if attrs & EFI_VARIABLE_BOOTSERVICE_ACCESS == 0 {
+        return MemQuotaSource::Rejected("RkMemMax lacks BOOTSERVICE_ACCESS");
+    }
+    let Ok(b) = <[u8; 8]>::try_from(data) else {
+        return MemQuotaSource::Rejected("RkMemMax is not 8 bytes");
+    };
+    let frames = u64::from_le_bytes(b) / PAGE_SIZE;
+    if frames == 0 {
+        return MemQuotaSource::Rejected("RkMemMax is below one page");
+    }
+    MemQuotaSource::Firmware(frames)
+}
+
 impl BootInfo {
     pub const fn empty() -> Self {
         Self {
@@ -54,6 +93,7 @@ impl BootInfo {
             total_usable_bytes: 0,
             rsdp_addr: None,
             host_key: HostKeySource::PerBoot,
+            mem_quota: MemQuotaSource::None,
         }
     }
 
@@ -174,6 +214,66 @@ pub mod host_key {
             assert!(!super::set(&k2));
             assert_eq!(super::take(), None);
             assert_eq!(super::slot_bytes(), [0u8; 32]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod mem_quota_tests {
+    use super::*;
+    const BS: u32 = EFI_VARIABLE_BOOTSERVICE_ACCESS | 0x1;
+
+    #[test]
+    fn mem_quota_parse() {
+        let v = (128u64 << 20).to_le_bytes();
+        assert_eq!(parse_mem_quota(BS, &v), MemQuotaSource::Firmware(32768));
+        // Rounds down to whole pages like cgroup memory.max.
+        assert_eq!(
+            parse_mem_quota(BS, &8191u64.to_le_bytes()),
+            MemQuotaSource::Firmware(1)
+        );
+        assert!(matches!(
+            parse_mem_quota(BS | EFI_VARIABLE_RUNTIME_ACCESS, &v),
+            MemQuotaSource::Rejected(_)
+        ));
+        assert!(matches!(
+            parse_mem_quota(0x1, &v),
+            MemQuotaSource::Rejected(_)
+        ));
+        assert!(matches!(
+            parse_mem_quota(BS, &v[..7]),
+            MemQuotaSource::Rejected(_)
+        ));
+        assert!(matches!(
+            parse_mem_quota(BS, &4095u64.to_le_bytes()),
+            MemQuotaSource::Rejected(_)
+        ));
+    }
+}
+
+/// `RkMemMax` is honoured only from a boot-services-only 8-byte variable and
+/// always yields a non-zero frame quota no larger than the byte count.
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod mem_quota_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_mem_quota_parse_sound() {
+        let attrs: u32 = kani::any();
+        let buf: [u8; 9] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        match parse_mem_quota(attrs, &buf[..len]) {
+            MemQuotaSource::Firmware(f) => {
+                assert!(attrs & EFI_VARIABLE_RUNTIME_ACCESS == 0);
+                assert!(attrs & EFI_VARIABLE_BOOTSERVICE_ACCESS != 0);
+                assert!(len == 8);
+                let bytes = u64::from_le_bytes(buf[..8].try_into().unwrap());
+                assert!(f >= 1 && f * PAGE_SIZE <= bytes && bytes - f * PAGE_SIZE < PAGE_SIZE);
+            }
+            MemQuotaSource::Rejected(_) => {}
+            MemQuotaSource::None => panic!("parse never reports absent"),
         }
     }
 }

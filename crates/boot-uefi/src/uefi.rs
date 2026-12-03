@@ -34,6 +34,19 @@ const RK_SNAP_KEY_NAME: [u16; 10] = [
     0,
 ];
 
+/// UCS-2 `RkMemMax\0`: control-plane tenant memory quota (8-byte LE bytes).
+const RK_MEM_MAX_NAME: [u16; 9] = [
+    b'R' as u16,
+    b'k' as u16,
+    b'M' as u16,
+    b'e' as u16,
+    b'm' as u16,
+    b'M' as u16,
+    b'a' as u16,
+    b'x' as u16,
+    0,
+];
+
 type GetVariableFn = unsafe extern "efiapi" fn(
     name: *const u16,
     guid: *const EfiGuid,
@@ -157,6 +170,37 @@ pub enum HostKey {
     Rejected(&'static str),
 }
 
+/// Read `RkMemMax` (8-byte LE byte count, BOOTSERVICE_ACCESS only); policy
+/// checks live in the pure `hal::boot::parse_mem_quota`.
+unsafe fn load_mem_quota(st: &EfiSystemTable) -> hal::boot::MemQuotaSource {
+    if st.runtime_services.is_null() {
+        return hal::boot::MemQuotaSource::None;
+    }
+    // SAFETY: runtime services table is valid while boot services are active.
+    let rt = unsafe { &*st.runtime_services };
+    let mut buf = [0u8; 16];
+    let mut size = buf.len();
+    let mut attrs = 0u32;
+    // SAFETY: valid NUL-terminated name, GUID, and out-pointers sized as passed.
+    let status = unsafe {
+        (rt.get_variable)(
+            RK_MEM_MAX_NAME.as_ptr(),
+            &RK_VENDOR_GUID,
+            &mut attrs,
+            &mut size,
+            buf.as_mut_ptr(),
+        )
+    };
+    const EFI_BUFFER_TOO_SMALL: EfiStatus = (1 << 63) | 5;
+    if status == EFI_BUFFER_TOO_SMALL {
+        hal::boot::MemQuotaSource::Rejected("RkMemMax is not 8 bytes")
+    } else if status != EFI_SUCCESS {
+        hal::boot::MemQuotaSource::None
+    } else {
+        hal::boot::parse_mem_quota(attrs, &buf[..size.min(buf.len())])
+    }
+}
+
 /// Read `RkSnapKey` (32 bytes, BOOTSERVICE_ACCESS only) into `hal::boot::host_key`
 /// and zeroize the firmware-facing buffer. A runtime-visible variable is rejected:
 /// it would stay readable after `ExitBootServices`.
@@ -238,6 +282,8 @@ pub unsafe fn exit_boot_services_and_collect_info(
         HostKey::Loaded => hal::boot::HostKeySource::Firmware,
         HostKey::Rejected(why) => hal::boot::HostKeySource::Rejected(why),
     };
+    // SAFETY: boot services are still active.
+    info.mem_quota = unsafe { load_mem_quota(st) };
 
     // Locate ACPI RSDP (prefer ACPI 2.0, fallback to 1.0).
     if !st.configuration_table.is_null() && st.number_of_table_entries > 0 {

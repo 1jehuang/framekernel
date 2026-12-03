@@ -307,6 +307,25 @@ impl<T> Drop for SpinLockGuard<'_, T> {
     }
 }
 
+impl<T> SpinLockGuard<'_, T> {
+    /// Release the lock while `f` runs (an idle wait other CPUs must be
+    /// able to interrupt with work), then reacquire it. The guarded data may
+    /// have changed when this returns.
+    pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        self.lock.locked.store(false, Ordering::Release);
+        let r = f();
+        while self
+            .lock
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        r
+    }
+}
+
 #[cfg(not(kani))]
 const MAX_RECYCLED_FRAMES: usize = 4096;
 #[cfg(kani)]
