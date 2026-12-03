@@ -27,7 +27,10 @@ boot() {
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$log" 2>&1
   local rc=$?
   set -e
-  if [[ $rc -ne 33 ]] || ! grep -aq "self-tests passed" "$log"; then
+  # KPTI must be live and its allowlist selftest must pass on both boot paths
+  # (BIOS takes the ELF linker-script section path, UEFI the PE header path).
+  if [[ $rc -ne 33 ]] || ! grep -aq "self-tests passed" "$log" \
+     || { [[ -z "${RK_NO_KPTI:-}" ]] && ! grep -aq "KPTI selftest ok" "$log"; }; then
     echo "FAIL: hybrid image $mode boot rc=$rc (log $log)" >&2; tail -n 20 "$log" >&2; exit 1
   fi
   echo "PASS: hybrid image boots under $mode ($(grep -ac '\[rust-kernel\]' "$log") kernel lines)"

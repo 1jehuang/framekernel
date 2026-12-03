@@ -1508,15 +1508,7 @@ mod x86_64 {
     /// `va`. `false`: not acknowledged, the reference is leaked (never freed
     /// while a stale TLB entry could still read it). chick owns hardening.
     pub(super) fn cow_break_commit(va: u64, old: u64) -> bool {
-        // The faulting CPU runs the broken root: only CPUs that may cache
-        // that root can hold the old read-only translation.
-        let root = read_cr3();
-        let flushed = if user_scope(va) {
-            crate::tlb::flush_page_root(va, root)
-        } else {
-            flush_tlb(va)
-        };
-        if flushed {
+        if flush_tlb(va) {
             mm::dealloc_frame(PhysFrame::from_cleared_leaf(old));
             true
         } else {
@@ -1527,14 +1519,9 @@ mod x86_64 {
 
     /// After a CoW fork marked the active parent's leaves read-only: every
     /// CPU must drop cached writable translations before the share is relied
-    /// on. `false` fails the fork. Scoped to CPUs that may cache `root`
-    /// (`tlb::rootset`); 0 / the kernel root falls back to every user CPU.
-    pub(super) fn cow_downgrade_flush(root: u64) -> bool {
-        let k = crate::tlb::kernel_root();
-        if root == 0 || k == 0 || root & ADDR_MASK == k {
-            return crate::tlb::flush_all_cpus_scoped(true);
-        }
-        crate::tlb::flush_root_cpus(root & ADDR_MASK)
+    /// on. `false` fails the fork. chick owns scoping this to the parent's CPUs.
+    pub(super) fn cow_downgrade_flush(_root: u64) -> bool {
+        crate::tlb::flush_all_cpus_scoped(true)
     }
 
     /// CoW-broken frames leaked because a TLB shootdown was not acknowledged.
@@ -2770,7 +2757,13 @@ pub fn selftest() -> Result<(), &'static str> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::selftest()?;
-        x86_64::kpti::selftest()
+        x86_64::kpti::selftest()?;
+        if x86_64::kpti::ON.load(core::sync::atomic::Ordering::Acquire) {
+            crate::kprintln!(
+                "[rust-kernel] KPTI selftest ok: shadow tables map only the entry allowlist; CR3 switch live"
+            );
+        }
+        Ok(())
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
