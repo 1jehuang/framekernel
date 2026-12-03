@@ -45,8 +45,6 @@ pub struct RunQueue {
     cpu_ns: BTreeMap<TaskKey, u64>,
     /// Per-CPU running task and the time it was dispatched.
     current: [Option<(TaskKey, u64)>; NCPU],
-    /// Tasks only CPU 0 may run (the session root resumes into its BSP caller).
-    bsp_only: Vec<TaskKey>,
 }
 
 /// CPUs the scheduler tracks (matches `hal::percpu::MAX_CPUS`).
@@ -72,17 +70,7 @@ impl RunQueue {
             blocked: BTreeMap::new(),
             cpu_ns: BTreeMap::new(),
             current: [None; NCPU],
-            bsp_only: Vec::new(),
         }
-    }
-
-    /// Forget every task, in place (no by-value per-CPU table on the stack).
-    pub fn reset(&mut self) {
-        self.ready.clear();
-        self.blocked.clear();
-        self.cpu_ns.clear();
-        self.current.fill(None);
-        self.bsp_only.clear();
     }
 
     /// Make a new or woken task runnable (idempotent).
@@ -157,7 +145,6 @@ impl RunQueue {
     pub fn remove(&mut self, t: TaskKey) {
         self.ready.retain(|x| *x != t);
         self.blocked.remove(&t);
-        self.bsp_only.retain(|x| *x != t);
         for c in self.current.iter_mut() {
             if c.map(|c| c.0) == Some(t) {
                 *c = None;
@@ -190,46 +177,9 @@ impl RunQueue {
     pub fn pick_next_on(&mut self, cpu: usize, now_ns: u64) -> Option<TaskKey> {
         self.expire(now_ns);
         self.put_current(cpu, now_ns);
-        let i = if cpu == 0 {
-            0
-        } else {
-            self.ready.iter().position(|t| !self.bsp_only.contains(t))?
-        };
-        let t = self.ready.remove(i)?;
+        let t = self.ready.pop_front()?;
         self.current[cpu] = Some((t, now_ns));
         Some(t)
-    }
-
-    /// Switch CPU `cpu` directly to runnable `t` (vfork child handoff).
-    pub fn run_on(&mut self, cpu: usize, t: TaskKey, now_ns: u64) {
-        self.put_current(cpu, now_ns);
-        self.blocked.remove(&t);
-        self.ready.retain(|x| *x != t);
-        self.current[cpu] = Some((t, now_ns));
-    }
-
-    /// Only CPU 0 may run `t` from now on.
-    pub fn pin_bsp(&mut self, t: TaskKey) {
-        if !self.bsp_only.contains(&t) {
-            self.bsp_only.push(t);
-        }
-    }
-
-    /// True if a CPU other than `cpu` is running a task.
-    pub fn running_elsewhere(&self, cpu: usize) -> bool {
-        self.current
-            .iter()
-            .enumerate()
-            .any(|(c, t)| c != cpu && t.is_some())
-    }
-
-    /// True if some queued task may run on CPU `cpu`.
-    pub fn has_work_for(&self, cpu: usize) -> bool {
-        if cpu == 0 {
-            !self.ready.is_empty()
-        } else {
-            self.ready.iter().any(|t| !self.bsp_only.contains(t))
-        }
     }
 
     /// Give up CPU `cpu` without picking (it goes idle); the task is
@@ -253,8 +203,8 @@ impl RunQueue {
     pub fn should_preempt_on(&mut self, cpu: usize, now_ns: u64) -> bool {
         self.expire(now_ns);
         match self.current[cpu] {
-            Some((_, since)) => self.has_work_for(cpu) && now_ns.saturating_sub(since) >= SLICE_NS,
-            None => self.has_work_for(cpu),
+            Some((_, since)) => !self.ready.is_empty() && now_ns.saturating_sub(since) >= SLICE_NS,
+            None => !self.ready.is_empty(),
         }
     }
 
@@ -403,27 +353,5 @@ mod tests {
         assert_eq!(rq.pick_next_on(0, 2 * SLICE_NS), Some((2, 0)));
         assert_eq!(rq.cpu_ns((1, 0)), 2 * SLICE_NS);
         assert_eq!(rq.cpu_ns((2, 0)), SLICE_NS);
-    }
-
-    #[test]
-    fn bsp_pinned_root_and_direct_handoff() {
-        let mut rq = RunQueue::new();
-        rq.enqueue((1, 0));
-        rq.pin_bsp((1, 0));
-        rq.enqueue((2, 0));
-        assert!(rq.has_work_for(1));
-        assert_eq!(rq.pick_next_on(1, 0), Some((2, 0)));
-        assert!(!rq.has_work_for(1));
-        assert_eq!(rq.pick_next_on(2, 0), None);
-        assert!(rq.running_elsewhere(0));
-        assert_eq!(rq.pick_next_on(0, 0), Some((1, 0)));
-        rq.block((3, 0), &[WaitOn::Sleep], None);
-        rq.run_on(1, (3, 0), 5);
-        assert_eq!(rq.current_on(1), Some((3, 0)));
-        assert_eq!(rq.runnable(), 1); // (2, 0) went back to the queue
-        rq.remove((1, 0));
-        rq.enqueue((1, 0));
-        assert_eq!(rq.pick_next_on(2, 6), Some((2, 0)));
-        assert_eq!(rq.pick_next_on(3, 6), Some((1, 0))); // unpinned on exit
     }
 }

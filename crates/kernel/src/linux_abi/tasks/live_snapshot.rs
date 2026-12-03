@@ -281,7 +281,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     let root = tree[0].0.pid;
     for (proc, regs) in tree {
         let pid = proc.pid;
-        s.parked.insert(pid, Box::new(Parked { proc, regs }));
+        s.parked.insert(pid, Parked { proc, regs });
         s.rq.enqueue((pid, 0));
     }
     LAST_THAW_NS.store(now_ns().saturating_sub(t0), Ordering::Relaxed);
