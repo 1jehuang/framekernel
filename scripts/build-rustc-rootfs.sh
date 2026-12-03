@@ -74,6 +74,10 @@ copy_shared_deps "$STAGE/bin/spawn_probe"
 "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/concurrency.rs" \
   -C linker=/usr/bin/gcc -o "$STAGE/bin/concurrency_probe"
 copy_shared_deps "$STAGE/bin/concurrency_probe"
+# Scheduler probe: staged now; its acceptance spec (45-sched) is enabled once
+# the preemptive scheduler lands, because without it the hog case never ends.
+"$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/sched_probe.rs" \
+  -C linker=/usr/bin/gcc -o "$STAGE/bin/sched_probe"
 "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/lld_wrap.rs" \
   -C linker=/usr/bin/gcc -o "$STAGE/bin/lld-wrap"
 copy_shared_deps "$STAGE/bin/lld-wrap"

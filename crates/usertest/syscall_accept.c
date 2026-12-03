@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -27,6 +28,15 @@
     } while (0)
 
 static long raw_err(long r) { return r < 0 ? -errno : r; }
+
+// Deep recursion (clang's parser needs Linux's 8 MiB demand-grown stack).
+__attribute__((noinline)) static unsigned long stack_dive(int depth) {
+    volatile char pad[4096];
+    pad[0] = (char)depth;
+    pad[4095] = (char)depth;
+    if (depth == 0) return pad[0];
+    return stack_dive(depth - 1) + pad[4095];
+}
 
 int main(void) {
     int fd = open("/workspace/sa.txt", O_CREAT | O_TRUNC | O_RDWR, 0644);
@@ -169,6 +179,14 @@ int main(void) {
         unsigned long fsb, want;
         __asm__ volatile("rdfsbase %0" : "=r"(fsb));
         CHECK(syscall(SYS_arch_prctl, 0x1003, &want) == 0 && fsb == want);
+    }
+
+    {
+        struct rlimit rl;
+        CHECK(getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur == 8UL << 20);
+        unsigned long want = 0;
+        for (int d = 1; d <= 1024; d++) want += (unsigned long)(long)(char)d;
+        CHECK(stack_dive(1024) == want);  // ~4 MiB of stack, demand-zero
     }
 
     printf("syscall_accept: PASS\n");

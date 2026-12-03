@@ -1945,6 +1945,7 @@ impl ProcessContext {
         let mut buf = [0u8; 16];
         let limit: u64 = match resource {
             7 => MAX_FDS as u64,
+            3 => crate::elf::USER_STACK_LIMIT,
             0..=15 => 1024 * 1024 * 64,
             _ => return -EINVAL,
         };
@@ -2799,6 +2800,16 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
     ok
 }
 
+/// Demand-zero main-thread stack below the eagerly mapped pages, down to
+/// `RLIMIT_STACK` (8 MiB) like Linux's grow-down stack VMA.
+static STACK_GROWTH: Vma = Vma {
+    start: crate::elf::USER_STACK_TOP - crate::elf::USER_STACK_LIMIT,
+    end: crate::elf::USER_STACK_TOP - crate::elf::USER_STACK_PAGES * PAGE_SIZE,
+    flags: PageFlags::USER_RW,
+    file_data: None,
+    file_off: 0,
+};
+
 fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
     use crate::stats::Fault;
     if (err & 1) != 0 {
@@ -2813,6 +2824,7 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
         .iter()
         .rev()
         .find(|v| cr2 >= v.start && cr2 < v.end)
+        .or_else(|| (cr2 >= STACK_GROWTH.start && cr2 < STACK_GROWTH.end).then_some(&STACK_GROWTH))
     else {
         hal::kprintln!(
             "[pf-diag] pid={} exe={} cr2={:#x} no vma; nvmas={} mmap_next={:#x} brk={:#x}",

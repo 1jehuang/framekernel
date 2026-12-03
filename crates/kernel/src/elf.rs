@@ -14,8 +14,12 @@ const PF_X: u32 = 1 << 0;
 const PF_W: u32 = 1 << 1;
 
 /// User stack top in PML4 slot 1 (completely isolated from UEFI identity map in slot 0).
-const USER_STACK_TOP: u64 = 0x0000_0080_0700_0000;
-const USER_STACK_PAGES: u64 = 32; // 128 KiB initial user stack
+pub(crate) const USER_STACK_TOP: u64 = 0x0000_0080_0700_0000;
+pub(crate) const USER_STACK_PAGES: u64 = 32; // 128 KiB eagerly mapped
+/// Linux default `RLIMIT_STACK` (8 MiB). Below the eager pages the stack is
+/// demand-zero (see `linux_abi::STACK_GROWTH`). mmap grows upward from above
+/// `USER_STACK_TOP`, so nothing else is placed in this window.
+pub(crate) const USER_STACK_LIMIT: u64 = 8 << 20;
 
 #[derive(Debug)]
 pub struct LoadedElf {
