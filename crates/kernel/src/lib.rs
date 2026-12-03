@@ -192,6 +192,11 @@ fn run_build_fixture_in(
     hal::paging::switch_pml4(previous_pml4);
     hal::paging::destroy_user_pml4(pml4).expect("release fixture address space");
     let cycles = hal::rng::rdtsc().wrapping_sub(t0);
+    // Every address space of the session is gone (exit teardown frees child
+    // PML4s without a per-page unmap): no leaf may still reference a shared
+    // frame, or the frame would never be freed.
+    let mapped = hal::mm::shared_mapped_refs();
+    assert!(mapped == 0, "{path}: {mapped} shared-frame refs leaked by teardown");
     let tsc_hz = hal::rng::tsc_hz().0.max(1);
     kprintln!(
         "[workload] {} {} status={} cycles={} ms={} frames_in_use={} shared_ro={} shared_freed={} heap={}K label={}",

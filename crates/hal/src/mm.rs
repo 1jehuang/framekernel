@@ -187,6 +187,12 @@ pub(crate) fn shared_dec(f: SharedFrame) {
     }
 }
 
+/// References to shared frames beyond one each (their owner). Zero when no
+/// address space maps any shared frame, e.g. after a session's teardown.
+pub fn shared_mapped_refs() -> u64 {
+    SHARED_REFS.lock().extra_refs()
+}
+
 /// `(live shared frames, shared frames freed so far)`.
 pub fn shared_frame_stats() -> (usize, u64) {
     (

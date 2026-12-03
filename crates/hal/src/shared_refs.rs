@@ -97,6 +97,16 @@ impl<const N: usize> RefTable<N> {
         self.len
     }
 
+    /// References beyond one per tracked frame: mapping references still
+    /// held by page-table leaves when every frame has exactly its owner.
+    pub(crate) fn extra_refs(&self) -> u64 {
+        self.slots
+            .iter()
+            .filter(|s| s.addr != 0)
+            .map(|s| u64::from(s.count.saturating_sub(1)))
+            .sum()
+    }
+
     #[inline]
     fn home(addr: u64) -> usize {
         ((addr >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize % N
