@@ -115,6 +115,8 @@ const SYS_EXIT_GROUP: u64 = 231;
 const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_CTL: u64 = 233;
 const SYS_TGKILL: u64 = 234;
+const SYS_WAITID: u64 = 247;
+const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
@@ -264,6 +266,13 @@ struct VforkCaller {
     regs: hal::syscall::UserRegs,
 }
 
+/// An exec'd child image staged in its own PML4, awaiting its first run.
+struct PendingExec {
+    process: ProcessContext,
+    pml4: u64,
+    loaded: crate::elf::LoadedElf,
+}
+
 /// Per-process Linux ABI state (isolated CoW VFS, CSPRNG, brk/mmap, cwd, and FD table).
 pub struct ProcessContext {
     pub pid: i64,
@@ -283,6 +292,12 @@ pub struct ProcessContext {
     active_clear_tid: u64,
     runnable: VecDeque<SavedThread>,
     vfork_caller: Option<VforkCaller>,
+    /// A vfork/fork child that has exec'd but not yet run. Linux returns to
+    /// the parent once the child execs, so the parent may feed the child's
+    /// stdin before waiting. Without a general scheduler the child runs to
+    /// completion the first time the parent would block on it (wait, empty
+    /// pipe read, poll, another spawn, or exit): one legal Linux interleaving.
+    pending_exec: Option<Box<PendingExec>>,
     /// Signals whose disposition is not `SIG_DFL` (bit `n` = signal `n`).
     sig_non_default: u64,
     /// Write-back buffer for the one regular file being written: sequential
@@ -444,6 +459,7 @@ impl ProcessContext {
             active_clear_tid: 0,
             runnable: VecDeque::new(),
             vfork_caller: None,
+            pending_exec: None,
             wbuf: None,
             sig_non_default: 0,
         }
@@ -2541,6 +2557,19 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     }
     // glibc fork uses SIGCHLD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID.
     // Do not emulate this request with shared vfork memory.
+    if CURRENT_PROC
+        .lock()
+        .as_ref()
+        .is_some_and(|proc| blocks_on_pending(proc, &args))
+    {
+        // The nested child run clobbers per-CPU user state (FS base, saved
+        // frame). Capture the caller's registers and re-issue the syscall.
+        let mut regs = hal::syscall::current_user_regs();
+        run_pending_exec();
+        regs.rcx -= 2;
+        regs.rax = args.nr;
+        return SyscallAction::SwitchThread(regs);
+    }
     if args.nr == SYS_FORK || (args.nr == SYS_CLONE && args.a1 == 0x0120_0011 && args.a2 == 0) {
         return begin_serialized_child(
             0,
@@ -2755,7 +2784,16 @@ fn begin_serialized_child(child_stack: u64, isolated: bool, tidptr: Option<u64>)
     SyscallAction::SwitchThread(child_regs)
 }
 
-fn finish_vfork(mut child: ProcessContext, status: i32) -> SyscallAction {
+fn finish_vfork(child: ProcessContext, status: i32) -> SyscallAction {
+    resume_vfork_caller(child, Err(status))
+}
+
+/// Restore the vfork/fork caller. `Err(status)`: the child is finished.
+/// `Ok(pending)`: the child exec'd and is staged to run when the caller blocks.
+fn resume_vfork_caller(
+    mut child: ProcessContext,
+    outcome: Result<Box<PendingExec>, i32>,
+) -> SyscallAction {
     let caller = child.vfork_caller.take().expect("vfork caller exists");
     let mut parent = *caller.process;
     child.close_all_fds();
@@ -2770,11 +2808,73 @@ fn finish_vfork(mut child: ProcessContext, status: i32) -> SyscallAction {
         parent.mmap_next = child.mmap_next;
         parent.vmas = child.vmas;
     }
-    parent.last_child_status = Some((child.pid, status));
+    match outcome {
+        Err(status) => parent.last_child_status = Some((child.pid, status)),
+        Ok(pending) => parent.pending_exec = Some(pending),
+    }
     let mut regs = caller.regs;
     regs.rax = child.pid as u64;
     set_current_process(parent);
     SyscallAction::SwitchThread(regs)
+}
+
+/// Run the current process's staged exec'd child to completion (see
+/// `ProcessContext::pending_exec`), on the parent's current filesystem view.
+fn run_pending_exec() {
+    let Some(mut parent) = take_current_process() else {
+        return;
+    };
+    let Some(pending) = parent.pending_exec.take() else {
+        set_current_process(parent);
+        return;
+    };
+    let PendingExec {
+        mut process,
+        pml4,
+        loaded,
+    } = *pending;
+    parent.flush_wbuf();
+    process.vfs = core::mem::replace(&mut parent.vfs, CowVfs::new(0));
+    let parent_pml4 = paging::active_pml4();
+    paging::switch_pml4(pml4);
+    set_current_process(process);
+    let status = crate::stats::user(|| {
+        hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, handle_syscall)
+    });
+    crate::elf::unload_elf(loaded);
+    let mut executed = take_current_process().expect("executed child context");
+    if let Some(orphan) = executed.pending_exec.take() {
+        // Killed before it could wait or exit through a syscall: run its own
+        // exec'd child now (Linux reparents and lets it run).
+        executed.pending_exec = Some(orphan);
+        set_current_process(executed);
+        run_pending_exec();
+        executed = take_current_process().expect("reinstalled");
+    }
+    executed.close_all_fds();
+    paging::switch_pml4(parent_pml4);
+    let _ = paging::destroy_user_pml4(pml4);
+    parent.vfs = executed.vfs;
+    parent.last_child_status = Some((executed.pid, status));
+    set_current_process(parent);
+}
+
+/// Whether syscall `args` would block on (or reap) a staged exec'd child.
+fn blocks_on_pending(proc: &ProcessContext, args: &SyscallArgs) -> bool {
+    if proc.pending_exec.is_none() {
+        return false;
+    }
+    match args.nr {
+        SYS_WAIT4 | SYS_WAITID | SYS_POLL | SYS_PPOLL | SYS_SELECT | SYS_PSELECT6
+        | SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT | SYS_EXIT | SYS_EXIT_GROUP | SYS_FORK | SYS_VFORK
+        | SYS_EXECVE | SYS_KILL | SYS_TGKILL => true,
+        SYS_CLONE => args.a1 & 0x10000 == 0,
+        SYS_READ | SYS_READV => matches!(
+            proc.fds.get(args.a1 as usize),
+            Some(Some(FdEntry::PipeRead(pipe))) if pipe.lock().data.is_empty()
+        ),
+        _ => false,
+    }
 }
 
 /// Queue a `CLONE_THREAD` worker with a full 15-GPR `UserRegs` snapshot (`rax = 0`,
@@ -2916,6 +3016,18 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     child.exe = CowVfs::normalize_path(&parent.cwd, &path).unwrap_or(path);
     child.inherit_fds(&parent, true);
     child.rng.reseed_on_fork();
+    if parent.vfork_caller.is_some() {
+        // Linux: the vfork/fork caller resumes once the child execs.
+        paging::switch_pml4(parent_pml4);
+        return resume_vfork_caller(
+            parent,
+            Ok(Box::new(PendingExec {
+                process: child,
+                pml4: child_pml4,
+                loaded,
+            })),
+        );
+    }
     set_current_process(child);
     let status = crate::stats::user(|| {
         hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, handle_syscall)

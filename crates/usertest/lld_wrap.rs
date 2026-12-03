@@ -13,7 +13,7 @@ fn main() {
     let filtered = args
         .into_iter()
         .filter(|a| !(shared && (a == "-pie" || a.ends_with("/Scrt1.o"))));
-    let err = Command::new("/bin/ld.lld").args(filtered).exec();
+    let err = Command::new("/bin/ld.lld").args(filtered).arg("--threads=1").exec();
     eprintln!("lld-wrap: exec /bin/ld.lld failed: {err}");
     std::process::exit(127);
 }

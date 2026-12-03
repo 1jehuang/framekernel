@@ -18,6 +18,13 @@ fn child(mode: &str) -> ! {
             std::process::exit(0)
         }
         "exit7" => std::process::exit(7),
+        "upper" => {
+            // Reads stdin the parent writes *after* spawn (autocfg/rustc `-`).
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).unwrap();
+            print!("{}", s.to_uppercase());
+            std::process::exit(0)
+        }
         "segv" => {
             // SAFETY: deliberately invalid; the kernel must kill only this child with SIGSEGV.
             let v = unsafe { std::ptr::read_volatile(0x17 as *const u8) };
@@ -92,8 +99,8 @@ fn main() {
     let chan_sum: u64 = rx.iter().sum();
 
     // Pipes + wait: child writes to a stdout pipe, another exits 7.
-    // Child processes currently run serialized until exit, so this does not yet
-    // cover a parent and child exchanging data through a pipe concurrently.
+    // An exec'd child is staged until the parent blocks on it, so the parent
+    // can feed its stdin after spawn (autocfg pipes source into `rustc -`).
     let me = std::env::current_exe().unwrap_or_else(|_| "/bin/concurrency_probe".into());
     let echo = Command::new(&me)
         .args(["--child", "echo"])
@@ -103,13 +110,21 @@ fn main() {
         .expect("spawn echo child");
     let echo_out = echo.wait_with_output().unwrap();
     let piped = String::from_utf8_lossy(&echo_out.stdout).into_owned();
+    let mut upper = Command::new(&me)
+        .args(["--child", "upper"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn upper child");
+    std::io::Write::write_all(&mut upper.stdin.take().unwrap(), b"fed after spawn").unwrap();
+    let fed = String::from_utf8_lossy(&upper.wait_with_output().unwrap().stdout).into_owned();
     let st = Command::new(&me).args(["--child", "exit7"]).status().unwrap();
 
     let segv = Command::new(&me).args(["--child", "segv"]).status().unwrap();
     let segv_sig = std::os::unix::process::ExitStatusExt::signal(&segv).unwrap_or(-1);
 
     let line = format!(
-        "threads joined={joined} mutex={mutex_total} atomic={atomic_total} pingpong={pingpong} chan={chan_sum} pipe={piped} echo_status={} exit7={} segv_signal={segv_sig}\n",
+        "threads joined={joined} mutex={mutex_total} atomic={atomic_total} pingpong={pingpong} chan={chan_sum} pipe={piped} fed={fed} echo_status={} exit7={} segv_signal={segv_sig}\n",
         echo_out.status.code().unwrap_or(-1),
         st.code().unwrap_or(-1)
     );
