@@ -1,13 +1,72 @@
 //! Hardware microarchitectural side-channel mitigations and IOMMU discovery (`crates/hal`).
 //!
-//! Provides `IBPB` (`IA32_PRED_CMD`), `VERW` (MDS/TAA buffer clear), `PCID` detection,
-//! and cross-tenant switch barriers for bare-metal multi-tenant isolation.
+//! Cross-tenant switch barriers for bare-metal multi-tenant isolation:
+//! `IBPB` (`IA32_PRED_CMD`, Spectre v2 branch-target poisoning), `VERW`
+//! (MDS/TAA fill/store/load-port buffers) and the L1D flush
+//! (`IA32_FLUSH_CMD`, L1TF/L1D residue), each issued only when the CPU both
+//! supports it (CPUID) and needs it (`IA32_ARCH_CAPABILITIES` `*_NO` bits).
+//!
+//! [`enter_tenant`] is the one place a CPU starts running a tenant's Ring 3
+//! code: it records the tenant on this CPU and, when it differs from the one
+//! that ran there last, issues the barriers first. The decision is the pure
+//! [`switch_actions`], proven in `proofs::prove_cross_tenant_barrier`.
+
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuMitigationCaps {
     pub ibpb: bool,
     pub md_clear: bool,
     pub pcid: bool,
+    /// CPUID.7.EDX[28]: `IA32_FLUSH_CMD` exists.
+    pub l1d_flush: bool,
+    /// Raw `IA32_ARCH_CAPABILITIES` (0 when CPUID.7.EDX[29] is clear: the
+    /// CPU claims no immunities, so every supported barrier is needed).
+    pub arch_caps: u64,
+}
+
+/// `IA32_ARCH_CAPABILITIES` bits (Intel SDM vol. 4, table 2-2).
+pub const ARCH_CAP_RDCL_NO: u64 = 1 << 0;
+pub const ARCH_CAP_MDS_NO: u64 = 1 << 5;
+pub const ARCH_CAP_TAA_NO: u64 = 1 << 8;
+
+/// Barriers a cross-tenant switch issues on this CPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwitchPolicy {
+    pub ibpb: bool,
+    pub verw: bool,
+    pub l1d: bool,
+}
+
+impl SwitchPolicy {
+    const fn bits(self) -> u8 {
+        self.ibpb as u8 | (self.verw as u8) << 1 | (self.l1d as u8) << 2
+    }
+    const fn from_bits(b: u8) -> Self {
+        Self { ibpb: b & 1 != 0, verw: b & 2 != 0, l1d: b & 4 != 0 }
+    }
+}
+
+/// Which barriers `caps` calls for (Linux `bugs.c` policy, switch-time only):
+/// IBPB whenever supported (no `*_NO` bit covers cross-address-space BTB
+/// reuse); VERW when `MD_CLEAR` exists unless the part is both `MDS_NO` and
+/// `TAA_NO`; L1D flush when supported unless `RDCL_NO` (not L1TF-affected).
+pub const fn policy(caps: CpuMitigationCaps) -> SwitchPolicy {
+    let immune_mds = caps.arch_caps & ARCH_CAP_MDS_NO != 0 && caps.arch_caps & ARCH_CAP_TAA_NO != 0;
+    SwitchPolicy {
+        ibpb: caps.ibpb,
+        verw: caps.md_clear && !immune_mds,
+        l1d: caps.l1d_flush && caps.arch_caps & ARCH_CAP_RDCL_NO == 0,
+    }
+}
+
+/// The barriers to issue before CPU-local tenant `prev` hands over to `next`
+/// (none for the same tenant: its own state is not a secret from itself).
+/// `NO_TENANT` is the kernel/control plane, which is a distinct party, so
+/// the first tenant after boot is fenced off from the kernel's residue too.
+#[inline]
+pub const fn switch_actions(prev: u64, next: u64, p: SwitchPolicy) -> SwitchPolicy {
+    if prev == next { SwitchPolicy { ibpb: false, verw: false, l1d: false } } else { p }
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -16,6 +75,8 @@ mod imp {
     use core::arch::asm;
 
     const IA32_PRED_CMD: u32 = 0x49;
+    const IA32_ARCH_CAPABILITIES: u32 = 0x10a;
+    const IA32_FLUSH_CMD: u32 = 0x10b;
 
     #[inline]
     fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
@@ -37,17 +98,34 @@ mod imp {
     }
 
     pub fn detect_caps() -> CpuMitigationCaps {
+        let (max_leaf, _, _, _) = cpuid(0, 0);
         let (_, _, ecx1, _) = cpuid(1, 0);
         let pcid = (ecx1 & (1 << 17)) != 0;
-        let (_, _, _, edx7) = cpuid(7, 0);
+        let edx7 = if max_leaf >= 7 { cpuid(7, 0).3 } else { 0 };
         let intel_ibpb = (edx7 & (1 << 26)) != 0;
         let md_clear = (edx7 & (1 << 10)) != 0;
-        let (_, ebx8, _, _) = cpuid(0x8000_0008, 0);
+        let l1d_flush = (edx7 & (1 << 28)) != 0;
+        let arch_caps = if edx7 & (1 << 29) != 0 {
+            // SAFETY: CPUID.7.EDX[29] enumerates IA32_ARCH_CAPABILITIES, so
+            // the read-only MSR exists; rdmsr only writes eax/edx.
+            unsafe {
+                let (lo, hi): (u32, u32);
+                asm!("rdmsr", in("ecx") IA32_ARCH_CAPABILITIES, out("eax") lo, out("edx") hi,
+                     options(nomem, nostack, preserves_flags));
+                (hi as u64) << 32 | lo as u64
+            }
+        } else {
+            0
+        };
+        let (max_ext, _, _, _) = cpuid(0x8000_0000, 0);
+        let ebx8 = if max_ext >= 0x8000_0008 { cpuid(0x8000_0008, 0).1 } else { 0 };
         let amd_ibpb = (ebx8 & (1 << 12)) != 0;
         CpuMitigationCaps {
             ibpb: intel_ibpb || amd_ibpb,
             md_clear,
             pcid,
+            l1d_flush,
+            arch_caps,
         }
     }
 
@@ -77,6 +155,18 @@ mod imp {
             asm!("verw [{0}]", in(reg) &ds, options(nostack));
         }
     }
+
+    /// Write back and invalidate the L1 data cache (`IA32_FLUSH_CMD.L1D_FLUSH`).
+    #[inline]
+    pub fn l1d_flush() {
+        // SAFETY: only called when CPUID.7.EDX[28] enumerates IA32_FLUSH_CMD;
+        // bit 0 writes back and invalidates L1D, no architectural state
+        // changes (memory contents are preserved by the write-back).
+        unsafe {
+            asm!("wrmsr", in("ecx") IA32_FLUSH_CMD, in("eax") 1u32, in("edx") 0u32,
+                 options(nostack));
+        }
+    }
 }
 
 #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
@@ -87,19 +177,70 @@ mod imp {
     }
     pub fn ibpb_barrier() {}
     pub fn verw_mds_clear() {}
+    pub fn l1d_flush() {}
 }
 
-pub use imp::{detect_caps, ibpb_barrier, verw_mds_clear};
+pub use imp::{detect_caps, ibpb_barrier, l1d_flush, verw_mds_clear};
 
 /// Execute all supported hardware barriers when switching between two distinct tenants.
 #[inline]
 pub fn cross_tenant_barrier(caps: CpuMitigationCaps) {
-    if caps.ibpb {
+    issue(policy(caps));
+}
+
+#[inline]
+fn issue(a: SwitchPolicy) {
+    if a.ibpb {
         ibpb_barrier();
     }
-    if caps.md_clear {
+    if a.l1d {
+        l1d_flush();
+    }
+    // Last: VERW also scrubs buffers the flushes above may have filled.
+    if a.verw {
         verw_mds_clear();
     }
+}
+
+/// Boot-detected policy (all CPUs of a host share one microcode level).
+static POLICY: AtomicU8 = AtomicU8::new(0);
+static CAPS_ARCH: AtomicU64 = AtomicU64::new(0);
+static SWITCHES: AtomicU64 = AtomicU64::new(0);
+static SWITCH_CYCLES: AtomicU64 = AtomicU64::new(0);
+
+/// Detect caps once (BSP, at boot) and fix the switch policy.
+pub fn init() -> (CpuMitigationCaps, SwitchPolicy) {
+    let caps = detect_caps();
+    let p = policy(caps);
+    POLICY.store(p.bits(), Ordering::Release);
+    CAPS_ARCH.store(caps.arch_caps, Ordering::Relaxed);
+    (caps, p)
+}
+
+/// The active switch policy.
+pub fn current_policy() -> SwitchPolicy {
+    SwitchPolicy::from_bits(POLICY.load(Ordering::Acquire))
+}
+
+/// The calling CPU is about to run Ring 3 code of tenant `id`
+/// (`!= NO_TENANT`). Issues the policy's barriers iff another party ran on
+/// this CPU since; returns whether it did.
+pub fn enter_tenant(id: u64) -> bool {
+    let prev = crate::percpu::set_current_tenant(id);
+    let a = switch_actions(prev, id, current_policy());
+    if prev == id {
+        return false;
+    }
+    let t0 = crate::rng::rdtsc();
+    issue(a);
+    SWITCH_CYCLES.fetch_add(crate::rng::rdtsc().wrapping_sub(t0), Ordering::Relaxed);
+    SWITCHES.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// `(cross-tenant switches fenced, TSC cycles spent in their barriers)`.
+pub fn switch_stats() -> (u64, u64) {
+    (SWITCHES.load(Ordering::Relaxed), SWITCH_CYCLES.load(Ordering::Relaxed))
 }
 
 /// ACPI IOMMU table kind (Intel VT-d `DMAR` or AMD-Vi `IVRS`).
@@ -123,9 +264,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn policy_follows_cpuid_and_arch_capabilities() {
+        let all = CpuMitigationCaps { ibpb: true, md_clear: true, pcid: true, l1d_flush: true, arch_caps: 0 };
+        assert_eq!(policy(all), SwitchPolicy { ibpb: true, verw: true, l1d: true });
+        // Not L1TF-affected: no L1D flush.
+        let rdcl = CpuMitigationCaps { arch_caps: ARCH_CAP_RDCL_NO, ..all };
+        assert_eq!(policy(rdcl), SwitchPolicy { ibpb: true, verw: true, l1d: false });
+        // MDS_NO alone still needs VERW for TAA; both bits drop it.
+        let mds = CpuMitigationCaps { arch_caps: ARCH_CAP_MDS_NO, ..all };
+        assert!(policy(mds).verw);
+        let immune = CpuMitigationCaps { arch_caps: ARCH_CAP_MDS_NO | ARCH_CAP_TAA_NO | ARCH_CAP_RDCL_NO, ..all };
+        assert_eq!(policy(immune), SwitchPolicy { ibpb: true, verw: false, l1d: false });
+        // Unsupported barriers are never issued.
+        assert_eq!(policy(CpuMitigationCaps::default()), SwitchPolicy::default());
+        for b in 0..8 {
+            assert_eq!(SwitchPolicy::from_bits(b).bits(), b);
+        }
+    }
+
+    #[test]
+    fn switch_fences_only_tenant_changes() {
+        let p = SwitchPolicy { ibpb: true, verw: true, l1d: false };
+        assert_eq!(switch_actions(3, 3, p), SwitchPolicy::default());
+        assert_eq!(switch_actions(3, 4, p), p);
+        assert_eq!(switch_actions(crate::percpu::NO_TENANT, 4, p), p);
+    }
+
+    #[test]
     fn identifies_intel_and_amd_iommu_tables() {
         assert_eq!(identify_iommu_signature(b"DMAR"), Some(IommuKind::IntelVtd));
         assert_eq!(identify_iommu_signature(b"IVRS"), Some(IommuKind::AmdVi));
         assert_eq!(identify_iommu_signature(b"APIC"), None);
+    }
+}
+
+/// Cross-tenant residue (Kani): on one CPU, model the branch predictor /
+/// fill buffers / L1D as tagged with the last party whose code ran and the
+/// barriers as clearing the tag. For any sequence of tenant entries, no
+/// tenant ever starts with another party's residue in a structure the policy
+/// covers, and same-tenant re-entries never pay for a barrier.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_cross_tenant_barrier() {
+        let p = SwitchPolicy { ibpb: kani::any(), verw: kani::any(), l1d: kani::any() };
+        let mut on_cpu = crate::percpu::NO_TENANT;
+        // Residue owner per structure (BTB, buffers, L1D).
+        let mut res = [crate::percpu::NO_TENANT; 3];
+        for _ in 0..8 {
+            let next: u64 = kani::any();
+            kani::assume(next != crate::percpu::NO_TENANT);
+            let a = switch_actions(on_cpu, next, p);
+            if next == on_cpu {
+                assert_eq!(a, SwitchPolicy::default());
+            }
+            for (i, f) in [a.ibpb, a.verw, a.l1d].into_iter().enumerate() {
+                if f {
+                    res[i] = next; // cleared: only `next` contributes from here
+                }
+            }
+            for (i, covered) in [p.ibpb, p.verw, p.l1d].into_iter().enumerate() {
+                if covered {
+                    assert_eq!(res[i], next);
+                }
+            }
+            on_cpu = next;
+            res = res.map(|_| next);
+        }
     }
 }

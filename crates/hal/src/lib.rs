@@ -19,7 +19,7 @@
 //! assert_eq!(paging::active_pml4(), 0);
 //! paging::switch_pml4(4096);
 //! hal::mitigation::cross_tenant_barrier(hal::mitigation::CpuMitigationCaps {
-//!     ibpb: true, md_clear: true, pcid: true,
+//!     ibpb: true, md_clear: true, pcid: true, l1d_flush: true, arch_caps: 0,
 //! });
 //! assert_eq!(hal::smp::start_aps(0xfee0_0000, 0, &[1]), 1);
 //! hal::init();

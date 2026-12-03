@@ -108,6 +108,10 @@ pub(crate) fn bench_sample<T>(f: impl FnOnce() -> (T, i32)) -> (T, i32) {
     r
 }
 
+/// Tenant ids for workload launches (`hal::percpu::NO_TENANT` is the kernel).
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+static NEXT_TENANT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
 #[cfg(any(target_os = "uefi", target_os = "none"))]
 fn run_build_fixture_in(
     vfs: vfs::CowVfs,
@@ -144,6 +148,9 @@ fn run_build_fixture_in(
     // Release files the previous runs' dropped VFS forks left in the shared
     // page cache (their target/ outputs).
     linux_abi::sweep_shared_ro();
+    // Every launch is a fresh tenant: fence it off from whoever ran here.
+    let tenant = NEXT_TENANT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    assert!(hal::mitigation::enter_tenant(tenant), "cross-tenant switch not fenced");
     kprintln!(
         "[rust-kernel] acceptance entering {} heap={}K",
         path,
@@ -172,6 +179,11 @@ fn run_build_fixture_in(
         stats::summary_label()
     );
     stats::report(argv.get(1).copied().unwrap_or(path), cycles);
+    let (fenced, fence_cyc) = hal::mitigation::switch_stats();
+    kprintln!(
+        "[side-channel] cross-tenant switches fenced={fenced} barrier_cycles_total={fence_cyc} avg={}",
+        fence_cyc / fenced.max(1)
+    );
     (process, status)
 }
 
@@ -700,6 +712,19 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         topo.lapic_addr,
     );
     assert!(topo.cpu_count >= 1, "expected at least 1 CPU in MADT");
+    // Cross-tenant side-channel barriers: fixed once from CPUID and
+    // IA32_ARCH_CAPABILITIES, issued by `hal::mitigation::enter_tenant`.
+    let (caps, policy) = hal::mitigation::init();
+    kprintln!(
+        "[rust-kernel] side-channel policy: ibpb={} verw={} l1d_flush={} (cpuid ibpb={} md_clear={} flush_cmd={} arch_caps={:#x})",
+        policy.ibpb,
+        policy.verw,
+        policy.l1d,
+        caps.ibpb,
+        caps.md_clear,
+        caps.l1d_flush,
+        caps.arch_caps
+    );
 
     // M6b: Wake SMP Application Processors (APs) via INIT-SIPI-SIPI
     if topo.cpu_count > 1 {
