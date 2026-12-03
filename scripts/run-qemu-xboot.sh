@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Live snapshot phase 3d two-boot test: a sealed image exported on one boot
+# imports and thaws on the next boot with the same firmware host key
+# (UEFI variable RkSnapKey, NV+BS only) and is refused otherwise.
+#   boot 1  key A          snap_xboot exports, hex image captured from serial
+#   boot 2  key A          import + thaw; clone checks memory and clocks
+#   boot 3  key B          import refused (different host key)
+#   boot 4  key A + RT     kernel refuses the runtime-visible variable, import refused
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+RUN="${XBOOT_RUN_DIR:-$ROOT/target/xboot}"
+rm -rf "$RUN"; mkdir -p "$RUN"
+
+
+"$ROOT/scripts/build-usertests.sh" >/dev/null
+rustup run stable cargo build --release -p boot-uefi --target x86_64-unknown-uefi
+ESP="$RUN/esp"; mkdir -p "$ESP/EFI/BOOT"
+cp target/x86_64-unknown-uefi/release/boot-uefi.efi "$ESP/EFI/BOOT/BOOTX64.EFI"
+
+# CODE and VARS must come from the same firmware build.
+if [[ -f /usr/share/edk2/x64/OVMF_VARS.4m.fd ]]; then
+  OVMF=/usr/share/edk2/x64/OVMF_CODE.4m.fd; VARS_TMPL=/usr/share/edk2/x64/OVMF_VARS.4m.fd
+else
+  OVMF=/usr/share/OVMF/OVMF_CODE_4M.fd; VARS_TMPL=/usr/share/OVMF/OVMF_VARS_4M.fd
+fi
+
+STAGE="$RUN/rootfs"; mkdir -p "$STAGE/bin" "$STAGE/xboot"
+cc -O2 -static crates/usertest/snap_xboot.c -o "$STAGE/bin/snap_xboot"
+
+mkvars() { # name attr hexbyte
+  python3 scripts/ovmf-set-var.py "$VARS_TMPL" "$RUN/$1.fd" RkSnapKey \
+    5a1d0c3e-7b2f-4e8a-9c61-2f4b8d0e7a13 "$2" "$(printf "$3%.0s" $(seq 32))"
+}
+mkvars keyA 3 a5; mkvars keyB 3 5a; mkvars keyRT 7 a5
+
+boot() { # n vars
+  local n=$1 vars=$2 img="$RUN/nvme$1.img"
+  tar --format=ustar -C "$STAGE" -cf "$RUN/rootfs$n.tar" bin xboot
+  truncate -s 64M "$img"
+  dd if="$RUN/rootfs$n.tar" of="$img" bs=512 seek=100 conv=notrunc status=none
+  set +e
+  timeout 300 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp 2 -m 1G \
+    -nographic -serial stdio -monitor none \
+    -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
+    -drive if=pflash,format=raw,file="$RUN/$vars.fd" \
+    -drive format=raw,file=fat:rw:"$ESP" \
+    -drive file="$img",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm \
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$RUN/boot$n.log" 2>&1
+  local rc=$?
+  set -e
+  grep -av '^[0-9a-f]\{64,\}$' "$RUN/boot$n.log" | grep -aE 'host key|XBOOT-(IMG|END|THAWED|REJECTED)|acct\] snapshot|snap_xboot|PANIC|CHECK' | sed "s/^/[boot$n] /"
+  [[ $rc -eq 33 ]] || { echo "boot $n: QEMU rc=$rc" >&2; tail -30 "$RUN/boot$n.log" >&2; exit 1; }
+}
+need() { grep -aq "$2" "$RUN/boot$1.log" || { echo "boot $1: missing '$2'" >&2; exit 1; }; }
+
+boot 1 keyA
+need 1 'snapshot host key: Firmware'; need 1 XBOOT-END
+tr -d '\r' < "$RUN/boot1.log" | awk '/^XBOOT-END/{f=0} f; /^XBOOT-IMG/{f=1}' | xxd -r -p > "$STAGE/xboot/in.img"
+want=$(tr -d '\r' < "$RUN/boot1.log" | sed -n 's/^XBOOT-IMG n=//p')
+[[ $(stat -c %s "$STAGE/xboot/in.img") == "$want" ]] || { echo "image capture size mismatch" >&2; exit 1; }
+
+boot 2 keyA; need 2 XBOOT-THAWED
+touch "$STAGE/xboot/expect_reject"
+boot 3 keyB; need 3 XBOOT-REJECTED
+boot 4 keyRT; need 4 'snapshot host key: Rejected'; need 4 XBOOT-REJECTED
+echo "xboot: PASS (image $want bytes)"

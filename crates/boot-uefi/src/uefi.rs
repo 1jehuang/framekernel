@@ -9,6 +9,47 @@ pub type EfiStatus = usize;
 
 const EFI_SUCCESS: EfiStatus = 0;
 const EFI_CONVENTIONAL_MEMORY: u32 = 7;
+const EFI_VARIABLE_BOOTSERVICE_ACCESS: u32 = 0x2;
+const EFI_VARIABLE_RUNTIME_ACCESS: u32 = 0x4;
+
+/// rust-kernel vendor GUID for loader variables (`5a1d0c3e-7b2f-4e8a-9c61-2f4b8d0e7a13`).
+const RK_VENDOR_GUID: EfiGuid = EfiGuid {
+    data1: 0x5a1d_0c3e,
+    data2: 0x7b2f,
+    data3: 0x4e8a,
+    data4: [0x9c, 0x61, 0x2f, 0x4b, 0x8d, 0x0e, 0x7a, 0x13],
+};
+
+/// UCS-2 `RkSnapKey\0`.
+const RK_SNAP_KEY_NAME: [u16; 10] = [
+    b'R' as u16,
+    b'k' as u16,
+    b'S' as u16,
+    b'n' as u16,
+    b'a' as u16,
+    b'p' as u16,
+    b'K' as u16,
+    b'e' as u16,
+    b'y' as u16,
+    0,
+];
+
+type GetVariableFn = unsafe extern "efiapi" fn(
+    name: *const u16,
+    guid: *const EfiGuid,
+    attributes: *mut u32,
+    data_size: *mut usize,
+    data: *mut u8,
+) -> EfiStatus;
+
+/// Partial `EFI_RUNTIME_SERVICES` table up through `GetVariable`.
+#[repr(C)]
+struct EfiRuntimeServices {
+    hdr: EfiTableHeader,
+    _time: [usize; 4],    // GetTime, SetTime, GetWakeupTime, SetWakeupTime
+    _virtual: [usize; 2], // SetVirtualAddressMap, ConvertPointer
+    get_variable: GetVariableFn,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,7 +102,7 @@ struct EfiSystemTable {
     con_out: *mut c_void,
     standard_error_handle: EfiHandle,
     std_err: *mut c_void,
-    runtime_services: *mut c_void,
+    runtime_services: *const EfiRuntimeServices,
     boot_services: *const EfiBootServices,
     number_of_table_entries: usize,
     configuration_table: *const EfiConfigurationTable,
@@ -109,6 +150,67 @@ struct MemoryMapBuf([u8; 32 * 1024]);
 
 static mut MEMORY_MAP_BUF: MemoryMapBuf = MemoryMapBuf([0; 32 * 1024]);
 
+/// Outcome of looking up the snapshot host key variable.
+pub enum HostKey {
+    Absent,
+    Loaded,
+    Rejected(&'static str),
+}
+
+/// Read `RkSnapKey` (32 bytes, BOOTSERVICE_ACCESS only) into `hal::boot::host_key`
+/// and zeroize the firmware-facing buffer. A runtime-visible variable is rejected:
+/// it would stay readable after `ExitBootServices`.
+unsafe fn load_host_key(st: &EfiSystemTable) -> HostKey {
+    if st.runtime_services.is_null() {
+        return HostKey::Absent;
+    }
+    // SAFETY: runtime services table is valid while boot services are active.
+    let rt = unsafe { &*st.runtime_services };
+    let mut buf = [0u8; 64];
+    let mut size = buf.len();
+    let mut attrs = 0u32;
+    // SAFETY: valid NUL-terminated name, GUID, and out-pointers sized as passed.
+    let status = unsafe {
+        (rt.get_variable)(
+            RK_SNAP_KEY_NAME.as_ptr(),
+            &RK_VENDOR_GUID,
+            &mut attrs,
+            &mut size,
+            buf.as_mut_ptr(),
+        )
+    };
+    const EFI_BUFFER_TOO_SMALL: EfiStatus = (1 << 63) | 5;
+    let out = if status == EFI_BUFFER_TOO_SMALL {
+        HostKey::Rejected("RkSnapKey is not 32 bytes")
+    } else if status != EFI_SUCCESS {
+        HostKey::Absent
+    } else if attrs & EFI_VARIABLE_RUNTIME_ACCESS != 0 {
+        HostKey::Rejected("RkSnapKey has RUNTIME_ACCESS")
+    } else if attrs & EFI_VARIABLE_BOOTSERVICE_ACCESS == 0 {
+        HostKey::Rejected("RkSnapKey lacks BOOTSERVICE_ACCESS")
+    } else if size != 32 {
+        HostKey::Rejected("RkSnapKey is not 32 bytes")
+    } else {
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&buf[..32]);
+        let ok = hal::boot::host_key::set(&k);
+        for b in k.iter_mut() {
+            // SAFETY: valid &mut u8; volatile keeps the wipe.
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        if ok {
+            HostKey::Loaded
+        } else {
+            HostKey::Rejected("host key already set")
+        }
+    };
+    for b in buf.iter_mut() {
+        // SAFETY: valid &mut u8; volatile keeps the wipe.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    out
+}
+
 /// Locate the ACPI RSDP, snapshot the UEFI memory map, and call `ExitBootServices`.
 ///
 /// # Safety
@@ -130,6 +232,12 @@ pub unsafe fn exit_boot_services_and_collect_info(
     let bs = unsafe { &*st.boot_services };
 
     let mut info = BootInfo::empty();
+    // SAFETY: boot services are still active.
+    info.host_key = match unsafe { load_host_key(st) } {
+        HostKey::Absent => hal::boot::HostKeySource::PerBoot,
+        HostKey::Loaded => hal::boot::HostKeySource::Firmware,
+        HostKey::Rejected(why) => hal::boot::HostKeySource::Rejected(why),
+    };
 
     // Locate ACPI RSDP (prefer ACPI 2.0, fallback to 1.0).
     if !st.configuration_table.is_null() && st.number_of_table_entries > 0 {

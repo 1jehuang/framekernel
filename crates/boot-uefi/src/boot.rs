@@ -35,6 +35,7 @@ extern "sysv64" fn efi_main_high(image_handle: usize, system_table: usize) -> ! 
             }
         };
     hal::boottime::mark(hal::boottime::Phase::ExitBootServices);
+    kprintln!("[rust-kernel] snapshot host key: {:?}", boot_info.host_key);
 
     hal::iommu::set_rsdp(boot_info.rsdp_addr.unwrap_or(0));
     if let Some(u) = hal::serial::probe_console(boot_info.rsdp_addr) {

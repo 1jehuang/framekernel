@@ -20,19 +20,31 @@ use crate::snapshot_seal::{self, SealError};
 use hal::privilege;
 use hal::syscall::FxState;
 
-/// Per-boot sealing key and tenant id. Kernel memory only: never mapped into
-/// a user address space, never written to any VFS.
+/// Sealing key and tenant id. Kernel memory only: never mapped into a user
+/// address space, never written to any VFS.
 static SEAL: SpinLock<Option<([u8; 32], u64)>> = SpinLock::new(None);
+
+/// Tenant id for images sealed under a firmware host key until the control
+/// plane assigns tenant ids (stable across boots so images can move).
+const DEFAULT_TENANT: u64 = 1;
 
 fn seal_key() -> ([u8; 32], u64) {
     let mut g = SEAL.lock();
     *g.get_or_insert_with(|| {
+        if let Some(mut host) = hal::boot::host_key::take() {
+            // Firmware `RkSnapKey`: images verify on any boot with the same
+            // host key, per tenant. The raw host key is dropped here.
+            let k = snapshot_seal::tenant_key(&host, DEFAULT_TENANT);
+            host.fill(0);
+            core::hint::black_box(&host);
+            return (k, DEFAULT_TENANT);
+        }
         let mut k = [0u8; 32];
         for c in k.chunks_mut(8) {
             c.copy_from_slice(&hal::rng::hardware_entropy_u64().to_le_bytes());
         }
-        // One session per boot is one tenant until the control plane assigns
-        // tenant ids; an image never verifies under another tenant or boot.
+        // No host key: one session per boot is one tenant; an image never
+        // verifies under another tenant or boot.
         (k, hal::rng::hardware_entropy_u64())
     })
 }

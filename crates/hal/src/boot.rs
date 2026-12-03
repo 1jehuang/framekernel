@@ -30,6 +30,20 @@ pub struct BootInfo {
     pub total_usable_bytes: u64,
     /// Physical address of the ACPI RSDP (v2 preferred, v1 fallback) if present.
     pub rsdp_addr: Option<u64>,
+    /// Where the snapshot sealing host key came from (the key itself lives in
+    /// [`host_key`], never in `BootInfo`).
+    pub host_key: HostKeySource,
+}
+
+/// Provenance of the snapshot-image sealing host key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKeySource {
+    /// No `RkSnapKey`: images seal under a random per-boot key.
+    PerBoot,
+    /// `RkSnapKey` loaded (boot-services-only variable).
+    Firmware,
+    /// `RkSnapKey` present but refused; per-boot key used.
+    Rejected(&'static str),
 }
 
 impl BootInfo {
@@ -39,6 +53,7 @@ impl BootInfo {
             usable_region_count: 0,
             total_usable_bytes: 0,
             rsdp_addr: None,
+            host_key: HostKeySource::PerBoot,
         }
     }
 
@@ -65,5 +80,69 @@ impl BootInfo {
     #[inline]
     pub fn usable_regions(&self) -> &[MemoryRegion] {
         &self.usable_regions[..self.usable_region_count]
+    }
+}
+
+/// Snapshot-image sealing host key delivered by the loader (UEFI variable
+/// `RkSnapKey`, boot-services-only). Kernel-only memory: written once before
+/// `kmain`, taken once by the snapshot sealer, then zeroized. There is no
+/// interface that exposes it to userspace.
+pub mod host_key {
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    const EMPTY: u8 = 0;
+    const BUSY: u8 = 1;
+    const FULL: u8 = 2;
+    const TAKEN: u8 = 3;
+
+    struct Slot {
+        state: AtomicU8,
+        key: UnsafeCell<[u8; 32]>,
+    }
+    // SAFETY: `key` is only accessed by the single thread that won the
+    // `state` CAS (EMPTY->BUSY in `set`, FULL->BUSY in `take`).
+    unsafe impl Sync for Slot {}
+
+    static SLOT: Slot = Slot {
+        state: AtomicU8::new(EMPTY),
+        key: UnsafeCell::new([0; 32]),
+    };
+
+    /// Store the host key. Only the first call wins; returns whether it did.
+    pub fn set(k: &[u8; 32]) -> bool {
+        if SLOT
+            .state
+            .compare_exchange(EMPTY, BUSY, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        // SAFETY: we own the slot exclusively (BUSY) until the Release store.
+        unsafe { *SLOT.key.get() = *k };
+        SLOT.state.store(FULL, Ordering::Release);
+        true
+    }
+
+    /// Move the key out (at most once) and zeroize the slot.
+    pub fn take() -> Option<[u8; 32]> {
+        if SLOT
+            .state
+            .compare_exchange(FULL, BUSY, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            // Close the slot so a late `set` cannot plant a key after use.
+            let _ = SLOT
+                .state
+                .compare_exchange(EMPTY, TAKEN, Ordering::AcqRel, Ordering::Relaxed);
+            return None;
+        }
+        let p = SLOT.key.get();
+        // SAFETY: exclusive (BUSY); `p` is a valid, aligned [u8; 32].
+        let k = unsafe { *p };
+        // SAFETY: as above; volatile so the wipe is not elided.
+        unsafe { core::ptr::write_volatile(p, [0; 32]) };
+        SLOT.state.store(TAKEN, Ordering::Release);
+        Some(k)
     }
 }

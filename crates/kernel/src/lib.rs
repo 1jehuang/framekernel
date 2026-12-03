@@ -1478,6 +1478,13 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     );
                     assert_eq!(cg_status, 0, "M48b: cargo --version exited non-zero");
                 }
+            } else if dyn_vfs.read_file("/", "/bin/snap_xboot").is_ok() {
+                // Phase 3d two-boot test (scripts/run-qemu-xboot.sh): export a
+                // sealed image on one boot, import + thaw it on the next.
+                let (_, status) =
+                    run_build_fixture(dyn_vfs, 120, "/bin/snap_xboot", &["/bin/snap_xboot"]);
+                assert_eq!(status, 0, "snap_xboot exited non-zero");
+                kprintln!("[rust-kernel] snap_xboot ok");
             } else if let Ok(dyn_elf) = dyn_vfs.read_file("/", "/bin/dyn_hello") {
                 let dyn_pml4 = hal::paging::create_user_pml4().expect("M24b: create dyn PML4");
                 hal::paging::switch_pml4(dyn_pml4);

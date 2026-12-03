@@ -52,6 +52,13 @@ pub fn open<'a>(key: &[u8; 32], tenant: u64, sealed: &'a [u8]) -> Result<&'a [u8
     Ok(body)
 }
 
+/// Per-tenant sealing key: HMAC(host_key, "rk-snap-tenant" || tenant_le).
+/// The tenant id comes from the kernel's tenant registry, never from the
+/// firmware variable that delivered `host`.
+pub fn tenant_key(host: &[u8; 32], tenant: u64) -> [u8; 32] {
+    hmac_sha256(host, &[b"rk-snap-tenant", &tenant.to_le_bytes()])
+}
+
 /// HMAC-SHA256 (RFC 2104) of the concatenation of `parts`.
 pub fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
     let mut ipad = [0x36u8; 64];
@@ -190,6 +197,19 @@ impl Sha256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tenant_keys_are_separated() {
+        let host = [7u8; 32];
+        let (a, b) = (tenant_key(&host, 1), tenant_key(&host, 2));
+        assert_ne!(a, b);
+        assert_ne!(a, host);
+        assert_eq!(a, tenant_key(&host, 1));
+        let img = seal(&a, 1, b"body");
+        assert_eq!(open(&a, 1, &img), Ok(&b"body"[..]));
+        assert!(open(&b, 2, &img).is_err());
+        assert!(open(&tenant_key(&[8u8; 32], 1), 1, &img).is_err());
+    }
 
     fn hex(b: &[u8]) -> alloc::string::String {
         b.iter().map(|x| alloc::format!("{x:02x}")).collect()
