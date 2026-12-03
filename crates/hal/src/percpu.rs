@@ -60,8 +60,7 @@ pub fn init_cpu(index: usize, bsp: bool) {
     {
         if bsp {
             // CPUID 0x8000_0001 EDX bit 27: RDTSCP / IA32_TSC_AUX.
-            // SAFETY: CPUID is always available on x86_64.
-            let ext = unsafe { core::arch::x86_64::__cpuid(0x8000_0001) };
+            let ext = core::arch::x86_64::__cpuid(0x8000_0001);
             RDTSCP.store(ext.edx & (1 << 27) != 0, Ordering::Release);
         }
         if RDTSCP.load(Ordering::Acquire) {
@@ -162,6 +161,8 @@ pub(crate) fn ap_idle_step() {
     if !ap_entry_allowed() {
         return;
     }
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    crate::paging::ap_enable_pcid();
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     if !crate::syscall::ap_enable_syscall() {
         return;

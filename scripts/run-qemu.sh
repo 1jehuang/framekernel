@@ -54,9 +54,23 @@ elif [[ "${IOMMU:-0}" == "amd" ]]; then
   IOMMU_ARGS=(-device amd-iommu,dma-remap=on)
 fi
 
+# PCID + INVPCID so the PCIDE/INVPCID TLB paths run in the gate. TCG has
+# neither (QEMU 11 warns and drops them), so use KVM with -cpu host when
+# /dev/kvm is usable (the cloud runner). QEMU_KVM=0 forces TCG; QEMU_CPU
+# overrides the model (e.g. host,-invpcid for the CR4.PGE fallback); a -cpu
+# in QEMU_EXTRA_ARGS wins.
+CPU_ARGS=()
+if [[ "${QEMU_KVM:-1}" != 0 && -w /dev/kvm ]]; then
+  CPU_ARGS=(-accel kvm -cpu "${QEMU_CPU:-host}")
+elif [[ -n "${QEMU_CPU:-}" ]]; then
+  CPU_ARGS=(-cpu "$QEMU_CPU")
+fi
+[[ "${QEMU_EXTRA_ARGS:-}" == *-cpu* ]] && CPU_ARGS=()
+
 set +e
 qemu-system-x86_64 \
   -machine q35 \
+  "${CPU_ARGS[@]}" \
   "${IOMMU_ARGS[@]}" \
   -smp "${SMP:-2}" \
   -m 256M \
