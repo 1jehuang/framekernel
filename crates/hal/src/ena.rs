@@ -70,6 +70,7 @@ pub const ADMIN_SET_FEATURE: u8 = 9;
 /// Feature IDs (`enum ena_admin_aq_feature_id`).
 pub const FEATURE_DEVICE_ATTRIBUTES: u8 = 1;
 pub const FEATURE_MTU: u8 = 14;
+pub const FEATURE_LLQ: u8 = 4;
 pub const FEATURE_MAX_QUEUES_EXT: u8 = 7;
 pub const FEATURE_AENQ_CONFIG: u8 = 26;
 pub const FEATURE_HOST_ATTR_CONFIG: u8 = 28;
@@ -132,7 +133,9 @@ pub const ADMIN_QUEUE_DEPTH: u16 = 32;
 pub const AENQ_DEPTH: u16 = 16;
 
 /// I/O ring depth (power of 2, free-running u16 counters are masked with depth-1).
-pub const ENA_RING_DEPTH: usize = 64;
+/// 256 = Linux's ENA_MIN_RING_SIZE: smaller IO rings are untested by AWS's own
+/// driver and are the leading suspect for c8a.metal's CREATE_SQ status 6.
+pub const ENA_RING_DEPTH: usize = 256;
 /// Per-descriptor packet buffer size. MTU is forced to 1500 so frames fit one buffer.
 pub const BUF_SIZE: usize = 2048;
 pub const ENA_MTU: u32 = 1500;
@@ -681,6 +684,17 @@ impl Ena {
                         .store(diag | 0xff << 16, core::sync::atomic::Ordering::Relaxed);
                     return Err("ENA admin completion id mismatch");
                 }
+                // Full admin trace (bring-up only issues ~10 commands): opcode,
+                // feature, status, ext status, command dwords 1-5, response dwords 2-5.
+                crate::kprintln!(
+                    "[ena] aq op={} feat={} st={} ext={:#x} cmd={:02x?} resp={:02x?}",
+                    entry[2],
+                    entry[17],
+                    c.status,
+                    get_u16(&c.raw, 4),
+                    &entry[4..24],
+                    &c.raw[8..24]
+                );
                 if c.status != 0 {
                     if entry[2] == ADMIN_CREATE_CQ {
                         let i = CQ_ATTEMPT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -865,6 +879,13 @@ impl Ena {
                     core::sync::atomic::Ordering::Relaxed,
                 );
             }
+        }
+        // LLQ negotiation probe (ena_com_get_dev_attr_feat): Linux reads the LLQ
+        // feature only when DEVICE_ATTRIBUTES advertises it (supported_features bit
+        // 4) and otherwise uses host placement, as this driver does. The response
+        // lands in the admin trace; the device-memory TX path is not implemented.
+        if supported_features() & (1 << FEATURE_LLQ) != 0 {
+            let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_LLQ));
         }
         // MTU is optional (the device default is 1500); Linux only sets it on change.
         let _ = nic.admin(|id, ph| admin_set_mtu(id, ph, ENA_MTU));
@@ -1207,8 +1228,8 @@ mod tests {
     impl FakeDev {
         fn new() -> Self {
             Self {
-                sq_head: RingCursor::new(64),
-                cq_tail: RingCursor::new(64),
+                sq_head: RingCursor::new(ENA_RING_DEPTH as u16),
+                cq_tail: RingCursor::new(ENA_RING_DEPTH as u16),
             }
         }
     }
@@ -1245,7 +1266,7 @@ mod tests {
 
         let mut sent = 0u16;
         let mut received = 0u16;
-        for round in 0..1000u32 {
+        for round in 0..(20 * D as u32) {
             // Driver transmits a burst (bounded by free slots).
             let burst = (round % 7) as usize + 1;
             for _ in 0..burst {
