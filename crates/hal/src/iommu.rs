@@ -125,6 +125,76 @@ pub const fn amd_dte_offset(devid: u16, entries: u64) -> Option<u64> {
     }
 }
 
+/// VT-d interrupt remapping table entries used by this kernel (one 4 KiB
+/// page of 16-byte IRTEs; IRTA.S = 7 encodes 2^(7+1) entries).
+pub const IRT_ENTRIES: u16 = 256;
+pub const IRTA_SIZE_FIELD: u64 = 7;
+
+/// VT-d remapped-format IRTE `(lo, hi)`: present, physical destination mode,
+/// edge triggered, fixed delivery, `vector` to xAPIC `dest`, and source-id
+/// validation (SVT=01, SQ=00) so only requester `sid` may use the entry.
+#[inline]
+pub const fn vtd_irte(vector: u8, dest: u8, sid: u16) -> (u64, u64) {
+    (
+        1 | ((vector as u64) << 16) | ((dest as u64) << 40),
+        (sid as u64) | (1 << 18),
+    )
+}
+
+/// Decode an IRTE to `(vector, dest, sid)` only if it is present, fixed /
+/// physical / edge, and validates the full 16-bit requester id. Any other
+/// entry (including the all-zero not-present entry) yields `None`: no
+/// interrupt can be produced from it for an arbitrary requester.
+#[inline]
+pub const fn decode_vtd_irte(lo: u64, hi: u64) -> Option<(u8, u8, u16)> {
+    if lo & 1 == 0 || lo & 0b1111_1100 != 0 || lo & (1 << 15) != 0 || (hi >> 16) & 0xf != 0b0100 {
+        return None;
+    }
+    Some((
+        ((lo >> 16) & 0xff) as u8,
+        ((lo >> 40) & 0xff) as u8,
+        (hi & 0xffff) as u16,
+    ))
+}
+
+/// Remappable-format MSI address/data for IRTE `handle` (SHV = 0). The
+/// address stays in the 0xFEEx_xxxx interrupt window with bit 4 (format) set,
+/// which VT-d routes through the IRTE instead of the compatibility path.
+#[inline]
+pub const fn vtd_msi_remappable(handle: u16) -> (u32, u32) {
+    (
+        0xFEE0_0000 | (((handle as u32) & 0x7fff) << 5) | (1 << 4) | (((handle as u32) >> 15) << 2),
+        0,
+    )
+}
+
+/// IRTE handle a remappable-format MSI address selects, `None` for
+/// compatibility format or an address outside the interrupt window.
+#[inline]
+pub const fn vtd_msi_handle(addr: u32) -> Option<u16> {
+    if addr & 0xFFF0_0000 != 0xFEE0_0000 || addr & (1 << 4) == 0 {
+        return None;
+    }
+    Some((((addr >> 5) & 0x7fff) | (((addr >> 2) & 1) << 15)) as u16)
+}
+
+/// VT-d queued-invalidation descriptors (low qword; high qword 0 except for
+/// wait). Global context-cache, global IOTLB with read/write drain, global
+/// interrupt entry cache, and an invalidation wait with status write.
+pub const QI_CC_GLOBAL: u64 = 0x1 | (1 << 4);
+pub const QI_IOTLB_GLOBAL: u64 = 0x2 | (1 << 4) | (1 << 6) | (1 << 7);
+pub const QI_IEC_GLOBAL: u64 = 0x4;
+#[inline]
+pub const fn qi_wait(status: u32, addr: u64) -> (u64, u64) {
+    (0x5 | (1 << 5) | ((status as u64) << 32), addr & !3)
+}
+
+/// Next invalidation-queue tail (byte offset in a 4 KiB, 256-entry queue).
+#[inline]
+pub const fn qi_next_tail(tail: u64) -> u64 {
+    ((tail & 0xff0) + 16) & 0xff0
+}
+
 /// Decode a context entry back into `(slpt, did)` if present.
 #[inline]
 pub const fn decode_context_entry(lo: u64, hi: u64) -> Option<(u64, u16)> {
@@ -480,6 +550,15 @@ mod hw {
     const REG_FECTL: u64 = 0x38;
     const GCMD_TE: u32 = 1 << 31;
     const GCMD_SRTP: u32 = 1 << 30;
+    const GCMD_QIE: u32 = 1 << 26;
+    const GCMD_IRE: u32 = 1 << 25;
+    const GCMD_SIRTP: u32 = 1 << 24;
+    const GSTS_CFIS: u32 = 1 << 23;
+    const REG_IQH: u64 = 0x80;
+    const REG_IQT: u64 = 0x88;
+    const REG_IQA: u64 = 0x90;
+    const REG_IRTA: u64 = 0xb8;
+    const FSTS_IQE: u32 = 1 << 4;
     /// Persistent GSTS bits that must be echoed back into GCMD (TE, QIE, IRE, CFI).
     const GSTS_PERSIST: u32 = 0x9680_0000;
 
@@ -536,6 +615,12 @@ mod hw {
         iotlb: u64,
         fro: u64,
         nfr: u64,
+        /// Queued-invalidation queue (0 = register-based invalidation).
+        iq: u64,
+        /// Wait-descriptor status word (IOMMU-owned frame).
+        qsem: u64,
+        /// Interrupt remapping table (0 = interrupt remapping not enabled).
+        irt: u64,
     }
 
     #[derive(Clone, Copy)]
@@ -625,14 +710,40 @@ mod hw {
         let sts = r32(u.base, REG_GSTS) & GSTS_PERSIST;
         let cmd = if set { sts | bit } else { sts & !bit };
         w32(u.base, REG_GCMD, cmd);
-        if bit == GCMD_SRTP {
+        if bit == GCMD_SRTP || bit == GCMD_SIRTP {
             return wait(|| r32(u.base, REG_GSTS) & bit != 0);
         }
         wait(|| (r32(u.base, REG_GSTS) & bit != 0) == set)
     }
 
+    /// Submit `descs` then an invalidation wait, and poll for completion.
+    fn qi_submit(u: &Unit, descs: &[u64]) -> Result<(), &'static str> {
+        let mut tail = r64(u.base, REG_IQT) & 0xff0;
+        let mut put = |lo: u64, hi: u64| {
+            mem_w64(u.iq + tail, lo);
+            mem_w64(u.iq + tail + 8, hi);
+            tail = qi_next_tail(tail);
+        };
+        for &d in descs {
+            put(d, 0);
+        }
+        mem_w32(u.qsem, 0);
+        let (lo, hi) = qi_wait(1, u.qsem);
+        put(lo, hi);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        w64(u.base, REG_IQT, tail);
+        wait(|| r32(u.base, REG_FSTS) & FSTS_IQE != 0 || mem_r32(u.qsem) == 1)?;
+        if r32(u.base, REG_FSTS) & FSTS_IQE != 0 {
+            return Err("IOMMU: invalidation queue error");
+        }
+        Ok(())
+    }
+
     fn flush(u: &Unit) -> Result<(), &'static str> {
         core::sync::atomic::fence(Ordering::SeqCst);
+        if u.iq != 0 {
+            return qi_submit(u, &[QI_CC_GLOBAL, QI_IOTLB_GLOBAL]);
+        }
         // Global context-cache invalidation (ICC=1, CIRG=01).
         w64(u.base, REG_CCMD, (1 << 63) | (1 << 61));
         wait(|| r64(u.base, REG_CCMD) & (1 << 63) == 0)?;
@@ -663,13 +774,16 @@ mod hw {
             space.mem.coherent = false;
         }
         let root = space.alloc_table().map_err(DmaError::as_str)?;
-        let u = Unit {
+        let mut u = Unit {
             base,
             root,
             levels,
             iotlb: ((ecap >> 8) & 0x3ff) * 16 + 8,
             fro: ((cap >> 24) & 0x3ff) * 16,
             nfr: ((cap >> 40) & 0xff) + 1,
+            iq: 0,
+            qsem: 0,
+            irt: 0,
         };
         // Polled fault reporting: mask the fault event interrupt, clear stale faults.
         w32(base, REG_FECTL, 1 << 31);
@@ -681,7 +795,62 @@ mod hw {
         gcmd(&u, GCMD_SRTP, true)?;
         flush(&u)?;
         gcmd(&u, GCMD_TE, true)?;
+        enable_ir(space, &mut u, ecap)?;
         Ok(u)
+    }
+
+    /// Interrupt remapping, deny by default: an all-zero (not-present) IRTE
+    /// table and compatibility-format interrupts blocked (CFI clear), so no
+    /// device-originated MSI or DMA write into 0xFEEx_xxxx reaches a CPU
+    /// unless a source-validated IRTE was installed for it. Requires queued
+    /// invalidation (the interrupt entry cache has no register interface);
+    /// once QI is on, `flush` uses it too. Units without IR/QI are left
+    /// translating DMA only and logged.
+    fn enable_ir(
+        space: &mut IommuSpace<PhysMem, MAX_DMA_FRAMES>,
+        u: &mut Unit,
+        ecap: u64,
+    ) -> Result<(), &'static str> {
+        const ECAP_QI: u64 = 1 << 1;
+        const ECAP_IR: u64 = 1 << 3;
+        if ecap & ECAP_IR == 0 || ecap & ECAP_QI == 0 {
+            crate::kprintln!(
+                "[rust-kernel] IOMMU: VT-d unit at {:#x} lacks interrupt remapping (ecap {:#x}); device interrupts NOT isolated",
+                u.base,
+                ecap
+            );
+            return Ok(());
+        }
+        let iq = space.alloc_table().map_err(DmaError::as_str)?;
+        let qsem = space.alloc_table().map_err(DmaError::as_str)?;
+        let irt = space.alloc_table().map_err(DmaError::as_str)?;
+        if r32(u.base, REG_GSTS) & GCMD_QIE != 0 {
+            gcmd(u, GCMD_QIE, false)?;
+        }
+        w64(u.base, REG_IQT, 0);
+        w64(u.base, REG_IQA, iq);
+        gcmd(u, GCMD_QIE, true)?;
+        let _ = r64(u.base, REG_IQH);
+        u.iq = iq;
+        u.qsem = qsem;
+        w64(u.base, REG_IRTA, irt | IRTA_SIZE_FIELD);
+        gcmd(u, GCMD_SIRTP, true)?;
+        qi_submit(u, &[QI_IEC_GLOBAL, QI_CC_GLOBAL, QI_IOTLB_GLOBAL])?;
+        // CFI must stay clear: compatibility-format interrupts are blocked.
+        if r32(u.base, REG_GSTS) & GSTS_CFIS != 0 {
+            gcmd(u, GSTS_CFIS, false)?;
+        }
+        gcmd(u, GCMD_IRE, true)?;
+        if r32(u.base, REG_GSTS) & GSTS_CFIS != 0 {
+            return Err("IOMMU: compatibility-format interrupts still allowed");
+        }
+        u.irt = irt;
+        crate::kprintln!(
+            "[rust-kernel] IOMMU: VT-d unit at {:#x} interrupt remapping on ({} IRTEs, all blocked; compat format blocked)",
+            u.base,
+            IRT_ENTRIES
+        );
+        Ok(())
     }
 
     fn init(st: &mut State) {
@@ -807,6 +976,15 @@ mod hw {
     fn mem_r64(addr: u64) -> u64 {
         // SAFETY: As in `mem_w64`.
         unsafe { core::ptr::read_volatile(crate::phys::ptr::<u64>(addr) as *const u64) }
+    }
+    fn mem_w32(addr: u64, v: u32) {
+        // SAFETY: `addr` is 4-byte aligned inside an identity-mapped frame owned
+        // by this module (the queued-invalidation status frame, DID 0).
+        unsafe { core::ptr::write_volatile(crate::phys::ptr::<u32>(addr), v) }
+    }
+    fn mem_r32(addr: u64) -> u32 {
+        // SAFETY: As in `mem_w32`.
+        unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(addr) as *const u32) }
     }
 
     /// Blocked DTE: V=1, TV=1, Mode=0, IR=IW=0 (all DMA denied).
@@ -1221,6 +1399,12 @@ mod hw {
         }
     }
 
+    /// Number of active VT-d units with deny-by-default interrupt remapping.
+    pub(super) fn ir_units() -> usize {
+        let st = STATE.lock();
+        st.units.iter().flatten().filter(|u| u.irt != 0).count()
+    }
+
     pub(super) fn translates(dev: &PciDevice) -> bool {
         let st = STATE.lock();
         st.phase == Phase::Active && find(&st, source_id(dev.bus, dev.dev, dev.func)).is_some()
@@ -1357,6 +1541,15 @@ pub fn kind_name() -> &'static str {
     "none"
 }
 
+/// Remapping units with interrupt remapping enabled (deny-by-default IRTEs,
+/// compatibility-format interrupts blocked). 0 without VT-d IR.
+pub fn interrupt_remapping_units() -> usize {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return hw::ir_units();
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    0
+}
+
 /// Log and clear recorded DMA remapping faults; returns how many were pending.
 pub fn poll_faults() -> usize {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -1376,6 +1569,18 @@ mod tests {
         assert_eq!(admit(true, false, false), Ok(true));
         assert_eq!(admit(false, false, false), Ok(false));
         assert!(admit(false, false, true).is_err());
+    }
+
+    #[test]
+    fn vtd_ir_encoding() {
+        let (lo, hi) = vtd_irte(0xF3, 2, 0x0018);
+        assert_eq!(decode_vtd_irte(lo, hi), Some((0xF3, 2, 0x0018)));
+        assert_eq!(decode_vtd_irte(0, 0), None);
+        let (a, d) = vtd_msi_remappable(0x8005);
+        assert_eq!((a, d), (0xFEE0_00B4, 0));
+        assert_eq!(vtd_msi_handle(a), Some(0x8005));
+        assert_eq!(vtd_msi_handle(0xFEE0_0000), None);
+        assert_eq!(qi_next_tail(0xff0), 0);
     }
 
     #[test]
@@ -1650,6 +1855,34 @@ mod proofs {
         let first = l.grant(d1, pfn).is_ok();
         let second = l.grant(d2, pfn).is_ok();
         assert!(!(first && second));
+    }
+
+    /// @proves_module:iommu
+    /// VT-d interrupt remapping encodings: an installed IRTE decodes to
+    /// exactly its vector/destination and validates the full requester id; the
+    /// all-zero (initial) entry produces no interrupt; remappable MSI addresses
+    /// stay in the interrupt window, name exactly their handle and are never
+    /// mistaken for compatibility format; QI tails stay inside the queue.
+    #[kani::proof]
+    fn prove_vtd_interrupt_remapping_encoding() {
+        let (v, d, sid): (u8, u8, u16) = (kani::any(), kani::any(), kani::any());
+        let (lo, hi) = vtd_irte(v, d, sid);
+        assert!(decode_vtd_irte(lo, hi) == Some((v, d, sid)));
+        assert!((hi >> 16) & 3 == 0 && (hi >> 18) & 3 == 1);
+        assert!(decode_vtd_irte(0, 0).is_none());
+        assert!(decode_vtd_irte(0, kani::any()).is_none());
+        let h: u16 = kani::any();
+        let (addr, _) = vtd_msi_remappable(h);
+        assert!(addr & 0xFFF0_0000 == 0xFEE0_0000 && addr & (1 << 4) != 0);
+        assert!(vtd_msi_handle(addr) == Some(h));
+        let compat: u32 = kani::any();
+        kani::assume(compat & (1 << 4) == 0);
+        assert!(vtd_msi_handle(compat).is_none());
+        let t: u64 = kani::any();
+        let n = qi_next_tail(t);
+        assert!(n & 0xf == 0 && n + 16 <= 4096);
+        let (wlo, whi) = qi_wait(1, kani::any());
+        assert!(wlo & 0xf == 5 && wlo & (1 << 5) != 0 && whi & 3 == 0);
     }
 
     /// @proves_module:iommu

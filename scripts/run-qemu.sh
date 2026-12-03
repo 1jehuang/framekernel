@@ -45,6 +45,9 @@ dd if="$ROOT/target/dyn-rootfs.tar" of="$NVME_IMG" bs=512 seek=100 conv=notrunc 
 IOMMU_ARGS=()
 if [[ "${IOMMU:-0}" == "1" ]]; then
   IOMMU_ARGS=(-device intel-iommu,aw-bits=48)
+elif [[ "${IOMMU:-0}" == "ir" ]]; then
+  # VT-d with interrupt remapping (ECAP.IR + QI); TCG so no split irqchip.
+  IOMMU_ARGS=(-device intel-iommu,aw-bits=48,intremap=on)
 elif [[ "${IOMMU:-0}" == "amd" ]]; then
   IOMMU_ARGS=(-device amd-iommu,dma-remap=on)
 fi

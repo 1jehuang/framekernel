@@ -720,7 +720,8 @@ Successful serialized vfork is not general scheduler/concurrency acceptance.
 
 **Status: VT-d/AMD-Vi remapping with per-device domains (see "Intel VT-d DMA
 remapping" below), bounded VT-d domain/ledger proofs and a proved, QEMU-tested
-fail-closed admission policy, AMD-Vi DTE/IVRS parity proofs. No interrupt remapping,
+fail-closed admission policy, AMD-Vi DTE/IVRS parity proofs, deny-by-default VT-d interrupt remapping
+(QEMU-tested). No AMD-Vi interrupt remapping,
 data-path descriptor capabilities or `.metal` acceptance.**
 ENA control-plane DMA targets and MMIO bases are now HAL-owned capabilities
 (see the ENA section above). NVMe/e1000 and data-path descriptors are not.
@@ -828,7 +829,19 @@ its stray Identify to an unmapped frame blocked (1 IOMMU fault) and `nvme_ok=1`,
 ENA 46:00.0 attached to domain 2. The run failed overall because ENA CREATE_SQ
 returned status 6 with no IOMMU fault (a separate open ENA issue), so this is
 partial hardware evidence, not P0.6 acceptance.
-Gaps: no interrupt remapping; not yet verified on `.metal`. P0.6 remains open until hardware acceptance.
+VT-d interrupt remapping: when a unit advertises ECAP.IR and QI, init enables
+queued invalidation (all later context/IOTLB flushes go through QI with a wait
+descriptor), installs a 256-entry all-zero (not-present) IRTE table, keeps
+compatibility-format interrupts blocked (CFIS verified clear) and sets IRE. Every
+device MSI or DMA write to 0xFEEx_xxxx is thus blocked until a source-validated
+IRTE is installed (drivers currently poll, so none are). Kani
+`prove_vtd_interrupt_remapping_encoding` (IRTE encode/decode with full SID
+validation, zero entry produces no interrupt, remappable MSI handle roundtrip,
+compat format never treated as remappable, QI tail and wait encoding) passed in
+0.23 s; host test `vtd_ir_encoding`; `scripts/run-qemu-iommu-ir.sh`
+(intel-iommu,intremap=on) and `IOMMU=1 run-qemu.sh` both passed on the cloud
+runner with "interrupt remapping on". Not modeled: QI hardware ordering.
+Gaps: no AMD-Vi interrupt remapping; not yet verified on `.metal`. P0.6 remains open until hardware acceptance.
 
 ### Shared page-table walker and IOMMU revocation (December 2, 2026)
 
