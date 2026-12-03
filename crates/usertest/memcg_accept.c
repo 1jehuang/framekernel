@@ -1,6 +1,8 @@
 /* Guest acceptance for cgroup v2 memory.max: memory.current/max/events
- * files, OOM kill (SIGKILL) of a task faulting past memory.max, ENOMEM from
- * a syscall whose user copy faults past memory.max, uncharge on free, and
+ * files, memcg OOM kill (SIGKILL) of a task faulting past memory.max from
+ * user mode or from a syscall's usercopy (Linux charges in the fault and
+ * OOM-kills there), the control-plane quota acting as the parent cgroup's
+ * memory.max, uncharge on free, and
  * memory.max parsing. With "--require" (the rust-kernel runner) a missing
  * or read-only cgroup is a failure; without it (host bwrap validation) the
  * test skips. */
@@ -107,8 +109,10 @@ int main(int argc, char **argv) {
     CHECK(10, set_max("max\n") == 0);
     CHECK(11, read_long(CG "memory.current") <= base + 16 * PAGE);
 
-    /* 2. A syscall whose user copy faults past memory.max gets ENOMEM and
-     * the caller survives. */
+    /* 2. A syscall whose usercopy faults past memory.max takes the Linux
+     * memcg OOM path: the caller is SIGKILLed before returning to user mode
+     * (copy_to_user into an untouched buffer: read; copy_from_user from an
+     * untouched buffer: write). */
     static char src[64 * 4096];
     memset(src, 'x', sizeof src);
     int fd = open("/workspace/memcg-src.bin", O_RDWR | O_CREAT | O_TRUNC, 0600);
@@ -118,28 +122,63 @@ int main(int argc, char **argv) {
         CHECK(13, w > 0);
         off += (size_t)w;
     }
-    char *dst = mmap(NULL, sizeof src, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    CHECK(14, dst != MAP_FAILED);
-    CHECK(15, set_max_bytes(read_long(CG "memory.current") + 4 * PAGE) == 0);
-    ssize_t n = pread(fd, dst, sizeof src, 0);
-    int e = errno;
-    CHECK(16, set_max("max\n") == 0);
-    CHECK(17, (n == -1 && e == ENOMEM) || (n > 0 && n < (ssize_t)sizeof src));
-    CHECK(18, n == -1 || dst[0] == 'x');
+    for (int mode = 0; mode < 2; mode++) {
+        long kills = oom_kills();
+        pid = fork();
+        CHECK(14, pid >= 0);
+        if (pid == 0) {
+            char *buf2 = mmap(NULL, sizeof src, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (buf2 == MAP_FAILED) _exit(41);
+            if (set_max_bytes(read_long(CG "memory.current") + 4 * PAGE) != 0) _exit(40);
+            if (mode == 0)
+                (void)pread(fd, buf2, sizeof src, 0);
+            else
+                (void)pwrite(fd, buf2, sizeof src, 0);
+            _exit(42); /* must not be reached */
+        }
+        CHECK(15, waitpid(pid, &st, 0) == pid);
+        CHECK(16, WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+        CHECK(17, oom_kills() == kills + 1);
+        CHECK(18, set_max("max\n") == 0);
+    }
 
     /* 3. Unmapping returns the charge. */
+    char *dst = mmap(NULL, sizeof src, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(19, dst != MAP_FAILED);
+    CHECK(19, pread(fd, dst, 4096, 0) == 4096 && dst[0] == 'x');
+    memset(dst, 1, sizeof src);
     long before = read_long(CG "memory.current");
-    CHECK(19, munmap(dst, sizeof src) == 0);
-    CHECK(20, read_long(CG "memory.current") < before);
+    CHECK(20, munmap(dst, sizeof src) == 0);
+    CHECK(20, read_long(CG "memory.current") <= before - 64 * PAGE);
     close(fd);
     unlink("/workspace/memcg-src.bin");
 
-    /* 4. Limits round down to pages; "max" restores no limit. */
+    /* 4. The control-plane quota is the parent cgroup's memory.max: the
+     * tenant may write "max" (and reads back its own value), yet a child
+     * faulting 128 MiB is OOM killed at the 64 MiB quota. */
+    CHECK(24, set_max("max\n") == 0);
+    CHECK(25, read_text(CG "memory.max", buf, sizeof buf) == 0 && !strcmp(buf, "max\n"));
+    long kills = oom_kills();
+    pid = fork();
+    CHECK(26, pid >= 0);
+    if (pid == 0) {
+        long pages = 32768;
+        char *p = mmap(NULL, pages * PAGE, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) _exit(41);
+        for (long i = 0; i < pages; i++) p[i * PAGE] = 1;
+        _exit(42);
+    }
+    CHECK(27, waitpid(pid, &st, 0) == pid);
+    if (require) CHECK(28, WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL && oom_kills() == kills + 1);
+
+    /* 5. Limits round down to pages; "max" restores no limit. */
     CHECK(21, set_max("1000000\n") == 0);
     CHECK(22, read_text(CG "memory.max", buf, sizeof buf) == 0 && !strcmp(buf, "999424\n"));
     CHECK(23, set_max("max\n") == 0);
-    printf("memcg_accept: memory.max OOM kill, ENOMEM, uncharge, parsing ok (oom_kill=%ld)\n",
+    printf("memcg_accept: memory.max OOM kill (fault, read, write, quota), uncharge, parsing ok (oom_kill=%ld)\n",
            oom_kills());
     return 0;
 }

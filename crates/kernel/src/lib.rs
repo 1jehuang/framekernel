@@ -48,6 +48,11 @@ const WORKLOAD_BENCH_REPEATS: usize = if cfg!(feature = "workload-bench") {
     0
 };
 
+/// Control-plane memory quota above launch usage for the memcg_accept
+/// tenant (64 MiB). memcg_accept relies on this exact headroom.
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+const MEMCG_ACCEPT_QUOTA_FRAMES: u64 = 16384;
+
 /// Report a failed workload sample as a structured acceptance failure
 /// (one greppable `[acceptance] FAIL` line) and fail the run, not a panic.
 #[cfg(any(target_os = "uefi", target_os = "none"))]
@@ -1310,17 +1315,22 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     );
                 }
                 if cproc.vfs.read_file("/", "/bin/memcg_accept").is_ok() {
+                    // Launch the tenant under a control-plane quota (the parent
+                    // cgroup's memory.max): 64 MiB above current usage.
+                    let quota = hal::mm::charge_stats().0 + MEMCG_ACCEPT_QUOTA_FRAMES;
+                    linux_abi::set_memcg_quota(quota);
                     let (_, status) = run_build_fixture(
                         cproc.vfs.fork(),
                         117,
                         "/bin/memcg_accept",
                         &["/bin/memcg_accept", "--require"],
                     );
-                    assert_eq!(status, 0, "cgroup memory.max acceptance failed");
                     let (cur, max) = hal::mm::charge_stats();
-                    assert_eq!(max, u64::MAX, "memcg_accept left memory.max set");
+                    linux_abi::set_memcg_quota(u64::MAX);
+                    assert_eq!(status, 0, "cgroup memory.max acceptance failed");
+                    assert_eq!(max, quota, "tenant lifted the control-plane memory quota");
                     kprintln!(
-                        "[rust-kernel] memcg acceptance: memory.max OOM kill, syscall ENOMEM, uncharge (memory.current={} pages)",
+                        "[rust-kernel] memcg acceptance: memory.max OOM kill (user fault + uaccess), uncharge (memory.current={} pages)",
                         cur
                     );
                 }

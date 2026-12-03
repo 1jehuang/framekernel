@@ -998,12 +998,11 @@ impl ProcessContext {
     fn buffered_write(&mut self, path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
         if path == MEMORY_MAX_PATH {
             let frames = parse_memory_max(src).ok_or(-EINVAL)?;
-            // The tenant may tighten or relax its limit only up to the
-            // control-plane quota: it can never lift its own quota.
-            if frames > MEMCG_CEILING.load(core::sync::atomic::Ordering::Relaxed) {
-                return Err(-1); // EPERM
-            }
-            hal::mm::set_charge_limit(frames);
+            // Linux hierarchy: the tenant cgroup's own value is stored as
+            // written; the control-plane quota is the parent's memory.max,
+            // so the effective limit is the minimum of the two.
+            MEMCG_TENANT_MAX.store(frames, core::sync::atomic::Ordering::Relaxed);
+            apply_memcg_limit();
             return offset.checked_add(src.len()).ok_or(-EINVAL);
         }
         if self.wbuf.as_ref().is_some_and(|(p, _)| p != path) {
@@ -1072,9 +1071,9 @@ impl ProcessContext {
         };
         if copy(buf).is_err() {
             // Demand-fault the source and retry once (see `copy_in`).
-            self.fault_in_range(user_ptr, len);
+            let oom = self.fault_in_range(user_ptr, len);
             let (_, buf) = self.wbuf.as_mut().ok_or(-EBADF)?;
-            if let Err(e) = copy(buf) {
+            if let Err(e) = if oom { Err(-ENOMEM) } else { copy(buf) } {
                 // Never leave a zero-filled extension behind a failed write.
                 if buf.len() > old_len {
                     let _ = buf.set_len(old_len);
@@ -1531,7 +1530,15 @@ impl ProcessContext {
             if paging::translate(page).is_none() {
                 let (ok, kind) = resolve_fault(self, page, false);
                 if !ok {
-                    return kind == crate::stats::Fault::MemcgOom;
+                    if kind == crate::stats::Fault::MemcgOom {
+                        // Linux charges in the fault and runs the memcg OOM
+                        // killer there: the caller is SIGKILLed before it
+                        // returns to user mode (see `maybe_deliver_signal`).
+                        self.memcg_oom
+                            .store(true, core::sync::atomic::Ordering::Relaxed);
+                        return true;
+                    }
+                    return false;
                 }
             }
             page += PAGE_SIZE;
@@ -1988,7 +1995,13 @@ impl ProcessContext {
                 .iter()
                 .any(|v| v.start <= src && src < v.end && v.file_data.is_some());
             if paging::translate(src).is_none() && file_backed {
-                self.fault_in_range(src, PAGE_SIZE as usize);
+                // A file page that cannot be faulted in must not read back
+                // as zeros: fail the move (ENOMEM at memory.max).
+                let oom = self.fault_in_range(src, PAGE_SIZE as usize);
+                if oom || paging::translate(src).is_none() {
+                    let _ = self.sys_munmap(new, new_len);
+                    return if oom { -ENOMEM } else { -EFAULT };
+                }
             }
             // Untouched anonymous pages read as zero, as the new mapping does.
             if paging::translate(src).is_some() {
@@ -3727,17 +3740,31 @@ pub(crate) static MEMCG_OOM_KILLS: core::sync::atomic::AtomicU64 =
 
 pub(crate) const MEMORY_MAX_PATH: &str = "/sys/fs/cgroup/memory.max";
 
-/// Control-plane `memory.max` quota in frames (`u64::MAX` = none). Tenant
-/// writes to `memory.max` above it fail with `EPERM`.
+/// Control-plane quota in frames (`u64::MAX` = none): the parent cgroup's
+/// `memory.max`, which the tenant can neither read nor lift.
 pub(crate) static MEMCG_CEILING: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// Control plane: set the tenant memory quota (frames) and apply it.
-// Called by the control-plane tenant launch path (not wired yet).
-#[allow(dead_code)]
+/// The tenant cgroup's own `memory.max` (frames) as last written.
+pub(crate) static MEMCG_TENANT_MAX: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn apply_memcg_limit() {
+    use core::sync::atomic::Ordering::Relaxed;
+    hal::mm::set_charge_limit(
+        MEMCG_TENANT_MAX
+            .load(Relaxed)
+            .min(MEMCG_CEILING.load(Relaxed)),
+    );
+}
+
+/// Control plane, at tenant launch: set the tenant memory quota (frames,
+/// `u64::MAX` = none) and reset the tenant's own `memory.max` to `max`.
 pub fn set_memcg_quota(frames: u64) {
-    MEMCG_CEILING.store(frames, core::sync::atomic::Ordering::Relaxed);
-    hal::mm::set_charge_limit(frames);
+    use core::sync::atomic::Ordering::Relaxed;
+    MEMCG_CEILING.store(frames, Relaxed);
+    MEMCG_TENANT_MAX.store(u64::MAX, Relaxed);
+    apply_memcg_limit();
 }
 
 /// Parse a cgroup v2 `memory.max` write: `max` or a byte count (rounded
@@ -4380,13 +4407,7 @@ pub const SIGSEGV_STATUS: i32 = SIGNALED | 11;
 /// action of an unhandled SIGSEGV); keep running the rest of the session.
 pub fn user_fault_hook(sig: i32) -> Option<(hal::syscall::UserRegs, u64)> {
     // A #PF at cgroup memory.max is a memcg OOM kill: SIGKILL, not SIGSEGV.
-    let oom = CURRENT_PROC.lock().as_ref().is_some_and(|p| {
-        p.memcg_oom
-            .swap(false, core::sync::atomic::Ordering::Relaxed)
-    });
-    let sig = if oom {
-        MEMCG_OOM_KILLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        hal::kprintln!("[memcg] memory.max reached: OOM kill (SIGKILL)");
+    let sig = if memcg_oom_kill_current() {
         SIGKILL as i32
     } else {
         sig
@@ -4403,6 +4424,23 @@ pub fn user_fault_hook(sig: i32) -> Option<(hal::syscall::UserRegs, u64)> {
 }
 const SIGKILL: u64 = 9;
 const SIGSTOP: u64 = 19;
+
+/// If the current process hit cgroup `memory.max` (user #PF or a syscall's
+/// usercopy fault), consume the flag and account a memcg OOM kill. Linux's
+/// memcg OOM killer picks the largest task in the cgroup; a tenant workspace
+/// is one cgroup, and the faulting task is the one we can kill without
+/// another task's state, so it is the victim. Returns whether to SIGKILL.
+fn memcg_oom_kill_current() -> bool {
+    let oom = CURRENT_PROC.lock().as_ref().is_some_and(|p| {
+        p.memcg_oom
+            .swap(false, core::sync::atomic::Ordering::Relaxed)
+    });
+    if oom {
+        MEMCG_OOM_KILLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        hal::kprintln!("[memcg] memory.max reached: OOM kill (SIGKILL)");
+    }
+    oom
+}
 
 /// Linux `wait4` status word for an internal child status.
 fn linux_wait_status(code: i32) -> i32 {
@@ -4582,10 +4620,16 @@ impl ProcessContext {
 /// `handle_syscall` frame (the nested-exec chain is stack-bound in debug).
 #[inline(never)]
 fn maybe_deliver_signal(ret: i64, action: &mut SyscallAction) {
-    let pending = CURRENT_PROC
-        .lock()
-        .as_ref()
-        .is_some_and(|p| p.ready_signals() != 0);
+    let (pending, oom) = CURRENT_PROC.lock().as_ref().map_or((false, false), |p| {
+        (
+            p.ready_signals() != 0,
+            p.memcg_oom.load(core::sync::atomic::Ordering::Relaxed),
+        )
+    });
+    if oom && memcg_oom_kill_current() {
+        *action = exit_current(SIGNALED | SIGKILL as i32);
+        return;
+    }
     if pending {
         deliver_pending_signal(ret, action, false);
     }

@@ -353,7 +353,8 @@ impl CowVfs {
                 return pseudo(alloc::format!("{}\n", cur * hal::PAGE_SIZE).as_bytes());
             }
             crate::linux_abi::MEMORY_MAX_PATH => {
-                let (_, max) = hal::mm::charge_stats();
+                let max =
+                    crate::linux_abi::MEMCG_TENANT_MAX.load(core::sync::atomic::Ordering::Relaxed);
                 return pseudo(crate::linux_abi::render_memory_max(max).as_bytes());
             }
             "/sys/fs/cgroup/memory.events" => {
