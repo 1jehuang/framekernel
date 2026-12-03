@@ -61,6 +61,12 @@ pub const fn is_e1000(dev: &PciDevice) -> bool {
         && matches!(dev.device_id, 0x100E | 0x100F | 0x1004 | 0x100C)
 }
 
+/// CPUID.1:ECX[31]: set by hypervisors, clear on bare metal.
+#[inline]
+pub fn hypervisor_present() -> bool {
+    core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0
+}
+
 /// Encode a legacy TX descriptor (`addr`, `len`, cmd = EOP|IFCS|RS).
 #[inline]
 pub const fn encode_tx_desc(addr: u64, len: u16) -> [u8; 16] {
@@ -142,6 +148,11 @@ impl E1000 {
     pub fn init(dev: &PciDevice) -> Result<Self, &'static str> {
         if !is_e1000(dev) || dev.bar0 == 0 {
             return Err("not an e1000 device");
+        }
+        // Unproved, QEMU-only driver (see scripts/unsafe-proof-ledger.txt):
+        // refuse it on bare metal (CPUID.1:ECX[31] hypervisor bit clear).
+        if !hypervisor_present() {
+            return Err("e1000 is QEMU-only; refused on bare metal");
         }
         crate::iommu::attach(dev)?;
         crate::pci::enable_bus_master(dev);
