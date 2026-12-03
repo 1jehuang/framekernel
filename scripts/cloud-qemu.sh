@@ -132,7 +132,7 @@ if [[ \$IMG == rk-kani ]] && ! docker image inspect rk-kani >/dev/null 2>&1; the
 fi
 docker run --rm --name "rk-\$JOB" --init --network host --device /dev/kvm -u 1000:1000 --group-add "\$(stat -c %g /dev/kvm)" \\
   -v /srv/rk:/srv/rk -v /srv/rk/cargo-registry:/home/rk/.cargo/registry -w \$D/src \\
-  -e JOB_OUT=\$D/out -e CARGO_TERM_COLOR=never -e CARGO_NET_OFFLINE -e RELEASE -e BIOS_FEATURES -e KANI_JOBS \$IMG "\$@"; rc=\$?
+  -e JOB_OUT=\$D/out -e CARGO_TERM_COLOR=never -e CARGO_NET_OFFLINE -e RELEASE -e BIOS_FEATURES -e AWS_METAL_TYPE -e KANI_JOBS \$IMG "\$@"; rc=\$?
 touch /srv/rk/last-activity
 echo "[rk-job] \$JOB rc=\$rc"; exit \$rc
 EOS
@@ -248,7 +248,7 @@ set +e
 # --rust VER / JOB_RUST=VER: per-job toolchain (cached on the runner); the
 # image's pinned toolchain is only the default.
 WRAP=(); [[ -n "${JOB_RUST:-}" ]] && WRAP=(scripts/cloud-rust-wrap.sh "$JOB_RUST")
-"${RS[@]}" ubuntu@"$ip" RK_IMAGE="${RK_IMAGE:-rk-arch}" KANI_JOBS="${KANI_JOBS:-}" BIOS_FEATURES="${BIOS_FEATURES:-}" RELEASE="${RELEASE:-}" bash /usr/local/bin/rk-job "$JOB" "$SHA" "$DIRTY" "${WRAP[@]}" "$@"
+"${RS[@]}" ubuntu@"$ip" RK_IMAGE="${RK_IMAGE:-rk-arch}" KANI_JOBS="${KANI_JOBS:-}" BIOS_FEATURES="${BIOS_FEATURES:-}" AWS_METAL_TYPE="${AWS_METAL_TYPE:-}" RELEASE="${RELEASE:-}" bash /usr/local/bin/rk-job "$JOB" "$SHA" "$DIRTY" "${WRAP[@]}" "$@"
 rc=$?
 set -e
 mkdir -p "$ROOT/target/cloud-qemu/$JOB"

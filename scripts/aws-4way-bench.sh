@@ -21,13 +21,30 @@ if [[ -n "$DIRTY" ]]; then
   fi
   REV="$REV-dirty"
 fi
-[[ "${SKIP_ROOTFS_BUILD:-0}" == 1 ]] || { "$ROOT/scripts/build-usertests.sh" >/dev/null && "$ROOT/scripts/build-rustc-rootfs.sh" >/dev/null; } || { echo "[4way] usertests/rootfs build failed" >&2; exit 1; }
+# c8a (AMD Nitro) is UEFI-only: boot the BIOS image via hybrid (uefi-preferred) AMI.
+case "$AWS_METAL_TYPE" in c7i*) RK_BOOT_MODE_DEFAULT=bios ;; *) RK_BOOT_MODE_DEFAULT=hybrid ;; esac
+RK_BOOT_MODE="${RK_BOOT_MODE:-$RK_BOOT_MODE_DEFAULT}"
+if [[ "${RUNNER_BUILD:-0}" == 1 ]]; then
+  # No local cargo (operator laptop): build image + rootfs on the cloud runner at
+  # this exact clean rev and use them as PREBUILT_IMG / ROOTFS_TAR.
+  [[ "$REV" != *-dirty ]] || { echo "[4way] RUNNER_BUILD needs a clean, pushed HEAD" >&2; exit 2; }
+  J=$(BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" "$ROOT/scripts/cloud-qemu.sh" --rev "$REV" scripts/build-4way-inputs-job.sh 2>&1 \
+      | tee /dev/stderr | sed -nE 's/.*job ([^ ]+) rc=0.*/\1/p' | tail -1)
+  [[ -n "$J" ]] || { echo "[4way] runner input build failed" >&2; exit 1; }
+  D="$ROOT/target/cloud-qemu/$J"
+  zstd -dqf "$D/rust-kernel-bios.img.zst" -o "$D/rust-kernel-bios.img"
+  zstd -dqf "$D/rustc-rootfs.tar.zst" -o "$D/rustc-rootfs.tar"
+  export PREBUILT_IMG="$D/rust-kernel-bios.img" ROOTFS_TAR="$D/rustc-rootfs.tar"
+  # The runner image is the hybrid (pMBR GRUB + ESP) layout; its uefi-preferred AMI
+  # boots legacy BIOS on c7i and UEFI on c8a.
+  RK_BOOT_MODE=hybrid
+else
+  [[ "${SKIP_ROOTFS_BUILD:-0}" == 1 ]] || { "$ROOT/scripts/build-usertests.sh" >/dev/null && "$ROOT/scripts/build-rustc-rootfs.sh" >/dev/null; } || { echo "[4way] usertests/rootfs build failed" >&2; exit 1; }
+fi
 OUT="$ROOT/target/4way-$(date +%Y%m%d-%H%M%S)-$REV"; mkdir -p "$OUT"
 TAR_SHA=$(sha256sum "$ROOTFS_TAR" | cut -c1-16)
 printf 'rev=%s tar_sha256=%s type=%s samples=%s date=%s\n' "$REV" "$TAR_SHA" "$AWS_METAL_TYPE" "$SAMPLES" "$(date -u +%FT%TZ)" | tee "$OUT/stamp"
-# c8a (AMD Nitro) is UEFI-only: boot the BIOS image via hybrid (uefi-preferred) AMI.
-case "$AWS_METAL_TYPE" in c7i*) RK_BOOT_MODE_DEFAULT=bios ;; *) RK_BOOT_MODE_DEFAULT=hybrid ;; esac
-BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="${RK_BOOT_MODE:-$RK_BOOT_MODE_DEFAULT}" MAX_WAIT_SECS="${RK_MAX_WAIT_SECS:-2400}" \
+BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="$RK_BOOT_MODE" MAX_WAIT_SECS="${RK_MAX_WAIT_SECS:-2400}" \
   "$ROOT/scripts/aws-metal-boot-test.sh" > "$OUT/rk.log" 2>&1 & P1=$!
 MAX_WAIT_SECS=2400 "$ROOT/scripts/aws-linux-baseline.sh" > "$OUT/linux.log" 2>&1 & P2=$!
 MAX_WAIT_SECS=4800 "$ROOT/scripts/aws-gvisor-baseline.sh" > "$OUT/gvisor.log" 2>&1 & P3=$!

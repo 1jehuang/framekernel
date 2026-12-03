@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Cloud-runner job: build every 4-way input (usertests, rustc rootfs tar, and the
+# rk BIOS/hybrid image with BIOS_FEATURES, default workload-bench) and return
+# them via $JOB_OUT, so aws-4way-bench.sh RUNNER_BUILD=1 needs no local cargo.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+"$ROOT/scripts/build-usertests.sh" >/dev/null
+"$ROOT/scripts/build-rustc-rootfs.sh" >/dev/null
+BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="${BOOT_MODE:-hybrid}" \
+  AWS_METAL_TYPE="${AWS_METAL_TYPE:-c8a.metal-24xl}" DRY_RUN=1 ROOTFS_TAR="$ROOT/target/rustc-rootfs.tar" \
+  "$ROOT/scripts/aws-metal-boot-test.sh"
+zstd -q -T0 -f "$ROOT/target/rust-kernel-bios.img" -o "${JOB_OUT:?}/rust-kernel-bios.img.zst"
+zstd -q -T0 -f "$ROOT/target/rustc-rootfs.tar" -o "$JOB_OUT/rustc-rootfs.tar.zst"
+ls -la "$JOB_OUT"
