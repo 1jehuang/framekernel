@@ -132,8 +132,14 @@ impl<const N: usize> DmaLedger<N> {
             Ok(_) => Err(DmaError::Conflict),
             Err(_) if self.len == N => Err(DmaError::Full),
             Err(i) => {
-                self.pfn.copy_within(i..self.len, i + 1);
-                self.did.copy_within(i..self.len, i + 1);
+                // Element-wise shift (not copy_within): same semantics, but the
+                // verifier sees a bounded loop instead of a symbolic-length memmove.
+                let mut k = self.len;
+                while k > i {
+                    self.pfn[k] = self.pfn[k - 1];
+                    self.did[k] = self.did[k - 1];
+                    k -= 1;
+                }
                 self.pfn[i] = pfn;
                 self.did[i] = did;
                 self.len += 1;
@@ -150,8 +156,12 @@ impl<const N: usize> DmaLedger<N> {
         if self.did[i] != did {
             return false;
         }
-        self.pfn.copy_within(i + 1..self.len, i);
-        self.did.copy_within(i + 1..self.len, i);
+        let mut k = i;
+        while k + 1 < self.len {
+            self.pfn[k] = self.pfn[k + 1];
+            self.did[k] = self.did[k + 1];
+            k += 1;
+        }
         self.len -= 1;
         true
     }
