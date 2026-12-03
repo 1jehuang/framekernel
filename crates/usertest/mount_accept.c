@@ -130,7 +130,29 @@ static void child(void) {
   CHECK(pivot("/workspace/mnt-src", "/workspace/nr/old") == -1 && errno == EINVAL,
         "put_old not under new_root -> EINVAL");
   CHECK(chdir("/workspace/nr") == 0, "chdir newroot");
+  /* Dirfds opened before the pivot keep naming the same directories. */
+  int dfd_data = open("/workspace/nr/data", O_RDONLY | O_DIRECTORY);
+  int dfd_old = open("/workspace", O_RDONLY | O_DIRECTORY);
+  CHECK(dfd_data >= 0 && dfd_old >= 0, "pre-pivot dirfds");
   CHECK(pivot(".", "old") == 0, "pivot_root");
+  {
+    char c[4] = {0};
+    int f = openat(dfd_data, "a", O_RDONLY);
+    CHECK(f >= 0 && read(f, c, sizeof c) == 1, "openat(pre-pivot dirfd in new root)");
+    if (f >= 0) close(f);
+    f = openat(dfd_old, "mnt-src/a", O_RDONLY);
+    CHECK(f >= 0, "openat(pre-pivot dirfd in old root, now under put_old)");
+    if (f >= 0) close(f);
+    /* `..` from the old tree climbs to the new root and stops there. */
+    CHECK(faccessat(dfd_old, "../../../../data/a", F_OK, 0) == 0,
+          "dirfd .. chain ends at the new root");
+    CHECK(faccessat(dfd_old, "../../../../workspace", F_OK, 0) == -1 && errno == ENOENT,
+          "dirfd .. chain cannot reach the old root");
+    CHECK(faccessat(dfd_data, "../old/workspace/mnt-src/a", F_OK, 0) == 0,
+          "old root visible under put_old before detach");
+    close(dfd_data);
+    close(dfd_old);
+  }
   CHECK(chdir("/") == 0, "chdir /");
   CHECK(umount2("/old", MNT_DETACH) == 0, "detach old root");
   CHECK(get("/data/a", buf, sizeof buf) == 1, "bind visible in new root");

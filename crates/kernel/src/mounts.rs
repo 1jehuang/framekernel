@@ -164,6 +164,27 @@ pub fn join_under(base: &str, rest: &str) -> String {
     s
 }
 
+/// Where the object at old namespace path `p` appears after
+/// `pivot_root(new_root, put_old)` (both normalized, `put_old` under
+/// `new_root`): paths inside the new root lose that prefix, everything else
+/// (the old root) now hangs below `put_old`. The mount table moves mount
+/// points with exactly this map, so open dirfds and cwds remapped by it keep
+/// naming the same directory, as Linux fds keep their dentry.
+pub fn pivot_remap(p: &str, new_root: &str, put_old: &str) -> String {
+    if is_under(p, new_root) {
+        let rest = strip(p, new_root);
+        if rest.is_empty() {
+            String::from("/")
+        } else {
+            String::from(rest)
+        }
+    } else {
+        let put_rel = strip(put_old, new_root);
+        let put_rel = if put_rel.is_empty() { "/" } else { put_rel };
+        join_under(put_rel, strip(p, "/"))
+    }
+}
+
 /// Is `p` a normalized absolute path (no empty, `.` or `..` components)?
 pub fn is_normalized(p: &str) -> bool {
     is_normalized_bytes(p.as_bytes())
@@ -462,16 +483,7 @@ impl MountTable {
         inner.extend(outer);
         self.mounts = inner;
         for m in &mut self.mounts {
-            if is_under(&m.target, new_root) {
-                let rest = strip(&m.target, new_root);
-                m.target = if rest.is_empty() {
-                    String::from("/")
-                } else {
-                    String::from(rest)
-                };
-            } else {
-                m.target = join_under(&put_rel, strip(&m.target, "/"));
-            }
+            m.target = pivot_remap(&m.target, new_root, put_old);
         }
         // The new root becomes the first (root) mount.
         let ni = self
@@ -572,6 +584,22 @@ impl MountTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pivot_remap_keeps_objects() {
+        let r = |p| pivot_remap(p, "/w/nr", "/w/nr/old");
+        assert_eq!(r("/w/nr"), "/");
+        assert_eq!(r("/w/nr/data"), "/data");
+        assert_eq!(r("/"), "/old");
+        assert_eq!(r("/w"), "/old/w");
+        assert_eq!(r("/w/nrx"), "/old/w/nrx");
+        // pivot_root(".", "."): the old root covers the new root.
+        assert_eq!(pivot_remap("/bin", "/w/nr", "/w/nr"), "/bin");
+        // Every result is normalized and absolute (contained in the tenant).
+        for p in ["/", "/w", "/w/nr", "/w/nr/a/b", "/x/y"] {
+            assert!(is_normalized(&r(p)), "{p}");
+        }
+    }
 
     /// What bubblewrap does for `--ro-bind / / --bind /work /work --proc /proc`.
     fn bwrap() -> MountTable {

@@ -380,17 +380,29 @@ impl ProcessContext {
             }
             self.flush_wbuf();
             self.vfs.with_mounts(|t| t.pivot_root(&nn, &pn))?;
-            // Linux moves a cwd at the old root to the new root; a cwd inside
-            // the new root keeps pointing at the same directory.
-            self.cwd = if mounts::is_under(&self.cwd, &nn) {
-                let rest = &self.cwd[if nn == "/" { 0 } else { nn.len() }..];
-                if rest.is_empty() {
-                    String::from("/")
-                } else {
-                    String::from(rest)
+            // Linux keeps every open fd and the cwd on its dentry; a cwd at
+            // the old root moves to the new root (chroot_fs_refs). Our fds
+            // and cwd hold namespace paths, so move them with the same map
+            // the mount table used: they keep naming the same directory, and
+            // `*at(dirfd, ..)` from a pre-pivot dirfd resolves like Linux.
+            // Kernel-synthesised /proc, /sys and /dev files do not depend on
+            // the mount table, so those fds keep their path.
+            let synthetic = |p: &str| {
+                ["/proc", "/sys", "/dev"]
+                    .iter()
+                    .any(|t| mounts::is_under(p, t))
+            };
+            for e in self.fds.iter_mut().flatten() {
+                if let FdEntry::File { path, .. } = e {
+                    if !synthetic(path) {
+                        *path = mounts::pivot_remap(path, &nn, &pn);
+                    }
                 }
-            } else {
+            }
+            self.cwd = if self.cwd == "/" {
                 String::from("/")
+            } else {
+                mounts::pivot_remap(&self.cwd, &nn, &pn)
             };
             Ok(())
         })();
