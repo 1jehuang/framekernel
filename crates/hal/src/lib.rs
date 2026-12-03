@@ -33,6 +33,7 @@ pub mod boot;
 pub mod boottime;
 pub mod context;
 pub mod debugreg;
+pub mod dmaguard;
 pub mod dmar;
 pub mod e1000;
 pub mod ena;
