@@ -11,10 +11,17 @@
 #        3-way merged (git merge-file) onto origin's current version instead
 #        of overwriting it. Conflicts abort the push.
 #        --allow-delete  permit removing files or >200 lines from one file.
+#
+# usage: scripts/safe-push.sh --sha COMMIT [--tree TREE] [--dry-run] [--allow-delete]
+#        Push an already-built (and gated) commit as-is, never reading the
+#        worktree. COMMIT must have exactly one parent == current origin/main
+#        (rebase and re-gate if main moved) and, with --tree, that exact tree.
 set -euo pipefail
-msg=""; dry=0; allowdel=0; since=""; paths=()
+msg=""; dry=0; allowdel=0; since=""; paths=(); sha=""; wanttree=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --sha) sha="$2"; shift 2 ;;
+    --tree) wanttree="$2"; shift 2 ;;
     -m) msg="$2"; shift 2 ;;
     --dry-run) dry=1; shift ;;
     --since) since="$2"; shift 2 ;;
@@ -22,6 +29,26 @@ while [ $# -gt 0 ]; do
     *) paths+=("$1"); shift ;;
   esac
 done
+if [ -n "$sha" ]; then
+  [ -z "$msg$since" ] && [ ${#paths[@]} -eq 0 ] || { echo "--sha takes no -m/--since/paths" >&2; exit 2; }
+  cd "$(git rev-parse --show-toplevel)"
+  c=$(git rev-parse --verify "$sha^{commit}")
+  git fetch -q origin main
+  base=$(git rev-parse origin/main)
+  parents=$(git rev-list --parents -n1 "$c" | cut -d' ' -f2-)
+  [ "$parents" = "$base" ] || { echo "REFUSING: parent of $c is '$parents', origin/main is $base. Rebase and re-gate."; exit 1; }
+  tree=$(git rev-parse "$c^{tree}")
+  [ -z "$wanttree" ] || [ "$tree" = "$(git rev-parse --verify "$wanttree^{tree}")" ] \
+    || { echo "REFUSING: tree of $c is $tree, not the gated $wanttree"; exit 1; }
+  echo "== diff --stat origin/main ($base) vs $c:"
+  git diff --stat "$base" "$c"
+  dels=$(git diff --numstat "$base" "$c" | awk '$2>200{print $3" (-"$2")"}')
+  [ -z "$dels" ] || [ $allowdel = 1 ] || { echo "REFUSING: >200 deleted lines in: $dels (pass --allow-delete if intended)"; exit 1; }
+  [ $dry = 1 ] && { echo "dry run, not pushed"; exit 0; }
+  # Not a force push: a racing push makes this fail, never overwrites.
+  git push -q origin "$c:refs/heads/main" && { echo "pushed $c"; exit 0; }
+  echo "push rejected (origin moved?): rebase, re-gate, retry" >&2; exit 1
+fi
 [ -n "$msg" ] && [ -n "$since" ] && [ ${#paths[@]} -gt 0 ] || { echo "usage: $0 -m msg --since REV [--dry-run] path..." >&2; exit 2; }
 since=$(git rev-parse --verify "$since^{commit}")
 cd "$(git rev-parse --show-toplevel)"
