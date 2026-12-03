@@ -56,3 +56,19 @@ per-syscall averages for openat/statx jitter +/-1-10% between `b454699` and
 `f01fc67`, whose fast paths differ only by one removed lock. Separate
 `[bench-sample]` serial logs per boot need distinct rev prefixes (8..12 chars)
 because `qb-<rev>.serial.log` is overwritten when a rev repeats.
+
+## CAS shared_hit fault-around (cf0abef)
+
+The window is now one leaf-table walk (`paging::occupied_mask`) plus one
+`SHARED_RO_PAGES` range scan, instead of 16 `translate` calls and 16 BTreeMap
+gets made under the global lock. QEMU/KVM `run-qemu-rustc`, two interleaved
+A/B runs (3852bbc vs 300dbcb, cf0abef~1 vs cf0abef), 20 boots per side:
+
+| metric | base median | cf0abef median | diff | 95% bootstrap CI |
+|---|---|---|---|---|
+| `[acct] pf shared_hit` cyc/fault | 5647 | 3560 | -2087 (-37%) | [-2502, -1762] |
+| total kernel-side sys, Mcyc | 5497 | 5261 | -236 (-4.3%) | [-1245, +169] (n.s.) |
+
+Every boot with the change has a lower shared_hit cost than every base boot
+except one (5414). About 8.3k shared_hit faults per build put the saving at
+roughly 17 Mcyc, which is below the noise of total sys.
