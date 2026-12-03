@@ -4,6 +4,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+# RUSTC_QEMU_RUN_DIR isolates the rootfs, disk image, ESP and serial log so
+# concurrent agents sharing target/ cannot clobber an in-flight run.
+RUN_DIR="${RUSTC_QEMU_RUN_DIR:-$ROOT/target}"
+mkdir -p "$RUN_DIR"
+export RUSTC_ROOTFS_STAGE="${RUSTC_ROOTFS_STAGE:-$RUN_DIR/rustc-rootfs}"
+export RUSTC_ROOTFS_ARCHIVE="${RUSTC_ROOTFS_ARCHIVE:-$RUN_DIR/rustc-rootfs.tar}"
 "$ROOT/scripts/build-usertests.sh"
 "$ROOT/scripts/build-rustc-rootfs.sh"
 
@@ -12,18 +18,18 @@ if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
   features=(--features jcode-workload); ram=16G; disk=4G; wall=1800
 fi
 rustup run stable cargo build "${features[@]}" --release -p boot-uefi --target x86_64-unknown-uefi
-ESP="$ROOT/target/esp"
+ESP="$RUN_DIR/esp"
 mkdir -p "$ESP/EFI/BOOT"
 cp "$ROOT/target/x86_64-unknown-uefi/release/boot-uefi.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
 
 OVMF="/usr/share/edk2/x64/OVMF_CODE.4m.fd"
 [[ -f "$OVMF" ]] || OVMF="/usr/share/ovmf/x64/OVMF_CODE.4m.fd"
 
-NVME_IMG="$ROOT/target/nvme-rustc.img"
+NVME_IMG="$RUN_DIR/nvme-rustc.img"
 truncate -s "$disk" "$NVME_IMG"
-dd if="$ROOT/target/rustc-rootfs.tar" of="$NVME_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
+dd if="$RUSTC_ROOTFS_ARCHIVE" of="$NVME_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
 
-SERIAL_LOG="$ROOT/target/qemu-rustc.serial.log"
+SERIAL_LOG="$RUN_DIR/qemu-rustc.serial.log"
 set +e
 timeout "${QEMU_TIMEOUT_SECONDS:-$wall}" qemu-system-x86_64 \
   -machine q35 -enable-kvm -cpu host \
@@ -49,7 +55,8 @@ for marker in \
   'linked std acceptance: compile + link + run + exact result passed' \
   'offline Cargo acceptance: path dependency + build.rs + executable + exact result passed' \
   'scripted acceptance 20-cargo-test passed' \
-  'scripted acceptance 30-cargo-vendor-test passed'; do
+  'scripted acceptance 30-cargo-vendor-test passed' \
+  'scripted acceptance 40-concurrency passed'; do
   if ! grep -Fq "$marker" "$SERIAL_LOG"; then
     echo "Missing mandatory acceptance marker: $marker" >&2
     exit 1

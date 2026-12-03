@@ -71,6 +71,19 @@ EOF
 "$RUSTC_BIN" --edition=2021 "$STAGE/workspace/spawn_probe.rs" \
   -C panic=abort -C linker=/usr/bin/gcc -o "$STAGE/bin/spawn_probe"
 copy_shared_deps "$STAGE/bin/spawn_probe"
+"$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/concurrency.rs" \
+  -C linker=/usr/bin/gcc -o "$STAGE/bin/concurrency_probe"
+copy_shared_deps "$STAGE/bin/concurrency_probe"
+"$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/lld_wrap.rs" \
+  -C linker=/usr/bin/gcc -o "$STAGE/bin/lld-wrap"
+copy_shared_deps "$STAGE/bin/lld-wrap"
+mkdir -p "$STAGE/workspace/acceptance.d"
+printf '%s\n' /workspace /bin/concurrency_probe /workspace/concurrency-result.txt \
+  > "$STAGE/workspace/acceptance.d/40-concurrency.run"
+printf '%s\n' /workspace/concurrency-result.txt /workspace/concurrency-result.expected \
+  > "$STAGE/workspace/acceptance.d/40-concurrency.check"
+printf 'threads joined=60 mutex=8000 atomic=8000 pingpong=100 chan=314850 pipe=PIPE OK echo_status=0 exit7=7\n' \
+  > "$STAGE/workspace/concurrency-result.expected"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/fork_private.c" -o "$STAGE/bin/fork_private"
 copy_shared_deps "$STAGE/bin/fork_private"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/vfork_accept.c" -o "$STAGE/bin/vfork_accept"
@@ -227,7 +240,10 @@ if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
   cp -a --reflink=auto "$JCODE_INPUT_STAGE/source" "$JCODE_INPUT_STAGE/dependencies" "$STAGE/workspace/j/"
   cfg="$STAGE/workspace/j/source/.cargo/config.toml"
   sed -n '/^\[source.crates-io\]/,$p' "$cfg" > "$STAGE/workspace/j/sources.toml"
-  sed 's@/workspace/cargo-target@/workspace/j-target@g' "$STAGE/workspace/cargo-fixture/.cargo/config.toml" > "$cfg"
+  # Proc-macros link with -shared, so route links through the PIE-stripping shim.
+  sed -e 's@/workspace/cargo-target@/workspace/j-target@g' \
+    -e 's@linker=/bin/ld.lld@linker=/bin/lld-wrap@' \
+    "$STAGE/workspace/cargo-fixture/.cargo/config.toml" > "$cfg"
   cat "$STAGE/workspace/j/sources.toml" >> "$cfg"
 fi
 tar --format=ustar -C "$STAGE" -cf "$ARCHIVE" bin lib64 usr workspace

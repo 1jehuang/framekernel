@@ -268,6 +268,8 @@ struct VforkCaller {
 pub struct ProcessContext {
     pub pid: i64,
     pub cwd: String,
+    /// Absolute path of the running executable (`/proc/self/exe`).
+    pub exe: String,
     pub vfs: CowVfs,
     pub rng: SandboxRng,
     brk_cur: u64,
@@ -424,6 +426,7 @@ impl ProcessContext {
         Self {
             pid,
             cwd: String::from("/workspace"),
+            exe: String::from("/workspace/bin/rust-kernel"),
             vfs,
             rng: SandboxRng::from_hardware(),
             brk_cur: USER_BRK_BASE,
@@ -1323,7 +1326,7 @@ impl ProcessContext {
             Err(e) => return e,
         };
         if path == "/proc/self/exe" {
-            let target = b"/workspace/bin/rust-kernel";
+            let target = self.exe.as_bytes();
             let n = target.len().min(bufsiz);
             return uaccess::copy_to_user(buf_ptr, &target[..n])
                 .map(|()| n as i64)
@@ -2426,6 +2429,7 @@ fn begin_serialized_child(child_stack: u64, isolated: bool, tidptr: Option<u64>)
     }
     let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
     child.cwd = parent.cwd.clone();
+    child.exe = parent.exe.clone();
     child.inherit_fds(&parent, false);
     child.brk_cur = parent.brk_cur;
     child.mmap_next = parent.mmap_next;
@@ -2608,6 +2612,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     };
     let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
     child.cwd = parent.cwd.clone();
+    child.exe = CowVfs::normalize_path(&parent.cwd, &path).unwrap_or(path);
     child.inherit_fds(&parent, true);
     child.rng.reseed_on_fork();
     set_current_process(child);

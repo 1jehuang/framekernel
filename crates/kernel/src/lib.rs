@@ -81,6 +81,7 @@ fn run_build_fixture_in(
     .expect("load acceptance fixture");
     let mut process = linux_abi::ProcessContext::new(pid, vfs);
     process.cwd = String::from(cwd);
+    process.exe = String::from(path);
     linux_abi::set_current_process(process);
     kprintln!(
         "[rust-kernel] acceptance entering {} heap={}K",
