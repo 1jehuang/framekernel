@@ -279,8 +279,8 @@ tests cover boundary values (29 HAL lib tests pass). A KVM UEFI/QEMU boot of the
 patched image exited 33 (`~/.jcode/scratch/p0-priv/serial.log`), exercising
 threaded `SwitchThread` workloads and nested exec.
 
-Not proved: that the assembly actually consumes these values (trusted naked
-`asm!`), the IDT gate/IST encoding, `iretq` paths from trap handlers, signal-frame
+Not proved: (the assembly consuming these values is now translation-validated,
+see "Entry/exit machine code"), the IDT gate/IST encoding, `iretq` paths from trap handlers, signal-frame
 restore in the kernel crate (it reaches the HAL only through `SwitchThread`, which
 is now checked), GS/debug-register/XSAVE scrubbing, per-CPU state, and
 NMI/#MC/#DB-on-entry hazards. No AWS `.metal` run.
@@ -708,7 +708,7 @@ mappings. Hosted code deliberately rejects nonempty copies and cannot test this.
 STAR/GDT privilege-level and user-return admission proofs (see "Privilege-transition
 admission"; `prove_star_gdt_privilege_levels` covers both the Intel RPL-forcing and
 the AMD verbatim-SS `sysretq` selector models via `sysret_selectors_amd`, the
-c8a.metal #GP(0x18) regression), selected encoding models and integration tests. Actual switch/entry/exit assembly,
+c8a.metal #GP(0x18) regression), selected encoding models and integration tests. Entry/exit assembly is translation-validated (scripts/verify-entry-asm.py), context-switch assembly,
 interrupt state and scheduler lifetimes remain unproved.**
 
 - Prove actual entry/exit assembly matches Rust struct layouts and ABIs, preserves
@@ -1138,7 +1138,7 @@ These supersede the "dealloc of a DMA-mapped frame", "fail-open", "no AMD-Vi",
 
 ### x86-TSO litmus tests and six more unsafe modules (December 3, 2026)
 
-**x86-TSO (herd7 7.56.3, `x86tso.cat`).** `scripts/run-litmus.sh` (step 5/5 of
+**x86-TSO (herd7 7.56.3, `x86tso.cat`).** `scripts/run-litmus.sh` (step 5/6 of
 `verify-unsafe.sh`) runs `scripts/litmus/*.litmus`, which mirror the shootdown's
 cross-CPU accesses. Each run must match `expect.txt`, and every safety test has a
 mutated twin that must be reachable, so no test passes vacuously:
@@ -1157,6 +1157,74 @@ and the litmus tests cover only memory ordering. (c) A page walk is modelled as 
 ordinary load after the flush. IPI delivery ordering relative to prior stores
 (SDM: a `WRMSR` to the x2APIC ICR is not serializing) is not relied on, because
 responders read `REQ_GEN` after taking the IPI and the poll loop covers late delivery.
+
+**Full-protocol x86-TSO proof (Kani, `tlb::tso_proofs`).** The litmus tests above
+check ordering shapes only. These harnesses run the production `shootdown` and
+`respond` over an operational x86-TSO machine (Owens/Sarkar/Sewell): per-CPU FIFO
+store buffers with arbitrary drains, store forwarding, `XCHG` (`publish`) and
+serializing `invlpg`/`mov cr3` draining the issuing CPU's buffer, a walker that reads
+memory only (never a store buffer), and speculative refills right after a flush.
+The initiator's PTE clear is the paging code's plain `write_volatile`.
+
+| Harness | Property | Result |
+|---|---|---|
+| `prove_tso_shootdown_ack_implies_no_stale_translation` | `true` implies that the PTE clear is in memory and no target holds a stale entry, for any target set and initial ack state | proved |
+| `mutant_tso_unlocked_publish_is_unsound` (`should_panic`) | if the generation is published before the PTE clear (plain `MOV`s, non-serializing flush), a stale entry survives `true` | counterexample found as required |
+| `prove_tso_shootdown_live_under_fair_drain` | bounded liveness: with fair drains and IPI delivery, `shootdown` succeeds within one relax and every target acked `g` | proved |
+
+Scope: 3 CPUs (1 initiator, 2 responders), store buffers of depth 3, unwind 5,
+and up to 2 environment steps per initiator memory event. A responder body runs
+atomically at a hook point. This loses no behaviour, because its only shared store
+(the ack) stays buffered until an arbitrary later drain. Liveness is bounded and
+assumes fairness. Finding: making only `publish` a plain Release `MOV` is still safe under TSO, because FIFO store buffers keep the earlier PTE clear ahead of `REQ_GEN`. The first mutant version was proved safe, which is how this showed up. The SeqCst `XCHG` is load-bearing only for the store-buffering shapes (`register_sb`, the `USER_CPU` scope rule). It is not an unbounded N-CPU proof, which still needs an inductive
+(per-responder) argument. Hosted `justrust verify`, about 450 s.
+
+### Entry/exit machine code: translation validation (December 3, 2026)
+
+`scripts/verify-entry-asm.py` (step 6/6 of `verify-unsafe.sh`) builds the UEFI
+image and locates every naked entry stub through the PDB publics:
+`syscall_entry`, `iret_resume`, both user trampolines, `exit_to_kernel` and all 11
+`isr_*`. It disassembles each stub, checks that the mnemonics match the
+`naked_asm!` source and that call targets match the `sym` operands, and then
+symbolically executes every path over a fail-closed x86 subset. Any unmodelled
+instruction is a failure. Result: **20 contracts, 53 paths, 0 failures**.
+Contracts:
+- `swapgs` pairing. A GS access requires a kernel GS slot, and the NMI paths
+  handle both incoming GS states.
+- `sysretq` takes RCX, R11 and RSP, and every GPR, only from the frame written
+  after `dispatch_syscall` or from `EntryCpu.user_rsp`. The Kani-proved
+  `plan_sysret` contract (canonical RIP, sanitized RFLAGS) therefore reaches the
+  `sysretq`, and no kernel value leaks. A source check confirms that
+  `dispatch_syscall` cannot return without going through `plan_sysret`. The
+  no-handler `-ENOSYS` early return was fixed to go through it.
+- `SYSCALL_FMASK` clears IF, TF, DF, AC and NT.
+- Every call into Rust has a 16-byte aligned RSP, DF=0 (`cld`) and AC=0 (`clac`
+  when SMAP is on). Callees are assumed to follow the SysV contract.
+- `iretq` frames are correct (CS 0x23, RFLAGS 0x202), and the trampolines zero
+  the GPRs.
+- Trampoline + `exit_to_kernel` composition restores the callee-saved
+  registers and returns `eax = exit_code`.
+- KPTI: no CR3/CR4 write exists on these paths. The kernel has no KPTI today, and
+  the checker asserts that the write is absent, so adding KPTI will fail the check
+  until it is modelled.
+
+Bugs found and fixed (f70aefd, `trap.rs`): seven interrupt-gate stubs called Rust
+with DF possibly set from user mode (interrupt gates do not clear DF), and
+`isr_double_fault`/`isr_general_protection` called their handlers with
+RSP ≡ 8 (mod 16).
+
+Non-vacuity: `--selftest` applies 18 mutants to the real instruction streams:
+each `swapgs` dropped, swapped pops, `sysretq` RSP taken from the kernel stack,
+missing RCX/R11 reloads, a misaligned call, a dropped `clac`/`cld`, a wrong `iretq`
+CS/RFLAGS, a GPR not zeroed, and an unsaved return RSP. All are rejected,
+except a dropped `cld` in `syscall_entry`, which FMASK makes correct and which is
+accepted as expected.
+
+Trusted base: the `objdump` decoder, the checker's semantics of the modelled
+subset, separation between stack frames and per-CPU objects, the assumption that
+GS is hostile until `swapgs`, and the CPU's SYSCALL/SYSRET/interrupt-gate
+semantics. Not covered: #MC/#DB arriving between instructions, stack exhaustion,
+and the AMD `sysret` SS quirk beyond the existing selector proof.
 
 **Boar's demand-fault fast path (`paging`):** `map_4k_*` skips the shootdown only
 when the replaced PTE was not present. This is sound because x86 never caches

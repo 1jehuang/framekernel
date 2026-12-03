@@ -840,3 +840,327 @@ mod proofs {
         let _ = kani::cover!(init_pc == 2 && !bit);
     }
 }
+
+/// The same production `shootdown` / `respond` code over an operational
+/// x86-TSO machine (Owens, Sarkar, Sewell, "A better x86 memory model:
+/// x86-TSO") instead of sequential consistency.
+///
+/// Each CPU has a FIFO store buffer. A plain `mov` store (Release / Relaxed
+/// stores, and the `write_volatile` PTE clear) enters the buffer; any step may
+/// drain the oldest entry of any CPU to memory. Loads (every ordering, incl.
+/// SeqCst, compile to `mov`) forward from the CPU's own buffer, else read
+/// memory. Locked instructions (the SeqCst `xchg` in `publish`) and
+/// serializing instructions (`invlpg` in `local_flush`, `mov cr3` / `invpcid`
+/// in `flush_all`) drain the CPU's buffer first. The hardware page walker
+/// reads memory only, never a store buffer, so a TLB fill can see a PTE the
+/// initiator has already overwritten in its buffer: that is exactly the TSO
+/// hazard the SC model cannot express.
+///
+/// Interleaving reduction: every memory event goes through a hook that first
+/// lets the environment take any number (bounded by the unwind) of
+/// nondeterministic steps: drains, TLB fills, IPI deliveries running the
+/// production `respond`. A responder's body runs nested in such a hook, so
+/// initiator instructions do not interleave inside it; that loses nothing,
+/// because the only initiator events are loads of `ACK` and the IPI send, and
+/// `respond`'s single shared store (the ack) stays buffered until a drain that
+/// may happen at any later point.
+#[cfg(kani)]
+mod tso_proofs {
+    use super::*;
+
+    const N: usize = 3;
+    const SB: usize = 3;
+    const PTE: u8 = 0;
+    const REQ: u8 = 1;
+    const fn ack_loc(c: usize) -> u8 {
+        2 + c as u8
+    }
+    const LOCS: usize = 2 + N;
+
+    struct Tso {
+        mem: [u64; LOCS],
+        sb: [[(u8, u64); SB]; N],
+        sb_len: [usize; N],
+        /// TLB holds the translation of the unmapped page.
+        cached: [bool; N],
+        target: [bool; N],
+        pending: [bool; N],
+        /// Which CPU's code is executing a hook (0 = initiator).
+        cur: usize,
+        /// Mutations, for the non-vacuity covers.
+        publish_locked: bool,
+        local_flush_serializes: bool,
+        responder_flush_serializes: bool,
+        /// Liveness mode: relax drains everything and delivers every IPI.
+        fair: bool,
+        depth: u8,
+        /// Mutation: the PTE clear is issued after the generation is published.
+        pte_after_publish: bool,
+    }
+
+    impl Tso {
+        fn drain_one(&mut self, c: usize) {
+            if self.sb_len[c] == 0 {
+                return;
+            }
+            let (l, v) = self.sb[c][0];
+            self.mem[l as usize] = v;
+            let mut i = 1;
+            while i < SB {
+                self.sb[c][i - 1] = self.sb[c][i];
+                i += 1;
+            }
+            self.sb_len[c] -= 1;
+        }
+        fn drain_all(&mut self, c: usize) {
+            while self.sb_len[c] > 0 {
+                self.drain_one(c);
+            }
+        }
+        fn store(&mut self, c: usize, l: u8, v: u64) {
+            if self.sb_len[c] == SB {
+                self.drain_one(c); // a full buffer stalls until it drains
+            }
+            self.sb[c][self.sb_len[c]] = (l, v);
+            self.sb_len[c] += 1;
+        }
+        fn load(&self, c: usize, l: u8) -> u64 {
+            let mut i = self.sb_len[c];
+            while i > 0 {
+                i -= 1;
+                if self.sb[c][i].0 == l {
+                    return self.sb[c][i].1; // store forwarding
+                }
+            }
+            self.mem[l as usize]
+        }
+        /// The hardware walker: memory only.
+        fn walk_fill(&mut self, c: usize) {
+            if self.mem[PTE as usize] != 0 {
+                self.cached[c] = true;
+            }
+        }
+        /// Some environment steps before the next memory event.
+        fn env(&mut self) {
+            if self.depth > 0 {
+                return; // inside a responder: its own events still drain/fill
+            }
+            let mut k = 0;
+            while k < 2 && kani::any() {
+                k += 1;
+                let c: usize = kani::any();
+                kani::assume(c < N);
+                match kani::any::<u8>() % 3 {
+                    0 => self.drain_one(c),
+                    1 => self.walk_fill(c),
+                    _ => self.deliver(c),
+                }
+            }
+        }
+        fn deliver(&mut self, c: usize) {
+            if c != 0 && self.pending[c] {
+                self.pending[c] = false;
+                let saved = self.cur;
+                self.cur = c;
+                self.depth += 1;
+                respond(self, c);
+                self.depth -= 1;
+                self.cur = saved;
+            }
+        }
+        fn safe_for(&self, c: usize, g: u64) {
+            if self.mem[ack_loc(c) as usize] >= g || self.load(0, ack_loc(c)) >= g {
+                assert!(!self.cached[c] || self.mem[PTE as usize] != 0);
+            }
+        }
+    }
+
+    impl Responder for Tso {
+        fn read_gen(&self) -> u64 {
+            self.load(self.cur, REQ)
+        }
+        fn flush_all(&mut self) {
+            let c = self.cur;
+            if self.responder_flush_serializes {
+                self.drain_all(c);
+            }
+            self.cached[c] = false;
+            // Speculative walks may refill right after the flush.
+            if kani::any() {
+                self.walk_fill(c);
+            }
+        }
+        fn ack(&mut self, cpu: usize, generation: u64) {
+            self.store(self.cur, ack_loc(cpu), generation);
+        }
+    }
+
+    impl Initiator for Tso {
+        fn cpus(&self) -> usize {
+            N
+        }
+        fn self_index(&self) -> usize {
+            0
+        }
+        fn is_target(&self, cpu: usize) -> bool {
+            self.target[cpu]
+        }
+        fn local_flush(&mut self, _va: u64) {
+            self.env();
+            if self.local_flush_serializes {
+                self.drain_all(0);
+            }
+            self.cached[0] = false;
+        }
+        fn publish(&mut self, generation: u64) {
+            self.env();
+            if self.pte_after_publish {
+                self.store(0, REQ, generation);
+                self.store(0, PTE, 0);
+                return;
+            }
+            if self.publish_locked {
+                self.drain_all(0);
+                self.mem[REQ as usize] = generation;
+            } else {
+                self.store(0, REQ, generation);
+            }
+        }
+        fn send_ipi(&mut self, cpu: usize) {
+            self.env();
+            self.pending[cpu] = true;
+        }
+        fn acked(&self, cpu: usize) -> u64 {
+            self.load(0, ack_loc(cpu))
+        }
+        fn relax(&mut self) {
+            if self.fair {
+                let mut c = 0;
+                while c < N {
+                    self.drain_all(c);
+                    c += 1;
+                }
+                let mut c = 1;
+                while c < N {
+                    self.deliver(c);
+                    self.drain_all(c);
+                    c += 1;
+                }
+            } else {
+                self.env();
+            }
+        }
+    }
+
+    fn machine(fair: bool) -> Tso {
+        let mut m = Tso {
+            mem: [0; LOCS],
+            sb: [[(0, 0); SB]; N],
+            sb_len: [0; N],
+            cached: [true, kani::any(), kani::any()],
+            target: [true, true, kani::any()],
+            pending: [false; N],
+            cur: 0,
+            publish_locked: true,
+            local_flush_serializes: true,
+            responder_flush_serializes: true,
+            fair,
+            depth: 0,
+            pte_after_publish: false,
+        };
+        m.mem[PTE as usize] = 1;
+        // A non-target CPU registered (and flushed) after the PTE change.
+        if !m.target[2] {
+            m.cached[2] = false;
+        }
+        let g0: u64 = kani::any();
+        kani::assume(g0 < 1000);
+        m.mem[REQ as usize] = g0;
+        let mut c = 1;
+        while c < N {
+            let a: u64 = kani::any();
+            kani::assume(a <= g0);
+            m.mem[ack_loc(c) as usize] = a;
+            c += 1;
+        }
+        m
+    }
+
+    /// Initiator: the paging code's plain `write_volatile` PTE clear (into
+    /// CPU 0's store buffer), then production `shootdown`.
+    fn run(m: &mut Tso, spins: u32) -> (bool, u64) {
+        if !m.pte_after_publish {
+            m.store(0, PTE, 0);
+        }
+        let mut generation = m.mem[REQ as usize];
+        let ok = shootdown(&mut generation, m, 0x4000, spins);
+        (ok, generation)
+    }
+
+    /// @proves_module:tlb
+    /// TSO safety: over every x86-TSO execution (store buffers, arbitrary
+    /// drains, walker reads of memory, speculative refills right after a
+    /// flush), if production `shootdown` returns `true` then no target CPU
+    /// can still use the old translation: any cached entry was filled while
+    /// the PTE in memory was already cleared is impossible, and the PTE clear
+    /// has reached memory, so later walks see it.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_tso_shootdown_ack_implies_no_stale_translation() {
+        let mut m = machine(false);
+        let (ok, _g) = run(&mut m, 2);
+        if ok {
+            // The PTE clear is globally visible (walkers can never refill).
+            assert_eq!(m.mem[PTE as usize], 0);
+            let mut c = 0;
+            while c < N {
+                if c == 0 || m.target[c] {
+                    assert!(!m.cached[c], "stale translation survived a TSO shootdown");
+                }
+                c += 1;
+            }
+        }
+        kani::cover!(ok, "shootdown completes under TSO");
+    }
+
+    /// Non-vacuity (mutation): publish the generation before the PTE clear,
+    /// with plain `MOV`s and a non-serializing local flush. A responder can
+    /// then read `g`, flush, refill from the still-present PTE in memory and
+    /// ack, so `shootdown` returns `true` with a stale translation.
+    /// `should_panic`: the suite FAILS if this mutant is ever proved safe.
+    /// (Dropping only the `XCHG` is NOT a bug under TSO: FIFO store buffers
+    /// keep the PTE clear ahead of `REQ_GEN`; this harness's earlier
+    /// version showed exactly that.)
+    #[kani::proof]
+    #[kani::should_panic]
+    #[kani::unwind(5)]
+    fn mutant_tso_unlocked_publish_is_unsound() {
+        let mut m = machine(false);
+        m.publish_locked = false;
+        m.local_flush_serializes = false;
+        m.pte_after_publish = true;
+        let (ok, _g) = run(&mut m, 2);
+        if ok {
+            assert!(!m.cached[1], "TSO mutant: stale translation after ok");
+        }
+    }
+
+    /// @proves_module:tlb
+    /// TSO liveness (bounded, fair): if every CPU eventually drains its
+    /// store buffer and takes pending IPIs, production `shootdown` succeeds
+    /// within one relax for every target set and every initial ack state.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_tso_shootdown_live_under_fair_drain() {
+        let mut m = machine(true);
+        let (ok, g) = run(&mut m, 1);
+        assert!(ok);
+        let mut c = 1;
+        while c < N {
+            if m.target[c] {
+                assert!(m.mem[ack_loc(c) as usize] >= g && !m.cached[c]);
+            }
+            c += 1;
+        }
+    }
+}
