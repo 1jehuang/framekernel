@@ -14,16 +14,21 @@ WORK="${QBENCH_WORK:-$ROOT/target/qbench-work}"
 SMP="${QBENCH_SMP:-2}" MEM="${QBENCH_MEM:-6144M}"
 fail=0
 for R in "$@"; do
-  tag=$(echo "$R" | tr -c 'A-Za-z0-9._-\n' '_')
+  tag=$(echo "$R" | tr -c 'A-Za-z0-9._\n-' '_')
   D="$WORK/$tag"; mkdir -p "$D"
   find "$D" -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
   git -C "$ROOT" archive "$R" | tar -x -m -C "$D" || { echo "== $R: bad rev"; fail=1; continue; }
   (
     cd "$D"
-    ./scripts/build-usertests.sh >/dev/null 2>&1
-    ./scripts/build-rustc-rootfs.sh >/dev/null 2>&1
+    set -e
+    ./scripts/build-usertests.sh
+    ./scripts/build-rustc-rootfs.sh
     RELEASE=1 BIOS_FEATURES=workload-bench BIOS_LAYOUT=hybrid BIOS_IMG_SIZE=256M ./scripts/build-bios-img.sh
   ) > "$OUT/qb-$tag.build.log" 2>&1 || { echo "== $R build failed (see $OUT/qb-$tag.build.log)"; fail=1; continue; }
+  # A missing workload rootfs still boots and "passes" with no workloads.
+  if (( $(stat -c %s "$D/target/rustc-rootfs.tar" 2>/dev/null || echo 0) < 100000000 )); then
+    echo "== $R rootfs missing or tiny (see $OUT/qb-$tag.build.log)"; fail=1; continue
+  fi
   RUN="$D/run"; mkdir -p "$RUN"
   cp "$D/target/rust-kernel-bios.img" "$RUN/boot.img"
   rm -f "$RUN/bd.img" "$RUN/rf.img"; truncate -s 64M "$RUN/bd.img"; truncate -s 1G "$RUN/rf.img"
@@ -34,6 +39,7 @@ for R in "$@"; do
     -drive file="$RUN/rf.img",format=raw,if=none,id=b -device nvme,serial=ebs-rootfs,drive=b \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$OUT/qb-$tag.serial.log" 2>&1
   rc=$?
+  grep -aq '^\[bench-summary\]' "$OUT/qb-$tag.serial.log" || { echo "== $R no [bench-summary] lines"; fail=1; }
   echo "== $R rc=$rc profile=$(grep -ao 'build profile: [a-z]*' "$OUT/qb-$tag.serial.log" | head -1)"
   grep -a "^\[bench-summary\]" "$OUT/qb-$tag.serial.log" | python3 -c "
 import sys,re
