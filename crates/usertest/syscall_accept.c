@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -79,6 +80,19 @@ int main(void) {
     long r = syscall(SYS_time, &t);
     CHECK(r > 0 && r == t);
     CHECK(raw_err(syscall(SYS_time, (void *)8)) == -EFAULT);
+
+    // (st_dev, st_ino) identifies a file: stat == fstat, distinct dirs differ.
+    // clang's FileManager dedupes -I directories and headers by it.
+    struct stat s1, s2, s3;
+    CHECK(mkdir("/workspace/sa_d1", 0755) == 0 || errno == EEXIST);
+    CHECK(mkdir("/workspace/sa_d2", 0755) == 0 || errno == EEXIST);
+    CHECK(stat("/workspace/sa_d1", &s1) == 0 && stat("/workspace/sa_d2", &s2) == 0);
+    CHECK(S_ISDIR(s1.st_mode) && s1.st_ino != 0);
+    CHECK(s1.st_dev != s2.st_dev || s1.st_ino != s2.st_ino);
+    CHECK(stat("/workspace/sa.txt", &s1) == 0 && fstat(fd, &s2) == 0);
+    CHECK(s1.st_dev == s2.st_dev && s1.st_ino == s2.st_ino);
+    CHECK(chdir("/workspace") == 0 && stat("./sa_d1/../sa.txt", &s3) == 0);
+    CHECK(s3.st_dev == s1.st_dev && s3.st_ino == s1.st_ino);
 
     printf("syscall_accept: PASS\n");
     return 0;

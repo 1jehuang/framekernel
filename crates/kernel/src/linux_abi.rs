@@ -2045,12 +2045,8 @@ impl ProcessContext {
         stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
         let mode: u16 = if is_dir { 0o040755 } else { 0o100644 };
         stx[28..30].copy_from_slice(&mode.to_le_bytes());
-        let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in norm.as_bytes() {
-            ino ^= b as u64;
-            ino = ino.wrapping_mul(0x1000_0000_01b3);
-        }
-        stx[32..40].copy_from_slice(&(ino | 1).to_le_bytes());
+        stx[32..40].copy_from_slice(&path_ino(&norm).to_le_bytes());
+        stx[140..144].copy_from_slice(&1u32.to_le_bytes()); // stx_dev_minor (st_dev 1)
         stx[40..48].copy_from_slice(&len.to_le_bytes());
         uaccess::copy_to_user(statx_ptr, &stx)
             .map(|()| 0)
@@ -2093,6 +2089,14 @@ impl ProcessContext {
             return -EINVAL;
         }
         let mut st = [0u8; 144];
+        // Same (st_dev, st_ino) identity as fstat/statx: clang's FileManager
+        // and cargo dedupe files and directories by it.
+        if let Ok(norm) = crate::vfs::CowVfs::normalize_path(&self.cwd, &path) {
+            st[0..8].copy_from_slice(&1u64.to_le_bytes());
+            st[8..16].copy_from_slice(&path_ino(&norm).to_le_bytes());
+            st[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
+            st[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
+        }
         if self.vfs.is_dir(&self.cwd, &path) {
             let mode: u32 = 0o040755; // S_IFDIR | 0755
             st[24..28].copy_from_slice(&mode.to_le_bytes());
@@ -2143,14 +2147,12 @@ impl ProcessContext {
                 } else {
                     self.file_data("/", path).map(|d| d.len()).unwrap_or(0) as i64
                 };
-                let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
-                for &b in path.as_bytes() {
-                    ino ^= b as u64;
-                    ino = ino.wrapping_mul(0x1000_0000_01b3);
-                }
+                let ino = path_ino(path);
                 let mode: u32 = if is_dir { 0o040755 } else { 0o100644 }; // S_IFDIR or S_IFREG
                 st[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
-                st[8..16].copy_from_slice(&(ino | 1).to_le_bytes()); // st_ino
+                st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
+                st[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
+                st[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
                 st[24..28].copy_from_slice(&mode.to_le_bytes());
                 st[48..56].copy_from_slice(&len.to_le_bytes());
             }
@@ -3086,6 +3088,16 @@ fn queue_clone_thread(
         let _ = uaccess::copy_to_user(child_tidptr, &(tid as i32).to_le_bytes());
     }
     SyscallAction::Return(tid as i64)
+}
+
+/// Stable nonzero inode number for a normalized VFS path (FNV-1a).
+fn path_ino(norm: &str) -> u64 {
+    let mut ino: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in norm.as_bytes() {
+        ino ^= b as u64;
+        ino = ino.wrapping_mul(0x1000_0000_01b3);
+    }
+    ino | 1
 }
 
 /// Monotonic stub clock shared by `clock_gettime`, `gettimeofday` and `time`.
