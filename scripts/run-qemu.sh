@@ -14,6 +14,7 @@ else
   rustup run stable cargo build -p boot-uefi --target x86_64-unknown-uefi
   EFI_BIN="$ROOT/target/x86_64-unknown-uefi/debug/boot-uefi.efi"
 fi
+"$ROOT/scripts/check-kernel-softfloat.sh" "$EFI_BIN"
 
 ESP="$ROOT/target/esp"
 mkdir -p "$ESP/EFI/BOOT"

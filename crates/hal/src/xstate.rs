@@ -7,8 +7,13 @@
 //! every other component stay disabled, so no ZMM/opmask/AMX state exists that
 //! could leak between tenants.
 //!
-//! The user state is saved with `XSAVE64` on every syscall entry and restored
-//! with `XRSTOR64` before `sysretq` and on first entry to Ring 3. Fresh tasks and
+//! Lazy FP: the kernel is soft-float (enforced by
+//! `scripts/check-kernel-softfloat.sh`), so the live registers hold the user
+//! state for the whole syscall and are neither saved nor restored on the
+//! syscall hot path. They are saved with `XSAVE64` only when the kernel needs
+//! an image (`current_user_regs` for fork/clone/thread switch, and nested Ring
+//! 3 entry, which restores the parent's state on exit) and loaded with
+//! `XRSTOR64` only on a thread switch or first entry to Ring 3. Fresh tasks and
 //! execs restore [`crate::syscall::FxState::new`], whose XSTATE_BV leaves the
 //! AVX bit clear, so the processor loads the architectural init state (zero
 //! upper YMM halves). Fork copies the saved image. The kernel itself never

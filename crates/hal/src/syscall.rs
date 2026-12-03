@@ -274,7 +274,10 @@ pub(crate) mod x86_64 {
 
     static HANDLER_FN: AtomicUsize = AtomicUsize::new(0);
     static SYSCALL_INITIALIZED: AtomicU64 = AtomicU64::new(0);
-    static KERNEL_FX_RESET: FxState = FxState::new();
+    /// Scratch image `plan_sysret` fills on a thread switch; loaded into the
+    /// live FPU right before returning. Single syscall path per CPU, like
+    /// `LAST_USER_REGS`.
+    static mut SWITCH_FX: FxState = FxState::new();
     static LAST_USER_RIP: AtomicU64 = AtomicU64::new(0);
     static mut LAST_USER_REGS: UserRegs = UserRegs {
         r15: 0,
@@ -369,39 +372,15 @@ pub(crate) mod x86_64 {
             "push r13",
             "push r14",
             "push r15",
-            // RBP (already saved in the frame) anchors the frame; the FP area
-            // below it is 64-byte aligned as XSAVE requires.
+            // Lazy FP: the kernel is soft-float (no x87/SSE/AVX codegen), so the
+            // live FPU/SIMD registers keep the user state for the whole syscall.
+            // They are only saved on demand (`current_user_regs`, nested entry)
+            // and only loaded on a thread switch. RBP anchors the frame.
             "mov rbp, rsp",
-            "and rsp, -64",
-            "sub rsp, {fx_bytes}",
-            "cmp byte ptr [rip + {xsave_on}], 0",
-            "je 2f",
-            "mov eax, {xcr0}",
-            "xor edx, edx",
-            "xsave64 [rsp]",
-            // Run the kernel with clean upper YMM (no SSE/AVX transition stalls).
-            "vzeroupper",
-            "jmp 3f",
-            "2:",
-            "fxsave64 [rsp]",
-            "3:",
-            // Never run Rust with user-controlled exception masks/rounding.
-            "fxrstor64 [rip + {kernel_fx}]",
+            "and rsp, -16",
             "mov rdi, rbp",
-            "mov rsi, rsp",
             "cld",
             "call {dispatch}",
-            "cmp byte ptr [rip + {xsave_on}], 0",
-            "je 4f",
-            "mov rcx, rax", // RCX is reloaded from the frame below
-            "mov eax, {xcr0}",
-            "xor edx, edx",
-            "xrstor64 [rsp]",
-            "mov rax, rcx",
-            "jmp 5f",
-            "4:",
-            "fxrstor64 [rsp]",
-            "5:",
             "mov rsp, rbp",
             "pop r15",
             "pop r14",
@@ -421,14 +400,53 @@ pub(crate) mod x86_64 {
             "mov rsp, [rip + SYSCALL_USER_RSP]",
             "sysretq",
             dispatch = sym dispatch_syscall,
-            kernel_fx = sym KERNEL_FX_RESET,
-            fx_bytes = const core::mem::size_of::<FxState>(),
-            xsave_on = sym crate::xstate::XSAVE_ON,
-            xcr0 = const crate::xstate::XCR0_MANAGED,
         );
     }
 
-    extern "sysv64" fn dispatch_syscall(frame: &mut SyscallFrame, fx_state: &mut FxState) -> i64 {
+    /// Save the live user FPU/SIMD registers into `fx` (XSAVE64 or FXSAVE64).
+    #[inline(always)]
+    fn save_live_fx(fx: &mut FxState) {
+        if crate::xstate::enabled() {
+            // SAFETY: `fx` is a 64-byte aligned 1024-byte area, large enough for
+            // XCR0 = x87|SSE|AVX (checked against CPUID 0xD at boot). XSAVE only
+            // writes the area and reads XCR0-enabled register state.
+            unsafe {
+                asm!("xsave64 [{a}]", a = in(reg) fx.bytes.as_mut_ptr(),
+                    in("eax") crate::xstate::XCR0_MANAGED as u32, in("edx") 0u32,
+                    options(nostack, preserves_flags));
+            }
+        } else {
+            // SAFETY: 16-byte aligned 512-byte legacy region of `fx`.
+            unsafe {
+                asm!("fxsave64 [{a}]", a = in(reg) fx.bytes.as_mut_ptr(),
+                    options(nostack, preserves_flags));
+            }
+        }
+    }
+
+    /// Load `fx` into the live FPU/SIMD registers (XRSTOR64 or FXRSTOR64).
+    #[inline(always)]
+    fn load_live_fx(fx: &FxState) {
+        if crate::xstate::enabled() {
+            // SAFETY: `FxState` bytes are private and only produced by
+            // `FxState::new` or XSAVE/FXSAVE of real state, so MXCSR reserved
+            // bits and the XSAVE header are valid and XRSTOR cannot #GP. The
+            // kernel is soft-float, so replacing FP state cannot disturb it.
+            unsafe {
+                asm!("xrstor64 [{a}]", a = in(reg) fx.bytes.as_ptr(),
+                    in("eax") crate::xstate::XCR0_MANAGED as u32, in("edx") 0u32,
+                    options(nostack, preserves_flags, readonly));
+            }
+        } else {
+            // SAFETY: As above, legacy region with a valid MXCSR.
+            unsafe {
+                asm!("fxrstor64 [{a}]", a = in(reg) fx.bytes.as_ptr(),
+                    options(nostack, preserves_flags, readonly));
+            }
+        }
+    }
+
+    extern "sysv64" fn dispatch_syscall(frame: &mut SyscallFrame) -> i64 {
         let ptr = HANDLER_FN.load(Ordering::Acquire);
         if ptr == 0 {
             return -38; // -ENOSYS
@@ -436,28 +454,27 @@ pub(crate) mod x86_64 {
         // SAFETY: `HANDLER_FN` was stored from a valid `SyscallHandler` function pointer.
         let handler: SyscallHandler = unsafe { core::mem::transmute(ptr) };
         LAST_USER_RIP.store(frame.rcx, Ordering::Release);
-        // SAFETY: Single-threaded syscall entry on this CPU; snapshot current Ring 3 thread regs.
+        // SAFETY: Single-threaded syscall entry on this CPU; snapshot current
+        // Ring 3 GPRs. The FP image is captured lazily by `current_user_regs`.
         unsafe {
-            LAST_USER_REGS = UserRegs {
-                r15: frame.r15,
-                r14: frame.r14,
-                r13: frame.r13,
-                r12: frame.r12,
-                rbp: frame.rbp,
-                rbx: frame.rbx,
-                r11: frame.r11,
-                rcx: frame.rcx,
-                r9: frame.r9,
-                r8: frame.r8,
-                r10: frame.r10,
-                rdx: frame.rdx,
-                rsi: frame.rsi,
-                rdi: frame.rdi,
-                rax: frame.rax,
-                rsp: SYSCALL_USER_RSP,
-                fs_base: rdmsr(IA32_FS_BASE),
-                fx_state: *fx_state,
-            };
+            let r = &raw mut LAST_USER_REGS;
+            (*r).r15 = frame.r15;
+            (*r).r14 = frame.r14;
+            (*r).r13 = frame.r13;
+            (*r).r12 = frame.r12;
+            (*r).rbp = frame.rbp;
+            (*r).rbx = frame.rbx;
+            (*r).r11 = frame.r11;
+            (*r).rcx = frame.rcx;
+            (*r).r9 = frame.r9;
+            (*r).r8 = frame.r8;
+            (*r).r10 = frame.r10;
+            (*r).rdx = frame.rdx;
+            (*r).rsi = frame.rsi;
+            (*r).rdi = frame.rdi;
+            (*r).rax = frame.rax;
+            (*r).rsp = SYSCALL_USER_RSP;
+            (*r).fs_base = rdmsr(IA32_FS_BASE);
         }
         let args = SyscallArgs {
             nr: frame.rax,
@@ -468,9 +485,12 @@ pub(crate) mod x86_64 {
             a5: frame.r8,
             a6: frame.r9,
         };
-        match plan_sysret(frame, fx_state, handler(args)) {
+        // SAFETY: SWITCH_FX is only touched on this CPU's syscall path.
+        let switch_fx = unsafe { &mut *(&raw mut SWITCH_FX) };
+        match plan_sysret(frame, switch_fx, handler(args)) {
             SysretPlan::Sysret { rax, switch } => {
                 if let Some((rsp, fs_base)) = switch {
+                    load_live_fx(switch_fx);
                     // SAFETY: plan_sysret admitted RSP <= USER_MAX and a canonical
                     // user FS.base, so this WRMSR cannot #GP and sysretq is safe.
                     unsafe {
@@ -494,8 +514,18 @@ pub(crate) mod x86_64 {
     unsafe extern "sysv64" fn exit_to_kernel() -> ! {
         naked_asm!(
             "mov rsp, [rip + KERNEL_RETURN_RSP]",
+            // Reload the FP state live at entry (the parent's user state for a
+            // nested entry), then drop the aligned save area.
+            "cmp byte ptr [rip + {xsave_on}], 0",
+            "je 2f",
+            "mov eax, {xcr0}",
+            "xor edx, edx",
+            "xrstor64 [rsp]",
+            "jmp 3f",
+            "2:",
             "fxrstor64 [rsp]",
-            "add rsp, 520",
+            "3:",
+            "mov rsp, [rsp + {fx_bytes}]",
             "mov eax, [rip + USER_EXIT_CODE]",
             "pop r15",
             "pop r14",
@@ -504,6 +534,9 @@ pub(crate) mod x86_64 {
             "pop rbx",
             "pop rbp",
             "ret",
+            xsave_on = sym crate::xstate::XSAVE_ON,
+            xcr0 = const crate::xstate::XCR0_MANAGED,
+            fx_bytes = const core::mem::size_of::<FxState>(),
         );
     }
 
@@ -536,8 +569,35 @@ pub(crate) mod x86_64 {
             "push r13",
             "push r14",
             "push r15",
-            "sub rsp, 520",
+            // 64-byte aligned FP save area with the pre-alignment RSP stored
+            // right after it. With lazy FP the live state here is the parent's
+            // user state for a nested entry, so it must include AVX (XSAVE).
+            "mov rax, rsp",
+            "sub rsp, {area}",
+            "and rsp, -64",
+            "mov [rsp + {fx_bytes}], rax",
+            // XSAVE only updates the XSTATE_BV bits in RFBM and never writes
+            // header bytes 8..63; XRSTOR #GPs on any stray header bit, and this
+            // area is stack garbage, so zero the whole 64-byte header first.
+            "mov qword ptr [rsp + 512], 0",
+            "mov qword ptr [rsp + 520], 0",
+            "mov qword ptr [rsp + 528], 0",
+            "mov qword ptr [rsp + 536], 0",
+            "mov qword ptr [rsp + 544], 0",
+            "mov qword ptr [rsp + 552], 0",
+            "mov qword ptr [rsp + 560], 0",
+            "mov qword ptr [rsp + 568], 0",
+            "cmp byte ptr [rip + {xsave_on}], 0",
+            "je 4f",
+            "mov r8, rdx",
+            "mov eax, {xcr0}",
+            "xor edx, edx",
+            "xsave64 [rsp]",
+            "mov rdx, r8",
+            "jmp 5f",
+            "4:",
             "fxsave64 [rsp]",
+            "5:",
             "mov [rip + KERNEL_RETURN_RSP], rsp",
             // Load the fresh task image. With XSAVE its XSTATE_BV has AVX clear,
             // so XRSTOR puts the YMM upper halves in their zero init state.
@@ -577,6 +637,8 @@ pub(crate) mod x86_64 {
             user_rflags = const USER_RFLAGS,
             xsave_on = sym crate::xstate::XSAVE_ON,
             xcr0 = const crate::xstate::XCR0_MANAGED,
+            fx_bytes = const core::mem::size_of::<FxState>(),
+            area = const core::mem::size_of::<FxState>() + 64,
         );
     }
 
@@ -639,7 +701,11 @@ pub(crate) mod x86_64 {
 
     pub fn current_user_regs() -> UserRegs {
         // SAFETY: Read-only copy of the current syscall's saved Ring 3 register snapshot.
-        unsafe { LAST_USER_REGS }
+        let mut r = unsafe { LAST_USER_REGS };
+        // The kernel is soft-float and nested entries restore the parent's FP
+        // state on return, so the live FPU holds this thread's user state.
+        save_live_fx(&mut r.fx_state);
+        r
     }
 }
 
@@ -830,29 +896,23 @@ mod tests {
         let n = a.len();
         assert_eq!(a[n - 2], "mov rsp, [rip + SYSCALL_USER_RSP]");
         assert_eq!(a[n - 1], "sysretq");
-        // RBP anchors the frame; the FP area is 64-byte aligned below it and
-        // released by restoring RSP from RBP before the pops.
+        // Lazy FP: RBP anchors the frame, RSP is 16-byte aligned for the call,
+        // no FP state is saved or loaded on the hot path (the kernel is
+        // soft-float), and RSP is restored from RBP before the pops.
         let anchor = a.iter().position(|i| i == "mov rbp, rsp").unwrap();
         assert_eq!(a[anchor - 1], "push r15");
-        assert_eq!(a[anchor + 1], "and rsp, -64");
-        assert_eq!(a[anchor + 2], "sub rsp, {fx_bytes}");
-        let xsave = a.iter().position(|i| i == "xsave64 [rsp]").unwrap();
-        let fxsave = a.iter().position(|i| i == "fxsave64 [rsp]").unwrap();
-        let call = a.iter().position(|i| i == "call {dispatch}").unwrap();
-        let xrstor = a.iter().position(|i| i == "xrstor64 [rsp]").unwrap();
-        let fxrstor = a.iter().position(|i| i == "fxrstor64 [rsp]").unwrap();
-        assert!(anchor < xsave && xsave < fxsave && fxsave < call);
-        assert!(call < xrstor && xrstor < fxrstor);
-        assert_eq!(a[xsave - 2], "mov eax, {xcr0}");
-        assert_eq!(a[xsave - 1], "xor edx, edx");
-        assert_eq!(a[xrstor - 2], "mov eax, {xcr0}");
-        assert_eq!(a[xrstor - 3], "mov rcx, rax");
-        assert_eq!(a[xrstor + 1], "mov rax, rcx");
-        assert_eq!(a[fxrstor + 2], "mov rsp, rbp");
-        assert_eq!(a[fxrstor + 3], "pop r15");
-        assert!(a.contains(&"mov rdi, rbp".to_string()));
-        assert!(a.contains(&"mov rsi, rsp".to_string()));
-        assert!(a.contains(&"cld".to_string()));
+        assert_eq!(a[anchor + 1], "and rsp, -16");
+        assert_eq!(a[anchor + 2], "mov rdi, rbp");
+        assert_eq!(a[anchor + 3], "cld");
+        assert_eq!(a[anchor + 4], "call {dispatch}");
+        assert_eq!(a[anchor + 5], "mov rsp, rbp");
+        assert_eq!(a[anchor + 6], "pop r15");
+        assert!(!a.iter().any(|i| i.contains("xsave")
+            || i.contains("xrstor")
+            || i.contains("fxsave")
+            || i.contains("fxrstor")
+            || i.contains("xmm")
+            || i.contains("ymm")));
         // RBP is callee-saved in SysV, so it still anchors the frame after the call.
         for depth in 0..MAX_ENTRY_DEPTH {
             let top = (MAX_ENTRY_DEPTH - depth) * ENTRY_STACK_BYTES;
@@ -884,10 +944,25 @@ mod tests {
             .iter()
             .position(|i| i == "mov [rip + KERNEL_RETURN_RSP], rsp")
             .unwrap();
-        assert_eq!(t[save - 1], "fxsave64 [rsp]");
-        assert_eq!(t[save - 2], "sub rsp, 520");
-        assert_eq!(x[1], "fxrstor64 [rsp]");
-        assert_eq!(x[2], "add rsp, 520");
+        // The live (parent user) FP state is saved in full, AVX included, in a
+        // 64-byte aligned area whose slot after it holds the caller RSP.
+        assert_eq!(t[save - 1], "5:");
+        let xs = t.iter().position(|i| i == "xsave64 [rsp]").unwrap();
+        assert!(t[..xs].contains(&"and rsp, -64".to_string()));
+        assert!(t[..xs].contains(&"mov [rsp + {fx_bytes}], rax".to_string()));
+        assert_eq!(t[xs + 1], "mov rdx, r8");
+        for off in (512..576).step_by(8) {
+            let z = format!("mov qword ptr [rsp + {off}], 0");
+            assert!(t[..xs].contains(&z), "XSAVE header byte {off} not zeroed");
+        }
+        assert!(t[..save].contains(&"fxsave64 [rsp]".to_string()));
+        assert!(x.contains(&"xrstor64 [rsp]".to_string()));
+        assert!(x.contains(&"fxrstor64 [rsp]".to_string()));
+        let back = x
+            .iter()
+            .position(|i| i == "mov rsp, [rsp + {fx_bytes}]")
+            .unwrap();
+        assert_eq!(x[back + 2], "pop r15");
         let iret: std::vec::Vec<_> = regs(&t, "push ").into_iter().skip(6).collect();
         assert_eq!(
             iret,

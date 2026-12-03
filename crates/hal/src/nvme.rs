@@ -323,7 +323,7 @@ mod driver {
                 return Err("NVMe CAP.DSTRD places doorbells outside admitted window");
             }
 
-            let mut admin = QueuePair::new(0)?;
+            let admin = QueuePair::new(0)?;
             let io = QueuePair::new(1)?;
             let dma_buf = mm::alloc_frame().ok_or("OOM allocating NVMe DMA buffer")?;
             mm::zero_frame(&dma_buf);
