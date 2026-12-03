@@ -14,6 +14,9 @@
 #       Files the job writes to $JOB_OUT (exported) are copied back to
 #       target/cloud-qemu/<job>/.
 #   scripts/cloud-qemu.sh up|status|ssh|stop|terminate
+#   scripts/cloud-qemu.sh --mem64 ...   same, on a separate r8i.2xlarge (64 GiB)
+#       runner; RK_IMAGE=rk-kani selects an image with cargo-kani installed,
+#       e.g. RK_IMAGE=rk-kani KANI_JOBS=1 scripts/cloud-qemu.sh --mem64 scripts/verify-unsafe.sh
 #
 # Lifetime: tagged rk:test=rust-kernel + rk:role=cloud-qemu, rk:expires = launch
 # + 10 h (aws-reap.sh terminates after that; a detached aws-ttl-guard.sh does
@@ -23,7 +26,10 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REGION="${AWS_REGION:-us-east-1}"
-TYPE="${CLOUD_QEMU_TYPE:-c8i.4xlarge}"
+# --mem64 (first arg) selects a second runner for memory-heavy jobs (Kani).
+ROLE=cloud-qemu; DEF_TYPE=c8i.4xlarge
+if [[ "${1:-}" == --mem64 ]]; then ROLE=cloud-qemu-mem; DEF_TYPE=r8i.2xlarge; shift; fi
+TYPE="${CLOUD_QEMU_TYPE:-$DEF_TYPE}"
 TTL_SECS="${CLOUD_QEMU_TTL_SECS:-36000}"
 IDLE_MIN="${CLOUD_QEMU_IDLE_MIN:-30}"
 DISK_GIB="${CLOUD_QEMU_DISK_GIB:-200}"
@@ -35,7 +41,7 @@ log() { echo "[cloud-qemu] $*" >&2; }
 
 find_instance() {
   aws ec2 describe-instances --region "$REGION" \
-    --filters Name=tag:rk:role,Values=cloud-qemu Name=tag:rk:test,Values=rust-kernel \
+    --filters Name=tag:rk:role,Values=$ROLE Name=tag:rk:test,Values=rust-kernel \
               Name=instance-state-name,Values=pending,running,stopping,stopped \
     --query 'Reservations[].Instances[].[InstanceId,State.Name,PublicIpAddress]' --output text | head -1
 }
@@ -103,9 +109,14 @@ D=/srv/rk/jobs/\$JOB; mkdir -p \$D/out; touch /srv/rk/last-activity
 git clone -q --shared --no-checkout /srv/rk/repo.git \$D/src 2>/dev/null; git -C \$D/src checkout -q "\$REV" || exit 97
 if [[ \$DIRTY == 1 ]]; then rsync -a \$D/dirty/ \$D/src/ || exit 97; fi
 echo "[rk-job] \$JOB rev=\$(git -C \$D/src rev-parse --short HEAD)\$([[ \$DIRTY == 1 ]] && echo -dirty) host=\$(hostname) nproc=\$(nproc) script=\$*"
+IMG=\${RK_IMAGE:-rk-arch}
+if [[ \$IMG == rk-kani ]] && ! docker image inspect rk-kani >/dev/null 2>&1; then
+  echo "[rk-job] building rk-kani image (first use, ~10 min)"
+  printf 'FROM rk-arch\\nRUN cargo install --locked kani-verifier && cargo kani setup\\n' | docker build -q -t rk-kani - || exit 98
+fi
 docker run --rm --name "rk-\$JOB" --init --network host --device /dev/kvm -u 1000:1000 --group-add "\$(stat -c %g /dev/kvm)" \\
   -v /srv/rk:/srv/rk -v /srv/rk/cargo-registry:/home/rk/.cargo/registry -w \$D/src \\
-  -e JOB_OUT=\$D/out -e CARGO_TERM_COLOR=never -e CARGO_NET_OFFLINE -e RELEASE -e BIOS_FEATURES rk-arch "\$@"; rc=\$?
+  -e JOB_OUT=\$D/out -e CARGO_TERM_COLOR=never -e CARGO_NET_OFFLINE -e RELEASE -e BIOS_FEATURES -e KANI_JOBS \$IMG "\$@"; rc=\$?
 touch /srv/rk/last-activity
 echo "[rk-job] \$JOB rc=\$rc"; exit \$rc
 EOS
@@ -140,7 +151,7 @@ wait_ssh() {
 up() {
   local iid state ip
   # Serialize find-or-launch across agents on this machine (one shared runner).
-  exec 9>"${TMPDIR:-/tmp}/rk-cloud-qemu.lock"; flock 9
+  exec 9>"${TMPDIR:-/tmp}/rk-$ROLE.lock"; flock 9
   read -r iid state ip <<<"$(find_instance)" || true
   ensure_sg >/dev/null
   if [[ -z "${iid:-}" ]]; then
@@ -155,7 +166,7 @@ up() {
       --security-group-ids "$sg" --instance-initiated-shutdown-behavior stop \
       --user-data "$(userdata)" \
       --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=$DISK_GIB,VolumeType=gp3,Iops=6000,Throughput=500,DeleteOnTermination=true}" \
-      --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=rust-kernel},{Key=rk:role,Value=cloud-qemu},{Key=rk:expires,Value=$exp},{Key=Name,Value=rk-cloud-qemu}]" \
+      --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=rust-kernel},{Key=rk:role,Value=$ROLE},{Key=rk:expires,Value=$exp},{Key=Name,Value=rk-$ROLE}]" \
       --query 'Instances[0].InstanceId' --output text)
     log "launched $iid ($TYPE, nested virt, expires $(date -d @"$exp" +%FT%T))"
     setsid nohup "$ROOT/scripts/aws-ttl-guard.sh" "$REGION" "$iid" "$exp" "" "" >/dev/null 2>&1 </dev/null &
@@ -211,7 +222,7 @@ if (( DIRTY )); then
 fi
 log "job $JOB on $ip: $*"
 set +e
-"${RS[@]}" ubuntu@"$ip" bash /usr/local/bin/rk-job "$JOB" "$SHA" "$DIRTY" "$@"
+"${RS[@]}" ubuntu@"$ip" RK_IMAGE="${RK_IMAGE:-rk-arch}" KANI_JOBS="${KANI_JOBS:-}" bash /usr/local/bin/rk-job "$JOB" "$SHA" "$DIRTY" "$@"
 rc=$?
 set -e
 mkdir -p "$ROOT/target/cloud-qemu/$JOB"
