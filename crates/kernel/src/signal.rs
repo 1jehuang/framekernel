@@ -10,9 +10,6 @@
 //! frm: pretcode | ucontext (flags, link, stack, sigcontext, sigmask) | siginfo
 //! ```
 
-// Wired into delivery by the signal fpstate commit; host tests cover it now.
-#![allow(dead_code)]
-
 use hal::syscall::UserRegs;
 
 pub const SA_RESTORER: u64 = 0x0400_0000;

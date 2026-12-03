@@ -111,7 +111,8 @@ pub const SUPPORTED: &[Supported] = &[
     m(11, "munmap"),
     m(12, "brk"),
     m(13, "rt_sigaction"),
-    ms(14, "rt_sigprocmask"),
+    m(14, "rt_sigprocmask"),
+    m(15, "rt_sigreturn"),
     m(16, "ioctl"),
     m(17, "pread64"),
     m(18, "pwrite64"),
@@ -236,7 +237,7 @@ pub const SUPPORTED: &[Supported] = &[
 /// Supported syscalls whose primary path is intercepted by `linux_abi::handle_syscall`
 /// before `ProcessContext::dispatch` (process creation needs the global scheduler).
 /// `dispatch` alone returns `-ENOSYS` for them, so the dispatch sweep skips them.
-pub const INTERCEPTED_BEFORE_DISPATCH: &[u64] = &[57, 58];
+pub const INTERCEPTED_BEFORE_DISPATCH: &[u64] = &[15, 57, 58];
 
 /// High-risk / host-control Linux x86_64 syscalls that MUST remain denied.
 pub const DENIED_SYSCALLS: &[u64] = &[

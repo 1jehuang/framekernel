@@ -63,6 +63,135 @@ impl Default for FxState {
     }
 }
 
+/// Linux `_fpx_sw_bytes.magic1` ("FPXS"), at offset 464 of a signal `_fpstate`.
+pub const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
+/// Linux `FP_XSTATE_MAGIC2` ("FPXE"), stored right after the XSAVE image.
+pub const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
+/// Offset of `struct _fpx_sw_bytes` in the FXSAVE software-available bytes.
+const FPX_SW_OFFSET: usize = 464;
+/// Largest signal-frame `_fpstate` image (XSAVE x87|SSE|AVX + MAGIC2).
+pub const SIGFRAME_FP_MAX: usize = crate::xstate::XSAVE_AVX_BYTES + 4;
+
+fn rd32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+fn rd64(b: &[u8], o: usize) -> u64 {
+    let mut w = [0u8; 8];
+    w.copy_from_slice(&b[o..o + 8]);
+    u64::from_le_bytes(w)
+}
+
+impl FxState {
+    /// Bytes of the signal-frame `_fpstate` on this CPU (Linux
+    /// `fpu_user_cfg.max_size + FP_XSTATE_MAGIC2_SIZE`, or 512 for FXSR).
+    pub fn sigframe_size() -> usize {
+        Self::sigframe_size_for(crate::xstate::enabled())
+    }
+
+    const fn sigframe_size_for(xsave: bool) -> usize {
+        if xsave { SIGFRAME_FP_MAX } else { 512 }
+    }
+
+    /// Linux user `_fpstate` image: standard (non-compacted) XSAVE format with
+    /// `_fpx_sw_bytes` and MAGIC2, or the FXSAVE region alone without XSAVE.
+    /// Components whose XSTATE_BV bit is clear (XSAVE/XSAVEC skipped them) are
+    /// materialized to their init values so no stale save-area bytes leak.
+    pub fn to_sigframe(&self) -> ([u8; SIGFRAME_FP_MAX], usize) {
+        self.to_sigframe_for(crate::xstate::enabled())
+    }
+
+    fn to_sigframe_for(&self, xsave: bool) -> ([u8; SIGFRAME_FP_MAX], usize) {
+        use crate::xstate::{XCR0_MANAGED, XSAVE_AVX_BYTES, XSAVE_AVX_OFFSET, XSAVE_HEADER_OFFSET};
+        let mut out = [0u8; SIGFRAME_FP_MAX];
+        out[..512].copy_from_slice(&self.bytes[..512]);
+        out[FPX_SW_OFFSET..512].fill(0);
+        if !xsave {
+            return (out, 512);
+        }
+        let h = XSAVE_HEADER_OFFSET;
+        let bv = rd64(&self.bytes, h) & XCR0_MANAGED;
+        let avx = XSAVE_AVX_OFFSET as usize;
+        out[avx..XSAVE_AVX_BYTES].copy_from_slice(&self.bytes[avx..XSAVE_AVX_BYTES]);
+        if bv & 1 == 0 {
+            // x87 init: FCW 0x37F, FSW/FTW/FOP/FIP/FDP and ST0-7 zero.
+            out[0..24].fill(0);
+            out[0] = 0x7f;
+            out[1] = 0x03;
+            out[32..160].fill(0);
+        }
+        if bv & 2 == 0 {
+            // SSE init: XMM0-15 zero, MXCSR 0x1F80.
+            out[160..416].fill(0);
+            out[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        }
+        if bv & 4 == 0 {
+            out[avx..XSAVE_AVX_BYTES].fill(0);
+        }
+        out[h..h + 8].copy_from_slice(&bv.to_le_bytes());
+        // XCOMP_BV = 0 (standard format) and reserved header bytes zero.
+        out[h + 8..avx].fill(0);
+        let n = XSAVE_AVX_BYTES as u32;
+        let sw = FPX_SW_OFFSET;
+        out[sw..sw + 4].copy_from_slice(&FP_XSTATE_MAGIC1.to_le_bytes());
+        out[sw + 4..sw + 8].copy_from_slice(&(n + 4).to_le_bytes());
+        out[sw + 8..sw + 16].copy_from_slice(&XCR0_MANAGED.to_le_bytes());
+        out[sw + 16..sw + 20].copy_from_slice(&n.to_le_bytes());
+        out[XSAVE_AVX_BYTES..SIGFRAME_FP_MAX].copy_from_slice(&FP_XSTATE_MAGIC2.to_le_bytes());
+        (out, SIGFRAME_FP_MAX)
+    }
+
+    /// Validate a user `_fpstate` from `rt_sigreturn` (Linux
+    /// `restore_fpregs_from_user`). `img` holds [`Self::sigframe_size`] bytes.
+    /// Without valid `_fpx_sw_bytes` only the FXSAVE region is restored and AVX
+    /// returns to init. `None` (caller raises SIGSEGV) where XRSTOR/FXRSTOR
+    /// would #GP: MXCSR reserved bits, XSTATE_BV outside XCR0, nonzero
+    /// XCOMP_BV or reserved header bytes. Every accepted image is safe to load.
+    pub fn from_sigframe(img: &[u8]) -> Option<Self> {
+        Self::from_sigframe_for(img, crate::xstate::enabled(), crate::xstate::mxcsr_mask())
+    }
+
+    fn from_sigframe_for(img: &[u8], xsave: bool, mxcsr_mask: u32) -> Option<Self> {
+        use crate::xstate::{XCR0_MANAGED, XSAVE_AVX_BYTES, XSAVE_AVX_OFFSET, XSAVE_HEADER_OFFSET};
+        if img.len() < 512 || rd32(img, 24) & !mxcsr_mask != 0 {
+            return None;
+        }
+        let mut s = Self::new();
+        s.bytes[..512].copy_from_slice(&img[..512]);
+        s.bytes[FPX_SW_OFFSET..512].fill(0);
+        if !xsave {
+            return Some(s);
+        }
+        let n = XSAVE_AVX_BYTES;
+        let sw = FPX_SW_OFFSET;
+        let sw_ok = img.len() >= n + 4
+            && rd32(img, sw) == FP_XSTATE_MAGIC1
+            && rd32(img, sw + 4) as usize == n + 4
+            && rd32(img, sw + 16) as usize == n
+            && rd32(img, n) == FP_XSTATE_MAGIC2;
+        let h = XSAVE_HEADER_OFFSET;
+        let bv = if sw_ok {
+            let bv = rd64(img, h);
+            if bv & !XCR0_MANAGED != 0
+                || img[h + 8..XSAVE_AVX_OFFSET as usize]
+                    .iter()
+                    .any(|&b| b != 0)
+            {
+                return None;
+            }
+            let avx = XSAVE_AVX_OFFSET as usize;
+            s.bytes[avx..n].copy_from_slice(&img[avx..n]);
+            bv & rd64(img, sw + 8)
+        } else {
+            // FXSAVE-only frame: x87|SSE from the legacy region, AVX at init.
+            0b011
+        };
+        s.bytes[h..h + 8].copy_from_slice(&bv.to_le_bytes());
+        s.bytes[h + 8..h + 64].fill(0);
+        Some(s)
+    }
+}
+
 /// Ring 3 GPR and legacy x87/SSE snapshot. See `FxState` for AVX limitations.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -803,6 +932,52 @@ pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -
 mod tests {
     use super::*;
     use core::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn sigframe_fpstate_roundtrip_and_validation() {
+        use crate::xstate::XSAVE_HEADER_OFFSET as H;
+        let mut s = FxState::new();
+        s.bytes[160] = 0xaa; // XMM0 byte
+        s.bytes[600] = 0xbb; // YMM0 upper byte
+        s.bytes[H] = 0b111;
+        s.bytes[H + 15] = 0x80; // compacted XCOMP_BV must not leak out
+        let (img, n) = s.to_sigframe_for(true);
+        assert_eq!(n, SIGFRAME_FP_MAX);
+        assert_eq!(rd32(&img, 464), FP_XSTATE_MAGIC1);
+        assert_eq!(rd32(&img, 832), FP_XSTATE_MAGIC2);
+        assert_eq!(rd64(&img, H + 8), 0);
+        let back = FxState::from_sigframe_for(&img[..n], true, 0xffff).unwrap();
+        assert_eq!(
+            (back.bytes[160], back.bytes[600], back.bytes[H]),
+            (0xaa, 0xbb, 0b111)
+        );
+        assert_eq!(rd64(&back.bytes, H + 8), 0);
+
+        // Init components are materialized, never copied stale.
+        s.bytes[H] = 0b001;
+        let (img2, _) = s.to_sigframe_for(true);
+        assert_eq!((img2[160], img2[600]), (0, 0));
+        assert_eq!(rd32(&img2, 24), 0x1f80);
+
+        // Corruptions that would #GP XRSTOR/FXRSTOR are rejected.
+        let mut bad = img;
+        bad[24..28].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        assert!(FxState::from_sigframe_for(&bad, true, 0xffff).is_none());
+        assert!(FxState::from_sigframe_for(&bad, false, 0xffff).is_none());
+        let mut bad = img;
+        bad[H] = 0b1000_0111;
+        assert!(FxState::from_sigframe_for(&bad, true, 0xffff).is_none());
+        let mut bad = img;
+        bad[H + 15] = 0x80;
+        assert!(FxState::from_sigframe_for(&bad, true, 0xffff).is_none());
+        // Missing magic: legacy-only restore, AVX back to init.
+        let mut fx = img;
+        fx[832] = 0;
+        let r = FxState::from_sigframe_for(&fx, true, 0xffff).unwrap();
+        assert_eq!((r.bytes[160], r.bytes[H]), (0xaa, 0b011));
+        assert!(FxState::from_sigframe_for(&img[..100], true, 0xffff).is_none());
+        assert_eq!(FxState::sigframe_size_for(false), 512);
+    }
 
     #[test]
     fn nested_compiler_chain_has_distinct_stack_slices() {

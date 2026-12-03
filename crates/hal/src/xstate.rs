@@ -90,6 +90,39 @@ pub fn enabled() -> bool {
     XSAVE_ON.load(core::sync::atomic::Ordering::Acquire) != 0
 }
 
+/// Linux's default when FXSAVE reports MXCSR_MASK = 0 (no DAZ).
+pub const MXCSR_DEFAULT_MASK: u32 = 0xffbf;
+
+/// Writable MXCSR bits (FXSAVE MXCSR_MASK, Linux `mxcsr_feature_mask`).
+/// A user image setting any other bit would #GP FXRSTOR/XRSTOR in Ring 0.
+pub fn mxcsr_mask() -> u32 {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static MASK: AtomicU32 = AtomicU32::new(0);
+        let m = MASK.load(Ordering::Relaxed);
+        if m != 0 {
+            return m;
+        }
+        #[repr(C, align(16))]
+        struct Area([u8; 512]);
+        let mut a = Area([0; 512]);
+        // SAFETY: FXSAVE64 stores 512 bytes into a 16-byte aligned local area;
+        // it only reads FPU state, which the soft-float kernel never owns.
+        unsafe {
+            core::arch::asm!("fxsave64 [{}]", in(reg) a.0.as_mut_ptr(), options(nostack, preserves_flags));
+        }
+        let raw = u32::from_le_bytes([a.0[28], a.0[29], a.0[30], a.0[31]]);
+        let m = if raw == 0 { MXCSR_DEFAULT_MASK } else { raw };
+        MASK.store(m, Ordering::Relaxed);
+        m
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        MXCSR_DEFAULT_MASK
+    }
+}
+
 /// Enable XSAVE/AVX on the calling CPU. The BSP decides; APs replay the same
 /// XCR0 so every CPU agrees with the entry code's static choice.
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]

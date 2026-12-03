@@ -29,6 +29,35 @@
 
 static long raw_err(long r) { return r < 0 ? -errno : r; }
 
+// Signal fpstate: the handler sees the interrupted XMM15/YMM15 in a Linux
+// _fpstate (fpx_sw_bytes magic), clobbers them, and rt_sigreturn restores.
+static volatile int sig_hits, sig_avx, sig_corrupt;
+static volatile unsigned sig_seen_xmm, sig_seen_ymm, sig_magic_ok, sig_masked;
+static void fp_handler(int sig, siginfo_t *si, void *ctx) {
+    ucontext_t *uc = ctx;
+    struct _fpstate *fp = (struct _fpstate *)uc->uc_mcontext.fpregs;
+    unsigned char *raw = (unsigned char *)fp;
+    sig_hits++;
+    sig_masked = sigismember(&uc->uc_sigmask, SIGUSR1) == 0 && si->si_signo == sig;
+    sigset_t cur;
+    sigprocmask(SIG_BLOCK, NULL, &cur);
+    sig_masked &= sigismember(&cur, SIGUSR1) == 1;
+    memcpy((void *)&sig_seen_xmm, raw + 160 + 15 * 16, 4);
+    unsigned m1;
+    memcpy(&m1, raw + 464, 4);
+    sig_magic_ok = m1 == 0x46505853U;
+    if (sig_avx && sig_magic_ok) {
+        unsigned sz, m2;
+        memcpy(&sz, raw + 464 + 16, 4);  // xstate_size: MAGIC2 follows
+        memcpy(&m2, raw + sz, 4);
+        sig_magic_ok = m2 == 0x46505845U;
+        memcpy((void *)&sig_seen_ymm, raw + 576 + 15 * 16, 4);
+    }
+    __asm__ volatile("pcmpeqd %%xmm15, %%xmm15" ::: "xmm15");
+    if (sig_avx) __asm__ volatile("vpcmpeqd %%ymm15, %%ymm15, %%ymm15" ::: "xmm15");
+    if (sig_corrupt) fp->mxcsr = 0xffffffffU;  // reserved bits: must SIGSEGV
+}
+
 // Deep recursion (clang's parser needs Linux's 8 MiB demand-grown stack).
 __attribute__((noinline)) static unsigned long stack_dive(int depth) {
     volatile char pad[4096];
@@ -36,6 +65,25 @@ __attribute__((noinline)) static unsigned long stack_dive(int depth) {
     pad[4095] = (char)depth;
     if (depth == 0) return pad[0];
     return stack_dive(depth - 1) + pad[4095];
+}
+
+// Load XMM15 (and YMM15's upper half) with patterns, tgkill self, read back.
+static int fp_roundtrip(unsigned *lo, unsigned *hi) {
+    unsigned pat[8] = {0x11111111, 2, 3, 4, 0x55555555, 6, 7, 8}, out[8] = {0};
+    long nr = SYS_tgkill, pid = getpid(), tid = syscall(SYS_gettid);
+    if (sig_avx)
+        __asm__ volatile("vmovdqu (%[p]), %%ymm15\n\tsyscall\n\tvmovdqu %%ymm15, (%[o])"
+                         : "+a"(nr)
+                         : [p] "r"(pat), [o] "r"(out), "D"(pid), "S"(tid), "d"(SIGUSR1)
+                         : "rcx", "r11", "memory", "xmm15");
+    else
+        __asm__ volatile("movdqu (%[p]), %%xmm15\n\tsyscall\n\tmovdqu %%xmm15, (%[o])"
+                         : "+a"(nr)
+                         : [p] "r"(pat), [o] "r"(out), "D"(pid), "S"(tid), "d"(SIGUSR1)
+                         : "rcx", "r11", "memory", "xmm15");
+    *lo = out[0];
+    *hi = out[4];
+    return (int)nr;
 }
 
 int main(void) {
@@ -187,6 +235,43 @@ int main(void) {
         unsigned long want = 0;
         for (int d = 1; d <= 1024; d++) want += (unsigned long)(long)(char)d;
         CHECK(stack_dive(1024) == want);  // ~4 MiB of stack, demand-zero
+    }
+
+    {
+        unsigned a1, b1, c1, d1;
+        __cpuid(1, a1, b1, c1, d1);
+        sig_avx = (c1 & (1u << 28)) && (c1 & (1u << 27));
+        struct sigaction sa = {0}, old;
+        sa.sa_sigaction = fp_handler;
+        sa.sa_flags = SA_SIGINFO;
+        CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+        CHECK(sigaction(SIGUSR1, NULL, &old) == 0 && old.sa_sigaction == fp_handler);
+        CHECK(raw_err(syscall(SYS_rt_sigaction, SIGKILL, &sa, NULL, 8)) == -EINVAL);
+        unsigned lo, hi;
+        CHECK(fp_roundtrip(&lo, &hi) == 0);
+        CHECK(sig_hits == 1);
+        CHECK(sig_masked);
+        CHECK(sig_magic_ok);
+        CHECK(sig_seen_xmm == 0x11111111 && lo == 0x11111111);
+        if (sig_avx) CHECK(sig_seen_ymm == 0x55555555 && hi == 0x55555555);
+        // Blocked signals stay pending until sigprocmask unblocks them.
+        sigset_t set, prev;
+        sigemptyset(&set);
+        sigaddset(&set, SIGUSR1);
+        CHECK(sigprocmask(SIG_BLOCK, &set, &prev) == 0);
+        CHECK(raise(SIGUSR1) == 0 && sig_hits == 1);
+        CHECK(sigprocmask(SIG_SETMASK, &prev, NULL) == 0 && sig_hits == 2);
+        // A corrupted _fpstate on rt_sigreturn kills with SIGSEGV, not the kernel.
+        pid_t c = fork();
+        CHECK(c >= 0);
+        if (c == 0) {
+            sig_corrupt = 1;
+            raise(SIGUSR1);
+            _exit(0);
+        }
+        int st;
+        CHECK(waitpid(c, &st, 0) == c && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+        signal(SIGUSR1, SIG_DFL);
     }
 
     printf("syscall_accept: PASS\n");

@@ -11,6 +11,7 @@ use hal::syscall::{self, SyscallAction, SyscallArgs};
 use hal::{PAGE_SIZE, uaccess};
 
 use crate::rng::SandboxRng;
+use crate::signal;
 use crate::thread::ThreadTable;
 use crate::vfs::CowVfs;
 
@@ -30,6 +31,7 @@ const SYS_MUNMAP: u64 = 11;
 const SYS_BRK: u64 = 12;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
+const SYS_RT_SIGRETURN: u64 = 15;
 const SYS_IOCTL: u64 = 16;
 const SYS_PREAD64: u64 = 17;
 const SYS_PWRITE64: u64 = 18;
@@ -309,8 +311,14 @@ pub struct ProcessContext {
     /// completion the first time the parent would block on it (wait, empty
     /// pipe read, poll, another spawn, or exit): one legal Linux interleaving.
     pending_exec: Option<Box<PendingExec>>,
-    /// Signals whose disposition is not `SIG_DFL` (bit `n` = signal `n`).
-    sig_non_default: u64,
+    /// `rt_sigaction` dispositions, index `sig - 1`.
+    sigact: Box<[crate::signal::SigAction]>,
+    /// Blocked signal mask (`sigset_t`, bit `sig - 1`).
+    sig_blocked: u64,
+    /// Pending signals and their `si_code`s, delivered once unblocked.
+    sig_pending: u64,
+    /// `si_code` per pending signal: SI_USER (0) or SI_TKILL (-6).
+    sig_tkill: u64,
     /// Write-back buffer for the one regular file being written: sequential
     /// `write`/`pwrite64` append in amortized O(1) instead of re-copying the
     /// whole file per call. Flushed into the VFS before any other syscall.
@@ -472,7 +480,10 @@ impl ProcessContext {
             vfork_caller: None,
             pending_exec: None,
             wbuf: None,
-            sig_non_default: 0,
+            sigact: alloc::vec![crate::signal::SigAction::default(); 64].into_boxed_slice(),
+            sig_blocked: 0,
+            sig_pending: 0,
+            sig_tkill: 0,
         }
     }
 
@@ -632,7 +643,6 @@ impl ProcessContext {
     /// touch the buffered file's VFS entry skip the flush.
     fn syscall_observes_wbuf(&self, args: &SyscallArgs) -> bool {
         const SYS_CLOSE: u64 = 3;
-        const SYS_RT_SIGPROCMASK: u64 = 14;
         const SYS_GETPID: u64 = 39;
         const SYS_CLOCK_GETTIME: u64 = 228;
         let Some((wpath, _)) = self.wbuf.as_ref() else {
@@ -785,8 +795,9 @@ impl ProcessContext {
             SYS_MPROTECT => self.sys_mprotect(args.a1, args.a2, args.a3),
             SYS_MUNMAP => self.sys_munmap(args.a1, args.a2),
             SYS_BRK => self.sys_brk(args.a1),
-            SYS_RT_SIGACTION => self.sys_rt_sigaction(args.a1, args.a2),
-            SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK => 0,
+            SYS_RT_SIGACTION => self.sys_rt_sigaction(args.a1, args.a2, args.a3, args.a4),
+            SYS_RT_SIGPROCMASK => self.sys_rt_sigprocmask(args.a1, args.a2, args.a3, args.a4),
+            SYS_SIGALTSTACK => 0,
             SYS_FCNTL => self.sys_fcntl(args.a1 as usize, args.a2, args.a3),
             SYS_STATX => self.sys_statx(args.a1 as i64, args.a2, args.a3, args.a5),
             SYS_LINK | SYS_SYMLINK => self.sys_link_copy(args.a1, args.a2),
@@ -798,8 +809,11 @@ impl ProcessContext {
             SYS_ACCESS => self.sys_access(args.a1),
             SYS_PIPE => self.sys_pipe2(args.a1, 0),
             SYS_SELECT | SYS_PSELECT6 | SYS_PPOLL => 1,
-            SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP | SYS_PRCTL | SYS_KILL
-            | SYS_TGKILL | SYS_SETRLIMIT => 0,
+            SYS_KILL | SYS_TGKILL => {
+                queue_self_signal(self, &args);
+                0
+            }
+            SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP | SYS_PRCTL | SYS_SETRLIMIT => 0,
             SYS_MREMAP => self.sys_mremap(args.a1, args.a2, args.a3, args.a4),
             SYS_DUP => self.sys_dup(args.a1 as usize),
             SYS_DUP2 => self.sys_dup2(args.a1 as usize, args.a2 as usize),
@@ -2209,24 +2223,69 @@ impl ProcessContext {
         0
     }
 
-    /// Record only whether a signal leaves `SIG_DFL`; handlers are not delivered yet.
-    fn sys_rt_sigaction(&mut self, sig: u64, act_ptr: u64) -> i64 {
-        if !(1..64).contains(&sig) || sig == SIGKILL || sig == SIGSTOP {
-            return if act_ptr == 0 && (1..64).contains(&sig) {
-                0
-            } else {
-                -EINVAL
-            };
+    /// `rt_sigaction(sig, act, oact, sigsetsize)`.
+    fn sys_rt_sigaction(&mut self, sig: u64, act_ptr: u64, oact_ptr: u64, setsize: u64) -> i64 {
+        use crate::signal::{SigAction, UNBLOCKABLE};
+        if setsize != 8 || !(1..=64).contains(&sig) {
+            return -EINVAL;
         }
+        if act_ptr != 0 && (sig == SIGKILL || sig == SIGSTOP) {
+            return -EINVAL;
+        }
+        let i = sig as usize - 1;
+        let old = self.sigact[i];
         if act_ptr != 0 {
-            let mut handler = [0u8; 8];
-            if let Err(e) = uaccess::copy_from_user(act_ptr, &mut handler) {
+            let mut raw = [0u8; 32];
+            self.fault_in_range(act_ptr, raw.len());
+            if let Err(e) = uaccess::copy_from_user(act_ptr, &mut raw) {
                 return e;
             }
-            if u64::from_le_bytes(handler) == 0 {
-                self.sig_non_default &= !(1 << sig);
-            } else {
-                self.sig_non_default |= 1 << sig;
+            let mut act = SigAction::from_bytes(&raw);
+            act.mask &= !UNBLOCKABLE;
+            self.sigact[i] = act;
+            // POSIX: setting SIG_IGN (or SIG_DFL of a default-ignored signal)
+            // discards a pending instance.
+            if act.handler == crate::signal::SIG_IGN
+                || (act.handler == 0 && crate::signal::default_ignored(sig))
+            {
+                self.sig_pending &= !crate::signal::sigbit(sig);
+            }
+        }
+        if oact_ptr != 0 {
+            self.fault_in_range(oact_ptr, old.to_bytes().len());
+            if let Err(e) = uaccess::copy_to_user(oact_ptr, &old.to_bytes()) {
+                return e;
+            }
+        }
+        0
+    }
+
+    /// `rt_sigprocmask(how, set, oset, sigsetsize)`. Delivery of newly
+    /// unblocked signals happens in `handle_syscall` after this returns 0.
+    fn sys_rt_sigprocmask(&mut self, how: u64, set: u64, oset: u64, setsize: u64) -> i64 {
+        if setsize != 8 {
+            return -EINVAL;
+        }
+        let old = self.sig_blocked;
+        self.fault_in_range(set, 8);
+        self.fault_in_range(oset, 8);
+        if set != 0 {
+            let mut raw = [0u8; 8];
+            if let Err(e) = uaccess::copy_from_user(set, &mut raw) {
+                return e;
+            }
+            let s = u64::from_le_bytes(raw);
+            let new = match how {
+                0 => old | s,
+                1 => old & !s,
+                2 => s,
+                _ => return -EINVAL,
+            };
+            self.sig_blocked = new & !crate::signal::UNBLOCKABLE;
+        }
+        if oset != 0 {
+            if let Err(e) = uaccess::copy_to_user(oset, &old.to_le_bytes()) {
+                return e;
             }
         }
         0
@@ -2970,7 +3029,10 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
             p.flush_wbuf();
         }
     }
-    let action = handle_syscall_inner(args);
+    let mut action = handle_syscall_inner(args);
+    if let SyscallAction::Return(ret) = action {
+        maybe_deliver_signal(ret, &mut action);
+    }
     crate::stats::syscall(nr, crate::stats::exit(frame));
     action
 }
@@ -3008,6 +3070,9 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     }
     if args.nr == SYS_VFORK || (args.nr == SYS_CLONE && args.a1 == CLONE_VFORK_VM_SIGCHLD) {
         return begin_vfork(if args.nr == SYS_CLONE { args.a2 } else { 0 });
+    }
+    if args.nr == SYS_RT_SIGRETURN {
+        return sys_rt_sigreturn();
     }
     if args.nr == SYS_KILL || args.nr == SYS_TGKILL {
         if let Some(status) = self_kill_terminates(&args) {
@@ -3128,8 +3193,161 @@ fn self_kill_terminates(args: &SyscallArgs) -> Option<i32> {
         (args.a2 as i64 as i32, args.a3)
     };
     let own = target == 0 || target as i64 == proc.pid || target as u64 == proc.active_tid;
-    let caught = sig < 64 && proc.sig_non_default & (1 << sig) != 0;
-    (own && default_terminates(sig) && (sig == SIGKILL || !caught)).then_some(SIGNALED | sig as i32)
+    if !own || !(1..=64).contains(&sig) {
+        return None;
+    }
+    let handler = proc.sigact[sig as usize - 1].handler;
+    let blocked = proc.sig_blocked & signal::sigbit(sig) != 0;
+    if sig == SIGKILL || (handler == signal::SIG_DFL && !blocked && default_terminates(sig)) {
+        return Some(SIGNALED | sig as i32);
+    }
+    None
+}
+
+/// Queue a self-directed `kill`/`tgkill` that was not fatal. Delivery runs in
+/// `deliver_pending_signal` after the syscall returns 0.
+fn queue_self_signal(proc: &mut ProcessContext, args: &SyscallArgs) {
+    let (target, sig, code) = if args.nr == SYS_KILL {
+        (args.a1 as i64 as i32, args.a2, 0)
+    } else {
+        if args.a1 as i64 as i32 as i64 != proc.pid {
+            return;
+        }
+        (args.a2 as i64 as i32, args.a3, -6)
+    };
+    let own = target == 0 || target as i64 == proc.pid || target as u64 == proc.active_tid;
+    if !own || !(1..=64).contains(&sig) {
+        return;
+    }
+    let h = proc.sigact[sig as usize - 1].handler;
+    if h == signal::SIG_IGN || (h == signal::SIG_DFL && !default_terminates(sig)) {
+        return;
+    }
+    proc.sig_pending |= signal::sigbit(sig);
+    if code == 0 {
+        proc.sig_tkill &= !signal::sigbit(sig);
+    } else {
+        proc.sig_tkill |= signal::sigbit(sig);
+    }
+}
+
+/// Deliver the lowest pending unblocked signal on return to Ring 3, building
+/// a Linux `rt_sigframe` (siginfo, ucontext, XSAVE `_fpstate`) on the user
+/// stack. `ret` is the interrupted syscall's result, saved as `uc.rax`.
+/// Out of line so the ~1.2 KiB `UserRegs` images never sit on the hot
+/// `handle_syscall` frame (the nested-exec chain is stack-bound in debug).
+#[inline(never)]
+fn maybe_deliver_signal(ret: i64, action: &mut SyscallAction) {
+    let pending = CURRENT_PROC
+        .lock()
+        .as_ref()
+        .is_some_and(|p| p.sig_pending & !p.sig_blocked != 0);
+    if pending {
+        deliver_pending_signal(ret, action);
+    }
+}
+
+#[inline(never)]
+fn deliver_pending_signal(ret: i64, out: &mut SyscallAction) {
+    let mut guard = CURRENT_PROC.lock();
+    let Some(proc) = guard.as_mut() else { return };
+    let ready = proc.sig_pending & !proc.sig_blocked;
+    if ready == 0 {
+        return;
+    }
+    let sig = ready.trailing_zeros() as u64 + 1;
+    let bit = signal::sigbit(sig);
+    proc.sig_pending &= !bit;
+    let act = proc.sigact[sig as usize - 1];
+    let pid = proc.pid;
+    if act.handler == signal::SIG_DFL {
+        drop(guard);
+        *out = exit_current(SIGNALED | sig as i32);
+        return;
+    }
+    let mut regs = hal::syscall::current_user_regs();
+    regs.rax = ret as u64;
+    let (fp_img, fp_len) = regs.fx_state.to_sigframe();
+    let (frame, fp) = signal::frame_layout(regs.rsp, fp_len as u64);
+    let old_mask = proc.sig_blocked;
+    let info = signal::kill_siginfo(sig, if proc.sig_tkill & bit != 0 { -6 } else { 0 }, pid);
+    let bytes = signal::build_frame(&regs, act.restorer, fp, fp_len > 512, old_mask, &info);
+    proc.fault_in_range(frame, (fp + fp_len as u64 - frame) as usize);
+    let ok = act.flags & signal::SA_RESTORER != 0
+        && uaccess::copy_to_user(fp, &fp_img[..fp_len]).is_ok()
+        && uaccess::copy_to_user(frame, &bytes).is_ok();
+    if !ok {
+        // Linux force_sigsegv: the frame cannot be built.
+        drop(guard);
+        *out = exit_current(SIGSEGV_STATUS);
+        return;
+    }
+    let mut block = act.mask;
+    if act.flags & signal::SA_NODEFER == 0 {
+        block |= bit;
+    }
+    proc.sig_blocked = (old_mask | block) & !signal::UNBLOCKABLE;
+    if act.flags & signal::SA_RESETHAND != 0 {
+        proc.sigact[sig as usize - 1] = signal::SigAction::default();
+    }
+    let mut h = regs;
+    h.rcx = act.handler;
+    h.rsp = frame;
+    h.rdi = sig;
+    h.rsi = frame + signal::INFO_OFF;
+    h.rdx = frame + signal::UC_OFF;
+    h.rax = 0;
+    h.r11 &= !(1 << 10 | 1 << 8 | 1 << 18); // clear DF, TF, AC
+    h.fx_state = hal::syscall::FxState::new();
+    *out = SyscallAction::SwitchThread(h);
+}
+
+/// `rt_sigreturn`: restore registers, sigmask and FP/AVX state from the
+/// `ucontext` at the user RSP. A bad frame is a SIGSEGV, never a panic.
+#[inline(never)]
+fn sys_rt_sigreturn() -> SyscallAction {
+    let base = hal::syscall::current_user_regs();
+    let mut uc = [0u8; signal::UC_SIZE];
+    let restored = {
+        let mut guard = CURRENT_PROC.lock();
+        let Some(proc) = guard.as_mut() else {
+            return SyscallAction::Exit(SIGSEGV_STATUS);
+        };
+        if uaccess::copy_from_user(base.rsp, &mut uc).is_err() {
+            None
+        } else {
+            let r = signal::parse_ucontext(&uc, &base);
+            let mut fp = [0u8; hal::syscall::SIGFRAME_FP_MAX];
+            let n = hal::syscall::FxState::sigframe_size();
+            let fx = if r.fpstate == 0 {
+                Some(hal::syscall::FxState::new())
+            } else if uaccess::copy_from_user(r.fpstate, &mut fp[..n]).is_ok() {
+                hal::syscall::FxState::from_sigframe(&fp[..n])
+            } else {
+                None
+            };
+            let valid = hal::privilege::checked_return_state(
+                r.regs.rcx,
+                r.regs.r11,
+                r.regs.rsp,
+                r.regs.fs_base,
+            )
+            .is_some();
+            match fx {
+                Some(fx) if valid => {
+                    proc.sig_blocked = r.mask;
+                    let mut regs = r.regs;
+                    regs.fx_state = fx;
+                    Some(regs)
+                }
+                _ => None,
+            }
+        }
+    };
+    match restored {
+        Some(regs) => SyscallAction::SwitchThread(regs),
+        None => exit_current(SIGSEGV_STATUS),
+    }
 }
 
 /// Terminate the current process, resuming a serialized vfork parent if any.
@@ -3191,7 +3409,8 @@ fn begin_serialized_child(child_stack: u64, isolated: bool, tidptr: Option<u64>)
     child.brk_cur = parent.brk_cur;
     child.mmap_next = parent.mmap_next;
     child.vmas = parent.vmas.clone();
-    child.sig_non_default = parent.sig_non_default;
+    child.sigact = parent.sigact.clone();
+    child.sig_blocked = parent.sig_blocked;
     child.rng.reseed_on_fork();
     let regs = hal::syscall::current_user_regs();
     let mut child_regs = regs;
@@ -3460,6 +3679,16 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     child.cwd = parent.cwd.clone();
     child.exe = CowVfs::normalize_path(&parent.cwd, &path).unwrap_or(path);
     child.inherit_fds(&parent, true);
+    // Linux execve: caught handlers reset to SIG_DFL; SIG_IGN, the blocked
+    // mask and pending signals survive.
+    for (c, p) in child.sigact.iter_mut().zip(parent.sigact.iter()) {
+        if p.handler == signal::SIG_IGN {
+            c.handler = signal::SIG_IGN;
+        }
+    }
+    child.sig_blocked = parent.sig_blocked;
+    child.sig_pending = parent.sig_pending;
+    child.sig_tkill = parent.sig_tkill;
     child.rng.reseed_on_fork();
     if parent.vfork_caller.is_some() {
         // Linux: the vfork/fork caller resumes once the child execs.

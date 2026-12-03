@@ -46,9 +46,12 @@ Real: `read`, `write`, `close`, `fstat`, `lseek`, `mmap`, `mprotect`, `munmap`,
 `close_range`, `faccessat2`, `madvise` (`MADV_DONTNEED` drops/zeroes pages),
 `fsync`, `fdatasync`, `syncfs`, `sync_file_range` (memory-backed VFS: flush
 write-back buffer), `waitid` (`P_ALL`/`P_PID`/`P_PGID`, `WNOWAIT`), `sendfile`, `copy_file_range`
-(regular-file source; same-file overlap is `EINVAL`).
+(regular-file source; same-file overlap is `EINVAL`), `rt_sigprocmask`,
+`rt_sigreturn` (Linux `rt_sigframe` with XSAVE `_fpstate` + `fpx_sw_bytes`;
+self-directed `kill`/`tgkill` are queued and delivered on syscall return;
+a corrupt frame is `SIGSEGV`).
 
-Stub: `rt_sigprocmask`, `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`,
+Stub: `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`,
 `listen`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt`, `kill`,
 `flock`, `fchmod`, `fchown`, `umask`, `getrusage`, `sysinfo`, `setpgid`,
 `getppid`, `setsid`, `sigaltstack`, `prctl`, `clock_nanosleep`, `tgkill`,
