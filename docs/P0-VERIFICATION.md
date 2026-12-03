@@ -771,9 +771,12 @@ interrupt state and scheduler lifetimes remain unproved.**
   `enter_user_mode` returns -ENOMEM on a CPU without one. Evidence: smp4
   logs `3 distinct per-AP guarded stacks`, and run-qemu-stackguard.sh
   reports 16 unmapped guard pages (6 of them on the AP syscall stack) and both
-  overflow variants hit #DF (cloud runner rc=0). Still global and still
-  BSP-only: saved user regs/RIP, SWITCH_FX, handler/depth, and the single
-  TSS/IST; no Ring 3 GS-switch test yet.
+  overflow variants hit #DF (cloud runner rc=0). Saved user regs/RIP,
+  SWITCH_FX, the handler and entry depth are now per-CPU too (`CpuUser`
+  slots and a per-CPU depth counter indexed by `percpu::cpu_id`, ~2 KiB
+  BSS per slot); run-qemu.sh, smp4-entry, xstate-scrub and stackguard pass
+  (cloud runner rc=0). Still global and still BSP-only: the single
+  TSS/IST; no Ring 3 GS-switch test and no AP Ring 3 run yet.
 - Prove per-CPU MSR/descriptor installation and AP bring-up, including correct
   TSS/IST ownership. Connect tenant selection, core-scheduling topology and
   supported IBPB/VERW barriers to every actual cross-tenant return path.

@@ -10,10 +10,17 @@ const MAX_ENTRY_DEPTH: usize = 6;
 /// Dev builds of the std-musl nested execve path (handle_syscall_inner ~26 KiB +
 /// reentrant execve ~12 KiB + fork/switch_out frames) exceeded 64 KiB.
 const ENTRY_STACK_BYTES: usize = 100 * 1024;
-static ENTRY_DEPTH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Ring 3 entry nesting depth, per CPU (indexed by `percpu::cpu_id`).
+static ENTRY_DEPTH: [core::sync::atomic::AtomicUsize; crate::tlb::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; crate::tlb::MAX_CPUS];
+
+/// The calling CPU's entry-depth counter.
+fn entry_depth() -> &'static core::sync::atomic::AtomicUsize {
+    &ENTRY_DEPTH[crate::percpu::cpu_id().min(crate::tlb::MAX_CPUS - 1)]
+}
 
 pub fn has_user_entry_capacity() -> bool {
-    ENTRY_DEPTH.load(core::sync::atomic::Ordering::Acquire) < MAX_ENTRY_DEPTH
+    entry_depth().load(core::sync::atomic::Ordering::Acquire) < MAX_ENTRY_DEPTH
 }
 
 /// Raw Linux x86_64 syscall register arguments.
@@ -604,36 +611,61 @@ pub(crate) mod x86_64 {
         unsafe { (*(&raw const ENTRY_CPU[i])).stack_base }
     }
 
-    static HANDLER_FN: AtomicUsize = AtomicUsize::new(0);
     static SYSCALL_INITIALIZED: AtomicU64 = AtomicU64::new(0);
-    /// Scratch image `plan_sysret` fills on a thread switch; loaded into the
-    /// live FPU right before returning. Single syscall path per CPU, like
-    /// `LAST_USER_REGS`.
-    static mut SWITCH_FX: FxState = FxState::new();
-    static LAST_USER_RIP: AtomicU64 = AtomicU64::new(0);
-    static mut LAST_USER_REGS: UserRegs = UserRegs {
-        r15: 0,
-        r14: 0,
-        r13: 0,
-        r12: 0,
-        rbp: 0,
-        rbx: 0,
-        r11: 0,
-        rcx: 0,
-        r9: 0,
-        r8: 0,
-        r10: 0,
-        rdx: 0,
-        rsi: 0,
-        rdi: 0,
-        rax: 0,
-        rsp: 0,
-        fs_base: 0,
-        user_rcx: 0,
-        user_r11: 0,
-        iret: false,
-        fx_state: FxState::new(),
-    };
+
+    /// Per-CPU syscall-path state, indexed by `percpu::cpu_id` and touched
+    /// only by that CPU (Ring 3 entry and its syscalls run with IF clear on
+    /// the CPU that entered, so there is no concurrent access to a slot).
+    struct CpuUser {
+        /// Syscall handler of the innermost `enter_user_mode` on this CPU.
+        handler: AtomicUsize,
+        /// RIP of this CPU's current syscall.
+        rip: AtomicU64,
+        /// Ring 3 GPR snapshot of this CPU's current syscall.
+        regs: UserRegs,
+        /// Scratch image `plan_sysret` fills on a thread switch; loaded into
+        /// the live FPU right before returning.
+        switch_fx: FxState,
+    }
+
+    static mut CPU_USER: [CpuUser; crate::tlb::MAX_CPUS] = [const {
+        CpuUser {
+            handler: AtomicUsize::new(0),
+            rip: AtomicU64::new(0),
+            regs: UserRegs {
+                r15: 0,
+                r14: 0,
+                r13: 0,
+                r12: 0,
+                rbp: 0,
+                rbx: 0,
+                r11: 0,
+                rcx: 0,
+                r9: 0,
+                r8: 0,
+                r10: 0,
+                rdx: 0,
+                rsi: 0,
+                rdi: 0,
+                rax: 0,
+                rsp: 0,
+                fs_base: 0,
+                user_rcx: 0,
+                user_r11: 0,
+                iret: false,
+                fx_state: FxState::new(),
+            },
+            switch_fx: FxState::new(),
+        }
+    }; crate::tlb::MAX_CPUS];
+
+    /// The calling CPU's syscall-path state.
+    #[inline(always)]
+    fn cu() -> *mut CpuUser {
+        let i = crate::percpu::cpu_id().min(crate::tlb::MAX_CPUS - 1);
+        // SAFETY: in-bounds address of a static; no reference is formed.
+        unsafe { &raw mut CPU_USER[i] }
+    }
 
     unsafe fn wrmsr(msr: u32, val: u64) {
         // SAFETY: Caller guarantees `msr` and `val` are valid in ring 0.
@@ -867,17 +899,20 @@ pub(crate) mod x86_64 {
     }
 
     extern "sysv64" fn dispatch_syscall(frame: &mut SyscallFrame) -> i64 {
-        let ptr = HANDLER_FN.load(Ordering::Acquire);
+        let u = cu();
+        // SAFETY: atomics in this CPU's own slot.
+        let ptr = unsafe { (*u).handler.load(Ordering::Acquire) };
         if ptr == 0 {
             return -38; // -ENOSYS
         }
-        // SAFETY: `HANDLER_FN` was stored from a valid `SyscallHandler` function pointer.
+        // SAFETY: the handler slot was stored from a valid `SyscallHandler` function pointer.
         let handler: SyscallHandler = unsafe { core::mem::transmute(ptr) };
-        LAST_USER_RIP.store(frame.rcx, Ordering::Release);
+        // SAFETY: atomic in this CPU's own slot.
+        unsafe { (*u).rip.store(frame.rcx, Ordering::Release) };
         // SAFETY: Single-threaded syscall entry on this CPU; snapshot current
         // Ring 3 GPRs. The FP image is captured lazily by `current_user_regs`.
         unsafe {
-            let r = &raw mut LAST_USER_REGS;
+            let r = &raw mut (*u).regs;
             (*r).r15 = frame.r15;
             (*r).r14 = frame.r14;
             (*r).r13 = frame.r13;
@@ -905,8 +940,8 @@ pub(crate) mod x86_64 {
             a5: frame.r8,
             a6: frame.r9,
         };
-        // SAFETY: SWITCH_FX is only touched on this CPU's syscall path.
-        let switch_fx = unsafe { &mut *(&raw mut SWITCH_FX) };
+        // SAFETY: switch_fx is only touched on this CPU's syscall path.
+        let switch_fx = unsafe { &mut *(&raw mut (*u).switch_fx) };
         match plan_sysret(frame, switch_fx, handler(args)) {
             SysretPlan::Sysret {
                 rax,
@@ -1147,7 +1182,7 @@ pub(crate) mod x86_64 {
     /// Abandon the interrupted Ring 3 context and return `code` from the
     /// innermost `enter_user_mode`. Only for traps whose frame CS has RPL 3.
     pub(crate) fn terminate_user_from_trap(code: i32) -> ! {
-        debug_assert!(ENTRY_DEPTH.load(Ordering::Acquire) > 0);
+        debug_assert!(super::entry_depth().load(Ordering::Acquire) > 0);
         // SAFETY: the caller observed a Ring 3 trap frame, so we are inside an
         // `enter_user_mode` invocation whose trampoline stored a valid
         // return_rsp frame; nothing on the trap stack must be unwound.
@@ -1310,12 +1345,16 @@ pub(crate) mod x86_64 {
         }
         init();
         crate::boottime::first_user();
-        let Ok(depth) = ENTRY_DEPTH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < MAX_ENTRY_DEPTH).then_some(n + 1)
-        }) else {
+        let Ok(depth) =
+            super::entry_depth().fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_ENTRY_DEPTH).then_some(n + 1)
+            })
+        else {
             return -11;
         };
-        let saved_handler = HANDLER_FN.swap(handler as usize, Ordering::AcqRel);
+        let u = cu();
+        // SAFETY: atomic in this CPU's own slot.
+        let saved_handler = unsafe { (*u).handler.swap(handler as usize, Ordering::AcqRel) };
         // SAFETY: Save/restore per-invocation syscall/exit RSPs so Ring 3 entry is re-entrant
         // (enabling a Ring 3 parent to synchronously execve a child in an isolated PML4).
         unsafe {
@@ -1325,14 +1364,14 @@ pub(crate) mod x86_64 {
             let saved_user_rsp = (*e).user_rsp;
             let saved_kernel_rsp = (*e).kernel_rsp;
             let saved_exit_code = (*e).exit_code;
-            let saved_regs = LAST_USER_REGS;
-            let saved_rip = LAST_USER_RIP.load(Ordering::Acquire);
+            let saved_regs = (*u).regs;
+            let saved_rip = (*u).rip.load(Ordering::Acquire);
             let initial_fx = FxState::new();
             let base = (*e).stack_base;
             if base == 0 {
                 wr_gs_pair(saved_gs.0, saved_gs.1);
-                HANDLER_FN.store(saved_handler, Ordering::Release);
-                ENTRY_DEPTH.fetch_sub(1, Ordering::Release);
+                (*u).handler.store(saved_handler, Ordering::Release);
+                super::entry_depth().fetch_sub(1, Ordering::Release);
                 return -12; // ENOMEM: this CPU has no syscall stack
             }
             (*e).kernel_rsp = base + ((MAX_ENTRY_DEPTH - depth) * ENTRY_STACK_BYTES) as u64;
@@ -1346,10 +1385,10 @@ pub(crate) mod x86_64 {
             (*e).user_rsp = saved_user_rsp;
             (*e).kernel_rsp = saved_kernel_rsp;
             (*e).exit_code = saved_exit_code;
-            LAST_USER_REGS = saved_regs;
-            LAST_USER_RIP.store(saved_rip, Ordering::Release);
-            HANDLER_FN.store(saved_handler, Ordering::Release);
-            ENTRY_DEPTH.fetch_sub(1, Ordering::Release);
+            (*u).regs = saved_regs;
+            (*u).rip.store(saved_rip, Ordering::Release);
+            (*u).handler.store(saved_handler, Ordering::Release);
+            super::entry_depth().fetch_sub(1, Ordering::Release);
             status
         }
     }
@@ -1360,12 +1399,13 @@ pub(crate) mod x86_64 {
     }
 
     pub fn current_user_rip() -> u64 {
-        LAST_USER_RIP.load(Ordering::Acquire)
+        // SAFETY: atomic in this CPU's own slot.
+        unsafe { (*cu()).rip.load(Ordering::Acquire) }
     }
 
     pub fn current_user_regs() -> UserRegs {
         // SAFETY: Read-only copy of the current syscall's saved Ring 3 register snapshot.
-        let mut r = unsafe { LAST_USER_REGS };
+        let mut r = unsafe { (*cu()).regs };
         // The kernel is soft-float and nested entries restore the parent's FP
         // state on return, so the live FPU holds this thread's user state.
         save_live_fx(&mut r.fx_state);
