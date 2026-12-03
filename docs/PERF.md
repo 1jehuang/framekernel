@@ -39,3 +39,20 @@ PIT calibration on AMD, and keep serial logging off the boot path on metal
 User time is 55% in both, syscalls 38%, faults 5%. Kernel heap holds
 ~800-900 MB of tmpfs file data during the suite (`heap=` in `[workload]`),
 which `FileData` moves to frames.
+
+## A/B methodology: per-build code-layout variance (qbench, KVM)
+
+Two rk builds can differ by up to ~10% on whole-workload cycles (nested
+KVM) even when the changed code never runs, so an rk-vs-rk `scripts/qbench.sh`
+A/B needs an A/A control (same rev plus a trivial layout perturbation,
+interleaved) and, for a hot-path claim, a direct in-guest rdtsc around the
+changed code. Evidence (symlinks, P1.1): `53e452f` vs `717305e`, n=16, showed
+cargo-test p50 +10.7% and mount-ns +10.7%, yet no benchmarked workload creates
+a symlink. Base `3a12e1c` vs the same rev plus a 1 KiB padding fn (`602866c`),
+n=24/40, stays within +/-2.5% p50. In-guest rdtsc around path
+canonicalisation (base vs `b454699`) puts the change at <= 0.05% of workload
+cycles (cargo test +0.007%, cargo build +0.026%, rustc +0.033%), and `[acct]`
+per-syscall averages for openat/statx jitter +/-1-10% between `b454699` and
+`f01fc67`, whose fast paths differ only by one removed lock. Separate
+`[bench-sample]` serial logs per boot need distinct rev prefixes (8..12 chars)
+because `qb-<rev>.serial.log` is overwritten when a rev repeats.
