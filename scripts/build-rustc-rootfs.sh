@@ -90,9 +90,7 @@ copy_shared_deps "$STAGE/bin/lld-wrap"
 mkdir -p "$STAGE/workspace/acceptance.d"
 printf '%s\n' /workspace /bin/lld-wrap --version > "$STAGE/workspace/acceptance.d/45-lld-wrap.run"
 printf '%s\n' /workspace /bin/realloc_probe > "$STAGE/workspace/acceptance.d/42-realloc.run"
-# Opt-in until the post-ppoll hang is fixed (TIMED_WAITS=1 stages it).
-[[ -n "${TIMED_WAITS:-}" ]] &&
-  printf '%s\n' /workspace /bin/timed_waits > "$STAGE/workspace/acceptance.d/43-timed-waits.run"
+printf '%s\n' /workspace /bin/timed_waits > "$STAGE/workspace/acceptance.d/43-timed-waits.run"
 printf '%s\n' /workspace /bin/concurrency_probe /workspace/concurrency-result.txt \
   > "$STAGE/workspace/acceptance.d/40-concurrency.run"
 printf '%s\n' /workspace/concurrency-result.txt /workspace/concurrency-result.expected \

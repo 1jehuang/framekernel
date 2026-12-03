@@ -261,6 +261,7 @@ fn tgkill_interrupts_sibling() {
         }
         sleep_ms(20); // let it park in FUTEX_WAIT
         let pid = sys(SYS_GETPID, [0; 6]).0;
+        check("gettid is per-thread", tid.load(SeqCst) != pid);
         let (r, _) = sys(SYS_TGKILL, [pid, tid.load(SeqCst), SIGUSR1 as i64, 0, 0, 0]);
         check("tgkill sibling", r == 0);
         let t = Instant::now();

@@ -1004,7 +1004,9 @@ impl ProcessContext {
                     result
                 }
             }
-            SYS_GETPID | SYS_GETTID | SYS_SET_TID_ADDRESS => self.pid,
+            SYS_GETPID => self.pid,
+            // Linux: the caller's thread id (== pid only for the leader).
+            SYS_GETTID | SYS_SET_TID_ADDRESS => self.active_tid as i64,
             SYS_SOCKETPAIR => self.sys_socketpair(args.a1, args.a2, args.a3, args.a4),
             SYS_SOCKET => self.sys_socket(),
             SYS_CONNECT => self.sys_connect(args.a1 as usize),
