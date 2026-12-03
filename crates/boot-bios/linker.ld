@@ -4,10 +4,13 @@ SECTIONS {
   __kernel_start = .;
   .boot : ALIGN(8) { KEEP(*(.multiboot2)) *(.boot32) }
   .text : ALIGN(4096) { *(.text .text.*) }
+  /* KPTI: mapped into every user page table; page-aligned and padded. */
+  .kentry : ALIGN(4096) { __kentry_start = .; KEEP(*(.kentry)) . = ALIGN(4096); __kentry_end = .; }
   .rodata : ALIGN(4096) { *(.rodata .rodata.*) }
   .data.rel.ro : ALIGN(8) { *(.data.rel.ro .data.rel.ro.*) }
   .dynamic : { *(.dynamic) }
   .rela.dyn : ALIGN(8) { __rela_start = .; *(.rela.dyn .rela.*) __rela_end = .; }
+  .kdata : ALIGN(4096) { __kdata_start = .; KEEP(*(.kdata)) . = ALIGN(4096); __kdata_end = .; }
   .data : ALIGN(4096) { *(.data .data.*) *(.got .got.*) }
   .bss : ALIGN(4096) { *(.bss .bss.*) *(COMMON) }
   . = ALIGN(4096);

@@ -169,18 +169,21 @@ mod imp {
     use super::*;
     use core::arch::asm;
 
+    #[cfg(target_os = "uefi")]
     unsafe extern "C" {
         /// Linker-defined start of the loaded PE image (lld-link).
         static __ImageBase: u8;
     }
 
     /// Loaded image span `(base, size)`.
+    #[cfg(target_os = "uefi")]
     pub fn image() -> (u64, u64) {
         let base = &raw const __ImageBase as u64;
         (base, layout(base).size_of_image as u64)
     }
 
     /// Virtual span `(start, len)` of the running image's section `name`.
+    #[cfg(target_os = "uefi")]
     pub fn section(name: &[u8]) -> Option<(u64, u64)> {
         let base = &raw const __ImageBase as u64;
         // SAFETY: as in `layout`: the first image page holds the headers.
@@ -188,6 +191,28 @@ mod imp {
         find_section(hdr, name).map(|(rva, len)| (base + rva as u64, len as u64))
     }
 
+    // Hybrid/BIOS (ELF, crates/boot-bios/linker.ld): no PE headers, so the
+    // KPTI sections come from linker-script bracket symbols.
+    #[cfg(target_os = "none")]
+    unsafe extern "C" {
+        static __kentry_start: u8;
+        static __kentry_end: u8;
+        static __kdata_start: u8;
+        static __kdata_end: u8;
+    }
+
+    /// Virtual span `(start, len)` of the running image's section `name`.
+    #[cfg(target_os = "none")]
+    pub fn section(name: &[u8]) -> Option<(u64, u64)> {
+        let (a, b) = match name {
+            b".kentry" => (&raw const __kentry_start as u64, &raw const __kentry_end as u64),
+            b".kdata" => (&raw const __kdata_start as u64, &raw const __kdata_end as u64),
+            _ => return None,
+        };
+        (b > a).then_some((a, b - a))
+    }
+
+    #[cfg(target_os = "uefi")]
     fn layout(base: u64) -> PeLayout {
         // SAFETY: the PE headers (first page) of the running image are mapped
         // and never written by the loader after load.
@@ -217,6 +242,7 @@ mod imp {
     /// No code may have written any image static yet (relocation assumes
     /// link-time values), and the firmware page tables must identity-map the
     /// image and stack in PML4 slots 0..254 with slots 256..510 empty.
+    #[cfg(target_os = "uefi")]
     pub unsafe fn enter(f: extern "sysv64" fn(usize, usize) -> !, a: usize, b: usize) -> ! {
         let (base, size) = image();
         let l = layout(base);
@@ -348,7 +374,10 @@ mod imp {
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-pub use imp::{enter, enter_elf, image, running_high, section};
+#[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
+pub use imp::{enter, image};
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub use imp::{enter_elf, running_high, section};
 
 #[cfg(test)]
 mod tests {
