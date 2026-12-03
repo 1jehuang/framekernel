@@ -1170,6 +1170,10 @@ pub(crate) mod x86_64 {
     #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn iret_resume(img: &PreemptFrame, e: *mut EntryCpu) -> ! {
         naked_asm!(
+            // IF must be clear for the whole user-CR3 window: an interrupt
+            // taken in Ring 0 under the shadow root cannot reach kernel data
+            // (callers such as an idle AP in `sti; hlt` arrive with IF=1).
+            "cli",
             "mov rax, rsi",
             "mov rsi, rdi",
             "lea rdi, [rax + {exit}]",
@@ -1456,6 +1460,10 @@ pub(crate) mod x86_64 {
         // Preserve the caller kernel FPU context separately from every user
         // syscall frame, including when entering a child from a parent syscall.
         naked_asm!(
+            // IF must be clear for the whole user-CR3 window: an interrupt
+            // taken in Ring 0 under the shadow root cannot reach kernel data
+            // (callers such as an idle AP in `sti; hlt` arrive with IF=1).
+            "cli",
             "push rbp",
             "push rbx",
             "push r12",
@@ -1565,6 +1573,10 @@ pub(crate) mod x86_64 {
         e: *mut EntryCpu,
     ) -> i32 {
         naked_asm!(
+            // IF must be clear for the whole user-CR3 window: an interrupt
+            // taken in Ring 0 under the shadow root cannot reach kernel data
+            // (callers such as an idle AP in `sti; hlt` arrive with IF=1).
+            "cli",
             "push rbp",
             "push rbx",
             "push r12",

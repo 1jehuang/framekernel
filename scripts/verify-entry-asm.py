@@ -33,6 +33,13 @@ contract stated over symbolic register / stack / GS state:
     (or not yet known) CR3 only memory mapped in the shadow tables is touched
     (the trap stack top and EntryCpu in .kdata). A zero slot means KPTI off
     (shadow == kernel root), modelled as one shared fact. CR4 writes fail.
+  * IF: interrupts are disabled for the whole user-CR3 window. Every CR3 write
+    and every instruction executed under a user (or unknown) CR3 requires IF
+    known clear: interrupt gates (IDT type 0x8E, checked in trap.rs) and
+    IA32_FMASK clear it on entry; trampolines called from Rust start with IF
+    unknown (an idle AP arrives from `sti; hlt` with IF=1) and must `cli`.
+    `sti` fails closed. Axiom: Rust callees return with IF unchanged (kernel
+    Rust runs with IF=0 apart from bracketed `sti; hlt; cli`).
 
 The calls are matched in order to the `call {x}` / `x = sym path` operands in
 the naked_asm! source, and the full binary instruction sequence of each stub
@@ -272,6 +279,7 @@ class St:
         s.cr3 = "K"          # "K" kernel, "U" user (shadow), "E" entry (unknown)
         s.cr3_entry = None   # resolved entry CR3 (paranoid exits restore it)
         s.ring3 = None       # ring of the last tested iret-frame CS
+        s.if0 = False        # IF known clear
 
     def copy(s):
         n = St()
@@ -464,7 +472,11 @@ class Checker:
                 if "cr4" in txt or ("cr" in ops_nc and "cr3" not in ops_nc and mn == "mov"
                                     and re.search(r"\bcr\d", ops_nc)):
                     raise Fail(f"control-register access in entry stub: {txt}")
+                if st.cr3 != "K" and not st.if0 and st.facts.get(("kpti_off",)) is not True:
+                    raise Fail(f"`{txt}` under the {st.cr3} CR3 with IF possibly set")
                 if mn == "mov" and args and args[0] == "cr3":
+                    if not st.if0:
+                        raise Fail("CR3 written with IF possibly set (user-CR3 window must be cli)")
                     k = s.slot_kind(st.r.get(args[1]))
                     if k is None:
                         raise Fail(f"CR3 loaded from {st.r.get(args[1])!r}, not a published KPTI slot")
@@ -585,6 +597,8 @@ class Checker:
                     st.df0 = True
                 elif mn == "clac":
                     st.ac0 = True
+                elif mn == "cli":
+                    st.if0 = True
                 elif mn in ("fxsave64", "xsave64", "xsavec64"):
                     a = addr_of(st, args[0])
                     # FXSAVE: 512 bytes. XSAVE/XSAVEC with XCR0_MANAGED (x87|SSE|AVX):
@@ -774,6 +788,7 @@ def syscall_spec():
         st.gsm = {("KGS", 0): P("KSTK", 0)}
         st.align = {"KSTK": 16}
         st.df0 = st.ac0 = True  # IA32_FMASK clears IF/TF/DF/AC/NT
+        st.if0 = True
         st.cr3 = "U"
         return st
 
@@ -932,6 +947,7 @@ def trap_spec(name, errcode, smap, slots):
         st.gs, st.kgs = "G0", "K0"
         st.df0 = st.ac0 = False
         st.vec, st.errcode = vec, errcode
+        st.if0 = True  # interrupt gate (0x8E): delivery clears IF
         st.cr3 = "E"
         return st
 
@@ -1082,6 +1098,10 @@ MUTANTS = [
     ("KPTI: iret_resume CR3 from kernel slot", "iret_resume", _sub("mov    rax,QWORD PTR [rax+0x38]", "mov    rax,QWORD PTR [rax+0x30]")),
     ("KPTI: NMI exit restore dropped", "isr_nmi", _drop(lambda t: t.startswith("mov    cr3"), 1)),
     ("KPTI: NMI restore slot not cleared", "isr_nmi", _drop(lambda t: t.startswith("xor    ecx,ecx"))),
+    # IF=0 across the user-CR3 window (AP trampolines entered from `sti; hlt`)
+    ("IF: enter trampoline cli dropped", "enter_user_trampoline", _drop(lambda t: t == "cli")),
+    ("IF: resume trampoline cli dropped", "resume_user_trampoline", _drop(lambda t: t == "cli")),
+    ("IF: iret_resume cli dropped", "iret_resume", _drop(lambda t: t == "cli")),
     ("KPTI: trap CR3 from user slot", "isr_tlb_shootdown", _sub("mov    rax,QWORD PTR [rsp+0x30]", "mov    rax,QWORD PTR [rsp+0x38]")),
 ]
 
@@ -1127,6 +1147,9 @@ def main():
          "dispatch_syscall has a return path that bypasses plan_sysret")
     need(re.search(r"pub const XCR0_MANAGED: u64 = 0b111;", src("crates/hal/src/xstate.rs")),
          "XSAVE area bound assumes XCR0_MANAGED = x87|SSE|AVX")
+    ga = re.findall(r"type_attr: (0x[0-9A-Fa-f]+)", TRAP_RS)
+    need(ga and all(int(g, 16) == 0x8E for g in ga),
+         f"IDT gate types {ga}: the IF=0 entry axiom needs interrupt gates (0x8E) only")
     fns = load_functions(efi, pdb)
     smap = None
     # SMAP_ACTIVE / ENTRY_CPU addresses: taken from the first stub that
