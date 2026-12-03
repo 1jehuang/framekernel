@@ -54,6 +54,12 @@ const WORKLOAD_BENCH_REPEATS: usize = if cfg!(feature = "workload-bench") {
     0
 };
 
+/// Control-plane tenant memory quota applied at launch (frames, `u64::MAX`
+/// = none), from the loader's `RkMemMax`.
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+static LAUNCH_MEM_QUOTA: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
 /// Control-plane memory quota above launch usage for the memcg_accept
 /// tenant (64 MiB). memcg_accept relies on this exact headroom.
 #[cfg(any(target_os = "uefi", target_os = "none"))]
@@ -524,6 +530,13 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         8192 // 32 MiB
     };
     let (total_frames, heap_pages) = hal::mm::init(boot_info, heap_pages);
+    // Tenant launch: the control-plane quota (parent cgroup memory.max) is
+    // in force before any Ring 3 code runs; the tenant can only lower it.
+    if let hal::boot::MemQuotaSource::Firmware(frames) = boot_info.mem_quota {
+        LAUNCH_MEM_QUOTA.store(frames, core::sync::atomic::Ordering::Relaxed);
+        linux_abi::set_memcg_quota(frames);
+        kprintln!("[rust-kernel] memcg launch quota: {} frames", frames);
+    }
     kprintln!(
         "[rust-kernel] mm init ok: {} total frames ({} MiB), {} MiB kernel heap",
         total_frames,
@@ -1698,7 +1711,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 if cproc.vfs.read_file("/", "/bin/memcg_accept").is_ok() {
                     // Launch the tenant under a control-plane quota (the parent
                     // cgroup's memory.max): 64 MiB above current usage.
-                    let quota = hal::mm::charge_stats().0 + MEMCG_ACCEPT_QUOTA_FRAMES;
+                    let launch = LAUNCH_MEM_QUOTA.load(core::sync::atomic::Ordering::Relaxed);
+                    let quota =
+                        (hal::mm::charge_stats().0 + MEMCG_ACCEPT_QUOTA_FRAMES).min(launch);
                     linux_abi::set_memcg_quota(quota);
                     // And a CoW delta inode ceiling memcg_accept fills (ENOSPC).
                     let mut mvfs = cproc.vfs.fork();
@@ -1710,7 +1725,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         &["/bin/memcg_accept", "--require"],
                     );
                     let (cur, max) = hal::mm::charge_stats();
-                    linux_abi::set_memcg_quota(u64::MAX);
+                    linux_abi::set_memcg_quota(launch);
                     assert_eq!(status, 0, "cgroup memory.max acceptance failed");
                     assert_eq!(max, quota, "tenant lifted the control-plane memory quota");
                     kprintln!(
@@ -1907,6 +1922,23 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     );
                     assert_eq!(cg_status, 0, "M48b: cargo --version exited non-zero");
                 }
+            } else if dyn_vfs.read_file("/", "/bin/memcg_launch").is_ok() {
+                // scripts/run-qemu-memcg-launch.sh: the tenant cannot lift the
+                // firmware (control-plane) memory quota from inside.
+                let (_, status) =
+                    run_build_fixture(dyn_vfs, 121, "/bin/memcg_launch", &["/bin/memcg_launch"]);
+                let (_, max) = hal::mm::charge_stats();
+                kprintln!(
+                    "[rust-kernel] memcg_launch status={} charge_limit={}",
+                    status,
+                    max
+                );
+                assert_eq!(status, 0, "memcg_launch exited non-zero");
+                assert_eq!(
+                    max,
+                    LAUNCH_MEM_QUOTA.load(core::sync::atomic::Ordering::Relaxed),
+                    "tenant changed the control-plane memory quota"
+                );
             } else if dyn_vfs.read_file("/", "/bin/snap_xboot").is_ok() {
                 // Phase 3d two-boot test (scripts/run-qemu-xboot.sh): export a
                 // sealed image on one boot, import + thaw it on the next.
