@@ -933,6 +933,13 @@ impl ProcessContext {
                 }
             }
         }
+        // Nothing ready: leave the caller's sets intact. A blocking select
+        // re-runs this handler on wake, and it must still see the fds the
+        // caller asked about. `select_zero_sets` clears them only when
+        // select really returns 0 (timeout), as Linux does.
+        if ready == 0 {
+            return 0;
+        }
         for (set, ptr) in out.iter().zip([rd, wr, ex]) {
             if ptr != 0 {
                 if let Err(e) = self.copy_out(ptr, &set[..len]) {
@@ -5739,6 +5746,9 @@ fn blocking_epilogue(args: &SyscallArgs, action: SyscallAction) -> SyscallAction
             .lock()
             .as_mut()
             .and_then(|p| p.task.wait_deadline.take());
+        if ret == 0 {
+            select_zero_sets(args);
+        }
         select_remaining(args, d);
         return action;
     }
@@ -5747,10 +5757,30 @@ fn blocking_epilogue(args: &SyscallArgs, action: SyscallAction) -> SyscallAction
             .unwrap_or_else(|| tasks::block_and_retry(args.nr, &[tasks::IO], d)),
         Some(Err(())) => {
             // Deadline passed with nothing ready: `select` reports 0 left.
+            select_zero_sets(args);
             select_remaining(args, Some(0));
             action
         }
         _ => action,
+    }
+}
+
+/// A `select`/`pselect6` that returns 0 clears every fd_set it was given.
+/// `sys_select` leaves them alone while nothing is ready so a blocked
+/// retry still sees the caller's request.
+fn select_zero_sets(args: &SyscallArgs) {
+    if !matches!(args.nr, SYS_SELECT | SYS_PSELECT6) {
+        return;
+    }
+    let Ok(n) = crate::timedwait::select_nfds(args.a1 as i64, MAX_FDS) else {
+        return;
+    };
+    let zero = [0u8; MAX_FDS / 8 + 8];
+    let len = crate::timedwait::fdset_bytes(n);
+    for ptr in [args.a2, args.a3, args.a4] {
+        if ptr != 0 {
+            let _ = copy_out_current(ptr, &zero[..len]);
+        }
     }
 }
 
