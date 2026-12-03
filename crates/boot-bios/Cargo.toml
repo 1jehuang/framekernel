@@ -3,6 +3,12 @@ name = "boot-bios"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "boot-bios"
+path = "src/main.rs"
+test = false
+bench = false
+
 [dependencies]
 hal = { path = "../hal" }
 kernel = { path = "../kernel" }
