@@ -540,6 +540,11 @@ pub(crate) mod x86_64 {
         }
         crate::xstate::init_cpu(true);
         crate::debugreg::init_cpu(true);
+        crate::kprintln!(
+            "[rust-kernel] P0.5 xstate scrub: initial image resets XMM/YMM/MXCSR ok={} (xsave={})",
+            xstate_scrub_selftest(),
+            crate::xstate::enabled()
+        );
         crate::uaccess::init_access_protection(true);
         // SAFETY: Single-threaded early init in ring 0.
         unsafe {
@@ -659,6 +664,57 @@ pub(crate) mod x86_64 {
                     options(nostack, preserves_flags, readonly));
             }
         }
+    }
+
+    /// P0.5 extended-state scrub selftest, using only XRSTOR/XSAVE (the
+    /// kernel stays soft-float): load a dirty image standing in for a previous
+    /// tenant (XMM0 and YMM0's upper half all-ones, nondefault MXCSR), load the
+    /// initial image every fresh Ring 3 entry uses, save and inspect. Returns
+    /// `true` iff XMM0 = 0, YMM0[255:128] is in init state (XSTATE_BV.AVX = 0)
+    /// or zero, and MXCSR = 0x1F80. The caller's live state is preserved.
+    pub fn xstate_scrub_selftest() -> bool {
+        use crate::xstate::{XSAVE_AVX_OFFSET, XSAVE_HEADER_OFFSET};
+        let xsave = crate::xstate::enabled();
+        let mut saved = FxState::new();
+        save_live_fx(&mut saved);
+        let mut dirty = FxState::new();
+        dirty.bytes[24..28].copy_from_slice(&0x7f80u32.to_le_bytes());
+        dirty.bytes[160..176].fill(0xff); // XMM0
+        if xsave {
+            let avx = XSAVE_AVX_OFFSET as usize;
+            dirty.bytes[avx..avx + 16].fill(0xff); // YMM0[255:128]
+            dirty.bytes[XSAVE_HEADER_OFFSET] = 0b111;
+        }
+        load_live_fx(&dirty);
+        load_live_fx(&FxState::new());
+        let mut out = FxState {
+            bytes: [0xAA; 1024],
+        };
+        // Standard-format save (never compacted) so offsets are fixed; zero
+        // the header first as XSAVE only updates XSTATE_BV.
+        out.bytes[XSAVE_HEADER_OFFSET..XSAVE_HEADER_OFFSET + 64].fill(0);
+        // SAFETY: `out` is a 64-byte aligned 1024-byte area; XSAVE64 (XCR0 =
+        // x87|SSE|AVX, sized at boot) or FXSAVE64 (512 bytes) write only it.
+        unsafe {
+            if xsave {
+                asm!("xsave64 [{a}]", a = in(reg) out.bytes.as_mut_ptr(),
+                    in("eax") crate::xstate::XCR0_MANAGED as u32, in("edx") 0u32,
+                    options(nostack, preserves_flags));
+            } else {
+                asm!("fxsave64 [{a}]", a = in(reg) out.bytes.as_mut_ptr(),
+                    options(nostack, preserves_flags));
+            }
+        }
+        load_live_fx(&saved);
+        let mxcsr =
+            u32::from_le_bytes([out.bytes[24], out.bytes[25], out.bytes[26], out.bytes[27]]);
+        let xmm0_zero = out.bytes[160..176].iter().all(|&b| b == 0);
+        let ymm_ok = !xsave || {
+            let avx = XSAVE_AVX_OFFSET as usize;
+            out.bytes[XSAVE_HEADER_OFFSET] & 0b100 == 0
+                || out.bytes[avx..avx + 16].iter().all(|&b| b == 0)
+        };
+        xmm0_zero && ymm_ok && mxcsr == 0x1F80
     }
 
     extern "sysv64" fn dispatch_syscall(frame: &mut SyscallFrame) -> i64 {
@@ -1235,6 +1291,38 @@ pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -
     {
         let _ = (entry_rip, user_rsp, handler);
         0
+    }
+}
+
+#[cfg(kani)]
+mod fx_init_proofs {
+    use super::*;
+    use crate::xstate::{XCR0_MANAGED, XSAVE_AVX_BYTES, XSAVE_AVX_OFFSET, XSAVE_HEADER_OFFSET};
+
+    /// @proves_module:syscall
+    /// The image every fresh Ring 3 entry XRSTORs carries no tenant data: x87
+    /// and XMM payloads are zero, FCW/MXCSR are the reset values, XSTATE_BV is
+    /// within XCR0 with AVX clear (upper YMM halves loaded as init = 0), the
+    /// AVX save area is zero, and XCOMP_BV/reserved header bytes are zero so
+    /// XRSTOR cannot #GP.
+    #[kani::proof]
+    fn prove_initial_fx_image_scrubbed() {
+        let f = FxState::new();
+        let b = &f.bytes;
+        let i: usize = kani::any();
+        kani::assume(i < 1024);
+        let expected = match i {
+            0 => 0x7f,
+            1 => 0x03,
+            24 => 0x80,
+            25 => 0x1f,
+            x if x == XSAVE_HEADER_OFFSET => 0b011,
+            _ => 0,
+        };
+        assert!(b[i] == expected);
+        let bv = b[XSAVE_HEADER_OFFSET] as u64;
+        assert!(bv & !XCR0_MANAGED == 0 && bv & 0b100 == 0);
+        assert!((XSAVE_AVX_OFFSET as usize) < XSAVE_AVX_BYTES && XSAVE_AVX_BYTES <= 1024);
     }
 }
 

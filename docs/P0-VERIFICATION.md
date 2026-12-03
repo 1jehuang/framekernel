@@ -716,6 +716,15 @@ interrupt state and scheduler lifetimes remain unproved.**
   transitions where used, debug registers and floating-point/vector state.
   `FxState` explicitly covers legacy x87/SSE, **not complete XSAVE/AVX state**.
   A baseline codegen assumption is not proof that tenant extended state is isolated.
+  Extended-state scrub: Kani `prove_initial_fx_image_scrubbed` shows the image
+  every fresh Ring 3 entry XRSTORs has zero x87/XMM/AVX payload, reset FCW and
+  MXCSR, and XSTATE_BV within XCR0 with AVX clear. The boot selftest
+  `xstate_scrub_selftest` (XRSTOR/XSAVE only, so the soft-float check still
+  passes) loads a dirty XMM0/YMM0-high/MXCSR image, then the initial image, and
+  checks they were reset: ok=true on the XSAVE path (`run-qemu-xstate-scrub.sh`,
+  -cpu max) and the FXSAVE path (default run-qemu.sh), cloud runner rc=0. The
+  selftest has no negative control, and inherited-state paths (fork,
+  SwitchThread) restore same-tenant images by design.
   Debug registers: `hal::debugreg::init_cpu` resets DR0-3/DR6/DR7 to
   architectural reset values on the BSP and every AP before user code (no
   breakpoint API exists, so they stay disarmed). Kani `prove_dr7_reset_disarmed`,
