@@ -25,7 +25,7 @@ pub const PAGE: usize = 4096;
 pub const MAX_PROCS: usize = 1024;
 pub const MAX_PAGES: usize = 1 << 22; // 16 GiB of mapped pages per process
 pub const MAX_RECORDS: usize = 1 << 16;
-pub const MAX_BLOB: usize = 1 << 16;
+pub const MAX_BLOB: usize = 1 << 24;
 pub const MAX_PATH: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]

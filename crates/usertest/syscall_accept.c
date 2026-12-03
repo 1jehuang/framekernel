@@ -466,7 +466,9 @@ static int snapshot_image_accept(void) {
     return 0;
 }
 
-static int snapshot_tree_accept(void) {
+/* 3c: via_image sends the frozen tree (child blocked in read, its zombie,
+   the shared pipes/eventfd) through EXPORT -> DROP -> IMPORT first. */
+static int snapshot_tree_accept(int via_image) {
     int sc = open("/proc/rk/snapshot", O_RDONLY);
     CHECK(sc >= 0);
     CHECK(raw_err(syscall(SYS_ioctl, sc, RK_FREEZE, 2)) == -EINVAL);
@@ -502,6 +504,19 @@ static int snapshot_tree_accept(void) {
     }
     CHECK(id > 0);
     CHECK(tree_round(a[1], b[0], e, child, 3) == 0); /* the original tree */
+    if (via_image) {
+        size_t cap = 64 << 20;
+        unsigned char *img = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(img != MAP_FAILED);
+        struct { unsigned long id, buf, len; } ex = {(unsigned long)id, (unsigned long)img, cap};
+        long n = syscall(SYS_ioctl, sc, RK_EXPORT, &ex);
+        CHECK(n > 4096);
+        CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
+        struct { unsigned long buf, len; } im = {(unsigned long)img, (unsigned long)n};
+        id = syscall(SYS_ioctl, sc, RK_IMPORT, &im);
+        CHECK(id > 0);
+        munmap(img, cap);
+    }
     long c[2];
     int st;
     for (int i = 0; i < 2; i++) CHECK((c[i] = syscall(SYS_ioctl, sc, RK_THAW, id)) > 0);
@@ -810,7 +825,8 @@ int main(void) {
     CHECK(snapshot_accept() == 0);
     CHECK(snapshot_threads_accept(0) == 0);
     CHECK(snapshot_threads_accept(1) == 0);
-    CHECK(snapshot_tree_accept() == 0);
+    CHECK(snapshot_tree_accept(0) == 0);
+    CHECK(snapshot_tree_accept(1) == 0);
     CHECK(snapshot_image_accept() == 0);
     printf("syscall_accept: PASS\n");
     return 0;

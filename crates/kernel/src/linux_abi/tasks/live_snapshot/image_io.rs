@@ -1,5 +1,5 @@
-//! Snapshot EXPORT / IMPORT (ARCHITECTURE §5.4, phase 3b): a frozen
-//! single-threaded process becomes a sealed byte image (`snapshot_image`
+//! Snapshot EXPORT / IMPORT (ARCHITECTURE §5.4, phases 3b-3c): a frozen
+//! process tree (threads, FD tables, shared pipes/eventfds, zombies) becomes a sealed byte image (`snapshot_image`
 //! container, `snapshot_seal` HMAC under a per-boot kernel key bound to the
 //! tenant), and an image becomes a new frozen snapshot thawable with THAW.
 //!
@@ -293,40 +293,277 @@ fn in_vdso(va: u64) -> bool {
     (crate::vdso::VVAR_ADDR..crate::vdso::VDSO_ADDR + PAGE_SIZE).contains(&va)
 }
 
-/// Serialize snapshot `id` (owned by `caller`) into a sealed image.
-pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64> {
-    let snaps = SNAPSHOTS.lock();
-    let snap = snaps.get(&id).ok_or(-ENOENT)?;
-    if snap.owner != caller {
-        return Err(-EPERM);
+/// Bounded little-endian reader over an untrusted blob.
+struct Rd<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Rd<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        Rd { b, i: 0 }
     }
-    let p = &snap.proc;
-    // One process (threads included); trees are 3c.
-    if !snap.members.is_empty() || !snap.zombies.is_empty() {
-        return Err(-EINVAL);
+    fn u64(&mut self) -> Option<u64> {
+        let s = self.b.get(self.i..self.i.checked_add(8)?)?;
+        self.i += 8;
+        Some(u64::from_le_bytes(s.try_into().ok()?))
     }
-    let mut img = SnapImage {
-        mono_ns: snap.frozen_mono_ns,
-        ..Default::default()
-    };
-    img.procs.push(ProcImage {
-        parent: None,
-        vpid: p.vpid,
-        blobs: alloc::vec![
-            regs_blob(&snap.regs),
-            state_blob(p),
-            threads_blob(p, snap.frozen_mono_ns),
-        ],
-        vmas: Vec::new(),
-        pages: Vec::new(),
-    });
+    fn bytes(&mut self, max: usize) -> Option<&'a [u8]> {
+        let n = self.u64()? as usize;
+        if n > max {
+            return None;
+        }
+        let s = self.b.get(self.i..self.i.checked_add(n)?)?;
+        self.i += n;
+        Some(s)
+    }
+    fn done(&self) -> bool {
+        self.i == self.b.len()
+    }
+}
+
+fn put_bytes(b: &mut Vec<u8>, s: &[u8]) {
+    b.extend((s.len() as u64).to_le_bytes());
+    b.extend_from_slice(s);
+}
+
+/// Most bytes one pipe may carry through an image (the Linux default
+/// pipe capacity is 64 KiB; resized pipes up to 1 MiB).
+const MAX_PIPE_BYTES: usize = 1 << 20;
+const MAX_IMAGE_OBJECTS: usize = 4096;
+
+const FD_CONSOLE: u64 = 0;
+const FD_FILE: u64 = 1;
+const FD_PIPE_R: u64 = 2;
+const FD_PIPE_W: u64 = 3;
+const FD_EVENT: u64 = 4;
+const FD_RESET: u64 = 5;
+const OBJ_PIPE: u64 = 0;
+const OBJ_EVENT: u64 = 1;
+
+/// Shared kernel objects (pipes, eventfds) of an exported tree, numbered by
+/// first appearance so members keep sharing them after IMPORT.
+#[derive(Default)]
+struct ObjOut {
+    ids: BTreeMap<usize, u64>,
+    blob: Vec<u8>,
+    n: u64,
+}
+
+impl ObjOut {
+    fn id(&mut self, ptr: usize, write: impl FnOnce(&mut Vec<u8>)) -> u64 {
+        if let Some(&i) = self.ids.get(&ptr) {
+            return i;
+        }
+        let i = self.n;
+        self.n += 1;
+        self.ids.insert(ptr, i);
+        write(&mut self.blob);
+        i
+    }
+    fn finish(self) -> Vec<u8> {
+        let mut b = words(&[self.n]);
+        b.extend(self.blob);
+        b
+    }
+}
+
+/// The FD table and cwd. Sockets (connections to the outside) become
+/// `ECONNRESET` ends, as on thaw; epoll sets are not exportable yet.
+fn fds_blob(p: &ProcessContext, objs: &mut ObjOut) -> Result<Vec<u8>, i64> {
+    let mut b = Vec::new();
+    put_bytes(&mut b, p.cwd.as_bytes());
+    let open: Vec<usize> = (0..p.fds.len()).filter(|&f| p.fds[f].is_some()).collect();
+    b.extend(words(&[open.len() as u64]));
+    for fd in open {
+        let e = p.fds[fd].as_ref().expect("filtered");
+        let (kind, x, y, path): (u64, u64, u64, &[u8]) = match e {
+            FdEntry::ConsoleOut => (FD_CONSOLE, 0, 0, &[]),
+            FdEntry::File {
+                path,
+                offset,
+                writable,
+            } => (FD_FILE, *offset as u64, *writable as u64, path.as_bytes()),
+            FdEntry::PipeRead(pp) | FdEntry::PipeWrite(pp) => {
+                let id = objs.id(Arc::as_ptr(pp) as usize, |o| {
+                    let g = pp.lock();
+                    let (a, c) = g.data.as_slices();
+                    o.extend(words(&[
+                        OBJ_PIPE,
+                        g.read_nonblocking as u64,
+                        g.write_nonblocking as u64,
+                        0,
+                        (a.len() + c.len()) as u64,
+                    ]));
+                    o.extend_from_slice(a);
+                    o.extend_from_slice(c);
+                });
+                let k = if matches!(e, FdEntry::PipeRead(_)) {
+                    FD_PIPE_R
+                } else {
+                    FD_PIPE_W
+                };
+                (k, id, 0, &[])
+            }
+            FdEntry::EventFd(ev) => {
+                let id = objs.id(Arc::as_ptr(ev) as usize, |o| {
+                    let g = ev.lock();
+                    o.extend(words(&[
+                        OBJ_EVENT,
+                        g.count,
+                        g.semaphore as u64,
+                        g.nonblocking as u64,
+                        0,
+                    ]));
+                });
+                (FD_EVENT, id, 0, &[])
+            }
+            FdEntry::Local(_) | FdEntry::Socket(_) | FdEntry::Reset => (FD_RESET, 0, 0, &[]),
+            FdEntry::Epoll(_) => return Err(-EINVAL),
+        };
+        b.extend(words(&[fd as u64, p.fd_cloexec[fd] as u64, kind, x, y]));
+        put_bytes(&mut b, path);
+    }
+    Ok(b)
+}
+
+enum Obj {
+    Pipe(Arc<SpinLock<PipeBuf>>),
+    Event(Arc<SpinLock<EventCounter>>),
+}
+
+fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
+    let mut r = Rd::new(b);
+    let n = r.u64()? as usize;
+    if n > MAX_IMAGE_OBJECTS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (k, a, bb, c) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+        let data = r.bytes(MAX_PIPE_BYTES)?;
+        let flag = |v: u64| (v <= 1).then_some(v == 1);
+        out.push(match k {
+            OBJ_PIPE if c == 0 => Obj::Pipe(Arc::new(SpinLock::new(PipeBuf {
+                data: data.iter().copied().collect(),
+                writers: 0,
+                read_nonblocking: flag(a)?,
+                write_nonblocking: flag(bb)?,
+            }))),
+            // eventfd counters never reach u64::MAX (write returns EINVAL).
+            OBJ_EVENT if data.is_empty() && a < u64::MAX => {
+                Obj::Event(Arc::new(SpinLock::new(EventCounter {
+                    count: a,
+                    semaphore: flag(bb)?,
+                    nonblocking: flag(c)?,
+                })))
+            }
+            _ => return None,
+        });
+    }
+    r.done().then_some(out)
+}
+
+/// Replace `p`'s FD table and cwd from an untrusted blob. Paths are
+/// resolved later inside the importer's own VFS namespace (never the
+/// host's); pipe write ends are counted as writers.
+fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
+    let mut r = Rd::new(b);
+    let cwd = core::str::from_utf8(r.bytes(crate::snapshot_image::MAX_PATH)?).ok()?;
+    if !cwd.starts_with('/') || cwd.contains('\0') {
+        return None;
+    }
+    let n = r.u64()? as usize;
+    if n > MAX_FDS {
+        return None;
+    }
+    let mut fds: Vec<Option<FdEntry>> = alloc::vec![None; MAX_FDS];
+    let mut cloexec = [false; MAX_FDS];
+    for _ in 0..n {
+        let (fd, ce, kind, x, y) = (r.u64()? as usize, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+        let path = r.bytes(crate::snapshot_image::MAX_PATH)?;
+        if fd >= MAX_FDS || fds[fd].is_some() || ce > 1 || (kind != FD_FILE && !path.is_empty()) {
+            return None;
+        }
+        let obj = || objs.get(x as usize);
+        fds[fd] = Some(match kind {
+            FD_CONSOLE => FdEntry::ConsoleOut,
+            FD_FILE => {
+                let path = core::str::from_utf8(path).ok()?;
+                if !path.starts_with('/') || path.contains('\0') || y > 1 || x > i64::MAX as u64 {
+                    return None;
+                }
+                FdEntry::File {
+                    path: String::from(path),
+                    offset: x as usize,
+                    writable: y == 1,
+                }
+            }
+            FD_PIPE_R | FD_PIPE_W => match obj()? {
+                Obj::Pipe(pp) if kind == FD_PIPE_R => FdEntry::PipeRead(pp.clone()),
+                Obj::Pipe(pp) => FdEntry::PipeWrite(pp.clone()),
+                _ => return None,
+            },
+            FD_EVENT => match obj()? {
+                Obj::Event(ev) => FdEntry::EventFd(ev.clone()),
+                _ => return None,
+            },
+            FD_RESET => FdEntry::Reset,
+            _ => return None,
+        });
+        cloexec[fd] = ce == 1;
+    }
+    if !r.done() {
+        return None;
+    }
+    p.close_all_fds();
+    for e in fds.iter().flatten() {
+        if let FdEntry::PipeWrite(pp) = e {
+            pp.lock().writers += 1;
+        }
+    }
+    p.fds = fds;
+    p.fd_cloexec = cloexec;
+    p.cwd = String::from(cwd);
+    Some(())
+}
+
+fn zombies_blob(z: &[(usize, i64, i32)]) -> Vec<u8> {
+    let mut v = alloc::vec![z.len() as u64];
+    for &(parent, vpid, status) in z {
+        v.extend_from_slice(&[parent as u64, vpid as u64, status as u32 as u64]);
+    }
+    words(&v)
+}
+
+fn zombies_from_blob(b: &[u8], nprocs: usize) -> Option<Vec<(usize, i64, i32)>> {
+    let mut r = Rd::new(b);
+    let n = r.u64()? as usize;
+    if n > crate::snapshot_image::MAX_PROCS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (parent, vpid, status) = (r.u64()? as usize, r.u64()?, r.u64()?);
+        if parent >= nprocs || vpid == 0 || vpid > i32::MAX as u64 || status > u32::MAX as u64 {
+            return None;
+        }
+        out.push((parent, vpid as i64, status as u32 as i32));
+    }
+    r.done().then_some(out)
+}
+
+type PageMap = BTreeMap<u64, [u8; crate::snapshot_image::PAGE]>;
+
+/// VMAs (as protections) and the pages of one frozen address space.
+fn export_space(p: &ProcessContext, pml4: u64) -> Result<(Vec<VmaRecordT>, PageMap), i64> {
     // Kernel VMAs (newer win), then each resident page's real protection.
     let mut paint = VmaPainter::default();
     for v in &p.vmas {
         paint.paint(v.start, v.end, prot_of(v.flags));
     }
     let active = paging::active_pml4();
-    paging::switch_pml4(snap.pml4);
+    paging::switch_pml4(pml4);
     let mut resident: Vec<(u64, PageFlags)> = Vec::new();
     let walked = paging::for_each_user_page(&mut |va, f| {
         if !in_vdso(va) {
@@ -335,7 +572,7 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     });
     let mut buf = [0u8; crate::snapshot_image::PAGE];
     let mut result = walked.map_err(|_| -EINVAL);
-    let mut pages: BTreeMap<u64, [u8; crate::snapshot_image::PAGE]> = BTreeMap::new();
+    let mut pages = PageMap::new();
     if result.is_ok() {
         for &(va, f) in &resident {
             paint.paint(va, va + PAGE_SIZE, prot_of(f));
@@ -369,10 +606,50 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     if pages.len() > crate::snapshot_image::MAX_PAGES {
         return Err(-ENOMEM);
     }
-    img.procs[0].vmas = paint.finish();
-    for (va, data) in &pages {
-        img.push_page(0, *va, data);
+    Ok((paint.finish(), pages))
+}
+
+type VmaRecordT = crate::snapshot_image::VmaRecord;
+
+/// Serialize snapshot `id` (owned by `caller`), its whole frozen tree, into
+/// a sealed image.
+pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64> {
+    let snaps = SNAPSHOTS.lock();
+    let snap = snaps.get(&id).ok_or(-ENOENT)?;
+    if snap.owner != caller {
+        return Err(-EPERM);
     }
+    let frozen = snap.frozen_mono_ns;
+    let mut img = SnapImage {
+        mono_ns: frozen,
+        ..Default::default()
+    };
+    let mut objs = ObjOut::default();
+    let procs = core::iter::once((&snap.proc, &snap.regs, snap.pml4, None)).chain(
+        snap.members
+            .iter()
+            .map(|m| (&m.proc, &m.regs, m.pml4, Some(m.parent as u32))),
+    );
+    for (i, (p, regs, pml4, parent)) in procs.enumerate() {
+        let (vmas, pages) = export_space(p, pml4)?;
+        img.procs.push(ProcImage {
+            parent,
+            vpid: p.vpid,
+            blobs: alloc::vec![
+                regs_blob(regs),
+                state_blob(p),
+                threads_blob(p, frozen),
+                fds_blob(p, &mut objs)?,
+            ],
+            vmas,
+            pages: Vec::new(),
+        });
+        for (va, data) in &pages {
+            img.push_page(i, *va, data);
+        }
+    }
+    img.procs[0].blobs.push(objs.finish());
+    img.procs[0].blobs.push(zombies_blob(&snap.zombies));
     drop(snaps);
     let (key, tenant) = seal_key();
     Ok(snapshot_seal::seal(&key, tenant, &img.encode()))
@@ -386,66 +663,8 @@ pub(in crate::linux_abi) fn import(sealed: &[u8]) -> SyscallAction {
     })
 }
 
-fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
-    let (key, tenant) = seal_key();
-    let body = snapshot_seal::open(&key, tenant, sealed).map_err(|e| match e {
-        SealError::WrongTenant => -EPERM,
-        _ => -EINVAL,
-    })?;
-    let img = SnapImage::decode(body).map_err(|_| -EINVAL)?;
-    let [pi] = img.procs.as_slice() else {
-        return Err(-EINVAL);
-    };
-    if pi.parent.is_some() || pi.vpid <= 0 || pi.vpid > i32::MAX as i64 || pi.blobs.len() != 3 {
-        return Err(-EINVAL);
-    }
-    pi.validate_user(hal::uaccess::USER_MIN, hal::uaccess::USER_MAX)
-        .map_err(|_| -EINVAL)?;
-    if pi
-        .vmas
-        .iter()
-        .any(|v| v.start < crate::vdso::VDSO_ADDR + PAGE_SIZE && v.end > crate::vdso::VVAR_ADDR)
-    {
-        return Err(-EINVAL);
-    }
-    let regs = regs_from_blob(&pi.blobs[0]).ok_or(-EINVAL)?;
-    let now = now_ns();
-    let mono_ns = img.mono_ns.min(now);
-
-    let mut g = CURRENT_PROC.lock();
-    let mut s = SCHED.lock();
-    let cur = g.as_mut().ok_or(-ENOSYS)?;
-    ensure_session(cur, &mut s);
-    drop(s);
-    // Quotas: the importer's address-space limit and the free frames.
-    let mapped: u64 = pi.vmas.iter().map(|v| v.end - v.start).sum();
-    if mapped > cur.rlimits[RLIMIT_AS].0 {
-        return Err(-ENOMEM);
-    }
-    let (used, total) = mm::frame_stats();
-    let need = pi.pages.len() as u64 + pi.pages.len() as u64 / 256 + 8;
-    if need > total.saturating_sub(used) / 2 {
-        return Err(-ENOMEM);
-    }
-    let mut tmpl = capture(cur, 0);
-    apply_state(&mut tmpl, &pi.blobs[1], mono_ns).ok_or(-EINVAL)?;
-    tmpl.vpid = pi.vpid;
-    apply_threads(&mut tmpl, &pi.blobs[2], mono_ns).ok_or(-EINVAL)?;
-    tmpl.vmas = pi
-        .vmas
-        .iter()
-        .map(|v| Vma {
-            start: v.start,
-            end: v.end,
-            flags: flags_of(v.flags),
-            file_data: None,
-            file_off: 0,
-        })
-        .collect();
-    let mut snaps = SNAPSHOTS.lock();
-    if snaps.len() >= MAX_SNAPSHOTS {
-        return Err(-ENOSPC);
-    }
+/// Build a fresh address space holding `pi`'s pages (+ the vDSO).
+fn build_space(img: &SnapImage, pi: &ProcImage) -> Result<u64, i64> {
     let pml4 = paging::create_user_pml4().ok_or(-ENOMEM)?;
     let active = paging::active_pml4();
     paging::switch_pml4(pml4);
@@ -481,19 +700,151 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
         let _ = paging::destroy_user_pml4(pml4);
         return Err(e);
     }
+    Ok(pml4)
+}
+
+/// Most processes one imported tree may hold.
+const MAX_IMAGE_TREE: usize = 64;
+
+fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
+    let (key, tenant) = seal_key();
+    let body = snapshot_seal::open(&key, tenant, sealed).map_err(|e| match e {
+        SealError::WrongTenant => -EPERM,
+        _ => -EINVAL,
+    })?;
+    let img = SnapImage::decode(body).map_err(|_| -EINVAL)?;
+    let n = img.procs.len();
+    if n == 0 || n > MAX_IMAGE_TREE {
+        return Err(-EINVAL);
+    }
+    // Structure (parents first: checked by decode), pids, address spaces.
+    let mut vpids = BTreeMap::new();
+    let mut regs = Vec::with_capacity(n);
+    for (i, pi) in img.procs.iter().enumerate() {
+        let want = if i == 0 { 6 } else { 4 };
+        if pi.vpid <= 0
+            || pi.vpid > i32::MAX as i64
+            || pi.blobs.len() != want
+            || vpids.insert(pi.vpid, ()).is_some()
+        {
+            return Err(-EINVAL);
+        }
+        pi.validate_user(hal::uaccess::USER_MIN, hal::uaccess::USER_MAX)
+            .map_err(|_| -EINVAL)?;
+        if pi
+            .vmas
+            .iter()
+            .any(|v| v.start < crate::vdso::VDSO_ADDR + PAGE_SIZE && v.end > crate::vdso::VVAR_ADDR)
+        {
+            return Err(-EINVAL);
+        }
+        regs.push(regs_from_blob(&pi.blobs[0]).ok_or(-EINVAL)?);
+    }
+    let objs = objects_from_blob(&img.procs[0].blobs[4]).ok_or(-EINVAL)?;
+    let zombies = zombies_from_blob(&img.procs[0].blobs[5], n).ok_or(-EINVAL)?;
+    if zombies.iter().any(|z| vpids.insert(z.1, ()).is_some()) {
+        return Err(-EINVAL);
+    }
+    let mono_ns = img.mono_ns.min(now_ns());
+
+    let mut g = CURRENT_PROC.lock();
+    let mut s = SCHED.lock();
+    let cur = g.as_mut().ok_or(-ENOSYS)?;
+    ensure_session(cur, &mut s);
+    drop(s);
+    // Quotas: each address space within the importer's limit, all pages
+    // within half the free frames.
+    let mut need = 0u64;
+    for pi in &img.procs {
+        let mapped: u64 = pi.vmas.iter().map(|v| v.end - v.start).sum();
+        if mapped > cur.rlimits[RLIMIT_AS].0 {
+            return Err(-ENOMEM);
+        }
+        need += pi.pages.len() as u64 + pi.pages.len() as u64 / 256 + 8;
+    }
+    let (used, total) = mm::frame_stats();
+    if need > total.saturating_sub(used) / 2 {
+        return Err(-ENOMEM);
+    }
+    // Templates; any failure drops them with their FDs closed.
+    let mut tmpls: Vec<ProcessContext> = Vec::with_capacity(n);
+    let mut bad = false;
+    for pi in &img.procs {
+        let mut t = capture(cur, 0);
+        let ok = apply_fds(&mut t, &pi.blobs[3], &objs).is_some()
+            && apply_state(&mut t, &pi.blobs[1], mono_ns).is_some()
+            && {
+                t.vpid = pi.vpid;
+                apply_threads(&mut t, &pi.blobs[2], mono_ns).is_some()
+            };
+        t.vmas = pi
+            .vmas
+            .iter()
+            .map(|v| Vma {
+                start: v.start,
+                end: v.end,
+                flags: flags_of(v.flags),
+                file_data: None,
+                file_off: 0,
+            })
+            .collect();
+        tmpls.push(t);
+        if !ok {
+            bad = true;
+            break;
+        }
+    }
+    let close = |tmpls: &mut Vec<ProcessContext>| {
+        for t in tmpls.iter_mut() {
+            t.close_all_fds();
+        }
+    };
+    if bad {
+        close(&mut tmpls);
+        return Err(-EINVAL);
+    }
+    let mut snaps = SNAPSHOTS.lock();
+    if snaps.len() >= MAX_SNAPSHOTS {
+        close(&mut tmpls);
+        return Err(-ENOSPC);
+    }
+    let mut spaces: Vec<u64> = Vec::with_capacity(n);
+    for pi in &img.procs {
+        match build_space(&img, pi) {
+            Ok(p) => spaces.push(p),
+            Err(e) => {
+                for p in spaces {
+                    let _ = paging::destroy_user_pml4(p);
+                }
+                close(&mut tmpls);
+                return Err(e);
+            }
+        }
+    }
     cur.flush_wbuf();
+    let mut it = tmpls.into_iter().zip(regs).zip(spaces);
+    let ((root, root_regs), root_pml4) = it.next().expect("n >= 1");
+    let members = it
+        .zip(img.procs.iter().skip(1))
+        .map(|(((proc, regs), pml4), pi)| Member {
+            proc,
+            regs,
+            pml4,
+            parent: pi.parent.expect("decode: non-root has a parent") as usize,
+        })
+        .collect();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     snaps.insert(
         id,
         LiveSnapshot {
-            proc: tmpl,
-            regs,
-            pml4,
+            proc: root,
+            regs: root_regs,
+            pml4: root_pml4,
             vfs: cur.vfs.snapshot(),
             frozen_mono_ns: mono_ns,
             owner: cur.pid,
-            members: Vec::new(),
-            zombies: Vec::new(),
+            members,
+            zombies,
         },
     );
     Ok(id)
@@ -613,5 +964,56 @@ mod tests {
         assert!(set(0, 0).is_none()); // active tid
         let mut q = ProcessContext::new(8, CowVfs::new(0));
         assert!(apply_threads(&mut q, &b[..b.len() - 1], 0).is_none());
+    }
+
+    #[test]
+    fn fds_share_objects_and_reject_forgeries() {
+        let mut p = ProcessContext::new(7, CowVfs::new(0));
+        let (r, w) = p.create_pipe().expect("pipe");
+        if let Some(FdEntry::PipeRead(pp)) = &p.fds[r] {
+            pp.lock().data.extend(b"hi");
+        }
+        let mut objs = ObjOut::default();
+        let b1 = fds_blob(&p, &mut objs).expect("exportable");
+        let b2 = fds_blob(&p, &mut objs).expect("same objects");
+        let ob = objs.finish();
+        assert_eq!(word(&ob, 0), 1, "one pipe, numbered once");
+        let o = objects_from_blob(&ob).expect("valid");
+        let mut q1 = ProcessContext::new(8, CowVfs::new(0));
+        let mut q2 = ProcessContext::new(9, CowVfs::new(0));
+        apply_fds(&mut q1, &b1, &o).expect("valid");
+        apply_fds(&mut q2, &b2, &o).expect("valid");
+        let (Some(FdEntry::PipeRead(x)), Some(FdEntry::PipeWrite(y))) = (&q1.fds[r], &q2.fds[w])
+        else {
+            panic!("pipe ends");
+        };
+        assert!(Arc::ptr_eq(x, y), "members share the pipe");
+        assert_eq!(x.lock().writers, 2);
+        assert_eq!(x.lock().data.len(), 2);
+        assert_eq!(q1.cwd, p.cwd);
+        // Forged: bad object kind, missing object, fd out of range, relative path.
+        let mut bad = ob.clone();
+        bad[8..16].copy_from_slice(&7u64.to_le_bytes());
+        assert!(objects_from_blob(&bad).is_none());
+        assert!(apply_fds(&mut q1, &b1, &[]).is_none());
+        let mut f = Vec::new();
+        put_bytes(&mut f, b"/");
+        f.extend(words(&[1, MAX_FDS as u64, 0, FD_CONSOLE, 0, 0]));
+        f.extend(words(&[0]));
+        assert!(apply_fds(&mut q1, &f, &o).is_none());
+        let mut f = Vec::new();
+        put_bytes(&mut f, b"/");
+        f.extend(words(&[1, 3, 0, FD_FILE, 0, 0]));
+        put_bytes(&mut f, b"etc/passwd");
+        assert!(apply_fds(&mut q1, &f, &o).is_none());
+        let mut f = Vec::new();
+        put_bytes(&mut f, b"tmp");
+        f.extend(words(&[0]));
+        assert!(apply_fds(&mut q1, &f, &o).is_none());
+        // Zombies: parent index inside the tree, valid pid.
+        let z = zombies_blob(&[(1, 30, 7 << 8)]);
+        assert_eq!(zombies_from_blob(&z, 2), Some(alloc::vec![(1, 30, 7 << 8)]));
+        assert!(zombies_from_blob(&z, 1).is_none());
+        assert!(zombies_from_blob(&zombies_blob(&[(0, 0, 0)]), 1).is_none());
     }
 }
