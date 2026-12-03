@@ -2,22 +2,22 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/rust-kernel-icon-dark.png">
-  <img src="assets/rust-kernel-icon.png" alt="rust-kernel: a drafted nested frame and core" width="140">
+  <img src="assets/rust-kernel-icon.png" alt="Framekernel: a drafted nested frame and core" width="140">
 </picture>
 
-# rust-kernel
+# Framekernel
 
 **Rust framekernel for bare-metal cloud, with incremental formal verification.**
 
 Multi-tenant isolation without VMs or Linux's C attack surface.
 
-[Website](https://jcode.sh/kernel) · [Why](#why-rust-kernel) · [Architecture](#architecture) · [Security](#security-model-what-is-ruled-out-and-what-remains) · [Quick Start](#quick-start) · [Roadmap](#milestone-roadmap)
+[Website](https://jcode.sh/kernel) · [Why](#why-framekernel) · [Architecture](#architecture) · [Security](#security-model-what-is-ruled-out-and-what-remains) · [Quick Start](#quick-start) · [Roadmap](#milestone-roadmap)
 
 </div>
 
 ---
 
-## Why `rust-kernel`?
+## Why Framekernel?
 
 Multi-tenant cloud compute (AI coding agents, serverless sandboxes, bursty CI/build fleets) is stuck in a three-way trilemma between **native speed**, **elastic density**, and **strong isolation**:
 
@@ -28,7 +28,7 @@ Multi-tenant cloud compute (AI coding agents, serverless sandboxes, bursty CI/bu
 
 ### Design Goals: Addressing the Trilemma
 
-`rust-kernel` targets eliminating the nested hypervisor layer by running directly on **AWS bare-metal x86_64 servers** (`c8a.metal-24xl`, `c8i.metal`):
+Framekernel targets eliminating the nested hypervisor layer by running directly on **AWS bare-metal x86_64 servers** (`c8a.metal-24xl`, `c8i.metal`):
 
 The following latency, memory and throughput goals are unmeasured at production workload scale. The implemented scheduler policy and process bookkeeping are not evidence of a working general-purpose concurrent process scheduler.
 
@@ -84,7 +84,7 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 - [x] Repeat workload acceptance on disposable AWS `.metal` with bounded-TTL termination (run 15, 780a03a, `c7i.metal-24xl` legacy BIOS, IOMMU on: NVMe rootfs, rustc, cargo build/test/run and the concurrency probe all exit 0; instance terminated, AMI/snapshots deleted). The Jcode guest workload is not included yet.
   - Matched data point (56b950b, **dev-profile (unoptimized) guest kernel**: all metal runs before 2d3bdf9 built boot-bios without `--release`, so these guest rows overstate kernel overhead; `c7i.metal-24xl`, guest legacy BIOS with `workload-bench` vs AL2023 6.18 with `scripts/aws-linux-baseline.sh` and the same `rustc-rootfs.tar` pinned to 1 CPU; 7 samples each after 1 warm-up; median [min-max] ms; guest ms from TSC at 2.4 GHz):
 
-    | Workload | rust-kernel IOMMU on | rust-kernel IOMMU off | AL2023 |
+    | Workload | Framekernel IOMMU on | Framekernel IOMMU off | AL2023 |
     |---|---|---|---|
     | rustc std_app.rs (compile+link) | 278.6 [278.3-281.4] | 278.5 [278.2-281.4] | 68.7 [62.9-73.6] |
     | cargo build | 749.7 [749.2-749.8] | 750.3 [749.5-750.7] | 131.0 [130.1-132.6] |
@@ -97,7 +97,7 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
     VT-d translation costs no measurable time on these workloads (on/off medians within 0.1%). The guest is 2.6x to 6.2x slower than Linux on the compile workloads and 2.4x faster on the concurrency probe. These numbers cover one instance per configuration and are not a general speed claim.
   - **Release-kernel data point** (821d7dd, `build profile: release`, IOMMU + ENA verdict gating on, `c7i.metal-24xl` legacy BIOS; AL2023 baseline from the 2d3bdf9 round on the same instance type and the same `rustc-rootfs.tar`, 1 CPU; n=7 after 1 warm-up; median [min-max] ms; guest per-workload split from the end-of-run `[bench-summary]` line):
 
-    | Workload | rust-kernel | guest user / syscall / fault ms | AL2023 |
+    | Workload | Framekernel | guest user / syscall / fault ms | AL2023 |
     |---|---|---|---|
     | rustc std_app.rs (compile+link) | 102.8 [102.6-105.9] | 85.1 / 6.5 / 9.9 | 68.8 [63.0-74.6] |
     | cargo build | 213.7 [213.5-214.5] | 151.3 / 34.5 / 26.4 | 131.1 [130.1-133.3] |
@@ -119,7 +119,7 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 | **3. Hardware Mitigations (Target)** | Core scheduling, `IBPB`/`VERW`, KPTI and IOMMU isolation require implementation and hardware acceptance evidence. Signature recognition or feature detection does not establish active isolation. | Unmeasured on target AWS `.metal` hardware |
 | **4. Residual Risks (Out of Scope)** | **Not ruled out by any OS alone**: shared L3/memory-bus/I/O timing noise (covert channels), CPU silicon/microcode/firmware bugs, formal-spec model gaps (mitigated with fuzzing + LTP), and vulnerabilities inside a tenant's own userspace code. | N/A |
 
-`rust-kernel` is built for general-purpose multi-tenant cloud sandboxing, driven by two first-class workloads:
+Framekernel is built for general-purpose multi-tenant cloud sandboxing, driven by two first-class workloads:
 
 1. **Jcode Serverless Execution Environments**: Ephemeral coding-agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, stdio MCPs, shell hooks) with continuous active-CPU accounting, ~0 idle RAM footprint, O(1) CoW workspace branching/rollback, and millisecond freeze/thaw (with mandatory CSPRNG re-seeding on fork).
 2. **`justrust-cloud` Multi-Tenant Build Hosts**: Bursty, syscall-heavy Rust builds (`jr-rustc`, `jr-cargo`, `wild`/`mold`, `cargo test`) with instant microsecond 96-core/RAM bursting, a single shared read-only CAS page cache for toolchains and prebuilt `rlib`s, `bwrap`-compatible mount/user namespaces, and `cgroup v2` (`cpu.stat`) telemetry.

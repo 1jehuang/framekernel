@@ -1,8 +1,8 @@
-# Agent Instructions for rust-kernel
+# Agent Instructions for Framekernel
 
 ## Mission
 
-`rust-kernel` is a **bare-metal, multi-tenant, snapshot-native, Linux-ABI cloud OS** written in Rust using a **framekernel** architecture backed by **formal verification**. It targets and is verified on **AWS bare-metal x86_64 hosts** (Nitro `.metal` instances such as `c8a.metal-24xl` / `c8i.metal`: UEFI boot, ACPI/SMP, IOMMU, NVMe, AWS ENA NIC, serial console; no nested microVMs, no `virtio-balloon`, no `virtio-pmem`).
+Framekernel is a **bare-metal, multi-tenant, snapshot-native, Linux-ABI cloud OS** written in Rust using a **framekernel** architecture backed by **formal verification**. It targets and is verified on **AWS bare-metal x86_64 hosts** (Nitro `.metal` instances such as `c8a.metal-24xl` / `c8i.metal`: UEFI boot, ACPI/SMP, IOMMU, NVMe, AWS ENA NIC, serial console; no nested microVMs, no `virtio-balloon`, no `virtio-pmem`).
 
 Its first two target workloads are:
 1. **Jcode Serverless execution environments** (ephemeral agent workspaces, `jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, stdio MCPs, shell hooks) requiring O(1) CoW workspace snapshots and millisecond freeze/thaw.

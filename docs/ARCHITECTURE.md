@@ -1,14 +1,14 @@
-# rust-kernel Architecture
+# Framekernel Architecture
 
 ## 1. Purpose and Scope
 
-`rust-kernel` is a **bare-metal, multi-tenant, snapshot-native, Linux-ABI cloud OS** written in Rust using a **framekernel** architecture backed by **formal verification**.
+Framekernel is a **bare-metal, multi-tenant, snapshot-native, Linux-ABI cloud OS** written in Rust using a **framekernel** architecture backed by **formal verification**.
 
-Instead of nesting microVMs (Firecracker / Cloud Hypervisor + `virtio-balloon` + `virtio-pmem`) on top of a host Linux kernel, a single `rust-kernel` instance runs directly on **AWS bare-metal x86_64 hosts** (Nitro `.metal` instances such as `c8a.metal-24xl` / `c8i.metal`) and hosts isolated untrusted tenants natively. Local iteration uses QEMU/OVMF. Hardware milestone acceptance requires disposable AWS `.metal` verification and is not implied by existing virtualized Nitro tests.
+Instead of nesting microVMs (Firecracker / Cloud Hypervisor + `virtio-balloon` + `virtio-pmem`) on top of a host Linux kernel, a single `Framekernel` instance runs directly on **AWS bare-metal x86_64 hosts** (Nitro `.metal` instances such as `c8a.metal-24xl` / `c8i.metal`) and hosts isolated untrusted tenants natively. Local iteration uses QEMU/OVMF. Hardware milestone acceptance requires disposable AWS `.metal` verification and is not implied by existing virtualized Nitro tests.
 
 It is designed for general-purpose multi-tenant cloud sandboxing, starting with two concrete workloads:
 
-1. **Jcode Serverless Execution Environments**: Thousands of mostly-idle coding agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, shell hooks, stdio MCP servers). AI agents spend most of their lifetime blocked waiting on LLM streams, so `rust-kernel` provides **continuous active-CPU accounting**, near-zero idle RAM footprint via a unified physical allocator, O(1) Copy-on-Write workspace branching/rollback (Morph-style parallel agent trajectories), and millisecond freeze/thaw to object storage.
+1. **Jcode Serverless Execution Environments**: Thousands of mostly-idle coding agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, shell hooks, stdio MCP servers). AI agents spend most of their lifetime blocked waiting on LLM streams, so `Framekernel` provides **continuous active-CPU accounting**, near-zero idle RAM footprint via a unified physical allocator, O(1) Copy-on-Write workspace branching/rollback (Morph-style parallel agent trajectories), and millisecond freeze/thaw to object storage.
 2. **`justrust-cloud` Multi-Tenant Build Hosts**: Bursty, syscall- and I/O-heavy Rust compilations (`jr-rustc`, LLVM/Cranelift, `wild`/`mold`, `cargo test`) requiring instant microsecond bursting across all host cores and RAM (zero VM ballooning or vCPU hotplug), a single shared read-only CAS page cache for toolchains and prebuilt `rlib`s, `bwrap`-compatible mount/user namespaces, and `cgroup v2` (`cpu.stat`) telemetry.
 
 ### Current Acceptance Boundary (2026-12-01)
@@ -25,7 +25,7 @@ Guest cycle counts divided by an assumed 4 GHz are not calibrated time. Host sub
 
 - **Not a nested microVM guest**: We do not target Cloud Hypervisor / Firecracker guest mode (`virtio-balloon`, `virtio-pmem`). QEMU/KVM is used strictly as a local development and automated test harness.
 - **Not a desktop OS**: No consumer desktop GPUs, display servers, audio, Bluetooth, Wi-Fi, USB HID, or legacy PC drivers (a clean PCIe/IOMMU path is maintained for bare-metal NVMe, NICs, and optional compute accelerators).
-- **Not the Jcode Agent Runtime**: The trusted control plane holding LLM credentials and conversation state stays separate (e.g. Cloudflare Workers / Durable Objects or a dedicated multi-tenant service). `rust-kernel` runs only the untrusted execution and build tier, never model credentials.
+- **Not the Jcode Agent Runtime**: The trusted control plane holding LLM credentials and conversation state stays separate (e.g. Cloudflare Workers / Durable Objects or a dedicated multi-tenant service). `Framekernel` runs only the untrusted execution and build tier, never model credentials.
 
 ---
 
@@ -71,7 +71,7 @@ graph TD
 ## 3. Framekernel Safety, Formal Verification, and Zero-Cost HAL Principles
 
 ### Defense-in-Depth Security Model
-Because `rust-kernel` hosts untrusted tenants directly on bare metal without nested VMs, security rests on three layers:
+Because `Framekernel` hosts untrusted tenants directly on bare metal without nested VMs, security rests on three layers:
 1. **Framekernel Safety Boundary (by construction)**: project-owned unsafe code belongs in `crates/hal` and `crates/boot-uefi`. `crates/kernel` and higher OS crates enforce `#![forbid(unsafe_code)]`. Their Rust memory-safety guarantees depend on sound HAL/dependency APIs and compiler assumptions. The complete trusted computing base includes relevant unsafe dependencies, boot code and toolchain components. This boundary alone does not prove tenant isolation or panic freedom.
 2. **Formal Verification (Verus / Kani)**:
    - **HAL / MMU soundness**: Prove page tables never map kernel frames writable into Ring 3, enforce W^X, never alias physical frames across tenants (except read-only CAS/CoW frames), never double-allocate frames, and always enforce canonical user bounds + `#PF` recovery in `uaccess`.
@@ -217,7 +217,7 @@ Dependency direction is strictly acyclic:
   - **Performance Priority**: Keep syscall dispatch (`syscall`/`sysret`) and VFS/page-cache hot paths fast and zero-copy to avoid gVisor's syscall/I/O overhead on `rustc`/`cargo`/linker workloads.
 
 ### 5.6 Control Plane & Telemetry Interface
-- Communication between the host/fleet orchestrator and `rust-kernel` runs over `virtio-vsock` (in KVM/QEMU) or a dedicated management interface (on bare metal):
+- Communication between the host/fleet orchestrator and `Framekernel` runs over `virtio-vsock` (in KVM/QEMU) or a dedicated management interface (on bare metal):
   - `SandboxCreate(tenant_id, root_tree_hash, quotas)`
   - `SandboxFork(parent_sandbox_id)` -> O(1) CoW branch
   - `SandboxExec(sandbox_id, argv, env, stdio_stream)` -> drives `jcode server exec-worker` or `jr-cargo`

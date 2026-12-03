@@ -6,7 +6,7 @@ License text copyright © 2017 MariaDB Corporation Ab, All Rights Reserved.
 Parameters
 
 Licensor: Jeremy Huang
-Licensed Work: This version of rust-kernel (excluding separately licensed third-party material).
+Licensed Work: This version of Framekernel (excluding separately licensed third-party material).
 Additional Use Grant: You may use the Licensed Work in production for your own personal, noncommercial purposes, including on a home server.
 Change Date: Four years after the first public distribution of this version under this License.
 Change License: MIT License (see LICENSE-MIT).

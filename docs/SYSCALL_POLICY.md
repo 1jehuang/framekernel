@@ -1,6 +1,6 @@
-# Linux x86_64 Syscall Policy (`rust-kernel`)
+# Linux x86_64 Syscall Policy (`Framekernel`)
 
-`rust-kernel` implements a **scoped server/CLI Linux x86_64 ABI** (target ~120–150
+`Framekernel` implements a **scoped server/CLI Linux x86_64 ABI** (target ~120–150
 syscalls) for unmodified `jr-rustc`, `jr-cargo`, `mold`/`wild`, `bash`, `git`, `rg`,
 `python`, `node` and `jcode server exec-worker`. It does not chase the full ~460-call
 Linux surface.

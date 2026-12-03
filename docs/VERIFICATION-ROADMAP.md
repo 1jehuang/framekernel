@@ -1,6 +1,6 @@
 # Verification Roadmap: P0 to P3
 
-This is the ordered list of what `rust-kernel` intends to formally verify. Each
+This is the ordered list of what `Framekernel` intends to formally verify. Each
 tier depends on the ones before it. A higher tier's proofs only mean something
 once the lower tiers hold, because a HAL soundness bug can undermine every safe
 Rust policy above it.
