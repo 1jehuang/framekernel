@@ -300,6 +300,18 @@ impl Stack {
             .is_some_and(|e| e.set.iter().next().is_some())
     }
 
+    /// When the external interface next needs a poll for its own timers
+    /// (TCP retransmit, delayed ACK, keepalive), in stack milliseconds;
+    /// `None` if nothing is scheduled. With interrupt-driven NIC completions
+    /// this is the only timed wakeup blocked callers need.
+    pub fn ext_poll_at_ms(&mut self) -> Option<u64> {
+        let now = Instant::from_millis(self.now_ms as i64);
+        let e = self.ext.as_mut()?;
+        e.iface
+            .poll_at(now, &e.set)
+            .map(|t| t.total_millis().max(0) as u64)
+    }
+
     #[cfg(test)]
     fn ext_frames(&mut self) -> &mut crate::smol_net::FrameNic {
         match self.ext.as_mut().map(|e| &mut e.nic) {

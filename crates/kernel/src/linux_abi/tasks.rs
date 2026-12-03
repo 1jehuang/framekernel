@@ -273,6 +273,21 @@ pub(super) fn with_session<R>(f: impl FnOnce(&mut ProcessContext, &mut Sched) ->
 /// preemption tick plus margin).
 const IDLE_SPIN_NS: u64 = 5_000_000;
 
+/// CPU 0 `hlt` wakeups in the idle loop: the idle wakeup rate the NIC-IRQ
+/// acceptance bounds.
+static IDLE_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// CPU 0 idle-loop busy-spin iterations (a deadline under one tick away,
+/// e.g. the 1 ms NIC poll): idle CPU burned instead of halted.
+static IDLE_SPINS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn idle_spins() -> u64 {
+    IDLE_SPINS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn idle_wakes() -> u64 {
+    IDLE_WAKES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Pick the next runnable task, idling (spinning to the earliest deadline)
 /// when only sleepers remain. A full deadlock spuriously wakes everyone, so a
 /// genuinely stuck workload spins like a hung Linux one instead of panicking.
@@ -282,14 +297,37 @@ fn pick(s: &mut Sched) -> i64 {
         if let Some(k) = s.rq.pick_next(now) {
             return k.0;
         }
+        // A NIC completion interrupt (which woke the `hlt` below) makes the
+        // I/O waiters runnable again so they re-poll the socket stack.
+        if hal::trap::take_device_irq() {
+            s.rq.wake(IO);
+            continue;
+        }
         match s.rq.next_deadline() {
             Some(d) => {
                 // HLT through whole ticks; spin only the sub-tick remainder
                 // so short sleeps stay precise.
+                let irqs = hal::trap::device_irqs();
                 while now_ns() < d {
                     if d - now_ns() <= IDLE_SPIN_NS || !hal::trap::idle_until_interrupt() {
                         core::hint::spin_loop();
+                        IDLE_SPINS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        IDLE_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     }
+                    // Stop idling as soon as a NIC interrupt arrived.
+                    if hal::trap::device_irqs() != irqs {
+                        break;
+                    }
+                }
+            }
+            // With interrupt-driven NIC completions, I/O waiters with no timed
+            // deadline are not a deadlock: the next frame wakes them.
+            None if hal::trap::net_irq_live() => {
+                if hal::trap::idle_until_interrupt() {
+                    IDLE_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                } else {
+                    s.rq.wake_all();
                 }
             }
             None => {
