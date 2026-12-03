@@ -59,7 +59,12 @@ echo "[aws-metal] RK_REQUIRE_IOMMU=$RK_REQUIRE_IOMMU"
 # ACPI SPCR / PCI discovery in hal::serial (an early override at a wrong address
 # could poke another device's BAR).
 case "${AWS_METAL_TYPE:-}" in c7i.metal*) DEFAULT_UART=rk.uart=mmio,0xa1f00000 ;; *) DEFAULT_UART= ;; esac
-if [[ "$BOOT_MODE" == "hybrid" ]]; then
+if [[ -n "${PREBUILT_IMG:-}" ]]; then
+  # Image built elsewhere (e.g. the cloud runner: no builds on the operator laptop).
+  IMG="$PREBUILT_IMG"; [[ -f "$IMG" ]] || { echo "[aws-metal] missing PREBUILT_IMG $IMG" >&2; exit 1; }
+  case "$BOOT_MODE" in hybrid) AMI_BOOT_MODE=uefi-preferred ;; bios) AMI_BOOT_MODE=legacy-bios ;; *) AMI_BOOT_MODE=uefi ;; esac
+  echo "[aws-metal] using prebuilt $BOOT_MODE image $IMG"
+elif [[ "$BOOT_MODE" == "hybrid" ]]; then
   # M6: one GPT image with pMBR GRUB + ESP; AMI boot mode uefi-preferred lets EC2
   # pick UEFI where the instance type supports it and legacy BIOS otherwise.
   BIOS_LAYOUT=hybrid BIOS_KERNEL_CMDLINE="${BIOS_KERNEL_CMDLINE-$DEFAULT_UART}" "$ROOT/scripts/build-bios-img.sh"
