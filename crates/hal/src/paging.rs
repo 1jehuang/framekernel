@@ -808,6 +808,14 @@ mod x86_64 {
             mm::zero_frame(&f);
             Ok(f.addr)
         }
+        fn alloc_leaf(&mut self) -> Result<u64, &'static str> {
+            let f = mm::alloc_frame_charged().map_err(|e| match e {
+                mm::ChargeErr::OverLimit => "memory.max exceeded cloning address space",
+                mm::ChargeErr::NoMemory => "OOM cloning address space",
+            })?;
+            mm::zero_frame(&f);
+            Ok(f.addr)
+        }
         fn entry(&self, table: u64, index: usize) -> u64 {
             // SAFETY: the private walker supplies a live identity-mapped table and index < 512.
             unsafe {
@@ -1469,6 +1477,11 @@ mod fork_tree {
     const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
     pub(super) trait ForkMemory {
         fn alloc_zero(&mut self) -> Result<u64, &'static str>;
+        /// A zeroed frame for a user data leaf: charged against the cgroup
+        /// `memory.max` (page tables are not).
+        fn alloc_leaf(&mut self) -> Result<u64, &'static str> {
+            self.alloc_zero()
+        }
         fn entry(&self, table: u64, index: usize) -> u64;
         fn set(&mut self, table: u64, index: usize, entry: u64);
         fn copy_leaf(&mut self, src: u64, dst: u64);
@@ -1521,7 +1534,7 @@ mod fork_tree {
                 if e != 0 {
                     return Err("serialized leaf already occupied");
                 }
-                let leaf = m.alloc_zero()?;
+                let leaf = m.alloc_leaf()?;
                 m.fill(leaf, bytes);
                 m.set(table, index, leaf | flags.0);
             } else if e == 0 {
@@ -1594,7 +1607,11 @@ mod fork_tree {
                 m.set(dst, i, e);
                 continue;
             }
-            let child = m.alloc_zero()?;
+            let child = if level == 1 {
+                m.alloc_leaf()?
+            } else {
+                m.alloc_zero()?
+            };
             // A shared leaf that could not be aliased becomes a private copy.
             let keep = if level == 1 { !FLAG_SHARED } else { !0 };
             m.set(dst, i, child | (e & !ADDRESS & keep));

@@ -363,6 +363,23 @@ pub struct FrameAllocator {
     /// (which lowers the hint) never makes the next allocation scan the
     /// whole allocated span (hundreds of GiB on metal).
     summary: Option<&'static mut [u64]>,
+    /// cgroup v2 `memory` charge: one bit per frame (same indexing as
+    /// `bitmap`), set while the frame is charged. Freeing a charged frame
+    /// uncharges it wherever the free happens (munmap, exit, shared-frame
+    /// last unref), so `charged_frames` can never drift.
+    charged: Option<&'static mut [u64]>,
+    charged_frames: u64,
+    /// `memory.max` in frames (`u64::MAX` = "max").
+    charge_limit: u64,
+}
+
+/// Why [`FrameAllocator::alloc_charged`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChargeErr {
+    /// The charge would exceed `memory.max`.
+    OverLimit,
+    /// Physical RAM exhausted.
+    NoMemory,
 }
 
 impl FrameAllocator {
@@ -384,7 +401,63 @@ impl FrameAllocator {
             bitmap_free: 0,
             unreclaimed_frames: 0,
             summary: None,
+            charged: None,
+            charged_frames: 0,
+            charge_limit: u64::MAX,
         }
+    }
+
+    /// Attach a zeroed charge bitmap (one bit per frame) after `enable_bitmap`.
+    pub fn enable_charge(&mut self, charged: &'static mut [u64]) -> bool {
+        let Some(bm) = self.bitmap.as_deref() else {
+            return false;
+        };
+        if self.charged.is_some() || charged.len() < bm.len() {
+            return false;
+        }
+        charged.iter_mut().for_each(|w| *w = 0);
+        self.charged = Some(charged);
+        true
+    }
+
+    /// Allocate one frame charged against `memory.max`. Without a charge
+    /// bitmap nothing could be uncharged, so charging is refused as OOM.
+    pub fn alloc_charged(&mut self) -> Result<PhysFrame, ChargeErr> {
+        if self.charged_frames >= self.charge_limit {
+            return Err(ChargeErr::OverLimit);
+        }
+        if self.charged.is_none() {
+            return Err(ChargeErr::NoMemory);
+        }
+        let frame = self.alloc_frame().ok_or(ChargeErr::NoMemory)?;
+        match self.charge_index(frame.addr) {
+            Some((word, bit)) => {
+                self.charged.as_deref_mut().expect("checked charge map")[word] |= bit;
+                self.charged_frames += 1;
+                Ok(frame)
+            }
+            None => {
+                self.try_dealloc_frame(frame);
+                Err(ChargeErr::NoMemory)
+            }
+        }
+    }
+
+    fn charge_index(&self, addr: u64) -> Option<(usize, u64)> {
+        let cm = self.charged.as_deref()?;
+        let index = (addr.checked_sub(self.bitmap_base)? / PAGE_SIZE) as usize;
+        (index / 64 < cm.len()).then_some((index / 64, 1u64 << (index % 64)))
+    }
+
+    /// `(memory.current, memory.max)` in frames.
+    pub fn charge_stats(&self) -> (u64, u64) {
+        (self.charged_frames, self.charge_limit)
+    }
+
+    /// Set `memory.max` (frames). Lowering it below the current charge is
+    /// allowed (Linux semantics): further charges fail until usage drops.
+    pub fn set_charge_limit(&mut self, frames: u64) {
+        self.charge_limit = frames;
     }
 
     /// Physical span `[base, end)` covered by every region (issued or not).
@@ -702,6 +775,12 @@ impl FrameAllocator {
                 return false;
             }
             bm[word] |= bit;
+            if let Some(cm) = self.charged.as_deref_mut() {
+                if cm[word] & bit != 0 {
+                    cm[word] &= !bit;
+                    self.charged_frames -= 1;
+                }
+            }
             if let Some(sm) = self.summary.as_deref_mut() {
                 sm[word / 64] |= 1 << (word % 64);
             }
@@ -885,6 +964,17 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
                 alloc.enable_summary(sum);
             }
         }
+        // cgroup memory charge map: same shape as the bitmap. Mandatory so
+        // charged allocations (all user memory) work from the first exec.
+        let charge = alloc
+            .alloc_contiguous(bitmap_pages)
+            .expect("insufficient contiguous RAM for the memory charge map");
+        // SAFETY: as for the bitmap: fresh, exclusively owned, identity-mapped
+        // contiguous frames for the kernel's lifetime; `words * 8` fits.
+        let charge = unsafe {
+            core::slice::from_raw_parts_mut(crate::phys::ptr::<u64>(charge.addr), words as usize)
+        };
+        assert!(alloc.enable_charge(charge), "memory charge map rejected");
     }
     drop(alloc);
 
@@ -905,6 +995,22 @@ pub fn init(_boot_info: &BootInfo, _heap_pages: u64) -> (u64, u64) {
 /// Allocate one 4 KiB physical frame from the global allocator.
 pub fn alloc_frame() -> Option<PhysFrame> {
     FRAME_ALLOC.lock().alloc_frame()
+}
+
+/// Allocate one user-memory frame charged against the cgroup `memory.max`.
+/// The charge is dropped automatically when the frame is freed.
+pub fn alloc_frame_charged() -> Result<PhysFrame, ChargeErr> {
+    FRAME_ALLOC.lock().alloc_charged()
+}
+
+/// cgroup `(memory.current, memory.max)` in frames (`u64::MAX` = "max").
+pub fn charge_stats() -> (u64, u64) {
+    FRAME_ALLOC.lock().charge_stats()
+}
+
+/// Set cgroup `memory.max` in frames (`u64::MAX` = "max").
+pub fn set_charge_limit(frames: u64) {
+    FRAME_ALLOC.lock().set_charge_limit(frames);
 }
 
 /// Allocate `count` physically contiguous frames (first frame returned) from
@@ -1416,6 +1522,47 @@ mod tests {
         zero_frame(&frame);
         assert!(write_frame(&frame, 0, &[1]).is_err());
         assert!(write_frame(&frame, PAGE_SIZE as usize, &[1]).is_err());
+    }
+
+    #[test]
+    fn memory_charge_limits_and_uncharges_on_free() {
+        let mut info = BootInfo::empty();
+        info.push_usable_region(0x20_0000, 256 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::empty();
+        alloc.init_from_boot_info(&info);
+        assert_eq!(
+            alloc.alloc_charged(),
+            Err(ChargeErr::NoMemory),
+            "no map yet"
+        );
+        let (base, end) = alloc.span();
+        let words = ((end - base) / PAGE_SIZE).div_ceil(64) as usize;
+        assert!(alloc.enable_bitmap(Box::leak(vec![0u64; words].into_boxed_slice())));
+        assert!(alloc.enable_charge(Box::leak(vec![0u64; words].into_boxed_slice())));
+        alloc.set_charge_limit(3);
+        let plain = alloc.alloc_frame().unwrap();
+        let mut c: Vec<PhysFrame> = (0..3).map(|_| alloc.alloc_charged().unwrap()).collect();
+        assert_eq!(alloc.alloc_charged(), Err(ChargeErr::OverLimit));
+        assert_eq!(alloc.charge_stats(), (3, 3));
+        alloc.dealloc_frame(plain);
+        assert_eq!(alloc.charge_stats().0, 3, "uncharged frees never uncharge");
+        let c0 = c.remove(0);
+        let a0 = c0.addr;
+        alloc.dealloc_frame(c0);
+        alloc.dealloc_frame(PhysFrame::from_raw(a0));
+        assert_eq!(alloc.charge_stats().0, 2, "double free uncharges once");
+        let again = alloc.alloc_charged().unwrap();
+        alloc.set_charge_limit(1);
+        assert_eq!(alloc.alloc_charged(), Err(ChargeErr::OverLimit));
+        alloc.dealloc_frame(again);
+        for f in c {
+            alloc.dealloc_frame(f);
+        }
+        assert_eq!(alloc.charge_stats(), (0, 1));
+        // A reissued frame starts uncharged.
+        let p = alloc.alloc_frame().unwrap();
+        alloc.dealloc_frame(p);
+        assert_eq!(alloc.charge_stats().0, 0);
     }
 
     #[test]

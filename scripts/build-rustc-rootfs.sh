@@ -108,6 +108,8 @@ gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/exec_nopie.c" -o "$STAGE
 copy_shared_deps "$STAGE/bin/exec_nopie"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/syscall_accept.c" -o "$STAGE/bin/syscall_accept"
 copy_shared_deps "$STAGE/bin/syscall_accept"
+gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/memcg_accept.c" -o "$STAGE/bin/memcg_accept"
+copy_shared_deps "$STAGE/bin/memcg_accept"
 gcc -O2 -static -no-pie "$ROOT/crates/usertest/nopie_static.c" -o "$STAGE/bin/nopie_lo"
 gcc -O2 -DNOSTDLIB -nostdlib -static -no-pie -fno-pic -mcmodel=large \
   -Wl,-Ttext-segment=0x9000000000 "$ROOT/crates/usertest/nopie_static.c" -o "$STAGE/bin/nopie_hi"
@@ -252,6 +254,7 @@ if "$VALIDATE_HOST"; then
   "${BWRAP[@]}" /bin/xstate_accept
   "${BWRAP[@]}" /bin/exec_nopie
   "${BWRAP[@]}" /bin/syscall_accept
+  "${BWRAP[@]}" /bin/memcg_accept
   "${BWRAP[@]}" /bin/spawn_probe
   echo "isolated subprocess capture fixture: PASS"
   "${BWRAP[@]}" "${STD_ARGV[@]}"

@@ -348,6 +348,22 @@ impl CowVfs {
             "/sys/fs/cgroup/cpu.stat" => {
                 return pseudo(b"usage_usec 1200\nuser_usec 1000\nsystem_usec 200\n".as_slice());
             }
+            "/sys/fs/cgroup/memory.current" => {
+                let (cur, _) = hal::mm::charge_stats();
+                return pseudo(alloc::format!("{}\n", cur * hal::PAGE_SIZE).as_bytes());
+            }
+            crate::linux_abi::MEMORY_MAX_PATH => {
+                let (_, max) = hal::mm::charge_stats();
+                return pseudo(crate::linux_abi::render_memory_max(max).as_bytes());
+            }
+            "/sys/fs/cgroup/memory.events" => {
+                let kills =
+                    crate::linux_abi::MEMCG_OOM_KILLS.load(core::sync::atomic::Ordering::Relaxed);
+                let text = alloc::format!(
+                    "low 0\nhigh 0\nmax {kills}\noom {kills}\noom_kill {kills}\noom_group_kill 0\n"
+                );
+                return pseudo(text.as_bytes());
+            }
             _ => {}
         }
         match self.lookup_entry(&path) {

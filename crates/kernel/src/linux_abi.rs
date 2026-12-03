@@ -396,6 +396,9 @@ pub struct ProcessContext {
     /// from BOOTTIME/REALTIME (Linux suspend semantics). Inherited by fork
     /// and exec. Nonzero tasks read clocks via the syscall (vDSO fallback).
     pub(crate) mono_lag: u64,
+    /// Set by a user #PF that hit cgroup `memory.max`: the fault-kill hook
+    /// then delivers SIGKILL (memcg OOM kill) instead of SIGSEGV.
+    memcg_oom: core::sync::atomic::AtomicBool,
 }
 
 impl ProcessContext {
@@ -757,6 +760,7 @@ impl ProcessContext {
             thread_pending: 0,
             real_timer: crate::timedwait::RealTimer::default(),
             mono_lag: 0,
+            memcg_oom: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -992,6 +996,16 @@ impl ProcessContext {
     /// Write `src` at `offset` of regular file `path` through the write-back
     /// buffer, enforcing the VFS delta quota before growing. Returns the end offset.
     fn buffered_write(&mut self, path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
+        if path == MEMORY_MAX_PATH {
+            let frames = parse_memory_max(src).ok_or(-EINVAL)?;
+            // The tenant may tighten or relax its limit only up to the
+            // control-plane quota: it can never lift its own quota.
+            if frames > MEMCG_CEILING.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(-1); // EPERM
+            }
+            hal::mm::set_charge_limit(frames);
+            return offset.checked_add(src.len()).ok_or(-EINVAL);
+        }
         if self.wbuf.as_ref().is_some_and(|(p, _)| p != path) {
             self.flush_wbuf();
         }
@@ -1028,6 +1042,13 @@ impl ProcessContext {
         user_ptr: u64,
         len: usize,
     ) -> Result<usize, i64> {
+        if path == MEMORY_MAX_PATH {
+            // Control file: tiny write, parse it instead of buffering.
+            let mut kbuf = [0u8; 32];
+            let src = kbuf.get_mut(..len).ok_or(-EINVAL)?;
+            self.copy_in(user_ptr, src)?;
+            return self.buffered_write(path, offset, src);
+        }
         // Establish the buffer (and quota) with an empty write at `offset`.
         let old_len = {
             self.buffered_write(path, 0, &[])?;
@@ -1495,9 +1516,11 @@ impl ProcessContext {
     }
     /// Fault in every not-present page of `[addr, addr+len)` through the
     /// regular #PF resolution path. Stops at the first unresolvable page.
-    fn fault_in_range(&self, addr: u64, len: usize) {
+    /// `true` if it stopped at cgroup `memory.max` (the syscall returns
+    /// `ENOMEM` rather than `EFAULT`).
+    fn fault_in_range(&self, addr: u64, len: usize) -> bool {
         if len == 0 || !uaccess::is_valid_user_range(addr, len) {
-            return;
+            return false;
         }
         let end = (addr
             .saturating_add(len as u64)
@@ -1505,18 +1528,24 @@ impl ProcessContext {
             & !(PAGE_SIZE - 1);
         let mut page = addr & !(PAGE_SIZE - 1);
         while page < end {
-            if paging::translate(page).is_none() && !resolve_fault(self, page, false).0 {
-                return;
+            if paging::translate(page).is_none() {
+                let (ok, kind) = resolve_fault(self, page, false);
+                if !ok {
+                    return kind == crate::stats::Fault::MemcgOom;
+                }
             }
             page += PAGE_SIZE;
         }
+        false
     }
 
     /// `copy_from_user` that demand-faults unmapped pages (as Linux does for
     /// a kernel-mode fault in uaccess) and retries once before `EFAULT`.
     fn copy_in(&self, user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
         uaccess::copy_from_user(user_ptr, dst).or_else(|_| {
-            self.fault_in_range(user_ptr, dst.len());
+            if self.fault_in_range(user_ptr, dst.len()) {
+                return Err(-ENOMEM);
+            }
             uaccess::copy_from_user(user_ptr, dst)
         })
     }
@@ -1546,7 +1575,9 @@ impl ProcessContext {
     /// `copy_to_user` with the same demand-fault retry as `copy_in`.
     fn copy_out(&self, user_ptr: u64, src: &[u8]) -> Result<(), i64> {
         uaccess::copy_to_user(user_ptr, src).or_else(|_| {
-            self.fault_in_range(user_ptr, src.len());
+            if self.fault_in_range(user_ptr, src.len()) {
+                return Err(-ENOMEM);
+            }
             uaccess::copy_to_user(user_ptr, src)
         })
     }
@@ -1683,7 +1714,8 @@ impl ProcessContext {
         }
         let mut page = old_end;
         while page < new_end {
-            let Some(frame) = mm::alloc_frame() else {
+            // Charged: at memory.max brk fails (glibc reports ENOMEM).
+            let Ok(frame) = mm::alloc_frame_charged() else {
                 return self.brk_cur as i64;
             };
             mm::zero_frame(&frame);
@@ -1851,7 +1883,7 @@ impl ProcessContext {
             },
             |page, frame| {
                 // Break sharing: never make a cross-tenant cache frame writable.
-                if let Some(private) = mm::alloc_frame() {
+                if let Ok(private) = mm::alloc_frame_charged() {
                     if mm::copy_frame(&private, frame).is_ok() {
                         let _ = paging::map_4k(page, private, new_flags);
                     } else {
@@ -3494,7 +3526,7 @@ pub(crate) fn map_shared_file_page(
     let (shared, hit) = if let Some((o, _)) = cache.get(&key) {
         (o.frame(), true)
     } else {
-        let frame = mm::alloc_frame()?;
+        let frame = mm::alloc_frame_charged().ok()?;
         fill_file_frame(&frame, data, file_pos);
         // The cache takes the owner reference.
         match frame.into_shared() {
@@ -3607,7 +3639,7 @@ pub fn take_current_process() -> Option<ProcessContext> {
 pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
     let frame = crate::stats::enter();
     let (ok, kind) = handle_page_fault_inner(cr2, err);
-    let kind = if ok {
+    let kind = if ok || kind == crate::stats::Fault::MemcgOom {
         kind
     } else {
         crate::stats::Fault::Failed
@@ -3681,7 +3713,67 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
     let Some(proc) = guard.as_ref() else {
         return (false, Fault::Failed);
     };
-    resolve_fault(proc, cr2, true)
+    let r = resolve_fault(proc, cr2, true);
+    if r.1 == Fault::MemcgOom {
+        proc.memcg_oom
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    r
+}
+
+/// cgroup v2 `memory.events` `oom_kill`: tasks killed at `memory.max`.
+pub(crate) static MEMCG_OOM_KILLS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub(crate) const MEMORY_MAX_PATH: &str = "/sys/fs/cgroup/memory.max";
+
+/// Control-plane `memory.max` quota in frames (`u64::MAX` = none). Tenant
+/// writes to `memory.max` above it fail with `EPERM`.
+pub(crate) static MEMCG_CEILING: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Control plane: set the tenant memory quota (frames) and apply it.
+// Called by the control-plane tenant launch path (not wired yet).
+#[allow(dead_code)]
+pub fn set_memcg_quota(frames: u64) {
+    MEMCG_CEILING.store(frames, core::sync::atomic::Ordering::Relaxed);
+    hal::mm::set_charge_limit(frames);
+}
+
+/// Parse a cgroup v2 `memory.max` write: `max` or a byte count (rounded
+/// down to whole pages, as Linux does), optional trailing newline. Returns
+/// the limit in frames.
+pub(crate) fn parse_memory_max(src: &[u8]) -> Option<u64> {
+    let s = core::str::from_utf8(src).ok()?;
+    let s = s.strip_suffix('\n').unwrap_or(s).trim();
+    if s == "max" {
+        return Some(u64::MAX);
+    }
+    let bytes: u64 = s.parse().ok()?;
+    Some(bytes / PAGE_SIZE)
+}
+
+/// `memory.max` file text for a limit in frames.
+pub(crate) fn render_memory_max(frames: u64) -> String {
+    if frames == u64::MAX {
+        String::from("max\n")
+    } else {
+        alloc::format!("{}\n", frames * PAGE_SIZE)
+    }
+}
+
+/// Fault kind for a failed charged allocation.
+fn memcg_fault(e: mm::ChargeErr) -> crate::stats::Fault {
+    match e {
+        mm::ChargeErr::OverLimit => crate::stats::Fault::MemcgOom,
+        mm::ChargeErr::NoMemory => crate::stats::Fault::Failed,
+    }
+}
+
+/// Usage has reached `memory.max` (the next charge would fail).
+fn memcg_at_limit() -> bool {
+    let (cur, max) = mm::charge_stats();
+    cur >= max
 }
 
 /// Resolve a not-present fault at `cr2` from `proc`'s VMAs (demand zero,
@@ -3745,6 +3837,9 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
                 vma.flags.0
             );
         }
+        if !ok && memcg_at_limit() {
+            return (false, Fault::MemcgOom);
+        }
         return (ok, Fault::ForkCow);
     }
     // M37: Zero-copy shared CAS page cache for read-only/executable file-backed
@@ -3789,11 +3884,10 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
                     p += PAGE_SIZE;
                     continue;
                 } else {
-                    let Some(frame) = mm::alloc_frame() else {
-                        if p == page {
-                            return (false, Fault::Failed);
-                        }
-                        break;
+                    let frame = match mm::alloc_frame_charged() {
+                        Ok(f) => f,
+                        Err(e) if p == page => return (false, memcg_fault(e)),
+                        Err(_) => break,
                     };
                     fill_file_frame(&frame, data, file_pos);
                     if p == page {
@@ -3826,8 +3920,9 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
             return (true, kind);
         }
     }
-    let Some(frame) = mm::alloc_frame() else {
-        return (false, Fault::Failed);
+    let frame = match mm::alloc_frame_charged() {
+        Ok(f) => f,
+        Err(e) => return (false, memcg_fault(e)),
     };
     mm::zero_frame(&frame);
     crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
@@ -4284,6 +4379,18 @@ pub const SIGSEGV_STATUS: i32 = SIGNALED | 11;
 /// `hal` fatal-trap hook: the faulting task dies with `sig` (like the default
 /// action of an unhandled SIGSEGV); keep running the rest of the session.
 pub fn user_fault_hook(sig: i32) -> Option<(hal::syscall::UserRegs, u64)> {
+    // A #PF at cgroup memory.max is a memcg OOM kill: SIGKILL, not SIGSEGV.
+    let oom = CURRENT_PROC.lock().as_ref().is_some_and(|p| {
+        p.memcg_oom
+            .swap(false, core::sync::atomic::Ordering::Relaxed)
+    });
+    let sig = if oom {
+        MEMCG_OOM_KILLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        hal::kprintln!("[memcg] memory.max reached: OOM kill (SIGKILL)");
+        SIGKILL as i32
+    } else {
+        sig
+    };
     let a = tasks::exit_process(SIGNALED | (sig & 0x7f));
     hal::kprintln!(
         "[probe] fault hook switch={}",
@@ -5117,6 +5224,18 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_max_parses_like_linux() {
+        assert_eq!(parse_memory_max(b"max\n"), Some(u64::MAX));
+        assert_eq!(parse_memory_max(b"max"), Some(u64::MAX));
+        assert_eq!(parse_memory_max(b"1000000\n"), Some(244));
+        assert_eq!(parse_memory_max(b"0"), Some(0));
+        assert_eq!(parse_memory_max(b"bogus\n"), None);
+        assert_eq!(parse_memory_max(b"-1"), None);
+        assert_eq!(render_memory_max(244), "999424\n");
+        assert_eq!(render_memory_max(u64::MAX), "max\n");
+    }
 
     fn sib(tid: u64, blocked: u64) -> SavedThread {
         SavedThread {

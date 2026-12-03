@@ -17,7 +17,7 @@ static SYS_COUNT: [AtomicU64; NSYS] = [const { AtomicU64::new(0) }; NSYS];
 static SYS_CYC: [AtomicU64; NSYS] = [const { AtomicU64::new(0) }; NSYS];
 
 /// Page-fault kinds.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     /// Anonymous zero-fill fault.
     Anon = 0,
@@ -31,8 +31,10 @@ pub enum Fault {
     ForkCow,
     /// Unresolved (SIGSEGV / kernel fixup).
     Failed,
+    /// cgroup `memory.max` reached: OOM kill (or `ENOMEM` in a syscall).
+    MemcgOom,
 }
-const NFAULT: usize = 6;
+const NFAULT: usize = 7;
 const FAULT_NAMES: [&str; NFAULT] = [
     "anon",
     "file_priv",
@@ -40,6 +42,7 @@ const FAULT_NAMES: [&str; NFAULT] = [
     "shared_miss",
     "fork_cow",
     "failed",
+    "memcg_oom",
 ];
 static FAULT_COUNT: [AtomicU64; NFAULT] = [const { AtomicU64::new(0) }; NFAULT];
 static FAULT_CYC: [AtomicU64; NFAULT] = [const { AtomicU64::new(0) }; NFAULT];

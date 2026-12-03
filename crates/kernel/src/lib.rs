@@ -1309,6 +1309,21 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         "[rust-kernel] syscall acceptance: fsync family, madvise DONTNEED zero-fill, getpgid/getsid, time, linkat"
                     );
                 }
+                if cproc.vfs.read_file("/", "/bin/memcg_accept").is_ok() {
+                    let (_, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        117,
+                        "/bin/memcg_accept",
+                        &["/bin/memcg_accept", "--require"],
+                    );
+                    assert_eq!(status, 0, "cgroup memory.max acceptance failed");
+                    let (cur, max) = hal::mm::charge_stats();
+                    assert_eq!(max, u64::MAX, "memcg_accept left memory.max set");
+                    kprintln!(
+                        "[rust-kernel] memcg acceptance: memory.max OOM kill, syscall ENOMEM, uncharge (memory.current={} pages)",
+                        cur
+                    );
+                }
                 // From here on every Ring 3 workload runs under the
                 // preemptive process scheduler (4 ms slices).
                 hal::syscall::set_preempt_hook(Some(linux_abi::preempt_hook));
