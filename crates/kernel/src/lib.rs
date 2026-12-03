@@ -312,7 +312,9 @@ fn nic_irq_get_probe<D: smoltcp::phy::Device>(
 /// AWS ENA external exchange: DHCP lease from the VPC, then a real TCP/HTTP GET to the
 /// Nitro instance metadata service (IMDSv1, link-local, reached through the ENA data path).
 /// Failures are reported, never fatal, so non-ENA boots and diagnostics keep running.
-fn ena_external_http_test(nic: &mut smol_net::EnaNic) {
+fn ena_external_http_test(
+    nic: &mut smol_net::EnaNic,
+) -> Option<(smol_net::Ipv4Config, Option<[u8; 4]>)> {
     let mac = nic.mac();
     kprintln!(
         "[rust-kernel] ENA mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -332,7 +334,7 @@ fn ena_external_http_test(nic: &mut smol_net::EnaNic) {
                 nic.tx_packets(),
                 nic.rx_packets()
             );
-            return;
+            return None;
         }
     };
     kprintln!(
@@ -344,6 +346,8 @@ fn ena_external_http_test(nic: &mut smol_net::EnaNic) {
         nic.tx_packets(),
         nic.rx_packets()
     );
+    // The lease outlives any later probe failure: the caller attaches it.
+    let lease = Some((cfg, dns));
     let mut imds_public_ip: Option<alloc::string::String> = None;
     for path in [
         "/latest/meta-data/instance-id",
@@ -408,13 +412,13 @@ fn ena_external_http_test(nic: &mut smol_net::EnaNic) {
     let host = "checkip.amazonaws.com";
     let Some(dns) = dns else {
         kprintln!("[rust-kernel] ENA NET FAILED: internet test: DHCP lease has no DNS server");
-        return;
+        return lease;
     };
     let addr = match smol_net::dns_resolve_a(nic, mac, cfg, dns, host, 20_000, 20_000) {
         Ok(a) => a,
         Err(e) => {
             kprintln!("[rust-kernel] ENA NET FAILED: DNS {}: {}", host, e);
-            return;
+            return lease;
         }
     };
     match smol_net::http_get(nic, mac, cfg, (addr, 80), host, "/", 20_000, 20_000) {
@@ -444,6 +448,61 @@ fn ena_external_http_test(nic: &mut smol_net::EnaNic) {
             e
         ),
     }
+    lease
+}
+
+/// Hand ENA to the AF_INET socket stack, like e1000 in QEMU. The stale-DMA
+/// probe may wedge the TX queue, so the device is reset and its queues rebuilt
+/// first (`Ena::init` resets the controller; the IOMMU attach is idempotent),
+/// then one IMDS GET proves the fresh queues before userspace gets them.
+fn ena_attach_external(
+    info: hal::ena::EnaInfo,
+    old: smol_net::EnaNic,
+    cfg: smol_net::Ipv4Config,
+    dns: Option<[u8; 4]>,
+) {
+    // Dropping the old rings before reset is safe: reset stops their DMA, and
+    // their frames stay DMA-pinned (never reused) per `iommu::map_dma`.
+    drop(old);
+    let mut nic = match smol_net::EnaNic::init_live(info) {
+        Ok(n) => n,
+        Err(e) => {
+            kprintln!("[rust-kernel] ENA attach FAILED: re-init after stale-DMA probe: {e}");
+            return;
+        }
+    };
+    let mac = nic.mac();
+    let irq = nic.hw_mut().enable_irq();
+    match smol_net::http_get(
+        &mut nic,
+        mac,
+        cfg,
+        ([169, 254, 169, 254], 80),
+        "169.254.169.254",
+        "/latest/meta-data/instance-id",
+        20_000,
+        20_000,
+    ) {
+        Ok(resp) if resp.starts_with(b"HTTP/1.1 200") || resp.starts_with(b"HTTP/1.0 200") => {}
+        Ok(resp) => {
+            let line = core::str::from_utf8(&resp)
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("");
+            kprintln!("[rust-kernel] ENA attach FAILED: health GET status=\"{line}\"");
+            return;
+        }
+        Err(e) => {
+            kprintln!("[rust-kernel] ENA attach FAILED: health GET: {e}");
+            return;
+        }
+    }
+    let addr = cfg.addr;
+    linux_abi::attach_external_nic(inet::ExtNic::Ena(nic), mac, cfg, dns);
+    kprintln!(
+        "[rust-kernel] NET: ENA attached to the AF_INET socket stack (addr {addr:?}, dns {dns:?}, irq_live={irq})"
+    );
 }
 
 /// P0.6 on metal: ENA stale-DMA gate (after the network tests, since the forced
@@ -992,8 +1051,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         nic.tx_packets()
                     );
                     let mut nic = nic;
-                    ena_external_http_test(&mut nic);
+                    let lease = ena_external_http_test(&mut nic);
                     ena_stale_dma_test(&mut nic);
+                    if let Some((cfg, dns)) = lease {
+                        ena_attach_external(ena, nic, cfg, dns);
+                    }
                 }
                 Err(e) => {
                     stats::verdict(stats::Verdict::EnaInitFailed);
