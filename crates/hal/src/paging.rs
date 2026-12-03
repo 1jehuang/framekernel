@@ -359,6 +359,72 @@ mod x86_64 {
         }
     }
 
+    /// Rewrite the protection of every present leaf in `pages` pages from
+    /// `start` in place (frame and `FLAG_SHARED` kept), batching invalidation
+    /// like `unmap_owned_range`. A shared leaf that `flags` would make writable
+    /// is unmapped instead and handed to `break_share` after every CPU acked,
+    /// so a cross-tenant cache frame is never writable.
+    pub fn protect_range(
+        start: u64,
+        pages: u64,
+        flags: PageFlags,
+        mut break_share: impl FnMut(u64, mm::SharedFrame),
+    ) {
+        const PER_PAGE_LIMIT: usize = 8;
+        const CHUNK: usize = 512;
+        if fork_mapping_locked(read_cr3()) {
+            return;
+        }
+        let writable = flags.0 & FLAG_WRITABLE != 0;
+        let mut touched = [(0u64, 0u64, false); CHUNK];
+        let mut i = 0;
+        while i < pages {
+            let mut n = 0;
+            while i < pages && n < CHUNK {
+                let va = start + i * PAGE_SIZE;
+                i += 1;
+                let root = read_cr3();
+                let Some(e) = walk::unmap_4k_entry_in(&mut ActiveTables, root, va) else {
+                    continue;
+                };
+                let shared = e & FLAG_SHARED != 0;
+                if shared && writable {
+                    touched[n] = (va, e, true);
+                } else {
+                    let soft = e & FLAG_SHARED;
+                    // Reinstalls the same frame: tables already exist, cannot fail.
+                    let _ = walk::map_4k_soft_in(
+                        &mut ActiveTables,
+                        root,
+                        va,
+                        e & ADDR_MASK,
+                        flags,
+                        soft,
+                    );
+                    touched[n] = (va, e, false);
+                }
+                n += 1;
+            }
+            if n == 0 {
+                continue;
+            }
+            let ok = if n <= PER_PAGE_LIMIT {
+                touched[..n]
+                    .iter()
+                    .fold(true, |ok, &(va, _, _)| flush_tlb(va) && ok)
+            } else {
+                crate::tlb::flush_all_cpus()
+            };
+            if ok {
+                for &(va, e, broken) in &touched[..n] {
+                    if broken {
+                        break_share(va, mm::SharedFrame::from_raw(e & ADDR_MASK));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn unmap_4k(vaddr: u64) -> Option<PhysFrame> {
         match unmap_4k_entry(vaddr)? {
             Unmapped::Owned(f) => Some(f),
@@ -605,6 +671,21 @@ pub fn unmap_owned_range(start: u64, pages: u64, mut free: impl FnMut(PhysFrame)
     x86_64::unmap_owned_range(start, pages, &mut free);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = (start, pages, &mut free);
+}
+
+/// Change the protection of present leaves in a page range with batched TLB
+/// invalidation. Shared leaves made writable are unmapped and passed to
+/// `break_share(vaddr, frame)` after every CPU acknowledged.
+pub fn protect_range(
+    start: u64,
+    pages: u64,
+    flags: PageFlags,
+    mut break_share: impl FnMut(u64, crate::mm::SharedFrame),
+) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    x86_64::protect_range(start, pages, flags, &mut break_share);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = (start, pages, flags, &mut break_share);
 }
 
 /// Release an inactive user address space: private leaves, tables and root.

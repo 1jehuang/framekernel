@@ -1283,31 +1283,21 @@ impl ProcessContext {
         };
         let start = addr & !(PAGE_SIZE - 1);
         let end = (addr.saturating_add(len).saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
-        let mut page = start;
-        while page < end {
-            match paging::unmap_4k_entry(page) {
-                Some(paging::Unmapped::Owned(frame)) => {
-                    let _ = paging::map_4k(page, frame, new_flags);
-                }
-                Some(paging::Unmapped::Shared(frame))
-                    if new_flags.0 & hal::paging::FLAG_WRITABLE == 0 =>
-                {
-                    let _ = paging::map_4k_shared(page, frame, new_flags);
-                }
-                Some(paging::Unmapped::Shared(frame)) => {
-                    // Break sharing: never make a cross-tenant cache frame writable.
-                    if let Some(private) = mm::alloc_frame() {
-                        if mm::copy_frame(&private, frame).is_ok() {
-                            let _ = paging::map_4k(page, private, new_flags);
-                        } else {
-                            mm::dealloc_frame(private);
-                        }
+        paging::protect_range(
+            start,
+            (end - start) / PAGE_SIZE,
+            new_flags,
+            |page, frame| {
+                // Break sharing: never make a cross-tenant cache frame writable.
+                if let Some(private) = mm::alloc_frame() {
+                    if mm::copy_frame(&private, frame).is_ok() {
+                        let _ = paging::map_4k(page, private, new_flags);
+                    } else {
+                        mm::dealloc_frame(private);
                     }
                 }
-                None => {}
-            }
-            page += PAGE_SIZE;
-        }
+            },
+        );
         // Split partially covered VMAs so later faults use the new protection.
         let mut out = Vec::with_capacity(self.vmas.len() + 2);
         for vma in self.vmas.drain(..) {
