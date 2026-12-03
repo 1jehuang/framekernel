@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
+# dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
+export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 # Metal-shaped workload acceptance in QEMU: boot the hybrid image via its legacy
 # BIOS path (as on AWS x86 .metal, which is legacy-bios only) with two NVMe
 # controllers, like an EBS boot volume plus an EBS rootfs data volume:

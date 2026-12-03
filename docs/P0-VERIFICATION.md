@@ -691,7 +691,10 @@ Successful serialized vfork is not general scheduler/concurrency acceptance.
 
 ### P0.6: DMA/IOMMU and device lifetime isolation
 
-**Status: IOMMU signature recognition only, no remapping isolation proof.**
+**Status: VT-d/AMD-Vi remapping with per-device domains (see "Intel VT-d DMA
+remapping" below), bounded VT-d domain/ledger proofs and a proved, QEMU-tested
+fail-closed admission policy. No AMD-Vi table proofs, interrupt remapping,
+data-path descriptor capabilities or `.metal` acceptance.**
 ENA control-plane DMA targets and MMIO bases are now HAL-owned capabilities
 (see the ENA section above). NVMe/e1000 and data-path descriptors are not.
 
@@ -773,9 +776,19 @@ Evidence: hosted tests over a simulated table memory; Kani
 with NVMe translated and requires a recorded remapping fault and untouched
 memory for an NVMe Identify aimed at an unmapped frame; `IOMMU=1
 scripts/run-qemu-net.sh` passes external e1000 HTTP through VT-d.
-Scope/gaps: if VT-d init fails the kernel logs it and DMA stays untranslated
-(fail-open for boot robustness); no AMD-Vi (c8a); no interrupt remapping;
-not yet verified on `.metal`. P0.6 remains open until hardware acceptance.
+Fail-closed (December 3, 2026): if DMAR/IVRS is advertised but remapping init
+fails, or (now by default) no DMAR/IVRS exists at all, `attach` refuses and the
+driver never enables bus mastering. The only opt-out is an explicit
+`RK_REQUIRE_IOMMU=0` build (`hal::iommu::require_from_env`; any other value or
+unset means required), set by plain-QEMU/bench scripts and the labelled
+`iommu-off` metal perf arm, and logged per device as "NOT isolated". Evidence:
+Kani `prove_iommu_admission_fail_closed`, host tests `fail_closed_policy` and
+`require_switch_defaults_fail_closed`, and `scripts/run-qemu-iommu-required.sh`
+(plain QEMU, default build: refusal logged, no untranslated DMA, no attach;
+passed on the cloud runner). AMD-Vi attach/map code and
+`scripts/run-qemu-amd-iommu.sh` exist, but the Kani domain proofs model the
+VT-d table format only; AMD-Vi DTE/page-table parity proofs remain open.
+Gaps: no interrupt remapping; not yet verified on `.metal`. P0.6 remains open until hardware acceptance.
 
 ### Shared page-table walker and IOMMU revocation (December 2, 2026)
 

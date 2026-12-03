@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
+# dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
+export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 # qbench: KVM A/B of the release BIOS-path workload-bench for one or more revs.
 # usage: scripts/qbench.sh REV...   (e.g. scripts/qbench.sh fe532dd^ e736d2d)
 # Per rev: git archive -> fresh tree, build usertests + rustc rootfs + BIOS image

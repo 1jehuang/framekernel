@@ -6,6 +6,14 @@ cd "$ROOT"
 
 "$ROOT/scripts/build-usertests.sh"
 
+# The kernel fails closed without an IOMMU (no bus mastering). With IOMMU=1/amd
+# require it; a plain run opts out explicitly (DMA untranslated, dev only).
+if [[ "${IOMMU:-0}" == "0" ]]; then
+  export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
+else
+  export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-1}"
+fi
+
 # x86_64-unknown-uefi is a cross target (unsupported on justrust hosted), so build with rustup's cargo.
 if [[ "${RELEASE:-0}" == "1" ]]; then
   rustup run stable cargo build --release -p boot-uefi --target x86_64-unknown-uefi

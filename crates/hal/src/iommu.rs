@@ -396,9 +396,20 @@ pub(crate) fn admit(
         return Ok(true);
     }
     if require {
-        return Err("IOMMU: no DMAR on this host and RK_REQUIRE_IOMMU=1; refusing bus mastering");
+        return Err(
+            "IOMMU: no DMAR/IVRS on this host (fail-closed; opt out only with RK_REQUIRE_IOMMU=0); refusing bus mastering",
+        );
     }
     Ok(false)
+}
+
+/// Parse the `RK_REQUIRE_IOMMU` build switch: only the exact value `0`
+/// opts out of fail-closed IOMMU enforcement.
+pub(crate) const fn require_from_env(v: Option<&str>) -> bool {
+    match v {
+        Some(v) => !matches!(v.as_bytes(), [b'0']),
+        None => true,
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -494,13 +505,11 @@ mod hw {
         Failed,
     }
 
-    /// Build-time switch (`RK_REQUIRE_IOMMU=1`): a host without any DMAR
-    /// table is also refused. Default builds keep the explicit no-IOMMU dev
-    /// mode (plain QEMU) so devices still work there.
-    const REQUIRE_IOMMU: bool = match option_env!("RK_REQUIRE_IOMMU") {
-        Some(v) => matches!(v.as_bytes(), [b'1']),
-        None => false,
-    };
+    /// Build-time switch. Default (unset, or any value but `0`): fail closed,
+    /// a host without any DMAR/IVRS table is refused bus mastering. The only
+    /// opt-out is an explicit `RK_REQUIRE_IOMMU=0` build (plain-QEMU dev runs
+    /// and the labelled IOMMU-off perf arm), which is logged on every attach.
+    const REQUIRE_IOMMU: bool = require_from_env(option_env!("RK_REQUIRE_IOMMU"));
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Kind {
@@ -1040,7 +1049,7 @@ mod hw {
             REQUIRE_IOMMU,
         )? {
             crate::kprintln!(
-                "[rust-kernel] IOMMU: no DMAR; {:02x}:{:02x}.{} DMA untranslated (dev mode)",
+                "[rust-kernel] IOMMU: no DMAR/IVRS; {:02x}:{:02x}.{} DMA untranslated (RK_REQUIRE_IOMMU=0 opt-out, NOT isolated)",
                 dev.bus,
                 dev.dev,
                 dev.func
@@ -1325,6 +1334,17 @@ mod tests {
         assert!(admit(false, false, true).is_err());
     }
 
+    #[test]
+    fn require_switch_defaults_fail_closed() {
+        use super::require_from_env;
+        assert!(require_from_env(None));
+        assert!(require_from_env(Some("1")));
+        assert!(require_from_env(Some("")));
+        assert!(require_from_env(Some("false")));
+        assert!(require_from_env(Some("00")));
+        assert!(!require_from_env(Some("0")));
+    }
+
     use super::*;
     use std::collections::HashMap;
 
@@ -1408,6 +1428,24 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// Fail-closed admission: a device is given untranslated bus mastering
+    /// only when no remapping hardware exists, init did not fail, and the
+    /// build explicitly opted out (`RK_REQUIRE_IOMMU=0`). A failed init is
+    /// never admitted, and translated admission requires an active IOMMU.
+    #[kani::proof]
+    fn prove_iommu_admission_fail_closed() {
+        let active: bool = kani::any();
+        let failed: bool = kani::any();
+        let opt_out: bool = kani::any();
+        let require = require_from_env(if opt_out { Some("0") } else { None });
+        assert_eq!(require, !opt_out);
+        match admit(active, failed, require) {
+            Ok(true) => assert!(active && !failed),
+            Ok(false) => assert!(!active && !failed && opt_out),
+            Err(_) => assert!(failed || (!active && !opt_out)),
+        }
+    }
 
     /// Sparse model memory: up to `C` written cells over at most `T` tables
     /// at `TBASE + k * 4096`, a region the harness treats as IOMMU-owned.

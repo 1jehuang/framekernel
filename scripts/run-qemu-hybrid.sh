@@ -3,6 +3,9 @@
 # twice, under SeaBIOS (legacy pMBR -> GRUB -> multiboot2 boot-bios) and under
 # OVMF (UEFI ESP -> BOOTX64.EFI). Both must reach the isa-debug-exit pass code.
 set -euo pipefail
+# Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
+# dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
+export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 "$ROOT/scripts/build-usertests.sh"

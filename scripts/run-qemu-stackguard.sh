@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
+# dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
+export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 # Kernel stack guard acceptance: test builds overflow the depth-0 syscall
 # stack (stack-guard-test) and the BSP boot stack (stack-guard-test-boot) on
 # purpose. Each passes only if the unmapped guard page turns the overflow into

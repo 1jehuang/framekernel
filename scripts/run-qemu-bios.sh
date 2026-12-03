@@ -2,6 +2,9 @@
 # Boot the legacy-BIOS (GRUB MBR + Multiboot2) image under SeaBIOS with the
 # same NVMe scratch disk and isa-debug-exit contract as run-qemu.sh.
 set -euo pipefail
+# Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
+# dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
+export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 "$ROOT/scripts/build-usertests.sh"

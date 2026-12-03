@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
+# dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
+export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 # Live snapshot phase 3d two-boot test: a sealed image exported on one boot
 # imports and thaws on the next boot with the same firmware host key
 # (UEFI variable RkSnapKey, NV+BS only) and is refused otherwise.

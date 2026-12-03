@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Boot the compiler acceptance suite in QEMU/KVM (2.5 GiB RAM, staged NVMe rootfs).
 set -euo pipefail
+# Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
+# dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
+export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
