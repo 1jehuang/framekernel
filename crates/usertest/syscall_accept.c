@@ -17,6 +17,8 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -1014,6 +1016,31 @@ int main(void) {
         CHECK(write(pfd[1], "abcdefghij", 10) == 10);
         CHECK(read(pfd[0], g + 8192 - 6, 10) == 6 && memcmp(g + 8192 - 6, "abcdef", 6) == 0);
         CHECK(read(pfd[0], drain, 10) == 4 && memcmp(drain, "ghij", 4) == 0);
+        /* readv: a bad iovec array is EFAULT before any byte is consumed; a
+         * fault in the second segment returns the first segment's count and
+         * leaves the rest queued. */
+        CHECK(write(pfd[1], "0123456789", 10) == 10);
+        CHECK(raw_err(readv(pfd[0], (struct iovec *)(g + 8192), 2)) == -EFAULT);
+        struct iovec iv[2] = {{drain, 4}, {g + 8192, 6}};
+        CHECK(readv(pfd[0], iv, 2) == 4 && memcmp(drain, "0123", 4) == 0);
+        CHECK(read(pfd[0], drain, 10) == 6 && memcmp(drain, "456789", 6) == 0);
+        /* AF_UNIX SOCK_STREAM: same rules as pipes for read() and recv(). */
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        CHECK(write(sv[1], "stream-abc", 10) == 10);
+        CHECK(raw_err(read(sv[0], g + 8192, 10)) == -EFAULT);
+        CHECK(raw_err(recv(sv[0], g + 8192, 10, 0)) == -EFAULT);
+        CHECK(recv(sv[0], g + 8192 - 3, 10, 0) == 3 && memcmp(g + 8192 - 3, "str", 3) == 0);
+        CHECK(read(sv[0], drain, 10) == 7 && memcmp(drain, "eam-abc", 7) == 0);
+        close(sv[0]);
+        close(sv[1]);
+        /* SOCK_SEQPACKET: Linux dequeues a record whose copy faults. */
+        CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0);
+        CHECK(write(sv[1], "rec1", 4) == 4 && write(sv[1], "rec2", 4) == 4);
+        CHECK(raw_err(recv(sv[0], g + 8192, 4, 0)) == -EFAULT);
+        CHECK(recv(sv[0], drain, 10, 0) == 4 && memcmp(drain, "rec2", 4) == 0);
+        close(sv[0]);
+        close(sv[1]);
         close(pfd[0]);
         close(pfd[1]);
         CHECK(munmap(g, 12288) == 0);

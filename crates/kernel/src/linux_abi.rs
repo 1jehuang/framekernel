@@ -292,6 +292,46 @@ impl LocalSocket {
         } // MSG_PEEK
         Ok(result)
     }
+
+    /// `SOCK_STREAM` receive straight to user memory, like Linux
+    /// `unix_stream_read_generic`: `put(off, bytes)` copies and returns how
+    /// many bytes landed; only those are consumed (none under MSG_PEEK). The
+    /// inbox lock is held throughout so no other reader takes the same bytes.
+    /// `Ok(None)` when nothing landed because the first copy faulted.
+    fn recv_stream_to(
+        &self,
+        max: usize,
+        flags: u64,
+        mut put: impl FnMut(usize, &[u8]) -> usize,
+    ) -> Result<Option<usize>, i64> {
+        let mut q = self.inbox.lock();
+        if q.is_empty() {
+            return if self.peer.strong_count() == 0 {
+                Ok(Some(0))
+            } else {
+                Err(-EAGAIN)
+            };
+        }
+        let peek = flags & 2 != 0;
+        let mut n = 0;
+        let mut i = 0;
+        while n < max && i < q.len() {
+            let take = q[i].len().min(max - n);
+            let got = put(n, &q[i][..take]);
+            n += got;
+            if peek {
+                i += 1;
+            } else if got == q[i].len() {
+                q.pop_front();
+            } else {
+                q[i].drain(..got);
+            }
+            if got < take {
+                return Ok((n != 0).then_some(n));
+            }
+        }
+        Ok(Some(n))
+    }
 }
 
 #[derive(Clone)]
@@ -1390,6 +1430,11 @@ impl ProcessContext {
         if let Some(Some(FdEntry::PipeRead(pipe))) = self.fds.get(fd as usize) {
             return self.pipe_read_to_user(Arc::clone(pipe), buf_ptr, len);
         }
+        if let Some(Some(FdEntry::Local(sock))) = self.fds.get(fd as usize) {
+            if sock.stream {
+                return self.local_stream_recv(fd as usize, buf_ptr, len, 0);
+            }
+        }
         let mut kbuf = alloc::vec![0u8; len];
         match self.read_fd(fd as usize, &mut kbuf) {
             Ok(n) => {
@@ -1417,22 +1462,48 @@ impl ProcessContext {
         }
         let n = p.data.len().min(len);
         let kbuf: alloc::vec::Vec<u8> = p.data.iter().take(n).copied().collect();
-        let mut done = 0usize;
-        let mut err = 0i64;
-        while done < n {
-            let at = buf_ptr.wrapping_add(done as u64);
-            let chunk = ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(n - done);
-            if let Err(e) = self.copy_out(at, &kbuf[done..done + chunk]) {
-                err = e;
-                break;
-            }
-            done += chunk;
-        }
+        let (done, err) = self.copy_out_prefix(buf_ptr, &kbuf);
         p.data.drain(..done);
         if done == 0 {
             return err;
         }
         done as i64
+    }
+
+    /// Copy `src` to user memory a page at a time; returns how many bytes
+    /// landed before the first fault and that fault's errno (0 if none).
+    fn copy_out_prefix(&self, user_ptr: u64, src: &[u8]) -> (usize, i64) {
+        let mut done = 0usize;
+        while done < src.len() {
+            let at = user_ptr.wrapping_add(done as u64);
+            let chunk = ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(src.len() - done);
+            if let Err(e) = self.copy_out(at, &src[done..done + chunk]) {
+                return (done, e);
+            }
+            done += chunk;
+        }
+        (done, 0)
+    }
+
+    /// read()/recv() on a `SOCK_STREAM` socketpair: bytes that do not reach
+    /// user memory stay queued; a partial copy returns the count copied.
+    fn local_stream_recv(&self, fd: usize, buf_ptr: u64, len: usize, flags: u64) -> i64 {
+        let Some(Some(FdEntry::Local(sock))) = self.fds.get(fd) else {
+            return -EBADF;
+        };
+        let mut err = -EFAULT;
+        let r = sock.recv_stream_to(len, flags, |off, bytes| {
+            let (got, e) = self.copy_out_prefix(buf_ptr.wrapping_add(off as u64), bytes);
+            if e != 0 {
+                err = e;
+            }
+            got
+        });
+        match r {
+            Ok(Some(n)) => n as i64,
+            Ok(None) => err,
+            Err(e) => e,
+        }
     }
 
     fn sys_write(&mut self, fd: u64, buf_ptr: u64, count: u64) -> i64 {
@@ -2585,12 +2656,14 @@ impl ProcessContext {
 
     fn sys_readv(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
         let count = (iovcnt as usize).min(64);
+        // Linux imports the whole iovec array before reading anything, so a
+        // bad array is EFAULT with no data consumed.
+        let mut iovs = alloc::vec![0u8; count * 16];
+        if let Err(e) = self.copy_in(iov_ptr, &mut iovs) {
+            return e;
+        }
         let mut total = 0i64;
-        for i in 0..count {
-            let mut iov = [0u8; 16];
-            if let Err(e) = self.copy_in(iov_ptr + (i as u64) * 16, &mut iov) {
-                return if total > 0 { total } else { e };
-            }
+        for iov in iovs.chunks_exact(16) {
             let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
             let len = u64::from_le_bytes(iov[8..16].try_into().unwrap());
             if len == 0 {
@@ -3524,6 +3597,11 @@ impl ProcessContext {
             if flags & !(2 | 32 | 0x40) != 0 {
                 return -95;
             }
+            if sock.stream && flags & 32 == 0 {
+                return self.local_stream_recv(fd, buf_ptr, (len as usize).min(PACKET_MAX), flags);
+            }
+            // SOCK_SEQPACKET: like Linux `unix_dgram_recvmsg`, a record whose
+            // copy faults is still dequeued.
             let mut buf = alloc::vec![0; (len as usize).min(PACKET_MAX)];
             let n = match sock.recv(&mut buf, flags) {
                 Ok(n) => n,
