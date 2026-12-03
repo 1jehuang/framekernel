@@ -50,12 +50,31 @@ use alloc::vec::Vec;
 use hal::{BootInfo, kprintln};
 
 /// Extra clean-build samples per workload (`workload-bench` feature).
+/// Build-time `RK_WORKLOAD_SAMPLES=N` (aws-4way-bench.sh passes SAMPLES) gives
+/// the rk row the same n as the baselines; default 7.
 #[cfg(any(target_os = "uefi", target_os = "none"))]
 const WORKLOAD_BENCH_REPEATS: usize = if cfg!(feature = "workload-bench") {
-    7
+    parse_samples(option_env!("RK_WORKLOAD_SAMPLES"), 7)
 } else {
     0
 };
+
+/// Compile-time decimal parse; a malformed value is a build error.
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+const fn parse_samples(s: Option<&str>, default: usize) -> usize {
+    let b = match s {
+        Some(s) if !s.is_empty() => s.as_bytes(),
+        _ => return default,
+    };
+    let (mut i, mut v) = (0, 0usize);
+    while i < b.len() {
+        assert!(b[i].is_ascii_digit(), "RK_WORKLOAD_SAMPLES must be decimal");
+        v = v * 10 + (b[i] - b'0') as usize;
+        i += 1;
+    }
+    assert!(v != 0 && v <= 1000, "RK_WORKLOAD_SAMPLES out of range 1..=1000");
+    v
+}
 
 /// Control-plane tenant memory quota applied at launch (frames, `u64::MAX`
 /// = none), from the loader's `RkMemMax`.

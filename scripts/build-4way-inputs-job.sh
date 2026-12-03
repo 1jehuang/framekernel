@@ -7,7 +7,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Args "snap" / "forkrss": SNAP_BENCH=1 / FORKRSS_BENCH=1 rootfs (live-snapshot
 # and RSS-scaled fork workloads; env does not cross cloud-qemu.sh, args do).
 for a in "$@"; do
-  case "$a" in snap) export SNAP_BENCH=1 ;; forkrss) export FORKRSS_BENCH=1 ;; esac
+  case "$a" in snap) export SNAP_BENCH=1 ;; forkrss) export FORKRSS_BENCH=1 ;;
+    samples=*) export RK_WORKLOAD_SAMPLES="${a#samples=}" ;; # rk per-workload n (kernel build-time)
+    snap_samples=*) export SNAP_SAMPLES="${a#snap_samples=}" ;;
+    snap_sizes=*) export SNAP_SIZES="${a#snap_sizes=}" ;;
+  esac
 done
 "$ROOT/scripts/build-usertests.sh" >/dev/null
 "$ROOT/scripts/build-rustc-rootfs.sh" >/dev/null

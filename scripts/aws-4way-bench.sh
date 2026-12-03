@@ -9,6 +9,9 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export AWS_METAL_TYPE="${AWS_METAL_TYPE:-c7i.metal-24xl}" SAMPLES="${SAMPLES:-7}"
+# The rk guest's per-workload sample count is a kernel build-time constant:
+# build it with the same n as the baselines (crates/kernel WORKLOAD_BENCH_REPEATS).
+export RK_WORKLOAD_SAMPLES="$SAMPLES"
 export ROOTFS_TAR="${ROOTFS_TAR:-$ROOT/target/rustc-rootfs.tar}"
 # Results must be attributable to one commit: refuse a dirty tree (tracked
 # changes in kernel/hal/boot/usertest/scripts) unless ALLOW_DIRTY=1, which is
@@ -34,7 +37,7 @@ if [[ "${RUNNER_BUILD:-0}" == 1 ]]; then
   # No local cargo (operator laptop): build image + rootfs on the cloud runner at
   # this exact clean rev and use them as PREBUILT_IMG / ROOTFS_TAR.
   [[ "$REV" != *-dirty ]] || { echo "[4way] RUNNER_BUILD builds HEAD only; uncommitted changes would not be in the run" >&2; exit 2; }
-  J=$(BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" "$ROOT/scripts/cloud-qemu.sh" --rev "$REV" scripts/build-4way-inputs-job.sh $([[ "${SNAP_BENCH:-0}" == 1 ]] && echo snap) $([[ "${FORKRSS_BENCH:-0}" == 1 ]] && echo forkrss) 2>&1 \
+  J=$(BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" "$ROOT/scripts/cloud-qemu.sh" --rev "$REV" scripts/build-4way-inputs-job.sh $([[ "${SNAP_BENCH:-0}" == 1 ]] && echo snap) $([[ "${FORKRSS_BENCH:-0}" == 1 ]] && echo forkrss) "samples=$SAMPLES" 2>&1 \
       | tee /dev/stderr | sed -nE 's/.*job ([^ ]+) rc=0.*/\1/p' | tail -1)
   [[ -n "$J" ]] || { echo "[4way] runner input build failed" >&2; exit 1; }
   D="$ROOT/target/cloud-qemu/$J"

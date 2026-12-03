@@ -34,25 +34,10 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
   echo "[linux-baseline] DRY_RUN ok: $ROOTFS_TAR ($(tar -tf "$ROOTFS_TAR" | grep -c 'acceptance.d/.*\.run$') acceptance specs) on $INSTANCE_TYPE"
   exit 0
 fi
-AMI=$(aws ssm get-parameter --region "$REGION" \
-  --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
-  --query Parameter.Value --output text)
-echo "[linux-baseline] AL2023 AMI $AMI on $INSTANCE_TYPE"
-
 DATA_GIB=$(( ($(stat -c %s "$ROOTFS_TAR") + 51200) / 1073741824 + 1 ))
 # gp3 Iops=16000 requires >= 32 GiB (500 IOPS/GiB); identical to aws-metal-boot-test.sh.
 (( DATA_GIB >= 32 )) || DATA_GIB=32
-DATA_IMG="$ROOT/target/aws-rootfs-data-$$.img"
-rm -f "$DATA_IMG"; truncate -s "${DATA_GIB}G" "$DATA_IMG"
-dd if="$ROOTFS_TAR" of="$DATA_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
 TAR_SHA=$(sha256sum "$ROOTFS_TAR" | cut -c1-16)
-DATA_SNAP_ID=$(aws ebs start-snapshot --region "$REGION" --volume-size "$DATA_GIB" \
-  --description framekernel-linux-baseline-data --tags Key=rk:test,Value=framekernel \
-  --query SnapshotId --output text)
-N=$("$ROOT/scripts/ebs-direct-upload.py" "$DATA_IMG" "$DATA_SNAP_ID" "$REGION"); rm -f "$DATA_IMG"
-aws ebs complete-snapshot --region "$REGION" --snapshot-id "$DATA_SNAP_ID" --changed-blocks-count "$N" >/dev/null
-aws ec2 wait snapshot-completed --region "$REGION" --snapshot-ids "$DATA_SNAP_ID"
-echo "[linux-baseline] data snapshot $DATA_SNAP_ID ready (tar sha256 $TAR_SHA)"
 
 USERDATA=$(cat <<EOF
 #!/bin/bash
@@ -104,6 +89,26 @@ log "done"
 sleep 5; shutdown -h now
 EOF
 )
+# RENDER_USERDATA=FILE: write the exact instance script and exit, no AWS calls
+# (scripts/rehearse-4way-job.sh runs it on the cloud runner).
+if [[ -n "${RENDER_USERDATA:-}" ]]; then
+  printf '%s\n' "$USERDATA" > "$RENDER_USERDATA"; echo "DATA_GIB=$DATA_GIB"; exit 0
+fi
+
+AMI=$(aws ssm get-parameter --region "$REGION" \
+  --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
+  --query Parameter.Value --output text)
+echo "[linux-baseline] AL2023 AMI $AMI on $INSTANCE_TYPE"
+DATA_IMG="$ROOT/target/aws-rootfs-data-$$.img"
+rm -f "$DATA_IMG"; truncate -s "${DATA_GIB}G" "$DATA_IMG"
+dd if="$ROOTFS_TAR" of="$DATA_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
+DATA_SNAP_ID=$(aws ebs start-snapshot --region "$REGION" --volume-size "$DATA_GIB" \
+  --description framekernel-linux-baseline-data --tags Key=rk:test,Value=framekernel \
+  --query SnapshotId --output text)
+N=$("$ROOT/scripts/ebs-direct-upload.py" "$DATA_IMG" "$DATA_SNAP_ID" "$REGION"); rm -f "$DATA_IMG"
+aws ebs complete-snapshot --region "$REGION" --snapshot-id "$DATA_SNAP_ID" --changed-blocks-count "$N" >/dev/null
+aws ec2 wait snapshot-completed --region "$REGION" --snapshot-ids "$DATA_SNAP_ID"
+echo "[linux-baseline] data snapshot $DATA_SNAP_ID ready (tar sha256 $TAR_SHA)"
 
 # SPOT=1: one-time Spot (terminate on interruption), SPOT_MAX_PRICE caps USD/h; TTL guard/reap unchanged.
 SPOT_ARGS=(); [[ "${SPOT:-0}" == 1 ]] && SPOT_ARGS=(--instance-market-options "MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate${SPOT_MAX_PRICE:+,MaxPrice=$SPOT_MAX_PRICE}}")

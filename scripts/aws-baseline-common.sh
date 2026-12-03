@@ -63,6 +63,12 @@ sleep 5; shutdown -h now
 EOF
 )
   (( ${#userdata} < 16000 )) || { echo "[$NAME] user-data too large (${#userdata} B)" >&2; exit 1; }
+  # RENDER_USERDATA=FILE: write the exact instance script and the data image
+  # (RENDER_USERDATA.img), exit with no AWS calls (scripts/rehearse-4way-job.sh).
+  if [[ -n "${RENDER_USERDATA:-}" ]]; then
+    printf '%s\n' "$userdata" > "$RENDER_USERDATA"; mv "$img" "$RENDER_USERDATA.img"
+    echo "DATA_GIB=$DATA_GIB"; exit 0
+  fi
   if [[ "${DRY_RUN:-0}" == 1 ]]; then
     echo "[$NAME] DRY_RUN: image ok (runner @$RUNNER_OFF len $RUNNER_LEN, user-data ${#userdata} B)"
     bash -n <<<"$userdata" && echo "[$NAME] DRY_RUN: user-data parses"
