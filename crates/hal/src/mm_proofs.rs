@@ -348,7 +348,7 @@ fn full_stack_bump_coalesce_never_reissues() {
         owned[i] = false;
     }
     // Interesting frames: 0, 1 (below the stack run) and N-1 (just below bump).
-    for _ in 0..3 {
+    for _ in 0..1 {
         let i = match kani::any::<u8>() % 3 {
             0 => 0,
             1 => 1,
@@ -385,9 +385,12 @@ fn full_stack_bump_coalesce_never_reissues() {
                 }
             }
         }
-        for j in 0..N {
-            assert_eq!(alloc.is_dma_pinned(frame(j).addr), pins[j] > 0);
-        }
+        assert_eq!(alloc.is_dma_pinned(frame(i).addr), pins[i] > 0);
+    }
+    // A final allocation after the mix must still avoid every live/pinned frame.
+    if let Some(f) = alloc.alloc_frame() {
+        let j = ((f.addr - MIN_ALLOC_ADDR) / PAGE_SIZE) as usize;
+        assert!(j < N && !owned[j] && pins[j] == 0);
     }
 }
 

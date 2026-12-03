@@ -231,3 +231,84 @@ mod tests {
         assert!(t.register(0x100_0000));
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// `step` for every count: never wraps or revives an untracked frame,
+    /// Inc strictly increases, Dec strictly decreases, Free exactly at 1.
+    #[kani::proof]
+    fn prove_step_exact() {
+        let c: u32 = kani::any();
+        let op = if kani::any() { RefOp::Inc } else { RefOp::Dec };
+        match (op, step(c, op)) {
+            (_, Err(RefErr::Untracked)) => assert!(c == 0),
+            (RefOp::Inc, Err(RefErr::Saturated)) => assert!(c == u32::MAX),
+            (RefOp::Dec, Err(RefErr::Saturated)) => panic!("dec cannot saturate"),
+            (RefOp::Inc, Ok(RefStep::Keep(n))) => assert!(c != 0 && n == c + 1),
+            (RefOp::Inc, Ok(RefStep::Free)) => panic!("inc never frees"),
+            (RefOp::Dec, Ok(RefStep::Keep(n))) => assert!(c > 1 && n == c - 1),
+            (RefOp::Dec, Ok(RefStep::Free)) => assert!(c == 1),
+        }
+    }
+
+    /// RefTable against a reference model over three distinct frames that may
+    /// collide in a 4-slot table, under any 6-op mix of register/Inc/Dec:
+    /// counts always match the model, `Free` is returned exactly when the
+    /// model's last reference goes (never while count > 0, never twice), an
+    /// untracked frame is always refused, and every live key stays findable
+    /// across backward-shift deletion.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_ref_table_matches_model() {
+        let mut t = RefTable::<CAPACITY>::new();
+        let addrs: [u64; 3] = [kani::any(), kani::any(), kani::any()];
+        for a in addrs {
+            kani::assume(a != 0 && a % 4096 == 0);
+        }
+        kani::assume(addrs[0] != addrs[1] && addrs[1] != addrs[2] && addrs[0] != addrs[2]);
+        let mut model = [0u32; 3];
+        for _ in 0..6 {
+            let k = (kani::any::<u8>() % 3) as usize;
+            match kani::any::<u8>() % 3 {
+                0 => {
+                    let live = model.iter().filter(|&&c| c > 0).count();
+                    let ok = t.register(addrs[k]);
+                    // Load limit for N=4 is 3 live entries.
+                    assert_eq!(ok, model[k] == 0 && live < CAPACITY - CAPACITY / 4);
+                    if ok {
+                        model[k] = 1;
+                    }
+                }
+                1 => {
+                    let r = t.apply(addrs[k], RefOp::Inc);
+                    if model[k] == 0 {
+                        assert_eq!(r, Err(RefErr::Untracked));
+                    } else {
+                        model[k] += 1;
+                        assert_eq!(r, Ok(RefStep::Keep(model[k])));
+                    }
+                }
+                _ => {
+                    let r = t.apply(addrs[k], RefOp::Dec);
+                    match model[k] {
+                        0 => assert_eq!(r, Err(RefErr::Untracked)),
+                        1 => {
+                            assert_eq!(r, Ok(RefStep::Free));
+                            model[k] = 0;
+                        }
+                        c => {
+                            model[k] = c - 1;
+                            assert_eq!(r, Ok(RefStep::Keep(model[k])));
+                        }
+                    }
+                }
+            }
+            for j in 0..3 {
+                assert_eq!(t.count(addrs[j]), model[j]);
+            }
+            assert_eq!(t.len(), model.iter().filter(|&&c| c > 0).count());
+        }
+    }
+}
