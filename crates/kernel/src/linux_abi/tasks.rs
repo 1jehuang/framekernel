@@ -914,7 +914,13 @@ pub(super) fn exec_replace(
 /// Release a dead task's address space. `active` must be its PML4.
 fn teardown_space(task: &mut TaskMeta, resume_pml4: u64) {
     if let Some(l) = task.loaded.take() {
-        crate::elf::unload_elf(l);
+        // A private PML4 is destroyed below, which frees every leaf (owned
+        // frames and shared-cache references) in one table walk with one
+        // flush. Unmapping the ELF pages one at a time first cost a TLB
+        // invalidation per page (~10 Mcyc per rustc exit).
+        if !task.owns_pml4 {
+            crate::elf::unload_elf(l);
+        }
     }
     paging::switch_pml4(resume_pml4);
     if task.owns_pml4 {
