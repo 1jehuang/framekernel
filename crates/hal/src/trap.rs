@@ -1429,8 +1429,10 @@ pub(crate) mod x86_64 {
             // page is broken here, lock-free, and the copy instruction
             // retried, as Linux does. Needs CR0.WP=1 (asserted at boot).
             if err & 3 == 3 && frame.cs & 3 == 0 {
-                if crate::paging::cow_fault(cr2) == crate::paging::CowFault::Resolved {
-                    return;
+                match crate::paging::cow_fault(cr2) {
+                    crate::paging::CowFault::Resolved => return,
+                    crate::paging::CowFault::OverLimit => crate::uaccess::note_memcg_oom(),
+                    _ => {}
                 }
             }
             frame.rip = target;

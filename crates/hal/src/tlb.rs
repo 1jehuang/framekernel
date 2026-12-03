@@ -569,6 +569,11 @@ impl Responder for X86Responder {
     }
 }
 
+/// This CPU's slot in per-CPU tables (`< MAX_CPUS`).
+pub(crate) fn cpu_slot() -> usize {
+    self_index().min(MAX_CPUS - 1)
+}
+
 fn self_index() -> usize {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {

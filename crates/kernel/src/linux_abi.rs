@@ -7425,7 +7425,13 @@ impl ProcessContext {
 /// `handle_syscall` frame (the nested-exec chain is stack-bound in debug).
 #[inline(never)]
 fn maybe_deliver_signal(ret: i64, action: &mut SyscallAction) {
+    // A usercopy CoW break hit memory.max during this syscall: memcg OOM.
+    let usercopy_oom = hal::uaccess::take_memcg_oom();
     let (pending, oom) = cur_proc().lock().as_ref().map_or((false, false), |p| {
+        if usercopy_oom {
+            p.memcg_oom
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         (
             p.ready_signals() != 0,
             p.memcg_oom.load(core::sync::atomic::Ordering::Relaxed),

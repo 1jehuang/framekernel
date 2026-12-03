@@ -402,6 +402,27 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
     }
 }
 
+/// Per-CPU "a usercopy hit cgroup `memory.max`" flags (see [`note_memcg_oom`]).
+static MEMCG_OOM: [core::sync::atomic::AtomicBool; crate::tlb::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; crate::tlb::MAX_CPUS];
+
+/// A kernel usercopy write needed a CoW break whose frame charge hit the
+/// cgroup `memory.max`. Linux charges in the fault (`do_wp_page` ->
+/// `mem_cgroup_charge`), the memcg OOM killer SIGKILLs the task and the
+/// usercopy itself fails with -EFAULT (`kernelmode_fixup_or_oops`), so the
+/// syscall never returns to user mode. The copy returns -EFAULT here; the
+/// syscall return path consumes this flag with [`take_memcg_oom`] and kills
+/// the task. Ring 0 never switches tasks mid-syscall, so the flag is
+/// consumed on the CPU (and by the task) that set it.
+pub fn note_memcg_oom() {
+    MEMCG_OOM[crate::tlb::cpu_slot()].store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Consume this CPU's [`note_memcg_oom`] flag.
+pub fn take_memcg_oom() -> bool {
+    MEMCG_OOM[crate::tlb::cpu_slot()].swap(false, core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Copy `src.len()` bytes from kernel slice `src` to userspace address `user_ptr`.
 /// Returns `Err(-EFAULT)` for invalid ranges or absent/supervisor/read-only pages.
 /// A recoverable copy-instruction fault may leave a copied prefix in userspace.
@@ -422,10 +443,13 @@ pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
         let end = user_ptr.saturating_add(src.len() as u64);
         let mut page = user_ptr & !(PAGE_SIZE - 1);
         while page < end {
-            if let paging::CowFault::OverLimit | paging::CowFault::NoMemory =
-                paging::cow_fault(page)
-            {
-                return Err(-EFAULT);
+            match paging::cow_fault(page) {
+                paging::CowFault::OverLimit => {
+                    note_memcg_oom();
+                    return Err(-EFAULT);
+                }
+                paging::CowFault::NoMemory => return Err(-EFAULT),
+                _ => {}
             }
             page += PAGE_SIZE;
         }

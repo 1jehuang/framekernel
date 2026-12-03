@@ -180,6 +180,46 @@ int main(int argc, char **argv) {
         CHECK(18, set_max("max\n") == 0);
     }
 
+    /* 2b. Fork copy-on-write at memory.max: fork itself charges no data
+     * page, so it succeeds at the limit; the child's first write to each
+     * shared page charges the CoW copy, and past memory.max that is a memcg
+     * OOM kill, whether the write is from user mode (mode 0) or a syscall's
+     * copy_to_user (mode 1, pread). The parent's pages stay intact. */
+    for (int mode = 0; mode < 2; mode++) {
+        long kills = oom_kills();
+        pid = fork();
+        CHECK(80, pid >= 0);
+        if (pid == 0) {
+            long n = 256;
+            char *p = mmap(NULL, n * PAGE, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) _exit(41);
+            for (long i = 0; i < n; i++) p[i * PAGE] = 'a';
+            if (set_max_bytes(read_long(CG "memory.current") + 16 * PAGE) != 0) _exit(40);
+            pid_t g = fork();
+            if (g < 0) _exit(43);
+            if (g == 0) {
+                if (mode == 0)
+                    for (long i = 0; i < n; i++) p[i * PAGE] = 'b';
+                else
+                    for (long i = 0; i < n; i++) (void)pread(fd, p + i * PAGE, PAGE, 0);
+                _exit(42); /* must not be reached */
+            }
+            int gs = 0;
+            if (waitpid(g, &gs, 0) != g) _exit(44);
+            if (!WIFSIGNALED(gs) || WTERMSIG(gs) != SIGKILL) _exit(45);
+            for (long i = 0; i < n; i++)
+                if (p[i * PAGE] != 'a') _exit(46);
+            _exit(0);
+        }
+        CHECK(81, waitpid(pid, &st, 0) == pid);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+            fprintf(stderr, "memcg_accept: cow case mode %d status %#x\n", mode, st);
+        CHECK(82, WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        CHECK(83, oom_kills() == kills + 1);
+        CHECK(84, set_max("max\n") == 0);
+    }
+
     /* 3. Unmapping returns the charge. */
     char *dst = mmap(NULL, sizeof src, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

@@ -2466,6 +2466,7 @@ pub(crate) mod walk {
 // the next fallible operation. No table is shared except supervisor PML4[0].
 #[cfg(any(
     test,
+    kani,
     all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))
 ))]
 mod fork_tree {
@@ -2598,7 +2599,7 @@ mod fork_tree {
         }
         m.free(table);
     }
-    fn populate(
+    pub(super) fn populate(
         m: &mut impl ForkMemory,
         src: u64,
         dst: u64,
@@ -2607,6 +2608,22 @@ mod fork_tree {
     ) -> Result<(), &'static str> {
         let indices = if level == 4 { 0..2 } else { 0..512 };
         for i in indices {
+            populate_slot(m, src, dst, i, level, cow)?;
+        }
+        Ok(())
+    }
+    /// One slot of `populate` (split out so the Kani harness can check the
+    /// per-leaf CoW/saturation logic without unrolling the 512-entry loop).
+    #[inline]
+    pub(super) fn populate_slot(
+        m: &mut impl ForkMemory,
+        src: u64,
+        dst: u64,
+        i: usize,
+        level: usize,
+        cow: bool,
+    ) -> Result<(), &'static str> {
+        {
             let mut e = m.entry(src, i);
             // Fork CoW (P2.4): alias a present private leaf in both trees,
             // write-protected, one more `cowref` reference, instead of
@@ -2634,7 +2651,7 @@ mod fork_tree {
                     }
                 }
                 if aliased {
-                    continue;
+                    return Ok(());
                 }
             }
             let live = if level == 1 {
@@ -2643,7 +2660,7 @@ mod fork_tree {
                 e & FLAG_PRESENT != 0
             };
             if !live || (level == 4 && e & FLAG_USER == 0) {
-                continue;
+                return Ok(());
             }
             if e & FLAG_USER == 0
                 || (level > 1 && e & FLAG_HUGE != 0)
@@ -2657,7 +2674,7 @@ mod fork_tree {
                 // never CoW-marked) instead of copying 4 KiB per page.
                 if m.share(e & ADDRESS) {
                     m.set(dst, i, e);
-                    continue;
+                    return Ok(());
                 }
                 if e & FLAG_SHM != 0 {
                     // A private copy would silently break MAP_SHARED.
@@ -2670,8 +2687,22 @@ mod fork_tree {
                 m.alloc_zero()?
             };
             // A shared leaf that could not be aliased becomes a private copy.
+            // A CoW leaf (from an earlier fork) copied eagerly is the child's
+            // own frame: drop the CoW bits and restore its logical W.
+            let entry = if level == 1 && e & FLAG_COW != 0 {
+                cow_break_entry(e, child)
+                    & if e & FLAG_COW_W != 0 {
+                        !0
+                    } else {
+                        !FLAG_WRITABLE
+                    }
+            } else {
+                // Never carry CoW soft bits (stale generation, or bit 52
+                // overloaded by other leaf kinds) onto a private copy.
+                child | (e & !(ADDRESS | if level == 1 { COW_SOFT } else { 0 }))
+            };
             let keep = if level == 1 { !FLAG_SHARED } else { !0 };
-            m.set(dst, i, child | (e & !ADDRESS & keep));
+            m.set(dst, i, entry & keep);
             if level == 1 {
                 m.copy_leaf(e & ADDRESS, child);
             } else {
@@ -4209,6 +4240,123 @@ pub mod pcid {
             assert_eq!(cr3_value(0x5000, 7, false), 0x5000);
             assert_eq!(cr3_value(0x5000, 0, true), 0x5000);
             assert_eq!(cr3_value(0x5000, 7, true), 0x5007 | CR3_NOFLUSH);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod fork_cow_proofs {
+    use super::fork_tree::*;
+    use super::*;
+
+    const SRC: u64 = 0x1000;
+    const DST: u64 = 0x2000;
+    const NEW: u64 = 0x3000;
+    const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+
+    /// One level-1 source table holding a single arbitrary entry at index 0
+    /// (the rest empty), a zeroed child table, and a nondeterministic
+    /// `cowref` (refusal = saturation) and allocator (OOM).
+    struct Fork {
+        // Only index 0 is modelled; every other slot of both tables is empty
+        // (scalars keep the 512-step loop cheap for CBMC).
+        src: u64,
+        dst: u64,
+        share_ok: bool,
+        shared: u32,
+        allocated: bool,
+        copied: Option<(u64, u64)>,
+        freed: u32,
+    }
+    impl ForkMemory for Fork {
+        fn alloc_zero(&mut self) -> Result<u64, &'static str> {
+            if self.allocated || kani::any() {
+                return Err("oom");
+            }
+            self.allocated = true;
+            Ok(NEW)
+        }
+        fn entry(&self, t: u64, i: usize) -> u64 {
+            match (t, i) {
+                (SRC, 0) => self.src,
+                (DST, 0) => self.dst,
+                (SRC | DST, _) => 0,
+                _ => panic!("walk outside the model"),
+            }
+        }
+        fn set(&mut self, t: u64, i: usize, e: u64) {
+            match (t, i) {
+                (SRC, 0) => self.src = e,
+                (DST, 0) => self.dst = e,
+                _ => panic!("write outside the model"),
+            }
+        }
+        fn copy_leaf(&mut self, s: u64, d: u64) {
+            self.copied = Some((s, d));
+        }
+        fn free(&mut self, _f: u64) {
+            self.freed += 1;
+        }
+        fn fill(&mut self, _d: u64, _b: &[u8]) {}
+        fn share(&mut self, _f: u64) -> bool {
+            false
+        }
+        fn unshare(&mut self, _f: u64) {}
+        fn cow_share(&mut self, _f: u64) -> bool {
+            if self.share_ok {
+                self.shared += 1;
+            }
+            self.share_ok
+        }
+    }
+
+    /// @proves_module:paging
+    /// Production `fork_tree::populate` (live fork, `cow = true`) on any leaf:
+    /// when `cowref::share` refuses (refcount saturated) the leaf is never
+    /// aliased. It falls back to the eager copy: the child maps a fresh
+    /// frame holding a copy of the parent's, with no CoW bits, and the
+    /// parent's entry is unchanged and no reference was taken. When `share`
+    /// succeeds both sides map the same frame, CoW-marked and not writable.
+    /// No outcome ever leaves a writable alias of one frame in two tables.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_fork_cow_saturation_falls_back_to_copy() {
+        let e: u64 = kani::any();
+        let mut m = Fork {
+            src: e,
+            dst: 0,
+            share_ok: kani::any(),
+            shared: 0,
+            allocated: false,
+            copied: None,
+            freed: 0,
+        };
+        let r = populate_slot(&mut m, SRC, DST, 0, 1, true);
+        let child = m.dst;
+        let parent = m.src;
+        if m.shared == 1 {
+            // Aliased copy-on-write.
+            assert!(r.is_ok());
+            assert_eq!(parent, cow_mark_entry(e));
+            assert_eq!(child, parent);
+            assert_eq!(parent & FLAG_WRITABLE, 0);
+            assert_ne!(parent & FLAG_COW, 0);
+            assert!(m.copied.is_none() && !m.allocated);
+        } else {
+            // Saturated (or ineligible): never aliased, parent untouched.
+            assert_eq!(m.shared, 0);
+            assert_eq!(parent, e);
+            assert_eq!(m.freed, 0);
+            if child != 0 {
+                assert!(r.is_ok());
+                assert_eq!(child & ADDR, NEW);
+                assert_eq!(child & COW_SOFT, 0);
+                // W only from the parent's real or logical write permission.
+                if child & FLAG_WRITABLE != 0 {
+                    assert_ne!(e & (FLAG_WRITABLE | FLAG_COW_W), 0);
+                }
+                assert_eq!(m.copied, Some((e & ADDR, NEW)));
+            }
         }
     }
 }
