@@ -166,6 +166,8 @@ mod imp {
         X2APIC_BSP.store(crate::lapic::is_x2apic(), Ordering::Release);
         crate::tlb::register_cpu(0, lapic_base);
         crate::percpu::init_cpu(0, true);
+        // Kernel GS invariant on the BSP before any AP can send it an NMI.
+        crate::syscall::x86_64::install_entry_cpu();
         let cr3: u64;
         // SAFETY: Reading CR3 in Ring 0 is always valid.
         unsafe {

@@ -110,6 +110,22 @@ pub const fn is_user_fs_base(base: u64) -> bool {
     base < USER_MAX
 }
 
+/// Paranoid (IST: NMI, #DF) entry decision. The kernel's GS.base is always
+/// one of the per-CPU entry slots `[slots_lo, slots_lo + slots_bytes)`, so a
+/// GS.base outside that range is a live user value: `swapgs` on entry (and
+/// again on exit). Mirrored instruction for instruction by `isr_nmi`.
+#[inline]
+pub const fn paranoid_needs_swapgs(gs_base: u64, slots_lo: u64, slots_bytes: u64) -> bool {
+    gs_base.wrapping_sub(slots_lo) >= slots_bytes
+}
+
+/// User `GS.base` (`arch_prctl(ARCH_SET_GS)`): FS policy, plus never inside
+/// the entry-slot range, so paranoid entry cannot mistake it for the kernel's.
+#[inline]
+pub const fn is_user_gs_base(base: u64, slots_lo: u64, slots_bytes: u64) -> bool {
+    is_user_fs_base(base) && paranoid_needs_swapgs(base, slots_lo, slots_bytes)
+}
+
 /// Register state admitted for a `sysretq` return. Exactly the fields that the
 /// privilege transition consumes are checked or rewritten.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +257,19 @@ mod tests {
         assert_eq!(r & (RFLAGS_NT | RFLAGS_VM | RFLAGS_RF), 0);
         assert_eq!(sanitize_user_rflags(0), 0x202);
     }
+
+    #[test]
+    fn paranoid_swapgs_decision_edges() {
+        let (lo, b) = (0x1000, 4 * 64);
+        assert!(!paranoid_needs_swapgs(lo, lo, b));
+        assert!(!paranoid_needs_swapgs(lo + b - 1, lo, b));
+        assert!(paranoid_needs_swapgs(lo + b, lo, b));
+        assert!(paranoid_needs_swapgs(lo - 1, lo, b));
+        assert!(paranoid_needs_swapgs(0, lo, b));
+        assert!(is_user_gs_base(0, lo, b));
+        assert!(!is_user_gs_base(lo + 64, lo, b));
+        assert!(!is_user_gs_base(USER_MAX, lo, b));
+    }
 }
 
 #[cfg(kani)]
@@ -322,6 +351,33 @@ mod proofs {
         assert_eq!(
             checked_user_entry(rip, rsp).is_ok(),
             rip < USER_MAX && rsp <= USER_MAX
+        );
+    }
+
+    /// Paranoid entry over arbitrary GS pairs and slot layouts: the kernel
+    /// GS (any slot) is never swapped; any admitted user GS always is; after
+    /// that swap the kernel slot is live and a second decision says no swap.
+    #[kani::proof]
+    fn prove_paranoid_swapgs_decision() {
+        let lo: u64 = kani::any();
+        let n: u64 = kani::any();
+        kani::assume(n >= 1 && n <= 64);
+        kani::assume(lo.checked_add(n * 64).is_some());
+        let bytes = n * 64;
+        let i: u64 = kani::any();
+        kani::assume(i < n);
+        let slot = lo + i * 64;
+        let user: u64 = kani::any();
+        assert!(!paranoid_needs_swapgs(slot, lo, bytes));
+        if is_user_gs_base(user, lo, bytes) {
+            // (GS, KERNEL_GS) = (user, slot): swap, then the kernel slot is live.
+            assert!(paranoid_needs_swapgs(user, lo, bytes));
+            let (gs, _kgs) = (slot, user);
+            assert!(!paranoid_needs_swapgs(gs, lo, bytes));
+        }
+        assert_eq!(
+            paranoid_needs_swapgs(user, lo, bytes),
+            !(lo <= user && user < lo + bytes)
         );
     }
 }

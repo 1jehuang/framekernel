@@ -451,6 +451,53 @@ pub(crate) fn plan_sysret(
     }
 }
 
+/// Full Ring 3 image for `resume_user`: GPRs (with RCX/R11 already the
+/// live values for an `iret` image), plus the `iretq` RIP/RFLAGS/RSP.
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResumeImage {
+    pub(crate) g: SyscallFrame,
+    pub(crate) rip: u64,
+    pub(crate) rflags: u64,
+    pub(crate) rsp: u64,
+    pub(crate) fs_base: u64,
+    pub(crate) pml4: u64,
+}
+
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+/// `resume_user`'s validation: literally `plan_sysret` on a
+/// `SwitchTask { regs, pml4 }` (same RIP/RSP/FS.base checks, RFLAGS
+/// sanitization, XSAVE image and iret/sysret choice). `None` = rejected.
+/// For a sysret-convention image RCX/R11 read back as RIP/RFLAGS, exactly
+/// what `sysretq` would leave in them.
+pub(crate) fn plan_resume(regs: &UserRegs, pml4: u64, fx: &mut FxState) -> Option<ResumeImage> {
+    let mut g = SyscallFrame::default();
+    match plan_sysret(&mut g, fx, SyscallAction::SwitchTask { regs: *regs, pml4 }) {
+        SysretPlan::Sysret {
+            rax,
+            switch: Some((rsp, fs_base)),
+            cr3: Some(pml4),
+            iret,
+        } => {
+            g.rax = rax as u64;
+            let (rip, rflags) = (g.rcx, g.r11);
+            if let Some((rcx, r11)) = iret {
+                g.rcx = rcx;
+                g.r11 = r11;
+            }
+            Some(ResumeImage {
+                g,
+                rip,
+                rflags,
+                rsp,
+                fs_base,
+                pml4,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Test build only: overflow the depth-0 syscall stack into its guard page.
 /// Passes (QEMU exit 0x10) only if the guard turns the overflow into #DF.
 #[cfg(all(
@@ -524,8 +571,15 @@ pub(crate) mod x86_64 {
     /// value (always 0: no ARCH_SET_GS, CR4.FSGSBASE off), so a user selector
     /// load into GS can never redirect the kernel's per-CPU accesses. Rust code
     /// finds the slot by `percpu::cpu_id()` and never trusts GS.base.
-    static mut ENTRY_CPU: [EntryCpu; crate::tlb::MAX_CPUS] =
+    ///
+    /// Kernel GS invariant: outside the user-GS windows (`syscall_entry`
+    /// before/after its `swapgs`, the trampoline before `iretq`), GS.base is
+    /// this CPU's slot (`install_entry_cpu`). Paranoid IST entries (NMI, #DF)
+    /// rely on it: `privilege::paranoid_needs_swapgs`.
+    pub(crate) static mut ENTRY_CPU: [EntryCpu; crate::tlb::MAX_CPUS] =
         [const { EntryCpu::new() }; crate::tlb::MAX_CPUS];
+    /// Byte size of the `ENTRY_CPU` slot range.
+    pub(crate) const ENTRY_CPU_BYTES: usize = crate::tlb::MAX_CPUS * 64;
     const IA32_GS_BASE: u32 = 0xC000_0101;
     const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
@@ -567,11 +621,22 @@ pub(crate) mod x86_64 {
     }
 
     /// Initialise the calling CPU's entry slot self-pointer.
+    /// Also establishes the kernel GS invariant: GS.base = slot,
+    /// KERNEL_GS_BASE = 0. Only called from kernel context with the kernel
+    /// GS live (never inside a user-GS window), so this cannot lose a user GS.
     pub(crate) fn install_entry_cpu() -> *mut EntryCpu {
         let e = ec();
         // SAFETY: plain store into this CPU's own slot.
         unsafe { (*e).self_ptr = e as u64 };
+        if rd_gs_pair().0 != e as u64 {
+            wr_gs_pair(e as u64, 0);
+        }
         e
+    }
+
+    /// Address range of the entry slots (for paranoid entry and GS policy).
+    pub fn entry_slots() -> (u64, u64) {
+        (&raw const ENTRY_CPU as u64, ENTRY_CPU_BYTES as u64)
     }
 
     /// Syscall stack handed from `smp::start_aps` to the next AP to check in.
@@ -731,7 +796,7 @@ pub(crate) mod x86_64 {
     }
 
     #[unsafe(naked)]
-    unsafe extern "sysv64" fn syscall_entry() {
+    pub(crate) unsafe extern "sysv64" fn syscall_entry() {
         // On entry from Ring 3: RCX = user RIP, R11 = user RFLAGS, RSP = user RSP.
         naked_asm!(
             "swapgs",
@@ -1291,6 +1356,97 @@ pub(crate) mod x86_64 {
         );
     }
 
+    /// `resume_user`: same kernel-context save as `enter_user_trampoline`
+    /// (callee-saved GPRs, FP area, `return_rsp`), then load `fx` and every
+    /// GPR from `img.g` and `iretq` to `img`'s Ring 3 frame.
+    /// rdi = img, rsi unused, rdx = fx, rcx = this CPU's entry slot.
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn resume_user_trampoline(
+        img: &PreemptFrame,
+        _unused: u64,
+        fx: &FxState,
+        e: *mut EntryCpu,
+    ) -> i32 {
+        naked_asm!(
+            "push rbp",
+            "push rbx",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            // 64-byte aligned FP save area with the pre-alignment RSP stored
+            // right after it. With lazy FP the live state here is the parent's
+            // user state for a nested entry, so it must include AVX (XSAVE).
+            "mov rax, rsp",
+            "sub rsp, {area}",
+            "and rsp, -64",
+            "mov [rsp + {fx_bytes}], rax",
+            // XSAVE only updates the XSTATE_BV bits in RFBM and never writes
+            // header bytes 8..63; XRSTOR #GPs on any stray header bit, and this
+            // area is stack garbage, so zero the whole 64-byte header first.
+            "mov qword ptr [rsp + 512], 0",
+            "mov qword ptr [rsp + 520], 0",
+            "mov qword ptr [rsp + 528], 0",
+            "mov qword ptr [rsp + 536], 0",
+            "mov qword ptr [rsp + 544], 0",
+            "mov qword ptr [rsp + 552], 0",
+            "mov qword ptr [rsp + 560], 0",
+            "mov qword ptr [rsp + 568], 0",
+            "cmp byte ptr [rip + {xsave_on}], 0",
+            "je 4f",
+            "mov r8, rdx",
+            "mov eax, {xcr0}",
+            "xor edx, edx",
+            "cmp byte ptr [rip + {xsave_on}], {xsavec}",
+            "je 6f",
+            "xsave64 [rsp]",
+            "jmp 7f",
+            "6:",
+            "xsavec64 [rsp]",
+            "7:",
+            "mov rdx, r8",
+            "jmp 5f",
+            "4:",
+            "fxsave64 [rsp]",
+            "5:",
+            "mov [rcx + 16], rsp",
+            // Load the fresh task image. With XSAVE its XSTATE_BV has AVX clear,
+            // so XRSTOR puts the YMM upper halves in their zero init state.
+            "mov rcx, rdx",
+            "cmp byte ptr [rip + {xsave_on}], 0",
+            "je 2f",
+            "mov eax, {xcr0}",
+            "xor edx, edx",
+            "xrstor64 [rcx]",
+            "jmp 3f",
+            "2:",
+            "fxrstor64 [rcx]",
+            "3:",
+            "mov rsp, rdi",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            "pop r11",
+            "pop rcx",
+            "pop r9",
+            "pop r8",
+            "pop r10",
+            "pop rdx",
+            "pop rsi",
+            "pop rdi",
+            "pop rax",
+            "iretq",
+            xsave_on = sym crate::xstate::XSAVE_ON,
+            xcr0 = const crate::xstate::XCR0_MANAGED,
+            fx_bytes = const core::mem::size_of::<FxState>(),
+            area = const core::mem::size_of::<FxState>() + 64,
+            xsavec = const crate::xstate::XSAVE_MODE_XSAVEC,
+        );
+    }
+
     pub fn write_fs_base(addr: u64) -> bool {
         if !crate::privilege::is_user_fs_base(addr) {
             return false;
@@ -1338,6 +1494,45 @@ pub(crate) mod x86_64 {
         if let Err(e) = crate::privilege::checked_user_entry(entry_rip, user_rsp) {
             return e;
         }
+        run_user(handler, |e| {
+            let initial_fx = FxState::new();
+            // SAFETY: entry RIP/RSP checked above; `e` is this CPU's slot
+            // with its syscall stack bound and the GS pair set for Ring 3.
+            unsafe { enter_user_trampoline(entry_rip, user_rsp, &initial_fx, e) }
+        })
+    }
+
+    /// Enter Ring 3 at a full saved task image in `pml4` (see the public
+    /// wrapper). Validation is `plan_resume`, i.e. `plan_sysret`'s.
+    pub fn resume_user(regs: &UserRegs, pml4: u64, handler: SyscallHandler) -> i32 {
+        let mut fx = FxState::new();
+        let Some(img) = plan_resume(regs, pml4, &mut fx) else {
+            return -22; // EINVAL: rejected return image
+        };
+        run_user(handler, |e| {
+            let frame = PreemptFrame {
+                g: img.g,
+                rip: img.rip,
+                cs: USER_CS,
+                rflags: img.rflags,
+                rsp: img.rsp,
+                ss: USER_DS,
+            };
+            crate::paging::switch_pml4(img.pml4);
+            // SAFETY: plan_resume admitted a canonical user FS.base (no
+            // #GP), user RIP/RSP and sanitized RFLAGS (IF set, IOPL 0);
+            // CS/SS are the Ring 3 selectors; `e` is this CPU's slot.
+            unsafe {
+                wrmsr(IA32_FS_BASE, img.fs_base);
+                resume_user_trampoline(&frame, 0, &fx, e)
+            }
+        })
+    }
+
+    /// Shared Ring 3 entry bookkeeping for `enter_user_mode`/`resume_user`:
+    /// CPU gate, nesting depth, per-CPU slot save/restore, GS pair; `go`
+    /// runs the trampoline and returns the exit code.
+    fn run_user(handler: SyscallHandler, go: impl FnOnce(*mut EntryCpu) -> i32) -> i32 {
         if !on_bsp() {
             // Global syscall stack/state: refuse rather than corrupt the BSP's.
             NON_BSP_ENTRY_REFUSED.fetch_add(1, Ordering::AcqRel);
@@ -1366,7 +1561,6 @@ pub(crate) mod x86_64 {
             let saved_exit_code = (*e).exit_code;
             let saved_regs = (*u).regs;
             let saved_rip = (*u).rip.load(Ordering::Acquire);
-            let initial_fx = FxState::new();
             let base = (*e).stack_base;
             if base == 0 {
                 wr_gs_pair(saved_gs.0, saved_gs.1);
@@ -1379,7 +1573,7 @@ pub(crate) mod x86_64 {
             // KERNEL_GS_BASE for `syscall_entry`'s swapgs. Restoring the pair
             // afterwards keeps an outer syscall's sysret swapgs balanced.
             wr_gs_pair(0, e as u64);
-            let status = enter_user_trampoline(entry_rip, user_rsp, &initial_fx, e);
+            let status = go(e);
             wr_gs_pair(saved_gs.0, saved_gs.1);
             (*e).return_rsp = saved_exit_rsp;
             (*e).user_rsp = saved_user_rsp;
@@ -1535,6 +1729,27 @@ pub fn enter_user_mode(entry_rip: u64, user_rsp: u64, handler: SyscallHandler) -
     }
 }
 
+/// Enter Ring 3 on this CPU at a full saved task image: load CR3 = `pml4`
+/// (a live user root sharing the kernel half), FS.base and the XSAVE image
+/// in `regs.fx_state`, every GPR, and `iretq` (with `user_rcx`/`user_r11`
+/// when `regs.iret`, else the sysret convention RCX=RIP, R11=RFLAGS).
+/// Validation is exactly `plan_sysret`'s for `SwitchTask` (`plan_resume`);
+/// a rejected image returns -EINVAL without entering. Syscalls then run
+/// through `handler` on this CPU's entry stack; returns the code of
+/// `SyscallAction::Exit` like `enter_user_mode` (same CPU gate, nesting
+/// and per-CPU save/restore). CR3 is left at the last task's root.
+pub fn resume_user(regs: &UserRegs, pml4: u64, handler: SyscallHandler) -> i32 {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::resume_user(regs, pml4, handler)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (regs, pml4, handler);
+        0
+    }
+}
+
 #[cfg(kani)]
 mod fx_init_proofs {
     use super::*;
@@ -1571,6 +1786,69 @@ mod fx_init_proofs {
 mod tests {
     use super::*;
     use core::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn resume_plan_shares_sysret_validation() {
+        let mut r = UserRegs {
+            rcx: 0x40_1000,
+            r11: 0x3202 | (1 << 14),
+            rsp: 0x7fff_0000,
+            fs_base: 0x50_0000,
+            rax: 7,
+            rdi: 1,
+            r15: 15,
+            user_rcx: 0xc,
+            user_r11: 0xb,
+            ..UserRegs::default()
+        };
+        r.fx_state.bytes[160] = 0xaa;
+        let mut fx = FxState::new();
+        let img = plan_resume(&r, 0x9000, &mut fx).unwrap();
+        assert_eq!(
+            (img.rip, img.rsp, img.fs_base, img.pml4),
+            (0x40_1000, 0x7fff_0000, 0x50_0000, 0x9000)
+        );
+        assert_eq!(img.rflags, crate::privilege::sanitize_user_rflags(r.r11));
+        assert_eq!((img.g.rcx, img.g.r11), (img.rip, img.rflags));
+        assert_eq!((img.g.rax, img.g.rdi, img.g.r15), (7, 1, 15));
+        assert_eq!(fx.bytes[160], 0xaa);
+        r.iret = true;
+        let img = plan_resume(&r, 0x9000, &mut fx).unwrap();
+        assert_eq!((img.g.rcx, img.g.r11), (0xc, 0xb));
+        for bad in [
+            UserRegs {
+                rcx: crate::uaccess::USER_MAX,
+                ..r
+            },
+            UserRegs {
+                rsp: crate::uaccess::USER_MAX + 1,
+                ..r
+            },
+            UserRegs {
+                fs_base: u64::MAX,
+                ..r
+            },
+        ] {
+            assert!(plan_resume(&bad, 0x9000, &mut fx).is_none());
+        }
+    }
+
+    /// `resume_user_trampoline` saves the kernel context exactly like
+    /// `enter_user_trampoline`, then pops the full image in `PreemptFrame`
+    /// order and `iretq`s.
+    #[test]
+    fn resume_trampoline_shares_entry_prologue() {
+        let ent = naked_asm_of("enter_user_trampoline");
+        let res = naked_asm_of("resume_user_trampoline");
+        let cut = ent.iter().position(|i| i == "3:").unwrap() + 1;
+        assert_eq!(&res[..cut], &ent[..cut]);
+        let pops: std::vec::Vec<_> = regs(&res[cut..], "pop ");
+        let want: std::vec::Vec<_> = FRAME_FIELDS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(pops, want);
+        assert_eq!(res[cut], "mov rsp, rdi");
+        assert_eq!(res.last().unwrap(), "iretq");
+        assert_eq!(size_of::<SyscallFrame>(), 15 * 8);
+    }
 
     #[test]
     fn sigframe_fpstate_roundtrip_and_validation() {
@@ -1912,6 +2190,55 @@ mod proofs {
             user_r11: kani::any(),
             iret: kani::any(),
             fx_state: fx,
+        }
+    }
+
+    /// `resume_user`'s entry image: admitted iff `checked_return_state`
+    /// admits it (the same check `plan_sysret` applies), and then RIP/RSP are
+    /// user, RFLAGS sanitized (IF on, IOPL/NT/VM off), CR3 the requested
+    /// root, FS.base canonical user, RCX/R11 the live pair for an iret
+    /// image (else RIP/RFLAGS) and every other GPR restored exactly.
+    #[kani::proof]
+    fn prove_resume_plan_matches_sysret_validation() {
+        let next = any_user_regs();
+        let pml4: u64 = kani::any();
+        let mut fx = FxState::new();
+        let ok = crate::privilege::checked_return_state(next.rcx, next.r11, next.rsp, next.fs_base);
+        match plan_resume(&next, pml4, &mut fx) {
+            Some(img) => {
+                let ret = ok.unwrap();
+                assert!(img.rip < USER_MAX && img.rsp <= USER_MAX && img.fs_base < USER_MAX);
+                assert_eq!(
+                    (img.rip, img.rflags, img.rsp, img.fs_base),
+                    (ret.rip, ret.rflags, ret.rsp, ret.fs_base)
+                );
+                assert!(img.rflags & RFLAGS_IF != 0);
+                assert!(img.rflags & (RFLAGS_IOPL | RFLAGS_NT | RFLAGS_VM) == 0);
+                assert_eq!(img.pml4, pml4);
+                if next.iret {
+                    assert_eq!((img.g.rcx, img.g.r11), (next.user_rcx, next.user_r11));
+                } else {
+                    assert_eq!((img.g.rcx, img.g.r11), (ret.rip, ret.rflags));
+                }
+                assert_eq!(img.g.rax, next.rax);
+                assert_eq!(
+                    (img.g.rdi, img.g.rsi, img.g.rdx),
+                    (next.rdi, next.rsi, next.rdx)
+                );
+                assert_eq!(
+                    (img.g.r8, img.g.r9, img.g.r10),
+                    (next.r8, next.r9, next.r10)
+                );
+                assert_eq!(
+                    (img.g.rbx, img.g.rbp, img.g.r12),
+                    (next.rbx, next.rbp, next.r12)
+                );
+                assert_eq!(
+                    (img.g.r13, img.g.r14, img.g.r15),
+                    (next.r13, next.r14, next.r15)
+                );
+            }
+            None => assert!(ok.is_none()),
         }
     }
 

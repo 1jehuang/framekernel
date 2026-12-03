@@ -971,6 +971,78 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             "[rust-kernel] M3i ok: real rustc Linux ELF64 passed (status=0) + CoW VFS rollback verified"
         );
 
+        // P0.5: back-to-back Ring 3 syscalls under the NMI storm, so NMIs
+        // land inside syscall_entry's swapgs windows (paranoid entry).
+        #[cfg(feature = "nmi-user-test")]
+        {
+            static HAMMER_ELF: &[u8] =
+                include_bytes!("../../../target/usertest-syscall-hammer.elf");
+            let loaded = elf::load_elf64(HAMMER_ELF).expect("P0.5: hammer ELF");
+            linux_abi::set_current_process(linux_abi::ProcessContext::new(
+                43,
+                vfs::CowVfs::new(64 * 1024),
+            ));
+            let (n0, u0) = hal::trap::nmi_counts();
+            let status = hal::syscall::enter_user_mode(
+                loaded.entry_rip,
+                loaded.user_rsp,
+                linux_abi::handle_syscall,
+            );
+            elf::unload_elf(loaded);
+            let _ = linux_abi::take_current_process();
+            let (n1, u1) = hal::trap::nmi_counts();
+            let (win, at_entry, bad, none) = hal::trap::nmi_gs_counts();
+            kprintln!(
+                "[rust-kernel] P0.5 NMI hammer: status={status} nmis={} ring3={} gs_window={win} at_syscall_entry={at_entry} gs_bad={bad} gs_none={none}",
+                n1 - n0,
+                u1 - u0
+            );
+        }
+
+        // P0.5/SMP3: `resume_user` enters Ring 3 at a full register image in
+        // an explicit PML4 (the AP scheduler's entry), with plan_sysret's
+        // validation: a rejected image must return -EINVAL without entering.
+        {
+            // A fresh user root (kernel half shared), as the AP scheduler will
+            // hand it: the boot root still holds M3i's brk pages.
+            let boot_root = hal::paging::active_pml4();
+            let pml4 = hal::paging::create_user_pml4().expect("resume_user: pml4");
+            hal::paging::switch_pml4(pml4);
+            let loaded = elf::load_elf64(USERTEST_ELF).expect("resume_user: ELF");
+            linux_abi::set_current_process(linux_abi::ProcessContext::new(
+                44,
+                vfs::CowVfs::new(1024 * 1024),
+            ));
+            hal::paging::switch_pml4(boot_root);
+            let mut regs = hal::syscall::UserRegs {
+                rcx: loaded.entry_rip,
+                r11: 0x202,
+                rsp: loaded.user_rsp,
+                ..Default::default()
+            };
+            let bad = hal::syscall::resume_user(
+                &hal::syscall::UserRegs {
+                    rcx: u64::MAX,
+                    ..regs
+                },
+                pml4,
+                linux_abi::handle_syscall,
+            );
+            regs.fx_state = hal::syscall::FxState::new();
+            let status = hal::syscall::resume_user(&regs, pml4, linux_abi::handle_syscall);
+            let switched = hal::paging::active_pml4() == pml4;
+            elf::unload_elf(loaded);
+            let _ = linux_abi::take_current_process();
+            hal::paging::switch_pml4(boot_root);
+            hal::paging::destroy_user_pml4(pml4).expect("resume_user: destroy pml4");
+            assert!(switched, "resume_user did not load the task's CR3");
+            assert_eq!(bad, -22, "resume_user admitted a noncanonical RIP");
+            assert_eq!(status, 0, "resume_user: usertest exited non-zero");
+            kprintln!(
+                "[rust-kernel] P0.5 resume_user ok: full-image Ring 3 entry status=0, bad image -> {bad}"
+            );
+        }
+
         // M6b + M15a: Execute a REAL full `std` Rust + musl libc ELF64 binary in Ring 3,
         // seeded with `/workspace/bin/child` so it can test live nested Ring 3 execve + wait4!
         static STD_ELF: &[u8] = include_bytes!("../../../target/usertest-std.elf");
@@ -1748,6 +1820,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     stats::print_verdicts();
     let (nmis, user_nmis) = hal::trap::nmi_counts();
     kprintln!("[rust-kernel] P0.5 NMI totals: {nmis} taken, {user_nmis} in Ring 3");
+    let (win, at_entry, bad, none) = hal::trap::nmi_gs_counts();
+    kprintln!(
+        "[rust-kernel] P0.5 NMI paranoid GS: window={win} at_syscall_entry={at_entry} bad={bad} none={none}"
+    );
     kprintln!("[rust-kernel] M1+M2+M3a-i self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)
 }

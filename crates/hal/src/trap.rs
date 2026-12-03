@@ -140,25 +140,97 @@ pub(crate) mod x86_64 {
     /// whose BSP NMIs would race `NMI_LAST_RSP`).
     pub static NMI_SELFTEST_DONE: core::sync::atomic::AtomicBool =
         core::sync::atomic::AtomicBool::new(false);
+    /// NMIs taken from Ring 0 with a user GS live (the `swapgs` windows of
+    /// `syscall_entry` / the user-entry trampoline): paranoid entry swapped.
+    pub(super) static NMI_GS_WINDOW: AtomicU64 = AtomicU64::new(0);
+    /// Ring 0 NMIs whose saved RIP is exactly `syscall_entry` (before its swapgs).
+    pub(super) static NMI_AT_ENTRY: AtomicU64 = AtomicU64::new(0);
+    /// NMIs where, after the paranoid decision, GS.base was a slot whose
+    /// self-pointer did not match (must stay 0).
+    pub(super) static NMI_GS_BAD: AtomicU64 = AtomicU64::new(0);
+    /// NMIs where no kernel GS was available at all (early boot only).
+    pub(super) static NMI_GS_NONE: AtomicU64 = AtomicU64::new(0);
     /// NMI IST2 stack top of each AP (index = `percpu::cpu_id`).
     static AP_NMI_TOP: [AtomicU64; crate::tlb::MAX_CPUS] =
         [const { AtomicU64::new(0) }; crate::tlb::MAX_CPUS];
 
-    /// NMI: record, count and return. Runs on IST2; touches no GS/per-CPU
-    /// state and only memory-destination instructions, so no GPR is changed.
+    /// NMI, paranoid entry (like Linux): an NMI can land anywhere, including
+    /// between `syscall` and `swapgs`, so GS.base is read from the MSR and
+    /// `swapgs` runs only if it is not a kernel entry slot
+    /// (`privilege::paranoid_needs_swapgs`: `gs - lo >= bytes`, unsigned),
+    /// and again before `iretq`. Then GS is checked against the slot's
+    /// self-pointer and the event counted. Saves every GPR it touches.
     #[unsafe(naked)]
     unsafe extern "sysv64" fn isr_nmi() {
         naked_asm!(
             "mov qword ptr [rip + {last}], rsp",
-            "test byte ptr [rsp + 8], 3",
+            "push rax",
+            "push rcx",
+            "push rdx",
+            "push rbx",
+            "xor ebx, ebx",
+            "mov ecx, 0xC0000101",
+            "rdmsr",
+            "shl rdx, 32",
+            "or rax, rdx",
+            "lea rcx, [rip + {slots}]",
+            "sub rax, rcx",
+            "cmp rax, {bytes}",
+            "jb 1f",
+            "swapgs",
+            "mov ebx, 1",
+            "1:",
+            "test byte ptr [rsp + 40], 3",
             "jz 2f",
             "lock inc qword ptr [rip + {user}]",
+            "jmp 4f",
             "2:",
+            "test ebx, ebx",
+            "jz 3f",
+            "lock inc qword ptr [rip + {window}]",
+            "3:",
+            "lea rax, [rip + {entry}]",
+            "cmp qword ptr [rsp + 32], rax",
+            "jne 4f",
+            "lock inc qword ptr [rip + {at_entry}]",
+            "4:",
+            "mov ecx, 0xC0000101",
+            "rdmsr",
+            "shl rdx, 32",
+            "or rax, rdx",
+            "lea rcx, [rip + {slots}]",
+            "mov rdx, rax",
+            "sub rdx, rcx",
+            "cmp rdx, {bytes}",
+            "jae 5f",
+            "cmp rax, qword ptr gs:[{selfp}]",
+            "je 6f",
+            "lock inc qword ptr [rip + {bad}]",
+            "jmp 6f",
+            "5:",
+            "lock inc qword ptr [rip + {none}]",
+            "6:",
             "lock inc qword ptr [rip + {n}]",
+            "test ebx, ebx",
+            "jz 7f",
+            "swapgs",
+            "7:",
+            "pop rbx",
+            "pop rdx",
+            "pop rcx",
+            "pop rax",
             "iretq",
             last = sym NMI_LAST_RSP,
             user = sym NMI_USER,
             n = sym NMI_COUNT,
+            window = sym NMI_GS_WINDOW,
+            at_entry = sym NMI_AT_ENTRY,
+            bad = sym NMI_GS_BAD,
+            none = sym NMI_GS_NONE,
+            slots = sym crate::syscall::x86_64::ENTRY_CPU,
+            bytes = const crate::syscall::x86_64::ENTRY_CPU_BYTES,
+            selfp = const crate::syscall::ENTRY_CPU_SELF,
+            entry = sym crate::syscall::x86_64::syscall_entry,
         );
     }
 
@@ -603,11 +675,31 @@ pub(crate) mod x86_64 {
             "je 90f",
             "clac",
             "90:",
+            // Paranoid GS (as `isr_nmi`): #DF can hit inside a swapgs
+            // window; make the kernel slot live. The handler never returns.
+            "push rax",
+            "push rcx",
+            "push rdx",
+            "mov ecx, 0xC0000101",
+            "rdmsr",
+            "shl rdx, 32",
+            "or rax, rdx",
+            "lea rcx, [rip + {slots}]",
+            "sub rax, rcx",
+            "cmp rax, {bytes}",
+            "jb 1f",
+            "swapgs",
+            "1:",
+            "pop rdx",
+            "pop rcx",
+            "pop rax",
             "pop rdi", // error code (always 0)
             "mov rsi, rsp",
             "call {handler}",
             handler = sym handle_double_fault,
             smap = sym crate::uaccess::SMAP_ACTIVE,
+            slots = sym crate::syscall::x86_64::ENTRY_CPU,
+            bytes = const crate::syscall::x86_64::ENTRY_CPU_BYTES,
         );
     }
 
@@ -1026,6 +1118,24 @@ pub fn nmi_counts() -> (u64, u64) {
     (0, 0)
 }
 
+/// Paranoid NMI GS evidence: `(Ring 0 NMIs with a user GS live,
+/// Ring 0 NMIs at syscall_entry's first instruction, GS self-pointer
+/// mismatches after the decision, NMIs with no kernel GS)`.
+pub fn nmi_gs_counts() -> (u64, u64, u64, u64) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        use core::sync::atomic::Ordering::Acquire;
+        return (
+            x86_64::NMI_GS_WINDOW.load(Acquire),
+            x86_64::NMI_AT_ENTRY.load(Acquire),
+            x86_64::NMI_GS_BAD.load(Acquire),
+            x86_64::NMI_GS_NONE.load(Acquire),
+        );
+    }
+    #[allow(unreachable_code)]
+    (0, 0, 0, 0)
+}
+
 /// `(APs with a private TSS/IST, NMI gate selftest ok on the caller)`.
 pub fn trap_tables_report() -> (u64, bool) {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -1134,6 +1244,85 @@ pub fn lapic_timer_selftest(lapic_addr: u64, target_ticks: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn trap_naked_asm(name: &str) -> std::vec::Vec<std::string::String> {
+        let src = include_str!("trap.rs");
+        let start = src
+            .find(&std::format!("unsafe extern \"sysv64\" fn {name}("))
+            .expect("naked fn");
+        let body = &src[start..];
+        let body = &body[body.find("naked_asm!(").unwrap()..];
+        let body = &body[..body.find("\n        );").unwrap()];
+        body.lines()
+            .filter_map(|l| {
+                let l = l.trim();
+                let l = l.strip_prefix('"')?;
+                Some(l[..l.find('"')?].to_string())
+            })
+            .collect()
+    }
+
+    /// The asm form of `privilege::paranoid_needs_swapgs`: GS.base from the
+    /// MSR, minus the slot base, unsigned-compared with the slot bytes; swap
+    /// only when not below (`jb` skips the swapgs).
+    const PARANOID_DECISION: [&str; 9] = [
+        "mov ecx, 0xC0000101",
+        "rdmsr",
+        "shl rdx, 32",
+        "or rax, rdx",
+        "lea rcx, [rip + {slots}]",
+        "sub rax, rcx",
+        "cmp rax, {bytes}",
+        "jb 1f",
+        "swapgs",
+    ];
+
+    #[test]
+    fn paranoid_entries_decide_gs_from_msr_and_restore() {
+        for name in ["isr_nmi", "isr_double_fault"] {
+            let a = trap_naked_asm(name);
+            let pos = a
+                .windows(PARANOID_DECISION.len())
+                .position(|w| w.iter().zip(PARANOID_DECISION).all(|(x, y)| x == y))
+                .unwrap_or_else(|| panic!("{name}: no paranoid GS decision"));
+            // Nothing before the decision touches GS or calls out.
+            assert!(
+                a[..pos]
+                    .iter()
+                    .all(|i| !i.contains("gs") && !i.starts_with("call"))
+            );
+            let gs_uses = a.iter().filter(|i| i.contains("gs:")).count();
+            assert_eq!(gs_uses, usize::from(name == "isr_nmi"));
+        }
+        let a = trap_naked_asm("isr_nmi");
+        // Swap flag: cleared before the decision, set right after the
+        // conditional swapgs, consumed by the exit swapgs before iretq.
+        let s = a.iter().position(|i| i == "swapgs").unwrap();
+        assert_eq!(a[5], "xor ebx, ebx");
+        assert_eq!(a[s + 1], "mov ebx, 1");
+        let n = a.len();
+        let tail = [
+            "test ebx, ebx",
+            "jz 7f",
+            "swapgs",
+            "7:",
+            "pop rbx",
+            "pop rdx",
+            "pop rcx",
+            "pop rax",
+            "iretq",
+        ];
+        assert_eq!(&a[n - tail.len()..], tail);
+        assert_eq!(a.iter().filter(|i| *i == "swapgs").count(), 2);
+        // rbx is only read between the decision and the exit.
+        for i in &a[s + 2..n - tail.len()] {
+            assert!(!i.contains("bx") || i == "test ebx, ebx", "{i}");
+        }
+        // 4 pushes, so the hardware frame's RIP is at +32 and CS at +40.
+        assert_eq!(a.iter().filter(|i| i.starts_with("push ")).count(), 4);
+        assert!(a.iter().any(|i| i == "test byte ptr [rsp + 40], 3"));
+        assert!(a.iter().any(|i| i == "cmp qword ptr [rsp + 32], rax"));
+    }
 
     #[test]
     fn page_fault_fx_storage_and_call_are_aligned_for_every_entry_rsp() {

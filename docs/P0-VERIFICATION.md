@@ -785,12 +785,24 @@ interrupt state and scheduler lifetimes remain unproved.**
   `taken on own IST2 by 3/3 APs`; `scripts/run-qemu-nmi.sh` (-smp 2,
   feature `nmi-user-test`) has AP 1 send the BSP an NMI every ~200 us for
   the whole suite and requires >100 NMIs with some interrupting Ring 3
-  (observed 4399 NMIs, 204 in Ring 3, suite rc=0). The handler does not
-  touch GS, so NMIs inside the swapgs window are safe by construction;
-  no NMI was proved to land exactly in that window, and no #MC/#DB-on-entry
-  test exists. Still BSP-only: `allow_ap_entry` stays
+  (observed 4399 NMIs, 204 in Ring 3, suite rc=0). The NMI and #DF
+  handlers are paranoid: they read IA32_GS_BASE and swapgs only when it is
+  outside the per-CPU `EntryCpu` slots (`paranoid_needs_swapgs`, Kani
+  `prove_paranoid_swapgs_decision`), restoring before iretq; the kernel
+  keeps GS.base = slot, KERNEL_GS_BASE = 0 while in Ring 0. Under the
+  storm a 200k-getpid hammer (`usertest-syscall-hammer`) drives NMIs into
+  the swapgs window: observed 25654 NMIs, 46 with saved RIP ==
+  `syscall_entry` (before swapgs), 183 window hits total, 0 GS-slot
+  mismatches, 0 unresolved, hammer status=0; the script requires
+  `at_syscall_entry>0 bad=0 none=0`. No #MC/#DB-on-entry test exists.
+  `hal::syscall::resume_user(regs, pml4, handler)` (SMP3 scheduler entry)
+  enters Ring 3 at a full `UserRegs` image via iretq after CR3/FS/XSAVE
+  load; Kani `prove_resume_plan_matches_sysret_validation` shows it admits
+  exactly what `plan_sysret` admits, and the boot suite runs the musl
+  usertest through it in a fresh user root (status=0, bad RIP -> -EINVAL).
+  Still BSP-only: `allow_ap_entry` stays
   false and APs keep SYSCALL off until an AP Ring 3 syscall loop passes
-  under -smp 4; no Ring 3 GS-switch test yet.
+  under -smp 4; no Ring 3 GS-switch (ARCH_SET_GS) test yet.
 - Prove per-CPU MSR/descriptor installation and AP bring-up, including correct
   TSS/IST ownership. Connect tenant selection, core-scheduling topology and
   supported IBPB/VERW barriers to every actual cross-tenant return path.
