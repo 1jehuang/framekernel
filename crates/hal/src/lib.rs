@@ -70,6 +70,7 @@ pub mod proofs;
     allow(dead_code)
 )]
 pub mod rng;
+pub mod rtc;
 pub mod serial;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),

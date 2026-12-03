@@ -6,6 +6,7 @@ extern crate alloc;
 pub mod arena;
 pub mod bench;
 pub mod cas;
+pub mod clock;
 pub mod control_plane;
 mod elf;
 pub mod filedata;
