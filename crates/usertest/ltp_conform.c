@@ -1178,22 +1178,34 @@ int main(int argc, char **argv) {
         snprintf(tmpdir, sizeof tmpdir, "%s/ltp-%s", base ? base : "/tmp", t->name);
         mkdir(tmpdir, 0755);
         int mp[2];
-        pipe(mp);
+        pipe2(mp, O_NONBLOCK);
         pid_t c = fork();
         if (c == 0) {
+            setpgid(0, 0);
             close(mp[0]);
             alarm(10);
             int r = t->fn();
             if (r) write(mp[1], failmsg, strlen(failmsg));
             _exit(r);
         }
+        setpgid(c, c);
         close(mp[1]);
+        // Watchdog independent of alarm(): poll for exit, then kill the
+        // case's whole process group (forked helpers may hold pipes/locks).
+        int st = 0, timed_out = 1;
+        for (int ms = 0; ms < 15000; ms += 5) {
+            if (waitpid(c, &st, WNOHANG) == c) { timed_out = 0; break; }
+            struct timespec d = {0, 5000000};
+            nanosleep(&d, NULL);
+        }
+        kill(-c, SIGKILL);
+        if (timed_out) { kill(c, SIGKILL); waitpid(c, &st, 0); }
+        while (waitpid(-1, NULL, WNOHANG) > 0) {}
         char msg[256] = {0};
-        ssize_t n = 0, k;
-        while (n < (ssize_t)sizeof msg - 1 && (k = read(mp[0], msg + n, sizeof msg - 1 - n)) > 0) n += k;
+        ssize_t n = read(mp[0], msg, sizeof msg - 1);
+        if (n < 0) msg[0] = 0;
         close(mp[0]);
-        int st = 0;
-        waitpid(c, &st, 0);
+        if (timed_out) snprintf(msg, sizeof msg, "timeout (15 s watchdog)");
         int ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
         if (!ok && !msg[0]) {
             if (WIFSIGNALED(st)) snprintf(msg, sizeof msg, "killed by signal %d", WTERMSIG(st));
