@@ -340,7 +340,11 @@ mod tests {
         let mut remote = thaw(&base_snap, TenantId(2), 1024 * 1024, 200, true);
         apply_incremental_delta(&mut remote.vfs, &delta, &mut cas).unwrap();
         for (p, n) in [("a", 2), ("b", 2), ("y", 2), ("z", 2)] {
-            assert_eq!(remote.vfs.nlink(&alloc::format!("/workspace/{p}")), n, "{p}");
+            assert_eq!(
+                remote.vfs.nlink(&alloc::format!("/workspace/{p}")),
+                n,
+                "{p}"
+            );
         }
         assert_eq!(&*remote.vfs.read_file("/workspace", "b").unwrap(), b"new");
         // Shared inode: a write through one name shows through the other.

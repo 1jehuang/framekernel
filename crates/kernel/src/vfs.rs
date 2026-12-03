@@ -1281,7 +1281,10 @@ impl VfsState {
             .map(|(k, t)| {
                 // Linux names it `<dir>/#<ino>` in /proc/self/fd.
                 let ino = key_ino(&k, HANDLE_PREFIX).expect("handle key");
-                let o = Arc::make_mut(&mut self.open).opens.get_mut(&ino).expect("new");
+                let o = Arc::make_mut(&mut self.open)
+                    .opens
+                    .get_mut(&ino)
+                    .expect("new");
                 o.last = if dir == "/" {
                     format!("/#{ino}")
                 } else {
@@ -2241,7 +2244,10 @@ impl VfsState {
                 .find(|n| !changed.contains(*n))
                 .or_else(|| names.iter().find(live));
             if let Some(c) = canon.filter(|c| **c != e.path) {
-                e.kind = VfsChangeKind::Linked { to: c.clone(), size };
+                e.kind = VfsChangeKind::Linked {
+                    to: c.clone(),
+                    size,
+                };
             }
         }
     }
@@ -2977,7 +2983,10 @@ mod tests {
     fn tmpfile_links_once_unless_excl_and_frees_unnamed() {
         let mut v = VfsState::new(1 << 20);
         v.mkdir("/", "/tmp").ok();
-        assert_eq!(v.tmpfile("/nope", 0o600, true).err(), Some(VfsError::NotFound));
+        assert_eq!(
+            v.tmpfile("/nope", 0o600, true).err(),
+            Some(VfsError::NotFound)
+        );
         let (key, tok) = v.tmpfile("/tmp", 0o600, true).unwrap();
         let o = v.resolve_handle(&key).unwrap();
         assert_eq!(v.nlink(&o), 0);

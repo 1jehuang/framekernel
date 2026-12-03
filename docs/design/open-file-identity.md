@@ -100,11 +100,15 @@ record holds the Arc for this purpose.
   with an empty table. Diff baselines drop the table so they never pin an
   orphan past its last close.
 - **Image export/import:** fds on orphans are carried as `FD_ORPHAN` +
-  `OBJ_ORPHAN` (payload bytes, mode; at most 64 MiB each), never `EBUSY`.
-  Import adopts the payload as an orphan in the importer namespace (over the
-  delta quota the import fails with `EINVAL`), and re-opens fds on linked files by
+  `OBJ_ORPHAN_PAGES` (mode, length and a per-page table naming the image's
+  ordinary digest-checked, deduplicated page bodies; holes cost one byte
+  per page), never `EBUSY`, at any size the image holds. Import bounds the
+  orphans' total length by the importer's free delta quota before
+  allocating (`ENOSPC` otherwise), then adopts each payload as an orphan in
+  the importer namespace, and re-opens fds on linked files by
   identity (`open_handle`), so a rename or unlink after import keeps them
-  on their inode. Images never carry handle keys (paths with NUL are
+  on their inode. Older images' inline `OBJ_ORPHAN` (up to 64 MiB) still
+  import. Images never carry handle keys (paths with NUL are
   rejected).
 - **ROLLBACK:** the open objects are left alone. A linked object whose
   name no longer exists after rollback behaves as unlinked (orphan with

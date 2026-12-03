@@ -2075,7 +2075,9 @@ impl ProcessContext {
                 }
             }
             SYS_TIME => self.sys_time(args.a1),
-            SYS_LINKAT => self.sys_linkat(args.a1 as i64, args.a2, args.a3 as i64, args.a4, args.a5),
+            SYS_LINKAT => {
+                self.sys_linkat(args.a1 as i64, args.a2, args.a3 as i64, args.a4, args.a5)
+            }
             SYS_ARCH_PRCTL => self.sys_arch_prctl(args.a1, args.a2),
             SYS_FUTEX => self.sys_futex(args.a1, args.a2, args.a3),
             SYS_SCHED_GETAFFINITY => self.sys_sched_getaffinity(args.a3),
@@ -4379,14 +4381,22 @@ impl ProcessContext {
     /// `linkat`: dirfd-relative names, `AT_SYMLINK_FOLLOW`, and naming an
     /// open file by fd (`AT_EMPTY_PATH` with `""`, or the followed magic
     /// link `/proc/self/fd/N`), which is how an `O_TMPFILE` gets a name.
-    fn sys_linkat(&mut self, olddirfd: i64, old_ptr: u64, newdirfd: i64, new_ptr: u64, flags: u64) -> i64 {
+    fn sys_linkat(
+        &mut self,
+        olddirfd: i64,
+        old_ptr: u64,
+        newdirfd: i64,
+        new_ptr: u64,
+        flags: u64,
+    ) -> i64 {
         const AT_SYMLINK_FOLLOW: u64 = 0x400;
         const AT_EMPTY_PATH: u64 = 0x1000;
         if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
             return -EINVAL;
         }
         let follow = flags & AT_SYMLINK_FOLLOW != 0;
-        let (old_raw, new_raw) = match (self.read_user_cstr(old_ptr), self.read_user_cstr(new_ptr)) {
+        let (old_raw, new_raw) = match (self.read_user_cstr(old_ptr), self.read_user_cstr(new_ptr))
+        {
             (Ok(o), Ok(n)) => (o, n),
             (Err(e), _) | (_, Err(e)) => return e,
         };

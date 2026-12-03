@@ -397,11 +397,15 @@ const OBJ_FILE: u64 = 2;
 /// An open regular file deleted before the freeze: `x` is its `OBJ_ORPHAN`
 /// (payload) id, `y` = `OBJ_FILE` id << 1 | writable, the path its last name.
 const FD_ORPHAN: u64 = 7;
-/// The bytes of a deleted, still open file (`a` = mode), carried in the
-/// image since no name reaches them.
+/// The bytes of a deleted, still open file (`a` = mode), inline: older
+/// images only (import still accepts them, capped at `MAX_INLINE_ORPHAN`).
 const OBJ_ORPHAN: u64 = 3;
-/// Largest orphan payload an image carries.
-const MAX_ORPHAN_BYTES: usize = 64 << 20;
+const MAX_INLINE_ORPHAN: usize = 64 << 20;
+/// A deleted, still open file (`a` = mode, `b` = length): its contents as
+/// the image's ordinary digest-checked, deduplicated page bodies, so its
+/// size is bounded only by the image and the importer's quota. The table
+/// has one entry per page: 0 (a zero page) or 1 + the body's digest.
+const OBJ_ORPHAN_PAGES: u64 = 4;
 
 /// `FD_FILE` flag word: bit 0 writable, bit 1 O_APPEND, bits 2..5 the
 /// stored access mode + 1 (0 = unknown; older images).
@@ -426,6 +430,8 @@ struct ObjOut {
     ids: BTreeMap<usize, u64>,
     blob: Vec<u8>,
     n: u64,
+    /// Page bodies objects reference (moved into the image's bodies).
+    bodies: BTreeMap<crate::cas::CasDigest, Vec<u8>>,
 }
 
 impl ObjOut {
@@ -440,9 +446,12 @@ impl ObjOut {
         i
     }
     fn finish(self) -> Vec<u8> {
+        self.finish_with_bodies().0
+    }
+    fn finish_with_bodies(self) -> (Vec<u8>, BTreeMap<crate::cas::CasDigest, Vec<u8>>) {
         let mut b = words(&[self.n]);
         b.extend(self.blob);
-        b
+        (b, self.bodies)
     }
 }
 
@@ -478,15 +487,37 @@ fn fds_blob(
                 writable,
             } if orphan.is_some() => {
                 let (data, mode) = orphan.expect("guarded");
-                if data.len() > MAX_ORPHAN_BYTES {
-                    return Err(-ENOMEM);
-                }
                 let ino = crate::vfs::handle_ino(key).ok_or(-EINVAL)?;
                 // Odd keys never collide with (aligned) object pointers.
-                let oid = objs.id(((ino as usize) << 1) | 1, |o| {
-                    o.extend(words(&[OBJ_ORPHAN, mode as u64, 0, 0]));
-                    put_bytes(o, &data.to_vec());
-                });
+                let key = ((ino as usize) << 1) | 1;
+                if !objs.ids.contains_key(&key) {
+                    let mut table = Vec::with_capacity(data.page_count() * 33);
+                    for i in 0..data.page_count() {
+                        let mut pg = alloc::vec![0u8; crate::snapshot_image::PAGE];
+                        let src = data.page(i);
+                        pg[..src.len()].copy_from_slice(src);
+                        if pg.iter().all(|&b| b == 0) {
+                            table.push(0);
+                            continue;
+                        }
+                        let d = crate::cas::CasDigest::of(&pg);
+                        table.push(1);
+                        for x in d.0 {
+                            table.extend(x.to_le_bytes());
+                        }
+                        objs.bodies.entry(d).or_insert(pg);
+                    }
+                    objs.id(key, |o| {
+                        o.extend(words(&[
+                            OBJ_ORPHAN_PAGES,
+                            mode as u64,
+                            data.len() as u64,
+                            0,
+                        ]));
+                        put_bytes(o, &table);
+                    });
+                }
+                let oid = objs.ids[&key];
                 let fid = objs.id(Arc::as_ptr(&offset.0) as usize, |o| {
                     o.extend(words(&[
                         OBJ_FILE,
@@ -572,7 +603,15 @@ enum Obj {
     Orphan(FileRef, u16),
 }
 
-fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
+/// `bodies`: the image's page bodies; `budget`: most bytes all orphans
+/// together may hold (the importer's free quota, checked before allocating;
+/// `over_quota` is set when that is what refused the blob).
+fn objects_from_blob(
+    b: &[u8],
+    bodies: &BTreeMap<crate::cas::CasDigest, Vec<u8>>,
+    mut budget: usize,
+    over_quota: &mut bool,
+) -> Option<Vec<Obj>> {
     let mut r = Rd::new(b);
     let n = r.u64()? as usize;
     if n > MAX_IMAGE_OBJECTS {
@@ -581,10 +620,10 @@ fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let (k, a, bb, c) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
-        let data = r.bytes(if k == OBJ_ORPHAN {
-            MAX_ORPHAN_BYTES
-        } else {
-            MAX_PIPE_BYTES
+        let data = r.bytes(match k {
+            OBJ_ORPHAN => MAX_INLINE_ORPHAN.min(budget),
+            OBJ_ORPHAN_PAGES => crate::snapshot_image::MAX_BLOB,
+            _ => MAX_PIPE_BYTES,
         })?;
         let flag = |v: u64| (v <= 1).then_some(v == 1);
         out.push(match k {
@@ -613,12 +652,57 @@ fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
                 Obj::File(file_off_from(a, bb)?)
             }
             OBJ_ORPHAN if a <= 0o7777 && bb == 0 && c == 0 => {
+                budget -= data.len();
                 Obj::Orphan(Arc::new(FileData::from_bytes(data)?), a as u16)
+            }
+            OBJ_ORPHAN_PAGES if a <= 0o7777 && c == 0 => {
+                let len = usize::try_from(bb).unwrap_or(usize::MAX);
+                if len > budget {
+                    *over_quota = true;
+                    return None;
+                }
+                budget -= len;
+                Obj::Orphan(Arc::new(orphan_from_pages(data, len, bodies)?), a as u16)
             }
             _ => return None,
         });
     }
     r.done().then_some(out)
+}
+
+/// An orphan's contents from its page table (untrusted): exactly one entry
+/// per page of `len`, known bodies only, the tail past `len` zero.
+fn orphan_from_pages(
+    table: &[u8],
+    len: usize,
+    bodies: &BTreeMap<crate::cas::CasDigest, Vec<u8>>,
+) -> Option<FileData> {
+    const PG: usize = crate::snapshot_image::PAGE;
+    let mut f = FileData::new();
+    f.set_len(len)?;
+    let mut r = table;
+    for i in 0..len.div_ceil(PG) {
+        let (&tag, rest) = r.split_first()?;
+        r = rest;
+        if tag == 0 {
+            continue;
+        }
+        if tag != 1 || r.len() < 32 {
+            return None;
+        }
+        let mut d = [0u64; 4];
+        for (j, w) in d.iter_mut().enumerate() {
+            *w = u64::from_le_bytes(r[j * 8..j * 8 + 8].try_into().ok()?);
+        }
+        r = &r[32..];
+        let body = bodies.get(&crate::cas::CasDigest(d))?;
+        let n = (len - i * PG).min(PG);
+        if body[n..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        f.write_at(i * PG, &body[..n])?;
+    }
+    r.is_empty().then_some(f)
 }
 
 /// Replace `p`'s FD table and cwd from an untrusted blob. Paths are
@@ -897,7 +981,14 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
         pg.extend(by_file);
         pg.sort_unstable_by_key(|(va, _)| *va);
     }
-    img.procs[0].blobs.push(objs.finish());
+    let (ob, bodies) = objs.finish_with_bodies();
+    if ob.len() > crate::snapshot_image::MAX_BLOB {
+        return Err(-ENOMEM);
+    }
+    for (d, b) in bodies {
+        img.bodies.entry(d).or_insert(b);
+    }
+    img.procs[0].blobs.push(ob);
     img.procs[0].blobs.push(zombies_blob(&snap.zombies));
     drop(snaps);
     report_breakdown(&img);
@@ -1058,7 +1149,6 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
         }
         regs.push(regs_from_blob(&pi.blobs[0], img.v2_regs).ok_or(-EINVAL)?);
     }
-    let objs = objects_from_blob(&img.procs[0].blobs[4]).ok_or(-EINVAL)?;
     let zombies = zombies_from_blob(&img.procs[0].blobs[5], n).ok_or(-EINVAL)?;
     if zombies.iter().any(|z| vpids.insert(z.1, ()).is_some()) {
         return Err(-EINVAL);
@@ -1084,6 +1174,17 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
         }
         files.push(data);
     }
+    // Orphan payloads are bounded by the importer's free delta quota before
+    // any frame is allocated (adopting them charges it for real).
+    let u = cur.vfs.usage();
+    let mut over_quota = false;
+    let objs = objects_from_blob(
+        &img.procs[0].blobs[4],
+        &img.bodies,
+        u.max_bytes.saturating_sub(u.bytes),
+        &mut over_quota,
+    )
+    .ok_or(if over_quota { -28 } else { -EINVAL })?; // ENOSPC: as a write
     // Quotas: each address space within the importer's limit, all pages
     // within half the free frames.
     let mut need = 0u64;
@@ -1348,8 +1449,15 @@ mod tests {
         assert!(apply_threads(&mut q, &b[..b.len() - 1], 0, false).is_none());
     }
 
+    /// Objects + their bodies as an image carries them, parsed back with
+    /// an unlimited orphan budget.
+    fn objs_roundtrip(objs: ObjOut) -> Vec<Obj> {
+        let (ob, bodies) = objs.finish_with_bodies();
+        objects_from_blob(&ob, &bodies, usize::MAX, &mut false).expect("valid")
+    }
+
     #[test]
-    fn orphan_fds_export_with_payload_and_oversize_fails_cleanly() {
+    fn orphan_fds_export_as_page_bodies_any_size() {
         let mut p = ProcessContext::new(7, CowVfs::new(256 << 20));
         p.vfs.write_file("/", "/tmp/o", b"frozen").unwrap();
         let fd = p.open_path("/tmp/o", 2).unwrap();
@@ -1357,7 +1465,7 @@ mod tests {
         let snap = p.vfs.snapshot();
         let mut objs = ObjOut::default();
         let b = fds_blob(&p, &mut objs, Some(&snap)).expect("orphan exports");
-        let o = objects_from_blob(&objs.finish()).expect("valid");
+        let o = objs_roundtrip(objs);
         let mut q = ProcessContext::new(9, CowVfs::new(4096));
         apply_fds(&mut q, &b, &o).expect("imports");
         let Some(FdEntry::File { path, .. }) = &q.fds[fd] else {
@@ -1370,19 +1478,40 @@ mod tests {
         let mut tiny = ProcessContext::new(10, CowVfs::new(4));
         assert!(apply_fds(&mut tiny, &b, &o).is_none());
         assert_eq!(tiny.vfs.usage().bytes, 0);
-        // An orphan past MAX_ORPHAN_BYTES: export fails with ENOMEM (never
-        // truncates); the snapshot and the live fd are untouched.
-        let big = alloc::vec![1u8; MAX_ORPHAN_BYTES + 1];
+
+        // A 100 MiB orphan (a page pattern, a hole, a partial last page)
+        // round-trips byte-exact as deduplicated page bodies.
+        const N: usize = 100 << 20;
+        let mut big = alloc::vec![0u8; N + 123];
+        for (i, pg) in big.chunks_mut(4096).enumerate() {
+            if !(1000..2000).contains(&i) {
+                pg.fill((i % 251) as u8 | 1);
+            }
+        }
         p.vfs.write_file("/", "/tmp/big", &big).unwrap();
         let bfd = p.open_path("/tmp/big", 2).unwrap();
         p.vfs.unlink("/", "/tmp/big").unwrap();
         let snap = p.vfs.snapshot();
         let mut objs = ObjOut::default();
-        assert_eq!(fds_blob(&p, &mut objs, Some(&snap)).err(), Some(-ENOMEM));
-        let Some(FdEntry::File { path, .. }) = &p.fds[bfd] else {
+        let b = fds_blob(&p, &mut objs, Some(&snap)).expect("big orphan exports");
+        let (ob, bodies) = objs.finish_with_bodies();
+        assert!(ob.len() < (1 << 20), "table, not payload: {}", ob.len());
+        assert!(bodies.len() <= 130, "pages deduplicated: {}", bodies.len());
+        // The importer's free quota bounds it before anything is allocated.
+        let mut oq = false;
+        assert!(objects_from_blob(&ob, &bodies, N, &mut oq).is_none() && oq);
+        let o = objects_from_blob(&ob, &bodies, usize::MAX, &mut false).expect("valid");
+        let mut q = ProcessContext::new(11, CowVfs::new(256 << 20));
+        apply_fds(&mut q, &b, &o).expect("imports");
+        let Some(FdEntry::File { path, .. }) = &q.fds[bfd] else {
             panic!("file fd")
         };
-        assert_eq!(p.vfs.read_file("/", path).unwrap().len(), MAX_ORPHAN_BYTES + 1);
+        assert!(*q.vfs.read_file("/", path).unwrap() == big[..]);
+        assert_eq!(q.vfs.usage().bytes, N + 123 + 6);
+        // A forged table: unknown digest, wrong entry count.
+        let mut bad = bodies.clone();
+        bad.pop_first();
+        assert!(objects_from_blob(&ob, &bad, usize::MAX, &mut false).is_none());
     }
 
     #[test]
@@ -1398,7 +1527,7 @@ mod tests {
         let mut objs = ObjOut::default();
         let bp = fds_blob(&p, &mut objs, None).expect("exportable");
         let bc = fds_blob(&c, &mut objs, None).expect("exportable");
-        let o = objects_from_blob(&objs.finish()).expect("valid");
+        let o = objs_roundtrip(objs);
         let mut qp = ProcessContext::new(9, CowVfs::new(4096));
         let mut qc = ProcessContext::new(10, CowVfs::new(4096));
         apply_fds(&mut qp, &bp, &o).expect("valid");
@@ -1454,7 +1583,7 @@ mod tests {
         let b2 = fds_blob(&p, &mut objs, None).expect("same objects");
         let ob = objs.finish();
         assert_eq!(word(&ob, 0), 1, "one pipe, numbered once");
-        let o = objects_from_blob(&ob).expect("valid");
+        let o = objects_from_blob(&ob, &Default::default(), 0, &mut false).expect("valid");
         let mut q1 = ProcessContext::new(8, CowVfs::new(0));
         let mut q2 = ProcessContext::new(9, CowVfs::new(0));
         apply_fds(&mut q1, &b1, &o).expect("valid");
@@ -1470,7 +1599,7 @@ mod tests {
         // Forged: bad object kind, missing object, fd out of range, relative path.
         let mut bad = ob.clone();
         bad[8..16].copy_from_slice(&7u64.to_le_bytes());
-        assert!(objects_from_blob(&bad).is_none());
+        assert!(objects_from_blob(&bad, &Default::default(), 0, &mut false).is_none());
         assert!(apply_fds(&mut q1, &b1, &[]).is_none());
         let mut f = Vec::new();
         put_bytes(&mut f, b"/");
