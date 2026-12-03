@@ -57,6 +57,7 @@ for marker in \
   'scripted acceptance 20-cargo-test passed' \
   'scripted acceptance 30-cargo-vendor-test passed' \
   'scripted acceptance 40-concurrency passed' \
+  'scripted acceptance 35-cargo-proc-macro passed' \
   'scripted acceptance 45-lld-wrap passed'; do
   if ! grep -Fq "$marker" "$SERIAL_LOG"; then
     echo "Missing mandatory acceptance marker: $marker" >&2

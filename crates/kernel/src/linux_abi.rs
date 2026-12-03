@@ -2145,7 +2145,19 @@ pub fn take_current_process() -> Option<ProcessContext> {
 /// Demand-paging `#PF` handler registered with `hal::trap::set_page_fault_handler`.
 /// Faults in a single 4 KiB page from the matching `Vma` on first touch.
 pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
-    handle_page_fault_inner(cr2, err)
+    let ok = handle_page_fault_inner(cr2, err);
+    if !ok && (err & 1) != 0 {
+        if let Some(p) = CURRENT_PROC.lock().as_ref() {
+            hal::kprintln!(
+                "[pf-diag] pid={} exe={} cr2={:#x} err={:#x} protection fault",
+                p.pid,
+                p.exe,
+                cr2,
+                err
+            );
+        }
+    }
+    ok
 }
 
 fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
