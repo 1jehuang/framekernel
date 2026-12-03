@@ -677,7 +677,9 @@ mappings. Hosted code deliberately rejects nonempty copies and cannot test this.
 
 **Status: production private-context layout/preparation proofs, production
 STAR/GDT privilege-level and user-return admission proofs (see "Privilege-transition
-admission"), selected encoding models and integration tests. Actual switch/entry/exit assembly,
+admission"; `prove_star_gdt_privilege_levels` covers both the Intel RPL-forcing and
+the AMD verbatim-SS `sysretq` selector models via `sysret_selectors_amd`, the
+c8a.metal #GP(0x18) regression), selected encoding models and integration tests. Actual switch/entry/exit assembly,
 interrupt state and scheduler lifetimes remain unproved.**
 
 - Prove actual entry/exit assembly matches Rust struct layouts and ABIs, preserves
