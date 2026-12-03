@@ -16,6 +16,9 @@
 //!   proved by `hal::mm_proofs::charge_accounting_matches_model`).
 //! - fds: per-process fixed `MAX_FDS` table (`EMFILE`), so the tenant total is
 //!   bounded by `pids.max * MAX_FDS`.
+//! - kernel objects: [`ObjLedger`] (`linux_abi::KOBJS`, `fs.file-max`,
+//!   `ENFILE`): pipes, eventfds, AF_UNIX and AF_INET sockets each hold a
+//!   [`KObj`] released when the object drops.
 //! - disk delta: `vfs::CowVfs` delta quota (`ENOSPC`).
 
 /// Tenant-triggerable resource kinds charged at creation time.
@@ -155,6 +158,81 @@ impl TaskLedger {
         let ok = self.c.reset() == expected;
         self.c.set_max(max);
         ok
+    }
+}
+
+/// A tenant's open kernel objects (Linux `file-nr` / `fs.file-max`): pipes,
+/// eventfds, sockets. Lock-free so any CPU can charge. Every object holds a
+/// [`KObj`] token for its lifetime, so the charge is released exactly once
+/// when the last reference (fd, in-flight SCM_RIGHTS packet, snapshot) drops:
+/// conservation is by construction (`prove_obj_ledger_conserves`).
+pub struct ObjLedger {
+    used: core::sync::atomic::AtomicU64,
+    max: core::sync::atomic::AtomicU64,
+}
+
+impl ObjLedger {
+    pub const fn new(max: u64) -> Self {
+        Self {
+            used: core::sync::atomic::AtomicU64::new(0),
+            max: core::sync::atomic::AtomicU64::new(max),
+        }
+    }
+
+    pub fn used(&self) -> u64 {
+        self.used.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn max(&self) -> u64 {
+        self.max.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Lowering below usage only blocks new objects (cgroup semantics).
+    pub fn set_max(&self, max: u64) {
+        self.max.store(max, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Charge `n` objects about to be created, or fail with nothing charged
+    /// (`ENFILE`). Never exceeds `max`, even with concurrent chargers.
+    pub fn charge(&'static self, n: u64) -> Result<KObj, QuotaErr> {
+        use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        let max = self.max.load(Relaxed);
+        let mut cur = self.used.load(Acquire);
+        loop {
+            let next = match cur.checked_add(n) {
+                Some(v) if v <= max => v,
+                _ => return Err(QuotaErr::OverLimit),
+            };
+            match self.used.compare_exchange_weak(cur, next, AcqRel, Acquire) {
+                Ok(_) => return Ok(KObj { l: self, n }),
+                Err(now) => cur = now,
+            }
+        }
+    }
+
+    /// Charge without the limit check: re-creating objects that were already
+    /// charged when first made (snapshot thaw copies), so they stay counted.
+    pub fn charge_forced(&'static self, n: u64) -> KObj {
+        self.used.fetch_add(n, core::sync::atomic::Ordering::AcqRel);
+        KObj { l: self, n }
+    }
+}
+
+/// `n` charged kernel objects; dropping it releases them. Not `Clone`.
+pub struct KObj {
+    l: &'static ObjLedger,
+    n: u64,
+}
+
+impl Drop for KObj {
+    fn drop(&mut self) {
+        self.l.used.fetch_sub(self.n, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl core::fmt::Debug for KObj {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "KObj({})", self.n)
     }
 }
 
@@ -445,6 +523,47 @@ mod kani_proofs {
         assert!(l.teardown(g, max));
         assert_eq!(l.used(), 0);
         assert_eq!(l.max(), max);
+    }
+
+    /// Kernel-object conservation: any interleaving of up to 4 charges
+    /// (limited or forced) and drops keeps `used == sum of live tokens`; a
+    /// limited charge never succeeds past `max`; dropping every token
+    /// returns usage to its start.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_obj_ledger_conserves() {
+        static L: ObjLedger = ObjLedger::new(0);
+        L.set_max(kani::any::<u64>() % 16);
+        let mut live: [Option<KObj>; 4] = [None, None, None, None];
+        let mut sum = 0u64;
+        for i in 0..4 {
+            let n = kani::any::<u64>() % 4;
+            if kani::any() {
+                let before = L.used();
+                match L.charge(n) {
+                    Ok(t) => {
+                        assert!(L.used() <= L.max());
+                        sum += n;
+                        live[i] = Some(t);
+                    }
+                    Err(_) => assert_eq!(L.used(), before),
+                }
+            } else if kani::any() {
+                live[i] = Some(L.charge_forced(n));
+                sum += n;
+            }
+            if kani::any() {
+                let j = (kani::any::<u8>() % 4) as usize;
+                if let Some(t) = live[j].take() {
+                    sum -= t.n;
+                }
+            }
+            assert_eq!(L.used(), sum);
+        }
+        for t in live.iter_mut() {
+            t.take();
+        }
+        assert_eq!(L.used(), 0);
     }
 
     /// Teardown releases everything, whatever was charged.

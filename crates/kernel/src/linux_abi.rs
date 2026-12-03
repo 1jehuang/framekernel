@@ -179,6 +179,8 @@ const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 const EOPNOTSUPP: i64 = 95;
 const EMFILE: i64 = 24;
+/// Tenant `fs.file-max` reached (Linux: system file table full).
+const ENFILE: i64 = 23;
 const ENOTTY: i64 = 25;
 const EPIPE: i64 = 32;
 const ESPIPE: i64 = 29;
@@ -223,6 +225,8 @@ struct EventCounter {
     count: u64,
     semaphore: bool,
     nonblocking: bool,
+    /// Its `fs.file-max` charge, released when the counter drops.
+    _kobj: crate::quota::KObj,
 }
 
 /// Linux default pipe capacity (16 pages); a blocking writer waits for room.
@@ -248,6 +252,8 @@ struct PipeBuf {
     readers: alloc::sync::Weak<()>,
     read_nonblocking: bool,
     write_nonblocking: bool,
+    /// Its `fs.file-max` charge (2: a read and a write file).
+    _kobj: crate::quota::KObj,
 }
 
 const PACKET_MAX: usize = 4096;
@@ -333,6 +339,9 @@ struct Link {
     rx_eof: Arc<core::sync::atomic::AtomicBool>,
     /// The peer's `rx_eof`: set by our SHUT_WR (and the peer's SHUT_RD).
     tx_eof: Arc<core::sync::atomic::AtomicBool>,
+    /// This end's `fs.file-max` charge (set by the creating syscall; the
+    /// link lives exactly as long as the socket end).
+    kobj: Option<crate::quota::KObj>,
 }
 
 impl Link {
@@ -341,6 +350,7 @@ impl Link {
             peer,
             rx_eof: Arc::default(),
             tx_eof: Arc::default(),
+            kobj: None,
         }))
     }
 
@@ -363,11 +373,13 @@ impl Link {
             peer: a_peer,
             rx_eof: x.clone(),
             tx_eof: y.clone(),
+            kobj: None,
         };
         let b = Link {
             peer: b_peer,
             rx_eof: y,
             tx_eof: x,
+            kobj: None,
         };
         (a, b)
     }
@@ -1005,6 +1017,7 @@ impl ProcessContext {
                                     readers: Arc::downgrade(&token),
                                     read_nonblocking: o.read_nonblocking,
                                     write_nonblocking: o.write_nonblocking,
+                                    _kobj: KOBJS.charge_forced(2),
                                 }));
                                 (buf, token)
                             })
@@ -1033,9 +1046,11 @@ impl ProcessContext {
                             }
                             _ => alloc::sync::Weak::new(),
                         };
+                        let link = Link::new(peer);
+                        link.lock().kobj = Some(KOBJS.charge_forced(1));
                         FdEntry::Local(LocalSocket {
                             inbox,
-                            link: Link::new(peer),
+                            link,
                             stream: s.stream,
                             nonblocking: Arc::new(core::sync::atomic::AtomicBool::new(
                                 s.nonblocking.load(core::sync::atomic::Ordering::Relaxed),
@@ -1059,6 +1074,7 @@ impl ProcessContext {
                                     count: e.count,
                                     semaphore: e.semaphore,
                                     nonblocking: e.nonblocking,
+                                    _kobj: KOBJS.charge_forced(1),
                                 }))
                             })
                             .clone(),
@@ -1132,6 +1148,7 @@ impl ProcessContext {
 
     /// Create an in-kernel pipe pair, returning `(read_fd, write_fd)`.
     pub fn create_pipe(&mut self) -> Result<(usize, usize), i64> {
+        let kobj = KOBJS.charge(2).map_err(|_| -ENFILE)?;
         let token = Arc::new(());
         let pipe = Arc::new(SpinLock::new(PipeBuf {
             data: VecDeque::new(),
@@ -1139,6 +1156,7 @@ impl ProcessContext {
             readers: Arc::downgrade(&token),
             read_nonblocking: false,
             write_nonblocking: false,
+            _kobj: kobj,
         }));
         let rfd = self.alloc_fd(FdEntry::PipeRead(PipeReader(Arc::clone(&pipe), token)))?;
         match self.alloc_fd(FdEntry::PipeWrite(pipe)) {
@@ -1361,6 +1379,13 @@ impl ProcessContext {
     /// Write `src` at `offset` of regular file `path` through the write-back
     /// buffer, enforcing the VFS delta quota before growing. Returns the end offset.
     fn buffered_write(&mut self, path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
+        if path == FILE_MAX_PATH {
+            let s = core::str::from_utf8(src).map_err(|_| -EINVAL)?;
+            let n: u64 = s.trim().parse().map_err(|_| -EINVAL)?;
+            // The tenant may lower its own limit, never lift the ceiling.
+            KOBJS.set_max(n.min(FILE_MAX));
+            return offset.checked_add(src.len()).ok_or(-EINVAL);
+        }
         if path == PIDS_MAX_PATH {
             let n = parse_pids_max(src).ok_or(-EINVAL)?;
             // The tenant's own value; the control-plane ceiling still holds.
@@ -1412,7 +1437,7 @@ impl ProcessContext {
         user_ptr: u64,
         len: usize,
     ) -> Result<usize, i64> {
-        if path == MEMORY_MAX_PATH || path == PIDS_MAX_PATH {
+        if path == MEMORY_MAX_PATH || path == PIDS_MAX_PATH || path == FILE_MAX_PATH {
             // Control file: tiny write, parse it instead of buffering.
             let mut kbuf = [0u8; 32];
             let src = kbuf.get_mut(..len).ok_or(-EINVAL)?;
@@ -2943,10 +2968,14 @@ impl ProcessContext {
         if flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | O_CLOEXEC) != 0 {
             return -EINVAL;
         }
+        let Ok(kobj) = KOBJS.charge(1) else {
+            return -ENFILE;
+        };
         let ev = EventCounter {
             count: initval & 0xffff_ffff,
             semaphore: flags & EFD_SEMAPHORE != 0,
             nonblocking: flags & EFD_NONBLOCK != 0,
+            _kobj: kobj,
         };
         match self.alloc_fd(FdEntry::EventFd(Arc::new(SpinLock::new(ev)))) {
             Ok(fd) => {
@@ -4129,10 +4158,14 @@ impl ProcessContext {
         stream: bool,
         nonblock: bool,
     ) -> Result<(usize, usize), i64> {
+        let ka = KOBJS.charge(1).map_err(|_| -ENFILE)?;
+        let kb = KOBJS.charge(1).map_err(|_| -ENFILE)?;
         let nb = || Arc::new(core::sync::atomic::AtomicBool::new(nonblock));
         let a = Arc::new(SpinLock::new(VecDeque::new()));
         let b = Arc::new(SpinLock::new(VecDeque::new()));
         let (la, lb) = Link::pair(Arc::downgrade(&b), Arc::downgrade(&a));
+        la.lock().kobj = Some(ka);
+        lb.lock().kobj = Some(kb);
         let first = self.alloc_fd(FdEntry::Local(LocalSocket {
             inbox: a.clone(),
             link: la,
@@ -4988,6 +5021,21 @@ pub(crate) fn parse_pids_max(src: &[u8]) -> Option<u64> {
 
 /// `(pids.current, pids.max)` file text. The effective max is never above
 /// the control-plane ceiling, so it is always a number.
+/// Per-tenant ceiling on open kernel objects (`fs.file-max`).
+pub(crate) const FILE_MAX: u64 = 16384;
+pub(crate) const FILE_MAX_PATH: &str = "/proc/sys/fs/file-max";
+/// The tenant's kernel-object ledger: pipes, eventfds, AF_UNIX/AF_INET
+/// sockets hold a [`crate::quota::KObj`] for their lifetime (`ENFILE`).
+pub(crate) static KOBJS: crate::quota::ObjLedger = crate::quota::ObjLedger::new(FILE_MAX);
+
+/// `/proc/sys/fs/file-nr` (allocated, free, max) and `file-max` text.
+pub(crate) fn render_file_nr() -> (String, String) {
+    (
+        alloc::format!("{}\t0\t{}\n", KOBJS.used(), KOBJS.max()),
+        alloc::format!("{}\n", KOBJS.max()),
+    )
+}
+
 pub(crate) fn render_pids() -> (String, String) {
     let (cur, max) = tasks::pids_stats();
     (alloc::format!("{}\n", cur), alloc::format!("{}\n", max))

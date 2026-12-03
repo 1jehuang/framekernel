@@ -502,6 +502,7 @@ fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
                     readers: Arc::downgrade(&token),
                     read_nonblocking: flag(a)?,
                     write_nonblocking: flag(bb)?,
+                    _kobj: crate::linux_abi::KOBJS.charge_forced(2),
                 }));
                 Obj::Pipe(buf, token)
             }
@@ -511,6 +512,7 @@ fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
                     count: a,
                     semaphore: flag(bb)?,
                     nonblocking: flag(c)?,
+                    _kobj: crate::linux_abi::KOBJS.charge_forced(1),
                 })))
             }
             _ => return None,

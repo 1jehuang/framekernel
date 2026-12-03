@@ -193,9 +193,14 @@ impl ProcessContext {
         if !matches!(kind, 1 | 2 | 5) {
             return -94; // ESOCKTNOSUPPORT
         }
+        let Ok(kobj) = super::KOBJS.charge(1) else {
+            return -super::ENFILE;
+        };
+        let link = Link::new(alloc::sync::Weak::new());
+        link.lock().kobj = Some(kobj);
         let sock = LocalSocket {
             inbox: Arc::new(SpinLock::new(VecDeque::new())),
-            link: Link::new(alloc::sync::Weak::new()),
+            link,
             stream: kind == 1,
             nonblocking: Arc::new(AtomicBool::new(ty & SOCK_NONBLOCK != 0)),
             unix: Some(UnixMeta::new(kind)),
@@ -443,10 +448,17 @@ impl ProcessContext {
                 *server_meta.name.lock() = Some(name.clone());
                 *server_meta.peer_name.lock() = m.name.lock().clone();
                 let server_inbox: Arc<Inbox> = Arc::new(SpinLock::new(VecDeque::new()));
-                let (client_link, server_link) =
+                let (mut client_link, mut server_link) =
                     Link::pair_raw(Arc::downgrade(&server_inbox), Arc::downgrade(&sock.inbox));
                 // Every descriptor copy shares `link`, so all of them connect.
-                *sock.link.lock() = client_link;
+                // The client keeps its own charge; the pending server end is
+                // charged now (bounded by the listener backlog).
+                {
+                    let mut cl = sock.link.lock();
+                    client_link.kobj = cl.kobj.take();
+                    *cl = client_link;
+                }
+                server_link.kobj = Some(super::KOBJS.charge_forced(1));
                 let server = LocalSocket {
                     inbox: server_inbox,
                     link: Arc::new(SpinLock::new(server_link)),
