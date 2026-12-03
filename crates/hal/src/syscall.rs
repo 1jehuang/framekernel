@@ -223,6 +223,11 @@ pub enum SyscallAction {
     Return(i64),
     /// Switch the active Ring 3 thread to `UserRegs` (including `RSP` and `FS.base`) before `sysretq`.
     SwitchThread(UserRegs),
+    /// Switch to another task: load `pml4` into CR3 (a live user root that
+    /// shares the kernel half), then resume `regs` exactly like `SwitchThread`
+    /// (GPRs, RSP, FS.base and the full XSAVE image in `regs.fx_state`). The
+    /// outgoing task's state is captured by `current_user_regs()` beforehand.
+    SwitchTask { regs: UserRegs, pml4: u64 },
     /// Terminate the current user task and return `exit_code` to the kernel caller.
     Exit(i32),
 }
@@ -264,6 +269,8 @@ pub(crate) enum SysretPlan {
     Sysret {
         rax: i64,
         switch: Option<(u64, u64)>,
+        /// New CR3 root for a `SwitchTask`, loaded before `sysretq`.
+        cr3: Option<u64>,
     },
     /// Unwind to `enter_user_mode` with this exit code; never execute `sysretq`.
     Exit(i32),
@@ -290,6 +297,7 @@ pub(crate) fn plan_sysret(
             SysretPlan::Sysret {
                 rax: ret,
                 switch: None,
+                cr3: None,
             }
         }
         SyscallAction::SwitchThread(next) => {
@@ -321,6 +329,17 @@ pub(crate) fn plan_sysret(
             SysretPlan::Sysret {
                 rax: next.rax as i64,
                 switch: Some((ret.rsp, ret.fs_base)),
+                cr3: None,
+            }
+        }
+        SyscallAction::SwitchTask { regs, pml4 } => {
+            match plan_sysret(frame, fx, SyscallAction::SwitchThread(regs)) {
+                SysretPlan::Sysret { rax, switch, .. } => SysretPlan::Sysret {
+                    rax,
+                    switch,
+                    cr3: Some(pml4),
+                },
+                exit => exit,
             }
         }
         SyscallAction::Exit(code) => SysretPlan::Exit(code),
@@ -627,7 +646,10 @@ pub(crate) mod x86_64 {
         // SAFETY: SWITCH_FX is only touched on this CPU's syscall path.
         let switch_fx = unsafe { &mut *(&raw mut SWITCH_FX) };
         match plan_sysret(frame, switch_fx, handler(args)) {
-            SysretPlan::Sysret { rax, switch } => {
+            SysretPlan::Sysret { rax, switch, cr3 } => {
+                if let Some(root) = cr3 {
+                    crate::paging::switch_pml4(root);
+                }
                 if let Some((rsp, fs_base)) = switch {
                     load_live_fx(switch_fx);
                     // SAFETY: plan_sysret admitted RSP <= USER_MAX and a canonical
@@ -1199,6 +1221,43 @@ mod tests {
         assert_eq!(regs.rsp, 0);
         assert_eq!(regs.fs_base, 0);
     }
+
+    #[test]
+    fn switch_task_plans_cr3_and_rejects_bad_images() {
+        // SAFETY: SyscallFrame is plain u64 fields; all-zero is valid.
+        let frame0: SyscallFrame = unsafe { core::mem::zeroed() };
+        let mut regs = UserRegs::default();
+        regs.rcx = 0x40_1000;
+        regs.rsp = 0x7fff_0000;
+        regs.rax = 7;
+        regs.r12 = 0x1234;
+        regs.fx_state.bytes[200] = 0xab;
+        let (mut f, mut fx) = (frame0, FxState::new());
+        match plan_sysret(
+            &mut f,
+            &mut fx,
+            SyscallAction::SwitchTask { regs, pml4: 0x5000 },
+        ) {
+            SysretPlan::Sysret { rax, switch, cr3 } => {
+                assert_eq!(
+                    (rax, switch, cr3),
+                    (7, Some((0x7fff_0000, 0)), Some(0x5000))
+                );
+                assert_eq!((f.rcx, f.r12, fx.bytes[200]), (0x40_1000, 0x1234, 0xab));
+            }
+            SysretPlan::Exit(_) => panic!("valid image rejected"),
+        }
+        regs.rcx = 1 << 63;
+        let (mut f, mut fx) = (frame0, FxState::new());
+        assert!(matches!(
+            plan_sysret(
+                &mut f,
+                &mut fx,
+                SyscallAction::SwitchTask { regs, pml4: 0x5000 }
+            ),
+            SysretPlan::Exit(REJECTED_RETURN_EXIT)
+        ));
+    }
 }
 
 #[cfg(kani)]
@@ -1246,15 +1305,27 @@ mod proofs {
         let mut fx = FxState::new();
         let fx_before = fx.bytes[0];
         let next = any_user_regs();
-        let action = match kani::any::<u8>() % 3 {
+        let action = match kani::any::<u8>() % 4 {
             0 => SyscallAction::Return(kani::any()),
             1 => SyscallAction::SwitchThread(next),
+            2 => SyscallAction::SwitchTask {
+                regs: next,
+                pml4: kani::any(),
+            },
             _ => SyscallAction::Exit(kani::any()),
         };
         let plan = plan_sysret(&mut frame, &mut fx, action);
         match plan {
-            SysretPlan::Sysret { rax, switch } => {
+            SysretPlan::Sysret { rax, switch, cr3 } => {
                 assert!(frame.rcx < USER_MAX);
+                match action {
+                    SyscallAction::SwitchTask { pml4, .. } => assert_eq!(cr3, Some(pml4)),
+                    _ => assert!(cr3.is_none()),
+                }
+                let action = match action {
+                    SyscallAction::SwitchTask { regs, .. } => SyscallAction::SwitchThread(regs),
+                    a => a,
+                };
                 assert!(frame.r11 & RFLAGS_IF != 0);
                 assert!(frame.r11 & (RFLAGS_IOPL | RFLAGS_NT | RFLAGS_VM) == 0);
                 match action {
@@ -1286,7 +1357,7 @@ mod proofs {
                         assert!(fx.bytes[0] == n.fx_state.bytes[0]);
                         assert!(fx.bytes[511] == n.fx_state.bytes[511]);
                     }
-                    SyscallAction::Exit(_) => unreachable!(),
+                    SyscallAction::Exit(_) | SyscallAction::SwitchTask { .. } => unreachable!(),
                 }
             }
             SysretPlan::Exit(code) => {
@@ -1301,7 +1372,7 @@ mod proofs {
                         assert!(before.rcx >= USER_MAX);
                         assert_eq!(code, REJECTED_RETURN_EXIT);
                     }
-                    SyscallAction::SwitchThread(n) => {
+                    SyscallAction::SwitchThread(n) | SyscallAction::SwitchTask { regs: n, .. } => {
                         assert!(n.rcx >= USER_MAX || n.rsp > USER_MAX || n.fs_base >= USER_MAX);
                         assert_eq!(code, REJECTED_RETURN_EXIT);
                     }
