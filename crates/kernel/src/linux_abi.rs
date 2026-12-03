@@ -910,14 +910,23 @@ impl ProcessContext {
             4096
         };
         let len = (count as usize).min(cap);
+        let t0 = crate::stats::now();
         self.fault_in_range(buf_ptr, len);
+        let t1 = crate::stats::now();
         let mut kbuf = alloc::vec![0u8; len];
         if let Err(e) = uaccess::copy_from_user(buf_ptr, &mut kbuf) {
             return e;
         }
-        self.write_fd(fd as usize, &kbuf)
+        let t2 = crate::stats::now();
+        let r = self
+            .write_fd(fd as usize, &kbuf)
             .map(|n| n as i64)
-            .unwrap_or_else(|e| e)
+            .unwrap_or_else(|e| e);
+        let t3 = crate::stats::now();
+        crate::stats::add(crate::stats::Ctr::TFaultIn, t1 - t0);
+        crate::stats::add(crate::stats::Ctr::TCopyIn, t2 - t1);
+        crate::stats::add(crate::stats::Ctr::TBufWrite, t3 - t2);
+        r
     }
 
     fn sys_lseek(&mut self, fd: usize, offset: i64, whence: u32) -> i64 {

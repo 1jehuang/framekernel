@@ -58,8 +58,11 @@ pub enum Ctr {
     WriteBytes,
     ConsoleBytes,
     PipeBytes,
+    TFaultIn,
+    TCopyIn,
+    TBufWrite,
 }
-const NCTR: usize = 11;
+const NCTR: usize = 14;
 const CTR_NAMES: [&str; NCTR] = [
     "zero_bytes",
     "copy_bytes",
@@ -72,6 +75,9 @@ const CTR_NAMES: [&str; NCTR] = [
     "write_bytes",
     "console_bytes",
     "pipe_bytes",
+    "t_faultin",
+    "t_copyin",
+    "t_bwrite",
 ];
 static CTR: [AtomicU64; NCTR] = [const { AtomicU64::new(0) }; NCTR];
 
