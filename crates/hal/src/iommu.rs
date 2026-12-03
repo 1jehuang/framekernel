@@ -145,13 +145,6 @@ pub const fn decode_amd_dte_intr(q2: u64) -> Option<(u64, u8)> {
     Some((q2 & DTE_IRT_MASK, ((q2 >> DTE_INTTABLEN_SHIFT) & 0xf) as u8))
 }
 
-/// AMD-Vi basic-format (32-bit) IRTE: RemapEn, fixed delivery, physical
-/// destination mode, `vector` to xAPIC `dest`.
-#[inline]
-pub const fn amd_irte(vector: u8, dest: u8) -> u32 {
-    1 | (dest as u32) << 8 | (vector as u32) << 16
-}
-
 /// Byte offset of `devid`'s 32-byte entry in a device table of `entries`
 /// entries, or `None` if out of range.
 #[inline]
@@ -1455,64 +1448,6 @@ mod hw {
             + st.amd.iter().flatten().filter(|u| u.irt != 0).count()
     }
 
-    /// Route one MSI from attached `dev` to `vector` on xAPIC `dest`, returning
-    /// the `(address, data)` the device must emit. VT-d with IR: a
-    /// source-validated IRTE at a per-device handle plus a remappable-format
-    /// message. AMD-Vi: a private IRT for this DeviceID (the shared deny-all
-    /// table stays for every other device), message data = index 0. No IOMMU
-    /// or no IR: the compatibility-format message.
-    pub(super) fn msi_route(
-        dev: &PciDevice,
-        vector: u8,
-        dest: u8,
-    ) -> Result<(u32, u32), &'static str> {
-        let compat = (0xFEE0_0000 | (dest as u32) << 12, vector as u32);
-        let mut st = STATE.lock();
-        if st.phase != Phase::Active {
-            return Ok(compat);
-        }
-        let sid = source_id(dev.bus, dev.dev, dev.func);
-        let slot = st
-            .attached
-            .iter()
-            .position(|a| a.is_some_and(|a| a.sid == sid))
-            .ok_or("IOMMU: MSI route for unattached device")?;
-        let a = st.attached[slot].ok_or("IOMMU: unit gone")?;
-        match st.kind {
-            Kind::Vtd => {
-                let u = st.units[a.unit].ok_or("IOMMU: unit gone")?;
-                if u.irt == 0 {
-                    return Ok(compat);
-                }
-                // One handle per attached device (slot + 1 < IRT_ENTRIES).
-                let handle = slot as u16 + 1;
-                let (lo, hi) = vtd_irte(vector, dest, sid);
-                let e = u.irt + handle as u64 * 16;
-                mem_w64(e, 0);
-                core::sync::atomic::fence(Ordering::SeqCst);
-                mem_w64(e + 8, hi);
-                core::sync::atomic::fence(Ordering::SeqCst);
-                mem_w64(e, lo);
-                qi_submit(&u, &[QI_IEC_GLOBAL])?;
-                Ok(vtd_msi_remappable(handle))
-            }
-            Kind::Amd => {
-                let u = st.amd[a.unit].ok_or("IOMMU: unit gone")?;
-                let Some(off) = amd_dte_offset(sid, u.entries()) else {
-                    return Err("IOMMU: DeviceID beyond AMD-Vi device table");
-                };
-                let irt = st.space.alloc_table().map_err(DmaError::as_str)?;
-                mem_w32(irt, amd_irte(vector, dest));
-                core::sync::atomic::fence(Ordering::SeqCst);
-                mem_w64(u.dt + off + 16, amd_dte_intr(irt, AMD_IRT_LEN_LOG2));
-                amd_inv_dte(&u, sid)?;
-                amd_submit(&u, [sid as u32, 5 << 28, 0, 0])?;
-                amd_sync(&u)?;
-                Ok((0xFEE0_0000 | (dest as u32) << 12, 0))
-            }
-        }
-    }
-
     pub(super) fn translates(dev: &PciDevice) -> bool {
         let st = STATE.lock();
         st.phase == Phase::Active && find(&st, source_id(dev.bus, dev.dev, dev.func)).is_some()
@@ -1572,16 +1507,6 @@ pub fn attach(dev: &PciDevice) -> Result<bool, &'static str> {
         let _ = dev;
         Ok(false)
     }
-}
-
-/// MSI `(address, data)` delivering `vector` to xAPIC `dest` from attached
-/// `dev`, installing a source-validated remapping entry when interrupt
-/// remapping is on (see `hw::msi_route`).
-pub fn msi_route(dev: &PciDevice, vector: u8, dest: u8) -> Result<(u32, u32), &'static str> {
-    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    return hw::msi_route(dev, vector, dest);
-    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
-    Ok((0xFEE0_0000 | (dest as u32) << 12, vector as u32))
 }
 
 /// Grant `frame` to `dev`'s domain (IOVA = physical address). No-op without an IOMMU.

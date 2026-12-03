@@ -215,7 +215,11 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     let tp = now_ns();
     // pids.max: the whole thawed tree (members and frozen zombies) is
     // charged up front, all or nothing; a failed clone refunds it.
-    let ntasks = 1 + snap.members.len() as u64 + snap.zombies.len() as u64;
+    let ntasks = 1
+        + snap.members.len() as u64
+        + snap.zombies.len() as u64
+        + extra_threads(&snap.proc)
+        + snap.members.iter().map(|m| extra_threads(&m.proc)).sum::<u64>();
     if s.pids.try_charge(ntasks).is_err() {
         return SyscallAction::Return(-EAGAIN);
     }

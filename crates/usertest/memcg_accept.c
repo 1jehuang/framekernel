@@ -8,6 +8,7 @@
  * test skips. */
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,37 @@ static long read_long(const char *name) {
     char buf[64];
     if (read_text(name, buf, sizeof buf)) return -1;
     return strtol(buf, NULL, 10);
+}
+
+static void *gate_thread(void *arg) {
+    char c;
+    (void)read(*(int *)arg, &c, 1);
+    return NULL;
+}
+
+static void *nop_thread(void *arg) { return arg; }
+
+/* Fork up to `depth` levels, 4 children each, until fork fails; every task
+ * reaps its children. Returns 0 iff a fork failed only with EAGAIN and
+ * pids.current never exceeded pids.max. */
+static int bomb(int depth) {
+    pid_t kids[4];
+    int n = 0, bad = 0;
+    if (read_long(CG "pids.current") > read_long(CG "pids.max")) return 1;
+    for (; depth > 0 && n < 4; n++) {
+        pid_t k = fork();
+        if (k == 0) _exit(bomb(depth - 1));
+        if (k < 0) {
+            bad |= errno != EAGAIN;
+            break;
+        }
+        kids[n] = k;
+    }
+    for (int i = 0; i < n; i++) {
+        int st;
+        if (waitpid(kids[i], &st, 0) != kids[i] || !WIFEXITED(st) || WEXITSTATUS(st)) bad = 1;
+    }
+    return bad;
 }
 
 /* write(2) result of `text` into memory.max: 0 or -errno. */
@@ -222,6 +254,44 @@ int main(int argc, char **argv) {
         pid = fork();
         if (pid == 0) _exit(0);
         CHECK(40, pid > 0 && waitpid(pid, &st, 0) == pid);
+
+        /* Threads are tasks: CLONE_THREAD is charged and an exited thread
+         * releases its charge (200 spawn/join cycles under a limit of 2). */
+        fd = open(CG "pids.max", O_WRONLY);
+        snprintf(buf, sizeof buf, "%ld\n", base + 2);
+        CHECK(41, fd >= 0 && write(fd, buf, strlen(buf)) == (ssize_t)strlen(buf));
+        close(fd);
+        CHECK(42, pipe(gate) == 0);
+        pthread_t th[3];
+        CHECK(43, pthread_create(&th[0], NULL, gate_thread, &gate[0]) == 0);
+        CHECK(43, pthread_create(&th[1], NULL, gate_thread, &gate[0]) == 0);
+        CHECK(44, pthread_create(&th[2], NULL, gate_thread, &gate[0]) == EAGAIN);
+        CHECK(45, read_long(CG "pids.current") == base + 2);
+        close(gate[1]);
+        CHECK(46, pthread_join(th[0], NULL) == 0 && pthread_join(th[1], NULL) == 0);
+        close(gate[0]);
+        for (int i = 0; i < 200; i++) {
+            pthread_t t;
+            CHECK(47, pthread_create(&t, NULL, nop_thread, NULL) == 0);
+            CHECK(47, pthread_join(t, NULL) == 0);
+        }
+        CHECK(48, read_long(CG "pids.current") == base);
+
+        /* Fork bomb: every task forks until EAGAIN; the tenant stays at
+         * pids.max and everything is released once the tree is reaped. */
+        fd = open(CG "pids.max", O_WRONLY);
+        snprintf(buf, sizeof buf, "%ld\n", base + 64);
+        CHECK(49, fd >= 0 && write(fd, buf, strlen(buf)) == (ssize_t)strlen(buf));
+        close(fd);
+        pid = fork();
+        CHECK(50, pid >= 0);
+        if (pid == 0) _exit(bomb(6));
+        CHECK(51, waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        CHECK(52, read_long(CG "pids.current") == base);
+        fd = open(CG "pids.max", O_WRONLY);
+        CHECK(54, fd >= 0 && write(fd, "max\n", 4) == 4);
+        close(fd);
+        printf("memcg_accept: pids.max fork/thread/fork-bomb charging ok\n");
     }
     printf("memcg_accept: memory.max OOM kill (fault, read, write, quota), uncharge, parsing ok (oom_kill=%ld)\n",
            oom_kills());

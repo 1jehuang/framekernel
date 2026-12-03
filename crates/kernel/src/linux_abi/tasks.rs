@@ -82,6 +82,25 @@ pub(super) struct Sched {
     pids: crate::quota::Counter,
 }
 
+/// Session teardowns whose `pids` charge did not match the tasks left.
+pub static PIDS_AUDIT_MISMATCH: AtomicU64 = AtomicU64::new(0);
+
+/// Session end: check the `pids` charge equals the `expected` tasks still
+/// alive (leak/double-release audit), then release it all and restore the
+/// default limit.
+fn pids_teardown(s: &mut Sched, expected: u64) {
+    if s.pids.used() != expected {
+        PIDS_AUDIT_MISMATCH.fetch_add(1, Ordering::Relaxed);
+        hal::kprintln!(
+            "[pids] audit mismatch: charged={} tasks={}",
+            s.pids.used(),
+            expected
+        );
+    }
+    s.pids.reset();
+    s.pids.set_max(PIDS_MAX);
+}
+
 /// Default per-session (tenant) `pids.max`.
 pub(super) const PIDS_MAX: u64 = 4096;
 
@@ -89,6 +108,21 @@ pub(super) const PIDS_MAX: u64 = 4096;
 pub(super) fn pids_stats() -> (u64, u64) {
     let s = SCHED.lock();
     (s.pids.used(), s.pids.max())
+}
+
+/// Charge `n` tasks (`CLONE_THREAD`) to this session's `pids.max`.
+pub(super) fn charge_pids(n: u64) -> bool {
+    SCHED.lock().pids.try_charge(n).is_ok()
+}
+
+/// Release `n` tasks (an exited thread) from this session's `pids`.
+pub(super) fn uncharge_pids(n: u64) {
+    SCHED.lock().pids.uncharge(n);
+}
+
+/// Threads of `p` besides its main task, each charged to `pids`.
+pub(super) fn extra_threads(p: &ProcessContext) -> u64 {
+    p.threads.threads.len().saturating_sub(1) as u64
 }
 
 /// Set this session's `pids.max` (lowering below usage only blocks forks).
@@ -273,21 +307,6 @@ pub(super) fn with_session<R>(f: impl FnOnce(&mut ProcessContext, &mut Sched) ->
 /// preemption tick plus margin).
 const IDLE_SPIN_NS: u64 = 5_000_000;
 
-/// CPU 0 `hlt` wakeups in the idle loop: the idle wakeup rate the NIC-IRQ
-/// acceptance bounds.
-static IDLE_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// CPU 0 idle-loop busy-spin iterations (a deadline under one tick away,
-/// e.g. the 1 ms NIC poll): idle CPU burned instead of halted.
-static IDLE_SPINS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-pub(crate) fn idle_spins() -> u64 {
-    IDLE_SPINS.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-pub(crate) fn idle_wakes() -> u64 {
-    IDLE_WAKES.load(core::sync::atomic::Ordering::Relaxed)
-}
-
 /// Pick the next runnable task, idling (spinning to the earliest deadline)
 /// when only sleepers remain. A full deadlock spuriously wakes everyone, so a
 /// genuinely stuck workload spins like a hung Linux one instead of panicking.
@@ -297,37 +316,14 @@ fn pick(s: &mut Sched) -> i64 {
         if let Some(k) = s.rq.pick_next(now) {
             return k.0;
         }
-        // A NIC completion interrupt (which woke the `hlt` below) makes the
-        // I/O waiters runnable again so they re-poll the socket stack.
-        if hal::trap::take_device_irq() {
-            s.rq.wake(IO);
-            continue;
-        }
         match s.rq.next_deadline() {
             Some(d) => {
                 // HLT through whole ticks; spin only the sub-tick remainder
                 // so short sleeps stay precise.
-                let irqs = hal::trap::device_irqs();
                 while now_ns() < d {
                     if d - now_ns() <= IDLE_SPIN_NS || !hal::trap::idle_until_interrupt() {
                         core::hint::spin_loop();
-                        IDLE_SPINS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    } else {
-                        IDLE_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                     }
-                    // Stop idling as soon as a NIC interrupt arrived.
-                    if hal::trap::device_irqs() != irqs {
-                        break;
-                    }
-                }
-            }
-            // With interrupt-driven NIC completions, I/O waiters with no timed
-            // deadline are not a deadlock: the next frame wakes them.
-            None if hal::trap::net_irq_live() => {
-                if hal::trap::idle_until_interrupt() {
-                    IDLE_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                } else {
-                    s.rq.wake_all();
                 }
             }
             None => {
@@ -793,6 +789,8 @@ pub(super) fn exec_replace(
         let _ = paging::destroy_user_pml4(old.task.pml4);
     }
     old.close_all_fds();
+    // execve kills every other thread (Linux de_thread): release them.
+    s.pids.uncharge(extra_threads(&old));
     new.task.parent = old.task.parent;
     new.task.ns = old.task.ns;
     new.vpid = old.vpid;
@@ -838,6 +836,9 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         return SyscallAction::Exit(status);
     };
     if s.root.is_none() {
+        // A session that never forked: only the root's own threads can be
+        // charged. Audit and release them like a full teardown.
+        pids_teardown(&mut s, extra_threads(cur));
         return SyscallAction::Exit(status);
     }
     cur.flush_wbuf();
@@ -848,6 +849,17 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         // Session over: Linux would reparent survivors to init; the kernel
         // caller owns this session, so tear every remaining task down.
         let base = s.base;
+        // Leak audit (P3.2): every pids charge must belong to a task still
+        // here: a parked task and its threads, an unreaped zombie, or the
+        // root's own extra threads. Teardown then releases all of it.
+        let expected = s
+            .parked
+            .values()
+            .map(|p| 1 + extra_threads(&p.proc))
+            .sum::<u64>()
+            + s.zombies.len() as u64
+            + extra_threads(cur);
+        pids_teardown(&mut s, expected);
         let parked = core::mem::take(&mut s.parked);
         for (_, mut p) in parked {
             p.proc.close_all_fds();
@@ -912,6 +924,9 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     s.rq.wake(IO);
     let next = pick(&mut s);
     let mut dead = g.take().expect("current");
+    // Its other threads die with it (the main task stays charged as a
+    // zombie until reaped).
+    s.pids.uncharge(extra_threads(&dead));
     let mut n = s.parked.remove(&next).expect("runnable task is parked");
     let ns = dead.task.ns;
     ns_put(&mut s, ns);
@@ -1029,6 +1044,7 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
         return Some(0);
     }
     let mut p = s.parked.remove(&pid).expect("checked");
+    s.pids.uncharge(extra_threads(&p.proc));
     ns_put(&mut s, p.proc.task.ns);
     p.proc.close_all_fds();
     release_vfork(&mut s, &mut p.proc);

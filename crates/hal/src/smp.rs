@@ -166,11 +166,6 @@ mod imp {
         AP_LAPIC.store(lapic_base, Ordering::Release);
         X2APIC_BSP.store(crate::lapic::is_x2apic(), Ordering::Release);
         crate::tlb::register_cpu(0, lapic_base);
-        // The BSP must pick the XSAVE mode before any AP replays it: an AP
-        // woken earlier keeps CR4.OSXSAVE clear, and the first XSAVEC in a
-        // context switch on that AP raises #UD. Idempotent with the later
-        // call from `syscall::init`.
-        crate::xstate::init_cpu(true);
         crate::percpu::init_cpu(0, true);
         // Kernel GS invariant on the BSP before any AP can send it an NMI.
         crate::syscall::x86_64::install_entry_cpu();

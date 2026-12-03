@@ -969,21 +969,9 @@ impl Ena {
         // driver polls); the device only sees a programmed, enabled table, which
         // c8a.metal's ENA may require before CREATE_SQ (status 6 otherwise).
         // Real, deliverable MSI-X like Linux: vectors 0 (admin/AENQ) and 1 (IO
-        // pair 0) target this CPU's LAPIC at DEVICE_IRQ_VECTOR, routed through
-        // a source-validated interrupt-remapping entry when IR is on, and are
-        // unmasked. Completions are still polled (1 ms NIC poll fallback):
-        // the ENA IO-queue interrupt unmask doorbell is not driven yet.
-        let dest = (crate::lapic::current_apic_id() & 0xff) as u8;
-        let (msi_addr, msi_data) =
-            crate::iommu::msi_route(&info.pci, crate::lapic::DEVICE_IRQ_VECTOR, dest).unwrap_or_else(
-                |e| {
-                    crate::kprintln!("[rust-kernel] ENA: MSI-X remap failed ({e}); compat message");
-                    (
-                        0xFEE0_0000 | (dest as u32) << 12,
-                        crate::lapic::DEVICE_IRQ_VECTOR as u32,
-                    )
-                },
-            );
+        // pair 0) target this CPU's LAPIC at DEVICE_IRQ_VECTOR (an EOI-only
+        // handler) and are unmasked; the driver still polls completions.
+        let msi_addr = 0xFEE0_0000u32 | (crate::lapic::current_apic_id() & 0xff) << 12;
         if let Some((table, n)) = crate::pci::msix_table(&info.pci) {
             for v in 0..n.min(2) as u64 {
                 let e = table + 16 * v;
@@ -991,7 +979,7 @@ impl Ena {
                 // MSI-X table BAR window (BIR/offset from its capability); MSI-X
                 // table entries are four aligned dwords.
                 unsafe {
-                    for (i, val) in [msi_addr, 0, msi_data, 0]
+                    for (i, val) in [msi_addr, 0, crate::lapic::DEVICE_IRQ_VECTOR as u32, 0]
                         .into_iter()
                         .enumerate()
                     {

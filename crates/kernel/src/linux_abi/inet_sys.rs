@@ -40,40 +40,17 @@ pub(crate) fn external_dns() -> Option<[u8; 4]> {
     *EXT_DNS.lock()
 }
 
-/// NIC polling period while sockets wait on the external interface and the
-/// NIC has no live completion interrupt (ENA today, or MSI setup failed).
+/// NIC polling period while sockets wait on the external interface.
 const NIC_POLL_NS: u64 = 1_000_000;
 
-/// A deadline for I/O waits while external sockets exist. With a live NIC
-/// MSI (`hal::trap::net_irq_live`), frames wake the idle CPU and the only
-/// timed wakeup is smoltcp's own next timer (`poll_at`). Otherwise frames
-/// raise no wakeup, so the waiter retries (and polls the NIC) every
-/// millisecond. A contended stack lock always falls back to the 1 ms poll.
+/// A deadline for I/O waits while external sockets exist: NIC frames raise
+/// no wakeup, so the waiter retries (and polls the NIC) every millisecond.
 pub(super) fn nic_poll_deadline() -> Option<u64> {
-    let Some(mut g) = STACK.try_lock() else {
-        NIC_POLL_ARMS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        return Some(tasks::now_ns() + NIC_POLL_NS);
+    let busy = match STACK.try_lock() {
+        Some(g) => g.as_ref().is_some_and(|st| st.ext_active()),
+        None => true,
     };
-    let st = g.as_mut()?;
-    if !st.ext_active() {
-        return None;
-    }
-    if hal::trap::net_irq_live() {
-        let floor = tasks::now_ns() + NIC_POLL_NS;
-        return st
-            .ext_poll_at_ms()
-            .map(|ms| ms.saturating_mul(1_000_000).max(floor));
-    }
-    NIC_POLL_ARMS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    Some(tasks::now_ns() + NIC_POLL_NS)
-}
-
-/// Fallback 1 ms NIC poll deadlines handed to I/O waiters (0 while the NIC
-/// is interrupt-driven and the stack lock is uncontended).
-static NIC_POLL_ARMS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-pub(crate) fn nic_poll_arms() -> u64 {
-    NIC_POLL_ARMS.load(core::sync::atomic::Ordering::Relaxed)
+    busy.then(|| tasks::now_ns() + NIC_POLL_NS)
 }
 
 /// One open AF_INET socket (shared by its duplicated descriptors).

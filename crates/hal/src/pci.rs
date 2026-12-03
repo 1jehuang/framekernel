@@ -127,60 +127,6 @@ pub(crate) fn enable_msix_masked_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) 
     None
 }
 
-/// Program and enable plain MSI (capability 0x05) with one message
-/// `(addr, data)`, single vector (MME = 0), and disable legacy INTx. Returns
-/// false if the function has no MSI capability.
-pub(crate) fn enable_msi_with<C: ConfigSpace>(
-    c: &mut C,
-    d: &PciDevice,
-    addr: u32,
-    data: u16,
-) -> bool {
-    let cmd = c.read(d.bus, d.dev, d.func, 0x04);
-    if (cmd >> 16) & 0x10 == 0 {
-        return false;
-    }
-    let mut ptr = (c.read(d.bus, d.dev, d.func, 0x34) & 0xFC) as u8;
-    for _ in 0..48 {
-        if ptr < 0x40 {
-            return false;
-        }
-        let hdr = c.read(d.bus, d.dev, d.func, ptr);
-        if hdr & 0xFF == 0x05 {
-            let is64 = (hdr >> 16) & 0x80 != 0;
-            // Disabled while programming: Enable off, MME = 0.
-            c.write(d.bus, d.dev, d.func, ptr, hdr & !(0x0071 << 16));
-            c.write(d.bus, d.dev, d.func, ptr.wrapping_add(4), addr);
-            let data_off = if is64 {
-                c.write(d.bus, d.dev, d.func, ptr.wrapping_add(8), 0);
-                12
-            } else {
-                8
-            };
-            let old = c.read(d.bus, d.dev, d.func, ptr.wrapping_add(data_off));
-            c.write(
-                d.bus,
-                d.dev,
-                d.func,
-                ptr.wrapping_add(data_off),
-                (old & 0xFFFF_0000) | data as u32,
-            );
-            // INTx Disable (command bit 10), then MSI Enable.
-            c.write(d.bus, d.dev, d.func, 0x04, (cmd & 0xFFFF) | (1 << 10));
-            c.write(
-                d.bus,
-                d.dev,
-                d.func,
-                ptr,
-                (hdr & !(0x0070 << 16)) | (0x0001 << 16),
-            );
-            return true;
-        }
-        ptr = ((hdr >> 8) & 0xFC) as u8;
-    }
-    false
-}
-
 /// Locate the MSI-X capability: (config offset, table size, table BIR, table offset).
 fn msix_cap_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> Option<(u8, u16, u8, u32)> {
     if (c.read(d.bus, d.dev, d.func, 0x04) >> 16) & 0x10 == 0 {
@@ -376,10 +322,6 @@ mod x86_64 {
         msix_unmask_function_with(&mut Ports, d)
     }
 
-    pub fn enable_msi(d: &PciDevice, addr: u32, data: u16) -> bool {
-        enable_msi_with(&mut Ports, d, addr, data)
-    }
-
     /// Scan all 256 segment-0 buses and fill `out` with endpoint devices the
     /// kernel can drive. AWS `.metal` hosts put NVMe/ENA behind root ports on
     /// high bus numbers and expose hundreds of CPU uncore functions, so bridges
@@ -486,19 +428,6 @@ pub fn bar_base(d: &PciDevice, bir: u8) -> Option<u64> {
     {
         let _ = (d, bir);
         None
-    }
-}
-
-/// Program and enable single-vector MSI with `(addr, data)`; INTx off.
-pub fn enable_msi(d: &PciDevice, addr: u32, data: u16) -> bool {
-    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    {
-        x86_64::enable_msi(d, addr, data)
-    }
-    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
-    {
-        let _ = (d, addr, data);
-        false
     }
 }
 
@@ -725,31 +654,6 @@ mod tests {
         c.0[(0x10 + 8) / 4] = 0; // unassigned BAR
         c.0[(0x10 + 12) / 4] = 0;
         assert_eq!(msix_table_with(&mut c, &d), None);
-    }
-
-    /// MSI programming: 64-bit cap gets addr/upper=0/data at +12, MME cleared,
-    /// Enable set, INTx disabled; 32-bit cap puts data at +8; no cap -> false.
-    #[test]
-    fn msi_enable_programs_message() {
-        let mut c = Cfg([0; 64]);
-        c.0[1] = 0x0010_0006;
-        c.0[0x34 / 4] = 0x50;
-        c.0[0x50 / 4] = 0x00A0_0005; // MSI, 64-bit, MME=2 (must be cleared), next 0
-        c.0[0x5C / 4] = 0xBEEF_0000;
-        let d = PciDevice::EMPTY;
-        assert!(enable_msi_with(&mut c, &d, 0xFEE0_1000, 0x00F5));
-        assert_eq!(c.0[0x54 / 4], 0xFEE0_1000);
-        assert_eq!(c.0[0x58 / 4], 0);
-        assert_eq!(c.0[0x5C / 4], 0xBEEF_00F5);
-        assert_eq!(c.0[0x50 / 4] >> 16, 0x0081);
-        assert_ne!(c.0[1] & (1 << 10), 0);
-        c.0[1] = 0x0010_0006; // status is RW1C; the mock does not keep it
-        c.0[0x50 / 4] = 0x0000_0005; // 32-bit
-        assert!(enable_msi_with(&mut c, &d, 0xFEE0_0000, 0x22));
-        assert_eq!(c.0[0x58 / 4] & 0xFFFF, 0x22);
-        c.0[1] = 0x0010_0006;
-        c.0[0x50 / 4] = 0x0000_0011; // MSI-X only
-        assert!(!enable_msi_with(&mut c, &d, 0xFEE0_0000, 0x22));
     }
 
     #[test]

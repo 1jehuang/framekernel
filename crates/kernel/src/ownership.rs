@@ -22,26 +22,6 @@ pub fn may_reach(caller: Owner, target: Owner) -> bool {
     caller.ns == 0 || target.ns == caller.ns || target.parent == caller.pid
 }
 
-/// Fork/exec fd inheritance over a copied table: on `exec`, every
-/// `O_CLOEXEC` slot is closed and its flag cleared; `keep` runs once for
-/// every entry that stays open (e.g. to take a pipe writer reference).
-/// Production code: `ProcessContext::inherit_fds`.
-pub fn inherit_fd_table<T>(
-    fds: &mut [Option<T>],
-    cloexec: &mut [bool],
-    exec: bool,
-    mut keep: impl FnMut(&T),
-) {
-    for fd in 0..fds.len().min(cloexec.len()) {
-        if exec && cloexec[fd] {
-            fds[fd] = None;
-            cloexec[fd] = false;
-        } else if let Some(e) = &fds[fd] {
-            keep(e);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,17 +54,6 @@ mod tests {
         assert!(may_reach(a, a_child));
         assert!(!may_reach(b, a_child));
     }
-
-    #[test]
-    fn exec_closes_cloexec_only() {
-        let mut fds = [Some(1), Some(2), None, Some(4)];
-        let mut ce = [true, false, true, false];
-        let mut kept = 0;
-        inherit_fd_table(&mut fds, &mut ce, true, |_| kept += 1);
-        assert_eq!(fds, [None, Some(2), None, Some(4)]);
-        assert_eq!(ce, [false; 4]);
-        assert_eq!(kept, 2);
-    }
 }
 
 #[allow(unexpected_cfgs)]
@@ -112,30 +81,5 @@ mod kani_proofs {
         if t.ns == 0 && t.parent != c.pid {
             assert!(!may_reach(c, t));
         }
-    }
-
-    /// Proof (P1.3): after exec no `O_CLOEXEC` fd survives and no flag is
-    /// stale; non-CLOEXEC fds and all fds across plain fork are unchanged;
-    /// `keep` runs exactly once per surviving open fd.
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn prove_fd_inherit_respects_cloexec() {
-        let orig: [Option<u8>; 4] = kani::any();
-        let oce: [bool; 4] = kani::any();
-        let exec: bool = kani::any();
-        let (mut fds, mut ce) = (orig, oce);
-        let mut kept = 0usize;
-        inherit_fd_table(&mut fds, &mut ce, exec, |_| kept += 1);
-        let mut want = 0usize;
-        for i in 0..4 {
-            if exec && oce[i] {
-                assert!(fds[i].is_none() && !ce[i]);
-            } else {
-                assert_eq!(fds[i], orig[i]);
-                assert_eq!(ce[i], oce[i]);
-                want += orig[i].is_some() as usize;
-            }
-        }
-        assert_eq!(kept, want);
     }
 }

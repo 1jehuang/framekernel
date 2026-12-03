@@ -934,11 +934,14 @@ impl ProcessContext {
     fn inherit_fds(&mut self, parent: &Self, exec: bool) {
         self.fds = parent.fds.clone();
         self.fd_cloexec = parent.fd_cloexec;
-        crate::ownership::inherit_fd_table(&mut self.fds, &mut self.fd_cloexec, exec, |e| {
-            if let FdEntry::PipeWrite(pipe) = e {
+        for fd in 0..self.fds.len() {
+            if exec && self.fd_cloexec[fd] {
+                self.fds[fd] = None;
+                self.fd_cloexec[fd] = false;
+            } else if let Some(FdEntry::PipeWrite(pipe)) = &self.fds[fd] {
                 pipe.lock().writers += 1;
             }
-        });
+        }
     }
 
     /// Snapshot thaw of a process tree: give the clones private copies of the
@@ -4702,9 +4705,8 @@ mod tasks;
 mod unix_sys;
 pub(crate) use inet_sys::attach_external as attach_external_nic;
 pub(crate) use inet_sys::external_dns;
-pub(crate) use inet_sys::nic_poll_arms;
-pub(crate) use tasks::{idle_spins, idle_wakes};
 pub use tasks::{preempt_hook, sched_counters};
+pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
 
 /// The process running on each CPU (SMP: indexed by `hal::percpu::cpu_id`).
 static CURRENT_PROCS: [SpinLock<Option<ProcessContext>>; hal::percpu::MAX_CPUS] =
@@ -5503,6 +5505,12 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                 proc.wake_parked(tid_addr, usize::MAX);
             }
             if let Some(next) = proc.runnable.pop_front() {
+                // The exiting thread is gone: drop its table entry and its
+                // pids charge (the table no longer grows per spawned thread).
+                let dead = proc.active_tid;
+                if proc.threads.threads.remove(&dead).is_some() {
+                    tasks::uncharge_pids(1);
+                }
                 proc.active_tid = next.tid;
                 proc.sig_blocked = next.sig_blocked;
                 proc.thread_pending = next.sig_pending;
@@ -6250,6 +6258,10 @@ fn queue_clone_thread(
         let Some(proc) = guard.as_mut() else {
             return SyscallAction::Return(-ENOSYS);
         };
+        // Threads are tasks: charged to pids.max before creation.
+        if !tasks::charge_pids(1) {
+            return SyscallAction::Return(-EAGAIN);
+        }
         // Globally unique: a tid never equals another process's pid.
         let tid = proc
             .threads

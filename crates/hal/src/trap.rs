@@ -390,7 +390,6 @@ pub(crate) mod x86_64 {
             "push r10",
             "push r11",
             "lea rdi, [rsp + 9*8]",
-            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             "pop r11",
             "pop r10",
@@ -479,7 +478,6 @@ pub(crate) mod x86_64 {
             "push r9",
             "push r10",
             "push r11",
-            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             "pop r11",
             "pop r10",
@@ -521,14 +519,6 @@ pub(crate) mod x86_64 {
     }
 
     extern "sysv64" fn device_irq_handler() {
-        let icr = super::DEVICE_IRQ_ACK.load(Ordering::Acquire);
-        if icr != 0 {
-            // SAFETY: `icr` was registered by a NIC driver as its own mapped
-            // interrupt-cause register (read-to-clear, side effect intended).
-            unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(icr) as *const u32) };
-        }
-        super::DEVICE_IRQS.fetch_add(1, Ordering::Relaxed);
-        super::DEVICE_IRQ_PENDING.store(true, Ordering::Release);
         crate::lapic::eoi();
     }
 
@@ -552,7 +542,6 @@ pub(crate) mod x86_64 {
             "push r9",
             "push r10",
             "push r11",
-            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             "pop r11",
             "pop r10",
@@ -588,7 +577,6 @@ pub(crate) mod x86_64 {
             "push r9",
             "push r10",
             "push r11",
-            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             "pop r11",
             "pop r10",
@@ -621,7 +609,6 @@ pub(crate) mod x86_64 {
             "push r9",
             "push r10",
             "push r11",
-            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             "pop r11",
             "pop r10",
@@ -708,9 +695,6 @@ pub(crate) mod x86_64 {
             "pop rax",
             "pop rdi", // error code (always 0)
             "mov rsi, rsp",
-            // Noreturn handler: realign for SysV (RSP is 8 mod 16 after `pop rdi`).
-            "and rsp, -16",
-            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             handler = sym handle_double_fault,
             smap = sym crate::uaccess::SMAP_ACTIVE,
@@ -749,9 +733,6 @@ pub(crate) mod x86_64 {
             "90:",
             "pop rdi", // error code
             "mov rsi, rsp",
-            // Noreturn handler: realign for SysV (RSP is 8 mod 16 after `pop rdi`).
-            "and rsp, -16",
-            "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             handler = sym handle_general_protection,
             smap = sym crate::uaccess::SMAP_ACTIVE,
@@ -1227,43 +1208,6 @@ pub fn idle_until_interrupt() -> bool {
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     false
-}
-
-/// Device MSI/MSI-X deliveries on `DEVICE_IRQ_VECTOR` since boot.
-static DEVICE_IRQS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// Set by the device IRQ handler, consumed by the scheduler's idle loop.
-static DEVICE_IRQ_PENDING: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-/// Physical address of a read-to-clear interrupt cause register the handler
-/// reads to re-arm the device (e1000 ICR); 0 = none.
-static DEVICE_IRQ_ACK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// Register a NIC's read-to-clear cause register (hal drivers only).
-pub(crate) fn set_device_irq_ack(phys: u64) {
-    DEVICE_IRQ_ACK.store(phys, core::sync::atomic::Ordering::Release);
-}
-
-/// True once the external NIC's RX/TX completions raise a live MSI, so I/O
-/// waiters may sleep until an interrupt instead of polling.
-static NET_IRQ_LIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn set_net_irq_live(live: bool) {
-    NET_IRQ_LIVE.store(live, core::sync::atomic::Ordering::Release);
-}
-
-/// Whether NIC completions are interrupt-driven (see `set_net_irq_live`).
-pub fn net_irq_live() -> bool {
-    NET_IRQ_LIVE.load(core::sync::atomic::Ordering::Acquire)
-}
-
-/// Total device interrupts delivered.
-pub fn device_irqs() -> u64 {
-    DEVICE_IRQS.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-/// Consume the "a device interrupt arrived" flag (idle-loop wakeups).
-pub fn take_device_irq() -> bool {
-    DEVICE_IRQ_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel)
 }
 
 /// LAPIC MMIO base recorded by the last timer setup (0xFEE0_0000 default).

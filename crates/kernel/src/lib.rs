@@ -224,10 +224,8 @@ fn e1000_external_http_test(dev: &hal::pci::PciDevice) {
             );
             assert!(status.contains(" 200 "), "external HTTP GET was not 200");
         }
-        // Only the net scripts serve 10.0.2.2:18080; a plain boot with QEMU's
-        // default NIC must not die here. The net scripts require "NET ok".
-        Err(e) => kprintln!(
-            "[rust-kernel] NET probe: external HTTP GET failed: {} (tx_pkts={} rx_pkts={}); continuing",
+        Err(e) => panic!(
+            "external HTTP GET failed: {} (tx_pkts={} rx_pkts={})",
             e,
             nic.hw().tx_packets(),
             nic.hw().rx_packets()
@@ -1579,43 +1577,6 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         kprintln!("[rust-kernel] NET curl {url} exit status={status}");
                         assert_eq!(status, 0, "guest curl {url} failed");
                     }
-                    // Idle with an external socket open: curl waits ~2 s on an
-                    // unreachable LAN peer. Interrupt-driven NIC completions
-                    // must leave CPU 0 halted (no 1 ms poll deadlines, no
-                    // idle busy-spin) for the whole wait. The 4 ms
-                    // scheduler tick is armed as in production, so idle
-                    // `hlt` is possible and the bound is about wakeups.
-                    let (p0, w0, s0) = (
-                        linux_abi::nic_poll_arms(),
-                        linux_abi::idle_wakes(),
-                        linux_abi::idle_spins(),
-                    );
-                    hal::syscall::set_preempt_hook(Some(linux_abi::preempt_hook));
-                    hal::trap::start_preempt_timer(hal::trap::lapic_base(), 250_000);
-                    let t0 = crate::clock::tsc_to_ns(hal::rng::rdtsc());
-                    let (_, status) = run_build_fixture(
-                        cproc.vfs.fork(),
-                        120,
-                        "/bin/curl",
-                        &[
-                            "/bin/curl",
-                            "-sS",
-                            "--max-time",
-                            "2",
-                            "http://10.0.2.99:18080/",
-                        ],
-                    );
-                    let ms = (crate::clock::tsc_to_ns(hal::rng::rdtsc()) - t0) / 1_000_000;
-                    hal::trap::stop_preempt_timer();
-                    hal::syscall::set_preempt_hook(None);
-                    kprintln!(
-                        "[rust-kernel] NET idle: irq_live={} device_irqs={} over {ms} ms with an open socket: nic_1ms_polls={} hlt_wakes={} idle_spins={} (curl status={status})",
-                        hal::trap::net_irq_live(),
-                        hal::trap::device_irqs(),
-                        linux_abi::nic_poll_arms() - p0,
-                        linux_abi::idle_wakes() - w0,
-                        linux_abi::idle_spins() - s0,
-                    );
                 }
                 if cproc.vfs.read_file("/", "/bin/memcg_accept").is_ok() {
                     // Launch the tenant under a control-plane quota (the parent
@@ -1969,6 +1930,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
 
     stats::print_summary();
     stats::print_verdicts();
+    let pids_bad = linux_abi::PIDS_AUDIT_MISMATCH.load(core::sync::atomic::Ordering::Relaxed);
+    kprintln!("[rust-kernel] P3.2 pids teardown audit: {pids_bad} mismatched sessions");
+    assert_eq!(pids_bad, 0, "pids charge leaked or double-released");
     let (nmis, user_nmis) = hal::trap::nmi_counts();
     kprintln!("[rust-kernel] P0.5 NMI totals: {nmis} taken, {user_nmis} in Ring 3");
     let (win, at_entry, bad, none) = hal::trap::nmi_gs_counts();
