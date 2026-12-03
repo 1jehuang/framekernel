@@ -680,9 +680,9 @@ pub(crate) mod x86_64 {
             return false;
         };
         for d in 0..MAX_ENTRY_DEPTH {
-            crate::kstack::register_ap_guard(stack.addr + (d * ENTRY_STACK_BYTES) as u64);
+            crate::kstack::register_ap_guard(stack.addr() + (d * ENTRY_STACK_BYTES) as u64);
         }
-        PENDING_AP_STACK.store(crate::phys::p2v(stack.addr), Ordering::Release);
+        PENDING_AP_STACK.store(crate::phys::p2v(stack.addr()), Ordering::Release);
         core::mem::forget(stack);
         true
     }

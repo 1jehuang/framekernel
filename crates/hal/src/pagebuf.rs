@@ -41,7 +41,7 @@ impl PageBuf {
     #[inline]
     pub fn phys(&self) -> u64 {
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-        return self.frame.addr;
+        return self.frame.addr();
         #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
         0
     }
@@ -54,7 +54,7 @@ impl PageBuf {
         // `phys::ptr` returns its direct-map alias, valid for LEN bytes. The
         // shared borrow of `self` forbids concurrent `as_mut_slice`.
         unsafe {
-            core::slice::from_raw_parts(crate::phys::ptr::<u8>(self.frame.addr) as *const u8, LEN)
+            core::slice::from_raw_parts(crate::phys::ptr::<u8>(self.frame.addr()) as *const u8, LEN)
         }
         #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
         &self.bytes[..]
@@ -65,7 +65,7 @@ impl PageBuf {
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
         // SAFETY: as in `as_slice`; `&mut self` guarantees unique access.
         unsafe {
-            core::slice::from_raw_parts_mut(crate::phys::ptr::<u8>(self.frame.addr), LEN)
+            core::slice::from_raw_parts_mut(crate::phys::ptr::<u8>(self.frame.addr()), LEN)
         }
         #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
         &mut self.bytes[..]
@@ -82,7 +82,10 @@ impl PageBuf {
 impl Drop for PageBuf {
     fn drop(&mut self) {
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-        crate::mm::dealloc_frame(crate::mm::PhysFrame::from_raw(self.frame.addr));
+        crate::mm::dealloc_frame(core::mem::replace(
+            &mut self.frame,
+            crate::mm::PhysFrame::placeholder(),
+        ));
     }
 }
 

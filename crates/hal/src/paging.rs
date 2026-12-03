@@ -200,11 +200,11 @@ mod x86_64 {
         unsafe {
             core::ptr::copy_nonoverlapping(
                 crate::phys::ptr::<u8>(old_pml4) as *const u8,
-                crate::phys::ptr::<u8>(new_frame.addr),
+                crate::phys::ptr::<u8>(new_frame.addr()),
                 PAGE_SIZE as usize,
             );
             // Reserve PML4 slot 1 (0x0000_0080_0000_0000..0x0000_0100_0000_0000) cleanly for Ring 3.
-            *(crate::phys::ptr::<u64>(new_frame.addr)).add(1) = 0;
+            *(crate::phys::ptr::<u64>(new_frame.addr())).add(1) = 0;
             // Kernel direct map: point slots 256..510 at the same (just split)
             // tables as identity slots 0..254, supervisor-only, so the alias
             // has the firmware's memory types and shares every later change
@@ -214,7 +214,7 @@ mod x86_64 {
             // above, so its alias (phys 512 GiB..1 TiB) keeps the firmware
             // entry. Slot 255 is not mirrored: slot 511 stays free for kernel
             // scratch mappings (`phys::KERNEL_SCRATCH_BASE`).
-            let root = crate::phys::ptr::<u64>(new_frame.addr);
+            let root = crate::phys::ptr::<u64>(new_frame.addr());
             for i in 0..crate::phys::KERNEL_HALF_SLOT - 1 {
                 let e = root.add(i).read_volatile();
                 let hi = root.add(crate::phys::KERNEL_HALF_SLOT + i);
@@ -222,10 +222,10 @@ mod x86_64 {
                     hi.write_volatile(e & !FLAG_USER);
                 }
             }
-            crate::tlb::set_kernel_root(new_frame.addr);
-            write_cr3(new_frame.addr);
+            crate::tlb::set_kernel_root(new_frame.addr());
+            write_cr3(new_frame.addr());
         }
-        install_stack_guards(new_frame.addr);
+        install_stack_guards(new_frame.addr());
         // Drop the firmware identity map (PML4[0]) from the kernel root: the
         // kernel runs, and addresses memory, only through the kernel half
         // since `highhalf::enter`, and the APs were started (the only user of
@@ -236,7 +236,7 @@ mod x86_64 {
         let high = crate::highhalf::running_high();
         if high {
             // SAFETY: the live kernel root; nothing translates through slot 0.
-            unsafe { crate::phys::ptr::<u64>(new_frame.addr).write_volatile(0) };
+            unsafe { crate::phys::ptr::<u64>(new_frame.addr()).write_volatile(0) };
             assert!(crate::tlb::flush_all_cpus(), "identity map TLB shootdown");
         }
         // install_stack_guards ended with an all-CPU shootdown; every AP adopts
@@ -245,8 +245,8 @@ mod x86_64 {
         crate::phys::enable_direct_map();
         // The low identity map is gone from every root.
         assert!(
-            (translate(new_frame.addr).is_none() || !high)
-                && translate(crate::phys::p2v(new_frame.addr)) == Some(new_frame.addr),
+            (translate(new_frame.addr()).is_none() || !high)
+                && translate(crate::phys::p2v(new_frame.addr())) == Some(new_frame.addr()),
             "kernel root reachable only through the direct map"
         );
         // The AP trampoline page (and all of low memory) is unmapped: user
@@ -263,13 +263,17 @@ mod x86_64 {
         let pcid = enable_pcid(true);
         crate::kprintln!(
             "[rust-kernel] PCID: {} (cpuid.1:ecx.pcid={} invpcid={} cr3[11:0]={:#x})",
-            if pcid { "on (per-root NOFLUSH CR3 switches)" } else { "off" },
+            if pcid {
+                "on (per-root NOFLUSH CR3 switches)"
+            } else {
+                "off"
+            },
             core::arch::x86_64::__cpuid(1).ecx >> 17 & 1,
             core::arch::x86_64::__cpuid_count(7, 0).ebx >> 10 & 1,
             raw_cr3() & 0xfff
         );
         crate::boottime::mark(crate::boottime::Phase::Paging);
-        new_frame.addr
+        new_frame.addr()
     }
 
     /// Unmap the guard page below every kernel syscall and IST stack in the
@@ -358,9 +362,9 @@ mod x86_64 {
             let frame = mm::alloc_frame()?;
             // SAFETY: newly allocated frame is exclusively ours; zero it before linking.
             unsafe {
-                core::ptr::write_bytes(crate::phys::ptr::<u8>(frame.addr), 0, PAGE_SIZE as usize)
+                core::ptr::write_bytes(crate::phys::ptr::<u8>(frame.addr()), 0, PAGE_SIZE as usize)
             };
-            Some(frame.addr)
+            Some(frame.addr())
         }
     }
 
@@ -376,9 +380,9 @@ mod x86_64 {
             return;
         }
         if entry & FLAG_SHARED == 0 {
-            mm::dealloc_frame(PhysFrame::from_raw(entry & ADDR_MASK));
+            mm::dealloc_frame(PhysFrame::from_cleared_leaf(entry & ADDR_MASK));
         } else {
-            mm::shared_dec(mm::SharedFrame::from_raw(entry & ADDR_MASK));
+            mm::shared_dec(mm::SharedFrame::from_shared_leaf(entry & ADDR_MASK));
         }
     }
 
@@ -397,11 +401,11 @@ mod x86_64 {
         }
         // P2.4: a DMA-pinned frame never becomes user-reachable (dmaguard).
         if flags.0 & FLAG_USER != 0
-            && crate::dmaguard::claim_user(frame.addr) == crate::dmaguard::Claim::Conflict
+            && crate::dmaguard::claim_user(frame.addr()) == crate::dmaguard::Claim::Conflict
         {
             return Err("user mapping of a DMA-pinned frame");
         }
-        let old = walk::map_4k_in(&mut ActiveTables, read_cr3(), vaddr, frame.addr, flags)?;
+        let old = walk::map_4k_in(&mut ActiveTables, read_cr3(), vaddr, frame.addr(), flags)?;
         // x86 never caches a non-present translation (SDM 4.10.2.3), and a fresh
         // intermediate table only replaced a non-present parent: filling a hole
         // needs no invalidation, so demand faults never IPI other CPUs.
@@ -418,7 +422,7 @@ mod x86_64 {
     pub fn map_4k(vaddr: u64, frame: PhysFrame, flags: PageFlags) -> Result<(), &'static str> {
         match map_4k_borrowed(vaddr, &frame, flags) {
             Ok(old) => {
-                if old & ADDR_MASK != frame.addr {
+                if old & ADDR_MASK != frame.addr() {
                     release_leaf(old);
                 }
                 Ok(())
@@ -446,7 +450,7 @@ mod x86_64 {
             return Err("serialized child mappings are immutable");
         }
         if flags.0 & FLAG_USER != 0
-            && crate::dmaguard::claim_user(frame.addr) == crate::dmaguard::Claim::Conflict
+            && crate::dmaguard::claim_user(frame.addr()) == crate::dmaguard::Claim::Conflict
         {
             return Err("user mapping of a DMA-pinned frame");
         }
@@ -457,7 +461,7 @@ mod x86_64 {
             &mut ActiveTables,
             read_cr3(),
             vaddr,
-            frame.addr,
+            frame.addr(),
             flags,
             FLAG_SHARED,
         ) {
@@ -484,11 +488,11 @@ mod x86_64 {
         match super::reclaim_leaf(e, flush_tlb(vaddr)) {
             super::Reclaim::Leak => None,
             super::Reclaim::Shared(a) => {
-                let f = mm::SharedFrame::from_raw(a);
+                let f = mm::SharedFrame::from_shared_leaf(a);
                 mm::shared_dec(f);
                 Some(Unmapped::Shared(f))
             }
-            super::Reclaim::Owned(a) => Some(Unmapped::Owned(PhysFrame::from_raw(a))),
+            super::Reclaim::Owned(a) => Some(Unmapped::Owned(PhysFrame::from_cleared_leaf(a))),
         }
     }
 
@@ -524,12 +528,12 @@ mod x86_64 {
                 if level > 1 && e & FLAG_HUGE == 0 {
                     free_level(e & ADDR_MASK, level - 1);
                 } else if level == 1 && e & FLAG_SHARED == 0 {
-                    mm::dealloc_frame(PhysFrame::from_raw(e & ADDR_MASK));
+                    mm::dealloc_frame(PhysFrame::from_cleared_leaf(e & ADDR_MASK));
                 } else if level == 1 {
-                    mm::shared_dec(mm::SharedFrame::from_raw(e & ADDR_MASK));
+                    mm::shared_dec(mm::SharedFrame::from_shared_leaf(e & ADDR_MASK));
                 }
             }
-            mm::dealloc_frame(PhysFrame::from_raw(table));
+            mm::dealloc_frame(PhysFrame::from_cleared_leaf(table));
         }
         // Every CPU dropped all PCIDs' entries above: the PCID may be reused.
         pcid::TABLE.release(root);
@@ -545,7 +549,7 @@ mod x86_64 {
                 free_level(e & ADDR_MASK, 3);
             }
         }
-        mm::dealloc_frame(PhysFrame::from_raw(root));
+        mm::dealloc_frame(PhysFrame::from_cleared_leaf(root));
         Ok(())
     }
 
@@ -587,8 +591,10 @@ mod x86_64 {
             for &(_, e) in &cleared[..n] {
                 match super::reclaim_leaf(e, ok) {
                     super::Reclaim::Leak => {}
-                    super::Reclaim::Owned(a) => free(PhysFrame::from_raw(a)),
-                    super::Reclaim::Shared(a) => mm::shared_dec(mm::SharedFrame::from_raw(a)),
+                    super::Reclaim::Owned(a) => free(PhysFrame::from_cleared_leaf(a)),
+                    super::Reclaim::Shared(a) => {
+                        mm::shared_dec(mm::SharedFrame::from_shared_leaf(a))
+                    }
                 }
             }
         }
@@ -708,7 +714,7 @@ mod x86_64 {
                 for &(va, e, broken) in &touched[..n] {
                     if broken {
                         // The leaf's reference keeps the frame live for the copy.
-                        let f = mm::SharedFrame::from_raw(e & ADDR_MASK);
+                        let f = mm::SharedFrame::from_shared_leaf(e & ADDR_MASK);
                         break_share(va, f);
                         mm::shared_dec(f);
                     }
@@ -776,26 +782,34 @@ mod x86_64 {
         }
 
         map_4k_borrowed(test_vaddr, &frame, PageFlags::KERNEL_RW)?;
-        if translate(test_vaddr) != Some(frame.addr) {
+        if translate(test_vaddr) != Some(frame.addr()) {
             return Err("translate() mismatch after map_4k");
         }
 
         for (addr, candidate, flags) in [
-            (test_vaddr ^ (1 << 48), frame.alias(), PageFlags::KERNEL_RW),
+            (
+                test_vaddr ^ (1 << 48),
+                PhysFrame::forged_for_selftest(frame.addr()),
+                PageFlags::KERNEL_RW,
+            ),
             (
                 test_vaddr,
-                frame.alias(),
+                PhysFrame::forged_for_selftest(frame.addr()),
                 PageFlags(PageFlags::KERNEL_RW.0 | 0x1000),
             ),
-            (test_vaddr, frame.alias(), PageFlags::USER_RO),
             (
                 test_vaddr,
-                PhysFrame::from_raw(frame.addr | 1),
+                PhysFrame::forged_for_selftest(frame.addr()),
+                PageFlags::USER_RO,
+            ),
+            (
+                test_vaddr,
+                PhysFrame::forged_for_selftest(frame.addr() | 1),
                 PageFlags::KERNEL_RW,
             ),
         ] {
             if map_4k_borrowed(addr, &candidate, flags).is_ok()
-                || translate(test_vaddr) != Some(frame.addr)
+                || translate(test_vaddr) != Some(frame.addr())
             {
                 return Err("malformed mapping accepted or changed existing leaf");
             }
@@ -803,7 +817,7 @@ mod x86_64 {
         let noncanonical_alias = test_vaddr ^ (1 << 48);
         if translate(noncanonical_alias).is_some()
             || unmap_4k(noncanonical_alias).is_some()
-            || translate(test_vaddr) != Some(frame.addr)
+            || translate(test_vaddr) != Some(frame.addr())
         {
             return Err("noncanonical lookup/unmap aliased live leaf");
         }
@@ -852,7 +866,7 @@ mod x86_64 {
         // physical frames in the identity-mapped region.
         unsafe {
             let src = crate::phys::ptr::<u64>(cur_pml4) as *const u64;
-            let dst = crate::phys::ptr::<u64>(new_frame.addr);
+            let dst = crate::phys::ptr::<u64>(new_frame.addr());
             core::ptr::write_bytes(dst, 0, 512);
             // Share the kernel-half direct map (slots 256..511) and slot 0,
             // which is empty once the kernel runs from the kernel half (only
@@ -863,8 +877,8 @@ mod x86_64 {
         }
         // A fresh frame cannot still own a PCID: `destroy_user_pml4` releases
         // it before freeing the root, and leaked roots are never reissued.
-        pcid::TABLE.assign(new_frame.addr);
-        Some(new_frame.addr)
+        pcid::TABLE.assign(new_frame.addr());
+        Some(new_frame.addr())
     }
 
     /// Switch the active CPU address space to `pml4_phys`. A root with an
@@ -873,7 +887,11 @@ mod x86_64 {
     pub fn switch_pml4(pml4_phys: u64) {
         let root = pml4_phys & ADDR_MASK;
         let on = pcide();
-        let p = if on { pcid::TABLE.lookup(root).unwrap_or(0) } else { 0 };
+        let p = if on {
+            pcid::TABLE.lookup(root).unwrap_or(0)
+        } else {
+            0
+        };
         // SAFETY: `root` is a valid 4 KiB-aligned PML4 frame sharing the
         // kernel half; PCID bits and NOFLUSH are set only with CR4.PCIDE=1
         // and p <= MAX_KPCID.
@@ -883,8 +901,7 @@ mod x86_64 {
     }
 
     const CR4_PCIDE: u64 = 1 << 17;
-    static PCID_WANTED: core::sync::atomic::AtomicBool =
-        core::sync::atomic::AtomicBool::new(false);
+    static PCID_WANTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
     #[inline]
     fn read_cr4() -> u64 {
@@ -929,7 +946,7 @@ mod x86_64 {
         fn alloc_zero(&mut self) -> Result<u64, &'static str> {
             let f = mm::alloc_frame().ok_or("OOM cloning address space")?;
             mm::zero_frame(&f);
-            Ok(f.addr)
+            Ok(f.addr())
         }
         fn alloc_leaf(&mut self) -> Result<u64, &'static str> {
             let f = mm::alloc_frame_charged().map_err(|e| match e {
@@ -937,7 +954,7 @@ mod x86_64 {
                 mm::ChargeErr::NoMemory => "OOM cloning address space",
             })?;
             mm::zero_frame(&f);
-            Ok(f.addr)
+            Ok(f.addr())
         }
         fn entry(&self, table: u64, index: usize) -> u64 {
             // SAFETY: the private walker supplies a live identity-mapped table and index < 512.
@@ -972,13 +989,13 @@ mod x86_64 {
             }
         }
         fn free(&mut self, frame: u64) {
-            mm::dealloc_frame(PhysFrame::from_raw(frame));
+            mm::dealloc_frame(PhysFrame::from_cleared_leaf(frame));
         }
         fn share(&mut self, frame: u64) -> bool {
-            mm::shared_inc(mm::SharedFrame::from_raw(frame))
+            mm::shared_inc(mm::SharedFrame::from_shared_leaf(frame))
         }
         fn unshare(&mut self, frame: u64) {
-            mm::shared_dec(mm::SharedFrame::from_raw(frame));
+            mm::shared_dec(mm::SharedFrame::from_shared_leaf(frame));
         }
     }
 }

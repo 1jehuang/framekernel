@@ -771,7 +771,7 @@ pub const fn io_slot_offset(counter: u16, entry: usize) -> usize {
 
 #[inline]
 fn buf_addr(frames: &[PhysFrame; BUF_FRAMES], i: usize) -> u64 {
-    frames[i / BUFS_PER_FRAME].addr + ((i % BUFS_PER_FRAME) * BUF_SIZE) as u64
+    frames[i / BUFS_PER_FRAME].addr() + ((i % BUFS_PER_FRAME) * BUF_SIZE) as u64
 }
 
 /// Live polled ENA NIC with one TX and one RX host-placement queue.
@@ -830,7 +830,7 @@ impl Ena {
     fn rd(&mut self, reg: usize) -> u32 {
         self.mmio_seq = self.mmio_seq.wrapping_add(1);
         let seq = self.mmio_seq;
-        let resp = crate::phys::ptr::<u32>(self.mmio_resp.addr);
+        let resp = crate::phys::ptr::<u32>(self.mmio_resp.addr());
         // SAFETY: `mmio_resp` is a driver-owned zeroed DMA frame; we write the 8-byte
         // response slot at its start before handing the request to the device.
         unsafe { core::ptr::write_volatile(resp, (seq.wrapping_add(0xdead) as u32) & 0xffff) };
@@ -866,7 +866,7 @@ impl Ena {
         unsafe {
             core::ptr::copy_nonoverlapping(
                 data.as_ptr(),
-                crate::phys::ptr::<u8>((frame.addr as usize + off) as u64),
+                crate::phys::ptr::<u8>((frame.addr() as usize + off) as u64),
                 data.len(),
             );
         }
@@ -878,7 +878,7 @@ impl Ena {
         // the device updates completion entries via DMA.
         unsafe {
             core::ptr::read_volatile(crate::phys::ptr::<[u8; N]>(
-                (frame.addr as usize + off) as u64,
+                (frame.addr() as usize + off) as u64,
             ))
         }
     }
@@ -1011,8 +1011,8 @@ impl Ena {
             }
             crate::pci::msix_unmask_function(&info.pci);
         }
-        let mut tx_bufs = core::array::from_fn(|_| PhysFrame::from_raw(0));
-        let mut rx_bufs = core::array::from_fn(|_| PhysFrame::from_raw(0));
+        let mut tx_bufs = core::array::from_fn(|_| PhysFrame::placeholder());
+        let mut rx_bufs = core::array::from_fn(|_| PhysFrame::placeholder());
         for f in tx_bufs.iter_mut().chain(rx_bufs.iter_mut()) {
             *f = Self::alloc(&info.pci)?;
         }
@@ -1052,16 +1052,16 @@ impl Ena {
         };
 
         // Readless MMIO response buffer.
-        nic.wr(REG_MMIO_RESP_LO, nic.mmio_resp.addr as u32);
-        nic.wr(REG_MMIO_RESP_HI, (nic.mmio_resp.addr >> 32) as u32);
+        nic.wr(REG_MMIO_RESP_LO, nic.mmio_resp.addr() as u32);
+        nic.wr(REG_MMIO_RESP_HI, (nic.mmio_resp.addr() >> 32) as u32);
 
         // Device reset (ena_com_dev_reset).
         if nic.rd(REG_DEV_STS) & DEV_STS_READY == 0 {
             return Err("ENA device not ready before reset");
         }
         nic.wr(REG_DEV_CTL, DEV_CTL_RESET | (RESET_REASON_NORMAL << 28));
-        nic.wr(REG_MMIO_RESP_LO, nic.mmio_resp.addr as u32);
-        nic.wr(REG_MMIO_RESP_HI, (nic.mmio_resp.addr >> 32) as u32);
+        nic.wr(REG_MMIO_RESP_LO, nic.mmio_resp.addr() as u32);
+        nic.wr(REG_MMIO_RESP_HI, (nic.mmio_resp.addr() >> 32) as u32);
         nic.wait_sts(DEV_STS_RESET_IN_PROGRESS, true)?;
         nic.wr(REG_DEV_CTL, 0);
         nic.wait_sts(DEV_STS_RESET_IN_PROGRESS, false)?;
@@ -1069,14 +1069,14 @@ impl Ena {
 
         // Admin queues (ena_com_admin_init) and AENQ.
         let aq_caps = ADMIN_QUEUE_DEPTH as u32 | ((ADMIN_ENTRY_SIZE as u32) << 16);
-        nic.wr(REG_AQ_BASE_LO, nic.aq.addr as u32);
-        nic.wr(REG_AQ_BASE_HI, (nic.aq.addr >> 32) as u32);
-        nic.wr(REG_ACQ_BASE_LO, nic.acq.addr as u32);
-        nic.wr(REG_ACQ_BASE_HI, (nic.acq.addr >> 32) as u32);
+        nic.wr(REG_AQ_BASE_LO, nic.aq.addr() as u32);
+        nic.wr(REG_AQ_BASE_HI, (nic.aq.addr() >> 32) as u32);
+        nic.wr(REG_ACQ_BASE_LO, nic.acq.addr() as u32);
+        nic.wr(REG_ACQ_BASE_HI, (nic.acq.addr() >> 32) as u32);
         nic.wr(REG_AQ_CAPS, aq_caps);
         nic.wr(REG_ACQ_CAPS, aq_caps);
-        nic.wr(REG_AENQ_BASE_LO, nic.aenq.addr as u32);
-        nic.wr(REG_AENQ_BASE_HI, (nic.aenq.addr >> 32) as u32);
+        nic.wr(REG_AENQ_BASE_LO, nic.aenq.addr() as u32);
+        nic.wr(REG_AENQ_BASE_HI, (nic.aenq.addr() >> 32) as u32);
         nic.wr(
             REG_AENQ_CAPS,
             AENQ_DEPTH as u32 | ((ADMIN_ENTRY_SIZE as u32) << 16),
@@ -1102,7 +1102,7 @@ impl Ena {
                 crate::smp::online_cpu_count().min(u16::MAX as u32) as u16,
             ),
         );
-        let r = nic.admin(|id, ph| admin_set_host_attr(id, ph, host.addr));
+        let r = nic.admin(|id, ph| admin_set_host_attr(id, ph, host.addr()));
         BRINGUP[1].store(st(&r), core::sync::atomic::Ordering::Relaxed);
         let attr = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_DEVICE_ATTRIBUTES))?;
         nic.mac = parse_dev_attr_mac(&attr);
@@ -1149,11 +1149,11 @@ impl Ena {
         let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_20));
         let _ = nic.admin(|id, ph| admin_get_feature_v(id, ph, FEATURE_RSS_IND_TABLE, 1));
         let rss_key = Self::alloc(&info.pci)?;
-        let _ = nic.admin(|id, ph| admin_get_rss_hash_fn(id, ph, rss_key.addr));
+        let _ = nic.admin(|id, ph| admin_get_rss_hash_fn(id, ph, rss_key.addr()));
         let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_RSS_HASH_FUNCTION));
         Self::write_bytes(&rss_key, 0, &encode_rss_hash_ctrl());
-        let _ = nic.admin(|id, ph| admin_set_rss_hash_fn(id, ph, rss_key.addr));
-        let _ = nic.admin(|id, ph| admin_set_host_attr(id, ph, host.addr));
+        let _ = nic.admin(|id, ph| admin_set_rss_hash_fn(id, ph, rss_key.addr()));
+        let _ = nic.admin(|id, ph| admin_set_host_attr(id, ph, host.addr()));
         // MTU is optional (the device default is 1500).
         let _ = nic.admin(|id, ph| admin_set_mtu(id, ph, ENA_MTU));
 
@@ -1161,7 +1161,8 @@ impl Ena {
         // c8a.metal's ENA rejects the polled variant with status 6, and a failed
         // CREATE_CQ ahead of CREATE_SQ there was followed by CREATE_SQ status 6
         // with no IOMMU fault, so never lead with a command the device may refuse.
-        let (tx_cq_sz, tx_sq_phys, tx_cq_phys) = (TX_CDESC_SIZE, nic.tx_sq.addr, nic.tx_cq.addr);
+        let (tx_cq_sz, tx_sq_phys, tx_cq_phys) =
+            (TX_CDESC_SIZE, nic.tx_sq.addr(), nic.tx_cq.addr());
         let mut tx_irq = true;
         let c = nic
             .admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz, 1))
@@ -1202,7 +1203,7 @@ impl Ena {
             Err(e) => {
                 // Diagnostic probe: is host-placement RX also refused? Both
                 // commands land in the admin trace; the TX error is returned.
-                let (rx_sq_phys, rx_cq_phys) = (nic.rx_sq.addr, nic.rx_cq.addr);
+                let (rx_sq_phys, rx_cq_phys) = (nic.rx_sq.addr(), nic.rx_cq.addr());
                 if let Ok(c) = nic.admin(|id, ph| {
                     admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE, 1)
                 }) {
@@ -1219,7 +1220,7 @@ impl Ena {
         nic.tx_cq_unmask = tx_cq_unmask;
 
         // RX queue.
-        let (rx_sq_phys, rx_cq_phys) = (nic.rx_sq.addr, nic.rx_cq.addr);
+        let (rx_sq_phys, rx_cq_phys) = (nic.rx_sq.addr(), nic.rx_cq.addr());
         let mut rx_irq = true;
         let c = nic
             .admin(|id, ph| admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE, 1))
@@ -1455,11 +1456,11 @@ impl Ena {
             crate::mm::dealloc_frame(f);
             return Err("ENA stale probe: map_dma failed");
         }
-        let was = self.gate(f.addr, STALE_PROBE_LEN as u64);
+        let was = self.gate(f.addr(), STALE_PROBE_LEN as u64);
         if !crate::iommu::unmap_dma(&self.dev, &f) {
             return Err("ENA stale probe: revocation incomplete (frame leaked)");
         }
-        let refused = !self.gate(f.addr, STALE_PROBE_LEN as u64);
+        let refused = !self.gate(f.addr(), STALE_PROBE_LEN as u64);
         if !self.tx_ready() {
             crate::mm::dealloc_frame(f);
             return Err("ENA stale probe: TX ring busy");
@@ -1470,12 +1471,12 @@ impl Ena {
             let frame = [0u8; STALE_PROBE_LEN];
             // Inline header comes from `frame`; the rest is fetched from the
             // revoked frame (header offset is inside it).
-            let e = encode_llq_tx_entry(&frame, f.addr, slot as u16, self.tx_tail.phase());
+            let e = encode_llq_tx_entry(&frame, f.addr(), slot as u16, self.tx_tail.phase());
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             llq_write_entry(self.llq_base + (slot * LLQ_ENTRY_SIZE) as u64, &e);
         } else {
             let d = encode_tx_desc(
-                f.addr,
+                f.addr(),
                 STALE_PROBE_LEN as u16,
                 slot as u16,
                 self.tx_tail.phase(),

@@ -502,9 +502,9 @@ pub(crate) mod x86_64 {
             return false;
         };
         for k in 0..3 {
-            crate::kstack::register_ap_guard(st.addr + k * IST_PAGES * 4096);
+            crate::kstack::register_ap_guard(st.addr() + k * IST_PAGES * 4096);
         }
-        PENDING_AP_TRAP_STACKS.store(crate::phys::p2v(st.addr), Ordering::Release);
+        PENDING_AP_TRAP_STACKS.store(crate::phys::p2v(st.addr()), Ordering::Release);
         core::mem::forget(st);
         true
     }

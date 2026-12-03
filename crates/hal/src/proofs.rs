@@ -93,21 +93,21 @@ mod kani_proofs {
 
         let f1 = fa.alloc_frame().expect("first frame");
         let f2 = fa.alloc_frame().expect("second frame");
-        assert_eq!(f1.addr % crate::PAGE_SIZE, 0);
-        assert_eq!(f2.addr % crate::PAGE_SIZE, 0);
+        assert_eq!(f1.addr() % crate::PAGE_SIZE, 0);
+        assert_eq!(f2.addr() % crate::PAGE_SIZE, 0);
         assert_ne!(
-            f1.addr, f2.addr,
+            f1.addr(), f2.addr(),
             "frame allocator must never double-allocate"
         );
-        assert!(f1.addr >= base && f1.addr < base + pages * crate::PAGE_SIZE);
-        assert!(f2.addr >= base && f2.addr < base + pages * crate::PAGE_SIZE);
+        assert!(f1.addr() >= base && f1.addr() < base + pages * crate::PAGE_SIZE);
+        assert!(f2.addr() >= base && f2.addr() < base + pages * crate::PAGE_SIZE);
         assert_eq!(fa.allocated_frames(), 2);
 
-        let f1_addr = f1.addr;
+        let f1_addr = f1.addr();
         fa.dealloc_frame(f1);
         assert_eq!(fa.allocated_frames(), 1);
         let f3 = fa.alloc_frame().expect("reused frame");
-        assert_eq!(f3.addr, f1_addr);
+        assert_eq!(f3.addr(), f1_addr);
         assert_eq!(fa.allocated_frames(), 2);
     }
 
@@ -127,9 +127,9 @@ mod kani_proofs {
         let mut fa = crate::mm::FrameAllocator::empty();
         fa.init_from_boot_info(&info);
         let f = fa.alloc_contiguous(count).expect("contiguous alloc");
-        assert_eq!(f.addr % crate::PAGE_SIZE, 0);
-        assert!(f.addr >= base);
-        assert!(f.addr + count * crate::PAGE_SIZE <= base + pages * crate::PAGE_SIZE);
+        assert_eq!(f.addr() % crate::PAGE_SIZE, 0);
+        assert!(f.addr() >= base);
+        assert!(f.addr() + count * crate::PAGE_SIZE <= base + pages * crate::PAGE_SIZE);
         assert_eq!(fa.allocated_frames(), count);
     }
 

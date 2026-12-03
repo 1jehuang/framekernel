@@ -40,7 +40,10 @@ const MIN_ALLOC_ADDR: u64 = 0x10_0000;
 /// ```
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PhysFrame {
-    pub(crate) addr: u64,
+    // Private to `mm` (and its `proofs`/`tests` children): no code elsewhere in
+    // `hal` can construct a frame or retarget one. Mint sites are the named
+    // constructors below (P0.1 capability closure).
+    addr: u64,
     _cap: (),
 }
 
@@ -52,21 +55,45 @@ impl PhysFrame {
         self.addr
     }
 
-    /// HAL-internal: wrap a raw physical address. Callers must ensure the
-    /// address names a frame they own (allocator output, PTE contents, tests).
+    /// Allocator-internal mint: wrap a raw physical address. Private to `mm`.
     #[inline]
-    pub(crate) const fn from_raw(addr: u64) -> Self {
+    const fn from_raw(addr: u64) -> Self {
         Self { addr, _cap: () }
     }
 
-    /// HAL-internal duplicate for trusted driver/DMA bookkeeping that keeps a
-    /// device-lifetime frame in several places. Never exposed outside `hal`.
+    /// Ownership transfer from a page-table leaf that was just cleared (and,
+    /// for frames still reachable by a stale TLB, acknowledged): the leaf was
+    /// the frame's sole owner, so exactly one token is re-minted. Only
+    /// `paging` teardown/unmap may call this (enforced by
+    /// `scripts/check-frame-mints.sh`).
+    #[inline]
+    pub(crate) const fn from_cleared_leaf(addr: u64) -> Self {
+        Self::from_raw(addr)
+    }
+
+    /// A non-owning placeholder (address 0, below `MIN_ALLOC_ADDR`) for slots
+    /// filled before use. The allocator, `dma_pin` and the mappers reject it.
+    #[inline]
+    pub(crate) const fn placeholder() -> Self {
+        Self::from_raw(0)
+    }
+
+    /// Boot selftests only: a deliberately forged handle, used to prove the
+    /// allocator and mappers refuse it. Never call on a real path
+    /// (enforced by `scripts/check-frame-mints.sh`).
     #[inline]
     #[cfg_attr(
         not(any(test, target_os = "uefi", target_os = "none")),
         allow(dead_code)
     )]
-    pub(crate) const fn alias(&self) -> Self {
+    pub(crate) const fn forged_for_selftest(addr: u64) -> Self {
+        Self::from_raw(addr)
+    }
+
+    /// Duplicate (mm-internal tests and proofs only).
+    #[inline]
+    #[cfg_attr(not(any(test, kani)), allow(dead_code))]
+    const fn alias(&self) -> Self {
         Self::from_raw(self.addr)
     }
 
@@ -107,7 +134,7 @@ impl PhysFrame {
 /// frame whose last reference is gone, so a stale copy is harmless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SharedFrame {
-    pub(crate) addr: u64,
+    addr: u64,
     _cap: (),
 }
 
@@ -180,8 +207,16 @@ impl SharedFrame {
         not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
         allow(dead_code)
     )]
-    pub(crate) const fn from_raw(addr: u64) -> Self {
+    const fn from_raw(addr: u64) -> Self {
         Self { addr, _cap: () }
+    }
+
+    /// A `FLAG_SHARED` leaf's reference, recovered from the leaf entry while
+    /// the leaf (or the entry just cleared) still holds that reference. Only
+    /// `paging` may call this (enforced by `scripts/check-frame-mints.sh`).
+    #[inline]
+    pub(crate) const fn from_shared_leaf(addr: u64) -> Self {
+        Self::from_raw(addr)
     }
 }
 
@@ -1042,7 +1077,10 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
                 tag_words,
             )
         };
-        assert!(crate::dmaguard::install(tags, span_base), "dmaguard table rejected");
+        assert!(
+            crate::dmaguard::install(tags, span_base),
+            "dmaguard table rejected"
+        );
     }
     drop(alloc);
 
@@ -1159,7 +1197,7 @@ pub(crate) fn dma_pin_selftest() -> Result<(), &'static str> {
 /// `dma_pin` and `paging::map_4k_borrowed` entry points.
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 fn dma_user_exclusion_selftest() -> Result<(), &'static str> {
-    use crate::dmaguard::{claim_user, Claim};
+    use crate::dmaguard::{Claim, claim_user};
     let u = alloc_frame().ok_or("OOM in DMA/user exclusion selftest")?;
     if claim_user(u.addr) != Claim::Ok {
         return Err("fresh frame refused a user claim");
@@ -1185,7 +1223,9 @@ fn dma_user_exclusion_selftest() -> Result<(), &'static str> {
     if !dma_unpin(addr) {
         return Err("DMA/user exclusion selftest unpin failed");
     }
-    crate::kprintln!("[rust-kernel] P2.4 dmaguard: user-mapped frame refused for DMA, DMA-pinned frame refused for user map");
+    crate::kprintln!(
+        "[rust-kernel] P2.4 dmaguard: user-mapped frame refused for DMA, DMA-pinned frame refused for user map"
+    );
     Ok(())
 }
 

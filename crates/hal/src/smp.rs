@@ -217,7 +217,7 @@ mod imp {
             let Some(stack) = crate::mm::alloc_contiguous(AP_STACK_PAGES + 1) else {
                 break;
             };
-            crate::kstack::register_ap_guard(stack.addr);
+            crate::kstack::register_ap_guard(stack.addr());
             // Private guarded syscall stack, claimed by the AP at check-in.
             crate::syscall::ap_prepare_syscall_stack();
             crate::trap::ap_prepare_trap_stacks();
@@ -226,7 +226,7 @@ mod imp {
             unsafe {
                 core::ptr::write_volatile(
                     crate::phys::ptr::<u64>(TRAMPOLINE_ADDR + MB_STACK as u64),
-                    crate::phys::p2v(ap_stack_top(stack.addr, AP_STACK_PAGES + 1)),
+                    crate::phys::p2v(ap_stack_top(stack.addr(), AP_STACK_PAGES + 1)),
                 )
             };
             core::mem::forget(stack);

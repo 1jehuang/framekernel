@@ -19,8 +19,8 @@ pub(crate) fn run() -> Result<(), &'static str> {
     let heap_page = Box::new(HeapPage([SENTINEL; 4096]));
     // The heap lives in the kernel direct map; its physical address, page
     // aligned, looks like a frame but remains owned by the heap allocator.
-    let frame = mm::PhysFrame::from_raw(crate::phys::v2p(heap_page.0.as_ptr() as u64));
-    if frame.addr % 4096 != 0 {
+    let frame = mm::PhysFrame::forged_for_selftest(crate::phys::v2p(heap_page.0.as_ptr() as u64));
+    if frame.addr() % 4096 != 0 {
         return Err("heap guard selftest allocation is not page aligned");
     }
     if paging::translate(TEST_ADDR).is_some() {
@@ -41,7 +41,7 @@ pub(crate) fn run() -> Result<(), &'static str> {
     }
 
     let before_dealloc = mm::frame_stats();
-    mm::dealloc_frame(frame.alias());
+    mm::dealloc_frame(mm::PhysFrame::forged_for_selftest(frame.addr()));
     if mm::frame_stats() != before_dealloc {
         return Err("dealloc_frame changed stats for a kernel-heap frame");
     }

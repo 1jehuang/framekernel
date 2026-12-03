@@ -532,7 +532,7 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
         Ok(())
     })();
     let unmapped = paging::unmap_4k(addr);
-    if unmapped.map(|f| f.addr) != Some(frame.addr) {
+    if unmapped.map(|f| f.addr()) != Some(frame.addr()) {
         // Do not recycle a frame whose mapping state cannot be established.
         return Err("usercopy selftest failed to unmap owned frame");
     }

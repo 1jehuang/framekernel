@@ -638,10 +638,10 @@ mod hw {
             mm::zero_frame(&f);
             if !self.coherent {
                 for off in (0..PAGE).step_by(64) {
-                    clflush(f.addr + off);
+                    clflush(f.addr() + off);
                 }
             }
-            Some(f.addr)
+            Some(f.addr())
         }
     }
 
@@ -1092,7 +1092,7 @@ mod hw {
         let dt_pages = ((max_devid as u64 + 1) * 32).div_ceil(PAGE).clamp(1, 512);
         let dt = mm::alloc_contiguous(dt_pages)
             .ok_or("IOMMU: OOM allocating AMD-Vi device table")?
-            .addr;
+            .addr();
         let cmd = space.alloc_table().map_err(DmaError::as_str)?;
         let evt = space.alloc_table().map_err(DmaError::as_str)?;
         let sem = space.alloc_table().map_err(DmaError::as_str)?;
@@ -1596,7 +1596,7 @@ pub fn map_dma(
         return Err("DMA map of a frame that is not allocated (or pin table full)");
     }
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    let r = hw::map(dev, frame.addr, write);
+    let r = hw::map(dev, frame.addr(), write);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let r = {
         let _ = (dev, write);
@@ -1606,11 +1606,11 @@ pub fn map_dma(
         // A failed map may have installed the PTE before a failed flush; only
         // unpin if the device certainly cannot reach the frame.
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-        let revoked = !hw::maps(dev, frame.addr);
+        let revoked = !hw::maps(dev, frame.addr());
         #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
         let revoked = true;
         if revoked {
-            crate::mm::dma_unpin(frame.addr);
+            crate::mm::dma_unpin(frame.addr());
         }
     }
     r
@@ -1622,13 +1622,13 @@ pub fn map_dma(
 /// Without an IOMMU the caller must have quiesced the device for this frame.
 pub fn unmap_dma(dev: &PciDevice, frame: &crate::mm::PhysFrame) -> bool {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    let invalidated = hw::unmap(dev, frame.addr);
+    let invalidated = hw::unmap(dev, frame.addr());
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let invalidated = {
         let _ = dev;
         true
     };
-    invalidated && crate::mm::dma_unpin(frame.addr)
+    invalidated && crate::mm::dma_unpin(frame.addr())
 }
 
 /// Descriptor-span gate: a DMA buffer `[addr, addr+len)` named by a device

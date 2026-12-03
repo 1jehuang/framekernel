@@ -132,7 +132,7 @@ pub struct E1000 {
 
 #[inline]
 fn buf_addr(frames: &[PhysFrame; BUF_FRAMES], i: usize) -> u64 {
-    frames[i / BUFS_PER_FRAME].addr + ((i % BUFS_PER_FRAME) * BUF_SIZE) as u64
+    frames[i / BUFS_PER_FRAME].addr() + ((i % BUFS_PER_FRAME) * BUF_SIZE) as u64
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -151,7 +151,7 @@ impl E1000 {
     }
 
     fn desc_ptr(ring: &PhysFrame, i: usize) -> *mut [u8; 16] {
-        crate::phys::ptr::<[u8; 16]>(ring.addr + ((i % RING_LEN) * 16) as u64)
+        crate::phys::ptr::<[u8; 16]>(ring.addr() + ((i % RING_LEN) * 16) as u64)
     }
 
     /// Reset the controller, program rings and enable RX/TX, MSI-driven when
@@ -175,8 +175,8 @@ impl E1000 {
         };
         let rx_ring = alloc()?;
         let tx_ring = alloc()?;
-        let mut rx_bufs = core::array::from_fn(|_| PhysFrame::from_raw(0));
-        let mut tx_bufs = core::array::from_fn(|_| PhysFrame::from_raw(0));
+        let mut rx_bufs = core::array::from_fn(|_| PhysFrame::placeholder());
+        let mut tx_bufs = core::array::from_fn(|_| PhysFrame::placeholder());
         for f in rx_bufs.iter_mut().chain(tx_bufs.iter_mut()) {
             *f = alloc()?;
         }
@@ -245,20 +245,20 @@ impl E1000 {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 
         let ring_bytes = (RING_LEN * 16) as u32;
-        if !nic.gate(nic.rx_ring.addr, ring_bytes as u64)
-            || !nic.gate(nic.tx_ring.addr, ring_bytes as u64)
+        if !nic.gate(nic.rx_ring.addr(), ring_bytes as u64)
+            || !nic.gate(nic.tx_ring.addr(), ring_bytes as u64)
         {
             return Err("e1000 descriptor ring not granted to device");
         }
-        nic.wr(REG_RDBAL, nic.rx_ring.addr as u32);
-        nic.wr(REG_RDBAH, (nic.rx_ring.addr >> 32) as u32);
+        nic.wr(REG_RDBAL, nic.rx_ring.addr() as u32);
+        nic.wr(REG_RDBAH, (nic.rx_ring.addr() >> 32) as u32);
         nic.wr(REG_RDLEN, ring_bytes);
         nic.wr(REG_RDH, 0);
         nic.wr(REG_RDT, (RING_LEN - 1) as u32);
         nic.wr(REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
 
-        nic.wr(REG_TDBAL, nic.tx_ring.addr as u32);
-        nic.wr(REG_TDBAH, (nic.tx_ring.addr >> 32) as u32);
+        nic.wr(REG_TDBAL, nic.tx_ring.addr() as u32);
+        nic.wr(REG_TDBAH, (nic.tx_ring.addr() >> 32) as u32);
         nic.wr(REG_TDLEN, ring_bytes);
         nic.wr(REG_TDH, 0);
         nic.wr(REG_TDT, 0);
@@ -396,11 +396,11 @@ impl E1000 {
             mm::dealloc_frame(f);
             return Err("e1000 stale probe: map_dma failed");
         }
-        let was = self.gate(f.addr, 64);
+        let was = self.gate(f.addr(), 64);
         if !crate::iommu::unmap_dma(&self.dev, &f) {
             return Err("e1000 stale probe: revocation incomplete (frame leaked)");
         }
-        let refused = !self.gate(f.addr, 64);
+        let refused = !self.gate(f.addr(), 64);
         let i = self.tx_next;
         // SAFETY: `i < RING_LEN`; descriptor lies within the owned TX ring frame.
         let cur = unsafe { core::ptr::read_volatile(Self::desc_ptr(&self.tx_ring, i)) };
@@ -411,7 +411,7 @@ impl E1000 {
         let _ = crate::iommu::poll_faults();
         // Bypass the gate: model a buggy/hostile descriptor naming the
         // revoked frame; only the IOMMU stands between it and memory.
-        let d = encode_tx_desc(f.addr, 64);
+        let d = encode_tx_desc(f.addr(), 64);
         // SAFETY: same descriptor bounds as `transmit`.
         unsafe { core::ptr::write_volatile(Self::desc_ptr(&self.tx_ring, i), d) };
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
