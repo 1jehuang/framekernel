@@ -177,32 +177,27 @@ mod x86_64 {
             );
             // Reserve PML4 slot 1 (0x0000_0080_0000_0000..0x0000_0100_0000_0000) cleanly for Ring 3.
             *(crate::phys::ptr::<u64>(new_frame.addr)).add(1) = 0;
-            crate::tlb::set_kernel_root(new_frame.addr);
-            write_cr3(new_frame.addr);
-        }
-        install_stack_guards(new_frame.addr);
-        // Kernel direct map: mirror every identity slot (except the user slot)
-        // into the kernel half with the same tables, after the guard pages are
-        // in, so the alias has the firmware's memory types and the same guards.
-        // Supervisor-only. Adding top-level entries needs no TLB flush.
-        // SAFETY: `new_frame` is the live kernel root we own; slots 256..511
-        // are empty under the UEFI identity map, so no translation changes.
-        unsafe {
+            // Kernel direct map: point slots 256..510 at the same (just split)
+            // tables as identity slots 0..254, supervisor-only, so the alias
+            // has the firmware's memory types and shares every later change
+            // (stack guards). `highhalf::enter` already mirrored the firmware
+            // tables, and we run on that alias: each rewrite is equivalent,
+            // and the root is not live yet. Slot 1 was cleared for user space
+            // above, so its alias (phys 512 GiB..1 TiB) keeps the firmware
+            // entry. Slot 255 is not mirrored: slot 511 stays free for kernel
+            // scratch mappings (`phys::KERNEL_SCRATCH_BASE`).
             let root = crate::phys::ptr::<u64>(new_frame.addr);
-            // Slot 255 (phys 127.5..128 TiB) is not mirrored: slot 511 stays
-            // free for kernel scratch mappings (`phys::KERNEL_SCRATCH_BASE`).
             for i in 0..crate::phys::KERNEL_HALF_SLOT - 1 {
                 let e = root.add(i).read_volatile();
                 let hi = root.add(crate::phys::KERNEL_HALF_SLOT + i);
-                assert!(
-                    hi.read_volatile() & FLAG_PRESENT == 0,
-                    "firmware kernel-half mapping"
-                );
                 if i != 1 && e & FLAG_PRESENT != 0 {
                     hi.write_volatile(e & !FLAG_USER);
                 }
             }
+            crate::tlb::set_kernel_root(new_frame.addr);
+            write_cr3(new_frame.addr);
         }
+        install_stack_guards(new_frame.addr);
         // install_stack_guards ended with an all-CPU shootdown; every AP adopts
         // the kernel root in its IPI handler, so the direct map is live on all
         // online CPUs and every later root copies the kernel half.
@@ -247,12 +242,24 @@ mod x86_64 {
                 n += 1;
             }
         });
+        // Stacks are addressed through the kernel-half alias; the walk below
+        // indexes slot 0, which slot 256 aliases.
+        for g in buf[..n].iter_mut() {
+            *g = crate::phys::v2p(*g);
+        }
         let guards = &buf[..n];
         let mut m = ActiveTables;
         let slot0 = walk::TableMemory::read(&m, root, 0);
         let new_pdpt = walk::guard_pages_in(&mut m, slot0 & walk::ADDR, guards)
             .expect("installing kernel stack guard pages");
         walk::TableMemory::write(&mut m, root, 0, (slot0 & !walk::ADDR) | new_pdpt);
+        // Keep the kernel-half alias of slot 0 on the guarded tables too.
+        walk::TableMemory::write(
+            &mut m,
+            root,
+            crate::phys::KERNEL_HALF_SLOT,
+            ((slot0 & !walk::ADDR) | new_pdpt) & !FLAG_USER,
+        );
         // SAFETY: the new PML4[0] subtree translates every address exactly as
         // before except the guard pages, which no live frame uses (stacks grow
         // down from their tops). Toggling CR4.PGE flushes all TLB entries,

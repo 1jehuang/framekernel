@@ -36,6 +36,7 @@ pub mod e1000;
 pub mod ena;
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod heap_guard_selftest;
+pub mod highhalf;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
     allow(dead_code)

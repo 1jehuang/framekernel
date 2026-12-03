@@ -9,7 +9,21 @@ use hal::kprintln;
 
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(image_handle: *mut c_void, system_table: *mut c_void) -> usize {
+    // SAFETY: first code to run; no static has been written, the firmware
+    // identity map covers the image and stack, and no AP is running.
+    unsafe { hal::highhalf::enter(efi_main_high, image_handle as usize, system_table as usize) }
+}
+
+/// `efi_main`, continued on the kernel-half alias of the image and stack.
+extern "sysv64" fn efi_main_high(image_handle: usize, system_table: usize) -> ! {
+    let (image_handle, system_table) = (image_handle as *mut c_void, system_table as *mut c_void);
     hal::init();
+    let (base, size) = hal::highhalf::image();
+    if !hal::highhalf::running_high() || base < hal::phys::DIRECT_MAP_BASE {
+        kprintln!("[rust-kernel] FATAL: kernel not running from its kernel-half alias");
+        hal::exit_qemu(0x11)
+    }
+    kprintln!("[rust-kernel] high half: image at {base:#x} ({size:#x} bytes)");
 
     // SAFETY: Called once at UEFI entry with firmware-provided handles while boot services are live.
     let boot_info =
