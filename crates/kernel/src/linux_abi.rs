@@ -1804,7 +1804,7 @@ impl ProcessContext {
             }
             out.push(byte[0]);
         }
-        Err(-EINVAL)
+        Err(-36) // -ENAMETOOLONG: no NUL within PATH_MAX, as Linux getname().
     }
 
     fn sys_read(&mut self, fd: u64, buf_ptr: u64, count: u64) -> i64 {

@@ -1397,7 +1397,70 @@ static int tenant_unix_isolation(void) {
     return 0;
 }
 
+// P1.1 hostile-path regression: `..`, repeated slashes, `*at` with dirfd and
+// AT_FDCWD can never name anything above the sandbox root, with Linux errnos.
+static int hostile_paths_accept(void) {
+    char cwd[256];
+    int fd = open("/workspace/hp.txt", O_CREAT | O_TRUNC | O_RDWR, 0644);
+    CHECK(fd >= 0 && write(fd, "hp", 2) == 2);
+    close(fd);
+    const char *aliases[] = {
+        "/../../../../workspace/hp.txt", "//workspace///./hp.txt",
+        "/workspace/../../workspace/./hp.txt", "/./../workspace/hp.txt",
+    };
+    for (unsigned i = 0; i < sizeof aliases / sizeof *aliases; i++) {
+        char b[4] = {0};
+        fd = open(aliases[i], O_RDONLY);
+        CHECK(fd >= 0 && read(fd, b, 4) == 2 && memcmp(b, "hp", 2) == 0);
+        close(fd);
+    }
+    CHECK(chdir("/workspace") == 0);
+    CHECK(chdir("../../../../../..") == 0);
+    CHECK(getcwd(cwd, sizeof cwd) && strcmp(cwd, "/") == 0);
+    CHECK(chdir("/workspace") == 0);
+    fd = open("../../../../workspace/hp.txt", O_RDONLY);
+    CHECK(fd >= 0);
+    close(fd);
+    int dfd = open("/workspace", O_RDONLY | O_DIRECTORY);
+    CHECK(dfd >= 0);
+    fd = openat(dfd, "../../../../../workspace/hp.txt", O_RDONLY);
+    CHECK(fd >= 0);
+    close(fd);
+    fd = openat(dfd, "/workspace/hp.txt", O_RDONLY); // absolute ignores dirfd
+    CHECK(fd >= 0);
+    int ffd = openat(AT_FDCWD, "hp.txt", O_RDONLY);
+    CHECK(ffd >= 0);
+    CHECK(openat(ffd, "x", O_RDONLY) == -1 && errno == ENOTDIR);
+    CHECK(openat(999, "x", O_RDONLY) == -1 && errno == EBADF);
+    CHECK(openat(-7, "x", O_RDONLY) == -1 && errno == EBADF);
+    int afd = openat(-7, "/workspace/hp.txt", O_RDONLY); // dirfd unused
+    CHECK(afd >= 0);
+    close(afd);
+    CHECK(mkdirat(dfd, "../../hp_root_dir", 0755) == 0);
+    struct stat st;
+    CHECK(stat("/hp_root_dir", &st) == 0 && S_ISDIR(st.st_mode));
+    CHECK(rmdir("/../hp_root_dir") == 0);
+    CHECK(open("", O_RDONLY) == -1 && errno == ENOENT);
+    char name[300];
+    memset(name, 'n', 256);
+    strcpy(name + 256, "/..");
+    CHECK(open(name, O_RDONLY) == -1 && errno == ENAMETOOLONG);
+    static char big[4200];
+    memset(big, '/', sizeof big - 1);
+    CHECK(open(big, O_RDONLY) == -1 && errno == ENAMETOOLONG);
+    big[4095] = 0; // 4095 slashes + NUL fits PATH_MAX: names "/".
+    CHECK(chdir(big) == 0 && getcwd(cwd, sizeof cwd) && strcmp(cwd, "/") == 0);
+    CHECK(chdir("/workspace") == 0);
+    close(ffd);
+    close(fd);
+    close(dfd);
+    CHECK(unlink("/workspace/hp.txt") == 0);
+    return 0;
+}
+
 int main(void) {
+    if (hostile_paths_accept() != 0)
+        return 1;
     int fd = open("/workspace/sa.txt", O_CREAT | O_TRUNC | O_RDWR, 0644);
     CHECK(fd >= 0);
     CHECK(write(fd, "hello", 5) == 5);
