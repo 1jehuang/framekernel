@@ -153,9 +153,9 @@ mod hw {
         // the BIOS path; UEFI maps MMIO uncached).
         unsafe {
             if u.access == 4 {
-                core::ptr::write_volatile(addr as *mut u32, val as u32);
+                core::ptr::write_volatile(crate::phys::ptr::<u32>(addr), val as u32);
             } else {
-                core::ptr::write_volatile(addr as *mut u8, val);
+                core::ptr::write_volatile(crate::phys::ptr::<u8>(addr), val);
             }
         }
     }
@@ -166,9 +166,9 @@ mod hw {
         // SAFETY: As for `mmio_write`.
         unsafe {
             if u.access == 4 {
-                core::ptr::read_volatile(addr as *const u32) as u8
+                core::ptr::read_volatile(crate::phys::ptr::<u32>(addr) as *const u32) as u8
             } else {
-                core::ptr::read_volatile(addr as *const u8)
+                core::ptr::read_volatile(crate::phys::ptr::<u8>(addr) as *const u8)
             }
         }
     }
@@ -220,16 +220,19 @@ mod hw {
         // SAFETY: `rsdp` is the firmware RSDP (identity mapped); revision at +15,
         // RSDT at +16, XSDT at +24 (rev >= 2).
         let (root, wide) = unsafe {
-            if core::ptr::read_unaligned(rsdp as *const [u8; 8]) != *b"RSD PTR " {
+            if core::ptr::read_unaligned(crate::phys::ptr::<[u8; 8]>(rsdp) as *const [u8; 8])
+                != *b"RSD PTR "
+            {
                 return None;
             }
-            let rev = core::ptr::read_unaligned((rsdp + 15) as *const u8);
-            let xsdt = core::ptr::read_unaligned((rsdp + 24) as *const u64);
+            let rev = core::ptr::read_unaligned(crate::phys::ptr::<u8>(rsdp + 15) as *const u8);
+            let xsdt = core::ptr::read_unaligned(crate::phys::ptr::<u64>(rsdp + 24) as *const u64);
             if rev >= 2 && xsdt != 0 {
                 (xsdt, true)
             } else {
                 (
-                    core::ptr::read_unaligned((rsdp + 16) as *const u32) as u64,
+                    core::ptr::read_unaligned(crate::phys::ptr::<u32>(rsdp + 16) as *const u32)
+                        as u64,
                     false,
                 )
             }
@@ -238,7 +241,7 @@ mod hw {
             return None;
         }
         // SAFETY: `root` is the firmware RSDT/XSDT header.
-        let hdr = unsafe { core::ptr::read_unaligned(root as *const Sdt) };
+        let hdr = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<Sdt>(root) as *const Sdt) };
         let esz = if wide { 8 } else { 4 };
         let n = (hdr.len as usize).saturating_sub(36) / esz;
         for i in 0..n.min(256) {
@@ -246,16 +249,17 @@ mod hw {
             // SAFETY: entry `i` lies within the root table length.
             let addr = unsafe {
                 if wide {
-                    core::ptr::read_unaligned(p as *const u64)
+                    core::ptr::read_unaligned(crate::phys::ptr::<u64>(p) as *const u64)
                 } else {
-                    core::ptr::read_unaligned(p as *const u32) as u64
+                    core::ptr::read_unaligned(crate::phys::ptr::<u32>(p) as *const u32) as u64
                 }
             };
             if addr == 0 {
                 continue;
             }
             // SAFETY: each root entry points to an SDT header.
-            let th = unsafe { core::ptr::read_unaligned(addr as *const Sdt) };
+            let th =
+                unsafe { core::ptr::read_unaligned(crate::phys::ptr::<Sdt>(addr) as *const Sdt) };
             if th.sig == *b"SPCR" {
                 return Some(addr);
             }
@@ -268,10 +272,16 @@ mod hw {
         let mut buf = [0u8; 80];
         // SAFETY: SPCR is at least 80 bytes (rev 2) in practice; we only read
         // the fixed prefix and `parse_spcr_bytes` validates the length field.
-        let hdr = unsafe { core::ptr::read_unaligned(addr as *const Sdt) };
+        let hdr = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<Sdt>(addr) as *const Sdt) };
         let n = (hdr.len as usize).min(buf.len());
         // SAFETY: reading `n <= table length` bytes of the firmware table.
-        unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), n) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                crate::phys::ptr::<u8>(addr) as *const u8,
+                buf.as_mut_ptr(),
+                n,
+            )
+        };
         parse_spcr_bytes(&buf[..n])
     }
 

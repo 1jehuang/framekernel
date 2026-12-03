@@ -423,7 +423,7 @@ mod hw {
         // SAFETY: `addr` lies in an identity-mapped IOMMU table frame owned by
         // this module; `clflush` only writes back a cache line.
         unsafe {
-            core::arch::asm!("clflush [{0}]", in(reg) addr, options(nostack, preserves_flags))
+            core::arch::asm!("clflush [{0}]", in(reg) crate::phys::p2v(addr), options(nostack, preserves_flags))
         };
     }
 
@@ -431,12 +431,16 @@ mod hw {
         fn read(&self, table: u64, idx: usize) -> u64 {
             // SAFETY: `table` is an IOMMU-owned 4 KiB table frame (ledger DID_IOMMU)
             // under identity mapping and `idx < 512` (9-bit index).
-            unsafe { core::ptr::read_volatile((table + (idx as u64 & 0x1ff) * 8) as *const u64) }
+            unsafe {
+                core::ptr::read_volatile(
+                    crate::phys::ptr::<u64>(table + (idx as u64 & 0x1ff) * 8) as *const u64
+                )
+            }
         }
         fn write(&mut self, table: u64, idx: usize, val: u64) {
             let p = table + (idx as u64 & 0x1ff) * 8;
             // SAFETY: As in `read`; only IOMMU-owned table frames are written.
-            unsafe { core::ptr::write_volatile(p as *mut u64, val) };
+            unsafe { core::ptr::write_volatile(crate::phys::ptr::<u64>(p), val) };
             if !self.coherent {
                 clflush(p);
             }
@@ -520,22 +524,22 @@ mod hw {
     fn r32(base: u64, off: u64) -> u32 {
         // SAFETY: `base` is a DMAR-reported, page-aligned VT-d register block
         // (identity-mapped MMIO) and `off` is a documented register offset.
-        unsafe { core::ptr::read_volatile((base + off) as *const u32) }
+        unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(base + off) as *const u32) }
     }
     #[inline]
     fn w32(base: u64, off: u64, v: u32) {
         // SAFETY: As in `r32`.
-        unsafe { core::ptr::write_volatile((base + off) as *mut u32, v) }
+        unsafe { core::ptr::write_volatile(crate::phys::ptr::<u32>(base + off), v) }
     }
     #[inline]
     fn r64(base: u64, off: u64) -> u64 {
         // SAFETY: As in `r32`; 64-bit registers are 8-byte aligned.
-        unsafe { core::ptr::read_volatile((base + off) as *const u64) }
+        unsafe { core::ptr::read_volatile(crate::phys::ptr::<u64>(base + off) as *const u64) }
     }
     #[inline]
     fn w64(base: u64, off: u64, v: u64) {
         // SAFETY: As in `r64`.
-        unsafe { core::ptr::write_volatile((base + off) as *mut u64, v) }
+        unsafe { core::ptr::write_volatile(crate::phys::ptr::<u64>(base + off), v) }
     }
 
     fn wait(mut done: impl FnMut() -> bool) -> Result<(), &'static str> {
@@ -624,9 +628,16 @@ mod hw {
         };
         // SAFETY: `addr` is the firmware DMAR table; its header length field
         // lies at +4 and the table occupies `len` bytes of reserved memory.
-        let len = unsafe { core::ptr::read_unaligned((addr + 4) as *const u32) } as usize;
+        let len =
+            unsafe { core::ptr::read_unaligned(crate::phys::ptr::<u32>(addr + 4) as *const u32) }
+                as usize;
         // SAFETY: as above; the safe parser bounds every access within `len`.
-        let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len.min(64 * 1024)) };
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                crate::phys::ptr::<u8>(addr) as *const u8,
+                len.min(64 * 1024),
+            )
+        };
         let Some(info) = crate::dmar::parse_dmar_bytes(bytes) else {
             crate::kprintln!(
                 "[rust-kernel] IOMMU: malformed DMAR table; fail-closed, no bus mastering"
@@ -726,11 +737,11 @@ mod hw {
     fn mem_w64(addr: u64, v: u64) {
         // SAFETY: `addr` is 8-byte aligned inside an identity-mapped frame owned
         // by this module (device table, command ring or semaphore).
-        unsafe { core::ptr::write_volatile(addr as *mut u64, v) }
+        unsafe { core::ptr::write_volatile(crate::phys::ptr::<u64>(addr), v) }
     }
     fn mem_r64(addr: u64) -> u64 {
         // SAFETY: As in `mem_w64`.
-        unsafe { core::ptr::read_volatile(addr as *const u64) }
+        unsafe { core::ptr::read_volatile(crate::phys::ptr::<u64>(addr) as *const u64) }
     }
 
     /// Blocked DTE: V=1, TV=1, Mode=0, IR=IW=0 (all DMA denied).
@@ -844,9 +855,16 @@ mod hw {
     fn amd_init(st: &mut State, addr: u64) {
         // SAFETY: `addr` is the firmware IVRS table; its header length field
         // lies at +4 and the table occupies `len` bytes of reserved memory.
-        let len = unsafe { core::ptr::read_unaligned((addr + 4) as *const u32) } as usize;
+        let len =
+            unsafe { core::ptr::read_unaligned(crate::phys::ptr::<u32>(addr + 4) as *const u32) }
+                as usize;
         // SAFETY: as above; the safe parser bounds every access within `len`.
-        let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len.min(64 * 1024)) };
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                crate::phys::ptr::<u8>(addr) as *const u8,
+                len.min(64 * 1024),
+            )
+        };
         let Some(info) = crate::ivrs::parse_ivrs_bytes(bytes) else {
             crate::kprintln!(
                 "[rust-kernel] IOMMU: malformed IVRS table; fail-closed, no bus mastering"
