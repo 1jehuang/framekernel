@@ -87,7 +87,7 @@ usermod -aG docker \$U
 install -d -o \$U -g \$U /srv/rk/cargo-registry
 cat > /srv/rk/Dockerfile <<'EOS'
 FROM archlinux:latest
-RUN pacman -Syu --noconfirm --needed base-devel git rsync python qemu-base edk2-ovmf clang lld llvm grub mtools dosfstools gptfdisk util-linux e2fsprogs zstd xz jq vim curl musl rustup sudo && pacman -Scc --noconfirm
+RUN pacman -Syu --noconfirm --needed base-devel git rsync python qemu-base edk2-ovmf clang lld llvm grub mtools dosfstools gptfdisk util-linux e2fsprogs zstd xz jq vim curl musl ripgrep rustup sudo && pacman -Scc --noconfirm
 RUN useradd -m -u 1000 -G kvm rk 2>/dev/null || (groupadd -f kvm && useradd -m -u 1000 -G kvm rk); echo 'rk ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/rk
 USER rk
 # Pin "stable" to the operator's stable rustc (the guest rootfs packs the host
