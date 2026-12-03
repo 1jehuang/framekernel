@@ -633,8 +633,10 @@ static void *race_mutator(void *arg) {
         munmap(race_region, RACE_LEN);
         void *m = mmap(race_region, RACE_LEN, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-        if (m == MAP_FAILED)
+        if (m == MAP_FAILED) {
+            race_stop = 1;
             return (void *)1;
+        }
         memset(m, 'B', RACE_LEN);
         if (i & 1)
             mprotect(m, RACE_LEN, PROT_READ);
@@ -657,10 +659,14 @@ static int raced_unmap_accept(void) {
     pthread_t t;
     race_stop = 0;
     CHECK(pthread_create(&t, NULL, race_mutator, NULL) == 0);
+    fprintf(stderr, "syscall_accept: raced unmap start\n");
     static unsigned char back[RACE_LEN];
     long ok = 0, efault = 0, iters = 0;
     while (!race_stop) {
-        iters++;
+        if (++iters > 2000000) {
+            fprintf(stderr, "syscall_accept: raced unmap mutator never finished (iters=%ld)\n", iters);
+            return 1;
+        }
         ssize_t w = pwrite(fd, race_region, RACE_LEN, RACE_LEN);
         if (w < 0) {
             CHECK(errno == EFAULT);
