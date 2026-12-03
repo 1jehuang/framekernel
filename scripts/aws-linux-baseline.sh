@@ -51,16 +51,23 @@ mkdir -p /rk0/proc /rk0/dev /rk0/tmp; mount -t proc proc /rk0/proc; mount --bind
 ENV="LD_LIBRARY_PATH=/usr/lib HOME=/workspace PATH=/bin TMPDIR=/workspace CARGO_HOME=/workspace/cargo-home RUSTC=/bin/rustc"
 fresh() { rm -rf /rk0/workspace.run; cp -a /rk0/workspace /rk0/workspace.run; mount --bind /rk0/workspace.run /rk0/workspace; }
 done_() { umount /rk0/workspace; }
+# Children user/sys CPU, i.e. getrusage(RUSAGE_CHILDREN) via the bash 'times'
+# builtin (ms resolution). Must run in this shell, not a subshell (a forked
+# subshell has fresh rusage), hence the temp file. Sets CU/CS in ns.
+tons() { local m=\${2%%m*} r=\${2#*m}; r=\${r%s}; printf -v "\$1" '%d' \$(( (m*60 + 10#\${r%.*})*1000000000 + 10#\${r#*.}*1000000 )); }
+cpu_ns() { times > /tmp/times; local u s; { read -r _; read -r u s; } < /tmp/times; tons CU \$u; tons CS \$s; }
 run() { # name cwd argv...
   local name=\$1 cwd=\$2; shift 2
   for i in \$(seq 0 $SAMPLES); do
     fresh
+    cpu_ns; u0=\$CU s0=\$CS
     t0=\$(date +%s%N)
     LD_LIBRARY_PATH=/usr/lib taskset -c 2 chroot /rk0 /bin/env -i -C "\$cwd" \$ENV "\$@" >/dev/null 2>/tmp/err; rc=\$?
     t1=\$(date +%s%N)
+    cpu_ns
     done_
     [ \$i -eq 0 ] && { log "\$name warmup rc=\$rc ns=\$((t1-t0))"; continue; }
-    log "\$name sample=\$i rc=\$rc ns=\$((t1-t0))"
+    log "\$name sample=\$i rc=\$rc ns=\$((t1-t0)) user_ns=\$((CU-u0)) sys_ns=\$((CS-s0))"
     [ \$rc -ne 0 ] && head -c 400 /tmp/err
   done
 }
