@@ -198,6 +198,97 @@ fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
     Some(())
 }
 
+/// Most sibling threads one imported process may carry.
+const MAX_IMAGE_THREADS: usize = 256;
+const THREAD_WORDS: usize = 9;
+const NO_DEADLINE: u64 = u64::MAX;
+
+fn thread_rec_len() -> usize {
+    THREAD_WORDS * 8 + REG_WORDS * 8 + FxState::sigframe_size()
+}
+
+/// Sibling threads (runnable, then parked in `FUTEX_WAIT`). Deadlines are
+/// stored relative to the frozen clock so they survive a clock change.
+fn threads_blob(p: &ProcessContext, frozen: u64) -> Vec<u8> {
+    let rel = |d: Option<u64>| d.map_or(NO_DEADLINE, |t| t.saturating_sub(frozen));
+    let mut b = words(&[p.active_tid]);
+    let all = p
+        .runnable
+        .iter()
+        .map(|t| (0, 0, None, t))
+        .chain(p.futex_parked.iter().map(|(a, d, t)| (1, *a, *d, t)));
+    for (kind, uaddr, park, t) in all {
+        b.extend(words(&[
+            t.tid,
+            kind,
+            uaddr,
+            rel(park),
+            rel(t.wait_deadline),
+            t.sig_blocked,
+            t.sig_pending,
+            t.child_tidptr,
+            t.flags,
+        ]));
+        b.extend(regs_blob(&t.regs));
+    }
+    b
+}
+
+/// Apply an untrusted thread blob: distinct user-range tids other than the
+/// main one, user registers, aligned user futex words, user clear-tid
+/// pointers, SIGKILL/SIGSTOP never blocked.
+fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
+    let n = thread_rec_len();
+    if b.len() < 8 || (b.len() - 8) % n != 0 || (b.len() - 8) / n > MAX_IMAGE_THREADS {
+        return None;
+    }
+    // The thread that froze (whose registers are the snapshot's).
+    let active = word(b, 0);
+    if active == 0 || active > i32::MAX as u64 {
+        return None;
+    }
+    let abs = |r: u64| (r != NO_DEADLINE).then(|| mono_ns.saturating_add(r));
+    let user = |a: u64| a <= hal::uaccess::USER_MAX;
+    let mut table = crate::thread::ThreadTable::new(p.vpid as u64);
+    if active != p.vpid as u64 {
+        table.spawn_thread_as(active, 0, 0);
+    }
+    p.runnable.clear();
+    p.futex_parked.clear();
+    for rec in b[8..].chunks(n) {
+        let w = |i| word(rec, i);
+        let tid = w(0);
+        if tid == 0 || tid > i32::MAX as u64 || table.threads.contains_key(&tid) {
+            return None;
+        }
+        let (kind, uaddr) = (w(1), w(2));
+        if !user(w(7)) || w(8) > u32::MAX as u64 {
+            return None;
+        }
+        let regs = regs_from_blob(&rec[THREAD_WORDS * 8..])?;
+        let t = SavedThread {
+            tid,
+            wait_deadline: abs(w(4)),
+            sig_blocked: w(5) & !((1 << (9 - 1)) | (1 << (19 - 1))),
+            sig_pending: w(6),
+            regs,
+            child_tidptr: w(7),
+            flags: w(8),
+        };
+        table.spawn_thread_as(tid, regs.rsp, regs.fs_base);
+        match kind {
+            0 if uaddr == 0 && w(3) == NO_DEADLINE => p.runnable.push_back(t),
+            1 if uaddr % 4 == 0 && uaddr != 0 && user(uaddr) => {
+                p.futex_parked.push((uaddr, abs(w(3)), t))
+            }
+            _ => return None,
+        }
+    }
+    p.threads = table;
+    p.active_tid = active;
+    Some(())
+}
+
 fn in_vdso(va: u64) -> bool {
     (crate::vdso::VVAR_ADDR..crate::vdso::VDSO_ADDR + PAGE_SIZE).contains(&va)
 }
@@ -210,12 +301,8 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
         return Err(-EPERM);
     }
     let p = &snap.proc;
-    // Phase 3b: one single-threaded process (trees/threads/fds are 3c).
-    if !snap.members.is_empty()
-        || !snap.zombies.is_empty()
-        || !p.runnable.is_empty()
-        || !p.futex_parked.is_empty()
-    {
+    // One process (threads included); trees are 3c.
+    if !snap.members.is_empty() || !snap.zombies.is_empty() {
         return Err(-EINVAL);
     }
     let mut img = SnapImage {
@@ -225,7 +312,11 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     img.procs.push(ProcImage {
         parent: None,
         vpid: p.vpid,
-        blobs: alloc::vec![regs_blob(&snap.regs), state_blob(p)],
+        blobs: alloc::vec![
+            regs_blob(&snap.regs),
+            state_blob(p),
+            threads_blob(p, snap.frozen_mono_ns),
+        ],
         vmas: Vec::new(),
         pages: Vec::new(),
     });
@@ -305,7 +396,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     let [pi] = img.procs.as_slice() else {
         return Err(-EINVAL);
     };
-    if pi.parent.is_some() || pi.vpid <= 0 || pi.vpid > i32::MAX as i64 || pi.blobs.len() != 2 {
+    if pi.parent.is_some() || pi.vpid <= 0 || pi.vpid > i32::MAX as i64 || pi.blobs.len() != 3 {
         return Err(-EINVAL);
     }
     pi.validate_user(hal::uaccess::USER_MIN, hal::uaccess::USER_MAX)
@@ -339,10 +430,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     let mut tmpl = capture(cur, 0);
     apply_state(&mut tmpl, &pi.blobs[1], mono_ns).ok_or(-EINVAL)?;
     tmpl.vpid = pi.vpid;
-    tmpl.active_tid = pi.vpid as u64;
-    tmpl.threads = crate::thread::ThreadTable::new(pi.vpid as u64);
-    tmpl.runnable.clear();
-    tmpl.futex_parked.clear();
+    apply_threads(&mut tmpl, &pi.blobs[2], mono_ns).ok_or(-EINVAL)?;
     tmpl.vmas = pi
         .vmas
         .iter()
@@ -478,5 +566,52 @@ mod tests {
         assert!(set(h10 + 2, 0xffff_8000_0000_1000).is_none()); // kernel restorer
         assert!(set(0, u64::MAX).is_none()); // brk
         assert!(set(5, 65).is_none()); // sigaction count
+    }
+
+    #[test]
+    fn threads_roundtrip_and_reject_forgeries() {
+        let mut p = ProcessContext::new(7, CowVfs::new(0));
+        p.vpid = 7;
+        p.active_tid = 9;
+        let sib = |tid| SavedThread {
+            tid,
+            wait_deadline: Some(1_500),
+            sig_blocked: u64::MAX,
+            sig_pending: 0,
+            regs: regs(),
+            child_tidptr: 0x60_0000,
+            flags: 0x0020_0000,
+        };
+        p.runnable.push_back(sib(11));
+        p.futex_parked.push((0x60_1000, Some(2_000), sib(12)));
+        let b = threads_blob(&p, 1_000);
+        let mut q = ProcessContext::new(8, CowVfs::new(0));
+        q.vpid = 7;
+        apply_threads(&mut q, &b, 50_000).expect("valid");
+        assert_eq!(q.active_tid, 9);
+        assert_eq!(q.runnable[0].tid, 11);
+        assert_eq!(q.runnable[0].wait_deadline, Some(50_500)); // rebased
+        assert_eq!(q.runnable[0].sig_blocked & (1 << 8), 0); // SIGKILL
+        assert_eq!(q.futex_parked[0].0, 0x60_1000);
+        assert_eq!(q.futex_parked[0].1, Some(51_000));
+        assert!(q.threads.threads.contains_key(&12));
+        let rec = 8 + thread_rec_len();
+        let set = |i: usize, v: u64| {
+            let mut b = b.clone();
+            b[i..i + 8].copy_from_slice(&v.to_le_bytes());
+            let mut q = ProcessContext::new(8, CowVfs::new(0));
+            q.vpid = 7;
+            apply_threads(&mut q, &b, 50_000)
+        };
+        assert!(set(rec, 11).is_none()); // duplicate tid
+        assert!(set(8, 7).is_none()); // tid of the main thread
+        assert!(set(rec + 16, 0xffff_8000_0000_0000).is_none()); // kernel futex
+        assert!(set(rec + 16, 0x60_1001).is_none()); // misaligned futex
+        assert!(set(8 + 7 * 8, 0xffff_8000_0000_0000).is_none()); // clear_tid
+        assert!(set(8 + 8, 2).is_none()); // kind
+        assert!(set(8 + (THREAD_WORDS + 7) * 8, 0xffff_8000_0000_0000).is_none()); // RIP
+        assert!(set(0, 0).is_none()); // active tid
+        let mut q = ProcessContext::new(8, CowVfs::new(0));
+        assert!(apply_threads(&mut q, &b[..b.len() - 1], 0).is_none());
     }
 }

@@ -318,7 +318,13 @@ static int st_release(pthread_t w, int go) {
     return pthread_join(w, NULL) == 0 ? st_out : -1;
 }
 
-static int snapshot_threads_accept(void) {
+#define RK_EXPORT 0x524b0008UL
+#define RK_IMPORT 0x524b0009UL
+/* 3c: via_image round-trips the threaded snapshot through EXPORT/IMPORT
+   (sibling parked in the cond futex, its registers and tid) before thawing. */
+static int snapshot_threads_accept(int via_image) {
+    st_go = st_waiting = st_out = st_hits = 0;
+    st_worker_tid = 0;
     int sc = open("/proc/rk/snapshot", O_RDONLY);
     CHECK(sc >= 0);
     pthread_t w;
@@ -341,6 +347,19 @@ static int snapshot_threads_accept(void) {
         _exit(bad ? 100 + bad : 42);
     }
     CHECK(id > 0);
+    if (via_image) {
+        size_t cap = 64 << 20;
+        unsigned char *img = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(img != MAP_FAILED);
+        struct { unsigned long id, buf, len; } ex = {(unsigned long)id, (unsigned long)img, cap};
+        long n = syscall(SYS_ioctl, sc, RK_EXPORT, &ex);
+        CHECK(n > 4096);
+        CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
+        struct { unsigned long buf, len; } im = {(unsigned long)img, (unsigned long)n};
+        id = syscall(SYS_ioctl, sc, RK_IMPORT, &im);
+        CHECK(id > 0);
+        munmap(img, cap);
+    }
     long c[2];
     int st;
     for (int i = 0; i < 2; i++) CHECK((c[i] = syscall(SYS_ioctl, sc, RK_THAW, id)) > 0);
@@ -376,8 +395,6 @@ static int tree_round(int a, int b, int e, pid_t child, unsigned long v) {
 
 /* Phase 3b: freeze -> EXPORT (sealed image) -> DROP -> IMPORT -> THAW, and
    IMPORT rejects every tampered, truncated or re-tenanted image. */
-#define RK_EXPORT 0x524b0008UL
-#define RK_IMPORT 0x524b0009UL
 static int snapshot_image_accept(void) {
     int sc = open("/proc/rk/snapshot", O_RDONLY);
     CHECK(sc >= 0);
@@ -791,7 +808,8 @@ int main(void) {
     }
 
     CHECK(snapshot_accept() == 0);
-    CHECK(snapshot_threads_accept() == 0);
+    CHECK(snapshot_threads_accept(0) == 0);
+    CHECK(snapshot_threads_accept(1) == 0);
     CHECK(snapshot_tree_accept() == 0);
     CHECK(snapshot_image_accept() == 0);
     printf("syscall_accept: PASS\n");
