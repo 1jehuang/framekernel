@@ -350,9 +350,13 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     // Initialize physical frame allocator and adaptive kernel heap:
     // 32 MiB on 256 MiB QEMU, 512 MiB on >=1 GiB QEMU/AWS hosts (for rustc/libLLVM rootfs).
     let usable_bytes: u64 = boot_info.usable_regions().iter().map(|r| r.len).sum();
-    let heap_pages = if cfg!(feature = "jcode-workload") && usable_bytes >= 12 * 1024 * 1024 * 1024
+    let heap_pages = if cfg!(feature = "jcode-workload") && usable_bytes >= 15 * 1024 * 1024 * 1024
     {
-        1_572_864 // 6 GiB for this explicit benchmark fixture only
+        // The RAM-backed VFS holds the whole Jcode target dir (464+ crates
+        // exhausted 6 GiB); leave ~4.5 GiB of frames for rustc/clang/ld.
+        2_883_584 // 11 GiB for this explicit benchmark fixture only
+    } else if cfg!(feature = "jcode-workload") && usable_bytes >= 12 * 1024 * 1024 * 1024 {
+        1_572_864 // 6 GiB
     } else if usable_bytes >= 3840 * 1024 * 1024 {
         655_360 // 2560 MiB: rootfs + vendored-registry Cargo workloads
     } else if usable_bytes >= 2304 * 1024 * 1024 {
