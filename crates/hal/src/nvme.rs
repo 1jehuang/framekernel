@@ -88,6 +88,7 @@ pub const fn nvme_cq_slot_offset(head: u16) -> usize {
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod driver {
+    extern crate alloc;
     use crate::mm::{self, PhysFrame};
     use crate::pci::{self, PciDevice};
 
@@ -232,7 +233,14 @@ mod driver {
         admin: QueuePair,
         io: QueuePair,
         dma_buf: PhysFrame,
+        /// Bounce frames for multi-page reads (IOMMU-mapped for the device's
+        /// lifetime; never freed, like the queues) and the PRP list frame.
+        bulk: alloc::vec::Vec<PhysFrame>,
+        prp_list: PhysFrame,
     }
+
+    /// Pages per multi-page read when MDTS allows (1 MiB).
+    const BULK_PAGES: usize = 256;
 
     impl NvmeController {
         pub fn init(dev: &PciDevice) -> Result<Self, &'static str> {
@@ -273,8 +281,21 @@ mod driver {
             let io = QueuePair::new(1)?;
             let dma_buf = mm::alloc_frame().ok_or("OOM allocating NVMe DMA buffer")?;
             mm::zero_frame(&dma_buf);
-            for f in [&admin.sq, &admin.cq, &io.sq, &io.cq, &dma_buf] {
+            let prp_list = mm::alloc_frame().ok_or("OOM allocating NVMe PRP list")?;
+            mm::zero_frame(&prp_list);
+            for f in [&admin.sq, &admin.cq, &io.sq, &io.cq, &dma_buf, &prp_list] {
                 crate::iommu::map_dma(dev, f, true)?;
+            }
+            // Bulk bounce frames: device-writable only. Best effort: on OOM or
+            // mapping failure fall back to single-page reads.
+            let mut bulk = alloc::vec::Vec::with_capacity(BULK_PAGES);
+            while bulk.len() < BULK_PAGES {
+                let Some(f) = mm::alloc_frame() else { break };
+                if crate::iommu::map_dma(dev, &f, true).is_err() {
+                    mm::dealloc_frame(f);
+                    break;
+                }
+                bulk.push(f);
             }
 
             // Program AQA (0x24), ASQ (0x28), ACQ (0x30), then enable CC (0x14).
@@ -317,13 +338,24 @@ mod driver {
             create_sq.cdw11 = (1 << 16) | 1; // CQID=1 | PC=1
             admin.submit_and_wait(bar0, dstrd, create_sq)?;
 
-            Ok(Self {
+            let mut me = Self {
                 bar0,
                 dstrd,
                 admin,
                 io,
                 dma_buf,
-            })
+                bulk,
+                prp_list,
+            };
+            // Respect MDTS (Identify Controller byte 77, units of the 4 KiB
+            // minimum page size; 0 = unlimited).
+            me.identify_serial()?;
+            // SAFETY: `dma_buf` holds the 4 KiB Identify Controller structure just DMA'd.
+            let mdts = unsafe { core::ptr::read_volatile((me.dma_buf.addr + 77) as *const u8) };
+            if mdts != 0 && mdts < 20 {
+                me.bulk.truncate(me.bulk.len().min(1usize << mdts));
+            }
+            Ok(me)
         }
 
         /// Issue Identify Controller (opcode 0x06, CNS=1) and return the 20-byte ASCII serial.
@@ -408,6 +440,53 @@ mod driver {
                     out.as_mut_ptr(),
                     512,
                 );
+            }
+            Ok(())
+        }
+
+        /// Largest `read_pages` transfer in bytes (0 if bulk reads are unavailable).
+        pub fn max_read_bytes(&self) -> usize {
+            if self.bulk.len() < 2 {
+                0
+            } else {
+                self.bulk.len() * 4096
+            }
+        }
+
+        /// Read `out.len()` bytes (a multiple of 4 KiB, at most
+        /// `max_read_bytes()`) starting at 512-byte `lba` in one NVMe command,
+        /// using a PRP list over the pre-mapped bounce frames.
+        pub fn read_pages(&mut self, lba: u64, out: &mut [u8]) -> Result<(), &'static str> {
+            let pages = out.len() / 4096;
+            if out.len() % 4096 != 0 || pages == 0 || pages > self.bulk.len() {
+                return Err("NVMe read_pages: bad length");
+            }
+            let mut cmd = SqEntry::ZERO;
+            cmd.cdw0 = 0x02; // NVM Read
+            cmd.nsid = 1;
+            cmd.prp1 = self.bulk[0].addr;
+            if pages == 2 {
+                cmd.prp2 = self.bulk[1].addr;
+            } else if pages > 2 {
+                for (i, f) in self.bulk[1..pages].iter().enumerate() {
+                    // SAFETY: `prp_list` is our exclusively owned 4 KiB frame; at
+                    // most 255 (< 512) 8-byte entries are written.
+                    unsafe {
+                        core::ptr::write_volatile((self.prp_list.addr as *mut u64).add(i), f.addr);
+                    }
+                }
+                cmd.prp2 = self.prp_list.addr;
+            }
+            cmd.cdw10 = lba as u32;
+            cmd.cdw11 = (lba >> 32) as u32;
+            cmd.cdw12 = (pages * 8 - 1) as u32; // 0-based count of 512 B blocks
+            self.io.submit_and_wait(self.bar0, self.dstrd, cmd)?;
+            for (chunk, f) in out.chunks_exact_mut(4096).zip(&self.bulk) {
+                // SAFETY: each bulk frame is an owned 4 KiB frame the command
+                // completed DMA into; `chunk` is exactly 4096 bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(f.addr as *const u8, chunk.as_mut_ptr(), 4096);
+                }
             }
             Ok(())
         }

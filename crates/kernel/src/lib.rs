@@ -645,13 +645,27 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     } else {
                         16 * 1024 * 1024
                     });
-                    let mut cache = [0u8; 4096];
+                    // Sequential readahead window: one multi-page NVMe
+                    // command (up to 1 MiB, MDTS-limited) instead of one per 4 KiB.
+                    let win = ctrl.max_read_bytes().max(4096);
+                    let win_sectors = (win / 512) as u64;
+                    let mut cache = alloc::vec![0u8; win];
                     let mut cached = None;
+                    let t0 = hal::rng::rdtsc();
+                    let mut cmds = 0u64;
                     if let Ok(n) = tarfs::mount_tar_from_nvme(
                         |lba, sec| {
-                            let base = lba & !7;
+                            let base = lba - lba % win_sectors;
                             if cached != Some(base) {
-                                if ctrl.read_page(base, &mut cache).is_err() {
+                                cmds += 1;
+                                let ok = if win > 4096 {
+                                    ctrl.read_pages(base, &mut cache).is_ok()
+                                } else {
+                                    let page: &mut [u8; 4096] =
+                                        (&mut cache[..4096]).try_into().unwrap();
+                                    ctrl.read_page(base, page).is_ok()
+                                };
+                                if !ok {
                                     cached = None;
                                     return ctrl.read_sector(lba, sec);
                                 }
@@ -666,9 +680,12 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         &mut dvfs,
                     ) {
                         kprintln!(
-                            "[rust-kernel] M24b: mounted NVMe dynamic rootfs ({} entries from LBA 100, serial \"{}\")",
+                            "[rust-kernel] M24b: mounted NVMe dynamic rootfs ({} entries from LBA 100, serial \"{}\") in {} Mcyc, {} NVMe reads of {} KiB",
                             n,
-                            serial_str
+                            serial_str,
+                            (hal::rng::rdtsc() - t0) / 1_000_000,
+                            cmds,
+                            win / 1024
                         );
                         dyn_vfs_opt = Some(dvfs);
                     }
