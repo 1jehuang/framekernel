@@ -808,8 +808,11 @@ interrupt state and scheduler lifetimes remain unproved.**
   and restored on SwitchThread/SwitchTask/preempt/`resume_user` (non-user
   values load as 0). `usertest-gs-base` reads through `gs:` across 1000
   syscalls and runs twice to show a fresh task starts with GS=0 (boot log
-  `P0.5 user GS ok`). Live snapshot images do not yet carry GS.base
-  (restores as 0).
+  `P0.5 user GS ok`). Snapshot images (format v3, `RKSNAP\0\x03`) carry
+  GS.base per thread, decoded only if a canonical user address; v2 images
+  still import with GS.base 0 (host tests in `image_io`/`snapshot_image`).
+  `snapshot_image_accept` sets GS before freeze and checks `gs:` and
+  `ARCH_GET_GS` in the imported, thawed clone.
 - Prove per-CPU MSR/descriptor installation and AP bring-up, including correct
   TSS/IST ownership. Connect tenant selection, core-scheduling topology and
   supported IBPB/VERW barriers to every actual cross-tenant return path.

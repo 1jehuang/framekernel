@@ -410,9 +410,17 @@ static int snapshot_image_accept(void) {
     CHECK(heap != MAP_FAILED);
     for (size_t i = 0; i < hn; i++) heap[i] = (unsigned char)(i * 7 + 3);
     snap_mem = 77;
+    /* User GS.base is part of the image (format v3): set before freeze,
+       must read back (arch_prctl and through gs:) in the imported clone. */
+    static unsigned long gs_mark[2] = {0x6a5c0ffee, 0};
+    CHECK(syscall(SYS_arch_prctl, 0x1001 /* ARCH_SET_GS */, gs_mark) == 0);
     long id = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
     if (id == 0) { /* the imported clone */
         int bad = snap_mem != 77;
+        unsigned long g = 0, w;
+        __asm__ volatile("mov %%gs:0, %0" : "=r"(w));
+        bad |= (syscall(SYS_arch_prctl, 0x1004 /* ARCH_GET_GS */, &g) != 0 ||
+                g != (unsigned long)gs_mark || w != 0x6a5c0ffee) << 3;
         for (size_t i = 0; i < hn; i++) bad |= (heap[i] != (unsigned char)(i * 7 + 3)) << 1;
         heap[0] = 1; /* still writable */
         unsigned char r[8];
@@ -420,6 +428,7 @@ static int snapshot_image_accept(void) {
         _exit(bad ? 100 + bad : 42);
     }
     CHECK(id > 0);
+    CHECK(syscall(SYS_arch_prctl, 0x1001, 0) == 0); /* importer: GS back to 0 */
     struct { unsigned long id, buf, len; } ex = {(unsigned long)id, 0, 0};
     long n = syscall(SYS_ioctl, sc, RK_EXPORT, &ex);
     CHECK(raw_err(n) == -ERANGE);

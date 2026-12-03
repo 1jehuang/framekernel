@@ -58,7 +58,13 @@ pub(in crate::linux_abi) const MAX_IMAGE: usize = 256 << 20;
 
 /// Linux `RLIMIT_AS`.
 const RLIMIT_AS: usize = 9;
-const REG_WORDS: usize = 20;
+/// Register blob words (v3: + GS.base at word 20). v2 images have 20.
+const REG_WORDS: usize = 21;
+const REG_WORDS_V2: usize = 20;
+
+const fn reg_words(v2: bool) -> usize {
+    if v2 { REG_WORDS_V2 } else { REG_WORDS }
+}
 const STATE_WORDS: usize = 6;
 
 fn prot_of(f: PageFlags) -> u64 {
@@ -123,19 +129,26 @@ fn regs_blob(r: &UserRegs) -> Vec<u8> {
         r.user_rcx,
         r.user_r11,
         r.iret as u64,
+        r.gs_base,
     ]);
     let (fx, n) = r.fx_state.to_sigframe();
     b.extend_from_slice(&fx[..n]);
     b
 }
 
-/// Registers from an untrusted blob: user RIP/RSP/FS.base, sanitized RFLAGS,
-/// an XSAVE image XRSTOR cannot fault on (`FxState::from_sigframe`).
-fn regs_from_blob(b: &[u8]) -> Option<UserRegs> {
-    if b.len() != REG_WORDS * 8 + FxState::sigframe_size() {
+/// Registers from an untrusted blob: user RIP/RSP/FS.base/GS.base, sanitized
+/// RFLAGS, an XSAVE image XRSTOR cannot fault on (`FxState::from_sigframe`).
+/// `v2`: a pre-GS image (GS.base restores as 0).
+fn regs_from_blob(b: &[u8], v2: bool) -> Option<UserRegs> {
+    let nw = reg_words(v2);
+    if b.len() != nw * 8 + FxState::sigframe_size() {
         return None;
     }
     let w = |i| word(b, i);
+    let gs = if v2 { 0 } else { w(20) };
+    if !privilege::is_user_fs_base(gs) {
+        return None;
+    }
     let iret = match w(19) {
         0 => false,
         1 => true,
@@ -166,12 +179,11 @@ fn regs_from_blob(b: &[u8]) -> Option<UserRegs> {
         rax: w(14),
         rsp,
         fs_base: fs,
-        // Not in the image format yet: GS.base restores as 0.
-        gs_base: 0,
+        gs_base: gs,
         user_rcx: w(17),
         user_r11: w(18),
         iret,
-        fx_state: FxState::from_sigframe(&b[REG_WORDS * 8..])?,
+        fx_state: FxState::from_sigframe(&b[nw * 8..])?,
     })
 }
 
@@ -239,8 +251,8 @@ const MAX_IMAGE_THREADS: usize = 256;
 const THREAD_WORDS: usize = 9;
 const NO_DEADLINE: u64 = u64::MAX;
 
-fn thread_rec_len() -> usize {
-    THREAD_WORDS * 8 + REG_WORDS * 8 + FxState::sigframe_size()
+fn thread_rec_len(v2: bool) -> usize {
+    THREAD_WORDS * 8 + reg_words(v2) * 8 + FxState::sigframe_size()
 }
 
 /// Sibling threads (runnable, then parked in `FUTEX_WAIT`). Deadlines are
@@ -273,8 +285,8 @@ fn threads_blob(p: &ProcessContext, frozen: u64) -> Vec<u8> {
 /// Apply an untrusted thread blob: distinct user-range tids other than the
 /// main one, user registers, aligned user futex words, user clear-tid
 /// pointers, SIGKILL/SIGSTOP never blocked.
-fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
-    let n = thread_rec_len();
+fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64, v2: bool) -> Option<()> {
+    let n = thread_rec_len(v2);
     if b.len() < 8 || (b.len() - 8) % n != 0 || (b.len() - 8) / n > MAX_IMAGE_THREADS {
         return None;
     }
@@ -301,7 +313,7 @@ fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
         if !user(w(7)) || w(8) > u32::MAX as u64 {
             return None;
         }
-        let regs = regs_from_blob(&rec[THREAD_WORDS * 8..])?;
+        let regs = regs_from_blob(&rec[THREAD_WORDS * 8..], v2)?;
         let t = SavedThread {
             tid,
             wait_deadline: abs(w(4)),
@@ -904,7 +916,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
         {
             return Err(-EINVAL);
         }
-        regs.push(regs_from_blob(&pi.blobs[0]).ok_or(-EINVAL)?);
+        regs.push(regs_from_blob(&pi.blobs[0], img.v2_regs).ok_or(-EINVAL)?);
     }
     let objs = objects_from_blob(&img.procs[0].blobs[4]).ok_or(-EINVAL)?;
     let zombies = zombies_from_blob(&img.procs[0].blobs[5], n).ok_or(-EINVAL)?;
@@ -955,7 +967,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             && apply_state(&mut t, &pi.blobs[1], mono_ns).is_some()
             && {
                 t.vpid = pi.vpid;
-                apply_threads(&mut t, &pi.blobs[2], mono_ns).is_some()
+                apply_threads(&mut t, &pi.blobs[2], mono_ns, img.v2_regs).is_some()
             };
         t.vmas = pi
             .vmas
@@ -1078,7 +1090,7 @@ mod tests {
     #[test]
     fn regs_roundtrip_and_reject_kernel_addresses() {
         let b = regs_blob(&regs());
-        let r = regs_from_blob(&b).expect("valid");
+        let r = regs_from_blob(&b, false).expect("valid");
         assert_eq!(
             (r.rcx, r.rsp, r.fs_base),
             (0x40_1000, 0x7fff_0000, 0x50_0000)
@@ -1086,13 +1098,23 @@ mod tests {
         let set = |i: usize, v: u64| {
             let mut b = b.clone();
             b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
-            regs_from_blob(&b)
+            regs_from_blob(&b, false)
         };
         assert!(set(7, 0xffff_8000_0000_0000).is_none()); // kernel RIP
         assert!(set(7, 0x0000_8000_0000_0000).is_none()); // noncanonical RIP
         assert!(set(15, 0xffff_ffff_ffff_f000).is_none()); // kernel RSP
         assert!(set(16, 0xffff_8000_0000_0000).is_none()); // kernel FS.base
         assert!(set(19, 2).is_none()); // iret flag
+        assert!(set(20, 0xffff_8000_0000_0000).is_none()); // kernel GS.base
+        assert!(set(20, 0x0000_8000_0000_0000).is_none()); // noncanonical GS
+        assert_eq!(set(20, 0x60_0000).unwrap().gs_base, 0x60_0000);
+        // A v2 (pre-GS) blob: 20 words, GS.base decodes as 0.
+        let mut v2 = b[..REG_WORDS_V2 * 8].to_vec();
+        v2.extend_from_slice(&b[REG_WORDS * 8..]);
+        let r2 = regs_from_blob(&v2, true).expect("v2 decodes");
+        assert_eq!((r2.rcx, r2.fs_base, r2.gs_base), (0x40_1000, 0x50_0000, 0));
+        assert!(regs_from_blob(&v2, false).is_none());
+        assert!(regs_from_blob(&b, true).is_none());
         // IOPL 3, NT, VM, IF clear: sanitized, never trusted.
         let r = set(6, 0x3000 | 0x4000 | 0x2_0000).unwrap();
         assert_eq!(
@@ -1100,11 +1122,11 @@ mod tests {
             privilege::sanitize_user_rflags(0x3000 | 0x4000 | 0x2_0000)
         );
         assert_eq!(r.r11 & 0x3000, 0);
-        assert!(regs_from_blob(&b[..b.len() - 1]).is_none());
+        assert!(regs_from_blob(&b[..b.len() - 1], false).is_none());
         // MXCSR reserved bits would #GP in XRSTOR.
         let mut m = b.clone();
         m[REG_WORDS * 8 + 24..REG_WORDS * 8 + 28].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(regs_from_blob(&m).is_none());
+        assert!(regs_from_blob(&m, false).is_none());
     }
 
     #[test]
@@ -1154,7 +1176,7 @@ mod tests {
         let b = threads_blob(&p, 1_000);
         let mut q = ProcessContext::new(8, CowVfs::new(0));
         q.vpid = 7;
-        apply_threads(&mut q, &b, 50_000).expect("valid");
+        apply_threads(&mut q, &b, 50_000, false).expect("valid");
         assert_eq!(q.active_tid, 9);
         assert_eq!(q.runnable[0].tid, 11);
         assert_eq!(q.runnable[0].wait_deadline, Some(50_500)); // rebased
@@ -1162,13 +1184,13 @@ mod tests {
         assert_eq!(q.futex_parked[0].0, 0x60_1000);
         assert_eq!(q.futex_parked[0].1, Some(51_000));
         assert!(q.threads.threads.contains_key(&12));
-        let rec = 8 + thread_rec_len();
+        let rec = 8 + thread_rec_len(false);
         let set = |i: usize, v: u64| {
             let mut b = b.clone();
             b[i..i + 8].copy_from_slice(&v.to_le_bytes());
             let mut q = ProcessContext::new(8, CowVfs::new(0));
             q.vpid = 7;
-            apply_threads(&mut q, &b, 50_000)
+            apply_threads(&mut q, &b, 50_000, false)
         };
         assert!(set(rec, 11).is_none()); // duplicate tid
         assert!(set(8, 7).is_none()); // tid of the main thread
@@ -1179,7 +1201,7 @@ mod tests {
         assert!(set(8 + (THREAD_WORDS + 7) * 8, 0xffff_8000_0000_0000).is_none()); // RIP
         assert!(set(0, 0).is_none()); // active tid
         let mut q = ProcessContext::new(8, CowVfs::new(0));
-        assert!(apply_threads(&mut q, &b[..b.len() - 1], 0).is_none());
+        assert!(apply_threads(&mut q, &b[..b.len() - 1], 0, false).is_none());
     }
 
     #[test]

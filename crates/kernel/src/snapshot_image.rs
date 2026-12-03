@@ -19,7 +19,10 @@ use alloc::vec::Vec;
 
 use crate::cas::CasDigest;
 
-const MAGIC: &[u8; 8] = b"RKSNAP\0\x02";
+/// v3: per-process/thread register blobs gained a GS.base word (image_io
+/// `REG_WORDS`). v2 images still decode, flagged `v2_regs`.
+const MAGIC: &[u8; 8] = b"RKSNAP\0\x03";
+const MAGIC_V2: &[u8; 8] = b"RKSNAP\0\x02";
 pub const PAGE: usize = 4096;
 /// Bounds checked while decoding, before allocating.
 pub const MAX_PROCS: usize = 1024;
@@ -205,6 +208,9 @@ pub struct SnapImage {
     /// Files `PageBody::File` pages come from: absolute VFS path and the
     /// digest of the whole file's contents at freeze.
     pub files: Vec<(String, CasDigest)>,
+    /// Decoded from a v2 image: register blobs have no GS.base word.
+    /// Encoding preserves it (same bytes back), new images are v3.
+    pub v2_regs: bool,
 }
 
 impl SnapImage {
@@ -243,7 +249,7 @@ impl SnapImage {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Vec::with_capacity(64 + self.bodies.len() * (PAGE + 32));
-        w.extend_from_slice(MAGIC);
+        w.extend_from_slice(if self.v2_regs { MAGIC_V2 } else { MAGIC });
         put(&mut w, self.mono_ns);
         put(&mut w, self.bodies.len() as u64);
         for (d, data) in &self.bodies {
@@ -305,7 +311,9 @@ impl SnapImage {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ImageError> {
         let mut r = Reader { b: bytes };
-        if r.take(8)? != MAGIC {
+        let magic = r.take(8)?;
+        let v2_regs = magic == MAGIC_V2;
+        if magic != MAGIC && !v2_regs {
             return Err(ImageError::BadMagic);
         }
         let mono_ns = r.u64()?;
@@ -412,6 +420,7 @@ impl SnapImage {
             procs,
             bodies,
             files,
+            v2_regs,
         })
     }
 }
@@ -636,6 +645,19 @@ mod tests {
             bad(&|p| p.pages.insert(0, (0x3f_f000, PageBody::Zero))),
             inv
         );
+    }
+
+    #[test]
+    fn v2_magic_decodes_flagged_and_reencodes_identically() {
+        let img = sample();
+        let mut b = img.encode();
+        assert_eq!(&b[..8], MAGIC);
+        b[..8].copy_from_slice(MAGIC_V2);
+        let old = SnapImage::decode(&b).expect("v2 decodes");
+        assert!(old.v2_regs && !img.v2_regs);
+        assert_eq!(old.encode(), b);
+        b[7] = 1;
+        assert_eq!(SnapImage::decode(&b), Err(ImageError::BadMagic));
     }
 
     #[test]
