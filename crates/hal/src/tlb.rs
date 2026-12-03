@@ -1964,7 +1964,7 @@ mod tso_proofs {
 /// anything, so every mix still contains every root that may be cached.
 #[cfg(any(kani, test))]
 mod rootset_model {
-    use super::rootset::{self, Slots, SLOTS};
+    use super::rootset::{self, SLOTS, Slots};
 
     pub const K: u64 = 0x1000;
     pub const R: u64 = 0x2000;
@@ -2168,5 +2168,60 @@ mod rootset_tests {
         m.switch(K);
         m.irq_prune();
         assert!(m.slots.iter().all(|&s| s != K), "kernel root never tracked");
+    }
+}
+
+#[cfg(test)]
+mod range_flush_tests {
+    use super::*;
+
+    /// Callers that change several pages but publish one shootdown (e.g.
+    /// `flush_root_cpus`, batched unmaps) rely on every responder flushing its
+    /// whole TLB. This breaks if `respond` ever flushes less (the `Responder`
+    /// trait carries no VA to flush by).
+    #[test]
+    fn respond_always_flushes_all() {
+        struct Rec {
+            generation_: u64,
+            flushes: u32,
+            acked: Option<(usize, u64)>,
+        }
+        impl Responder for Rec {
+            fn read_gen(&self) -> u64 {
+                self.generation_
+            }
+            fn flush_all(&mut self) {
+                assert!(self.acked.is_none(), "flush must precede the ack");
+                self.flushes += 1;
+            }
+            fn ack(&mut self, cpu: usize, generation: u64) {
+                self.acked = Some((cpu, generation));
+            }
+        }
+        for g in [1, 2, u64::MAX] {
+            let mut r = Rec {
+                generation_: g,
+                flushes: 0,
+                acked: None,
+            };
+            respond(&mut r, 3);
+            assert_eq!(r.flushes, 1);
+            assert_eq!(r.acked, Some((3, g)));
+        }
+    }
+
+    /// `flush_root_cpus` / `flush_all_cpus` use `plan_all` locally, which
+    /// must drop every PCID's entries (both KPTI halves), never one context.
+    #[test]
+    fn local_full_flush_covers_every_pcid() {
+        for invpcid in [false, true] {
+            for pcide in [false, true] {
+                let op = plan_all(FlushCaps { invpcid, pcide });
+                assert!(
+                    matches!(op, FlushOp::InvpcidAll | FlushOp::Cr4PgeToggle),
+                    "{op:?}"
+                );
+            }
+        }
     }
 }
