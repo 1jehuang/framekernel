@@ -1400,6 +1400,96 @@ static int tenant_unix_isolation(void) {
 
 // P1.1 hostile-path regression: `..`, repeated slashes, `*at` with dirfd and
 // AT_FDCWD can never name anything above the sandbox root, with Linux errnos.
+static volatile int sy_stop;
+static void *sy_swapper(void *arg) {
+    (void)arg;
+    for (unsigned i = 0; !sy_stop; i++) {
+        const char *t = (i & 1) ? "in" : "../../../../../../..";
+        unlink("/workspace/sy/tmp");
+        if (symlink(t, "/workspace/sy/tmp") == 0)
+            rename("/workspace/sy/tmp", "/workspace/sy/sw");
+    }
+    return 0;
+}
+
+/* P1.1 hostile symlinks: absolute targets restart at the tenant root,
+ * `..` chains clamp there, loops are ELOOP, nofollow ops see the link,
+ * and a link swapped during concurrent walks never resolves elsewhere. */
+static int hostile_symlinks_accept(void) {
+    char b[64];
+    struct stat st;
+    mkdir("/workspace/sy", 0755);
+    CHECK(mkdir("/workspace/sy/in", 0755) == 0 || errno == EEXIST);
+    int fd = open("/workspace/sy/in/f", O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    CHECK(fd >= 0 && write(fd, "IN", 2) == 2);
+    close(fd);
+    CHECK(chdir("/workspace/sy") == 0);
+    CHECK(symlink("in", "rel") == 0);
+    CHECK(symlink("/workspace/sy/in/f", "abs") == 0);
+    CHECK(symlink("../../../../../../../../workspace/sy/in", "up") == 0);
+    CHECK(symlink("/../../..", "root") == 0);
+    CHECK(symlink("lp", "lp") == 0);
+    CHECK(symlink("nowhere", "dang") == 0);
+    CHECK(symlink("in", "rel") == -1 && errno == EEXIST);
+    CHECK(symlink("", "e") == -1 && errno == ENOENT);
+    CHECK(symlink("x", "missing/e") == -1 && errno == ENOENT);
+    const char *ok[] = {"rel/f", "abs", "up/f", "root/workspace/sy/in/f",
+                        "rel/../in/f", "root/../../workspace/sy/rel/f",
+                        "/workspace/sy/up/../in/f"};
+    for (unsigned i = 0; i < sizeof ok / sizeof *ok; i++) {
+        fd = open(ok[i], O_RDONLY);
+        CHECK(fd >= 0 && read(fd, b, 8) == 2 && memcmp(b, "IN", 2) == 0);
+        close(fd);
+    }
+    CHECK(open("lp", O_RDONLY) == -1 && errno == ELOOP);
+    CHECK(open("lp/x", O_RDONLY) == -1 && errno == ELOOP);
+    CHECK(open("abs", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
+    CHECK(open("abs/x", O_RDONLY) == -1 && errno == ENOTDIR);
+    CHECK(open("dang", O_RDONLY) == -1 && errno == ENOENT);
+    CHECK(stat("root", &st) == 0 && S_ISDIR(st.st_mode));
+    CHECK(lstat("abs", &st) == 0 && S_ISLNK(st.st_mode) &&
+          st.st_size == (off_t)strlen("/workspace/sy/in/f"));
+    CHECK(stat("abs", &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 2);
+    CHECK(readlink("up", b, sizeof b) == (ssize_t)strlen("../../../../../../../../workspace/sy/in"));
+    CHECK(readlink("rel", b, 1) == 1 && b[0] == 'i');
+    CHECK(readlink("in", b, sizeof b) == -1 && errno == EINVAL);
+    CHECK(readlink("nope", b, sizeof b) == -1 && errno == ENOENT);
+    int dfd = open("/workspace/sy/rel", O_RDONLY | O_DIRECTORY);
+    CHECK(dfd >= 0);
+    CHECK(readlinkat(dfd, "../abs", b, sizeof b) == (ssize_t)strlen("/workspace/sy/in/f"));
+    fd = openat(dfd, "../../../../../workspace/sy/abs", O_RDONLY);
+    CHECK(fd >= 0);
+    close(fd);
+    close(dfd);
+    /* Creating through a dangling link creates its target. */
+    fd = open("dang", O_CREAT | O_WRONLY, 0644);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(stat("nowhere", &st) == 0 && S_ISREG(st.st_mode));
+    CHECK(unlink("rel") == 0 && stat("in/f", &st) == 0);
+    /* Swap a link while walking through it: only "in/f" or ENOENT. */
+    CHECK(symlink("in", "sw") == 0);
+    pthread_t th;
+    sy_stop = 0;
+    CHECK(pthread_create(&th, 0, sy_swapper, 0) == 0);
+    int hits = 0;
+    for (int i = 0; i < 3000; i++) {
+        fd = open("/workspace/sy/sw/f", O_RDONLY);
+        if (fd < 0) {
+            CHECK(errno == ENOENT);
+            continue;
+        }
+        CHECK(read(fd, b, 8) == 2 && memcmp(b, "IN", 2) == 0);
+        close(fd);
+        hits++;
+    }
+    sy_stop = 1;
+    pthread_join(th, 0);
+    printf("hostile_symlinks: swap hits %d/3000\n", hits);
+    CHECK(chdir("/") == 0);
+    return 0;
+}
+
 static int hostile_paths_accept(void) {
     char cwd[256];
     int fd = open("/workspace/hp.txt", O_CREAT | O_TRUNC | O_RDWR, 0644);
@@ -1566,6 +1656,8 @@ int main(void) {
     if (path_page_edge_accept() != 0)
         return 1;
     if (hostile_paths_accept() != 0)
+        return 1;
+    if (hostile_symlinks_accept() != 0)
         return 1;
     if (select_wakeup_accept() != 0)
         return 1;

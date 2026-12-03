@@ -223,6 +223,9 @@ const USER_MMAP_BASE: u64 = 0x0000_0080_1000_0000;
 
 // Linux open flags
 const O_CREAT: u64 = 0x40;
+const O_NOFOLLOW: u64 = 0x2_0000;
+const O_PATH: u64 = 0x20_0000;
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const O_DIRECTORY_FLAG: u64 = 0x1_0000;
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 const O_TRUNC: u64 = 0x200;
@@ -1310,7 +1313,27 @@ impl ProcessContext {
 
     /// `open` with the `O_CREAT` mode argument (masked by the fixed umask 022).
     pub fn open_path_mode(&mut self, path: &str, flags: u64, mode: u16) -> Result<usize, i64> {
-        let norm = CowVfs::normalize_path(&self.cwd, path).map_err(|e| e.to_errno())?;
+        let norm = if self.vfs.has_links() {
+            // Linux walk: links followed (the final one unless O_NOFOLLOW),
+            // `..` after a link relative to its target, contained in `/`.
+            let nofollow = flags & O_NOFOLLOW != 0;
+            let n = self
+                .vfs
+                .resolve_path(&self.cwd, path, !nofollow)
+                .map_err(|e| e.to_errno())?;
+            if nofollow
+                && flags & O_PATH == 0
+                && self
+                    .vfs
+                    .lst_mode("/", &n)
+                    .is_ok_and(|m| m & 0o170000 == 0o120000)
+            {
+                return Err(-40); // ELOOP
+            }
+            n
+        } else {
+            CowVfs::normalize_path(&self.cwd, path).map_err(|e| e.to_errno())?
+        };
         let writable = (flags & 0x3) != 0;
         // O_CREAT|O_EXCL on any existing name (file or directory): EEXIST.
         if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL
@@ -1763,7 +1786,8 @@ impl ProcessContext {
                 .close_fd(args.a1 as usize)
                 .map(|()| 0)
                 .unwrap_or_else(|e| e),
-            SYS_STAT | SYS_LSTAT => self.sys_newfstatat(AT_FDCWD, args.a1, args.a2),
+            SYS_STAT => self.sys_newfstatat(AT_FDCWD, args.a1, args.a2, 0),
+            SYS_LSTAT => self.sys_newfstatat(AT_FDCWD, args.a1, args.a2, AT_SYMLINK_NOFOLLOW),
             SYS_FSTAT => self.sys_fstat(args.a1 as usize, args.a2),
             SYS_POLL => self.sys_poll(args.a1, args.a2),
             SYS_LSEEK => self.sys_lseek(args.a1 as usize, args.a2 as i64, args.a3 as u32),
@@ -1776,7 +1800,8 @@ impl ProcessContext {
             SYS_SIGALTSTACK => 0,
             SYS_FCNTL => self.sys_fcntl(args.a1 as usize, args.a2, args.a3),
             SYS_STATX => self.sys_statx(args.a1 as i64, args.a2, args.a3, args.a5),
-            SYS_LINK | SYS_SYMLINK => self.sys_link_copy(args.a1, args.a2),
+            SYS_LINK => self.sys_link_copy(args.a1, args.a2),
+            SYS_SYMLINK => self.sys_symlinkat(args.a1, AT_FDCWD, args.a2),
             SYS_IOCTL => self.sys_ioctl(args.a1 as usize, args.a2, args.a3),
             SYS_PREAD64 => self.sys_pread64(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_PWRITE64 => self.sys_pwrite64(args.a1 as usize, args.a2, args.a3, args.a4),
@@ -1922,7 +1947,7 @@ impl ProcessContext {
             SYS_GETRUSAGE => self.sys_zero_struct(args.a2, 144),
             SYS_SYSINFO => self.sys_zero_struct(args.a1, 112),
             SYS_STATFS | SYS_FSTATFS => self.sys_statfs(args.a2),
-            SYS_SYMLINKAT => -ENOSYS,
+            SYS_SYMLINKAT => self.sys_symlinkat(args.a1, args.a2 as i64, args.a3),
             SYS_FSYNC | SYS_FDATASYNC | SYS_SYNCFS => self.sys_fsync(args.a1),
             SYS_SYNC_FILE_RANGE => {
                 if args.a4 & !7 != 0 {
@@ -1990,12 +2015,14 @@ impl ProcessContext {
                 args.a1,
                 if args.nr == SYS_RMDIR { 512 } else { 0 },
             ),
-            SYS_READLINK => self.sys_readlinkat(args.a1, args.a2, args.a3 as usize),
+            SYS_READLINK => self.sys_readlinkat(AT_FDCWD, args.a1, args.a2, args.a3 as usize),
             SYS_OPENAT => self.sys_openat(args.a1 as i64, args.a2, args.a3, args.a4),
             SYS_MKDIRAT => self.sys_mkdirat(args.a1 as i64, args.a2, args.a3),
-            SYS_NEWFSTATAT => self.sys_newfstatat(args.a1 as i64, args.a2, args.a3),
+            SYS_NEWFSTATAT => self.sys_newfstatat(args.a1 as i64, args.a2, args.a3, args.a4),
             SYS_UNLINKAT => self.sys_unlinkat(args.a1 as i64, args.a2, args.a3),
-            SYS_READLINKAT => self.sys_readlinkat(args.a2, args.a3, args.a4 as usize),
+            SYS_READLINKAT => {
+                self.sys_readlinkat(args.a1 as i64, args.a2, args.a3, args.a4 as usize)
+            }
             SYS_FACCESSAT | SYS_FACCESSAT2 => {
                 // faccessat (269) has no flags argument; faccessat2 does.
                 let flags = if args.nr == SYS_FACCESSAT2 {
@@ -2484,6 +2511,11 @@ impl ProcessContext {
         if raw.starts_with('/') || dirfd as i32 == -100 {
             return Ok(raw);
         }
+        if self.vfs.has_links() {
+            // No lexical `..` fold before the walk (`dirlink/../x`).
+            let base = self.rename_base(dirfd, &raw)?;
+            return Ok(alloc::format!("{base}/{raw}"));
+        }
         CowVfs::normalize_path(self.rename_base(dirfd, &raw)?, &raw).map_err(|e| e.to_errno())
     }
 
@@ -2503,7 +2535,6 @@ impl ProcessContext {
     /// chmod(2)/fchmodat(2)/fchmodat2(2). Every task is root (CAP_FOWNER),
     /// so no ownership check; bits outside 07777 are ignored like Linux.
     fn sys_fchmodat(&mut self, dirfd: i64, path_ptr: u64, mode: u64, flags: u64) -> i64 {
-        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
         const AT_EMPTY_PATH: u64 = 0x1000;
         if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
             return -EINVAL;
@@ -3177,8 +3208,18 @@ impl ProcessContext {
             .unwrap_or_else(|e| e.to_errno())
     }
 
-    fn sys_readlinkat(&self, path_ptr: u64, buf_ptr: u64, bufsiz: usize) -> i64 {
+    fn sys_readlinkat(&self, dirfd: i64, path_ptr: u64, buf_ptr: u64, bufsiz: usize) -> i64 {
         let path = match self.read_user_cstr(path_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if bufsiz as i32 <= 0 {
+            return -EINVAL;
+        }
+        if path.is_empty() {
+            return -2;
+        }
+        let path = match self.at_path(dirfd, path) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -3190,6 +3231,18 @@ impl ProcessContext {
                 .copy_out(buf_ptr, &target[..n])
                 .map(|()| n as i64)
                 .unwrap_or_else(|e| e);
+        }
+        match self.vfs.readlink(&self.cwd, &path) {
+            // Linux truncates silently and does not NUL-terminate.
+            Ok(t) => {
+                let n = t.len().min(bufsiz);
+                return self
+                    .copy_out(buf_ptr, &t[..n])
+                    .map(|()| n as i64)
+                    .unwrap_or_else(|e| e);
+            }
+            Err(crate::vfs::VfsError::NotFound) => {}
+            Err(e) => return e.to_errno(),
         }
         if self.vfs.is_dir(&self.cwd, &path)
             || self.file_data(&self.cwd, &path).is_ok()
@@ -3832,11 +3885,28 @@ impl ProcessContext {
         }
     }
 
-    fn sys_statx(&self, dirfd: i64, path_ptr: u64, _flags: u64, statx_ptr: u64) -> i64 {
+    fn sys_statx(&self, dirfd: i64, path_ptr: u64, flags: u64, statx_ptr: u64) -> i64 {
         let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
+        if flags & AT_SYMLINK_NOFOLLOW != 0 && !path.is_empty() && self.vfs.has_links() {
+            if let Ok(p) = self.at_path(dirfd, path.clone()) {
+                if let Some(len) = self.lstat_link(&p) {
+                    let mut stx = [0u8; 256];
+                    stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+                    stx[16..20].copy_from_slice(&1u32.to_le_bytes());
+                    stx[28..30].copy_from_slice(&0o120777u16.to_le_bytes());
+                    stx[32..40].copy_from_slice(&path_ino(&p).to_le_bytes());
+                    stx[140..144].copy_from_slice(&1u32.to_le_bytes());
+                    stx[40..48].copy_from_slice(&(len as u64).to_le_bytes());
+                    return self
+                        .copy_out(statx_ptr, &stx)
+                        .map(|()| 0)
+                        .unwrap_or_else(|e| e);
+                }
+            }
+        }
         let (is_dir, len, norm) = if dirfd >= 0 && path.is_empty() {
             let Some(Some(entry)) = self.fds.get(dirfd as usize) else {
                 return -EBADF;
@@ -3898,6 +3968,40 @@ impl ProcessContext {
             .unwrap_or_else(|e| e)
     }
 
+    /// Target length if `path` (from cwd) names a symlink, unfollowed.
+    fn lstat_link(&self, path: &str) -> Option<usize> {
+        if !self.vfs.has_links() {
+            return None;
+        }
+        self.vfs.readlink(&self.cwd, path).ok().map(|t| t.len())
+    }
+
+    /// symlink(2)/symlinkat(2): a real `S_IFLNK` inode (target stored
+    /// verbatim, resolved at walk time inside the tenant root).
+    fn sys_symlinkat(&mut self, target_ptr: u64, dirfd: i64, path_ptr: u64) -> i64 {
+        let target = match self.read_user_cstr(target_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let raw = match self.read_user_cstr(path_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if raw.is_empty() || target.is_empty() {
+            return -2;
+        }
+        let raw = match self.at_path(dirfd, raw) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        self.flush_wbuf();
+        let cwd = self.cwd.clone();
+        self.vfs
+            .symlink(target.as_bytes(), &cwd, &raw)
+            .map(|()| 0)
+            .unwrap_or_else(|e| e.to_errno())
+    }
+
     fn sys_link_copy(&mut self, old_ptr: u64, new_ptr: u64) -> i64 {
         let old_p = match self.read_user_cstr(old_ptr) {
             Ok(p) => p,
@@ -3921,7 +4025,7 @@ impl ProcessContext {
             .unwrap_or_else(|e| e.to_errno())
     }
 
-    fn sys_newfstatat(&self, dirfd: i64, path_ptr: u64, stat_ptr: u64) -> i64 {
+    fn sys_newfstatat(&self, dirfd: i64, path_ptr: u64, stat_ptr: u64, flags: u64) -> i64 {
         let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
@@ -3935,6 +4039,20 @@ impl ProcessContext {
             Err(e) => return e,
         };
         let mut st = [0u8; 144];
+        if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            if let Some(len) = self.lstat_link(&path) {
+                st[0..8].copy_from_slice(&1u64.to_le_bytes());
+                st[8..16].copy_from_slice(&path_ino(&path).to_le_bytes());
+                st[16..24].copy_from_slice(&1u64.to_le_bytes());
+                st[24..28].copy_from_slice(&0o120777u32.to_le_bytes());
+                st[48..56].copy_from_slice(&(len as i64).to_le_bytes());
+                st[56..64].copy_from_slice(&4096i64.to_le_bytes());
+                return self
+                    .copy_out(stat_ptr, &st)
+                    .map(|()| 0)
+                    .unwrap_or_else(|e| e);
+            }
+        }
         // Same (st_dev, st_ino) identity as fstat/statx: clang's FileManager
         // and cargo dedupe files and directories by it.
         if let Ok(norm) = crate::vfs::CowVfs::normalize_path(&self.cwd, &path) {
@@ -7679,6 +7797,22 @@ mod tests {
         p.close_fd(fd).unwrap();
         assert_eq!(p.file_data("/", "/tmp/e").unwrap().len(), 0);
         assert_eq!(p.open_path("/tmp/missing", O_TRUNC), Err(-2));
+    }
+
+    #[test]
+    fn symlink_open_nofollow_and_at_paths() {
+        let mut p = ProcessContext::new(10, CowVfs::new(1 << 20));
+        let fd = p.open_path("/tmp/f", O_CREAT | 1).unwrap();
+        p.close_fd(fd).unwrap();
+        p.vfs.symlink(b"f", "/", "/tmp/l").unwrap();
+        p.vfs.symlink(b"/tmp", "/", "/tmp/root").unwrap();
+        assert!(p.open_path("/tmp/l", 0).is_ok());
+        assert_eq!(p.open_path("/tmp/l", O_NOFOLLOW), Err(-40));
+        assert!(p.open_path("/tmp/l", O_NOFOLLOW | O_PATH).is_ok());
+        assert_eq!(p.open_path("/tmp/l/x", 0), Err(-20));
+        assert!(p.open_path("/tmp/root/root/root/f", 0).is_ok());
+        assert_eq!(p.lstat_link("/tmp/l"), Some(1));
+        assert_eq!(p.lstat_link("/tmp/f"), None);
     }
 
     #[test]

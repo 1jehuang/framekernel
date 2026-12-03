@@ -177,14 +177,14 @@ pub fn walk<'s>(
                 if target.contains(&0) {
                     return Err(WalkError::Invalid);
                 }
-                // Splice `target/` in front of the unwalked remainder.
-                let need = target.len() + 1;
-                if need > pos {
+                // Splice `target` in front of the unwalked remainder, which
+                // is empty or starts at the `/` after the link's name (a
+                // `link/` keeps its trailing slash on the target).
+                if target.len() > pos {
                     return Err(WalkError::NameTooLong);
                 }
-                pos -= need;
+                pos -= target.len();
                 scratch[pos..pos + target.len()].copy_from_slice(target);
-                scratch[pos + target.len()] = b'/';
                 // The link is resolved relative to its own directory (`n`
                 // unchanged) or, if absolute, from the tenant root.
                 if target[0] == b'/' {
@@ -284,6 +284,9 @@ mod tests {
         // `..` after a link is relative to the target, not lexical.
         assert_eq!(path("/", "/w/rel/..").unwrap(), "/w");
         assert_eq!(path("/", "/w/tof/.."), Err(WalkError::NotDir));
+        // A final link to a file resolves to the file; `link/` does not.
+        assert_eq!(path("/", "/w/tof").unwrap(), "/w/f");
+        assert_eq!(path("/", "/w/tof/"), Err(WalkError::NotDir));
         assert_eq!(path("/", "/w/loop"), Err(WalkError::Loop));
         assert_eq!(path("/", "/w/loop/x"), Err(WalkError::Loop));
         assert_eq!(path("/", "/w/empty"), Err(WalkError::NotFound));

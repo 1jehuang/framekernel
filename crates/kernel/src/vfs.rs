@@ -38,6 +38,8 @@ pub enum VfsError {
     ReadOnly,
     /// Rename/link across mounts: EXDEV.
     CrossDevice,
+    /// Too many symlink expansions, or `O_NOFOLLOW` on a link: ELOOP.
+    Loop,
 }
 
 /// Linux `NAME_MAX`: the longest single path component, in bytes.
@@ -60,6 +62,7 @@ impl VfsError {
             Self::Io => -5,             // -EIO
             Self::ReadOnly => -30,      // -EROFS
             Self::CrossDevice => -18,   // -EXDEV
+            Self::Loop => -40,          // -ELOOP
         }
     }
 }
@@ -77,6 +80,8 @@ enum OverlayEntry {
     /// An `S_IFSOCK` inode from AF_UNIX `bind`, naming a live socket by id,
     /// with its permission bits (0777 & ~umask at bind).
     Socket(u64, u16),
+    /// A symbolic link (`S_IFLNK | 0777`) and its target bytes.
+    Symlink(Arc<[u8]>),
     Whiteout,
 }
 
@@ -90,6 +95,8 @@ struct VfsLayer {
 #[derive(Debug, Clone)]
 pub struct VfsSnapshot {
     layer: Option<Arc<VfsLayer>>,
+    /// Some layer may hold a symlink (paths need the component walk).
+    links: bool,
 }
 
 /// Net change to a single path between a base `VfsSnapshot` and a newer `CowVfs` state.
@@ -104,6 +111,8 @@ pub enum VfsChangeKind {
     },
     /// Directory created, or its permission bits changed.
     DirCreated { mode: u16 },
+    /// Symbolic link created or retargeted.
+    SymlinkCreated { target: Vec<u8> },
     /// File removed (whiteout).
     Removed,
 }
@@ -118,6 +127,30 @@ pub struct VfsDiffEntry {
 /// `/proc/<pid|self>/ns`: the namespace directory exists for every task
 /// (bwrap opens it O_PATH to read namespace ids; missing entries are skipped).
 /// `/proc/<pid|self>` and its `ns` subdirectory are synthetic directories.
+/// How the component walk sees a looked-up entry (shared by
+/// `CowVfs::walk_links` and its Kani proof).
+fn walk_node(e: Option<&OverlayEntry>, synthetic: bool) -> crate::pathwalk::Node<'_> {
+    use crate::pathwalk::Node;
+    match e {
+        Some(OverlayEntry::Dir(_)) => Node::Dir,
+        Some(OverlayEntry::Symlink(t)) => Node::Symlink(t),
+        Some(OverlayEntry::Whiteout) => Node::Missing,
+        Some(_) => Node::Other,
+        // Synthetic trees are not in the overlay: walk through them.
+        None if synthetic => Node::Dir,
+        None => Node::Missing,
+    }
+}
+
+/// Trees served without overlay entries (pseudo-files and directories):
+/// the component walk passes through them as directories.
+fn is_synthetic(p: &str) -> bool {
+    is_proc_ns_dir(p)
+        || ["/proc/", "/sys/", "/dev/"]
+            .iter()
+            .any(|t| p.starts_with(t))
+}
+
 fn is_proc_ns_dir(p: &str) -> bool {
     p.strip_prefix("/proc/")
         .map(|r| r.strip_suffix("/ns").unwrap_or(r))
@@ -157,7 +190,72 @@ impl CowVfs {
     /// Namespace path (`cwd` + `raw`) to backing path, via the mount table.
     /// `write` refuses read-only mounts (EROFS).
     fn xl(&self, cwd: &str, raw: &str, write: bool) -> Result<String, VfsError> {
-        let norm = VfsState::normalize_path(cwd, raw)?;
+        self.xl_at(cwd, raw, write, true)
+    }
+    /// `xl` that leaves a final symlink unfollowed when `follow` is false
+    /// (lstat, readlink, unlink, rename, O_NOFOLLOW, creating names).
+    fn xl_at(&self, cwd: &str, raw: &str, write: bool, follow: bool) -> Result<String, VfsError> {
+        let norm = self.canon(cwd, raw, follow)?;
+        self.translate(norm, write)
+    }
+    /// Canonical namespace path of `cwd` + `raw`. Without symlinks in this
+    /// namespace it is the lexical fold (fast path, no extra lookups);
+    /// otherwise the Linux component walk (`pathwalk::walk`, proved
+    /// contained), which follows links inside the tenant root.
+    fn canon(&self, cwd: &str, raw: &str, follow: bool) -> Result<String, VfsError> {
+        if !self.inner.lock().links {
+            return VfsState::normalize_path(cwd, raw);
+        }
+        self.walk_links(cwd, raw, follow)
+    }
+    fn walk_links(&self, cwd: &str, raw: &str, follow: bool) -> Result<String, VfsError> {
+        use crate::pathwalk::{MAXSYMLINKS, Node, PATH_MAX, WalkError, walk};
+        if raw.is_empty() {
+            return Err(VfsError::NotFound);
+        }
+        let mut out = alloc::vec![0u8; PATH_MAX];
+        let mut scratch = alloc::vec![0u8; PATH_MAX];
+        // Lock order mounts -> state, as everywhere else; held for the
+        // whole walk so it sees one consistent tree.
+        let mounts = self.mounts.as_ref().map(|m| m.lock());
+        let st = self.inner.lock();
+        let lookup = |p: &[u8]| -> Node<'_> {
+            let Ok(p) = core::str::from_utf8(p) else {
+                return Node::Missing;
+            };
+            let backing;
+            let b = match &mounts {
+                None => p,
+                Some(m) => match m.resolve(p) {
+                    Ok(r) => {
+                        backing = r.backing;
+                        backing.as_str()
+                    }
+                    Err(_) => return Node::Missing,
+                },
+            };
+            walk_node(st.lookup_entry(b), is_synthetic(b))
+        };
+        let w = walk(
+            cwd.as_bytes(),
+            raw.as_bytes(),
+            follow,
+            MAXSYMLINKS,
+            lookup,
+            &mut out,
+            &mut scratch,
+        )
+        .map_err(|e| match e {
+            WalkError::NotFound => VfsError::NotFound,
+            WalkError::NotDir => VfsError::NotDir,
+            WalkError::NameTooLong => VfsError::NameTooLong,
+            WalkError::Loop => VfsError::Loop,
+            WalkError::Invalid => VfsError::InvalidPath,
+        })?;
+        out.truncate(w.len);
+        String::from_utf8(out).map_err(|_| VfsError::InvalidPath)
+    }
+    fn translate(&self, norm: String, write: bool) -> Result<String, VfsError> {
         let Some(m) = &self.mounts else {
             return Ok(norm);
         };
@@ -318,16 +416,47 @@ impl CowVfs {
         self.inner.lock().format_proc_vfs_diff()
     }
     pub fn mkdir(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
+        let p = self.xl_at(cwd, raw, true, false)?;
         self.inner.lock().mkdir("/", &p)
     }
     pub fn mkdir_mode(&mut self, cwd: &str, raw: &str, mode: u16) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
+        let p = self.xl_at(cwd, raw, true, false)?;
         self.inner.lock().mkdir_mode("/", &p, mode)
     }
     pub fn st_mode(&self, cwd: &str, raw: &str) -> Result<u32, VfsError> {
         let p = self.xl(cwd, raw, false)?;
         self.inner.lock().st_mode("/", &p)
+    }
+    /// True once a symlink exists in this namespace (slow path active).
+    pub fn has_links(&self) -> bool {
+        self.inner.lock().links
+    }
+    /// Canonical namespace path of `cwd` + `raw` (links followed except a
+    /// final one when `follow` is false): what an fd opened there names.
+    pub fn resolve_path(&self, cwd: &str, raw: &str, follow: bool) -> Result<String, VfsError> {
+        self.canon(cwd, raw, follow)
+    }
+    /// `lstat` mode: a final symlink is reported as `S_IFLNK | 0777`.
+    pub fn lst_mode(&self, cwd: &str, raw: &str) -> Result<u32, VfsError> {
+        let p = self.xl_at(cwd, raw, false, false)?;
+        self.inner.lock().st_mode("/", &p)
+    }
+    /// `symlink(target, cwd + raw)`: EEXIST if the name exists (a final
+    /// link is not followed), ENOENT for an empty target or missing parent.
+    pub fn symlink(&mut self, target: &[u8], cwd: &str, raw: &str) -> Result<(), VfsError> {
+        if target.is_empty() || raw.is_empty() {
+            return Err(VfsError::NotFound);
+        }
+        if target.len() >= crate::pathwalk::PATH_MAX {
+            return Err(VfsError::NameTooLong);
+        }
+        let p = self.xl_at(cwd, raw, true, false)?;
+        self.inner.lock().symlink("/", &p, target)
+    }
+    /// `readlink`: the target of a final symlink; EINVAL for a non-link.
+    pub fn readlink(&self, cwd: &str, raw: &str) -> Result<Arc<[u8]>, VfsError> {
+        let p = self.xl_at(cwd, raw, false, false)?;
+        self.inner.lock().readlink(&p)
     }
     pub fn check_write_quota(&self, cwd: &str, raw: &str, len: usize) -> Result<(), VfsError> {
         let p = self.xl(cwd, raw, true)?;
@@ -420,11 +549,11 @@ impl CowVfs {
         self.inner.lock().read_file("/", &p)
     }
     pub fn rmdir(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
+        let p = self.xl_at(cwd, raw, true, false)?;
         self.inner.lock().rmdir("/", &p)
     }
     pub fn unlink(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
+        let p = self.xl_at(cwd, raw, true, false)?;
         self.inner.lock().unlink("/", &p)
     }
     pub fn rename(
@@ -434,11 +563,17 @@ impl CowVfs {
         new: &str,
         noreplace: bool,
     ) -> Result<(), VfsError> {
-        if self.mounts.is_none() {
-            return self.inner.lock().rename(cwd, old, new, noreplace);
+        if old.is_empty() || new.is_empty() {
+            return Err(VfsError::NotFound);
         }
-        let norm_old = VfsState::normalize_path(cwd, old)?;
-        let norm_new = VfsState::normalize_path(cwd, new)?;
+        let norm_old = self.canon(cwd, old, false)?;
+        let norm_new = self.canon(cwd, new, false)?;
+        if self.mounts.is_none() {
+            return self
+                .inner
+                .lock()
+                .rename("/", &norm_old, &norm_new, noreplace);
+        }
         let (a, b) = {
             let m = self
                 .mounts
@@ -466,7 +601,7 @@ impl CowVfs {
         is_proc_ns_dir(&p) || self.inner.lock().is_dir("/", &p)
     }
     pub fn mksock(&mut self, cwd: &str, raw: &str, id: u64) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
+        let p = self.xl_at(cwd, raw, true, false)?;
         self.inner.lock().mksock("/", &p, id)
     }
     pub fn socket_id(&self, cwd: &str, raw: &str) -> Result<Option<u64>, VfsError> {
@@ -518,6 +653,9 @@ struct VfsState {
     max_delta_bytes: usize,
     max_inodes: usize,
     diff_baseline: Option<VfsSnapshot>,
+    /// Sticky: a symlink was ever created in this tree (or its base).
+    /// While false, path resolution keeps the lexical fast path.
+    links: bool,
 }
 
 /// A sandbox's CoW delta usage against its quotas (`statfs`).
@@ -544,6 +682,7 @@ impl VfsState {
             max_delta_bytes,
             max_inodes: DEFAULT_MAX_INODES,
             diff_baseline: None,
+            links: false,
         };
         vfs.overlay
             .insert(String::from("/"), OverlayEntry::Dir(0o755));
@@ -609,6 +748,7 @@ impl VfsState {
         }
         VfsSnapshot {
             layer: self.base.clone(),
+            links: self.links,
         }
     }
 
@@ -623,6 +763,7 @@ impl VfsState {
             max_delta_bytes: self.max_delta_bytes,
             max_inodes: self.max_inodes,
             diff_baseline: Some(snap),
+            links: self.links,
         }
     }
 
@@ -637,6 +778,7 @@ impl VfsState {
             max_delta_bytes: self.max_delta_bytes,
             max_inodes: self.max_inodes,
             diff_baseline: Some(snap.clone()),
+            links: snap.links,
         }
     }
 
@@ -647,6 +789,7 @@ impl VfsState {
         self.charges.clear();
         self.delta_bytes = 0;
         self.diff_baseline = Some(snap.clone());
+        self.links = snap.links;
     }
 
     /// Snapshot the current state and make it the new baseline for `/proc/self/vfs_diff`.
@@ -660,7 +803,10 @@ impl VfsState {
     ///
     /// Line format: `<M|D|R> <size_bytes> <path>\n`
     pub fn format_proc_vfs_diff(&self) -> String {
-        let empty = VfsSnapshot { layer: None };
+        let empty = VfsSnapshot {
+            layer: None,
+            links: false,
+        };
         let baseline = self.diff_baseline.as_ref().unwrap_or(&empty);
         let mut out = String::new();
         for entry in self.diff_since(baseline) {
@@ -670,6 +816,9 @@ impl VfsState {
                 }
                 VfsChangeKind::DirCreated { .. } => {
                     out.push_str(&format!("D 0 {}\n", entry.path));
+                }
+                VfsChangeKind::SymlinkCreated { ref target } => {
+                    out.push_str(&format!("L {} {}\n", target.len(), entry.path));
                 }
                 VfsChangeKind::Removed => {
                     out.push_str(&format!("R 0 {}\n", entry.path));
@@ -697,7 +846,10 @@ impl VfsState {
             match self.lookup_entry(&path[..slash]) {
                 Some(OverlayEntry::Dir(_)) => (),
                 Some(
-                    OverlayEntry::File(..) | OverlayEntry::Lazy(..) | OverlayEntry::Socket(..),
+                    OverlayEntry::File(..)
+                    | OverlayEntry::Lazy(..)
+                    | OverlayEntry::Socket(..)
+                    | OverlayEntry::Symlink(_),
                 ) => {
                     return Err(VfsError::NotDir);
                 }
@@ -755,6 +907,45 @@ impl VfsState {
         match self.lookup_entry(&path) {
             Some(OverlayEntry::Socket(id, _)) => Ok(Some(*id)),
             Some(_) => Ok(None),
+            None => Err(VfsError::NotFound),
+        }
+    }
+
+    /// Create a symlink inode at `path` naming `target` (EEXIST if the
+    /// name exists, ENOENT/ENOTDIR for a bad parent). The target bytes are
+    /// charged to the delta quota like file contents (ENOSPC).
+    pub fn symlink(&mut self, cwd: &str, raw: &str, target: &[u8]) -> Result<(), VfsError> {
+        let path = Self::normalize_path(cwd, raw)?;
+        if path == "/" || self.lookup_entry(&path).is_some() {
+            return Err(VfsError::AlreadyExists);
+        }
+        for (slash, _) in path.match_indices('/').skip(1) {
+            match self.lookup_entry(&path[..slash]) {
+                Some(OverlayEntry::Dir(_)) => (),
+                Some(_) => return Err(VfsError::NotDir),
+                None => return Err(VfsError::NotFound),
+            }
+        }
+        self.admit_name(&path)?;
+        let delta = self
+            .delta_bytes
+            .checked_add(target.len())
+            .filter(|n| *n <= self.max_delta_bytes)
+            .ok_or(VfsError::QuotaExceeded)?;
+        self.delta_bytes = delta;
+        self.charges.insert(path.clone(), target.len());
+        self.overlay
+            .insert(path, OverlayEntry::Symlink(Arc::from(target)));
+        self.links = true;
+        Ok(())
+    }
+
+    /// The target of the symlink at canonical `path`: EINVAL for another
+    /// inode, ENOENT for none.
+    pub fn readlink(&self, path: &str) -> Result<Arc<[u8]>, VfsError> {
+        match self.lookup_entry(path) {
+            Some(OverlayEntry::Symlink(t)) => Ok(Arc::clone(t)),
+            Some(_) => Err(VfsError::InvalidPath),
             None => Err(VfsError::NotFound),
         }
     }
@@ -826,6 +1017,7 @@ impl VfsState {
             Some(OverlayEntry::File(_, mode) | OverlayEntry::Lazy(_, mode)) => Ok(*mode),
             Some(OverlayEntry::Dir(_)) => Err(VfsError::IsDir),
             Some(OverlayEntry::Socket(..)) => Err(VfsError::IsSocket),
+            Some(OverlayEntry::Symlink(_)) => Ok(0o777),
             Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
         }
     }
@@ -839,6 +1031,7 @@ impl VfsState {
             }
             Some(OverlayEntry::Dir(m)) => Ok(0o040000 | u32::from(*m)),
             Some(OverlayEntry::Socket(_, m)) => Ok(0o140000 | u32::from(*m)),
+            Some(OverlayEntry::Symlink(_)) => Ok(0o120777),
             Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
         }
     }
@@ -853,6 +1046,8 @@ impl VfsState {
             Some(OverlayEntry::Lazy(f, _)) => OverlayEntry::Lazy(Arc::clone(f), mode),
             Some(OverlayEntry::Dir(_)) => OverlayEntry::Dir(mode),
             Some(OverlayEntry::Socket(id, _)) => OverlayEntry::Socket(*id, mode),
+            // Link modes are fixed at 0777 (Linux: lchmod is EOPNOTSUPP).
+            Some(OverlayEntry::Symlink(_)) => return Err(VfsError::InvalidPath),
             Some(OverlayEntry::Whiteout) | None => return Err(VfsError::NotFound),
         };
         if !self.charges.contains_key(&path) {
@@ -995,6 +1190,8 @@ impl VfsState {
             Some(OverlayEntry::Lazy(f, _)) => crate::lazyfs::load(f).map_err(|()| VfsError::Io),
             Some(OverlayEntry::Dir(_)) => Err(VfsError::IsDir),
             Some(OverlayEntry::Socket(..)) => Err(VfsError::IsSocket),
+            // Reached only when a caller left the final link unfollowed.
+            Some(OverlayEntry::Symlink(_)) => Err(VfsError::Loop),
             Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
         }
     }
@@ -1033,7 +1230,7 @@ impl VfsState {
     pub fn unlink(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
         match self.lookup_entry(&path) {
-            Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..)) => {
+            Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..) | OverlayEntry::Symlink(_)) => {
                 if let Some(charge) = self.charges.remove(&path) {
                     self.delta_bytes -= charge;
                 }
@@ -1111,7 +1308,12 @@ impl VfsState {
         match (is_dir, dst) {
             (
                 true,
-                Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..) | OverlayEntry::Socket(..)),
+                Some(
+                    OverlayEntry::File(..)
+                    | OverlayEntry::Lazy(..)
+                    | OverlayEntry::Socket(..)
+                    | OverlayEntry::Symlink(_),
+                ),
             ) => {
                 return Err(VfsError::NotDir);
             }
@@ -1266,6 +1468,14 @@ impl VfsState {
                 }
                 // Socket inodes name live kernel objects: not workspace content.
                 OverlayEntry::Socket(..) => {}
+                OverlayEntry::Symlink(t) => {
+                    if !matches!(prev, Some(OverlayEntry::Symlink(o)) if o == t) {
+                        diff.push(VfsDiffEntry {
+                            path: path.to_string(),
+                            kind: VfsChangeKind::SymlinkCreated { target: t.to_vec() },
+                        });
+                    }
+                }
                 OverlayEntry::Whiteout => {
                     if prev.is_some() {
                         diff.push(VfsDiffEntry {
@@ -1386,6 +1596,73 @@ mod tests {
         assert_eq!(c.usage().max_inodes, 3);
     }
     use super::*;
+
+    /// Real symlinks through `CowVfs`: chroot-like containment, Linux
+    /// errnos, nofollow ops, snapshot/fork/rollback/diff carry them.
+    #[test]
+    fn symlinks_contained_and_snapshot_native() {
+        let mut v = CowVfs::new(1 << 20);
+        assert!(!v.has_links());
+        v.mkdir("/", "/w/d").unwrap_err(); // no /w yet
+        v.mkdir("/", "/w").unwrap();
+        v.mkdir("/", "/w/d").unwrap();
+        v.write_file("/", "/w/d/f", b"hi").unwrap();
+        v.write_file("/", "/w/top", b"top").unwrap();
+        let base = v.snapshot();
+        v.symlink(b"d", "/", "/w/l").unwrap();
+        v.symlink(b"../../../../w/top", "/", "/w/up").unwrap();
+        v.symlink(b"/w/d/f", "/", "/w/abs").unwrap();
+        v.symlink(b"loop", "/", "/w/loop").unwrap();
+        v.symlink(b"gone", "/", "/w/dangle").unwrap();
+        assert!(v.has_links());
+        assert_eq!(v.symlink(b"x", "/", "/w/l"), Err(VfsError::AlreadyExists));
+        assert_eq!(v.symlink(b"", "/", "/w/e"), Err(VfsError::NotFound));
+        assert_eq!(&*v.read_file("/", "/w/l/f").unwrap(), b"hi");
+        assert_eq!(&*v.read_file("/w", "l/../top").unwrap(), b"top");
+        assert_eq!(&*v.read_file("/", "/w/up").unwrap(), b"top");
+        assert_eq!(&*v.read_file("/", "/w/abs").unwrap(), b"hi");
+        assert_eq!(v.read_file("/", "/w/loop").unwrap_err(), VfsError::Loop);
+        assert_eq!(
+            v.read_file("/", "/w/dangle").unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(v.read_file("/", "/w/top/..").unwrap_err(), VfsError::NotDir);
+        assert_eq!(
+            v.read_file("/", "/w/no/../top").unwrap_err(),
+            VfsError::NotFound
+        );
+        assert!(v.is_dir("/", "/w/l"));
+        assert_eq!(v.st_mode("/", "/w/l").unwrap(), 0o040755);
+        assert_eq!(v.lst_mode("/", "/w/l").unwrap(), 0o120777);
+        assert_eq!(&*v.readlink("/", "/w/l").unwrap(), b"d");
+        assert_eq!(v.readlink("/", "/w/d"), Err(VfsError::InvalidPath));
+        assert_eq!(v.resolve_path("/", "/w/l", false).unwrap(), "/w/l");
+        assert_eq!(v.resolve_path("/", "/w/l/", false).unwrap(), "/w/d");
+        // Writing through a dangling link creates its target.
+        v.write_file("/", "/w/dangle", b"new").unwrap();
+        assert_eq!(&*v.read_file("/", "/w/gone").unwrap(), b"new");
+        // unlink/rename act on the link, not the target.
+        v.rename("/", "/w/l", "/w/l2", false).unwrap();
+        assert_eq!(&*v.readlink("/", "/w/l2").unwrap(), b"d");
+        v.unlink("/", "/w/l2").unwrap();
+        assert!(v.is_dir("/", "/w/d"));
+        // The diff carries the links; applying it elsewhere reproduces them.
+        let diff = v.diff_since(&base);
+        assert!(diff.iter().any(|e| e.path == "/w/abs"
+            && e.kind
+                == VfsChangeKind::SymlinkCreated {
+                    target: b"/w/d/f".to_vec()
+                }));
+        // Fork and rollback keep the slow path wherever links may exist.
+        let snap = v.snapshot();
+        let f = v.fork();
+        assert_eq!(&*f.read_file("/", "/w/abs").unwrap(), b"hi");
+        v.rollback(&base);
+        assert!(!v.has_links());
+        assert_eq!(v.read_file("/", "/w/abs").unwrap_err(), VfsError::NotFound);
+        v.rollback(&snap);
+        assert_eq!(&*v.read_file("/", "/w/up").unwrap(), b"top");
+    }
 
     #[test]
     fn write_strips_setuid_only_without_cap_fsetid() {
@@ -1884,6 +2161,63 @@ mod proof_support {
 #[cfg(kani)]
 mod kani_proofs {
     use crate::mounts::{is_normalized_bytes, is_under_bytes};
+
+    /// Proof (P1.1, symlinks on the wired path): `CowVfs::walk_links`
+    /// drives the production `pathwalk::walk` with `walk_node` over overlay
+    /// entries. For raw paths of up to 3 bytes over `/ . a`, cwd `/` or
+    /// `/a`, and every tree (each lookup yields any entry kind: none,
+    /// whiteout, dir, socket, synthetic dir, or a symlink to `/`, `..`,
+    /// `/..`, `a`), with up to 2 expansions, a successful walk is canonical
+    /// and absolute (`is_normalized_bytes`): never above the tenant root.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn prove_wired_walk_contained() {
+        use super::{OverlayEntry, walk_node};
+        use crate::pathwalk::walk;
+        use alloc::sync::Arc;
+        const N: usize = 3;
+        let len: usize = kani::any();
+        kani::assume(len <= N);
+        let mut raw = [0u8; N];
+        for b in raw.iter_mut() {
+            let c: u8 = kani::any();
+            kani::assume(c == b'/' || c == b'.' || c == b'a');
+            *b = c;
+        }
+        let cwd: &[u8] = if kani::any() { b"/" } else { b"/a" };
+        let entries = [
+            OverlayEntry::Whiteout,
+            OverlayEntry::Dir(0o755),
+            OverlayEntry::Socket(0, 0o755),
+            OverlayEntry::Symlink(Arc::from(&b"/"[..])),
+            OverlayEntry::Symlink(Arc::from(&b".."[..])),
+            OverlayEntry::Symlink(Arc::from(&b"/.."[..])),
+            OverlayEntry::Symlink(Arc::from(&b"a"[..])),
+        ];
+        let mut out = [0u8; 8];
+        let mut scratch = [0u8; 8];
+        let r = walk(
+            cwd,
+            &raw[..len],
+            kani::any(),
+            2,
+            |_p| {
+                let i: usize = kani::any();
+                let e = if i < entries.len() {
+                    Some(&entries[i])
+                } else {
+                    None
+                };
+                walk_node(e, kani::any())
+            },
+            &mut out,
+            &mut scratch,
+        );
+        if let Ok(w) = r {
+            assert!(w.len <= out.len());
+            assert!(is_normalized_bytes(&out[..w.len]));
+        }
+    }
 
     /// Proof (P1.1): for every raw path of up to 6 bytes over the hostile
     /// alphabet `/ . a \0` and every canonical base among `/`, `/w`, `/w/a`

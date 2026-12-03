@@ -169,7 +169,7 @@ pub const SUPPORTED: &[Supported] = &[
     l(84, "rmdir", "unlinkat"),
     ls(86, "link", "linkat"),
     l(87, "unlink", "unlinkat"),
-    ls(88, "symlink", "symlinkat"),
+    l(88, "symlink", "symlinkat"),
     l(89, "readlink", "readlinkat"),
     l(90, "chmod", "fchmodat"),
     m(91, "fchmod"),
@@ -229,6 +229,7 @@ pub const SUPPORTED: &[Supported] = &[
     m(263, "unlinkat"),
     l(264, "renameat", "renameat2"),
     ms(265, "linkat"),
+    m(266, "symlinkat"),
     m(267, "readlinkat"),
     m(268, "fchmodat"),
     l(269, "faccessat", "faccessat2"),
@@ -335,7 +336,6 @@ pub const OBSOLETE_SYSCALLS: &[u64] = &[
 /// In scope for the target workloads but not implemented yet (return `-ENOSYS`).
 ///
 pub const PLANNED_SYSCALLS: &[(u64, &str)] = &[
-    (266, "symlinkat"),
     (260, "fchownat"),
     (283, "timerfd_create"),
     (286, "timerfd_settime"),

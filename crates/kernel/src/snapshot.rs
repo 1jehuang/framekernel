@@ -138,6 +138,13 @@ pub fn apply_incremental_delta(
                 Err(VfsError::AlreadyExists) => vfs.chmod("/", &entry.path, mode)?,
                 Err(e) => return Err(e),
             },
+            VfsChangeKind::SymlinkCreated { ref target } => {
+                match vfs.unlink("/", &entry.path) {
+                    Ok(()) | Err(VfsError::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+                vfs.symlink(target, "/", &entry.path)?;
+            }
             VfsChangeKind::Removed => match vfs.unlink("/", &entry.path) {
                 Ok(()) | Err(VfsError::NotFound) => {}
                 Err(e) => return Err(e),
