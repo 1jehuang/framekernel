@@ -21,7 +21,7 @@ if [[ -n "$DIRTY" ]]; then
   fi
   REV="$REV-dirty"
 fi
-[[ "${SKIP_ROOTFS_BUILD:-0}" == 1 ]] || "$ROOT/scripts/build-rustc-rootfs.sh" >/dev/null || { echo "[4way] rootfs build failed" >&2; exit 1; }
+[[ "${SKIP_ROOTFS_BUILD:-0}" == 1 ]] || { "$ROOT/scripts/build-usertests.sh" >/dev/null && "$ROOT/scripts/build-rustc-rootfs.sh" >/dev/null; } || { echo "[4way] usertests/rootfs build failed" >&2; exit 1; }
 OUT="$ROOT/target/4way-$(date +%Y%m%d-%H%M%S)-$REV"; mkdir -p "$OUT"
 TAR_SHA=$(sha256sum "$ROOTFS_TAR" | cut -c1-16)
 printf 'rev=%s tar_sha256=%s type=%s samples=%s date=%s\n' "$REV" "$TAR_SHA" "$AWS_METAL_TYPE" "$SAMPLES" "$(date -u +%FT%TZ)" | tee "$OUT/stamp"
