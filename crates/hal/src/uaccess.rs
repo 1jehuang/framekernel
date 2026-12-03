@@ -26,6 +26,66 @@ mod fault;
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod instruction_copy {
     use core::arch::{asm, naked_asm};
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    /// Nonzero once CR4.SMAP is set on the BSP. Entry stubs and the copy
+    /// wrappers execute STAC/CLAC only when it is set, because those opcodes
+    /// raise #UD on CPUs without SMAP. Every CPU replays the BSP's decision.
+    pub(crate) static SMAP_ACTIVE: AtomicU8 = AtomicU8::new(0);
+
+    /// Enable SMEP (CR4 bit 20) and SMAP (CR4 bit 21) on the calling CPU when
+    /// CPUID.(7,0):EBX reports them. With SMAP on, any supervisor data access
+    /// to a U=1 page outside the STAC/CLAC window below faults, so a stray
+    /// kernel dereference of a user pointer cannot silently read tenant memory.
+    pub(crate) fn init_cpu(bsp: bool) {
+        use core::arch::x86_64::{__cpuid, __cpuid_count};
+        if bsp {
+            if __cpuid(0).eax < 7 {
+                return;
+            }
+            let ebx = __cpuid_count(7, 0).ebx;
+            if ebx & (1 << 20) != 0 {
+                SMEP_SUPPORTED.store(1, Ordering::Release);
+            }
+            if ebx & (1 << 20) != 0 && ebx & (1 << 21) != 0 {
+                SMAP_ACTIVE.store(1, Ordering::Release);
+            }
+        }
+        let mut bits = 0u64;
+        if SMEP_SUPPORTED.load(Ordering::Acquire) != 0 {
+            bits |= 1 << 20;
+        }
+        if SMAP_ACTIVE.load(Ordering::Acquire) != 0 {
+            bits |= 1 << 21;
+        }
+        if bits == 0 {
+            return;
+        }
+        // SAFETY: CPUID on the BSP reported SMEP/SMAP, and APs are the same
+        // CPU model, so these CR4 bits are valid. RFLAGS.AC is clear here (the
+        // kernel never sets it outside copy wrappers), so turning SMAP on
+        // cannot fault the current instruction stream. Kernel code and data
+        // are supervisor pages, so SMEP does not affect kernel execution.
+        unsafe {
+            if bits & (1 << 21) != 0 {
+                asm!("clac", options(nomem, nostack));
+            }
+            asm!(
+                "mov {t}, cr4",
+                "or {t}, {bits}",
+                "mov cr4, {t}",
+                t = out(reg) _,
+                bits = in(reg) bits,
+                options(nostack),
+            );
+        }
+    }
+
+    static SMEP_SUPPORTED: AtomicU8 = AtomicU8::new(0);
+
+    pub(crate) fn smap_active() -> bool {
+        SMAP_ACTIVE.load(Ordering::Relaxed) != 0
+    }
 
     // SAFETY: These routines are entered only by the wrappers below with valid
     // kernel buffers and user addresses in RDI/RSI, a byte count in RCX and DF=0.
@@ -40,6 +100,29 @@ mod instruction_copy {
     #[unsafe(naked)]
     unsafe extern "sysv64" fn to_user_site() -> i64 {
         naked_asm!("rep movsb", "mov eax, 0", "ret");
+    }
+
+    // SAFETY: Boot selftest probe for SMAP. A one-byte supervisor load from the
+    // user address in RDI with no STAC window; it must fault when SMAP is on.
+    // Distinct body (returns 1) keeps it from folding into the copy sites.
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn stray_read_site() -> i64 {
+        naked_asm!("mov al, byte ptr [rdi]", "mov eax, 1", "ret");
+    }
+
+    /// Selftest only: read one user byte as the kernel would on a stray
+    /// dereference (no STAC). Returns 1 if the load succeeded, -EFAULT if it
+    /// faulted and was recovered.
+    pub(super) unsafe fn stray_read(addr: u64) -> i64 {
+        let result: i64;
+        // SAFETY: The callee only loads from RDI; a #PF at its exact first
+        // instruction is redirected to return_efault like the copy sites.
+        unsafe {
+            asm!("call {site}", site = sym stray_read_site,
+                inlateout("rdi") addr => _, lateout("rax") result,
+                clobber_abi("sysv64"));
+        }
+        result
     }
 
     // SAFETY: A recognized #PF redirects here with the copy call's original
@@ -57,7 +140,10 @@ mod instruction_copy {
         // The explicit ABI clobbers cover the helper and its trap-recovery path.
         unsafe {
             asm!(
-                "cld", "call {site}", site = sym from_user_site,
+                "cmp byte ptr [rip + {smap}], 0", "je 2f", "stac", "2:",
+                "cld", "call {site}",
+                "cmp byte ptr [rip + {smap}], 0", "je 3f", "clac", "3:",
+                site = sym from_user_site, smap = sym SMAP_ACTIVE,
                 inlateout("rdi") dst => _, inlateout("rsi") src => _,
                 inlateout("rcx") len => _, lateout("rax") result,
                 clobber_abi("sysv64"),
@@ -72,7 +158,10 @@ mod instruction_copy {
         // span. Register, stack and fault-recovery contracts match from_user.
         unsafe {
             asm!(
-                "cld", "call {site}", site = sym to_user_site,
+                "cmp byte ptr [rip + {smap}], 0", "je 2f", "stac", "2:",
+                "cld", "call {site}",
+                "cmp byte ptr [rip + {smap}], 0", "je 3f", "clac", "3:",
+                site = sym to_user_site, smap = sym SMAP_ACTIVE,
                 inlateout("rdi") dst => _, inlateout("rsi") src => _,
                 inlateout("rcx") len => _, lateout("rax") result,
                 clobber_abi("sysv64"),
@@ -85,6 +174,7 @@ mod instruction_copy {
         for (fault_ip, write) in [
             (from_user_site as *const () as u64, false),
             (to_user_site as *const () as u64, true),
+            (stray_read_site as *const () as u64, false),
         ] {
             let site = super::fault::FaultSite {
                 fault_ip,
@@ -102,6 +192,20 @@ mod instruction_copy {
 /// Called before the general page-fault callback, which may take process locks
 /// already held by a syscall doing usercopy. No callback/lock is needed to fix up
 /// a fault at one of the two exact kernel copy instructions.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub(crate) fn init_access_protection(bsp: bool) {
+    instruction_copy::init_cpu(bsp);
+}
+
+/// True when CR4.SMAP is enforced (STAC/CLAC are live on every CPU).
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub fn smap_active() -> bool {
+    instruction_copy::smap_active()
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub(crate) use instruction_copy::SMAP_ACTIVE;
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 pub(crate) fn fault_recovery_target(rip: u64, cs: u64, error: u64, addr: u64) -> Option<u64> {
     instruction_copy::recovery(rip, cs, error, addr)
@@ -373,6 +477,21 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
         {
             return Err("usercopy writable roundtrip failed");
         }
+        // SMAP: a supervisor load from a present USER page outside the
+        // STAC window must fault (recovered here as EFAULT); without SMAP it
+        // succeeds, which is what the guarded copy wrappers rely on.
+        // SAFETY: addr is mapped USER_RW above; the probe only reads one byte.
+        let stray = unsafe { instruction_copy::stray_read(addr) };
+        if instruction_copy::smap_active() {
+            if stray != -EFAULT {
+                return Err("SMAP active but stray kernel read of a user page succeeded");
+            }
+        } else if stray != 1 {
+            return Err("stray-read probe failed without SMAP");
+        }
+        if copy_from_user(addr, &mut byte) != Ok(()) || byte != [0xa5] {
+            return Err("usercopy failed after SMAP probe");
+        }
         let mut boundary = [0x77; 2];
         if copy_from_user(addr + PAGE_SIZE - 1, &mut boundary) != Err(-EFAULT)
             || boundary != [0x77; 2]
@@ -411,7 +530,12 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
     mm::dealloc_frame(frame);
     if result.is_ok() {
         crate::kprintln!(
-            "[rust-kernel] P0 usercopy regression: RO/supervisor rejection + RW copy + cross-page EFAULT passed"
+            "[rust-kernel] P0 usercopy regression: RO/supervisor rejection + RW copy + cross-page EFAULT passed; smap={}",
+            if instruction_copy::smap_active() {
+                "on, stray user read faulted"
+            } else {
+                "unsupported"
+            }
         );
     }
     result

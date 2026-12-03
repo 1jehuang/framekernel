@@ -160,6 +160,13 @@ pub(crate) mod x86_64 {
     unsafe extern "sysv64" fn isr_breakpoint() {
         // Save caller-saved registers, call Rust handler, restore, iretq.
         naked_asm!(
+            // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
+            // usercopy or Ring 3 may have set. Clear it before any handler code;
+            // IRETQ restores the saved flags.
+            "cmp byte ptr [rip + {smap}], 0",
+            "je 90f",
+            "clac",
+            "90:",
             "push rax",
             "push rcx",
             "push rdx",
@@ -182,6 +189,7 @@ pub(crate) mod x86_64 {
             "pop rax",
             "iretq",
             handler = sym handle_breakpoint,
+            smap = sym crate::uaccess::SMAP_ACTIVE,
         );
     }
 
@@ -200,6 +208,13 @@ pub(crate) mod x86_64 {
         // let `preempt_user` rewrite the image; a kernel tick only needs the
         // caller-saved registers.
         naked_asm!(
+            // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
+            // usercopy or Ring 3 may have set. Clear it before any handler code;
+            // IRETQ restores the saved flags.
+            "cmp byte ptr [rip + {smap}], 0",
+            "je 90f",
+            "clac",
+            "90:",
             "test qword ptr [rsp + 8], 3",
             "jz 2f",
             "push rax",
@@ -264,6 +279,7 @@ pub(crate) mod x86_64 {
             handler = sym handle_kernel_tick,
             tick = sym handle_lapic_timer,
             preempt = sym crate::syscall::x86_64::preempt_user,
+            smap = sym crate::uaccess::SMAP_ACTIVE,
         );
     }
 
@@ -297,6 +313,13 @@ pub(crate) mod x86_64 {
     #[unsafe(naked)]
     unsafe extern "sysv64" fn isr_device_irq() {
         naked_asm!(
+            // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
+            // usercopy or Ring 3 may have set. Clear it before any handler code;
+            // IRETQ restores the saved flags.
+            "cmp byte ptr [rip + {smap}], 0",
+            "je 90f",
+            "clac",
+            "90:",
             "push rax",
             "push rcx",
             "push rdx",
@@ -318,12 +341,20 @@ pub(crate) mod x86_64 {
             "pop rax",
             "iretq",
             handler = sym device_irq_handler,
+            smap = sym crate::uaccess::SMAP_ACTIVE,
         );
     }
 
     #[unsafe(naked)]
     unsafe extern "sysv64" fn isr_tlb_shootdown() {
         naked_asm!(
+            // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
+            // usercopy or Ring 3 may have set. Clear it before any handler code;
+            // IRETQ restores the saved flags.
+            "cmp byte ptr [rip + {smap}], 0",
+            "je 90f",
+            "clac",
+            "90:",
             "push rax",
             "push rcx",
             "push rdx",
@@ -345,6 +376,7 @@ pub(crate) mod x86_64 {
             "pop rax",
             "iretq",
             handler = sym crate::tlb::handle_ipi,
+            smap = sym crate::uaccess::SMAP_ACTIVE,
         );
     }
 
@@ -391,10 +423,18 @@ pub(crate) mod x86_64 {
     #[unsafe(naked)]
     unsafe extern "sysv64" fn isr_double_fault() {
         naked_asm!(
+            // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
+            // usercopy or Ring 3 may have set. Clear it before any handler code;
+            // IRETQ restores the saved flags.
+            "cmp byte ptr [rip + {smap}], 0",
+            "je 90f",
+            "clac",
+            "90:",
             "pop rdi", // error code (always 0)
             "mov rsi, rsp",
             "call {handler}",
             handler = sym handle_double_fault,
+            smap = sym crate::uaccess::SMAP_ACTIVE,
         );
     }
 
@@ -419,10 +459,18 @@ pub(crate) mod x86_64 {
     #[unsafe(naked)]
     unsafe extern "sysv64" fn isr_general_protection() {
         naked_asm!(
+            // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
+            // usercopy or Ring 3 may have set. Clear it before any handler code;
+            // IRETQ restores the saved flags.
+            "cmp byte ptr [rip + {smap}], 0",
+            "je 90f",
+            "clac",
+            "90:",
             "pop rdi", // error code
             "mov rsi, rsp",
             "call {handler}",
             handler = sym handle_general_protection,
+            smap = sym crate::uaccess::SMAP_ACTIVE,
         );
     }
 
@@ -462,6 +510,13 @@ pub(crate) mod x86_64 {
         // Each nested fault owns its own stack image, never a shared FP buffer.
         // This preserves legacy x87/SSE only, NOT AVX upper/extended state.
         naked_asm!(
+            // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
+            // usercopy or Ring 3 may have set. Clear it before any handler code;
+            // IRETQ restores the saved flags.
+            "cmp byte ptr [rip + {smap}], 0",
+            "je 90f",
+            "clac",
+            "90:",
             "push rax",
             "push rcx",
             "push rdx",
@@ -500,6 +555,7 @@ pub(crate) mod x86_64 {
             gpr_bytes = const super::PAGE_FAULT_GPR_BYTES,
             fx_bytes = const super::PAGE_FAULT_FX_BYTES,
             fx_reset = sym PAGE_FAULT_FX_RESET,
+            smap = sym crate::uaccess::SMAP_ACTIVE,
         );
     }
 
