@@ -366,7 +366,7 @@ pub fn print_summary() {
         );
         let (msw, mpr) = (median(&mut col(8)), median(&mut col(9)));
         hal::kprintln!(
-            "[bench-summary] {} n={} first={} med={} min={} max={} user={} sys={} fault={} other={} idle~={} cyc switches={} preempts={}",
+            "[bench-summary] {} n={} first={} med={} min={} max={} user={} sys={} fault={} other={} idle~={} cyc switches={} preempts={} console=captured",
             unpack_tag(tag_of(i)),
             j - s,
             get(i, 3),

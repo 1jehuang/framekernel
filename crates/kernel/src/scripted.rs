@@ -64,7 +64,9 @@ pub fn run_all(base: &mut CowVfs, repeats: usize) -> usize {
         );
         crate::stats::set_summary_label(Some(stem));
         for _ in 0..repeats {
-            let (_, st) = crate::run_build_fixture_in(base.fork(), pid, argv[0], &argv, cwd);
+            let (_, st) = crate::bench_sample(|| {
+                crate::run_build_fixture_in(base.fork(), pid, argv[0], &argv, cwd)
+            });
             assert_eq!(st, 0, "scripted workload bench sample failed");
         }
         let (done, status) = crate::run_build_fixture_in(base.fork(), pid, argv[0], &argv, cwd);

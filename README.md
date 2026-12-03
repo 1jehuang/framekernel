@@ -108,6 +108,7 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
     | lld-wrap --version (45) | 11.1 [10.9-11.5] | 8.4 / 1.0 / 1.1 | 8.4 [8.2-9.0] |
 
     The release guest is 1.2x to 1.8x slower than Linux on the compile workloads and 3.8x faster on the concurrency probe. Versus the previous 18e58a8 point, compile workloads are 1-3% faster; the concurrency probe is 7% slower (syscall 2.7 -> 4.6 ms). End-of-run verdict: VT-d attached=3, dma_ledger=96/4096, nvme_ok=2, ENA IMDS + internet HTTP ok. Most of the gap is user-mode time. One instance per configuration; not a general speed claim.
+  - **Console cost note:** all guest rows above include synchronous COM1 UART output of each sample's workload stdout/stderr (about 110k cycles per byte under QEMU; 112 of 139 Mcyc of cargo-test `write` time). Later `workload-bench` runs capture workload console output in a bounded kernel buffer and print it only for failing samples, with workloads byte-identical. Numbers from before and after that change are not directly comparable; Linux baselines never paid this cost (their stdout goes to a file or pipe).
 - [ ] Run matched repeated compile/link/run, Cargo and Jcode benchmarks with identical inputs, toolchains, cache states and timing boundaries, calibrated clocks, sample counts and variability. Measure gVisor/Firecracker separately before claiming ratios.
 
 ### Security Model: What Is Ruled Out (and What Remains)

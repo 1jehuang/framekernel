@@ -1248,6 +1248,9 @@ impl ProcessContext {
             FdEntry::Local(sock) => sock.send(src),
             FdEntry::ConsoleOut => {
                 crate::stats::add(crate::stats::Ctr::ConsoleBytes, src.len() as u64);
+                if console_capture(src) {
+                    return Ok(src.len());
+                }
                 if let Ok(s) = core::str::from_utf8(src) {
                     hal::serial_write_str(s);
                 }
@@ -4638,6 +4641,37 @@ static CURRENT_PROCS: [SpinLock<Option<ProcessContext>>; hal::percpu::MAX_CPUS] 
 pub(crate) fn cur_proc() -> &'static SpinLock<Option<ProcessContext>> {
     &CURRENT_PROCS[hal::percpu::cpu_id()]
 }
+/// Bench-harness console capture: while on, tenant writes to the console
+/// fd land in a bounded memory buffer instead of the (synchronous, ~100k
+/// cycles/byte under KVM) UART, like the Linux baseline's `>/dev/null
+/// 2>/tmp/err`. The harness prints the capture only for failed samples.
+static CONSOLE_CAPTURE: SpinLock<Option<Vec<u8>>> = SpinLock::new(None);
+const CONSOLE_CAPTURE_MAX: usize = 64 * 1024;
+
+/// Append to the capture if active (keeping the newest bytes).
+fn console_capture(src: &[u8]) -> bool {
+    let mut cap = CONSOLE_CAPTURE.lock();
+    let Some(buf) = cap.as_mut() else {
+        return false;
+    };
+    buf.extend_from_slice(src);
+    if buf.len() > CONSOLE_CAPTURE_MAX {
+        let drop = buf.len() - CONSOLE_CAPTURE_MAX;
+        buf.drain(..drop);
+    }
+    true
+}
+
+/// Start capturing console output (see `CONSOLE_CAPTURE`).
+pub fn console_capture_begin() {
+    *CONSOLE_CAPTURE.lock() = Some(Vec::new());
+}
+
+/// Stop capturing and return what was captured.
+pub fn console_capture_end() -> Vec<u8> {
+    CONSOLE_CAPTURE.lock().take().unwrap_or_default()
+}
+
 /// Host-wide zero-copy read-only CAS page cache: `(Arc_data_ptr, file_offset) -> PhysFrame`.
 /// Shared across all tenants and isolated PML4s for `USER_RX` `.so`/`.rlib` pages.
 /// Each entry pins its source `Arc` so the address key can never be reused by

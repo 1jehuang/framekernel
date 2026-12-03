@@ -74,6 +74,24 @@ fn run_build_fixture(
     run_build_fixture_in(vfs, pid, path, argv, "/workspace")
 }
 
+/// One `workload-bench` sample with the tenant's console output captured in
+/// memory (printed only if the sample fails), matching the Linux baseline
+/// harness (`>/dev/null 2>/tmp/err`): the synchronous UART otherwise costs
+/// ~100k cycles per byte under KVM and dominated `write` in [acct].
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+pub(crate) fn bench_sample<T>(f: impl FnOnce() -> (T, i32)) -> (T, i32) {
+    linux_abi::console_capture_begin();
+    let r = f();
+    let out = linux_abi::console_capture_end();
+    if r.1 != 0 {
+        kprintln!(
+            "[workload-bench] failed sample console output:\n{}",
+            alloc::string::String::from_utf8_lossy(&out)
+        );
+    }
+    r
+}
+
 #[cfg(any(target_os = "uefi", target_os = "none"))]
 fn run_build_fixture_in(
     vfs: vfs::CowVfs,
@@ -1589,7 +1607,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     // `workload-bench`: repeated clean compile+link samples,
                     // each on a fresh CoW fork of the pre-build rootfs.
                     for i in 0..WORKLOAD_BENCH_REPEATS {
-                        let (_, st) = run_build_fixture(cproc.vfs.fork(), 111, "/bin/rustc", &argv);
+                        let (_, st) = bench_sample(|| {
+                            run_build_fixture(cproc.vfs.fork(), 111, "/bin/rustc", &argv)
+                        });
                         if st != 0 {
                             acceptance_fail("rustc bench sample", i, st);
                         }
@@ -1637,22 +1657,24 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     .is_ok()
                 {
                     for i in 0..WORKLOAD_BENCH_REPEATS {
-                        let (_, st) = run_build_fixture_in(
-                            cproc.vfs.fork(),
-                            120,
-                            "/bin/cargo",
-                            &[
+                        let (_, st) = bench_sample(|| {
+                            run_build_fixture_in(
+                                cproc.vfs.fork(),
+                                120,
                                 "/bin/cargo",
-                                "build",
-                                "--offline",
-                                "--locked",
-                                "--jobs",
-                                "1",
-                                "--package",
-                                "cargo-fixture",
-                            ],
-                            "/workspace/cargo-fixture",
-                        );
+                                &[
+                                    "/bin/cargo",
+                                    "build",
+                                    "--offline",
+                                    "--locked",
+                                    "--jobs",
+                                    "1",
+                                    "--package",
+                                    "cargo-fixture",
+                                ],
+                                "/workspace/cargo-fixture",
+                            )
+                        });
                         if st != 0 {
                             acceptance_fail("cargo bench sample", i, st);
                         }

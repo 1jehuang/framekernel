@@ -146,6 +146,38 @@ mod arch {
         }
     }
 
+    /// 16550A transmit FIFO depth (enabled by `init_serial`'s FCR write).
+    const TX_FIFO: u32 = 16;
+
+    /// Write `bytes` (with `\n` -> `\r\n`), polling LSR.THRE once per FIFO
+    /// fill instead of once per byte: THRE set means the TX FIFO is empty,
+    /// so 16 bytes fit. Halves the port I/O (each a VM exit under KVM).
+    /// Caller must be the only COM1 transmitter (see `serial_write_str`).
+    pub fn write_serial_batched(bytes: &[u8]) {
+        let mut credit = 0u32;
+        let mut put = |b: u8| {
+            // SAFETY: COM1 LSR (0x3FD) and THR (0x3F8) are standard 16550
+            // ports; `credit` never exceeds the FIFO space proven free by
+            // the last THRE observation, and the caller excludes other writers.
+            unsafe {
+                if credit == 0 {
+                    while (inb(COM1 + 5) & 0x20) == 0 {
+                        core::hint::spin_loop();
+                    }
+                    credit = TX_FIFO;
+                }
+                outb(COM1, b);
+            }
+            credit -= 1;
+        };
+        for &b in bytes {
+            if b == b'\n' {
+                put(b'\r');
+            }
+            put(b);
+        }
+    }
+
     pub fn exit_qemu(code: u8) -> ! {
         crate::boottime::report();
         // SAFETY: Port 0xF4 is QEMU's `isa-debug-exit` port when configured with iobase=0xf4.
@@ -170,6 +202,7 @@ mod arch {
 mod arch {
     pub fn init_serial() {}
     pub fn write_serial_byte(_byte: u8) {}
+    pub fn write_serial_batched(_bytes: &[u8]) {}
     pub fn exit_qemu(_code: u8) -> ! {
         panic!("QEMU exit is unavailable on hosted targets")
     }
@@ -183,13 +216,39 @@ pub fn init() {
     arch::init_serial();
 }
 
+static SERIAL_TX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Write a string to the early serial console.
 pub fn serial_write_str(s: &str) {
-    for b in s.bytes() {
-        if b == b'\n' {
-            arch::write_serial_byte(b'\r');
+    // Exclusive COM1 transmitter: the FIFO-batched path may only count on
+    // 16 free slots if nobody else writes THR meanwhile. Bounded wait so a
+    // panic/NMI that interrupted a holder still prints (per-byte, polled).
+    let mut owned = false;
+    for _ in 0..(1u32 << 22) {
+        if SERIAL_TX
+            .compare_exchange_weak(
+                false,
+                true,
+                core::sync::atomic::Ordering::Acquire,
+                core::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            owned = true;
+            break;
         }
-        arch::write_serial_byte(b);
+        core::hint::spin_loop();
+    }
+    if owned {
+        arch::write_serial_batched(s.as_bytes());
+        SERIAL_TX.store(false, core::sync::atomic::Ordering::Release);
+    } else {
+        for b in s.bytes() {
+            if b == b'\n' {
+                arch::write_serial_byte(b'\r');
+            }
+            arch::write_serial_byte(b);
+        }
     }
     for b in s.bytes() {
         if b == b'\n' {
