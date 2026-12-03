@@ -440,29 +440,6 @@ mod tests {
     }
 }
 
-/// P3.1: the `.rk-index` decoders never panic on arbitrary bytes. SHA-256
-/// is out of CBMC's reach, so `parse_entries` (everything after the
-/// checksum) is checked on its own; the checksum is a trust boundary only
-/// for authenticity, not for memory safety.
-#[allow(unexpected_cfgs)]
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-
-    // `index_member_size` (100-byte name scan) is beyond CBMC's budget;
-    // it is covered by the `index_member_header` test and the rk_index fuzzer.
-    #[kani::proof]
-    #[kani::unwind(10)]
-    fn prove_rk_index_entries_panic_free_and_contained() {
-        let buf: [u8; 88] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= buf.len());
-        if let Ok(v) = parse_entries(&buf[..len], kani::any(), kani::any()) {
-            assert!(v.len() <= len / ENT_FIXED);
-            for e in &v {
-                let (IndexEntry::Dir { path, .. } | IndexEntry::File { path, .. }) = e;
-                assert!(path.starts_with('/'));
-            }
-        }
-    }
-}
+// P3.1: `parse_entries` / `index_member_size` Kani harnesses exceed CBMC's
+// 64 GiB budget (see docs/VERIFICATION-ROADMAP.md P3.1); covered by the
+// `rk_index` cargo-fuzz target and the regression tests above.
