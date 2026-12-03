@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 
 use crate::cas::CasDigest;
 use crate::filedata::FileData;
+use core::sync::atomic::{AtomicBool, Ordering};
 use hal::mm::SpinLock;
 
 /// Shared, frame-backed file contents (O(1) clone; per-page CoW on write).
@@ -174,6 +175,10 @@ pub struct CowVfs {
     mounts: Option<Arc<SpinLock<crate::mounts::MountTable>>>,
     /// P1.2 user namespace: `None` is the tenant's initial namespace.
     userns: Option<Arc<SpinLock<crate::userns::UserNs>>>,
+    /// Lock-free mirror of `VfsState::links` for this file namespace, so the
+    /// no-symlink fast path costs one atomic load instead of a state lock.
+    /// Written only while the state lock is held (symlink, rollback, wrap).
+    links: Arc<AtomicBool>,
 }
 
 impl core::fmt::Debug for CowVfs {
@@ -190,10 +195,12 @@ impl CowVfs {
     }
 
     fn wrap(s: VfsState) -> Self {
+        let links = Arc::new(AtomicBool::new(s.links));
         Self {
             inner: Arc::new(SpinLock::new(s)),
             mounts: None,
             userns: None,
+            links,
         }
     }
     /// Namespace path (`cwd` + `raw`) to backing path, via the mount table.
@@ -212,7 +219,7 @@ impl CowVfs {
     /// otherwise the Linux component walk (`pathwalk::walk`, proved
     /// contained), which follows links inside the tenant root.
     fn canon(&self, cwd: &str, raw: &str, follow: bool) -> Result<String, VfsError> {
-        if !self.inner.lock().links {
+        if !self.links.load(Ordering::Acquire) {
             return VfsState::normalize_path(cwd, raw);
         }
         self.walk_links(cwd, raw, follow)
@@ -370,6 +377,7 @@ impl CowVfs {
             inner: self.inner.clone(),
             mounts: Some(Arc::new(SpinLock::new(t.copy_for_new_ns(lock)))),
             userns: self.userns.clone(),
+            links: self.links.clone(),
         }
     }
     /// `unshare(CLONE_NEWUSER)`: a fresh, unmapped user namespace.
@@ -410,6 +418,7 @@ impl CowVfs {
             inner: self.inner.clone(),
             mounts: self.mounts.clone(),
             userns: self.userns.clone(),
+            links: self.links.clone(),
         }
     }
     /// True if `other` is a handle to the same namespace.
@@ -449,7 +458,9 @@ impl CowVfs {
         v
     }
     pub fn rollback(&mut self, snap: &VfsSnapshot) {
-        self.inner.lock().rollback(snap)
+        let mut s = self.inner.lock();
+        s.rollback(snap);
+        self.links.store(s.links, Ordering::Release);
     }
     pub fn reset_diff_baseline(&mut self) -> VfsSnapshot {
         self.inner.lock().reset_diff_baseline()
@@ -471,7 +482,7 @@ impl CowVfs {
     }
     /// True once a symlink exists in this namespace (slow path active).
     pub fn has_links(&self) -> bool {
-        self.inner.lock().links
+        self.links.load(Ordering::Acquire)
     }
     /// Canonical namespace path of `cwd` + `raw` (links followed except a
     /// final one when `follow` is false): what an fd opened there names.
@@ -493,7 +504,10 @@ impl CowVfs {
             return Err(VfsError::NameTooLong);
         }
         let p = self.xl_at(cwd, raw, true, false)?;
-        self.inner.lock().symlink("/", &p, target)
+        let mut s = self.inner.lock();
+        let r = s.symlink("/", &p, target);
+        self.links.store(s.links, Ordering::Release);
+        r
     }
     /// `readlink`: the target of a final symlink; EINVAL for a non-link.
     pub fn readlink(&self, cwd: &str, raw: &str) -> Result<Arc<[u8]>, VfsError> {
