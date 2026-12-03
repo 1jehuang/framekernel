@@ -826,6 +826,7 @@ impl ProcessContext {
             SYS_SET_ROBUST_LIST | SYS_RSEQ => 0,
             SYS_EXECVE => self.sys_execve(args.a1),
             SYS_WAIT4 => self.sys_wait4(args.a2),
+            SYS_WAITID => self.sys_waitid(args.a1, args.a2, args.a3, args.a4),
             SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
             SYS_GETPPID | SYS_GETPGRP | SYS_SETSID => self.pid,
             SYS_SETPGID | SYS_FLOCK | SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN
@@ -2239,6 +2240,63 @@ impl ProcessContext {
         cpid
     }
 
+    /// `waitid(idtype, id, infop, options)`; glibc >= 2.36 `posix_spawn`
+    /// reaps a child whose exec failed with `waitid(P_PID, pid, NULL,
+    /// WEXITED)`. Fills `siginfo_t` (SIGCHLD, CLD_EXITED/CLD_KILLED).
+    fn sys_waitid(&mut self, idtype: u64, id: u64, infop: u64, options: u64) -> i64 {
+        const P_ALL: u64 = 0;
+        const P_PID: u64 = 1;
+        const P_PGID: u64 = 2;
+        const WNOHANG: u64 = 1;
+        const WSTOPPED: u64 = 2;
+        const WEXITED: u64 = 4;
+        const WCONTINUED: u64 = 8;
+        const WNOWAIT: u64 = 0x0100_0000;
+        const WALL_CLONE_NOTHREAD: u64 = 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
+        if options & !(WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT | WALL_CLONE_NOTHREAD)
+            != 0
+            || options & (WEXITED | WSTOPPED | WCONTINUED) == 0
+            || idtype > 3
+        {
+            return -EINVAL;
+        }
+        let Some((cpid, code)) = self.last_child_status else {
+            return -10; // ECHILD
+        };
+        let matches = match idtype {
+            P_ALL => true,
+            P_PID => id as i64 == cpid,
+            P_PGID => id == 0 || id as i64 == self.pid,
+            _ => false, // P_PIDFD: no pidfds are ever issued
+        };
+        if !matches {
+            return if idtype == 3 { -EBADF } else { -10 };
+        }
+        if options & WEXITED == 0 {
+            // Only exited children exist; nothing stopped/continued.
+            return if options & WNOHANG != 0 { 0 } else { -10 };
+        }
+        if infop != 0 {
+            let mut si = [0u8; 128];
+            let (si_code, si_status) = if code & SIGNALED != 0 {
+                (2i32, code & 0x7f) // CLD_KILLED
+            } else {
+                (1i32, code & 0xff) // CLD_EXITED
+            };
+            si[0..4].copy_from_slice(&17i32.to_le_bytes()); // SIGCHLD
+            si[8..12].copy_from_slice(&si_code.to_le_bytes());
+            si[16..20].copy_from_slice(&(cpid as i32).to_le_bytes());
+            si[24..28].copy_from_slice(&si_status.to_le_bytes());
+            if let Err(e) = uaccess::copy_to_user(infop, &si) {
+                return e;
+            }
+        }
+        if options & WNOWAIT == 0 {
+            self.last_child_status = None;
+        }
+        0
+    }
+
     fn sys_pread64(&self, fd: usize, buf_ptr: u64, count: u64, offset: u64) -> i64 {
         let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd) else {
             return -EBADF;
@@ -3138,9 +3196,6 @@ fn read_user_str_array(arr_ptr: u64, max: usize) -> Result<Vec<String>, i64> {
 /// with a forked CoW VFS, forwarded `argv`/`envp`, and re-seeded CSPRNG, then restore
 /// the parent process and record the child's exit status for `wait4`.
 fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> SyscallAction {
-    if !hal::syscall::has_user_entry_capacity() {
-        return SyscallAction::Return(-EAGAIN);
-    }
     let Some(mut parent) = take_current_process() else {
         return SyscallAction::Return(-ENOSYS);
     };
@@ -3178,6 +3233,12 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
             return SyscallAction::Return(e.to_errno());
         }
     };
+    // Linux reports a missing/unreadable image (ENOENT, EACCES) before any
+    // resource limit; `Command::spawn` PATH search depends on that order.
+    if !hal::syscall::has_user_entry_capacity() {
+        set_current_process(parent);
+        return SyscallAction::Return(-EAGAIN);
+    }
     let parent_pml4 = paging::active_pml4();
     let Some(child_pml4) = paging::create_user_pml4() else {
         set_current_process(parent);

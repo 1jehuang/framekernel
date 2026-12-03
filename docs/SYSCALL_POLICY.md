@@ -45,7 +45,7 @@ Real: `read`, `write`, `close`, `fstat`, `lseek`, `mmap`, `mprotect`, `munmap`,
 `epoll_create1`, `dup3`, `pipe2`, `prlimit64`, `renameat2`, `getrandom`, `statx`,
 `close_range`, `faccessat2`, `madvise` (`MADV_DONTNEED` drops/zeroes pages),
 `fsync`, `fdatasync`, `syncfs`, `sync_file_range` (memory-backed VFS: flush
-write-back buffer).
+write-back buffer), `waitid` (`P_ALL`/`P_PID`/`P_PGID`, `WNOWAIT`).
 
 Stub: `rt_sigprocmask`, `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`,
 `listen`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt`, `kill`,

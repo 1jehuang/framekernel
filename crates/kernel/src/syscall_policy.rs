@@ -202,6 +202,7 @@ pub const SUPPORTED: &[Supported] = &[
     l(232, "epoll_wait", "epoll_pwait2"),
     m(233, "epoll_ctl"),
     ms(234, "tgkill"),
+    m(247, "waitid"),
     m(257, "openat"),
     m(258, "mkdirat"),
     m(262, "newfstatat"),

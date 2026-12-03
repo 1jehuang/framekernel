@@ -5,6 +5,9 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -99,6 +102,27 @@ int main(void) {
     CHECK(fstatat(dfd, "nope", &s3, 0) == -1 && errno == ENOENT);
     CHECK(fstatat(fd, "x", &s3, 0) == -1 && errno == ENOTDIR);
     CHECK(fstatat(12345, "x", &s3, 0) == -1 && errno == EBADF);
+
+    // Spawning a missing program reports ENOENT (cc-rs printed os error 11).
+    pid_t sp;
+    char *sargv[] = {"no-such-cc", NULL};
+    CHECK(posix_spawnp(&sp, "no-such-cc", NULL, NULL, sargv, NULL) == ENOENT);
+    CHECK(posix_spawn(&sp, "/bin/no-such-cc", NULL, NULL, sargv, NULL) == ENOENT);
+    CHECK(posix_spawn(&sp, "/bin/no-such-cc", NULL, NULL, sargv, NULL) == ENOENT);
+
+    // waitid: siginfo for an exited child, WNOWAIT keeps it waitable.
+    pid_t c = fork();
+    if (c == 0) _exit(3);
+    CHECK(c > 0);
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    CHECK(waitid(P_PID, c, &si, WEXITED | WNOWAIT) == 0);
+    CHECK(si.si_signo == SIGCHLD && si.si_code == CLD_EXITED && si.si_pid == c &&
+          si.si_status == 3);
+    memset(&si, 0, sizeof si);
+    CHECK(waitid(P_ALL, 0, &si, WEXITED) == 0 && si.si_pid == c && si.si_status == 3);
+    CHECK(waitid(P_ALL, 0, &si, WEXITED) == -1 && errno == ECHILD);
+    CHECK(waitid(P_ALL, 0, &si, 0) == -1 && errno == EINVAL);
 
     printf("syscall_accept: PASS\n");
     return 0;

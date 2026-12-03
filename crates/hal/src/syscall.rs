@@ -2,7 +2,9 @@
 
 // The serialized BSP execution path reserves a separate downward-growing stack
 // region at each entry depth. Refuse another exec before allocating its image.
-const MAX_ENTRY_DEPTH: usize = 4;
+// Six covers cargo -> build script -> gcc driver -> collect2 -> ld (and
+// clang -> cc1 -> as) with one spare; each slice costs 68 KiB of BSS.
+const MAX_ENTRY_DEPTH: usize = 6;
 #[cfg(any(test, target_os = "uefi", target_os = "none"))]
 /// One depth slice: an unmapped 4 KiB guard page plus 64 KiB of usable stack
 /// (dev builds of the rustc/std-musl suites need more than 60 KiB at depth 0).
