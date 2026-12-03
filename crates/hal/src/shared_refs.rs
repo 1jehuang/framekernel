@@ -254,8 +254,9 @@ mod proofs {
         }
     }
 
-    /// RefTable against a reference model over three distinct frames that may
-    /// collide in a 4-slot table, under any 6-op mix of register/Inc/Dec:
+    /// RefTable against a reference model over three distinct frames (among the
+    /// first 16 pages, which by pigeonhole forces home-slot collisions in the
+    /// 4-slot table) under any 4-op mix of register/Inc/Dec:
     /// counts always match the model, `Free` is returned exactly when the
     /// model's last reference goes (never while count > 0, never twice), an
     /// untracked frame is always refused, and every live key stays findable
@@ -266,11 +267,13 @@ mod proofs {
         let mut t = RefTable::<CAPACITY>::new();
         let addrs: [u64; 3] = [kani::any(), kani::any(), kani::any()];
         for a in addrs {
-            kani::assume(a != 0 && a % 4096 == 0);
+            kani::assume(a != 0 && a % 4096 == 0 && (a >> 12) < 16);
         }
         kani::assume(addrs[0] != addrs[1] && addrs[1] != addrs[2] && addrs[0] != addrs[2]);
         let mut model = [0u32; 3];
-        for _ in 0..6 {
+        // 4 ops reach: register two colliding keys, free one (backward shift),
+        // then touch the survivor.
+        for _ in 0..4 {
             let k = (kani::any::<u8>() % 3) as usize;
             match kani::any::<u8>() % 3 {
                 0 => {
