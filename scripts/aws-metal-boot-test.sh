@@ -198,13 +198,37 @@ for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
     grep -a "ENA" "$ALL" | awk '!s[$0]++' || true
     if grep -aq "ENA NET ok: external HTTP GET /latest/meta-data/instance-id status=\"HTTP/1.0 200 OK\".*body=\"$INSTANCE_ID\"" "$ALL"; then
       echo "[aws-metal] ENA external TCP/HTTP verified: kernel fetched its own instance-id $INSTANCE_ID from IMDS"
-    elif [[ "${REQUIRE_ENA_HTTP:-0}" == 1 ]]; then
+    elif [[ "${REQUIRE_ENA_HTTP:-1}" == 1 ]]; then
       echo "[aws-metal] FAILED: ENA external HTTP exchange not verified" >&2; exit 1
     fi
     if grep -aq 'ENA NET ok: internet HTTP GET http://checkip.amazonaws.com/ .*matches_imds_public_ip=true' "$ALL"; then
       echo "[aws-metal] ENA internet TCP/HTTP verified: DNS + GET checkip.amazonaws.com via VPC gateway echoed the instance public IP"
-    elif [[ "${REQUIRE_ENA_HTTP:-0}" == 1 ]]; then
+    elif [[ "${REQUIRE_ENA_HTTP:-1}" == 1 ]]; then
       echo "[aws-metal] FAILED: ENA internet-routed HTTP exchange not verified" >&2; exit 1
+    fi
+    # End-of-run verdict line (stats::print_verdicts) survives console scroll.
+    # Default: require ENA IMDS+internet HTTP and IOMMU attachment with a
+    # non-full DMA ledger. Opt out only with labelled REQUIRE_ENA_HTTP=0 /
+    # RK_REQUIRE_IOMMU=0 runs.
+    VERDICT=$(grep -a '^\[verdict\]' "$ALL" | tail -n 1 || true)
+    echo "[aws-metal] $VERDICT"
+    if [[ -z "$VERDICT" ]]; then
+      echo "[aws-metal] FAILED: no [verdict] line in console" >&2; exit 1
+    fi
+    if [[ "${REQUIRE_ENA_HTTP:-1}" == 1 ]]; then
+      for want in "ena=ok" "imds_http=true" "internet_http=true" "imds_instance_id=\"$INSTANCE_ID\""; do
+        [[ "$VERDICT" == *"$want"* ]] || { echo "[aws-metal] FAILED: verdict missing $want" >&2; exit 1; }
+      done
+    else
+      echo "[aws-metal] NOTE: ENA HTTP requirement disabled (REQUIRE_ENA_HTTP=0)"
+    fi
+    if [[ "${RK_REQUIRE_IOMMU:-1}" == 1 ]]; then
+      [[ "$VERDICT" =~ attached=([0-9]+)\ dma_ledger=([0-9]+)/([0-9]+) ]] || { echo "[aws-metal] FAILED: verdict lacks IOMMU fields" >&2; exit 1; }
+      if (( BASH_REMATCH[1] == 0 )); then echo "[aws-metal] FAILED: IOMMU attached=0" >&2; exit 1; fi
+      if (( BASH_REMATCH[2] >= BASH_REMATCH[3] )); then echo "[aws-metal] FAILED: DMA ledger full at end of run" >&2; exit 1; fi
+      [[ "$VERDICT" == *"nvme_disabled=0"* ]] || { echo "[aws-metal] FAILED: NVMe disabled (fail-closed)" >&2; exit 1; }
+    else
+      echo "[aws-metal] NOTE: IOMMU requirement disabled (RK_REQUIRE_IOMMU=0)"
     fi
     if [[ -n "${REQUIRE_MARKERS:-}" ]]; then
       IFS='|' read -ra MARKS <<< "$REQUIRE_MARKERS"

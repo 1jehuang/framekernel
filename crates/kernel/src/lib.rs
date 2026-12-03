@@ -230,6 +230,10 @@ fn ena_external_http_test(mut nic: smol_net::EnaNic) {
                 let text = core::str::from_utf8(&resp).unwrap_or("<non-utf8>");
                 let status = text.lines().next().unwrap_or("");
                 let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+                if path.ends_with("instance-id") && status.contains(" 200 ") {
+                    stats::verdict(stats::Verdict::EnaImdsHttp);
+                    stats::set_imds_instance_id(body);
+                }
                 if path.ends_with("public-ipv4") {
                     imds_public_ip = Some(alloc::string::String::from(body));
                 }
@@ -273,6 +277,9 @@ fn ena_external_http_test(mut nic: smol_net::EnaNic) {
             let status = text.lines().next().unwrap_or("");
             let body = text.split("\r\n\r\n").nth(1).unwrap_or("").trim();
             let matches = imds_public_ip.as_deref() == Some(body);
+            if matches {
+                stats::verdict(stats::Verdict::EnaInternetHttp);
+            }
             kprintln!(
                 "[rust-kernel] ENA NET ok: internet HTTP GET http://{}/ via {:?} status=\"{}\" body=\"{}\" matches_imds_public_ip={} tx_pkts={} rx_pkts={}",
                 host,
@@ -547,9 +554,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         dev.dev,
                         dev.func
                     );
+                    stats::verdict(stats::Verdict::NvmeDisabled);
                     continue;
                 }
             };
+            stats::verdict(stats::Verdict::NvmeOk);
             nvme_found = true;
             let serial_str = core::str::from_utf8(&serial).unwrap_or("?").trim();
             kprintln!("[rust-kernel] NVMe DMA R/W ok: serial=\"{serial_str}\"");
@@ -719,6 +728,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             );
             match smol_net::EnaNic::init_live(ena) {
                 Ok(nic) => {
+                    stats::verdict(stats::Verdict::EnaInitOk);
                     kprintln!(
                         "[rust-kernel] M42 ok: AWS ENA live Admin Queues + TX/RX CQ/SQ initialized (tx_pkts={})",
                         nic.tx_packets()
@@ -726,6 +736,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     ena_external_http_test(nic);
                 }
                 Err(e) => {
+                    stats::verdict(stats::Verdict::EnaInitFailed);
                     let (att, n, msix) = hal::ena::cq_attempts();
                     kprintln!(
                         "[rust-kernel] ENA init FAILED: {} (last admin failure opcode/status/feature={:?}, supported_features={:#x}, msix_table={}, cq attempts (irq<<4|vec, status, ext)={:?})",
@@ -1517,6 +1528,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     }
 
     stats::print_summary();
+    stats::print_verdicts();
     kprintln!("[rust-kernel] M1+M2+M3a-i self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)
 }

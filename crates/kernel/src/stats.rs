@@ -347,3 +347,59 @@ pub fn print_summary() {
         i = j;
     }
 }
+
+/// Hardware verdicts re-printed by [`print_verdicts`] at end of run, so the
+/// AWS harness can require them even after early boot lines scroll out of
+/// the serial console window.
+#[derive(Clone, Copy)]
+pub enum Verdict {
+    NvmeOk,
+    NvmeDisabled,
+    EnaInitOk,
+    EnaInitFailed,
+    EnaImdsHttp,
+    EnaInternetHttp,
+}
+const NVERDICT: usize = 6;
+static VERDICT: [AtomicU64; NVERDICT] = [const { AtomicU64::new(0) }; NVERDICT];
+static IMDS_ID: hal::mm::SpinLock<[u8; 32]> = hal::mm::SpinLock::new([0; 32]);
+
+pub fn verdict(v: Verdict) {
+    VERDICT[v as usize].fetch_add(1, Relaxed);
+}
+
+/// Remember the instance-id IMDS returned (truncated to 32 bytes).
+pub fn set_imds_instance_id(id: &str) {
+    let mut b = IMDS_ID.lock();
+    *b = [0; 32];
+    let n = id.len().min(32);
+    b[..n].copy_from_slice(&id.as_bytes()[..n]);
+}
+
+pub fn print_verdicts() {
+    let g = |v: Verdict| VERDICT[v as usize].load(Relaxed);
+    let (attached, ledger) = hal::iommu::usage();
+    let id = *IMDS_ID.lock();
+    let n = id.iter().position(|&c| c == 0).unwrap_or(32);
+    let id = core::str::from_utf8(&id[..n]).unwrap_or("?");
+    let ena = if g(Verdict::EnaInitFailed) > 0 {
+        "failed"
+    } else if g(Verdict::EnaInitOk) > 0 {
+        "ok"
+    } else {
+        "absent"
+    };
+    hal::kprintln!(
+        "[verdict] iommu={} attached={} dma_ledger={}/{} nvme_ok={} nvme_disabled={} ena={} imds_http={} internet_http={} imds_instance_id=\"{}\"",
+        hal::iommu::kind_name(),
+        attached,
+        ledger,
+        hal::iommu::MAX_DMA_FRAMES,
+        g(Verdict::NvmeOk),
+        g(Verdict::NvmeDisabled),
+        ena,
+        g(Verdict::EnaImdsHttp) > 0,
+        g(Verdict::EnaInternetHttp) > 0,
+        id,
+    );
+}

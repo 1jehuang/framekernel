@@ -1116,6 +1116,14 @@ mod hw {
             .is_some_and(|a| st.space.translate(&a.dom, frame).is_some())
     }
 
+    pub(super) fn usage() -> (usize, usize) {
+        let st = STATE.lock();
+        (
+            st.attached.iter().filter(|a| a.is_some()).count(),
+            st.space.ledger.len(),
+        )
+    }
+
     pub(super) fn kind_name() -> &'static str {
         match STATE.lock().kind {
             Kind::Vtd => "VT-d",
@@ -1240,6 +1248,15 @@ pub fn translates(dev: &PciDevice) -> bool {
         let _ = dev;
         false
     }
+}
+
+/// `(attached devices, DMA ledger entries in use)`; capacity is
+/// [`MAX_DMA_FRAMES`]. Used for the end-of-run verdict line.
+pub fn usage() -> (usize, usize) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return hw::usage();
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    (0, 0)
 }
 
 /// "VT-d" or "AMD-Vi": which remapping hardware is in use.
