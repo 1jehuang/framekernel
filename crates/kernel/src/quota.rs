@@ -329,6 +329,99 @@ impl Drop for Txn<'_> {
     }
 }
 
+/// Every place outside the HAL that takes a frame *without* a memcg
+/// charge, with why it may (P3.2 call-site conservation). Everything else
+/// must use `hal::mm::alloc_frame_charged`; `frame_sites_are_registered`
+/// fails on any new uncharged site or a changed count.
+#[cfg(test)]
+const UNCHARGED_FRAME_SITES: &[(&str, usize, &str)] = &[
+    ("vdso.rs", 3, "one global read-only vDSO image, allocated once at boot"),
+    ("arena.rs", 1, "TenantArena enforces its own max_frames cap"),
+    ("lib.rs", 5, "boot-time allocator self-tests in kmain, freed at once"),
+];
+
+#[cfg(test)]
+mod frame_sites {
+    extern crate std;
+    use super::UNCHARGED_FRAME_SITES;
+    use std::string::String;
+    use std::vec::Vec;
+
+    fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                rs_files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    /// Uncharged frame sources: the global allocator's plain entry points,
+    /// by path or by import.
+    fn uncharged_sites(src: &str) -> usize {
+        let code: String = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| String::from(l) + "\n")
+            .collect();
+        let path_uses = ["mm::alloc_frame", "mm::alloc_contiguous"]
+            .iter()
+            .map(|pat| {
+                code.match_indices(pat)
+                    .filter(|(i, m)| !code[i + m.len()..].starts_with("_charged"))
+                    .count()
+            })
+            .sum::<usize>();
+        let imports = code
+            .lines()
+            .filter(|l| l.trim_start().starts_with("use hal::mm::"))
+            .filter(|l| {
+                l.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .any(|w| w == "alloc_frame" || w == "alloc_contiguous")
+            })
+            .count();
+        path_uses + imports
+    }
+
+    #[test]
+    fn frame_sites_are_registered() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rs_files(&root, &mut files);
+        let mut found = Vec::new();
+        // quota.rs holds the detector's own sample strings.
+        for f in files.iter().filter(|f| !f.ends_with("quota.rs")) {
+            let n = uncharged_sites(&std::fs::read_to_string(f).unwrap());
+            if n > 0 {
+                let rel = f.strip_prefix(&root).unwrap().to_string_lossy().into_owned();
+                found.push((rel, n));
+            }
+        }
+        found.sort();
+        let mut want: Vec<(String, usize)> = UNCHARGED_FRAME_SITES
+            .iter()
+            .map(|(f, n, _)| (String::from(*f), *n))
+            .collect();
+        want.sort();
+        assert_eq!(
+            found, want,
+            "uncharged frame allocation outside the registry: charge it \
+             (alloc_frame_charged) or register it with a reason"
+        );
+    }
+
+    #[test]
+    fn detector_sees_paths_and_imports() {
+        assert_eq!(uncharged_sites("let f = mm::alloc_frame();"), 1);
+        assert_eq!(uncharged_sites("let f = mm::alloc_frame_charged();"), 0);
+        assert_eq!(uncharged_sites("// mm::alloc_frame()"), 0);
+        assert_eq!(uncharged_sites("use hal::mm::{alloc_frame, PhysFrame};"), 1);
+        assert_eq!(uncharged_sites("x(hal::mm::alloc_contiguous(2))"), 1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

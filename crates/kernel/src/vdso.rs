@@ -50,6 +50,10 @@ pub fn vvar_words(user_clock_offset_ns: u64) -> [(usize, u64); 4] {
 }
 
 /// Allocate and fill the vDSO pages once. Hosted builds have no frames: no-op.
+///
+/// memcg: deliberately uncharged (as on Linux). These three frames are one
+/// global kernel image mapped read-only into every tenant, allocated once at
+/// boot and never freed, so no tenant can grow them.
 pub fn init(user_clock_offset_ns: u64) {
     let mut g = VDSO.lock();
     if g.is_some() || IMAGE.len() as u64 > PAGE {

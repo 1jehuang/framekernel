@@ -843,7 +843,8 @@ fn build_space(img: &SnapImage, pi: &ProcImage, files: &[FileRef]) -> Result<u64
                 }
                 continue;
             }
-            let Some(frame) = mm::alloc_frame() else {
+            // Thawed private memory is the clone's: charged to memory.max.
+            let Ok(frame) = mm::alloc_frame_charged() else {
                 built = Err(-ENOMEM);
                 break;
             };
@@ -854,7 +855,7 @@ fn build_space(img: &SnapImage, pi: &ProcImage, files: &[FileRef]) -> Result<u64
             }
             continue;
         }
-        let Some(frame) = mm::alloc_frame() else {
+        let Ok(frame) = mm::alloc_frame_charged() else {
             built = Err(-ENOMEM);
             break;
         };
