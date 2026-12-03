@@ -672,8 +672,11 @@ returns EFAULT, fork copies the data, and mprotect back restores it
 (syscall_accept, cloud acceptance PASS). Snapshot capture reads these leaves
 through `paging::read_prot_none_page`, and restore reinstalls `USER_NONE`.
 Kani `prove_leaf_admission_exact_contract` covers the encoding. Images carry
-`PROT_NONE = 3` (7a01c61). Open: a pipe read() that fails with EFAULT drops the
-pipe data, whereas Linux keeps it unconsumed.
+`PROT_NONE = 3` (7a01c61). A freeze/export/import/thaw case (b3877ad) checks
+that in the imported clone the page still SIGSEGVs and EFAULTs and that its
+contents survive mprotect back. Pipe read() is Linux-exact (b3877ad): bytes that
+fail to reach user memory stay in the pipe, and a partial copy returns the
+count copied (syscall_accept, cloud acceptance PASS).
 
 Raced unmap (f9e4927): `syscall_accept` runs pwrite/pread on a 2-page region
 while a sibling thread munmaps, remaps and write-protects it 3000 times under
