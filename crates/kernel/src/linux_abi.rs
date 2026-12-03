@@ -4897,8 +4897,6 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         || args.nr == SYS_SCHED_YIELD
         || args.nr == SYS_READ
         || args.nr == SYS_RECVFROM
-        || args.nr == SYS_RECVMSG
-        || args.nr == SYS_SPLICE
     {
         let mut guard = cur_proc().lock();
         let mut proc_level = None;
