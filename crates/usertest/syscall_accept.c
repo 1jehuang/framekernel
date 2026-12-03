@@ -683,6 +683,27 @@ static int splice_accept(void) {
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     CHECK(splice(p[0], NULL, sv[0], NULL, 64, 0) == 4);
     CHECK(read(sv[1], buf, 4) == 4 && memcmp(buf, "keep", 4) == 0);
+    /* A blocking splice and recvmsg wait for a writer in another process. */
+    {
+        pid_t kid = fork();
+        CHECK(kid >= 0);
+        if (kid == 0) {
+            usleep(20000);
+            if (write(p[1], "late", 4) != 4) _exit(1);
+            usleep(20000);
+            if (write(sv[1], "msg", 3) != 3) _exit(1);
+            _exit(0);
+        }
+        CHECK(splice(p[0], NULL, sv[0], NULL, 64, 0) == 4);
+        CHECK(read(sv[1], buf, 4) == 4 && memcmp(buf, "late", 4) == 0);
+        struct iovec io = {buf, sizeof buf};
+        struct msghdr m = {0};
+        m.msg_iov = &io;
+        m.msg_iovlen = 1;
+        CHECK(recvmsg(sv[0], &m, 0) == 3 && memcmp(buf, "msg", 3) == 0);
+        int st;
+        CHECK(waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
     CHECK(raw_err(splice(p[0], NULL, g, NULL, 4, SPLICE_F_NONBLOCK)) == -EAGAIN);
     close(p[1]);
     CHECK(splice(p[0], NULL, g, NULL, 4, 0) == 0);

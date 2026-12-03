@@ -4897,6 +4897,8 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         || args.nr == SYS_SCHED_YIELD
         || args.nr == SYS_READ
         || args.nr == SYS_RECVFROM
+        || args.nr == SYS_RECVMSG
+        || args.nr == SYS_SPLICE
     {
         let mut guard = cur_proc().lock();
         let mut proc_level = None;
@@ -4937,6 +4939,17 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             if is_read && !retry_read {
                 tasks::PROGRESS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return proc.dispatch(args);
+            }
+            // recvmsg/splice validate their arguments (ESPIPE, EINVAL, EBADF,
+            // ...) before waiting, so try once and only block on EAGAIN.
+            if retry_read && matches!(args.nr, SYS_RECVMSG | SYS_SPLICE) {
+                match proc.dispatch(args) {
+                    SyscallAction::Return(r) if r == -EAGAIN => {}
+                    other => {
+                        tasks::PROGRESS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        return other;
+                    }
+                }
             }
             // A caught signal ends a blocking pipe read or futex wait (or
             // restarts it after the handler under SA_RESTART).

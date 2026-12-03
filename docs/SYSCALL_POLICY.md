@@ -48,8 +48,8 @@ Real: `read`, `write`, `close`, `fstat`, `lseek`, `mmap`, `mprotect`, `munmap`,
 write-back buffer), `waitid` (`P_ALL`/`P_PID`/`P_PGID`, `WNOWAIT`), `sendfile`, `copy_file_range`
 (regular-file source; same-file overlap is `EINVAL`), `preadv`, `pwritev`,
 `preadv2`, `pwritev2`, `sendmsg`, `recvmsg` (AF_UNIX with `SCM_RIGHTS`;
-blocking recvmsg currently returns `EAGAIN` instead of waiting), `splice`
-(pipe to/from file or socket), `rt_sigprocmask`,
+blocking recvmsg waits for a sender), `splice`
+(pipe to/from file or socket; blocks on an empty pipe), `rt_sigprocmask`,
 `rt_sigreturn` (Linux `rt_sigframe` with XSAVE `_fpstate` + `fpx_sw_bytes`;
 self-directed `kill`/`tgkill` are queued and delivered on syscall return;
 a corrupt frame is `SIGSEGV`), `tkill` (thread-directed signals go to that
