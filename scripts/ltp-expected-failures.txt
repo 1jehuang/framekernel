@@ -6,17 +6,12 @@ statx01	# 165: sx.stx_size == 7 && S_ISREG(sx.stx_mode) && sx.stx_nlink == 1 (er
 readlink01	# 178: symlink(p, l) == 0 (errno=2)
 getdents01	# 229: seen == 40 && dot == 1 && dotdot == 1 (errno=10)
 fcntl_lock	# 284: waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0 (errno=10)
-futex_wait01	# 462: (errno = 0, (futex((int *)((char *)&f + 1), (0 | 128), 1, &t, ((void *)0), 0)) == -1 && errno == (22)) (errno=
 futex_wake_shared	# killed by signal 14
-futex_bitset	# 490: (errno = 0, (futex(&f, (9 | 128), 0, &now, ((void *)0), 0)) == -1 && errno == (22)) (errno=110)
 fork01	# 505: waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 42 (errno=11)
 clone01	# 529: c > 0 (errno=38)
 execve01	# 559: waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 77 (errno=11)
-kill01	# 610: (errno = 0, (kill(999999, 15)) == -1 && errno == (3)) (errno=0)
 mmap_shared	# 652: m != MAP_FAILED (errno=19)
 mprotect01	# killed by signal 11
-rt_sigprocmask01	# 772: sigpending(&pend) == 0 && sigismember(&pend, SIGUSR2) (errno=38)
-rt_sigqueueinfo01	# 792: sigqueue(getpid(), SIGUSR1, v) == 0 (errno=38)
 sigchld_ign	# 802: waitpid(c, &st, 0) == -1 && errno == ECHILD (errno=0)
 sigaltstack01	# 807: sigaltstack(&ss, &old) == 0 && (old.ss_flags & SS_DISABLE) (errno=11)
 sigsuspend01	# 826: (errno = 0, (sigsuspend(&wait)) == -1 && errno == (4)) (errno=38)

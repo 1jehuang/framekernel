@@ -630,6 +630,11 @@ pub(super) fn expire_parked(proc: &mut ProcessContext, now: u64) {
 }
 
 pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> FutexWait {
+    // Linux futex_setup / get_futex_key: a misaligned uaddr or a zero
+    // FUTEX_WAIT_BITSET mask is EINVAL before anything else is read.
+    if args.a1 % 4 != 0 || (args.a2 & 0x7f == timedwait::FUTEX_WAIT_BITSET && args.a6 as u32 == 0) {
+        return FutexWait::Act(SyscallAction::Return(-EINVAL));
+    }
     let now = now_ns();
     expire_parked(proc, now);
     let ts = if args.a4 != 0 {
@@ -1099,14 +1104,19 @@ pub(super) fn prepare_wait(args: &SyscallArgs, want: i64, nohang: bool) -> Optio
 
 /// `kill(pid, sig)` aimed at another process in this session. Fatal default
 /// dispositions terminate it at once; caught signals are queued and wake it;
-/// ignored ones are dropped. Returns `None` if `pid` is not a parked task.
+/// ignored ones are dropped. An unreaped zombie accepts and drops it; any
+/// other pid is `ESRCH` (Linux `kill_pid_info`). `None` only without a
+/// current process.
 pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
     let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
     let cur = g.as_mut()?;
     ensure_session(cur, &mut s);
     let pid = resolve_vpid(&s, cur.task.ns, pid);
-    let p = s.parked.get(&pid)?;
+    let Some(p) = s.parked.get(&pid) else {
+        let zombie = s.zombies.iter().any(|z| z.1 == pid);
+        return Some(if zombie { 0 } else { -crate::proc::ESRCH });
+    };
     if sig == 0 {
         return Some(0);
     }

@@ -49,7 +49,8 @@ user ns; `prctl` cap/bounding/ambient/no_new_privs options are real),
 symlinks), `mount_setattr` (ro/nosuid/nodev/noexec and propagation,
 `AT_RECURSIVE`; no ID-mapped mounts), `readlink` of `/proc/self/fd/N`,
 `signalfd4` (dequeues pending signals in its mask; readable under poll),
-`epoll_create`, `epoll_create1`, `eventfd`, `eventfd2`, `dup3`, `pipe2`, `prlimit64`, `renameat2`, `getrandom`, `statx`,
+`rt_sigpending`, `rt_sigqueueinfo` (SI_QUEUE siginfo kept for self-directed
+queues), `epoll_create`, `epoll_create1`, `eventfd`, `eventfd2`, `dup3`, `pipe2`, `prlimit64`, `renameat2`, `getrandom`, `statx`,
 `close_range`, `faccessat2`, `fchmod`, `fchmodat`, `fchmodat2` (stored 07777
 bits carried through snapshots; writes and truncates strip S_ISUID, and S_ISGID
 with S_IXGRP, only when a user namespace leaves the caller without CAP_FSETID),

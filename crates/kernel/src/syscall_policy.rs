@@ -193,6 +193,8 @@ pub const SUPPORTED: &[Supported] = &[
     // Capability sets (`crate::caps`), Linux cap_capset subset rules.
     m(125, "capget"),
     m(126, "capset"),
+    m(127, "rt_sigpending"),
+    m(129, "rt_sigqueueinfo"),
     ms(131, "sigaltstack"),
     m(137, "statfs"),
     m(138, "fstatfs"),

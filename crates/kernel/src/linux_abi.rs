@@ -112,6 +112,8 @@ const SYS_SETPGID: u64 = 109;
 const SYS_GETPPID: u64 = 110;
 const SYS_GETPGRP: u64 = 111;
 const SYS_SETSID: u64 = 112;
+const SYS_RT_SIGPENDING: u64 = 127;
+const SYS_RT_SIGQUEUEINFO: u64 = 129;
 const SYS_SIGALTSTACK: u64 = 131;
 const SYS_STATFS: u64 = 137;
 const SYS_FSTATFS: u64 = 138;
@@ -804,6 +806,9 @@ pub struct ProcessContext {
     sig_pending: u64,
     /// `si_code` per pending signal: SI_USER (0) or SI_TKILL (-6).
     sig_tkill: u64,
+    /// `rt_sigqueueinfo` siginfo per pending signal (non-RT signals queue
+    /// once, so one slot each); used instead of `kill_siginfo` on delivery.
+    sig_qinfo: Vec<(u64, [u8; 128])>,
     /// Thread-directed (`tgkill`/`tkill`) pending signals of the active
     /// thread; `sig_pending` is the process-wide set. `sig_blocked` is the
     /// active thread's mask (siblings keep theirs in `SavedThread`).
@@ -1256,6 +1261,7 @@ impl ProcessContext {
             sig_blocked: 0,
             sig_pending: 0,
             sig_tkill: 0,
+            sig_qinfo: Vec::new(),
             thread_pending: 0,
             real_timer: crate::timedwait::RealTimer::default(),
             mono_lag: 0,
@@ -1784,6 +1790,8 @@ impl ProcessContext {
             SYS_SELECT | SYS_PSELECT6 => self.sys_select(args.a1, args.a2, args.a3, args.a4),
             SYS_PPOLL => self.sys_poll(args.a1, args.a2),
             SYS_KILL | SYS_TGKILL | SYS_TKILL => queue_self_signal(self, &args),
+            SYS_RT_SIGPENDING => self.sys_rt_sigpending(args.a1, args.a2),
+            SYS_RT_SIGQUEUEINFO => self.sys_rt_sigqueueinfo(args.a1, args.a2, args.a3),
             SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => 0,
             SYS_PRCTL => self.sys_prctl(args.a1, args.a2, args.a3, args.a4, args.a5),
             SYS_CAPGET => self.sys_capget(args.a1, args.a2),
@@ -4207,6 +4215,64 @@ impl ProcessContext {
         0
     }
 
+    /// `rt_sigpending(set, sigsetsize)`: blocked signals pending on the
+    /// calling thread or the process (Linux `do_sigpending`).
+    fn sys_rt_sigpending(&mut self, set: u64, setsize: u64) -> i64 {
+        if setsize > 8 {
+            return -EINVAL;
+        }
+        let pend = (self.sig_pending | self.thread_pending) & self.sig_blocked;
+        match self.copy_out(set, &pend.to_le_bytes()[..setsize as usize]) {
+            Ok(_) => 0,
+            Err(e) => e,
+        }
+    }
+
+    /// `rt_sigqueueinfo(tgid, sig, uinfo)`. Linux rejects forged kernel
+    /// codes (`si_code >= 0` or `SI_TKILL`) from anyone but the target
+    /// itself with EPERM and forces `si_signo = sig`. Another process gets
+    /// a plain kill in `syscall_entry` before dispatch (its siginfo is
+    /// not carried across the scheduler yet).
+    fn sys_rt_sigqueueinfo(&mut self, tgid: u64, sig: u64, uinfo: u64) -> i64 {
+        let mut info = [0u8; 128];
+        if let Err(e) = self.copy_in(uinfo, &mut info) {
+            return e;
+        }
+        if sig > 64 {
+            return -EINVAL;
+        }
+        let tgid = tgid as i64 as i32 as i64;
+        let me = tgid == self.pid || tgid == self.vpid;
+        let code = i32::from_le_bytes(info[8..12].try_into().unwrap());
+        if !me && (code >= 0 || code == -6) {
+            return -1; // EPERM
+        }
+        if !me {
+            return if tgid <= 0 {
+                -EINVAL
+            } else {
+                -crate::proc::ESRCH
+            };
+        }
+        info[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+        let kill = SyscallArgs {
+            nr: SYS_KILL,
+            a1: tgid as u64,
+            a2: sig,
+            a3: 0,
+            a4: 0,
+            a5: 0,
+            a6: 0,
+        };
+        let pending_before = self.sig_pending;
+        let r = queue_self_signal(self, &kill);
+        if r == 0 && sig != 0 && self.sig_pending != pending_before {
+            self.sig_qinfo.retain(|e| e.0 != sig);
+            self.sig_qinfo.push((sig, info));
+        }
+        r
+    }
+
     fn sys_wait4(&mut self, wstatus_ptr: u64) -> i64 {
         let Some((cpid, code)) = self.last_child_status.take() else {
             return -10; // -ECHILD
@@ -5946,6 +6012,30 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             }
         }
     }
+    if args.nr == SYS_RT_SIGQUEUEINFO && (args.a1 as i64 as i32) > 0 && (1..=64).contains(&args.a2)
+    {
+        // Another process: permission-check the forged si_code, then kill.
+        let target = args.a1 as i64 as i32 as i64;
+        let other = cur_proc().lock().as_ref().map(|p| {
+            let mut code = [0u8; 4];
+            let ok = p.copy_in(args.a3.wrapping_add(8), &mut code).is_ok();
+            (
+                target != p.pid && target != p.vpid,
+                ok,
+                i32::from_le_bytes(code),
+            )
+        });
+        if let Some((true, ok, code)) = other {
+            let r = if !ok {
+                -EFAULT
+            } else if code >= 0 || code == -6 {
+                -1 // EPERM
+            } else {
+                tasks::kill_other(target, args.a2).unwrap_or(-crate::proc::ESRCH)
+            };
+            return SyscallAction::Return(r);
+        }
+    }
     if args.nr == SYS_EXECVE {
         return handle_reentrant_execve(args.a1, args.a2, args.a3);
     }
@@ -6696,6 +6786,8 @@ impl ProcessContext {
     /// woken thread parked in `FUTEX_WAIT` re-issues the call, which then
     /// sees the signal and returns `EINTR` or restarts after the handler.
     fn post_signal(&mut self, sig: u64, tid: Option<u64>) {
+        // A fresh post replaces any queued siginfo (sigqueueinfo re-adds it).
+        self.sig_qinfo.retain(|e| e.0 != sig);
         let bit = signal::sigbit(sig);
         match tid {
             Some(t) if t != self.active_tid => {
@@ -6929,7 +7021,10 @@ fn deliver_pending_signal(ret: i64, out: &mut SyscallAction, rewind: bool) {
     let (fp_img, fp_len) = regs.fx_state.to_sigframe();
     let (frame, fp) = signal::frame_layout(regs.rsp, fp_len as u64);
     let old_mask = proc.sig_blocked;
-    let info = signal::kill_siginfo(sig, if proc.sig_tkill & bit != 0 { -6 } else { 0 }, pid);
+    let info = match proc.sig_qinfo.iter().position(|e| e.0 == sig) {
+        Some(i) => proc.sig_qinfo.swap_remove(i).1,
+        None => signal::kill_siginfo(sig, if proc.sig_tkill & bit != 0 { -6 } else { 0 }, pid),
+    };
     let bytes = signal::build_frame(&regs, act.restorer, fp, fp_len > 512, old_mask, &info);
     let ok = act.flags & signal::SA_RESTORER != 0
         && proc.copy_out(fp, &fp_img[..fp_len]).is_ok()
