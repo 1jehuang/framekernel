@@ -425,3 +425,50 @@ mod tests {
         assert_eq!(parse_headers(&h), None);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// @proves_module:highhalf
+    /// The relocation walker is panic-free on arbitrary directory bytes and
+    /// every DIR64 slot it hands to the patcher lies wholly inside the image
+    /// (`rva + 8 <= size_of_image`), so `enter` never writes outside it.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_dir64_slots_inside_image() {
+        let buf: [u8; 10] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let size: u32 = kani::any();
+        let _ = for_each_dir64(&buf[..len], size, |rva| {
+            assert!(rva as u64 + 8 <= size as u64);
+        });
+    }
+
+    /// @proves_module:highhalf
+    /// Header parsing is panic-free and the relocation directory it reports
+    /// lies inside the image span.
+    #[kani::proof]
+    fn prove_pe_headers_reloc_dir_inside_image() {
+        let buf: [u8; 512] = kani::any();
+        if let Some(l) = parse_headers(&buf) {
+            assert!(l.reloc_rva as u64 + l.reloc_size as u64 <= l.size_of_image as u64);
+        }
+    }
+
+    /// @proves_module:highhalf
+    /// Relocation moves exactly the in-image pointers, by exactly the
+    /// direct-map offset, and never overflows for an image below 2^47.
+    #[kani::proof]
+    fn prove_relocate_value_moves_only_image_pointers() {
+        let (v, base, size): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
+        kani::assume(base.checked_add(size).is_some_and(|e| e <= 1 << 47));
+        let r = relocate_value(v, base, size);
+        if v >= base && v < base + size {
+            assert!(r == v + DIRECT_MAP_BASE);
+        } else {
+            assert!(r == v);
+        }
+    }
+}

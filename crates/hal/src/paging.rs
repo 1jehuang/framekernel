@@ -667,9 +667,8 @@ mod x86_64 {
             // Share the kernel-half direct map (slots 256..511) and slot 0,
             // which is empty once the kernel runs from the kernel half (only
             // the legacy BIOS entry still keeps a low identity map there).
-            *dst = *src;
-            for i in crate::phys::KERNEL_HALF_SLOT..512 {
-                *dst.add(i) = *src.add(i) & !FLAG_USER;
+            for i in 0..512 {
+                *dst.add(i) = super::user_root_entry(i, *src.add(i));
             }
         }
         Some(new_frame.addr)
@@ -879,6 +878,19 @@ pub fn create_user_pml4() -> Option<u64> {
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         None
+    }
+}
+
+/// PML4 entry `i` of a fresh user root copied from kernel root entry `k`:
+/// the kernel half (256..511) and the BIOS-only low identity slot 0 are
+/// shared supervisor-only (USER cleared, so Ring 3 can never reach them), and
+/// the user slots 1..255 start empty.
+#[inline]
+pub const fn user_root_entry(i: usize, k: u64) -> u64 {
+    if i == 0 || i >= crate::phys::KERNEL_HALF_SLOT {
+        k & !FLAG_USER
+    } else {
+        0
     }
 }
 
@@ -1897,6 +1909,26 @@ mod mapping_proofs {
         let va: u64 = kani::any();
         kani::assume(va & 4095 == 0);
         va
+    }
+
+    /// @proves_module:paging
+    /// Production `user_root_entry` (every slot of `create_user_pml4`): for
+    /// any kernel root, a fresh user root has no USER bit in the kernel half
+    /// (PML4[256..511]) or the low identity slot 0, so Ring 3 can never reach
+    /// a kernel mapping through it, and the user slots 1..255 start empty.
+    /// Kernel-half entries are otherwise shared bit-for-bit.
+    #[kani::proof]
+    fn prove_user_root_kernel_half_supervisor_only() {
+        let i: usize = kani::any();
+        kani::assume(i < 512);
+        let k: u64 = kani::any();
+        let e = super::user_root_entry(i, k);
+        if i == 0 || i >= 256 {
+            assert!(e & FLAG_USER == 0);
+            assert!(e == k & !FLAG_USER);
+        } else {
+            assert!(e == 0);
+        }
     }
 
     /// @proves_module:paging
