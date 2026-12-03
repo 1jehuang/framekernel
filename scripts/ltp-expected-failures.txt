@@ -3,3 +3,7 @@
 # delete the line. A FAIL not listed here fails the gate.
 clone01	# 529: c > 0 (errno=38)
 mmap_shared	# writable MAP_SHARED file mapping: ENODEV (CoW VFS)
+unlink_open	# fd names the path: fstat ENOENT after unlink (open-file identity)
+rename_open	# fd names the path: fstat ENOENT after rename (open-file identity)
+unlink_quota	# delta charge dropped at unlink, Linux holds it until last close
+proc_fd_deleted	# /proc/self/fd readlink lacks " (deleted)"

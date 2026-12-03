@@ -31,6 +31,7 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -1321,6 +1322,118 @@ static int t_stat_ino(void) {
  * writes through either name (also via an fd held open on the other) are
  * visible through both, unlink/rename-over drop one name, and the data
  * lives until the last name goes. */
+/* ---- open-file identity: an fd names the inode, not the path ---- */
+static int t_unlink_open(void) {
+    char a[128], buf[8] = {0};
+    struct stat st;
+    mkpath(a, "uo");
+    unlink(a);
+    int fd = open(a, O_CREAT | O_RDWR, 0600);
+    CHECK(fd >= 0 && write(fd, "abc", 3) == 3);
+    CHECK(unlink(a) == 0);
+    FAILS(stat(a, &st), ENOENT);
+    CHECK(fstat(fd, &st) == 0 && st.st_nlink == 0 && st.st_size == 3);
+    CHECK(pwrite(fd, "XYZW", 4, 1) == 4);
+    CHECK(pread(fd, buf, 5, 0) == 5 && memcmp(buf, "aXYZW", 5) == 0);
+    /* a new file at the same path is a different inode */
+    int f2 = open(a, O_CREAT | O_RDWR, 0600);
+    struct stat s2;
+    CHECK(f2 >= 0 && fstat(f2, &s2) == 0 && s2.st_size == 0 && s2.st_nlink == 1);
+    CHECK(pread(fd, buf, 5, 0) == 5 && memcmp(buf, "aXYZW", 5) == 0);
+    close(f2);
+    unlink(a);
+    close(fd);
+    return 0;
+}
+
+static int t_rename_open(void) {
+    char a[128], b[128], buf[8] = {0};
+    struct stat sa, sb;
+    mkpath(a, "ro_a");
+    mkpath(b, "ro_b");
+    unlink(a), unlink(b);
+    int fd = open(a, O_CREAT | O_RDWR, 0600);
+    CHECK(fd >= 0 && write(fd, "one", 3) == 3 && fstat(fd, &sa) == 0);
+    CHECK(rename(a, b) == 0);
+    CHECK(fstat(fd, &sb) == 0 && sb.st_ino == sa.st_ino && sb.st_nlink == 1);
+    CHECK(write(fd, "two", 3) == 3);
+    int fb = open(b, O_RDONLY);
+    CHECK(fb >= 0 && read(fb, buf, 6) == 6 && memcmp(buf, "onetwo", 6) == 0);
+    close(fb);
+    /* renaming another file over b orphans our inode */
+    close(open(a, O_CREAT | O_WRONLY, 0600));
+    CHECK(rename(a, b) == 0);
+    CHECK(fstat(fd, &sb) == 0 && sb.st_nlink == 0 && sb.st_size == 6);
+    CHECK(stat(b, &sa) == 0 && sa.st_size == 0 && sa.st_ino != sb.st_ino);
+    unlink(b);
+    close(fd);
+    return 0;
+}
+
+static long bfree_of(const char *d) {
+    struct statfs sf;
+    if (statfs(d, &sf) != 0) return -1;
+    return (long)sf.f_bfree;
+}
+
+static int t_unlink_quota(void) {
+    char a[128];
+    static char blk[65536];
+    mkpath(a, "uq");
+    unlink(a);
+    memset(blk, 'q', sizeof blk);
+    long before = bfree_of(tmpdir);
+    CHECK(before > 0);
+    int fd = open(a, O_CREAT | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    for (int i = 0; i < 16; i++) CHECK(write(fd, blk, sizeof blk) == (ssize_t)sizeof blk);
+    long full = bfree_of(tmpdir);
+    CHECK(before - full >= 192); /* ~256 4K blocks charged */
+    CHECK(unlink(a) == 0);
+    long orphan = bfree_of(tmpdir);
+    CHECK(before - orphan >= 192); /* still charged while open */
+    close(fd);
+    long after = bfree_of(tmpdir);
+    CHECK(before - after < 64); /* released at last close */
+    return 0;
+}
+
+static int t_tmpfile(void) {
+    char buf[4] = {0};
+    struct stat st;
+    int fd = open(tmpdir, O_TMPFILE | O_RDWR, 0600);
+    if (fd < 0) {
+        CHECK(errno == EOPNOTSUPP || errno == EISDIR);
+        return 0;
+    }
+    CHECK(fstat(fd, &st) == 0 && st.st_nlink == 0 && S_ISREG(st.st_mode));
+    CHECK(write(fd, "tmp", 3) == 3 && pread(fd, buf, 3, 0) == 3 && memcmp(buf, "tmp", 3) == 0);
+    close(fd);
+    return 0;
+}
+
+static int t_proc_fd_deleted(void) {
+    char a[128], link[64], tgt[256];
+    mkpath(a, "pfd");
+    unlink(a);
+    int fd = open(a, O_CREAT | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, tgt, sizeof tgt - 1);
+    CHECK(n > 0);
+    tgt[n] = 0;
+    CHECK(strcmp(tgt, a) == 0);
+    CHECK(unlink(a) == 0);
+    n = readlink(link, tgt, sizeof tgt - 1);
+    CHECK(n > 0);
+    tgt[n] = 0;
+    char want[160];
+    snprintf(want, sizeof want, "%s (deleted)", a);
+    CHECK(strcmp(tgt, want) == 0);
+    close(fd);
+    return 0;
+}
+
 static int t_link_hard(void) {
     char a[128], b[128], c[128], d[128];
     struct stat sa, sb;
@@ -1732,6 +1845,11 @@ static const struct tcase cases[] = {
     {"rename01", t_rename01},
     {"stat_ino", t_stat_ino},
     {"link_hard", t_link_hard},
+    {"unlink_open", t_unlink_open},
+    {"rename_open", t_rename_open},
+    {"unlink_quota", t_unlink_quota},
+    {"tmpfile", t_tmpfile},
+    {"proc_fd_deleted", t_proc_fd_deleted},
     {"rw_iov", t_rw_iov},
     {"access01", t_access_faccessat},
     {"proc_self", t_proc_self},
