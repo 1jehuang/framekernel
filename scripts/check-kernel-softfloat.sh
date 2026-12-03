@@ -8,7 +8,10 @@ BIN="${1:?usage: check-kernel-softfloat.sh <boot-uefi.efi>}"
 bad=$(objdump -d --no-show-raw-insn "$BIN" \
   | grep -P "^\s+[0-9a-f]+:\t" \
   | grep -E '\s(f[a-z0-9]+|[a-z0-9]*(xmm|ymm|zmm)|v[a-z0-9]+|ldmxcsr|stmxcsr|emms)\b|%[xyz]mm|%st' \
-  | grep -vE '\s(fxsave64|fxrstor64|xsave64|xsavec64|xrstor64)\b' || true)
+  | grep -vE '\s(fxsave64|fxrstor64|xsave64|xsavec64|xrstor64)\b' \
+  | grep -vE '\s(stmxcsr|fnstsw|fnstcw)\b' || true)
+# stmxcsr/fnstsw/fnstcw only store FP control/status (hal trap #XM/#MF si_code)
+# and never modify live user FP state, so they are allowed.
 if [[ -n "$bad" ]]; then
   echo "softfloat check: FAIL, kernel executes FP/SIMD instructions:" >&2
   echo "$bad" | head -20 >&2
