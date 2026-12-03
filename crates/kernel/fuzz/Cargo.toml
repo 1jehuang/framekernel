@@ -34,3 +34,17 @@ path = "fuzz_targets/snapshot_image.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rk_index"
+path = "fuzz_targets/rk_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dispatch"
+path = "fuzz_targets/dispatch.rs"
+test = false
+doc = false
+bench = false

@@ -1383,6 +1383,12 @@ impl VfsState {
     pub fn truncate_file(&mut self, cwd: &str, raw: &str, new_len: usize) -> Result<(), VfsError> {
         // O(pages) refcount copy; only the new tail page is materialised.
         let mut data = FileData::clone(&*self.read_file(cwd, raw)?);
+        // Charge before growing: `set_len` materialises zero pages, so an
+        // unchecked `ftruncate(fd, huge)` exhausted kernel memory before the
+        // quota check in `write_file_inner` ran (P3.1 fuzz finding).
+        if new_len > data.len() {
+            self.check_write_quota(cwd, raw, new_len)?;
+        }
         data.set_len(new_len).ok_or(VfsError::QuotaExceeded)?;
         self.write_file_arc(cwd, raw, Arc::new(data))
     }
@@ -1971,6 +1977,25 @@ mod tests {
             &*branch_b.read_file("/workspace", "main.rs").unwrap(),
             b"fn main() {}"
         );
+    }
+
+    #[test]
+    fn truncate_grow_is_charged_before_pages_are_materialised() {
+        // P3.1 regression (dispatch fuzzer OOM): ftruncate(fd, ~2^59) used to
+        // allocate every zero page before the quota check ran.
+        let mut vfs = CowVfs::new(64 * 1024);
+        vfs.write_file("/tmp", "f", b"x").unwrap();
+        assert_eq!(
+            vfs.truncate_file("/tmp", "f", 0x0ae0_e0e0_0a00_0000),
+            Err(VfsError::QuotaExceeded)
+        );
+        assert_eq!(
+            vfs.truncate_file("/tmp", "f", usize::MAX),
+            Err(VfsError::QuotaExceeded)
+        );
+        assert_eq!(vfs.read_file("/tmp", "f").unwrap().len(), 1);
+        vfs.truncate_file("/tmp", "f", 8192).unwrap();
+        assert_eq!(vfs.delta_bytes(), 8192);
     }
 
     #[test]

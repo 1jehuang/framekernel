@@ -5,7 +5,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../crates/kernel/fuzz"
 SECS=${1:-300}; shift || true
-TARGETS=("$@"); [[ ${#TARGETS[@]} -eq 0 ]] && TARGETS=(elf tar snapshot_image)
+TARGETS=("$@"); [[ ${#TARGETS[@]} -eq 0 ]] && TARGETS=(elf tar snapshot_image rk_index dispatch)
 command -v rustup >/dev/null && rustup toolchain list | grep -q nightly || rustup toolchain install nightly --profile minimal
 # The runner's ~/.cargo may be read-only: install into a writable job-local root.
 FUZZ_ROOT="${CARGO_FUZZ_ROOT:-${TMPDIR:-/tmp}/rk-cargo-fuzz}"

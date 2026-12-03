@@ -73,11 +73,28 @@ pub fn parse_index(blob: &[u8], tar_lba: u64) -> Result<Vec<IndexEntry>, &'stati
     if want[..] != blob[body..] {
         return Err("rk-index: checksum mismatch");
     }
+    parse_entries(&blob[..body], count, tar_lba)
+}
+
+/// Decode the authenticated index body (`body = blob[..body_len]`, header
+/// included). Split from [`parse_index`] so the entry decoder is model
+/// checked without SHA-256 (`kani_proofs`). `count` is untrusted: it is
+/// bounded by what the body can hold before anything is reserved, so a
+/// forged count cannot make the kernel reserve gigabytes (P3.1).
+pub(crate) fn parse_entries(
+    blob: &[u8],
+    count: usize,
+    tar_lba: u64,
+) -> Result<Vec<IndexEntry>, &'static str> {
+    let body = blob.len();
+    if body < HDR || count > (body - HDR) / ENT_FIXED {
+        return Err("rk-index: entry count exceeds body");
+    }
     let mut out = Vec::new();
     out.try_reserve_exact(count).map_err(|_| "rk-index: OOM")?;
     let mut off = HDR;
     for _ in 0..count {
-        if off + ENT_FIXED > body {
+        if off.checked_add(ENT_FIXED).is_none_or(|e| e > body) {
             return Err("rk-index: truncated entry");
         }
         let kind = blob[off];
@@ -293,6 +310,24 @@ mod tests {
         b
     }
 
+    /// Regression (P3.1): a forged entry count used to be passed straight
+    /// to `try_reserve_exact`, reserving up to 4 Gi entries before the first
+    /// one was read. It is now rejected against the body size.
+    #[test]
+    fn forged_count_rejected_before_reserving() {
+        let mut blob = encode(&[(1, 0o755, "/bin", 0, 0, [0; 32])]);
+        blob[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let body = blob.len() - 32;
+        let h: [u8; 32] = Sha256::digest(&blob[..body]).into();
+        blob[body..].copy_from_slice(&h);
+        assert_eq!(
+            parse_index(&blob, 0),
+            Err("rk-index: entry count exceeds body")
+        );
+        assert!(parse_entries(&blob[..body], 2, 0).is_err());
+        assert_eq!(parse_entries(&blob[..body], 1, 0).map(|v| v.len()), Ok(1));
+    }
+
     #[test]
     fn index_member_header() {
         let mut h = [0u8; 512];
@@ -402,5 +437,44 @@ mod tests {
         let h: [u8; 32] = Sha256::digest(&b[..body]).into();
         b[body..].copy_from_slice(&h);
         assert!(parse_index(&b, 0).is_err());
+    }
+}
+
+/// P3.1: the `.rk-index` decoders never panic on arbitrary bytes. SHA-256
+/// is out of CBMC's reach, so `parse_entries` (everything after the
+/// checksum) is checked on its own; the checksum is a trust boundary only
+/// for authenticity, not for memory safety.
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_rk_index_entries_panic_free_and_contained() {
+        let buf: [u8; 88] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Ok(v) = parse_entries(&buf[..len], kani::any(), kani::any()) {
+            assert!(v.len() <= len / ENT_FIXED);
+            for e in &v {
+                let (IndexEntry::Dir { path, .. } | IndexEntry::File { path, .. }) = e;
+                assert!(path.starts_with('/'));
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(101)]
+    fn prove_rk_index_member_size_panic_free_and_bounded() {
+        let mut hdr = [0u8; 512];
+        hdr[..9].copy_from_slice(INDEX_NAME);
+        hdr[257..262].copy_from_slice(b"ustar");
+        let size: [u8; 12] = kani::any();
+        hdr[124..136].copy_from_slice(&size);
+        hdr[156] = kani::any();
+        if let Some(n) = index_member_size(&hdr) {
+            assert!(n <= 256 << 20);
+        }
     }
 }

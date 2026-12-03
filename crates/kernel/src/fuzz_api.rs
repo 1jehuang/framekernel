@@ -50,3 +50,50 @@ pub fn snapshot_image(data: &[u8]) {
         assert!(crate::snapshot_image::SnapImage::decode(&img.encode()).is_ok());
     }
 }
+
+/// `.rk-index` (M24b lazy rootfs) parsing and mounting. The trailing
+/// sha256 is recomputed so the fuzzer reaches the entry decoder; a corrupt
+/// checksum is covered by the parser's own tests.
+pub fn rk_index(data: &[u8]) {
+    use sha2::{Digest, Sha256};
+    let mut hdr = [0u8; 512];
+    let n = data.len().min(512);
+    hdr[..n].copy_from_slice(&data[..n]);
+    if let Some(sz) = crate::lazyfs::index_member_size(&hdr) {
+        assert!(sz <= 256 << 20);
+    }
+    let mut blob = alloc::vec::Vec::from(data);
+    if blob.len() >= 24 + 32 {
+        let body = blob.len() - 32;
+        blob[16..24].copy_from_slice(&(body as u64).to_le_bytes());
+        let h: [u8; 32] = Sha256::digest(&blob[..body]).into();
+        blob[body..].copy_from_slice(&h);
+    }
+    if let Ok(entries) = crate::lazyfs::parse_index(&blob, 2048) {
+        let mut vfs = CowVfs::new(1 << 20);
+        let _ = crate::lazyfs::mount_index(&mut vfs, entries);
+    }
+}
+
+/// Syscall dispatch: each 56-byte chunk is one `(nr, a1..a6)` call on a
+/// single process. `exit`/`exit_group` are skipped so the sequence runs on.
+pub fn dispatch(data: &[u8]) {
+    use hal::syscall::SyscallArgs;
+    let mut proc = crate::linux_abi::ProcessContext::new(7, CowVfs::new(1 << 16));
+    let w = |c: &[u8], i: usize| u64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap());
+    for c in data.chunks_exact(56).take(64) {
+        let nr = w(c, 0) % 512;
+        if nr == 60 || nr == 231 {
+            continue;
+        }
+        let _ = proc.dispatch(SyscallArgs {
+            nr,
+            a1: w(c, 1),
+            a2: w(c, 2),
+            a3: w(c, 3),
+            a4: w(c, 4),
+            a5: w(c, 5),
+            a6: w(c, 6),
+        });
+    }
+}

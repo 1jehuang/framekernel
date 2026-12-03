@@ -30,12 +30,18 @@ fn archive_path(hdr: &[u8]) -> Result<String, &'static str> {
     if &hdr[257..265] != b"ustar\x0000" {
         return Err("invalid POSIX USTAR header");
     }
-    fn field(bytes: &[u8]) -> Result<&str, &'static str> {
-        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        core::str::from_utf8(&bytes[..end]).map_err(|_| "invalid tar path encoding")
-    }
-    let prefix = field(&hdr[345..500])?;
-    let name = field(&hdr[..100])?;
+    join_path(ustar_field(&hdr[345..500])?, ustar_field(&hdr[..100])?)
+}
+
+/// A NUL-terminated (or full-width) USTAR text field as UTF-8.
+fn ustar_field(bytes: &[u8]) -> Result<&str, &'static str> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    core::str::from_utf8(&bytes[..end]).map_err(|_| "invalid tar path encoding")
+}
+
+/// Join USTAR `prefix` and `name` into a canonical absolute VFS key,
+/// rejecting absolute and `..` components.
+fn join_path(prefix: &str, name: &str) -> Result<String, &'static str> {
     if name.is_empty() || prefix.starts_with('/') || name.starts_with('/') {
         return Err("invalid relative tar path");
     }
@@ -390,21 +396,42 @@ mod kani_proofs {
         assert!(parse_octal(&f) < 1usize << 36);
     }
 
-    /// Symbolic name/prefix heads and magic; the rest of the header is zero.
+    /// `archive_path` = magic check + `ustar_field` x2 + `join_path`; each
+    /// piece is proved separately (a whole 512-byte header is beyond CBMC).
     #[kani::proof]
-    #[kani::unwind(160)]
-    fn prove_tar_archive_path_panic_free_and_contained() {
+    #[kani::unwind(10)]
+    fn prove_tar_ustar_field_panic_free() {
+        let f: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= f.len());
+        if let Ok(s) = ustar_field(&f[..len]) {
+            assert!(s.len() <= len && !s.as_bytes().contains(&0));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_tar_join_path_contained() {
+        let a: [u8; 3] = kani::any();
+        let b: [u8; 3] = kani::any();
+        for x in a.iter().chain(b.iter()) {
+            kani::assume(matches!(*x, b'/' | b'.' | b'a'));
+        }
+        let (Ok(p), Ok(n)) = (core::str::from_utf8(&a), core::str::from_utf8(&b)) else {
+            return;
+        };
+        if let Ok(full) = join_path(p, n) {
+            assert!(full.is_empty() || full.starts_with('/'));
+            assert!(!full.split('/').any(|c| c == ".." || c == "."));
+            assert!(!full.contains("//"));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_tar_archive_path_rejects_bad_magic() {
         let mut hdr = [0u8; 512];
-        let name: [u8; 6] = kani::any();
-        let prefix: [u8; 3] = kani::any();
-        hdr[..6].copy_from_slice(&name);
-        hdr[345..348].copy_from_slice(&prefix);
-        if kani::any() {
-            hdr[257..265].copy_from_slice(b"ustar\x0000");
-        }
-        if let Ok(p) = archive_path(&hdr) {
-            assert!(p.is_empty() || p.starts_with('/'));
-            assert!(!p.split('/').any(|c| c == ".."));
-        }
+        hdr[257..265].copy_from_slice(&kani::any::<[u8; 8]>());
+        kani::assume(&hdr[257..265] != b"ustar\x0000");
+        assert!(archive_path(&hdr).is_err());
     }
 }
