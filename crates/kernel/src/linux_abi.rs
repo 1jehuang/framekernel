@@ -2633,8 +2633,26 @@ impl ProcessContext {
             Err(e) => return e,
         };
         let (is_dir, len, norm) = if dirfd >= 0 && path.is_empty() {
-            let Some(Some(FdEntry::File { path: p, .. })) = self.fds.get(dirfd as usize) else {
+            let Some(Some(entry)) = self.fds.get(dirfd as usize) else {
                 return -EBADF;
+            };
+            let FdEntry::File { path: p, .. } = entry else {
+                // statx(fd, "", AT_EMPTY_PATH) on a pipe/console/socket is
+                // fstat: ripgrep stats stdout this way (EBADF made it close fd 1).
+                let mode: u16 = if matches!(entry, FdEntry::ConsoleOut) {
+                    0o020666 // S_IFCHR
+                } else {
+                    0o010600 // S_IFIFO
+                };
+                let mut stx = [0u8; 256];
+                stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+                stx[16..20].copy_from_slice(&1u32.to_le_bytes()); // stx_nlink
+                stx[28..30].copy_from_slice(&mode.to_le_bytes());
+                stx[32..40].copy_from_slice(&(0x1_0000_0000u64 + dirfd as u64).to_le_bytes());
+                return self
+                    .copy_out(statx_ptr, &stx)
+                    .map(|()| 0)
+                    .unwrap_or_else(|e| e);
             };
             let d = self.vfs.is_dir("/", p);
             let l = if d {

@@ -549,6 +549,18 @@ fn main() {
     // poll / ppoll on an empty pipe time out with 0 ready.
     let mut fds = [0i32; 2];
     check("pipe", unsafe { pipe(fds.as_mut_ptr()) } == 0);
+    // statx(fd, "", AT_EMPTY_PATH) on a pipe is fstat (ripgrep stats stdout).
+    let mut stx = [0u8; 256];
+    let (r, _) = sys(
+        332,
+        [fds[1] as i64, b"\0".as_ptr() as i64, 0x1000, 0x7ff, stx.as_mut_ptr() as i64, 0],
+    );
+    let mode = u16::from_le_bytes([stx[28], stx[29]]);
+    check("statx empty-path pipe", r == 0 && mode & 0o170000 == 0o010000);
+    let mut fl = sys(72, [fds[1] as i64, 3, 0, 0, 0, 0]).0;
+    check("F_GETFL pipe write end", fl & 3 == 1);
+    fl = sys(72, [fds[0] as i64, 3, 0, 0, 0, 0]).0;
+    check("F_GETFL pipe read end", fl & 3 == 0);
     let mut p = PollFd {
         fd: fds[0],
         events: 1,
