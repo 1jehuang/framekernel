@@ -829,7 +829,16 @@ fail-closed admission policy, AMD-Vi DTE/IVRS parity proofs, deny-by-default VT-
 remapping (QEMU-tested). No
 data-path descriptor capabilities or `.metal` acceptance.**
 ENA control-plane DMA targets and MMIO bases are now HAL-owned capabilities
-(see the ENA section above). NVMe/e1000 and data-path descriptors are not.
+(see the ENA section above). NVMe data-path descriptors are now gated: every
+PRP1/PRP2/PRP-list target must pass `iommu::granted(dev, frame)` (DMA-pinned
+by `map_dma` and translated in the device's domain) before the doorbell, and
+`unmap_dma` revokes it (pure gate `nvme_prps_granted`, Kani
+`prove_nvme_gate_grant_revoke` SUCCESSFUL 7.3 s, host test `prp_gate`).
+`NvmeController::stale_dma_probe` grants a frame, DMAs into it, revokes it,
+then checks the gate refuses it and a forced descriptor is blocked by the IOMMU
+with memory untouched ("P0.6 stale DMA ok" in `run-qemu-iommu.sh`,
+`run-qemu-iommu-ir.sh`: 1 fault; `run-qemu-amd-iommu.sh`: 255 faults). e1000
+and ENA data-path descriptors are not yet gated.
 
 - Discover **and enable** Intel VT-d/AMD-Vi with validated remapping tables,
   deny-by-default domains, correct requester-ID/alias scope and interrupt

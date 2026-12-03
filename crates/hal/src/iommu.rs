@@ -1556,6 +1556,22 @@ pub fn unmap_dma(dev: &PciDevice, frame: &crate::mm::PhysFrame) -> bool {
     invalidated && crate::mm::dma_unpin(frame.addr)
 }
 
+/// Data-path DMA capability: `frame` is currently granted to `dev` (DMA-pinned
+/// by `map_dma` and, when remapping is active, translated in `dev`'s domain).
+/// Drivers check every descriptor target with this before ringing a doorbell.
+pub fn granted(dev: &PciDevice, frame: u64) -> bool {
+    if !crate::mm::is_dma_pinned(frame) {
+        return false;
+    }
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return hw::maps(dev, frame);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = dev;
+        true
+    }
+}
+
 /// Whether DMA from `dev` is currently confined by VT-d translation.
 pub fn translates(dev: &PciDevice) -> bool {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]

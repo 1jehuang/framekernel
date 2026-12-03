@@ -427,7 +427,7 @@ mod driver {
             cmd.cdw0 = 0x06; // Identify
             cmd.prp1 = self.dma_buf.addr;
             cmd.cdw10 = 1; // CNS = 1 (Identify Controller)
-            self.admin.submit_and_wait(self.bar0, self.dstrd, cmd)?;
+            self.submit(false, cmd, &[])?;
 
             let mut serial = [0u8; 20];
             // SAFETY: Identify Controller data structure places 20-byte serial at offset 4..24.
@@ -439,6 +439,69 @@ mod driver {
                 );
             }
             Ok(serial)
+        }
+
+        /// Submit `cmd` only if every DMA target (PRP1/PRP2 and the PRP-list
+        /// entries `list` the driver wrote) is currently granted to this
+        /// device (`iommu::granted`); otherwise nothing reaches the device.
+        fn submit(&mut self, io: bool, cmd: SqEntry, list: &[u64]) -> Result<u32, &'static str> {
+            let dev = self.dev;
+            if !super::nvme_prps_granted(cmd.prp1, cmd.prp2, list, |a| {
+                crate::iommu::granted(&dev, a)
+            }) {
+                return Err("NVMe DMA target not granted to this device");
+            }
+            let q = if io { &mut self.io } else { &mut self.admin };
+            q.submit_and_wait(self.bar0, self.dstrd, cmd)
+        }
+
+        /// P0.6 stale-buffer test: a frame granted to the device, used for a
+        /// real Identify, then revoked (`unmap_dma`) must (1) be refused by
+        /// the descriptor gate and (2) if a descriptor is forced anyway, be
+        /// blocked by the IOMMU with a recorded fault and untouched memory.
+        /// Returns the fault count.
+        pub fn stale_dma_probe(&mut self) -> Result<usize, &'static str> {
+            let f = mm::alloc_frame().ok_or("OOM allocating stale-DMA probe frame")?;
+            mm::zero_frame(&f);
+            if crate::iommu::map_dma(&self.dev, &f, true).is_err() {
+                mm::dealloc_frame(f);
+                return Err("stale probe: map_dma failed");
+            }
+            let mut cmd = SqEntry::ZERO;
+            cmd.cdw0 = 0x06;
+            cmd.prp1 = f.addr;
+            cmd.cdw10 = 1;
+            let granted_ok = self.submit(false, cmd, &[]).is_ok();
+            // SAFETY: `f` is our exclusively owned 4 KiB frame.
+            let wrote =
+                unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(f.addr + 4)) } != 0;
+            if !crate::iommu::unmap_dma(&self.dev, &f) {
+                return Err("stale probe: revocation did not complete (frame leaked)");
+            }
+            mm::zero_frame(&f);
+            let _ = crate::iommu::poll_faults();
+            let gate_refused = self.submit(false, cmd, &[]).is_err();
+            // Bypass the gate: model a buggy/hostile descriptor naming the
+            // revoked frame. Only the IOMMU stands between it and memory.
+            let _ = self.admin.submit_and_wait(self.bar0, self.dstrd, cmd);
+            // SAFETY: as above; the frame is still ours (not yet freed).
+            let touched =
+                unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(f.addr + 4)) } != 0;
+            let faults = crate::iommu::poll_faults();
+            mm::dealloc_frame(f);
+            if !(granted_ok && wrote) {
+                return Err("stale probe: granted Identify did not DMA");
+            }
+            if !gate_refused {
+                return Err("stale probe: gate admitted a revoked frame");
+            }
+            if touched {
+                return Err("stale probe: device wrote a revoked frame");
+            }
+            if faults == 0 {
+                return Err("stale probe: revoked DMA blocked but no fault recorded");
+            }
+            Ok(faults)
         }
 
         /// IOMMU negative test: Identify into a frame never mapped into this
@@ -481,7 +544,7 @@ mod driver {
             cmd.cdw10 = lba as u32;
             cmd.cdw11 = (lba >> 32) as u32;
             cmd.cdw12 = 0; // 0-based: 1 logical block
-            self.io.submit_and_wait(self.bar0, self.dstrd, cmd)?;
+            self.submit(true, cmd, &[])?;
             Ok(())
         }
 
@@ -495,7 +558,7 @@ mod driver {
             cmd.cdw10 = lba as u32;
             cmd.cdw11 = (lba >> 32) as u32;
             cmd.cdw12 = 0; // 0-based: 1 logical block
-            self.io.submit_and_wait(self.bar0, self.dstrd, cmd)?;
+            self.submit(true, cmd, &[])?;
             // SAFETY: `self.dma_buf` holds the 512 bytes DMA'd by the NVMe controller.
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -530,10 +593,12 @@ mod driver {
             cmd.cdw0 = 0x02; // NVM Read
             cmd.nsid = 1;
             cmd.prp1 = self.bulk[0].addr;
+            let mut list = alloc::vec::Vec::new();
             if let super::Prp2::Direct(j) = plan.prp2 {
                 cmd.prp2 = self.bulk[j].addr;
             } else if let super::Prp2::List(n) = plan.prp2 {
                 for (i, f) in self.bulk[1..1 + n].iter().enumerate() {
+                    list.push(f.addr);
                     // SAFETY: `prp_list` is our exclusively owned 4 KiB frame; at
                     // most 255 (< 512) 8-byte entries are written.
                     unsafe {
@@ -548,7 +613,7 @@ mod driver {
             cmd.cdw10 = lba as u32;
             cmd.cdw11 = (lba >> 32) as u32;
             cmd.cdw12 = plan.nlb as u32; // 0-based count of 512 B blocks
-            self.io.submit_and_wait(self.bar0, self.dstrd, cmd)?;
+            self.submit(true, cmd, &list)?;
             for (chunk, f) in out.chunks_exact_mut(4096).zip(&self.bulk) {
                 // SAFETY: each bulk frame is an owned 4 KiB frame the command
                 // completed DMA into; `chunk` is exactly 4096 bytes.
@@ -572,7 +637,7 @@ mod driver {
             cmd.cdw10 = lba as u32;
             cmd.cdw11 = (lba >> 32) as u32;
             cmd.cdw12 = 7; // 0-based: 8 logical blocks (4 KiB)
-            self.io.submit_and_wait(self.bar0, self.dstrd, cmd)?;
+            self.submit(true, cmd, &[])?;
             // SAFETY: `self.dma_buf` is a 4 KiB physical frame holding the 8 DMA'd sectors.
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -598,6 +663,10 @@ pub fn selftest(dev: &PciDevice) -> Result<[u8; 20], &'static str> {
         let serial = ctrl.identify_serial()?;
         if crate::iommu::translates(dev) {
             let faults = ctrl.unmapped_dma_probe()?;
+            let stale = ctrl.stale_dma_probe()?;
+            crate::kprintln!(
+                "[rust-kernel] P0.6 stale DMA ok: revoked buffer refused by gate, forced DMA blocked ({stale} fault(s))"
+            );
             crate::kprintln!(
                 "[rust-kernel] IOMMU ok: {} blocked NVMe DMA to unmapped frame ({faults} fault(s) recorded)",
                 crate::iommu::kind_name()
@@ -645,6 +714,17 @@ mod layout_tests {
             assert!(nvme_cq_slot_offset(t) + 16 <= 4096);
         }
     }
+
+    #[test]
+    fn prp_gate() {
+        let g = |a: u64| a == 0x5000 || a == 0x7000;
+        assert!(nvme_prps_granted(0, 0, &[], g));
+        assert!(nvme_prps_granted(0x5010, 0x7000, &[0x5000], g));
+        assert!(!nvme_prps_granted(0x6000, 0, &[], g));
+        assert!(!nvme_prps_granted(0x5000, 0x8000, &[], g));
+        assert!(!nvme_prps_granted(0x5000, 0x7000, &[0x7008], g));
+        assert!(!nvme_prps_granted(0x5000, 0x7000, &[0], g));
+    }
 }
 
 /// PRP2 field of a multi-page read over the pre-mapped bounce frames.
@@ -685,9 +765,70 @@ pub const fn nvme_prp_plan(pages: usize, bulk_len: usize) -> Option<PrpPlan> {
     })
 }
 
+/// Data-path DMA capability gate: every physical page an NVMe command lets
+/// the device touch (PRP1, PRP2, and for a PRP-list command the list frame's
+/// entries) must be currently granted to this device (`granted`: DMA-pinned
+/// by `iommu::map_dma` and translated in its domain). Zero PRP fields mean
+/// "no data pointer". A revoked (unmapped, possibly freed) buffer fails
+/// here before the doorbell, independently of IOMMU translation.
+#[inline]
+pub fn nvme_prps_granted(
+    prp1: u64,
+    prp2: u64,
+    list: &[u64],
+    granted: impl Fn(u64) -> bool,
+) -> bool {
+    let page = |a: u64| a & !0xfff;
+    (prp1 == 0 || granted(page(prp1)))
+        && (prp2 == 0 || granted(page(prp2)))
+        && list.iter().all(|&a| a != 0 && a & 0xfff == 0 && granted(a))
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// @proves_module:nvme
+    /// Grant/revoke on the data path: with a model grant set of 3 frames, the
+    /// gate admits a command iff every PRP page (and list entry) is granted,
+    /// and after revoking any frame the command references it is refused.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_nvme_gate_grant_revoke() {
+        let mut g: [u64; 3] = [kani::any(), kani::any(), kani::any()];
+        let prp1: u64 = kani::any();
+        let prp2: u64 = kani::any();
+        let list: [u64; 2] = [kani::any(), kani::any()];
+        let n: usize = kani::any();
+        kani::assume(n <= 2);
+        let has = |g: &[u64; 3], a: u64| g.iter().any(|&x| x != 0 && x == a);
+        let ok = nvme_prps_granted(prp1, prp2, &list[..n], |a| has(&g, a));
+        let refs_ok = |g: &[u64; 3]| {
+            (prp1 == 0 || has(g, prp1 & !0xfff))
+                && (prp2 == 0 || has(g, prp2 & !0xfff))
+                && list[..n]
+                    .iter()
+                    .all(|&a| a != 0 && a & 0xfff == 0 && has(g, a))
+        };
+        assert_eq!(ok, refs_ok(&g));
+        // Revoke slot i (all copies of that frame): any command that used it
+        // is refused afterwards.
+        let i: usize = kani::any();
+        kani::assume(i < 3);
+        let f = g[i];
+        kani::assume(f != 0);
+        for x in g.iter_mut() {
+            if *x == f {
+                *x = 0;
+            }
+        }
+        let used = prp1 & !0xfff == f && prp1 != 0
+            || prp2 & !0xfff == f && prp2 != 0
+            || list[..n].contains(&f);
+        if used {
+            assert!(!nvme_prps_granted(prp1, prp2, &list[..n], |a| has(&g, a)));
+        }
+    }
 
     /// @proves_module:nvme
     /// Every doorbell the driver writes is a 4-byte register inside
