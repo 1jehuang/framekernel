@@ -460,8 +460,63 @@ static int snapshot_image_accept(void) {
     CHECK(snap_mem == 5 && heap[1] == 0); /* importer unaffected */
     CHECK(syscall(SYS_ioctl, sc, RK_DROP, id2) == 0);
     printf("[acct] snapshot image bytes=%ld\n", n);
+    /* ELF segments are named by file, not copied: 1.55 MB vs the 3.75 MB
+       all-pages image (what remains is anon heap/stack/data). */
+    CHECK(n < (2L << 20));
     munmap(img, ex.len);
     munmap(heap, hn);
+    close(sc);
+    return 0;
+}
+
+/* 3b': pages of a file mapping are recorded as (path, offset, digest):
+   IMPORT restores them from the file, and refuses (EINVAL) once the file
+   changed or vanished. */
+static int snapshot_image_file_accept(void) {
+    const char *path = "/tmp/snap_file_seg";
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0);
+    static unsigned char page[2 * 4096];
+    for (size_t i = 0; i < sizeof page; i++) page[i] = (unsigned char)(i * 13 + 1);
+    CHECK(write(fd, page, sizeof page) == (ssize_t)sizeof page);
+    unsigned char *m = mmap(NULL, sizeof page, PROT_READ, MAP_PRIVATE, fd, 0);
+    CHECK(m != MAP_FAILED);
+    CHECK(m[4097] == page[4097]);
+    int sc = open("/proc/rk/snapshot", O_RDONLY);
+    CHECK(sc >= 0);
+    long id = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
+    if (id == 0) /* the imported clone */
+        _exit(memcmp(m, page, sizeof page) == 0 ? 42 : 101);
+    CHECK(id > 0);
+    unsigned long cap = 64 << 20;
+    unsigned char *img = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(img != MAP_FAILED);
+    struct { unsigned long id, buf, len; } ex = {(unsigned long)id, (unsigned long)img, cap};
+    long n = syscall(SYS_ioctl, sc, RK_EXPORT, &ex);
+    CHECK(n > 0);
+    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
+    struct { unsigned long buf, len; } im = {(unsigned long)img, (unsigned long)n};
+    long id2 = syscall(SYS_ioctl, sc, RK_IMPORT, &im);
+    CHECK(id2 > 0);
+    int st;
+    long c = syscall(SYS_ioctl, sc, RK_THAW, id2);
+    CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 42);
+    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id2) == 0);
+    /* Same size, one byte different: the digest no longer matches. */
+    unsigned char b = page[4097] ^ 0xff;
+    CHECK(pwrite(fd, &b, 1, 4097) == 1);
+    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_IMPORT, &im)) == -EINVAL);
+    b ^= 0xff;
+    CHECK(pwrite(fd, &b, 1, 4097) == 1); /* restored: accepted again */
+    id2 = syscall(SYS_ioctl, sc, RK_IMPORT, &im);
+    CHECK(id2 > 0);
+    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id2) == 0);
+    munmap(m, sizeof page);
+    close(fd);
+    CHECK(unlink(path) == 0);
+    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_IMPORT, &im)) == -EINVAL);
+    printf("[acct] snapshot file-backed image bytes=%ld\n", n);
+    munmap(img, cap);
     close(sc);
     return 0;
 }
@@ -828,6 +883,7 @@ int main(void) {
     CHECK(snapshot_tree_accept(0) == 0);
     CHECK(snapshot_tree_accept(1) == 0);
     CHECK(snapshot_image_accept() == 0);
+    CHECK(snapshot_image_file_accept() == 0);
     printf("syscall_accept: PASS\n");
     return 0;
 }

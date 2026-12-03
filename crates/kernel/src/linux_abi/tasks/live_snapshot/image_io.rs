@@ -8,9 +8,13 @@
 //! image, signal handlers, cursors, VMAs, pages) and the memory it maps is
 //! checked against the importer's limits before anything is allocated.
 //! Register state never carries CS/SS (the kernel always returns through
-//! its fixed Ring 3 selectors). File-backed and non-resident file pages are
-//! materialized into the image, so it names no host paths; the imported
-//! process gets the importer's own FD table (objects inside the tenant).
+//! its fixed Ring 3 selectors). Pages of file mappings (zero-copy ELF
+//! segments, `mmap`ed files) whose bytes still equal the file are recorded as
+//! (tenant VFS path, offset) plus the whole file's content digest instead of
+//! being copied; IMPORT rebuilds them from the importer's VFS and refuses the
+//! image (`EINVAL`) if any named file is missing or its contents changed.
+//! Modified pages are copied like anonymous memory. The imported process
+//! gets the importer's own FD table (objects inside the tenant).
 
 use super::*;
 use crate::snapshot_image::{
@@ -570,9 +574,26 @@ fn zombies_from_blob(b: &[u8], nprocs: usize) -> Option<Vec<(usize, i64, i32)>> 
 }
 
 type PageMap = BTreeMap<u64, [u8; crate::snapshot_image::PAGE]>;
+/// Pages still equal to their file: vaddr -> (path, file, offset).
+type FileMap = BTreeMap<u64, (Arc<str>, FileRef, u64)>;
+
+/// The file page `va` maps in `p` (newest VMA wins): path, data, offset, if
+/// the offset lies inside the file.
+fn file_source(p: &ProcessContext, va: u64) -> Option<(Arc<str>, FileRef, u64)> {
+    let v = p.vmas.iter().rev().find(|v| v.start <= va && va < v.end)?;
+    let (data, path) = (v.file_data.as_ref()?, v.file_path.as_ref()?);
+    let off = v.file_off + (va - v.start);
+    (off % PAGE_SIZE == 0 && (off as usize) < data.len()).then(|| (path.clone(), data.clone(), off))
+}
+
+/// Contents of file page `off` (zero past EOF).
+fn file_page(data: &FileData, off: u64, out: &mut [u8; crate::snapshot_image::PAGE]) {
+    out.fill(0);
+    data.read_at(off as usize, out);
+}
 
 /// VMAs (as protections) and the pages of one frozen address space.
-fn export_space(p: &ProcessContext, pml4: u64) -> Result<(Vec<VmaRecordT>, PageMap), i64> {
+fn export_space(p: &ProcessContext, pml4: u64) -> Result<(Vec<VmaRecordT>, PageMap, FileMap), i64> {
     // Kernel VMAs (newer win), then each resident page's real protection.
     let mut paint = VmaPainter::default();
     for v in &p.vmas {
@@ -589,6 +610,8 @@ fn export_space(p: &ProcessContext, pml4: u64) -> Result<(Vec<VmaRecordT>, PageM
     let mut buf = [0u8; crate::snapshot_image::PAGE];
     let mut result = walked.map_err(|_| -EINVAL);
     let mut pages = PageMap::new();
+    let mut files = FileMap::new();
+    let mut fbuf = [0u8; crate::snapshot_image::PAGE];
     if result.is_ok() {
         for &(va, f) in &resident {
             paint.paint(va, va + PAGE_SIZE, prot_of(f));
@@ -596,33 +619,47 @@ fn export_space(p: &ProcessContext, pml4: u64) -> Result<(Vec<VmaRecordT>, PageM
                 result = Err(e);
                 break;
             }
+            if let Some(src) = file_source(p, va) {
+                file_page(&src.1, src.2, &mut fbuf);
+                if fbuf == buf {
+                    files.insert(va, src);
+                    continue;
+                }
+            }
             pages.insert(va, buf);
         }
     }
     paging::switch_pml4(active);
     result?;
-    // Non-resident pages of file mappings are materialized from the file.
+    // Non-resident pages of file mappings: named by file when inside it,
+    // otherwise materialized (zero past EOF, or a path-less mapping).
     for v in &p.vmas {
         let Some(data) = v.file_data.as_ref() else {
             continue;
         };
         let mut va = v.start;
         while va < v.end {
-            if !pages.contains_key(&va) && !in_vdso(va) {
-                if pages.len() >= crate::snapshot_image::MAX_PAGES {
+            if !pages.contains_key(&va) && !files.contains_key(&va) && !in_vdso(va) {
+                if pages.len() + files.len() >= crate::snapshot_image::MAX_PAGES {
                     return Err(-ENOMEM);
                 }
-                buf.fill(0);
-                data.read_at((v.file_off + (va - v.start)) as usize, &mut buf);
-                pages.insert(va, buf);
+                match file_source(p, va) {
+                    Some(src) => {
+                        files.insert(va, src);
+                    }
+                    None => {
+                        file_page(data, v.file_off + (va - v.start), &mut buf);
+                        pages.insert(va, buf);
+                    }
+                }
             }
             va += PAGE_SIZE;
         }
     }
-    if pages.len() > crate::snapshot_image::MAX_PAGES {
+    if pages.len() + files.len() > crate::snapshot_image::MAX_PAGES {
         return Err(-ENOMEM);
     }
-    Ok((paint.finish(), pages))
+    Ok((paint.finish(), pages, files))
 }
 
 type VmaRecordT = crate::snapshot_image::VmaRecord;
@@ -641,13 +678,15 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
         ..Default::default()
     };
     let mut objs = ObjOut::default();
+    // Whole-file digests, once per distinct file object.
+    let mut digests: BTreeMap<usize, crate::cas::CasDigest> = BTreeMap::new();
     let procs = core::iter::once((&snap.proc, &snap.regs, snap.pml4, None)).chain(
         snap.members
             .iter()
             .map(|m| (&m.proc, &m.regs, m.pml4, Some(m.parent as u32))),
     );
     for (i, (p, regs, pml4, parent)) in procs.enumerate() {
-        let (vmas, pages) = export_space(p, pml4)?;
+        let (vmas, pages, files) = export_space(p, pml4)?;
         img.procs.push(ProcImage {
             parent,
             vpid: p.vpid,
@@ -660,9 +699,21 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
             vmas,
             pages: Vec::new(),
         });
+        let mut by_file: Vec<(u64, PageBody)> = Vec::with_capacity(files.len());
+        for (va, (path, data, off)) in &files {
+            let d = *digests
+                .entry(Arc::as_ptr(data) as usize)
+                .or_insert_with(|| data.digest());
+            let file = img.file_index(path, d);
+            by_file.push((*va, PageBody::File { file, off: *off }));
+        }
         for (va, data) in &pages {
             img.push_page(i, *va, data);
         }
+        // Pages stay strictly increasing by vaddr.
+        let pg = &mut img.procs[i].pages;
+        pg.extend(by_file);
+        pg.sort_unstable_by_key(|(va, _)| *va);
     }
     img.procs[0].blobs.push(objs.finish());
     img.procs[0].blobs.push(zombies_blob(&snap.zombies));
@@ -675,8 +726,8 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
 /// `[acct]` line: where an image's bytes go (pages by mapping kind, distinct
 /// bodies, kernel blobs).
 fn report_breakdown(img: &SnapImage) {
-    let (mut text, mut file_rw, mut anon, mut zero, mut blobs) =
-        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut text, mut file_rw, mut anon, mut zero, mut blobs, mut by_file) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     for p in &img.procs {
         blobs += p.blobs.iter().map(|b| b.len()).sum::<usize>();
         let mut vi = 0;
@@ -687,6 +738,7 @@ fn report_breakdown(img: &SnapImage) {
             let v = &p.vmas[vi];
             match (body, &v.file, v.flags) {
                 (PageBody::Zero, _, _) => zero += 1,
+                (PageBody::File { .. }, _, _) => by_file += 1,
                 (_, Some(_), PROT_RW) => file_rw += 1,
                 (_, Some(_), _) => text += 1,
                 (_, None, _) => anon += 1,
@@ -695,8 +747,10 @@ fn report_breakdown(img: &SnapImage) {
     }
     let bodies: usize = img.bodies.values().map(|b| b.len()).sum();
     crate::kprintln!(
-        "[acct] snapshot image procs={} pages file_ro={} file_rw={} anon={} zero={} distinct_bodies={} body_bytes={} blob_bytes={}",
+        "[acct] snapshot image procs={} pages by_file={} files={} file_ro={} file_rw={} anon={} zero={} distinct_bodies={} body_bytes={} blob_bytes={}",
         img.procs.len(),
+        by_file,
+        img.files.len(),
         text,
         file_rw,
         anon,
@@ -715,8 +769,10 @@ pub(in crate::linux_abi) fn import(sealed: &[u8]) -> SyscallAction {
     })
 }
 
-/// Build a fresh address space holding `pi`'s pages (+ the vDSO).
-fn build_space(img: &SnapImage, pi: &ProcImage) -> Result<u64, i64> {
+/// Build a fresh address space holding `pi`'s pages (+ the vDSO). File pages
+/// come from `files` (digest-checked): read-only ones zero-copy from the
+/// shared page cache, writable ones as private copies.
+fn build_space(img: &SnapImage, pi: &ProcImage, files: &[FileRef]) -> Result<u64, i64> {
     let pml4 = paging::create_user_pml4().ok_or(-ENOMEM)?;
     let active = paging::active_pml4();
     paging::switch_pml4(pml4);
@@ -725,6 +781,33 @@ fn build_space(img: &SnapImage, pi: &ProcImage) -> Result<u64, i64> {
     for (va, body) in &pi.pages {
         while pi.vmas[vi].end <= *va {
             vi += 1; // validate_user: every page lies in a VMA, in order
+        }
+        let flags = flags_of(pi.vmas[vi].flags);
+        if let PageBody::File { file, off } = *body {
+            // decode: `file` indexes `img.files`, resolved 1:1 into `files`.
+            let data = &files[file as usize];
+            if off as usize >= data.len() {
+                built = Err(-EINVAL);
+                break;
+            }
+            if pi.vmas[vi].flags != PROT_RW {
+                if crate::linux_abi::map_shared_file_page(data, off as usize, *va, flags).is_none()
+                {
+                    built = Err(-ENOMEM);
+                    break;
+                }
+                continue;
+            }
+            let Some(frame) = mm::alloc_frame() else {
+                built = Err(-ENOMEM);
+                break;
+            };
+            crate::linux_abi::fill_file_frame(&frame, data, off as usize);
+            if paging::map_4k(*va, frame, flags).is_err() {
+                built = Err(-ENOMEM);
+                break;
+            }
+            continue;
         }
         let Some(frame) = mm::alloc_frame() else {
             built = Err(-ENOMEM);
@@ -739,7 +822,7 @@ fn build_space(img: &SnapImage, pi: &ProcImage) -> Result<u64, i64> {
         if matches!(body, PageBody::Data(_)) {
             crate::stats::add(crate::stats::Ctr::CopyBytes, PAGE_SIZE);
         }
-        if paging::map_4k(*va, frame, flags_of(pi.vmas[vi].flags)).is_err() {
+        if paging::map_4k(*va, frame, flags).is_err() {
             built = Err(-ENOMEM);
             break;
         }
@@ -807,6 +890,17 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     let cur = g.as_mut().ok_or(-ENOSYS)?;
     ensure_session(cur, &mut s);
     drop(s);
+    // Files named by the image must exist in the importer's VFS with the
+    // exact contents frozen: a changed or missing file refuses the image.
+    cur.flush_wbuf();
+    let mut files: Vec<FileRef> = Vec::with_capacity(img.files.len());
+    for (path, digest) in &img.files {
+        let data = cur.vfs.read_file("/", path).map_err(|_| -EINVAL)?;
+        if data.digest() != *digest {
+            return Err(-EINVAL);
+        }
+        files.push(data);
+    }
     // Quotas: each address space within the importer's limit, all pages
     // within half the free frames.
     let mut need = 0u64;
@@ -841,8 +935,39 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
                 flags: flags_of(v.flags),
                 file_data: None,
                 file_off: 0,
+                file_path: None,
             })
             .collect();
+        // Runs of file pages become file VMAs (newest wins), so a re-export
+        // names them by file again.
+        let mut vi = 0;
+        for (va, body) in &pi.pages {
+            while pi.vmas[vi].end <= *va {
+                vi += 1;
+            }
+            let PageBody::File { file, off } = *body else {
+                continue;
+            };
+            let (data, path) = (&files[file as usize], &img.files[file as usize].0);
+            let flags = flags_of(pi.vmas[vi].flags);
+            if let Some(l) = t.vmas.last_mut().filter(|l| {
+                l.end == *va
+                    && l.flags == flags
+                    && l.file_data.as_ref().is_some_and(|d| Arc::ptr_eq(d, data))
+                    && l.file_off + (l.end - l.start) == off
+            }) {
+                l.end += PAGE_SIZE;
+                continue;
+            }
+            t.vmas.push(Vma {
+                start: *va,
+                end: *va + PAGE_SIZE,
+                flags,
+                file_data: Some(data.clone()),
+                file_off: off,
+                file_path: Some(Arc::from(path.as_str())),
+            });
+        }
         tmpls.push(t);
         if !ok {
             bad = true;
@@ -865,7 +990,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     }
     let mut spaces: Vec<u64> = Vec::with_capacity(n);
     for pi in &img.procs {
-        match build_space(&img, pi) {
+        match build_space(&img, pi, &files) {
             Ok(p) => spaces.push(p),
             Err(e) => {
                 for p in spaces {

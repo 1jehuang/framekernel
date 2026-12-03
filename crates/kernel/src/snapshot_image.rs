@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 
 use crate::cas::CasDigest;
 
-const MAGIC: &[u8; 8] = b"RKSNAP\0\x01";
+const MAGIC: &[u8; 8] = b"RKSNAP\0\x02";
 pub const PAGE: usize = 4096;
 /// Bounds checked while decoding, before allocating.
 pub const MAX_PROCS: usize = 1024;
@@ -157,6 +157,13 @@ impl VmaPainter {
 pub enum PageBody {
     Zero,
     Data(CasDigest),
+    /// Unmodified page of `SnapImage::files[file]` at byte offset `off`
+    /// (page aligned, inside the file): not stored, rebuilt on import from
+    /// the importer's VFS after checking the whole file's digest.
+    File {
+        file: u32,
+        off: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +199,9 @@ pub struct SnapImage {
     pub procs: Vec<ProcImage>,
     /// Distinct non-zero page bodies.
     pub bodies: BTreeMap<CasDigest, Vec<u8>>,
+    /// Files `PageBody::File` pages come from: absolute VFS path and the
+    /// digest of the whole file's contents at freeze.
+    pub files: Vec<(String, CasDigest)>,
 }
 
 impl SnapImage {
@@ -207,10 +217,23 @@ impl SnapImage {
         self.procs[proc].pages.push((vaddr, body));
     }
 
-    /// Contents of `body` (`None` for a zero page).
+    /// Index of file `path` with contents `digest` in `files` (added once).
+    pub fn file_index(&mut self, path: &str, digest: CasDigest) -> u32 {
+        if let Some(i) = self
+            .files
+            .iter()
+            .position(|(p, d)| p == path && *d == digest)
+        {
+            return i as u32;
+        }
+        self.files.push((String::from(path), digest));
+        (self.files.len() - 1) as u32
+    }
+
+    /// Contents of `body` (`None` for a zero page or a file page).
     pub fn body(&self, body: &PageBody) -> Option<&[u8]> {
         match body {
-            PageBody::Zero => None,
+            PageBody::Zero | PageBody::File { .. } => None,
             PageBody::Data(d) => self.bodies.get(d).map(Vec::as_slice),
         }
     }
@@ -225,6 +248,13 @@ impl SnapImage {
                 put(&mut w, x);
             }
             w.extend_from_slice(data);
+        }
+        put(&mut w, self.files.len() as u64);
+        for (path, d) in &self.files {
+            put_bytes(&mut w, path.as_bytes());
+            for x in d.0 {
+                put(&mut w, x);
+            }
         }
         put(&mut w, self.procs.len() as u64);
         for p in &self.procs {
@@ -259,6 +289,11 @@ impl SnapImage {
                             put(&mut w, x);
                         }
                     }
+                    PageBody::File { file, off } => {
+                        w.push(2);
+                        put(&mut w, u64::from(*file));
+                        put(&mut w, *off);
+                    }
                 }
             }
         }
@@ -279,6 +314,15 @@ impl SnapImage {
             if CasDigest::of(data) != d || bodies.insert(d, data.to_vec()).is_some() {
                 return Err(ImageError::BadPage);
             }
+        }
+        let nfiles = r.count(MAX_RECORDS)?;
+        let mut files: Vec<(String, CasDigest)> = Vec::with_capacity(nfiles.min(256));
+        for _ in 0..nfiles {
+            let path = core::str::from_utf8(r.bytes(MAX_PATH)?).map_err(|_| ImageError::BadUtf8)?;
+            if !path.starts_with('/') {
+                return Err(ImageError::Invalid);
+            }
+            files.push((String::from(path), r.digest()?));
         }
         let nprocs = r.count(MAX_PROCS)?;
         let mut procs = Vec::with_capacity(nprocs);
@@ -335,6 +379,16 @@ impl SnapImage {
                         }
                         PageBody::Data(d)
                     }
+                    2 => {
+                        let (file, off) = (r.u64()?, r.u64()?);
+                        if file >= files.len() as u64 || off % PAGE as u64 != 0 {
+                            return Err(ImageError::BadPage);
+                        }
+                        PageBody::File {
+                            file: file as u32,
+                            off,
+                        }
+                    }
                     _ => return Err(ImageError::BadTag),
                 };
                 pages.push((va, body));
@@ -354,6 +408,7 @@ impl SnapImage {
             mono_ns,
             procs,
             bodies,
+            files,
         })
     }
 }
@@ -450,6 +505,14 @@ mod tests {
             img.push_page(i, 0x40_1000, &[0; PAGE]);
             a[8] = i as u8 + 1;
             img.push_page(i, 0x7fff_0000, &a);
+            let f = img.file_index("/bin/x", CasDigest::of(b"x"));
+            img.procs[i].pages.push((
+                0x7fff_1000,
+                PageBody::File {
+                    file: f,
+                    off: 0x2000,
+                },
+            ));
         }
         img
     }
@@ -464,6 +527,21 @@ mod tests {
         let back = SnapImage::decode(&bytes).unwrap();
         assert_eq!(back, img);
         assert_eq!(back.body(&back.procs[0].pages[0].1).unwrap()[7], 0xaa);
+        // One shared file entry; file pages carry no body.
+        assert_eq!(back.files.len(), 1);
+        assert_eq!(back.body(&back.procs[1].pages[3].1), None);
+    }
+
+    #[test]
+    fn file_pages_reject_bad_index_and_unaligned_offset() {
+        let mut img = sample();
+        img.procs[0].pages[3].1 = PageBody::File { file: 1, off: 0 };
+        assert_eq!(SnapImage::decode(&img.encode()), Err(ImageError::BadPage));
+        img.procs[0].pages[3].1 = PageBody::File { file: 0, off: 5 };
+        assert_eq!(SnapImage::decode(&img.encode()), Err(ImageError::BadPage));
+        let mut img = sample();
+        img.files[0].0 = String::from("rel/x");
+        assert_eq!(SnapImage::decode(&img.encode()), Err(ImageError::Invalid));
     }
 
     #[test]

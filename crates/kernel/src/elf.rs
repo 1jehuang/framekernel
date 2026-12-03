@@ -33,6 +33,20 @@ pub struct LoadedElf {
     pub entry_rip: u64,
     pub user_rsp: u64,
     pub mapped_pages: Vec<u64>,
+    /// Read-only PT_LOAD segments mapped zero-copy from the file (not in
+    /// `mapped_pages`): what a snapshot image records as file-backed.
+    pub file_segs: Vec<FileSeg>,
+}
+
+/// `[start, end)` maps the file from offset `file_off` (page aligned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileSeg {
+    pub start: u64,
+    pub end: u64,
+    pub file_off: u64,
+    pub flags: PageFlags,
+    /// The segment belongs to the `PT_INTERP` dynamic linker, not the executable.
+    pub interp: bool,
 }
 
 /// A random-access ELF file image: a contiguous slice (embedded fixtures)
@@ -230,6 +244,7 @@ fn load_elf64_shared<I: Image + ?Sized>(
     }
 
     let mut mapped_pages = Vec::new();
+    let mut file_segs = Vec::new();
 
     for i in 0..phnum {
         let off = phoff
@@ -288,6 +303,13 @@ fn load_elf64_shared<I: Image + ?Sized>(
             shared, writable, p_offset, p_vaddr, p_filesz, p_memsz, start_page, end_page, flags,
         ) {
             page = end_page;
+            file_segs.push(FileSeg {
+                start: start_page,
+                end: end_page,
+                file_off: (p_offset - (p_vaddr - start_page) as usize) as u64,
+                flags,
+                interp: false,
+            });
         }
         while page < end_page {
             let frame = mm::alloc_frame().ok_or("OOM allocating ELF segment frame")?;
@@ -403,6 +425,7 @@ fn load_elf64_shared<I: Image + ?Sized>(
         entry_rip,
         user_rsp,
         mapped_pages,
+        file_segs,
     })
 }
 
@@ -498,10 +521,12 @@ fn load_interp_inner<I: Image + ?Sized>(
         let interp_shared = shared.map(|_| &interp_bytes);
         let interp_loaded = load_elf64_at(&interp_bytes, interp_shared, Some(INTERP_BASE))?;
         main_loaded.mapped_pages.extend(interp_loaded.mapped_pages);
+        main_loaded.file_segs.extend(interp_loaded.file_segs);
         return Ok(LoadedElf {
             entry_rip: interp_loaded.entry_rip,
             user_rsp: main_loaded.user_rsp,
             mapped_pages: main_loaded.mapped_pages,
+            file_segs: main_loaded.file_segs,
         });
     }
     load_elf64_shared(image, shared, argv, envp, None)
@@ -546,6 +571,7 @@ fn load_elf64_at<I: Image + ?Sized>(
         return Err("ELF entry outside user range");
     }
     let mut mapped_pages = Vec::new();
+    let mut file_segs = Vec::new();
     for i in 0..phnum {
         let off = phoff
             .checked_add(i.checked_mul(phentsize).ok_or("phdr overflow")?)
@@ -591,6 +617,13 @@ fn load_elf64_at<I: Image + ?Sized>(
             shared, writable, p_offset, p_vaddr, p_filesz, p_memsz, start_page, end_page, flags,
         ) {
             page = end_page;
+            file_segs.push(FileSeg {
+                start: start_page,
+                end: end_page,
+                file_off: (p_offset - (p_vaddr - start_page) as usize) as u64,
+                flags,
+                interp: false,
+            });
         }
         while page < end_page {
             let frame = mm::alloc_frame().ok_or("OOM allocating interp frame")?;
@@ -609,10 +642,14 @@ fn load_elf64_at<I: Image + ?Sized>(
             page += PAGE_SIZE;
         }
     }
+    for f in &mut file_segs {
+        f.interp = true;
+    }
     Ok(LoadedElf {
         entry_rip,
         user_rsp: 0,
         mapped_pages,
+        file_segs,
     })
 }
 

@@ -320,6 +320,10 @@ struct Vma {
     flags: PageFlags,
     file_data: Option<FileRef>,
     file_off: u64,
+    /// Absolute VFS path `file_data` was mapped from: a snapshot image names
+    /// unmodified file pages by (path, offset, content digest) instead of
+    /// copying them.
+    file_path: Option<Arc<str>>,
 }
 
 /// Full saved Ring 3 thread state for true multi-thread `SyscallAction::SwitchThread`.
@@ -1738,16 +1742,16 @@ impl ProcessContext {
         if !is_anon && flags & 1 != 0 && prot & 2 != 0 {
             return -19; // ENODEV: this filesystem cannot map the file this way
         }
-        let file_data = if !is_anon {
+        let (file_data, file_path) = if !is_anon {
             let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd as usize) else {
                 return -EBADF;
             };
             match self.file_data("/", path) {
-                Ok(d) => Some(d),
+                Ok(d) => (Some(d), Some(Arc::from(path.as_str()))),
                 Err(e) => return e.to_errno(),
             }
         } else {
-            None
+            (None, None)
         };
 
         // Enforce W^X: never map both writable and executable.
@@ -1783,6 +1787,7 @@ impl ProcessContext {
             flags: page_flags,
             file_data,
             file_off: off,
+            file_path,
         });
         base as i64
     }
@@ -1857,6 +1862,7 @@ impl ProcessContext {
                 flags,
                 file_data: vma.file_data.clone(),
                 file_off: vma.file_off + (a - vma.start),
+                file_path: vma.file_path.clone(),
             };
             let tail = (hi > end).then(|| piece(vma, end, hi, old_flags));
             let mid_lo = lo.max(start);
@@ -1871,6 +1877,7 @@ impl ProcessContext {
                     flags: old_flags,
                     file_data: self.vmas[i].file_data.clone(),
                     file_off: self.vmas[i].file_off - (start - lo),
+                    file_path: self.vmas[i].file_path.clone(),
                 };
                 self.vmas.insert(i, head);
                 i += 1;
@@ -3556,6 +3563,7 @@ static STACK_GROWTH: Vma = Vma {
     flags: PageFlags::USER_RW,
     file_data: None,
     file_off: 0,
+    file_path: None,
 };
 
 fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
@@ -4949,6 +4957,29 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     child.cwd = parent.cwd.clone();
     child.exe = CowVfs::normalize_path(&parent.cwd, &path).unwrap_or(path);
     child.inherit_fds(&parent, true);
+    // Zero-copy read-only ELF segments become file VMAs (path + offset), so
+    // `/proc/self/maps`-style consumers and snapshot images see them as
+    // file-backed instead of anonymous copies.
+    let interp = crate::elf::parse_interp(&*elf_bytes).and_then(|i| {
+        let p = CowVfs::normalize_path(&parent.cwd, &i).ok()?;
+        Some((parent.vfs.read_file("/", &p).ok()?, Arc::<str>::from(p)))
+    });
+    let exe: Arc<str> = Arc::from(child.exe.as_str());
+    for seg in &loaded.file_segs {
+        let (data, path) = match (&interp, seg.interp) {
+            (Some((d, p)), true) => (d.clone(), p.clone()),
+            (None, true) => continue,
+            (_, false) => (elf_bytes.clone(), exe.clone()),
+        };
+        child.vmas.push(Vma {
+            start: seg.start,
+            end: seg.end,
+            flags: seg.flags,
+            file_data: Some(data),
+            file_off: seg.file_off,
+            file_path: Some(path),
+        });
+    }
     // Linux execve: caught handlers reset to SIG_DFL; SIG_IGN, the blocked
     // mask and pending signals survive.
     for (c, p) in child.sigact.iter_mut().zip(parent.sigact.iter()) {
