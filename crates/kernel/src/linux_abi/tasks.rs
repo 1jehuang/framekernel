@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::runq::{RunQueue, WaitOn};
+use crate::timedwait::{self, ETIMEDOUT, Timeout};
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use hal::syscall::UserRegs;
@@ -117,13 +118,8 @@ pub(super) fn idle_rotation(proc: &mut ProcessContext) -> bool {
 
 /// Monotonic nanoseconds from the invariant TSC.
 pub(crate) fn now_ns() -> u64 {
-    static HZ: AtomicU64 = AtomicU64::new(0);
-    let mut hz = HZ.load(Ordering::Relaxed);
-    if hz == 0 {
-        hz = hal::rng::tsc_hz().0.max(1_000_000);
-        HZ.store(hz, Ordering::Relaxed);
-    }
-    (hal::rng::rdtsc() as u128 * 1_000_000_000 / hz as u128) as u64
+    // Same mult/shift as the vDSO `vvar` page (crate::vdso).
+    crate::clock::tsc_to_ns(hal::rng::rdtsc())
 }
 
 /// `(preemptions, task switches)` since boot.
@@ -153,6 +149,10 @@ pub(super) fn with_session<R>(f: impl FnOnce(&mut ProcessContext, &mut Sched) ->
     Some(f(proc, &mut s))
 }
 
+/// Remaining sleep below which `pick` spins instead of halting (one 4 ms
+/// preemption tick plus margin).
+const IDLE_SPIN_NS: u64 = 5_000_000;
+
 /// Pick the next runnable task, idling (spinning to the earliest deadline)
 /// when only sleepers remain. A full deadlock spuriously wakes everyone, so a
 /// genuinely stuck workload spins like a hung Linux one instead of panicking.
@@ -164,8 +164,12 @@ fn pick(s: &mut Sched) -> i64 {
         }
         match s.rq.next_deadline() {
             Some(d) => {
+                // HLT through whole ticks; spin only the sub-tick remainder
+                // so short sleeps stay precise.
                 while now_ns() < d {
-                    core::hint::spin_loop();
+                    if d - now_ns() <= IDLE_SPIN_NS || !hal::trap::idle_until_interrupt() {
+                        core::hint::spin_loop();
+                    }
                 }
             }
             None => {
@@ -227,11 +231,20 @@ fn block_and_retry_inner(
     let mut regs = hal::syscall::current_user_regs();
     regs.rcx -= 2;
     regs.rax = nr;
-    // A sibling thread can run: rotate within the process instead.
-    let spinning = CURRENT_PROC
-        .lock()
-        .as_mut()
-        .is_some_and(|p| !p.runnable.is_empty() && idle_rotation(p));
+    // Wake siblings whose timed futex wait expired, and never sleep past
+    // the earliest deadline of any sibling (parked or retrying).
+    let mut deadline = deadline;
+    let spinning = CURRENT_PROC.lock().as_mut().is_some_and(|p| {
+        expire_parked(p, now_ns());
+        let parked = p.futex_parked.iter().filter_map(|e| e.1);
+        let queued = p.runnable.iter().filter_map(|t| t.wait_deadline);
+        // An armed ITIMER_REAL also ends the sleep (SIGALRM interrupts it).
+        let alarm = p.real_timer.deadline;
+        if let Some(d) = parked.chain(queued).chain(alarm).min() {
+            deadline = Some(deadline.map_or(d, |x| x.min(d)));
+        }
+        !p.runnable.is_empty() && idle_rotation(p)
+    });
     if rotate && !spinning {
         if let Some(a) = rotate_thread(regs) {
             return a;
@@ -250,6 +263,9 @@ fn rotate_thread(regs: UserRegs) -> Option<SyscallAction> {
     let next = proc.runnable.pop_front()?;
     proc.runnable.push_back(SavedThread {
         tid: proc.active_tid,
+        sig_blocked: proc.sig_blocked,
+        sig_pending: core::mem::take(&mut proc.thread_pending),
+        wait_deadline: proc.task.wait_deadline.take(),
         regs,
         child_tidptr: proc.active_clear_tid,
         flags: if proc.active_clear_tid != 0 {
@@ -259,6 +275,9 @@ fn rotate_thread(regs: UserRegs) -> Option<SyscallAction> {
         },
     });
     proc.active_tid = next.tid;
+    proc.sig_blocked = next.sig_blocked;
+    proc.thread_pending = next.sig_pending;
+    proc.task.wait_deadline = next.wait_deadline;
     proc.active_clear_tid = if (next.flags & 0x0020_0000) != 0 {
         next.child_tidptr
     } else {
@@ -297,6 +316,127 @@ pub(super) fn timed_wait(
         }
         (None, None) => Ok(None),
     }
+}
+
+/// Outcome of a `FUTEX_WAIT`/`FUTEX_WAIT_BITSET` decided under the process lock.
+pub(super) enum FutexWait {
+    Act(SyscallAction),
+    /// Sleep the whole process until this scheduler-clock deadline, then retry.
+    Block(u64),
+    /// Untimed wait with no runnable sibling: fall through (spurious 0).
+    Legacy,
+}
+
+/// Offset between the user-visible monotonic clock and [`now_ns`].
+pub(super) const USER_CLOCK_OFFSET: u64 = 1_000_000_000;
+
+/// `CLOCK_MONOTONIC`/`CLOCK_REALTIME` value seen by user space.
+pub(super) fn user_clock_ns() -> u64 {
+    now_ns() + USER_CLOCK_OFFSET
+}
+
+pub(super) fn user_to_sched(t: Timeout) -> Timeout {
+    match t {
+        Timeout::At(d) => Timeout::At(d.saturating_sub(USER_CLOCK_OFFSET)),
+        t => t,
+    }
+}
+
+/// Move siblings whose timed futex wait expired to the run list (-ETIMEDOUT).
+pub(super) fn expire_parked(proc: &mut ProcessContext, now: u64) {
+    let mut i = 0;
+    while i < proc.futex_parked.len() {
+        if proc.futex_parked[i].1.is_some_and(|d| now >= d) {
+            let (_, _, mut t) = proc.futex_parked.remove(i);
+            t.regs.rax = timedwait::timeout_result(SYS_FUTEX) as u64;
+            proc.runnable.push_back(t);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> FutexWait {
+    let now = now_ns();
+    expire_parked(proc, now);
+    let ts = if args.a4 != 0 {
+        let mut b = [0u8; 16];
+        if let Err(e) = proc.copy_in(args.a4, &mut b) {
+            return FutexWait::Act(SyscallAction::Return(e));
+        }
+        let sec = i64::from_le_bytes(b[..8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(b[8..].try_into().unwrap());
+        match timedwait::timespec_ns(sec, nsec) {
+            Ok(ns) => Some(ns),
+            Err(e) => return FutexWait::Act(SyscallAction::Return(e)),
+        }
+    } else {
+        None
+    };
+    let mut cur = [0u8; 4];
+    if let Err(e) = proc.copy_in(args.a1, &mut cur) {
+        proc.task.wait_deadline = None;
+        return FutexWait::Act(SyscallAction::Return(e));
+    }
+    if u32::from_le_bytes(cur) != args.a3 as u32 {
+        proc.task.wait_deadline = None;
+        return FutexWait::Act(SyscallAction::Return(-EAGAIN));
+    }
+    let fresh = || {
+        let t = timedwait::futex_timeout(args.a2, user_clock_ns(), ts);
+        user_to_sched(t)
+    };
+    if !proc.runnable.is_empty() {
+        let t = fresh();
+        if t.expired(now) {
+            return FutexWait::Act(SyscallAction::Return(-ETIMEDOUT));
+        }
+        let next = proc.runnable.pop_front().expect("nonempty");
+        let mut regs = hal::syscall::current_user_regs();
+        regs.rax = 0;
+        let saved = SavedThread {
+            tid: proc.active_tid,
+            sig_blocked: proc.sig_blocked,
+            sig_pending: core::mem::take(&mut proc.thread_pending),
+            wait_deadline: proc.task.wait_deadline.take(),
+            regs,
+            child_tidptr: proc.active_clear_tid,
+            flags: if proc.active_clear_tid != 0 {
+                0x0020_0000
+            } else {
+                0
+            },
+        };
+        proc.futex_parked.push((args.a1, t.deadline(), saved));
+        proc.active_tid = next.tid;
+        proc.sig_blocked = next.sig_blocked;
+        proc.thread_pending = next.sig_pending;
+        proc.task.wait_deadline = next.wait_deadline;
+        proc.active_clear_tid = if (next.flags & 0x0020_0000) != 0 {
+            next.child_tidptr
+        } else {
+            0
+        };
+        return FutexWait::Act(SyscallAction::SwitchThread(next.regs));
+    }
+    if ts.is_none() {
+        return FutexWait::Legacy;
+    }
+    // Single runnable thread with a timeout: keep the first deadline across
+    // retries so wakeups never extend it.
+    let d = match proc.task.wait_deadline {
+        Some(d) => d,
+        None => {
+            let d = fresh().deadline().unwrap_or(u64::MAX);
+            proc.task.wait_deadline = Some(d);
+            d
+        }
+    };
+    if now >= d {
+        proc.task.wait_deadline = None;
+        return FutexWait::Act(SyscallAction::Return(-ETIMEDOUT));
+    }
+    FutexWait::Block(d)
 }
 
 /// Timer hook: preempt the running task once its slice is used and another
@@ -447,6 +587,7 @@ pub(super) fn exec_replace(
     old.close_all_fds();
     new.task.parent = old.task.parent;
     new.rlimits = old.rlimits;
+    new.real_timer = old.real_timer;
     new.task.pml4 = pml4;
     new.task.owns_pml4 = true;
     new.task.loaded = Some(loaded);
@@ -547,7 +688,8 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
 /// Before `wait4`/`waitid` runs: surface a matching zombie into
 /// `last_child_status`, or block while a matching child is still alive.
 /// `want`: -1 any child, else a pid. Returns `Some(action)` to short-circuit.
-pub(super) fn prepare_wait(nr: u64, want: i64, nohang: bool) -> Option<SyscallAction> {
+pub(super) fn prepare_wait(args: &SyscallArgs, want: i64, nohang: bool) -> Option<SyscallAction> {
+    let nr = args.nr;
     let r = with_session(|proc, s| {
         if proc.last_child_status.is_some() {
             return None;
@@ -573,6 +715,10 @@ pub(super) fn prepare_wait(nr: u64, want: i64, nohang: bool) -> Option<SyscallAc
         })
     })??;
     if matches!(r, SyscallAction::Return(i64::MIN)) {
+        // A caught signal ends the wait (EINTR, or restart under SA_RESTART).
+        if let Some(a) = super::signal_interrupt(args, false) {
+            return Some(a);
+        }
         let me = CURRENT_PROC.lock().as_ref().map_or(0, |p| p.pid);
         return Some(block_and_retry(nr, &[WaitOn::ChildOf(me)], None));
     }
@@ -580,8 +726,8 @@ pub(super) fn prepare_wait(nr: u64, want: i64, nohang: bool) -> Option<SyscallAc
 }
 
 /// `kill(pid, sig)` aimed at another process in this session. Fatal default
-/// dispositions terminate it at once; others are dropped (no cross-process
-/// handler delivery yet). Returns `None` if `pid` is not a parked task.
+/// dispositions terminate it at once; caught signals are queued and wake it;
+/// ignored ones are dropped. Returns `None` if `pid` is not a parked task.
 pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
     let mut g = CURRENT_PROC.lock();
     let mut s = SCHED.lock();
@@ -597,6 +743,24 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
         .get(sig as usize - 1)
         .map_or(signal::SIG_DFL, |a| a.handler);
     if !(sig == SIGKILL || (h == signal::SIG_DFL && default_terminates(sig))) {
+        if h == signal::SIG_IGN || h == signal::SIG_DFL {
+            return Some(0);
+        }
+        // Caught: queue it and wake the process out of an interruptible
+        // wait (it re-issues the call, which sees the signal). A vfork
+        // parent waits uninterruptibly for its child to exec or exit.
+        let in_vfork = s
+            .parked
+            .values()
+            .any(|c| c.proc.task.vfork_parent == Some(pid))
+            || cur.task.vfork_parent == Some(pid);
+        let p = s.parked.get_mut(&pid).expect("checked");
+        p.proc.sig_tkill &= !signal::sigbit(sig);
+        p.proc.post_signal(sig, None);
+        if !in_vfork && s.rq.is_blocked((pid, 0)) {
+            s.rq.remove((pid, 0));
+            s.rq.enqueue((pid, 0));
+        }
         return Some(0);
     }
     let mut p = s.parked.remove(&pid).expect("checked");

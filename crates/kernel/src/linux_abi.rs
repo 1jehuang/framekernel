@@ -46,6 +46,9 @@ const SYS_MREMAP: u64 = 25;
 const SYS_DUP: u64 = 32;
 const SYS_DUP2: u64 = 33;
 const SYS_NANOSLEEP: u64 = 35;
+const SYS_GETITIMER: u64 = 36;
+const SYS_ALARM: u64 = 37;
+const SYS_SETITIMER: u64 = 38;
 const SYS_GETPID: u64 = 39;
 const SYS_SOCKETPAIR: u64 = 53;
 const SYS_SOCKET: u64 = 41;
@@ -118,6 +121,7 @@ const SYS_EXIT_GROUP: u64 = 231;
 const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_CTL: u64 = 233;
 const SYS_TGKILL: u64 = 234;
+const SYS_TKILL: u64 = 200;
 const SYS_WAITID: u64 = 247;
 const SYS_SENDFILE: u64 = 40;
 const SYS_COPY_FILE_RANGE: u64 = 326;
@@ -267,6 +271,11 @@ struct Vma {
 #[derive(Clone, Copy)]
 struct SavedThread {
     tid: u64,
+    /// The thread's own timed-wait deadline while it is not running.
+    wait_deadline: Option<u64>,
+    /// The thread's own blocked mask and thread-directed pending signals.
+    sig_blocked: u64,
+    sig_pending: u64,
     regs: hal::syscall::UserRegs,
     child_tidptr: u64,
     flags: u64,
@@ -293,7 +302,7 @@ pub struct ProcessContext {
     active_clear_tid: u64,
     runnable: VecDeque<SavedThread>,
     /// Sibling threads parked in an untimed `FUTEX_WAIT`, keyed by uaddr.
-    futex_parked: Vec<(u64, SavedThread)>,
+    futex_parked: Vec<(u64, Option<u64>, SavedThread)>,
     /// Scheduler task metadata (parent, PML4, timed wait).
     task: tasks::TaskMeta,
     /// `rt_sigaction` dispositions, index `sig - 1`.
@@ -304,6 +313,12 @@ pub struct ProcessContext {
     sig_pending: u64,
     /// `si_code` per pending signal: SI_USER (0) or SI_TKILL (-6).
     sig_tkill: u64,
+    /// Thread-directed (`tgkill`/`tkill`) pending signals of the active
+    /// thread; `sig_pending` is the process-wide set. `sig_blocked` is the
+    /// active thread's mask (siblings keep theirs in `SavedThread`).
+    thread_pending: u64,
+    /// `alarm`/`ITIMER_REAL` (scheduler clock); survives exec, not fork.
+    real_timer: crate::timedwait::RealTimer,
     /// Write-back buffer for the one regular file being written: sequential
     /// `write`/`pwrite64` append in amortized O(1) instead of re-copying the
     /// whole file per call. Flushed into the VFS before any other syscall.
@@ -416,6 +431,66 @@ impl ProcessContext {
         ready
     }
 
+    /// `select`/`pselect6` readiness scan over `fd_set`s (no blocking here;
+    /// the timeout is handled by `blocking_epilogue`).
+    fn sys_select(&self, nfds: u64, rd: u64, wr: u64, ex: u64) -> i64 {
+        use crate::timedwait::{fdset_bytes, fdset_get, fdset_put, select_nfds};
+        const POLLIN: u16 = 1;
+        const POLLPRI: u16 = 2;
+        const POLLOUT: u16 = 4;
+        const POLLERR: u16 = 8;
+        const POLLHUP: u16 = 0x10;
+        const POLLNVAL: u16 = 0x20;
+        let n = match select_nfds(nfds as i64, MAX_FDS) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let len = fdset_bytes(n);
+        let mut sets = [[0u8; MAX_FDS / 8 + 8]; 3];
+        for (set, ptr) in sets.iter_mut().zip([rd, wr, ex]) {
+            if ptr != 0 {
+                if let Err(e) = self.copy_in(ptr, &mut set[..len]) {
+                    return e;
+                }
+            }
+        }
+        let mut out = [[0u8; MAX_FDS / 8 + 8]; 3];
+        let mut ready = 0;
+        for fd in 0..n {
+            let want = [
+                fdset_get(&sets[0], fd),
+                fdset_get(&sets[1], fd),
+                fdset_get(&sets[2], fd),
+            ];
+            if !want.iter().any(|&w| w) {
+                continue;
+            }
+            let rev = self.poll_revents(fd as i32, POLLIN | POLLOUT | POLLPRI);
+            if rev & POLLNVAL != 0 {
+                return -EBADF;
+            }
+            let got = [
+                rev & (POLLIN | POLLHUP | POLLERR) != 0,
+                rev & (POLLOUT | POLLERR) != 0,
+                rev & POLLPRI != 0,
+            ];
+            for k in 0..3 {
+                if want[k] && got[k] {
+                    fdset_put(&mut out[k], fd, true);
+                    ready += 1;
+                }
+            }
+        }
+        for (set, ptr) in out.iter().zip([rd, wr, ex]) {
+            if ptr != 0 {
+                if let Err(e) = self.copy_out(ptr, &set[..len]) {
+                    return e;
+                }
+            }
+        }
+        ready
+    }
+
     fn inherit_fds(&mut self, parent: &Self, exec: bool) {
         self.fds = parent.fds.clone();
         self.fd_cloexec = parent.fd_cloexec;
@@ -470,6 +545,8 @@ impl ProcessContext {
             sig_blocked: 0,
             sig_pending: 0,
             sig_tkill: 0,
+            thread_pending: 0,
+            real_timer: crate::timedwait::RealTimer::default(),
         }
     }
 
@@ -802,11 +879,9 @@ impl ProcessContext {
             SYS_WRITEV => self.sys_writev(args.a1, args.a2, args.a3),
             SYS_ACCESS => self.sys_access(args.a1),
             SYS_PIPE => self.sys_pipe2(args.a1, 0),
-            SYS_SELECT | SYS_PSELECT6 | SYS_PPOLL => 1,
-            SYS_KILL | SYS_TGKILL => {
-                queue_self_signal(self, &args);
-                0
-            }
+            SYS_SELECT | SYS_PSELECT6 => self.sys_select(args.a1, args.a2, args.a3, args.a4),
+            SYS_PPOLL => self.sys_poll(args.a1, args.a2),
+            SYS_KILL | SYS_TGKILL | SYS_TKILL => queue_self_signal(self, &args),
             SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP | SYS_PRCTL => 0,
             SYS_SETRLIMIT => self.sys_prlimit64(0, args.a1, args.a2, 0),
             SYS_MREMAP => self.sys_mremap(args.a1, args.a2, args.a3, args.a4),
@@ -845,7 +920,7 @@ impl ProcessContext {
             SYS_SETPGID | SYS_FLOCK | SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN
             | SYS_UTIMENSAT => 0,
             SYS_UMASK => 0o022,
-            SYS_GETTIMEOFDAY => self.sys_clock_gettime(args.a1),
+            SYS_GETTIMEOFDAY => self.sys_gettimeofday(args.a1),
             SYS_GETRLIMIT => self.sys_getrlimit(args.a1, args.a2),
             SYS_PRLIMIT64 => self.sys_prlimit64(args.a1, args.a2, args.a3, args.a4),
             SYS_GETRUSAGE => self.sys_zero_struct(args.a2, 144),
@@ -883,8 +958,8 @@ impl ProcessContext {
             SYS_FUTEX => self.sys_futex(args.a1, args.a2, args.a3),
             SYS_SCHED_GETAFFINITY => self.sys_sched_getaffinity(args.a3),
             SYS_GETDENTS64 => self.sys_getdents64(args.a1 as usize, args.a2, args.a3 as usize),
-            SYS_CLOCK_GETTIME => self.sys_clock_gettime(args.a2),
-            SYS_CLOCK_GETRES => self.sys_clock_getres(args.a2),
+            SYS_CLOCK_GETTIME => self.sys_clock_gettime(args.a1, args.a2),
+            SYS_CLOCK_GETRES => self.sys_clock_getres(args.a1, args.a2),
             SYS_EXIT | SYS_EXIT_GROUP => return SyscallAction::Exit(args.a1 as i32 & 0xff),
             SYS_EPOLL_CREATE1 => self.sys_epoll_create1(),
             SYS_EPOLL_CTL => self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32),
@@ -1651,19 +1726,33 @@ impl ProcessContext {
         }
     }
 
-    fn sys_clock_gettime(&self, tp_ptr: u64) -> i64 {
-        let ns = mono_ns();
-        let secs = (ns / 1_000_000_000) as i64;
-        let nsec = (ns % 1_000_000_000) as i64;
-        let mut ts = [0u8; 16];
-        ts[0..8].copy_from_slice(&secs.to_le_bytes());
-        ts[8..16].copy_from_slice(&nsec.to_le_bytes());
-        self.copy_out(tp_ptr, &ts).map(|()| 0).unwrap_or_else(|e| e)
+    fn sys_clock_gettime(&self, clk: u64, tp_ptr: u64) -> i64 {
+        let Some(base) = crate::clock::base_of(clk) else {
+            return -EINVAL;
+        };
+        let ns = match base {
+            crate::clock::Base::Real => realtime_ns(),
+            crate::clock::Base::Mono | crate::clock::Base::Cpu => mono_ns(),
+        };
+        self.copy_out(tp_ptr, &crate::clock::timespec(ns))
+            .map(|()| 0)
+            .unwrap_or_else(|e| e)
     }
 
-    /// `time(2)`: seconds from the same clock as `clock_gettime`.
+    /// `gettimeofday(2)`: `struct timeval` (microseconds) of `CLOCK_REALTIME`.
+    /// The obsolete `tz` argument is ignored, as Linux does for a NULL `tz`.
+    fn sys_gettimeofday(&self, tv_ptr: u64) -> i64 {
+        if tv_ptr == 0 {
+            return 0;
+        }
+        self.copy_out(tv_ptr, &crate::clock::timeval(realtime_ns()))
+            .map(|()| 0)
+            .unwrap_or_else(|e| e)
+    }
+
+    /// `time(2)`: `CLOCK_REALTIME` seconds.
     fn sys_time(&self, tloc: u64) -> i64 {
-        let secs = (mono_ns() / 1_000_000_000) as i64;
+        let secs = (realtime_ns() / 1_000_000_000) as i64;
         if tloc != 0 {
             if let Err(e) = self.copy_out(tloc, &secs.to_le_bytes()) {
                 return e;
@@ -1820,7 +1909,7 @@ impl ProcessContext {
         let mut i = 0;
         while i < self.futex_parked.len() && woken < max {
             if self.futex_parked[i].0 == uaddr {
-                let (_, t) = self.futex_parked.remove(i);
+                let (_, _, t) = self.futex_parked.remove(i);
                 self.runnable.push_back(t);
                 woken += 1;
             } else {
@@ -2029,13 +2118,14 @@ impl ProcessContext {
         0
     }
 
-    fn sys_clock_getres(&self, res_ptr: u64) -> i64 {
+    fn sys_clock_getres(&self, clk: u64, res_ptr: u64) -> i64 {
+        let Some(res) = crate::clock::resolution_ns(clk) else {
+            return -EINVAL;
+        };
         if res_ptr == 0 {
             return 0;
         }
-        let mut ts = [0u8; 16];
-        ts[8..16].copy_from_slice(&1_000i64.to_le_bytes()); // 1 us resolution
-        self.copy_out(res_ptr, &ts)
+        self.copy_out(res_ptr, &crate::clock::timespec(res))
             .map(|()| 0)
             .unwrap_or_else(|e| e)
     }
@@ -2304,7 +2394,15 @@ impl ProcessContext {
             if act.handler == crate::signal::SIG_IGN
                 || (act.handler == 0 && crate::signal::default_ignored(sig))
             {
-                self.sig_pending &= !crate::signal::sigbit(sig);
+                let bit = crate::signal::sigbit(sig);
+                self.sig_pending &= !bit;
+                self.thread_pending &= !bit;
+                for t in self.runnable.iter_mut() {
+                    t.sig_pending &= !bit;
+                }
+                for e in self.futex_parked.iter_mut() {
+                    e.2.sig_pending &= !bit;
+                }
             }
         }
         if oact_ptr != 0 {
@@ -3124,6 +3222,7 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
         if p.wbuf.is_some() && p.syscall_observes_wbuf(&args) {
             p.flush_wbuf();
         }
+        raise_alarm(p);
     }
     let mut action = handle_syscall_inner(args);
     if let SyscallAction::Return(ret) = action {
@@ -3141,6 +3240,9 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     const CLONE_VFORK_VM_SIGCHLD: u64 = 0x4000 | 0x100 | 17;
     if crate::syscall_policy::is_denied(args.nr) {
         return SyscallAction::Return(-ENOSYS);
+    }
+    if matches!(args.nr, SYS_ALARM | SYS_GETITIMER | SYS_SETITIMER) {
+        return SyscallAction::Return(sys_itimer(&args));
     }
     if !tasks::is_wait_nr(args.nr)
         || (args.nr == SYS_FUTEX && args.a2 & 0x7f != 0 && args.a2 & 0x7f != 9)
@@ -3164,7 +3266,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     if args.nr == SYS_RT_SIGRETURN {
         return sys_rt_sigreturn();
     }
-    if args.nr == SYS_KILL || args.nr == SYS_TGKILL {
+    if matches!(args.nr, SYS_KILL | SYS_TGKILL | SYS_TKILL) {
         if let Some(status) = self_kill_terminates(&args) {
             return exit_current(status);
         }
@@ -3212,37 +3314,28 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                 tasks::PROGRESS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return proc.dispatch(args);
             }
-            // Untimed FUTEX_WAIT with a runnable sibling: park this thread on
-            // the futex instead of spin-rotating until a timer tick.
-            if args.nr == SYS_FUTEX && args.a4 == 0 && !proc.runnable.is_empty() {
-                let mut cur = [0u8; 4];
-                if let Err(e) = proc.copy_in(args.a1, &mut cur) {
-                    return SyscallAction::Return(e);
+            // A caught signal ends a blocking pipe read or futex wait (or
+            // restarts it after the handler under SA_RESTART).
+            if (retry_read || args.nr == SYS_FUTEX) && proc.ready_signals() != 0 {
+                drop(guard);
+                let timed = args.nr == SYS_FUTEX && args.a4 != 0;
+                return signal_interrupt(&args, timed)
+                    .unwrap_or(SyscallAction::Return(-crate::timedwait::EINTR));
+            }
+            // FUTEX_WAIT: park this thread on the futex (with its deadline)
+            // when a sibling can run, else sleep the process until timeout.
+            if args.nr == SYS_FUTEX {
+                match tasks::futex_wait(proc, &args) {
+                    tasks::FutexWait::Act(a) => return a,
+                    tasks::FutexWait::Block(d) => {
+                        drop(guard);
+                        if let Some(a) = signal_interrupt(&args, true) {
+                            return a;
+                        }
+                        return tasks::block_and_retry(args.nr, &[tasks::IO], Some(d));
+                    }
+                    tasks::FutexWait::Legacy => {}
                 }
-                if u32::from_le_bytes(cur) != args.a3 as u32 {
-                    return SyscallAction::Return(-EAGAIN);
-                }
-                let next = proc.runnable.pop_front().expect("nonempty");
-                let mut regs = hal::syscall::current_user_regs();
-                regs.rax = 0;
-                let t = SavedThread {
-                    tid: proc.active_tid,
-                    regs,
-                    child_tidptr: proc.active_clear_tid,
-                    flags: if proc.active_clear_tid != 0 {
-                        0x0020_0000
-                    } else {
-                        0
-                    },
-                };
-                proc.futex_parked.push((args.a1, t));
-                proc.active_tid = next.tid;
-                proc.active_clear_tid = if (next.flags & 0x0020_0000) != 0 {
-                    next.child_tidptr
-                } else {
-                    0
-                };
-                return SyscallAction::SwitchThread(next.regs);
             }
             // Every thread is only waiting: block the process instead of
             // rotating until the next timer tick.
@@ -3262,6 +3355,9 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                 }
                 proc.runnable.push_back(SavedThread {
                     tid: proc.active_tid,
+                    sig_blocked: proc.sig_blocked,
+                    sig_pending: core::mem::take(&mut proc.thread_pending),
+                    wait_deadline: proc.task.wait_deadline.take(),
                     regs: cur_regs,
                     child_tidptr: proc.active_clear_tid,
                     flags: if proc.active_clear_tid != 0 {
@@ -3271,6 +3367,9 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                     },
                 });
                 proc.active_tid = next.tid;
+                proc.sig_blocked = next.sig_blocked;
+                proc.thread_pending = next.sig_pending;
+                proc.task.wait_deadline = next.wait_deadline;
                 proc.active_clear_tid = if (next.flags & 0x0020_0000) != 0 {
                     next.child_tidptr
                 } else {
@@ -3297,6 +3396,9 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             }
             if let Some(next) = proc.runnable.pop_front() {
                 proc.active_tid = next.tid;
+                proc.sig_blocked = next.sig_blocked;
+                proc.thread_pending = next.sig_pending;
+                proc.task.wait_deadline = next.wait_deadline;
                 proc.active_clear_tid = if (next.flags & 0x0020_0000) != 0 {
                     next.child_tidptr
                 } else {
@@ -3352,15 +3454,11 @@ fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
     match args.nr {
         SYS_WAIT4 => {
             let pid = args.a1 as i64 as i32 as i64;
-            tasks::prepare_wait(
-                args.nr,
-                if pid > 0 { pid } else { -1 },
-                args.a3 & WNOHANG != 0,
-            )
+            tasks::prepare_wait(args, if pid > 0 { pid } else { -1 }, args.a3 & WNOHANG != 0)
         }
         SYS_WAITID => {
             let want = if args.a1 == 1 { args.a2 as i64 } else { -1 };
-            tasks::prepare_wait(args.nr, want, args.a4 & WNOHANG != 0)
+            tasks::prepare_wait(args, want, args.a4 & WNOHANG != 0)
         }
         SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => {
             let (flags, ptr) = if args.nr == SYS_NANOSLEEP {
@@ -3368,21 +3466,44 @@ fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
             } else {
                 (args.a2, args.a3)
             };
-            if flags & 1 != 0 {
-                return None; // TIMER_ABSTIME: no wall clock to sleep against yet
+            // CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME share one clock.
+            if args.nr == SYS_CLOCK_NANOSLEEP && !matches!(args.a1, 0 | 1 | 7) {
+                return Some(SyscallAction::Return(-EINVAL));
             }
             let ns = match timespec_ns(ptr) {
                 Ok(ns) => ns,
                 Err(e) => return Some(SyscallAction::Return(e)),
             };
-            let d = tasks::with_session(|p, _| tasks::timed_wait(p, Some(ns)))?;
-            match d {
-                Err(()) | Ok(None) => Some(SyscallAction::Return(0)),
-                Ok(Some(d)) => Some(tasks::block_and_retry(
+            // Absolute CLOCK_REALTIME deadlines map onto the monotonic timeline.
+            let ns = if args.nr == SYS_CLOCK_NANOSLEEP
+                && args.a1 == crate::clock::CLOCK_REALTIME
+                && flags & crate::timedwait::TIMER_ABSTIME != 0
+            {
+                ns.saturating_sub(crate::clock::realtime_offset_ns())
+            } else {
+                ns
+            };
+            if flags & crate::timedwait::TIMER_ABSTIME != 0 {
+                let t = tasks::user_to_sched(crate::timedwait::sleep_deadline(flags, 0, ns));
+                let d = t.deadline().unwrap_or(0);
+                if t.expired(tasks::now_ns()) {
+                    return Some(SyscallAction::Return(0));
+                }
+                if let Some(a) = signal_interrupt(args, true) {
+                    return Some(a);
+                }
+                return Some(tasks::block_and_retry(
                     args.nr,
                     &[crate::runq::WaitOn::Sleep],
                     Some(d),
-                )),
+                ));
+            }
+            let d = tasks::with_session(|p, _| tasks::timed_wait(p, Some(ns)))?;
+            match d {
+                Err(()) | Ok(None) => Some(SyscallAction::Return(0)),
+                Ok(Some(d)) => Some(signal_interrupt(args, true).unwrap_or_else(|| {
+                    tasks::block_and_retry(args.nr, &[crate::runq::WaitOn::Sleep], Some(d))
+                })),
             }
         }
         _ => None,
@@ -3401,9 +3522,27 @@ fn blocking_epilogue(args: &SyscallArgs, action: SyscallAction) -> SyscallAction
         SYS_PPOLL => Some(if args.a3 == 0 {
             None
         } else {
+            // Linux validates the timeout before polling: bad -> EINVAL
+            // even when fds are ready.
             match timespec_ns(args.a3) {
                 Ok(ns) => Some(ns),
-                Err(_) => return action,
+                Err(e) => return SyscallAction::Return(e),
+            }
+        }),
+        SYS_PSELECT6 => Some(if args.a5 == 0 {
+            None
+        } else {
+            match timespec_ns(args.a5) {
+                Ok(ns) => Some(ns),
+                Err(e) => return SyscallAction::Return(e),
+            }
+        }),
+        SYS_SELECT => Some(if args.a5 == 0 {
+            None
+        } else {
+            match timeval_ns(args.a5) {
+                Ok(ns) => Some(ns),
+                Err(e) => return SyscallAction::Return(e),
             }
         }),
         _ => None,
@@ -3412,15 +3551,48 @@ fn blocking_epilogue(args: &SyscallArgs, action: SyscallAction) -> SyscallAction
         return action;
     };
     if ret != 0 || timeout == Some(0) {
-        if let Some(p) = CURRENT_PROC.lock().as_mut() {
-            p.task.wait_deadline = None;
-        }
+        let d = CURRENT_PROC
+            .lock()
+            .as_mut()
+            .and_then(|p| p.task.wait_deadline.take());
+        select_remaining(args, d);
         return action;
     }
     match tasks::with_session(|p, _| tasks::timed_wait(p, timeout)) {
-        Some(Ok(d)) => tasks::block_and_retry(args.nr, &[tasks::IO], d),
+        Some(Ok(d)) => signal_interrupt(args, d.is_some())
+            .unwrap_or_else(|| tasks::block_and_retry(args.nr, &[tasks::IO], d)),
+        Some(Err(())) => {
+            // Deadline passed with nothing ready: `select` reports 0 left.
+            select_remaining(args, Some(0));
+            action
+        }
         _ => action,
     }
+}
+
+/// Linux `select` writes the unslept time back into its `timeval`
+/// (`pselect6` leaves its timespec alone). `deadline` is the parked wait's
+/// deadline, or `None` when the call never slept.
+fn select_remaining(args: &SyscallArgs, deadline: Option<u64>) {
+    if args.nr != SYS_SELECT || args.a5 == 0 {
+        return;
+    }
+    let Some(d) = deadline else { return };
+    let left = d.saturating_sub(tasks::now_ns());
+    let (sec, usec) = crate::timedwait::ns_to_timeval(left);
+    let mut tv = [0u8; 16];
+    tv[..8].copy_from_slice(&sec.to_le_bytes());
+    tv[8..].copy_from_slice(&usec.to_le_bytes());
+    let _ = copy_out_current(args.a5, &tv);
+}
+
+fn timeval_ns(ptr: u64) -> Result<u64, i64> {
+    let mut tv = [0u8; 16];
+    copy_in_current(ptr, &mut tv)?;
+    crate::timedwait::timeval_ns(
+        i64::from_le_bytes(tv[..8].try_into().unwrap()),
+        i64::from_le_bytes(tv[8..].try_into().unwrap()),
+    )
 }
 
 /// Millisecond `int` timeout: negative means infinite.
@@ -3470,20 +3642,15 @@ fn default_terminates(sig: u64) -> bool {
 fn self_kill_terminates(args: &SyscallArgs) -> Option<i32> {
     let guard = CURRENT_PROC.lock();
     let proc = guard.as_ref()?;
-    let (target, sig) = if args.nr == SYS_KILL {
-        (args.a1 as i64 as i32, args.a2)
-    } else {
-        if args.a1 as i64 as i32 as i64 != proc.pid {
-            return None;
-        }
-        (args.a2 as i64 as i32, args.a3)
-    };
-    let own = target == 0 || target as i64 == proc.pid || target as u64 == proc.active_tid;
-    if !own || !(1..=64).contains(&sig) {
-        return None;
-    }
+    let (sig, tid) = signal_target(proc, args)?;
     let handler = proc.sigact[sig as usize - 1].handler;
-    let blocked = proc.sig_blocked & signal::sigbit(sig) != 0;
+    // A fatal default action kills the whole process unless the receiving
+    // thread (or, process-directed, every thread) blocks it.
+    let bit = signal::sigbit(sig);
+    let blocked = match tid {
+        Some(t) => proc.thread_blocked(t).is_some_and(|m| m & bit != 0),
+        None => proc.all_threads_block(bit),
+    };
     if sig == SIGKILL || (handler == signal::SIG_DFL && !blocked && default_terminates(sig)) {
         return Some(SIGNALED | sig as i32);
     }
@@ -3492,28 +3659,137 @@ fn self_kill_terminates(args: &SyscallArgs) -> Option<i32> {
 
 /// Queue a self-directed `kill`/`tgkill` that was not fatal. Delivery runs in
 /// `deliver_pending_signal` after the syscall returns 0.
-fn queue_self_signal(proc: &mut ProcessContext, args: &SyscallArgs) {
-    let (target, sig, code) = if args.nr == SYS_KILL {
-        (args.a1 as i64 as i32, args.a2, 0)
-    } else {
-        if args.a1 as i64 as i32 as i64 != proc.pid {
-            return;
-        }
-        (args.a2 as i64 as i32, args.a3, -6)
+fn queue_self_signal(proc: &mut ProcessContext, args: &SyscallArgs) -> i64 {
+    let tid_arg = match args.nr {
+        SYS_TKILL => Some(args.a1),
+        SYS_TGKILL => Some(args.a2),
+        _ => None,
     };
-    let own = target == 0 || target as i64 == proc.pid || target as u64 == proc.active_tid;
-    if !own || !(1..=64).contains(&sig) {
-        return;
+    let sig_arg = match args.nr {
+        SYS_KILL => args.a2,
+        SYS_TKILL => args.a2,
+        _ => args.a3,
+    };
+    if sig_arg > 64 {
+        return -EINVAL;
     }
+    if let Some(t) = tid_arg {
+        if t as i64 <= 0 || (args.nr == SYS_TGKILL && args.a1 as i64 <= 0) {
+            return -EINVAL;
+        }
+        if proc.thread_blocked(t).is_none() {
+            return -crate::proc::ESRCH;
+        }
+    }
+    let Some((sig, tid)) = signal_target(proc, args) else {
+        return 0;
+    };
     let h = proc.sigact[sig as usize - 1].handler;
     if h == signal::SIG_IGN || (h == signal::SIG_DFL && !default_terminates(sig)) {
-        return;
+        return 0;
     }
-    proc.sig_pending |= signal::sigbit(sig);
-    if code == 0 {
-        proc.sig_tkill &= !signal::sigbit(sig);
+    let bit = signal::sigbit(sig);
+    if tid.is_none() {
+        proc.sig_tkill &= !bit;
     } else {
-        proc.sig_tkill |= signal::sigbit(sig);
+        proc.sig_tkill |= bit;
+    }
+    proc.post_signal(sig, tid);
+    0
+}
+
+/// Resolve a `kill`/`tgkill`/`tkill` aimed at this process: the signal and,
+/// for thread-directed calls, the target tid. `None` when it targets another
+/// process, a foreign thread, or is signal 0 (existence probe).
+fn signal_target(proc: &ProcessContext, args: &SyscallArgs) -> Option<(u64, Option<u64>)> {
+    let (sig, tid) = match args.nr {
+        SYS_KILL => {
+            let target = args.a1 as i64 as i32;
+            if !(target == 0 || target as i64 == proc.pid) {
+                return None;
+            }
+            (args.a2, None)
+        }
+        SYS_TKILL => (args.a2, Some(args.a1)),
+        _ => {
+            if args.a1 as i64 as i32 as i64 != proc.pid {
+                return None;
+            }
+            (args.a3, Some(args.a2))
+        }
+    };
+    if !(1..=64).contains(&sig) {
+        return None;
+    }
+    proc.thread_blocked(tid.unwrap_or(proc.active_tid))?;
+    Some((sig, tid))
+}
+
+impl ProcessContext {
+    /// Signals the active thread can take now (process-wide or its own).
+    fn ready_signals(&self) -> u64 {
+        (self.sig_pending | self.thread_pending) & !self.sig_blocked
+    }
+
+    /// Blocked mask of thread `tid` in this process (`None`: no such thread).
+    fn thread_blocked(&self, tid: u64) -> Option<u64> {
+        if tid == self.active_tid {
+            return Some(self.sig_blocked);
+        }
+        self.runnable
+            .iter()
+            .chain(self.futex_parked.iter().map(|e| &e.2))
+            .find(|t| t.tid == tid)
+            .map(|t| t.sig_blocked)
+    }
+
+    fn all_threads_block(&self, bit: u64) -> bool {
+        self.sig_blocked & bit != 0
+            && self.runnable.iter().all(|t| t.sig_blocked & bit != 0)
+            && self.futex_parked.iter().all(|e| e.2.sig_blocked & bit != 0)
+    }
+
+    /// Make `sig` pending as Linux `complete_signal` does: a thread-directed
+    /// signal goes to that thread; a process-directed one stays shared and
+    /// wakes a thread that does not block it (the active one first). A
+    /// woken thread parked in `FUTEX_WAIT` re-issues the call, which then
+    /// sees the signal and returns `EINTR` or restarts after the handler.
+    fn post_signal(&mut self, sig: u64, tid: Option<u64>) {
+        let bit = signal::sigbit(sig);
+        match tid {
+            Some(t) if t != self.active_tid => {
+                if let Some(th) = self.runnable.iter_mut().find(|th| th.tid == t) {
+                    th.sig_pending |= bit;
+                } else if let Some(i) = self.futex_parked.iter().position(|e| e.2.tid == t) {
+                    self.futex_parked[i].2.sig_pending |= bit;
+                    self.unpark_for_signal(i);
+                }
+            }
+            Some(_) => self.thread_pending |= bit,
+            None => {
+                self.sig_pending |= bit;
+                let active_takes = self.sig_blocked & bit == 0;
+                let runnable_takes = self.runnable.iter().any(|t| t.sig_blocked & bit == 0);
+                if !active_takes && !runnable_takes {
+                    if let Some(i) = self
+                        .futex_parked
+                        .iter()
+                        .position(|e| e.2.sig_blocked & bit == 0)
+                    {
+                        self.unpark_for_signal(i);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Move a futex-parked sibling to the run list, rewound to re-issue its
+    /// `FUTEX_WAIT` so the signal check on entry ends or restarts the wait.
+    fn unpark_for_signal(&mut self, i: usize) {
+        let (_, _, mut t) = self.futex_parked.remove(i);
+        t.regs.rcx -= 2;
+        t.regs.rax = SYS_FUTEX;
+        self.runnable.push_back(t);
     }
 }
 
@@ -3527,23 +3803,162 @@ fn maybe_deliver_signal(ret: i64, action: &mut SyscallAction) {
     let pending = CURRENT_PROC
         .lock()
         .as_ref()
-        .is_some_and(|p| p.sig_pending & !p.sig_blocked != 0);
+        .is_some_and(|p| p.ready_signals() != 0);
     if pending {
-        deliver_pending_signal(ret, action);
+        deliver_pending_signal(ret, action, false);
+    }
+}
+
+const SIGALRM: u64 = 14;
+
+/// Raise SIGALRM once the process's `ITIMER_REAL` has expired.
+fn raise_alarm(p: &mut ProcessContext) {
+    if p.real_timer.deadline.is_none() || !p.real_timer.fire(tasks::now_ns()) {
+        return;
+    }
+    let h = p.sigact[SIGALRM as usize - 1].handler;
+    if h != signal::SIG_IGN {
+        p.sig_tkill &= !signal::sigbit(SIGALRM);
+        p.post_signal(SIGALRM, None);
+    }
+}
+
+/// A timed or blocking wait is about to sleep: if an unblocked signal is
+/// pending, end the wait the way Linux does once a handler runs (signal(7)):
+/// `-EINTR` (poll/select/epoll, timed futex, abstime sleeps), `-EINTR` with
+/// the unslept time in `*rem` (relative sleeps), or a transparent restart
+/// (untimed futex under SA_RESTART). `None` means block as usual.
+pub(super) fn signal_interrupt(args: &SyscallArgs, timed: bool) -> Option<SyscallAction> {
+    use crate::timedwait::{OnSignal, on_signal};
+    let mut guard = CURRENT_PROC.lock();
+    let proc = guard.as_mut()?;
+    raise_alarm(proc);
+    let ready = proc.ready_signals();
+    if ready == 0 {
+        return None;
+    }
+    let sig = ready.trailing_zeros() as usize + 1;
+    let act = proc.sigact[sig - 1];
+    let op = match args.nr {
+        SYS_FUTEX => args.a2,
+        SYS_CLOCK_NANOSLEEP => args.a2,
+        _ => 0,
+    };
+    let policy = if act.handler == signal::SIG_DFL {
+        OnSignal::Eintr // fatal: the process exits on delivery anyway
+    } else {
+        on_signal(args.nr, op, timed, act.flags & signal::SA_RESTART != 0)
+    };
+    let deadline = proc.task.wait_deadline.take();
+    drop(guard);
+    match policy {
+        OnSignal::Restart => {
+            let mut out = SyscallAction::Return(0);
+            deliver_pending_signal(args.nr as i64, &mut out, true);
+            Some(out)
+        }
+        OnSignal::Eintr => {
+            select_remaining(args, deadline);
+            Some(SyscallAction::Return(-crate::timedwait::EINTR))
+        }
+        OnSignal::EintrWithRemaining => {
+            let rem = if args.nr == SYS_NANOSLEEP {
+                args.a2
+            } else {
+                args.a4
+            };
+            if rem != 0 {
+                let left = deadline.map_or(0, |d| d.saturating_sub(tasks::now_ns()));
+                let (sec, nsec) = crate::timedwait::ns_to_timespec(left);
+                let mut ts = [0u8; 16];
+                ts[..8].copy_from_slice(&sec.to_le_bytes());
+                ts[8..].copy_from_slice(&nsec.to_le_bytes());
+                if copy_out_current(rem, &ts).is_err() {
+                    return Some(SyscallAction::Return(-EFAULT));
+                }
+            }
+            Some(SyscallAction::Return(-crate::timedwait::EINTR))
+        }
+    }
+}
+
+/// `alarm`, `setitimer`, `getitimer` on `ITIMER_REAL` (others are EINVAL).
+fn sys_itimer(args: &SyscallArgs) -> i64 {
+    const ITIMER_REAL: u64 = 0;
+    let now = tasks::now_ns();
+    let mut guard = CURRENT_PROC.lock();
+    let Some(proc) = guard.as_mut() else {
+        return -ENOSYS;
+    };
+    raise_alarm(proc);
+    let tv = |ns: u64| {
+        let (s, u) = crate::timedwait::ns_to_timeval(ns);
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&s.to_le_bytes());
+        b[8..].copy_from_slice(&u.to_le_bytes());
+        b
+    };
+    match args.nr {
+        SYS_ALARM => {
+            let ns = (args.a1 as u32 as u64).saturating_mul(crate::timedwait::NSEC_PER_SEC);
+            let (left, _) = proc.real_timer.set(now, ns, 0);
+            crate::timedwait::alarm_secs_left(left) as i64
+        }
+        SYS_GETITIMER | SYS_SETITIMER if args.a1 != ITIMER_REAL => -EINVAL,
+        SYS_GETITIMER => {
+            let mut out = [0u8; 32];
+            out[..16].copy_from_slice(&tv(proc.real_timer.interval));
+            out[16..].copy_from_slice(&tv(proc.real_timer.left(now)));
+            match proc.copy_out(args.a2, &out) {
+                Ok(()) => 0,
+                Err(_) => -EFAULT,
+            }
+        }
+        _ => {
+            let mut new = [0u8; 32];
+            if args.a2 != 0 && proc.copy_in(args.a2, &mut new).is_err() {
+                return -EFAULT;
+            }
+            let f = |b: &[u8]| {
+                crate::timedwait::timeval_ns(
+                    i64::from_le_bytes(b[..8].try_into().unwrap()),
+                    i64::from_le_bytes(b[8..16].try_into().unwrap()),
+                )
+            };
+            let (interval, value) = match (f(&new[..16]), f(&new[16..])) {
+                (Ok(i), Ok(v)) => (i, v),
+                _ => return -EINVAL,
+            };
+            let (left, old_int) = proc.real_timer.set(now, value, interval);
+            if args.a3 != 0 {
+                let mut out = [0u8; 32];
+                out[..16].copy_from_slice(&tv(old_int));
+                out[16..].copy_from_slice(&tv(left));
+                if proc.copy_out(args.a3, &out).is_err() {
+                    return -EFAULT;
+                }
+            }
+            0
+        }
     }
 }
 
 #[inline(never)]
-fn deliver_pending_signal(ret: i64, out: &mut SyscallAction) {
+fn deliver_pending_signal(ret: i64, out: &mut SyscallAction, rewind: bool) {
     let mut guard = CURRENT_PROC.lock();
     let Some(proc) = guard.as_mut() else { return };
-    let ready = proc.sig_pending & !proc.sig_blocked;
+    let ready = proc.ready_signals();
     if ready == 0 {
         return;
     }
     let sig = ready.trailing_zeros() as u64 + 1;
     let bit = signal::sigbit(sig);
-    proc.sig_pending &= !bit;
+    // Thread-directed instances are taken before the shared one.
+    if proc.thread_pending & bit != 0 {
+        proc.thread_pending &= !bit;
+    } else {
+        proc.sig_pending &= !bit;
+    }
     let act = proc.sigact[sig as usize - 1];
     let pid = proc.pid;
     if act.handler == signal::SIG_DFL {
@@ -3553,6 +3968,10 @@ fn deliver_pending_signal(ret: i64, out: &mut SyscallAction) {
     }
     let mut regs = hal::syscall::current_user_regs();
     regs.rax = ret as u64;
+    if rewind {
+        // SA_RESTART: sigreturn lands back on the `syscall` instruction.
+        regs.rcx -= 2;
+    }
     let (fp_img, fp_len) = regs.fx_state.to_sigframe();
     let (frame, fp) = signal::frame_layout(regs.rsp, fp_len as u64);
     let old_mask = proc.sig_blocked;
@@ -3666,6 +4085,9 @@ fn queue_clone_thread(
         let tid = proc.threads.spawn_thread(child_stack, tls);
         proc.runnable.push_back(SavedThread {
             tid,
+            wait_deadline: None,
+            sig_blocked: proc.sig_blocked,
+            sig_pending: 0,
             regs: child_regs,
             child_tidptr,
             flags,
@@ -3691,11 +4113,36 @@ fn path_ino(norm: &str) -> u64 {
     ino | 1
 }
 
-/// Monotonic stub clock shared by `clock_gettime`, `gettimeofday` and `time`.
+/// Monotonic clock shared by `clock_gettime`, `gettimeofday` and `time`:
+/// invariant-TSC nanoseconds (the same clock timed waits park against),
+/// offset so it starts at 1 s, and strictly increasing across calls.
 fn mono_ns() -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
-    static MONO_NS: AtomicU64 = AtomicU64::new(1_000_000_000);
-    MONO_NS.fetch_add(1_000, Ordering::Relaxed)
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = tasks::user_clock_ns();
+    let prev = LAST.fetch_max(now, Ordering::Relaxed);
+    if prev >= now {
+        LAST.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        now
+    }
+}
+
+/// Anchor `CLOCK_REALTIME` to `unix_ns` at the current monotonic instant
+/// (boot RTC seed and snapshot thaw resync).
+pub(crate) fn seed_realtime(unix_ns: u64) {
+    crate::clock::set_realtime(unix_ns, tasks::user_clock_ns());
+    crate::vdso::publish(tasks::USER_CLOCK_OFFSET);
+}
+
+/// Build the vDSO pages (once, before the first exec maps them).
+pub(crate) fn init_vdso() {
+    crate::vdso::init(tasks::USER_CLOCK_OFFSET);
+}
+
+/// `CLOCK_REALTIME`: the monotonic timeline plus the RTC-seeded wall offset.
+fn realtime_ns() -> u64 {
+    mono_ns().wrapping_add(crate::clock::realtime_offset_ns())
 }
 
 /// Read a NULL-terminated array of user-space C strings (for `execve` `argv`/`envp`).
@@ -3810,7 +4257,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
         }
     }
     child.sig_blocked = parent.sig_blocked;
-    child.sig_pending = parent.sig_pending;
+    child.sig_pending = parent.sig_pending | parent.thread_pending;
     child.sig_tkill = parent.sig_tkill;
     child.rng.reseed_on_fork();
     tasks::exec_replace(parent, child, child_pml4, loaded)
@@ -3819,6 +4266,108 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sib(tid: u64, blocked: u64) -> SavedThread {
+        SavedThread {
+            tid,
+            wait_deadline: None,
+            sig_blocked: blocked,
+            sig_pending: 0,
+            regs: hal::syscall::UserRegs {
+                rcx: 0x1002,
+                ..Default::default()
+            },
+            child_tidptr: 0,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn thread_directed_signal_wakes_parked_futex_waiter() {
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        p.futex_parked.push((0x5000, None, sib(11, 0)));
+        p.runnable.push_back(sib(12, 0));
+        p.post_signal(10, Some(11));
+        assert!(p.futex_parked.is_empty(), "woken out of FUTEX_WAIT");
+        let t = p.runnable.back().unwrap();
+        assert_eq!((t.tid, t.sig_pending), (11, signal::sigbit(10)));
+        assert_eq!(
+            (t.regs.rcx, t.regs.rax),
+            (0x1000, SYS_FUTEX),
+            "re-issues the wait"
+        );
+        assert_eq!(p.thread_pending | p.sig_pending, 0, "not the sender's");
+        // Runnable sibling: marked, not moved.
+        p.post_signal(12, Some(12));
+        assert_eq!(p.runnable.front().unwrap().sig_pending, signal::sigbit(12));
+        // Self-directed.
+        p.post_signal(14, Some(10));
+        assert_eq!(p.thread_pending, signal::sigbit(14));
+        assert_eq!(p.ready_signals(), signal::sigbit(14));
+    }
+
+    #[test]
+    fn process_signal_prefers_a_thread_that_does_not_block_it() {
+        let bit = signal::sigbit(10);
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        p.futex_parked.push((0x5000, None, sib(11, bit)));
+        p.futex_parked.push((0x6000, None, sib(12, 0)));
+        // Active thread takes it: no wakeups.
+        p.post_signal(10, None);
+        assert_eq!(p.futex_parked.len(), 2);
+        assert_eq!(p.ready_signals(), bit);
+        // Active blocks it: the parked thread that does not is woken.
+        p.sig_pending = 0;
+        p.sig_blocked = bit;
+        p.post_signal(10, None);
+        assert_eq!(p.sig_pending, bit, "stays process-wide");
+        assert_eq!(p.ready_signals(), 0);
+        assert_eq!(p.futex_parked.len(), 1);
+        assert_eq!(p.futex_parked[0].2.tid, 11);
+        assert_eq!(p.runnable.back().unwrap().tid, 12);
+        assert!(!p.all_threads_block(bit));
+        p.runnable.clear();
+        assert!(p.all_threads_block(bit));
+    }
+
+    #[test]
+    fn kill_family_targets() {
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        p.runnable.push_back(sib(11, 0));
+        let a = |nr, a1, a2, a3| SyscallArgs {
+            nr,
+            a1,
+            a2,
+            a3,
+            a4: 0,
+            a5: 0,
+            a6: 0,
+        };
+        assert_eq!(signal_target(&p, &a(SYS_KILL, 10, 10, 0)), Some((10, None)));
+        assert_eq!(signal_target(&p, &a(SYS_KILL, 0, 10, 0)), Some((10, None)));
+        assert_eq!(signal_target(&p, &a(SYS_KILL, 99, 10, 0)), None);
+        assert_eq!(
+            signal_target(&p, &a(SYS_TGKILL, 10, 11, 10)),
+            Some((10, Some(11)))
+        );
+        assert_eq!(
+            signal_target(&p, &a(SYS_TKILL, 11, 10, 0)),
+            Some((10, Some(11)))
+        );
+        assert_eq!(signal_target(&p, &a(SYS_TGKILL, 10, 11, 0)), None, "probe");
+        assert_eq!(
+            queue_self_signal(&mut p, &a(SYS_TGKILL, 10, 77, 10)),
+            -crate::proc::ESRCH
+        );
+        assert_eq!(queue_self_signal(&mut p, &a(SYS_TKILL, 11, 65, 0)), -EINVAL);
+        assert_eq!(queue_self_signal(&mut p, &a(SYS_TKILL, 0, 10, 0)), -EINVAL);
+        // Default-ignored (SIGCHLD) is dropped; caught SIGUSR1 is queued.
+        assert_eq!(queue_self_signal(&mut p, &a(SYS_TKILL, 11, 17, 0)), 0);
+        assert_eq!(p.runnable[0].sig_pending, 0);
+        p.sigact[9].handler = 0x4000;
+        assert_eq!(queue_self_signal(&mut p, &a(SYS_TKILL, 11, 10, 0)), 0);
+        assert_eq!(p.runnable[0].sig_pending, signal::sigbit(10));
+    }
 
     #[test]
     fn stdin_is_eof_and_open_reuses_closed_standard_descriptor() {

@@ -582,8 +582,23 @@ pub(crate) mod x86_64 {
 
     /// Arm the periodic LAPIC timer (divide 16, `initial_count` bus ticks,
     /// vector 0x20). Ticks that interrupt Ring 3 run the preemption hook.
+    /// APIC id + 1 of the CPU whose LAPIC timer is armed (0 = none). The
+    /// LAPIC is per-CPU, so only that CPU may HLT waiting for a tick.
+    pub(super) static TIMER_ARMED: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+
+    pub(super) fn apic_id(base: u64) -> u32 {
+        let raw = crate::lapic::read(base, 0x20);
+        if crate::lapic::is_x2apic() {
+            raw
+        } else {
+            raw >> 24
+        }
+    }
+
     pub fn start_preempt_timer(lapic_addr: u64, initial_count: u32) {
         LAPIC_BASE.store(lapic_addr, Ordering::Relaxed);
+        TIMER_ARMED.store(apic_id(lapic_addr) + 1, Ordering::Release);
         crate::lapic::detect();
         use crate::lapic;
         // SAFETY: masking the legacy PIC is idempotent port I/O.
@@ -599,6 +614,7 @@ pub(crate) mod x86_64 {
 
     /// Mask the LAPIC timer and return the total tick count.
     pub fn stop_preempt_timer() -> u64 {
+        TIMER_ARMED.store(0, Ordering::Release);
         let base = LAPIC_BASE.load(Ordering::Relaxed);
         crate::lapic::write(base, 0x320, 1 << 16);
         crate::lapic::write(base, 0x380, 0);
@@ -704,6 +720,30 @@ pub fn set_kernel_tick_hook(hook: Option<fn()>) {
     );
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = hook;
+}
+
+/// Idle the CPU until the next interrupt (`sti; hlt; cli`) when the periodic
+/// preemption timer is armed, so the wait is bounded by one tick. Returns
+/// `false` without halting when no timer is armed (the caller must spin).
+/// Called from syscall context; the Ring 0 tick path only acks and runs the
+/// kernel tick hook, never switching tasks.
+pub fn idle_until_interrupt() -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        use core::sync::atomic::Ordering;
+        let armed = x86_64::TIMER_ARMED.load(Ordering::Acquire);
+        let base = x86_64::LAPIC_BASE.load(Ordering::Relaxed);
+        if armed == 0 || x86_64::apic_id(base) + 1 != armed {
+            return false;
+        }
+        // SAFETY: the IDT has a Ring 0 LAPIC timer path that acks and returns;
+        // `sti; hlt` is atomic w.r.t. the interrupt window, and `cli`
+        // restores the syscall path's IF=0 invariant before returning.
+        unsafe { core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+        true
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    false
 }
 
 /// LAPIC MMIO base recorded by the last timer setup (0xFEE0_0000 default).

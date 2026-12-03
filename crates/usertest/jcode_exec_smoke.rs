@@ -20,7 +20,13 @@ fn main() {
         assert!(st.success(), "build command failed: {st}");
     }
     let ver = Command::new(bin).arg("--version").output().expect("spawn jcode --version");
-    assert!(ver.status.success(), "jcode --version failed");
+    assert!(
+        ver.status.success(),
+        "jcode --version failed: {} stdout={:?} stderr={:?}",
+        ver.status,
+        String::from_utf8_lossy(&ver.stdout),
+        String::from_utf8_lossy(&ver.stderr)
+    );
     let ver = String::from_utf8_lossy(&ver.stdout).trim().to_string();
     assert!(ver.starts_with("jcode"), "unexpected version output: {ver}");
 

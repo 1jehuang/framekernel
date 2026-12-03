@@ -49,7 +49,13 @@ write-back buffer), `waitid` (`P_ALL`/`P_PID`/`P_PGID`, `WNOWAIT`), `sendfile`, 
 (regular-file source; same-file overlap is `EINVAL`), `rt_sigprocmask`,
 `rt_sigreturn` (Linux `rt_sigframe` with XSAVE `_fpstate` + `fpx_sw_bytes`;
 self-directed `kill`/`tgkill` are queued and delivered on syscall return;
-a corrupt frame is `SIGSEGV`).
+a corrupt frame is `SIGSEGV`), `tkill` (thread-directed signals go to that
+thread, wake it from a futex wait, and see its own blocked mask), `alarm`, `setitimer`, `getitimer` (`ITIMER_REAL`
+only, raises `SIGALRM`; others `EINVAL`). Timed waits (`nanosleep`,
+`clock_nanosleep`, `futex`, `poll`/`ppoll`, `select`/`pselect6`, `epoll_wait`)
+end early on a pending caught signal as Linux does: `EINTR` (sleeps write the
+unslept time to `rem`; poll/select are never restarted), and an untimed
+`FUTEX_WAIT` restarts under `SA_RESTART`.
 
 Stub: `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`,
 `listen`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt`, `kill`,

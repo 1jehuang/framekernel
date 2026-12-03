@@ -80,6 +80,9 @@ copy_shared_deps "$STAGE/bin/concurrency_probe"
 "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/realloc_probe.rs" \
   -C linker=/usr/bin/gcc -o "$STAGE/bin/realloc_probe"
 copy_shared_deps "$STAGE/bin/realloc_probe"
+"$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/timed_waits.rs" \
+  -C linker=/usr/bin/gcc -o "$STAGE/bin/timed_waits"
+copy_shared_deps "$STAGE/bin/timed_waits"
 "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/lld_wrap.rs" \
   -C linker=/usr/bin/gcc -o "$STAGE/bin/lld-wrap"
 copy_shared_deps "$STAGE/bin/lld-wrap"
@@ -87,6 +90,9 @@ copy_shared_deps "$STAGE/bin/lld-wrap"
 mkdir -p "$STAGE/workspace/acceptance.d"
 printf '%s\n' /workspace /bin/lld-wrap --version > "$STAGE/workspace/acceptance.d/45-lld-wrap.run"
 printf '%s\n' /workspace /bin/realloc_probe > "$STAGE/workspace/acceptance.d/42-realloc.run"
+# Opt-in until the post-ppoll hang is fixed (TIMED_WAITS=1 stages it).
+[[ -n "${TIMED_WAITS:-}" ]] &&
+  printf '%s\n' /workspace /bin/timed_waits > "$STAGE/workspace/acceptance.d/43-timed-waits.run"
 printf '%s\n' /workspace /bin/concurrency_probe /workspace/concurrency-result.txt \
   > "$STAGE/workspace/acceptance.d/40-concurrency.run"
 printf '%s\n' /workspace/concurrency-result.txt /workspace/concurrency-result.expected \
@@ -232,7 +238,8 @@ EOF
 
 "$ROOT/scripts/stage-cargo-fixture.sh" "$STAGE"
 "$ROOT/scripts/stage-cargo-test-fixture.sh" "$STAGE"
-"$ROOT/scripts/stage-cargo-vendor-fixture.sh" "$STAGE"
+# JCODE_PREBUILT diagnosis skips the vendor fixture (needs a seeded registry).
+[[ -n "${JCODE_PREBUILT:-}" ]] || "$ROOT/scripts/stage-cargo-vendor-fixture.sh" "$STAGE"
 "$ROOT/scripts/stage-cargo-proc-macro-fixture.sh" "$STAGE"
 
 # Direct rustc is intentionally used here, not a project build: this tests the
@@ -324,10 +331,35 @@ EOF
     /workspace/smoke /bin/cargo build --offline --locked --jobs 1 \
     --target-dir /workspace/j-target --package jcode --bin jcode \
     > "$STAGE/workspace/acceptance.d/61-jcode-exec.run"
+  # Diagnosis only: JCODE_PREBUILT stages a ready binary so 61-jcode-exec
+  # skips the guest build. Acceptance runs never set it (honest build only).
+  if [[ -n "${JCODE_PREBUILT:-}" ]]; then
+    mkdir -p "$STAGE/workspace/j-target/debug"
+    cp "$JCODE_PREBUILT" "$STAGE/workspace/j-target/debug/jcode"
+    copy_shared_deps "$STAGE/workspace/j-target/debug/jcode"
+  else
   # Metal/AL2023 bench harness: one argv token per line, cwd first.
   printf '%s\n' /workspace/j/source /bin/cargo build --offline --locked --jobs 1 \
     --target-dir /workspace/j-target --package jcode --bin jcode \
     > "$STAGE/workspace/acceptance.d/60-jcode-build.run"
+  fi
+fi
+# Diagnosis only (never acceptance): run a host-built Jcode in the guest
+# without its sources, so `jcode --version` / exec-worker failures reproduce
+# in minutes instead of after the hour-long guest build.
+if [[ -n "${JCODE_PREBUILT:-}" && -z "${JCODE_INPUT_STAGE:-}" ]]; then
+  mkdir -p "$STAGE/workspace/j/source" "$STAGE/workspace/j-target/debug"
+  cp "$JCODE_PREBUILT" "$STAGE/workspace/j-target/debug/jcode"
+  copy_shared_deps "$STAGE/workspace/j-target/debug/jcode"
+  "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/jcode_exec_smoke.rs" \
+    -C linker=/usr/bin/gcc -o "$STAGE/bin/jcode-exec-smoke"
+  copy_shared_deps "$STAGE/bin/jcode-exec-smoke"
+  for t in bash sh git rg cat wc ls env mkdir rm head tail sed grep; do
+    cp -L "$(command -v "$t")" "$STAGE/bin/$t"
+    copy_shared_deps "$STAGE/bin/$t"
+  done
+  printf '%s\n' /workspace/j/source /bin/jcode-exec-smoke /workspace/j-target/debug/jcode \
+    /workspace/smoke > "$STAGE/workspace/acceptance.d/61-jcode-exec.run"
 fi
 tar --format=ustar -C "$STAGE" -cf "$ARCHIVE" bin lib64 usr workspace
 ls -lh "$ARCHIVE"

@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -354,6 +355,50 @@ int main(void) {
         int st;
         CHECK(waitpid(c, &st, 0) == c && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
         signal(SIGUSR1, SIG_DFL);
+    }
+
+    // Clocks: vDSO present; vDSO and syscall agree; per-id semantics.
+    {
+        CHECK(getauxval(AT_SYSINFO_EHDR) != 0);
+        struct timespec a, b, s, r, res;
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &a) == 0);               /* vDSO */
+        CHECK(syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &s) == 0);  /* kernel */
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &b) == 0);
+        long long na = a.tv_sec * 1000000000LL + a.tv_nsec;
+        long long ns = s.tv_sec * 1000000000LL + s.tv_nsec;
+        long long nb = b.tv_sec * 1000000000LL + b.tv_nsec;
+        CHECK(na <= ns && ns <= nb && nb - na < 1000000000LL);
+        CHECK(a.tv_nsec >= 0 && a.tv_nsec < 1000000000L);
+        for (int i = 0; i < 1000; i++) {
+            CHECK(clock_gettime(CLOCK_MONOTONIC, &b) == 0);
+            long long n = b.tv_sec * 1000000000LL + b.tv_nsec;
+            CHECK(n >= nb);
+            nb = n;
+        }
+        CHECK(clock_gettime(CLOCK_REALTIME, &r) == 0);
+        CHECK(r.tv_sec > 1700000000);  /* RTC-seeded wall clock, not boot time */
+        struct timeval tv;
+        CHECK(gettimeofday(&tv, NULL) == 0 && tv.tv_usec >= 0 && tv.tv_usec < 1000000);
+        CHECK(tv.tv_sec >= r.tv_sec && tv.tv_sec - r.tv_sec < 5);
+        time_t tt = time(NULL);
+        CHECK(tt >= tv.tv_sec && tt - tv.tv_sec < 5);
+        CHECK(clock_gettime(CLOCK_BOOTTIME, &b) == 0 && clock_gettime(CLOCK_MONOTONIC_RAW, &b) == 0);
+        CHECK(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &b) == 0);
+        CHECK(clock_gettime((clockid_t)12, &b) == -1 && errno == EINVAL);
+        CHECK(raw_err(syscall(SYS_clock_gettime, 12, &b)) == -EINVAL);
+        CHECK(raw_err(syscall(SYS_clock_getres, 12, &res)) == -EINVAL);
+        CHECK(clock_getres(CLOCK_MONOTONIC, &res) == 0 && res.tv_sec == 0 && res.tv_nsec == 1);
+        CHECK(clock_getres(CLOCK_MONOTONIC_COARSE, &res) == 0 && res.tv_nsec >= 1000000);
+        struct timeval ktv;
+        CHECK(syscall(SYS_gettimeofday, &ktv, NULL) == 0 && ktv.tv_usec < 1000000);
+        CHECK(ktv.tv_sec >= tv.tv_sec && ktv.tv_sec - tv.tv_sec < 5);
+        /* Absolute CLOCK_REALTIME sleep wakes at the wall deadline. */
+        CHECK(clock_gettime(CLOCK_REALTIME, &r) == 0);
+        r.tv_nsec += 2000000;
+        if (r.tv_nsec >= 1000000000L) { r.tv_sec++; r.tv_nsec -= 1000000000L; }
+        CHECK(clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &r, NULL) == 0);
+        CHECK(clock_gettime(CLOCK_REALTIME, &s) == 0);
+        CHECK(s.tv_sec > r.tv_sec || (s.tv_sec == r.tv_sec && s.tv_nsec >= r.tv_nsec));
     }
 
     printf("syscall_accept: PASS\n");

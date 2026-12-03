@@ -127,6 +127,9 @@ pub const SUPPORTED: &[Supported] = &[
     m(32, "dup"),
     l(33, "dup2", "dup3"),
     ms(35, "nanosleep"),
+    m(36, "getitimer"),
+    m(37, "alarm"),
+    m(38, "setitimer"),
     m(39, "getpid"),
     m(40, "sendfile"),
     m(41, "socket"),
@@ -192,6 +195,7 @@ pub const SUPPORTED: &[Supported] = &[
     m(158, "arch_prctl"),
     ls(160, "setrlimit", "prlimit64"),
     m(186, "gettid"),
+    ms(200, "tkill"),
     l(201, "time", "clock_gettime"),
     m(202, "futex"),
     m(204, "sched_getaffinity"),
@@ -237,7 +241,7 @@ pub const SUPPORTED: &[Supported] = &[
 /// Supported syscalls whose primary path is intercepted by `linux_abi::handle_syscall`
 /// before `ProcessContext::dispatch` (process creation needs the global scheduler).
 /// `dispatch` alone returns `-ENOSYS` for them, so the dispatch sweep skips them.
-pub const INTERCEPTED_BEFORE_DISPATCH: &[u64] = &[15, 57, 58];
+pub const INTERCEPTED_BEFORE_DISPATCH: &[u64] = &[15, 36, 37, 38, 57, 58];
 
 /// High-risk / host-control Linux x86_64 syscalls that MUST remain denied.
 pub const DENIED_SYSCALLS: &[u64] = &[

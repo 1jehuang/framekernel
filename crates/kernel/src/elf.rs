@@ -381,10 +381,7 @@ fn load_elf64_shared<I: Image + ?Sized>(
     if let Some(ehdr) = crate::vdso::map_current() {
         words.extend_from_slice(&[33, ehdr]);
     }
-    words.extend_from_slice(&[
-        0,
-        0,
-    ]);
+    words.extend_from_slice(&[0, 0]);
     // Ensure final RSP is 16-byte aligned per System V AMD64 ABI.
     let mut user_rsp = sp - (words.len() as u64 * 8);
     if (user_rsp & 0xF) != 0 {

@@ -7,7 +7,6 @@ pub mod arena;
 pub mod bench;
 pub mod cas;
 pub mod clock;
-pub mod vdso;
 pub mod control_plane;
 mod elf;
 pub mod filedata;
@@ -27,6 +26,8 @@ pub mod stats;
 pub mod syscall_policy;
 pub mod tarfs;
 pub mod thread;
+pub mod timedwait;
+pub mod vdso;
 pub mod vfs;
 
 #[cfg(test)]
@@ -46,7 +47,7 @@ const WORKLOAD_BENCH_REPEATS: usize = if cfg!(feature = "workload-bench") {
 };
 
 /// Report a failed workload sample as a structured acceptance failure
-/// (parsed by run-qemu-rustc.sh) and fail the run, instead of panicking.
+/// (one greppable `[acceptance] FAIL` line) and fail the run, not a panic.
 #[cfg(any(target_os = "uefi", target_os = "none"))]
 fn acceptance_fail(what: &str, sample: usize, status: i32) -> ! {
     kprintln!("[acceptance] FAIL {what} sample={sample} status={status}");
@@ -788,6 +789,25 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     let pml4 = hal::paging::init();
     hal::paging::selftest().expect("4-level paging selftest failed");
     kprintln!("[rust-kernel] 4-level paging ok: PML4 @ {pml4:#x} (W^X enforced)");
+    // vDSO + vvar clock page (mapped into every exec; AT_SYSINFO_EHDR).
+    linux_abi::init_vdso();
+    // CLOCK_REALTIME: seed from the CMOS RTC (century register 0x32).
+    match hal::rtc::read(0x32).and_then(|t| {
+        clock::unix_seconds(
+            t.year as i64,
+            t.month as u32,
+            t.day as u32,
+            t.hour as u32,
+            t.min as u32,
+            t.sec as u32,
+        )
+    }) {
+        Some(secs) => {
+            linux_abi::seed_realtime(secs * 1_000_000_000);
+            kprintln!("[clock] realtime seeded from rtc unix={}", secs);
+        }
+        None => kprintln!("[clock] rtc unavailable; realtime=monotonic"),
+    }
     #[cfg(feature = "stack-guard-test-boot")]
     {
         kprintln!("[stack-guard-test] overflowing the BSP boot stack");
