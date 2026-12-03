@@ -820,6 +820,38 @@ int main(void) {
     }
 
     {
+        /* PROT_NONE: no access from userspace (SIGSEGV) or usercopy (EFAULT),
+         * and mprotect to RW makes the untouched pages usable. */
+        unsigned char *g = mmap(NULL, 12288, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(g != MAP_FAILED);
+        int pfd[2];
+        CHECK(pipe(pfd) == 0);
+        CHECK(raw_err(write(pfd[1], g, 16)) == -EFAULT);
+        CHECK(write(pfd[1], "protnone-ok", 11) == 11);
+        CHECK(raw_err(syscall(SYS_getcwd, g + 4096, 64)) == -EFAULT);
+        for (int k = 0; k < 2; k++) {
+            pid_t c = fork();
+            if (c == 0) {
+                if (k == 0) (void)*(volatile unsigned char *)g;
+                else *(volatile unsigned char *)(g + 4096) = 1;
+                _exit(7);
+            }
+            int st;
+            CHECK(waitpid(c, &st, 0) == c && WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+        }
+        CHECK(mprotect(g, 12288, PROT_READ | PROT_WRITE) == 0);
+        CHECK(read(pfd[0], g + 4096, 11) == 11 && memcmp(g + 4096, "protnone-ok", 11) == 0);
+        CHECK(g[0] == 0);
+        /* mprotect(PROT_NONE) on a still-untouched page also denies access.
+         * (Already-present pages stay readable: see P0-VERIFICATION P0.4.) */
+        CHECK(mprotect(g + 8192, 4096, PROT_NONE) == 0);
+        CHECK(raw_err(write(pfd[1], g + 8192, 1)) == -EFAULT);
+        close(pfd[0]);
+        close(pfd[1]);
+        CHECK(munmap(g, 12288) == 0);
+    }
+
+    {
         unsigned a1, b1, c1, d1;
         __cpuid(1, a1, b1, c1, d1);
         sig_avx = (c1 & (1u << 28)) && (c1 & (1u << 27));

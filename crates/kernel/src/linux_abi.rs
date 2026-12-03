@@ -312,6 +312,9 @@ enum FdEntry {
     Reset,
 }
 
+/// VMA protection for `PROT_NONE`: no present bit, so no fault path maps it.
+const PROT_NONE_FLAGS: PageFlags = PageFlags(0);
+
 /// Virtual Memory Area for demand-paged `mmap` (O(1) map, 4 KiB lazy `#PF` fault-in).
 #[derive(Clone)]
 struct Vma {
@@ -1755,7 +1758,10 @@ impl ProcessContext {
         };
 
         // Enforce W^X: never map both writable and executable.
-        let page_flags = if (prot & PROT_EXEC) != 0 && (prot & PROT_WRITE) == 0 {
+        // PROT_NONE: a VMA with no hardware flags; resolve_fault denies it.
+        let page_flags = if prot == 0 {
+            PROT_NONE_FLAGS
+        } else if (prot & PROT_EXEC) != 0 && (prot & PROT_WRITE) == 0 {
             PageFlags::USER_RX
         } else if prot == 1 && !is_anon {
             PageFlags::USER_RO
@@ -1821,7 +1827,9 @@ impl ProcessContext {
         }
         // PROT_READ/PROT_NONE stay read-only: mapping them writable broke
         // CAS sharing (an eager 4 KiB copy per shared page, e.g. ld.so RELRO).
-        let new_flags = if (prot & PROT_EXEC) != 0 && (prot & PROT_WRITE) == 0 {
+        let new_flags = if prot == 0 {
+            PROT_NONE_FLAGS
+        } else if (prot & PROT_EXEC) != 0 && (prot & PROT_WRITE) == 0 {
             PageFlags::USER_RX
         } else if prot & PROT_WRITE == 0 {
             PageFlags::USER_RO
@@ -1830,10 +1838,17 @@ impl ProcessContext {
         };
         let start = addr & !(PAGE_SIZE - 1);
         let end = (addr.saturating_add(len).saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
+        // PROT_NONE: present leaves keep their frame but become read-only
+        // (there is no non-present-with-frame PTE encoding yet). Never pass
+        // flags without FLAG_USER: that would install a supervisor leaf.
         paging::protect_range(
             start,
             (end - start) / PAGE_SIZE,
-            new_flags,
+            if prot == 0 {
+                PageFlags::USER_RO
+            } else {
+                new_flags
+            },
             |page, frame| {
                 // Break sharing: never make a cross-tenant cache frame writable.
                 if let Some(private) = mm::alloc_frame() {
@@ -3714,6 +3729,10 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
         return (false, Fault::Failed);
     };
     let page = cr2 & !(PAGE_SIZE - 1);
+    if vma.flags.0 & paging::FLAG_PRESENT == 0 {
+        // PROT_NONE: never demand-map (SIGSEGV for user, EFAULT for usercopy).
+        return (false, Fault::Failed);
+    }
     if proc.isolated_fork_child() {
         let ok = ProcessContext::private_fork_fault(page, vma);
         if !ok && diag {

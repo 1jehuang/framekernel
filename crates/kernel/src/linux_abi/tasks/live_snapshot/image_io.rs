@@ -62,7 +62,11 @@ const REG_WORDS: usize = 20;
 const STATE_WORDS: usize = 6;
 
 fn prot_of(f: PageFlags) -> u64 {
-    if f.0 & paging::FLAG_WRITABLE != 0 {
+    // PROT_NONE (no present bit) must never round-trip as executable. The
+    // image format has no PROT_NONE code yet, so it restores read-only.
+    if f.0 & paging::FLAG_PRESENT == 0 {
+        PROT_RO
+    } else if f.0 & paging::FLAG_WRITABLE != 0 {
         PROT_RW
     } else if f.0 & paging::FLAG_NO_EXECUTE == 0 {
         PROT_RX
