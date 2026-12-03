@@ -673,15 +673,34 @@ impl LocalSocket {
 #[derive(Clone, Default)]
 struct FileOff(Arc<FilePos>);
 
-#[derive(Default)]
 struct FilePos {
     off: core::sync::atomic::AtomicUsize,
     append: core::sync::atomic::AtomicBool,
     /// `O_ACCMODE` + 1 as opened (0 = unknown: derive from `writable`).
     acc: core::sync::atomic::AtomicU8,
+    /// Keeps the open inode (and an unlinked file's data) alive while any
+    /// fd shares this description.
+    /// Set once (open, thaw or image import).
+    hold: SpinLock<Option<Arc<crate::vfs::OpenToken>>>,
+}
+
+impl Default for FilePos {
+    fn default() -> Self {
+        Self {
+            off: Default::default(),
+            append: Default::default(),
+            acc: Default::default(),
+            hold: SpinLock::new(None),
+        }
+    }
 }
 
 impl FileOff {
+    /// Attach the inode liveness token (the first one wins: every fd
+    /// sharing this description names the same inode).
+    fn hold(&self, tok: Arc<crate::vfs::OpenToken>) {
+        self.0.hold.lock().get_or_insert(tok);
+    }
     fn new(off: usize) -> Self {
         let f = Self::default();
         f.set(off);
@@ -1212,12 +1231,15 @@ impl ProcessContext {
                         path,
                         offset,
                         writable,
-                    } => FdEntry::File {
-                        path,
-                        offset: files
+                    } => {
+                        let offset = files
                             .entry(Arc::as_ptr(&offset.0) as usize)
                             .or_insert_with(|| {
-                                let n = FileOff::new(offset.get());
+                                let mut n = FileOff::new(offset.get());
+                                // Its inode stays alive in the clones' namespace.
+                                if let Some(t) = proc.vfs.rehold(&path) {
+                                    n.hold(t);
+                                }
                                 n.set_append(offset.append());
                                 n.0.acc.store(
                                     offset.0.acc.load(core::sync::atomic::Ordering::Relaxed),
@@ -1225,9 +1247,13 @@ impl ProcessContext {
                                 );
                                 n
                             })
-                            .clone(),
-                        writable,
-                    },
+                            .clone();
+                        FdEntry::File {
+                            path,
+                            offset,
+                            writable,
+                        }
+                    }
                     other => other,
                 });
             }
@@ -1383,9 +1409,21 @@ impl ProcessContext {
                 return Err(-20);
             }
         }
-        let offset = FileOff::new(0);
+        let mut offset = FileOff::new(0);
         offset.set_append(flags & O_APPEND_FLAG != 0);
         offset.set_acc(flags);
+        // A regular VFS file is named by identity (handle key), so the fd
+        // survives rename and unlink of the path it was opened by.
+        let special = ["/proc/", "/sys/", "/dev/"]
+            .iter()
+            .any(|p| norm.starts_with(p));
+        let norm = match (!special).then(|| self.vfs.open_handle(&norm)).flatten() {
+            Some((key, tok)) => {
+                offset.hold(tok);
+                key
+            }
+            None => norm,
+        };
         let fd = self.alloc_fd(FdEntry::File {
             path: norm,
             offset,
@@ -2783,7 +2821,8 @@ impl ProcessContext {
                 return -EBADF;
             };
             match self.file_data("/", path) {
-                Ok(d) => (Some(d), Some(Arc::from(path.as_str()))),
+                // VMAs (maps, images) record the name, not the fd handle.
+                Ok(d) => (Some(d), Some(Arc::from(self.fd_name(path).0.as_str()))),
                 Err(e) => return e.to_errno(),
             }
         } else {
@@ -3320,7 +3359,14 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let fd_link = self.proc_fd_target(&path);
+        let fd_link = self.proc_fd_target(&path).map(|t| {
+            let (name, deleted) = self.fd_name(&t);
+            if deleted {
+                alloc::format!("{name} (deleted)")
+            } else {
+                name
+            }
+        });
         if path == "/proc/self/exe" || fd_link.is_some() {
             let target = fd_link.as_deref().unwrap_or(&self.exe).as_bytes();
             let n = target.len().min(bufsiz);
@@ -5075,6 +5121,17 @@ impl ProcessContext {
             }
             _ => -EINVAL,
         }
+    }
+
+    /// User-visible name of an fd path (a handle key shows its current
+    /// name), and whether the file has been unlinked.
+    fn fd_name(&self, path: &str) -> (String, bool) {
+        if path.starts_with(crate::vfs::HANDLE_PREFIX) {
+            if let Some(n) = self.vfs.handle_name(path) {
+                return n;
+            }
+        }
+        (String::from(path), false)
     }
 
     fn fd_path(&self, fd: usize) -> Option<String> {

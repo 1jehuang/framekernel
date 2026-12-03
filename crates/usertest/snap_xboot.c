@@ -7,6 +7,11 @@
  * new boot's uptime) and that CLOCK_REALTIME moved forward, then exits 42.
  * With /xboot/expect_reject present, IMPORT must fail instead (different or
  * refused host key: the image must not verify).
+ *
+ * Open-file identity: an fd on an unlinked file (an orphan) is frozen with
+ * its bytes. Boot 1 also thaws locally; on both thaws the clone must read
+ * the frozen bytes (not a later write by the live process), see nlink 0
+ * and a "(deleted)" /proc/self/fd link.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -14,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -42,6 +48,26 @@ static long long ns(int clk) {
 
 static volatile unsigned long canary;
 static long long frozen_mono, frozen_real;
+static int orphan_fd = -1;
+#define ORPHAN_LEN 9000
+static unsigned char orphan_byte(int i) { return (unsigned char)(i * 7 + 3); }
+
+static int orphan_ok(void) {
+    static unsigned char b[ORPHAN_LEN + 16];
+    struct stat st;
+    if (fstat(orphan_fd, &st) != 0 || st.st_nlink != 0 || st.st_size != ORPHAN_LEN) return 0;
+    if (pread(orphan_fd, b, sizeof b, 0) != ORPHAN_LEN) return 0;
+    for (int i = 0; i < ORPHAN_LEN; i++)
+        if (b[i] != orphan_byte(i)) return 0;
+    char lk[64], tgt[256];
+    snprintf(lk, sizeof lk, "/proc/self/fd/%d", orphan_fd);
+    ssize_t n = readlink(lk, tgt, sizeof tgt - 1);
+    if (n < 0) return 0;
+    tgt[n] = 0;
+    if (strcmp(tgt, "/tmp/xorphan (deleted)") != 0) return 0;
+    /* still a writable file */
+    return pwrite(orphan_fd, "Z", 1, 0) == 1 && pread(orphan_fd, b, 1, 0) == 1 && b[0] == 'Z';
+}
 
 static int clone_body(void) {
     long long m = ns(CLOCK_MONOTONIC), r = ns(CLOCK_REALTIME);
@@ -49,6 +75,7 @@ static int clone_body(void) {
     /* thaw resumes the frozen view: a little later, never the new uptime */
     bad |= (m < frozen_mono || m > frozen_mono + 2000000000LL) << 1;
     bad |= (r < frozen_real) << 2;
+    bad |= !orphan_ok() << 3;
     if (bad) fprintf(stderr, "clone bad=%d mono %lld->%lld real %lld->%lld\n", bad, frozen_mono, m, frozen_real, r);
     _exit(bad ? 100 + bad : 42);
 }
@@ -57,9 +84,25 @@ static int export_stage(int sc) {
     canary = 0x5eedf00dUL;
     frozen_mono = ns(CLOCK_MONOTONIC);
     frozen_real = ns(CLOCK_REALTIME);
+    static unsigned char pat[ORPHAN_LEN];
+    for (int i = 0; i < ORPHAN_LEN; i++) pat[i] = orphan_byte(i);
+    orphan_fd = open("/tmp/xorphan", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(orphan_fd >= 0);
+    CHECK(write(orphan_fd, pat, ORPHAN_LEN) == ORPHAN_LEN);
+    CHECK(unlink("/tmp/xorphan") == 0);
     long id = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
     if (id == 0) clone_body();
     CHECK(id > 0);
+    /* The live process changes its copy; the snapshot must not see it. */
+    CHECK(pwrite(orphan_fd, "LIVE", 4, 0) == 4);
+    int st;
+    long c = syscall(SYS_ioctl, sc, RK_THAW, id);
+    CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st));
+    if (WEXITSTATUS(st) != 42) fprintf(stderr, "local clone exit %d\n", WEXITSTATUS(st));
+    CHECK(WEXITSTATUS(st) == 42);
+    char four[4];
+    CHECK(pread(orphan_fd, four, 4, 0) == 4 && memcmp(four, "LIVE", 4) == 0);
+    printf("XBOOT-LOCAL-THAWED\n");
     size_t cap = 64 << 20;
     unsigned char *img = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(img != MAP_FAILED);

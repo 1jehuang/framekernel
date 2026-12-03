@@ -1382,19 +1382,24 @@ static int t_unlink_quota(void) {
     mkpath(a, "uq");
     unlink(a);
     memset(blk, 'q', sizeof blk);
+    struct statfs sf;
+    CHECK(statfs(tmpdir, &sf) == 0);
+    /* Exact block accounting is a tmpfs property (rk reports TMPFS_MAGIC);
+     * btrfs/ext4 statfs lags behind writes and frees, so skip there. */
+    if (sf.f_type != 0x01021994) return 0;
     long before = bfree_of(tmpdir);
     CHECK(before > 0);
     int fd = open(a, O_CREAT | O_RDWR, 0600);
     CHECK(fd >= 0);
-    for (int i = 0; i < 16; i++) CHECK(write(fd, blk, sizeof blk) == (ssize_t)sizeof blk);
+    for (int i = 0; i < 64; i++) CHECK(write(fd, blk, sizeof blk) == (ssize_t)sizeof blk);
     long full = bfree_of(tmpdir);
-    CHECK(before - full >= 192); /* ~256 4K blocks charged */
+    CHECK(before - full >= 768); /* 4 MiB = 1024 4K blocks charged */
     CHECK(unlink(a) == 0);
     long orphan = bfree_of(tmpdir);
-    CHECK(before - orphan >= 192); /* still charged while open */
+    CHECK(before - orphan >= 768); /* still charged while open */
     close(fd);
     long after = bfree_of(tmpdir);
-    CHECK(before - after < 64); /* released at last close */
+    CHECK(before - after < 256); /* released at last close */
     return 0;
 }
 

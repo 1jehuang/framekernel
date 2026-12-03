@@ -394,6 +394,14 @@ const FD_FILE_OFD: u64 = 6;
 const OBJ_PIPE: u64 = 0;
 const OBJ_EVENT: u64 = 1;
 const OBJ_FILE: u64 = 2;
+/// An open regular file deleted before the freeze: `x` is its `OBJ_ORPHAN`
+/// (payload) id, `y` = `OBJ_FILE` id << 1 | writable, the path its last name.
+const FD_ORPHAN: u64 = 7;
+/// The bytes of a deleted, still open file (`a` = mode), carried in the
+/// image since no name reaches them.
+const OBJ_ORPHAN: u64 = 3;
+/// Largest orphan payload an image carries.
+const MAX_ORPHAN_BYTES: usize = 64 << 20;
 
 /// `FD_FILE` flag word: bit 0 writable, bit 1 O_APPEND, bits 2..5 the
 /// stored access mode + 1 (0 = unknown; older images).
@@ -440,19 +448,58 @@ impl ObjOut {
 
 /// The FD table and cwd. Sockets (connections to the outside) become
 /// `ECONNRESET` ends, as on thaw; epoll sets are not exportable yet.
-fn fds_blob(p: &ProcessContext, objs: &mut ObjOut) -> Result<Vec<u8>, i64> {
+fn fds_blob(
+    p: &ProcessContext,
+    objs: &mut ObjOut,
+    vfs: Option<&crate::vfs::VfsSnapshot>,
+) -> Result<Vec<u8>, i64> {
     let mut b = Vec::new();
     put_bytes(&mut b, p.cwd.as_bytes());
     let open: Vec<usize> = (0..p.fds.len()).filter(|&f| p.fds[f].is_some()).collect();
     b.extend(words(&[open.len() as u64]));
     for fd in open {
         let e = p.fds[fd].as_ref().expect("filtered");
+        // Images carry names (as frozen), never in-memory fd handle keys.
+        let name = match e {
+            FdEntry::File { path, .. } => vfs
+                .and_then(|v| v.handle_name(path))
+                .map_or_else(|| p.fd_name(path).0, |n| n.0),
+            _ => String::new(),
+        };
+        let orphan = match e {
+            FdEntry::File { path, .. } => vfs.and_then(|v| v.orphan_payload(path)),
+            _ => None,
+        };
         let (kind, x, y, path): (u64, u64, u64, &[u8]) = match e {
             FdEntry::ConsoleOut => (FD_CONSOLE, 0, 0, &[]),
             FdEntry::File {
-                path,
+                path: key,
                 offset,
                 writable,
+            } if orphan.is_some() => {
+                let (data, mode) = orphan.expect("guarded");
+                if data.len() > MAX_ORPHAN_BYTES {
+                    return Err(-ENOMEM);
+                }
+                let ino = crate::vfs::handle_ino(key).ok_or(-EINVAL)?;
+                // Odd keys never collide with (aligned) object pointers.
+                let oid = objs.id(((ino as usize) << 1) | 1, |o| {
+                    o.extend(words(&[OBJ_ORPHAN, mode as u64, 0, 0]));
+                    put_bytes(o, &data.to_vec());
+                });
+                let fid = objs.id(Arc::as_ptr(&offset.0) as usize, |o| {
+                    o.extend(words(&[
+                        OBJ_FILE,
+                        offset.get() as u64,
+                        file_flags(false, offset),
+                        0,
+                        0,
+                    ]));
+                });
+                (FD_ORPHAN, oid, fid << 1 | *writable as u64, name.as_bytes())
+            }
+            FdEntry::File {
+                offset, writable, ..
             } if Arc::strong_count(&offset.0) > 1 => {
                 let id = objs.id(Arc::as_ptr(&offset.0) as usize, |o| {
                     o.extend(words(&[
@@ -463,17 +510,15 @@ fn fds_blob(p: &ProcessContext, objs: &mut ObjOut) -> Result<Vec<u8>, i64> {
                         0,
                     ]));
                 });
-                (FD_FILE_OFD, id, *writable as u64, path.as_bytes())
+                (FD_FILE_OFD, id, *writable as u64, name.as_bytes())
             }
             FdEntry::File {
-                path,
-                offset,
-                writable,
+                offset, writable, ..
             } => (
                 FD_FILE,
                 offset.get() as u64,
                 file_flags(*writable, offset),
-                path.as_bytes(),
+                name.as_bytes(),
             ),
             FdEntry::PipeRead(PipeReader(pp, _)) | FdEntry::PipeWrite(pp) => {
                 let id = objs.id(Arc::as_ptr(pp) as usize, |o| {
@@ -524,6 +569,7 @@ enum Obj {
     Pipe(Arc<SpinLock<PipeBuf>>, Arc<()>),
     Event(Arc<SpinLock<EventCounter>>),
     File(FileOff),
+    Orphan(FileRef, u16),
 }
 
 fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
@@ -535,7 +581,11 @@ fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let (k, a, bb, c) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
-        let data = r.bytes(MAX_PIPE_BYTES)?;
+        let data = r.bytes(if k == OBJ_ORPHAN {
+            MAX_ORPHAN_BYTES
+        } else {
+            MAX_PIPE_BYTES
+        })?;
         let flag = |v: u64| (v <= 1).then_some(v == 1);
         out.push(match k {
             OBJ_PIPE if c == 0 => {
@@ -562,6 +612,9 @@ fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
             OBJ_FILE if data.is_empty() && c == 0 && bb & 1 == 0 => {
                 Obj::File(file_off_from(a, bb)?)
             }
+            OBJ_ORPHAN if a <= 0o7777 && bb == 0 && c == 0 => {
+                Obj::Orphan(Arc::new(FileData::from_bytes(data)?), a as u16)
+            }
             _ => return None,
         });
     }
@@ -586,7 +639,7 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
     for _ in 0..n {
         let (fd, ce, kind, x, y) = (r.u64()? as usize, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
         let path = r.bytes(crate::snapshot_image::MAX_PATH)?;
-        let has_path = kind == FD_FILE || kind == FD_FILE_OFD;
+        let has_path = kind == FD_FILE || kind == FD_FILE_OFD || kind == FD_ORPHAN;
         if fd >= MAX_FDS || fds[fd].is_some() || ce > 1 || (!has_path && !path.is_empty()) {
             return None;
         }
@@ -606,9 +659,37 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
                         _ => return None,
                     }
                 };
+                // By identity when the file exists here (a later rename or
+                // unlink keeps the fd on it); else ops on the name fail.
+                let path = match p.vfs.open_handle(path) {
+                    Some((key, tok)) => {
+                        offset.hold(tok);
+                        key
+                    }
+                    None => String::from(path),
+                };
                 FdEntry::File {
-                    path: String::from(path),
+                    path,
                     offset,
+                    writable: y & 1 == 1,
+                }
+            }
+            FD_ORPHAN => {
+                let path = core::str::from_utf8(path).ok()?;
+                if !path.starts_with('/') || path.contains('\0') || y >> 1 > usize::MAX as u64 {
+                    return None;
+                }
+                let (Obj::Orphan(data, mode), Some(Obj::File(offset))) =
+                    (obj()?, objs.get((y >> 1) as usize))
+                else {
+                    return None;
+                };
+                // Charged to the importer's namespace like any open file.
+                let (key, tok) = p.vfs.adopt_orphan(path, data.clone(), *mode).ok()?;
+                offset.hold(tok);
+                FdEntry::File {
+                    path: key,
+                    offset: offset.clone(),
                     writable: y & 1 == 1,
                 }
             }
@@ -795,7 +876,7 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
                 regs_blob(regs),
                 state_blob(p, frozen),
                 threads_blob(p, frozen),
-                fds_blob(p, &mut objs)?,
+                fds_blob(p, &mut objs, Some(&snap.vfs))?,
             ],
             vmas,
             pages: Vec::new(),
@@ -1278,8 +1359,8 @@ mod tests {
         let d = c.sys_dup(a) as usize;
         let solo = p.open_path("/tmp/s", 0).unwrap();
         let mut objs = ObjOut::default();
-        let bp = fds_blob(&p, &mut objs).expect("exportable");
-        let bc = fds_blob(&c, &mut objs).expect("exportable");
+        let bp = fds_blob(&p, &mut objs, None).expect("exportable");
+        let bc = fds_blob(&c, &mut objs, None).expect("exportable");
         let o = objects_from_blob(&objs.finish()).expect("valid");
         let mut qp = ProcessContext::new(9, CowVfs::new(4096));
         let mut qc = ProcessContext::new(10, CowVfs::new(4096));
@@ -1332,8 +1413,8 @@ mod tests {
             pp.lock().data.extend(b"hi");
         }
         let mut objs = ObjOut::default();
-        let b1 = fds_blob(&p, &mut objs).expect("exportable");
-        let b2 = fds_blob(&p, &mut objs).expect("same objects");
+        let b1 = fds_blob(&p, &mut objs, None).expect("exportable");
+        let b2 = fds_blob(&p, &mut objs, None).expect("same objects");
         let ob = objs.finish();
         assert_eq!(word(&ob, 0), 1, "one pipe, numbered once");
         let o = objects_from_blob(&ob).expect("valid");

@@ -89,14 +89,23 @@ record holds the Arc for this purpose.
 
 ### 6. Snapshots (documented behaviour)
 
-- **In-host freeze/thaw:** the VFS tree snapshot does not contain orphans.
-  The live-snapshot fd capture records the `OpenFile`. On thaw, each
-  clone's fd gets a fresh `OpenFile`. A linked file is resolved by name in
-  the clone's VFS fork. An orphan gets a private `Orphan` with an O(1)
-  `Arc<FileData>` clone of the payload (page-CoW), charged to the clone's
-  namespace. Clone writes and live writes stay independent.
-- **xboot export:** fds on orphans fail with `EINVAL` in v1. The image has
-  no VFS tree to name them in. Payload embedding can come later.
+- **In-host freeze/thaw (as built):** the open-file table (open inodes
+  and orphans) is one `Arc<OpenTable>` per namespace, copy-on-write. A
+  snapshot carries it by reference (O(1), CRIU-like), so an fd frozen on an
+  orphan keeps the payload as it was at freeze: later live writes go to the
+  live copy. Thaw (`fork_from`) adopts the table, charges each orphan to
+  the clone namespace, and clears liveness; `sever_external_fds` re-holds
+  each cloned description (`rehold`), and inodes no clone fd holds are
+  swept. A VFS-only `fork()` (control plane, bench, fuzz: no fds) starts
+  with an empty table. Diff baselines drop the table so they never pin an
+  orphan past its last close.
+- **Image export/import:** fds on orphans are carried as `FD_ORPHAN` +
+  `OBJ_ORPHAN` (payload bytes, mode; at most 64 MiB each), never `EBUSY`.
+  Import adopts the payload as an orphan in the importer namespace (over the
+  delta quota the import fails with `EINVAL`), and re-opens fds on linked files by
+  identity (`open_handle`), so a rename or unlink after import keeps them
+  on their inode. Images never carry handle keys (paths with NUL are
+  rejected).
 - **ROLLBACK:** the open objects are left alone. A linked object whose
   name no longer exists after rollback behaves as unlinked (orphan with
   the pre-rollback payload). This matches "file deleted under an open fd".
@@ -125,6 +134,9 @@ LTP:
 - `proc_fd_deleted`: `readlink(/proc/self/fd/N)` ends with `" (deleted)"`.
 
 Elsewhere:
-- syscall_accept: freeze with an orphan fd, then thaw. The clone reads the
-  orphan bytes, and a write in the clone isn't seen by the live tree.
-- Unit tests: deferred uncharge, rename repointing, hard-link repointing.
+- snap_xboot (xboot gate): an fd on an unlinked file is frozen; the live
+  process then rewrites it. A local thaw and a cross-boot import + thaw
+  both read the frozen bytes, see `nlink` 0 and `(deleted)`, and can
+  write; the live copy is unaffected.
+- Unit tests: deferred uncharge, rename repointing, hard-link repointing,
+  snapshot/fork carrying orphans, user paths never reaching handle keys.

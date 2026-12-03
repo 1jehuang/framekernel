@@ -103,6 +103,50 @@ pub struct VfsSnapshot {
     links: bool,
     /// The [`VfsState::inos`] table at capture time.
     inos: Inos,
+    /// Open inodes and orphans at capture time (the frozen fds' files).
+    open: Arc<OpenTable>,
+}
+
+impl OpenTable {
+    fn handle_name(&self, key: &str) -> Option<(String, bool)> {
+        let o = self.opens.get(&key_ino(key, HANDLE_PREFIX)?)?;
+        let deleted = o.name.starts_with(ORPHAN_PREFIX);
+        Some((
+            if deleted {
+                o.last.clone()
+            } else {
+                o.name.clone()
+            },
+            deleted,
+        ))
+    }
+    fn orphan_payload(&self, key: &str) -> Option<(FileRef, u16)> {
+        let o = self.opens.get(&key_ino(key, HANDLE_PREFIX)?)?;
+        match self.orphans.get(&o.name)? {
+            OverlayEntry::File(d, m) => Some((d.clone(), *m)),
+            OverlayEntry::Lazy(f, m) => crate::lazyfs::load(f).ok().map(|d| (d, *m)),
+            _ => None,
+        }
+    }
+}
+
+impl VfsSnapshot {
+    /// Name of fd handle `key` at capture time, and whether it was deleted.
+    pub fn handle_name(&self, key: &str) -> Option<(String, bool)> {
+        self.open.handle_name(key)
+    }
+    /// Frozen payload and mode of handle `key` if it was an open orphan.
+    pub fn orphan_payload(&self, key: &str) -> Option<(FileRef, u16)> {
+        self.open.orphan_payload(key)
+    }
+    /// The same tree without open-file state (a diff baseline must not pin
+    /// orphan payloads past their last close).
+    fn without_open(&self) -> Self {
+        Self {
+            open: Arc::default(),
+            ..self.clone()
+        }
+    }
 }
 
 /// Inode identity beyond the default [`path_ino`]. `Arc` so snapshots and
@@ -248,8 +292,45 @@ impl CowVfs {
     /// `xl` that leaves a final symlink unfollowed when `follow` is false
     /// (lstat, readlink, unlink, rename, O_NOFOLLOW, creating names).
     fn xl_at(&self, cwd: &str, raw: &str, write: bool, follow: bool) -> Result<String, VfsError> {
+        if raw.starts_with(HANDLE_PREFIX) {
+            return self.inner.lock().resolve_handle(raw);
+        }
         let norm = self.canon(cwd, raw, follow)?;
         self.translate(norm, write)
+    }
+    /// Backing path of an already-canonical path or fd handle key.
+    fn backing(&self, norm: &str) -> Result<String, VfsError> {
+        if norm.starts_with(HANDLE_PREFIX) {
+            return self.inner.lock().resolve_handle(norm);
+        }
+        self.translate(norm.to_string(), false)
+    }
+    /// Open the regular file at canonical `norm` by identity (see
+    /// `VfsState::opens`): the fd's handle key and its liveness token.
+    pub fn open_handle(&self, norm: &str) -> Option<(String, Arc<OpenToken>)> {
+        let p = self.translate(norm.to_string(), false).ok()?;
+        self.inner.lock().open_handle(&p)
+    }
+    /// Display name of fd handle `key`, and whether the file was deleted.
+    pub fn handle_name(&self, key: &str) -> Option<(String, bool)> {
+        self.inner.lock().handle_name(key)
+    }
+    /// See [`VfsState::rehold`].
+    pub fn rehold(&self, key: &str) -> Option<Arc<OpenToken>> {
+        self.inner.lock().rehold(key)
+    }
+    /// See [`VfsState::adopt_orphan`].
+    pub fn adopt_orphan(
+        &self,
+        last: &str,
+        data: FileRef,
+        mode: u16,
+    ) -> Result<(String, Arc<OpenToken>), VfsError> {
+        self.inner.lock().adopt_orphan(last, data, mode)
+    }
+    /// See [`VfsState::orphan_payload`].
+    pub fn orphan_payload(&self, key: &str) -> Option<(FileRef, u16)> {
+        self.inner.lock().orphan_payload(key)
     }
     /// Canonical namespace path of `cwd` + `raw`. Without symlinks in this
     /// namespace it is the lexical fold (fast path, no extra lookups);
@@ -471,14 +552,14 @@ impl CowVfs {
     /// `st_ino`/`d_ino` of an already-canonical namespace path: stable
     /// across stats, shared by hard links, carried across rename.
     pub fn ino(&self, norm: &str) -> u64 {
-        match self.translate(norm.to_string(), false) {
+        match self.backing(norm) {
             Ok(p) => self.inner.lock().ino(&p),
             Err(_) => path_ino(norm),
         }
     }
     /// `st_nlink` of a regular file at an already-canonical path.
     pub fn nlink(&self, norm: &str) -> u64 {
-        match self.translate(norm.to_string(), false) {
+        match self.backing(norm) {
             Ok(p) => self.inner.lock().nlink(&p),
             Err(_) => 1,
         }
@@ -728,7 +809,9 @@ impl CowVfs {
         self.inner.lock().delta_bytes()
     }
     pub fn usage(&self) -> VfsUsage {
-        self.inner.lock().usage()
+        let mut s = self.inner.lock();
+        s.reap();
+        s.usage()
     }
     pub fn set_max_inodes(&mut self, max: usize) {
         self.inner.lock().set_max_inodes(max)
@@ -777,6 +860,46 @@ struct VfsState {
     /// fresh tombstone, link pins the source, unlink of a pinned name
     /// re-freshens it), so no two live names collide.
     inos: Inos,
+    /// Open-file identity: inodes some fd holds open, by `st_ino`. An fd
+    /// names its file by the handle key `/\0i/<ino>`, resolved here to a
+    /// current name, so rename and unlink do not detach it from its data.
+    /// Payloads of unlinked files still open (`/\0o/<ino>` keys) live there
+    /// too: readable, writable and charged until the last fd closes. `Arc`
+    /// so a snapshot carries them in O(1) for its frozen fds.
+    open: Arc<OpenTable>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct OpenTable {
+    opens: BTreeMap<u64, OpenIno>,
+    orphans: BTreeMap<String, OverlayEntry>,
+}
+
+/// Keeps an open file description's inode alive (held by the fd layer).
+#[derive(Debug, Default)]
+pub struct OpenToken;
+
+#[derive(Debug, Clone)]
+struct OpenIno {
+    /// Backing path that names the inode, or its orphan key.
+    name: String,
+    /// The last name it had (`/proc/self/fd` readlink of a deleted file).
+    last: String,
+    refs: Vec<alloc::sync::Weak<OpenToken>>,
+}
+
+/// Prefix of fd handle keys. NUL never occurs in user paths, so the keys
+/// cannot be forged by a path argument.
+pub const HANDLE_PREFIX: &str = "/\0i/";
+const ORPHAN_PREFIX: &str = "/\0o/";
+
+fn key_ino(key: &str, prefix: &str) -> Option<u64> {
+    key.strip_prefix(prefix)?.parse().ok()
+}
+
+/// The inode number an fd handle key names.
+pub fn handle_ino(key: &str) -> Option<u64> {
+    key_ino(key, HANDLE_PREFIX)
 }
 
 /// A sandbox's CoW delta usage against its quotas (`statfs`).
@@ -805,6 +928,7 @@ impl VfsState {
             diff_baseline: None,
             links: false,
             inos: Inos::default(),
+            open: Arc::default(),
         };
         vfs.overlay
             .insert(String::from("/"), OverlayEntry::Dir(0o755));
@@ -827,6 +951,11 @@ impl VfsState {
     /// Linux errno parity: an empty path is ENOENT and any component longer
     /// than `NAME_MAX` is ENAMETOOLONG, even if a later `..` would cancel it.
     pub fn normalize_path(cwd: &str, raw: &str) -> Result<String, VfsError> {
+        // Kernel-internal handle and orphan keys (never from user paths:
+        // those cannot contain NUL) are already canonical.
+        if raw.starts_with("/\0") {
+            return Ok(String::from(raw));
+        }
         let mut out = alloc::vec![0u8; cwd.len() + raw.len() + 2];
         let n = normalize_bytes(cwd.as_bytes(), raw.as_bytes(), &mut out)?;
         out.truncate(n);
@@ -849,6 +978,9 @@ impl VfsState {
 
     fn lookup_entry(&self, path: &str) -> Option<&OverlayEntry> {
         crate::stats::add(crate::stats::Ctr::VfsLookups, 1);
+        if path.starts_with(ORPHAN_PREFIX) {
+            return self.open.orphans.get(path);
+        }
         if let Some(e) = self.overlay.get(path) {
             return match e {
                 OverlayEntry::Whiteout => None,
@@ -872,6 +1004,7 @@ impl VfsState {
             layer: self.base.clone(),
             links: self.links,
             inos: self.inos.clone(),
+            open: self.open.clone(),
         }
     }
 
@@ -887,7 +1020,10 @@ impl VfsState {
             max_inodes: self.max_inodes,
             links: self.links,
             inos: snap.inos.clone(),
-            diff_baseline: Some(snap),
+            diff_baseline: Some(snap.without_open()),
+            // A VFS-only fork: no fd comes along, so neither do open
+            // inodes or orphans (snapshot thaw uses `fork_from`).
+            open: Arc::default(),
         }
     }
 
@@ -901,10 +1037,32 @@ impl VfsState {
             delta_bytes: 0,
             max_delta_bytes: self.max_delta_bytes,
             max_inodes: self.max_inodes,
-            diff_baseline: Some(snap.clone()),
+            diff_baseline: Some(snap.without_open()),
             links: snap.links,
             inos: snap.inos.clone(),
+            open: Arc::default(),
         }
+        .with_orphans_of(snap)
+    }
+
+    /// Take over `snap`'s open inodes (its fds were cloned with it) and its
+    /// orphans, sharing their payloads (O(1) each) and charging them here.
+    fn with_orphans_of(mut self, snap: &VfsSnapshot) -> Self {
+        self.open = snap.open.clone();
+        // Liveness is per namespace: the clones' fds re-register
+        // (`rehold`); inodes none of them holds go at the next sweep.
+        for o in Arc::make_mut(&mut self.open).opens.values_mut() {
+            o.refs.clear();
+        }
+        for (k, e) in &snap.open.orphans {
+            let c = match e {
+                OverlayEntry::File(d, _) => d.len(),
+                _ => 0,
+            };
+            self.charges.insert(k.clone(), c);
+            self.delta_bytes += c;
+        }
+        self
     }
 
     /// Roll back this sandbox to an earlier `VfsSnapshot` in O(1).
@@ -913,13 +1071,25 @@ impl VfsState {
         self.overlay.clear();
         self.charges.clear();
         self.delta_bytes = 0;
-        self.diff_baseline = Some(snap.clone());
+        self.diff_baseline = Some(snap.without_open());
         self.links = snap.links;
         self.inos = snap.inos.clone();
+        // The sandbox's files go back; fds of unlinked files (nothing in
+        // `snap` names their data) now resolve to nothing (ENOENT).
+        let t = Arc::make_mut(&mut self.open);
+        t.orphans.clear();
+        for o in t.opens.values_mut() {
+            if o.name.starts_with(ORPHAN_PREFIX) {
+                o.name = o.last.clone();
+            }
+        }
     }
 
     /// `st_ino` of the normalized path `norm`.
     pub fn ino(&self, norm: &str) -> u64 {
+        if let Some(ino) = key_ino(norm, ORPHAN_PREFIX) {
+            return ino;
+        }
         self.inos
             .by_path
             .get(norm)
@@ -929,6 +1099,9 @@ impl VfsState {
 
     /// `st_nlink` of the regular file `norm` (1 unless hard-linked).
     pub fn nlink(&self, norm: &str) -> u64 {
+        if norm.starts_with(ORPHAN_PREFIX) {
+            return 0;
+        }
         self.inos
             .names
             .get(&self.ino(norm))
@@ -957,12 +1130,155 @@ impl VfsState {
     /// Remove name `path` from the charges, handing its byte charge to a
     /// surviving hard link (the payload lives on there).
     fn drop_name(&mut self, path: &str) {
+        let ino = self.ino(path);
+        let entry = self.lookup_entry(path).cloned();
         let charge = self.charges.remove(path);
-        match (self.forget_ino(path), charge) {
+        let heir = self.forget_ino(path);
+        // An fd naming the inode by `path` follows it to a surviving link,
+        // or (last name gone, still open) to an orphan that keeps the
+        // payload and its charge until the last close.
+        self.sweep();
+        let held = self.open.opens.get(&ino).is_some_and(|o| o.name == path);
+        let t = Arc::make_mut(&mut self.open);
+        if let Some(o) = t.opens.get_mut(&ino).filter(|_| held) {
+            match (&heir, entry) {
+                (Some(h), _) => o.name = h.clone(),
+                (None, Some(e @ (OverlayEntry::File(..) | OverlayEntry::Lazy(..)))) => {
+                    let key = format!("{ORPHAN_PREFIX}{ino}");
+                    o.last = String::from(path);
+                    // The number stays the orphan's: a new file at `path`
+                    // must not inherit it (its default hash).
+                    Arc::make_mut(&mut self.inos)
+                        .by_path
+                        .insert(String::from(path), fresh_ino());
+                    o.name = key.clone();
+                    self.charges.insert(key.clone(), charge.unwrap_or(0));
+                    t.orphans.insert(key, e);
+                    return;
+                }
+                _ => (),
+            }
+        }
+        match (heir, charge) {
             (Some(heir), Some(c)) => *self.charges.entry(heir).or_insert(0) += c,
             (None, Some(c)) => self.delta_bytes -= c,
             _ => (),
         }
+    }
+
+    /// Forget open inodes no fd holds any more; release their orphans.
+    fn sweep(&mut self) {
+        let dead: Vec<u64> = self
+            .open
+            .opens
+            .iter()
+            .filter(|(_, o)| o.refs.iter().all(|w| w.strong_count() == 0))
+            .map(|(i, _)| *i)
+            .collect();
+        if dead.is_empty() {
+            return;
+        }
+        let t = Arc::make_mut(&mut self.open);
+        for ino in dead {
+            let Some(o) = t.opens.remove(&ino) else {
+                continue;
+            };
+            if t.orphans.remove(&o.name).is_some() {
+                if let Some(c) = self.charges.remove(&o.name) {
+                    self.delta_bytes -= c;
+                }
+            }
+        }
+    }
+
+    /// Open the regular file at backing path `norm` by identity: its fd
+    /// handle key and the token that keeps the inode alive.
+    pub fn open_handle(&mut self, norm: &str) -> Option<(String, Arc<OpenToken>)> {
+        self.sweep();
+        if norm.starts_with(ORPHAN_PREFIX)
+            || !matches!(
+                self.lookup_entry(norm),
+                Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..))
+            )
+        {
+            return None;
+        }
+        let ino = self.ino(norm);
+        let tok = Arc::new(OpenToken);
+        let o = Arc::make_mut(&mut self.open)
+            .opens
+            .entry(ino)
+            .or_insert_with(|| OpenIno {
+                name: String::from(norm),
+                last: String::from(norm),
+                refs: Vec::new(),
+            });
+        o.refs.retain(|w| w.strong_count() > 0);
+        o.refs.push(Arc::downgrade(&tok));
+        Some((format!("{HANDLE_PREFIX}{ino}"), tok))
+    }
+
+    /// A token for a cloned fd on handle `key` (snapshot thaw), keeping its
+    /// inode (and orphan) alive in this namespace.
+    pub fn rehold(&mut self, key: &str) -> Option<Arc<OpenToken>> {
+        let ino = key_ino(key, HANDLE_PREFIX)?;
+        let o = Arc::make_mut(&mut self.open).opens.get_mut(&ino)?;
+        let tok = Arc::new(OpenToken);
+        o.refs.push(Arc::downgrade(&tok));
+        Some(tok)
+    }
+
+    /// An open, unlinked regular file carried in by a snapshot image:
+    /// `data` charged to this sandbox until the returned token's last fd
+    /// closes (ENOSPC over quota).
+    pub fn adopt_orphan(
+        &mut self,
+        last: &str,
+        data: FileRef,
+        mode: u16,
+    ) -> Result<(String, Arc<OpenToken>), VfsError> {
+        self.sweep();
+        if self.delta_bytes.saturating_add(data.len()) > self.max_delta_bytes {
+            return Err(VfsError::QuotaExceeded);
+        }
+        let ino = fresh_ino();
+        let key = format!("{ORPHAN_PREFIX}{ino}");
+        self.admit_name(&key)?;
+        let tok = Arc::new(OpenToken);
+        self.charges.insert(key.clone(), data.len());
+        self.delta_bytes += data.len();
+        let t = Arc::make_mut(&mut self.open);
+        t.orphans
+            .insert(key.clone(), OverlayEntry::File(data, mode & 0o7777));
+        t.opens.insert(
+            ino,
+            OpenIno {
+                name: key,
+                last: String::from(last),
+                refs: alloc::vec![Arc::downgrade(&tok)],
+            },
+        );
+        Ok((format!("{HANDLE_PREFIX}{ino}"), tok))
+    }
+
+    /// Payload and mode of handle `key` if its file is an open orphan.
+    pub fn orphan_payload(&self, key: &str) -> Option<(FileRef, u16)> {
+        self.open.orphan_payload(key)
+    }
+
+    /// Current name (or orphan key) of handle `key`.
+    pub fn resolve_handle(&self, key: &str) -> Result<String, VfsError> {
+        let ino = key_ino(key, HANDLE_PREFIX).ok_or(VfsError::NotFound)?;
+        self.open
+            .opens
+            .get(&ino)
+            .map(|o| o.name.clone())
+            .ok_or(VfsError::NotFound)
+    }
+
+    /// Display name of handle `key` and whether its file was deleted.
+    pub fn handle_name(&self, key: &str) -> Option<(String, bool)> {
+        self.open.handle_name(key)
     }
 
     /// After `path`'s entry changed, give every other hard link of its
@@ -1024,7 +1340,7 @@ impl VfsState {
     /// Snapshot the current state and make it the new baseline for `/proc/self/vfs_diff`.
     pub fn reset_diff_baseline(&mut self) -> VfsSnapshot {
         let snap = self.snapshot();
-        self.diff_baseline = Some(snap.clone());
+        self.diff_baseline = Some(snap.without_open());
         snap
     }
 
@@ -1036,6 +1352,7 @@ impl VfsState {
             layer: None,
             links: false,
             inos: Inos::default(),
+            open: Arc::default(),
         };
         let baseline = self.diff_baseline.as_ref().unwrap_or(&empty);
         let mut out = String::new();
@@ -1093,6 +1410,15 @@ impl VfsState {
     }
 
     /// ENOSPC if creating `path` would exceed the inode ceiling.
+    /// Store `entry` at `path` (the overlay, or an open orphan's slot).
+    fn put(&mut self, path: String, entry: OverlayEntry) {
+        if path.starts_with(ORPHAN_PREFIX) {
+            Arc::make_mut(&mut self.open).orphans.insert(path, entry);
+        } else {
+            self.overlay.insert(path, entry);
+        }
+    }
+
     fn admit_name(&self, path: &str) -> Result<(), VfsError> {
         if self.charges.contains_key(path) || self.charges.len() < self.max_inodes {
             Ok(())
@@ -1235,8 +1561,7 @@ impl VfsState {
         if let Some(old) = self.charges.insert(path.clone(), 0) {
             self.delta_bytes -= old;
         }
-        self.overlay
-            .insert(path, OverlayEntry::Lazy(file, mode & 0o7777));
+        self.put(path, OverlayEntry::Lazy(file, mode & 0o7777));
         Ok(())
     }
 
@@ -1284,7 +1609,7 @@ impl VfsState {
             self.admit_name(&path)?;
             self.charges.insert(path.clone(), 0);
         }
-        self.overlay.insert(path.clone(), entry);
+        self.put(path.clone(), entry);
         self.sync_links(&path, false);
         Ok(())
     }
@@ -1297,7 +1622,12 @@ impl VfsState {
         if !unprivileged {
             return;
         }
-        if let Some(OverlayEntry::File(_, mode)) = self.overlay.get_mut(path) {
+        let slot = if path.starts_with(ORPHAN_PREFIX) {
+            Arc::make_mut(&mut self.open).orphans.get_mut(path)
+        } else {
+            self.overlay.get_mut(path)
+        };
+        if let Some(OverlayEntry::File(_, mode)) = slot {
             let mut kill = 0o4000;
             if *mode & 0o010 != 0 {
                 kill |= 0o2000;
@@ -1338,8 +1668,7 @@ impl VfsState {
         self.admit_name(&path)?;
         self.charges.insert(path.clone(), data.len());
         self.delta_bytes = new_delta;
-        self.overlay
-            .insert(path.clone(), OverlayEntry::File(data, mode));
+        self.put(path.clone(), OverlayEntry::File(data, mode));
         self.sync_links(&path, true);
         Ok(())
     }
@@ -1465,6 +1794,10 @@ impl VfsState {
     /// has the name; otherwise the overlay entry is dropped, so create/remove
     /// and rename churn cannot grow the overlay without bound.
     fn hide(&mut self, path: String) {
+        if path.starts_with(ORPHAN_PREFIX) {
+            Arc::make_mut(&mut self.open).orphans.remove(&path);
+            return;
+        }
         if Self::lookup_in_layer(self.base.as_deref(), &path).is_some() {
             self.overlay.insert(path, OverlayEntry::Whiteout);
         } else {
@@ -1611,7 +1944,12 @@ impl VfsState {
             t.by_path.insert(to.clone(), ino);
             if let Some(names) = t.names.get_mut(&ino) {
                 names.remove(&from);
-                names.insert(to);
+                names.insert(to.clone());
+            }
+            if self.open.opens.get(&ino).is_some_and(|o| o.name == from) {
+                if let Some(o) = Arc::make_mut(&mut self.open).opens.get_mut(&ino) {
+                    o.name = to;
+                }
             }
         }
         Ok(())
@@ -1626,6 +1964,12 @@ impl VfsState {
 
     pub fn delta_bytes(&self) -> usize {
         self.delta_bytes
+    }
+
+    /// Release orphans whose last fd closed (deferred: fds drop without
+    /// the namespace lock; the charge is settled at the next observation).
+    pub fn reap(&mut self) {
+        self.sweep();
     }
 
     pub fn usage(&self) -> VfsUsage {
@@ -2382,6 +2726,127 @@ mod tests {
             vfs.write_file("/tmp", "too_big.txt", b"1234567890"),
             Err(VfsError::QuotaExceeded)
         );
+    }
+
+    #[test]
+    fn open_handle_follows_rename_and_keeps_unlinked_data_charged() {
+        let mut v = VfsState::new(1 << 20);
+        v.write_file("/", "/tmp/a", &[7u8; 8192]).unwrap();
+        let (key, tok) = v.open_handle("/tmp/a").unwrap();
+        v.rename("/", "/tmp/a", "/tmp/b", false).unwrap();
+        assert_eq!(v.resolve_handle(&key).unwrap(), "/tmp/b");
+        let charged = v.usage().bytes;
+        v.unlink("/", "/tmp/b").unwrap();
+        assert!(v.read_file("/", "/tmp/b").is_err());
+        let orphan = v.resolve_handle(&key).unwrap();
+        assert_eq!(v.nlink(&orphan), 0);
+        v.write_file("/", "/tmp/b", b"new").unwrap();
+        assert_ne!(v.ino("/tmp/b"), v.ino(&orphan));
+        assert_eq!(v.open_handle("/tmp/b").map(|h| h.0 == key), Some(false));
+        v.unlink("/", "/tmp/b").unwrap();
+        assert_eq!(v.read_file("/", &orphan).unwrap().len(), 8192);
+        v.write_file("/", &orphan, b"x").unwrap();
+        assert_eq!(v.read_file("/", &orphan).unwrap().len(), 1);
+        assert_eq!(v.handle_name(&key), Some((String::from("/tmp/b"), true)));
+        assert!(
+            v.list_dir("/", "/")
+                .unwrap()
+                .iter()
+                .all(|n| !n.contains('\0'))
+        );
+        let snap = v.snapshot();
+        assert!(v.diff_since(&snap).is_empty());
+        v.write_file("/", &orphan, &[1u8; 8192]).unwrap();
+        assert_eq!(v.usage().bytes, charged);
+        drop(tok);
+        v.reap();
+        assert_eq!(v.usage().bytes, 0);
+        assert!(v.resolve_handle(&key).is_err());
+    }
+
+    #[test]
+    fn user_paths_never_reach_fd_handles_or_orphans() {
+        let mut v = CowVfs::new(1 << 20);
+        v.write_file("/", "/tmp/a", b"secret").unwrap();
+        let (key, _tok) = v.open_handle("/tmp/a").unwrap();
+        v.unlink("/", "/tmp/a").unwrap();
+        let ino = handle_ino(&key).unwrap();
+        // Spellings a user can produce (no NUL: syscall paths are C
+        // strings) must not name the handle or the orphan.
+        for raw in [
+            format!("/\\0i/{ino}"),
+            format!("/\\0o/{ino}"),
+            format!("/ i/{ino}"),
+            format!("/i/{ino}"),
+            format!("/o/{ino}"),
+            format!("/tmp/../\\0o/{ino}"),
+        ] {
+            assert!(v.read_file("/", &raw).is_err(), "{raw}");
+        }
+        // Even with a NUL, a relative or non-root spelling stays a name.
+        for (cwd, raw) in [
+            ("/tmp", format!("\0i/{ino}")),
+            ("/", format!("/tmp/\0o/{ino}")),
+            ("/", format!("//\0o/{ino}")),
+        ] {
+            assert!(v.read_file(cwd, &raw).is_err(), "{cwd} {raw:?}");
+        }
+        assert!(
+            v.list_dir("/", "/")
+                .unwrap()
+                .iter()
+                .all(|n| !n.contains('\0'))
+        );
+    }
+
+    #[test]
+    fn snapshot_carries_open_orphans_to_its_fork() {
+        let mut v = VfsState::new(1 << 20);
+        v.write_file("/", "/tmp/a", &[5u8; 4096]).unwrap();
+        let (key, tok) = v.open_handle("/tmp/a").unwrap();
+        v.unlink("/", "/tmp/a").unwrap();
+        let snap = v.snapshot();
+        // The live fd writes on; the snapshot keeps the frozen bytes.
+        let orphan = v.resolve_handle(&key).unwrap();
+        v.write_file("/", &orphan, b"later").unwrap();
+        assert_eq!(snap.orphan_payload(&key).unwrap().0.len(), 4096);
+        assert_eq!(snap.handle_name(&key), Some((String::from("/tmp/a"), true)));
+        // A fork whose fds re-register reaches the orphan, charged to it.
+        let mut f = v.fork_from(&snap);
+        let t2 = f.rehold(&key).unwrap();
+        assert_eq!(f.usage().bytes, 4096);
+        let o2 = f.resolve_handle(&key).unwrap();
+        assert_eq!(f.read_file("/", &o2).unwrap().len(), 4096);
+        // Closing in the parent does not free the fork's copy, and back.
+        drop(tok);
+        v.reap();
+        assert_eq!(v.usage().bytes, 0);
+        assert_eq!(f.read_file("/", &o2).unwrap().len(), 4096);
+        drop(t2);
+        f.reap();
+        assert_eq!(f.usage().bytes, 0);
+        // A fork with no fd re-registered drops it; a VFS-only fork too.
+        let mut g = v.fork_from(&snap);
+        g.reap();
+        assert_eq!(g.usage().bytes, 0);
+        assert!(v.fork().resolve_handle(&key).is_err());
+    }
+
+    #[test]
+    fn open_handle_moves_to_surviving_hard_link() {
+        let mut v = VfsState::new(1 << 20);
+        v.write_file("/", "/tmp/a", b"abc").unwrap();
+        v.link("/", "/tmp/a", "/tmp/b").unwrap();
+        let (key, _tok) = v.open_handle("/tmp/a").unwrap();
+        v.unlink("/", "/tmp/a").unwrap();
+        assert_eq!(v.resolve_handle(&key).unwrap(), "/tmp/b");
+        // rename-over orphans the inode once its last name is replaced
+        v.write_file("/", "/tmp/c", b"new").unwrap();
+        v.rename("/", "/tmp/c", "/tmp/b", false).unwrap();
+        let o = v.resolve_handle(&key).unwrap();
+        let d = |b: &[u8]| FileData::from_bytes(b).unwrap().digest();
+        assert_eq!(v.read_file("/", &o).unwrap().digest(), d(b"abc"));
+        assert_eq!(v.read_file("/", "/tmp/b").unwrap().digest(), d(b"new"));
     }
 
     #[test]

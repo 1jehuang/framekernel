@@ -52,13 +52,13 @@ boot() { # n vars
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$RUN/boot$n.log" 2>&1
   local rc=$?
   set -e
-  grep -av '^[0-9a-f]\{64,\}$' "$RUN/boot$n.log" | grep -aE 'host key|XBOOT-(IMG|END|THAWED|REJECTED)|acct\] snapshot|snap_xboot|PANIC|CHECK' | sed "s/^/[boot$n] /"
+  grep -av '^[0-9a-f]\{64,\}$' "$RUN/boot$n.log" | grep -aE 'host key|XBOOT-(IMG|END|THAWED|LOCAL-THAWED|REJECTED)|acct\] snapshot|snap_xboot|PANIC|CHECK' | sed "s/^/[boot$n] /"
   [[ $rc -eq 33 ]] || { echo "boot $n: QEMU rc=$rc" >&2; tail -30 "$RUN/boot$n.log" >&2; exit 1; }
 }
 need() { grep -aq "$2" "$RUN/boot$1.log" || { echo "boot $1: missing '$2'" >&2; exit 1; }; }
 
 boot 1 keyA
-need 1 'snapshot host key: Firmware'; need 1 XBOOT-END
+need 1 'snapshot host key: Firmware'; need 1 XBOOT-LOCAL-THAWED; need 1 XBOOT-END
 tr -d '\r' < "$RUN/boot1.log" | awk '/^XBOOT-END/{f=0} f; /^XBOOT-IMG/{f=1}' | xxd -r -p > "$STAGE/xboot/in.img"
 want=$(tr -d '\r' < "$RUN/boot1.log" | sed -n 's/^XBOOT-IMG n=//p')
 [[ $(stat -c %s "$STAGE/xboot/in.img") == "$want" ]] || { echo "image capture size mismatch" >&2; exit 1; }
