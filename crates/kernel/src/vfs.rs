@@ -320,14 +320,30 @@ impl CowVfs {
         if crate::userns::File::from_path(&p).is_some() {
             return Ok(()); // content goes through `ns_control_write`
         }
-        self.inner.lock().write_file("/", &p, data)
+        let unpriv = self.lacks_fsetid();
+        let mut s = self.inner.lock();
+        s.write_file("/", &p, data)?;
+        s.kill_suid(&p, unpriv);
+        Ok(())
     }
     pub fn write_file_arc(&mut self, cwd: &str, raw: &str, data: FileRef) -> Result<(), VfsError> {
         let p = self.xl(cwd, raw, true)?;
         if crate::userns::File::from_path(&p).is_some() {
             return Ok(()); // content goes through `ns_control_write`
         }
-        self.inner.lock().write_file_arc("/", &p, data)
+        let unpriv = self.lacks_fsetid();
+        let mut s = self.inner.lock();
+        s.write_file_arc("/", &p, data)?;
+        s.kill_suid(&p, unpriv);
+        Ok(())
+    }
+    /// Linux `capable_wrt_inode_uidgid(CAP_FSETID)`: tenant processes are
+    /// kernel uid 0 of their tenant and hold every capability until a user
+    /// namespace maps that uid to a non-root inside id (bwrap's `--uid N`:
+    /// execve as non-root drops the effective set), or leaves it unmapped
+    /// (inode owner not mapped). Only then do writes strip setuid/setgid.
+    fn lacks_fsetid(&self) -> bool {
+        self.userns.as_ref().is_some_and(|n| n.lock().uid() != 0)
     }
     pub fn write_file_mode(
         &mut self,
@@ -444,7 +460,11 @@ impl CowVfs {
         if crate::userns::File::from_path(&p).is_some() {
             return Ok(()); // content goes through `ns_control_write`
         }
-        self.inner.lock().truncate_file("/", &p, new_len)
+        let unpriv = self.lacks_fsetid();
+        let mut s = self.inner.lock();
+        s.truncate_file("/", &p, new_len)?;
+        s.kill_suid(&p, unpriv);
+        Ok(())
     }
     pub fn diff_since(&self, base_snap: &VfsSnapshot) -> Vec<VfsDiffEntry> {
         self.inner.lock().diff_since(base_snap)
@@ -787,6 +807,23 @@ impl VfsState {
         }
         self.overlay.insert(path, entry);
         Ok(())
+    }
+
+    /// Linux `file_remove_privs` after a content change by a caller without
+    /// CAP_FSETID: clear S_ISUID always, and S_ISGID when group-execute is
+    /// set (S_ISGID without S_IXGRP is mandatory locking, left alone).
+    /// The entry was just written, so this is an in-place O(1) mode edit.
+    fn kill_suid(&mut self, path: &str, unprivileged: bool) {
+        if !unprivileged {
+            return;
+        }
+        if let Some(OverlayEntry::File(_, mode)) = self.overlay.get_mut(path) {
+            let mut kill = 0o4000;
+            if *mode & 0o010 != 0 {
+                kill |= 0o2000;
+            }
+            *mode &= !kill;
+        }
     }
 
     fn write_file_inner(
@@ -1261,6 +1298,31 @@ mod tests {
         assert_eq!(c.usage().max_inodes, 3);
     }
     use super::*;
+
+    #[test]
+    fn write_strips_setuid_only_without_cap_fsetid() {
+        let mut vfs = CowVfs::new(1 << 20);
+        vfs.write_file("/workspace", "su", b"a").unwrap();
+        vfs.chmod("/workspace", "su", 0o6755).unwrap();
+        vfs.write_file("/workspace", "sg", b"a").unwrap();
+        vfs.chmod("/workspace", "sg", 0o2644).unwrap();
+        // Tenant root keeps CAP_FSETID: no strip.
+        vfs.write_file("/workspace", "su", b"b").unwrap();
+        assert_eq!(vfs.file_mode("/workspace", "su").unwrap(), 0o6755);
+        // Mapped to a non-root inside id (bwrap --uid 1000): strip S_ISUID,
+        // S_ISGID only with group-exec.
+        vfs.unshare_user();
+        vfs.ns_control_write("/proc/self/uid_map", 0, b"1000 0 1\n")
+            .unwrap();
+        assert_eq!(vfs.ids().0, 1000);
+        vfs.write_file("/workspace", "su", b"c").unwrap();
+        assert_eq!(vfs.file_mode("/workspace", "su").unwrap(), 0o755);
+        vfs.truncate_file("/workspace", "sg", 0).unwrap();
+        assert_eq!(vfs.file_mode("/workspace", "sg").unwrap(), 0o2644);
+        vfs.chmod("/workspace", "sg", 0o4710).unwrap();
+        vfs.truncate_file("/workspace", "sg", 0).unwrap();
+        assert_eq!(vfs.file_mode("/workspace", "sg").unwrap(), 0o710);
+    }
 
     #[test]
     fn chmod_x_bit_round_trips_across_snapshots() {

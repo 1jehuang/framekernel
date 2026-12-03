@@ -44,7 +44,8 @@ Real: `read`, `write`, `close`, `fstat`, `lseek`, `mmap`, `mprotect`, `munmap`,
 `openat`, `mkdirat`, `newfstatat`, `unlinkat`, `readlinkat`, `unshare`,
 `epoll_create`, `epoll_create1`, `eventfd`, `eventfd2`, `dup3`, `pipe2`, `prlimit64`, `renameat2`, `getrandom`, `statx`,
 `close_range`, `faccessat2`, `fchmod`, `fchmodat`, `fchmodat2` (stored 07777
-bits carried through snapshots; every task is root, so no setuid strip on write),
+bits carried through snapshots; writes and truncates strip S_ISUID, and S_ISGID
+with S_IXGRP, only when a user namespace leaves the caller without CAP_FSETID),
 `madvise` (`MADV_DONTNEED` drops/zeroes pages),
 `fsync`, `fdatasync`, `syncfs`, `sync_file_range` (memory-backed VFS: flush
 write-back buffer), `waitid` (`P_ALL`/`P_PID`/`P_PGID`, `WNOWAIT`), `sendfile`, `copy_file_range`
