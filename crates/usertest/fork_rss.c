@@ -28,17 +28,19 @@ int main(int argc, char **argv) {
     if (p == MAP_FAILED) { printf("FORKRSS mb=%zu mmap failed\n", mb); continue; }
     for (size_t o = 0; o < len; o += 4096) p[o] = (char)o;
     long long f[runs], r[runs];
+    int fails = 0;
     for (int k = 0; k < runs; k++) {
       long long t0 = now_ns();
       pid_t c = fork();
       if (c == 0) _exit(0);
+      if (c < 0) fails++;
       long long t1 = now_ns();
       waitpid(c, 0, 0);
       long long t2 = now_ns();
       f[k] = (t1 - t0) / 1000; r[k] = (t2 - t0) / 1000;
     }
     qsort(f, runs, sizeof f[0], cmp); qsort(r, runs, sizeof r[0], cmp);
-    printf("FORKRSS mb=%zu fork_us=%lld rt_us=%lld\n", mb, f[runs / 2], r[runs / 2]);
+    printf("FORKRSS mb=%zu fork_us=%lld rt_us=%lld fails=%d\n", mb, f[runs / 2], r[runs / 2], fails);
     fflush(stdout);
     munmap(p, len);
   }
