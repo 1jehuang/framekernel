@@ -143,6 +143,9 @@ pub fn add(c: Ctr, n: u64) {
 }
 
 static TLB_BASE: AtomicU64 = AtomicU64::new(0);
+/// `linux_abi::sched_counters()` (preempts, switches) at `reset()`, so each
+/// workload record carries its own scheduler deltas.
+static SCHED_BASE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Clear all counters at the start of a workload.
 pub fn reset() {
@@ -156,6 +159,9 @@ pub fn reset() {
     }
     #[cfg(any(target_os = "uefi", target_os = "none"))]
     TLB_BASE.store(hal::tlb::stats().0, Relaxed);
+    let (p, w) = crate::linux_abi::sched_counters();
+    SCHED_BASE[0].store(p, Relaxed);
+    SCHED_BASE[1].store(w, Relaxed);
 }
 
 /// Print a compact per-workload profile. `total` is the workload wall cycles.
@@ -182,7 +188,21 @@ pub fn report(tag: &str, total: u64) {
     let idle = SYS_CYC[24].load(Relaxed) + SYS_CYC[202].load(Relaxed);
     let user = USER_CYC.load(Relaxed);
     let other = total.saturating_sub(sys_total + fault_total + user);
-    record(tag, total, user, sys_total, fault_total, idle);
+    let (p, w) = crate::linux_abi::sched_counters();
+    let preempts = p.wrapping_sub(SCHED_BASE[0].load(Relaxed));
+    let switches = w.wrapping_sub(SCHED_BASE[1].load(Relaxed));
+    record(
+        tag,
+        [
+            total,
+            user,
+            sys_total,
+            fault_total,
+            idle,
+            switches,
+            preempts,
+        ],
+    );
     let pct = |x: u64| if total == 0 { 0 } else { x * 100 / total };
     hal::kprintln!(
         "[acct] {} total={} user={} ({}%) exec_setup+teardown={} ({}%) syscalls={} n={} ({}%) faults={} n={} ({}%) idle~={}",
@@ -245,7 +265,7 @@ pub fn report(tag: &str, total: u64) {
 /// so per-sample lines from a fast release kernel can scroll out before the
 /// harness polls; the end-of-run summary always survives.
 const NREC: usize = 256;
-const REC_FIELDS: usize = 8; // tag[0..3], total, user, sys, fault, idle
+const REC_FIELDS: usize = 10; // tag[0..3], total, user, sys, fault, idle, switches, preempts
 static REC: [AtomicU64; NREC * REC_FIELDS] = [const { AtomicU64::new(0) }; NREC * REC_FIELDS];
 static NREC_USED: AtomicU64 = AtomicU64::new(0);
 
@@ -279,7 +299,7 @@ pub fn set_summary_label(label: Option<&str>) {
     }
 }
 
-fn record(tag: &str, total: u64, user: u64, sys: u64, fault: u64, idle: u64) {
+fn record(tag: &str, f: [u64; REC_FIELDS - 3]) {
     let i = NREC_USED.load(Relaxed) as usize;
     if i >= NREC {
         return;
@@ -290,7 +310,9 @@ fn record(tag: &str, total: u64, user: u64, sys: u64, fault: u64, idle: u64) {
         LABEL[2].load(Relaxed),
     ];
     let t = if l[0] != 0 { l } else { pack_tag(tag) };
-    let v = [t[0], t[1], t[2], total, user, sys, fault, idle];
+    let mut v = [0u64; REC_FIELDS];
+    v[..3].copy_from_slice(&t);
+    v[3..].copy_from_slice(&f);
     for (k, x) in v.iter().enumerate() {
         REC[i * REC_FIELDS + k].store(*x, Relaxed);
     }
@@ -330,8 +352,9 @@ pub fn print_summary() {
             median(&mut col(6)),
             median(&mut col(7)),
         );
+        let (msw, mpr) = (median(&mut col(8)), median(&mut col(9)));
         hal::kprintln!(
-            "[bench-summary] {} n={} first={} med={} min={} max={} user={} sys={} fault={} other={} idle~={} cyc",
+            "[bench-summary] {} n={} first={} med={} min={} max={} user={} sys={} fault={} other={} idle~={} cyc switches={} preempts={}",
             unpack_tag(tag_of(i)),
             j - s,
             get(i, 3),
@@ -342,7 +365,9 @@ pub fn print_summary() {
             ms,
             mf,
             mt.saturating_sub(mu + ms + mf),
-            mi
+            mi,
+            msw,
+            mpr
         );
         i = j;
     }
