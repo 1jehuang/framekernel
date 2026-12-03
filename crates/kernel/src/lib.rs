@@ -1708,6 +1708,48 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         linux_abi::idle_spins() - s0,
                     );
                 }
+                if let Ok(url) = cproc.vfs.read_file("/", "/workspace/net-git/url") {
+                    // `git clone https://` over the same path (run-qemu-net-git.sh):
+                    // DNS name -> UDP resolver, TLS 1.3 in libcurl/OpenSSL,
+                    // git-remote-https + index-pack as forked children.
+                    let small = |f: &vfs::FileRef| -> alloc::string::String {
+                        let mut b = [0u8; 256];
+                        let n = f.read_at(0, &mut b);
+                        alloc::string::String::from_utf8_lossy(&b[..n]).trim().into()
+                    };
+                    let url = small(&url);
+                    let mut vfs = cproc.vfs.fork();
+                    if let Some(d) = linux_abi::external_dns() {
+                        let _ = vfs.mkdir("/", "/etc");
+                        let conf =
+                            alloc::format!("nameserver {}.{}.{}.{}\n", d[0], d[1], d[2], d[3]);
+                        vfs.write_file("/", "/etc/resolv.conf", conf.as_bytes())
+                            .expect("write /etc/resolv.conf");
+                    }
+                    let (proc, status) = run_build_fixture(
+                        vfs,
+                        121,
+                        "/bin/git",
+                        &[
+                            "/bin/git",
+                            "-c",
+                            "http.sslCAInfo=/workspace/net-git/ca.pem",
+                            "clone",
+                            "--quiet",
+                            &url,
+                            "/workspace/net-git/clone",
+                        ],
+                    );
+                    let nonce = proc
+                        .vfs
+                        .read_file("/", "/workspace/net-git/clone/nonce.txt")
+                        .map(|f| small(&f))
+                        .unwrap_or_else(|_| alloc::string::String::from("<missing>"));
+                    kprintln!(
+                        "[rust-kernel] NET git clone {url} exit status={status} nonce={nonce}"
+                    );
+                    assert_eq!(status, 0, "guest git clone {url} failed");
+                }
                 if cproc.vfs.read_file("/", "/bin/memcg_accept").is_ok() {
                     // Launch the tenant under a control-plane quota (the parent
                     // cgroup's memory.max): 64 MiB above current usage.

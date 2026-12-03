@@ -139,6 +139,21 @@ const SYS_EPOLL_PWAIT: u64 = 281;
 const SYS_OPENAT: u64 = 257;
 const SYS_MKDIRAT: u64 = 258;
 const SYS_NEWFSTATAT: u64 = 262;
+
+/// `st_mode` of a regular file. The CoW VFS keeps no permission bits yet
+/// (chmod is accepted as a no-op), so executability follows content the way
+/// execve already does: ELF images and `#!` scripts report 0755, everything
+/// else 0644. git's helper lookup (is_executable: S_ISREG + S_IXUSR) and
+/// shells' PATH search depend on the bit.
+fn reg_mode(d: &crate::filedata::FileData) -> u32 {
+    let mut magic = [0u8; 4];
+    let n = d.read_at(0, &mut magic);
+    if (n == 4 && magic == *b"\x7fELF") || (n >= 2 && magic[..2] == *b"#!") {
+        0o100755
+    } else {
+        0o100644
+    }
+}
 const SYS_UNLINKAT: u64 = 263;
 const SYS_SYMLINKAT: u64 = 266;
 const SYS_READLINKAT: u64 = 267;
@@ -3444,7 +3459,7 @@ impl ProcessContext {
         } else if sock {
             0o140755 // S_IFSOCK
         } else {
-            0o100644
+            self.file_data("/", &norm).map(|d| reg_mode(&d)).unwrap_or(0o100644) as u16
         };
         stx[28..30].copy_from_slice(&mode.to_le_bytes());
         stx[32..40].copy_from_slice(&path_ino(&norm).to_le_bytes());
@@ -3512,7 +3527,7 @@ impl ProcessContext {
                 Err(e) => return e.to_errno(),
             };
             // Linux x86_64 `struct stat` is 144 bytes; st_mode @ offset 24, st_size @ offset 48.
-            let mode: u32 = 0o100644; // S_IFREG | 0644
+            let mode: u32 = reg_mode(&data);
             st[24..28].copy_from_slice(&mode.to_le_bytes());
             st[48..56].copy_from_slice(&(data.len() as i64).to_le_bytes());
         }
@@ -3553,7 +3568,11 @@ impl ProcessContext {
                     self.file_data("/", path).map(|d| d.len()).unwrap_or(0) as i64
                 };
                 let ino = path_ino(path);
-                let mode: u32 = if is_dir { 0o040755 } else { 0o100644 }; // S_IFDIR or S_IFREG
+                let mode: u32 = if is_dir {
+                    0o040755
+                } else {
+                    self.file_data("/", path).map(|d| reg_mode(&d)).unwrap_or(0o100644)
+                };
                 st[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
                 st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
                 st[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
