@@ -111,13 +111,7 @@ pgrep -f '^bash /usr/local/bin/rk-job' >/dev/null && { touch /srv/rk/last-activi
 last=\$(stat -c %Y /srv/rk/last-activity 2>/dev/null || echo 0)
 up=\$(cut -d. -f1 /proc/uptime)
 (( up > $IDLE_MIN*60 && \$(date +%s) - last > $IDLE_MIN*60 )) && { logger rk-idle-check: idle, powering off; shutdown -h now; }
-# Prune finished job dirs (outputs are rsynced back): >120 min old, or >45 min
-# when the disk is over 80% full. Never touch a dir whose rk-job is still running.
-use=\$(df --output=pcent /srv/rk | tail -1 | tr -dc 0-9)
-age=120; (( use > 80 )) && age=45
-for d in \$(find /srv/rk/jobs -mindepth 1 -maxdepth 1 -mmin +\$age 2>/dev/null); do
-  pgrep -f "rk-job \$(basename "\$d") " >/dev/null || rm -rf "\$d"
-done
+# Job src/ pruning (out/ kept) runs from cloud-qemu.sh via scripts/rk-prune.sh.
 exit 0
 EOS
 cat > /usr/local/bin/rk-job <<'EOS'
@@ -250,6 +244,8 @@ if (( DIRTY )); then
   rm -f "$FL"
 fi
 log "job $JOB on $ip: $*"
+# Free disk first: drop src/ of finished jobs (keeps out/), see rk-prune.sh.
+"${RS[@]}" ubuntu@"$ip" bash -s -- /srv/rk/jobs < "$ROOT/scripts/rk-prune.sh" || true
 set +e
 # --rust VER / JOB_RUST=VER: per-job toolchain (cached on the runner); the
 # image's pinned toolchain is only the default.
@@ -257,6 +253,8 @@ WRAP=(); [[ -n "${JOB_RUST:-}" ]] && WRAP=(scripts/cloud-rust-wrap.sh "$JOB_RUST
 "${RS[@]}" ubuntu@"$ip" RK_IMAGE="${RK_IMAGE:-rk-arch}" KANI_JOBS="${KANI_JOBS:-}" BIOS_FEATURES="${BIOS_FEATURES:-}" AWS_METAL_TYPE="${AWS_METAL_TYPE:-}" RELEASE="${RELEASE:-}" bash /usr/local/bin/rk-job "$JOB" "$SHA" "$DIRTY" "${WRAP[@]}" "$@"
 rc=$?
 set -e
+# Mark the job finished for rk-prune.sh (also covers runners whose rk-job predates it).
+"${RS[@]}" ubuntu@"$ip" "test -d /srv/rk/jobs/$JOB/out && echo $rc > /srv/rk/jobs/$JOB/out/rc" || true
 mkdir -p "$ROOT/target/cloud-qemu/$JOB"
 rsync -a -e "ssh ${SSH_OPTS[*]}" "ubuntu@$ip:/srv/rk/jobs/$JOB/out/" "$ROOT/target/cloud-qemu/$JOB/" 2>/dev/null || true
 log "job $JOB rc=$rc (outputs: target/cloud-qemu/$JOB/)"
