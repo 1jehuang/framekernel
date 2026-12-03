@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use crate::cas::CasDigest;
 use crate::filedata::FileData;
 use core::sync::atomic::{AtomicBool, Ordering};
-use hal::mm::SpinLock;
+use hal::mm::{SpinLock, SpinLockGuard};
 
 /// Shared, frame-backed file contents (O(1) clone; per-page CoW on write).
 pub type FileRef = Arc<FileData>;
@@ -302,6 +302,33 @@ impl CowVfs {
         let norm = self.canon(cwd, raw, follow)?;
         self.translate(norm, write)
     }
+    /// `xl_at` plus the namespace lock, held from resolving to the caller's
+    /// operation: an fd handle's current name is read in the same critical
+    /// section that acts on it, so a concurrent rename cannot redirect the
+    /// operation to whatever later sits at the old name.
+    fn xg_at(
+        &self,
+        cwd: &str,
+        raw: &str,
+        write: bool,
+        follow: bool,
+    ) -> Result<(SpinLockGuard<'_, VfsState>, String), VfsError> {
+        if raw.starts_with(HANDLE_PREFIX) {
+            let g = self.inner.lock();
+            let p = g.resolve_handle(raw)?;
+            return Ok((g, p));
+        }
+        let p = self.xl_at(cwd, raw, write, follow)?;
+        Ok((self.inner.lock(), p))
+    }
+    fn xg(
+        &self,
+        cwd: &str,
+        raw: &str,
+        write: bool,
+    ) -> Result<(SpinLockGuard<'_, VfsState>, String), VfsError> {
+        self.xg_at(cwd, raw, write, true)
+    }
     /// Backing path of an already-canonical path or fd handle key.
     fn backing(&self, norm: &str) -> Result<String, VfsError> {
         if norm.starts_with(HANDLE_PREFIX) {
@@ -572,6 +599,12 @@ impl CowVfs {
     /// `st_ino`/`d_ino` of an already-canonical namespace path: stable
     /// across stats, shared by hard links, carried across rename.
     pub fn ino(&self, norm: &str) -> u64 {
+        if norm.starts_with(HANDLE_PREFIX) {
+            let g = self.inner.lock();
+            return g
+                .resolve_handle(norm)
+                .map_or_else(|_| path_ino(norm), |p| g.ino(&p));
+        }
         match self.backing(norm) {
             Ok(p) => self.inner.lock().ino(&p),
             Err(_) => path_ino(norm),
@@ -579,6 +612,10 @@ impl CowVfs {
     }
     /// `st_nlink` of a regular file at an already-canonical path.
     pub fn nlink(&self, norm: &str) -> u64 {
+        if norm.starts_with(HANDLE_PREFIX) {
+            let g = self.inner.lock();
+            return g.resolve_handle(norm).map_or(1, |p| g.nlink(&p));
+        }
         match self.backing(norm) {
             Ok(p) => self.inner.lock().nlink(&p),
             Err(_) => 1,
@@ -588,9 +625,9 @@ impl CowVfs {
     /// either name are visible through both; `old` is not followed (Linux
     /// `link` without AT_SYMLINK_FOLLOW).
     pub fn link(&mut self, cwd: &str, old: &str, new: &str, follow: bool) -> Result<(), VfsError> {
-        let o = self.xl_at(cwd, old, false, follow)?;
         let n = self.xl_at(cwd, new, true, false)?;
-        self.inner.lock().link("/", &o, &n)
+        let (mut g, o) = self.xg_at(cwd, old, false, follow)?;
+        g.link("/", &o, &n)
     }
     pub fn fork(&mut self) -> Self {
         let s = self.inner.lock().fork();
@@ -630,16 +667,16 @@ impl CowVfs {
         self.inner.lock().format_proc_vfs_diff()
     }
     pub fn mkdir(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
-        let p = self.xl_at(cwd, raw, true, false)?;
-        self.inner.lock().mkdir("/", &p)
+        let (mut g, p) = self.xg_at(cwd, raw, true, false)?;
+        g.mkdir("/", &p)
     }
     pub fn mkdir_mode(&mut self, cwd: &str, raw: &str, mode: u16) -> Result<(), VfsError> {
-        let p = self.xl_at(cwd, raw, true, false)?;
-        self.inner.lock().mkdir_mode("/", &p, mode)
+        let (mut g, p) = self.xg_at(cwd, raw, true, false)?;
+        g.mkdir_mode("/", &p, mode)
     }
     pub fn st_mode(&self, cwd: &str, raw: &str) -> Result<u32, VfsError> {
-        let p = self.xl(cwd, raw, false)?;
-        self.inner.lock().st_mode("/", &p)
+        let (mut g, p) = self.xg(cwd, raw, false)?;
+        g.st_mode("/", &p)
     }
     /// True once a symlink exists in this namespace (slow path active).
     pub fn has_links(&self) -> bool {
@@ -652,8 +689,8 @@ impl CowVfs {
     }
     /// `lstat` mode: a final symlink is reported as `S_IFLNK | 0777`.
     pub fn lst_mode(&self, cwd: &str, raw: &str) -> Result<u32, VfsError> {
-        let p = self.xl_at(cwd, raw, false, false)?;
-        self.inner.lock().st_mode("/", &p)
+        let (mut g, p) = self.xg_at(cwd, raw, false, false)?;
+        g.st_mode("/", &p)
     }
     /// `symlink(target, cwd + raw)`: EEXIST if the name exists (a final
     /// link is not followed), ENOENT for an empty target or missing parent.
@@ -664,39 +701,36 @@ impl CowVfs {
         if target.len() >= crate::pathwalk::PATH_MAX {
             return Err(VfsError::NameTooLong);
         }
-        let p = self.xl_at(cwd, raw, true, false)?;
-        let mut s = self.inner.lock();
+        let (mut s, p) = self.xg_at(cwd, raw, true, false)?;
         let r = s.symlink("/", &p, target);
         self.links.store(s.links, Ordering::Release);
         r
     }
     /// `readlink`: the target of a final symlink; EINVAL for a non-link.
     pub fn readlink(&self, cwd: &str, raw: &str) -> Result<Arc<[u8]>, VfsError> {
-        let p = self.xl_at(cwd, raw, false, false)?;
-        self.inner.lock().readlink(&p)
+        let (mut g, p) = self.xg_at(cwd, raw, false, false)?;
+        g.readlink(&p)
     }
     pub fn check_write_quota(&self, cwd: &str, raw: &str, len: usize) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
-        self.inner.lock().check_write_quota("/", &p, len)
+        let (mut g, p) = self.xg(cwd, raw, true)?;
+        g.check_write_quota("/", &p, len)
     }
     pub fn write_file(&mut self, cwd: &str, raw: &str, data: &[u8]) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
+        let unpriv = self.lacks_fsetid();
+        let (mut s, p) = self.xg(cwd, raw, true)?;
         if crate::userns::File::from_path(&p).is_some() {
             return Ok(()); // content goes through `ns_control_write`
         }
-        let unpriv = self.lacks_fsetid();
-        let mut s = self.inner.lock();
         s.write_file("/", &p, data)?;
         s.kill_suid(&p, unpriv);
         Ok(())
     }
     pub fn write_file_arc(&mut self, cwd: &str, raw: &str, data: FileRef) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
+        let unpriv = self.lacks_fsetid();
+        let (mut s, p) = self.xg(cwd, raw, true)?;
         if crate::userns::File::from_path(&p).is_some() {
             return Ok(()); // content goes through `ns_control_write`
         }
-        let unpriv = self.lacks_fsetid();
-        let mut s = self.inner.lock();
         s.write_file_arc("/", &p, data)?;
         s.kill_suid(&p, unpriv);
         Ok(())
@@ -716,8 +750,8 @@ impl CowVfs {
         data: &[u8],
         mode: u16,
     ) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
-        self.inner.lock().write_file_mode("/", &p, data, mode)
+        let (mut g, p) = self.xg(cwd, raw, true)?;
+        g.write_file_mode("/", &p, data, mode)
     }
     /// Mount a lazy NVMe rootfs file at backing `path` (M-lazy-1).
     pub fn insert_lazy(
@@ -729,14 +763,18 @@ impl CowVfs {
         self.inner.lock().insert_lazy(path, file, mode)
     }
     pub fn file_mode(&self, cwd: &str, raw: &str) -> Result<u16, VfsError> {
-        let p = self.xl(cwd, raw, false)?;
-        self.inner.lock().file_mode("/", &p)
+        let (mut g, p) = self.xg(cwd, raw, false)?;
+        g.file_mode("/", &p)
     }
     pub fn chmod(&mut self, cwd: &str, raw: &str, mode: u16) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
-        self.inner.lock().chmod("/", &p, mode)
+        let (mut g, p) = self.xg(cwd, raw, true)?;
+        g.chmod("/", &p, mode)
     }
     pub fn read_file(&self, cwd: &str, raw: &str) -> Result<FileRef, VfsError> {
+        if raw.starts_with(HANDLE_PREFIX) {
+            let (g, p) = self.xg(cwd, raw, false)?;
+            return g.read_file("/", &p);
+        }
         let p = self.xl(cwd, raw, false)?;
         if let Some(f) = crate::userns::File::from_path(&p) {
             let text = match &self.userns {
@@ -766,12 +804,12 @@ impl CowVfs {
         self.inner.lock().read_file("/", &p)
     }
     pub fn rmdir(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
-        let p = self.xl_at(cwd, raw, true, false)?;
-        self.inner.lock().rmdir("/", &p)
+        let (mut g, p) = self.xg_at(cwd, raw, true, false)?;
+        g.rmdir("/", &p)
     }
     pub fn unlink(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
-        let p = self.xl_at(cwd, raw, true, false)?;
-        self.inner.lock().unlink("/", &p)
+        let (mut g, p) = self.xg_at(cwd, raw, true, false)?;
+        g.unlink("/", &p)
     }
     pub fn rename(
         &mut self,
@@ -818,12 +856,12 @@ impl CowVfs {
         is_proc_ns_dir(&p) || self.inner.lock().is_dir("/", &p)
     }
     pub fn mksock(&mut self, cwd: &str, raw: &str, id: u64) -> Result<(), VfsError> {
-        let p = self.xl_at(cwd, raw, true, false)?;
-        self.inner.lock().mksock("/", &p, id)
+        let (mut g, p) = self.xg_at(cwd, raw, true, false)?;
+        g.mksock("/", &p, id)
     }
     pub fn socket_id(&self, cwd: &str, raw: &str) -> Result<Option<u64>, VfsError> {
-        let p = self.xl(cwd, raw, false)?;
-        self.inner.lock().socket_id("/", &p)
+        let (mut g, p) = self.xg(cwd, raw, false)?;
+        g.socket_id("/", &p)
     }
     pub fn delta_bytes(&self) -> usize {
         self.inner.lock().delta_bytes()
@@ -837,12 +875,11 @@ impl CowVfs {
         self.inner.lock().set_max_inodes(max)
     }
     pub fn truncate_file(&mut self, cwd: &str, raw: &str, new_len: usize) -> Result<(), VfsError> {
-        let p = self.xl(cwd, raw, true)?;
+        let unpriv = self.lacks_fsetid();
+        let (mut s, p) = self.xg(cwd, raw, true)?;
         if crate::userns::File::from_path(&p).is_some() {
             return Ok(()); // content goes through `ns_control_write`
         }
-        let unpriv = self.lacks_fsetid();
-        let mut s = self.inner.lock();
         s.truncate_file("/", &p, new_len)?;
         s.kill_suid(&p, unpriv);
         Ok(())
@@ -854,8 +891,8 @@ impl CowVfs {
         self.inner.lock().dirty_paths_since(base_snap)
     }
     pub fn list_dir(&self, cwd: &str, raw: &str) -> Result<Vec<String>, VfsError> {
-        let p = self.xl(cwd, raw, false)?;
-        self.inner.lock().list_dir("/", &p)
+        let (mut g, p) = self.xg(cwd, raw, false)?;
+        g.list_dir("/", &p)
     }
 }
 
@@ -905,6 +942,9 @@ struct OpenIno {
     name: String,
     /// The last name it had (`/proc/self/fd` readlink of a deleted file).
     last: String,
+    /// The name it was first opened by: a rollback finds the inode there
+    /// again if the restored tree still has it (renamed since).
+    born: String,
     refs: Vec<alloc::sync::Weak<OpenToken>>,
     /// An `O_TMPFILE` (without `O_EXCL`) never linked yet: `linkat` may
     /// give it a name (Linux `I_LINKABLE`).
@@ -1090,6 +1130,27 @@ impl VfsState {
 
     /// Roll back this sandbox to an earlier `VfsSnapshot` in O(1).
     pub fn rollback(&mut self, snap: &VfsSnapshot) {
+        self.sweep();
+        // Every open inode's payload as it is now: an fd whose inode the
+        // rollback takes away keeps it (as an unlinked file would).
+        let held: Vec<(u64, OverlayEntry)> = self
+            .open
+            .opens
+            .iter()
+            .filter_map(|(&ino, o)| {
+                let e = if o.name.starts_with(ORPHAN_PREFIX) {
+                    self.open.orphans.get(&o.name)
+                } else {
+                    self.lookup_entry(&o.name)
+                };
+                match e {
+                    Some(e @ (OverlayEntry::File(..) | OverlayEntry::Lazy(..))) => {
+                        Some((ino, e.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
         self.base = snap.layer.clone();
         self.overlay.clear();
         self.charges.clear();
@@ -1097,14 +1158,66 @@ impl VfsState {
         self.diff_baseline = Some(snap.without_open());
         self.links = snap.links;
         self.inos = snap.inos.clone();
-        // The sandbox's files go back; fds of unlinked files (nothing in
-        // `snap` names their data) now resolve to nothing (ENOENT).
-        let t = Arc::make_mut(&mut self.open);
-        t.orphans.clear();
-        for o in t.opens.values_mut() {
-            if o.name.starts_with(ORPHAN_PREFIX) {
-                o.name = o.last.clone();
+        // Decided by identity, not by name: an fd stays on its name only if
+        // the restored tree has a file there with the same inode number;
+        // otherwise it holds an orphan of the pre-rollback payload (charged
+        // unconditionally: rollback cannot fail, later writes see the quota).
+        let mut orphans = BTreeMap::new();
+        let mut charges = Vec::new();
+        for (ino, e) in held {
+            let (name, born) = {
+                let o = &self.open.opens[&ino];
+                (o.name.clone(), o.born.clone())
+            };
+            let is_it = |v: &Self, n: &str| {
+                !n.is_empty()
+                    && !n.starts_with(ORPHAN_PREFIX)
+                    && v.ino(n) == ino
+                    && matches!(
+                        v.lookup_entry(n),
+                        Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..))
+                    )
+            };
+            let found = [name.as_str(), born.as_str()]
+                .into_iter()
+                .find(|n| is_it(self, n))
+                .map(String::from)
+                .or_else(|| {
+                    let t = &self.inos;
+                    let linked = t.names.get(&ino).into_iter().flatten();
+                    let renamed = t.by_path.iter().filter(|(_, i)| **i == ino).map(|(n, _)| n);
+                    linked.chain(renamed).find(|n| is_it(self, n)).cloned()
+                });
+            if let Some(n) = found {
+                Arc::make_mut(&mut self.open)
+                    .opens
+                    .get_mut(&ino)
+                    .expect("held")
+                    .name = n;
+                continue;
             }
+            let key = format!("{ORPHAN_PREFIX}{ino}");
+            let len = match &e {
+                OverlayEntry::File(d, _) => d.len(),
+                _ => 0,
+            };
+            let o = Arc::make_mut(&mut self.open)
+                .opens
+                .get_mut(&ino)
+                .expect("held");
+            if !name.starts_with(ORPHAN_PREFIX) {
+                o.last = name;
+            }
+            o.name = key.clone();
+            charges.push((key.clone(), len));
+            orphans.insert(key, e);
+        }
+        let t = Arc::make_mut(&mut self.open);
+        t.orphans = orphans;
+        // Open inodes with no payload (directories) keep their names.
+        for (key, len) in charges {
+            self.charges.insert(key, len);
+            self.delta_bytes += len;
         }
     }
 
@@ -1234,6 +1347,7 @@ impl VfsState {
             .or_insert_with(|| OpenIno {
                 name: String::from(norm),
                 last: String::from(norm),
+                born: String::from(norm),
                 refs: Vec::new(),
                 linkable: false,
             });
@@ -1358,6 +1472,7 @@ impl VfsState {
             OpenIno {
                 name: key,
                 last: String::from(last.unwrap_or("")),
+                born: String::new(),
                 refs: alloc::vec![Arc::downgrade(&tok)],
                 linkable,
             },
@@ -2873,6 +2988,45 @@ mod tests {
             vfs.write_file("/tmp", "too_big.txt", b"1234567890"),
             Err(VfsError::QuotaExceeded)
         );
+    }
+
+    #[test]
+    fn rollback_keeps_fds_by_inode_identity() {
+        let mut v = VfsState::new(1 << 20);
+        v.write_file("/", "/tmp/keep", b"old").unwrap();
+        v.write_file("/", "/tmp/moved", b"mv").unwrap();
+        let snap = v.snapshot();
+        let (keep, _t1) = v.open_handle("/tmp/keep").unwrap();
+        v.write_file("/", "/tmp/keep", b"newer").unwrap();
+        v.write_file("/", "/tmp/new", b"created").unwrap();
+        let (new, _t2) = v.open_handle("/tmp/new").unwrap();
+        let (moved, _t3) = v.open_handle("/tmp/moved").unwrap();
+        v.rename("/", "/tmp/moved", "/tmp/elsewhere", false)
+            .unwrap();
+        v.write_file("/", "/tmp/gone", b"zz").unwrap();
+        let (gone, _t4) = v.open_handle("/tmp/gone").unwrap();
+        v.unlink("/", "/tmp/gone").unwrap();
+        v.rollback(&snap);
+        // Same inode at the name: the fd stays on it (restored contents).
+        assert_eq!(v.resolve_handle(&keep).unwrap(), "/tmp/keep");
+        assert_eq!(&*v.read_file("/", "/tmp/keep").unwrap(), b"old");
+        // Created, renamed or deleted since: an orphan of today's payload.
+        for (k, data, last) in [
+            (&new, &b"created"[..], "/tmp/new"),
+            (&gone, b"zz", "/tmp/gone"),
+        ] {
+            let o = v.resolve_handle(k).unwrap();
+            assert_eq!(v.nlink(&o), 0, "{last}");
+            assert_eq!(&*v.read_file("/", &o).unwrap(), data);
+            assert_eq!(v.handle_name(k), Some((String::from(last), true)));
+        }
+        // Renamed since: its inode is back under the snapshot's name.
+        assert_eq!(v.resolve_handle(&moved).unwrap(), "/tmp/moved");
+        assert!(v.read_file("/", "/tmp/elsewhere").is_err());
+        assert_eq!(v.usage().bytes, 7 + 2);
+        drop((_t2, _t3, _t4));
+        v.reap();
+        assert_eq!(v.usage().bytes, 0);
     }
 
     #[test]
