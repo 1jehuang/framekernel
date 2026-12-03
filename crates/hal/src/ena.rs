@@ -741,6 +741,25 @@ impl Ena {
             crate::pci::enable_msix_masked(&info.pci).map_or(0, |n| n as u32),
             core::sync::atomic::Ordering::Relaxed,
         );
+        // Linux-faithful MSI-X: every vector the driver names (0 = admin/AENQ,
+        // 1 = IO queue pair 0) gets a valid LAPIC message, then the function mask
+        // is cleared. Per-vector masks stay set, so nothing is ever delivered (the
+        // driver polls); the device only sees a programmed, enabled table, which
+        // c8a.metal's ENA may require before CREATE_SQ (status 6 otherwise).
+        if let Some((table, n)) = crate::pci::msix_table(&info.pci) {
+            for v in 0..n.min(2) as u64 {
+                let e = table + 16 * v;
+                // SAFETY: `e` is entry `v` < table size inside the device's own
+                // MSI-X table BAR window (BIR/offset from its capability); MSI-X
+                // table entries are four aligned dwords.
+                unsafe {
+                    for (i, val) in [0xFEE0_0000u32, 0, 0xFF, 1].into_iter().enumerate() {
+                        core::ptr::write_volatile(crate::phys::ptr::<u32>(e + 4 * i as u64), val);
+                    }
+                }
+            }
+            crate::pci::msix_unmask_function(&info.pci);
+        }
         let mut tx_bufs = core::array::from_fn(|_| PhysFrame::from_raw(0));
         let mut rx_bufs = core::array::from_fn(|_| PhysFrame::from_raw(0));
         for f in tx_bufs.iter_mut().chain(rx_bufs.iter_mut()) {

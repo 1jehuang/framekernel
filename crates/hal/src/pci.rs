@@ -127,6 +127,69 @@ pub(crate) fn enable_msix_masked_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) 
     None
 }
 
+/// Locate the MSI-X capability: (config offset, table size, table BIR, table offset).
+fn msix_cap_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> Option<(u8, u16, u8, u32)> {
+    if (c.read(d.bus, d.dev, d.func, 0x04) >> 16) & 0x10 == 0 {
+        return None;
+    }
+    let mut ptr = (c.read(d.bus, d.dev, d.func, 0x34) & 0xFC) as u8;
+    for _ in 0..48 {
+        if ptr < 0x40 {
+            return None;
+        }
+        let hdr = c.read(d.bus, d.dev, d.func, ptr);
+        if hdr & 0xFF == 0x11 {
+            let t = c.read(d.bus, d.dev, d.func, ptr.wrapping_add(4));
+            return Some((
+                ptr,
+                (((hdr >> 16) & 0x7FF) + 1) as u16,
+                (t & 7) as u8,
+                t & !7,
+            ));
+        }
+        ptr = ((hdr >> 8) & 0xFC) as u8;
+    }
+    None
+}
+
+/// Physical address and size of the MSI-X table, from its BAR (64-bit aware).
+/// `None` when there is no MSI-X capability or the BIR names an unassigned BAR.
+pub(crate) fn msix_table_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> Option<(u64, u16)> {
+    let (_, n, bir, off) = msix_cap_with(c, d)?;
+    if bir > 5 {
+        return None;
+    }
+    let lo = c.read(d.bus, d.dev, d.func, 0x10 + bir * 4);
+    if lo & 1 != 0 {
+        return None; // I/O BAR
+    }
+    let mut base = (lo & !0xF) as u64;
+    if (lo >> 1) & 3 == 2 && bir < 5 {
+        base |= (c.read(d.bus, d.dev, d.func, 0x10 + bir * 4 + 4) as u64) << 32;
+    }
+    if base == 0 {
+        return None;
+    }
+    Some((base + off as u64, n))
+}
+
+/// Clear the MSI-X Function Mask, keeping Enable set (per-vector masks then gate
+/// delivery). Only called after every table entry was programmed and masked.
+pub(crate) fn msix_unmask_function_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> bool {
+    let Some((ptr, ..)) = msix_cap_with(c, d) else {
+        return false;
+    };
+    let hdr = c.read(d.bus, d.dev, d.func, ptr);
+    c.write(
+        d.bus,
+        d.dev,
+        d.func,
+        ptr,
+        (hdr & !(0x4000 << 16)) | (0x8000 << 16),
+    );
+    true
+}
+
 /// Program memory BAR `idx` with decode off, then enable memory decode.
 pub(crate) fn assign_bar_with<C: ConfigSpace>(c: &mut C, d: &mut PciDevice, idx: u8, addr: u64) {
     if idx > 5 {
@@ -244,6 +307,14 @@ mod x86_64 {
         assign_bar_with(&mut Ports, d, idx, addr)
     }
 
+    pub fn msix_table(d: &PciDevice) -> Option<(u64, u16)> {
+        msix_table_with(&mut Ports, d)
+    }
+
+    pub fn msix_unmask_function(d: &PciDevice) -> bool {
+        msix_unmask_function_with(&mut Ports, d)
+    }
+
     /// Scan all 256 segment-0 buses and fill `out` with endpoint devices the
     /// kernel can drive. AWS `.metal` hosts put NVMe/ENA behind root ports on
     /// high bus numbers and expose hundreds of CPU uncore functions, so bridges
@@ -324,6 +395,32 @@ pub fn read_config(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     {
         let _ = (bus, dev, func, offset);
         0xFFFF_FFFF
+    }
+}
+
+/// MSI-X table physical address and entry count; `None` if absent.
+pub fn msix_table(d: &PciDevice) -> Option<(u64, u16)> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::msix_table(d)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = d;
+        None
+    }
+}
+
+/// Clear the MSI-X function mask (Enable stays set).
+pub fn msix_unmask_function(d: &PciDevice) -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::msix_unmask_function(d)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = d;
+        false
     }
 }
 
@@ -493,6 +590,35 @@ pub fn enumerate(out: &mut [PciDevice; MAX_PCI_DEVICES]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Cfg([u32; 64]);
+    impl ConfigSpace for Cfg {
+        fn read(&mut self, _b: u8, _d: u8, _f: u8, off: u8) -> u32 {
+            self.0[off as usize / 4]
+        }
+        fn write(&mut self, _b: u8, _d: u8, _f: u8, off: u8, val: u32) {
+            self.0[off as usize / 4] = val;
+        }
+    }
+
+    /// MSI-X table lookup (64-bit BAR 2 + offset) and function-unmask keep Enable.
+    #[test]
+    fn msix_table_and_function_unmask() {
+        let mut c = Cfg([0; 64]);
+        c.0[1] = 0x0010_0006; // status: capability list
+        c.0[0x34 / 4] = 0x50;
+        c.0[0x50 / 4] = 0xC083_0011; // MSI-X, enable+mask, 132 entries, next 0
+        c.0[0x54 / 4] = 0x2000 | 2; // table at BAR2 + 0x2000
+        c.0[(0x10 + 8) / 4] = 0x8100_000C; // 64-bit prefetchable mem
+        c.0[(0x10 + 12) / 4] = 0x1;
+        let d = PciDevice::EMPTY;
+        assert_eq!(msix_table_with(&mut c, &d), Some((0x1_8100_2000, 132)));
+        assert!(msix_unmask_function_with(&mut c, &d));
+        assert_eq!(c.0[0x50 / 4] >> 16, 0x8083);
+        c.0[(0x10 + 8) / 4] = 0; // unassigned BAR
+        c.0[(0x10 + 12) / 4] = 0;
+        assert_eq!(msix_table_with(&mut c, &d), None);
+    }
 
     #[test]
     fn place_bar_skips_used_ranges() {
