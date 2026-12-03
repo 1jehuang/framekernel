@@ -70,7 +70,8 @@ pub fn parse_topology(rsdp_addr: u64) -> Option<CpuTopology> {
 
     let madt_addr = if v1.revision >= 2 {
         // SAFETY: ACPI 2.0+ RSDP extends RsdpV1 with xsdt_addr.
-        let v2 = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<RsdpV2>((rsdp_addr) as u64)) };
+        let v2 =
+            unsafe { core::ptr::read_unaligned(crate::phys::ptr::<RsdpV2>((rsdp_addr) as u64)) };
         find_table_xsdt(v2.xsdt_addr, *b"APIC")
     } else {
         find_table_rsdt(v1.rsdt_addr as u64, *b"APIC")
@@ -84,7 +85,8 @@ fn find_table_xsdt(xsdt_addr: u64, sig: [u8; 4]) -> Option<u64> {
         return None;
     }
     // SAFETY: `xsdt_addr` is a valid firmware ACPI XSDT header.
-    let hdr = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<SdtHeader>((xsdt_addr) as u64)) };
+    let hdr =
+        unsafe { core::ptr::read_unaligned(crate::phys::ptr::<SdtHeader>((xsdt_addr) as u64)) };
     let hdr_size = core::mem::size_of::<SdtHeader>();
     if &hdr.signature != b"XSDT" || (hdr.length as usize) < hdr_size {
         return None;
@@ -93,7 +95,8 @@ fn find_table_xsdt(xsdt_addr: u64, sig: [u8; 4]) -> Option<u64> {
     let base = (xsdt_addr as usize) + hdr_size;
     for i in 0..entries {
         // SAFETY: Entry `i` lies within `hdr.length`.
-        let addr = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<u64>((base + i * 8) as u64)) };
+        let addr =
+            unsafe { core::ptr::read_unaligned(crate::phys::ptr::<u64>((base + i * 8) as u64)) };
         if addr == 0 {
             continue;
         }
@@ -111,7 +114,8 @@ fn find_table_rsdt(rsdt_addr: u64, sig: [u8; 4]) -> Option<u64> {
         return None;
     }
     // SAFETY: `rsdt_addr` is a valid firmware ACPI RSDT header.
-    let hdr = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<SdtHeader>((rsdt_addr) as u64)) };
+    let hdr =
+        unsafe { core::ptr::read_unaligned(crate::phys::ptr::<SdtHeader>((rsdt_addr) as u64)) };
     let hdr_size = core::mem::size_of::<SdtHeader>();
     if &hdr.signature != b"RSDT" || (hdr.length as usize) < hdr_size {
         return None;
@@ -120,7 +124,9 @@ fn find_table_rsdt(rsdt_addr: u64, sig: [u8; 4]) -> Option<u64> {
     let base = (rsdt_addr as usize) + hdr_size;
     for i in 0..entries {
         // SAFETY: Entry `i` lies within `hdr.length`.
-        let addr = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<u32>((base + i * 4) as u64)) } as u64;
+        let addr =
+            unsafe { core::ptr::read_unaligned(crate::phys::ptr::<u32>((base + i * 4) as u64)) }
+                as u64;
         if addr == 0 {
             continue;
         }
@@ -137,7 +143,8 @@ fn find_table_rsdt(rsdt_addr: u64, sig: [u8; 4]) -> Option<u64> {
 fn parse_madt(madt_addr: u64) -> Option<CpuTopology> {
     // SAFETY: `madt_addr` points to the firmware-provided ACPI MADT table, whose
     // header is at least `size_of::<SdtHeader>()` bytes.
-    let hdr = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<SdtHeader>((madt_addr) as u64)) };
+    let hdr =
+        unsafe { core::ptr::read_unaligned(crate::phys::ptr::<SdtHeader>((madt_addr) as u64)) };
     let total_len = hdr.length as usize;
     if total_len < core::mem::size_of::<SdtHeader>() {
         return None;
@@ -145,7 +152,8 @@ fn parse_madt(madt_addr: u64) -> Option<CpuTopology> {
     // SAFETY: ACPI guarantees the MADT occupies `hdr.length` contiguous bytes of
     // firmware-reserved memory that stays mapped and unmodified during boot. All
     // further parsing goes through the bounds-checked safe slice parser below.
-    let table = unsafe { core::slice::from_raw_parts(crate::phys::ptr::<u8>(madt_addr as u64), total_len) };
+    let table =
+        unsafe { core::slice::from_raw_parts(crate::phys::ptr::<u8>(madt_addr as u64), total_len) };
     let topo = parse_madt_bytes(table)?;
     if topo.cpu_count == 0 {
         crate::kprintln!(
@@ -249,7 +257,8 @@ pub fn find_iommu_table(rsdp_addr: u64) -> Option<(crate::mitigation::IommuKind,
     }
     let (use_xsdt, root_addr) = if v1.revision >= 2 {
         // SAFETY: Revision >= 2 guarantees RSDP v2 layout with `xsdt_address`.
-        let v2 = unsafe { core::ptr::read_unaligned(crate::phys::ptr::<RsdpV2>((rsdp_addr) as u64)) };
+        let v2 =
+            unsafe { core::ptr::read_unaligned(crate::phys::ptr::<RsdpV2>((rsdp_addr) as u64)) };
         if v2.xsdt_addr != 0 {
             (true, v2.xsdt_addr)
         } else {

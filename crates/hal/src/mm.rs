@@ -696,8 +696,9 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
         // SAFETY: `bitmap` is `bitmap_pages` freshly issued, identity-mapped,
         // contiguous frames owned exclusively by the allocator for the kernel's
         // lifetime; `words * 8 <= bitmap_pages * PAGE_SIZE`, and u64 alignment holds.
-        let slice =
-            unsafe { core::slice::from_raw_parts_mut(crate::phys::ptr::<u64>(bitmap.addr), words as usize) };
+        let slice = unsafe {
+            core::slice::from_raw_parts_mut(crate::phys::ptr::<u64>(bitmap.addr), words as usize)
+        };
         if alloc.enable_bitmap(slice) {
             let sum_words = words.div_ceil(64);
             let sum_pages = (sum_words * 8).div_ceil(PAGE_SIZE);
@@ -705,7 +706,10 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
                 // SAFETY: as for the bitmap: fresh, exclusively owned,
                 // identity-mapped contiguous frames; `sum_words * 8` fits.
                 let sum = unsafe {
-                    core::slice::from_raw_parts_mut(crate::phys::ptr::<u64>(sum.addr), sum_words as usize)
+                    core::slice::from_raw_parts_mut(
+                        crate::phys::ptr::<u64>(sum.addr),
+                        sum_words as usize,
+                    )
                 };
                 alloc.enable_summary(sum);
             }

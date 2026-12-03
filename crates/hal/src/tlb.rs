@@ -230,6 +230,21 @@ mod hw {
         }
     }
 
+    /// Parked APs boot on the firmware root. Move a CPU that never loaded a
+    /// user root onto the kernel root so it sees the kernel-half direct map.
+    pub(super) fn adopt_kernel_root(k: u64) {
+        let cr3: u64;
+        // SAFETY: reading CR3 has no side effects.
+        unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+        if cr3 & !0xfff != k {
+            // SAFETY: `k` is the kernel root registered by `paging::init`. It
+            // is a superset of the firmware identity map (same slot-0 tables
+            // apart from unmapped stack guards, which no running code uses),
+            // so this AP's code, stack and IDT stay mapped.
+            unsafe { asm!("mov cr3, {}", in(reg) k, options(nostack, preserves_flags)) };
+        }
+    }
+
     pub(super) fn invlpg(va: u64) {
         // SAFETY: `invlpg` only invalidates a TLB entry.
         unsafe { asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) };
@@ -420,6 +435,12 @@ pub fn flush_all_cpus_scoped(user_only: bool) -> bool {
 /// IPI handler entry (called from the `TLB_VECTOR` interrupt stub).
 pub extern "sysv64" fn handle_ipi() {
     let me = self_index();
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    let k = KERNEL_ROOT.load(Ordering::SeqCst);
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    if k != 0 && me < MAX_CPUS && !USER_CPU[me].load(Ordering::Acquire) {
+        hw::adopt_kernel_root(k);
+    }
     if me < MAX_CPUS && PINNED[me].load(Ordering::Acquire) == 0 {
         respond(&mut X86Responder, me);
     }

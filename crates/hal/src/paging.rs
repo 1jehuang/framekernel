@@ -181,6 +181,49 @@ mod x86_64 {
             write_cr3(new_frame.addr);
         }
         install_stack_guards(new_frame.addr);
+        // Kernel direct map: mirror every identity slot (except the user slot)
+        // into the kernel half with the same tables, after the guard pages are
+        // in, so the alias has the firmware's memory types and the same guards.
+        // Supervisor-only. Adding top-level entries needs no TLB flush.
+        // SAFETY: `new_frame` is the live kernel root we own; slots 256..511
+        // are empty under the UEFI identity map, so no translation changes.
+        unsafe {
+            let root = crate::phys::ptr::<u64>(new_frame.addr);
+            // Slot 255 (phys 127.5..128 TiB) is not mirrored: slot 511 stays
+            // free for kernel scratch mappings (`phys::KERNEL_SCRATCH_BASE`).
+            for i in 0..crate::phys::KERNEL_HALF_SLOT - 1 {
+                let e = root.add(i).read_volatile();
+                let hi = root.add(crate::phys::KERNEL_HALF_SLOT + i);
+                assert!(
+                    hi.read_volatile() & FLAG_PRESENT == 0,
+                    "firmware kernel-half mapping"
+                );
+                if i != 1 && e & FLAG_PRESENT != 0 {
+                    hi.write_volatile(e & !FLAG_USER);
+                }
+            }
+        }
+        // install_stack_guards ended with an all-CPU shootdown; every AP adopts
+        // the kernel root in its IPI handler, so the direct map is live on all
+        // online CPUs and every later root copies the kernel half.
+        crate::phys::enable_direct_map();
+        // SAFETY: both addresses translate to the live kernel root frame.
+        let (lo, hi) = unsafe {
+            (
+                (new_frame.addr as *const u64).add(256).read_volatile(),
+                crate::phys::ptr::<u64>(new_frame.addr)
+                    .add(256)
+                    .read_volatile(),
+            )
+        };
+        assert!(
+            lo == hi && hi & FLAG_PRESENT != 0,
+            "kernel direct map alias"
+        );
+        crate::kprintln!(
+            "[rust-kernel] direct map: physical memory at {:#x} (PML4[256..511])",
+            crate::phys::DIRECT_MAP_BASE
+        );
         new_frame.addr
     }
 
@@ -515,7 +558,8 @@ mod x86_64 {
     /// Self-test: map a fresh frame at a high virtual address, write/read through it,
     /// verify translation, unmap it, and free the frame.
     pub fn selftest() -> Result<(), &'static str> {
-        let test_vaddr: u64 = 0xFFFF_9000_0000_0000;
+        // PML4 slot 511: kept out of the direct map for kernel scratch mappings.
+        let test_vaddr: u64 = crate::phys::KERNEL_SCRATCH_BASE;
         let frame = mm::alloc_frame().ok_or("OOM in paging selftest")?;
 
         // W^X must be rejected.
@@ -603,8 +647,12 @@ mod x86_64 {
             let src = crate::phys::ptr::<u64>(cur_pml4) as *const u64;
             let dst = crate::phys::ptr::<u64>(new_frame.addr);
             core::ptr::write_bytes(dst, 0, 512);
-            // Share kernel low-half identity mapping (PML4 slot 0) only.
+            // Share kernel low-half identity mapping (PML4 slot 0) and the
+            // kernel-half direct map (slots 256..511).
             *dst = *src;
+            for i in crate::phys::KERNEL_HALF_SLOT..512 {
+                *dst.add(i) = *src.add(i) & !FLAG_USER;
+            }
         }
         Some(new_frame.addr)
     }
@@ -1281,6 +1329,13 @@ mod fork_tree {
         // exclusively kernel space by contract: force supervisor access in the child.
         let kernel = m.entry(src, 0) & !FLAG_USER;
         m.set(dst, 0, kernel);
+        // Kernel-half direct map (slots 256..511): shared, supervisor-only.
+        for i in 256..512 {
+            let e = m.entry(src, i);
+            if e & FLAG_PRESENT != 0 {
+                m.set(dst, i, e & !FLAG_USER);
+            }
+        }
         if let Err(e) = populate(m, src, dst, 4) {
             destroy(m, dst, 4);
             return Err(e);
