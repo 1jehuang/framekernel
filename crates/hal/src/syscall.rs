@@ -58,6 +58,11 @@ pub(crate) struct EntryCpu {
     /// KPTI: CR3 the exit stubs load before returning to Ring 3 (`gs:[56]`):
     /// the shadow root with the user PCID, or 0 (no switch).
     pub(crate) ucr3: u64,
+    /// KPTI exit frame (`gs:[64]`): the trampolines copy the Ring 3 image
+    /// (a `PreemptFrame`) here, in `.kdata`, so it stays mapped after the
+    /// switch to the user CR3 for the final pops and `iretq`.
+    pub(crate) exit: [u64; 20],
+    _pad2: [u64; 4],
 }
 
 impl EntryCpu {
@@ -73,12 +78,17 @@ impl EntryCpu {
             stack_base: 0,
             kcr3: 0,
             ucr3: 0,
+            exit: [0; 20],
+            _pad2: [0; 4],
         }
     }
 }
 
 #[allow(dead_code)]
 pub(crate) const ENTRY_CPU_SELF: usize = 32;
+/// Offset of `EntryCpu::exit`.
+#[allow(dead_code)]
+pub(crate) const ENTRY_CPU_EXIT: usize = 64;
 const _: () = {
     assert!(core::mem::offset_of!(EntryCpu, kernel_rsp) == 0);
     assert!(core::mem::offset_of!(EntryCpu, user_rsp) == 8);
@@ -88,7 +98,9 @@ const _: () = {
     assert!(core::mem::offset_of!(EntryCpu, stack_base) == 40);
     assert!(core::mem::offset_of!(EntryCpu, kcr3) == 48);
     assert!(core::mem::offset_of!(EntryCpu, ucr3) == 56);
-    assert!(core::mem::size_of::<EntryCpu>() == 64);
+    assert!(core::mem::offset_of!(EntryCpu, exit) == ENTRY_CPU_EXIT);
+    assert!(core::mem::size_of::<EntryCpu>() == 256);
+    assert!(core::mem::size_of::<PreemptFrame>() == 160);
 };
 
 /// User x87/SSE/AVX context in the standard (non-compacted) XSAVE format.
@@ -618,7 +630,8 @@ pub(crate) mod x86_64 {
     pub(crate) static mut ENTRY_CPU: [EntryCpu; crate::tlb::MAX_CPUS] =
         [const { EntryCpu::new() }; crate::tlb::MAX_CPUS];
     /// Byte size of the `ENTRY_CPU` slot range.
-    pub(crate) const ENTRY_CPU_BYTES: usize = crate::tlb::MAX_CPUS * 64;
+    pub(crate) const ENTRY_CPU_BYTES: usize =
+        crate::tlb::MAX_CPUS * core::mem::size_of::<EntryCpu>();
     const IA32_GS_BASE: u32 = 0xC000_0101;
     const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
@@ -689,6 +702,7 @@ pub(crate) mod x86_64 {
             (*e).kcr3 = kcr3;
             (*e).ucr3 = ucr3;
         }
+        crate::trap::x86_64::set_stack_cr3_pair(kcr3, ucr3);
     }
 
     /// Syscall stack handed from `smp::start_aps` to the next AP to check in.
@@ -855,6 +869,12 @@ pub(crate) mod x86_64 {
         naked_asm!(
             "swapgs",
             "mov qword ptr gs:[8], rsp",
+            // KPTI: the user RSP is saved, so RSP is the scratch register.
+            "mov rsp, qword ptr gs:[48]",
+            "test rsp, rsp",
+            "jz 91f",
+            "mov cr3, rsp",
+            "91:",
             "mov rsp, qword ptr gs:[0]",
             "push rax",
             "push rdi",
@@ -896,6 +916,12 @@ pub(crate) mod x86_64 {
             "pop rsi",
             "pop rdi",
             "add rsp, 8", // skip saved rax (return value is in rax)
+            // KPTI: every GPR holds its user value; RSP is the scratch.
+            "mov rsp, qword ptr gs:[56]",
+            "test rsp, rsp",
+            "jz 92f",
+            "mov cr3, rsp",
+            "92:",
             "mov rsp, qword ptr gs:[8]",
             "swapgs",
             "sysretq",
@@ -1129,18 +1155,32 @@ pub(crate) mod x86_64 {
         // sysretq); CS/SS are the Ring 3 selectors. IF is clear on the
         // syscall path, so abandoning this stack cannot race an interrupt.
         // `swapgs` undoes the entry swap exactly as `sysretq`'s path does.
+        let e = ec();
         unsafe {
             asm!("swapgs", options(nostack, preserves_flags));
-            iret_resume(&img)
+            iret_resume(&img, e)
         }
     }
 
     /// Load every GPR from `img.g` and `iretq` to `img`'s Ring 3 frame.
+    /// KPTI: `img` is copied into this CPU's `e.exit` (in `.kdata`) first,
+    /// so the pops and `iretq` after the user-CR3 load stay mapped.
     #[unsafe(naked)]
     #[unsafe(link_section = ".kentry")]
-    unsafe extern "sysv64" fn iret_resume(img: &PreemptFrame) -> ! {
+    unsafe extern "sysv64" fn iret_resume(img: &PreemptFrame, e: *mut EntryCpu) -> ! {
         naked_asm!(
-            "mov rsp, rdi",
+            "mov rax, rsi",
+            "mov rsi, rdi",
+            "lea rdi, [rax + {exit}]",
+            "mov ecx, 20",
+            "cld",
+            "rep movsq",
+            "lea rsp, [rax + {exit}]",
+            "mov rax, [rax + 56]",
+            "test rax, rax",
+            "jz 93f",
+            "mov cr3, rax",
+            "93:",
             "pop r15",
             "pop r14",
             "pop r13",
@@ -1157,6 +1197,7 @@ pub(crate) mod x86_64 {
             "pop rdi",
             "pop rax",
             "iretq",
+            exit = const ENTRY_CPU_EXIT,
         );
     }
 
@@ -1353,7 +1394,7 @@ pub(crate) mod x86_64 {
         // checked_return_state (or terminated); CS/SS are the Ring 3
         // selectors. We run on the TSS RSP0 trap stack with IF clear, and
         // nothing on it needs unwinding (same as terminate_user_from_trap).
-        unsafe { iret_resume(&img) }
+        unsafe { iret_resume(&img, ec()) }
     }
 
     #[unsafe(naked)]
@@ -1456,6 +1497,7 @@ pub(crate) mod x86_64 {
             "fxsave64 [rsp]",
             "5:",
             "mov [rcx + 16], rsp",
+            "mov r9, rcx", // KPTI: keep the slot past the FP load
             // Load the fresh task image. With XSAVE its XSTATE_BV has AVX clear,
             // so XRSTOR puts the YMM upper halves in their zero init state.
             "mov rcx, rdx",
@@ -1468,11 +1510,19 @@ pub(crate) mod x86_64 {
             "2:",
             "fxrstor64 [rcx]",
             "3:",
+            // KPTI: build the iret frame in this CPU's `.kdata` exit area
+            // (mapped under the user CR3), then load the user CR3.
+            "lea rsp, [r9 + {exit_end}]",
             "push {user_ds}",
             "push rsi",
             "push {user_rflags}",
             "push {user_cs}",
             "push rdi",
+            "mov rax, [r9 + 56]",
+            "test rax, rax",
+            "jz 94f",
+            "mov cr3, rax",
+            "94:",
             "xor rax, rax",
             "xor rbx, rbx",
             "xor rcx, rcx",
@@ -1489,6 +1539,7 @@ pub(crate) mod x86_64 {
             "xor r14, r14",
             "xor r15, r15",
             "iretq",
+            exit_end = const ENTRY_CPU_EXIT + 160,
             user_ds = const USER_DS,
             user_cs = const USER_CS,
             user_rflags = const USER_RFLAGS,
@@ -1555,6 +1606,7 @@ pub(crate) mod x86_64 {
             "fxsave64 [rsp]",
             "5:",
             "mov [rcx + 16], rsp",
+            "mov r9, rcx", // KPTI: keep the slot past the FP load
             // Load the fresh task image. With XSAVE its XSTATE_BV has AVX clear,
             // so XRSTOR puts the YMM upper halves in their zero init state.
             "mov rcx, rdx",
@@ -1567,7 +1619,19 @@ pub(crate) mod x86_64 {
             "2:",
             "fxrstor64 [rcx]",
             "3:",
-            "mov rsp, rdi",
+            // KPTI: copy `img` into the `.kdata` exit area, load the user
+            // CR3, then pop and `iretq` from the mapped copy.
+            "mov rsi, rdi",
+            "lea rdi, [r9 + {exit}]",
+            "mov ecx, 20",
+            "cld",
+            "rep movsq",
+            "lea rsp, [r9 + {exit}]",
+            "mov rax, [r9 + 56]",
+            "test rax, rax",
+            "jz 95f",
+            "mov cr3, rax",
+            "95:",
             "pop r15",
             "pop r14",
             "pop r13",
@@ -1584,6 +1648,7 @@ pub(crate) mod x86_64 {
             "pop rdi",
             "pop rax",
             "iretq",
+            exit = const ENTRY_CPU_EXIT,
             xsave_on = sym crate::xstate::XSAVE_ON,
             xcr0 = const crate::xstate::XCR0_MANAGED,
             fx_bytes = const core::mem::size_of::<FxState>(),

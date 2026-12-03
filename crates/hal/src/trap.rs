@@ -242,6 +242,119 @@ pub(crate) mod x86_64 {
 
     use super::{IdtEntry, Tss64};
 
+    /// KPTI per-stack slot block just above every TSS stack top the CPU
+    /// loads (RSP0, #DF IST, NMI IST): `[kcr3][ucr3][nmi restore][-]`.
+    /// A Ring 3 interrupt frame ends exactly at the block, so the stubs reach
+    /// it at a fixed offset without GS or any unmapped memory.
+    pub(crate) const KPTI_SLOT_BYTES: u64 = 32;
+
+    /// KPTI entry from Ring 3: the very first instructions of a non-IST stub
+    /// (before any non-stack memory access). Loads this CPU's kernel CR3 from
+    /// the RSP0 slot block when the interrupted CS is Ring 3 and KPTI is on.
+    macro_rules! kpti_enter {
+        (noerr) => {
+            concat!(
+                "test byte ptr [rsp + 8], 3\n",
+                "jz 62f\n",
+                "push rax\n",
+                "mov rax, [rsp + 48]\n",
+                "test rax, rax\n",
+                "jz 61f\n",
+                "mov cr3, rax\n",
+                "61:\n",
+                "pop rax\n",
+                "62:\n"
+            )
+        };
+        (err) => {
+            concat!(
+                "test byte ptr [rsp + 16], 3\n",
+                "jz 62f\n",
+                "push rax\n",
+                "mov rax, [rsp + 56]\n",
+                "test rax, rax\n",
+                "jz 61f\n",
+                "mov cr3, rax\n",
+                "61:\n",
+                "pop rax\n",
+                "62:\n"
+            )
+        };
+    }
+
+    /// KPTI exit: replaces `iretq` with RSP at the iret frame. Returning to
+    /// Ring 3 loads the user (shadow) CR3 from the slot block first; after
+    /// the switch only the frame (mapped stack top) is touched.
+    macro_rules! kpti_iretq {
+        () => {
+            concat!(
+                "test byte ptr [rsp + 8], 3\n",
+                "jz 64f\n",
+                "push rax\n",
+                "mov rax, [rsp + 56]\n",
+                "test rax, rax\n",
+                "jz 63f\n",
+                "mov cr3, rax\n",
+                "63:\n",
+                "pop rax\n",
+                "64:\n",
+                "iretq\n"
+            )
+        };
+    }
+
+    /// Paranoid KPTI entry for IST stubs (NMI: `noerr`, #DF: `err`), which
+    /// can land in an exit window with the user CR3 live in Ring 0. Switches
+    /// to the kernel CR3 iff CR3 is this CPU's published user CR3, recording
+    /// in the slot block the value to restore (0 = none). Preserves every GPR.
+    macro_rules! kpti_paranoid_enter {
+        (noerr) => {
+            kpti_paranoid_enter!(@ "56", "64", "72")
+        };
+        (err) => {
+            kpti_paranoid_enter!(@ "64", "72", "80")
+        };
+        (@ $k:literal, $u:literal, $r:literal) => {
+            concat!(
+                "push rax\n",
+                "push rcx\n",
+                "xor ecx, ecx\n",
+                "mov [rsp + ", $r, "], rcx\n",
+                "mov rax, cr3\n",
+                "mov rcx, [rsp + ", $u, "]\n",
+                "btr rcx, 63\n",
+                "test rcx, rcx\n",
+                "jz 65f\n",
+                "cmp rax, rcx\n",
+                "jne 65f\n",
+                "mov rcx, [rsp + ", $u, "]\n",
+                "mov [rsp + ", $r, "], rcx\n",
+                "mov rcx, [rsp + ", $k, "]\n",
+                "mov cr3, rcx\n",
+                "65:\n",
+                "pop rcx\n",
+                "pop rax\n"
+            )
+        };
+    }
+
+    /// Paranoid exit (RSP at the iret frame): reload the user CR3 recorded
+    /// by `kpti_paranoid_enter`, then `iretq`.
+    macro_rules! kpti_paranoid_iretq {
+        () => {
+            concat!(
+                "push rax\n",
+                "mov rax, [rsp + 64]\n",
+                "test rax, rax\n",
+                "jz 66f\n",
+                "mov cr3, rax\n",
+                "66:\n",
+                "pop rax\n",
+                "iretq\n"
+            )
+        };
+    }
+
     /// Ring 3 path shared by every synchronous-fault stub. Entered with the
     /// stack at `[err][iret frame]` (err present) or `[iret frame]`, it
     /// builds a `PreemptFrame` (every GPR in timer-entry order above the iret
@@ -305,7 +418,7 @@ pub(crate) mod x86_64 {
                 "pop rsi\n",
                 "pop rdi\n",
                 "pop rax\n",
-                "iretq\n"
+                kpti_iretq!()
             )
         };
     }
@@ -381,6 +494,7 @@ pub(crate) mod x86_64 {
     #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_nmi() {
         naked_asm!(
+            kpti_paranoid_enter!(noerr),
             "mov qword ptr [rip + {last}], rsp",
             "push rax",
             "push rcx",
@@ -437,7 +551,7 @@ pub(crate) mod x86_64 {
             "pop rdx",
             "pop rcx",
             "pop rax",
-            "iretq",
+            kpti_paranoid_iretq!(),
             last = sym NMI_LAST_RSP,
             user = sym NMI_USER,
             n = sym NMI_COUNT,
@@ -528,9 +642,9 @@ pub(crate) mod x86_64 {
         // live segment caches stay valid across `lgdt`.
         unsafe {
             let tss = &raw mut AP_TSS[index];
-            (*tss).ist[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = top(0);
-            (*tss).rsp[0] = top(1);
-            (*tss).ist[(NMI_IST_INDEX - 1) as usize] = top(2);
+            (*tss).ist[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = top(0) - KPTI_SLOT_BYTES;
+            (*tss).rsp[0] = top(1) - KPTI_SLOT_BYTES;
+            (*tss).ist[(NMI_IST_INDEX - 1) as usize] = top(2) - KPTI_SLOT_BYTES;
             AP_NMI_TOP[index].store(top(2), Ordering::Release);
             let gdt = &raw mut AP_GDT[index];
             let (lo, hi) =
@@ -571,6 +685,46 @@ pub(crate) mod x86_64 {
     /// in a TSS (RSP0 and the #DF/NMI ISTs) on the BSP and every AP with a
     /// private TSS. KPTI maps the page below each top in the user tables:
     /// the CPU pushes the interrupt frame there before the CR3 switch.
+    /// KPTI: publish the (kernel, user) CR3 pair into the slot block above
+    /// each of this CPU's TSS stacks (RSP0, #DF and NMI IST).
+    pub(crate) fn set_stack_cr3_pair(kcr3: u64, ucr3: u64) {
+        let i = crate::percpu::cpu_id();
+        let tss: *const Tss64 = if i == 0 {
+            &raw const TSS
+        } else if i < crate::tlb::MAX_CPUS {
+            // SAFETY: in-bounds address of a static; no reference formed.
+            unsafe { &raw const AP_TSS[i] }
+        } else {
+            return;
+        };
+        // SAFETY: plain reads of this CPU's own TSS (packed: unaligned).
+        let (rsp0, ist) = unsafe {
+            (
+                (&raw const (*tss).rsp).read_unaligned()[0],
+                (&raw const (*tss).ist).read_unaligned(),
+            )
+        };
+        for slot in [
+            rsp0,
+            ist[(DOUBLE_FAULT_IST_INDEX - 1) as usize],
+            ist[(NMI_IST_INDEX - 1) as usize],
+        ] {
+            if slot == 0 {
+                continue;
+            }
+            // SAFETY: `slot` is a TSS stack value set at bring-up to
+            // `top - KPTI_SLOT_BYTES`; the 32-byte block above it is reserved
+            // in that CPU's own stack and never part of a frame. Only this
+            // CPU writes it (with IF clear or before Ring 3), and its stubs
+            // read it with 8-byte loads.
+            unsafe {
+                let p = slot as *mut u64;
+                p.write_volatile(kcr3);
+                p.add(1).write_volatile(ucr3);
+            }
+        }
+    }
+
     pub(crate) fn entry_stack_tops(mut f: impl FnMut(u64)) {
         let mut each = |tss: *const Tss64| {
             // SAFETY: reads of plain fields of a static TSS (packed: unaligned
@@ -630,6 +784,7 @@ pub(crate) mod x86_64 {
     unsafe extern "sysv64" fn isr_breakpoint() {
         // Save caller-saved registers, call Rust handler, restore, iretq.
         naked_asm!(
+            kpti_enter!(noerr),
             // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
             // usercopy or Ring 3 may have set. Clear it before any handler code;
             // IRETQ restores the saved flags.
@@ -658,7 +813,7 @@ pub(crate) mod x86_64 {
             "pop rdx",
             "pop rcx",
             "pop rax",
-            "iretq",
+            kpti_iretq!(),
             handler = sym handle_breakpoint,
             smap = sym crate::uaccess::SMAP_ACTIVE,
         );
@@ -680,6 +835,7 @@ pub(crate) mod x86_64 {
         // let `preempt_user` rewrite the image; a kernel tick only needs the
         // caller-saved registers.
         naked_asm!(
+            kpti_enter!(noerr),
             // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
             // usercopy or Ring 3 may have set. Clear it before any handler code;
             // IRETQ restores the saved flags.
@@ -726,7 +882,7 @@ pub(crate) mod x86_64 {
             "pop rsi",
             "pop rdi",
             "pop rax",
-            "iretq",
+            kpti_iretq!(),
             "2:",
             "push rax",
             "push rcx",
@@ -748,7 +904,7 @@ pub(crate) mod x86_64 {
             "pop rdx",
             "pop rcx",
             "pop rax",
-            "iretq",
+            kpti_iretq!(),
             handler = sym handle_kernel_tick,
             tick = sym handle_lapic_timer,
             preempt = sym crate::syscall::x86_64::preempt_user,
@@ -795,6 +951,7 @@ pub(crate) mod x86_64 {
     #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_device_irq() {
         naked_asm!(
+            kpti_enter!(noerr),
             // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
             // usercopy or Ring 3 may have set. Clear it before any handler code;
             // IRETQ restores the saved flags.
@@ -822,7 +979,7 @@ pub(crate) mod x86_64 {
             "pop rdx",
             "pop rcx",
             "pop rax",
-            "iretq",
+            kpti_iretq!(),
             handler = sym device_irq_handler,
             smap = sym crate::uaccess::SMAP_ACTIVE,
         );
@@ -832,6 +989,7 @@ pub(crate) mod x86_64 {
     #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_tlb_shootdown() {
         naked_asm!(
+            kpti_enter!(noerr),
             // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
             // usercopy or Ring 3 may have set. Clear it before any handler code;
             // IRETQ restores the saved flags.
@@ -859,7 +1017,7 @@ pub(crate) mod x86_64 {
             "pop rdx",
             "pop rcx",
             "pop rax",
-            "iretq",
+            kpti_iretq!(),
             handler = sym crate::tlb::handle_ipi,
             smap = sym crate::uaccess::SMAP_ACTIVE,
         );
@@ -869,6 +1027,7 @@ pub(crate) mod x86_64 {
     #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_resched() {
         naked_asm!(
+            kpti_enter!(noerr),
             "cmp byte ptr [rip + {smap}], 0",
             "je 90f",
             "clac",
@@ -893,7 +1052,7 @@ pub(crate) mod x86_64 {
             "pop rdx",
             "pop rcx",
             "pop rax",
-            "iretq",
+            kpti_iretq!(),
             handler = sym crate::percpu::handle_resched_ipi,
             smap = sym crate::uaccess::SMAP_ACTIVE,
         );
@@ -944,6 +1103,7 @@ pub(crate) mod x86_64 {
     #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_double_fault() {
         naked_asm!(
+            kpti_paranoid_enter!(err),
             // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
             // usercopy or Ring 3 may have set. Clear it before any handler code;
             // IRETQ restores the saved flags.
@@ -1004,6 +1164,7 @@ pub(crate) mod x86_64 {
     #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_general_protection() {
         naked_asm!(
+            kpti_enter!(err),
             // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
             // usercopy or Ring 3 may have set. Clear it before any handler code;
             // IRETQ restores the saved flags.
@@ -1062,6 +1223,10 @@ pub(crate) mod x86_64 {
                 unsafe {
                     asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags))
                 };
+                // KPTI: the shadow's PML4 slot may only be stale.
+                if crate::paging::kpti_sync_fault(cr2) {
+                    return None;
+                }
                 let h_ptr = PAGE_FAULT_HANDLER.load(core::sync::atomic::Ordering::Acquire);
                 if h_ptr != 0 {
                     // SAFETY: `h_ptr` was stored from a valid `fn(u64, u64) -> bool` pointer.
@@ -1096,6 +1261,11 @@ pub(crate) mod x86_64 {
     #[unsafe(link_section = ".kentry")]
             unsafe extern "sysv64" fn $name() {
                 naked_asm!(
+                    ".if {has_err} == 0",
+                    kpti_enter!(noerr),
+                    ".else",
+                    kpti_enter!(err),
+                    ".endif",
                     // SMAP: clear a user/usercopy RFLAGS.AC (as isr_general_protection).
                     "cmp byte ptr [rip + {smap}], 0",
                     "je 90f",
@@ -1188,6 +1358,7 @@ pub(crate) mod x86_64 {
         // Each nested fault owns its own stack image, never a shared FP buffer.
         // This preserves legacy x87/SSE only, NOT AVX upper/extended state.
         naked_asm!(
+            kpti_enter!(err),
             // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
             // usercopy or Ring 3 may have set. Clear it before any handler code;
             // IRETQ restores the saved flags.
@@ -1232,7 +1403,7 @@ pub(crate) mod x86_64 {
             "pop rcx",
             "pop rax",
             "add rsp, 8",          // discard hardware error code
-            "iretq",
+            kpti_iretq!(),
             handler = sym handle_page_fault,
             user_trap = sym crate::syscall::x86_64::user_trap,
             vec = const 14,
@@ -1254,15 +1425,6 @@ pub(crate) mod x86_64 {
             return;
         }
         if let Some(target) = crate::uaccess::fault_recovery_target(frame.rip, frame.cs, err, cr2) {
-            // Fork CoW: a kernel usercopy write (P|W, ring 0) into a CoW user
-            // page is broken here, lock-free, and the copy instruction
-            // retried, as Linux does. Needs CR0.WP=1 (asserted at boot).
-            if err & 3 == 3
-                && frame.cs & 3 == 0
-                && crate::paging::cow_fault(cr2) == crate::paging::CowFault::Resolved
-            {
-                return;
-            }
             frame.rip = target;
             return;
         }
@@ -1298,12 +1460,13 @@ pub(crate) mod x86_64 {
         unsafe {
             let ist1_top =
                 (&raw const DOUBLE_FAULT_STACK.0 as usize) + core::mem::size_of::<IstStack>();
-            TSS.ist[0] = ist1_top as u64;
+            TSS.ist[0] = ist1_top as u64 - KPTI_SLOT_BYTES;
             let ring0_top =
                 (&raw const RING0_TRAP_STACK.0 as usize) + core::mem::size_of::<IstStack>();
-            TSS.rsp[0] = ring0_top as u64;
-            TSS.ist[(NMI_IST_INDEX - 1) as usize] =
-                (&raw const NMI_STACK.0 as u64) + core::mem::size_of::<IstStack>() as u64;
+            TSS.rsp[0] = ring0_top as u64 - KPTI_SLOT_BYTES;
+            TSS.ist[(NMI_IST_INDEX - 1) as usize] = (&raw const NMI_STACK.0 as u64)
+                + core::mem::size_of::<IstStack>() as u64
+                - KPTI_SLOT_BYTES;
 
             let tss_addr = &raw const TSS as u64;
             let tss_limit = (core::mem::size_of::<Tss64>() - 1) as u64;

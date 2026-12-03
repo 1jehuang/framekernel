@@ -355,9 +355,11 @@ mod x86_64 {
                 // The entry/exit stubs do not switch CR3 yet (KPTI 3/n):
                 // shadows are built and checked, but Ring 3 still runs on
                 // the full root.
-                kpti::ON.store(false, Ordering::Release);
+                let on = option_env!("RK_NO_KPTI").is_none();
+                kpti::ON.store(on, Ordering::Release);
                 crate::kprintln!(
-                    "[rust-kernel] KPTI: shadow tables built ({n} kernel pages mapped); CR3 switch pending"
+                    "[rust-kernel] KPTI: {} ({n} kernel pages in user page tables)",
+                    if on { "on" } else { "off (RK_NO_KPTI)" }
                 );
             }
             Err(e) => crate::kprintln!("[rust-kernel] KPTI: off ({e})"),
@@ -1020,6 +1022,25 @@ mod x86_64 {
         unsafe {
             write_cr3(pcid::cr3_value(root, p, on));
         }
+        publish_cr3_pair(root, p, on);
+    }
+
+    /// Re-publish the KPTI CR3 pair for whatever root is live (after a raw
+    /// `write_cr3` that bypassed `switch_pml4`).
+    pub(super) fn sync_cr3_pair() {
+        let root = raw_cr3() & ADDR_MASK;
+        let on = pcide();
+        let p = if on {
+            pcid::TABLE.lookup(root).unwrap_or(0)
+        } else {
+            0
+        };
+        publish_cr3_pair(root, p, on);
+    }
+
+    /// Publish (kernel, user) CR3 for the entry/exit stubs: the root's
+    /// shadow pair when KPTI is on and it has one, else (0, 0) = no switch.
+    fn publish_cr3_pair(root: u64, p: u16, on: bool) {
         let shadow = if kpti::ON.load(Ordering::Relaxed) {
             pcid::TABLE.shadow(root)
         } else {
@@ -2530,6 +2551,7 @@ impl Drop for OwnedUserPml4 {
             unsafe {
                 x86_64::write_cr3(self.original_cr3);
             }
+            x86_64::sync_cr3_pair();
         }
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
         destroy(&mut x86_64::Hardware, self.child, 4);
@@ -2626,6 +2648,7 @@ mod callback {
         let root = checked()?;
         // SAFETY: slot holds this CPU's exact original CR3 and its quiescent parent is live.
         unsafe { x86_64::write_cr3(PARENT.load(Ordering::Relaxed)) };
+        x86_64::sync_cr3_pair();
         // Free the child tables only after every CPU dropped cached walks.
         if crate::tlb::flush_all_cpus() {
             destroy(&mut x86_64::Hardware, root, 4);

@@ -25,7 +25,14 @@ contract stated over symbolic register / stack / GS state:
   * iretq frames: exact five-word frame location and contents; trampolines
     zero every GPR; context save / exit_to_kernel restore composes to "returns
     to the caller with callee-saved registers intact and eax = exit_code".
-  * CR3 / KPTI: asserts no stub writes CR3 (there is no KPTI switch today).
+  * CR3 / KPTI: every CR3 write loads a published slot (kernel: TSS slot
+    block [TS+0] / EntryCpu.kcr3 gs:[48]; user: [TS+8] / gs:[56] /
+    EntryCpu.ucr3 [ec+56]); every call into Rust and every Ring 0 return runs
+    on the kernel CR3, every Ring 3 return (iretq/sysretq) on the user CR3,
+    paranoid (NMI/#DF) exits restore exactly the entry CR3, and under a user
+    (or not yet known) CR3 only memory mapped in the shadow tables is touched
+    (the trap stack top and EntryCpu in .kdata). A zero slot means KPTI off
+    (shadow == kernel root), modelled as one shared fact. CR4 writes fail.
 
 The calls are matched in order to the `call {x}` / `x = sym path` operands in
 the naked_asm! source, and the full binary instruction sequence of each stub
@@ -69,7 +76,7 @@ IRET = struct_fields(SYSCALL_RS, "PreemptFrame")  # g is not u64: rip..ss
 assert IRET == ["rip", "cs", "rflags", "rsp", "ss"], IRET
 assert len(FRAME) == 15
 MAX_CPUS = int(re.search(r"pub const MAX_CPUS: usize = (\d+);", src("crates/hal/src/tlb.rs")).group(1))
-SLOT_BYTES = MAX_CPUS * 64
+SLOT_BYTES = MAX_CPUS * int(re.search(r"size_of::<EntryCpu>\(\) == (\d+)\)", SYSCALL_RS).group(1))
 fmask = re.search(r"pub const SYSCALL_FMASK: u64 = ([^;]*);", PRIV_RS).group(1)
 for f in ["RFLAGS_IF", "RFLAGS_TF", "RFLAGS_DF", "RFLAGS_AC", "RFLAGS_NT"]:
     if f not in fmask:
@@ -78,28 +85,59 @@ USER_CS, USER_DS, USER_RFLAGS = 0x23, 0x1B, 0x202
 
 
 def macro_arm(text, mac, arm):
-    """String items of `macro_rules! mac` arm `(arm)`, nested calls expanded."""
+    """Asm lines of `macro_rules! mac` arm `(arm)`: `concat!` pieces joined,
+    `$x:literal` metavariables substituted, nested macro calls expanded."""
     m = re.search(r"macro_rules! %s \{" % mac, text)
     if not m:
         raise Fail(f"macro {mac} not found")
     body = text[m.end():]
-    a = re.search(r"\(%s\) => \{(.*?)\n        \};" % re.escape(arm), body, re.S)
+    arm = arm.strip()
+    binds = {}
+    if arm.startswith("@"):
+        a = re.search(r"\(@ ([^)]*)\) => \{(.*?)\n        \};", body, re.S)
+        names = re.findall(r"\$(\w+):literal", a.group(1)) if a else []
+        vals = re.findall(r'"((?:[^"\\]|\\.)*)"', arm)
+        binds = dict(zip(names, vals))
+    else:
+        a = re.search(r"\(%s\) => \{(.*?)\n        \};" % re.escape(arm), body, re.S)
     if not a:
         raise Fail(f"{mac}!({arm}) arm not found")
-    out = []
-    for tok in re.finditer(r'"((?:[^"\\]|\\.)*)"|%s!\((\w+)\)' % mac, a.group(1)):
-        if tok.group(2):
-            out += macro_arm(text, mac, tok.group(2))
+    code = a.group(a.lastindex)
+    buf, out = "", []
+    for tok in re.finditer(r'"((?:[^"\\]|\\.)*)"|\$(\w+)|(\w+)!\(((?:[^()"]|"(?:[^"\\]|\\.)*")*)\)', code):
+        if tok.group(1) is not None:
+            buf += tok.group(1)
+        elif tok.group(2):
+            buf += binds[tok.group(2)]
+        elif tok.group(3) == "concat":
+            sub = macro_arm_inline(text, tok.group(4), binds)
+            buf += sub
         else:
-            out += [x.strip() for x in tok.group(1).split("\\n") if x.strip()]
+            out += [x.strip() for x in buf.split("\\n") if x.strip()]
+            buf = ""
+            out += macro_arm(text, tok.group(3), tok.group(4))
+    out += [x.strip() for x in buf.split("\\n") if x.strip()]
     return out
+
+
+def macro_arm_inline(text, args, binds):
+    """`concat!(...)` arguments joined into one string (nested macros as lines)."""
+    buf = ""
+    for tok in re.finditer(r'"((?:[^"\\]|\\.)*)"|\$(\w+)|(\w+)!\(((?:[^()"]|"(?:[^"\\]|\\.)*")*)\)', args):
+        if tok.group(1) is not None:
+            buf += tok.group(1)
+        elif tok.group(2):
+            buf += binds[tok.group(2)]
+        else:
+            buf += "\\n" + "\\n".join(macro_arm(text, tok.group(3), tok.group(4))) + "\\n"
+    return buf
 
 
 def expand_items(text, body, consts):
     """Asm strings of a naked_asm! body: string literals and macro calls in
     order, `{const}` substituted, `.if/.else/.endif` evaluated."""
     items = []
-    for tok in re.finditer(r'"((?:[^"\\]|\\.)*)"|(\w+)!\((\w+)\)', body):
+    for tok in re.finditer(r'"((?:[^"\\]|\\.)*)"|(\w+)!\(([\w ]*)\)', body):
         if tok.group(2) and tok.group(2) != "naked_asm":
             items += macro_arm(text, tok.group(2), tok.group(3))
         elif tok.group(1) is not None:
@@ -139,8 +177,8 @@ def naked_src(text, name):
     body = body[body.find("naked_asm!("):]
     first = body.split("\n", 1)[0]
     body = first if first.rstrip().endswith(");") else body[: body.find("\n        );")]
-    if "_asm!(" in body.replace("naked_asm!(", ""):
-        consts = {k: int(v, 0) for k, v in re.findall(r"(\w+) = const ([0-9a-fx]+)", body)}
+    if re.search(r"\w+!\(", body.replace("naked_asm!(", "")):
+        consts = {k: int(v, 0) for k, v in re.findall(r"(\w+) = const (0x[0-9a-f]+|\d+)\b", body)}
         syms = {k: v.split("::")[-1] for k, v in re.findall(r"(\w+) = sym ([\w:]+)", body)}
         ins = [i for i in expand_items(text, body, consts) if not re.match(r"^\d+:$", i)]
         return ins, syms
@@ -231,6 +269,9 @@ class St:
         s.killed = []   # (base, off, size) ranges overwritten by havoc
         s.log = []
         s.nfresh = 0
+        s.cr3 = "K"          # "K" kernel, "U" user (shadow), "E" entry (unknown)
+        s.cr3_entry = None   # resolved entry CR3 (paranoid exits restore it)
+        s.ring3 = None       # ring of the last tested iret-frame CS
 
     def copy(s):
         n = St()
@@ -331,7 +372,24 @@ class Checker:
         g = st.gs
         return st.facts.get(("inslots", g)) is True
 
+    def mapped_check(s, st, a, op):
+        if st.cr3 == "K" or st.facts.get(("kpti_off",)) is True or a[0] == "gs":
+            return
+        if a[0] == "G" or root(st, a[0]) not in ("TS", "EC"):
+            raise Fail(f"`{op}` touches {a[0]!r} under the {st.cr3} CR3 (not mapped in the KPTI shadow)")
+
+    def slot_kind(s, v):
+        """Which published CR3 a value is: 'K', 'U' or None."""
+        if isinstance(v, tuple) and v[:2] == ("op", "btr") and v[3] == 63:
+            v = v[2]
+        if v in (("ld", "TS", 0, 8, 0), ("gsld", "KGS", 48), ("ld", "EC", 48, 8, 0)):
+            return "K"
+        if v in (("ld", "TS", 8, 8, 0), ("gsld", "KGS", 56), ("ld", "EC", 56, 8, 0)):
+            return "U"
+        return None
+
     def load(s, st, a, size, op):
+        s.mapped_check(st, a, op)
         if a[0] == "gs":
             if not s.kernel_gs(st):
                 raise Fail(f"GS-relative read `{op}` while GS.base={st.gs!r} is not a kernel slot")
@@ -346,6 +404,7 @@ class Checker:
         return ("ld", a[0], a[1], size, 0)
 
     def store(s, st, a, size, val, op):
+        s.mapped_check(st, a, op)
         if a[0] == "gs":
             if not s.kernel_gs(st):
                 raise Fail(f"GS-relative write `{op}` with non-kernel GS {st.gs!r}")
@@ -402,8 +461,35 @@ class Checker:
                 args = [x.strip() for x in re.split(r",(?![^\[]*\])", ops_nc)] if ops_nc else []
                 st.log.append(txt)
                 nxt = pc + 1
-                if "cr3" in txt or "cr4" in txt:
-                    raise Fail(f"control-register write in entry stub: {txt}")
+                if "cr4" in txt or ("cr" in ops_nc and "cr3" not in ops_nc and mn == "mov"
+                                    and re.search(r"\bcr\d", ops_nc)):
+                    raise Fail(f"control-register access in entry stub: {txt}")
+                if mn == "mov" and args and args[0] == "cr3":
+                    k = s.slot_kind(st.r.get(args[1]))
+                    if k is None:
+                        raise Fail(f"CR3 loaded from {st.r.get(args[1])!r}, not a published KPTI slot")
+                    if st.cr3 == "E":
+                        raise Fail("CR3 written before the entry CR3 is known")
+                    st.cr3 = k
+                    st.cr3_writes = getattr(st, "cr3_writes", 0) + 1
+                    pc = nxt
+                    continue
+                if mn == "mov" and len(args) == 2 and args[1] == "cr3":
+                    s.setreg(st, args[0], ("cr3val", st.cr3))
+                    pc = nxt
+                    continue
+                if mn == "rep" and ops.startswith("movs QWORD"):
+                    n = st.r["rcx"]
+                    if not isinstance(n, int) or not st.df0:
+                        raise Fail(f"rep movsq with rcx={n!r} df0={st.df0}")
+                    for i in range(n):
+                        d, sr = st.r["rdi"], st.r["rsi"]
+                        v = s.load(st, (sr[1], sr[2]), 8, txt)
+                        s.store(st, (d[1], d[2]), 8, v, txt)
+                        st.r["rdi"], st.r["rsi"] = P(d[1], d[2] + 8), P(sr[1], sr[2] + 8)
+                    st.r["rcx"] = 0
+                    pc = nxt
+                    continue
                 if mn == "swapgs":
                     st.gs, st.kgs = st.kgs, st.gs
                     st.swaps += 1
@@ -452,9 +538,11 @@ class Checker:
                             st.rel[nb] = (rsp[1], rsp[2])
                             st.align[nb] = al
                             st.r["rsp"] = P(nb, 0)
-                elif mn in ("shl", "or", "sub", "add", "and"):
+                elif mn in ("shl", "or", "sub", "add", "and", "btr"):
                     a, b = s.val(st, args[0]), s.val(st, args[1])
-                    if mn == "shl" and isinstance(a, tuple) and a[0] == "msrhi" and b == 32:
+                    if mn == "btr" and isinstance(a, int) and isinstance(b, int):
+                        r = a & ~(1 << b)
+                    elif mn == "shl" and isinstance(a, tuple) and a[0] == "msrhi" and b == 32:
                         r = ("msrhi<<32",) + a[1:]
                     elif mn == "or" and isinstance(a, tuple) and isinstance(b, tuple) and a[0] == "msrlo" and b[0] == "msrhi<<32" and a[1:] == b[1:]:
                         r = ("msr",) + a[1:]
@@ -468,6 +556,13 @@ class Checker:
                         raise Fail(f"rdmsr of unexpected MSR {st.r['rcx']!r}")
                     st.r["rax"] = ("msrlo", 0xC0000101, st.gs)
                     st.r["rdx"] = ("msrhi", 0xC0000101, st.gs)
+                elif mn == "test" and args[1] == "0x3" and args[0].startswith("BYTE PTR [rsp+"):
+                    # iret-frame CS privilege test: frame CS is at the hardware
+                    # frame (TS-32) on entry, or wherever RSP+8 is on exit.
+                    a = addr_of(st, args[0])
+                    if a[0] != "TS":
+                        raise Fail(f"CS test `{txt}` not on the trap frame")
+                    st.flags = ("cs", s.val(st, args[0]), 3)
                 elif mn in ("cmp", "test"):
                     a, b = s.val(st, args[0]), s.val(st, args[1])
                     st.flags = (mn, a, b)
@@ -548,6 +643,12 @@ class Checker:
             if a[2] not in s.spec.get("slots", ()):
                 raise Fail(f"GS slot range base {a[2]:#x} is not ENTRY_CPU")
             return ("inslots", a[1])
+        if kind == "cs":
+            return ("cs", a)
+        if kind == "test" and a == b and s.slot_kind(a):
+            return ("kpti_off",)
+        if kind == "cmp" and isinstance(a, tuple) and a[0] == "cr3val" and s.slot_kind(b) == "U":
+            return ("cr3_is_user", a[1])
         return (kind, a, b)
 
     def assume(s, st, mn, taken):
@@ -562,6 +663,17 @@ class Checker:
             st.uret_zero = v
         if k[0] == "cmp" and k[2] == 0 and k[1] == ("glob", s.spec.get("smap")):
             st.smap_off = v
+        if k[0] == "cs":
+            # `test byte [frame.cs], 3`: zero = Ring 0 interrupted/resumed
+            st.ring3 = not v
+            if st.cr3 == "E":
+                st.cr3 = "U" if st.ring3 else "K"
+                st.cr3_entry = st.cr3
+        if k[0] == "cr3_is_user":
+            if st.cr3 == "E":
+                # axiom: CR3 is always this CPU's published kernel or user CR3
+                st.cr3 = "U" if v else "K"
+                st.cr3_entry = st.cr3
 
     def do_call(s, st, last):
         # Binary and source mnemonics are compared 1:1 (compare_source), so
@@ -580,6 +692,8 @@ class Checker:
             raise Fail(f"call {callee}: RSP {rsp!r} not 16-byte aligned")
         if not st.df0:
             raise Fail(f"call {callee}: DF not cleared (interrupt gates keep user DF)")
+        if st.cr3 != "K" and st.facts.get(("kpti_off",)) is not True:
+            raise Fail(f"call {callee}: Rust entered on the {st.cr3} CR3 (KPTI kernel CR3 not loaded)")
         if s.spec.get("smap") and not st.ac0 and not getattr(st, "smap_off", False):
             raise Fail(f"call {callee}: SMAP on but AC not cleared")
         c = CONTRACTS[callee]
@@ -606,6 +720,10 @@ class Checker:
         s.paths += 1
         if how not in s.spec["exits"]:
             raise Fail(f"unexpected exit {how}")
+        if st.facts.get(("kpti_off",)) is not True and how != "noreturn-call":
+            want = s.spec["cr3_exit"](st, how)
+            if st.cr3 != want:
+                raise Fail(f"{how} on the {st.cr3} CR3, KPTI requires {want}")
         s.spec["post"](st, how)
 
 
@@ -656,6 +774,7 @@ def syscall_spec():
         st.gsm = {("KGS", 0): P("KSTK", 0)}
         st.align = {"KSTK": 16}
         st.df0 = st.ac0 = True  # IA32_FMASK clears IF/TF/DF/AC/NT
+        st.cr3 = "U"
         return st
 
     def pre(st):
@@ -681,7 +800,7 @@ def syscall_spec():
         leak_free(st, GPR, {"KSTK", "KGS"})
 
     return dict(init=init, post=post, exits={"sysretq"}, kbases={"KSTK"},
-                call_seq=["dispatch_syscall"])
+                call_seq=["dispatch_syscall"], cr3_exit=lambda st, how: "U")
 
 
 def iret_resume_spec():
@@ -689,16 +808,29 @@ def iret_resume_spec():
         st = St()
         st.r = {r: f"k_{r}" for r in GPR}
         st.r["rdi"] = P("IMG", 0)
+        st.r["rsi"] = P("EC", 0)
         st.gs, st.kgs = "G0", "K0"
         return st
 
     def post(st, how):
         for i, f in enumerate(FRAME):
             need(st.r[f] == ("ld", "IMG", 8 * i, 8, 0), f"{f} not loaded from img.g.{f}")
-        need(st.r["rsp"] == P("IMG", 120), "iretq frame is not img.rip..img.ss")
+        exit_frame_post(st)
         need((st.gs, st.kgs) == ("G0", "K0") and st.swaps == 0, "GS changed")
 
-    return dict(init=init, post=post, exits={"iretq"}, kbases=set(), call_seq=[])
+    return dict(init=init, post=post, exits={"iretq"}, kbases={"EC"}, call_seq=[],
+                cr3_exit=lambda st, how: "U")
+
+
+EXIT_OFF = 64  # EntryCpu::exit (ENTRY_CPU_EXIT): KPTI-mapped copy of the image
+
+
+def exit_frame_post(st):
+    """`iretq` frame is the `.kdata` copy of img.rip..img.ss in EntryCpu.exit."""
+    need(st.r["rsp"] == P("EC", EXIT_OFF + 120), f"iretq RSP={st.r['rsp']!r} is not EntryCpu.exit's frame")
+    for i in range(5):
+        v = st.mem.get(("EC", EXIT_OFF + 120 + 8 * i), (0, None))[1]
+        need(v == ("ld", "IMG", 120 + 8 * i, 8, 0), f"exit frame word {i}={v!r} is not img's")
 
 
 def trampoline_spec(name):
@@ -724,9 +856,10 @@ def trampoline_spec(name):
         if resume:
             for i, f in enumerate(FRAME):
                 need(st.r[f] == ("ld", "IMG", 8 * i, 8, 0), f"{f} not from img")
-            need(st.r["rsp"] == P("IMG", 120), "iret frame not img.rip..ss")
+            exit_frame_post(st)
         else:
             rsp = st.r["rsp"]
+            need(rsp == P("EC", EXIT_OFF + 120), f"iretq RSP={rsp!r} is not EntryCpu.exit's frame")
             fr = [st.mem.get((rsp[1], rsp[2] + 8 * i), (0, None))[1] for i in range(5)]
             need(fr == ["entry_rip", USER_CS, USER_RFLAGS, "user_rsp", USER_DS],
                  f"iretq frame {fr!r}")
@@ -737,7 +870,8 @@ def trampoline_spec(name):
         # compose with exit_to_kernel from this saved state
         CHAIN.append((name, st))
 
-    return dict(init=init, post=post, exits={"iretq"}, kbases={"K", "EC"}, call_seq=[])
+    return dict(init=init, post=post, exits={"iretq"}, kbases={"K", "EC"}, call_seq=[],
+                cr3_exit=lambda st, how: "U")
 
 
 CHAIN = []
@@ -761,7 +895,8 @@ def exit_to_kernel_check(fns, saved_name, saved):
             need(st.r[r] == f"k_{r}", f"{r}={st.r[r]!r} not the caller's callee-saved value")
         need(st.r["rax"] == ("zx32", ("ld", "EC", 24, 4, 0)), f"eax={st.r['rax']!r} is not exit_code")
 
-    spec = dict(init=init, post=post, exits={"ret"}, kbases={"K", "EC", "TRAPSTK"}, call_seq=[])
+    spec = dict(init=init, post=post, exits={"ret"}, kbases={"K", "EC", "TRAPSTK"}, call_seq=[],
+                cr3_exit=lambda st, how: "K")
     c = Checker("exit_to_kernel", fns["exit_to_kernel"], spec)
     return c.run(init())
 
@@ -797,6 +932,7 @@ def trap_spec(name, errcode, smap, slots):
         st.gs, st.kgs = "G0", "K0"
         st.df0 = st.ac0 = False
         st.vec, st.errcode = vec, errcode
+        st.cr3 = "E"
         return st
 
     for cal in seq:
@@ -857,12 +993,21 @@ def trap_spec(name, errcode, smap, slots):
             else:
                 need(v == f"i_{f}", f"{f}={v!r} not restored")
 
+    def cr3_exit(st, how):
+        if paranoid:
+            need(st.cr3_entry is not None, "paranoid exit with the entry CR3 never resolved")
+            return st.cr3_entry
+        if st.cr3 == "E":
+            return "E"  # CR3 never touched (and only the trap stack was accessed)
+        need(st.ring3 is not None, "iretq without a frame-CS privilege test (KPTI exit)")
+        return "U" if st.ring3 else "K"
+
     def s_kernel(st):
         return st.facts.get(("inslots", st.gs)) is True
 
     return dict(init=init, post=post, exits={"iretq", "noreturn-call"}, kbases={"TS"},
                 call_seq=seq, smap=smap, slots=slots, paranoid=paranoid, fx_contract=True,
-                global_writes=set())
+                global_writes=set(), cr3_exit=cr3_exit)
 
 
 # --------------------------------------------------------------- driver ---
@@ -926,6 +1071,18 @@ MUTANTS = [
     ("FXSAVE area misaligned", "isr_exc_ac", _sub("sub    rsp,0x200", "sub    rsp,0x1f8")),
     ("user_trap err from wrong slot", "isr_exc_ac", _drop(lambda t: t.startswith("xchg"))),
     ("user_trap frame clobbers rbp", "isr_general_protection", _drop(lambda t: t.startswith("mov    rsp,rbp"))),
+    # KPTI CR3 switch
+    ("KPTI: Rust on user CR3 (entry switch dropped)", "isr_page_fault", _drop(lambda t: t.startswith("mov    cr3"), 0)),
+    ("KPTI: Ring 3 iretq on kernel CR3", "isr_lapic_timer", _drop(lambda t: t.startswith("mov    cr3"), 1)),
+    ("KPTI: syscall dispatch on user CR3", "syscall_entry", _drop(lambda t: t.startswith("mov    cr3"), 0)),
+    ("KPTI: sysret on kernel CR3", "syscall_entry", _drop(lambda t: t.startswith("mov    cr3"), 1)),
+    ("KPTI: sysret loads kernel slot", "syscall_entry", _sub("mov    rsp,QWORD PTR gs:0x38", "mov    rsp,QWORD PTR gs:0x30")),
+    ("KPTI: trampoline iretq on kernel CR3", "enter_user_trampoline", _drop(lambda t: t.startswith("mov    cr3"))),
+    ("KPTI: resume pops unmapped img", "resume_user_trampoline", _drop(lambda t: t.startswith("lea    rsp,[r9"))),
+    ("KPTI: iret_resume CR3 from kernel slot", "iret_resume", _sub("mov    rax,QWORD PTR [rax+0x38]", "mov    rax,QWORD PTR [rax+0x30]")),
+    ("KPTI: NMI exit restore dropped", "isr_nmi", _drop(lambda t: t.startswith("mov    cr3"), 1)),
+    ("KPTI: NMI restore slot not cleared", "isr_nmi", _drop(lambda t: t.startswith("xor    ecx,ecx"))),
+    ("KPTI: trap CR3 from user slot", "isr_tlb_shootdown", _sub("mov    rax,QWORD PTR [rsp+0x30]", "mov    rax,QWORD PTR [rsp+0x38]")),
 ]
 
 
@@ -974,8 +1131,10 @@ def main():
     smap = None
     # SMAP_ACTIVE / ENTRY_CPU addresses: taken from the first stub that
     # references them, then required identical everywhere.
+    # (after the KPTI entry prologue: the first rip-relative cmp)
     smaps = {int(re.search(r"# (0x[0-9a-f]+)", t).group(1), 16)
-             for n, ins in fns.items() if n.startswith("isr_") for _, t in ins[:1] if t.startswith("cmp")}
+             for n, ins in fns.items() if n.startswith("isr_")
+             for t in [next((t for _, t in ins[:24] if t.startswith("cmp") and "rip" in t), "")] if t}
     need(len(smaps) == 1, f"SMAP flag address not unique: {smaps}")
     smap = smaps.pop()
     slots = {int(re.search(r"# (0x[0-9a-f]+)", t).group(1), 16)
