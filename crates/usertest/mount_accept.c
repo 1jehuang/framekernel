@@ -99,8 +99,14 @@ static void child(void) {
   put("/workspace/mnt-src/a", "A");
   CHECK(mount("/workspace/mnt-src", "/workspace/mnt-b", NULL, MS_BIND, NULL) == 0, "bind");
   CHECK(get("/workspace/mnt-b/a", buf, sizeof buf) == 1 && buf[0] == 'A', "bind shows source");
-  CHECK(mount(NULL, "/workspace/mnt-b", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) == 0,
-        "remount ro");
+  /* Linux (fs/namespace.c, mnt_locked flags): in a user ns, a remount must keep
+   * nosuid/nodev/noexec that the owning ns locked on the source mount, else
+   * EPERM. bwrap and other real tools re-pass them; do the same on EPERM. */
+  int ro = mount(NULL, "/workspace/mnt-b", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL);
+  if (ro != 0 && errno == EPERM)
+    ro = mount(NULL, "/workspace/mnt-b", NULL,
+               MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+  CHECK(ro == 0, "remount ro");
   CHECK(put("/workspace/mnt-b/new", "x") == -1 && errno == EROFS, "write via ro bind -> EROFS");
   CHECK(unlink("/workspace/mnt-b/a") == -1 && errno == EROFS, "unlink via ro bind -> EROFS");
   CHECK(put("/workspace/mnt-src/b", "B") == 0, "source still writable");
