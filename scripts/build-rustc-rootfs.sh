@@ -322,7 +322,8 @@ EOF
     -C linker=/usr/bin/gcc -o "$STAGE/bin/jcode-exec-smoke"
   copy_shared_deps "$STAGE/bin/jcode-exec-smoke"
   for t in bash sh git rg cat wc ls env mkdir rm head tail sed grep; do
-    cp -L "$(command -v "$t")" "$STAGE/bin/$t"
+    p=$(command -v "$t") || { echo "diag: $t not on host, not staged" >&2; continue; }
+    cp -L "$p" "$STAGE/bin/$t"
     copy_shared_deps "$STAGE/bin/$t"
   done
   printf '%s\n' /workspace/j/source /bin/jcode-exec-smoke /workspace/j-target/debug/jcode \
@@ -353,11 +354,12 @@ if [[ -n "${JCODE_PREBUILT:-}" && -z "${JCODE_INPUT_STAGE:-}" ]]; then
     -C linker=/usr/bin/gcc -o "$STAGE/bin/jcode-exec-smoke"
   copy_shared_deps "$STAGE/bin/jcode-exec-smoke"
   for t in bash sh git rg cat wc ls env mkdir rm head tail sed grep; do
-    cp -L "$(command -v "$t")" "$STAGE/bin/$t"
+    p=$(command -v "$t") || { echo "diag: $t not on host, not staged" >&2; continue; }
+    cp -L "$p" "$STAGE/bin/$t"
     copy_shared_deps "$STAGE/bin/$t"
   done
   printf '%s\n' /workspace/j/source /bin/jcode-exec-smoke /workspace/j-target/debug/jcode \
-    /workspace/smoke > "$STAGE/workspace/acceptance.d/61-jcode-exec.run"
+    /workspace/smoke > "$STAGE/workspace/acceptance.d/61-jexec-diag.run"
 fi
 tar --format=ustar -C "$STAGE" -cf "$ARCHIVE" bin lib64 usr workspace
 ls -lh "$ARCHIVE"

@@ -1002,6 +1002,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             #[cfg(feature = "jcode-workload")]
             let mut dyn_vfs = dyn_vfs;
             #[cfg(feature = "jcode-workload")]
+            // Diagnosis rootfs (JCODE_PREBUILT) ships no sources: skip the
+            // guest build; the scripted 61-jcode-exec run drives the binary.
+            if dyn_vfs
+                .read_file("/", "/workspace/j/source/Cargo.toml")
+                .is_ok()
             {
                 let (mut built, status) = run_build_fixture_in(
                     dyn_vfs.fork(),

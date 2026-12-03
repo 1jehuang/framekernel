@@ -120,6 +120,8 @@ const SYS_CLOCK_NANOSLEEP: u64 = 230;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_EPOLL_WAIT: u64 = 232;
 const SYS_EPOLL_CTL: u64 = 233;
+const SYS_EVENTFD: u64 = 284;
+const SYS_EVENTFD2: u64 = 290;
 const SYS_TGKILL: u64 = 234;
 const SYS_TKILL: u64 = 200;
 const SYS_WAITID: u64 = 247;
@@ -189,6 +191,13 @@ const AT_FDCWD: i64 = -100;
 
 const MAX_FDS: usize = 64;
 
+/// Linux `eventfd` counter (`EFD_SEMAPHORE` / `EFD_NONBLOCK` semantics).
+struct EventCounter {
+    count: u64,
+    semaphore: bool,
+    nonblocking: bool,
+}
+
 struct PipeBuf {
     data: VecDeque<u8>,
     writers: usize,
@@ -255,6 +264,7 @@ enum FdEntry {
     PipeRead(Arc<SpinLock<PipeBuf>>),
     PipeWrite(Arc<SpinLock<PipeBuf>>),
     Epoll(Arc<SpinLock<Vec<(i32, u32)>>>),
+    EventFd(Arc<SpinLock<EventCounter>>),
     Socket(Arc<SpinLock<crate::net::TcpConn>>),
     /// A socket whose connection was cut by a snapshot thaw: `ECONNRESET`.
     Reset,
@@ -338,6 +348,7 @@ impl ProcessContext {
         match self.fds.get(fd).and_then(Option::as_ref).ok_or(-EBADF)? {
             FdEntry::PipeRead(pipe) => pipe.lock().read_nonblocking = enabled,
             FdEntry::PipeWrite(pipe) => pipe.lock().write_nonblocking = enabled,
+            FdEntry::EventFd(ev) => ev.lock().nonblocking = enabled,
             _ => return Err(-ENOTTY),
         }
         Ok(())
@@ -409,6 +420,15 @@ impl ProcessContext {
             }
             Some(FdEntry::PipeWrite(_) | FdEntry::ConsoleOut) => events & POLLOUT,
             Some(FdEntry::File { .. }) => events & (POLLIN | POLLOUT),
+            Some(FdEntry::EventFd(ev)) => {
+                let c = ev.lock().count;
+                (if c > 0 { events & POLLIN } else { 0 })
+                    | if c < u64::MAX - 1 {
+                        events & POLLOUT
+                    } else {
+                        0
+                    }
+            }
             _ => 0,
         }
     }
@@ -742,6 +762,19 @@ impl ProcessContext {
                 });
                 Ok(n)
             }
+            FdEntry::EventFd(ev) => {
+                if dst.len() < 8 {
+                    return Err(-EINVAL);
+                }
+                let mut e = ev.lock();
+                if e.count == 0 {
+                    return Err(-EAGAIN);
+                }
+                let v = if e.semaphore { 1 } else { e.count };
+                e.count -= v;
+                dst[..8].copy_from_slice(&v.to_le_bytes());
+                Ok(8)
+            }
             FdEntry::PipeRead(pipe) => {
                 let mut p = pipe.lock();
                 if dst.is_empty() {
@@ -778,6 +811,21 @@ impl ProcessContext {
             }
             FdEntry::PipeRead(_) | FdEntry::Epoll(_) | FdEntry::Socket(_) => Err(-EBADF),
             FdEntry::Reset => Err(-ECONNRESET),
+            FdEntry::EventFd(ev) => {
+                let Some(bytes) = src.get(..8) else {
+                    return Err(-EINVAL);
+                };
+                let v = u64::from_le_bytes(bytes.try_into().map_err(|_| -EINVAL)?);
+                if v == u64::MAX {
+                    return Err(-EINVAL);
+                }
+                let mut e = ev.lock();
+                if e.count.checked_add(v).is_none_or(|n| n == u64::MAX) {
+                    return Err(-EAGAIN);
+                }
+                e.count += v;
+                Ok(8)
+            }
             FdEntry::PipeWrite(pipe) => {
                 let mut p = pipe.lock();
                 if p.writers == 0 {
@@ -1070,6 +1118,8 @@ impl ProcessContext {
             SYS_CLOCK_GETRES => self.sys_clock_getres(args.a1, args.a2),
             SYS_EXIT | SYS_EXIT_GROUP => return SyscallAction::Exit(args.a1 as i32 & 0xff),
             SYS_EPOLL_CREATE1 => self.sys_epoll_create1(),
+            SYS_EVENTFD => self.sys_eventfd2(args.a1, 0),
+            SYS_EVENTFD2 => self.sys_eventfd2(args.a1, args.a2),
             SYS_EPOLL_CTL => self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32),
             SYS_EPOLL_WAIT => self.sys_epoll_wait(args.a1 as usize, args.a2, args.a3 as usize),
             SYS_UNAME => self.sys_uname(args.a1),
@@ -2036,6 +2086,26 @@ impl ProcessContext {
         woken
     }
 
+    fn sys_eventfd2(&mut self, initval: u64, flags: u64) -> i64 {
+        const EFD_SEMAPHORE: u64 = 1;
+        const EFD_NONBLOCK: u64 = 0o4000;
+        if flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | O_CLOEXEC) != 0 {
+            return -EINVAL;
+        }
+        let ev = EventCounter {
+            count: initval & 0xffff_ffff,
+            semaphore: flags & EFD_SEMAPHORE != 0,
+            nonblocking: flags & EFD_NONBLOCK != 0,
+        };
+        match self.alloc_fd(FdEntry::EventFd(Arc::new(SpinLock::new(ev)))) {
+            Ok(fd) => {
+                self.fd_cloexec[fd] = flags & O_CLOEXEC != 0;
+                fd as i64
+            }
+            Err(e) => e,
+        }
+    }
+
     fn sys_epoll_create1(&mut self) -> i64 {
         match self.alloc_fd(FdEntry::Epoll(Arc::new(SpinLock::new(Vec::new())))) {
             Ok(fd) => fd as i64,
@@ -2091,6 +2161,13 @@ impl ProcessContext {
                 }
                 FdEntry::PipeWrite(_) | FdEntry::ConsoleOut => EPOLLOUT,
                 FdEntry::File { .. } => EPOLLIN | EPOLLOUT,
+                FdEntry::EventFd(ev) => {
+                    if ev.lock().count > 0 {
+                        EPOLLIN | EPOLLOUT
+                    } else {
+                        EPOLLOUT
+                    }
+                }
                 _ => 0,
             };
             if revents != 0 {

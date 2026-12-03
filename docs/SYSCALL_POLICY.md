@@ -42,7 +42,7 @@ Real: `read`, `write`, `close`, `fstat`, `lseek`, `mmap`, `mprotect`, `munmap`,
 `arch_prctl`, `gettid`, `futex`, `sched_getaffinity`, `getdents64`,
 `set_tid_address`, `clock_gettime`, `clock_getres`, `exit_group`, `epoll_ctl`,
 `openat`, `mkdirat`, `newfstatat`, `unlinkat`, `readlinkat`, `unshare`,
-`epoll_create1`, `dup3`, `pipe2`, `prlimit64`, `renameat2`, `getrandom`, `statx`,
+`epoll_create1`, `eventfd`, `eventfd2`, `dup3`, `pipe2`, `prlimit64`, `renameat2`, `getrandom`, `statx`,
 `close_range`, `faccessat2`, `madvise` (`MADV_DONTNEED` drops/zeroes pages),
 `fsync`, `fdatasync`, `syncfs`, `sync_file_range` (memory-backed VFS: flush
 write-back buffer), `waitid` (`P_ALL`/`P_PID`/`P_PGID`, `WNOWAIT`), `sendfile`, `copy_file_range`
@@ -97,7 +97,7 @@ Stub: `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`,
 ## 3. Planned (in scope, currently `-ENOSYS`)
 
 `pivot_root`, `mount`, `umount2`,
-`symlinkat`, `fchmodat`, `fchownat`, `epoll_pwait`, `eventfd`, `eventfd2`,
+`symlinkat`, `fchmodat`, `fchownat`, `epoll_pwait`,
 `timerfd_create`, `timerfd_settime`, `signalfd4`, `inotify_init1`, `setns`,
 `clone3`, `epoll_pwait2`. Also needed by the target workloads: `procfs` and
 `cgroup v2` files (`cpu.stat`, `cpu.weight`, `cgroup.procs`, `cgroup.threads`).

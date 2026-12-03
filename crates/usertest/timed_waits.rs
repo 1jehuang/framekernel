@@ -352,6 +352,38 @@ fn took(start: Instant, min_ms: u64) -> bool {
     e >= Duration::from_millis(min_ms) && e < Duration::from_millis(min_ms + 2_000)
 }
 
+fn eventfd_semantics() {
+    const EFD_SEMAPHORE: i64 = 1;
+    const EFD_NONBLOCK: i64 = 0o4000;
+    let (fd, _) = sys(290, [3, EFD_NONBLOCK, 0, 0, 0, 0]);
+    check("eventfd2 create", fd >= 0);
+    let mut p = PollFd {
+        fd: fd as i32,
+        events: 1 | 4,
+        revents: 0,
+    };
+    let (r, _) = sys(SYS_POLL, [&mut p as *mut _ as i64, 1, 0, 0, 0, 0]);
+    check("eventfd poll readable", r == 1 && p.revents == 5);
+    let add = 4u64.to_le_bytes();
+    let (r, _) = sys(1, [fd, add.as_ptr() as i64, 8, 0, 0, 0]);
+    check("eventfd write", r == 8);
+    let mut buf = [0u8; 8];
+    let (r, _) = sys(0, [fd, buf.as_mut_ptr() as i64, 8, 0, 0, 0]);
+    check("eventfd read sum", r == 8 && u64::from_le_bytes(buf) == 7);
+    let (r, e) = sys(0, [fd, buf.as_mut_ptr() as i64, 8, 0, 0, 0]);
+    check("eventfd empty EAGAIN", r == -1 && e == 11);
+    let (r, e) = sys(0, [fd, buf.as_mut_ptr() as i64, 4, 0, 0, 0]);
+    check("eventfd short EINVAL", r == -1 && e == 22);
+    let (sem, _) = sys(290, [2, EFD_NONBLOCK | EFD_SEMAPHORE, 0, 0, 0, 0]);
+    let (r, _) = sys(0, [sem, buf.as_mut_ptr() as i64, 8, 0, 0, 0]);
+    check("eventfd semaphore", r == 8 && u64::from_le_bytes(buf) == 1);
+    let (_, e) = sys(290, [0, 0x40, 0, 0, 0, 0]);
+    check("eventfd bad flags EINVAL", e == 22);
+    sys(3, [fd, 0, 0, 0, 0, 0]);
+    sys(3, [sem, 0, 0, 0, 0, 0]);
+    println!("timed_waits: eventfd2 counter/semaphore/poll ok");
+}
+
 fn main() {
     // Clock is real and monotonic.
     let a = mono();
@@ -581,6 +613,8 @@ fn main() {
         .unwrap();
     check("condvar timeout", res.timed_out());
     drop(g);
+
+    eventfd_semantics();
 
     signal_interrupts();
     tgkill_interrupts_sibling();

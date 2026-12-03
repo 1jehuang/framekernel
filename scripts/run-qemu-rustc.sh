@@ -17,7 +17,9 @@ features=(); ram=6144M; disk=1G; wall=180
 if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
   features=(--features jcode-workload); ram=16G; disk=4G; wall=1800
 fi
-[[ -n "${JCODE_PREBUILT:-}" && -z "${JCODE_INPUT_STAGE:-}" ]] && { ram=8G; disk=3G; }
+# The prebuilt-Jcode rootfs (~1.2 GB) exceeds the default 950 MiB tar/VFS cap.
+[[ -n "${JCODE_PREBUILT:-}" && -z "${JCODE_INPUT_STAGE:-}" ]] &&
+  { features=(--features jcode-workload); ram=16G; disk=3G; wall=600; }
 [[ -n "${CLANG_PROBE:-}" ]] && features+=(--features syscall-trace)
 rustup run stable cargo build "${features[@]}" --release -p boot-uefi --target x86_64-unknown-uefi
 ESP="$RUN_DIR/esp"
