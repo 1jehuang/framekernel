@@ -12,8 +12,10 @@ const PAGE: usize = 4096;
 
 /// Guard pages below AP stacks, recorded by `smp::start_aps` (which runs
 /// before `paging::init` installs them).
-static AP_GUARDS: [AtomicU64; crate::acpi::MAX_CPUS] =
-    [const { AtomicU64::new(0) }; crate::acpi::MAX_CPUS];
+/// Capacity: per AP one kernel-stack guard plus up to 7 syscall-stack
+/// depth-slice guards (`syscall::MAX_ENTRY_DEPTH` is 6).
+pub(crate) const GUARD_CAP: usize = crate::acpi::MAX_CPUS * 8;
+static AP_GUARDS: [AtomicU64; GUARD_CAP] = [const { AtomicU64::new(0) }; GUARD_CAP];
 static AP_GUARD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Record the guard page (lowest page) of a freshly allocated AP stack.

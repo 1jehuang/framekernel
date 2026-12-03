@@ -42,6 +42,9 @@ pub(crate) struct EntryCpu {
     _pad: u32,
     /// Address of this slot (`gs:[32]`), so Rust can find it without RDMSR.
     pub(crate) self_ptr: u64,
+    /// Base of this CPU's `MAX_ENTRY_DEPTH` guarded syscall-stack slices
+    /// (lowest page of each is the unmapped guard); 0 = no stack, entry refused.
+    pub(crate) stack_base: u64,
 }
 
 impl EntryCpu {
@@ -54,6 +57,7 @@ impl EntryCpu {
             exit_code: 0,
             _pad: 0,
             self_ptr: 0,
+            stack_base: 0,
         }
     }
 }
@@ -66,6 +70,7 @@ const _: () = {
     assert!(core::mem::offset_of!(EntryCpu, return_rsp) == 16);
     assert!(core::mem::offset_of!(EntryCpu, exit_code) == 24);
     assert!(core::mem::offset_of!(EntryCpu, self_ptr) == ENTRY_CPU_SELF);
+    assert!(core::mem::offset_of!(EntryCpu, stack_base) == 40);
     assert!(core::mem::size_of::<EntryCpu>() == 64);
 };
 
@@ -562,6 +567,43 @@ pub(crate) mod x86_64 {
         e
     }
 
+    /// Syscall stack handed from `smp::start_aps` to the next AP to check in.
+    static PENDING_AP_STACK: AtomicU64 = AtomicU64::new(0);
+
+    /// BSP, before an AP's SIPI: allocate that AP's private syscall stack
+    /// (every depth slice keeps its lowest page as a guard, registered so
+    /// `paging::init` unmaps it) and park it for `ap_claim_syscall_stack`.
+    pub fn ap_prepare_syscall_stack() -> bool {
+        let pages = (MAX_ENTRY_DEPTH * ENTRY_STACK_BYTES / 4096) as u64;
+        let Some(stack) = crate::mm::alloc_contiguous(pages) else {
+            PENDING_AP_STACK.store(0, Ordering::Release);
+            return false;
+        };
+        for d in 0..MAX_ENTRY_DEPTH {
+            crate::kstack::register_ap_guard(stack.addr + (d * ENTRY_STACK_BYTES) as u64);
+        }
+        PENDING_AP_STACK.store(crate::phys::p2v(stack.addr), Ordering::Release);
+        core::mem::forget(stack);
+        true
+    }
+
+    /// AP bring-up: take the stack the BSP parked and bind it to this CPU's
+    /// entry slot (after `percpu::init_cpu` so `cpu_id` is this CPU).
+    pub fn ap_claim_syscall_stack() {
+        let base = PENDING_AP_STACK.swap(0, Ordering::AcqRel);
+        let e = install_entry_cpu();
+        // SAFETY: plain store into this CPU's own slot; `base` is either 0
+        // (no stack: `enter_user_mode` refuses) or a stack nothing else owns.
+        unsafe { (*e).stack_base = base };
+    }
+
+    /// Syscall-stack base of CPU `i` (0 = none), for tests and reporting.
+    pub fn syscall_stack_base(i: usize) -> u64 {
+        let i = i.min(crate::tlb::MAX_CPUS - 1);
+        // SAFETY: read of a plain u64 field of a static slot.
+        unsafe { (*(&raw const ENTRY_CPU[i])).stack_base }
+    }
+
     static HANDLER_FN: AtomicUsize = AtomicUsize::new(0);
     static SYSCALL_INITIALIZED: AtomicU64 = AtomicU64::new(0);
     /// Scratch image `plan_sysret` fills on a thread switch; loaded into the
@@ -639,7 +681,11 @@ pub(crate) mod x86_64 {
         unsafe {
             let stack_top = (&raw const SYSCALL_STACK.0 as u64)
                 + (core::mem::size_of::<KernelSyscallStack>() as u64);
-            (*install_entry_cpu()).kernel_rsp = stack_top;
+            let e = install_entry_cpu();
+            (*e).kernel_rsp = stack_top;
+            if (*e).stack_base == 0 {
+                (*e).stack_base = &raw const SYSCALL_STACK.0 as u64;
+            }
 
             let efer = rdmsr(IA32_EFER) | EFER_SCE;
             wrmsr(IA32_EFER, efer);
@@ -1282,7 +1328,13 @@ pub(crate) mod x86_64 {
             let saved_regs = LAST_USER_REGS;
             let saved_rip = LAST_USER_RIP.load(Ordering::Acquire);
             let initial_fx = FxState::new();
-            let base = &raw const SYSCALL_STACK.0 as u64;
+            let base = (*e).stack_base;
+            if base == 0 {
+                wr_gs_pair(saved_gs.0, saved_gs.1);
+                HANDLER_FN.store(saved_handler, Ordering::Release);
+                ENTRY_DEPTH.fetch_sub(1, Ordering::Release);
+                return -12; // ENOMEM: this CPU has no syscall stack
+            }
             (*e).kernel_rsp = base + ((MAX_ENTRY_DEPTH - depth) * ENTRY_STACK_BYTES) as u64;
             // Ring 3 runs with GS.base = 0 (user) and the slot parked in
             // KERNEL_GS_BASE for `syscall_entry`'s swapgs. Restoring the pair
@@ -1386,6 +1438,37 @@ pub fn init() {
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 pub fn ap_disable_syscall() {
     x86_64::ap_disable_syscall()
+}
+
+/// BSP: allocate and park the next AP's guarded syscall stack.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub fn ap_prepare_syscall_stack() -> bool {
+    x86_64::ap_prepare_syscall_stack()
+}
+
+/// AP: bind the parked syscall stack to this CPU's entry slot.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub fn ap_claim_syscall_stack() {
+    x86_64::ap_claim_syscall_stack()
+}
+
+/// Host stub: no entry slots.
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+pub fn distinct_syscall_stacks(_online: usize) -> usize {
+    0
+}
+
+/// Number of online CPUs whose entry slot owns a distinct syscall stack.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub fn distinct_syscall_stacks(online: usize) -> usize {
+    let mut n = 0;
+    for i in 0..online.min(crate::tlb::MAX_CPUS) {
+        let b = x86_64::syscall_stack_base(i);
+        if b != 0 && (0..i).all(|j| x86_64::syscall_stack_base(j) != b) {
+            n += 1;
+        }
+    }
+    n
 }
 
 /// BSP-only entry contract evidence: `(APs with SYSCALL disabled, refused

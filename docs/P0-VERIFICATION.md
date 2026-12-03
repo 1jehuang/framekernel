@@ -763,9 +763,17 @@ interrupt state and scheduler lifetimes remain unproved.**
   `percpu::cpu_id()`, the trampoline/exit asm take it as an argument, and
   `enter_user_mode` saves/restores the GS MSR pair so nested entry stays
   balanced. Host asm-audit tests check the swapgs pair; run-qemu.sh,
-  smp4-entry and xstate-scrub pass on the cloud runner. Still global and
-  still BSP-only: the syscall stack array, saved user regs/RIP, SWITCH_FX,
-  handler/depth, and the single TSS/IST; no Ring 3 GS-switch test yet.
+  smp4-entry and xstate-scrub pass on the cloud runner.
+  Per-CPU syscall stacks: each AP gets its own `MAX_ENTRY_DEPTH` x 100 KiB
+  slice set from `mm::alloc_contiguous` at bring-up (~600 KiB per AP), with
+  every slice's lowest page registered as a guard that `paging::init`
+  unmaps. The AP binds it to its `EntryCpu.stack_base`, and
+  `enter_user_mode` returns -ENOMEM on a CPU without one. Evidence: smp4
+  logs `3 distinct per-AP guarded stacks`, and run-qemu-stackguard.sh
+  reports 16 unmapped guard pages (6 of them on the AP syscall stack) and both
+  overflow variants hit #DF (cloud runner rc=0). Still global and still
+  BSP-only: saved user regs/RIP, SWITCH_FX, handler/depth, and the single
+  TSS/IST; no Ring 3 GS-switch test yet.
 - Prove per-CPU MSR/descriptor installation and AP bring-up, including correct
   TSS/IST ownership. Connect tenant selection, core-scheduling topology and
   supported IBPB/VERW barriers to every actual cross-tenant return path.

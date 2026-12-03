@@ -444,6 +444,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             hal::syscall::bsp_only_entry_stats().0,
             hal::syscall::bsp_only_entry_stats().1
         );
+        kprintln!(
+            "[rust-kernel] P0.5 syscall stacks: {} distinct per-AP guarded stacks",
+            hal::syscall::distinct_syscall_stacks(online as usize)
+        );
         report_memtypes();
         let resched_acks = hal::percpu::resched_selftest();
         kprintln!(

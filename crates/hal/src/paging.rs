@@ -272,7 +272,7 @@ mod x86_64 {
     fn install_stack_guards(root: u64) {
         let syscall = crate::syscall::x86_64::guard_pages();
         let trap = crate::trap::x86_64::guard_pages();
-        let mut buf = [0u64; 16 + crate::acpi::MAX_CPUS];
+        let mut buf = [0u64; 16 + crate::kstack::GUARD_CAP];
         let mut n = 0;
         for g in syscall.iter().chain(trap.iter()) {
             buf[n] = *g;
@@ -2464,6 +2464,43 @@ mod mapping_proofs {
             }
             None => assert!(r.2 && flags.0 & FLAG_WRITABLE != 0),
         }
+    }
+
+    /// @proves_module:paging
+    /// PROT_NONE round trip (574a619) on production `protect_page_in`: from any
+    /// admitted private user leaf, `mprotect(PROT_NONE)` leaves an entry that
+    /// is never hardware-present, still holds the same frame (live for
+    /// fork/unmap/teardown), and is absent to `lookup_in`/`translate_in` (so
+    /// usercopy, which walks through them, faults). Protecting back to the
+    /// original flags restores the exact prior leaf entry and translation.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_user_none_round_trip() {
+        let mut m = Model::new();
+        let va = any_page();
+        let frame = any_data_frame();
+        let init = PageFlags(kani::any());
+        kani::assume(init.0 & FLAG_USER != 0 && init != PageFlags::USER_NONE);
+        kani::assume(map_4k_soft_in(&mut m, ROOT, va, frame, init, 0).is_ok());
+        let e0 = leaf_entry_in(&m, ROOT, va).unwrap();
+        let t0 = lookup_in(&m, ROOT, va).unwrap();
+        let r = protect_page_in(&mut m, ROOT, va, PageFlags::USER_NONE).unwrap();
+        assert_eq!((r.0, r.1, r.2), (va, e0, false));
+        let e1 = leaf_entry_in(&m, ROOT, va).unwrap();
+        assert!(e1 & FLAG_PRESENT == 0, "PROT_NONE leaf is hardware-present");
+        assert_eq!(e1 & ADDR, frame, "PROT_NONE leaf lost its frame");
+        assert_eq!(e1 & !ADDR, PageFlags::USER_NONE.0);
+        let off: u64 = kani::any::<u64>() & 4095;
+        assert!(lookup_in(&m, ROOT, va | off).is_none());
+        assert!(translate_in(&m, ROOT, va | off).is_none());
+        let back = protect_page_in(&mut m, ROOT, va, init).unwrap();
+        assert_eq!((back.1, back.2), (e1, false));
+        assert_eq!(leaf_entry_in(&m, ROOT, va), Some(e0));
+        let t = lookup_in(&m, ROOT, va).unwrap();
+        assert_eq!(
+            (t.phys, t.user, t.writable, t.no_execute),
+            (t0.phys, t0.user, t0.writable, t0.no_execute)
+        );
     }
 
     /// @proves_module:paging
