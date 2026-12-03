@@ -757,6 +757,9 @@ struct Vma {
     /// copying them.
     file_path: Option<Arc<str>>,
     shared: bool,
+    /// `MAP_SHARED | MAP_ANONYMOUS` backing (page index = `file_off / 4096`),
+    /// shared by every split piece and fork copy of the mapping.
+    shm: Option<Arc<shm_anon::ShmObject>>,
 }
 
 /// Full saved Ring 3 thread state for true multi-thread `SyscallAction::SwitchThread`.
@@ -2408,6 +2411,12 @@ impl ProcessContext {
         // Forked children own a full cloned PML4 and fault normally.
         false
     }
+    /// Maps `MAP_SHARED | MAP_ANONYMOUS` memory. Snapshots refuse such a
+    /// process (`EINVAL`): a frozen image cannot keep sharing writable
+    /// frames with the live processes it was cut from.
+    fn has_shm(&self) -> bool {
+        self.vmas.iter().any(|v| v.shm.is_some())
+    }
     fn private_fork_fault(page: u64, vma: &Vma) -> bool {
         let mut buf = alloc::vec![0u8; PAGE_SIZE as usize];
         let n = vma
@@ -2814,6 +2823,19 @@ impl ProcessContext {
                 }
             }
         }
+        // MAP_SHARED|MAP_ANONYMOUS: one shmem object, page index from offset 0.
+        // Its PROT_READ is really read-only (shared with other processes).
+        let shm = (is_anon && flags & 1 != 0).then(|| Arc::new(shm_anon::ShmObject::new()));
+        let (page_flags, off) = if shm.is_some() {
+            let f = if prot == 1 {
+                PageFlags::USER_RO
+            } else {
+                page_flags
+            };
+            (f, 0)
+        } else {
+            (page_flags, off)
+        };
         self.vmas.push(Vma {
             start: base,
             end,
@@ -2822,6 +2844,7 @@ impl ProcessContext {
             file_off: off,
             file_path,
             shared: flags & 1 != 0,
+            shm,
         });
         base as i64
     }
@@ -2945,6 +2968,7 @@ impl ProcessContext {
                 file_off: vma.file_off + (a - vma.start),
                 file_path: vma.file_path.clone(),
                 shared: vma.shared,
+                shm: vma.shm.clone(),
             };
             let tail = (hi > end).then(|| piece(vma, end, hi, old_flags));
             let mid_lo = lo.max(start);
@@ -2961,6 +2985,7 @@ impl ProcessContext {
                     file_off: self.vmas[i].file_off - (start - lo),
                     file_path: self.vmas[i].file_path.clone(),
                     shared: self.vmas[i].shared,
+                    shm: self.vmas[i].shm.clone(),
                 };
                 self.vmas.insert(i, head);
                 i += 1;
@@ -3084,6 +3109,7 @@ impl ProcessContext {
                     file_off: v.file_off + (end - v.start),
                     file_path: v.file_path.clone(),
                     shared: v.shared,
+                    shm: v.shm.clone(),
                 };
                 v.end = start;
                 self.vmas.insert(i + 1, tail);
@@ -5785,6 +5811,7 @@ mod inet_sys;
 mod mount_sys;
 pub(crate) mod prctl;
 mod procself;
+mod shm_anon;
 mod tasks;
 mod unix_sys;
 pub(crate) use inet_sys::attach_external as attach_external_nic;
@@ -6034,6 +6061,7 @@ static STACK_GROWTH: Vma = Vma {
     file_off: 0,
     file_path: None,
     shared: false,
+    shm: None,
 };
 
 fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
@@ -6394,6 +6422,15 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
             }
             return (true, kind);
         }
+    }
+    if let Some(ref shm) = vma.shm {
+        // MAP_SHARED anonymous: every sharer maps the object's one frame.
+        let index = (vma.file_off + (page - vma.start)) / PAGE_SIZE;
+        return match shm.fault(index, page, vma.flags) {
+            Ok(_) => (true, Fault::Anon),
+            Err(shm_anon::ShmErr::Charge(e)) => (false, memcg_fault(e)),
+            Err(shm_anon::ShmErr::Full) => (false, Fault::Failed),
+        };
     }
     let frame = match mm::alloc_frame_charged() {
         Ok(f) => f,
@@ -8050,6 +8087,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
             file_off: seg.file_off,
             file_path: Some(path),
             shared: false,
+            shm: None,
         });
     }
     // Linux execve: caught handlers reset to SIG_DFL; SIG_IGN, the blocked
@@ -8102,6 +8140,7 @@ mod tests {
             file_off: 0,
             file_path: None,
             shared: false,
+            shm: None,
         });
         assert!(p.range_is_mapped(b, b + 2 * PAGE_SIZE));
         assert!(!p.range_is_mapped(b, b + 3 * PAGE_SIZE));

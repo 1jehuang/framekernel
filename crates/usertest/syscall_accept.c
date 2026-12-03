@@ -147,6 +147,20 @@ static int snapshot_accept(void) {
     CHECK(raw_err(syscall(SYS_ioctl, 1, RK_FREEZE, 0)) == -ENOTTY);
     int sc = open("/proc/rk/snapshot", O_RDONLY);
     CHECK(sc >= 0);
+    {
+        /* MAP_SHARED|MAP_ANONYMOUS memory would stay shared with the live
+         * tree, so a process mapping it cannot be frozen (EINVAL). */
+        pid_t sh = fork();
+        CHECK(sh >= 0);
+        if (sh == 0) {
+            int *w = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+            if (w == MAP_FAILED) _exit(1);
+            *w = 1;
+            _exit(raw_err(syscall(SYS_ioctl, sc, RK_FREEZE, 0)) == -EINVAL ? 0 : 2);
+        }
+        int shst;
+        CHECK(waitpid(sh, &shst, 0) == sh && WIFEXITED(shst) && WEXITSTATUS(shst) == 0);
+    }
     int f = open("/workspace/snap.txt", O_CREAT | O_TRUNC | O_WRONLY, 0644);
     CHECK(f >= 0 && write(f, "before", 6) == 6 && close(f) == 0);
     int p[2];

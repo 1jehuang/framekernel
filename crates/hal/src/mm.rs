@@ -159,6 +159,45 @@ impl SharedOwner {
     }
 }
 
+/// The owner reference of a writable `MAP_SHARED` anonymous frame (linear:
+/// not `Copy`/`Clone`). Counted in the same table as [`SharedFrame`]s (one
+/// reference here plus one per `FLAG_SHM` leaf in any address space) but it
+/// is a distinct type: it never yields a [`SharedFrame`], is never inserted
+/// in the CAS cache, and `map_4k_shared` cannot map it. Only
+/// `paging::map_4k_shm` maps it (W allowed); fork aliases those leaves and
+/// never CoW-marks them. The frame is freed when the last reference goes.
+/// Dropping it without [`ShmOwner::release`] keeps the frame forever.
+#[derive(Debug)]
+pub struct ShmOwner {
+    addr: u64,
+}
+
+impl ShmOwner {
+    /// Physical address (read-only outside `hal`).
+    #[inline]
+    pub const fn addr(&self) -> u64 {
+        self.addr
+    }
+
+    /// Drop the owner reference: freed now if no leaf maps it, otherwise
+    /// when the last `FLAG_SHM` leaf goes.
+    pub fn release(self) {
+        shared_dec(SharedFrame::from_raw(self.addr));
+    }
+}
+
+impl PhysFrame {
+    /// Turn an exclusively owned (zeroed, charged) frame into a `MAP_SHARED`
+    /// page. `Err(self)` (untouched) if the reference table is full.
+    #[inline]
+    pub fn into_shm(self) -> Result<ShmOwner, PhysFrame> {
+        if !SHARED_REFS.lock().register(self.addr) {
+            return Err(self);
+        }
+        Ok(ShmOwner { addr: self.addr })
+    }
+}
+
 /// Reference counts of every live shared frame (see `shared_refs`).
 static SHARED_REFS: SpinLock<crate::shared_refs::RefTable<{ crate::shared_refs::CAPACITY }>> =
     SpinLock::new(crate::shared_refs::RefTable::new());

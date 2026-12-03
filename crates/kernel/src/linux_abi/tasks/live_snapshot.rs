@@ -143,6 +143,10 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
         }
         order = pids.split_off(1);
     }
+    // MAP_SHARED anonymous memory stays shared with the live tree: refuse.
+    if cur.has_shm() || order.iter().any(|p| s.parked[p].proc.has_shm()) {
+        return SyscallAction::Return(-EINVAL);
+    }
     let mut snaps = SNAPSHOTS.lock();
     if snaps.len() >= MAX_SNAPSHOTS {
         return SyscallAction::Return(-ENOSPC);

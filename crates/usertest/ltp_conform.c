@@ -774,14 +774,77 @@ static int t_mmap_shared(void) {
     char buf[8];
     CHECK(pread(fd, buf, 7, 0) == 7 && !memcmp(buf, "shared!", 7));
     CHECK(pwrite(fd, "W", 1, 0) == 1 && m[0] == 'W');
-    int *anon = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    return 0;
+}
+// MAP_SHARED|MAP_ANONYMOUS survives fork as one object: pages touched before
+// the fork, pages first touched by the child and pages first touched by the
+// parent after the fork are all the same frames in both processes.
+static int t_mmap_shared_anon(void) {
+    char *a = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(a != MAP_FAILED);
+    a[0] = 1;
+    int go[2], done[2];
+    CHECK(pipe(go) == 0 && pipe(done) == 0);
     pid_t c = fork();
+    CHECK(c >= 0);
     if (c == 0) {
-        *anon = 1234;
-        _exit(0);
+        char x;
+        a[0] = 'c';            /* pre-fork page */
+        a[4096] = 'd';         /* first touched by the child */
+        if (write(done[1], "x", 1) != 1 || read(go[0], &x, 1) != 1) _exit(1);
+        _exit(a[8192] == 'p' ? 0 : 2); /* first touched by the parent */
     }
-    waitpid(c, NULL, 0);
-    CHECK(*anon == 1234);
+    char x;
+    CHECK(read(done[0], &x, 1) == 1);
+    CHECK(a[0] == 'c' && a[4096] == 'd');
+    a[8192] = 'p';
+    CHECK(write(go[1], "x", 1) == 1);
+    int st;
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    a[4096] = 'e';
+    CHECK(a[0] == 'c' && a[4096] == 'e' && a[8192] == 'p');
+    CHECK(munmap(a, 3 * 4096) == 0);
+    return 0;
+}
+// munmap (whole or part) in one process leaves the other's view intact, and
+// mprotect splits keep sharing.
+static int t_mmap_shared_anon_unmap(void) {
+    int *a = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(a != MAP_FAILED);
+    a[0] = 5;
+    a[1024] = 6;
+    int done[2];
+    CHECK(pipe(done) == 0);
+    pid_t c = fork();
+    CHECK(c >= 0);
+    if (c == 0) {
+        if (munmap(a, 4096) != 0) _exit(1);
+        if (mprotect(a + 1024, 4096, PROT_READ) != 0) _exit(2);
+        if (mprotect(a + 1024, 4096, PROT_READ | PROT_WRITE) != 0) _exit(3);
+        a[1024] = 7;
+        _exit(write(done[1], "x", 1) == 1 ? 0 : 4);
+    }
+    char x;
+    CHECK(read(done[0], &x, 1) == 1);
+    int st;
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(a[0] == 5 && a[1024] == 7);
+    a[0] = 8;
+    CHECK(a[0] == 8);
+    /* The parent drops its mapping while a second child still uses it. */
+    int go[2];
+    CHECK(pipe(go) == 0);
+    c = fork();
+    CHECK(c >= 0);
+    if (c == 0) {
+        char y;
+        if (read(go[0], &y, 1) != 1) _exit(1);
+        a[1] = 9;
+        _exit(a[0] == 8 && a[1] == 9 ? 0 : 2);
+    }
+    CHECK(munmap(a, 2 * 4096) == 0);
+    CHECK(write(go[1], "x", 1) == 1);
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
     return 0;
 }
 static int t_mmap_fixed_noreplace(void) {
@@ -1636,6 +1699,8 @@ static const struct tcase cases[] = {
     {"kill01", t_kill01},
     {"mmap01", t_mmap01},
     {"mmap_shared", t_mmap_shared},
+    {"mmap_shared_anon", t_mmap_shared_anon},
+    {"mmap_shared_anon_unmap", t_mmap_shared_anon_unmap},
     {"mmap_fixed_noreplace", t_mmap_fixed_noreplace},
     {"mprotect01", t_mprotect01},
     {"madvise01", t_madvise01},

@@ -1,6 +1,5 @@
 # Expected failures for scripts/run-qemu-ltp.sh (crates/usertest/ltp_conform.c).
 # One case name per line, then a short reason. An XPASS means the bug is fixed:
 # delete the line. A FAIL not listed here fails the gate.
-futex_wake_shared	# killed by signal 14
 clone01	# 529: c > 0 (errno=38)
-mmap_shared	# 652: m != MAP_FAILED (errno=19)
+mmap_shared	# writable MAP_SHARED file mapping: ENODEV (CoW VFS)

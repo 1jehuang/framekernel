@@ -26,6 +26,49 @@ pub const FLAG_COW: u64 = 1 << 11;
 /// Ignored bit 52: the logical (VMA) write permission of a `FLAG_COW` leaf,
 /// whose hardware Writable bit is clear. Only meaningful with `FLAG_COW`.
 pub const FLAG_COW_W: u64 = 1 << 52;
+/// Ignored bit 52 on a `FLAG_SHARED` leaf. OVERLOADED: the same bit is
+/// `FLAG_COW_W` on a `FLAG_COW` leaf. The two never coexist (`FLAG_COW` is
+/// never set with `FLAG_SHARED`, see [`soft_bits_admitted`]), so readers must
+/// test it together with `FLAG_SHARED` (here) or `FLAG_COW` (CoW). The frame is a writable
+/// `MAP_SHARED` anonymous page ([`crate::mm::ShmOwner`]), not a read-only
+/// CAS cache frame. Only such leaves may be `FLAG_SHARED` and writable; fork
+/// aliases them (one more reference, W kept, never CoW-marked).
+pub const FLAG_SHM: u64 = 1 << 52;
+
+/// A leaf fork aliases (one more `shared_refs` reference) instead of copying
+/// or CoW-marking: a read-only CAS frame, or a `FLAG_SHM` page (W allowed).
+#[inline]
+pub const fn is_alias_leaf(e: u64) -> bool {
+    e & FLAG_SHARED != 0 && (e & FLAG_WRITABLE == 0 || e & FLAG_SHM != 0)
+}
+
+/// A level-1 entry live fork may CoW-mark: a present private user leaf
+/// (never `FLAG_SHARED`, so never a CAS or `FLAG_SHM` page), not global, not
+/// huge, not W+X.
+#[inline]
+pub const fn cow_candidate(e: u64) -> bool {
+    e & (FLAG_PRESENT | FLAG_USER | FLAG_SHARED | FLAG_HUGE | (1 << 8)) == FLAG_PRESENT | FLAG_USER
+        && !PageFlags(e).is_wx_violation()
+}
+
+/// Software leaf bits `map_4k_soft_in` admits for a leaf with hardware
+/// `flags`: CoW never with `FLAG_SHARED` or W; `FLAG_SHM` only with
+/// `FLAG_SHARED`; a writable `FLAG_SHARED` leaf only with `FLAG_SHM` (the CAS
+/// read-only invariant).
+#[inline]
+pub const fn soft_bits_admitted(soft: u64, flags: u64) -> bool {
+    let shared = soft & FLAG_SHARED != 0;
+    if soft & !(FLAG_SHARED | COW_SOFT) != 0 {
+        return false;
+    }
+    if shared {
+        // FLAG_SHM aliases FLAG_COW_W; any other CoW bit is refused.
+        soft & (FLAG_COW | COW_GEN_MASK) == 0
+            && (flags & FLAG_WRITABLE == 0 || soft & FLAG_SHM != 0)
+    } else {
+        soft & FLAG_COW == 0 || flags & FLAG_WRITABLE == 0
+    }
+}
 /// Ignored bits 53..=58: a generation bumped on every fork write-protect of a
 /// `FLAG_COW` leaf, so a fault's compare-exchange against an entry read before
 /// a concurrent fork shared the frame again fails instead of re-enabling W
@@ -593,8 +636,50 @@ mod x86_64 {
         Ok(())
     }
 
+    /// Map a `MAP_SHARED` page (writable if `flags` say so); the leaf carries
+    /// `FLAG_SHARED | FLAG_SHM` and holds one reference on the frame, which
+    /// fork aliases instead of CoW-marking.
+    pub fn map_4k_shm(
+        vaddr: u64,
+        frame: &mm::ShmOwner,
+        flags: PageFlags,
+    ) -> Result<(), &'static str> {
+        if fork_mapping_locked(read_cr3()) {
+            return Err("serialized child mappings are immutable");
+        }
+        if flags.0 & FLAG_USER != 0
+            && crate::dmaguard::claim_user(frame.addr()) == crate::dmaguard::Claim::Conflict
+        {
+            return Err("user mapping of a DMA-pinned frame");
+        }
+        let f = mm::SharedFrame::from_shared_leaf(frame.addr());
+        if !mm::shared_inc(f) {
+            return Err("shared memory frame is no longer live");
+        }
+        let old = match walk::map_4k_soft_in(
+            &mut ActiveTables,
+            read_cr3(),
+            vaddr,
+            frame.addr(),
+            flags,
+            FLAG_SHARED | FLAG_SHM,
+        ) {
+            Ok(old) => old,
+            Err(e) => {
+                mm::shared_dec(f);
+                return Err(e);
+            }
+        };
+        if old & FLAG_PRESENT == 0 || flush_tlb(vaddr) {
+            release_leaf(old);
+        }
+        Ok(())
+    }
+
     /// Unmap and return the leaf as an owned or shared frame. A shared leaf's
     /// reference is dropped here: the returned handle may already be freed.
+    /// A `FLAG_SHM` leaf only drops its reference (`None`): a writable frame
+    /// never becomes a [`mm::SharedFrame`] handle.
     pub fn unmap_4k_entry(vaddr: u64) -> Option<Unmapped> {
         if fork_mapping_locked(read_cr3()) {
             return None;
@@ -606,7 +691,7 @@ mod x86_64 {
             super::Reclaim::Shared(a) => {
                 let f = mm::SharedFrame::from_shared_leaf(a);
                 mm::shared_dec(f);
-                Some(Unmapped::Shared(f))
+                super::hands_out_shared(e).then_some(Unmapped::Shared(f))
             }
             super::Reclaim::Owned(a) => Some(Unmapped::Owned(PhysFrame::from_cleared_leaf(a))),
         }
@@ -1627,6 +1712,31 @@ pub fn map_4k_shared(
     }
 }
 
+/// Whether unmapping the shared leaf `e` may return an [`Unmapped::Shared`]
+/// handle: only for read-only CAS/vDSO leaves, never for a writable
+/// `FLAG_SHM` frame (its reference is just dropped).
+#[inline]
+pub const fn hands_out_shared(e: u64) -> bool {
+    e & FLAG_SHARED != 0 && e & FLAG_SHM == 0
+}
+
+/// Map a `MAP_SHARED` anonymous page (see `x86_64::map_4k_shm`).
+pub fn map_4k_shm(
+    vaddr: u64,
+    frame: &crate::mm::ShmOwner,
+    flags: PageFlags,
+) -> Result<(), &'static str> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::map_4k_shm(vaddr, frame, flags)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (vaddr, frame, flags);
+        Err("page mappings are unavailable on hosted targets")
+    }
+}
+
 /// A leaf removed from an address space: the owner token of a private frame,
 /// or a (non-owning) shared cache frame.
 #[derive(Debug)]
@@ -1935,9 +2045,7 @@ pub(crate) mod walk {
         flags: PageFlags,
         soft: u64,
     ) -> Result<u64, &'static str> {
-        if soft & !(FLAG_SHARED | COW_SOFT) != 0
-            || (soft & FLAG_COW != 0 && (soft & FLAG_SHARED != 0 || flags.0 & FLAG_WRITABLE != 0))
-        {
+        if !soft_bits_admitted(soft, flags.0) || flags.0 & (FLAG_SHARED | COW_SOFT) != 0 {
             return Err("unsupported software leaf bits");
         }
         let leaf = checked_leaf_4k(vaddr, frame, flags)? | soft;
@@ -2031,7 +2139,7 @@ pub(crate) mod walk {
         // request never silently drops (and leaks) a mapped frame.
         checked_leaf_4k(va, 0x1000, flags).ok()?;
         let e = unmap_4k_entry_in(m, root, va)?;
-        if e & FLAG_SHARED != 0 && flags.0 & FLAG_WRITABLE != 0 {
+        if e & (FLAG_SHARED | FLAG_SHM) == FLAG_SHARED && flags.0 & FLAG_WRITABLE != 0 {
             return Some((va, e, true));
         }
         if e & FLAG_COW != 0 {
@@ -2049,7 +2157,12 @@ pub(crate) mod walk {
             return Some((va, e, false));
         }
         // Reinstalls the same frame: tables already exist, cannot fail.
-        let _ = map_4k_soft_in(m, root, va, e & ADDR, flags, e & FLAG_SHARED);
+        let soft = if e & FLAG_SHARED != 0 {
+            e & (FLAG_SHARED | FLAG_SHM)
+        } else {
+            0
+        };
+        let _ = map_4k_soft_in(m, root, va, e & ADDR, flags, soft);
         Some((va, e, false))
     }
 
@@ -2476,7 +2589,7 @@ mod fork_tree {
                 if !live {
                     continue;
                 }
-                if level == 1 && is_shared_ro_leaf(e) {
+                if level == 1 && is_alias_leaf(e) {
                     m.unshare(e & ADDRESS);
                 } else {
                     destroy(m, e & ADDRESS, level - 1);
@@ -2505,11 +2618,7 @@ mod fork_tree {
             // before either side can rely on the write protection.
             if cow && level == 1 {
                 let mut aliased = false;
-                while e & (FLAG_PRESENT | FLAG_USER | FLAG_SHARED | FLAG_HUGE | (1 << 8))
-                    == FLAG_PRESENT | FLAG_USER
-                    && !PageFlags(e).is_wx_violation()
-                    && m.cow_share(e & ADDRESS)
-                {
+                while cow_candidate(e) && m.cow_share(e & ADDRESS) {
                     match m.cow_mark(src, i, e) {
                         Ok(marked) => {
                             m.set(dst, i, marked);
@@ -2542,11 +2651,18 @@ mod fork_tree {
             {
                 return Err("unsupported user mapping in serialized fork");
             }
-            if level == 1 && is_shared_ro_leaf(e) && m.share(e & ADDRESS) {
-                // Immutable cross-tenant cache frame (never writable): alias
-                // it (one more reference) instead of copying 4 KiB per page.
-                m.set(dst, i, e);
-                continue;
+            if level == 1 && is_alias_leaf(e) {
+                // Immutable cross-tenant cache frame (never writable) or a
+                // MAP_SHARED page: alias it (one more reference, W kept,
+                // never CoW-marked) instead of copying 4 KiB per page.
+                if m.share(e & ADDRESS) {
+                    m.set(dst, i, e);
+                    continue;
+                }
+                if e & FLAG_SHM != 0 {
+                    // A private copy would silently break MAP_SHARED.
+                    return Err("shared memory frame reference saturated");
+                }
             }
             let child = if level == 1 {
                 m.alloc_leaf()?
@@ -2563,11 +2679,6 @@ mod fork_tree {
             }
         }
         Ok(())
-    }
-    /// A shared read-only leaf: aliased by fork (one reference each), its
-    /// reference dropped by destroy.
-    fn is_shared_ro_leaf(e: u64) -> bool {
-        e & (FLAG_SHARED | FLAG_WRITABLE) == FLAG_SHARED
     }
     /// `cow`: alias private leaves copy-on-write (live fork) instead of
     /// copying them (the serialized child, whose mappings are immutable).
@@ -3326,6 +3437,51 @@ mod mapping_proofs {
     /// (PML4[256..511]), so Ring 3 can never reach a kernel mapping through
     /// it, and the user half 0..255 starts empty (no kernel entry leaks in).
     /// Kernel-half entries are otherwise shared bit-for-bit.
+    /// @proves_module:paging
+    /// MAP_SHARED (`FLAG_SHM`) leaves: live fork never CoW-marks an alias
+    /// leaf (it aliases it with W kept), and the soft-bit admission keeps
+    /// the CAS invariant: a writable `FLAG_SHARED` leaf is always `FLAG_SHM`.
+    /// (Freeing only at refcount 0 is `shared_refs::step`, proved there.)
+    #[kani::proof]
+    fn prove_shm_leaves_never_cow_marked() {
+        let e: u64 = kani::any();
+        if is_alias_leaf(e) {
+            assert!(!cow_candidate(e));
+        }
+        let (soft, flags): (u64, u64) = (kani::any(), kani::any());
+        if soft_bits_admitted(soft, flags) && soft & FLAG_SHARED != 0 {
+            assert!(soft & FLAG_COW == 0);
+            if flags & FLAG_WRITABLE != 0 {
+                assert!(soft & FLAG_SHM != 0);
+            }
+            assert!(is_alias_leaf(soft | flags));
+        }
+    }
+
+    /// @proves_module:paging
+    /// `protect_page_in` keeps a `FLAG_SHM` leaf shared (never broken or
+    /// CoW-marked) for any accepted request, and grants W when asked.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_protect_keeps_shm_leaf_shared() {
+        let mut m = Model::new();
+        let va = any_page();
+        let frame = any_data_frame();
+        let init = PageFlags(kani::any());
+        kani::assume(map_4k_soft_in(&mut m, ROOT, va, frame, init, FLAG_SHARED | FLAG_SHM).is_ok());
+        let flags = PageFlags(kani::any());
+        if let Some(r) = protect_page_in(&mut m, ROOT, va, flags) {
+            assert!(!r.2, "shm leaf must never be CoW-broken");
+            let e = leaf_entry_in(&m, ROOT, va);
+            if flags.0 & FLAG_PRESENT != 0 {
+                let e = e.unwrap();
+                assert!(e & (FLAG_SHARED | FLAG_SHM) == FLAG_SHARED | FLAG_SHM);
+                assert!(e & FLAG_COW == 0);
+                assert_eq!(e & FLAG_WRITABLE, flags.0 & FLAG_WRITABLE);
+            }
+        }
+    }
+
     #[kani::proof]
     fn prove_user_root_kernel_half_supervisor_only() {
         let i: usize = kani::any();
@@ -3835,6 +3991,56 @@ mod fork_tests {
         assert!(m.cow.is_empty(), "destroy drops exactly the aliases");
         assert_eq!(m.pages.len(), pages_before);
         assert_eq!(m.entry(leaf, 20), 123);
+    }
+    #[test]
+    fn fork_aliases_writable_shm_leaves_without_cow() {
+        let mut m = Memory {
+            remaining: 100,
+            ..Default::default()
+        };
+        let root = m.alloc_zero().unwrap();
+        let mut table = root;
+        for _ in 0..3 {
+            let sub = m.alloc_zero().unwrap();
+            m.set(table, 1, sub | 7);
+            table = sub;
+        }
+        let shm = m.alloc_zero().unwrap();
+        let e = shm | PageFlags::USER_RW.0 | FLAG_SHARED | FLAG_SHM;
+        m.set(table, 4, e);
+        m.set(shm, 7, 42);
+        let pages_before = m.pages.len();
+        for cow in [true, false] {
+            m.remaining = 4;
+            let child = clone_tree(&mut m, root, cow).unwrap();
+            let mut ct = child;
+            for _ in 0..3 {
+                ct = m.entry(ct, 1) & !4095;
+            }
+            // Same frame, still writable, never CoW-marked, parent untouched.
+            assert_eq!(m.entry(table, 4), e);
+            assert_eq!(m.entry(ct, 4), e);
+            assert_eq!(m.shared.get(&shm), Some(&1));
+            assert!(m.cow.is_empty());
+            m.set(shm, 7, 43);
+            destroy(&mut m, child, 4);
+            assert!(m.shared.is_empty(), "destroy drops the alias reference");
+            assert_eq!(m.pages.len(), pages_before);
+        }
+        assert_eq!(m.entry(shm, 7), 43);
+        // Admission: writable FLAG_SHARED needs FLAG_SHM; FLAG_SHM never
+        // with CoW; FLAG_COW_W alone (bit 52) still fine on a CoW leaf.
+        let rw = PageFlags::USER_RW.0;
+        assert!(!soft_bits_admitted(FLAG_SHARED, rw));
+        assert!(soft_bits_admitted(FLAG_SHARED | FLAG_SHM, rw));
+        assert!(!soft_bits_admitted(FLAG_SHARED | FLAG_SHM | FLAG_COW, 0));
+        assert!(soft_bits_admitted(FLAG_COW | FLAG_COW_W, 0));
+        assert!(!soft_bits_admitted(FLAG_COW, rw));
+        assert!(is_alias_leaf(e) && !cow_candidate(e));
+        // Unmapping an SHM leaf never yields a SharedFrame handle.
+        assert!(!hands_out_shared(e));
+        assert!(hands_out_shared(shm | PageFlags::USER_RO.0 | FLAG_SHARED));
+        assert_eq!(reclaim_leaf(e, true), Reclaim::Shared(shm));
     }
 }
 
