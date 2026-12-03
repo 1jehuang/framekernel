@@ -33,7 +33,13 @@ pub const GDT_TEMPLATE: [u64; 7] = [
 
 /// `IA32_STAR` value. `syscall` loads CS=STAR[47:32], SS=STAR[47:32]+8.
 /// `sysretq` loads CS=STAR[63:48]+16 | 3 and SS=STAR[63:48]+8 | 3.
-pub const STAR: u64 = ((KERNEL_DS as u64 & !3) << 48) | ((KERNEL_CS as u64) << 32);
+///
+/// The SYSRET base carries RPL 3 (0x13, like Linux's `__USER32_CS` base): Intel
+/// forces RPL 3 on both selectors, but AMD loads `SS.sel = STAR[63:48] + 8`
+/// verbatim. With an RPL-0 base, AMD left user SS = 0x18 after `sysretq`; the
+/// next user fault pushed SS = 0x18 with CS = 0x23 and its `iretq` raised
+/// #GP(0x18) (first seen on c8a.metal-24xl, `isr_page_fault`'s `iretq`).
+pub const STAR: u64 = (((KERNEL_DS | 3) as u64) << 48) | ((KERNEL_CS as u64) << 32);
 
 /// `IA32_FMASK`: clear IF, TF, DF, AC and NT on `syscall` entry.
 pub const SYSCALL_FMASK: u64 = RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_AC | RFLAGS_NT;
@@ -174,6 +180,14 @@ pub const fn sysret_selectors(star: u64) -> (u16, u16) {
     (base.wrapping_add(16) | 3, base.wrapping_add(8) | 3)
 }
 
+/// Selectors loaded by `sysretq` on AMD (APM vol. 3 SYSRET): SS is
+/// `STAR[63:48] + 8` without forcing RPL 3, so the STAR base must carry it.
+#[inline]
+pub const fn sysret_selectors_amd(star: u64) -> (u16, u16) {
+    let base = (star >> 48) as u16;
+    (base.wrapping_add(16) | 3, base.wrapping_add(8))
+}
+
 /// Selectors loaded by `syscall` for a given STAR value: (CS, SS).
 #[inline]
 pub const fn syscall_selectors(star: u64) -> (u16, u16) {
@@ -184,6 +198,9 @@ pub const fn syscall_selectors(star: u64) -> (u16, u16) {
 const _: () = {
     let (cs, ss) = sysret_selectors(STAR);
     assert!(cs == USER_CS && ss == USER_DS);
+    // Vendor-independent: AMD's verbatim SS must equal the RPL-3 user selector.
+    let (acs, ass) = sysret_selectors_amd(STAR);
+    assert!(acs == USER_CS && ass == USER_DS);
     let (kcs, kss) = syscall_selectors(STAR);
     assert!(kcs == KERNEL_CS && kss == KERNEL_DS);
     assert!(USER_MAX < (1 << 47));
@@ -202,6 +219,18 @@ mod tests {
         assert!(checked_return_state(0x1000, 0, USER_MAX + 1, 0).is_none());
         assert!(checked_return_state(0x1000, 0, 0, 0xffff_ffff_ffff_f000).is_none());
         assert_eq!(checked_user_entry(USER_MAX, 0), Err(-14));
+    }
+
+    /// Regression (c8a.metal #GP(0x18) at `iretq`): both vendors' `sysretq`
+    /// must leave SS/CS selectors that a later `iretq` frame accepts (RPL 3).
+    #[test]
+    fn sysret_ss_has_rpl3_on_intel_and_amd() {
+        assert_eq!(sysret_selectors(STAR), (USER_CS, USER_DS));
+        assert_eq!(sysret_selectors_amd(STAR), (USER_CS, USER_DS));
+        // The pre-fix STAR (RPL-0 base) reproduces the AMD failure mode.
+        let old = ((KERNEL_DS as u64 & !3) << 48) | ((KERNEL_CS as u64) << 32);
+        assert_eq!(sysret_selectors_amd(old).1, 0x18);
+        assert_eq!(syscall_selectors(STAR), (KERNEL_CS, KERNEL_DS));
     }
 
     #[test]
@@ -230,6 +259,8 @@ mod proofs {
         let kc = decode_segment(GDT_TEMPLATE[(kcs >> 3) as usize]);
         let kd = decode_segment(GDT_TEMPLATE[(kss >> 3) as usize]);
         assert!(ucs & 3 == 3 && uss & 3 == 3);
+        let (acs, ass) = sysret_selectors_amd(STAR);
+        assert!(acs == ucs && ass == uss);
         assert!(uc.present && uc.system && uc.code && uc.long && !uc.default32 && uc.dpl == 3);
         assert!(ud.present && ud.system && !ud.code && ud.dpl == 3);
         assert!(kcs & 3 == 0 && kss & 3 == 0);

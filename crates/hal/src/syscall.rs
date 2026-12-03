@@ -549,7 +549,7 @@ pub(crate) mod x86_64 {
             wrmsr(IA32_EFER, efer);
 
             // STAR[47:32] = 0x0008 (kernel CS=0x08, SS=0x10)
-            // STAR[63:48] = 0x0010 (sysretq: user SS=0x18|3, user CS=0x20|3)
+            // STAR[63:48] = 0x0013 (sysretq: user SS=0x1B, CS=0x23; RPL 3 in the base for AMD)
             wrmsr(IA32_STAR, crate::privilege::STAR);
             wrmsr(IA32_LSTAR, syscall_entry as *const () as u64);
             wrmsr(IA32_FMASK, crate::privilege::SYSCALL_FMASK); // IF/TF/DF/AC/NT
