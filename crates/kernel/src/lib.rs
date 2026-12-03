@@ -1240,13 +1240,22 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     );
                 }
                 if cproc.vfs.read_file("/", "/bin/syscall_accept").is_ok() {
+                    // Preempt Ring 3 every ~1 ms and resume through the full
+                    // switch path (CR3, XSAVE, FS.base, all GPRs via iretq).
+                    hal::syscall::set_preempt_hook(Some(preempt_self));
+                    hal::trap::start_preempt_timer(hal::trap::lapic_base(), 62_500);
                     let (_, status) = run_build_fixture(
                         cproc.vfs.fork(),
                         116,
                         "/bin/syscall_accept",
                         &["/bin/syscall_accept"],
                     );
+                    hal::trap::stop_preempt_timer();
+                    hal::syscall::set_preempt_hook(None);
                     assert_eq!(status, 0, "toolchain syscall acceptance failed");
+                    let n = PREEMPTS.load(core::sync::atomic::Ordering::Relaxed);
+                    assert!(n > 0, "timer never preempted Ring 3");
+                    kprintln!("[rust-kernel] preemption acceptance: {n} Ring 3 timer switches");
                     kprintln!(
                         "[rust-kernel] syscall acceptance: fsync family, madvise DONTNEED zero-fill, getpgid/getsid, time, linkat"
                     );
@@ -1609,4 +1618,13 @@ fn report_memtypes() {
         hal::memtype::type_name(m.type_of(frame.unwrap_or(0))),
         cyc / 8
     );
+}
+
+static PREEMPTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Acceptance preemption hook: resume the interrupted task through the full
+/// `SwitchTask`-equivalent path so any lost register or FP state is visible.
+fn preempt_self(cur: &hal::syscall::UserRegs) -> Option<(hal::syscall::UserRegs, u64)> {
+    PREEMPTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    Some((*cur, hal::paging::active_pml4()))
 }

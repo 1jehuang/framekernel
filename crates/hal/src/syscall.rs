@@ -213,6 +213,13 @@ pub struct UserRegs {
     pub rax: u64,
     pub rsp: u64,
     pub fs_base: u64,
+    /// Live RCX/R11 of an interrupted (preempted) task. `rcx`/`r11` above
+    /// always mean RIP/RFLAGS; these are only used when `iret` is set.
+    pub user_rcx: u64,
+    pub user_r11: u64,
+    /// Resume with `iretq`, restoring every GPR including `user_rcx`/`user_r11`
+    /// (a timer-preempted image). Otherwise the `sysretq` convention applies.
+    pub iret: bool,
     pub fx_state: FxState,
 }
 
@@ -233,6 +240,31 @@ pub enum SyscallAction {
 }
 
 pub type SyscallHandler = fn(SyscallArgs) -> SyscallAction;
+
+/// Timer-preemption hook: gets the full interrupted Ring 3 image (`iret` set)
+/// and returns the task to resume plus its PML4, or `None` to keep running.
+pub type PreemptHook = fn(&UserRegs) -> Option<(UserRegs, u64)>;
+
+/// Register (or clear) the Ring 3 timer-preemption hook.
+pub fn set_preempt_hook(hook: Option<PreemptHook>) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    x86_64::set_preempt_hook(hook);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = hook;
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+/// Ring 3 interrupt image: GPRs in `SyscallFrame` push order, then the
+/// hardware `iretq` frame.
+#[repr(C)]
+pub(crate) struct PreemptFrame {
+    pub(crate) g: SyscallFrame,
+    pub(crate) rip: u64,
+    pub(crate) cs: u64,
+    pub(crate) rflags: u64,
+    pub(crate) rsp: u64,
+    pub(crate) ss: u64,
+}
 
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
 /// Registers pushed by `syscall_entry` (layout fixed by the push order).
@@ -271,6 +303,8 @@ pub(crate) enum SysretPlan {
         switch: Option<(u64, u64)>,
         /// New CR3 root for a `SwitchTask`, loaded before `sysretq`.
         cr3: Option<u64>,
+        /// Live (RCX, R11) of a preempted image: resume with `iretq` instead.
+        iret: Option<(u64, u64)>,
     },
     /// Unwind to `enter_user_mode` with this exit code; never execute `sysretq`.
     Exit(i32),
@@ -298,6 +332,7 @@ pub(crate) fn plan_sysret(
                 rax: ret,
                 switch: None,
                 cr3: None,
+                iret: None,
             }
         }
         SyscallAction::SwitchThread(next) => {
@@ -330,14 +365,18 @@ pub(crate) fn plan_sysret(
                 rax: next.rax as i64,
                 switch: Some((ret.rsp, ret.fs_base)),
                 cr3: None,
+                iret: next.iret.then_some((next.user_rcx, next.user_r11)),
             }
         }
         SyscallAction::SwitchTask { regs, pml4 } => {
             match plan_sysret(frame, fx, SyscallAction::SwitchThread(regs)) {
-                SysretPlan::Sysret { rax, switch, .. } => SysretPlan::Sysret {
+                SysretPlan::Sysret {
+                    rax, switch, iret, ..
+                } => SysretPlan::Sysret {
                     rax,
                     switch,
                     cr3: Some(pml4),
+                    iret,
                 },
                 exit => exit,
             }
@@ -447,6 +486,9 @@ pub(crate) mod x86_64 {
         rax: 0,
         rsp: 0,
         fs_base: 0,
+        user_rcx: 0,
+        user_r11: 0,
+        iret: false,
         fx_state: FxState::new(),
     };
 
@@ -646,7 +688,12 @@ pub(crate) mod x86_64 {
         // SAFETY: SWITCH_FX is only touched on this CPU's syscall path.
         let switch_fx = unsafe { &mut *(&raw mut SWITCH_FX) };
         match plan_sysret(frame, switch_fx, handler(args)) {
-            SysretPlan::Sysret { rax, switch, cr3 } => {
+            SysretPlan::Sysret {
+                rax,
+                switch,
+                cr3,
+                iret,
+            } => {
                 if let Some(root) = cr3 {
                     crate::paging::switch_pml4(root);
                 }
@@ -657,6 +704,9 @@ pub(crate) mod x86_64 {
                     unsafe {
                         SYSCALL_USER_RSP = rsp;
                         wrmsr(IA32_FS_BASE, fs_base);
+                    }
+                    if let Some((rcx, r11)) = iret {
+                        resume_via_iret(frame, rax, rsp, rcx, r11);
                     }
                 }
                 rax
@@ -669,6 +719,133 @@ pub(crate) mod x86_64 {
                 }
             }
         }
+    }
+
+    /// Out of line: keeps the image off the hot `dispatch_syscall` frame.
+    #[inline(never)]
+    fn resume_via_iret(frame: &SyscallFrame, rax: i64, rsp: u64, rcx: u64, r11: u64) -> ! {
+        let mut g = *frame;
+        g.rax = rax as u64;
+        let img = PreemptFrame {
+            rip: g.rcx,
+            cs: USER_CS,
+            rflags: g.r11,
+            rsp,
+            ss: USER_DS,
+            g: SyscallFrame { rcx, r11, ..g },
+        };
+        // SAFETY: plan_sysret admitted RIP/RSP/RFLAGS (same checks as
+        // sysretq); CS/SS are the Ring 3 selectors. IF is clear on the
+        // syscall path, so abandoning this stack cannot race an interrupt.
+        unsafe { iret_resume(&img) }
+    }
+
+    /// Load every GPR from `img.g` and `iretq` to `img`'s Ring 3 frame.
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn iret_resume(img: &PreemptFrame) -> ! {
+        naked_asm!(
+            "mov rsp, rdi",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            "pop r11",
+            "pop rcx",
+            "pop r9",
+            "pop r8",
+            "pop r10",
+            "pop rdx",
+            "pop rsi",
+            "pop rdi",
+            "pop rax",
+            "iretq",
+        );
+    }
+
+    static PREEMPT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn set_preempt_hook(hook: Option<PreemptHook>) {
+        PREEMPT_HOOK.store(hook.map_or(0, |h| h as usize), Ordering::Release);
+    }
+
+    /// Timer interrupt from Ring 3 (`frame` = pushed GPRs + hardware iret
+    /// frame, interrupts off). Hands the full interrupted image to the hook;
+    /// on `Some((next, pml4))` switches CR3, FP/AVX state, FS.base and every
+    /// register, so the `iretq` resumes `next`.
+    pub(crate) extern "sysv64" fn preempt_user(frame: &mut PreemptFrame) {
+        let ptr = PREEMPT_HOOK.load(Ordering::Acquire);
+        if ptr == 0 {
+            return;
+        }
+        // SAFETY: stored from a valid `PreemptHook` by `set_preempt_hook`.
+        let hook: PreemptHook = unsafe { core::mem::transmute(ptr) };
+        let g = frame.g;
+        let mut cur = UserRegs {
+            r15: g.r15,
+            r14: g.r14,
+            r13: g.r13,
+            r12: g.r12,
+            rbp: g.rbp,
+            rbx: g.rbx,
+            r11: frame.rflags,
+            rcx: frame.rip,
+            r9: g.r9,
+            r8: g.r8,
+            r10: g.r10,
+            rdx: g.rdx,
+            rsi: g.rsi,
+            rdi: g.rdi,
+            rax: g.rax,
+            rsp: frame.rsp,
+            // SAFETY: Ring 0 read of IA32_FS_BASE.
+            fs_base: unsafe { rdmsr(IA32_FS_BASE) },
+            user_rcx: g.rcx,
+            user_r11: g.r11,
+            iret: true,
+            fx_state: FxState::new(),
+        };
+        // Soft-float kernel: the live FPU still holds the interrupted state.
+        save_live_fx(&mut cur.fx_state);
+        let Some((next, pml4)) = hook(&cur) else {
+            return;
+        };
+        let Some(ret) =
+            crate::privilege::checked_return_state(next.rcx, next.r11, next.rsp, next.fs_base)
+        else {
+            terminate_user_from_trap(REJECTED_RETURN_EXIT);
+        };
+        crate::paging::switch_pml4(pml4);
+        load_live_fx(&next.fx_state);
+        // SAFETY: checked_return_state admitted a canonical user FS.base.
+        unsafe { wrmsr(IA32_FS_BASE, ret.fs_base) };
+        let (rcx, r11) = if next.iret {
+            (next.user_rcx, next.user_r11)
+        } else {
+            (ret.rip, ret.rflags)
+        };
+        frame.g = SyscallFrame {
+            r15: next.r15,
+            r14: next.r14,
+            r13: next.r13,
+            r12: next.r12,
+            rbp: next.rbp,
+            rbx: next.rbx,
+            r11,
+            rcx,
+            r9: next.r9,
+            r8: next.r8,
+            r10: next.r10,
+            rdx: next.rdx,
+            rsi: next.rsi,
+            rdi: next.rdi,
+            rax: next.rax,
+        };
+        // CS/SS stay the Ring 3 selectors the CPU pushed.
+        frame.rip = ret.rip;
+        frame.rflags = ret.rflags;
+        frame.rsp = ret.rsp;
     }
 
     #[unsafe(naked)]
@@ -1238,7 +1415,9 @@ mod tests {
             &mut fx,
             SyscallAction::SwitchTask { regs, pml4: 0x5000 },
         ) {
-            SysretPlan::Sysret { rax, switch, cr3 } => {
+            SysretPlan::Sysret {
+                rax, switch, cr3, ..
+            } => {
                 assert_eq!(
                     (rax, switch, cr3),
                     (7, Some((0x7fff_0000, 0)), Some(0x5000))
@@ -1289,6 +1468,9 @@ mod proofs {
             rax: kani::any(),
             rsp: kani::any(),
             fs_base: kani::any(),
+            user_rcx: kani::any(),
+            user_r11: kani::any(),
+            iret: kani::any(),
             fx_state: fx,
         }
     }
@@ -1316,7 +1498,9 @@ mod proofs {
         };
         let plan = plan_sysret(&mut frame, &mut fx, action);
         match plan {
-            SysretPlan::Sysret { rax, switch, cr3 } => {
+            SysretPlan::Sysret {
+                rax, switch, cr3, ..
+            } => {
                 assert!(frame.rcx < USER_MAX);
                 match action {
                     SyscallAction::SwitchTask { pml4, .. } => assert_eq!(cr3, Some(pml4)),

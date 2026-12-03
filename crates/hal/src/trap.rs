@@ -100,7 +100,7 @@ pub(crate) mod x86_64 {
 
     static BREAKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
     static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
-    static LAPIC_BASE: AtomicU64 = AtomicU64::new(0xFEE0_0000);
+    pub(super) static LAPIC_BASE: AtomicU64 = AtomicU64::new(0xFEE0_0000);
 
     #[repr(C, packed)]
     struct DescriptorTablePointer {
@@ -194,7 +194,52 @@ pub(crate) mod x86_64 {
 
     #[unsafe(naked)]
     unsafe extern "sysv64" fn isr_lapic_timer() {
+        // SAFETY: interrupt gate (IF clear). From Ring 3 (CS RPL 3 at [rsp+8])
+        // save every GPR in `PreemptFrame` order on the TSS RSP0 trap stack and
+        // let `preempt_user` rewrite the image; a kernel tick only needs the
+        // caller-saved registers.
         naked_asm!(
+            "test qword ptr [rsp + 8], 3",
+            "jz 2f",
+            "push rax",
+            "push rdi",
+            "push rsi",
+            "push rdx",
+            "push r10",
+            "push r8",
+            "push r9",
+            "push rcx",
+            "push r11",
+            "push rbx",
+            "push rbp",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            "mov rbp, rsp",
+            "and rsp, -16",
+            "cld",
+            "call {tick}",
+            "mov rdi, rbp",
+            "call {preempt}",
+            "mov rsp, rbp",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            "pop r11",
+            "pop rcx",
+            "pop r9",
+            "pop r8",
+            "pop r10",
+            "pop rdx",
+            "pop rsi",
+            "pop rdi",
+            "pop rax",
+            "iretq",
+            "2:",
             "push rax",
             "push rcx",
             "push rdx",
@@ -215,7 +260,9 @@ pub(crate) mod x86_64 {
             "pop rcx",
             "pop rax",
             "iretq",
-            handler = sym handle_lapic_timer,
+            handler = sym handle_kernel_tick,
+            tick = sym handle_lapic_timer,
+            preempt = sym crate::syscall::x86_64::preempt_user,
         );
     }
 
@@ -224,6 +271,21 @@ pub(crate) mod x86_64 {
         let base = LAPIC_BASE.load(Ordering::Relaxed);
         // Writing 0 to the EOI register (0xB0 / x2APIC MSR 0x80B) acks the IRQ.
         crate::lapic::write(base, 0xB0, 0);
+    }
+
+    pub(super) static KERNEL_TICK_HOOK: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+
+    /// Tick that interrupted Ring 0 (e.g. an idle `hlt`): ack, then run the
+    /// kernel tick hook (sleep deadlines). Never switches context.
+    extern "sysv64" fn handle_kernel_tick() {
+        handle_lapic_timer();
+        let h = KERNEL_TICK_HOOK.load(Ordering::Acquire);
+        if h != 0 {
+            // SAFETY: stored from a valid `fn()` by `set_kernel_tick_hook`.
+            let f: fn() = unsafe { core::mem::transmute(h) };
+            f();
+        }
     }
 
     #[unsafe(naked)]
@@ -515,6 +577,31 @@ pub(crate) mod x86_64 {
         BREAKPOINT_COUNT.load(Ordering::SeqCst)
     }
 
+    /// Arm the periodic LAPIC timer (divide 16, `initial_count` bus ticks,
+    /// vector 0x20). Ticks that interrupt Ring 3 run the preemption hook.
+    pub fn start_preempt_timer(lapic_addr: u64, initial_count: u32) {
+        LAPIC_BASE.store(lapic_addr, Ordering::Relaxed);
+        crate::lapic::detect();
+        use crate::lapic;
+        // SAFETY: masking the legacy PIC is idempotent port I/O.
+        unsafe {
+            asm!("out 0x21, al", in("al") 0xFFu8, options(nomem, nostack, preserves_flags));
+            asm!("out 0xA1, al", in("al") 0xFFu8, options(nomem, nostack, preserves_flags));
+        }
+        lapic::write(lapic_addr, 0xF0, 0x100 | (LAPIC_SPURIOUS_VECTOR as u32));
+        lapic::write(lapic_addr, 0x3E0, 0x3);
+        lapic::write(lapic_addr, 0x320, (1 << 17) | (LAPIC_TIMER_VECTOR as u32));
+        lapic::write(lapic_addr, 0x380, initial_count);
+    }
+
+    /// Mask the LAPIC timer and return the total tick count.
+    pub fn stop_preempt_timer() -> u64 {
+        let base = LAPIC_BASE.load(Ordering::Relaxed);
+        crate::lapic::write(base, 0x320, 1 << 16);
+        crate::lapic::write(base, 0x380, 0);
+        TIMER_TICKS.load(Ordering::SeqCst)
+    }
+
     pub fn lapic_timer_selftest(lapic_addr: u64, target_ticks: u64) -> u64 {
         LAPIC_BASE.store(lapic_addr, Ordering::Relaxed);
         crate::lapic::detect();
@@ -593,6 +680,43 @@ pub fn trigger_breakpoint_selftest() -> u64 {
     {
         0
     }
+}
+
+/// Arm the periodic LAPIC timer for Ring 3 preemption (see
+/// `syscall::set_preempt_hook`). QEMU: bus 1 GHz / 16, so 250_000 ~= 4 ms.
+pub fn start_preempt_timer(lapic_addr: u64, initial_count: u32) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    x86_64::start_preempt_timer(lapic_addr, initial_count);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = (lapic_addr, initial_count);
+}
+
+/// Hook run on timer ticks that interrupt Ring 0 (idle `hlt`, kernel code
+/// with IF set). Runs with interrupts off; must not block or switch tasks.
+pub fn set_kernel_tick_hook(hook: Option<fn()>) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    x86_64::KERNEL_TICK_HOOK.store(
+        hook.map_or(0, |h| h as usize),
+        core::sync::atomic::Ordering::Release,
+    );
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = hook;
+}
+
+/// LAPIC MMIO base recorded by the last timer setup (0xFEE0_0000 default).
+pub fn lapic_base() -> u64 {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::LAPIC_BASE.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    0
+}
+
+/// Mask the preemption timer; returns total timer ticks so far.
+pub fn stop_preempt_timer() -> u64 {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::stop_preempt_timer();
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    0
 }
 
 /// Enable the Local APIC periodic timer, wait for `target_ticks` interrupts, and return total ticks.

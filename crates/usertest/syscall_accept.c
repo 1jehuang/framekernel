@@ -68,6 +68,36 @@ __attribute__((noinline)) static unsigned long stack_dive(int depth) {
 }
 
 // Load XMM15 (and YMM15's upper half) with patterns, tgkill self, read back.
+/* Spin with sentinels in every GPR (RCX/R11 included) and XMM9 while the
+   kernel's timer preempts and resumes us. Returns 0 iff all survived. */
+static long preempt_spin(long iters) {
+    long bad;
+    __asm__ volatile(
+        "mov %[n], %%r12\n\t"
+        "mov $0x1111, %%rcx\n\tmov $0x2222, %%r11\n\tmov $0x3333, %%rbx\n\t"
+        "mov $0x4444, %%r8\n\tmov $0x5555, %%r9\n\tmov $0x6666, %%r10\n\t"
+        "mov $0x7777, %%r13\n\tmov $0x8888, %%r14\n\tmov $0x9999, %%r15\n\t"
+        "mov $0xaaaa, %%rsi\n\tmov $0xbbbb, %%rdi\n\tmov $0xcccc, %%rdx\n\t"
+        "mov $0xdddd, %%rax\n\tmovq %%rax, %%xmm9\n\t"
+        "1:\n\tdec %%r12\n\tjnz 1b\n\t"
+        "cmp $0x1111, %%rcx\n\tjne 9f\n\tcmp $0x2222, %%r11\n\tjne 9f\n\t"
+        "cmp $0x3333, %%rbx\n\tjne 9f\n\tcmp $0x4444, %%r8\n\tjne 9f\n\t"
+        "cmp $0x5555, %%r9\n\tjne 9f\n\tcmp $0x6666, %%r10\n\tjne 9f\n\t"
+        "cmp $0x7777, %%r13\n\tjne 9f\n\tcmp $0x8888, %%r14\n\tjne 9f\n\t"
+        "cmp $0x9999, %%r15\n\tjne 9f\n\tcmp $0xaaaa, %%rsi\n\tjne 9f\n\t"
+        "cmp $0xbbbb, %%rdi\n\tjne 9f\n\tcmp $0xcccc, %%rdx\n\tjne 9f\n\t"
+        "cmp $0xdddd, %%rax\n\tjne 9f\n\tmovq %%xmm9, %%rax\n\t"
+        "cmp $0xdddd, %%rax\n\tjne 9f\n\t"
+        "xor %%r12, %%r12\n\tjmp 8f\n"
+        "9:\n\tmov $1, %%r12\n"
+        "8:\n\tmov %%r12, %[bad]"
+        : [bad] "=m"(bad)
+        : [n] "r"(iters)
+        : "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
+          "r14", "r15", "xmm9", "cc", "memory");
+    return bad;
+}
+
 static int fp_roundtrip(unsigned *lo, unsigned *hi) {
     unsigned pat[8] = {0x11111111, 2, 3, 4, 0x55555555, 6, 7, 8}, out[8] = {0};
     long nr = SYS_tgkill, pid = getpid(), tid = syscall(SYS_gettid);
@@ -248,6 +278,7 @@ int main(void) {
         CHECK(sigaction(SIGUSR1, NULL, &old) == 0 && old.sa_sigaction == fp_handler);
         CHECK(raw_err(syscall(SYS_rt_sigaction, SIGKILL, &sa, NULL, 8)) == -EINVAL);
         unsigned lo, hi;
+        CHECK(preempt_spin(100000000) == 0);
         CHECK(fp_roundtrip(&lo, &hi) == 0);
         CHECK(sig_hits == 1);
         CHECK(sig_masked);
