@@ -33,18 +33,19 @@ pub mod syscall_policy;
 pub mod tarfs;
 pub mod thread;
 pub mod timedwait;
+pub mod userns;
 pub mod vdso;
 pub mod vfs;
 
-#[cfg(test)]
-mod fuzz_tests;
 #[cfg(fuzzing)]
 pub mod fuzz_api;
+#[cfg(test)]
+mod fuzz_tests;
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use hal::{kprintln, BootInfo};
+use hal::{BootInfo, kprintln};
 
 /// Extra clean-build samples per workload (`workload-bench` feature).
 #[cfg(any(target_os = "uefi", target_os = "none"))]
@@ -56,7 +57,6 @@ const WORKLOAD_BENCH_REPEATS: usize = if cfg!(feature = "workload-bench") {
 
 /// Control-plane tenant memory quota applied at launch (frames, `u64::MAX`
 /// = none), from the loader's `RkMemMax`.
-#[cfg(any(target_os = "uefi", target_os = "none"))]
 static LAUNCH_MEM_QUOTA: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(u64::MAX);
 
@@ -563,7 +563,6 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     hal::trap::set_page_fault_handler(linux_abi::handle_page_fault);
     hal::trap::set_user_fault_exit_code(linux_abi::SIGSEGV_STATUS);
     hal::syscall::set_user_fault_hook(Some(linux_abi::user_fault_hook));
-    hal::syscall::set_user_signal_hook(Some(linux_abi::user_signal_hook));
     let bp_count = hal::trap::trigger_breakpoint_selftest();
     assert_eq!(bp_count, 1, "expected #BP handler to run once");
 
@@ -1817,8 +1816,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     // Launch the tenant under a control-plane quota (the parent
                     // cgroup's memory.max): 64 MiB above current usage.
                     let launch = LAUNCH_MEM_QUOTA.load(core::sync::atomic::Ordering::Relaxed);
-                    let quota =
-                        (hal::mm::charge_stats().0 + MEMCG_ACCEPT_QUOTA_FRAMES).min(launch);
+                    let quota = (hal::mm::charge_stats().0 + MEMCG_ACCEPT_QUOTA_FRAMES).min(launch);
                     linux_abi::set_memcg_quota(quota);
                     // And a CoW delta inode ceiling memcg_accept fills (ENOSPC).
                     let mut mvfs = cproc.vfs.fork();

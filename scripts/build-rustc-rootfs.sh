@@ -112,6 +112,10 @@ gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/syscall_accept.c" -o "$S
 copy_shared_deps "$STAGE/bin/syscall_accept"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/memcg_accept.c" -o "$STAGE/bin/memcg_accept"
 copy_shared_deps "$STAGE/bin/memcg_accept"
+# P1.2 mount namespaces: mount/umount2/pivot_root semantics + containment.
+gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/mount_accept.c" -o "$STAGE/bin/mount_accept"
+copy_shared_deps "$STAGE/bin/mount_accept"
+printf '%s\n' /workspace /bin/mount_accept > "$STAGE/workspace/acceptance.d/46-mount-ns.run"
 # Live-snapshot workspace bench (snap_bench.c). Always staged; the run spec
 # exists only with SNAP_BENCH=1 (4-way flag) and runs once per size (.once:
 # the program samples internally, SNAP_SAMPLES freeze/thaw/fork rounds).
