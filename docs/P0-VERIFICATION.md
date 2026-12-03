@@ -905,7 +905,15 @@ These supersede the "dealloc of a DMA-mapped frame", "fail-open", "no AMD-Vi",
   `multi_hop_endpoint_scope_resolves_through_bridges`,
   `include_all_still_catches_unclaimed_devices`). An uncovered device is now
   fail-closed (NVMe logs `disabled ... no bus mastering`, no panic). **IOMMU
-  enforcement on metal awaits dove's acceptance run on this commit.** No interrupt remapping or
+  enforcement on metal (vole run 15, 780a03a, c7i.metal-24xl, legacy BIOS):**
+  all 8 VT-d units translating; `IOMMU: attached` 0a:00.0 (NVMe boot), 15:00.0
+  (NVMe rootfs) and 32:00.0 (ENA) to domains 1-3; the negative test logged
+  `IOMMU fault: ... write ... reason 0x5` and `VT-d blocked NVMe DMA to unmapped
+  frame` on both NVMe controllers (the only fault lines, both expected);
+  `P0 DMA pin: deferred free until last IOMMU revocation passed`; no
+  `fail-closed`, no `DMA untranslated (dev mode)`. With translation on, NVMe
+  rootfs mount, ENA DHCP + IMDS + internet HTTP, rustc, cargo build/test/run and
+  the concurrency probe all passed. No interrupt remapping or
   ATS/PASID. `hal` can still forge frames (`from_raw`).
 - The P0 box stays unchecked.
 
