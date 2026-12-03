@@ -1038,6 +1038,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
                 file_data: None,
                 file_off: 0,
                 file_path: None,
+                shared: false,
             })
             .collect();
         // Runs of file pages become file VMAs (newest wins), so a re-export
@@ -1068,6 +1069,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
                 file_data: Some(data.clone()),
                 file_off: off,
                 file_path: Some(Arc::from(path.as_str())),
+                shared: false,
             });
         }
         tmpls.push(t);

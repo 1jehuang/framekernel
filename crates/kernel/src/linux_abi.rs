@@ -756,6 +756,7 @@ struct Vma {
     /// unmodified file pages by (path, offset, content digest) instead of
     /// copying them.
     file_path: Option<Arc<str>>,
+    shared: bool,
 }
 
 /// Full saved Ring 3 thread state for true multi-thread `SyscallAction::SwitchThread`.
@@ -2819,6 +2820,7 @@ impl ProcessContext {
             file_data,
             file_off: off,
             file_path,
+            shared: flags & 1 != 0,
         });
         base as i64
     }
@@ -2941,6 +2943,7 @@ impl ProcessContext {
                 file_data: vma.file_data.clone(),
                 file_off: vma.file_off + (a - vma.start),
                 file_path: vma.file_path.clone(),
+                shared: vma.shared,
             };
             let tail = (hi > end).then(|| piece(vma, end, hi, old_flags));
             let mid_lo = lo.max(start);
@@ -2956,6 +2959,7 @@ impl ProcessContext {
                     file_data: self.vmas[i].file_data.clone(),
                     file_off: self.vmas[i].file_off - (start - lo),
                     file_path: self.vmas[i].file_path.clone(),
+                    shared: self.vmas[i].shared,
                 };
                 self.vmas.insert(i, head);
                 i += 1;
@@ -3078,6 +3082,7 @@ impl ProcessContext {
                     file_data: v.file_data.clone(),
                     file_off: v.file_off + (end - v.start),
                     file_path: v.file_path.clone(),
+                    shared: v.shared,
                 };
                 v.end = start;
                 self.vmas.insert(i + 1, tail);
@@ -3437,11 +3442,38 @@ impl ProcessContext {
                 0
             }
             FUTEX_WAKE | FUTEX_WAKE_BITSET => {
-                let n = self.threads.futex_wake(uaddr, val as usize);
-                (n + self.wake_parked(uaddr, (val as usize).saturating_sub(n))) as i64
+                let max = val as usize;
+                let n = self.threads.futex_wake(uaddr, max);
+                let mut n = n + self.wake_parked(uaddr, max.saturating_sub(n));
+                // Non-PRIVATE on a MAP_SHARED page: also wake other processes
+                // waiting on the same physical word.
+                if op & futex_shared::FUTEX_PRIVATE_FLAG == 0 && n < max {
+                    if let Some(k) = self.futex_shared_key(uaddr) {
+                        let w = futex_shared::SHARED.lock().wake(k, max - n, self.pid);
+                        if w > 0 {
+                            tasks::kick_io();
+                        }
+                        n += w;
+                    }
+                }
+                n as i64
             }
             _ => -ENOSYS,
         }
+    }
+
+    /// Linux `get_futex_key` for a non-PRIVATE op: the physical address of
+    /// the word when it lies in a `MAP_SHARED` mapping (shared across
+    /// processes), else `None` (keyed by `(mm, address)`, like private ops).
+    fn futex_shared_key(&self, uaddr: u64) -> Option<u64> {
+        let v = self
+            .vmas
+            .iter()
+            .find(|v| v.start <= uaddr && uaddr < v.end)?;
+        if !v.shared {
+            return None;
+        }
+        paging::translate(uaddr)
     }
 
     /// Move up to `max` threads parked on `uaddr` back to the run list.
@@ -5755,6 +5787,7 @@ fn truncated_slot(fds: &[Option<FdEntry>]) -> bool {
 }
 
 pub(crate) mod argcheck;
+mod futex_shared;
 mod inet_sys;
 mod mount_sys;
 pub(crate) mod prctl;
@@ -6007,6 +6040,7 @@ static STACK_GROWTH: Vma = Vma {
     file_data: None,
     file_off: 0,
     file_path: None,
+    shared: false,
 };
 
 fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
@@ -6604,6 +6638,11 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             // A caught signal ends a blocking pipe read or futex wait (or
             // restarts it after the handler under SA_RESTART).
             if (retry_read || args.nr == SYS_FUTEX) && proc.ready_signals() != 0 {
+                if args.nr == SYS_FUTEX {
+                    futex_shared::SHARED
+                        .lock()
+                        .cancel(proc.pid, proc.active_tid);
+                }
                 // A blocking send that already queued bytes returns that count.
                 if let Some(Some(FdEntry::Socket(f))) = proc.fds.get(args.a1 as usize) {
                     let n = inet_sys::take_partial_send(f);
@@ -6629,6 +6668,13 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                         return tasks::block_and_retry(args.nr, &[tasks::IO], Some(d));
                     }
                     tasks::FutexWait::Legacy => {}
+                    tasks::FutexWait::BlockUntimed => {
+                        drop(guard);
+                        if let Some(a) = signal_interrupt(&args, false) {
+                            return a;
+                        }
+                        return tasks::block_and_retry(args.nr, &[tasks::IO], None);
+                    }
                 }
             }
             #[cfg(feature = "jcode-workload")]
@@ -7999,6 +8045,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
             file_data: Some(data),
             file_off: seg.file_off,
             file_path: Some(path),
+            shared: false,
         });
     }
     // Linux execve: caught handlers reset to SIG_DFL; SIG_IGN, the blocked
@@ -8050,6 +8097,7 @@ mod tests {
             file_data: None,
             file_off: 0,
             file_path: None,
+            shared: false,
         });
         assert!(p.range_is_mapped(b, b + 2 * PAGE_SIZE));
         assert!(!p.range_is_mapped(b, b + 3 * PAGE_SIZE));

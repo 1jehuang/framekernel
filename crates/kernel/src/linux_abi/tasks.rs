@@ -599,6 +599,8 @@ pub(super) enum FutexWait {
     Block(u64),
     /// Untimed wait with no runnable sibling: fall through (spurious 0).
     Legacy,
+    /// Untimed wait registered on a shared futex: sleep until woken.
+    BlockUntimed,
 }
 
 /// Offset between the user-visible monotonic clock and [`now_ns`].
@@ -664,13 +666,23 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
     } else {
         None
     };
+    // A non-PRIVATE wait already woken by another process returns 0 even if
+    // the word changed since (Linux: the wakeup dequeued us).
+    let me = (proc.pid, proc.active_tid);
+    let shared = args.a2 & futex_shared::FUTEX_PRIVATE_FLAG == 0 && proc.runnable.is_empty();
+    if shared && futex_shared::SHARED.lock().take_woken(me.0, me.1) {
+        proc.task.wait_deadline = None;
+        return FutexWait::Act(SyscallAction::Return(0));
+    }
     let mut cur = [0u8; 4];
     if let Err(e) = proc.copy_in(args.a1, &mut cur) {
         proc.task.wait_deadline = None;
+        futex_shared::SHARED.lock().cancel(me.0, me.1);
         return FutexWait::Act(SyscallAction::Return(e));
     }
     if u32::from_le_bytes(cur) != args.a3 as u32 {
         proc.task.wait_deadline = None;
+        futex_shared::SHARED.lock().cancel(me.0, me.1);
         return FutexWait::Act(SyscallAction::Return(-EAGAIN));
     }
     let lag = proc.mono_lag;
@@ -717,8 +729,19 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
         };
         return FutexWait::Act(SyscallAction::SwitchThread(next.regs));
     }
+    let key = if shared {
+        proc.futex_shared_key(args.a1)
+    } else {
+        None
+    };
+    if let Some(k) = key {
+        futex_shared::SHARED.lock().arm(me.0, me.1, k);
+    }
     if ts.is_none() {
-        return FutexWait::Legacy;
+        return match key {
+            Some(_) => FutexWait::BlockUntimed,
+            None => FutexWait::Legacy,
+        };
     }
     // Single runnable thread with a timeout: keep the first deadline across
     // retries so wakeups never extend it.
@@ -732,6 +755,7 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
     };
     if now >= d {
         proc.task.wait_deadline = None;
+        futex_shared::SHARED.lock().cancel(me.0, me.1);
         return FutexWait::Act(SyscallAction::Return(-ETIMEDOUT));
     }
     FutexWait::Block(d)
@@ -946,6 +970,14 @@ fn teardown_space(task: &mut TaskMeta, resume_pml4: u64) {
     }
 }
 
+/// A shared futex waker marked a blocked process woken: make I/O waiters
+/// runnable now (they re-check) instead of at the next task switch.
+pub(super) fn kick_io() {
+    if let Some(mut s) = SCHED.try_lock() {
+        s.rq.wake(IO);
+    }
+}
+
 /// The current process exits with internal `status`.
 pub(super) fn exit_process(status: i32) -> SyscallAction {
     let mut g = cur_proc().lock();
@@ -963,6 +995,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     cur.close_all_fds();
     release_vfork(&mut s, cur);
     let pid = cur.pid;
+    futex_shared::SHARED.lock().purge(pid);
     if s.root == Some(pid) {
         // Session over: Linux would reparent survivors to init; the kernel
         // caller owns this session, so tear every remaining task down.
@@ -980,6 +1013,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         pids_teardown(&mut s, expected);
         let parked = core::mem::take(&mut s.parked);
         for (_, mut p) in parked {
+            futex_shared::SHARED.lock().purge(p.proc.pid);
             p.proc.close_all_fds();
             paging::switch_pml4(p.proc.task.pml4);
             // Resume on `base`: `destroy_user_pml4` refuses the active root,
@@ -1187,6 +1221,7 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
         return Some(0);
     }
     let mut p = s.parked.remove(&pid).expect("checked");
+    futex_shared::SHARED.lock().purge(pid);
     s.pids.threads_gone(extra_threads(&p.proc));
     ns_put(&mut s, p.proc.task.ns);
     p.proc.close_all_fds();

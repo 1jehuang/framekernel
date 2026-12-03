@@ -500,6 +500,59 @@ static int t_futex_wake_shared(void) {
     CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
     return 0;
 }
+// Linux get_futex_key: a non-PRIVATE futex on a MAP_SHARED page is keyed by
+// the page, so a waiter blocks until another process's FUTEX_WAKE (which
+// returns 1); FUTEX_*_PRIVATE and MAP_PRIVATE (CoW) pages are keyed by
+// (mm, address) and never cross processes.
+static double mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+// Child: retry `op` on `f` every 5 ms for `ms`; exit 0 iff it ever woke one
+// waiter (want=1) or never woke anyone (want=0).
+static void waker(int *f, int op, int want, int ms) {
+    for (int i = 0; i < ms / 5; i++) {
+        long n = futex(f, op, 1, NULL, NULL, 0);
+        if (n != 0) _exit(want == 1 && n == 1 ? 0 : 2);
+        usleep(5000);
+    }
+    _exit(want == 0 ? 0 : 3);
+}
+static int xproc_wait(int *f, int wait_op, int wake_op, int want) {
+    *f = 0;
+    pid_t c = fork();
+    if (c == 0) waker(f, wake_op, want, want ? 3000 : 150);
+    struct timespec t = {want ? 5 : 0, want ? 0 : 400000000};
+    double t0 = mono_ms();
+    errno = 0;
+    long r = futex(f, wait_op, 0, &t, NULL, 0);
+    int e = errno;
+    double dt = mono_ms() - t0;
+    int st;
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    if (want) {
+        CHECK(r == 0 && dt < 4000);
+    } else {
+        CHECK(r == -1 && e == ETIMEDOUT && dt >= 350);
+    }
+    return 0;
+}
+static int t_futex_xproc_shared(void) {
+    int *f = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(f != MAP_FAILED);
+    return xproc_wait(f, FUTEX_WAIT, FUTEX_WAKE, 1);
+}
+static int t_futex_xproc_private(void) {
+    int *f = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(f != MAP_FAILED);
+    return xproc_wait(f, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE, 0);
+}
+static int t_futex_xproc_cow(void) {
+    int *f = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(f != MAP_FAILED);
+    return xproc_wait(f, FUTEX_WAIT, FUTEX_WAKE, 0);
+}
 static int t_futex_bitset(void) {
     int f = 0;
     struct timespec now;
@@ -1456,6 +1509,9 @@ static const struct tcase cases[] = {
     {"epoll_pwait_timeout", t_epoll_pwait_timeout},
     {"futex_wait01", t_futex_wait01},
     {"futex_wake_shared", t_futex_wake_shared},
+    {"futex_xproc_shared", t_futex_xproc_shared},
+    {"futex_xproc_private", t_futex_xproc_private},
+    {"futex_xproc_cow", t_futex_xproc_cow},
     {"futex_bitset", t_futex_bitset},
     {"fork01", t_fork01},
     {"fork_nested", t_fork_nested},
