@@ -79,6 +79,11 @@ cp /usr/bin/env /rk0/bin/env
 run rustc_version / /bin/rustc --version
 run std_link / \$(tr '\n' ' ' < /rk0/workspace/std-rustc.argv)
 run cargo_build /workspace/cargo-fixture /bin/cargo build --offline --locked --jobs 1 --package cargo-fixture
+# Same scripted acceptance workloads the guest runs (acceptance.d/NAME.run:
+# cwd on line 1, argv after), e.g. 20-cargo-test, 30-cargo-vendor-test.
+for f in /rk0/workspace/acceptance.d/*.run; do
+  run "scripted_\$(basename \$f .run)" "\$(head -n1 \$f)" \$(tail -n +2 \$f | tr '\n' ' ')
+done
 log "done"
 sleep 5; shutdown -h now
 EOF
