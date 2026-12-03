@@ -297,6 +297,11 @@ def criu_bench(a, tag):
         log(tag, f"snap_{a.size}m criu needs root: no Linux-native row")
         return 0
     log(tag, subprocess.check_output([criu, "--version"]).decode().splitlines()[0])
+    chk = subprocess.run([criu, "check"], capture_output=True, text=True)
+    if chk.returncode != 0:
+        why = (chk.stderr or chk.stdout).strip().splitlines()[:1]
+        log(tag, f"snap_{a.size}m criu unavailable (criu check failed: {' '.join(why)}): no Linux-native row")
+        return 0
     work = tempfile.mkdtemp(prefix="snapcriu-", dir=a.snap_dir)
     wsroot = tempfile.mkdtemp(prefix="snapws-", dir="/dev/shm")
     trigd = tempfile.mkdtemp(prefix="snaptrig-")
@@ -315,8 +320,11 @@ def criu_bench(a, tag):
             for j in range(start, len(lines)):
                 if needle in lines[j]:
                     return lines[j], j + 1
+            if p.poll() is not None and needle == "ready":
+                break  # holder exited before ready
             time.sleep(0.0005)
-        raise RuntimeError(f"timeout waiting for {needle!r}")
+        tail = open(outp, errors="replace").read().splitlines()[-8:]
+        raise RuntimeError(f"timeout waiting for {needle!r} (holder rc={p.poll()}): " + " | ".join(tail))
 
     p = spawn()
     _, pos = wait_line("ready", 0)
