@@ -10,6 +10,13 @@ unset JCODE_PREBUILT
 # The from-source build is ~400 crates at --jobs 1 under the guest kernel:
 # well past run-qemu-rustc.sh's 30 min default (first run timed out at 86).
 export QEMU_TIMEOUT_SECONDS="${QEMU_TIMEOUT_SECONDS:-9000}"
+# One Jcode build per runner at a time: each guest peaks at ~12-16 GiB RSS and
+# two of them plus other jobs global-OOM'd the 30 GiB c8i.4xlarge (2026-12-03,
+# qemu SIGKILLed mid-build). Lock lives on the runner's shared /srv/rk.
+if [[ -d /srv/rk && -z "${JCODE_NO_LOCK:-}" ]]; then
+  exec 8>/srv/rk/jcode-acceptance.lock
+  flock -n 8 || { echo "[jcode-acceptance] another Jcode build holds the runner; waiting"; flock 8; }
+fi
 "$ROOT/scripts/run-qemu-rustc.sh"; rc=$?
 [[ -n "${JOB_OUT:-}" ]] && cp "$ROOT"/target/*serial*.log "$JOB_OUT/" 2>/dev/null
 exit $rc
