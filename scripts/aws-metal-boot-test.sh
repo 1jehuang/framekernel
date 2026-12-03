@@ -143,7 +143,7 @@ if [[ -n "${ROOTFS_TAR:-}" ]]; then
 fi
 
 AMI_ID=$(aws ec2 register-image --region "$REGION" \
-  --name "rust-kernel-$BOOT_MODE-$(date +%s)" \
+  --name "rust-kernel-$BOOT_MODE-$(date +%s)-$$-$RANDOM" \
   --architecture x86_64 --boot-mode "$AMI_BOOT_MODE" --ena-support \
   --virtualization-type hvm \
   --root-device-name /dev/xvda \
