@@ -242,5 +242,32 @@ The following are required acceptance gates, not a record that they have all pas
 - [x] ENA external packet transmission and external HTTP/TCP (DHCP, DNS + internet HTTP GET of checkip.amazonaws.com on `c7i.metal-24xl`).
 - [x] Narrow P0 software invariants: production usercopy span/permission/fault classification, ordinary 4K leaf admission/encoding, and private context layout/stack preparation. See [exact scopes and exclusions](P0-VERIFICATION.md).
 - [ ] Complete the [P0 ownership and isolation obligations](P0-VERIFICATION.md). Current usercopy, mapping-admission, context-preparation and bounded allocator proofs do not establish end-to-end isolation.
+
+  **P0 decision (2026-12-03): NOT CLOSED.** Evidence and per-proof scope are in [P0-VERIFICATION.md](P0-VERIFICATION.md#p0-decision-2026-12-03).
+  - *Done (Kani, mutation-checked where noted):*
+    - usercopy span, permission and fault classification;
+    - 4K leaf admission and encoding, plus user root kernel-half supervisor-only (fixed a real USER-bit leak, 64867e6);
+    - context and stack preparation, and sysret planning;
+    - allocator reclamation, DMA pins never reissued, and the frame ledger is exclusive and sorted;
+    - IOMMU fail-closed, VT-d and AMD-Vi map/translate (including the DMAR scope parser);
+    - NVMe doorbell and PRP plan confined to bounce frames (a89db26);
+    - ENA control-plane capabilities;
+    - XCR0 plan;
+    - UEFI high-half relocation;
+    - the E1000 driver is limited to hypervisors (dbb0924).
+
+    Coverage: 19/25 unsafe modules have harnesses, and the other 6 are on the trusted-code ledger.
+  - *Missing (blockers):*
+    1. Three harnesses still have no result: they run out of memory on both the laptop and hosted (`iommu::prove_device_mapping_confined_to_domain`, `iommu::prove_unmap_revokes_device_access`, `dmar::prove_dmar_parser_panic_free_and_bounded`). They are waiting for the 64 GiB EC2 runner.
+    2. Frame conservation for `move_range` (waiting for humpback's `walk::move_page_in`).
+    3. Allocator proofs need extending for the free-stack overflow fix (humpback, in progress).
+    4. Rerun the uaccess, privilege, sysret and fork_tree harnesses after 4f54950, b0291cf and 9f5d442. Also cover the newer asm: SwitchTask, `iret_resume`/timer ISR, sigframe xstate, lazy XSAVE, and SMP INIT/SIPI.
+    5. The metal scripts do not set `RK_REQUIRE_IOMMU=1`, so a host without a DMAR table runs without the IOMMU (fail-open).
+    6. TLB shootdown and concurrent frame reuse are proved only under a 3-CPU model bound.
+  - *Trust assumptions (justified, not proved):*
+    - the syscall, XSAVE/XRSTOR and iret entry/exit asm;
+    - fixed-port lib asm;
+    - linear `PhysFrame` ownership, enforced by the Rust type system rather than proved;
+    - the compiler, Kani/CBMC and hardware models listed in P0-VERIFICATION.
 - [ ] Disposable AWS `.metal` acceptance of these workloads with bounded-TTL cleanup.
 - [ ] Matched repeated benchmarks with identical inputs, toolchains, hardware, cache state and timing boundaries, calibrated elapsed clocks, sample counts and variability. No speedup claim until these gates pass. gVisor/Firecracker comparisons require their own matched measurements.

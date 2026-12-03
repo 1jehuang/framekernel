@@ -1013,3 +1013,27 @@ boundaries, not missing proofs:
 - `lib`: 4 constant-port instructions.
 - `syscall`: asm, audited as described above.
 - `e1000`: QEMU-only and never probed on metal, so out of P0 scope.
+
+## P0 decision (2026-12-03)
+
+**P0 is NOT closed.** The summary is in `docs/ARCHITECTURE.md` (milestones).
+
+Full-suite evidence:
+
+- **Last complete run:** `scripts/verify-unsafe.sh` at `b0e2d40`, KANI_JOBS=2, finished 2026-12-02 23:52.
+  - Steps 1-2 passed: 19/25 unsafe modules have harnesses, and the other 6 are ledgered.
+  - Kani: 76/79 SUCCESSFUL.
+  - The other 3 runs (`iommu::prove_device_mapping_confined_to_domain`, `iommu::prove_unmap_revokes_device_access`, `dmar::prove_dmar_parser_panic_free_and_bounded`) were killed for running out of memory (earlyoom, rc 137). They did not fail verification.
+- **Hosted reruns on 2026-12-03:** `justrust verify ... --exact` was killed for memory at about 40 s, with only 25-28 GiB available.
+- **Decision on bounds:** following the coordinator, these bounds are not being weakened to fit. The 3 runs are waiting for the 64 GiB EC2 runner (`scripts/cloud-qemu.sh`).
+
+Commits in this pass:
+
+- dbb0924: E1000 is limited to hypervisors.
+- a89db26: NVMe PRP plan proof.
+- 4f0fdc7: XCR0 plan proof.
+- 64867e6: user root kernel-half proof. This was a real bug fix: slot 0 kept the USER bit.
+- 81ebfe5: bounded DMAR, scope parser and sorted ledger.
+- b0e2d40: hwcap ledger.
+
+Blockers and trust assumptions are listed in ARCHITECTURE.
