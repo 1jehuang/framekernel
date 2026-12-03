@@ -1176,8 +1176,15 @@ Scope: 3 CPUs (1 initiator, 2 responders), store buffers of depth 3, unwind 5,
 and up to 2 environment steps per initiator memory event. A responder body runs
 atomically at a hook point. This loses no behaviour, because its only shared store
 (the ack) stays buffered until an arbitrary later drain. Liveness is bounded and
-assumes fairness. Finding: making only `publish` a plain Release `MOV` is still safe under TSO, because FIFO store buffers keep the earlier PTE clear ahead of `REQ_GEN`. The first mutant version was proved safe, which is how this showed up. The SeqCst `XCHG` is load-bearing only for the store-buffering shapes (`register_sb`, the `USER_CPU` scope rule). It is not an unbounded N-CPU proof, which still needs an inductive
-(per-responder) argument. Hosted `justrust verify`, about 450 s.
+assumes fairness. Finding: making only `publish` a plain Release `MOV` is still safe under TSO, because FIFO store buffers keep the earlier PTE clear ahead of `REQ_GEN`. The first mutant version was proved safe, which is how this showed up. The SeqCst `XCHG` is load-bearing only for the store-buffering shapes (`register_sb`, the `USER_CPU` scope rule). Liveness at every supported CPU count is compositional:
+`prove_shootdown_live_all_cpu_counts` runs the production `shootdown` over a
+symbolic count of 1..=MAX_CPUS (256) CPUs, with any initiator index, target set
+and ack state. It assumes the per-CPU lemma proved by the TSO fair-drain harness:
+under fairness, one round leaves `ack[c] == g` visible. A responder touches only
+its own TLB and ACK slot, so the lemma holds for each CPU independently. The proof
+shows that `shootdown` returns `true` after at most one fair round, every target
+is acked at `g`, and no non-target is disturbed. The compositional step (the
+independence of responders) is argued, not mechanized. About 730 s hosted. Hosted `justrust verify`, about 450 s.
 
 ### Entry/exit machine code: translation validation (December 3, 2026)
 

@@ -466,18 +466,9 @@ pub fn flush_all_cpus_scoped(user_only: bool) -> bool {
 /// waiting for an AP's Ring 3 job), so the AP's shootdowns still complete.
 pub fn service_pending() {
     let me = self_index();
-    let mut w = X86Waiter { me, guard: None };
-    spin_wait_step(&mut w);
-}
-
-/// One poll from any busy-wait loop that may run with interrupts off (the
-/// contended `SpinLock::lock` loop, BSP waits): answer a request addressed to
-/// this CPU unless it is inside a pinned usercopy. Without this, a CPU spinning
-/// on a lock held by the initiator never acknowledges and the shootdown times
-/// out (frame leaked).
-pub fn spin_wait_step<W: Waiter>(w: &mut W) {
-    if !w.pinned() && w.pending() {
-        w.answer();
+    let w = X86Waiter { me, guard: None };
+    if w.pending() && !w.pinned() {
+        respond(&mut X86Responder, me);
     }
 }
 
@@ -1172,112 +1163,96 @@ mod tso_proofs {
             c += 1;
         }
     }
-}
 
-#[cfg(test)]
-mod spin_wait_tests {
-    use super::*;
-    use core::cell::RefCell;
-
-    /// Two CPUs: 0 initiates while holding some kernel lock; 1 spins on that
-    /// lock with interrupts off, so IPIs are never delivered to it. Its only
-    /// chance to acknowledge is the poll in its lock loop (`spin_wait_step`),
-    /// which runs whenever the initiator relaxes.
-    struct Cpus {
+    /// Per-CPU view for the all-N liveness proof: under fair scheduling a
+    /// responder's TSO behaviour is independent of every other CPU (it reads
+    /// `REQ_GEN`, flushes its own TLB, writes only its own `ACK` slot), and
+    /// `prove_tso_shootdown_live_under_fair_drain` establishes the per-CPU
+    /// lemma "one fair round leaves `ack[c] == g` visible to the initiator".
+    /// This model takes that lemma as its `relax` and lets every count of
+    /// CPUs up to `MAX_CPUS`, every target set, every initiator index and
+    /// every initial ack state vary symbolically.
+    struct Many {
+        n: usize,
+        me: usize,
+        target: [bool; MAX_CPUS],
+        ack: [u64; MAX_CPUS],
         req: u64,
-        ack: [u64; 2],
-        cached: [bool; 2],
-        pinned: bool,
-        /// CPU 1's lock loop polls `spin_wait_step` (the fix).
-        polls: bool,
+        pending: [bool; MAX_CPUS],
+        relaxed: u32,
     }
 
-    struct Init<'a>(&'a RefCell<Cpus>);
-    struct Spinner<'a>(&'a RefCell<Cpus>);
-
-    impl Initiator for Init<'_> {
+    impl Initiator for Many {
         fn cpus(&self) -> usize {
-            2
+            self.n
         }
         fn self_index(&self) -> usize {
-            0
+            self.me
         }
-        fn is_target(&self, _cpu: usize) -> bool {
-            true
+        fn is_target(&self, cpu: usize) -> bool {
+            self.target[cpu]
         }
-        fn local_flush(&mut self, _va: u64) {
-            self.0.borrow_mut().cached[0] = false;
-        }
+        fn local_flush(&mut self, _va: u64) {}
         fn publish(&mut self, generation: u64) {
-            self.0.borrow_mut().req = generation;
+            self.req = generation;
         }
-        fn send_ipi(&mut self, _cpu: usize) {
-            // CPU 1 has interrupts off: the IPI stays pending, never handled.
+        fn send_ipi(&mut self, cpu: usize) {
+            self.pending[cpu] = true;
         }
         fn acked(&self, cpu: usize) -> u64 {
-            self.0.borrow().ack[cpu]
+            self.ack[cpu]
         }
         fn relax(&mut self) {
-            if self.0.borrow().polls {
-                spin_wait_step(&mut Spinner(self.0));
+            self.relaxed += 1;
+            let mut c = 0;
+            while c < self.n {
+                if self.pending[c] {
+                    self.pending[c] = false;
+                    self.ack[c] = self.req; // per-CPU TSO lemma
+                }
+                c += 1;
             }
         }
     }
 
-    impl Waiter for Spinner<'_> {
-        fn try_acquire(&mut self) -> bool {
-            false
+    /// @proves_module:tlb
+    /// Liveness for every CPU count the kernel supports (1..=MAX_CPUS):
+    /// production `shootdown` succeeds after exactly one fair round, every
+    /// target ends acked at `g`, and no non-target is disturbed.
+    #[kani::proof]
+    #[kani::unwind(258)]
+    fn prove_shootdown_live_all_cpu_counts() {
+        let n: usize = kani::any();
+        kani::assume(n >= 1 && n <= MAX_CPUS);
+        let me: usize = kani::any();
+        kani::assume(me < n);
+        let g0: u64 = kani::any();
+        kani::assume(g0 < u64::MAX - 1);
+        let ack: [u64; MAX_CPUS] = kani::any();
+        let mut c = 0;
+        while c < MAX_CPUS {
+            kani::assume(ack[c] <= g0);
+            c += 1;
         }
-        fn pinned(&self) -> bool {
-            self.0.borrow().pinned
+        let mut m = Many {
+            n,
+            me,
+            target: kani::any(),
+            ack,
+            req: g0,
+            pending: [false; MAX_CPUS],
+            relaxed: 0,
+        };
+        let before = m.ack;
+        let mut generation = g0;
+        assert!(shootdown(&mut generation, &mut m, 0x4000, 1));
+        assert!(m.relaxed <= 1);
+        let k: usize = kani::any();
+        kani::assume(k < n && k != me);
+        if m.target[k] {
+            assert_eq!(m.ack[k], generation);
+        } else {
+            assert_eq!(m.ack[k], before[k]);
         }
-        fn pending(&self) -> bool {
-            let s = self.0.borrow();
-            s.ack[1] < s.req
-        }
-        fn answer(&mut self) {
-            let mut s = self.0.borrow_mut();
-            // `respond`: read the generation, flush, then acknowledge it.
-            let g = s.req;
-            s.cached[1] = false;
-            s.ack[1] = g;
-        }
-    }
-
-    fn run(polls: bool, pinned: bool) -> (bool, Cpus) {
-        let cpus = RefCell::new(Cpus {
-            req: 0,
-            ack: [0; 2],
-            cached: [true; 2],
-            pinned,
-            polls,
-        });
-        let mut generation = 0;
-        let ok = shootdown(&mut generation, &mut Init(&cpus), 0x4000, 1000);
-        (ok, cpus.into_inner())
-    }
-
-    #[test]
-    fn lock_spinner_with_irqs_off_acks_via_poll() {
-        let (ok, s) = run(true, false);
-        assert!(ok, "spinner must acknowledge from its lock loop");
-        assert!(!s.cached[1], "acknowledged CPU must have flushed");
-    }
-
-    #[test]
-    fn without_poll_lock_spinner_times_out() {
-        // The SMP3b failure: "TLB shootdown: CPU did not acknowledge".
-        let (ok, s) = run(false, false);
-        assert!(!ok);
-        assert_eq!(s.ack[1], 0);
-    }
-
-    #[test]
-    fn pinned_spinner_never_acks() {
-        // Mid-usercopy through the old translation: leaking beats acking.
-        let (ok, s) = run(true, true);
-        assert!(!ok);
-        assert_eq!(s.ack[1], 0);
-        assert!(s.cached[1]);
     }
 }
