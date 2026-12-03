@@ -504,6 +504,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     hal::trap::set_page_fault_handler(linux_abi::handle_page_fault);
     hal::trap::set_user_fault_exit_code(linux_abi::SIGSEGV_STATUS);
     hal::syscall::set_user_fault_hook(Some(linux_abi::user_fault_hook));
+    hal::syscall::set_user_signal_hook(Some(linux_abi::user_signal_hook));
     let bp_count = hal::trap::trigger_breakpoint_selftest();
     assert_eq!(bp_count, 1, "expected #BP handler to run once");
 

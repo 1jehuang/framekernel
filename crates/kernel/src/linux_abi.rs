@@ -5859,6 +5859,71 @@ pub fn user_fault_hook(sig: i32) -> Option<(hal::syscall::UserRegs, u64)> {
         _ => None,
     }
 }
+/// `hal` synchronous-fault hook (Linux `force_sig_fault`): if the task has
+/// a handler for the fault signal and does not block it, build an
+/// `rt_sigframe` (siginfo si_code/si_addr, sigcontext trapno/err/cr2, full
+/// interrupted GPR + FP image) and return the handler entry registers.
+/// Otherwise reset a blocked/ignored disposition to SIG_DFL and return
+/// `None`, so `user_fault_hook` applies the default (fatal) action.
+pub fn user_signal_hook(
+    f: &hal::syscall::UserFault,
+    regs: &hal::syscall::UserRegs,
+) -> Option<hal::syscall::UserRegs> {
+    let sig = f.sig as u64;
+    if !(1..=64).contains(&sig) {
+        return None;
+    }
+    let mut guard = cur_proc().lock();
+    let proc = guard.as_mut()?;
+    // A #PF at cgroup memory.max is a memcg OOM kill, never a catchable SIGSEGV.
+    if proc.memcg_oom.load(core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let bit = signal::sigbit(sig);
+    let act = proc.sigact[sig as usize - 1];
+    let force_default = |proc: &mut ProcessContext| {
+        proc.sigact[sig as usize - 1] = signal::SigAction::default();
+        proc.sig_blocked &= !bit;
+    };
+    if !signal::fault_uses_handler(act.handler, proc.sig_blocked, sig) {
+        force_default(proc);
+        return None;
+    }
+    let (fp_img, fp_len) = regs.fx_state.to_sigframe();
+    let (frame, fp) = signal::frame_layout(regs.rsp, fp_len as u64);
+    let old_mask = proc.sig_blocked;
+    let info = signal::fault_siginfo(f);
+    let mut bytes = signal::build_frame(regs, act.restorer, fp, fp_len > 512, old_mask, &info);
+    signal::set_fault_context(&mut bytes, f);
+    let ok = act.flags & signal::SA_RESTORER != 0
+        && proc.copy_out(fp, &fp_img[..fp_len]).is_ok()
+        && proc.copy_out(frame, &bytes).is_ok();
+    if !ok {
+        // Linux: an unwritable frame is a forced (uncatchable) SIGSEGV.
+        force_default(proc);
+        return None;
+    }
+    let mut block = act.mask;
+    if act.flags & signal::SA_NODEFER == 0 {
+        block |= bit;
+    }
+    proc.sig_blocked = (old_mask | block) & !signal::UNBLOCKABLE;
+    if act.flags & signal::SA_RESETHAND != 0 {
+        proc.sigact[sig as usize - 1] = signal::SigAction::default();
+    }
+    let mut h = *regs;
+    h.rcx = act.handler;
+    h.rsp = frame;
+    h.rdi = sig;
+    h.rsi = frame + signal::INFO_OFF;
+    h.rdx = frame + signal::UC_OFF;
+    h.rax = 0;
+    h.r11 &= !(1 << 10 | 1 << 8 | 1 << 18); // clear DF, TF, AC
+    h.iret = false;
+    h.fx_state = hal::syscall::FxState::new();
+    Some(h)
+}
+
 const SIGKILL: u64 = 9;
 const SIGSTOP: u64 = 19;
 

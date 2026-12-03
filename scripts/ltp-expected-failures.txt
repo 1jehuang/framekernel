@@ -34,5 +34,3 @@ chdir01	# 1001: (errno = 0, (chdir(f)) == -1 && errno == (20)) (errno=2)
 rw_iov	# 1035: (errno = 0, (writev(fd, v, -1)) == -1 && errno == (22)) (errno=0)
 access01	# 1052: (errno = 0, (access(p, 0x40)) == -1 && errno == (22)) (errno=0)
 proc_self	# 1064: atoi(buf) == getpid() (errno=11)
-sig_ud2_info	# fault signals kill without handler delivery (no siginfo frame for synchronous CPU faults yet)
-sig_idiv0_info	# same: SA_SIGINFO handler for #DE not delivered

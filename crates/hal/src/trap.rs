@@ -106,6 +106,62 @@ pub const fn user_exception_signal(vector: u8, fp_status: u32, fp_masks: u32) ->
     }
 }
 
+/// Linux `force_sig_fault` arguments for an unresolved Ring 3 fault on
+/// `vector`: #PF is SIGSEGV with SEGV_MAPERR (not-present) or SEGV_ACCERR
+/// (protection) at CR2; #GP is SIGSEGV/SI_KERNEL; the rest follow
+/// `user_exception_signal` (si_addr = RIP where Linux reports it).
+pub const fn user_fault_info(
+    vector: u8,
+    err: u64,
+    cr2: u64,
+    rip: u64,
+    fp_status: u32,
+    fp_masks: u32,
+) -> crate::syscall::UserFault {
+    let (sig, code, addr) = match vector {
+        14 => (fault_sig::SIGSEGV, if err & 1 != 0 { 2 } else { 1 }, cr2),
+        13 => (fault_sig::SIGSEGV, fault_sig::SI_KERNEL, 0),
+        _ => {
+            let (sig, code, at_rip) = user_exception_signal(vector, fp_status, fp_masks);
+            (sig, code, if at_rip { rip } else { 0 })
+        }
+    };
+    crate::syscall::UserFault {
+        sig,
+        code,
+        addr,
+        trapno: vector as u64,
+        err,
+        cr2: if vector == 14 { cr2 } else { 0 },
+    }
+}
+
+/// Ring 3 fault on `vector`: `None` if it was a resolvable page fault (retry),
+/// else the Linux signal to raise. Reads CR2 / FP status as the vector needs.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub(crate) fn user_trap_fault(
+    vector: u8,
+    err: u64,
+    rip: u64,
+    fx: &[u8; 512],
+) -> Option<crate::syscall::UserFault> {
+    x86_64::user_trap_fault(vector, err, rip, fx)
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub(crate) fn user_fault_exit_code() -> i32 {
+    x86_64::USER_FAULT_EXIT_CODE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub(crate) fn fatal_exception(vector: u8, err: u64, rip: u64, rsp: u64) -> ! {
+    crate::kprintln!(
+        "[rust-kernel] FATAL {} (vector {vector}) err={err:#x} rip={rip:#x} rsp={rsp:#x}",
+        exception_name(vector)
+    );
+    crate::exit_qemu(0x11)
+}
+
 #[repr(C, packed)]
 pub(crate) struct Tss64 {
     _reserved0: u32,
@@ -185,6 +241,75 @@ pub(crate) mod x86_64 {
     use crate::{exit_qemu, kprintln};
 
     use super::{IdtEntry, Tss64};
+
+    /// Ring 3 path shared by every synchronous-fault stub. Entered with the
+    /// stack at `[err][iret frame]` (err present) or `[iret frame]`, it
+    /// builds a `PreemptFrame` (every GPR in timer-entry order above the iret
+    /// frame; RAX takes the error-code slot via `xchg`), calls
+    /// `syscall::user_trap(frame, vector, err)`, which may rewrite the image
+    /// (signal handler / retry), and resumes it with `iretq`.
+    macro_rules! user_trap_asm {
+        (err) => {
+            concat!("xchg rax, [rsp]\n", user_trap_asm!(body))
+        };
+        (noerr) => {
+            concat!("push rax\n", "xor eax, eax\n", user_trap_asm!(body))
+        };
+        (body) => {
+            concat!(
+                "push rdi\n",
+                "push rsi\n",
+                "push rdx\n",
+                "push r10\n",
+                "push r8\n",
+                "push r9\n",
+                "push rcx\n",
+                "push r11\n",
+                "push rbx\n",
+                "push rbp\n",
+                "push r12\n",
+                "push r13\n",
+                "push r14\n",
+                "push r15\n",
+                "mov rdi, rsp\n",
+                "mov rdx, rax\n",
+                "mov esi, {vec}\n",
+                "mov rbp, rsp\n",
+                "and rsp, -16\n",
+                "sub rsp, 512\n",
+                // Ring 3 x87/SSE survives the (SSE-capable) HAL Rust code;
+                // user_trap reloads it from here before a signal capture and
+                // returns nonzero when it installed a new FP image instead.
+                "fxsave64 [rsp]\n",
+                "fxrstor64 [rip + {fx_reset}]\n",
+                "mov rcx, rsp\n",
+                "cld\n",
+                "call {user_trap}\n",
+                "test eax, eax\n",
+                "jnz 70f\n",
+                "fxrstor64 [rsp]\n",
+                "70:\n",
+                "mov rsp, rbp\n",
+                "pop r15\n",
+                "pop r14\n",
+                "pop r13\n",
+                "pop r12\n",
+                "pop rbp\n",
+                "pop rbx\n",
+                "pop r11\n",
+                "pop rcx\n",
+                "pop r9\n",
+                "pop r8\n",
+                "pop r10\n",
+                "pop rdx\n",
+                "pop rsi\n",
+                "pop rdi\n",
+                "pop rax\n",
+                "iretq\n"
+            )
+        };
+    }
+
     use crate::privilege::{KERNEL_CS, KERNEL_DS, TSS_SEL};
     const DOUBLE_FAULT_IST_INDEX: u8 = 1;
     /// NMIs run on their own IST stack so an NMI that lands on a bad or
@@ -839,6 +964,10 @@ pub(crate) mod x86_64 {
             "je 90f",
             "clac",
             "90:",
+            "test qword ptr [rsp + 16], 3",
+            "jz 80f",
+            user_trap_asm!(err),
+            "80:",
             "pop rdi", // error code
             "mov rsi, rsp",
             // Noreturn handler: realign for SysV (RSP is 8 mod 16 after `pop rdi`).
@@ -846,6 +975,9 @@ pub(crate) mod x86_64 {
             "cld", // interrupt gates keep Ring 3/kernel DF; the SysV ABI needs DF=0
             "call {handler}",
             handler = sym handle_general_protection,
+            user_trap = sym crate::syscall::x86_64::user_trap,
+            fx_reset = sym PAGE_FAULT_FX_RESET,
+            vec = const 13,
             smap = sym crate::uaccess::SMAP_ACTIVE,
         );
     }
@@ -868,6 +1000,46 @@ pub(crate) mod x86_64 {
         exit_qemu(0x11)
     }
 
+    /// Ring 3 fault classification for `syscall::user_trap` (see the
+    /// crate-level `user_trap_fault`).
+    pub(super) fn user_trap_fault(
+        vector: u8,
+        err: u64,
+        rip: u64,
+        fx: &[u8; 512],
+    ) -> Option<crate::syscall::UserFault> {
+        let (mut status, mut masks, mut cr2) = (0u32, 0u32, 0u64);
+        match vector {
+            14 => {
+                // SAFETY: Reading CR2 in ring 0 during a page fault is always valid.
+                unsafe {
+                    asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags))
+                };
+                let h_ptr = PAGE_FAULT_HANDLER.load(core::sync::atomic::Ordering::Acquire);
+                if h_ptr != 0 {
+                    // SAFETY: `h_ptr` was stored from a valid `fn(u64, u64) -> bool` pointer.
+                    let handler: fn(u64, u64) -> bool = unsafe { core::mem::transmute(h_ptr) };
+                    if handler(cr2, err) {
+                        return None;
+                    }
+                }
+            }
+            // FP status comes from the stub's FXSAVE image of the Ring 3
+            // state (FCW @0, FSW @2, MXCSR @24); live registers are reset.
+            19 => {
+                let mxcsr = u32::from_le_bytes([fx[24], fx[25], fx[26], fx[27]]);
+                status = mxcsr & 0x3f;
+                masks = (mxcsr >> 7) & 0x3f;
+            }
+            16 => {
+                status = u32::from(u16::from_le_bytes([fx[2], fx[3]]));
+                masks = u32::from(u16::from_le_bytes([fx[0], fx[1]]));
+            }
+            _ => {}
+        }
+        Some(super::user_fault_info(vector, err, cr2, rip, status, masks))
+    }
+
     /// One entry per `EXTRA_EXCEPTION_VECTORS` vector: normalize the frame to
     /// `[error code][InterruptFrame]` (a dummy 0 when the CPU pushes none) and
     /// call the noreturn `handle_cpu_exception(vector, err, frame)`.
@@ -882,8 +1054,18 @@ pub(crate) mod x86_64 {
                     "clac",
                     "90:",
                     ".if {has_err} == 0",
+                    "test qword ptr [rsp + 8], 3",
+                    "jz 80f",
+                    user_trap_asm!(noerr),
+                    "80:",
                     "push 0",
+                    ".else",
+                    "test qword ptr [rsp + 16], 3",
+                    "jz 80f",
+                    user_trap_asm!(err),
+                    "80:",
                     ".endif",
+                    // Kernel mode: noreturn FATAL report.
                     "pop rsi", // error code
                     "mov rdx, rsp", // &InterruptFrame
                     "mov edi, {vec}",
@@ -893,6 +1075,8 @@ pub(crate) mod x86_64 {
                     "call {handler}",
                     "ud2",
                     handler = sym handle_cpu_exception,
+                    user_trap = sym crate::syscall::x86_64::user_trap,
+                    fx_reset = sym PAGE_FAULT_FX_RESET,
                     smap = sym crate::uaccess::SMAP_ACTIVE,
                     vec = const $vec,
                     has_err = const $has_err as u32,
@@ -932,46 +1116,9 @@ pub(crate) mod x86_64 {
         ]
     }
 
+    /// Kernel-mode exception (Ring 3 takes `user_trap_asm!`): FATAL report.
     extern "sysv64" fn handle_cpu_exception(vector: u32, err: u64, frame: &InterruptFrame) -> ! {
-        let vector = vector as u8;
-        let name = super::exception_name(vector);
-        let (mut status, mut masks) = (0u32, 0u32);
-        if vector == 19 {
-            let mut mxcsr = 0u32;
-            // SAFETY: STMXCSR stores the 4-byte MXCSR to a valid local; SSE
-            // is enabled (CR4.OSFXSR) since #XM can only arise with it on.
-            unsafe {
-                asm!("stmxcsr [{}]", in(reg) &raw mut mxcsr, options(nostack, preserves_flags))
-            };
-            status = mxcsr & 0x3f;
-            masks = (mxcsr >> 7) & 0x3f;
-        } else if vector == 16 {
-            let (mut sw, mut cw) = (0u16, 0u16);
-            // SAFETY: FNSTSW/FNSTCW store 2 bytes each to valid locals and do
-            // not raise pending x87 exceptions (no-wait forms).
-            unsafe {
-                asm!("fnstsw [{}]", "fnstcw [{}]", in(reg) &raw mut sw, in(reg) &raw mut cw, options(nostack, preserves_flags))
-            };
-            status = u32::from(sw);
-            masks = u32::from(cw);
-        }
-        let code = USER_FAULT_EXIT_CODE.load(core::sync::atomic::Ordering::Acquire);
-        if frame.cs & 3 == 3 && code != 0 {
-            let (sig, si_code, addr_is_rip) = super::user_exception_signal(vector, status, masks);
-            kprintln!(
-                "[rust-kernel] user {name} err={err:#x} rip={:#x}: signo={sig} si_code={si_code:#x} si_addr={:#x}",
-                frame.rip,
-                if addr_is_rip { frame.rip } else { 0 }
-            );
-            crate::syscall::x86_64::kill_current_from_trap(sig);
-            crate::syscall::x86_64::terminate_user_from_trap(code);
-        }
-        kprintln!(
-            "[rust-kernel] FATAL {name} (vector {vector}) err={err:#x} rip={:#x} rsp={:#x}",
-            frame.rip,
-            frame.rsp
-        );
-        exit_qemu(0x11)
+        super::fatal_exception(vector as u8, err, frame.rip, frame.rsp)
     }
 
     static PAGE_FAULT_HANDLER: core::sync::atomic::AtomicUsize =
@@ -999,6 +1146,10 @@ pub(crate) mod x86_64 {
             "je 90f",
             "clac",
             "90:",
+            "test qword ptr [rsp + 16], 3",
+            "jz 80f",
+            user_trap_asm!(err),
+            "80:",
             "push rax",
             "push rcx",
             "push rdx",
@@ -1034,6 +1185,8 @@ pub(crate) mod x86_64 {
             "add rsp, 8",          // discard hardware error code
             "iretq",
             handler = sym handle_page_fault,
+            user_trap = sym crate::syscall::x86_64::user_trap,
+            vec = const 14,
             gpr_bytes = const super::PAGE_FAULT_GPR_BYTES,
             fx_bytes = const super::PAGE_FAULT_FX_BYTES,
             fx_reset = sym PAGE_FAULT_FX_RESET,
