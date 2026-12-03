@@ -374,6 +374,81 @@ static int tree_round(int a, int b, int e, pid_t child, unsigned long v) {
     return WIFEXITED(st) && WEXITSTATUS(st) == 9 ? 0 : 4;
 }
 
+/* Phase 3b: freeze -> EXPORT (sealed image) -> DROP -> IMPORT -> THAW, and
+   IMPORT rejects every tampered, truncated or re-tenanted image. */
+#define RK_EXPORT 0x524b0008UL
+#define RK_IMPORT 0x524b0009UL
+static int snapshot_image_accept(void) {
+    int sc = open("/proc/rk/snapshot", O_RDONLY);
+    CHECK(sc >= 0);
+    size_t hn = 3 * 4096 + 123;
+    unsigned char *heap = mmap(NULL, hn, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(heap != MAP_FAILED);
+    for (size_t i = 0; i < hn; i++) heap[i] = (unsigned char)(i * 7 + 3);
+    snap_mem = 77;
+    long id = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
+    if (id == 0) { /* the imported clone */
+        int bad = snap_mem != 77;
+        for (size_t i = 0; i < hn; i++) bad |= (heap[i] != (unsigned char)(i * 7 + 3)) << 1;
+        heap[0] = 1; /* still writable */
+        unsigned char r[8];
+        bad |= (syscall(SYS_getrandom, r, 8, 0) != 8) << 2;
+        _exit(bad ? 100 + bad : 42);
+    }
+    CHECK(id > 0);
+    struct { unsigned long id, buf, len; } ex = {(unsigned long)id, 0, 0};
+    long n = syscall(SYS_ioctl, sc, RK_EXPORT, &ex);
+    CHECK(raw_err(n) == -ERANGE);
+    ex.len = 64 << 20;
+    unsigned char *img = mmap(NULL, ex.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(img != MAP_FAILED);
+    ex.buf = (unsigned long)img;
+    n = syscall(SYS_ioctl, sc, RK_EXPORT, &ex);
+    CHECK(n > 4096);
+    struct { unsigned long id, buf, len; } bogus = {9999, (unsigned long)img, ex.len};
+    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_EXPORT, &bogus)) == -ENOENT);
+    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
+    snap_mem = 5;
+    memset(heap, 0, hn);
+    struct { unsigned long buf, len; } im = {(unsigned long)img, (unsigned long)n};
+    /* Tampering: a flipped byte anywhere (body, tenant, tag), truncation,
+       a re-tenanted image, garbage: rejected before anything is mapped. */
+    long offs[] = {0, 100, n / 2, n - 41, n - 33, n - 1};
+    for (unsigned i = 0; i < sizeof offs / sizeof *offs; i++) {
+        img[offs[i]] ^= 0x10;
+        long r = raw_err(syscall(SYS_ioctl, sc, RK_IMPORT, &im));
+        img[offs[i]] ^= 0x10;
+        if (r != -EINVAL && r != -EPERM) fprintf(stderr, "tampered @%ld -> %ld\n", offs[i], r);
+        CHECK(r == -EINVAL || r == -EPERM);
+    }
+    img[n - 40] ^= 1; /* relabelled tenant id: the MAC covers it */
+    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_IMPORT, &im)) == -EINVAL);
+    img[n - 40] ^= 1;
+    im.len = n - 1;
+    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_IMPORT, &im)) == -EINVAL);
+    im.len = 10;
+    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_IMPORT, &im)) == -EINVAL);
+    im.len = 1UL << 40;
+    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_IMPORT, &im)) == -EINVAL);
+    im.len = n;
+    long id2 = syscall(SYS_ioctl, sc, RK_IMPORT, &im);
+    CHECK(id2 > 0);
+    for (int k = 0; k < 2; k++) {
+        int st;
+        long c = syscall(SYS_ioctl, sc, RK_THAW, id2);
+        CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st));
+        if (WEXITSTATUS(st) != 42) fprintf(stderr, "imported clone exit %d\n", WEXITSTATUS(st));
+        CHECK(WEXITSTATUS(st) == 42);
+    }
+    CHECK(snap_mem == 5 && heap[1] == 0); /* importer unaffected */
+    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id2) == 0);
+    printf("[acct] snapshot image bytes=%ld\n", n);
+    munmap(img, ex.len);
+    munmap(heap, hn);
+    close(sc);
+    return 0;
+}
+
 static int snapshot_tree_accept(void) {
     int sc = open("/proc/rk/snapshot", O_RDONLY);
     CHECK(sc >= 0);
@@ -718,6 +793,7 @@ int main(void) {
     CHECK(snapshot_accept() == 0);
     CHECK(snapshot_threads_accept() == 0);
     CHECK(snapshot_tree_accept() == 0);
+    CHECK(snapshot_image_accept() == 0);
     printf("syscall_accept: PASS\n");
     return 0;
 }

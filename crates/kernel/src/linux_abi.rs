@@ -3630,7 +3630,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     if args.nr == SYS_VFORK || (args.nr == SYS_CLONE && args.a1 == CLONE_VFORK_VM_SIGCHLD) {
         return tasks::vfork_process(if args.nr == SYS_CLONE { args.a2 } else { 0 });
     }
-    if args.nr == SYS_IOCTL && (RK_SNAP_FREEZE..=RK_SNAP_COLLECT).contains(&args.a2) {
+    if args.nr == SYS_IOCTL && (RK_SNAP_FREEZE..=RK_SNAP_IMPORT).contains(&args.a2) {
         if let Some(action) = snapshot_ioctl(&args) {
             return action;
         }
@@ -4543,6 +4543,15 @@ const RK_SNAP_POST: u64 = 0x524b_0006;
 /// The parent collects a child's posted result: `arg` points at
 /// `{ u64 pid; u8 data[16]; }`. `ENOENT` if that child posted nothing.
 const RK_SNAP_COLLECT: u64 = 0x524b_0007;
+/// Serialize snapshot `id` into a sealed image: `arg` points at
+/// `{ u64 id; u64 buf; u64 len; }`. Returns the image size; `ERANGE` (with
+/// nothing written) if `len` is smaller, so `len = 0` queries the size.
+const RK_SNAP_EXPORT: u64 = 0x524b_0008;
+/// Verify and re-validate a sealed image: `arg` points at `{ u64 buf; u64
+/// len; }`. Returns a new snapshot id owned by the caller (thaw with THAW).
+/// `EINVAL` for a forged, corrupted or out-of-range image, `EPERM` for
+/// another tenant's, `ENOMEM` past the caller's limits.
+const RK_SNAP_IMPORT: u64 = 0x524b_0009;
 
 /// Snapshot `ioctl`s, handled before `CURRENT_PROC` is taken for dispatch.
 /// `None`: `fd` is not the control file (normal `ioctl` path, `ENOTTY`).
@@ -4585,6 +4594,41 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
                 }
                 Err(e) => e,
             })
+        }
+        RK_SNAP_EXPORT => {
+            let mut req = [0u8; 24];
+            if let Err(e) = copy_in_current(args.a3, &mut req) {
+                return Some(SyscallAction::Return(e));
+            }
+            let w = |i: usize| u64::from_le_bytes(req[i * 8..i * 8 + 8].try_into().expect("8"));
+            SyscallAction::Return(match tasks::export_snapshot(w(0), pid) {
+                Err(e) => e,
+                Ok(img) if (img.len() as u64) > w(2) => -34, // ERANGE
+                Ok(img) => match copy_out_current(w(1), &img) {
+                    Ok(()) => img.len() as i64,
+                    Err(e) => e,
+                },
+            })
+        }
+        RK_SNAP_IMPORT => {
+            let mut req = [0u8; 16];
+            if let Err(e) = copy_in_current(args.a3, &mut req) {
+                return Some(SyscallAction::Return(e));
+            }
+            let w = |i: usize| u64::from_le_bytes(req[i * 8..i * 8 + 8].try_into().expect("8"));
+            let len = w(1) as usize;
+            if len > tasks::MAX_SNAPSHOT_IMAGE {
+                return Some(SyscallAction::Return(-EINVAL));
+            }
+            let mut img = Vec::new();
+            if img.try_reserve_exact(len).is_err() {
+                return Some(SyscallAction::Return(-ENOMEM));
+            }
+            img.resize(len, 0);
+            if let Err(e) = copy_in_current(w(0), &mut img) {
+                return Some(SyscallAction::Return(e));
+            }
+            tasks::import_snapshot(&img)
         }
         RK_SNAP_STATS => {
             let mut out = [0u8; 32];

@@ -464,7 +464,8 @@ pub(super) fn current_mono_lag() -> u64 {
 
 mod live_snapshot;
 pub(super) use live_snapshot::{
-    drop_snapshot, freeze, rollback_files, stats as snapshot_stats, thaw,
+    MAX_IMAGE as MAX_SNAPSHOT_IMAGE, drop_snapshot, export as export_snapshot, freeze,
+    import as import_snapshot, rollback_files, stats as snapshot_stats, thaw,
 };
 
 pub(super) fn user_to_sched(t: Timeout) -> Timeout {

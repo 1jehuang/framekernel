@@ -88,6 +88,70 @@ impl ProcImage {
     }
 }
 
+/// Builds an image's VMA list by painting `[start, end)` ranges with a
+/// protection code, later paints winning (newer kernel VMAs over older ones,
+/// then each resident page's real PTE protection). Yields sorted,
+/// non-overlapping, coalesced anonymous [`VmaRecord`]s.
+#[derive(Default)]
+pub struct VmaPainter {
+    /// start -> (end, prot), non-overlapping.
+    segs: BTreeMap<u64, (u64, u64)>,
+}
+
+impl VmaPainter {
+    pub fn paint(&mut self, start: u64, end: u64, prot: u64) {
+        if start >= end {
+            return;
+        }
+        // Already exactly covered with this protection (the common case for
+        // resident pages): nothing to do.
+        if let Some((_, &(e, p))) = self.segs.range(..=start).next_back() {
+            if e >= end && p == prot {
+                return;
+            }
+        }
+        let hits: Vec<(u64, u64, u64)> = self
+            .segs
+            .range(..end)
+            .rev()
+            .take_while(|(_, (e, _))| *e > start)
+            .map(|(&s, &(e, p))| (s, e, p))
+            .collect();
+        for (s, e, p) in hits {
+            self.segs.remove(&s);
+            if s < start {
+                self.segs.insert(s, (start, p));
+            }
+            if e > end {
+                self.segs.insert(end, (e, p));
+            }
+        }
+        self.segs.insert(start, (end, prot));
+    }
+
+    /// Protection at `addr`, if painted.
+    pub fn prot_at(&self, addr: u64) -> Option<u64> {
+        let (_, &(e, p)) = self.segs.range(..=addr).next_back()?;
+        (addr < e).then_some(p)
+    }
+
+    pub fn finish(self) -> Vec<VmaRecord> {
+        let mut out: Vec<VmaRecord> = Vec::with_capacity(self.segs.len());
+        for (s, (e, p)) in self.segs {
+            match out.last_mut() {
+                Some(l) if l.end == s && l.flags == p => l.end = e,
+                _ => out.push(VmaRecord {
+                    start: s,
+                    end: e,
+                    flags: p,
+                    file: None,
+                }),
+            }
+        }
+        out
+    }
+}
+
 /// One user page of a process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageBody {
@@ -426,6 +490,32 @@ mod tests {
         let mut b = bytes.clone();
         b[8 + 8 + 8 + 32 + 7] ^= 1; // first body's byte 7
         assert_eq!(SnapImage::decode(&b), Err(ImageError::BadPage));
+    }
+
+    #[test]
+    fn painter_later_wins_and_coalesces() {
+        let mut p = VmaPainter::default();
+        p.paint(0x1000, 0x9000, PROT_RW);
+        p.paint(0x3000, 0x5000, PROT_RO); // split
+        p.paint(0x4000, 0x5000, PROT_RW); // re-merge right half
+        p.paint(0x8000, 0xa000, PROT_RX); // overlap tail
+        p.paint(0x2000, 0x3000, PROT_RW); // already covered
+        assert_eq!(p.prot_at(0x3000), Some(PROT_RO));
+        assert_eq!(p.prot_at(0xa000), None);
+        let v: Vec<(u64, u64, u64)> = p
+            .finish()
+            .iter()
+            .map(|r| (r.start, r.end, r.flags))
+            .collect();
+        assert_eq!(
+            v,
+            [
+                (0x1000, 0x3000, PROT_RW),
+                (0x3000, 0x4000, PROT_RO),
+                (0x4000, 0x8000, PROT_RW),
+                (0x8000, 0xa000, PROT_RX)
+            ]
+        );
     }
 
     #[test]

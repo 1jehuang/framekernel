@@ -16,6 +16,9 @@
 
 use super::*;
 
+mod image_io;
+pub(in crate::linux_abi) use image_io::{MAX_IMAGE, export, import};
+
 const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
 const EBUSY: i64 = 16;
