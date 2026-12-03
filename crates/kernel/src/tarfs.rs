@@ -73,6 +73,9 @@ pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
         }
         if !full.is_empty() {
             if typeflag == b'5' {
+                for (index, _) in full.match_indices('/').skip(1) {
+                    let _ = vfs.mkdir("/", &full[..index]);
+                }
                 let _ = vfs.mkdir("/", &full);
                 count += 1;
             } else if typeflag == 0 || typeflag == b'0' {

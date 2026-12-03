@@ -251,6 +251,16 @@ impl CowVfs {
         if self.lookup_entry(&path).is_some() {
             return Err(VfsError::AlreadyExists);
         }
+        // Linux mkdir(2): every ancestor must already be a directory
+        // (ENOENT / ENOTDIR). `create_dir_all` relies on this to know when
+        // to create parents; succeeding here left orphaned subtrees.
+        for (slash, _) in path.match_indices('/').skip(1) {
+            match self.lookup_entry(&path[..slash]) {
+                Some(OverlayEntry::Dir) => (),
+                Some(OverlayEntry::File(_)) => return Err(VfsError::NotDir),
+                Some(OverlayEntry::Whiteout) | None => return Err(VfsError::NotFound),
+            }
+        }
         self.overlay.insert(path, OverlayEntry::Dir);
         Ok(())
     }
@@ -601,6 +611,21 @@ mod tests {
         child.rmdir("/tmp", "archive").unwrap();
         assert!(!child.is_dir("/tmp", "archive"));
         assert!(base.is_dir("/tmp", "archive"));
+    }
+
+    #[test]
+    fn mkdir_requires_existing_parent_directories() {
+        let mut v = CowVfs::new(1 << 20);
+        v.mkdir("/", "/w").unwrap();
+        assert_eq!(v.mkdir("/", "/w/a/b/out"), Err(VfsError::NotFound));
+        assert!(!v.is_dir("/", "/w/a/b/out"));
+        v.write_file("/", "/w/f", b"x").unwrap();
+        assert_eq!(v.mkdir("/", "/w/f/d"), Err(VfsError::NotDir));
+        v.mkdir("/", "/w/a").unwrap();
+        v.mkdir("/w", "a/b").unwrap();
+        assert_eq!(v.mkdir("/", "/w/a/b"), Err(VfsError::AlreadyExists));
+        v.rmdir("/", "/w/a/b").unwrap();
+        assert_eq!(v.mkdir("/", "/w/a/b/c"), Err(VfsError::NotFound));
     }
 
     #[test]
