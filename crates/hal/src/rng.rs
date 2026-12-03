@@ -82,6 +82,27 @@ pub fn rdtsc() -> u64 {
     }
 }
 
+/// CPU entropy primitives. Production: CPUID + RDRAND. Kani: a model.
+pub(crate) trait EntropySource {
+    fn has_rdrand(&mut self) -> bool;
+    /// `(CF, value)`; the value is meaningless when CF = 0.
+    fn rdrand(&mut self) -> (bool, u64);
+}
+
+/// RDRAND (up to 8 retries, only if supported) mixed with the TSC; falls back
+/// to a TSC hash. Never returns a value RDRAND flagged invalid (CF = 0).
+pub(crate) fn mix_entropy<E: EntropySource>(e: &mut E, tsc: u64) -> u64 {
+    if e.has_rdrand() {
+        for _ in 0..8 {
+            let (ok, val) = e.rdrand();
+            if ok {
+                return val ^ tsc.rotate_left(17);
+            }
+        }
+    }
+    tsc.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 /// Read 64 bits of hardware entropy from `RDRAND` (with `RDTSC` mixing fallback).
 pub fn hardware_entropy_u64() -> u64 {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -100,26 +121,29 @@ pub fn hardware_entropy_u64() -> u64 {
         }
         let tsc = ((tsc_hi as u64) << 32) | (tsc_lo as u64);
 
-        // Try RDRAND up to 8 times if CPUID.01H:ECX.RDRAND[bit 30] is set.
-        let ecx: u32;
-        // SAFETY: `cpuid` with EAX=1 is standard on x86_64; save/restore rbx via llvm.
-        unsafe {
-            asm!(
-                "push rbx",
-                "mov eax, 1",
-                "cpuid",
-                "pop rbx",
-                out("ecx") ecx,
-                out("eax") _,
-                out("edx") _,
-                options(nomem, preserves_flags),
-            );
-        }
-        if (ecx & (1 << 30)) != 0 {
-            for _ in 0..8 {
+        struct Hw;
+        impl EntropySource for Hw {
+            fn has_rdrand(&mut self) -> bool {
+                let ecx: u32;
+                // SAFETY: `cpuid` with EAX=1 is standard on x86_64; rbx saved/restored.
+                unsafe {
+                    asm!(
+                        "push rbx",
+                        "mov eax, 1",
+                        "cpuid",
+                        "pop rbx",
+                        out("ecx") ecx,
+                        out("eax") _,
+                        out("edx") _,
+                        options(nomem, preserves_flags),
+                    );
+                }
+                ecx & (1 << 30) != 0
+            }
+            fn rdrand(&mut self) -> (bool, u64) {
                 let val: u64;
                 let ok: u8;
-                // SAFETY: CPUID confirmed RDRAND support.
+                // SAFETY: only called after `has_rdrand` (proved in `proofs`).
                 unsafe {
                     asm!(
                         "rdrand {val}",
@@ -129,12 +153,10 @@ pub fn hardware_entropy_u64() -> u64 {
                         options(nomem, nostack),
                     );
                 }
-                if ok != 0 {
-                    return val ^ tsc.rotate_left(17);
-                }
+                (ok != 0, val)
             }
         }
-        tsc.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        mix_entropy(&mut Hw, tsc)
     }
 
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
@@ -144,5 +166,60 @@ pub fn hardware_entropy_u64() -> u64 {
         HOST_CTR
             .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
             .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    struct Model {
+        supported: bool,
+        calls: u32,
+        unsupported_call: bool,
+        good: Option<u64>,
+    }
+
+    impl EntropySource for Model {
+        fn has_rdrand(&mut self) -> bool {
+            self.supported
+        }
+        fn rdrand(&mut self) -> (bool, u64) {
+            if !self.supported {
+                self.unsupported_call = true;
+            }
+            self.calls += 1;
+            let ok: bool = kani::any();
+            let v: u64 = kani::any();
+            if ok && self.good.is_none() {
+                self.good = Some(v);
+            }
+            (ok, v)
+        }
+    }
+
+    /// @proves_module:rng
+    /// Production `mix_entropy`: RDRAND is never executed when CPUID does not
+    /// advertise it (#UD), retries are bounded (<= 8), and the result is the
+    /// first CF=1 value mixed with the TSC, otherwise the TSC fallback; a
+    /// CF=0 (invalid) RDRAND output never reaches the caller. Entropy quality
+    /// itself is out of scope.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_rdrand_use_is_guarded_and_bounded() {
+        let mut m = Model {
+            supported: kani::any(),
+            calls: 0,
+            unsupported_call: false,
+            good: None,
+        };
+        let tsc: u64 = kani::any();
+        let r = mix_entropy(&mut m, tsc);
+        assert!(!m.unsupported_call);
+        assert!(m.calls <= 8);
+        match m.good {
+            Some(v) => assert_eq!(r, v ^ tsc.rotate_left(17)),
+            None => assert_eq!(r, tsc.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        }
     }
 }

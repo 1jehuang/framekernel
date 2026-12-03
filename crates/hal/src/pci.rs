@@ -43,6 +43,115 @@ impl PciDevice {
     }
 }
 
+/// Configuration-space dword accessor. Production: port I/O mechanism #1
+/// (`x86_64::Ports`). Kani: a model function with BAR/command semantics.
+pub(crate) trait ConfigSpace {
+    fn read(&mut self, bus: u8, dev: u8, func: u8, offset: u8) -> u32;
+    fn write(&mut self, bus: u8, dev: u8, func: u8, offset: u8, val: u32);
+}
+
+/// Mechanism #1 CONFIG_ADDRESS: enable bit, bus/dev/func, dword-aligned offset.
+#[inline]
+pub(crate) const fn config_address(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+    0x8000_0000
+        | ((bus as u32) << 16)
+        | (((dev & 0x1F) as u32) << 11)
+        | (((func & 0x7) as u32) << 8)
+        | ((offset as u32) & 0xFC)
+}
+
+/// Set Memory Space + Bus Master in the command register, nothing else.
+pub(crate) fn enable_bus_master_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) {
+    let cmd = c.read(d.bus, d.dev, d.func, 0x04);
+    c.write(d.bus, d.dev, d.func, 0x04, cmd | 0x6);
+}
+
+/// BAR sizing with decode disabled; restores BAR(s) and command afterwards.
+pub(crate) fn probe_bar_with<C: ConfigSpace>(c: &mut C, d: &PciDevice, idx: u8) -> (u32, u64) {
+    if idx > 5 {
+        return (0, 0);
+    }
+    let off = 0x10 + idx * 4;
+    let cmd = c.read(d.bus, d.dev, d.func, 0x04);
+    c.write(d.bus, d.dev, d.func, 0x04, cmd & !0x3);
+    let raw = c.read(d.bus, d.dev, d.func, off);
+    c.write(d.bus, d.dev, d.func, off, 0xFFFF_FFFF);
+    let lo = c.read(d.bus, d.dev, d.func, off);
+    c.write(d.bus, d.dev, d.func, off, raw);
+    let mut size_mask: u64 = if raw & 1 == 1 {
+        (lo & !0x3) as u64 | 0xFFFF_FFFF_0000_0000
+    } else {
+        (lo & !0xF) as u64 | 0xFFFF_FFFF_0000_0000
+    };
+    let is64 = raw & 1 == 0 && (raw & 0x6) == 0x4 && idx < 5;
+    if is64 {
+        let rawhi = c.read(d.bus, d.dev, d.func, off + 4);
+        c.write(d.bus, d.dev, d.func, off + 4, 0xFFFF_FFFF);
+        let hi = c.read(d.bus, d.dev, d.func, off + 4);
+        c.write(d.bus, d.dev, d.func, off + 4, rawhi);
+        size_mask = ((hi as u64) << 32) | (lo & !0xF) as u64;
+    }
+    c.write(d.bus, d.dev, d.func, 0x04, cmd);
+    // A 64-bit BAR of exactly 4 GiB has an all-zero low size field, so only
+    // 32-bit BARs treat `0xFFFF_FFFF_0000_0000` as "unimplemented".
+    let unimplemented = if is64 {
+        size_mask == 0
+    } else {
+        size_mask == 0xFFFF_FFFF_0000_0000 || lo == 0
+    };
+    let size = if unimplemented {
+        0
+    } else {
+        (!size_mask).wrapping_add(1)
+    };
+    (raw, size)
+}
+
+/// Walk the capability list (bounded) and set MSI-X Enable + Function Mask only.
+pub(crate) fn enable_msix_masked_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> Option<u16> {
+    if (c.read(d.bus, d.dev, d.func, 0x04) >> 16) & 0x10 == 0 {
+        return None;
+    }
+    let mut ptr = (c.read(d.bus, d.dev, d.func, 0x34) & 0xFC) as u8;
+    for _ in 0..48 {
+        if ptr < 0x40 {
+            return None;
+        }
+        let hdr = c.read(d.bus, d.dev, d.func, ptr);
+        if hdr & 0xFF == 0x11 {
+            c.write(d.bus, d.dev, d.func, ptr, hdr | (0xC000 << 16));
+            return Some((((hdr >> 16) & 0x7FF) + 1) as u16);
+        }
+        ptr = ((hdr >> 8) & 0xFC) as u8;
+    }
+    None
+}
+
+/// Program memory BAR `idx` with decode off, then enable memory decode.
+pub(crate) fn assign_bar_with<C: ConfigSpace>(c: &mut C, d: &mut PciDevice, idx: u8, addr: u64) {
+    if idx > 5 {
+        return;
+    }
+    let off = 0x10 + idx * 4;
+    let cmd = c.read(d.bus, d.dev, d.func, 0x04);
+    c.write(d.bus, d.dev, d.func, 0x04, cmd & !0x3);
+    let raw = c.read(d.bus, d.dev, d.func, off);
+    c.write(
+        d.bus,
+        d.dev,
+        d.func,
+        off,
+        (addr as u32 & !0xF) | (raw & 0xF),
+    );
+    if (raw & 0x6) == 0x4 && idx < 5 {
+        c.write(d.bus, d.dev, d.func, off + 4, (addr >> 32) as u32);
+    }
+    c.write(d.bus, d.dev, d.func, 0x04, cmd | 0x2);
+    if idx == 0 {
+        d.bar0 = addr;
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod x86_64 {
     use core::arch::asm;
@@ -54,11 +163,7 @@ mod x86_64 {
 
     #[inline]
     unsafe fn config_read_u32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-        let addr: u32 = 0x8000_0000
-            | ((bus as u32) << 16)
-            | ((dev as u32) << 11)
-            | ((func as u32) << 8)
-            | ((offset as u32) & 0xFC);
+        let addr = config_address(bus, dev, func, offset);
         let val: u32;
         // SAFETY: Ports 0xCF8/0xCFC are the standard x86_64 PCI Configuration Mechanism #1 ports.
         unsafe {
@@ -80,11 +185,7 @@ mod x86_64 {
 
     #[inline]
     unsafe fn config_write_u32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
-        let addr: u32 = 0x8000_0000
-            | ((bus as u32) << 16)
-            | ((dev as u32) << 11)
-            | ((func as u32) << 8)
-            | ((offset as u32) & 0xFC);
+        let addr = config_address(bus, dev, func, offset);
         // SAFETY: Ports 0xCF8/0xCFC are the standard x86_64 PCI Configuration Mechanism #1 ports.
         unsafe {
             asm!(
@@ -104,11 +205,7 @@ mod x86_64 {
 
     /// Enable PCI Memory Space (bit 1) and Bus Master DMA (bit 2) for `dev`.
     pub fn enable_bus_master(dev: &PciDevice) {
-        // SAFETY: Reading and setting Memory Space + Bus Master bits in PCI Command register (0x04).
-        unsafe {
-            let cmd = config_read_u32(dev.bus, dev.dev, dev.func, 0x04);
-            config_write_u32(dev.bus, dev.dev, dev.func, 0x04, cmd | 0x6);
-        }
+        enable_bus_master_with(&mut Ports, dev)
     }
 
     /// Read one dword of PCI configuration space (side-effect free for the
@@ -118,92 +215,33 @@ mod x86_64 {
         unsafe { config_read_u32(bus, dev, func, offset) }
     }
 
-    /// Size BAR `idx` (0..=5) of `d`: returns `(raw, size)` where `size == 0` means
-    /// unimplemented. Memory/IO decode is disabled while all-ones is written.
+    /// Port I/O Configuration Mechanism #1 backend for the generic protocols.
+    struct Ports;
+    impl ConfigSpace for Ports {
+        #[inline]
+        fn read(&mut self, bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+            // SAFETY: Mechanism #1 dword access to a function the caller enumerated;
+            // the generic protocol only touches header, BAR and capability dwords.
+            unsafe { config_read_u32(bus, dev, func, offset) }
+        }
+        #[inline]
+        fn write(&mut self, bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
+            // SAFETY: as `read`; the written values are fixed by the Kani-proved
+            // protocols in `super` (decode off while sizing, restore afterwards).
+            unsafe { config_write_u32(bus, dev, func, offset, val) }
+        }
+    }
+
     pub fn probe_bar(d: &PciDevice, idx: u8) -> (u32, u64) {
-        let off = 0x10 + idx * 4;
-        // SAFETY: Standard BAR sizing protocol on a present function with decode
-        // disabled, restoring the original BAR and command register afterwards.
-        unsafe {
-            let cmd = config_read_u32(d.bus, d.dev, d.func, 0x04);
-            config_write_u32(d.bus, d.dev, d.func, 0x04, cmd & !0x3);
-            let raw = config_read_u32(d.bus, d.dev, d.func, off);
-            config_write_u32(d.bus, d.dev, d.func, off, 0xFFFF_FFFF);
-            let lo = config_read_u32(d.bus, d.dev, d.func, off);
-            config_write_u32(d.bus, d.dev, d.func, off, raw);
-            let mut size_mask: u64 = if raw & 1 == 1 {
-                (lo & !0x3) as u64 | 0xFFFF_FFFF_0000_0000
-            } else {
-                (lo & !0xF) as u64 | 0xFFFF_FFFF_0000_0000
-            };
-            if raw & 1 == 0 && (raw & 0x6) == 0x4 && idx < 5 {
-                let rawhi = config_read_u32(d.bus, d.dev, d.func, off + 4);
-                config_write_u32(d.bus, d.dev, d.func, off + 4, 0xFFFF_FFFF);
-                let hi = config_read_u32(d.bus, d.dev, d.func, off + 4);
-                config_write_u32(d.bus, d.dev, d.func, off + 4, rawhi);
-                size_mask = ((hi as u64) << 32) | (lo & !0xF) as u64;
-            }
-            config_write_u32(d.bus, d.dev, d.func, 0x04, cmd);
-            let size = if size_mask == 0xFFFF_FFFF_0000_0000 || lo == 0 {
-                0
-            } else {
-                (!size_mask).wrapping_add(1)
-            };
-            (raw, size)
-        }
+        probe_bar_with(&mut Ports, d, idx)
     }
 
-    /// Enable MSI-X with the function-wide mask set (no interrupt can be delivered).
-    /// Some devices (AWS ENA) refuse I/O completion queues unless MSI-X is enabled.
-    /// Returns the table size, or `None` without an MSI-X capability.
     pub fn enable_msix_masked(d: &PciDevice) -> Option<u16> {
-        // SAFETY: Walks the standard capability list of a present function and sets
-        // MSI-X Enable + Function Mask (bits 15/14 of Message Control) only.
-        unsafe {
-            if (config_read_u32(d.bus, d.dev, d.func, 0x04) >> 16) & 0x10 == 0 {
-                return None;
-            }
-            let mut ptr = (config_read_u32(d.bus, d.dev, d.func, 0x34) & 0xFC) as u8;
-            for _ in 0..48 {
-                if ptr < 0x40 {
-                    return None;
-                }
-                let hdr = config_read_u32(d.bus, d.dev, d.func, ptr);
-                if hdr & 0xFF == 0x11 {
-                    config_write_u32(d.bus, d.dev, d.func, ptr, hdr | (0xC000 << 16));
-                    return Some((((hdr >> 16) & 0x7FF) + 1) as u16);
-                }
-                ptr = ((hdr >> 8) & 0xFC) as u8;
-            }
-            None
-        }
+        enable_msix_masked_with(&mut Ports, d)
     }
 
-    /// Program memory BAR `idx` of `d` with `addr` (64-bit BARs also write the high
-    /// dword) and update `d.bar0` when `idx == 0`. Decode is off while writing.
     pub fn assign_bar(d: &mut PciDevice, idx: u8, addr: u64) {
-        let off = 0x10 + idx * 4;
-        // SAFETY: Writing a firmware-unassigned BAR of a present function with decode
-        // disabled; the caller picks `addr` inside the upstream bridge window.
-        unsafe {
-            let cmd = config_read_u32(d.bus, d.dev, d.func, 0x04);
-            config_write_u32(d.bus, d.dev, d.func, 0x04, cmd & !0x3);
-            let raw = config_read_u32(d.bus, d.dev, d.func, off);
-            config_write_u32(
-                d.bus,
-                d.dev,
-                d.func,
-                off,
-                (addr as u32 & !0xF) | (raw & 0xF),
-            );
-            if (raw & 0x6) == 0x4 && idx < 5 {
-                config_write_u32(d.bus, d.dev, d.func, off + 4, (addr >> 32) as u32);
-            }
-            config_write_u32(d.bus, d.dev, d.func, 0x04, cmd | 0x2);
-        }
-        if idx == 0 {
-            d.bar0 = addr;
-        }
+        assign_bar_with(&mut Ports, d, idx, addr)
     }
 
     /// Scan all 256 segment-0 buses and fill `out` with endpoint devices the
@@ -500,5 +538,186 @@ mod tests {
         assert_eq!(b.pref, Some((0x20_0000_0000, 0x20_000f_ffff)));
         let off = decode_bridge(0, 1, 0, [0x0101_0000, 0x0000_fff0, 0x0001_fff1, 0, 0]);
         assert_eq!((off.mem, off.pref), (None, None));
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// One PCI function: command register, one BAR (32- or 64-bit memory),
+    /// hardware size mask semantics, and a decode-safety monitor.
+    struct Model {
+        cmd: u32,
+        idx: u8,
+        bar_lo: u32,
+        bar_hi: u32,
+        is64: bool,
+        size_log2: u32,
+        /// A BAR was written while memory/IO decode was enabled.
+        decode_violation: bool,
+        /// A dword other than command/BAR was written.
+        stray_write: bool,
+    }
+
+    impl Model {
+        fn mask(&self) -> u64 {
+            !((1u64 << self.size_log2) - 1)
+        }
+    }
+
+    impl ConfigSpace for Model {
+        fn read(&mut self, _b: u8, _d: u8, _f: u8, off: u8) -> u32 {
+            let lo = 0x10 + self.idx * 4;
+            if off == 0x04 {
+                self.cmd
+            } else if off == lo {
+                self.bar_lo
+            } else if self.is64 && off == lo + 4 {
+                self.bar_hi
+            } else {
+                kani::any()
+            }
+        }
+        fn write(&mut self, _b: u8, _d: u8, _f: u8, off: u8, val: u32) {
+            let lo = 0x10 + self.idx * 4;
+            if off == 0x04 {
+                self.cmd = val;
+            } else if off == lo || (self.is64 && off == lo + 4) {
+                if self.cmd & 0x3 != 0 {
+                    self.decode_violation = true;
+                }
+                let m = self.mask();
+                if off == lo {
+                    self.bar_lo = (val & (m as u32) & !0xF) | (self.bar_lo & 0xF);
+                } else {
+                    self.bar_hi = val & ((m >> 32) as u32);
+                }
+            } else {
+                self.stray_write = true;
+            }
+        }
+    }
+
+    fn any_model() -> Model {
+        let idx: u8 = kani::any();
+        kani::assume(idx < 5);
+        let is64: bool = kani::any();
+        let size_log2: u32 = kani::any();
+        kani::assume(size_log2 >= 4 && size_log2 <= if is64 { 40 } else { 31 });
+        let base: u64 = kani::any();
+        let m = !((1u64 << size_log2) - 1);
+        let base = base & m & if is64 { u64::MAX } else { 0xFFFF_FFFF };
+        Model {
+            cmd: kani::any(),
+            idx,
+            bar_lo: (base as u32 & !0xF) | if is64 { 0x4 } else { 0x0 },
+            bar_hi: (base >> 32) as u32,
+            is64,
+            size_log2,
+            decode_violation: false,
+            stray_write: false,
+        }
+    }
+
+    /// @proves_module:pci
+    /// Production `probe_bar_with` (driven by the port-I/O backend on metal):
+    /// writes all-ones only with decode off, touches only command/BAR dwords,
+    /// restores command and BAR exactly, and returns the true BAR size.
+    #[kani::proof]
+    fn prove_probe_bar_restores_and_sizes() {
+        let mut m = any_model();
+        let (cmd0, lo0, hi0) = (m.cmd, m.bar_lo, m.bar_hi);
+        let d = PciDevice::EMPTY;
+        let idx = m.idx;
+        let (raw, size) = probe_bar_with(&mut m, &d, idx);
+        assert!(!m.decode_violation);
+        assert!(!m.stray_write);
+        assert_eq!(m.cmd, cmd0);
+        assert_eq!(m.bar_lo, lo0);
+        assert_eq!(m.bar_hi, hi0);
+        assert_eq!(raw, lo0);
+        assert_eq!(size, 1u64 << m.size_log2);
+    }
+
+    /// @proves_module:pci
+    /// Production `assign_bar_with`: decode off while programming, only the
+    /// address bits change, and afterwards only Memory Space is newly enabled.
+    #[kani::proof]
+    fn prove_assign_bar_decode_off_and_preserves_flags() {
+        let mut m = any_model();
+        let (cmd0, lo0) = (m.cmd, m.bar_lo);
+        let addr: u64 = kani::any();
+        let mut d = PciDevice::EMPTY;
+        let idx = m.idx;
+        assign_bar_with(&mut m, &mut d, idx, addr);
+        assert!(!m.decode_violation);
+        assert!(!m.stray_write);
+        assert_eq!(m.cmd, cmd0 | 0x2);
+        assert_eq!(m.bar_lo & 0xF, lo0 & 0xF);
+        if idx == 0 {
+            assert_eq!(d.bar0, addr);
+        }
+    }
+
+    /// Arbitrary device returning arbitrary capability dwords; records writes.
+    struct Caps {
+        last_read: Option<(u8, u32)>,
+        writes: u32,
+        bad_write: bool,
+    }
+
+    impl ConfigSpace for Caps {
+        fn read(&mut self, _b: u8, _d: u8, _f: u8, off: u8) -> u32 {
+            let v: u32 = kani::any();
+            self.last_read = Some((off, v));
+            v
+        }
+        fn write(&mut self, _b: u8, _d: u8, _f: u8, off: u8, val: u32) {
+            self.writes += 1;
+            match self.last_read {
+                // Only the MSI-X header just read, only bits 30/31 set.
+                Some((o, v)) if o == off && v & 0xFF == 0x11 && val == v | 0xC000_0000 => {}
+                _ => self.bad_write = true,
+            }
+        }
+    }
+
+    /// @proves_module:pci
+    /// Production `enable_msix_masked_with` against an arbitrary (malicious)
+    /// capability list: terminates, writes at most one dword, and that write is
+    /// the MSI-X Message Control with only Enable + Function Mask added.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn prove_msix_enable_only_sets_enable_and_mask() {
+        let mut c = Caps {
+            last_read: None,
+            writes: 0,
+            bad_write: false,
+        };
+        let r = enable_msix_masked_with(&mut c, &PciDevice::EMPTY);
+        assert!(c.writes <= 1);
+        assert!(!c.bad_write);
+        if let Some(n) = r {
+            assert!(n >= 1 && n <= 2048);
+            assert_eq!(c.writes, 1);
+        }
+    }
+
+    /// @proves_module:pci
+    /// CONFIG_ADDRESS encoding is injective over (bus, dev<32, func<8, dword)
+    /// and never sets reserved bits 24..30 or the low two bits.
+    #[kani::proof]
+    fn prove_config_address_injective() {
+        let (b1, d1, f1, o1): (u8, u8, u8, u8) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        let (b2, d2, f2, o2): (u8, u8, u8, u8) =
+            (kani::any(), kani::any(), kani::any(), kani::any());
+        kani::assume(d1 < 32 && d2 < 32 && f1 < 8 && f2 < 8);
+        let a1 = config_address(b1, d1, f1, o1);
+        assert!(a1 & 0x8000_0000 != 0 && a1 & 0x7F00_0003 == 0);
+        if a1 == config_address(b2, d2, f2, o2) {
+            assert!(b1 == b2 && d1 == d2 && f1 == f2 && o1 & 0xFC == o2 & 0xFC);
+        }
     }
 }

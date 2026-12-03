@@ -285,6 +285,10 @@ pub struct ProcessContext {
     vfork_caller: Option<VforkCaller>,
     /// Signals whose disposition is not `SIG_DFL` (bit `n` = signal `n`).
     sig_non_default: u64,
+    /// Write-back buffer for the one regular file being written: sequential
+    /// `write`/`pwrite64` append in amortized O(1) instead of re-copying the
+    /// whole file per call. Flushed into the VFS before any other syscall.
+    wbuf: Option<(String, Vec<u8>)>,
 }
 
 impl ProcessContext {
@@ -440,6 +444,7 @@ impl ProcessContext {
             active_clear_tid: 0,
             runnable: VecDeque::new(),
             vfork_caller: None,
+            wbuf: None,
             sig_non_default: 0,
         }
     }
@@ -584,19 +589,7 @@ impl ProcessContext {
                 if !writable {
                     return Err(-EBADF);
                 }
-                let existing = self
-                    .vfs
-                    .read_file("/", &path)
-                    .unwrap_or_else(|_| Arc::from(&[][..]));
-                let mut buf = existing.to_vec();
-                let end = offset.saturating_add(src.len());
-                if end > buf.len() {
-                    buf.resize(end, 0);
-                }
-                buf[offset..end].copy_from_slice(src);
-                self.vfs
-                    .write_file("/", &path, &buf)
-                    .map_err(|e| e.to_errno())?;
+                let end = self.buffered_write(&path, offset, src)?;
                 self.fds[fd] = Some(FdEntry::File {
                     path,
                     offset: end,
@@ -605,6 +598,43 @@ impl ProcessContext {
                 Ok(src.len())
             }
         }
+    }
+
+    /// Publish the pending write-back buffer into the VFS.
+    pub fn flush_wbuf(&mut self) {
+        if let Some((path, data)) = self.wbuf.take() {
+            let _ = self.vfs.write_file("/", &path, &data);
+        }
+    }
+
+    /// Write `src` at `offset` of regular file `path` through the write-back
+    /// buffer, enforcing the VFS delta quota before growing. Returns the end offset.
+    fn buffered_write(&mut self, path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
+        if self.wbuf.as_ref().is_some_and(|(p, _)| p != path) {
+            self.flush_wbuf();
+        }
+        if self.wbuf.is_none() {
+            let existing = match self.vfs.read_file("/", path) {
+                Ok(d) => d.to_vec(),
+                Err(crate::vfs::VfsError::NotFound) => Vec::new(),
+                Err(e) => return Err(e.to_errno()),
+            };
+            self.wbuf = Some((String::from(path), existing));
+        }
+        let end = offset.checked_add(src.len()).ok_or(-EINVAL)?;
+        let cur_len = self.wbuf.as_ref().map_or(0, |(_, b)| b.len());
+        if end > cur_len {
+            self.vfs
+                .check_write_quota("/", path, end)
+                .map_err(|e| e.to_errno())?;
+        }
+        let (_, buf) = self.wbuf.as_mut().unwrap();
+        if end > buf.len() {
+            buf.resize(end, 0);
+        }
+        buf[offset..end].copy_from_slice(src);
+        crate::stats::add(crate::stats::Ctr::WriteBytes, src.len() as u64);
+        Ok(end)
     }
 
     /// Close an open FD.
@@ -845,7 +875,12 @@ impl ProcessContext {
         {
             return -90;
         }
-        let len = (count as usize).min(4096);
+        let cap = if matches!(self.fds.get(fd as usize), Some(Some(FdEntry::File { .. }))) {
+            64 * 1024
+        } else {
+            4096
+        };
+        let len = (count as usize).min(cap);
         self.fault_in_range(buf_ptr, len);
         let mut kbuf = alloc::vec![0u8; len];
         if let Err(e) = uaccess::copy_from_user(buf_ptr, &mut kbuf) {
@@ -867,7 +902,10 @@ impl ProcessContext {
             writable,
         } = entry
         {
-            let file_len = self.vfs.read_file("/", &path).map(|b| b.len()).unwrap_or(0) as i64;
+            let file_len = match &self.wbuf {
+                Some((p, b)) if *p == path => b.len(),
+                _ => self.vfs.read_file("/", &path).map(|b| b.len()).unwrap_or(0),
+            } as i64;
             let next = match whence {
                 0 => offset,              // SEEK_SET
                 1 => cur as i64 + offset, // SEEK_CUR
@@ -1912,19 +1950,9 @@ impl ProcessContext {
         if let Err(e) = uaccess::copy_from_user(buf_ptr, &mut kbuf) {
             return e;
         }
-        let mut content = self
-            .vfs
-            .read_file("/", &path)
-            .map(|b| b.to_vec())
-            .unwrap_or_default();
-        let off = offset as usize;
-        if off + len > content.len() {
-            content.resize(off + len, 0);
-        }
-        content[off..off + len].copy_from_slice(&kbuf);
-        match self.vfs.write_file("/", &path, &content) {
-            Ok(()) => len as i64,
-            Err(e) => e.to_errno(),
+        match self.buffered_write(&path, offset as usize, &kbuf) {
+            Ok(_) => len as i64,
+            Err(e) => e,
         }
     }
 
@@ -2139,7 +2167,11 @@ pub fn set_current_process(proc: ProcessContext) {
 
 /// Take back the active `ProcessContext` after Ring 3 exits.
 pub fn take_current_process() -> Option<ProcessContext> {
-    CURRENT_PROC.lock().take()
+    let mut p = CURRENT_PROC.lock().take();
+    if let Some(p) = p.as_mut() {
+        p.flush_wbuf();
+    }
+    p
 }
 
 /// Demand-paging `#PF` handler registered with `hal::trap::set_page_fault_handler`.
@@ -2275,6 +2307,11 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     let t0 = crate::stats::now();
     let nr = args.nr;
+    if !matches!(nr, SYS_WRITE | SYS_PWRITE64 | SYS_WRITEV | SYS_LSEEK) {
+        if let Some(p) = CURRENT_PROC.lock().as_mut() {
+            p.flush_wbuf();
+        }
+    }
     let action = handle_syscall_inner(args);
     crate::stats::syscall(nr, crate::stats::now().wrapping_sub(t0));
     action

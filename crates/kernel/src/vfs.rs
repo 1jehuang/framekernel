@@ -251,6 +251,16 @@ impl CowVfs {
         Ok(())
     }
 
+    /// Check that replacing `path` with `len` bytes stays within the delta quota.
+    pub fn check_write_quota(&self, cwd: &str, raw: &str, len: usize) -> Result<(), VfsError> {
+        let path = Self::normalize_path(cwd, raw)?;
+        let old_charge = self.charges.get(&path).copied().unwrap_or(0);
+        match (self.delta_bytes - old_charge).checked_add(len) {
+            Some(n) if n <= self.max_delta_bytes => Ok(()),
+            _ => Err(VfsError::QuotaExceeded),
+        }
+    }
+
     /// Write (create or replace) a file at `path`, enforcing `max_delta_bytes`.
     pub fn write_file(&mut self, cwd: &str, raw: &str, data: &[u8]) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;

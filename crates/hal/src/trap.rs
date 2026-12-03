@@ -12,6 +12,77 @@ const PAGE_FAULT_GPR_BYTES: usize = 10 * 8;
 ))]
 const PAGE_FAULT_FX_BYTES: usize = core::mem::size_of::<crate::syscall::FxState>();
 
+#[repr(C, packed)]
+pub(crate) struct Tss64 {
+    _reserved0: u32,
+    pub(crate) rsp: [u64; 3],
+    _reserved1: u64,
+    pub(crate) ist: [u64; 7],
+    _reserved2: u64,
+    _reserved3: u16,
+    pub(crate) iomap_base: u16,
+}
+
+impl Tss64 {
+    pub(crate) const fn new() -> Self {
+        Self {
+            _reserved0: 0,
+            rsp: [0; 3],
+            _reserved1: 0,
+            ist: [0; 7],
+            _reserved2: 0,
+            _reserved3: 0,
+            iomap_base: core::mem::size_of::<Self>() as u16,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct IdtEntry {
+    pub(crate) offset_low: u16,
+    pub(crate) selector: u16,
+    pub(crate) ist: u8,
+    pub(crate) type_attr: u8,
+    pub(crate) offset_mid: u16,
+    pub(crate) offset_high: u32,
+    _reserved: u32,
+}
+
+impl IdtEntry {
+    pub(crate) const MISSING: Self = Self {
+        offset_low: 0,
+        selector: 0,
+        ist: 0,
+        type_attr: 0,
+        offset_mid: 0,
+        offset_high: 0,
+        _reserved: 0,
+    };
+
+    pub(crate) fn interrupt_gate(handler: usize, ist: u8) -> Self {
+        Self {
+            offset_low: handler as u16,
+            selector: crate::privilege::KERNEL_CS,
+            ist: ist & 0x7,
+            type_attr: 0x8E, // Present, DPL=0, 64-bit interrupt gate
+            offset_mid: (handler >> 16) as u16,
+            offset_high: (handler >> 32) as u32,
+            _reserved: 0,
+        }
+    }
+}
+
+/// 16-byte 64-bit available-TSS system descriptor for `addr`/`limit`.
+pub(crate) const fn tss_descriptor(addr: u64, limit: u64) -> (u64, u64) {
+    let low = (limit & 0xFFFF)
+        | ((addr & 0x00FF_FFFF) << 16)
+        | (0x89u64 << 40) // Present, 64-bit available TSS
+        | (((limit >> 16) & 0xF) << 48)
+        | (((addr >> 24) & 0xFF) << 56);
+    (low, addr >> 32)
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod x86_64 {
     use core::arch::{asm, naked_asm};
@@ -19,6 +90,7 @@ mod x86_64 {
 
     use crate::{exit_qemu, kprintln};
 
+    use super::{IdtEntry, Tss64};
     use crate::privilege::{KERNEL_CS, KERNEL_DS, TSS_SEL};
     const DOUBLE_FAULT_IST_INDEX: u8 = 1;
     const LAPIC_TIMER_VECTOR: u8 = 0x20;
@@ -34,31 +106,6 @@ mod x86_64 {
         base: u64,
     }
 
-    #[repr(C, packed)]
-    struct Tss64 {
-        _reserved0: u32,
-        rsp: [u64; 3],
-        _reserved1: u64,
-        ist: [u64; 7],
-        _reserved2: u64,
-        _reserved3: u16,
-        iomap_base: u16,
-    }
-
-    impl Tss64 {
-        const fn new() -> Self {
-            Self {
-                _reserved0: 0,
-                rsp: [0; 3],
-                _reserved1: 0,
-                ist: [0; 7],
-                _reserved2: 0,
-                _reserved3: 0,
-                iomap_base: core::mem::size_of::<Self>() as u16,
-            }
-        }
-    }
-
     #[repr(align(16))]
     struct IstStack([u8; 16 * 1024]);
 
@@ -71,42 +118,6 @@ mod x86_64 {
     struct Gdt([u64; 7]);
 
     static mut GDT: Gdt = Gdt(crate::privilege::GDT_TEMPLATE);
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct IdtEntry {
-        offset_low: u16,
-        selector: u16,
-        ist: u8,
-        type_attr: u8,
-        offset_mid: u16,
-        offset_high: u32,
-        _reserved: u32,
-    }
-
-    impl IdtEntry {
-        const MISSING: Self = Self {
-            offset_low: 0,
-            selector: 0,
-            ist: 0,
-            type_attr: 0,
-            offset_mid: 0,
-            offset_high: 0,
-            _reserved: 0,
-        };
-
-        fn interrupt_gate(handler: usize, ist: u8) -> Self {
-            Self {
-                offset_low: handler as u16,
-                selector: KERNEL_CS,
-                ist: ist & 0x7,
-                type_attr: 0x8E, // Present, DPL=0, 64-bit interrupt gate
-                offset_mid: (handler >> 16) as u16,
-                offset_high: (handler >> 32) as u32,
-                _reserved: 0,
-            }
-        }
-    }
 
     #[repr(align(16))]
     struct Idt([IdtEntry; 256]);
@@ -413,12 +424,7 @@ mod x86_64 {
 
             let tss_addr = &raw const TSS as u64;
             let tss_limit = (core::mem::size_of::<Tss64>() - 1) as u64;
-            let tss_low = (tss_limit & 0xFFFF)
-                | ((tss_addr & 0x00FF_FFFF) << 16)
-                | (0x89u64 << 40) // Present, 64-bit available TSS
-                | (((tss_limit >> 16) & 0xF) << 48)
-                | (((tss_addr >> 24) & 0xFF) << 56);
-            let tss_high = tss_addr >> 32;
+            let (tss_low, tss_high) = super::tss_descriptor(tss_addr, tss_limit);
             GDT.0[5] = tss_low;
             GDT.0[6] = tss_high;
 
@@ -593,5 +599,64 @@ mod tests {
                 hardware_error_rsp + 8
             );
         }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::privilege::{GDT_TEMPLATE, KERNEL_CS, TSS_SEL};
+
+    /// @proves_module:trap
+    /// Production `IdtEntry::interrupt_gate`: the handler address round-trips
+    /// exactly, the selector is the ring-0 64-bit code segment of the
+    /// production GDT, the gate is present, DPL 0 (so user `int n` raises #GP
+    /// instead of entering a kernel handler) and a 64-bit interrupt gate
+    /// (IF cleared on entry), IST index <= 7 and reserved fields are zero.
+    #[kani::proof]
+    fn prove_interrupt_gate_encoding() {
+        let h: usize = kani::any();
+        let ist: u8 = kani::any();
+        let g = IdtEntry::interrupt_gate(h, ist);
+        let back = g.offset_low as u64 | (g.offset_mid as u64) << 16 | (g.offset_high as u64) << 32;
+        assert_eq!(back, h as u64);
+        assert_eq!(g.selector, KERNEL_CS);
+        let cs = GDT_TEMPLATE[(KERNEL_CS >> 3) as usize];
+        assert!(
+            (cs >> 47) & 1 == 1
+                && (cs >> 45) & 3 == 0
+                && (cs >> 53) & 1 == 1
+                && (cs >> 43) & 1 == 1
+        );
+        assert_eq!(g.type_attr & 0x80, 0x80);
+        assert_eq!((g.type_attr >> 5) & 3, 0);
+        assert_eq!(g.type_attr & 0xF, 0xE);
+        assert!(g.ist <= 7 && (ist > 7 || g.ist == ist));
+        assert_eq!(core::mem::size_of::<IdtEntry>(), 16);
+    }
+
+    /// @proves_module:trap
+    /// Production `tss_descriptor` + `Tss64` layout: base and limit round-trip,
+    /// type is a present 64-bit available TSS at DPL 0, the TSS is the
+    /// architectural 104 bytes, and the I/O bitmap base points past the
+    /// limit so Ring 3 has no I/O-port permission. The production GDT slot
+    /// for `TSS_SEL` is the descriptor's low half.
+    #[kani::proof]
+    fn prove_tss_descriptor_encoding() {
+        let addr: u64 = kani::any();
+        let limit = (core::mem::size_of::<Tss64>() - 1) as u64;
+        let (lo, hi) = tss_descriptor(addr, limit);
+        let base = ((lo >> 16) & 0xFF_FFFF) | ((lo >> 56) & 0xFF) << 24 | hi << 32;
+        let lim = (lo & 0xFFFF) | ((lo >> 48) & 0xF) << 16;
+        assert_eq!(base, addr);
+        assert_eq!(lim, limit);
+        assert_eq!((lo >> 40) & 0xFF, 0x89);
+        assert_eq!(hi >> 32, 0);
+        assert_eq!(core::mem::size_of::<Tss64>(), 104);
+        let t = Tss64::new();
+        let io = t.iomap_base;
+        assert!(io as u64 > limit);
+        assert_eq!(TSS_SEL >> 3, 5);
+        assert_eq!(GDT_TEMPLATE.len(), 7);
     }
 }

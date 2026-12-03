@@ -205,7 +205,10 @@ mod x86_64 {
             return Err("serialized child mappings are immutable");
         }
         let old = walk::map_4k_in(&mut ActiveTables, read_cr3(), vaddr, frame.addr, flags)?;
-        if !flush_tlb(vaddr) {
+        // x86 never caches a non-present translation (SDM 4.10.2.3), and a fresh
+        // intermediate table only replaced a non-present parent: filling a hole
+        // needs no invalidation, so demand faults never IPI other CPUs.
+        if old & FLAG_PRESENT != 0 && !flush_tlb(vaddr) {
             // Stale translations may remain: leak the replaced leaf.
             return Ok(0);
         }
@@ -252,7 +255,7 @@ mod x86_64 {
             flags,
             FLAG_SHARED,
         )?;
-        if flush_tlb(vaddr) {
+        if old & FLAG_PRESENT == 0 || flush_tlb(vaddr) {
             release_leaf(old);
         }
         Ok(())

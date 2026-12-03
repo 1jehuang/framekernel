@@ -7,6 +7,7 @@
 #      (anywhere in crates/hal/src) or is listed as UNPROVED in
 #      scripts/unsafe-proof-ledger.txt.
 #   3. Every `#[kani::proof]` harness in BOTH `hal` and `kernel` PASSES under `cargo kani`.
+#   4. The herd7 x86-TSO litmus tests in scripts/litmus match expect.txt.
 # A module tag is an inventory link, NOT evidence that every unsafe operation or
 # its safe API contract has been proved. See docs/P0-VERIFICATION.md for scope.
 set -euo pipefail
@@ -14,7 +15,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-echo "=== [1/4] Checking strict framekernel boundary (crates/kernel) ==="
+echo "=== [1/5] Checking strict framekernel boundary (crates/kernel) ==="
 if ! grep -q '#!\[forbid(unsafe_code)\]' crates/kernel/src/lib.rs; then
   echo "FAIL: crates/kernel/src/lib.rs missing #![forbid(unsafe_code)]" >&2
   exit 1
@@ -27,7 +28,7 @@ if [[ -n "$KERNEL_UNSAFE" ]]; then
 fi
 echo "OK: crates/kernel has 0 unsafe tokens and #![forbid(unsafe_code)]"
 
-echo "=== [2/4] Auditing every unsafe-containing module in crates/hal/src/ ==="
+echo "=== [2/5] Auditing every unsafe-containing module in crates/hal/src/ ==="
 MISSING=0
 TOTAL=0
 PROVED=0
@@ -56,11 +57,14 @@ if [[ "$MISSING" -gt 0 ]]; then
   exit 1
 fi
 
-echo "=== [3/4] Running cargo kani on crates/hal ==="
+echo "=== [3/5] Running cargo kani on crates/hal ==="
 cargo kani -p hal --lib --output-format terse --jobs "${KANI_JOBS:-16}"
 
-echo "=== [4/4] Running cargo kani on crates/kernel ==="
+echo "=== [4/5] Running cargo kani on crates/kernel ==="
 cargo kani -p kernel --lib --output-format terse --jobs "${KANI_JOBS:-16}"
+
+echo "=== [5/5] x86-TSO litmus tests for the TLB shootdown protocol (herd7) ==="
+./scripts/run-litmus.sh
 
 echo "=== PASS: ${PROVED}/${TOTAL} unsafe modules have harnesses (${UNPROVED} unproved) and all current Kani harnesses passed. ==="
 echo "This does NOT certify whole-module soundness, concurrent correctness, P0 isolation or production multi-tenant safety."

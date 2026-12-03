@@ -13,11 +13,97 @@ pub fn online_cpu_count() -> u32 {
     ONLINE_CPUS.load(Ordering::Acquire)
 }
 
+/// Physical address of the AP boot page (SIPI vector = page number).
+pub(crate) const TRAMPOLINE_ADDR: u64 = 0x8000;
+pub(crate) const SIPI_VECTOR: u32 = (TRAMPOLINE_ADDR >> 12) as u32;
+/// Mailbox offsets inside the boot page.
+pub(crate) const MB_CR3: usize = 0xF00;
+pub(crate) const MB_ENTRY: usize = 0xF08;
+pub(crate) const MB_STACK: usize = 0xF10;
+pub(crate) const MB_GDT: usize = 0xF20;
+pub(crate) const MB_GDTR: usize = 0xF38;
+pub(crate) const MB_PROGRESS: usize = 0xF48;
+pub(crate) const CODE64_OFF: usize = 0x80;
+pub(crate) const BOOT_GDT: [u64; 3] = [0, 0x00AF_9A00_0000_FFFF, 0x00CF_9200_0000_FFFF];
+
+// 16-bit real mode -> 64-bit long mode trampoline at 0x8000:
+//   cli; xor ax, ax; mov ds, ax; mov es, ax; mov ss, ax
+//   lgdt [0x8F38]
+//   mov eax, cr4; or eax, 0x20 (PAE); mov cr4, eax
+//   mov eax, [0x8F00]; mov cr3, eax
+//   mov ecx, 0xC0000080; rdmsr; or eax, 0x100 (LME); wrmsr
+//   mov eax, cr0; or eax, 0x80000001 (PG|PE); mov cr0, eax
+//   jmp 0x08:0x8080
+#[rustfmt::skip]
+    const CODE16: [u8; 69] = [
+        0xFA,                               // cli
+        0x31, 0xC0,                         // xor ax, ax
+        0x8E, 0xD8,                         // mov ds, ax
+        0xC6, 0x06, 0x48, 0x8F, 0x01,       // mov byte [0x8F48], 1 (progress)
+        0x8E, 0xC0,                         // mov es, ax
+        0x8E, 0xD0,                         // mov ss, ax
+        0x0F, 0x01, 0x16, 0x38, 0x8F,       // lgdt [0x8F38]
+        0x0F, 0x20, 0xE0,                   // mov eax, cr4
+        0x66, 0x83, 0xC8, 0x20,             // or eax, 0x20 (PAE)
+        0x0F, 0x22, 0xE0,                   // mov cr4, eax
+        0x66, 0xA1, 0x00, 0x8F,             // mov eax, [0x8F00]
+        0x0F, 0x22, 0xD8,                   // mov cr3, eax
+        0x66, 0xB9, 0x80, 0x00, 0x00, 0xC0, // mov ecx, 0xC0000080 (EFER)
+        0x0F, 0x32,                         // rdmsr
+        0x66, 0x0D, 0x00, 0x01, 0x00, 0x00, // or eax, 0x100 (LME)
+        0x0F, 0x30,                         // wrmsr
+        0x0F, 0x20, 0xC0,                   // mov eax, cr0
+        0x66, 0x0D, 0x01, 0x00, 0x00, 0x80, // or eax, 0x80000001 (PG|PE)
+        0x0F, 0x22, 0xC0,                   // mov cr0, eax
+        0xEA, 0x80, 0x80, 0x08, 0x00,       // jmp 0x08:0x8080
+    ];
+
+// 64-bit trampoline at 0x8080: progress=2, data selectors, rsp/rax from the
+// mailbox, jmp rax.
+#[rustfmt::skip]
+    const CODE64: [u8; 37] = [
+        0xC6, 0x04, 0x25, 0x48, 0x8F, 0x00, 0x00, 0x02, // mov byte [0x8F48], 2
+        0x66, 0xB8, 0x10, 0x00,                         // mov ax, 0x10
+        0x8E, 0xD8,                                     // mov ds, ax
+        0x8E, 0xC0,                                     // mov es, ax
+        0x8E, 0xD0,                                     // mov ss, ax
+        0x48, 0x8B, 0x24, 0x25, 0x10, 0x8F, 0x00, 0x00, // mov rsp, [0x8F10]
+        0x48, 0x8B, 0x04, 0x25, 0x08, 0x8F, 0x00, 0x00, // mov rax, [0x8F08]
+        0xFF, 0xE0,                                     // jmp rax
+        0x90,                                           // nop
+    ];
+
+/// Build the 4 KiB AP boot page (trampoline code + mailbox). `None` if `cr3`
+/// does not fit the 32-bit slot the real-mode code loads.
+pub(crate) fn build_boot_page(cr3: u64, entry: u64) -> Option<[u8; 4096]> {
+    if cr3 > u32::MAX as u64 {
+        return None;
+    }
+    let mut p = [0u8; 4096];
+    p[..CODE16.len()].copy_from_slice(&CODE16);
+    p[CODE64_OFF..CODE64_OFF + CODE64.len()].copy_from_slice(&CODE64);
+    p[MB_CR3..MB_CR3 + 4].copy_from_slice(&(cr3 as u32).to_le_bytes());
+    p[MB_ENTRY..MB_ENTRY + 8].copy_from_slice(&entry.to_le_bytes());
+    p[MB_STACK..MB_STACK + 8].copy_from_slice(&0x9FF0u64.to_le_bytes());
+    let mut i = 0;
+    while i < 3 {
+        p[MB_GDT + 8 * i..MB_GDT + 8 * i + 8].copy_from_slice(&BOOT_GDT[i].to_le_bytes());
+        i += 1;
+    }
+    p[MB_GDTR..MB_GDTR + 2].copy_from_slice(&23u16.to_le_bytes());
+    p[MB_GDTR + 2..MB_GDTR + 6]
+        .copy_from_slice(&((TRAMPOLINE_ADDR as u32) + MB_GDT as u32).to_le_bytes());
+    Some(p)
+}
+
+/// 16-byte-aligned top of a `pages`-page AP stack at `base`.
+pub(crate) const fn ap_stack_top(base: u64, pages: u64) -> u64 {
+    (base + pages * 4096 - 16) & !0xF
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod imp {
     use super::*;
-    const TRAMPOLINE_ADDR: u64 = 0x8000;
-    const SIPI_VECTOR: u32 = (TRAMPOLINE_ADDR >> 12) as u32;
 
     use core::arch::asm;
 
@@ -67,86 +153,16 @@ mod imp {
             asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
         }
 
-        // Write shared boot mailbox at 0x8F00:
-        //   0x8F00: u32 cr3
-        //   0x8F08: u64 ap_entry64
-        //   0x8F10: u64 ap_stack_top (0x9FF0)
-        //   0x8F20: 3-entry GDT (null, 64-bit code 0x08, data 0x10)
-        //   0x8F38: 6-byte GDTR (limit=23, base=0x8F20)
-        // SAFETY: Low memory 0x8000..0xA000 is identity-mapped and unused after ExitBootServices.
+        // Refuse to start APs if CR3 does not fit the 32-bit mailbox slot
+        // (the real-mode trampoline loads CR3 with a 32-bit `mov`).
+        let Some(page) = build_boot_page(cr3, ap_entry64 as *const () as u64) else {
+            crate::kprintln!("[rust-kernel] SMP: CR3 {cr3:#x} above 4 GiB; APs not started");
+            return 1;
+        };
+        // SAFETY: Low memory 0x8000..0x9000 is identity-mapped and unused after
+        // ExitBootServices; the page image is validated by `proofs`.
         unsafe {
-            core::ptr::write_volatile(0x8F00 as *mut u32, cr3 as u32);
-            core::ptr::write_volatile(0x8F08 as *mut u64, ap_entry64 as *const () as u64);
-            core::ptr::write_volatile(0x8F10 as *mut u64, 0x9FF0u64);
-
-            let gdt = 0x8F20 as *mut u64;
-            core::ptr::write_volatile(gdt.add(0), 0);
-            core::ptr::write_volatile(gdt.add(1), 0x00AF_9A00_0000_FFFF); // 64-bit code
-            core::ptr::write_volatile(gdt.add(2), 0x00CF_9200_0000_FFFF); // data
-
-            core::ptr::write_volatile(0x8F48 as *mut u8, 0);
-            core::ptr::write_volatile(0x8F38 as *mut u16, 23u16);
-            core::ptr::write_unaligned(0x8F3A as *mut u32, 0x8F20u32);
-
-            // 16-bit real mode -> 64-bit long mode trampoline at 0x8000:
-            //   cli; xor ax, ax; mov ds, ax; mov es, ax; mov ss, ax
-            //   lgdt [0x8F38]
-            //   mov eax, cr4; or eax, 0x20 (PAE); mov cr4, eax
-            //   mov eax, [0x8F00]; mov cr3, eax
-            //   mov ecx, 0xC0000080; rdmsr; or eax, 0x100 (LME); wrmsr
-            //   mov eax, cr0; or eax, 0x80000001 (PG|PE); mov cr0, eax
-            //   jmp 0x08:0x8040
-            #[rustfmt::skip]
-            let code16: [u8; 69] = [
-                0xFA,                               // cli
-                0x31, 0xC0,                         // xor ax, ax
-                0x8E, 0xD8,                         // mov ds, ax
-                0xC6, 0x06, 0x48, 0x8F, 0x01,       // mov byte [0x8F48], 1 (progress)
-                0x8E, 0xC0,                         // mov es, ax
-                0x8E, 0xD0,                         // mov ss, ax
-                0x0F, 0x01, 0x16, 0x38, 0x8F,       // lgdt [0x8F38]
-                0x0F, 0x20, 0xE0,                   // mov eax, cr4
-                0x66, 0x83, 0xC8, 0x20,             // or eax, 0x20 (PAE)
-                0x0F, 0x22, 0xE0,                   // mov cr4, eax
-                0x66, 0xA1, 0x00, 0x8F,             // mov eax, [0x8F00]
-                0x0F, 0x22, 0xD8,                   // mov cr3, eax
-                0x66, 0xB9, 0x80, 0x00, 0x00, 0xC0, // mov ecx, 0xC0000080 (EFER)
-                0x0F, 0x32,                         // rdmsr
-                0x66, 0x0D, 0x00, 0x01, 0x00, 0x00, // or eax, 0x100 (LME)
-                0x0F, 0x30,                         // wrmsr
-                0x0F, 0x20, 0xC0,                   // mov eax, cr0
-                0x66, 0x0D, 0x01, 0x00, 0x00, 0x80, // or eax, 0x80000001 (PG|PE)
-                0x0F, 0x22, 0xC0,                   // mov cr0, eax
-                0xEA, 0x80, 0x80, 0x08, 0x00,       // jmp 0x08:0x8080
-            ];
-            core::ptr::copy_nonoverlapping(
-                code16.as_ptr(),
-                TRAMPOLINE_ADDR as *mut u8,
-                code16.len(),
-            );
-
-            // 64-bit trampoline at 0x8080:
-            //   mov ax, 0x10; mov ds, ax; mov es, ax; mov ss, ax
-            //   mov rsp, [0x8F10]
-            //   mov rax, [0x8F08]
-            //   jmp rax
-            #[rustfmt::skip]
-            let code64: [u8; 37] = [
-                0xC6, 0x04, 0x25, 0x48, 0x8F, 0x00, 0x00, 0x02, // mov byte [0x8F48], 2
-                0x66, 0xB8, 0x10, 0x00,                         // mov ax, 0x10
-                0x8E, 0xD8,                                     // mov ds, ax
-                0x8E, 0xC0,                                     // mov es, ax
-                0x8E, 0xD0,                                     // mov ss, ax
-                0x48, 0x8B, 0x24, 0x25, 0x10, 0x8F, 0x00, 0x00, // mov rsp, [0x8F10]
-                0x48, 0x8B, 0x04, 0x25, 0x08, 0x8F, 0x00, 0x00, // mov rax, [0x8F08]
-                0xFF, 0xE0,                                     // jmp rax
-                0x90,                                           // nop
-            ];
-            core::ptr::copy_nonoverlapping(
-                code64.as_ptr(),
-                (TRAMPOLINE_ADDR + 0x80) as *mut u8,
-                code64.len(),
-            );
+            core::ptr::copy_nonoverlapping(page.as_ptr(), TRAMPOLINE_ADDR as *mut u8, page.len());
         }
 
         let mut expected = 1u32;
@@ -163,8 +179,8 @@ mod imp {
             // checked in (or timed out) and no longer reads it.
             unsafe {
                 core::ptr::write_volatile(
-                    0x8F10 as *mut u64,
-                    stack.addr + AP_STACK_PAGES * 4096 - 16,
+                    (TRAMPOLINE_ADDR + MB_STACK as u64) as *mut u64,
+                    ap_stack_top(stack.addr, AP_STACK_PAGES),
                 )
             };
             core::mem::forget(stack);
@@ -193,7 +209,9 @@ mod imp {
         let online = ONLINE_CPUS.load(Ordering::Acquire);
         if online < expected {
             // SAFETY: 0x8F48 is the trampoline progress byte in the mailbox page.
-            let stage = unsafe { core::ptr::read_volatile(0x8F48 as *const u8) };
+            let stage = unsafe {
+                core::ptr::read_volatile((TRAMPOLINE_ADDR + MB_PROGRESS as u64) as *const u8)
+            };
             crate::kprintln!(
                 "[rust-kernel] SMP: {online}/{expected} online; AP trampoline progress byte={stage} (0=never ran real-mode code, 1=real mode, 2=reached long mode)"
             );
@@ -218,5 +236,96 @@ mod tests {
     #[test]
     fn bsp_starts_online() {
         assert_eq!(online_cpu_count(), 1);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn u16_at(p: &[u8], i: usize) -> u64 {
+        u16::from_le_bytes([p[i], p[i + 1]]) as u64
+    }
+    fn u32_at(p: &[u8], i: usize) -> u64 {
+        u32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]) as u64
+    }
+    fn u64_at(p: &[u8], i: usize) -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&p[i..i + 8]);
+        u64::from_le_bytes(b)
+    }
+
+    /// @proves_module:smp
+    /// Production `build_boot_page`: every absolute operand in the trampoline
+    /// machine code (progress byte, LGDT, CR3 load, far jump, RSP/RAX loads)
+    /// points at the mailbox slot holding the intended value; code and mailbox
+    /// do not overlap; the GDTR covers the 3-entry GDT whose selector 0x08 is a
+    /// present DPL0 64-bit code segment and 0x10 a present writable data
+    /// segment; SIPI targets the page; CR3 above 4 GiB is refused instead of
+    /// being truncated.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn prove_boot_page_consistent() {
+        let cr3: u64 = kani::any();
+        let entry: u64 = kani::any();
+        let Some(p) = build_boot_page(cr3, entry) else {
+            assert!(cr3 > u32::MAX as u64);
+            return;
+        };
+        let t = TRAMPOLINE_ADDR;
+        assert!(t % 4096 == 0 && t < 0x10_0000 && SIPI_VECTOR as u64 == t >> 12);
+        assert!(SIPI_VECTOR <= 0xFF);
+        // Layout: code16 < code64 < mailbox, all within the page.
+        assert!(CODE16.len() <= CODE64_OFF);
+        assert!(CODE64_OFF + CODE64.len() <= MB_CR3);
+        assert!(MB_PROGRESS < 4096);
+        // code16 operands.
+        assert_eq!(&CODE16[5..7], &[0xC6, 0x06]);
+        assert_eq!(u16_at(&CODE16, 7), t + MB_PROGRESS as u64);
+        assert_eq!(&CODE16[14..17], &[0x0F, 0x01, 0x16]);
+        assert_eq!(u16_at(&CODE16, 17), t + MB_GDTR as u64);
+        assert_eq!(&CODE16[29..31], &[0x66, 0xA1]);
+        assert_eq!(u16_at(&CODE16, 31), t + MB_CR3 as u64);
+        assert_eq!(CODE16[64], 0xEA);
+        assert_eq!(u16_at(&CODE16, 65), t + CODE64_OFF as u64);
+        assert_eq!(u16_at(&CODE16, 67), 0x08);
+        // code64 operands.
+        assert_eq!(&CODE64[0..3], &[0xC6, 0x04, 0x25]);
+        assert_eq!(u32_at(&CODE64, 3), t + MB_PROGRESS as u64);
+        assert_eq!(&CODE64[8..12], &[0x66, 0xB8, 0x10, 0x00]);
+        assert_eq!(&CODE64[18..22], &[0x48, 0x8B, 0x24, 0x25]);
+        assert_eq!(u32_at(&CODE64, 22), t + MB_STACK as u64);
+        assert_eq!(&CODE64[26..30], &[0x48, 0x8B, 0x04, 0x25]);
+        assert_eq!(u32_at(&CODE64, 30), t + MB_ENTRY as u64);
+        assert_eq!(&CODE64[34..36], &[0xFF, 0xE0]);
+        // Image carries the code and the mailbox values.
+        assert_eq!(&p[..CODE16.len()], &CODE16[..]);
+        assert_eq!(&p[CODE64_OFF..CODE64_OFF + CODE64.len()], &CODE64[..]);
+        assert_eq!(u32_at(&p, MB_CR3), cr3);
+        assert_eq!(u64_at(&p, MB_ENTRY), entry);
+        assert_eq!(u64_at(&p, MB_STACK) % 16, 0);
+        assert_eq!(p[MB_PROGRESS], 0);
+        // GDTR -> GDT; descriptors.
+        assert_eq!(u16_at(&p, MB_GDTR), 3 * 8 - 1);
+        assert_eq!(u32_at(&p, MB_GDTR + 2), t + MB_GDT as u64);
+        assert_eq!(u64_at(&p, MB_GDT), 0);
+        let code = u64_at(&p, MB_GDT + 8);
+        let data = u64_at(&p, MB_GDT + 16);
+        let access = |d: u64| (d >> 40) & 0xFF;
+        assert!(access(code) & 0x80 != 0 && (access(code) >> 5) & 3 == 0);
+        assert!(access(code) & 0x18 == 0x18); // code segment
+        assert!((code >> 53) & 1 == 1 && (code >> 54) & 1 == 0); // L=1, D=0
+        assert!(access(data) & 0x80 != 0 && access(data) & 0x18 == 0x10 && access(data) & 2 != 0);
+    }
+
+    /// @proves_module:smp
+    /// AP stack top is 16-byte aligned and inside the allocation.
+    #[kani::proof]
+    fn prove_ap_stack_top_in_allocation() {
+        let base: u64 = kani::any();
+        let pages: u64 = kani::any();
+        kani::assume(base % 4096 == 0 && pages >= 1 && pages <= 64 && base < 1 << 52);
+        let top = ap_stack_top(base, pages);
+        assert!(top % 16 == 0 && top >= base && top + 16 <= base + pages * 4096);
     }
 }

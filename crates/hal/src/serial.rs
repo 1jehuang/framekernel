@@ -31,6 +31,18 @@ impl ConsoleUart {
     pub const fn reg_addr(&self, reg: u8) -> u64 {
         self.base + reg as u64 * self.stride as u64
     }
+
+    /// The 8-register window is well formed: stride/access in {1, 4}, each
+    /// access no wider than the stride (no straddling a neighbour register),
+    /// naturally aligned, and `base + 8 * stride` does not overflow.
+    pub const fn valid_window(&self) -> bool {
+        (self.stride == 1 || self.stride == 4)
+            && (self.access == 1 || self.access == 4)
+            && self.access <= self.stride
+            && self.base % self.access as u64 == 0
+            && self.base != 0
+            && self.base.checked_add(8 * self.stride as u64).is_some()
+    }
 }
 
 const SPCR_MIN_LEN: usize = 64;
@@ -67,8 +79,9 @@ pub fn parse_spcr_bytes(table: &[u8]) -> Option<ConsoleUart> {
         },
         _ => return None,
     };
+    // A dword access on a byte-stride UART would straddle registers.
     let access = match access_size {
-        3 => 4,
+        3 => 4u8.min(stride),
         0 | 1 => stride.min(4),
         _ => return None,
     };
@@ -79,13 +92,14 @@ pub fn parse_spcr_bytes(table: &[u8]) -> Option<ConsoleUart> {
         7 => 115200,
         _ => 0,
     };
-    Some(ConsoleUart {
+    let u = ConsoleUart {
         space,
         base,
         stride,
         access,
         baud,
-    })
+    };
+    u.valid_window().then_some(u)
 }
 
 /// PCI serial controller (class 0x07, subclass 0x00) with a memory BAR0.
@@ -100,13 +114,14 @@ pub fn uart_from_pci(class: u8, subclass: u8, bar0_raw: u32, bar1_raw: u32) -> O
     if base == 0 {
         return None;
     }
-    Some(ConsoleUart {
+    let u = ConsoleUart {
         space: GAS_SYSTEM_MEMORY,
         base,
         stride: 1,
         access: 1,
         baud: 0,
-    })
+    };
+    u.valid_window().then_some(u)
 }
 
 // Active MMIO console: base 0 = none.
@@ -386,13 +401,14 @@ pub fn parse_uart_cmdline(cmdline: &[u8]) -> Option<ConsoleUart> {
     if base < 0x8000_0000 || base % stride as u64 != 0 {
         return None;
     }
-    Some(ConsoleUart {
+    let u = ConsoleUart {
         space: GAS_SYSTEM_MEMORY,
         base,
         stride,
         access,
         baud: 0,
-    })
+    };
+    u.valid_window().then_some(u)
 }
 
 /// Install the MMIO console named by `rk.uart=` on the command line, if any.
@@ -508,5 +524,57 @@ mod tests {
         assert!(uart_from_pci(0x07, 0x80, 0xa1f0_0000, 0).is_none());
         assert!(uart_from_pci(0x02, 0x00, 0xa1f0_0000, 0).is_none());
         assert!(active_mmio().is_none());
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn window_sound(u: &ConsoleUart) {
+        assert!(u.valid_window());
+        let mut r = 0u8;
+        while r < 8 {
+            let a = u.reg_addr(r);
+            assert!(a >= u.base && a + u.access as u64 <= u.base + 8 * u.stride as u64);
+            assert!(a % u.access as u64 == 0);
+            r += 1;
+        }
+    }
+
+    /// @proves_module:serial
+    /// Production `parse_spcr_bytes` on an arbitrary 80-byte firmware table:
+    /// never panics, and any accepted UART has a well-formed register window
+    /// (every `reg_addr(0..8)` access is in-window, aligned, non-straddling,
+    /// overflow-free) - the precondition of the volatile MMIO in `hw`.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_spcr_window_sound() {
+        let t: [u8; 80] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= 80);
+        if let Some(u) = parse_spcr_bytes(&t[..n]) {
+            if u.space == GAS_SYSTEM_MEMORY {
+                window_sound(&u);
+            }
+        }
+    }
+
+    /// @proves_module:serial
+    /// Production `uart_from_pci` and `parse_uart_cmdline` (bounded 24-byte
+    /// command line): any accepted MMIO UART has a sound register window.
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn prove_pci_and_cmdline_window_sound() {
+        if kani::any() {
+            if let Some(u) = uart_from_pci(kani::any(), kani::any(), kani::any(), kani::any()) {
+                window_sound(&u);
+            }
+        } else {
+            let c: [u8; 24] = kani::any();
+            if let Some(u) = parse_uart_cmdline(&c) {
+                window_sound(&u);
+            }
+        }
     }
 }

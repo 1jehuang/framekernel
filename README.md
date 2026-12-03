@@ -77,7 +77,7 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 - [x] Verify the serialized `vfork` subset with end-to-end subprocess/exec/wait tests (`crates/usertest/vfork_accept.c`: exit codes, exec failure, pipe capture with EOF, `posix_spawn`, self-signal termination, `ECHILD`).
 - [ ] Separately verify general scheduling and concurrency.
 - [x] Verify external packet transmission and a real external HTTP/TCP exchange in QEMU (e1000 + user NAT, `scripts/run-qemu-net.sh`).
-- [x] Verify ENA external packet transmission and a real external HTTP/TCP exchange on AWS metal (DHCP + IMDS HTTP GET on `c7i.metal-24xl`).
+- [x] Verify ENA external packet transmission and a real external HTTP/TCP exchange on AWS metal (DHCP, DNS + HTTP GET of checkip.amazonaws.com over the internet matching the IMDS public IP, `c7i.metal-24xl`).
 - [x] Narrow P0 proof increments: production usercopy permission/fault-classification decisions and bounded allocator reclamation/region-normalization cases, with Kani, hosted tests and real QEMU copy-fault regressions.
 - [x] Further P0 hardening: bounded production copy-span traversal, checked 4K mapping admission/leaf encoding, and private context stack preparation/layout proofs. Full ownership, lifetime and assembly correctness remain open.
 - [ ] Complete P0 ownership, mapping/usercopy/fault, privilege-transition and DMA isolation proofs. Passing the current harness suite does not close this gate.

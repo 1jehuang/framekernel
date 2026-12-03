@@ -229,7 +229,7 @@ The following are required acceptance gates, not a record that they have all pas
 - [ ] Guest Jcode build and execution, including required tools and subprocess workflows.
 - [x] Serialized `vfork` subprocess/exec/wait acceptance (`/bin/vfork_accept` in the QEMU compiler workload boot). Signal support is limited to default-action self-termination via `kill`/`tgkill`.
 - [ ] General process scheduling and concurrency.
-- [x] ENA external packet transmission and external HTTP/TCP (DHCP + IMDS on `c7i.metal-24xl`).
+- [x] ENA external packet transmission and external HTTP/TCP (DHCP, DNS + internet HTTP GET of checkip.amazonaws.com on `c7i.metal-24xl`).
 - [x] Narrow P0 software invariants: production usercopy span/permission/fault classification, ordinary 4K leaf admission/encoding, and private context layout/stack preparation. See [exact scopes and exclusions](P0-VERIFICATION.md).
 - [ ] Complete the [P0 ownership and isolation obligations](P0-VERIFICATION.md). Current usercopy, mapping-admission, context-preparation and bounded allocator proofs do not establish end-to-end isolation.
 - [ ] Disposable AWS `.metal` acceptance of these workloads with bounded-TTL cleanup.
