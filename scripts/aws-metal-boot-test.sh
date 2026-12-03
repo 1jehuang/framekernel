@@ -200,13 +200,13 @@ for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
     grep -a "ENA" "$ALL" | awk '!s[$0]++' || true
     if grep -aq "ENA NET ok: external HTTP GET /latest/meta-data/instance-id status=\"HTTP/1.0 200 OK\".*body=\"$INSTANCE_ID\"" "$ALL"; then
       echo "[aws-metal] ENA external TCP/HTTP verified: kernel fetched its own instance-id $INSTANCE_ID from IMDS"
-    elif [[ "${REQUIRE_ENA_HTTP:-1}" == 1 ]]; then
-      echo "[aws-metal] FAILED: ENA external HTTP exchange not verified" >&2; exit 1
+    else
+      echo "[aws-metal] ENA external HTTP exchange line not in console window (scrolled); the [verdict] check below decides"
     fi
     if grep -aq 'ENA NET ok: internet HTTP GET http://checkip.amazonaws.com/ .*matches_imds_public_ip=true' "$ALL"; then
       echo "[aws-metal] ENA internet TCP/HTTP verified: DNS + GET checkip.amazonaws.com via VPC gateway echoed the instance public IP"
-    elif [[ "${REQUIRE_ENA_HTTP:-1}" == 1 ]]; then
-      echo "[aws-metal] FAILED: ENA internet-routed HTTP exchange not verified" >&2; exit 1
+    else
+      echo "[aws-metal] ENA internet-routed HTTP exchange line not in console window (scrolled); the [verdict] check below decides"
     fi
     # End-of-run verdict line (stats::print_verdicts) survives console scroll.
     # Default: require ENA IMDS+internet HTTP and IOMMU attachment with a
