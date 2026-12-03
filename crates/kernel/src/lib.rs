@@ -420,8 +420,18 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     assert!(pci_count > 0, "expected PCIe devices on q35/bare-metal");
     // Legacy-BIOS Nitro .metal firmware leaves the ENA BAR0 unassigned: size it and
     // place it inside the upstream bridge window (like Linux's resource assignment).
+    // The same holds for hot-attached EBS NVMe data volumes (e.g. the workload rootfs).
+    let mut used = [(0u64, 0u64); hal::pci::MAX_PCI_DEVICES];
+    let mut nused = 0;
+    for d in &pci_devs[..pci_count] {
+        if d.bar0 != 0 {
+            let (_, size) = hal::pci::probe_bar(d, 0);
+            used[nused] = (d.bar0, d.bar0 + size.max(1) - 1);
+            nused += 1;
+        }
+    }
     for d in pci_devs[..pci_count].iter_mut() {
-        if !d.is_aws_ena() || d.bar0 != 0 {
+        if !(d.is_aws_ena() || d.is_nvme()) || d.bar0 != 0 {
             continue;
         }
         let mut br = [hal::pci::PciBridge {
@@ -451,11 +461,38 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         }
         for i in 0..6 {
             let (raw, size) = hal::pci::probe_bar(d, i);
-            kprintln!("[pci] ENA BAR{} raw={:#x} size={:#x}", i, raw, size);
+            kprintln!(
+                "[pci] {:02x}:{:02x} BAR{} raw={:#x} size={:#x}",
+                d.bus,
+                d.dev,
+                i,
+                raw,
+                size
+            );
         }
-        match hal::pci::assign_unassigned_bar0(d, &br[..nb]) {
-            Ok(a) => kprintln!("[pci] ENA BAR0 assigned at {:#x}", a),
-            Err(e) => kprintln!("[pci] ENA BAR0 assignment FAILED: {}", e),
+        match hal::pci::assign_unassigned_bar0(d, &br[..nb], &used[..nused]) {
+            Ok(a) => {
+                let (_, size) = hal::pci::probe_bar(d, 0);
+                if nused < used.len() {
+                    used[nused] = (a, a + size.max(1) - 1);
+                    nused += 1;
+                }
+                kprintln!(
+                    "[pci] {:02x}:{:02x}.{} BAR0 assigned at {:#x} (size {:#x})",
+                    d.bus,
+                    d.dev,
+                    d.func,
+                    a,
+                    size
+                );
+            }
+            Err(e) => kprintln!(
+                "[pci] {:02x}:{:02x}.{} BAR0 assignment FAILED: {}",
+                d.bus,
+                d.dev,
+                d.func,
+                e
+            ),
         }
     }
     let mut nvme_found = false;

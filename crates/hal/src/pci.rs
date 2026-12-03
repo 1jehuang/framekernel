@@ -384,6 +384,7 @@ pub fn bridges(out: &mut [PciBridge]) -> usize {
 pub fn assign_unassigned_bar0(
     d: &mut PciDevice,
     bridges: &[PciBridge],
+    used: &[(u64, u64)],
 ) -> Result<u64, &'static str> {
     if d.bar0 != 0 {
         return Ok(d.bar0);
@@ -405,13 +406,35 @@ pub fn assign_unassigned_bar0(
         (_, Some(p), None) if prefetch => p,
         _ => return Err("upstream bridge has no usable window"),
     };
-    let addr = (win.0 + size - 1) & !(size - 1);
+    let addr = place_bar(win, size, used).ok_or("BAR0 does not fit upstream window")?;
     if addr + size - 1 > win.1 || (!is64 && addr + size > 1 << 32) {
         return Err("BAR0 does not fit upstream window");
     }
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     x86_64::assign_bar(d, 0, addr);
     Ok(addr)
+}
+
+/// Lowest `size`-aligned address in inclusive window `win` whose range
+/// `[addr, addr + size)` overlaps none of the inclusive `used` ranges.
+pub fn place_bar(win: (u64, u64), size: u64, used: &[(u64, u64)]) -> Option<u64> {
+    if size == 0 || !size.is_power_of_two() {
+        return None;
+    }
+    let mut addr = win.0.checked_add(size - 1)? & !(size - 1);
+    'retry: loop {
+        let end = addr.checked_add(size - 1)?;
+        if end > win.1 {
+            return None;
+        }
+        for &(s, e) in used {
+            if s <= end && addr <= e {
+                addr = e.checked_add(size)? & !(size - 1);
+                continue 'retry;
+            }
+        }
+        return Some(addr);
+    }
 }
 
 /// Enumerate PCI devices on buses 0..=7 into `out`, returning the number of devices found.
@@ -430,6 +453,16 @@ pub fn enumerate(out: &mut [PciDevice; MAX_PCI_DEVICES]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn place_bar_skips_used_ranges() {
+        let win = (0xa000_0000, 0xa00f_ffff);
+        assert_eq!(place_bar(win, 0x4000, &[]), Some(0xa000_0000));
+        let used = [(0xa000_0000, 0xa000_3fff), (0xa000_4000, 0xa000_5fff)];
+        assert_eq!(place_bar(win, 0x4000, &used), Some(0xa000_8000));
+        assert_eq!(place_bar((0xa000_0000, 0xa000_3fff), 0x4000, &used), None);
+        assert_eq!(place_bar(win, 0x3000, &[]), None);
+    }
 
     #[test]
     fn pci_device_classification() {
