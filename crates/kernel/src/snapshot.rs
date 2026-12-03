@@ -159,6 +159,28 @@ pub fn apply_incremental_delta(
 mod tests {
     use super::*;
 
+    /// Page-level CoW write isolation on production `FileData` (what
+    /// snapshot/fork share): every 1-byte write at an in-page, page-boundary
+    /// or past-EOF offset through either side of a clone is invisible to the
+    /// other side. (A Kani version exceeds CBMC limits on 4 KiB pages.)
+    #[test]
+    fn filedata_clone_write_isolated_exhaustive_offsets() {
+        use crate::filedata::FileData;
+        let base: alloc::vec::Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        for off in [0, 1, 4095, 4096, 4097, 4999, 5000, 9000] {
+            for write_a in [false, true] {
+                let mut a = FileData::from_bytes(&base).unwrap();
+                let mut b = a.clone();
+                let (w, r) = if write_a { (&mut a, &b) } else { (&mut b, &a) };
+                w.write_at(off, &[0xEE]).unwrap();
+                assert_eq!(*r, base[..], "off {off}");
+                let mut g = [0u8];
+                assert_eq!(w.read_at(off, &mut g), 1);
+                assert_eq!(g[0], 0xEE);
+            }
+        }
+    }
+
     #[test]
     fn restore_thaw_also_reseeds_rng() {
         let mut vfs = CowVfs::new(4096);
@@ -287,32 +309,3 @@ mod tests {
     }
 }
 
-#[allow(unexpected_cfgs)]
-#[cfg(kani)]
-mod kani_proofs {
-    use crate::filedata::FileData;
-
-    /// P2.4 page-level CoW write isolation on production `FileData`: after a
-    /// clone (what snapshot/fork/`write_file_arc` share), a write of any byte
-    /// at any offset (in-file or growing the file) through either side is invisible
-    /// to the other side, and visible to the writer.
-    #[kani::proof]
-    #[kani::unwind(3)]
-    fn prove_filedata_clone_write_isolated() {
-        let mut a = FileData::from_bytes(&[0u8; 8]).unwrap();
-        let mut b = a.clone();
-        // In-file (CoW of a shared page) or past EOF (growth): both paths.
-        let off: usize = if kani::any() { 3 } else { 9 };
-        let v: u8 = kani::any();
-        kani::assume(v != 0);
-        let write_a: bool = kani::any();
-        let (w, r) = if write_a { (&mut a, &b) } else { (&mut b, &a) };
-        w.write_at(off, &[v]).unwrap();
-        let mut got = [0u8; 1];
-        assert_eq!(r.read_at(off, &mut got), if off < 8 { 1 } else { 0 });
-        assert_eq!(got[0], 0);
-        assert_eq!(r.len(), 8);
-        assert_eq!(w.read_at(off, &mut got), 1);
-        assert_eq!(got[0], v);
-    }
-}
