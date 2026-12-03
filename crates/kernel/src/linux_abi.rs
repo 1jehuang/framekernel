@@ -1590,7 +1590,10 @@ impl ProcessContext {
             SYS_PWRITE64 => self.sys_pwrite64(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_READV => self.sys_readv(args.a1, args.a2, args.a3),
             SYS_WRITEV => self.sys_writev(args.a1, args.a2, args.a3),
-            SYS_ACCESS => self.sys_access(args.a1),
+            SYS_ACCESS => match argcheck::access_args(args.a2, 0) {
+                Ok(()) => self.sys_access(args.a1),
+                Err(e) => e,
+            },
             SYS_PIPE => self.sys_pipe2(args.a1, 0),
             SYS_SELECT | SYS_PSELECT6 => self.sys_select(args.a1, args.a2, args.a3, args.a4),
             SYS_PPOLL => self.sys_poll(args.a1, args.a2),
@@ -1780,7 +1783,14 @@ impl ProcessContext {
             SYS_NEWFSTATAT => self.sys_newfstatat(args.a1 as i64, args.a2, args.a3),
             SYS_UNLINKAT => self.sys_unlinkat(args.a1 as i64, args.a2, args.a3),
             SYS_READLINKAT => self.sys_readlinkat(args.a2, args.a3, args.a4 as usize),
-            SYS_FACCESSAT | SYS_FACCESSAT2 => self.sys_access(args.a2),
+            SYS_FACCESSAT | SYS_FACCESSAT2 => {
+                // faccessat (269) has no flags argument; faccessat2 does.
+                let flags = if args.nr == SYS_FACCESSAT2 { args.a4 } else { 0 };
+                match argcheck::access_args(args.a3, flags) {
+                    Ok(()) => self.sys_access(args.a2),
+                    Err(e) => e,
+                }
+            }
             SYS_CLOSE_RANGE => self.sys_close_range(args.a1 as usize, args.a2 as usize),
             SYS_UNSHARE => self.sys_unshare(args.a1),
             SYS_PIPE2 => self.sys_pipe2(args.a1, args.a2),
@@ -1791,7 +1801,10 @@ impl ProcessContext {
                 args.a4,
                 if args.nr == SYS_RENAMEAT2 { args.a5 } else { 0 },
             ),
-            SYS_GETRANDOM => self.sys_getrandom(args.a1, args.a2),
+            SYS_GETRANDOM => match argcheck::getrandom_flags(args.a3) {
+                Ok(()) => self.sys_getrandom(args.a1, args.a2),
+                Err(e) => e,
+            },
             _ => -ENOSYS,
         };
         if ret == -EPIPE {
@@ -2385,6 +2398,9 @@ impl ProcessContext {
         let Some(rounded_len) = len.checked_add(PAGE_SIZE - 1).map(|n| n & !(PAGE_SIZE - 1)) else {
             return -ENOMEM;
         };
+        if let Err(e) = argcheck::mmap_type(flags) {
+            return e;
+        }
         let fixed = flags & MAP_FIXED != 0;
         #[cfg(feature = "jcode-workload")]
         if fixed
@@ -2412,6 +2428,11 @@ impl ProcessContext {
         // The CoW VFS cannot yet keep writable shared file mappings coherent.
         // Reject the request rather than acknowledge writes that will be lost.
         if !is_anon && flags & 1 != 0 && prot & 2 != 0 {
+            // do_mmap: a writable shared map of a file not open for write is
+            // EACCES, checked before the filesystem's mmap op.
+            if let Some(Some(FdEntry::File { writable: false, .. })) = self.fds.get(fd as usize) {
+                return -13;
+            }
             return -19; // ENODEV: this filesystem cannot map the file this way
         }
         let (file_data, file_path) = if !is_anon {
@@ -2756,7 +2777,10 @@ impl ProcessContext {
     }
 
     fn sys_writev(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
-        let count = (iovcnt as usize).min(64);
+        let count = match argcheck::iovcnt(iovcnt) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
         let mut total = 0i64;
         for i in 0..count {
             let mut iov = [0u8; 16];
@@ -3234,7 +3258,10 @@ impl ProcessContext {
     }
 
     fn sys_readv(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
-        let count = (iovcnt as usize).min(64);
+        let count = match argcheck::iovcnt(iovcnt) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
         // Linux imports the whole iovec array before reading anything, so a
         // bad array is EFAULT with no data consumed.
         let mut iovs = alloc::vec![0u8; count * 16];
@@ -4110,6 +4137,9 @@ impl ProcessContext {
         let Some(Some(FdEntry::File { path, .. })) = self.fds.get(fd) else {
             return -EBADF;
         };
+        if let Err(e) = argcheck::file_pos(offset) {
+            return e;
+        }
         let data = match self.file_data("/", path) {
             Ok(d) => d,
             Err(e) => return e.to_errno(),
@@ -4130,6 +4160,9 @@ impl ProcessContext {
         };
         if !writable {
             return -EBADF;
+        }
+        if let Err(e) = argcheck::file_pos(offset) {
+            return e;
         }
         let len = (count as usize).min(64 * 1024);
         let mut kbuf = alloc::vec![0u8; len];
@@ -4261,8 +4294,8 @@ impl ProcessContext {
     }
 
     fn sys_socketpair(&mut self, domain: u64, kind: u64, protocol: u64, ptr: u64) -> i64 {
-        if domain != 1 {
-            return -97;
+        if let Err(e) = argcheck::socketpair_domain(domain) {
+            return e;
         }
         if protocol != 0 {
             return -93;
@@ -4803,15 +4836,16 @@ fn truncated_slot(fds: &[Option<FdEntry>]) -> bool {
     fds.iter().all(|s| s.is_some())
 }
 
+pub(crate) mod argcheck;
 mod inet_sys;
 mod tasks;
 mod unix_sys;
 pub(crate) use inet_sys::attach_external as attach_external_nic;
 pub(crate) use inet_sys::external_dns;
 pub(crate) use inet_sys::nic_poll_arms;
+pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
 pub(crate) use tasks::{idle_spins, idle_wakes};
 pub use tasks::{preempt_hook, sched_counters};
-pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
 
 /// The process running on each CPU (SMP: indexed by `hal::percpu::cpu_id`).
 static CURRENT_PROCS: [SpinLock<Option<ProcessContext>>; hal::percpu::MAX_CPUS] =

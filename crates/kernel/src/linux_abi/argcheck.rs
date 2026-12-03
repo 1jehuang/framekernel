@@ -1,0 +1,126 @@
+//! Linux-exact argument validation for syscalls whose checks run before any
+//! side effect. Each returns `Err(-errno)` exactly where Linux rejects the
+//! call (see the cited kernel function), so callers return it unchanged.
+
+const EINVAL: i64 = 22;
+const EOPNOTSUPP: i64 = 95;
+const EAFNOSUPPORT: i64 = 97;
+
+/// `UIO_MAXIOV`.
+pub const UIO_MAXIOV: u64 = 1024;
+
+/// `import_iovec`: `nr_segs` is an `unsigned long` from an `int`, so a
+/// negative count is huge; anything above UIO_MAXIOV is EINVAL.
+pub const fn iovcnt(iovcnt: u64) -> Result<usize, i64> {
+    if iovcnt > UIO_MAXIOV {
+        Err(-EINVAL)
+    } else {
+        Ok(iovcnt as usize)
+    }
+}
+
+/// `getrandom(2)`: GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE, and
+/// INSECURE together with RANDOM is EINVAL.
+pub const fn getrandom_flags(flags: u64) -> Result<(), i64> {
+    const GRND_NONBLOCK: u64 = 1;
+    const GRND_RANDOM: u64 = 2;
+    const GRND_INSECURE: u64 = 4;
+    if flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) != 0
+        || flags & (GRND_RANDOM | GRND_INSECURE) == (GRND_RANDOM | GRND_INSECURE)
+    {
+        Err(-EINVAL)
+    } else {
+        Ok(())
+    }
+}
+
+/// `do_faccessat`: mode beyond S_IRWXO (7) and flags beyond
+/// AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH are EINVAL.
+pub const fn access_args(mode: u64, flags: u64) -> Result<(), i64> {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_EACCESS: u64 = 0x200;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    if mode & !7 != 0 || flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        Err(-EINVAL)
+    } else {
+        Ok(())
+    }
+}
+
+/// `__sys_socketpair` domain check: AF_UNIX is the only family with a
+/// `socketpair` op here. Families that exist but lack the op (AF_INET,
+/// AF_INET6, AF_NETLINK, AF_PACKET) fail in `sock_no_socketpair` with
+/// EOPNOTSUPP; unknown families fail in `__sock_create` with EAFNOSUPPORT.
+pub const fn socketpair_domain(domain: u64) -> Result<(), i64> {
+    const AF_UNIX: u64 = 1;
+    match domain {
+        AF_UNIX => Ok(()),
+        2 | 10 | 16 | 17 => Err(-EOPNOTSUPP),
+        _ => Err(-EAFNOSUPPORT),
+    }
+}
+
+/// `do_mmap` map type: MAP_SHARED (1), MAP_PRIVATE (2) or
+/// MAP_SHARED_VALIDATE (3); none of them is EINVAL.
+pub const fn mmap_type(flags: u64) -> Result<(), i64> {
+    if flags & 3 == 0 { Err(-EINVAL) } else { Ok(()) }
+}
+
+/// `ksys_pread64`/`ksys_pwrite64`: a negative `loff_t` is EINVAL (after
+/// the fd checks).
+pub const fn file_pos(pos: u64) -> Result<(), i64> {
+    if (pos as i64) < 0 { Err(-EINVAL) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_file_pos_is_einval() {
+        assert_eq!(file_pos(0), Ok(()));
+        assert_eq!(file_pos(i64::MAX as u64), Ok(()));
+        assert_eq!(file_pos(-1i64 as u64), Err(-EINVAL));
+    }
+
+    #[test]
+    fn iovcnt_matches_import_iovec() {
+        assert_eq!(iovcnt(0), Ok(0));
+        assert_eq!(iovcnt(1024), Ok(1024));
+        assert_eq!(iovcnt(1025), Err(-EINVAL));
+        assert_eq!(iovcnt(-1i64 as u64), Err(-EINVAL));
+    }
+
+    #[test]
+    fn getrandom_flags_match_linux() {
+        for ok in [0, 1, 2, 3, 4, 5] {
+            assert_eq!(getrandom_flags(ok), Ok(()), "{ok}");
+        }
+        assert_eq!(getrandom_flags(6), Err(-EINVAL));
+        assert_eq!(getrandom_flags(0x40), Err(-EINVAL));
+    }
+
+    #[test]
+    fn access_args_match_do_faccessat() {
+        assert_eq!(access_args(7, 0), Ok(()));
+        assert_eq!(access_args(0x40, 0), Err(-EINVAL));
+        assert_eq!(access_args(0, 0x200 | 0x100 | 0x1000), Ok(()));
+        assert_eq!(access_args(0, 0x800), Err(-EINVAL));
+    }
+
+    #[test]
+    fn socketpair_domains() {
+        assert_eq!(socketpair_domain(1), Ok(()));
+        assert_eq!(socketpair_domain(2), Err(-EOPNOTSUPP));
+        assert_eq!(socketpair_domain(10), Err(-EOPNOTSUPP));
+        assert_eq!(socketpair_domain(1234), Err(-EAFNOSUPPORT));
+    }
+
+    #[test]
+    fn mmap_needs_a_map_type() {
+        assert_eq!(mmap_type(0x20), Err(-EINVAL));
+        assert_eq!(mmap_type(0x22), Ok(()));
+        assert_eq!(mmap_type(0x21), Ok(()));
+        assert_eq!(mmap_type(0x03), Ok(()));
+    }
+}

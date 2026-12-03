@@ -18,7 +18,6 @@ fork01	# 505: waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 42 
 clone01	# 529: c > 0 (errno=38)
 execve01	# 559: waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 77 (errno=11)
 kill01	# 610: (errno = 0, (kill(999999, 15)) == -1 && errno == (3)) (errno=0)
-mmap01	# 631: (errno = 0, ((long)mmap(((void *)0), 4096, 0x1, 0x20, -1, 0)) == -1 && errno == (22)) (errno=0)
 mmap_shared	# 652: m != MAP_FAILED (errno=19)
 mmap_fixed_noreplace	# 671: (errno = 0, ((long)mmap(p + 4096, 4096, 0x1, 0x02 | 0x20 | 0x100000, -1, 0)) == -1 && errno == (17)) (
 mprotect01	# killed by signal 11
@@ -28,9 +27,5 @@ sigchld_ign	# 802: waitpid(c, &st, 0) == -1 && errno == ECHILD (errno=0)
 sigaltstack01	# 807: sigaltstack(&ss, &old) == 0 && (old.ss_flags & SS_DISABLE) (errno=11)
 sigsuspend01	# 826: (errno = 0, (sigsuspend(&wait)) == -1 && errno == (4)) (errno=38)
 prctl01	# 855: prctl(PR_GET_NAME, n) == 0 && !strcmp(n, "ltp-name") (errno=11)
-getrandom01	# 873: (errno = 0, (getrandom(a, 8, 0x40)) == -1 && errno == (22)) (errno=0)
-socketpair01	# 927: (errno = 0, (socketpair(2, SOCK_STREAM, 0, sv)) == -1 && errno == (95)) (errno=97)
 chdir01	# 1001: (errno = 0, (chdir(f)) == -1 && errno == (20)) (errno=2)
-rw_iov	# 1035: (errno = 0, (writev(fd, v, -1)) == -1 && errno == (22)) (errno=0)
-access01	# 1052: (errno = 0, (access(p, 0x40)) == -1 && errno == (22)) (errno=0)
 proc_self	# 1064: atoi(buf) == getpid() (errno=11)
