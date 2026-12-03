@@ -92,7 +92,11 @@ pub fn read(century_reg: u8) -> Option<RtcTime> {
             day: cmos(0x07),
             month: cmos(0x08),
             year: cmos(0x09),
-            century: if century_reg != 0 { cmos(century_reg) } else { 0 },
+            century: if century_reg != 0 {
+                cmos(century_reg)
+            } else {
+                0
+            },
             status_b: cmos(0x0b),
         })
     };
@@ -133,7 +137,14 @@ mod tests {
         let t = decode(raw(0x59, 0x22, 0x08, 0x03, 0x12, 0x26, 0x20, 0x02));
         assert_eq!(
             t,
-            RtcTime { year: 2026, month: 12, day: 3, hour: 8, min: 22, sec: 59 }
+            RtcTime {
+                year: 2026,
+                month: 12,
+                day: 3,
+                hour: 8,
+                min: 22,
+                sec: 59
+            }
         );
     }
 

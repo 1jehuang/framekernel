@@ -35,7 +35,10 @@ pub fn base_of(id: u64) -> Option<Base> {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_REALTIME_ALARM | CLOCK_TAI => {
             Some(Base::Real)
         }
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME
+        CLOCK_MONOTONIC
+        | CLOCK_MONOTONIC_RAW
+        | CLOCK_MONOTONIC_COARSE
+        | CLOCK_BOOTTIME
         | CLOCK_BOOTTIME_ALARM => Some(Base::Mono),
         CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => Some(Base::Cpu),
         _ => None,
@@ -183,7 +186,13 @@ mod tests {
 
     #[test]
     fn mult_shift_tracks_exact_division_and_is_monotonic() {
-        for hz in [1_000_000u64, 2_100_000_000, 2_999_999_999, 3_700_000_000, 5_000_000_000] {
+        for hz in [
+            1_000_000u64,
+            2_100_000_000,
+            2_999_999_999,
+            3_700_000_000,
+            5_000_000_000,
+        ] {
             let p = ClockParams::new(hz, 1_000, 7, 0);
             assert!(p.mult > 0);
             let mut last = 0;
@@ -191,7 +200,10 @@ mod tests {
                 let ns = p.mono_ns(1_000 + dt);
                 let exact = 7 + (dt as u128 * 1_000_000_000 / hz as u128) as u64;
                 // Linux-style mult/shift error: < 1 ppm plus 1 ns rounding.
-                assert!(ns.abs_diff(exact) <= exact / 1_000_000 + 1, "hz={hz} dt={dt}");
+                assert!(
+                    ns.abs_diff(exact) <= exact / 1_000_000 + 1,
+                    "hz={hz} dt={dt}"
+                );
                 assert!(ns >= last);
                 last = ns;
             }
