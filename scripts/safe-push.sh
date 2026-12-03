@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Safe plumbing push for the shared checkout.
+# Builds a commit on top of the CURRENT origin/main that changes ONLY the
+# listed paths (taken from the working tree), shows the diff stat, and pushes.
+# Never touches HEAD, the shared index, or other files.
+#
+# usage: scripts/safe-push.sh -m "message" path [path...]
+#        add --dry-run to build and show the commit without pushing.
+#        --since REV  (REQUIRED) the origin rev your edits started from. For
+#        any listed path that origin changed after REV, your edits are
+#        3-way merged (git merge-file) onto origin's current version instead
+#        of overwriting it. Conflicts abort the push.
+#        --allow-delete  permit removing files or >200 lines from one file.
+set -euo pipefail
+msg=""; dry=0; allowdel=0; since=""; paths=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -m) msg="$2"; shift 2 ;;
+    --dry-run) dry=1; shift ;;
+    --since) since="$2"; shift 2 ;;
+    --allow-delete) allowdel=1; shift ;;
+    *) paths+=("$1"); shift ;;
+  esac
+done
+[ -n "$msg" ] && [ -n "$since" ] && [ ${#paths[@]} -gt 0 ] || { echo "usage: $0 -m msg --since REV [--dry-run] path..." >&2; exit 2; }
+since=$(git rev-parse --verify "$since^{commit}")
+cd "$(git rev-parse --show-toplevel)"
+for attempt in 1 2 3; do
+  git fetch -q origin main
+  base=$(git rev-parse origin/main)
+  idx=$(mktemp); trap 'rm -f "$idx"' EXIT
+  GIT_INDEX_FILE=$idx git read-tree "$base"
+  tmpd=$(mktemp -d)
+  for p in "${paths[@]}"; do
+    if [ ! -e "$p" ]; then
+      [ $allowdel = 1 ] || { echo "REFUSING: $p missing in worktree (stale tree?). Pass --allow-delete if intended."; exit 1; }
+      GIT_INDEX_FILE=$idx git update-index --force-remove -- "$p"; continue; fi
+    if git cat-file -e "$since:$p" 2>/dev/null && git cat-file -e "$base:$p" 2>/dev/null \
+       && [ "$(git rev-parse "$since:$p")" != "$(git rev-parse "$base:$p")" ]; then
+      # origin moved this file since you started: merge, don't overwrite.
+      git show "$since:$p" > "$tmpd/base"; git show "$base:$p" > "$tmpd/theirs"; cp "$p" "$tmpd/ours"
+      if ! git merge-file -q "$tmpd/ours" "$tmpd/base" "$tmpd/theirs"; then
+        echo "REFUSING: $p conflicts with origin changes since $since. Merge by hand."; exit 1; fi
+      blob=$(git hash-object -w "$tmpd/ours")
+      mode=$(git ls-tree "$base" -- "$p" | awk '{print $1}')
+      GIT_INDEX_FILE=$idx git update-index --add --cacheinfo "$mode,$blob,$p"
+      echo "merged $p onto origin (changed since $since)"
+    else
+      GIT_INDEX_FILE=$idx git update-index --add -- "$p"
+    fi
+  done
+  tree=$(GIT_INDEX_FILE=$idx git write-tree)
+  changed=$(git diff --name-only "$base" "$tree")
+  [ -n "$changed" ] || { echo "nothing to commit vs origin/main"; exit 0; }
+  # Every changed path must be one the caller listed.
+  bad=$(comm -23 <(echo "$changed" | sort) <(printf '%s\n' "${paths[@]}" | sort) || true)
+  [ -z "$bad" ] || { echo "REFUSING: unexpected paths changed:"; echo "$bad"; exit 1; }
+  echo "== diff --stat origin/main ($base) vs new tree:"
+  git diff --stat "$base" "$tree"
+  dels=$(git diff --numstat "$base" "$tree" | awk '$2>200{print $3" (-"$2")"}')
+  [ -z "$dels" ] || [ $allowdel = 1 ] || { echo "REFUSING: >200 deleted lines in: $dels (pass --allow-delete if intended)"; exit 1; }
+  c=$(git commit-tree "$tree" -p "$base" -m "$msg")
+  echo "commit $c"
+  [ $dry = 1 ] && { echo "dry run, not pushed"; exit 0; }
+  if git push -q origin "$c:refs/heads/main"; then echo "pushed $c"; exit 0; fi
+  echo "push raced, retrying on new origin/main"
+done
+echo "push failed 3 times" >&2; exit 1
