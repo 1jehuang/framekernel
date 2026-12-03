@@ -281,10 +281,28 @@ static int snapshot_accept(void) {
 static pthread_mutex_t st_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t st_cv = PTHREAD_COND_INITIALIZER;
 static int st_go, st_waiting, st_out;
+static volatile sig_atomic_t st_hits;
+static volatile long st_hit_tid;
+static long st_worker_tid;
+
+static void st_usr1(int sig) {
+    (void)sig;
+    st_hit_tid = syscall(SYS_gettid);
+    st_hits++;
+}
+
+/* tgkill(getpid(), worker tid): must land on this process's own worker. */
+static int st_signal_worker(void) {
+    int before = st_hits;
+    if (syscall(SYS_tgkill, getpid(), st_worker_tid, SIGUSR1) != 0) return 0;
+    for (long t = 0; st_hits == before && t < 10000000; t++) sched_yield();
+    return st_hits == before + 1 && st_hit_tid == st_worker_tid;
+}
 
 static void *st_worker(void *arg) {
     (void)arg;
     pthread_mutex_lock(&st_mu);
+    st_worker_tid = syscall(SYS_gettid);
     st_waiting = 1;
     while (!st_go) pthread_cond_wait(&st_cv, &st_mu);
     st_out = st_go * 2;
@@ -304,6 +322,9 @@ static int snapshot_threads_accept(void) {
     int sc = open("/proc/rk/snapshot", O_RDONLY);
     CHECK(sc >= 0);
     pthread_t w;
+    CHECK(signal(SIGUSR1, st_usr1) != SIG_ERR);
+    pid_t me = getpid();
+    CHECK(me == syscall(SYS_gettid));
     CHECK(pthread_create(&w, NULL, st_worker, NULL) == 0);
     for (;;) { /* the worker holds the mutex until it sleeps in the cond */
         pthread_mutex_lock(&st_mu);
@@ -313,7 +334,12 @@ static int snapshot_threads_accept(void) {
         sched_yield();
     }
     long id = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
-    if (id == 0) _exit(st_release(w, 21) == 42 ? 42 : 1); /* a clone */
+    if (id == 0) { /* a clone: same pid/tids as frozen (its own namespace) */
+        int bad = getpid() != me || syscall(SYS_gettid) != me;
+        bad |= !st_signal_worker() << 1; /* hits its own worker only */
+        bad |= (st_release(w, 21) != 42) << 2;
+        _exit(bad ? 100 + bad : 42);
+    }
     CHECK(id > 0);
     long c[2];
     int st;
@@ -323,7 +349,11 @@ static int snapshot_threads_accept(void) {
         if (WEXITSTATUS(st) != 42) fprintf(stderr, "thread clone exit %d\n", WEXITSTATUS(st));
         CHECK(WEXITSTATUS(st) == 42);
     }
+    CHECK(st_hits == 0);           /* the clones' tgkills never reached it */
+    CHECK(st_worker_tid != me && st_worker_tid != c[0] && st_worker_tid != c[1]);
+    CHECK(st_signal_worker());     /* the parent's "same" tid is its own worker */
     CHECK(st_release(w, 5) == 10); /* the parent's own worker is untouched */
+    signal(SIGUSR1, SIG_DFL);
     CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
     close(sc);
     return 0;

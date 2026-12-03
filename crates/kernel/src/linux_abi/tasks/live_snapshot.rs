@@ -73,6 +73,7 @@ pub(in crate::linux_abi) fn freeze() -> SyscallAction {
     // live in the frozen memory (pthread structs, robust/PI futex words).
     tmpl.threads = cur.threads.clone();
     tmpl.active_tid = cur.active_tid;
+    tmpl.vpid = cur.vpid;
     tmpl.active_clear_tid = cur.active_clear_tid;
     tmpl.runnable = cur.runnable.clone();
     tmpl.futex_parked = cur.futex_parked.clone();
@@ -131,6 +132,8 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     let frozen_for = now_ns().saturating_sub(snap.frozen_mono_ns);
     child.threads = snap.proc.threads.clone();
     child.active_tid = snap.proc.active_tid;
+    // Per-clone pid namespace: it keeps seeing the frozen pid and tids.
+    child.vpid = snap.proc.vpid;
     child.active_clear_tid = snap.proc.active_clear_tid;
     child.runnable = snap.proc.runnable.clone();
     child.futex_parked = snap.proc.futex_parked.clone();

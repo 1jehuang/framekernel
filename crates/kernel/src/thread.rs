@@ -66,6 +66,20 @@ impl ThreadTable {
         tid
     }
 
+    /// Register a thread under a caller-allocated, globally unique `tid`.
+    pub fn spawn_thread_as(&mut self, tid: Tid, user_rsp: u64, fs_base: u64) -> Tid {
+        self.threads.insert(
+            tid,
+            ThreadEntry {
+                tid,
+                user_rsp,
+                fs_base,
+                state: ThreadState::Runnable,
+            },
+        );
+        tid
+    }
+
     /// Block `tid` on `uaddr` if `observed == expected`.
     pub fn futex_wait(
         &mut self,

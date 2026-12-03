@@ -699,6 +699,7 @@ pub(super) fn exec_replace(
     old.close_all_fds();
     new.task.parent = old.task.parent;
     new.task.ns = old.task.ns;
+    new.vpid = old.vpid;
     new.rlimits = old.rlimits;
     new.real_timer = old.real_timer;
     new.mono_lag = old.mono_lag;

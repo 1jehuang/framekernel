@@ -341,6 +341,12 @@ pub struct ProcessContext {
     fd_cloexec: [bool; MAX_FDS],
     vmas: Vec<Vma>,
     active_tid: u64,
+    /// The pid this process sees for itself (`getpid`, self `kill`/`tgkill`):
+    /// its global `pid`, except in a snapshot clone, which keeps the frozen
+    /// process's pid and thread ids (a per-clone pid namespace). Global pids
+    /// and tids stay unique; tids only ever resolve inside their own thread
+    /// group, so a clone's virtual ids never reach another process.
+    pub(crate) vpid: i64,
     active_clear_tid: u64,
     runnable: VecDeque<SavedThread>,
     /// Sibling threads parked in an untimed `FUTEX_WAIT`, keyed by uaddr.
@@ -698,6 +704,7 @@ impl ProcessContext {
             fd_cloexec: [false; MAX_FDS],
             vmas: Vec::new(),
             active_tid: pid as u64,
+            vpid: pid,
             active_clear_tid: 0,
             runnable: VecDeque::new(),
             futex_parked: Vec::new(),
@@ -1091,7 +1098,7 @@ impl ProcessContext {
                     result
                 }
             }
-            SYS_GETPID => self.pid,
+            SYS_GETPID => self.vpid,
             // Linux: the caller's thread id (== pid only for the leader).
             SYS_GETTID | SYS_SET_TID_ADDRESS => self.active_tid as i64,
             SYS_SOCKETPAIR => self.sys_socketpair(args.a1, args.a2, args.a3, args.a4),
@@ -2079,7 +2086,8 @@ impl ProcessContext {
     fn sys_clone(&mut self, flags: u64, child_stack: u64, tls: u64) -> i64 {
         const CLONE_THREAD: u64 = 0x0001_0000;
         if (flags & CLONE_THREAD) != 0 {
-            return self.threads.spawn_thread(child_stack, tls) as i64;
+            let tid = tasks::alloc_pid() as u64;
+            return self.threads.spawn_thread_as(tid, child_stack, tls) as i64;
         }
         -ENOSYS
     }
@@ -2316,7 +2324,7 @@ impl ProcessContext {
     /// sandbox runs as root in its user namespace, so raising `rlim_max` is
     /// allowed; `cur > max` is `EINVAL`, other pids are `ESRCH`.
     fn sys_prlimit64(&mut self, pid: u64, resource: u64, new_ptr: u64, old_ptr: u64) -> i64 {
-        if pid != 0 && pid != self.pid as u64 {
+        if pid != 0 && pid != self.pid as u64 && pid != self.vpid as u64 {
             return -3; // ESRCH
         }
         let r = resource as usize;
@@ -3538,8 +3546,11 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         }
     }
     if args.nr == SYS_KILL && (args.a1 as i64) > 0 {
-        let me = CURRENT_PROC.lock().as_ref().map_or(0, |p| p.pid);
-        if args.a1 as i64 != me && (0..=64).contains(&args.a2) {
+        let (me, vme) = CURRENT_PROC
+            .lock()
+            .as_ref()
+            .map_or((0, 0), |p| (p.pid, p.vpid));
+        if args.a1 as i64 != me && args.a1 as i64 != vme && (0..=64).contains(&args.a2) {
             if let Some(r) = tasks::kill_other(args.a1 as i64, args.a2) {
                 return SyscallAction::Return(r);
             }
@@ -3979,14 +3990,15 @@ fn signal_target(proc: &ProcessContext, args: &SyscallArgs) -> Option<(u64, Opti
     let (sig, tid) = match args.nr {
         SYS_KILL => {
             let target = args.a1 as i64 as i32;
-            if !(target == 0 || target as i64 == proc.pid) {
+            if !(target == 0 || target as i64 == proc.pid || target as i64 == proc.vpid) {
                 return None;
             }
             (args.a2, None)
         }
         SYS_TKILL => (args.a2, Some(args.a1)),
         _ => {
-            if args.a1 as i64 as i32 as i64 != proc.pid {
+            let tgid = args.a1 as i64 as i32 as i64;
+            if tgid != proc.pid && tgid != proc.vpid {
                 return None;
             }
             (args.a3, Some(args.a2))
@@ -4356,7 +4368,10 @@ fn queue_clone_thread(
         let Some(proc) = guard.as_mut() else {
             return SyscallAction::Return(-ENOSYS);
         };
-        let tid = proc.threads.spawn_thread(child_stack, tls);
+        // Globally unique: a tid never equals another process's pid.
+        let tid = proc
+            .threads
+            .spawn_thread_as(tasks::alloc_pid() as u64, child_stack, tls);
         proc.runnable.push_back(SavedThread {
             tid,
             wait_deadline: None,
