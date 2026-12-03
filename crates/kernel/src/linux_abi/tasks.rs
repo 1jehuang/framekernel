@@ -405,7 +405,9 @@ fn pick(s: &mut Sched) -> i64 {
                 // so short sleeps stay precise. Not tenant CPU usage.
                 let t0 = hal::rng::rdtsc();
                 while now_ns() < d {
-                    if d - now_ns() <= IDLE_SPIN_NS || !hal::trap::idle_until_interrupt() {
+                    if d.saturating_sub(now_ns()) <= IDLE_SPIN_NS
+                        || !hal::trap::idle_until_interrupt()
+                    {
                         core::hint::spin_loop();
                         IDLE_SPINS.fetch_add(1, Ordering::Relaxed);
                     } else {
