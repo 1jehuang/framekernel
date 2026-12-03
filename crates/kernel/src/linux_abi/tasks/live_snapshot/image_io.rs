@@ -667,8 +667,44 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     img.procs[0].blobs.push(objs.finish());
     img.procs[0].blobs.push(zombies_blob(&snap.zombies));
     drop(snaps);
+    report_breakdown(&img);
     let (key, tenant) = seal_key();
     Ok(snapshot_seal::seal(&key, tenant, &img.encode()))
+}
+
+/// `[acct]` line: where an image's bytes go (pages by mapping kind, distinct
+/// bodies, kernel blobs).
+fn report_breakdown(img: &SnapImage) {
+    let (mut text, mut file_rw, mut anon, mut zero, mut blobs) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    for p in &img.procs {
+        blobs += p.blobs.iter().map(|b| b.len()).sum::<usize>();
+        let mut vi = 0;
+        for (va, body) in &p.pages {
+            while p.vmas[vi].end <= *va {
+                vi += 1;
+            }
+            let v = &p.vmas[vi];
+            match (body, &v.file, v.flags) {
+                (PageBody::Zero, _, _) => zero += 1,
+                (_, Some(_), PROT_RW) => file_rw += 1,
+                (_, Some(_), _) => text += 1,
+                (_, None, _) => anon += 1,
+            }
+        }
+    }
+    let bodies: usize = img.bodies.values().map(|b| b.len()).sum();
+    crate::kprintln!(
+        "[acct] snapshot image procs={} pages file_ro={} file_rw={} anon={} zero={} distinct_bodies={} body_bytes={} blob_bytes={}",
+        img.procs.len(),
+        text,
+        file_rw,
+        anon,
+        zero,
+        img.bodies.len(),
+        bodies,
+        blobs
+    );
 }
 
 /// Create a frozen snapshot owned by the caller from a sealed image.
