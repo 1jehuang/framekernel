@@ -145,4 +145,35 @@ pub mod host_key {
         SLOT.state.store(TAKEN, Ordering::Release);
         Some(k)
     }
+
+    /// The raw slot bytes (proof-only observer of the zeroization).
+    #[cfg(kani)]
+    fn slot_bytes() -> [u8; 32] {
+        // SAFETY: proof harnesses are single-threaded.
+        unsafe { *SLOT.key.get() }
+    }
+
+    /// P1.5: the host key is handed out at most once, the slot is wiped
+    /// when it is, and no later `set` can plant a replacement key.
+    #[allow(unexpected_cfgs)]
+    #[cfg(kani)]
+    mod kani_proofs {
+        #[kani::proof]
+        #[kani::unwind(34)]
+        fn prove_host_key_taken_once_and_wiped() {
+            let k: [u8; 32] = kani::any();
+            let present: bool = kani::any();
+            if present {
+                assert!(super::set(&k));
+            }
+            let first = super::take();
+            assert_eq!(first, if present { Some(k) } else { None });
+            assert_eq!(super::slot_bytes(), [0u8; 32]);
+            assert_eq!(super::take(), None);
+            let k2: [u8; 32] = kani::any();
+            assert!(!super::set(&k2));
+            assert_eq!(super::take(), None);
+            assert_eq!(super::slot_bytes(), [0u8; 32]);
+        }
+    }
 }
