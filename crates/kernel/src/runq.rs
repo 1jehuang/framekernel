@@ -1,0 +1,274 @@
+//! Process scheduler core: run queue, wait queues and CPU charging.
+//!
+//! Pure policy and bookkeeping (host-tested). `linux_abi` owns the task
+//! register images; this module only decides *which* task runs next and
+//! which blocked tasks become runnable. Blocking is continuation-style (see
+//! ARCHITECTURE.md §5.3): a blocked task re-issues its syscall when woken, so
+//! a spurious wakeup is always safe and only costs a re-check.
+
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec::Vec;
+
+/// Scheduler task key: `(pid, tid)`.
+pub type TaskKey = (i64, u64);
+
+/// What a blocked task is waiting for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WaitOn {
+    /// Pipe (by buffer identity) became readable or lost its last writer.
+    PipeReadable(usize),
+    /// Pipe gained space or lost its last reader.
+    PipeWritable(usize),
+    /// A child of this pid changed state (exit/stop).
+    ChildOf(i64),
+    /// The vfork child `pid` exec'd or exited.
+    VforkDone(i64),
+    /// futex word `(address space, uaddr)`.
+    Futex(u64, u64),
+    /// Only the deadline (nanosleep, poll timeout) wakes it.
+    Sleep,
+}
+
+#[derive(Clone, Debug)]
+struct Blocked {
+    on: Vec<WaitOn>,
+    deadline_ns: Option<u64>,
+}
+
+/// Default time slice before a CPU-bound task is preempted.
+pub const SLICE_NS: u64 = 4_000_000;
+
+#[derive(Default)]
+pub struct RunQueue {
+    ready: VecDeque<TaskKey>,
+    blocked: BTreeMap<TaskKey, Blocked>,
+    /// Active CPU charged per task, in TSC-derived nanoseconds.
+    cpu_ns: BTreeMap<TaskKey, u64>,
+    current: Option<(TaskKey, u64)>,
+}
+
+impl RunQueue {
+    pub const fn new() -> Self {
+        Self {
+            ready: VecDeque::new(),
+            blocked: BTreeMap::new(),
+            cpu_ns: BTreeMap::new(),
+            current: None,
+        }
+    }
+
+    /// Make a new or woken task runnable (idempotent).
+    pub fn enqueue(&mut self, t: TaskKey) {
+        self.blocked.remove(&t);
+        if !self.ready.contains(&t) && self.current.map(|c| c.0) != Some(t) {
+            self.ready.push_back(t);
+        }
+    }
+
+    /// Park `t` until one of `on` is signalled or `deadline_ns` passes.
+    pub fn block(&mut self, t: TaskKey, on: &[WaitOn], deadline_ns: Option<u64>) {
+        self.ready.retain(|x| *x != t);
+        self.blocked.insert(
+            t,
+            Blocked {
+                on: on.to_vec(),
+                deadline_ns,
+            },
+        );
+    }
+
+    /// Wake every task waiting on `key`. Returns how many woke.
+    pub fn wake(&mut self, key: WaitOn) -> usize {
+        self.wake_n(key, usize::MAX)
+    }
+
+    /// Wake at most `n` tasks waiting on `key`, oldest key order (futex FIFO-ish).
+    pub fn wake_n(&mut self, key: WaitOn, n: usize) -> usize {
+        let hits: Vec<TaskKey> = self
+            .blocked
+            .iter()
+            .filter(|(_, b)| b.on.contains(&key))
+            .map(|(t, _)| *t)
+            .take(n)
+            .collect();
+        for t in &hits {
+            self.enqueue(*t);
+        }
+        hits.len()
+    }
+
+    /// Wake tasks whose deadline is at or before `now_ns`.
+    pub fn expire(&mut self, now_ns: u64) -> usize {
+        let hits: Vec<TaskKey> = self
+            .blocked
+            .iter()
+            .filter(|(_, b)| b.deadline_ns.is_some_and(|d| d <= now_ns))
+            .map(|(t, _)| *t)
+            .collect();
+        for t in &hits {
+            self.enqueue(*t);
+        }
+        hits.len()
+    }
+
+    /// Earliest pending deadline (for programming the idle wakeup).
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.blocked.values().filter_map(|b| b.deadline_ns).min()
+    }
+
+    /// Forget a task entirely (exit). Its charged CPU stays queryable.
+    pub fn remove(&mut self, t: TaskKey) {
+        self.ready.retain(|x| *x != t);
+        self.blocked.remove(&t);
+        if self.current.map(|c| c.0) == Some(t) {
+            self.current = None;
+        }
+    }
+
+    /// Stop charging the running task at `now_ns` and requeue it if still runnable.
+    fn put_current(&mut self, now_ns: u64) {
+        if let Some((t, since)) = self.current.take() {
+            *self.cpu_ns.entry(t).or_default() += now_ns.saturating_sub(since);
+            if !self.blocked.contains_key(&t) {
+                self.ready.push_back(t);
+            }
+        }
+    }
+
+    /// Pick the next task to run at `now_ns`. The previous current task
+    /// (if still runnable) goes to the back: round-robin.
+    pub fn pick_next(&mut self, now_ns: u64) -> Option<TaskKey> {
+        self.expire(now_ns);
+        self.put_current(now_ns);
+        let t = self.ready.pop_front()?;
+        self.current = Some((t, now_ns));
+        Some(t)
+    }
+
+    /// Timer tick: true if the current task used its slice and others wait.
+    pub fn should_preempt(&mut self, now_ns: u64) -> bool {
+        self.expire(now_ns);
+        match self.current {
+            Some((_, since)) => !self.ready.is_empty() && now_ns.saturating_sub(since) >= SLICE_NS,
+            None => !self.ready.is_empty(),
+        }
+    }
+
+    /// Charge the running task up to `now_ns` without switching (accounting reads).
+    pub fn charge(&mut self, now_ns: u64) {
+        if let Some((t, since)) = self.current.as_mut() {
+            *self.cpu_ns.entry(*t).or_default() += now_ns.saturating_sub(*since);
+            *since = now_ns;
+        }
+    }
+
+    pub fn current(&self) -> Option<TaskKey> {
+        self.current.map(|c| c.0)
+    }
+    pub fn cpu_ns(&self, t: TaskKey) -> u64 {
+        self.cpu_ns.get(&t).copied().unwrap_or(0)
+    }
+    /// Total active CPU of all tasks of `pid` (process `cpu.stat`).
+    pub fn pid_cpu_ns(&self, pid: i64) -> u64 {
+        self.cpu_ns
+            .range((pid, 0)..=(pid, u64::MAX))
+            .map(|(_, v)| *v)
+            .sum()
+    }
+    pub fn is_blocked(&self, t: TaskKey) -> bool {
+        self.blocked.contains_key(&t)
+    }
+    pub fn runnable(&self) -> usize {
+        self.ready.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_robin_and_slice_preemption() {
+        let mut rq = RunQueue::new();
+        rq.enqueue((1, 1));
+        rq.enqueue((2, 2));
+        assert_eq!(rq.pick_next(0), Some((1, 1)));
+        assert!(!rq.should_preempt(SLICE_NS - 1));
+        assert!(rq.should_preempt(SLICE_NS));
+        assert_eq!(rq.pick_next(SLICE_NS), Some((2, 2)));
+        assert_eq!(rq.pick_next(2 * SLICE_NS), Some((1, 1)));
+        assert_eq!(rq.cpu_ns((1, 1)), SLICE_NS);
+        assert_eq!(rq.cpu_ns((2, 2)), SLICE_NS);
+    }
+
+    #[test]
+    fn hog_does_not_starve_interactive_task() {
+        // A hog never blocks. The interactive task sleeps and wakes; once
+        // woken it must run within one slice.
+        let mut rq = RunQueue::new();
+        rq.enqueue((1, 1)); // hog
+        rq.enqueue((2, 2)); // interactive
+        let mut now = 0;
+        assert_eq!(rq.pick_next(now), Some((1, 1)));
+        now += SLICE_NS;
+        assert_eq!(rq.pick_next(now), Some((2, 2)));
+        rq.block((2, 2), &[WaitOn::Sleep], Some(now + 1_000_000));
+        assert_eq!(rq.pick_next(now), Some((1, 1)));
+        now += 1_000_000;
+        assert!(!rq.should_preempt(now)); // woke, but hog slice not used up
+        now += SLICE_NS;
+        assert!(rq.should_preempt(now));
+        assert_eq!(rq.pick_next(now), Some((2, 2)));
+    }
+
+    #[test]
+    fn blocked_task_is_not_charged_and_wakes_by_key() {
+        let mut rq = RunQueue::new();
+        rq.enqueue((1, 1));
+        rq.enqueue((2, 2));
+        assert_eq!(rq.pick_next(0), Some((1, 1)));
+        rq.block((1, 1), &[WaitOn::PipeReadable(7)], None);
+        assert_eq!(rq.pick_next(100), Some((2, 2)));
+        assert_eq!(rq.pick_next(10_000), Some((2, 2))); // 1 still blocked
+        assert_eq!(rq.wake(WaitOn::PipeReadable(8)), 0);
+        assert_eq!(rq.wake(WaitOn::PipeReadable(7)), 1);
+        assert_eq!(rq.pick_next(20_000), Some((1, 1)));
+        assert_eq!(rq.cpu_ns((1, 1)), 100);
+        assert_eq!(rq.cpu_ns((2, 2)), 19_900);
+        assert_eq!(rq.pid_cpu_ns(2), 19_900);
+    }
+
+    #[test]
+    fn futex_wake_n_and_multi_key_poll() {
+        let mut rq = RunQueue::new();
+        for t in 1..=3 {
+            rq.block((1, t), &[WaitOn::Futex(9, 0x1000)], None);
+        }
+        rq.block(
+            (2, 1),
+            &[WaitOn::PipeReadable(1), WaitOn::PipeReadable(2)],
+            Some(50),
+        );
+        assert_eq!(rq.wake_n(WaitOn::Futex(9, 0x1000), 2), 2);
+        assert_eq!(rq.runnable(), 2);
+        assert_eq!(rq.wake(WaitOn::PipeReadable(2)), 1);
+        assert!(!rq.is_blocked((2, 1)));
+        rq.block((2, 1), &[WaitOn::PipeReadable(1)], Some(50));
+        assert_eq!(rq.next_deadline(), Some(50));
+        assert_eq!(rq.expire(49), 0);
+        assert_eq!(rq.expire(50), 1);
+    }
+
+    #[test]
+    fn idle_when_nothing_runnable() {
+        let mut rq = RunQueue::new();
+        rq.enqueue((1, 1));
+        assert_eq!(rq.pick_next(0), Some((1, 1)));
+        rq.block((1, 1), &[WaitOn::ChildOf(1)], None);
+        assert_eq!(rq.pick_next(5), None);
+        assert_eq!(rq.current(), None);
+        rq.remove((1, 1));
+        assert_eq!(rq.pick_next(6), None);
+        assert_eq!(rq.cpu_ns((1, 1)), 5);
+    }
+}

@@ -14,6 +14,7 @@ pub mod net;
 pub mod proc;
 pub mod proofs;
 pub mod rng;
+pub mod runq;
 pub mod sched;
 mod scripted;
 mod signal;
