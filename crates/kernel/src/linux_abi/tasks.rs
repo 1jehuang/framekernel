@@ -17,6 +17,7 @@ use crate::runq::{RunQueue, WaitOn};
 use crate::timedwait::{self, ETIMEDOUT, Timeout};
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use hal::mm::SpinLockGuard;
 use hal::syscall::UserRegs;
 
 /// Woken whenever any task switches out: pipe/epoll/poll readiness may have
@@ -61,7 +62,9 @@ struct Parked {
 }
 
 pub(super) struct Sched {
-    parked: BTreeMap<i64, Parked>,
+    /// Boxed: a by-value `Parked` (~7 KiB) made every B-tree node op a
+    /// multi-KiB debug frame on the syscall stack (#DF overflow).
+    parked: BTreeMap<i64, Box<Parked>>,
     rq: RunQueue,
     /// `(parent, pid, status, vpid)` of exited, unreaped children (`vpid`:
     /// the pid its parent sees, see `ProcessContext::vpid`).
@@ -76,6 +79,8 @@ pub(super) struct Sched {
     /// Snapshot result mailbox `(poster, its parent, bytes)`: freed when
     /// collected, when the parent reaps the poster, or when the parent exits.
     mailbox: Vec<(i64, i64, [u8; 16])>,
+    /// The root is exiting: APs stop dispatching and go idle.
+    draining: bool,
 }
 
 /// Entries one parent may hold uncollected (`ENOSPC` beyond).
@@ -167,6 +172,7 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     switches: 0,
     ns_refs: BTreeMap::new(),
     mailbox: Vec::new(),
+    draining: false,
 });
 
 /// Bumped by every syscall that is not a pure wait/retry, so a process
@@ -227,7 +233,10 @@ fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
         proc.task.owns_pml4 = false;
         let k = (proc.pid, 0);
         s.rq.enqueue(k);
+        // The root returns into its BSP caller (`enter_user_mode`).
+        s.rq.pin_bsp(k);
         s.rq.pick_next(now_ns());
+        hal::percpu::set_ap_idle_hook(ap_dispatch);
     }
 }
 
@@ -254,61 +263,158 @@ pub(super) fn with_session<R>(f: impl FnOnce(&mut ProcessContext, &mut Sched) ->
 /// preemption tick plus margin).
 const IDLE_SPIN_NS: u64 = 5_000_000;
 
-/// Pick the next runnable task, idling (spinning to the earliest deadline)
-/// when only sleepers remain. A full deadlock spuriously wakes everyone, so a
-/// genuinely stuck workload spins like a hung Linux one instead of panicking.
-fn pick(s: &mut Sched) -> i64 {
+/// Pick the next runnable task for this CPU. CPU 0 idles (with `SCHED`
+/// released, so other CPUs can wake work) until one is runnable; when only
+/// sleepers remain and no other CPU runs a task, a full deadlock spuriously
+/// wakes everyone, so a genuinely stuck workload spins like a hung Linux one
+/// instead of panicking. An AP returns `None` instead of idling here.
+#[inline(never)]
+fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
+    let cpu = hal::percpu::cpu_id();
+    kick_idle_aps(s);
     loop {
         let now = now_ns();
-        if let Some(k) = s.rq.pick_next(now) {
-            return k.0;
+        if let Some(k) = s.rq.pick_next_on(cpu, now) {
+            return Some(k.0);
         }
-        match s.rq.next_deadline() {
-            Some(d) => {
-                // HLT through whole ticks; spin only the sub-tick remainder
-                // so short sleeps stay precise.
-                while now_ns() < d {
-                    if d - now_ns() <= IDLE_SPIN_NS || !hal::trap::idle_until_interrupt() {
-                        core::hint::spin_loop();
-                    }
+        if cpu != 0 {
+            return None;
+        }
+        let deadline = s.rq.next_deadline();
+        if deadline.is_none() && !s.rq.running_elsewhere(cpu) {
+            s.rq.wake_all();
+            continue;
+        }
+        // HLT through whole ticks; spin only the sub-tick remainder so
+        // short sleeps stay precise.
+        s.unlocked(|| {
+            let left = deadline.map_or(u64::MAX, |d| d.saturating_sub(now_ns()));
+            if left <= IDLE_SPIN_NS || !hal::trap::idle_until_interrupt() {
+                core::hint::spin_loop();
+            }
+        });
+    }
+}
+
+/// Resched-IPI idle APs that have runnable work (SMP dispatch).
+fn kick_idle_aps(s: &Sched) {
+    if !hal::percpu::ap_entry_allowed() || s.draining {
+        return;
+    }
+    let me = hal::percpu::cpu_id();
+    let mut budget = s.rq.runnable();
+    for cpu in s.rq.idle_cpus(hal::percpu::online()) {
+        if budget == 0 {
+            break;
+        }
+        if cpu != 0 && cpu != me && s.rq.has_work_for(cpu) {
+            hal::percpu::send_resched_ipi(cpu);
+            budget -= 1;
+        }
+    }
+}
+
+/// `resume_user` exit code an AP's task returns with when its CPU goes idle
+/// (the task is parked or gone; the AP idle hook dispatches again).
+pub(super) const AP_IDLE_EXIT: i32 = 0x4150;
+
+/// AP idle hook: run runnable tasks on this AP until none is left for it.
+pub fn ap_dispatch() {
+    let cpu = hal::percpu::cpu_id();
+    if cpu == 0 {
+        return;
+    }
+    loop {
+        let (regs, pml4) = {
+            let mut g = cur_proc().lock();
+            let mut s = SCHED.lock();
+            if s.root.is_none() || s.draining || g.is_some() {
+                return;
+            }
+            let Some(k) = s.rq.pick_next_on(cpu, now_ns()) else {
+                return;
+            };
+            let n = s.parked.remove(&k.0).expect("runnable task is parked");
+            let pml4 = n.proc.task.pml4;
+            s.switches += 1;
+            *g = Some(n.proc);
+            (n.regs, pml4)
+        };
+        let mut code = hal::syscall::resume_user(&regs, pml4, super::handle_syscall);
+        // A rejected image (or any non-idle return) leaves the task current:
+        // kill it like a fatal signal and keep dispatching.
+        while code != AP_IDLE_EXIT && cur_proc().lock().is_some() {
+            code = match exit_process(128 + 11) {
+                SyscallAction::SwitchTask { regs, pml4 } => {
+                    hal::syscall::resume_user(&regs, pml4, super::handle_syscall)
                 }
-            }
-            None => {
-                s.rq.wake_all();
-            }
+                _ => AP_IDLE_EXIT,
+            };
+        }
+    }
+}
+
+/// What [`switch_out`] did.
+enum Switch {
+    /// The current task keeps running.
+    Keep,
+    /// Resume this task image in this address space.
+    To(UserRegs, u64),
+    /// Nothing runnable for this AP: the task is parked, the CPU goes idle.
+    Idle,
+}
+
+impl Switch {
+    /// `keep` is built only when needed: debug-build frames hold every
+    /// `UserRegs` copy, and the futex/block path runs deep on the syscall stack.
+    fn action(self, keep: impl FnOnce() -> SyscallAction) -> SyscallAction {
+        match self {
+            Switch::Keep => keep(),
+            Switch::To(regs, pml4) => SyscallAction::SwitchTask { regs, pml4 },
+            Switch::Idle => SyscallAction::Exit(AP_IDLE_EXIT),
         }
     }
 }
 
 /// Park the current task with `regs` (optionally blocked) and resume the next
-/// one. Returns `None` if the current task itself should keep running.
-fn switch_out(
-    regs: UserRegs,
-    block: Option<(&[WaitOn], Option<u64>)>,
-    preempt: bool,
-) -> Option<(UserRegs, u64)> {
+/// one. Only an AP outside the timer path (`may_idle`) may go idle.
+fn switch_out(regs: UserRegs, block: Option<(&[WaitOn], Option<u64>)>, preempt: bool) -> Switch {
     let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
-    let cur = g.as_mut()?;
+    let Some(cur) = g.as_mut() else {
+        return Switch::Keep;
+    };
     ensure_session(cur, &mut s);
     let key = (cur.pid, 0);
     s.rq.wake(IO);
     if let Some((on, deadline)) = block {
         s.rq.block(key, on, deadline);
     }
-    let next = pick(&mut s);
-    if next == cur.pid {
-        return None;
-    }
+    // Park first: while `pick` idles with `SCHED` released, another CPU
+    // may wake and run this task.
     let mut cur = g.take().expect("current");
     cur.flush_wbuf();
-    let mut n = s.parked.remove(&next).expect("runnable task is parked");
-    let pml4 = n.proc.task.pml4;
-    s.parked.insert(cur.pid, Parked { proc: cur, regs });
+    let pid = cur.pid;
+    s.parked.insert(pid, Box::new(Parked { proc: cur, regs }));
+    let cpu = hal::percpu::cpu_id();
+    let next = match pick(&mut s) {
+        Some(n) => n,
+        None if cpu != 0 && !preempt => return Switch::Idle,
+        None => {
+            // Timer path on an AP: the work it saw was taken; keep going.
+            s.rq.run_on(cpu, key, now_ns());
+            pid
+        }
+    };
+    let Parked { proc, regs } = *s.parked.remove(&next).expect("runnable task is parked");
+    let pml4 = proc.task.pml4;
+    *g = Some(proc);
+    if next == pid {
+        return Switch::Keep;
+    }
     s.switches += 1;
     s.preempts += u64::from(preempt);
-    *g = Some(n.proc);
-    Some((n.regs, pml4))
+    Switch::To(regs, pml4)
 }
 
 /// Block the caller on `on` and re-issue syscall `nr` when woken.
@@ -360,18 +466,16 @@ fn block_and_retry_inner(
             .try_lock()
             .is_some_and(|mut s| s.root.is_some() && s.rq.should_preempt(now_ns()));
         if slice_up {
-            if let Some((r, pml4)) = switch_out(regs, None, true) {
-                return SyscallAction::SwitchTask { regs: r, pml4 };
+            match switch_out(regs, None, true) {
+                Switch::Keep => {}
+                s => return s.action(|| SyscallAction::SwitchThread(regs)),
             }
         }
         if let Some(a) = rotate_thread(regs) {
             return a;
         }
     }
-    match switch_out(regs, Some((on, deadline)), false) {
-        Some((r, pml4)) => SyscallAction::SwitchTask { regs: r, pml4 },
-        None => SyscallAction::SwitchThread(regs),
-    }
+    switch_out(regs, Some((on, deadline)), false).action(|| SyscallAction::SwitchThread(regs))
 }
 
 /// Park the active thread (`regs`) and resume the next runnable sibling.
@@ -408,10 +512,7 @@ fn rotate_thread(regs: UserRegs) -> Option<SyscallAction> {
 pub(super) fn yield_process() -> SyscallAction {
     let mut regs = hal::syscall::current_user_regs();
     regs.rax = 0;
-    match switch_out(regs, None, false) {
-        Some((r, pml4)) => SyscallAction::SwitchTask { regs: r, pml4 },
-        None => SyscallAction::Return(0),
-    }
+    switch_out(regs, None, false).action(|| SyscallAction::Return(0))
 }
 
 /// Timed-wait bookkeeping for a re-issued call: `Some(0)` means the deadline
@@ -589,7 +690,10 @@ pub fn preempt_hook(regs: &UserRegs) -> Option<(UserRegs, u64)> {
     if cur_proc().try_lock().is_none() {
         return None;
     }
-    switch_out(*regs, None, true)
+    match switch_out(*regs, None, true) {
+        Switch::To(r, pml4) => Some((r, pml4)),
+        Switch::Keep | Switch::Idle => None,
+    }
 }
 
 /// Fork a full copy of the caller (`fork`, `clone(SIGCHLD)`): the child gets a
@@ -628,12 +732,13 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
     child_regs.rax = 0;
     s.parked.insert(
         pid,
-        Parked {
+        Box::new(Parked {
             proc: child,
             regs: child_regs,
-        },
+        }),
     );
     s.rq.enqueue((pid, 0));
+    kick_idle_aps(&s);
     SyscallAction::Return(pid)
 }
 
@@ -666,10 +771,9 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
     let parent = g.take().expect("current");
     let ppid = parent.pid;
     s.rq.block((ppid, 0), &[WaitOn::VforkDone(pid)], None);
-    s.parked.insert(ppid, Parked { proc: parent, regs });
-    s.rq.enqueue((pid, 0));
-    let next = pick(&mut s);
-    debug_assert_eq!(next, pid);
+    s.parked.insert(ppid, Box::new(Parked { proc: parent, regs }));
+    // The child runs first, on this CPU.
+    s.rq.run_on(hal::percpu::cpu_id(), (pid, 0), now_ns());
     s.switches += 1;
     *g = Some(child);
     SyscallAction::SwitchThread(child_regs)
@@ -778,6 +882,11 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     release_vfork(&mut s, cur);
     let pid = cur.pid;
     if s.root == Some(pid) {
+        // Let every AP park its task and go idle before tearing down.
+        s.draining = true;
+        while s.rq.running_elsewhere(hal::percpu::cpu_id()) {
+            s.unlocked(core::hint::spin_loop);
+        }
         // Session over: Linux would reparent survivors to init; the kernel
         // caller owns this session, so tear every remaining task down.
         let base = s.base;
@@ -795,17 +904,16 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
             cur.task.owns_pml4 = false;
         }
         cur.task.pml4 = 0;
-        *s = Sched {
-            parked: BTreeMap::new(),
-            rq: RunQueue::new(),
-            zombies: Vec::new(),
-            root: None,
-            base: 0,
-            preempts: s.preempts,
-            switches: s.switches,
-            ns_refs: BTreeMap::new(),
-            mailbox: Vec::new(),
-        };
+        // Reset in place: a by-value `Sched` (with its per-CPU run-queue
+        // table) on this syscall stack overflowed into the guard page.
+        s.parked.clear();
+        s.rq.reset();
+        s.zombies.clear();
+        s.root = None;
+        s.base = 0;
+        s.ns_refs.clear();
+        s.mailbox.clear();
+        s.draining = false;
         return SyscallAction::Exit(status);
     }
     let parent = cur.task.parent;
@@ -840,11 +948,16 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     s.rq.wake(WaitOn::ChildOf(parent));
     s.rq.remove((pid, 0));
     s.rq.wake(IO);
-    let next = pick(&mut s);
     let mut dead = g.take().expect("current");
-    let mut n = s.parked.remove(&next).expect("runnable task is parked");
     let ns = dead.task.ns;
     ns_put(&mut s, ns);
+    let Some(next) = pick(&mut s) else {
+        // AP with nothing to run: idle in the session's base space.
+        let base = s.base;
+        teardown_space(&mut dead.task, base);
+        return SyscallAction::Exit(AP_IDLE_EXIT);
+    };
+    let n = s.parked.remove(&next).expect("runnable task is parked");
     let pml4 = n.proc.task.pml4;
     teardown_space(&mut dead.task, pml4);
     s.switches += 1;
