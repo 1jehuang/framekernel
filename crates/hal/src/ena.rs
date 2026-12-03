@@ -464,6 +464,122 @@ pub fn decode_acq_entry(e: &AdminEntry, phase: bool) -> Option<AdminCompletion> 
     })
 }
 
+/// LLQ (low-latency queue, device-placement TX) geometry this driver supports:
+/// inline header, 128 B entries, 2 descriptors before the header (meta + data),
+/// multiple descriptors per entry. Linux's default configuration.
+pub const LLQ_ENTRY_SIZE: usize = 128;
+pub const LLQ_DESCS_BEFORE_HEADER: usize = 2;
+pub const LLQ_MAX_HEADER: usize = LLQ_ENTRY_SIZE - LLQ_DESCS_BEFORE_HEADER * TX_DESC_SIZE;
+const LLQ_HEADER_INLINE: u16 = 1;
+const LLQ_ENTRY_128B: u16 = 1;
+const LLQ_DESCS_BEFORE_HEADER_2: u16 = 2;
+const LLQ_MULTIPLE_DESCS_PER_ENTRY: u16 = 2;
+/// `ena_admin_accel_mode` flags: DISABLE_META_CACHING (0), LIMIT_TX_BURST (1).
+const LLQ_ACCEL_FLAGS: u16 = 0b11;
+const PLACEMENT_DEV: u8 = 3;
+/// ENA device-memory BAR (LLQ descriptor rings), `ENA_MEM_BAR`.
+pub const ENA_MEM_BAR: u8 = 2;
+/// Device-provided LLQ ring offsets are untrusted: the ring must lie within this
+/// prefix of the memory BAR (Linux ENA devices place rings in the first MiBs).
+pub const LLQ_BAR_WINDOW: u64 = 16 << 20;
+
+/// Device LLQ capabilities from `GET_FEATURE(LLQ)` (`ena_admin_feature_llq_desc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LlqCaps {
+    pub max_llq_num: u32,
+    pub max_llq_depth: u32,
+    pub header_location: u16,
+    pub entry_size: u16,
+    pub descs_before_header: u16,
+    pub stride: u16,
+    pub accel_supported: u16,
+    pub max_tx_burst_bytes: u16,
+}
+
+pub fn parse_llq_caps(c: &AdminCompletion) -> LlqCaps {
+    let r = &c.raw;
+    LlqCaps {
+        max_llq_num: get_u32(r, 8),
+        max_llq_depth: get_u32(r, 12),
+        header_location: get_u16(r, 16),
+        entry_size: get_u16(r, 20),
+        descs_before_header: get_u16(r, 24),
+        stride: get_u16(r, 28),
+        accel_supported: get_u16(r, 36),
+        max_tx_burst_bytes: get_u16(r, 38),
+    }
+}
+
+impl LlqCaps {
+    /// True when the device supports this driver's fixed LLQ geometry at `depth`,
+    /// with room for at least one entry per doorbell.
+    pub fn usable(&self, depth: u16) -> bool {
+        self.max_llq_num > 0
+            && self.max_llq_depth >= depth as u32
+            && self.header_location & LLQ_HEADER_INLINE != 0
+            && self.entry_size & LLQ_ENTRY_128B != 0
+            && self.descs_before_header & LLQ_DESCS_BEFORE_HEADER_2 != 0
+            && self.stride & LLQ_MULTIPLE_DESCS_PER_ENTRY != 0
+            && (self.accel_supported & 2 == 0 || self.max_tx_burst_bytes as usize >= LLQ_ENTRY_SIZE)
+    }
+}
+
+/// `SET_FEATURE(LLQ)` enabling this driver's geometry (Linux `ena_com_set_llq`).
+pub fn admin_set_llq(cmd_id: u16, phase: bool, accel_supported: u16) -> AdminEntry {
+    let mut e = admin_common(cmd_id, ADMIN_SET_FEATURE, phase);
+    e[17] = FEATURE_LLQ;
+    e[30..32].copy_from_slice(&LLQ_HEADER_INLINE.to_le_bytes());
+    e[34..36].copy_from_slice(&LLQ_ENTRY_128B.to_le_bytes());
+    e[38..40].copy_from_slice(&LLQ_DESCS_BEFORE_HEADER_2.to_le_bytes());
+    e[42..44].copy_from_slice(&LLQ_MULTIPLE_DESCS_PER_ENTRY.to_le_bytes());
+    e[48..50].copy_from_slice(&(LLQ_ACCEL_FLAGS & accel_supported).to_le_bytes());
+    e
+}
+
+/// `CREATE_SQ` for a TX queue in device (LLQ) placement: no host ring address.
+pub fn admin_create_sq_llq(cmd_id: u16, phase: bool, cq_idx: u16, depth: u16) -> AdminEntry {
+    let mut e = admin_create_sq(cmd_id, phase, true, cq_idx, 0, depth);
+    e[6] = PLACEMENT_DEV | (COMPLETION_POLICY_DESC << 4);
+    e
+}
+
+/// One LLQ TX entry (Linux `ena_com_prepare_tx` with meta caching disabled):
+/// [meta desc][data desc][first `LLQ_MAX_HEADER` frame bytes inline]. Bytes past
+/// the inline header are DMA'd from `frame_phys + header_len`.
+pub fn encode_llq_tx_entry(
+    frame: &[u8],
+    frame_phys: u64,
+    req_id: u16,
+    phase: bool,
+) -> [u8; LLQ_ENTRY_SIZE] {
+    let mut e = [0u8; LLQ_ENTRY_SIZE];
+    let ph = if phase { TX_LEN_PHASE } else { 0 };
+    // Meta: META_DESC | EXT_VALID | ETH_META_TYPE | META_STORE | FIRST, no offloads.
+    let meta = 1u32 << 23 | 1 << 14 | 1 << 20 | 1 << 21 | TX_LEN_FIRST | ph;
+    e[0..4].copy_from_slice(&meta.to_le_bytes());
+    let hdr = frame.len().min(LLQ_MAX_HEADER);
+    let rest = frame.len() - hdr;
+    let addr = if rest > 0 { frame_phys + hdr as u64 } else { 0 };
+    let len_ctrl = rest as u32
+        | (((req_id as u32) >> 10) & 0x3f) << TX_LEN_REQ_ID_HI_SHIFT
+        | TX_LEN_LAST
+        | TX_LEN_COMP_REQ
+        | ph;
+    let meta_ctrl = ((req_id as u32) & 0x3ff) << TX_META_REQ_ID_LO_SHIFT;
+    let hi = ((addr >> 32) as u32) & 0xffff | (hdr as u32) << 24;
+    e[16..20].copy_from_slice(&len_ctrl.to_le_bytes());
+    e[20..24].copy_from_slice(&meta_ctrl.to_le_bytes());
+    e[24..28].copy_from_slice(&(addr as u32).to_le_bytes());
+    e[28..32].copy_from_slice(&hi.to_le_bytes());
+    e[32..32 + hdr].copy_from_slice(&frame[..hdr]);
+    e
+}
+
+/// `CREATE_SQ` response `llq_descriptors_offset` (device-memory BAR offset).
+pub fn parse_create_sq_llq_offset(c: &AdminCompletion) -> u32 {
+    get_u32(&c.raw, 16)
+}
+
 /// Response fields of `CREATE_SQ`: (sq_idx, sq_doorbell_offset).
 pub fn parse_create_sq_resp(c: &AdminCompletion) -> (u16, u32) {
     (get_u16(&c.raw, 8), get_u32(&c.raw, 12))
@@ -513,6 +629,23 @@ fn mmio_read32(base: u64, offset: usize) -> u32 {
 }
 
 #[inline]
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+/// Copy one LLQ entry into device memory with 64-bit stores (Linux
+/// `__iowrite64_copy`), then order it ahead of the doorbell.
+fn llq_write_entry(dst: u64, entry: &[u8; LLQ_ENTRY_SIZE]) {
+    for (i, w) in entry.chunks_exact(8).enumerate() {
+        let v = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+        // SAFETY: `dst` is `llq_base + slot * LLQ_ENTRY_SIZE` with slot < ring depth;
+        // init admitted `llq_base` as the device-memory BAR plus a device offset
+        // whose whole ring lies inside `LLQ_BAR_WINDOW`, so every 8-byte aligned
+        // store here hits this device's own LLQ ring MMIO.
+        unsafe { core::ptr::write_volatile(crate::phys::ptr::<u64>(dst + 8 * i as u64), v) };
+    }
+    // SAFETY: `sfence` has no memory-safety preconditions; it drains the stores
+    // above (possibly write-combined) before the doorbell write.
+    unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+}
+
 fn mmio_write32(base: u64, offset: usize, val: u32) {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     // SAFETY: Same BAR0/offset invariant as `mmio_read32`.
@@ -601,6 +734,8 @@ pub struct Ena {
     rx_tail: RingCursor,
     rx_cq_head: RingCursor,
     tx_db: u32,
+    /// Physical address of the TX LLQ ring in the device-memory BAR; 0 = host placement.
+    llq_base: u64,
     rx_db: u32,
     tx_cq_head_db: u32,
     rx_cq_head_db: u32,
@@ -824,6 +959,7 @@ impl Ena {
             rx_tail: RingCursor::new(depth),
             rx_cq_head: RingCursor::new(depth),
             tx_db: 0,
+            llq_base: 0,
             rx_db: 0,
             tx_cq_head_db: 0,
             rx_cq_head_db: 0,
@@ -928,11 +1064,14 @@ impl Ena {
         }
         // Linux issues GET LLQ (feature_version 1) unconditionally and tolerates
         // EOPNOTSUPP; the response lands in the admin trace.
-        let _ = nic.admin(|id, ph| {
-            let mut e = admin_get_feature(id, ph, FEATURE_LLQ);
-            e[18] = 1;
-            e
-        });
+        let llq = nic
+            .admin(|id, ph| {
+                let mut e = admin_get_feature(id, ph, FEATURE_LLQ);
+                e[18] = 1;
+                e
+            })
+            .ok()
+            .map(|c| parse_llq_caps(&c));
         // MTU is optional (the device default is 1500); Linux only sets it on change.
         let _ = nic.admin(|id, ph| admin_set_mtu(id, ph, ENA_MTU));
 
@@ -948,24 +1087,44 @@ impl Ena {
                 nic.admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz, 0))
             })?;
         let (tx_cq_idx, _, tx_cq_db) = parse_create_cq_resp(&c);
-        let c =
-            match nic.admin(|id, ph| admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth)) {
-                Ok(c) => c,
-                Err(e) => {
-                    // Diagnostic probe: is host-placement RX also refused? Both
-                    // commands land in the admin trace; the TX error is returned.
-                    let (rx_sq_phys, rx_cq_phys) = (nic.rx_sq.addr, nic.rx_cq.addr);
-                    if let Ok(c) = nic.admin(|id, ph| {
-                        admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE, 1)
-                    }) {
-                        let rx_cq_idx = parse_create_cq_resp(&c).0;
-                        let _ = nic.admin(|id, ph| {
-                            admin_create_sq(id, ph, false, rx_cq_idx, rx_sq_phys, depth)
-                        });
+        // Host-placement TX first (the path proven on c7i.metal). If the device
+        // refuses it (c8a.metal: status 6; Linux there uses LLQ), negotiate LLQ
+        // exactly as Linux does and create the TX SQ in device placement.
+        let host_tx =
+            nic.admin(|id, ph| admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth));
+        let mem_bar = crate::pci::bar_base(&info.pci, ENA_MEM_BAR);
+        let tx = match (host_tx, llq, mem_bar) {
+            (Ok(c), ..) => Ok(c),
+            (Err(_), Some(caps), Some(bar)) if caps.usable(depth) => nic
+                .admin(|id, ph| admin_set_llq(id, ph, caps.accel_supported))
+                .and_then(|_| nic.admin(|id, ph| admin_create_sq_llq(id, ph, tx_cq_idx, depth)))
+                .and_then(|c| {
+                    let off = parse_create_sq_llq_offset(&c) as u64;
+                    if off + depth as u64 * LLQ_ENTRY_SIZE as u64 > LLQ_BAR_WINDOW {
+                        return Err("ENA LLQ descriptor offset outside admitted window");
                     }
-                    return Err(e);
+                    nic.llq_base = bar + off;
+                    Ok(c)
+                }),
+            (Err(e), ..) => Err(e),
+        };
+        let c = match tx {
+            Ok(c) => c,
+            Err(e) => {
+                // Diagnostic probe: is host-placement RX also refused? Both
+                // commands land in the admin trace; the TX error is returned.
+                let (rx_sq_phys, rx_cq_phys) = (nic.rx_sq.addr, nic.rx_cq.addr);
+                if let Ok(c) = nic.admin(|id, ph| {
+                    admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE, 1)
+                }) {
+                    let rx_cq_idx = parse_create_cq_resp(&c).0;
+                    let _ = nic.admin(|id, ph| {
+                        admin_create_sq(id, ph, false, rx_cq_idx, rx_sq_phys, depth)
+                    });
                 }
-            };
+                return Err(e);
+            }
+        };
         nic.tx_db = parse_create_sq_resp(&c).1;
         nic.tx_cq_head_db = tx_cq_db;
 
@@ -1060,12 +1219,18 @@ impl Ena {
                 frame.len(),
             )
         };
-        let d = encode_tx_desc(addr, frame.len() as u16, slot as u16, self.tx_tail.phase());
-        Self::write_bytes(
-            &self.tx_sq,
-            io_slot_offset(self.tx_tail.counter, TX_DESC_SIZE),
-            &d,
-        );
+        if self.llq_base != 0 {
+            let e = encode_llq_tx_entry(frame, addr, slot as u16, self.tx_tail.phase());
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            llq_write_entry(self.llq_base + (slot * LLQ_ENTRY_SIZE) as u64, &e);
+        } else {
+            let d = encode_tx_desc(addr, frame.len() as u16, slot as u16, self.tx_tail.phase());
+            Self::write_bytes(
+                &self.tx_sq,
+                io_slot_offset(self.tx_tail.counter, TX_DESC_SIZE),
+                &d,
+            );
+        }
         self.tx_tail.advance();
         self.tx_inflight += 1;
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -1455,6 +1620,89 @@ mod tests {
             bar0: 0xfebc_0000,
         };
         assert!(probe(&dev).is_none());
+    }
+
+    fn trace_bytes(s: &str) -> AdminEntry {
+        let mut e = [0u8; 64];
+        for (i, b) in s.split_whitespace().enumerate() {
+            e[i] = u8::from_str_radix(b, 16).unwrap();
+        }
+        e
+    }
+
+    // Bytes from docs/traces/ena-linux-c8a.large-al2023.txt (Linux 2.17.4g, c8a.large).
+    #[test]
+    fn llq_negotiation_matches_linux_trace() {
+        let get = trace_bytes(
+            "05 00 00 01 00 00 00 00 02 00 00 00 00 04 00 00 01 00 01 00 05 00 01 00 \
+             02 00 02 00 02 00 02 00 01 01 00 04 03 00 00 04",
+        );
+        let caps = parse_llq_caps(&AdminCompletion {
+            cmd_id: 5,
+            status: 0,
+            raw: get,
+        });
+        assert_eq!((caps.max_llq_num, caps.max_llq_depth), (2, 0x400));
+        assert_eq!((caps.accel_supported, caps.max_tx_burst_bytes), (3, 0x400));
+        assert!(caps.usable(ENA_RING_DEPTH as u16));
+        assert!(!LlqCaps { stride: 1, ..caps }.usable(ENA_RING_DEPTH as u16));
+
+        let linux = trace_bytes(
+            "09 00 09 01 00 00 00 00 00 00 00 00 00 00 00 00 00 04 00 00 00 00 00 00 \
+             00 00 00 00 00 00 01 00 00 00 01 00 00 00 02 00 00 00 02 00 00 00 00 00",
+        );
+        // The trace stops at byte 48 (accel_mode is beyond it).
+        assert_eq!(
+            &admin_set_llq(9, true, caps.accel_supported)[..48],
+            &linux[..48]
+        );
+        assert_eq!(get_u16(&admin_set_llq(9, true, 3), 48), 3);
+        assert_eq!(get_u16(&admin_set_llq(9, true, 1), 48), 1);
+    }
+
+    #[test]
+    fn llq_create_sq_matches_linux_trace() {
+        let linux = trace_bytes("15 00 01 01 20 00 03 01 03 00 00 04");
+        let e = admin_create_sq_llq(0x15, true, 3, 0x400);
+        assert_eq!(&e[..12], &linux[..12]);
+        assert!(e[12..24].iter().all(|&b| b == 0), "no host ring address");
+        let resp = trace_bytes("15 00 00 01 00 00 00 00 01 00 00 00 20 10 00 00 00 00 04 00");
+        let c = AdminCompletion {
+            cmd_id: 0x15,
+            status: 0,
+            raw: resp,
+        };
+        assert_eq!(parse_create_sq_resp(&c), (1, 0x1020));
+        assert_eq!(parse_create_sq_llq_offset(&c), 0x4_0000);
+    }
+
+    #[test]
+    fn llq_tx_entry_layout() {
+        let small: [u8; 60] = core::array::from_fn(|i| i as u8);
+        let e = encode_llq_tx_entry(&small, 0x1_2345_6000, 0x7ff, true);
+        let w = |o| get_u32(&e, o);
+        assert_eq!(
+            w(0) & (1 << 23 | 1 << 14 | 1 << 20 | 1 << 21),
+            1 << 23 | 1 << 14 | 1 << 20 | 1 << 21
+        );
+        assert_ne!(w(0) & TX_LEN_FIRST, 0);
+        assert_ne!(w(0) & TX_LEN_PHASE, 0);
+        // Whole frame inline: no DMA buffer, length 0, header_length 60.
+        assert_eq!(w(16) & 0xffff, 0);
+        assert_eq!((w(24), w(28) & 0xffff, w(28) >> 24), (0, 0, 60));
+        assert_eq!((w(16) >> TX_LEN_REQ_ID_HI_SHIFT) & 0x3f, 1);
+        assert_eq!((w(20) >> TX_META_REQ_ID_LO_SHIFT) & 0x3ff, 0x3ff);
+        assert_eq!(&e[32..92], &small[..]);
+
+        let big = [0xabu8; 1514];
+        let e = encode_llq_tx_entry(&big, 0x1_2345_6000, 0, false);
+        let w = |o| get_u32(&e, o);
+        assert_eq!(w(0) & TX_LEN_PHASE, 0);
+        assert_eq!(w(16) & 0xffff, (1514 - LLQ_MAX_HEADER) as u32);
+        let addr = 0x1_2345_6000u64 + LLQ_MAX_HEADER as u64;
+        assert_eq!((w(24), w(28) & 0xffff), (addr as u32, (addr >> 32) as u32));
+        assert_eq!(w(28) >> 24, LLQ_MAX_HEADER as u32);
+        assert_ne!(w(16) & TX_LEN_LAST, 0);
     }
 
     #[test]

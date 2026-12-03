@@ -156,6 +156,12 @@ fn msix_cap_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> Option<(u8, u16, u
 /// `None` when there is no MSI-X capability or the BIR names an unassigned BAR.
 pub(crate) fn msix_table_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> Option<(u64, u16)> {
     let (_, n, bir, off) = msix_cap_with(c, d)?;
+    Some((bar_base_with(c, d, bir)? + off as u64, n))
+}
+
+/// Physical base of memory BAR `bir` (64-bit aware); `None` for I/O, out-of-range
+/// or unassigned BARs.
+pub(crate) fn bar_base_with<C: ConfigSpace>(c: &mut C, d: &PciDevice, bir: u8) -> Option<u64> {
     if bir > 5 {
         return None;
     }
@@ -167,10 +173,7 @@ pub(crate) fn msix_table_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> Optio
     if (lo >> 1) & 3 == 2 && bir < 5 {
         base |= (c.read(d.bus, d.dev, d.func, 0x10 + bir * 4 + 4) as u64) << 32;
     }
-    if base == 0 {
-        return None;
-    }
-    Some((base + off as u64, n))
+    (base != 0).then_some(base)
 }
 
 /// Clear the MSI-X Function Mask, keeping Enable set (per-vector masks then gate
@@ -311,6 +314,10 @@ mod x86_64 {
         msix_table_with(&mut Ports, d)
     }
 
+    pub fn bar_base(d: &PciDevice, bir: u8) -> Option<u64> {
+        bar_base_with(&mut Ports, d, bir)
+    }
+
     pub fn msix_unmask_function(d: &PciDevice) -> bool {
         msix_unmask_function_with(&mut Ports, d)
     }
@@ -407,6 +414,19 @@ pub fn msix_table(d: &PciDevice) -> Option<(u64, u16)> {
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         let _ = d;
+        None
+    }
+}
+
+/// Physical base of memory BAR `bir`; `None` if absent, I/O, or unassigned.
+pub fn bar_base(d: &PciDevice, bir: u8) -> Option<u64> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::bar_base(d, bir)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (d, bir);
         None
     }
 }
