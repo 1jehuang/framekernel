@@ -232,7 +232,15 @@ mod tests {
         };
         let info = fault_siginfo(&f);
         let mut fr = build_frame(&regs, 0x40_2000, 0, false, 0, &info);
-        set_fault_context(&mut fr, &hal::syscall::UserFault { trapno: 14, err: 6, cr2: 0xdead, ..f });
+        set_fault_context(
+            &mut fr,
+            &hal::syscall::UserFault {
+                trapno: 14,
+                err: 6,
+                cr2: 0xdead,
+                ..f
+            },
+        );
         let i = INFO_OFF as usize;
         assert_eq!(&fr[i..i + 4], &8i32.to_le_bytes());
         assert_eq!(&fr[i + 8..i + 12], &1i32.to_le_bytes());

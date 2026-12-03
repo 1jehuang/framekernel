@@ -439,6 +439,28 @@ impl MountTable {
         };
         let ni = self.mount_at(new_root).ok_or(-EINVAL)?;
         let new_id = self.mounts[ni].id;
+        // Mounts stacked under the new root (and their subtrees) stay
+        // hidden beneath it forever: the root mount can never be unmounted.
+        let old_root_id = self.mounts[0].id;
+        let mut keep = self.descendants(new_id);
+        keep.push(new_id);
+        let mut hidden: Vec<u32> = Vec::new();
+        for m in &self.mounts[..ni] {
+            if m.target == new_root {
+                hidden.push(m.id);
+                hidden.extend(self.descendants(m.id));
+            }
+        }
+        hidden.retain(|id| !keep.contains(id));
+        self.mounts.retain(|m| !hidden.contains(&m.id));
+        // Old-root mounts are attached at put_old, on top of anything already
+        // there (with put_old == new_root they cover the new root, which is
+        // how `pivot_root(".", ".")` + `umount2(".", MNT_DETACH)` works).
+        let (mut inner, outer): (Vec<Mount>, Vec<Mount>) = core::mem::take(&mut self.mounts)
+            .into_iter()
+            .partition(|m| is_under(&m.target, new_root));
+        inner.extend(outer);
+        self.mounts = inner;
         for m in &mut self.mounts {
             if is_under(&m.target, new_root) {
                 let rest = strip(&m.target, new_root);
@@ -452,9 +474,17 @@ impl MountTable {
             }
         }
         // The new root becomes the first (root) mount.
+        let ni = self
+            .mounts
+            .iter()
+            .position(|m| m.id == new_id)
+            .ok_or(-EINVAL)?;
         let nr = self.mounts.remove(ni);
         self.mounts.insert(0, nr);
         self.mounts[0].parent = new_id;
+        if let Some(o) = self.mounts.iter_mut().find(|m| m.id == old_root_id) {
+            o.parent = new_id;
+        }
         Ok(())
     }
 
@@ -575,6 +605,35 @@ mod tests {
         assert!(t.mounts().iter().all(|m| !m.target.starts_with("/oldroot")));
         assert_eq!(t.resolve("/.rk-mnt/1/x"), Err(-ENOENT));
         assert!(t.render_mountinfo().contains(" /work rw"));
+    }
+
+    /// bwrap >= 0.11 exact sequence: tmpfs base, self-bound newroot,
+    /// first pivot, `--dev-bind / /`, then `pivot_root(".", ".")` and
+    /// `umount2(".", MNT_DETACH)` to drop the tmpfs that now covers `/`.
+    #[test]
+    fn bwrap_double_pivot_exposes_new_root() {
+        let mut t = MountTable::new().copy_for_new_ns(true);
+        t.mount_fs("tmpfs", "/tmp", MS_NODEV | MS_NOSUID).unwrap();
+        t.bind("/tmp/newroot", "/tmp/newroot", true).unwrap();
+        t.pivot_root("/tmp", "/tmp/oldroot").unwrap();
+        t.bind("/oldroot/proc", "/proc", true).unwrap();
+        t.bind("/oldroot", "/newroot", true).unwrap();
+        t.bind("/oldroot/workspace/p", "/newroot/work/canon", false)
+            .unwrap();
+        t.umount("/oldroot", MNT_DETACH).unwrap();
+        t.pivot_root("/newroot", "/newroot").unwrap();
+        // The old tmpfs root now covers `/` until it is detached.
+        assert_eq!(t.resolve("/usr/bin/test").unwrap().kind, Kind::Tmpfs);
+        t.umount("/", MNT_DETACH).unwrap();
+        let r = t.resolve("/usr/bin/test").unwrap();
+        assert_eq!(r.backing, "/usr/bin/test");
+        assert_ne!(r.kind, Kind::Tmpfs);
+        assert_eq!(
+            t.resolve("/work/canon/Cargo.toml").unwrap().backing,
+            "/workspace/p/Cargo.toml"
+        );
+        assert!(t.mounts().iter().all(|m| m.kind != Kind::Tmpfs));
+        assert_eq!(t.umount("/", MNT_DETACH), Err(-EINVAL));
     }
 
     #[test]

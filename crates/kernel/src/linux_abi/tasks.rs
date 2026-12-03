@@ -838,6 +838,7 @@ fn spawn_child_context(parent: &ProcessContext, pid: i64) -> ProcessContext {
     child.brk_cur = parent.brk_cur;
     child.mmap_next = parent.mmap_next;
     child.rlimits = parent.rlimits;
+    child.caps = parent.caps;
     child.sigact = parent.sigact.clone();
     child.sig_blocked = parent.sig_blocked;
     child.mono_lag = parent.mono_lag;
@@ -886,6 +887,8 @@ pub(super) fn exec_replace(
     new.task.ns = old.task.ns;
     new.vpid = old.vpid;
     new.rlimits = old.rlimits;
+    new.caps = old.caps;
+    new.caps.on_exec(new.vfs.ids().0 == 0);
     new.real_timer = old.real_timer;
     new.mono_lag = old.mono_lag;
     if new.mono_lag != 0 {
@@ -987,10 +990,12 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     let seen = seen_by_parent(pns, cur);
     s.zombies.push((parent, pid, status, seen));
     // SIGCHLD to a parent that catches it (tokio's child reaper without
-    // pidfd); default/ignored SIGCHLD is discarded like Linux.
+    // pidfd); default/ignored SIGCHLD is discarded like Linux unless it is
+    // blocked (Linux `sig_ignored`), so a signalfd reader (bwrap) sees it.
     if let Some(p) = s.parked.get_mut(&parent) {
         let h = p.proc.sigact.get(16).map_or(signal::SIG_DFL, |a| a.handler);
-        if h != signal::SIG_DFL && h != signal::SIG_IGN {
+        let blocked = p.proc.sig_blocked & signal::sigbit(17) != 0;
+        if blocked || (h != signal::SIG_DFL && h != signal::SIG_IGN) {
             p.proc.post_signal(17, None);
             let in_vfork = p.proc.task.vfork_parent.is_some();
             if !in_vfork && s.rq.is_blocked((parent, 0)) {

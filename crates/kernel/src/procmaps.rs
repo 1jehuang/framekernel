@@ -132,7 +132,12 @@ mod tests {
             shm,
             anon(0x748f_88f8_8000, 0x748f_88f8_a000, "r-xp", "[vdso]"),
             anon(0x7ffd_20ec_8000, 0x7ffd_20ee_9000, "rw-p", "[stack]"),
-            anon(0xffff_ffff_ff60_0000, 0xffff_ffff_ff60_1000, "--xp", "[vsyscall]"),
+            anon(
+                0xffff_ffff_ff60_0000,
+                0xffff_ffff_ff60_1000,
+                "--xp",
+                "[vsyscall]",
+            ),
         ];
         let want = "\
 5b863a561000-5b863a562000 r-xp 00001000 103:01 34653                     /tmp/maps

@@ -111,7 +111,9 @@ pub struct TaskLedger {
 
 impl TaskLedger {
     pub const fn new(max: u64) -> Self {
-        Self { c: Counter::new(max) }
+        Self {
+            c: Counter::new(max),
+        }
     }
 
     pub const fn used(&self) -> u64 {
@@ -226,7 +228,9 @@ pub struct KObj {
 
 impl Drop for KObj {
     fn drop(&mut self) {
-        self.l.used.fetch_sub(self.n, core::sync::atomic::Ordering::AcqRel);
+        self.l
+            .used
+            .fetch_sub(self.n, core::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -335,9 +339,17 @@ impl Drop for Txn<'_> {
 /// fails on any new uncharged site or a changed count.
 #[cfg(test)]
 const UNCHARGED_FRAME_SITES: &[(&str, usize, &str)] = &[
-    ("vdso.rs", 3, "one global read-only vDSO image, allocated once at boot"),
+    (
+        "vdso.rs",
+        3,
+        "one global read-only vDSO image, allocated once at boot",
+    ),
     ("arena.rs", 1, "TenantArena enforces its own max_frames cap"),
-    ("lib.rs", 5, "boot-time allocator self-tests in kmain, freed at once"),
+    (
+        "lib.rs",
+        5,
+        "boot-time allocator self-tests in kmain, freed at once",
+    ),
 ];
 
 #[cfg(test)]
@@ -395,7 +407,11 @@ mod frame_sites {
         for f in files.iter().filter(|f| !f.ends_with("quota.rs")) {
             let n = uncharged_sites(&std::fs::read_to_string(f).unwrap());
             if n > 0 {
-                let rel = f.strip_prefix(&root).unwrap().to_string_lossy().into_owned();
+                let rel = f
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
                 found.push((rel, n));
             }
         }

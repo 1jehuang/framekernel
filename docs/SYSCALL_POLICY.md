@@ -42,6 +42,13 @@ Real: `read`, `write`, `close`, `fstat`, `lseek`, `mmap`, `mprotect`, `munmap`,
 `arch_prctl`, `gettid`, `futex`, `sched_getaffinity`, `getdents64`,
 `set_tid_address`, `clock_gettime`, `clock_getres`, `exit_group`, `epoll_ctl`,
 `openat`, `mkdirat`, `newfstatat`, `unlinkat`, `readlinkat`, `unshare`,
+`mount`, `umount2`, `pivot_root` (tenant-private mount ns only, see Mount
+policy), `capget`, `capset` (Linux capability sets; full caps inside a new
+user ns; `prctl` cap/bounding/ambient/no_new_privs options are real),
+`openat2` (`RESOLVE_IN_ROOT`/`RESOLVE_BENEATH` are lexical: the VFS has no
+symlinks), `mount_setattr` (ro/nosuid/nodev/noexec and propagation,
+`AT_RECURSIVE`; no ID-mapped mounts), `readlink` of `/proc/self/fd/N`,
+`signalfd4` (dequeues pending signals in its mask; readable under poll),
 `epoll_create`, `epoll_create1`, `eventfd`, `eventfd2`, `dup3`, `pipe2`, `prlimit64`, `renameat2`, `getrandom`, `statx`,
 `close_range`, `faccessat2`, `fchmod`, `fchmodat`, `fchmodat2` (stored 07777
 bits carried through snapshots; writes and truncates strip S_ISUID, and S_ISGID
@@ -99,12 +106,12 @@ Stub: `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`,
 | `epoll_wait` | `epoll_pwait2` | real |
 | `renameat` | `renameat2` | real |
 | `faccessat` | `faccessat2` | real |
+| `signalfd` | `signalfd4` | real |
 
 ## 3. Planned (in scope, currently `-ENOSYS`)
 
-`pivot_root`, `mount`, `umount2`,
 `symlinkat`, `fchownat`,
-`timerfd_create`, `timerfd_settime`, `signalfd4`, `inotify_init1`, `setns`,
+`timerfd_create`, `timerfd_settime`, `inotify_init1`, `setns`,
 `clone3`, `epoll_pwait2`. Also needed by the target workloads: `procfs` and
 `cgroup v2` files (`cpu.stat`, `cpu.weight`, `cgroup.procs`, `cgroup.threads`).
 

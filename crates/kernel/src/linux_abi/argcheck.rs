@@ -69,7 +69,11 @@ pub const fn mmap_type(flags: u64) -> Result<(), i64> {
 /// `ksys_pread64`/`ksys_pwrite64`: a negative `loff_t` is EINVAL (after
 /// the fd checks).
 pub const fn file_pos(pos: u64) -> Result<(), i64> {
-    if (pos as i64) < 0 { Err(-EINVAL) } else { Ok(()) }
+    if (pos as i64) < 0 {
+        Err(-EINVAL)
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -116,6 +116,10 @@ const SYS_SIGALTSTACK: u64 = 131;
 const SYS_STATFS: u64 = 137;
 const SYS_FSTATFS: u64 = 138;
 const SYS_PRCTL: u64 = 157;
+const SYS_CAPGET: u64 = 125;
+const SYS_SIGNALFD: u64 = 282;
+const SYS_SIGNALFD4: u64 = 289;
+const SYS_CAPSET: u64 = 126;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_SETRLIMIT: u64 = 160;
 const SYS_GETTID: u64 = 186;
@@ -239,6 +243,12 @@ struct EpollItem {
     reported: u32,
     /// `EPOLLET`: backlog seen at the last scan (see `fd_level`).
     level: u64,
+}
+
+/// Linux `signalfd` state: the watched mask (never SIGKILL/SIGSTOP).
+struct SignalFdState {
+    mask: u64,
+    nonblocking: bool,
 }
 
 /// Linux `eventfd` counter (`EFD_SEMAPHORE` / `EFD_NONBLOCK` semantics).
@@ -715,6 +725,8 @@ enum FdEntry {
     /// Interest list: (fd, events, user data, last reported edge-triggered bits).
     Epoll(Arc<SpinLock<Vec<EpollItem>>>),
     EventFd(Arc<SpinLock<EventCounter>>),
+    /// `signalfd4`: reads dequeue pending signals in the mask.
+    SignalFd(Arc<SpinLock<SignalFdState>>),
     /// AF_INET socket (TCP or UDP over [`crate::inet`]).
     Socket(Arc<inet_sys::InetFile>),
     /// A socket whose connection was cut by a snapshot thaw: `ECONNRESET`.
@@ -764,6 +776,8 @@ pub struct ProcessContext {
     mmap_next: u64,
     /// `(rlim_cur, rlim_max)` per resource, inherited across fork and exec.
     pub(crate) rlimits: [(u64, u64); RLIM_NLIMITS],
+    /// Capability sets; inherited across fork, transformed by exec.
+    pub(crate) caps: crate::caps::Caps,
     last_child_status: Option<(i64, i32)>,
     pub threads: ThreadTable,
     fds: Vec<Option<FdEntry>>,
@@ -818,6 +832,7 @@ impl ProcessContext {
             FdEntry::PipeRead(pipe) => pipe.lock().read_nonblocking = enabled,
             FdEntry::PipeWrite(pipe) => pipe.lock().write_nonblocking = enabled,
             FdEntry::EventFd(ev) => ev.lock().nonblocking = enabled,
+            FdEntry::SignalFd(sf) => sf.lock().nonblocking = enabled,
             FdEntry::Socket(f) => f.sock.lock().nonblocking = enabled,
             FdEntry::Local(sock) => sock
                 .nonblocking
@@ -928,6 +943,13 @@ impl ProcessContext {
                     }
             }
             Some(FdEntry::Socket(f)) => inet_sys::revents(f, events),
+            Some(FdEntry::SignalFd(sf)) => {
+                if self.pending_signals() & sf.lock().mask != 0 {
+                    events & POLLIN
+                } else {
+                    0
+                }
+            }
             _ => 0,
         }
     }
@@ -1217,6 +1239,7 @@ impl ProcessContext {
             brk_cur: USER_BRK_BASE,
             mmap_next: USER_MMAP_BASE,
             rlimits: default_rlimits(),
+            caps: crate::caps::Caps::for_root(true),
             last_child_status: None,
             threads: ThreadTable::new(pid as u64),
             fds,
@@ -1373,6 +1396,27 @@ impl ProcessContext {
                 offset.set(at + n);
                 Ok(n)
             }
+            FdEntry::SignalFd(sf) => {
+                const SSI: usize = 128;
+                if dst.len() < SSI {
+                    return Err(-EINVAL);
+                }
+                let mask = sf.lock().mask;
+                let mut n = 0;
+                while n + SSI <= dst.len() {
+                    let Some(sig) = self.take_pending_signal(mask) else {
+                        break;
+                    };
+                    let si = &mut dst[n..n + SSI];
+                    si.fill(0);
+                    si[0..4].copy_from_slice(&(sig as u32).to_le_bytes());
+                    n += SSI;
+                }
+                if n == 0 {
+                    return Err(-EAGAIN);
+                }
+                Ok(n)
+            }
             FdEntry::EventFd(ev) => {
                 if dst.len() < 8 {
                     return Err(-EINVAL);
@@ -1425,6 +1469,7 @@ impl ProcessContext {
             }
             FdEntry::Socket(f) => self.inet_send(&f, src, None, true),
             FdEntry::PipeRead(_) | FdEntry::Epoll(_) => Err(-EBADF),
+            FdEntry::SignalFd(_) => Err(-EINVAL),
             FdEntry::Reset => Err(-ECONNRESET),
             FdEntry::EventFd(ev) => {
                 let Some(bytes) = src.get(..8) else {
@@ -1741,6 +1786,8 @@ impl ProcessContext {
             SYS_KILL | SYS_TGKILL | SYS_TKILL => queue_self_signal(self, &args),
             SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => 0,
             SYS_PRCTL => self.sys_prctl(args.a1, args.a2, args.a3, args.a4, args.a5),
+            SYS_CAPGET => self.sys_capget(args.a1, args.a2),
+            SYS_CAPSET => self.sys_capset(args.a1, args.a2),
             SYS_SETRLIMIT => self.sys_prlimit64(0, args.a1, args.a2, 0),
             SYS_MREMAP => self.sys_mremap(args.a1, args.a2, args.a3, args.a4),
             SYS_DUP => self.sys_dup(args.a1 as usize),
@@ -1913,6 +1960,8 @@ impl ProcessContext {
             }
             SYS_EVENTFD => self.sys_eventfd2(args.a1, 0),
             SYS_EVENTFD2 => self.sys_eventfd2(args.a1, args.a2),
+            SYS_SIGNALFD4 => self.sys_signalfd4(args.a1, args.a2, args.a3, args.a4),
+            SYS_SIGNALFD => self.sys_signalfd4(args.a1, args.a2, args.a3, 0),
             SYS_EPOLL_CTL => {
                 self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32, args.a4)
             }
@@ -1956,6 +2005,10 @@ impl ProcessContext {
             SYS_MOUNT => self.sys_mount(args.a1, args.a2, args.a3, args.a4),
             SYS_UMOUNT2 => self.sys_umount2(args.a1, args.a2),
             SYS_PIVOT_ROOT => self.sys_pivot_root(args.a1, args.a2),
+            SYS_OPENAT2 => self.sys_openat2(args.a1, args.a2, args.a3, args.a4),
+            SYS_MOUNT_SETATTR => {
+                self.sys_mount_setattr(args.a1, args.a2, args.a3, args.a4, args.a5)
+            }
             SYS_PIPE2 => self.sys_pipe2(args.a1, args.a2),
             SYS_RENAMEAT | SYS_RENAMEAT2 => self.sys_renameat2(
                 args.a1 as i64,
@@ -3121,8 +3174,9 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if path == "/proc/self/exe" {
-            let target = self.exe.as_bytes();
+        let fd_link = self.proc_fd_target(&path);
+        if path == "/proc/self/exe" || fd_link.is_some() {
+            let target = fd_link.as_deref().unwrap_or(&self.exe).as_bytes();
             let n = target.len().min(bufsiz);
             return self
                 .copy_out(buf_ptr, &target[..n])
@@ -3281,6 +3335,9 @@ impl ProcessContext {
     }
 
     fn sys_prctl(&mut self, option: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+        if let Some(r) = self.sys_prctl_caps(option, a2, a3, a4, a5) {
+            return r;
+        }
         match prctl::prctl(&mut self.prctl, option, a2, a3, a4, a5) {
             prctl::Op::Ret(v) => v,
             prctl::Op::ReadName(ptr) => {
@@ -3308,6 +3365,42 @@ impl ProcessContext {
                 .copy_out(ptr, &v.to_le_bytes())
                 .map(|()| 0)
                 .unwrap_or_else(|e| e),
+        }
+    }
+
+    /// `signalfd4(fd, mask, sizemask, flags)`: fd == -1 creates, otherwise
+    /// replaces the mask of an existing signalfd (EINVAL if it is not one).
+    fn sys_signalfd4(&mut self, fd: u64, mask_ptr: u64, size: u64, flags: u64) -> i64 {
+        const SFD_NONBLOCK: u64 = 0o4000;
+        if flags & !(O_CLOEXEC | SFD_NONBLOCK) != 0 || size != 8 {
+            return -EINVAL;
+        }
+        let mut m = [0u8; 8];
+        if let Err(e) = self.copy_in(mask_ptr, &mut m) {
+            return e;
+        }
+        // SIGKILL and SIGSTOP are silently dropped (Linux).
+        let mask = u64::from_le_bytes(m) & !crate::signal::UNBLOCKABLE;
+        if fd as i32 != -1 {
+            return match self.fds.get(fd as usize).and_then(Option::as_ref) {
+                Some(FdEntry::SignalFd(sf)) => {
+                    sf.lock().mask = mask;
+                    fd as i64
+                }
+                Some(_) => -EINVAL,
+                None => -EBADF,
+            };
+        }
+        let st = SignalFdState {
+            mask,
+            nonblocking: flags & SFD_NONBLOCK != 0,
+        };
+        match self.alloc_fd(FdEntry::SignalFd(Arc::new(SpinLock::new(st)))) {
+            Ok(fd) => {
+                self.fd_cloexec[fd] = flags & O_CLOEXEC != 0;
+                fd as i64
+            }
+            Err(e) => e,
         }
     }
 
@@ -3709,6 +3802,7 @@ impl ProcessContext {
                     FdEntry::PipeWrite(p) => 1 | if p.lock().write_nonblocking { nb } else { 0 },
                     FdEntry::ConsoleOut => 1,
                     FdEntry::EventFd(e) => 2 | if e.lock().nonblocking { nb } else { 0 },
+                    FdEntry::SignalFd(e) => 2 | if e.lock().nonblocking { nb } else { 0 },
                     FdEntry::Local(s) => {
                         let on = s.nonblocking.load(core::sync::atomic::Ordering::Relaxed);
                         2 | if on { nb } else { 0 }
@@ -3861,14 +3955,100 @@ impl ProcessContext {
             .unwrap_or_else(|e| e)
     }
 
+    /// `capget(hdr, data)`: unknown version writes the preferred one back
+    /// and fails EINVAL; a NULL `data` is a version probe.
+    fn sys_capget(&mut self, hdr: u64, data: u64) -> i64 {
+        let n = match self.cap_header(hdr) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        if data == 0 {
+            return 0;
+        }
+        let b = crate::caps::encode(&self.caps, n);
+        self.copy_out(data, &b[..12 * n])
+            .map(|()| 0)
+            .unwrap_or_else(|e| e)
+    }
+
+    /// `capset(hdr, data)`: only the caller itself (pid 0 or own pid).
+    fn sys_capset(&mut self, hdr: u64, data: u64) -> i64 {
+        let n = match self.cap_header(hdr) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let mut b = [0u8; 24];
+        if let Err(e) = self.copy_in(data, &mut b[..12 * n]) {
+            return e;
+        }
+        let (e, p, i) = crate::caps::decode(&b, n);
+        self.caps.capset(e, p, i).map(|()| 0).unwrap_or_else(|e| e)
+    }
+
+    /// Validate a `__user_cap_header_struct`; returns the data word count.
+    fn cap_header(&mut self, hdr: u64) -> Result<usize, i64> {
+        let mut h = [0u8; 8];
+        self.copy_in(hdr, &mut h)?;
+        let version = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
+        let pid = i32::from_le_bytes([h[4], h[5], h[6], h[7]]);
+        let Some(n) = crate::caps::data_words(version) else {
+            self.copy_out(hdr, &crate::caps::V3.to_le_bytes())?;
+            return Err(-EINVAL);
+        };
+        if pid < 0 {
+            return Err(-EINVAL);
+        }
+        if pid != 0 && pid as i64 != self.pid && pid as i64 != self.vpid {
+            return Err(-1 /* EPERM */);
+        }
+        Ok(n)
+    }
+
+    /// `prctl` capability and no_new_privs options; others succeed as no-ops.
+    /// Capability-related `prctl` options (`None`: not a cap option).
+    fn sys_prctl_caps(&mut self, op: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<i64> {
+        const PR_GET_KEEPCAPS: u64 = 7;
+        const PR_SET_KEEPCAPS: u64 = 8;
+        const PR_CAPBSET_READ: u64 = 23;
+        const PR_CAPBSET_DROP: u64 = 24;
+        const PR_SET_NO_NEW_PRIVS: u64 = 38;
+        const PR_GET_NO_NEW_PRIVS: u64 = 39;
+        const PR_CAP_AMBIENT: u64 = 47;
+        let r = match op {
+            PR_GET_KEEPCAPS => Ok(self.caps.keep as i64),
+            PR_SET_KEEPCAPS if a2 > 1 => Err(-EINVAL),
+            PR_SET_KEEPCAPS => {
+                self.caps.keep = a2 == 1;
+                Ok(0)
+            }
+            PR_CAPBSET_READ => self.caps.bset_read(a2),
+            PR_CAPBSET_DROP => self.caps.bset_drop(a2),
+            PR_SET_NO_NEW_PRIVS if a2 != 1 || a3 | a4 | a5 != 0 => Err(-EINVAL),
+            PR_SET_NO_NEW_PRIVS => {
+                self.caps.no_new_privs = true;
+                Ok(0)
+            }
+            PR_GET_NO_NEW_PRIVS if a2 | a3 | a4 | a5 != 0 => Err(-EINVAL),
+            PR_GET_NO_NEW_PRIVS => Ok(self.caps.no_new_privs as i64),
+            PR_CAP_AMBIENT => self.caps.ambient(a2, a3, a4, a5),
+            _ => return None,
+        };
+        Some(r.unwrap_or_else(|e| e))
+    }
+
     fn sys_unshare(&mut self, flags: u64) -> i64 {
         const CLONE_NEWNS: u64 = 0x0002_0000;
         const CLONE_NEWUSER: u64 = 0x1000_0000;
         if (flags & !(CLONE_NEWNS | CLONE_NEWUSER)) != 0 {
             return -EINVAL;
         }
+        const CAP_SYS_ADMIN: u64 = 21;
+        if flags & CLONE_NEWUSER == 0 && self.caps.eff & (1 << CAP_SYS_ADMIN) == 0 {
+            return -1 /* EPERM */;
+        }
         if (flags & CLONE_NEWUSER) != 0 {
             self.vfs.unshare_user();
+            self.caps.enter_new_userns();
         }
         if (flags & CLONE_NEWNS) != 0 {
             // New mount namespace: same files, private copy of the mount
@@ -5121,7 +5301,7 @@ mod unix_sys;
 pub(crate) use inet_sys::attach_external as attach_external_nic;
 pub(crate) use inet_sys::external_dns;
 pub(crate) use inet_sys::nic_poll_arms;
-use mount_sys::{SYS_MOUNT, SYS_PIVOT_ROOT, SYS_UMOUNT2};
+use mount_sys::{SYS_MOUNT, SYS_MOUNT_SETATTR, SYS_OPENAT2, SYS_PIVOT_ROOT, SYS_UMOUNT2};
 pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
 pub(crate) use tasks::{idle_spins, idle_wakes};
 pub use tasks::{preempt_hook, sched_counters};
@@ -5702,6 +5882,40 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             None
         });
     }
+    // bwrap: raw clone(CLONE_NEWNS|CLONE_NEWUSER|SIGCHLD, NULL). A fork whose
+    // child alone enters fresh namespaces; the parent keeps its own.
+    const CLONE_NS_FORK: u64 = 0x0002_0000 | 0x1000_0000;
+    const FORK_OK: u64 = CLONE_NS_FORK | 0x0120_0000 | 0x0010_0000 | 0xff;
+    if args.nr == SYS_CLONE
+        && args.a2 == 0
+        && args.a1 & CLONE_NS_FORK != 0
+        && args.a1 & !FORK_OK == 0
+        && args.a1 & 0xff == 17
+    {
+        let saved = {
+            let mut g = cur_proc().lock();
+            let Some(p) = g.as_mut() else {
+                return SyscallAction::Return(-ENOSYS);
+            };
+            let saved = p.vfs.share();
+            let r = p.sys_unshare(args.a1 & CLONE_NS_FORK);
+            if r != 0 {
+                p.vfs = saved;
+                return SyscallAction::Return(r);
+            }
+            saved
+        };
+        let tid = if args.a1 & 0x0120_0000 != 0 {
+            Some(args.a4)
+        } else {
+            None
+        };
+        let action = tasks::fork_process(tid);
+        if let Some(p) = cur_proc().lock().as_mut() {
+            p.vfs = saved;
+        }
+        return action;
+    }
     if args.nr == SYS_VFORK || (args.nr == SYS_CLONE && args.a1 == CLONE_VFORK_VM_SIGCHLD) {
         return tasks::vfork_process(if args.nr == SYS_CLONE { args.a2 } else { 0 });
     }
@@ -5796,6 +6010,10 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                     }
                     // AF_INET: try first, wait only on EAGAIN (below).
                     Some(Some(FdEntry::Socket(f))) if args.nr != SYS_SPLICE => inet_sys::blocks(f),
+                    Some(Some(FdEntry::SignalFd(sf))) if args.nr == SYS_READ => {
+                        let sf = sf.lock();
+                        !sf.nonblocking && proc.pending_signals() & sf.mask == 0
+                    }
                     // A named AF_UNIX listener waits for a connection.
                     Some(Some(FdEntry::Local(sock)))
                         if matches!(args.nr, SYS_ACCEPT | SYS_ACCEPT4) =>
@@ -6415,6 +6633,24 @@ impl ProcessContext {
         (self.sig_pending | self.thread_pending) & !self.sig_blocked
     }
 
+    /// Every pending signal, blocked or not (what a signalfd can read).
+    fn pending_signals(&self) -> u64 {
+        self.sig_pending | self.thread_pending
+    }
+
+    /// Dequeue the lowest pending signal in `mask` (thread-directed first).
+    fn take_pending_signal(&mut self, mask: u64) -> Option<u64> {
+        for set in [&mut self.thread_pending, &mut self.sig_pending] {
+            let hit = *set & mask;
+            if hit != 0 {
+                let bit = hit & hit.wrapping_neg();
+                *set &= !bit;
+                return Some(u64::from(bit.trailing_zeros()) + 1);
+            }
+        }
+        None
+    }
+
     /// Blocked mask of thread `tid` in this process (`None`: no such thread).
     fn thread_blocked(&self, tid: u64) -> Option<u64> {
         if tid == self.active_tid {
@@ -6672,6 +6908,13 @@ fn deliver_pending_signal(ret: i64, out: &mut SyscallAction, rewind: bool) {
     }
     let act = proc.sigact[sig as usize - 1];
     let pid = proc.pid;
+    // A blocked ignored signal stays queued (signalfd can read it); once
+    // unblocked it is discarded, never fatal.
+    if act.handler == signal::SIG_IGN
+        || (act.handler == signal::SIG_DFL && signal::default_ignored(sig))
+    {
+        return;
+    }
     if act.handler == signal::SIG_DFL {
         drop(guard);
         *out = exit_current(SIGNALED | sig as i32);

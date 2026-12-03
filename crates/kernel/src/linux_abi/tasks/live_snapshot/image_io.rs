@@ -510,7 +510,7 @@ fn fds_blob(p: &ProcessContext, objs: &mut ObjOut) -> Result<Vec<u8>, i64> {
                 (FD_EVENT, id, 0, &[])
             }
             FdEntry::Local(_) | FdEntry::Socket(_) | FdEntry::Reset => (FD_RESET, 0, 0, &[]),
-            FdEntry::Epoll(_) => return Err(-EINVAL),
+            FdEntry::Epoll(_) | FdEntry::SignalFd(_) => return Err(-EINVAL),
         };
         b.extend(words(&[fd as u64, p.fd_cloexec[fd] as u64, kind, x, y]));
         put_bytes(&mut b, path);

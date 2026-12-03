@@ -381,7 +381,8 @@ fn load_elf64_shared<I: Image + ?Sized>(
         }
         while page < end_page {
             // Charged: p_memsz is tenant-controlled (a huge .bss must hit memory.max).
-            let frame = mm::alloc_frame_charged().map_err(|_| "OOM allocating ELF segment frame")?;
+            let frame =
+                mm::alloc_frame_charged().map_err(|_| "OOM allocating ELF segment frame")?;
             mm::zero_frame(&frame);
 
             // Copy overlapping file bytes into this page.

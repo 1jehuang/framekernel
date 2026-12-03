@@ -13,12 +13,65 @@ use crate::mounts::{self, MountTable};
 pub(super) const SYS_MOUNT: u64 = 165;
 pub(super) const SYS_UMOUNT2: u64 = 166;
 pub(super) const SYS_PIVOT_ROOT: u64 = 155;
+pub(super) const SYS_OPENAT2: u64 = 437;
+pub(super) const SYS_MOUNT_SETATTR: u64 = 442;
 
 const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
+const E2BIG: i64 = 7;
 const ENOTDIR: i64 = 20;
 const EINVAL: i64 = 22;
 const ENODEV: i64 = 19;
+
+/// `openat2` resolve flags (linux/openat2.h).
+const RESOLVE_NO_XDEV: u64 = 0x01;
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+const RESOLVE_IN_ROOT: u64 = 0x10;
+const RESOLVE_CACHED: u64 = 0x20;
+const RESOLVE_ALL: u64 = 0x3F;
+/// Smallest `struct open_how` (OPEN_HOW_SIZE_VER0).
+const OPEN_HOW_VER0: u64 = 24;
+
+/// `mount_setattr` attribute bits (linux/mount.h) and their `MS_*` twins.
+const MOUNT_ATTR_RDONLY: u64 = 0x1;
+const MOUNT_ATTR_NOSUID: u64 = 0x2;
+const MOUNT_ATTR_NODEV: u64 = 0x4;
+const MOUNT_ATTR_NOEXEC: u64 = 0x8;
+const MOUNT_ATTR_KNOWN: u64 = 0xF | 0x70 | 0x80 | 0x0010_0000 | 0x0020_0000 | 0x0100_0000;
+const MOUNT_ATTR_SIZE_VER0: u64 = 32;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const AT_NO_AUTOMOUNT: u64 = 0x800;
+const AT_RECURSIVE: u64 = 0x8000;
+
+/// `/proc/self/fd/N` or `/proc/<own pid>/fd/N` → `N` (Linux magic links).
+fn proc_fd_num(p: &str, pid: i64) -> Option<usize> {
+    let rest = p.strip_prefix("/proc/")?;
+    let (who, n) = rest.split_once("/fd/")?;
+    let me = who == "self" || who.parse::<i64>().ok() == Some(pid);
+    if !me || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok()
+}
+
+/// `MS_*` per-mount flags for `MOUNT_ATTR_*` bits.
+fn attr_to_ms(a: u64) -> u64 {
+    let mut f = 0;
+    for (attr, ms) in [
+        (MOUNT_ATTR_RDONLY, mounts::MS_RDONLY),
+        (MOUNT_ATTR_NOSUID, mounts::MS_NOSUID),
+        (MOUNT_ATTR_NODEV, mounts::MS_NODEV),
+        (MOUNT_ATTR_NOEXEC, mounts::MS_NOEXEC),
+    ] {
+        if a & attr != 0 {
+            f |= ms;
+        }
+    }
+    f
+}
 
 /// Flags accepted and ignored (atime policy, `MS_SILENT`).
 const MS_IGNORED: u64 = mounts::MS_SILENT
@@ -32,7 +85,19 @@ const MS_MGC_VAL: u64 = 0xC0ED_0000;
 const MS_MGC_MSK: u64 = 0xFFFF_0000;
 
 impl ProcessContext {
+    /// Path an fd refers to through a `/proc/self/fd/N` magic link.
+    pub(super) fn proc_fd_target(&self, p: &str) -> Option<String> {
+        let n = proc_fd_num(p, self.pid)?;
+        match self.fds.get(n).and_then(Option::as_ref) {
+            Some(FdEntry::File { path, .. }) => Some(path.clone()),
+            _ => None,
+        }
+    }
+
     fn ns_norm(&self, raw: &str) -> Result<String, i64> {
+        if let Some(p) = self.proc_fd_target(raw) {
+            return Ok(p);
+        }
         CowVfs::normalize_path(&self.cwd, raw).map_err(|e| e.to_errno())
     }
 
@@ -46,6 +111,168 @@ impl ProcessContext {
         } else {
             self.read_user_cstr(ptr).map(Some)
         }
+    }
+
+    /// `openat2(dirfd, path, how, size)`. Without symlinks in the VFS,
+    /// `RESOLVE_IN_ROOT`/`RESOLVE_BENEATH` are lexical: `..` is clamped at
+    /// the dirfd root (IN_ROOT) or rejected with EXDEV (BENEATH).
+    pub(super) fn sys_openat2(&mut self, dirfd: u64, path: u64, how: u64, size: u64) -> i64 {
+        const EXDEV: i64 = 18;
+        const EAGAIN: i64 = 11;
+        if size < OPEN_HOW_VER0 {
+            return -EINVAL;
+        }
+        if size > 4096 {
+            return -E2BIG;
+        }
+        let mut buf = alloc::vec![0u8; size as usize];
+        if let Err(e) = self.copy_in(how, &mut buf) {
+            return e;
+        }
+        // Linux: unknown trailing bytes must be zero.
+        if buf[OPEN_HOW_VER0 as usize..].iter().any(|&b| b != 0) {
+            return -E2BIG;
+        }
+        let w = |i: usize| u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+        let (flags, mode, resolve) = (w(0), w(1), w(2));
+        const O_CREAT: u64 = 0o100;
+        const O_TMPFILE: u64 = 0o20_200_000;
+        if flags >> 32 != 0 || resolve & !RESOLVE_ALL != 0 || mode & !0o7777 != 0 {
+            return -EINVAL;
+        }
+        if mode != 0 && flags & (O_CREAT | O_TMPFILE) == 0 {
+            return -EINVAL;
+        }
+        if resolve & (RESOLVE_IN_ROOT | RESOLVE_BENEATH) == RESOLVE_IN_ROOT | RESOLVE_BENEATH {
+            return -EINVAL;
+        }
+        if resolve & RESOLVE_CACHED != 0 {
+            return -EAGAIN;
+        }
+        let _ = (RESOLVE_NO_XDEV, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS);
+        let raw = match self.read_user_cstr(path) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        let dirfd = dirfd as i64;
+        let full = if resolve & (RESOLVE_IN_ROOT | RESOLVE_BENEATH) != 0 {
+            let root = match self.rename_base(dirfd, "x") {
+                Ok(r) => String::from(r),
+                Err(e) => return e,
+            };
+            if resolve & RESOLVE_BENEATH != 0 {
+                if raw.starts_with('/') {
+                    return -EXDEV;
+                }
+                let mut depth = 0i64;
+                for c in raw.split('/') {
+                    match c {
+                        "" | "." => {}
+                        ".." => depth -= 1,
+                        _ => depth += 1,
+                    }
+                    if depth < 0 {
+                        return -EXDEV;
+                    }
+                }
+            }
+            // Absolute paths and `..` resolve against the dirfd root.
+            let rel = match CowVfs::normalize_path("/", &raw) {
+                Ok(r) => r,
+                Err(e) => return e.to_errno(),
+            };
+            mounts::join_under(&root, if rel == "/" { "" } else { &rel })
+        } else {
+            match self.at_path(dirfd, raw) {
+                Ok(s) => s,
+                Err(e) => return e,
+            }
+        };
+        self.open_path_mode(&full, flags, mode as u16)
+            .map(|fd| fd as i64)
+            .unwrap_or_else(|e| e)
+    }
+
+    /// `mount_setattr(dirfd, path, flags, attr, size)`: change per-mount
+    /// ro/nosuid/nodev/noexec (and propagation) of the mount at `path`.
+    pub(super) fn sys_mount_setattr(
+        &mut self,
+        dirfd: u64,
+        path: u64,
+        flags: u64,
+        attr: u64,
+        size: u64,
+    ) -> i64 {
+        let r = (|| {
+            if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_RECURSIVE) != 0
+            {
+                return Err(-EINVAL);
+            }
+            if size < MOUNT_ATTR_SIZE_VER0 {
+                return Err(-EINVAL);
+            }
+            if size > 4096 {
+                return Err(-E2BIG);
+            }
+            let mut buf = alloc::vec![0u8; size as usize];
+            self.copy_in(attr, &mut buf)?;
+            if buf[MOUNT_ATTR_SIZE_VER0 as usize..].iter().any(|&b| b != 0) {
+                return Err(-E2BIG);
+            }
+            let w =
+                |i: usize| u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+            let (set, clr, prop, userns) = (w(0), w(1), w(2), w(3));
+            if (set | clr) & !MOUNT_ATTR_KNOWN != 0 || userns != 0 && set & 0x0010_0000 == 0 {
+                return Err(-EINVAL);
+            }
+            // ID-mapped mounts and atime policy are not modelled.
+            if (set | clr) & 0x0010_0000 != 0 {
+                return Err(-EINVAL);
+            }
+            let raw = self.read_user_cstr(path)?;
+            let dirfd = dirfd as i64;
+            let p = if raw.is_empty() {
+                if flags & AT_EMPTY_PATH == 0 {
+                    return Err(-ENOENT);
+                }
+                match self.fds.get(dirfd as i32 as usize).and_then(Option::as_ref) {
+                    Some(FdEntry::File { path, .. }) => path.clone(),
+                    _ => return Err(-9),
+                }
+            } else {
+                let a = self.at_path(dirfd, raw)?;
+                self.ns_norm(&a)?
+            };
+            if !self.vfs.has_mount_ns() {
+                return Err(-EPERM);
+            }
+            if !self.path_exists(&p) {
+                return Err(-ENOENT);
+            }
+            self.flush_wbuf();
+            let rec = flags & AT_RECURSIVE != 0;
+            let (s, c) = (attr_to_ms(set), attr_to_ms(clr));
+            self.vfs.with_mounts(|t| {
+                let targets: Vec<(String, u64)> = t
+                    .mounts()
+                    .iter()
+                    .filter(|m| m.target == p || (rec && mounts::is_under(&m.target, &p)))
+                    .map(|m| (m.target.clone(), m.flags))
+                    .collect();
+                if targets.iter().all(|(tg, _)| *tg != p) {
+                    return Err(-EINVAL);
+                }
+                for (tg, f) in targets {
+                    t.remount(&tg, (f & !c) | s)?;
+                }
+                if prop != 0 {
+                    let r = if rec { mounts::MS_REC } else { 0 };
+                    t.set_propagation(&p, prop | r)?;
+                }
+                Ok(())
+            })
+        })();
+        r.map(|()| 0).unwrap_or_else(|e| e)
     }
 
     pub(super) fn sys_mount(&mut self, src: u64, target: u64, fstype: u64, flags: u64) -> i64 {
@@ -175,4 +402,29 @@ impl ProcessContext {
 #[allow(dead_code)]
 fn fresh() -> MountTable {
     MountTable::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_fd_magic_links_name_only_own_fds() {
+        assert_eq!(proc_fd_num("/proc/self/fd/7", 42), Some(7));
+        assert_eq!(proc_fd_num("/proc/42/fd/12", 42), Some(12));
+        assert_eq!(proc_fd_num("/proc/43/fd/12", 42), None);
+        assert_eq!(proc_fd_num("/proc/self/fd/", 42), None);
+        assert_eq!(proc_fd_num("/proc/self/fd/1x", 42), None);
+        assert_eq!(proc_fd_num("/proc/self/fdinfo/1", 42), None);
+    }
+
+    #[test]
+    fn mount_attr_bits_map_to_ms_flags() {
+        assert_eq!(attr_to_ms(MOUNT_ATTR_RDONLY), mounts::MS_RDONLY);
+        assert_eq!(
+            attr_to_ms(MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC),
+            mounts::MS_NOSUID | mounts::MS_NODEV | mounts::MS_NOEXEC
+        );
+        assert_eq!(attr_to_ms(0x70), 0);
+    }
 }

@@ -185,7 +185,11 @@ pub fn cpu_weight() -> u64 {
 pub fn parse_cpu_weight(src: &[u8]) -> Result<u64, i64> {
     let s = core::str::from_utf8(src).map_err(|_| -22)?.trim();
     let w: u64 = s.parse().map_err(|_| -22)?;
-    if (1..=10_000).contains(&w) { Ok(w) } else { Err(-34) }
+    if (1..=10_000).contains(&w) {
+        Ok(w)
+    } else {
+        Err(-34)
+    }
 }
 
 pub fn set_cpu_weight(w: u64) {
@@ -212,14 +216,20 @@ mod cpu_tests {
     #[test]
     fn cpu_stat_matches_linux_layout() {
         let t = render_cpu_stat(7, 5);
-        let keys: alloc::vec::Vec<&str> =
-            t.lines().map(|l| l.split(' ').next().unwrap()).collect();
+        let keys: alloc::vec::Vec<&str> = t.lines().map(|l| l.split(' ').next().unwrap()).collect();
         assert_eq!(
             keys,
             [
-                "usage_usec", "user_usec", "system_usec", "nice_usec",
-                "core_sched.force_idle_usec", "nr_periods", "nr_throttled",
-                "throttled_usec", "nr_bursts", "burst_usec"
+                "usage_usec",
+                "user_usec",
+                "system_usec",
+                "nice_usec",
+                "core_sched.force_idle_usec",
+                "nr_periods",
+                "nr_throttled",
+                "throttled_usec",
+                "nr_bursts",
+                "burst_usec"
             ]
         );
         assert!(t.starts_with("usage_usec 12\nuser_usec 7\nsystem_usec 5\n"));
@@ -231,7 +241,10 @@ mod cpu_tests {
 pub fn cpu_usage_cycles() -> (u64, u64) {
     let kern = CPU_KERN.load(Relaxed);
     let wall = hal::rng::rdtsc().wrapping_sub(CPU_START.load(Relaxed));
-    (wall.saturating_sub(kern), kern.saturating_sub(CPU_IDLE.load(Relaxed)))
+    (
+        wall.saturating_sub(kern),
+        kern.saturating_sub(CPU_IDLE.load(Relaxed)),
+    )
 }
 
 /// Linux `cpu.stat` text for `(user, system)` microseconds (cgroup with the
@@ -440,12 +453,7 @@ fn record(tag: &str, f: [u64; REC_FIELDS - 3]) {
     NREC_USED.store(i as u64 + 1, Relaxed);
     // Stream each sample as it completes so a harness TTL kill keeps the
     // samples already done (the host appends every console snapshot).
-    hal::kprintln!(
-        "[bench-sample] {} i={} cyc={}",
-        unpack_tag(t),
-        i,
-        f[0]
-    );
+    hal::kprintln!("[bench-sample] {} i={} cyc={}", unpack_tag(t), i, f[0]);
 }
 
 fn median(v: &mut [u64]) -> u64 {

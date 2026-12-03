@@ -118,6 +118,22 @@ copy_shared_deps "$STAGE/bin/cgroup_golden"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/mount_accept.c" -o "$STAGE/bin/mount_accept"
 copy_shared_deps "$STAGE/bin/mount_accept"
 printf '%s\n' /workspace /bin/mount_accept > "$STAGE/workspace/acceptance.d/46-mount-ns.run"
+# P1.2 gate: the real bwrap binary running justrust's exact canonical
+# workspace mount (remote_agent.rs): bind cwd at a canonical path, chdir
+# there, and prove Cargo.toml is visible.
+mkdir -p "$STAGE/usr/bin" "$STAGE/workspace/bwproj" "$STAGE/work/canon"
+if [[ ! -x /usr/bin/bwrap ]]; then
+  # Cloud job containers predate the gate; Dockerfile now includes it.
+  sudo pacman -S --noconfirm --needed bubblewrap >/dev/null
+fi
+cp -L /usr/bin/bwrap "$STAGE/usr/bin/bwrap"
+cp -L /usr/bin/test "$STAGE/usr/bin/test"
+copy_shared_deps /usr/bin/bwrap
+copy_shared_deps /usr/bin/test
+printf '[package]\nname = "bwproj"\n' > "$STAGE/workspace/bwproj/Cargo.toml"
+printf '%s\n' /workspace/bwproj /usr/bin/bwrap --unshare-user --uid 0 --gid 0 \
+  --dev-bind / / --bind /workspace/bwproj /work/canon --chdir /work/canon \
+  -- /usr/bin/test -f Cargo.toml > "$STAGE/workspace/acceptance.d/47-bwrap.run"
 # Live-snapshot workspace bench (snap_bench.c). Always staged; the run spec
 # exists only with SNAP_BENCH=1 (4-way flag) and runs once per size (.once:
 # the program samples internally, SNAP_SAMPLES freeze/thaw/fork rounds).

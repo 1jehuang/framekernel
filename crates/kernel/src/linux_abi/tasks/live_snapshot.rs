@@ -219,7 +219,11 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         + snap.members.len() as u64
         + snap.zombies.len() as u64
         + extra_threads(&snap.proc)
-        + snap.members.iter().map(|m| extra_threads(&m.proc)).sum::<u64>();
+        + snap
+            .members
+            .iter()
+            .map(|m| extra_threads(&m.proc))
+            .sum::<u64>();
     if s.pids.spawn(ntasks).is_err() {
         return SyscallAction::Return(-EAGAIN);
     }

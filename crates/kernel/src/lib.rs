@@ -5,6 +5,7 @@ extern crate alloc;
 
 pub mod arena;
 pub mod bench;
+pub mod caps;
 pub mod cas;
 pub mod clock;
 pub mod control_plane;
@@ -173,7 +174,10 @@ fn run_build_fixture_in(
     linux_abi::sweep_shared_ro();
     // Every launch is a fresh tenant: fence it off from whoever ran here.
     let tenant = NEXT_TENANT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    assert!(hal::mitigation::enter_tenant(tenant), "cross-tenant switch not fenced");
+    assert!(
+        hal::mitigation::enter_tenant(tenant),
+        "cross-tenant switch not fenced"
+    );
     kprintln!(
         "[rust-kernel] acceptance entering {} heap={}K",
         path,

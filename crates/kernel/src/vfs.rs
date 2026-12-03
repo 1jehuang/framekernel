@@ -115,6 +115,17 @@ pub struct VfsDiffEntry {
     pub kind: VfsChangeKind,
 }
 
+/// `/proc/<pid|self>/ns`: the namespace directory exists for every task
+/// (bwrap opens it O_PATH to read namespace ids; missing entries are skipped).
+/// `/proc/<pid|self>` and its `ns` subdirectory are synthetic directories.
+fn is_proc_ns_dir(p: &str) -> bool {
+    p.strip_prefix("/proc/")
+        .map(|r| r.strip_suffix("/ns").unwrap_or(r))
+        .is_some_and(|pid| {
+            pid == "self" || (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
 /// Per-sandbox Copy-on-Write filesystem with quota enforcement.
 ///
 /// A cheap handle: [`CowVfs::share`] gives another handle to the same
@@ -452,7 +463,7 @@ impl CowVfs {
         let Ok(p) = self.xl(cwd, raw, false) else {
             return false;
         };
-        self.inner.lock().is_dir("/", &p)
+        is_proc_ns_dir(&p) || self.inner.lock().is_dir("/", &p)
     }
     pub fn mksock(&mut self, cwd: &str, raw: &str, id: u64) -> Result<(), VfsError> {
         let p = self.xl(cwd, raw, true)?;
@@ -921,6 +932,9 @@ impl VfsState {
             // Linux default heuristic overcommit. jemalloc (rustc) reads this at init;
             // a missing file makes it assume no overcommit and purge differently.
             "/proc/sys/vm/overcommit_memory" => return pseudo(b"0\n".as_slice()),
+            "/proc/sys/kernel/overflowuid" | "/proc/sys/kernel/overflowgid" => {
+                return pseudo(b"65534\n".as_slice());
+            }
             // jemalloc reads this at init too. rk never backs memory with
             // huge pages, so it reports Linux's `never` mode truthfully.
             "/sys/kernel/mm/transparent_hugepage/enabled" => {

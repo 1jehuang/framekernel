@@ -190,6 +190,9 @@ pub const SUPPORTED: &[Supported] = &[
     ms(112, "setsid"),
     ms(121, "getpgid"),
     ms(124, "getsid"),
+    // Capability sets (`crate::caps`), Linux cap_capset subset rules.
+    m(125, "capget"),
+    m(126, "capset"),
     ms(131, "sigaltstack"),
     m(137, "statfs"),
     m(138, "fstatfs"),
@@ -235,8 +238,10 @@ pub const SUPPORTED: &[Supported] = &[
     m(277, "sync_file_range"),
     ms(280, "utimensat"),
     m(281, "epoll_pwait"),
+    l(282, "signalfd", "signalfd4"),
     m(284, "eventfd"),
     ms(288, "accept4"),
+    m(289, "signalfd4"),
     m(290, "eventfd2"),
     m(291, "epoll_create1"),
     m(292, "dup3"),
@@ -254,7 +259,9 @@ pub const SUPPORTED: &[Supported] = &[
     m(332, "statx"),
     ms(334, "rseq"),
     m(436, "close_range"),
+    m(437, "openat2"),
     m(439, "faccessat2"),
+    m(442, "mount_setattr"),
     m(452, "fchmodat2"),
 ];
 
@@ -330,7 +337,6 @@ pub const PLANNED_SYSCALLS: &[(u64, &str)] = &[
     (260, "fchownat"),
     (283, "timerfd_create"),
     (286, "timerfd_settime"),
-    (289, "signalfd4"),
     (294, "inotify_init1"),
     (308, "setns"),
     (435, "clone3"),

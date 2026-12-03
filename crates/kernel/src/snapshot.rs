@@ -344,4 +344,3 @@ mod tests {
         assert!(remote.vfs.is_dir("/workspace", "out"));
     }
 }
-
