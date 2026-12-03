@@ -1967,7 +1967,47 @@ impl ProcessContext {
             return -EINVAL;
         };
         paging::unmap_owned_range(addr, pages, mm::dealloc_frame);
+        self.drop_vmas(addr, addr + pages * PAGE_SIZE);
         0
+    }
+
+    /// Remove `[start, end)` from the VMA list, trimming or splitting
+    /// partially covered VMAs, so later faults there SIGSEGV (Linux) and the
+    /// unmapped file's `FileRef` is released.
+    fn drop_vmas(&mut self, start: u64, end: u64) {
+        let mut i = 0;
+        while i < self.vmas.len() {
+            let v = &mut self.vmas[i];
+            if v.end <= start || v.start >= end {
+                i += 1;
+                continue;
+            }
+            if v.start >= start && v.end <= end {
+                self.vmas.remove(i);
+                continue;
+            }
+            if v.start < start && v.end > end {
+                let tail = Vma {
+                    start: end,
+                    end: v.end,
+                    flags: v.flags,
+                    file_data: v.file_data.clone(),
+                    file_off: v.file_off + (end - v.start),
+                    file_path: v.file_path.clone(),
+                };
+                v.end = start;
+                self.vmas.insert(i + 1, tail);
+                i += 2;
+                continue;
+            }
+            if v.start < start {
+                v.end = start;
+            } else {
+                v.file_off += end - v.start;
+                v.start = end;
+            }
+            i += 1;
+        }
     }
 
     /// `madvise(2)`. Pure hints succeed. `MADV_DONTNEED` keeps Linux's
@@ -3420,11 +3460,11 @@ static CURRENT_PROC: SpinLock<Option<ProcessContext>> = SpinLock::new(None);
 /// Host-wide zero-copy read-only CAS page cache: `(Arc_data_ptr, file_offset) -> PhysFrame`.
 /// Shared across all tenants and isolated PML4s for `USER_RX` `.so`/`.rlib` pages.
 /// Each entry pins its source `Arc` so the address key can never be reused by
-/// a different file's bytes while the cached frame is live.
-#[allow(clippy::type_complexity)]
-static SHARED_RO_PAGES: SpinLock<
-    alloc::collections::BTreeMap<(usize, usize), (mm::SharedFrame, FileRef)>,
-> = SpinLock::new(alloc::collections::BTreeMap::new());
+/// a different file's bytes while the entry exists, and holds the frame's
+/// owner reference (each mapping holds another; see `sweep_shared_ro`).
+static SHARED_RO_PAGES: SpinLock<SharedRoPages> =
+    SpinLock::new(alloc::collections::BTreeMap::new());
+type SharedRoPages = alloc::collections::BTreeMap<(usize, usize), (mm::SharedOwner, FileRef)>;
 
 /// Map file page `file_pos` of `data` read-only at `va` from the shared
 /// cross-tenant page cache, filling the cache on a miss. Returns `Some(hit)`.
@@ -3436,15 +3476,22 @@ pub(crate) fn map_shared_file_page(
 ) -> Option<bool> {
     let key = (Arc::as_ptr(data) as usize, file_pos);
     let mut cache = SHARED_RO_PAGES.lock();
-    let (shared, hit) = if let Some(&(f, _)) = cache.get(&key) {
-        (f, true)
+    let (shared, hit) = if let Some((o, _)) = cache.get(&key) {
+        (o.frame(), true)
     } else {
         let frame = mm::alloc_frame()?;
         fill_file_frame(&frame, data, file_pos);
-        // The cache takes ownership; cached frames are never freed.
-        let shared = frame.into_shared();
-        cache.insert(key, (shared, data.clone()));
-        (shared, false)
+        // The cache takes the owner reference.
+        match frame.into_shared() {
+            Ok(owner) => {
+                let shared = owner.frame();
+                cache.insert(key, (owner, data.clone()));
+                shared_ro_inserted(&mut cache);
+                (shared, false)
+            }
+            // Reference table full: a private read-only copy.
+            Err(frame) => return paging::map_4k(va, frame, flags).ok().map(|()| false),
+        }
     };
     paging::map_4k_shared(va, shared, flags).ok()?;
     Some(hit)
@@ -3482,33 +3529,48 @@ pub fn shared_ro_frames() -> usize {
     SHARED_RO_PAGES.lock().len()
 }
 
-/// Shared frames whose file died: unreachable, but still not reusable until
-/// `hal::mm` can free a `SharedFrame` (needs a per-frame map count).
-static SHARED_RO_ORPHANED: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-/// Drop cache entries whose file is held by nothing but the cache. No VFS
-/// can open it and no VMA maps it (every shared-frame PTE lives under a VMA
-/// holding the same `FileRef`), so the pinned file bytes are released.
-/// Entries are removed, not kept: once the `Arc` is freed its address key
-/// may be reused by another file. Returns the entries dropped.
+/// Drop cache entries whose file is held by nothing but the cache: no VFS
+/// can open it and no VMA maps it, so the pinned file bytes are released and
+/// each frame's owner reference dropped (the frame is freed once no PTE
+/// still maps it). Entries are removed, not kept: once the `Arc` is freed
+/// its address key may be reused by another file. Returns entries dropped.
 pub fn sweep_shared_ro() -> usize {
-    let mut cache = SHARED_RO_PAGES.lock();
-    let before = cache.len();
+    sweep_shared_ro_locked(&mut SHARED_RO_PAGES.lock())
+}
+
+/// Cache size that triggers the next automatic sweep on insert.
+static SHARED_RO_SWEEP_AT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(SHARED_RO_SWEEP_MIN);
+const SHARED_RO_SWEEP_MIN: usize = 4096;
+
+/// After an insert: once the cache doubles past its post-sweep size, drop
+/// dead entries, so a process mmapping a stream of fresh files keeps the
+/// cache within 2x its live set (amortized O(1) per insert).
+fn shared_ro_inserted(cache: &mut SharedRoPages) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if cache.len() >= SHARED_RO_SWEEP_AT.load(Relaxed) {
+        sweep_shared_ro_locked(cache);
+        SHARED_RO_SWEEP_AT.store((cache.len() * 2).max(SHARED_RO_SWEEP_MIN), Relaxed);
+    }
+}
+
+fn sweep_shared_ro_locked(cache: &mut SharedRoPages) -> usize {
     // Every cached page of a file holds its own clone of the `FileRef`.
     let mut held: alloc::collections::BTreeMap<usize, usize> = alloc::collections::BTreeMap::new();
     for &(ptr, _) in cache.keys() {
         *held.entry(ptr).or_default() += 1;
     }
-    cache.retain(|&(ptr, _), (_, data)| Arc::strong_count(data) > held[&ptr]);
-    let gone = before - cache.len();
-    SHARED_RO_ORPHANED.fetch_add(gone, core::sync::atomic::Ordering::Relaxed);
-    gone
-}
-
-/// Shared frames orphaned by [`sweep_shared_ro`] so far.
-pub fn shared_ro_orphaned() -> usize {
-    SHARED_RO_ORPHANED.load(core::sync::atomic::Ordering::Relaxed)
+    let dead: alloc::vec::Vec<(usize, usize)> = cache
+        .iter()
+        .filter(|((ptr, _), (_, data))| Arc::strong_count(data) <= held[ptr])
+        .map(|(k, _)| *k)
+        .collect();
+    for k in &dead {
+        if let Some((owner, _)) = cache.remove(k) {
+            owner.release();
+        }
+    }
+    dead.len()
 }
 
 /// Install the active `ProcessContext` before entering Ring 3.
@@ -3702,8 +3764,8 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
                 }
                 let file_pos = (vma.file_off + (p - vma.start)) as usize;
                 let key = (Arc::as_ptr(data) as usize, file_pos);
-                let shared = if let Some(&(f, _)) = cache.get(&key) {
-                    f
+                let shared = if let Some((o, _)) = cache.get(&key) {
+                    o.frame()
                 } else if p != page {
                     p += PAGE_SIZE;
                     continue;
@@ -3718,10 +3780,20 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
                     if p == page {
                         kind = Fault::SharedMiss;
                     }
-                    // The cache takes ownership; cached frames are never freed.
-                    let shared = frame.into_shared();
-                    cache.insert(key, (shared, data.clone()));
-                    shared
+                    // The cache takes the owner reference.
+                    match frame.into_shared() {
+                        Ok(owner) => {
+                            let shared = owner.frame();
+                            cache.insert(key, (owner, data.clone()));
+                            shared_ro_inserted(&mut cache);
+                            shared
+                        }
+                        // Reference table full: a private read-only copy.
+                        Err(frame) => {
+                            let ok = paging::map_4k(p, frame, vma.flags).is_ok();
+                            return (ok, if ok { kind } else { Fault::Failed });
+                        }
+                    }
                 };
                 let ok = paging::map_4k_shared(p, shared, vma.flags).is_ok();
                 if p == page && !ok {

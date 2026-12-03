@@ -56,15 +56,20 @@ impl PhysFrame {
         Self::from_raw(self.addr)
     }
 
-    /// Permanently convert an exclusively owned frame into a shared, read-only,
-    /// never-freed frame (cross-tenant CAS page cache). Consumes the owner token,
-    /// so the frame can never return to the allocator or be written via safe APIs.
+    /// Convert an exclusively owned frame into a shared, read-only frame (the
+    /// cross-tenant CAS page cache). Consumes the owner token: safe code can
+    /// never write it again. The returned [`SharedOwner`] holds one reference;
+    /// every `FLAG_SHARED` PTE holds another, and the frame returns to the
+    /// allocator when the last one goes. `Err(self)` (frame untouched) if the
+    /// reference table is full: map the frame privately instead.
     #[inline]
-    pub fn into_shared(self) -> SharedFrame {
-        SharedFrame {
-            addr: self.addr,
-            _cap: (),
+    pub fn into_shared(self) -> Result<SharedOwner, PhysFrame> {
+        if !SHARED_REFS.lock().register(self.addr) {
+            return Err(self);
         }
+        Ok(SharedOwner {
+            frame: SharedFrame::from_raw(self.addr),
+        })
     }
 
     #[inline]
@@ -82,12 +87,71 @@ impl PhysFrame {
     }
 }
 
-/// A permanently shared, immutable frame (only obtainable from
-/// [`PhysFrame::into_shared`]). Copyable because it confers no write or free right.
+/// A shared, immutable frame handle (only obtainable from a [`SharedOwner`]
+/// or [`PublishedFrame::shared`]). Copyable because it confers no write or
+/// free right; HAL APIs taking one (`map_4k_shared`, [`copy_frame`]) refuse a
+/// frame whose last reference is gone, so a stale copy is harmless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SharedFrame {
     pub addr: u64,
     _cap: (),
+}
+
+/// The owner reference of a shared frame (linear: not `Copy`/`Clone`).
+/// Dropping it without [`SharedOwner::release`] keeps the frame forever.
+#[derive(Debug)]
+pub struct SharedOwner {
+    frame: SharedFrame,
+}
+
+impl SharedOwner {
+    /// Handle for mapping (`map_4k_shared`) while the owner lives.
+    #[inline]
+    pub fn frame(&self) -> SharedFrame {
+        self.frame
+    }
+
+    /// Drop the owner reference: the frame is freed now if no PTE maps it,
+    /// otherwise when the last mapping goes.
+    pub fn release(self) {
+        shared_dec(self.frame);
+    }
+}
+
+/// Reference counts of every live shared frame (see `shared_refs`).
+static SHARED_REFS: SpinLock<crate::shared_refs::RefTable<{ crate::shared_refs::CAPACITY }>> =
+    SpinLock::new(crate::shared_refs::RefTable::new());
+
+/// Shared frames returned to the allocator so far.
+static SHARED_FREED: AtomicU64 = AtomicU64::new(0);
+
+/// Add a reference (a new `FLAG_SHARED` leaf). `false` if the frame is not
+/// live (never shared, already freed) or saturated: do not map it.
+pub(crate) fn shared_inc(f: SharedFrame) -> bool {
+    SHARED_REFS
+        .lock()
+        .apply(f.addr, crate::shared_refs::RefOp::Inc)
+        .is_ok()
+}
+
+/// Drop a reference (a leaf removed after its shootdown, or the owner);
+/// frees the frame at zero. An untracked frame is ignored (never freed).
+pub(crate) fn shared_dec(f: SharedFrame) {
+    let r = SHARED_REFS
+        .lock()
+        .apply(f.addr, crate::shared_refs::RefOp::Dec);
+    if r == Ok(crate::shared_refs::RefStep::Free) {
+        SHARED_FREED.fetch_add(1, Ordering::Relaxed);
+        dealloc_frame(PhysFrame::from_raw(f.addr));
+    }
+}
+
+/// `(live shared frames, shared frames freed so far)`.
+pub fn shared_frame_stats() -> (usize, u64) {
+    (
+        SHARED_REFS.lock().len(),
+        SHARED_FREED.load(Ordering::Relaxed),
+    )
 }
 
 impl SharedFrame {
@@ -119,9 +183,11 @@ pub struct PublishedFrame {
 }
 
 impl PublishedFrame {
-    /// Take ownership of `frame` forever and zero it.
+    /// Take ownership of `frame` forever and zero it. The frame is registered
+    /// as a shared frame whose owner reference is never released.
     pub fn new(frame: PhysFrame) -> Self {
         zero_frame(&frame);
+        let _ = SHARED_REFS.lock().register(frame.addr);
         Self { frame }
     }
 
@@ -921,13 +987,20 @@ pub fn zero_frame(frame: &PhysFrame) {
     let _ = frame;
 }
 
-/// Copy all 4 KiB of `src` into `dst` (private copy-on-write break).
+/// Copy all 4 KiB of `src` into `dst` (private copy-on-write break). Refused
+/// if `src` is no longer a live shared frame; the reference table stays
+/// locked across the copy, so `src` cannot be freed mid-copy.
 pub fn copy_frame(dst: &PhysFrame, src: SharedFrame) -> Result<(), &'static str> {
     if dst.addr == src.addr || !frame_write_admitted(dst) || !src.addr.is_multiple_of(PAGE_SIZE) {
         return Err("copy_frame rejected aliased, misaligned or kernel-reserved frame");
     }
+    let refs = SHARED_REFS.lock();
+    if refs.count(src.addr) == 0 {
+        return Err("copy_frame source is not a live shared frame");
+    }
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    // SAFETY: both frames are distinct, 4 KiB-aligned identity-mapped RAM; caller owns `dst`.
+    // SAFETY: both frames are distinct, 4 KiB-aligned identity-mapped RAM; caller owns `dst`;
+    // `src` is a live shared frame and `refs` (held) keeps it from being freed.
     unsafe {
         core::ptr::copy_nonoverlapping(
             crate::phys::ptr::<u8>(src.addr) as *const u8,
@@ -935,6 +1008,7 @@ pub fn copy_frame(dst: &PhysFrame, src: SharedFrame) -> Result<(), &'static str>
             PAGE_SIZE as usize,
         );
     }
+    drop(refs);
     Ok(())
 }
 

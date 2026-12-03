@@ -49,11 +49,14 @@ for l in sys.stdin:
   ex=' '.join(re.findall(r'(?:idle~|switches|preempts)=\S+',l))
   print(f'   {m[1]:<24} med/min/max/user/sys/fault', ' '.join(f'{int(x)/1e6:.1f}' for x in m.groups()[2:]),'Mcyc',ex)"
   # Frame-leak gate: workloads must return every frame between repeats
-  # (fe532dd leaked ~908 frames per root execve). cargo build writes
-  # target/ into a VFS fork dropped after each repeat; their mmapped outputs'
-  # shared page-cache frames are counted in shared_ro_orphaned until
-  # hal::mm can free SharedFrames, so the gate checks frames - orphaned.
-  leaks=$(grep -a '^\[workload\] \(/bin/\(lld-wrap\|concurrency_probe\|realloc_probe\|timed_waits\) \|/bin/cargo build \)' "$OUT/qb-$tag.serial.log" | awk '{match($0,/frames_in_use=[0-9]+/); f=substr($0,RSTART+14,RLENGTH-14)+0; o=0; if(match($0,/shared_ro_orphaned=[0-9]+/)) o=substr($0,RSTART+19,RLENGTH-19)+0; f-=o; k=$2" "$3; if((k) in last && f!=last[k]) printf "%s +%d ", k, f-last[k]; last[k]=f}')
+  # (fe532dd leaked ~908 frames per root execve). cargo build/test write
+  # target/ into a VFS fork dropped after each repeat; the mmapped outputs'
+  # shared page-cache frames are refcounted and freed (shared_freed grows).
+  # Gate on frames - shared_ro: live cache entries may legitimately grow by
+  # a page when fault-around timing touches a new page of a live file.
+  # Keys include label= so the two cargo test fixtures differ. The first
+  # sample is warm-up (lazy cache fills/sweeps); repeats 2.. must be flat.
+  leaks=$(grep -a '^\[workload\] \(/bin/\(lld-wrap\|concurrency_probe\|realloc_probe\|timed_waits\) \|/bin/cargo \(build\|test\) \)' "$OUT/qb-$tag.serial.log" | awk '{match($0,/frames_in_use=[0-9]+/); f=substr($0,RSTART+14,RLENGTH-14)+0; if(match($0,/shared_ro=[0-9]+/)) f-=substr($0,RSTART+10,RLENGTH-10); l=""; if(match($0,/label=[^ ]*/)) l=substr($0,RSTART+6,RLENGTH-6); k=$2" "$3"/"l; n[k]++; if(n[k]>2 && f!=last[k]) printf "%s +%d ", k, f-last[k]; last[k]=f}')
   if [[ -n "$leaks" ]]; then echo "== $R FRAME LEAK across repeats: $leaks"; fail=1; fi
   rm -rf "$RUN"
 done

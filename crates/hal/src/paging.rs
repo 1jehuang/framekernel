@@ -328,15 +328,21 @@ mod x86_64 {
         }
     }
 
-    /// Release a leaf replaced or removed from the active tree. Private leaves
-    /// return to the allocator; `FLAG_SHARED` leaves stay owned by their cache.
+    /// Release a leaf replaced or removed from the active tree (after its
+    /// shootdown). Private leaves return to the allocator; a `FLAG_SHARED`
+    /// leaf drops its reference on the shared frame.
     /// Frames `move_range` leaked because a TLB shootdown was not acknowledged.
     pub(super) static MOVE_LEAKED_FRAMES: core::sync::atomic::AtomicU64 =
         core::sync::atomic::AtomicU64::new(0);
 
     fn release_leaf(entry: u64) {
-        if entry & FLAG_PRESENT != 0 && entry & FLAG_SHARED == 0 {
+        if entry & FLAG_PRESENT == 0 {
+            return;
+        }
+        if entry & FLAG_SHARED == 0 {
             mm::dealloc_frame(PhysFrame::from_raw(entry & ADDR_MASK));
+        } else {
+            mm::shared_dec(mm::SharedFrame::from_raw(entry & ADDR_MASK));
         }
     }
 
@@ -384,7 +390,8 @@ mod x86_64 {
         }
     }
 
-    /// Map a cache-owned shared frame read-only; the leaf carries `FLAG_SHARED`.
+    /// Map a live shared frame read-only; the leaf carries `FLAG_SHARED` and
+    /// holds one reference on the frame (dropped when the leaf goes).
     pub fn map_4k_shared(
         vaddr: u64,
         frame: mm::SharedFrame,
@@ -396,21 +403,31 @@ mod x86_64 {
         if fork_mapping_locked(read_cr3()) {
             return Err("serialized child mappings are immutable");
         }
-        let old = walk::map_4k_soft_in(
+        if !mm::shared_inc(frame) {
+            return Err("shared frame is no longer live");
+        }
+        let old = match walk::map_4k_soft_in(
             &mut ActiveTables,
             read_cr3(),
             vaddr,
             frame.addr,
             flags,
             FLAG_SHARED,
-        )?;
+        ) {
+            Ok(old) => old,
+            Err(e) => {
+                mm::shared_dec(frame);
+                return Err(e);
+            }
+        };
         if old & FLAG_PRESENT == 0 || flush_tlb(vaddr) {
             release_leaf(old);
         }
         Ok(())
     }
 
-    /// Unmap and return the leaf as an owned or shared frame.
+    /// Unmap and return the leaf as an owned or shared frame. A shared leaf's
+    /// reference is dropped here: the returned handle may already be freed.
     pub fn unmap_4k_entry(vaddr: u64) -> Option<Unmapped> {
         if fork_mapping_locked(read_cr3()) {
             return None;
@@ -421,13 +438,16 @@ mod x86_64 {
             return None;
         }
         Some(if e & FLAG_SHARED != 0 {
-            Unmapped::Shared(mm::SharedFrame::from_raw(e & ADDR_MASK))
+            let f = mm::SharedFrame::from_raw(e & ADDR_MASK);
+            mm::shared_dec(f);
+            Unmapped::Shared(f)
         } else {
             Unmapped::Owned(PhysFrame::from_raw(e & ADDR_MASK))
         })
     }
 
-    /// Free every user leaf (except `FLAG_SHARED`), every user table and the root.
+    /// Free every user leaf (dropping `FLAG_SHARED` references), every user
+    /// table and the root.
     pub fn destroy_user_pml4(root: u64) -> Result<(), &'static str> {
         let root = root & ADDR_MASK;
         if root == read_cr3() || SERIAL_CHILD.load(Ordering::Acquire) == root || root == 0 {
@@ -454,6 +474,8 @@ mod x86_64 {
                     free_level(e & ADDR_MASK, level - 1);
                 } else if level == 1 && e & FLAG_SHARED == 0 {
                     mm::dealloc_frame(PhysFrame::from_raw(e & ADDR_MASK));
+                } else if level == 1 {
+                    mm::shared_dec(mm::SharedFrame::from_raw(e & ADDR_MASK));
                 }
             }
             mm::dealloc_frame(PhysFrame::from_raw(table));
@@ -513,6 +535,8 @@ mod x86_64 {
                 for &(_, e) in &cleared[..n] {
                     if e & FLAG_SHARED == 0 {
                         free(PhysFrame::from_raw(e & ADDR_MASK));
+                    } else {
+                        mm::shared_dec(mm::SharedFrame::from_raw(e & ADDR_MASK));
                     }
                 }
             }
@@ -632,7 +656,10 @@ mod x86_64 {
             if ok {
                 for &(va, e, broken) in &touched[..n] {
                     if broken {
-                        break_share(va, mm::SharedFrame::from_raw(e & ADDR_MASK));
+                        // The leaf's reference keeps the frame live for the copy.
+                        let f = mm::SharedFrame::from_raw(e & ADDR_MASK);
+                        break_share(va, f);
+                        mm::shared_dec(f);
                     }
                 }
             }
@@ -809,6 +836,12 @@ mod x86_64 {
         }
         fn free(&mut self, frame: u64) {
             mm::dealloc_frame(PhysFrame::from_raw(frame));
+        }
+        fn share(&mut self, frame: u64) -> bool {
+            mm::shared_inc(mm::SharedFrame::from_raw(frame))
+        }
+        fn unshare(&mut self, frame: u64) {
+            mm::shared_dec(mm::SharedFrame::from_raw(frame));
         }
     }
 }
@@ -1435,6 +1468,11 @@ mod fork_tree {
         fn copy_leaf(&mut self, src: u64, dst: u64);
         fn free(&mut self, frame: u64);
         fn fill(&mut self, dst: u64, bytes: &[u8]);
+        /// Take a reference on a shared leaf's frame for an alias; `false`
+        /// if it cannot (then the leaf is copied privately instead).
+        fn share(&mut self, frame: u64) -> bool;
+        /// Drop a shared leaf's reference (its table is being destroyed).
+        fn unshare(&mut self, frame: u64);
     }
     pub(super) fn checked_slot(
         owner: u64,
@@ -1514,7 +1552,12 @@ mod fork_tree {
                 if level == 4 && e & FLAG_USER == 0 {
                     continue;
                 }
-                if e & FLAG_PRESENT != 0 && !(level == 1 && is_shared_ro_leaf(e)) {
+                if e & FLAG_PRESENT == 0 {
+                    continue;
+                }
+                if level == 1 && is_shared_ro_leaf(e) {
+                    m.unshare(e & ADDRESS);
+                } else {
                     destroy(m, e & ADDRESS, level - 1);
                 }
             }
@@ -1539,14 +1582,16 @@ mod fork_tree {
             {
                 return Err("unsupported user mapping in serialized fork");
             }
-            if level == 1 && is_shared_ro_leaf(e) {
-                // Immutable cross-tenant cache frame (never writable, never
-                // freed): alias it instead of copying 4 KiB per page.
+            if level == 1 && is_shared_ro_leaf(e) && m.share(e & ADDRESS) {
+                // Immutable cross-tenant cache frame (never writable): alias
+                // it (one more reference) instead of copying 4 KiB per page.
                 m.set(dst, i, e);
                 continue;
             }
             let child = m.alloc_zero()?;
-            m.set(dst, i, child | (e & !ADDRESS));
+            // A shared leaf that could not be aliased becomes a private copy.
+            let keep = if level == 1 { !FLAG_SHARED } else { !0 };
+            m.set(dst, i, child | (e & !ADDRESS & keep));
             if level == 1 {
                 m.copy_leaf(e & ADDRESS, child);
             } else {
@@ -1555,7 +1600,8 @@ mod fork_tree {
         }
         Ok(())
     }
-    /// A cache-owned shared leaf: aliased by fork, never freed by destroy.
+    /// A shared read-only leaf: aliased by fork (one reference each), its
+    /// reference dropped by destroy.
     fn is_shared_ro_leaf(e: u64) -> bool {
         e & (FLAG_SHARED | FLAG_WRITABLE) == FLAG_SHARED
     }
@@ -2382,6 +2428,8 @@ mod fork_tests {
         pages: BTreeMap<u64, Box<[u64; 512]>>,
         next: u64,
         remaining: usize,
+        /// Extra references taken on shared frames by fork aliases.
+        shared: BTreeMap<u64, u32>,
     }
     impl ForkMemory for Memory {
         fn alloc_zero(&mut self) -> Result<u64, &'static str> {
@@ -2407,6 +2455,20 @@ mod fork_tests {
         }
         fn free(&mut self, f: u64) {
             assert!(self.pages.remove(&f).is_some(), "double free");
+        }
+        fn share(&mut self, f: u64) -> bool {
+            *self.shared.entry(f).or_default() += 1;
+            true
+        }
+        fn unshare(&mut self, f: u64) {
+            let c = self
+                .shared
+                .get_mut(&f)
+                .expect("unshare of an unshared frame");
+            *c -= 1;
+            if *c == 0 {
+                self.shared.remove(&f);
+            }
         }
     }
     #[test]
@@ -2497,7 +2559,8 @@ mod fork_tests {
         assert_eq!(m.entry(leaf, 20), 123);
         destroy(&mut m, child, 4);
         assert_eq!(m.pages, before);
-        // Shared read-only cache leaves are aliased (no copy) and never freed.
+        // Shared read-only cache leaves are aliased (one more reference, no
+        // copy); destroying the clone drops exactly that reference.
         m.remaining = 1;
         let shared = m.alloc_zero().unwrap();
         m.set(table, 3, shared | PageFlags::USER_RO.0 | FLAG_SHARED);
@@ -2509,8 +2572,10 @@ mod fork_tests {
             ct = m.entry(ct, 1) & !4095;
         }
         assert_eq!(m.entry(ct, 3), m.entry(table, 3));
+        assert_eq!(m.shared.get(&shared), Some(&1));
         destroy(&mut m, child, 4);
         assert_eq!(m.pages, before);
+        assert!(m.shared.is_empty());
         m.set(table, 3, 0);
         m.free(shared);
         // A later unsupported global mapping must also unwind a previously copied leaf.

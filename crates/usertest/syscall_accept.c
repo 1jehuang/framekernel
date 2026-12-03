@@ -593,6 +593,30 @@ static int snapshot_tree_accept(int via_image) {
     return 0;
 }
 
+/* Read-only file mmaps go through the cross-tenant shared page cache.
+ * Mapping a stream of fresh files (each unlinked after use) must keep
+ * memory bounded: 4096 x 64 KiB = 256 MiB of distinct pages exceeds the
+ * 256 MiB QEMU guest, so leaked cache frames would exhaust RAM. Contents
+ * are checked so a recycled frame or reused cache key is caught. */
+static int mmap_fresh_files_accept(void) {
+    enum { FILES = 4096, PAGES = 16 };
+    static unsigned long buf[PAGES * 4096 / sizeof(unsigned long)];
+    const size_t words = 4096 / sizeof(unsigned long);
+    for (unsigned long n = 0; n < FILES; n++) {
+        for (unsigned long p = 0; p < PAGES; p++) buf[p * words] = n * PAGES + p + 1;
+        int fd = open("/workspace/mf.bin", O_CREAT | O_TRUNC | O_RDWR, 0644);
+        CHECK(fd >= 0);
+        CHECK(write(fd, buf, sizeof buf) == (ssize_t)sizeof buf);
+        unsigned long *m = mmap(0, sizeof buf, PROT_READ, MAP_PRIVATE, fd, 0);
+        CHECK(m != MAP_FAILED);
+        CHECK(close(fd) == 0);
+        CHECK(unlink("/workspace/mf.bin") == 0);
+        for (unsigned long p = 0; p < PAGES; p++) CHECK(m[p * words] == n * PAGES + p + 1);
+        CHECK(munmap(m, sizeof buf) == 0);
+    }
+    return 0;
+}
+
 int main(void) {
     int fd = open("/workspace/sa.txt", O_CREAT | O_TRUNC | O_RDWR, 0644);
     CHECK(fd >= 0);
@@ -884,6 +908,7 @@ int main(void) {
     CHECK(snapshot_tree_accept(1) == 0);
     CHECK(snapshot_image_accept() == 0);
     CHECK(snapshot_image_file_accept() == 0);
+    CHECK(mmap_fresh_files_accept() == 0);
     printf("syscall_accept: PASS\n");
     return 0;
 }

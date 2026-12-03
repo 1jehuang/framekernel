@@ -76,6 +76,11 @@ pub mod serial;
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
     allow(dead_code)
 )]
+mod shared_refs;
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
+    allow(dead_code)
+)]
 pub mod smp;
 pub mod syscall;
 pub mod tlb;

@@ -119,7 +119,7 @@ fn run_build_fixture_in(
     let cycles = hal::rng::rdtsc().wrapping_sub(t0);
     let tsc_hz = hal::rng::tsc_hz().0.max(1);
     kprintln!(
-        "[workload] {} {} status={} cycles={} ms={} frames_in_use={} shared_ro={} shared_ro_orphaned={} heap={}K",
+        "[workload] {} {} status={} cycles={} ms={} frames_in_use={} shared_ro={} shared_freed={} heap={}K label={}",
         path,
         argv.get(1).copied().unwrap_or(""),
         status,
@@ -127,8 +127,9 @@ fn run_build_fixture_in(
         (cycles as u128 * 1000 / tsc_hz as u128) as u64,
         hal::mm::frame_stats().0,
         linux_abi::shared_ro_frames(),
-        linux_abi::shared_ro_orphaned(),
-        hal::mm::heap_in_use() / 1024
+        hal::mm::shared_frame_stats().1,
+        hal::mm::heap_in_use() / 1024,
+        stats::summary_label()
     );
     stats::report(argv.get(1).copied().unwrap_or(path), cycles);
     (process, status)
@@ -1281,6 +1282,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     // switch path (CR3, XSAVE, FS.base, all GPRs via iretq).
                     hal::syscall::set_preempt_hook(Some(preempt_self));
                     hal::trap::start_preempt_timer(hal::trap::lapic_base(), 62_500);
+                    let ro_before = linux_abi::shared_ro_frames();
                     let (_, status) = run_build_fixture(
                         cproc.vfs.fork(),
                         116,
@@ -1290,6 +1292,16 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     hal::trap::stop_preempt_timer();
                     hal::syscall::set_preempt_hook(None);
                     assert_eq!(status, 0, "toolchain syscall acceptance failed");
+                    // mmap_fresh_files_accept maps 65536 pages of dead files:
+                    // the auto-sweep keeps the cache within 2x its live set.
+                    let ro_after = linux_abi::shared_ro_frames();
+                    kprintln!(
+                        "[rust-kernel] shared_ro cache {ro_before} -> {ro_after} after fresh-file mmaps"
+                    );
+                    assert!(
+                        ro_after <= 2 * ro_before.max(4096) + 64,
+                        "shared_ro cache unbounded: {ro_before} -> {ro_after}"
+                    );
                     let n = PREEMPTS.load(core::sync::atomic::Ordering::Relaxed);
                     assert!(n > 0, "timer never preempted Ring 3");
                     kprintln!("[rust-kernel] preemption acceptance: {n} Ring 3 timer switches");

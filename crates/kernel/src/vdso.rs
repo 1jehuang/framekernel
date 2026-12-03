@@ -5,7 +5,7 @@
 //! aliases them) and advertised through `AT_SYSINFO_EHDR`.
 
 use crate::clock;
-use hal::mm::{PublishedFrame, SharedFrame, SpinLock};
+use hal::mm::{PublishedFrame, SharedOwner, SpinLock};
 use hal::paging::{self, PageFlags};
 
 /// The vDSO image (regenerate with `crates/kernel/vdso/build.sh`).
@@ -31,7 +31,8 @@ struct Pages {
     /// Same clock words with `mono_syscall = 1`, mapped into thawed snapshot
     /// clones whose `CLOCK_MONOTONIC` lags (`ProcessContext::mono_lag`).
     vvar_lagged: PublishedFrame,
-    text: SharedFrame,
+    /// Owner reference held for the kernel's lifetime (never released).
+    text: SharedOwner,
     seq: u64,
 }
 
@@ -65,10 +66,13 @@ pub fn init(user_clock_offset_ns: u64) {
     if hal::mm::write_frame(&t, 0, IMAGE).is_err() {
         return;
     }
+    let Ok(text) = t.into_shared() else {
+        return;
+    };
     *g = Some(Pages {
         vvar: PublishedFrame::new(v),
         vvar_lagged: PublishedFrame::new(l),
-        text: t.into_shared(),
+        text,
         seq: 0,
     });
     drop(g);
@@ -102,7 +106,7 @@ pub fn map_current(mono_lagged: bool) -> Option<u64> {
     let p = g.as_ref()?;
     let vvar = if mono_lagged { &p.vvar_lagged } else { &p.vvar };
     paging::map_4k_shared(VVAR_ADDR, vvar.shared(), PageFlags::USER_RO).ok()?;
-    paging::map_4k_shared(VDSO_ADDR, p.text, PageFlags::USER_RX).ok()?;
+    paging::map_4k_shared(VDSO_ADDR, p.text.frame(), PageFlags::USER_RX).ok()?;
     Some(VDSO_ADDR)
 }
 

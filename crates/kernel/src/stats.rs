@@ -299,6 +299,15 @@ pub fn set_summary_label(label: Option<&str>) {
     }
 }
 
+/// The current summary label (empty if none).
+pub fn summary_label() -> alloc::string::String {
+    unpack_tag([
+        LABEL[0].load(Relaxed),
+        LABEL[1].load(Relaxed),
+        LABEL[2].load(Relaxed),
+    ])
+}
+
 fn record(tag: &str, f: [u64; REC_FIELDS - 3]) {
     let i = NREC_USED.load(Relaxed) as usize;
     if i >= NREC {
