@@ -1284,3 +1284,42 @@ The three iommu harnesses passed at unchanged bounds once f6287f1 replaced the l
 - Kani proves only the length/parse path of `open` (`prove_snapshot_seal_open_rejects_short`, pass in 6 s). A Kani round trip through the hash exceeded 50 min on 64 GiB, so tenant binding is host-tested only.
 
 **Infra note:** on the 30 GiB cloud runner, `RK_IMAGE=rk-kani` fails its docker build (rc 98). All of these runs used `--mem64`.
+
+### Frame capability closure and allocator-to-teardown lifecycle (2026-12-03)
+
+**P0.1: no safe forgery or retargeting of frame handles.** `PhysFrame::addr`
+and `SharedFrame::addr` were `pub` fields, so safe kernel code could take an
+owned token and rewrite it to name any frame (kernel image, page table,
+another tenant) before `map_4k`/`dealloc_frame`/`write_frame`. Both fields are
+now `pub(crate)` with a read-only `addr()` getter. Outside `hal` a frame token
+can only be minted by the allocator (`alloc_frame`, `alloc_frame_charged`,
+`alloc_contiguous`) or HAL unmap paths, cannot be cloned/copied, constructed
+or retargeted. Evidence is the type system, checked by `compile_fail` doctests
+on `PhysFrame` (struct literal, `new`, move-duplicate, `clone`, field write)
+and `SharedFrame` (field write); `justrust test -p hal --doc` passes. Kani
+cannot express "no safe program compiles", so this part is a typing argument,
+not a CBMC proof. Remaining forgery is HAL-internal only (`from_raw`/`alias`
+in `paging`, `pagebuf`, `nvme`, `heap_guard_selftest`, DMA bookkeeping).
+
+**P0.2: zero-before-exposure is now enforced by the HAL, not callers.** Every
+public allocation path goes through `mm::scrub_before_exposure`, which zeroes
+each issued frame (after the allocator lock drops) before the token is
+returned. Kernel callers that still call `zero_frame` after allocating now
+zero twice (a later cleanup can drop those calls). The TLB-ack reclaim
+decision of `unmap_4k_entry` and `unmap_owned_range` is factored into the
+pure `paging::reclaim_leaf`, which only reclaims after an acknowledged
+shootdown.
+
+| Harness | Property (production code) | Time |
+|---|---|---|
+| `mm::proofs::frame_lifecycle_zeroed_unique_and_tlb_safe` | Production bitmap allocator + `scrub_before_exposure` + map (token consumed by a leaf) + tenant stores/loads + unmap via `reclaim_leaf` with a symbolic shootdown ack + `try_dealloc_frame`. 2 tenants, 3 frames with arbitrary initial contents, 7 arbitrary steps (unwind 9). A frame is zero when first exposed, never issued while mapped or while a stale translation may reach it, a tenant never reads another tenant's bytes, and a frame is returned only after leaf clear + ack. Mutations: no-op scrub FAILS ("exposed a dirty frame"); ignoring `acked` in `reclaim_leaf` FAILS ("freed a frame a stale TLB may reach"). | 13 s |
+| `mm::proofs::bitmap_recycler_never_double_allocates` | Re-run unchanged, passes. | ~110 s |
+
+Run with `justrust verify -p hal --harness ...` on the hosted runner (Kani
+0.68.0, jobs capped to 1 at 30 GiB per harness), not on the laptop.
+Generalization: the bitmap recycler treats frames independently by index, so
+3 frames and 2 tenants cover every pairwise alias/reuse interleaving of one
+frame among owners. Still open: SMP/IRQ lock protocol proof, BootInfo
+normalization proof, HAL-internal `from_raw` call sites, and the shared
+(CAS) leaf path in this lifecycle (covered separately by the `shared_refs`
+harnesses).

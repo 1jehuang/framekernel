@@ -31,13 +31,27 @@ const MIN_ALLOC_ADDR: u64 = 0x10_0000;
 /// ```compile_fail
 /// fn dup(f: &hal::mm::PhysFrame) -> hal::mm::PhysFrame { f.clone() }
 /// ```
+/// ```compile_fail
+/// // Retargeting: an owned token cannot be pointed at another frame.
+/// fn retarget(f: &mut hal::mm::PhysFrame) { f.addr = 0x1000; }
+/// ```
+/// ```compile_fail
+/// fn retarget(f: &mut hal::mm::SharedFrame) { f.addr = 0x1000; }
+/// ```
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PhysFrame {
-    pub addr: u64,
+    pub(crate) addr: u64,
     _cap: (),
 }
 
 impl PhysFrame {
+    /// Physical address (read-only outside `hal`: the field is private so safe
+    /// code cannot retarget an owned token at another frame).
+    #[inline]
+    pub const fn addr(&self) -> u64 {
+        self.addr
+    }
+
     /// HAL-internal: wrap a raw physical address. Callers must ensure the
     /// address names a frame they own (allocator output, PTE contents, tests).
     #[inline]
@@ -93,7 +107,7 @@ impl PhysFrame {
 /// frame whose last reference is gone, so a stale copy is harmless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SharedFrame {
-    pub addr: u64,
+    pub(crate) addr: u64,
     _cap: (),
 }
 
@@ -155,6 +169,12 @@ pub fn shared_frame_stats() -> (usize, u64) {
 }
 
 impl SharedFrame {
+    /// Physical address (read-only outside `hal`).
+    #[inline]
+    pub const fn addr(&self) -> u64 {
+        self.addr
+    }
+
     #[inline]
     #[cfg_attr(
         not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
@@ -992,15 +1012,38 @@ pub fn init(_boot_info: &BootInfo, _heap_pages: u64) -> (u64, u64) {
     panic!("physical heap initialization is unavailable on hosted targets")
 }
 
-/// Allocate one 4 KiB physical frame from the global allocator.
-pub fn alloc_frame() -> Option<PhysFrame> {
-    FRAME_ALLOC.lock().alloc_frame()
+/// Zero-before-exposure: every frame leaving the allocator through a public
+/// API is scrubbed by `scrub` before the owner token is returned, so no caller
+/// (and no tenant it maps the frame into) can observe a previous owner's
+/// bytes. The scrub runs after the allocator lock is dropped (the token is
+/// already exclusive). Shared with the Kani lifecycle proof.
+#[inline]
+pub(crate) fn scrub_before_exposure<E>(
+    issued: Result<PhysFrame, E>,
+    count: u64,
+    mut scrub: impl FnMut(&PhysFrame),
+) -> Result<PhysFrame, E> {
+    if let Ok(head) = &issued {
+        let mut i = 0;
+        while i < count {
+            scrub(&PhysFrame::from_raw(head.addr + i * PAGE_SIZE));
+            i += 1;
+        }
+    }
+    issued
 }
 
-/// Allocate one user-memory frame charged against the cgroup `memory.max`.
-/// The charge is dropped automatically when the frame is freed.
+/// Allocate one zeroed 4 KiB physical frame from the global allocator.
+pub fn alloc_frame() -> Option<PhysFrame> {
+    let issued = FRAME_ALLOC.lock().alloc_frame().ok_or(());
+    scrub_before_exposure(issued, 1, zero_frame).ok()
+}
+
+/// Allocate one zeroed user-memory frame charged against the cgroup
+/// `memory.max`. The charge is dropped automatically when the frame is freed.
 pub fn alloc_frame_charged() -> Result<PhysFrame, ChargeErr> {
-    FRAME_ALLOC.lock().alloc_charged()
+    let issued = FRAME_ALLOC.lock().alloc_charged();
+    scrub_before_exposure(issued, 1, zero_frame)
 }
 
 /// cgroup `(memory.current, memory.max)` in frames (`u64::MAX` = "max").
@@ -1014,9 +1057,11 @@ pub fn set_charge_limit(frames: u64) {
 }
 
 /// Allocate `count` physically contiguous frames (first frame returned) from
-/// never-issued RAM. For long-lived hardware structures (AMD-Vi device table).
+/// never-issued RAM, all zeroed. For long-lived hardware structures (AMD-Vi
+/// device table).
 pub fn alloc_contiguous(count: u64) -> Option<PhysFrame> {
-    FRAME_ALLOC.lock().alloc_contiguous(count)
+    let issued = FRAME_ALLOC.lock().alloc_contiguous(count).ok_or(());
+    scrub_before_exposure(issued, count, zero_frame).ok()
 }
 
 /// Return one 4 KiB physical frame to the global allocator.

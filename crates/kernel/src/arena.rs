@@ -93,7 +93,7 @@ impl TenantArena {
             return Err(-ENOMEM);
         }
         let frame = provider().ok_or(-ENOMEM)?;
-        let addr = frame.addr;
+        let addr = frame.addr();
         self.frames.push(frame);
         Ok(addr)
     }

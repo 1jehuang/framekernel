@@ -451,11 +451,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     // Frame alloc/dealloc/reuse self-test.
     let f1 = hal::mm::alloc_frame().expect("alloc frame 1");
     let f2 = hal::mm::alloc_frame().expect("alloc frame 2");
-    assert_ne!(f1.addr, f2.addr);
-    let f1_addr = f1.addr;
+    assert_ne!(f1.addr(), f2.addr());
+    let f1_addr = f1.addr();
     hal::mm::dealloc_frame(f1);
     let f3 = hal::mm::alloc_frame().expect("alloc frame 3");
-    assert_eq!(f3.addr, f1_addr, "expected recycled frame reuse");
+    assert_eq!(f3.addr(), f1_addr, "expected recycled frame reuse");
     hal::mm::dealloc_frame(f2);
     hal::mm::dealloc_frame(f3);
 
@@ -1170,7 +1170,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         let test_va = 0x0000_0080_0500_0000u64;
         let frame_a = hal::mm::alloc_frame().expect("M6c: alloc frame_a");
         hal::paging::switch_pml4(pml4_a);
-        let frame_a_addr = frame_a.addr;
+        let frame_a_addr = frame_a.addr();
         hal::paging::map_4k(test_va, frame_a, hal::paging::PageFlags::USER_RW)
             .expect("M6c: map in pml4_a");
         assert_eq!(hal::paging::translate(test_va), Some(frame_a_addr));
@@ -2080,7 +2080,7 @@ fn report_memtypes() {
     let text = report_memtypes as *const () as u64;
     let heap = buf.as_ptr() as u64;
     let frame = hal::mm::alloc_frame().map(|f| {
-        let a = f.addr;
+        let a = f.addr();
         hal::mm::dealloc_frame(f);
         a
     });

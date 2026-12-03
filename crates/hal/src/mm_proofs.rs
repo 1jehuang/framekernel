@@ -481,3 +481,86 @@ fn charge_accounting_matches_model() {
         assert_eq!(pop, charged.iter().filter(|&&c| c).count() as u64);
     }
 }
+
+/// P0.2 composition: production bitmap allocator + `scrub_before_exposure`
+/// (the exact path behind `mm::alloc_frame`) + map into a tenant + tenant
+/// writes + unmap via production `paging::reclaim_leaf` with a symbolic TLB
+/// shootdown outcome + `dealloc_frame`. Two tenants, 3 frames, 7 arbitrary
+/// steps. Proves: (a) a frame is zero when it is first exposed to a tenant,
+/// (b) it is never issued while mapped or while a stale translation may still
+/// reach it (unacknowledged shootdown => leaked, never reissued), (c) a tenant
+/// never reads bytes written by another tenant, and (d) a frame returns to the
+/// allocator only after its leaf was cleared and the shootdown acknowledged.
+/// Removing the scrub, or freeing on a failed ack in `reclaim_leaf`, FAILS.
+/// @proves_module:mm
+#[kani::proof]
+#[kani::unwind(9)]
+fn frame_lifecycle_zeroed_unique_and_tlb_safe() {
+    use crate::paging::{FLAG_PRESENT, FLAG_SHARED, Reclaim, reclaim_leaf};
+    const N: usize = 3;
+    let mut info = BootInfo::empty();
+    info.push_usable_region(MIN_ALLOC_ADDR, N as u64 * PAGE_SIZE);
+    let mut alloc = FrameAllocator::empty();
+    alloc.init_from_boot_info(&info);
+    let bitmap: &'static mut [u64] = alloc::boxed::Box::leak(alloc::boxed::Box::new([u64::MAX; 1]));
+    assert!(alloc.enable_bitmap(bitmap));
+    let idx = |a: u64| ((a - MIN_ALLOC_ADDR) / PAGE_SIZE) as usize;
+    // Byte model per frame: 0 = zero, t = last written by tenant t. Frames
+    // start dirty with arbitrary firmware/previous-owner contents.
+    let mut mem: [u8; N] = [kani::any(), kani::any(), kani::any()];
+    let mut pte = [0u64; N]; // leaf entry owning the frame (0 = none)
+    let mut owner = [0u8; N]; // tenant whose leaf (or stale TLB) reaches it
+    let mut leaked = [false; N];
+    for _ in 0..7 {
+        let op: u8 = kani::any();
+        let i = kani::any::<usize>() % N;
+        match op % 4 {
+            0 => {
+                let t: u8 = if kani::any() { 1 } else { 2 };
+                let issued = alloc.alloc_frame().ok_or(());
+                if let Ok(f) = scrub_before_exposure(issued, 1, |f| mem[idx(f.addr)] = 0) {
+                    let j = idx(f.addr);
+                    assert!(j < N && pte[j] == 0 && owner[j] == 0, "double allocation");
+                    assert!(!leaked[j], "reissued a frame a stale TLB may reach");
+                    assert!(mem[j] == 0, "exposed a dirty frame");
+                    // map_4k consumes the token: the leaf now owns the frame.
+                    pte[j] = f.addr | FLAG_PRESENT;
+                    owner[j] = t;
+                    core::mem::forget(f);
+                }
+            }
+            1 => {
+                // Tenant store through a live or stale translation.
+                if owner[i] != 0 {
+                    mem[i] = owner[i];
+                }
+            }
+            2 => {
+                // Tenant load: only zero or its own bytes are visible.
+                if owner[i] != 0 {
+                    assert!(mem[i] == 0 || mem[i] == owner[i], "cross-tenant leak");
+                }
+            }
+            _ => {
+                if pte[i] != 0 {
+                    let e = pte[i];
+                    pte[i] = 0; // leaf cleared before the shootdown
+                    // Stale translations disappear only on an acknowledged shootdown.
+                    let acked: bool = kani::any();
+                    if acked {
+                        owner[i] = 0;
+                    }
+                    match reclaim_leaf(e, acked) {
+                        Reclaim::Leak => leaked[i] = true,
+                        Reclaim::Owned(a) => {
+                            assert!(e & FLAG_SHARED == 0 && idx(a) == i);
+                            assert!(owner[i] == 0, "freed a frame a stale TLB may reach");
+                            assert!(alloc.try_dealloc_frame(PhysFrame::from_raw(a)));
+                        }
+                        Reclaim::Shared(_) => panic!("private leaf reclaimed as shared"),
+                    }
+                }
+            }
+        }
+    }
+}

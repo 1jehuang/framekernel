@@ -461,17 +461,16 @@ mod x86_64 {
             return None;
         }
         let e = walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), vaddr)?;
-        if !flush_tlb(vaddr) {
-            // Never hand back a frame another CPU may still reach: leak it.
-            return None;
+        // Never hand back a frame another CPU may still reach: leak it.
+        match super::reclaim_leaf(e, flush_tlb(vaddr)) {
+            super::Reclaim::Leak => None,
+            super::Reclaim::Shared(a) => {
+                let f = mm::SharedFrame::from_raw(a);
+                mm::shared_dec(f);
+                Some(Unmapped::Shared(f))
+            }
+            super::Reclaim::Owned(a) => Some(Unmapped::Owned(PhysFrame::from_raw(a))),
         }
-        Some(if e & FLAG_SHARED != 0 {
-            let f = mm::SharedFrame::from_raw(e & ADDR_MASK);
-            mm::shared_dec(f);
-            Unmapped::Shared(f)
-        } else {
-            Unmapped::Owned(PhysFrame::from_raw(e & ADDR_MASK))
-        })
     }
 
     /// Free every user leaf (dropping `FLAG_SHARED` references), every user
@@ -564,13 +563,11 @@ mod x86_64 {
             } else {
                 flush_active_user_cpus(start, pages)
             };
-            if ok {
-                for &(_, e) in &cleared[..n] {
-                    if e & FLAG_SHARED == 0 {
-                        free(PhysFrame::from_raw(e & ADDR_MASK));
-                    } else {
-                        mm::shared_dec(mm::SharedFrame::from_raw(e & ADDR_MASK));
-                    }
+            for &(_, e) in &cleared[..n] {
+                match super::reclaim_leaf(e, ok) {
+                    super::Reclaim::Leak => {}
+                    super::Reclaim::Owned(a) => free(PhysFrame::from_raw(a)),
+                    super::Reclaim::Shared(a) => mm::shared_dec(mm::SharedFrame::from_raw(a)),
                 }
             }
         }
@@ -984,6 +981,37 @@ pub fn map_4k_shared(
 pub enum Unmapped {
     Owned(PhysFrame),
     Shared(crate::mm::SharedFrame),
+}
+
+/// What may happen to the frame of a cleared leaf (`entry`) once its TLB
+/// shootdown finished (`acked`): nothing is reclaimed unless every CPU
+/// acknowledged, so a frame that another CPU may still reach is leaked, never
+/// reissued. Shared by every unmap path and the Kani lifecycle proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(kani, target_os = "uefi", target_os = "none")),
+    allow(dead_code)
+)]
+pub(crate) enum Reclaim {
+    Leak,
+    Owned(u64),
+    Shared(u64),
+}
+
+#[inline]
+#[cfg_attr(
+    not(any(kani, target_os = "uefi", target_os = "none")),
+    allow(dead_code)
+)]
+pub(crate) const fn reclaim_leaf(entry: u64, acked: bool) -> Reclaim {
+    const LEAF_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+    if !acked || entry & FLAG_PRESENT == 0 {
+        Reclaim::Leak
+    } else if entry & FLAG_SHARED != 0 {
+        Reclaim::Shared(entry & LEAF_ADDR_MASK)
+    } else {
+        Reclaim::Owned(entry & LEAF_ADDR_MASK)
+    }
 }
 
 /// Unmap a 4 KiB page, returning its owned or cache-shared frame.
