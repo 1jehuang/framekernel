@@ -14,8 +14,11 @@
 //! are keyed by their bytes. Both live in one registry of weak references,
 //! released when the socket closes.
 //!
-//! Known gaps: abstract names are global, like the AF_INET stack (no
-//! per-tenant network namespace yet). Stream receivers see no sender
+//! Abstract names are scoped to the caller's namespace (`task.ns`): the
+//! registry key is [`abstract_key`]`(ns, name)`, so one tenant can neither
+//! bind over, connect to, nor probe another tenant's abstract names.
+//!
+//! Known gaps: Stream receivers see no sender
 //! address (Linux reports the peer's name there too).
 
 use super::*;
@@ -57,7 +60,17 @@ static AUTOBIND: AtomicU64 = AtomicU64::new(0);
 /// Socket inode ids (registry key `[1, id...]`, disjoint from abstract keys).
 static INODE_IDS: AtomicU64 = AtomicU64::new(1);
 
-fn inode_key(id: u64) -> Vec<u8> {
+/// Registry key of abstract name `name` (leading NUL included) in
+/// namespace `ns`: tag 2, the namespace, then the name. Injective in
+/// `(ns, name)` and disjoint from every [`inode_key`] (tag 1).
+pub(crate) fn abstract_key(ns: u64, name: &[u8]) -> Vec<u8> {
+    let mut k = alloc::vec![2u8];
+    k.extend_from_slice(&ns.to_le_bytes());
+    k.extend_from_slice(name);
+    k
+}
+
+pub(crate) fn inode_key(id: u64) -> Vec<u8> {
     let mut k = alloc::vec![1u8];
     k.extend_from_slice(&id.to_le_bytes());
     k
@@ -242,7 +255,7 @@ impl ProcessContext {
             return -EINVAL;
         }
         let (key, name) = match parse_name(&raw) {
-            Ok(Some((SunName::Abstract(k), n))) => (k, n),
+            Ok(Some((SunName::Abstract(k), n))) => (abstract_key(self.task.ns, &k), n),
             Ok(Some((SunName::Path(p), n))) => {
                 // Linux creates the inode first: an existing name (even a
                 // stale socket) is EADDRINUSE until unlinked.
@@ -257,7 +270,7 @@ impl ProcessContext {
                 let n = AUTOBIND.fetch_add(1, Ordering::Relaxed);
                 let mut v = alloc::vec![0u8];
                 v.extend_from_slice(alloc::format!("{:05x}", n & 0xfffff).as_bytes());
-                (v.clone(), v)
+                (abstract_key(self.task.ns, &v), v)
             }
             Err(e) => return e,
         };
@@ -361,7 +374,7 @@ impl ProcessContext {
     fn unix_lookup(&self, addr: u64, len: u64, ty: u8) -> Result<(Vec<u8>, Bound), i64> {
         let raw = self.read_sun(addr, len)?;
         let (key, name) = match parse_name(&raw)?.ok_or(-EINVAL)? {
-            (SunName::Abstract(k), n) => (k, n),
+            (SunName::Abstract(k), n) => (abstract_key(self.task.ns, &k), n),
             (SunName::Path(p), n) => match self.vfs.socket_id(&self.cwd, &p) {
                 Ok(Some(id)) => (inode_key(id), n),
                 // Linux: connecting to a non-socket inode is ECONNREFUSED.
@@ -532,5 +545,45 @@ impl ProcessContext {
             l.tx_eof.store(true, Ordering::Release);
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{abstract_key, inode_key};
+
+    #[test]
+    fn abstract_names_are_per_namespace() {
+        assert_ne!(abstract_key(0, b"\0jcode"), abstract_key(1, b"\0jcode"));
+        assert_eq!(abstract_key(3, b"\0x"), abstract_key(3, b"\0x"));
+        // A crafted name cannot collide with another namespace's key.
+        assert_ne!(abstract_key(0, b"\0\x01"), abstract_key(1, b"\0"));
+        assert_ne!(abstract_key(0, b"\0a")[0], inode_key(0)[0]);
+    }
+}
+
+/// P1.3: abstract AF_UNIX names are not addressable across namespaces.
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{abstract_key, inode_key};
+
+    /// Proof: [`abstract_key`] (the production registry key used by bind,
+    /// autobind, connect and sendto) is injective in `(ns, name)`, so two
+    /// namespaces never share an abstract name, and it is disjoint from
+    /// every path-socket [`inode_key`].
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn prove_abstract_unix_names_namespace_scoped() {
+        let (ns1, ns2, id): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
+        let a: [u8; 3] = kani::any();
+        let b: [u8; 3] = kani::any();
+        let (la, lb): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(la <= 3 && lb <= 3);
+        let (na, nb) = (&a[..la], &b[..lb]);
+        if abstract_key(ns1, na) == abstract_key(ns2, nb) {
+            assert!(ns1 == ns2 && na == nb);
+        }
+        assert_ne!(abstract_key(ns1, na), inode_key(id));
     }
 }

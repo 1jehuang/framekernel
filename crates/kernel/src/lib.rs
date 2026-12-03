@@ -14,6 +14,7 @@ pub mod futex;
 pub mod inet;
 mod linux_abi;
 pub mod net;
+pub mod ownership;
 pub mod proc;
 pub mod proofs;
 pub mod rng;

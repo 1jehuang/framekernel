@@ -1346,6 +1346,59 @@ static int raced_unmap_accept(void) {
     return 0;
 }
 
+/* P1.3 hostile test: abstract AF_UNIX names are per namespace. A thawed
+   clone runs in its own namespace (another tenant's workspace) and must not
+   reach, probe or squat the freezer's abstract names; its own bind of the
+   same name succeeds and stays invisible to the freezer. */
+static int tenant_unix_isolation(void) {
+    int sc = open("/proc/rk/snapshot", O_RDONLY);
+    CHECK(sc >= 0);
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    memcpy(a.sun_path, "\0rk-tenant-secret", 17);
+    socklen_t al = offsetof(struct sockaddr_un, sun_path) + 17;
+    int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(ls >= 0 && bind(ls, (struct sockaddr *)&a, al) == 0 && listen(ls, 4) == 0);
+    struct sockaddr_un d = {.sun_family = AF_UNIX};
+    memcpy(d.sun_path, "\0rk-tenant-dgram", 16);
+    socklen_t dl = offsetof(struct sockaddr_un, sun_path) + 16;
+    int ds = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(ds >= 0 && bind(ds, (struct sockaddr *)&d, dl) == 0);
+    pid_t victim = fork(); /* a session (ns 0) process the clone must not see */
+    CHECK(victim >= 0);
+    if (victim == 0) { pause(); _exit(0); }
+    long id = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
+    if (id == 0) { /* thawed clone: another namespace */
+        int bad = 0;
+        bad |= (kill(victim, 0) != -1 || errno != ESRCH) << 4;
+        bad |= (kill(victim, SIGKILL) != -1 || errno != ESRCH) << 4;
+        int s = socket(AF_UNIX, SOCK_STREAM, 0);
+        bad |= (s < 0 || connect(s, (struct sockaddr *)&a, al) != -1 || errno != ECONNREFUSED) << 0;
+        int u = socket(AF_UNIX, SOCK_DGRAM, 0);
+        bad |= (u < 0 || sendto(u, "x", 1, 0, (struct sockaddr *)&d, dl) != -1) << 1;
+        int mine = socket(AF_UNIX, SOCK_STREAM, 0); /* no EADDRINUSE leak */
+        bad |= (mine < 0 || bind(mine, (struct sockaddr *)&a, al) != 0 || listen(mine, 1) != 0) << 2;
+        int s2 = socket(AF_UNIX, SOCK_STREAM, 0);
+        bad |= (s2 < 0 || connect(s2, (struct sockaddr *)&a, al) != 0) << 3; /* own name works */
+        _exit(bad ? 100 + bad : 42);
+    }
+    CHECK(id > 0);
+    long c = syscall(SYS_ioctl, sc, RK_THAW, id);
+    int st;
+    CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st));
+    if (WEXITSTATUS(st) != 42) fprintf(stderr, "tenant unix clone exit %d\n", WEXITSTATUS(st));
+    CHECK(WEXITSTATUS(st) == 42);
+    /* The freezer's names are untouched and still its own. */
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(s >= 0 && connect(s, (struct sockaddr *)&a, al) == 0);
+    int cs = accept(ls, NULL, NULL);
+    CHECK(cs >= 0);
+    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
+    CHECK(kill(victim, 0) == 0); /* survived the clone */
+    CHECK(kill(victim, SIGKILL) == 0 && waitpid(victim, &st, 0) == victim);
+    close(cs); close(s); close(ls); close(ds); close(sc);
+    return 0;
+}
+
 int main(void) {
     int fd = open("/workspace/sa.txt", O_CREAT | O_TRUNC | O_RDWR, 0644);
     CHECK(fd >= 0);
@@ -1765,6 +1818,7 @@ int main(void) {
     CHECK(splice_accept() == 0);
     CHECK(inet_accept() == 0);
     CHECK(unix_named() == 0);
+    CHECK(tenant_unix_isolation() == 0);
     CHECK(raced_unmap_accept() == 0);
     printf("syscall_accept: PASS\n");
     return 0;

@@ -918,6 +918,15 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
     ensure_session(cur, &mut s);
     let pid = resolve_vpid(&s, cur.task.ns, pid);
     let p = s.parked.get(&pid)?;
+    // P1.3: another tenant's processes do not exist for this caller.
+    let owner = |q: &ProcessContext| crate::ownership::Owner {
+        pid: q.pid,
+        ns: q.task.ns,
+        parent: q.task.parent,
+    };
+    if !crate::ownership::may_reach(owner(cur), owner(&p.proc)) {
+        return Some(-crate::proc::ESRCH);
+    }
     if sig == 0 {
         return Some(0);
     }
