@@ -4663,6 +4663,8 @@ mod tasks;
 mod unix_sys;
 pub(crate) use inet_sys::attach_external as attach_external_nic;
 pub(crate) use inet_sys::external_dns;
+pub(crate) use inet_sys::nic_poll_arms;
+pub(crate) use tasks::{idle_spins, idle_wakes};
 pub use tasks::{preempt_hook, sched_counters};
 
 /// The process running on each CPU (SMP: indexed by `hal::percpu::cpu_id`).
