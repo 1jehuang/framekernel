@@ -539,6 +539,7 @@ pub(crate) mod x86_64 {
             return;
         }
         crate::xstate::init_cpu(true);
+        crate::debugreg::init_cpu(true);
         crate::uaccess::init_access_protection(true);
         // SAFETY: Single-threaded early init in ring 0.
         unsafe {
