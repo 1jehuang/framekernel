@@ -265,8 +265,10 @@ pub fn find_iommu_table(rsdp_addr: u64) -> Option<(crate::mitigation::IommuKind,
         (b"DMAR", crate::mitigation::IommuKind::IntelVtd),
         (b"IVRS", crate::mitigation::IommuKind::AmdVi),
     ] {
+        // Try the XSDT, then fall back to the RSDT (some firmware lists
+        // tables in only one of them).
         let found = if use_xsdt {
-            find_table_xsdt(root_addr, *sig)
+            find_table_xsdt(root_addr, *sig).or_else(|| find_table_rsdt(v1.rsdt_addr as u64, *sig))
         } else {
             find_table_rsdt(root_addr, *sig)
         };
@@ -274,7 +276,55 @@ pub fn find_iommu_table(rsdp_addr: u64) -> Option<(crate::mitigation::IommuKind,
             return Some((kind, addr));
         }
     }
+    // Diagnostics for hosts without an IOMMU table: list every signature.
+    let xsdt = if use_xsdt { root_addr } else { 0 };
+    log_signatures("XSDT", xsdt, 8);
+    log_signatures("RSDT", v1.rsdt_addr as u64, 4);
     None
+}
+
+/// Print `ACPI <root> tables: SIG SIG ...` on one line (bounded to 64 entries).
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+fn log_signatures(name: &str, root: u64, width: usize) {
+    if root == 0 {
+        crate::kprintln!("[rust-kernel] ACPI {name} tables: (absent)");
+        return;
+    }
+    // SAFETY: `root` is the firmware XSDT/RSDT address from the RSDP.
+    let hdr = unsafe { core::ptr::read_unaligned(root as *const SdtHeader) };
+    let hdr_size = core::mem::size_of::<SdtHeader>();
+    if (hdr.length as usize) < hdr_size {
+        crate::kprintln!("[rust-kernel] ACPI {name} tables: (bad header)");
+        return;
+    }
+    let entries = ((hdr.length as usize - hdr_size) / width).min(64);
+    let mut line = [b' '; 64 * 5];
+    let mut n = 0;
+    for i in 0..entries {
+        let at = root as usize + hdr_size + i * width;
+        // SAFETY: Entry `i` lies within `hdr.length` of the root table.
+        let addr = unsafe {
+            if width == 8 {
+                core::ptr::read_unaligned(at as *const u64)
+            } else {
+                core::ptr::read_unaligned(at as *const u32) as u64
+            }
+        };
+        if addr == 0 {
+            continue;
+        }
+        // SAFETY: Each root-table entry points to an SDT header.
+        let th = unsafe { core::ptr::read_unaligned(addr as *const SdtHeader) };
+        for (j, b) in th.signature.iter().enumerate() {
+            line[n * 5 + j] = if b.is_ascii_graphic() { *b } else { b'?' };
+        }
+        n += 1;
+    }
+    let text = core::str::from_utf8(&line[..n * 5]).unwrap_or("?");
+    crate::kprintln!(
+        "[rust-kernel] ACPI {name} @ {root:#x} rev {} tables: {text}",
+        hdr.revision
+    );
 }
 
 #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
