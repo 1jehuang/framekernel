@@ -24,6 +24,9 @@
 # instance off (instance-initiated shutdown = stop) after 30 min without a
 # running job; the next cloud-qemu.sh call starts it again (caches kept).
 set -euo pipefail
+# The whole body is one compound command so bash parses it before running:
+# editing this file (git pull) never shifts the offset of an in-flight job.
+{
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REGION="${AWS_REGION:-us-east-1}"
 # --mem64 (first arg) selects a second runner for memory-heavy jobs (Kani).
@@ -39,6 +42,7 @@ KEY="${CLOUD_QEMU_KEY:-$HOME/.ssh/id_ed25519}"
 SSH_OPTS=(-i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
           -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o ConnectTimeout=10)
 log() { echo "[cloud-qemu] $*" >&2; }
+retry() { local i; for i in 1 2 3 4 5; do "$@" && return 0; log "retry $i: $1 failed"; sleep $((i*10)); done; return 1; }
 
 find_instance() {
   aws ec2 describe-instances --region "$REGION" \
@@ -215,15 +219,16 @@ RS=(ssh "${SSH_OPTS[@]}")
 # Push every local branch/tag ref plus the job commit into a per-job ref so
 # concurrent pushes from several agents never fight over one ref name.
 export GIT_SSH_COMMAND="ssh ${SSH_OPTS[*]}"
-git -C "$ROOT" push -q --force "ubuntu@$ip:/srv/rk/repo.git" "$SHA:refs/jobs/$JOB"
+retry git -C "$ROOT" push -q --force "ubuntu@$ip:/srv/rk/repo.git" "$SHA:refs/jobs/$JOB"
 # qbench-style jobs take extra revs as args; push those too when they resolve.
 for a in "${@:2}"; do
   s=$(git -C "$ROOT" rev-parse -q --verify "$a^{commit}" 2>/dev/null) || continue
   git -C "$ROOT" push -q --force "ubuntu@$ip:/srv/rk/repo.git" "$s:refs/jobs/$JOB-$s" || true
 done
 if (( DIRTY )); then
-  (cd "$ROOT" && git ls-files -z -c -o --exclude-standard) |
-    rsync -a --mkpath --from0 --files-from=- -e "ssh ${SSH_OPTS[*]}" "$ROOT/" "ubuntu@$ip:/srv/rk/jobs/$JOB/dirty/"
+  FL=$(mktemp); (cd "$ROOT" && git ls-files -z -c -o --exclude-standard) > "$FL"
+  retry rsync -a --mkpath --from0 --files-from="$FL" -e "ssh ${SSH_OPTS[*]}" "$ROOT/" "ubuntu@$ip:/srv/rk/jobs/$JOB/dirty/"
+  rm -f "$FL"
 fi
 log "job $JOB on $ip: $*"
 set +e
@@ -234,3 +239,4 @@ mkdir -p "$ROOT/target/cloud-qemu/$JOB"
 rsync -a -e "ssh ${SSH_OPTS[*]}" "ubuntu@$ip:/srv/rk/jobs/$JOB/out/" "$ROOT/target/cloud-qemu/$JOB/" 2>/dev/null || true
 log "job $JOB rc=$rc (outputs: target/cloud-qemu/$JOB/)"
 exit $rc
+}
