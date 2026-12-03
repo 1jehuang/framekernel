@@ -237,6 +237,52 @@ mod driver {
         /// lifetime; never freed, like the queues) and the PRP list frame.
         bulk: alloc::vec::Vec<PhysFrame>,
         prp_list: PhysFrame,
+        /// Owning device: `Drop` quiesces it and revokes every DMA mapping.
+        dev: PciDevice,
+    }
+
+    /// Return a controller frame to the pool. A frame the device may reach is
+    /// freed only after its IOMMU revocation completed (`unmap_dma` releases
+    /// the pin); if invalidation failed it stays pinned rather than reusable.
+    fn release_frame(dev: &PciDevice, f: PhysFrame) {
+        if !mm::is_dma_pinned(f.addr) || crate::iommu::unmap_dma(dev, &f) {
+            mm::dealloc_frame(f);
+        }
+    }
+
+    impl Drop for NvmeController {
+        /// Reset the controller (CC.EN=0, wait CSTS.RDY=0) so it stops all DMA,
+        /// then revoke and free its queue, buffer, PRP-list and bounce frames.
+        /// Without this every re-`init` leaked ~262 DMA pins and ledger slots.
+        fn drop(&mut self) {
+            // SAFETY: `bar0` is this controller's identity-mapped UC register
+            // window (validated at init); CC is at 0x14 and CSTS at 0x1C.
+            unsafe {
+                let cc = core::ptr::read_volatile((self.bar0 + 0x14) as *const u32);
+                core::ptr::write_volatile((self.bar0 + 0x14) as *mut u32, cc & !1);
+                for _ in 0..5_000_000u32 {
+                    if (core::ptr::read_volatile((self.bar0 + 0x1C) as *const u32) & 1) == 0 {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+            let dev = self.dev;
+            let z = || PhysFrame::from_raw(0);
+            for f in [
+                core::mem::replace(&mut self.admin.sq, z()),
+                core::mem::replace(&mut self.admin.cq, z()),
+                core::mem::replace(&mut self.io.sq, z()),
+                core::mem::replace(&mut self.io.cq, z()),
+                core::mem::replace(&mut self.dma_buf, z()),
+                core::mem::replace(&mut self.prp_list, z()),
+            ] {
+                release_frame(&dev, f);
+            }
+            for f in self.bulk.drain(..) {
+                release_frame(&dev, f);
+            }
+        }
     }
 
     /// Pages per multi-page read when MDTS allows (1 MiB).
@@ -283,19 +329,37 @@ mod driver {
             mm::zero_frame(&dma_buf);
             let prp_list = mm::alloc_frame().ok_or("OOM allocating NVMe PRP list")?;
             mm::zero_frame(&prp_list);
-            for f in [&admin.sq, &admin.cq, &io.sq, &io.cq, &dma_buf, &prp_list] {
+            // Owned from here on: any early return drops `me`, which resets
+            // the controller and revokes/frees every frame mapped so far.
+            let mut me = Self {
+                bar0,
+                dstrd,
+                admin,
+                io,
+                dma_buf,
+                bulk: alloc::vec::Vec::with_capacity(BULK_PAGES),
+                prp_list,
+                dev: *dev,
+            };
+            for f in [
+                &me.admin.sq,
+                &me.admin.cq,
+                &me.io.sq,
+                &me.io.cq,
+                &me.dma_buf,
+                &me.prp_list,
+            ] {
                 crate::iommu::map_dma(dev, f, true)?;
             }
             // Bulk bounce frames: device-writable only. Best effort: on OOM or
             // mapping failure fall back to single-page reads.
-            let mut bulk = alloc::vec::Vec::with_capacity(BULK_PAGES);
-            while bulk.len() < BULK_PAGES {
+            while me.bulk.len() < BULK_PAGES {
                 let Some(f) = mm::alloc_frame() else { break };
                 if crate::iommu::map_dma(dev, &f, true).is_err() {
-                    mm::dealloc_frame(f);
+                    release_frame(dev, f);
                     break;
                 }
-                bulk.push(f);
+                me.bulk.push(f);
             }
 
             // Program AQA (0x24), ASQ (0x28), ACQ (0x30), then enable CC (0x14).
@@ -305,8 +369,8 @@ mod driver {
             // SAFETY: Writing NVMe Admin Queue registers and enabling controller.
             unsafe {
                 core::ptr::write_volatile((bar0 + 0x24) as *mut u32, aqa);
-                core::ptr::write_volatile((bar0 + 0x28) as *mut u64, admin.sq.addr);
-                core::ptr::write_volatile((bar0 + 0x30) as *mut u64, admin.cq.addr);
+                core::ptr::write_volatile((bar0 + 0x28) as *mut u64, me.admin.sq.addr);
+                core::ptr::write_volatile((bar0 + 0x30) as *mut u64, me.admin.cq.addr);
                 core::ptr::write_volatile((bar0 + 0x14) as *mut u32, cc);
 
                 let mut ready = false;
@@ -325,35 +389,29 @@ mod driver {
             // Create I/O Completion Queue 1 (Admin opcode 0x05).
             let mut create_cq = SqEntry::ZERO;
             create_cq.cdw0 = 0x05;
-            create_cq.prp1 = io.cq.addr;
+            create_cq.prp1 = me.io.cq.addr;
             create_cq.cdw10 = (((QUEUE_DEPTH - 1) as u32) << 16) | 1; // QSIZE | QID=1
             create_cq.cdw11 = 1; // PC=1 (physically contiguous)
-            admin.submit_and_wait(bar0, dstrd, create_cq)?;
+            me.admin.submit_and_wait(bar0, dstrd, create_cq)?;
 
             // Create I/O Submission Queue 1 (Admin opcode 0x01) paired with CQID 1.
             let mut create_sq = SqEntry::ZERO;
             create_sq.cdw0 = 0x01;
-            create_sq.prp1 = io.sq.addr;
+            create_sq.prp1 = me.io.sq.addr;
             create_sq.cdw10 = (((QUEUE_DEPTH - 1) as u32) << 16) | 1; // QSIZE | QID=1
             create_sq.cdw11 = (1 << 16) | 1; // CQID=1 | PC=1
-            admin.submit_and_wait(bar0, dstrd, create_sq)?;
+            me.admin.submit_and_wait(bar0, dstrd, create_sq)?;
 
-            let mut me = Self {
-                bar0,
-                dstrd,
-                admin,
-                io,
-                dma_buf,
-                bulk,
-                prp_list,
-            };
             // Respect MDTS (Identify Controller byte 77, units of the 4 KiB
             // minimum page size; 0 = unlimited).
             me.identify_serial()?;
             // SAFETY: `dma_buf` holds the 4 KiB Identify Controller structure just DMA'd.
             let mdts = unsafe { core::ptr::read_volatile((me.dma_buf.addr + 77) as *const u8) };
             if mdts != 0 && mdts < 20 {
-                me.bulk.truncate(me.bulk.len().min(1usize << mdts));
+                let keep = me.bulk.len().min(1usize << mdts);
+                for f in me.bulk.drain(keep..).collect::<alloc::vec::Vec<_>>() {
+                    release_frame(dev, f);
+                }
             }
             Ok(me)
         }

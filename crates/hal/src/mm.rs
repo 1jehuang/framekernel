@@ -172,9 +172,19 @@ const MAX_RECYCLED_FRAMES: usize = 16;
 ///
 /// Frames a device may currently DMA to (see `dma_pin`).
 #[cfg(not(kani))]
-const MAX_DMA_PINS: usize = 1024;
+const MAX_DMA_PINS: usize = 4096;
 #[cfg(kani)]
 const MAX_DMA_PINS: usize = 2;
+/// Hash buckets for the O(1) unpinned fast path (power of two).
+#[cfg(not(kani))]
+const PIN_BUCKETS: usize = 1024;
+#[cfg(kani)]
+const PIN_BUCKETS: usize = 4;
+
+#[inline]
+fn pin_bucket(addr: u64) -> usize {
+    ((addr / PAGE_SIZE) as usize) & (PIN_BUCKETS - 1)
+}
 
 /// One DMA-pinned frame: outstanding device mappings and whether its owner
 /// already asked to free it (the free completes on the last unpin).
@@ -202,6 +212,10 @@ pub struct FrameAllocator {
     /// High-water mark: every live pin is in `dma_pins[..pins_hw]`, so the
     /// per-free pin check scans only slots ever used, not all 1024.
     pins_hw: usize,
+    /// Live pins per hash bucket of the frame number. A zero bucket proves
+    /// `addr` is unpinned in O(1), so the per-free pin check (every munmap,
+    /// exit and CoW break) never scans the pin table for unpinned frames.
+    pin_buckets: [u16; PIN_BUCKETS],
     regions: [MemoryRegion; MAX_MEMORY_REGIONS],
     region_count: usize,
     region_starts: [u64; MAX_MEMORY_REGIONS],
@@ -228,6 +242,7 @@ impl FrameAllocator {
         Self {
             dma_pins: [DmaPin::EMPTY; MAX_DMA_PINS],
             pins_hw: 0,
+            pin_buckets: [0; PIN_BUCKETS],
             regions: [MemoryRegion::EMPTY; MAX_MEMORY_REGIONS],
             region_count: 0,
             region_starts: [0; MAX_MEMORY_REGIONS],
@@ -456,6 +471,9 @@ impl FrameAllocator {
 
     /// Index of the live pin for `addr`, if any.
     fn pin_slot(&self, addr: u64) -> Option<usize> {
+        if self.pin_buckets[pin_bucket(addr)] == 0 {
+            return None;
+        }
         self.dma_pins[..self.pins_hw]
             .iter()
             .position(|p| p.count != 0 && p.addr == addr)
@@ -488,6 +506,7 @@ impl FrameAllocator {
             count: 1,
             free_deferred: false,
         };
+        self.pin_buckets[pin_bucket(frame.addr)] += 1;
         self.pins_hw = self.pins_hw.max(i + 1);
         true
     }
@@ -504,6 +523,7 @@ impl FrameAllocator {
         if self.dma_pins[i].count == 0 {
             let deferred = self.dma_pins[i].free_deferred;
             self.dma_pins[i] = DmaPin::EMPTY;
+            self.pin_buckets[pin_bucket(addr)] -= 1;
             if deferred {
                 self.try_dealloc_frame(PhysFrame::from_raw(addr));
             }

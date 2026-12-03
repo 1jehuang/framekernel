@@ -23,7 +23,7 @@ pub const PAGE: u64 = 4096;
 /// Domain id reserved for IOMMU-internal structures (root/context/page tables).
 pub const DID_IOMMU: u16 = 0;
 pub const MAX_DOMAINS: usize = 16;
-pub const MAX_DMA_FRAMES: usize = 1024;
+pub const MAX_DMA_FRAMES: usize = 4096;
 
 const PTE_R: u64 = 1 << 0;
 const PTE_W: u64 = 1 << 1;
@@ -84,7 +84,8 @@ pub const fn decode_context_entry(lo: u64, hi: u64) -> Option<(u64, u16)> {
     Some((lo & PTE_ADDR_MASK, ((hi >> 8) & 0xffff) as u16))
 }
 
-/// Exclusive frame-number -> domain ownership ledger.
+/// Exclusive frame-number -> domain ownership ledger, sorted by frame number
+/// so ownership lookups are O(log n) binary searches.
 pub struct DmaLedger<const N: usize> {
     pfn: [u64; N],
     did: [u16; N],
@@ -114,22 +115,27 @@ impl<const N: usize> DmaLedger<N> {
         self.len == 0
     }
 
+    /// `Ok(i)`: `pfn` is at `i`. `Err(i)`: insertion point keeping order.
+    fn search(&self, pfn: u64) -> Result<usize, usize> {
+        self.pfn[..self.len].binary_search(&pfn)
+    }
+
     pub fn owner(&self, pfn: u64) -> Option<u16> {
-        (0..self.len)
-            .find(|&i| self.pfn[i] == pfn)
-            .map(|i| self.did[i])
+        self.search(pfn).ok().map(|i| self.did[i])
     }
 
     /// Grant `pfn` to `did`. Idempotent for the same domain; fails if any
     /// other domain (including [`DID_IOMMU`]) owns it.
     pub fn grant(&mut self, did: u16, pfn: u64) -> Result<(), DmaError> {
-        match self.owner(pfn) {
-            Some(d) if d == did => Ok(()),
-            Some(_) => Err(DmaError::Conflict),
-            None if self.len == N => Err(DmaError::Full),
-            None => {
-                self.pfn[self.len] = pfn;
-                self.did[self.len] = did;
+        match self.search(pfn) {
+            Ok(i) if self.did[i] == did => Ok(()),
+            Ok(_) => Err(DmaError::Conflict),
+            Err(_) if self.len == N => Err(DmaError::Full),
+            Err(i) => {
+                self.pfn.copy_within(i..self.len, i + 1);
+                self.did.copy_within(i..self.len, i + 1);
+                self.pfn[i] = pfn;
+                self.did[i] = did;
                 self.len += 1;
                 Ok(())
             }
@@ -138,12 +144,15 @@ impl<const N: usize> DmaLedger<N> {
 
     /// Revoke `pfn` from `did`; returns whether it was owned by `did`.
     pub fn revoke(&mut self, did: u16, pfn: u64) -> bool {
-        let Some(i) = (0..self.len).find(|&i| self.pfn[i] == pfn && self.did[i] == did) else {
+        let Ok(i) = self.search(pfn) else {
             return false;
         };
+        if self.did[i] != did {
+            return false;
+        }
+        self.pfn.copy_within(i + 1..self.len, i);
+        self.did.copy_within(i + 1..self.len, i);
         self.len -= 1;
-        self.pfn[i] = self.pfn[self.len];
-        self.did[i] = self.did[self.len];
         true
     }
 }
