@@ -81,7 +81,7 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 - [x] Narrow P0 proof increments: production usercopy permission/fault-classification decisions and bounded allocator reclamation/region-normalization cases, with Kani, hosted tests and real QEMU copy-fault regressions.
 - [x] Further P0 hardening: bounded production copy-span traversal, checked 4K mapping admission/leaf encoding, and private context stack preparation/layout proofs. Full ownership, lifetime and assembly correctness remain open.
 - [ ] Complete P0 ownership, mapping/usercopy/fault, privilege-transition and DMA isolation proofs. Passing the current harness suite does not close this gate.
-- [ ] Repeat workload acceptance on disposable AWS `.metal` with bounded-TTL termination.
+- [x] Repeat workload acceptance on disposable AWS `.metal` with bounded-TTL termination (run 15, 780a03a, `c7i.metal-24xl` legacy BIOS, IOMMU on: NVMe rootfs, rustc, cargo build/test/run and the concurrency probe all exit 0; instance terminated, AMI/snapshots deleted). The Jcode guest workload is not included yet.
 - [ ] Run matched repeated compile/link/run, Cargo and Jcode benchmarks with identical inputs, toolchains, cache states and timing boundaries, calibrated clocks, sample counts and variability. Measure gVisor/Firecracker separately before claiming ratios.
 
 ### Security Model: What Is Ruled Out (and What Remains)
