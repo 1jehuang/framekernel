@@ -679,8 +679,13 @@ fail to reach user memory stay in the pipe, and a partial copy returns the
 count copied (syscall_accept, cloud acceptance PASS). 834e858 extends this to
 readv (iovec array imported first, so a bad array is EFAULT with nothing
 consumed) and AF_UNIX SOCK_STREAM read/recv. SOCK_SEQPACKET drops a record
-whose copy faults, as Linux `unix_dgram_recvmsg` does. preadv, splice and
-recvmsg are not implemented (ENOSYS), so they cannot lose data this way.
+whose copy faults, as Linux `unix_dgram_recvmsg` does. splice is not
+implemented (ENOSYS). preadv/pwritev(2) (and the v2 forms) return the
+bytes moved before a faulting segment, and AF_UNIX recvmsg leaves stream
+bytes and their SCM_RIGHTS descriptors queued when the iovec faults
+(d0b33f1, `msg_iov_accept` in syscall_accept: preadv/pwritev offsets and
+ESPIPE, SCM_RIGHTS pipe passing, MSG_PEEK, MSG_DONTWAIT, MSG_CTRUNC,
+MSG_TRUNC, MSG_CMSG_CLOEXEC; cloud acceptance PASS).
 
 Raced unmap (f9e4927): `syscall_accept` runs pwrite/pread on a 2-page region
 while a sibling thread munmaps, remaps and write-protects it 3000 times under
