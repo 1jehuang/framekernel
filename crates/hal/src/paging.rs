@@ -122,12 +122,12 @@ mod x86_64 {
         crate::tlb::flush_page_scoped(vaddr, user_scope(vaddr))
     }
 
-    /// `vaddr` is in a user root's private half (PML4 slots 1..256, never
+    /// `vaddr` is in a user root's private half (PML4 slots 0..256, never
     /// shared with the kernel root) and the active root is a user root.
     #[inline]
     fn user_scope(vaddr: u64) -> bool {
         let k = crate::tlb::kernel_root();
-        (1u64 << 39..1u64 << 47).contains(&vaddr) && k != 0 && read_cr3() != k
+        (crate::uaccess::USER_MIN..1u64 << 47).contains(&vaddr) && k != 0 && read_cr3() != k
     }
 
     /// Batched full flush for changes confined to the active user root's user half.
@@ -447,8 +447,8 @@ mod x86_64 {
             }
             mm::dealloc_frame(PhysFrame::from_raw(table));
         }
-        // Slot 0 is the shared kernel identity map; slots 1..256 are user space.
-        for slot in 1..256 {
+        // Slots 0..256 are user space (the kernel lives only in 256..511).
+        for slot in 0..256 {
             // SAFETY: `root` is an inactive PML4 frame created by `create_user_pml4`.
             let e = unsafe {
                 (crate::phys::ptr::<u64>(root) as *const u64)
@@ -1300,9 +1300,12 @@ mod fork_tree {
     }
     pub(super) fn destroy(m: &mut impl ForkMemory, table: u64, level: usize) {
         if level != 0 {
-            let indices = if level == 4 { 1..2 } else { 0..512 };
+            let indices = if level == 4 { 0..2 } else { 0..512 };
             for i in indices {
                 let e = m.entry(table, i);
+                if level == 4 && e & FLAG_USER == 0 {
+                    continue;
+                }
                 if e & FLAG_PRESENT != 0 && !(level == 1 && is_shared_ro_leaf(e)) {
                     destroy(m, e & ADDRESS, level - 1);
                 }
@@ -1316,10 +1319,10 @@ mod fork_tree {
         dst: u64,
         level: usize,
     ) -> Result<(), &'static str> {
-        let indices = if level == 4 { 1..2 } else { 0..512 };
+        let indices = if level == 4 { 0..2 } else { 0..512 };
         for i in indices {
             let e = m.entry(src, i);
-            if e & FLAG_PRESENT == 0 {
+            if e & FLAG_PRESENT == 0 || (level == 4 && e & FLAG_USER == 0) {
                 continue;
             }
             if e & FLAG_USER == 0
@@ -1351,14 +1354,18 @@ mod fork_tree {
     pub(super) fn clone_tree(m: &mut impl ForkMemory, src: u64) -> Result<u64, &'static str> {
         for i in 2..512 {
             if m.entry(src, i) & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT | FLAG_USER {
-                return Err("user mapping outside reserved fork slot");
+                return Err("user mapping outside reserved fork slots");
             }
         }
         let dst = m.alloc_zero()?;
-        // Firmware can set U/S on the top-level identity-map pointer. Slot 0 is
-        // exclusively kernel space by contract: force supervisor access in the child.
-        let kernel = m.entry(src, 0) & !FLAG_USER;
-        m.set(dst, 0, kernel);
+        // Slots 0 and 1 (user space, e.g. a 0x400000 ET_EXEC image) are
+        // deep-copied by `populate`; nothing kernel lives below slot 256
+        // once paging::init dropped the boot identity map. A root created
+        // before that still carries it supervisor-only in slot 0: share it.
+        let s0 = m.entry(src, 0);
+        if s0 & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT {
+            m.set(dst, 0, s0);
+        }
         // Kernel-half direct map (slots 256..511): shared, supervisor-only.
         for i in 256..512 {
             let e = m.entry(src, i);
@@ -2173,7 +2180,7 @@ mod fork_tests {
             ..Default::default()
         };
         let root = m.alloc_zero().unwrap();
-        m.set(root, 0, 0xabc001); // borrowed supervisor slot, deliberately absent from allocator
+        m.set(root, 0, 0xabc001); // early-boot supervisor identity slot, absent from allocator
         let mut table = root;
         for _ in 0..3 {
             let sub = m.alloc_zero().unwrap();
