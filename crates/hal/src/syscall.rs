@@ -825,6 +825,7 @@ pub(crate) mod x86_64 {
     }
 
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     pub(crate) unsafe extern "sysv64" fn syscall_entry() {
         // On entry from Ring 3: RCX = user RIP, R11 = user RFLAGS, RSP = user RSP.
         naked_asm!(
@@ -1112,6 +1113,7 @@ pub(crate) mod x86_64 {
 
     /// Load every GPR from `img.g` and `iretq` to `img`'s Ring 3 frame.
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn iret_resume(img: &PreemptFrame) -> ! {
         naked_asm!(
             "mov rsp, rdi",
@@ -1331,6 +1333,7 @@ pub(crate) mod x86_64 {
     }
 
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn exit_to_kernel(e: *mut EntryCpu) -> ! {
         naked_asm!(
             "mov rsp, [rdi + 16]",
@@ -1375,6 +1378,7 @@ pub(crate) mod x86_64 {
     }
 
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn enter_user_trampoline(
         entry_rip: u64,
         user_rsp: u64,
@@ -1477,6 +1481,7 @@ pub(crate) mod x86_64 {
     /// GPR from `img.g` and `iretq` to `img`'s Ring 3 frame.
     /// rdi = img, rsi unused, rdx = fx, rcx = this CPU's entry slot.
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn resume_user_trampoline(
         img: &PreemptFrame,
         _unused: u64,

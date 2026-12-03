@@ -378,6 +378,7 @@ pub(crate) mod x86_64 {
     /// and again before `iretq`. Then GS is checked against the slot's
     /// self-pointer and the event counted. Saves every GPR it touches.
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_nmi() {
         naked_asm!(
             "mov qword ptr [rip + {last}], rsp",
@@ -587,6 +588,7 @@ pub(crate) mod x86_64 {
     }
 
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_breakpoint() {
         // Save caller-saved registers, call Rust handler, restore, iretq.
         naked_asm!(
@@ -633,6 +635,7 @@ pub(crate) mod x86_64 {
     }
 
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_lapic_timer() {
         // SAFETY: interrupt gate (IF clear). From Ring 3 (CS RPL 3 at [rsp+8])
         // save every GPR in `PreemptFrame` order on the TSS RSP0 trap stack and
@@ -751,6 +754,7 @@ pub(crate) mod x86_64 {
 
     /// Device MSI/MSI-X vector: save caller-saved registers, EOI, return.
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_device_irq() {
         naked_asm!(
             // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
@@ -787,6 +791,7 @@ pub(crate) mod x86_64 {
     }
 
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_tlb_shootdown() {
         naked_asm!(
             // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
@@ -823,6 +828,7 @@ pub(crate) mod x86_64 {
     }
 
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_resched() {
         naked_asm!(
             "cmp byte ptr [rip + {smap}], 0",
@@ -891,11 +897,13 @@ pub(crate) mod x86_64 {
     }
 
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "C" fn isr_spurious() {
         naked_asm!("iretq");
     }
 
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_double_fault() {
         naked_asm!(
             // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
@@ -955,6 +963,7 @@ pub(crate) mod x86_64 {
     }
 
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_general_protection() {
         naked_asm!(
             // SMAP: an interrupt gate keeps the interrupted RFLAGS.AC, which a
@@ -1046,6 +1055,7 @@ pub(crate) mod x86_64 {
     macro_rules! exception_entry {
         ($name:ident, $vec:expr, $has_err:expr) => {
             #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
             unsafe extern "sysv64" fn $name() {
                 naked_asm!(
                     // SMAP: clear a user/usercopy RFLAGS.AC (as isr_general_protection).
@@ -1131,6 +1141,7 @@ pub(crate) mod x86_64 {
     }
 
     #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_page_fault() {
         // SAFETY: The interrupt gate supplies a writable kernel stack. Save all
         // caller-clobbered GPRs plus RBX before using RBX as the original stack

@@ -37,7 +37,6 @@ import os, re, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REL = os.path.join(ROOT, "target/x86_64-unknown-uefi/release")
-TEXT_VA = 0x140001000
 GPR = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
        "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
 R32 = {"eax": "rax", "ebx": "rbx", "ecx": "rcx", "edx": "rdx", "esi": "rsi",
@@ -164,18 +163,30 @@ def load_functions(efi, pdb):
     pub = subprocess.run(["llvm-pdbutil", "dump", "--publics", pdb],
                          capture_output=True, text=True, check=True).stdout
     syms = re.findall(r"`([^`]*)`\s*\n\s*flags = ([^,]*), addr = (\d+):(\d+)", pub)
-    fns = sorted({(int(o), n) for n, _f, s, o in syms if s == "0001"})
-    for o, n in fns:
-        CALLNAME[TEXT_VA + o] = n
+    # PDB section numbers are 1-based indices into the PE section table.
+    hdr = subprocess.run(["objdump", "-h", efi], capture_output=True, text=True,
+                         check=True).stdout
+    secs = {int(i) + 1: (name, int(vma, 16)) for i, name, vma in
+            re.findall(r"^\s*(\d+) (\S+)\s+[0-9a-f]+\s+([0-9a-f]+)", hdr, re.M)}
+    code = {i for i, (name, _v) in secs.items() if name in (".text", ".kentry")}
+    fns = sorted({(secs[int(s)][1] + int(o), n, secs[int(s)][0])
+                  for n, _f, s, o in syms if int(s) in code})
+    for va, n, _s in fns:
+        CALLNAME[va] = n
     out = {}
-    for k, (o, n) in enumerate(fns):
+    for k, (va, n, sec) in enumerate(fns):
         m = re.search(r"(?:syscall|trap)6x86_64\d+(\w+)$", n)
         if not m:
             continue
-        end = fns[k + 1][0] if k + 1 < len(fns) else o + 4096
+        # KPTI: the user page tables map only .kentry, so only stubs placed
+        # there are entry stubs; one left in .text is reported missing.
+        if sec != ".kentry":
+            continue
+        nxt = fns[k + 1][0] if k + 1 < len(fns) else va + 4096
+        end = min(nxt, va + 4096)
         dis = subprocess.run(
             ["objdump", "-d", "-M", "intel", "--no-show-raw-insn",
-             f"--start-address={TEXT_VA + o}", f"--stop-address={TEXT_VA + end}", efi],
+             f"--start-address={va}", f"--stop-address={end}", efi],
             capture_output=True, text=True, check=True).stdout
         insns = []
         for line in dis.splitlines():
@@ -183,7 +194,10 @@ def load_functions(efi, pdb):
             if not mm:
                 continue
             txt = mm.group(2).strip()
-            if txt in ("int3", "") or txt.startswith("(bad)"):
+            # Inter-function padding: int3 in .text, multi-byte NOPs in .kentry
+            # (no stub source uses nop or a 16-bit xchg).
+            if (txt in ("int3", "", "nop", "xchg   ax,ax") or txt.startswith("(bad)")
+                    or re.match(r"(cs |data16 )*nop\b", txt)):
                 continue
             insns.append((int(mm.group(1), 16), txt))
         out[m.group(1)] = insns
