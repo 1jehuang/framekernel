@@ -1089,7 +1089,7 @@ impl ProcessContext {
                 }
                 Ok(src.len())
             }
-            FdEntry::Socket(f) => self.inet_send(&f, src, None),
+            FdEntry::Socket(f) => self.inet_send(&f, src, None, true),
             FdEntry::PipeRead(_) | FdEntry::Epoll(_) => Err(-EBADF),
             FdEntry::Reset => Err(-ECONNRESET),
             FdEntry::EventFd(ev) => {
@@ -1503,6 +1503,9 @@ impl ProcessContext {
             SYS_GETRANDOM => self.sys_getrandom(args.a1, args.a2),
             _ => -ENOSYS,
         };
+        if ret == -EPIPE {
+            self.raise_sigpipe(&args);
+        }
         #[cfg(feature = "syscall-trace")]
         if ret < 0 && self.exe.ends_with("clang") {
             let p = match args.nr {
@@ -1718,10 +1721,11 @@ impl ProcessContext {
         {
             return -90;
         }
-        let cap = if matches!(self.fds.get(fd as usize), Some(Some(FdEntry::File { .. }))) {
-            64 * 1024
-        } else {
-            4096
+        let cap = match self.fds.get(fd as usize) {
+            Some(Some(FdEntry::File { .. })) => 64 * 1024,
+            // A blocking stream send queues all of it (restarting as needed).
+            Some(Some(FdEntry::Socket(_))) => 1 << 20,
+            _ => 4096,
         };
         let len = (count as usize).min(cap);
         if let Some(Some(FdEntry::File {
@@ -1746,6 +1750,12 @@ impl ProcessContext {
         let mut kbuf = alloc::vec![0u8; len];
         if let Err(e) = self.copy_in(buf_ptr, &mut kbuf) {
             return e;
+        }
+        if let Some(Some(FdEntry::Socket(f))) = self.fds.get(fd as usize).cloned() {
+            return self
+                .inet_send(&f, &kbuf, None, false)
+                .map(|n| n as i64)
+                .unwrap_or_else(|e| e);
         }
         self.write_fd(fd as usize, &kbuf)
             .map(|n| n as i64)
@@ -4911,6 +4921,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         || args.nr == SYS_RECVFROM
         || args.nr == SYS_RECVMSG
         || args.nr == SYS_SPLICE
+        || (args.nr == SYS_WRITE && inet_sys::is_inet_fd(args.a1))
         || matches!(
             args.nr,
             SYS_ACCEPT | SYS_ACCEPT4 | SYS_CONNECT | SYS_SENDTO | SYS_SENDMSG
@@ -4924,6 +4935,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                 || args.nr == SYS_RECVFROM
                 || args.nr == SYS_RECVMSG
                 || args.nr == SYS_SPLICE
+                || args.nr == SYS_WRITE
                 || matches!(
                     args.nr,
                     SYS_ACCEPT | SYS_ACCEPT4 | SYS_CONNECT | SYS_SENDTO | SYS_SENDMSG
@@ -4933,6 +4945,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             let (len_nonzero, rflags) = match args.nr {
                 SYS_RECVMSG | SYS_SENDMSG => (true, args.a3),
                 SYS_ACCEPT | SYS_ACCEPT4 | SYS_CONNECT => (true, 0),
+                SYS_WRITE => (args.a3 != 0, 0),
                 SYS_SPLICE => (
                     args.a5 != 0,
                     if args.a6 & 2 != 0 { MSG_DONTWAIT } else { 0 },
@@ -4983,6 +4996,13 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             // A caught signal ends a blocking pipe read or futex wait (or
             // restarts it after the handler under SA_RESTART).
             if (retry_read || args.nr == SYS_FUTEX) && proc.ready_signals() != 0 {
+                // A blocking send that already queued bytes returns that count.
+                if let Some(Some(FdEntry::Socket(f))) = proc.fds.get(args.a1 as usize) {
+                    let n = inet_sys::take_partial_send(f);
+                    if n > 0 {
+                        return SyscallAction::Return(n as i64);
+                    }
+                }
                 drop(guard);
                 let timed = args.nr == SYS_FUTEX && args.a4 != 0;
                 return signal_interrupt(&args, timed)
@@ -5474,6 +5494,26 @@ impl ProcessContext {
         self.sig_blocked & bit != 0
             && self.runnable.iter().all(|t| t.sig_blocked & bit != 0)
             && self.futex_parked.iter().all(|e| e.2.sig_blocked & bit != 0)
+    }
+
+    /// Linux `EPIPE` from a write to a pipe or socket also sends the writing
+    /// thread SIGPIPE, unless `send`/`sendto`/`sendmsg` passed MSG_NOSIGNAL.
+    fn raise_sigpipe(&mut self, args: &SyscallArgs) {
+        const MSG_NOSIGNAL: u64 = 0x4000;
+        const SIGPIPE: u64 = 13;
+        let flags = match args.nr {
+            SYS_SENDTO => args.a4,
+            SYS_SENDMSG => args.a3,
+            SYS_WRITE | SYS_WRITEV | SYS_PWRITE64 | SYS_PWRITEV | SYS_PWRITEV2 | SYS_SPLICE
+            | SYS_SENDFILE => 0,
+            _ => return,
+        };
+        if flags & MSG_NOSIGNAL != 0 || self.sigact[SIGPIPE as usize - 1].handler == signal::SIG_IGN
+        {
+            return;
+        }
+        self.sig_tkill |= signal::sigbit(SIGPIPE);
+        self.post_signal(SIGPIPE, Some(self.active_tid));
     }
 
     /// Make `sig` pending as Linux `complete_signal` does: a thread-directed

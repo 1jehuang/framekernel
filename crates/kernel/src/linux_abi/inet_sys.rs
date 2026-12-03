@@ -23,6 +23,24 @@ fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> R {
 /// One open AF_INET socket (shared by its duplicated descriptors).
 pub(crate) struct InetFile {
     pub(crate) sock: SpinLock<Sock>,
+    /// Bytes of the current blocking stream send already queued: the call
+    /// restarts until all of it is sent (Linux blocks the whole `send`).
+    wr_done: SpinLock<usize>,
+}
+
+impl InetFile {
+    fn new(s: Sock) -> Arc<Self> {
+        Arc::new(Self {
+            sock: SpinLock::new(s),
+            wr_done: SpinLock::new(0),
+        })
+    }
+}
+
+/// A signal interrupts a blocking send: the bytes already sent, which
+/// Linux returns instead of `EINTR` (0 if none).
+pub(super) fn take_partial_send(f: &InetFile) -> usize {
+    core::mem::take(&mut *f.wr_done.lock())
 }
 
 impl Drop for InetFile {
@@ -55,6 +73,14 @@ pub(super) fn revents(f: &InetFile, events: u16) -> u16 {
     let s = f.sock.lock();
     let r = with_stack(|st| st.readiness(&s));
     r & (events | inet::POLLERR | inet::POLLHUP)
+}
+
+/// Whether `fd` of the current process is an AF_INET socket (the blocking
+/// syscall gate only routes `write` through itself for these).
+pub(super) fn is_inet_fd(fd: u64) -> bool {
+    cur_proc().lock().as_ref().is_some_and(|p| {
+        matches!(p.fds.get(fd as usize), Some(Some(FdEntry::Socket(_))))
+    })
 }
 
 /// Whether a blocking call on this socket should wait rather than fail.
@@ -121,9 +147,7 @@ impl ProcessContext {
         };
         let mut s = Sock::new(kind);
         s.nonblocking = ty & SOCK_NONBLOCK != 0;
-        let f = Arc::new(InetFile {
-            sock: SpinLock::new(s),
-        });
+        let f = InetFile::new(s);
         match self.alloc_fd(FdEntry::Socket(f)) {
             Ok(fd) => {
                 self.fd_cloexec[fd] = ty & SOCK_CLOEXEC != 0;
@@ -184,9 +208,7 @@ impl ProcessContext {
             }
         };
         c.nonblocking = flags & SOCK_NONBLOCK != 0;
-        let nf = Arc::new(InetFile {
-            sock: SpinLock::new(c),
-        });
+        let nf = InetFile::new(c);
         let nfd = match self.alloc_fd(FdEntry::Socket(nf)) {
             Ok(n) => n,
             Err(e) => return e, // dropping `nf` closes the connection
@@ -215,16 +237,37 @@ impl ProcessContext {
     }
 
     /// Send `data` (already copied in); `-EAGAIN` makes blocking callers wait.
+    /// A blocking stream send restarts until every byte is queued.
     pub(super) fn inet_send(
         &mut self,
         f: &InetFile,
         data: &[u8],
         dst: Option<smoltcp::wire::IpEndpoint>,
+        dontwait: bool,
     ) -> Result<usize, i64> {
         let mut s = f.sock.lock();
+        if s.kind == Kind::Dgram || s.nonblocking || dontwait {
+            return with_stack(|st| st.send(&mut s, data, dst));
+        }
         // Linux ignores the destination on a connected stream socket.
-        let dst = if s.kind == Kind::Stream { None } else { dst };
-        with_stack(|st| st.send(&mut s, data, dst))
+        let mut done = f.wr_done.lock();
+        let start = (*done).min(data.len());
+        match with_stack(|st| st.send(&mut s, &data[start..], None)) {
+            Ok(n) if start + n < data.len() => {
+                *done = start + n;
+                Err(inet::EAGAIN)
+            }
+            Ok(n) => {
+                *done = 0;
+                Ok(start + n)
+            }
+            Err(inet::EAGAIN) => Err(inet::EAGAIN),
+            Err(_) if start > 0 => {
+                *done = 0;
+                Ok(start)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub(super) fn sys_inet_sendto(
@@ -256,7 +299,7 @@ impl ProcessContext {
         if let Err(e) = self.copy_in(buf, &mut kbuf) {
             return e;
         }
-        self.inet_send(&f, &kbuf, dst)
+        self.inet_send(&f, &kbuf, dst, flags & MSG_DONTWAIT != 0)
             .map(|n| n as i64)
             .unwrap_or_else(|e| e)
     }
@@ -349,7 +392,7 @@ impl ProcessContext {
                 return e;
             }
         }
-        self.inet_send(&f, &data, dst)
+        self.inet_send(&f, &data, dst, flags & MSG_DONTWAIT != 0)
             .map(|n| n as i64)
             .unwrap_or_else(|e| e)
     }

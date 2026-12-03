@@ -22,6 +22,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <poll.h>
+#include <stdlib.h>
 #include <sys/uio.h>
 #include <sys/time.h>
 #include <time.h>
@@ -722,6 +723,51 @@ static int inet_accept(void) {
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
     CHECK(close(ls) == 0);
+
+    /* A blocking write larger than the TCP buffers waits for the reader and
+       sends everything; SIGPIPE on a shut-down socket. */
+    {
+        int l2 = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in b = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        socklen_t bl = sizeof b;
+        CHECK(l2 >= 0 && bind(l2, (struct sockaddr *)&b, bl) == 0 && listen(l2, 1) == 0);
+        CHECK(getsockname(l2, (struct sockaddr *)&b, &bl) == 0);
+        enum { BIG = 1 << 20 };
+        pid_t w = fork();
+        CHECK(w >= 0);
+        if (w == 0) {
+            int c = socket(AF_INET, SOCK_STREAM, 0);
+            if (c < 0 || connect(c, (struct sockaddr *)&b, sizeof b) != 0) _exit(20);
+            char *big = malloc(BIG);
+            if (!big) _exit(21);
+            for (int i = 0; i < BIG; i++) big[i] = (char)(i * 7);
+            if (write(c, big, BIG) != BIG) _exit(22);
+            close(c);
+            _exit(0);
+        }
+        int s = accept(l2, NULL, NULL);
+        CHECK(s >= 0);
+        struct timespec nap = {0, 30 * 1000 * 1000};
+        nanosleep(&nap, NULL); /* writer fills the buffers and blocks */
+        static char got[BIG];
+        long tot = 0, n;
+        while ((n = read(s, got + tot, BIG - tot)) > 0) tot += n;
+        CHECK(n == 0 && tot == BIG);
+        for (int i = 0; i < BIG; i++) CHECK(got[i] == (char)(i * 7));
+        CHECK(waitpid(w, &status, 0) == w && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(shutdown(s, SHUT_WR) == 0);
+        CHECK(send(s, "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
+        pid_t k = fork();
+        CHECK(k >= 0);
+        if (k == 0) {
+            signal(SIGPIPE, SIG_DFL);
+            (void)!write(s, "x", 1);
+            _exit(30); /* not reached: SIGPIPE kills */
+        }
+        CHECK(waitpid(k, &status, 0) == k && WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE);
+        close(s);
+        close(l2);
+    }
 
     /* UDP */
     int u1 = socket(AF_INET, SOCK_DGRAM, 0), u2 = socket(AF_INET, SOCK_DGRAM, 0);
