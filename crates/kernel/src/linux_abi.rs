@@ -931,14 +931,11 @@ impl ProcessContext {
     fn inherit_fds(&mut self, parent: &Self, exec: bool) {
         self.fds = parent.fds.clone();
         self.fd_cloexec = parent.fd_cloexec;
-        for fd in 0..self.fds.len() {
-            if exec && self.fd_cloexec[fd] {
-                self.fds[fd] = None;
-                self.fd_cloexec[fd] = false;
-            } else if let Some(FdEntry::PipeWrite(pipe)) = &self.fds[fd] {
+        crate::ownership::inherit_fd_table(&mut self.fds, &mut self.fd_cloexec, exec, |e| {
+            if let FdEntry::PipeWrite(pipe) = e {
                 pipe.lock().writers += 1;
             }
-        }
+        });
     }
 
     /// Snapshot thaw of a process tree: give the clones private copies of the
