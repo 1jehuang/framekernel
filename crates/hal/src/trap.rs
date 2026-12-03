@@ -289,38 +289,6 @@ pub(crate) mod x86_64 {
         }
     }
 
-    extern "sysv64" fn device_irq_handler() {
-        crate::lapic::eoi();
-    }
-
-    /// Device MSI/MSI-X vector: save caller-saved registers, EOI, return.
-    #[unsafe(naked)]
-    unsafe extern "sysv64" fn isr_device_irq() {
-        naked_asm!(
-            "push rax",
-            "push rcx",
-            "push rdx",
-            "push rsi",
-            "push rdi",
-            "push r8",
-            "push r9",
-            "push r10",
-            "push r11",
-            "call {handler}",
-            "pop r11",
-            "pop r10",
-            "pop r9",
-            "pop r8",
-            "pop rdi",
-            "pop rsi",
-            "pop rdx",
-            "pop rcx",
-            "pop rax",
-            "iretq",
-            handler = sym device_irq_handler,
-        );
-    }
-
     #[unsafe(naked)]
     unsafe extern "sysv64" fn isr_tlb_shootdown() {
         naked_asm!(
@@ -596,8 +564,6 @@ pub(crate) mod x86_64 {
             // Remapped 8259 spurious IRQ7/IRQ15 (see `disable_legacy_pic`): no EOI.
             IDT.0[0x37] = IdtEntry::interrupt_gate(isr_spurious as *const () as usize, 0);
             IDT.0[0x3F] = IdtEntry::interrupt_gate(isr_spurious as *const () as usize, 0);
-            IDT.0[crate::lapic::DEVICE_IRQ_VECTOR as usize] =
-                IdtEntry::interrupt_gate(isr_device_irq as *const () as usize, 0);
             IDT.0[crate::tlb::TLB_VECTOR as usize] =
                 IdtEntry::interrupt_gate(isr_tlb_shootdown as *const () as usize, 0);
 

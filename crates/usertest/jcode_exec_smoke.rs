@@ -36,7 +36,7 @@ fn main() {
         .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn exec-worker");
     let mut tx = child.stdin.take().unwrap();

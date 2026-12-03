@@ -70,10 +70,6 @@ pub const ADMIN_SET_FEATURE: u8 = 9;
 /// Feature IDs (`enum ena_admin_aq_feature_id`).
 pub const FEATURE_DEVICE_ATTRIBUTES: u8 = 1;
 pub const FEATURE_MTU: u8 = 14;
-pub const FEATURE_LLQ: u8 = 4;
-pub const FEATURE_HW_HINTS: u8 = 3;
-pub const FEATURE_STATELESS_OFFLOAD: u8 = 11;
-pub const FEATURE_RSS_IND_TABLE: u8 = 12;
 pub const FEATURE_MAX_QUEUES_EXT: u8 = 7;
 pub const FEATURE_AENQ_CONFIG: u8 = 26;
 pub const FEATURE_HOST_ATTR_CONFIG: u8 = 28;
@@ -136,9 +132,7 @@ pub const ADMIN_QUEUE_DEPTH: u16 = 32;
 pub const AENQ_DEPTH: u16 = 16;
 
 /// I/O ring depth (power of 2, free-running u16 counters are masked with depth-1).
-/// 256 = Linux's ENA_MIN_RING_SIZE: smaller IO rings are untested by AWS's own
-/// driver and are the leading suspect for c8a.metal's CREATE_SQ status 6.
-pub const ENA_RING_DEPTH: usize = 256;
+pub const ENA_RING_DEPTH: usize = 64;
 /// Per-descriptor packet buffer size. MTU is forced to 1500 so frames fit one buffer.
 pub const BUF_SIZE: usize = 2048;
 pub const ENA_MTU: u32 = 1500;
@@ -417,18 +411,12 @@ pub fn encode_host_info(bdf: u16, num_cpus: u16) -> [u8; 196] {
     let mut h = [0u8; 196];
     h[0..4].copy_from_slice(&1u32.to_le_bytes()); // ENA_ADMIN_OS_LINUX
     h[4..15].copy_from_slice(b"rust-kernel");
-    h[132..136].copy_from_slice(&0x0006_0100u32.to_le_bytes()); // os_dist
-    h[136..141].copy_from_slice(b"6.1.0");
+    h[136..140].copy_from_slice(b"6.1\0");
     h[168..172].copy_from_slice(&0x0006_0100u32.to_le_bytes());
     h[172..176].copy_from_slice(&(2u32 | 8 << 8).to_le_bytes());
     h[184..186].copy_from_slice(&0x0200u16.to_le_bytes());
     h[186..188].copy_from_slice(&bdf.to_le_bytes());
     h[188..190].copy_from_slice(&num_cpus.to_le_bytes());
-    // driver_supported_features, as Linux advertises minus rx_offset (bit 1, which
-    // would let the device place RX data at an offset) and PHC (bit 8): interrupt
-    // moderation (2), rx buffer mirroring (3), RSS configurable key (4), rx page
-    // reuse (6). None changes the wire format of what this driver consumes.
-    h[192..196].copy_from_slice(&(1u32 << 2 | 1 << 3 | 1 << 4 | 1 << 6).to_le_bytes());
     h
 }
 
@@ -693,17 +681,6 @@ impl Ena {
                         .store(diag | 0xff << 16, core::sync::atomic::Ordering::Relaxed);
                     return Err("ENA admin completion id mismatch");
                 }
-                // Full admin trace (bring-up only issues ~10 commands): opcode,
-                // feature, status, ext status, command dwords 1-5, response dwords 2-5.
-                crate::kprintln!(
-                    "[ena] aq op={} feat={} st={} ext={:#x} cmd={:02x?} resp={:02x?}",
-                    entry[2],
-                    entry[17],
-                    c.status,
-                    get_u16(&c.raw, 4),
-                    &entry[4..24],
-                    &c.raw[8..24]
-                );
                 if c.status != 0 {
                     if entry[2] == ADMIN_CREATE_CQ {
                         let i = CQ_ATTEMPT_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -769,10 +746,6 @@ impl Ena {
         // is cleared. Per-vector masks stay set, so nothing is ever delivered (the
         // driver polls); the device only sees a programmed, enabled table, which
         // c8a.metal's ENA may require before CREATE_SQ (status 6 otherwise).
-        // Real, deliverable MSI-X like Linux: vectors 0 (admin/AENQ) and 1 (IO
-        // pair 0) target this CPU's LAPIC at DEVICE_IRQ_VECTOR (an EOI-only
-        // handler) and are unmasked; the driver still polls completions.
-        let msi_addr = 0xFEE0_0000u32 | (crate::lapic::current_apic_id() & 0xff) << 12;
         if let Some((table, n)) = crate::pci::msix_table(&info.pci) {
             for v in 0..n.min(2) as u64 {
                 let e = table + 16 * v;
@@ -780,10 +753,7 @@ impl Ena {
                 // MSI-X table BAR window (BIR/offset from its capability); MSI-X
                 // table entries are four aligned dwords.
                 unsafe {
-                    for (i, val) in [msi_addr, 0, crate::lapic::DEVICE_IRQ_VECTOR as u32, 0]
-                        .into_iter()
-                        .enumerate()
-                    {
+                    for (i, val) in [0xFEE0_0000u32, 0, 0xFF, 1].into_iter().enumerate() {
                         core::ptr::write_volatile(crate::phys::ptr::<u32>(e + 4 * i as u64), val);
                     }
                 }
@@ -856,7 +826,7 @@ impl Ena {
             REG_AENQ_CAPS,
             AENQ_DEPTH as u32 | ((ADMIN_ENTRY_SIZE as u32) << 16),
         );
-        nic.wr(REG_INTR_MASK, 0); // Linux: admin interrupts unmasked (we still poll)
+        nic.wr(REG_INTR_MASK, 1); // polled admin queue
         nic.wr(REG_AENQ_HEAD_DB, AENQ_DEPTH as u32);
 
         let attr = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_DEVICE_ATTRIBUTES))?;
@@ -879,14 +849,7 @@ impl Ena {
         let host = Self::alloc(&info.pci)?;
         let p = &info.pci;
         let bdf = (p.bus as u16) << 8 | (p.dev as u16) << 3 | p.func as u16;
-        Self::write_bytes(
-            &host,
-            0,
-            &encode_host_info(
-                bdf,
-                crate::smp::online_cpu_count().min(u16::MAX as u32) as u16,
-            ),
-        );
+        Self::write_bytes(&host, 0, &encode_host_info(bdf, 1));
         let r = nic.admin(|id, ph| admin_set_host_attr(id, ph, host.addr));
         BRINGUP[1].store(st(&r), core::sync::atomic::Ordering::Relaxed);
         let r = nic.admin(|id, ph| {
@@ -903,24 +866,6 @@ impl Ena {
                 );
             }
         }
-        // LLQ negotiation probe (ena_com_get_dev_attr_feat): Linux reads the LLQ
-        // feature only when DEVICE_ATTRIBUTES advertises it (supported_features bit
-        // 4) and otherwise uses host placement, as this driver does. The response
-        // lands in the admin trace; the device-memory TX path is not implemented.
-        // Linux's remaining ena_com_get_dev_attr_feat / ena_com_rss_init GETs, each
-        // only when advertised: HW hints, stateless offload, RSS indirection table.
-        for f in [
-            FEATURE_HW_HINTS,
-            FEATURE_STATELESS_OFFLOAD,
-            FEATURE_RSS_IND_TABLE,
-        ] {
-            if supported_features() & (1 << f) != 0 {
-                let _ = nic.admin(|id, ph| admin_get_feature(id, ph, f));
-            }
-        }
-        if supported_features() & (1 << FEATURE_LLQ) != 0 {
-            let _ = nic.admin(|id, ph| admin_get_feature(id, ph, FEATURE_LLQ));
-        }
         // MTU is optional (the device default is 1500); Linux only sets it on change.
         let _ = nic.admin(|id, ph| admin_set_mtu(id, ph, ENA_MTU));
 
@@ -936,24 +881,7 @@ impl Ena {
                 nic.admin(|id, ph| admin_create_cq_irq(id, ph, tx_cq_phys, depth, tx_cq_sz, 0))
             })?;
         let (tx_cq_idx, _, tx_cq_db) = parse_create_cq_resp(&c);
-        let c =
-            match nic.admin(|id, ph| admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth)) {
-                Ok(c) => c,
-                Err(e) => {
-                    // Diagnostic probe: is host-placement RX also refused? Both
-                    // commands land in the admin trace; the TX error is returned.
-                    let (rx_sq_phys, rx_cq_phys) = (nic.rx_sq.addr, nic.rx_cq.addr);
-                    if let Ok(c) = nic.admin(|id, ph| {
-                        admin_create_cq_irq(id, ph, rx_cq_phys, depth, RX_CDESC_SIZE, 1)
-                    }) {
-                        let rx_cq_idx = parse_create_cq_resp(&c).0;
-                        let _ = nic.admin(|id, ph| {
-                            admin_create_sq(id, ph, false, rx_cq_idx, rx_sq_phys, depth)
-                        });
-                    }
-                    return Err(e);
-                }
-            };
+        let c = nic.admin(|id, ph| admin_create_sq(id, ph, true, tx_cq_idx, tx_sq_phys, depth))?;
         nic.tx_db = parse_create_sq_resp(&c).1;
         nic.tx_cq_head_db = tx_cq_db;
 
@@ -1279,8 +1207,8 @@ mod tests {
     impl FakeDev {
         fn new() -> Self {
             Self {
-                sq_head: RingCursor::new(ENA_RING_DEPTH as u16),
-                cq_tail: RingCursor::new(ENA_RING_DEPTH as u16),
+                sq_head: RingCursor::new(64),
+                cq_tail: RingCursor::new(64),
             }
         }
     }
@@ -1317,7 +1245,7 @@ mod tests {
 
         let mut sent = 0u16;
         let mut received = 0u16;
-        for round in 0..(20 * D as u32) {
+        for round in 0..1000u32 {
             // Driver transmits a burst (bounded by free slots).
             let burst = (round % 7) as usize + 1;
             for _ in 0..burst {

@@ -173,26 +173,6 @@ mod imp {
 
 pub use imp::{detect, enable_x2apic, read, send_ipi, software_enable, write};
 
-/// IDT vector for device MSI/MSI-X messages (ENA admin + IO queue vectors). The
-/// handler only EOIs: drivers poll, but devices may require deliverable vectors.
-pub const DEVICE_IRQ_VECTOR: u8 = 0xF3;
-
-/// Physical LAPIC MMIO base from `IA32_APIC_BASE` (also refreshes x2APIC mode).
-pub fn base() -> u64 {
-    detect() & 0x000F_FFFF_FFFF_F000
-}
-
-/// APIC ID of the calling CPU.
-pub fn current_apic_id() -> u32 {
-    let raw = read(base(), 0x20);
-    if is_x2apic() { raw } else { raw >> 24 }
-}
-
-/// Signal end-of-interrupt on the calling CPU's LAPIC.
-pub fn eoi() {
-    write(base(), 0xB0, 0);
-}
-
 #[cfg(test)]
 mod tests {
     use super::x2apic_msr;

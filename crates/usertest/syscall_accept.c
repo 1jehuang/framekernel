@@ -359,78 +359,6 @@ static int snapshot_threads_accept(void) {
     return 0;
 }
 
-/* 2d: freeze a process tree (FREEZE_TREE). The child is blocked in read()
-   on a pipe from its parent, holding an unreaped zombie grandchild; an
-   eventfd is shared by both. Each thawed tree keeps the frozen pids, its
-   private pipes/eventfd stay connected between its members, the child
-   resumes its blocked read, reaps its own copy of the zombie, and the
-   clone root reaps its child by the frozen pid. */
-static int tree_round(int a, int b, int e, pid_t child, unsigned long v) {
-    char r = 0;
-    if (write(e, &v, 8) != 8 || write(a, "x", 1) != 1) return 1;
-    if (read(b, &r, 1) != 1 || r != (char)(v + 16)) return 2;
-    int st;
-    if (waitpid(child, &st, 0) != child) return 3;
-    return WIFEXITED(st) && WEXITSTATUS(st) == 9 ? 0 : 4;
-}
-
-static int snapshot_tree_accept(void) {
-    int sc = open("/proc/rk/snapshot", O_RDONLY);
-    CHECK(sc >= 0);
-    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_FREEZE, 2)) == -EINVAL);
-    int a[2], b[2];
-    CHECK(pipe(a) == 0 && pipe(b) == 0);
-    int e = (int)syscall(SYS_eventfd2, 0, 0);
-    CHECK(e >= 0);
-    pid_t me = getpid();
-    pid_t child = fork();
-    CHECK(child >= 0);
-    if (child == 0) {
-        pid_t z = fork();
-        if (z == 0) _exit(7);
-        siginfo_t si;
-        char x = 0, out;
-        unsigned long v = 0;
-        int st, ok;
-        if (z < 0 || waitid(P_PID, z, &si, WEXITED | WNOWAIT) != 0) _exit(1);
-        if (write(b[1], "r", 1) != 1) _exit(1);
-        if (read(a[0], &x, 1) != 1 || x != 'x') _exit(2); /* frozen here */
-        if (read(e, &v, 8) != 8) _exit(3);
-        ok = waitpid(z, &st, 0) == z && WIFEXITED(st) && WEXITSTATUS(st) == 7;
-        out = (char)(v + (ok ? 16 : 0));
-        _exit(write(b[1], &out, 1) == 1 ? 9 : 4);
-    }
-    char r = 0;
-    CHECK(read(b[0], &r, 1) == 1 && r == 'r');
-    long id = syscall(SYS_ioctl, sc, RK_FREEZE, 1);
-    if (id == 0) { /* clone root: the frozen pid, and its child by frozen pid */
-        int bad = getpid() != me;
-        int t = tree_round(a[1], b[0], e, child, 5);
-        _exit(bad ? 100 : t ? 110 + t : 42);
-    }
-    CHECK(id > 0);
-    CHECK(tree_round(a[1], b[0], e, child, 3) == 0); /* the original tree */
-    long c[2];
-    int st;
-    for (int i = 0; i < 2; i++) CHECK((c[i] = syscall(SYS_ioctl, sc, RK_THAW, id)) > 0);
-    for (int i = 0; i < 2; i++) {
-        CHECK(waitpid(c[i], &st, 0) == c[i] && WIFEXITED(st));
-        if (WEXITSTATUS(st) != 42) fprintf(stderr, "tree clone exit %d\n", WEXITSTATUS(st));
-        CHECK(WEXITSTATUS(st) == 42);
-    }
-    unsigned long v = 0;
-    CHECK(fcntl(e, F_SETFL, O_NONBLOCK) == 0);
-    CHECK(read(e, &v, 8) == -1 && errno == EAGAIN); /* clones' 5s stayed private */
-    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
-    close(a[0]);
-    close(a[1]);
-    close(b[0]);
-    close(b[1]);
-    close(e);
-    close(sc);
-    return 0;
-}
-
 int main(void) {
     int fd = open("/workspace/sa.txt", O_CREAT | O_TRUNC | O_RDWR, 0644);
     CHECK(fd >= 0);
@@ -717,7 +645,6 @@ int main(void) {
 
     CHECK(snapshot_accept() == 0);
     CHECK(snapshot_threads_accept() == 0);
-    CHECK(snapshot_tree_accept() == 0);
     printf("syscall_accept: PASS\n");
     return 0;
 }

@@ -191,6 +191,15 @@ const AT_FDCWD: i64 = -100;
 
 const MAX_FDS: usize = 64;
 
+#[derive(Clone, Copy)]
+struct EpollItem {
+    fd: i32,
+    events: u32,
+    data: u64,
+    /// `EPOLLET`: EPOLLOUT already reported (writability is a rising edge).
+    out_reported: bool,
+}
+
 /// Linux `eventfd` counter (`EFD_SEMAPHORE` / `EFD_NONBLOCK` semantics).
 struct EventCounter {
     count: u64,
@@ -292,7 +301,8 @@ enum FdEntry {
     },
     PipeRead(Arc<SpinLock<PipeBuf>>),
     PipeWrite(Arc<SpinLock<PipeBuf>>),
-    Epoll(Arc<SpinLock<Vec<(i32, u32)>>>),
+    /// Interest list: (fd, events, user data, last reported edge-triggered bits).
+    Epoll(Arc<SpinLock<Vec<EpollItem>>>),
     EventFd(Arc<SpinLock<EventCounter>>),
     Socket(Arc<SpinLock<crate::net::TcpConn>>),
     /// A socket whose connection was cut by a snapshot thaw: `ECONNRESET`.
@@ -570,14 +580,13 @@ impl ProcessContext {
         }
     }
 
-    /// Snapshot thaw of a process tree: give the clones private copies of the
-    /// pipes, socket pairs, eventfds and epoll sets whose every end the tree
-    /// holds (shared consistently between its members), and cut the rest,
-    /// which still connect to live processes outside it. A cut pipe write end
+    /// Snapshot thaw: give this clone private copies of the pipes, socket
+    /// pairs and epoll sets whose every end it holds, and cut the rest, which
+    /// still connect to live processes outside the clone. A cut pipe write end
     /// gets `EPIPE`, a cut read end EOF after its buffered bytes, a cut socket
     /// pair end `EPIPE` on send and EOF on recv, a cut TCP socket
     /// `ECONNRESET`. Old pipe write ends release their writer counts.
-    pub(super) fn sever_external_fds(tree: &mut [&mut ProcessContext]) {
+    fn sever_external_fds(&mut self) {
         use alloc::collections::BTreeMap;
         let key = |e: &FdEntry| match e {
             FdEntry::PipeRead(p) | FdEntry::PipeWrite(p) => Arc::as_ptr(p) as usize,
@@ -586,7 +595,7 @@ impl ProcessContext {
         // Pipes with both ends here: old buffer -> (has read, has write).
         let mut ends: BTreeMap<usize, (bool, bool)> = BTreeMap::new();
         let mut inboxes: BTreeMap<usize, ()> = BTreeMap::new();
-        for e in tree.iter().flat_map(|p| p.fds.iter().flatten()) {
+        for e in self.fds.iter().flatten() {
             match e {
                 FdEntry::PipeRead(_) => ends.entry(key(e)).or_default().0 = true,
                 FdEntry::PipeWrite(_) => ends.entry(key(e)).or_default().1 = true,
@@ -598,8 +607,6 @@ impl ProcessContext {
         }
         let mut pipes: BTreeMap<usize, Arc<SpinLock<PipeBuf>>> = BTreeMap::new();
         let mut boxes: BTreeMap<usize, Arc<Inbox>> = BTreeMap::new();
-        let mut events: BTreeMap<usize, Arc<SpinLock<EventCounter>>> = BTreeMap::new();
-        let mut epolls = BTreeMap::new();
         let copy_inbox = |s: &LocalSocket, boxes: &mut BTreeMap<usize, Arc<Inbox>>| {
             let k = Arc::as_ptr(&s.inbox) as usize;
             boxes
@@ -607,88 +614,71 @@ impl ProcessContext {
                 .or_insert_with(|| Arc::new(SpinLock::new(s.inbox.lock().clone())))
                 .clone()
         };
-        for proc in tree.iter_mut() {
-            for fd in 0..proc.fds.len() {
-                let Some(e) = proc.fds[fd].take() else {
-                    continue;
-                };
-                proc.fds[fd] = Some(match e {
-                    FdEntry::PipeRead(ref old) | FdEntry::PipeWrite(ref old) => {
-                        let k = key(&e);
-                        let internal = ends.get(&k).is_some_and(|&(r, w)| r && w);
-                        let is_write = matches!(e, FdEntry::PipeWrite(_));
-                        let new = pipes
-                            .entry(k)
-                            .or_insert_with(|| {
-                                let o = old.lock();
-                                Arc::new(SpinLock::new(PipeBuf {
-                                    data: if is_write && !internal {
-                                        VecDeque::new()
-                                    } else {
-                                        o.data.clone()
-                                    },
-                                    writers: 0,
-                                    read_nonblocking: o.read_nonblocking,
-                                    write_nonblocking: o.write_nonblocking,
-                                }))
-                            })
-                            .clone();
-                        if is_write {
-                            let mut o = old.lock();
-                            o.writers = o.writers.saturating_sub(1);
-                            if internal {
-                                new.lock().writers += 1;
-                            }
-                            FdEntry::PipeWrite(new)
-                        } else {
-                            FdEntry::PipeRead(new)
-                        }
-                    }
-                    FdEntry::Local(s) => {
-                        let inbox = copy_inbox(&s, &mut boxes);
-                        let peer = match s.peer.upgrade() {
-                            Some(p) if inboxes.contains_key(&(Arc::as_ptr(&p) as usize)) => {
-                                let pk = Arc::as_ptr(&p) as usize;
-                                let pb = boxes
-                                    .entry(pk)
-                                    .or_insert_with(|| Arc::new(SpinLock::new(p.lock().clone())))
-                                    .clone();
-                                Arc::downgrade(&pb)
-                            }
-                            _ => alloc::sync::Weak::new(),
-                        };
-                        FdEntry::Local(LocalSocket {
-                            inbox,
-                            peer,
-                            stream: s.stream,
-                            nonblocking: Arc::new(core::sync::atomic::AtomicBool::new(
-                                s.nonblocking.load(core::sync::atomic::Ordering::Relaxed),
-                            )),
+        for fd in 0..self.fds.len() {
+            let Some(e) = self.fds[fd].take() else {
+                continue;
+            };
+            self.fds[fd] = Some(match e {
+                FdEntry::PipeRead(ref old) | FdEntry::PipeWrite(ref old) => {
+                    let k = key(&e);
+                    let internal = ends.get(&k).is_some_and(|&(r, w)| r && w);
+                    let is_write = matches!(e, FdEntry::PipeWrite(_));
+                    let new = pipes
+                        .entry(k)
+                        .or_insert_with(|| {
+                            let o = old.lock();
+                            Arc::new(SpinLock::new(PipeBuf {
+                                data: if is_write && !internal {
+                                    VecDeque::new()
+                                } else {
+                                    o.data.clone()
+                                },
+                                writers: 0,
+                                read_nonblocking: o.read_nonblocking,
+                                write_nonblocking: o.write_nonblocking,
+                            }))
                         })
+                        .clone();
+                    if is_write {
+                        let mut o = old.lock();
+                        o.writers = o.writers.saturating_sub(1);
+                        if internal {
+                            new.lock().writers += 1;
+                        }
+                        FdEntry::PipeWrite(new)
+                    } else {
+                        FdEntry::PipeRead(new)
                     }
-                    FdEntry::Epoll(list) => FdEntry::Epoll(
-                        epolls
-                            .entry(Arc::as_ptr(&list) as usize)
-                            .or_insert_with(|| Arc::new(SpinLock::new(list.lock().clone())))
-                            .clone(),
-                    ),
-                    FdEntry::EventFd(ev) => FdEntry::EventFd(
-                        events
-                            .entry(Arc::as_ptr(&ev) as usize)
-                            .or_insert_with(|| {
-                                let e = ev.lock();
-                                Arc::new(SpinLock::new(EventCounter {
-                                    count: e.count,
-                                    semaphore: e.semaphore,
-                                    nonblocking: e.nonblocking,
-                                }))
-                            })
-                            .clone(),
-                    ),
-                    FdEntry::Socket(_) => FdEntry::Reset,
-                    other => other,
-                });
-            }
+                }
+                FdEntry::Local(s) => {
+                    let inbox = copy_inbox(&s, &mut boxes);
+                    let peer = match s.peer.upgrade() {
+                        Some(p) if inboxes.contains_key(&(Arc::as_ptr(&p) as usize)) => {
+                            let pk = Arc::as_ptr(&p) as usize;
+                            let pb = boxes
+                                .entry(pk)
+                                .or_insert_with(|| Arc::new(SpinLock::new(p.lock().clone())))
+                                .clone();
+                            Arc::downgrade(&pb)
+                        }
+                        _ => alloc::sync::Weak::new(),
+                    };
+                    FdEntry::Local(LocalSocket {
+                        inbox,
+                        peer,
+                        stream: s.stream,
+                        nonblocking: Arc::new(core::sync::atomic::AtomicBool::new(
+                            s.nonblocking.load(core::sync::atomic::Ordering::Relaxed),
+                        )),
+                    })
+                }
+                FdEntry::Epoll(list) => {
+                    let copy = list.lock().clone();
+                    FdEntry::Epoll(Arc::new(SpinLock::new(copy)))
+                }
+                FdEntry::Socket(_) => FdEntry::Reset,
+                other => other,
+            });
         }
     }
 
@@ -1186,7 +1176,9 @@ impl ProcessContext {
             SYS_EPOLL_CREATE1 => self.sys_epoll_create1(),
             SYS_EVENTFD => self.sys_eventfd2(args.a1, 0),
             SYS_EVENTFD2 => self.sys_eventfd2(args.a1, args.a2),
-            SYS_EPOLL_CTL => self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32),
+            SYS_EPOLL_CTL => {
+                self.sys_epoll_ctl(args.a1 as usize, args.a2 as i32, args.a3 as i32, args.a4)
+            }
             SYS_EPOLL_WAIT => self.sys_epoll_wait(args.a1 as usize, args.a2, args.a3 as usize),
             SYS_UNAME => self.sys_uname(args.a1),
             SYS_TRUNCATE => self.sys_truncate(args.a1, args.a2 as usize),
@@ -1642,6 +1634,20 @@ impl ProcessContext {
             return -ENOMEM;
         };
         let fixed = flags & MAP_FIXED != 0;
+        #[cfg(feature = "jcode-workload")]
+        if fixed
+            && addr < crate::elf::USER_STACK_TOP
+            && addr.saturating_add(len) > crate::elf::USER_STACK_TOP - crate::elf::USER_STACK_LIMIT
+        {
+            hal::kprintln!(
+                "[jcode-diag] pid={} mmap FIXED stack window addr={:#x} len={:#x} prot={} flags={:#x}",
+                self.pid,
+                addr,
+                len,
+                prot,
+                flags
+            );
+        }
         if fixed
             && (addr % PAGE_SIZE != 0 || !uaccess::is_valid_user_range(addr, rounded_len as usize))
         {
@@ -1719,6 +1725,18 @@ impl ProcessContext {
         }
         if len == 0 {
             return 0;
+        }
+        #[cfg(feature = "jcode-workload")]
+        if addr < crate::elf::USER_STACK_TOP
+            && addr.saturating_add(len) > crate::elf::USER_STACK_TOP - crate::elf::USER_STACK_LIMIT
+        {
+            hal::kprintln!(
+                "[jcode-diag] pid={} mprotect stack window addr={:#x} len={:#x} prot={}",
+                self.pid,
+                addr,
+                len,
+                prot
+            );
         }
         // PROT_READ/PROT_NONE stay read-only: mapping them writable broke
         // CAS sharing (an eager 4 KiB copy per shared page, e.g. ld.so RELRO).
@@ -2180,73 +2198,107 @@ impl ProcessContext {
         }
     }
 
-    fn sys_epoll_ctl(&mut self, epfd: usize, op: i32, target_fd: i32) -> i64 {
+    fn sys_epoll_ctl(&mut self, epfd: usize, op: i32, target_fd: i32, event_ptr: u64) -> i64 {
         const EPOLL_CTL_ADD: i32 = 1;
         const EPOLL_CTL_DEL: i32 = 2;
+        const EPOLL_CTL_MOD: i32 = 3;
+        const ENOENT: i64 = 2;
+        const EEXIST: i64 = 17;
         let Some(Some(FdEntry::Epoll(list))) = self.fds.get(epfd) else {
             return -EBADF;
         };
+        let list = list.clone();
+        if target_fd as usize == epfd {
+            return -EINVAL;
+        }
+        if !matches!(self.fds.get(target_fd as usize), Some(Some(_))) {
+            return -EBADF;
+        }
+        // Linux x86_64 `struct epoll_event` is packed: events(u32) + data(u64).
+        let mut ev = [0u8; 12];
+        if op != EPOLL_CTL_DEL {
+            if let Err(e) = self.copy_in(event_ptr, &mut ev) {
+                return e;
+            }
+        }
+        let events = u32::from_le_bytes([ev[0], ev[1], ev[2], ev[3]]);
+        let data = u64::from_le_bytes([ev[4], ev[5], ev[6], ev[7], ev[8], ev[9], ev[10], ev[11]]);
         let mut guard = list.lock();
-        match op {
-            EPOLL_CTL_ADD => {
-                guard.push((target_fd, 0));
+        let pos = guard.iter().position(|i| i.fd == target_fd);
+        match (op, pos) {
+            (EPOLL_CTL_ADD, Some(_)) => -EEXIST,
+            (EPOLL_CTL_ADD, None) => {
+                if guard.try_reserve(1).is_err() {
+                    return -ENOMEM;
+                }
+                guard.push(EpollItem {
+                    fd: target_fd,
+                    events,
+                    data,
+                    out_reported: false,
+                });
                 0
             }
-            EPOLL_CTL_DEL => {
-                guard.retain(|&(fd, _)| fd != target_fd);
+            (EPOLL_CTL_MOD, Some(i)) => {
+                guard[i] = EpollItem {
+                    fd: target_fd,
+                    events,
+                    data,
+                    out_reported: false,
+                };
                 0
             }
+            (EPOLL_CTL_DEL, Some(i)) => {
+                guard.remove(i);
+                0
+            }
+            (EPOLL_CTL_MOD | EPOLL_CTL_DEL, None) => -ENOENT,
             _ => -EINVAL,
         }
     }
 
     fn sys_epoll_wait(&self, epfd: usize, events_ptr: u64, maxevents: usize) -> i64 {
-        const EPOLLIN: u32 = 0x1;
         const EPOLLOUT: u32 = 0x4;
-        if maxevents == 0 {
+        const EPOLLERR_HUP: u32 = 0x8 | 0x10;
+        const EPOLLET: u32 = 1 << 31;
+        const EPOLLONESHOT: u32 = 1 << 30;
+        if maxevents == 0 || maxevents > i32::MAX as usize / 12 {
             return -EINVAL;
         }
         let Some(Some(FdEntry::Epoll(list))) = self.fds.get(epfd) else {
             return -EBADF;
         };
-        let watched: Vec<(i32, u32)> = list.lock().clone();
+        let mut guard = list.lock();
         let mut ready_count = 0usize;
-        for (target_fd, _) in watched {
+        for item in guard.iter_mut() {
             if ready_count >= maxevents {
                 break;
             }
-            let Some(Some(entry)) = self.fds.get(target_fd as usize) else {
-                continue;
-            };
-            let revents = match entry {
-                FdEntry::PipeRead(p) => {
-                    if !p.lock().data.is_empty() {
-                        EPOLLIN
-                    } else {
-                        0
-                    }
+            let want = (item.events & 0xffff) as u16 | EPOLLERR_HUP as u16;
+            // A closed target (POLLNVAL) is silently dropped like Linux's auto-removal.
+            let mut revents = u32::from(self.poll_revents(item.fd, want) & !0x20);
+            if item.events & EPOLLET != 0 {
+                // Writability is reported once per arm (level IN stays, which
+                // only costs a spurious EAGAIN retry for edge-triggered users).
+                if item.out_reported {
+                    revents &= !EPOLLOUT;
+                } else if revents & EPOLLOUT != 0 {
+                    item.out_reported = true;
                 }
-                FdEntry::PipeWrite(_) | FdEntry::ConsoleOut => EPOLLOUT,
-                FdEntry::File { .. } => EPOLLIN | EPOLLOUT,
-                FdEntry::EventFd(ev) => {
-                    if ev.lock().count > 0 {
-                        EPOLLIN | EPOLLOUT
-                    } else {
-                        EPOLLOUT
-                    }
-                }
-                _ => 0,
-            };
-            if revents != 0 {
-                // Linux x86_64 `struct epoll_event` is packed 12 bytes: events(u32) + data(u64).
-                let mut ev = [0u8; 12];
-                ev[0..4].copy_from_slice(&revents.to_le_bytes());
-                ev[4..12].copy_from_slice(&(target_fd as u64).to_le_bytes());
-                if let Err(e) = self.copy_out(events_ptr + (ready_count as u64) * 12, &ev) {
-                    return e;
-                }
-                ready_count += 1;
             }
+            if revents == 0 {
+                continue;
+            }
+            if item.events & EPOLLONESHOT != 0 {
+                item.events &= EPOLLET | EPOLLONESHOT;
+            }
+            let mut ev = [0u8; 12];
+            ev[0..4].copy_from_slice(&revents.to_le_bytes());
+            ev[4..12].copy_from_slice(&item.data.to_le_bytes());
+            if let Err(e) = self.copy_out(events_ptr + (ready_count as u64) * 12, &ev) {
+                return e;
+            }
+            ready_count += 1;
         }
         ready_count as i64
     }
@@ -3305,6 +3357,15 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
                 cr2,
                 err
             );
+            for v in p.vmas.iter().filter(|v| cr2 >= v.start && cr2 < v.end) {
+                hal::kprintln!(
+                    "[pf-diag]   covering vma {:#x}-{:#x} flags={:#x} file={}",
+                    v.start,
+                    v.end,
+                    v.flags.0,
+                    v.file_data.is_some()
+                );
+            }
             for v in p.vmas.iter().filter(|v| v.file_data.is_some()).take(96) {
                 hal::kprintln!(
                     "[pf-diag]   vma {:#x}-{:#x} off={:#x} len={:#x}",
@@ -4475,7 +4536,7 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
         }
     };
     Some(match args.a2 {
-        RK_SNAP_FREEZE => tasks::freeze(args.a3),
+        RK_SNAP_FREEZE => tasks::freeze(),
         RK_SNAP_THAW => tasks::thaw(args.a3),
         RK_SNAP_ROLLBACK => SyscallAction::Return(tasks::rollback_files(args.a3)),
         RK_SNAP_DROP => SyscallAction::Return(tasks::drop_snapshot(args.a3, pid)),
@@ -4492,7 +4553,6 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
                 return Some(SyscallAction::Return(e));
             }
             let want = i64::from_le_bytes(req[..8].try_into().expect("8 bytes"));
-            let want = tasks::resolve_pid_current(want);
             let Some(b) = tasks::mailbox_collect(pid, want, false) else {
                 return Some(SyscallAction::Return(-2)); // ENOENT
             };
