@@ -790,7 +790,7 @@ impl ProcessContext {
             SYS_SELECT | SYS_PSELECT6 | SYS_PPOLL => 1,
             SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP | SYS_PRCTL | SYS_KILL
             | SYS_TGKILL | SYS_SETRLIMIT => 0,
-            SYS_MREMAP => self.sys_mmap(0, args.a3, 3, MAP_ANONYMOUS, -1, 0),
+            SYS_MREMAP => self.sys_mremap(args.a1, args.a2, args.a3, args.a4),
             SYS_DUP => self.sys_dup(args.a1 as usize),
             SYS_DUP2 => self.sys_dup2(args.a1 as usize, args.a2 as usize),
             SYS_DUP3 => {
@@ -885,30 +885,6 @@ impl ProcessContext {
             SYS_GETRANDOM => self.sys_getrandom(args.a1, args.a2),
             _ => -ENOSYS,
         };
-        #[cfg(feature = "jcode-workload")]
-        if self.pid >= 130 && args.nr == SYS_READ {
-            use core::sync::atomic::{AtomicU64, Ordering};
-            static READS: AtomicU64 = AtomicU64::new(0);
-            let n = READS.fetch_add(1, Ordering::Relaxed);
-            if n % 4096 == 0 {
-                let (kind, off) = match self.fds.get(args.a1 as usize).and_then(Option::as_ref) {
-                    Some(FdEntry::File { path, offset, .. }) => (path.as_str(), *offset),
-                    Some(FdEntry::PipeRead(_)) => ("pipe", 0),
-                    Some(FdEntry::Local(_)) => ("local socket", 0),
-                    _ => ("other", 0),
-                };
-                hal::kprintln!(
-                    "[jcode-read] pid={} tid={} fd={} source={} offset={} request={} ret={}",
-                    self.pid,
-                    self.active_tid,
-                    args.a1,
-                    kind,
-                    off,
-                    args.a3,
-                    ret
-                );
-            }
-        }
         SyscallAction::Return(ret)
     }
 
@@ -1432,6 +1408,64 @@ impl ProcessContext {
             }
         }
         0
+    }
+
+    /// `mremap` without `MREMAP_FIXED`: shrink in place, or (with
+    /// `MREMAP_MAYMOVE`) move to a fresh anonymous RW mapping that keeps the
+    /// old contents. glibc `realloc` relies on the copy for large blocks.
+    fn sys_mremap(&mut self, old: u64, old_len: u64, new_len: u64, flags: u64) -> i64 {
+        const MREMAP_MAYMOVE: u64 = 1;
+        if old % PAGE_SIZE != 0 || new_len == 0 || flags & !MREMAP_MAYMOVE != 0 {
+            return -EINVAL;
+        }
+        let round = |n: u64| n.checked_add(PAGE_SIZE - 1).map(|n| n & !(PAGE_SIZE - 1));
+        let (Some(old_len), Some(new_len)) = (round(old_len), round(new_len)) else {
+            return -EINVAL;
+        };
+        if old_len == 0 || !uaccess::is_valid_user_range(old, old_len as usize) {
+            return -EINVAL;
+        }
+        if new_len <= old_len {
+            if new_len < old_len {
+                let r = self.sys_munmap(old + new_len, old_len - new_len);
+                if r < 0 {
+                    return r;
+                }
+            }
+            return old as i64;
+        }
+        if flags & MREMAP_MAYMOVE == 0 {
+            return -ENOMEM;
+        }
+        let new = self.sys_mmap(0, new_len, 3, MAP_ANONYMOUS | 2, -1, 0);
+        if new < 0 {
+            return new;
+        }
+        let new = new as u64;
+        let mut page = alloc::vec![0u8; PAGE_SIZE as usize];
+        let mut off = 0;
+        while off < old_len {
+            let src = old + off;
+            let file_backed = self
+                .vmas
+                .iter()
+                .any(|v| v.start <= src && src < v.end && v.file_data.is_some());
+            if paging::translate(src).is_none() && file_backed {
+                self.fault_in_range(src, PAGE_SIZE as usize);
+            }
+            // Untouched anonymous pages read as zero, as the new mapping does.
+            if paging::translate(src).is_some() {
+                if let Err(e) = uaccess::copy_from_user(src, &mut page)
+                    .and_then(|_| uaccess::copy_to_user(new + off, &page))
+                {
+                    let _ = self.sys_munmap(new, new_len);
+                    return e;
+                }
+            }
+            off += PAGE_SIZE;
+        }
+        let _ = self.sys_munmap(old, old_len);
+        new as i64
     }
 
     fn sys_munmap(&mut self, addr: u64, len: u64) -> i64 {

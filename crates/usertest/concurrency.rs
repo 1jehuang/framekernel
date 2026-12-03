@@ -123,8 +123,16 @@ fn main() {
     let segv = Command::new(&me).args(["--child", "segv"]).status().unwrap();
     let segv_sig = std::os::unix::process::ExitStatusExt::signal(&segv).unwrap_or(-1);
 
+    // glibc realloc grows large blocks with mremap(MREMAP_MAYMOVE); contents
+    // must survive the move (ld.lld lost its symbol table without this).
+    let mut big: Vec<u64> = (0..200_000).collect();
+    for _ in 0..4 {
+        big.reserve(big.capacity() * 2);
+    }
+    let realloc = big.iter().sum::<u64>();
+
     let line = format!(
-        "threads joined={joined} mutex={mutex_total} atomic={atomic_total} pingpong={pingpong} chan={chan_sum} pipe={piped} fed={fed} echo_status={} exit7={} segv_signal={segv_sig}\n",
+        "threads joined={joined} mutex={mutex_total} atomic={atomic_total} pingpong={pingpong} chan={chan_sum} pipe={piped} fed={fed} realloc={realloc} echo_status={} exit7={} segv_signal={segv_sig}\n",
         echo_out.status.code().unwrap_or(-1),
         st.code().unwrap_or(-1)
     );
