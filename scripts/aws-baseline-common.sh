@@ -81,8 +81,10 @@ EOF
   aws ec2 wait snapshot-completed --region "$REGION" --snapshot-ids "$DATA_SNAP_ID"
   echo "[$NAME] data snapshot $DATA_SNAP_ID ready (tar sha256 $TAR_SHA)"
 
+  # SPOT=1: one-time Spot (terminate on interruption); TTL guard/reap unchanged.
+  SPOT_ARGS=(); [[ "${SPOT:-0}" == 1 ]] && SPOT_ARGS=(--instance-market-options 'MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}')
   INSTANCE_ID=$(aws ec2 run-instances --region "$REGION" --image-id "$ami" --instance-type "$INSTANCE_TYPE" \
-    --instance-initiated-shutdown-behavior terminate --user-data "$userdata" \
+    --instance-initiated-shutdown-behavior terminate ${SPOT_ARGS[@]+"${SPOT_ARGS[@]}"} --user-data "$userdata" \
     --block-device-mappings "DeviceName=/dev/sdb,Ebs={SnapshotId=$DATA_SNAP_ID,VolumeType=gp3,VolumeSize=$DATA_GIB,Iops=16000,Throughput=1000,DeleteOnTermination=true}" \
     --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=framekernel},{Key=rk:expires,Value=$(( $(date +%s) + MAX_WAIT_SECS + 600 ))},{Key=Name,Value=fk-$NAME}]" \
     --query 'Instances[0].InstanceId' --output text)

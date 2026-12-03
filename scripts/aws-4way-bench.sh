@@ -13,8 +13,14 @@ export ROOTFS_TAR="${ROOTFS_TAR:-$ROOT/target/rustc-rootfs.tar}"
 # Results must be attributable to one commit: refuse a dirty tree (tracked
 # changes in kernel/hal/boot/usertest/scripts) unless ALLOW_DIRTY=1, which is
 # stamped into the output as rev=<sha>-dirty.
+# BENCH_REV=<sha> (with RUNNER_BUILD=1): measure that committed rev, built on the
+# runner, independent of the local checkout state.
+if [[ -n "${BENCH_REV:-}" ]]; then
+  REV=$(git -C "$ROOT" rev-parse --short=12 "$BENCH_REV^{commit}") || exit 2; DIRTY=
+else
 REV=$(git -C "$ROOT" rev-parse --short=12 HEAD)
 DIRTY=$(git -C "$ROOT" status --porcelain --untracked-files=no -- crates scripts Cargo.toml Cargo.lock)
+fi
 if [[ -n "$DIRTY" ]]; then
   if [[ "${ALLOW_DIRTY:-0}" != 1 ]]; then
     echo "[4way] refusing: dirty tree (commit/stash, or ALLOW_DIRTY=1):" >&2; echo "$DIRTY" >&2; exit 2
@@ -53,11 +59,13 @@ OUT="$ROOT/target/4way-$(date +%Y%m%d-%H%M%S)-$REV"; mkdir -p "$OUT"
 TAR_SHA=$(sha256sum "$ROOTFS_TAR" | cut -c1-16)
 IMG_SHA=$(sha256sum "${PREBUILT_IMG:-/dev/null}" | cut -c1-16)
 printf 'rev=%s img_sha256=%s tar_sha256=%s launch_head=%s type=%s samples=%s date=%s\n' "$REV" "$IMG_SHA" "$TAR_SHA" "$HEAD_REV" "$AWS_METAL_TYPE" "$SAMPLES" "$(date -u +%FT%TZ)" | tee "$OUT/stamp"
-BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="$RK_BOOT_MODE" MAX_WAIT_SECS="${RK_MAX_WAIT_SECS:-2400}" \
+# TTLs were sized for SAMPLES=7 (1 warm-up + 7): scale them with the sample count.
+ttl() { local t=$(( $1 * (SAMPLES + 1) / 8 )); (( t > $1 )) && echo "$t" || echo "$1"; }
+BIOS_FEATURES="${BIOS_FEATURES:-workload-bench}" BOOT_MODE="$RK_BOOT_MODE" MAX_WAIT_SECS="${RK_MAX_WAIT_SECS:-$(ttl 2400)}" \
   "$ROOT/scripts/aws-metal-boot-test.sh" > "$OUT/rk.log" 2>&1 & P1=$!
-MAX_WAIT_SECS=2400 "$ROOT/scripts/aws-linux-baseline.sh" > "$OUT/linux.log" 2>&1 & P2=$!
-MAX_WAIT_SECS=4800 "$ROOT/scripts/aws-gvisor-baseline.sh" > "$OUT/gvisor.log" 2>&1 & P3=$!
-MAX_WAIT_SECS=2400 "$ROOT/scripts/aws-firecracker-baseline.sh" > "$OUT/fc.log" 2>&1 & P4=$!
+MAX_WAIT_SECS="${LINUX_MAX_WAIT_SECS:-$(ttl 2400)}" "$ROOT/scripts/aws-linux-baseline.sh" > "$OUT/linux.log" 2>&1 & P2=$!
+MAX_WAIT_SECS="${GVISOR_MAX_WAIT_SECS:-$(ttl 4800)}" "$ROOT/scripts/aws-gvisor-baseline.sh" > "$OUT/gvisor.log" 2>&1 & P3=$!
+MAX_WAIT_SECS="${FC_MAX_WAIT_SECS:-$(ttl 2400)}" "$ROOT/scripts/aws-firecracker-baseline.sh" > "$OUT/fc.log" 2>&1 & P4=$!
 rc=0
 for n in "rk:$P1" "linux:$P2" "gvisor:$P3" "fc:$P4"; do
   wait "${n#*:}" && echo "[4way] ${n%%:*} ok" || { echo "[4way] ${n%%:*} FAILED (see $OUT/${n%%:*}.log)"; tail -5 "$OUT/${n%%:*}.log"; rc=1; }
