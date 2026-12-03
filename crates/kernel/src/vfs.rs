@@ -193,6 +193,12 @@ impl CowVfs {
     pub fn delta_bytes(&self) -> usize {
         self.inner.lock().delta_bytes()
     }
+    pub fn usage(&self) -> VfsUsage {
+        self.inner.lock().usage()
+    }
+    pub fn set_max_inodes(&mut self, max: usize) {
+        self.inner.lock().set_max_inodes(max)
+    }
     pub fn truncate_file(&mut self, cwd: &str, raw: &str, new_len: usize) -> Result<(), VfsError> {
         self.inner.lock().truncate_file(cwd, raw, new_len)
     }
@@ -212,11 +218,28 @@ struct VfsState {
     base: Option<Arc<VfsLayer>>,
     overlay: BTreeMap<String, OverlayEntry>,
     // Live payloads charged to this sandbox, including across snapshot boundaries.
+    // Every name this sandbox created (files, directories, sockets; 0 bytes
+    // for non-files) has an entry, so `charges.len()` is its inode count,
+    // bounded by `max_inodes` like tmpfs `nr_inodes` (ENOSPC).
     charges: BTreeMap<String, usize>,
     delta_bytes: usize,
     max_delta_bytes: usize,
+    max_inodes: usize,
     diff_baseline: Option<VfsSnapshot>,
 }
+
+/// A sandbox's CoW delta usage against its quotas (`statfs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfsUsage {
+    pub bytes: usize,
+    pub max_bytes: usize,
+    pub inodes: usize,
+    pub max_inodes: usize,
+}
+
+/// Default per-sandbox inode ceiling: bounds the overlay's kernel heap even
+/// for zero-byte files, directories and sockets, which the byte quota misses.
+pub const DEFAULT_MAX_INODES: usize = 65536;
 
 impl VfsState {
     /// Create a fresh empty CoW VFS with a writable delta quota (in bytes).
@@ -227,6 +250,7 @@ impl VfsState {
             charges: BTreeMap::new(),
             delta_bytes: 0,
             max_delta_bytes,
+            max_inodes: DEFAULT_MAX_INODES,
             diff_baseline: None,
         };
         vfs.overlay.insert(String::from("/"), OverlayEntry::Dir);
@@ -336,6 +360,7 @@ impl VfsState {
             charges: BTreeMap::new(),
             delta_bytes: 0,
             max_delta_bytes: self.max_delta_bytes,
+            max_inodes: self.max_inodes,
             diff_baseline: Some(snap),
         }
     }
@@ -349,6 +374,7 @@ impl VfsState {
             charges: BTreeMap::new(),
             delta_bytes: 0,
             max_delta_bytes: self.max_delta_bytes,
+            max_inodes: self.max_inodes,
             diff_baseline: Some(snap.clone()),
         }
     }
@@ -410,8 +436,29 @@ impl VfsState {
                 Some(OverlayEntry::Whiteout) | None => return Err(VfsError::NotFound),
             }
         }
+        self.admit_name(&path)?;
+        self.charges.insert(path.clone(), 0);
         self.overlay.insert(path, OverlayEntry::Dir);
         Ok(())
+    }
+
+    /// ENOSPC if creating `path` would exceed the inode ceiling.
+    fn admit_name(&self, path: &str) -> Result<(), VfsError> {
+        if self.charges.contains_key(path) || self.charges.len() < self.max_inodes {
+            Ok(())
+        } else {
+            Err(VfsError::QuotaExceeded)
+        }
+    }
+
+    /// Names (inodes) this sandbox currently charges.
+    pub fn inodes(&self) -> usize {
+        self.charges.len()
+    }
+
+    /// Set the inode ceiling (existing names are kept; new ones get ENOSPC).
+    pub fn set_max_inodes(&mut self, max: usize) {
+        self.max_inodes = max;
     }
 
     /// AF_UNIX `bind`: create a socket inode at `path` (EEXIST if the name
@@ -428,6 +475,8 @@ impl VfsState {
                 None => return Err(VfsError::NotFound),
             }
         }
+        self.admit_name(&path)?;
+        self.charges.insert(path.clone(), 0);
         self.overlay.insert(path, OverlayEntry::Socket(id));
         Ok(())
     }
@@ -445,6 +494,7 @@ impl VfsState {
     /// Check that replacing `path` with `len` bytes stays within the delta quota.
     pub fn check_write_quota(&self, cwd: &str, raw: &str, len: usize) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
+        self.admit_name(&path)?;
         let old_charge = self.charges.get(&path).copied().unwrap_or(0);
         match (self.delta_bytes - old_charge).checked_add(len) {
             Some(n) if n <= self.max_delta_bytes => Ok(()),
@@ -477,6 +527,7 @@ impl VfsState {
         if new_delta > self.max_delta_bytes {
             return Err(VfsError::QuotaExceeded);
         }
+        self.admit_name(&path)?;
         self.charges.insert(path.clone(), data.len());
         self.delta_bytes = new_delta;
         self.overlay.insert(path, OverlayEntry::File(data));
@@ -576,8 +627,20 @@ impl VfsState {
         if !self.descendants(&path).is_empty() {
             return Err(VfsError::NotEmpty);
         }
-        self.overlay.insert(path, OverlayEntry::Whiteout);
+        self.charges.remove(&path);
+        self.hide(path);
         Ok(())
+    }
+
+    /// Make `path` invisible. A whiteout is only needed when a lower layer
+    /// has the name; otherwise the overlay entry is dropped, so create/remove
+    /// and rename churn cannot grow the overlay without bound.
+    fn hide(&mut self, path: String) {
+        if Self::lookup_in_layer(self.base.as_deref(), &path).is_some() {
+            self.overlay.insert(path, OverlayEntry::Whiteout);
+        } else {
+            self.overlay.remove(&path);
+        }
     }
 
     /// Remove a file at `path` (records a whiteout in the CoW overlay).
@@ -588,11 +651,12 @@ impl VfsState {
                 if let Some(charge) = self.charges.remove(&path) {
                     self.delta_bytes -= charge;
                 }
-                self.overlay.insert(path, OverlayEntry::Whiteout);
+                self.hide(path);
                 Ok(())
             }
             Some(OverlayEntry::Socket(_)) => {
-                self.overlay.insert(path, OverlayEntry::Whiteout);
+                self.charges.remove(&path);
+                self.hide(path);
                 Ok(())
             }
             Some(OverlayEntry::Dir) => Err(VfsError::IsDir),
@@ -674,15 +738,20 @@ impl VfsState {
             BTreeMap::new()
         };
         moves.insert(old.clone(), src);
+        // Every destination becomes this sandbox's inode; names copied up
+        // from a lower layer are new ones (ENOSPC before anything moves).
+        let copied_up = moves.keys().filter(|k| !self.charges.contains_key(*k)).count();
+        if self.charges.len().saturating_add(copied_up) > self.max_inodes {
+            return Err(VfsError::QuotaExceeded);
+        }
         for (from, entry) in moves {
             let to = format!("{new}{}", &from[old.len()..]);
             if let Some(replaced) = self.charges.remove(&to) {
                 self.delta_bytes -= replaced;
             }
-            if let Some(charge) = self.charges.remove(&from) {
-                self.charges.insert(to.clone(), charge);
-            }
-            self.overlay.insert(from, OverlayEntry::Whiteout);
+            let charge = self.charges.remove(&from).unwrap_or(0);
+            self.charges.insert(to.clone(), charge);
+            self.hide(from);
             self.overlay.insert(to, entry);
         }
         Ok(())
@@ -697,6 +766,15 @@ impl VfsState {
 
     pub fn delta_bytes(&self) -> usize {
         self.delta_bytes
+    }
+
+    pub fn usage(&self) -> VfsUsage {
+        VfsUsage {
+            bytes: self.delta_bytes,
+            max_bytes: self.max_delta_bytes,
+            inodes: self.inodes(),
+            max_inodes: self.max_inodes,
+        }
     }
 
     /// Truncate or zero-extend a file to `new_len` bytes.
@@ -825,6 +903,54 @@ impl VfsState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inode_ceiling_bounds_zero_byte_names_and_churn() {
+        let mut v = VfsState::new(1 << 20);
+        v.set_max_inodes(4);
+        v.mkdir("/", "/tmp/d").unwrap();
+        v.write_file("/", "/tmp/a", b"").unwrap();
+        v.mksock("/", "/tmp/s", 1).unwrap();
+        v.write_file("/", "/tmp/b", b"x").unwrap();
+        assert_eq!(v.inodes(), 4);
+        // Fifth name: ENOSPC, on every creation path; rewrite is fine.
+        assert_eq!(v.write_file("/", "/tmp/c", b""), Err(VfsError::QuotaExceeded));
+        assert_eq!(v.check_write_quota("/", "/tmp/c", 0), Err(VfsError::QuotaExceeded));
+        assert_eq!(v.mkdir("/", "/tmp/e"), Err(VfsError::QuotaExceeded));
+        assert_eq!(v.mksock("/", "/tmp/t", 2), Err(VfsError::QuotaExceeded));
+        v.write_file("/", "/tmp/b", b"yy").unwrap();
+        // Rename churn neither grows the overlay nor leaks charges.
+        for i in 0..100 {
+            let (f, t) = if i % 2 == 0 { ("/tmp/b", "/tmp/z") } else { ("/tmp/z", "/tmp/b") };
+            v.rename("/", f, t, false).unwrap();
+        }
+        assert_eq!(v.inodes(), 4);
+        assert_eq!(v.overlay.len(), 4);
+        // Removing releases every name; no whiteouts for overlay-only names.
+        v.unlink("/", "/tmp/b").unwrap();
+        v.unlink("/", "/tmp/a").unwrap();
+        v.unlink("/", "/tmp/s").unwrap();
+        v.rmdir("/", "/tmp/d").unwrap();
+        assert_eq!((v.inodes(), v.delta_bytes(), v.overlay.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn copy_up_rename_is_charged_and_base_names_whited_out() {
+        let mut v = VfsState::new(1 << 20);
+        v.mkdir("/", "/tmp/d").unwrap();
+        v.write_file("/", "/tmp/d/x", b"1").unwrap();
+        v.write_file("/", "/tmp/d/y", b"2").unwrap();
+        let mut c = v.fork();
+        c.set_max_inodes(2);
+        // Three base names would be copied up: ENOSPC, nothing moved.
+        assert_eq!(c.rename("/", "/tmp/d", "/tmp/e", false), Err(VfsError::QuotaExceeded));
+        assert!(c.is_dir("/", "/tmp/d") && c.inodes() == 0);
+        c.set_max_inodes(3);
+        c.rename("/", "/tmp/d", "/tmp/e", false).unwrap();
+        assert_eq!(c.inodes(), 3);
+        assert!(!c.is_dir("/", "/tmp/d") && c.is_dir("/", "/tmp/e"));
+        assert_eq!(&*c.read_file("/", "/tmp/e/y").unwrap(), b"2");
+        assert_eq!(c.usage().max_inodes, 3);
+    }
     use super::*;
 
     #[test]

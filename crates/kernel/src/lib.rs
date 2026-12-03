@@ -59,6 +59,10 @@ const WORKLOAD_BENCH_REPEATS: usize = if cfg!(feature = "workload-bench") {
 #[cfg(any(target_os = "uefi", target_os = "none"))]
 const MEMCG_ACCEPT_QUOTA_FRAMES: u64 = 16384;
 
+/// CoW delta inode ceiling for the memcg_accept tenant (statfs f_files).
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+const MEMCG_ACCEPT_MAX_INODES: usize = 2048;
+
 /// Report a failed workload sample as a structured acceptance failure
 /// (one greppable `[acceptance] FAIL` line) and fail the run, not a panic.
 #[cfg(any(target_os = "uefi", target_os = "none"))]
@@ -1696,8 +1700,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     // cgroup's memory.max): 64 MiB above current usage.
                     let quota = hal::mm::charge_stats().0 + MEMCG_ACCEPT_QUOTA_FRAMES;
                     linux_abi::set_memcg_quota(quota);
+                    // And a CoW delta inode ceiling memcg_accept fills (ENOSPC).
+                    let mut mvfs = cproc.vfs.fork();
+                    mvfs.set_max_inodes(MEMCG_ACCEPT_MAX_INODES);
                     let (_, status) = run_build_fixture(
-                        cproc.vfs.fork(),
+                        mvfs,
                         117,
                         "/bin/memcg_accept",
                         &["/bin/memcg_accept", "--require"],

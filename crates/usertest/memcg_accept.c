@@ -16,6 +16,8 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
 #include <netinet/in.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -339,6 +341,37 @@ int main(int argc, char **argv) {
         close(fm);
         CHECK(69, read_text("/proc/sys/fs/file-max", nr, sizeof nr) == 0 && atol(nr) < 100000000 && atol(nr) > a0);
         printf("memcg_accept: fs.file-max kernel-object charging ok (ENFILE, dup, close, exit)\n");
+    }
+    /* CoW disk delta: statfs reports the sandbox's block and inode quota;
+     * zero-byte names are charged (ENOSPC at f_files) and released. */
+    {
+        struct statfs sf;
+        CHECK(70, statfs("/tmp", &sf) == 0 && sf.f_files == 2048 && sf.f_ffree <= sf.f_files);
+        long ffree0 = (long)sf.f_ffree;
+        CHECK(70, sf.f_blocks > 0 && sf.f_bfree <= sf.f_blocks);
+        CHECK(71, mkdir("/tmp/dq", 0755) == 0);
+        char nm[64];
+        int made = 0;
+        for (;;) {
+            snprintf(nm, sizeof nm, "/tmp/dq/f%d", made);
+            int f = open(nm, O_CREAT | O_WRONLY | O_EXCL, 0644);
+            if (f < 0) break;
+            close(f);
+            made++;
+        }
+        CHECK(72, errno == ENOSPC && made == ffree0 - 1);
+        CHECK(73, mkdir("/tmp/dq2", 0755) < 0 && errno == ENOSPC);
+        CHECK(73, statfs("/tmp", &sf) == 0 && sf.f_ffree == 0);
+        /* Rename churn at the ceiling neither fails nor leaks. */
+        for (int i = 0; i < 50; i++)
+            CHECK(74, rename(i % 2 ? "/tmp/dq/g" : "/tmp/dq/f0", i % 2 ? "/tmp/dq/f0" : "/tmp/dq/g") == 0);
+        for (int i = 0; i < made; i++) {
+            snprintf(nm, sizeof nm, "/tmp/dq/f%d", i);
+            CHECK(75, unlink(nm) == 0);
+        }
+        CHECK(75, rmdir("/tmp/dq") == 0);
+        CHECK(76, statfs("/tmp", &sf) == 0 && (long)sf.f_ffree == ffree0);
+        printf("memcg_accept: CoW delta inode quota ok (statfs, ENOSPC, rename churn, release)\n");
     }
     printf("memcg_accept: memory.max OOM kill (fault, read, write, quota), uncharge, parsing ok (oom_kill=%ld)\n",
            oom_kills());

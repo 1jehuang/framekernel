@@ -3140,9 +3140,17 @@ impl ProcessContext {
         let mut st = [0u8; 120];
         st[0..8].copy_from_slice(&0x0102_1994u64.to_le_bytes()); // TMPFS_MAGIC
         st[8..16].copy_from_slice(&4096u64.to_le_bytes());
-        st[16..24].copy_from_slice(&65536u64.to_le_bytes());
-        st[24..32].copy_from_slice(&65536u64.to_le_bytes());
-        st[32..40].copy_from_slice(&65536u64.to_le_bytes());
+        // The sandbox's CoW delta quota: blocks and inodes (f_files/f_ffree).
+        let u = self.vfs.usage();
+        let blocks = (u.max_bytes / 4096) as u64;
+        let free = (u.max_bytes.saturating_sub(u.bytes) / 4096) as u64;
+        st[16..24].copy_from_slice(&blocks.to_le_bytes());
+        st[24..32].copy_from_slice(&free.to_le_bytes());
+        st[32..40].copy_from_slice(&free.to_le_bytes());
+        st[40..48].copy_from_slice(&(u.max_inodes as u64).to_le_bytes());
+        let ffree = u.max_inodes.saturating_sub(u.inodes) as u64;
+        st[48..56].copy_from_slice(&ffree.to_le_bytes());
+        st[64..72].copy_from_slice(&255u64.to_le_bytes()); // f_namelen
         self.copy_out(buf_ptr, &st)
             .map(|()| 0)
             .unwrap_or_else(|e| e)
