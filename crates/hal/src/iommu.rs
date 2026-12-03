@@ -75,6 +75,56 @@ pub const fn context_entry(slpt: u64, did: u16, aw: u8) -> (u64, u64) {
     )
 }
 
+/// AMD-Vi device table entry bits (AMD IOMMU spec, DTE quadword 0).
+pub const DTE_V: u64 = 1 << 0;
+pub const DTE_TV: u64 = 1 << 1;
+pub const DTE_IR: u64 = 1 << 61;
+pub const DTE_IW: u64 = 1 << 62;
+/// DTE Mode field (paging levels), bits 11:9.
+const DTE_MODE_SHIFT: u32 = 9;
+
+/// Fail-closed AMD-Vi DTE quadword 0: valid, translation valid, mode 0 and
+/// IR=IW=0, so every DMA from the DeviceID is denied.
+#[inline]
+pub const fn amd_blocked_dte() -> u64 {
+    DTE_V | DTE_TV
+}
+
+/// Translating AMD-Vi DTE quadword 0 for a domain rooted at `root` with
+/// `levels` (1..=6) page-table levels; quadword 1 carries the domain id.
+#[inline]
+pub const fn amd_dte(root: u64, levels: u8) -> u64 {
+    DTE_V
+        | DTE_TV
+        | (((levels as u64) & 7) << DTE_MODE_SHIFT)
+        | (root & PTE_ADDR_MASK)
+        | DTE_IR
+        | DTE_IW
+}
+
+/// Decode DTE quadwords 0/1 to `(root, levels, did)` if the entry permits
+/// translated DMA; `None` if it denies all DMA (invalid, no TV, mode 0 or
+/// no read/write permission).
+#[inline]
+pub const fn decode_amd_dte(q0: u64, q1: u64) -> Option<(u64, u8, u16)> {
+    let mode = ((q0 >> DTE_MODE_SHIFT) & 7) as u8;
+    if q0 & DTE_V == 0 || q0 & DTE_TV == 0 || mode == 0 || q0 & (DTE_IR | DTE_IW) == 0 {
+        return None;
+    }
+    Some((q0 & PTE_ADDR_MASK, mode, (q1 & 0xffff) as u16))
+}
+
+/// Byte offset of `devid`'s 32-byte entry in a device table of `entries`
+/// entries, or `None` if out of range.
+#[inline]
+pub const fn amd_dte_offset(devid: u16, entries: u64) -> Option<u64> {
+    if devid as u64 >= entries {
+        None
+    } else {
+        Some(devid as u64 * 32)
+    }
+}
+
 /// Decode a context entry back into `(slpt, did)` if present.
 #[inline]
 pub const fn decode_context_entry(lo: u64, hi: u64) -> Option<(u64, u16)> {
@@ -725,10 +775,6 @@ mod hw {
     /// 256-entry (4 KiB) ring: length field 8 in bits 59:56.
     const RING_LEN_256: u64 = 8 << 56;
     const RING_BYTES: u64 = 4096;
-    const DTE_V: u64 = 1 << 0;
-    const DTE_TV: u64 = 1 << 1;
-    const DTE_IR: u64 = 1 << 61;
-    const DTE_IW: u64 = 1 << 62;
     const AMD_LEVELS: u8 = 4;
 
     #[derive(Clone, Copy)]
@@ -765,7 +811,10 @@ mod hw {
 
     /// Blocked DTE: V=1, TV=1, Mode=0, IR=IW=0 (all DMA denied).
     fn dte_write(u: &AmdUnit, devid: u16, q0: u64, did: u16) {
-        let e = u.dt + devid as u64 * 32;
+        let Some(off) = amd_dte_offset(devid, u.entries()) else {
+            return;
+        };
+        let e = u.dt + off;
         mem_w64(e + 24, 0);
         mem_w64(e + 16, 0);
         mem_w64(e + 8, did as u64);
@@ -840,7 +889,7 @@ mod hw {
         };
         // Fail closed: every DeviceID starts blocked, not pass-through (V=0).
         for devid in 0..u.entries() {
-            dte_write(&u, devid as u16, DTE_V | DTE_TV, 0);
+            dte_write(&u, devid as u16, amd_blocked_dte(), 0);
         }
         w64(base, AMD_DEVTAB, dt | (dt_pages - 1));
         w64(base, AMD_CMDBUF, cmd | RING_LEN_256);
@@ -966,12 +1015,7 @@ mod hw {
                 }
             }
         }
-        let q0 = DTE_V
-            | DTE_TV
-            | ((AMD_LEVELS as u64) << 9)
-            | (dom.root & PTE_ADDR_MASK)
-            | DTE_IR
-            | DTE_IW;
+        let q0 = amd_dte(dom.root, AMD_LEVELS);
         dte_write(&unit, sid, q0, did);
         amd_inv_dte(&unit, sid)?;
         amd_inv_dom(&unit, did)?;
@@ -1335,6 +1379,16 @@ mod tests {
     }
 
     #[test]
+    fn amd_dte_roundtrip_and_blocked() {
+        let q0 = amd_dte(0x1234_5000, 4);
+        assert_eq!(decode_amd_dte(q0, 7), Some((0x1234_5000, 4, 7)));
+        assert_eq!(q0 & (DTE_IR | DTE_IW), DTE_IR | DTE_IW);
+        assert_eq!(decode_amd_dte(amd_blocked_dte(), 7), None);
+        assert_eq!(amd_dte_offset(3, 4), Some(96));
+        assert_eq!(amd_dte_offset(4, 4), None);
+    }
+
+    #[test]
     fn require_switch_defaults_fail_closed() {
         use super::require_from_env;
         assert!(require_from_env(None));
@@ -1596,6 +1650,30 @@ mod proofs {
         let first = l.grant(d1, pfn).is_ok();
         let second = l.grant(d2, pfn).is_ok();
         assert!(!(first && second));
+    }
+
+    /// @proves_module:iommu
+    /// AMD-Vi parity with `prove_context_entry_and_slot_encoding`: a
+    /// translating DTE decodes to exactly the domain's root, mode and id; the
+    /// fail-closed DTE written for every DeviceID at init denies all DMA; and
+    /// distinct in-range DeviceIDs get disjoint 32-byte entries inside the table.
+    #[kani::proof]
+    fn prove_amd_dte_encoding() {
+        let root: u64 = kani::any();
+        let levels: u8 = kani::any();
+        let did: u16 = kani::any();
+        kani::assume(root & !PTE_ADDR_MASK == 0 && (1..=6).contains(&levels));
+        assert!(decode_amd_dte(amd_dte(root, levels), did as u64) == Some((root, levels, did)));
+        assert!(decode_amd_dte(amd_blocked_dte(), kani::any()).is_none());
+        let entries: u64 = kani::any();
+        kani::assume(entries <= 1 << 16);
+        let (a, b): (u16, u16) = (kani::any(), kani::any());
+        kani::assume(a != b);
+        if let (Some(oa), Some(ob)) = (amd_dte_offset(a, entries), amd_dte_offset(b, entries)) {
+            assert!(oa + 32 <= entries * 32 && ob + 32 <= entries * 32);
+            assert!(oa + 32 <= ob || ob + 32 <= oa);
+        }
+        assert!(amd_dte_offset(a, entries).is_some() == ((a as u64) < entries));
     }
 
     /// @proves_module:iommu

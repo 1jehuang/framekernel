@@ -707,7 +707,7 @@ Successful serialized vfork is not general scheduler/concurrency acceptance.
 
 **Status: VT-d/AMD-Vi remapping with per-device domains (see "Intel VT-d DMA
 remapping" below), bounded VT-d domain/ledger proofs and a proved, QEMU-tested
-fail-closed admission policy. No AMD-Vi table proofs, interrupt remapping,
+fail-closed admission policy, AMD-Vi DTE/IVRS parity proofs. No interrupt remapping,
 data-path descriptor capabilities or `.metal` acceptance.**
 ENA control-plane DMA targets and MMIO bases are now HAL-owned capabilities
 (see the ENA section above). NVMe/e1000 and data-path descriptors are not.
@@ -799,9 +799,16 @@ unset means required), set by plain-QEMU/bench scripts and the labelled
 Kani `prove_iommu_admission_fail_closed`, host tests `fail_closed_policy` and
 `require_switch_defaults_fail_closed`, and `scripts/run-qemu-iommu-required.sh`
 (plain QEMU, default build: refusal logged, no untranslated DMA, no attach;
-passed on the cloud runner). AMD-Vi attach/map code and
-`scripts/run-qemu-amd-iommu.sh` exist, but the Kani domain proofs model the
-VT-d table format only; AMD-Vi DTE/page-table parity proofs remain open.
+passed on the cloud runner). AMD-Vi parity: the domain
+confinement/revocation harnesses already cover both `PteFormat::Vtd` and
+`PteFormat::AmdV1`; the production DTE encoding is now the pure
+`amd_dte`/`amd_blocked_dte`/`amd_dte_offset` used by `amd_attach`/init, with
+Kani `prove_amd_dte_encoding` (roundtrip, blocked DTE denies all DMA, disjoint
+in-table entries; 0.2 s) and `prove_ivrs_parser_panic_free_and_bounded`
+(80-byte arbitrary table, capacities 2 under Kani; 848 s) as counterparts of
+the context-entry and DMAR parser proofs. `scripts/run-qemu-amd-iommu.sh`
+passed on the cloud runner (unmapped NVMe DMA blocked, 255 faults recorded).
+Not modeled: AMD command-ring/COMPLETION_WAIT invalidation ordering.
 Gaps: no interrupt remapping; not yet verified on `.metal`. P0.6 remains open until hardware acceptance.
 
 ### Shared page-table walker and IOMMU revocation (December 2, 2026)

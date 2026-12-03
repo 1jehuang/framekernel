@@ -4,9 +4,20 @@
 //! Firmware tables are untrusted input: arbitrary bytes never panic, never
 //! read outside the slice and never record more than the fixed capacities.
 
+#[cfg(not(kani))]
 pub const MAX_IVHD: usize = 8;
+/// Smaller capacities under Kani keep the parser harness tractable (same
+/// code paths; the capacity checks are exercised at 2).
+#[cfg(kani)]
+pub const MAX_IVHD: usize = 2;
+#[cfg(not(kani))]
 pub const MAX_RANGES: usize = 32;
+#[cfg(kani)]
+pub const MAX_RANGES: usize = 2;
+#[cfg(not(kani))]
 pub const MAX_IVMD: usize = 8;
+#[cfg(kani)]
+pub const MAX_IVMD: usize = 2;
 
 const HDR: usize = 36;
 /// ACPI header + IVinfo (4) + reserved (8).
@@ -380,6 +391,45 @@ mod tests {
             if t.len() > IVRS_PREFIX {
                 t[IVRS_PREFIX] = [0x10, 0x11, 0x40, 0x21][seed as usize % 4];
                 let _ = parse_ivrs_bytes(&t);
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// @proves_module:ivrs
+    /// AMD-Vi parity with `prove_dmar_parser_panic_free_and_bounded`: the
+    /// production IVRS parser is panic-free on arbitrary firmware bytes (48-byte
+    /// prefix plus a 24-byte IVHD header and 8 device-entry bytes), stays within
+    /// capacity, records only non-zero 16 KiB-aligned register bases, only
+    /// non-empty ranges and unity blocks, and `unit_for` names a unit that
+    /// covers the DeviceID.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_ivrs_parser_panic_free_and_bounded() {
+        let mut buf: [u8; 80] = kani::any();
+        buf[0..4].copy_from_slice(b"IVRS");
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Some(info) = parse_ivrs_bytes(&buf[..len]) {
+            assert!(len >= IVRS_PREFIX);
+            assert!(info.ivhd_count <= MAX_IVHD && info.ivmd_count <= MAX_IVMD);
+            for u in info.units() {
+                assert!(u.reg_base != 0 && u.reg_base & 0x3fff == 0);
+                assert!(u.range_count <= MAX_RANGES);
+                for r in u.ranges() {
+                    assert!(r.start <= r.end);
+                }
+            }
+            for m in info.unity() {
+                assert!(m.base <= m.limit && m.devs.start <= m.devs.end);
+            }
+            let devid: u16 = kani::any();
+            if let Some(i) = info.unit_for(devid) {
+                assert!(i < info.ivhd_count && info.units()[i].covers(devid));
             }
         }
     }
