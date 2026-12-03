@@ -346,6 +346,21 @@ fn check(name: &str, ok: bool) {
     }
 }
 
+/// Known gVisor ABI divergences from Linux (gVisor bugs, not workload bugs):
+/// on gVisor only, these checks log a `DIVERGE` line and continue, so the
+/// identical workload still yields timings there. Linux, Firecracker and
+/// rust-kernel stay strict (osrelease unreadable => strict).
+fn check_gvisor_diverges(name: &str, ok: bool, got_errno: i32) {
+    let gvisor = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|r| r.contains("gvisor"))
+        .unwrap_or(false);
+    if !ok && gvisor {
+        println!("timed_waits: DIVERGE {name} errno={got_errno} (gvisor)");
+        return;
+    }
+    check(name, ok);
+}
+
 /// Elapsed time is at least `min_ms` and not absurdly late.
 fn took(start: Instant, min_ms: u64) -> bool {
     let e = start.elapsed();
@@ -514,7 +529,7 @@ fn main() {
         [3, 0, &req as *const _ as i64, 0, 0, 0],
     );
     // Linux: CLOCK_THREAD_CPUTIME_ID has no nsleep op -> EOPNOTSUPP.
-    check("clock_nanosleep thread-cpu clock", r == -1 && e == 95);
+    check_gvisor_diverges("clock_nanosleep thread-cpu clock", r == -1 && e == 95, e);
     let (r, e) = sys(
         SYS_CLOCK_NANOSLEEP,
         [99, 0, &req as *const _ as i64, 0, 0, 0],
@@ -553,7 +568,7 @@ fn main() {
     );
     let badts = Ts { sec: -1, nsec: 0 };
     let (r, e) = sys(SYS_FUTEX, [addr, 128, 7, &badts as *const _ as i64, 0, 0]);
-    check("futex EINVAL timeout", r == -1 && e == EINVAL);
+    check_gvisor_diverges("futex EINVAL timeout", r == -1 && e == EINVAL, e);
 
     // poll / ppoll on an empty pipe time out with 0 ready.
     let mut fds = [0i32; 2];
@@ -562,10 +577,20 @@ fn main() {
     let mut stx = [0u8; 256];
     let (r, _) = sys(
         332,
-        [fds[1] as i64, b"\0".as_ptr() as i64, 0x1000, 0x7ff, stx.as_mut_ptr() as i64, 0],
+        [
+            fds[1] as i64,
+            b"\0".as_ptr() as i64,
+            0x1000,
+            0x7ff,
+            stx.as_mut_ptr() as i64,
+            0,
+        ],
     );
     let mode = u16::from_le_bytes([stx[28], stx[29]]);
-    check("statx empty-path pipe", r == 0 && mode & 0o170000 == 0o010000);
+    check(
+        "statx empty-path pipe",
+        r == 0 && mode & 0o170000 == 0o010000,
+    );
     let mut fl = sys(72, [fds[1] as i64, 3, 0, 0, 0, 0]).0;
     check("F_GETFL pipe write end", fl & 3 == 1);
     fl = sys(72, [fds[0] as i64, 3, 0, 0, 0, 0]).0;
