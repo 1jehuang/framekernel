@@ -667,7 +667,18 @@ private file page and a fork-inherited buffer. If lazy CoW lands,
 PROT_NONE (1e8563e): the VMA has no present bit, faults and usercopy are denied,
 and snapshot restore never maps it RX. Known gap: mprotect(PROT_NONE) over pages
 that are already present leaves them readable (`USER_RO`), because there is no
-not-present PTE encoding yet. Open: QEMU SMP raced-unmap injection.
+not-present PTE encoding yet. Snapshot images carry `PROT_NONE = 3` (7a01c61).
+
+Raced unmap (f9e4927): `syscall_accept` runs pwrite/pread on a 2-page region
+while a sibling thread munmaps, remaps and write-protects it 3000 times under
+`-smp 2`. It requires only a count or EFAULT and no foreign bytes, and it passes.
+It is weak evidence. Without a periodic `sched_yield` in the copying thread, the
+mutator never finished 3000 iterations in 2M copy iterations, so sibling
+threads did not overlap on the two CPUs. With the yield, all 3000 mutations ran
+within 64 copy iterations (0 EFAULTs). The run therefore exercises interleaving
+at syscall granularity, not mid-copy unmap. Open: true concurrent overlap (needs
+sibling threads running on different CPUs) and the scheduler starvation
+finding.
 
 **Required evidence:** implementation-connected usercopy/fixup proofs plus QEMU
 fault injection for absent, protected, supervisor-only, cross-page and raced
