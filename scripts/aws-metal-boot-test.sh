@@ -136,6 +136,8 @@ aws ec2 wait snapshot-completed --region "$REGION" --snapshot-ids "$SNAP_ID"
 
 # Optional second NVMe volume carrying a USTAR rootfs at LBA 100 (the kernel
 # probes every NVMe namespace there), e.g. ROOTFS_TAR=target/rustc-rootfs.tar
+# Jcode (~2.3 GiB tar): ROOTFS_TAR=<run-qemu-rustc.sh JCODE_INPUT_STAGE output>
+#   BIOS_FEATURES=workload-bench,jcode-workload MAX_WAIT_SECS sized to the build.
 # for the rustc/Cargo workload acceptance suite.
 EXTRA_BDM=""
 if [[ -n "${ROOTFS_TAR:-}" ]]; then
