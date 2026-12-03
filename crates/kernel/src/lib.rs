@@ -72,7 +72,10 @@ const fn parse_samples(s: Option<&str>, default: usize) -> usize {
         v = v * 10 + (b[i] - b'0') as usize;
         i += 1;
     }
-    assert!(v != 0 && v <= 1000, "RK_WORKLOAD_SAMPLES out of range 1..=1000");
+    assert!(
+        v != 0 && v <= 1000,
+        "RK_WORKLOAD_SAMPLES out of range 1..=1000"
+    );
     v
 }
 
