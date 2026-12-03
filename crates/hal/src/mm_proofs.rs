@@ -409,3 +409,75 @@ fn published_store_offset_in_bounds() {
         assert!(ok);
     }
 }
+
+/// cgroup memory charge (d07e96c), against a reference model over a 4-frame
+/// region with a symbolic `memory.max` (possibly lowered mid-run) under any
+/// 5-op mix of charged alloc / uncharged alloc / free / double free:
+/// `charged_frames == popcount(charge map)` always; `alloc_charged` never
+/// succeeds when `charged_frames >= limit`; freeing a charged frame uncharges
+/// exactly once, freeing an uncharged one never does, and a refused (double)
+/// free changes nothing; a reissued frame starts uncharged.
+#[kani::proof]
+#[kani::unwind(8)]
+fn charge_accounting_matches_model() {
+    const N: usize = 4;
+    let mut info = BootInfo::empty();
+    info.push_usable_region(MIN_ALLOC_ADDR, N as u64 * PAGE_SIZE);
+    let mut alloc = FrameAllocator::empty();
+    alloc.init_from_boot_info(&info);
+    let bm: &'static mut [u64] = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u64; 1]));
+    assert!(alloc.enable_bitmap(bm));
+    let cm: &'static mut [u64] = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u64; 1]));
+    assert!(alloc.enable_charge(cm));
+    let limit: u64 = kani::any();
+    kani::assume(limit <= N as u64);
+    alloc.set_charge_limit(limit);
+    let mut owned = [false; N];
+    let mut charged = [false; N];
+    for _ in 0..5 {
+        let before = alloc.charged_frames;
+        match kani::any::<u8>() % 4 {
+            0 => match alloc.alloc_charged() {
+                Ok(f) => {
+                    assert!(before < alloc.charge_limit, "charged over memory.max");
+                    let j = ((f.addr - MIN_ALLOC_ADDR) / PAGE_SIZE) as usize;
+                    assert!(j < N && !owned[j]);
+                    owned[j] = true;
+                    charged[j] = true;
+                    assert_eq!(alloc.charged_frames, before + 1);
+                }
+                Err(e) => {
+                    assert_eq!(alloc.charged_frames, before);
+                    if e == ChargeErr::OverLimit {
+                        assert!(before >= alloc.charge_limit);
+                    }
+                }
+            },
+            1 => {
+                if let Some(f) = alloc.alloc_frame() {
+                    let j = ((f.addr - MIN_ALLOC_ADDR) / PAGE_SIZE) as usize;
+                    assert!(j < N && !owned[j]);
+                    owned[j] = true;
+                    assert!(!charged[j]);
+                }
+                assert_eq!(alloc.charged_frames, before);
+            }
+            2 => {
+                let i = (kani::any::<u8>() % N as u8) as usize;
+                let ok = alloc
+                    .try_dealloc_frame(PhysFrame::from_raw(MIN_ALLOC_ADDR + i as u64 * PAGE_SIZE));
+                assert_eq!(ok, owned[i], "free accepted iff owned");
+                let want = before - (ok && charged[i]) as u64;
+                assert_eq!(alloc.charged_frames, want, "uncharge exactly once");
+                if ok {
+                    owned[i] = false;
+                    charged[i] = false;
+                }
+            }
+            _ => alloc.set_charge_limit(kani::any::<u64>() % (N as u64 + 1)),
+        }
+        let pop = alloc.charged.as_deref().unwrap()[0].count_ones() as u64;
+        assert_eq!(alloc.charged_frames, pop);
+        assert_eq!(pop, charged.iter().filter(|&&c| c).count() as u64);
+    }
+}
