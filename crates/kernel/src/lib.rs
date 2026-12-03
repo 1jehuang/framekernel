@@ -16,6 +16,7 @@ pub mod proofs;
 pub mod rng;
 pub mod sched;
 mod scripted;
+mod signal;
 pub mod smol_net;
 pub mod snapshot;
 pub mod stats;
@@ -998,13 +999,16 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 let (_, status) = run_build_fixture_in(
                     built.vfs.fork(),
                     131,
-                    bin,
-                    &[bin, "--version"],
-                    "/workspace/j/source",
+                    "/bin/jcode-exec-smoke",
+                    &["/bin/jcode-exec-smoke", bin, "/workspace/smoke"],
+                    "/workspace",
                 );
-                assert_eq!(status, 0, "guest-built Jcode smoke test failed");
+                assert_eq!(status, 0, "guest-built Jcode exec-worker smoke failed");
                 kprintln!(
                     "[rust-kernel] Jcode acceptance: offline build and version smoke test passed"
+                );
+                kprintln!(
+                    "[rust-kernel] Jcode acceptance: exec-worker bash/git/rg tool workflow passed"
                 );
             }
             if let Ok(rustc_elf) = dyn_vfs.read_file("/", "/bin/rustc") {

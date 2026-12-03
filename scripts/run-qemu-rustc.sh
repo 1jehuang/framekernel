@@ -67,5 +67,6 @@ for marker in \
 done
 if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
   grep -Fq 'Jcode acceptance: offline build and version smoke test passed' "$SERIAL_LOG"
+  grep -Fq 'Jcode acceptance: exec-worker bash/git/rg tool workflow passed' "$SERIAL_LOG"
 fi
 echo "Compiler workload acceptance: PASS (serial: $SERIAL_LOG)"

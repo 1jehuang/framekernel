@@ -18,6 +18,7 @@ kernel = { path = "../kernel" }
 workload-bench = ["kernel/workload-bench"]
 # Jcode rootfs (~2.3 GiB tar): larger tar/VFS mount limits.
 jcode-workload = ["kernel/jcode-workload"]
+jcode-bench = ["kernel/jcode-bench"]
 # Perf-bench only: do not hand the RSDP to hal::iommu, so DMA stays
 # untranslated. Never use for isolation acceptance runs.
 iommu-off = []

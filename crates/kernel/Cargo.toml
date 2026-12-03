@@ -12,6 +12,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [features]
 jcode-workload = []
+jcode-bench = []
 syscall-trace = []
 workload-bench = []
 stack-guard-test = ["hal/stack-guard-test"]

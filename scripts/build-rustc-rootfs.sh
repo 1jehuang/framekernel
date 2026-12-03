@@ -305,6 +305,18 @@ AR = "/usr/bin/llvm-ar"
 OPENSSL_DIR = "/usr"
 OPENSSL_NO_PKG_CONFIG = "1"
 EOF
+  # Execute half: jcode exec-worker runs bash, git, rg and coreutils.
+  "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/jcode_exec_smoke.rs" \
+    -C linker=/usr/bin/gcc -o "$STAGE/bin/jcode-exec-smoke"
+  copy_shared_deps "$STAGE/bin/jcode-exec-smoke"
+  for t in bash sh git rg cat wc ls env mkdir rm head tail sed grep; do
+    cp -L "$(command -v "$t")" "$STAGE/bin/$t"
+    copy_shared_deps "$STAGE/bin/$t"
+  done
+  printf '%s\n' /workspace/j/source /bin/jcode-exec-smoke /workspace/j-target/debug/jcode \
+    /workspace/smoke /bin/cargo build --offline --locked --jobs 1 \
+    --target-dir /workspace/j-target --package jcode --bin jcode \
+    > "$STAGE/workspace/acceptance.d/61-jcode-exec.run"
   # Metal/AL2023 bench harness: one argv token per line, cwd first.
   printf '%s\n' /workspace/j/source /bin/cargo build --offline --locked --jobs 1 \
     --target-dir /workspace/j-target --package jcode --bin jcode \

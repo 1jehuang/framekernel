@@ -40,6 +40,11 @@ pub fn run_all(base: &mut CowVfs, repeats: usize) -> usize {
         return 0;
     };
     names.retain(|n| n.ends_with(".run"));
+    // The QEMU jcode-workload boot builds and executes Jcode once in lib.rs;
+    // the multi-hour 6x-jcode-* specs are sampled only on metal.
+    if cfg!(feature = "jcode-workload") && !cfg!(feature = "jcode-bench") {
+        names.retain(|n| !n.contains("-jcode-"));
+    }
     names.sort();
     let mut passed = 0;
     for (i, name) in names.iter().enumerate() {
