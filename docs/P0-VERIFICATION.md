@@ -635,6 +635,26 @@ Required implementation obligations:
 5. Connect syscall buffer validation, strings, iovecs and structure fields to
    these APIs. A wrapper proof is insufficient if an alternate path bypasses it.
 
+**Concurrent-mutation status (2026-12-03).** The walk and copy run inside
+`tlb::pinned_usercopy` (interrupts off), so a completed shootdown is a grace
+period: no frame or table is freed while a CPU is still copying through it
+(`tlb` Kani: `prove_shootdown_ack_implies_no_stale_translation`,
+`prove_pinned_waiter_never_acks`). `prove_usercopy_race_accesses_only_user_leaves`
+models unmap, write-protect, remap to another frame and U-bit clearing between
+validation and copy. It proves that, under the paging invariant "every present
+leaf in `[USER_MIN, USER_MAX)` carries FLAG_USER", every transferred byte went
+through a present U=1 (and W=1 for writes) leaf and every other access is a
+recovered `-EFAULT` with an exact prefix. Its `kani::cover!` shows the invariant
+is load-bearing: at CPL0 without SMAP a supervisor-only leaf does not fault, so a
+U-bit downgrade would be a silent copy. All production mapping paths (mmap,
+mprotect, brk, ELF, vDSO, demand/CoW faults) use `PageFlags::USER_*`, but
+`checked_leaf_4k` does not enforce it (selftests deliberately map KERNEL_RW in
+the user range). Open: enforce/prove that invariant in `paging`, SMAP, QEMU SMP
+raced-unmap injection, and write-fault-in of present read-only pages in
+`fault_in_range` (it only resolves not-present pages, so a present RO leaf in a
+writable VMA would return EFAULT rather than break CoW). Also noted: PROT_NONE is
+mapped readable (`USER_RO`), a Linux ABI deviation outside P0.4.
+
 **Required evidence:** implementation-connected usercopy/fixup proofs plus QEMU
 fault injection for absent, protected, supervisor-only, cross-page and raced
 mappings. Hosted code deliberately rejects nonempty copies and cannot test this.

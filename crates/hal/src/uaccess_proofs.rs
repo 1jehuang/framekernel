@@ -310,3 +310,96 @@ fn prove_usercopy_composition_and_fault_recovery() {
         assert_eq!(result, Ok(()));
     }
 }
+
+/// Full race model for the TLB-pinned window between validation and copy.
+/// A concurrent CPU may unmap, write-protect, remap to a different frame, or
+/// (only if the paging invariant below is broken) clear the U bit of a
+/// present leaf. At CPL0 without SMAP a supervisor-only leaf does NOT fault,
+/// so usercopy safety depends on the paging invariant
+/// `USER_LEAF_INVARIANT`: every present leaf in `[USER_MIN, USER_MAX)`
+/// installed by a non-selftest path carries FLAG_USER (mmap/mprotect/brk/ELF/
+/// vDSO/fault paths all use `PageFlags::USER_*`). Proves, under that
+/// invariant, that every byte the production composition transfers went
+/// through a present U=1 (and W=1 for writes) leaf at the moment of access,
+/// and that every other access is a recoverable fault yielding -EFAULT with an
+/// exact prefix. The `kani::cover!` documents that, without the invariant, a
+/// silent supervisor-frame copy is reachable: the invariant is load-bearing.
+#[kani::proof]
+#[kani::unwind(5)]
+fn prove_usercopy_race_accesses_only_user_leaves() {
+    let write: bool = kani::any();
+    let invariant_holds: bool = kani::any();
+    let len = 1 + (kani::any::<u8>() % 3) as usize;
+    let addr = USER_MIN + PAGE_SIZE - 1 - u64::from(kani::any::<u8>() % 3);
+    let page0 = USER_MIN;
+    // (present, writable, user, frame_id) at validation and during the copy.
+    let before: [(bool, bool, bool, u8); 2] = [kani::any(), kani::any()];
+    let mut during = before;
+    for p in &mut during {
+        if kani::any() {
+            p.0 = false; // munmap
+        }
+        if kani::any() {
+            p.1 = false; // mprotect(PROT_READ)
+        }
+        if kani::any() {
+            p.3 = kani::any(); // MAP_FIXED / CoW remap to another user frame
+        }
+        if kani::any() {
+            p.2 = false; // supervisor-only downgrade (forbidden by the invariant)
+        }
+        if invariant_holds && p.0 {
+            kani::assume(p.2);
+        }
+    }
+    let page_index = |a: u64| ((a - page0) / PAGE_SIZE) as usize;
+    let mut silent_supervisor_access = false;
+    let mut copied = 0usize;
+    let result = copy_checked(
+        addr,
+        len,
+        |page| {
+            let i = ((page - page0) / PAGE_SIZE) as usize;
+            i < 2 && {
+                let (p, w, u, _) = before[i];
+                p && u && (w || !write)
+            }
+        },
+        || {
+            for k in 0..len {
+                let a = addr + k as u64;
+                let (p, w, u, _frame) = during[page_index(a)];
+                // CR0.WP=1, CPL0, no SMAP: fault iff not present or (write && !W).
+                if !p || (write && !w) {
+                    let site = fault::FaultSite {
+                        fault_ip: SITE_IP,
+                        recovery_ip: FIXUP_IP,
+                        write,
+                    };
+                    let error = u64::from(p) | if write { 2 } else { 0 };
+                    assert_eq!(
+                        fault::recovery_target(site, SITE_IP, 0x08, error, a),
+                        Some(FIXUP_IP)
+                    );
+                    return -EFAULT;
+                }
+                if !u {
+                    silent_supervisor_access = true;
+                }
+                copied += 1;
+            }
+            0
+        },
+    );
+    kani::cover!(!invariant_holds && silent_supervisor_access);
+    if invariant_holds {
+        assert!(!silent_supervisor_access, "copy touched a supervisor leaf");
+    }
+    match result {
+        Ok(()) => assert_eq!(copied, len),
+        Err(e) => {
+            assert_eq!(e, -EFAULT);
+            assert!(copied < len);
+        }
+    }
+}
