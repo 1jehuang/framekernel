@@ -1972,7 +1972,7 @@ impl ProcessContext {
             SYS_GETRLIMIT => self.sys_getrlimit(args.a1, args.a2),
             SYS_PRLIMIT64 => self.sys_prlimit64(args.a1, args.a2, args.a3, args.a4),
             SYS_GETRUSAGE => self.sys_zero_struct(args.a2, 144),
-            SYS_SYSINFO => self.sys_zero_struct(args.a1, 112),
+            SYS_SYSINFO => self.sys_sysinfo(args.a1),
             SYS_STATFS | SYS_FSTATFS => self.sys_statfs(args.a2),
             SYS_SYMLINKAT => self.sys_symlinkat(args.a1, args.a2 as i64, args.a3),
             SYS_FSYNC | SYS_FDATASYNC | SYS_SYNCFS => self.sys_fsync(args.a1),
@@ -3747,6 +3747,20 @@ impl ProcessContext {
         } else {
             -2 // -ENOENT
         }
+    }
+
+    /// `sysinfo(2)`: the same tenant memory view as `/proc/meminfo`.
+    fn sys_sysinfo(&self, ptr: u64) -> i64 {
+        let (total, free) = tenant_mem();
+        let mut b = [0u8; 112];
+        let up = mono_ns().wrapping_sub(self.mono_lag) / 1_000_000_000;
+        b[0..8].copy_from_slice(&up.to_le_bytes());
+        b[32..40].copy_from_slice(&total.to_le_bytes()); // totalram
+        b[40..48].copy_from_slice(&free.to_le_bytes()); // freeram
+        let procs = tasks::cgroup_members(self).0.len().max(1) as u16;
+        b[80..82].copy_from_slice(&procs.to_le_bytes());
+        b[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
+        self.copy_out(ptr, &b).map(|()| 0).unwrap_or_else(|e| e)
     }
 
     fn sys_zero_struct(&self, ptr: u64, len: usize) -> i64 {
@@ -6038,6 +6052,54 @@ pub(crate) const CPU_WEIGHT_PATH: &str = "/sys/fs/cgroup/cpu.weight";
 pub(crate) const CGROUP_PROCS_PATH: &str = "/sys/fs/cgroup/cgroup.procs";
 pub(crate) const CGROUP_THREADS_PATH: &str = "/sys/fs/cgroup/cgroup.threads";
 
+/// `/proc/cpuinfo`: one x86 stanza per online CPU (glibc `get_nprocs`
+/// fallback and tools such as `nproc --all`-style scripts count them).
+pub(crate) fn render_cpuinfo(n: usize) -> String {
+    let mut s = String::new();
+    for i in 0..n.max(1) {
+        s.push_str(&alloc::format!(
+            "processor\t: {i}\nvendor_id\t: rust-kernel\ncpu family\t: 6\nmodel name\t: rust-kernel vCPU\n\
+             physical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {i}\ncpu cores\t: {n}\napicid\t\t: {i}\n\
+             flags\t\t: fpu tsc sse sse2 ssse3 sse4_1 sse4_2 popcnt avx avx2\n\n",
+            n = n.max(1)
+        ));
+    }
+    s
+}
+
+/// sysfs CPU list (`/sys/devices/system/cpu/online`): `0` or `0-N`.
+pub(crate) fn render_cpu_list(n: usize) -> String {
+    match n {
+        0 | 1 => String::from("0\n"),
+        n => alloc::format!("0-{}\n", n - 1),
+    }
+}
+
+/// `(total, free)` bytes as the tenant sees them (lxcfs-style: bounded by
+/// its cgroup `memory.max`, so a tenant never observes host-wide usage).
+pub(crate) fn tenant_mem() -> (u64, u64) {
+    let pg = hal::PAGE_SIZE as u64;
+    let (used_all, phys) = hal::mm::frame_stats();
+    let (charged, limit) = hal::mm::charge_stats();
+    let total = phys.min(limit);
+    let free = total
+        .saturating_sub(charged)
+        .min(phys.saturating_sub(used_all));
+    (total * pg, free * pg)
+}
+
+/// `/proc/meminfo` with the keys allocators and build tools parse.
+pub(crate) fn render_meminfo() -> String {
+    let (total, free) = tenant_mem();
+    let (t, f) = (total / 1024, free / 1024);
+    alloc::format!(
+        "MemTotal:       {t:8} kB\nMemFree:        {f:8} kB\nMemAvailable:   {f:8} kB\n\
+         Buffers:               0 kB\nCached:                0 kB\nSwapCached:            0 kB\n\
+         SwapTotal:             0 kB\nSwapFree:              0 kB\nShmem:                 0 kB\n\
+         HugePages_Total:       0\nHugePages_Free:        0\nHugepagesize:       2048 kB\n"
+    )
+}
+
 /// The tenant cgroup's `cpu.stat`: Ring 3 and non-idle kernel time.
 pub(crate) fn render_cpu_stat() -> String {
     let (u, s) = crate::stats::cpu_usage_cycles();
@@ -7960,6 +8022,23 @@ mod tests {
 
     /// mprotect's Linux ENOMEM rule: every page must be mapped (VMA, brk
     /// heap or stack window); a hole anywhere in the range fails.
+    /// What glibc `get_nprocs` (sysfs online list) and `/proc/meminfo`
+    /// parsers (sysinfo, jemalloc, build tools) expect.
+    #[test]
+    fn cpu_list_cpuinfo_meminfo_layout() {
+        assert_eq!(render_cpu_list(1), "0\n");
+        assert_eq!(render_cpu_list(4), "0-3\n");
+        let c = render_cpuinfo(3);
+        assert_eq!(c.matches("processor\t: ").count(), 3);
+        assert!(c.contains("processor\t: 2\n") && c.ends_with("\n\n"));
+        let m = render_meminfo();
+        assert!(m.starts_with("MemTotal:"));
+        for k in ["\nMemFree:", "\nMemAvailable:", "\nSwapTotal:"] {
+            assert!(m.contains(k), "{k}");
+        }
+        assert!(m.lines().all(|l| l.contains(':')));
+    }
+
     #[test]
     fn mprotect_range_must_be_fully_mapped() {
         let mut p = ProcessContext::new(9, CowVfs::new(4096));

@@ -146,6 +146,9 @@ fn walk_node(e: Option<&OverlayEntry>, synthetic: bool) -> crate::pathwalk::Node
 /// the component walk passes through them as directories.
 fn is_synthetic(p: &str) -> bool {
     is_proc_ns_dir(p)
+        // The mount points themselves too: a rootfs without a `/sys` dir
+        // must still resolve `/sys/fs/cgroup/cpu.stat` (std, cargo read it).
+        || matches!(p, "/proc" | "/sys" | "/dev")
         || ["/proc/", "/sys/", "/dev/"]
             .iter()
             .any(|t| p.starts_with(t))
@@ -312,10 +315,43 @@ impl CowVfs {
     }
     /// `/proc/self/mountinfo` for this namespace.
     pub fn mountinfo(&self) -> String {
-        match &self.mounts {
-            None => crate::mounts::MountTable::new().render_mountinfo(),
-            Some(m) => m.lock().render_mountinfo(),
+        let (mut s, targets) = match &self.mounts {
+            None => (
+                crate::mounts::MountTable::new().render_mountinfo(),
+                Vec::new(),
+            ),
+            Some(m) => {
+                let t = m.lock();
+                let targets: Vec<String> = t.mounts().iter().map(|m| m.target.clone()).collect();
+                (t.render_mountinfo(), targets)
+            }
+        };
+        // The synthetic trees are always reachable, so list them as the
+        // kernel mounts Linux shows (procfs, sysfs, cgroup2, devtmpfs)
+        // unless the namespace mounted its own there.
+        for (id, target, fs, opts) in [
+            (0x7f01, "/proc", "proc", "rw,nosuid,nodev,noexec"),
+            (0x7f02, "/sys", "sysfs", "rw,nosuid,nodev,noexec"),
+            (
+                0x7f03,
+                "/sys/fs/cgroup",
+                "cgroup2",
+                "rw,nosuid,nodev,noexec",
+            ),
+            (0x7f04, "/dev", "devtmpfs", "rw,nosuid"),
+        ] {
+            if !targets.iter().any(|t| t == target) {
+                let parent = if target == "/sys/fs/cgroup" {
+                    0x7f02
+                } else {
+                    1
+                };
+                s.push_str(&alloc::format!(
+                    "{id} {parent} 0:{id} / {target} {opts} - {fs} {fs} rw\n"
+                ));
+            }
         }
+        s
     }
     /// `/proc/self/mounts` (fstab format) for this namespace.
     pub fn mounts_list(&self) -> String {
@@ -1129,9 +1165,18 @@ impl VfsState {
             "/proc/rk/snapshot" => return pseudo(&[][..]),
             "/dev/zero" => return pseudo(&[0u8; 64][..]),
             "/proc/cpuinfo" => {
-                return pseudo(b"processor\t: 0\nvendor_id\t: rust-kernel\n".as_slice());
+                return pseudo(crate::linux_abi::render_cpuinfo(hal::percpu::online()).as_bytes());
             }
-            "/proc/meminfo" => return pseudo(b"MemTotal:       2097152 kB\n".as_slice()),
+            "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" => {
+                return pseudo(crate::linux_abi::render_cpu_list(hal::percpu::online()).as_bytes());
+            }
+            "/proc/meminfo" => return pseudo(crate::linux_abi::render_meminfo().as_bytes()),
+            // The tenant cgroup's controllers and (unthrottled) bandwidth:
+            // std's available_parallelism reads cpu.max on every call.
+            "/sys/fs/cgroup/cgroup.controllers" | "/sys/fs/cgroup/cgroup.subtree_control" => {
+                return pseudo(b"cpu memory pids\n".as_slice());
+            }
+            "/sys/fs/cgroup/cpu.max" => return pseudo(b"max 100000\n".as_slice()),
             // Linux default heuristic overcommit. jemalloc (rustc) reads this at init;
             // a missing file makes it assume no overcommit and purge differently.
             "/proc/sys/vm/overcommit_memory" => return pseudo(b"0\n".as_slice()),
@@ -1548,6 +1593,29 @@ impl VfsState {
 
 #[cfg(test)]
 mod tests {
+    /// cargo/rustc (std available_parallelism) and jemalloc read these on a
+    /// rootfs that has no `/sys` directory: the walk must pass through.
+    #[test]
+    fn synthetic_sys_and_proc_resolve_without_rootfs_dirs() {
+        let v = CowVfs::new(1 << 20);
+        for p in [
+            "/sys/fs/cgroup/cpu.max",
+            "/sys/fs/cgroup/cpu.stat",
+            "/sys/fs/cgroup/cgroup.controllers",
+            "/sys/devices/system/cpu/online",
+            "/sys/kernel/mm/transparent_hugepage/enabled",
+            "/proc/meminfo",
+        ] {
+            assert!(v.read_file("/", p).is_ok(), "{p}");
+            assert!(v.walk_links("/", p, true).is_ok(), "{p}");
+        }
+        let mi = v.mountinfo();
+        for t in [" / / ", " / /proc ", " / /sys ", " / /sys/fs/cgroup "] {
+            assert!(mi.contains(t), "{t:?} in {mi}");
+        }
+        assert!(mi.lines().all(|l| l.contains(" - ")));
+    }
+
     #[test]
     fn seeded_executables_get_0755_and_userspace_mode_wins() {
         let mut v = CowVfs::new(1 << 20);

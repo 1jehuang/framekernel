@@ -41,6 +41,7 @@
 #include <unistd.h>
 #include <setjmp.h>
 #include <sys/resource.h>
+#include <sys/sysinfo.h>
 
 static char failmsg[256];
 #define CHECK(c)                                                                      \
@@ -195,7 +196,7 @@ static int t_getdents01(void) {
     mkpath(d, "gd");
     CHECK(mkdir(d, 0755) == 0);
     for (int i = 0; i < 40; i++) {
-        snprintf(p, sizeof p, "%s/f%02d", d, i);
+        snprintf(p, sizeof p, "%.480s/f%02d", d, i);
         int fd = open(p, O_CREAT | O_WRONLY, 0600);
         CHECK(fd >= 0);
         close(fd);
@@ -1202,6 +1203,232 @@ static int t_proc_self(void) {
     return 0;
 }
 
+// ------------------------------------------- /proc + cgroup v2 (cargo/rustc/std)
+// What `strace -f cargo build` on Linux shows Rust std, cargo, rustc and
+// jemalloc reading: /proc/self/{cgroup,statm,status,maps,exe}, the own
+// cgroup's cpu.max (+ cgroup.controllers), /sys/devices/system/cpu/online,
+// /proc/sys/vm/overcommit_memory, THP `enabled`.
+static int slurp(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t n = 0;
+    ssize_t r;
+    while (n < cap - 1 && (r = read(fd, buf + n, cap - 1 - n)) > 0) n += r;
+    close(fd);
+    buf[n] = 0;
+    return (int)n;
+}
+static int put(const char *path, const char *s) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t r = write(fd, s, strlen(s));
+    int e = errno;
+    close(fd);
+    errno = e;
+    return r < 0 ? -1 : 0;
+}
+// Own cgroup v2 directory, resolved the way std's available_parallelism does.
+static int own_cgroup(char *out, size_t cap) {
+    char buf[1024];
+    if (slurp("/proc/self/cgroup", buf, sizeof buf) <= 0 || strncmp(buf, "0::/", 4)) return -1;
+    char *nl = strchr(buf, '\n');
+    if (nl) *nl = 0;
+    snprintf(out, cap, "/sys/fs/cgroup%.400s", strcmp(buf + 3, "/") ? buf + 3 : "");
+    return 0;
+}
+static long field(const char *buf, const char *key) {
+    const char *p = strstr(buf, key);
+    return p ? strtol(p + strlen(key), NULL, 10) : -1;
+}
+static void burn_ms(long ms) {
+    struct timespec a, b;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a);
+    do clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b);
+    while ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < ms);
+}
+static int t_proc_cgroup(void) {
+    char buf[1024], cg[512], p[600];
+    CHECK(slurp("/proc/self/cgroup", buf, sizeof buf) > 0);
+    CHECK(!strncmp(buf, "0::/", 4) && strchr(buf, '\n') == buf + strlen(buf) - 1);  // v2 only
+    CHECK(own_cgroup(cg, sizeof cg) == 0);
+    snprintf(p, sizeof p, "%.480s/cgroup.controllers", cg);
+    CHECK(slurp(p, buf, sizeof buf) >= 0);
+    return 0;
+}
+static int t_cg_cpu_max(void) {
+    char cg[512], p[600], buf[128];
+    CHECK(own_cgroup(cg, sizeof cg) == 0);
+    // std walks up to the root; the first cpu.max found must parse.
+    for (;;) {
+        snprintf(p, sizeof p, "%.480s/cpu.max", cg);
+        if (slurp(p, buf, sizeof buf) > 0) break;
+        char *s = strrchr(cg, '/');
+        CHECK(s && strcmp(cg, "/sys/fs/cgroup"));
+        *s = 0;
+    }
+    char q[32];
+    long period;
+    CHECK(sscanf(buf, "%31s %ld\n", q, &period) == 2 && period > 0);
+    CHECK(!strcmp(q, "max") || atol(q) > 0);
+    return 0;
+}
+static int t_cg_cpu_stat(void) {
+    char cg[512], p[600], a[1024], b[1024];
+    CHECK(own_cgroup(cg, sizeof cg) == 0);
+    snprintf(p, sizeof p, "%.480s/cpu.stat", cg);
+    CHECK(slurp(p, a, sizeof a) > 0);
+    CHECK(!strncmp(a, "usage_usec ", 11));
+    long u0 = field(a, "usage_usec "), us0 = field(a, "user_usec "), sy0 = field(a, "system_usec ");
+    CHECK(u0 >= 0 && us0 >= 0 && sy0 >= 0);
+    burn_ms(60);
+    CHECK(slurp(p, b, sizeof b) > 0);
+    long u1 = field(b, "usage_usec "), us1 = field(b, "user_usec "), sy1 = field(b, "system_usec ");
+    CHECK(u1 - u0 >= 40000);         // 60 ms of user CPU is accounted
+    // user/system are tick-sampled then scaled to usage: monotonic, and
+    // together they carry the burnt time (no exact split is guaranteed).
+    CHECK(us1 >= us0 && sy1 >= sy0 && (us1 - us0) + (sy1 - sy0) >= 30000);
+    CHECK(us1 + sy1 <= u1 + 1000 + u1 / 50 && us1 + sy1 + 1000 + u1 / 50 >= u1);  // split sums to usage
+    return 0;
+}
+static int t_cg_cpu_weight(void) {
+    char cg[512], p[600], buf[64];
+    CHECK(own_cgroup(cg, sizeof cg) == 0);
+    snprintf(p, sizeof p, "%.480s/cpu.weight", cg);
+    if (slurp(p, buf, sizeof buf) < 0) return 0;  // host: cpu controller not delegated here
+    long w = atol(buf);
+    CHECK(w >= 1 && w <= 10000 && buf[strlen(buf) - 1] == '\n');
+    if (access(p, W_OK)) return 0;
+    CHECK(put(p, "250\n") == 0);
+    CHECK(slurp(p, buf, sizeof buf) > 0 && atol(buf) == 250);
+    FAILS(put(p, "0"), ERANGE);
+    FAILS(put(p, "10001"), ERANGE);
+    FAILS(put(p, "abc"), EINVAL);
+    snprintf(buf, sizeof buf, "%ld\n", w);
+    CHECK(put(p, buf) == 0);
+    return 0;
+}
+static int in_list(const char *buf, long id) {
+    for (const char *s = buf; *s;) {
+        if (strtol(s, NULL, 10) == id) return 1;
+        s = strchr(s, '\n');
+        if (!s) break;
+        s++;
+    }
+    return 0;
+}
+static int t_cg_procs(void) {
+    char cg[512], p[600], buf[8192];
+    CHECK(own_cgroup(cg, sizeof cg) == 0);
+    snprintf(p, sizeof p, "%.480s/cgroup.procs", cg);
+    CHECK(slurp(p, buf, sizeof buf) > 0 && in_list(buf, getpid()));
+    snprintf(p, sizeof p, "%.480s/cgroup.threads", cg);
+    CHECK(slurp(p, buf, sizeof buf) > 0 && in_list(buf, syscall(SYS_gettid)));
+    pid_t c = fork();
+    if (c == 0) {
+        pause();
+        _exit(0);
+    }
+    snprintf(p, sizeof p, "%.480s/cgroup.procs", cg);
+    CHECK(slurp(p, buf, sizeof buf) > 0 && in_list(buf, c));  // children inherit the cgroup
+    int ok = 0;
+    if (!access(p, W_OK)) {
+        // Moving a task into the cgroup it is in already is a no-op success.
+        snprintf(buf, sizeof buf, "%d\n", c);
+        ok = put(p, buf) == 0;
+        if (ok) {
+            FAILS(put(p, "abc"), EINVAL);
+            FAILS(put(p, "2147483000"), ESRCH);
+        }
+    }
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
+    CHECK(slurp(p, buf, sizeof buf) > 0 && !in_list(buf, c));  // reaped tasks leave
+    CHECK(ok || access(p, W_OK));
+    return 0;
+}
+static int t_proc_statm(void) {
+    char buf[256];
+    CHECK(slurp("/proc/self/statm", buf, sizeof buf) > 0);
+    long v[7];
+    CHECK(sscanf(buf, "%ld %ld %ld %ld %ld %ld %ld", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6]) == 7);
+    CHECK(v[0] > 0 && v[1] > 0 && v[1] <= v[0] && v[2] <= v[1]);
+    // Touching 1 MiB of fresh anon memory raises resident by >= 256 pages.
+    char *m = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(m != MAP_FAILED);
+    memset(m, 1, 1 << 20);
+    long w[2];
+    CHECK(slurp("/proc/self/statm", buf, sizeof buf) > 0 && sscanf(buf, "%ld %ld", &w[0], &w[1]) == 2);
+    CHECK(w[0] - v[0] >= 256 && w[1] - v[1] >= 240);
+    munmap(m, 1 << 20);
+    return 0;
+}
+static int t_proc_status(void) {
+    char buf[4096], want[64];
+    CHECK(slurp("/proc/self/status", buf, sizeof buf) > 0);
+    CHECK(!strncmp(buf, "Name:\t", 6));
+    snprintf(want, sizeof want, "\nPid:\t%d\n", getpid());
+    CHECK(strstr(buf, want) != NULL);
+    snprintf(want, sizeof want, "\nPPid:\t%d\n", getppid());
+    CHECK(strstr(buf, want) != NULL);
+    snprintf(want, sizeof want, "\nTgid:\t%d\n", getpid());
+    CHECK(strstr(buf, want) != NULL);
+    CHECK(strstr(buf, "\nState:\tR (running)\n") != NULL);
+    CHECK(field(buf, "\nThreads:\t") == 1);
+    CHECK(field(buf, "\nVmRSS:\t") > 0 && strstr(buf, "\nVmPeak:\t") && strstr(buf, "\nVmSize:\t"));
+    CHECK(strstr(buf, "\nUid:\t") && strstr(buf, "\nGid:\t") && strstr(buf, "\nSigBlk:\t"));
+    CHECK(strstr(buf, "\nCpus_allowed_list:\t") != NULL);
+    return 0;
+}
+static int t_nproc(void) {
+    char buf[65536];
+    CHECK(slurp("/proc/cpuinfo", buf, sizeof buf) > 0);
+    int n = 0;
+    for (char *s = buf; (s = strstr(s, "processor\t: ")); s++) n++;
+    long onln = sysconf(_SC_NPROCESSORS_ONLN);  // glibc: /sys/devices/system/cpu/online
+    CHECK(n >= 1 && onln == n);
+    CHECK(slurp("/sys/devices/system/cpu/online", buf, sizeof buf) > 0);
+    int lo, hi = -1;
+    int k = sscanf(buf, "%d-%d", &lo, &hi);
+    CHECK(lo == 0 && (k == 2 ? hi + 1 : 1) == n);
+    cpu_set_t set;
+    CHECK(sched_getaffinity(0, sizeof set, &set) == 0 && CPU_COUNT(&set) >= 1 && CPU_COUNT(&set) <= n);
+    return 0;
+}
+static int t_meminfo(void) {
+    char buf[8192];
+    CHECK(slurp("/proc/meminfo", buf, sizeof buf) > 0);
+    CHECK(!strncmp(buf, "MemTotal:", 9) && strstr(buf, " kB\n"));
+    long tot = field(buf, "MemTotal:"), fr = field(buf, "\nMemFree:"), av = field(buf, "\nMemAvailable:");
+    CHECK(tot > 0 && fr > 0 && av > 0 && fr <= tot && av <= tot);
+    struct sysinfo si;
+    CHECK(sysinfo(&si) == 0 && si.mem_unit >= 1);
+    CHECK((long)(si.totalram * si.mem_unit / 1024) == tot);
+    CHECK(si.freeram * si.mem_unit / 1024 <= (unsigned long)tot && si.procs >= 1);
+    return 0;
+}
+static int t_mountinfo(void) {
+    char buf[16384];
+    CHECK(slurp("/proc/self/mountinfo", buf, sizeof buf) > 0);
+    int root = 0, proc = 0;
+    for (char *l = buf; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+        int id, parent;
+        char mp[256];
+        CHECK(sscanf(l, "%d %d %*s %*s %255s", &id, &parent, mp) == 3);
+        char *sep = strstr(l, " - "), *nl = strchr(l, '\n');
+        CHECK(sep && (!nl || sep < nl));
+        root |= !strcmp(mp, "/");
+        proc |= !strcmp(mp, "/proc");
+    }
+    CHECK(root && proc);
+    return 0;
+}
+static int t_proc_tunables(void) {
+    char buf[128];
+    CHECK(slurp("/proc/sys/vm/overcommit_memory", buf, sizeof buf) > 0 && strchr("012", buf[0]) && buf[1] == '\n');
+    CHECK(slurp("/sys/kernel/mm/transparent_hugepage/enabled", buf, sizeof buf) > 0 && strchr(buf, '[') && strchr(buf, ']'));
+    return 0;
+}
+
 struct tcase {
     const char *name;
     int (*fn)(void);
@@ -1274,6 +1501,17 @@ static const struct tcase cases[] = {
     {"rw_iov", t_rw_iov},
     {"access01", t_access_faccessat},
     {"proc_self", t_proc_self},
+    {"proc_cgroup", t_proc_cgroup},
+    {"cg_cpu_max", t_cg_cpu_max},
+    {"cg_cpu_stat", t_cg_cpu_stat},
+    {"cg_cpu_weight", t_cg_cpu_weight},
+    {"cg_procs", t_cg_procs},
+    {"proc_statm", t_proc_statm},
+    {"proc_status", t_proc_status},
+    {"nproc", t_nproc},
+    {"meminfo", t_meminfo},
+    {"mountinfo", t_mountinfo},
+    {"proc_tunables", t_proc_tunables},
 };
 
 static char xfail[16384];

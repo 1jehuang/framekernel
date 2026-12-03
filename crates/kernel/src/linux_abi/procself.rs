@@ -17,6 +17,8 @@ pub(super) enum File {
     Comm,
     Maps,
     FdDir,
+    Statm,
+    Status,
 }
 
 /// `/proc/self/<f>` or `/proc/<pid>/<f>` (the caller's own pid) → `f`.
@@ -31,6 +33,8 @@ pub(super) fn classify(p: &str, pid: i64) -> Option<File> {
         "comm" => File::Comm,
         "maps" => File::Maps,
         "fd" => File::FdDir,
+        "statm" => File::Statm,
+        "status" => File::Status,
         _ => return None,
     })
 }
@@ -62,6 +66,60 @@ pub(super) fn render_stat(pid: i64, comm: &str, ppid: i64, threads: usize) -> St
     s
 }
 
+/// `/proc/<pid>/statm` (`proc_pid_statm`): size resident shared text lib
+/// data dt, in pages. rk shares no file pages per process it can attribute,
+/// so shared/text are 0 and data is the whole (all private) size.
+pub(super) fn render_statm(size: u64, rss: u64) -> String {
+    alloc::format!("{size} {rss} 0 0 0 {size} 0\n")
+}
+
+pub(super) struct StatusInfo<'a> {
+    pub comm: &'a str,
+    pub pid: i64,
+    pub ppid: i64,
+    pub uid: u32,
+    pub gid: u32,
+    pub threads: usize,
+    pub size_pages: u64,
+    pub rss_pages: u64,
+    pub sig_blocked: u64,
+}
+
+/// `/proc/<pid>/status` (`proc_pid_status`), the keys and layout Linux
+/// prints; values rk does not track are their idle defaults.
+pub(super) fn render_status(i: &StatusInfo<'_>) -> String {
+    let kb = |p: u64| p * (hal::PAGE_SIZE as u64 / 1024);
+    let (pid, ppid, u, g) = (i.pid, i.ppid, i.uid, i.gid);
+    let (size, rss) = (kb(i.size_pages), kb(i.rss_pages));
+    let mut s = alloc::format!(
+        "Name:\t{}\nUmask:\t0022\nState:\tR (running)\nTgid:\t{pid}\nNgid:\t0\n\
+         Pid:\t{pid}\nPPid:\t{ppid}\nTracerPid:\t0\nUid:\t{u}\t{u}\t{u}\t{u}\n\
+         Gid:\t{g}\t{g}\t{g}\t{g}\nFDSize:\t64\nGroups:\t\nNStgid:\t{pid}\n\
+         NSpid:\t{pid}\nNSpgid:\t{pid}\nNSsid:\t{pid}\n",
+        i.comm
+    );
+    s.push_str(&alloc::format!(
+        "VmPeak:\t{size:8} kB\nVmSize:\t{size:8} kB\nVmLck:\t       0 kB\n\
+         VmPin:\t       0 kB\nVmHWM:\t{rss:8} kB\nVmRSS:\t{rss:8} kB\n\
+         RssAnon:\t{rss:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\n\
+         VmData:\t{size:8} kB\nVmStk:\t     132 kB\nVmExe:\t       0 kB\n\
+         VmLib:\t       0 kB\nVmPTE:\t       0 kB\nVmSwap:\t       0 kB\n"
+    ));
+    s.push_str(&alloc::format!(
+        "Threads:\t{}\nSigQ:\t0/31616\nSigPnd:\t0000000000000000\n\
+         ShdPnd:\t0000000000000000\nSigBlk:\t{:016x}\nSigIgn:\t0000000000000000\n\
+         SigCgt:\t0000000000000000\nCapInh:\t0000000000000000\n\
+         CapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n\
+         CapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\n\
+         Seccomp:\t0\nCpus_allowed:\t1\nCpus_allowed_list:\t0\n\
+         Mems_allowed:\t1\nMems_allowed_list:\t0\n\
+         voluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+        i.threads,
+        i.sig_blocked
+    ));
+    s
+}
+
 fn bytes(b: &[u8]) -> Result<FileRef, VfsError> {
     Ok(Arc::new(
         FileData::from_bytes(b).ok_or(VfsError::QuotaExceeded)?,
@@ -86,6 +144,28 @@ impl ProcessContext {
                 bytes(c.as_bytes())
             }
             File::Maps => bytes(self.render_maps().as_bytes()),
+            File::Statm => {
+                let (size, rss) = self.vm_pages();
+                bytes(render_statm(size, rss).as_bytes())
+            }
+            File::Status => {
+                let (size, rss) = self.vm_pages();
+                let (uid, gid) = self.vfs.ids();
+                bytes(
+                    render_status(&StatusInfo {
+                        comm: &comm(&self.prctl.comm, &self.exe),
+                        pid: self.vpid,
+                        ppid: super::tasks::parent_pid_seen(self),
+                        uid,
+                        gid,
+                        threads: self.threads.threads.len().max(1),
+                        size_pages: size,
+                        rss_pages: rss,
+                        sig_blocked: self.sig_blocked,
+                    })
+                    .as_bytes(),
+                )
+            }
             File::FdDir => return None,
         })
     }
@@ -101,7 +181,7 @@ impl ProcessContext {
         Some(match classify(norm, self.vpid)? {
             File::FdDir => 0o040500,
             File::Comm => 0o100644,
-            File::Stat | File::Maps => 0o100444,
+            File::Stat | File::Maps | File::Statm | File::Status => 0o100444,
         })
     }
 
@@ -113,6 +193,27 @@ impl ProcessContext {
             .filter(|(_, e)| e.is_some())
             .map(|(i, _)| alloc::format!("{i}"))
             .collect()
+    }
+
+    /// `(VmSize, VmRSS)` in pages: VMAs and the brk heap count whole; pages
+    /// present outside them (ELF image, stack) count once. One walk over
+    /// present leaves, O(resident) (rustc reads `statm` for -Z time-passes).
+    fn vm_pages(&self) -> (u64, u64) {
+        let pg = hal::PAGE_SIZE as u64;
+        let heap = super::USER_BRK_BASE..self.brk_cur.max(super::USER_BRK_BASE);
+        let mut size: u64 = self.vmas.iter().map(|v| (v.end - v.start) / pg).sum();
+        size += (heap.end - heap.start).div_ceil(pg);
+        let mut rss = 0u64;
+        let _ = hal::paging::for_each_user_page(&mut |va, f| {
+            if f.0 & hal::paging::FLAG_PRESENT == 0 {
+                return;
+            }
+            rss += 1;
+            if !heap.contains(&va) && !self.vmas.iter().any(|v| v.start <= va && va < v.end) {
+                size += 1;
+            }
+        });
+        (size.max(rss), rss)
     }
 
     fn render_maps(&self) -> String {
@@ -188,6 +289,38 @@ mod tests {
         assert_eq!(p.proc_self_mode("/proc/self/maps"), Some(0o100444));
         assert_eq!(p.proc_self_mode("/proc/self/cgroup"), None);
         assert!(p.proc_self_file("/proc/self/comm").is_some());
+    }
+
+    #[test]
+    fn statm_and_status_layout_match_linux() {
+        assert_eq!(classify("/proc/self/statm", 7), Some(File::Statm));
+        assert_eq!(classify("/proc/7/status", 7), Some(File::Status));
+        assert_eq!(render_statm(300, 120), "300 120 0 0 0 300 0\n");
+        let t = render_status(&StatusInfo {
+            comm: "cargo",
+            pid: 7,
+            ppid: 1,
+            uid: 1000,
+            gid: 100,
+            threads: 3,
+            size_pages: 256,
+            rss_pages: 10,
+            sig_blocked: 1 << 16,
+        });
+        assert!(t.starts_with("Name:\tcargo\nUmask:\t0022\nState:\tR (running)\nTgid:\t7\n"));
+        for want in [
+            "\nPid:\t7\n",
+            "\nPPid:\t1\n",
+            "\nUid:\t1000\t1000\t1000\t1000\n",
+            "\nVmSize:\t    1024 kB\n",
+            "\nVmRSS:\t      40 kB\n",
+            "\nThreads:\t3\n",
+            "\nSigBlk:\t0000000000010000\n",
+            "\nCpus_allowed_list:\t0\n",
+        ] {
+            assert!(t.contains(want), "{want:?} in {t}");
+        }
+        assert!(t.ends_with("nonvoluntary_ctxt_switches:\t0\n"));
     }
 
     #[test]
