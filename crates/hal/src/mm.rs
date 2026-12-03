@@ -199,6 +199,9 @@ impl DmaPin {
 /// device mapping is revoked and its IOTLB invalidation has completed.
 pub struct FrameAllocator {
     dma_pins: [DmaPin; MAX_DMA_PINS],
+    /// High-water mark: every live pin is in `dma_pins[..pins_hw]`, so the
+    /// per-free pin check scans only slots ever used, not all 1024.
+    pins_hw: usize,
     regions: [MemoryRegion; MAX_MEMORY_REGIONS],
     region_count: usize,
     region_starts: [u64; MAX_MEMORY_REGIONS],
@@ -219,6 +222,7 @@ impl FrameAllocator {
     pub const fn empty() -> Self {
         Self {
             dma_pins: [DmaPin::EMPTY; MAX_DMA_PINS],
+            pins_hw: 0,
             regions: [MemoryRegion::EMPTY; MAX_MEMORY_REGIONS],
             region_count: 0,
             region_starts: [0; MAX_MEMORY_REGIONS],
@@ -403,7 +407,7 @@ impl FrameAllocator {
 
     /// Index of the live pin for `addr`, if any.
     fn pin_slot(&self, addr: u64) -> Option<usize> {
-        self.dma_pins
+        self.dma_pins[..self.pins_hw]
             .iter()
             .position(|p| p.count != 0 && p.addr == addr)
     }
@@ -435,6 +439,7 @@ impl FrameAllocator {
             count: 1,
             free_deferred: false,
         };
+        self.pins_hw = self.pins_hw.max(i + 1);
         true
     }
 
