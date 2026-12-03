@@ -223,6 +223,17 @@ fn e1000_external_http_test(dev: &hal::pci::PciDevice) {
                 body
             );
             assert!(status.contains(" 200 "), "external HTTP GET was not 200");
+            // Same GET with the CPU halted between polls (e1000 MSI wakeups).
+            nic_irq_get_probe(
+                "e1000",
+                hal::trap::net_irq_live(),
+                &mut nic,
+                mac,
+                cfg,
+                ([10, 0, 2, 2], 18080),
+                "10.0.2.2",
+                "/rust-kernel-net-probe",
+            );
         }
         // Only the net scripts serve 10.0.2.2:18080; a plain boot with QEMU's
         // default NIC must not die here. The net scripts require "NET ok".
@@ -236,6 +247,55 @@ fn e1000_external_http_test(dev: &hal::pci::PciDevice) {
     // Userspace AF_INET sockets reach non-loopback addresses through it.
     linux_abi::attach_external_nic(inet::ExtNic::E1000(nic), mac, cfg, dns);
     kprintln!("[rust-kernel] NET: e1000 attached to the AF_INET socket stack");
+}
+
+/// Interrupt-driven NIC completion probe: one HTTP GET with the CPU halted
+/// between polls (`http_get` with `spin_per_ms == 0`). The LAPIC tick is armed
+/// with a period far longer than the exchange (~seconds), so a GET that
+/// finishes in a few ms with a handful of wakeups was driven by the NIC's MSI
+/// completions, not by a timer. Prints the `<label> irq_live=.. nic_1ms_polls=..`
+/// marker the metal launchers check; `nic_1ms_polls` counts loop iterations
+/// that could not halt and busy-polled instead.
+fn nic_irq_get_probe<D: smoltcp::phy::Device>(
+    label: &str,
+    live: bool,
+    nic: &mut D,
+    mac: [u8; 6],
+    cfg: smol_net::Ipv4Config,
+    server: ([u8; 4], u16),
+    host: &str,
+    path: &str,
+) {
+    if !live {
+        kprintln!(
+            "[rust-kernel] {label} irq_live=false: no interrupt-mode completions (1 ms NIC poll fallback)"
+        );
+        return;
+    }
+    let (irq0, wakes0, spins0) = (
+        hal::trap::device_irqs(),
+        smol_net::irq_wait_wakes(),
+        smol_net::irq_wait_spins(),
+    );
+    hal::trap::start_preempt_timer(hal::trap::lapic_base(), 0x1000_0000);
+    let t0 = hal::rng::rdtsc();
+    let r = smol_net::http_get(nic, mac, cfg, server, host, path, 20_000, 0);
+    let us = clock::tsc_to_ns(hal::rng::rdtsc().wrapping_sub(t0)) / 1_000;
+    hal::trap::stop_preempt_timer();
+    let (irqs, wakes, spins) = (
+        hal::trap::device_irqs() - irq0,
+        smol_net::irq_wait_wakes() - wakes0,
+        smol_net::irq_wait_spins() - spins0,
+    );
+    match r {
+        Ok(resp) => kprintln!(
+            "[rust-kernel] {label} irq_live=true nic_1ms_polls={spins} device_irqs={irqs} hlt_wakes={wakes} over {us} us: HTTP GET {path} ({} bytes), CPU halted between polls",
+            resp.len()
+        ),
+        Err(e) => kprintln!(
+            "[rust-kernel] {label} irq_live=true FAILED: interrupt-driven HTTP GET {path}: {e} (device_irqs={irqs} hlt_wakes={wakes} nic_1ms_polls={spins} over {us} us)"
+        ),
+    }
 }
 
 /// AWS ENA external exchange: DHCP lease from the VPC, then a real TCP/HTTP GET to the
@@ -318,6 +378,19 @@ fn ena_external_http_test(nic: &mut smol_net::EnaNic) {
             ),
         }
     }
+    // Interrupt-driven completions: the same IMDS GET, but between polls the
+    // CPU halts and only ENA MSI-X (or a deliberately slow tick) wakes it.
+    let live = nic.hw_mut().enable_irq();
+    nic_irq_get_probe(
+        "ENA",
+        live,
+        nic,
+        mac,
+        cfg,
+        ([169, 254, 169, 254], 80),
+        "169.254.169.254",
+        "/latest/meta-data/instance-id",
+    );
     // Internet-routed exchange (beyond link-local IMDS): resolve a public AWS
     // endpoint through the VPC resolver, then GET it via the VPC gateway. The
     // body echoes our public source IP, cross-checked against IMDS.

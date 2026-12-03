@@ -50,6 +50,9 @@ idle=$(grep -o 'NET idle: .*' "$LOG" | head -1 || true)
 [[ -n "$idle" ]] || { echo "FAIL: no idle-socket measurement" >&2; exit 1; }
 echo "$idle"
 if [[ "$NIC_MODEL" == e1000e ]]; then
+  # Kernel-side interrupt-driven GET (CPU halted between polls; the same
+  # marker shape the metal launcher checks for ENA).
+  grep -aq 'e1000 irq_live=true nic_1ms_polls=0 device_irqs=[1-9]' "$LOG" || { echo "FAIL: no interrupt-driven e1000 GET marker" >&2; grep -a 'irq_live' "$LOG" >&2; exit 1; }
   # Polling disabled: the NIC is interrupt-driven, waiters got no 1 ms poll
   # deadline, and CPU 0 halted (wakeups bounded by the 4 ms tick, not 1 ms).
   [[ "$idle" == *"irq_live=true"* ]] || { echo "FAIL: NIC MSI not live" >&2; exit 1; }
