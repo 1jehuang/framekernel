@@ -260,6 +260,14 @@ mod x86_64 {
             crate::phys::DIRECT_MAP_BASE,
             if high { "dropped" } else { "kept (BIOS entry)" }
         );
+        let pcid = enable_pcid(true);
+        crate::kprintln!(
+            "[rust-kernel] PCID: {} (cpuid.1:ecx.pcid={} invpcid={} cr3[11:0]={:#x})",
+            if pcid { "on (per-root NOFLUSH CR3 switches)" } else { "off" },
+            core::arch::x86_64::__cpuid(1).ecx >> 17 & 1,
+            core::arch::x86_64::__cpuid_count(7, 0).ebx >> 10 & 1,
+            raw_cr3() & 0xfff
+        );
         crate::boottime::mark(crate::boottime::Phase::Paging);
         new_frame.addr
     }
@@ -523,6 +531,8 @@ mod x86_64 {
             }
             mm::dealloc_frame(PhysFrame::from_raw(table));
         }
+        // Every CPU dropped all PCIDs' entries above: the PCID may be reused.
+        pcid::TABLE.release(root);
         // Slots 0..256 are user space (the kernel lives only in 256..511).
         for slot in 0..256 {
             // SAFETY: `root` is an inactive PML4 frame created by `create_user_pml4`.
@@ -851,15 +861,67 @@ mod x86_64 {
                 *dst.add(i) = super::user_root_entry(i, *src.add(i));
             }
         }
+        // A fresh frame cannot still own a PCID: `destroy_user_pml4` releases
+        // it before freeing the root, and leaked roots are never reissued.
+        pcid::TABLE.assign(new_frame.addr);
         Some(new_frame.addr)
     }
 
-    /// Switch the active CPU address space to `pml4_phys` (flushes non-global TLB).
+    /// Switch the active CPU address space to `pml4_phys`. A root with an
+    /// assigned PCID is loaded with NOFLUSH (see `pcid` for why its cached
+    /// entries are current); any other root flushes PCID 0's entries.
     pub fn switch_pml4(pml4_phys: u64) {
-        // SAFETY: `pml4_phys` is a valid 4 KiB-aligned PML4 frame sharing kernel PML4[0].
+        let root = pml4_phys & ADDR_MASK;
+        let on = pcide();
+        let p = if on { pcid::TABLE.lookup(root).unwrap_or(0) } else { 0 };
+        // SAFETY: `root` is a valid 4 KiB-aligned PML4 frame sharing the
+        // kernel half; PCID bits and NOFLUSH are set only with CR4.PCIDE=1
+        // and p <= MAX_KPCID.
         unsafe {
-            write_cr3(pml4_phys & ADDR_MASK);
+            write_cr3(pcid::cr3_value(root, p, on));
         }
+    }
+
+    const CR4_PCIDE: u64 = 1 << 17;
+    static PCID_WANTED: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    #[inline]
+    fn read_cr4() -> u64 {
+        let v: u64;
+        // SAFETY: reading CR4 in ring 0 is always valid.
+        unsafe { asm!("mov {}, cr4", out(reg) v, options(nomem, nostack, preserves_flags)) };
+        v
+    }
+
+    /// Live CR4.PCIDE on this CPU.
+    #[inline]
+    pub(super) fn pcide() -> bool {
+        read_cr4() & CR4_PCIDE != 0
+    }
+
+    /// Set CR4.PCIDE if the CPU has PCID (CPUID.1:ECX[17]) and CR3[11:0]=0
+    /// (else MOV CR4 #GPs). `bsp` decides for all CPUs; APs follow it.
+    pub(crate) fn enable_pcid(bsp: bool) -> bool {
+        use core::sync::atomic::Ordering;
+        if bsp {
+            let ecx = core::arch::x86_64::__cpuid(1).ecx;
+            let off = option_env!("RK_NO_PCID").is_some();
+            PCID_WANTED.store(ecx & (1 << 17) != 0 && !off, Ordering::Release);
+        }
+        if !PCID_WANTED.load(Ordering::Acquire) || raw_cr3() & 0xfff != 0 {
+            return pcide();
+        }
+        let cr4 = read_cr4();
+        if cr4 & CR4_PCIDE == 0 {
+            // SAFETY: ring 0, long mode, PCID supported, CR3[11:0] = 0 (checked
+            // above), so setting PCIDE cannot #GP. Existing TLB entries are
+            // all tagged PCID 0, which is the current PCID.
+            unsafe {
+                asm!("mov cr4, {}", in(reg) cr4 | CR4_PCIDE, options(nostack, preserves_flags))
+            };
+        }
+        true
     }
 
     pub(super) struct Hardware;
@@ -1163,6 +1225,13 @@ pub const fn user_root_entry(i: usize, k: u64) -> u64 {
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 pub(crate) fn ap_enable_nxe() {
     x86_64::enable_nxe();
+}
+
+/// AP: adopt the BSP's CR4.PCIDE decision (no-op until the BSP decided or
+/// while this CPU's CR3 carries low bits). Idempotent; returns PCIDE.
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+pub(crate) fn ap_enable_pcid() -> bool {
+    x86_64::enable_pcid(false)
 }
 
 /// Switch the active address space (`CR3`) to `pml4_phys`.
@@ -2852,5 +2921,149 @@ mod fork_tests {
         m.remaining = 100;
         assert!(clone_tree(&mut m, root).is_err());
         assert_eq!(before, m.pages);
+    }
+}
+
+/// PCID assignment for user roots (KPTI/PCID milestone).
+///
+/// Each root from `create_user_pml4` owns one kernel PCID `k` in
+/// `1..=MAX_KPCID`; its KPTI user partner is `k | tlb::KPTI_USER_PCID_BIT`
+/// (<= 0xfff, see tlb `prove_local_dual_covers_kpti_pair`). Every other root
+/// (kernel root, serialized-fork child) uses PCID 0 and is always loaded
+/// without NOFLUSH, so it never reuses stale entries.
+///
+/// NOFLUSH soundness: a root's PCID entries go stale only through (1) changes
+/// to that root, which happen only while it is active and are shot down on
+/// every CPU that ever loaded a user root with an all-PCID responder flush,
+/// or (2) PCID reuse, which happens only after `destroy_user_pml4`'s
+/// acknowledged all-PCID `flush_all_cpus_scoped` (`release` is called after
+/// it; a failed shootdown leaks the root and keeps its PCID).
+pub mod pcid {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Highest kernel PCID (bit 11 is the KPTI user partner bit).
+    pub const MAX_KPCID: u16 = crate::tlb::KPTI_USER_PCID_BIT - 1;
+    const SLOTS: usize = MAX_KPCID as usize + 1;
+
+    /// Open-addressed table: slot `p` (1..SLOTS) holds the root owning PCID `p`.
+    pub struct Table {
+        roots: [AtomicU64; SLOTS],
+    }
+
+    impl Table {
+        pub const fn new() -> Self {
+            Self {
+                roots: [const { AtomicU64::new(0) }; SLOTS],
+            }
+        }
+
+        fn home(root: u64) -> usize {
+            1 + ((root >> 12) as usize).wrapping_mul(0x9E37_79B1) % (SLOTS - 1)
+        }
+
+        /// Probe order from `root`'s home slot over 1..SLOTS.
+        fn probe(root: u64) -> impl Iterator<Item = usize> {
+            let h = Self::home(root);
+            (0..SLOTS - 1).map(move |i| 1 + (h - 1 + i) % (SLOTS - 1))
+        }
+
+        /// Give `root` a PCID (0 when all are taken: always-flush fallback).
+        pub fn assign(&self, root: u64) -> u16 {
+            if root == 0 {
+                return 0;
+            }
+            if let Some(p) = self.lookup(root) {
+                return p;
+            }
+            for s in Self::probe(root) {
+                if self.roots[s]
+                    .compare_exchange(0, root, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return s as u16;
+                }
+            }
+            0
+        }
+
+        /// PCID of `root`, if assigned.
+        #[inline]
+        pub fn lookup(&self, root: u64) -> Option<u16> {
+            if root == 0 {
+                return None;
+            }
+            Self::probe(root)
+                .find(|&s| self.roots[s].load(Ordering::Acquire) == root)
+                .map(|s| s as u16)
+        }
+
+        /// Free `root`'s PCID. Caller: after an acknowledged all-PCID flush.
+        pub fn release(&self, root: u64) {
+            if let Some(p) = self.lookup(root) {
+                let _ = self.roots[p as usize].compare_exchange(
+                    root,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
+        }
+    }
+
+    pub static TABLE: Table = Table::new();
+
+    /// CR3 NOFLUSH bit (only legal with CR4.PCIDE=1).
+    pub const CR3_NOFLUSH: u64 = 1 << 63;
+
+    /// CR3 value loading `root` (4 KiB-aligned) with PCID `p`.
+    #[inline]
+    pub const fn cr3_value(root: u64, p: u16, pcide: bool) -> u64 {
+        if !pcide || p == 0 {
+            root
+        } else {
+            root | p as u64 | CR3_NOFLUSH
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        extern crate std;
+
+        #[test]
+        fn assign_lookup_release_reuse() {
+            let t = std::boxed::Box::new(Table::new());
+            let a = t.assign(0x1000);
+            let b = t.assign(0x2000);
+            assert!(a >= 1 && a <= MAX_KPCID && b >= 1 && b <= MAX_KPCID && a != b);
+            assert_eq!(t.assign(0x1000), a);
+            assert_eq!(t.lookup(0x2000), Some(b));
+            assert_eq!(t.lookup(0x3000), None);
+            t.release(0x1000);
+            assert_eq!(t.lookup(0x1000), None);
+            assert_eq!(t.lookup(0x2000), Some(b), "release keeps others findable");
+            assert_eq!(t.assign(0), 0);
+        }
+
+        #[test]
+        fn exhaustion_falls_back_to_zero_and_partners_fit() {
+            let t = std::boxed::Box::new(Table::new());
+            let mut seen = std::collections::HashSet::new();
+            for i in 1..=MAX_KPCID as u64 {
+                let p = t.assign(i << 12);
+                assert!(p != 0 && seen.insert(p));
+                assert!(p | crate::tlb::KPTI_USER_PCID_BIT <= 0xfff);
+            }
+            assert_eq!(t.assign(0xdead_0000), 0);
+            t.release(5 << 12);
+            assert_ne!(t.assign(0xdead_0000), 0);
+        }
+
+        #[test]
+        fn cr3_values() {
+            assert_eq!(cr3_value(0x5000, 7, false), 0x5000);
+            assert_eq!(cr3_value(0x5000, 0, true), 0x5000);
+            assert_eq!(cr3_value(0x5000, 7, true), 0x5007 | CR3_NOFLUSH);
+        }
     }
 }
