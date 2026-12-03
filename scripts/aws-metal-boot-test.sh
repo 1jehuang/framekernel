@@ -178,13 +178,16 @@ for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
     echo "----------------------------------------------------------------"
     echo "$OUT" | grep -E "\[rust-kernel\]|\[ring3\]|\[usertest\]|\[std-musl\]|\[bench\]|ENA" | tail -n 35
     echo "----------------------------------------------------------------"
-    echo "$OUT" | grep -a "ENA" || true
-    if echo "$OUT" | grep -q "ENA NET ok: external HTTP GET /latest/meta-data/instance-id status=\"HTTP/1.0 200 OK\".*body=\"$INSTANCE_ID\""; then
+    # ENA lines print early and can scroll out of the 64 KiB window on long
+    # workload-bench runs, so check the accumulated log.
+    ALL="/tmp/rk-console-$INSTANCE_ID.all.log"
+    grep -a "ENA" "$ALL" | awk '!s[$0]++' || true
+    if grep -aq "ENA NET ok: external HTTP GET /latest/meta-data/instance-id status=\"HTTP/1.0 200 OK\".*body=\"$INSTANCE_ID\"" "$ALL"; then
       echo "[aws-metal] ENA external TCP/HTTP verified: kernel fetched its own instance-id $INSTANCE_ID from IMDS"
     elif [[ "${REQUIRE_ENA_HTTP:-0}" == 1 ]]; then
       echo "[aws-metal] FAILED: ENA external HTTP exchange not verified" >&2; exit 1
     fi
-    if echo "$OUT" | grep -q 'ENA NET ok: internet HTTP GET http://checkip.amazonaws.com/ .*matches_imds_public_ip=true'; then
+    if grep -aq 'ENA NET ok: internet HTTP GET http://checkip.amazonaws.com/ .*matches_imds_public_ip=true' "$ALL"; then
       echo "[aws-metal] ENA internet TCP/HTTP verified: DNS + GET checkip.amazonaws.com via VPC gateway echoed the instance public IP"
     elif [[ "${REQUIRE_ENA_HTTP:-0}" == 1 ]]; then
       echo "[aws-metal] FAILED: ENA internet-routed HTTP exchange not verified" >&2; exit 1
