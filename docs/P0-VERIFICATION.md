@@ -647,13 +647,27 @@ through a present U=1 (and W=1 for writes) leaf and every other access is a
 recovered `-EFAULT` with an exact prefix. Its `kani::cover!` shows the invariant
 is load-bearing: at CPL0 without SMAP a supervisor-only leaf does not fault, so a
 U-bit downgrade would be a silent copy. All production mapping paths (mmap,
-mprotect, brk, ELF, vDSO, demand/CoW faults) use `PageFlags::USER_*`, but
-`checked_leaf_4k` does not enforce it (selftests deliberately map KERNEL_RW in
-the user range). Open: enforce/prove that invariant in `paging`, SMAP, QEMU SMP
-raced-unmap injection, and write-fault-in of present read-only pages in
-`fault_in_range` (it only resolves not-present pages, so a present RO leaf in a
-writable VMA would return EFAULT rather than break CoW). Also noted: PROT_NONE is
-mapped readable (`USER_RO`), a Linux ABI deviation outside P0.4.
+mprotect, brk, ELF, vDSO, demand/CoW faults) use `PageFlags::USER_*`, and since
+adf9ab8 `checked_leaf_4k` rejects any non-USER leaf below the canonical hole
+(Kani `prove_leaf_admission_exact_contract`; QEMU selftest asserts the mapper
+refuses KERNEL_RW there). Since 207131e/91e539e the kernel sets CR4.SMEP/SMAP
+when CPUID reports them, wraps only the two copy calls in STAC/CLAC, and CLACs on
+every interrupt/exception entry (interrupt gates keep the interrupted AC). The
+QEMU selftest probes a supervisor load from a present USER page outside the
+window and requires a recovered fault (`smap=on, stray user read faulted` on the
+cloud KVM host, Xeon 6975P-C). Without SMAP the probe is reported `unsupported`
+and the paging invariant remains the only defence.
+
+CoW: there is no lazy CoW today (fork copies private pages eagerly; writing a
+shared CAS page breaks it at mprotect/fault-in time), so a present RO leaf in a
+writable VMA does not arise. `syscall_accept` checks read() into an mprotect'd
+private file page and a fork-inherited buffer. If lazy CoW lands,
+`fault_in_range` must handle write faults on present RO leaves.
+
+PROT_NONE (1e8563e): the VMA has no present bit, faults and usercopy are denied,
+and snapshot restore never maps it RX. Known gap: mprotect(PROT_NONE) over pages
+that are already present leaves them readable (`USER_RO`), because there is no
+not-present PTE encoding yet. Open: QEMU SMP raced-unmap injection.
 
 **Required evidence:** implementation-connected usercopy/fixup proofs plus QEMU
 fault injection for absent, protected, supervisor-only, cross-page and raced
