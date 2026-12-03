@@ -2823,6 +2823,37 @@ impl ProcessContext {
         base as i64
     }
 
+    /// Is every page of `[start, end)` part of this address space (Linux:
+    /// covered by VMAs)? rk keeps no VMA for eagerly mapped ELF pages, so a
+    /// present leaf, the brk heap and the stack window count too. VMA, heap
+    /// and stack spans are skipped whole, so huge reservations stay O(VMAs).
+    fn range_is_mapped(&self, start: u64, end: u64) -> bool {
+        let mut p = start;
+        while p < end {
+            let span_end = self
+                .vmas
+                .iter()
+                .find(|v| v.start <= p && p < v.end)
+                .map(|v| v.end)
+                .or_else(|| {
+                    (USER_BRK_BASE..self.brk_cur)
+                        .contains(&p)
+                        .then_some(self.brk_cur)
+                })
+                .or_else(|| {
+                    (STACK_GROWTH.start..crate::elf::USER_STACK_TOP)
+                        .contains(&p)
+                        .then_some(crate::elf::USER_STACK_TOP)
+                });
+            match span_end {
+                Some(e) => p = e.next_multiple_of(PAGE_SIZE),
+                None if paging::translate(p).is_some() => p += PAGE_SIZE,
+                None => return false,
+            }
+        }
+        true
+    }
+
     fn sys_mprotect(&mut self, addr: u64, len: u64, prot: u64) -> i64 {
         const PROT_WRITE: u64 = 0x2;
         const PROT_EXEC: u64 = 0x4;
@@ -2837,6 +2868,13 @@ impl ProcessContext {
         }
         if len == 0 {
             return 0;
+        }
+        // Linux `do_mprotect_pkey`: ENOMEM if any page of the range is not
+        // mapped (no VMA, no leaf, outside the brk heap and stack window).
+        let first = addr;
+        let last = (addr.saturating_add(len).saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
+        if !self.range_is_mapped(first, last) {
+            return -ENOMEM;
         }
         #[cfg(feature = "jcode-workload")]
         if addr < crate::elf::USER_STACK_TOP
@@ -7919,6 +7957,30 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mprotect's Linux ENOMEM rule: every page must be mapped (VMA, brk
+    /// heap or stack window); a hole anywhere in the range fails.
+    #[test]
+    fn mprotect_range_must_be_fully_mapped() {
+        let mut p = ProcessContext::new(9, CowVfs::new(4096));
+        let b = USER_MMAP_BASE;
+        p.vmas.push(Vma {
+            start: b,
+            end: b + 2 * PAGE_SIZE,
+            flags: PageFlags::USER_RW,
+            file_data: None,
+            file_off: 0,
+            file_path: None,
+        });
+        assert!(p.range_is_mapped(b, b + 2 * PAGE_SIZE));
+        assert!(!p.range_is_mapped(b, b + 3 * PAGE_SIZE));
+        assert!(!p.range_is_mapped(b + 4 * PAGE_SIZE, b + 5 * PAGE_SIZE));
+        p.brk_cur = USER_BRK_BASE + 3 * PAGE_SIZE;
+        assert!(p.range_is_mapped(USER_BRK_BASE, USER_BRK_BASE + 3 * PAGE_SIZE));
+        assert!(!p.range_is_mapped(USER_BRK_BASE, USER_BRK_BASE + 4 * PAGE_SIZE));
+        let top = crate::elf::USER_STACK_TOP;
+        assert!(p.range_is_mapped(top - 4 * PAGE_SIZE, top));
+    }
 
     #[test]
     fn memory_max_parses_like_linux() {
