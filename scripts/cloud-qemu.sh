@@ -256,7 +256,18 @@ set +e
 # --rust VER / JOB_RUST=VER: per-job toolchain (cached on the runner); the
 # image's pinned toolchain is only the default.
 WRAP=(); [[ -n "${JOB_RUST:-}" ]] && WRAP=(scripts/cloud-rust-wrap.sh "$JOB_RUST")
-"${RS[@]}" ubuntu@"$ip" RK_IMAGE="${RK_IMAGE:-rk-arch}" KANI_JOBS="${KANI_JOBS:-}" BIOS_FEATURES="${BIOS_FEATURES:-}" AWS_METAL_TYPE="${AWS_METAL_TYPE:-}" RELEASE="${RELEASE:-}" bash /usr/local/bin/rk-job "$JOB" "$SHA" "$DIRTY" "${WRAP[@]}" "$@"
+# Bench knobs set by the caller must reach the job (they were silently dropped:
+# FORKRSS_N=30 ran at the default). Allowlist: SAMPLES, N, *_N, *_SAMPLES,
+# *_SIZES, *_BENCH, *_ITERS, *_RSS_MB, *_REPEATS. Passed as `env K=V` in front of
+# the job argv, so it works with any rk-job version already baked into a runner.
+FWD=()
+while IFS= read -r k; do
+  [[ "$k" =~ ^(SAMPLES|N|[A-Z][A-Z0-9_]*_(N|SAMPLES|SIZES|BENCH|ITERS|RSS_MB|REPEATS))$ ]] || continue
+  [[ "${!k}" =~ ^[A-Za-z0-9_.,:\ =-]*$ ]] || { log "refusing to forward $k: unsafe value"; exit 2; }
+  FWD+=("$k=${!k}")
+done < <(compgen -e | sort)
+(( ${#FWD[@]} )) && { log "forwarding env: ${FWD[*]}"; WRAP=(env "${FWD[@]}" "${WRAP[@]}"); }
+"${RS[@]}" ubuntu@"$ip" RK_IMAGE="${RK_IMAGE:-rk-arch}" KANI_JOBS="${KANI_JOBS:-}" BIOS_FEATURES="${BIOS_FEATURES:-}" AWS_METAL_TYPE="${AWS_METAL_TYPE:-}" RELEASE="${RELEASE:-}" bash /usr/local/bin/rk-job "$JOB" "$SHA" "$DIRTY" "${WRAP[@]@Q}" "$@"
 rc=$?
 set -e
 # Mark the job finished for rk-prune.sh (also covers runners whose rk-job predates it).

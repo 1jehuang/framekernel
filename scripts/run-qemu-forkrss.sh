@@ -14,6 +14,10 @@ mkdir -p "$RUN_DIR"
 export RUSTC_ROOTFS_STAGE="$RUN_DIR/rootfs"
 export RUSTC_ROOTFS_ARCHIVE="$RUN_DIR/rootfs.tar"
 XFAIL="$ROOT/scripts/ltp-expected-failures.txt"
+# Effective n goes to fork_rss as argv "n=<runs>" (binary default 15).
+FORKRSS_N="${FORKRSS_N:-15}" FORKRSS_SIZES="${FORKRSS_SIZES:-64 512 2048}"
+[[ "$FORKRSS_N" =~ ^[0-9]+$ ]] && (( FORKRSS_N >= 1 && FORKRSS_N <= 1000 )) || { echo "[forkrss-qemu] FORKRSS_N=$FORKRSS_N out of range 1..1000" >&2; exit 2; }
+echo "[forkrss-qemu] effective n=$FORKRSS_N sizes=$FORKRSS_SIZES"
 
 "$ROOT/scripts/build-usertests.sh"
 "$ROOT/scripts/build-rustc-rootfs.sh"
@@ -22,7 +26,7 @@ gcc -O2 -Wall -Werror -Wno-stringop-overflow -Wno-array-bounds -Wno-nonnull -sta
   "$ROOT/crates/usertest/fork_rss.c" -o "$RUSTC_ROOTFS_STAGE/bin/fork_rss"
 
 # FORKRSS_N=<runs> overrides the per-size sample count (default 15).
-printf '%s\n' /workspace /bin/fork_rss ${FORKRSS_N:+n=$FORKRSS_N} 64 512 2048 \
+printf '%s\n' /workspace /bin/fork_rss "n=$FORKRSS_N" $FORKRSS_SIZES \
   > "$RUSTC_ROOTFS_STAGE/workspace/acceptance.d/05-forkrss.run"
 # Isolate the gate from unrelated boot acceptance: drop the optional fixture
 # binaries lib.rs runs only when present, and every other scripted workload.
@@ -65,3 +69,6 @@ echo "QEMU exit $rc (serial: $SERIAL_LOG)"
 [[ -n "${JOB_OUT:-}" ]] && cp "$RUN_DIR/forkrss.txt" "$SERIAL_LOG" "$JOB_OUT/" 2>/dev/null || true
 grep -a -E 'panic|PANIC|scripted workload|FORKRSS' "$SERIAL_LOG" | tail -8 || true
 [[ $(grep -c 'rt_us=' "$RUN_DIR/forkrss.txt") -ge 3 ]] || { echo "forkrss: incomplete" >&2; exit 1; }
+# Fail loudly if the guest ran a different n than requested.
+bad=$(grep -E '^FORKRSS mb=' "$RUN_DIR/forkrss.txt" | grep -v " n=$FORKRSS_N\$" || true)
+[[ -z "$bad" ]] || { echo "[forkrss-qemu] FAIL: requested n=$FORKRSS_N, guest reported: $bad" >&2; exit 1; }
