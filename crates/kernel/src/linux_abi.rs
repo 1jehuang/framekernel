@@ -324,7 +324,7 @@ impl ProcessContext {
             0x5421 => {
                 // FIONBIO
                 let mut enabled = [0; 4];
-                if let Err(e) = uaccess::copy_from_user(argument, &mut enabled) {
+                if let Err(e) = self.copy_in(argument, &mut enabled) {
                     return e;
                 }
                 self.set_pipe_nonblocking(fd, i32::from_le_bytes(enabled) != 0)
@@ -337,7 +337,7 @@ impl ProcessContext {
                     FdEntry::PipeRead(pipe) | FdEntry::PipeWrite(pipe) => pipe.lock().data.len(),
                     _ => return -ENOTTY,
                 };
-                uaccess::copy_to_user(
+                self.copy_out(
                     argument,
                     &(size.min(i32::MAX as usize) as i32).to_le_bytes(),
                 )
@@ -398,13 +398,13 @@ impl ProcessContext {
                 return -EFAULT;
             };
             let mut pollfd = [0; 8];
-            if let Err(e) = uaccess::copy_from_user(address, &mut pollfd) {
+            if let Err(e) = self.copy_in(address, &mut pollfd) {
                 return e;
             }
             let fd = i32::from_le_bytes(pollfd[..4].try_into().unwrap());
             let events = u16::from_le_bytes(pollfd[4..6].try_into().unwrap());
             let revents = self.poll_revents(fd, events);
-            if let Err(e) = uaccess::copy_to_user(address + 6, &revents.to_le_bytes()) {
+            if let Err(e) = self.copy_out(address + 6, &revents.to_le_bytes()) {
                 return e;
             }
             ready += i64::from(revents != 0);
@@ -724,12 +724,20 @@ impl ProcessContext {
         if end > buf.len() {
             buf.resize(end);
         }
-        if let Err(e) = buf.try_for_each_mut(offset, end, |o, dst| {
-            uaccess::copy_from_user(user_ptr + o as u64, dst)
-        }) {
-            // Never leave a zero-filled extension behind a failed write.
-            buf.truncate(old_len);
-            return Err(e);
+        let copy = |buf: &mut crate::wbuf::ChunkBuf| -> Result<(), i64> {
+            buf.try_for_each_mut(offset, end, |o, dst| {
+                uaccess::copy_from_user(user_ptr + o as u64, dst)
+            })
+        };
+        if copy(buf).is_err() {
+            // Demand-fault the source and retry once (see `copy_in`).
+            self.fault_in_range(user_ptr, len);
+            let (_, buf) = self.wbuf.as_mut().ok_or(-EBADF)?;
+            if let Err(e) = copy(buf) {
+                // Never leave a zero-filled extension behind a failed write.
+                buf.truncate(old_len);
+                return Err(e);
+            }
         }
         crate::stats::add(crate::stats::Ctr::WriteBytes, len as u64);
         Ok(end)
@@ -970,8 +978,7 @@ impl ProcessContext {
             if n == 0 {
                 return 0;
             }
-            self.fault_in_range(buf_ptr, n);
-            if let Err(e) = uaccess::copy_to_user(buf_ptr, &data[start..start + n]) {
+            if let Err(e) = self.copy_out(buf_ptr, &data[start..start + n]) {
                 return e;
             }
             if let Some(Some(FdEntry::File { offset, .. })) = self.fds.get_mut(fd as usize) {
@@ -983,8 +990,7 @@ impl ProcessContext {
         let mut kbuf = alloc::vec![0u8; len];
         match self.read_fd(fd as usize, &mut kbuf) {
             Ok(n) => {
-                self.fault_in_range(buf_ptr, n);
-                if let Err(e) = uaccess::copy_to_user(buf_ptr, &kbuf[..n]) {
+                if let Err(e) = self.copy_out(buf_ptr, &kbuf[..n]) {
                     return e;
                 }
                 n as i64
@@ -1005,7 +1011,6 @@ impl ProcessContext {
             4096
         };
         let len = (count as usize).min(cap);
-        self.fault_in_range(buf_ptr, len);
         if let Some(Some(FdEntry::File {
             path,
             offset,
@@ -1026,7 +1031,7 @@ impl ProcessContext {
             };
         }
         let mut kbuf = alloc::vec![0u8; len];
-        if let Err(e) = uaccess::copy_from_user(buf_ptr, &mut kbuf) {
+        if let Err(e) = self.copy_in(buf_ptr, &mut kbuf) {
             return e;
         }
         self.write_fd(fd as usize, &kbuf)
@@ -1082,7 +1087,7 @@ impl ProcessContext {
             let start = i * 65;
             uts[start..start + f.len()].copy_from_slice(f);
         }
-        uaccess::copy_to_user(buf_ptr, &uts)
+        self.copy_out(buf_ptr, &uts)
             .map(|()| 0)
             .unwrap_or_else(|e| e)
     }
@@ -1107,50 +1112,40 @@ impl ProcessContext {
         )
         .is_ok()
     }
+    /// Fault in every not-present page of `[addr, addr+len)` through the
+    /// regular #PF resolution path. Stops at the first unresolvable page.
     fn fault_in_range(&self, addr: u64, len: usize) {
         if len == 0 || !uaccess::is_valid_user_range(addr, len) {
             return;
         }
-        let start = addr & !(PAGE_SIZE - 1);
         let end = (addr
             .saturating_add(len as u64)
             .saturating_add(PAGE_SIZE - 1))
             & !(PAGE_SIZE - 1);
-        let mut page = start;
+        let mut page = addr & !(PAGE_SIZE - 1);
         while page < end {
-            if paging::translate(page).is_none() {
-                if let Some(vma) = self
-                    .vmas
-                    .iter()
-                    .rev()
-                    .find(|v| page >= v.start && page < v.end)
-                {
-                    if self.isolated_fork_child() {
-                        if !Self::private_fork_fault(page, vma) {
-                            return;
-                        }
-                        page += PAGE_SIZE;
-                        continue;
-                    }
-                    if let Some(frame) = mm::alloc_frame() {
-                        mm::zero_frame(&frame);
-                        if let Some(ref data) = vma.file_data {
-                            let file_pos = (vma.file_off + (page - vma.start)) as usize;
-                            if file_pos < data.len() {
-                                let copy_len = (data.len() - file_pos).min(PAGE_SIZE as usize);
-                                let _ = mm::write_frame(
-                                    &frame,
-                                    0,
-                                    &data[file_pos..file_pos + copy_len],
-                                );
-                            }
-                        }
-                        let _ = paging::map_4k(page, frame, vma.flags);
-                    }
-                }
+            if paging::translate(page).is_none() && !resolve_fault(self, page, false).0 {
+                return;
             }
             page += PAGE_SIZE;
         }
+    }
+
+    /// `copy_from_user` that demand-faults unmapped pages (as Linux does for
+    /// a kernel-mode fault in uaccess) and retries once before `EFAULT`.
+    fn copy_in(&self, user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
+        uaccess::copy_from_user(user_ptr, dst).or_else(|_| {
+            self.fault_in_range(user_ptr, dst.len());
+            uaccess::copy_from_user(user_ptr, dst)
+        })
+    }
+
+    /// `copy_to_user` with the same demand-fault retry as `copy_in`.
+    fn copy_out(&self, user_ptr: u64, src: &[u8]) -> Result<(), i64> {
+        uaccess::copy_to_user(user_ptr, src).or_else(|_| {
+            self.fault_in_range(user_ptr, src.len());
+            uaccess::copy_to_user(user_ptr, src)
+        })
     }
 
     fn sys_getcwd(&self, buf_ptr: u64, size: usize) -> i64 {
@@ -1161,8 +1156,7 @@ impl ProcessContext {
         let mut out = Vec::with_capacity(bytes.len() + 1);
         out.extend_from_slice(bytes);
         out.push(0);
-        self.fault_in_range(buf_ptr, out.len());
-        uaccess::copy_to_user(buf_ptr, &out)
+        self.copy_out(buf_ptr, &out)
             .map(|()| buf_ptr as i64)
             .unwrap_or_else(|e| e)
     }
@@ -1252,7 +1246,7 @@ impl ProcessContext {
         let mut bytes = [0u8; 8];
         bytes[0..4].copy_from_slice(&(rfd as i32).to_le_bytes());
         bytes[4..8].copy_from_slice(&(wfd as i32).to_le_bytes());
-        if let Err(e) = uaccess::copy_to_user(fds_ptr, &bytes) {
+        if let Err(e) = self.copy_out(fds_ptr, &bytes) {
             let _ = self.close_fd(rfd);
             let _ = self.close_fd(wfd);
             return e;
@@ -1516,8 +1510,9 @@ impl ProcessContext {
             }
             // Untouched anonymous pages read as zero, as the new mapping does.
             if paging::translate(src).is_some() {
-                if let Err(e) = uaccess::copy_from_user(src, &mut page)
-                    .and_then(|_| uaccess::copy_to_user(new + off, &page))
+                if let Err(e) = self
+                    .copy_in(src, &mut page)
+                    .and_then(|_| self.copy_out(new + off, &page))
                 {
                     let _ = self.sys_munmap(new, new_len);
                     return e;
@@ -1575,7 +1570,7 @@ impl ProcessContext {
                 if in_vma {
                     paging::unmap_owned_range(p, 1, mm::dealloc_frame);
                 } else if paging::translate(p).is_some() {
-                    let _ = uaccess::copy_to_user(p, &[0u8; PAGE_SIZE as usize]);
+                    let _ = self.copy_out(p, &[0u8; PAGE_SIZE as usize]);
                 } else {
                     hole = true;
                 }
@@ -1592,7 +1587,7 @@ impl ProcessContext {
         let mut total = 0i64;
         for i in 0..count {
             let mut iov = [0u8; 16];
-            if let Err(e) = uaccess::copy_from_user(iov_ptr + (i as u64) * 16, &mut iov) {
+            if let Err(e) = self.copy_in(iov_ptr + (i as u64) * 16, &mut iov) {
                 return if total > 0 { total } else { e };
             }
             let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
@@ -1628,16 +1623,14 @@ impl ProcessContext {
         let mut ts = [0u8; 16];
         ts[0..8].copy_from_slice(&secs.to_le_bytes());
         ts[8..16].copy_from_slice(&nsec.to_le_bytes());
-        uaccess::copy_to_user(tp_ptr, &ts)
-            .map(|()| 0)
-            .unwrap_or_else(|e| e)
+        self.copy_out(tp_ptr, &ts).map(|()| 0).unwrap_or_else(|e| e)
     }
 
     /// `time(2)`: seconds from the same clock as `clock_gettime`.
     fn sys_time(&self, tloc: u64) -> i64 {
         let secs = (mono_ns() / 1_000_000_000) as i64;
         if tloc != 0 {
-            if let Err(e) = uaccess::copy_to_user(tloc, &secs.to_le_bytes()) {
+            if let Err(e) = self.copy_out(tloc, &secs.to_le_bytes()) {
                 return e;
             }
         }
@@ -1675,7 +1668,8 @@ impl ProcessContext {
         if path == "/proc/self/exe" {
             let target = self.exe.as_bytes();
             let n = target.len().min(bufsiz);
-            return uaccess::copy_to_user(buf_ptr, &target[..n])
+            return self
+                .copy_out(buf_ptr, &target[..n])
                 .map(|()| n as i64)
                 .unwrap_or_else(|e| e);
         }
@@ -1687,7 +1681,6 @@ impl ProcessContext {
     }
 
     fn sys_getdents64(&mut self, fd: usize, dirp: u64, count: usize) -> i64 {
-        self.fault_in_range(dirp, count);
         let Some(Some(FdEntry::File {
             path,
             offset,
@@ -1733,7 +1726,7 @@ impl ProcessContext {
         if out.is_empty() {
             return -EINVAL;
         }
-        if let Err(e) = uaccess::copy_to_user(dirp, &out) {
+        if let Err(e) = self.copy_out(dirp, &out) {
             return e;
         }
         self.fds[fd] = Some(FdEntry::File {
@@ -1748,7 +1741,7 @@ impl ProcessContext {
         let len = (count as usize).min(256);
         let mut kbuf = alloc::vec![0u8; len];
         self.rng.fill_bytes(&mut kbuf);
-        uaccess::copy_to_user(buf_ptr, &kbuf)
+        self.copy_out(buf_ptr, &kbuf)
             .map(|()| len as i64)
             .unwrap_or_else(|e| e)
     }
@@ -1769,7 +1762,7 @@ impl ProcessContext {
         match op & 0x7f {
             FUTEX_WAIT | FUTEX_WAIT_BITSET => {
                 let mut cur = [0u8; 4];
-                if let Err(e) = uaccess::copy_from_user(uaddr, &mut cur) {
+                if let Err(e) = self.copy_in(uaddr, &mut cur) {
                     return e;
                 }
                 let observed = u32::from_le_bytes(cur);
@@ -1845,7 +1838,7 @@ impl ProcessContext {
                 let mut ev = [0u8; 12];
                 ev[0..4].copy_from_slice(&revents.to_le_bytes());
                 ev[4..12].copy_from_slice(&(target_fd as u64).to_le_bytes());
-                if let Err(e) = uaccess::copy_to_user(events_ptr + (ready_count as u64) * 12, &ev) {
+                if let Err(e) = self.copy_out(events_ptr + (ready_count as u64) * 12, &ev) {
                     return e;
                 }
                 ready_count += 1;
@@ -1862,7 +1855,7 @@ impl ProcessContext {
         st[16..24].copy_from_slice(&65536u64.to_le_bytes());
         st[24..32].copy_from_slice(&65536u64.to_le_bytes());
         st[32..40].copy_from_slice(&65536u64.to_le_bytes());
-        uaccess::copy_to_user(buf_ptr, &st)
+        self.copy_out(buf_ptr, &st)
             .map(|()| 0)
             .unwrap_or_else(|e| e)
     }
@@ -1881,9 +1874,7 @@ impl ProcessContext {
 
     fn sys_zero_struct(&self, ptr: u64, len: usize) -> i64 {
         let buf = alloc::vec![0u8; len];
-        uaccess::copy_to_user(ptr, &buf)
-            .map(|()| 0)
-            .unwrap_or_else(|e| e)
+        self.copy_out(ptr, &buf).map(|()| 0).unwrap_or_else(|e| e)
     }
 
     fn sys_readv(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
@@ -1891,7 +1882,7 @@ impl ProcessContext {
         let mut total = 0i64;
         for i in 0..count {
             let mut iov = [0u8; 16];
-            if let Err(e) = uaccess::copy_from_user(iov_ptr + (i as u64) * 16, &mut iov) {
+            if let Err(e) = self.copy_in(iov_ptr + (i as u64) * 16, &mut iov) {
                 return if total > 0 { total } else { e };
             }
             let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
@@ -1940,7 +1931,7 @@ impl ProcessContext {
         let mut buf = [0u8; 16];
         buf[0..8].copy_from_slice(&cur.to_le_bytes());
         buf[8..16].copy_from_slice(&max.to_le_bytes());
-        uaccess::copy_to_user(rlim_ptr, &buf)
+        self.copy_out(rlim_ptr, &buf)
             .map(|()| 0)
             .unwrap_or_else(|e| e)
     }
@@ -1958,9 +1949,8 @@ impl ProcessContext {
         }
         let mut new = None;
         if new_ptr != 0 {
-            self.fault_in_range(new_ptr, 16);
             let mut buf = [0u8; 16];
-            if let Err(e) = uaccess::copy_from_user(new_ptr, &mut buf) {
+            if let Err(e) = self.copy_in(new_ptr, &mut buf) {
                 return e;
             }
             let cur = u64::from_le_bytes(buf[0..8].try_into().unwrap_or_default());
@@ -1991,7 +1981,7 @@ impl ProcessContext {
         }
         let mut ts = [0u8; 16];
         ts[8..16].copy_from_slice(&1_000i64.to_le_bytes()); // 1 us resolution
-        uaccess::copy_to_user(res_ptr, &ts)
+        self.copy_out(res_ptr, &ts)
             .map(|()| 0)
             .unwrap_or_else(|e| e)
     }
@@ -2042,7 +2032,6 @@ impl ProcessContext {
     }
 
     fn sys_statx(&self, dirfd: i64, path_ptr: u64, _flags: u64, statx_ptr: u64) -> i64 {
-        self.fault_in_range(statx_ptr, 256);
         let path = match Self::read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
@@ -2084,7 +2073,7 @@ impl ProcessContext {
         stx[32..40].copy_from_slice(&path_ino(&norm).to_le_bytes());
         stx[140..144].copy_from_slice(&1u32.to_le_bytes()); // stx_dev_minor (st_dev 1)
         stx[40..48].copy_from_slice(&len.to_le_bytes());
-        uaccess::copy_to_user(statx_ptr, &stx)
+        self.copy_out(statx_ptr, &stx)
             .map(|()| 0)
             .unwrap_or_else(|e| e)
     }
@@ -2112,7 +2101,6 @@ impl ProcessContext {
     }
 
     fn sys_newfstatat(&self, dirfd: i64, path_ptr: u64, stat_ptr: u64) -> i64 {
-        self.fault_in_range(stat_ptr, 144);
         let path = match Self::read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
@@ -2147,7 +2135,7 @@ impl ProcessContext {
             st[24..28].copy_from_slice(&mode.to_le_bytes());
             st[48..56].copy_from_slice(&(data.len() as i64).to_le_bytes());
         }
-        uaccess::copy_to_user(stat_ptr, &st)
+        self.copy_out(stat_ptr, &st)
             .map(|()| 0)
             .unwrap_or_else(|e| e)
     }
@@ -2167,7 +2155,6 @@ impl ProcessContext {
     }
 
     fn sys_fstat(&self, fd: usize, stat_ptr: u64) -> i64 {
-        self.fault_in_range(stat_ptr, 144);
         let Some(Some(entry)) = self.fds.get(fd) else {
             return -EBADF;
         };
@@ -2198,14 +2185,14 @@ impl ProcessContext {
                 st[24..28].copy_from_slice(&mode.to_le_bytes());
             }
         }
-        uaccess::copy_to_user(stat_ptr, &st)
+        self.copy_out(stat_ptr, &st)
             .map(|()| 0)
             .unwrap_or_else(|e| e)
     }
 
     fn sys_sched_getaffinity(&self, mask_ptr: u64) -> i64 {
         let mask: u64 = 1;
-        uaccess::copy_to_user(mask_ptr, &mask.to_le_bytes())
+        self.copy_out(mask_ptr, &mask.to_le_bytes())
             .map(|()| 8)
             .unwrap_or_else(|e| e)
     }
@@ -2251,8 +2238,7 @@ impl ProcessContext {
         let old = self.sigact[i];
         if act_ptr != 0 {
             let mut raw = [0u8; 32];
-            self.fault_in_range(act_ptr, raw.len());
-            if let Err(e) = uaccess::copy_from_user(act_ptr, &mut raw) {
+            if let Err(e) = self.copy_in(act_ptr, &mut raw) {
                 return e;
             }
             let mut act = SigAction::from_bytes(&raw);
@@ -2267,8 +2253,7 @@ impl ProcessContext {
             }
         }
         if oact_ptr != 0 {
-            self.fault_in_range(oact_ptr, old.to_bytes().len());
-            if let Err(e) = uaccess::copy_to_user(oact_ptr, &old.to_bytes()) {
+            if let Err(e) = self.copy_out(oact_ptr, &old.to_bytes()) {
                 return e;
             }
         }
@@ -2282,11 +2267,9 @@ impl ProcessContext {
             return -EINVAL;
         }
         let old = self.sig_blocked;
-        self.fault_in_range(set, 8);
-        self.fault_in_range(oset, 8);
         if set != 0 {
             let mut raw = [0u8; 8];
-            if let Err(e) = uaccess::copy_from_user(set, &mut raw) {
+            if let Err(e) = self.copy_in(set, &mut raw) {
                 return e;
             }
             let s = u64::from_le_bytes(raw);
@@ -2299,7 +2282,7 @@ impl ProcessContext {
             self.sig_blocked = new & !crate::signal::UNBLOCKABLE;
         }
         if oset != 0 {
-            if let Err(e) = uaccess::copy_to_user(oset, &old.to_le_bytes()) {
+            if let Err(e) = self.copy_out(oset, &old.to_le_bytes()) {
                 return e;
             }
         }
@@ -2312,7 +2295,7 @@ impl ProcessContext {
         };
         if wstatus_ptr != 0 {
             let wstatus = linux_wait_status(code);
-            if let Err(e) = uaccess::copy_to_user(wstatus_ptr, &wstatus.to_le_bytes()) {
+            if let Err(e) = self.copy_out(wstatus_ptr, &wstatus.to_le_bytes()) {
                 return e;
             }
         }
@@ -2366,7 +2349,7 @@ impl ProcessContext {
             si[8..12].copy_from_slice(&si_code.to_le_bytes());
             si[16..20].copy_from_slice(&(cpid as i32).to_le_bytes());
             si[24..28].copy_from_slice(&si_status.to_le_bytes());
-            if let Err(e) = uaccess::copy_to_user(infop, &si) {
+            if let Err(e) = self.copy_out(infop, &si) {
                 return e;
             }
         }
@@ -2461,7 +2444,7 @@ impl ProcessContext {
         match self.splice_file(in_fd, in_off, out_fd, None, count) {
             Ok((n, in_end, out_end)) => {
                 if off_ptr != 0 {
-                    if let Err(e) = uaccess::copy_to_user(off_ptr, &(in_end as i64).to_le_bytes()) {
+                    if let Err(e) = self.copy_out(off_ptr, &(in_end as i64).to_le_bytes()) {
                         return e;
                     }
                 } else {
@@ -2527,7 +2510,7 @@ impl ProcessContext {
             Ok((n, in_end, out_end)) => {
                 for (ptr, fd, end) in [(in_ptr, in_fd, in_end), (out_ptr, out_fd, out_end)] {
                     if ptr != 0 {
-                        if let Err(e) = uaccess::copy_to_user(ptr, &(end as i64).to_le_bytes()) {
+                        if let Err(e) = self.copy_out(ptr, &(end as i64).to_le_bytes()) {
                             return e;
                         }
                     } else {
@@ -2566,8 +2549,7 @@ impl ProcessContext {
             return 0;
         }
         let n = (count as usize).min(data.len() - off);
-        self.fault_in_range(buf_ptr, n);
-        uaccess::copy_to_user(buf_ptr, &data[off..off + n])
+        self.copy_out(buf_ptr, &data[off..off + n])
             .map(|()| n as i64)
             .unwrap_or_else(|e| e)
     }
@@ -2581,7 +2563,7 @@ impl ProcessContext {
         }
         let len = (count as usize).min(64 * 1024);
         let mut kbuf = alloc::vec![0u8; len];
-        if let Err(e) = uaccess::copy_from_user(buf_ptr, &mut kbuf) {
+        if let Err(e) = self.copy_in(buf_ptr, &mut kbuf) {
             return e;
         }
         match self.buffered_write(&path, offset as usize, &kbuf) {
@@ -2707,8 +2689,7 @@ impl ProcessContext {
         let mut bytes = [0; 8];
         bytes[..4].copy_from_slice(&(a as i32).to_le_bytes());
         bytes[4..].copy_from_slice(&(b as i32).to_le_bytes());
-        self.fault_in_range(ptr, 8);
-        if let Err(e) = uaccess::copy_to_user(ptr, &bytes) {
+        if let Err(e) = self.copy_out(ptr, &bytes) {
             let _ = self.close_fd(a);
             let _ = self.close_fd(b);
             return e;
@@ -2744,7 +2725,7 @@ impl ProcessContext {
         };
         let n = (len as usize).min(4096);
         let mut kbuf = alloc::vec![0u8; n];
-        if let Err(e) = uaccess::copy_from_user(buf_ptr, &mut kbuf) {
+        if let Err(e) = self.copy_in(buf_ptr, &mut kbuf) {
             return e;
         }
         n as i64
@@ -2762,8 +2743,7 @@ impl ProcessContext {
             };
             let copied = n.min(buf.len());
             if copied != 0 {
-                self.fault_in_range(buf_ptr, copied);
-                if let Err(e) = uaccess::copy_to_user(buf_ptr, &buf[..copied]) {
+                if let Err(e) = self.copy_out(buf_ptr, &buf[..copied]) {
                     return e;
                 }
             }
@@ -2912,6 +2892,14 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
     let Some(proc) = guard.as_ref() else {
         return (false, Fault::Failed);
     };
+    resolve_fault(proc, cr2, true)
+}
+
+/// Resolve a not-present fault at `cr2` from `proc`'s VMAs (demand zero,
+/// file pages, shared CAS cache, stack growth, fork CoW). Shared by the
+/// #PF hook and the syscall uaccess retry (which already holds the lock).
+fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::stats::Fault) {
+    use crate::stats::Fault;
     let Some(vma) = proc
         .vmas
         .iter()
@@ -2927,6 +2915,9 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
                 .then_some(&STACK_GROWTH)
         })
     else {
+        if !diag {
+            return (false, Fault::Failed);
+        }
         hal::kprintln!(
             "[pf-diag] pid={} exe={} cr2={:#x} no vma; nvmas={} mmap_next={:#x} brk={:#x}",
             proc.pid,
@@ -2951,7 +2942,7 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
     let page = cr2 & !(PAGE_SIZE - 1);
     if proc.isolated_fork_child() {
         let ok = ProcessContext::private_fork_fault(page, vma);
-        if !ok {
+        if !ok && diag {
             hal::kprintln!(
                 "[pf-diag] pid={} cr2={:#x} private fork fault failed vma={:#x}-{:#x} flags={:#x}",
                 proc.pid,
@@ -3190,7 +3181,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         let mut guard = CURRENT_PROC.lock();
         if let Some(proc) = guard.as_mut() {
             if proc.active_clear_tid != 0 {
-                let _ = uaccess::copy_to_user(proc.active_clear_tid, &0i32.to_le_bytes());
+                let _ = proc.copy_out(proc.active_clear_tid, &0i32.to_le_bytes());
             }
             if let Some(next) = proc.runnable.pop_front() {
                 proc.active_tid = next.tid;
@@ -3438,10 +3429,9 @@ fn deliver_pending_signal(ret: i64, out: &mut SyscallAction) {
     let old_mask = proc.sig_blocked;
     let info = signal::kill_siginfo(sig, if proc.sig_tkill & bit != 0 { -6 } else { 0 }, pid);
     let bytes = signal::build_frame(&regs, act.restorer, fp, fp_len > 512, old_mask, &info);
-    proc.fault_in_range(frame, (fp + fp_len as u64 - frame) as usize);
     let ok = act.flags & signal::SA_RESTORER != 0
-        && uaccess::copy_to_user(fp, &fp_img[..fp_len]).is_ok()
-        && uaccess::copy_to_user(frame, &bytes).is_ok();
+        && proc.copy_out(fp, &fp_img[..fp_len]).is_ok()
+        && proc.copy_out(frame, &bytes).is_ok();
     if !ok {
         // Linux force_sigsegv: the frame cannot be built.
         drop(guard);

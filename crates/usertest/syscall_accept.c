@@ -167,6 +167,25 @@ int main(void) {
     mr2[2 * mrl - 1] = 9;
     CHECK(munmap(mr2, 2 * mrl) == 0);
 
+    /* uaccess demand-faults untouched pages, as Linux does, in either
+     * direction: every buffer below lives on a never-touched page. */
+    {
+        char *u = mmap(NULL, 8 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(u != MAP_FAILED);
+        CHECK(getcwd(u, 4096) == u && u[0] == '/');
+        struct timespec *ts = (struct timespec *)(u + 4096);
+        CHECK(clock_gettime(CLOCK_MONOTONIC, ts) == 0);
+        struct stat *st = (struct stat *)(u + 2 * 4096);
+        CHECK(stat("/", st) == 0 && S_ISDIR(st->st_mode));
+        int *pf = (int *)(u + 3 * 4096);
+        CHECK(pipe(pf) == 0);
+        CHECK(write(pf[1], u + 4 * 4096, 64) == 64);  /* source untouched: zeros */
+        CHECK(read(pf[0], u + 5 * 4096 + 100, 64) == 64 && u[5 * 4096 + 100] == 0);
+        close(pf[0]);
+        close(pf[1]);
+        CHECK(munmap(u, 8 * 4096) == 0);
+    }
+
     // Eagerly mapped heap (brk) is zeroed in place by DONTNEED.
     unsigned char *h = sbrk(0);
     unsigned char *hp = (unsigned char *)(((unsigned long)h + 8191) & ~4095UL);
