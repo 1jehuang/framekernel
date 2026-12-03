@@ -1184,9 +1184,14 @@ static int t_proc_self(void) {
     CHECK(n > 0);
     buf[n] = 0;
     CHECK(atoi(buf) == getpid());
+    /* Field 4 (after "pid (comm) S") is the parent pid. */
+    char *rp = strrchr(buf, ')');
+    CHECK(rp && rp[1] == ' ' && atoi(rp + 4) == getppid());
     close(fd);
     fd = open("/proc/self/maps", O_RDONLY);
-    CHECK(fd >= 0 && read(fd, buf, sizeof buf) > 0);
+    CHECK(fd >= 0 && (n = read(fd, buf, sizeof buf - 1)) > 0);
+    buf[n] = 0;
+    CHECK(strstr(buf, "[stack]") != NULL);
     close(fd);
     DIR *d = opendir("/proc/self/fd");
     CHECK(d != NULL);

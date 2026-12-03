@@ -5,5 +5,3 @@ futex_wake_shared	# killed by signal 14
 clone01	# 529: c > 0 (errno=38)
 mmap_shared	# 652: m != MAP_FAILED (errno=19)
 mprotect01	# killed by signal 11
-proc_self	# 1064: atoi(buf) == getpid() (errno=11)
-prctl01	# 919: /proc/self/comm needs per-process procfs (see proc_self)

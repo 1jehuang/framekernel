@@ -1365,7 +1365,7 @@ impl ProcessContext {
             self.vfs
                 .write_file("/", &norm, &[])
                 .map_err(|e| e.to_errno())?;
-        } else if !writable && self.vfs.is_dir("/", &norm) {
+        } else if !writable && (self.vfs.is_dir("/", &norm) || self.is_proc_fd_dir(&norm)) {
             // Allow opening directories read-only for `getdents64`.
         } else {
             // Verify existence. ENOENT becomes ENOTDIR when a path prefix is
@@ -1607,6 +1607,13 @@ impl ProcessContext {
                 let data = FileData::from_bytes(text.as_bytes())
                     .ok_or(crate::vfs::VfsError::QuotaExceeded)?;
                 return Ok(Arc::new(data));
+            }
+        }
+        if raw.contains("/proc/") {
+            if let Ok(p) = CowVfs::normalize_path(cwd, raw) {
+                if let Some(r) = self.proc_self_file(&p) {
+                    return r;
+                }
             }
         }
         if let Some((wpath, buf)) = self.wbuf.as_ref() {
@@ -3283,9 +3290,14 @@ impl ProcessContext {
         else {
             return -EBADF;
         };
-        let entries = match self.vfs.list_dir("/", &path) {
-            Ok(e) => e,
-            Err(e) => return e.to_errno(),
+        let proc_fd = self.is_proc_fd_dir(&path);
+        let entries = if proc_fd {
+            self.proc_fd_names()
+        } else {
+            match self.vfs.list_dir("/", &path) {
+                Ok(e) => e,
+                Err(e) => return e.to_errno(),
+            }
         };
         let _ = writable;
         // Linux lists "." and ".." first; d_ino matches stat's st_ino.
@@ -3319,7 +3331,13 @@ impl ProcessContext {
                 break;
             }
             let d_off = (idx as u64) + 1;
-            let d_type: u8 = if is_dir { 4 } else { 8 }; // DT_DIR / DT_REG
+            let d_type: u8 = if is_dir {
+                4
+            } else if proc_fd {
+                10 // DT_LNK: /proc/self/fd/N are magic links
+            } else {
+                8
+            }; // DT_DIR / DT_REG
             out.extend_from_slice(&d_ino.to_le_bytes());
             out.extend_from_slice(&d_off.to_le_bytes());
             out.extend_from_slice(&(reclen as u16).to_le_bytes());
@@ -4350,14 +4368,15 @@ impl ProcessContext {
                 st[24..28].copy_from_slice(&mode.to_le_bytes());
             }
             FdEntry::File { path, .. } => {
-                let is_dir = self.vfs.is_dir("/", path);
+                let pmode = self.proc_self_mode(path);
+                let is_dir = self.vfs.is_dir("/", path) || pmode == Some(0o040500);
                 let len = if is_dir {
                     4096i64
                 } else {
                     self.file_data("/", path).map(|d| d.len()).unwrap_or(0) as i64
                 };
                 let ino = path_ino(path);
-                let mode = node_mode(&self.vfs, "/", path);
+                let mode = pmode.unwrap_or_else(|| node_mode(&self.vfs, "/", path));
                 st[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
                 st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
                 st[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
@@ -5687,6 +5706,7 @@ pub(crate) mod argcheck;
 mod inet_sys;
 mod mount_sys;
 pub(crate) mod prctl;
+mod procself;
 mod tasks;
 mod unix_sys;
 pub(crate) use inet_sys::attach_external as attach_external_nic;
