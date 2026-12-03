@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Linux syscall conformance gate: boot the kernel in QEMU/KVM with the staged
+# rootfs plus crates/usertest/ltp_conform.c (an LTP-style static test set for
+# the Jcode + justrust hot paths), run it as scripted acceptance 05-ltp, and
+# print a pass/fail table. Expected failures: scripts/ltp-expected-failures.txt.
+# Exit 0 iff the suite ran to completion with no unexpected FAIL.
+# Run it on the cloud runner: scripts/cloud-qemu.sh --dirty scripts/run-qemu-ltp.sh
+set -euo pipefail
+export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+RUN_DIR="${LTP_QEMU_RUN_DIR:-$ROOT/target/ltp-qemu}"
+mkdir -p "$RUN_DIR"
+export RUSTC_ROOTFS_STAGE="$RUN_DIR/rootfs"
+export RUSTC_ROOTFS_ARCHIVE="$RUN_DIR/rootfs.tar"
+XFAIL="$ROOT/scripts/ltp-expected-failures.txt"
+
+"$ROOT/scripts/build-usertests.sh"
+"$ROOT/scripts/build-rustc-rootfs.sh"
+# Static (no ld.so, no shared libs): failures isolate to the syscall layer.
+gcc -O2 -Wall -Werror -Wno-stringop-overflow -Wno-array-bounds -Wno-nonnull -static \
+  "$ROOT/crates/usertest/ltp_conform.c" -o "$RUSTC_ROOTFS_STAGE/bin/ltp_conform"
+cp "$XFAIL" "$RUSTC_ROOTFS_STAGE/workspace/ltp-xfail"
+printf '%s\n' /workspace /bin/ltp_conform /workspace/ltp-xfail \
+  > "$RUSTC_ROOTFS_STAGE/workspace/acceptance.d/05-ltp.run"
+tar --format=ustar -C "$RUSTC_ROOTFS_STAGE" -rf "$RUSTC_ROOTFS_ARCHIVE" \
+  bin/ltp_conform workspace/ltp-xfail workspace/acceptance.d/05-ltp.run
+
+rustup run stable cargo build --release -p boot-uefi --target x86_64-unknown-uefi
+ESP="$RUN_DIR/esp"
+mkdir -p "$ESP/EFI/BOOT"
+cp "$ROOT/target/x86_64-unknown-uefi/release/boot-uefi.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
+OVMF="/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+[[ -f "$OVMF" ]] || OVMF="/usr/share/ovmf/x64/OVMF_CODE.4m.fd"
+NVME_IMG="$RUN_DIR/nvme.img"
+rm -f "$NVME_IMG"; truncate -s 1G "$NVME_IMG"
+dd if="$RUSTC_ROOTFS_ARCHIVE" of="$NVME_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
+
+SERIAL_LOG="$RUN_DIR/serial.log"
+set +e
+timeout "${QEMU_TIMEOUT_SECONDS:-300}" qemu-system-x86_64 \
+  -machine q35 -enable-kvm -cpu host -smp 2 -m 6144M \
+  -nographic -serial stdio -monitor none \
+  -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
+  -drive format=raw,file=fat:rw:"$ESP" \
+  -drive file="$NVME_IMG",format=raw,if=none,id=nvm \
+  -device nvme,serial=rustkernel,drive=nvm \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+  -no-reboot > "$SERIAL_LOG" 2>&1
+rc=$?
+set -e
+echo "QEMU exit $rc (serial: $SERIAL_LOG)"
+
+TABLE="$RUN_DIR/ltp-table.txt"
+grep -a '^LTP ' "$SERIAL_LOG" | tr -d '\r' > "$TABLE" || true
+[[ -n "${JOB_OUT:-}" ]] && cp "$TABLE" "$SERIAL_LOG" "$JOB_OUT/" 2>/dev/null || true
+echo '== LTP conformance table (case, result, detail) =='
+grep -v '^LTP summary' "$TABLE" | sed 's/^LTP //' || true
+summary=$(grep '^LTP summary' "$TABLE" || true)
+if [[ -z "$summary" ]]; then
+  echo "LTP gate: suite did not complete (no summary line)" >&2
+  grep -a -E 'panic|PANIC|scripted workload' "$SERIAL_LOG" | tail -5 >&2 || true
+  exit 1
+fi
+echo "$summary"
+fail=$(sed -E 's/.* fail=([0-9]+).*/\1/' <<<"$summary")
+xpass=$(sed -E 's/.* xpass=([0-9]+).*/\1/' <<<"$summary")
+(( xpass == 0 )) || echo "note: $xpass XPASS case(s): remove them from $XFAIL"
+if (( fail > 0 )); then echo "LTP gate: FAIL ($fail unexpected)" >&2; exit 1; fi
+echo "LTP gate: PASS"
