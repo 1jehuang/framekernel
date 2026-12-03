@@ -229,6 +229,9 @@ fn main() {
         .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
         .unwrap_or_default();
     specs.retain(|p| p.extension().is_some_and(|e| e == "run"));
+    // NAME.once: rk-internal sampled bench (snap_bench rk); its matched
+    // comparison runs on the host (scripts/snap-bench-host.py), not here.
+    specs.retain(|p| !p.with_extension("once").exists());
     specs.sort();
     for p in specs {
         let text = fs::read_to_string(&p).unwrap_or_default();

@@ -18,5 +18,7 @@ mkdir -p /rk0 && { tail -c +51201 \"\$DEV\" | tar -x -C /rk0 2>/dev/null || true
 cat > /root/gv.sh <<'GV'
 $RUN_SCRIPT
 GV
-bash /root/gv.sh /rk0 \$RUNNER /opt/gvisor/runsc \$SAMPLES \"$PLATFORMS\""
+bash /root/gv.sh /rk0 \$RUNNER /opt/gvisor/runsc \$SAMPLES \"$PLATFORMS\"
+# Live-snapshot bench, only in a SNAP_BENCH=1 rootfs (scripts/snap-bench-instance.sh).
+for p in $PLATFORMS; do [ -f /rk0/opt/snap/run.sh ] && bash /rk0/opt/snap/run.sh gvisor /rk0 --runsc /opt/gvisor/runsc --platform \$p; done"
 baseline_launch

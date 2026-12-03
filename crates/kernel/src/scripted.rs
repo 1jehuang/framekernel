@@ -63,7 +63,12 @@ pub fn run_all(base: &mut CowVfs, repeats: usize) -> usize {
             repeats + 1
         );
         crate::stats::set_summary_label(Some(stem));
-        for _ in 0..repeats {
+        // `NAME.once`: the workload samples internally (e.g. snap_bench), so
+        // bench repeats would only multiply its wall time.
+        let once = base
+            .read_file("/", &alloc::format!("{DIR}/{stem}.once"))
+            .is_ok();
+        for _ in 0..if once { 0 } else { repeats } {
             let (_, st) = crate::bench_sample(|| {
                 crate::run_build_fixture_in(base.fork(), pid, argv[0], &argv, cwd)
             });

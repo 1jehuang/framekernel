@@ -88,8 +88,12 @@ run cargo_build /workspace/cargo-fixture /bin/cargo build --offline --locked --j
 # Same scripted acceptance workloads the guest runs (acceptance.d/NAME.run:
 # cwd on line 1, argv after), e.g. 20-cargo-test, 30-cargo-vendor-test.
 for f in /rk0/workspace/acceptance.d/*.run; do
+  [ -e "\${f%.run}.once" ] && continue # rk-internal sampled (snap_bench)
   run "scripted_\$(basename \$f .run)" "\$(head -n1 \$f)" \$(tail -n +2 \$f | tr '\n' ' ')
 done
+# Live-snapshot bench (CRIU), only in a SNAP_BENCH=1 rootfs.
+umount /rk0/dev /rk0/proc 2>/dev/null || true
+[ -f /rk0/opt/snap/run.sh ] && bash /rk0/opt/snap/run.sh criu /rk0
 log "done"
 sleep 5; shutdown -h now
 EOF
@@ -110,7 +114,7 @@ LOG="$ROOT/target/linux-baseline-$INSTANCE_ID.log"
 # get-console-output --latest is a 64 KiB window: append every snapshot so each
 # sample line survives scrolling, and emit what completed even on a TTL kill.
 : > "$LOG"
-emit() { grep -a "\[linux-bench\]" "$LOG" | sed 's/^.*\[linux-bench\]/[linux-bench]/' | awk '!s[$0]++'; }
+emit() { grep -aE "\[(linux-bench|linux-snap|snap-bench-host)\]" "$LOG" | sed -E 's/^.*(\[(linux-bench|linux-snap|snap-bench-host)\])/\1/' | awk '!s[$0]++'; }
 for i in $(seq 1 $((MAX_WAIT_SECS / 15))); do
   aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query Output --output text >> "$LOG" 2>/dev/null || true
   if grep -aq "\[linux-bench\] done" "$LOG"; then

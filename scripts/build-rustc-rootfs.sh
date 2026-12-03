@@ -112,6 +112,26 @@ gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/syscall_accept.c" -o "$S
 copy_shared_deps "$STAGE/bin/syscall_accept"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/memcg_accept.c" -o "$STAGE/bin/memcg_accept"
 copy_shared_deps "$STAGE/bin/memcg_accept"
+# Live-snapshot workspace bench (snap_bench.c). Always staged; the run spec
+# exists only with SNAP_BENCH=1 (4-way flag) and runs once per size (.once:
+# the program samples internally, SNAP_SAMPLES freeze/thaw/fork rounds).
+gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/snap_bench.c" -o "$STAGE/bin/snap_bench"
+copy_shared_deps "$STAGE/bin/snap_bench"
+if [[ "${SNAP_BENCH:-0}" == 1 ]]; then
+  mkdir -p "$STAGE/workspace/acceptance.d"
+  for mb in ${SNAP_SIZES:-100 2048}; do
+    printf '%s\n' /workspace /bin/snap_bench rk "$mb" "${SNAP_RSS_MB:-64}" "${SNAP_SAMPLES:-30}" rk-snap \
+      "/workspace/snapws$mb" > "$STAGE/workspace/acceptance.d/70-snap-${mb}m.run"
+    : > "$STAGE/workspace/acceptance.d/70-snap-${mb}m.once"
+  done
+  # Matched host side for the baseline instances (FC / runsc / CRIU), same params.
+  mkdir -p "$STAGE/opt/snap"
+  install -m755 "$ROOT/scripts/snap-bench-host.py" "$STAGE/opt/snap/snap-bench-host.py"
+  install -m755 "$ROOT/scripts/snap-bench-instance.sh" "$STAGE/opt/snap/run.sh"
+  gcc -O2 -Wall -Werror -static "$ROOT/crates/usertest/snap_bench.c" -o "$STAGE/opt/snap/snap_bench.static"
+  printf 'SNAP_SIZES="%s"\nSNAP_RSS_MB=%s\nSNAP_SAMPLES=%s\n' "${SNAP_SIZES:-100 2048}" \
+    "${SNAP_RSS_MB:-64}" "${SNAP_SAMPLES:-30}" > "$STAGE/opt/snap/params"
+fi
 # NET_CURL=1 (run-qemu-net-curl.sh): the host's real curl, run in the guest
 # against the host through the e1000 + AF_INET socket path.
 if [[ -n "${NET_CURL:-}" ]]; then

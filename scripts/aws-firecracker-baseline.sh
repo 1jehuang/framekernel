@@ -20,5 +20,7 @@ mkdir -p /rk0 && { tail -c +51201 \"\$DEV\" | tar -x -C /rk0 2>/dev/null || true
 cat > /root/fc.sh <<'FCS'
 $RUN_SCRIPT
 FCS
-FC_WORKDIR=/opt/fc bash /root/fc.sh /rk0 \$RUNNER /opt/fc/firecracker /opt/fc/vmlinux \$SAMPLES $FC_MEM_MIB"
+FC_WORKDIR=/opt/fc bash /root/fc.sh /rk0 \$RUNNER /opt/fc/firecracker /opt/fc/vmlinux \$SAMPLES $FC_MEM_MIB
+# Live-snapshot bench, only in a SNAP_BENCH=1 rootfs (scripts/snap-bench-instance.sh).
+[ -f /rk0/opt/snap/run.sh ] && BENCH_CPU=2 bash /rk0/opt/snap/run.sh fc /rk0 --fc /opt/fc/firecracker --vmlinux /opt/fc/vmlinux"
 baseline_launch

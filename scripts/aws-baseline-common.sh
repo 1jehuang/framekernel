@@ -97,7 +97,7 @@ EOF
   # each sample line survives scrolling, and emit what completed even when the
   # TTL kills the run (the report then shows those workloads as n<SAMPLES).
   : > "$log"
-  emit() { grep -aE "\[(gvisor|fc)[a-z-]*\]" "$log" | sed -E 's/^.*(\[(gvisor|fc)[a-z-]*\])/\1/' | awk '!s[$0]++'; }
+  emit() { grep -aE "\[(gvisor|fc|snap-bench-host)[a-z-]*\]" "$log" | sed -E 's/^.*(\[(gvisor|fc|snap-bench-host)[a-z-]*\])/\1/' | awk '!s[$0]++'; }
   for _ in $(seq 1 $((MAX_WAIT_SECS / 15))); do
     aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query Output --output text >> "$log" 2>/dev/null || true
     if grep -aq "\[$NAME\] done" "$log"; then

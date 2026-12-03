@@ -55,7 +55,11 @@ check_markers() {
 # TTLs exactly as aws-4way-bench.sh computes them (measured per-sample x SAMPLES x 1.5).
 : "${RK_SAMPLE_SECS:=56}" "${LINUX_SAMPLE_SECS:=11}" "${GVISOR_SAMPLE_SECS:=22}" "${FC_SAMPLE_SECS:=11}" "${TTL_FLOOR_SECS:=900}"
 export RK_SAMPLE_SECS LINUX_SAMPLE_SECS GVISOR_SAMPLE_SECS FC_SAMPLE_SECS TTL_FLOOR_SECS
-ttl() { local t=$(( $1 * SAMPLES * 3 / 2 )); (( t > TTL_FLOOR_SECS )) && echo "$t" || echo "$TTL_FLOOR_SECS"; }
+# SNAP_BENCH=1 (live-snapshot workload, scripts/snap-bench-host.py) adds
+# SNAP_EXTRA_SECS to every instance: 2 sizes x SNAP_SAMPLES checkpoint rounds.
+: "${SNAP_BENCH:=0}" "${SNAP_EXTRA_SECS:=1200}"
+export SNAP_BENCH SNAP_EXTRA_SECS
+ttl() { local t=$(( $1 * SAMPLES * 3 / 2 )); (( t > TTL_FLOOR_SECS )) || t=$TTL_FLOOR_SECS; [[ "$SNAP_BENCH" == 1 ]] && t=$((t + SNAP_EXTRA_SECS)); echo "$t"; }
 G=180  # TTL guard grace per instance
 MAX_USD="${MAX_USD:-15}" EBS_USD="${EBS_USD:-3}"
 # Worst case is priced at the Spot bid cap, which every launch passes as MaxPrice,
