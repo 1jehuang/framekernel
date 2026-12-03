@@ -99,6 +99,10 @@ printf '%s\n' /workspace/concurrency-result.txt /workspace/concurrency-result.ex
   > "$STAGE/workspace/acceptance.d/40-concurrency.check"
 printf 'threads joined=60 mutex=8000 atomic=8000 pingpong=100 chan=314850 pipe=PIPE OK fed=FED AFTER SPAWN echo_status=0 exit7=7 segv_signal=11\n' \
   > "$STAGE/workspace/concurrency-result.expected"
+# Session root exits with blocked survivors: all must be killed and freed.
+gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/orphan_teardown.c" -o "$STAGE/bin/orphan_teardown"
+copy_shared_deps "$STAGE/bin/orphan_teardown"
+printf '%s\n' /workspace /bin/orphan_teardown > "$STAGE/workspace/acceptance.d/46-orphan-teardown.run"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/fork_private.c" -o "$STAGE/bin/fork_private"
 copy_shared_deps "$STAGE/bin/fork_private"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/vfork_accept.c" -o "$STAGE/bin/vfork_accept"
