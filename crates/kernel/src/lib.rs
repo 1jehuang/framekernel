@@ -16,6 +16,7 @@ pub mod inet;
 pub mod lazyfs;
 mod linux_abi;
 pub mod mounts;
+pub mod pathwalk;
 pub mod net;
 pub mod ownership;
 pub mod proc;
