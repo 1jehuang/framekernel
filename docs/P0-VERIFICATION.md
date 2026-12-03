@@ -1278,10 +1278,9 @@ Kani results:
 The three iommu harnesses passed at unchanged bounds once f6287f1 replaced the ledger's `copy_within` with element loops.
 
 **Trust assumption (HMAC-SHA256):** HMAC-SHA256 correctness is not proved by Kani.
-- `snapshot_seal.rs` uses an in-tree SHA-256 and HMAC, not RustCrypto.
-- Its correctness rests on known-answer host tests (`sha256_known_answers`, and `hmac_rfc4231_case2_style_key` using the RFC 4231 test case 2 inputs) plus the tamper and wrong-tenant host test.
-- A Kani round trip through the hash exceeded 50 minutes on 64 GiB, so tenant binding is host-tested only.
-- Kani proves only the length and parse path.
-- Replacing the in-tree hash with the audited RustCrypto `sha2`/`hmac` crates is recommended.
+- Since 765a3fa, `snapshot_seal.rs` uses the RustCrypto `hmac` 0.12 and `sha2` 0.10 crates (`default-features = false`, `force-soft`, because the uefi target is soft-float). The tag compare is constant-time `Mac::verify_slice` (`subtle`). The home-rolled SHA-256/HMAC is deleted.
+- Correctness is trusted to the crates and checked by known-answer host tests: `sha256_known_answers` (FIPS 180 vectors plus streaming), and `hmac_rfc4231_case2_style_key` and `hmac_rfc4231_case1_and_format_stable` (RFC 4231 cases 1 and 2, key zero-padded to 32 bytes).
+- The golden layout check shows the wire format is byte-identical, so the format version is not bumped. `seal_rejects_tamper_and_other_tenants` (every bit flip, every truncation, wrong tenant) also passes. All 5 host tests pass, and the uefi `run-qemu.sh` passes (cloud job 20261203T155420).
+- Kani proves only the length/parse path of `open` (`prove_snapshot_seal_open_rejects_short`, pass in 6 s). A Kani round trip through the hash exceeded 50 min on 64 GiB, so tenant binding is host-tested only.
 
 **Infra note:** on the 30 GiB cloud runner, `RK_IMAGE=rk-kani` fails its docker build (rc 98). All of these runs used `--mem64`.
