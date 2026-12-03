@@ -216,6 +216,11 @@ pub struct FrameAllocator {
     bitmap_base: u64,
     bitmap_hint: usize,
     bitmap_free: u64,
+    /// Optional summary: bit `w` set iff `bitmap[w] != 0`. Lets `alloc_frame`
+    /// skip fully allocated words 64 at a time, so a free at a low address
+    /// (which lowers the hint) never makes the next allocation scan the
+    /// whole allocated span (hundreds of GiB on metal).
+    summary: Option<&'static mut [u64]>,
 }
 
 impl FrameAllocator {
@@ -234,6 +239,7 @@ impl FrameAllocator {
             bitmap_base: 0,
             bitmap_hint: 0,
             bitmap_free: 0,
+            summary: None,
         }
     }
 
@@ -246,6 +252,41 @@ impl FrameAllocator {
             end = end.max(self.regions[i].start + self.regions[i].len);
         }
         if base > end { (0, 0) } else { (base, end) }
+    }
+
+    /// Attach a zeroed summary (one bit per bitmap word) after `enable_bitmap`.
+    pub fn enable_summary(&mut self, summary: &'static mut [u64]) -> bool {
+        let Some(bm) = self.bitmap.as_deref() else {
+            return false;
+        };
+        if self.summary.is_some() || summary.len() * 64 < bm.len() {
+            return false;
+        }
+        summary.iter_mut().for_each(|w| *w = 0);
+        for (i, w) in bm.iter().enumerate() {
+            if *w != 0 {
+                summary[i / 64] |= 1 << (i % 64);
+            }
+        }
+        self.summary = Some(summary);
+        true
+    }
+
+    /// First bitmap word index `>= from` that has a free bit, via the summary.
+    fn next_free_word(&self, from: usize, words: usize) -> Option<usize> {
+        let sm = self.summary.as_deref()?;
+        let mut s = from / 64;
+        let mut mask = !0u64 << (from % 64);
+        while s < sm.len() {
+            let w = sm[s] & mask;
+            if w != 0 {
+                let i = s * 64 + w.trailing_zeros() as usize;
+                return (i < words).then_some(i);
+            }
+            mask = !0;
+            s += 1;
+        }
+        Some(words)
     }
 
     /// Switch recycling to a zeroed bitmap covering `span()`. Frames already in
@@ -332,14 +373,22 @@ impl FrameAllocator {
     /// Allocate a single 4 KiB physical frame.
     pub fn alloc_frame(&mut self) -> Option<PhysFrame> {
         if self.bitmap_free > 0 {
-            if let Some(bm) = self.bitmap.as_deref_mut() {
-                let mut i = self.bitmap_hint;
+            if let Some(words) = self.bitmap.as_deref().map(<[u64]>::len) {
+                let mut i = self
+                    .next_free_word(self.bitmap_hint, words)
+                    .unwrap_or(self.bitmap_hint);
+                let bm = self.bitmap.as_deref_mut().expect("checked bitmap");
                 while i < bm.len() && bm[i] == 0 {
                     i += 1;
                 }
                 if i < bm.len() {
                     let bit = bm[i].trailing_zeros() as u64;
                     bm[i] &= bm[i] - 1;
+                    if bm[i] == 0 {
+                        if let Some(sm) = self.summary.as_deref_mut() {
+                            sm[i / 64] &= !(1 << (i % 64));
+                        }
+                    }
                     self.bitmap_hint = i;
                     self.bitmap_free -= 1;
                     self.allocated_frames += 1;
@@ -503,6 +552,9 @@ impl FrameAllocator {
                 return false;
             }
             bm[word] |= bit;
+            if let Some(sm) = self.summary.as_deref_mut() {
+                sm[word / 64] |= 1 << (word % 64);
+            }
             self.bitmap_hint = self.bitmap_hint.min(word);
             self.bitmap_free += 1;
             self.allocated_frames -= 1;
@@ -626,7 +678,18 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
         // lifetime; `words * 8 <= bitmap_pages * PAGE_SIZE`, and u64 alignment holds.
         let slice =
             unsafe { core::slice::from_raw_parts_mut(bitmap.addr as *mut u64, words as usize) };
-        alloc.enable_bitmap(slice);
+        if alloc.enable_bitmap(slice) {
+            let sum_words = words.div_ceil(64);
+            let sum_pages = (sum_words * 8).div_ceil(PAGE_SIZE);
+            if let Some(sum) = alloc.alloc_contiguous(sum_pages) {
+                // SAFETY: as for the bitmap: fresh, exclusively owned,
+                // identity-mapped contiguous frames; `sum_words * 8` fits.
+                let sum = unsafe {
+                    core::slice::from_raw_parts_mut(sum.addr as *mut u64, sum_words as usize)
+                };
+                alloc.enable_summary(sum);
+            }
+        }
     }
     drop(alloc);
 
@@ -1098,6 +1161,9 @@ mod tests {
         let words = ((end - base) / PAGE_SIZE).div_ceil(64) as usize;
         assert!(!alloc.enable_bitmap(Box::leak(vec![0u64; words - 1].into_boxed_slice())));
         assert!(alloc.enable_bitmap(Box::leak(vec![u64::MAX; words].into_boxed_slice())));
+        assert!(alloc.enable_summary(Box::leak(
+            vec![u64::MAX; words.div_ceil(64)].into_boxed_slice()
+        )));
         assert_eq!(alloc.allocated_frames(), 0);
         let frames: Vec<_> = (0..n).map(|_| alloc.alloc_frame().unwrap()).collect();
         assert!(alloc.alloc_frame().unwrap().addr >= 0x100_0000_0000);
