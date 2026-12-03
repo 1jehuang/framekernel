@@ -4281,14 +4281,12 @@ const RK_SNAP_ROLLBACK: u64 = 0x524b_0003;
 const RK_SNAP_DROP: u64 = 0x524b_0004;
 const RK_SNAP_STATS: u64 = 0x524b_0005;
 /// A thawed clone posts a 16-byte result for its parent (pipes to the
-/// parent are cut on thaw): `arg` points at the bytes.
+/// parent are cut on thaw): `arg` points at the bytes. Per session, at most
+/// 64 uncollected per parent (`ENOSPC`); freed on collect, reap or parent exit.
 const RK_SNAP_POST: u64 = 0x524b_0006;
 /// The parent collects a child's posted result: `arg` points at
 /// `{ u64 pid; u8 data[16]; }`. `ENOENT` if that child posted nothing.
 const RK_SNAP_COLLECT: u64 = 0x524b_0007;
-/// Posted results: `(poster pid, its parent, bytes)`, bounded.
-static SNAP_MAILBOX: SpinLock<Vec<(i64, i64, [u8; 16])>> = SpinLock::new(Vec::new());
-const SNAP_MAILBOX_MAX: usize = 64;
 
 /// Snapshot `ioctl`s, handled before `CURRENT_PROC` is taken for dispatch.
 /// `None`: `fd` is not the control file (normal `ioctl` path, `ENOTTY`).
@@ -4310,16 +4308,7 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
             let mut b = [0u8; 16];
             SyscallAction::Return(match copy_in_current(args.a3, &mut b) {
                 Err(e) => e,
-                Ok(()) => {
-                    let mut m = SNAP_MAILBOX.lock();
-                    m.retain(|e| e.0 != pid);
-                    if m.len() >= SNAP_MAILBOX_MAX {
-                        -ENOSPC
-                    } else {
-                        m.push((pid, ppid, b));
-                        0
-                    }
-                }
+                Ok(()) => tasks::mailbox_post(pid, ppid, b),
             })
         }
         RK_SNAP_COLLECT => {
@@ -4328,14 +4317,13 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
                 return Some(SyscallAction::Return(e));
             }
             let want = i64::from_le_bytes(req[..8].try_into().expect("8 bytes"));
-            let mut m = SNAP_MAILBOX.lock();
-            let Some(i) = m.iter().position(|e| e.0 == want && e.1 == pid) else {
+            let Some(b) = tasks::mailbox_collect(pid, want, false) else {
                 return Some(SyscallAction::Return(-2)); // ENOENT
             };
-            req[8..].copy_from_slice(&m[i].2);
+            req[8..].copy_from_slice(&b);
             SyscallAction::Return(match copy_out_current(args.a3, &req) {
                 Ok(()) => {
-                    m.swap_remove(i);
+                    tasks::mailbox_collect(pid, want, true);
                     0
                 }
                 Err(e) => e,

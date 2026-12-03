@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/auxv.h>
@@ -190,18 +191,27 @@ static int snapshot_accept(void) {
     int code[3], st;
     for (int i = 0; i < 3; i++) CHECK((c[i] = syscall(SYS_ioctl, sc, RK_THAW, id)) > 0);
     CHECK(c[0] != c[1] && c[1] != c[2]);
-    for (int i = 0; i < 3; i++) {
+    struct { unsigned long pid; unsigned char r[16]; } m[3];
+    for (int i = 0; i < 3; i++) { /* collect before reaping: reaping frees it */
+        m[i].pid = c[i];
+        long cr;
+        for (int t = 0; (cr = raw_err(syscall(SYS_ioctl, sc, RK_COLLECT, &m[i]))) == -ENOENT && t < 1000000; t++)
+            sched_yield();
+        CHECK(cr == 0);
         CHECK(waitpid(c[i], &st, 0) == c[i] && WIFEXITED(st));
         code[i] = WEXITSTATUS(st);
         if (code[i] != 42) fprintf(stderr, "snapshot clone exit %d\n", code[i]);
         CHECK(code[i] == 42);
     }
-    struct { unsigned long pid; unsigned char r[16]; } m[3];
-    for (int i = 0; i < 3; i++) {
-        m[i].pid = c[i];
-        CHECK(syscall(SYS_ioctl, sc, RK_COLLECT, &m[i]) == 0);
-    }
     CHECK(raw_err(syscall(SYS_ioctl, sc, RK_COLLECT, &m[0])) == -ENOENT); /* consumed */
+    /* Uncollected posts are freed on reap: 80 > the 64-per-parent quota, and
+       every clone's post still succeeds (exit 42, not ENOSPC). */
+    for (int i = 0; i < 80; i++) {
+        long ci = syscall(SYS_ioctl, sc, RK_THAW, id);
+        CHECK(ci > 0 && waitpid(ci, &st, 0) == ci && WIFEXITED(st));
+        if (WEXITSTATUS(st) != 42) fprintf(stderr, "uncollected clone %d exit %d\n", i, WEXITSTATUS(st));
+        CHECK(WEXITSTATUS(st) == 42);
+    }
     /* CSPRNG re-seeded per thaw: 128-bit draws all differ. */
     CHECK(memcmp(m[0].r, m[1].r, 16) && memcmp(m[1].r, m[2].r, 16) && memcmp(m[0].r, m[2].r, 16));
     /* The parent's own pipes are untouched by the clones. */

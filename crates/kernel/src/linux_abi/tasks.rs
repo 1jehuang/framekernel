@@ -75,6 +75,34 @@ pub(super) struct Sched {
     namespaces: BTreeMap<u64, CowVfs>,
     /// Live task count per thawed namespace (`ns != 0`).
     ns_refs: BTreeMap<u64, usize>,
+    /// Snapshot result mailbox `(poster, its parent, bytes)`: freed when
+    /// collected, when the parent reaps the poster, or when the parent exits.
+    mailbox: Vec<(i64, i64, [u8; 16])>,
+}
+
+/// Entries one parent may hold uncollected (`ENOSPC` beyond).
+const MAILBOX_PER_PARENT: usize = 64;
+
+/// Post `b` from `pid` for its parent `ppid` (replaces an earlier post).
+pub(super) fn mailbox_post(pid: i64, ppid: i64, b: [u8; 16]) -> i64 {
+    let mut s = SCHED.lock();
+    s.mailbox.retain(|e| e.0 != pid);
+    if s.mailbox.iter().filter(|e| e.1 == ppid).count() >= MAILBOX_PER_PARENT {
+        return -28; // ENOSPC
+    }
+    s.mailbox.push((pid, ppid, b));
+    0
+}
+
+/// `me`'s posted result from child `child`, removed when `take`.
+pub(super) fn mailbox_collect(me: i64, child: i64, take: bool) -> Option<[u8; 16]> {
+    let mut s = SCHED.lock();
+    let i = s.mailbox.iter().position(|e| e.0 == child && e.1 == me)?;
+    let b = s.mailbox[i].2;
+    if take {
+        s.mailbox.swap_remove(i);
+    }
+    Some(b)
 }
 
 /// Move the filesystem namespace from the outgoing task (`from_ns`,
@@ -133,6 +161,7 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     switches: 0,
     namespaces: BTreeMap::new(),
     ns_refs: BTreeMap::new(),
+    mailbox: Vec::new(),
 });
 
 /// Bumped by every syscall that is not a pure wait/retry, so a process
@@ -742,10 +771,12 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
             switches: s.switches,
             namespaces: BTreeMap::new(),
             ns_refs: BTreeMap::new(),
+            mailbox: Vec::new(),
         };
         return SyscallAction::Exit(status);
     }
     let parent = cur.task.parent;
+    s.mailbox.retain(|e| e.1 != pid);
     s.zombies.push((parent, pid, status));
     let root = s.root.unwrap_or(parent);
     for p in s.parked.values_mut() {
@@ -787,6 +818,7 @@ pub(super) fn prepare_wait(args: &SyscallArgs, want: i64, nohang: bool) -> Optio
         let matches = |pid: i64| want == -1 || want == pid;
         if let Some(i) = s.zombies.iter().position(|z| z.0 == me && matches(z.1)) {
             let z = s.zombies.remove(i);
+            s.mailbox.retain(|e| e.0 != z.1);
             proc.last_child_status = Some((z.1, z.2));
             return None;
         }
