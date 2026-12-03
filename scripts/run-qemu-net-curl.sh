@@ -9,8 +9,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT=18080
 # The guest's URLs hard-code the port, so concurrent jobs on one host must
 # take turns (a second server would die with EADDRINUSE and the guest's
-# connect would be refused).
-exec 9>"/tmp/rk-net-curl-$PORT.lock"
+# connect would be refused). Cloud jobs each run in their own container (private
+# /tmp) but share the host network, so lock under the bind-mounted /srv/rk when
+# writable; run-qemu-net-git.sh takes the same lock file.
+LOCKDIR=/tmp; [[ -d /srv/rk && -w /srv/rk ]] && LOCKDIR=/srv/rk
+exec 9>"$LOCKDIR/rk-net-curl-$PORT.lock"
 flock 9
 WWW="$(mktemp -d)"
 NONCE="rk-curl-$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')"
