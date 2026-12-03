@@ -897,6 +897,14 @@ QEMU results do not satisfy the bare-metal gate.
 7. AWS `.metal` tests validate hardware assumptions and integration, not universal
    correctness. Proofs do not substitute for those tests or for Linux ABI and
    end-to-end workload acceptance.
+8. **Explicit gap: unmechanized responder independence.** Shootdown liveness
+   for every CPU count (`prove_shootdown_live_all_cpu_counts`) takes the per-CPU
+   fair-round lemma as its `relax`. That lemma is proved only in the 3-CPU TSO
+   harness. Lifting it to N CPUs relies on each responder touching only its own
+   TLB and its own `ACK[c]` slot, which is checked by code inspection, not by a
+   proof. To close the gap, mechanize it, either with a parameterized TSO model
+   or with a Kani frame-condition harness on `respond` over the production
+   statics.
 
 ## Closure checklist
 
@@ -1184,7 +1192,7 @@ under fairness, one round leaves `ack[c] == g` visible. A responder touches only
 its own TLB and ACK slot, so the lemma holds for each CPU independently. The proof
 shows that `shootdown` returns `true` after at most one fair round, every target
 is acked at `g`, and no non-target is disturbed. The compositional step (the
-independence of responders) is argued, not mechanized. About 730 s hosted. Hosted `justrust verify`, about 450 s.
+independence of responders) is argued, not mechanized. About 730 s hosted. The TSO harnesses take about 450 s hosted.
 
 ### Entry/exit machine code: translation validation (December 3, 2026)
 
