@@ -334,6 +334,12 @@ fn block_and_retry_inner(
     // Wake siblings whose timed futex wait expired, and never sleep past
     // the earliest deadline of any sibling (parked or retrying).
     let mut deadline = deadline;
+    // External NIC frames raise no wakeup: I/O waiters poll it.
+    if on.contains(&IO) {
+        if let Some(t) = super::inet_sys::nic_poll_deadline() {
+            deadline = Some(deadline.map_or(t, |x| x.min(t)));
+        }
+    }
     let spinning = cur_proc().lock().as_mut().is_some_and(|p| {
         expire_parked(p, now_ns());
         let parked = p.futex_parked.iter().filter_map(|e| e.1);

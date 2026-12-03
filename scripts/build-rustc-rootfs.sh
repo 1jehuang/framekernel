@@ -112,6 +112,12 @@ gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/syscall_accept.c" -o "$S
 copy_shared_deps "$STAGE/bin/syscall_accept"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/memcg_accept.c" -o "$STAGE/bin/memcg_accept"
 copy_shared_deps "$STAGE/bin/memcg_accept"
+# NET_CURL=1 (run-qemu-net-curl.sh): the host's real curl, run in the guest
+# against the host through the e1000 + AF_INET socket path.
+if [[ -n "${NET_CURL:-}" ]]; then
+  cp -L "$(command -v curl)" "$STAGE/bin/curl"
+  copy_shared_deps "$STAGE/bin/curl"
+fi
 gcc -O2 -static -no-pie "$ROOT/crates/usertest/nopie_static.c" -o "$STAGE/bin/nopie_lo"
 gcc -O2 -DNOSTDLIB -nostdlib -static -no-pie -fno-pic -mcmodel=large \
   -Wl,-Ttext-segment=0x9000000000 "$ROOT/crates/usertest/nopie_static.c" -o "$STAGE/bin/nopie_hi"

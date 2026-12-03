@@ -16,7 +16,7 @@ use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{Loopback, Medium};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
 
 pub const EPIPE: i64 = -32;
 pub const EAGAIN: i64 = -11;
@@ -93,6 +93,8 @@ pub struct Sock {
     connecting: bool,
     shut_rd: bool,
     shut_wr: bool,
+    /// Lives in the external interface's socket set (else loopback).
+    ext: bool,
 }
 
 /// Readiness bits, matching `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP`/`POLLRDHUP`.
@@ -112,7 +114,27 @@ pub struct Stack {
     tcp_ports: BTreeMap<u16, PortUse>,
     udp_ports: BTreeMap<u16, PortUse>,
     /// Closed TCP sockets still draining FIN/ACK; freed once closed.
-    draining: Vec<SocketHandle>,
+    draining: Vec<(bool, SocketHandle)>,
+    /// The external NIC interface, once attached ([`Stack::attach_ext`]).
+    ext: Option<Ext>,
+}
+
+/// The NIC behind the external interface. An enum, not `dyn Device`, so
+/// polling stays statically dispatched.
+pub enum ExtNic {
+    E1000(crate::smol_net::E1000Nic),
+    /// Host tests: frames moved by hand to a peer interface.
+    #[cfg(test)]
+    Frames(crate::smol_net::FrameNic),
+}
+
+/// External Ethernet interface with its own socket set, so loopback
+/// traffic can never leave through the NIC and vice versa.
+struct Ext {
+    iface: Interface,
+    nic: ExtNic,
+    set: SocketSet<'static>,
+    addr: Ipv4Address,
 }
 
 fn loopback_ip() -> Ipv4Address {
@@ -149,22 +171,6 @@ fn unspecified(port: u16) -> IpEndpoint {
     IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::UNSPECIFIED), port)
 }
 
-/// Route a destination: `0.0.0.0` means this host (Linux), loopback is
-/// local, anything else has no route yet.
-fn route(ep: IpEndpoint) -> Result<IpEndpoint, i64> {
-    let IpAddress::Ipv4(ip) = ep.addr;
-    if ip.is_unspecified() {
-        return Ok(IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), ep.port));
-    }
-    if ip.octets()[0] == 127 {
-        if ip != loopback_ip() {
-            return Err(ENETUNREACH);
-        }
-        return Ok(ep);
-    }
-    Err(ENETUNREACH)
-}
-
 impl Sock {
     pub fn new(kind: Kind) -> Self {
         Self {
@@ -180,6 +186,7 @@ impl Sock {
             connecting: false,
             shut_rd: false,
             shut_wr: false,
+            ext: false,
         }
     }
 
@@ -208,6 +215,7 @@ impl Stack {
             tcp_ports: BTreeMap::new(),
             udp_ports: BTreeMap::new(),
             draining: Vec::new(),
+            ext: None,
         }
     }
 
@@ -221,8 +229,28 @@ impl Stack {
                 break;
             }
         }
-        let set = &mut self.set;
-        self.draining.retain(|&h| {
+        if let Some(e) = self.ext.as_mut() {
+            for _ in 0..64 {
+                let r = match &mut e.nic {
+                    ExtNic::E1000(n) => e.iface.poll(now, n, &mut e.set),
+                    #[cfg(test)]
+                    ExtNic::Frames(n) => e.iface.poll(now, n, &mut e.set),
+                };
+                if r == PollResult::None {
+                    break;
+                }
+            }
+        }
+        let (set, ext) = (&mut self.set, &mut self.ext);
+        self.draining.retain(|&(x, h)| {
+            let set = if x {
+                match ext.as_mut() {
+                    Some(e) => &mut e.set,
+                    None => return false,
+                }
+            } else {
+                &mut *set
+            };
             let done = matches!(
                 set.get::<tcp::Socket>(h).state(),
                 tcp::State::Closed | tcp::State::TimeWait
@@ -232,6 +260,94 @@ impl Stack {
             }
             !done
         });
+    }
+
+    /// Attach the external NIC with its (DHCP) address and default route.
+    /// Non-loopback destinations then route through it.
+    pub fn attach_ext(&mut self, mut nic: ExtNic, mac: [u8; 6], cfg: crate::smol_net::Ipv4Config) {
+        let now = Instant::from_millis(self.now_ms as i64);
+        let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+        let mut iface = match &mut nic {
+            ExtNic::E1000(n) => Interface::new(config, n, now),
+            #[cfg(test)]
+            ExtNic::Frames(n) => Interface::new(config, n, now),
+        };
+        let addr = Ipv4Address::from_octets(cfg.addr);
+        iface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::Ipv4(addr), cfg.prefix));
+        });
+        let _ = iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::from_octets(cfg.gateway));
+        self.ext = Some(Ext {
+            iface,
+            nic,
+            set: SocketSet::new(Vec::new()),
+            addr,
+        });
+    }
+
+    /// The external address, if a NIC is attached.
+    pub fn ext_addr(&self) -> Option<Ipv4Address> {
+        self.ext.as_ref().map(|e| e.addr)
+    }
+
+    /// Sockets live on the external NIC: frames arrive without an
+    /// interrupt wakeup, so blocked callers must poll.
+    pub fn ext_active(&self) -> bool {
+        self.ext
+            .as_ref()
+            .is_some_and(|e| e.set.iter().next().is_some())
+    }
+
+    #[cfg(test)]
+    fn ext_frames(&mut self) -> &mut crate::smol_net::FrameNic {
+        match self.ext.as_mut().map(|e| &mut e.nic) {
+            Some(ExtNic::Frames(n)) => n,
+            _ => panic!("no frame NIC"),
+        }
+    }
+
+    fn sref(&self, ext: bool) -> &SocketSet<'static> {
+        match (ext, self.ext.as_ref()) {
+            (true, Some(e)) => &e.set,
+            _ => &self.set,
+        }
+    }
+
+    fn smut(&mut self, ext: bool) -> &mut SocketSet<'static> {
+        match (ext, self.ext.as_mut()) {
+            (true, Some(e)) => &mut e.set,
+            _ => &mut self.set,
+        }
+    }
+
+    /// Route a destination: `0.0.0.0` means this host (Linux), 127.0.0.1 is
+    /// loopback, anything else goes out the external NIC if one is attached.
+    /// Returns the destination and whether it is external.
+    fn route(&self, ep: IpEndpoint) -> Result<(IpEndpoint, bool), i64> {
+        let IpAddress::Ipv4(ip) = ep.addr;
+        if ip.is_unspecified() {
+            return Ok((
+                IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), ep.port),
+                false,
+            ));
+        }
+        if ip.octets()[0] == 127 {
+            if ip != loopback_ip() {
+                return Err(ENETUNREACH);
+            }
+            return Ok((ep, false));
+        }
+        match self.ext.as_ref() {
+            // Our own external address is local: Linux delivers it over lo.
+            Some(e) if e.addr == ip => Ok((
+                IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), ep.port),
+                false,
+            )),
+            Some(_) if !ip.is_broadcast() && !ip.is_multicast() => Ok((ep, true)),
+            _ => Err(ENETUNREACH),
+        }
     }
 
     fn pump(&mut self) {
@@ -302,17 +418,17 @@ impl Stack {
         }
     }
 
-    fn new_tcp(&mut self, nodelay: bool) -> SocketHandle {
+    fn new_tcp(&mut self, nodelay: bool, ext: bool) -> SocketHandle {
         let mut s = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; TCP_BUF]),
             tcp::SocketBuffer::new(vec![0u8; TCP_BUF]),
         );
         s.set_ack_delay(None);
         s.set_nagle_enabled(!nodelay);
-        self.set.add(s)
+        self.smut(ext).add(s)
     }
 
-    fn new_udp(&mut self) -> SocketHandle {
+    fn new_udp(&mut self, ext: bool) -> SocketHandle {
         let s = udp::Socket::new(
             udp::PacketBuffer::new(
                 vec![udp::PacketMetadata::EMPTY; UDP_SLOTS],
@@ -323,7 +439,7 @@ impl Stack {
                 vec![0u8; UDP_BUF],
             ),
         );
-        self.set.add(s)
+        self.smut(ext).add(s)
     }
 
     /// `bind(2)`.
@@ -332,14 +448,16 @@ impl Stack {
             return Err(EINVAL);
         }
         let IpAddress::Ipv4(ip) = ep.addr;
-        if !ip.is_unspecified() && ip != loopback_ip() {
+        let ext_ip = self.ext_addr().filter(|&a| a == ip && !ip.is_unspecified());
+        if !ip.is_unspecified() && ip != loopback_ip() && ext_ip.is_none() {
             return Err(EADDRNOTAVAIL);
         }
+        s.ext = ext_ip.is_some();
         let port = self.reserve(s.kind, ep.port, s.reuseaddr)?;
         s.port_held = true;
         s.local = Some(IpEndpoint::new(ep.addr, port));
         if s.kind == Kind::Dgram {
-            self.udp_open(s)?;
+            self.udp_open(s, None)?;
         }
         Ok(())
     }
@@ -355,13 +473,21 @@ impl Stack {
         Ok(l)
     }
 
-    fn udp_open(&mut self, s: &mut Sock) -> Result<SocketHandle, i64> {
+    /// Open the UDP socket in the set for `ext` (fixed once opened: an
+    /// already-open socket on the other interface cannot reach `ext`).
+    fn udp_open(&mut self, s: &mut Sock, ext: Option<bool>) -> Result<SocketHandle, i64> {
         if let State::Udp(h) = s.state {
+            if ext.is_some_and(|e| e != s.ext) {
+                return Err(ENETUNREACH);
+            }
             return Ok(h);
         }
+        if let Some(e) = ext {
+            s.ext = e;
+        }
         let local = self.ensure_bound(s)?;
-        let h = self.new_udp();
-        self.set
+        let h = self.new_udp(s.ext);
+        self.smut(s.ext)
             .get_mut::<udp::Socket>(h)
             .bind(local.port)
             .map_err(|_| EINVAL)?;
@@ -382,8 +508,8 @@ impl Stack {
                 // Re-listen adjusts the backlog.
                 let port = s.local.map_or(0, |l| l.port);
                 while pool.len() < want {
-                    let h = self.new_tcp(s.nodelay);
-                    let _ = self.set.get_mut::<tcp::Socket>(h).listen(port);
+                    let h = self.new_tcp(s.nodelay, s.ext);
+                    let _ = self.smut(s.ext).get_mut::<tcp::Socket>(h).listen(port);
                     pool.push(h);
                 }
                 return Ok(());
@@ -399,8 +525,8 @@ impl Stack {
         }
         let mut pool = Vec::with_capacity(want);
         for _ in 0..want {
-            let h = self.new_tcp(s.nodelay);
-            self.set
+            let h = self.new_tcp(s.nodelay, s.ext);
+            self.smut(s.ext)
                 .get_mut::<tcp::Socket>(h)
                 .listen(local.port)
                 .map_err(|_| EINVAL)?;
@@ -418,7 +544,7 @@ impl Stack {
             return Err(EINVAL);
         };
         let ready = pool.iter().position(|&h| {
-            let t = self.set.get::<tcp::Socket>(h);
+            let t = self.sref(s.ext).get::<tcp::Socket>(h);
             !matches!(
                 t.state(),
                 tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed
@@ -437,10 +563,10 @@ impl Stack {
             t.set_ack_delay(None);
             t.set_nagle_enabled(!nodelay);
             let _ = t.listen(port);
-            self.set.add(t)
+            self.smut(s.ext).add(t)
         };
         pool.push(fresh);
-        let t = self.set.get::<tcp::Socket>(h);
+        let t = self.sref(s.ext).get::<tcp::Socket>(h);
         let local = t.local_endpoint().unwrap_or(unspecified(port));
         let peer = t.remote_endpoint().unwrap_or(unspecified(0));
         if let Some(u) = self.tcp_ports.get_mut(&port) {
@@ -451,14 +577,15 @@ impl Stack {
         c.local = Some(local);
         c.port_held = true;
         c.nodelay = nodelay;
+        c.ext = s.ext;
         Ok((c, peer))
     }
 
     /// `connect(2)`. Blocking callers retry on `-EAGAIN`.
     pub fn connect(&mut self, s: &mut Sock, ep: IpEndpoint) -> Result<(), i64> {
         if s.kind == Kind::Dgram {
-            let dst = route(ep)?;
-            self.udp_open(s)?;
+            let (dst, ext) = self.route(ep)?;
+            self.udp_open(s, Some(ext))?;
             s.peer = Some(dst);
             return Ok(());
         }
@@ -469,7 +596,7 @@ impl Stack {
             State::Udp(_) => unreachable!("stream socket with UDP state"),
             State::Tcp(h) => {
                 self.pump();
-                let st = self.set.get::<tcp::Socket>(h).state();
+                let st = self.sref(s.ext).get::<tcp::Socket>(h).state();
                 return match st {
                     tcp::State::SynSent | tcp::State::SynReceived => {
                         if s.nonblocking {
@@ -492,23 +619,39 @@ impl Stack {
                 };
             }
         }
-        let dst = route(ep)?;
+        let (dst, ext) = self.route(ep)?;
+        if s.ext && !ext {
+            // Bound to the external address: no route to loopback from it.
+            return Err(ENETUNREACH);
+        }
+        s.ext = ext;
         let local = self.ensure_bound(s)?;
-        let h = self.new_tcp(s.nodelay);
-        let r = self.set.get_mut::<tcp::Socket>(h).connect(
-            self.iface.context(),
-            dst,
-            IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), local.port),
-        );
+        let src = match (ext, self.ext.as_ref()) {
+            (true, Some(e)) => e.addr,
+            _ => loopback_ip(),
+        };
+        let h = self.new_tcp(s.nodelay, s.ext);
+        let r = match (ext, self.ext.as_mut()) {
+            (true, Some(e)) => e.set.get_mut::<tcp::Socket>(h).connect(
+                e.iface.context(),
+                dst,
+                IpEndpoint::new(IpAddress::Ipv4(src), local.port),
+            ),
+            _ => self.set.get_mut::<tcp::Socket>(h).connect(
+                self.iface.context(),
+                dst,
+                IpEndpoint::new(IpAddress::Ipv4(src), local.port),
+            ),
+        };
         if r.is_err() {
-            self.set.remove(h);
+            self.smut(s.ext).remove(h);
             return Err(EADDRNOTAVAIL);
         }
-        s.local = Some(IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), local.port));
+        s.local = Some(IpEndpoint::new(IpAddress::Ipv4(src), local.port));
         s.state = State::Tcp(h);
         s.connecting = true;
         self.pump();
-        match self.set.get::<tcp::Socket>(h).state() {
+        match self.sref(s.ext).get::<tcp::Socket>(h).state() {
             tcp::State::Established => {
                 s.connecting = false;
                 Ok(())
@@ -534,15 +677,15 @@ impl Stack {
         }
         match s.kind {
             Kind::Dgram => {
-                let dst = match dst {
-                    Some(d) => route(d)?,
-                    None => s.peer.ok_or(EDESTADDRREQ)?,
+                let (dst, ext) = match dst {
+                    Some(d) => self.route(d)?,
+                    None => (s.peer.ok_or(EDESTADDRREQ)?, s.ext),
                 };
                 if data.len() > UDP_MAX {
                     return Err(EMSGSIZE);
                 }
-                let h = self.udp_open(s)?;
-                let u = self.set.get_mut::<udp::Socket>(h);
+                let h = self.udp_open(s, Some(ext))?;
+                let u = self.smut(s.ext).get_mut::<udp::Socket>(h);
                 if !u.can_send() {
                     return Err(EAGAIN);
                 }
@@ -559,7 +702,7 @@ impl Stack {
                     });
                 };
                 self.pump();
-                let t = self.set.get_mut::<tcp::Socket>(h);
+                let t = self.smut(s.ext).get_mut::<tcp::Socket>(h);
                 match t.state() {
                     tcp::State::SynSent | tcp::State::SynReceived => return Err(EAGAIN),
                     tcp::State::Closed if s.connecting => return Err(ECONNREFUSED),
@@ -594,7 +737,7 @@ impl Stack {
         self.pump();
         match s.state {
             State::Udp(h) => {
-                let u = self.set.get_mut::<udp::Socket>(h);
+                let u = self.smut(s.ext).get_mut::<udp::Socket>(h);
                 let r = if peek {
                     u.peek().map(|(d, m)| (d, *m))
                 } else {
@@ -612,7 +755,7 @@ impl Stack {
             }
             State::Idle if s.kind == Kind::Dgram => Err(EAGAIN),
             State::Tcp(h) => {
-                let t = self.set.get_mut::<tcp::Socket>(h);
+                let t = self.smut(s.ext).get_mut::<tcp::Socket>(h);
                 if t.can_recv() {
                     let n = if peek {
                         t.peek_slice(buf)
@@ -645,7 +788,7 @@ impl Stack {
                 }
                 if how != 0 && !s.shut_wr {
                     s.shut_wr = true;
-                    self.set.get_mut::<tcp::Socket>(h).close();
+                    self.smut(s.ext).get_mut::<tcp::Socket>(h).close();
                     self.pump();
                 }
                 Ok(())
@@ -664,23 +807,23 @@ impl Stack {
         let listening = s.is_listening();
         match core::mem::replace(&mut s.state, State::Closed) {
             State::Tcp(h) => {
-                let t = self.set.get_mut::<tcp::Socket>(h);
+                let t = self.smut(s.ext).get_mut::<tcp::Socket>(h);
                 if t.can_recv() {
                     // Unread data: reset like Linux.
                     t.abort();
                 } else {
                     t.close();
                 }
-                self.draining.push(h);
+                self.draining.push((s.ext, h));
             }
             State::Listening { pool } => {
                 for h in pool {
-                    self.set.get_mut::<tcp::Socket>(h).abort();
-                    self.draining.push(h);
+                    self.smut(s.ext).get_mut::<tcp::Socket>(h).abort();
+                    self.draining.push((s.ext, h));
                 }
             }
             State::Udp(h) => {
-                self.set.remove(h);
+                self.smut(s.ext).remove(h);
             }
             State::Idle | State::Closed => {}
         }
@@ -696,7 +839,7 @@ impl Stack {
     /// `getsockname`.
     pub fn local_addr(&self, s: &Sock) -> IpEndpoint {
         if let State::Tcp(h) = s.state {
-            if let Some(l) = self.set.get::<tcp::Socket>(h).local_endpoint() {
+            if let Some(l) = self.sref(s.ext).get::<tcp::Socket>(h).local_endpoint() {
                 return l;
             }
         }
@@ -707,7 +850,7 @@ impl Stack {
     pub fn peer_addr(&self, s: &Sock) -> Result<IpEndpoint, i64> {
         match s.state {
             State::Tcp(h) => {
-                let t = self.set.get::<tcp::Socket>(h);
+                let t = self.sref(s.ext).get::<tcp::Socket>(h);
                 match t.state() {
                     tcp::State::SynSent | tcp::State::SynReceived | tcp::State::Closed => {
                         Err(ENOTCONN)
@@ -724,7 +867,9 @@ impl Stack {
     pub fn set_nodelay(&mut self, s: &mut Sock, on: bool) {
         s.nodelay = on;
         if let State::Tcp(h) = s.state {
-            self.set.get_mut::<tcp::Socket>(h).set_nagle_enabled(!on);
+            self.smut(s.ext)
+                .get_mut::<tcp::Socket>(h)
+                .set_nagle_enabled(!on);
         }
     }
 
@@ -732,7 +877,8 @@ impl Stack {
     pub fn take_error(&mut self, s: &mut Sock) -> i64 {
         self.pump();
         if let State::Tcp(h) = s.state {
-            if s.connecting && self.set.get::<tcp::Socket>(h).state() == tcp::State::Closed {
+            if s.connecting && self.sref(s.ext).get::<tcp::Socket>(h).state() == tcp::State::Closed
+            {
                 s.connecting = false;
                 return ECONNREFUSED;
             }
@@ -747,14 +893,14 @@ impl Stack {
             State::Listening { pool } => {
                 let any = pool.iter().any(|&h| {
                     !matches!(
-                        self.set.get::<tcp::Socket>(h).state(),
+                        self.sref(s.ext).get::<tcp::Socket>(h).state(),
                         tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed
                     )
                 });
                 if any { POLLIN } else { 0 }
             }
             State::Tcp(h) => {
-                let t = self.set.get::<tcp::Socket>(*h);
+                let t = self.sref(s.ext).get::<tcp::Socket>(*h);
                 let mut r = 0;
                 match t.state() {
                     tcp::State::SynSent | tcp::State::SynReceived => return 0,
@@ -776,7 +922,7 @@ impl Stack {
                 r
             }
             State::Udp(h) => {
-                let u = self.set.get::<udp::Socket>(*h);
+                let u = self.sref(s.ext).get::<udp::Socket>(*h);
                 let mut r = 0;
                 if u.can_recv() || s.shut_rd {
                     r |= POLLIN;
@@ -794,7 +940,7 @@ impl Stack {
 
     /// Number of live smoltcp sockets (leak checks).
     pub fn socket_count(&self) -> usize {
-        self.set.iter().count()
+        self.set.iter().count() + self.ext.as_ref().map_or(0, |e| e.set.iter().count())
     }
 }
 
@@ -980,5 +1126,123 @@ mod tests {
         st.close(&mut srv);
         assert_eq!(st.socket_count(), 0);
         assert!(st.udp_ports.is_empty());
+    }
+
+    /// A TCP client routed out the external NIC (ARP + gateway + handshake)
+    /// to a smoltcp server on the far side of the wire, while loopback
+    /// keeps working and never leaks onto the NIC.
+    #[test]
+    fn external_tcp_through_attached_nic() {
+        use crate::smol_net::{FrameNic, Ipv4Config};
+        let mut st = Stack::new(0);
+        assert_eq!(
+            st.connect(
+                &mut Sock::new(Kind::Stream),
+                IpEndpoint::new(IpAddress::v4(10, 0, 2, 2), 80)
+            ),
+            Err(ENETUNREACH)
+        );
+        let cfg = Ipv4Config {
+            addr: [10, 0, 2, 15],
+            prefix: 24,
+            gateway: [10, 0, 2, 2],
+        };
+        st.attach_ext(ExtNic::Frames(FrameNic::new()), [2, 0, 0, 0, 0, 1], cfg);
+        // Far side: 10.0.2.2 serving one TCP connection on 18080.
+        let mut pnic = FrameNic::new();
+        let mut piface = Interface::new(
+            Config::new(HardwareAddress::Ethernet(EthernetAddress([
+                2, 0, 0, 0, 0, 9,
+            ]))),
+            &mut pnic,
+            Instant::from_millis(0),
+        );
+        piface.update_ip_addrs(|a| {
+            let _ = a.push(IpCidr::new(IpAddress::v4(10, 0, 2, 2), 24));
+        });
+        let mut pset = SocketSet::new(Vec::new());
+        let ph = pset.add(tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 4096]),
+            tcp::SocketBuffer::new(vec![0; 4096]),
+        ));
+        pset.get_mut::<tcp::Socket>(ph).listen(18080).unwrap();
+
+        let mut c = Sock::new(Kind::Stream);
+        c.nonblocking = true;
+        let dst = IpEndpoint::new(IpAddress::v4(10, 0, 2, 2), 18080);
+        assert_eq!(st.connect(&mut c, dst), Err(EINPROGRESS));
+        let (lo_l, mut lo_c, mut lo_a) = connect_pair(&mut st, 7000);
+        let mut got = Vec::new();
+        let mut sent = false;
+        let mut replied = false;
+        for ms in 1..2000u64 {
+            while let Some(f) = st.ext_frames().pop_tx() {
+                // Only the external flow reaches the wire.
+                assert!(
+                    !f.windows(4).any(|w| w == [127, 0, 0, 1]),
+                    "loopback leaked"
+                );
+                pnic.push_rx(f);
+            }
+            piface.poll(Instant::from_millis(ms as i64), &mut pnic, &mut pset);
+            let p = pset.get_mut::<tcp::Socket>(ph);
+            if p.can_recv() {
+                p.recv(|b| {
+                    got.extend_from_slice(b);
+                    (b.len(), ())
+                })
+                .unwrap();
+            }
+            if got == b"ping" && !replied {
+                p.send_slice(b"pong").unwrap();
+                p.close();
+                replied = true;
+            }
+            piface.poll(Instant::from_millis(ms as i64), &mut pnic, &mut pset);
+            while let Some(f) = pnic.pop_tx() {
+                st.ext_frames().push_rx(f);
+            }
+            st.poll(ms);
+            if !sent && st.readiness(&c) & POLLOUT != 0 {
+                assert_eq!(st.connect(&mut c, dst), Err(EISCONN));
+                assert_eq!(st.send(&mut c, b"ping", None), Ok(4));
+                sent = true;
+            }
+            if replied {
+                let mut buf = [0u8; 16];
+                if let Ok((n, _, _)) = st.recv(&mut c, &mut buf, false) {
+                    if n == 0 {
+                        break;
+                    }
+                    assert_eq!(&buf[..n], b"pong");
+                }
+            }
+        }
+        assert!(
+            sent && replied,
+            "external handshake/exchange did not complete"
+        );
+        assert_eq!(st.local_addr(&c).addr, IpAddress::v4(10, 0, 2, 15));
+        assert_eq!(st.peer_addr(&c), Ok(dst));
+        // Loopback still works alongside.
+        assert_eq!(st.send(&mut lo_c, b"x", None), Ok(1));
+        let mut b = [0u8; 4];
+        assert_eq!(st.recv(&mut lo_a, &mut b, false).map(|r| r.0), Ok(1));
+        // Our own external address is local, as on Linux.
+        let mut l2 = lo_l;
+        st.close(&mut l2);
+        let _ = st
+            .route(IpEndpoint::new(IpAddress::v4(10, 0, 2, 15), 1))
+            .map(|r| assert!(!r.1));
+        // UDP to a broadcast address has no route.
+        let mut u = Sock::new(Kind::Dgram);
+        assert_eq!(
+            st.send(
+                &mut u,
+                b"x",
+                Some(IpEndpoint::new(IpAddress::v4(255, 255, 255, 255), 9))
+            ),
+            Err(ENETUNREACH)
+        );
     }
 }

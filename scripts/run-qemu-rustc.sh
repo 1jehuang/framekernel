@@ -47,6 +47,7 @@ timeout "${QEMU_TIMEOUT_SECONDS:-$wall}" qemu-system-x86_64 \
   -drive file="$NVME_IMG",format=raw,if=none,id=nvm \
   -device nvme,serial=rustkernel,drive=nvm \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+  ${RUSTC_QEMU_EXTRA:-} \
   -no-reboot 2>&1 | tee "$SERIAL_LOG"
 rc=${PIPESTATUS[0]}
 set -e

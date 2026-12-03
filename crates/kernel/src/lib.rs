@@ -209,6 +209,9 @@ fn e1000_external_http_test(dev: &hal::pci::PciDevice) {
             nic.hw().rx_packets()
         ),
     }
+    // Userspace AF_INET sockets reach non-loopback addresses through it.
+    linux_abi::attach_external_nic(inet::ExtNic::E1000(nic), mac, cfg);
+    kprintln!("[rust-kernel] NET: e1000 attached to the AF_INET socket stack");
 }
 
 /// AWS ENA external exchange: DHCP lease from the VPC, then a real TCP/HTTP GET to the
@@ -1506,6 +1509,24 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     kprintln!(
                         "[rust-kernel] syscall acceptance: fsync family, madvise DONTNEED zero-fill, getpgid/getsid, time, linkat"
                     );
+                }
+                if cproc.vfs.read_file("/", "/bin/curl").is_ok() {
+                    // Real curl through AF_INET -> smoltcp -> e1000 -> QEMU
+                    // slirp to the host's server (run-qemu-net-curl.sh).
+                    let (_, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        118,
+                        "/bin/curl",
+                        &[
+                            "/bin/curl",
+                            "-sS",
+                            "--max-time",
+                            "30",
+                            "http://10.0.2.2:18080/rust-kernel-net-probe",
+                        ],
+                    );
+                    kprintln!("[rust-kernel] NET curl exit status={status}");
+                    assert_eq!(status, 0, "guest curl to the host failed");
                 }
                 if cproc.vfs.read_file("/", "/bin/memcg_accept").is_ok() {
                     // Launch the tenant under a control-plane quota (the parent

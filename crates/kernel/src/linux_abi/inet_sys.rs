@@ -20,6 +20,25 @@ fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> R {
     f(st)
 }
 
+/// Hand the external NIC (with its DHCP lease) to the socket stack:
+/// non-loopback destinations then route through it.
+pub(crate) fn attach_external(nic: inet::ExtNic, mac: [u8; 6], cfg: crate::smol_net::Ipv4Config) {
+    with_stack(|st| st.attach_ext(nic, mac, cfg));
+}
+
+/// NIC polling period while sockets wait on the external interface.
+const NIC_POLL_NS: u64 = 1_000_000;
+
+/// A deadline for I/O waits while external sockets exist: NIC frames raise
+/// no wakeup, so the waiter retries (and polls the NIC) every millisecond.
+pub(super) fn nic_poll_deadline() -> Option<u64> {
+    let busy = match STACK.try_lock() {
+        Some(g) => g.as_ref().is_some_and(|st| st.ext_active()),
+        None => true,
+    };
+    busy.then(|| tasks::now_ns() + NIC_POLL_NS)
+}
+
 /// One open AF_INET socket (shared by its duplicated descriptors).
 pub(crate) struct InetFile {
     pub(crate) sock: SpinLock<Sock>,

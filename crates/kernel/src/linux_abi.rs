@@ -4587,6 +4587,7 @@ fn truncated_slot(fds: &[Option<FdEntry>]) -> bool {
 mod inet_sys;
 mod tasks;
 mod unix_sys;
+pub(crate) use inet_sys::attach_external as attach_external_nic;
 pub use tasks::{preempt_hook, sched_counters};
 
 /// The process running on each CPU (SMP: indexed by `hal::percpu::cpu_id`).
