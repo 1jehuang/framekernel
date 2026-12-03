@@ -66,7 +66,7 @@ fn run_build_fixture_in(
     let previous_pml4 = hal::paging::active_pml4();
     let pml4 = hal::paging::create_user_pml4().expect("fixture PML4");
     hal::paging::switch_pml4(pml4);
-    let loaded = elf::load_elf64_with_interp_args(
+    let loaded = elf::load_elf64_with_interp_args_shared(
         &image,
         &vfs,
         "/",

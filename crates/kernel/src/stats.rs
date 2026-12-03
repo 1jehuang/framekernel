@@ -52,19 +52,21 @@ pub enum Ctr {
     VfsLookups,
     WbufReload,
     ElfEagerPages,
+    ElfSharedPages,
     FaultAroundPages,
     ReadBytes,
     WriteBytes,
     ConsoleBytes,
     PipeBytes,
 }
-const NCTR: usize = 10;
+const NCTR: usize = 11;
 const CTR_NAMES: [&str; NCTR] = [
     "zero_bytes",
     "copy_bytes",
     "vfs_lookups",
     "wbuf_reload_bytes",
     "elf_eager_pages",
+    "elf_shared_pages",
     "fault_around_pages",
     "read_bytes",
     "write_bytes",

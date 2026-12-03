@@ -2200,6 +2200,38 @@ static SHARED_RO_PAGES: SpinLock<
     alloc::collections::BTreeMap<(usize, usize), (mm::SharedFrame, Arc<[u8]>)>,
 > = SpinLock::new(alloc::collections::BTreeMap::new());
 
+/// Map file page `file_pos` of `data` read-only at `va` from the shared
+/// cross-tenant page cache, filling the cache on a miss. Returns `Some(hit)`.
+pub(crate) fn map_shared_file_page(
+    data: &Arc<[u8]>,
+    file_pos: usize,
+    va: u64,
+    flags: PageFlags,
+) -> Option<bool> {
+    let key = (data.as_ptr() as usize, file_pos);
+    let mut cache = SHARED_RO_PAGES.lock();
+    let (shared, hit) = if let Some(&(f, _)) = cache.get(&key) {
+        (f, true)
+    } else {
+        let frame = mm::alloc_frame()?;
+        let copy_len = data.len().saturating_sub(file_pos).min(PAGE_SIZE as usize);
+        if copy_len < PAGE_SIZE as usize {
+            mm::zero_frame(&frame);
+            crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
+        }
+        if copy_len > 0 {
+            let _ = mm::write_frame(&frame, 0, &data[file_pos..file_pos + copy_len]);
+            crate::stats::add(crate::stats::Ctr::CopyBytes, copy_len as u64);
+        }
+        // The cache takes ownership; cached frames are never freed.
+        let shared = frame.into_shared();
+        cache.insert(key, (shared, data.clone()));
+        (shared, false)
+    };
+    paging::map_4k_shared(va, shared, flags).ok()?;
+    Some(hit)
+}
+
 /// Frames held by the cross-tenant shared read-only page cache.
 pub fn shared_ro_frames() -> usize {
     SHARED_RO_PAGES.lock().len()
@@ -2769,7 +2801,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
         return SyscallAction::Return(-ENOMEM);
     };
     paging::switch_pml4(child_pml4);
-    let loaded = match crate::elf::load_elf64_with_interp_args(
+    let loaded = match crate::elf::load_elf64_with_interp_args_shared(
         &elf_bytes,
         &parent.vfs,
         &parent.cwd,

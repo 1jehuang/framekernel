@@ -1,5 +1,6 @@
 //! Safe ELF64 static executable loader for x86_64 Linux binaries.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use hal::paging::{FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_USER, FLAG_WRITABLE, PageFlags};
 use hal::{PAGE_SIZE, mm, paging, uaccess};
@@ -47,6 +48,18 @@ pub fn load_elf64(image: &[u8]) -> Result<LoadedElf, &'static str> {
 /// Load a static/PIE ELF64 binary with explicit `argv`, `envp`, and optional `AT_BASE` override.
 pub fn load_elf64_with_args(
     image: &[u8],
+    argv: &[&str],
+    envp: &[&str],
+    at_base_override: Option<u64>,
+) -> Result<LoadedElf, &'static str> {
+    load_elf64_shared(image, None, argv, envp, at_base_override)
+}
+
+/// As `load_elf64_with_args`; with `shared` (the same bytes as a VFS `Arc`),
+/// read-only segments map zero-copy from the cross-tenant page cache.
+fn load_elf64_shared(
+    image: &[u8],
+    shared: Option<&Arc<[u8]>>,
     argv: &[&str],
     envp: &[&str],
     at_base_override: Option<u64>,
@@ -137,6 +150,11 @@ pub fn load_elf64_with_args(
         let end_page = (end_vaddr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
 
         let mut page = start_page;
+        if map_ro_segment_shared(
+            shared, writable, p_offset, p_vaddr, p_filesz, p_memsz, start_page, end_page, flags,
+        ) {
+            page = end_page;
+        }
         while page < end_page {
             let frame = mm::alloc_frame().ok_or("OOM allocating ELF segment frame")?;
             mm::zero_frame(&frame);
@@ -299,13 +317,37 @@ pub fn load_elf64_with_interp_args(
     argv: &[&str],
     envp: &[&str],
 ) -> Result<LoadedElf, &'static str> {
+    load_interp_inner(image, None, vfs, cwd, argv, envp)
+}
+
+/// As `load_elf64_with_interp_args`, mapping read-only segments of the
+/// executable and its `PT_INTERP` zero-copy from the shared page cache.
+pub fn load_elf64_with_interp_args_shared(
+    image: &Arc<[u8]>,
+    vfs: &crate::vfs::CowVfs,
+    cwd: &str,
+    argv: &[&str],
+    envp: &[&str],
+) -> Result<LoadedElf, &'static str> {
+    load_interp_inner(image, Some(image), vfs, cwd, argv, envp)
+}
+
+fn load_interp_inner(
+    image: &[u8],
+    shared: Option<&Arc<[u8]>>,
+    vfs: &crate::vfs::CowVfs,
+    cwd: &str,
+    argv: &[&str],
+    envp: &[&str],
+) -> Result<LoadedElf, &'static str> {
     const INTERP_BASE: u64 = 0x0000_0080_0800_0000;
     if let Some(interp_path) = parse_interp(image) {
         let interp_bytes = vfs
             .read_file(cwd, interp_path)
             .map_err(|_| "PT_INTERP dynamic linker not found in VFS")?;
-        let mut main_loaded = load_elf64_with_args(image, argv, envp, Some(INTERP_BASE))?;
-        let interp_loaded = load_elf64_at(&interp_bytes, Some(INTERP_BASE))?;
+        let mut main_loaded = load_elf64_shared(image, shared, argv, envp, Some(INTERP_BASE))?;
+        let interp_shared = shared.map(|_| &interp_bytes);
+        let interp_loaded = load_elf64_at(&interp_bytes, interp_shared, Some(INTERP_BASE))?;
         main_loaded.mapped_pages.extend(interp_loaded.mapped_pages);
         return Ok(LoadedElf {
             entry_rip: interp_loaded.entry_rip,
@@ -313,11 +355,15 @@ pub fn load_elf64_with_interp_args(
             mapped_pages: main_loaded.mapped_pages,
         });
     }
-    load_elf64_with_args(image, argv, envp, None)
+    load_elf64_shared(image, shared, argv, envp, None)
 }
 
 /// Load a static or PIE ELF64 at an explicit `bias_override` (used for `PT_INTERP`).
-fn load_elf64_at(image: &[u8], bias_override: Option<u64>) -> Result<LoadedElf, &'static str> {
+fn load_elf64_at(
+    image: &[u8],
+    shared: Option<&Arc<[u8]>>,
+    bias_override: Option<u64>,
+) -> Result<LoadedElf, &'static str> {
     if image.len() < 64 || &image[0..4] != b"\x7fELF" || image[4] != 2 || image[5] != 1 {
         return Err("invalid ELF64 header");
     }
@@ -362,6 +408,12 @@ fn load_elf64_at(image: &[u8], bias_override: Option<u64>) -> Result<LoadedElf, 
         let start_page = p_vaddr & !(PAGE_SIZE - 1);
         let end_page = (p_vaddr + p_memsz + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let mut page = start_page;
+        let writable = (p_flags & PF_W) != 0;
+        if map_ro_segment_shared(
+            shared, writable, p_offset, p_vaddr, p_filesz, p_memsz, start_page, end_page, flags,
+        ) {
+            page = end_page;
+        }
         while page < end_page {
             let frame = mm::alloc_frame().ok_or("OOM allocating interp frame")?;
             mm::zero_frame(&frame);
@@ -384,6 +436,51 @@ fn load_elf64_at(image: &[u8], bias_override: Option<u64>) -> Result<LoadedElf, 
         user_rsp: 0,
         mapped_pages,
     })
+}
+
+/// Map a read-only, fully file-backed PT_LOAD segment zero-copy from the shared
+/// page cache (as Linux maps file pages). Returns `false` (caller copies) when
+/// not applicable. Shared leaves are never freed by `unload_elf` or teardown.
+#[allow(clippy::too_many_arguments)]
+fn map_ro_segment_shared(
+    shared: Option<&Arc<[u8]>>,
+    writable: bool,
+    p_offset: usize,
+    p_vaddr: u64,
+    p_filesz: usize,
+    p_memsz: u64,
+    start_page: u64,
+    end_page: u64,
+    flags: PageFlags,
+) -> bool {
+    #[cfg(any(target_os = "uefi", target_os = "none"))]
+    {
+        let Some(data) = shared else {
+            return false;
+        };
+        let misalign = (p_vaddr - start_page) as usize;
+        if writable || p_filesz as u64 != p_memsz || p_offset % PAGE_SIZE as usize != misalign {
+            return false;
+        }
+        let file_base = p_offset - misalign;
+        let mut page = start_page;
+        while page < end_page {
+            let pos = file_base + (page - start_page) as usize;
+            if crate::linux_abi::map_shared_file_page(data, pos, page, flags).is_none() {
+                return false; // remaining pages fall back to private copies
+            }
+            crate::stats::add(crate::stats::Ctr::ElfSharedPages, 1);
+            page += PAGE_SIZE;
+        }
+        true
+    }
+    #[cfg(not(any(target_os = "uefi", target_os = "none")))]
+    {
+        let _ = (
+            shared, writable, p_offset, p_vaddr, p_filesz, p_memsz, start_page, end_page, flags,
+        );
+        false
+    }
 }
 
 /// Unmap and free all pages owned by a loaded ELF image.
