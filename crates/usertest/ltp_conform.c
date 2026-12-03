@@ -1254,6 +1254,61 @@ static int t_stat_ino(void) {
     unlink(a), unlink(b), unlink(l);
     return 0;
 }
+/* link01-style: a hard link names the same inode. st_nlink counts names,
+ * writes through either name (also via an fd held open on the other) are
+ * visible through both, unlink/rename-over drop one name, and the data
+ * lives until the last name goes. */
+static int t_link_hard(void) {
+    char a[128], b[128], c[128], d[128];
+    struct stat sa, sb;
+    char buf[16] = {0};
+    mkpath(a, "ha");
+    mkpath(b, "hb");
+    mkpath(c, "hc");
+    mkpath(d, "hd");
+    unlink(a), unlink(b), unlink(c), rmdir(d);
+    int fd = open(a, O_CREAT | O_RDWR, 0640);
+    CHECK(fd >= 0 && write(fd, "one", 3) == 3);
+    CHECK(fstat(fd, &sa) == 0 && sa.st_nlink == 1);
+    CHECK(link(a, b) == 0);
+    FAILS(link(a, b), EEXIST);
+    FAILS(link(c, d), ENOENT);
+    CHECK(mkdir(d, 0755) == 0);
+    FAILS(link(d, c), EPERM);
+    CHECK(rmdir(d) == 0);
+    CHECK(stat(a, &sa) == 0 && stat(b, &sb) == 0);
+    CHECK(sa.st_nlink == 2 && sb.st_nlink == 2 && sa.st_ino == sb.st_ino);
+    CHECK(fstat(fd, &sa) == 0 && sa.st_nlink == 2);
+    CHECK((sb.st_mode & 07777) == 0640 && sb.st_size == 3);
+    /* write via the open fd on a, read via b without closing */
+    CHECK(pwrite(fd, "TWO", 3, 0) == 3);
+    int fb = open(b, O_RDWR);
+    CHECK(fb >= 0 && pread(fb, buf, 3, 0) == 3 && memcmp(buf, "TWO", 3) == 0);
+    /* write via b, read via a */
+    CHECK(pwrite(fb, "33", 2, 3) == 2);
+    close(fb);
+    CHECK(pread(fd, buf, 5, 0) == 5 && memcmp(buf, "TWO33", 5) == 0);
+    CHECK(chmod(b, 0600) == 0);
+    CHECK(stat(a, &sa) == 0 && (sa.st_mode & 07777) == 0600);
+    /* third name, then rename-over and unlink drop names */
+    CHECK(link(b, c) == 0);
+    CHECK(stat(a, &sa) == 0 && sa.st_nlink == 3);
+    CHECK(rename(c, a) == 0); /* same inode: no-op */
+    CHECK(stat(c, &sa) == 0 && sa.st_nlink == 3);
+    close(open(d, O_CREAT | O_WRONLY, 0600));
+    CHECK(rename(d, c) == 0);
+    CHECK(stat(a, &sa) == 0 && sa.st_nlink == 2);
+    CHECK(stat(c, &sb) == 0 && sb.st_nlink == 1 && sb.st_ino != sa.st_ino);
+    CHECK(unlink(a) == 0);
+    CHECK(stat(b, &sb) == 0 && sb.st_nlink == 1 && sb.st_size == 5);
+    CHECK(fstat(fd, &sa) == 0 && sa.st_nlink == 1);
+    int fr = open(b, O_RDONLY);
+    CHECK(fr >= 0 && read(fr, buf, 5) == 5 && memcmp(buf, "TWO33", 5) == 0);
+    close(fr);
+    close(fd);
+    unlink(b), unlink(c);
+    return 0;
+}
 static int t_rw_iov(void) {
     char p[128];
     mkpath(p, "iov");
@@ -1611,6 +1666,7 @@ static const struct tcase cases[] = {
     {"chdir01", t_chdir01},
     {"rename01", t_rename01},
     {"stat_ino", t_stat_ino},
+    {"link_hard", t_link_hard},
     {"rw_iov", t_rw_iov},
     {"access01", t_access_faccessat},
     {"proc_self", t_proc_self},

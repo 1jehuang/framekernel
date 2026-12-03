@@ -1568,8 +1568,9 @@ impl ProcessContext {
         let Some((wpath, _)) = self.wbuf.as_ref() else {
             return false;
         };
+        // A hard-linked buffered file is visible under its other names too.
         let fd_is_other = |fd: u64| match self.fds.get(fd as usize) {
-            Some(Some(FdEntry::File { path, .. })) => path != wpath,
+            Some(Some(FdEntry::File { path, .. })) => path != wpath && self.vfs.nlink(wpath) == 1,
             Some(Some(_)) => true,
             _ => true,
         };
@@ -1825,7 +1826,7 @@ impl ProcessContext {
             SYS_SIGALTSTACK => self.sys_sigaltstack(args.a1, args.a2),
             SYS_FCNTL => self.sys_fcntl(args.a1 as usize, args.a2, args.a3),
             SYS_STATX => self.sys_statx(args.a1 as i64, args.a2, args.a3, args.a5),
-            SYS_LINK => self.sys_link_copy(args.a1, args.a2),
+            SYS_LINK => self.sys_link(args.a1, args.a2, false),
             SYS_SYMLINK => self.sys_symlinkat(args.a1, AT_FDCWD, args.a2),
             SYS_IOCTL => self.sys_ioctl(args.a1 as usize, args.a2, args.a3),
             SYS_PREAD64 => self.sys_pread64(args.a1 as usize, args.a2, args.a3, args.a4),
@@ -2000,7 +2001,7 @@ impl ProcessContext {
                 } else if args.a5 & !0x1400 != 0 {
                     -EINVAL
                 } else {
-                    self.sys_link_copy(args.a2, args.a4)
+                    self.sys_link(args.a2, args.a4, args.a5 & 0x400 != 0)
                 }
             }
             SYS_ARCH_PRCTL => self.sys_arch_prctl(args.a1, args.a2),
@@ -4205,8 +4206,12 @@ impl ProcessContext {
         stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
         let mode = node_mode(&self.vfs, "/", &norm) as u16;
         stx[28..30].copy_from_slice(&mode.to_le_bytes());
-        // stx_nlink, as `fstat` reports it (dirs 2, files 1).
-        let nlink: u32 = if is_dir { 2 } else { 1 };
+        // stx_nlink, as `fstat` reports it (dirs 2, files their link count).
+        let nlink: u32 = if is_dir {
+            2
+        } else {
+            self.vfs.nlink(&norm) as u32
+        };
         stx[16..20].copy_from_slice(&nlink.to_le_bytes());
         stx[32..40].copy_from_slice(&self.vfs.ino(&norm).to_le_bytes());
         stx[140..144].copy_from_slice(&1u32.to_le_bytes()); // stx_dev_minor (st_dev 1)
@@ -4250,7 +4255,8 @@ impl ProcessContext {
             .unwrap_or_else(|e| e.to_errno())
     }
 
-    fn sys_link_copy(&mut self, old_ptr: u64, new_ptr: u64) -> i64 {
+    /// `link`/`linkat`: a real hard link (one inode, two names; st_nlink 2).
+    fn sys_link(&mut self, old_ptr: u64, new_ptr: u64, follow: bool) -> i64 {
         let old_p = match self.read_user_cstr(old_ptr) {
             Ok(p) => p,
             Err(e) => return e,
@@ -4259,20 +4265,10 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if self.file_data(&self.cwd, &new_p).is_ok() || self.vfs.is_dir(&self.cwd, &new_p) {
-            return -17; // EEXIST
-        }
-        let data = match self.file_data(&self.cwd, &old_p) {
-            Ok(d) => d,
-            Err(e) => return e.to_errno(),
-        };
-        // Share the frames: the copy diverges per page on the next write.
-        // A link shares the inode, so it keeps the source's permission bits.
-        let mode = self.vfs.file_mode(&self.cwd, &old_p).unwrap_or(0o644);
+        // The new name must see bytes still pending in the write-back buffer.
+        self.flush_wbuf();
         self.vfs
-            .write_file_arc(&self.cwd, &new_p, data)
-            .and_then(|()| self.vfs.chmod(&self.cwd, &new_p, mode))
-            .and_then(|()| self.vfs.link_ino(&self.cwd, &old_p, &new_p))
+            .link(&self.cwd, &old_p, &new_p, follow)
             .map(|()| 0)
             .unwrap_or_else(|e| e.to_errno())
     }
@@ -4310,7 +4306,7 @@ impl ProcessContext {
         if let Ok(norm) = crate::vfs::CowVfs::normalize_path(&self.cwd, &path) {
             st[0..8].copy_from_slice(&1u64.to_le_bytes());
             st[8..16].copy_from_slice(&self.vfs.ino(&norm).to_le_bytes());
-            st[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
+            st[16..24].copy_from_slice(&self.vfs.nlink(&norm).to_le_bytes()); // st_nlink
             st[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
         }
         if self.vfs.is_dir(&self.cwd, &path)
@@ -4460,7 +4456,7 @@ impl ProcessContext {
                 let mode = pmode.unwrap_or_else(|| node_mode(&self.vfs, "/", path));
                 st[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
                 st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
-                st[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
+                st[16..24].copy_from_slice(&self.vfs.nlink(path).to_le_bytes()); // st_nlink
                 st[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
                 st[24..28].copy_from_slice(&mode.to_le_bytes());
                 st[48..56].copy_from_slice(&len.to_le_bytes());

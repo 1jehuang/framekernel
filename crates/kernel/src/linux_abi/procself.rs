@@ -222,13 +222,12 @@ impl ProcessContext {
         let mut lines: Vec<MapLine<'_>> = v
             .iter()
             .map(|m| {
-                map_line(
-                    m.start,
-                    m.end,
-                    m.flags.0,
-                    m.file_off,
-                    m.file_path.as_deref(),
-                )
+                let path = m.file_path.as_deref();
+                MapLine {
+                    // Same identity as stat: survives rename, shared by links.
+                    inode: path.map_or(0, |p| self.vfs.ino(p)),
+                    ..map_line(m.start, m.end, m.flags.0, m.file_off, path)
+                }
             })
             .collect();
         // Linux names the brk area `[heap]` once it has grown, and always

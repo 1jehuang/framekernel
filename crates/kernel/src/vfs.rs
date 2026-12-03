@@ -41,6 +41,8 @@ pub enum VfsError {
     CrossDevice,
     /// Too many symlink expansions, or `O_NOFOLLOW` on a link: ELOOP.
     Loop,
+    /// `link` of a directory (EPERM).
+    NotPermitted,
 }
 
 /// Linux `NAME_MAX`: the longest single path component, in bytes.
@@ -64,6 +66,7 @@ impl VfsError {
             Self::ReadOnly => -30,      // -EROFS
             Self::CrossDevice => -18,   // -EXDEV
             Self::Loop => -40,          // -ELOOP
+            Self::NotPermitted => -1,   // -EPERM
         }
     }
 }
@@ -102,9 +105,19 @@ pub struct VfsSnapshot {
     inos: Inos,
 }
 
-/// Inode numbers that differ from [`path_ino`] (renamed, linked, or names
-/// whose hash moved away). `Arc` so snapshots and forks stay O(1).
-type Inos = Arc<BTreeMap<String, u64>>;
+/// Inode identity beyond the default [`path_ino`]. `Arc` so snapshots and
+/// forks stay O(1) (copy-on-write on the first rename/link/unlink after).
+type Inos = Arc<InoTable>;
+
+#[derive(Clone, Debug, Default)]
+struct InoTable {
+    /// Numbers that differ from [`path_ino`] (renamed, linked, or names
+    /// whose hash moved away).
+    by_path: BTreeMap<String, u64>,
+    /// Hard-link groups (only inodes ever `link`ed): every name of the
+    /// inode. Their entries always hold the same payload Arc and mode.
+    names: BTreeMap<u64, alloc::collections::BTreeSet<String>>,
+}
 
 /// Default inode number of a normalized path (FNV-1a, odd, nonzero). Names
 /// never renamed or linked keep it, so `st_ino` is stable across stats.
@@ -463,12 +476,20 @@ impl CowVfs {
             Err(_) => path_ino(norm),
         }
     }
-    /// Give the (already created) link `new` the inode number of `old`.
-    pub fn link_ino(&mut self, cwd: &str, old: &str, new: &str) -> Result<(), VfsError> {
-        let o = self.xl_at(cwd, old, false, true)?;
+    /// `st_nlink` of a regular file at an already-canonical path.
+    pub fn nlink(&self, norm: &str) -> u64 {
+        match self.translate(norm.to_string(), false) {
+            Ok(p) => self.inner.lock().nlink(&p),
+            Err(_) => 1,
+        }
+    }
+    /// `link(old, new)`: a second name for the same inode. Writes through
+    /// either name are visible through both; `old` is not followed (Linux
+    /// `link` without AT_SYMLINK_FOLLOW).
+    pub fn link(&mut self, cwd: &str, old: &str, new: &str, follow: bool) -> Result<(), VfsError> {
+        let o = self.xl_at(cwd, old, false, follow)?;
         let n = self.xl_at(cwd, new, true, false)?;
-        self.inner.lock().link_ino(&o, &n);
-        Ok(())
+        self.inner.lock().link("/", &o, &n)
     }
     pub fn fork(&mut self) -> Self {
         let s = self.inner.lock().fork();
@@ -900,25 +921,104 @@ impl VfsState {
     /// `st_ino` of the normalized path `norm`.
     pub fn ino(&self, norm: &str) -> u64 {
         self.inos
+            .by_path
             .get(norm)
             .copied()
             .unwrap_or_else(|| path_ino(norm))
     }
 
-    /// The name `path` stops naming its inode: if its number was ever
-    /// pinned or moved, later files there get a fresh one.
-    fn forget_ino(&mut self, path: &str) {
-        if self.inos.contains_key(path) {
-            Arc::make_mut(&mut self.inos).insert(path.to_string(), fresh_ino());
+    /// `st_nlink` of the regular file `norm` (1 unless hard-linked).
+    pub fn nlink(&self, norm: &str) -> u64 {
+        self.inos
+            .names
+            .get(&self.ino(norm))
+            .map_or(1, |n| n.len().max(1) as u64)
+    }
+
+    /// The name `path` stops naming its inode (unlink, rename-over). If its
+    /// number was ever pinned or moved, later files there get a fresh one.
+    /// Returns a surviving hard link that inherits `path`'s byte charge.
+    fn forget_ino(&mut self, path: &str) -> Option<String> {
+        if !self.inos.by_path.contains_key(path) {
+            return None;
+        }
+        let ino = self.ino(path);
+        let t = Arc::make_mut(&mut self.inos);
+        t.by_path.insert(path.to_string(), fresh_ino());
+        let names = t.names.get_mut(&ino)?;
+        names.remove(path);
+        let heir = names.first().cloned();
+        if names.len() <= 1 {
+            t.names.remove(&ino);
+        }
+        heir
+    }
+
+    /// Remove name `path` from the charges, handing its byte charge to a
+    /// surviving hard link (the payload lives on there).
+    fn drop_name(&mut self, path: &str) {
+        let charge = self.charges.remove(path);
+        match (self.forget_ino(path), charge) {
+            (Some(heir), Some(c)) => *self.charges.entry(heir).or_insert(0) += c,
+            (None, Some(c)) => self.delta_bytes -= c,
+            _ => (),
         }
     }
 
-    /// Hard link `new` to `old`'s inode number (both normalized).
-    pub fn link_ino(&mut self, old: &str, new: &str) {
-        let ino = self.ino(old);
+    /// After `path`'s entry changed, give every other hard link of its
+    /// inode the same payload and mode (one inode, many names). The bytes
+    /// stay charged once, to `path`: with `new_payload` the others' charges
+    /// (for the old bytes) are released, otherwise they move to `path`.
+    fn sync_links(&mut self, path: &str, new_payload: bool) {
+        let Some(names) = self.inos.names.get(&self.ino(path)) else {
+            return;
+        };
+        let Some(entry) = self.overlay.get(path).cloned() else {
+            return;
+        };
+        let others: Vec<String> = names.iter().filter(|n| *n != path).cloned().collect();
+        for n in others {
+            if let Some(c) = self.charges.get_mut(&n).map(core::mem::take) {
+                if new_payload {
+                    self.delta_bytes -= c;
+                } else {
+                    *self.charges.entry(path.to_string()).or_insert(0) += c;
+                }
+            }
+            self.overlay.insert(n, entry.clone());
+        }
+    }
+
+    /// `link(old, new)` for a regular file: `new` names the same inode.
+    pub fn link(&mut self, cwd: &str, old: &str, new: &str) -> Result<(), VfsError> {
+        let old = Self::normalize_path(cwd, old)?;
+        let new = Self::normalize_path(cwd, new)?;
+        let entry = match self.lookup_entry(&old) {
+            Some(OverlayEntry::Dir(_)) => return Err(VfsError::NotPermitted),
+            Some(OverlayEntry::Whiteout) | None => return Err(VfsError::NotFound),
+            Some(e) => e.clone(),
+        };
+        if self.lookup_entry(&new).is_some() {
+            return Err(VfsError::AlreadyExists);
+        }
+        if let Some(slash) = new.rfind('/') {
+            match self.lookup_entry(if slash == 0 { "/" } else { &new[..slash] }) {
+                Some(OverlayEntry::Dir(_)) => (),
+                None => return Err(VfsError::NotFound),
+                _ => return Err(VfsError::NotDir),
+            }
+        }
+        self.admit_name(&new)?;
+        self.charges.insert(new.clone(), 0);
+        self.overlay.insert(new.clone(), entry);
+        let ino = self.ino(&old);
         let t = Arc::make_mut(&mut self.inos);
-        t.insert(old.to_string(), ino);
-        t.insert(new.to_string(), ino);
+        t.by_path.insert(old.clone(), ino);
+        t.by_path.insert(new.clone(), ino);
+        let names = t.names.entry(ino).or_default();
+        names.insert(old);
+        names.insert(new);
+        Ok(())
     }
 
     /// Snapshot the current state and make it the new baseline for `/proc/self/vfs_diff`.
@@ -1184,7 +1284,8 @@ impl VfsState {
             self.admit_name(&path)?;
             self.charges.insert(path.clone(), 0);
         }
-        self.overlay.insert(path, entry);
+        self.overlay.insert(path.clone(), entry);
+        self.sync_links(&path, false);
         Ok(())
     }
 
@@ -1202,6 +1303,7 @@ impl VfsState {
                 kill |= 0o2000;
             }
             *mode &= !kill;
+            self.sync_links(path, false);
         }
     }
 
@@ -1236,7 +1338,9 @@ impl VfsState {
         self.admit_name(&path)?;
         self.charges.insert(path.clone(), data.len());
         self.delta_bytes = new_delta;
-        self.overlay.insert(path, OverlayEntry::File(data, mode));
+        self.overlay
+            .insert(path.clone(), OverlayEntry::File(data, mode));
+        self.sync_links(&path, true);
         Ok(())
     }
 
@@ -1352,7 +1456,7 @@ impl VfsState {
             return Err(VfsError::NotEmpty);
         }
         self.charges.remove(&path);
-        self.forget_ino(&path);
+        let _ = self.forget_ino(&path);
         self.hide(path);
         Ok(())
     }
@@ -1373,16 +1477,13 @@ impl VfsState {
         let path = Self::normalize_path(cwd, raw)?;
         match self.lookup_entry(&path) {
             Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..) | OverlayEntry::Symlink(_)) => {
-                if let Some(charge) = self.charges.remove(&path) {
-                    self.delta_bytes -= charge;
-                }
-                self.forget_ino(&path);
+                self.drop_name(&path);
                 self.hide(path);
                 Ok(())
             }
             Some(OverlayEntry::Socket(..)) => {
                 self.charges.remove(&path);
-                self.forget_ino(&path);
+                let _ = self.forget_ino(&path);
                 self.hide(path);
                 Ok(())
             }
@@ -1441,6 +1542,16 @@ impl VfsState {
         if old == new {
             return Ok(());
         }
+        // Two names of one inode: Linux rename does nothing and succeeds.
+        if dst.is_some()
+            && self
+                .inos
+                .names
+                .get(&self.ino(&old))
+                .is_some_and(|n| n.contains(&new))
+        {
+            return Ok(());
+        }
         let is_dir = matches!(src, OverlayEntry::Dir(_));
         if is_dir
             && new
@@ -1486,9 +1597,7 @@ impl VfsState {
         for (from, entry) in moves {
             let to = format!("{new}{}", &from[old.len()..]);
             renumber.push((self.ino(&from), from.clone(), to.clone()));
-            if let Some(replaced) = self.charges.remove(&to) {
-                self.delta_bytes -= replaced;
-            }
+            self.drop_name(&to);
             let charge = self.charges.remove(&from).unwrap_or(0);
             self.charges.insert(to.clone(), charge);
             self.hide(from);
@@ -1498,8 +1607,12 @@ impl VfsState {
         // gets a fresh one so its old hash (now carried by `to`) is not reused.
         let t = Arc::make_mut(&mut self.inos);
         for (ino, from, to) in renumber {
-            t.insert(from, fresh_ino());
-            t.insert(to, ino);
+            t.by_path.insert(from.clone(), fresh_ino());
+            t.by_path.insert(to.clone(), ino);
+            if let Some(names) = t.names.get_mut(&ino) {
+                names.remove(&from);
+                names.insert(to);
+            }
         }
         Ok(())
     }
@@ -2024,6 +2137,61 @@ mod tests {
     }
 
     #[test]
+    fn hard_links_share_content_nlink_and_charge_once() {
+        let mut v = CowVfs::new(1 << 20);
+        v.write_file("/tmp", "a", &[7u8; 100]).unwrap();
+        let used = v.delta_bytes();
+        assert_eq!(v.nlink("/tmp/a"), 1);
+        v.link("/tmp", "a", "b", false).unwrap();
+        assert_eq!(
+            v.link("/tmp", "a", "b", false),
+            Err(VfsError::AlreadyExists)
+        );
+        assert_eq!(
+            v.link("/", "tmp", "/tmp/d", false),
+            Err(VfsError::NotPermitted)
+        );
+        assert_eq!(v.link("/tmp", "zz", "c", false), Err(VfsError::NotFound));
+        assert_eq!((v.nlink("/tmp/a"), v.nlink("/tmp/b")), (2, 2));
+        assert_eq!(v.delta_bytes(), used);
+        // Write through one name, read through the other (bytes and mode).
+        v.write_file("/tmp", "b", b"new").unwrap();
+        assert_eq!(*v.read_file("/tmp", "a").unwrap(), *b"new");
+        v.chmod("/tmp", "a", 0o600).unwrap();
+        assert_eq!(v.file_mode("/tmp", "b").unwrap(), 0o600);
+        assert_eq!(v.delta_bytes(), 3);
+        // Snapshot keeps the sharing; rollback restores it.
+        let snap = v.snapshot();
+        v.link("/tmp", "a", "c", false).unwrap();
+        assert_eq!(v.nlink("/tmp/b"), 3);
+        // Rename onto another name of the same inode is a no-op.
+        v.rename("/tmp", "c", "a", false).unwrap();
+        assert_eq!(v.nlink("/tmp/a"), 3);
+        // Rename-over drops one name; unlink drops another; bytes stay.
+        v.write_file("/tmp", "x", b"x").unwrap();
+        v.rename("/tmp", "x", "c", false).unwrap();
+        assert_eq!(v.nlink("/tmp/a"), 2);
+        v.unlink("/tmp", "b").unwrap();
+        assert_eq!(v.nlink("/tmp/a"), 1);
+        assert_eq!(*v.read_file("/tmp", "a").unwrap(), *b"new");
+        assert_eq!(v.delta_bytes(), 4);
+        v.write_file("/tmp", "a", b"solo").unwrap();
+        assert_eq!(v.read_file("/tmp", "b"), Err(VfsError::NotFound));
+        v.unlink("/tmp", "a").unwrap();
+        v.unlink("/tmp", "c").unwrap();
+        assert_eq!(v.delta_bytes(), 0);
+        v.rollback(&snap);
+        assert_eq!(v.nlink("/tmp/a"), 2);
+        v.write_file("/tmp", "a", b"again").unwrap();
+        assert_eq!(*v.read_file("/tmp", "b").unwrap(), *b"again");
+        // A fork keeps the sharing independently of the parent.
+        let mut f = v.fork();
+        f.write_file("/tmp", "b", b"fork").unwrap();
+        assert_eq!(*f.read_file("/tmp", "a").unwrap(), *b"fork");
+        assert_eq!(*v.read_file("/tmp", "a").unwrap(), *b"again");
+    }
+
+    #[test]
     fn ino_stable_shared_by_links_carried_by_rename() {
         let mut v = CowVfs::new(1 << 20);
         v.mkdir("/tmp", "d").unwrap();
@@ -2037,8 +2205,7 @@ mod tests {
         v.write_file("/tmp", "a", b"11").unwrap();
         assert_eq!(v.ino("/tmp/a"), a);
         // Hard link shares it; unlinking the source keeps the link's.
-        v.write_file("/tmp", "l", b"11").unwrap();
-        v.link_ino("/tmp", "a", "l").unwrap();
+        v.link("/tmp", "a", "l", false).unwrap();
         assert_eq!(v.ino("/tmp/l"), a);
         v.unlink("/tmp", "a").unwrap();
         v.write_file("/tmp", "a", b"new").unwrap();
