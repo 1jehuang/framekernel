@@ -23,6 +23,7 @@ pub mod syscall_policy;
 pub mod tarfs;
 pub mod thread;
 pub mod vfs;
+pub mod wbuf;
 
 #[cfg(test)]
 mod fuzz_tests;

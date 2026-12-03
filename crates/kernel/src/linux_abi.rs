@@ -288,7 +288,7 @@ pub struct ProcessContext {
     /// Write-back buffer for the one regular file being written: sequential
     /// `write`/`pwrite64` append in amortized O(1) instead of re-copying the
     /// whole file per call. Flushed into the VFS before any other syscall.
-    wbuf: Option<(String, Vec<u8>)>,
+    wbuf: Option<(String, crate::wbuf::ChunkBuf)>,
 }
 
 impl ProcessContext {
@@ -633,7 +633,7 @@ impl ProcessContext {
     /// Publish the pending write-back buffer into the VFS.
     pub fn flush_wbuf(&mut self) {
         if let Some((path, data)) = self.wbuf.take() {
-            let _ = self.vfs.write_file("/", &path, &data);
+            let _ = self.vfs.write_file_arc("/", &path, data.to_arc());
         }
     }
 
@@ -647,9 +647,9 @@ impl ProcessContext {
             let existing = match self.vfs.read_file("/", path) {
                 Ok(d) => {
                     crate::stats::add(crate::stats::Ctr::WbufReload, d.len() as u64);
-                    d.to_vec()
+                    crate::wbuf::ChunkBuf::from_slice(&d)
                 }
-                Err(crate::vfs::VfsError::NotFound) => Vec::new(),
+                Err(crate::vfs::VfsError::NotFound) => crate::wbuf::ChunkBuf::default(),
                 Err(e) => return Err(e.to_errno()),
             };
             self.wbuf = Some((String::from(path), existing));
@@ -663,9 +663,9 @@ impl ProcessContext {
         }
         let (_, buf) = self.wbuf.as_mut().unwrap();
         if end > buf.len() {
-            buf.resize(end, 0);
+            buf.resize(end);
         }
-        buf[offset..end].copy_from_slice(src);
+        buf.write_at(offset, src);
         crate::stats::add(crate::stats::Ctr::WriteBytes, src.len() as u64);
         Ok(end)
     }
@@ -692,9 +692,11 @@ impl ProcessContext {
         }
         let (_, buf) = self.wbuf.as_mut().ok_or(-EBADF)?;
         if end > buf.len() {
-            buf.resize(end, 0);
+            buf.resize(end);
         }
-        if let Err(e) = uaccess::copy_from_user(user_ptr, &mut buf[offset..end]) {
+        if let Err(e) = buf.try_for_each_mut(offset, end, |o, dst| {
+            uaccess::copy_from_user(user_ptr + o as u64, dst)
+        }) {
             // Never leave a zero-filled extension behind a failed write.
             buf.truncate(old_len);
             return Err(e);

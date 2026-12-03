@@ -263,6 +263,16 @@ impl CowVfs {
 
     /// Write (create or replace) a file at `path`, enforcing `max_delta_bytes`.
     pub fn write_file(&mut self, cwd: &str, raw: &str, data: &[u8]) -> Result<(), VfsError> {
+        self.write_file_arc(cwd, raw, Arc::from(data))
+    }
+
+    /// `write_file` taking ownership of an already shared payload (no copy).
+    pub fn write_file_arc(
+        &mut self,
+        cwd: &str,
+        raw: &str,
+        data: Arc<[u8]>,
+    ) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
         // Writing to `/proc/self/vfs_diff` resets the O(changed) dirty-tracking baseline in O(1).
         if path == "/proc/self/vfs_diff" {
@@ -281,8 +291,7 @@ impl CowVfs {
         }
         self.charges.insert(path.clone(), data.len());
         self.delta_bytes = new_delta;
-        self.overlay
-            .insert(path, OverlayEntry::File(Arc::from(data)));
+        self.overlay.insert(path, OverlayEntry::File(data));
         Ok(())
     }
 
