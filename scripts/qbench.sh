@@ -58,6 +58,13 @@ for l in sys.stdin:
   # sample is warm-up (lazy cache fills/sweeps); repeats 2.. must be flat.
   leaks=$(grep -a '^\[workload\] \(/bin/\(lld-wrap\|concurrency_probe\|realloc_probe\|timed_waits\) \|/bin/cargo \(build\|test\) \)' "$OUT/qb-$tag.serial.log" | awk '{match($0,/frames_in_use=[0-9]+/); f=substr($0,RSTART+14,RLENGTH-14)+0; if(match($0,/shared_ro=[0-9]+/)) f-=substr($0,RSTART+10,RLENGTH-10); l=""; if(match($0,/label=[^ ]*/)) l=substr($0,RSTART+6,RLENGTH-6); k=$2" "$3"/"l; n[k]++; if(n[k]>2 && f!=last[k]) printf "%s +%d ", k, f-last[k]; last[k]=f}')
   if [[ -n "$leaks" ]]; then echo "== $R FRAME LEAK across repeats: $leaks"; fail=1; fi
+  # The shared_ro cache must never more than double (floor 4096 entries, +64
+  # slack) across one workload: the auto-sweep bound. Repeats must be flat.
+  rogrow=$(grep -a '^\[workload\] .*shared_ro=' "$OUT/qb-$tag.serial.log" | awk '{match($0,/shared_ro=[0-9]+/); s=substr($0,RSTART+10,RLENGTH-10)+0; if(NR>1){lim=2*(p>4096?p:4096)+64; if(s>lim) printf "%s %d -> %d (limit %d) ", $2, p, s, lim} p=s}')
+  if [[ -n "$rogrow" ]]; then echo "== $R SHARED_RO GROWTH beyond 2x: $rogrow"; fail=1; fi
+  if grep -aq 'shared_ro cache [0-9]* -> [0-9]*' "$OUT/qb-$tag.serial.log"; then
+    grep -a 'shared_ro cache' "$OUT/qb-$tag.serial.log" | awk '{for(i=1;i<NF;i++) if($i=="cache"){a=$(i+1); b=$(i+3)} lim=2*(a>4096?a:4096)+64; if(b>lim) {print "syscall_accept " a " -> " b; exit 1}}' || { echo "== $R SHARED_RO GROWTH in syscall_accept"; fail=1; }
+  fi
   rm -rf "$RUN"
 done
 exit $fail
