@@ -82,7 +82,7 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 - [x] Further P0 hardening: bounded production copy-span traversal, checked 4K mapping admission/leaf encoding, and private context stack preparation/layout proofs. Full ownership, lifetime and assembly correctness remain open.
 - [ ] Complete P0 ownership, mapping/usercopy/fault, privilege-transition and DMA isolation proofs. Passing the current harness suite does not close this gate.
 - [x] Repeat workload acceptance on disposable AWS `.metal` with bounded-TTL termination (run 15, 780a03a, `c7i.metal-24xl` legacy BIOS, IOMMU on: NVMe rootfs, rustc, cargo build/test/run and the concurrency probe all exit 0; instance terminated, AMI/snapshots deleted). The Jcode guest workload is not included yet.
-  - Matched data point (56b950b, `c7i.metal-24xl`, guest legacy BIOS with `workload-bench` vs AL2023 6.18 with `scripts/aws-linux-baseline.sh` and the same `rustc-rootfs.tar` pinned to 1 CPU; 7 samples each after 1 warm-up; median [min-max] ms; guest ms from TSC at 2.4 GHz):
+  - Matched data point (56b950b, **dev-profile (unoptimized) guest kernel**: all metal runs before 2d3bdf9 built boot-bios without `--release`, so these guest rows overstate kernel overhead; `c7i.metal-24xl`, guest legacy BIOS with `workload-bench` vs AL2023 6.18 with `scripts/aws-linux-baseline.sh` and the same `rustc-rootfs.tar` pinned to 1 CPU; 7 samples each after 1 warm-up; median [min-max] ms; guest ms from TSC at 2.4 GHz):
 
     | Workload | rust-kernel IOMMU on | rust-kernel IOMMU off | AL2023 |
     |---|---|---|---|
