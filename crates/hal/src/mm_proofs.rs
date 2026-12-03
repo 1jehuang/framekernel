@@ -324,3 +324,85 @@ fn dma_pinned_frames_never_reissued() {
         }
     }
 }
+
+/// Stack-only mode with a full recycled stack (6988cbd): under any short mix of
+/// alloc / free / DMA pin / unpin on the frames around the bump pointer,
+/// `alloc_frame` never returns a frame that is live, DMA-pinned, or that was
+/// counted as unreclaimed; the bump-return + coalesce path never duplicates a
+/// frame (each frame is issued XOR recycled XOR above the bump pointer).
+#[kani::proof]
+#[kani::unwind(160)]
+fn full_stack_bump_coalesce_never_reissues() {
+    const N: usize = MAX_RECYCLED_FRAMES + 3;
+    let frame = |i: usize| PhysFrame::from_raw(MIN_ALLOC_ADDR + i as u64 * PAGE_SIZE);
+    let mut info = BootInfo::empty();
+    info.push_usable_region(MIN_ALLOC_ADDR, N as u64 * PAGE_SIZE);
+    let mut alloc = FrameAllocator::empty();
+    alloc.init_from_boot_info(&info);
+    alloc.alloc_contiguous(N as u64).unwrap();
+    // Model: owned = software holds it, or its free was refused (never reissue).
+    let mut owned = [true; N];
+    let mut pins = [0u32; N];
+    for i in 2..N - 1 {
+        assert!(alloc.try_dealloc_frame(frame(i)));
+        owned[i] = false;
+    }
+    // Interesting frames: 0, 1 (below the stack run) and N-1 (just below bump).
+    for _ in 0..3 {
+        let i = match kani::any::<u8>() % 3 {
+            0 => 0,
+            1 => 1,
+            _ => N - 1,
+        };
+        match kani::any::<u8>() % 4 {
+            0 => {
+                if let Some(f) = alloc.alloc_frame() {
+                    let j = ((f.addr - MIN_ALLOC_ADDR) / PAGE_SIZE) as usize;
+                    assert!(j < N);
+                    assert!(
+                        !owned[j] && pins[j] == 0,
+                        "reissued live/pinned/unreclaimed"
+                    );
+                    owned[j] = true;
+                }
+            }
+            1 => {
+                if alloc.dma_pin(&frame(i)) {
+                    assert!(owned[i] || pins[i] > 0, "pinned a free frame");
+                    pins[i] += 1;
+                }
+            }
+            2 => {
+                let ok = alloc.dma_unpin(frame(i).addr);
+                assert_eq!(ok, pins[i] > 0);
+                if ok {
+                    pins[i] -= 1;
+                }
+            }
+            _ => {
+                if owned[i] && alloc.try_dealloc_frame(frame(i)) {
+                    owned[i] = false;
+                }
+            }
+        }
+        for j in 0..N {
+            assert_eq!(alloc.is_dma_pinned(frame(j).addr), pins[j] > 0);
+        }
+    }
+}
+
+/// `PublishedFrame::store_u64` admission (d8448c2): any admitted offset is one
+/// 8-aligned u64 lying entirely inside the 4 KiB frame, for every `usize`
+/// (no wrap-around for huge offsets), and every such slot is admitted.
+#[kani::proof]
+fn published_store_offset_in_bounds() {
+    let off: usize = kani::any();
+    let ok = published_store_admitted(off);
+    if ok {
+        assert!(off % 8 == 0);
+        assert!(off.checked_add(8).is_some_and(|e| e <= PAGE_SIZE as usize));
+    }
+    if off % 8 == 0 && off < PAGE_SIZE as usize {
+        assert!(ok);
+    }
+}

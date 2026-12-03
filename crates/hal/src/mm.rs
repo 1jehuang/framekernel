@@ -101,6 +101,14 @@ impl SharedFrame {
     }
 }
 
+/// Pure admission check for [`PublishedFrame::store_u64`]: one 8-aligned u64
+/// fully inside the page. Written without `offset + 8` so huge offsets cannot
+/// wrap past the bound in release builds.
+#[inline]
+pub(crate) const fn published_store_admitted(offset: usize) -> bool {
+    offset.is_multiple_of(8) && offset <= PAGE_SIZE as usize - 8
+}
+
 /// A kernel-written page published read-only to every user address space (the
 /// vDSO `vvar` clock page). The owner keeps sole write access through aligned
 /// volatile word stores (user readers use a seqcount); [`Self::shared`] hands
@@ -124,7 +132,7 @@ impl PublishedFrame {
 
     /// Single-instruction volatile store of `v` at 8-byte-aligned `offset`.
     pub fn store_u64(&self, offset: usize, v: u64) -> Result<(), &'static str> {
-        if !offset.is_multiple_of(8) || offset + 8 > PAGE_SIZE as usize {
+        if !published_store_admitted(offset) {
             return Err("published store misaligned or out of bounds");
         }
         if !frame_write_admitted(&self.frame) {
