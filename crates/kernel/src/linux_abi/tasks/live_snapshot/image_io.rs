@@ -386,8 +386,30 @@ const FD_PIPE_R: u64 = 2;
 const FD_PIPE_W: u64 = 3;
 const FD_EVENT: u64 = 4;
 const FD_RESET: u64 = 5;
+/// A regular file whose open file description (offset, O_APPEND, access
+/// mode) is shared by several fds of the tree (dup/fork): `x` is an
+/// `OBJ_FILE` id. Unshared files keep the `FD_FILE` encoding, so images
+/// without sharing are unchanged and older kernels reject only the new kind.
+const FD_FILE_OFD: u64 = 6;
 const OBJ_PIPE: u64 = 0;
 const OBJ_EVENT: u64 = 1;
+const OBJ_FILE: u64 = 2;
+
+/// `FD_FILE` flag word: bit 0 writable, bit 1 O_APPEND, bits 2..5 the
+/// stored access mode + 1 (0 = unknown; older images).
+fn file_flags(writable: bool, off: &FileOff) -> u64 {
+    writable as u64 | (off.append() as u64) << 1 | u64::from(off.acc_raw()) << 2
+}
+
+fn file_off_from(off: u64, flags: u64) -> Option<FileOff> {
+    if flags >= 1 << 5 || flags >> 2 > 4 || off > i64::MAX as u64 {
+        return None;
+    }
+    let o = FileOff::new(off as usize);
+    o.set_append(flags & 2 != 0);
+    o.set_acc_raw((flags >> 2) as u8);
+    Some(o)
+}
 
 /// Shared kernel objects (pipes, eventfds) of an exported tree, numbered by
 /// first appearance so members keep sharing them after IMPORT.
@@ -431,10 +453,26 @@ fn fds_blob(p: &ProcessContext, objs: &mut ObjOut) -> Result<Vec<u8>, i64> {
                 path,
                 offset,
                 writable,
+            } if Arc::strong_count(&offset.0) > 1 => {
+                let id = objs.id(Arc::as_ptr(&offset.0) as usize, |o| {
+                    o.extend(words(&[
+                        OBJ_FILE,
+                        offset.get() as u64,
+                        file_flags(false, offset),
+                        0,
+                        0,
+                    ]));
+                });
+                (FD_FILE_OFD, id, *writable as u64, path.as_bytes())
+            }
+            FdEntry::File {
+                path,
+                offset,
+                writable,
             } => (
                 FD_FILE,
                 offset.get() as u64,
-                *writable as u64 | (offset.append() as u64) << 1,
+                file_flags(*writable, offset),
                 path.as_bytes(),
             ),
             FdEntry::PipeRead(PipeReader(pp, _)) | FdEntry::PipeWrite(pp) => {
@@ -485,6 +523,7 @@ enum Obj {
     /// keep it, so a pipe with no reader in the image gives `EPIPE`).
     Pipe(Arc<SpinLock<PipeBuf>>, Arc<()>),
     Event(Arc<SpinLock<EventCounter>>),
+    File(FileOff),
 }
 
 fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
@@ -520,6 +559,9 @@ fn objects_from_blob(b: &[u8]) -> Option<Vec<Obj>> {
                     _kobj: crate::linux_abi::KOBJS.charge_forced(1),
                 })))
             }
+            OBJ_FILE if data.is_empty() && c == 0 && bb & 1 == 0 => {
+                Obj::File(file_off_from(a, bb)?)
+            }
             _ => return None,
         });
     }
@@ -544,19 +586,26 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
     for _ in 0..n {
         let (fd, ce, kind, x, y) = (r.u64()? as usize, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
         let path = r.bytes(crate::snapshot_image::MAX_PATH)?;
-        if fd >= MAX_FDS || fds[fd].is_some() || ce > 1 || (kind != FD_FILE && !path.is_empty()) {
+        let has_path = kind == FD_FILE || kind == FD_FILE_OFD;
+        if fd >= MAX_FDS || fds[fd].is_some() || ce > 1 || (!has_path && !path.is_empty()) {
             return None;
         }
         let obj = || objs.get(x as usize);
         fds[fd] = Some(match kind {
             FD_CONSOLE => FdEntry::ConsoleOut,
-            FD_FILE => {
+            FD_FILE | FD_FILE_OFD => {
                 let path = core::str::from_utf8(path).ok()?;
-                if !path.starts_with('/') || path.contains('\0') || y > 3 || x > i64::MAX as u64 {
+                if !path.starts_with('/') || path.contains('\0') {
                     return None;
                 }
-                let offset = FileOff::new(x as usize);
-                offset.set_append(y & 2 != 0);
+                let offset = if kind == FD_FILE {
+                    file_off_from(x, y)?
+                } else {
+                    match obj()? {
+                        Obj::File(o) if y <= 1 => o.clone(),
+                        _ => return None,
+                    }
+                };
                 FdEntry::File {
                     path: String::from(path),
                     offset,
@@ -1212,6 +1261,63 @@ mod tests {
         assert!(set(0, 0).is_none()); // active tid
         let mut q = ProcessContext::new(8, CowVfs::new(0));
         assert!(apply_threads(&mut q, &b[..b.len() - 1], 0, false).is_none());
+    }
+
+    #[test]
+    fn shared_file_descriptions_survive_export_import() {
+        // Parent and forked child share one OFD (plus a dup in the child).
+        let mut p = ProcessContext::new(7, CowVfs::new(4096));
+        let a = p.open_path("/tmp/s", O_CREAT | 2 | O_APPEND_FLAG).unwrap();
+        p.set_fd_offset(a, 5);
+        let mut c = ProcessContext::new(8, p.vfs.share());
+        c.inherit_fds(&p, false);
+        let d = c.sys_dup(a) as usize;
+        let solo = p.open_path("/tmp/s", 0).unwrap();
+        let mut objs = ObjOut::default();
+        let bp = fds_blob(&p, &mut objs).expect("exportable");
+        let bc = fds_blob(&c, &mut objs).expect("exportable");
+        let o = objects_from_blob(&objs.finish()).expect("valid");
+        let mut qp = ProcessContext::new(9, CowVfs::new(4096));
+        let mut qc = ProcessContext::new(10, CowVfs::new(4096));
+        apply_fds(&mut qp, &bp, &o).expect("valid");
+        apply_fds(&mut qc, &bc, &o).expect("valid");
+        let off = |q: &ProcessContext, fd: usize| match &q.fds[fd] {
+            Some(FdEntry::File { offset, .. }) => offset.clone(),
+            _ => panic!("file fd"),
+        };
+        let (x, y, z) = (off(&qp, a), off(&qc, a), off(&qc, d));
+        assert!(Arc::ptr_eq(&x.0, &y.0) && Arc::ptr_eq(&y.0, &z.0));
+        assert_eq!((x.get(), x.append(), x.acc_raw()), (5, true, 3));
+        y.set(9);
+        assert_eq!(z.get(), 9, "parent and child still share the offset");
+        // Unshared fds stay private and keep the legacy encoding.
+        assert!(!Arc::ptr_eq(&off(&qp, solo).0, &x.0));
+        assert_eq!(off(&qp, solo).acc_raw(), 1);
+        // A pre-OFD image: FD_FILE with flag word 1 (writable) decodes with
+        // offset, no O_APPEND and unknown access mode.
+        let mut old = Vec::new();
+        put_bytes(&mut old, b"/");
+        old.extend(words(&[1, 3, 0, FD_FILE, 7, 1]));
+        put_bytes(&mut old, b"/tmp/s");
+        let mut q = ProcessContext::new(11, CowVfs::new(4096));
+        apply_fds(&mut q, &old, &[]).expect("old image decodes");
+        let ol = off(&q, 3);
+        assert_eq!((ol.get(), ol.append(), ol.acc_raw()), (7, false, 0));
+        // Forgeries: bad flag words, OFD kind pointing at a non-file object
+        // or out of range.
+        for (kind, x, y) in [
+            (FD_FILE, 0, 1 << 5),
+            (FD_FILE, 0, 5 << 2),
+            (FD_FILE_OFD, 99, 0),
+            (FD_FILE_OFD, 0, 2),
+        ] {
+            let mut f = Vec::new();
+            put_bytes(&mut f, b"/");
+            f.extend(words(&[1, 3, 0, kind, x, y]));
+            put_bytes(&mut f, b"/tmp/s");
+            let mut q = ProcessContext::new(12, CowVfs::new(4096));
+            assert!(apply_fds(&mut q, &f, &o).is_none(), "{kind} {x} {y}");
+        }
     }
 
     #[test]

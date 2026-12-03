@@ -681,6 +681,13 @@ impl FileOff {
     fn append(&self) -> bool {
         self.0.append.load(core::sync::atomic::Ordering::Relaxed)
     }
+    /// Stored access mode + 1 (0 = unknown), for snapshot images.
+    fn acc_raw(&self) -> u8 {
+        self.0.acc.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    fn set_acc_raw(&self, v: u8) {
+        self.0.acc.store(v, core::sync::atomic::Ordering::Relaxed)
+    }
     fn set_acc(&self, accmode: u64) {
         self.0.acc.store(
             (accmode & 3) as u8 + 1,
@@ -2050,22 +2057,14 @@ impl ProcessContext {
     }
 
     fn read_user_cstr(&self, ptr: u64) -> Result<String, i64> {
-        // Copy in chunks that never cross a page boundary, so a chunk can only
-        // fault on a page the byte-wise scan would also have touched (a NUL
-        // just before an unmapped page still succeeds, like strncpy_from_user).
-        const PATH_MAX: usize = 4096;
-        let mut out = Vec::with_capacity(128);
-        let mut chunk = [0u8; 256];
-        while out.len() < PATH_MAX {
-            let addr = ptr.checked_add(out.len() as u64).ok_or(-EFAULT)?;
-            let to_page_end = 4096 - (addr & 4095) as usize;
-            let n = to_page_end.min(chunk.len()).min(PATH_MAX - out.len());
-            self.copy_in(addr, &mut chunk[..n])?;
-            if let Some(z) = chunk[..n].iter().position(|&b| b == 0) {
-                out.extend_from_slice(&chunk[..z]);
+        let mut out = Vec::new();
+        let mut byte = [0u8; 1];
+        for i in 0..4096u64 {
+            self.copy_in(ptr.checked_add(i).ok_or(-EFAULT)?, &mut byte)?;
+            if byte[0] == 0 {
                 return String::from_utf8(out).map_err(|_| -EINVAL);
             }
-            out.extend_from_slice(&chunk[..n]);
+            out.push(byte[0]);
         }
         Err(-36) // -ENAMETOOLONG: no NUL within PATH_MAX, as Linux getname().
     }
@@ -7299,6 +7298,15 @@ mod tests {
         ProcessContext::sever_external_fds(&mut [&mut q]);
         assert_eq!(q.sys_lseek(a, 4, 0), 4);
         assert_eq!(q.sys_lseek(b, 0, 1), 4);
+        assert_eq!(p.sys_lseek(a, 0, 1), 1);
+        // Parent and child thawed together keep sharing one description.
+        let mut q2 = ProcessContext::new(11, p.vfs.share());
+        q2.inherit_fds(&p, false);
+        let mut q3 = ProcessContext::new(12, p.vfs.share());
+        q3.inherit_fds(&q2, false);
+        ProcessContext::sever_external_fds(&mut [&mut q2, &mut q3]);
+        assert_eq!(q3.sys_lseek(a, 7, 0), 7);
+        assert_eq!(q2.sys_lseek(b, 0, 1), 7);
         assert_eq!(p.sys_lseek(a, 0, 1), 1);
     }
 
