@@ -20,4 +20,6 @@ cp -L /lib64/ld-linux-x86-64.so.2 "$STAGE/lib64/ld-linux-x86-64.so.2"
 cp -L /usr/lib/libc.so.6 "$STAGE/usr/lib/libc.so.6"
 
 tar --format=ustar -C "$STAGE" -cf "$ROOT/target/dyn-rootfs.tar" bin lib64 usr
+# M-lazy-1: prepend the .rk-index member (boot mounts from it alone).
+python3 "$ROOT/scripts/rk-tar-index.py" "$ROOT/target/dyn-rootfs.tar"
 ls -lh "$ROOT/target/dyn-rootfs.tar"

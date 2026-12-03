@@ -12,6 +12,7 @@ mod elf;
 pub mod filedata;
 pub mod futex;
 pub mod inet;
+pub mod lazyfs;
 mod linux_abi;
 pub mod mounts;
 pub mod net;
@@ -290,6 +291,72 @@ fn nvme_irq_marker(live: bool, irq0: u64, nv0: (u64, u64, u64), serial: &str) {
     );
     if serial == "rustkernel" {
         assert!(ok, "NVMe interrupt-driven completions not live");
+    }
+}
+
+/// M-lazy-1 page-in evidence after the first workload ran from the lazy
+/// rootfs: files paged in, bytes read, shared-cache hits, hash failures.
+fn lazy_pagein_marker() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let (n, b, h, f) = (
+        lazyfs::PAGE_INS.load(Relaxed),
+        lazyfs::PAGE_IN_BYTES.load(Relaxed),
+        lazyfs::CACHE_HITS.load(Relaxed),
+        lazyfs::VERIFY_FAILS.load(Relaxed),
+    );
+    let ok = n > 0 && f == 0;
+    kprintln!(
+        "[rust-kernel] M-lazy-1 {}: page_ins={n} bytes={b} cache_hits={h} verify_fails={f} resident={} KiB",
+        if ok { "ok" } else { "FAILED" },
+        lazyfs::resident_bytes() / 1024
+    );
+    assert!(ok, "M-lazy-1: no verified page-ins");
+}
+
+/// M-lazy-1: mount an indexed rootfs tar (LBA 100) from its leading
+/// `.rk-index` member alone (`lazyfs`). `None` (caller streams the whole
+/// tar) when the image has no index or it fails to read or verify.
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+fn mount_lazy_rootfs(
+    ctrl: &mut hal::nvme::NvmeController,
+    hdr: &[u8; 512],
+    win: &mut [u8],
+    cmds: &mut u64,
+    vfs: &mut vfs::CowVfs,
+) -> Option<usize> {
+    let size = lazyfs::index_member_size(hdr)?;
+    let mut blob = alloc::vec::Vec::new();
+    blob.try_reserve_exact(size).ok()?;
+    let mut lba = 101u64;
+    while blob.len() < size {
+        *cmds += 1;
+        let ok = if win.len() > 4096 {
+            ctrl.read_pages(lba, win).is_ok()
+        } else {
+            let page: &mut [u8; 4096] = (&mut win[..4096]).try_into().ok()?;
+            ctrl.read_page(lba, page).is_ok()
+        };
+        if !ok {
+            kprintln!("[rust-kernel] M-lazy-1: index read failed at LBA {lba}; eager fallback");
+            return None;
+        }
+        let take = win.len().min(size - blob.len());
+        blob.extend_from_slice(&win[..take]);
+        lba += (win.len() / 512) as u64;
+    }
+    let entries = match lazyfs::parse_index(&blob, 100) {
+        Ok(e) => e,
+        Err(e) => {
+            kprintln!("[rust-kernel] M-lazy-1: {e}; eager fallback");
+            return None;
+        }
+    };
+    match lazyfs::mount_index(vfs, entries) {
+        Ok(n) => Some(n),
+        Err(e) => {
+            kprintln!("[rust-kernel] M-lazy-1: {e}; eager fallback");
+            None
+        }
     }
 }
 
@@ -1053,8 +1120,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             // gated on the QEMU `rustkernel` serial.
             #[cfg(any(target_os = "uefi", target_os = "none"))]
             if dyn_vfs_opt.is_none() {
-                let mut ctrl =
-                    hal::nvme::NvmeController::init_irq(dev).expect("M24b: nvme init");
+                let mut ctrl = hal::nvme::NvmeController::init_irq(dev).expect("M24b: nvme init");
                 let mut probe_sec = [0u8; 512];
                 if ctrl.read_sector(100, &mut probe_sec).is_ok() && &probe_sec[257..262] == b"ustar"
                 {
@@ -1091,7 +1157,42 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         (hal::trap::device_irqs(), hal::nvme::irq_stats());
                     let t0 = hal::rng::rdtsc();
                     let mut cmds = 0u64;
-                    if let Ok(n) = tarfs::mount_tar_from_nvme(
+                    // M-lazy-1: an indexed image mounts from its `.rk-index`
+                    // member alone; file bytes page in on first read.
+                    let lazy_n = if cfg!(feature = "eager-rootfs") {
+                        None
+                    } else {
+                        mount_lazy_rootfs(&mut ctrl, &probe_sec, &mut cache, &mut cmds, &mut dvfs)
+                    };
+                    // CI gate: an indexed image on the QEMU scratch disk must
+                    // mount lazily (no silent eager fallback).
+                    if serial_str == "rustkernel"
+                        && !cfg!(feature = "eager-rootfs")
+                        && lazyfs::index_member_size(&probe_sec).is_some()
+                    {
+                        assert!(
+                            lazy_n.is_some(),
+                            "M-lazy-1: indexed rootfs did not mount lazily"
+                        );
+                    }
+                    if let Some(n) = lazy_n {
+                        kprintln!(
+                            "[rust-kernel] M24b: mounted NVMe dynamic rootfs ({} entries from LBA 100, serial \"{}\") in {} Mcyc, {} NVMe reads of {} KiB",
+                            n,
+                            serial_str,
+                            (hal::rng::rdtsc() - t0) / 1_000_000,
+                            cmds,
+                            win / 1024
+                        );
+                        kprintln!(
+                            "[rust-kernel] M-lazy-1: rootfs lazy index {} entries in {} us, {} NVMe reads, resident {} KiB",
+                            n,
+                            clock::tsc_to_ns(hal::rng::rdtsc() - t0) / 1_000,
+                            cmds,
+                            lazyfs::resident_bytes() / 1024
+                        );
+                        dyn_vfs_opt = Some(dvfs);
+                    } else if let Ok(n) = tarfs::mount_tar_from_nvme(
                         |lba, sec| {
                             let base = lba - lba % win_sectors;
                             if cached != Some(base) {
@@ -1132,6 +1233,24 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     }
                     ctrl.set_irq_wait(false);
                     nvme_irq_marker(irq_live, irq_before, nv_before, serial_str);
+                    if lazy_n.is_some() {
+                        // The controller now backs every lazy inode (polled
+                        // waits: page-ins run in syscall context).
+                        lazyfs::set_backend(lazyfs::Backend {
+                            read: alloc::boxed::Box::new(move |lba, buf: &mut [u8]| {
+                                if buf.len() > 4096 {
+                                    ctrl.read_pages(lba, buf)
+                                } else {
+                                    let page: &mut [u8; 4096] = buf
+                                        .get_mut(..4096)
+                                        .and_then(|b| b.try_into().ok())
+                                        .ok_or("lazyfs: short buffer")?;
+                                    ctrl.read_page(lba, page)
+                                }
+                            }),
+                            max: win,
+                        });
+                    }
                 }
             }
             assert!(!serial_str.is_empty(), "expected non-empty NVMe serial");
@@ -2194,6 +2313,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 kprintln!(
                     "[rust-kernel] M24b ok: REAL dynamically linked glibc + ld-linux-x86-64.so.2 passed (status=0)!"
                 );
+                if lazyfs::has_backend() {
+                    lazy_pagein_marker();
+                }
             }
         }
     }

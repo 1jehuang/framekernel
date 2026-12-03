@@ -38,6 +38,8 @@ truncate -s 8M "$NVME_IMG"
 if [[ ! -f "$ROOT/target/dyn-rootfs.tar" ]]; then
   "$ROOT/scripts/build-dyn-rootfs.sh" >/dev/null
 fi
+# M-lazy-1: (re)index a cached tar too, so boot always takes the lazy mount.
+python3 "$ROOT/scripts/rk-tar-index.py" "$ROOT/target/dyn-rootfs.tar" >/dev/null
 dd if="$ROOT/target/dyn-rootfs.tar" of="$NVME_IMG" bs=512 seek=100 conv=notrunc status=none
 
 # IOMMU=1 adds an emulated Intel VT-d unit (DMAR); IOMMU=amd adds an AMD-Vi

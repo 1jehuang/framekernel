@@ -445,4 +445,6 @@ if [[ -n "${JCODE_PREBUILT:-}" && -z "${JCODE_INPUT_STAGE:-}" ]]; then
     /workspace/smoke > "$STAGE/workspace/acceptance.d/61-jexec-diag.run"
 fi
 tar --format=ustar -C "$STAGE" -cf "$ARCHIVE" bin lib64 usr workspace
+# M-lazy-1: prepend the .rk-index member (boot mounts from it alone).
+python3 "$ROOT/scripts/rk-tar-index.py" "$ARCHIVE"
 ls -lh "$ARCHIVE"

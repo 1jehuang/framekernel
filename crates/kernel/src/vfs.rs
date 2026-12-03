@@ -31,6 +31,9 @@ pub enum VfsError {
     QuotaExceeded,
     /// The name is a socket inode: `open` is ENXIO, as on Linux.
     IsSocket,
+    /// A lazy lower-layer file could not be paged in (device error or a
+    /// content-hash mismatch): EIO, as on Linux.
+    Io,
     /// Write through a read-only mount: EROFS.
     ReadOnly,
     /// Rename/link across mounts: EXDEV.
@@ -54,6 +57,7 @@ impl VfsError {
             Self::NameTooLong => -36,   // -ENAMETOOLONG
             Self::QuotaExceeded => -28, // -ENOSPC
             Self::IsSocket => -6,       // -ENXIO
+            Self::Io => -5,             // -EIO
             Self::ReadOnly => -30,      // -EROFS
             Self::CrossDevice => -18,   // -EXDEV
         }
@@ -65,6 +69,9 @@ enum OverlayEntry {
     /// A regular file: shared payload plus its permission bits (`0o7777`).
     /// Mode lives beside the payload so chmod copies up O(1) (no data copy).
     File(FileRef, u16),
+    /// A regular file of the lazy NVMe rootfs (M-lazy-1): location and
+    /// content hash only; bytes are paged in by `lazyfs::load` on read.
+    Lazy(Arc<crate::lazyfs::LazyFile>, u16),
     /// A directory and its permission bits.
     Dir(u16),
     /// An `S_IFSOCK` inode from AF_UNIX `bind`, naming a live socket by id,
@@ -354,6 +361,15 @@ impl CowVfs {
     ) -> Result<(), VfsError> {
         let p = self.xl(cwd, raw, true)?;
         self.inner.lock().write_file_mode("/", &p, data, mode)
+    }
+    /// Mount a lazy NVMe rootfs file at backing `path` (M-lazy-1).
+    pub fn insert_lazy(
+        &mut self,
+        path: &str,
+        file: Arc<crate::lazyfs::LazyFile>,
+        mode: u16,
+    ) -> Result<(), VfsError> {
+        self.inner.lock().insert_lazy(path, file, mode)
     }
     pub fn file_mode(&self, cwd: &str, raw: &str) -> Result<u16, VfsError> {
         let p = self.xl(cwd, raw, false)?;
@@ -669,7 +685,9 @@ impl VfsState {
         for (slash, _) in path.match_indices('/').skip(1) {
             match self.lookup_entry(&path[..slash]) {
                 Some(OverlayEntry::Dir(_)) => (),
-                Some(OverlayEntry::File(..) | OverlayEntry::Socket(..)) => {
+                Some(
+                    OverlayEntry::File(..) | OverlayEntry::Lazy(..) | OverlayEntry::Socket(..),
+                ) => {
                     return Err(VfsError::NotDir);
                 }
                 Some(OverlayEntry::Whiteout) | None => return Err(VfsError::NotFound),
@@ -768,11 +786,33 @@ impl VfsState {
         self.write_file_inner(cwd, raw, Arc::new(data), Some(mode & 0o7777))
     }
 
+    /// Name a lazy lower-layer file. Its bytes live in the shared
+    /// `lazyfs` content cache, not this tenant's delta, so the charge is 0
+    /// (only the inode counts); writes copy up through `write_file`.
+    pub fn insert_lazy(
+        &mut self,
+        raw: &str,
+        file: Arc<crate::lazyfs::LazyFile>,
+        mode: u16,
+    ) -> Result<(), VfsError> {
+        let path = Self::normalize_path("/", raw)?;
+        if matches!(self.lookup_entry(&path), Some(OverlayEntry::Dir(_))) {
+            return Err(VfsError::IsDir);
+        }
+        self.admit_name(&path)?;
+        if let Some(old) = self.charges.insert(path.clone(), 0) {
+            self.delta_bytes -= old;
+        }
+        self.overlay
+            .insert(path, OverlayEntry::Lazy(file, mode & 0o7777));
+        Ok(())
+    }
+
     /// Permission bits (`0o7777`) of a regular file.
     pub fn file_mode(&self, cwd: &str, raw: &str) -> Result<u16, VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
         match self.lookup_entry(&path) {
-            Some(OverlayEntry::File(_, mode)) => Ok(*mode),
+            Some(OverlayEntry::File(_, mode) | OverlayEntry::Lazy(_, mode)) => Ok(*mode),
             Some(OverlayEntry::Dir(_)) => Err(VfsError::IsDir),
             Some(OverlayEntry::Socket(..)) => Err(VfsError::IsSocket),
             Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
@@ -783,7 +823,9 @@ impl VfsState {
     pub fn st_mode(&self, cwd: &str, raw: &str) -> Result<u32, VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
         match self.lookup_entry(&path) {
-            Some(OverlayEntry::File(_, m)) => Ok(0o100000 | u32::from(*m)),
+            Some(OverlayEntry::File(_, m) | OverlayEntry::Lazy(_, m)) => {
+                Ok(0o100000 | u32::from(*m))
+            }
             Some(OverlayEntry::Dir(m)) => Ok(0o040000 | u32::from(*m)),
             Some(OverlayEntry::Socket(_, m)) => Ok(0o140000 | u32::from(*m)),
             Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
@@ -797,6 +839,7 @@ impl VfsState {
         let mode = mode & 0o7777;
         let entry = match self.lookup_entry(&path) {
             Some(OverlayEntry::File(data, _)) => OverlayEntry::File(Arc::clone(data), mode),
+            Some(OverlayEntry::Lazy(f, _)) => OverlayEntry::Lazy(Arc::clone(f), mode),
             Some(OverlayEntry::Dir(_)) => OverlayEntry::Dir(mode),
             Some(OverlayEntry::Socket(id, _)) => OverlayEntry::Socket(*id, mode),
             Some(OverlayEntry::Whiteout) | None => return Err(VfsError::NotFound),
@@ -841,7 +884,7 @@ impl VfsState {
         }
         let old_mode = match self.lookup_entry(&path) {
             Some(OverlayEntry::Dir(_)) => return Err(VfsError::IsDir),
-            Some(OverlayEntry::File(_, m)) => Some(*m),
+            Some(OverlayEntry::File(_, m) | OverlayEntry::Lazy(_, m)) => Some(*m),
             _ => None,
         };
         let mode = mode.or(old_mode).unwrap_or(0o644);
@@ -935,6 +978,7 @@ impl VfsState {
         }
         match self.lookup_entry(&path) {
             Some(OverlayEntry::File(buf, _)) => Ok(Arc::clone(buf)),
+            Some(OverlayEntry::Lazy(f, _)) => crate::lazyfs::load(f).map_err(|()| VfsError::Io),
             Some(OverlayEntry::Dir(_)) => Err(VfsError::IsDir),
             Some(OverlayEntry::Socket(..)) => Err(VfsError::IsSocket),
             Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
@@ -975,7 +1019,7 @@ impl VfsState {
     pub fn unlink(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
         match self.lookup_entry(&path) {
-            Some(OverlayEntry::File(..)) => {
+            Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..)) => {
                 if let Some(charge) = self.charges.remove(&path) {
                     self.delta_bytes -= charge;
                 }
@@ -1051,7 +1095,10 @@ impl VfsState {
             return Err(VfsError::InvalidPath);
         }
         match (is_dir, dst) {
-            (true, Some(OverlayEntry::File(..) | OverlayEntry::Socket(..))) => {
+            (
+                true,
+                Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..) | OverlayEntry::Socket(..)),
+            ) => {
                 return Err(VfsError::NotDir);
             }
             (false, Some(OverlayEntry::Dir(_))) => return Err(VfsError::IsDir),
@@ -1152,11 +1199,17 @@ impl VfsState {
                 OverlayEntry::File(buf, mode) => {
                     let digest = buf.digest();
                     // A chmod alone is a change too (git tracks the x bit).
-                    let unchanged = matches!(
-                        prev,
-                        Some(OverlayEntry::File(old, old_mode))
-                            if old_mode == mode && old.len() == buf.len() && old.digest() == digest
-                    );
+                    let unchanged = match prev {
+                        Some(OverlayEntry::File(old, old_mode)) => {
+                            old_mode == mode && old.len() == buf.len() && old.digest() == digest
+                        }
+                        Some(OverlayEntry::Lazy(old, old_mode)) => {
+                            old_mode == mode
+                                && old.size == buf.len() as u64
+                                && crate::lazyfs::load(old).is_ok_and(|d| d.digest() == digest)
+                        }
+                        _ => false,
+                    };
                     if !unchanged {
                         diff.push(VfsDiffEntry {
                             path: path.to_string(),
@@ -1174,6 +1227,27 @@ impl VfsState {
                             path: path.to_string(),
                             kind: VfsChangeKind::DirCreated { mode: *mode },
                         });
+                    }
+                }
+                // A lazy entry in the overlay is a mount or a chmod of a
+                // lower file: its bytes are the indexed content.
+                OverlayEntry::Lazy(f, mode) => {
+                    let unchanged = matches!(
+                        prev,
+                        Some(OverlayEntry::Lazy(old, old_mode))
+                            if old_mode == mode && old.sha256 == f.sha256
+                    );
+                    if !unchanged {
+                        if let Ok(buf) = crate::lazyfs::load(f) {
+                            diff.push(VfsDiffEntry {
+                                path: path.to_string(),
+                                kind: VfsChangeKind::FileModified {
+                                    digest: buf.digest(),
+                                    size: buf.len(),
+                                    mode: *mode,
+                                },
+                            });
+                        }
                     }
                 }
                 // Socket inodes name live kernel objects: not workspace content.
