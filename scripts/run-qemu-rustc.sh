@@ -82,8 +82,13 @@ for w in build 20-cargo-test 30-cargo-vendor-test; do
   med=$(sed -E 's/.* med=([0-9]+).*/\1/' <<<"$line")
   idle=$(sed -E 's/.* idle~=([0-9]+).*/\1/' <<<"$line")
   pre=$(sed -nE 's/.* preempts=([0-9]+).*/\1/p' <<<"$line")
-  if [[ -z "$med" || -z "$idle" ]] || (( idle * 20 > med )) || (( ${pre:-0} > 60 )); then
-    echo "Scheduler regression: $w idle~=$idle of $med cyc, preempts=${pre:-?}" >&2
+  # Preempt cap is a rate, not a count: 60 preempts on the standard build
+  # (median ~0.86e9 cyc on the cloud runner) is ~69 per 1e9 cyc. Floor 60 keeps
+  # short builds exactly as before; long builds (Jcode, ~1.5e12 cyc) scale.
+  cap=60
+  [[ -n "$med" ]] && (( med / 1000000 * 69 / 1000 > cap )) && cap=$(( med / 1000000 * 69 / 1000 ))
+  if [[ -z "$med" || -z "$idle" ]] || (( idle * 20 > med )) || (( ${pre:-0} > cap )); then
+    echo "Scheduler regression: $w idle~=$idle of $med cyc, preempts=${pre:-?} (cap $cap)" >&2
     exit 1
   fi
 done
