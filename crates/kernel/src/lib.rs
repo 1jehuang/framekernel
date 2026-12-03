@@ -18,6 +18,7 @@ pub mod sched;
 mod scripted;
 pub mod smol_net;
 pub mod snapshot;
+pub mod stats;
 pub mod syscall_policy;
 pub mod tarfs;
 pub mod thread;
@@ -59,6 +60,7 @@ fn run_build_fixture_in(
     argv: &[&str],
     cwd: &str,
 ) -> (linux_abi::ProcessContext, i32) {
+    stats::reset();
     let t0 = hal::rng::rdtsc();
     let image = vfs.read_file("/", path).expect("fixture executable exists");
     let previous_pml4 = hal::paging::active_pml4();
@@ -94,15 +96,22 @@ fn run_build_fixture_in(
     let process = linux_abi::take_current_process().expect("fixture context");
     hal::paging::switch_pml4(previous_pml4);
     hal::paging::destroy_user_pml4(pml4).expect("release fixture address space");
+    let cycles = hal::rng::rdtsc().wrapping_sub(t0);
+    let tsc_hz = hal::rng::tsc_hz().0.max(1);
     kprintln!(
-        "[workload] {} {} status={} cycles={} frames_in_use={} shared_ro={} heap={}K",
+        "[workload] {} {} status={} cycles={} ms={} frames_in_use={} shared_ro={} heap={}K",
         path,
         argv.get(1).copied().unwrap_or(""),
         status,
-        hal::rng::rdtsc().wrapping_sub(t0),
+        cycles,
+        (cycles as u128 * 1000 / tsc_hz as u128) as u64,
         hal::mm::frame_stats().0,
         linux_abi::shared_ro_frames(),
         hal::mm::heap_in_use() / 1024
+    );
+    stats::report(
+        argv.get(1).copied().unwrap_or(path),
+        hal::rng::rdtsc().wrapping_sub(t0),
     );
     (process, status)
 }

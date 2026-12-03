@@ -153,6 +153,7 @@ pub fn load_elf64_with_args(
             }
 
             paging::map_4k(page, frame, flags)?;
+            crate::stats::add(crate::stats::Ctr::ElfEagerPages, 1);
             mapped_pages.push(page);
             page += PAGE_SIZE;
         }
@@ -373,6 +374,7 @@ fn load_elf64_at(image: &[u8], bias_override: Option<u64>) -> Result<LoadedElf, 
                 mm::write_frame(&frame, page_off, &image[file_off..file_off + len])?;
             }
             paging::map_4k(page, frame, flags)?;
+            crate::stats::add(crate::stats::Ctr::ElfEagerPages, 1);
             mapped_pages.push(page);
             page += PAGE_SIZE;
         }

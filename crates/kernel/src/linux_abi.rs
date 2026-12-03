@@ -2145,7 +2145,14 @@ pub fn take_current_process() -> Option<ProcessContext> {
 /// Demand-paging `#PF` handler registered with `hal::trap::set_page_fault_handler`.
 /// Faults in a single 4 KiB page from the matching `Vma` on first touch.
 pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
-    let ok = handle_page_fault_inner(cr2, err);
+    let t0 = crate::stats::now();
+    let (ok, kind) = handle_page_fault_inner(cr2, err);
+    let kind = if ok {
+        kind
+    } else {
+        crate::stats::Fault::Failed
+    };
+    crate::stats::fault(kind, crate::stats::now().wrapping_sub(t0));
     if !ok && (err & 1) != 0 {
         if let Some(p) = CURRENT_PROC.lock().as_ref() {
             hal::kprintln!(
@@ -2160,13 +2167,14 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
     ok
 }
 
-fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
+fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
+    use crate::stats::Fault;
     if (err & 1) != 0 {
-        return false;
+        return (false, Fault::Failed);
     }
     let guard = CURRENT_PROC.lock();
     let Some(proc) = guard.as_ref() else {
-        return false;
+        return (false, Fault::Failed);
     };
     let Some(vma) = proc
         .vmas
@@ -2193,7 +2201,7 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
                 );
             }
         }
-        return false;
+        return (false, Fault::Failed);
     };
     let page = cr2 & !(PAGE_SIZE - 1);
     if proc.isolated_fork_child() {
@@ -2208,7 +2216,7 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
                 vma.flags.0
             );
         }
-        return ok;
+        return (ok, Fault::ForkCow);
     }
     // M37: Zero-copy shared CAS page cache for read-only/executable file-backed pages.
     if vma.flags.0 == PageFlags::USER_RX.0 {
@@ -2217,39 +2225,62 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> bool {
             let key = (data.as_ptr() as usize, file_pos);
             let mut cache = SHARED_RO_PAGES.lock();
             if let Some(&(shared_frame, _)) = cache.get(&key) {
-                return paging::map_4k_shared(page, shared_frame, vma.flags).is_ok();
+                return (
+                    paging::map_4k_shared(page, shared_frame, vma.flags).is_ok(),
+                    Fault::SharedHit,
+                );
             }
             if let Some(frame) = mm::alloc_frame() {
                 mm::zero_frame(&frame);
+                crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
                 if file_pos < data.len() {
                     let copy_len = (data.len() - file_pos).min(PAGE_SIZE as usize);
                     let _ = mm::write_frame(&frame, 0, &data[file_pos..file_pos + copy_len]);
+                    crate::stats::add(crate::stats::Ctr::CopyBytes, copy_len as u64);
                 }
                 // The cache takes ownership; cached frames are never freed.
                 let shared = frame.into_shared();
                 cache.insert(key, (shared, data.clone()));
-                return paging::map_4k_shared(page, shared, vma.flags).is_ok();
+                return (
+                    paging::map_4k_shared(page, shared, vma.flags).is_ok(),
+                    Fault::SharedMiss,
+                );
             }
-            return false;
+            return (false, Fault::Failed);
         }
     }
     let Some(frame) = mm::alloc_frame() else {
-        return false;
+        return (false, Fault::Failed);
     };
     mm::zero_frame(&frame);
+    crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
     if let Some(ref data) = vma.file_data {
         let file_pos = (vma.file_off + (page - vma.start)) as usize;
         if file_pos < data.len() {
             let copy_len = (data.len() - file_pos).min(PAGE_SIZE as usize);
             let _ = mm::write_frame(&frame, 0, &data[file_pos..file_pos + copy_len]);
+            crate::stats::add(crate::stats::Ctr::CopyBytes, copy_len as u64);
         }
     }
+    let kind = if vma.file_data.is_some() {
+        Fault::FilePrivate
+    } else {
+        Fault::Anon
+    };
     // map_4k consumes the frame and frees it on error.
-    paging::map_4k(page, frame, vma.flags).is_ok()
+    (paging::map_4k(page, frame, vma.flags).is_ok(), kind)
 }
 
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
+    let t0 = crate::stats::now();
+    let nr = args.nr;
+    let action = handle_syscall_inner(args);
+    crate::stats::syscall(nr, crate::stats::now().wrapping_sub(t0));
+    action
+}
+
+fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     const CLONE_VFORK_VM_SIGCHLD: u64 = 0x4000 | 0x100 | 17;
     if crate::syscall_policy::is_denied(args.nr) {
         return SyscallAction::Return(-ENOSYS);

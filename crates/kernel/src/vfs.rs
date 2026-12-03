@@ -164,6 +164,7 @@ impl CowVfs {
     }
 
     fn lookup_entry(&self, path: &str) -> Option<&OverlayEntry> {
+        crate::stats::add(crate::stats::Ctr::VfsLookups, 1);
         if let Some(e) = self.overlay.get(path) {
             return match e {
                 OverlayEntry::Whiteout => None,
