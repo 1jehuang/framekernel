@@ -47,6 +47,7 @@ pub mod ivrs;
     allow(dead_code)
 )]
 pub mod lapic;
+pub mod memtype;
 pub mod mitigation;
 pub mod mm;
 pub mod nvme;

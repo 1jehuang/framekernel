@@ -41,6 +41,9 @@ trap cleanup EXIT
 
 # BOOT_MODE=uefi (default) or bios (GRUB MBR + Multiboot2 via crates/boot-bios).
 BOOT_MODE="${BOOT_MODE:-uefi}"
+# Benchmarks must measure an optimized kernel: default to the release profile
+# (RELEASE=0 opts back into the unoptimized dev build for debugging).
+export RELEASE="${RELEASE:-1}"
 if [[ "$BOOT_MODE" == "hybrid" ]]; then
   # M6: one GPT image with pMBR GRUB + ESP; AMI boot mode uefi-preferred lets EC2
   # pick UEFI where the instance type supports it and legacy BIOS otherwise.

@@ -391,6 +391,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             "[rust-kernel] SMP bring-up ok: {online}/{} CPUs online",
             topo.cpu_count
         );
+        report_memtypes();
         match hal::tlb::selftest() {
             Ok(n) => kprintln!("[rust-kernel] P0 TLB shootdown ok: acked by {n} APs"),
             Err(e) => panic!("{e}"),
@@ -1451,4 +1452,64 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
 
     kprintln!("[rust-kernel] M1+M2+M3a-i self-tests passed; exiting QEMU cleanly");
     hal::exit_qemu(0x10)
+}
+
+/// Metal diagnostic: MTRR/PAT state, the effective memory type of kernel
+/// text, heap and a user frame, and kernel heap copy bandwidth.
+fn report_memtypes() {
+    let m = hal::memtype::read();
+    kprintln!(
+        "[rust-kernel] build profile: {}",
+        if cfg!(debug_assertions) {
+            "dev (UNOPTIMIZED, not for benchmarks)"
+        } else {
+            "release"
+        }
+    );
+    kprintln!(
+        "[memtype] cr0={:#x} (CD={} NW={}) pat={:#018x} mtrrcap={:#x} def={:#x} nvar={}",
+        m.cr0,
+        (m.cr0 >> 30) & 1,
+        (m.cr0 >> 29) & 1,
+        m.pat,
+        m.cap,
+        m.def_type,
+        m.nvar
+    );
+    for (i, &(b, k)) in m.var[..m.nvar].iter().enumerate() {
+        if k & (1 << 11) != 0 {
+            kprintln!(
+                "[memtype]   var{} base={:#x} mask={:#x} {}",
+                i,
+                b,
+                k,
+                hal::memtype::type_name(b as u8)
+            );
+        }
+    }
+    let buf = alloc::vec![1u8; 1 << 20];
+    let mut dst = alloc::vec![0u8; 1 << 20];
+    let text = report_memtypes as *const () as u64;
+    let heap = buf.as_ptr() as u64;
+    let frame = hal::mm::alloc_frame().map(|f| {
+        let a = f.addr;
+        hal::mm::dealloc_frame(f);
+        a
+    });
+    let t0 = hal::rng::rdtsc();
+    for _ in 0..8 {
+        dst.copy_from_slice(&buf);
+        core::hint::black_box(&mut dst);
+    }
+    let cyc = hal::rng::rdtsc() - t0;
+    kprintln!(
+        "[memtype] text={:#x}:{} heap={:#x}:{} frame={:#x}:{} heap_copy={} cyc/MiB",
+        text,
+        hal::memtype::type_name(m.type_of(text)),
+        heap,
+        hal::memtype::type_name(m.type_of(heap)),
+        frame.unwrap_or(0),
+        hal::memtype::type_name(m.type_of(frame.unwrap_or(0))),
+        cyc / 8
+    );
 }
