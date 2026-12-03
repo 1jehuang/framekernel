@@ -154,6 +154,19 @@ int main(void) {
     CHECK(raw_err(syscall(SYS_madvise, m, 4096, 9999)) == -EINVAL);
     CHECK(munmap(m, len) == 0);
 
+    /* mremap grow+move keeps contents (PTE move) and leaves holes zero. */
+    size_t mrl = 64 * 4096;
+    unsigned char *mr = mmap(0, mrl, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(mr != MAP_FAILED);
+    for (size_t i = 0; i < 64; i += 2) mr[i * 4096 + 17] = (unsigned char)(i + 1);
+    unsigned char *mr2 = (unsigned char *)syscall(SYS_mremap, mr, mrl, 2 * mrl, 1);
+    CHECK(mr2 != MAP_FAILED && mr2 != mr);
+    for (size_t i = 0; i < 64; i++)
+        CHECK(mr2[i * 4096 + 17] == ((i % 2 == 0) ? (unsigned char)(i + 1) : 0));
+    for (size_t i = mrl; i < 2 * mrl; i += 4096) CHECK(mr2[i] == 0);
+    mr2[2 * mrl - 1] = 9;
+    CHECK(munmap(mr2, 2 * mrl) == 0);
+
     // Eagerly mapped heap (brk) is zeroed in place by DONTNEED.
     unsigned char *h = sbrk(0);
     unsigned char *hp = (unsigned char *)(((unsigned long)h + 8191) & ~4095UL);

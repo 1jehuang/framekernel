@@ -508,6 +508,85 @@ mod x86_64 {
         }
     }
 
+    /// Move every present 4 KiB leaf of `[old, old + pages)` to the same
+    /// offset in `[new, ...)`, keeping frame, protection and `FLAG_SHARED`
+    /// (Linux `move_page_tables`: no copy, no fault). One batched flush.
+    pub fn move_range(old: u64, new: u64, pages: u64) -> Result<(), &'static str> {
+        const KEEP: u64 = FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE;
+        let len = pages.checked_mul(PAGE_SIZE).ok_or("length overflow")?;
+        if !crate::uaccess::is_valid_user_range(old, len as usize)
+            || !crate::uaccess::is_valid_user_range(new, len as usize)
+            || (old < new + len && new < old + len)
+        {
+            return Err("invalid or overlapping move range");
+        }
+        if fork_mapping_locked(read_cr3()) {
+            return Err("serialized child mappings are immutable");
+        }
+        let mut moved = 0u64;
+        let mut i = 0;
+        while i < pages {
+            let va = old + i * PAGE_SIZE;
+            let Some(e) = walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), va) else {
+                i += walk::absent_span_pages(&ActiveTables, read_cr3(), va).max(1);
+                continue;
+            };
+            let dst = new + i * PAGE_SIZE;
+            let flags = PageFlags(e & KEEP);
+            match walk::map_4k_soft_in(
+                &mut ActiveTables,
+                read_cr3(),
+                dst,
+                e & ADDR_MASK,
+                flags,
+                e & FLAG_SHARED,
+            ) {
+                Ok(prev) => {
+                    if prev & FLAG_PRESENT != 0 && flush_tlb(dst) {
+                        release_leaf(prev);
+                    }
+                }
+                Err(err) => {
+                    // Table allocation failed: put the leaf back (its tables exist).
+                    let _ = walk::map_4k_soft_in(
+                        &mut ActiveTables,
+                        read_cr3(),
+                        va,
+                        e & ADDR_MASK,
+                        flags,
+                        e & FLAG_SHARED,
+                    );
+                    // Undo earlier moves: the source tables still exist.
+                    for j in 0..i {
+                        let d = new + j * PAGE_SIZE;
+                        if let Some(m) = walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), d) {
+                            let _ = walk::map_4k_soft_in(
+                                &mut ActiveTables,
+                                read_cr3(),
+                                old + j * PAGE_SIZE,
+                                m & ADDR_MASK,
+                                PageFlags(m & KEEP),
+                                m & FLAG_SHARED,
+                            );
+                        }
+                    }
+                    flush_active_user_cpus(old.min(new), pages * 2);
+                    return Err(err);
+                }
+            }
+            moved += 1;
+            i += 1;
+        }
+        if moved > 0 && moved <= 8 && pages <= 64 {
+            for i in 0..pages {
+                flush_tlb(old + i * PAGE_SIZE);
+            }
+        } else if moved > 0 {
+            flush_active_user_cpus(old, pages);
+        }
+        Ok(())
+    }
+
     /// Rewrite the protection of every present leaf in `pages` pages from
     /// `start` in place (frame and `FLAG_SHARED` kept), batching invalidation
     /// like `unmap_owned_range`. A shared leaf that `flags` would make writable
@@ -825,6 +904,18 @@ pub fn unmap_owned_range(start: u64, pages: u64, mut free: impl FnMut(PhysFrame)
     x86_64::unmap_owned_range(start, pages, &mut free);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = (start, pages, &mut free);
+}
+
+/// Move present leaves of `[old, old + pages*4K)` to `new` without copying
+/// (`mremap`). Ranges must be user, disjoint; the destination should be empty.
+pub fn move_range(old: u64, new: u64, pages: u64) -> Result<(), &'static str> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::move_range(old, new, pages);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (old, new, pages);
+        Err("page tables are unavailable on hosted targets")
+    }
 }
 
 /// Change the protection of present leaves in a page range with batched TLB

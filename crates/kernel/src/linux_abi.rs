@@ -1525,6 +1525,15 @@ impl ProcessContext {
             return new;
         }
         let new = new as u64;
+        // Anonymous source: move the PTEs like Linux (no copy, no faults).
+        let file_backed = self
+            .vmas
+            .iter()
+            .any(|v| v.start < old + old_len && old < v.end && v.file_data.is_some());
+        if !file_backed && paging::move_range(old, new, old_len / PAGE_SIZE).is_ok() {
+            let _ = self.sys_munmap(old, old_len);
+            return new as i64;
+        }
         let mut page = alloc::vec![0u8; PAGE_SIZE as usize];
         let mut off = 0;
         while off < old_len {
