@@ -57,10 +57,10 @@ if [[ "$MISSING" -gt 0 ]]; then
 fi
 
 echo "=== [3/4] Running cargo kani on crates/hal ==="
-cargo kani -p hal --lib --output-format terse
+cargo kani -p hal --lib --output-format terse --jobs "${KANI_JOBS:-16}"
 
 echo "=== [4/4] Running cargo kani on crates/kernel ==="
-cargo kani -p kernel --lib --output-format terse
+cargo kani -p kernel --lib --output-format terse --jobs "${KANI_JOBS:-16}"
 
 echo "=== PASS: ${PROVED}/${TOTAL} unsafe modules have harnesses (${UNPROVED} unproved) and all current Kani harnesses passed. ==="
 echo "This does NOT certify whole-module soundness, concurrent correctness, P0 isolation or production multi-tenant safety."

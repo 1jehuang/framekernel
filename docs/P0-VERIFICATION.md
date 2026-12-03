@@ -804,3 +804,36 @@ neither harness nor ledger entry, so `verify-unsafe.sh` failed at step 2).
   and nothing stops `mm::dealloc_frame` of a frame still DMA-mapped.
 - Privilege transitions: admission/sanitization logic is proved (see above);
   entry/exit assembly, `sysretq`/`iretq` and per-CPU state remain unproved.
+
+### Linear frames, usercopy composition and sysret planning (December 3, 2026)
+
+**P0.1 linear ownership (partial).** `PhysFrame` is no longer `Copy`/`Clone`
+(compile_fail doctests), so code outside `hal` cannot duplicate an owner token.
+`paging::map_4k` consumes the frame: the page table owns it, it is freed on
+error, and a replaced private leaf is released after the flush (this supersedes
+the "replaces silently / still `Copy`" gaps listed in the previous section).
+Cache-shared frames are a separate `Copy` `SharedFrame` capability.
+`map_4k_shared` rejects writable flags, and `unmap_4k_entry` returns
+`Unmapped::{Owned, Shared}`, so a shared CAS frame can never be freed through an
+unmap. `hal`-internal `alias()` remains for driver DMA bookkeeping and selftests.
+
+| Harness | Property (production code) | Time |
+|---|---|---|
+| `mm::proofs::bitmap_recycler_never_double_allocates` | Production bitmap recycler (the mode used after boot): a symbolic pre-bitmap stack history migrated by `enable_bitmap`, then 6 arbitrary alloc/return steps over 3 frames including stale, duplicate, foreign and misaligned returns. A frame is never issued while live, returns succeed iff the frame is live, no OOM while a frame is free, and accounting is conserved. Removing the duplicate-bit check makes it FAIL. | 35 s |
+| `uaccess::proofs::prove_usercopy_composition_and_fault_recovery` | `copy_from_user`/`copy_to_user` now share `copy_checked`. Harness runs it with production `fault::recovery_target` and a byte-level `rep movsb` model (CPL0, CR0.WP=1). Each page may be concurrently unmapped or write-protected between validation and copy. The copy runs iff every page validated. Every racing fault is recoverable, Ok means an exact full copy, and EFAULT means only an exact prefix was transferred. Making the classifier reject protection faults makes it FAIL. | 1.8 s |
+| `syscall::proofs::prove_sysret_plan_admits_only_safe_ring3_state` | `dispatch_syscall`'s register logic is now the pure `plan_sysret`. For any frame and handler action, every `sysretq` plan has RCX < USER_MAX, sanitized R11 (IF set, IOPL/NT/VM clear), and on a thread switch RSP <= USER_MAX, a canonical FS.base and an exact GPR/FX restore. Rejections exit 139 with the frame untouched. The Return path now also checks RCX. Dropping that check makes it FAIL. | 2.3 s |
+
+**Full run.** `scripts/verify-unsafe.sh` at 251a42e (Kani 0.68.0, CBMC 6.11.0,
+now `--jobs ${KANI_JOBS:-16}`): hal 52/52 and kernel 2/2 harnesses SUCCESSFUL,
+10/19 unsafe modules have harnesses and 9 are explicitly ledgered, exit 0, 720 s wall time.
+The long pole is `dmar::proofs::prove_dmar_parser_panic_free_and_bounded` at
+715 s. The IOMMU harnesses take 81 to 118 s. `run-qemu.sh` and `run-qemu-iommu.sh` pass.
+
+**Still unproved:** `rep movsb`, the fixup stub, `syscall_entry` push/pop
+order, `sysretq`/`iretq` and trap frames are modelled or trusted, not
+machine-code proofs. Usercopy does not pin mappings (a raced page remapped to a
+*different* user frame is copied without fault), and supervisor remaps in the
+user range are excluded by the model (no SMAP). There is no remote TLB shootdown.
+`dealloc_frame` of a still-DMA-mapped frame is not prevented. `hal` itself can
+still forge frames (`from_raw`). The IOMMU is still fail-open with no AMD-Vi.
+Nothing has been verified on `.metal`. The P0 box stays unchecked.
