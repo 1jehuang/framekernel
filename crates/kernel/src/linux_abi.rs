@@ -496,7 +496,8 @@ enum FdEntry {
     /// Interest list: (fd, events, user data, last reported edge-triggered bits).
     Epoll(Arc<SpinLock<Vec<EpollItem>>>),
     EventFd(Arc<SpinLock<EventCounter>>),
-    Socket(Arc<SpinLock<crate::net::TcpConn>>),
+    /// AF_INET socket (TCP or UDP over [`crate::inet`]).
+    Socket(Arc<inet_sys::InetFile>),
     /// A socket whose connection was cut by a snapshot thaw: `ECONNRESET`.
     Reset,
 }
@@ -596,6 +597,7 @@ impl ProcessContext {
             FdEntry::PipeRead(pipe) => pipe.lock().read_nonblocking = enabled,
             FdEntry::PipeWrite(pipe) => pipe.lock().write_nonblocking = enabled,
             FdEntry::EventFd(ev) => ev.lock().nonblocking = enabled,
+            FdEntry::Socket(f) => f.sock.lock().nonblocking = enabled,
             FdEntry::Local(sock) => sock
                 .nonblocking
                 .store(enabled, core::sync::atomic::Ordering::Relaxed),
@@ -679,6 +681,7 @@ impl ProcessContext {
                         0
                     }
             }
+            Some(FdEntry::Socket(f)) => inet_sys::revents(f, events),
             _ => 0,
         }
     }
@@ -1019,11 +1022,9 @@ impl ProcessContext {
             .ok_or(-EBADF)?;
         match entry {
             FdEntry::Local(sock) => sock.recv(dst, 0),
+            FdEntry::Socket(f) => self.inet_recv(&f, dst, false).map(|r| r.0),
             FdEntry::Reset => Err(-ECONNRESET),
-            FdEntry::ConsoleOut
-            | FdEntry::PipeWrite(_)
-            | FdEntry::Epoll(_)
-            | FdEntry::Socket(_) => Err(-EBADF),
+            FdEntry::ConsoleOut | FdEntry::PipeWrite(_) | FdEntry::Epoll(_) => Err(-EBADF),
             FdEntry::File {
                 path,
                 offset,
@@ -1088,7 +1089,8 @@ impl ProcessContext {
                 }
                 Ok(src.len())
             }
-            FdEntry::PipeRead(_) | FdEntry::Epoll(_) | FdEntry::Socket(_) => Err(-EBADF),
+            FdEntry::Socket(f) => self.inet_send(&f, src, None),
+            FdEntry::PipeRead(_) | FdEntry::Epoll(_) => Err(-EBADF),
             FdEntry::Reset => Err(-ECONNRESET),
             FdEntry::EventFd(ev) => {
                 let Some(bytes) = src.get(..8) else {
@@ -1351,11 +1353,37 @@ impl ProcessContext {
             // Linux: the caller's thread id (== pid only for the leader).
             SYS_GETTID | SYS_SET_TID_ADDRESS => self.active_tid as i64,
             SYS_SOCKETPAIR => self.sys_socketpair(args.a1, args.a2, args.a3, args.a4),
-            SYS_SOCKET => self.sys_socket(),
-            SYS_CONNECT => self.sys_connect(args.a1 as usize),
-            SYS_ACCEPT | SYS_ACCEPT4 => self.sys_socket(),
-            SYS_SENDTO => self.sys_sendto(args.a1 as usize, args.a2, args.a3, args.a4),
-            SYS_RECVFROM => self.sys_recvfrom(args.a1 as usize, args.a2, args.a3, args.a4),
+            SYS_SOCKET => self.sys_socket(args.a1, args.a2, args.a3),
+            SYS_CONNECT => self.sys_connect(args.a1 as usize, args.a2, args.a3),
+            SYS_ACCEPT => self.sys_accept4(args.a1 as usize, args.a2, args.a3, 0),
+            SYS_ACCEPT4 => self.sys_accept4(args.a1 as usize, args.a2, args.a3, args.a4),
+            SYS_BIND => self.sys_bind(args.a1 as usize, args.a2, args.a3),
+            SYS_LISTEN => self.sys_listen(args.a1 as usize, args.a2),
+            SYS_SHUTDOWN => self.sys_shutdown(args.a1 as usize, args.a2),
+            SYS_GETSOCKNAME => self.sys_getname(args.a1 as usize, args.a2, args.a3, false),
+            SYS_GETPEERNAME => self.sys_getname(args.a1 as usize, args.a2, args.a3, true),
+            SYS_SETSOCKOPT => {
+                self.sys_setsockopt(args.a1 as usize, args.a2, args.a3, args.a4, args.a5)
+            }
+            SYS_GETSOCKOPT => {
+                self.sys_getsockopt(args.a1 as usize, args.a2, args.a3, args.a4, args.a5)
+            }
+            SYS_SENDTO => self.sys_sendto(
+                args.a1 as usize,
+                args.a2,
+                args.a3,
+                args.a4,
+                args.a5,
+                args.a6,
+            ),
+            SYS_RECVFROM => self.sys_recvfrom(
+                args.a1 as usize,
+                args.a2,
+                args.a3,
+                args.a4,
+                args.a5,
+                args.a6,
+            ),
             SYS_SENDMSG => self.sys_sendmsg(args.a1 as usize, args.a2, args.a3),
             SYS_RECVMSG => self.sys_recvmsg(args.a1 as usize, args.a2, args.a3),
             SYS_PREADV | SYS_PREADV2 => {
@@ -1380,8 +1408,6 @@ impl ProcessContext {
                     v2,
                 )
             }
-            SYS_BIND | SYS_LISTEN | SYS_SHUTDOWN | SYS_SETSOCKOPT | SYS_GETSOCKOPT
-            | SYS_GETSOCKNAME | SYS_GETPEERNAME => 0,
             SYS_CLONE => self.sys_clone(args.a1, args.a2, args.a5),
             SYS_FORK | SYS_VFORK | SYS_CLONE3 => -ENOSYS,
             SYS_SET_ROBUST_LIST | SYS_RSEQ => 0,
@@ -3021,6 +3047,7 @@ impl ProcessContext {
                         let on = s.nonblocking.load(core::sync::atomic::Ordering::Relaxed);
                         2 | if on { nb } else { 0 }
                     }
+                    FdEntry::Socket(f) => 2 | if inet_sys::blocks(f) { 0 } else { nb },
                     _ => 2,
                 }
             }
@@ -3195,6 +3222,10 @@ impl ProcessContext {
                 st[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
                 st[24..28].copy_from_slice(&mode.to_le_bytes());
                 st[48..56].copy_from_slice(&len.to_le_bytes());
+            }
+            FdEntry::Socket(_) | FdEntry::Local(_) => {
+                let mode: u32 = 0o140777; // S_IFSOCK
+                st[24..28].copy_from_slice(&mode.to_le_bytes());
             }
             _ => {
                 let mode: u32 = 0o010600; // S_IFIFO
@@ -3861,44 +3892,33 @@ impl ProcessContext {
         0
     }
 
-    fn sys_socket(&mut self) -> i64 {
-        let conn = crate::net::TcpConn::new(40000 + self.pid as u16, 0, 0x1000);
-        match self.alloc_fd(FdEntry::Socket(Arc::new(SpinLock::new(conn)))) {
-            Ok(fd) => fd as i64,
-            Err(e) => e,
-        }
-    }
-
-    fn sys_connect(&self, fd: usize) -> i64 {
-        let Some(Some(FdEntry::Socket(conn))) = self.fds.get(fd) else {
-            return -EBADF;
-        };
-        let _syn = conn.lock().begin_connect();
-        0
-    }
-
-    fn sys_sendto(&mut self, fd: usize, buf_ptr: u64, len: u64, flags: u64) -> i64 {
+    fn sys_sendto(
+        &mut self,
+        fd: usize,
+        buf_ptr: u64,
+        len: u64,
+        flags: u64,
+        addr: u64,
+        alen: u64,
+    ) -> i64 {
         if matches!(self.fds.get(fd), Some(Some(FdEntry::Local(_)))) {
             if flags & !(0x4000 | 0x40 | 0x80) != 0 {
                 return -95;
             }
             return self.sys_write(fd as u64, buf_ptr, len);
         }
-        if matches!(self.fds.get(fd), Some(Some(FdEntry::Reset))) {
-            return -ECONNRESET;
-        }
-        let Some(Some(FdEntry::Socket(_))) = self.fds.get(fd) else {
-            return -EBADF;
-        };
-        let n = (len as usize).min(4096);
-        let mut kbuf = alloc::vec![0u8; n];
-        if let Err(e) = self.copy_in(buf_ptr, &mut kbuf) {
-            return e;
-        }
-        n as i64
+        self.sys_inet_sendto(fd, buf_ptr, len, flags, addr, alen)
     }
 
-    fn sys_recvfrom(&self, fd: usize, buf_ptr: u64, len: u64, flags: u64) -> i64 {
+    fn sys_recvfrom(
+        &mut self,
+        fd: usize,
+        buf_ptr: u64,
+        len: u64,
+        flags: u64,
+        addr: u64,
+        alen: u64,
+    ) -> i64 {
         if let Some(Some(FdEntry::Local(sock))) = self.fds.get(fd) {
             if flags & !(2 | 32 | 0x40) != 0 {
                 return -95;
@@ -3921,16 +3941,7 @@ impl ProcessContext {
             }
             return n as i64;
         }
-        if matches!(self.fds.get(fd), Some(Some(FdEntry::Reset))) {
-            return -ECONNRESET;
-        }
-        let Some(Some(FdEntry::Socket(_))) = self.fds.get(fd) else {
-            return -EBADF;
-        };
-        if len > 0 && !uaccess::is_valid_user_range(buf_ptr, 1) {
-            return -EFAULT;
-        }
-        0
+        self.sys_inet_recvfrom(fd, buf_ptr, len, flags, addr, alen)
     }
 
     /// Read a user iovec array (Linux `import_iovec`): more than UIO_MAXIOV
@@ -3992,7 +4003,7 @@ impl ProcessContext {
         let sock = match self.fds.get(fd) {
             Some(Some(FdEntry::Local(s))) => s.clone(),
             Some(Some(FdEntry::Reset)) => return -ECONNRESET,
-            Some(Some(FdEntry::Socket(_))) => return -EOPNOTSUPP,
+            Some(Some(FdEntry::Socket(_))) => return self.sys_inet_recvmsg(fd, msg_ptr, flags),
             Some(Some(_)) => return -88, // ENOTSOCK
             _ => return -EBADF,
         };
@@ -4133,7 +4144,7 @@ impl ProcessContext {
         let sock = match self.fds.get(fd) {
             Some(Some(FdEntry::Local(s))) => s.clone(),
             Some(Some(FdEntry::Reset)) => return -ECONNRESET,
-            Some(Some(FdEntry::Socket(_))) => return -EOPNOTSUPP,
+            Some(Some(FdEntry::Socket(_))) => return self.sys_inet_sendmsg(fd, msg_ptr, flags),
             Some(Some(_)) => return -88, // ENOTSOCK
             _ => return -EBADF,
         };
@@ -4352,6 +4363,7 @@ fn truncated_slot(fds: &[Option<FdEntry>]) -> bool {
     fds.iter().all(|s| s.is_some())
 }
 
+mod inet_sys;
 mod tasks;
 pub use tasks::{preempt_hook, sched_counters};
 
@@ -4899,6 +4911,10 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         || args.nr == SYS_RECVFROM
         || args.nr == SYS_RECVMSG
         || args.nr == SYS_SPLICE
+        || matches!(
+            args.nr,
+            SYS_ACCEPT | SYS_ACCEPT4 | SYS_CONNECT | SYS_SENDTO | SYS_SENDMSG
+        )
     {
         let mut guard = cur_proc().lock();
         let mut proc_level = None;
@@ -4907,11 +4923,16 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             let is_read = args.nr == SYS_READ
                 || args.nr == SYS_RECVFROM
                 || args.nr == SYS_RECVMSG
-                || args.nr == SYS_SPLICE;
+                || args.nr == SYS_SPLICE
+                || matches!(
+                    args.nr,
+                    SYS_ACCEPT | SYS_ACCEPT4 | SYS_CONNECT | SYS_SENDTO | SYS_SENDMSG
+                );
             // recvmsg has (fd, msg, flags); splice (fd, off, fd, off, len,
             // flags); read/recvfrom have (fd, buf, len, flags).
             let (len_nonzero, rflags) = match args.nr {
-                SYS_RECVMSG => (true, args.a3),
+                SYS_RECVMSG | SYS_SENDMSG => (true, args.a3),
+                SYS_ACCEPT | SYS_ACCEPT4 | SYS_CONNECT => (true, 0),
                 SYS_SPLICE => (
                     args.a5 != 0,
                     if args.a6 & 2 != 0 { MSG_DONTWAIT } else { 0 },
@@ -4929,20 +4950,28 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                         p.data.is_empty() && p.writers != 0 && !p.read_nonblocking
                     }
                     // std's spawn reports exec errors over a SEQPACKET socketpair.
-                    Some(Some(FdEntry::Local(sock))) if args.nr != SYS_SPLICE => {
+                    Some(Some(FdEntry::Local(sock)))
+                        if matches!(args.nr, SYS_READ | SYS_RECVFROM | SYS_RECVMSG) =>
+                    {
                         sock.inbox.lock().is_empty()
                             && sock.peer.strong_count() != 0
                             && !sock.nonblocking.load(core::sync::atomic::Ordering::Relaxed)
                     }
+                    // AF_INET: try first, wait only on EAGAIN (below).
+                    Some(Some(FdEntry::Socket(f))) if args.nr != SYS_SPLICE => inet_sys::blocks(f),
                     _ => false,
                 };
+            let inet = matches!(
+                proc.fds.get(args.a1 as usize),
+                Some(Some(FdEntry::Socket(_)))
+            );
             if is_read && !retry_read {
                 tasks::PROGRESS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return proc.dispatch(args);
             }
             // recvmsg/splice validate their arguments (ESPIPE, EINVAL, EBADF,
             // ...) before waiting, so try once and only block on EAGAIN.
-            if retry_read && matches!(args.nr, SYS_RECVMSG | SYS_SPLICE) {
+            if retry_read && (inet || matches!(args.nr, SYS_RECVMSG | SYS_SPLICE)) {
                 match proc.dispatch(args) {
                     SyscallAction::Return(r) if r == -EAGAIN => {}
                     other => {

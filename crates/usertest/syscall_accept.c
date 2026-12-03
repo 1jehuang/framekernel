@@ -18,6 +18,10 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <poll.h>
 #include <sys/uio.h>
 #include <sys/time.h>
 #include <time.h>
@@ -644,6 +648,99 @@ static int snapshot_tree_accept(int via_image) {
     close(b[1]);
     close(e);
     close(sc);
+    return 0;
+}
+
+/* AF_INET over the in-kernel loopback stack: Linux errnos, a forked TCP
+   client/server whose blocking accept/connect/read wake on the peer, and UDP
+   datagrams with sender addresses and MSG_TRUNC. */
+static int inet_accept(void) {
+    CHECK(raw_err(syscall(SYS_socket, AF_INET6, SOCK_STREAM, 0)) == -EAFNOSUPPORT);
+    CHECK(raw_err(syscall(SYS_socket, AF_INET, SOCK_STREAM, 17)) == -EPROTONOSUPPORT);
+    CHECK(raw_err(syscall(SYS_socket, AF_INET, SOCK_STREAM | 0x100, 0)) == -EINVAL);
+    CHECK(raw_err(syscall(SYS_bind, 0, 0, 0)) == -ENOTSOCK);
+
+    int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(ls >= 0);
+    struct stat st;
+    CHECK(fstat(ls, &st) == 0 && S_ISSOCK(st.st_mode));
+    int one = 1, v = -1;
+    socklen_t vl = sizeof v;
+    CHECK(setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0);
+    CHECK(getsockopt(ls, SOL_SOCKET, SO_TYPE, &v, &vl) == 0 && v == SOCK_STREAM && vl == 4);
+    CHECK(getsockopt(ls, SOL_SOCKET, SO_ERROR, &v, &vl) == 0 && v == 0);
+    CHECK(raw_err(syscall(SYS_setsockopt, ls, SOL_SOCKET, 9999, &one, 4)) == -ENOPROTOOPT);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    CHECK(bind(ls, (struct sockaddr *)&a, sizeof a) == 0);
+    socklen_t al = sizeof a;
+    CHECK(getsockname(ls, (struct sockaddr *)&a, &al) == 0 && al == sizeof a);
+    CHECK(ntohs(a.sin_port) >= 32768);
+    CHECK(listen(ls, 4) == 0);
+    CHECK(getpeername(ls, (struct sockaddr *)&a, &al) == -1 && errno == ENOTCONN);
+
+    /* Non-blocking accept with nothing queued; refused connect. */
+    int fl = fcntl(ls, F_GETFL);
+    CHECK(fcntl(ls, F_SETFL, fl | O_NONBLOCK) == 0 && (fcntl(ls, F_GETFL) & O_NONBLOCK));
+    CHECK(accept(ls, NULL, NULL) == -1 && errno == EAGAIN);
+    CHECK(fcntl(ls, F_SETFL, fl) == 0);
+    struct sockaddr_in dead = a;
+    dead.sin_port = htons(ntohs(a.sin_port) == 9 ? 10 : 9);
+    int rc = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(connect(rc, (struct sockaddr *)&dead, sizeof dead) == -1 && errno == ECONNREFUSED);
+    close(rc);
+
+    pid_t kid = fork();
+    CHECK(kid >= 0);
+    if (kid == 0) {
+        struct timespec nap = {0, 20 * 1000 * 1000};
+        nanosleep(&nap, NULL); /* parent blocks in accept first */
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        if (c < 0 || connect(c, (struct sockaddr *)&a, sizeof a) != 0) _exit(10);
+        int nd = 1;
+        if (setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof nd) != 0) _exit(11);
+        nanosleep(&nap, NULL); /* parent blocks in read */
+        if (write(c, "ping", 4) != 4) _exit(12);
+        char r[8];
+        if (read(c, r, sizeof r) != 4 || memcmp(r, "pong", 4) != 0) _exit(13);
+        if (shutdown(c, SHUT_WR) != 0) _exit(14);
+        if (read(c, r, sizeof r) != 0) _exit(15);
+        close(c);
+        _exit(0);
+    }
+    struct sockaddr_in peer;
+    socklen_t pl = sizeof peer;
+    int cs = accept4(ls, (struct sockaddr *)&peer, &pl, SOCK_CLOEXEC);
+    CHECK(cs >= 0 && pl == sizeof peer && peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    char r[8];
+    CHECK(read(cs, r, sizeof r) == 4 && memcmp(r, "ping", 4) == 0);
+    struct pollfd pfd = {.fd = cs, .events = POLLOUT};
+    CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLOUT));
+    CHECK(send(cs, "pong", 4, MSG_NOSIGNAL) == 4);
+    CHECK(recv(cs, r, sizeof r, 0) == 0); /* client's FIN */
+    CHECK(close(cs) == 0);
+    int status;
+    CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    CHECK(close(ls) == 0);
+
+    /* UDP */
+    int u1 = socket(AF_INET, SOCK_DGRAM, 0), u2 = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(u1 >= 0 && u2 >= 0);
+    struct sockaddr_in b1 = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    CHECK(bind(u1, (struct sockaddr *)&b1, sizeof b1) == 0);
+    al = sizeof b1;
+    CHECK(getsockname(u1, (struct sockaddr *)&b1, &al) == 0 && b1.sin_port != 0);
+    CHECK(send(u2, "x", 1, 0) == -1 && errno == EDESTADDRREQ);
+    CHECK(sendto(u2, "datagram", 8, 0, (struct sockaddr *)&b1, sizeof b1) == 8);
+    struct sockaddr_in from;
+    socklen_t fl2 = sizeof from;
+    CHECK(recvfrom(u1, r, 4, MSG_TRUNC, (struct sockaddr *)&from, &fl2) == 8);
+    CHECK(memcmp(r, "data", 4) == 0 && from.sin_port != 0);
+    CHECK(recvfrom(u1, r, sizeof r, MSG_DONTWAIT, NULL, NULL) == -1 && errno == EAGAIN);
+    CHECK(sendto(u1, "back", 4, 0, (struct sockaddr *)&from, fl2) == 4);
+    CHECK(recv(u2, r, sizeof r, 0) == 4 && memcmp(r, "back", 4) == 0);
+    close(u1);
+    close(u2);
     return 0;
 }
 
@@ -1384,6 +1481,7 @@ int main(void) {
     CHECK(mmap_fresh_files_accept() == 0);
     CHECK(msg_iov_accept() == 0);
     CHECK(splice_accept() == 0);
+    CHECK(inet_accept() == 0);
     CHECK(raced_unmap_accept() == 0);
     printf("syscall_accept: PASS\n");
     return 0;
