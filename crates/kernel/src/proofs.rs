@@ -41,24 +41,32 @@ mod kani_proofs {
     /// a decoded image never has more processes, VMAs or pages than input bytes.
     /// (Page bodies need >= 4128 bytes, so the body loop is excluded at this
     /// size; its bounds are the same `count`/`take` primitives exercised here.)
-    #[kani::proof]
-    #[kani::unwind(42)]
-    fn prove_snapshot_decode_panic_free_and_bounded() {
+    fn snapshot_decode_check(magic: &[u8; 8]) {
         use crate::snapshot_image::SnapImage;
-        let buf: [u8; 40] = kani::any();
+        let mut b: [u8; 40] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= buf.len());
-        // Fix the magic (v3 or legacy v2) so CBMC explores the body parser.
-        let mut b = buf;
-        if kani::any() {
-            b[..8].copy_from_slice(if kani::any() { b"RKSNAP\0\x03" } else { b"RKSNAP\0\x02" });
-        }
+        kani::assume(len <= b.len());
+        // Fix the magic so CBMC explores the body parser (BadMagic is
+        // covered by the bad-magic host test).
+        b[..8].copy_from_slice(magic);
         if let Ok(img) = SnapImage::decode(&b[..len]) {
             assert!(img.procs.len() <= len);
             for p in &img.procs {
                 assert!(p.vmas.len() <= len && p.pages.len() <= len && p.blobs.len() <= len);
             }
         }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(42)]
+    fn prove_snapshot_decode_v3_panic_free_and_bounded() {
+        snapshot_decode_check(b"RKSNAP\0\x03");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(42)]
+    fn prove_snapshot_decode_v2_panic_free_and_bounded() {
+        snapshot_decode_check(b"RKSNAP\0\x02");
     }
 
     /// Proof: `snapshot_seal::open` rejects every input too short to hold a
