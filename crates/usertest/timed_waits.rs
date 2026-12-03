@@ -383,6 +383,48 @@ fn eventfd_semantics() {
     sys(3, [sem, 0, 0, 0, 0, 0]);
     println!("timed_waits: eventfd2 counter/semaphore/poll ok");
 
+    // epoll: EPOLLET fires once per edge (re-armed by EAGAIN), level repeats.
+    {
+        const EPOLLIN: u32 = 1;
+        const EPOLLET: u32 = 1 << 31;
+        let (ep, _) = sys(291, [0, 0, 0, 0, 0, 0]);
+        let (efd, _) = sys(290, [1, 0o4000, 0, 0, 0, 0]);
+        let (lfd, _) = sys(290, [1, 0o4000, 0, 0, 0, 0]);
+        check("epoll create", ep >= 0 && efd >= 0 && lfd >= 0);
+        let mut ev = [0u8; 12];
+        let ctl = |fd: i64, events: u32, data: u64, ev: &mut [u8; 12]| {
+            ev[0..4].copy_from_slice(&events.to_le_bytes());
+            ev[4..12].copy_from_slice(&data.to_le_bytes());
+            sys(233, [ep, 1, fd, ev.as_ptr() as i64, 0, 0]).0
+        };
+        check(
+            "epoll add et",
+            ctl(efd, EPOLLIN | EPOLLET, 0xE7, &mut ev) == 0,
+        );
+        check("epoll add level", ctl(lfd, EPOLLIN, 0x1E, &mut ev) == 0);
+        let mut out = [0u8; 24];
+        let mut wait = || {
+            let (n, _) = sys(232, [ep, out.as_mut_ptr() as i64, 2, 0, 0, 0]);
+            let datas: Vec<u64> = (0..n.max(0) as usize)
+                .map(|i| u64::from_le_bytes(out[i * 12 + 4..i * 12 + 12].try_into().unwrap()))
+                .collect();
+            datas
+        };
+        check("epoll first both", wait() == [0xE7, 0x1E]);
+        // Edge fired once; level keeps reporting.
+        check("epoll et no repeat", wait() == [0x1E]);
+        let mut buf = [0u8; 8];
+        sys(0, [efd, buf.as_mut_ptr() as i64, 8, 0, 0, 0]);
+        let (r, e) = sys(0, [efd, buf.as_mut_ptr() as i64, 8, 0, 0, 0]);
+        check("epoll et drained EAGAIN", r == -1 && e == 11);
+        sys(1, [efd, 2u64.to_le_bytes().as_ptr() as i64, 8, 0, 0, 0]);
+        check("epoll et new edge", wait() == [0xE7, 0x1E]);
+        for fd in [ep, efd, lfd] {
+            sys(3, [fd, 0, 0, 0, 0, 0]);
+        }
+        println!("timed_waits: epoll edge/level/user data ok");
+    }
+
     // AF_UNIX SOCK_STREAM socketpair (tokio's signal driver): no boundaries.
     let mut sv = [0i32; 2];
     let (r, _) = sys(53, [1, 1 | 0o4000, 0, sv.as_mut_ptr() as i64, 0, 0]);

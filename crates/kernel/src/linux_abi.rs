@@ -196,8 +196,9 @@ struct EpollItem {
     fd: i32,
     events: u32,
     data: u64,
-    /// `EPOLLET`: EPOLLOUT already reported (writability is a rising edge).
-    out_reported: bool,
+    /// `EPOLLET`: readiness bits already reported and not since re-armed
+    /// (by the condition dropping, or an `EAGAIN` on the fd).
+    reported: u32,
 }
 
 /// Linux `eventfd` counter (`EFD_SEMAPHORE` / `EFD_NONBLOCK` semantics).
@@ -1250,6 +1251,9 @@ impl ProcessContext {
                 p
             );
         }
+        if ret == -EAGAIN && matches!(args.nr, 0 | 1 | 19 | 20 | 43 | 44 | 45 | 46 | 47 | 288) {
+            self.epoll_rearm(args.a1 as i32);
+        }
         #[cfg(feature = "jcode-workload")]
         if ret == -ENOSYS || (ret == -EAGAIN && args.nr != 0 && args.nr != 202) {
             hal::kprintln!(
@@ -1259,6 +1263,24 @@ impl ProcessContext {
                 args.a1,
                 ret
             );
+        }
+        #[cfg(feature = "jcode-workload")]
+        if matches!(args.nr, 0 | 230 | 232) {
+            static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n % (1 << 20) < 6 {
+                hal::kprintln!(
+                    "[jcode-spin] n={} pid={} nr={} a1={:#x} a2={:#x} a3={:#x} a4={:#x} ret={}",
+                    n,
+                    self.pid,
+                    args.nr,
+                    args.a1,
+                    args.a2,
+                    args.a3,
+                    args.a4,
+                    ret
+                );
+            }
         }
         SyscallAction::Return(ret)
     }
@@ -2255,7 +2277,7 @@ impl ProcessContext {
                     fd: target_fd,
                     events,
                     data,
-                    out_reported: false,
+                    reported: 0,
                 });
                 0
             }
@@ -2264,7 +2286,7 @@ impl ProcessContext {
                     fd: target_fd,
                     events,
                     data,
-                    out_reported: false,
+                    reported: 0,
                 };
                 0
             }
@@ -2277,8 +2299,19 @@ impl ProcessContext {
         }
     }
 
+    /// `EAGAIN` on `fd` ends its edge: the next readiness is a new event, as
+    /// Linux queues on every wakeup after the caller drained the fd.
+    fn epoll_rearm(&self, fd: i32) {
+        for e in self.fds.iter() {
+            if let Some(FdEntry::Epoll(list)) = e {
+                for item in list.lock().iter_mut().filter(|i| i.fd == fd) {
+                    item.reported = 0;
+                }
+            }
+        }
+    }
+
     fn sys_epoll_wait(&self, epfd: usize, events_ptr: u64, maxevents: usize) -> i64 {
-        const EPOLLOUT: u32 = 0x4;
         const EPOLLERR_HUP: u32 = 0x8 | 0x10;
         const EPOLLET: u32 = 1 << 31;
         const EPOLLONESHOT: u32 = 1 << 30;
@@ -2298,13 +2331,11 @@ impl ProcessContext {
             // A closed target (POLLNVAL) is silently dropped like Linux's auto-removal.
             let mut revents = u32::from(self.poll_revents(item.fd, want) & !0x20);
             if item.events & EPOLLET != 0 {
-                // Writability is reported once per arm (level IN stays, which
-                // only costs a spurious EAGAIN retry for edge-triggered users).
-                if item.out_reported {
-                    revents &= !EPOLLOUT;
-                } else if revents & EPOLLOUT != 0 {
-                    item.out_reported = true;
-                }
+                // Edge: a bit fires when it rises; bits that dropped re-arm.
+                item.reported &= revents;
+                let fresh = revents & !item.reported;
+                item.reported |= revents;
+                revents = fresh;
             }
             if revents == 0 {
                 continue;

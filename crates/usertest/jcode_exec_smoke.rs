@@ -39,6 +39,18 @@ fn main() {
         .stderr(Stdio::inherit())
         .spawn()
         .expect("spawn exec-worker");
+    // Watchdog: a wedged worker is killed so the run fails with its syscall
+    // accounting instead of hanging until the harness wall clock.
+    let pid = child.id() as i32;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        eprintln!("jcode_exec_smoke: exec-worker wedged for 60 s, killing it");
+        // SAFETY: plain libc kill(2) on our own child pid.
+        unsafe { kill(pid, 9) };
+    });
     let mut tx = child.stdin.take().unwrap();
     let mut rx = BufReader::new(child.stdout.take().unwrap());
     let file = format!("{dir}/a.txt");
