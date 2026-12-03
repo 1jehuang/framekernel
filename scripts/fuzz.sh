@@ -14,7 +14,7 @@ cargo +nightly fuzz --version >/dev/null 2>&1 || cargo +nightly install cargo-fu
 fail=0
 for t in "${TARGETS[@]}"; do
   echo "=== fuzz $t for ${SECS}s"
-  if ! cargo +nightly fuzz run "$t" -- -max_total_time="$SECS" -rss_limit_mb=4096 -max_len=65536; then
+  if ! cargo +nightly fuzz run "$t" -- -max_total_time="$SECS" -rss_limit_mb=4096 -max_len=65536 -timeout=${FUZZ_TIMEOUT:-10}; then
     echo "!!! fuzz target $t crashed"; fail=1
   fi
 done
