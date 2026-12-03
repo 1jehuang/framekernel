@@ -2027,9 +2027,10 @@ impl ProcessContext {
             };
             (d, l, p.clone())
         } else {
-            if (dirfd as i32) != -100 {
-                return -EINVAL;
-            }
+            let path = match self.at_path(dirfd, path) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
             let d = self.vfs.is_dir(&self.cwd, &path);
             let l = if d {
                 4096u64
@@ -2085,9 +2086,10 @@ impl ProcessContext {
         if dirfd >= 0 && path.is_empty() {
             return self.sys_fstat(dirfd as usize, stat_ptr);
         }
-        if (dirfd as i32) != -100 {
-            return -EINVAL;
-        }
+        let path = match self.at_path(dirfd, path) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         let mut st = [0u8; 144];
         // Same (st_dev, st_ino) identity as fstat/statx: clang's FileManager
         // and cargo dedupe files and directories by it.

@@ -93,6 +93,12 @@ int main(void) {
     CHECK(s1.st_dev == s2.st_dev && s1.st_ino == s2.st_ino);
     CHECK(chdir("/workspace") == 0 && stat("./sa_d1/../sa.txt", &s3) == 0);
     CHECK(s3.st_dev == s1.st_dev && s3.st_ino == s1.st_ino);
+    int dfd = open("/workspace/sa_d1", O_RDONLY | O_DIRECTORY);
+    CHECK(dfd >= 0 && fstatat(dfd, "../sa.txt", &s3, 0) == 0);
+    CHECK(s3.st_ino == s1.st_ino && s3.st_size == 5);
+    CHECK(fstatat(dfd, "nope", &s3, 0) == -1 && errno == ENOENT);
+    CHECK(fstatat(fd, "x", &s3, 0) == -1 && errno == ENOTDIR);
+    CHECK(fstatat(12345, "x", &s3, 0) == -1 && errno == EBADF);
 
     printf("syscall_accept: PASS\n");
     return 0;
