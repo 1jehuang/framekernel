@@ -16,4 +16,6 @@ set -e
 grep -q 'SMP bring-up ok: 4/4 CPUs online (BSP-only entry: 3 APs SYSCALL off, 0 refused)' "$LOG" ||
   { echo "FAIL: BSP-only entry contract not established on all 3 APs" >&2; exit 1; }
 grep -q 'TLB shootdown ok: acked by 3 APs' "$LOG" || { echo "FAIL: shootdown" >&2; exit 1; }
-echo "PASS: -smp 4, 3 APs SYSCALL-disabled, 0 non-BSP entries, suite rc=0"
+grep -q 'P0.5 percpu: ids consistent=true resched IPI acked by 3/3 APs, ap_entry_allowed=false' "$LOG" ||
+  { echo "FAIL: per-CPU identity / resched IPI" >&2; exit 1; }
+echo "PASS: -smp 4, per-CPU ids + resched IPI on 3/3 APs, 3 APs SYSCALL-disabled, 0 non-BSP entries, suite rc=0"

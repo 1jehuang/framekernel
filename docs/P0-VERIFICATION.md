@@ -744,6 +744,12 @@ interrupt state and scheduler lifetimes remain unproved.**
   runner): 4/4 online, 3 APs SYSCALL off, 0 refused entries, shootdowns acked
   by 3 APs, full suite rc=0. Real per-CPU syscall stacks/state remain open
   until the scheduler runs tasks on APs.
+  `hal::percpu` (interface agreed with the scheduler): CPU identity via
+  IA32_TSC_AUX/RDTSCP (APIC-id fallback), per-CPU need_resched, current_tenant,
+  resched IPI on vector 0xF4, AP idle hook, and an `allow_ap_entry` gate that
+  currently refuses. -smp 4 cloud run: ids consistent on all CPUs, resched IPI
+  acked by 3/3 APs, gate closed; -smp 1/2 rc=0. The GS-based per-CPU syscall
+  stack/state and swapgs entry are not yet implemented.
 - Prove per-CPU MSR/descriptor installation and AP bring-up, including correct
   TSS/IST ownership. Connect tenant selection, core-scheduling topology and
   supported IBPB/VERW barriers to every actual cross-tenant return path.

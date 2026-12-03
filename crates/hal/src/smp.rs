@@ -122,13 +122,15 @@ mod imp {
         let index = ONLINE_CPUS.load(Ordering::Acquire) as usize;
         // Online for shootdowns (then full local flush) before checking in.
         crate::tlb::register_cpu(index, base);
+        crate::percpu::init_cpu(index, false);
         ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
         loop {
             // SAFETY: AP is parked in Ring 0 with interrupts enabled only to
-            // take shootdown IPIs (IDT loaded above); `sti; hlt` is atomic.
+            // take shootdown/resched IPIs (IDT loaded above); `sti; hlt` is atomic.
             unsafe {
                 asm!("sti", "hlt", options(nomem, nostack));
             }
+            crate::percpu::ap_idle_step();
         }
     }
 
@@ -144,6 +146,7 @@ mod imp {
         AP_LAPIC.store(lapic_base, Ordering::Release);
         X2APIC_BSP.store(crate::lapic::is_x2apic(), Ordering::Release);
         crate::tlb::register_cpu(0, lapic_base);
+        crate::percpu::init_cpu(0, true);
         let cr3: u64;
         // SAFETY: Reading CR3 in Ring 0 is always valid.
         unsafe {

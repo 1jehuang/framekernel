@@ -63,6 +63,7 @@ pub mod paging;
     allow(dead_code)
 )]
 pub mod pci;
+pub mod percpu;
 pub mod phys;
 pub mod privilege;
 pub mod proofs;

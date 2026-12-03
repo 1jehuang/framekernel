@@ -380,6 +380,38 @@ pub(crate) mod x86_64 {
         );
     }
 
+    #[unsafe(naked)]
+    unsafe extern "sysv64" fn isr_resched() {
+        naked_asm!(
+            "cmp byte ptr [rip + {smap}], 0",
+            "je 90f",
+            "clac",
+            "90:",
+            "push rax",
+            "push rcx",
+            "push rdx",
+            "push rsi",
+            "push rdi",
+            "push r8",
+            "push r9",
+            "push r10",
+            "push r11",
+            "call {handler}",
+            "pop r11",
+            "pop r10",
+            "pop r9",
+            "pop r8",
+            "pop rdi",
+            "pop rsi",
+            "pop rdx",
+            "pop rcx",
+            "pop rax",
+            "iretq",
+            handler = sym crate::percpu::handle_resched_ipi,
+            smap = sym crate::uaccess::SMAP_ACTIVE,
+        );
+    }
+
     /// Load the BSP's GDT and IDT on an AP (no TSS: APs never leave ring 0
     /// and the IPI gates use no IST).
     pub fn ap_load_tables() {
@@ -656,6 +688,8 @@ pub(crate) mod x86_64 {
                 IdtEntry::interrupt_gate(isr_device_irq as *const () as usize, 0);
             IDT.0[crate::tlb::TLB_VECTOR as usize] =
                 IdtEntry::interrupt_gate(isr_tlb_shootdown as *const () as usize, 0);
+            IDT.0[crate::percpu::RESCHED_VECTOR as usize] =
+                IdtEntry::interrupt_gate(isr_resched as *const () as usize, 0);
 
             let idt_ptr = DescriptorTablePointer {
                 limit: (core::mem::size_of::<Idt>() - 1) as u16,

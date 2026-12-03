@@ -445,6 +445,13 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             hal::syscall::bsp_only_entry_stats().1
         );
         report_memtypes();
+        let resched_acks = hal::percpu::resched_selftest();
+        kprintln!(
+            "[rust-kernel] P0.5 percpu: ids consistent={} resched IPI acked by {resched_acks}/{} APs, ap_entry_allowed={}",
+            hal::percpu::identities_consistent(),
+            online.saturating_sub(1),
+            hal::percpu::ap_entry_allowed()
+        );
         match hal::tlb::selftest() {
             Ok(n) => kprintln!("[rust-kernel] P0 TLB shootdown ok: acked by {n} APs"),
             Err(e) => panic!("{e}"),
@@ -752,7 +759,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         6_000
                     };
                     let mut dvfs = vfs::CowVfs::new(if cfg!(feature = "jcode-workload") {
-                        4 * 1024 * 1024 * 1024
+                        // Disk-delta quota: an honest Jcode debug build's target
+                        // dir (incremental) outgrows 4 GiB; frames hold the data.
+                        9 * 1024 * 1024 * 1024
                     } else if heap_pages >= 131_072 {
                         950 * 1024 * 1024
                     } else {

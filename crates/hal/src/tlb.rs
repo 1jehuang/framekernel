@@ -337,6 +337,23 @@ fn self_index() -> usize {
     0
 }
 
+/// Index of the calling CPU by APIC-id lookup (0 if unknown).
+pub fn current_index() -> usize {
+    self_index()
+}
+
+/// Send a fixed-delivery IPI with `vector` to registered CPU `cpu`.
+pub fn send_vector(cpu: usize, vector: u8) {
+    if cpu >= MAX_CPUS || !ONLINE[cpu].load(Ordering::Acquire) {
+        return;
+    }
+    crate::lapic::send_ipi(
+        LAPIC.load(Ordering::Relaxed),
+        APIC_ID[cpu].load(Ordering::Acquire),
+        0x4000 | vector as u32,
+    );
+}
+
 /// Register the calling CPU as `index` (BSP = 0) with LAPIC `base`. Sets the
 /// online bit, then flushes the whole local TLB (see module docs).
 pub fn register_cpu(index: usize, base: u64) {
