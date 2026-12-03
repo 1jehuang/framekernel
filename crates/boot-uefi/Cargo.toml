@@ -15,7 +15,7 @@ kernel = { path = "../kernel" }
 
 [features]
 jcode-workload = ["kernel/jcode-workload"]
-eager-rootfs = ["kernel/eager-rootfs"]
+lazy-rootfs = ["kernel/lazy-rootfs"]
 jcode-bench = ["kernel/jcode-bench"]
 syscall-trace = ["kernel/syscall-trace"]
 stack-guard-test = ["kernel/stack-guard-test"]

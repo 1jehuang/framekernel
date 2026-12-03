@@ -326,6 +326,14 @@ fn nvme_irq_marker(live: bool, irq0: u64, nv0: (u64, u64, u64), serial: &str) {
     }
 }
 
+/// Freeze a mounted workload image as the lower layer: an O(1) fork whose
+/// tenant charges start empty under the default inode ceiling.
+fn image_lower_layer(mut image: vfs::CowVfs) -> vfs::CowVfs {
+    let mut tenant = image.fork();
+    tenant.set_max_inodes(vfs::DEFAULT_MAX_INODES);
+    tenant
+}
+
 /// M-lazy-1 page-in evidence after the first workload ran from the lazy
 /// rootfs: files paged in, bytes read, shared-cache hits, hash failures.
 fn lazy_pagein_marker() {
@@ -1174,6 +1182,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     } else {
                         16 * 1024 * 1024
                     });
+                    // The image is the read-only lower layer, not tenant
+                    // delta: lift the inode ceiling for the mount (the Jcode
+                    // rootfs has ~70k names) and hand tenants an O(1) fork
+                    // with fresh charges and the default ceiling.
+                    dvfs.set_max_inodes(usize::MAX);
                     // Sequential readahead window: one multi-page NVMe
                     // command (up to 1 MiB, MDTS-limited) instead of one per 4 KiB.
                     let win = ctrl.max_read_bytes().max(4096);
@@ -1191,9 +1204,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         (hal::trap::device_irqs(), hal::nvme::irq_stats());
                     let t0 = hal::rng::rdtsc();
                     let mut cmds = 0u64;
-                    // M-lazy-1: an indexed image mounts from its `.rk-index`
-                    // member alone; file bytes page in on first read.
-                    let lazy_n = if cfg!(feature = "eager-rootfs") {
+                    // M-lazy-1 (opt-in `lazy-rootfs`): an indexed image mounts
+                    // from its `.rk-index` member alone; file bytes page in on
+                    // first read. Off by default until steady-state reads
+                    // match eager (n=10 A/B: 40-concurrency +62%).
+                    let lazy_n = if !cfg!(feature = "lazy-rootfs") {
                         None
                     } else {
                         mount_lazy_rootfs(&mut ctrl, &probe_sec, &mut cache, &mut cmds, &mut dvfs)
@@ -1201,7 +1216,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     // CI gate: an indexed image on the QEMU scratch disk must
                     // mount lazily (no silent eager fallback).
                     if serial_str == "rustkernel"
-                        && !cfg!(feature = "eager-rootfs")
+                        && cfg!(feature = "lazy-rootfs")
                         && lazyfs::index_member_size(&probe_sec).is_some()
                     {
                         assert!(
@@ -1225,7 +1240,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                             cmds,
                             lazyfs::resident_bytes() / 1024
                         );
-                        dyn_vfs_opt = Some(dvfs);
+                        dyn_vfs_opt = Some(image_lower_layer(dvfs));
                     } else if let Ok(n) = tarfs::mount_tar_from_nvme(
                         |lba, sec| {
                             let base = lba - lba % win_sectors;
@@ -1260,7 +1275,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                             cmds,
                             win / 1024
                         );
-                        dyn_vfs_opt = Some(dvfs);
+                        dyn_vfs_opt = Some(image_lower_layer(dvfs));
+                    } else {
+                        kprintln!("[rust-kernel] M24b FAILED: LBA 100 rootfs tar did not mount");
+                        assert!(serial_str != "rustkernel", "M24b: rootfs mount failed");
                     }
                     if irq_live {
                         hal::trap::stop_preempt_timer();

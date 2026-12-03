@@ -194,14 +194,17 @@ int main(int argc, char **argv) {
 
     /* 4. The control-plane quota is the parent cgroup's memory.max: the
      * tenant may write "max" (and reads back its own value), yet a child
-     * faulting 128 MiB is OOM killed at the 64 MiB quota. */
+     * faulting 512 MiB is OOM killed at the 64 MiB quota. */
     CHECK(24, set_max("max\n") == 0);
     CHECK(25, read_text(CG "memory.max", buf, sizeof buf) == 0 && !strcmp(buf, "max\n"));
     long kills = oom_kills();
     pid = fork();
     CHECK(26, pid >= 0);
     if (pid == 0) {
-        long pages = 32768;
+        /* 512 MiB: the 64 MiB headroom is relative to the global charge,
+         * which drifts down while earlier tenants' frames are released
+         * (large images such as the Jcode rootfs). Still must OOM kill. */
+        long pages = 131072;
         char *p = mmap(NULL, pages * PAGE, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) _exit(41);

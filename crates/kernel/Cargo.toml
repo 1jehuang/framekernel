@@ -14,8 +14,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [features]
 jcode-workload = []
-# Stream the whole rootfs tar at boot instead of the M-lazy-1 index mount (A/B baseline).
-eager-rootfs = []
+# M-lazy-1: mount an indexed rootfs from its .rk-index and page files in on
+# first read (opt-in until it matches eager steady state).
+lazy-rootfs = []
 jcode-bench = []
 syscall-trace = []
 workload-bench = []

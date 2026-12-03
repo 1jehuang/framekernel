@@ -1,6 +1,7 @@
-# Lazy CAS page-in from NVMe (design, not implemented)
+# Lazy CAS page-in from NVMe
 
-Status: proposal (chick, 2026-12-03). There is no code yet.
+Status: M-lazy-1 implemented (4ec8517), **opt-in** behind feature `lazy-rootfs`
+since ba520c0; eager streaming is the default. See "M-lazy-1 results" below.
 
 ## Problem: cold boot is dominated by the eager rootfs read
 
@@ -67,6 +68,27 @@ metal row.
 - **M-lazy-3:** per-CPU NVMe queues. Gate: an A/B of parallel cargo build page-in on c8a.
 - **Proof obligations:** Kani on cache insert/lookup aliasing (one frame per
   `(hash, idx)`) and on quota accounting (cache frames are never charged to a tenant).
+
+## M-lazy-1 results (cloud-qemu, KVM)
+
+Mount only (M24b marker): default rootfs 24 vs 66 Mcyc (medians, n=10 each);
+rustc rootfs 16 Mcyc / 1 NVMe read vs 4654 Mcyc / 1581 reads. Page-in on the
+default image: 3 files, 2.4 MB, 0 hash failures.
+
+End to end, n=10 interleaved `run-qemu-rustc.sh` pairs on 4ec8517 (median of
+each run's `[bench-summary] med` cycles, all rc=0):
+
+| workload        | lazy  | eager | delta |
+|-----------------|-------|-------|-------|
+| build           | 742M  | 709M  | +5%   |
+| 20-cargo-test   | 1577M | 1361M | +16%  |
+| 40-concurrency  | 141M  | 87M   | +62%  |
+
+Every lazy 40-concurrency run is slower than every eager run. `med` is the
+steady-state repetition, so this is a per-read/exec cost, not first touch.
+Suspects to profile: the global `lazyfs` SpinLock + BTreeMap lookup on every
+`read_file`, sha256 work on the hit path, and losing the eager path's
+per-file `Arc` sharing in forks. Lazy stays opt-in until this A/B is neutral.
 
 ## Risks
 
