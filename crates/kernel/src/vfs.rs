@@ -2991,6 +2991,28 @@ mod tests {
     }
 
     #[test]
+    fn fd_handle_resolves_and_acts_under_one_lock() {
+        let mut v = CowVfs::new(1 << 20);
+        v.write_file("/", "/tmp/a", b"data").unwrap();
+        let (key, _tok) = v.open_handle("/tmp/a").unwrap();
+        let other = v.share();
+        {
+            // By construction: the guard that resolved the handle is the
+            // one the operation runs under, so no rename (which needs the
+            // same lock, from any sharer) can land in between.
+            let (g, p) = v.xg_at("/", &key, true, true).unwrap();
+            assert_eq!(p, "/tmp/a");
+            assert!(other.inner.try_lock().is_none());
+            assert!(v.inner.try_lock().is_none());
+            assert_eq!(g.resolve_handle(&key).unwrap(), p);
+        }
+        let mut other = other;
+        other.rename("/", "/tmp/a", "/tmp/b", false).unwrap();
+        let (_g, p) = v.xg("/", &key, false).unwrap();
+        assert_eq!(p, "/tmp/b");
+    }
+
+    #[test]
     fn rollback_keeps_fds_by_inode_identity() {
         let mut v = VfsState::new(1 << 20);
         v.write_file("/", "/tmp/keep", b"old").unwrap();
