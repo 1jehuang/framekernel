@@ -187,8 +187,24 @@ Depends on P0 to P2. These are the performance and robustness guarantees.
 
 - [ ] Prove syscall, ELF loader, tar/rootfs and network parsers return the Linux
       errno or signal on every malformed input and never panic.
-- [ ] Keep fuzz targets (`crates/kernel/src/fuzz_tests.rs`) running alongside
-      proofs. Fuzzing is evidence, not proof.
+      Kani-proved (no panic, bounded/contained): ELF `parse_ehdr`,
+      `read_load_phdr`; `syscall_policy::classify` (every nr); tar
+      `parse_octal`, `ustar_field`, `component` (join step); `.rk-index`
+      `entry_hdr` (per-entry step: `off < next <= round8(len)`) and
+      `index_path_ok`. Fuzz-only (composition exceeds CBMC's 64 GiB):
+      `lazyfs::parse_entries` loop, `index_member_size`, tar `join_path` /
+      `archive_path` / `mount_tar`, snapshot image decode, syscall dispatch.
+      Network parsers are smoltcp's (only our glue is fuzzed).
+- [x] Keep fuzz targets running alongside proofs. Fuzzing is evidence, not
+      proof. cargo-fuzz targets `elf`, `tar`, `snapshot_image`, `rk_index`,
+      `dispatch` (`scripts/fuzz.sh`; `scripts/fuzz-dispatch-long.sh` seeds
+      dispatch from strace'd git/rustc/cargo and reports llvm-cov coverage)
+      plus the deterministic `crates/kernel/src/fuzz_tests.rs`. Findings
+      fixed with regression tests: forged `.rk-index` count reserving GBs,
+      `ftruncate` growth bypassing the disk quota (OOM), ELF `phoff`
+      overflow, `madvise` O(len) hang over huge unmapped ranges, and
+      `ftruncate(-1)` / read-only fd returning ENOSPC instead of EINVAL
+      (LTP `ftruncate_quota`).
 
 ### P3.2: Bounded resource use and cleanup
 
