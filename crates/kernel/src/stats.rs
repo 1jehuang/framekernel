@@ -50,26 +50,26 @@ pub enum Ctr {
     ZeroBytes = 0,
     CopyBytes,
     VfsLookups,
-    VfsReadFile,
+    WbufReload,
     ElfEagerPages,
     FaultAroundPages,
     ReadBytes,
     WriteBytes,
-    MmapCalls,
-    VmaScan,
+    ConsoleBytes,
+    PipeBytes,
 }
 const NCTR: usize = 10;
 const CTR_NAMES: [&str; NCTR] = [
     "zero_bytes",
     "copy_bytes",
     "vfs_lookups",
-    "vfs_read_file",
+    "wbuf_reload_bytes",
     "elf_eager_pages",
     "fault_around_pages",
     "read_bytes",
     "write_bytes",
-    "mmap_calls",
-    "vma_scan_steps",
+    "console_bytes",
+    "pipe_bytes",
 ];
 static CTR: [AtomicU64; NCTR] = [const { AtomicU64::new(0) }; NCTR];
 

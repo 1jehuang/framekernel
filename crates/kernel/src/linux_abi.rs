@@ -546,8 +546,8 @@ impl ProcessContext {
                     return Err(-EAGAIN);
                 }
                 let n = p.data.len().min(dst.len());
-                for slot in &mut dst[..n] {
-                    *slot = p.data.pop_front().unwrap_or(0);
+                for (slot, b) in dst[..n].iter_mut().zip(p.data.drain(..n)) {
+                    *slot = b;
                 }
                 Ok(n)
             }
@@ -565,6 +565,7 @@ impl ProcessContext {
         match entry {
             FdEntry::Local(sock) => sock.send(src),
             FdEntry::ConsoleOut => {
+                crate::stats::add(crate::stats::Ctr::ConsoleBytes, src.len() as u64);
                 if let Ok(s) = core::str::from_utf8(src) {
                     hal::serial_write_str(s);
                 }
@@ -576,9 +577,8 @@ impl ProcessContext {
                 if p.writers == 0 {
                     return Err(-EPIPE);
                 }
-                for &b in src {
-                    p.data.push_back(b);
-                }
+                crate::stats::add(crate::stats::Ctr::PipeBytes, src.len() as u64);
+                p.data.extend(src.iter().copied());
                 Ok(src.len())
             }
             FdEntry::File {
@@ -600,6 +600,32 @@ impl ProcessContext {
         }
     }
 
+    /// Whether syscall `args` may observe VFS state that the pending write-back
+    /// buffer has not published yet. Conservative: only syscalls proven not to
+    /// touch the buffered file's VFS entry skip the flush.
+    fn syscall_observes_wbuf(&self, args: &SyscallArgs) -> bool {
+        const SYS_CLOSE: u64 = 3;
+        const SYS_RT_SIGPROCMASK: u64 = 14;
+        const SYS_MADVISE: u64 = 28;
+        const SYS_GETPID: u64 = 39;
+        const SYS_CLOCK_GETTIME: u64 = 228;
+        let Some((wpath, _)) = self.wbuf.as_ref() else {
+            return false;
+        };
+        let fd_is_other = |fd: u64| match self.fds.get(fd as usize) {
+            Some(Some(FdEntry::File { path, .. })) => path != wpath,
+            Some(Some(_)) => true,
+            _ => true,
+        };
+        match args.nr {
+            SYS_WRITE | SYS_PWRITE64 | SYS_WRITEV | SYS_LSEEK | SYS_CLOSE | SYS_RT_SIGPROCMASK
+            | SYS_MADVISE | SYS_GETPID | SYS_CLOCK_GETTIME | SYS_MUNMAP | SYS_BRK => false,
+            SYS_READ | SYS_PREAD64 | SYS_READV => !fd_is_other(args.a1),
+            SYS_MMAP => args.a4 & MAP_ANONYMOUS == 0 && !fd_is_other(args.a5),
+            _ => true,
+        }
+    }
+
     /// Publish the pending write-back buffer into the VFS.
     pub fn flush_wbuf(&mut self) {
         if let Some((path, data)) = self.wbuf.take() {
@@ -615,7 +641,10 @@ impl ProcessContext {
         }
         if self.wbuf.is_none() {
             let existing = match self.vfs.read_file("/", path) {
-                Ok(d) => d.to_vec(),
+                Ok(d) => {
+                    crate::stats::add(crate::stats::Ctr::WbufReload, d.len() as u64);
+                    d.to_vec()
+                }
                 Err(crate::vfs::VfsError::NotFound) => Vec::new(),
                 Err(e) => return Err(e.to_errno()),
             };
@@ -2194,6 +2223,15 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
                 cr2,
                 err
             );
+            for v in p.vmas.iter().filter(|v| v.file_data.is_some()).take(96) {
+                hal::kprintln!(
+                    "[pf-diag]   vma {:#x}-{:#x} off={:#x} len={:#x}",
+                    v.start,
+                    v.end,
+                    v.file_off,
+                    v.file_data.as_ref().map_or(0, |d| d.len())
+                );
+            }
         }
     }
     ok
@@ -2307,8 +2345,8 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     let frame = crate::stats::enter();
     let nr = args.nr;
-    if !matches!(nr, SYS_WRITE | SYS_PWRITE64 | SYS_WRITEV | SYS_LSEEK) {
-        if let Some(p) = CURRENT_PROC.lock().as_mut() {
+    if let Some(p) = CURRENT_PROC.lock().as_mut() {
+        if p.wbuf.is_some() && p.syscall_observes_wbuf(&args) {
             p.flush_wbuf();
         }
     }
