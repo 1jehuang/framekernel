@@ -330,6 +330,10 @@ mod x86_64 {
 
     /// Release a leaf replaced or removed from the active tree. Private leaves
     /// return to the allocator; `FLAG_SHARED` leaves stay owned by their cache.
+    /// Frames `move_range` leaked because a TLB shootdown was not acknowledged.
+    pub(super) static MOVE_LEAKED_FRAMES: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+
     fn release_leaf(entry: u64) {
         if entry & FLAG_PRESENT != 0 && entry & FLAG_SHARED == 0 {
             mm::dealloc_frame(PhysFrame::from_raw(entry & ADDR_MASK));
@@ -519,7 +523,6 @@ mod x86_64 {
     /// offset in `[new, ...)`, keeping frame, protection and `FLAG_SHARED`
     /// (Linux `move_page_tables`: no copy, no fault). One batched flush.
     pub fn move_range(old: u64, new: u64, pages: u64) -> Result<(), &'static str> {
-        const KEEP: u64 = FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE;
         let len = pages.checked_mul(PAGE_SIZE).ok_or("length overflow")?;
         if !crate::uaccess::is_valid_user_range(old, len as usize)
             || !crate::uaccess::is_valid_user_range(new, len as usize)
@@ -530,58 +533,48 @@ mod x86_64 {
         if fork_mapping_locked(read_cr3()) {
             return Err("serialized child mappings are immutable");
         }
+        // Pass 1: allocate every destination table a present source page
+        // needs. Only this can fail (OOM), and it moves nothing, so pass 2
+        // cannot fail and no rollback is required.
+        let mut i = 0;
+        while i < pages {
+            let va = old + i * PAGE_SIZE;
+            let skip = walk::absent_span_pages(&ActiveTables, read_cr3(), va);
+            if skip > 0 {
+                i += skip;
+                continue;
+            }
+            if translate(va).is_some() {
+                walk::ensure_leaf_table_in(&mut ActiveTables, read_cr3(), new + i * PAGE_SIZE)?;
+            }
+            i += 1;
+        }
+        // Pass 2: move leaves.
         let mut moved = 0u64;
         let mut i = 0;
         while i < pages {
             let va = old + i * PAGE_SIZE;
-            let Some(e) = walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), va) else {
-                i += walk::absent_span_pages(&ActiveTables, read_cr3(), va).max(1);
+            let skip = walk::absent_span_pages(&ActiveTables, read_cr3(), va);
+            if skip > 0 {
+                i += skip;
                 continue;
-            };
+            }
             let dst = new + i * PAGE_SIZE;
-            let flags = PageFlags(e & KEEP);
-            match walk::map_4k_soft_in(
-                &mut ActiveTables,
-                read_cr3(),
-                dst,
-                e & ADDR_MASK,
-                flags,
-                e & FLAG_SHARED,
-            ) {
-                Ok(prev) => {
-                    if prev & FLAG_PRESENT != 0 && flush_tlb(dst) {
-                        release_leaf(prev);
-                    }
-                }
-                Err(err) => {
-                    // Table allocation failed: put the leaf back (its tables exist).
-                    let _ = walk::map_4k_soft_in(
-                        &mut ActiveTables,
-                        read_cr3(),
-                        va,
-                        e & ADDR_MASK,
-                        flags,
-                        e & FLAG_SHARED,
-                    );
-                    // Undo earlier moves: the source tables still exist.
-                    for j in 0..i {
-                        let d = new + j * PAGE_SIZE;
-                        if let Some(m) = walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), d) {
-                            let _ = walk::map_4k_soft_in(
-                                &mut ActiveTables,
-                                read_cr3(),
-                                old + j * PAGE_SIZE,
-                                m & ADDR_MASK,
-                                PageFlags(m & KEEP),
-                                m & FLAG_SHARED,
-                            );
+            match walk::move_page_in(&mut ActiveTables, read_cr3(), va, dst) {
+                Ok(None) => {}
+                Ok(Some(prev)) => {
+                    moved += 1;
+                    if prev & FLAG_PRESENT != 0 {
+                        if flush_tlb(dst) {
+                            release_leaf(prev);
+                        } else {
+                            // Another CPU may still reach it: leak, but count.
+                            MOVE_LEAKED_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         }
                     }
-                    flush_active_user_cpus(old.min(new), pages * 2);
-                    return Err(err);
                 }
+                Err(_) => debug_assert!(false, "move_range: tables were preallocated"),
             }
-            moved += 1;
             i += 1;
         }
         if moved > 0 && moved <= 8 && pages <= 64 {
@@ -1080,6 +1073,64 @@ pub(crate) mod walk {
         let old = m.read(p1, p1_index(vaddr));
         m.write(p1, p1_index(vaddr), leaf);
         Ok(if old & FLAG_PRESENT != 0 { old } else { 0 })
+    }
+
+    /// Allocate any missing intermediate tables (user-accessible) down to the
+    /// page table covering `vaddr`, so a later leaf install there cannot fail.
+    pub(crate) fn ensure_leaf_table_in<M: TableMemory>(
+        m: &mut M,
+        root: u64,
+        vaddr: u64,
+    ) -> Result<(), &'static str> {
+        if !is_canonical_address(vaddr) || vaddr & 4095 != 0 {
+            return Err("non-canonical or unaligned address");
+        }
+        let p3 = next_or_alloc(m, root, p4_index(vaddr), FLAG_USER)?;
+        let p2 = next_or_alloc(m, p3, p3_index(vaddr), FLAG_USER)?;
+        next_or_alloc(m, p2, p2_index(vaddr), FLAG_USER)?;
+        Ok(())
+    }
+
+    /// One page of `move_range` (Linux `move_ptes`): move the present 4 KiB
+    /// leaf at `src` to `dst`, keeping frame, protection and `FLAG_SHARED`.
+    /// The destination is installed before the source is cleared, so a table
+    /// allocation failure changes nothing and a leaf is never lost or doubled.
+    /// `Ok(None)`: no leaf at `src`. `Ok(Some(prev))`: moved; `prev` is the
+    /// replaced destination entry (0 if empty), to release after a flush.
+    pub(crate) fn move_page_in<M: TableMemory>(
+        m: &mut M,
+        root: u64,
+        src: u64,
+        dst: u64,
+    ) -> Result<Option<u64>, &'static str> {
+        const KEEP: u64 = FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE;
+        if src == dst {
+            return Err("move onto itself");
+        }
+        let Some(e) = leaf_entry_in(m, root, src) else {
+            return Ok(None);
+        };
+        let prev = map_4k_soft_in(m, root, dst, e & ADDR, PageFlags(e & KEEP), e & FLAG_SHARED)?;
+        let removed = unmap_4k_entry_in(m, root, src);
+        debug_assert_eq!(removed, Some(e));
+        Ok(Some(prev))
+    }
+
+    /// The present 4 KiB leaf entry mapping `vaddr`, if any (no mutation).
+    fn leaf_entry_in<M: TableMemory>(m: &M, root: u64, vaddr: u64) -> Option<u64> {
+        if !is_canonical_address(vaddr) || vaddr & 4095 != 0 {
+            return None;
+        }
+        let mut table = root;
+        for idx in [p4_index(vaddr), p3_index(vaddr), p2_index(vaddr)] {
+            let e = m.read(table, idx);
+            if e & FLAG_PRESENT == 0 || e & FLAG_HUGE != 0 {
+                return None;
+            }
+            table = e & ADDR;
+        }
+        let e1 = m.read(table, p1_index(vaddr));
+        (e1 & FLAG_PRESENT != 0).then_some(e1)
     }
 
     /// One page of `protect_range`: rewrite a present 4 KiB leaf's protection
@@ -1735,6 +1786,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn move_page_in_moves_leaf_and_keeps_shared_bit() {
+        use walk::TableMemory;
+        let mut m = Tables::default();
+        let root = m.alloc_table().unwrap();
+        let (src, dst) = (0x80_0000_0000u64, 0x90_0020_0000u64);
+        let fl = PageFlags(FLAG_PRESENT | FLAG_USER | FLAG_NO_EXECUTE);
+        walk::map_4k_soft_in(&mut m, root, src, 0x4000_0000, fl, FLAG_SHARED).unwrap();
+        assert_eq!(walk::move_page_in(&mut m, root, dst, src), Ok(None));
+        let prev = walk::move_page_in(&mut m, root, src, dst).unwrap().unwrap();
+        assert_eq!(prev, 0);
+        assert!(walk::lookup_in(&m, root, src).is_none());
+        let t = walk::lookup_in(&m, root, dst).unwrap();
+        assert_eq!(
+            (t.phys, t.user, t.writable, t.no_execute),
+            (0x4000_0000, true, false, true)
+        );
+        let e = walk::unmap_4k_entry_in(&mut m, root, dst).unwrap();
+        assert_ne!(e & FLAG_SHARED, 0);
+        assert!(walk::move_page_in(&mut m, root, dst, dst).is_err());
+    }
+
     /// Effective (phys, PWT, PCD, PAT, G, D, W, U, NX) of `va`, as the MMU sees it.
     fn effective(m: &Tables, root: u64, va: u64) -> Option<(u64, [bool; 8])> {
         use walk::TableMemory;
@@ -2033,6 +2106,33 @@ mod mapping_proofs {
             assert!(e == k & !FLAG_USER);
         } else {
             assert!(e == 0);
+        }
+    }
+
+    /// @proves_module:paging
+    /// Production `walk::move_page_in` (per-page body of `paging::move_range`,
+    /// Linux `move_ptes`): frame conservation. On success the frame, flags and
+    /// user/NX permissions appear at `dst` and `src` is unmapped; on any
+    /// failure (nondeterministic table OOM) `src` is exactly as before.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_move_page_conserves_frame() {
+        let mut m = Model::new();
+        let src = any_page();
+        let dst = any_page();
+        let frame = any_data_frame();
+        let init = PageFlags(kani::any());
+        let soft: u64 = if kani::any() { FLAG_SHARED } else { 0 };
+        kani::assume(map_4k_soft_in(&mut m, ROOT, src, frame, init, soft).is_ok());
+        let before = lookup_in(&m, ROOT, src).unwrap();
+        match move_page_in(&mut m, ROOT, src, dst) {
+            Ok(Some(prev)) => {
+                assert!(prev == 0); // dst was empty in this model
+                assert!(lookup_in(&m, ROOT, src).is_none());
+                assert!(lookup_in(&m, ROOT, dst) == Some(before));
+            }
+            Ok(None) => panic!("present source reported absent"),
+            Err(_) => assert!(lookup_in(&m, ROOT, src) == Some(before)),
         }
     }
 
