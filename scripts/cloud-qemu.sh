@@ -233,7 +233,12 @@ for a in "${@:2}"; do
   git -C "$ROOT" push -q --force "ubuntu@$ip:/srv/rk/repo.git" "$s:refs/jobs/$JOB-$s" || true
 done
 if (( DIRTY )); then
-  FL=$(mktemp); (cd "$ROOT" && git ls-files -z -c -o --exclude-standard) > "$FL"
+  # Tracked + untracked (not ignored) files; skip untracked files over 20 MB
+  # (stray diagnostics dumps would otherwise crawl over the uplink).
+  FL=$(mktemp)
+  (cd "$ROOT" && { git ls-files -z -c; git ls-files -z -o --exclude-standard | while IFS= read -r -d '' f; do
+     if [[ -f "$f" ]] && (( $(stat -c %s "$f") > 20000000 )); then log "--dirty: skipping large untracked $f"; else printf '%s\0' "$f"; fi
+   done; }) > "$FL"
   retry rsync -a --mkpath --from0 --files-from="$FL" -e "ssh ${SSH_OPTS[*]}" "$ROOT/" "ubuntu@$ip:/srv/rk/jobs/$JOB/dirty/"
   rm -f "$FL"
 fi

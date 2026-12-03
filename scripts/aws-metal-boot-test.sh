@@ -55,14 +55,18 @@ else
   export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-1}"
 fi
 echo "[aws-metal] RK_REQUIRE_IOMMU=$RK_REQUIRE_IOMMU"
+# The 0xa1f00000 PCI 16550 BAR was measured on c7i.metal; other types rely on
+# ACPI SPCR / PCI discovery in hal::serial (an early override at a wrong address
+# could poke another device's BAR).
+case "${AWS_METAL_TYPE:-}" in c7i.metal*) DEFAULT_UART=rk.uart=mmio,0xa1f00000 ;; *) DEFAULT_UART= ;; esac
 if [[ "$BOOT_MODE" == "hybrid" ]]; then
   # M6: one GPT image with pMBR GRUB + ESP; AMI boot mode uefi-preferred lets EC2
   # pick UEFI where the instance type supports it and legacy BIOS otherwise.
-  BIOS_LAYOUT=hybrid BIOS_KERNEL_CMDLINE="${BIOS_KERNEL_CMDLINE-rk.uart=mmio,0xa1f00000}" "$ROOT/scripts/build-bios-img.sh"
+  BIOS_LAYOUT=hybrid BIOS_KERNEL_CMDLINE="${BIOS_KERNEL_CMDLINE-$DEFAULT_UART}" "$ROOT/scripts/build-bios-img.sh"
   IMG="$ROOT/target/rust-kernel-bios.img"
   AMI_BOOT_MODE=uefi-preferred
 elif [[ "$BOOT_MODE" == "bios" ]]; then
-  BIOS_KERNEL_CMDLINE="${BIOS_KERNEL_CMDLINE-rk.uart=mmio,0xa1f00000}" "$ROOT/scripts/build-bios-img.sh"
+  BIOS_KERNEL_CMDLINE="${BIOS_KERNEL_CMDLINE-$DEFAULT_UART}" "$ROOT/scripts/build-bios-img.sh"
   IMG="$ROOT/target/rust-kernel-bios.img"
   AMI_BOOT_MODE=legacy-bios
 else

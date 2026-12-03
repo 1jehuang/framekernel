@@ -54,14 +54,24 @@ if [[ "$LAYOUT" == gpt || "$LAYOUT" == hybrid ]]; then KPART="hd0,gpt1"; PARTMOD
 # Kernel cmdline. rk.uart=mmio,0xADDR enables the earliest MMIO console marker
 # (set by aws-metal-boot-test.sh; empty for QEMU where that address is unmapped).
 BIOS_KERNEL_CMDLINE="${BIOS_KERNEL_CMDLINE:-}"
+# GRUB's own MMIO console follows the same rk.uart=mmio,0xADDR override (e.g. the
+# c7i.metal PCI 16550 at 0xa1f00000). Without one GRUB uses COM1 only and the
+# kernel finds its console via ACPI SPCR / PCI class 0x0700 (hal::serial).
+GRUB_MMIO=$(sed -nE 's/.*rk\.uart=mmio,0x([0-9a-fA-F]+).*/\1/p' <<<"$BIOS_KERNEL_CMDLINE")
+if [[ -n "$GRUB_MMIO" ]]; then
+  GRUB_SERIAL_MMIO="serial --port=mmio,$GRUB_MMIO --speed=115200"
+  GRUB_TERM_MMIO="terminal_output --append serial_mmio,$GRUB_MMIO"
+else
+  GRUB_SERIAL_MMIO="# no MMIO console override"; GRUB_TERM_MMIO="# (COM1 only)"
+fi
 cat > "$WORK/grub-embed.cfg" <<CFG
 echo "[grub] core.img running (console)"
-serial --port=mmio,a1f00000 --speed=115200
+$GRUB_SERIAL_MMIO
 serial --unit=0 --speed=115200
 terminal_input serial console
 terminal_output serial console
-terminal_output --append serial_mmio,a1f00000
-echo "[grub] serial consoles: com0 + mmio,a1f00000"
+$GRUB_TERM_MMIO
+echo "[grub] serial consoles: com0${GRUB_MMIO:+ + mmio,$GRUB_MMIO}"
 set timeout=0
 echo "[grub] loading rust-kernel multiboot2 from $KPART"
 multiboot2 ($KPART)/kernel.elf $BIOS_KERNEL_CMDLINE
