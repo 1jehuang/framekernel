@@ -82,12 +82,16 @@ pub(super) struct Sched {
 
 /// Entries one parent may hold uncollected (`ENOSPC` beyond).
 const MAILBOX_PER_PARENT: usize = 64;
+/// Entries one session (tenant) may hold in total.
+const MAILBOX_PER_SESSION: usize = 256;
 
 /// Post `b` from `pid` for its parent `ppid` (replaces an earlier post).
 pub(super) fn mailbox_post(pid: i64, ppid: i64, b: [u8; 16]) -> i64 {
     let mut s = SCHED.lock();
     s.mailbox.retain(|e| e.0 != pid);
-    if s.mailbox.iter().filter(|e| e.1 == ppid).count() >= MAILBOX_PER_PARENT {
+    if s.mailbox.len() >= MAILBOX_PER_SESSION
+        || s.mailbox.iter().filter(|e| e.1 == ppid).count() >= MAILBOX_PER_PARENT
+    {
         return -28; // ENOSPC
     }
     s.mailbox.push((pid, ppid, b));
@@ -817,6 +821,13 @@ pub(super) fn prepare_wait(args: &SyscallArgs, want: i64, nohang: bool) -> Optio
         let me = proc.pid;
         let matches = |pid: i64| want == -1 || want == pid;
         if let Some(i) = s.zombies.iter().position(|z| z.0 == me && matches(z.1)) {
+            // `waitid(WNOWAIT)` reports a zombie but leaves it waitable.
+            const WNOWAIT: u64 = 0x0100_0000;
+            if nr == SYS_WAITID && args.a4 & WNOWAIT != 0 {
+                let z = s.zombies[i];
+                proc.last_child_status = Some((z.1, z.2));
+                return None;
+            }
             let z = s.zombies.remove(i);
             s.mailbox.retain(|e| e.0 != z.1);
             proc.last_child_status = Some((z.1, z.2));

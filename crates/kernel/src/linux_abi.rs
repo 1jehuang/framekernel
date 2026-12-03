@@ -2744,9 +2744,9 @@ impl ProcessContext {
                 return e;
             }
         }
-        if options & WNOWAIT == 0 {
-            self.last_child_status = None;
-        }
+        // Consumed either way: under WNOWAIT the zombie itself stays in the
+        // scheduler, still waitable by a later wait.
+        self.last_child_status = None;
         0
     }
 

@@ -212,6 +212,38 @@ static int snapshot_accept(void) {
         if (WEXITSTATUS(st) != 42) fprintf(stderr, "uncollected clone %d exit %d\n", i, WEXITSTATUS(st));
         CHECK(WEXITSTATUS(st) == 42);
     }
+    /* Uncollected posts are freed when their parent exits: 5 forked owners
+       each leave 64 posts (320 > the 256-per-session quota) and exit
+       without collecting or reaping; every post must still succeed. */
+    for (int round = 0; round < 5; round++) {
+        pid_t owner = fork();
+        CHECK(owner >= 0);
+        if (owner == 0) {
+            long oid = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
+            if (oid == 0) {
+                unsigned char z[16] = {1};
+                long pr = syscall(SYS_ioctl, sc, RK_POST, z);
+                _exit(pr == 0 ? 42 : 60 + (int)(-raw_err(pr) & 31));
+            }
+            if (oid <= 0) _exit(2);
+            for (int i = 0; i < 64; i++) {
+                long ci = syscall(SYS_ioctl, sc, RK_THAW, oid);
+                siginfo_t si;
+                if (ci <= 0) _exit(5 + (int)(-raw_err(ci) & 31));
+                if (waitid(P_PID, ci, &si, WEXITED | WNOWAIT) != 0) _exit(40 + (errno & 31));
+                if (si.si_status != 42) _exit(si.si_status);
+            }
+            _exit(syscall(SYS_ioctl, sc, RK_DROP, oid) == 0 ? 0 : 4);
+        }
+        CHECK(waitpid(owner, &st, 0) == owner && WIFEXITED(st));
+        if (WEXITSTATUS(st) != 0) fprintf(stderr, "owner round %d exit %d\n", round, WEXITSTATUS(st));
+        CHECK(WEXITSTATUS(st) == 0);
+    }
+    /* The owners' 320 orphaned clones were reparented here (WNOHANG: other
+       tests may still have live children). */
+    int nz = 0;
+    while (waitpid(-1, &st, WNOHANG) > 0) nz++;
+    CHECK(nz == 320);
     /* CSPRNG re-seeded per thaw: 128-bit draws all differ. */
     CHECK(memcmp(m[0].r, m[1].r, 16) && memcmp(m[1].r, m[2].r, 16) && memcmp(m[0].r, m[2].r, 16));
     /* The parent's own pipes are untouched by the clones. */
