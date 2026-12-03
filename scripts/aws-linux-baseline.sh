@@ -36,14 +36,14 @@ echo "[linux-baseline] AL2023 AMI $AMI on $INSTANCE_TYPE"
 DATA_GIB=$(( ($(stat -c %s "$ROOTFS_TAR") + 51200) / 1073741824 + 1 ))
 # gp3 Iops=16000 requires >= 32 GiB (500 IOPS/GiB); identical to aws-metal-boot-test.sh.
 (( DATA_GIB >= 32 )) || DATA_GIB=32
-DATA_IMG="$ROOT/target/aws-rootfs-data.img"
+DATA_IMG="$ROOT/target/aws-rootfs-data-$$.img"
 rm -f "$DATA_IMG"; truncate -s "${DATA_GIB}G" "$DATA_IMG"
 dd if="$ROOTFS_TAR" of="$DATA_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
 TAR_SHA=$(sha256sum "$ROOTFS_TAR" | cut -c1-16)
 DATA_SNAP_ID=$(aws ebs start-snapshot --region "$REGION" --volume-size "$DATA_GIB" \
   --description rust-kernel-linux-baseline-data --tags Key=rk:test,Value=rust-kernel \
   --query SnapshotId --output text)
-N=$("$ROOT/scripts/ebs-direct-upload.py" "$DATA_IMG" "$DATA_SNAP_ID" "$REGION")
+N=$("$ROOT/scripts/ebs-direct-upload.py" "$DATA_IMG" "$DATA_SNAP_ID" "$REGION"); rm -f "$DATA_IMG"
 aws ebs complete-snapshot --region "$REGION" --snapshot-id "$DATA_SNAP_ID" --changed-blocks-count "$N" >/dev/null
 aws ec2 wait snapshot-completed --region "$REGION" --snapshot-ids "$DATA_SNAP_ID"
 echo "[linux-baseline] data snapshot $DATA_SNAP_ID ready (tar sha256 $TAR_SHA)"
