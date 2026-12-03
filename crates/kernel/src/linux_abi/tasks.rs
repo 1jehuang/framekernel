@@ -208,6 +208,19 @@ fn seen_by_parent(pns: Option<u64>, child: &ProcessContext) -> i64 {
     }
 }
 
+/// `getppid()` (Linux `task_tgid_vnr(current->real_parent)`): the parent's
+/// pid as the caller sees it: its vpid inside the caller's thawed
+/// namespace, 0 for a parent outside that namespace, else its global pid.
+pub(super) fn parent_pid_seen(cur: &ProcessContext) -> i64 {
+    let par = cur.task.parent;
+    let s = SCHED.lock();
+    match s.parked.get(&par) {
+        Some(p) if cur.task.ns != 0 && p.proc.task.ns == cur.task.ns => p.proc.vpid,
+        Some(_) if cur.task.ns != 0 => 0,
+        _ => par,
+    }
+}
+
 /// `pid` as seen by the caller (its namespace's vpid), for `COLLECT`.
 pub(super) fn resolve_pid_current(pid: i64) -> i64 {
     with_session(|p, s| resolve_vpid(s, p.task.ns, pid)).unwrap_or(pid)
@@ -1001,7 +1014,11 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     s.mailbox.retain(|e| e.1 != pid);
     let pns = s.parked.get(&parent).map(|p| p.proc.task.ns);
     let seen = seen_by_parent(pns, cur);
-    s.zombies.push((parent, pid, status, seen));
+    let autoreap = s
+        .parked
+        .get(&parent)
+        .is_some_and(|p| no_child_wait(&p.proc));
+    push_zombie(&mut s, autoreap, (parent, pid, status, seen));
     // SIGCHLD to a parent that catches it (tokio's child reaper without
     // pidfd); default/ignored SIGCHLD is discarded like Linux unless it is
     // blocked (Linux `sig_ignored`), so a signalfd reader (bwrap) sees it.
@@ -1104,6 +1121,27 @@ pub(super) fn prepare_wait(args: &SyscallArgs, want: i64, nohang: bool) -> Optio
     Some(r)
 }
 
+/// Linux `do_notify_parent`: a parent whose SIGCHLD disposition is SIG_IGN
+/// or carries SA_NOCLDWAIT never sees a zombie (wait gets ECHILD).
+fn no_child_wait(parent: &ProcessContext) -> bool {
+    const SA_NOCLDWAIT: u64 = 2;
+    parent
+        .sigact
+        .get(16)
+        .is_some_and(|a| a.handler == signal::SIG_IGN || a.flags & SA_NOCLDWAIT != 0)
+}
+
+/// Record an exited child, or release it at once when auto-reaped.
+fn push_zombie(s: &mut Sched, autoreap: bool, z: (i64, i64, i32, i64)) {
+    crate::reclock::release_pid(z.1);
+    if autoreap {
+        s.pids.reap();
+        s.mailbox.retain(|e| e.0 != z.1);
+    } else {
+        s.zombies.push(z);
+    }
+}
+
 /// `kill(pid, sig)` aimed at another process in this session. Fatal default
 /// dispositions terminate it at once; caught signals are queued and wake it;
 /// ignored ones are dropped. An unreaped zombie accepts and drops it; any
@@ -1168,7 +1206,14 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
         s.parked.get(&parent).map(|q| q.proc.task.ns)
     };
     let seen = seen_by_parent(pns, &p.proc);
-    s.zombies.push((parent, pid, SIGNALED | sig as i32, seen));
+    let autoreap = if parent == cur.pid {
+        no_child_wait(cur)
+    } else {
+        s.parked
+            .get(&parent)
+            .is_some_and(|q| no_child_wait(&q.proc))
+    };
+    push_zombie(&mut s, autoreap, (parent, pid, SIGNALED | sig as i32, seen));
     s.rq.remove((pid, 0));
     s.rq.wake(WaitOn::ChildOf(parent));
     Some(0)
@@ -1177,6 +1222,35 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
 #[cfg(test)]
 mod reseed_tests {
     use super::*;
+
+    /// SIGCHLD SIG_IGN or SA_NOCLDWAIT auto-reaps (no zombie, pid released).
+    #[test]
+    fn ignored_sigchld_autoreaps_children() {
+        let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
+        assert!(!no_child_wait(&p));
+        p.sigact[16].handler = signal::SIG_IGN;
+        assert!(no_child_wait(&p));
+        p.sigact[16].handler = signal::SIG_DFL;
+        p.sigact[16].flags = 2;
+        assert!(no_child_wait(&p));
+        let mut s = Sched {
+            parked: BTreeMap::new(),
+            rq: RunQueue::new(),
+            zombies: Vec::new(),
+            root: None,
+            base: 0,
+            preempts: 0,
+            switches: 0,
+            ns_refs: BTreeMap::new(),
+            mailbox: Vec::new(),
+            pids: crate::quota::TaskLedger::new(PIDS_MAX),
+        };
+        assert!(s.pids.spawn(2).is_ok());
+        push_zombie(&mut s, true, (10, 11, 0, 11));
+        push_zombie(&mut s, false, (10, 12, 0, 12));
+        assert_eq!(s.zombies.len(), 1);
+        assert_eq!(s.pids.used(), 1);
+    }
 
     /// Every forked / snapshot-captured context is built by
     /// `spawn_child_context`, which must reseed before any Ring 3 return.

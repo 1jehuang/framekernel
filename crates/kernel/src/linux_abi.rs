@@ -114,6 +114,7 @@ const SYS_GETPGRP: u64 = 111;
 const SYS_SETSID: u64 = 112;
 const SYS_RT_SIGPENDING: u64 = 127;
 const SYS_RT_SIGQUEUEINFO: u64 = 129;
+const SYS_RT_SIGSUSPEND: u64 = 130;
 const SYS_SIGALTSTACK: u64 = 131;
 const SYS_STATFS: u64 = 137;
 const SYS_FSTATFS: u64 = 138;
@@ -197,6 +198,8 @@ const SYS_LINKAT: u64 = 265;
 const EBADF: i64 = 9;
 const E2BIG: i64 = 7;
 const EAGAIN: i64 = 11;
+const EACCES: i64 = 13;
+const EOVERFLOW: i64 = 75;
 const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
@@ -812,6 +815,12 @@ pub struct ProcessContext {
     /// `rt_sigqueueinfo` siginfo per pending signal (non-RT signals queue
     /// once, so one slot each); used instead of `kill_siginfo` on delivery.
     sig_qinfo: Vec<(u64, [u8; 128])>,
+    /// `rt_sigsuspend` caller mask, restored by the handler's sigreturn
+    /// (Linux `saved_sigmask`): set while the temporary mask is in force.
+    sigsuspend_saved: Option<u64>,
+    /// `sigaltstack` `(ss_sp, ss_size, ss_flags)`; `ss_size == 0` is
+    /// SS_DISABLE. Inherited by fork, cleared by exec (fresh context).
+    altstack: (u64, u64, u32),
     /// Thread-directed (`tgkill`/`tkill`) pending signals of the active
     /// thread; `sig_pending` is the process-wide set. `sig_blocked` is the
     /// active thread's mask (siblings keep theirs in `SavedThread`).
@@ -1265,6 +1274,8 @@ impl ProcessContext {
             sig_pending: 0,
             sig_tkill: 0,
             sig_qinfo: Vec::new(),
+            sigsuspend_saved: None,
+            altstack: (0, 0, 0),
             thread_pending: 0,
             real_timer: crate::timedwait::RealTimer::default(),
             mono_lag: 0,
@@ -1758,6 +1769,12 @@ impl ProcessContext {
         let slot = self.fds.get_mut(fd).ok_or(-EBADF)?;
         let entry = slot.take().ok_or(-EBADF)?;
         self.fd_cloexec[fd] = false;
+        if let FdEntry::File { path, .. } = &entry {
+            let mut t = crate::reclock::LOCKS.lock();
+            if !t.is_empty() {
+                t.release_file(self.vfs.ns_id(), path, self.pid);
+            }
+        }
         if let FdEntry::PipeWrite(pipe) = entry {
             let mut p = pipe.lock();
             p.writers = p.writers.saturating_sub(1);
@@ -1797,7 +1814,7 @@ impl ProcessContext {
             SYS_BRK => self.sys_brk(args.a1),
             SYS_RT_SIGACTION => self.sys_rt_sigaction(args.a1, args.a2, args.a3, args.a4),
             SYS_RT_SIGPROCMASK => self.sys_rt_sigprocmask(args.a1, args.a2, args.a3, args.a4),
-            SYS_SIGALTSTACK => 0,
+            SYS_SIGALTSTACK => self.sys_sigaltstack(args.a1, args.a2),
             SYS_FCNTL => self.sys_fcntl(args.a1 as usize, args.a2, args.a3),
             SYS_STATX => self.sys_statx(args.a1 as i64, args.a2, args.a3, args.a5),
             SYS_LINK => self.sys_link_copy(args.a1, args.a2),
@@ -1818,6 +1835,8 @@ impl ProcessContext {
             SYS_RT_SIGPENDING => self.sys_rt_sigpending(args.a1, args.a2),
             SYS_RT_SIGQUEUEINFO => self.sys_rt_sigqueueinfo(args.a1, args.a2, args.a3),
             SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => 0,
+            // Handled in blocking_preamble.
+            SYS_RT_SIGSUSPEND => -crate::timedwait::EINTR,
             SYS_PRCTL => self.sys_prctl(args.a1, args.a2, args.a3, args.a4, args.a5),
             SYS_CAPGET => self.sys_capget(args.a1, args.a2),
             SYS_CAPSET => self.sys_capset(args.a1, args.a2),
@@ -1934,7 +1953,8 @@ impl ProcessContext {
             SYS_SPLICE => self.sys_splice(&args),
             SYS_GETUID | SYS_GETEUID => self.vfs.ids().0 as i64,
             SYS_GETGID | SYS_GETEGID => self.vfs.ids().1 as i64,
-            SYS_GETPPID | SYS_GETPGRP | SYS_SETSID => self.pid,
+            SYS_GETPPID => tasks::parent_pid_seen(self),
+            SYS_GETPGRP | SYS_SETSID => self.pid,
             SYS_SETPGID | SYS_FLOCK | SYS_CHOWN | SYS_FCHOWN | SYS_UTIMENSAT => 0,
             SYS_CHMOD => self.sys_fchmodat(AT_FDCWD, args.a1, args.a2, 0),
             SYS_FCHMODAT => self.sys_fchmodat(args.a1 as i64, args.a2, args.a3, 0),
@@ -3268,25 +3288,38 @@ impl ProcessContext {
             Err(e) => return e.to_errno(),
         };
         let _ = writable;
-        if offset.get() >= entries.len() {
+        // Linux lists "." and ".." first; d_ino matches stat's st_ino.
+        let total = entries.len() + 2;
+        if offset.get() >= total {
             return 0;
         }
+        let parent = match path.trim_end_matches('/').rfind('/') {
+            Some(0) | None => String::from("/"),
+            Some(i) => String::from(&path[..i]),
+        };
         let mut out = Vec::new();
         let mut idx = offset.get();
-        while idx < entries.len() {
-            let name = entries[idx].as_bytes();
+        while idx < total {
+            let (name, d_ino, is_dir): (&[u8], u64, bool) = match idx {
+                0 => (b".", path_ino(&path), true),
+                1 => (b"..", path_ino(&parent), true),
+                _ => {
+                    let n = &entries[idx - 2];
+                    let full = if path.ends_with('/') {
+                        alloc::format!("{path}{n}")
+                    } else {
+                        alloc::format!("{path}/{n}")
+                    };
+                    (n.as_bytes(), path_ino(&full), self.vfs.is_dir(&path, n))
+                }
+            };
             // struct linux_dirent64: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + name + NUL, 8B aligned
             let reclen = (19 + name.len() + 1 + 7) & !7;
             if out.len() + reclen > count {
                 break;
             }
-            let d_ino = (idx as u64) + 2;
             let d_off = (idx as u64) + 1;
-            let d_type: u8 = if self.vfs.is_dir(&path, &entries[idx]) {
-                4
-            } else {
-                8
-            }; // DT_DIR / DT_REG
+            let d_type: u8 = if is_dir { 4 } else { 8 }; // DT_DIR / DT_REG
             out.extend_from_slice(&d_ino.to_le_bytes());
             out.extend_from_slice(&d_off.to_le_bytes());
             out.extend_from_slice(&(reclen as u16).to_le_bytes());
@@ -3877,15 +3910,130 @@ impl ProcessContext {
                 FdEntry::PipeRead(_) | FdEntry::PipeWrite(_) => PIPE_CAP as i64,
                 _ => -EINVAL,
             },
-            // Accepted no-ops: locks (5-7), owner/signal (8-11, 15, 16),
+            // F_GETLK / F_SETLK / F_SETLKW: POSIX record locks.
+            5..=7 => self.fcntl_lock(fd, cmd, arg),
+            // Accepted no-ops: owner/signal (8-11, 15, 16),
             // OFD locks (36-38), leases/notify (1024-1026), pipe resize (1031),
             // seals (1033, 1034), rw hints (1035-1038).
-            5..=11 | 15 | 16 | 36..=38 | 1024..=1026 | 1031 | 1033..=1038 => 0,
+            8..=11 | 15 | 16 | 36..=38 | 1024..=1026 | 1031 | 1033..=1038 => 0,
             _ => -EINVAL,
         }
     }
 
+    /// `fcntl(F_GETLK/F_SETLK/F_SETLKW)` on `struct flock` (Linux
+    /// `fcntl_getlk`/`fcntl_setlk`): EBADF for a lock type the open mode does
+    /// not allow, EINVAL for a bad type/whence or a range before offset 0,
+    /// EAGAIN on conflict (F_SETLKW blocks in `blocking_epilogue`).
+    fn fcntl_lock(&mut self, fd: usize, cmd: u64, arg: u64) -> i64 {
+        use crate::reclock::{F_RDLCK, F_UNLCK, F_WRLCK, LOCKS};
+        let Some(FdEntry::File {
+            path,
+            offset,
+            writable,
+        }) = self.fds[fd].clone()
+        else {
+            // Pipes, sockets, devices: no shared file to lock against.
+            return 0;
+        };
+        let mut b = [0u8; 32];
+        if let Err(e) = self.copy_in(arg, &mut b) {
+            return e;
+        }
+        let typ = i16::from_le_bytes([b[0], b[1]]);
+        let whence = i16::from_le_bytes([b[2], b[3]]);
+        let l_start = i64::from_le_bytes(b[8..16].try_into().unwrap());
+        let l_len = i64::from_le_bytes(b[16..24].try_into().unwrap());
+        if !matches!(typ, F_RDLCK | F_WRLCK | F_UNLCK) {
+            return -EINVAL;
+        }
+        let base = match whence {
+            0 => 0,
+            1 => offset.get() as i64,
+            2 => {
+                (match &self.wbuf {
+                    Some((p, d)) if *p == path => d.len(),
+                    _ => self.file_data("/", &path).map(|d| d.len()).unwrap_or(0),
+                }) as i64
+            }
+            _ => return -EINVAL,
+        };
+        let Some(mut start) = base.checked_add(l_start) else {
+            return -EOVERFLOW;
+        };
+        let mut end = if l_len > 0 {
+            match start.checked_add(l_len) {
+                Some(e) => e as u64,
+                None => return -EOVERFLOW,
+            }
+        } else if l_len < 0 {
+            let e = start;
+            start += l_len;
+            e as u64
+        } else {
+            u64::MAX
+        };
+        if start < 0 {
+            return -EINVAL;
+        }
+        let start = start as u64;
+        if end == start {
+            end = u64::MAX; // only reachable for l_len == 0 at offset 0
+        }
+        let ns = self.vfs.ns_id();
+        let mut t = LOCKS.lock();
+        if cmd == 5 {
+            // F_GETLK: report the first conflicting lock, or F_UNLCK.
+            if typ == F_UNLCK {
+                return -EINVAL;
+            }
+            match t.conflict(ns, &path, self.pid, typ == F_WRLCK, start, end) {
+                Some(l) => {
+                    let len = if l.end == u64::MAX {
+                        0
+                    } else {
+                        (l.end - l.start) as i64
+                    };
+                    b[..2]
+                        .copy_from_slice(&(if l.write { F_WRLCK } else { F_RDLCK }).to_le_bytes());
+                    b[2..4].copy_from_slice(&0i16.to_le_bytes());
+                    b[8..16].copy_from_slice(&(l.start as i64).to_le_bytes());
+                    b[16..24].copy_from_slice(&len.to_le_bytes());
+                    b[24..28].copy_from_slice(&(l.pid as i32).to_le_bytes());
+                }
+                None => b[..2].copy_from_slice(&F_UNLCK.to_le_bytes()),
+            }
+            drop(t);
+            return match self.copy_out(arg, &b) {
+                Ok(()) => 0,
+                Err(e) => e,
+            };
+        }
+        let acc = offset.0.acc.load(core::sync::atomic::Ordering::Relaxed);
+        let (can_r, can_w) = match acc {
+            0 => (true, writable),
+            1 => (true, false),
+            2 => (false, true),
+            _ => (true, true),
+        };
+        if (typ == F_RDLCK && !can_r) || (typ == F_WRLCK && !can_w) {
+            return -EBADF;
+        }
+        if typ != F_UNLCK
+            && t.conflict(ns, &path, self.pid, typ == F_WRLCK, start, end)
+                .is_some()
+        {
+            return -EAGAIN;
+        }
+        t.set(ns, &path, self.pid, typ, start, end);
+        0
+    }
+
     fn sys_statx(&self, dirfd: i64, path_ptr: u64, flags: u64, statx_ptr: u64) -> i64 {
+        // Linux statx: AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH |
+        // AT_STATX_SYNC_TYPE, and SYNC_TYPE may not be both FORCE and DONT.
+        if flags as u32 & !0x7900 != 0 || flags as u32 & 0x6000 == 0x6000 {
+            return -EINVAL;
+        }
         let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
@@ -3957,9 +4105,11 @@ impl ProcessContext {
         };
         let mut stx = [0u8; 256];
         stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
-        let _ = is_dir;
         let mode = node_mode(&self.vfs, "/", &norm) as u16;
         stx[28..30].copy_from_slice(&mode.to_le_bytes());
+        // stx_nlink, as `fstat` reports it (dirs 2, files 1).
+        let nlink: u32 = if is_dir { 2 } else { 1 };
+        stx[16..20].copy_from_slice(&nlink.to_le_bytes());
         stx[32..40].copy_from_slice(&path_ino(&norm).to_le_bytes());
         stx[140..144].copy_from_slice(&1u32.to_le_bytes()); // stx_dev_minor (st_dev 1)
         stx[40..48].copy_from_slice(&len.to_le_bytes());
@@ -4019,8 +4169,11 @@ impl ProcessContext {
             Err(e) => return e.to_errno(),
         };
         // Share the frames: the copy diverges per page on the next write.
+        // A link shares the inode, so it keeps the source's permission bits.
+        let mode = self.vfs.file_mode(&self.cwd, &old_p).unwrap_or(0o644);
         self.vfs
             .write_file_arc(&self.cwd, &new_p, data)
+            .and_then(|()| self.vfs.chmod(&self.cwd, &new_p, mode))
             .map(|()| 0)
             .unwrap_or_else(|e| e.to_errno())
     }
@@ -4328,6 +4481,60 @@ impl ProcessContext {
         if oset != 0 {
             if let Err(e) = self.copy_out(oset, &old.to_le_bytes()) {
                 return e;
+            }
+        }
+        0
+    }
+
+    /// `sigaltstack(ss, old_ss)` (Linux `do_sigaltstack`): ss_flags 0 or
+    /// SS_DISABLE, optionally | SS_AUTODISARM; a stack below MINSIGSTKSZ is
+    /// ENOMEM; EPERM while running on the current alternate stack.
+    fn sys_sigaltstack(&mut self, ss: u64, old: u64) -> i64 {
+        const SS_ONSTACK: u32 = 1;
+        const SS_DISABLE: u32 = 2;
+        const SS_AUTODISARM: u32 = 1 << 31;
+        const MINSIGSTKSZ: u64 = 2048;
+        let (sp, size, flags) = self.altstack;
+        let rsp = hal::syscall::current_user_regs().rsp;
+        let on = size != 0 && rsp.wrapping_sub(sp) < size;
+        if old != 0 {
+            let f = if size == 0 {
+                SS_DISABLE
+            } else if on {
+                SS_ONSTACK
+            } else {
+                flags & SS_AUTODISARM
+            };
+            let mut b = [0u8; 24];
+            b[..8].copy_from_slice(&sp.to_le_bytes());
+            b[8..12].copy_from_slice(&f.to_le_bytes());
+            b[16..].copy_from_slice(&size.to_le_bytes());
+            if let Err(e) = self.copy_out(old, &b) {
+                return e;
+            }
+        }
+        if ss != 0 {
+            let mut b = [0u8; 24];
+            if let Err(e) = self.copy_in(ss, &mut b) {
+                return e;
+            }
+            if on {
+                return -1; // EPERM
+            }
+            let nsp = u64::from_le_bytes(b[..8].try_into().unwrap());
+            let nf = u32::from_le_bytes(b[8..12].try_into().unwrap());
+            let nsize = u64::from_le_bytes(b[16..].try_into().unwrap());
+            let mode = nf & !SS_AUTODISARM;
+            if mode != 0 && mode != SS_DISABLE && mode != SS_ONSTACK {
+                return -EINVAL;
+            }
+            if mode == SS_DISABLE {
+                self.altstack = (0, 0, 0);
+            } else {
+                if nsize < MINSIGSTKSZ {
+                    return -ENOMEM;
+                }
+                self.altstack = (nsp, nsize, nf & SS_AUTODISARM);
             }
         }
         0
@@ -6461,6 +6668,29 @@ fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
             let want = if args.a1 == 1 { args.a2 as i64 } else { -1 };
             tasks::prepare_wait(args, want, args.a4 & WNOHANG != 0)
         }
+        SYS_RT_SIGSUSPEND => {
+            // Linux: swap in the temporary mask, sleep until a handled or
+            // fatal signal arrives, return -EINTR; the handler runs under the
+            // temporary mask and sigreturn restores the caller's.
+            if args.a2 != 8 {
+                return Some(SyscallAction::Return(-EINVAL));
+            }
+            let mut m = [0u8; 8];
+            if let Err(e) = copy_in_current(args.a1, &mut m) {
+                return Some(SyscallAction::Return(e));
+            }
+            {
+                let mut g = cur_proc().lock();
+                let p = g.as_mut()?;
+                if p.sigsuspend_saved.is_none() {
+                    p.sigsuspend_saved = Some(p.sig_blocked);
+                }
+                p.sig_blocked = u64::from_le_bytes(m) & !signal::UNBLOCKABLE;
+            }
+            Some(signal_interrupt(args, false).unwrap_or_else(|| {
+                tasks::block_and_retry(args.nr, &[crate::runq::WaitOn::Sleep], None)
+            }))
+        }
         SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => {
             let (flags, ptr) = if args.nr == SYS_NANOSLEEP {
                 (0, args.a1)
@@ -6530,6 +6760,17 @@ fn blocking_epilogue(args: &SyscallArgs, action: SyscallAction) -> SyscallAction
     let SyscallAction::Return(ret) = action else {
         return action;
     };
+    // F_SETLKW on a held range: sleep and retry until the holder unlocks,
+    // closes or exits (polled every 1 ms), or a signal interrupts it.
+    if args.nr == SYS_FCNTL && args.a2 == 7 && ret == -EAGAIN {
+        return signal_interrupt(args, false).unwrap_or_else(|| {
+            tasks::block_and_retry(
+                args.nr,
+                &[crate::runq::WaitOn::Sleep],
+                Some(tasks::now_ns() + 1_000_000),
+            )
+        });
+    }
     let timeout_ns: Option<Option<u64>> = match args.nr {
         SYS_POLL => Some(ms_timeout(args.a3)),
         SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => Some(ms_timeout(args.a4)),
@@ -7153,8 +7394,20 @@ fn deliver_pending_signal(ret: i64, out: &mut SyscallAction, rewind: bool) {
         regs.rcx -= 2;
     }
     let (fp_img, fp_len) = regs.fx_state.to_sigframe();
-    let (frame, fp) = signal::frame_layout(regs.rsp, fp_len as u64);
-    let old_mask = proc.sig_blocked;
+    // SA_ONSTACK: switch to the alternate stack unless already on it.
+    const SA_ONSTACK: u64 = 0x0800_0000;
+    let (ss_sp, ss_size, _) = proc.altstack;
+    let on_alt = ss_size != 0 && regs.rsp.wrapping_sub(ss_sp) < ss_size;
+    let base = if act.flags & SA_ONSTACK != 0 && ss_size != 0 && !on_alt {
+        ss_sp.wrapping_add(ss_size)
+    } else {
+        regs.rsp
+    };
+    let (frame, fp) = signal::frame_layout(base, fp_len as u64);
+    // rt_sigsuspend: the handler runs under the temporary mask, sigreturn
+    // restores the caller's.
+    let old_mask = proc.sigsuspend_saved.take().unwrap_or(proc.sig_blocked);
+    let cur_mask = proc.sig_blocked;
     let info = match proc.sig_qinfo.iter().position(|e| e.0 == sig) {
         Some(i) => proc.sig_qinfo.swap_remove(i).1,
         None => signal::kill_siginfo(sig, if proc.sig_tkill & bit != 0 { -6 } else { 0 }, pid),
@@ -7173,7 +7426,7 @@ fn deliver_pending_signal(ret: i64, out: &mut SyscallAction, rewind: bool) {
     if act.flags & signal::SA_NODEFER == 0 {
         block |= bit;
     }
-    proc.sig_blocked = (old_mask | block) & !signal::UNBLOCKABLE;
+    proc.sig_blocked = (cur_mask | block) & !signal::UNBLOCKABLE;
     if act.flags & signal::SA_RESETHAND != 0 {
         proc.sigact[sig as usize - 1] = signal::SigAction::default();
     }
@@ -7547,6 +7800,22 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     let argv_refs: Vec<&str> = argv_owned.iter().map(|s| s.as_str()).collect();
     let envp_refs: Vec<&str> = envp_owned.iter().map(|s| s.as_str()).collect();
 
+    // `/proc/self/exe` is a magic link to the running image (Linux
+    // `proc_exe_link`); `execve` follows it like any symlink.
+    let path = if path == "/proc/self/exe" && !parent.exe.is_empty() {
+        parent.exe.clone()
+    } else {
+        path
+    };
+    // Linux `do_open_execat`/`may_open`: a non-regular file, or one with
+    // no execute bit at all, is EACCES (even for root). Kernel-seeded
+    // executables are 0755 (`vfs::default_seed_mode`).
+    if let Ok(m) = parent.vfs.st_mode(&parent.cwd, &path) {
+        if m & 0o170000 != 0o100000 || m & 0o111 == 0 {
+            set_current_process(parent);
+            return SyscallAction::Return(-EACCES);
+        }
+    }
     let elf_bytes = match parent.vfs.read_file(&parent.cwd, &path) {
         Ok(b) => b,
         Err(e) => {
@@ -7622,6 +7891,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     child.sig_blocked = parent.sig_blocked;
     child.sig_pending = parent.sig_pending | parent.thread_pending;
     child.sig_tkill = parent.sig_tkill;
+    child.altstack = parent.altstack;
     child.rng.reseed_on_fork();
     tasks::exec_replace(parent, child, child_pml4, loaded)
 }

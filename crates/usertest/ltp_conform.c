@@ -282,6 +282,25 @@ static int t_fcntl_lock(void) {
     }
     int st;
     CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    /* F_SETLKW blocks until the holder unlocks. */
+    c = fork();
+    if (c == 0) {
+        int f2 = open(p, O_RDWR);
+        struct flock g = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = 5, .l_len = 1};
+        _exit(fcntl(f2, F_SETLKW, &g) != 0);
+    }
+    usleep(20000);
+    CHECK(waitpid(c, &st, WNOHANG) == 0);  // still blocked
+    fl.l_type = F_UNLCK;
+    CHECK(fcntl(fd, F_SETLK, &fl) == 0);
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    /* Lock type must match the open mode; bad type is EINVAL. */
+    int ro = open(p, O_RDONLY);
+    struct flock w = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    FAILS(fcntl(ro, F_SETLK, &w), EBADF);
+    w.l_type = 9;
+    FAILS(fcntl(ro, F_SETLK, &w), EINVAL);
+    close(ro);
     close(fd);
     return 0;
 }
@@ -505,6 +524,32 @@ static int t_fork01(void) {
     CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 42);
     CHECK(x == 5);
     FAILS(waitpid(c, &st, 0), ECHILD);
+    return 0;
+}
+/* parent -> child -> grandchild: waitpid at each level (Linux: each
+ * process reaps exactly its own children; status and pid exact). */
+static int t_fork_nested(void) {
+    pid_t c = fork();
+    CHECK(c >= 0);
+    if (c == 0) {
+        pid_t me = getpid();
+        pid_t g = fork();
+        if (g == 0) _exit(getppid() == me ? 7 : 1);
+        int st = -1;
+        errno = 0;
+        pid_t r = waitpid(g, &st, 0);
+        if (r != g || !WIFEXITED(st) || WEXITSTATUS(st) != 7) _exit(100 + (r < 0 ? errno : r == 0 ? 60 : 61));
+        errno = 0;
+        if (waitpid(g, &st, 0) != -1 || errno != ECHILD) _exit(99);
+        _exit(42);
+    }
+    int st = -1;
+    pid_t r = waitpid(c, &st, 0);
+    if (r != c || !WIFEXITED(st) || WEXITSTATUS(st) != 42) {
+        snprintf(failmsg, sizeof failmsg, "r=%d c=%d errno=%d st=%#x exit=%d", r, c, errno, st,
+                 WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        return 1;
+    }
     return 0;
 }
 static int t_vfork01(void) {
@@ -856,6 +901,13 @@ static int t_sig_idiv0_info(void) {
     CHECK(handled_code(SIGFPE, do_idiv0) == FPE_INTDIV);
     return 0;
 }
+static char *alt_lo, *alt_hi;
+static volatile int on_alt;
+static void h_onstack(int sig) {
+    char c;
+    (void)sig;
+    on_alt = (&c >= alt_lo && &c < alt_hi) ? 1 : 2;
+}
 static int t_sigaltstack01(void) {
     stack_t ss = {.ss_sp = malloc(SIGSTKSZ), .ss_size = SIGSTKSZ}, old;
     CHECK(sigaltstack(&ss, &old) == 0 && (old.ss_flags & SS_DISABLE));
@@ -864,6 +916,19 @@ static int t_sigaltstack01(void) {
     ss.ss_flags = 0x77;
     ss.ss_size = SIGSTKSZ;
     FAILS(sigaltstack(&ss, NULL), EINVAL);
+    /* SA_ONSTACK handler runs on the alternate stack. */
+    ss.ss_flags = 0;
+    CHECK(sigaltstack(&ss, NULL) == 0);
+    struct sigaction sa = {.sa_handler = h_onstack, .sa_flags = SA_ONSTACK};
+    sigaction(SIGUSR2, &sa, NULL);
+    alt_lo = (char *)ss.ss_sp;
+    alt_hi = alt_lo + ss.ss_size;
+    on_alt = 0;
+    raise(SIGUSR2);
+    CHECK(on_alt == 1);
+    CHECK(sigaltstack(NULL, &old) == 0 && old.ss_flags == 0 && old.ss_size == SIGSTKSZ);
+    ss.ss_flags = SS_DISABLE;
+    CHECK(sigaltstack(&ss, NULL) == 0);
     return 0;
 }
 static int t_sigsuspend01(void) {
@@ -879,6 +944,9 @@ static int t_sigsuspend01(void) {
     sigemptyset(&wait);
     FAILS(sigsuspend(&wait), EINTR);
     CHECK(got == SIGALRM);
+    sigset_t now;
+    CHECK(sigprocmask(SIG_BLOCK, NULL, &now) == 0 && sigismember(&now, SIGALRM));
+    sigprocmask(SIG_UNBLOCK, &block, NULL);
     return 0;
 }
 static int t_eintr_read(void) {
@@ -1158,6 +1226,7 @@ static const struct tcase cases[] = {
     {"futex_wake_shared", t_futex_wake_shared},
     {"futex_bitset", t_futex_bitset},
     {"fork01", t_fork01},
+    {"fork_nested", t_fork_nested},
     {"vfork01", t_vfork01},
     {"clone01", t_clone01},
     {"clone_thread", t_clone_thread},

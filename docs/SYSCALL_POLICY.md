@@ -37,7 +37,7 @@ from `PLANNED_SYSCALLS`), and list it here.
 Real: `read`, `write`, `close`, `fstat`, `lseek`, `mmap`, `mprotect`, `munmap`,
 `brk`, `rt_sigaction`, `ioctl`, `pread64`, `pwrite64`, `readv`, `writev`, `dup`,
 `getpid`, `socket`, `connect`, `sendto`, `recvfrom`, `socketpair`, `clone`,
-`execve`, `exit`, `wait4`, `uname`, `fcntl`, `ftruncate`, `getcwd`, `chdir`,
+`execve`, `exit`, `wait4`, `uname`, `fcntl` (POSIX record locks: F_GETLK/F_SETLK/F_SETLKW), `ftruncate`, `getcwd`, `chdir`,
 `fchdir`, `getuid`, `getgid`, `geteuid`, `getegid`, `statfs`, `fstatfs`,
 `arch_prctl`, `gettid`, `futex`, `sched_getaffinity`, `getdents64`,
 `set_tid_address`, `clock_gettime`, `clock_getres`, `exit_group`, `epoll_ctl`,
@@ -49,7 +49,7 @@ user ns; `prctl` cap/bounding/ambient/no_new_privs options are real),
 symlinks), `mount_setattr` (ro/nosuid/nodev/noexec and propagation,
 `AT_RECURSIVE`; no ID-mapped mounts), `readlink` of `/proc/self/fd/N`,
 `signalfd4` (dequeues pending signals in its mask; readable under poll),
-`rt_sigpending`, `rt_sigqueueinfo` (SI_QUEUE siginfo kept for self-directed
+`rt_sigpending`, `rt_sigsuspend` (mask restored by sigreturn), `rt_sigqueueinfo` (SI_QUEUE siginfo kept for self-directed
 queues), `epoll_create`, `epoll_create1`, `eventfd`, `eventfd2`, `dup3`, `pipe2`, `prlimit64`, `renameat2`, `getrandom`, `statx`,
 `close_range`, `faccessat2`, `fchmod`, `fchmodat`, `fchmodat2` (stored 07777
 bits carried through snapshots; writes and truncates strip S_ISUID, and S_ISGID

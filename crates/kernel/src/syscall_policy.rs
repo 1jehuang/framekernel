@@ -195,6 +195,7 @@ pub const SUPPORTED: &[Supported] = &[
     m(126, "capset"),
     m(127, "rt_sigpending"),
     m(129, "rt_sigqueueinfo"),
+    m(130, "rt_sigsuspend"),
     ms(131, "sigaltstack"),
     m(137, "statfs"),
     m(138, "fstatfs"),

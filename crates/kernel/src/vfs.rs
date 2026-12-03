@@ -180,6 +180,12 @@ impl core::fmt::Debug for CowVfs {
 }
 
 impl CowVfs {
+    /// Identity of this (shared) namespace, for per-file kernel state such
+    /// as POSIX record locks.
+    pub fn ns_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as *const u8 as usize
+    }
+
     fn wrap(s: VfsState) -> Self {
         Self {
             inner: Arc::new(SpinLock::new(s)),
@@ -1093,7 +1099,9 @@ impl VfsState {
             Some(OverlayEntry::File(_, m) | OverlayEntry::Lazy(_, m)) => Some(*m),
             _ => None,
         };
-        let mode = mode.or(old_mode).unwrap_or(0o644);
+        let mode = mode
+            .or(old_mode)
+            .unwrap_or_else(|| default_seed_mode(&data));
         let old_charge = self.charges.get(&path).copied().unwrap_or(0);
         let new_delta = (self.delta_bytes - old_charge)
             .checked_add(data.len())
@@ -1534,6 +1542,23 @@ impl VfsState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seeded_executables_get_0755_and_userspace_mode_wins() {
+        let mut v = CowVfs::new(1 << 20);
+        v.write_file("/", "/elf", b"\x7fELF\x02\x01").unwrap();
+        v.write_file("/", "/sh", b"#!/bin/sh\n").unwrap();
+        v.write_file("/", "/txt", b"hello").unwrap();
+        v.write_file("/", "/e", b"").unwrap();
+        assert_eq!(v.file_mode("/", "/elf").unwrap(), 0o755);
+        assert_eq!(v.file_mode("/", "/sh").unwrap(), 0o755);
+        assert_eq!(v.file_mode("/", "/txt").unwrap(), 0o644);
+        assert_eq!(v.file_mode("/", "/e").unwrap(), 0o644);
+        // open(O_CREAT, 0644) then write an ELF: Linux keeps 0644.
+        v.write_file_mode("/", "/u", &[], 0o644).unwrap();
+        v.write_file("/", "/u", b"\x7fELF").unwrap();
+        assert_eq!(v.file_mode("/", "/u").unwrap(), 0o644);
+    }
+
     #[test]
     fn inode_ceiling_bounds_zero_byte_names_and_churn() {
         let mut v = VfsState::new(1 << 20);
@@ -2270,5 +2295,19 @@ mod kani_proofs {
                     || (raw.contains(&0) && e == super::VfsError::InvalidPath)
             ),
         }
+    }
+}
+
+/// Mode for a file the kernel seeds without one (boot images, workload
+/// staging; userspace creation always passes its `open` mode): executables
+/// (ELF or `#!` script) are 0755 so `execve` passes the Linux X-bit check,
+/// everything else 0644.
+fn default_seed_mode(data: &crate::filedata::FileData) -> u16 {
+    let mut magic = [0u8; 4];
+    let n = data.read_at(0, &mut magic);
+    if (n == 4 && magic == *b"\x7fELF") || (n >= 2 && magic[..2] == *b"#!") {
+        0o755
+    } else {
+        0o644
     }
 }

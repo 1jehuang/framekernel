@@ -1,19 +1,9 @@
 # Expected failures for scripts/run-qemu-ltp.sh (crates/usertest/ltp_conform.c).
 # One case name per line, then a short reason. An XPASS means the bug is fixed:
 # delete the line. A FAIL not listed here fails the gate.
-stat01	# 150: lstat(s, &a) == 0 && S_ISLNK(a.st_mode) && a.st_size == (off_t)strlen(p) (errno=9)
-statx01	# 165: sx.stx_size == 7 && S_ISREG(sx.stx_mode) && sx.stx_nlink == 1 (errno=10)
-readlink01	# 178: symlink(p, l) == 0 (errno=2)
-getdents01	# 229: seen == 40 && dot == 1 && dotdot == 1 (errno=10)
-fcntl_lock	# 284: waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0 (errno=10)
 futex_wake_shared	# killed by signal 14
-fork01	# 505: waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 42 (errno=11)
 clone01	# 529: c > 0 (errno=38)
-execve01	# 559: waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 77 (errno=11)
 mmap_shared	# 652: m != MAP_FAILED (errno=19)
 mprotect01	# killed by signal 11
-sigchld_ign	# 802: waitpid(c, &st, 0) == -1 && errno == ECHILD (errno=0)
-sigaltstack01	# 807: sigaltstack(&ss, &old) == 0 && (old.ss_flags & SS_DISABLE) (errno=11)
-sigsuspend01	# 826: (errno = 0, (sigsuspend(&wait)) == -1 && errno == (4)) (errno=38)
 proc_self	# 1064: atoi(buf) == getpid() (errno=11)
 prctl01	# 919: /proc/self/comm needs per-process procfs (see proc_self)

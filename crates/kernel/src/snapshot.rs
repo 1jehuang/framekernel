@@ -274,7 +274,7 @@ mod tests {
     fn incremental_delta_carries_file_and_dir_modes() {
         let mut cas = SharedCasCache::new(1024 * 1024);
         let mut vfs = CowVfs::new(1024 * 1024);
-        vfs.write_file("/workspace", "run.sh", b"#!/bin/sh")
+        vfs.write_file_mode("/workspace", "run.sh", b"#!/bin/sh", 0o644)
             .unwrap();
         vfs.mkdir("/workspace", "priv").unwrap();
         let rng = SandboxRng::from_hardware();
