@@ -502,6 +502,14 @@ impl VfsState {
             // Linux default heuristic overcommit. jemalloc (rustc) reads this at init;
             // a missing file makes it assume no overcommit and purge differently.
             "/proc/sys/vm/overcommit_memory" => return pseudo(b"0\n".as_slice()),
+            // jemalloc reads this at init too. rk never backs memory with
+            // huge pages, so it reports Linux's `never` mode truthfully.
+            "/sys/kernel/mm/transparent_hugepage/enabled" => {
+                return pseudo(b"always madvise [never]\n".as_slice());
+            }
+            // cgroup v2 only, viewed from the tenant's cgroup namespace root
+            // (Rust std's available_parallelism reads this).
+            "/proc/self/cgroup" => return pseudo(b"0::/\n".as_slice()),
             "/proc/self/stat" => {
                 return pseudo(
                     b"1 (rust-kernel) R 0 1 1 0 -1 4194304 0 0 0 0 10 2 0 0 20 0 1 0 0 0 0\n"
@@ -822,6 +830,14 @@ mod tests {
                 .unwrap(),
             b"0\n"
         );
+    }
+
+    #[test]
+    fn proc_thp_and_cgroup_read_linux_formats() {
+        let vfs = CowVfs::new(1024);
+        let thp = "/sys/kernel/mm/transparent_hugepage/enabled";
+        assert_eq!(&*vfs.read_file("/", thp).unwrap(), b"always madvise [never]\n");
+        assert_eq!(&*vfs.read_file("/", "/proc/self/cgroup").unwrap(), b"0::/\n");
     }
 
     #[test]
