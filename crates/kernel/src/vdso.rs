@@ -23,9 +23,14 @@ const OFF_BASE_TSC: usize = 8;
 const OFF_BASE_NS: usize = 16;
 const OFF_MULT_SHIFT: usize = 24;
 const OFF_REALTIME: usize = 32;
+/// Nonzero: `CLOCK_MONOTONIC*` take the syscall (the task's MONOTONIC lags).
+const OFF_MONO_SYSCALL: usize = 40;
 
 struct Pages {
     vvar: PublishedFrame,
+    /// Same clock words with `mono_syscall = 1`, mapped into thawed snapshot
+    /// clones whose `CLOCK_MONOTONIC` lags (`ProcessContext::mono_lag`).
+    vvar_lagged: PublishedFrame,
     text: SharedFrame,
     seq: u64,
 }
@@ -49,7 +54,11 @@ pub fn init(user_clock_offset_ns: u64) {
     if g.is_some() || IMAGE.len() as u64 > PAGE {
         return;
     }
-    let (Some(v), Some(t)) = (hal::mm::alloc_frame(), hal::mm::alloc_frame()) else {
+    let (Some(v), Some(l), Some(t)) = (
+        hal::mm::alloc_frame(),
+        hal::mm::alloc_frame(),
+        hal::mm::alloc_frame(),
+    ) else {
         return;
     };
     hal::mm::zero_frame(&t);
@@ -58,6 +67,7 @@ pub fn init(user_clock_offset_ns: u64) {
     }
     *g = Some(Pages {
         vvar: PublishedFrame::new(v),
+        vvar_lagged: PublishedFrame::new(l),
         text: t.into_shared(),
         seq: 0,
     });
@@ -71,24 +81,39 @@ pub fn publish(user_clock_offset_ns: u64) {
     let mut g = VDSO.lock();
     let Some(p) = g.as_mut() else { return };
     p.seq += 1; // odd: readers retry
-    let _ = p.vvar.store_u64(OFF_SEQ, p.seq);
-    compiler_fence(Ordering::SeqCst);
-    for (off, v) in vvar_words(user_clock_offset_ns) {
-        let _ = p.vvar.store_u64(off, v);
+    let words = vvar_words(user_clock_offset_ns);
+    for (page, lagged) in [(&p.vvar, 0), (&p.vvar_lagged, 1)] {
+        let _ = page.store_u64(OFF_SEQ, p.seq);
+        compiler_fence(Ordering::SeqCst);
+        for (off, v) in words {
+            let _ = page.store_u64(off, v);
+        }
+        let _ = page.store_u64(OFF_MONO_SYSCALL, lagged);
+        compiler_fence(Ordering::SeqCst);
+        let _ = page.store_u64(OFF_SEQ, p.seq + 1);
     }
-    compiler_fence(Ordering::SeqCst);
     p.seq += 1;
-    let _ = p.vvar.store_u64(OFF_SEQ, p.seq);
 }
 
 /// Map `[vvar]` (read-only) and `[vdso]` (read+exec) into the active address
 /// space; returns `AT_SYSINFO_EHDR`, or `None` if the vDSO is unavailable.
-pub fn map_current() -> Option<u64> {
+pub fn map_current(mono_lagged: bool) -> Option<u64> {
     let g = VDSO.lock();
     let p = g.as_ref()?;
-    paging::map_4k_shared(VVAR_ADDR, p.vvar.shared(), PageFlags::USER_RO).ok()?;
+    let vvar = if mono_lagged { &p.vvar_lagged } else { &p.vvar };
+    paging::map_4k_shared(VVAR_ADDR, vvar.shared(), PageFlags::USER_RO).ok()?;
     paging::map_4k_shared(VDSO_ADDR, p.text, PageFlags::USER_RX).ok()?;
     Some(VDSO_ADDR)
+}
+
+/// Switch the active address space's `[vvar]` to the lagged-MONOTONIC page
+/// (snapshot thaw). No-op if the vDSO is not mapped there.
+pub fn use_lagged_vvar_current() {
+    let g = VDSO.lock();
+    let Some(p) = g.as_ref() else { return };
+    if let Some(paging::Unmapped::Shared(_)) = paging::unmap_4k_entry(VVAR_ADDR) {
+        let _ = paging::map_4k_shared(VVAR_ADDR, p.vvar_lagged.shared(), PageFlags::USER_RO);
+    }
 }
 
 #[cfg(test)]

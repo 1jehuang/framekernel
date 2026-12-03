@@ -117,6 +117,82 @@ static int fp_roundtrip(unsigned *lo, unsigned *hi) {
     return (int)nr;
 }
 
+static long ts_ns(const struct timespec *t) { return t->tv_sec * 1000000000L + t->tv_nsec; }
+
+/* Live freeze/thaw (ARCHITECTURE §5.4): two clones of one snapshot see
+   pre-mutation memory, distinct CSPRNG output, and a MONOTONIC clock that
+   excludes the frozen interval (BOOTTIME includes it); ROLLBACK restores
+   files; STATS reports [acct] timings. */
+#define RK_FREEZE 0x524b0001UL
+#define RK_THAW 0x524b0002UL
+#define RK_ROLLBACK 0x524b0003UL
+#define RK_DROP 0x524b0004UL
+#define RK_STATS 0x524b0005UL
+static volatile long snap_mem;
+static int snapshot_accept(void) {
+    CHECK(raw_err(syscall(SYS_ioctl, 1, RK_FREEZE, 0)) == -ENOTTY);
+    int sc = open("/proc/rk/snapshot", O_RDONLY);
+    CHECK(sc >= 0);
+    int f = open("/workspace/snap.txt", O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    CHECK(f >= 0 && write(f, "before", 6) == 6 && close(f) == 0);
+    int p[2];
+    CHECK(pipe(p) == 0);
+    snap_mem = 41;
+    struct timespec m0, b0;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &m0) == 0);
+    CHECK(clock_gettime(CLOCK_BOOTTIME, &b0) == 0);
+    long id = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
+    if (id == 0) { /* a thawed clone: no stdio, report through the pipe/exit code */
+        struct timespec m1, b1, mv;
+        unsigned char r[16];
+        int bad = snap_mem != 41;
+        bad |= (clock_gettime(CLOCK_MONOTONIC, &m1) != 0) << 1;
+        bad |= (clock_gettime(CLOCK_BOOTTIME, &b1) != 0) << 1;
+        bad |= (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &mv) != 0) << 1;
+        bad |= (ts_ns(&m1) < ts_ns(&m0)) << 2;               /* never backward */
+        bad |= (ts_ns(&m1) - ts_ns(&m0) > 150000000L) << 3;  /* frozen 200ms excluded */
+        bad |= (ts_ns(&b1) - ts_ns(&b0) < 200000000L) << 4;  /* BOOTTIME includes it */
+        bad |= (ts_ns(&mv) < ts_ns(&m1)) << 5;               /* vDSO and syscall agree */
+        bad |= (syscall(SYS_getrandom, r, 16, 0) != 16) << 6;
+        bad |= (write(p[1], r, 16) != 16) << 6;
+        _exit(bad ? 100 + bad : 42);
+    }
+    CHECK(id > 0);
+    snap_mem = 99;
+    f = open("/workspace/snap.txt", O_TRUNC | O_WRONLY);
+    CHECK(f >= 0 && write(f, "after!", 6) == 6 && close(f) == 0);
+    struct timespec nap = {0, 200000000L};
+    CHECK(nanosleep(&nap, NULL) == 0);
+    long c1 = syscall(SYS_ioctl, sc, RK_THAW, id);
+    long c2 = syscall(SYS_ioctl, sc, RK_THAW, id);
+    CHECK(c1 > 0 && c2 > 0 && c1 != c2);
+    int st;
+    CHECK(waitpid(c1, &st, 0) == c1 && WIFEXITED(st));
+    if (WEXITSTATUS(st) != 42) fprintf(stderr, "snapshot clone exit %d\n", WEXITSTATUS(st));
+    CHECK(WEXITSTATUS(st) == 42);
+    CHECK(waitpid(c2, &st, 0) == c2 && WIFEXITED(st) && WEXITSTATUS(st) == 42);
+    unsigned char r1[16], r2[16];
+    CHECK(read(p[0], r1, 16) == 16 && read(p[0], r2, 16) == 16);
+    CHECK(memcmp(r1, r2, 16) != 0); /* CSPRNG re-seeded per thaw */
+    CHECK(snap_mem == 99);          /* parent unaffected by the clones */
+    CHECK(syscall(SYS_ioctl, sc, RK_ROLLBACK, id) == 0);
+    char buf[8] = {0};
+    f = open("/workspace/snap.txt", O_RDONLY);
+    CHECK(f >= 0 && read(f, buf, 8) == 6 && close(f) == 0);
+    CHECK(memcmp(buf, "before", 6) == 0);
+    unsigned long stats[3];
+    CHECK(syscall(SYS_ioctl, sc, RK_STATS, stats) == 0);
+    CHECK(stats[0] > 0 && stats[1] > 0 && stats[2] == 1);
+    printf("[acct] snapshot freeze_ns=%lu thaw_ns=%lu\n", stats[0], stats[1]);
+    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_THAW, id + 1000)) == -ENOENT);
+    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
+    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_DROP, id)) == -ENOENT);
+    close(p[0]);
+    close(p[1]);
+    close(sc);
+    return 0;
+}
+
 int main(void) {
     int fd = open("/workspace/sa.txt", O_CREAT | O_TRUNC | O_RDWR, 0644);
     CHECK(fd >= 0);
@@ -401,6 +477,7 @@ int main(void) {
         CHECK(s.tv_sec > r.tv_sec || (s.tv_sec == r.tv_sec && s.tv_nsec >= r.tv_nsec));
     }
 
+    CHECK(snapshot_accept() == 0);
     printf("syscall_accept: PASS\n");
     return 0;
 }

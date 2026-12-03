@@ -378,7 +378,7 @@ fn load_elf64_shared<I: Image + ?Sized>(
         rand_addr,
     ]);
     // AT_SYSINFO_EHDR: shared vDSO (+ vvar) pages, absent if not built.
-    if let Some(ehdr) = crate::vdso::map_current() {
+    if let Some(ehdr) = crate::vdso::map_current(false) {
         words.extend_from_slice(&[33, ehdr]);
     }
     words.extend_from_slice(&[0, 0]);

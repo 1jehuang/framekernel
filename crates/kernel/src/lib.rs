@@ -792,16 +792,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     // vDSO + vvar clock page (mapped into every exec; AT_SYSINFO_EHDR).
     linux_abi::init_vdso();
     // CLOCK_REALTIME: seed from the CMOS RTC (century register 0x32).
-    match hal::rtc::read(0x32).and_then(|t| {
-        clock::unix_seconds(
-            t.year as i64,
-            t.month as u32,
-            t.day as u32,
-            t.hour as u32,
-            t.min as u32,
-            t.sec as u32,
-        )
-    }) {
+    match linux_abi::rtc_unix_seconds() {
         Some(secs) => {
             linux_abi::seed_realtime(secs * 1_000_000_000);
             kprintln!("[clock] realtime seeded from rtc unix={}", secs);

@@ -9,6 +9,8 @@
  *   24 u32 mult         ns = base_ns + ((tsc - base_tsc) * mult) >> shift
  *   28 u32 shift
  *   32 u64 realtime_off CLOCK_REALTIME - CLOCK_MONOTONIC
+ *   40 u64 mono_syscall nonzero: CLOCK_MONOTONIC* use the syscall (the task's
+ *                       MONOTONIC lags after a snapshot thaw, timens style)
  * Must match kernel::clock::Vvar.
  */
 	.text
@@ -49,14 +51,17 @@ read_ns:
 	.p2align 4
 __vdso_clock_gettime:
 	xor	%r8d, %r8d
+	cmp	$7, %edi		/* CLOCK_BOOTTIME */
+	je	5f
+	cmpq	$0, vvar_page+40(%rip)	/* lagged MONOTONIC: syscall */
+	jne	8f
 	cmp	$1, %edi		/* CLOCK_MONOTONIC */
 	je	5f
 	cmp	$4, %edi		/* CLOCK_MONOTONIC_RAW */
 	je	5f
 	cmp	$6, %edi		/* CLOCK_MONOTONIC_COARSE */
 	je	5f
-	cmp	$7, %edi		/* CLOCK_BOOTTIME */
-	je	5f
+8:
 	inc	%r8d
 	test	%edi, %edi		/* CLOCK_REALTIME */
 	je	5f

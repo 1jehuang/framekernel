@@ -316,6 +316,7 @@ impl CowVfs {
         };
         match path.as_str() {
             "/dev/null" => return pseudo(&[][..]),
+            "/proc/rk/snapshot" => return pseudo(&[][..]),
             "/dev/zero" => return pseudo(&[0u8; 64][..]),
             "/proc/cpuinfo" => {
                 return pseudo(b"processor\t: 0\nvendor_id\t: rust-kernel\n".as_slice());

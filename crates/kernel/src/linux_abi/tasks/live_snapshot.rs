@@ -1,0 +1,178 @@
+//! Live freeze/thaw/fork of a running process (ARCHITECTURE §5.4, phase 1).
+//!
+//! `freeze` captures the calling single-threaded process at its syscall
+//! boundary: register image (including the XSAVE area in `UserRegs`), a CoW
+//! clone of its user PML4 (PTE copy only, frames shared read-only), the VMA
+//! list, brk/mmap cursors, rlimits, signal state, cwd/exe and FD table, plus
+//! an O(1) `VfsSnapshot` of the session namespace. `thaw` spawns a new child
+//! of the caller from a snapshot: a second CoW clone of the frozen PML4 (the
+//! snapshot stays reusable), a fresh pid, and a re-seeded CSPRNG before its
+//! first return to Ring 3. The clone resumes at the frozen syscall with
+//! `rax = 0`, exactly like a fork child.
+//!
+//! The session shares one filesystem namespace (see `tasks.rs`), so file
+//! rollback is a tenant-level `rollback` of that namespace, not per clone.
+
+use super::*;
+
+const EPERM: i64 = 1;
+const ENOENT: i64 = 2;
+const EBUSY: i64 = 16;
+
+/// One frozen process.
+struct LiveSnapshot {
+    /// Template context (fds, signals, cwd, rlimits, cursors, VMAs). Never runs.
+    proc: ProcessContext,
+    regs: UserRegs,
+    /// Owned CoW clone of the frozen user address space.
+    pml4: u64,
+    vfs: crate::vfs::VfsSnapshot,
+    frozen_mono_ns: u64,
+    /// Pid that took the snapshot: only it (or its descendants' thaws) may use it.
+    owner: i64,
+}
+
+static SNAPSHOTS: SpinLock<BTreeMap<u64, LiveSnapshot>> = SpinLock::new(BTreeMap::new());
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// `[acct]` timings: last freeze / thaw cost in ns.
+static LAST_FREEZE_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_THAW_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Upper bound on live snapshots per kernel (each pins a PML4 and frames).
+const MAX_SNAPSHOTS: usize = 64;
+
+/// Freeze the caller. Returns the snapshot id; a thawed clone sees 0.
+pub(in crate::linux_abi) fn freeze() -> SyscallAction {
+    let t0 = now_ns();
+    let mut regs = hal::syscall::current_user_regs();
+    let mut g = CURRENT_PROC.lock();
+    let Some(cur) = g.as_mut() else {
+        return SyscallAction::Return(-ENOSYS);
+    };
+    if !cur.futex_parked.is_empty() || !cur.runnable.is_empty() || cur.task.vfork_parent.is_some() {
+        // Phase 1: a single-threaded task that owns its address space.
+        return SyscallAction::Return(-EINVAL);
+    }
+    let mut snaps = SNAPSHOTS.lock();
+    if snaps.len() >= MAX_SNAPSHOTS {
+        return SyscallAction::Return(-ENOSPC);
+    }
+    let Some(pml4) = paging::clone_user_pml4(paging::active_pml4()) else {
+        return SyscallAction::Return(-ENOMEM);
+    };
+    cur.flush_wbuf();
+    let mut tmpl = spawn_child_context(cur, 0);
+    tmpl.vmas = cur.vmas.clone();
+    regs.rax = 0;
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    snaps.insert(
+        id,
+        LiveSnapshot {
+            proc: tmpl,
+            regs,
+            pml4,
+            vfs: cur.vfs.snapshot(),
+            frozen_mono_ns: t0,
+            owner: cur.pid,
+        },
+    );
+    LAST_FREEZE_NS.store(now_ns().saturating_sub(t0), Ordering::Relaxed);
+    SyscallAction::Return(id as i64)
+}
+
+/// Spawn a runnable child of the caller from snapshot `id`; returns its pid.
+pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
+    let t0 = now_ns();
+    let mut g = CURRENT_PROC.lock();
+    let mut s = SCHED.lock();
+    let Some(cur) = g.as_mut() else {
+        return SyscallAction::Return(-ENOSYS);
+    };
+    ensure_session(cur, &mut s);
+    let snaps = SNAPSHOTS.lock();
+    let Some(snap) = snaps.get(&id) else {
+        return SyscallAction::Return(-ENOENT);
+    };
+    if snap.owner != cur.pid {
+        return SyscallAction::Return(-EPERM);
+    }
+    // Clone the frozen tree: clone_user_pml4 only reads the active root.
+    let active = paging::active_pml4();
+    paging::switch_pml4(snap.pml4);
+    let child_pml4 = paging::clone_user_pml4(snap.pml4);
+    if let Some(c) = child_pml4 {
+        // The clone's MONOTONIC lags: its vDSO must take the syscall.
+        paging::switch_pml4(c);
+        crate::vdso::use_lagged_vvar_current();
+    }
+    paging::switch_pml4(active);
+    let Some(child_pml4) = child_pml4 else {
+        return SyscallAction::Return(-ENOMEM);
+    };
+    let pid = alloc_pid();
+    // Re-seeds the CSPRNG (spawn_child_context) before any Ring 3 return.
+    let mut child = spawn_child_context(&snap.proc, pid);
+    child.vmas = snap.proc.vmas.clone();
+    child.task.parent = cur.pid;
+    child.task.pml4 = child_pml4;
+    child.task.owns_pml4 = true;
+    // Clocks (Linux suspend semantics, timens style): the frozen interval
+    // is excluded from the clone's CLOCK_MONOTONIC, so it resumes at the
+    // value it had at freeze and never goes backward; BOOTTIME and REALTIME
+    // include it. REALTIME is resynced to the RTC if it drifted.
+    child.mono_lag = snap
+        .proc
+        .mono_lag
+        .saturating_add(now_ns().saturating_sub(snap.frozen_mono_ns));
+    super::super::resync_realtime();
+    let regs = snap.regs;
+    drop(snaps);
+    s.parked.insert(pid, Parked { proc: child, regs });
+    s.rq.enqueue((pid, 0));
+    LAST_THAW_NS.store(now_ns().saturating_sub(t0), Ordering::Relaxed);
+    SyscallAction::Return(pid)
+}
+
+/// `[acct]` stats: `[last_freeze_ns, last_thaw_ns, live_snapshots]`.
+pub(in crate::linux_abi) fn stats() -> [u64; 3] {
+    [
+        LAST_FREEZE_NS.load(Ordering::Relaxed),
+        LAST_THAW_NS.load(Ordering::Relaxed),
+        SNAPSHOTS.lock().len() as u64,
+    ]
+}
+
+/// Roll the session namespace back to snapshot `id`'s files.
+pub(in crate::linux_abi) fn rollback_files(id: u64) -> i64 {
+    let mut g = CURRENT_PROC.lock();
+    let Some(cur) = g.as_mut() else {
+        return -ENOSYS;
+    };
+    let snaps = SNAPSHOTS.lock();
+    match snaps.get(&id) {
+        Some(snap) if snap.owner == cur.pid => {
+            cur.wbuf = None;
+            cur.vfs.rollback(&snap.vfs);
+            0
+        }
+        Some(_) => -EPERM,
+        None => -ENOENT,
+    }
+}
+
+/// Free snapshot `id` (its PML4 and every frame no clone still shares).
+pub(in crate::linux_abi) fn drop_snapshot(id: u64, caller: i64) -> i64 {
+    let mut snaps = SNAPSHOTS.lock();
+    match snaps.get(&id) {
+        Some(snap) if snap.owner != caller => return -EPERM,
+        None => return -ENOENT,
+        Some(_) => {}
+    }
+    let mut snap = snaps.remove(&id).expect("checked above");
+    drop(snaps);
+    snap.proc.close_all_fds();
+    if paging::destroy_user_pml4(snap.pml4).is_err() {
+        return -EBUSY;
+    }
+    0
+}

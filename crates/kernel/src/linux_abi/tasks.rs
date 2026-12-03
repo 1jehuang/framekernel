@@ -335,6 +335,17 @@ pub(super) fn user_clock_ns() -> u64 {
     now_ns() + USER_CLOCK_OFFSET
 }
 
+/// `mono_lag` of the current process (0 if none). Must not be called with
+/// `CURRENT_PROC` held.
+pub(super) fn current_mono_lag() -> u64 {
+    CURRENT_PROC.lock().as_ref().map_or(0, |p| p.mono_lag)
+}
+
+mod live_snapshot;
+pub(super) use live_snapshot::{
+    drop_snapshot, freeze, rollback_files, stats as snapshot_stats, thaw,
+};
+
 pub(super) fn user_to_sched(t: Timeout) -> Timeout {
     match t {
         Timeout::At(d) => Timeout::At(d.saturating_sub(USER_CLOCK_OFFSET)),
@@ -382,7 +393,14 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
         proc.task.wait_deadline = None;
         return FutexWait::Act(SyscallAction::Return(-EAGAIN));
     }
+    let lag = proc.mono_lag;
     let fresh = || {
+        // Absolute BITSET deadlines are on the caller's (lagged) MONOTONIC.
+        let ts = if args.a2 & 0x7f == timedwait::FUTEX_WAIT_BITSET {
+            ts.map(|t| t.saturating_add(lag))
+        } else {
+            ts
+        };
         let t = timedwait::futex_timeout(args.a2, user_clock_ns(), ts);
         user_to_sched(t)
     };
@@ -547,6 +565,7 @@ fn spawn_child_context(parent: &ProcessContext, pid: i64) -> ProcessContext {
     child.rlimits = parent.rlimits;
     child.sigact = parent.sigact.clone();
     child.sig_blocked = parent.sig_blocked;
+    child.mono_lag = parent.mono_lag;
     child.rng.reseed_on_fork();
     child.task.parent = parent.pid;
     child
@@ -588,6 +607,11 @@ pub(super) fn exec_replace(
     new.task.parent = old.task.parent;
     new.rlimits = old.rlimits;
     new.real_timer = old.real_timer;
+    new.mono_lag = old.mono_lag;
+    if new.mono_lag != 0 {
+        // `pml4` is active: keep the lagged MONOTONIC across exec (timens).
+        crate::vdso::use_lagged_vvar_current();
+    }
     new.task.pml4 = pml4;
     new.task.owns_pml4 = true;
     new.task.loaded = Some(loaded);

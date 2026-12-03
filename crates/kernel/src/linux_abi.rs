@@ -323,6 +323,11 @@ pub struct ProcessContext {
     /// `write`/`pwrite64` append in amortized O(1) instead of re-copying the
     /// whole file per call. Flushed into the VFS before any other syscall.
     wbuf: Option<(String, FileData)>,
+    /// Time-namespace style `CLOCK_MONOTONIC` lag (ns): the interval a
+    /// thawed snapshot clone spent frozen, excluded from MONOTONIC but not
+    /// from BOOTTIME/REALTIME (Linux suspend semantics). Inherited by fork
+    /// and exec. Nonzero tasks read clocks via the syscall (vDSO fallback).
+    pub(crate) mono_lag: u64,
 }
 
 impl ProcessContext {
@@ -547,6 +552,7 @@ impl ProcessContext {
             sig_tkill: 0,
             thread_pending: 0,
             real_timer: crate::timedwait::RealTimer::default(),
+            mono_lag: 0,
         }
     }
 
@@ -1732,7 +1738,16 @@ impl ProcessContext {
         };
         let ns = match base {
             crate::clock::Base::Real => realtime_ns(),
-            crate::clock::Base::Mono | crate::clock::Base::Cpu => mono_ns(),
+            crate::clock::Base::Mono
+                if matches!(
+                    clk,
+                    crate::clock::CLOCK_BOOTTIME | crate::clock::CLOCK_BOOTTIME_ALARM
+                ) =>
+            {
+                mono_ns()
+            }
+            crate::clock::Base::Mono => mono_ns().saturating_sub(self.mono_lag),
+            crate::clock::Base::Cpu => mono_ns(),
         };
         self.copy_out(tp_ptr, &crate::clock::timespec(ns))
             .map(|()| 0)
@@ -3260,6 +3275,11 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     if args.nr == SYS_VFORK || (args.nr == SYS_CLONE && args.a1 == CLONE_VFORK_VM_SIGCHLD) {
         return tasks::vfork_process(if args.nr == SYS_CLONE { args.a2 } else { 0 });
     }
+    if args.nr == SYS_IOCTL && (RK_SNAP_FREEZE..=RK_SNAP_STATS).contains(&args.a2) {
+        if let Some(action) = snapshot_ioctl(&args) {
+            return action;
+        }
+    }
     if let Some(action) = blocking_preamble(&args) {
         return action;
     }
@@ -3480,6 +3500,12 @@ fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
                 && flags & crate::timedwait::TIMER_ABSTIME != 0
             {
                 ns.saturating_sub(crate::clock::realtime_offset_ns())
+            } else if flags & crate::timedwait::TIMER_ABSTIME != 0
+                && args.nr == SYS_CLOCK_NANOSLEEP
+                && args.a1 == crate::clock::CLOCK_MONOTONIC
+            {
+                // The caller's MONOTONIC lags the shared timeline by mono_lag.
+                ns.saturating_add(tasks::current_mono_lag())
             } else {
                 ns
             };
@@ -4133,6 +4159,77 @@ fn mono_ns() -> u64 {
 pub(crate) fn seed_realtime(unix_ns: u64) {
     crate::clock::set_realtime(unix_ns, tasks::user_clock_ns());
     crate::vdso::publish(tasks::USER_CLOCK_OFFSET);
+}
+
+/// Control file for live snapshots (ARCHITECTURE §5.4, phase 1).
+pub(crate) const SNAPSHOT_CTL: &str = "/proc/rk/snapshot";
+/// `ioctl`s on [`SNAPSHOT_CTL`] (`'R' 'K'` + op). FREEZE returns the snapshot
+/// id (0 in thawed clones); THAW(id) the clone pid; ROLLBACK(id) resets the
+/// session namespace; DROP(id) frees it; STATS writes `u64[3]`
+/// `{last_freeze_ns, last_thaw_ns, live}` to `arg`.
+const RK_SNAP_FREEZE: u64 = 0x524b_0001;
+const RK_SNAP_THAW: u64 = 0x524b_0002;
+const RK_SNAP_ROLLBACK: u64 = 0x524b_0003;
+const RK_SNAP_DROP: u64 = 0x524b_0004;
+const RK_SNAP_STATS: u64 = 0x524b_0005;
+
+/// Snapshot `ioctl`s, handled before `CURRENT_PROC` is taken for dispatch.
+/// `None`: `fd` is not the control file (normal `ioctl` path, `ENOTTY`).
+fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
+    let pid = {
+        let g = CURRENT_PROC.lock();
+        let p = g.as_ref()?;
+        match p.fds.get(args.a1 as usize).and_then(Option::as_ref) {
+            Some(FdEntry::File { path, .. }) if path == SNAPSHOT_CTL => p.pid,
+            _ => return None,
+        }
+    };
+    Some(match args.a2 {
+        RK_SNAP_FREEZE => tasks::freeze(),
+        RK_SNAP_THAW => tasks::thaw(args.a3),
+        RK_SNAP_ROLLBACK => SyscallAction::Return(tasks::rollback_files(args.a3)),
+        RK_SNAP_DROP => SyscallAction::Return(tasks::drop_snapshot(args.a3, pid)),
+        _ => {
+            let mut out = [0u8; 24];
+            for (i, v) in tasks::snapshot_stats().into_iter().enumerate() {
+                out[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            SyscallAction::Return(match copy_out_current(args.a3, &out) {
+                Ok(()) => 0,
+                Err(e) => e,
+            })
+        }
+    })
+}
+
+/// Read the CMOS RTC as Unix seconds (`None` if absent or invalid).
+pub(crate) fn rtc_unix_seconds() -> Option<u64> {
+    hal::rtc::read(0x32).and_then(|t| {
+        crate::clock::unix_seconds(
+            t.year as i64,
+            t.month as u32,
+            t.day as u32,
+            t.hour as u32,
+            t.min as u32,
+            t.sec as u32,
+        )
+    })
+}
+
+/// Thaw resync: step `CLOCK_REALTIME` to the RTC only when it disagrees by
+/// more than the RTC's 1 s resolution (a snapshot moved hosts or the host
+/// clock was stepped); otherwise keep the finer TSC-derived wall clock so
+/// REALTIME never jitters backward on a same-host thaw. Returns whether it stepped.
+pub(crate) fn resync_realtime() -> bool {
+    let Some(secs) = rtc_unix_seconds() else {
+        return false;
+    };
+    let rtc_ns = secs.saturating_mul(1_000_000_000);
+    if realtime_ns().abs_diff(rtc_ns) <= 2_000_000_000 {
+        return false;
+    }
+    seed_realtime(rtc_ns);
+    true
 }
 
 /// Build the vDSO pages (once, before the first exec maps them).
