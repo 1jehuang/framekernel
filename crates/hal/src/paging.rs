@@ -3384,23 +3384,26 @@ mod mapping_proofs {
         kani::assume(init.0 & FLAG_WRITABLE == 0);
         kani::assume(map_4k_soft_in(&mut m, ROOT, va, frame, init, FLAG_SHARED).is_ok());
         let flags = PageFlags(kani::any());
-        let before = lookup_in(&m, ROOT, va).unwrap();
+        let before = leaf_entry_in(&m, ROOT, va).unwrap();
         let Some(r) = protect_page_in(&mut m, ROOT, va, flags) else {
-            // Refused flags leave the mapping exactly as it was.
-            let t = lookup_in(&m, ROOT, va).unwrap();
-            assert_eq!((t.phys, t.writable), (before.phys, before.writable));
-            assert!(!t.writable);
+            // Refused flags leave the leaf exactly as it was.
+            assert_eq!(leaf_entry_in(&m, ROOT, va), Some(before));
             return;
         };
         assert_eq!(r.0, va);
         assert!(r.1 & FLAG_SHARED != 0);
-        match lookup_in(&m, ROOT, va) {
-            Some(t) => {
-                assert!(!t.writable, "shared leaf became writable");
-                assert_eq!(t.phys, frame);
+        // Leaves may be PROT_NONE (non-present, invisible to `lookup_in`):
+        // check the raw leaf, which must never carry hardware W.
+        match leaf_entry_in(&m, ROOT, va) {
+            Some(e) => {
+                assert!(e & FLAG_WRITABLE == 0, "shared leaf became writable");
+                assert_eq!(e & ADDR, frame);
                 assert!(!r.2);
             }
             None => assert!(r.2 && flags.0 & FLAG_WRITABLE != 0),
+        }
+        if let Some(t) = lookup_in(&m, ROOT, va) {
+            assert!(!t.writable);
         }
     }
 
