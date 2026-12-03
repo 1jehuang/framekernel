@@ -850,8 +850,28 @@ struct FreeBlock {
 /// Requests at least this large are placed top-down to limit fragmentation.
 const LARGE_ALLOC_BYTES: usize = 64 * 1024;
 
+/// Small requests (size and alignment rounded up to a power of two, 16 B to
+/// 4 KiB) are served from per-class LIFO bins in O(1). Without them every
+/// alloc/free walked the address-ordered free list, which on large heaps cost
+/// tens of thousands of cycles per call (e.g. ~90k per mprotect VMA rebuild).
+const SMALL_CLASSES: usize = 9;
+const SMALL_MAX: usize = 16 << (SMALL_CLASSES - 1);
+/// Bytes carved from the free list per bin refill.
+const BIN_REFILL_BYTES: usize = 16 * 1024;
+
+/// Bin index for `layout`, or `None` for large requests.
+fn small_class(layout: Layout) -> Option<usize> {
+    let s = layout.size().max(layout.align()).max(16);
+    if s > SMALL_MAX {
+        return None;
+    }
+    Some(s.next_power_of_two().trailing_zeros() as usize - 4)
+}
+
 struct FreeListHeap {
     head: Option<NonNull<FreeBlock>>,
+    /// Per-class singly linked free blocks (next pointer in the first word).
+    bins: [usize; SMALL_CLASSES],
 }
 
 // SAFETY: Access is serialized by `SpinLock<FreeListHeap>`.
@@ -859,7 +879,10 @@ unsafe impl Send for FreeListHeap {}
 
 impl FreeListHeap {
     const fn empty() -> Self {
-        Self { head: None }
+        Self {
+            head: None,
+            bins: [0; SMALL_CLASSES],
+        }
     }
 
     /// # Safety
@@ -884,6 +907,46 @@ impl FreeListHeap {
     }
 
     fn alloc(&mut self, layout: Layout) -> *mut u8 {
+        if let Some(c) = small_class(layout) {
+            return self.alloc_small(c);
+        }
+        self.alloc_list(layout)
+    }
+
+    fn alloc_small(&mut self, c: usize) -> *mut u8 {
+        if self.bins[c] == 0 {
+            let cls = 16usize << c;
+            let bytes = BIN_REFILL_BYTES.max(cls);
+            let Ok(chunk_layout) = Layout::from_size_align(bytes, cls) else {
+                return ptr::null_mut();
+            };
+            let chunk = self.alloc_list(chunk_layout) as usize;
+            if chunk == 0 {
+                return ptr::null_mut();
+            }
+            let mut off = bytes;
+            while off >= cls {
+                off -= cls;
+                // SAFETY: `chunk+off` is a fresh, exclusively owned, `cls`-aligned
+                // block of `cls >= 16` bytes inside the chunk just allocated.
+                unsafe { self.push_bin(c, chunk + off) };
+            }
+        }
+        let b = self.bins[c];
+        // SAFETY: bin entries are owned free blocks whose first word links the bin.
+        self.bins[c] = unsafe { (b as *const usize).read() };
+        b as *mut u8
+    }
+
+    /// # Safety
+    /// `addr` is an unused, exclusively owned block of class `c`.
+    unsafe fn push_bin(&mut self, c: usize, addr: usize) {
+        // SAFETY: caller guarantees ownership; blocks are >= 16 B and aligned.
+        unsafe { (addr as *mut usize).write(self.bins[c]) };
+        self.bins[c] = addr;
+    }
+
+    fn alloc_list(&mut self, layout: Layout) -> *mut u8 {
         let min_size = core::mem::size_of::<FreeBlock>();
         let min_align = core::mem::align_of::<FreeBlock>();
         let size = layout.size().max(min_size);
@@ -1016,6 +1079,11 @@ impl FreeListHeap {
     /// # Safety
     /// `ptr` must have been returned by `self.alloc(layout)` and not yet freed.
     unsafe fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {
+        if let Some(c) = small_class(layout) {
+            // SAFETY: `ptr` came from `alloc_small(c)` (same layout => same class).
+            unsafe { self.push_bin(c, ptr as usize) };
+            return;
+        }
         let min_size = core::mem::size_of::<FreeBlock>();
         let size = layout.size().max(min_size);
         // SAFETY: Freed region is at least `size_of::<FreeBlock>()` and aligned.
@@ -1355,6 +1423,45 @@ mod tests {
         assert!(!page_overlaps_range(e, s, e));
         assert!(!page_overlaps_range(u64::MAX, s, e));
         assert!(!page_overlaps_range(s, 0, 0));
+    }
+
+    #[test]
+    fn small_bins_are_aligned_disjoint_and_reused() {
+        let mut backing = vec![0u8; 1024 * 1024];
+        let heap = LockedHeap::empty();
+        // SAFETY: `backing` is exclusively owned for the duration of this test.
+        unsafe {
+            heap.init(backing.as_mut_ptr() as usize, backing.len());
+            let mut live: Vec<(usize, Layout)> = Vec::new();
+            for (i, (size, align)) in [
+                (1, 1),
+                (24, 8),
+                (100, 4),
+                (64, 64),
+                (3000, 16),
+                (4096, 4096),
+                (17, 32),
+            ]
+            .iter()
+            .cycle()
+            .take(300)
+            .enumerate()
+            {
+                let l = Layout::from_size_align(*size, *align).unwrap();
+                let p = heap.alloc(l) as usize;
+                assert!(p != 0 && p % align == 0, "alloc {i}");
+                for &(q, ql) in &live {
+                    assert!(p + size <= q || q + ql.size() <= p, "overlap");
+                }
+                live.push((p, l));
+            }
+            let (p, l) = live.pop().unwrap();
+            heap.dealloc(p as *mut u8, l);
+            assert_eq!(heap.alloc(l) as usize, p, "LIFO reuse");
+            for (p, l) in live {
+                heap.dealloc(p as *mut u8, l);
+            }
+        }
     }
 
     #[test]
