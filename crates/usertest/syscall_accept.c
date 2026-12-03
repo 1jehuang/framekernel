@@ -924,10 +924,38 @@ int main(void) {
         CHECK(mprotect(g, 12288, PROT_READ | PROT_WRITE) == 0);
         CHECK(read(pfd[0], g + 4096, 11) == 11 && memcmp(g + 4096, "protnone-ok", 11) == 0);
         CHECK(g[0] == 0);
-        /* mprotect(PROT_NONE) on a still-untouched page also denies access.
-         * (Already-present pages stay readable: see P0-VERIFICATION P0.4.) */
+        /* mprotect(PROT_NONE) on a still-untouched page also denies access. */
         CHECK(mprotect(g + 8192, 4096, PROT_NONE) == 0);
         CHECK(raw_err(write(pfd[1], g + 8192, 1)) == -EFAULT);
+        /* ...and on an already-present page: no user access, no usercopy in
+         * either direction, data kept (also across fork) for mprotect back. */
+        CHECK(mprotect(g + 4096, 4096, PROT_NONE) == 0);
+        CHECK(raw_err(write(pfd[1], g + 4096, 11)) == -EFAULT);
+        CHECK(write(pfd[1], "overwrite!!", 11) == 11);
+        CHECK(raw_err(read(pfd[0], g + 4096, 11)) == -EFAULT);
+        for (int k = 0; k < 3; k++) {
+            pid_t c = fork();
+            if (c == 0) {
+                if (k == 0) (void)*(volatile unsigned char *)(g + 4096);
+                else if (k == 1) *(volatile unsigned char *)(g + 4096) = 1;
+                else
+                    _exit(mprotect(g + 4096, 4096, PROT_READ) == 0 &&
+                                  memcmp(g + 4096, "protnone-ok", 11) == 0
+                              ? 0
+                              : 9);
+                _exit(7);
+            }
+            int st;
+            CHECK(waitpid(c, &st, 0) == c);
+            if (k < 2)
+                CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV);
+            else
+                CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        }
+        CHECK(mprotect(g + 4096, 4096, PROT_READ | PROT_WRITE) == 0);
+        CHECK(memcmp(g + 4096, "protnone-ok", 11) == 0);
+        char drain[11];
+        CHECK(read(pfd[0], drain, 11) == 11);
         close(pfd[0]);
         close(pfd[1]);
         CHECK(munmap(g, 12288) == 0);

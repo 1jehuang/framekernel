@@ -1877,14 +1877,14 @@ impl ProcessContext {
         };
         let start = addr & !(PAGE_SIZE - 1);
         let end = (addr.saturating_add(len).saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
-        // PROT_NONE: present leaves keep their frame but become read-only
-        // (there is no non-present-with-frame PTE encoding yet). Never pass
-        // flags without FLAG_USER: that would install a supervisor leaf.
+        // PROT_NONE: present leaves become non-present `USER_NONE` leaves that
+        // keep their frame (data survives a later mprotect back), so every
+        // user access and usercopy faults.
         paging::protect_range(
             start,
             (end - start) / PAGE_SIZE,
             if prot == 0 {
-                PageFlags::USER_RO
+                PageFlags::USER_NONE
             } else {
                 new_flags
             },

@@ -83,13 +83,12 @@ fn flags_of(prot: u64) -> PageFlags {
     }
 }
 
-/// Leaf flags for a captured page. A PROT_NONE VMA can still hold pages that
-/// were present before mprotect(PROT_NONE); the live kernel keeps those
-/// USER_RO (known P0.4 gap), and restore mirrors that rather than mapping a
-/// supervisor leaf (which the mapper refuses in the user half).
+/// Leaf flags for a captured page. Pages of a PROT_NONE VMA (present before
+/// mprotect(PROT_NONE)) restore as non-present `USER_NONE` leaves that keep
+/// their data, exactly like the live kernel.
 fn leaf_flags_of(prot: u64) -> PageFlags {
     match prot {
-        PROT_NONE => PageFlags::USER_RO,
+        PROT_NONE => PageFlags::USER_NONE,
         p => flags_of(p),
     }
 }
@@ -630,7 +629,13 @@ fn export_space(p: &ProcessContext, pml4: u64) -> Result<(Vec<VmaRecordT>, PageM
     if result.is_ok() {
         for &(va, f) in &resident {
             paint.paint(va, va + PAGE_SIZE, prot_of(f));
-            if let Err(e) = uaccess::copy_from_user(va, &mut buf) {
+            let read = if f.0 & paging::FLAG_PRESENT == 0 {
+                // PROT_NONE leaf: usercopy faults by design; read its frame.
+                paging::read_prot_none_page(va, &mut buf).map_err(|_| -EFAULT)
+            } else {
+                uaccess::copy_from_user(va, &mut buf)
+            };
+            if let Err(e) = read {
                 result = Err(e);
                 break;
             }

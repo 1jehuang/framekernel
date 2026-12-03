@@ -10,6 +10,19 @@ pub const FLAG_NO_EXECUTE: u64 = 1 << 63;
 /// Software (AVL) bit: leaf frame is owned by a cross-address-space cache, not
 /// by this page table. Teardown and `unmap_owned_4k` never free such frames.
 pub const FLAG_SHARED: u64 = 1 << 9;
+/// Software (AVL) bit: a user leaf made inaccessible by `mprotect(PROT_NONE)`.
+/// The hardware Present bit is clear (every user and kernel access faults and
+/// `lookup_in` reports no translation, so usercopy returns EFAULT), but the
+/// entry keeps its frame, which this table still owns: teardown, unmap, move,
+/// fork and re-protect treat it as a live leaf. Never set on table entries.
+pub const FLAG_PROT_NONE: u64 = 1 << 10;
+
+/// A live 4 KiB leaf: hardware-present, or a PROT_NONE leaf holding a frame.
+/// Only meaningful for level-1 entries (tables never carry `FLAG_PROT_NONE`).
+#[inline]
+pub const fn leaf_live(e: u64) -> bool {
+    e & (FLAG_PRESENT | FLAG_PROT_NONE) != 0
+}
 
 /// Page mapping flags with explicit W^X check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +34,8 @@ impl PageFlags {
     pub const USER_RX: Self = Self(FLAG_PRESENT | FLAG_USER);
     pub const USER_RW: Self = Self(FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE);
     pub const USER_RO: Self = Self(FLAG_PRESENT | FLAG_USER | FLAG_NO_EXECUTE);
+    /// PROT_NONE leaf: not present to the MMU, frame retained.
+    pub const USER_NONE: Self = Self(FLAG_PROT_NONE | FLAG_USER | FLAG_NO_EXECUTE);
 
     /// Returns true if both writable and executable (violates W^X).
     #[inline]
@@ -41,6 +56,13 @@ fn checked_leaf_4k(vaddr: u64, frame: u64, flags: PageFlags) -> Result<u64, &'st
     }
     if frame == 0 || frame & ADDRESS != frame {
         return Err("invalid 4K physical address encoding");
+    }
+    if flags == PageFlags::USER_NONE {
+        // The only admitted non-present leaf: exactly PROT_NONE|USER|NX.
+        if !crate::uaccess::is_valid_user_range(vaddr, 4096) {
+            return Err("user mapping outside supported user range");
+        }
+        return Ok(frame | flags.0);
     }
     if flags.0 & !SUPPORTED != 0 || flags.is_wx_violation() {
         return Err("unsupported or W^X-violating 4K flags");
@@ -342,7 +364,7 @@ mod x86_64 {
         core::sync::atomic::AtomicU64::new(0);
 
     fn release_leaf(entry: u64) {
-        if entry & FLAG_PRESENT == 0 {
+        if !leaf_live(entry) {
             return;
         }
         if entry & FLAG_SHARED == 0 {
@@ -473,7 +495,12 @@ mod x86_64 {
                         .add(i)
                         .read_volatile()
                 };
-                if e & FLAG_PRESENT == 0 {
+                let live = if level == 1 {
+                    leaf_live(e)
+                } else {
+                    e & FLAG_PRESENT != 0
+                };
+                if !live {
                     continue;
                 }
                 if level > 1 && e & FLAG_HUGE == 0 {
@@ -594,8 +621,8 @@ mod x86_64 {
                 Ok(None) => {}
                 Ok(Some(prev)) => {
                     moved += 1;
-                    if prev & FLAG_PRESENT != 0 {
-                        if flush_tlb(dst) {
+                    if leaf_live(prev) {
+                        if prev & FLAG_PRESENT == 0 || flush_tlb(dst) {
                             release_leaf(prev);
                         } else {
                             // Another CPU may still reach it: leak, but count.
@@ -685,9 +712,35 @@ mod x86_64 {
     }
 
     pub fn for_each_user_page(f: &mut dyn FnMut(u64, PageFlags)) -> Result<(), &'static str> {
-        const KEEP: u64 = FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE;
+        const KEEP: u64 =
+            FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE | FLAG_PROT_NONE;
         walk::for_each_user_leaf_in(&ActiveTables, read_cr3(), &mut |va, e| {
             f(va, PageFlags(e & KEEP))
+        })
+    }
+
+    /// Read the frame behind a PROT_NONE user leaf of the active address
+    /// space (snapshot capture: usercopy correctly faults on it). Runs pinned
+    /// so a concurrent unmap's shootdown cannot free the frame mid-read.
+    pub fn read_prot_none_page(va: u64, buf: &mut [u8; 4096]) -> Result<(), &'static str> {
+        crate::tlb::pinned_usercopy(|| {
+            let e = walk::leaf_entry_in(&ActiveTables, read_cr3(), va).ok_or("no leaf")?;
+            if e & (FLAG_PRESENT | FLAG_PROT_NONE | FLAG_USER) != FLAG_PROT_NONE | FLAG_USER {
+                return Err("not a PROT_NONE user leaf");
+            }
+            // SAFETY: `e` is a live leaf of the active user table, so its frame
+            // is an allocated 4 KiB frame owned (or shared-referenced) by this
+            // address space. Interrupts are off and this CPU is pinned, so no
+            // unmap can complete its shootdown and free it before the copy
+            // ends. The kernel direct map covers all RAM.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    crate::phys::ptr::<u8>(e & ADDR_MASK) as *const u8,
+                    buf.as_mut_ptr(),
+                    4096,
+                );
+            }
+            Ok(())
         })
     }
 
@@ -1014,7 +1067,19 @@ pub fn translate(vaddr: u64) -> Option<u64> {
     }
 }
 
-/// Visit every present 4 KiB user page of the active address space in
+/// Contents of a PROT_NONE user leaf in the active address space.
+pub fn read_prot_none_page(va: u64, buf: &mut [u8; 4096]) -> Result<(), &'static str> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::read_prot_none_page(va, buf);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (va, buf);
+        Err("paging unavailable on hosted targets")
+    }
+}
+
+/// Visit every live 4 KiB user leaf (present, or PROT_NONE with
+/// `FLAG_PROT_NONE` in the flags) of the active address space in
 /// ascending order with its effective leaf flags (present/writable/user/NX).
 /// Used to serialize a snapshot's address space (switch to it first).
 pub fn for_each_user_page(f: &mut dyn FnMut(u64, PageFlags)) -> Result<(), &'static str> {
@@ -1141,7 +1206,7 @@ pub(crate) mod walk {
         let p1 = next_or_alloc(m, p2, p2_index(vaddr), user_bit)?;
         let old = m.read(p1, p1_index(vaddr));
         m.write(p1, p1_index(vaddr), leaf);
-        Ok(if old & FLAG_PRESENT != 0 { old } else { 0 })
+        Ok(if leaf_live(old) { old } else { 0 })
     }
 
     /// Allocate any missing intermediate tables (user-accessible) down to the
@@ -1172,7 +1237,8 @@ pub(crate) mod walk {
         src: u64,
         dst: u64,
     ) -> Result<Option<u64>, &'static str> {
-        const KEEP: u64 = FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE;
+        const KEEP: u64 =
+            FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE | FLAG_PROT_NONE;
         if src == dst {
             return Err("move onto itself");
         }
@@ -1186,7 +1252,7 @@ pub(crate) mod walk {
     }
 
     /// The present 4 KiB leaf entry mapping `vaddr`, if any (no mutation).
-    fn leaf_entry_in<M: TableMemory>(m: &M, root: u64, vaddr: u64) -> Option<u64> {
+    pub(crate) fn leaf_entry_in<M: TableMemory>(m: &M, root: u64, vaddr: u64) -> Option<u64> {
         if !is_canonical_address(vaddr) || vaddr & 4095 != 0 {
             return None;
         }
@@ -1199,7 +1265,7 @@ pub(crate) mod walk {
             table = e & ADDR;
         }
         let e1 = m.read(table, p1_index(vaddr));
-        (e1 & FLAG_PRESENT != 0).then_some(e1)
+        leaf_live(e1).then_some(e1)
     }
 
     /// One page of `protect_range`: rewrite a present 4 KiB leaf's protection
@@ -1368,7 +1434,7 @@ pub(crate) mod walk {
             table = e & ADDR;
         }
         let e1 = m.read(table, p1_index(vaddr));
-        if e1 & FLAG_PRESENT == 0 {
+        if !leaf_live(e1) {
             return None;
         }
         m.write(table, p1_index(vaddr), 0);
@@ -1448,7 +1514,12 @@ pub(crate) mod walk {
             let shift = 12 + 9 * (level as u64 - 1);
             for i in 0..n {
                 let e = m.read(table, i);
-                if e & (FLAG_PRESENT | FLAG_USER) != FLAG_PRESENT | FLAG_USER {
+                let live = if level == 1 {
+                    leaf_live(e)
+                } else {
+                    e & FLAG_PRESENT != 0
+                };
+                if !live || e & FLAG_USER == 0 {
                     continue;
                 }
                 let va = base | ((i as u64) << shift);
@@ -1571,7 +1642,12 @@ mod fork_tree {
                 if level == 4 && e & FLAG_USER == 0 {
                     continue;
                 }
-                if e & FLAG_PRESENT == 0 {
+                let live = if level == 1 {
+                    leaf_live(e)
+                } else {
+                    e & FLAG_PRESENT != 0
+                };
+                if !live {
                     continue;
                 }
                 if level == 1 && is_shared_ro_leaf(e) {
@@ -1592,7 +1668,12 @@ mod fork_tree {
         let indices = if level == 4 { 0..2 } else { 0..512 };
         for i in indices {
             let e = m.entry(src, i);
-            if e & FLAG_PRESENT == 0 || (level == 4 && e & FLAG_USER == 0) {
+            let live = if level == 1 {
+                leaf_live(e)
+            } else {
+                e & FLAG_PRESENT != 0
+            };
+            if !live || (level == 4 && e & FLAG_USER == 0) {
                 continue;
             }
             if e & FLAG_USER == 0
@@ -1915,6 +1996,45 @@ mod tests {
     }
 
     #[test]
+    fn prot_none_leaf_keeps_frame_but_is_not_translated() {
+        use walk::TableMemory;
+        let mut m = Tables::default();
+        let root = m.alloc_table().unwrap();
+        let (va, pa) = (0x40_0000u64, 0x30_0000u64);
+        walk::map_4k_soft_in(&mut m, root, va, pa, PageFlags::USER_RW, 0).unwrap();
+        let (_, old, broken) =
+            walk::protect_page_in(&mut m, root, va, PageFlags::USER_NONE).unwrap();
+        assert!(!broken && old & FLAG_PRESENT != 0);
+        // MMU view: no translation, so usercopy and user access fault.
+        assert_eq!(walk::translate_in(&m, root, va), None);
+        assert!(walk::lookup_in(&m, root, va).is_none());
+        // Ownership view: the frame is still held by the leaf.
+        let e = walk::leaf_entry_in(&m, root, va).unwrap();
+        assert_eq!(e & 0x000f_ffff_ffff_f000, pa);
+        assert_eq!(e & !0x000f_ffff_ffff_f000, PageFlags::USER_NONE.0);
+        let mut seen = std::vec::Vec::new();
+        walk::for_each_user_leaf_in(&m, root, &mut |v, e| seen.push((v, e))).unwrap();
+        assert_eq!(seen, [(va, pa | PageFlags::USER_NONE.0)]);
+        // Re-protect restores the same frame and data.
+        walk::protect_page_in(&mut m, root, va, PageFlags::USER_RW).unwrap();
+        assert_eq!(walk::translate_in(&m, root, va), Some(pa));
+        walk::protect_page_in(&mut m, root, va, PageFlags::USER_NONE).unwrap();
+        // Unmap returns the frame for release.
+        assert_eq!(walk::unmap_4k_in(&mut m, root, va), Some(pa));
+        assert_eq!(walk::leaf_entry_in(&m, root, va), None);
+        // Only the exact encoding is admitted, and never in the kernel half.
+        for bad in [
+            PageFlags::USER_NONE.0 | FLAG_PRESENT,
+            PageFlags::USER_NONE.0 | FLAG_WRITABLE,
+            FLAG_PROT_NONE | FLAG_NO_EXECUTE,
+            FLAG_PROT_NONE | FLAG_USER,
+        ] {
+            assert!(checked_leaf_4k(va, pa, PageFlags(bad)).is_err());
+        }
+        assert!(checked_leaf_4k(0xffff_8000_0000_0000, pa, PageFlags::USER_NONE).is_err());
+    }
+
+    #[test]
     fn user_leaf_walk_is_ordered_and_skips_supervisor() {
         use walk::TableMemory;
         let mut m = Tables::default();
@@ -2147,7 +2267,13 @@ mod tests {
             assert!(checked_leaf_4k(addr, frame, PageFlags::USER_RW).is_err());
         }
         assert!(checked_leaf_4k(0xffff_8000_0000_0000, frame, PageFlags::KERNEL_RW).is_ok());
-        for addr in [0, 0x1000, va, crate::uaccess::USER_MAX, 0x0000_7fff_ffff_f000] {
+        for addr in [
+            0,
+            0x1000,
+            va,
+            crate::uaccess::USER_MAX,
+            0x0000_7fff_ffff_f000,
+        ] {
             assert!(checked_leaf_4k(addr, frame, PageFlags::KERNEL_RW).is_err());
             assert!(checked_leaf_4k(addr, frame, PageFlags::KERNEL_RO).is_err());
         }
@@ -2438,11 +2564,25 @@ mod mapping_proofs {
         } else {
             va >= 0x0000_8000_0000_0000
         };
-        let expected = canonical && va % 4096 == 0 && valid_pa && known_flags && wx_ok && user_ok;
+        // The single non-present leaf: exactly PROT_NONE|USER|NX in user range.
+        let prot_none = bits == PageFlags::USER_NONE.0;
+        let expected = canonical
+            && va % 4096 == 0
+            && valid_pa
+            && if prot_none {
+                in_user_range
+            } else {
+                known_flags && wx_ok && user_ok
+            };
         let result = checked_leaf_4k(va, pa, PageFlags(bits));
         assert_eq!(result.is_ok(), expected);
         if let Ok(leaf) = result {
-            assert_eq!(leaf, pa | bits | FLAG_PRESENT);
+            if prot_none {
+                assert_eq!(leaf, pa | bits);
+                assert!(leaf & FLAG_PRESENT == 0 && leaf & FLAG_WRITABLE == 0);
+            } else {
+                assert_eq!(leaf, pa | bits | FLAG_PRESENT);
+            }
         }
     }
 
@@ -2453,9 +2593,13 @@ mod mapping_proofs {
         let flags = PageFlags(kani::any());
         if let Ok(leaf) = checked_leaf_4k(va, pa, flags) {
             assert_eq!(leaf & 0x000f_ffff_ffff_f000, pa);
-            assert_eq!(leaf & 7, flags.0 & 7 | FLAG_PRESENT);
-            assert_eq!(leaf & FLAG_NO_EXECUTE, flags.0 & FLAG_NO_EXECUTE);
-            assert_eq!(leaf & !(0x000f_ffff_ffff_f000 | 7 | FLAG_NO_EXECUTE), 0);
+            if flags == PageFlags::USER_NONE {
+                assert_eq!(leaf, pa | PageFlags::USER_NONE.0);
+            } else {
+                assert_eq!(leaf & 7, flags.0 & 7 | FLAG_PRESENT);
+                assert_eq!(leaf & FLAG_NO_EXECUTE, flags.0 & FLAG_NO_EXECUTE);
+                assert_eq!(leaf & !(0x000f_ffff_ffff_f000 | 7 | FLAG_NO_EXECUTE), 0);
+            }
         }
     }
 }
