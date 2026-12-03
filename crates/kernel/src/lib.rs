@@ -345,6 +345,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     hal::trap::init();
     hal::trap::set_page_fault_handler(linux_abi::handle_page_fault);
     hal::trap::set_user_fault_exit_code(linux_abi::SIGSEGV_STATUS);
+    hal::syscall::set_user_fault_hook(Some(linux_abi::user_fault_hook));
     let bp_count = hal::trap::trigger_breakpoint_selftest();
     assert_eq!(bp_count, 1, "expected #BP handler to run once");
 
@@ -1263,6 +1264,24 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     kprintln!("[rust-kernel] preemption acceptance: {n} Ring 3 timer switches");
                     kprintln!(
                         "[rust-kernel] syscall acceptance: fsync family, madvise DONTNEED zero-fill, getpgid/getsid, time, linkat"
+                    );
+                }
+                // From here on every Ring 3 workload runs under the
+                // preemptive process scheduler (4 ms slices).
+                hal::syscall::set_preempt_hook(Some(linux_abi::preempt_hook));
+                hal::trap::start_preempt_timer(hal::trap::lapic_base(), 250_000);
+                if cproc.vfs.read_file("/", "/bin/sched_probe").is_ok() {
+                    let (probe, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        117,
+                        "/bin/sched_probe",
+                        &["/bin/sched_probe"],
+                    );
+                    assert_eq!(status, 0, "scheduler probe failed");
+                    cproc.vfs = probe.vfs;
+                    let (preempts, switches) = linux_abi::sched_counters();
+                    kprintln!(
+                        "[rust-kernel] scheduler acceptance: pingpong/hog/futex passed preempts={preempts} switches={switches}"
                     );
                 }
                 // M48b: Run unmodified upstream `cargo --version` in Ring 3!

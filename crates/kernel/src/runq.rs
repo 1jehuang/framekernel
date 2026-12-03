@@ -97,6 +97,15 @@ impl RunQueue {
         hits.len()
     }
 
+    /// Wake every blocked task (deadlock breaker; waiters re-check).
+    pub fn wake_all(&mut self) -> usize {
+        let hits: Vec<TaskKey> = self.blocked.keys().copied().collect();
+        for t in &hits {
+            self.enqueue(*t);
+        }
+        hits.len()
+    }
+
     /// Wake tasks whose deadline is at or before `now_ns`.
     pub fn expire(&mut self, now_ns: u64) -> usize {
         let hits: Vec<TaskKey> = self

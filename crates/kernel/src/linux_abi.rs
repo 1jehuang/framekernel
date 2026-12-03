@@ -270,22 +270,6 @@ struct SavedThread {
     flags: u64,
 }
 
-/// A vfork caller cannot use its shared user stack until the child execs/exits.
-/// Execution is currently serialized through child exit, not a general process
-/// scheduler. Keep the caller's entire ABI state and syscall return registers.
-struct VforkCaller {
-    isolated: bool,
-    process: Box<ProcessContext>,
-    regs: hal::syscall::UserRegs,
-}
-
-/// An exec'd child image staged in its own PML4, awaiting its first run.
-struct PendingExec {
-    process: ProcessContext,
-    pml4: u64,
-    loaded: crate::elf::LoadedElf,
-}
-
 /// Per-process Linux ABI state (isolated CoW VFS, CSPRNG, brk/mmap, cwd, and FD table).
 pub struct ProcessContext {
     pub pid: i64,
@@ -296,6 +280,8 @@ pub struct ProcessContext {
     pub rng: SandboxRng,
     brk_cur: u64,
     mmap_next: u64,
+    /// `(rlim_cur, rlim_max)` per resource, inherited across fork and exec.
+    pub(crate) rlimits: [(u64, u64); RLIM_NLIMITS],
     last_child_status: Option<(i64, i32)>,
     pub threads: ThreadTable,
     fds: Vec<Option<FdEntry>>,
@@ -304,13 +290,8 @@ pub struct ProcessContext {
     active_tid: u64,
     active_clear_tid: u64,
     runnable: VecDeque<SavedThread>,
-    vfork_caller: Option<VforkCaller>,
-    /// A vfork/fork child that has exec'd but not yet run. Linux returns to
-    /// the parent once the child execs, so the parent may feed the child's
-    /// stdin before waiting. Without a general scheduler the child runs to
-    /// completion the first time the parent would block on it (wait, empty
-    /// pipe read, poll, another spawn, or exit): one legal Linux interleaving.
-    pending_exec: Option<Box<PendingExec>>,
+    /// Scheduler task metadata (parent, PML4, timed wait).
+    task: tasks::TaskMeta,
     /// `rt_sigaction` dispositions, index `sig - 1`.
     sigact: Box<[crate::signal::SigAction]>,
     /// Blocked signal mask (`sigset_t`, bit `sig - 1`).
@@ -469,6 +450,7 @@ impl ProcessContext {
             rng: SandboxRng::from_hardware(),
             brk_cur: USER_BRK_BASE,
             mmap_next: USER_MMAP_BASE,
+            rlimits: default_rlimits(),
             last_child_status: None,
             threads: ThreadTable::new(pid as u64),
             fds,
@@ -477,8 +459,7 @@ impl ProcessContext {
             active_tid: pid as u64,
             active_clear_tid: 0,
             runnable: VecDeque::new(),
-            vfork_caller: None,
-            pending_exec: None,
+            task: tasks::TaskMeta::default(),
             wbuf: None,
             sigact: alloc::vec![crate::signal::SigAction::default(); 64].into_boxed_slice(),
             sig_blocked: 0,
@@ -813,7 +794,8 @@ impl ProcessContext {
                 queue_self_signal(self, &args);
                 0
             }
-            SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP | SYS_PRCTL | SYS_SETRLIMIT => 0,
+            SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP | SYS_PRCTL => 0,
+            SYS_SETRLIMIT => self.sys_prlimit64(0, args.a1, args.a2, 0),
             SYS_MREMAP => self.sys_mremap(args.a1, args.a2, args.a3, args.a4),
             SYS_DUP => self.sys_dup(args.a1 as usize),
             SYS_DUP2 => self.sys_dup2(args.a1 as usize, args.a2 as usize),
@@ -852,19 +834,7 @@ impl ProcessContext {
             SYS_UMASK => 0o022,
             SYS_GETTIMEOFDAY => self.sys_clock_gettime(args.a1),
             SYS_GETRLIMIT => self.sys_getrlimit(args.a1, args.a2),
-            SYS_PRLIMIT64 => {
-                if args.a1 != 0 && args.a1 != self.pid as u64 {
-                    -3
-                } else if args.a2 > 15 {
-                    -EINVAL
-                } else if args.a3 != 0 {
-                    -1
-                } else if args.a4 == 0 {
-                    0
-                } else {
-                    self.sys_getrlimit(args.a2, args.a4)
-                }
-            }
+            SYS_PRLIMIT64 => self.sys_prlimit64(args.a1, args.a2, args.a3, args.a4),
             SYS_GETRUSAGE => self.sys_zero_struct(args.a2, 144),
             SYS_SYSINFO => self.sys_zero_struct(args.a1, 112),
             SYS_STATFS | SYS_FSTATFS => self.sys_statfs(args.a2),
@@ -1120,9 +1090,8 @@ impl ProcessContext {
     /// Fault in any demand-paged VMA pages covering `[addr, addr + len)` so Ring 0
     /// `uaccess::copy_to_user` succeeds on freshly `mmap`'d stacks/buffers.
     fn isolated_fork_child(&self) -> bool {
-        self.vfork_caller
-            .as_ref()
-            .is_some_and(|caller| caller.isolated)
+        // Forked children own a full cloned PML4 and fault normally.
+        false
     }
     fn private_fork_fault(page: u64, vma: &Vma) -> bool {
         let bytes = vma
@@ -1965,18 +1934,55 @@ impl ProcessContext {
     }
 
     fn sys_getrlimit(&self, resource: u64, rlim_ptr: u64) -> i64 {
-        let mut buf = [0u8; 16];
-        let limit: u64 = match resource {
-            7 => MAX_FDS as u64,
-            3 => crate::elf::USER_STACK_LIMIT,
-            0..=15 => 1024 * 1024 * 64,
-            _ => return -EINVAL,
+        let Some(&(cur, max)) = self.rlimits.get(resource as usize) else {
+            return -EINVAL;
         };
-        buf[0..8].copy_from_slice(&limit.to_le_bytes());
-        buf[8..16].copy_from_slice(&limit.to_le_bytes());
+        let mut buf = [0u8; 16];
+        buf[0..8].copy_from_slice(&cur.to_le_bytes());
+        buf[8..16].copy_from_slice(&max.to_le_bytes());
         uaccess::copy_to_user(rlim_ptr, &buf)
             .map(|()| 0)
             .unwrap_or_else(|e| e)
+    }
+
+    /// Linux `prlimit64` (and `setrlimit` with `pid = 0, old = NULL`). The
+    /// sandbox runs as root in its user namespace, so raising `rlim_max` is
+    /// allowed; `cur > max` is `EINVAL`, other pids are `ESRCH`.
+    fn sys_prlimit64(&mut self, pid: u64, resource: u64, new_ptr: u64, old_ptr: u64) -> i64 {
+        if pid != 0 && pid != self.pid as u64 {
+            return -3; // ESRCH
+        }
+        let r = resource as usize;
+        if r >= RLIM_NLIMITS {
+            return -EINVAL;
+        }
+        let mut new = None;
+        if new_ptr != 0 {
+            self.fault_in_range(new_ptr, 16);
+            let mut buf = [0u8; 16];
+            if let Err(e) = uaccess::copy_from_user(new_ptr, &mut buf) {
+                return e;
+            }
+            let cur = u64::from_le_bytes(buf[0..8].try_into().unwrap_or_default());
+            let max = u64::from_le_bytes(buf[8..16].try_into().unwrap_or_default());
+            if cur > max {
+                return -EINVAL;
+            }
+            if r == RLIMIT_NOFILE && max > MAX_FDS as u64 {
+                return -1; // EPERM: above fs.nr_open
+            }
+            new = Some((cur, max));
+        }
+        if old_ptr != 0 {
+            let r = self.sys_getrlimit(resource, old_ptr);
+            if r < 0 {
+                return r;
+            }
+        }
+        if let Some(v) = new {
+            self.rlimits[r] = v;
+        }
+        0
     }
 
     fn sys_clock_getres(&self, res_ptr: u64) -> i64 {
@@ -2773,6 +2779,9 @@ impl ProcessContext {
     }
 }
 
+mod tasks;
+pub use tasks::{preempt_hook, sched_counters};
+
 static CURRENT_PROC: SpinLock<Option<ProcessContext>> = SpinLock::new(None);
 /// Host-wide zero-copy read-only CAS page cache: `(Arc_data_ptr, file_offset) -> PhysFrame`.
 /// Shared across all tenants and isolated PML4s for `USER_RX` `.so`/`.rlib` pages.
@@ -2868,6 +2877,22 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
     ok
 }
 
+const RLIM_NLIMITS: usize = 16;
+const RLIMIT_STACK: usize = 3;
+const RLIMIT_NOFILE: usize = 7;
+const RLIM_INFINITY: u64 = u64::MAX;
+
+/// Linux defaults: 8 MiB soft stack, NOFILE at the FD table size, the
+/// rest unlimited except the zero core size and 8 MiB memlock.
+fn default_rlimits() -> [(u64, u64); RLIM_NLIMITS] {
+    let mut r = [(RLIM_INFINITY, RLIM_INFINITY); RLIM_NLIMITS];
+    r[RLIMIT_STACK] = (crate::elf::USER_STACK_LIMIT, RLIM_INFINITY);
+    r[RLIMIT_NOFILE] = (MAX_FDS as u64, MAX_FDS as u64);
+    r[4] = (0, RLIM_INFINITY); // RLIMIT_CORE
+    r[8] = (8 << 20, 8 << 20); // RLIMIT_MEMLOCK
+    r
+}
+
 /// Demand-zero main-thread stack below the eagerly mapped pages, down to
 /// `RLIMIT_STACK` (8 MiB) like Linux's grow-down stack VMA.
 static STACK_GROWTH: Vma = Vma {
@@ -2892,7 +2917,15 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
         .iter()
         .rev()
         .find(|v| cr2 >= v.start && cr2 < v.end)
-        .or_else(|| (cr2 >= STACK_GROWTH.start && cr2 < STACK_GROWTH.end).then_some(&STACK_GROWTH))
+        .or_else(|| {
+            // Grow down only within RLIMIT_STACK (capped by the reserved window).
+            let lim = proc.rlimits[RLIMIT_STACK]
+                .0
+                .min(crate::elf::USER_STACK_LIMIT);
+            let floor = crate::elf::USER_STACK_TOP - lim;
+            (cr2 >= STACK_GROWTH.start.max(floor) && cr2 < STACK_GROWTH.end)
+                .then_some(&STACK_GROWTH)
+        })
     else {
         hal::kprintln!(
             "[pf-diag] pid={} exe={} cr2={:#x} no vma; nvmas={} mmap_next={:#x} brk={:#x}",
@@ -3042,6 +3075,10 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     if let SyscallAction::Return(ret) = action {
         maybe_deliver_signal(ret, &mut action);
     }
+    if let SyscallAction::Exit(status) = action {
+        // Non-root processes exit into the next task; the root ends the session.
+        action = tasks::exit_process(status);
+    }
     crate::stats::syscall(nr, crate::stats::exit(frame));
     action
 }
@@ -3052,33 +3089,18 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         return SyscallAction::Return(-ENOSYS);
     }
     // glibc fork uses SIGCHLD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID.
-    // Do not emulate this request with shared vfork memory.
-    if CURRENT_PROC
-        .lock()
-        .as_ref()
-        .is_some_and(|proc| blocks_on_pending(proc, &args))
-    {
-        // The nested child run clobbers per-CPU user state (FS base, saved
-        // frame). Capture the caller's registers and re-issue the syscall.
-        let mut regs = hal::syscall::current_user_regs();
-        run_pending_exec();
-        regs.rcx -= 2;
-        regs.rax = args.nr;
-        return SyscallAction::SwitchThread(regs);
-    }
     if args.nr == SYS_FORK || (args.nr == SYS_CLONE && args.a1 == 0x0120_0011 && args.a2 == 0) {
-        return begin_serialized_child(
-            0,
-            true,
-            if args.nr == SYS_CLONE {
-                Some(args.a4)
-            } else {
-                None
-            },
-        );
+        return tasks::fork_process(if args.nr == SYS_CLONE {
+            Some(args.a4)
+        } else {
+            None
+        });
     }
     if args.nr == SYS_VFORK || (args.nr == SYS_CLONE && args.a1 == CLONE_VFORK_VM_SIGCHLD) {
-        return begin_vfork(if args.nr == SYS_CLONE { args.a2 } else { 0 });
+        return tasks::vfork_process(if args.nr == SYS_CLONE { args.a2 } else { 0 });
+    }
+    if let Some(action) = blocking_preamble(&args) {
+        return action;
     }
     if args.nr == SYS_RT_SIGRETURN {
         return sys_rt_sigreturn();
@@ -3088,13 +3110,13 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             return exit_current(status);
         }
     }
-    if (args.nr == SYS_EXIT || args.nr == SYS_EXIT_GROUP)
-        && CURRENT_PROC
-            .lock()
-            .as_ref()
-            .is_some_and(|proc| proc.vfork_caller.is_some())
-    {
-        return exit_current(args.a1 as i32 & 0xff);
+    if args.nr == SYS_KILL && (args.a1 as i64) > 0 {
+        let me = CURRENT_PROC.lock().as_ref().map_or(0, |p| p.pid);
+        if args.a1 as i64 != me && (0..=64).contains(&args.a2) {
+            if let Some(r) = tasks::kill_other(args.a1 as i64, args.a2) {
+                return SyscallAction::Return(r);
+            }
+        }
     }
     if args.nr == SYS_EXECVE {
         return handle_reentrant_execve(args.a1, args.a2, args.a3);
@@ -3106,13 +3128,28 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     if (args.nr == SYS_FUTEX && ((args.a2 & 0x7f) == 0 || (args.a2 & 0x7f) == 9))
         || args.nr == SYS_SCHED_YIELD
         || args.nr == SYS_READ
+        || args.nr == SYS_RECVFROM
     {
         let mut guard = CURRENT_PROC.lock();
+        let mut proc_level = None;
         if let Some(proc) = guard.as_mut() {
-            let retry_read = args.nr == SYS_READ
+            const MSG_DONTWAIT: u64 = 0x40;
+            let is_read = args.nr == SYS_READ || args.nr == SYS_RECVFROM;
+            let retry_read = is_read
                 && args.a3 != 0
-                && matches!(proc.fds.get(args.a1 as usize), Some(Some(FdEntry::PipeRead(pipe))) if { let p = pipe.lock(); p.data.is_empty() && p.writers != 0 && !p.read_nonblocking });
-            if args.nr == SYS_READ && !retry_read {
+                && (args.nr == SYS_READ || args.a4 & MSG_DONTWAIT == 0)
+                && match proc.fds.get(args.a1 as usize) {
+                    Some(Some(FdEntry::PipeRead(pipe))) if args.nr == SYS_READ => {
+                        let p = pipe.lock();
+                        p.data.is_empty() && p.writers != 0 && !p.read_nonblocking
+                    }
+                    // std's spawn reports exec errors over a SEQPACKET socketpair.
+                    Some(Some(FdEntry::Local(sock))) => {
+                        sock.inbox.lock().is_empty() && sock.peer.strong_count() != 0
+                    }
+                    _ => false,
+                };
+            if is_read && !retry_read {
                 return proc.dispatch(args);
             }
             if let Some(next) = proc.runnable.pop_front() {
@@ -3120,7 +3157,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                 cur_regs.rax = 0;
                 if retry_read {
                     cur_regs.rcx -= 2;
-                    cur_regs.rax = SYS_READ;
+                    cur_regs.rax = args.nr;
                 }
                 proc.runnable.push_back(SavedThread {
                     tid: proc.active_tid,
@@ -3140,6 +3177,13 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                 };
                 return SyscallAction::SwitchThread(next.regs);
             }
+            proc_level = Some(retry_read);
+        }
+        drop(guard);
+        match proc_level {
+            Some(true) => return tasks::block_and_retry(args.nr, &[tasks::IO], None),
+            Some(false) if args.nr == SYS_SCHED_YIELD => return tasks::yield_process(),
+            _ => {}
         }
     }
     if args.nr == SYS_EXIT {
@@ -3160,10 +3204,109 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         }
     }
     let mut guard = CURRENT_PROC.lock();
-    match guard.as_mut() {
+    let action = match guard.as_mut() {
         Some(proc) => proc.dispatch(args),
         None => SyscallAction::Return(-ENOSYS),
+    };
+    drop(guard);
+    blocking_epilogue(&args, action)
+}
+
+fn timespec_ns(ptr: u64) -> Result<u64, i64> {
+    let mut ts = [0u8; 16];
+    uaccess::copy_from_user(ptr, &mut ts)?;
+    let sec = i64::from_le_bytes(ts[..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(ts[8..].try_into().unwrap());
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return Err(-EINVAL);
     }
+    Ok((sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec as u64))
+}
+
+/// Waits that must block before the handler runs: `wait4`/`waitid` on a
+/// live child and relative `nanosleep`/`clock_nanosleep`.
+fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
+    const WNOHANG: u64 = 1;
+    match args.nr {
+        SYS_WAIT4 => {
+            let pid = args.a1 as i64 as i32 as i64;
+            tasks::prepare_wait(
+                args.nr,
+                if pid > 0 { pid } else { -1 },
+                args.a3 & WNOHANG != 0,
+            )
+        }
+        SYS_WAITID => {
+            let want = if args.a1 == 1 { args.a2 as i64 } else { -1 };
+            tasks::prepare_wait(args.nr, want, args.a4 & WNOHANG != 0)
+        }
+        SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => {
+            let (flags, ptr) = if args.nr == SYS_NANOSLEEP {
+                (0, args.a1)
+            } else {
+                (args.a2, args.a3)
+            };
+            if flags & 1 != 0 {
+                return None; // TIMER_ABSTIME: no wall clock to sleep against yet
+            }
+            let ns = match timespec_ns(ptr) {
+                Ok(ns) => ns,
+                Err(e) => return Some(SyscallAction::Return(e)),
+            };
+            let d = tasks::with_session(|p, _| tasks::timed_wait(p, Some(ns)))?;
+            match d {
+                Err(()) | Ok(None) => Some(SyscallAction::Return(0)),
+                Ok(Some(d)) => Some(tasks::block_and_retry(
+                    args.nr,
+                    &[crate::runq::WaitOn::Sleep],
+                    Some(d),
+                )),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Readiness waits that block only once the handler found nothing ready:
+/// `poll`/`ppoll`/`epoll_wait`/`epoll_pwait` with a nonzero timeout.
+fn blocking_epilogue(args: &SyscallArgs, action: SyscallAction) -> SyscallAction {
+    let SyscallAction::Return(ret) = action else {
+        return action;
+    };
+    let timeout_ns: Option<Option<u64>> = match args.nr {
+        SYS_POLL => Some(ms_timeout(args.a3)),
+        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => Some(ms_timeout(args.a4)),
+        SYS_PPOLL => Some(if args.a3 == 0 {
+            None
+        } else {
+            match timespec_ns(args.a3) {
+                Ok(ns) => Some(ns),
+                Err(_) => return action,
+            }
+        }),
+        _ => None,
+    };
+    let Some(timeout) = timeout_ns else {
+        return action;
+    };
+    if ret != 0 || timeout == Some(0) {
+        if let Some(p) = CURRENT_PROC.lock().as_mut() {
+            p.task.wait_deadline = None;
+        }
+        return action;
+    }
+    match tasks::with_session(|p, _| tasks::timed_wait(p, timeout)) {
+        Some(Ok(d)) => tasks::block_and_retry(args.nr, &[tasks::IO], d),
+        _ => action,
+    }
+}
+
+/// Millisecond `int` timeout: negative means infinite.
+fn ms_timeout(raw: u64) -> Option<u64> {
+    let ms = raw as i64 as i32;
+    (ms >= 0).then(|| ms as u64 * 1_000_000)
 }
 
 /// Internal marker for "terminated by signal" in serialized child statuses.
@@ -3171,6 +3314,20 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
 const SIGNALED: i32 = 0x1_0000;
 /// Internal status of a process killed by an unresolved user fault (SIGSEGV).
 pub const SIGSEGV_STATUS: i32 = SIGNALED | 11;
+
+/// `hal` fatal-trap hook: the faulting task dies with `sig` (like the default
+/// action of an unhandled SIGSEGV); keep running the rest of the session.
+pub fn user_fault_hook(sig: i32) -> Option<(hal::syscall::UserRegs, u64)> {
+    let a = tasks::exit_process(SIGNALED | (sig & 0x7f));
+    hal::kprintln!(
+        "[probe] fault hook switch={}",
+        matches!(a, SyscallAction::SwitchTask { .. })
+    );
+    match a {
+        SyscallAction::SwitchTask { regs, pml4 } => Some((regs, pml4)),
+        _ => None,
+    }
+}
 const SIGKILL: u64 = 9;
 const SIGSTOP: u64 = 19;
 
@@ -3359,175 +3516,9 @@ fn sys_rt_sigreturn() -> SyscallAction {
     }
 }
 
-/// Terminate the current process, resuming a serialized vfork parent if any.
+/// Terminate the current process (the scheduler resumes another task).
 fn exit_current(status: i32) -> SyscallAction {
-    let mut guard = CURRENT_PROC.lock();
-    if guard
-        .as_ref()
-        .is_some_and(|proc| proc.vfork_caller.is_some())
-    {
-        let child = guard.take().expect("checked active vfork child");
-        drop(guard);
-        return finish_vfork(child, status);
-    }
     SyscallAction::Exit(status)
-}
-
-fn begin_vfork(child_stack: u64) -> SyscallAction {
-    begin_serialized_child(child_stack, false, None)
-}
-fn begin_serialized_child(child_stack: u64, isolated: bool, tidptr: Option<u64>) -> SyscallAction {
-    let Some(mut parent) = take_current_process() else {
-        return SyscallAction::Return(-ENOSYS);
-    };
-    // There is only one waitable child slot today. Never overwrite an unreaped
-    // child or collide with live thread IDs by fabricating another PID.
-    if parent.last_child_status.is_some() {
-        set_current_process(parent);
-        return SyscallAction::Return(-EAGAIN);
-    }
-    let highest_id = parent
-        .runnable
-        .iter()
-        .fold(parent.active_tid, |id, t| id.max(t.tid));
-    let Some(child_pid) = i64::try_from(highest_id)
-        .ok()
-        .and_then(|id| id.checked_add(1))
-    else {
-        set_current_process(parent);
-        return SyscallAction::Return(-EAGAIN);
-    };
-    if isolated {
-        if paging::begin_serialized_fork().is_err() {
-            set_current_process(parent);
-            return SyscallAction::Return(-ENOMEM);
-        }
-        if let Some(ptr) = tidptr {
-            if uaccess::copy_to_user(ptr, &(child_pid as i32).to_le_bytes()).is_err() {
-                paging::end_serialized_fork().expect("fork must return to originating CPU");
-                set_current_process(parent);
-                return SyscallAction::Return(-EFAULT);
-            }
-        }
-    }
-    parent.flush_wbuf();
-    let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
-    child.cwd = parent.cwd.clone();
-    child.exe = parent.exe.clone();
-    child.inherit_fds(&parent, false);
-    child.brk_cur = parent.brk_cur;
-    child.mmap_next = parent.mmap_next;
-    child.vmas = parent.vmas.clone();
-    child.sigact = parent.sigact.clone();
-    child.sig_blocked = parent.sig_blocked;
-    child.rng.reseed_on_fork();
-    let regs = hal::syscall::current_user_regs();
-    let mut child_regs = regs;
-    child_regs.rax = 0;
-    if child_stack != 0 {
-        child_regs.rsp = child_stack;
-    }
-    child.active_clear_tid = tidptr.unwrap_or(0);
-    child.vfork_caller = Some(VforkCaller {
-        isolated,
-        process: Box::new(parent),
-        regs,
-    });
-    set_current_process(child);
-    SyscallAction::SwitchThread(child_regs)
-}
-
-fn finish_vfork(child: ProcessContext, status: i32) -> SyscallAction {
-    resume_vfork_caller(child, Err(status))
-}
-
-/// Restore the vfork/fork caller. `Err(status)`: the child is finished.
-/// `Ok(pending)`: the child exec'd and is staged to run when the caller blocks.
-fn resume_vfork_caller(
-    mut child: ProcessContext,
-    outcome: Result<Box<PendingExec>, i32>,
-) -> SyscallAction {
-    let caller = child.vfork_caller.take().expect("vfork caller exists");
-    let mut parent = *caller.process;
-    child.close_all_fds();
-    // Both processes inhabit the same filesystem namespace. Serialized child
-    // writes must be visible to the parent, including linker output files.
-    parent.vfs = child.vfs;
-    if caller.isolated {
-        paging::end_serialized_fork()
-            .expect("serialized child must restore parent before teardown");
-    } else {
-        parent.brk_cur = child.brk_cur;
-        parent.mmap_next = child.mmap_next;
-        parent.vmas = child.vmas;
-    }
-    match outcome {
-        Err(status) => parent.last_child_status = Some((child.pid, status)),
-        Ok(pending) => parent.pending_exec = Some(pending),
-    }
-    let mut regs = caller.regs;
-    regs.rax = child.pid as u64;
-    set_current_process(parent);
-    SyscallAction::SwitchThread(regs)
-}
-
-/// Run the current process's staged exec'd child to completion (see
-/// `ProcessContext::pending_exec`), on the parent's current filesystem view.
-fn run_pending_exec() {
-    let Some(mut parent) = take_current_process() else {
-        return;
-    };
-    let Some(pending) = parent.pending_exec.take() else {
-        set_current_process(parent);
-        return;
-    };
-    let PendingExec {
-        mut process,
-        pml4,
-        loaded,
-    } = *pending;
-    parent.flush_wbuf();
-    process.vfs = core::mem::replace(&mut parent.vfs, CowVfs::new(0));
-    let parent_pml4 = paging::active_pml4();
-    paging::switch_pml4(pml4);
-    set_current_process(process);
-    let status = crate::stats::user(|| {
-        hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, handle_syscall)
-    });
-    crate::elf::unload_elf(loaded);
-    let mut executed = take_current_process().expect("executed child context");
-    if let Some(orphan) = executed.pending_exec.take() {
-        // Killed before it could wait or exit through a syscall: run its own
-        // exec'd child now (Linux reparents and lets it run).
-        executed.pending_exec = Some(orphan);
-        set_current_process(executed);
-        run_pending_exec();
-        executed = take_current_process().expect("reinstalled");
-    }
-    executed.close_all_fds();
-    paging::switch_pml4(parent_pml4);
-    let _ = paging::destroy_user_pml4(pml4);
-    parent.vfs = executed.vfs;
-    parent.last_child_status = Some((executed.pid, status));
-    set_current_process(parent);
-}
-
-/// Whether syscall `args` would block on (or reap) a staged exec'd child.
-fn blocks_on_pending(proc: &ProcessContext, args: &SyscallArgs) -> bool {
-    if proc.pending_exec.is_none() {
-        return false;
-    }
-    match args.nr {
-        SYS_WAIT4 | SYS_WAITID | SYS_POLL | SYS_PPOLL | SYS_SELECT | SYS_PSELECT6
-        | SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT | SYS_EXIT | SYS_EXIT_GROUP | SYS_FORK | SYS_VFORK
-        | SYS_EXECVE | SYS_KILL | SYS_TGKILL => true,
-        SYS_CLONE => args.a1 & 0x10000 == 0,
-        SYS_READ | SYS_READV => matches!(
-            proc.fds.get(args.a1 as usize),
-            Some(Some(FdEntry::PipeRead(pipe))) if pipe.lock().data.is_empty()
-        ),
-        _ => false,
-    }
 }
 
 /// Queue a `CLONE_THREAD` worker with a full 15-GPR `UserRegs` snapshot (`rax = 0`,
@@ -3684,7 +3675,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     // execve keeps the caller's PID (including a vfork child's own PID).
     let child_pid = parent.pid;
     parent.flush_wbuf();
-    let mut child = ProcessContext::new(child_pid, parent.vfs.fork());
+    let mut child = ProcessContext::new(child_pid, CowVfs::new(0));
     child.cwd = parent.cwd.clone();
     child.exe = CowVfs::normalize_path(&parent.cwd, &path).unwrap_or(path);
     child.inherit_fds(&parent, true);
@@ -3699,39 +3690,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     child.sig_pending = parent.sig_pending;
     child.sig_tkill = parent.sig_tkill;
     child.rng.reseed_on_fork();
-    if parent.vfork_caller.is_some() {
-        // Linux: the vfork/fork caller resumes once the child execs.
-        paging::switch_pml4(parent_pml4);
-        return resume_vfork_caller(
-            parent,
-            Ok(Box::new(PendingExec {
-                process: child,
-                pml4: child_pml4,
-                loaded,
-            })),
-        );
-    }
-    set_current_process(child);
-    let status = crate::stats::user(|| {
-        hal::syscall::enter_user_mode(loaded.entry_rip, loaded.user_rsp, handle_syscall)
-    });
-    crate::elf::unload_elf(loaded);
-    let mut executed = take_current_process().expect("executed child context");
-    executed.close_all_fds();
-    paging::switch_pml4(parent_pml4);
-    let _ = paging::destroy_user_pml4(child_pml4);
-
-    parent.vfs = executed.vfs;
-    if parent.vfork_caller.is_some() {
-        // A successful exec never returns to the old child's instruction stream.
-        return finish_vfork(parent, status);
-    }
-    // Linux: a successful execve never returns; the process now exits with the
-    // new image's status. Returning 0 would resume the old image on a torn-down
-    // address space.
-    parent.close_all_fds();
-    set_current_process(parent);
-    SyscallAction::Exit(status)
+    tasks::exec_replace(parent, child, child_pml4, loaded)
 }
 
 #[cfg(test)]
@@ -3854,39 +3813,6 @@ mod tests {
         assert_eq!(pipe.lock().writers, 3);
         parent.close_all_fds();
         assert_eq!(pipe.lock().writers, 0);
-    }
-
-    #[test]
-    fn serialized_vfork_preserves_parent_and_publishes_child_writes() {
-        let mut parent = ProcessContext::new(500, CowVfs::new(64 * 1024));
-        let (rfd, wfd) = parent.create_pipe().unwrap();
-        parent.cwd = String::from("/workspace");
-        set_current_process(parent);
-        assert!(matches!(begin_vfork(0), SyscallAction::SwitchThread(regs) if regs.rax == 0));
-        let mut child = take_current_process().unwrap();
-        assert_eq!(child.pid, 501);
-        child.write_fd(wfd, b"captured child stdout").unwrap();
-        child
-            .vfs
-            .write_file("/workspace", "linked-output", b"ELF fixture")
-            .unwrap();
-        child.close_fd(wfd).unwrap();
-        assert!(
-            matches!(finish_vfork(child, 7), SyscallAction::SwitchThread(regs) if regs.rax == 501)
-        );
-        let mut parent = take_current_process().unwrap();
-        assert_eq!(parent.pid, 500);
-        assert_eq!(parent.last_child_status, Some((501, 7)));
-        assert_eq!(
-            &*parent.vfs.read_file("/workspace", "linked-output").unwrap(),
-            b"ELF fixture"
-        );
-        let mut output = [0; 32];
-        let n = parent.read_fd(rfd, &mut output).unwrap();
-        assert_eq!(&output[..n], b"captured child stdout");
-        parent.write_fd(wfd, b"still open").unwrap();
-        assert_eq!(parent.sys_wait4(0), 501);
-        assert_eq!(parent.sys_wait4(0), -10);
     }
 
     #[test]
