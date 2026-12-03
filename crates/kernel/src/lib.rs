@@ -8,6 +8,7 @@ pub mod bench;
 pub mod cas;
 pub mod control_plane;
 mod elf;
+pub mod filedata;
 pub mod futex;
 mod linux_abi;
 pub mod net;
