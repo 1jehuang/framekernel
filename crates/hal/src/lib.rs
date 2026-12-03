@@ -50,6 +50,7 @@ pub mod rng;
 pub mod serial;
 pub mod smp;
 pub mod syscall;
+pub mod tlb;
 pub mod trap;
 pub mod uaccess;
 

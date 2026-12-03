@@ -194,6 +194,68 @@ mod x86_64 {
     }
 
     #[unsafe(naked)]
+    unsafe extern "sysv64" fn isr_tlb_shootdown() {
+        naked_asm!(
+            "push rax",
+            "push rcx",
+            "push rdx",
+            "push rsi",
+            "push rdi",
+            "push r8",
+            "push r9",
+            "push r10",
+            "push r11",
+            "call {handler}",
+            "pop r11",
+            "pop r10",
+            "pop r9",
+            "pop r8",
+            "pop rdi",
+            "pop rsi",
+            "pop rdx",
+            "pop rcx",
+            "pop rax",
+            "iretq",
+            handler = sym crate::tlb::handle_ipi,
+        );
+    }
+
+    /// Load the BSP's GDT and IDT on an AP (no TSS: APs never leave ring 0
+    /// and the IPI gates use no IST).
+    pub fn ap_load_tables() {
+        // SAFETY: GDT and IDT are fully initialized by `init` on the BSP before
+        // any AP starts and are never modified afterwards; this only loads them
+        // and reloads CS/data selectors that exist in that GDT.
+        unsafe {
+            let gdt_ptr = DescriptorTablePointer {
+                limit: (core::mem::size_of::<Gdt>() - 1) as u16,
+                base: &raw const GDT as u64,
+            };
+            let idt_ptr = DescriptorTablePointer {
+                limit: (core::mem::size_of::<Idt>() - 1) as u16,
+                base: &raw const IDT as u64,
+            };
+            asm!(
+                "lgdt [{gp}]",
+                "push {cs}",
+                "lea rax, [rip + 2f]",
+                "push rax",
+                "retfq",
+                "2:",
+                "mov ds, {ds:x}",
+                "mov es, {ds:x}",
+                "mov ss, {ds:x}",
+                "lidt [{ip}]",
+                gp = in(reg) &gdt_ptr,
+                ip = in(reg) &idt_ptr,
+                cs = const KERNEL_CS as u64,
+                ds = in(reg) KERNEL_DS,
+                out("rax") _,
+            );
+        }
+    }
+
+    #[unsafe(naked)]
     unsafe extern "C" fn isr_spurious() {
         naked_asm!("iretq");
     }
@@ -378,6 +440,8 @@ mod x86_64 {
                 IdtEntry::interrupt_gate(isr_lapic_timer as *const () as usize, 0);
             IDT.0[LAPIC_SPURIOUS_VECTOR as usize] =
                 IdtEntry::interrupt_gate(isr_spurious as *const () as usize, 0);
+            IDT.0[crate::tlb::TLB_VECTOR as usize] =
+                IdtEntry::interrupt_gate(isr_tlb_shootdown as *const () as usize, 0);
 
             let idt_ptr = DescriptorTablePointer {
                 limit: (core::mem::size_of::<Idt>() - 1) as u16,
@@ -439,6 +503,12 @@ pub fn set_page_fault_handler(handler: fn(u64, u64) -> bool) {
     x86_64::set_page_fault_handler(handler);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = handler;
+}
+
+/// Load the shared GDT/IDT on an application processor.
+pub fn ap_load_tables() {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    x86_64::ap_load_tables();
 }
 
 /// Initialize CPU descriptor tables (GDT, TSS with IST1, IDT).

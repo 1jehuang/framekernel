@@ -247,7 +247,7 @@ fn active_page_accessible(write: bool) -> impl FnMut(u64) -> bool {
 /// Copy `dst.len()` bytes from userspace address `user_ptr` into kernel slice `dst`.
 /// Returns `Err(-EFAULT)` for invalid ranges or absent/supervisor-only pages.
 /// A recoverable copy-instruction fault may leave a copied prefix in `dst`.
-/// Recovery does not pin mappings or establish physical-frame ownership.
+/// The walk and copy run under the TLB-shootdown usercopy pin (`tlb`).
 /// Hosted targets reject every nonempty copy because they have no HAL-managed user mappings.
 pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
     if dst.is_empty() {
@@ -257,12 +257,16 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         let len = dst.len();
-        copy_checked(user_ptr, len, active_page_accessible(false), || {
-            // SAFETY: copy_checked runs this only after every source page passed
-            // the user/read permission walk. `dst` is an exclusively borrowed
-            // kernel buffer of `len` bytes. A concurrent unmap faults at the
-            // registered instruction and is recovered to -EFAULT.
-            unsafe { instruction_copy::from_user(dst.as_mut_ptr(), user_ptr, len) }
+        // Usercopy pin: no TLB shootdown can complete (and so no frame or
+        // page table can be released) while this walk + copy runs.
+        crate::tlb::pinned_usercopy(|| {
+            copy_checked(user_ptr, len, active_page_accessible(false), || {
+                // SAFETY: copy_checked runs this only after every source page passed
+                // the user/read permission walk. `dst` is an exclusively borrowed
+                // kernel buffer of `len` bytes. A concurrent unmap faults at the
+                // registered instruction and is recovered to -EFAULT.
+                unsafe { instruction_copy::from_user(dst.as_mut_ptr(), user_ptr, len) }
+            })
         })
     }
 
@@ -276,7 +280,7 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
 /// Copy `src.len()` bytes from kernel slice `src` to userspace address `user_ptr`.
 /// Returns `Err(-EFAULT)` for invalid ranges or absent/supervisor/read-only pages.
 /// A recoverable copy-instruction fault may leave a copied prefix in userspace.
-/// Recovery does not pin mappings or establish physical-frame ownership.
+/// The walk and copy run under the TLB-shootdown usercopy pin (`tlb`).
 /// Hosted targets reject every nonempty copy because they have no HAL-managed user mappings.
 pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
     if src.is_empty() {
@@ -285,12 +289,16 @@ pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
 
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        copy_checked(user_ptr, src.len(), active_page_accessible(true), || {
-            // SAFETY: copy_checked runs this only after every destination page
-            // passed the user/write permission walk. `src` is a live kernel
-            // buffer. A concurrent unmap/write-protect faults at the registered
-            // instruction and is recovered to -EFAULT.
-            unsafe { instruction_copy::to_user(user_ptr, src.as_ptr(), src.len()) }
+        // Usercopy pin: no TLB shootdown can complete (and so no frame or
+        // page table can be released) while this walk + copy runs.
+        crate::tlb::pinned_usercopy(|| {
+            copy_checked(user_ptr, src.len(), active_page_accessible(true), || {
+                // SAFETY: copy_checked runs this only after every destination page
+                // passed the user/write permission walk. `src` is a live kernel
+                // buffer. A concurrent unmap/write-protect faults at the registered
+                // instruction and is recovered to -EFAULT.
+                unsafe { instruction_copy::to_user(user_ptr, src.as_ptr(), src.len()) }
+            })
         })
     }
 

@@ -837,3 +837,52 @@ user range are excluded by the model (no SMAP). There is no remote TLB shootdown
 `dealloc_frame` of a still-DMA-mapped frame is not prevented. `hal` itself can
 still forge frames (`from_raw`). The IOMMU is still fail-open with no AMD-Vi.
 Nothing has been verified on `.metal`. The P0 box stays unchecked.
+
+### DMA pins, IOMMU fail-closed, AMD-Vi and TLB shootdown (December 3, 2026)
+
+These supersede the "dealloc of a DMA-mapped frame", "fail-open", "no AMD-Vi",
+"usercopy does not pin" and "no remote TLB shootdown" gaps listed above.
+
+| Harness | Property (production code) | Time |
+|---|---|---|
+| `mm::proofs::dma_pinned_frames_never_reissued` | `iommu::map_dma` pins a frame in the production `DmaPin` table; `dealloc_frame` of a pinned frame is deferred, and `unmap_dma` unpins only after the PTE is removed and the IOTLB flush succeeded. Over arbitrary map/unmap/free/alloc sequences, a pinned frame is never reissued. Disabling the deferred-free check makes it FAIL. | 274 s |
+| `iommu` domain harnesses (`prove_device_mapping_confined_to_domain`, `prove_unmap_revokes_device_access`) | Now take a symbolic `PteFormat {Vtd, AmdV1}`, so both the VT-d and AMD-Vi v1 table builders/walkers are covered. | 23 s (both) |
+| `tlb::proofs::prove_shootdown_ack_implies_no_stale_translation` | Production `tlb::shootdown` and `tlb::respond` (generic over the platform hooks) against a 3-CPU model with nondeterministic TLB fills, pinned usercopies (interrupts off, so no IPI delivery) and IPI delivery. If `shootdown` returns `true`, no target CPU caches the unmapped translation or is copying through it; every acknowledgement satisfies the same invariant. Mutations: ack before flush FAILS; returning before all acks FAILS. | 0.6 s |
+
+**Implementation.**
+- *IOMMU fail-closed:* `Phase::Failed` (malformed DMAR/IVRS or no unit initialized)
+  makes attach/map return Err, so drivers never enable bus mastering. Hosts with
+  no DMAR/IVRS log `DMA untranslated (dev mode)`. `RK_REQUIRE_IOMMU=1` refuses
+  them too. Pure policy `iommu::admit` has a host test.
+- *AMD-Vi:* panic-free IVRS parser (host tests + fuzz), device table blocked by
+  default, command ring (INVALIDATE_DEVTAB_ENTRY, INVALIDATE_IOMMU_PAGES,
+  COMPLETION_WAIT), event-log faults, IVMD unity maps. `scripts/run-qemu-amd-iommu.sh`
+  passes, with blocked DMA faulting as intended.
+- *TLB shootdown:* `paging::flush_tlb` = local `invlpg` + an acknowledged IPI
+  (vector 0xF2) to every registered CPU. Responders flush the whole TLB
+  (CR4.PGE toggle, all PCIDs) before acking. Each unmap/replace path frees the old
+  frame only if the shootdown was acknowledged; on timeout the frame is leaked,
+  never reused. APs now load the shared GDT/IDT, get a private stack, and register
+  (set online, then flush) before enabling interrupts.
+- *Usercopy pin:* `copy_from_user`/`copy_to_user` run the walk and copy inside
+  `tlb::pinned_usercopy` (interrupts off), so a shootdown, and with it any frame
+  release, cannot complete mid-copy. This closes the "raced remap to a different
+  frame copied without fault" gap.
+- QEMU (`-smp 2`): `P0 TLB shootdown ok: acked by 1 APs` in `run-qemu.sh`,
+  `run-qemu-iommu.sh` and `run-qemu-amd-iommu.sh`. 137 host tests pass.
+
+**Still unproved / gaps.**
+- The Kani model of the shootdown is sequentially consistent. x86-TSO plus the
+  SeqCst/Acquire/Release atomics used is argued, not proved. The IPI, `invlpg`,
+  the CR4.PGE flush and the `cli` pin are trusted hardware semantics.
+- Two CPUs that initiate shootdowns with interrupts off can wait on each other
+  until the timeout. That is safe (frames leak) but not live. Responders flush
+  everything instead of the targeted PCID/VA.
+- `destroy_user_pml4` and serialized-fork teardown free tables without a
+  shootdown. They rely on the root not being loaded on another CPU, which holds
+  today because APs only idle. User threads on APs need this closed first.
+- So far the shootdown has been exercised only with 1 idle AP in QEMU. Nothing has
+  been run on `.metal` yet; dove's run 8 (c7i.metal-24xl) covers IOMMU/DMA-pin
+  markers at a558b6e but predates the shootdown. No interrupt remapping or
+  ATS/PASID. `hal` can still forge frames (`from_raw`).
+- The P0 box stays unchecked.

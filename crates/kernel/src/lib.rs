@@ -382,6 +382,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             "[rust-kernel] SMP bring-up ok: {online}/{} CPUs online",
             topo.cpu_count
         );
+        match hal::tlb::selftest() {
+            Ok(n) => kprintln!("[rust-kernel] P0 TLB shootdown ok: acked by {n} APs"),
+            Err(e) => panic!("{e}"),
+        }
         assert_eq!(
             online as usize, topo.cpu_count,
             "expected all MADT CPUs online"

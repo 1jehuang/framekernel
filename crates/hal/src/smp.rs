@@ -23,14 +23,29 @@ mod imp {
 
     /// 64-bit AP entry point jumped to from the low-memory trampoline.
     extern "C" fn ap_entry64() -> ! {
+        crate::trap::ap_load_tables();
+        let base = AP_LAPIC.load(Ordering::Acquire);
+        if X2APIC_BSP.load(Ordering::Acquire) {
+            crate::lapic::enable_x2apic();
+        }
+        crate::lapic::software_enable(base, 0xFF);
+        let index = ONLINE_CPUS.load(Ordering::Acquire) as usize;
+        // Online for shootdowns (then full local flush) before checking in.
+        crate::tlb::register_cpu(index, base);
         ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
         loop {
-            // SAFETY: AP is parked in Ring 0 waiting for scheduler IPIs.
+            // SAFETY: AP is parked in Ring 0 with interrupts enabled only to
+            // take shootdown IPIs (IDT loaded above); `sti; hlt` is atomic.
             unsafe {
-                asm!("hlt", options(nomem, nostack));
+                asm!("sti", "hlt", options(nomem, nostack));
             }
         }
     }
+
+    static AP_LAPIC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static X2APIC_BSP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    /// Pages per AP stack.
+    const AP_STACK_PAGES: u64 = 4;
 
     #[inline]
     fn spin_delay(iters: u32) {
@@ -43,6 +58,9 @@ mod imp {
     /// Returns the total number of online CPUs (BSP + woken APs).
     pub fn start_aps(lapic_base: u64, bsp_apic_id: u8, apic_ids: &[u8]) -> u32 {
         crate::lapic::detect();
+        AP_LAPIC.store(lapic_base, Ordering::Release);
+        X2APIC_BSP.store(crate::lapic::is_x2apic(), Ordering::Release);
+        crate::tlb::register_cpu(0, lapic_base);
         let cr3: u64;
         // SAFETY: Reading CR3 in Ring 0 is always valid.
         unsafe {
@@ -137,6 +155,19 @@ mod imp {
                 continue;
             }
             expected += 1;
+            // Private stack per AP (the IPI handler runs on it).
+            let Some(stack) = crate::mm::alloc_contiguous(AP_STACK_PAGES) else {
+                break;
+            };
+            // SAFETY: 0x8F10 is the mailbox stack slot; the previous AP has
+            // checked in (or timed out) and no longer reads it.
+            unsafe {
+                core::ptr::write_volatile(
+                    0x8F10 as *mut u64,
+                    stack.addr + AP_STACK_PAGES * 4096 - 16,
+                )
+            };
+            core::mem::forget(stack);
             // INIT IPI
             crate::lapic::send_ipi(lapic_base, apic_id as u32, 0x0000_4500);
             // MP spec: wait >=10 ms after INIT before SIPI (~1-2M PAUSEs on

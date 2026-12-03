@@ -1,0 +1,478 @@
+//! Cross-CPU TLB shootdown with acknowledgement, and the usercopy pin.
+//!
+//! Ordering protocol (proved for this exact code by Kani, see `proofs`):
+//!
+//! 1. The initiator changes the PTE (unmap / permission downgrade), flushes its
+//!    own TLB, then publishes a new request generation `g` (Release) and sends
+//!    a fixed IPI to every other registered CPU.
+//! 2. Each responder reads `g` (Acquire), flushes *all* of its TLB (every PCID,
+//!    global pages included), and only then stores `ack[cpu] = g` (Release).
+//! 3. The initiator returns `true` only once every target acknowledged `>= g`.
+//!    Paging releases the old frame to the allocator only after `true`; on a
+//!    timeout the frame is leaked, never reissued.
+//!
+//! Usercopy pin: [`pinned_usercopy`] runs the page walk and the copy with
+//! interrupts disabled, so a CPU inside a usercopy cannot acknowledge a
+//! shootdown. A completed shootdown is therefore also a grace period: no CPU is
+//! still copying through the old translation or walking a freed table.
+//!
+//! CPU registration: a CPU sets its online bit and then flushes its whole TLB
+//! before enabling interrupts, so a PTE change that missed it in the target
+//! mask happened before that flush.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+pub const MAX_CPUS: usize = 256;
+/// IDT vector for the shootdown IPI.
+pub const TLB_VECTOR: u8 = 0xF2;
+/// Initiator spin budget before declaring a CPU unresponsive.
+const SPINS: u32 = 50_000_000;
+
+/// Initiator-side platform hooks. Production: [`X86`]. Kani: a CPU/TLB model.
+pub trait Initiator {
+    fn cpus(&self) -> usize;
+    fn self_index(&self) -> usize;
+    fn is_target(&self, cpu: usize) -> bool;
+    fn local_flush(&mut self, va: u64);
+    fn publish(&mut self, generation: u64);
+    fn send_ipi(&mut self, cpu: usize);
+    fn acked(&self, cpu: usize) -> u64;
+    /// Spin hint while waiting (lets other CPUs run in the model).
+    fn relax(&mut self);
+}
+
+/// Responder-side platform hooks (runs in the IPI handler).
+pub trait Responder {
+    fn read_gen(&self) -> u64;
+    fn flush_all(&mut self);
+    fn ack(&mut self, cpu: usize, generation: u64);
+}
+
+fn all_acked<A: Initiator>(a: &A, me: usize, g: u64) -> bool {
+    let mut c = 0;
+    while c < a.cpus() {
+        if c != me && a.is_target(c) && a.acked(c) < g {
+            return false;
+        }
+        c += 1;
+    }
+    true
+}
+
+/// Invalidate `va` on every CPU. `generation` is the initiator-serialized request
+/// counter (the caller holds the shootdown lock). Returns `true` iff every
+/// other target CPU flushed after the PTE change.
+pub fn shootdown<A: Initiator>(generation: &mut u64, a: &mut A, va: u64, spins: u32) -> bool {
+    a.local_flush(va);
+    let me = a.self_index();
+    let mut any = false;
+    let mut c = 0;
+    while c < a.cpus() {
+        any |= c != me && a.is_target(c);
+        c += 1;
+    }
+    if !any {
+        return true;
+    }
+    *generation += 1;
+    let g = *generation;
+    a.publish(g);
+    let mut c = 0;
+    while c < a.cpus() {
+        if c != me && a.is_target(c) {
+            a.send_ipi(c);
+        }
+        c += 1;
+    }
+    let mut i = 0;
+    while i < spins {
+        if all_acked(a, me, g) {
+            return true;
+        }
+        a.relax();
+        i += 1;
+    }
+    all_acked(a, me, g)
+}
+
+/// IPI handler body: flush everything, then acknowledge.
+pub fn respond<R: Responder>(r: &mut R, cpu: usize) {
+    let g = r.read_gen();
+    r.flush_all();
+    r.ack(cpu, g);
+}
+
+// ---------------------------------------------------------------------------
+// Production state (shared across CPUs).
+// ---------------------------------------------------------------------------
+
+static REQ_GEN: AtomicU64 = AtomicU64::new(0);
+static ACK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static ONLINE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static APIC_ID: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(u32::MAX) }; MAX_CPUS];
+static NCPUS: AtomicU32 = AtomicU32::new(0);
+static LAPIC: AtomicU64 = AtomicU64::new(0xFEE0_0000);
+static SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
+static FAILED: AtomicU64 = AtomicU64::new(0);
+static LOCK: crate::mm::SpinLock<u64> = crate::mm::SpinLock::new(0);
+
+/// Remote shootdowns completed / failed so far.
+pub fn stats() -> (u64, u64) {
+    (
+        SHOOTDOWNS.load(Ordering::Relaxed),
+        FAILED.load(Ordering::Relaxed),
+    )
+}
+
+/// Number of CPUs that take shootdown IPIs.
+pub fn registered_cpus() -> usize {
+    (0..NCPUS.load(Ordering::Acquire) as usize)
+        .filter(|&c| ONLINE[c].load(Ordering::Acquire))
+        .count()
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+mod hw {
+    use super::*;
+    use core::arch::asm;
+
+    pub(super) fn current_apic_id() -> u32 {
+        if crate::lapic::is_x2apic() {
+            crate::lapic::read(LAPIC.load(Ordering::Relaxed), 0x20)
+        } else {
+            crate::lapic::read(LAPIC.load(Ordering::Relaxed), 0x20) >> 24
+        }
+    }
+
+    pub(super) fn flush_all() {
+        // SAFETY: Toggling CR4.PGE invalidates every TLB entry on this CPU,
+        // including global pages and all PCIDs (SDM 4.10.4.1); it has no
+        // other architectural effect when PGE is restored.
+        unsafe {
+            let cr4: u64;
+            asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            asm!("mov cr4, {}", in(reg) cr4 ^ (1 << 7), options(nostack, preserves_flags));
+            asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+        }
+    }
+
+    pub(super) fn invlpg(va: u64) {
+        // SAFETY: `invlpg` only invalidates a TLB entry.
+        unsafe { asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) };
+    }
+
+    /// Run `f` with interrupts disabled, restoring the previous IF.
+    pub(super) fn irq_off<R>(f: impl FnOnce() -> R) -> R {
+        let flags: u64;
+        // SAFETY: Reading RFLAGS and `cli` in ring 0 only masks maskable
+        // interrupts; exceptions (usercopy fault fixups) still run.
+        unsafe {
+            asm!("pushfq", "pop {}", "cli", out(reg) flags, options(nomem, preserves_flags));
+        }
+        let r = f();
+        if flags & (1 << 9) != 0 {
+            // SAFETY: Restores the interrupt flag the caller had.
+            unsafe { asm!("sti", options(nomem, nostack, preserves_flags)) };
+        }
+        r
+    }
+}
+
+/// Production initiator on x86 LAPIC.
+pub struct X86 {
+    me: usize,
+}
+
+impl Initiator for X86 {
+    fn cpus(&self) -> usize {
+        NCPUS.load(Ordering::Acquire) as usize
+    }
+    fn self_index(&self) -> usize {
+        self.me
+    }
+    fn is_target(&self, cpu: usize) -> bool {
+        ONLINE[cpu].load(Ordering::SeqCst)
+    }
+    fn local_flush(&mut self, va: u64) {
+        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+        hw::invlpg(va);
+        let _ = va;
+    }
+    fn publish(&mut self, generation: u64) {
+        REQ_GEN.store(generation, Ordering::SeqCst);
+    }
+    fn send_ipi(&mut self, cpu: usize) {
+        // Fixed delivery, physical destination, level assert.
+        crate::lapic::send_ipi(
+            LAPIC.load(Ordering::Relaxed),
+            APIC_ID[cpu].load(Ordering::Acquire),
+            0x4000 | TLB_VECTOR as u32,
+        );
+    }
+    fn acked(&self, cpu: usize) -> u64 {
+        ACK[cpu].load(Ordering::Acquire)
+    }
+    fn relax(&mut self) {
+        core::hint::spin_loop();
+    }
+}
+
+struct X86Responder;
+
+impl Responder for X86Responder {
+    fn read_gen(&self) -> u64 {
+        REQ_GEN.load(Ordering::SeqCst)
+    }
+    fn flush_all(&mut self) {
+        #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+        hw::flush_all();
+    }
+    fn ack(&mut self, cpu: usize, generation: u64) {
+        ACK[cpu].store(generation, Ordering::Release);
+    }
+}
+
+fn self_index() -> usize {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        let id = hw::current_apic_id();
+        let n = NCPUS.load(Ordering::Acquire) as usize;
+        (0..n)
+            .find(|&c| APIC_ID[c].load(Ordering::Acquire) == id)
+            .unwrap_or(0)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    0
+}
+
+/// Register the calling CPU as `index` (BSP = 0) with LAPIC `base`. Sets the
+/// online bit, then flushes the whole local TLB (see module docs).
+pub fn register_cpu(index: usize, base: u64) {
+    if index >= MAX_CPUS {
+        return;
+    }
+    LAPIC.store(base, Ordering::Relaxed);
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    APIC_ID[index].store(hw::current_apic_id(), Ordering::Release);
+    NCPUS.fetch_max(index as u32 + 1, Ordering::AcqRel);
+    ONLINE[index].store(true, Ordering::SeqCst);
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    hw::flush_all();
+}
+
+/// Invalidate `va` on this CPU and every registered CPU. `true` iff all
+/// acknowledged; callers must not free the old frame otherwise.
+pub fn flush_page(va: u64) -> bool {
+    let mut generation = LOCK.lock();
+    let mut a = X86 { me: self_index() };
+    let remote = registered_cpus() > 1;
+    let ok = shootdown(&mut generation, &mut a, va, SPINS);
+    if remote {
+        if ok {
+            SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
+        } else if FAILED.fetch_add(1, Ordering::Relaxed) == 0 {
+            crate::kprintln!(
+                "[rust-kernel] TLB shootdown: CPU did not acknowledge; old frame leaked, never reused"
+            );
+        }
+    }
+    ok
+}
+
+/// IPI handler entry (called from the `TLB_VECTOR` interrupt stub).
+pub extern "sysv64" fn handle_ipi() {
+    respond(&mut X86Responder, self_index());
+    crate::lapic::write(LAPIC.load(Ordering::Relaxed), 0xB0, 0);
+}
+
+/// Usercopy pin: run the user page walk + copy so that no shootdown can
+/// complete while it runs (interrupts disabled on this CPU).
+#[inline(always)]
+pub fn pinned_usercopy<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return hw::irq_off(f);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    f()
+}
+
+/// Guest selftest: a shootdown reaches and is acknowledged by every AP.
+pub fn selftest() -> Result<usize, &'static str> {
+    let n = registered_cpus();
+    let before = stats().0;
+    if !flush_page(0x7fff_0000_0000) {
+        return Err("TLB shootdown not acknowledged by every CPU");
+    }
+    if n > 1 && stats().0 != before + 1 {
+        return Err("TLB shootdown did not count a remote round");
+    }
+    let g = REQ_GEN.load(Ordering::SeqCst);
+    for c in 0..NCPUS.load(Ordering::Acquire) as usize {
+        if c != self_index()
+            && ONLINE[c].load(Ordering::Acquire)
+            && ACK[c].load(Ordering::Acquire) < g
+        {
+            return Err("TLB shootdown: an AP's ack is behind the request");
+        }
+    }
+    Ok(n.saturating_sub(1))
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const N: usize = 3; // CPU 0 initiates; 1 and 2 respond.
+
+    /// Model of the other CPUs: whether each has the old translation cached,
+    /// is inside a pinned usercopy through it, its acknowledged generation, and
+    /// whether an IPI is pending. Responders run only at `relax` points.
+    struct Model {
+        target: [bool; N],
+        pte_present: bool,
+        cached: [bool; N],
+        in_copy: [bool; N],
+        pending: [bool; N],
+        ack: [u64; N],
+        req: u64,
+        /// Generation of the PTE change under test.
+        g_change: u64,
+        responder_cpu: usize,
+    }
+
+    impl Model {
+        /// Invariant: any CPU that acknowledged the change has no stale
+        /// translation and is not copying through it.
+        fn check(&self) {
+            let mut c = 1;
+            while c < N {
+                if self.g_change != 0 && self.ack[c] >= self.g_change {
+                    assert!(!self.cached[c] && !self.in_copy[c]);
+                }
+                c += 1;
+            }
+        }
+
+        /// One nondeterministic step of some other CPU.
+        fn step(&mut self) {
+            let c: usize = kani::any();
+            kani::assume(c >= 1 && c < N);
+            match kani::any::<u8>() % 4 {
+                // Hardware fills the TLB from a present PTE (speculation included).
+                0 => {
+                    if self.pte_present {
+                        self.cached[c] = true;
+                    }
+                }
+                // A usercopy starts through a live translation (interrupts off).
+                1 => {
+                    if self.pte_present || self.cached[c] {
+                        self.cached[c] = true;
+                        self.in_copy[c] = true;
+                    }
+                }
+                2 => self.in_copy[c] = false,
+                // The IPI is delivered only with interrupts enabled.
+                _ => {
+                    if self.pending[c] && !self.in_copy[c] {
+                        self.pending[c] = false;
+                        self.responder_cpu = c;
+                        respond(self, c);
+                    }
+                }
+            }
+            self.check();
+        }
+    }
+
+    impl Responder for Model {
+        fn read_gen(&self) -> u64 {
+            self.req
+        }
+        fn flush_all(&mut self) {
+            self.cached[self.responder_cpu] = false;
+        }
+        fn ack(&mut self, cpu: usize, generation: u64) {
+            self.ack[cpu] = generation;
+            self.check();
+        }
+    }
+
+    impl Initiator for Model {
+        fn cpus(&self) -> usize {
+            N
+        }
+        fn self_index(&self) -> usize {
+            0
+        }
+        fn is_target(&self, cpu: usize) -> bool {
+            self.target[cpu]
+        }
+        fn local_flush(&mut self, _va: u64) {
+            self.cached[0] = false;
+        }
+        fn publish(&mut self, generation: u64) {
+            self.req = generation;
+            self.g_change = generation;
+        }
+        fn send_ipi(&mut self, cpu: usize) {
+            self.pending[cpu] = true;
+        }
+        fn acked(&self, cpu: usize) -> u64 {
+            self.ack[cpu]
+        }
+        fn relax(&mut self) {
+            self.step();
+        }
+    }
+
+    /// @proves_module:tlb
+    /// TLB shootdown ordering + usercopy pin: after an arbitrary interleaving
+    /// of TLB fills, pinned usercopies and IPI deliveries on two other CPUs,
+    /// if production `shootdown` returns `true` then no CPU still caches the
+    /// unmapped translation or is copying through it, so the frame may be
+    /// reused. Every acknowledgement also satisfies this (checked at each ack).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_shootdown_ack_implies_no_stale_translation() {
+        let mut m = Model {
+            target: [true, true, kani::any()],
+            pte_present: true,
+            cached: [true, kani::any(), kani::any()],
+            in_copy: [false, kani::any(), kani::any()],
+            pending: [false; N],
+            ack: [0; N],
+            req: 0,
+            g_change: 0,
+            responder_cpu: 0,
+        };
+        // Non-target CPUs registered after the change: they flushed on
+        // registration and so start clean.
+        if !m.target[2] {
+            m.cached[2] = false;
+            m.in_copy[2] = false;
+        }
+        // Copies start through a cached translation.
+        let mut c = 1;
+        while c < N {
+            if m.in_copy[c] {
+                m.cached[c] = true;
+            }
+            c += 1;
+        }
+        // Prior traffic, then the initiator clears the PTE.
+        m.step();
+        m.pte_present = false;
+        let mut generation: u64 = kani::any();
+        kani::assume(generation < u64::MAX - 1);
+        let ok = shootdown(&mut generation, &mut m, 0x4000, 3);
+        if ok {
+            let mut c = 0;
+            while c < N {
+                if c == 0 || m.target[c] {
+                    assert!(!m.cached[c] && !m.in_copy[c]);
+                }
+                c += 1;
+            }
+        }
+    }
+}

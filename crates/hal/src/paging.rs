@@ -112,12 +112,12 @@ mod x86_64 {
         }
     }
 
+    /// Invalidate `vaddr` on every CPU (local `invlpg` + acknowledged IPI
+    /// shootdown). `false` means some CPU may still cache the old translation:
+    /// the old frame must then never be released.
     #[inline]
-    pub fn flush_tlb(vaddr: u64) {
-        // SAFETY: `invlpg` safely invalidates the TLB entry for `vaddr`.
-        unsafe {
-            asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
-        }
+    pub fn flush_tlb(vaddr: u64) -> bool {
+        crate::tlb::flush_page(vaddr)
     }
 
     fn enable_nxe() {
@@ -205,7 +205,10 @@ mod x86_64 {
             return Err("serialized child mappings are immutable");
         }
         let old = walk::map_4k_in(&mut ActiveTables, read_cr3(), vaddr, frame.addr, flags)?;
-        flush_tlb(vaddr);
+        if !flush_tlb(vaddr) {
+            // Stale translations may remain: leak the replaced leaf.
+            return Ok(0);
+        }
         Ok(old)
     }
 
@@ -249,8 +252,9 @@ mod x86_64 {
             flags,
             FLAG_SHARED,
         )?;
-        flush_tlb(vaddr);
-        release_leaf(old);
+        if flush_tlb(vaddr) {
+            release_leaf(old);
+        }
         Ok(())
     }
 
@@ -260,7 +264,10 @@ mod x86_64 {
             return None;
         }
         let e = walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), vaddr)?;
-        flush_tlb(vaddr);
+        if !flush_tlb(vaddr) {
+            // Never hand back a frame another CPU may still reach: leak it.
+            return None;
+        }
         Some(if e & FLAG_SHARED != 0 {
             Unmapped::Shared(mm::SharedFrame::from_raw(e & ADDR_MASK))
         } else {
@@ -1045,7 +1052,9 @@ mod callback {
     pub(super) fn map(va: u64, bytes: &[u8], flags: PageFlags) -> Result<(), &'static str> {
         let _guard = Guard::enter()?;
         insert(&mut x86_64::Hardware, checked()?, va, bytes, flags)?;
-        x86_64::flush_tlb(va);
+        if !x86_64::flush_tlb(va) {
+            return Err("TLB shootdown not acknowledged");
+        }
         Ok(())
     }
 }
