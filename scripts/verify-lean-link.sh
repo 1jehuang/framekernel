@@ -28,7 +28,7 @@ ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLin
       rk_share_public_only rk_cross_tenant_flush_unskippable snapshotCost_le rk_snapshot_o1 \
       restoreOk_owner rk_restore_owner_only shared_always_flushes unaware_always_flushes \
       rk_unaware_linux_only linuxRef_cost rk_quota_bounds_aware; do echo "#print axioms FormLang.RustLink.$t"; done)" \
-  "$(for t in linuxRunM_eff restore_owner_only budgetCharge_ok budgetCharge_err_unchanged casMap_acl \
+  "$(for t in linuxRunM_eff rk_lcode_extracted linuxRunM_embed restore_owner_only budgetCharge_ok budgetCharge_err_unchanged casMap_acl \
       casMap_budget drain_ok unmapDeferred_defers_only_safe snapshot_ok mmapPopulate_alloc_fail \
       linuxRunM_matches_mirror restore_matches_mirror unmapDeferred_matches_mirror \
       addThread_ok becomeAware_ok call_total drain_total snapshot_total casMap_cost rk_cShare_extracted rk_cSnap_extracted addC_eq_release; do

@@ -382,4 +382,79 @@ def generate(src):
         out.append(f"/-- `{name}` (extracted). -/")
         out.append(f.lean())
         out.append("")
+    for name, role in ORDER:
+        lean = find_fn(src, name, role).lean()
+        if lean.split(" ")[1] in PROG_OF:
+            out.append(f"/-- Cost skeleton of `{name}` as a `Prog` (generated embedding). -/")
+            out.append(embed(lean))
+            out.append("")
     return "\n".join(out)
+
+
+# ---- M -> Prog embedding (cost skeleton) ------------------------------------
+# Re-expresses an emitted, state-independent `M` op as a `Prog MCall Unit`
+# (Core.lean). Only `match`/`forN`/`call`/`return ()` are accepted; anything
+# else (state reads, throws, ifs) fails closed. RustLink2 proves the M op and
+# its Prog skeleton have equal cost (`*_embed`), so `rk.lcode` is extracted.
+PROG_OF = {"linuxRunM": ("linuxRunP", "(op : LinuxOp)")}
+
+
+def _tree(lines):
+    root, stack = [], [(-1, None)]
+    nodes = {id(root): root}
+    cur = [(-1, root)]
+    for ln in lines:
+        if not ln.strip():
+            continue
+        ind = len(ln) - len(ln.lstrip())
+        while cur[-1][0] >= ind:
+            cur.pop()
+        kids = []
+        cur[-1][1].append((ln.strip(), kids))
+        cur.append((ind, kids))
+    return root
+
+
+def _prog(items, ind):
+    pad = " " * ind
+    parts = []
+    items = list(items)
+    while items:
+        text, kids = items.pop(0)
+        if text == "return ()":
+            if kids: raise Fail(f"embed: {text}")
+            continue
+        m = re.fullmatch(r"call (\.\w+|\(\.\w+ \(\w+\)\))", text)
+        if m and not kids:
+            parts.append(f"{pad}(.op {m.group(1)})"); continue
+        m = re.fullmatch(r"forN \((\w+)\) fun \w+ => do", text)
+        if m:
+            parts.append(f"{pad}(.rep ({m.group(1)})\n{_prog(kids, ind + 2)})"); continue
+        m = re.fullmatch(r"match (\w+) with", text)
+        if m:
+            arms = []
+            if kids: raise Fail("embed: match body")
+            while items and items[0][0].startswith("| "):
+                at, ak = items.pop(0)
+                am = re.fullmatch(r"\| (\.\w+ \w+) => do", at)
+                if not am: raise Fail(f"embed: arm {at}")
+                arms.append(f"{pad}  | {am.group(1)} =>\n{_prog(ak, ind + 4)}")
+            parts.append(f"{pad}(match {m.group(1)} with\n" + "\n".join(arms) + ")"); continue
+        raise Fail(f"embed: unsupported `{text}`")
+    if not parts:
+        return f"{pad}.skip"
+    acc = parts[-1]
+    for p in reversed(parts[:-1]):
+        acc = f"{pad}(.seq\n{p}\n{acc})"
+    return acc
+
+
+def embed(lean_def):
+    head, *body = lean_def.split("\n")
+    m = re.match(r"def (\w+) .*: M Unit := do$", head)
+    if not m or m.group(1) not in PROG_OF:
+        raise Fail(f"embed: header {head}")
+    if any(re.search(r"\bbase\b", b) for b in body):
+        raise Fail("embed: body uses base")
+    name, params = PROG_OF[m.group(1)]
+    return f"def {name} {params} : Prog MCall Unit :=\n" + _prog(_tree(body), 2)
