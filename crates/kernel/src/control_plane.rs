@@ -56,6 +56,9 @@ pub fn handle_http_request(
                 );
             }
         };
+        // A fresh tenant session: fenced from whatever ran before (barriers
+        // and SMT core scheduling apply in `hal::percpu::ring3_gate`).
+        let _ = hal::percpu::begin_session();
         // Execute `/bin/hello` from a forked CoW VFS inside a dedicated isolated PML4.
         let child_vfs = vfs.fork();
         let exit_status = if let Ok(elf_bytes) = child_vfs.read_file("/", "/bin/hello") {

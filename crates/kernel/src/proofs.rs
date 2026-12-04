@@ -29,11 +29,26 @@ mod kani_proofs {
     #[kani::unwind(6)]
     fn prove_fork_rng_reseed_advances_epoch_and_diverges() {
         let mut parent = crate::rng::SandboxRng::from_hardware();
-        let mut child = parent.clone();
-        let before_epoch = child.fork_epoch();
-        child.reseed_on_fork();
-        assert_eq!(child.fork_epoch(), before_epoch.wrapping_add(1));
+        let mut child = parent.fork();
+        assert_eq!(child.fork_epoch(), parent.fork_epoch().wrapping_add(1));
         assert_ne!(parent.next_u64(), child.next_u64());
+    }
+
+    /// Proof: both production copy paths of a generator (`fork`, and
+    /// `freeze` + `thaw` used by snapshot restore/fork) reseed: the copy's
+    /// epoch is the source's + 1. `SandboxRng` has no `Clone`, so these are
+    /// the only copies userspace can ever be handed.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_rng_fork_and_thaw_reseed() {
+        let parent = crate::rng::SandboxRng::from_hardware();
+        let e = parent.fork_epoch();
+        assert_eq!(parent.fork().fork_epoch(), e.wrapping_add(1));
+        let frozen = parent.freeze();
+        assert_eq!(frozen.fork_epoch(), e);
+        let a = frozen.thaw();
+        assert_eq!(a.fork_epoch(), e.wrapping_add(1));
+        assert_eq!(a.fork().fork_epoch(), e.wrapping_add(2));
     }
 
     /// Proof: `SnapImage::decode` never panics on arbitrary (tenant-file) bytes

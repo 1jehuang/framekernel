@@ -19,7 +19,7 @@ pub struct TenantSnapshot {
     pub tenant: TenantId,
     pub vfs_snap: VfsSnapshot,
     pub frozen_at_ns: u64,
-    pub base_rng: SandboxRng,
+    pub base_rng: crate::rng::FrozenRng,
 }
 
 /// Thawed tenant state ready to resume Ring 3 execution.
@@ -43,7 +43,7 @@ pub fn freeze(
         tenant,
         vfs_snap: vfs.snapshot(),
         frozen_at_ns: host_clock_ns,
-        base_rng: rng.clone(),
+        base_rng: rng.freeze(),
     }
 }
 
@@ -65,8 +65,7 @@ pub fn thaw(
     // Fork AND restore reseed: a restored snapshot may be restored again
     // (or was already forked), so neither may replay the frozen stream.
     let _ = is_fork;
-    let mut rng = snap.base_rng.clone();
-    rng.reseed_on_fork();
+    let rng = snap.base_rng.thaw();
 
     let clock_offset_ns = host_clock_ns.saturating_sub(snap.frozen_at_ns);
     ThawedTenant {

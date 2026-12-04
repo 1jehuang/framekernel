@@ -1115,6 +1115,7 @@ pub(crate) mod x86_64 {
                 iret,
             } => {
                 if let Some(root) = cr3 {
+                    crate::percpu::ring3_gate();
                     crate::paging::switch_pml4(root);
                 }
                 if let Some((rsp, fs_base)) = switch {
@@ -1346,6 +1347,7 @@ pub(crate) mod x86_64 {
         else {
             terminate_user_from_trap(REJECTED_RETURN_EXIT);
         };
+        crate::percpu::ring3_gate();
         crate::paging::switch_pml4(pml4);
         load_live_fx(&next.fx_state);
         // SAFETY: checked_return_state admitted a canonical user FS.base.
@@ -1866,7 +1868,10 @@ pub(crate) mod x86_64 {
             // KERNEL_GS_BASE for `syscall_entry`'s swapgs. Restoring the pair
             // afterwards keeps an outer syscall's sysret swapgs balanced.
             wr_gs_pair(0, e as u64);
+            // Core scheduling + cross-tenant barriers before any Ring 3 code.
+            crate::percpu::ring3_enter();
             let status = go(e);
+            crate::percpu::ring3_exit();
             wr_gs_pair(saved_gs.0, saved_gs.1);
             (*e).return_rsp = saved_exit_rsp;
             (*e).user_rsp = saved_user_rsp;

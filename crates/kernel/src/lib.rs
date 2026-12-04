@@ -141,10 +141,6 @@ pub(crate) fn bench_sample<T>(f: impl FnOnce() -> (T, i32)) -> (T, i32) {
     r
 }
 
-/// Tenant ids for workload launches (`hal::percpu::NO_TENANT` is the kernel).
-#[cfg(any(target_os = "uefi", target_os = "none"))]
-static NEXT_TENANT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-
 #[cfg(any(target_os = "uefi", target_os = "none"))]
 fn run_build_fixture_in(
     vfs: vfs::CowVfs,
@@ -182,7 +178,9 @@ fn run_build_fixture_in(
     // page cache (their target/ outputs).
     linux_abi::sweep_shared_ro();
     // Every launch is a fresh tenant: fence it off from whoever ran here.
-    let tenant = NEXT_TENANT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // The HAL session tenant is what every Ring 3 entry/switch (BSP and
+    // APs) gates on: core scheduling + barriers (`hal::percpu::ring3_gate`).
+    let tenant = hal::percpu::begin_session();
     assert!(
         hal::mitigation::enter_tenant(tenant),
         "cross-tenant switch not fenced"
@@ -1363,10 +1361,14 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
 
     // Snapshot CSPRNG fork re-seed self-test.
     let parent_rng = rng::SandboxRng::from_hardware();
-    let mut forked_rng = parent_rng.clone();
-    forked_rng.reseed_on_fork();
+    let mut forked_rng = parent_rng.fork();
     assert_ne!(
-        parent_rng.clone().next_u64(),
+        parent_rng.fork().fork_epoch(),
+        parent_rng.fork_epoch(),
+        "forked RNG must advance its epoch"
+    );
+    assert_ne!(
+        parent_rng.freeze().thaw().next_u64(),
         forked_rng.next_u64(),
         "forked RNG must diverge after reseed_on_fork"
     );
@@ -2672,6 +2674,63 @@ fn ap_ring3_probe(online: usize) {
         "[rust-kernel] P0.5 AP Ring 3: gate open, {armed}/{} APs armed, user ELF exited 42 on {ran}/{} APs ({calls} syscalls, {wrong} on wrong CPU)",
         online - 1,
         online - 1
+    );
+    core_sched_probe(online);
+}
+
+/// P1.4 core scheduling on real SMT siblings: while the BSP holds its core
+/// for tenant A, its sibling AP must not start tenant B's Ring 3 code; it
+/// runs as soon as the BSP leaves. Needs `-smp N,threads=2`.
+fn core_sched_probe(online: usize) {
+    use core::sync::atomic::Ordering;
+    let Some(sib) = (1..online).find(|&c| hal::percpu::core_slot(c) == hal::percpu::core_slot(0))
+    else {
+        kprintln!(
+            "[rust-kernel] P1.4 core-sched: no SMT sibling of CPU 0 ({online} CPUs), skipped"
+        );
+        return;
+    };
+    let waits0 = hal::percpu::core_waits();
+    let a = hal::percpu::begin_session();
+    hal::percpu::ring3_enter(); // BSP now holds its core for A
+    let b = hal::percpu::begin_session();
+    AP_PROBE_STATUS.store(i64::MIN, Ordering::Release);
+    let root = hal::paging::create_user_pml4().expect("core-sched probe root");
+    AP_PROBE_ROOT.store(root, Ordering::Release);
+    AP_PROBE_CPU.store(sib, Ordering::Release);
+    hal::percpu::send_resched_ipi(sib);
+    let mut held_spins = 0u64;
+    while held_spins < 20_000_000 {
+        hal::tlb::service_pending();
+        assert_eq!(
+            AP_PROBE_STATUS.load(Ordering::Acquire),
+            i64::MIN,
+            "tenant B ran on CPU {sib} while its sibling CPU 0 held tenant A"
+        );
+        assert_eq!(hal::percpu::core_owner_of(sib), a);
+        held_spins += 1;
+    }
+    let blocked = AP_PROBE_CPU.load(Ordering::Acquire) == sib;
+    hal::percpu::ring3_exit(); // release: B may now run on the core
+    let mut spins = 0u64;
+    while AP_PROBE_CPU.load(Ordering::Acquire) == sib && spins < 200_000_000 {
+        hal::tlb::service_pending();
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    let st = AP_PROBE_STATUS.load(Ordering::Acquire);
+    AP_PROBE_CPU.store(usize::MAX, Ordering::Release);
+    hal::paging::destroy_user_pml4(root).expect("core-sched probe root teardown");
+    assert_eq!(st, 42, "tenant B on CPU {sib} after release");
+    let waited = hal::percpu::core_waits() - waits0;
+    assert!(blocked && waited >= 1, "sibling never waited for the core");
+    let leaked = (0..online)
+        .filter(|&c| hal::percpu::core_owner_of(c) != hal::percpu::NO_TENANT)
+        .count();
+    assert_eq!(leaked, 0, "core claims leaked");
+    kprintln!(
+        "[rust-kernel] P1.4 core-sched: CPU 0 + sibling CPU {sib} ({} threads/core): tenant {b} held off while tenant {a} owned the core, ran after release (waits={waited}, leaked claims=0)",
+        hal::percpu::smt_siblings(0)
     );
 }
 
