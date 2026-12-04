@@ -205,6 +205,108 @@ pub fn efi_usable(conventional: bool, start: u64, pages: u64) -> Option<(u64, u6
     Some((start, pages * PAGE_SIZE))
 }
 
+/// Most UEFI configuration-table entries scanned for the RSDP (firmware
+/// lists a few dozen; a hostile `NumberOfTableEntries` cannot make the
+/// loader read past them indefinitely).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_CONFIG_TABLES: usize = 1024;
+
+/// Entries to scan: `min(n, MAX_CONFIG_TABLES)`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r <= n && r <= MAX_CONFIG_TABLES && (n <= MAX_CONFIG_TABLES ==> r == n),
+))]
+pub fn config_table_count(n: usize) -> usize {
+    if n > MAX_CONFIG_TABLES {
+        MAX_CONFIG_TABLES
+    } else {
+        n
+    }
+}
+
+/// RSDP config-table entry kinds.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const CFG_OTHER: u8 = 0;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const CFG_ACPI10: u8 = 1;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const CFG_ACPI20: u8 = 2;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// RSDP chosen from a config-table history `(kind, addr)`: the first
+/// non-null ACPI 2.0 entry, else the first non-null ACPI 1.0 entry, else 0.
+pub open spec fn first_of(es: Seq<(u8, u64)>, kind: u8) -> u64
+    decreases es.len(),
+{
+    if es.len() == 0 { 0 } else {
+        let p = first_of(es.drop_last(), kind);
+        if p != 0 { p } else if es.last().0 == kind && es.last().1 != 0 { es.last().1 } else { 0 }
+    }
+}
+
+pub open spec fn scan(es: Seq<(u8, u64)>) -> (u64, u64)
+    decreases es.len(),
+{
+    if es.len() == 0 { (0, 0) } else {
+        let (v2, v1) = scan(es.drop_last());
+        rsdp_scan_spec(v2, v1, es.last().0, es.last().1)
+    }
+}
+
+pub open spec fn rsdp_scan_spec(v2: u64, v1: u64, kind: u8, addr: u64) -> (u64, u64) {
+    if addr == 0 { (v2, v1) }
+    else if kind == CFG_ACPI20 && v2 == 0 { (addr, v1) }
+    else if kind == CFG_ACPI10 && v1 == 0 { (v2, addr) }
+    else { (v2, v1) }
+}
+
+/// For a config table of ANY length: the scan state is exactly the first
+/// non-null ACPI 2.0 and ACPI 1.0 pointers seen.
+pub proof fn lemma_scan(es: Seq<(u8, u64)>)
+    ensures scan(es) == (first_of(es, CFG_ACPI20), first_of(es, CFG_ACPI10)),
+    decreases es.len(),
+{
+    if es.len() > 0 { lemma_scan(es.drop_last()); }
+}
+
+} // verus!
+
+/// One config-table entry: keep the first non-null ACPI 2.0 and ACPI 1.0
+/// RSDP pointers (null entries are ignored, never reported as an RSDP).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == rsdp_scan_spec(v2, v1, kind, addr),
+))]
+pub fn rsdp_scan_step(v2: u64, v1: u64, kind: u8, addr: u64) -> (u64, u64) {
+    let null = addr == 0;
+    if null {
+        (v2, v1)
+    } else if kind == CFG_ACPI20 && v2 == 0 {
+        (addr, v1)
+    } else if kind == CFG_ACPI10 && v1 == 0 {
+        (v2, addr)
+    } else {
+        (v2, v1)
+    }
+}
+
+/// The RSDP to use: ACPI 2.0 preferred, else ACPI 1.0, else none.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (if v2 != 0 { Some(v2) } else if v1 != 0 { Some(v1) } else { None }),
+))]
+pub fn rsdp_choice(v2: u64, v1: u64) -> Option<u64> {
+    if v2 != 0 {
+        Some(v2)
+    } else if v1 != 0 {
+        Some(v1)
+    } else {
+        None
+    }
+}
+
 impl BootInfo {
     pub const fn empty() -> Self {
         Self {
@@ -388,6 +490,31 @@ pub mod host_key {
 #[cfg(test)]
 mod mem_quota_tests {
     use super::*;
+
+    #[test]
+    fn rsdp_config_scan_prefers_first_nonnull_acpi20() {
+        let scan = |es: &[(u8, u64)]| {
+            let (mut v2, mut v1) = (0, 0);
+            for &(k, a) in es {
+                (v2, v1) = rsdp_scan_step(v2, v1, k, a);
+            }
+            rsdp_choice(v2, v1)
+        };
+        assert_eq!(scan(&[]), None);
+        assert_eq!(scan(&[(CFG_ACPI20, 0), (CFG_OTHER, 5)]), None);
+        assert_eq!(scan(&[(CFG_ACPI10, 0x10), (CFG_ACPI10, 0x11)]), Some(0x10));
+        assert_eq!(
+            scan(&[
+                (CFG_ACPI10, 0x10),
+                (CFG_ACPI20, 0),
+                (CFG_ACPI20, 0x20),
+                (CFG_ACPI20, 0x21)
+            ]),
+            Some(0x20)
+        );
+        assert_eq!(config_table_count(usize::MAX), MAX_CONFIG_TABLES);
+        assert_eq!(config_table_count(7), 7);
+    }
 
     #[test]
     fn efi_map_plan_rejects_bad_firmware_values() {

@@ -285,22 +285,27 @@ pub unsafe fn exit_boot_services_and_collect_info(
     // SAFETY: boot services are still active.
     info.mem_quota = unsafe { load_mem_quota(st) };
 
-    // Locate ACPI RSDP (prefer ACPI 2.0, fallback to 1.0).
-    if !st.configuration_table.is_null() && st.number_of_table_entries > 0 {
-        let mut rsdp_v1 = None;
-        for i in 0..st.number_of_table_entries {
-            // SAFETY: configuration_table has `number_of_table_entries` valid entries.
+    // Locate ACPI RSDP (prefer ACPI 2.0, fallback to 1.0) through the
+    // Verus-proved `hal::boot::{config_table_count, rsdp_scan_step,
+    // rsdp_choice}`: entry count capped, null pointers ignored, first
+    // non-null pointer of each kind kept. The RSDP bytes are validated later
+    // (checksums) by `hal::acpi::root::rsdp_parse`.
+    if !st.configuration_table.is_null() {
+        let (mut v2, mut v1) = (0u64, 0u64);
+        for i in 0..hal::boot::config_table_count(st.number_of_table_entries) {
+            // SAFETY: configuration_table has `number_of_table_entries` valid
+            // entries and `i` is below it (capped by `config_table_count`).
             let entry = unsafe { &*st.configuration_table.add(i) };
-            if entry.vendor_guid == ACPI_20_TABLE_GUID {
-                info.rsdp_addr = Some(entry.vendor_table as u64);
-                break;
+            let kind = if entry.vendor_guid == ACPI_20_TABLE_GUID {
+                hal::boot::CFG_ACPI20
             } else if entry.vendor_guid == ACPI_10_TABLE_GUID {
-                rsdp_v1 = Some(entry.vendor_table as u64);
-            }
+                hal::boot::CFG_ACPI10
+            } else {
+                hal::boot::CFG_OTHER
+            };
+            (v2, v1) = hal::boot::rsdp_scan_step(v2, v1, kind, entry.vendor_table as u64);
         }
-        if info.rsdp_addr.is_none() {
-            info.rsdp_addr = rsdp_v1;
-        }
+        info.rsdp_addr = hal::boot::rsdp_choice(v2, v1);
     }
 
     // UEFI spec allows a single retry if the map key changes between GetMemoryMap
