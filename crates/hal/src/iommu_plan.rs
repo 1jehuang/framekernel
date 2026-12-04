@@ -203,11 +203,13 @@ pub const fn vtd_root_entry(ctx: u64) -> u64 {
 ))]
 pub const fn vtd_context_entry(slpt: u64, did: u16, aw: u8) -> (u64, u64) {
     let lo = (slpt & ADDR_MASK) | 1;
-    let a = aw as u64 & 7;
+    let x = aw as u64;
+    let a = x & 7;
     let d = did as u64;
     let hi = a | (d << 8);
     #[cfg(verus_keep_ghost)]
     proof! {
+        assert(a <= 7) by (bit_vector) requires a == x & 7u64;
         assert(lo & 1 == 1 && lo & 0xffe == 0
             && lo & 0xffff_ffff_ffff_f000 == slpt & 0x000f_ffff_ffff_f000u64) by (bit_vector)
             requires lo == (slpt & 0x000f_ffff_ffff_f000u64) | 1;
@@ -225,9 +227,9 @@ pub const fn vtd_context_entry(slpt: u64, did: u16, aw: u8) -> (u64, u64) {
     ensures r & 0xf == 1, (r >> 4) & 3 == 1, r >> 6 == 0,
 ))]
 pub const fn qi_cc_global() -> u64 {
-    let r = 0x1 | (1 << 4);
+    let r: u64 = 0x11; // type 1, G = 01
     #[cfg(verus_keep_ghost)]
-    proof! { assert(0x11u64 & 0xf == 1 && (0x11u64 >> 4) & 3 == 1 && 0x11u64 >> 6 == 0) by (bit_vector); }
+    proof! { assert(r & 0xf == 1 && (r >> 4) & 3 == 1 && r >> 6 == 0) by (bit_vector) requires r == 0x11u64; }
     r
 }
 
@@ -239,10 +241,13 @@ pub const fn qi_cc_global() -> u64 {
     ensures r & 0xf == 2, (r >> 4) & 3 == 1, (r >> 6) & 1 == 1, (r >> 7) & 1 == 1, r >> 8 == 0,
 ))]
 pub const fn qi_iotlb_global() -> u64 {
-    let r = 0x2 | (1 << 4) | (1 << 6) | (1 << 7);
+    let r: u64 = 0x2 | (1 << 4) | (1 << 6) | (1 << 7);
     #[cfg(verus_keep_ghost)]
-    proof! { assert(0xd2u64 & 0xf == 2 && (0xd2u64 >> 4) & 3 == 1 && (0xd2u64 >> 6) & 1 == 1
-    && (0xd2u64 >> 7) & 1 == 1 && 0xd2u64 >> 8 == 0) by (bit_vector); }
+    proof! {
+        assert(r == 0xd2u64) by (bit_vector) requires r == 0x2u64 | (1u64 << 4) | (1u64 << 6) | (1u64 << 7);
+        assert(r & 0xf == 2 && (r >> 4) & 3 == 1 && (r >> 6) & 1 == 1
+            && (r >> 7) & 1 == 1 && r >> 8 == 0) by (bit_vector) requires r == 0xd2u64;
+    }
     r
 }
 
@@ -253,7 +258,10 @@ pub const fn qi_iotlb_global() -> u64 {
     ensures r & 0xf == 4, r >> 4 == 0,
 ))]
 pub const fn qi_iec_global() -> u64 {
-    0x4
+    let r: u64 = 0x4;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(r & 0xf == 4 && r >> 4 == 0) by (bit_vector) requires r == 4u64; }
+    r
 }
 
 /// VT-d invalidation-wait descriptor: type 3:0 = 5, IF (4) = 0, SW (5) = 1,
@@ -274,7 +282,7 @@ pub const fn qi_iec_global() -> u64 {
 ))]
 pub const fn qi_wait(status: u32, addr: u64) -> (u64, u64) {
     let s = status as u64;
-    let lo = 0x5 | (1 << 5) | (s << 32);
+    let lo = 0x25 | (s << 32); // type 5, SW (bit 5)
     let hi = addr & !3;
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -300,7 +308,7 @@ pub const fn qi_wait(status: u32, addr: u64) -> (u64, u64) {
 pub const fn qi_next_tail(tail: u64) -> u64 {
     let t = tail & 0xff0;
     #[cfg(verus_keep_ghost)]
-    proof! { assert(t <= 0xff0) by (bit_vector) requires t == tail & 0xff0u64; }
+    proof! { assert(t <= 0xff0 && t & 0xf == 0) by (bit_vector) requires t == tail & 0xff0u64; }
     let r = (t + 16) & 0xff0;
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -308,7 +316,6 @@ pub const fn qi_next_tail(tail: u64) -> u64 {
             && (t < 0xff0 ==> r == t + 16)
             && (t == 0xff0 ==> r == 0)) by (bit_vector)
             requires r == ((t + 16) as u64) & 0xff0u64, t <= 0xff0, t & 0xf == 0;
-        assert(t & 0xf == 0) by (bit_vector) requires t == tail & 0xff0u64;
     }
     r
 }
@@ -393,4 +400,138 @@ pub const fn amd_event_decode(lo: u64) -> (u16, bool, u64) {
     #[cfg(verus_keep_ghost)]
     proof! { assert(d <= 0xffff) by (bit_vector) requires d == lo & 0xffffu64; }
     (d as u16, (lo >> 53) & 1 == 1, lo >> 60)
+}
+
+// ---------------------------------------------------------------------------
+// IO-3: invalidation + completion-wait ordering as a step machine driven by
+// `iommu::inv_sync` (VT-d QI and AMD-Vi command buffer). Proved for any
+// number of descriptors and any spin budget.
+// ---------------------------------------------------------------------------
+
+/// One poll of an invalidation completion: the wait descriptor's status
+/// store landed, still pending, or the hardware reported a queue error.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvPoll {
+    Pending,
+    Done,
+    Error,
+}
+
+/// Why an invalidation did not complete.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvFail {
+    /// A descriptor (or the wait descriptor) could not be queued.
+    Submit,
+    /// The hardware reported a queue error.
+    Queue,
+    /// The spin budget ran out before the status store landed.
+    Timeout,
+}
+
+/// Next action of [`crate::iommu::inv_sync`].
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvStep {
+    /// Reset the completion status word.
+    Arm,
+    /// Queue descriptor `i`.
+    Push(usize),
+    /// Queue the completion-wait descriptor (after every descriptor).
+    PushWait,
+    /// Hand the queue to hardware (after the wait descriptor).
+    Ring,
+    /// Poll number `n` of the status word (after ringing).
+    Poll(u32),
+    /// The status store landed after ringing: every invalidation completed.
+    Done,
+    Fail(InvFail),
+}
+
+/// Result of performing an [`InvStep`] action.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvEv {
+    /// Arm/ring performed, or a push succeeded.
+    Ok,
+    /// A push failed.
+    Rejected,
+    Polled(InvPoll),
+}
+
+/// Transition of the invalidation step machine. Every non-terminal step
+/// has exactly one predecessor shape, so any run that reaches `Done` armed
+/// first, pushed descriptors `0..ndesc` in order, pushed the wait, rang,
+/// and then observed `Done` on a poll: no descriptor is skipped, nothing
+/// is queued after the doorbell, and completion is never assumed without
+/// the hardware status store. A queue error never yields `Done`.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r == InvStep::Arm ==> false,
+        (r matches InvStep::Push(j) ==> j < ndesc && (
+            (j == 0 && s == InvStep::Arm)
+            || (j > 0 && s == InvStep::Push((j - 1) as usize) && ev == InvEv::Ok))),
+        r == InvStep::PushWait ==> (
+            (ndesc == 0 && s == InvStep::Arm)
+            || (ndesc > 0 && s == InvStep::Push((ndesc - 1) as usize) && ev == InvEv::Ok)),
+        r == InvStep::Ring ==> s == InvStep::PushWait && ev == InvEv::Ok,
+        (r matches InvStep::Poll(n) ==> n < spins && (
+            (n == 0 && s == InvStep::Ring)
+            || (n > 0 && s == InvStep::Poll((n - 1) as u32) && ev == InvEv::Polled(InvPoll::Pending)))),
+        r == InvStep::Done ==> s == InvStep::Done
+            || ((s matches InvStep::Poll(_)) && ev == InvEv::Polled(InvPoll::Done)),
+        ev == InvEv::Polled(InvPoll::Error) && (s matches InvStep::Poll(_))
+            ==> r == InvStep::Fail(InvFail::Queue),
+        (s == InvStep::Done || s matches InvStep::Fail(_)) ==> r == s,
+))]
+pub const fn inv_next(s: InvStep, ndesc: usize, spins: u32, ev: InvEv) -> InvStep {
+    match s {
+        InvStep::Arm => {
+            if ndesc > 0 {
+                InvStep::Push(0)
+            } else {
+                InvStep::PushWait
+            }
+        }
+        InvStep::Push(i) => match ev {
+            InvEv::Ok => {
+                if i >= ndesc {
+                    InvStep::Fail(InvFail::Submit)
+                } else if i + 1 < ndesc {
+                    InvStep::Push(i + 1)
+                } else {
+                    InvStep::PushWait
+                }
+            }
+            _ => InvStep::Fail(InvFail::Submit),
+        },
+        InvStep::PushWait => match ev {
+            InvEv::Ok => InvStep::Ring,
+            _ => InvStep::Fail(InvFail::Submit),
+        },
+        InvStep::Ring => {
+            if spins > 0 {
+                InvStep::Poll(0)
+            } else {
+                InvStep::Fail(InvFail::Timeout)
+            }
+        }
+        InvStep::Poll(n) => match ev {
+            InvEv::Polled(InvPoll::Done) => InvStep::Done,
+            InvEv::Polled(InvPoll::Error) => InvStep::Fail(InvFail::Queue),
+            InvEv::Polled(InvPoll::Pending) => {
+                if n < spins && n + 1 < spins {
+                    InvStep::Poll(n + 1)
+                } else {
+                    InvStep::Fail(InvFail::Timeout)
+                }
+            }
+            _ => InvStep::Fail(InvFail::Queue),
+        },
+        InvStep::Done => InvStep::Done,
+        InvStep::Fail(f) => InvStep::Fail(f),
+    }
 }

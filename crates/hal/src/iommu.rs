@@ -572,14 +572,7 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
     }
 }
 
-/// One poll of an invalidation completion: the wait descriptor's status
-/// store landed, still pending, or the hardware reported a queue error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InvPoll {
-    Pending,
-    Done,
-    Error,
-}
+pub use plan::InvPoll;
 
 /// An invalidation queue (VT-d QI or AMD-Vi command buffer). The hardware
 /// implementations are thin MMIO shells; the ordering lives in [`inv_sync`].
@@ -601,25 +594,50 @@ pub trait InvQueue {
 /// processes the queue in order, so `Ok` means every invalidation in `descs`
 /// completed. Any push failure, error poll or `spins` exhaustion is `Err`.
 pub fn inv_sync<Q: InvQueue>(q: &mut Q, descs: &[u64], spins: u32) -> Result<(), &'static str> {
-    q.arm();
-    for &d in descs {
-        q.push(d)?;
-    }
-    q.push_wait()?;
-    q.ring();
-    let mut n = 0;
-    while n < spins {
-        match q.poll() {
-            InvPoll::Done => return Ok(()),
-            InvPoll::Error => return Err("IOMMU: invalidation queue error"),
-            InvPoll::Pending => {
-                #[cfg(not(kani))]
-                core::hint::spin_loop();
+    use plan::{InvEv, InvFail, InvStep};
+    // Driven by the Verus-proved step machine `plan::inv_next`.
+    let mut s = InvStep::Arm;
+    let mut submit_err = "IOMMU: invalidation submit failed";
+    loop {
+        let ev = match s {
+            InvStep::Arm => {
+                q.arm();
+                InvEv::Ok
             }
-        }
-        n += 1;
+            InvStep::Push(i) => match descs.get(i).map(|&d| q.push(d)) {
+                Some(Ok(())) => InvEv::Ok,
+                Some(Err(e)) => {
+                    submit_err = e;
+                    InvEv::Rejected
+                }
+                None => InvEv::Rejected,
+            },
+            InvStep::PushWait => match q.push_wait() {
+                Ok(()) => InvEv::Ok,
+                Err(e) => {
+                    submit_err = e;
+                    InvEv::Rejected
+                }
+            },
+            InvStep::Ring => {
+                q.ring();
+                InvEv::Ok
+            }
+            InvStep::Poll(_) => {
+                let p = q.poll();
+                if p == InvPoll::Pending {
+                    #[cfg(not(kani))]
+                    core::hint::spin_loop();
+                }
+                InvEv::Polled(p)
+            }
+            InvStep::Done => return Ok(()),
+            InvStep::Fail(InvFail::Submit) => return Err(submit_err),
+            InvStep::Fail(InvFail::Queue) => return Err("IOMMU: invalidation queue error"),
+            InvStep::Fail(InvFail::Timeout) => return Err("IOMMU: invalidation wait timed out"),
+        };
+        s = plan::inv_next(s, descs.len(), spins, ev);
     }
-    Err("IOMMU: invalidation wait timed out")
 }
 
 // ---------------------------------------------------------------------------

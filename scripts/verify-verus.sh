@@ -56,7 +56,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
   "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|(1 << 7);|(1 << 5);|VT-d IOTLB invalidation without read drain"
-  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|let lo = 0x5 |let lo = 0x15 |VT-d invalidation wait raises an interrupt instead of writing status"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|let lo = 0x25 |let lo = 0x35 |VT-d invalidation wait raises an interrupt instead of writing status"
   "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|(d << 8);|(d << 3);|VT-d context entry DID in the wrong field (domains alias)"
   "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|(2 << 60);|(3 << 60);|AMD-Vi INVALIDATE_DEVTAB_ENTRY with the wrong opcode"
   "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|0x7fff_ffff_ffff_f003;|0x7fff_ffff_ffff_f001;|AMD-Vi domain invalidation skips page-directory entries"
@@ -120,6 +120,7 @@ MUTANTS=(
   "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|    plan[free] = Some(r);|    plan[0] = Some(r);|prune overwrites a slot that may hold a kept root"
   "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|        if v == 0 \&\& free == SLOTS {|        if free == SLOTS {|place picks a non-free slot"
   "crates/hal/verus/frame_spec.rs|crates/hal/src/frame_spec.rs|    if quiescent(s, f) {|    if cnt(s.pins, f) == 0 {|frame freed while a PTE or unacked TLB entry still reaches it"
+  "crates/hal/verus/frame_spec.rs|crates/hal/src/frame_spec.rs|!s.refs.dom().contains(f), cnt(s.ptes, f) == 0,|!s.refs.dom().contains(f),|a live private frame still mapped by a PTE is promoted to shared"
   "crates/hal/verus/iommu_spec.rs|crates/hal/src/iommu_spec.rs|ledger: s.ledger.remove(f), pt: s.pt.remove((d, f))|ledger: s.ledger.remove(f), pt: s.pt|IOMMU unmap revokes the grant but leaves the PTE"
   "crates/hal/verus/kpti_spec.rs|crates/hal/src/kpti_spec.rs|    va % PAGE == 0 \&\& in_span(va, s)|    va % PAGE == 0|KPTI template maps pages outside the allowlist spans"
   "crates/kernel/verus/pathwalk.rs|crates/kernel/src/pathwalk.rs|        if clen == 2 \&\& dot \&\& scratch[start + 1] == b'.' {|        if clen == 2 \&\& dot \&\& scratch[start + 1] == b'x' {|walk appends a '..' component (escapes the tenant root)"
