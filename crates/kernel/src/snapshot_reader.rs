@@ -10,6 +10,9 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+// The kernel is no_std; the Verus root is a std crate with `Vec` in its prelude
+// and no `extern crate alloc`, so the import must be cfg-gated.
+#[cfg(not(verus_keep_ghost))]
 use alloc::vec::Vec;
 
 /// Why a read failed (mapped to `snapshot_image::ImageError`).
