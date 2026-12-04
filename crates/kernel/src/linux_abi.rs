@@ -1699,6 +1699,30 @@ impl ProcessContext {
     /// pending in the write-back buffer. Every in-kernel reader goes through
     /// this so Linux read-after-write semantics hold on all paths, not only
     /// those routed via `dispatch`'s flush-on-observe rule.
+    /// statx/newfstatat fast path: one resolve + one VFS lock
+    /// ([`CowVfs::stat_node`]). `None` wherever `file_data` would answer
+    /// differently from the stored inode: per-reader cgroup and /proc files,
+    /// this process's unflushed write buffer, files with live shared
+    /// mappings (their length is settled by writeback).
+    fn stat_fast(&self, path: &str) -> Option<crate::vfs::NodeView> {
+        if path.contains("/proc/")
+            || path.ends_with("cgroup.procs")
+            || path.ends_with("cgroup.threads")
+        {
+            return None;
+        }
+        if let Some((wpath, _)) = self.wbuf.as_ref() {
+            if CowVfs::normalize_path(&self.cwd, path).map_or(true, |p| p == *wpath) {
+                return None;
+            }
+        }
+        // Live shared mappings may hold newer bytes under any name.
+        if !shm_file::all_in(&self.vfs).is_empty() {
+            return None;
+        }
+        self.vfs.stat_node(&self.cwd, path)
+    }
+
     fn file_data(&self, cwd: &str, raw: &str) -> Result<FileRef, crate::vfs::VfsError> {
         // Per-reader cgroup membership files: need the caller's pid namespace.
         if raw.ends_with("cgroup.procs") || raw.ends_with("cgroup.threads") {
@@ -4676,6 +4700,20 @@ impl ProcessContext {
                 Ok(p) => p,
                 Err(e) => return e,
             };
+            if let Some(v) = self.stat_fast(&path) {
+                let mut stx = [0u8; 256];
+                stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+                stx[28..30].copy_from_slice(&(v.mode as u16).to_le_bytes());
+                let nlink: u32 = if v.is_dir { 2 } else { v.nlink as u32 };
+                stx[16..20].copy_from_slice(&nlink.to_le_bytes());
+                stx[32..40].copy_from_slice(&v.ino.to_le_bytes());
+                stx[140..144].copy_from_slice(&1u32.to_le_bytes());
+                stx[40..48].copy_from_slice(&v.len.to_le_bytes());
+                return self
+                    .copy_out(statx_ptr, &stx)
+                    .map(|()| 0)
+                    .unwrap_or_else(|e| e);
+            }
             let d = self.vfs.is_dir(&self.cwd, &path);
             let l = if d || matches!(self.vfs.socket_id(&self.cwd, &path), Ok(Some(_))) {
                 if d { 4096u64 } else { 0 }
@@ -4851,6 +4889,20 @@ impl ProcessContext {
                     .map(|()| 0)
                     .unwrap_or_else(|e| e);
             }
+        }
+        if let Some(v) = self.stat_fast(&path) {
+            st[0..8].copy_from_slice(&1u64.to_le_bytes());
+            st[8..16].copy_from_slice(&v.ino.to_le_bytes());
+            st[16..24].copy_from_slice(&v.nlink.to_le_bytes());
+            st[24..28].copy_from_slice(&v.mode.to_le_bytes());
+            if !v.is_dir && !v.is_sock {
+                st[48..56].copy_from_slice(&(v.len as i64).to_le_bytes());
+            }
+            st[56..64].copy_from_slice(&4096i64.to_le_bytes());
+            return self
+                .copy_out(stat_ptr, &st)
+                .map(|()| 0)
+                .unwrap_or_else(|e| e);
         }
         // Same (st_dev, st_ino) identity as fstat/statx: clang's FileManager
         // and cargo dedupe files and directories by it.
@@ -5034,7 +5086,6 @@ impl ProcessContext {
     }
 
     fn sys_execve(&mut self, path_ptr: u64) -> i64 {
-        let _cost = hal::cost::scope(hal::cost::OP_EXEC);
         let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
@@ -6555,8 +6606,6 @@ pub fn take_current_process() -> Option<ProcessContext> {
 /// Demand-paging `#PF` handler registered with `hal::trap::set_page_fault_handler`.
 /// Faults in a single 4 KiB page from the matching `Vma` on first touch.
 pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
-    let _cost = hal::cost::scope(hal::cost::OP_FAULT);
-    hal::cost::add(hal::cost::Cost::PageFault, 1);
     let frame = crate::stats::enter();
     let (ok, kind) = handle_page_fault_inner(cr2, err);
     let kind = if ok || kind == crate::stats::Fault::MemcgOom {
@@ -7075,11 +7124,6 @@ fn resolve_fault(
 
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
-    let _cost = hal::cost::scope(if args.nr < hal::cost::NSYS as u64 {
-        args.nr as u16
-    } else {
-        hal::cost::OP_OTHER
-    });
     let frame = crate::stats::enter();
     let nr = args.nr;
     tasks::note_syscall_entry();
