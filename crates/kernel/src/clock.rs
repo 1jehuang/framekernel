@@ -161,22 +161,8 @@ pub fn realtime_offset_ns() -> u64 {
     REALTIME_OFFSET.load(Ordering::Acquire)
 }
 
-/// A process's `CLOCK_MONOTONIC` at host monotonic time `host_ns`, given its
-/// lag behind the shared timeline (`ProcessContext::mono_lag`, wrapping).
-#[inline]
-pub const fn guest_mono(host_ns: u64, mono_lag: u64) -> u64 {
-    host_ns.wrapping_sub(mono_lag)
-}
-
-/// `mono_lag` of a clone thawed at host time `now_ns` from a process frozen
-/// at host time `frozen_ns` with lag `src_lag`: the frozen interval is
-/// excluded (Linux suspend semantics), so the clone resumes at exactly the
-/// `CLOCK_MONOTONIC` value it had at freeze on every path, including a thaw
-/// whose host clock is behind the freeze clock (cross-boot import).
-#[inline]
-pub const fn thaw_mono_lag(src_lag: u64, frozen_ns: u64, now_ns: u64) -> u64 {
-    src_lag.wrapping_add(now_ns.wrapping_sub(frozen_ns))
-}
+// Verus-proved drift-free freeze/thaw resync (any chain length).
+pub use crate::clock_resync::{guest_mono, thaw_mono_lag};
 
 /// Split ns into a Linux `struct timespec` (`tv_sec`, `tv_nsec`).
 pub fn timespec(ns: u64) -> [u8; 16] {

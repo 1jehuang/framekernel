@@ -8,6 +8,7 @@ pub mod bench;
 pub mod caps;
 pub mod cas;
 pub mod clock;
+pub(crate) mod clock_resync;
 pub mod control_plane;
 mod elf;
 pub mod filedata;
