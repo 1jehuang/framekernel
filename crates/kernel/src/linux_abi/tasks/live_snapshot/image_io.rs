@@ -99,6 +99,9 @@ fn leaf_flags_of(prot: u64) -> PageFlags {
     }
 }
 
+use crate::image_parse as ip;
+const _: () = assert!(ip::PG == crate::snapshot_image::PAGE);
+
 fn words(v: &[u64]) -> Vec<u8> {
     v.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
@@ -149,11 +152,7 @@ fn regs_from_blob(b: &[u8], v2: bool) -> Option<UserRegs> {
     if !privilege::is_user_fs_base(gs) {
         return None;
     }
-    let iret = match w(19) {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
+    let iret = ip::flag_word(w(19))?;
     let (rip, rsp, fs) = (w(7), w(15), w(16));
     if !privilege::is_user_return_rip(rip)
         || !privilege::is_user_return_rsp(rsp)
@@ -634,7 +633,7 @@ fn objects_from_blob(
             OBJ_ORPHAN_PAGES => crate::snapshot_image::MAX_BLOB,
             _ => MAX_PIPE_BYTES,
         })?;
-        let flag = |v: u64| (v <= 1).then_some(v == 1);
+        let flag = ip::flag_word;
         out.push(match k {
             OBJ_PIPE if c == 0 => {
                 let token = Arc::new(());
@@ -661,16 +660,16 @@ fn objects_from_blob(
                 Obj::File(file_off_from(a, bb)?)
             }
             OBJ_ORPHAN if a <= 0o7777 && bb == 0 && c == 0 => {
-                budget -= data.len();
+                budget = ip::budget_take(budget, data.len())?;
                 Obj::Orphan(Arc::new(FileData::from_bytes(data)?), a as u16)
             }
             OBJ_ORPHAN_PAGES if a <= 0o7777 && c == 0 => {
                 let len = usize::try_from(bb).unwrap_or(usize::MAX);
-                if len > budget {
+                let Some(left) = ip::budget_take(budget, len) else {
                     *over_quota = true;
                     return None;
-                }
-                budget -= len;
+                };
+                budget = left;
                 Obj::Orphan(Arc::new(orphan_from_pages(data, len, bodies)?), a as u16)
             }
             _ => return None,
@@ -686,30 +685,31 @@ fn orphan_from_pages(
     len: usize,
     bodies: &BTreeMap<crate::cas::CasDigest, Vec<u8>>,
 ) -> Option<FileData> {
-    const PG: usize = crate::snapshot_image::PAGE;
     let mut f = FileData::new();
     f.set_len(len)?;
     let mut r = table;
-    for i in 0..len.div_ceil(PG) {
+    // Verus `image_parse`: `page_len` gives 0 < n <= PG with off + n <=
+    // len (`lemma_walk_step`: offsets are k * PG, ending at len), and
+    // `orphan_entry` never consumes more than the table has left.
+    let mut off = 0;
+    while off < len {
+        let n = ip::page_len(len, off);
         let (&tag, rest) = r.split_first()?;
+        let used = ip::orphan_entry(rest.len(), tag)?;
+        let (dig, rest) = rest.split_at(used);
         r = rest;
-        if tag == 0 {
-            continue;
+        if used == ip::DIGEST_BYTES {
+            let mut d = [0u64; 4];
+            for (w, c) in d.iter_mut().zip(dig.chunks_exact(8)) {
+                *w = u64::from_le_bytes(c.try_into().ok()?);
+            }
+            let body = bodies.get(&crate::cas::CasDigest(d))?;
+            if body.get(n..)?.iter().any(|&b| b != 0) {
+                return None;
+            }
+            f.write_at(off, &body[..n])?;
         }
-        if tag != 1 || r.len() < 32 {
-            return None;
-        }
-        let mut d = [0u64; 4];
-        for (j, w) in d.iter_mut().enumerate() {
-            *w = u64::from_le_bytes(r[j * 8..j * 8 + 8].try_into().ok()?);
-        }
-        r = &r[32..];
-        let body = bodies.get(&crate::cas::CasDigest(d))?;
-        let n = (len - i * PG).min(PG);
-        if body[n..].iter().any(|&b| b != 0) {
-            return None;
-        }
-        f.write_at(i * PG, &body[..n])?;
+        off += n;
     }
     r.is_empty().then_some(f)
 }
@@ -833,11 +833,11 @@ fn zombies_from_blob(b: &[u8], nprocs: usize) -> Option<Vec<(usize, i64, i32)>> 
     }
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        let (parent, vpid, status) = (r.u64()? as usize, r.u64()?, r.u64()?);
-        if parent >= nprocs || vpid == 0 || vpid > i32::MAX as u64 || status > u32::MAX as u64 {
+        let (parent, vpid, status) = (r.u64()?, r.u64()?, r.u64()?);
+        if !ip::zombie_ok(parent, nprocs, vpid, status) {
             return None;
         }
-        out.push((parent, vpid as i64, status as u32 as i32));
+        out.push((parent as usize, vpid as i64, status as u32 as i32));
     }
     r.done().then_some(out)
 }
