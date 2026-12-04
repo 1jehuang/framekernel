@@ -496,11 +496,7 @@ fn record(tag: &str, f: [u64; REC_FIELDS - 3]) {
 
 fn median(v: &mut [u64]) -> u64 {
     v.sort_unstable();
-    if v.is_empty() {
-        0
-    } else {
-        v[v.len() / 2]
-    }
+    if v.is_empty() { 0 } else { v[v.len() / 2] }
 }
 
 /// Re-print every run of consecutive same-tag workload samples as one line:

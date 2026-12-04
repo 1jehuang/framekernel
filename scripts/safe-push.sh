@@ -17,10 +17,26 @@
 #        stale-tree overwrite of 9517e9e, 72ca6bd, 2c31e99, b66c11e).
 #
 # usage: scripts/safe-push.sh --sha COMMIT [--tree TREE] [--dry-run] [--allow-delete]
+#
+# hal Kani gate: a push whose tree changes crates/hal is refused unless
+# scripts/gate-hal-kani.sh stamped that exact crates/hal tree (every hal
+# `#[kani::proof]` passed on the cloud runner). Override only for an emergency
+# with --skip-hal-kani "reason" (printed, and recorded in the commit trailer
+# for path pushes).
+#
 #        Push an already-built (and gated) commit as-is, never reading the
 #        worktree. COMMIT must have exactly one parent == current origin/main
 #        (rebase and re-gate if main moved) and, with --tree, that exact tree.
 set -euo pipefail
+hal_kani_ok() { # $1 base, $2 commit-or-tree
+  local h; h=$(git rev-parse "$2:crates/hal" 2>/dev/null || true)
+  [ "$h" = "$(git rev-parse "$1:crates/hal" 2>/dev/null || true)" ] && return 0
+  [ -n "$skipkani" ] && { echo "WARNING: hal Kani gate skipped: $skipkani"; return 0; }
+  [ -f "$(git rev-parse --git-common-dir)/rk-gates/hal-kani/$h" ] && { echo "hal Kani gate: stamped ($h)"; return 0; }
+  echo "REFUSING: crates/hal changed but hal tree $h has no Kani stamp. Run scripts/gate-hal-kani.sh <commit> (cloud) first."
+  return 1
+}
+skipkani=""
 msg=""; dry=0; allowdel=0; allowrev=0; since=""; paths=(); sha=""; wanttree=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -31,6 +47,7 @@ while [ $# -gt 0 ]; do
     --since) since="$2"; shift 2 ;;
     --allow-delete) allowdel=1; shift ;;
     --allow-revert) allowrev=1; shift ;;
+    --skip-hal-kani) skipkani="$2"; shift 2 ;;
     *) paths+=("$1"); shift ;;
   esac
 done
@@ -50,6 +67,7 @@ if [ -n "$sha" ]; then
   dels=$(git diff --numstat "$base" "$c" | awk '$2>200{print $3" (-"$2")"}')
   [ -z "$dels" ] || [ $allowdel = 1 ] || { echo "REFUSING: >200 deleted lines in: $dels (pass --allow-delete if intended)"; exit 1; }
   [ $allowrev = 1 ] || git show origin/main:scripts/stale-guard.py | python3 - "$base" "$c" || exit 1
+  hal_kani_ok "$base" "$c" || exit 1
   [ $dry = 1 ] && { echo "dry run, not pushed"; exit 0; }
   # Not a force push: a racing push makes this fail, never overwrites.
   git push -q origin "$c:refs/heads/main" && { echo "pushed $c"; exit 0; }
@@ -93,6 +111,10 @@ for attempt in 1 2 3; do
   dels=$(git diff --numstat "$base" "$tree" | awk '$2>200{print $3" (-"$2")"}')
   [ -z "$dels" ] || [ $allowdel = 1 ] || { echo "REFUSING: >200 deleted lines in: $dels (pass --allow-delete if intended)"; exit 1; }
   [ $allowrev = 1 ] || git show origin/main:scripts/stale-guard.py | python3 - "$base" "$tree" || exit 1
+  hal_kani_ok "$base" "$tree" || [ $dry = 1 ] || exit 1
+  [ -z "$skipkani" ] || ! [ "$(git rev-parse "$tree:crates/hal")" != "$(git rev-parse "$base:crates/hal")" ] || msg="$msg
+
+hal-kani-skipped: $skipkani"
   c=$(git commit-tree "$tree" -p "$base" -m "$msg")
   echo "commit $c"
   [ $dry = 1 ] && { echo "dry run, not pushed"; exit 0; }

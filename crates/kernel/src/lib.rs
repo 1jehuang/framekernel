@@ -16,9 +16,9 @@ pub mod inet;
 pub mod lazyfs;
 mod linux_abi;
 pub mod mounts;
-pub mod pathwalk;
 pub mod net;
 pub mod ownership;
+pub mod pathwalk;
 pub mod proc;
 pub mod procmaps;
 pub mod proofs;
@@ -28,6 +28,7 @@ pub mod rng;
 pub mod runq;
 pub mod sched;
 mod scripted;
+pub mod sidedoor;
 mod signal;
 pub mod smol_net;
 pub mod snapshot;
@@ -202,7 +203,10 @@ fn run_build_fixture_in(
     // PML4s without a per-page unmap): no leaf may still reference a shared
     // frame, or the frame would never be freed.
     let mapped = hal::mm::shared_mapped_refs();
-    assert!(mapped == 0, "{path}: {mapped} shared-frame refs leaked by teardown");
+    assert!(
+        mapped == 0,
+        "{path}: {mapped} shared-frame refs leaked by teardown"
+    );
     let tsc_hz = hal::rng::tsc_hz().0.max(1);
     kprintln!(
         "[workload] {} {} status={} cycles={} ms={} frames_in_use={} shared_ro={} shared_freed={} heap={}K label={}",
@@ -481,6 +485,12 @@ fn nic_irq_get_probe<D: smoltcp::phy::Device>(
     let t0 = hal::rng::rdtsc();
     let r = smol_net::http_get(nic, mac, cfg, server, host, path, 20_000, 0);
     let us = clock::tsc_to_ns(hal::rng::rdtsc().wrapping_sub(t0)) / 1_000;
+    // Waits poll with IF=0: a completion MSI that beat the next halt is still
+    // pending in the LAPIC IRR. Open one interrupt window (local_irq_enable)
+    // so it is counted; a truly lost MSI still reads 0 after the backstop.
+    if hal::trap::device_irqs() == irq0 {
+        hal::trap::idle_until_interrupt();
+    }
     hal::trap::stop_preempt_timer();
     let (irqs, wakes, spins) = (
         hal::trap::device_irqs() - irq0,
@@ -2690,7 +2700,7 @@ fn core_sched_probe(online: usize) {
     };
     let waits0 = hal::percpu::core_waits();
     let a = hal::percpu::begin_session();
-    hal::percpu::ring3_enter(); // BSP now holds its core for A
+    let _gate = hal::percpu::ring3_enter(); // BSP now holds its core for A
     let b = hal::percpu::begin_session();
     AP_PROBE_STATUS.store(i64::MIN, Ordering::Release);
     let root = hal::paging::create_user_pml4().expect("core-sched probe root");

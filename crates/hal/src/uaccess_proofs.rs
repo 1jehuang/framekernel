@@ -78,7 +78,11 @@ fn prove_permission_walk_matches_four_level_contract() {
     let p0 = entries[0] & required == required;
     let p1 = entries[1] & required == required;
     let p2 = entries[2] & required == required;
-    let p3 = entries[3] & required == required;
+    // Fork CoW: a level-1 leaf carrying both COW and COW_W is logically
+    // writable (the copy's write fault breaks the share); P and U still required.
+    let cow_w = paging::FLAG_COW | paging::FLAG_COW_W;
+    let p3 = entries[3] & required == required
+        || (write && entries[3] & cow_w == cow_w && entries[3] & REQUIRED_READ == REQUIRED_READ);
     let next0 = entries[0] & TABLE_ADDRESS_MASK != 0;
     let next1 = entries[1] & TABLE_ADDRESS_MASK != 0;
     let next2 = entries[2] & TABLE_ADDRESS_MASK != 0;

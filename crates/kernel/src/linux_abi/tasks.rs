@@ -1031,6 +1031,18 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
         if t.expired(now) {
             return FutexWait::Act(SyscallAction::Return(-ETIMEDOUT));
         }
+        // Linux order: enqueue before the final word check, so a remote
+        // FUTEX_WAKE after the word changed always finds this waiter
+        // (modelcheck kernel_futex proves the check-then-arm order loses it).
+        if let Some(k) = nonpriv.then(|| proc.futex_shared_key(args.a1)).flatten() {
+            futex_shared::SHARED
+                .lock()
+                .arm_parked(me.0, me.1, k, args.a1);
+            if futex_word_changed(proc, args.a1, args.a3) {
+                futex_shared::SHARED.lock().cancel(me.0, me.1);
+                return FutexWait::Act(SyscallAction::Return(-EAGAIN));
+            }
+        }
         let next = proc.runnable.pop_front().expect("nonempty");
         let mut regs = hal::syscall::current_user_regs();
         regs.rax = 0;
@@ -1047,12 +1059,6 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
                 0
             },
         };
-        // A shared word: other processes' wakes reach this parked thread.
-        if let Some(k) = nonpriv.then(|| proc.futex_shared_key(args.a1)).flatten() {
-            futex_shared::SHARED
-                .lock()
-                .arm_parked(me.0, me.1, k, args.a1);
-        }
         proc.futex_parked.push((args.a1, t.deadline(), saved));
         proc.active_tid = next.tid;
         proc.sig_blocked = next.sig_blocked;
@@ -1072,6 +1078,13 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
     };
     if let Some(k) = key {
         futex_shared::SHARED.lock().arm(me.0, me.1, k);
+        // Re-check after enqueueing (Linux order). A wake that ran before
+        // arm() left no mark; the word change it published is seen here.
+        if futex_word_changed(proc, args.a1, args.a3) {
+            proc.task.wait_deadline = None;
+            futex_shared::SHARED.lock().cancel(me.0, me.1);
+            return FutexWait::Act(SyscallAction::Return(-EAGAIN));
+        }
     }
     if ts.is_none() {
         return match key {
@@ -1095,6 +1108,12 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
         return FutexWait::Act(SyscallAction::Return(-ETIMEDOUT));
     }
     FutexWait::Block(d)
+}
+
+/// Re-read a futex word after enqueueing; a fault counts as changed.
+fn futex_word_changed(proc: &mut ProcessContext, uaddr: u64, val: u64) -> bool {
+    let mut cur = [0u8; 4];
+    proc.copy_in(uaddr, &mut cur).is_err() || u32::from_le_bytes(cur) != val as u32
 }
 
 /// Timer hook: preempt the running task once its slice is used and another
@@ -1155,7 +1174,14 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
         }
     }
     parent.flush_wbuf();
-    let mut child = spawn_child_context(parent, pid);
+    let mut child = match spawn_child_context(parent, pid) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = paging::destroy_user_pml4(child_pml4);
+            s.pids.abort_spawn(1);
+            return SyscallAction::Return(e);
+        }
+    };
     child.vmas = parent.vmas.clone();
     child.task.pml4 = child_pml4;
     child.task.owns_pml4 = true;
@@ -1190,7 +1216,13 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
     }
     parent.flush_wbuf();
     let pid = alloc_pid();
-    let mut child = spawn_child_context(parent, pid);
+    let mut child = match spawn_child_context(parent, pid) {
+        Ok(c) => c,
+        Err(e) => {
+            s.pids.abort_spawn(1);
+            return SyscallAction::Return(e);
+        }
+    };
     child.vmas = core::mem::take(&mut parent.vmas);
     child.task.pml4 = parent.task.pml4;
     child.task.owns_pml4 = false;
@@ -1219,12 +1251,13 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
 }
 
 /// Common child construction for fork/vfork (fds, signals, cwd, CSPRNG).
-fn spawn_child_context(parent: &ProcessContext, pid: i64) -> ProcessContext {
+/// `Err(EMFILE)`: the fd-table copy would exceed the tenant fd quota.
+fn spawn_child_context(parent: &ProcessContext, pid: i64) -> Result<ProcessContext, i64> {
     let mut child = ProcessContext::new(pid, parent.vfs.share());
     child.cwd = parent.cwd.clone();
     child.exe = parent.exe.clone();
     child.prctl = parent.prctl.for_child();
-    child.inherit_fds(parent, false);
+    child.inherit_fds(parent, false)?;
     child.brk_cur = parent.brk_cur;
     child.mmap_next = parent.mmap_next;
     child.rlimits = parent.rlimits;
@@ -1235,7 +1268,7 @@ fn spawn_child_context(parent: &ProcessContext, pid: i64) -> ProcessContext {
     child.rng.reseed_on_fork();
     child.task.parent = parent.pid;
     child.task.ns = parent.task.ns;
-    child
+    Ok(child)
 }
 
 /// A vfork child is done with the borrowed address space (exec or exit):

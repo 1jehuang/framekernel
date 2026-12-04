@@ -1,0 +1,91 @@
+//! The kernel spinlock. Shared verbatim with `crates/modelcheck` (Loom), so
+//! everything it touches goes through `super::sync`.
+
+use super::sync::{AtomicBool, LockCell, Ordering, contended_spin, shim_const_fn, spin_loop};
+
+/// Simple spinlock for early single-core / SMP-safe kernel access.
+pub struct SpinLock<T> {
+    locked: AtomicBool,
+    data: LockCell<T>,
+}
+
+// SAFETY: SpinLock enforces mutual exclusion via atomic compare-exchange.
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+
+impl<T> SpinLock<T> {
+    shim_const_fn! {
+    pub fn new(data: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: LockCell::new(data),
+        }
+    }
+    }
+
+    pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        let mut spins: u32 = 0;
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            spin_loop();
+            // A CPU spinning here (often with interrupts off) may be the very
+            // CPU a shootdown initiator holding this lock is waiting on: answer
+            // pending TLB requests so the initiator cannot time out on us.
+            // Pinned usercopies still never answer (`service_pending`).
+            spins = spins.wrapping_add(1);
+            if spins % 256 == 0 {
+                contended_spin();
+            }
+        }
+        SpinLockGuard { lock: self }
+    }
+
+    /// Acquire without spinning; `None` if held.
+    pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| SpinLockGuard { lock: self })
+    }
+}
+
+pub struct SpinLockGuard<'a, T> {
+    lock: &'a SpinLock<T>,
+}
+
+impl<T> core::ops::Deref for SpinLockGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: Guard holds the spinlock exclusively.
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> core::ops::DerefMut for SpinLockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: Guard holds the spinlock exclusively.
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for SpinLockGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
+impl<T> SpinLockGuard<'_, T> {
+    /// Release the lock while `f` runs (an idle wait other CPUs must be
+    /// able to interrupt with work), then reacquire it. The guarded data may
+    /// have changed when this returns.
+    pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        self.lock.locked.store(false, Ordering::Release);
+        let r = f();
+        // Reacquire through `lock` (answers pending TLB shootdowns while
+        // spinning) and keep this guard as the sole owner.
+        core::mem::forget(self.lock.lock());
+        r
+    }
+}

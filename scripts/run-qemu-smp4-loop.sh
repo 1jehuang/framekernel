@@ -6,6 +6,9 @@
 #   FATAL  printed panic / KPTI fatal (rc 35)
 #   FAIL   anything else (timeout, missing marker)
 # usage: scripts/run-qemu-smp4-loop.sh N      (exit 0 only if all N PASS)
+# HANG_DUMP=1: after HANG_QUIET_SECS (default 45) of serial silence, dump every
+# vCPU's registers + symbolized stack over QMP to $OUT/hang-<i>/backtrace.txt
+# (scripts/qemu-hang-dump.py) before the run's timeout kills QEMU.
 # Per-run serial logs land in $JOB_OUT (cloud runner) or target/smp4-loop/.
 set -uo pipefail
 N="${1:?usage: $0 N}"
@@ -19,9 +22,19 @@ export RUSTC_QEMU_EXTRA="${RUSTC_QEMU_EXTRA:-} -smp 4"
 declare -A count=([PASS]=0 [RESET]=0 [FATAL]=0 [FAIL]=0)
 for i in $(seq 1 "$N"); do
   log="$OUT/run-$i.log"
+  serial="$RUSTC_QEMU_RUN_DIR/qemu-rustc.serial.log"
+  extra=$RUSTC_QEMU_EXTRA dumper=
+  if [[ ${HANG_DUMP:-0} == 1 ]]; then
+    sock="$RUSTC_QEMU_RUN_DIR/qmp.sock"; rm -f "$sock" "$serial"; mkdir -p "$RUSTC_QEMU_RUN_DIR"
+    export RUSTC_QEMU_EXTRA="$extra -qmp unix:$sock,server,nowait"
+    python3 "$ROOT/scripts/qemu-hang-dump.py" "$sock" "$serial" "$OUT/hang-$i" "${HANG_QUIET_SECS:-45}" \
+      "$ROOT/target/x86_64-unknown-uefi/release/boot-uefi.efi" 2>> "$OUT/hang-$i.log" &
+    dumper=$!
+  fi
   "$ROOT/scripts/run-qemu-rustc.sh" > "$log" 2>&1
   rc=$?
-  serial="$RUSTC_QEMU_RUN_DIR/qemu-rustc.serial.log"
+  export RUSTC_QEMU_EXTRA=$extra
+  [[ -n $dumper ]] && { rm -f "$sock"; wait "$dumper"; }
   if [[ $rc -eq 0 ]] && grep -aq 'Compiler workload acceptance: PASS' "$log"; then v=PASS
   elif grep -aq 'QEMU exited with code: 0 ' "$log"; then v=RESET
   elif grep -aq 'FATAL\|PANIC' "$serial" 2>/dev/null; then v=FATAL

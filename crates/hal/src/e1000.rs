@@ -12,12 +12,11 @@
 use crate::mm::{self, PhysFrame};
 use crate::pci::PciDevice;
 
-/// Descriptors per ring (16 bytes each, one 4 KiB frame holds 256).
-pub const RING_LEN: usize = 32;
-/// Per-descriptor packet buffer size (RCTL.BSIZE = 2048).
-pub const BUF_SIZE: usize = 2048;
-const BUFS_PER_FRAME: usize = 4096 / BUF_SIZE;
-const BUF_FRAMES: usize = RING_LEN / BUFS_PER_FRAME;
+/// Verus-proved pure core: descriptor/buffer offsets, RX decode, RX step plan.
+#[path = "e1000_ring.rs"]
+pub mod ring;
+use ring::{BUF_FRAMES, DESC_DD};
+pub use ring::{BUF_SIZE, RING_LEN, decode_rx_desc};
 
 const REG_CTRL: u64 = 0x0000;
 const REG_STATUS: u64 = 0x0008;
@@ -57,8 +56,6 @@ const TCTL_PSP: u32 = 1 << 3;
 const TX_CMD_EOP: u8 = 1 << 0;
 const TX_CMD_IFCS: u8 = 1 << 1;
 const TX_CMD_RS: u8 = 1 << 3;
-const DESC_DD: u8 = 1 << 0;
-const RX_EOP: u8 = 1 << 1;
 
 /// QEMU `-device e1000` (82540EM), common 8254x parts, and the 82574L
 /// (QEMU `-device e1000e`, which adds MSI/MSI-X; legacy descriptors still work).
@@ -100,21 +97,6 @@ pub const fn encode_tx_desc(addr: u64, len: u16) -> [u8; 16] {
     ]
 }
 
-/// Decode a legacy RX descriptor write-back: `Some(len)` once DD is set on an EOP
-/// descriptor with no errors; `Err(())` for a completed but unusable descriptor.
-#[inline]
-pub fn decode_rx_desc(desc: &[u8; 16]) -> Option<Result<usize, ()>> {
-    let status = desc[12];
-    if status & DESC_DD == 0 {
-        return None;
-    }
-    let len = u16::from_le_bytes([desc[8], desc[9]]) as usize;
-    if status & RX_EOP == 0 || desc[13] != 0 || len == 0 || len > BUF_SIZE {
-        return Some(Err(()));
-    }
-    Some(Ok(len))
-}
-
 pub struct E1000 {
     bar0: u64,
     mac: [u8; 6],
@@ -124,6 +106,8 @@ pub struct E1000 {
     tx_bufs: [PhysFrame; BUF_FRAMES],
     rx_next: usize,
     tx_next: usize,
+    /// RX stopped: a slot's buffer lost its DMA grant (see `ring::rx_plan`).
+    rx_halted: bool,
     tx_packets: u64,
     rx_packets: u64,
     /// Owning device: every descriptor target is checked against its grants.
@@ -132,7 +116,8 @@ pub struct E1000 {
 
 #[inline]
 fn buf_addr(frames: &[PhysFrame; BUF_FRAMES], i: usize) -> u64 {
-    frames[i / BUFS_PER_FRAME].addr() + ((i % BUFS_PER_FRAME) * BUF_SIZE) as u64
+    let (f, off) = ring::buf_loc(i % RING_LEN);
+    frames[f].addr() + off
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -151,7 +136,7 @@ impl E1000 {
     }
 
     fn desc_ptr(ring: &PhysFrame, i: usize) -> *mut [u8; 16] {
-        crate::phys::ptr::<[u8; 16]>(ring.addr() + ((i % RING_LEN) * 16) as u64)
+        crate::phys::ptr::<[u8; 16]>(ring.addr() + self::ring::desc_offset(i))
     }
 
     /// Reset the controller, program rings and enable RX/TX, MSI-driven when
@@ -188,6 +173,7 @@ impl E1000 {
             tx_bufs,
             rx_next: 0,
             tx_next: 0,
+            rx_halted: false,
             tx_packets: 0,
             rx_packets: 0,
             dev: *dev,
@@ -321,7 +307,7 @@ impl E1000 {
         // SAFETY: Same descriptor bounds as above.
         unsafe { core::ptr::write_volatile(Self::desc_ptr(&self.tx_ring, i), d) };
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        self.tx_next = (i + 1) % RING_LEN;
+        self.tx_next = ring::next(i);
         self.wr(REG_TDT, self.tx_next as u32);
         self.tx_packets += 1;
         Ok(())
@@ -335,43 +321,48 @@ impl E1000 {
     }
 
     /// Poll the RX ring; copies at most one received frame into `out`.
+    /// Each step follows the Verus-proved [`ring::rx_plan`].
     pub fn receive(&mut self, out: &mut [u8]) -> Option<usize> {
+        if self.rx_halted {
+            return None;
+        }
         loop {
             let i = self.rx_next;
-            // SAFETY: Descriptor index bounded by RING_LEN within owned RX ring frame.
+            // SAFETY: `desc_offset` keeps the descriptor within the owned RX ring frame.
             let d = unsafe { core::ptr::read_volatile(Self::desc_ptr(&self.rx_ring, i)) };
-            let res = decode_rx_desc(&d)?;
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            let got = match res {
-                Ok(len) if len <= out.len() => {
-                    // SAFETY: `len <= BUF_SIZE` (checked by decode) bounds the read to
-                    // the driver-owned RX buffer for slot `i`.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            crate::phys::ptr::<u8>(buf_addr(&self.rx_bufs, i)) as *const u8,
-                            out.as_mut_ptr(),
-                            len,
-                        )
-                    };
-                    Some(len)
-                }
-                _ => None,
-            };
-            let mut fresh = [0u8; 16];
+            let res = decode_rx_desc(&d);
             let rb = buf_addr(&self.rx_bufs, i);
-            if !self.gate(rb, BUF_SIZE as u64) {
-                // Never hand the device a revoked buffer: leave the slot
-                // owned by software (the ring shrinks rather than leaks).
-                self.rx_next = (i + 1) % RING_LEN;
-                return got;
+            let plan = ring::rx_plan(res, out.len(), res.is_some() && self.gate(rb, BUF_SIZE as u64));
+            if res.is_none() {
+                return None;
             }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            if let Some(len) = plan.copy {
+                // SAFETY: `len <= BUF_SIZE` and `len <= out.len()` (rx_plan) bound
+                // the read to the driver-owned RX buffer of slot `i` (buf_loc).
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        crate::phys::ptr::<u8>(rb) as *const u8,
+                        out.as_mut_ptr(),
+                        len,
+                    )
+                };
+            }
+            if plan.halt {
+                // The buffer lost its grant: never hand it back, and never step
+                // past the completed descriptor (it would replay next lap).
+                self.rx_halted = true;
+                self.wr(REG_RCTL, self.rd(REG_RCTL) & !RCTL_EN);
+                return plan.copy;
+            }
+            let mut fresh = [0u8; 16];
             fresh[..8].copy_from_slice(&rb.to_le_bytes());
             // SAFETY: Same RX descriptor bounds; hand the slot back to the device.
             unsafe { core::ptr::write_volatile(Self::desc_ptr(&self.rx_ring, i), fresh) };
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.wr(REG_RDT, i as u32);
-            self.rx_next = (i + 1) % RING_LEN;
-            if let Some(len) = got {
+            self.rx_next = ring::next(i);
+            if let Some(len) = plan.copy {
                 self.rx_packets += 1;
                 return Some(len);
             }
@@ -413,7 +404,7 @@ impl E1000 {
         // SAFETY: same descriptor bounds as `transmit`.
         unsafe { core::ptr::write_volatile(Self::desc_ptr(&self.tx_ring, i), d) };
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        self.tx_next = (i + 1) % RING_LEN;
+        self.tx_next = ring::next(i);
         self.wr(REG_TDT, self.tx_next as u32);
         let mut faults = 0;
         for _ in 0..2_000_000u32 {
@@ -485,6 +476,7 @@ impl E1000 {
 
 #[cfg(test)]
 mod tests {
+    use super::ring::RX_EOP;
     use super::*;
 
     #[test]

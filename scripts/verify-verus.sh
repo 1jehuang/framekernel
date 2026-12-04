@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Verus gate: verify every production module that carries Verus specs.
+#
+# Run on the mem64 cloud runner, never the laptop:
+#   scripts/cloud-qemu.sh --mem64 scripts/verify-verus.sh
+# (works in the stock rk-arch image: Verus and its pinned toolchain are
+# downloaded once into $VERUS_CACHE, /srv/rk/verus on the runner).
+#
+# What is verified: crate roots crates/*/verus/*.rs. Each root may only pull
+# production files in by `#[path = "../src/..."] mod x;` (checked below), so
+# Verus checks the exact code rustc compiles into the kernel, never a copy.
+# Production files attach specs with `cfg_attr(verus_keep_ghost, verus_spec(..))`
+# and `verus! {}` blocks under `cfg(verus_keep_ghost)`: a normal build sees
+# plain Rust and has no Verus dependency.
+#
+# Each root then has mutants (MUTANTS below) that must FAIL verification, so
+# a vacuous spec or a no-op proof cannot pass the gate.
+#
+# Toolchain pin (update all three together; see docs/PROOF-COVERAGE.md):
+VERUS_VERSION=0.2026.11.29.f823b28
+VERUS_SHA256=1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16
+VERUS_RUST=1.100.0   # version.json "toolchain" of that release
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+if [[ -w /srv/rk ]]; then def_cache=/srv/rk/verus; else def_cache="$HOME/.cache/rk-verus"; fi
+CACHE="${VERUS_CACHE:-$def_cache}"
+VDIR="$CACHE/$VERUS_VERSION"
+export RUSTUP_HOME="${VERUS_RUSTUP_HOME:-$CACHE/rustup}"
+export CARGO_HOME="${VERUS_CARGO_HOME:-$CACHE/cargo}"
+mkdir -p "$CACHE"
+
+if [[ ! -x "$VDIR/verus-x86-linux/verus" ]]; then
+  echo "[verus] installing $VERUS_VERSION into $VDIR"
+  tmp=$(mktemp -d "$CACHE/dl.XXXXXX")
+  url="https://github.com/verus-lang/verus/releases/download/release/$VERUS_VERSION/verus-$VERUS_VERSION-x86-linux.zip"
+  curl -fsSL --retry 3 -o "$tmp/v.zip" "$url"
+  echo "$VERUS_SHA256  $tmp/v.zip" | sha256sum -c - >/dev/null || { echo "[verus] sha256 mismatch for $url" >&2; exit 2; }
+  (cd "$tmp" && python3 -c 'import zipfile,sys; zipfile.ZipFile("v.zip").extractall(".")')
+  chmod +x "$tmp"/verus-x86-linux/{verus,rust_verify,z3,cargo-verus}
+  rm -f "$tmp/v.zip"
+  mv "$tmp" "$VDIR"
+fi
+if [[ ! -x "$RUSTUP_HOME/toolchains/$VERUS_RUST-x86_64-unknown-linux-gnu/bin/rustc" ]]; then
+  if [[ ! -x "$CARGO_HOME/bin/rustup" ]] && ! command -v rustup >/dev/null; then
+    curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none >/dev/null
+  fi
+  RUSTUP="$(command -v rustup || echo "$CARGO_HOME/bin/rustup")"
+  "$RUSTUP" toolchain install "$VERUS_RUST" --profile minimal >/dev/null
+fi
+VERUS="$VDIR/verus-x86-linux/verus"
+"$VERUS" --version 2>&1 | grep -E 'Version|Toolchain' | sed 's/^/[verus] /'
+echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
+
+# Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
+MUTANTS=(
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        return USER_MIN <= user_ptr \&\& user_ptr < USER_MAX;|        return USER_MIN <= user_ptr \&\& user_ptr <= USER_MAX;|empty user range accepts USER_MAX (kernel-adjacent address)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|cs \& 3 != 0|cs \& 1 != 0|usercopy fixup recovers a fault taken in user mode (CPL 2)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        if page == last {|        if page >= first {|span validation accepts after checking only the first page"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|if entry \& user_bit != user_bit {|if entry \& user_bit == user_bit {|map leaves a user leaf under a supervisor-only upper table (U not promoted)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|flags.is_wx_violation()|false|map admits a writable+executable leaf (W^X)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|    m.write(table, p1_index(vaddr), 0);|    m.write(table, p2_index(vaddr), 0);|unmap clears a cell off the walked leaf"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|    } else if word / HOLDERS == tenant \&\& n < HOLDERS - 1 {|    } else if n < HOLDERS - 1 {|core claim admits a second tenant onto an owned core"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|        release: claim \&\& held != NO_TENANT,|        release: false,|gate keeps the previous tenant claim when switching"
+  "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|if !kept && v != 0 {|if v != 0 {|prune clears a kept (possibly cached) root"
+  "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|    plan[free] = Some(r);|    plan[0] = Some(r);|prune overwrites a slot that may hold a kept root"
+  "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|        if v == 0 \&\& free == SLOTS {|        if free == SLOTS {|place picks a non-free slot"
+  "crates/hal/verus/frame_spec.rs|crates/hal/src/frame_spec.rs|    if quiescent(s, f) {|    if cnt(s.pins, f) == 0 {|frame freed while a PTE or unacked TLB entry still reaches it"
+  "crates/hal/verus/iommu_spec.rs|crates/hal/src/iommu_spec.rs|ledger: s.ledger.remove(f), pt: s.pt.remove((d, f))|ledger: s.ledger.remove(f), pt: s.pt|IOMMU unmap revokes the grant but leaves the PTE"
+  "crates/hal/verus/kpti_spec.rs|crates/hal/src/kpti_spec.rs|    va % PAGE == 0 \&\& in_span(va, s)|    va % PAGE == 0|KPTI template maps pages outside the allowlist spans"
+  "crates/kernel/verus/pathwalk.rs|crates/kernel/src/pathwalk.rs|        if clen == 2 \&\& dot \&\& scratch[start + 1] == b'.' {|        if clen == 2 \&\& dot \&\& scratch[start + 1] == b'x' {|walk appends a '..' component (escapes the tenant root)"
+  "crates/kernel/verus/pathwalk.rs|crates/kernel/src/pathwalk.rs|        if clen == 1 \&\& dot {|        if clen == 1 \&\& dot \&\& false {|walk appends a '.' component"
+  "crates/kernel/verus/pathwalk.rs|crates/kernel/src/pathwalk.rs|    if k - 1 < n { k - 1 } else { 0 }|    if k - 1 < n { k } else { 0 }|'..' leaves a trailing slash / empty component"
+  "crates/hal/verus/frame_bitmap.rs|crates/hal/src/frame_bitmap.rs|(bm[word] >> bit) \& 1 == 1 {|(bm[word] >> bit) \& 1 == 2 {|bitmap release accepts a double free"
+  "crates/hal/verus/frame_bitmap.rs|crates/hal/src/frame_bitmap.rs|    let n = w \& !(1u64 << bit);|    let n = w \& (w >> 1);|bitmap take_free clears the wrong bits"
+  "crates/hal/verus/shared_refs.rs|crates/hal/src/shared_refs.rs|Ok(RefStep::Keep(count - 1))|Ok(RefStep::Keep(count))|shared refcount Dec loses no reference"
+  "crates/kernel/verus/snapshot_reader.rs|crates/kernel/src/snapshot_reader.rs|        if self.b.len() < n {|        if self.b.len() < n - 1 {|take reads past the end of the image"
+  "crates/kernel/verus/snapshot_reader.rs|crates/kernel/src/snapshot_reader.rs|        if n > self.b.len() as u64 {|        if n > self.b.len() as u64 + 1 {|count exceeds the bytes left (unbounded allocation)"
+  "crates/hal/verus/dma_ledger.rs|crates/hal/src/dma_ledger.rs|        if self.did[i] != did {|        if false {|IOMMU revoke strips another domain's DMA grant"
+  "crates/hal/verus/dma_ledger.rs|crates/hal/src/dma_ledger.rs|                if self.did[i] == did {|                if true {|IOMMU grant hands a frame owned by another domain (or DID_IOMMU) to a device"
+  "crates/kernel/verus/unix_keys.rs|crates/kernel/src/unix_keys.rs|    push_le8(\&mut k, ns);|    push_le8(\&mut k, ns \& 0xff);|abstract key drops namespace bits (cross-tenant name collision)"
+  "crates/kernel/verus/unix_keys.rs|crates/kernel/src/unix_keys.rs|    k.push(1u8);|    k.push(2u8);|path key shares the abstract tag"
+  "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    !was_present |    was_present |frame released after an unacknowledged TLB shootdown"
+  "crates/hal/verus/frame_stack.rs|crates/hal/src/frame_stack.rs|    if contains(stack, *len, addr) |    if false |recycled stack accepts a double free"
+  "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    let end = (stop + OFF) \& !OFF;|    let end = stop \& !OFF;|KPTI span drops the last partial page"
+  "crates/kernel/verus/clock_resync.rs|crates/kernel/src/clock_resync.rs|    src_lag.wrapping_add(now_ns.wrapping_sub(frozen_ns))|    src_lag.wrapping_add(now_ns.wrapping_sub(frozen_ns) / 2)|thaw counts only part of the frozen interval (clock jumps forward)"
+  "crates/kernel/verus/clock_resync.rs|crates/kernel/src/clock_resync.rs|    host_ns.wrapping_sub(mono_lag)|    host_ns.wrapping_sub(mono_lag).wrapping_add(1)|guest clock drifts from host timeline"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|    } else if word / HOLDERS == tenant \&\& n < HOLDERS - 1 {|    } else if n < HOLDERS - 1 {|core_claim admits a second tenant onto an owned core"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|    else if w / HOLDERS == t \&\& w % HOLDERS < HOLDERS - 1 { Some((w + 1) as u64) }|    else if w % HOLDERS < HOLDERS - 1 { Some((w + 1) as u64) }|claim protocol lets two tenants share an SMT core"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|if w % HOLDERS <= 1 { 0 } else { (w - 1) as u64 }|if w % HOLDERS <= 1 { 0 } else { w }|release leaves a stale holder (core never frees)"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|        Ev::Enter(t) => i > 0 \&\& evs[i - 1] == Ev::Gate(t) \&\& t != NO_TENANT,|        Ev::Enter(t) => t != NO_TENANT,|a Ring 3 entry path that skips ring3_gate"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|fenced: t, user: c.user|fenced: c.fenced, user: c.user|ring3_gate claims the core but skips the IBPB/VERW fence"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|    let claim = held != want;|    let claim = held == NO_TENANT;|ring3_gate keeps a claim for the previous tenant"
+  "crates/hal/verus/hwcap.rs|crates/hal/src/hwcap.rs|    if cr4 \& CR4_FSGSBASE != 0 {|    if cr4 \& 1 != 0 {|AT_HWCAP2 FSGSBASE reported from the wrong CR4 bit"
+  "crates/hal/verus/rtc.rs|crates/hal/src/rtc.rs|    (v >> 4) * 10 + (v \& 0x0f)|    (v >> 4) * 16 + (v \& 0x0f)|CMOS BCD decoded as hex"
+  "crates/hal/verus/memtype.rs|crates/hal/src/memtype.rs|            } else if a < t {|            } else if a > t {|overlapping MTRRs resolve to the weaker memory type"
+  "crates/hal/verus/kstack.rs|crates/hal/src/kstack.rs|    rsp >= g \&\& rsp - g < PAGE as u64 + GUARD_SLACK|    rsp + 1 >= g \&\& rsp - g < PAGE as u64 + GUARD_SLACK|stack-overflow guard check underflows on rsp just below the guard"
+  "crates/hal/verus/e1000_ring.rs|crates/hal/src/e1000_ring.rs|    (i + 1) % RING_LEN|    i + 1|descriptor ring index runs off the end of the ring"
+  "crates/hal/verus/uart_tx.rs|crates/hal/src/uart_tx.rs|    if credit == 0 { (true, TX_FIFO - 1) } else { (false, credit - 1) }|    if credit == 0 { (true, TX_FIFO) } else { (false, credit - 1) }|COM1 writer overruns the 16-byte TX FIFO"
+  "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|            Op::Close => (EMPTY, TAKEN),|            Op::Close => (TAKEN, EMPTY),|closed host-key slot can be reopened for a late set"
+  "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|    } else if count < max {|    } else if count <= max {|memory region table written one past its end"
+  "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|    caller.ns == 0 |    caller.ns < 2 |tenant namespace 1 reaches every process"
+  "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|caller.pid == parent,|parent != 0,|orphaned zombie visible to other tenants"
+  "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    if !acked |    if false |unmap reclaims a frame after an unacknowledged shootdown"
+  "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    ok \&\& leaf_root|    leaf_root|stale leaf retired by an unacknowledged flush"
+  "crates/kernel/verus/snapshot_reader.rs|crates/kernel/src/snapshot_reader.rs|                if rest.len() >= before {|                if false {|records loop accepts a record that consumes nothing (allocation unbounded by input)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        return USER_MIN <= user_ptr \&\& user_ptr < USER_MAX;|        return USER_MIN <= user_ptr \&\& user_ptr <= USER_MAX;|empty user range accepts USER_MAX (kernel-adjacent address)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|cs \& 3 != 0|cs \& 1 != 0|usercopy fixup recovers a fault taken in user mode (CPL 2)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        if page == last {|        if page >= first {|span validation accepts after checking only the first page"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|if entry \& user_bit != user_bit {|if entry \& user_bit == user_bit {|map leaves a user leaf under a supervisor-only upper table (U not promoted)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|flags.is_wx_violation()|false|map admits a writable+executable leaf (W^X)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|    m.write(table, p1_index(vaddr), 0);|    m.write(table, p2_index(vaddr), 0);|unmap clears a cell off the walked leaf"
+)
+
+fail=0
+check_root() {
+  local r=$1
+  # Only production modules by path; no item definitions in the root.
+  if grep -vE '^\s*(//|#!\[|#\[path = "\.\./src/[^"]+"\]$|pub mod [a-z_0-9]+;$|mod [a-z_0-9]+;$|fn main\(\) \{\}$|$)' "$r" | grep -q .; then
+    echo "[verus] FAIL $r: roots may only include production files by #[path] (no copies)" >&2
+    grep -nvE '^\s*(//|#!\[|#\[path = "\.\./src/[^"]+"\]$|pub mod [a-z_0-9]+;$|mod [a-z_0-9]+;$|fn main\(\) \{\}$|$)' "$r" >&2
+    return 1
+  fi
+}
+
+shopt -s nullglob
+roots=(crates/*/verus/*.rs)
+[[ ${#roots[@]} -gt 0 ]] || { echo "[verus] no crate roots" >&2; exit 1; }
+for r in "${roots[@]}"; do
+  check_root "$r" || { fail=1; continue; }
+  t0=$(date +%s)
+  if out=$("$VERUS" --triggers-mode silent "$r" 2>&1); then
+    echo "[verus] PASS $r ($(grep -o 'verification results:: .*' <<<"$out")) $(( $(date +%s) - t0 ))s"
+  else
+    echo "$out" | tail -40
+    echo "[verus] FAIL $r" >&2; fail=1
+  fi
+done
+
+# Mutants run on a scratch copy of the tree (same relative layout).
+for m in "${MUTANTS[@]}"; do
+  IFS='|' read -r r f old new what <<<"$m"
+  tmp=$(mktemp -d)
+  # Copy the whole crate (src + verus) so roots that #[path]-include several
+  # files still compile; a compile error must not count as a kill.
+  crate=$(echo "$r" | cut -d/ -f1-2)
+  mkdir -p "$tmp/$crate"
+  cp -r "$crate/src" "$crate/verus" "$tmp/$crate/"
+  if ! OLD="$old" NEW="$new" python3 - "$tmp/$f" <<'EOF'
+import os, sys
+p = sys.argv[1]; s = open(p).read(); o = os.environ["OLD"].replace("\\&", "&"); n = os.environ["NEW"].replace("\\&", "&")
+if s.count(o) != 1:
+    sys.exit(1)
+open(p, "w").write(s.replace(o, n))
+EOF
+  then
+    echo "[verus] FAIL mutant '$what': pattern not found exactly once in $f (update MUTANTS)" >&2; fail=1
+  elif mout=$("$VERUS" --triggers-mode silent "$tmp/$r" 2>&1); then
+    echo "[verus] FAIL mutant survived: $what ($f)" >&2; fail=1
+  elif grep -Eq 'verification results:: [0-9]+ verified, [1-9][0-9]* errors' <<<"$mout"; then
+    echo "[verus] killed mutant: $what"
+  else
+    echo "[verus] FAIL mutant '$what' did not reach verification (compile error, vacuous kill):" >&2
+    grep -m5 -E '^error' <<<"$mout" >&2; fail=1
+  fi
+  rm -rf "$tmp"
+done
+# Structural every-path lint for pid-taking syscalls (calf, P1.3); its own
+# mutants must all be killed.
+python3 scripts/verify-pid-reach.py --mutants || { echo "[verus] FAIL verify-pid-reach.py" >&2; fail=1; }
+[[ $fail == 0 ]] && echo "[verus] OK" || { echo "[verus] FAILED" >&2; exit 1; }

@@ -1,4 +1,13 @@
 //! Normalized boot handoff data passed from the bootloader to `kernel::kmain`.
+//!
+//! Pure cores verified by Verus (root `crates/hal/verus/boot.rs`, every
+//! input): [`push_plan`] (region table never indexed out of bounds, merges
+//! only exactly adjacent ranges) and [`host_key::next_state`] (the host-key
+//! slot protocol: only `set` fills it, only one `take` empties it, and once
+//! taken or closed it can never hold a key again).
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 pub const PAGE_SIZE: u64 = 4096;
 #[cfg(not(kani))]
@@ -85,6 +94,44 @@ pub fn parse_mem_quota(attrs: u32, data: &[u8]) -> MemQuotaSource {
     MemQuotaSource::Firmware(frames)
 }
 
+/// What [`BootInfo::push_usable_region`] does with a new range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub enum PushPlan {
+    /// Empty range: nothing.
+    Skip,
+    /// Grow region `count - 1` (it ends exactly at `start`).
+    Extend,
+    /// Write region `count` and bump the count.
+    Append,
+    /// Table full: drop the range (memory left unused, never out of bounds).
+    Full,
+}
+
+/// Decide a push. `last_end` is the end of region `count - 1` when
+/// `count > 0`. Verus: `Extend` only onto an existing, exactly adjacent
+/// region; `Append` only below `max`, so `regions[count]` is in bounds.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires count <= max,
+    ensures
+        r == PushPlan::Skip <==> len == 0,
+        r == PushPlan::Extend ==> count > 0 && last_end == start && len > 0,
+        r == PushPlan::Append ==> count < max && len > 0 && !(count > 0 && last_end == start),
+        r == PushPlan::Full ==> count == max && len > 0 && !(count > 0 && last_end == start),
+))]
+pub fn push_plan(count: usize, max: usize, last_end: u64, start: u64, len: u64) -> PushPlan {
+    if len == 0 {
+        PushPlan::Skip
+    } else if count > 0 && last_end == start {
+        PushPlan::Extend
+    } else if count < max {
+        PushPlan::Append
+    } else {
+        PushPlan::Full
+    }
+}
+
 impl BootInfo {
     pub const fn empty() -> Self {
         Self {
@@ -99,27 +146,26 @@ impl BootInfo {
 
     /// Record a usable physical RAM region, coalescing adjacent ranges when possible.
     pub fn push_usable_region(&mut self, start: u64, len: u64) {
-        if len == 0 {
-            return;
-        }
-        if self.usable_region_count > 0 {
-            let last = &mut self.usable_regions[self.usable_region_count - 1];
-            if last.end() == start {
+        let n = self.usable_region_count.min(MAX_MEMORY_REGIONS);
+        let last_end = if n > 0 { self.usable_regions[n - 1].end() } else { 0 };
+        match push_plan(n, MAX_MEMORY_REGIONS, last_end, start, len) {
+            PushPlan::Skip | PushPlan::Full => {}
+            PushPlan::Extend => {
+                let last = &mut self.usable_regions[n - 1];
                 last.len = last.len.saturating_add(len);
                 self.total_usable_bytes = self.total_usable_bytes.saturating_add(len);
-                return;
             }
-        }
-        if self.usable_region_count < MAX_MEMORY_REGIONS {
-            self.usable_regions[self.usable_region_count] = MemoryRegion { start, len };
-            self.usable_region_count += 1;
-            self.total_usable_bytes = self.total_usable_bytes.saturating_add(len);
+            PushPlan::Append => {
+                self.usable_regions[n] = MemoryRegion { start, len };
+                self.usable_region_count = n + 1;
+                self.total_usable_bytes = self.total_usable_bytes.saturating_add(len);
+            }
         }
     }
 
     #[inline]
     pub fn usable_regions(&self) -> &[MemoryRegion] {
-        &self.usable_regions[..self.usable_region_count]
+        &self.usable_regions[..self.usable_region_count.min(MAX_MEMORY_REGIONS)]
     }
 }
 
@@ -130,11 +176,63 @@ impl BootInfo {
 pub mod host_key {
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicU8, Ordering};
+    #[cfg(verus_keep_ghost)]
+    use vstd::prelude::*;
 
-    const EMPTY: u8 = 0;
-    const BUSY: u8 = 1;
-    const FULL: u8 = 2;
-    const TAKEN: u8 = 3;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const EMPTY: u8 = 0;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const BUSY: u8 = 1;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const FULL: u8 = 2;
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub const TAKEN: u8 = 3;
+
+    /// Slot protocol steps. The CAS steps (`SetClaim`, `TakeClaim`,
+    /// `Close`) are compare-exchanges from the single `from` state the table
+    /// names; the stores (`SetPublish`, `TakeWipe`) are made only by the
+    /// claimant, which alone touches the key bytes while the state is BUSY.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    pub enum Op {
+        SetClaim,
+        SetPublish,
+        TakeClaim,
+        TakeWipe,
+        Close,
+    }
+
+    /// `(required current state, next state)` of each step.
+    /// Verus: the only way into FULL is `SetPublish` from BUSY, which is
+    /// reachable only by `SetClaim` from EMPTY; TAKEN is absorbing (no step
+    /// leaves it); every key-byte access happens in BUSY.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r.1 == FULL ==> op == Op::SetPublish && r.0 == BUSY,
+            r.0 == TAKEN ==> false,
+            r.1 == BUSY ==> (op == Op::SetClaim && r.0 == EMPTY) || (op == Op::TakeClaim && r.0 == FULL),
+            r.1 == TAKEN ==> (op == Op::TakeWipe && r.0 == BUSY) || (op == Op::Close && r.0 == EMPTY),
+            r.0 != r.1,
+    ))]
+    pub const fn next_state(op: Op) -> (u8, u8) {
+        match op {
+            Op::SetClaim => (EMPTY, BUSY),
+            Op::SetPublish => (BUSY, FULL),
+            Op::TakeClaim => (FULL, BUSY),
+            Op::TakeWipe => (BUSY, TAKEN),
+            Op::Close => (EMPTY, TAKEN),
+        }
+    }
+
+    fn cas(op: Op, success: Ordering) -> bool {
+        let (from, to) = next_state(op);
+        SLOT.state.compare_exchange(from, to, success, Ordering::Relaxed).is_ok()
+    }
+
+    fn publish(op: Op) {
+        SLOT.state.store(next_state(op).1, Ordering::Release);
+    }
 
     struct Slot {
         state: AtomicU8,
@@ -151,30 +249,20 @@ pub mod host_key {
 
     /// Store the host key. Only the first call wins; returns whether it did.
     pub fn set(k: &[u8; 32]) -> bool {
-        if SLOT
-            .state
-            .compare_exchange(EMPTY, BUSY, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        if !cas(Op::SetClaim, Ordering::Acquire) {
             return false;
         }
         // SAFETY: we own the slot exclusively (BUSY) until the Release store.
         unsafe { *SLOT.key.get() = *k };
-        SLOT.state.store(FULL, Ordering::Release);
+        publish(Op::SetPublish);
         true
     }
 
     /// Move the key out (at most once) and zeroize the slot.
     pub fn take() -> Option<[u8; 32]> {
-        if SLOT
-            .state
-            .compare_exchange(FULL, BUSY, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        if !cas(Op::TakeClaim, Ordering::Acquire) {
             // Close the slot so a late `set` cannot plant a key after use.
-            let _ = SLOT
-                .state
-                .compare_exchange(EMPTY, TAKEN, Ordering::AcqRel, Ordering::Relaxed);
+            let _ = cas(Op::Close, Ordering::AcqRel);
             return None;
         }
         let p = SLOT.key.get();
@@ -182,7 +270,7 @@ pub mod host_key {
         let k = unsafe { *p };
         // SAFETY: as above; volatile so the wipe is not elided.
         unsafe { core::ptr::write_volatile(p, [0; 32]) };
-        SLOT.state.store(TAKEN, Ordering::Release);
+        publish(Op::TakeWipe);
         Some(k)
     }
 
@@ -221,6 +309,23 @@ pub mod host_key {
 #[cfg(test)]
 mod mem_quota_tests {
     use super::*;
+
+    #[test]
+    fn push_plan_bounds_and_merge() {
+        let mut b = BootInfo::empty();
+        b.push_usable_region(0x1000, 0x1000);
+        b.push_usable_region(0x2000, 0x1000); // adjacent: merged
+        b.push_usable_region(0x9000, 0); // empty: skipped
+        assert_eq!(b.usable_regions(), &[MemoryRegion { start: 0x1000, len: 0x2000 }]);
+        for i in 0..2 * MAX_MEMORY_REGIONS as u64 {
+            b.push_usable_region(0x10_0000 + i * 0x2000, 0x1000);
+        }
+        assert_eq!(b.usable_regions().len(), MAX_MEMORY_REGIONS);
+        // A corrupted count (pub field) is clamped, never an index panic.
+        b.usable_region_count = usize::MAX;
+        b.push_usable_region(0x7000_0000, 0x1000);
+        assert_eq!(b.usable_regions().len(), MAX_MEMORY_REGIONS);
+    }
     const BS: u32 = EFI_VARIABLE_BOOTSERVICE_ACCESS | 0x1;
 
     #[test]

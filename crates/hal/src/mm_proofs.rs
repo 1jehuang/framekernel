@@ -440,7 +440,10 @@ fn charge_accounting_matches_model() {
             0 => match alloc.alloc_charged() {
                 Ok(f) => {
                     assert!(before < alloc.charge_limit, "charged over memory.max");
-                    assert!(alloc.charged_frames <= alloc.charge_limit, "current > max after charge");
+                    assert!(
+                        alloc.charged_frames <= alloc.charge_limit,
+                        "current > max after charge"
+                    );
                     let j = ((f.addr - MIN_ALLOC_ADDR) / PAGE_SIZE) as usize;
                     assert!(j < N && !owned[j]);
                     owned[j] = true;

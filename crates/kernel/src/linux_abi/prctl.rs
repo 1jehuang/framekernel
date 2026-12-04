@@ -127,7 +127,8 @@ pub fn prctl(st: &mut PrctlState, option: u64, a2: u64, a3: u64, a4: u64, a5: u6
         PR_GET_SECCOMP => Op::Ret(0),
         // Seccomp filters are not modelled; strict/filter installs are
         // accepted so sandbox launchers proceed (policy lives elsewhere).
-        PR_SET_SECCOMP => Op::Ret(0),
+        // Linux: only SECCOMP_MODE_STRICT (1) and SECCOMP_MODE_FILTER (2).
+        PR_SET_SECCOMP => Op::Ret(if matches!(a2, 1 | 2) { 0 } else { -EINVAL }),
         // A full bounding set (CAP_LAST_CAP 40): read 1 for valid caps.
         PR_CAPBSET_READ => Op::Ret(if a2 <= 40 { 1 } else { -EINVAL }),
         PR_CAPBSET_DROP => Op::Ret(if a2 <= 40 { 0 } else { -EINVAL }),
@@ -176,6 +177,14 @@ pub fn prctl(st: &mut PrctlState, option: u64, a2: u64, a3: u64, a4: u64, a5: u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_seccomp_rejects_unknown_modes() {
+        let mut st = PrctlState::new();
+        assert_eq!(prctl(&mut st, PR_SET_SECCOMP, 0, 0, 0, 0), Op::Ret(-EINVAL));
+        assert_eq!(prctl(&mut st, PR_SET_SECCOMP, 3, 0, 0, 0), Op::Ret(-EINVAL));
+        assert_eq!(prctl(&mut st, PR_SET_SECCOMP, 2, 0, 0, 0), Op::Ret(0));
+    }
 
     #[test]
     fn name_round_trip_truncates_to_15() {

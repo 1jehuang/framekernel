@@ -1,0 +1,3 @@
+kani rc=1
+ltp rc=2
+smp4 rc=128

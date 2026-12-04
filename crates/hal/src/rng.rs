@@ -62,7 +62,15 @@ fn pit_calibrate() -> u64 {
 /// Read the x86_64 Time-Stamp Counter (`RDTSC`) for cycle-accurate benchmarking.
 #[inline]
 pub fn rdtsc() -> u64 {
-    #[cfg(target_arch = "x86_64")]
+    // Miri cannot interpret inline asm; host tests only need a monotonic
+    // cycle count, so model the TSC as a strictly increasing counter.
+    #[cfg(miri)]
+    {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static FAKE_TSC: AtomicU64 = AtomicU64::new(1);
+        FAKE_TSC.fetch_add(1000, Ordering::Relaxed)
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         let lo: u32;
         let hi: u32;

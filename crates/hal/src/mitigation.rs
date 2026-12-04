@@ -11,7 +11,7 @@
 //! that ran there last, issues the barriers first. The decision is the pure
 //! [`switch_actions`], proven in `proofs::prove_cross_tenant_barrier`.
 
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuMitigationCaps {
@@ -43,7 +43,11 @@ impl SwitchPolicy {
         self.ibpb as u8 | (self.verw as u8) << 1 | (self.l1d as u8) << 2
     }
     const fn from_bits(b: u8) -> Self {
-        Self { ibpb: b & 1 != 0, verw: b & 2 != 0, l1d: b & 4 != 0 }
+        Self {
+            ibpb: b & 1 != 0,
+            verw: b & 2 != 0,
+            l1d: b & 4 != 0,
+        }
     }
 }
 
@@ -66,7 +70,15 @@ pub const fn policy(caps: CpuMitigationCaps) -> SwitchPolicy {
 /// the first tenant after boot is fenced off from the kernel's residue too.
 #[inline]
 pub const fn switch_actions(prev: u64, next: u64, p: SwitchPolicy) -> SwitchPolicy {
-    if prev == next { SwitchPolicy { ibpb: false, verw: false, l1d: false } } else { p }
+    if prev == next {
+        SwitchPolicy {
+            ibpb: false,
+            verw: false,
+            l1d: false,
+        }
+    } else {
+        p
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -118,7 +130,11 @@ mod imp {
             0
         };
         let (max_ext, _, _, _) = cpuid(0x8000_0000, 0);
-        let ebx8 = if max_ext >= 0x8000_0008 { cpuid(0x8000_0008, 0).1 } else { 0 };
+        let ebx8 = if max_ext >= 0x8000_0008 {
+            cpuid(0x8000_0008, 0).1
+        } else {
+            0
+        };
         let amd_ibpb = (ebx8 & (1 << 12)) != 0;
         CpuMitigationCaps {
             ibpb: intel_ibpb || amd_ibpb,
@@ -240,7 +256,10 @@ pub fn enter_tenant(id: u64) -> bool {
 
 /// `(cross-tenant switches fenced, TSC cycles spent in their barriers)`.
 pub fn switch_stats() -> (u64, u64) {
-    (SWITCHES.load(Ordering::Relaxed), SWITCH_CYCLES.load(Ordering::Relaxed))
+    (
+        SWITCHES.load(Ordering::Relaxed),
+        SWITCH_CYCLES.load(Ordering::Relaxed),
+    )
 }
 
 /// ACPI IOMMU table kind (Intel VT-d `DMAR` or AMD-Vi `IVRS`).
@@ -265,18 +284,57 @@ mod tests {
 
     #[test]
     fn policy_follows_cpuid_and_arch_capabilities() {
-        let all = CpuMitigationCaps { ibpb: true, md_clear: true, pcid: true, l1d_flush: true, arch_caps: 0 };
-        assert_eq!(policy(all), SwitchPolicy { ibpb: true, verw: true, l1d: true });
+        let all = CpuMitigationCaps {
+            ibpb: true,
+            md_clear: true,
+            pcid: true,
+            l1d_flush: true,
+            arch_caps: 0,
+        };
+        assert_eq!(
+            policy(all),
+            SwitchPolicy {
+                ibpb: true,
+                verw: true,
+                l1d: true
+            }
+        );
         // Not L1TF-affected: no L1D flush.
-        let rdcl = CpuMitigationCaps { arch_caps: ARCH_CAP_RDCL_NO, ..all };
-        assert_eq!(policy(rdcl), SwitchPolicy { ibpb: true, verw: true, l1d: false });
+        let rdcl = CpuMitigationCaps {
+            arch_caps: ARCH_CAP_RDCL_NO,
+            ..all
+        };
+        assert_eq!(
+            policy(rdcl),
+            SwitchPolicy {
+                ibpb: true,
+                verw: true,
+                l1d: false
+            }
+        );
         // MDS_NO alone still needs VERW for TAA; both bits drop it.
-        let mds = CpuMitigationCaps { arch_caps: ARCH_CAP_MDS_NO, ..all };
+        let mds = CpuMitigationCaps {
+            arch_caps: ARCH_CAP_MDS_NO,
+            ..all
+        };
         assert!(policy(mds).verw);
-        let immune = CpuMitigationCaps { arch_caps: ARCH_CAP_MDS_NO | ARCH_CAP_TAA_NO | ARCH_CAP_RDCL_NO, ..all };
-        assert_eq!(policy(immune), SwitchPolicy { ibpb: true, verw: false, l1d: false });
+        let immune = CpuMitigationCaps {
+            arch_caps: ARCH_CAP_MDS_NO | ARCH_CAP_TAA_NO | ARCH_CAP_RDCL_NO,
+            ..all
+        };
+        assert_eq!(
+            policy(immune),
+            SwitchPolicy {
+                ibpb: true,
+                verw: false,
+                l1d: false
+            }
+        );
         // Unsupported barriers are never issued.
-        assert_eq!(policy(CpuMitigationCaps::default()), SwitchPolicy::default());
+        assert_eq!(
+            policy(CpuMitigationCaps::default()),
+            SwitchPolicy::default()
+        );
         for b in 0..8 {
             assert_eq!(SwitchPolicy::from_bits(b).bits(), b);
         }
@@ -284,7 +342,11 @@ mod tests {
 
     #[test]
     fn switch_fences_only_tenant_changes() {
-        let p = SwitchPolicy { ibpb: true, verw: true, l1d: false };
+        let p = SwitchPolicy {
+            ibpb: true,
+            verw: true,
+            l1d: false,
+        };
         assert_eq!(switch_actions(3, 3, p), SwitchPolicy::default());
         assert_eq!(switch_actions(3, 4, p), p);
         assert_eq!(switch_actions(crate::percpu::NO_TENANT, 4, p), p);
@@ -310,7 +372,11 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(9)]
     fn prove_cross_tenant_barrier() {
-        let p = SwitchPolicy { ibpb: kani::any(), verw: kani::any(), l1d: kani::any() };
+        let p = SwitchPolicy {
+            ibpb: kani::any(),
+            verw: kani::any(),
+            l1d: kani::any(),
+        };
         let mut on_cpu = crate::percpu::NO_TENANT;
         // Residue owner per structure (BTB, buffers, L1D).
         let mut res = [crate::percpu::NO_TENANT; 3];

@@ -241,6 +241,20 @@ while [[ "${1:-}" == --* ]]; do
 done
 [[ $# -ge 1 ]] || { log "missing <script>"; exit 2; }
 SHA=$(git -C "$ROOT" rev-parse --verify "$REV^{commit}")
+# Kani on justrust hosted (96-core pool) instead of queueing on this 8-core
+# runner. Checks the exact commit from a cached clean export. RK_KANI_HOSTED=0
+# keeps the old path.
+if [[ "$1" == scripts/kani-harness.sh && "${RK_KANI_HOSTED:-1}" != 0 && $DIRTY == 0 ]] && command -v justrust >/dev/null; then
+  crate=$2; hargs=(); for h in "${@:3}"; do hargs+=(--harness "$h"); done
+  EXP="${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/rk-kani-export/$SHA"
+  if [[ ! -f "$EXP/.ok" ]]; then
+    mkdir -p "${EXP%/*}"; TMPX=$(mktemp -d "$EXP.XXXX")
+    git -C "$ROOT" archive "$SHA" | tar -x -C "$TMPX"; touch "$TMPX/.ok"
+    mv -T "$TMPX" "$EXP" 2>/dev/null || true
+  fi
+  log "kani $crate ${*:3} at $SHA on justrust hosted (RK_KANI_HOSTED=0 for the runner)"
+  cd "$EXP" && JUSTRUST_KANI_HARNESS_GB="${JUSTRUST_KANI_HARNESS_GB:-6}" exec justrust verify -p "$crate" --lib --output-format terse -Z stubbing "${hargs[@]}"
+fi
 JOB="$(date -u +%Y%m%dT%H%M%S)-${USER:-u}-${JCODE_SESSION_NAME:-$$}-$RANDOM"
 ip=$(up)
 RS=(ssh "${SSH_OPTS[@]}")

@@ -54,3 +54,171 @@ passes; **OPEN** = not yet proved (gap stated).
 | K-c | IPIs only to CPUs that may hold the stale translation, with safety | TLA+ rootset/PCID model (humpback, koala, scorpion) | 5ae0d19 | - | OPEN: root scoping is disabled (`ROOT_SCOPE=false`, 5ae0d19), so shootdowns currently target every user CPU. Needs the TLA+ model + refinement to the `tlb` code before re-enabling |
 | K-d | idle tenant causes no periodic kernel work | - | - | - | OPEN, FINDING: the LAPIC timer is armed periodic on every CPU (`trap.rs` `arm_ap_preempt_timer`, LVT bit 17) and never stopped, so an idle CPU takes ticks. Needs one-shot / TSC-deadline arming only when a runnable task or deadline exists, then a harness over the arming decision |
 | K-e | work one tenant triggers is charged to it and bounded | - | - | - | OPEN. Existing: frame charging (`alloc_frame_charged`), but table frames (`alloc_table`) and IPIs are not charged |
+
+## Safety and isolation (raccoon, verus-proofs lane)
+
+Safety status of every `unsafe` HAL module and every AGENTS.md isolation invariant.
+"Proved" means a checker ran on **production code** (no copies) with the bounds
+stated. "Partial" means a real proof exists, but part of the invariant is
+outside it. "Unproved" means only tests or audit.
+
+Gates: `scripts/verify-unsafe.sh` (Kani, every unsafe module is tagged
+`@proves_module` or listed in `scripts/unsafe-proof-ledger.txt`) and
+`scripts/verify-verus.sh` (Verus, plus mutants that must fail). Run both on the
+cloud runner (`scripts/cloud-qemu.sh --mem64`, `RK_IMAGE=rk-kani` for Kani).
+
+### Scorecard (raccoon, 2026-12-04)
+
+Strict classes. **PROVED**: Verus, unbounded, on production code, covering the
+whole invariant as stated (only hardware and `SpinLock` exclusivity trusted).
+**PARTIAL**: a real proof exists but is bounded (Kani/Loom/Shuttle), model-only,
+or covers only part of the code path. **UNPROVED**: tests or audit only.
+
+| Row | Class | Proof | Owner |
+| --- | --- | --- | --- |
+| VFS root containment (pathwalk) | PROVED | Verus `pathwalk` (a14477e), any length/symlink depth | wyvern |
+| Snapshot decode reader | PROVED | Verus `snapshot_reader` (3257b9e) any input length + `records` loop composition (5ecd4a7, 1 mutant); per-record steps Kani | snapshot |
+| AF_UNIX abstract keys per namespace | PROVED | Verus `unix_keys` (30eb6b7) | net |
+| Cross-tenant pid reach | PROVED | Verus `reach.rs` (f3ceb1a, 2 mutants) + `verify-pid-reach.py` every-path lint (38 syscalls, 7 mutants) in the verify-verus gate | calf |
+| Mount-namespace composition of root containment | PARTIAL | Kani `prove_wired_walk_contained` (unwind 14) | open |
+| TLB rootset / PCID | PARTIAL | Verus `rootset_plan` in place + Kani + Loom; PCID reuse candidate held | raccoon |
+| TLB shootdown ack | PARTIAL | Kani bounded CPUs + Loom/Shuttle (b8618dc) | raccoon |
+| uaccess | PROVED (logic) | Verus `pt_core` (b8cbc17, any address/length): `is_valid_user_range`, `validate_copy_span` (Ok iff range valid and every page accepted, else EFAULT), `fault::recovery_target` exact (only kernel-mode copy-site faults recover) + Kani. `rep movsb` asm itself trusted | wyvern |
+| Paging walk/map/unmap | PROVED (logic) | Verus `pt_core` (b8cbc17, unbounded table memory): `map_4k_in`/`unmap_4k_entry_in`/`walk_to_l1`/`leaf_entry_in` exact effect, W^X refused, FLAG_USER only on user ranges, cross-root non-interference; 6 mutants killed. Kani harnesses kept. Hardware MMU/TLB trusted | wyvern |
+| FA-1 no double alloc/free | PARTIAL | Verus bitmap+stack in place; bump/coalesce model-only | macaque |
+| FA-2 zero before exposure | PARTIAL | model + Kani H6 | macaque |
+| FA-3 free only after unmap + TLB ack | PARTIAL | in place (`tlb_retire`, all release sites, 7df6223); ack truthfulness open | macaque |
+| FA-4 SharedFrame refcount | PARTIAL | Verus `step` in place; `RefTable` Kani | macaque |
+| IO-1 IOMMU fail-closed | PARTIAL | model + Kani | macaque |
+| IO-2 DMA only to granted frames | PARTIAL | Verus `dma_ledger` in place; PTE write model-only | macaque |
+| IO-3 revoke before reuse | PARTIAL | Verus revoke in place; IOTLB wait ordering not covered | macaque |
+| KP-1 KPTI allowlist | PARTIAL | Verus `kpti_plan` in place; span sources trusted | macaque |
+| KPTI exit stubs / ucr3 pair slot | PARTIAL | Kani swapgs decision; asm contract in progress | koala |
+| Quotas (mem/PID/FD/disk) | PARTIAL | Kani bounded op sequences | quota |
+| Core scheduling | PROVED | Verus `coresched` (c1ee588): claim/release on production `core_claim`/`core_release`, any step sequence, no two tenants on one core; CAS atomicity is a hardware axiom | hatchling |
+| Cross-tenant barriers | PARTIAL | Kani decision (bounded); every-path now by the `Gated` type (row below) | hatchling |
+| Ring 3 dispatch through `ring3_gate` | PARTIAL | `percpu::Gated` token (c1ee588): Ring 3 entry and return-path CR3 load need it, only `gate_for` mints it; compile_fail doc-tests + `verify-ring3-gate.py`. Gap: tasks.rs context switches load user roots via raw `switch_pml4` and return by plain sysret ungated; fix in progress (hal-side GATED_ROOT recheck + KernelAs token) | hatchling |
+| Fork CSPRNG reseed | PARTIAL | Kani + type-level copy rule | hatchling |
+| Snapshot thaw clock | PROVED | Verus `crates/kernel/verus/clock_resync.rs` (2e5599a) on production `guest_mono`/`thaw_mono_lag`: exact resume and zero drift over all u64, freeze/thaw chains of any length, 2 mutants killed; Kani `prove_thaw_clock_*` | calf |
+| Secrets out of tenants | PARTIAL | Kani host-key wipe only | open |
+| 25 unsafe modules with Kani `@proves_module` (acpi, context, cowref, debugreg, dmaguard, dmar, ena, highhalf, iommu, ivrs, lapic, mitigation, mm, nvme, paging, pci, privilege, rng, serial, smp, syscall logic, tlb, trap, uaccess, xstate) | PARTIAL x25 | Kani bounded, production-connected | various |
+| spinlock | PARTIAL | Loom exhaustive on production `SpinLock` (b8618dc) | raccoon |
+| percpu identity asm (RDTSCP/WRMSR) | UNPROVED | audit | koala |
+| boot (UEFI handoff, `ExitBootServices`) | PARTIAL | Verus `boot` in place: `push_plan` (region table in bounds for any count, merges only exact neighbours) + `host_key::next_state` (only `set` fills the slot, one `take` empties it, TAKEN absorbing) + 2 mutants; shell text contract. `ExitBootServices`/memory-map walk in boot-uefi: QEMU boot only | bonehound |
+| hwcap | PROVED | Verus `hwcap2_from_cr4` (any CR4: only bit 1, equals FSGSBASE) + mutant; shell is one `nomem` CR4 read (hardware trusted) | bonehound |
+| rtc | PROVED | Verus `bcd`/`conv`/`decode`/`settled` (any CMOS bytes: exact field decode, 12h hour < 24, year >= 1900) + mutant; shell = out 0x70 (NMI off) / in 0x71 | bonehound |
+| memtype | PROVED | Verus `mtrr_type`/`combine` (any MTRR set: SDM overlap rule) + mutant; fixed panic on nvar > 16 (clamped, test). Shell = read-only RDMSR/CR0 | bonehound |
+| kstack | PARTIAL | Verus `guard_slot`/`guard_hit` (no wrap, table in bounds) + mutant; fixed guard table undersized (8 -> 10 per AP), silent drop, `g+PAGE+64` overflow (tests). Stack-switch asm: text contract only | bonehound |
+| e1000 | PARTIAL | Verus `e1000_ring` (descriptor offset/index/buffer location, RX decode + `rx_plan`) + mutant; fixed replay of a DD descriptor after a lost buffer grant (now halts RX, test). MMIO/DMA blocks: text contract only; QEMU-only driver | bonehound |
+| lib (COM1, isa-debug-exit) | PARTIAL | Verus `uart_tx::tx_step` (never more than 16 bytes outstanding per THRE poll, any length) + mutant; port asm text contract only | bonehound |
+| syscall asm | PARTIAL | entry/exit stubs: `verify-entry-asm.py` symbolic execution of the built image (koala); MSR writes, handler transmute, XSAVE semantics trusted | bonehound |
+| pagebuf | UNPROVED | text contract pins the two `from_raw_parts` views to one owned 4 KiB frame (not a proof); soundness = PhysFrame linear ownership | bonehound |
+
+Shell text contracts above: `python3 scripts/verify-hal-shells.py --mutants` (8 shells, 12 mutants); not yet wired into a gate script.
+
+Count (each module once, refreshed 2026-12-04 after c1ee588, 2e5599a, a4780c2,
+7df6223): **PROVED 9 / PARTIAL 50 / UNPROVED 2** of 61 rows, so 15% fully
+proved and 97% with some machine proof. Next promotions to PROVED,
+which already have an in-place Verus component: rootset, FA-1, FA-4, IO-2, IO-3,
+KP-1, and pt_core (wyvern).
+
+### Toolchain pins
+
+| Tool | Pin |
+| --- | --- |
+| Verus | release `0.2026.11.29.f823b28`, x86_64-linux zip sha256 `1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16`, Rust `1.100.0` (from `version.json`). Installed by `verify-verus.sh` into `/srv/rk/verus`. |
+| Kani | the `rk-kani` cloud image (see `scripts/verify-unsafe.sh`) |
+
+Verus sees production code through `#[path]` includes from `crates/hal/verus/*.rs`.
+`verify-verus.sh` fails if a crate root contains anything but includes. Specs
+live in the production file under `cfg_attr(verus_keep_ghost, verus_spec(..))`,
+so plain rustc ignores them.
+
+Kani proofs are **bounded** (`kani::unwind(N)`, small state). Verus proofs are
+**unbounded** (all inputs, all loop iterations).
+
+### Isolation invariants (AGENTS.md)
+
+| Invariant | Status | Evidence | Gap |
+| --- | --- | --- | --- |
+| TLB rootset / PCID (no remote CPU caches a freed root) | **Partial** | Verus (0bc3599): `rootset_plan::prune_plan` (in place, kept slots untouched, cur/last kept when `ovf` cleared) and `lemma_scan_finds_stable_root`, all `SLOTS`, 3 mutants killed. Wired (218f0ec): production `rootset::prune` applies exactly that plan; Kani `prove_root_scope_skip_is_sound` (nondeterministic start state, non-atomic per-slot scan, `HOOK_STEPS=4`) and modelcheck Loom/Shuttle pass on it. The moving-prune hole (koala's gap A, b8618dc) is closed. PCID reuse (humpback's (ii)): Verus `pcid_reuse` protocol plus a per-CPU pending flush on CR3 load, candidate held until the NVMe irq marker flake is fixed (boar). | `ucr3` KPTI pair slot (`[r9+56]`) is not recorded by `note_cr3`; `note_cr3` CPU stability (IF=0 / same CPU) not proved. `ROOT_SCOPE` stays off until both are closed. |
+| TLB shootdown | Proved (bounded) | `tlb.rs`: `prove_shootdown_ack_implies_no_stale_translation`, TSO variant, `prove_two_initiators_never_deadlock`, `prove_shootdown_live_all_cpu_counts`, `prove_plan_{addr,ctx,all}_sound`, `prove_local_dual_covers_kpti_pair` | Small CPU counts only |
+| uaccess (user pointers) | **Proved (Verus, unbounded)** @b8cbc17 + Kani; was Partial | Verus `pt_core` (101 verified): range check, span validation, exact fault-recovery target. Kani `prove_uaccess_never_crosses_kernel_boundary` | `rep movsb` asm and the fixup trampoline (trusted unsafe) |
+| Paging | **Proved (Verus, unbounded walk/map/unmap)** @b8cbc17 + Kani; was Partial | Verus `pt_core`: exact walk/map/unmap effect, W^X, U only on user ranges, cross-root non-interference, any table memory. Kani: 11 harnesses in `paging.rs` | Hardware MMU/TLB semantics; 4 pre-existing Kani failures (map_4k_exact_effect_and_wx, preserves_other_mappings, move_page_conserves_frame, permission_walk_matches_four_level_contract) also fail on d536938 |
+| Frame allocator | Partial | `mm_proofs.rs::frame_lifecycle_zeroed_unique_and_tlb_safe` | Arbitrary histories, concurrency (Verus target) |
+| VFS root containment | **Proved (Verus, unbounded)** @a14477e + Kani | Verus `crates/kernel/verus/pathwalk.rs` on production `pathwalk` (25 verified): every walk result stays under the tenant root for any path length and symlink depth, 3 mutants killed. Kani: `prove_normalize_path_contained`, `prove_wired_walk_contained`, `prove_join_stays_under_source`, `prove_tar_component_contained`, `prove_rk_index_entry_hdr_contained` | Mount namespace composition |
+| Quotas | Proved (bounded) + fds charged @f979563 | `quota.rs`: counter, txn (unwind 6), pid ledger (9), obj ledger (6), `prove_reset_releases_all`; FDS ledger: `FdTable` charges every occupied slot (EMFILE/ENFILE), all-or-nothing fork, Kani `prove_fdtable_charge_matches_slots`, `prove_fdtable_inherit_charges_survivors`. Thread pids audit (calf): clone charges before spawn, exit/exec/teardown release via `threads_gone`, leak audit at teardown | Bounded op sequences (not Verus) |
+| Core scheduling (no cross-tenant SMT) | Proved (Verus, unbounded) @c1ee588 + Kani @12abb5a | Verus `crates/hal/verus/coresched.rs` on production `hal::coresched` (`lemma_every_execution`, `lemma_dispatch_every_path`, 6 mutants); Kani `hal::percpu::prove_core_sched_no_cross_tenant_siblings` (2 SMT siblings, any 8-step claim/release/switch interleaving through production `core_claim`/`core_release`, tenants 1..3) + `prove_core_claim_admits_only_owner` (all inputs); QEMU `scripts/run-qemu-smt-coresched.sh` (`-smp 4,cores=2,threads=2`: sibling held off while CPU 0 owns the core, then runs; waits=1, leaked claims=0) | Atomicity of the CAS word is assumed (sequential-interleaving model); AWS metal SMT run pending |
+| Cross-tenant barriers (IBPB/VERW) | Proved (decision) + structural every-path @12abb5a | `mitigation.rs::prove_cross_tenant_barrier`; `scripts/verify-ring3-gate.py`: every Ring 3 entry (`run_user`) and return-path CR3 switch (syscall `cr3`, `load_next_image`) goes through `percpu::ring3_gate` -> `enter_tenant`, kernel never calls raw barriers (mutant: drop gate in `load_next_image` -> FAIL). Fixed bypasses: AP `ap_dispatch` resume and control-plane `/exec` entered Ring 3 unfenced | Superseded @c1ee588: every-path is now type-level (`Gated` token, compile_fail doc-tests); kernel-mode `switch_pml4` from kernel/src still raw |
+| Fork CSPRNG reseed | Proved (bounded) + every-path by type @12abb5a | `proofs.rs::prove_fork_rng_reseed_advances_epoch_and_diverges`, `prove_rng_fork_and_thaw_reseed` (unwind 6); `SandboxRng` is not `Clone`, fields private, copies only via reseeding `fork()` / `FrozenRng::thaw()` (snapshot); construction rules checked by `scripts/verify-ring3-gate.py` | Fresh `from_hardware` children rely on RDRAND quality |
+| Snapshot thaw clock | Proved (bounded) | `prove_thaw_clock_resumes_exactly_and_never_goes_back`, `prove_thaw_clock_chain_composes` | |
+| Snapshot decode | **Proved (Verus reader, unbounded)** @3257b9e + Kani steps | Verus `crates/kernel/verus/snapshot_reader.rs`: every read is panic-free and `count` is bounded by `max` and the bytes left, for inputs of any length (2 mutants); decoders are loops of these reads, Kani per-step harnesses + `prove_snapshot_decode_v{2,3}_panic_free_and_bounded` | Loop composition proved by Verus `snapshot_reader::records` (5ecd4a7, 1 mutant); per-record steps Kani |
+| Cross-tenant pid / AF_UNIX reach | **Proved (Verus, unbounded)** @f3ceb1a, @30eb6b7, @9a3b37d | Verus `crates/kernel/verus/reach.rs` (2 mutants) + `scripts/verify-pid-reach.py` call-site lint (7 mutants, in gate). Earlier: Verus `crates/kernel/verus/unix_keys.rs`: `abstract_key` injective in `(ns, name)` and disjoint from `inode_key` for names of any length (2 mutants). Kani `prove_kill_reach_same_tenant_or_child`, `prove_zombie_reach_same_tenant_or_child`; fixed: `kill(pid, 0)` returned 0 for another tenant's zombie | Call-site completeness by lint (structural, not Verus) |
+| IOMMU DMA isolation | Partial | 8 `iommu.rs` + 2 `dmar.rs` + `ivrs` + `dmaguard` harnesses | MMIO invalidation protocol, IOTLB, ATS/PASID, `.metal` acceptance |
+| KPTI | Partial | `prove_user_root_kernel_half_supervisor_only`, `prove_local_dual_covers_kpti_pair`, `prove_paranoid_swapgs_decision` | Exit-stub asm and the per-CPU pair slot (see rootset row) |
+| Secrets out of tenants | Partial | `boot.rs::prove_host_key_taken_once_and_wiped` | |
+
+#### Frame allocator, IOMMU, KPTI (macaque, unbounded Verus)
+
+| # | Invariant | Status | Evidence | Gap |
+| --- | --- | --- | --- | --- |
+| FA-1 | No double allocation / double free | **Proved (bitmap + recycled stack, in place)** | `frame_bitmap::{take_free, release}` and `frame_stack::{push, pop, contains}` called by `FrameAllocator::{alloc_frame, dealloc_frame}` (Verus, any size/history). Model: `frame_spec` (4738582). | `alloc_contiguous` bump path and `coalesce_into_bump` swap-remove still model-only; `SpinLock` exclusivity assumed |
+| FA-2 | Frame zeroed before exposure | Partial (model) | `frame_spec` (4738582) | Model of a proof; does not yet cover `mm::scrub_before_exposure` callers (Kani H6 covers them bounded) |
+| FA-3 | Freed only after unmap and TLB ack | Partial (all release sites in place; ack truth open) | `frame_spec` (4738582), `tlb_retire::{may_release, reclaim_leaf, may_retire}` | Proved in place: every page-table release path (`map_4k_borrowed`, `cow_break_commit`, `move_range`, `destroy_user_pml4`, `unmap_4k_entry`, batched unmap, `retire_stale`) frees a present leaf's frame only after an acknowledged shootdown (stale leaves: same root, flush begun after the clear), else leaks. Not covered: that `tlb::flush_*` returns true only after every target CPU ran its invalidation (unsafe IPI path) |
+| FA-4 | SharedFrame refcount conservation | Partial: `step` proved in place | `shared_refs::step` (Verus, any count: Inc/Dec move exactly one, no revival, no wrap, `Free` iff last ref). Model: `frame_spec`. | `RefTable` (probing, backward-shift delete) still `verifier::external`, Kani-bounded only; `mm::shared_inc/shared_dec` callers not covered |
+| IO-1 | IOMMU fail-closed | Partial (model) | `iommu_spec` (4738582) | Model of a proof; does not yet cover `iommu.rs` VT-d/AMD-Vi table setup (unsafe MMIO) |
+| IO-2 | DMA only to granted frames | **Proved (ledger, in place)** | `dma_ledger::DmaLedger::{grant, owner}` (Verus, any capacity/history): ledger exclusive, grant never takes another domain's or `DID_IOMMU` frame, failure changes nothing. Model: `iommu_spec`. | `IommuSpace::map` page-table write and hardware walk still model-only (Kani bounded) |
+| IO-3 | Revocation complete before reuse | Partial: ledger revoke proved in place | `DmaLedger::revoke` (Verus): only the owner revokes, after it the frame has no owner and others are unchanged. Model: `iommu_spec`. | `IommuSpace::unmap` PTE clear + IOTLB invalidation-wait ordering not covered (unsafe MMIO) |
+| KP-1 | User page tables map only the `.kentry` allowlist | Partial: page selection proved in place | `kpti_plan::{in_span, span_bounds}` used by `paging::kpti::{allowed, map_span}` (Verus, any span): template pages are exactly those overlapping an allowlist span, wrapping spans refused. Model: `kpti_spec`. | Section/TSS span sources (`highhalf::section`, `entry_stack_tops`) and the `map_4k_in` walk trusted (Kani bounded); `new_shadow` copy loop is unsafe |
+
+### Unsafe HAL modules
+
+Tagged with a production-connected Kani harness (`@proves_module`): acpi,
+context, cowref, debugreg, dmaguard, dmar, ena, highhalf, iommu, ivrs, lapic,
+mitigation, mm, nvme, paging, pci, privilege, rng, serial, smp, syscall
+(return-state logic only), tlb, trap, uaccess, xstate. Verus: tlb
+(`rootset_plan`).
+
+Listed as unproved or trusted in `scripts/unsafe-proof-ledger.txt`: e1000,
+lib, syscall asm, kstack, memtype, hwcap, pagebuf, rtc. Not covered by either
+list yet: boot (UNPROVED). spinlock is Loom-checked (modelcheck); `proofs` is
+test-only. percpu: Kani on the
+core-scheduling word transitions (`core_claim`/`core_release`); its RDTSCP/WRMSR
+identity asm is not proved.
+
+### Next proof targets
+
+1. Rootset full invariant (unblocks `ROOT_SCOPE`): ucr3 pair slot, `note_cr3` CPU
+   stability, and PCID reuse (humpback): (a) every CR3 write goes through
+   `note_cr3`; (b) a NOFLUSH load of PCID p for root R only if this CPU's
+   generation for p equals R's, else flush p first; (c) reusing a freed PML4
+   frame bumps its generation. Repro: `refs/humpback/cowrestore` (1b3dcef) +
+   `ROOT_SCOPE=true` fails `run-qemu-rustc` 3/3.
+2. Verus, unbounded: page-table walk, frame allocator, snapshot decode loops.
+3. ~~Core scheduling Kani/Verus proof.~~ Done (Kani, 12abb5a).
+4. ~~Every-path reachability: fork reseed, IBPB/VERW on switch.~~ Done structurally (12abb5a); a Kani reachability proof is still open.
+
+## Concurrency (model checking + Miri)
+
+Loom (exhaustive, C11 memory model) and Shuttle (DFS / PCT / random
+schedules) run the **production source files** (path-included through the
+`hal::sync` shim, no copies) in `crates/modelcheck`. Gate:
+`scripts/cloud-qemu.sh scripts/verify-modelcheck.sh` (or
+`justrust test -p modelcheck --release`). Miri gate (UB, Stacked Borrows,
+strict provenance) on every `hal`/`kernel` host unit test:
+`scripts/cloud-qemu.sh --mem64 scripts/verify-miri.sh`; documented skips in
+`scripts/miri-skip.txt`. Status as in (1); **VIOLATION** = the checker
+found a real bug, fixed in the listed rev, old order kept as a
+`should_panic` mutation check.
+
+| # | Guarantee | Check | Rev | Bounds | Status |
+|---|---|---|---|---|---|
+| C1 | `SpinLock`: mutual exclusion, `try_lock`, `SpinLockGuard::unlocked` window | `tests/loom_spinlock.rs` (hal/src/spinlock.rs) | b8618dc | Loom exhaustive, 2-3 threads | PROVED |
+| C2 | TLB shootdown: an acknowledged generation implies no stale translation | `tests/loom_tlb.rs` (hal/src/tlb_protocol.rs) | b8618dc | Loom exhaustive, 2 CPUs | PROVED |
+| C3 | `rootset` skip soundness vs concurrent `note`/`prune` (IRQ at every step) | `shuttle_tlb::rootset_skip_is_sound_against_concurrent_note_and_prune` | b8618dc | PCT d3 + random, 20000 iters/step | VIOLATION fixed: `prune` moved a kept root between slots, a torn `holds()` scan skipped a CPU with a stale entry (missed by the Kani model, which scans atomically) |
+| C4 | PCID retention: switch away (NOFLUSH) and back with a prune in between | `shuttle_tlb::rootset_pcid_retention_switch_away_and_back` | 63b2505 | same | PROVED |
+| C5 | KPTI entry/exit stubs' raw CR3 loads (`gs:[48]`/`[56]`, no `note_cr3`), prune while on the shadow root | `shuttle_tlb::rootset_kpti_raw_stub_cr3_loads` | 26bc01a | same, 48 IRQ positions | PROVED (sound: the stubs only load the published pair of the noted root, kept as `last`); ROOT_SCOPE stays false |
+| C6 | Cross-process futex: a waiter that blocked on the old value is woken by a later FUTEX_WAKE (parked-thread and single-thread paths) | `src/kernel_futex.rs` (kernel/src/linux_abi/futex_shared.rs, tasks::futex_wait order) | 5ac8b13 | Shuttle DFS exhaustive | VIOLATION fixed: check-then-arm lost the wakeup; now arm, re-read, cancel+EAGAIN (Linux order) |
+| C7 | CoW break after an unacknowledged shootdown never loses a write through a stale writable entry | `tests/shuttle_cow_timeout.rs` (protocol model of paging cow + `tlb::stale_possible`) | 26bc01a | PCT d3 + random | VIOLATION fixed (TLA+ `tlb_timeout`, scorpion): shootdowns escalate (re-sent), a final timeout taints, CoW break re-flushes before copying |
+| C8 | `hal` + `kernel` host unit tests free of UB under Miri | `scripts/verify-miri.sh` | 05d15a0 | strict provenance | OPEN: discovery run in progress; asm-only tests skipped with reasons |
+| OPEN | run queue / park / IPI wake (`tasks.rs` REMOTE_SIG, pick/idle/kick), frame-allocator lock, snapshot freeze vs running threads | not yet modeled | | | OPEN |

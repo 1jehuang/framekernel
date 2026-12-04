@@ -60,3 +60,45 @@ break the drift check and the Lean proofs or extraction.
 * The Tenancy partition model (`Part`, per-tenant state) is not refined from real
   `Domain`/`Kernel` state; ownership is linked only through `check`.
 * Everything inherits the CountingMapper refinement gap listed in `COST_COMPLETENESS.md`.
+
+## Phase 2: statement-level extraction (RustLink2)
+
+`scripts/sidedoor_ops_lean.py` translates every side-door op in `sidedoor.rs`
+(`TenantBudget::charge`, `linux_run`, `drain`, `on_enter_user`, `on_tenant_switch`,
+`add_thread`, `become_aware`, `snapshot`, `restore`, `cas_map`, `batch_map`,
+`unmap_deferred`) statement by statement into form-lang `FormLang/RustSidedoorOps.lean`.
+It runs in the monad of `FormLang/RustRuntime.lean`, which is hand-written and trusted:
+`ExceptT errno (StateM W)`. That semantics has these properties:
+
+- Effects persist across `Err`, as they do in Rust.
+- u64/u32 `+` panics on overflow, which models the checked build.
+- `fresh_frame` fails with `ENOMEM` when the allocator is exhausted.
+
+The translator accepts a fixed subset of Rust and fails closed on anything else.
+The SHA pins are gone (`PINS = {}`) because no fn is mirrored by hand anymore.
+
+`FormLang/RustLink2.lean` proves these properties from the extracted code, with 0 sorry and standard axioms only:
+
+| Theorem | Property |
+|---|---|
+| `linuxRunM_eff`, `linuxRunM_matches_mirror` | `linux_run` costs exactly `linuxPrice`, which is the phase-1 `linuxRun` |
+| `restore_owner_only`, `restore_matches_mirror` | `restore` succeeds only with a valid right and for the token's owner |
+| `casMap_acl` | the visibility ACL: only the caller's own budget, and only public or own-private blobs |
+| `budgetCharge_ok`, `budgetCharge_err_unchanged`, `casMap_budget` | `used` grows by exactly n, stays ≤ max and < 2^64, and the state is unchanged on `EDQUOT` |
+| `drain_ok` | cost equals `drainCost` and the deferred state is cleared |
+| `unmapDeferred_defers_only_safe`, `unmapDeferred_matches_mirror` | `unmap_deferred` never defers a cross-tenant range or with unaware threads |
+| `snapshot_ok` | cost equals `drainCost + SNAPSHOT_ROOT`, `root_gen+1 < 2^64`, and the token is owned by the caller |
+| `mmapPopulate_alloc_fail` | an exhausted allocator makes `MAP_POPULATE` fail (it never returns Ok) |
+
+The gate now runs 9 mutants: 7 are killed by the proofs and 2 are rejected by the extractor.
+
+Phase 2b adds the following, all proven from the extracted code:
+
+- `addThread_ok` / `becomeAware_ok`: the thread census and its u32 bound. They preserve the invariant `Inv`: while an unaware thread exists, no flush is pending.
+- `call_total` / `drain_total` / `snapshot_total`: under explicit no-overflow bounds the ops return Ok, with no panic and no errno.
+- `casMap_cost`, `rk_cShare_extracted` and `rk_cSnap_extracted`: the cost constants of the Tenancy instance `rk` are the costs of the extracted ops. `lcode` is proven equal by `linuxRunM_matches_mirror`.
+- `addC_eq_release`: every Ok result of checked arithmetic equals the wrapping release result. So the Ok-run theorems also hold for release builds on the same inputs, and the `*_total` bounds characterise those inputs.
+
+Not yet linked:
+- `rk.lcode` is still the phase-1 `Prog` term, which is proven cost-equal to the extracted op rather than replaced by it. Replacing it needs an `M` to `Prog` embedding.
+- Release builds on inputs that actually overflow are out of scope.

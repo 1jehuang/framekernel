@@ -5,12 +5,23 @@
 //! user code (hot in cache) looks normal. This reports the effective MTRR
 //! type for given physical addresses so metal runs can confirm WB.
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 /// MTRR memory types (Intel SDM Vol. 3A 12.11).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const UC: u8 = 0;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const WC: u8 = 1;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const WT: u8 = 4;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const WP: u8 = 5;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const WB: u8 = 6;
+/// Variable MTRRs read (and the most `type_of` will ever index).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_VAR: usize = 16;
 
 pub fn type_name(t: u8) -> &'static str {
     match t {
@@ -29,35 +40,120 @@ pub struct MtrrState {
     pub pat: u64,
     pub cap: u64,
     pub def_type: u64,
-    pub var: [(u64, u64); 16],
+    pub var: [(u64, u64); MAX_VAR],
     pub nvar: usize,
 }
 
 impl MtrrState {
     /// Effective MTRR type for `phys` (ignores fixed-range MTRRs below 1 MiB).
+    /// `nvar` is a public field: anything above [`MAX_VAR`] is clamped (it
+    /// used to index `var[..nvar]` and panic).
     pub fn type_of(&self, phys: u64) -> u8 {
-        if self.def_type & (1 << 11) == 0 {
-            return UC; // MTRRs disabled: all memory UC.
-        }
-        let mut found: Option<u8> = None;
-        for &(base, mask) in &self.var[..self.nvar] {
-            if mask & (1 << 11) == 0 {
-                continue;
+        let n = if self.nvar < MAX_VAR { self.nvar } else { MAX_VAR };
+        mtrr_type(self.def_type, &self.var[..n], phys)
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Variable MTRR pair `(PHYSBASE, PHYSMASK)` is valid and covers `phys`.
+pub open spec fn hit(e: (u64, u64), phys: u64) -> bool {
+    e.1 & 0x800u64 != 0 && phys & (e.1 & !0xFFFu64) == e.0 & (e.1 & !0xFFFu64)
+}
+
+pub open spec fn mtype(e: (u64, u64)) -> u8 {
+    (e.0 & 0xFFu64) as u8
+}
+
+} // verus!
+
+/// Overlap rule for a further matching range of type `t` (SDM 12.11.4.1):
+/// UC wins, WT+WB is WT, equal types stay, any other (undefined) overlap
+/// takes the numerically stricter type.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r == t || (a.is_some() && r == a.unwrap()),
+        (a == Some(UC) || t == UC) ==> r == UC,
+        (a.is_none() || a == Some(WB)) && t == WB ==> r == WB,
+        (a == Some(WT) && t == WB) || (a == Some(WB) && t == WT) ==> r == WT,
+        a.is_some() && a.unwrap() != UC && t != UC
+            && !((a == Some(WT) && t == WB) || (a == Some(WB) && t == WT))
+            ==> r == (if a.unwrap() < t { a.unwrap() } else { t }),
+))]
+fn combine(a: Option<u8>, t: u8) -> u8 {
+    match a {
+        None => t,
+        Some(a) => {
+            if a == UC || t == UC {
+                UC
+            } else if (a == WT && t == WB) || (a == WB && t == WT) {
+                WT
+            } else if a == t {
+                a
+            } else if a < t {
+                a
+            } else {
+                t
             }
+        }
+    }
+}
+
+/// Effective variable-MTRR type of `phys` given `IA32_MTRR_DEF_TYPE` and the
+/// `(PHYSBASE, PHYSMASK)` pairs. Verus (root `crates/hal/verus/memtype.rs`,
+/// any number of ranges, every input): MTRRs disabled -> UC; no valid range
+/// covers `phys` -> the default type; otherwise the result is the type of
+/// some covering range, UC whenever any covering range is UC, and WB when
+/// every covering range is WB. Never panics.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        def_type & 0x800 == 0 ==> r == UC,
+        def_type & 0x800 != 0 && (forall|j: int| 0 <= j < var.len() ==> !hit(#[trigger] var[j], phys))
+            ==> r == (def_type & 0xFF) as u8,
+        def_type & 0x800 != 0 && (exists|j: int| 0 <= j < var.len() && hit(#[trigger] var[j], phys))
+            ==> (exists|j: int| 0 <= j < var.len() && hit(#[trigger] var[j], phys) && mtype(var[j]) == r),
+        def_type & 0x800 != 0 && (exists|j: int| 0 <= j < var.len() && hit(#[trigger] var[j], phys) && mtype(var[j]) == UC)
+            ==> r == UC,
+        def_type & 0x800 != 0 && (exists|j: int| 0 <= j < var.len() && hit(#[trigger] var[j], phys))
+            && (forall|j: int| 0 <= j < var.len() && hit(#[trigger] var[j], phys) ==> mtype(var[j]) == WB)
+            ==> r == WB,
+))]
+pub fn mtrr_type(def_type: u64, var: &[(u64, u64)], phys: u64) -> u8 {
+    if def_type & 0x800 == 0 {
+        return UC; // MTRRs disabled: all memory UC.
+    }
+    let mut found: Option<u8> = None;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= var.len(),
+            def_type & 0x800 != 0,
+            found.is_none() == (forall|j: int| 0 <= j < i ==> !hit(#[trigger] var[j], phys)),
+            found.is_some() ==> (exists|j: int| 0 <= j < i && hit(#[trigger] var[j], phys)
+                && mtype(var[j]) == found.unwrap()),
+            (exists|j: int| 0 <= j < i && hit(#[trigger] var[j], phys) && mtype(var[j]) == UC)
+                ==> found == Some(UC),
+            found.is_some() && (forall|j: int| 0 <= j < i && hit(#[trigger] var[j], phys) ==> mtype(var[j]) == WB)
+                ==> found == Some(WB),
+        decreases var.len() - i,
+    ))]
+    while i < var.len() {
+        let (base, mask) = var[i];
+        if mask & 0x800 != 0 {
             let m = mask & !0xFFF;
-            if (phys & m) != (base & m) {
-                continue;
+            if (phys & m) == (base & m) {
+                let t = (base & 0xFF) as u8;
+                found = Some(combine(found, t));
             }
-            let t = (base & 0xFF) as u8;
-            found = Some(match (found, t) {
-                (None, t) => t,
-                (Some(UC), _) | (_, UC) => UC,
-                (Some(WT), WB) | (Some(WB), WT) => WT,
-                (Some(a), b) if a == b => a,
-                (Some(a), _) => a.min(t), // undefined overlap: pick the stricter
-            });
         }
-        found.unwrap_or((self.def_type & 0xFF) as u8)
+        i += 1;
+    }
+    match found {
+        Some(t) => t,
+        None => (def_type & 0xFF) as u8,
     }
 }
 
@@ -83,7 +179,7 @@ pub fn read() -> MtrrState {
         def_type: rdmsr(0x2FF),
         ..Default::default()
     };
-    s.nvar = ((s.cap & 0xFF) as usize).min(16);
+    s.nvar = ((s.cap & 0xFF) as usize).min(MAX_VAR);
     for i in 0..s.nvar {
         s.var[i] = (rdmsr(0x200 + 2 * i as u32), rdmsr(0x201 + 2 * i as u32));
     }
@@ -117,5 +213,17 @@ mod tests {
         assert_eq!(s.type_of(0x9000_0000), UC); // default
         s.def_type = WB as u64; // MTRRs disabled
         assert_eq!(s.type_of(0x1000), UC);
+    }
+
+    #[test]
+    fn nvar_above_capacity_is_clamped_not_a_panic() {
+        let mut s = MtrrState {
+            def_type: (1 << 11) | WB as u64,
+            nvar: 255, // IA32_MTRRCAP.VCNT is 8 bits; used to panic on var[..255]
+            ..Default::default()
+        };
+        assert_eq!(s.type_of(0x1000), WB); // all 16 pairs invalid: default type
+        s.def_type = (1 << 11) | WT as u64;
+        assert_eq!(s.type_of(0x1000), WT);
     }
 }

@@ -1,0 +1,16 @@
+[package]
+name = "modelcheck"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Host-only model checking of production hal/kernel concurrency code
+# (path-included through a per-world `sync` shim). Not a default member.
+
+[dependencies]
+hal = { path = "../hal" }
+loom = "0.7"
+shuttle = "0.8"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(kani)'] }

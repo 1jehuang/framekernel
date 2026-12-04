@@ -13,49 +13,128 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FORM="${FORM_LANG:-$HOME/form-lang}"
 export FORM_LANG="$FORM"
 X="$ROOT/scripts/sidedoor-lean-extract.py"
-SRC="$ROOT/crates/kernel/src/sidedoor.rs"
+SRC="${SIDEDOOR_SRC:-$ROOT/crates/kernel/src/sidedoor.rs}"
+export SIDEDOOR_HAL_SRC="${SIDEDOOR_HAL_SRC:-$(dirname "$SRC")/sidedoor_hal.rs}"
+export HAL_SRC="${HAL_SRC:-$ROOT/crates/hal/src}"
+export SIDEDOOR_SRC="$SRC"
+export KERNEL_SRC_DIR="${KERNEL_SRC_DIR:-$(dirname "$SRC")}"
 
 echo "[lean-link] drift check"
 python3 "$X" --check
 
-echo "[lean-link] lake build FormLang.RustLink"
-(cd "$FORM" && lake build FormLang.RustLink >/dev/null)
-ax=$(cd "$FORM" && printf 'import FormLang.RustLink\n%s\n' \
+echo "[lean-link] lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink FormLang.RustAddrSpace"
+(cd "$FORM" && lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink FormLang.RustAddrSpace >/dev/null)
+ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLink\nimport FormLang.RustTenancyLink\nimport FormLang.RustAddrSpace\n%s\n%s\n%s\n%s\n%s\n' \
   "$(for t in linux_run_exact rk_linux_zero_cost check_sound restrict_sub rk_cap_tenant_scoped \
       rk_share_public_only rk_cross_tenant_flush_unskippable snapshotCost_le rk_snapshot_o1 \
       restoreOk_owner rk_restore_owner_only shared_always_flushes unaware_always_flushes \
       rk_unaware_linux_only linuxRef_cost rk_quota_bounds_aware; do echo "#print axioms FormLang.RustLink.$t"; done)" \
+  "$(for t in linuxRunM_eff rk_lcode_extracted linuxRunM_embed restore_owner_only budgetCharge_ok budgetCharge_err_unchanged casMap_acl \
+      casMap_budget drain_ok unmapDeferred_defers_only_safe snapshot_ok mmapPopulate_alloc_fail \
+      linuxRunM_matches_mirror restore_matches_mirror unmapDeferred_matches_mirror \
+      addThread_ok becomeAware_ok call_total drain_total snapshot_total casMap_cost rk_cShare_extracted rk_cSnap_extracted addC_eq_release; do
+      echo "#print axioms FormLang.RustLink2.$t"; done)" \
+  "$(for t in stale_ops_no_tlb flush_free_sound alloc_free_sound zero_free_sound switchRoot_only_cr3 munmap_within_price mprotect_excess mmap_excess; do
+      echo "#print axioms FormLang.RustHalLink.$t"; done)" \
+  "$(for t in admitted_wf rust_admitted_refines checkM_ok uaccess_core_agree valid_in_window uacc_own uaccess_wf rust_uaccess_refines; do
+      echo "#print axioms FormLang.RustTenancyLink.$t"; done)" \
+  "$(for t in inv_step reach_inv sep frameOwner_eq pacc_own paging_wf rust_paging_refines verus_facts_pinned; do
+      echo "#print axioms FormLang.RustAddrSpace.$t"; done)" \
   | lake env lean --stdin 2>&1)
 if grep -Eq 'sorryAx|error' <<<"$ax"; then echo "$ax"; echo "[lean-link] FAIL: sorry/error"; exit 1; fi
 if grep -o 'axioms: \[[^]]*\]' <<<"$ax" | tr -d '[]' | tr ',' '\n' | sed 's/axioms://; s/ //g' \
    | grep -v '^$' | grep -vxE 'propext|Classical.choice|Quot.sound' | grep -q .; then
   echo "$ax"; echo "[lean-link] FAIL: non-standard axiom"; exit 1; fi
-
 echo "[lean-link] mutants (each must break the Lean link)"
+# Sandbox: a copy of form-lang's built oleans; mutated modules are regenerated
+# and the whole Rust-link chain recompiled there (`lean --root`), so the stock
+# build is untouched. A control run (no mutation) must pass first, otherwise a
+# "kill" would be vacuous.
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/FormLang"
-cp "$FORM/FormLang/RustLink.lean" "$tmp/FormLang/"
-LP="$tmp:$FORM/.lake/build/lib/lean"
+cp "$FORM/.lake/build/lib/lean/FormLang/"*.olean "$tmp/FormLang/"
+for f in RustLink RustRuntime RustLink2 RustHalLink RustTenancyLink RustAddrSpace; do cp "$FORM/FormLang/$f.lean" "$tmp/FormLang/"; done
+CHAIN=(RustSidedoorGen RustLink RustRuntime RustSidedoorOps RustHalCostGen RustLink2 RustHalLink RustTenancyLink RustAddrSpace)
+relean() {  # regenerate from the given env, then recompile the chain; 0 = all proofs hold
+  env "$@" SIDEDOOR_LEAN_OUT="$tmp/FormLang/RustSidedoorGen.lean" SIDEDOOR_PINS="$tmp/pins.txt" \
+    python3 "$X" --write >/dev/null 2>&1 || return 2
+  local f
+  for f in "${CHAIN[@]}"; do
+    (cd "$tmp" && LEAN_PATH="$tmp" lean --root="$tmp" "FormLang/$f.lean" -o "FormLang/$f.olean" >"$tmp/last.log" 2>&1) || return 1
+  done
+}
+relean SIDEDOOR_SRC="$SRC" || { cat "$tmp/last.log"; echo "[lean-link] FAIL: control (unmutated) does not compile in sandbox"; exit 1; }
+echo "[lean-link] control compiles in sandbox"
+kill_check() {  # label, then env for relean
+  local label=$1; shift
+  if env "$@" python3 "$X" --check >/dev/null 2>&1; then echo "[lean-link] FAIL: drift check missed: $label"; exit 1; fi
+  local rc=0; relean "$@" || rc=$?; case $rc in
+    0) echo "[lean-link] FAIL: Lean proofs survived mutant: $label"; exit 1;;
+    2) echo "[lean-link] mutant rejected by extractor (ok): $label"
+       env "$@" SIDEDOOR_LEAN_OUT="$tmp/x.lean" SIDEDOOR_PINS="$tmp/p.txt" python3 "$X" --write 2>&1 | tail -1 | sed 's/^/    /' || true;;
+    *) echo "[lean-link] mutant killed: $label"; grep -m1 -o 'error[^:]*: .\{0,100\}' "$tmp/last.log" | sed 's/^/    /' || true;;
+  esac
+}
 mutants=(
   's/pub const FLUSH: Cost = c(0, 0, 0, 1, 0, 0);/pub const FLUSH: Cost = c(0, 0, 0, 0, 0, 0);/'
   's/LinuxOp::Munmap { pages } => price::UNMAP_4K.scale(pages).add(price::FLUSH),/LinuxOp::Munmap { pages } => price::UNMAP_4K.scale(pages),/'
   's/self.charge(price::MAP_4K);/self.charge(price::REMAP_4K);/'
   's/|| cap.tenant != owner //'
   's/rights: self.rights \& keep,/rights: self.rights | keep,/'
+  's/        if d.tenant != tok.owner {/        if false \&\& d.tenant != tok.owner {/'
+  's/Visibility::Private(t) if t == d.tenant => {}/Visibility::Private(t) if t == t => {}/'
+  's/Some(u) if u <= self.max =>/Some(u) if u <= self.max + 1 =>/'
+  's/        if shared_cross_tenant || !d.may_defer() {/        if !d.may_defer() {/'
 )
 for m in "${mutants[@]}"; do
   sed "$m" "$SRC" > "$tmp/sidedoor.rs"
   if cmp -s "$tmp/sidedoor.rs" "$SRC"; then echo "[lean-link] mutant did not apply: $m"; exit 1; fi
-  if SIDEDOOR_SRC="$tmp/sidedoor.rs" python3 "$X" --check >/dev/null 2>&1; then
-    echo "[lean-link] FAIL: drift check missed mutant: $m"; exit 1; fi
-  if ! SIDEDOOR_SRC="$tmp/sidedoor.rs" SIDEDOOR_LEAN_OUT="$tmp/FormLang/RustSidedoorGen.lean" \
-       SIDEDOOR_PINS="$tmp/pins.txt" python3 "$X" --write >/dev/null 2>&1; then
-    echo "[lean-link] mutant rejected by extractor (ok): $m"; continue; fi
-  ok=1
-  (cd "$FORM" && LEAN_PATH="$LP" lean "$tmp/FormLang/RustSidedoorGen.lean" \
-      -o "$tmp/FormLang/RustSidedoorGen.olean" >/dev/null 2>&1 &&
-   LEAN_PATH="$LP" lean "$tmp/FormLang/RustLink.lean" >/dev/null 2>&1) || ok=0
-  if [[ $ok == 1 ]]; then echo "[lean-link] FAIL: Lean proofs survived mutant: $m"; exit 1; fi
-  echo "[lean-link] mutant killed: $m"
+  kill_check "$m" SIDEDOOR_SRC="$tmp/sidedoor.rs"
+done
+
+echo "[lean-link] HAL mutants on sidedoor_hal.rs"
+hal_mutants=(
+  's/if let Some(l) = hal::paging::unmap_4k_stale(page) {/if let Some(l) = hal::paging::unmap_4k(page).map(|_| unreachable!()) {/'
+  's/hal::paging::switch_pml4(hal::paging::active_pml4());/hal::paging::switch_pml4(hal::paging::active_pml4()); let _ = hal::mm::alloc_frame_charged();/'
+)
+for m in "${hal_mutants[@]}"; do
+  sed "$m" "$SIDEDOOR_HAL_SRC" > "$tmp/sidedoor_hal.rs"
+  if cmp -s "$tmp/sidedoor_hal.rs" "$SIDEDOOR_HAL_SRC"; then echo "[lean-link] HAL mutant did not apply: $m"; exit 1; fi
+  kill_check "$m" SIDEDOOR_SRC="$SRC" SIDEDOOR_HAL_SRC="$tmp/sidedoor_hal.rs"
+done
+
+echo "[lean-link] syscall mutant on linux_abi.rs"
+ksrc=$(dirname "$SRC"); mkdir -p "$tmp/k"; cp -r "$ksrc/." "$tmp/k/"
+m='s/        paging::unmap_owned_range(addr, pages, mm::dealloc_frame);/        let _ = alloc_frame_reclaim(); paging::unmap_owned_range(addr, pages, mm::dealloc_frame);/'
+sed "$m" "$ksrc/linux_abi.rs" > "$tmp/k/linux_abi.rs"
+if cmp -s "$tmp/k/linux_abi.rs" "$ksrc/linux_abi.rs"; then echo "[lean-link] syscall mutant did not apply"; exit 1; fi
+kill_check "munmap allocates: $m" KERNEL_SRC_DIR="$tmp/k"
+
+echo "[lean-link] uaccess mutants on crates/hal/src/uaccess.rs"
+mkdir -p "$tmp/h"; cp -r "$HAL_SRC/." "$tmp/h/"
+ua_mutants=(
+  's/        Some(end) => end <= USER_MAX,/        Some(end) => end <= USER_MAX + 4096,/'
+  's/        if len == 0 || !is_valid_user_range(addr, len) {/        if len == 0 {/'
+  's/    validate_copy_span(addr, len, page_accessible)?;/    let status0 = copy(); validate_copy_span(addr, len, page_accessible)?;/'
+)
+for m in "${ua_mutants[@]}"; do
+  sed "$m" "$HAL_SRC/uaccess.rs" > "$tmp/h/uaccess.rs"
+  if cmp -s "$tmp/h/uaccess.rs" "$HAL_SRC/uaccess.rs"; then echo "[lean-link] uaccess mutant did not apply: $m"; exit 1; fi
+  kill_check "$m" HAL_SRC="$tmp/h"
+done
+cp "$HAL_SRC/uaccess.rs" "$tmp/h/uaccess.rs"
+
+echo "[lean-link] address-space separation mutants on frame_spec.rs / pt_core.rs"
+as_mutants=(
+  'frame_spec.rs|s/    ensures inv(alloc(s, f)), !s.live.contains(f),/    ensures inv(alloc(s, f)),/'
+  'frame_spec.rs|/fn lemma_free_private/,/^{/s/, !s.refs.dom().contains(f),/,/'
+  'pt_core.rs|s/^        soft & FLAG_COW == 0 || flags & FLAG_WRITABLE == 0$/        true/'
+)
+for e in "${as_mutants[@]}"; do
+  f=${e%%|*}; m=${e#*|}
+  sed "$m" "$HAL_SRC/$f" > "$tmp/h/$f"
+  if cmp -s "$tmp/h/$f" "$HAL_SRC/$f"; then echo "[lean-link] AS mutant did not apply: $m"; exit 1; fi
+  kill_check "$f: $m" HAL_SRC="$tmp/h"
+  cp "$HAL_SRC/$f" "$tmp/h/$f"
 done
 echo "[lean-link] PASS"

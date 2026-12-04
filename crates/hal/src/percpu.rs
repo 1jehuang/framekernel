@@ -21,7 +21,7 @@ pub use crate::tlb::MAX_CPUS;
 pub const RESCHED_VECTOR: u8 = 0xF4;
 
 /// No tenant loaded (kernel-only / idle).
-pub const NO_TENANT: u64 = 0;
+pub use crate::coresched::NO_TENANT;
 
 static NEED_RESCHED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 static TENANT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NO_TENANT) }; MAX_CPUS];
@@ -215,16 +215,15 @@ pub fn resched_selftest() -> usize {
 //
 // Proofs: `core_claim`/`core_release` are the production transitions of the
 // ownership word; `proofs::prove_core_sched_no_cross_tenant_siblings`
-// (Kani) checks that for any interleaving of claim/release/switch steps by
+// (Kani, bounded) and the Verus proofs in `coresched.rs` (unbounded: any
+// number of CPUs and steps) check that for any interleaving of claim/release/switch steps by
 // two SMT siblings, every held claim on a core names the same tenant.
 // `scripts/verify-ring3-gate.py` checks structurally that every Ring 3 entry
 // and CR3 switch on the return paths goes through these functions.
 
-/// Holders field width of a core ownership word: `(tenant << 16) | holders`.
-const HOLDER_BITS: u32 = 16;
-const HOLDER_MASK: u64 = (1 << HOLDER_BITS) - 1;
-/// Largest tenant id a core word can name.
-pub const MAX_TENANT: u64 = u64::MAX >> HOLDER_BITS;
+pub use crate::coresched::{HOLDERS, MAX_TENANT, core_claim, core_owner, core_release};
+#[cfg(kani)]
+const HOLDER_MASK: u64 = HOLDERS - 1;
 /// Tenant of kernel boot selftests (before any `begin_session`).
 pub const BOOT_TENANT: u64 = 1;
 
@@ -236,42 +235,14 @@ static CORE_KEY: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS]
 static HELD: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NO_TENANT) }; MAX_CPUS];
 /// `run_user` nesting depth on this CPU (claims are per CPU, not per level).
 static GATE_DEPTH: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+/// Nesting levels whose tenant is remembered (`syscall::MAX_ENTRY_DEPTH`).
+const GATE_LEVELS: usize = 8;
+/// Tenant each `run_user` level of a CPU was gated for.
+static GATE_STACK: [[AtomicU64; GATE_LEVELS]; MAX_CPUS] =
+    [const { [const { AtomicU64::new(NO_TENANT) }; GATE_LEVELS] }; MAX_CPUS];
 static SESSION: AtomicU64 = AtomicU64::new(BOOT_TENANT);
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(BOOT_TENANT + 1);
 static CORE_WAITS: AtomicU64 = AtomicU64::new(0);
-
-/// Claim `word` for `tenant`: admitted iff the core is free or already owned
-/// by `tenant`. `None` = another tenant runs on a sibling.
-#[inline]
-pub const fn core_claim(word: u64, tenant: u64) -> Option<u64> {
-    let n = word & HOLDER_MASK;
-    if tenant == NO_TENANT || tenant > MAX_TENANT {
-        None
-    } else if n == 0 {
-        Some((tenant << HOLDER_BITS) | 1)
-    } else if word >> HOLDER_BITS == tenant && n < HOLDER_MASK {
-        Some(word + 1)
-    } else {
-        None
-    }
-}
-
-/// Drop one claim from `word` (free = 0 once the last holder leaves).
-#[inline]
-pub const fn core_release(word: u64) -> u64 {
-    let n = word & HOLDER_MASK;
-    if n <= 1 { 0 } else { word - 1 }
-}
-
-/// Owner tenant of a core word (`NO_TENANT` if free).
-#[inline]
-pub const fn core_owner(word: u64) -> u64 {
-    if word & HOLDER_MASK == 0 {
-        NO_TENANT
-    } else {
-        word >> HOLDER_BITS
-    }
-}
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 fn physical_core_key() -> u32 {
@@ -347,18 +318,66 @@ fn word_update(w: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> bool {
     }
 }
 
+/// Proof that the current path passed [`ring3_gate`]: only `ring3_gate`
+/// constructs one (private field) and it is neither `Clone` nor `Copy`, so
+/// every Ring 3 entry and user-root CR3 load in `syscall.rs` (which require
+/// one) is type-checked to sit behind the gate on its own path. The dispatch
+/// state machine this enforces is proved in `coresched.rs` (Verus).
+#[must_use]
+pub struct Gated {
+    tenant: u64,
+}
+
+impl Gated {
+    /// Tenant the core was claimed and fenced for.
+    pub fn tenant(&self) -> u64 {
+        self.tenant
+    }
+
+    /// Load a user root on the way back to Ring 3 (behind the gate).
+    #[inline]
+    pub fn switch_pml4(&self, root: u64) {
+        crate::paging::switch_pml4(root);
+    }
+}
+
 /// Make the calling CPU hold its core for the session tenant and fence it
-/// from whatever ran here before. Runs with this CPU's claim (if any) for an
-/// older tenant dropped first, then spins until the core admits the new one.
-pub fn ring3_gate() {
+/// from whatever ran here before (return-path CR3 switch to another task).
+pub fn ring3_gate() -> Gated {
     let cpu = cpu_id();
     let want = session_tenant();
+    let d = GATE_DEPTH[cpu].load(Ordering::Acquire) as usize;
+    if (1..=GATE_LEVELS).contains(&d) {
+        GATE_STACK[cpu][d - 1].store(want, Ordering::Release);
+    }
+    gate_for(cpu, want)
+}
+
+/// Token for resuming the user context this CPU is already gated for
+/// (return without a CR3 switch): re-fences for the held tenant, which a
+/// nested level restored in `ring3_exit`. Same event as `ring3_gate` with
+/// `want == held` (no claim change), see `coresched::gate_plan`.
+pub fn ring3_resume() -> Gated {
+    let cpu = cpu_id();
     let held = HELD[cpu].load(Ordering::Acquire);
-    if held != want {
-        let w = &CORE_WORD[core_slot(cpu)];
-        if held != NO_TENANT {
-            word_update(w, |x| Some(core_release(x)));
-        }
+    let want = if held == NO_TENANT {
+        session_tenant()
+    } else {
+        held
+    };
+    gate_for(cpu, want)
+}
+
+/// Claim this CPU's core for `want` (dropping an older claim first, then
+/// spinning until no sibling runs another tenant) and fence.
+fn gate_for(cpu: usize, want: u64) -> Gated {
+    let held = HELD[cpu].load(Ordering::Acquire);
+    let plan = crate::coresched::gate_plan(held, want);
+    let w = &CORE_WORD[core_slot(cpu)];
+    if plan.release {
+        word_update(w, |x| Some(core_release(x)));
+    }
+    if plan.claim {
         let mut waited = false;
         while !word_update(w, |x| core_claim(x, want)) {
             waited = true;
@@ -371,22 +390,34 @@ pub fn ring3_gate() {
     }
     // Barriers iff the tenant loaded on this CPU changes (proved decision).
     crate::mitigation::enter_tenant(want);
+    Gated { tenant: want }
 }
 
 /// `run_user` prologue: claim the core and fence (see `ring3_gate`).
-pub fn ring3_enter() {
-    GATE_DEPTH[cpu_id()].fetch_add(1, Ordering::AcqRel);
-    ring3_gate();
+pub fn ring3_enter() -> Gated {
+    let cpu = cpu_id();
+    let want = session_tenant();
+    let d = GATE_DEPTH[cpu].fetch_add(1, Ordering::AcqRel) as usize;
+    if d < GATE_LEVELS {
+        GATE_STACK[cpu][d].store(want, Ordering::Release);
+    }
+    gate_for(cpu, want)
 }
 
-/// `run_user` epilogue: the outermost level drops this CPU's core claim.
+/// `run_user` epilogue: the outermost level drops this CPU's core claim; a
+/// nested level re-gates for the tenant of the level it returns to, so the
+/// outer user context never resumes under an inner tenant's claim/fence.
 pub fn ring3_exit() {
     let cpu = cpu_id();
-    if GATE_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel) == 1 {
+    let d = GATE_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel) as usize;
+    if d == 1 {
         let held = HELD[cpu].swap(NO_TENANT, Ordering::AcqRel);
         if held != NO_TENANT {
             word_update(&CORE_WORD[core_slot(cpu)], |x| Some(core_release(x)));
         }
+    } else if (2..=GATE_LEVELS + 1).contains(&d) {
+        let outer = GATE_STACK[cpu][d - 2].load(Ordering::Acquire);
+        let _restored = gate_for(cpu, outer);
     }
 }
 

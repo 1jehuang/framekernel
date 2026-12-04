@@ -64,6 +64,10 @@ fi
 CPU_ARGS=()
 if [[ "${QEMU_KVM:-1}" != 0 && -w /dev/kvm ]]; then
   CPU_ARGS=(-accel kvm -cpu "${QEMU_CPU:-host}")
+  # Interrupt remapping needs the IOAPIC in QEMU (Linux docs: intremap with
+  # KVM requires kernel-irqchip=split); QEMU refuses intremap=on otherwise.
+  [[ "${IOMMU:-0}" == ir || "${IOMMU:-0}" == amdir ]] \
+    && CPU_ARGS=(-accel kvm,kernel-irqchip=split -cpu "${QEMU_CPU:-host}")
 elif [[ -n "${QEMU_CPU:-}" ]]; then
   CPU_ARGS=(-cpu "$QEMU_CPU")
 fi

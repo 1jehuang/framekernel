@@ -5,6 +5,14 @@ members = [
     "crates/kernel",
     "crates/boot-uefi",
     "crates/boot-bios",
+    "crates/modelcheck",
+]
+# Host-only checkers (Loom/Shuttle) are built only when named (-p modelcheck).
+default-members = [
+    "crates/hal",
+    "crates/kernel",
+    "crates/boot-uefi",
+    "crates/boot-bios",
 ]
 
 [profile.dev]

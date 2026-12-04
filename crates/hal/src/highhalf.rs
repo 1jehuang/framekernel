@@ -205,8 +205,14 @@ mod imp {
     #[cfg(target_os = "none")]
     pub fn section(name: &[u8]) -> Option<(u64, u64)> {
         let (a, b) = match name {
-            b".kentry" => (&raw const __kentry_start as u64, &raw const __kentry_end as u64),
-            b".kdata" => (&raw const __kdata_start as u64, &raw const __kdata_end as u64),
+            b".kentry" => (
+                &raw const __kentry_start as u64,
+                &raw const __kentry_end as u64,
+            ),
+            b".kdata" => (
+                &raw const __kdata_start as u64,
+                &raw const __kdata_end as u64,
+            ),
             _ => return None,
         };
         (b > a).then_some((a, b - a))
