@@ -37,7 +37,10 @@ pub fn set_ipi_rate(burst: u64, period_cycles: u64) {
 
 /// (IPIs charged, IPIs sent on debt).
 pub fn ipi_stats() -> (u64, u64) {
-    (CHARGED.load(Ordering::Relaxed), THROTTLED.load(Ordering::Relaxed))
+    (
+        CHARGED.load(Ordering::Relaxed),
+        THROTTLED.load(Ordering::Relaxed),
+    )
 }
 
 /// Charge one tenant-caused IPI at its send site. Never waits.
@@ -102,5 +105,54 @@ mod tests {
         assert_eq!(DEBT[1].load(Ordering::SeqCst), 0);
         assert!(clock.get() >= 300, "paid 3 IPIs in {} cycles", clock.get());
         BUCKET.set(u64::MAX, u64::MAX, 1, 0);
+    }
+}
+
+/// Cost contracts (hal-cost-manifest): `charge` never waits and touches
+/// O(1) atomics; `pay_debt` with no debt is one load, and with debt `d` on
+/// a full bucket reads the clock exactly `d` times and never waits.
+#[cfg(kani)]
+mod cost_proofs {
+    use super::*;
+    use core::cell::Cell;
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn ipi_charge_never_waits() {
+        let tokens: u64 = kani::any();
+        kani::assume(tokens <= 1);
+        BUCKET.set(tokens, 1, 100, 0);
+        let cpu: usize = kani::any();
+        kani::assume(cpu < MAX_CPUS);
+        charge_on(cpu);
+        let d = DEBT[cpu].load(Ordering::SeqCst);
+        // Took a token, or booked exactly one IPI of debt: no wait, no loop.
+        assert!(d == if tokens == 1 { 0 } else { 1 });
+        assert_eq!(CHARGED.load(Ordering::SeqCst), 1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn ipi_pay_debt_cost_bounded() {
+        let debt: u64 = kani::any();
+        kani::assume(debt <= 3);
+        let cpu: usize = kani::any();
+        kani::assume(cpu < MAX_CPUS);
+        BUCKET.set(3, 3, 100, 0);
+        DEBT[cpu].store(debt, Ordering::SeqCst);
+        let reads = Cell::new(0u64);
+        let waits = Cell::new(0u64);
+        pay_on(
+            cpu,
+            || {
+                reads.set(reads.get() + 1);
+                0
+            },
+            || waits.set(waits.get() + 1),
+        );
+        assert_eq!(DEBT[cpu].load(Ordering::SeqCst), 0);
+        // Exactly one clock read per IPI owed (0 on the no-debt fast path).
+        assert_eq!(reads.get(), debt);
+        assert_eq!(waits.get(), 0);
     }
 }
