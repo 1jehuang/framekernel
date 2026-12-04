@@ -100,6 +100,8 @@ MUTANTS=(
   "crates/hal/verus/uart_tx.rs|crates/hal/src/uart_tx.rs|    if credit == 0 { (true, TX_FIFO - 1) } else { (false, credit - 1) }|    if credit == 0 { (true, TX_FIFO) } else { (false, credit - 1) }|COM1 writer overruns the 16-byte TX FIFO"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|            Op::Close => (EMPTY, TAKEN),|            Op::Close => (TAKEN, EMPTY),|closed host-key slot can be reopened for a late set"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|    } else if count < max {|    } else if count <= max {|memory region table written one past its end"
+  "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|    caller.ns == 0 |    caller.ns < 2 |tenant namespace 1 reaches every process"
+  "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|caller.pid == parent,|parent != 0,|orphaned zombie visible to other tenants"
 )
 
 fail=0

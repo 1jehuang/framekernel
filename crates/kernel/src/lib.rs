@@ -24,6 +24,7 @@ pub mod proc;
 pub mod procmaps;
 pub mod proofs;
 pub mod quota;
+pub(crate) mod reach;
 pub mod reclock;
 pub mod rng;
 pub mod runq;

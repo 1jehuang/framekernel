@@ -8,31 +8,8 @@
 //! else is `ESRCH`, so a tenant can neither signal nor probe (`kill(pid, 0)`)
 //! another tenant's processes.
 
-/// The pid-visible identity of a process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Owner {
-    pub pid: i64,
-    pub ns: u64,
-    pub parent: i64,
-}
-
-/// May `caller` reach `target` with `kill`-like operations?
-#[inline]
-pub fn may_reach(caller: Owner, target: Owner) -> bool {
-    caller.ns == 0 || target.ns == caller.ns || target.parent == caller.pid
-}
-
-/// May `caller` reach zombie `pid` whose parent is `parent`? A zombie's
-/// namespace is taken from its live parent (`parent_ns`); an orphan's is
-/// unknown, so only namespace 0 or the parent itself reaches it (fail
-/// closed). Production: `kill`'s zombie path in `linux_abi::tasks`.
-#[inline]
-pub fn may_reach_zombie(caller: Owner, pid: i64, parent: i64, parent_ns: Option<u64>) -> bool {
-    match parent_ns {
-        Some(ns) => may_reach(caller, Owner { pid, ns, parent }),
-        None => caller.ns == 0 || parent == caller.pid,
-    }
-}
+// Verus-proved reach predicates (crates/kernel/verus/reach.rs).
+pub use crate::reach::{Owner, may_reach, may_reach_zombie};
 
 /// Fork/exec fd inheritance over a copied table: on `exec`, every
 /// `O_CLOEXEC` slot is closed and its flag cleared; `keep` runs once for
