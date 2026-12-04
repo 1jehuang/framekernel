@@ -13,7 +13,7 @@
 //! AP arms its SYSCALL MSRs on its next wakeup (per-CPU stack, GS slot, TSS
 //! and IST were set up at bring-up), then runs the scheduler idle hook.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub use crate::tlb::MAX_CPUS;
 
@@ -75,6 +75,7 @@ pub fn init_cpu(index: usize, bsp: bool) {
     let _ = bsp;
     if index < MAX_CPUS {
         SELF_ID[index].store(cpu_id(), Ordering::Release);
+        CORE_KEY[index].store(physical_core_key(), Ordering::Release);
     }
 }
 
@@ -194,4 +195,275 @@ pub fn resched_selftest() -> usize {
         }
     }
     ok
+}
+
+// ---------------------------------------------------------------------------
+// Core scheduling (P1.4): no two tenants ever run on SMT siblings of one
+// physical core at the same time.
+//
+// Every CPU that runs Ring 3 holds a claim on its physical core's ownership
+// word for the whole time it is inside `syscall::run_user` (user code plus
+// the kernel work done on that code's behalf). A claim names one tenant; the
+// word admits a second claim only for the same tenant, so a sibling of a
+// core owned by tenant A spins until A's last claim is dropped. The tenant
+// is the HAL's session tenant (`begin_session`), not a kernel argument, so no
+// Ring 3 entry can name a stale one. `ring3_gate` is also run on every
+// in-kernel switch to another address space (syscall and preemption return
+// paths), so a session change is observed there too, and it is the only
+// caller of `mitigation::enter_tenant` on those paths: IBPB/L1D/VERW are
+// issued exactly when the CPU's loaded tenant changes.
+//
+// Proofs: `core_claim`/`core_release` are the production transitions of the
+// ownership word; `proofs::prove_core_sched_no_cross_tenant_siblings`
+// (Kani) checks that for any interleaving of claim/release/switch steps by
+// two SMT siblings, every held claim on a core names the same tenant.
+// `scripts/verify-ring3-gate.py` checks structurally that every Ring 3 entry
+// and CR3 switch on the return paths goes through these functions.
+
+/// Holders field width of a core ownership word: `(tenant << 16) | holders`.
+const HOLDER_BITS: u32 = 16;
+const HOLDER_MASK: u64 = (1 << HOLDER_BITS) - 1;
+/// Largest tenant id a core word can name.
+pub const MAX_TENANT: u64 = u64::MAX >> HOLDER_BITS;
+/// Tenant of kernel boot selftests (before any `begin_session`).
+pub const BOOT_TENANT: u64 = 1;
+
+/// Per physical core (indexed by `core_slot`) ownership word.
+static CORE_WORD: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Physical core key (APIC id with the SMT bits dropped) of each CPU.
+static CORE_KEY: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+/// Tenant this CPU currently holds a core claim for (NO_TENANT = none).
+static HELD: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NO_TENANT) }; MAX_CPUS];
+/// `run_user` nesting depth on this CPU (claims are per CPU, not per level).
+static GATE_DEPTH: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static SESSION: AtomicU64 = AtomicU64::new(BOOT_TENANT);
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(BOOT_TENANT + 1);
+static CORE_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// Claim `word` for `tenant`: admitted iff the core is free or already owned
+/// by `tenant`. `None` = another tenant runs on a sibling.
+#[inline]
+pub const fn core_claim(word: u64, tenant: u64) -> Option<u64> {
+    let n = word & HOLDER_MASK;
+    if tenant == NO_TENANT || tenant > MAX_TENANT {
+        None
+    } else if n == 0 {
+        Some((tenant << HOLDER_BITS) | 1)
+    } else if word >> HOLDER_BITS == tenant && n < HOLDER_MASK {
+        Some(word + 1)
+    } else {
+        None
+    }
+}
+
+/// Drop one claim from `word` (free = 0 once the last holder leaves).
+#[inline]
+pub const fn core_release(word: u64) -> u64 {
+    let n = word & HOLDER_MASK;
+    if n <= 1 { 0 } else { word - 1 }
+}
+
+/// Owner tenant of a core word (`NO_TENANT` if free).
+#[inline]
+pub const fn core_owner(word: u64) -> u64 {
+    if word & HOLDER_MASK == 0 {
+        NO_TENANT
+    } else {
+        word >> HOLDER_BITS
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+fn physical_core_key() -> u32 {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    // CPUID.0B.0: EAX[4:0] = APIC-id bits naming the SMT thread. Without
+    // the leaf assume the worst: every CPU is a sibling of every other.
+    let shift = if __cpuid(0).eax >= 0xB {
+        let l = __cpuid_count(0xB, 0);
+        if l.ebx & 0xFFFF == 0 {
+            32
+        } else {
+            l.eax & 0x1F
+        }
+    } else {
+        32
+    };
+    let id = __cpuid_count(0xB, 0).edx; // x2APIC id (leaf present when used)
+    let id = if shift == 32 { 0 } else { id };
+    id.checked_shr(shift).unwrap_or(0)
+}
+
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+fn physical_core_key() -> u32 {
+    0
+}
+
+/// Ownership-word slot of `cpu`'s physical core. Distinct cores may share a
+/// slot (only ever stricter); SMT siblings always do.
+pub fn core_slot(cpu: usize) -> usize {
+    CORE_KEY[cpu.min(MAX_CPUS - 1)].load(Ordering::Acquire) as usize % MAX_CPUS
+}
+
+/// CPUs that share a physical core with `cpu` (including itself).
+pub fn smt_siblings(cpu: usize) -> usize {
+    (0..online().min(MAX_CPUS))
+        .filter(|&c| core_slot(c) == core_slot(cpu))
+        .count()
+}
+
+/// Start a new tenant session: every later Ring 3 entry and address-space
+/// switch runs as this tenant (fenced from all others). Returns its id.
+pub fn begin_session() -> u64 {
+    let id = NEXT_SESSION.fetch_add(1, Ordering::AcqRel);
+    assert!(id <= MAX_TENANT, "tenant ids exhausted");
+    SESSION.store(id, Ordering::Release);
+    id
+}
+
+/// The current session tenant.
+pub fn session_tenant() -> u64 {
+    SESSION.load(Ordering::Acquire)
+}
+
+/// Owner of `cpu`'s core right now (`NO_TENANT` if no claim is held).
+pub fn core_owner_of(cpu: usize) -> u64 {
+    core_owner(CORE_WORD[core_slot(cpu)].load(Ordering::Acquire))
+}
+
+/// Times a CPU had to wait for a sibling of another tenant to leave.
+pub fn core_waits() -> u64 {
+    CORE_WAITS.load(Ordering::Relaxed)
+}
+
+/// Atomically apply `f` to `w`; false (unchanged) if `f` refuses.
+fn word_update(w: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> bool {
+    let mut cur = w.load(Ordering::Acquire);
+    loop {
+        let Some(next) = f(cur) else { return false };
+        match w.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(x) => cur = x,
+        }
+    }
+}
+
+/// Make the calling CPU hold its core for the session tenant and fence it
+/// from whatever ran here before. Runs with this CPU's claim (if any) for an
+/// older tenant dropped first, then spins until the core admits the new one.
+pub fn ring3_gate() {
+    let cpu = cpu_id();
+    let want = session_tenant();
+    let held = HELD[cpu].load(Ordering::Acquire);
+    if held != want {
+        let w = &CORE_WORD[core_slot(cpu)];
+        if held != NO_TENANT {
+            word_update(w, |x| Some(core_release(x)));
+        }
+        let mut waited = false;
+        while !word_update(w, |x| core_claim(x, want)) {
+            waited = true;
+            core::hint::spin_loop();
+        }
+        if waited {
+            CORE_WAITS.fetch_add(1, Ordering::Relaxed);
+        }
+        HELD[cpu].store(want, Ordering::Release);
+    }
+    // Barriers iff the tenant loaded on this CPU changes (proved decision).
+    crate::mitigation::enter_tenant(want);
+}
+
+/// `run_user` prologue: claim the core and fence (see `ring3_gate`).
+pub fn ring3_enter() {
+    GATE_DEPTH[cpu_id()].fetch_add(1, Ordering::AcqRel);
+    ring3_gate();
+}
+
+/// `run_user` epilogue: the outermost level drops this CPU's core claim.
+pub fn ring3_exit() {
+    let cpu = cpu_id();
+    if GATE_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel) == 1 {
+        let held = HELD[cpu].swap(NO_TENANT, Ordering::AcqRel);
+        if held != NO_TENANT {
+            word_update(&CORE_WORD[core_slot(cpu)], |x| Some(core_release(x)));
+        }
+    }
+}
+
+#[cfg(kani)]
+mod core_sched_proofs {
+    use super::*;
+
+    /// Two SMT siblings run any interleaving of atomic steps through the
+    /// production word transitions exactly as `ring3_gate`/`ring3_exit`
+    /// do (release own claim, then claim for the new tenant; a refused
+    /// claim leaves the CPU spinning with no claim). Invariant after every
+    /// step: every CPU holding a claim names the word's owner, so the two
+    /// siblings never hold claims for different tenants.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_core_sched_no_cross_tenant_siblings() {
+        let mut word: u64 = 0;
+        let mut held = [NO_TENANT; 2];
+        for _ in 0..8 {
+            let cpu: usize = if kani::any() { 1 } else { 0 };
+            let op: u8 = kani::any();
+            if op % 2 == 0 {
+                // ring3_gate toward `want`.
+                let want: u64 = kani::any();
+                kani::assume(want != NO_TENANT && want <= 3);
+                if held[cpu] != want {
+                    if held[cpu] != NO_TENANT {
+                        word = core_release(word);
+                        held[cpu] = NO_TENANT;
+                    }
+                    if let Some(w) = core_claim(word, want) {
+                        word = w;
+                        held[cpu] = want;
+                    }
+                }
+            } else if held[cpu] != NO_TENANT {
+                // ring3_exit.
+                word = core_release(word);
+                held[cpu] = NO_TENANT;
+            }
+            let holders = (held[0] != NO_TENANT) as u64 + (held[1] != NO_TENANT) as u64;
+            assert!(word & HOLDER_MASK == holders);
+            for h in held {
+                assert!(h == NO_TENANT || h == core_owner(word));
+            }
+            assert!(held[0] == NO_TENANT || held[1] == NO_TENANT || held[0] == held[1]);
+        }
+    }
+
+    /// `core_claim` never admits a tenant other than the owner of a held word.
+    #[kani::proof]
+    fn prove_core_claim_admits_only_owner() {
+        let word: u64 = kani::any();
+        let t: u64 = kani::any();
+        if let Some(w) = core_claim(word, t) {
+            assert!(core_owner(w) == t);
+            assert!(core_owner(word) == NO_TENANT || core_owner(word) == t);
+            assert!(w & HOLDER_MASK == (word & HOLDER_MASK) + 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod core_sched_tests {
+    use super::*;
+
+    #[test]
+    fn siblings_of_one_core_admit_one_tenant() {
+        let w = core_claim(0, 5).unwrap();
+        assert_eq!(core_claim(w, 6), None);
+        let w2 = core_claim(w, 5).unwrap();
+        assert_eq!(core_owner(w2), 5);
+        let w1 = core_release(w2);
+        assert_eq!(core_claim(w1, 6), None);
+        let free = core_release(w1);
+        assert_eq!(free, 0);
+        assert_eq!(core_owner(core_claim(free, 6).unwrap()), 6);
+        assert_eq!(core_claim(0, NO_TENANT), None);
+    }
 }

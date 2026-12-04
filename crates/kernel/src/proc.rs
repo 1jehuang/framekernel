@@ -103,8 +103,7 @@ impl ProcessTable {
         }
         let parent = self.procs.get_mut(&parent_pid).ok_or(-ESRCH)?;
         let child_vfs = parent.vfs.fork();
-        let mut child_rng = parent.rng.clone();
-        child_rng.reseed_on_fork();
+        let child_rng = parent.rng.fork();
 
         let pid = self.next_pid;
         self.next_pid += 1;

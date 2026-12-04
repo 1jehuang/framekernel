@@ -1843,9 +1843,9 @@ mod reseed_tests {
     fn every_spawned_child_context_is_reseeded() {
         let mut parent = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
         for g in 0..4 {
-            let child = spawn_child_context(&parent, 11 + g);
+            let child = spawn_child_context(&parent, 11 + g).unwrap();
             assert!(child.rng.fork_epoch() >= 1, "child not reseeded");
-            let (mut a, mut b) = (parent.rng.clone(), child.rng.clone());
+            let (mut a, mut b) = (parent.rng.fork(), child.rng.fork());
             assert_ne!(a.next_u64(), b.next_u64(), "child stream == parent");
             parent = child;
         }
