@@ -17,5 +17,11 @@ grep -q 'IOMMU: attached .* to domain .* (AMD-Vi)' "$LOG" || { echo "FAIL: no de
 grep -q 'IOMMU ok: AMD-Vi blocked NVMe DMA to unmapped frame' "$LOG" || { echo "FAIL: unmapped DMA not blocked" >&2; exit 1; }
 grep -q 'P0 DMA pin' "$LOG" || { echo "FAIL: DMA pin selftest missing" >&2; exit 1; }
 if grep -q 'fail-closed\|DMA untranslated' "$LOG"; then echo "FAIL: IOMMU fell back" >&2; exit 1; fi
-grep -q 'AMD-Vi unit at .* interrupt remapping on' "$LOG" || { echo "FAIL: AMD-Vi IR DTEs not installed" >&2; exit 1; }
+if [[ "${AMD_IOMMU_MODE:-amd}" == amdir ]]; then
+  grep -q 'AMD-Vi unit at .* interrupt remapping on' "$LOG" || { echo "FAIL: AMD-Vi IR DTEs not installed" >&2; exit 1; }
+else
+  # QEMU lists the IVRS IOAPIC entry (IR capable) under TCG but not under
+  # KVM's in-kernel irqchip; either way the unit must say which it is.
+  grep -q 'AMD-Vi unit at .* \(interrupt remapping on\|lacks interrupt remapping\)' "$LOG" || { echo "FAIL: AMD-Vi IR state not reported" >&2; exit 1; }
+fi
 echo "PASS: AMD-Vi DMA remapping confines NVMe to its domain"

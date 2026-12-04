@@ -43,6 +43,11 @@ pub struct Ivhd {
     pub all: bool,
     pub ranges: [DevRange; MAX_RANGES],
     pub range_count: usize,
+    /// An IOAPIC special-device entry (type 0x48, variety 1) is listed.
+    /// Like Linux, treat this as the firmware's statement that the unit
+    /// remaps interrupts: without it (e.g. QEMU `amd-iommu,intremap=off`)
+    /// a DTE with IV=1 drops every MSI instead of confining it.
+    pub ioapic: bool,
 }
 
 impl Ivhd {
@@ -54,6 +59,7 @@ impl Ivhd {
         all: false,
         ranges: [DevRange { start: 0, end: 0 }; MAX_RANGES],
         range_count: 0,
+        ioapic: false,
     };
 
     pub fn ranges(&self) -> &[DevRange] {
@@ -164,6 +170,7 @@ fn parse_entries(mut b: &[u8], h: &mut Ivhd) {
         let id = u16_at(e, 1).unwrap_or(0);
         match ty {
             1 => h.all = true,
+            0x48 if e.get(7) == Some(&1) => h.ioapic = true,
             2 | 0x46 => h.push(id, id),
             3 | 0x47 => range_start = Some(id),
             0x43 => {
@@ -372,6 +379,20 @@ mod tests {
         let r = info.unity()[0];
         assert_eq!((r.base, r.limit, r.write), (0xe0000, 0xe1fff, true));
         assert_eq!(r.devs, DevRange { start: 8, end: 8 });
+    }
+
+    #[test]
+    fn ioapic_special_entry_marks_ir_capable() {
+        let plain = ivrs(&[&ivhd(0x10, 0xfed8_0000, &[1, 0, 0, 0])]);
+        assert!(!parse_ivrs_bytes(&plain).unwrap().units()[0].ioapic);
+        // QEMU intremap=on: variety 1 (IOAPIC) id 0, devid 0x00a0.
+        let sp = [0x48, 0, 0, 0, 0, 0xa0, 0x00, 1];
+        let t = ivrs(&[&ivhd(0x10, 0xfed8_0000, &[&[1, 0, 0, 0][..], &sp].concat())]);
+        assert!(parse_ivrs_bytes(&t).unwrap().units()[0].ioapic);
+        // HPET (variety 2) is not an IOAPIC.
+        let hp = [0x48, 0, 0, 0, 0, 0xa0, 0x00, 2];
+        let t = ivrs(&[&ivhd(0x10, 0xfed8_0000, &hp)]);
+        assert!(!parse_ivrs_bytes(&t).unwrap().units()[0].ioapic);
     }
 
     #[test]

@@ -96,6 +96,10 @@ pub const DTE_IV: u64 = 1 << 0;
 const DTE_INTTABLEN_SHIFT: u32 = 1;
 const DTE_IRT_MASK: u64 = 0x000f_ffff_ffff_ffc0;
 const DTE_INTCTL_SHIFT: u32 = 60;
+/// IntCtl=10b: fixed/arbitrated MSIs are looked up in the IRT (an entry with
+/// RemapEn=0 target-aborts). IntCtl=00b aborts every fixed MSI even when a
+/// valid IRTE exists, so no remapped interrupt could ever be delivered.
+const DTE_INTCTL_REMAP: u64 = 0b10 << DTE_INTCTL_SHIFT;
 /// InitPass, EIntPass, NMIPass, Lint0Pass, Lint1Pass.
 const DTE_PASS_BITS: u64 = (0b111 << 56) | (0b11 << 62);
 /// Interrupt table length exponent: 2^8 = 256 32-bit IRTEs (1 KiB).
@@ -108,15 +112,21 @@ pub const AMD_IRT_LEN_LOG2: u8 = 8;
 /// reaches a CPU.
 #[inline]
 pub const fn amd_dte_intr(irt: u64, len_log2: u8) -> u64 {
-    DTE_IV | (((len_log2 as u64) & 0xf) << DTE_INTTABLEN_SHIFT) | (irt & DTE_IRT_MASK)
+    DTE_IV
+        | DTE_INTCTL_REMAP
+        | (((len_log2 as u64) & 0xf) << DTE_INTTABLEN_SHIFT)
+        | (irt & DTE_IRT_MASK)
 }
 
 /// Decode quadword 2 to `(irt, len_log2)` only if it confines interrupts:
-/// IV set, IntCtl=00 and every pass-through bit clear. `None` means the
+/// IV set, IntCtl=10 (remap through the IRT) and every pass-through bit clear. `None` means the
 /// device's interrupts are not remapped deny-by-default.
 #[inline]
 pub const fn decode_amd_dte_intr(q2: u64) -> Option<(u64, u8)> {
-    if q2 & DTE_IV == 0 || (q2 >> DTE_INTCTL_SHIFT) & 3 != 0 || q2 & DTE_PASS_BITS != 0 {
+    if q2 & DTE_IV == 0
+        || q2 & (3 << DTE_INTCTL_SHIFT) != DTE_INTCTL_REMAP
+        || q2 & DTE_PASS_BITS != 0
+    {
         return None;
     }
     Some((q2 & DTE_IRT_MASK, ((q2 >> DTE_INTTABLEN_SHIFT) & 0xf) as u8))
@@ -1172,7 +1182,12 @@ mod hw {
         };
         let e = u.dt + off;
         mem_w64(e + 24, 0);
-        mem_w64(e + 16, amd_dte_intr(u.irt, AMD_IRT_LEN_LOG2));
+        let q2 = if u.irt == 0 {
+            0
+        } else {
+            amd_dte_intr(u.irt, AMD_IRT_LEN_LOG2)
+        };
+        mem_w64(e + 16, q2);
         mem_w64(e + 8, did as u64);
         core::sync::atomic::fence(Ordering::SeqCst);
         mem_w64(e, q0);
@@ -1246,6 +1261,7 @@ mod hw {
         space: &mut IommuSpace<PhysMem, MAX_DMA_FRAMES>,
         base: u64,
         max_devid: u16,
+        ir: bool,
     ) -> Result<AmdUnit, &'static str> {
         let efr = r64(base, AMD_EFR);
         let ctrl = r64(base, AMD_CTRL);
@@ -1261,7 +1277,18 @@ mod hw {
         let cmd = space.alloc_table().map_err(DmaError::as_str)?;
         let evt = space.alloc_table().map_err(DmaError::as_str)?;
         let sem = space.alloc_table().map_err(DmaError::as_str)?;
-        let irt = space.alloc_table().map_err(DmaError::as_str)?;
+        // IR only when firmware lists the IOAPIC special device (Linux's
+        // rule); otherwise IV=1 would drop every MSI, so leave interrupts
+        // untranslated (IV=0) and say so, like a VT-d unit without ECAP.IR.
+        let irt = if ir {
+            space.alloc_table().map_err(DmaError::as_str)?
+        } else {
+            crate::kprintln!(
+                "[rust-kernel] IOMMU: AMD-Vi unit at {:#x} lacks interrupt remapping (no IVRS IOAPIC entry); device interrupts NOT isolated",
+                base
+            );
+            0
+        };
         let u = AmdUnit {
             irt,
             base,
@@ -1304,8 +1331,11 @@ mod hw {
             }
         }
         amd_sync(&u)?;
+        if u.irt == 0 {
+            return Ok(u);
+        }
         crate::kprintln!(
-            "[rust-kernel] IOMMU: AMD-Vi unit at {:#x} interrupt remapping on ({} devids, empty IRT, IntCtl=abort, no pass-through)",
+            "[rust-kernel] IOMMU: AMD-Vi unit at {:#x} interrupt remapping on ({} devids, empty IRT, IntCtl=remap, no pass-through)",
             base,
             u.entries()
         );
@@ -1334,7 +1364,7 @@ mod hw {
         };
         let max = info.max_devid();
         for (i, h) in info.units().iter().enumerate() {
-            match amd_init_unit(&mut st.space, h.reg_base, max) {
+            match amd_init_unit(&mut st.space, h.reg_base, max, h.ioapic) {
                 Ok(u) => {
                     crate::kprintln!(
                         "[rust-kernel] IOMMU: AMD-Vi unit {i} at {:#x} translating ({}-level, devtab {} pages, select_all={})",
@@ -1730,6 +1760,9 @@ mod hw {
             }
             Kind::Amd => {
                 let u = st.amd[a.unit].ok_or("IOMMU: unit gone")?;
+                if u.irt == 0 {
+                    return Ok(compat);
+                }
                 let Some(off) = amd_dte_offset(sid, u.entries()) else {
                     return Err("IOMMU: DeviceID beyond AMD-Vi device table");
                 };
@@ -1974,6 +2007,8 @@ mod tests {
         assert_eq!(decode_amd_dte_intr(q2), Some((0x1234_5000, 8)));
         assert_eq!(decode_amd_dte_intr(0), None);
         assert_eq!(decode_amd_dte_intr(q2 | (1 << 60)), None);
+        assert_eq!((q2 >> 60) & 3, 0b10);
+        assert_eq!(decode_amd_dte_intr(q2 & !(1 << 61)), None);
         assert_eq!(decode_amd_dte_intr(q2 | (1 << 58)), None);
     }
 
@@ -2310,10 +2345,12 @@ mod proofs {
         kani::assume(n <= 0xb);
         let q2 = amd_dte_intr(irt, n);
         assert!(decode_amd_dte_intr(q2) == Some((irt, n)));
-        // Any IntCtl other than abort, or any pass-through bit, is rejected.
+        // Any IntCtl other than remap, or any pass-through bit, is rejected.
         let x: u64 = kani::any();
-        kani::assume(x != 0 && x & !((3 << 60) | (0b111 << 56) | (0b11 << 62)) == 0);
+        kani::assume(x & (1 << 61) == 0);
+        kani::assume(x != 0 && x & !((1 << 60) | (0b111 << 56) | (0b11 << 62)) == 0);
         assert!(decode_amd_dte_intr(q2 | x).is_none());
+        assert!(decode_amd_dte_intr(q2 & !(1 << 61)).is_none());
         assert!(decode_amd_dte_intr(0).is_none());
     }
 
