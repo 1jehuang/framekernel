@@ -374,6 +374,7 @@ def main():
                                      open(os.path.join(HAL_DIR, "pt_core.rs")).read())
         import verus_facts_lean as vfl
         hbody += "\n" + vfl.generate(HAL_DIR, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        hbody += "\n" + vfl.generate_iso(HAL_DIR, KERNEL_DIR, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     except (halc.Fail, OSError, Exception) as e:
         die(f"hal cost: {e}")
     hal_text = ("import FormLang.RustSidedoorGen\n\n"

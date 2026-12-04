@@ -102,12 +102,17 @@ impl Default for SigMail {
     }
 }
 
+/// Host tests share the global `PENDING` counter; serialize them.
+#[cfg(test)]
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn mail_roundtrip_keeps_pending_in_sync() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut m = SigMail::new();
         m.clear();
         m.post_signal(7, 1 << 1);
@@ -123,5 +128,112 @@ mod tests {
         assert!(may_have_mail());
         m.take(8);
         assert!(!may_have_mail());
+    }
+}
+
+/// Tenant isolation of the mailbox (composed in `FormLang/RustIsolation.lean`
+/// as the `sigmail` fact, pinned by `scripts/verus_facts_lean.py`):
+/// `take(p)` returns exactly the mail posted to `p`, and leaves every other
+/// pid's mail as it was. Mutants: `scripts/kani-sigmail-mutants.sh`.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn count(v: &[(u64, u64)], x: (u64, u64)) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        while i < v.len() {
+            if v[i] == x {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
+    /// Same multiset of unparks (order is not part of the contract).
+    fn same_unparks(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if count(a, a[i]) != count(b, a[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_take_only_own_mail() {
+        let p: i64 = kani::any();
+        let q: i64 = kani::any();
+        kani::assume(p != q);
+        let ops: [(bool, bool, u8, u8); 3] = kani::any();
+        let mut m = SigMail::new();
+        let mut twin = SigMail::new();
+        let mut want_sigs = 0u64;
+        let mut want_unpark: Vec<(u64, u64)> = Vec::new();
+        let mut i = 0;
+        while i < ops.len() {
+            let (to_p, sig, a, b) = ops[i];
+            let pid = if to_p { p } else { q };
+            if sig {
+                m.post_signal(pid, 1u64 << (a % 64));
+                twin.post_signal(pid, 1u64 << (a % 64));
+                if to_p {
+                    want_sigs |= 1u64 << (a % 64);
+                }
+            } else {
+                m.post_unpark(pid, a as u64, b as u64);
+                twin.post_unpark(pid, a as u64, b as u64);
+                if to_p {
+                    want_unpark.push((a as u64, b as u64));
+                }
+            }
+            i += 1;
+        }
+        let got = m.take(p);
+        assert!(got.sigs == want_sigs);
+        assert!(same_unparks(&got.unpark, &want_unpark));
+        // The other pid (another tenant's process) is untouched.
+        let other = m.take(q);
+        let other_twin = twin.take(q);
+        assert!(other.sigs == other_twin.sigs);
+        assert!(same_unparks(&other.unpark, &other_twin.unpark));
+        assert!(m.queued() == 0);
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+
+    /// Host mirror of `prove_take_only_own_mail`: interleaved mail for two
+    /// pids; taking one never returns or drops the other's.
+    #[test]
+    fn take_only_own_mail() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = SigMail::new();
+        m.post_unpark(2, 1, 0x10);
+        m.post_unpark(1, 5, 0x20);
+        m.post_signal(2, 1 << 3);
+        m.post_unpark(2, 2, 0x30);
+        m.post_signal(1, 1 << 4);
+        m.post_unpark(1, 6, 0x40);
+        let a = m.take(1);
+        assert_eq!(a.sigs, 1 << 4);
+        let mut u = a.unpark.clone();
+        u.sort();
+        assert_eq!(u, [(5, 0x20), (6, 0x40)]);
+        let b = m.take(2);
+        assert_eq!(b.sigs, 1 << 3);
+        let mut u = b.unpark.clone();
+        u.sort();
+        assert_eq!(u, [(1, 0x10), (2, 0x30)]);
+        assert_eq!(m.queued(), 0);
     }
 }

@@ -22,9 +22,9 @@ export KERNEL_SRC_DIR="${KERNEL_SRC_DIR:-$(dirname "$SRC")}"
 echo "[lean-link] drift check"
 python3 "$X" --check
 
-echo "[lean-link] lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink FormLang.RustAddrSpace"
-(cd "$FORM" && lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink FormLang.RustAddrSpace >/dev/null)
-ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLink\nimport FormLang.RustTenancyLink\nimport FormLang.RustAddrSpace\n%s\n%s\n%s\n%s\n%s\n' \
+echo "[lean-link] lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink FormLang.RustAddrSpace FormLang.RustIsolation"
+(cd "$FORM" && lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink FormLang.RustAddrSpace FormLang.RustIsolation >/dev/null)
+ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLink\nimport FormLang.RustTenancyLink\nimport FormLang.RustAddrSpace\nimport FormLang.RustIsolation\n%s\n%s\n%s\n%s\n%s\n%s\n' \
   "$(for t in linux_run_exact rk_linux_zero_cost check_sound restrict_sub rk_cap_tenant_scoped \
       rk_share_public_only rk_cross_tenant_flush_unskippable snapshotCost_le rk_snapshot_o1 \
       restoreOk_owner rk_restore_owner_only shared_always_flushes unaware_always_flushes \
@@ -40,6 +40,9 @@ ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLin
       echo "#print axioms FormLang.RustTenancyLink.$t"; done)" \
   "$(for t in inv_step reach_inv sep frameOwner_eq pacc_own paging_wf rust_paging_refines verus_facts_pinned; do
       echo "#print axioms FormLang.RustAddrSpace.$t"; done)" \
+  "$(for t in noninterference ni_gen consistent respect tstep_view publish_view good_step memory_isolated \
+      files_isolated pids_isolated dma_isolated reachable_mem isolation_facts_pinned; do
+      echo "#print axioms FormLang.RustIsolation.$t"; done)" \
   | lake env lean --stdin 2>&1)
 if grep -Eq 'sorryAx|error' <<<"$ax"; then echo "$ax"; echo "[lean-link] FAIL: sorry/error"; exit 1; fi
 if grep -o 'axioms: \[[^]]*\]' <<<"$ax" | tr -d '[]' | tr ',' '\n' | sed 's/axioms://; s/ //g' \
@@ -53,8 +56,8 @@ echo "[lean-link] mutants (each must break the Lean link)"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/FormLang"
 cp "$FORM/.lake/build/lib/lean/FormLang/"*.olean "$tmp/FormLang/"
-for f in RustLink RustRuntime RustLink2 RustHalLink RustTenancyLink RustAddrSpace; do cp "$FORM/FormLang/$f.lean" "$tmp/FormLang/"; done
-CHAIN=(RustSidedoorGen RustLink RustRuntime RustSidedoorOps RustHalCostGen RustLink2 RustHalLink RustTenancyLink RustAddrSpace)
+for f in RustLink RustRuntime RustLink2 RustHalLink RustTenancyLink RustAddrSpace RustIsolation; do cp "$FORM/FormLang/$f.lean" "$tmp/FormLang/"; done
+CHAIN=(RustSidedoorGen RustLink RustRuntime RustSidedoorOps RustHalCostGen RustLink2 RustHalLink RustTenancyLink RustAddrSpace RustIsolation)
 relean() {  # regenerate from the given env, then recompile the chain; 0 = all proofs hold
   env "$@" SIDEDOOR_LEAN_OUT="$tmp/FormLang/RustSidedoorGen.lean" SIDEDOOR_PINS="$tmp/pins.txt" \
     python3 "$X" --write >/dev/null 2>&1 || return 2
@@ -109,20 +112,23 @@ m='s/        paging::unmap_owned_range(addr, pages, mm::dealloc_frame);/        
 sed "$m" "$ksrc/linux_abi.rs" > "$tmp/k/linux_abi.rs"
 if cmp -s "$tmp/k/linux_abi.rs" "$ksrc/linux_abi.rs"; then echo "[lean-link] syscall mutant did not apply"; exit 1; fi
 kill_check "munmap allocates: $m" KERNEL_SRC_DIR="$tmp/k"
+cp "$ksrc/linux_abi.rs" "$tmp/k/linux_abi.rs"
 
-echo "[lean-link] uaccess mutants on crates/hal/src/uaccess.rs"
+echo "[lean-link] uaccess mutants on the user-range gate (uaccess.rs re-exports pt_core's)"
 mkdir -p "$tmp/h"; cp -r "$HAL_SRC/." "$tmp/h/"
 ua_mutants=(
-  's/        Some(end) => end <= USER_MAX,/        Some(end) => end <= USER_MAX + 4096,/'
-  's/        if len == 0 || !is_valid_user_range(addr, len) {/        if len == 0 {/'
-  's/    validate_copy_span(addr, len, page_accessible)?;/    let status0 = copy(); validate_copy_span(addr, len, page_accessible)?;/'
+  'pt_core.rs|s/        Some(end) => end <= USER_MAX,/        Some(end) => end <= USER_MAX + 4096,/'
+  'pt_core.rs|s/    if len == 0 || !is_valid_user_range(addr, len) {$/    if len == 0 {/'
+  'pt_core.rs|s/^    match validate_copy_span(addr, len, check) {$/    let status0 = copy(); match validate_copy_span(addr, len, check) {/'
+  'uaccess.rs|s/^        let first = crate::tlb::pinned_usercopy(|| {$/        let _ = (copy)(); let first = crate::tlb::pinned_usercopy(|| {/'
 )
-for m in "${ua_mutants[@]}"; do
-  sed "$m" "$HAL_SRC/uaccess.rs" > "$tmp/h/uaccess.rs"
-  if cmp -s "$tmp/h/uaccess.rs" "$HAL_SRC/uaccess.rs"; then echo "[lean-link] uaccess mutant did not apply: $m"; exit 1; fi
-  kill_check "$m" HAL_SRC="$tmp/h"
+for e in "${ua_mutants[@]}"; do
+  f=${e%%|*}; m=${e#*|}
+  sed "$m" "$HAL_SRC/$f" > "$tmp/h/$f"
+  if cmp -s "$tmp/h/$f" "$HAL_SRC/$f"; then echo "[lean-link] uaccess mutant did not apply: $m"; exit 1; fi
+  kill_check "$f: $m" HAL_SRC="$tmp/h"
+  cp "$HAL_SRC/$f" "$tmp/h/$f"
 done
-cp "$HAL_SRC/uaccess.rs" "$tmp/h/uaccess.rs"
 
 echo "[lean-link] address-space separation mutants on frame_spec.rs / pt_core.rs"
 as_mutants=(
@@ -136,5 +142,22 @@ for e in "${as_mutants[@]}"; do
   if cmp -s "$tmp/h/$f" "$HAL_SRC/$f"; then echo "[lean-link] AS mutant did not apply: $m"; exit 1; fi
   kill_check "$f: $m" HAL_SRC="$tmp/h"
   cp "$HAL_SRC/$f" "$tmp/h/$f"
+done
+echo "[lean-link] isolation mutants (pinned Verus/Kani facts behind RustIsolation.noninterference)"
+# Kani harnesses pinned into isolationFacts (scripts/verus_facts_lean.py); their
+# own semantic mutants live in scripts/kani-sigmail-mutants.sh:
+#   kani:sigmail.rs:prove_take_only_own_mail
+iso_mutants=(
+  'kernel|mount_path.rs|s/        path.len() > 0 \&\& path\[0\] == 0x2f$/        path.len() >= 0/'
+  'kernel|sigmail.rs|s/        assert!(other.sigs == other_twin.sigs);/        assert!(true);/'
+  'hal|dma_ledger.rs|s/exists|i: int| 0 <= i < self.len \&\& self.pfn@\[i\] == p \&\& self.did@\[i\] == d/exists|i: int| 0 <= i < self.len \&\& self.pfn@[i] == p/'
+)
+for e in "${iso_mutants[@]}"; do
+  IFS='|' read -r cr f m <<<"$e"; m=${e#*|*|}
+  if [ "$cr" = hal ]; then d="$tmp/h"; o="$HAL_SRC"; else d="$tmp/k"; o="$ksrc"; fi
+  cp "$o/$f" "$d/$f"; sed "$m" "$o/$f" > "$d/$f"
+  if cmp -s "$d/$f" "$o/$f"; then echo "[lean-link] iso mutant did not apply: $m"; exit 1; fi
+  kill_check "$f: $m" HAL_SRC="$tmp/h" KERNEL_SRC_DIR="$tmp/k"
+  cp "$o/$f" "$d/$f"
 done
 echo "[lean-link] PASS"

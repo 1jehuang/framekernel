@@ -102,3 +102,79 @@ Phase 2b adds the following, all proven from the extracted code:
 Not yet linked:
 - `rk.lcode` is still the phase-1 `Prog` term, which is proven cost-equal to the extracted op rather than replaced by it. Replacing it needs an `M` to `Prog` embedding.
 - Release builds on inputs that actually overflow are out of scope.
+
+## Composed tenant isolation (`FormLang/RustIsolation.lean`)
+
+The per-module facts are composed into one machine. Its state is the product of
+the address space (`RustAddrSpace.AS`), frame contents, the CAS layer, the
+backing store, pids and their signal mail, the DMA ledger, per-tenant quota
+usage and per-tenant CSPRNG state. Tenant syscalls (`mmap`/`munmap`, `load`/`store`,
+`mapCas`, `fsRead`/`fsWrite`, `spawn`/`kill`/`takeMail`, `dmaGrant`/`dmaRevoke`/
+`dmaWrite`, `getrandom`/`reseed`) and public CAS `publish` are each guarded
+exactly as the pinned Rust facts state. The statements of those facts are
+extracted into `RustGen.isolationFacts` by `scripts/verus_facts_lean.py`
+(29 entries) and pinned by `isolation_facts_pinned` (`rfl`).
+
+The extractor refuses a fact when:
+
+* it is admitted, assumed or `external_body`;
+* its Verus crate root does not include the production file;
+* the file has no mutant in `verify-verus.sh`;
+* for the Kani harness `sigmail::prove_take_only_own_mail`, there is no
+  `scripts/kani-sigmail-mutants.sh` run. That script runs 3 mutants, all
+  must be KILLED.
+
+Results (0 sorry, standard axioms only, checked by `verify-lean-link.sh`):
+
+| theorem | meaning |
+|---|---|
+| `good_step`, `reachable_mem` | composed invariant holds; every memory transition is a `RustAddrSpace.Step` (so `sep` applies) |
+| `respect` | integrity: tenant u's syscall leaves tenant v's view unchanged (memory through v's own page tables with contents and DMA state, files under v's root, v's pids and mail, v's quota, v's CSPRNG) |
+| `tstep_view`, `consistent` | confidentiality: u's result and next view are a function of u's view (u runs on a private machine `vstep`) |
+| **`noninterference`** | for every interleaving, u's outputs and final view equal those of the trace with every other tenant purged |
+| `memory_isolated`, `files_isolated`, `pids_isolated`, `dma_isolated` | per-resource corollaries |
+
+### Assumptions (complete list)
+
+These are the only Lean hypotheses of `noninterference`:
+
+* **A1 allocator** (`IsoCfg.fresh_ok`): an allocation returns a non-live frame
+  (`frame_spec::lemma_alloc`) and never fails for an in-quota request. That
+  last part is a capacity assumption: the sum of the tenants' `memory.max`
+  plus the CAS layer fits in RAM. Without it, ENOMEM is a resource channel.
+* **C2 roots** (`RootsDisjoint`): no path lies under two tenants' roots.
+* **C3 pid partition** (`IsoCfg.pidT`): every pid belongs to one tenant, and a
+  tenant can only name its own pids.
+
+These hardware refinement assumptions justify the abstract semantics. They
+are not Lean hypotheses:
+
+* **H1 MMU**: the `pt_core` walk.
+* **H2 TLB**: flush and ack semantics, together with `tlb_ack`, `pcid_reuse`
+  and `quiescent`.
+* **H3 SMT**: siblings are the only microarchitectural sharers, together
+  with `coresched`.
+* **H4 KPTI**: the `kpti_plan` spans.
+* **H5 IOMMU**: the IOMMU tables equal the ledger
+  (`iommu_spec::lemma_dma_only_granted`).
+* **H6 entropy**: reseed input stays with the tenant that reseeds.
+
+### Known gaps (honest)
+
+* **Pid channel (possible real bug, C3)**: `tasks.rs` allocates pids from one
+  global `NEXT_PID` counter. `resolve_vpid` hides it only inside a pid
+  namespace. A tenant outside one can see other tenants' fork rate through its
+  own pid numbers. `noninterference` holds only under C3, so every tenant
+  must run in its own pid namespace with namespace-local numbering.
+* The `sigmail` fact is a bounded Kani proof (3 ops, 2 pids), not an
+  unbounded Verus proof.
+* The machine's ops are reviewed mirrors of the Rust syscalls, not
+  extractions. Only the facts they rely on are extracted and pinned.
+* Not covered: timing and cache channels beyond H3, writable `FLAG_SHM`
+  sharing, and cgroup CPU accounting. The CAS layer is public by design.
+* While wiring this, `verify-lean-link.sh` had drifted on main:
+  * uaccess now re-exports pt_core's range gate, and the copy goes through a
+    closure. The extractor and the uaccess mutants were retargeted.
+  * `switch_pml4`'s extracted may-set now includes local TLB flushes. The
+    PCID path reaches `tlb::exec`, so `RustHalLink.switchRoot_only_cr3` was
+    restated.
