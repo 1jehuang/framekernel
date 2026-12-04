@@ -802,6 +802,25 @@ struct Vma {
     shm: Option<Arc<shm_anon::ShmObject>>,
 }
 
+impl vma_list::Span for Vma {
+    fn start(&self) -> u64 {
+        self.start
+    }
+    fn end(&self) -> u64 {
+        self.end
+    }
+    fn split_at(&mut self, at: u64) -> Self {
+        let mut tail = self.clone();
+        tail.start = at;
+        // Private anonymous VMAs have no offset to carry.
+        if tail.file_data.is_some() || tail.shm.is_some() {
+            tail.file_off += at - self.start;
+        }
+        self.end = at;
+        tail
+    }
+}
+
 /// Full saved Ring 3 thread state for true multi-thread `SyscallAction::SwitchThread`.
 #[derive(Clone, Copy)]
 struct SavedThread {
@@ -824,7 +843,7 @@ pub(crate) type MmArc = Arc<SpinLock<MmState>>;
 pub(crate) struct MmState {
     pub(crate) brk_cur: u64,
     pub(crate) mmap_next: u64,
-    pub(crate) vmas: Vec<Vma>,
+    pub(crate) vmas: vma_list::VmaList<Vma>,
 }
 
 impl MmState {
@@ -832,7 +851,7 @@ impl MmState {
         Arc::new(SpinLock::new(MmState {
             brk_cur: USER_BRK_BASE,
             mmap_next: USER_MMAP_BASE,
-            vmas: Vec::new(),
+            vmas: vma_list::VmaList::new(),
         }))
     }
 }
@@ -2714,12 +2733,7 @@ impl ProcessContext {
             & !(PAGE_SIZE - 1);
         let mut page = addr & !(PAGE_SIZE - 1);
         while page < end {
-            let shm_write = write
-                && self
-                    .mm()
-                    .vmas
-                    .iter()
-                    .any(|v| v.shm.is_some() && page >= v.start && page < v.end);
+            let shm_write = write && self.mm().vmas.find(page).is_some_and(|v| v.shm.is_some());
             if shm_write || paging::translate(page).is_none() {
                 let (ok, kind) = resolve_fault(self, page, false, write);
                 if !ok {
@@ -2968,9 +2982,10 @@ impl ProcessContext {
         let new_end = (addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         // An unusual ELF or MAP_FIXED mapping can occupy the heap window.
         // Never replace its PTEs while extending the break.
-        if (old_end..new_end).step_by(PAGE_SIZE as usize).any(|p| {
-            paging::translate(p).is_some() || mm.vmas.iter().any(|v| v.start <= p && p < v.end)
-        }) {
+        if (old_end..new_end)
+            .step_by(PAGE_SIZE as usize)
+            .any(|p| paging::translate(p).is_some() || mm.vmas.find(p).is_some())
+        {
             return mm.brk_cur as i64;
         }
         let mut page = old_end;
@@ -3113,6 +3128,11 @@ impl ProcessContext {
         };
 
         let pages = rounded_len / PAGE_SIZE;
+        // MAP_FIXED replaces what it overlaps, as munmap would: shared file
+        // stores there reach their file first.
+        if fixed && !noreplace && addr % PAGE_SIZE == 0 {
+            self.writeback_shared_files(addr, addr.saturating_add(rounded_len));
+        }
         let mut mm = self.mm();
         let base = if fixed && addr != 0 && (addr % PAGE_SIZE) == 0 {
             addr
@@ -3122,7 +3142,7 @@ impl ProcessContext {
             b
         };
         let end = base + pages * PAGE_SIZE;
-        if noreplace && mm.vmas.iter().any(|v| v.start < end && base < v.end) {
+        if noreplace && mm.vmas.overlaps(base, end) {
             return -17; // EEXIST
         }
         // If MAP_FIXED overlays a small previously-faulted region (e.g. .bss over .data),
@@ -3148,7 +3168,7 @@ impl ProcessContext {
         } else {
             (page_flags, off)
         };
-        mm.vmas.push(Vma {
+        mm.vmas.insert(Vma {
             start: base,
             end,
             flags: page_flags,
@@ -3171,8 +3191,7 @@ impl ProcessContext {
         while p < end {
             let span_end = mm
                 .vmas
-                .iter()
-                .find(|v| v.start <= p && p < v.end)
+                .find(p)
                 .map(|v| v.end)
                 .or_else(|| {
                     (USER_BRK_BASE..mm.brk_cur)
@@ -3262,54 +3281,11 @@ impl ProcessContext {
                 }
             },
         );
-        // Split partially covered VMAs in place (order is significant: the
-        // newest overlapping VMA wins), so later faults use the new
-        // protection. Rebuilding the whole list cost ~90k cycles per call.
-        let mut mm = self.mm();
-        let mut i = 0;
-        while i < mm.vmas.len() {
-            let vma = &mut mm.vmas[i];
-            if vma.end <= start || vma.start >= end {
-                i += 1;
-                continue;
-            }
-            let (lo, hi, old_flags) = (vma.start, vma.end, vma.flags);
-            let piece = |vma: &Vma, a: u64, b: u64, flags: PageFlags| Vma {
-                start: a,
-                end: b,
-                flags,
-                file_data: vma.file_data.clone(),
-                file_off: vma.file_off + (a - vma.start),
-                file_path: vma.file_path.clone(),
-                shared: vma.shared,
-                shm: vma.shm.clone(),
-            };
-            let tail = (hi > end).then(|| piece(vma, end, hi, old_flags));
-            let mid_lo = lo.max(start);
-            vma.file_off += mid_lo - lo;
-            vma.start = mid_lo;
-            vma.end = hi.min(end);
-            vma.flags = new_flags;
-            if lo < start {
-                let head = Vma {
-                    start: lo,
-                    end: start,
-                    flags: old_flags,
-                    file_data: mm.vmas[i].file_data.clone(),
-                    file_off: mm.vmas[i].file_off - (start - lo),
-                    file_path: mm.vmas[i].file_path.clone(),
-                    shared: mm.vmas[i].shared,
-                    shm: mm.vmas[i].shm.clone(),
-                };
-                mm.vmas.insert(i, head);
-                i += 1;
-            }
-            i += 1;
-            if let Some(t) = tail {
-                mm.vmas.insert(i, t);
-                i += 1;
-            }
-        }
+        // Split the VMAs straddling the edges; the pieces inside take the
+        // new protection (O(log n) to find them).
+        self.mm()
+            .vmas
+            .update_range(start, end, |v| v.flags = new_flags);
         0
     }
 
@@ -3334,13 +3310,7 @@ impl ProcessContext {
         let end = old + old_len;
         let mut cur = old;
         while cur < end {
-            let hit = self
-                .mm()
-                .vmas
-                .iter()
-                .filter(|v| v.start <= cur && cur < v.end)
-                .map(|v| v.end)
-                .max();
+            let hit = self.mm().vmas.find(cur).map(|v| v.end);
             match hit {
                 Some(e) => cur = e,
                 None => return -EFAULT,
@@ -3367,8 +3337,9 @@ impl ProcessContext {
         let file_backed = self
             .mm()
             .vmas
+            .overlapping(old, old + old_len)
             .iter()
-            .any(|v| v.start < old + old_len && old < v.end && v.file_data.is_some());
+            .any(|v| v.file_data.is_some());
         if !file_backed && paging::move_range(old, new, old_len / PAGE_SIZE).is_ok() {
             let _ = self.sys_munmap(old, old_len);
             return new as i64;
@@ -3380,8 +3351,8 @@ impl ProcessContext {
             let file_backed = self
                 .mm()
                 .vmas
-                .iter()
-                .any(|v| v.start <= src && src < v.end && v.file_data.is_some());
+                .find(src)
+                .is_some_and(|v| v.file_data.is_some());
             if paging::translate(src).is_none() && file_backed {
                 // A file page that cannot be faulted in must not read back
                 // as zeros: fail the move (ENOMEM at memory.max).
@@ -3423,12 +3394,7 @@ impl ProcessContext {
     /// msync, exit, exec): their stores become the VFS payload.
     pub(crate) fn writeback_shared_files(&self, start: u64, end: u64) {
         let mut done: Vec<Arc<shm_anon::ShmObject>> = Vec::new();
-        for v in self
-            .mm()
-            .vmas
-            .iter()
-            .filter(|v| v.start < end && start < v.end)
-        {
+        for v in self.mm().vmas.overlapping(start, end) {
             if let Some(o) = v.shm.as_ref().filter(|o| o.file.is_some()) {
                 if !done.iter().any(|d| Arc::ptr_eq(d, o)) {
                     done.push(o.clone());
@@ -3484,42 +3450,7 @@ impl ProcessContext {
     /// unmapped file's `FileRef` is released.
     fn drop_vmas(&mut self, start: u64, end: u64) {
         self.writeback_shared_files(start, end);
-        let mut mm = self.mm();
-        let mut i = 0;
-        while i < mm.vmas.len() {
-            let v = &mut mm.vmas[i];
-            if v.end <= start || v.start >= end {
-                i += 1;
-                continue;
-            }
-            if v.start >= start && v.end <= end {
-                mm.vmas.remove(i);
-                continue;
-            }
-            if v.start < start && v.end > end {
-                let tail = Vma {
-                    start: end,
-                    end: v.end,
-                    flags: v.flags,
-                    file_data: v.file_data.clone(),
-                    file_off: v.file_off + (end - v.start),
-                    file_path: v.file_path.clone(),
-                    shared: v.shared,
-                    shm: v.shm.clone(),
-                };
-                v.end = start;
-                mm.vmas.insert(i + 1, tail);
-                i += 2;
-                continue;
-            }
-            if v.start < start {
-                v.end = start;
-            } else {
-                v.file_off += end - v.start;
-                v.start = end;
-            }
-            i += 1;
-        }
+        self.mm().vmas.carve(start, end);
     }
 
     /// `madvise(2)`. Pure hints succeed. `MADV_DONTNEED` keeps Linux's
@@ -3566,7 +3497,7 @@ impl ProcessContext {
             // VMA-backed runs are dropped as one range: absent page-table
             // spans are skipped and the TLB flush is batched (jemalloc purges
             // multi-MiB extents; per-page walks + flushes made this O(len)).
-            if let Some(v) = self.mm().vmas.iter().find(|v| v.start <= p && p < v.end) {
+            if let Some(v) = self.mm().vmas.find(p) {
                 let run_end = v.end.min(end);
                 if advice == MADV_DONTNEED {
                     paging::unmap_owned_range(p, (run_end - p) / PAGE_SIZE, mm::dealloc_frame);
@@ -3622,7 +3553,7 @@ impl ProcessContext {
             // The mm guard covers only the VMA checks: resolve_fault takes it.
             let shm = {
                 let mm = self.mm();
-                let Some(v) = mm.vmas.iter().rev().find(|v| v.start <= p && p < v.end) else {
+                let Some(v) = mm.vmas.find(p) else {
                     return -ENOMEM;
                 };
                 let f = v.flags.0;
@@ -4033,12 +3964,7 @@ impl ProcessContext {
     /// the word when it lies in a `MAP_SHARED` mapping (shared across
     /// processes), else `None` (keyed by `(mm, address)`, like private ops).
     fn futex_shared_key(&self, uaddr: u64) -> Option<u64> {
-        let shared = self
-            .mm()
-            .vmas
-            .iter()
-            .find(|v| v.start <= uaddr && uaddr < v.end)?
-            .shared;
+        let shared = self.mm().vmas.find(uaddr)?.shared;
         if !shared {
             return None;
         }
@@ -6611,6 +6537,7 @@ mod shm_anon;
 pub(crate) mod shm_file;
 mod tasks;
 mod unix_sys;
+pub(crate) mod vma_list;
 pub(crate) use inet_sys::attach_external as attach_external_nic;
 pub(crate) use inet_sys::external_dns;
 pub(crate) use inet_sys::nic_poll_arms;
@@ -6905,11 +6832,7 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
                     // by a freeze snapshot): object-level CoW.
                     let guard = cur_proc().lock();
                     if let Some(proc) = guard.as_ref() {
-                        let shm = proc
-                            .mm()
-                            .vmas
-                            .iter()
-                            .any(|v| v.shm.is_some() && cr2 >= v.start && cr2 < v.end);
+                        let shm = proc.mm().vmas.find(cr2).is_some_and(|v| v.shm.is_some());
                         if shm {
                             return resolve_fault(proc, cr2, true, true);
                         }
@@ -7117,21 +7040,14 @@ fn resolve_fault(
     // Held for the whole resolve: a CLONE_VM sharer cannot unmap the VMA
     // (and drop its file data) under us. Nothing below re-takes it.
     let mm = proc.mm();
-    let Some(vma) = mm
-        .vmas
-        .iter()
-        .rev()
-        .find(|v| cr2 >= v.start && cr2 < v.end)
-        .or_else(|| {
-            // Grow down only within RLIMIT_STACK (capped by the reserved window).
-            let lim = proc.rlimits[RLIMIT_STACK]
-                .0
-                .min(crate::elf::USER_STACK_LIMIT);
-            let floor = crate::elf::USER_STACK_TOP - lim;
-            (cr2 >= STACK_GROWTH.start.max(floor) && cr2 < STACK_GROWTH.end)
-                .then_some(&STACK_GROWTH)
-        })
-    else {
+    let Some(vma) = mm.vmas.find(cr2).or_else(|| {
+        // Grow down only within RLIMIT_STACK (capped by the reserved window).
+        let lim = proc.rlimits[RLIMIT_STACK]
+            .0
+            .min(crate::elf::USER_STACK_LIMIT);
+        let floor = crate::elf::USER_STACK_TOP - lim;
+        (cr2 >= STACK_GROWTH.start.max(floor) && cr2 < STACK_GROWTH.end).then_some(&STACK_GROWTH)
+    }) else {
         if !diag {
             return (false, Fault::Failed);
         }
@@ -7239,20 +7155,9 @@ fn resolve_fault(
             let mut cache = SHARED_RO_PAGES.lock();
             let mut kind = Fault::SharedHit;
             let mut p = lo;
-            // Only fill neighbors whose topmost (newest) VMA is this one:
-            // MAP_FIXED overlays (ld.so segments over a whole-file mapping)
-            // must keep their own protection. Newer VMAs sit later in `vmas`.
-            let idx = mm
-                .vmas
-                .iter()
-                .rposition(|v| core::ptr::eq(v, vma))
-                .unwrap_or(mm.vmas.len());
-            let overlays: alloc::vec::Vec<(u64, u64)> = mm.vmas[idx + 1..]
-                .iter()
-                .filter(|v| v.start < hi && v.end > lo)
-                .map(|v| (v.start, v.end))
-                .collect();
-            let shadowed = |p: u64| overlays.iter().any(|&(s, e)| p >= s && p < e);
+            // VMAs are disjoint (a MAP_FIXED overlay such as an ld.so
+            // segment over a whole-file mapping split it), so every page
+            // of [lo, hi) is this VMA's: no overlay can shadow one.
             // One leaf-table walk for the window's occupancy and one ordered
             // range scan of the cache for its resident neighbours (instead of
             // a page walk + BTreeMap lookup per page under the global lock).
@@ -7271,7 +7176,7 @@ fn resolve_fault(
             }
             while p < hi {
                 let i = ((p - lo) / PAGE_SIZE) as usize;
-                if p != page && (occupied >> i & 1 != 0 || shadowed(p)) {
+                if p != page && occupied >> i & 1 != 0 {
                     p += PAGE_SIZE;
                     continue;
                 }
@@ -9114,7 +9019,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
             (None, true) => continue,
             (_, false) => (elf_bytes.clone(), exe.clone()),
         };
-        child.mm().vmas.push(Vma {
+        child.mm().vmas.insert(Vma {
             start: seg.start,
             end: seg.end,
             flags: seg.flags,
@@ -9276,7 +9181,7 @@ mod tests {
     fn mprotect_range_must_be_fully_mapped() {
         let mut p = ProcessContext::new(9, CowVfs::new(4096));
         let b = USER_MMAP_BASE;
-        p.mm().vmas.push(Vma {
+        p.mm().vmas.insert(Vma {
             start: b,
             end: b + 2 * PAGE_SIZE,
             flags: PageFlags::USER_RW,
@@ -9312,10 +9217,10 @@ mod tests {
         };
         p.mm()
             .vmas
-            .push(vma(b, b + PAGE_SIZE, PageFlags::USER_NONE));
+            .insert(vma(b, b + PAGE_SIZE, PageFlags::USER_NONE));
         p.mm()
             .vmas
-            .push(vma(b + PAGE_SIZE, b + 2 * PAGE_SIZE, PageFlags::USER_RO));
+            .insert(vma(b + PAGE_SIZE, b + 2 * PAGE_SIZE, PageFlags::USER_RO));
         // Unaligned start, unknown advice: EINVAL; empty range: 0.
         assert_eq!(p.sys_madvise(b + 1, 4096, 23), -EINVAL);
         assert_eq!(p.sys_madvise(b, 4096, 24), -EINVAL);

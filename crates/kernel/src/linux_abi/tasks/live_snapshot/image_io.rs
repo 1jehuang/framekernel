@@ -977,7 +977,7 @@ fn shm_blob(snap: &LiveSnapshot, img: &mut SnapImage) -> Result<(Vec<u8>, Vec<Ve
             let key = snap
                 .file_shm
                 .iter()
-                .find(|(a, b, _)| *a == pi && *b == vi)
+                .find(|(a, b, _)| *a == pi && *b == v.start)
                 .map(|t| t.2.as_str());
             let (kind, x) = if let Some(o) = v.shm.as_ref() {
                 let mut clash = false;
@@ -1461,6 +1461,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             .collect();
         // Runs of file pages become file VMAs (newest wins), so a re-export
         // names them by file again.
+        let mut runs: Vec<Vma> = Vec::new();
         let mut vi = 0;
         for (va, body) in &pi.pages {
             while pi.vmas[vi].end <= *va {
@@ -1471,7 +1472,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             };
             let (data, path) = (&files[file as usize], &img.files[file as usize].0);
             let flags = flags_of(pi.vmas[vi].flags);
-            if let Some(l) = t.mm().vmas.last_mut().filter(|l| {
+            if let Some(l) = runs.last_mut().filter(|l| {
                 l.end == *va
                     && l.flags == flags
                     && l.file_data.as_ref().is_some_and(|d| Arc::ptr_eq(d, data))
@@ -1480,7 +1481,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
                 l.end += PAGE_SIZE;
                 continue;
             }
-            t.mm().vmas.push(Vma {
+            runs.push(Vma {
                 start: *va,
                 end: *va + PAGE_SIZE,
                 flags,
@@ -1491,12 +1492,11 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
                 shm: None,
             });
         }
+        for r in runs {
+            t.mm().vmas.insert(r);
+        }
         let mut ok = ok;
         let mine: Vec<&ShmMap> = shm_maps.iter().filter(|m| m.proc == pidx).collect();
-        // Carve every range first: shm VMA indices must not shift after.
-        for m in &mine {
-            carve(&mut t.mm().vmas, m.start, m.end);
-        }
         for m in mine {
             let mut v = Vma {
                 start: m.start,
@@ -1515,14 +1515,14 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
                 match cur.vfs.open_handle(path) {
                     Some((key, tok)) => {
                         held.push(tok);
-                        file_shm.push((pidx, t.mm().vmas.len(), key));
+                        file_shm.push((pidx, m.start, key));
                     }
                     None => ok = false,
                 }
                 v.file_data = Some(files[m.x].clone());
                 v.file_path = Some(Arc::from(path.as_str()));
             }
-            t.mm().vmas.push(v);
+            t.mm().vmas.insert(v);
         }
         tmpls.push(t);
         if !ok {
@@ -1586,31 +1586,6 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     );
     drop(held);
     Ok(id)
-}
-
-/// Remove `[start, end)` from `vmas`, splitting VMAs that straddle it.
-fn carve(vmas: &mut Vec<Vma>, start: u64, end: u64) {
-    let mut out = Vec::with_capacity(vmas.len() + 1);
-    for v in vmas.drain(..) {
-        if v.end <= start || v.start >= end {
-            out.push(v);
-            continue;
-        }
-        if v.start < start {
-            let mut l = v.clone();
-            l.end = start;
-            out.push(l);
-        }
-        if v.end > end {
-            let mut r = v.clone();
-            if r.file_data.is_some() || r.shm.is_some() {
-                r.file_off += end - r.start;
-            }
-            r.start = end;
-            out.push(r);
-        }
-    }
-    *vmas = out;
 }
 
 #[cfg(test)]
@@ -1772,9 +1747,12 @@ mod tests {
             shared: false,
             shm: None,
         };
-        let mut vmas = alloc::vec![v(0x1000, 0x5000, 0, false), v(0x8000, 0xa000, 0x3000, true)];
-        carve(&mut vmas, 0x2000, 0x3000);
-        carve(&mut vmas, 0x9000, 0xa000);
+        let mut vmas: crate::linux_abi::vma_list::VmaList<Vma> =
+            [v(0x1000, 0x5000, 0, false), v(0x8000, 0xa000, 0x3000, true)]
+                .into_iter()
+                .collect();
+        vmas.carve(0x2000, 0x3000);
+        vmas.carve(0x9000, 0xa000);
         let got: Vec<(u64, u64, u64)> = vmas.iter().map(|v| (v.start, v.end, v.file_off)).collect();
         assert_eq!(
             got,
@@ -1784,7 +1762,7 @@ mod tests {
                 (0x8000, 0x9000, 0x3000)
             ]
         );
-        carve(&mut vmas, 0x8000, 0x8000 + 0x800);
+        vmas.carve(0x8000, 0x8000 + 0x800);
         assert_eq!(
             vmas.last().map(|v| (v.start, v.file_off)),
             Some((0x8800, 0x3800))

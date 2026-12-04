@@ -41,7 +41,8 @@ struct LiveSnapshot {
     /// File `MAP_SHARED` VMAs (their `shm` is `None` in the templates):
     /// `(proc index in [root, members..], vma index, handle key)`. A thaw
     /// maps each to the clone namespace's object of that inode.
-    file_shm: Vec<(usize, usize, alloc::string::String)>,
+    /// (process, VMA start, handle key) of each shared file mapping.
+    file_shm: Vec<(usize, u64, alloc::string::String)>,
 }
 
 type ShmArc = alloc::sync::Arc<super::super::shm_anon::ShmObject>;
@@ -110,9 +111,9 @@ fn strip_shm(p: &ProcessContext, pml4: u64) {
 fn take_file_shm(
     p: &mut ProcessContext,
     pi: usize,
-    out: &mut Vec<(usize, usize, alloc::string::String)>,
+    out: &mut Vec<(usize, u64, alloc::string::String)>,
 ) {
-    for (vi, v) in p.mm().vmas.iter_mut().enumerate() {
+    for v in p.mm().vmas.iter_mut() {
         if let Some(o) = v.shm.take_if(|o| o.file.is_some()) {
             // The frozen bytes (images name the file by this payload).
             o.writeback();
@@ -120,7 +121,7 @@ fn take_file_shm(
                 v.file_data = Some(d);
             }
             let f = o.file.as_ref().expect("file object");
-            out.push((pi, vi, f.key.clone()));
+            out.push((pi, v.start, f.key.clone()));
         }
     }
 }
@@ -437,7 +438,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     }
     for (pi, vi, key) in &snap.file_shm {
         let o = super::super::shm_file::get_or_create(&vfs, key);
-        if let Some(v) = tree[*pi].0.mm().vmas.get_mut(*vi) {
+        if let Some(v) = tree[*pi].0.mm().vmas.find_mut(*vi) {
             v.shm = o;
         }
     }
