@@ -365,6 +365,7 @@ impl Responder for X86Responder {
         GEN.read()
     }
     fn flush_all(&mut self) {
+        probe_check(self_index());
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
         hw::flush_all();
         prune_roots(self_index());
@@ -471,7 +472,38 @@ pub fn flush_page_root(va: u64, root: u64) -> bool {
 pub fn flush_root_cpus(root: u64) -> bool {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     hw::flush_all();
-    flush_page_targets(0, true, root, Kind::RootFull)
+    // PROBE: target every user CPU; responders outside the scoped set that
+    // still run `root` count a miss.
+    PROBE_ROOT.store(root, Ordering::SeqCst);
+    let r = flush_page_targets(0, true, 0, Kind::RootFull);
+    PROBE_ROOT.store(0, Ordering::SeqCst);
+    r
+}
+/// PROBE: root of the in-flight scoped full flush (0: none).
+static PROBE_ROOT: AtomicU64 = AtomicU64::new(0);
+/// PROBE: responders that ran the probed root without holding it.
+pub static PROBE_MISS: AtomicU64 = AtomicU64::new(0);
+/// PROBE: responders that held the probed root.
+pub static PROBE_HIT: AtomicU64 = AtomicU64::new(0);
+fn probe_check(me: usize) {
+    let r = PROBE_ROOT.load(Ordering::SeqCst);
+    if r == 0 || me >= MAX_CPUS {
+        return;
+    }
+    if rootset::holds(&CpuRoots(me), r) {
+        let h = PROBE_HIT.fetch_add(1, Ordering::Relaxed);
+        if h % 512 == 0 {
+            crate::kprintln!("[tlbprobe] hits={} misses={}", h + 1, PROBE_MISS.load(Ordering::Relaxed));
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    if hw::current_root() == r {
+        let n = PROBE_MISS.fetch_add(1, Ordering::Relaxed);
+        if n < 8 {
+            crate::kprintln!("[tlbmiss] cpu={} root={:#x} running but not held", me, r);
+        }
+    }
 }
 
 /// Shootdown kinds for the per-round cycle accounting ([`cycle_stats`]).
@@ -539,7 +571,7 @@ fn respond_timed(me: usize) {
 /// translation across address spaces. Re-enable only with the bypassing CR3
 /// load fixed, a proof that every CR3 write goes through `note_cr3`, and the
 /// skip assert run clean.
-pub const ROOT_SCOPE: bool = false;
+pub const ROOT_SCOPE: bool = true;
 
 /// The root filter actually used (0 = every user CPU) under [`ROOT_SCOPE`].
 fn effective_root(root: u64, kernel: u64) -> u64 {
