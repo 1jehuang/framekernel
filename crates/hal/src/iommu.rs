@@ -606,7 +606,10 @@ pub fn inv_sync<Q: InvQueue>(q: &mut Q, descs: &[u64], spins: u32) -> Result<(),
         match q.poll() {
             InvPoll::Done => return Ok(()),
             InvPoll::Error => return Err("IOMMU: invalidation queue error"),
-            InvPoll::Pending => core::hint::spin_loop(),
+            InvPoll::Pending => {
+                #[cfg(not(kani))]
+                core::hint::spin_loop();
+            }
         }
         n += 1;
     }
@@ -2404,7 +2407,7 @@ mod proofs {
     /// present-bit qword as the final store, and never overwrites a present
     /// entry. `clear_vtd_context` then blocks the device again.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(14)]
     fn prove_vtd_context_install_fail_closed() {
         let mut s = model_space::<12>(kani::any_where(|n: &usize| *n >= 3 && *n <= 5));
         let root = s.alloc_table().unwrap();
@@ -2546,7 +2549,7 @@ mod proofs {
     /// queued and nothing is polled before the doorbell; any error poll,
     /// push failure or timeout is `Err`.
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(12)]
     fn prove_inv_sync_wait_ordering() {
         let descs = [kani::any::<u64>(), kani::any::<u64>()];
         let nd: usize = kani::any_where(|n: &usize| *n <= 2);
