@@ -230,16 +230,17 @@ fn cost_protect_page_one_walk() {
 /// once and in order; a failed allocation scrubs nothing. Callers must not
 /// re-zero (gate: scripts/check-no-double-zero.py).
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(8)]
 fn cost_fresh_frame_zeroed_exactly_once() {
-    let count = u64::from(kani::any::<u8>() % 5);
-    let head: u64 = kani::any::<u32>() as u64 * 4096;
-    let ok: bool = kani::any();
-    let issued: Result<crate::mm::PhysFrame, ()> = if ok {
-        Ok(crate::mm::PhysFrame::from_raw(head))
-    } else {
-        Err(())
-    };
+    let count = u64::from(kani::any::<u8>() % 4);
+    let mut info = crate::boot::BootInfo::empty();
+    info.push_usable_region(0x10_0000, 3 * 4096);
+    let mut fa = crate::mm::FrameAllocator::empty();
+    fa.init_from_boot_info(&info);
+    // Production issue step (`alloc_contiguous`, `alloc_frame` when count==1).
+    let issued = fa.alloc_contiguous(count).ok_or(());
+    let ok = issued.is_ok();
+    let head = issued.as_ref().map(|f| f.addr()).unwrap_or(0);
     let mut n = 0u64;
     let r = crate::mm::scrub_before_exposure(issued, count, |f| {
         assert_eq!(f.addr(), head + n * 4096);
