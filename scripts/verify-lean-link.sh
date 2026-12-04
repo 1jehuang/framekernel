@@ -13,14 +13,17 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FORM="${FORM_LANG:-$HOME/form-lang}"
 export FORM_LANG="$FORM"
 X="$ROOT/scripts/sidedoor-lean-extract.py"
-SRC="$ROOT/crates/kernel/src/sidedoor.rs"
+SRC="${SIDEDOOR_SRC:-$ROOT/crates/kernel/src/sidedoor.rs}"
+export SIDEDOOR_HAL_SRC="${SIDEDOOR_HAL_SRC:-$(dirname "$SRC")/sidedoor_hal.rs}"
+export HAL_SRC="${HAL_SRC:-$ROOT/crates/hal/src}"
+export SIDEDOOR_SRC="$SRC"
 
 echo "[lean-link] drift check"
 python3 "$X" --check
 
-echo "[lean-link] lake build FormLang.RustLink FormLang.RustLink2"
-(cd "$FORM" && lake build FormLang.RustLink FormLang.RustLink2 >/dev/null)
-ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\n%s\n%s\n' \
+echo "[lean-link] lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink"
+(cd "$FORM" && lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink >/dev/null)
+ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLink\n%s\n%s\n%s\n' \
   "$(for t in linux_run_exact rk_linux_zero_cost check_sound restrict_sub rk_cap_tenant_scoped \
       rk_share_public_only rk_cross_tenant_flush_unskippable snapshotCost_le rk_snapshot_o1 \
       restoreOk_owner rk_restore_owner_only shared_always_flushes unaware_always_flushes \
@@ -30,6 +33,8 @@ ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\n%s\n%s\n' \
       linuxRunM_matches_mirror restore_matches_mirror unmapDeferred_matches_mirror \
       addThread_ok becomeAware_ok call_total drain_total snapshot_total casMap_cost rk_cShare_extracted rk_cSnap_extracted addC_eq_release; do
       echo "#print axioms FormLang.RustLink2.$t"; done)" \
+  "$(for t in stale_ops_no_tlb flush_free_sound alloc_free_sound zero_free_sound switchRoot_only_cr3; do
+      echo "#print axioms FormLang.RustHalLink.$t"; done)" \
   | lake env lean --stdin 2>&1)
 if grep -Eq 'sorryAx|error' <<<"$ax"; then echo "$ax"; echo "[lean-link] FAIL: sorry/error"; exit 1; fi
 if grep -o 'axioms: \[[^]]*\]' <<<"$ax" | tr -d '[]' | tr ',' '\n' | sed 's/axioms://; s/ //g' \
@@ -69,5 +74,26 @@ for m in "${mutants[@]}"; do
    LEAN_PATH="$LP" lean "$tmp/FormLang/RustLink2.lean" >/dev/null 2>&1) || ok=0
   if [[ $ok == 1 ]]; then echo "[lean-link] FAIL: Lean proofs survived mutant: $m"; exit 1; fi
   echo "[lean-link] mutant killed: $m"
+done
+
+echo "[lean-link] HAL mutants on sidedoor_hal.rs (each must break RustHalLink)"
+cp "$FORM/FormLang/RustHalLink.lean" "$tmp/FormLang/"
+hal_mutants=(
+  's/if let Some(l) = hal::paging::unmap_4k_stale(page) {/if let Some(l) = hal::paging::unmap_4k(page).map(|_| unreachable!()) {/'
+  's/hal::paging::switch_pml4(hal::paging::active_pml4());/hal::paging::switch_pml4(hal::paging::active_pml4()); let _ = hal::mm::alloc_frame_charged();/'
+)
+for m in "${hal_mutants[@]}"; do
+  sed "$m" "$SIDEDOOR_HAL_SRC" > "$tmp/sidedoor_hal.rs"
+  if cmp -s "$tmp/sidedoor_hal.rs" "$SIDEDOOR_HAL_SRC"; then echo "[lean-link] HAL mutant did not apply: $m"; exit 1; fi
+  if SIDEDOOR_HAL_SRC="$tmp/sidedoor_hal.rs" python3 "$X" --check >/dev/null 2>&1; then
+    echo "[lean-link] FAIL: drift check missed HAL mutant: $m"; exit 1; fi
+  SIDEDOOR_HAL_SRC="$tmp/sidedoor_hal.rs" SIDEDOOR_LEAN_OUT="$tmp/FormLang/RustSidedoorGen.lean" \
+    SIDEDOOR_PINS="$tmp/pins.txt" python3 "$X" --write >/dev/null
+  ok=1
+  (cd "$FORM" && LEAN_PATH="$LP" lean "$tmp/FormLang/RustSidedoorGen.lean" -o "$tmp/FormLang/RustSidedoorGen.olean" >/dev/null 2>&1 &&
+   LEAN_PATH="$LP" lean "$tmp/FormLang/RustHalCostGen.lean" -o "$tmp/FormLang/RustHalCostGen.olean" >/dev/null 2>&1 &&
+   LEAN_PATH="$LP" lean "$tmp/FormLang/RustHalLink.lean" >/dev/null 2>&1) || ok=0
+  if [[ $ok == 1 ]]; then echo "[lean-link] FAIL: HAL proofs survived mutant: $m"; exit 1; fi
+  echo "[lean-link] HAL mutant killed: $m"
 done
 echo "[lean-link] PASS"
