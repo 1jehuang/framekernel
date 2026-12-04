@@ -121,7 +121,7 @@ up=\$(cut -d. -f1 /proc/uptime)
 # Job src/ pruning (out/ kept) runs from cloud-qemu.sh via scripts/rk-prune.sh.
 exit 0
 EOS
-cat > /usr/local/bin/rk-job <<'EOS'
+cat > /usr/local/bin/rk-job.new <<'EOS'
 #!/bin/bash
 # rk-job JOB REV DIRTY(0|1) SCRIPT [ARGS...]: fresh checkout of REV from the
 # shared bare repo into its own dir (optionally overlay the rsynced dirty tree),
@@ -133,17 +133,25 @@ git clone -q --shared --no-checkout /srv/rk/repo.git \$D/src 2>/dev/null; git -C
 if [[ \$DIRTY == 1 ]]; then rsync -a \$D/dirty/ \$D/src/ || exit 97; fi
 echo "[rk-job] \$JOB rev=\$(git -C \$D/src rev-parse --short HEAD)\$([[ \$DIRTY == 1 ]] && echo -dirty) host=\$(hostname) nproc=\$(nproc) script=\$*"
 IMG=\${RK_IMAGE:-rk-arch}
+# Admission control: at most RK_SLOTS (default 3/8 of vCPUs, override via
+# /srv/rk/slots) jobs run at once; others wait for a slot so the host never
+# thrashes. Long background jobs (fuzz, A/B, bench, diff) get low CPU weight.
+SLOTS=\${RK_SLOTS:-\$(cat /srv/rk/slots 2>/dev/null || echo \$(( \$(nproc) * 3 / 8 )))}
+mkdir -p /srv/rk/slot; T0=\$(date +%s)
+while :; do for i in \$(seq 1 \$SLOTS); do exec 9>/srv/rk/slot/\$i; flock -n 9 && break 2; done; sleep 2; done
+echo "[rk-job] \$JOB slot=\$i/\$SLOTS queued=\$(( \$(date +%s) - T0 ))s"
+SHARES=1024; [[ "\$*" =~ syz|qab|qbench|fuzz|soak|diff-linux ]] && SHARES=256
 if [[ \$IMG == rk-kani ]] && ! docker image inspect rk-kani >/dev/null 2>&1; then
   echo "[rk-job] building rk-kani image (first use, ~10 min)"
   docker build -q -t rk-kani -f /srv/rk/Dockerfile.kani /srv/rk || exit 98
 fi
-docker run --rm --name "rk-\$JOB" --init --network host --device /dev/kvm -u 1000:1000 --group-add "\$(stat -c %g /dev/kvm)" \\
+docker run --cpu-shares \$SHARES --rm --name "rk-\$JOB" --init --network host --device /dev/kvm -u 1000:1000 --group-add "\$(stat -c %g /dev/kvm)" \\
   -v /srv/rk:/srv/rk -v /srv/rk/cargo-registry:/home/rk/.cargo/registry -w \$D/src \\
   -e JOB_OUT=\$D/out -e CARGO_TERM_COLOR=never -e CARGO_NET_OFFLINE -e RELEASE -e BIOS_FEATURES -e AWS_METAL_TYPE -e KANI_JOBS \$IMG "\$@"; rc=\$?
 touch /srv/rk/last-activity
 echo "[rk-job] \$JOB rc=\$rc"; exit \$rc
 EOS
-chmod 755 /usr/local/bin/rk-idle-check /usr/local/bin/rk-job
+chmod 755 /usr/local/bin/rk-idle-check /usr/local/bin/rk-job.new && mv -f /usr/local/bin/rk-job.new /usr/local/bin/rk-job
 cat > /etc/systemd/system/rk-idle.service <<'EOS'
 [Service]
 Type=oneshot
