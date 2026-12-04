@@ -330,11 +330,16 @@ impl Txn<'_> {
     /// and earlier steps are refunded when the transaction is dropped.
     pub fn charge(&mut self, r: Resource, n: u64) -> Result<(), QuotaErr> {
         let i = r as usize;
-        // The counter's own used >= charged[i], so this cannot overflow
-        // after a successful try_charge.
-        self.q.c[i].try_charge(n)?;
-        self.charged[i] += n;
-        Ok(())
+        // Verus `quota_step::txn_charge_step`: used - charged[i] is fixed.
+        let c = &mut self.q.c[i];
+        match crate::quota_step::txn_charge_step(c.used, self.charged[i], n, c.max) {
+            Some((u, ch)) => {
+                c.used = u;
+                self.charged[i] = ch;
+                Ok(())
+            }
+            None => Err(QuotaErr::OverLimit),
+        }
     }
 
     pub fn commit(mut self) -> Receipt {
@@ -347,7 +352,8 @@ impl Drop for Txn<'_> {
     fn drop(&mut self) {
         if !self.committed {
             for (i, n) in self.charged.iter().enumerate() {
-                self.q.c[i].uncharge(*n);
+                let c = &mut self.q.c[i];
+                c.used = crate::quota_step::txn_rollback_step(c.used, *n);
             }
         }
     }

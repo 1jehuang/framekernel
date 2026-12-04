@@ -92,7 +92,79 @@ pub proof fn lemma_history(used: u64, max: u64, ops: Seq<Op>)
     }
 }
 
+/// A `Txn` slot's state: the counter's `used` and what this transaction has
+/// charged to it. Invariant while the transaction is open: `charged <= used`.
+pub open spec fn txn_inv(used: u64, charged: u64, start: u64) -> bool {
+    charged <= used && used - charged == start
+}
+
+/// Any history of transaction charges (accepted or refused) on one counter,
+/// then the rollback, for histories of ANY length: `used - charged` stays the
+/// usage the transaction started from, so dropping the transaction restores
+/// it exactly, and a committed receipt is exactly `used - start`.
+pub open spec fn txn_run(used: u64, charged: u64, max: u64, ns: Seq<u64>) -> (u64, u64)
+    decreases ns.len(),
+{
+    if ns.len() == 0 {
+        (used, charged)
+    } else {
+        let (u, c) = txn_run(used, charged, max, ns.drop_last());
+        if c <= u {
+            match charge_spec(u, ns.last(), max) {
+                Some(v) => (v, (c + ns.last()) as u64),
+                None => (u, c),
+            }
+        } else {
+            (u, c)
+        }
+    }
+}
+
+pub proof fn lemma_txn_history(start: u64, max: u64, ns: Seq<u64>)
+    ensures
+        txn_inv(txn_run(start, 0, max, ns).0, txn_run(start, 0, max, ns).1, start),
+        start <= max ==> txn_run(start, 0, max, ns).0 <= max,
+    decreases ns.len(),
+{
+    if ns.len() > 0 {
+        lemma_txn_history(start, max, ns.drop_last());
+    }
+}
+
 } // verus!
+
+/// One `Txn::charge` step on one counter: charge `n` against `max` and add it
+/// to the transaction's tally. Refused charges change nothing. Keeps
+/// `used - charged` fixed, so the rollback below restores the start exactly.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires charged <= used,
+    ensures
+        match charge_spec(used, n, max) {
+            Some(v) => r == Some((v, (charged + n) as u64)),
+            None => r.is_none(),
+        },
+        match r { Some((u, c)) => c <= u && u - c == used - charged, None => true },
+))]
+pub const fn txn_charge_step(used: u64, charged: u64, n: u64, max: u64) -> Option<(u64, u64)> {
+    match charge_step(used, n, max) {
+        Some(v) => Some((v, charged + n)),
+        None => None,
+    }
+}
+
+/// Rollback of an uncommitted `Txn` slot: usage the transaction started from.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires charged <= used,
+    ensures r == used - charged,
+))]
+pub const fn txn_rollback_step(used: u64, charged: u64) -> u64 {
+    let start = used - charged;
+    start
+}
 
 /// One charge attempt: `Some(used + n)` if it fits under `max`, else `None`
 /// (also on what would be `u64` overflow).
