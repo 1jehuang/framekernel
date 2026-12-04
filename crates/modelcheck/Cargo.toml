@@ -8,6 +8,7 @@ publish = false
 # (path-included through a per-world `sync` shim). Not a default member.
 
 [dependencies]
+hal = { path = "../hal" }
 loom = "0.7"
 shuttle = "0.8"
 
