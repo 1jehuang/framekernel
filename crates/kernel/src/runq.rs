@@ -6,7 +6,7 @@
 //! ARCHITECTURE.md §5.3): a blocked task re-issues its syscall when woken, so
 //! a spurious wakeup is always safe and only costs a re-check.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 /// Scheduler task key: `(pid, tid)`.
@@ -41,6 +41,14 @@ pub const SLICE_NS: u64 = 4_000_000;
 pub struct RunQueue {
     ready: VecDeque<TaskKey>,
     blocked: BTreeMap<TaskKey, Blocked>,
+    /// `blocked` indexed by wait key and by deadline: a wake or a deadline
+    /// expiry visits only the tasks it wakes, never every blocked task of
+    /// every tenant (K-a/K-e: cost independent of other tenants).
+    by_key: BTreeSet<(WaitOn, TaskKey)>,
+    by_deadline: BTreeSet<(u64, TaskKey)>,
+    /// Ghost: blocked entries visited by wakes and expiry (cost tests).
+    #[cfg(test)]
+    examined: usize,
     /// Active CPU charged per task, in TSC-derived nanoseconds.
     cpu_ns: BTreeMap<TaskKey, u64>,
     /// Per-CPU running task and the time it was dispatched.
@@ -102,6 +110,10 @@ impl RunQueue {
         Self {
             ready: VecDeque::new(),
             blocked: BTreeMap::new(),
+            by_key: BTreeSet::new(),
+            by_deadline: BTreeSet::new(),
+            #[cfg(test)]
+            examined: 0,
             cpu_ns: BTreeMap::new(),
             current: [None; NCPU],
             bsp_only: Vec::new(),
@@ -137,6 +149,8 @@ impl RunQueue {
     pub fn reset(&mut self) {
         self.ready.clear();
         self.blocked.clear();
+        self.by_key.clear();
+        self.by_deadline.clear();
         self.cpu_ns.clear();
         self.current.fill(None);
         self.bsp_only.clear();
@@ -168,9 +182,21 @@ impl RunQueue {
             .any(|q| self.recent[(q % WAKE_RING as u64) as usize].is_some_and(|k| on.contains(&k)))
     }
 
+    /// Drop `t` from `blocked` and its indexes.
+    fn unblock(&mut self, t: TaskKey) {
+        if let Some(b) = self.blocked.remove(&t) {
+            for k in b.on {
+                self.by_key.remove(&(k, t));
+            }
+            if let Some(d) = b.deadline_ns {
+                self.by_deadline.remove(&(d, t));
+            }
+        }
+    }
+
     /// Make a new or woken task runnable (idempotent).
     pub fn enqueue(&mut self, t: TaskKey) {
-        self.blocked.remove(&t);
+        self.unblock(t);
         if !self.ready.contains(&t) && !self.is_running(t) {
             self.ready.push_back(t);
             self.kick_for(t);
@@ -180,6 +206,13 @@ impl RunQueue {
     /// Park `t` until one of `on` is signalled or `deadline_ns` passes.
     pub fn block(&mut self, t: TaskKey, on: &[WaitOn], deadline_ns: Option<u64>) {
         self.ready.retain(|x| *x != t);
+        self.unblock(t);
+        for &k in on {
+            self.by_key.insert((k, t));
+        }
+        if let Some(d) = deadline_ns {
+            self.by_deadline.insert((d, t));
+        }
         self.blocked.insert(
             t,
             Blocked {
@@ -197,13 +230,19 @@ impl RunQueue {
     /// Wake at most `n` tasks waiting on `key`, oldest key order (futex FIFO-ish).
     pub fn wake_n(&mut self, key: WaitOn, n: usize) -> usize {
         self.note_wake(Some(key));
+        // O(log n + hits): the key's range of the index, in task order.
+        let lo = (key, (i64::MIN, 0));
         let hits: Vec<TaskKey> = self
-            .blocked
-            .iter()
-            .filter(|(_, b)| b.on.contains(&key))
-            .map(|(t, _)| *t)
+            .by_key
+            .range(lo..)
+            .take_while(|(k, _)| *k == key)
+            .map(|&(_, t)| t)
             .take(n)
             .collect();
+        #[cfg(test)]
+        {
+            self.examined += hits.len();
+        }
         for t in &hits {
             self.enqueue(*t);
         }
@@ -222,12 +261,16 @@ impl RunQueue {
 
     /// Wake tasks whose deadline is at or before `now_ns`.
     pub fn expire(&mut self, now_ns: u64) -> usize {
+        // O(log n + expired): the due prefix of the deadline index.
         let hits: Vec<TaskKey> = self
-            .blocked
-            .iter()
-            .filter(|(_, b)| b.deadline_ns.is_some_and(|d| d <= now_ns))
-            .map(|(t, _)| *t)
+            .by_deadline
+            .range(..=(now_ns, (i64::MAX, u64::MAX)))
+            .map(|&(_, t)| t)
             .collect();
+        #[cfg(test)]
+        {
+            self.examined += hits.len();
+        }
         for t in &hits {
             self.enqueue(*t);
         }
@@ -236,13 +279,13 @@ impl RunQueue {
 
     /// Earliest pending deadline (for programming the idle wakeup).
     pub fn next_deadline(&self) -> Option<u64> {
-        self.blocked.values().filter_map(|b| b.deadline_ns).min()
+        self.by_deadline.first().map(|&(d, _)| d)
     }
 
     /// Forget a task entirely (exit). Its charged CPU stays queryable.
     pub fn remove(&mut self, t: TaskKey) {
         self.ready.retain(|x| *x != t);
-        self.blocked.remove(&t);
+        self.unblock(t);
         self.bsp_only.retain(|x| *x != t);
         for c in self.current.iter_mut() {
             if c.map(|c| c.0) == Some(t) {
@@ -292,7 +335,7 @@ impl RunQueue {
     pub fn run_on(&mut self, cpu: usize, t: TaskKey, now_ns: u64) {
         self.kicked[cpu] = false;
         self.put_current(cpu, now_ns);
-        self.blocked.remove(&t);
+        self.unblock(t);
         self.ready.retain(|x| *x != t);
         self.current[cpu] = Some((t, now_ns));
     }
@@ -474,6 +517,44 @@ mod tests {
         assert_eq!(rq.pick_next(now), Some((2, 2)));
     }
 
+    /// K-a/K-e cost: a wake and a deadline expiry visit only the tasks
+    /// they wake, however many other tenants' tasks are blocked (the old
+    /// full scan of `blocked` visited all of them on every wake and every
+    /// schedule). Results match the scan.
+    #[test]
+    fn wake_and_expire_cost_independent_of_other_blocked_tasks() {
+        let mut rq = RunQueue::new();
+        // 2000 other tenants' tasks blocked on their own pipes, far deadlines.
+        for i in 0..2000i64 {
+            rq.block(
+                (1000 + i, 1),
+                &[WaitOn::PipeReadable(i as usize + 10)],
+                Some(1_000_000 + i as u64),
+            );
+        }
+        rq.block((1, 1), &[WaitOn::Futex(7, 8), WaitOn::Sleep], Some(50));
+        rq.block((1, 2), &[WaitOn::Futex(7, 8)], None);
+        rq.block((2, 1), &[WaitOn::PipeReadable(3)], Some(60));
+        rq.examined = 0;
+        assert_eq!(rq.wake_n(WaitOn::Futex(7, 8), 1), 1);
+        assert!(!rq.is_blocked((1, 1)) && rq.is_blocked((1, 2)));
+        assert_eq!(rq.next_deadline(), Some(60));
+        assert_eq!(rq.expire(55), 0);
+        assert_eq!(rq.expire(60), 1);
+        assert!(!rq.is_blocked((2, 1)));
+        assert_eq!(rq.wake(WaitOn::Futex(7, 8)), 1);
+        assert_eq!(rq.wake(WaitOn::PipeReadable(3)), 0);
+        assert!(rq.examined <= 3, "visited {} blocked entries", rq.examined);
+        // Re-blocking replaces the old keys and deadline.
+        rq.block((1, 1), &[WaitOn::ChildOf(1)], Some(70));
+        rq.block((1, 1), &[WaitOn::Sleep], None);
+        assert_eq!(rq.wake(WaitOn::ChildOf(1)), 0);
+        assert_eq!(rq.next_deadline(), Some(1_000_000));
+        rq.remove((1000, 1));
+        assert_eq!(rq.next_deadline(), Some(1_000_001));
+        assert_eq!(rq.wake(WaitOn::PipeReadable(10)), 0);
+    }
+
     #[test]
     fn blocked_task_is_not_charged_and_wakes_by_key() {
         let mut rq = RunQueue::new();
@@ -643,6 +724,8 @@ mod tests {
                 let mut next = RunQueue::new();
                 next.ready = rq.ready.clone();
                 next.blocked = rq.blocked.clone();
+                next.by_key = rq.by_key.clone();
+                next.by_deadline = rq.by_deadline.clone();
                 next.current = rq.current;
                 next.bsp_only = rq.bsp_only.clone();
                 let before = pos(rq);
@@ -652,7 +735,10 @@ mod tests {
                         assert_eq!(picked, Some(A), "CPU 0 skipped the head of the queue");
                     }
                     if let Some(q) = pos(&next) {
-                        assert!(q <= p, "runnable task overtaken: op {op} moved it {p} -> {q}");
+                        assert!(
+                            q <= p,
+                            "runnable task overtaken: op {op} moved it {p} -> {q}"
+                        );
                     } else {
                         assert!(next.is_running(A), "runnable task lost by op {op}");
                     }
@@ -685,17 +771,33 @@ mod tests {
     fn enqueue_kicks_an_idle_cpu_once() {
         use core::sync::atomic::Ordering::SeqCst;
         let mut rq = RunQueue::new();
-        rq.set_kicker(Some(Kicker { ipi: rec, me: on_cpu2, online: 3 }));
+        rq.set_kicker(Some(Kicker {
+            ipi: rec,
+            me: on_cpu2,
+            online: 3,
+        }));
         let root = (1, 0);
         rq.pin_bsp(root);
         rq.block(root, &[WaitOn::Futex(1, 8)], None);
         KICKS.store(0, SeqCst);
         rq.wake(WaitOn::Futex(1, 8));
-        assert_eq!(KICKS.swap(0, SeqCst), 0b001, "BSP-pinned task kicks the BSP only");
+        assert_eq!(
+            KICKS.swap(0, SeqCst),
+            0b001,
+            "BSP-pinned task kicks the BSP only"
+        );
         rq.enqueue((2, 0));
-        assert_eq!(KICKS.swap(0, SeqCst), 0b010, "BSP already kicked: next idle AP");
+        assert_eq!(
+            KICKS.swap(0, SeqCst),
+            0b010,
+            "BSP already kicked: next idle AP"
+        );
         rq.enqueue((3, 0));
-        assert_eq!(KICKS.swap(0, SeqCst), 0, "never the caller, never a kicked CPU twice");
+        assert_eq!(
+            KICKS.swap(0, SeqCst),
+            0,
+            "never the caller, never a kicked CPU twice"
+        );
         rq.pick_next_on(1, 0);
         rq.block((4, 0), &[WaitOn::Sleep], Some(5));
         rq.expire(10);
