@@ -16,7 +16,7 @@ use super::*;
 use crate::runq::{RunQueue, WaitOn};
 use crate::timedwait::{self, ETIMEDOUT, Timeout};
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use hal::mm::SpinLockGuard;
 use hal::syscall::UserRegs;
 
@@ -24,12 +24,20 @@ use hal::syscall::UserRegs;
 /// changed. Waiters re-check, so over-waking is correct.
 pub(super) const IO: WaitOn = WaitOn::PipeReadable(0);
 
-/// Process IDs come from one global counter so forked processes never
-/// collide (thread IDs stay per-process in `ThreadTable`).
-static NEXT_PID: AtomicI64 = AtomicI64::new(3000);
+/// Process and thread ids of the current session (never collide within it).
+/// Reset when the session ends, so the next tenant's ids never encode how
+/// many tasks earlier tenants forked (`pid_space`, Verus-proved).
+static PIDS: SpinLock<crate::pid_space::PidSpace> =
+    SpinLock::new(crate::pid_space::PidSpace::new());
 
-pub(super) fn alloc_pid() -> i64 {
-    NEXT_PID.fetch_add(1, Ordering::Relaxed)
+/// Next session id, `EAGAIN` when the session's id space is exhausted.
+pub(super) fn alloc_pid() -> Result<i64, i64> {
+    PIDS.lock().alloc().ok_or(-EAGAIN)
+}
+
+/// `n` consecutive session ids, all or nothing.
+pub(super) fn alloc_pids(n: u64) -> Result<i64, i64> {
+    PIDS.lock().alloc_n(n).ok_or(-EAGAIN)
 }
 
 /// Per-process scheduling metadata embedded in `ProcessContext`.
@@ -1257,12 +1265,18 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
     if s.pids.spawn(1).is_err() {
         return SyscallAction::Return(-EAGAIN);
     }
+    let pid = match alloc_pid() {
+        Ok(p) => p,
+        Err(e) => {
+            s.pids.abort_spawn(1);
+            return SyscallAction::Return(e);
+        }
+    };
     let active = paging::active_pml4();
     let Some(child_pml4) = paging::clone_user_pml4(active) else {
         s.pids.abort_spawn(1);
         return SyscallAction::Return(-ENOMEM);
     };
-    let pid = alloc_pid();
     if let Some(ptr) = tidptr {
         // CLONE_CHILD_SETTID writes the child's own memory only.
         paging::switch_pml4(child_pml4);
@@ -1314,8 +1328,14 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
     if s.pids.spawn(1).is_err() {
         return SyscallAction::Return(-EAGAIN);
     }
+    let pid = match alloc_pid() {
+        Ok(p) => p,
+        Err(e) => {
+            s.pids.abort_spawn(1);
+            return SyscallAction::Return(e);
+        }
+    };
     parent.flush_wbuf();
-    let pid = alloc_pid();
     let mut child = match spawn_child_context(parent, pid) {
         Ok(c) => c,
         Err(e) => {
@@ -1378,7 +1398,13 @@ pub(super) fn clone_vm_process(
     if s.pids.spawn(1).is_err() {
         return SyscallAction::Return(-EAGAIN);
     }
-    let pid = alloc_pid();
+    let pid = match alloc_pid() {
+        Ok(p) => p,
+        Err(e) => {
+            s.pids.abort_spawn(1);
+            return SyscallAction::Return(e);
+        }
+    };
     for ptr in [ptid, ctid].into_iter().flatten() {
         if uaccess::copy_to_user(ptr, &(pid as i32).to_le_bytes()).is_err() {
             s.pids.abort_spawn(1);
@@ -1675,6 +1701,8 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         s.rq.reset();
         s.zombies.clear();
         s.root = None;
+        // Next tenant: fresh id space (no cross-tenant fork-rate channel).
+        PIDS.lock().reset();
         s.base = 0;
         s.ns_refs.clear();
         s.mailbox.clear();

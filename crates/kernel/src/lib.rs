@@ -28,6 +28,7 @@ pub mod procmaps;
 pub mod proofs;
 pub mod quota;
 pub mod quota_step;
+pub mod pid_space;
 pub(crate) mod reach;
 pub mod reclock;
 pub mod rng;

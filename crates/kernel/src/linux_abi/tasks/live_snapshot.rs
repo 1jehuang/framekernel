@@ -400,6 +400,20 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     if s.pids.spawn(ntasks).is_err() {
         return SyscallAction::Return(-EAGAIN);
     }
+    // Ids for every thawed process and frozen zombie, reserved up front.
+    let nids = 1 + snap.members.len() as u64 + snap.zombies.len() as u64;
+    let mut next_id = match alloc_pids(nids) {
+        Ok(p) => p,
+        Err(e) => {
+            s.pids.abort_spawn(ntasks);
+            return SyscallAction::Return(e);
+        }
+    };
+    let mut take_id = || {
+        let p = next_id;
+        next_id += 1;
+        p
+    };
     let mut spaces: Vec<u64> = Vec::with_capacity(1 + snap.members.len());
     for m4 in core::iter::once(snap.pml4).chain(snap.members.iter().map(|m| m.pml4)) {
         match clone_space(m4, true) {
@@ -431,7 +445,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         .chain(snap.members.iter().map(|m| (&m.proc, m.regs, m.parent)));
     let mut tree: Vec<(ProcessContext, UserRegs)> = Vec::with_capacity(spaces.len());
     for ((src, regs, parent), pml4) in srcs.zip(spaces) {
-        let pid = alloc_pid();
+        let pid = take_id();
         let mut child = capture(src, pid);
         // Proved to resume at the frozen CLOCK_MONOTONIC on every path
         // (clock::kani_proofs::prove_thaw_clock_resumes_exactly_and_never_goes_back).
@@ -476,7 +490,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     // Frozen zombies stay waitable by their (cloned) parents.
     for &(parent, vpid, status) in &snap.zombies {
         let zp = tree[parent].0.pid;
-        s.zombies.push((zp, alloc_pid(), status, vpid));
+        s.zombies.push((zp, take_id(), status, vpid));
     }
     // Pipes/sockets reaching live processes outside the tree are cut; those
     // between its members are copied and stay connected.

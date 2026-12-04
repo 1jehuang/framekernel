@@ -3519,9 +3519,11 @@ impl ProcessContext {
             if let Some(v) = self.mm().vmas.find(p) {
                 let run_end = v.end.min(end);
                 if advice == MADV_DONTNEED {
-                    if let Err(e) =
-                        paging::try_unmap_owned_range(p, (run_end - p) / PAGE_SIZE, mm::dealloc_frame)
-                    {
+                    if let Err(e) = paging::try_unmap_owned_range(
+                        p,
+                        (run_end - p) / PAGE_SIZE,
+                        mm::dealloc_frame,
+                    ) {
                         return e;
                     }
                 }
@@ -3939,7 +3941,10 @@ impl ProcessContext {
             return -EINVAL;
         }
         if (flags & CLONE_THREAD) != 0 {
-            let tid = tasks::alloc_pid() as u64;
+            let tid = match tasks::alloc_pid() {
+                Ok(t) => t as u64,
+                Err(e) => return e,
+            };
             return self.threads.spawn_thread_as(tid, child_stack, tls) as i64;
         }
         -ENOSYS
@@ -8722,10 +8727,15 @@ fn queue_clone_thread(
         if !tasks::charge_pids(1) {
             return SyscallAction::Return(-EAGAIN);
         }
-        // Globally unique: a tid never equals another process's pid.
-        let tid = proc
-            .threads
-            .spawn_thread_as(tasks::alloc_pid() as u64, child_stack, tls);
+        // Unique in the session: a tid never equals another process's pid.
+        let tid = match tasks::alloc_pid() {
+            Ok(t) => t as u64,
+            Err(e) => {
+                tasks::uncharge_pids(1);
+                return SyscallAction::Return(e);
+            }
+        };
+        let tid = proc.threads.spawn_thread_as(tid, child_stack, tls);
         proc.runnable.push_back(SavedThread {
             tid,
             wait_deadline: None,
