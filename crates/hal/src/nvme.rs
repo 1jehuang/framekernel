@@ -834,10 +834,12 @@ pub fn nvme_prps_granted(
     list: &[u64],
     granted: impl Fn(u64) -> bool,
 ) -> bool {
-    let page = |a: u64| a & !0xfff;
-    (prp1 == 0 || granted(page(prp1)))
-        && (prp2 == 0 || granted(page(prp2)))
-        && list.iter().all(|&a| a != 0 && a & 0xfff == 0 && granted(a))
+    // Page extraction and list-entry format proved in `plan` (Verus).
+    plan::prp_page(prp1).is_none_or(&granted)
+        && plan::prp_page(prp2).is_none_or(&granted)
+        && list
+            .iter()
+            .all(|&a| plan::prp_list_entry_ok(a) && granted(a))
 }
 
 #[cfg(kani)]

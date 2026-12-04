@@ -64,3 +64,80 @@ pub proof fn lemma_config_address_injective(
         requires (o1 as u32) & 0xFC == (o2 as u32) & 0xFC;
 }
 }
+
+/// Command register with I/O and Memory decode off, every other bit kept
+/// (BAR sizing/programming must never decode a half-written BAR).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r & 0x3 == 0, r & !0x3u32 == cmd & !0x3u32,
+))]
+#[inline]
+pub(crate) const fn decode_off(cmd: u32) -> u32 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((cmd & !0x3u32) & 0x3u32 == 0 && (cmd & !0x3u32) & !0x3u32 == cmd & !0x3u32) by (bit_vector);
+    }
+    cmd & !0x3
+}
+
+/// Low BAR dword for address `addr`: only the address bits change, the
+/// read-only type/prefetch nibble of `raw` is kept.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r & 0xF == raw & 0xF, r & !0xFu32 == (addr as u32) & !0xFu32,
+))]
+#[inline]
+pub(crate) const fn bar_lo(addr: u64, raw: u32) -> u32 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let a = addr as u32;
+        assert(((a & !0xFu32) | (raw & 0xFu32)) & 0xFu32 == raw & 0xFu32
+            && ((a & !0xFu32) | (raw & 0xFu32)) & !0xFu32 == a & !0xFu32) by (bit_vector);
+    }
+    (addr as u32 & !0xF) | (raw & 0xF)
+}
+
+/// MSI-X capability dword with Enable (bit 31) and Function Mask (bit 30)
+/// added and nothing else changed.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r & 0x3FFF_FFFF == hdr & 0x3FFF_FFFF, r & 0xC000_0000 == 0xC000_0000,
+))]
+#[inline]
+pub(crate) const fn msix_enable_masked(hdr: u32) -> u32 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((hdr | 0xC000_0000u32) & 0x3FFF_FFFFu32 == hdr & 0x3FFF_FFFFu32
+            && (hdr | 0xC000_0000u32) & 0xC000_0000u32 == 0xC000_0000u32) by (bit_vector);
+        assert(0xC000u32 << 16u32 == 0xC000_0000u32) by (bit_vector);
+    }
+    hdr | (0xC000 << 16)
+}
+
+/// MSI-X table size (Message Control bits 0..10, encoded N-1): 1..=2048.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures 1 <= r <= 2048,
+))]
+#[inline]
+pub(crate) const fn msix_table_size(hdr: u32) -> u16 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((hdr >> 16u32) & 0x7FFu32 <= 0x7FFu32) by (bit_vector);
+    }
+    (((hdr >> 16) & 0x7FF) + 1) as u16
+}
+
+/// Next capability pointer from a capability header: dword aligned.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r % 4 == 0,
+))]
+#[inline]
+pub(crate) const fn cap_next(hdr: u32) -> u8 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(((hdr >> 8u32) & 0xFCu32) % 4 == 0 && (hdr >> 8u32) & 0xFCu32 <= 0xFCu32) by (bit_vector);
+    }
+    ((hdr >> 8) & 0xFC) as u8
+}

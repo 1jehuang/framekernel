@@ -136,3 +136,35 @@ pub const fn nvme_prp_plan(pages: usize, bulk_len: usize) -> Option<PrpPlan> {
         nlb: (pages * 8 - 1) as u16,
     })
 }
+
+/// Page a PRP1/PRP2 data pointer lets the device touch, or `None` for a zero
+/// field ("no data pointer"). The page is 4 KiB-aligned and contains `a`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        match r {
+            Some(p) => a != 0 && p % 4096 == 0 && p <= a && a - p < 4096,
+            None => a == 0,
+        },
+))]
+pub const fn prp_page(a: u64) -> Option<u64> {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((a & !0xfffu64) % 4096 == 0 && a & !0xfffu64 <= a && a - (a & !0xfffu64) < 4096)
+            by (bit_vector);
+    }
+    if a == 0 { None } else { Some(a & !0xfff) }
+}
+
+/// PRP-list entry format: non-zero and 4 KiB-aligned (a whole granted page).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (a != 0 && a % 4096 == 0),
+))]
+pub const fn prp_list_entry_ok(a: u64) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((a & 0xfffu64 == 0) == (a % 4096 == 0)) by (bit_vector);
+    }
+    a != 0 && a & 0xfff == 0
+}
