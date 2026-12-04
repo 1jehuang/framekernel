@@ -84,14 +84,14 @@ check_markers() {
 }
 
 # TTLs exactly as aws-4way-bench.sh computes them (measured per-sample x SAMPLES x 1.5).
-: "${RK_SAMPLE_SECS:=56}" "${LINUX_SAMPLE_SECS:=11}" "${GVISOR_SAMPLE_SECS:=22}" "${FC_SAMPLE_SECS:=11}" "${TTL_FLOOR_SECS:=900}"
+: "${RK_SAMPLE_SECS:=56}" "${LINUX_SAMPLE_SECS:=11}" "${GVISOR_SAMPLE_SECS:=22}" "${FC_SAMPLE_SECS:=22}" "${TTL_FLOOR_SECS:=900}"
 export RK_SAMPLE_SECS LINUX_SAMPLE_SECS GVISOR_SAMPLE_SECS FC_SAMPLE_SECS TTL_FLOOR_SECS
 # SNAP_BENCH=1 (live-snapshot workload, scripts/snap-bench-host.py) adds
 # SNAP_EXTRA_SECS to every instance: 2 sizes x SNAP_SAMPLES checkpoint rounds.
-: "${SNAP_BENCH:=0}" "${SNAP_EXTRA_SECS:=1200}"
+: "${SNAP_BENCH:=0}" "${SNAP_EXTRA_SECS:=750}"
 export SNAP_BENCH SNAP_EXTRA_SECS
 # FORKRSS_BENCH (default ON here): fork_rss 64/512/2048 MB, n=30, all 4 systems.
-: "${FORKRSS_BENCH:=1}" "${FORKRSS_EXTRA_SECS:=600}"
+: "${FORKRSS_BENCH:=1}" "${FORKRSS_EXTRA_SECS:=300}"
 export FORKRSS_BENCH FORKRSS_EXTRA_SECS
 ttl() { local t=$(( $1 * SAMPLES * 3 / 2 )); (( t > TTL_FLOOR_SECS )) || t=$TTL_FLOOR_SECS; [[ "$SNAP_BENCH" == 1 ]] && t=$((t + SNAP_EXTRA_SECS)); [[ "$FORKRSS_BENCH" == 1 ]] && t=$((t + FORKRSS_EXTRA_SECS)); echo "$t"; }
 G=180  # TTL guard grace per instance
@@ -116,6 +116,11 @@ if [[ $SPOT != 1 ]]; then
   [[ $ONDEMAND_USD_H =~ ^[0-9.]+$ ]] && [[ $ONDEMAND_USD_H != 0* ]] || { echo "[combined] SPOT=0: cannot read on-demand price; set ONDEMAND_USD_H; refusing" >&2; exit 2; }
   SPOT_MAX_PRICE=$ONDEMAND_USD_H NOW=$ONDEMAND_USD_H  # launchers ignore it unless SPOT=1
 fi
+# TTL sizing evidence (rehearsal 30ce0b4, SAMPLES=2, summed measured ns): snap
+# <=6.6 s and forkrss rt <=17 s per system, i.e. <=~350 s at n=30, so 750+300 s
+# extras keep >2.5x margin. FC bench was ~21 s/sample (63 s / 3 incl. warmup),
+# above the old 11 s guess, so FC_SAMPLE_SECS=22. Whole 3-system rehearsal
+# wall time: 131-205 s.
 plan() {
   local acc=$((ACCEPT_TTL+G)) rk=$(( $(ttl "$RK_SAMPLE_SECS")+G )) li=$(( $(ttl "$LINUX_SAMPLE_SECS")+G ))
   local gv=$(( $(ttl "$GVISOR_SAMPLE_SECS")+G )) fc=$(( $(ttl "$FC_SAMPLE_SECS")+G ))
