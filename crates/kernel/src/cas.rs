@@ -10,6 +10,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::cas_admit::Admit;
 use crate::sched::TenantId;
 
 /// Who may read a CAS blob. `share_public_only`: a blob reaches another
@@ -72,56 +73,36 @@ impl Acl {
     }
 }
 
-/// 256-bit content digest (FNV-1a/SipHash-style 4x64-bit mixing for `no_std` speed;
-/// swap in hardware SHA-256 NI in M5 without changing the API).
+/// 256-bit content digest: SHA-256 of the bytes (software, safe code).
+///
+/// It used to be a fast 4-lane multiply/rotate mix whose per-block lane
+/// step is a bijection, so colliding inputs were trivial to build (see the
+/// `legacy_digest_collides` regression test). Correctness of every dedup
+/// decision no longer depends on hash strength anyway: `SharedCasCache`
+/// (via `cas_admit::admit`), `vfs::diff_since` and the snapshot image body
+/// table compare the bytes on every digest hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CasDigest(pub [u64; 4]);
 
 impl CasDigest {
-    /// Fast 4-lane 64-bit word-at-a-time content digest (32 bytes/iter, `#![forbid(unsafe_code)]`).
     pub fn of(data: &[u8]) -> Self {
         Self::of_chunks(core::iter::once(data))
     }
 
     /// Digest of the concatenation of `chunks`, identical to `of` on the
-    /// joined bytes. Every chunk except the last must be a multiple of 32
-    /// bytes long (page-sized file chunks qualify).
+    /// joined bytes (any chunk sizes).
     pub fn of_chunks<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> Self {
-        const P0: u64 = 0x9e37_79b9_7f4a_7c15;
-        const P1: u64 = 0xbf58_476d_1ce4_e5b9;
-        let mut h0: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut h1: u64 = 0x8422_2325_cbf2_9ce4;
-        let mut h2: u64 = 0x1000_0000_01b3_a5c7;
-        let mut h3: u64 = 0x9e37_79b9_7f4a_7c15;
-        let mut len = 0u64;
-        let mut tail: &[u8] = &[];
-        for data in chunks {
-            debug_assert!(tail.is_empty(), "only the last chunk may be unaligned");
-            len += data.len() as u64;
-            let mut words = data.chunks_exact(32);
-            for chunk in &mut words {
-                let w0 = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-                let w1 = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
-                let w2 = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
-                let w3 = u64::from_le_bytes(chunk[24..32].try_into().unwrap());
-                h0 = (h0 ^ w0).wrapping_mul(P0).rotate_left(27);
-                h1 = (h1 ^ w1).wrapping_mul(P1).rotate_left(31);
-                h2 = (h2 ^ w2).wrapping_mul(P0).rotate_left(29);
-                h3 = (h3 ^ w3).wrapping_mul(P1).rotate_left(33);
-            }
-            tail = words.remainder();
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for c in chunks {
+            h.update(c);
         }
-        let mut h = [h0, h1, h2, h3];
-        for (i, &b) in tail.iter().enumerate() {
-            let lane = i & 3;
-            h[lane] = (h[lane] ^ (b as u64)).wrapping_mul(P0).rotate_left(13);
+        let out: [u8; 32] = h.finalize().into();
+        let mut w = [0u64; 4];
+        for (i, x) in w.iter_mut().enumerate() {
+            *x = u64::from_le_bytes(out[i * 8..i * 8 + 8].try_into().unwrap());
         }
-        for (lane, val) in h.iter_mut().enumerate() {
-            *val ^= len.wrapping_add(lane as u64);
-            *val = val.wrapping_mul(P0);
-            *val ^= *val >> 31;
-        }
-        Self(h)
+        Self(w)
     }
 }
 
@@ -132,6 +113,7 @@ pub struct SharedCasCache {
     max_bytes: usize,
     hits: u64,
     misses: u64,
+    collisions: u64,
 }
 
 impl SharedCasCache {
@@ -142,6 +124,7 @@ impl SharedCasCache {
             max_bytes,
             hits: 0,
             misses: 0,
+            collisions: 0,
         }
     }
 
@@ -150,21 +133,45 @@ impl SharedCasCache {
     /// blob would exceed `max_bytes`. Deduplication is physical only: a
     /// private blob stays unreadable to other tenants.
     pub fn intern(&mut self, data: &[u8], label: Label) -> Option<(CasDigest, Arc<[u8]>)> {
-        let digest = CasDigest::of(data);
-        if let Some((existing, acl)) = self.blobs.get_mut(&digest) {
-            self.hits += 1;
-            acl.add(label);
-            return Some((digest, Arc::clone(existing)));
+        self.intern_at(CasDigest::of(data), data, label)
+    }
+
+    /// `intern` under a given digest. Whether to share an existing blob is
+    /// decided by `cas_admit::admit` (Verus-proved): only onto identical
+    /// bytes, never onto a mere digest match.
+    fn intern_at(
+        &mut self,
+        digest: CasDigest,
+        data: &[u8],
+        label: Label,
+    ) -> Option<(CasDigest, Arc<[u8]>)> {
+        let existing = self.blobs.get(&digest).map(|(b, _)| &b[..]);
+        match crate::cas_admit::admit(existing, data, self.total_bytes, self.max_bytes) {
+            Admit::Hit => {
+                let (existing, acl) = self.blobs.get_mut(&digest)?;
+                self.hits += 1;
+                acl.add(label);
+                Some((digest, Arc::clone(existing)))
+            }
+            Admit::Collision => {
+                self.collisions += 1;
+                None
+            }
+            Admit::Full => None,
+            Admit::Insert => {
+                let arc: Arc<[u8]> = Arc::from(data);
+                self.total_bytes += data.len();
+                self.blobs
+                    .insert(digest, (Arc::clone(&arc), Acl::of(label)));
+                self.misses += 1;
+                Some((digest, arc))
+            }
         }
-        if self.total_bytes.saturating_add(data.len()) > self.max_bytes {
-            return None;
-        }
-        let arc: Arc<[u8]> = Arc::from(data);
-        self.total_bytes += data.len();
-        self.blobs
-            .insert(digest, (Arc::clone(&arc), Acl::of(label)));
-        self.misses += 1;
-        Some((digest, arc))
+    }
+
+    /// Digest collisions refused (distinct bytes never aliased).
+    pub fn collisions(&self) -> u64 {
+        self.collisions
     }
 
     /// Look up a blob by digest for `reader` (zero-copy `Arc` clone). A blob
@@ -237,6 +244,107 @@ mod tests {
         assert!(cas.get(&d, Reader::Tenant(TenantId(3))).is_none());
         cas.intern(b"secret", Label::Public).unwrap();
         assert!(cas.get(&d, Reader::Tenant(TenantId(3))).is_some());
+    }
+
+    /// The pre-SHA digest (verbatim), kept only to pin the regression.
+    fn legacy_digest(data: &[u8]) -> [u64; 4] {
+        const P0: u64 = 0x9e37_79b9_7f4a_7c15;
+        const P1: u64 = 0xbf58_476d_1ce4_e5b9;
+        let mut h = [
+            0xcbf2_9ce4_8422_2325u64,
+            0x8422_2325_cbf2_9ce4,
+            0x1000_0000_01b3_a5c7,
+            0x9e37_79b9_7f4a_7c15,
+        ];
+        let rot = [27, 31, 29, 33];
+        let p = [P0, P1, P0, P1];
+        let mut words = data.chunks_exact(32);
+        for c in &mut words {
+            for l in 0..4 {
+                let w = u64::from_le_bytes(c[l * 8..l * 8 + 8].try_into().unwrap());
+                h[l] = (h[l] ^ w).wrapping_mul(p[l]).rotate_left(rot[l]);
+            }
+        }
+        for (i, &b) in words.remainder().iter().enumerate() {
+            h[i & 3] = (h[i & 3] ^ (b as u64)).wrapping_mul(P0).rotate_left(13);
+        }
+        let len = data.len() as u64;
+        for (lane, v) in h.iter_mut().enumerate() {
+            *v ^= len.wrapping_add(lane as u64);
+            *v = v.wrapping_mul(P0);
+            *v ^= *v >> 31;
+        }
+        h
+    }
+
+    /// Two distinct 64-byte inputs with equal legacy digests: block two
+    /// cancels block one's lane state (`b' = b ^ s(a) ^ s(a')`).
+    fn legacy_collision() -> ([u8; 64], [u8; 64]) {
+        let one_block = |a: &[u8]| {
+            // State after the first block = legacy digest internals; redo it.
+            const P0: u64 = 0x9e37_79b9_7f4a_7c15;
+            const P1: u64 = 0xbf58_476d_1ce4_e5b9;
+            let init = [
+                0xcbf2_9ce4_8422_2325u64,
+                0x8422_2325_cbf2_9ce4,
+                0x1000_0000_01b3_a5c7,
+                0x9e37_79b9_7f4a_7c15,
+            ];
+            let (rot, p) = ([27, 31, 29, 33], [P0, P1, P0, P1]);
+            let mut s = [0u64; 4];
+            for l in 0..4 {
+                let w = u64::from_le_bytes(a[l * 8..l * 8 + 8].try_into().unwrap());
+                s[l] = (init[l] ^ w).wrapping_mul(p[l]).rotate_left(rot[l]);
+            }
+            s
+        };
+        let mut x = [0x41u8; 64]; // tenant B's bytes
+        let mut y = [0x42u8; 64]; // attacker's bytes
+        x[32..].fill(0);
+        let (sx, sy) = (one_block(&x[..32]), one_block(&y[..32]));
+        for l in 0..4 {
+            let bx = u64::from_le_bytes(x[32 + l * 8..40 + l * 8].try_into().unwrap());
+            y[32 + l * 8..40 + l * 8].copy_from_slice(&(bx ^ sx[l] ^ sy[l]).to_le_bytes());
+        }
+        (x, y)
+    }
+
+    /// Regression: the legacy digest collided on attacker-built input, and
+    /// `intern` deduplicated by digest alone, so tenant B interning its
+    /// bytes got back (and the ACL widened to) the attacker's blob.
+    #[test]
+    fn legacy_digest_collides_and_cas_never_aliases_distinct_bytes() {
+        let (x, y) = legacy_collision();
+        assert_ne!(x, y);
+        assert_eq!(legacy_digest(&x), legacy_digest(&y), "pinned collision");
+        // The production digest separates them.
+        assert_ne!(CasDigest::of(&x), CasDigest::of(&y));
+        // Even under a forced digest collision, intern never aliases.
+        let (atk, vic) = (TenantId(1), TenantId(2));
+        let mut cas = SharedCasCache::new(1024);
+        let d = CasDigest(legacy_digest(&y));
+        let (_, a) = cas.intern_at(d, &y, Label::Private(atk)).unwrap();
+        assert_eq!(&a[..], &y[..]);
+        assert!(cas.intern_at(d, &x, Label::Public).is_none());
+        assert!(cas.intern_at(d, &x, Label::Private(vic)).is_none());
+        assert_eq!(cas.collisions(), 2);
+        // The attacker's blob stays private and unchanged.
+        assert!(cas.get(&d, Reader::Tenant(vic)).is_none());
+        assert_eq!(&cas.get(&d, Reader::Tenant(atk)).unwrap()[..], &y[..]);
+    }
+
+    #[test]
+    fn digest_is_sha256_and_chunking_agrees() {
+        // SHA-256("abc") = ba7816bf 8f01cfea ...
+        assert_eq!(
+            CasDigest::of(b"abc").0[0],
+            u64::from_le_bytes([0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea])
+        );
+        let v: alloc::vec::Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        assert_eq!(
+            CasDigest::of(&v),
+            CasDigest::of_chunks([&v[..7], &v[7..4096], &v[4096..]])
+        );
     }
 }
 

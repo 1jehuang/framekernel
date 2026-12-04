@@ -213,17 +213,40 @@ pub struct SnapImage {
     pub v2_regs: bool,
 }
 
+/// Store `data` under digest `d` in an image body table. An existing body
+/// is shared only if its bytes are identical (`cas_admit::same_bytes`): a
+/// digest match alone never aliases two pages. `false` on a collision.
+#[must_use]
+pub fn put_body(
+    bodies: &mut alloc::collections::BTreeMap<CasDigest, Vec<u8>>,
+    d: CasDigest,
+    data: &[u8],
+) -> bool {
+    match bodies.get(&d) {
+        Some(b) => crate::cas_admit::same_bytes(b, data),
+        None => {
+            bodies.insert(d, data.to_vec());
+            true
+        }
+    }
+}
+
 impl SnapImage {
-    /// Add page `vaddr` of process `proc` with contents `data` (dedupes).
-    pub fn push_page(&mut self, proc: usize, vaddr: u64, data: &[u8; PAGE]) {
+    /// Add page `vaddr` of process `proc` with contents `data` (dedupes
+    /// onto identical bytes only). `false`: digest collision, image refused.
+    #[must_use]
+    pub fn push_page(&mut self, proc: usize, vaddr: u64, data: &[u8; PAGE]) -> bool {
         let body = if data.iter().all(|&b| b == 0) {
             PageBody::Zero
         } else {
             let d = CasDigest::of(data);
-            self.bodies.entry(d).or_insert_with(|| data.to_vec());
+            if !put_body(&mut self.bodies, d, data) {
+                return false;
+            }
             PageBody::Data(d)
         };
         self.procs[proc].pages.push((vaddr, body));
+        true
     }
 
     /// Index of file `path` with contents `digest` in `files` (added once).
@@ -498,7 +521,7 @@ pub(crate) fn decode_page(
     Ok((va, body))
 }
 
-pub(crate) use crate::snapshot_reader::{records, ReadErr, Reader, SeqErr};
+pub(crate) use crate::snapshot_reader::{ReadErr, Reader, SeqErr, records};
 
 /// A [`records`] result as an image result. `Stall` cannot happen (every
 /// record is at least 8 bytes) and is reported as truncation.
@@ -556,10 +579,10 @@ mod tests {
             });
             let mut a = [0u8; PAGE];
             a[7] = 0xaa;
-            img.push_page(i, 0x40_0000, &a);
-            img.push_page(i, 0x40_1000, &[0; PAGE]);
+            assert!(img.push_page(i, 0x40_0000, &a));
+            assert!(img.push_page(i, 0x40_1000, &[0; PAGE]));
             a[8] = i as u8 + 1;
-            img.push_page(i, 0x7fff_0000, &a);
+            assert!(img.push_page(i, 0x7fff_0000, &a));
             let f = img.file_index("/bin/x", CasDigest::of(b"x"));
             img.procs[i].pages.push((
                 0x7fff_1000,

@@ -1599,19 +1599,13 @@ impl VfsState {
         let new = Self::normalize_path(cwd, new)?;
         let entry = match self.lookup_entry(&old) {
             Some(OverlayEntry::Dir(_)) => return Err(VfsError::NotPermitted),
-            Some(OverlayEntry::Whiteout) | None => return Err(VfsError::NotFound),
+            Some(OverlayEntry::Whiteout) | None => return Err(self.missing(&old)),
             Some(e) => e.clone(),
         };
         if self.lookup_entry(&new).is_some() {
             return Err(VfsError::AlreadyExists);
         }
-        if let Some(slash) = new.rfind('/') {
-            match self.lookup_entry(if slash == 0 { "/" } else { &new[..slash] }) {
-                Some(OverlayEntry::Dir(_)) => (),
-                None => return Err(VfsError::NotFound),
-                _ => return Err(VfsError::NotDir),
-            }
-        }
+        self.check_ancestors(&new)?;
         self.admit_name(&new)?;
         self.charges.insert(new.clone(), 0);
         self.overlay.insert(new.clone(), entry);
@@ -1670,6 +1664,26 @@ impl VfsState {
     /// Create a directory at `path` (0755, `mkdir -m` under umask 022).
     pub fn mkdir(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
         self.mkdir_mode(cwd, raw, 0o755)
+    }
+
+    /// Every proper ancestor of normalized `path` is a directory.
+    fn check_ancestors(&self, path: &str) -> Result<(), VfsError> {
+        for (slash, _) in path.match_indices('/').skip(1) {
+            match self.lookup_entry(&path[..slash]) {
+                Some(OverlayEntry::Dir(_)) => (),
+                Some(OverlayEntry::Whiteout) | None => return Err(VfsError::NotFound),
+                Some(_) => return Err(VfsError::NotDir),
+            }
+        }
+        Ok(())
+    }
+
+    /// Errno for a name that does not exist: ENOTDIR if an ancestor is
+    /// not a directory (Linux path walk), else ENOENT.
+    fn missing(&self, path: &str) -> VfsError {
+        self.check_ancestors(path)
+            .err()
+            .unwrap_or(VfsError::NotFound)
     }
 
     /// `mkdir(2)` with explicit permission bits (already umask-masked).
@@ -1947,6 +1961,12 @@ impl VfsState {
             Some(OverlayEntry::File(_, m) | OverlayEntry::Lazy(_, m)) => Some(*m),
             _ => None,
         };
+        // Creating a name: like Linux open(O_CREAT), every ancestor must be
+        // a directory (ENOENT / ENOTDIR). Without this a create under a
+        // missing or non-directory parent left an unreachable orphan name.
+        if old_mode.is_none() {
+            self.check_ancestors(&path)?;
+        }
         let mode = mode
             .or(old_mode)
             .unwrap_or_else(|| default_seed_mode(&data));
@@ -2069,7 +2089,7 @@ impl VfsState {
             return Err(VfsError::Busy);
         }
         match self.lookup_entry(&path) {
-            None => return Err(VfsError::NotFound),
+            None => return Err(self.missing(&path)),
             Some(OverlayEntry::Dir(_)) => (),
             _ => return Err(VfsError::NotDir),
         }
@@ -2113,7 +2133,7 @@ impl VfsState {
                 Ok(())
             }
             Some(OverlayEntry::Dir(_)) => Err(VfsError::IsDir),
-            Some(OverlayEntry::Whiteout) | None => Err(VfsError::NotFound),
+            Some(OverlayEntry::Whiteout) | None => Err(self.missing(&path)),
         }
     }
 
@@ -2321,16 +2341,15 @@ impl VfsState {
             let prev = Self::lookup_in_layer(base_ref, path);
             match entry {
                 OverlayEntry::File(buf, mode) => {
-                    let digest = buf.digest();
                     // A chmod alone is a change too (git tracks the x bit).
                     let unchanged = match prev {
                         Some(OverlayEntry::File(old, old_mode)) => {
-                            old_mode == mode && old.len() == buf.len() && old.digest() == digest
+                            old_mode == mode && (Arc::ptr_eq(old, buf) || old.same_content(buf))
                         }
                         Some(OverlayEntry::Lazy(old, old_mode)) => {
                             old_mode == mode
                                 && old.size == buf.len() as u64
-                                && crate::lazyfs::load(old).is_ok_and(|d| d.digest() == digest)
+                                && crate::lazyfs::load(old).is_ok_and(|d| d.same_content(buf))
                         }
                         _ => false,
                     };
@@ -2338,7 +2357,7 @@ impl VfsState {
                         diff.push(VfsDiffEntry {
                             path: path.to_string(),
                             kind: VfsChangeKind::FileModified {
-                                digest,
+                                digest: buf.digest(),
                                 size: buf.len(),
                                 mode: *mode,
                             },

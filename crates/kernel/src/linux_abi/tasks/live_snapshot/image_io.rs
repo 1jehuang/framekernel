@@ -512,7 +512,9 @@ fn fds_blob(
                         for x in d.0 {
                             table.extend(x.to_le_bytes());
                         }
-                        objs.bodies.entry(d).or_insert(pg);
+                        if !crate::snapshot_image::put_body(&mut objs.bodies, d, &pg) {
+                            return Err(-5); // EIO: digest collision
+                        }
                     }
                     objs.id(key, |o| {
                         o.extend(words(&[
@@ -978,13 +980,14 @@ fn shm_blob(snap: &LiveSnapshot, img: &mut SnapImage) -> Result<(Vec<u8>, Vec<Ve
                 .find(|(a, b, _)| *a == pi && *b == vi)
                 .map(|t| t.2.as_str());
             let (kind, x) = if let Some(o) = v.shm.as_ref() {
+                let mut clash = false;
                 let id = *ids.entry(Arc::as_ptr(o) as usize).or_insert_with(|| {
                     let mut table = Vec::new();
                     let mut n = 0u64;
                     o.for_each_page(|i, pg| {
                         let d = crate::cas::CasDigest::of(pg);
                         table.extend(words(&[i, d.0[0], d.0[1], d.0[2], d.0[3]]));
-                        img.bodies.entry(d).or_insert_with(|| pg.to_vec());
+                        clash |= !crate::snapshot_image::put_body(&mut img.bodies, d, pg);
                         n += 1;
                     });
                     objs.extend(words(&[n]));
@@ -992,6 +995,9 @@ fn shm_blob(snap: &LiveSnapshot, img: &mut SnapImage) -> Result<(Vec<u8>, Vec<Ve
                     nobj += 1;
                     nobj - 1
                 });
+                if clash {
+                    return Err(-5); // EIO: digest collision: never alias pages
+                }
                 (SHM_ANON, id)
             } else if let Some(key) = key {
                 // An unlinked file has no name to rebind to in another VFS.
@@ -1167,7 +1173,9 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
             by_file.push((*va, PageBody::File { file, off: *off }));
         }
         for (va, data) in &pages {
-            img.push_page(i, *va, data);
+            if !img.push_page(i, *va, data) {
+                return Err(-5); // EIO: digest collision: never alias pages
+            }
         }
         // Pages stay strictly increasing by vaddr.
         let pg = &mut img.procs[i].pages;
@@ -1179,7 +1187,9 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
         return Err(-ENOMEM);
     }
     for (d, b) in bodies {
-        img.bodies.entry(d).or_insert(b);
+        if !crate::snapshot_image::put_body(&mut img.bodies, d, &b) {
+            return Err(-5); // EIO: digest collision: never alias pages
+        }
     }
     img.procs[0].blobs.push(ob);
     img.procs[0].blobs.push(zombies_blob(&snap.zombies));
@@ -1606,6 +1616,56 @@ fn carve(vmas: &mut Vec<Vma>, start: u64, end: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hostile post-seal blobs: every per-blob parser of the import path
+    /// (registers, state, objects, orphan pages, shm, zombies) returns
+    /// `None` or a bounded value on arbitrary bytes and never panics, with
+    /// mostly-small words so the parsers get past their headers.
+    #[test]
+    fn fuzz_import_blob_parsers_never_panic() {
+        let mut x: u64 = 0x5eed_1234_abcd_0001;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut img = SnapImage::default();
+        let pg = [7u8; crate::snapshot_image::PAGE];
+        let d = crate::cas::CasDigest::of(&pg);
+        img.bodies.insert(d, pg.to_vec());
+        for iter in 0..20_000 {
+            let len = (next() % 600) as usize;
+            let mut b = alloc::vec![0u8; len];
+            for w in b.chunks_mut(8) {
+                let v = match next() % 4 {
+                    0 => next(),
+                    1 => next() % 4,
+                    2 => d.0[(next() % 4) as usize],
+                    _ => 1,
+                };
+                let n = w.len();
+                w.copy_from_slice(&v.to_le_bytes()[..n]);
+            }
+            let _ = regs_from_blob(&b, iter % 2 == 0);
+            let mut over = false;
+            let _ = objects_from_blob(&b, &img.bodies, (next() % 100_000) as usize, &mut over);
+            let _ = orphan_from_pages(&b, (next() % 20_000) as usize, &img.bodies);
+            let _ = shm_from_blob(&b, &img);
+            let _ = zombies_from_blob(&b, (next() % 8) as usize);
+        }
+    }
+
+    /// Image body tables dedup only onto identical bytes.
+    #[test]
+    fn image_body_dedup_never_aliases_distinct_pages() {
+        let mut bodies = BTreeMap::new();
+        let d = crate::cas::CasDigest([1, 2, 3, 4]);
+        assert!(crate::snapshot_image::put_body(&mut bodies, d, b"page-a"));
+        assert!(crate::snapshot_image::put_body(&mut bodies, d, b"page-a"));
+        assert!(!crate::snapshot_image::put_body(&mut bodies, d, b"page-b"));
+        assert_eq!(bodies[&d], b"page-a");
+    }
 
     /// The shm blob decoder accepts a well-formed table and rejects every
     /// forgery: unknown bodies, unsorted pages, unaligned or out-of-VMA

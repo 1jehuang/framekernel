@@ -7,6 +7,7 @@ pub mod arena;
 pub mod bench;
 pub mod caps;
 pub mod cas;
+pub mod cas_admit;
 pub mod clock;
 pub(crate) mod clock_resync;
 pub mod control_plane;
@@ -52,6 +53,8 @@ pub(crate) mod unix_keys;
 pub mod userns;
 pub mod vdso;
 pub mod vfs;
+#[cfg(test)]
+mod vfs_refine;
 
 #[cfg(fuzzing)]
 pub mod fuzz_api;

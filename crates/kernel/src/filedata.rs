@@ -173,6 +173,15 @@ impl FileData {
     }
 
     /// Frames backing this file (one per page).
+    /// Exact content equality, page by page (`cas_admit::same_bytes`).
+    /// Dedup and "unchanged" decisions use this, never a digest match.
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && self.page_count() == other.page_count()
+            && (0..self.page_count())
+                .all(|i| crate::cas_admit::same_bytes(self.page(i), other.page(i)))
+    }
+
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
