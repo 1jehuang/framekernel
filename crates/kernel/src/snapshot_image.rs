@@ -326,84 +326,14 @@ impl SnapImage {
                 return Err(ImageError::BadPage);
             }
         }
-        let nfiles = r.count(MAX_RECORDS)?;
-        let mut files: Vec<(String, CasDigest)> = Vec::with_capacity(nfiles.min(256));
-        for _ in 0..nfiles {
-            let path = core::str::from_utf8(r.bytes(MAX_PATH)?).map_err(|_| ImageError::BadUtf8)?;
-            if !path.starts_with('/') {
-                return Err(ImageError::Invalid);
-            }
-            files.push((String::from(path), r.digest()?));
-        }
+        let files = decode_files(&mut r)?;
         let nprocs = r.count(MAX_PROCS)?;
         let mut procs = Vec::with_capacity(nprocs);
         for i in 0..nprocs {
-            let parent = match r.u64()? {
-                u64::MAX => None,
-                x if (x as usize) < i => Some(x as u32),
-                _ => return Err(ImageError::BadTree),
-            };
-            if (parent.is_none()) != (i == 0) {
-                return Err(ImageError::BadTree);
-            }
-            let vpid = r.u64()? as i64;
-            let nblobs = r.count(MAX_RECORDS)?;
-            let mut blobs = Vec::with_capacity(nblobs.min(64));
-            for _ in 0..nblobs {
-                blobs.push(r.bytes(MAX_BLOB)?.to_vec());
-            }
-            let nvmas = r.count(MAX_RECORDS)?;
-            let mut vmas = Vec::with_capacity(nvmas.min(1024));
-            for _ in 0..nvmas {
-                let (start, end, flags) = (r.u64()?, r.u64()?, r.u64()?);
-                let file = match r.u8()? {
-                    0 => None,
-                    1 => {
-                        let path = core::str::from_utf8(r.bytes(MAX_PATH)?)
-                            .map_err(|_| ImageError::BadUtf8)?;
-                        Some((String::from(path), r.u64()?))
-                    }
-                    _ => return Err(ImageError::BadTag),
-                };
-                vmas.push(VmaRecord {
-                    start,
-                    end,
-                    flags,
-                    file,
-                });
-            }
-            let npages = r.count(MAX_PAGES)?;
-            let mut pages = Vec::with_capacity(npages.min(r.b.len() / 9));
-            let mut last: Option<u64> = None;
-            for _ in 0..npages {
-                let va = r.u64()?;
-                if va % PAGE as u64 != 0 || last.is_some_and(|l| va <= l) {
-                    return Err(ImageError::BadPage);
-                }
-                last = Some(va);
-                let body = match r.u8()? {
-                    0 => PageBody::Zero,
-                    1 => {
-                        let d = r.digest()?;
-                        if !bodies.contains_key(&d) {
-                            return Err(ImageError::BadPage);
-                        }
-                        PageBody::Data(d)
-                    }
-                    2 => {
-                        let (file, off) = (r.u64()?, r.u64()?);
-                        if file >= files.len() as u64 || off % PAGE as u64 != 0 {
-                            return Err(ImageError::BadPage);
-                        }
-                        PageBody::File {
-                            file: file as u32,
-                            off,
-                        }
-                    }
-                    _ => return Err(ImageError::BadTag),
-                };
-                pages.push((va, body));
-            }
+            let (parent, vpid) = decode_proc_header(&mut r, i)?;
+            let blobs = decode_blobs(&mut r)?;
+            let vmas = decode_vmas(&mut r)?;
+            let pages = decode_pages(&mut r, &bodies, files.len())?;
             procs.push(ProcImage {
                 parent,
                 vpid,
@@ -434,8 +364,146 @@ fn put_bytes(w: &mut Vec<u8>, b: &[u8]) {
     w.extend_from_slice(b);
 }
 
-struct Reader<'a> {
-    b: &'a [u8],
+/// Header of process record `i` (parent index < i, root only at 0).
+/// Kani: `prove_snapshot_proc_header_step`.
+pub(crate) fn decode_proc_header(
+    r: &mut Reader<'_>,
+    i: usize,
+) -> Result<(Option<u32>, i64), ImageError> {
+    let parent = match r.u64()? {
+        u64::MAX => None,
+        x if (x as usize) < i => Some(x as u32),
+        _ => return Err(ImageError::BadTree),
+    };
+    if (parent.is_none()) != (i == 0) {
+        return Err(ImageError::BadTree);
+    }
+    Ok((parent, r.u64()? as i64))
+}
+
+// Section decoders, split out of `SnapImage::decode` so each has its own
+// Kani harness (proofs.rs). Behaviour is identical to the inline code.
+
+pub(crate) fn decode_files(r: &mut Reader<'_>) -> Result<Vec<(String, CasDigest)>, ImageError> {
+    let nfiles = r.count(MAX_RECORDS)?;
+    let mut files: Vec<(String, CasDigest)> = Vec::with_capacity(nfiles.min(256));
+    for _ in 0..nfiles {
+        files.push(decode_file_entry(r)?);
+    }
+    Ok(files)
+}
+
+/// UTF-8 check for decoded paths. Kani step harnesses stub this with a
+/// nondeterministic Ok/Err (libcore's validator is a trust assumption, see
+/// P0-VERIFICATION); the unstubbed variants run under `--cfg rk_kani_long`.
+pub(crate) fn utf8(b: &[u8]) -> Result<&str, ImageError> {
+    core::str::from_utf8(b).map_err(|_| ImageError::BadUtf8)
+}
+
+/// One `files` record. Kani: `prove_snapshot_file_entry_step`.
+pub(crate) fn decode_file_entry(r: &mut Reader<'_>) -> Result<(String, CasDigest), ImageError> {
+    let path = utf8(r.bytes(MAX_PATH)?)?;
+    if !path.starts_with('/') {
+        return Err(ImageError::Invalid);
+    }
+    Ok((String::from(path), r.digest()?))
+}
+
+pub(crate) fn decode_blobs(r: &mut Reader<'_>) -> Result<Vec<Vec<u8>>, ImageError> {
+    let nblobs = r.count(MAX_RECORDS)?;
+    let mut blobs = Vec::with_capacity(nblobs.min(64));
+    for _ in 0..nblobs {
+        blobs.push(decode_blob(r)?);
+    }
+    Ok(blobs)
+}
+
+/// One blob record. Kani: `prove_snapshot_blob_step`.
+pub(crate) fn decode_blob(r: &mut Reader<'_>) -> Result<Vec<u8>, ImageError> {
+    Ok(r.bytes(MAX_BLOB)?.to_vec())
+}
+
+pub(crate) fn decode_vmas(r: &mut Reader<'_>) -> Result<Vec<VmaRecord>, ImageError> {
+    let nvmas = r.count(MAX_RECORDS)?;
+    let mut vmas = Vec::with_capacity(nvmas.min(1024));
+    for _ in 0..nvmas {
+        vmas.push(decode_vma(r)?);
+    }
+    Ok(vmas)
+}
+
+/// One VMA record. Kani: `prove_snapshot_vma_step`.
+pub(crate) fn decode_vma(r: &mut Reader<'_>) -> Result<VmaRecord, ImageError> {
+    let (start, end, flags) = (r.u64()?, r.u64()?, r.u64()?);
+    let file = match r.u8()? {
+        0 => None,
+        1 => {
+            let path = utf8(r.bytes(MAX_PATH)?)?;
+            Some((String::from(path), r.u64()?))
+        }
+        _ => return Err(ImageError::BadTag),
+    };
+    Ok(VmaRecord {
+        start,
+        end,
+        flags,
+        file,
+    })
+}
+
+pub(crate) fn decode_pages(
+    r: &mut Reader<'_>,
+    bodies: &BTreeMap<CasDigest, Vec<u8>>,
+    nfiles: usize,
+) -> Result<Vec<(u64, PageBody)>, ImageError> {
+    let npages = r.count(MAX_PAGES)?;
+    let mut pages = Vec::with_capacity(npages.min(r.b.len() / 9));
+    let mut last: Option<u64> = None;
+    for _ in 0..npages {
+        pages.push(decode_page(r, &mut last, bodies, nfiles)?);
+    }
+    Ok(pages)
+}
+
+/// One page record; `last` is the previous VA (strictly increasing).
+/// Kani: `prove_snapshot_page_step`.
+pub(crate) fn decode_page(
+    r: &mut Reader<'_>,
+    last: &mut Option<u64>,
+    bodies: &BTreeMap<CasDigest, Vec<u8>>,
+    nfiles: usize,
+) -> Result<(u64, PageBody), ImageError> {
+    let va = r.u64()?;
+    if va % PAGE as u64 != 0 || last.is_some_and(|l| va <= l) {
+        return Err(ImageError::BadPage);
+    }
+    *last = Some(va);
+    let body = match r.u8()? {
+        0 => PageBody::Zero,
+        1 => {
+            let d = r.digest()?;
+            if !bodies.contains_key(&d) {
+                return Err(ImageError::BadPage);
+            }
+            PageBody::Data(d)
+        }
+        2 => {
+            let (file, off) = (r.u64()?, r.u64()?);
+            if file >= nfiles as u64 || off % PAGE as u64 != 0 {
+                return Err(ImageError::BadPage);
+            }
+            PageBody::File {
+                file: file as u32,
+                off,
+            }
+        }
+        _ => return Err(ImageError::BadTag),
+    };
+    Ok((va, body))
+}
+
+pub(crate) struct Reader<'a> {
+    pub(crate) b: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
@@ -456,7 +524,7 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(a))
     }
     /// A count bounded by `max` (and by the bytes left, at >= 1 byte each).
-    fn count(&mut self, max: usize) -> Result<usize, ImageError> {
+    pub(crate) fn count(&mut self, max: usize) -> Result<usize, ImageError> {
         let n = self.u64()?;
         if n > max as u64 {
             return Err(ImageError::TooLarge);

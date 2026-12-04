@@ -41,6 +41,7 @@ mod kani_proofs {
     /// a decoded image never has more processes, VMAs or pages than input bytes.
     /// (Page bodies need >= 4128 bytes, so the body loop is excluded at this
     /// size; its bounds are the same `count`/`take` primitives exercised here.)
+    #[cfg(rk_kani_long)]
     fn snapshot_decode_check(magic: &[u8; 8]) {
         use crate::snapshot_image::SnapImage;
         let mut b: [u8; 40] = kani::any();
@@ -57,16 +58,144 @@ mod kani_proofs {
         }
     }
 
+    // Superseded by the step harnesses below (>100 min / OOM at 64 GiB);
+    // run only with RUSTFLAGS="--cfg rk_kani_long".
+    #[cfg(rk_kani_long)]
     #[kani::proof]
     #[kani::unwind(42)]
     fn prove_snapshot_decode_v3_panic_free_and_bounded() {
         snapshot_decode_check(b"RKSNAP\0\x03");
     }
 
+    // Superseded by the step harnesses below (>100 min / OOM at 64 GiB);
+    // run only with RUSTFLAGS="--cfg rk_kani_long".
+    #[cfg(rk_kani_long)]
     #[kani::proof]
     #[kani::unwind(42)]
     fn prove_snapshot_decode_v2_panic_free_and_bounded() {
         snapshot_decode_check(b"RKSNAP\0\x02");
+    }
+
+    // Per-iteration induction for `SnapImage::decode` (P0-VERIFICATION,
+    // "Snapshot decode by induction"). Each harness runs the production
+    // loop-body fn on an arbitrary reader of up to 40 bytes: no panic, and
+    // on Ok it consumed at least one byte. With `count` <= remaining bytes,
+    // every section yields <= len records for any input length.
+    use crate::snapshot_image::{self as si, Reader};
+
+    /// Sound over-approximation of `snapshot_image::utf8` for the properties
+    /// proved here (no panic, bytes consumed): may fail on any input, and on
+    /// success returns a str that starts with '/' iff the input does.
+    fn utf8_stub(b: &[u8]) -> Result<&str, crate::snapshot_image::ImageError> {
+        if kani::any() {
+            Err(crate::snapshot_image::ImageError::BadUtf8)
+        } else if b.first() == Some(&b'/') {
+            Ok("/")
+        } else {
+            Ok("")
+        }
+    }
+
+    fn any_reader_bytes() -> ([u8; 40], usize) {
+        let b: [u8; 40] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= b.len());
+        (b, len)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_snapshot_count_le_remaining() {
+        let (b, len) = any_reader_bytes();
+        let max: usize = kani::any();
+        let mut r = Reader { b: &b[..len] };
+        if let Ok(n) = r.count(max) {
+            assert!(n <= max && n <= r.b.len() && r.b.len() + 8 == len);
+        }
+    }
+
+    fn file_entry_step_check() {
+        let (b, len) = any_reader_bytes();
+        let mut r = Reader { b: &b[..len] };
+        if si::decode_file_entry(&mut r).is_ok() {
+            assert!(r.b.len() < len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(42)]
+    #[kani::stub(crate::snapshot_image::utf8, utf8_stub)]
+    fn prove_snapshot_file_entry_step() {
+        file_entry_step_check();
+    }
+
+    /// Same as above with libcore's real UTF-8 validator (hours of CBMC).
+    #[cfg(rk_kani_long)]
+    #[kani::proof]
+    #[kani::unwind(42)]
+    fn prove_snapshot_file_entry_step_unstubbed() {
+        file_entry_step_check();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(42)]
+    fn prove_snapshot_blob_step() {
+        let (b, len) = any_reader_bytes();
+        let mut r = Reader { b: &b[..len] };
+        if let Ok(v) = si::decode_blob(&mut r) {
+            assert!(r.b.len() < len && v.len() < len);
+        }
+    }
+
+    fn vma_step_check() {
+        let (b, len) = any_reader_bytes();
+        let mut r = Reader { b: &b[..len] };
+        if si::decode_vma(&mut r).is_ok() {
+            assert!(r.b.len() < len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(42)]
+    #[kani::stub(crate::snapshot_image::utf8, utf8_stub)]
+    fn prove_snapshot_vma_step() {
+        vma_step_check();
+    }
+
+    /// Same as above with libcore's real UTF-8 validator (hours of CBMC).
+    #[cfg(rk_kani_long)]
+    #[kani::proof]
+    #[kani::unwind(42)]
+    fn prove_snapshot_vma_step_unstubbed() {
+        vma_step_check();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_snapshot_page_step() {
+        let (b, len) = any_reader_bytes();
+        let mut r = Reader { b: &b[..len] };
+        let prev: Option<u64> = kani::any();
+        let mut last = prev;
+        let nfiles: usize = kani::any();
+        let bodies = alloc::collections::BTreeMap::new();
+        if let Ok((va, _)) = si::decode_page(&mut r, &mut last, &bodies, nfiles) {
+            assert!(r.b.len() < len && last == Some(va));
+            assert!(prev.is_none_or(|p| va > p));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_snapshot_proc_header_step() {
+        let (b, len) = any_reader_bytes();
+        let i: usize = kani::any();
+        let mut r = Reader { b: &b[..len] };
+        if let Ok((parent, _)) = si::decode_proc_header(&mut r, i) {
+            assert!(r.b.len() < len);
+            assert!(parent.is_none() == (i == 0));
+            assert!(parent.is_none_or(|p| (p as usize) < i));
+        }
     }
 
     /// Proof: `snapshot_seal::open` rejects every input too short to hold a

@@ -64,7 +64,8 @@ echo "=== [3/6] Running Kani (justrust verify: hosted by default, memory-capped 
 "${KANI[@]}" -p hal --lib --output-format terse --jobs "${KANI_JOBS:-16}"
 
 echo "=== [4/6] Running Kani (justrust verify: hosted by default, memory-capped jobs) on crates/kernel ==="
-"${KANI[@]}" -p kernel --lib --output-format terse --jobs "${KANI_JOBS:-16}"
+# -Z stubbing: snapshot decode step harnesses stub libcore UTF-8 validation.
+"${KANI[@]}" -p kernel --lib --output-format terse -Z stubbing --jobs "${KANI_JOBS:-16}"
 
 echo "=== [5/6] x86-TSO litmus tests for the TLB shootdown protocol (herd7) ==="
 ./scripts/run-litmus.sh

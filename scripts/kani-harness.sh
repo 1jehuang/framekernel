@@ -5,4 +5,4 @@ set -euo pipefail
 crate=$1; shift
 args=()
 for h in "$@"; do args+=(--harness "$h"); done
-cargo kani -p "$crate" --lib --output-format terse "${args[@]}"
+cargo kani -p "$crate" --lib --output-format terse -Z stubbing "${args[@]}"

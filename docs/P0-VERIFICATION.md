@@ -1369,8 +1369,17 @@ Kani results:
 | f6287f1 | iommu `prove_device_mapping_confined_to_domain` | pass | 127 s |
 | f6287f1 | `prove_ledger_exclusive` | pass | 9 s |
 | (this pass) | `dmar::prove_dmar_parser_panic_free_and_bounded` | pass | 571 s |
-| 130993e | kernel `prove_snapshot_decode_panic_free_and_bounded` | see the gate log | |
-| 130993e | kernel `prove_snapshot_seal_open_rejects_short` | see the gate log | |
+| 130993e | kernel `prove_snapshot_decode_panic_free_and_bounded` (whole image, 40 B, unwind 42) | superseded: >45 min combined, then split v3/v2 >100 min; OOM per section at 64 GiB. Replaced by the induction below; kept under `--cfg rk_kani_long` | |
+| 0f27172 | kernel `prove_snapshot_seal_open_rejects_short` | pass | 6 s |
+| e8f5205 | hal `boot::prove_mem_quota_parse_sound` | pass | 0.3 s |
+| (this commit) | kernel `prove_snapshot_count_le_remaining` (40 B reader, arbitrary `max`, unwind 10) | pass | 0.5 s |
+| (this commit) | kernel `prove_snapshot_proc_header_step` (40 B, unwind 10) | pass | 0.9 s |
+| (this commit) | kernel `prove_snapshot_file_entry_step` (40 B, unwind 42, `utf8` stubbed) | pass | 3.7 s |
+| (this commit) | kernel `prove_snapshot_blob_step` (40 B, unwind 42) | pass | 1.4 s |
+| (this commit) | kernel `prove_snapshot_vma_step` (40 B, unwind 42, `utf8` stubbed) | pass | 4.7 s |
+| (this commit) | kernel `prove_snapshot_page_step` (40 B, unwind 10, arbitrary previous VA and `nfiles`) | pass | 4.1 s |
+
+Step harness job: 20261204T000049-jeremy-36943-14832 (7/7 pass, incl. `prove_snapshot_seal_open_rejects_short` 9 s), code-identical to this commit.
 
 The three iommu harnesses passed at unchanged bounds once f6287f1 replaced the ledger's `copy_within` with element loops.
 
@@ -1379,6 +1388,41 @@ The three iommu harnesses passed at unchanged bounds once f6287f1 replaced the l
 - Correctness is trusted to the crates and checked by known-answer host tests: `sha256_known_answers` (FIPS 180 vectors plus streaming), and `hmac_rfc4231_case2_style_key` and `hmac_rfc4231_case1_and_format_stable` (RFC 4231 cases 1 and 2, key zero-padded to 32 bytes).
 - The golden layout check shows the wire format is byte-identical, so the format version is not bumped. `seal_rejects_tamper_and_other_tenants` (every bit flip, every truncation, wrong tenant) also passes. All 5 host tests pass, and the uefi `run-qemu.sh` passes (cloud job 20261203T155420).
 - Kani proves only the length/parse path of `open` (`prove_snapshot_seal_open_rejects_short`, pass in 6 s). A Kani round trip through the hash exceeded 50 min on 64 GiB, so tenant binding is host-tested only.
+
+**Snapshot decode by induction (`SnapImage::decode`).** Whole-image harnesses
+do not finish (symbolic-length copies inside loops), so the proof is split
+over the production loop bodies, which `decode` calls directly
+(`snapshot_image.rs`: `decode_proc_header`, `decode_file_entry`, `decode_blob`,
+`decode_vma`, `decode_page`; no harness-only copies). Each step harness runs
+one body on an arbitrary reader of up to 40 bytes:
+- `prove_snapshot_count_le_remaining`: `Reader::count(max)` returns `n` only
+  if `n <= max` and `n <=` bytes left after the 8-byte count.
+- `prove_snapshot_{proc_header,file_entry,blob,vma,page}_step`: the body
+  never panics, and on `Ok` consumes at least one byte (blob: copies fewer
+  bytes than it consumed; page: VA strictly above the previous one; proc
+  header: parent index `< i`, root only at `i == 0`).
+
+Argument, for any input length `L`: every section loop is
+`n = count(..)?; for _ in 0..n { push(step(r)?) }`. By the count harness
+`n <=` remaining bytes `<= L`, so each section pushes at most `L` records, and
+`with_capacity` is bounded by `min(n, const)`. Each step either returns `Err`
+(propagated by `?`, ending decode with no panic) or strictly shrinks the
+reader, so the loop cannot panic and the total records across all sections
+are `<= L`. The remaining glue (magic/version check, `mono_ns`, trailing-byte
+check, `Vec::push`, `BTreeMap::insert`) is straight-line safe Rust over
+these results. Not covered by Kani: the page-body loop (needs >= 4128 bytes
+and hashes each page with `CasDigest::of`; covered by the host tests
+`every_truncation_and_trailing_byte_is_an_error` and
+`corruption_is_detected_without_panicking`).
+
+**Trust assumption (libcore UTF-8):** the `file_entry` and `vma` step harnesses
+stub `snapshot_image::utf8` (a one-line wrapper over `core::str::from_utf8`)
+with a nondeterministic `Ok`/`Err` whose result starts with `/` iff the input
+does. This over-approximates the validator for the properties proved, so
+libcore's UTF-8 validator is trusted. The unstubbed variants
+(`*_step_unstubbed`) and the whole-image v3/v2 harnesses are long-running jobs
+(`RUSTFLAGS="--cfg rk_kani_long"`); `vma_step` unstubbed did not finish in
+2 h at 64 GiB (no verdict).
 
 **Infra note:** on the 30 GiB cloud runner, `RK_IMAGE=rk-kani` fails its docker build (rc 98). All of these runs used `--mem64`.
 
