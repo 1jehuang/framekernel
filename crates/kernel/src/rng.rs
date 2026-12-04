@@ -12,6 +12,9 @@
 //! checks the construction rules and `proofs::prove_rng_fork_and_thaw_reseed`
 //! (Kani) that both copy paths advance the epoch and change the state.
 
+#[path = "rng_core.rs"]
+pub(crate) mod rng_core;
+
 #[derive(Debug)]
 pub struct SandboxRng {
     state: [u64; 4],
@@ -57,23 +60,19 @@ impl SandboxRng {
     /// Mandatory re-seed on snapshot fork / restore.
     pub fn reseed_on_fork(&mut self) {
         self.fork_epoch = self.fork_epoch.wrapping_add(1);
-        for slot in &mut self.state {
-            *slot ^= hal::rng::hardware_entropy_u64().wrapping_add(self.fork_epoch);
-        }
+        let e = [
+            hal::rng::hardware_entropy_u64(),
+            hal::rng::hardware_entropy_u64(),
+            hal::rng::hardware_entropy_u64(),
+            hal::rng::hardware_entropy_u64(),
+        ];
+        rng_core::reseed_mix(&mut self.state, e, self.fork_epoch);
         let _ = self.next_u64();
     }
 
     /// Generate 64 bits of pseudorandom output (xoshiro256** core).
     pub fn next_u64(&mut self) -> u64 {
-        let result = self.state[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
-        let t = self.state[1] << 17;
-        self.state[2] ^= self.state[0];
-        self.state[3] ^= self.state[1];
-        self.state[1] ^= self.state[2];
-        self.state[0] ^= self.state[3];
-        self.state[2] ^= t;
-        self.state[3] = self.state[3].rotate_left(45);
-        result
+        rng_core::step(&mut self.state)
     }
 
     /// Fill `buf` with random bytes (backs Linux `getrandom(2)`).
