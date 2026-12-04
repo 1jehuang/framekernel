@@ -27,7 +27,8 @@ ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\n%s\n%s\n' \
       rk_unaware_linux_only linuxRef_cost rk_quota_bounds_aware; do echo "#print axioms FormLang.RustLink.$t"; done)" \
   "$(for t in linuxRunM_eff restore_owner_only budgetCharge_ok budgetCharge_err_unchanged casMap_acl \
       casMap_budget drain_ok unmapDeferred_defers_only_safe snapshot_ok mmapPopulate_alloc_fail \
-      linuxRunM_matches_mirror restore_matches_mirror unmapDeferred_matches_mirror; do
+      linuxRunM_matches_mirror restore_matches_mirror unmapDeferred_matches_mirror \
+      addThread_ok becomeAware_ok call_total drain_total snapshot_total casMap_cost rk_cShare_extracted rk_cSnap_extracted addC_eq_release; do
       echo "#print axioms FormLang.RustLink2.$t"; done)" \
   | lake env lean --stdin 2>&1)
 if grep -Eq 'sorryAx|error' <<<"$ax"; then echo "$ax"; echo "[lean-link] FAIL: sorry/error"; exit 1; fi

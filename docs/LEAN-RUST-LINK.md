@@ -92,9 +92,13 @@ The SHA pins are gone (`PINS = {}`) because no fn is mirrored by hand anymore.
 
 The gate now runs 9 mutants: 7 are killed by the proofs and 2 are rejected by the extractor.
 
+Phase 2b adds the following, all proven from the extracted code:
+
+- `addThread_ok` / `becomeAware_ok`: the thread census and its u32 bound. They preserve the invariant `Inv`: while an unaware thread exists, no flush is pending.
+- `call_total` / `drain_total` / `snapshot_total`: under explicit no-overflow bounds the ops return Ok, with no panic and no errno.
+- `casMap_cost`, `rk_cShare_extracted` and `rk_cSnap_extracted`: the cost constants of the Tenancy instance `rk` are the costs of the extracted ops. `lcode` is proven equal by `linuxRunM_matches_mirror`.
+- `addC_eq_release`: every Ok result of checked arithmetic equals the wrapping release result. So the Ok-run theorems also hold for release builds on the same inputs, and the `*_total` bounds characterise those inputs.
+
 Not yet linked:
-- Totality: Ok under explicit no-overflow bounds is not proven.
-- `add_thread` and `become_aware` invariants.
-- The `KernelSt` revocation fields beyond `check`.
-- Release-build wrapping: the theorems assume overflow checks.
-- The Tenancy `rk` instance still uses the phase-1 mirrors. They are now proven equal to the extracted code for cost and guards, but they have not been substituted.
+- `rk.lcode` is still the phase-1 `Prog` term, which is proven cost-equal to the extracted op rather than replaced by it. Replacing it needs an `M` to `Prog` embedding.
+- Release builds on inputs that actually overflow are out of scope.
