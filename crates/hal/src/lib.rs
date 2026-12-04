@@ -35,6 +35,7 @@ pub mod context;
 pub mod coresched;
 pub mod cost;
 pub mod cowref;
+pub mod cowref_step;
 pub mod debugreg;
 pub mod dma_ledger;
 pub mod dmaguard;

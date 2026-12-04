@@ -11,9 +11,8 @@
 
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-const PAGE: u64 = 4096;
 /// Extra-sharer ceiling; `share` refuses beyond it.
-pub const MAX_EXTRA: u32 = u32::MAX - 1;
+pub const MAX_EXTRA: u32 = crate::cowref_step::MAX_EXTRA;
 
 /// Result of dropping one mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,10 +27,11 @@ pub enum Put {
 fn share_in(c: &AtomicU32) -> bool {
     let mut cur = c.load(Ordering::Acquire);
     loop {
-        if cur >= MAX_EXTRA {
+        // Step value: Verus `cowref_step::share_step` (never wraps).
+        let Some(next) = crate::cowref_step::share_step(cur) else {
             return false;
-        }
-        match c.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+        };
+        match c.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return true,
             Err(now) => cur = now,
         }
@@ -42,10 +42,11 @@ fn share_in(c: &AtomicU32) -> bool {
 fn put_in(c: &AtomicU32) -> Put {
     let mut cur = c.load(Ordering::Acquire);
     loop {
-        if cur == 0 {
+        // Step value: Verus `cowref_step::put_step` (Last exactly at 0).
+        let Some(next) = crate::cowref_step::put_step(cur) else {
             return Put::Last;
-        }
-        match c.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+        };
+        match c.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return Put::Shared,
             Err(now) => cur = now,
         }
@@ -88,8 +89,9 @@ fn slot(addr: u64) -> Option<&'static AtomicU32> {
     // (LEN stored with Release after TABLE, read here with Acquire), so the
     // slice is valid, only accessed atomically, and lives forever.
     let t = unsafe { core::slice::from_raw_parts(p, n) };
-    let idx = addr.checked_sub(BASE.load(Ordering::Relaxed))? / PAGE;
-    t.get(idx as usize)
+    // In bounds by construction: Verus `cowref_step::slot_index`.
+    let idx = crate::cowref_step::slot_index(addr, BASE.load(Ordering::Relaxed), n)?;
+    t.get(idx)
 }
 
 /// Add a mapping of `addr` (fork alias). False: not shareable, copy instead.
