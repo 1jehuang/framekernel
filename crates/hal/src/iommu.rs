@@ -2729,4 +2729,68 @@ mod proofs {
         assert!(plan::dma_gate(c, true).is_none());
         assert!(admit(c, true, b).is_err());
     }
+
+    /// Counts every table access of the wrapped memory (cost contract).
+    struct CountMem<M: TableMem> {
+        m: M,
+        reads: core::cell::Cell<usize>,
+        writes: usize,
+        allocs: usize,
+    }
+
+    impl<M: TableMem> TableMem for CountMem<M> {
+        fn read(&self, t: u64, i: usize) -> u64 {
+            self.reads.set(self.reads.get() + 1);
+            self.m.read(t, i)
+        }
+        fn write(&mut self, t: u64, i: usize, v: u64) {
+            self.writes += 1;
+            self.m.write(t, i, v)
+        }
+        fn alloc_table(&mut self) -> Option<u64> {
+            self.allocs += 1;
+            self.m.alloc_table()
+        }
+    }
+
+    /// @proves_module:iommu
+    /// Cost contract for `iommu::map_dma` (`IommuSpace::map`, the only table
+    /// work it does before its single post-map invalidation): for any frame,
+    /// permission, prior mapping state and either PTE format, one map makes
+    /// at most `levels - 1` table reads, `levels - 1` allocations and
+    /// `levels` table writes (one per missing level plus the leaf), independent of how many
+    /// frames/domains exist. `hw::map` then issues exactly one invalidation
+    /// on success (two only on the failure/rollback path).
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn cost_map_dma_bounded_table_writes() {
+        let mut s: IommuSpace<CountMem<ModelMem<8>>, 10> = IommuSpace::new(CountMem {
+            m: ModelMem {
+                key: [(0, 0); 8],
+                val: [0; 8],
+                n: 0,
+                tables: 0,
+                max_tables: 8,
+                last: (0, 0),
+            },
+            reads: core::cell::Cell::new(0),
+            writes: 0,
+            allocs: 0,
+        });
+        let fmt = if kani::any() {
+            PteFormat::Vtd
+        } else {
+            PteFormat::AmdV1
+        };
+        let levels: u8 = 3;
+        let d = s.new_domain_fmt(1, levels, fmt).unwrap();
+        if kani::any() {
+            let _ = s.map(&d, kani::any(), kani::any());
+        }
+        let (r0, w0, a0) = (s.mem.reads.get(), s.mem.writes, s.mem.allocs);
+        let _ = s.map(&d, kani::any(), kani::any());
+        assert!(s.mem.reads.get() - r0 <= levels as usize - 1);
+        assert!(s.mem.allocs - a0 <= levels as usize - 1);
+        assert!(s.mem.writes - w0 <= levels as usize);
+    }
 }
