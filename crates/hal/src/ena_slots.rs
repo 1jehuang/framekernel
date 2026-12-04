@@ -112,3 +112,63 @@ pub proof fn lemma_buf_index_bounded(id: usize)
 {
 }
 }
+
+/// Device-ownership bit for ring slot `id` (`id < ENA_RING_DEPTH`): word index
+/// and mask into a `[u64; ENA_RING_DEPTH / 64]` map.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires id < ENA_RING_DEPTH,
+    ensures r.0 < ENA_RING_DEPTH / 64, r.1 != 0,
+))]
+pub const fn owned_bit(id: usize) -> (usize, u64) {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let s = (id % 64) as u64;
+        assert(s < 64);
+        assert((1u64 << s) != 0) by (bit_vector) requires s < 64;
+    }
+    (id / 64, 1u64 << (id % 64) as u64)
+}
+
+/// Distrust gate for one ENA RX completion. Accepts `Some(len)` only for a
+/// single-descriptor frame whose `req_id` is in the ring and currently owned
+/// by the device (posted, not yet completed, so no double completion), with a
+/// length that is non-zero and fits both the posted buffer and `cap`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r matches Some(n) ==> first && last && owned && (id as usize) < ENA_RING_DEPTH
+            && 0 < n && n <= BUF_SIZE && n <= cap && n == len as usize,
+))]
+pub const fn rx_accept(
+    first: bool,
+    last: bool,
+    id: u16,
+    len: u16,
+    cap: usize,
+    owned: bool,
+) -> Option<usize> {
+    let n = len as usize;
+    if first
+        && last
+        && owned
+        && (id as usize) < ENA_RING_DEPTH
+        && n > 0
+        && n <= BUF_SIZE
+        && n <= cap
+    {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// Distrust gate for one ENA TX completion: `req_id` must name an in-ring
+/// slot the device currently owns (in flight, not yet completed).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r ==> owned && (id as usize) < ENA_RING_DEPTH,
+))]
+pub const fn tx_accept(id: u16, owned: bool) -> bool {
+    owned && (id as usize) < ENA_RING_DEPTH
+}
