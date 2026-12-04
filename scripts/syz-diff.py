@@ -102,8 +102,29 @@ def main():
         if len(rows) == before:
             match += 1
     extra = sorted(set(rk) - set(lx))
+    # Per-syscall success on each kernel over the same programs: low on both
+    # means the generator builds bad args; low only on rk means rk rejects
+    # valid ones.
+    cov = {}
+    for name in lx:
+        names = call_names(progs_dir, name)
+        for side, P in (('rk', rk.get(name)), ('lx', lx[name])):
+            if not P:
+                continue
+            for c, err in P['calls'].items():
+                if c < len(names):
+                    base = names[c].split('$')[0]
+                    t = cov.setdefault(base, {'rk': [0, 0], 'lx': [0, 0]})[side]
+                    t[0] += err == 0
+                    t[1] += 1
+    cov_out = ['', '| syscall | rk ok/n | Linux ok/n |', '|---|---|---|']
+    for k in sorted(cov):
+        r, l = cov[k]['rk'], cov[k]['lx']
+        cov_out.append('| %s | %d/%d | %d/%d |' % (k, r[0], r[1], l[0], l[1]))
     out = ['| program | call | syscall/kind | rust-kernel | Linux |', '|---|---|---|---|---|']
     out += ['| %s |' % ' | '.join(r) for r in rows]
+    out.append('')
+    out += cov_out
     out.append('')
     progs = len(lx)
     out.append('DIFF summary programs=%d match=%d mismatch=%d rk_missing=%d rk_only=%d'

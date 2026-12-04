@@ -50,6 +50,15 @@ while read -r v _; do [[ -z "$v" || "$v" == \#* ]] || ENABLED+=("$v"); done < "$
 # matches all of them), keeping the generic ones listed in variants.txt.
 for n in $NOVARIANT; do grep -ohE "^$n[\$][A-Za-z0-9_]+" "$S"/sys/linux/*.txt || true; done | sort -u \
   | grep -vxF -f <(grep -v '^#' "$ROOT/fuzz/syzkaller/variants.txt") > "$OUT/disable.txt" || true
+# Socket calls: keep only `$` variants for the families rust-kernel implements
+# (AF_UNIX, AF_INET TCP/UDP, generic SOL_SOCKET). syzkaller's ~1000 netlink,
+# inet6, sctp, bt, can... variants otherwise make setsockopt/getsockopt/
+# sendmsg ~0% successful on rk *and* Linux (diff-linux.sh coverage table),
+# because the fds they need come from sockets neither kernel creates here.
+SOCKCALLS="socket socketpair setsockopt getsockopt bind connect listen accept accept4 sendto sendmsg sendmmsg recvfrom recvmsg recvmmsg getsockname getpeername shutdown"
+KEEP='^[a-z0-9_]+[$]((unix|tcp|udp|sock|inet_tcp|inet_udp|inet_int|inet_buf|inet_opts|inet_mreq|inet_group|inet_msfilter|inet_IP|auto_SO|auto_IP|auto_TCP|auto_UDP)([_A-Z]|$)|inet$|auto$)'
+for n in $SOCKCALLS; do grep -ohE "^$n[\$][A-Za-z0-9_]+" "$S"/sys/linux/*.txt || true; done | sort -u \
+  | grep -vE "$KEEP" >> "$OUT/disable.txt" || true
 EN=$(IFS=,; echo "${ENABLED[*]}")
 echo "$EN" | tr , '\n' > "$OUT/enable-resolved.txt"
 echo "syz-gen: ${#ENABLED[@]} enable patterns, $COUNT programs from seed $SEED0, len $LEN"

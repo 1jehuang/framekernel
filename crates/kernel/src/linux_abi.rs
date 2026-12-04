@@ -1103,7 +1103,12 @@ impl ProcessContext {
 
     /// [`Self::inherit_fds`]; `force` charges without the limit check
     /// (kernel-held snapshot templates, see `live_snapshot::capture`).
-    pub(crate) fn inherit_fds_with(&mut self, parent: &Self, exec: bool, force: bool) -> Result<(), i64> {
+    pub(crate) fn inherit_fds_with(
+        &mut self,
+        parent: &Self,
+        exec: bool,
+        force: bool,
+    ) -> Result<(), i64> {
         let mut ce = parent.fd_cloexec;
         let fds = parent
             .fds
@@ -2895,14 +2900,6 @@ impl ProcessContext {
         let Some(rounded_len) = len.checked_add(PAGE_SIZE - 1).map(|n| n & !(PAGE_SIZE - 1)) else {
             return -ENOMEM;
         };
-        // Linux (`file_mmap_ok`): a file mapping whose end offset passes the
-        // largest file offset (`MAX_LFS_FILESIZE`) is -EOVERFLOW. Byte
-        // offsets past it also overflowed the fault path's arithmetic.
-        if flags & MAP_ANONYMOUS == 0
-            && off.checked_add(rounded_len).is_none_or(|e| e > i64::MAX as u64)
-        {
-            return -EOVERFLOW;
-        }
         if let Err(e) = argcheck::mmap_type(flags) {
             return e;
         }
@@ -3505,6 +3502,14 @@ impl ProcessContext {
                     Err(e) => e,
                 }
             }
+            // ARCH_SHSTK_LOCK: Linux records the locked feature bits before
+            // any CPU-support check and always succeeds.
+            0x5004 => 0,
+            // ARCH_SHSTK_STATUS: no shadow-stack features enabled.
+            0x5005 => match self.copy_out(addr, &0u64.to_le_bytes()) {
+                Ok(()) => 0,
+                Err(e) => e,
+            },
             _ => -EINVAL,
         }
     }
@@ -4356,10 +4361,54 @@ impl ProcessContext {
             },
             // F_GETLK / F_SETLK / F_SETLKW: POSIX record locks.
             5..=7 => self.fcntl_lock(fd, cmd, arg),
-            // Accepted no-ops: owner/signal (8-11, 15, 16),
-            // OFD locks (36-38), leases/notify (1024-1026), pipe resize (1031),
+            // F_SETSIG: 0 (default SIGIO) or a valid signal number.
+            10 => {
+                if arg > 64 {
+                    -EINVAL
+                } else {
+                    0
+                }
+            }
+            // F_SETOWN_EX: struct f_owner_ex { int type; pid_t pid; },
+            // type F_OWNER_TID(0)/PID(1)/PGRP(2).
+            15 => {
+                let mut b = [0u8; 8];
+                if let Err(e) = self.copy_in(arg, &mut b) {
+                    return e;
+                }
+                if u32::from_le_bytes(b[0..4].try_into().unwrap()) > 2 {
+                    return -EINVAL;
+                }
+                0
+            }
+            // F_GETOWN_EX: no owner set: { F_OWNER_PID, 0 }.
+            16 => match self.copy_out(arg, &[1, 0, 0, 0, 0, 0, 0, 0]) {
+                Ok(()) => 0,
+                Err(e) => e,
+            },
+            // F_GETOWNER_UIDS: { uid, euid } of the owner (none: 0, 0).
+            17 => match self.copy_out(arg, &[0u8; 8]) {
+                Ok(()) => 0,
+                Err(e) => e,
+            },
+            // F_SETLEASE: regular files only; F_RDLCK needs a read-only
+            // open (EAGAIN otherwise), F_WRLCK/F_UNLCK are accepted.
+            1024 => {
+                let Some(FdEntry::File { writable, .. }) = self.fds[fd].as_ref() else {
+                    return -EINVAL;
+                };
+                match arg {
+                    0 if *writable => -EAGAIN,
+                    0..=2 => 0,
+                    _ => -EINVAL,
+                }
+            }
+            // F_GETLEASE: no lease held.
+            1025 => 2,
+            // Accepted no-ops: owner/signal (8, 9, 11),
+            // OFD locks (36-38), notify (1026), pipe resize (1031),
             // seals (1033, 1034), rw hints (1035-1038).
-            8..=11 | 15 | 16 | 36..=38 | 1024..=1026 | 1031 | 1033..=1038 => 0,
+            8 | 9 | 11 | 36..=38 | 1026 | 1031 | 1033..=1038 => 0,
             _ => -EINVAL,
         }
     }
@@ -6976,6 +7025,22 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     action
 }
 
+/// Linux `copy_process` flag checks (EINVAL): CLONE_NEWNS/CLONE_NEWUSER with
+/// CLONE_FS, CLONE_THREAD without CLONE_SIGHAND, CLONE_SIGHAND without CLONE_VM.
+fn clone_flags_valid(flags: u64) -> Result<(), i64> {
+    const CLONE_VM: u64 = 0x100;
+    const CLONE_FS: u64 = 0x200;
+    const CLONE_SIGHAND: u64 = 0x800;
+    const CLONE_THREAD: u64 = 0x1_0000;
+    const CLONE_NEWNS: u64 = 0x2_0000;
+    const CLONE_NEWUSER: u64 = 0x1000_0000;
+    let bad = (flags & (CLONE_NEWNS | CLONE_FS) == CLONE_NEWNS | CLONE_FS)
+        || (flags & (CLONE_NEWUSER | CLONE_FS) == CLONE_NEWUSER | CLONE_FS)
+        || (flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0)
+        || (flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0);
+    if bad { Err(-EINVAL) } else { Ok(()) }
+}
+
 fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     const CLONE_VFORK_VM_SIGCHLD: u64 = 0x4000 | 0x100 | 17;
     if crate::syscall_policy::is_denied(args.nr) {
@@ -6988,6 +7053,11 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         || (args.nr == SYS_FUTEX && args.a2 & 0x7f != 0 && args.a2 & 0x7f != 9)
     {
         tasks::PROGRESS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    if args.nr == SYS_CLONE {
+        if let Err(e) = clone_flags_valid(args.a1) {
+            return SyscallAction::Return(e);
+        }
     }
     // glibc fork uses SIGCHLD | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID.
     if args.nr == SYS_FORK || (args.nr == SYS_CLONE && args.a1 == 0x0120_0011 && args.a2 == 0) {
@@ -7031,7 +7101,19 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         }
         return action;
     }
-    if args.nr == SYS_VFORK || (args.nr == SYS_CLONE && args.a1 == CLONE_VFORK_VM_SIGCHLD) {
+    // clone(CLONE_VM) without CLONE_THREAD (glibc clone(fn, stack, CLONE_VM
+    // | SIGCHLD)): a process sharing the caller's address space. Modelled
+    // with the vfork borrow (the caller resumes when the child exits or
+    // execs), which keeps one owner of the VMA bookkeeping at a time.
+    const CLONE_VM: u64 = 0x100;
+    const VM_SHARE_OK: u64 = CLONE_VM | 0x4000 | 0x200 | 0x400 | 0xff;
+    if args.nr == SYS_VFORK
+        || (args.nr == SYS_CLONE && args.a1 == CLONE_VFORK_VM_SIGCHLD)
+        || (args.nr == SYS_CLONE
+            && args.a1 & CLONE_VM != 0
+            && args.a1 & !VM_SHARE_OK == 0
+            && args.a2 != 0)
+    {
         return tasks::vfork_process(if args.nr == SYS_CLONE { args.a2 } else { 0 });
     }
     if args.nr == SYS_IOCTL && (RK_SNAP_FREEZE..=RK_SNAP_IMPORT).contains(&args.a2) {
