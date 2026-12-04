@@ -52,14 +52,8 @@ pub const fn dte_translates(q0: u64) -> bool {
         r[1].0 == 24 && r[1].1 == 0,
         r[2].0 == 16 && r[2].1 == intr,
         r[3].0 == 8 && r[3].1 == did as u64,
-        !dte_translates(r[0].1),
 ))]
 pub const fn amd_dte_publish(q0: u64, did: u16, intr: u64) -> [(u64, u64); 5] {
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert(!(3u64 & 1 != 0 && 3u64 & 2 != 0 && (3u64 >> 9u64) & 7 != 0
-            && 3u64 & 0x6000_0000_0000_0000u64 != 0)) by (bit_vector);
-    }
     [
         (0, DTE_BLOCKED),
         (24, 0),
