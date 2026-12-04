@@ -1816,12 +1816,9 @@ impl ProcessContext {
             }
         }
         // A file with live shared mappings: their stores are the newest bytes.
-        if let Some(o) = shm_file::lookup(&self.vfs, raw) {
+        // Only this file's object: other mappings' stores are not its bytes.
+        if let Some(o) = shm_file::lookup_path(&self.vfs, cwd, raw) {
             o.writeback();
-        } else if !raw.starts_with(crate::vfs::HANDLE_PREFIX) {
-            for o in shm_file::all_in(&self.vfs) {
-                o.writeback();
-            }
         }
         if let Some((wpath, buf)) = self.wbuf.as_ref() {
             if CowVfs::normalize_path(cwd, raw).is_ok_and(|p| p == *wpath) {
@@ -4427,7 +4424,8 @@ impl ProcessContext {
         if (new_len as i64) < 0 {
             return -EINVAL;
         }
-        let live = shm_file::all_in(&self.vfs);
+        // Only the truncated file's own object (K-a: not every mapping).
+        let live = shm_file::lookup_path(&self.vfs, &self.cwd, &path);
         for o in &live {
             o.writeback();
         }

@@ -34,6 +34,9 @@ pub(crate) struct FileBack {
     pub(crate) key: String,
     vfs: CowVfs,
     _open: Arc<OpenToken>,
+    /// Ghost: writebacks of this object (cost tests).
+    #[cfg(test)]
+    pub(crate) wb: AtomicUsize,
 }
 
 /// Live objects by `(CowVfs::ns_id, handle key)`. The object holds a
@@ -50,6 +53,21 @@ pub(crate) fn lookup(vfs: &CowVfs, key: &str) -> Option<Arc<ShmObject>> {
     REG.lock()
         .get(&(vfs.ns_id(), String::from(key)))
         .and_then(Weak::upgrade)
+}
+
+/// The live object of the file at path `raw` (resolved like `read`), if
+/// any: a path read writes back only its own file's object, never every
+/// shared mapping of the namespace. O(1) when no shared file mapping lives.
+pub(crate) fn lookup_path(vfs: &CowVfs, cwd: &str, raw: &str) -> Option<Arc<ShmObject>> {
+    if LIVE.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    if raw.starts_with(crate::vfs::HANDLE_PREFIX) {
+        return lookup(vfs, raw);
+    }
+    let norm = vfs.resolve_path(cwd, raw, true).ok()?;
+    let key = alloc::format!("{}{}", crate::vfs::HANDLE_PREFIX, vfs.ino(&norm));
+    lookup(vfs, &key)
 }
 
 /// Every live object of `vfs`'s namespace (freeze/snapshot writeback).
@@ -107,6 +125,8 @@ pub(crate) fn get_or_create(vfs: &CowVfs, key: &str) -> Option<Arc<ShmObject>> {
         key: String::from(key),
         vfs: vfs.share(),
         _open: open,
+        #[cfg(test)]
+        wb: AtomicUsize::new(0),
     }));
     reg.insert(k, Arc::downgrade(&obj));
     LIVE.store(reg.len(), Ordering::Relaxed);
@@ -127,6 +147,8 @@ impl ShmObject {
         let Some(f) = self.file.as_ref() else {
             return;
         };
+        #[cfg(test)]
+        f.wb.fetch_add(1, Ordering::Relaxed);
         let snap: Vec<(u64, alloc::boxed::Box<[u8; PAGE]>)> = {
             let pages = self.pages();
             pages
@@ -239,6 +261,31 @@ mod tests {
         // Tests run in parallel and may bump the counter too; a scan of the
         // 32 foreign entries would add >= 32 per call.
         assert!(EXAMINED.load(Ordering::Relaxed) - e0 < 32);
+    }
+
+    /// K-a cost: reading a file by path writes back that file's shared
+    /// object only, not every shared mapping of the namespace.
+    #[test]
+    fn lookup_path_names_only_its_own_object() {
+        let mut v = CowVfs::new(1 << 20);
+        v.write_file("/", "/tmp/m", b"m").unwrap();
+        v.write_file("/", "/tmp/n", b"n").unwrap();
+        let (km, _tm) = v.open_handle("/tmp/m").unwrap();
+        let (kn, _tn) = v.open_handle("/tmp/n").unwrap();
+        let om = get_or_create(&v, &km).unwrap();
+        let on = get_or_create(&v, &kn).unwrap();
+        assert!(Arc::ptr_eq(&lookup_path(&v, "/tmp", "m").unwrap(), &om));
+        assert!(Arc::ptr_eq(&lookup_path(&v, "/", &kn).unwrap(), &on));
+        assert!(lookup_path(&v, "/", "/tmp/none").is_none());
+        v.rename("/", "/tmp/n", "/tmp/r", false).unwrap();
+        assert!(Arc::ptr_eq(&lookup_path(&v, "/", "/tmp/r").unwrap(), &on));
+        v.symlink(b"/tmp/r", "/", "/tmp/s").unwrap();
+        assert!(Arc::ptr_eq(&lookup_path(&v, "/", "/tmp/s").unwrap(), &on));
+        let p = super::super::ProcessContext::new(9, v.share());
+        let wb = |o: &Arc<ShmObject>| o.file.as_ref().unwrap().wb.load(Ordering::Relaxed);
+        let (m0, n0) = (wb(&om), wb(&on));
+        assert_eq!(&*p.file_data("/", "/tmp/m").unwrap().to_vec(), b"m");
+        assert_eq!((wb(&om) - m0, wb(&on) - n0), (1, 0));
     }
 
     #[test]
