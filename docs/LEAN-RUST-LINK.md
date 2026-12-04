@@ -140,9 +140,13 @@ These are the only Lean hypotheses of `noninterference`:
 
 * **A1 allocator** (`IsoCfg.fresh_ok`): an allocation returns a non-live frame
   (`frame_spec::lemma_alloc`) and never fails for an in-quota request. That
-  last part is a capacity assumption: the sum of the tenants' `memory.max`
+  last part is a capacity assumption (not dischargeable from Verus facts: a
+  global ENOMEM is a real cross-tenant channel unless memory is reserved): the sum of the tenants' `memory.max`
   plus the CAS layer fits in RAM. Without it, ENOMEM is a resource channel.
 * **C2 roots** (`RootsDisjoint`): no path lies under two tenants' roots.
+  This is reduced by `roots_disjoint_of_siblings` / `noninterference_siblings`
+  to a decidable per-pair check: no root is `/` and no root is `under_spec` another.
+  The kernel does not yet enforce this at mount time, so it remains a configuration obligation.
 * **C3 pid partition** (`IsoCfg.pidT`): every pid belongs to one tenant, and a
   tenant can only name its own pids.
 

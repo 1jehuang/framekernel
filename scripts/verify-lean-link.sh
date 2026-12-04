@@ -48,7 +48,8 @@ ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLin
   "$(for t in inv_step reach_inv sep frameOwner_eq pacc_own paging_wf rust_paging_refines verus_facts_pinned; do
       echo "#print axioms FormLang.RustAddrSpace.$t"; done)" \
   "$(for t in noninterference ni_gen consistent respect tstep_view publish_view good_step memory_isolated \
-      files_isolated pids_isolated dma_isolated reachable_mem isolation_facts_pinned; do
+      files_isolated pids_isolated dma_isolated reachable_mem isolation_facts_pinned \
+      roots_disjoint_of_siblings noninterference_siblings; do
       echo "#print axioms FormLang.RustIsolation.$t"; done)" \
   | lake env lean --stdin 2>&1)
 if grep -Eq 'sorryAx|error' <<<"$ax"; then echo "$ax"; echo "[lean-link] FAIL: sorry/error"; exit 1; fi
