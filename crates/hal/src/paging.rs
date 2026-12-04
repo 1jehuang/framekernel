@@ -266,7 +266,15 @@ mod x86_64 {
     /// the old frame must then never be released.
     #[inline]
     pub fn flush_tlb(vaddr: u64) -> bool {
-        crate::tlb::flush_page_scoped(vaddr, user_scope(vaddr))
+        // A user-half change of the active user root: only CPUs that may
+        // cache that root (`tlb::rootset`) can hold the old translation.
+        // Interrupting every CPU that ever ran user code cost ~43k cycles
+        // per munmap/mprotect/madvise on an idle 2-vCPU KVM guest.
+        if user_scope(vaddr) {
+            crate::tlb::flush_page_root(vaddr, read_cr3())
+        } else {
+            crate::tlb::flush_page_scoped(vaddr, false)
+        }
     }
 
     /// `vaddr` is in a user root's private half (PML4 slots 0..256, never
@@ -283,7 +291,12 @@ mod x86_64 {
             .checked_mul(PAGE_SIZE)
             .and_then(|len| start.checked_add(len))
             .unwrap_or(u64::MAX);
-        crate::tlb::flush_all_cpus_scoped(user_scope(start) && end <= 1u64 << 47)
+        if user_scope(start) && end <= 1u64 << 47 {
+            // Same root scoping as `flush_tlb` (local full flush included).
+            crate::tlb::flush_root_cpus(read_cr3())
+        } else {
+            crate::tlb::flush_all_cpus_scoped(false)
+        }
     }
 
     pub(crate) fn enable_nxe() {
