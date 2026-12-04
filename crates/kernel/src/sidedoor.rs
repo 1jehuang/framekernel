@@ -372,11 +372,20 @@ impl Kernel {
     }
 
     /// cap_tenant_scoped: a cap authorizes `right` on `owner`'s objects only.
-    pub fn check(&self, cap: &SideCap, owner: TenantId, right: u8) -> Result<(), i64> {
+    ///
+    /// spec_barrier_after_check: a granted check returns `Fenced`, which only
+    /// `hal::nospec::barrier` (lfence) constructs, so no op body runs
+    /// speculatively past a refused check (Spectre v1, TenancySpec).
+    pub fn check(
+        &self,
+        cap: &SideCap,
+        owner: TenantId,
+        right: u8,
+    ) -> Result<hal::nospec::Fenced, i64> {
         if cap.mint_no < self.revoked_below || cap.tenant != owner || cap.rights & right != right {
             return Err(-EPERM);
         }
-        Ok(())
+        Ok(hal::nospec::barrier())
     }
 
     /// sidedoor_snapshot_O1: freeze `d` in one root switch, independent of
@@ -860,6 +869,40 @@ mod tests {
         assert_eq!(k.check(&weak, A, R_SNAPSHOT), Err(-EPERM));
         k.revoke_all();
         assert_eq!(k.check(&ca, A, R_SNAPSHOT), Err(-EPERM));
+    }
+
+    /// spec_barrier_after_check: a granted check executes the lfence, and
+    /// every side-door op starts with `self.check(..)?` (source scan), so no
+    /// op body is reachable, even speculatively, past a refused check.
+    #[test]
+    fn every_op_fences_after_its_check() {
+        let k = Kernel::new();
+        let mut k2 = Kernel::new();
+        let ca = k2.mint(A, R_ALL);
+        let before = hal::nospec::barrier_count();
+        let fenced = k2.check(&ca, A, R_SNAPSHOT);
+        assert!(fenced.is_ok());
+        assert!(hal::nospec::barrier_count() > before);
+        assert_eq!(k.check(&ca, B, R_SNAPSHOT), Err(-EPERM));
+        let src = include_str!("sidedoor.rs");
+        let body = &src[src.find("impl Kernel {").unwrap()..src.find("\npub fn drain").unwrap()];
+        let mut ops = 0;
+        for op in [
+            "snapshot",
+            "restore",
+            "cas_map",
+            "batch_map",
+            "unmap_deferred",
+        ] {
+            let at = body.find(&format!("pub fn {op}(")).unwrap();
+            let rest = &body[at..];
+            let open = rest.find(") -> Result<").unwrap();
+            let first = rest[open..].find('{').unwrap() + open + 1;
+            let stmt = rest[first..].trim_start();
+            assert!(stmt.starts_with("self.check(cap,"), "{op} must check first");
+            ops += 1;
+        }
+        assert_eq!(ops, 5);
     }
 
     #[test]

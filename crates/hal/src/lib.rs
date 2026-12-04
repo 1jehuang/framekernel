@@ -43,7 +43,6 @@ pub mod e1000;
 pub mod ena;
 pub(crate) mod frame_bitmap;
 pub(crate) mod frame_stack;
-pub(crate) mod tlb_retire;
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod heap_guard_selftest;
 pub mod highhalf;
@@ -64,6 +63,7 @@ pub mod lapic;
 pub mod memtype;
 pub mod mitigation;
 pub mod mm;
+pub mod nospec;
 pub mod nvme;
 pub mod pagebuf;
 pub mod paging;
@@ -98,6 +98,7 @@ pub mod spinlock;
 pub mod sync;
 pub mod syscall;
 pub mod tlb;
+pub(crate) mod tlb_retire;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
     allow(dead_code)

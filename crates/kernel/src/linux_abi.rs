@@ -2904,7 +2904,9 @@ impl ProcessContext {
         // largest file offset (`MAX_LFS_FILESIZE`) is -EOVERFLOW. Byte
         // offsets past it also overflowed the fault path's arithmetic.
         if flags & MAP_ANONYMOUS == 0
-            && off.checked_add(rounded_len).is_none_or(|e| e > i64::MAX as u64)
+            && off
+                .checked_add(rounded_len)
+                .is_none_or(|e| e > i64::MAX as u64)
         {
             return -EOVERFLOW;
         }
@@ -3395,6 +3397,8 @@ impl ProcessContext {
     /// (brk/ELF bss) are zeroed in place. Unmapped holes give ENOMEM.
     fn sys_madvise(&mut self, addr: u64, len: u64, advice: u64) -> i64 {
         const MADV_DONTNEED: u64 = 4;
+        const MADV_POPULATE_READ: u64 = 22;
+        const MADV_POPULATE_WRITE: u64 = 23;
         if addr % PAGE_SIZE != 0 {
             return -EINVAL;
         }
@@ -3414,6 +3418,9 @@ impl ProcessContext {
             // PAGEOUT. MADV_FREE may legally keep contents.
             0..=3 | 8 | 10..=17 | 19..=21 => {}
             MADV_DONTNEED => {}
+            MADV_POPULATE_READ | MADV_POPULATE_WRITE => {
+                return self.madvise_populate(addr, end, advice == MADV_POPULATE_WRITE);
+            }
             _ => return -EINVAL,
         }
         let mut hole = false;
@@ -3455,6 +3462,67 @@ impl ProcessContext {
             p += PAGE_SIZE;
         }
         if hole { -ENOMEM } else { 0 }
+    }
+
+    /// `MADV_POPULATE_READ`/`MADV_POPULATE_WRITE` (Linux 5.14): prefault
+    /// `[addr, end)` in one syscall, the Linux-ABI form of the side door's
+    /// `batch_map` (n frames, no TLB flush, no per-page trap). Linux errnos
+    /// (checked natively on Linux 7.2, `syscall_accept.c`): a hole is
+    /// `ENOMEM`; `PROT_NONE`, or WRITE on a read-only mapping, is `EINVAL`
+    /// (`check_vma_flags`); a fault that would `SIGBUS` (file past EOF) is
+    /// `EFAULT`; the memcg limit is `ENOMEM`. Pages before the failing one
+    /// stay populated, as in Linux.
+    fn madvise_populate(&mut self, addr: u64, end: u64, write: bool) -> i64 {
+        use crate::stats::Fault;
+        let mut p = addr;
+        while p < end {
+            let Some(v) = self.vmas.iter().rev().find(|v| v.start <= p && p < v.end) else {
+                return -ENOMEM;
+            };
+            let f = v.flags.0;
+            if f & paging::FLAG_PRESENT == 0 || (write && f & paging::FLAG_WRITABLE == 0) {
+                return -EINVAL;
+            }
+            // Spectre v1: the VMA bounds/permission checks gate the fault-in.
+            let _ = hal::nospec::barrier();
+            let shm = v.shm.is_some();
+            // A file page wholly past EOF would SIGBUS on access (shared
+            // objects are checked in resolve_fault): EFAULT, as in Linux.
+            if !shm {
+                if let Some(d) = v.file_data.as_ref() {
+                    let off = v.file_off.saturating_add(p - v.start);
+                    if off >= (d.len() as u64).next_multiple_of(PAGE_SIZE) {
+                        return -EFAULT;
+                    }
+                }
+            }
+            let (ok, kind) = if paging::translate(p).is_none() {
+                resolve_fault(self, p, false, write)
+            } else if write {
+                match paging::cow_fault(p) {
+                    paging::CowFault::Resolved => (true, Fault::ForkCow),
+                    paging::CowFault::OverLimit => (false, Fault::MemcgOom),
+                    paging::CowFault::NoMemory => (false, Fault::Failed),
+                    // A write-protected MAP_SHARED page held by a snapshot.
+                    paging::CowFault::NotCow if shm => resolve_fault(self, p, false, true),
+                    paging::CowFault::NotCow => (true, Fault::Anon),
+                }
+            } else {
+                (true, Fault::Anon)
+            };
+            if !ok {
+                let sigbus = self
+                    .fault_sigbus
+                    .swap(false, core::sync::atomic::Ordering::Relaxed);
+                return if !sigbus && kind == Fault::MemcgOom {
+                    -ENOMEM
+                } else {
+                    -EFAULT
+                };
+            }
+            p += PAGE_SIZE;
+        }
+        0
     }
 
     fn sys_writev(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
@@ -8866,6 +8934,38 @@ mod tests {
         assert!(!p.range_is_mapped(USER_BRK_BASE, USER_BRK_BASE + 4 * PAGE_SIZE));
         let top = crate::elf::USER_STACK_TOP;
         assert!(p.range_is_mapped(top - 4 * PAGE_SIZE, top));
+    }
+
+    #[test]
+    fn madvise_populate_errnos_match_linux() {
+        let mut p = ProcessContext::new(9, CowVfs::new(4096));
+        let b = USER_MMAP_BASE;
+        let vma = |start, end, flags| Vma {
+            start,
+            end,
+            flags,
+            file_data: None,
+            file_off: 0,
+            file_path: None,
+            shared: false,
+            shm: None,
+        };
+        p.vmas.push(vma(b, b + PAGE_SIZE, PageFlags::USER_NONE));
+        p.vmas
+            .push(vma(b + PAGE_SIZE, b + 2 * PAGE_SIZE, PageFlags::USER_RO));
+        // Unaligned start, unknown advice: EINVAL; empty range: 0.
+        assert_eq!(p.sys_madvise(b + 1, 4096, 23), -EINVAL);
+        assert_eq!(p.sys_madvise(b, 4096, 24), -EINVAL);
+        assert_eq!(p.sys_madvise(b, 0, 23), 0);
+        // PROT_NONE (read or write) and WRITE on read-only: EINVAL.
+        assert_eq!(p.sys_madvise(b, 4096, 22), -EINVAL);
+        assert_eq!(p.sys_madvise(b, 4096, 23), -EINVAL);
+        assert_eq!(p.sys_madvise(b + PAGE_SIZE, 4096, 23), -EINVAL);
+        // Hole: ENOMEM, also for a huge range (no O(len) walk before failing).
+        assert_eq!(p.sys_madvise(b + 4 * PAGE_SIZE, 4096, 22), -ENOMEM);
+        assert_eq!(p.sys_madvise(b + 4 * PAGE_SIZE, 1 << 46, 23), -ENOMEM);
+        // Overflow / past user space: EINVAL.
+        assert_eq!(p.sys_madvise(b, u64::MAX - 4096, 22), -EINVAL);
     }
 
     #[test]

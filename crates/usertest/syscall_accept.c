@@ -1786,6 +1786,36 @@ int main(void) {
     CHECK(dh[0] == 0 && dh[15 * 4096 + 4095] == 0 && dh[17 * 4096] == 0 && dh[48 * 4096 - 1] == 0);
     CHECK(munmap(dh, 48 * 4096) == 0);
 
+    /* MADV_POPULATE_READ/WRITE (Linux 5.14): one syscall prefaults a range
+       (the side door's batch_map in Linux ABI). Errnos checked on Linux 7.2. */
+    size_t pl = 32 * 4096;
+    unsigned char *pp = mmap(0, pl, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(pp != MAP_FAILED);
+    CHECK(madvise(pp, pl, 23 /* MADV_POPULATE_WRITE */) == 0);
+    for (size_t i = 0; i < pl; i += 4096) CHECK(pp[i] == 0);
+    pp[4096] = 3;
+    CHECK(madvise(pp, pl, 22 /* MADV_POPULATE_READ */) == 0);
+    CHECK(pp[4096] == 3);
+    CHECK(raw_err(syscall(SYS_madvise, pp + 1, 4096, 23)) == -EINVAL);
+    CHECK(raw_err(syscall(SYS_madvise, pp, 0, 23)) == 0);
+    CHECK(mprotect(pp + 8 * 4096, 4096, PROT_NONE) == 0);
+    CHECK(raw_err(syscall(SYS_madvise, pp + 8 * 4096, 4096, 22)) == -EINVAL);
+    CHECK(raw_err(syscall(SYS_madvise, pp + 8 * 4096, 4096, 23)) == -EINVAL);
+    CHECK(mprotect(pp + 9 * 4096, 4096, PROT_READ) == 0);
+    CHECK(raw_err(syscall(SYS_madvise, pp + 9 * 4096, 4096, 23)) == -EINVAL);
+    CHECK(raw_err(syscall(SYS_madvise, pp + 9 * 4096, 4096, 22)) == 0);
+    CHECK(munmap(pp + 16 * 4096, 4096) == 0);
+    CHECK(raw_err(syscall(SYS_madvise, pp + 10 * 4096, 8 * 4096, 23)) == -ENOMEM);
+    CHECK(raw_err(syscall(SYS_madvise, pp + 16 * 4096, 4096, 22)) == -ENOMEM);
+    int pfd = open("/workspace/populate.bin", O_CREAT | O_TRUNC | O_RDWR, 0600);
+    CHECK(pfd >= 0 && ftruncate(pfd, 4096) == 0);
+    unsigned char *pfm = mmap(0, 2 * 4096, PROT_READ, MAP_SHARED, pfd, 0);
+    CHECK(pfm != MAP_FAILED);
+    CHECK(raw_err(syscall(SYS_madvise, pfm, 4096, 22)) == 0);
+    CHECK(raw_err(syscall(SYS_madvise, pfm, 2 * 4096, 22)) == -EFAULT);
+    CHECK(munmap(pfm, 2 * 4096) == 0 && close(pfd) == 0);
+    CHECK(munmap(pp, pl) == 0);
+
     /* mremap grow+move keeps contents (PTE move) and leaves holes zero. */
     size_t mrl = 64 * 4096;
     unsigned char *mr = mmap(0, mrl, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

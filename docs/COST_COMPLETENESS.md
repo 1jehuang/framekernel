@@ -33,6 +33,20 @@ production code in this repo; nothing here is proved in Lean.
   rights, `revoke_all` kills every earlier cap. Every op calls
   `Kernel::check(cap, owner_of_object, right)` first and a refused op
   touches nothing (proved: cost `ZERO`, state unchanged).
+* **Speculation barrier (TenancySpec).** `Kernel::check` returns
+  `hal::nospec::Fenced` on grant, a token only `hal::nospec::barrier`
+  (`lfence`) constructs, and every op starts with `self.check(cap, ..)?`,
+  so no op body runs speculatively past a refused check (test
+  `every_op_fences_after_its_check`, source-scans the five ops). User
+  indices are clamped with `hal::nospec::index_nospec` (Linux
+  `array_index_nospec`; Kani `index_nospec_in_bounds`, mutant-checked).
+  The `MADV_POPULATE_*` entry fences after its VMA bounds/permission check.
+  Policy (TenancySpecMit): mask user indices into the caller's region
+  (+1 instruction, proven NI-sufficient); `lfence` only where there is no
+  index to mask. Today both fenced checks are of that kind (capability
+  compare; VMA search by address, no user-indexed array), so no masked
+  site exists yet; new user-indexed side-door tables must use
+  `index_nospec`.
 * **Deferred flush scope.** Deferral is legal only when the `mm` has no
   unaware thread (`Domain::may_defer`) and the pages are not mappable by
   another tenant. Pending flushes are drained by: an unaware thread entering
@@ -102,8 +116,15 @@ kernel ...`).
    Linux syscalls refine `linux_run`. Found by the check and fixed: page
    table pages and new user PML4s were zeroed twice (`alloc_table`,
    `create_user_pml4`).
-2. **Not reachable from userspace.** No ioctl/`/dev` node; no production
-   `Mapper`. Until wired, the side door delivers no speedup.
+2. **Partly reachable from userspace.** `batch_map` is reachable through
+   plain Linux ABI: `madvise(MADV_POPULATE_READ|WRITE)` (Linux 5.14)
+   prefaults a range in one syscall, errno-exact (hole `ENOMEM`,
+   `PROT_NONE` / write-to-RO `EINVAL`, would-`SIGBUS` `EFAULT`, memcg
+   `ENOMEM`; checked natively on Linux 7.2 and by host test
+   `madvise_populate_errnos_match_linux` + `syscall_accept.c` in QEMU).
+   No new syscall number, so aware programs stay Linux-portable. Still
+   unwired: snapshot/restore/cas_map/unmap_deferred via caps (no reserved
+   syscall range or `/dev` node yet).
 3. **O(1) fork of memory** is not implemented; fork is COW O(mapped pages).
 4. *(closed)* CAS visibility labels are stored on real blobs (`cas::Acl`).
 5. *(closed)* `snapshot::thaw` enforces the owner via `Requester`.
