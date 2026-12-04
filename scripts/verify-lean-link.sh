@@ -36,7 +36,7 @@ ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLin
       echo "#print axioms FormLang.RustLink2.$t"; done)" \
   "$(for t in stale_ops_no_tlb flush_free_sound alloc_free_sound zero_free_sound switchRoot_only_cr3 munmap_within_price mprotect_excess mmap_excess; do
       echo "#print axioms FormLang.RustHalLink.$t"; done)" \
-  "$(for t in admitted_wf rust_admitted_refines checkM_ok; do
+  "$(for t in admitted_wf rust_admitted_refines checkM_ok uaccess_core_agree valid_in_window uacc_own uaccess_wf rust_uaccess_refines; do
       echo "#print axioms FormLang.RustTenancyLink.$t"; done)" \
   | lake env lean --stdin 2>&1)
 if grep -Eq 'sorryAx|error' <<<"$ax"; then echo "$ax"; echo "[lean-link] FAIL: sorry/error"; exit 1; fi
@@ -107,4 +107,18 @@ m='s/        paging::unmap_owned_range(addr, pages, mm::dealloc_frame);/        
 sed "$m" "$ksrc/linux_abi.rs" > "$tmp/k/linux_abi.rs"
 if cmp -s "$tmp/k/linux_abi.rs" "$ksrc/linux_abi.rs"; then echo "[lean-link] syscall mutant did not apply"; exit 1; fi
 kill_check "munmap allocates: $m" KERNEL_SRC_DIR="$tmp/k"
+
+echo "[lean-link] uaccess mutants on crates/hal/src/uaccess.rs"
+mkdir -p "$tmp/h"; cp -r "$HAL_SRC/." "$tmp/h/"
+ua_mutants=(
+  's/        Some(end) => end <= USER_MAX,/        Some(end) => end <= USER_MAX + 4096,/'
+  's/        if len == 0 || !is_valid_user_range(addr, len) {/        if len == 0 {/'
+  's/    validate_copy_span(addr, len, page_accessible)?;/    let status0 = copy(); validate_copy_span(addr, len, page_accessible)?;/'
+)
+for m in "${ua_mutants[@]}"; do
+  sed "$m" "$HAL_SRC/uaccess.rs" > "$tmp/h/uaccess.rs"
+  if cmp -s "$tmp/h/uaccess.rs" "$HAL_SRC/uaccess.rs"; then echo "[lean-link] uaccess mutant did not apply: $m"; exit 1; fi
+  kill_check "$m" HAL_SRC="$tmp/h"
+done
+cp "$HAL_SRC/uaccess.rs" "$tmp/h/uaccess.rs"
 echo "[lean-link] PASS"
