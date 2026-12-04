@@ -9,7 +9,7 @@ Bans, outside #[cfg(test)] / #[cfg(kani)] items and comments:
 
 Existing sites are frozen per (file, kind) in scripts/syscall-panic-allowlist.txt
 with a justification. The gate fails when a count goes UP (new site) or DOWN
-(stale entry: ratchet the allowlist down). `--selftest` runs mutants: it injects
+(stale entries warn; `--update` ratchets the allowlist down). `--selftest` runs mutants: it injects
 each banned construct into a scanned file and requires the lint to fail.
 
 usage: scripts/lint-syscall-panics.py [--root DIR] [--selftest] [--update]
@@ -125,7 +125,9 @@ def check(root, quiet=False):
         if g > a:
             bad.append(f"NEW  {key[0]} {key[1]}: {g} > allowed {a} (return an errno instead, or justify in {ALLOW})")
         elif g < a:
-            bad.append(f"STALE {key[0]} {key[1]}: {g} < allowed {a} (lower the allowlist count)")
+            # Not fatal: another worker's fix must not break this gate.
+            # Ratchet with `--update` (keeps justifications).
+            print(f"stale {key[0]} {key[1]}: {g} < allowed {a} (run --update to ratchet down)")
     if not quiet:
         for b in bad:
             print(b)
