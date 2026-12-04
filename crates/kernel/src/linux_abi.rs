@@ -7248,8 +7248,7 @@ fn resolve_fault(
     (paging::map_4k(page, frame, vma.flags).is_ok(), kind)
 }
 
-#[path = "ring3_root.rs"]
-pub(crate) mod ring3_root;
+pub(crate) use hal::ring3_root;
 
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {

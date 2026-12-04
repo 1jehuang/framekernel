@@ -155,6 +155,14 @@ for name, call, fix in (
     f = body.find("ring3_root::" + fix)
     if not (0 <= e < c < f):
         errs.append(f"{name}: entry root not restored via ring3_root::fix_root after the handler")
+hs = (ROOT / "crates/hal/src/syscall.rs").read_text()
+pu = fn_body(hs, "preempt_user")
+e = pu.find("let entry_root = crate::paging::active_pml4();")
+h = pu.find("hook(&cur)")
+if not (0 <= e < h) or pu.count("restore_entry_root(entry_root);") != 2:
+    errs.append("preempt_user: ungated returns after the preempt hook do not restore the entry root")
+if "crate::ring3_root::fix_root(entry_root, crate::paging::active_pml4(), false)" not in fn_body(hs, "restore_entry_root"):
+    errs.append("restore_entry_root: not the Verus-proved ring3_root::fix_root")
 if "SyscallAction::SwitchTask { .. } | SyscallAction::Exit(_)" not in fn_body(la, "handle_syscall"):
     errs.append("handle_syscall: gated set must be exactly SwitchTask/Exit")
 

@@ -1275,10 +1275,15 @@ pub(crate) mod x86_64 {
         }
         // SAFETY: stored from a valid `PreemptHook` by `set_preempt_hook`.
         let hook: PreemptHook = unsafe { core::mem::transmute(ptr) };
+        // The hook may switch CR3 raw (scheduler `switch_out`) and still
+        // decline: the trap stub then `iretq`s `frame` ungated, so it must
+        // resume on the root it was interrupted on (Verus `ring3_root`).
+        let entry_root = crate::paging::active_pml4();
         let mut cur = capture_user_image(frame);
         // Soft-float kernel: the live FPU still holds the interrupted state.
         save_live_fx(&mut cur.fx_state);
         let Some((next, pml4)) = hook(&cur) else {
+            restore_entry_root(entry_root);
             return;
         };
         if pml4 == super::PREEMPT_KILL_CURRENT {
@@ -1288,10 +1293,22 @@ pub(crate) mod x86_64 {
             if code != 0 {
                 terminate_user_from_trap(code);
             }
+            restore_entry_root(entry_root);
             return;
         }
         // The trap stub iretq's `frame` (behind this gate) on return.
         let _gated = load_next_image(frame, &next, pml4);
+    }
+
+    /// Ungated return to Ring 3: reload the entry root if a hook switched.
+    fn restore_entry_root(entry_root: u64) {
+        if let Some(root) =
+            crate::ring3_root::fix_root(entry_root, crate::paging::active_pml4(), false)
+        {
+            // The entry root was loaded behind the gate for the tenant this
+            // CPU still holds: re-fence for it and reload through the token.
+            crate::percpu::ring3_resume().switch_pml4(root);
+        }
     }
 
     /// The full interrupted Ring 3 image of a GPR-saving trap entry, minus

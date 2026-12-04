@@ -1,4 +1,4 @@
-//! Verus crate root for `crates/kernel/src/ring3_root.rs` (the production
+//! Verus crate root for `crates/hal/src/ring3_root.rs` (the production
 //! module, included by path, never copied). Run: scripts/verify-verus.sh
 #![feature(proc_macro_hygiene)]
 #![allow(dead_code, unused_imports)]

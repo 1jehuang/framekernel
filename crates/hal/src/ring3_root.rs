@@ -11,9 +11,12 @@
 //!
 //! The second case is only isolation-safe if the active root is exactly the
 //! root the CPU entered the kernel on (that root was loaded behind the gate
-//! for this tenant). `handle_syscall` and `handle_page_fault` sample the root
-//! on entry and apply [`fix_root`] on exit, so no raw switch inside any
-//! handler can leak into Ring 3. Verus (`crates/kernel/verus/ring3_root.rs`)
+//! for this tenant). The kernel's `handle_syscall` and `handle_page_fault`
+//! sample the root on entry and apply [`fix_root`] on exit; the HAL's timer
+//! preemption path (`syscall::preempt_user`) does the same around the
+//! kernel preempt hook (a declined preemption, or a kill that falls back to
+//! the trap frame, `iretq`s with no gate). So no raw switch inside any
+//! handler or hook can leak into Ring 3. Verus (`crates/hal/verus/ring3_root.rs`)
 //! proves, for all roots and any sequence of raw in-handler switches: after
 //! the fix, a plain return resumes on the entry root, and a gated action is
 //! left to the gate.

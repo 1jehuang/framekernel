@@ -33,6 +33,7 @@ pub mod boot;
 pub mod boottime;
 pub mod context;
 pub mod coresched;
+pub mod ring3_root;
 pub mod cost;
 pub mod cost_profile;
 pub mod cowref;
