@@ -2900,6 +2900,14 @@ impl ProcessContext {
         let Some(rounded_len) = len.checked_add(PAGE_SIZE - 1).map(|n| n & !(PAGE_SIZE - 1)) else {
             return -ENOMEM;
         };
+        // Linux (`file_mmap_ok`): a file mapping whose end offset passes the
+        // largest file offset (`MAX_LFS_FILESIZE`) is -EOVERFLOW. Byte
+        // offsets past it also overflowed the fault path's arithmetic.
+        if flags & MAP_ANONYMOUS == 0
+            && off.checked_add(rounded_len).is_none_or(|e| e > i64::MAX as u64)
+        {
+            return -EOVERFLOW;
+        }
         if let Err(e) = argcheck::mmap_type(flags) {
             return e;
         }
