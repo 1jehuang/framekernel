@@ -305,6 +305,13 @@ set -e
 "${RS[@]}" ubuntu@"$ip" "test -d /srv/rk/jobs/$JOB/out && echo $rc > /srv/rk/jobs/$JOB/out/rc" || true
 mkdir -p "$ROOT/target/cloud-qemu/$JOB"
 rsync -a -e "ssh ${SSH_OPTS[*]}" "ubuntu@$ip:/srv/rk/jobs/$JOB/out/" "$ROOT/target/cloud-qemu/$JOB/" 2>/dev/null || true
+# A clean run-qemu.sh pass is a full guest gate: record it (by tree) in the
+# launching checkout's .git for safe-push --sha.
+if [[ $rc == 0 && $DIRTY == 0 && "$1" == scripts/run-qemu.sh ]]; then
+  G="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)/rk-gates"; mkdir -p "$G"
+  T=$(git -C "$ROOT" rev-parse "$SHA^{tree}")
+  printf 'run-qemu pass %s tree=%s job=%s at=%s\n' "$SHA" "$T" "$JOB" "$(date -u +%FT%TZ)" >> "$G/$T"
+fi
 log "job $JOB rc=$rc (outputs: target/cloud-qemu/$JOB/)"
 exit $rc
 }

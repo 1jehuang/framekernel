@@ -20,14 +20,27 @@
 #        Push an already-built (and gated) commit as-is, never reading the
 #        worktree. COMMIT must have exactly one parent == current origin/main
 #        (rebase and re-gate if main moved) and, with --tree, that exact tree.
+#        Gate: COMMIT's tree must have a record in .git/rk-gates/<tree>, written
+#        by scripts/guest-check.sh COMMIT (build-only, seconds; docs-only
+#        commits skip the build) or a clean `cloud-qemu.sh --rev COMMIT
+#        scripts/run-qemu.sh`. Path mode runs guest-check on the commit it
+#        builds. --no-gate "reason" skips it (logged to rk-gates/BYPASS).
 set -euo pipefail
-msg=""; dry=0; allowdel=0; allowrev=0; since=""; paths=(); sha=""; wanttree=""
+# gate_ok COMMIT: guest-build gate recorded for COMMIT's tree?
+gate_ok() {
+  local g t; g="$(git rev-parse --path-format=absolute --git-common-dir)/rk-gates"; t=$(git rev-parse "$1^{tree}")
+  if [ -n "$nogate" ]; then mkdir -p "$g"; echo "BYPASS $1 tree=$t by=${USER:-?}/${JCODE_SESSION_NAME:-?} reason=$nogate at=$(date -u +%FT%TZ)" >> "$g/BYPASS"; echo "gate bypassed: $nogate"; return 0; fi
+  [ -s "$g/$t" ] && { echo "gate: $(tail -1 "$g/$t")"; return 0; }
+  return 1
+}
+nogate=""; msg=""; dry=0; allowdel=0; allowrev=0; since=""; paths=(); sha=""; wanttree=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --sha) sha="$2"; shift 2 ;;
     --tree) wanttree="$2"; shift 2 ;;
     -m) msg="$2"; shift 2 ;;
     --dry-run) dry=1; shift ;;
+    --no-gate) nogate="$2"; shift 2 ;;
     --since) since="$2"; shift 2 ;;
     --allow-delete) allowdel=1; shift ;;
     --allow-revert) allowrev=1; shift ;;
@@ -41,7 +54,12 @@ if [ -n "$sha" ]; then
   git fetch -q origin main
   base=$(git rev-parse origin/main)
   parents=$(git rev-list --parents -n1 "$c" | cut -d' ' -f2-)
-  [ "$parents" = "$base" ] || { echo "REFUSING: parent of $c is '$parents', origin/main is $base. Rebase and re-gate."; exit 1; }
+  if [ "$parents" != "$base" ]; then
+    echo "REFUSING: parent of $c is '$parents', origin/main is $base. Rebase and re-gate:"
+    echo "  n=\$(git commit-tree \$(git merge-tree --write-tree $base $c) -p $base -m \"\$(git log -1 --format=%B $c)\") && scripts/guest-check.sh \$n && scripts/safe-push.sh --sha \$n"
+    echo "  (if the rebuilt tree equals the gated one, its record still counts and guest-check is not needed)"
+    exit 1
+  fi
   tree=$(git rev-parse "$c^{tree}")
   [ -z "$wanttree" ] || [ "$tree" = "$(git rev-parse --verify "$wanttree^{tree}")" ] \
     || { echo "REFUSING: tree of $c is $tree, not the gated $wanttree"; exit 1; }
@@ -50,6 +68,7 @@ if [ -n "$sha" ]; then
   dels=$(git diff --numstat "$base" "$c" | awk '$2>200{print $3" (-"$2")"}')
   [ -z "$dels" ] || [ $allowdel = 1 ] || { echo "REFUSING: >200 deleted lines in: $dels (pass --allow-delete if intended)"; exit 1; }
   [ $allowrev = 1 ] || git show origin/main:scripts/stale-guard.py | python3 - "$base" "$c" || exit 1
+  gate_ok "$c" || { echo "REFUSING: no guest gate for tree of $c. Run: scripts/guest-check.sh $c  (or cloud-qemu.sh --rev $c scripts/run-qemu.sh)"; exit 1; }
   [ $dry = 1 ] && { echo "dry run, not pushed"; exit 0; }
   # Not a force push: a racing push makes this fail, never overwrites.
   git push -q origin "$c:refs/heads/main" && { echo "pushed $c"; exit 0; }
@@ -95,6 +114,7 @@ for attempt in 1 2 3; do
   [ $allowrev = 1 ] || git show origin/main:scripts/stale-guard.py | python3 - "$base" "$tree" || exit 1
   c=$(git commit-tree "$tree" -p "$base" -m "$msg")
   echo "commit $c"
+  gate_ok "$c" || scripts/guest-check.sh "$c" || { echo "REFUSING: guest-check failed for $c"; exit 1; }
   [ $dry = 1 ] && { echo "dry run, not pushed"; exit 0; }
   if git push -q origin "$c:refs/heads/main"; then echo "pushed $c"; exit 0; fi
   echo "push raced, retrying on new origin/main"
