@@ -155,3 +155,235 @@ pub const fn attach_end(published: bool, rollback_ok: bool) -> AttachEnd {
         AttachEnd::Poison
     }
 }
+
+// ---------------------------------------------------------------------------
+// Hardware encodings, proved field-by-field against the spec bit layouts
+// (Intel VT-d 4.1 sections 9.1/9.3/6.5.2; AMD IOMMU 3.10 sections 2.4/2.5).
+// ---------------------------------------------------------------------------
+
+/// Bits 51:12 of a table pointer (4 KiB-aligned host physical address).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+
+/// VT-d legacy root entry, low qword: Present (bit 0), context-table
+/// pointer 63:12, reserved 11:1 zero.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r & 1 == 1,
+        r & 0xffe == 0,
+        r & 0xffff_ffff_ffff_f000 == ctx & ADDR_MASK,
+))]
+pub const fn vtd_root_entry(ctx: u64) -> u64 {
+    let r = (ctx & ADDR_MASK) | 1;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(r & 1 == 1 && r & 0xffe == 0
+            && r & 0xffff_ffff_ffff_f000 == ctx & 0x000f_ffff_ffff_f000u64) by (bit_vector)
+            requires r == (ctx & 0x000f_ffff_ffff_f000u64) | 1;
+    }
+    r
+}
+
+/// VT-d legacy context entry `(lo, hi)`: lo = Present (0), FPD (1) = 0,
+/// TT (3:2) = 00 (untranslated only), reserved 11:4 zero, SLPTPTR 63:12;
+/// hi = AW (2:0), reserved 7:3 zero, DID (23:8), reserved 63:24 zero.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r.0 & 1 == 1,
+        r.0 & 0xffe == 0,
+        r.0 & 0xffff_ffff_ffff_f000 == slpt & ADDR_MASK,
+        r.1 & 7 == aw as u64 & 7,
+        r.1 & 0xf8 == 0,
+        (r.1 >> 8) & 0xffff == did as u64,
+        r.1 >> 24 == 0,
+))]
+pub const fn vtd_context_entry(slpt: u64, did: u16, aw: u8) -> (u64, u64) {
+    let lo = (slpt & ADDR_MASK) | 1;
+    let a = aw as u64 & 7;
+    let d = did as u64;
+    let hi = a | (d << 8);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(lo & 1 == 1 && lo & 0xffe == 0
+            && lo & 0xffff_ffff_ffff_f000 == slpt & 0x000f_ffff_ffff_f000u64) by (bit_vector)
+            requires lo == (slpt & 0x000f_ffff_ffff_f000u64) | 1;
+        assert(hi & 7 == a && hi & 0xf8 == 0 && (hi >> 8) & 0xffff == d && hi >> 24 == 0)
+            by (bit_vector) requires hi == a | (d << 8), a <= 7, d <= 0xffff;
+    }
+    (lo, hi)
+}
+
+/// VT-d context-cache invalidate descriptor, global granularity: type
+/// 3:0 = 1, G 5:4 = 01, everything else zero.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r & 0xf == 1, (r >> 4) & 3 == 1, r >> 6 == 0,
+))]
+pub const fn qi_cc_global() -> u64 {
+    let r = 0x1 | (1 << 4);
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(0x11u64 & 0xf == 1 && (0x11u64 >> 4) & 3 == 1 && 0x11u64 >> 6 == 0) by (bit_vector); }
+    r
+}
+
+/// VT-d IOTLB invalidate descriptor, global granularity with read and
+/// write drain: type 3:0 = 2, G 5:4 = 01, DW 6, DR 7, DID/addr zero.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r & 0xf == 2, (r >> 4) & 3 == 1, (r >> 6) & 1 == 1, (r >> 7) & 1 == 1, r >> 8 == 0,
+))]
+pub const fn qi_iotlb_global() -> u64 {
+    let r = 0x2 | (1 << 4) | (1 << 6) | (1 << 7);
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(0xd2u64 & 0xf == 2 && (0xd2u64 >> 4) & 3 == 1 && (0xd2u64 >> 6) & 1 == 1
+    && (0xd2u64 >> 7) & 1 == 1 && 0xd2u64 >> 8 == 0) by (bit_vector); }
+    r
+}
+
+/// VT-d interrupt-entry-cache invalidate, global: type 3:0 = 4, G (bit 4) = 0.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r & 0xf == 4, r >> 4 == 0,
+))]
+pub const fn qi_iec_global() -> u64 {
+    0x4
+}
+
+/// VT-d invalidation-wait descriptor: type 3:0 = 5, IF (4) = 0, SW (5) = 1,
+/// FN (6) = 0, reserved 31:7 zero, status data 63:32; hi = status address
+/// 63:2 (dword aligned).
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r.0 & 0xf == 5,
+        (r.0 >> 4) & 1 == 0,
+        (r.0 >> 5) & 1 == 1,
+        (r.0 >> 6) & 1 == 0,
+        (r.0 >> 7) & 0x1ff_ffff == 0,
+        r.0 >> 32 == status as u64,
+        r.1 & 3 == 0,
+        r.1 >> 2 == addr >> 2,
+))]
+pub const fn qi_wait(status: u32, addr: u64) -> (u64, u64) {
+    let s = status as u64;
+    let lo = 0x5 | (1 << 5) | (s << 32);
+    let hi = addr & !3;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(lo & 0xf == 5 && (lo >> 4) & 1 == 0 && (lo >> 5) & 1 == 1 && (lo >> 6) & 1 == 0
+            && (lo >> 7) & 0x1ff_ffff == 0 && lo >> 32 == s) by (bit_vector)
+            requires lo == 0x25u64 | (s << 32), s <= 0xffff_ffff;
+        assert(hi & 3 == 0 && hi >> 2 == addr >> 2) by (bit_vector) requires hi == addr & !3u64;
+    }
+    (lo, hi)
+}
+
+/// Next invalidation-queue tail (byte offset in a 4 KiB, 256 x 16-byte
+/// queue): always a 16-byte aligned in-queue slot, the successor of `tail`.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r & 0xf == 0,
+        r < 4096,
+        (tail & 0xff0) < 0xff0 ==> r == (tail & 0xff0) + 16,
+        (tail & 0xff0) == 0xff0 ==> r == 0,
+))]
+pub const fn qi_next_tail(tail: u64) -> u64 {
+    let r = ((tail & 0xff0) + 16) & 0xff0;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(r & 0xf == 0 && r < 4096
+            && ((tail & 0xff0) < 0xff0 ==> r == (tail & 0xff0) + 16)
+            && ((tail & 0xff0) == 0xff0 ==> r == 0)) by (bit_vector)
+            requires r == ((tail & 0xff0) + 16) & 0xff0;
+    }
+    r
+}
+
+/// AMD-Vi command: INVALIDATE_DEVTAB_ENTRY (opcode 02h in 63:60 of qword
+/// 0, DeviceID 15:0, everything else zero). Returned as two qwords.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.0 >> 60 == 2, r.0 & 0xffff == devid as u64,
+        (r.0 >> 16) & 0xfff_ffff_ffff == 0, r.1 == 0,
+))]
+pub const fn amd_cmd_inv_dte(devid: u16) -> (u64, u64) {
+    let d = devid as u64;
+    let q = d | (2 << 60);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(q >> 60 == 2 && q & 0xffff == d && (q >> 16) & 0xfff_ffff_ffff == 0) by (bit_vector)
+            requires q == d | (2u64 << 60), d <= 0xffff;
+    }
+    (q, 0)
+}
+
+/// AMD-Vi command: INVALIDATE_IOMMU_PAGES for a whole domain: opcode 03h,
+/// PASID 0, DomainID 47:32, S=1 (bit 0) and PDE=1 (bit 1) of qword 1, address
+/// 63:12 = 7FFF_FFFF_FFFF_F (all ones: entire address space), GN=0.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.0 >> 60 == 3, (r.0 >> 32) & 0xffff == did as u64,
+        (r.0 >> 48) & 0xfff == 0, r.0 & 0xffff_ffff == 0,
+        r.1 & 1 == 1, (r.1 >> 1) & 1 == 1, (r.1 >> 2) & 0x3ff == 0,
+        r.1 >> 12 == 0x7_ffff_ffff_ffff,
+))]
+pub const fn amd_cmd_inv_pages_all(did: u16) -> (u64, u64) {
+    let d = did as u64;
+    let q0 = (d | (3 << 28)) << 32;
+    let q1 = 0x7fff_ffff_ffff_f003;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(q0 >> 60 == 3 && (q0 >> 32) & 0xffff == d && (q0 >> 48) & 0xfff == 0
+            && q0 & 0xffff_ffff == 0) by (bit_vector) requires q0 == (d | (3u64 << 28)) << 32, d <= 0xffff;
+        assert(0x7fff_ffff_ffff_f003u64 & 1 == 1 && (0x7fff_ffff_ffff_f003u64 >> 1) & 1 == 1
+            && (0x7fff_ffff_ffff_f003u64 >> 2) & 0x3ff == 0
+            && 0x7fff_ffff_ffff_f003u64 >> 12 == 0x7_ffff_ffff_ffffu64) by (bit_vector);
+    }
+    (q0, q1)
+}
+
+/// AMD-Vi command: COMPLETION_WAIT with store: opcode 01h, S=1 (bit 0),
+/// I=0 (no interrupt), F=0, store address 51:3 (qword aligned, taken from
+/// `sem`), store data = qword 1.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.0 >> 60 == 1, r.0 & 1 == 1, (r.0 >> 1) & 3 == 0,
+        r.0 & 0x000f_ffff_ffff_fff8 == sem & 0x000f_ffff_ffff_fff8,
+        (r.0 >> 52) & 0xff == 0,
+        r.1 == data,
+))]
+pub const fn amd_cmd_completion_wait(sem: u64, data: u64) -> (u64, u64) {
+    let q0 = (sem & 0x000f_ffff_ffff_fff8) | 1 | (1 << 60);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(q0 >> 60 == 1 && q0 & 1 == 1 && (q0 >> 1) & 3 == 0
+            && q0 & 0x000f_ffff_ffff_fff8 == sem & 0x000f_ffff_ffff_fff8u64
+            && (q0 >> 52) & 0xff == 0) by (bit_vector)
+            requires q0 == (sem & 0x000f_ffff_ffff_fff8u64) | 1 | (1u64 << 60);
+    }
+    (q0, data)
+}
+
+/// AMD-Vi event log entry, first qword: `(DeviceID 15:0, write = RW flag
+/// (bit 53 = flags bit 5 of dword 1), EventCode 63:60)`.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.0 as u64 == lo & 0xffff, r.1 == ((lo >> 53) & 1 == 1), r.2 == lo >> 60,
+))]
+pub const fn amd_event_decode(lo: u64) -> (u16, bool, u64) {
+    ((lo & 0xffff) as u16, (lo >> 53) & 1 == 1, lo >> 60)
+}

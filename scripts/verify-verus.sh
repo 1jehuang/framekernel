@@ -55,6 +55,16 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|0x2 | (1 << 4) | (1 << 6) | (1 << 7)|0x2 | (1 << 4) | (1 << 6)|VT-d IOTLB invalidation without read drain"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|0x5 | (1 << 5) | (s << 32)|0x5 | (1 << 4) | (s << 32)|VT-d invalidation wait raises an interrupt instead of writing status"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|let hi = a | (d << 8);|let hi = a | (d << 3);|VT-d context entry DID in the wrong field (domains alias)"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|d | (2 << 60)|d | (3 << 60)|AMD-Vi INVALIDATE_DEVTAB_ENTRY with the wrong opcode"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|0x7fff_ffff_ffff_f003;|0x7fff_ffff_ffff_f001;|AMD-Vi domain invalidation skips page-directory entries"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|| 1 | (1 << 60)|| 3 | (1 << 60)|AMD-Vi COMPLETION_WAIT sets the interrupt bit"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|(0, DTE_BLOCKED),|(0, q0),|AMD-Vi DTE translates before quadwords 1..3 are written"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|} else if rollback_ok {|} else if true {|failed attach releases grants after a failed rollback invalidation"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|if cleared \&\& reflush_ok {|if cleared {|grant released after a failed retry invalidation"
+  "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|let r = ((tail \& 0xff0) + 16) \& 0xff0;|let r = (tail \& 0xff0) + 16;|VT-d invalidation queue tail runs off the 4 KiB queue"
   "crates/kernel/verus/cpu_acct.rs|crates/kernel/src/cpu_acct.rs|    let d = if now > since { now - since } else { 0 };|    let d = if now > since { now - since } else { since - now };|a clock read behind the dispatch stamp bills CPU time (thaw/TSC skew overcharge)"
   "crates/kernel/verus/cpu_acct.rs|crates/kernel/src/cpu_acct.rs|        acc + d|        acc + d / 2|busy CPU time under-billed (conservation broken)"
   "crates/kernel/verus/cpu_acct.rs|crates/kernel/src/cpu_acct.rs|    let s = if sys < ps {|    let s = if false {|cpu.stat system_usec goes backward across reads"

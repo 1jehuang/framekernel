@@ -38,7 +38,7 @@ pub const fn source_id(bus: u8, dev: u8, func: u8) -> u16 {
 /// Legacy-mode root entry (lower 64 bits) pointing at a bus's context table.
 #[inline]
 pub const fn root_entry(ctx_table: u64) -> u64 {
-    (ctx_table & PTE_ADDR_MASK) | 1
+    plan::vtd_root_entry(ctx_table)
 }
 
 /// Legacy-mode context entry `(lo, hi)`: present, translation type 0
@@ -46,10 +46,7 @@ pub const fn root_entry(ctx_table: u64) -> u64 {
 /// `aw` (1 = 3-level/39-bit, 2 = 4-level/48-bit) and domain `did`.
 #[inline]
 pub const fn context_entry(slpt: u64, did: u16, aw: u8) -> (u64, u64) {
-    (
-        (slpt & PTE_ADDR_MASK) | 1,
-        (aw as u64 & 7) | ((did as u64) << 8),
-    )
+    plan::vtd_context_entry(slpt, did, aw)
 }
 
 /// AMD-Vi device table entry bits (AMD IOMMU spec, DTE quadword 0).
@@ -208,18 +205,15 @@ pub const fn vtd_msi_handle(addr: u32) -> Option<u16> {
 /// VT-d queued-invalidation descriptors (low qword; high qword 0 except for
 /// wait). Global context-cache, global IOTLB with read/write drain, global
 /// interrupt entry cache, and an invalidation wait with status write.
-pub const QI_CC_GLOBAL: u64 = 0x1 | (1 << 4);
-pub const QI_IOTLB_GLOBAL: u64 = 0x2 | (1 << 4) | (1 << 6) | (1 << 7);
-pub const QI_IEC_GLOBAL: u64 = 0x4;
-#[inline]
-pub const fn qi_wait(status: u32, addr: u64) -> (u64, u64) {
-    (0x5 | (1 << 5) | ((status as u64) << 32), addr & !3)
-}
+pub const QI_CC_GLOBAL: u64 = plan::qi_cc_global();
+pub const QI_IOTLB_GLOBAL: u64 = plan::qi_iotlb_global();
+pub const QI_IEC_GLOBAL: u64 = plan::qi_iec_global();
+pub use plan::qi_wait;
 
 /// Next invalidation-queue tail (byte offset in a 4 KiB, 256-entry queue).
 #[inline]
 pub const fn qi_next_tail(tail: u64) -> u64 {
-    ((tail & 0xff0) + 16) & 0xff0
+    plan::qi_next_tail(tail)
 }
 
 /// Decode a context entry back into `(slpt, did)` if present.
@@ -1225,15 +1219,7 @@ mod hw {
         }
         fn push_wait(&mut self) -> Result<(), &'static str> {
             let sem = self.0.sem;
-            amd_submit(
-                self.0,
-                [
-                    (sem as u32 & !7) | 1,
-                    ((sem >> 32) as u32 & 0x000f_ffff) | (1 << 28),
-                    1,
-                    0,
-                ],
-            )
+            amd_submit(self.0, amd_cmd(plan::amd_cmd_completion_wait(sem, 1)))
         }
         fn ring(&mut self) {}
         fn poll(&mut self) -> InvPoll {
@@ -1255,12 +1241,22 @@ mod hw {
     }
 
     fn amd_inv_dte(u: &AmdUnit, devid: u16) -> Result<(), &'static str> {
-        amd_submit(u, [devid as u32, 2 << 28, 0, 0])
+        amd_submit(u, amd_cmd(plan::amd_cmd_inv_dte(devid)))
+    }
+
+    /// Split a proved two-qword command into the dword layout `amd_submit` takes.
+    const fn amd_cmd(q: (u64, u64)) -> [u32; 4] {
+        [
+            q.0 as u32,
+            (q.0 >> 32) as u32,
+            q.1 as u32,
+            (q.1 >> 32) as u32,
+        ]
     }
 
     /// INVALIDATE_IOMMU_PAGES for the whole domain (S=1, PDE=1, all-ones address).
     fn amd_inv_dom(u: &AmdUnit, did: u16) -> Result<(), &'static str> {
-        amd_submit(u, [0, did as u32 | (3 << 28), 0xffff_f000 | 3, 0x7fff_ffff])
+        amd_submit(u, amd_cmd(plan::amd_cmd_inv_pages_all(did)))
     }
 
     fn amd_init_unit(
@@ -1499,18 +1495,13 @@ mod hw {
             while head != tail {
                 let lo = mem_r64(u.evt + head);
                 let addr = mem_r64(u.evt + head + 8);
-                let code = (lo >> 60) & 0xf;
-                let sid = lo as u16;
+                let (sid, is_write, code) = plan::amd_event_decode(lo);
                 crate::kprintln!(
                     "[rust-kernel] IOMMU fault: sid {:02x}:{:02x}.{} {} addr {:#x} reason {:#x}",
                     sid >> 8,
                     (sid >> 3) & 0x1f,
                     sid & 7,
-                    if (lo >> 32) & (1 << 21) != 0 {
-                        "write"
-                    } else {
-                        "read"
-                    },
+                    if is_write { "write" } else { "read" },
                     addr & PTE_ADDR_MASK,
                     code
                 );
