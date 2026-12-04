@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Structural every-path check: control-plane secrets never reach a tenant
+(AGENTS.md invariant 4, "Secrets out of tenants").
+
+The only control-plane secret the kernel holds is the snapshot sealing host
+key (UEFI `RkSnapKey`, boot-services-only). Its whole flow is pinned here:
+
+  loader   boot-uefi `read_host_key` -> `hal::boot::host_key::set` (the only
+           `set` call), local copies wiped (volatile).
+  slot     `hal::boot::host_key` (Kani `prove_host_key_taken_once_and_wiped`,
+           Verus `next_state`): handed out at most once, slot wiped.
+  derive   `image_io::seal_key` is the only `host_key::take` caller; the raw
+           host key only feeds `snapshot_seal::tenant_key` and is wiped. The
+           derived key lives only in the private `SEAL` static, read only by
+           `seal_key` (private fn).
+  use      every `seal_key()` result is bound as `(mut seal_k, tenant)` and `seal_k` is
+           used only as the first argument of `snapshot_seal::seal/open`
+           and then wiped. Neither returns key bytes: `seal` emits
+           body || tenant || HMAC tag, `open` a sub-slice of its input, and in
+           `snapshot_seal.rs` `key` only reaches the HMAC constructor.
+
+So no syscall, VFS write, user copy or log line can be handed the key; the
+only key-dependent bytes a tenant sees are HMAC-SHA256 tags (PRF assumption).
+
+`--mutants` re-runs the check on in-memory mutations (each must FAIL).
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+IMAGE_IO = "crates/kernel/src/linux_abi/tasks/live_snapshot/image_io.rs"
+SEAL_RS = "crates/kernel/src/snapshot_seal.rs"
+UEFI = "crates/boot-uefi/src/uefi.rs"
+
+
+def fn_body(src, name):
+    """(signature line, body text) of the first `fn name`."""
+    m = re.search(r"^([^\n]*\bfn " + re.escape(name) + r"\b[^\n]*)", src, re.M)
+    if not m:
+        return None, None
+    i = src.index("{", m.end(1) - 1 if src[m.end(1) - 1] == "{" else m.end(1))
+    depth = 0
+    for j in range(i, len(src)):
+        if src[j] == "{":
+            depth += 1
+        elif src[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return m.group(1), src[i : j + 1]
+    return m.group(1), src[i:]
+
+
+def strip_comments(s):
+    s = re.sub(r'"(?:[^"\\\n]|\\.)*"', '""', s)
+    return re.sub(r"//[^\n]*", "", s)
+
+
+def rs_files():
+    for p in sorted((ROOT / "crates").rglob("*.rs")):
+        rel = str(p.relative_to(ROOT))
+        if "/verus/" in rel or "/target/" in rel:
+            continue
+        yield rel
+
+
+def check(files):
+    errs = []
+    src = {k: strip_comments(v) for k, v in files.items()}
+    # Loader is the only `set`; seal_key the only `take` / `tenant_key` user.
+    for rel, s in src.items():
+        if "host_key::set(" in s and rel != UEFI:
+            errs.append(f"{rel}: host_key::set outside the loader")
+        if "host_key::take(" in s and rel != IMAGE_IO:
+            errs.append(f"{rel}: host_key::take outside image_io::seal_key")
+        if re.search(r"\btenant_key\(", s) and rel not in (IMAGE_IO, SEAL_RS):
+            errs.append(f"{rel}: tenant_key used outside seal_key")
+        if rel != IMAGE_IO and re.search(r"\bseal_key\b", s):
+            errs.append(f"{rel}: seal_key referenced outside image_io")
+    io = src[IMAGE_IO]
+    sig, body = fn_body(io, "seal_key")
+    if body is None:
+        return errs + ["image_io: seal_key not found"]
+    if re.match(r"\s*pub", sig):
+        errs.append("image_io: seal_key must stay private")
+    rest = io.replace(body, "")
+    if io.count("host_key::take(") != body.count("host_key::take("):
+        errs.append("image_io: host_key::take outside seal_key")
+    if io.count("tenant_key(") != body.count("tenant_key("):
+        errs.append("image_io: tenant_key outside seal_key")
+    seal_uses = [m.start() for m in re.finditer(r"\bSEAL\b", rest)]
+    decl = re.findall(r"^static SEAL: ", rest, re.M)
+    if len(seal_uses) != len(decl) or len(decl) != 1:
+        errs.append("image_io: SEAL must be a private static touched only by seal_key")
+    if re.search(r"pub[^\n]*static SEAL", io):
+        errs.append("image_io: SEAL must not be pub")
+    # The raw host key: only into tenant_key, then wiped.
+    allowed = (
+        r"if let Some\(mut host\) = hal::boot::host_key::take\(\) \{",
+        r"let k = snapshot_seal::tenant_key\(&host, DEFAULT_TENANT\);",
+        r"host\.fill\(0\);",
+        r"core::hint::black_box\(&host\);",
+    )
+    for u in [l.strip() for l in body.split("\n") if re.search(r"\bhost\b", l)]:
+        if not any(re.fullmatch(a, u) for a in allowed):
+            errs.append(f"image_io: raw host key used as `{u}`")
+    # Every caller: `let (key, tenant) = seal_key();`, key only into seal/open.
+    calls = [m.start() for m in re.finditer(r"\bseal_key\(\)", rest)]
+    if not calls:
+        errs.append("image_io: no seal_key() caller found (check is vacuous)")
+    for name in re.findall(r"fn (\w+)", rest):
+        _, b = fn_body(rest, name)
+        if b is None or "seal_key()" not in b:
+            continue
+        if not re.search(r"let \(mut seal_k, tenant\) = seal_key\(\);", b):
+            errs.append(f"image_io::{name}: seal_key() result must be bound as (mut seal_k, tenant)")
+        for m in re.finditer(r"\bseal_k\b", b):
+            ctx = b[max(0, m.start() - 40) : m.end() + 20]
+            ok = (
+                re.search(r"let \(mut seal_k, tenant\) = seal_key", ctx)
+                or re.search(r"snapshot_seal::(seal|open)\(&seal_k, ", ctx)
+                or re.search(r"\bseal_k\.fill\(0\)", ctx)
+                or re.search(r"black_box\(&seal_k\)", ctx)
+            )
+            if not ok:
+                errs.append(f"image_io::{name}: key escapes: ...{ctx.strip()}...")
+        if not re.search(r"\bseal_k\.fill\(0\)", b):
+            errs.append(f"image_io::{name}: stack copy of the key is not wiped")
+    # snapshot_seal: key reaches only the HMAC constructor.
+    ss = src[SEAL_RS]
+    for fname in ("seal", "open", "tenant_key", "hmac_sha256", "mac"):
+        _, b = fn_body(ss, fname)
+        if b is None:
+            errs.append(f"snapshot_seal: {fname} not found")
+            continue
+        for m in re.finditer(r"\b(key|host)\b", b):
+            ctx = b[max(0, m.start() - 40) : m.end() + 5]
+            if not re.search(r"(hmac_sha256|mac|new_from_slice)\((key|host)\b", ctx):
+                errs.append(f"snapshot_seal::{fname}: key used outside HMAC: ...{ctx.strip()}...")
+    return errs
+
+
+MUTANTS = [
+    (IMAGE_IO, "fn seal_key() ->", "pub fn seal_key() ->", "seal_key exported"),
+    (IMAGE_IO, "    let sealed = snapshot_seal::seal(&seal_k, tenant, &img.encode());",
+     "    let sealed = snapshot_seal::seal(&seal_k, tenant, &img.encode());\n    let _leak = seal_k;", "key copied out of the seal call"),
+    (IMAGE_IO, "    let opened = snapshot_seal::open(&seal_k, tenant, sealed);\n    // Wipe the stack copy of the sealing key.\n    seal_k.fill(0);", "    let opened = snapshot_seal::open(&seal_k, tenant, sealed);", "import leaves the key stack copy unwiped"),
+    (SEAL_RS, "    out.extend_from_slice(&tag);", "    out.extend_from_slice(&tag);\n    out.extend_from_slice(key);",
+     "seal appends the key to the image"),
+    (IMAGE_IO, "            host.fill(0);", "            SEAL_LEAK.lock().replace(host);", "raw host key stored"),
+]
+
+
+def load():
+    return {rel: (ROOT / rel).read_text() for rel in rs_files()}
+
+
+def main():
+    files = load()
+    errs = check(files)
+    for e in errs:
+        print("FAIL", e)
+    if errs:
+        sys.exit(1)
+    print("[secret-flow] OK: host key set once by loader, taken once by seal_key, only HMAC tags leave")
+    if "--mutants" in sys.argv:
+        bad = 0
+        for rel, old, new, what in MUTANTS:
+            if files[rel].count(old) != 1:
+                print(f"FAIL mutant '{what}': pattern not found exactly once in {rel}")
+                bad = 1
+                continue
+            m = dict(files)
+            m[rel] = files[rel].replace(old, new)
+            if check(m):
+                print(f"[secret-flow] killed mutant: {what}")
+            else:
+                print(f"FAIL mutant survived: {what}")
+                bad = 1
+        sys.exit(bad)
+
+
+if __name__ == "__main__":
+    main()

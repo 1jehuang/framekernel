@@ -239,4 +239,5 @@ done
 # Structural every-path lint for pid-taking syscalls (calf, P1.3); its own
 # mutants must all be killed.
 python3 scripts/verify-pid-reach.py --mutants || { echo "[verus] FAIL verify-pid-reach.py" >&2; fail=1; }
+python3 scripts/verify-secret-flow.py --mutants || { echo "[verus] FAIL verify-secret-flow.py" >&2; fail=1; }
 [[ $fail == 0 ]] && echo "[verus] OK" || { echo "[verus] FAILED" >&2; exit 1; }

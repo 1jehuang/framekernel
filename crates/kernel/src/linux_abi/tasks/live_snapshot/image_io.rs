@@ -1188,8 +1188,12 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     }
     drop(snaps);
     report_breakdown(&img);
-    let (key, tenant) = seal_key();
-    Ok(snapshot_seal::seal(&key, tenant, &img.encode()))
+    let (mut seal_k, tenant) = seal_key();
+    let sealed = snapshot_seal::seal(&seal_k, tenant, &img.encode());
+    // Wipe the stack copy of the sealing key.
+    seal_k.fill(0);
+    core::hint::black_box(&seal_k);
+    Ok(sealed)
 }
 
 /// `[acct]` line: where an image's bytes go (pages by mapping kind, distinct
@@ -1313,8 +1317,12 @@ fn build_space(img: &SnapImage, pi: &ProcImage, files: &[FileRef]) -> Result<u64
 const MAX_IMAGE_TREE: usize = 64;
 
 fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
-    let (key, tenant) = seal_key();
-    let body = snapshot_seal::open(&key, tenant, sealed).map_err(|e| match e {
+    let (mut seal_k, tenant) = seal_key();
+    let opened = snapshot_seal::open(&seal_k, tenant, sealed);
+    // Wipe the stack copy of the sealing key.
+    seal_k.fill(0);
+    core::hint::black_box(&seal_k);
+    let body = opened.map_err(|e| match e {
         SealError::WrongTenant => -EPERM,
         _ => -EINVAL,
     })?;
