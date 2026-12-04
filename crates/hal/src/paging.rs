@@ -1319,7 +1319,6 @@ mod x86_64 {
         /// kernel pages mapped into every user address space.
         pub(in super::super) fn build() -> Result<u64, &'static str> {
             let t = mm::alloc_frame().ok_or("OOM building KPTI template")?;
-            mm::zero_frame(&t);
             // Lives for the whole boot: every shadow copies its kernel half.
             let t = core::mem::ManuallyDrop::new(t).addr();
             let text = crate::highhalf::section(b".kentry").ok_or("no .kentry section")?;
@@ -1482,7 +1481,6 @@ mod x86_64 {
     impl ForkMemory for Hardware {
         fn alloc_zero(&mut self) -> Result<u64, &'static str> {
             let f = mm::alloc_frame().ok_or("OOM cloning address space")?;
-            mm::zero_frame(&f);
             Ok(f.addr())
         }
         fn alloc_leaf(&mut self) -> Result<u64, &'static str> {
@@ -1490,7 +1488,6 @@ mod x86_64 {
                 mm::ChargeErr::OverLimit => "memory.max exceeded cloning address space",
                 mm::ChargeErr::NoMemory => "OOM cloning address space",
             })?;
-            mm::zero_frame(&f);
             Ok(f.addr())
         }
         fn entry(&self, table: u64, index: usize) -> u64 {

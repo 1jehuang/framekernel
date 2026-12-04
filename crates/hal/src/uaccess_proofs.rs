@@ -403,3 +403,38 @@ fn prove_usercopy_race_accesses_only_user_leaves() {
         }
     }
 }
+
+/// COST CONTRACT usercopy (production `copy_checked`, both directions): an
+/// empty copy does no work; otherwise the permission walk runs once per
+/// touched page, at most `len / 4096 + 2` times, and the byte copy (the only
+/// data movement) runs at most once, so each user byte crosses at most once
+/// per call. Denied spans never run the copy. Docs: PROOF-COVERAGE.md perf.
+#[kani::proof]
+#[kani::unwind(5)]
+fn cost_usercopy_linear_and_single_copy() {
+    let addr: u64 = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 2 * PAGE_SIZE as usize + 1);
+    let mut walks = 0usize;
+    let mut copies = 0usize;
+    let result = copy_checked(
+        addr,
+        len,
+        |_| {
+            walks += 1;
+            kani::any()
+        },
+        || {
+            copies += 1;
+            0
+        },
+    );
+    assert!(copies <= 1);
+    if len == 0 {
+        assert_eq!((walks, copies), (0, 0));
+        assert_eq!(result, Ok(()));
+    } else {
+        assert!(walks <= len / PAGE_SIZE as usize + 2);
+        assert_eq!(copies == 1, result.is_ok());
+    }
+}

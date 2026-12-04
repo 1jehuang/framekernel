@@ -222,3 +222,29 @@ fn cost_protect_page_one_walk() {
         assert_eq!(m.writes, 1);
     }
 }
+
+/// @proves_module:mm
+/// ZERO EXACTLY ONCE (production `mm::scrub_before_exposure`, the body of
+/// `alloc_frame`, `alloc_frame_charged`, `alloc_contiguous`): an issued run
+/// of `count` frames is scrubbed exactly `count` times, each frame exactly
+/// once and in order; a failed allocation scrubs nothing. Callers must not
+/// re-zero (gate: scripts/check-no-double-zero.py).
+#[kani::proof]
+#[kani::unwind(6)]
+fn cost_fresh_frame_zeroed_exactly_once() {
+    let count = u64::from(kani::any::<u8>() % 5);
+    let head: u64 = kani::any::<u32>() as u64 * 4096;
+    let ok: bool = kani::any();
+    let issued: Result<crate::mm::PhysFrame, ()> = if ok {
+        Ok(crate::mm::PhysFrame::from_raw(head))
+    } else {
+        Err(())
+    };
+    let mut n = 0u64;
+    let r = crate::mm::scrub_before_exposure(issued, count, |f| {
+        assert_eq!(f.addr(), head + n * 4096);
+        n += 1;
+    });
+    assert_eq!(r.is_ok(), ok);
+    assert_eq!(n, if ok { count } else { 0 });
+}

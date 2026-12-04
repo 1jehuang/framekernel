@@ -854,7 +854,6 @@ impl Ena {
 
     fn alloc(dev: &PciDevice) -> Result<PhysFrame, &'static str> {
         let f = crate::mm::alloc_frame().ok_or("OOM allocating ENA DMA frame")?;
-        crate::mm::zero_frame(&f);
         crate::iommu::map_dma(dev, &f, true)?;
         Ok(f)
     }
@@ -1451,7 +1450,6 @@ impl Ena {
     /// The probe frame is freed only after a completed revocation.
     pub fn stale_dma_probe(&mut self) -> Result<usize, &'static str> {
         let f = crate::mm::alloc_frame().ok_or("OOM allocating ENA stale probe frame")?;
-        crate::mm::zero_frame(&f);
         if crate::iommu::map_dma(&self.dev, &f, false).is_err() {
             crate::mm::dealloc_frame(f);
             return Err("ENA stale probe: map_dma failed");

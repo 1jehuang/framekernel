@@ -169,7 +169,6 @@ impl E1000 {
         crate::pci::enable_bus_master(dev);
         let alloc = || -> Result<PhysFrame, &'static str> {
             let f = mm::alloc_frame().ok_or("OOM allocating e1000 DMA frame")?;
-            mm::zero_frame(&f);
             crate::iommu::map_dma(dev, &f, true)?;
             Ok(f)
         };
@@ -391,7 +390,6 @@ impl E1000 {
     /// Call only while remapping translates this device.
     pub fn stale_dma_probe(&mut self) -> Result<usize, &'static str> {
         let f = mm::alloc_frame().ok_or("OOM allocating e1000 stale probe frame")?;
-        mm::zero_frame(&f);
         if crate::iommu::map_dma(&self.dev, &f, false).is_err() {
             mm::dealloc_frame(f);
             return Err("e1000 stale probe: map_dma failed");

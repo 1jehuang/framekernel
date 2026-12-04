@@ -154,8 +154,6 @@ mod driver {
         fn new(qid: u16) -> Result<Self, &'static str> {
             let sq = mm::alloc_frame().ok_or("OOM allocating NVMe SQ")?;
             let cq = mm::alloc_frame().ok_or("OOM allocating NVMe CQ")?;
-            mm::zero_frame(&sq);
-            mm::zero_frame(&cq);
             Ok(Self {
                 qid,
                 sq,
@@ -366,9 +364,7 @@ mod driver {
             let admin = QueuePair::new(0)?;
             let io = QueuePair::new(1)?;
             let dma_buf = mm::alloc_frame().ok_or("OOM allocating NVMe DMA buffer")?;
-            mm::zero_frame(&dma_buf);
             let prp_list = mm::alloc_frame().ok_or("OOM allocating NVMe PRP list")?;
-            mm::zero_frame(&prp_list);
             // Owned from here on: any early return drops `me`, which resets
             // the controller and revokes/frees every frame mapped so far.
             let mut me = Self {
@@ -521,7 +517,6 @@ mod driver {
         /// Returns the fault count.
         pub fn stale_dma_probe(&mut self) -> Result<usize, &'static str> {
             let f = mm::alloc_frame().ok_or("OOM allocating stale-DMA probe frame")?;
-            mm::zero_frame(&f);
             if crate::iommu::map_dma(&self.dev, &f, true).is_err() {
                 mm::dealloc_frame(f);
                 return Err("stale probe: map_dma failed");
@@ -568,7 +563,6 @@ mod driver {
         /// Returns the number of faults observed.
         pub fn unmapped_dma_probe(&mut self) -> Result<usize, &'static str> {
             let stray = mm::alloc_frame().ok_or("OOM allocating IOMMU probe frame")?;
-            mm::zero_frame(&stray);
             let _ = crate::iommu::poll_faults();
             let mut cmd = SqEntry::ZERO;
             cmd.cdw0 = 0x06;
