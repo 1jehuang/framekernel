@@ -61,6 +61,9 @@ MUTANTS=(
   "crates/hal/verus/frame_spec.rs|crates/hal/src/frame_spec.rs|    if quiescent(s, f) {|    if cnt(s.pins, f) == 0 {|frame freed while a PTE or unacked TLB entry still reaches it"
   "crates/hal/verus/iommu_spec.rs|crates/hal/src/iommu_spec.rs|ledger: s.ledger.remove(f), pt: s.pt.remove((d, f))|ledger: s.ledger.remove(f), pt: s.pt|IOMMU unmap revokes the grant but leaves the PTE"
   "crates/hal/verus/kpti_spec.rs|crates/hal/src/kpti_spec.rs|    va % PAGE == 0 \&\& in_span(va, s)|    va % PAGE == 0|KPTI template maps pages outside the allowlist spans"
+  "crates/kernel/verus/pathwalk.rs|crates/kernel/src/pathwalk.rs|        if clen == 2 \&\& dot \&\& scratch[start + 1] == b'.' {|        if clen == 2 \&\& dot \&\& scratch[start + 1] == b'x' {|walk appends a '..' component (escapes the tenant root)"
+  "crates/kernel/verus/pathwalk.rs|crates/kernel/src/pathwalk.rs|        if clen == 1 \&\& dot {|        if clen == 1 \&\& dot \&\& false {|walk appends a '.' component"
+  "crates/kernel/verus/pathwalk.rs|crates/kernel/src/pathwalk.rs|    if k - 1 < n { k - 1 } else { 0 }|    if k - 1 < n { k } else { 0 }|'..' leaves a trailing slash / empty component"
 )
 
 fail=0

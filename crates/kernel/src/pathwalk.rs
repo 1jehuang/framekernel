@@ -13,13 +13,17 @@
 //! harness drives `lookup` with arbitrary answers and hostile link targets).
 
 /// Linux `MAXSYMLINKS`: link expansions per lookup before `ELOOP`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAXSYMLINKS: u32 = 40;
 /// Linux `NAME_MAX`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const NAME_MAX: usize = 255;
 /// Linux `PATH_MAX` (including the NUL).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PATH_MAX: usize = 4096;
 
 /// What a canonical absolute path names, as seen by the walk.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Node<'a> {
     Missing,
@@ -30,6 +34,7 @@ pub enum Node<'a> {
     Symlink(&'a [u8]),
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalkError {
     /// ENOENT: empty path, empty link target, or a missing non-final component.
@@ -46,6 +51,7 @@ pub enum WalkError {
 }
 
 /// Result of a successful walk.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Walked {
     /// Length of the canonical absolute path written to `out`.
@@ -58,6 +64,214 @@ pub struct Walked {
     pub trailing_slash: bool,
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// `s[j..]` starts with a `.` or `..` component.
+pub open spec fn dot_at(s: Seq<u8>, j: int) -> bool {
+    0 <= j < s.len() && s[j] == 0x2e && (j + 1 == s.len() || s[j + 1] == 0x2f
+        || (s[j + 1] == 0x2e && (j + 2 == s.len() || s[j + 2] == 0x2f)))
+}
+
+/// Canonical absolute path below the tenant root (`mounts::is_normalized_bytes`
+/// without the `/` case): empty (the root itself, as a prefix) or `/c1/c2..`
+/// with every component non-empty and not `.` / `..`. Such a path can never
+/// name anything above the tenant root `/`.
+pub open spec fn canon(s: Seq<u8>) -> bool {
+    s.len() == 0 || (s[0] == 0x2f && s[s.len() - 1] != 0x2f && forall|i: int|
+        0 <= i < s.len() - 1 && #[trigger] s[i] == 0x2f ==> s[i + 1] != 0x2f && !dot_at(s, i + 1))
+}
+
+/// The walk's result: `/` or a non-empty canonical path.
+pub open spec fn contained(s: Seq<u8>) -> bool {
+    (s.len() == 1 && s[0] == 0x2f) || (s.len() > 0 && canon(s))
+}
+
+/// Cutting a canonical path just before one of its `/` keeps it canonical
+/// (`..` pops a component).
+pub proof fn lemma_cut(s: Seq<u8>, m: int)
+    requires canon(s), 0 <= m < s.len(), s[m] == 0x2f,
+    ensures canon(s.subrange(0, m)),
+{
+    let t = s.subrange(0, m);
+    if m > 0 {
+        assert(s[m - 1] != 0x2f) by {
+            if s[m - 1] == 0x2f { assert(s[m - 1 + 1] != 0x2f); }
+        }
+        assert forall|i: int| 0 <= i < t.len() - 1 && #[trigger] t[i] == 0x2f
+            implies t[i + 1] != 0x2f && !dot_at(t, i + 1) by {
+            assert(s[i] == 0x2f);
+            assert(!dot_at(s, i + 1));
+        }
+    }
+}
+
+/// Appending `/c` for a non-empty `c` without `/` that is not `.`/`..`
+/// keeps a path canonical.
+pub proof fn lemma_push(s: Seq<u8>, c: Seq<u8>)
+    requires
+        canon(s),
+        c.len() > 0,
+        forall|k: int| 0 <= k < c.len() ==> #[trigger] c[k] != 0x2f,
+        !(c.len() == 1 && c[0] == 0x2e),
+        !(c.len() == 2 && c[0] == 0x2e && c[1] == 0x2e),
+    ensures canon(s.push(0x2f) + c),
+{
+    let t = s.push(0x2f) + c;
+    let n = s.len() as int;
+    assert(t[n] == 0x2f);
+    assert forall|i: int| 0 <= i < t.len() - 1 && #[trigger] t[i] == 0x2f
+        implies t[i + 1] != 0x2f && !dot_at(t, i + 1) by {
+        if i < n {
+            assert(s[i] == 0x2f);
+            if i < n - 1 {
+                assert(!dot_at(s, i + 1));
+                assert(t[i + 1] == s[i + 1]);
+                if i + 2 < n { assert(t[i + 2] == s[i + 2]); }
+                if i + 3 <= n && i + 2 < t.len() { }
+            } else {
+                assert(s[n - 1] != 0x2f);
+            }
+        } else if i == n {
+            assert(t[n + 1] == c[0]);
+            if c.len() >= 2 { assert(t[n + 2] == c[1]); }
+            if c.len() >= 3 { assert(t[n + 3] == c[2]); }
+        } else {
+            assert(t[i] == c[i - n - 1]);
+        }
+    }
+}
+
+} // verus!
+
+/// The lookup the walk asks about canonical absolute prefixes. Any closure
+/// `FnMut(&[u8]) -> Node` is one; the proof assumes nothing about answers.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub trait Lookup<'s> {
+    fn lookup(&mut self, p: &[u8]) -> Node<'s>;
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+impl<'s, F: FnMut(&[u8]) -> Node<'s>> Lookup<'s> for F {
+    fn lookup(&mut self, p: &[u8]) -> Node<'s> {
+        self(p)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
+fn lookup_prefix<'s, L: Lookup<'s>>(l: &mut L, out: &[u8], n: usize) -> Node<'s> {
+    l.lookup(&out[..n])
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+fn has_nul(b: &[u8]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= b.len(),
+        decreases b.len() - i,
+    ))]
+    while i < b.len() {
+        if b[i] == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `..`: drop the last component of the canonical prefix `out[..n]`.
+#[cfg_attr(verus_keep_ghost, verus_spec(m =>
+    requires n <= out.len(), canon(out@.subrange(0, n as int)),
+    ensures m <= n, canon(out@.subrange(0, m as int)),
+))]
+fn pop(out: &[u8], n: usize) -> usize {
+    let mut k = n;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant k <= n, n <= out.len(),
+        decreases k,
+    ))]
+    while k > 0 && out[k - 1] != b'/' {
+        k -= 1;
+    }
+    if k == 0 {
+        return 0;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let s = out@.subrange(0, n as int);
+        if k - 1 < n {
+            assert(s[k - 1] == 0x2f);
+            lemma_cut(s, k - 1);
+            assert(s.subrange(0, k - 1) =~= out@.subrange(0, k - 1));
+        }
+    }
+    if k - 1 < n { k - 1 } else { 0 }
+}
+
+/// Append `/` + `scratch[start..pos]` to the canonical prefix `out[..n]`;
+/// `None` if it does not fit (ENAMETOOLONG).
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        n <= old(out).len(),
+        start < pos <= scratch.len(),
+        canon(old(out)@.subrange(0, n as int)),
+        forall|k: int| start <= k < pos ==> #[trigger] scratch@[k] != 0x2f,
+        !(pos - start == 1 && scratch@[start as int] == 0x2e),
+        !(pos - start == 2 && scratch@[start as int] == 0x2e && scratch@[start + 1] == 0x2e),
+    ensures
+        final(out).len() == old(out).len(),
+        match r {
+            Some(m) => m <= final(out).len() && canon(final(out)@.subrange(0, m as int))
+                && final(out)@.subrange(0, n as int) =~= old(out)@.subrange(0, n as int),
+            None => final(out)@ =~= old(out)@,
+        },
+))]
+fn push(out: &mut [u8], n: usize, scratch: &[u8], start: usize, pos: usize) -> Option<usize> {
+    let clen = pos - start;
+    if clen >= out.len() || n >= out.len() - clen {
+        return None;
+    }
+    out[n] = b'/';
+    let mut k = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            k <= clen, clen == pos - start, pos <= scratch.len(), n + 1 + clen <= out.len(),
+            out.len() == old(out).len(),
+            out@.subrange(0, n as int) =~= old(out)@.subrange(0, n as int),
+            out@[n as int] == 0x2f,
+            forall|j: int| 0 <= j < k ==> #[trigger] out@[n + 1 + j] == scratch@[start + j],
+        decreases clen - k,
+    ))]
+    while k < clen {
+        out[n + 1 + k] = scratch[start + k];
+        k += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let s = old(out)@.subrange(0, n as int);
+        let c = scratch@.subrange(start as int, pos as int);
+        assert forall|j: int| 0 <= j < c.len() implies #[trigger] c[j] != 0x2f by {
+            assert(c[j] == scratch@[start + j]);
+        }
+        lemma_push(s, c);
+        let t = s.push(0x2f) + c;
+        assert forall|j: int| 0 <= j < n + 1 + clen implies #[trigger] out@[j] == t[j] by {
+            if j < n {
+                assert(out@.subrange(0, n as int)[j] == old(out)@.subrange(0, n as int)[j]);
+            } else if j > n {
+                let q = j - n - 1;
+                assert(out@[n + 1 + q] == scratch@[start + q]);
+                assert(c[q] == scratch@[start + q]);
+            }
+        }
+        assert(out@.subrange(0, (n + 1 + clen) as int) =~= s.push(0x2f) + c);
+    }
+    Some(n + 1 + clen)
+}
+
 /// Resolve `raw` against the canonical absolute `cwd` (a cwd or dirfd path).
 ///
 /// `out` receives the canonical absolute path; `scratch` holds the unwalked
@@ -68,7 +282,11 @@ pub struct Walked {
 /// Containment: `out` only ever holds `/name` components appended to `cwd`
 /// or to the root, `..` pops one component and stops at the root, and an
 /// absolute link target resets `out` to the root, so the result can never
-/// name anything above `/` (proved by `prove_walk_contained`).
+/// name anything above `/`. Proved by Verus for every input length, every
+/// symlink depth (`max_links`) and every filesystem (`walk_in`, crate root
+/// `crates/kernel/verus/pathwalk.rs`), plus the bounded Kani
+/// `prove_walk_contained` against `mounts::is_normalized_bytes`.
+#[cfg_attr(verus_keep_ghost, verifier::external_body)]
 pub fn walk<'s>(
     cwd: &[u8],
     raw: &[u8],
@@ -78,10 +296,34 @@ pub fn walk<'s>(
     out: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<Walked, WalkError> {
-    if raw.is_empty() {
+    walk_in(cwd, raw, follow_last, max_links, &mut lookup, out, scratch)
+}
+
+/// [`walk`] over a [`Lookup`]; the verified body.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        cwd@ == seq![0x2fu8] || canon(cwd@),
+    ensures
+        final(out).len() == old(out).len(),
+        match r {
+            Ok(w) => w.len <= final(out).len() && contained(final(out)@.subrange(0, w.len as int)),
+            Err(_) => true,
+        },
+))]
+#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+pub fn walk_in<'s, L: Lookup<'s>>(
+    cwd: &[u8],
+    raw: &[u8],
+    follow_last: bool,
+    max_links: u32,
+    lookup: &mut L,
+    out: &mut [u8],
+    scratch: &mut [u8],
+) -> Result<Walked, WalkError> {
+    if raw.len() == 0 {
         return Err(WalkError::NotFound);
     }
-    if raw.contains(&0) {
+    if has_nul(raw) {
         return Err(WalkError::Invalid);
     }
     if raw.len() > scratch.len() {
@@ -89,16 +331,37 @@ pub fn walk<'s>(
     }
     let end = scratch.len();
     let mut pos = end - raw.len();
-    scratch[pos..].copy_from_slice(raw);
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= raw.len(), pos + raw.len() == end, end == scratch.len(),
+        decreases raw.len() - i,
+    ))]
+    while i < raw.len() {
+        scratch[pos + i] = raw[i];
+        i += 1;
+    }
     let mut n = 0;
-    if raw[0] != b'/' {
+    if raw[0] != b'/' && !(cwd.len() == 1 && cwd[0] == b'/') {
         // `cwd` is canonical; "/" is the empty root prefix.
-        let c = if cwd == b"/" { &[][..] } else { cwd };
-        if c.len() > out.len() {
+        if cwd.len() > out.len() {
             return Err(WalkError::NameTooLong);
         }
-        out[..c.len()].copy_from_slice(c);
-        n = c.len();
+        let mut k = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                k <= cwd.len(), cwd.len() <= out.len(), out.len() == old(out).len(),
+                forall|j: int| 0 <= j < k ==> #[trigger] out@[j] == cwd@[j],
+            decreases cwd.len() - k,
+        ))]
+        while k < cwd.len() {
+            out[k] = cwd[k];
+            k += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(out@.subrange(0, cwd.len() as int) =~= cwd@);
+        }
+        n = cwd.len();
     }
     let mut links = 0u32;
     let mut res = Walked {
@@ -107,7 +370,16 @@ pub fn walk<'s>(
         link: false,
         trailing_slash: raw[raw.len() - 1] == b'/',
     };
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            pos <= end, end == scratch.len(), n <= out.len(), out.len() == old(out).len(),
+            canon(out@.subrange(0, n as int)),
+    ))]
     loop {
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant pos <= end, end == scratch.len(),
+            decreases end - pos,
+        ))]
         while pos < end && scratch[pos] == b'/' {
             pos += 1;
         }
@@ -115,12 +387,22 @@ pub fn walk<'s>(
             break;
         }
         let start = pos;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                start <= pos <= end, end == scratch.len(),
+                forall|k: int| start <= k < pos ==> #[trigger] scratch@[k] != 0x2f,
+            decreases end - pos,
+        ))]
         while pos < end && scratch[pos] != b'/' {
             pos += 1;
         }
         let clen = pos - start;
         // Last component: only slashes (if anything) remain.
         let mut k = pos;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant pos <= k <= end, end == scratch.len(),
+            decreases end - k,
+        ))]
         while k < end && scratch[k] == b'/' {
             k += 1;
         }
@@ -134,19 +416,14 @@ pub fn walk<'s>(
             continue;
         }
         if clen == 2 && dot && scratch[start + 1] == b'.' {
-            while n > 0 && out[n - 1] != b'/' {
-                n -= 1;
-            }
-            n = n.saturating_sub(1);
+            n = pop(out, n);
             continue;
         }
-        let cand = n + 1 + clen;
-        if cand > out.len() {
-            return Err(WalkError::NameTooLong);
-        }
-        out[n] = b'/';
-        out[n + 1..cand].copy_from_slice(&scratch[start..pos]);
-        match lookup(&out[..cand]) {
+        let cand = match push(out, n, scratch, start, pos) {
+            Some(c) => c,
+            None => return Err(WalkError::NameTooLong),
+        };
+        match lookup_prefix(lookup, out, cand) {
             Node::Dir => n = cand,
             Node::Missing => {
                 if !last {
@@ -167,14 +444,14 @@ pub fn walk<'s>(
                     res.link = true;
                     continue;
                 }
-                links += 1;
-                if links > max_links {
+                if links >= max_links {
                     return Err(WalkError::Loop);
                 }
-                if target.is_empty() {
+                links += 1;
+                if target.len() == 0 {
                     return Err(WalkError::NotFound);
                 }
-                if target.contains(&0) {
+                if has_nul(target) {
                     return Err(WalkError::Invalid);
                 }
                 // Splice `target` in front of the unwalked remainder, which
@@ -184,7 +461,15 @@ pub fn walk<'s>(
                     return Err(WalkError::NameTooLong);
                 }
                 pos -= target.len();
-                scratch[pos..pos + target.len()].copy_from_slice(target);
+                let mut t = 0;
+                #[cfg_attr(verus_keep_ghost, verus_spec(
+                    invariant t <= target.len(), pos + target.len() <= end, end == scratch.len(),
+                    decreases target.len() - t,
+                ))]
+                while t < target.len() {
+                    scratch[pos + t] = target[t];
+                    t += 1;
+                }
                 // The link is resolved relative to its own directory (`n`
                 // unchanged) or, if absolute, from the tenant root.
                 if target[0] == b'/' {
@@ -194,6 +479,9 @@ pub fn walk<'s>(
         }
     }
     if n == 0 {
+        if out.len() == 0 {
+            return Err(WalkError::NameTooLong);
+        }
         out[0] = b'/';
         n = 1;
     }
