@@ -102,6 +102,8 @@ MUTANTS=(
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|    } else if count < max {|    } else if count <= max {|memory region table written one past its end"
   "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|    caller.ns == 0 |    caller.ns < 2 |tenant namespace 1 reaches every process"
   "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|caller.pid == parent,|parent != 0,|orphaned zombie visible to other tenants"
+  "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    if !acked |    if false |unmap reclaims a frame after an unacknowledged shootdown"
+  "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    ok \&\& leaf_root|    leaf_root|stale leaf retired by an unacknowledged flush"
 )
 
 fail=0

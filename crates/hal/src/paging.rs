@@ -770,7 +770,7 @@ mod x86_64 {
         // Paging-structure caches on other CPUs may still reference these
         // tables: free nothing until every CPU acknowledged a full flush.
         let user_root = root != crate::tlb::kernel_root() && crate::tlb::kernel_root() != 0;
-        if !crate::tlb::flush_all_cpus_scoped(user_root) {
+        if !crate::tlb_retire::may_release(true, crate::tlb::flush_all_cpus_scoped(user_root)) {
             return Err("TLB shootdown not acknowledged; address space leaked");
         }
         fn free_level(table: u64, level: usize) {
@@ -914,7 +914,8 @@ mod x86_64 {
                 Ok(Some(prev)) => {
                     moved += 1;
                     if leaf_live(prev) {
-                        if prev & FLAG_PRESENT == 0 || flush_tlb(dst) {
+                        let present = prev & FLAG_PRESENT != 0;
+                        if crate::tlb_retire::may_release(present, !present || flush_tlb(dst)) {
                             release_leaf(prev);
                         } else {
                             // Another CPU may still reach it: leak, but count.
@@ -1836,36 +1837,7 @@ pub enum Unmapped {
     Shared(crate::mm::SharedFrame),
 }
 
-/// What may happen to the frame of a cleared leaf (`entry`) once its TLB
-/// shootdown finished (`acked`): nothing is reclaimed unless every CPU
-/// acknowledged, so a frame that another CPU may still reach is leaked, never
-/// reissued. Shared by every unmap path and the Kani lifecycle proof.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(kani, target_os = "uefi", target_os = "none")),
-    allow(dead_code)
-)]
-pub(crate) enum Reclaim {
-    Leak,
-    Owned(u64),
-    Shared(u64),
-}
-
-#[inline]
-#[cfg_attr(
-    not(any(kani, target_os = "uefi", target_os = "none")),
-    allow(dead_code)
-)]
-pub(crate) const fn reclaim_leaf(entry: u64, acked: bool) -> Reclaim {
-    const LEAF_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-    if !acked || entry & FLAG_PRESENT == 0 {
-        Reclaim::Leak
-    } else if entry & FLAG_SHARED != 0 {
-        Reclaim::Shared(entry & LEAF_ADDR_MASK)
-    } else {
-        Reclaim::Owned(entry & LEAF_ADDR_MASK)
-    }
-}
+pub(crate) use crate::tlb_retire::{Reclaim, reclaim_leaf};
 
 /// Unmap a 4 KiB page, returning its owned or cache-shared frame.
 pub fn unmap_4k_entry(vaddr: u64) -> Option<Unmapped> {
@@ -1931,17 +1903,8 @@ fn stale_tick() -> u64 {
     STALE_SEQ.fetch_add(1, Ordering::SeqCst)
 }
 
-/// The retire rule (Kani `stale_leaf_never_reclaimed_early`).
-#[inline]
-pub(crate) const fn may_retire(
-    leaf_seq: u64,
-    leaf_root: u64,
-    ack_seq: u64,
-    ack_root: u64,
-    ok: bool,
-) -> bool {
-    ok && leaf_root == ack_root && leaf_seq < ack_seq
-}
+/// The retire rule (Kani `stale_leaf_never_reclaimed_early`, Verus `tlb_retire`).
+pub(crate) use crate::tlb_retire::may_retire;
 
 /// Clear a 4 KiB leaf of the active root with no shootdown.
 pub fn unmap_4k_stale(vaddr: u64) -> Option<StaleLeaf> {
