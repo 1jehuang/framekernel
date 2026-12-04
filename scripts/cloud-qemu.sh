@@ -45,11 +45,17 @@ SSH_OPTS=(-i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null 
 log() { echo "[cloud-qemu] $*" >&2; }
 retry() { local i; for i in 1 2 3 4 5; do "$@" && return 0; log "retry $i: $1 failed"; sleep $((i*10)); done; return 1; }
 
+# Prints "iid state ip" of the role's runner, or nothing if there is none.
+# An AWS/API/DNS error is an error (non-zero), never "no runner": treating it
+# as "none" made up() try to launch during a DNS outage.
 find_instance() {
-  aws ec2 describe-instances --region "$REGION" \
+  local out
+  out=$(aws ec2 describe-instances --region "$REGION" \
     --filters Name=tag:rk:role,Values=$ROLE Name=tag:rk:test,Values=rust-kernel,framekernel \
               Name=instance-state-name,Values=pending,running,stopping,stopped \
-    --query 'Reservations[].Instances[].[InstanceId,State.Name,PublicIpAddress]' --output text | head -1
+    --query 'Reservations[].Instances[].[InstanceId,State.Name,PublicIpAddress]' --output text) \
+    || { log "describe-instances failed (AWS API/network error); not treating as no runner"; return 2; }
+  printf '%s\n' "$out" | head -1
 }
 
 ensure_sg() {
@@ -158,6 +164,7 @@ EOF
 
 wait_ssh() {
   local ip=$1
+  if [[ -z "$ip" || "$ip" == None ]]; then log "refusing wait_ssh: empty runner IP"; return 1; fi
   for _ in $(seq 1 90); do
     ssh -n "${SSH_OPTS[@]}" ubuntu@"$ip" 'test -f /srv/rk/ready && { touch /srv/rk/last-activity || true; }' 2>/dev/null && return 0
     sleep 10
@@ -169,7 +176,9 @@ up() {
   local iid state ip
   # Serialize find-or-launch across agents on this machine (one shared runner).
   exec 9>"${TMPDIR:-/tmp}/rk-$ROLE.lock"; flock 9
-  read -r iid state ip <<<"$(find_instance)" || true
+  local found
+  found=$(find_instance) || return 2
+  read -r iid state ip <<<"$found" || true
   ensure_sg >/dev/null
   if [[ -z "${iid:-}" && "${RK_NO_LAUNCH:-0}" == 1 ]]; then
     # Callers that need an existing runner's state (job dirs) must not get a
@@ -190,6 +199,9 @@ up() {
       --block-device-mappings "DeviceName=/dev/sda1,Ebs={VolumeSize=$DISK_GIB,VolumeType=gp3,Iops=6000,Throughput=500,DeleteOnTermination=true}" \
       --tag-specifications "ResourceType=instance,Tags=[{Key=rk:test,Value=framekernel},{Key=rk:role,Value=$ROLE},{Key=rk:expires,Value=$exp},{Key=Name,Value=fk-$ROLE}]" \
       --query 'Instances[0].InstanceId' --output text)
+    if [[ ! "$iid" =~ ^i-[0-9a-f]+$ ]]; then
+      log "run-instances returned no instance id (got '${iid:-}'); aborting"; return 4
+    fi
     log "launched $iid ($TYPE, nested virt, expires $(date -d @"$exp" +%FT%T))"
     setsid nohup "$ROOT/scripts/aws-ttl-guard.sh" "$REGION" "$iid" "$exp" "" "" >/dev/null 2>&1 </dev/null &
   elif [[ "$state" == stopped || "$state" == stopping ]]; then
@@ -199,8 +211,9 @@ up() {
   fi
   aws ec2 wait instance-running --region "$REGION" --instance-ids "$iid"
   ip=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$iid" \
-       --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+       --query 'Reservations[0].Instances[0].PublicIpAddress' --output text) || ip=
   flock -u 9
+  if [[ -z "$ip" || "$ip" == None ]]; then log "runner $iid has no public IP; aborting"; return 5; fi
   wait_ssh "$ip"
   echo "$ip"
 }
@@ -212,7 +225,8 @@ case "$cmd" in
   status) find_instance; exit ;;
   ssh) shift; ip=$(up) || exit $?; exec ssh "${SSH_OPTS[@]}" ubuntu@"$ip" "$@" ;;
   stop|terminate)
-    read -r iid _ <<<"$(find_instance)"; [[ -n "${iid:-}" ]] || { log "no runner"; exit 0; }
+    found=$(find_instance) || exit 2
+    read -r iid _ <<<"$found"; [[ -n "${iid:-}" ]] || { log "no runner"; exit 0; }
     aws ec2 "$cmd"-instances --region "$REGION" --instance-ids "$iid" >/dev/null; log "$cmd $iid"; exit 0 ;;
 esac
 
