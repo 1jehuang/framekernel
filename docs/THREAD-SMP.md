@@ -82,9 +82,32 @@ only one AP exists, and shows wall close to CPU/2.
 
 ## Steps
 
-1. Move shared fields behind `Arc<SpinLock<ProcShared>>` with one thread per
-   process (no behavior change), QEMU green.
-2. Futex/wait queues hold tids; wakeups enqueue `(pid, tid)`.
-3. Allow multiple tids of one pid in `running`; remove `SwitchThread`.
-4. Signals: process-directed delivery picks any thread not blocking it.
-5. exit_group: mark doomed, IPI CPUs running sibling threads.
+The Split above is the end state. The landings get there incrementally,
+and each one stays green on its own:
+
+1. Done. `runq::pin_ap` / `ap_only` (8847378): satellite keys never run on CPU 0
+   (see the AP-only constraint above).
+2. Done. Process docks (`linux_abi/dock.rs`, 832aa39): `cur_proc()` locks the
+   dock the CPU is attached to. Its default is the CPU's own dock, which is
+   identical to the old `CURRENT_PROCS`. A shared-dock pool and `attach`
+   exist but have no callers yet.
+3. Thread leases (next). A sibling `SavedThread` in `runnable` can be
+   leased to an idle AP, which runs it in user mode on the process's
+   (shared) page tables under key `(pid, tid)` with `pin_ap`. The entry
+   stays in `runnable`, marked leased, so signal posting, `cgroup.threads`,
+   tgkill and freeze still see the thread. Leased entries are skipped by
+   rotation, futex and exit pops. Any kernel entry of the satellite (syscall,
+   tick, fault) merges it back: the satellite writes its regs into the entry
+   (a syscall is rewound to re-issue) and clears the lease. The process's
+   own CPU then runs the syscall with the usual serialized semantics. This
+   moves compute in parallel first, and syscalls follow in step 5.
+4. Lease teardown. exit_group, execve, kill and mm teardown mark the process
+   doomed, IPI the leasing CPUs, and wait until no entry is leased before
+   unmapping. Freeze counts leased tids.
+5. Satellite syscalls and faults in place: the satellite attaches to the
+   process's shared dock (step 2) and runs `handle_syscall` / `resolve_fault`
+   under its lock. This replaces merge-and-reissue for hot calls (futex,
+   mmap, page faults). Measure lock contention on codegen-units=16 here.
+6. Futex and mm split out of the process lock if step 5 contends (ping dove
+   for the futex model).
+7. BSP satellites (removes `pin_ap`).
