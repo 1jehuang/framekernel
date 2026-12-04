@@ -2,6 +2,7 @@
 # Boot the legacy-BIOS (GRUB MBR + Multiboot2) image under SeaBIOS with the
 # same NVMe scratch disk and isa-debug-exit contract as run-qemu.sh.
 set -euo pipefail
+STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 # Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
 # dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
 export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
@@ -16,6 +17,8 @@ if [[ ! -f "$ROOT/target/dyn-rootfs.tar" ]]; then
 fi
 dd if="$ROOT/target/dyn-rootfs.tar" of="$NVME_IMG" bs=512 seek=100 conv=notrunc status=none
 set +e
+# Console-stall kill (300s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
+"$STALL_RUN" "${QEMU_STALL_SECS:-300}" - \
 qemu-system-x86_64 -machine q35 -smp 2 -m 256M -nographic -serial stdio -monitor none \
   -drive file="$ROOT/target/rust-kernel-bios.img",format=raw,if=ide \
   -drive file="$NVME_IMG",format=raw,if=none,id=nvm \

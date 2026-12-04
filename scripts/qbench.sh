@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
 # dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
+STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 # qbench: KVM A/B of the release BIOS-path workload-bench for one or more revs.
 # usage: scripts/qbench.sh REV...   (e.g. scripts/qbench.sh fe532dd^ e736d2d)
@@ -54,11 +55,14 @@ boot() { # rev tag round base
   cp "$D/target/rust-kernel-bios.img" "$RUN/boot.img"
   rm -f "$RUN/bd.img" "$RUN/rf.img"; truncate -s 64M "$RUN/bd.img"; truncate -s 1G "$RUN/rf.img"
   dd if="$D/target/rustc-rootfs.tar" of="$RUN/rf.img" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
+  # Console-stall kill (600s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
+  : > "$log"
+  "$STALL_RUN" "${QEMU_STALL_SECS:-600}" "$log" \
   timeout 1500 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp "$SMP" -m "$MEM" -nographic -serial stdio -monitor none \
     -drive file="$RUN/boot.img",format=raw,if=ide,snapshot=on \
     -drive file="$RUN/bd.img",format=raw,if=none,id=a -device nvme,serial=bootdisk-sim,drive=a \
     -drive file="$RUN/rf.img",format=raw,if=none,id=b -device nvme,serial=ebs-rootfs,drive=b \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$log" 2>&1
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
   rc=$?
   grep -aq '^\[bench-summary\]' "$log" || { echo "== $R no [bench-summary] lines"; fail=1; }
   echo "== $R [$tag round $r] rc=$rc profile=$(grep -ao 'build profile: [a-z]*' "$log" | head -1)"

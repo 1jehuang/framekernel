@@ -7,6 +7,7 @@
 # QEMU/runner numbers are correctness only; metal numbers come from c8a-combined.
 # usage: scripts/cloud-qemu.sh --dirty scripts/run-qemu-forkrss-bench.sh
 set -euo pipefail
+STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}" FORKRSS_BENCH=1
@@ -47,11 +48,14 @@ NVME_IMG="$RUN_DIR/nvme.img"; rm -f "$NVME_IMG"; truncate -s 1G "$NVME_IMG"
 dd if="$RUSTC_ROOTFS_ARCHIVE" of="$NVME_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
 SERIAL="$RUN_DIR/serial.log"
 set +e
+# Console-stall kill (300s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
+: > "$SERIAL"
+"$STALL_RUN" "${QEMU_STALL_SECS:-300}" "$SERIAL" \
 timeout "${QEMU_TIMEOUT_SECONDS:-600}" qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp 2 -m 6144M \
   -nographic -serial stdio -monitor none \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF" -drive format=raw,file=fat:rw:"$ESP" \
   -drive file="$NVME_IMG",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm \
-  -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$SERIAL" 2>&1
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
 echo "QEMU exit $?"
 set -e
 [[ -n "${JOB_OUT:-}" ]] && cp "$SERIAL" "$LOG" "$JOB_OUT/" 2>/dev/null

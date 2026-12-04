@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Test for scripts/stall-run.sh (no KVM, no root, ~10 s). Fake QEMUs:
+# Test for scripts/stall-run.sh (no KVM, no root, ~20 s). Fake QEMUs:
 #   freeze:  prints like a booting guest, then wedges silently with a child
 #            that ignores SIGTERM (the KVM "entry failed" paused-VM shape)
 #   slow:    prints a line every 1 s for 6 s with STALL_SECS=3: must NOT be killed
 #   exits:   prints and exits 33 (isa-debug-exit pass): rc must pass through
-# Also checks rehearse-4way-job.sh routes rk QEMU through stall-run.
+# Each in log-file mode and in stream mode (LOG "-", for `run-qemu.sh | tee`).
+# Also: killing stall-run itself takes the detached QEMU group with it, and
+# every script that launches qemu-system-x86_64 goes through stall-run.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SR="$ROOT/scripts/stall-run.sh"
@@ -28,29 +30,48 @@ echo "[verdict] pass"; exit 33
 EOF
 chmod +x "$T"/qemu-*
 
-# 1. frozen QEMU: killed within STALL_SECS (+2 s poll slack), group included.
-t0=$(date +%s); set +e
-"$SR" 3 "$T/freeze.log" timeout 5400 "$T/qemu-freeze" "$T/child.pid" 2>/dev/null; rc=$?; set -e
-dt=$(( $(date +%s) - t0 ))
-(( rc == 125 )) || fail "freeze rc=$rc, want 125"
-(( dt <= 5 )) || fail "freeze took ${dt}s, want <= 5"
-grep -q 'no output for 3s' "$T/freeze.log" || fail "freeze log lacks stall line"
-sleep 0.2; c=$(cat "$T/child.pid"); kill -0 "$c" 2>/dev/null && fail "grandchild $c survived"
-echo "[test-stall-run] freeze: killed rc=125 after ${dt}s, grandchild gone"
+for mode in file stream; do
+  if [[ $mode == file ]]; then L() { echo "$T/$1.log"; }; else L() { echo -; }; fi
+  # 1. frozen QEMU: killed within STALL_SECS (+2 s poll slack), group included.
+  rm -f "$T/child.pid"; t0=$(date +%s); set +e
+  "$SR" 3 "$(L freeze)" timeout 5400 "$T/qemu-freeze" "$T/child.pid" > "$T/freeze.out" 2> "$T/freeze.err"; rc=$?; set -e
+  dt=$(( $(date +%s) - t0 ))
+  (( rc == 117 )) || fail "$mode freeze rc=$rc, want 117"
+  (( dt <= 6 )) || fail "$mode freeze took ${dt}s, want <= 6"
+  grep -q 'GATE STALL rc=117' "$T/freeze.err" || fail "$mode freeze: no GATE STALL line on stderr"
+  if [[ $mode == stream ]]; then grep -q 'entry failed' "$T/freeze.out" || fail "stream freeze: output not streamed"; fi
+  sleep 0.3; c=$(cat "$T/child.pid"); kill -0 "$c" 2>/dev/null && fail "$mode: grandchild $c survived"
+  echo "[test-stall-run] $mode freeze: rc=117 after ${dt}s, grandchild gone"
 
-# 2. steady output slower than nothing but faster than the stall limit.
-set +e; "$SR" 3 "$T/slow.log" "$T/qemu-slow"; rc=$?; set -e
-(( rc == 0 )) || fail "slow rc=$rc, want 0"
-[[ $(grep -c tick "$T/slow.log") == 6 ]] || fail "slow log truncated"
-echo "[test-stall-run] slow: completed rc=0"
+  # 2. steady output slower than nothing but faster than the stall limit.
+  set +e; "$SR" 3 "$(L slow)" "$T/qemu-slow" > "$T/slow.out" 2> "$T/slow.err"; rc=$?; set -e
+  (( rc == 0 )) || fail "$mode slow rc=$rc, want 0"
+  f=$T/slow.log; [[ $mode == stream ]] && f=$T/slow.out
+  [[ $(grep -c tick "$f") == 6 ]] || fail "$mode slow output truncated"
+  grep -q 'max quiet 1s of 3s' "$T/slow.err" || fail "$mode slow: max-quiet report missing/wrong: $(cat "$T/slow.err")"
+  echo "[test-stall-run] $mode slow: rc=0, max quiet reported"
 
-# 3. exit status passes through.
-set +e; "$SR" 3 "$T/exits.log" "$T/qemu-exits"; rc=$?; set -e
-(( rc == 33 )) || fail "exits rc=$rc, want 33"
-echo "[test-stall-run] exits: rc=33 passed through"
+  # 3. exit status passes through.
+  set +e; "$SR" 3 "$(L exits)" "$T/qemu-exits" > /dev/null 2>&1; rc=$?; set -e
+  (( rc == 33 )) || fail "$mode exits rc=$rc, want 33"
+  echo "[test-stall-run] $mode exits: rc=33 passed through"
+done
 
-# 4. wiring.
-grep -q 'stall-run.sh" "${RK_STALL_SECS:-1800}" "$O/rk-console.log"' "$ROOT/scripts/rehearse-4way-job.sh" \
-  || fail "rehearse-4way-job.sh does not run rk QEMU under stall-run"
-bash -n "$ROOT/scripts/rehearse-4way-job.sh"
+# 4. an outer kill of stall-run (gate timeout, ^C) kills the detached QEMU too.
+rm -f "$T/child.pid"
+"$SR" 100 "$T/outer.log" "$T/qemu-freeze" "$T/child.pid" 2>/dev/null & W=$!
+for _ in $(seq 50); do [[ -s $T/child.pid ]] && break; sleep 0.1; done
+kill -TERM "$W"; wait "$W" 2>/dev/null || true; sleep 1.5
+c=$(cat "$T/child.pid"); kill -0 "$c" 2>/dev/null && fail "outer kill: QEMU group survived"
+echo "[test-stall-run] outer kill: QEMU group gone"
+
+# 5. wiring: every launcher of qemu-system-x86_64 runs it under stall-run.
+miss=()
+for f in "$ROOT"/scripts/*.sh; do
+  b=${f##*/}; [[ $b == cloud-qemu.sh || $b == test-stall-run.sh ]] && continue
+  grep -vE '^\s*#' "$f" | grep -q 'qemu-system-x86_64' || continue
+  grep -qE 'STALL_RUN"|stall-run.sh"' "$f" || miss+=("$b")
+  bash -n "$f"
+done
+(( ${#miss[@]} == 0 )) || fail "QEMU launched without stall-run in: ${miss[*]}"
 echo "[test-stall-run] PASS"

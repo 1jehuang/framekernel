@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Plain QEMU has no DMAR/IVRS: opt out of the IOMMU requirement (dev run).
+STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 # KPTI Ring 0 fatal acceptance (debug test build, feature kpti-fatal-test):
 # the KPTI boot selftest executes ud2 in Ring 0 under a bit-11 tagged user
@@ -30,6 +31,9 @@ fail=0
 if [[ "${QEMU_KVM:-1}" != 0 && -w /dev/kvm ]]; then ACCEL=(-accel kvm); M=host; else ACCEL=(); M=max; fi
 for cpu in ${CPUS:-$M $M,-pcid}; do
   set +e
+  # Console-stall kill (90s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
+  : > "$LOG.$cpu"
+  "$STALL_RUN" "${QEMU_STALL_SECS:-90}" "$LOG.$cpu" \
   timeout 120 qemu-system-x86_64 -machine q35 -smp 2 -m 256M -nographic \
     "${ACCEL[@]}" -cpu "$cpu" \
     -serial stdio -monitor none \
@@ -37,7 +41,7 @@ for cpu in ${CPUS:-$M $M,-pcid}; do
     -drive format=raw,file=fat:rw:"$ESP" \
     -drive file="$NVME_IMG",format=raw,if=none,id=nvm \
     -device nvme,serial=rustkernel,drive=nvm \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$LOG.$cpu" 2>&1
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
   rc=$?
   set -e
   grep -a "kpti-fatal-test\|FATAL\|PANIC" "$LOG.$cpu" || true

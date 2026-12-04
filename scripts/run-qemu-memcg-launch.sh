@@ -5,6 +5,7 @@
 #   boot 1  RkMemMax=64 MiB (BS)   quota applied; child touching 256 MiB is SIGKILLed
 #   boot 2  RkMemMax=64 MiB (BS+RT) refused; no quota, child completes
 set -euo pipefail
+STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
@@ -39,13 +40,16 @@ boot() { # n vars
   truncate -s 64M "$img"
   dd if="$RUN/rootfs$n.tar" of="$img" bs=512 seek=100 conv=notrunc status=none
   set +e
+  # Console-stall kill (180s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
+  : > "$RUN/boot$n.log"
+  "$STALL_RUN" "${QEMU_STALL_SECS:-180}" "$RUN/boot$n.log" \
   timeout 300 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp 2 -m 1G \
     -nographic -serial stdio -monitor none \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive if=pflash,format=raw,file="$RUN/$vars.fd" \
     -drive format=raw,file=fat:rw:"$ESP" \
     -drive file="$img",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$RUN/boot$n.log" 2>&1
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
   local rc=$?
   set -e
   grep -aE 'memory quota|memcg|MEMCG-LAUNCH|PANIC' "$RUN/boot$n.log" | sed "s/^/[boot$n] /"

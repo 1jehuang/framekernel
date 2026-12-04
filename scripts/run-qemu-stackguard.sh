@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
 # dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
+STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 # Kernel stack guard acceptance: test builds overflow the depth-0 syscall
 # stack (stack-guard-test) and the BSP boot stack (stack-guard-test-boot) on
@@ -30,13 +31,16 @@ for feature in ${FEATURES:-stack-guard-test stack-guard-test-boot}; do
   truncate -s 8M "$NVME_IMG"
 
   set +e
+  # Console-stall kill (90s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
+  : > "$LOG"
+  "$STALL_RUN" "${QEMU_STALL_SECS:-90}" "$LOG" \
   timeout 120 qemu-system-x86_64 -machine q35 -smp 2 -m 256M -nographic \
     -serial stdio -monitor none \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive format=raw,file=fat:rw:"$ESP" \
     -drive file="$NVME_IMG",format=raw,if=none,id=nvm \
     -device nvme,serial=rustkernel,drive=nvm \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$LOG" 2>&1
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
   rc=$?
   set -e
   grep -a "stack-guard\|stack guards\|FATAL" "$LOG" || true

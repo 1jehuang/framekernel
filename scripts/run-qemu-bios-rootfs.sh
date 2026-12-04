@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
 # dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
+STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 # Metal-shaped workload acceptance in QEMU: boot the hybrid image via its legacy
 # BIOS path (as on AWS x86 .metal, which is legacy-bios only) with two NVMe
@@ -29,12 +30,15 @@ dd if="$ROOTFS_TAR" of="$RUN/rootfs.img" bs=4M oflag=seek_bytes seek=51200 conv=
 before=$(sha256sum "$RUN/bootdisk.img" | cut -d' ' -f1)
 LOG="$RUN/serial.log"
 set +e
+# Console-stall kill (300s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
+: > "$LOG"
+"$STALL_RUN" "${QEMU_STALL_SECS:-300}" "$LOG" \
 timeout "${QEMU_TIMEOUT_SECONDS:-600}" qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp 2 -m "${QEMU_MEM:-6144M}" \
   -nographic -serial stdio -monitor none \
   -drive file="$RUN/boot.img",format=raw,if=ide,snapshot=on \
   -drive file="$RUN/bootdisk.img",format=raw,if=none,id=a -device nvme,serial=bootdisk-sim,drive=a \
   -drive file="$RUN/rootfs.img",format=raw,if=none,id=b -device nvme,serial=ebs-rootfs,drive=b \
-  -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$LOG" 2>&1
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
 rc=$?
 set -e
 echo "QEMU rc=$rc (serial: $LOG)"

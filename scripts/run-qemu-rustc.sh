@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Boot the compiler acceptance suite in QEMU/KVM (2.5 GiB RAM, staged NVMe rootfs).
 set -euo pipefail
+STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 # Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
 # dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
 export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
@@ -38,6 +39,8 @@ dd if="$RUSTC_ROOTFS_ARCHIVE" of="$NVME_IMG" bs=4M oflag=seek_bytes seek=51200 c
 
 SERIAL_LOG="$RUN_DIR/qemu-rustc.serial.log"
 set +e
+# Console-stall kill (600s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
+"$STALL_RUN" "${QEMU_STALL_SECS:-600}" - \
 timeout "${QEMU_TIMEOUT_SECONDS:-$wall}" qemu-system-x86_64 \
   -machine q35 -enable-kvm -cpu host \
   -smp "${RUSTC_SMP:-2}" -m "$ram" ${RUSTC_QEMU_PREALLOC:+-mem-prealloc} \

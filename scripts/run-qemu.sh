@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -70,6 +71,8 @@ fi
 [[ "${QEMU_EXTRA_ARGS:-}" == *-cpu* ]] && CPU_ARGS=()
 
 set +e
+# Console-stall kill (300s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
+"$STALL_RUN" "${QEMU_STALL_SECS:-300}" - \
 qemu-system-x86_64 \
   -machine q35 \
   "${CPU_ARGS[@]}" \

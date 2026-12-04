@@ -6,6 +6,7 @@
 # drift hits every rev alike. Prints per-boot medians and, per rev, the median
 # of boot medians. Prefer: scripts/cloud-qemu.sh scripts/qab-getpid.sh 10 A B
 set -u
+STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${JOB_OUT:-$ROOT/target/qbench}"; mkdir -p "$OUT"
 WORK="${QBENCH_WORK:-$ROOT/target/qbench-work}"
@@ -20,11 +21,14 @@ for ((i = 2; i <= N; i++)); do
     cp "$D/target/rust-kernel-bios.img" "$RUN/boot.img"
     rm -f "$RUN/bd.img" "$RUN/rf.img"; truncate -s 64M "$RUN/bd.img"; truncate -s 1G "$RUN/rf.img"
     dd if="$D/target/rustc-rootfs.tar" of="$RUN/rf.img" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
+    # Console-stall kill (600s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
+    : > "$OUT/qab-$t.$i.log"
+    "$STALL_RUN" "${QEMU_STALL_SECS:-600}" "$OUT/qab-$t.$i.log" \
     timeout 1500 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp "$SMP" -m "$MEM" -nographic -serial stdio -monitor none \
       -drive file="$RUN/boot.img",format=raw,if=ide,snapshot=on \
       -drive file="$RUN/bd.img",format=raw,if=none,id=a -device nvme,serial=bootdisk-sim,drive=a \
       -drive file="$RUN/rf.img",format=raw,if=none,id=b -device nvme,serial=ebs-rootfs,drive=b \
-      -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$OUT/qab-$t.$i.log" 2>&1
+      -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
     rm -rf "$RUN"
   done
 done

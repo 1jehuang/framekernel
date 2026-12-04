@@ -3,6 +3,7 @@
 # twice, under SeaBIOS (legacy pMBR -> GRUB -> multiboot2 boot-bios) and under
 # OVMF (UEFI ESP -> BOOTX64.EFI). Both must reach the isa-debug-exit pass code.
 set -euo pipefail
+STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 # Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
 # dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
 export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
@@ -21,10 +22,13 @@ boot() {
   local mode="$1"; shift
   local log="$ROOT/target/qemu-hybrid-$mode.log"
   set +e
+  # Console-stall kill (300s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
+  : > "$log"
+  "$STALL_RUN" "${QEMU_STALL_SECS:-300}" "$log" \
   timeout 600 qemu-system-x86_64 -machine q35 -smp 2 -m 256M -nographic -serial stdio -monitor none \
     "$@" -drive file="$IMG",format=raw,if=ide,snapshot=on \
     -drive file="$NVME_IMG",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$log" 2>&1
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
   local rc=$?
   set -e
   # KPTI must be live and its allowlist selftest must pass on both boot paths

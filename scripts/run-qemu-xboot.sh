@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Plain QEMU has no DMAR/IVRS: the kernel fails closed by default, so this
 # dev/bench run opts out explicitly (DMA untranslated, NOT an isolation run).
+STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 # Live snapshot phase 3d two-boot test: a sealed image exported on one boot
 # imports and thaws on the next boot with the same firmware host key
@@ -43,13 +44,16 @@ boot() { # n vars
   truncate -s 64M "$img"
   dd if="$RUN/rootfs$n.tar" of="$img" bs=512 seek=100 conv=notrunc status=none
   set +e
+  # Console-stall kill (180s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
+  : > "$RUN/boot$n.log"
+  "$STALL_RUN" "${QEMU_STALL_SECS:-180}" "$RUN/boot$n.log" \
   timeout 300 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp 2 -m 1G \
     -nographic -serial stdio -monitor none \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
     -drive if=pflash,format=raw,file="$RUN/$vars.fd" \
     -drive format=raw,file=fat:rw:"$ESP" \
     -drive file="$img",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$RUN/boot$n.log" 2>&1
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
   local rc=$?
   set -e
   grep -av '^[0-9a-f]\{64,\}$' "$RUN/boot$n.log" | grep -aE 'host key|XBOOT-(IMG|END|THAWED|LOCAL-THAWED|REJECTED)|acct\] snapshot|snap_xboot|PANIC|CHECK' | sed "s/^/[boot$n] /"

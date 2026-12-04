@@ -6,6 +6,7 @@
 # Exit 0 iff the suite ran to completion with no unexpected FAIL.
 # Run it on the cloud runner: scripts/cloud-qemu.sh --dirty scripts/run-qemu-ltp.sh
 set -euo pipefail
+STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -47,6 +48,9 @@ dd if="$RUSTC_ROOTFS_ARCHIVE" of="$NVME_IMG" bs=4M oflag=seek_bytes seek=51200 c
 
 SERIAL_LOG="$RUN_DIR/serial.log"
 set +e
+# Console-stall kill (180s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
+: > "$SERIAL_LOG"
+"$STALL_RUN" "${QEMU_STALL_SECS:-180}" "$SERIAL_LOG" \
 timeout "${QEMU_TIMEOUT_SECONDS:-300}" qemu-system-x86_64 \
   -machine q35 -enable-kvm -cpu host -smp 2 -m 6144M \
   -nographic -serial stdio -monitor none \
@@ -55,7 +59,7 @@ timeout "${QEMU_TIMEOUT_SECONDS:-300}" qemu-system-x86_64 \
   -drive file="$NVME_IMG",format=raw,if=none,id=nvm \
   -device nvme,serial=rustkernel,drive=nvm \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-  -no-reboot > "$SERIAL_LOG" 2>&1
+  -no-reboot
 rc=$?
 set -e
 echo "QEMU exit $rc (serial: $SERIAL_LOG)"
