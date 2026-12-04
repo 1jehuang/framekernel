@@ -55,6 +55,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/ring3_root.rs|crates/kernel/src/ring3_root.rs|active != entry && !gated|active != entry && gated|plain return resumes Ring 3 on a root a handler switched to (ungated)"
+  "crates/kernel/verus/ring3_root.rs|crates/kernel/src/ring3_root.rs|active != entry && !gated|!gated|gated return root forced to the entry root over the gate decision"
   "crates/hal/verus/percpu_id.rs|crates/hal/src/percpu_id.rs|    if a < MAX_CPUS { a } else { MAX_CPUS - 1 }|    if a < MAX_CPUS { a } else { MAX_CPUS }|cpu_id indexes per-CPU arrays out of bounds on a clobbered TSC_AUX"
   "crates/hal/verus/percpu_id.rs|crates/hal/src/percpu_id.rs|    (index as u32, 0)|    ((index as u32) >> 1, 0)|two CPUs programmed with the same identity"
   "crates/hal/verus/pagebuf_view.rs|crates/hal/src/pagebuf_view.rs|frame % PAGE != 0 {|frame % PAGE == 7 {|PageBuf view of a misaligned token straddles two frames"

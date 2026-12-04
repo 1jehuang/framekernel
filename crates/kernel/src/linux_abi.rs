@@ -6780,7 +6780,13 @@ pub fn take_current_process() -> Option<ProcessContext> {
 /// Faults in a single 4 KiB page from the matching `Vma` on first touch.
 pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
     let frame = crate::stats::enter();
+    let entry_root = paging::active_pml4();
     let (ok, kind) = handle_page_fault_inner(cr2, err);
+    // A #PF returns (iretq) on the active root with no gate: restore the
+    // entry root if the handler switched (see `ring3_root`).
+    if let Some(root) = ring3_root::fix_root(entry_root, paging::active_pml4(), false) {
+        paging::switch_pml4(root);
+    }
     let kind = if ok || kind == crate::stats::Fault::MemcgOom {
         kind
     } else {
@@ -7308,9 +7314,15 @@ fn resolve_fault(
     (paging::map_4k(page, frame, vma.flags).is_ok(), kind)
 }
 
+#[path = "ring3_root.rs"]
+pub(crate) mod ring3_root;
+
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     let frame = crate::stats::enter();
+    // Ring 3 was entered on this root behind `ring3_gate`; a plain return
+    // must resume on it whatever raw CR3 switches the handler made.
+    let entry_root = paging::active_pml4();
     let nr = args.nr;
     tasks::note_syscall_entry();
     if let Some(p) = cur_proc().lock().as_mut() {
@@ -7326,6 +7338,13 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     if let SyscallAction::Exit(status) = action {
         // Non-root processes exit into the next task; the root ends the session.
         action = tasks::exit_process(status);
+    }
+    let gated = matches!(
+        action,
+        SyscallAction::SwitchTask { .. } | SyscallAction::Exit(_)
+    );
+    if let Some(root) = ring3_root::fix_root(entry_root, paging::active_pml4(), gated) {
+        paging::switch_pml4(root);
     }
     crate::stats::syscall(nr, crate::stats::exit(frame));
     action
