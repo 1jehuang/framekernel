@@ -96,7 +96,7 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | Quotas (mem/PID/FD/disk) | PARTIAL | Kani bounded op sequences | quota |
 | Core scheduling | PROVED | Verus `coresched` (c1ee588): claim/release on production `core_claim`/`core_release`, any step sequence, no two tenants on one core; CAS atomicity is a hardware axiom | hatchling |
 | Cross-tenant barriers | PARTIAL | Kani decision (bounded); every-path now by the `Gated` type (row below) | hatchling |
-| Ring 3 dispatch through `ring3_gate` | PROVED-by-type | `percpu::Gated` token (c1ee588): Ring 3 entry and return-path CR3 load need it, only `gate_for` mints it; compile_fail doc-tests + `verify-ring3-gate.py`. Kernel-mode `switch_pml4` in kernel/src not yet covered | hatchling |
+| Ring 3 dispatch through `ring3_gate` | PARTIAL | `percpu::Gated` token (c1ee588): Ring 3 entry and return-path CR3 load need it, only `gate_for` mints it; compile_fail doc-tests + `verify-ring3-gate.py`. Gap: tasks.rs context switches load user roots via raw `switch_pml4` and return by plain sysret ungated; fix in progress (hal-side GATED_ROOT recheck + KernelAs token) | hatchling |
 | Fork CSPRNG reseed | PARTIAL | Kani + type-level copy rule | hatchling |
 | Snapshot thaw clock | PARTIAL | Kani bounded | snapshot |
 | Secrets out of tenants | PARTIAL | Kani host-key wipe only | open |
@@ -106,8 +106,8 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | boot (UEFI handoff, `ExitBootServices`) | UNPROVED | QEMU boot test only | dragon (session unknown) |
 | e1000, lib, syscall asm, kstack, memtype, hwcap, pagebuf, rtc | UNPROVED x8 | ledger: trusted/audited | unowned |
 
-Count (each module once): **PROVED 5 / PARTIAL 45 / UNPROVED 10** of 60 rows
-(PROVED includes 1 PROVED-by-type), so 8% fully proved and 83% with some machine proof. Next promotions to PROVED,
+Count (each module once): **PROVED 4 / PARTIAL 46 / UNPROVED 10** of 60 rows,
+so 7% fully proved and 83% with some machine proof. Next promotions to PROVED,
 which already have an in-place Verus component: rootset, FA-1, FA-4, IO-2, IO-3,
 KP-1, and pt_core (wyvern).
 
