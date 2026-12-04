@@ -148,18 +148,67 @@ static int snapshot_accept(void) {
     int sc = open("/proc/rk/snapshot", O_RDONLY);
     CHECK(sc >= 0);
     {
-        /* MAP_SHARED|MAP_ANONYMOUS memory would stay shared with the live
-         * tree, so a process mapping it cannot be frozen (EINVAL). */
+        /* MAP_SHARED memory across freeze/thaw. Anonymous: the snapshot
+         * keeps the frozen bytes (copy-on-write) while the live process and
+         * its live peer keep sharing; each clone gets its own object that
+         * its fork children share. File: the frozen file holds the stores
+         * made before freeze, and each clone's mapping is its namespace's
+         * copy of the file. */
         pid_t sh = fork();
         CHECK(sh >= 0);
         if (sh == 0) {
             int *w = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-            if (w == MAP_FAILED) _exit(1);
+            int ff = open("/workspace/shm.bin", O_CREAT | O_TRUNC | O_RDWR, 0644);
+            if (w == MAP_FAILED || ff < 0 || ftruncate(ff, 4096) != 0) _exit(1);
+            char *fm = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ff, 0);
+            if (fm == MAP_FAILED) _exit(1);
             *w = 1;
-            _exit(raw_err(syscall(SYS_ioctl, sc, RK_FREEZE, 0)) == -EINVAL ? 0 : 2);
+            memcpy(fm, "F1", 2);
+            int go[2], ok[2];
+            if (pipe(go) || pipe(ok)) _exit(1);
+            pid_t peer = fork(); /* live sharer outside the snapshot */
+            if (peer == 0) {
+                char x;
+                if (read(go[0], &x, 1) != 1 || *w != 2) _exit(3);
+                *w = 3;
+                _exit(write(ok[1], "y", 1) == 1 ? 0 : 4);
+            }
+            long sid = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
+            if (sid == 0) { /* clone */
+                int bad = (*w != 1) | (memcmp(fm, "F1", 2) != 0) << 1;
+                *w = 7;
+                pid_t gc = fork();
+                if (gc == 0) _exit(*w == 7 ? (*w = 8, 0) : 1);
+                int gs;
+                bad |= (waitpid(gc, &gs, 0) != gc || !WIFEXITED(gs) || WEXITSTATUS(gs) != 0) << 2;
+                bad |= (*w != 8) << 3;
+                memcpy(fm, "C1", 2);
+                char b[2];
+                bad |= (pread(ff, b, 2, 0) != 2 || memcmp(b, "C1", 2) != 0) << 4;
+                _exit(bad ? 10 + bad : 0);
+            }
+            if (sid <= 0) _exit(5);
+            *w = 2;
+            memcpy(fm, "L1", 2);
+            char y;
+            if (write(go[1], "x", 1) != 1 || read(ok[0], &y, 1) != 1 || *w != 3) _exit(6);
+            for (int i = 0; i < 2; i++) {
+                long c = syscall(SYS_ioctl, sc, RK_THAW, sid);
+                int cs;
+                if (c <= 0) _exit(7);
+                if (waitpid(c, &cs, 0) != c || !WIFEXITED(cs)) _exit(8);
+                if (WEXITSTATUS(cs) != 0) _exit(WEXITSTATUS(cs));
+            }
+            char b[2];
+            if (*w != 3 || pread(ff, b, 2, 0) != 2 || memcmp(b, "L1", 2) != 0) _exit(9);
+            syscall(SYS_ioctl, sc, RK_DROP, sid);
+            waitpid(peer, NULL, 0);
+            _exit(0);
         }
         int shst;
-        CHECK(waitpid(sh, &shst, 0) == sh && WIFEXITED(shst) && WEXITSTATUS(shst) == 0);
+        if (!(waitpid(sh, &shst, 0) == sh && WIFEXITED(shst) && WEXITSTATUS(shst) == 0))
+            printf("shm freeze status=%#x\n", shst);
+        CHECK(WIFEXITED(shst) && WEXITSTATUS(shst) == 0);
     }
     int f = open("/workspace/snap.txt", O_CREAT | O_TRUNC | O_WRONLY, 0644);
     CHECK(f >= 0 && write(f, "before", 6) == 6 && close(f) == 0);

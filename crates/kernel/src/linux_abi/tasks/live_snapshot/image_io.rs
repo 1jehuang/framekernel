@@ -938,6 +938,14 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     if snap.owner != caller {
         return Err(-EPERM);
     }
+    // Shared memory lives in objects, not in the frozen page tables: the
+    // image format has no record for it yet.
+    if !snap.file_shm.is_empty()
+        || snap.proc.has_shm()
+        || snap.members.iter().any(|m| m.proc.has_shm())
+    {
+        return Err(-EINVAL);
+    }
     let frozen = snap.frozen_mono_ns;
     let mut img = SnapImage {
         mono_ns: frozen,
@@ -1313,6 +1321,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             owner: cur.pid,
             members,
             zombies,
+            file_shm: Vec::new(),
         },
     );
     Ok(id)

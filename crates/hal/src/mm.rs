@@ -185,6 +185,13 @@ impl ShmOwner {
         shared_dec(SharedFrame::from_raw(self.addr));
     }
 
+    /// A second owner reference to the same frame (a snapshot of a
+    /// `MAP_SHARED` object holds its frames this way). `None` if the
+    /// reference count is saturated.
+    pub fn share(&self) -> Option<ShmOwner> {
+        shared_inc(SharedFrame::from_raw(self.addr)).then_some(ShmOwner { addr: self.addr })
+    }
+
     /// Copy the page's 4 KiB into `buf` (file `MAP_SHARED` writeback). Other
     /// address spaces may be storing to it concurrently: the copy is a
     /// byte snapshot, as Linux writeback of a mapped page is.

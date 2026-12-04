@@ -21,6 +21,40 @@ pub(crate) struct ShmObject {
     pub(crate) file: Option<super::shm_file::FileBack>,
 }
 
+/// Frames held by more than one object (a live object and its freeze
+/// snapshots / thawed clones): `addr -> extra holders`. Such a frame is
+/// immutable: every holder maps it read-only and a write copies it first
+/// (object-level CoW, see `live_snapshot`).
+static HELD: SpinLock<BTreeMap<u64, u32>> = SpinLock::new(BTreeMap::new());
+
+fn held(addr: u64) -> bool {
+    HELD.lock().contains_key(&addr)
+}
+
+/// Give up one object's owner reference (and its `HELD` count).
+fn drop_owner(owner: ShmOwner) {
+    {
+        let mut h = HELD.lock();
+        if let Some(n) = h.get_mut(&owner.addr()) {
+            *n -= 1;
+            if *n == 0 {
+                h.remove(&owner.addr());
+            }
+        }
+    }
+    owner.release();
+}
+
+/// Outcome of [`ShmObject::fault`].
+pub(crate) enum Faulted {
+    /// Mapped; `true` if this call allocated.
+    Mapped(bool),
+    /// A write hit a frame other objects hold: it was replaced by a private
+    /// copy in this object. Every mapping of the old frame by this object
+    /// must be zapped (`tasks::shm_zap`), then the fault retried.
+    Copied,
+}
+
 /// Why a shared page could not be provided.
 pub(crate) enum ShmErr {
     Charge(mm::ChargeErr),
@@ -49,16 +83,38 @@ impl ShmObject {
     }
 
     /// Map page `index` of the object at user address `va` with `flags`,
-    /// allocating it on first use (filled by `fill`, else zeroed).
-    /// `Ok(true)` if this call allocated.
+    /// allocating it on first use (filled by `fill`, else zeroed). A frame
+    /// that other objects also hold is mapped read-only, and a `write`
+    /// fault copies it first (`Faulted::Copied`).
     pub(crate) fn fault(
         &self,
         index: u64,
         va: u64,
         flags: hal::paging::PageFlags,
         fill: Option<&dyn Fn(&mm::PhysFrame)>,
-    ) -> Result<bool, ShmErr> {
+        write: bool,
+    ) -> Result<Faulted, ShmErr> {
         let mut pages = self.pages.lock();
+        let writable = flags.0 & hal::paging::FLAG_WRITABLE != 0;
+        if let Some(old) = pages.get(&index).filter(|o| held(o.addr())) {
+            if !(write && writable) {
+                let ro = hal::paging::PageFlags(flags.0 & !hal::paging::FLAG_WRITABLE);
+                hal::paging::map_4k_shm(va, old, ro).map_err(|_| ShmErr::Full)?;
+                return Ok(Faulted::Mapped(false));
+            }
+            let mut buf = alloc::boxed::Box::new([0u8; 4096]);
+            old.read_page(&mut buf);
+            let frame = mm::alloc_frame_charged().map_err(ShmErr::Charge)?;
+            let owner = frame.into_shm().map_err(|f| {
+                mm::dealloc_frame(f);
+                ShmErr::Full
+            })?;
+            let _ = owner.write_page(0, &buf[..]);
+            let old = pages.insert(index, owner).expect("present");
+            drop(pages);
+            drop_owner(old);
+            return Ok(Faulted::Copied);
+        }
         let mut fresh = false;
         if !pages.contains_key(&index) {
             let frame = mm::alloc_frame_charged().map_err(ShmErr::Charge)?;
@@ -74,7 +130,31 @@ impl ShmObject {
             fresh = true;
         }
         hal::paging::map_4k_shm(va, &pages[&index], flags).map_err(|_| ShmErr::Full)?;
-        Ok(fresh)
+        Ok(Faulted::Mapped(fresh))
+    }
+
+    /// An O(1)-data snapshot of an anonymous object: a new object holding
+    /// the same frames (no copy). From now on every holder maps them
+    /// read-only and copies on write. The caller must already have
+    /// write-protected (and flushed) the live mappings. `None` if a
+    /// reference count saturated (nothing is held then).
+    pub(crate) fn snapshot(&self) -> Option<ShmObject> {
+        let pages = self.pages.lock();
+        let mut out = BTreeMap::new();
+        for (&i, o) in pages.iter() {
+            let Some(c) = o.share() else {
+                for c in out.into_values() {
+                    drop_owner(c);
+                }
+                return None;
+            };
+            *HELD.lock().entry(o.addr()).or_insert(0) += 1;
+            out.insert(i, c);
+        }
+        Some(Self {
+            pages: SpinLock::new(out),
+            file: None,
+        })
     }
 
     /// Drop the object's pages at index `>= first` (a shrinking truncate;
@@ -82,7 +162,7 @@ impl ShmObject {
     pub(crate) fn truncate_from(&self, first: u64) {
         let gone = self.pages.lock().split_off(&first);
         for owner in gone.into_values() {
-            owner.release();
+            drop_owner(owner);
         }
     }
 
@@ -102,7 +182,7 @@ impl Drop for ShmObject {
     fn drop(&mut self) {
         let pages = core::mem::take(&mut *self.pages.lock());
         for owner in pages.into_values() {
-            owner.release();
+            drop_owner(owner);
         }
     }
 }

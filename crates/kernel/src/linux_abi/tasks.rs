@@ -1336,51 +1336,77 @@ mod reseed_tests {
     }
 }
 
+/// Run `f(vma)` for every VMA of `obj` in every address space among `procs`
+/// (switching to each PML4 that is not the active one, as teardown does).
+/// Tasks sharing a PML4 (threads) are visited once.
+pub(super) fn in_each_mapper<'a>(
+    procs: impl Iterator<Item = &'a ProcessContext>,
+    obj: &alloc::sync::Arc<super::shm_anon::ShmObject>,
+    mut f: impl FnMut(&Vma),
+) {
+    let active = paging::active_pml4();
+    let mut seen: Vec<u64> = Vec::new();
+    let maps = |v: &Vma| {
+        v.shm
+            .as_ref()
+            .is_some_and(|o| alloc::sync::Arc::ptr_eq(o, obj))
+    };
+    for p in procs {
+        let root = if p.task.pml4 == 0 {
+            active
+        } else {
+            p.task.pml4
+        };
+        if seen.contains(&root) || !p.vmas.iter().any(maps) {
+            continue;
+        }
+        seen.push(root);
+        if root != paging::active_pml4() {
+            paging::switch_pml4(root);
+        }
+        for v in p.vmas.iter().filter(|v| maps(v)) {
+            f(v);
+        }
+    }
+    if paging::active_pml4() != active {
+        paging::switch_pml4(active);
+    }
+}
+
+/// The `[lo, hi)` page-index window of `v` as a VA range, if non-empty.
+fn shm_span(v: &Vma, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    let first = v.file_off / PAGE_SIZE;
+    let last = first + (v.end - v.start) / PAGE_SIZE;
+    let (a, b) = (lo.max(first), hi.min(last));
+    (a < b).then(|| (v.start + (a - first) * PAGE_SIZE, (b - a)))
+}
+
+/// Unmap pages `[lo, hi)` of `obj` from every address space that maps it
+/// (the caller's and every parked task's), so each refaults to the
+/// object's current frame.
+pub(super) fn shm_zap(
+    cur: &ProcessContext,
+    obj: &alloc::sync::Arc<super::shm_anon::ShmObject>,
+    lo: u64,
+    hi: u64,
+) {
+    let s = SCHED.lock();
+    let procs = core::iter::once(cur).chain(s.parked.values().map(|p| &p.proc));
+    in_each_mapper(procs, obj, |v| {
+        if let Some((va, n)) = shm_span(v, lo, hi) {
+            paging::unmap_owned_range(va, n, mm::dealloc_frame);
+        }
+    });
+}
+
 /// A shrinking truncate of a file with shared mappings (Linux
-/// `unmap_mapping_range`): unmap every page at index `>= first` of `obj`
-/// from every address space mapping it (the caller's and each parked
-/// task's, switching to its PML4 as teardown does), so later accesses
-/// fault and get SIGBUS, then drop the object's frames there.
+/// `unmap_mapping_range`): pages at index `>= first` leave every mapping
+/// (later accesses get SIGBUS) and the object.
 pub(super) fn shm_truncate_mappers(
     cur: &ProcessContext,
     obj: &alloc::sync::Arc<super::shm_anon::ShmObject>,
     first: u64,
 ) {
-    let cut = |p: &ProcessContext| {
-        for v in &p.vmas {
-            if !v
-                .shm
-                .as_ref()
-                .is_some_and(|o| alloc::sync::Arc::ptr_eq(o, obj))
-            {
-                continue;
-            }
-            let skip = (first * PAGE_SIZE).saturating_sub(v.file_off);
-            let lo = v.start.saturating_add(skip);
-            if lo < v.end {
-                paging::unmap_owned_range(lo, (v.end - lo) / PAGE_SIZE, mm::dealloc_frame);
-            }
-        }
-    };
-    cut(cur);
-    let s = SCHED.lock();
-    let active = paging::active_pml4();
-    for p in s.parked.values() {
-        let p = &p.proc;
-        if p.task.pml4 == 0
-            || p.task.pml4 == active
-            || !p.vmas.iter().any(|v| {
-                v.shm
-                    .as_ref()
-                    .is_some_and(|o| alloc::sync::Arc::ptr_eq(o, obj))
-            })
-        {
-            continue;
-        }
-        paging::switch_pml4(p.task.pml4);
-        cut(p);
-    }
-    paging::switch_pml4(active);
-    drop(s);
+    shm_zap(cur, obj, first, u64::MAX);
     obj.truncate_from(first);
 }

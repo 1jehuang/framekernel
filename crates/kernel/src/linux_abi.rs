@@ -2561,6 +2561,12 @@ impl ProcessContext {
     /// `true` if it stopped at cgroup `memory.max` (the syscall returns
     /// `ENOMEM` rather than `EFAULT`).
     fn fault_in_range(&self, addr: u64, len: usize) -> bool {
+        self.fault_in_range_rw(addr, len, false)
+    }
+
+    /// `fault_in_range`; with `write`, also break object-level CoW of
+    /// write-protected `MAP_SHARED` pages (frozen shared memory).
+    fn fault_in_range_rw(&self, addr: u64, len: usize, write: bool) -> bool {
         if len == 0 || !uaccess::is_valid_user_range(addr, len) {
             return false;
         }
@@ -2570,8 +2576,13 @@ impl ProcessContext {
             & !(PAGE_SIZE - 1);
         let mut page = addr & !(PAGE_SIZE - 1);
         while page < end {
-            if paging::translate(page).is_none() {
-                let (ok, kind) = resolve_fault(self, page, false);
+            let shm_write = write
+                && self
+                    .vmas
+                    .iter()
+                    .any(|v| v.shm.is_some() && page >= v.start && page < v.end);
+            if shm_write || paging::translate(page).is_none() {
+                let (ok, kind) = resolve_fault(self, page, false, write);
                 if !ok {
                     if kind == crate::stats::Fault::MemcgOom {
                         // Linux charges in the fault and runs the memcg OOM
@@ -2625,7 +2636,7 @@ impl ProcessContext {
     /// `copy_to_user` with the same demand-fault retry as `copy_in`.
     fn copy_out(&self, user_ptr: u64, src: &[u8]) -> Result<(), i64> {
         uaccess::copy_to_user(user_ptr, src).or_else(|_| {
-            if self.fault_in_range(user_ptr, src.len()) {
+            if self.fault_in_range_rw(user_ptr, src.len(), true) {
                 return Err(-ENOMEM);
             }
             uaccess::copy_to_user(user_ptr, src)
@@ -6414,7 +6425,21 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
                     }
                     return (false, Fault::MemcgOom);
                 }
-                paging::CowFault::NoMemory | paging::CowFault::NotCow => {}
+                paging::CowFault::NoMemory => {}
+                paging::CowFault::NotCow => {
+                    // A write-protected MAP_SHARED page (its frame is held
+                    // by a freeze snapshot): object-level CoW.
+                    let guard = cur_proc().lock();
+                    if let Some(proc) = guard.as_ref() {
+                        if proc
+                            .vmas
+                            .iter()
+                            .any(|v| v.shm.is_some() && cr2 >= v.start && cr2 < v.end)
+                        {
+                            return resolve_fault(proc, cr2, true, true);
+                        }
+                    }
+                }
             }
         }
         return (false, Fault::Failed);
@@ -6425,7 +6450,7 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
     };
     proc.fault_sigbus
         .store(false, core::sync::atomic::Ordering::Relaxed);
-    let r = resolve_fault(proc, cr2, true);
+    let r = resolve_fault(proc, cr2, true, err & 2 != 0);
     if r.1 == Fault::MemcgOom {
         proc.memcg_oom
             .store(true, core::sync::atomic::Ordering::Relaxed);
@@ -6597,7 +6622,12 @@ fn memcg_at_limit() -> bool {
 /// Resolve a not-present fault at `cr2` from `proc`'s VMAs (demand zero,
 /// file pages, shared CAS cache, stack growth, fork CoW). Shared by the
 /// #PF hook and the syscall uaccess retry (which already holds the lock).
-fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::stats::Fault) {
+fn resolve_fault(
+    proc: &ProcessContext,
+    cr2: u64,
+    diag: bool,
+    write: bool,
+) -> (bool, crate::stats::Fault) {
     use crate::stats::Fault;
     let Some(vma) = proc
         .vmas
@@ -6684,7 +6714,14 @@ fn resolve_fault(proc: &ProcessContext, cr2: u64, diag: bool) -> (bool, crate::s
             }
         });
         let fill_ref = fill.as_ref().map(|f| f as &dyn Fn(&mm::PhysFrame));
-        return match shm.fault(index, page, vma.flags, fill_ref) {
+        let mut r = shm.fault(index, page, vma.flags, fill_ref, write);
+        if let Ok(shm_anon::Faulted::Copied) = r {
+            // This object now has a private copy: every mapping of the
+            // held frame by this object goes, then the write maps the copy.
+            tasks::shm_zap(proc, shm, index, index + 1);
+            r = shm.fault(index, page, vma.flags, fill_ref, write);
+        }
+        return match r {
             Ok(_) if data.is_some() => (true, Fault::FilePrivate),
             Ok(_) => (true, Fault::Anon),
             Err(shm_anon::ShmErr::Charge(e)) => (false, memcg_fault(e)),

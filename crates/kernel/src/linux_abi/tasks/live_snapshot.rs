@@ -38,6 +38,86 @@ struct LiveSnapshot {
     members: Vec<Member>,
     /// Unreaped zombies of the tree: `(parent index, vpid, status)`.
     zombies: Vec<(usize, i64, i32)>,
+    /// File `MAP_SHARED` VMAs (their `shm` is `None` in the templates):
+    /// `(proc index in [root, members..], vma index, handle key)`. A thaw
+    /// maps each to the clone namespace's object of that inode.
+    file_shm: Vec<(usize, usize, alloc::string::String)>,
+}
+
+type ShmArc = alloc::sync::Arc<super::super::shm_anon::ShmObject>;
+
+/// Replace each anonymous `MAP_SHARED` object in `procs` with a snapshot
+/// of it (one per distinct object, so sharing within the set is kept).
+/// `None` if a snapshot could not take its frame references.
+fn snapshot_shm<'a>(procs: impl Iterator<Item = &'a mut ProcessContext>) -> Option<()> {
+    let mut map: Vec<(ShmArc, ShmArc)> = Vec::new();
+    for p in procs {
+        for v in p.vmas.iter_mut() {
+            let Some(o) = v.shm.as_ref().filter(|o| o.file.is_none()) else {
+                continue;
+            };
+            let new = match map.iter().find(|(a, _)| alloc::sync::Arc::ptr_eq(a, o)) {
+                Some((_, n)) => n.clone(),
+                None => {
+                    let n = alloc::sync::Arc::new(o.snapshot()?);
+                    map.push((o.clone(), n.clone()));
+                    n
+                }
+            };
+            v.shm = Some(new);
+        }
+    }
+    Some(())
+}
+
+/// Write-protect every mapping of the anonymous shared objects of `procs`
+/// in every address space that maps them (`all`), so a later write copies
+/// rather than changing frames a snapshot holds. Done (and flushed) before
+/// `snapshot_shm` takes references.
+fn protect_shm(cur: &ProcessContext, all: &[&ProcessContext]) {
+    let mut objs: Vec<ShmArc> = Vec::new();
+    for p in core::iter::once(cur).chain(all.iter().copied()) {
+        for o in p.vmas.iter().filter_map(|v| v.shm.as_ref()) {
+            if o.file.is_none() && !objs.iter().any(|x| alloc::sync::Arc::ptr_eq(x, o)) {
+                objs.push(o.clone());
+            }
+        }
+    }
+    for o in &objs {
+        let procs = core::iter::once(cur).chain(all.iter().copied());
+        in_each_mapper(procs, o, |v| {
+            let ro = PageFlags(v.flags.0 & !paging::FLAG_WRITABLE);
+            paging::protect_range(v.start, (v.end - v.start) / PAGE_SIZE, ro, |_, _| {});
+        });
+    }
+}
+
+/// Drop every `MAP_SHARED` leaf from the address space `pml4` (a frozen
+/// clone): thawed clones fault shared pages through their own objects.
+fn strip_shm(p: &ProcessContext, pml4: u64) {
+    if !p.has_shm() {
+        return;
+    }
+    let active = paging::active_pml4();
+    paging::switch_pml4(pml4);
+    for v in p.vmas.iter().filter(|v| v.shm.is_some()) {
+        paging::unmap_owned_range(v.start, (v.end - v.start) / PAGE_SIZE, mm::dealloc_frame);
+    }
+    paging::switch_pml4(active);
+}
+
+/// Take file `MAP_SHARED` objects out of a template (`proc` index `pi`).
+fn take_file_shm(
+    p: &mut ProcessContext,
+    pi: usize,
+    out: &mut Vec<(usize, usize, alloc::string::String)>,
+) {
+    for (vi, v) in p.vmas.iter_mut().enumerate() {
+        if let Some(f) = v.shm.as_ref().and_then(|o| o.file.as_ref()) {
+            out.push((pi, vi, f.key.clone()));
+            v.shm = None;
+        }
+    }
 }
 
 static SNAPSHOTS: SpinLock<BTreeMap<u64, LiveSnapshot>> = SpinLock::new(BTreeMap::new());
@@ -143,9 +223,14 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
         }
         order = pids.split_off(1);
     }
-    // MAP_SHARED anonymous memory stays shared with the live tree: refuse.
-    if cur.has_shm() || order.iter().any(|p| s.parked[p].proc.has_shm()) {
-        return SyscallAction::Return(-EINVAL);
+    // MAP_SHARED memory: file pages are written back into the frozen files
+    // (`vfs.snapshot`); anonymous objects are snapshotted copy-on-write
+    // after every live mapping of them is write-protected (here, before the
+    // PML4 clones, so the clones inherit read-only leaves).
+    let any_shm = cur.has_shm() || order.iter().any(|p| s.parked[p].proc.has_shm());
+    if any_shm {
+        let others: Vec<&ProcessContext> = s.parked.values().map(|p| &p.proc).collect();
+        protect_shm(cur, &others);
     }
     let mut snaps = SNAPSHOTS.lock();
     if snaps.len() >= MAX_SNAPSHOTS {
@@ -169,6 +254,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             .iter()
             .position(|&x| x == p.proc.task.parent)
             .expect("tree order");
+        strip_shm(&p.proc, m4);
         members.push(Member {
             proc: capture(&p.proc, 0),
             regs: p.regs,
@@ -178,8 +264,24 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
         index.push(*pid);
     }
     drop(s);
+    strip_shm(cur, pml4);
     cur.flush_wbuf();
-    let tmpl = capture(cur, 0);
+    let mut tmpl = capture(cur, 0);
+    let mut file_shm = Vec::new();
+    if any_shm {
+        take_file_shm(&mut tmpl, 0, &mut file_shm);
+        for (i, m) in members.iter_mut().enumerate() {
+            take_file_shm(&mut m.proc, i + 1, &mut file_shm);
+        }
+        let procs = core::iter::once(&mut tmpl).chain(members.iter_mut().map(|m| &mut m.proc));
+        if snapshot_shm(procs).is_none() {
+            for m in members {
+                let _ = paging::destroy_user_pml4(m.pml4);
+            }
+            let _ = paging::destroy_user_pml4(pml4);
+            return SyscallAction::Return(-ENOMEM);
+        }
+    }
     regs.rax = 0;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     snaps.insert(
@@ -193,6 +295,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             owner: cur.pid,
             members,
             zombies: tree_zombies,
+            file_shm,
         },
     );
     LAST_FREEZE_NS.store(now_ns().saturating_sub(t0), Ordering::Relaxed);
@@ -287,6 +390,22 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         child.vfs = vfs.share();
         ns_get(&mut s, ns);
         tree.push((child, regs));
+    }
+    // Shared memory: anonymous objects get a CoW clone of the snapshot's
+    // (one per object, so the thawed tree shares them as the frozen one
+    // did); file objects are the clone namespace's objects of those inodes.
+    if !snapshot_shm(tree.iter_mut().map(|t| &mut t.0)).is_some() {
+        for (c, _) in tree {
+            let _ = paging::destroy_user_pml4(c.task.pml4);
+        }
+        s.pids.abort_spawn(ntasks);
+        return SyscallAction::Return(-ENOMEM);
+    }
+    for (pi, vi, key) in &snap.file_shm {
+        let o = super::super::shm_file::get_or_create(&vfs, key);
+        if let Some(v) = tree[*pi].0.vmas.get_mut(*vi) {
+            v.shm = o;
+        }
     }
     // Frozen zombies stay waitable by their (cloned) parents.
     for &(parent, vpid, status) in &snap.zombies {
