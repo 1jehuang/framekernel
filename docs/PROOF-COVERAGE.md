@@ -67,6 +67,49 @@ Gates: `scripts/verify-unsafe.sh` (Kani, every unsafe module is tagged
 `scripts/verify-verus.sh` (Verus, plus mutants that must fail). Run both on the
 cloud runner (`scripts/cloud-qemu.sh --mem64`, `RK_IMAGE=rk-kani` for Kani).
 
+### Scorecard (raccoon, 2026-12-04)
+
+Strict classes. **PROVED**: Verus, unbounded, on production code, covering the
+whole invariant as stated (only hardware and `SpinLock` exclusivity trusted).
+**PARTIAL**: a real proof exists but is bounded (Kani/Loom/Shuttle), model-only,
+or covers only part of the code path. **UNPROVED**: tests or audit only.
+
+| Row | Class | Proof | Owner |
+| --- | --- | --- | --- |
+| VFS root containment (pathwalk) | PROVED | Verus `pathwalk` (a14477e), any length/symlink depth | wyvern |
+| Snapshot decode reader | PROVED | Verus `snapshot_reader` (3257b9e), any input length | snapshot |
+| AF_UNIX abstract keys per namespace | PROVED | Verus `unix_keys` (30eb6b7) | net |
+| Mount-namespace composition of root containment | PARTIAL | Kani `prove_wired_walk_contained` (unwind 14) | open |
+| TLB rootset / PCID | PARTIAL | Verus `rootset_plan` in place + Kani + Loom; PCID reuse candidate held | raccoon |
+| TLB shootdown ack | PARTIAL | Kani bounded CPUs + Loom/Shuttle (b8618dc) | raccoon |
+| uaccess | PARTIAL | Kani range check; Verus `pt_core::fault` pending | wyvern |
+| Paging walk/map/unmap | PARTIAL | Kani 11 harnesses; Verus `pt_core` pending | wyvern |
+| FA-1 no double alloc/free | PARTIAL | Verus bitmap+stack in place; bump/coalesce model-only | macaque |
+| FA-2 zero before exposure | PARTIAL | model + Kani H6 | macaque |
+| FA-3 free only after unmap + TLB ack | PARTIAL | model | macaque |
+| FA-4 SharedFrame refcount | PARTIAL | Verus `step` in place; `RefTable` Kani | macaque |
+| IO-1 IOMMU fail-closed | PARTIAL | model + Kani | macaque |
+| IO-2 DMA only to granted frames | PARTIAL | Verus `dma_ledger` in place; PTE write model-only | macaque |
+| IO-3 revoke before reuse | PARTIAL | Verus revoke in place; IOTLB wait ordering not covered | macaque |
+| KP-1 KPTI allowlist | PARTIAL | Verus `kpti_plan` in place; span sources trusted | macaque |
+| KPTI exit stubs / ucr3 pair slot | PARTIAL | Kani swapgs decision; asm contract in progress | koala |
+| Quotas (mem/PID/FD/disk) | PARTIAL | Kani bounded op sequences | quota |
+| Core scheduling | PARTIAL | Kani 8 steps, 2 siblings | hatchling |
+| Cross-tenant barriers | PARTIAL | Kani decision + text-level every-path check | hatchling |
+| Fork CSPRNG reseed | PARTIAL | Kani + type-level copy rule | hatchling |
+| Snapshot thaw clock | PARTIAL | Kani bounded | snapshot |
+| Secrets out of tenants | PARTIAL | Kani host-key wipe only | open |
+| 25 unsafe modules with Kani `@proves_module` (acpi, context, cowref, debugreg, dmaguard, dmar, ena, highhalf, iommu, ivrs, lapic, mitigation, mm, nvme, paging, pci, privilege, rng, serial, smp, syscall logic, tlb, trap, uaccess, xstate) | PARTIAL x25 | Kani bounded, production-connected | various |
+| spinlock | PARTIAL | Loom exhaustive on production `SpinLock` (b8618dc) | raccoon |
+| percpu identity asm (RDTSCP/WRMSR) | UNPROVED | audit | koala |
+| boot (UEFI handoff, `ExitBootServices`) | UNPROVED | QEMU boot test only | dragon (session unknown) |
+| e1000, lib, syscall asm, kstack, memtype, hwcap, pagebuf, rtc | UNPROVED x8 | ledger: trusted/audited | unowned |
+
+Count (each module once): **PROVED 3 / PARTIAL 46 / UNPROVED 10** of 59 rows,
+so 5% fully proved and 83% with some machine proof. Next promotions to PROVED,
+which already have an in-place Verus component: rootset, FA-1, FA-4, IO-2, IO-3,
+KP-1, and pt_core (wyvern).
+
 ### Toolchain pins
 
 | Tool | Pin |
@@ -125,7 +168,8 @@ mitigation, mm, nvme, paging, pci, privilege, rng, serial, smp, syscall
 
 Listed as unproved or trusted in `scripts/unsafe-proof-ledger.txt`: e1000,
 lib, syscall asm, kstack, memtype, hwcap, pagebuf, rtc. Not covered by either
-list yet and to be checked: boot, proofs, spinlock. percpu: Kani on the
+list yet: boot (UNPROVED). spinlock is Loom-checked (modelcheck); `proofs` is
+test-only. percpu: Kani on the
 core-scheduling word transitions (`core_claim`/`core_release`); its RDTSCP/WRMSR
 identity asm is not proved.
 
