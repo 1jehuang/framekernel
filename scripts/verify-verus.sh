@@ -55,6 +55,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    if end \& OFF != 0 {|    if false {|KPTI TSS slot of a stack not ending on a page boundary"
+  "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    let b = match tss_slot(base + bytes, bytes, slot) {|    let b = match tss_slot(base, bytes, slot) {|AP RSP0 stack overlaps the #DF IST stack"
+  "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    let lim = 0xffff_ffff_ffff_f000u64;|    let lim = 0xffff_ffff_ffff_ffffu64;|KPTI section span whose page-rounded end wraps accepted"
   "crates/kernel/verus/ring3_root.rs|crates/kernel/src/ring3_root.rs|active != entry && !gated|active != entry && gated|plain return resumes Ring 3 on a root a handler switched to (ungated)"
   "crates/kernel/verus/ring3_root.rs|crates/kernel/src/ring3_root.rs|active != entry && !gated|!gated|gated return root forced to the entry root over the gate decision"
   "crates/hal/verus/percpu_id.rs|crates/hal/src/percpu_id.rs|    if a < MAX_CPUS { a } else { MAX_CPUS - 1 }|    if a < MAX_CPUS { a } else { MAX_CPUS }|cpu_id indexes per-CPU arrays out of bounds on a clobbered TSC_AUX"

@@ -26,7 +26,7 @@ fi
 "$ROOT/scripts/check-kernel-softfloat.sh" "$EFI_BIN"
 # KP-1: the image's .kentry/.kdata spans are what the Verus KPTI plan assumes.
 if command -v llvm-pdbutil >/dev/null && command -v llvm-readobj >/dev/null; then
-  python3 "$ROOT/scripts/check-kpti-image.py" --selftest "$EFI_BIN" "$(dirname "$EFI_BIN")/boot_uefi.pdb"
+  python3 "$ROOT/scripts/check-kpti-image.py" --selftest --stamp "$EFI_BIN" "$(dirname "$EFI_BIN")/boot_uefi.pdb"
 else
   echo "check-kpti-image: SKIPPED (llvm-pdbutil/llvm-readobj missing)" >&2
 fi

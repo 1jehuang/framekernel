@@ -147,3 +147,103 @@ pub fn stack_top_page(top: u64, slot: u64) -> Option<u64> {
     }
     Some(p)
 }
+
+/// TSS stack value (RSP0 / IST) for an entry stack occupying
+/// `[start, start + bytes)`: `top - slot`, the KPTI slot block sitting in the
+/// stack's last `slot` bytes. `None` for a stack that wraps, is under one
+/// page, does not end on a page boundary, or whose slot block leaves no room
+/// for the interrupt frame in the top page.
+///
+/// Proved (Verus): the value is `end - slot` with `end` page-aligned and at
+/// least a page above `start`, and the interrupt frame below it
+/// (`ENTRY_FRAME_MAX` bytes) stays inside the stack, so `stack_top_page`
+/// of it is the stack's own last page.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        match r {
+            Some(v) => (v as int) + (slot as int) == (start as int) + (bytes as int)
+                && (start as int) + 4096 <= (start as int) + (bytes as int)
+                && aligned((start + bytes) as u64)
+                && (start as int) + (ENTRY_FRAME_MAX as int) <= (v as int),
+            None => true,
+        },
+))]
+pub fn tss_slot(start: u64, bytes: u64, slot: u64) -> Option<u64> {
+    if slot > 4096 - ENTRY_FRAME_MAX || bytes < 4096 || start > u64::MAX - bytes {
+        return None;
+    }
+    let end = start + bytes;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(OFF == 0xfffu64);
+    }
+    if end & OFF != 0 {
+        return None;
+    }
+    Some(end - slot)
+}
+
+/// AP bring-up: `[#DF IST, RSP0, NMI IST]` slots for three `bytes`-sized
+/// stacks carved in order from one contiguous region at `base`.
+///
+/// Proved (Verus): slot `k` is `tss_slot` of region `k`, so the three stacks
+/// are pairwise disjoint and each slot lies in its own region.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        match r {
+            Some((a, b, c)) => (a as int) + (slot as int) == (base as int) + (bytes as int)
+                && (b as int) + (slot as int) == (base as int) + 2 * (bytes as int)
+                && (c as int) + (slot as int) == (base as int) + 3 * (bytes as int)
+                && (base as int) + (ENTRY_FRAME_MAX as int) <= (a as int)
+                && (base as int) + (bytes as int) + (ENTRY_FRAME_MAX as int) <= (b as int)
+                && (base as int) + 2 * (bytes as int) + (ENTRY_FRAME_MAX as int) <= (c as int),
+            None => true,
+        },
+))]
+pub fn ap_stack_slots(base: u64, bytes: u64, slot: u64) -> Option<(u64, u64, u64)> {
+    if bytes > u64::MAX / 4 || base > u64::MAX - 3 * bytes {
+        return None;
+    }
+    let a = match tss_slot(base, bytes, slot) {
+        Some(v) => v,
+        None => return None,
+    };
+    let b = match tss_slot(base + bytes, bytes, slot) {
+        Some(v) => v,
+        None => return None,
+    };
+    let c = match tss_slot(base + 2 * bytes, bytes, slot) {
+        Some(v) => v,
+        None => return None,
+    };
+    Some((a, b, c))
+}
+
+/// The `.kentry` and `.kdata` spans the KPTI template maps, as found in the
+/// running image, are well formed: each starts on a page, is non-empty, does
+/// not wrap, and their page-rounded spans are disjoint (neither section's
+/// pages pull in the other's, or anything between them, with the wrong
+/// permissions).
+///
+/// Proved (Verus): `true` implies exactly those facts.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r ==> aligned(ts) && aligned(ds) && tl > 0 && dl > 0
+            && (ts as int) + (tl as int) <= 0xffff_ffff_ffff_f000
+            && (ds as int) + (dl as int) <= 0xffff_ffff_ffff_f000
+            && ((ts as int) + (tl as int) <= (ds as int) || (ds as int) + (dl as int) <= (ts as int)),
+))]
+pub fn entry_sections_ok(ts: u64, tl: u64, ds: u64, dl: u64) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(OFF == 0xfffu64);
+    }
+    let lim = 0xffff_ffff_ffff_f000u64;
+    if ts & OFF != 0 || ds & OFF != 0 || tl == 0 || dl == 0 {
+        return false;
+    }
+    if tl > lim || ts > lim - tl || dl > lim || ds > lim - dl {
+        return false;
+    }
+    ts + tl <= ds || ds + dl <= ts
+}

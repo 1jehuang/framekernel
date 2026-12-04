@@ -24,7 +24,12 @@ spans themselves, so this checks the image that boots:
      and only branch within itself; the CR3 value comes from such a load.
 
 `--selftest` runs mutants of the parsed image facts and requires each to fail.
-usage: scripts/check-kpti-image.py [--selftest] [EFI [PDB]]
+With `--stamp`, after every check passed the validated `.kentry`/`.kdata`
+(rva, size) are written into the image's `paging::kpti::KPTI_EXPECT` record
+(found by its 16-byte magic, which must occur exactly once, inside a
+section's raw data); the kernel panics at boot if its runtime spans differ.
+
+usage: scripts/check-kpti-image.py [--selftest] [--stamp] [EFI [PDB]]
 """
 import os, re, subprocess, sys
 
@@ -194,6 +199,32 @@ def check(secs, pubs, src_kentry, src_kdata):
     return len(got), span
 
 
+MAGIC = (0x3150_5845_4954_504b).to_bytes(8, "little") + (0x6d61_7473_2d31_506b).to_bytes(8, "little")
+
+
+def stamp(efi, secs):
+    out = subprocess.run(["llvm-readobj", "--sections", efi], capture_output=True,
+                         text=True, check=True).stdout
+    raw = [(int(a, 16), int(b)) for b, a in re.findall(
+        r"RawDataSize: (\d+)\s*\n\s*PointerToRawData: (0x[0-9A-Fa-f]+)", out)]
+    img = bytearray(open(efi, "rb").read())
+    hits = [m.start() for m in re.finditer(re.escape(MAGIC), bytes(img))]
+    if len(hits) != 1:
+        raise Fail(f"KPTI_EXPECT magic found {len(hits)} times (want exactly 1)")
+    at = hits[0]
+    if not any(p <= at and at + 56 <= p + n for p, n in raw):
+        raise Fail("KPTI_EXPECT magic outside every section's raw data")
+    state = int.from_bytes(img[at + 16:at + 24], "little")
+    if state not in (0, 1):
+        raise Fail(f"KPTI_EXPECT state word {state} (not a stamp record)")
+    ke = next(s for s in secs if s[0] == ".kentry")
+    kd = next(s for s in secs if s[0] == ".kdata")
+    vals = [1, ke[1], ke[2], kd[1], kd[2]]
+    img[at + 16:at + 56] = b"".join(v.to_bytes(8, "little") for v in vals)
+    open(efi, "wb").write(img)
+    return vals
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     efi = args[0] if args else os.path.join(REL, "boot-uefi.efi")
@@ -218,6 +249,13 @@ def main():
     except Fail as e:
         print(f"check-kpti-image: FAIL: {e}", file=sys.stderr)
         sys.exit(1)
+    if "--stamp" in sys.argv:
+        try:
+            v = stamp(efi, secs)
+        except Fail as e:
+            print(f"check-kpti-image: FAIL: {e}", file=sys.stderr)
+            sys.exit(1)
+        print(f"check-kpti-image: stamped .kentry rva {v[1]:#x}+{v[2]:#x}, .kdata rva {v[3]:#x}+{v[4]:#x}")
     print(f"check-kpti-image: ok: {n} .kentry stubs, .kentry {span['.kentry'][0]:#x}..{span['.kentry'][1]:#x}, "
           f".kdata {span['.kdata'][0]:#x}..{span['.kdata'][1]:#x} ({len(sd)} reviewed statics)")
     if "--selftest" in sys.argv:

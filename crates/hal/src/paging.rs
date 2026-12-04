@@ -314,8 +314,9 @@ mod x86_64 {
                 let on = option_env!("RK_NO_KPTI").is_none();
                 kpti::ON.store(on, Ordering::Release);
                 crate::kprintln!(
-                    "[rust-kernel] KPTI: {} ({n} kernel pages in user page tables)",
-                    if on { "on" } else { "off (RK_NO_KPTI)" }
+                    "[rust-kernel] KPTI: {} ({n} kernel pages in user page tables, sections {})",
+                    if on { "on" } else { "off (RK_NO_KPTI)" },
+                    if kpti::ATTESTED.load(Ordering::Acquire) { "attested" } else { "UNSTAMPED" }
                 );
             }
             Err(e) => crate::kprintln!("[rust-kernel] KPTI: off ({e})"),
@@ -1252,6 +1253,50 @@ mod x86_64 {
         /// built and the stubs are KPTI-aware).
         pub(in super::super) static ON: AtomicBool = AtomicBool::new(false);
 
+        /// Build-time attestation of the KPTI sections, stamped into the
+        /// linked image by `scripts/check-kpti-image.py --stamp` after it
+        /// validated them: `[MAGIC0, MAGIC1, state, kentry_rva, kentry_len,
+        /// kdata_rva, kdata_len]`, state 1 = stamped, 0 = not stamped.
+        #[used]
+        static KPTI_EXPECT: [u64; 7] = [
+            0x3150_5845_4954_504b, // "KPTIEXP1"
+            0x6d61_7473_2d31_506b, // "kP1-stam"
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+
+        fn expect(i: usize) -> u64 {
+            // SAFETY: in-bounds element of an immutable static; volatile so
+            // the post-link stamp is read rather than the compile-time zeros.
+            unsafe { (&raw const KPTI_EXPECT[i]).read_volatile() }
+        }
+
+        /// The image carried a build-time section stamp and the running
+        /// spans matched it (a stamped mismatch is fatal).
+        pub(in super::super) static ATTESTED: AtomicBool = AtomicBool::new(false);
+
+        /// KP-1: the runtime `.kentry`/`.kdata` spans must be well formed
+        /// (Verus `entry_sections_ok`) and, when the image is stamped, equal
+        /// what the build-time image check validated. Fatal otherwise: a
+        /// wrong span would map unintended kernel memory into every user root.
+        fn attest(text: (u64, u64), data: (u64, u64)) {
+            assert!(
+                crate::kpti_plan::entry_sections_ok(text.0, text.1, data.0, data.1),
+                "KP-1: malformed .kentry/.kdata spans"
+            );
+            if expect(2) != 1 {
+                return;
+            }
+            let ok = text.1 == expect(4)
+                && data.1 == expect(6)
+                && text.0.wrapping_sub(data.0) == expect(3).wrapping_sub(expect(5));
+            assert!(ok, "KP-1: .kentry/.kdata differ from the build-time image check");
+            ATTESTED.store(true, Ordering::Release);
+        }
+
         fn map_span(t: u64, start: u64, len: u64, flags: PageFlags) -> Result<u64, &'static str> {
             // Verified (Verus, KP-1): `[first, end)` holds exactly the pages
             // `in_span` (the allowlist check) accepts; a wrapping span is refused.
@@ -1278,6 +1323,7 @@ mod x86_64 {
             let t = core::mem::ManuallyDrop::new(t).addr();
             let text = crate::highhalf::section(b".kentry").ok_or("no .kentry section")?;
             let data = crate::highhalf::section(b".kdata").ok_or("no .kdata section")?;
+            attest(text, data);
             let mut n = map_span(t, text.0, text.1, PageFlags(FLAG_PRESENT))?;
             n += map_span(t, data.0, data.1, PageFlags::KERNEL_RW)?;
             let mut err = None;
