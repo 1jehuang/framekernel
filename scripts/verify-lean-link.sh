@@ -143,6 +143,7 @@ echo "[lean-link] address-space separation mutants on frame_spec.rs / pt_core.rs
 as_mutants=(
   'frame_spec.rs|s/    ensures inv(alloc(s, f)), !s.live.contains(f),/    ensures inv(alloc(s, f)),/'
   'frame_spec.rs|/fn lemma_free_private/,/^{/s/, !s.refs.dom().contains(f),/,/'
+  'frame_spec.rs|/fn lemma_share/,/^{/s/, cnt(s.ptes, f) == 0,/,/'
   'pt_core.rs|s/^        soft & FLAG_COW == 0 || flags & FLAG_WRITABLE == 0$/        true/'
 )
 for e in "${as_mutants[@]}"; do

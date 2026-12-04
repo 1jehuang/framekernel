@@ -20,6 +20,27 @@ allow 'PhysFrame::placeholder\|fn placeholder' 'mm|pagebuf|nvme|e1000|ena'
 # No struct-literal construction outside mm (private fields make it a
 # compile error anyway; this keeps the reason visible).
 allow 'PhysFrame *{ *addr\|SharedFrame *{ *addr' 'mm'
+# FA-4 / frame_spec::lemma_share: a frame is registered as shared only from
+# a by-value PhysFrame owner token (no PTE maps it: map_4k consumes the token),
+# so a live private mapped frame is never promoted to shared.
+if ! python3 - "$H/mm.rs" <<'PY'
+import re, sys
+L = open(sys.argv[1]).read().split('\n')
+ok = {'PhysFrame': ('fn into_shared(self)', 'fn into_shm(self)'), 'PublishedFrame': ('fn new(frame: PhysFrame)',)}
+impl, fn, sites, bad = None, None, 0, []
+for i, l in enumerate(L):
+    m = re.match(r'impl\s+(\w+)', l)
+    if m: impl = m.group(1)
+    if re.search(r'\bfn\s', l): fn = l.strip()
+    if 'SHARED_REFS.lock().register(' in l and not l.lstrip().startswith('//'):
+        sites += 1
+        if not fn or not any(o in fn for o in ok.get(impl, ())):
+            bad.append(f'mm.rs:{i+1}: shared registration in {fn!r} (impl {impl}) without a by-value PhysFrame token')
+if sites != 3: bad.append(f'mm.rs: {sites} shared-registration sites, expected 3 (into_shared, into_shm, PublishedFrame::new)')
+for b in bad: print('FA-4 share-from-token:', b)
+sys.exit(1 if bad else 0)
+PY
+then fail=1; fi
 # FA-2: every allocator issue outside boot `init` returns through the
 # Verus-verified scrub (`scrub_before_exposure` -> `frame_scrub::scrub_span`).
 if ! python3 - "$H/mm.rs" <<'PY'

@@ -182,10 +182,35 @@ pub open spec fn share(s: FrameModel, f: u64) -> FrameModel {
 /// so a frame still held as a token has no PTE: `cnt(s.ptes, f) == 0`. A live
 /// private frame that some tenant maps is therefore never promoted to shared,
 /// and the new shared frame starts with only the owner reference.
+/// By-value receivers at every `SHARED_REFS.register` site are enforced by
+/// `scripts/check-frame-mints.sh`.
 pub proof fn lemma_share(s: FrameModel, f: u64)
     requires inv(s), s.live.contains(f), !s.refs.dom().contains(f), cnt(s.ptes, f) == 0,
     ensures inv(share(s, f)), share(s, f).refs[f] == 1,
 {
+}
+
+/// A live private frame that some PTE maps can never meet `lemma_share`'s
+/// precondition, and mapping it again keeps it private and mapped: it stays
+/// unshareable until every leaf mapping it is cleared.
+pub proof fn lemma_mapped_private_not_shareable(s: FrameModel, f: u64)
+    requires inv(s), s.live.contains(f), !s.refs.dom().contains(f), cnt(s.ptes, f) > 0,
+    ensures
+        !(s.live.contains(f) && !s.refs.dom().contains(f) && cnt(s.ptes, f) == 0),
+        !map_pte(s, f).refs.dom().contains(f),
+        cnt(map_pte(s, f).ptes, f) > 0,
+{
+}
+
+/// The CAS cache's path: a free frame, allocated (scrubbed) and registered
+/// at once, satisfies `lemma_share` and ends with exactly one reference.
+pub proof fn lemma_alloc_then_share(s: FrameModel, f: u64)
+    requires inv(s), s.free.contains(f),
+    ensures inv(share(alloc(s, f), f)), share(alloc(s, f), f).refs[f] == 1,
+{
+    lemma_alloc(s, f);
+    assert(quiescent(s, f));
+    lemma_share(alloc(s, f), f);
 }
 
 /// Drop one reference (`shared_refs::step(_, Dec)`); free on the last one.

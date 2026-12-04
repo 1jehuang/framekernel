@@ -102,6 +102,12 @@ impl PhysFrame {
     /// every `FLAG_SHARED` PTE holds another, and the frame returns to the
     /// allocator when the last one goes. `Err(self)` (frame untouched) if the
     /// reference table is full: map the frame privately instead.
+    ///
+    /// Taking `self` by value is `frame_spec::lemma_share`'s precondition
+    /// (no PTE maps the frame, not yet shared): a frame some leaf maps has
+    /// no token, so a live private mapping is never promoted to shared
+    /// (`frame_spec::lemma_mapped_private_not_shareable`; by-value receiver
+    /// enforced by `scripts/check-frame-mints.sh`).
     #[inline]
     pub fn into_shared(self) -> Result<SharedOwner, PhysFrame> {
         if !SHARED_REFS.lock().register(self.addr) {
