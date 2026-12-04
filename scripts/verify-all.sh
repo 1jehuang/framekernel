@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Run EVERY proof/boot gate against one commit, so proofs cannot rot silently.
+# Each gate runs on the shared cloud runner (scripts/cloud-qemu.sh --rev REV,
+# a clean per-job checkout of REV); heavy proof gates go to the --mem64
+# runner (Kani ones with RK_IMAGE=rk-kani). Gates run in parallel (the runner
+# slots jobs); logs land in target/verify-all/<rev>/<gate>.log and a
+# PASS/FAIL table is printed at the end. Exit 0 iff every gate passed.
+#
+# usage: scripts/verify-all.sh [--rev REV] [--only REGEX] [--list]
+#   --rev REV    commit to check (default origin/main, fetched first)
+#   --only RE    run only gates whose name matches RE
+#   --list       print the gate table and exit
+#   RK_VA_LOCAL=1  run each gate locally in a git-archive export instead
+#                  (only sensible for the light gates)
+set -u
+cd "$(git rev-parse --show-toplevel)"
+rev=origin/main only='' list=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --rev) rev=$2; shift 2 ;;
+    --only) only=$2; shift 2 ;;
+    --list) list=1; shift ;;
+    *) echo "unknown arg $1" >&2; exit 2 ;;
+  esac
+done
+
+# name | runner (light: local export; std/mem64/kani: cloud runner; local: as is) | command (repo-relative) | owner lane
+GATES=(
+  "verify-verus|mem64|scripts/verify-verus.sh|all Verus owners"
+  "verify-unsafe|kani|scripts/verify-unsafe.sh|asm-unsafe"
+  "kani-nopanic-mutants|kani|scripts/kani-nopanic-mutants.sh|nopanic"
+  "kani-iommu-mutants|kani|scripts/kani-iommu-mutants.sh|iommu-dma"
+  "kani-paging-cost-mutants|kani|scripts/kani-paging-cost-mutants.sh|perf-proofs"
+  "kani-sigmail-mutants|kani|scripts/kani-sigmail-mutants.sh|tenancy"
+  "verify-modelcheck|mem64|scripts/verify-modelcheck.sh|concurrency-models"
+  "verify-lean-link|mem64|scripts/verify-lean-link.sh|lean-compose"
+  "verify-cost-lean|mem64|scripts/verify-cost-lean.sh|accounting"
+  "verify-pt-cross-lean|mem64|scripts/verify-pt-cross-lean.sh|asm-unsafe"
+  "verify-pt-walk-lean|mem64|scripts/verify-pt-walk-lean.sh|asm-unsafe"
+  "check-hal-cost-complete|light|python3 scripts/check-hal-cost-complete.py|perf-proofs"
+  "check-zero-cost-hal|light|python3 scripts/check-zero-cost-hal.py|perf-proofs"
+  "lint-syscall-panics|light|python3 scripts/lint-syscall-panics.py|nopanic"
+  "verify-secret-flow|light|python3 scripts/verify-secret-flow.py|tenancy"
+  "verify-pid-reach|light|python3 scripts/verify-pid-reach.py|tenancy"
+  "verify-ring3-gate|light|python3 scripts/verify-ring3-gate.py|ring3"
+  "verify-hal-shells|light|python3 scripts/verify-hal-shells.py|asm-unsafe"
+  "check-no-double-zero|light|python3 scripts/check-no-double-zero.py|frame-alloc"
+  "check-frame-mints|light|bash scripts/check-frame-mints.sh|frame-alloc"
+  "run-qemu|std|scripts/run-qemu.sh|all (also runs check-kernel-softfloat)"
+  "run-qemu-smp4-loop|std|scripts/run-qemu-smp4-loop.sh 5|smp"
+  "run-qemu-smp4-entry|std|scripts/run-qemu-smp4-entry.sh|tlb-kpti"
+  "run-qemu-rustc-smp4|std|scripts/run-qemu-rustc-smp4.sh|perf"
+  "run-qemu-net|std|scripts/run-qemu-net.sh|net"
+  "run-qemu-net-iommu|std|scripts/run-qemu-net-iommu.sh|iommu-dma"
+  "run-qemu-iommu|std|scripts/run-qemu-iommu.sh|iommu-dma"
+  "run-qemu-iommu-required|std|scripts/run-qemu-iommu-required.sh|iommu-dma"
+  "run-qemu-amd-iommu|std|scripts/run-qemu-amd-iommu.sh|iommu-dma"
+  "ir-gate|local|scripts/ir-gate.sh REV|irq-isolation"
+)
+
+if [ $list = 1 ]; then printf '%s\n' "${GATES[@]}" | column -t -s'|'; exit 0; fi
+
+git fetch -q origin 2>/dev/null
+sha=$(git rev-parse --verify "$rev^{commit}") || { echo "bad rev $rev" >&2; exit 2; }
+out=target/verify-all/${sha:0:12}
+mkdir -p "$out"
+echo "verify-all: ${sha:0:12} -> $out"
+
+run_gate() { # name runner cmd
+  local name=$1 runner=$2 cmd=${3//REV/$sha} log=$out/$1.log t0=$SECONDS rc
+  case $runner in
+    local) bash -c "$cmd" >"$log" 2>&1 ;;
+    *)
+      if [ "$runner" = light ] || [ "${RK_VA_LOCAL:-0}" = 1 ]; then
+        local d; d=$(mktemp -d "${TMPDIR:-/tmp}/rk-va.XXXXXX")
+        git archive "$sha" | tar -x -C "$d"
+        (cd "$d" && bash -c "$cmd") >"$log" 2>&1
+        rc=$?; rm -rf "$d"; (exit $rc)
+      else
+        local pre=()
+        case $runner in
+          mem64) pre=(--mem64) ;;
+          kani) pre=(--mem64); export RK_IMAGE=rk-kani ;;
+        esac
+        # shellcheck disable=SC2086
+        scripts/cloud-qemu.sh "${pre[@]}" --rev "$sha" $cmd >"$log" 2>&1
+      fi ;;
+  esac
+  rc=$?
+  echo "$rc $((SECONDS - t0))" >"$out/$name.rc"
+}
+
+pids=()
+for g in "${GATES[@]}"; do
+  IFS='|' read -r name runner cmd owner <<<"$g"
+  [ -n "$only" ] && ! [[ $name =~ $only ]] && continue
+  rm -f "$out/$name.rc"
+  run_gate "$name" "$runner" "$cmd" &
+  pids+=($!)
+done
+wait "${pids[@]}" 2>/dev/null
+
+fail=0
+printf '\n%-26s %-5s %6s  %-20s %s\n' GATE RESULT SECS OWNER LOG
+for g in "${GATES[@]}"; do
+  IFS='|' read -r name runner cmd owner <<<"$g"
+  [ -f "$out/$name.rc" ] || continue
+  read -r rc secs <"$out/$name.rc"
+  res=PASS; [ "$rc" = 0 ] || { res=FAIL; fail=1; }
+  printf '%-26s %-5s %6s  %-20s %s\n' "$name" "$res" "$secs" "$owner" "$out/$name.log"
+done
+exit $fail

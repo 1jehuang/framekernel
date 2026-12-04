@@ -1,8 +1,10 @@
 # file | kind | count | justification  (scripts/lint-syscall-panics.py)
 crates/kernel/src/elf.rs | index | 22 | build_selftest_elf64 writes a kernel-built fixture at constant offsets into a buffer sized for them; parse paths use Image::read (bounds-checked) only
 crates/kernel/src/linux_abi.rs | expect | 3 | `req[..8].try_into()` / `req[i*8..i*8+8].try_into()` on fixed-size copy_in buffers (infallible)
-crates/kernel/src/linux_abi.rs | index | 224 | pre-existing; fd-table indexing follows the EBADF lookup, fixed-size copy_in headers use constant ranges. Not yet individually audited: ratchet only, no new sites
+crates/kernel/src/linux_abi.rs | index | 223 | pre-existing; fd-table indexing follows the EBADF lookup, fixed-size copy_in headers use constant ranges. Not yet individually audited: ratchet only, no new sites
 crates/kernel/src/linux_abi.rs | unwrap | 29 | all but two are `fixed[a..b].try_into().unwrap()` on fixed-size copy_in buffers (infallible); FIONREAD fds[fd] follows the EBADF lookup; write_buffered wbuf is set just above
+crates/kernel/src/linux_abi/dock.rs | index | 2 | `ATTACHED[cpu]`/`DOCKS[resolve(..)]`: cpu is the current CPU's index (< MAX_CPUS), resolve returns OWN or a satellite dock < MAX_CPUS + EXTRA; no syscall argument reaches either
+crates/kernel/src/linux_abi/dock.rs | panic | 1 | compile-time `const _: () = assert!(EXTRA <= 64)`, never at run time
 crates/kernel/src/linux_abi/futex_shared.rs | index | 4 | waiter Vec indexed by an `iter().position()` result or under `i < len()` loop guard
 crates/kernel/src/linux_abi/inet_sys.rs | index | 10 | fd-table `[fd]` after EBADF lookup; constant ranges into the fixed msghdr; `[..n]` clamped. Ratchet only
 crates/kernel/src/linux_abi/inet_sys.rs | unwrap | 3 | `hdr[o..o+8].try_into()` on the fixed 56-byte msghdr with constant o (infallible)
@@ -19,6 +21,7 @@ crates/kernel/src/linux_abi/tasks/live_snapshot.rs | expect | 3 | snapshot table
 crates/kernel/src/linux_abi/tasks/live_snapshot.rs | index | 6 | pre-existing; ratchet only
 crates/kernel/src/linux_abi/tasks/live_snapshot.rs | panic | 1 | forced (uncharged) fd insert cannot fail: unreachable by construction
 crates/kernel/src/linux_abi/tasks/live_snapshot/image_io.rs | expect | 5 | word(): every caller length-checks the blob first (regs_from_blob/apply_state/apply_threads); restore: n >= 1 and parents-first checked by decode
-crates/kernel/src/linux_abi/tasks/live_snapshot/image_io.rs | index | 35 | blob decoders index after explicit length checks (Verus snapshot_reader covers the reader); ratchet only
+crates/kernel/src/linux_abi/tasks/live_snapshot/image_io.rs | panic | 2 | compile-time `const _: () = assert!(..)` pinning image_parse constants to snapshot_image (PG, PROT_NONE); evaluated by rustc, never at run time
+crates/kernel/src/linux_abi/tasks/live_snapshot/image_io.rs | index | 32 | blob decoders index after explicit length checks (Verus snapshot_reader covers the reader); ratchet only
 crates/kernel/src/linux_abi/unix_sys.rs | index | 7 | fd-table `[fd]` after EBADF lookup; `[..n]`/`[..end]` with n,end clamped to the buffer length. Ratchet only
 crates/kernel/src/linux_abi/vma_list.rs | index | 9 | indices come from the binary-search `bounds`/`index_of` (i <= j <= len, `i < len` checked; `j-1` only when j > i)

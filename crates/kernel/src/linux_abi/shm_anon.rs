@@ -196,8 +196,8 @@ impl ShmObject {
         {
             let mut map = obj.pages.lock();
             for (i, data) in pages {
+                // alloc_frame_charged returns a zeroed frame; the tail past data stays 0.
                 let frame = mm::alloc_frame_charged().map_err(ShmErr::Charge)?;
-                mm::zero_frame(&frame);
                 let _ = mm::write_frame(&frame, 0, &data[..data.len().min(4096)]);
                 let owner = frame.into_shm().map_err(|f| {
                     mm::dealloc_frame(f);
