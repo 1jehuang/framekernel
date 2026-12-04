@@ -81,6 +81,9 @@ else
   python3 scripts/verify-entry-asm.py --build
   B=target/verify-entry-asm/x86_64-unknown-uefi/release
   python3 scripts/verify-entry-asm.py --selftest "$B/boot-uefi.efi" "$B/boot_uefi.pdb"
+  # Per-CPU identity: every inlined rdtscp guarded by the CPUID flag and clamped; TSC_AUX writes edx=0.
+  python3 scripts/verify-percpu-asm.py "$B/boot-uefi.efi"
+  python3 scripts/verify-percpu-asm.py --selftest "$B/boot-uefi.efi"
 fi
 
 echo "=== PASS: ${PROVED}/${TOTAL} unsafe modules have harnesses (${UNPROVED} unproved) and all current Kani harnesses passed. ==="
