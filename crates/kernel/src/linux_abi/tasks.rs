@@ -1171,7 +1171,14 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
         }
     }
     parent.flush_wbuf();
-    let mut child = spawn_child_context(parent, pid);
+    let mut child = match spawn_child_context(parent, pid) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = paging::destroy_user_pml4(child_pml4);
+            s.pids.abort_spawn(1);
+            return SyscallAction::Return(e);
+        }
+    };
     child.vmas = parent.vmas.clone();
     child.task.pml4 = child_pml4;
     child.task.owns_pml4 = true;
@@ -1206,7 +1213,13 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
     }
     parent.flush_wbuf();
     let pid = alloc_pid();
-    let mut child = spawn_child_context(parent, pid);
+    let mut child = match spawn_child_context(parent, pid) {
+        Ok(c) => c,
+        Err(e) => {
+            s.pids.abort_spawn(1);
+            return SyscallAction::Return(e);
+        }
+    };
     child.vmas = core::mem::take(&mut parent.vmas);
     child.task.pml4 = parent.task.pml4;
     child.task.owns_pml4 = false;
@@ -1235,12 +1248,23 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
 }
 
 /// Common child construction for fork/vfork (fds, signals, cwd, CSPRNG).
-fn spawn_child_context(parent: &ProcessContext, pid: i64) -> ProcessContext {
+/// `Err(EMFILE)`: the fd-table copy would exceed the tenant fd quota.
+fn spawn_child_context(parent: &ProcessContext, pid: i64) -> Result<ProcessContext, i64> {
+    spawn_child_context_with(parent, pid, false)
+}
+
+/// [`spawn_child_context`]; `force` charges the fd copy without the limit
+/// check, so it cannot fail (snapshot templates).
+fn spawn_child_context_with(
+    parent: &ProcessContext,
+    pid: i64,
+    force: bool,
+) -> Result<ProcessContext, i64> {
     let mut child = ProcessContext::new(pid, parent.vfs.share());
     child.cwd = parent.cwd.clone();
     child.exe = parent.exe.clone();
     child.prctl = parent.prctl.for_child();
-    child.inherit_fds(parent, false);
+    child.inherit_fds_with(parent, false, force)?;
     child.brk_cur = parent.brk_cur;
     child.mmap_next = parent.mmap_next;
     child.rlimits = parent.rlimits;
@@ -1251,7 +1275,7 @@ fn spawn_child_context(parent: &ProcessContext, pid: i64) -> ProcessContext {
     child.rng.reseed_on_fork();
     child.task.parent = parent.pid;
     child.task.ns = parent.task.ns;
-    child
+    Ok(child)
 }
 
 /// A vfork child is done with the borrowed address space (exec or exit):
@@ -1859,7 +1883,7 @@ mod reseed_tests {
     fn every_spawned_child_context_is_reseeded() {
         let mut parent = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
         for g in 0..4 {
-            let child = spawn_child_context(&parent, 11 + g);
+            let child = spawn_child_context(&parent, 11 + g).unwrap();
             assert!(child.rng.fork_epoch() >= 1, "child not reseeded");
             let (mut a, mut b) = (parent.rng.fork(), child.rng.fork());
             assert_ne!(a.next_u64(), b.next_u64(), "child stream == parent");

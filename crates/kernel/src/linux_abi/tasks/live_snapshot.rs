@@ -150,7 +150,10 @@ struct Member {
 /// their tids, which live in the frozen memory).
 fn capture(p: &ProcessContext, pid: i64) -> ProcessContext {
     // Re-seeds the CSPRNG (spawn_child_context) before any Ring 3 return.
-    let mut c = spawn_child_context(p, pid);
+    // Kernel-held template: its fd copy is charged but never refused.
+    let Ok(mut c) = spawn_child_context_with(p, pid, true) else {
+        unreachable!("forced fd charge cannot fail")
+    };
     c.vmas = p.vmas.clone();
     c.threads = p.threads.clone();
     c.active_tid = p.active_tid;

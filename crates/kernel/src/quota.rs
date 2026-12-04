@@ -14,8 +14,11 @@
 //!   it is reaped, so unreaped zombies are bounded too.
 //! - memory: `hal::mm::FrameAllocator::alloc_charged` (cgroup `memory.max`,
 //!   proved by `hal::mm_proofs::charge_accounting_matches_model`).
-//! - fds: per-process fixed `MAX_FDS` table (`EMFILE`), so the tenant total is
-//!   bounded by `pids.max * MAX_FDS`.
+//! - fds: `ownership::FdTable` charges every occupied slot of every process
+//!   to the tenant ledger `linux_abi::FDS` (`ENFILE`/`EMFILE`), on open, dup,
+//!   pipe, socket, accept, fork copy and thaw; a slot is released exactly once
+//!   when closed or when its table drops (`prove_fdtable_charge_matches_slots`).
+//!   Each table is also capped at `MAX_FDS` (`EMFILE`).
 //! - kernel objects: [`ObjLedger`] (`linux_abi::KOBJS`, `fs.file-max`,
 //!   `ENFILE`): pipes, eventfds, AF_UNIX and AF_INET sockets each hold a
 //!   [`KObj`] released when the object drops.
@@ -197,6 +200,13 @@ impl ObjLedger {
     /// Charge `n` objects about to be created, or fail with nothing charged
     /// (`ENFILE`). Never exceeds `max`, even with concurrent chargers.
     pub fn charge(&'static self, n: u64) -> Result<KObj, QuotaErr> {
+        self.try_add(n)?;
+        Ok(KObj { l: self, n })
+    }
+
+    /// Raw limited charge for holders that track their own count (the fd
+    /// table): pair every `Ok` with exactly one [`Self::sub`].
+    pub(crate) fn try_add(&self, n: u64) -> Result<(), QuotaErr> {
         use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
         let max = self.max.load(Relaxed);
         let mut cur = self.used.load(Acquire);
@@ -206,10 +216,20 @@ impl ObjLedger {
                 _ => return Err(QuotaErr::OverLimit),
             };
             match self.used.compare_exchange_weak(cur, next, AcqRel, Acquire) {
-                Ok(_) => return Ok(KObj { l: self, n }),
+                Ok(_) => return Ok(()),
                 Err(now) => cur = now,
             }
         }
+    }
+
+    /// Raw forced charge (thaw of already-charged objects).
+    pub(crate) fn add_forced(&self, n: u64) {
+        self.used.fetch_add(n, core::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Release a raw charge.
+    pub(crate) fn sub(&self, n: u64) {
+        self.used.fetch_sub(n, core::sync::atomic::Ordering::AcqRel);
     }
 
     /// Charge without the limit check: re-creating objects that were already

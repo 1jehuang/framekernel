@@ -802,7 +802,7 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
             pp.lock().writers += 1;
         }
     }
-    p.fds = fds;
+    p.fds = crate::ownership::FdTable::from_slots_forced(fds, &super::super::FDS);
     p.fd_cloexec = cloexec;
     p.cwd = String::from(cwd);
     Some(())
@@ -1531,7 +1531,7 @@ mod tests {
         let a = p.open_path("/tmp/s", O_CREAT | 2 | O_APPEND_FLAG).unwrap();
         p.set_fd_offset(a, 5);
         let mut c = ProcessContext::new(8, p.vfs.share());
-        c.inherit_fds(&p, false);
+        c.inherit_fds(&p, false).unwrap();
         let d = c.sys_dup(a) as usize;
         let solo = p.open_path("/tmp/s", 0).unwrap();
         let mut objs = ObjOut::default();

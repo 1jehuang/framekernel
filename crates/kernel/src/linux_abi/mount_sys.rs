@@ -392,7 +392,7 @@ impl ProcessContext {
                     .iter()
                     .any(|t| mounts::is_under(p, t))
             };
-            for e in self.fds.iter_mut().flatten() {
+            for e in self.fds.entries_mut() {
                 if let FdEntry::File { path, .. } = e {
                     if !synthetic(path) {
                         *path = mounts::pivot_remap(path, &nn, &pn);
