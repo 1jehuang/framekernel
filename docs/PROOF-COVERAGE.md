@@ -54,3 +54,74 @@ passes; **OPEN** = not yet proved (gap stated).
 | K-c | IPIs only to CPUs that may hold the stale translation, with safety | TLA+ rootset/PCID model (humpback, koala, scorpion) | 5ae0d19 | - | OPEN: root scoping is disabled (`ROOT_SCOPE=false`, 5ae0d19), so shootdowns currently target every user CPU. Needs the TLA+ model + refinement to the `tlb` code before re-enabling |
 | K-d | idle tenant causes no periodic kernel work | - | - | - | OPEN, FINDING: the LAPIC timer is armed periodic on every CPU (`trap.rs` `arm_ap_preempt_timer`, LVT bit 17) and never stopped, so an idle CPU takes ticks. Needs one-shot / TSC-deadline arming only when a runnable task or deadline exists, then a harness over the arming decision |
 | K-e | work one tenant triggers is charged to it and bounded | - | - | - | OPEN. Existing: frame charging (`alloc_frame_charged`), but table frames (`alloc_table`) and IPIs are not charged |
+
+## Safety and isolation (raccoon, verus-proofs lane)
+
+Safety status of every `unsafe` HAL module and every AGENTS.md isolation invariant.
+"Proved" means a checker ran on **production code** (no copies) with the bounds
+stated. "Partial" means a real proof exists, but part of the invariant is
+outside it. "Unproved" means only tests or audit.
+
+Gates: `scripts/verify-unsafe.sh` (Kani, every unsafe module is tagged
+`@proves_module` or listed in `scripts/unsafe-proof-ledger.txt`) and
+`scripts/verify-verus.sh` (Verus, plus mutants that must fail). Run both on the
+cloud runner (`scripts/cloud-qemu.sh --mem64`, `RK_IMAGE=rk-kani` for Kani).
+
+### Toolchain pins
+
+| Tool | Pin |
+| --- | --- |
+| Verus | release `0.2026.11.29.f823b28`, x86_64-linux zip sha256 `1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16`, Rust `1.100.0` (from `version.json`). Installed by `verify-verus.sh` into `/srv/rk/verus`. |
+| Kani | the `rk-kani` cloud image (see `scripts/verify-unsafe.sh`) |
+
+Verus sees production code through `#[path]` includes from `crates/hal/verus/*.rs`.
+`verify-verus.sh` fails if a crate root contains anything but includes. Specs
+live in the production file under `cfg_attr(verus_keep_ghost, verus_spec(..))`,
+so plain rustc ignores them.
+
+Kani proofs are **bounded** (`kani::unwind(N)`, small state). Verus proofs are
+**unbounded** (all inputs, all loop iterations).
+
+### Isolation invariants (AGENTS.md)
+
+| Invariant | Status | Evidence | Gap |
+| --- | --- | --- | --- |
+| TLB rootset / PCID (no remote CPU caches a freed root) | **Partial** | Verus (0bc3599): `rootset_plan::prune_plan` (in place, kept slots untouched, cur/last kept when `ovf` cleared) and `lemma_scan_finds_stable_root`, all `SLOTS`, 3 mutants killed. Pending: wiring `rootset::prune` to it, the Kani `prove_root_scope_skip_is_sound` with a non-atomic per-slot scan (`HOOK_STEPS=4`), and host test `moving_prune_misses_cached_root`. Main's `prune` still moves roots (latent missed-IPI hole, not the rustc failure). | `ucr3` KPTI pair slot (`[r9+56]`) is not recorded by `note_cr3`; `note_cr3` CPU stability (IF=0 / same CPU) not proved. `ROOT_SCOPE` stays off until both are closed. |
+| TLB shootdown | Proved (bounded) | `tlb.rs`: `prove_shootdown_ack_implies_no_stale_translation`, TSO variant, `prove_two_initiators_never_deadlock`, `prove_shootdown_live_all_cpu_counts`, `prove_plan_{addr,ctx,all}_sound`, `prove_local_dual_covers_kpti_pair` | Small CPU counts only |
+| uaccess (user pointers) | Partial | `prove_uaccess_never_crosses_kernel_boundary` (range check) | Fault recovery and the copy loops themselves; current `USER_MIN/USER_MAX` (see P0-VERIFICATION) |
+| Paging | Partial | 11 harnesses in `paging.rs` (map/unmap exact effect, W^X, kernel half supervisor-only, CoW/shm leaves, fork CoW saturation) | Bounded model memory; full walk loop unbounded proof (Verus target) |
+| Frame allocator | Partial | `mm_proofs.rs::frame_lifecycle_zeroed_unique_and_tlb_safe` | Arbitrary histories, concurrency (Verus target) |
+| VFS root containment | Proved (bounded) | `prove_normalize_path_contained`, `prove_walk_contained`, `prove_wired_walk_contained` (unwind 14), `prove_join_stays_under_source`, `prove_tar_component_contained`, `prove_rk_index_entry_hdr_contained` | Paths longer than the unwind bound; mount namespace composition |
+| Quotas | Proved (bounded) | `quota.rs`: counter, txn (unwind 6), pid ledger (9), obj ledger (6), `prove_reset_releases_all` | Bounded op sequences |
+| Core scheduling (no cross-tenant SMT) | **Unproved** | host test `sched.rs::no_cross_tenant_smt_invariant` | No Kani/Verus proof |
+| Cross-tenant barriers (IBPB/VERW) | Partial | `mitigation.rs::prove_cross_tenant_barrier` | Called on every switch path not proved |
+| Fork CSPRNG reseed | Proved (bounded) | `proofs.rs::prove_fork_rng_reseed_advances_epoch_and_diverges` (unwind 6) | Every fork path reaches it, not proved |
+| Snapshot thaw clock | Proved (bounded) | `prove_thaw_clock_resumes_exactly_and_never_goes_back`, `prove_thaw_clock_chain_composes` | |
+| Snapshot decode | Partial | `prove_snapshot_decode_v{2,3}_panic_free_and_bounded` (unwind 42), per-step harnesses | Unbounded loop (Verus target) |
+| IOMMU DMA isolation | Partial | 8 `iommu.rs` + 2 `dmar.rs` + `ivrs` + `dmaguard` harnesses | MMIO invalidation protocol, IOTLB, ATS/PASID, `.metal` acceptance |
+| KPTI | Partial | `prove_user_root_kernel_half_supervisor_only`, `prove_local_dual_covers_kpti_pair`, `prove_paranoid_swapgs_decision` | Exit-stub asm and the per-CPU pair slot (see rootset row) |
+| Secrets out of tenants | Partial | `boot.rs::prove_host_key_taken_once_and_wiped` | |
+
+### Unsafe HAL modules
+
+Tagged with a production-connected Kani harness (`@proves_module`): acpi,
+context, cowref, debugreg, dmaguard, dmar, ena, highhalf, iommu, ivrs, lapic,
+mitigation, mm, nvme, paging, pci, privilege, rng, serial, smp, syscall
+(return-state logic only), tlb, trap, uaccess, xstate. Verus: tlb
+(`rootset_plan`).
+
+Listed as unproved or trusted in `scripts/unsafe-proof-ledger.txt`: e1000,
+lib, syscall asm, kstack, memtype, hwcap, pagebuf, rtc. Not covered by either
+list yet and to be checked: boot, percpu, proofs, spinlock.
+
+### Next proof targets
+
+1. Rootset full invariant (unblocks `ROOT_SCOPE`): ucr3 pair slot, `note_cr3` CPU
+   stability, and PCID reuse (humpback): (a) every CR3 write goes through
+   `note_cr3`; (b) a NOFLUSH load of PCID p for root R only if this CPU's
+   generation for p equals R's, else flush p first; (c) reusing a freed PML4
+   frame bumps its generation. Repro: `refs/humpback/cowrestore` (1b3dcef) +
+   `ROOT_SCOPE=true` fails `run-qemu-rustc` 3/3.
+2. Verus, unbounded: page-table walk, frame allocator, snapshot decode loops.
+3. Core scheduling Kani/Verus proof.
+4. Every-path reachability: fork reseed, IBPB/VERW on switch.
