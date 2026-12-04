@@ -55,7 +55,7 @@ IOMMU_ARGS=()
 if [[ "${IOMMU:-0}" == "1" ]]; then
   IOMMU_ARGS=(-device intel-iommu,aw-bits=48)
 elif [[ "${IOMMU:-0}" == "ir" ]]; then
-  # VT-d with interrupt remapping (ECAP.IR + QI); TCG so no split irqchip.
+  # VT-d with interrupt remapping (ECAP.IR + QI); KVM uses a split irqchip (MACHINE below).
   IOMMU_ARGS=(-device intel-iommu,aw-bits=48,intremap=on)
 elif [[ "${IOMMU:-0}" == "amdir" ]]; then
   IOMMU_ARGS=(-device amd-iommu,dma-remap=on,intremap=on)
@@ -75,12 +75,18 @@ elif [[ -n "${QEMU_CPU:-}" ]]; then
   CPU_ARGS=(-cpu "$QEMU_CPU")
 fi
 [[ "${QEMU_EXTRA_ARGS:-}" == *-cpu* ]] && CPU_ARGS=()
+# Interrupt remapping under KVM needs a split irqchip (QEMU rejects
+# intremap=on with kernel-irqchip=on, the KVM default).
+MACHINE=q35
+if [[ "${IOMMU:-0}" == ir || "${IOMMU:-0}" == amdir ]] && [[ "${CPU_ARGS[*]:-}" == *kvm* ]]; then
+  MACHINE=q35,kernel-irqchip=split
+fi
 
 set +e
 # Console-stall kill (300s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
 "$STALL_RUN" "${QEMU_STALL_SECS:-300}" - \
 qemu-system-x86_64 \
-  -machine q35 \
+  -machine "$MACHINE" \
   "${CPU_ARGS[@]}" \
   "${IOMMU_ARGS[@]}" \
   -smp "${SMP:-2}" \
