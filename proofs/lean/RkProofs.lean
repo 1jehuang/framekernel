@@ -1,4 +1,5 @@
 import RkProofs.RustLink
+import RkProofs.RustPtWalk
 import RkProofs.RustLink2
 import RkProofs.RustHalLink
 import RkProofs.RustTenancyLink

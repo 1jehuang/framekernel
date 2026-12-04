@@ -400,6 +400,14 @@ def main():
         print(f"wrote {OUT} and {PIN_FILE}")
         return
     bad = False
+    # pt_core walker + Verus MMU spec mirror (scripts/pt_walk_lean.py; proofs and
+    # mutants: scripts/verify-pt-walk-lean.sh).
+    import pt_walk_lean as ptw
+    try:
+        if open(ptw.OUT).read() != ptw.generate(open(ptw.SRC).read()):
+            raise ptw.Fail(f"{ptw.OUT} is not what pt_core.rs generates; rerun scripts/pt_walk_lean.py --write")
+    except (ptw.Fail, OSError) as e:
+        print(f"DRIFT: pt walk: {e}", file=sys.stderr)
     if not os.path.exists(HAL_OUT) or open(HAL_OUT).read() != hal_text:
         print(f"DRIFT: {HAL_OUT} is not what sidedoor_hal.rs + crates/hal generate; rerun --write", file=sys.stderr)
         bad = True
