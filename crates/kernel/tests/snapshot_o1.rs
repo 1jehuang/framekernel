@@ -1,0 +1,160 @@
+//! K-b3: snapshot freeze/thaw/fork/rollback do work independent of data size.
+//!
+//! Ghost cost counter: a counting global allocator (lives here, outside the
+//! `forbid(unsafe_code)` kernel crate) records every heap allocation, free
+//! and allocated byte on the calling thread. Each op is run on workspaces that
+//! differ only in data size (file count x file bytes, and number of frozen
+//! layers); the counters must be IDENTICAL. Any walk that copies, clones or
+//! drops per-file/per-byte/per-layer state shows up as a counter difference.
+//! Wall time is not used, so the check is deterministic.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use kernel::rng::SandboxRng;
+use kernel::sched::TenantId;
+use kernel::snapshot::{Requester, freeze, thaw};
+use kernel::vfs::CowVfs;
+
+struct Counting;
+
+thread_local! {
+    static ON: Cell<bool> = const { Cell::new(false) };
+    static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static FREES: Cell<u64> = const { Cell::new(0) };
+    static BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
+fn bump(c: &'static std::thread::LocalKey<Cell<u64>>, n: u64) {
+    let _ = c.try_with(|c| c.set(c.get() + n));
+}
+fn on() -> bool {
+    ON.try_with(Cell::get).unwrap_or(false)
+}
+
+// SAFETY: forwards every call unchanged to `System`; only thread-local
+// counters (const-initialised, no allocation) are touched besides.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if on() {
+            bump(&ALLOCS, 1);
+            bump(&BYTES, l.size() as u64);
+        }
+        // SAFETY: caller upholds `GlobalAlloc::alloc`'s contract.
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        if on() {
+            bump(&FREES, 1);
+        }
+        // SAFETY: `p` was allocated by `System` with layout `l`.
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if on() {
+            bump(&ALLOCS, 1);
+            bump(&FREES, 1);
+            bump(&BYTES, n as u64);
+        }
+        // SAFETY: caller upholds `GlobalAlloc::realloc`'s contract.
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+/// (allocations, frees, bytes allocated) while running `f`.
+fn cost<R>(f: impl FnOnce() -> R) -> ((u64, u64, u64), R) {
+    ALLOCS.with(|c| c.set(0));
+    FREES.with(|c| c.set(0));
+    BYTES.with(|c| c.set(0));
+    ON.with(|c| c.set(true));
+    let r = f();
+    ON.with(|c| c.set(false));
+    ((ALLOCS.with(Cell::get), FREES.with(Cell::get), BYTES.with(Cell::get)), r)
+}
+
+/// A workspace of `files` files of `bytes` bytes each, frozen into `layers`
+/// stacked layers, plus one dirty (unfrozen) file: the caller's own delta,
+/// identical in every workspace.
+fn workspace(files: usize, bytes: usize, layers: usize) -> CowVfs {
+    let mut v = CowVfs::new(usize::MAX);
+    let data = vec![0x5a; bytes];
+    for l in 0..layers {
+        for i in (l..files).step_by(layers) {
+            v.write_file("/workspace", &format!("f{i}"), &data).unwrap();
+        }
+        let _ = v.snapshot();
+    }
+    v.write_file("/workspace", "dirty", b"d").unwrap();
+    v
+}
+
+type Costs = Vec<(&'static str, (u64, u64, u64))>;
+
+fn measure(files: usize, bytes: usize, layers: usize) -> Costs {
+    let mut out = Costs::new();
+    let rng = SandboxRng::from_hardware();
+
+    // freeze (CowVfs::snapshot inside), then a thaw-as-fork and a thaw-as-restore.
+    let mut v = workspace(files, bytes, layers);
+    let (c, snap) = cost(|| freeze(TenantId(1), &mut v, &rng, 1));
+    out.push(("freeze", c));
+    let (c, t) = cost(|| thaw(&snap, Requester::ControlPlane, TenantId(2), 1 << 20, 2, true));
+    out.push(("thaw fork", c));
+    let (c, _) = cost(|| drop(t));
+    out.push(("drop thawed", c));
+    let (c, t) = cost(|| thaw(&snap, Requester::ControlPlane, TenantId(1), 1 << 20, 2, false));
+    out.push(("thaw restore", c));
+    drop(t);
+
+    // VFS-level fork / fork_from / rollback inside a thawed tenant (the
+    // production path: a workspace is built once, frozen, and every agent
+    // runs in a clone), each with the same one-file dirty delta.
+    let mut t = thaw(&snap, Requester::ControlPlane, TenantId(3), 1 << 20, 2, true).unwrap();
+    let v = &mut t.vfs;
+    v.write_file("/workspace", "dirty", b"d").unwrap();
+    let (c, f) = cost(|| v.fork());
+    out.push(("vfs fork", c));
+    drop(f);
+    let (c, s) = cost(|| v.snapshot());
+    out.push(("vfs snapshot", c));
+    let (c, g) = cost(|| v.fork_from(&s));
+    out.push(("vfs fork_from", c));
+    drop(g);
+    v.write_file("/workspace", "dirty2", b"d").unwrap();
+    let (c, ()) = cost(|| v.rollback(&s));
+    out.push(("vfs rollback", c));
+    assert!(v.read_file("/workspace", "dirty2").is_err());
+    assert_eq!(&*v.read_file("/workspace", "dirty").unwrap(), b"d");
+    assert_eq!(&*v.read_file("/workspace", "f0").unwrap(), &vec![0x5a; bytes][..]);
+
+    // The builder itself: its first rollback frees the per-name quota
+    // charges of every name it ever created (`charges`, one entry each,
+    // dropped exactly once: amortised O(1) per created name, measured below
+    // by `first rollback`). Every later rollback is O(1) again.
+    let mut b = workspace(files, bytes, layers);
+    let s = b.snapshot();
+    let (first, ()) = cost(|| b.rollback(&s));
+    assert!(first.1 <= 17 + 2 * files as u64, "first rollback frees {first:?}");
+    b.write_file("/workspace", "dirty2", b"d").unwrap();
+    let (c, ()) = cost(|| b.rollback(&s));
+    out.push(("builder rollback after first", c));
+    out
+}
+
+#[test]
+fn snapshot_ops_cost_independent_of_data_size() {
+    let small = measure(8, 1, 1);
+    for (files, bytes, layers) in [(4096, 1, 1), (8, 256 << 10, 1), (2048, 4096, 1), (8, 1, 64)] {
+        let big = measure(files, bytes, layers);
+        for ((op, cs), (_, cb)) in small.iter().zip(&big) {
+            println!("{op}: small {cs:?} big({files} files x {bytes} B, {layers} layers) {cb:?}");
+            assert_eq!(
+                cs, cb,
+                "{op} is not O(1): (allocs, frees, bytes) {cs:?} vs {cb:?} at {files} files x {bytes} B, {layers} layers"
+            );
+        }
+    }
+}
