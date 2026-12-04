@@ -25,9 +25,7 @@ pub use crate::dma_ledger::{DID_IOMMU, DmaError, DmaLedger};
 pub const MAX_DOMAINS: usize = 16;
 pub const MAX_DMA_FRAMES: usize = 4096;
 
-const PTE_R: u64 = 1 << 0;
-const PTE_W: u64 = 1 << 1;
-const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+use plan::{level_index, PTE_ADDR_MASK};
 
 /// PCI requester id (`bus << 8 | dev << 3 | func`).
 #[inline]
@@ -243,40 +241,24 @@ pub enum PteFormat {
     AmdV1,
 }
 
-const AMD_PR: u64 = 1 << 0;
-const AMD_IR: u64 = 1 << 61;
-const AMD_IW: u64 = 1 << 62;
-
 impl PteFormat {
     #[inline]
     const fn present(self, e: u64) -> bool {
-        match self {
-            PteFormat::Vtd => e & (PTE_R | PTE_W) != 0,
-            PteFormat::AmdV1 => e & AMD_PR != 0,
-        }
+        plan::pte_present(matches!(self, PteFormat::AmdV1), e)
     }
     #[inline]
     const fn writable(self, e: u64) -> bool {
-        match self {
-            PteFormat::Vtd => e & PTE_W != 0,
-            PteFormat::AmdV1 => e & AMD_IW != 0,
-        }
+        plan::pte_writable(matches!(self, PteFormat::AmdV1), e)
     }
     /// Non-leaf entry at `level` (> 1) pointing at `next`.
     #[inline]
     pub const fn table(self, next: u64, level: u8) -> u64 {
-        match self {
-            PteFormat::Vtd => next | PTE_R | PTE_W,
-            PteFormat::AmdV1 => next | AMD_PR | AMD_IR | AMD_IW | (((level as u64 - 1) & 7) << 9),
-        }
+        plan::pte_table(matches!(self, PteFormat::AmdV1), next, level)
     }
     /// Leaf entry for `frame`.
     #[inline]
     pub const fn leaf(self, frame: u64, write: bool) -> u64 {
-        match self {
-            PteFormat::Vtd => frame | PTE_R | if write { PTE_W } else { 0 },
-            PteFormat::AmdV1 => frame | AMD_PR | AMD_IR | if write { AMD_IW } else { 0 },
-        }
+        plan::pte_leaf(matches!(self, PteFormat::AmdV1), frame, write)
     }
 }
 
@@ -300,11 +282,6 @@ impl Domain {
     pub const fn context_aw(&self) -> u8 {
         self.levels - 2
     }
-}
-
-#[inline]
-const fn level_index(iova: u64, level: u8) -> usize {
-    ((iova >> (12 + 9 * (level as u64 - 1))) & 0x1ff) as usize
 }
 
 /// Ledger + page-table memory: the only path that writes domain page tables.

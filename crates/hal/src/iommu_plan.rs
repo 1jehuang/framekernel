@@ -535,3 +535,172 @@ pub const fn inv_next(s: InvStep, ndesc: usize, spins: u32, ev: InvEv) -> InvSte
         InvStep::Fail(f) => InvStep::Fail(f),
     }
 }
+
+// ---- IO-2: DMA page-table entry encoders and IOVA indexing ----------------
+
+/// VT-d second-level PTE: read (bit 0), write (bit 1).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PTE_R: u64 = 1 << 0;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PTE_W: u64 = 1 << 1;
+/// Physical address bits 51:12 of a table/leaf entry (both formats).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+/// AMD-Vi v1 PTE: PR (bit 0), IR (bit 61), IW (bit 62), NextLevel 11:9.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const AMD_PR: u64 = 1 << 0;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const AMD_IR: u64 = 1 << 61;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const AMD_IW: u64 = 1 << 62;
+
+/// Hardware rule: entry `e` is followed / translates.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const fn pte_present(amd: bool, e: u64) -> bool {
+    if amd {
+        e & 1 != 0
+    } else {
+        e & 3 != 0
+    }
+}
+
+/// Hardware rule: leaf `e` permits DMA writes.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const fn pte_writable(amd: bool, e: u64) -> bool {
+    if amd {
+        e & 0x4000_0000_0000_0000 != 0
+    } else {
+        e & 2 != 0
+    }
+}
+
+/// Table index of `iova` at `level` (1 = leaf table): always in 0..512.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires 1 <= level <= 6,
+    ensures r < 512, r as u64 == (iova >> ((12 + 9 * (level - 1)) as u64)) & 0x1ff,
+))]
+pub const fn level_index(iova: u64, level: u8) -> usize {
+    let sh: u64 = 12 + 9 * (level as u64 - 1);
+    let x = (iova >> sh) & 0x1ff;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(x < 512) by (bit_vector) requires x == (iova >> sh) & 0x1ffu64; }
+    x as usize
+}
+
+/// Non-leaf entry at `level` (> 1) pointing at table `next`: present and
+/// decodes back to exactly `next`.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires next & !0x000f_ffff_ffff_f000u64 == 0, 2 <= level <= 6,
+    ensures (if amd { r & 1 != 0 } else { r & 3 != 0 }), r & 0x000f_ffff_ffff_f000u64 == next,
+))]
+pub const fn pte_table(amd: bool, next: u64, level: u8) -> u64 {
+    let lv = level as u64 - 1;
+    let r = if amd {
+        next | 1 | (1 << 61) | (1 << 62) | ((lv & 7) << 9) // PR, IR, IW, NextLevel
+    } else {
+        next | 1 | 2 // R, W
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if amd {
+            assert(r & 1 != 0 && r & 0x000f_ffff_ffff_f000u64 == next) by (bit_vector)
+                requires r == next | 1u64 | (1u64 << 61) | (1u64 << 62) | ((lv & 7) << 9),
+                    next & !0x000f_ffff_ffff_f000u64 == 0;
+        } else {
+            assert(r & 3 != 0 && r & 0x000f_ffff_ffff_f000u64 == next) by (bit_vector)
+                requires r == next | 1u64 | 2u64, next & !0x000f_ffff_ffff_f000u64 == 0;
+        }
+    }
+    r
+}
+
+/// Leaf entry for `frame`: present, translates to exactly `frame`, and
+/// writable iff `write` (a read-only grant is never DMA-writable).
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires frame & !0x000f_ffff_ffff_f000u64 == 0,
+    ensures
+        (if amd { r & 1 != 0 } else { r & 3 != 0 }),
+        r & 0x000f_ffff_ffff_f000u64 == frame,
+        (if amd { r & 0x4000_0000_0000_0000u64 != 0 } else { r & 2 != 0 }) == write,
+))]
+pub const fn pte_leaf(amd: bool, frame: u64, write: bool) -> u64 {
+    let w: u64 = if write { 1 } else { 0 };
+    let r = if amd {
+        frame | 1 | (1 << 61) | (w << 62) // PR, IR, IW iff write
+    } else {
+        frame | 1 | (w << 1) // R, W iff write
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if amd {
+            assert(r & 1 != 0 && r & 0x000f_ffff_ffff_f000u64 == frame
+                && ((r & 0x4000_0000_0000_0000u64 != 0) == (w == 1))) by (bit_vector)
+                requires r == frame | 1u64 | (1u64 << 61) | (w << 62), w <= 1,
+                    frame & !0x000f_ffff_ffff_f000u64 == 0;
+        } else {
+            assert(r & 3 != 0 && r & 0x000f_ffff_ffff_f000u64 == frame
+                && ((r & 2 != 0) == (w == 1))) by (bit_vector)
+                requires r == frame | 1u64 | (w << 1), w <= 1,
+                    frame & !0x000f_ffff_ffff_f000u64 == 0;
+        }
+    }
+    r
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// A cleared leaf (0) never translates, in either format.
+pub proof fn lemma_cleared_not_present()
+    ensures 0u64 & 1 == 0, 0u64 & 3 == 0,
+{
+    assert(0u64 & 1 == 0 && 0u64 & 3 == 0) by (bit_vector);
+}
+
+/// IO-2 aliasing: two page-aligned IOVAs inside a 4-level (48-bit) domain
+/// that select the same entry at every level are the same page, so one
+/// leaf slot never serves two frames.
+pub proof fn lemma_walk_injective_4(a: u64, b: u64)
+    requires
+        a & 0xfff == 0, b & 0xfff == 0, a >> 48 == 0, b >> 48 == 0,
+        (a >> 12) & 0x1ff == (b >> 12) & 0x1ff,
+        (a >> 21) & 0x1ff == (b >> 21) & 0x1ff,
+        (a >> 30) & 0x1ff == (b >> 30) & 0x1ff,
+        (a >> 39) & 0x1ff == (b >> 39) & 0x1ff,
+    ensures a == b,
+{
+    assert(a == b) by (bit_vector)
+        requires
+            a & 0xfff == 0, b & 0xfff == 0, a >> 48 == 0, b >> 48 == 0,
+            (a >> 12) & 0x1ff == (b >> 12) & 0x1ff,
+            (a >> 21) & 0x1ff == (b >> 21) & 0x1ff,
+            (a >> 30) & 0x1ff == (b >> 30) & 0x1ff,
+            (a >> 39) & 0x1ff == (b >> 39) & 0x1ff;
+}
+
+/// Same for a 3-level (39-bit) domain.
+pub proof fn lemma_walk_injective_3(a: u64, b: u64)
+    requires
+        a & 0xfff == 0, b & 0xfff == 0, a >> 39 == 0, b >> 39 == 0,
+        (a >> 12) & 0x1ff == (b >> 12) & 0x1ff,
+        (a >> 21) & 0x1ff == (b >> 21) & 0x1ff,
+        (a >> 30) & 0x1ff == (b >> 30) & 0x1ff,
+    ensures a == b,
+{
+    assert(a == b) by (bit_vector)
+        requires
+            a & 0xfff == 0, b & 0xfff == 0, a >> 39 == 0, b >> 39 == 0,
+            (a >> 12) & 0x1ff == (b >> 12) & 0x1ff,
+            (a >> 21) & 0x1ff == (b >> 21) & 0x1ff,
+            (a >> 30) & 0x1ff == (b >> 30) & 0x1ff;
+}
+
+} // verus!
