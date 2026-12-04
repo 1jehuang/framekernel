@@ -40,6 +40,7 @@ OPS_OUT = os.path.join(os.path.dirname(OUT), "RustSidedoorOps.lean")
 HAL_OUT = os.path.join(os.path.dirname(OUT), "RustHalCostGen.lean")
 SD_HAL = os.environ.get("SIDEDOOR_HAL_SRC", os.path.join(os.path.dirname(SRC), "sidedoor_hal.rs"))
 HAL_DIR = os.environ.get("HAL_SRC", os.path.join(ROOT, "crates/hal/src"))
+KERNEL_DIR = os.environ.get("KERNEL_SRC_DIR", os.path.dirname(SRC))
 
 # Hand-mirrored in FormLang/RustLink.lean. Bump a pin only after re-reading the
 # Rust function and the Lean mirror side by side.
@@ -366,7 +367,7 @@ def main():
                 "namespace FormLang.RustGen\n\n" + body + "\nend FormLang.RustGen\n")
     import hal_cost_lean as halc
     try:
-        hbody = halc.generate(open(SD_HAL).read(), HAL_DIR)
+        hbody = halc.generate(open(SD_HAL).read(), HAL_DIR, KERNEL_DIR)
     except (halc.Fail, OSError) as e:
         die(f"hal cost: {e}")
     hal_text = ("import FormLang.RustSidedoorGen\n\n"

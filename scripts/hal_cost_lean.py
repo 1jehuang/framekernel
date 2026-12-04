@@ -134,7 +134,10 @@ def all_cost_kinds(hal_dir):
     return [re.match(r"\s*(\w+)", v).group(1) for v in body.split(",") if v.strip()]
 
 
-def generate(sd_hal_src, hal_dir):
+SYSCALLS = {"mmap": "sys_mmap", "munmap": "sys_munmap", "mprotect": "sys_mprotect"}
+
+
+def generate(sd_hal_src, hal_dir, kernel_dir=None):
     fns = hal_graph(hal_dir)
     kinds = all_cost_kinds(hal_dir)
     calls = mapper_calls(sd_hal_src)
@@ -164,4 +167,18 @@ def generate(sd_hal_src, hal_dir):
             raise Fail(f"unknown cost kinds {bad}")
         pat = ".copyBytes _" if mc == "copyBytes" else "." + mc
         lines.append(f"  | {pat} => [{', '.join('.' + k for k in kinds if k in ks)}]")
+    if kernel_dir:
+        g = {n: list(b) for n, b in fns.items()}
+        for n, b in hal_graph(kernel_dir).items():
+            g.setdefault(n, []).extend(b)
+        lines += ["", "/-- Real Linux mm syscall handlers (crates/kernel/src/linux_abi.rs). -/",
+                  "inductive Sys | " + " | ".join(SYSCALLS), "  deriving DecidableEq, Repr", "",
+                  "/-- Over-approximation of the counters each real handler may bump (call",
+                  "closure over crates/kernel/src + crates/hal/src, merged by fn name). -/",
+                  "def sysMayCharge : Sys → List HalCost"]
+        for k, fn in SYSCALLS.items():
+            if fn not in g:
+                raise Fail(f"{fn} not found in {kernel_dir}")
+            ks = costs_of(g, fn)
+            lines.append(f"  | .{k} => [{', '.join('.' + c for c in kinds if c in ks)}]")
     return "\n".join(lines) + "\n"
