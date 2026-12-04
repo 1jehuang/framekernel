@@ -47,6 +47,14 @@ pub fn cpu_id() -> usize {
         }
         return crate::percpu_id::id_from_aux(aux);
     }
+    cpu_id_slow()
+}
+
+/// No-RDTSCP fallback, kept out of line so `cpu_id` inlines at every call
+/// site (`scripts/check-zero-cost-hal.py` found it emitted out of line).
+#[cold]
+#[inline(never)]
+fn cpu_id_slow() -> usize {
     crate::tlb::current_index().min(MAX_CPUS - 1)
 }
 
