@@ -55,6 +55,14 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        return USER_MIN <= user_ptr \&\& user_ptr < USER_MAX;|        return USER_MIN <= user_ptr \&\& user_ptr <= USER_MAX;|empty user range accepts USER_MAX (kernel-adjacent address)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|cs \& 3 != 0|cs \& 1 != 0|usercopy fixup recovers a fault taken in user mode (CPL 2)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        if page == last {|        if page >= first {|span validation accepts after checking only the first page"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|if entry \& user_bit != user_bit {|if entry \& user_bit == user_bit {|map leaves a user leaf under a supervisor-only upper table (U not promoted)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|flags.is_wx_violation()|false|map admits a writable+executable leaf (W^X)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|    m.write(table, p1_index(vaddr), 0);|    m.write(table, p2_index(vaddr), 0);|unmap clears a cell off the walked leaf"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|    } else if word / HOLDERS == tenant \&\& n < HOLDERS - 1 {|    } else if n < HOLDERS - 1 {|core claim admits a second tenant onto an owned core"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|        release: claim \&\& held != NO_TENANT,|        release: false,|gate keeps the previous tenant claim when switching"
   "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|if !kept && v != 0 {|if v != 0 {|prune clears a kept (possibly cached) root"
   "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|    plan[free] = Some(r);|    plan[0] = Some(r);|prune overwrites a slot that may hold a kept root"
   "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|        if v == 0 \&\& free == SLOTS {|        if free == SLOTS {|place picks a non-free slot"
