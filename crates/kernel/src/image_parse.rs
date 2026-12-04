@@ -71,7 +71,222 @@ pub proof fn lemma_walk_step(len: usize, k: nat)
     assert((k + 1) * PG == k * PG + PG) by (nonlinear_arith);
 }
 
+/// Object record kinds (`image_io::OBJ_*`) and shm mapping kinds.
+pub open spec fn obj_kind_spec(k: u64, a: u64, b: u64, c: u64, empty: bool) -> Option<u64> {
+    if k == OBJ_PIPE && c == 0 { Some(k) }
+    else if k == OBJ_EVENT && empty && a < u64::MAX { Some(k) }
+    else if k == OBJ_FILE && empty && c == 0 && b % 2 == 0 { Some(k) }
+    else if k == OBJ_ORPHAN && a <= MAX_MODE && b == 0 && c == 0 { Some(k) }
+    else if k == OBJ_ORPHAN_PAGES && a <= MAX_MODE && c == 0 { Some(k) }
+    else { None }
+}
+
+/// Strictly increasing shm page indices, all <= MAX_SHM_INDEX.
+pub open spec fn shm_sorted(s: Seq<u64>) -> bool {
+    &&& forall|i: int, j: int| 0 <= i < j < s.len() ==> s[i] < s[j]
+    &&& forall|i: int| 0 <= i < s.len() ==> s[i] <= MAX_SHM_INDEX
+}
+
+/// Pushing an index `shm_page_ok` accepted keeps the table sorted: an
+/// accepted shm object of ANY size has distinct in-range page indices.
+pub proof fn lemma_shm_push(s: Seq<u64>, i: u64)
+    requires shm_sorted(s), shm_page_ok_spec(s.len() > 0, if s.len() > 0 { s.last() } else { 0 }, i),
+    ensures shm_sorted(s.push(i)),
+{
+    assert forall|x: int, y: int| 0 <= x < y < s.push(i).len() implies s.push(i)[x] < s.push(i)[y] by {
+        if y == s.len() && x < s.len() - 1 { assert(s[x] < s[s.len() - 1]); }
+    }
+}
+
+pub open spec fn shm_page_ok_spec(has_prev: bool, prev: u64, i: u64) -> bool {
+    i <= MAX_SHM_INDEX && (!has_prev || prev < i)
+}
+
+pub open spec fn shm_map_spec(start: u64, end: u64, file_off: u64, prot: u64, kind: u64, x: u64, nobjs: usize, nfiles: usize) -> bool {
+    &&& start % (PG as u64) == 0 && end % (PG as u64) == 0 && file_off % (PG as u64) == 0
+    &&& start < end
+    &&& prot <= PROT_NONE
+    &&& file_off <= MAX_SHM_FILE_OFF
+    &&& (kind == SHM_ANON && x < nobjs as u64 || kind == SHM_FILE && x < nfiles as u64)
+}
+
 } // verus!
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OBJ_PIPE: u64 = 0;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OBJ_EVENT: u64 = 1;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OBJ_FILE: u64 = 2;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OBJ_ORPHAN: u64 = 3;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const OBJ_ORPHAN_PAGES: u64 = 4;
+/// Largest file mode bits an orphan may carry (`0o7777`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_MODE: u64 = 0o7777;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SHM_ANON: u64 = 0;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SHM_FILE: u64 = 1;
+/// `snapshot_image::PROT_NONE`: the largest prot code.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PROT_NONE: u64 = 3;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_SHM_INDEX: u64 = 1 << 40;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_SHM_FILE_OFF: u64 = 1 << 52;
+
+/// Object record header `(k, a, b, c)` with `empty` inline data: the
+/// object kind if the header is one the importer accepts (pipe: c == 0;
+/// eventfd: no data, count below u64::MAX; file: no data, c == 0, even
+/// flags; orphan: mode <= 0o7777, b == 0, c == 0; orphan pages: mode <=
+/// 0o7777, c == 0), else `None`.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == obj_kind_spec(k, a, b, c, empty),
+        match r { Some(kk) => kk == k && kk <= OBJ_ORPHAN_PAGES, None => true },
+))]
+pub const fn obj_kind(k: u64, a: u64, b: u64, c: u64, empty: bool) -> Option<u64> {
+    let ok = match k {
+        OBJ_PIPE => c == 0,
+        OBJ_EVENT => empty && a < u64::MAX,
+        OBJ_FILE => empty && c == 0 && b % 2 == 0,
+        OBJ_ORPHAN => a <= MAX_MODE && b == 0 && c == 0,
+        OBJ_ORPHAN_PAGES => a <= MAX_MODE && c == 0,
+        _ => false,
+    };
+    if ok { Some(k) } else { None }
+}
+
+/// File object flags word: append bit 1, access mode in bits 2..5 (<= 4),
+/// offset a non-negative `i64`.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (flags < 32 && flags / 4 <= 4 && off <= 0x7fff_ffff_ffff_ffff),
+))]
+pub const fn file_off_ok(off: u64, flags: u64) -> bool {
+    flags < 32 && flags / 4 <= 4 && off <= i64::MAX as u64
+}
+
+/// shm object page `i` after `prev` (if `has_prev`): in range and strictly
+/// after the previous index (`lemma_shm_push`).
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == shm_page_ok_spec(has_prev, prev, i),
+))]
+pub const fn shm_page_ok(has_prev: bool, prev: u64, i: u64) -> bool {
+    let after = if has_prev { prev < i } else { true };
+    i <= MAX_SHM_INDEX && after
+}
+
+/// shm mapping record fields other than VMA containment: page-aligned,
+/// non-empty, known prot, bounded file offset, target object in range.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == shm_map_spec(start, end, file_off, prot, kind, x, nobjs, nfiles),
+        r ==> end - start >= PG,
+))]
+pub const fn shm_map_ok(
+    start: u64,
+    end: u64,
+    file_off: u64,
+    prot: u64,
+    kind: u64,
+    x: u64,
+    nobjs: usize,
+    nfiles: usize,
+) -> bool {
+    let pg = PG as u64;
+    let aligned = start % pg == 0 && end % pg == 0 && file_off % pg == 0 && start < end;
+    let target = match kind {
+        SHM_ANON => x < nobjs as u64,
+        SHM_FILE => x < nfiles as u64,
+        _ => false,
+    };
+    aligned && target && prot <= PROT_NONE && file_off <= MAX_SHM_FILE_OFF
+}
+
+/// `[start, end)` lies inside the VMA `[vs, ve)`.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (vs <= start && end <= ve),
+))]
+pub const fn vma_inside(vs: u64, ve: u64, start: u64, end: u64) -> bool {
+    vs <= start && end <= ve
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const STATE_WORDS: usize = 6;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_IMAGE_THREADS: usize = 256;
+/// Most signal actions a process has (Linux `_NSIG`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_SIGACTS: usize = 64;
+
+/// State blob layout: `STATE_WORDS` header words, then 4 words per signal
+/// action; word 5 must equal the importer's action count. When accepted,
+/// every word `apply_state` reads (`i < STATE_WORDS + 4 * nact`) lies
+/// inside the blob.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires nact <= MAX_SIGACTS,
+    ensures r == (len == (STATE_WORDS + 4 * nact) * 8 && n_word == nact as u64),
+        r ==> len % 8 == 0 && len / 8 == STATE_WORDS + 4 * nact,
+))]
+pub const fn state_layout_ok(len: usize, nact: usize, n_word: u64) -> bool {
+    n_word == nact as u64 && len == (STATE_WORDS + 4 * nact) * 8
+}
+
+/// Thread blob: an 8-byte active tid, then whole `rec`-byte records, at
+/// most `MAX_IMAGE_THREADS`. `Some(k)`: exactly `k` full records, so every
+/// `chunks(rec)` piece is a full record.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires rec > 0,
+    ensures match r {
+        Some(k) => len >= 8 && k <= MAX_IMAGE_THREADS && (len - 8) as int == k as int * rec as int,
+        None => true,
+    },
+))]
+pub const fn threads_count(len: usize, rec: usize) -> Option<usize> {
+    if len < 8 {
+        return None;
+    }
+    let body = len - 8;
+    if body % rec != 0 {
+        return None;
+    }
+    let k = body / rec;
+    if k > MAX_IMAGE_THREADS {
+        return None;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(body as int, rec as int);
+        assert(rec as int * (body as int / rec as int) == (body as int / rec as int) * rec as int) by (nonlinear_arith);
+    }
+    Some(k)
+}
+
+/// fd record header: slot in range, cloexec a 0/1 word, a path only on
+/// path-carrying kinds. When accepted, `fd` indexes a `max`-slot table.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (fd < max as u64 && ce <= 1 && (has_path || path_empty)),
+))]
+pub const fn fd_rec_ok(fd: u64, max: usize, ce: u64, has_path: bool, path_empty: bool) -> bool {
+    let in_table = fd < max as u64;
+    in_table && ce <= 1 && (has_path || path_empty)
+}
 
 /// Orphan page table: bytes the entry after `tag` consumes from a table
 /// with `rest` bytes left, or `None` for a bad tag / truncated digest.

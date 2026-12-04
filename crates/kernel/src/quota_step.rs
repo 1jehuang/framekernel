@@ -413,6 +413,11 @@ pub proof fn lemma_inherit_prefix(occ: Seq<bool>, clo: Seq<bool>, exec: bool, k:
     lemma_occ_bounds(o.subrange(0, k));
 }
 
+/// Occupancy of a slot table.
+pub open spec fn occ_of<T>(slots: Seq<Option<T>>) -> Seq<bool> {
+    Seq::new(slots.len(), |i: int| slots[i] is Some)
+}
+
 } // verus!
 
 /// One `Txn::charge` step on one counter: charge `n` against `max` and add it
@@ -523,6 +528,45 @@ pub const fn fd_drop_on_exec(exec: bool, cloexec: bool) -> bool {
 ))]
 pub const fn fd_count_step(n: u64, survives: bool) -> u64 {
     if survives { n + 1 } else { n }
+}
+
+/// fork/exec copy count (`FdTable::try_inherit`/`from_slots_forced`):
+/// occupied slots of the copy, CLOEXEC slots dropped on exec (`cloexec`
+/// shorter than the table keeps the rest). Verified for ANY table size:
+/// the result is the child's occupied-slot count and never overflows.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(n =>
+    ensures n as int == occ_count(inherit_occ(occ_of(slots@), cloexec@, exec)),
+))]
+pub fn inherit_count<T>(slots: &[Option<T>], cloexec: &[bool], exec: bool) -> u64 {
+    let mut n: u64 = 0;
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= slots.len(),
+            n as int == inherit_prefix(occ_of(slots@), cloexec@, exec, i as int),
+            n as int <= i as int,
+        decreases slots.len() - i,
+    ))]
+    while i < slots.len() {
+        let clo = if i < cloexec.len() { cloexec[i] } else { false };
+        let survives = slots[i].is_some() && !fd_drop_on_exec(exec, clo);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_inherit_prefix(occ_of(slots@), cloexec@, exec, i as int);
+        }
+        n = fd_count_step(n, survives);
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if slots.len() > 0 {
+            lemma_inherit_prefix(occ_of(slots@), cloexec@, exec, slots.len() as int - 1);
+        } else {
+            assert(inherit_occ(occ_of(slots@), cloexec@, exec).subrange(0, 0) =~= inherit_occ(occ_of(slots@), cloexec@, exec));
+        }
+    }
+    n
 }
 
 /// One charge attempt: `Some(used + n)` if it fits under `max`, else `None`

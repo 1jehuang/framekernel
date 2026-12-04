@@ -33,20 +33,6 @@ pub fn inherit_fd_table<T>(
 
 use crate::quota::{ObjLedger, QuotaErr};
 
-/// Occupied slots of the fork/exec copy of `slots` (`exec` drops CLOEXEC
-/// slots; `cloexec` shorter than the table keeps the rest). Verus
-/// `quota_step::lemma_inherit_prefix`: after the loop `n` equals the
-/// child's occupied-slot count (`occ_count(inherit_occ(..))`), and since
-/// `n <= i < slots.len()` the `fd_count_step` add never overflows.
-fn inherit_count<T>(slots: &[Option<T>], cloexec: &[bool], exec: bool) -> u64 {
-    let mut n = 0u64;
-    for (i, s) in slots.iter().enumerate() {
-        let clo = cloexec.get(i).copied().unwrap_or(false);
-        let survives = s.is_some() && !crate::quota_step::fd_drop_on_exec(exec, clo);
-        n = crate::quota_step::fd_count_step(n, survives);
-    }
-    n
-}
 use alloc::vec::Vec;
 
 /// A process fd table whose every occupied slot is charged to a tenant
@@ -95,7 +81,7 @@ impl<T> FdTable<T> {
     /// Adopt fully built slots (boot init, snapshot thaw of entries that
     /// were charged when first opened): charged without the limit check.
     pub fn from_slots_forced(slots: Vec<Option<T>>, ledger: &'static ObjLedger) -> Self {
-        let n = inherit_count(&slots, &[], false);
+        let n = crate::quota_step::inherit_count(&slots, &[], false);
         ledger.add_forced(n);
         Self {
             slots,
@@ -182,7 +168,7 @@ impl<T> FdTable<T> {
     {
         // Charge the survivors before `keep` has any side effect, so a
         // refused fork leaves nothing behind.
-        let n = inherit_count(&self.slots, cloexec, exec);
+        let n = crate::quota_step::inherit_count(&self.slots, cloexec, exec);
         if exec || force {
             self.ledger.add_forced(n);
         } else {

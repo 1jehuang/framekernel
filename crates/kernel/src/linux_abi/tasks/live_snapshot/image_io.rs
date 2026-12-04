@@ -65,7 +65,7 @@ const REG_WORDS_V2: usize = 20;
 const fn reg_words(v2: bool) -> usize {
     if v2 { REG_WORDS_V2 } else { REG_WORDS }
 }
-const STATE_WORDS: usize = 6;
+const STATE_WORDS: usize = ip::STATE_WORDS;
 
 fn prot_of(f: PageFlags) -> u64 {
     // PROT_NONE (no present bit) round-trips as PROT_NONE, never as RX.
@@ -101,6 +101,7 @@ fn leaf_flags_of(prot: u64) -> PageFlags {
 
 use crate::image_parse as ip;
 const _: () = assert!(ip::PG == crate::snapshot_image::PAGE);
+const _: () = assert!(ip::PROT_NONE == PROT_NONE);
 
 fn words(v: &[u64]) -> Vec<u8> {
     v.iter().flat_map(|w| w.to_le_bytes()).collect()
@@ -217,8 +218,9 @@ fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
         return None;
     }
     let w = |i| word(b, i);
-    let n = w(5) as usize;
-    if n != p.sigact.len() || b.len() != (STATE_WORDS + 4 * n) * 8 {
+    // Verus `image_parse::state_layout_ok`: every word read below is inside.
+    let nact = p.sigact.len();
+    if nact > ip::MAX_SIGACTS || !ip::state_layout_ok(b.len(), nact, w(5)) {
         return None;
     }
     let user = |a: u64| a <= hal::uaccess::USER_MAX;
@@ -252,8 +254,6 @@ fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
     Some(())
 }
 
-/// Most sibling threads one imported process may carry.
-const MAX_IMAGE_THREADS: usize = 256;
 const THREAD_WORDS: usize = 9;
 const NO_DEADLINE: u64 = u64::MAX;
 
@@ -293,9 +293,9 @@ fn threads_blob(p: &ProcessContext, frozen: u64) -> Vec<u8> {
 /// pointers, SIGKILL/SIGSTOP never blocked.
 fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64, v2: bool) -> Option<()> {
     let n = thread_rec_len(v2);
-    if b.len() < 8 || (b.len() - 8) % n != 0 || (b.len() - 8) / n > MAX_IMAGE_THREADS {
-        return None;
-    }
+    // Verus `image_parse::threads_count`: whole records only, at most
+    // MAX_IMAGE_THREADS, so every chunk below is a full record.
+    ip::threads_count(b.len(), n)?;
     // The thread that froze (whose registers are the snapshot's).
     let active = word(b, 0);
     if active == 0 || active > i32::MAX as u64 {
@@ -309,7 +309,7 @@ fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64, v2: bool) -> Op
     }
     p.runnable.clear();
     p.futex_parked.clear();
-    for rec in b[8..].chunks(n) {
+    for rec in b[8..].chunks_exact(n) {
         let w = |i| word(rec, i);
         let tid = w(0);
         if tid == 0 || tid > i32::MAX as u64 || table.threads.contains_key(&tid) {
@@ -397,21 +397,21 @@ const FD_RESET: u64 = 5;
 /// `OBJ_FILE` id. Unshared files keep the `FD_FILE` encoding, so images
 /// without sharing are unchanged and older kernels reject only the new kind.
 const FD_FILE_OFD: u64 = 6;
-const OBJ_PIPE: u64 = 0;
-const OBJ_EVENT: u64 = 1;
-const OBJ_FILE: u64 = 2;
+const OBJ_PIPE: u64 = ip::OBJ_PIPE;
+const OBJ_EVENT: u64 = ip::OBJ_EVENT;
+const OBJ_FILE: u64 = ip::OBJ_FILE;
 /// An open regular file deleted before the freeze: `x` is its `OBJ_ORPHAN`
 /// (payload) id, `y` = `OBJ_FILE` id << 1 | writable, the path its last name.
 const FD_ORPHAN: u64 = 7;
 /// The bytes of a deleted, still open file (`a` = mode), inline: older
 /// images only (import still accepts them, capped at `MAX_INLINE_ORPHAN`).
-const OBJ_ORPHAN: u64 = 3;
+const OBJ_ORPHAN: u64 = ip::OBJ_ORPHAN;
 const MAX_INLINE_ORPHAN: usize = 64 << 20;
 /// A deleted, still open file (`a` = mode, `b` = length): its contents as
 /// the image's ordinary digest-checked, deduplicated page bodies, so its
 /// size is bounded only by the image and the importer's quota. The table
 /// has one entry per page: 0 (a zero page) or 1 + the body's digest.
-const OBJ_ORPHAN_PAGES: u64 = 4;
+const OBJ_ORPHAN_PAGES: u64 = ip::OBJ_ORPHAN_PAGES;
 
 /// `FD_FILE` flag word: bit 0 writable, bit 1 O_APPEND, bits 2..5 the
 /// stored access mode + 1 (0 = unknown; older images).
@@ -420,7 +420,7 @@ fn file_flags(writable: bool, off: &FileOff) -> u64 {
 }
 
 fn file_off_from(off: u64, flags: u64) -> Option<FileOff> {
-    if flags >= 1 << 5 || flags >> 2 > 4 || off > i64::MAX as u64 {
+    if !ip::file_off_ok(off, flags) {
         return None;
     }
     let o = FileOff::new(off as usize);
@@ -634,8 +634,8 @@ fn objects_from_blob(
             _ => MAX_PIPE_BYTES,
         })?;
         let flag = ip::flag_word;
-        out.push(match k {
-            OBJ_PIPE if c == 0 => {
+        out.push(match ip::obj_kind(k, a, bb, c, data.is_empty())? {
+            OBJ_PIPE => {
                 let token = Arc::new(());
                 let buf = Arc::new(SpinLock::new(PipeBuf {
                     data: data.iter().copied().collect(),
@@ -648,22 +648,18 @@ fn objects_from_blob(
                 Obj::Pipe(buf, token)
             }
             // eventfd counters never reach u64::MAX (write returns EINVAL).
-            OBJ_EVENT if data.is_empty() && a < u64::MAX => {
-                Obj::Event(Arc::new(SpinLock::new(EventCounter {
-                    count: a,
-                    semaphore: flag(bb)?,
-                    nonblocking: flag(c)?,
-                    _kobj: crate::linux_abi::KOBJS.charge_forced(1),
-                })))
-            }
-            OBJ_FILE if data.is_empty() && c == 0 && bb & 1 == 0 => {
-                Obj::File(file_off_from(a, bb)?)
-            }
-            OBJ_ORPHAN if a <= 0o7777 && bb == 0 && c == 0 => {
+            OBJ_EVENT => Obj::Event(Arc::new(SpinLock::new(EventCounter {
+                count: a,
+                semaphore: flag(bb)?,
+                nonblocking: flag(c)?,
+                _kobj: crate::linux_abi::KOBJS.charge_forced(1),
+            }))),
+            OBJ_FILE => Obj::File(file_off_from(a, bb)?),
+            OBJ_ORPHAN => {
                 budget = ip::budget_take(budget, data.len())?;
                 Obj::Orphan(Arc::new(FileData::from_bytes(data)?), a as u16)
             }
-            OBJ_ORPHAN_PAGES if a <= 0o7777 && c == 0 => {
+            OBJ_ORPHAN_PAGES => {
                 let len = usize::try_from(bb).unwrap_or(usize::MAX);
                 let Some(left) = ip::budget_take(budget, len) else {
                     *over_quota = true;
@@ -730,10 +726,14 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
     let mut fds: Vec<Option<FdEntry>> = alloc::vec![None; MAX_FDS];
     let mut cloexec = [false; MAX_FDS];
     for _ in 0..n {
-        let (fd, ce, kind, x, y) = (r.u64()? as usize, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
+        let (fd, ce, kind, x, y) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?);
         let path = r.bytes(crate::snapshot_image::MAX_PATH)?;
         let has_path = kind == FD_FILE || kind == FD_FILE_OFD || kind == FD_ORPHAN;
-        if fd >= MAX_FDS || fds[fd].is_some() || ce > 1 || (!has_path && !path.is_empty()) {
+        if !ip::fd_rec_ok(fd, MAX_FDS, ce, has_path, path.is_empty()) {
+            return None;
+        }
+        let fd = fd as usize;
+        if fds[fd].is_some() {
             return None;
         }
         let obj = || objs.get(x as usize);
@@ -954,8 +954,8 @@ type VmaRecordT = crate::snapshot_image::VmaRecord;
 /// `[n_maps] ([proc, start, end, prot, kind, x, file_off])*`, `kind`
 /// `SHM_ANON` (`x` = object id) or `SHM_FILE` (`x` = `img.files` index: the
 /// frozen file, rebound to the importer's file of that name and contents).
-const SHM_ANON: u64 = 0;
-const SHM_FILE: u64 = 1;
+const SHM_ANON: u64 = ip::SHM_ANON;
+const SHM_FILE: u64 = ip::SHM_FILE;
 /// Most shared mappings one image may carry.
 const MAX_SHM_MAPS: usize = 4096;
 
@@ -1075,8 +1075,8 @@ fn shm_from_blob(
         for _ in 0..n {
             let i = r.u64()?;
             let d = crate::cas::CasDigest([r.u64()?, r.u64()?, r.u64()?, r.u64()?]);
-            if i > (1 << 40)
-                || pages.last().is_some_and(|l| l.0 >= i)
+            let prev = pages.last().map(|l| l.0);
+            if !ip::shm_page_ok(prev.is_some(), prev.unwrap_or(0), i)
                 || !img.bodies.contains_key(&d)
             {
                 return None;
@@ -1102,14 +1102,22 @@ fn shm_from_blob(
         ];
         let [proc, start, end, prot, kind, x, file_off] = w;
         let pi = img.procs.get(proc as usize)?;
-        let aligned = (start | end | file_off) % PAGE_SIZE == 0 && start < end;
-        let inside = pi.vmas.iter().any(|v| v.start <= start && end <= v.end);
-        let target = match kind {
-            SHM_ANON => (x as usize) < objs.len(),
-            SHM_FILE => (x as usize) < img.files.len(),
-            _ => false,
-        };
-        if !aligned || !inside || !target || prot > PROT_NONE || file_off > 1 << 52 {
+        let inside = pi
+            .vmas
+            .iter()
+            .any(|v| ip::vma_inside(v.start, v.end, start, end));
+        if !inside
+            || !ip::shm_map_ok(
+                start,
+                end,
+                file_off,
+                prot,
+                kind,
+                x,
+                objs.len(),
+                img.files.len(),
+            )
+        {
             return None;
         }
         maps.push(ShmMap {
