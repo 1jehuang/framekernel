@@ -166,6 +166,8 @@ MUTANTS=(
   "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|if a == 0 { None } else { Some(a & !0xfff) }|if a == 0 { None } else { Some(a & !0x7ff) }|NVMe PRP gate checks a misaligned page"
   "crates/hal/verus/pci_cfg.rs|crates/hal/src/pci_cfg.rs|(0xC000 << 16)|(0xE000 << 16)|MSI-X enable sets a reserved bit"
   "crates/hal/verus/pci_cfg.rs|crates/hal/src/pci_cfg.rs|(addr as u32 & !0xF)|(addr as u32 & !0x7)|BAR program clobbers the type nibble"
+  "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|(dw2 >> 16) as u16 != sqid|(dw2 >> 16) as u16 != (dw2 >> 16) as u16|NVMe CQE from another queue completes the command"
+  "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|        (0, !phase)|        (0, phase)|NVMe CQ wrap keeps the stale phase"
   "crates/hal/verus/debugreg.rs|crates/hal/src/debugreg.rs|(1 << 13);|(1 << 12);|DR7 with GD (general detect) armed reported as disarmed"
   "crates/hal/verus/debugreg.rs|crates/hal/src/debugreg.rs|    dr7 \& DR7_ENABLE_MASK == 0|    dr7 \& DR7_ENABLE_MASK \& 0x0f == 0|DR7 with G2/G3 or L2/L3 armed reported as disarmed"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    !was_present |    was_present |frame released after an unacknowledged TLB shootdown"

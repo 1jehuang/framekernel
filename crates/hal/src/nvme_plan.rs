@@ -168,3 +168,61 @@ pub const fn prp_list_entry_ok(a: u64) -> bool {
     }
     a != 0 && a & 0xfff == 0
 }
+
+/// Verdict on one completion-queue entry read from device-written DMA memory.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CqeVerdict {
+    /// Phase bit not yet flipped: the slot still holds a consumed entry.
+    NotReady,
+    /// A new entry, but not for the single outstanding command (wrong CID or
+    /// SQ id): consume it and keep waiting; never complete the command.
+    Stray,
+    /// The outstanding command's completion with its 15-bit status field.
+    Done(u16),
+}
+
+/// Decode CQE dwords 2 (`SQ head | SQID << 16`) and 3 (`CID | phase << 16 |
+/// status << 17`) against the expected command id, queue id and phase.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        match r {
+            CqeVerdict::Done(st) => (dw3 >> 16) & 1 == phase as u32
+                && dw3 & 0xffff == cid as u32 && dw2 >> 16 == sqid as u32
+                && st as u32 == dw3 >> 17 && st < 0x8000,
+            CqeVerdict::Stray => (dw3 >> 16) & 1 == phase as u32,
+            CqeVerdict::NotReady => (dw3 >> 16) & 1 != phase as u32,
+        },
+))]
+pub const fn nvme_cqe_decode(dw2: u32, dw3: u32, cid: u16, sqid: u16, phase: bool) -> CqeVerdict {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((dw3 >> 16u32) & 1u32 <= 1u32 && dw3 >> 17u32 < 0x8000u32 && dw3 & 0xffffu32 <= 0xffffu32
+            && dw2 >> 16u32 <= 0xffffu32) by (bit_vector);
+    }
+    if ((dw3 >> 16) & 1) != phase as u32 {
+        CqeVerdict::NotReady
+    } else if (dw3 & 0xffff) as u16 != cid || (dw2 >> 16) as u16 != sqid {
+        CqeVerdict::Stray
+    } else {
+        CqeVerdict::Done((dw3 >> 17) as u16)
+    }
+}
+
+/// Consume one CQ slot: next head, flipping the expected phase on wrap.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires head < NVME_QUEUE_DEPTH,
+    ensures
+        r.0 < NVME_QUEUE_DEPTH,
+        r.0 == (head + 1) % (NVME_QUEUE_DEPTH as int),
+        r.1 == (if head + 1 == NVME_QUEUE_DEPTH { !phase } else { phase }),
+))]
+pub const fn nvme_cq_advance(head: u16, phase: bool) -> (u16, bool) {
+    if head + 1 == NVME_QUEUE_DEPTH {
+        (0, !phase)
+    } else {
+        (head + 1, phase)
+    }
+}

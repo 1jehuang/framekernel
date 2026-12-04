@@ -60,6 +60,9 @@ pub use plan::{
     nvme_doorbell_offset, nvme_prp_plan, nvme_sq_slot_offset,
 };
 
+/// Completion entries rejected as stray (wrong CID or SQ id).
+pub static NVME_STRAY_CQES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod driver {
     extern crate alloc;
@@ -187,14 +190,18 @@ mod driver {
                             as *const CqEntry,
                     )
                 };
-                let phase = ((cqe.status_cid >> 16) & 1) != 0;
-                if phase == self.cq_phase {
-                    let status = (cqe.status_cid >> 17) & 0x7FFF;
-                    self.cq_head += 1;
-                    if self.cq_head == QUEUE_DEPTH {
-                        self.cq_head = 0;
-                        self.cq_phase = !self.cq_phase;
-                    }
+                // Device-written entry: validated by the Verus-proved decoder
+                // (phase, CID and SQ id) before anything is trusted.
+                let verdict = super::plan::nvme_cqe_decode(
+                    cqe.sq_head_id,
+                    cqe.status_cid,
+                    cid,
+                    self.qid,
+                    self.cq_phase,
+                );
+                if verdict != super::plan::CqeVerdict::NotReady {
+                    (self.cq_head, self.cq_phase) =
+                        super::plan::nvme_cq_advance(self.cq_head % QUEUE_DEPTH, self.cq_phase);
                     let cq_db = bar0
                         + super::nvme_doorbell_offset(self.qid, true, dstrd)
                             .ok_or("NVMe doorbell outside admitted window")?;
@@ -202,10 +209,20 @@ mod driver {
                     unsafe {
                         core::ptr::write_volatile(cq_db as *mut u32, self.cq_head as u32);
                     }
-                    if status != 0 {
-                        break Err("NVMe command completed with non-zero status");
+                    match verdict {
+                        super::plan::CqeVerdict::Done(0) => break Ok(cqe.dw0),
+                        super::plan::CqeVerdict::Done(_) => {
+                            break Err("NVMe command completed with non-zero status");
+                        }
+                        // Stray (stale/duplicate/foreign CID): consumed, never
+                        // completes this command; counts against the timeout.
+                        _ => {
+                            super::NVME_STRAY_CQES
+                                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                            spins += 1;
+                            continue;
+                        }
                     }
-                    break Ok(cqe.dw0);
                 }
                 if self.irq && crate::trap::idle_until_interrupt() {
                     wakes += 1;
@@ -810,6 +827,22 @@ mod layout_tests {
     }
 
     #[test]
+    fn cqe_decode_rejects_hostile_entries() {
+        use plan::{CqeVerdict::*, nvme_cqe_decode as d};
+        // Phase not flipped: not ready regardless of contents.
+        assert_eq!(d(0, 0x0000_0007, 7, 0, true), NotReady);
+        // Right phase, wrong CID or wrong SQ id: stray, never Done.
+        assert_eq!(d(0, 0x0001_0008, 7, 0, true), Stray);
+        assert_eq!(d(1 << 16, 0x0001_0007, 7, 0, true), Stray);
+        // Match: status decoded.
+        assert_eq!(d(0, 0x0001_0007, 7, 0, true), Done(0));
+        assert_eq!(d(1 << 16, 0x0003_0007 | (5 << 17), 7, 1, true), Done(5));
+        // Head wraps and flips phase only at the end of the ring.
+        assert_eq!(plan::nvme_cq_advance(NVME_QUEUE_DEPTH - 1, true), (0, false));
+        assert_eq!(plan::nvme_cq_advance(0, true), (1, true));
+    }
+
+    #[test]
     fn prp_gate() {
         let g = |a: u64| a == 0x5000 || a == 0x7000;
         assert!(nvme_prps_granted(0, 0, &[], g));
@@ -886,6 +919,38 @@ mod proofs {
         if used {
             assert!(!nvme_prps_granted(prp1, prp2, &list[..n], |a| has(&g, a)));
         }
+    }
+
+    /// @proves_module:nvme
+    /// Poll loop over a hostile completion ring (the production decoder and
+    /// head advance): for any device-written dwords, the outstanding command
+    /// completes at most once, only from an entry carrying its CID/SQ id and
+    /// the expected phase, and the head never leaves the ring.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_nvme_cq_poll_hostile_ring() {
+        let ring: [(u32, u32); 4] = kani::any();
+        let cid: u16 = kani::any();
+        let sqid: u16 = kani::any();
+        let (mut head, mut phase) = (0u16, true);
+        let mut done = 0;
+        for &(dw2, dw3) in ring.iter() {
+            match plan::nvme_cqe_decode(dw2, dw3, cid, sqid, phase) {
+                plan::CqeVerdict::NotReady => break,
+                v => {
+                    if let plan::CqeVerdict::Done(_) = v {
+                        assert!(dw3 & 0xffff == cid as u32 && dw2 >> 16 == sqid as u32);
+                        done += 1;
+                    }
+                    (head, phase) = plan::nvme_cq_advance(head, phase);
+                    assert!(head < NVME_QUEUE_DEPTH);
+                    if done == 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(done <= 1);
     }
 
     /// @proves_module:nvme
