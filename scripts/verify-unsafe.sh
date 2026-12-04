@@ -84,6 +84,9 @@ else
   # Per-CPU identity: every inlined rdtscp guarded by the CPUID flag and clamped; TSC_AUX writes edx=0.
   python3 scripts/verify-percpu-asm.py "$B/boot-uefi.efi"
   python3 scripts/verify-percpu-asm.py --selftest "$B/boot-uefi.efi"
+  # lib.rs port I/O (COM1/0xF4 + HAL allowlist, constant DX on every path) and kstack boot stack switch.
+  python3 scripts/verify-port-asm.py "$B/boot-uefi.efi"
+  python3 scripts/verify-port-asm.py --selftest "$B/boot-uefi.efi"
   # KP-1: .kentry/.kdata spans, stub placement and .kdata allowlist of the built image.
   python3 scripts/check-kpti-image.py --selftest "$B/boot-uefi.efi" "$B/boot_uefi.pdb"
 fi
