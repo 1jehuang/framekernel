@@ -70,7 +70,11 @@ pub fn rdtsc() -> u64 {
         static FAKE_TSC: AtomicU64 = AtomicU64::new(1);
         FAKE_TSC.fetch_add(1000, Ordering::Relaxed)
     }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(kani)]
+    {
+        kani::any()
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri), not(kani)))]
     {
         let lo: u32;
         let hi: u32;
