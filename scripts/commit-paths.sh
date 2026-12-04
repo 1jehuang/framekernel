@@ -14,6 +14,7 @@ set -euo pipefail
 base_arg=${RK_BASE:-}
 if [ "${1:-}" = "--base" ]; then base_arg=$2; shift 2; fi
 msg=$1; shift
+case "$msg" in -*) echo "message looks like a flag ($msg); usage: $0 [--base SHA] msg path..." >&2; exit 2;; esac
 [ $# -gt 0 ] || { echo "usage: $0 [--base SHA] msg path..." >&2; exit 2; }
 tmpd=$(mktemp -d); trap 'rm -rf "$tmpd"' EXIT
 for attempt in 1 2 3 4 5; do
