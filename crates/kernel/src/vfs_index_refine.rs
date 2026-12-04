@@ -15,7 +15,10 @@ fn same(a: Option<&OverlayEntry>, b: Option<&OverlayEntry>) -> bool {
 fn check(v: &VfsState, ctx: &dyn core::fmt::Debug) {
     let base = v.base.as_deref();
     for p in PATHS {
-        let (i, w) = (VfsState::lookup_in_layer(base, p), VfsState::lookup_walk(base, p));
+        let (i, w) = (
+            VfsState::lookup_in_layer(base, p),
+            VfsState::lookup_walk(base, p),
+        );
         assert!(same(i, w), "{p}: index {i:?} != walk {w:?} after {ctx:?}");
     }
     let n = base.map_or(0, |l| l.index.len());
@@ -23,7 +26,8 @@ fn check(v: &VfsState, ctx: &dyn core::fmt::Debug) {
     let mut cur = base;
     while let Some(l) = cur {
         for (k, e) in &l.entries {
-            walk.entry(k.clone()).or_insert(matches!(e, OverlayEntry::Whiteout));
+            walk.entry(k.clone())
+                .or_insert(matches!(e, OverlayEntry::Whiteout));
         }
         cur = l.parent.as_deref();
     }
@@ -62,6 +66,20 @@ fn apply(v: &mut VfsState, snaps: &mut Vec<VfsSnapshot>, op: u8) {
 /// its size equals the number of live merged entries.
 #[test]
 fn vfs_index_equals_layer_walk() {
+    refine_all();
+}
+
+/// The same refinement with every path's hash forced to collide (one
+/// bucket for all 64 bits, or splits down to the last level): a hit must
+/// compare the whole path, so no path can alias another file's entry.
+#[test]
+fn vfs_index_equals_layer_walk_under_hash_collisions() {
+    use crate::vfs_index::test_hash;
+    test_hash::with(test_hash::constant, refine_all);
+    test_hash::with(test_hash::top_bit, refine_all);
+}
+
+fn refine_all() {
     const OPS: u32 = 9;
     const LEN: u32 = 6;
     for code in 0..OPS.pow(LEN) {
@@ -97,7 +115,10 @@ fn vfs_lookup_cost_independent_of_layer_depth() {
         let (b, sb) = base.index.get_counted("/bottom");
         let (t, st) = base.index.get_counted(&format!("/f{depth}"));
         assert!(b.is_some() && t.is_some());
-        assert!(sb <= LEVELS + 1 && st <= LEVELS + 1, "depth {depth}: {sb} {st}");
+        assert!(
+            sb <= LEVELS + 1 && st <= LEVELS + 1,
+            "depth {depth}: {sb} {st}"
+        );
     }
 }
 

@@ -766,8 +766,7 @@ pub(crate) mod x86_64 {
         }
         let top = |k: u64| base + (k + 1) * IST_PAGES * 4096;
         // Verus (KP-1): three disjoint stacks, slot k in region k.
-        let Some(slots) =
-            crate::kpti_plan::ap_stack_slots(base, IST_PAGES * 4096, KPTI_SLOT_BYTES)
+        let Some(slots) = crate::kpti_plan::ap_stack_slots(base, IST_PAGES * 4096, KPTI_SLOT_BYTES)
         else {
             return false;
         };
@@ -882,7 +881,10 @@ pub(crate) mod x86_64 {
                 // cross-check (a mismatch means the TSS was written outside
                 // the proved layout).
                 let top = STACK_SLOTS[cpu][k].load(Ordering::Acquire);
-                assert!(top == raw_top, "KP-1: TSS stack differs from the proved layout");
+                assert!(
+                    top == raw_top,
+                    "KP-1: TSS stack differs from the proved layout"
+                );
                 if top != 0 {
                     f(top);
                 }
@@ -1670,8 +1672,12 @@ pub(crate) mod x86_64 {
             // Verus (KP-1): each slot is its own stack's `end - 32`, with the
             // interrupt frame inside that stack's last page.
             let slot = |s: u64| {
-                crate::kpti_plan::tss_slot(s, core::mem::size_of::<IstStack>() as u64, KPTI_SLOT_BYTES)
-                    .expect("KP-1: BSP trap stack layout")
+                crate::kpti_plan::tss_slot(
+                    s,
+                    core::mem::size_of::<IstStack>() as u64,
+                    KPTI_SLOT_BYTES,
+                )
+                .expect("KP-1: BSP trap stack layout")
             };
             let slots = (
                 slot(&raw const DOUBLE_FAULT_STACK.0 as u64),
@@ -1887,17 +1893,15 @@ pub(crate) mod x86_64 {
         let plan = idle_timer_plan(left_ns, LAPIC_PER_MS.load(Ordering::Relaxed));
         let kind = match plan {
             IdleTimer::Keep => 0,
-            IdleTimer::Off => {
-                crate::lapic::write(base, 0x320, 1 << 16);
-                crate::lapic::write(base, 0x380, 0);
-                1
-            }
-            IdleTimer::OneShot(c) => {
-                crate::lapic::write(base, 0x320, LAPIC_TIMER_VECTOR as u32);
-                crate::lapic::write(base, 0x380, c);
-                2
-            }
+            IdleTimer::Off => 1,
+            IdleTimer::OneShot(_) => 2,
         };
+        // Exactly the writes the Kani cost harness bounds.
+        if let Some(arm) = crate::idle_timer::idle_lapic_arm(plan, LAPIC_TIMER_VECTOR as u32) {
+            for (reg, val) in arm {
+                crate::lapic::write(base, reg, val);
+            }
+        }
         IDLE_ARMS[kind].fetch_add(1, Ordering::Relaxed);
         // SAFETY: as `idle_until_interrupt`: the Ring 0 timer/IPI/device
         // paths ack and return, `sti; hlt` is atomic w.r.t. the interrupt

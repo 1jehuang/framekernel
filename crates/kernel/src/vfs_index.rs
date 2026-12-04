@@ -14,7 +14,7 @@
 //! * the hash is keyed SipHash-1-3 with a per-boot random key, so tenants
 //!   cannot choose paths that collide into one bucket.
 
-use crate::vfs_index_step::{chunk, descend, LEVELS};
+use crate::vfs_index_step::{LEVELS, chunk, descend};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -23,10 +23,16 @@ use core::sync::atomic::{AtomicU64, Ordering};
 enum Node<V> {
     /// `bitmap` bit `i` set: child `i` present at position
     /// `popcount(bitmap & ((1 << i) - 1))` of `kids`.
-    Branch { bitmap: u32, kids: Vec<Arc<Node<V>>> },
+    Branch {
+        bitmap: u32,
+        kids: Vec<Arc<Node<V>>>,
+    },
     /// Every key here has hash `hash` (more than one only on a full 64-bit
     /// collision).
-    Leaf { hash: u64, items: Vec<(Box<str>, V)> },
+    Leaf {
+        hash: u64,
+        items: Vec<(Box<str>, V)>,
+    },
 }
 
 /// Persistent merged `path -> entry` map; cloning is O(1).
@@ -37,7 +43,10 @@ pub struct PathIndex<V> {
 
 impl<V> Clone for PathIndex<V> {
     fn clone(&self) -> Self {
-        Self { root: self.root.clone(), len: self.len }
+        Self {
+            root: self.root.clone(),
+            len: self.len,
+        }
     }
 }
 
@@ -79,7 +88,9 @@ impl<V: Clone> PathIndex<V> {
     /// more than `LEVELS + 1`, independent of layer depth and index size.
     pub fn get_counted(&self, key: &str) -> (Option<&V>, u32) {
         let h = hash(key);
-        let Some(mut node) = self.root.as_deref() else { return (None, 0) };
+        let Some(mut node) = self.root.as_deref() else {
+            return (None, 0);
+        };
         let mut level = 0u32;
         let mut steps = 0u32;
         loop {
@@ -99,11 +110,7 @@ impl<V: Clone> PathIndex<V> {
                         return (None, steps);
                     }
                     node = &kids[pos(*bitmap, i)];
-                    match descend(level) {
-                        Some(l) => level = l,
-                        // Branches below the last level are never built.
-                        None => return (None, steps),
-                    }
+                    level = kid_level(level);
                 }
             }
         }
@@ -113,7 +120,13 @@ impl<V: Clone> PathIndex<V> {
     pub fn insert(&mut self, key: &str, v: V) {
         let h = hash(key);
         let (root, added) = match self.root.take() {
-            None => (Arc::new(Node::Leaf { hash: h, items: alloc::vec![(key.into(), v)] }), true),
+            None => (
+                Arc::new(Node::Leaf {
+                    hash: h,
+                    items: alloc::vec![(key.into(), v)],
+                }),
+                true,
+            ),
             Some(r) => ins(&r, 0, h, key, v),
         };
         self.root = Some(root);
@@ -143,15 +156,33 @@ impl<V: Clone> PathIndex<V> {
     }
 }
 
+/// The level a branch child at `level` is read at. `split` may build a
+/// branch at the last level (hashes that differ only in its chunk); its
+/// children are then leaves whose hash matches every chunk, so they are
+/// equal-hash collision buckets and the level is never consulted again.
+fn kid_level(level: u32) -> u32 {
+    descend(level).unwrap_or(level)
+}
+
 /// A branch at `level` holding two leaves whose hashes differ.
 fn split<V>(level: u32, a: Arc<Node<V>>, ha: u64, b: Arc<Node<V>>, hb: u64) -> Arc<Node<V>> {
     let (ia, ib) = (chunk(ha, level), chunk(hb, level));
     if ia == ib {
         let next = descend(level).expect("distinct 64-bit hashes differ in some 5-bit chunk");
-        return Arc::new(Node::Branch { bitmap: 1 << ia, kids: alloc::vec![split(next, a, ha, b, hb)] });
+        return Arc::new(Node::Branch {
+            bitmap: 1 << ia,
+            kids: alloc::vec![split(next, a, ha, b, hb)],
+        });
     }
-    let kids = if ia < ib { alloc::vec![a, b] } else { alloc::vec![b, a] };
-    Arc::new(Node::Branch { bitmap: (1 << ia) | (1 << ib), kids })
+    let kids = if ia < ib {
+        alloc::vec![a, b]
+    } else {
+        alloc::vec![b, a]
+    };
+    Arc::new(Node::Branch {
+        bitmap: (1 << ia) | (1 << ib),
+        kids,
+    })
 }
 
 fn ins<V: Clone>(n: &Arc<Node<V>>, level: u32, h: u64, key: &str, v: V) -> (Arc<Node<V>>, bool) {
@@ -171,23 +202,43 @@ fn ins<V: Clone>(n: &Arc<Node<V>>, level: u32, h: u64, key: &str, v: V) -> (Arc<
             (Arc::new(Node::Leaf { hash: h, items }), added)
         }
         Node::Leaf { hash, .. } => {
-            let new = Arc::new(Node::Leaf { hash: h, items: alloc::vec![(key.into(), v)] });
+            let new = Arc::new(Node::Leaf {
+                hash: h,
+                items: alloc::vec![(key.into(), v)],
+            });
             (split(level, n.clone(), *hash, new, h), true)
         }
         Node::Branch { bitmap, kids } => {
             let i = chunk(h, level);
             let p = pos(*bitmap, i);
-            let mut kids = kids.clone();
+            // Exact capacity for one more kid: path copy is one allocation
+            // per node, never a grow-and-free (snapshot_o1 counts frees).
+            let mut kids = {
+                let mut v = Vec::with_capacity(kids.len() + 1);
+                v.extend(kids.iter().cloned());
+                v
+            };
             let added = if bitmap & (1 << i) != 0 {
-                let next = descend(level).expect("branches exist only above the last level");
-                let (k, added) = ins(&kids[p], next, h, key, v);
+                let (k, added) = ins(&kids[p], kid_level(level), h, key, v);
                 kids[p] = k;
                 added
             } else {
-                kids.insert(p, Arc::new(Node::Leaf { hash: h, items: alloc::vec![(key.into(), v)] }));
+                kids.insert(
+                    p,
+                    Arc::new(Node::Leaf {
+                        hash: h,
+                        items: alloc::vec![(key.into(), v)],
+                    }),
+                );
                 true
             };
-            (Arc::new(Node::Branch { bitmap: bitmap | (1 << i), kids }), added)
+            (
+                Arc::new(Node::Branch {
+                    bitmap: bitmap | (1 << i),
+                    kids,
+                }),
+                added,
+            )
         }
     }
 }
@@ -212,8 +263,7 @@ fn rem<V: Clone>(n: &Arc<Node<V>>, level: u32, h: u64, key: &str) -> (Option<Arc
                 return (Some(n.clone()), false);
             }
             let p = pos(*bitmap, i);
-            let Some(next) = descend(level) else { return (Some(n.clone()), false) };
-            let (k, removed) = rem(&kids[p], next, h, key);
+            let (k, removed) = rem(&kids[p], kid_level(level), h, key);
             if !removed {
                 return (Some(n.clone()), false);
             }
@@ -247,12 +297,19 @@ fn key() -> (u64, u64) {
     if k0 != 0 {
         return (k0, KEY[1].load(Ordering::Acquire));
     }
-    let k1 = hal::rng::hardware_entropy_u64();
-    let new0 = hal::rng::hardware_entropy_u64() | 1;
+    // A fresh kernel CSPRNG instance, used for these two words and dropped:
+    // the key lives only in this kernel static, never in a tenant mapping,
+    // VFS file or syscall result (inode numbers are not derived from it).
+    let mut rng = crate::rng::SandboxRng::from_hardware();
+    let k1 = rng.next_u64();
+    let new0 = rng.next_u64() | 1;
     // KEY[1] before KEY[0]: a reader that sees KEY[0] != 0 sees the winner's
     // KEY[1] (only the CAS winner stores, and stores KEY[1] first).
     static INIT: AtomicU64 = AtomicU64::new(0);
-    if INIT.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+    if INIT
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
         KEY[1].store(k1, Ordering::Release);
         KEY[0].store(new0, Ordering::Release);
     }
@@ -267,8 +324,40 @@ fn key() -> (u64, u64) {
 
 /// Keyed SipHash-1-3 of `s`.
 pub fn hash(s: &str) -> u64 {
+    #[cfg(test)]
+    if let Some(f) = test_hash::FORCE.with(|f| f.get()) {
+        return f(s);
+    }
     let (k0, k1) = key();
     siphash13(k0, k1, s.as_bytes())
+}
+
+/// Test-only hash override (per test thread): forces collisions so tests
+/// can show that a hit always compares the full path, never just the hash.
+#[cfg(test)]
+pub(crate) mod test_hash {
+    extern crate std;
+    std::thread_local! {
+        pub(crate) static FORCE: core::cell::Cell<Option<fn(&str) -> u64>> =
+            const { core::cell::Cell::new(None) };
+    }
+    /// Run `f` with every path hashing through `h`.
+    pub(crate) fn with<R>(h: fn(&str) -> u64, f: impl FnOnce() -> R) -> R {
+        FORCE.with(|c| c.set(Some(h)));
+        let r = f();
+        FORCE.with(|c| c.set(None));
+        r
+    }
+    /// Every path collides on all 64 bits: one bucket at the root.
+    pub(crate) fn constant(_: &str) -> u64 {
+        0x5eed
+    }
+    /// Paths differ only in bit 63 (the last trie level's chunk): every
+    /// split recurses to the deepest level, and equal hashes share buckets
+    /// there.
+    pub(crate) fn top_bit(s: &str) -> u64 {
+        ((s.len() as u64 & 1) << 63) | 0x5eed
+    }
 }
 
 fn siphash13(k0: u64, k1: u64, m: &[u8]) -> u64 {
@@ -394,6 +483,37 @@ mod tests {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             h.write(&m);
             assert_eq!(siphash13(0, 0, &m), h.finish(), "len {n}");
+        }
+    }
+
+    #[test]
+    fn full_key_compared_under_forced_collisions() {
+        for h in [test_hash::constant as fn(&str) -> u64, test_hash::top_bit] {
+            test_hash::with(h, || {
+                let mut idx = PathIndex::new();
+                let mut model = BTreeMap::new();
+                for i in 0..200u32 {
+                    let k = alloc::format!("/t{}/{}", i % 7, i);
+                    if i % 3 == 0 {
+                        let gone = alloc::format!("/t{}/{}", (i + 1) % 7, i / 2);
+                        idx.remove(&gone);
+                        model.remove(&gone);
+                    }
+                    idx.insert(&k, i);
+                    model.insert(k, i);
+                    for j in 0..=i {
+                        for q in [
+                            alloc::format!("/t{}/{}", j % 7, j),
+                            alloc::format!("/t{}/{}x", j % 7, j),
+                        ] {
+                            let (v, steps) = idx.get_counted(&q);
+                            assert_eq!(v, model.get(&q), "{q}");
+                            assert!(steps <= LEVELS + 1);
+                        }
+                    }
+                }
+                assert_eq!(idx.len(), model.len());
+            });
         }
     }
 }

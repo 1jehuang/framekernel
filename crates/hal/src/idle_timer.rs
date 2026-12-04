@@ -76,6 +76,50 @@ pub fn idle_timer_plan(left_ns: Option<u64>, counts_per_ms: u32) -> IdleTimer {
     }
 }
 
+/// The LAPIC `(register, value)` writes that arm `plan` before the halt
+/// (`None`: [`IdleTimer::Keep`], nothing written and nothing to restore).
+/// `trap::idle_until_deadline` performs exactly these, then two restore
+/// writes iff this is `Some`.
+pub fn idle_lapic_arm(plan: IdleTimer, vector: u32) -> Option<[(usize, u32); 2]> {
+    match plan {
+        IdleTimer::Keep => None,
+        IdleTimer::Off => Some([(0x320, 1 << 16), (0x380, 0)]),
+        IdleTimer::OneShot(c) => Some([(0x320, vector), (0x380, c)]),
+    }
+}
+
+/// Ghost cost of one `trap::idle_until_deadline` halt: LAPIC MMIO writes.
+pub fn idle_lapic_writes(left_ns: Option<u64>, counts_per_ms: u32) -> u32 {
+    match idle_lapic_arm(idle_timer_plan(left_ns, counts_per_ms), 0) {
+        None => 0,
+        Some(w) => w.len() as u32 + 2,
+    }
+}
+
+#[cfg(kani)]
+mod cost_proofs {
+    use super::*;
+
+    /// One idle halt costs O(1): at most 4 LAPIC writes (arm 2, restore 2),
+    /// 0 when uncalibrated, no allocation or IPI; a masked or one-shot timer
+    /// never leaves the periodic mode bit (17) set while halted.
+    #[kani::proof]
+    fn cost_idle_until_deadline_bounded_lapic_writes() {
+        let left: Option<u64> = if kani::any() { Some(kani::any()) } else { None };
+        let cpm: u32 = kani::any();
+        let w = idle_lapic_writes(left, cpm);
+        assert!(w <= 4);
+        assert_eq!(w == 0, cpm == 0);
+        let vector: u32 = kani::any();
+        kani::assume(vector < 256);
+        if let Some(arm) = idle_lapic_arm(idle_timer_plan(left, cpm), vector) {
+            assert_eq!(arm[0].0, 0x320);
+            assert_eq!(arm[0].1 & (1 << 17), 0);
+            assert_eq!(arm[1].0, 0x380);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,8 +133,21 @@ mod tests {
     #[test]
     fn one_shot_fires_by_deadline() {
         // QEMU: 1 GHz bus / 16 = 62_500 counts per ms.
-        assert_eq!(idle_timer_plan(Some(4_000_000), 62_500), IdleTimer::OneShot(250_000));
+        assert_eq!(
+            idle_timer_plan(Some(4_000_000), 62_500),
+            IdleTimer::OneShot(250_000)
+        );
         assert_eq!(idle_timer_plan(Some(1), 62_500), IdleTimer::OneShot(1));
-        assert_eq!(idle_timer_plan(Some(u64::MAX), 62_500), IdleTimer::OneShot(u32::MAX));
+        assert_eq!(
+            idle_timer_plan(Some(u64::MAX), 62_500),
+            IdleTimer::OneShot(u32::MAX)
+        );
+    }
+
+    #[test]
+    fn idle_halt_lapic_cost() {
+        assert_eq!(idle_lapic_writes(None, 0), 0);
+        assert_eq!(idle_lapic_writes(None, 62_500), 4);
+        assert_eq!(idle_lapic_writes(Some(5), 62_500), 4);
     }
 }

@@ -72,7 +72,14 @@ fn cost<R>(f: impl FnOnce() -> R) -> ((u64, u64, u64), R) {
     ON.with(|c| c.set(true));
     let r = f();
     ON.with(|c| c.set(false));
-    ((ALLOCS.with(Cell::get), FREES.with(Cell::get), BYTES.with(Cell::get)), r)
+    (
+        (
+            ALLOCS.with(Cell::get),
+            FREES.with(Cell::get),
+            BYTES.with(Cell::get),
+        ),
+        r,
+    )
 }
 
 /// A workspace of `files` files of `bytes` bytes each, frozen into `layers`
@@ -101,18 +108,44 @@ fn measure(files: usize, bytes: usize, layers: usize) -> Costs {
     let mut v = workspace(files, bytes, layers);
     let (c, snap) = cost(|| freeze(TenantId(1), &mut v, &rng, 1));
     out.push(("freeze", c));
-    let (c, t) = cost(|| thaw(&snap, Requester::ControlPlane, TenantId(2), 1 << 20, 2, true));
+    let (c, t) = cost(|| {
+        thaw(
+            &snap,
+            Requester::ControlPlane,
+            TenantId(2),
+            1 << 20,
+            2,
+            true,
+        )
+    });
     out.push(("thaw fork", c));
     let (c, _) = cost(|| drop(t));
     out.push(("drop thawed", c));
-    let (c, t) = cost(|| thaw(&snap, Requester::ControlPlane, TenantId(1), 1 << 20, 2, false));
+    let (c, t) = cost(|| {
+        thaw(
+            &snap,
+            Requester::ControlPlane,
+            TenantId(1),
+            1 << 20,
+            2,
+            false,
+        )
+    });
     out.push(("thaw restore", c));
     drop(t);
 
     // VFS-level fork / fork_from / rollback inside a thawed tenant (the
     // production path: a workspace is built once, frozen, and every agent
     // runs in a clone), each with the same one-file dirty delta.
-    let mut t = thaw(&snap, Requester::ControlPlane, TenantId(3), 1 << 20, 2, true).unwrap();
+    let mut t = thaw(
+        &snap,
+        Requester::ControlPlane,
+        TenantId(3),
+        1 << 20,
+        2,
+        true,
+    )
+    .unwrap();
     let v = &mut t.vfs;
     v.write_file("/workspace", "dirty", b"d").unwrap();
     let (c, f) = cost(|| v.fork());
@@ -128,7 +161,10 @@ fn measure(files: usize, bytes: usize, layers: usize) -> Costs {
     out.push(("vfs rollback", c));
     assert!(v.read_file("/workspace", "dirty2").is_err());
     assert_eq!(&*v.read_file("/workspace", "dirty").unwrap(), b"d");
-    assert_eq!(&*v.read_file("/workspace", "f0").unwrap(), &vec![0x5a; bytes][..]);
+    assert_eq!(
+        &*v.read_file("/workspace", "f0").unwrap(),
+        &vec![0x5a; bytes][..]
+    );
 
     // The builder itself: its first rollback frees the per-name quota
     // charges of every name it ever created (`charges`, one entry each,
@@ -137,11 +173,52 @@ fn measure(files: usize, bytes: usize, layers: usize) -> Costs {
     let mut b = workspace(files, bytes, layers);
     let s = b.snapshot();
     let (first, ()) = cost(|| b.rollback(&s));
-    assert!(first.1 <= 17 + 2 * files as u64, "first rollback frees {first:?}");
+    assert!(
+        first.1 <= 17 + 2 * files as u64,
+        "first rollback frees {first:?}"
+    );
     b.write_file("/workspace", "dirty2", b"d").unwrap();
     let (c, ()) = cost(|| b.rollback(&s));
     out.push(("builder rollback after first", c));
     out
+}
+
+/// Ops that seal the one-path dirty delta into a frozen layer (fork seals
+/// the parent's delta first). Each changed
+/// path also path-copies the merged lookup index's HAMT spine
+/// (`kernel::vfs_index`). The spine is at most `LEVELS + 1` nodes (Verus
+/// `vfs_index_step::max_branch_visits`), and its depth grows with the file
+/// count up to that cap. So the cost is O(changed paths), independent of
+/// bytes and layers, and only the bounded spine may differ by file count.
+const SPINE_OPS: [&str; 3] = ["freeze", "vfs fork", "vfs snapshot"];
+
+fn assert_spine_bounded(
+    op: &str,
+    cs: (u64, u64, u64),
+    cb: (u64, u64, u64),
+    files: usize,
+    bytes: usize,
+    layers: usize,
+) {
+    let levels = u64::from(kernel::vfs_index_step::LEVELS);
+    // One changed path. Per extra branch level: an Arc'd node plus its kids
+    // Vec (<= 32 Arc pointers), so 2 allocations and < 512 bytes.
+    let ok = cb.0 >= cs.0
+        && cb.0 - cs.0 <= 2 * levels
+        && cb.1 == cs.1
+        && cb.2 >= cs.2
+        && cb.2 - cs.2 <= 512 * levels;
+    assert!(
+        ok,
+        "{op} exceeds the index spine bound: {cs:?} vs {cb:?} at {files} files x {bytes} B, {layers} layers"
+    );
+    if files == 8 {
+        // Same file count: bytes and layer depth must not matter at all.
+        assert_eq!(
+            cs, cb,
+            "{op} depends on data size or layer depth at {bytes} B, {layers} layers"
+        );
+    }
 }
 
 #[test]
@@ -151,6 +228,10 @@ fn snapshot_ops_cost_independent_of_data_size() {
         let big = measure(files, bytes, layers);
         for ((op, cs), (_, cb)) in small.iter().zip(&big) {
             println!("{op}: small {cs:?} big({files} files x {bytes} B, {layers} layers) {cb:?}");
+            if SPINE_OPS.contains(op) {
+                assert_spine_bounded(op, *cs, *cb, files, bytes, layers);
+                continue;
+            }
             assert_eq!(
                 cs, cb,
                 "{op} is not O(1): (allocs, frees, bytes) {cs:?} vs {cb:?} at {files} files x {bytes} B, {layers} layers"
