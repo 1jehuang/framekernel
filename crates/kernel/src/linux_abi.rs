@@ -5210,44 +5210,6 @@ impl ProcessContext {
         0
     }
 
-    /// fstat of an open VFS file, fast path (K-a): one resolve + one lock
-    /// via `stat_fast` (the view newfstatat uses) instead of 5 resolves plus
-    /// a `file_data` that writes back every shared mapping and may
-    /// materialize a lazy file just to learn its length. False: not an
-    /// ordinary inode, use [`Self::fstat_file_slow`]. Byte-identical to the
-    /// slow path (`fstat_fast_matches_slow`).
-    fn fstat_file_fast(&self, path: &str, st: &mut [u8; 144]) -> bool {
-        let Some(v) = path.starts_with('/').then(|| self.stat_fast(path)).flatten() else {
-            return false;
-        };
-        st[0..8].copy_from_slice(&1u64.to_le_bytes());
-        st[8..16].copy_from_slice(&v.ino.to_le_bytes());
-        st[16..24].copy_from_slice(&v.nlink.to_le_bytes());
-        st[24..28].copy_from_slice(&v.mode.to_le_bytes());
-        let len = if v.is_sock { 0 } else { v.len as i64 };
-        st[48..56].copy_from_slice(&len.to_le_bytes());
-        st[56..64].copy_from_slice(&4096i64.to_le_bytes());
-        true
-    }
-
-    fn fstat_file_slow(&self, path: &str, st: &mut [u8; 144]) {
-                let pmode = self.proc_self_mode(path);
-        let is_dir = self.vfs.is_dir("/", path) || pmode == Some(0o040500);
-        let len = if is_dir {
-            4096i64
-        } else {
-            self.file_data("/", path).map(|d| d.len()).unwrap_or(0) as i64
-        };
-        let ino = self.vfs.ino(path);
-        let mode = pmode.unwrap_or_else(|| node_mode(&self.vfs, "/", path));
-        st[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
-        st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
-        st[16..24].copy_from_slice(&self.vfs.nlink(path).to_le_bytes()); // st_nlink
-        st[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
-        st[24..28].copy_from_slice(&mode.to_le_bytes());
-        st[48..56].copy_from_slice(&len.to_le_bytes());
-    }
-
     fn sys_fstat(&self, fd: usize, stat_ptr: u64) -> i64 {
         let Some(Some(entry)) = self.fds.get(fd) else {
             return -EBADF;
@@ -5259,9 +5221,21 @@ impl ProcessContext {
                 st[24..28].copy_from_slice(&mode.to_le_bytes());
             }
             FdEntry::File { path, .. } => {
-                if !self.fstat_file_fast(path, &mut st) {
-                    self.fstat_file_slow(path, &mut st);
-                }
+                let pmode = self.proc_self_mode(path);
+                let is_dir = self.vfs.is_dir("/", path) || pmode == Some(0o040500);
+                let len = if is_dir {
+                    4096i64
+                } else {
+                    self.file_data("/", path).map(|d| d.len()).unwrap_or(0) as i64
+                };
+                let ino = self.vfs.ino(path);
+                let mode = pmode.unwrap_or_else(|| node_mode(&self.vfs, "/", path));
+                st[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
+                st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
+                st[16..24].copy_from_slice(&self.vfs.nlink(path).to_le_bytes()); // st_nlink
+                st[56..64].copy_from_slice(&4096i64.to_le_bytes()); // st_blksize
+                st[24..28].copy_from_slice(&mode.to_le_bytes());
+                st[48..56].copy_from_slice(&len.to_le_bytes());
             }
             FdEntry::Socket(_) | FdEntry::Local(_) => {
                 let mode: u32 = 0o140777; // S_IFSOCK
@@ -6993,13 +6967,14 @@ pub(crate) fn render_meminfo() -> String {
 pub(crate) fn render_cpu_stat() -> String {
     let (u, s) = crate::stats::cpu_usage_cycles();
     let us = |c: u64| crate::clock::tsc_to_ns(c) / 1000;
-    let Some(total) = tasks::session_usage_ns().map(|ns| ns / 1000) else {
-        return crate::stats::render_cpu_stat(us(u), us(s));
-    };
     // Tasks may run on several CPUs: the per-task charge is the usage;
     // non-idle kernel time (summed over CPUs) bounds its system share.
-    let sys = us(s).min(total);
-    crate::stats::render_cpu_stat(total - sys, sys)
+    let total = tasks::session_usage_ns().map_or(us(u) + us(s), |ns| ns / 1000);
+    // The raw shares are not monotone (idle is booked before the enclosing
+    // syscall's kernel time; the usage source changes when a session
+    // ends): report them through the proved monotone step.
+    let (user, sys) = crate::stats::cpu_stat_monotone(total, us(s));
+    crate::stats::render_cpu_stat(user, sys)
 }
 
 /// Parse a cgroup v2 `pids.max` write: `max` or a task count.
@@ -9244,29 +9219,6 @@ mod tests {
             assert!(m.contains(k), "{k}");
         }
         assert!(m.lines().all(|l| l.contains(':')));
-    }
-
-    /// K-a: the fstat fast path (one resolve) is byte-identical to the
-    /// per-field slow path wherever it answers, for every inode kind.
-    #[test]
-    fn fstat_fast_matches_slow() {
-        let mut p = ProcessContext::new(9, CowVfs::new(1 << 20));
-        p.vfs.mkdir("/", "/d").unwrap();
-        p.vfs.write_file("/", "/d/f", b"hello world").unwrap();
-        p.vfs.write_file("/", "/e", b"").unwrap();
-        p.vfs.chmod("/", "/e", 0o600).unwrap();
-        p.vfs.link("/", "/d/f", "/d/hard", false).unwrap();
-        p.vfs.symlink(b"/d/f", "/", "/s").unwrap();
-        let mut answered = 0;
-        for path in ["/d", "/d/f", "/e", "/d/hard", "/s", "/", "/missing"] {
-            let (mut fast, mut slow) = ([0u8; 144], [0u8; 144]);
-            p.fstat_file_slow(path, &mut slow);
-            if p.fstat_file_fast(path, &mut fast) {
-                answered += 1;
-                assert_eq!(fast, slow, "{path}");
-            }
-        }
-        assert!(answered >= 4, "fast path must cover ordinary inodes");
     }
 
     #[test]
