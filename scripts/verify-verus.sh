@@ -96,7 +96,7 @@ MUTANTS=(
   "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|        Some(v) => Some((v, charged + n)),|        Some(v) => Some((v, charged)),|Txn rollback leaks the charge (tally misses n)"
   "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|let start = used - charged;|let start = used - charged / 2;|Txn rollback refunds only part of the transaction"
   "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|uncharge_step(used, 1)|uncharge_step(used, 2)|reap releases two tasks (pids undercount)"
-  "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|charge_step(used, n, max)|charge_step(used, 0, max)|spawn charges nothing (pids.max bypass)"
+  "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|pids_spawn_step(used: u64, n: u64, max: u64) -> Option<u64> {|pids_spawn_step(used: u64, n: u64, max: u64) -> Option<u64> { let n = 0u64;|spawn charges nothing (pids.max bypass)"
   "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|uncharge_step(used, n)|uncharge_step(used, n / 2)|thread exit releases only half (pids leak)"
   "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|if was { (charged, 0) } else { (charged + 1, 1) }|if was { (charged, 1) } else { (charged + 1, 1) }|fd install over an open slot double-charges the ledger"
   "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|if was { (charged, 0) } else { (charged + 1, 1) }|if was { (charged, 0) } else { (charged + 1, 0) }|fd install into an empty slot is never charged (ENFILE bypass)"
@@ -136,7 +136,7 @@ MUTANTS=(
   "crates/hal/verus/frame_bitmap.rs|crates/hal/src/frame_bitmap.rs|    let n = w \& !(1u64 << bit);|    let n = w \& (w >> 1);|bitmap take_free clears the wrong bits"
   "crates/hal/verus/shared_refs.rs|crates/hal/src/shared_refs.rs|Ok(RefStep::Keep(count - 1))|Ok(RefStep::Keep(count))|shared refcount Dec loses no reference"
   "crates/hal/verus/shared_refs.rs|crates/hal/src/shared_refs.rs|                hole < h \&\& h <= j|                hole <= h \&\& h <= j|RefTable delete moves an entry whose home is the hole (key unreachable)"
-  "crates/hal/verus/shared_refs.rs|crates/hal/src/shared_refs.rs|        self.len >= N - N / 4 {|        self.len > N - N / 4 {|RefTable register exceeds its load bound (probe may never find an empty slot)"
+  "crates/hal/verus/shared_refs.rs|crates/hal/src/shared_refs.rs| self.len >= N - N / 4 {| self.len > N - N / 4 {|RefTable register exceeds its load bound (probe may never find an empty slot)"
   "crates/kernel/verus/snapshot_reader.rs|crates/kernel/src/snapshot_reader.rs|        if self.b.len() < n {|        if self.b.len() < n - 1 {|take reads past the end of the image"
   "crates/kernel/verus/snapshot_reader.rs|crates/kernel/src/snapshot_reader.rs|        if n > self.b.len() as u64 {|        if n > self.b.len() as u64 + 1 {|count exceeds the bytes left (unbounded allocation)"
   "crates/hal/verus/dma_ledger.rs|crates/hal/src/dma_ledger.rs|        if self.did[i] != did {|        if false {|IOMMU revoke strips another domain's DMA grant"
@@ -184,7 +184,7 @@ MUTANTS=(
   "crates/hal/verus/tlb_plan.rs|crates/hal/src/tlb_plan.rs|    } else if c.pcide {|    } else if !c.pcide {|all-user flush with PCIDs reloads CR3 only (other PCIDs stale)"
   "crates/hal/verus/acpi_madt.rs|crates/hal/src/acpi_madt.rs|if entry_type == 0 && entry_len >= 8 {|if entry_type == 0 && entry_len >= 4 {|MADT LAPIC entry over-read"
   "crates/hal/verus/acpi_madt.rs|crates/hal/src/acpi_madt.rs|    if (flags & 0x3) != 0 && topo.cpu_count < MAX_CPUS {|    if (flags & 0x3) != 0 && topo.cpu_count <= MAX_CPUS {|MADT CPU table overflow"
-  "crates/hal/verus/acpi_madt.rs|crates/hal/src/acpi_madt.rs|if entry_len < 2 || entry_len > total_len - offset {|if entry_len < 2 {|MADT entry past table end"
+  "crates/hal/verus/acpi_madt.rs|crates/hal/src/acpi_madt.rs|if entry_len < 2 \|\| entry_len > total_len - offset {|if entry_len < 2 {|MADT entry past table end"
   "crates/hal/verus/dmar_parse.rs|crates/hal/src/dmar_parse.rs|if d.reg_base != 0 && d.reg_base & 0xfff == 0 {|if d.reg_base & 0xfff == 0 {|DMAR records a zero remapping base"
   "crates/hal/verus/dmar_parse.rs|crates/hal/src/dmar_parse.rs|&& r.base <= r.limit {|{|DMAR records an inverted RMRR"
   "crates/hal/verus/dmar_parse.rs|crates/hal/src/dmar_parse.rs|path[i] = (d & 0x1f, f & 0x7);|path[i] = (d & 0x3f, f & 0x7);|DMAR scope device field unmasked"
@@ -205,7 +205,7 @@ MUTANTS=(
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|(id / 64, 1u64 << (id % 64) as u64)|(id / 64, 0)|ENA ownership bit is empty"
   "crates/hal/verus/trap_plan.rs|crates/hal/src/trap_plan.rs|pub const GATE_TYPE_ATTR: u8 = 0x8E;|pub const GATE_TYPE_ATTR: u8 = 0xEE;|IDT gate reachable from ring 3 (DPL 3)"
   "crates/hal/verus/trap_plan.rs|crates/hal/src/trap_plan.rs|    ist & 0x7|    ist & 0xF|IDT gate IST index spills into reserved bits"
-  "crates/hal/verus/trap_plan.rs|crates/hal/src/trap_plan.rs|        | (0x89u64 << 40)|        | (0x8Bu64 << 40)|TSS descriptor marked busy"
+  "crates/hal/verus/trap_plan.rs|crates/hal/src/trap_plan.rs|        \| (0x89u64 << 40)|        \| (0x8Bu64 << 40)|TSS descriptor marked busy"
   "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|    if rva as u64 + 8 > size_of_image as u64 {|    if rva as u64 > size_of_image as u64 {|DIR64 relocation slot straddles the image end"
   "crates/hal/verus/highhalf_plan.rs|crates/hal/src/highhalf_plan.rs|v - base < size|v - base <= size|relocation moves the pointer one past the image"
   "crates/hal/verus/debugreg.rs|crates/hal/src/debugreg.rs|(1 << 13);|(1 << 12);|DR7 with GD (general detect) armed reported as disarmed"
@@ -342,7 +342,9 @@ else
   echo "[verus] FAIL vacuous-control needs $vr to verify" >&2; fail=1
 fi
 for m in "${MUTANTS[@]}"; do
-  IFS='|' read -r r f old new what <<<"$m"
+  # '\|' in a pattern is a literal '|' (the field separator is '|').
+  IFS='|' read -r r f old new what <<<"${m//\\|/$'\x01'}"
+  old=${old//$'\x01'/|}; new=${new//$'\x01'/|}
   if [[ -z ${rootok[$r]:-} ]]; then
     echo "[verus] FAIL mutant '$what': root $r did not verify unmutated, kill would be vacuous" >&2; fail=1; continue
   fi
