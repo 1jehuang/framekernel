@@ -46,6 +46,7 @@ pub mod snapshot_image;
 pub(crate) mod snapshot_reader;
 pub(crate) mod image_parse;
 pub mod snapshot_seal;
+pub mod shm_dirty;
 pub mod stats;
 pub mod syscall_policy;
 pub mod tarfs;
