@@ -2710,7 +2710,7 @@ fn core_sched_probe(online: usize) {
     };
     let waits0 = hal::percpu::core_waits();
     let a = hal::percpu::begin_session();
-    hal::percpu::ring3_enter(); // BSP now holds its core for A
+    let _gate = hal::percpu::ring3_enter(); // BSP now holds its core for A
     let b = hal::percpu::begin_session();
     AP_PROBE_STATUS.store(i64::MIN, Ordering::Release);
     let root = hal::paging::create_user_pml4().expect("core-sched probe root");

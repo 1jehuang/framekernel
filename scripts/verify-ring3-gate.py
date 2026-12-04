@@ -46,7 +46,7 @@ sc = (ROOT / "crates/hal/src/syscall.rs").read_text()
 pc = (ROOT / "crates/hal/src/percpu.rs").read_text()
 
 ru = fn_body(sc, "run_user")
-a, g, b = ru.find("ring3_enter()"), ru.find("go(e)"), ru.find("ring3_exit()")
+a, g, b = ru.find("= crate::percpu::ring3_enter()"), ru.find("go(e, gate)"), ru.find("ring3_exit()")
 if not (0 <= a < g < b):
     errs.append("run_user: ring3_enter -> go(e) -> ring3_exit order broken")
 
@@ -62,7 +62,7 @@ for tramp in ("enter_user_trampoline(", "iret_resume("):
         owner = fns[-1] if fns else "?"
         if owner not in (
             "enter_user_mode", "resume_user", "resume_via_iret",
-            "enter_user_trampoline", "iret_resume",
+            "enter_user_trampoline", "iret_resume", "iret_to_user",
         ) and not (
             owner == "kill_current_from_trap"
             and "load_next_image(" in fn_body(sc, owner)
@@ -73,16 +73,43 @@ for tramp in ("enter_user_trampoline(", "iret_resume("):
 
 lines = sc.splitlines()
 for i, l in enumerate(lines):
+    # User roots are loaded only via `Gated::switch_pml4` (a token only
+    # ring3_gate constructs), so rustc checks the gate is on each path.
     if "paging::switch_pml4(" in l and not l.strip().startswith("//"):
-        head = "\n".join(lines[:i])
-        owner = re.findall(r"\bfn (\w+)", head)[-1]
-        prev = lines[i - 1] if i else ""
-        if owner == "resume_user":
-            continue  # inside run_user's closure: after ring3_enter
-        if "ring3_gate()" not in prev:
-            errs.append(f"syscall.rs:{i+1}: switch_pml4 in {owner} not gated")
+        errs.append(f"syscall.rs:{i+1}: raw paging::switch_pml4 (use Gated::switch_pml4)")
+    if "iret_resume(" in l and "fn iret_resume" not in l and not l.strip().startswith("//"):
+        owner = re.findall(r"\bfn (\w+)", "\n".join(lines[:i]))[-1]
+        if owner != "iret_to_user" and not owner.startswith("test"):
+            errs.append(f"syscall.rs:{i+1}: iret_resume outside iret_to_user ({owner})")
 
-gate = fn_body(pc, "ring3_gate")
+gd = pc[pc.find("pub struct Gated"):]
+gd = gd[: gd.find("}")]
+if "pub " in gd.split("{", 1)[1]:
+    errs.append("percpu::Gated has a public field")
+pre = pc[: pc.find("pub struct Gated")]
+if re.search(r"derive\([^)]*\b(Clone|Copy)\b", pre[pre.rfind("\n\n"):]) or re.search(
+    r"impl\s+(Clone|Copy)\s+for\s+Gated", pc
+):
+    errs.append("percpu::Gated is Clone/Copy")
+pc_code = "\n".join(l for l in pc.splitlines() if not l.strip().startswith("//"))
+if len(re.findall(r"Gated\s*\{\s*tenant", pc_code)) != 2:  # decl + gate_for
+    errs.append("percpu::Gated constructed outside gate_for")
+if "Gated { tenant: want }" not in fn_body(pc, "gate_for"):
+    errs.append("gate_for does not mint the token")
+
+# No public constructor other than the gate: every fn returning `Gated` is
+# one of the known gate entry points, and each of them reaches gate_for.
+for name in re.findall(r"fn\s+(\w+)\s*\([^)]*\)\s*->\s*Gated\b", pc_code):
+    if name not in ("gate_for", "ring3_gate", "ring3_resume", "ring3_enter"):
+        errs.append(f"percpu::{name} returns Gated (unvetted constructor)")
+    elif name != "gate_for" and not re.search(r"\b(gate_for|ring3_gate)\(", fn_body(pc, name)):
+        errs.append(f"percpu::{name} returns Gated without passing the gate")
+# The compile_fail doc-tests pinning unforgeability must stay present.
+for code in ("compile_fail,E0451", "compile_fail,E0599", "compile_fail,E0061"):
+    if code not in pc:
+        errs.append(f"percpu::Gated lost its {code} doc-test")
+
+gate = fn_body(pc, "gate_for") + fn_body(pc, "ring3_gate")
 for need in ("core_claim(", "mitigation::enter_tenant(", "session_tenant()"):
     if need not in gate:
         errs.append(f"ring3_gate missing {need}")
@@ -118,5 +145,5 @@ if errs:
     for e in errs:
         print("  " + e)
     sys.exit(1)
-print("verify-ring3-gate: ok (run_user gated, 2 return-path CR3 switches gated, "
+print("verify-ring3-gate: ok (run_user gated, user CR3 loads only via Gated token, "
       "barriers only via enter_tenant, SandboxRng copies only via fork/thaw)")

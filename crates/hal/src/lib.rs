@@ -32,6 +32,7 @@ pub mod acpi;
 pub mod boot;
 pub mod boottime;
 pub mod context;
+pub mod coresched;
 pub mod cost;
 pub mod cowref;
 pub mod debugreg;

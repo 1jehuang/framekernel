@@ -86,6 +86,12 @@ MUTANTS=(
   "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    let end = (stop + OFF) \& !OFF;|    let end = stop \& !OFF;|KPTI span drops the last partial page"
   "crates/kernel/verus/clock_resync.rs|crates/kernel/src/clock_resync.rs|    src_lag.wrapping_add(now_ns.wrapping_sub(frozen_ns))|    src_lag.wrapping_add(now_ns.wrapping_sub(frozen_ns) / 2)|thaw counts only part of the frozen interval (clock jumps forward)"
   "crates/kernel/verus/clock_resync.rs|crates/kernel/src/clock_resync.rs|    host_ns.wrapping_sub(mono_lag)|    host_ns.wrapping_sub(mono_lag).wrapping_add(1)|guest clock drifts from host timeline"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|    } else if word / HOLDERS == tenant \&\& n < HOLDERS - 1 {|    } else if n < HOLDERS - 1 {|core_claim admits a second tenant onto an owned core"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|    else if w / HOLDERS == t \&\& w % HOLDERS < HOLDERS - 1 { Some((w + 1) as u64) }|    else if w % HOLDERS < HOLDERS - 1 { Some((w + 1) as u64) }|claim protocol lets two tenants share an SMT core"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|if w % HOLDERS <= 1 { 0 } else { (w - 1) as u64 }|if w % HOLDERS <= 1 { 0 } else { w }|release leaves a stale holder (core never frees)"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|        Ev::Enter(t) => i > 0 \&\& evs[i - 1] == Ev::Gate(t) \&\& t != NO_TENANT,|        Ev::Enter(t) => t != NO_TENANT,|a Ring 3 entry path that skips ring3_gate"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|fenced: t, user: c.user|fenced: c.fenced, user: c.user|ring3_gate claims the core but skips the IBPB/VERW fence"
+  "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|    let claim = held != want;|    let claim = held == NO_TENANT;|ring3_gate keeps a claim for the previous tenant"
 )
 
 fail=0

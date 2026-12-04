@@ -1114,10 +1114,11 @@ pub(crate) mod x86_64 {
                 cr3,
                 iret,
             } => {
-                if let Some(root) = cr3 {
-                    crate::percpu::ring3_gate();
-                    crate::paging::switch_pml4(root);
-                }
+                let gated = cr3.map(|root| {
+                    let g = crate::percpu::ring3_gate();
+                    g.switch_pml4(root);
+                    g
+                });
                 if let Some((rsp, fs_base)) = switch {
                     load_live_fx(switch_fx);
                     // SAFETY: plan_sysret admitted RSP <= USER_MAX and a canonical
@@ -1130,7 +1131,8 @@ pub(crate) mod x86_64 {
                         wrmsr(IA32_KERNEL_GS_BASE, next_gs);
                     }
                     if let Some((rcx, r11)) = iret {
-                        resume_via_iret(frame, rax, rsp, rcx, r11);
+                        let g = gated.unwrap_or_else(crate::percpu::ring3_resume);
+                        resume_via_iret(frame, rax, rsp, rcx, r11, g);
                     }
                 }
                 rax
@@ -1148,7 +1150,14 @@ pub(crate) mod x86_64 {
 
     /// Out of line: keeps the image off the hot `dispatch_syscall` frame.
     #[inline(never)]
-    fn resume_via_iret(frame: &SyscallFrame, rax: i64, rsp: u64, rcx: u64, r11: u64) -> ! {
+    fn resume_via_iret(
+        frame: &SyscallFrame,
+        rax: i64,
+        rsp: u64,
+        rcx: u64,
+        r11: u64,
+        gate: crate::percpu::Gated,
+    ) -> ! {
         let mut g = *frame;
         g.rax = rax as u64;
         let img = PreemptFrame {
@@ -1166,8 +1175,19 @@ pub(crate) mod x86_64 {
         let e = ec();
         unsafe {
             asm!("swapgs", options(nostack, preserves_flags));
-            iret_resume(&img, e)
+            iret_to_user(&img, e, gate)
         }
+    }
+
+    /// The only caller of `iret_resume`: requires the path's gate token.
+    ///
+    /// # Safety
+    /// As `iret_resume`.
+    #[inline(always)]
+    unsafe fn iret_to_user(img: &PreemptFrame, e: *mut EntryCpu, gate: crate::percpu::Gated) -> ! {
+        let _ = gate;
+        // SAFETY: forwarded from the caller.
+        unsafe { iret_resume(img, e) }
     }
 
     /// Load every GPR from `img.g` and `iretq` to `img`'s Ring 3 frame.
@@ -1245,7 +1265,8 @@ pub(crate) mod x86_64 {
             }
             return;
         }
-        load_next_image(frame, &next, pml4);
+        // The trap stub iretq's `frame` (behind this gate) on return.
+        let _gated = load_next_image(frame, &next, pml4);
     }
 
     /// The full interrupted Ring 3 image of a GPR-saving trap entry, minus
@@ -1332,7 +1353,8 @@ pub(crate) mod x86_64 {
             let mut cur = capture_user_image(frame);
             save_live_fx(&mut cur.fx_state);
             if let Some(next) = hook(&fault, &cur) {
-                load_next_image(frame, &next, crate::paging::active_pml4());
+                // Trap stub iretq's `frame` behind this gate.
+                let _gated = load_next_image(frame, &next, crate::paging::active_pml4());
                 return 1;
             }
         }
@@ -1341,14 +1363,18 @@ pub(crate) mod x86_64 {
     }
 
     /// Make `frame` resume `next` in `pml4`: CR3, FP/AVX, FS.base, every GPR.
-    fn load_next_image(frame: &mut PreemptFrame, next: &UserRegs, pml4: u64) {
+    fn load_next_image(
+        frame: &mut PreemptFrame,
+        next: &UserRegs,
+        pml4: u64,
+    ) -> crate::percpu::Gated {
         let Some(ret) =
             crate::privilege::checked_return_state(next.rcx, next.r11, next.rsp, next.fs_base)
         else {
             terminate_user_from_trap(REJECTED_RETURN_EXIT);
         };
-        crate::percpu::ring3_gate();
-        crate::paging::switch_pml4(pml4);
+        let gate = crate::percpu::ring3_gate();
+        gate.switch_pml4(pml4);
         load_live_fx(&next.fx_state);
         // SAFETY: checked_return_state admitted a canonical user FS.base.
         unsafe { wrmsr(IA32_FS_BASE, ret.fs_base) };
@@ -1381,6 +1407,7 @@ pub(crate) mod x86_64 {
         frame.rip = ret.rip;
         frame.rflags = ret.rflags;
         frame.rsp = ret.rsp;
+        gate
     }
 
     static USER_FAULT_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -1411,12 +1438,12 @@ pub(crate) mod x86_64 {
             rsp: 0,
             ss: USER_DS,
         };
-        load_next_image(&mut img, &next, pml4);
+        let gate = load_next_image(&mut img, &next, pml4);
         // SAFETY: load_next_image admitted RIP/RSP/RFLAGS via
         // checked_return_state (or terminated); CS/SS are the Ring 3
         // selectors. We run on the TSS RSP0 trap stack with IF clear, and
         // nothing on it needs unwinding (same as terminate_user_from_trap).
-        unsafe { iret_resume(&img, ec()) }
+        unsafe { iret_to_user(&img, ec(), gate) }
     }
 
     #[unsafe(naked)]
@@ -1784,7 +1811,9 @@ pub(crate) mod x86_64 {
         if let Err(e) = crate::privilege::checked_user_entry(entry_rip, user_rsp) {
             return e;
         }
-        run_user(handler, |e| {
+        run_user(handler, |e, gate| {
+            // Fresh image in the already-active root: entry behind `gate`.
+            let _ = gate;
             let initial_fx = FxState::new();
             // SAFETY: entry RIP/RSP checked above; `e` is this CPU's slot
             // with its syscall stack bound and the GS pair set for Ring 3.
@@ -1799,7 +1828,7 @@ pub(crate) mod x86_64 {
         let Some(img) = plan_resume(regs, pml4, &mut fx) else {
             return -22; // EINVAL: rejected return image
         };
-        run_user(handler, |e| {
+        run_user(handler, |e, gate| {
             let frame = PreemptFrame {
                 g: img.g,
                 rip: img.rip,
@@ -1808,7 +1837,7 @@ pub(crate) mod x86_64 {
                 rsp: img.rsp,
                 ss: USER_DS,
             };
-            crate::paging::switch_pml4(img.pml4);
+            gate.switch_pml4(img.pml4);
             // SAFETY: plan_resume admitted a canonical user FS.base (no
             // #GP), user RIP/RSP and sanitized RFLAGS (IF set, IOPL 0);
             // CS/SS are the Ring 3 selectors; `e` is this CPU's slot.
@@ -1825,7 +1854,10 @@ pub(crate) mod x86_64 {
     /// Shared Ring 3 entry bookkeeping for `enter_user_mode`/`resume_user`:
     /// CPU gate, nesting depth, per-CPU slot save/restore, GS pair; `go`
     /// runs the trampoline and returns the exit code.
-    fn run_user(handler: SyscallHandler, go: impl FnOnce(*mut EntryCpu) -> i32) -> i32 {
+    fn run_user(
+        handler: SyscallHandler,
+        go: impl FnOnce(*mut EntryCpu, crate::percpu::Gated) -> i32,
+    ) -> i32 {
         if !entry_cpu_ok() {
             // AP gate closed or this AP has no armed per-CPU entry.
             NON_BSP_ENTRY_REFUSED.fetch_add(1, Ordering::AcqRel);
@@ -1869,8 +1901,8 @@ pub(crate) mod x86_64 {
             // afterwards keeps an outer syscall's sysret swapgs balanced.
             wr_gs_pair(0, e as u64);
             // Core scheduling + cross-tenant barriers before any Ring 3 code.
-            crate::percpu::ring3_enter();
-            let status = go(e);
+            let gate = crate::percpu::ring3_enter();
+            let status = go(e, gate);
             crate::percpu::ring3_exit();
             wr_gs_pair(saved_gs.0, saved_gs.1);
             (*e).return_rsp = saved_exit_rsp;
