@@ -498,8 +498,11 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
             ctx = self.alloc_table()?;
             self.mem.write(root, bus as usize * 2 + 1, 0);
             self.mem.write(root, bus as usize * 2, root_entry(ctx));
-        } else if self.ledger.owner(ctx >> 12) != Some(DID_IOMMU) {
-            // A root entry must point at an IOMMU-owned table frame.
+        } else if self.ledger.owner(ctx >> 12) != Some(DID_IOMMU)
+            || self.mem.read(ctx, devfn as usize * 2) & 1 != 0
+        {
+            // A root entry must point at an IOMMU-owned table frame, and an
+            // already-present entry (another domain) is never overwritten.
             return Err(DmaError::Conflict);
         }
         let (lo, hi) = context_entry(dom.root, dom.did, dom.context_aw());
@@ -810,8 +813,10 @@ mod hw {
         unsafe { core::ptr::write_volatile(crate::phys::ptr::<u64>(base + off), v) }
     }
 
+    const WAIT_SPINS: u32 = 10_000_000;
+
     fn wait(mut done: impl FnMut() -> bool) -> Result<(), &'static str> {
-        for _ in 0..10_000_000u32 {
+        for _ in 0..WAIT_SPINS {
             if done() {
                 return Ok(());
             }
@@ -831,46 +836,78 @@ mod hw {
     }
 
     /// Submit `descs` then an invalidation wait, and poll for completion.
-    fn qi_submit(u: &Unit, descs: &[u64]) -> Result<(), &'static str> {
-        let mut tail = r64(u.base, REG_IQT) & 0xff0;
-        let start = tail;
-        let mut put = |lo: u64, hi: u64| {
-            mem_w64(u.iq + tail, lo);
-            mem_w64(u.iq + tail + 8, hi);
-            tail = qi_next_tail(tail);
-        };
-        for &d in descs {
-            put(d, 0);
+    /// VT-d queued-invalidation shell for [`inv_sync`]: raw descriptor
+    /// stores, cache-line writeback, tail doorbell and status polling.
+    struct VtdQueue<'a> {
+        u: &'a Unit,
+        start: u64,
+        tail: u64,
+    }
+
+    impl VtdQueue<'_> {
+        fn put(&mut self, lo: u64, hi: u64) {
+            mem_w64(self.u.iq + self.tail, lo);
+            mem_w64(self.u.iq + self.tail + 8, hi);
+            self.tail = qi_next_tail(self.tail);
         }
-        mem_w32(u.qsem, 0);
-        let (lo, hi) = qi_wait(1, u.qsem);
-        put(lo, hi);
-        // Descriptors and the cleared status word must be globally visible
-        // (written back on non-snooping units) before the tail doorbell.
-        let last = (tail + 0xff0) & 0xfc0;
-        let mut off = start & 0xfc0;
-        loop {
-            clflush(u.iq + off);
-            if off == last {
-                break;
+    }
+
+    impl InvQueue for VtdQueue<'_> {
+        fn arm(&mut self) {
+            mem_w32(self.u.qsem, 0);
+        }
+        fn push(&mut self, desc: u64) -> Result<(), &'static str> {
+            self.put(desc, 0);
+            Ok(())
+        }
+        fn push_wait(&mut self) -> Result<(), &'static str> {
+            let (lo, hi) = qi_wait(1, self.u.qsem);
+            self.put(lo, hi);
+            Ok(())
+        }
+        fn ring(&mut self) {
+            // Descriptors and the cleared status word must be globally visible
+            // (written back on non-snooping units) before the tail doorbell.
+            let last = (self.tail + 0xff0) & 0xfc0;
+            let mut off = self.start & 0xfc0;
+            loop {
+                clflush(self.u.iq + off);
+                if off == last {
+                    break;
+                }
+                off = (off + 64) & 0xfc0;
             }
-            off = (off + 64) & 0xfc0;
-        }
-        clflush(u.qsem);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        w64(u.base, REG_IQT, tail);
-        // The status write is a DMA write: re-fetch the line each poll and
-        // order later loads (callers releasing frames) after observing it.
-        wait(|| {
-            clflush(u.qsem);
+            clflush(self.u.qsem);
             core::sync::atomic::fence(Ordering::SeqCst);
-            r32(u.base, REG_FSTS) & FSTS_IQE != 0 || mem_r32(u.qsem) == 1
-        })?;
-        core::sync::atomic::fence(Ordering::SeqCst);
-        if r32(u.base, REG_FSTS) & FSTS_IQE != 0 {
-            return Err("IOMMU: invalidation queue error");
+            w64(self.u.base, REG_IQT, self.tail);
         }
-        Ok(())
+        fn poll(&mut self) -> InvPoll {
+            // The status write is a DMA write: re-fetch the line each poll and
+            // order later loads (callers releasing frames) after observing it.
+            clflush(self.u.qsem);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let r = if r32(self.u.base, REG_FSTS) & FSTS_IQE != 0 {
+                InvPoll::Error
+            } else if mem_r32(self.u.qsem) == 1 {
+                InvPoll::Done
+            } else {
+                InvPoll::Pending
+            };
+            core::sync::atomic::fence(Ordering::SeqCst);
+            r
+        }
+    }
+
+    /// Submit `descs` then an invalidation wait, and poll for completion
+    /// (ordering proved on [`inv_sync`]).
+    fn qi_submit(u: &Unit, descs: &[u64]) -> Result<(), &'static str> {
+        let tail = r64(u.base, REG_IQT) & 0xff0;
+        let mut q = VtdQueue {
+            u,
+            start: tail,
+            tail,
+        };
+        inv_sync(&mut q, descs, WAIT_SPINS)
     }
 
     fn flush(u: &Unit) -> Result<(), &'static str> {
@@ -1150,23 +1187,47 @@ mod hw {
         Ok(())
     }
 
+    /// AMD-Vi command-buffer shell for [`inv_sync`]: each command is
+    /// published by [`amd_submit`] in order; `push` invalidates domain `desc`.
+    struct AmdQueue<'a>(&'a AmdUnit);
+
+    impl InvQueue for AmdQueue<'_> {
+        fn arm(&mut self) {
+            mem_w64(self.0.sem, 0);
+            core::sync::atomic::fence(Ordering::SeqCst);
+        }
+        fn push(&mut self, desc: u64) -> Result<(), &'static str> {
+            amd_inv_dom(self.0, desc as u16)
+        }
+        fn push_wait(&mut self) -> Result<(), &'static str> {
+            let sem = self.0.sem;
+            amd_submit(
+                self.0,
+                [
+                    (sem as u32 & !7) | 1,
+                    ((sem >> 32) as u32 & 0x000f_ffff) | (1 << 28),
+                    1,
+                    0,
+                ],
+            )
+        }
+        fn ring(&mut self) {}
+        fn poll(&mut self) -> InvPoll {
+            let r = if mem_r64(self.0.sem) == 1 {
+                InvPoll::Done
+            } else {
+                InvPoll::Pending
+            };
+            // Nothing after the completion (frame release) may be hoisted above it.
+            core::sync::atomic::fence(Ordering::SeqCst);
+            r
+        }
+    }
+
     /// COMPLETION_WAIT with store: returns once every earlier command finished.
     fn amd_sync(u: &AmdUnit) -> Result<(), &'static str> {
-        mem_w64(u.sem, 0);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        amd_submit(
-            u,
-            [
-                (u.sem as u32 & !7) | 1,
-                ((u.sem >> 32) as u32 & 0x000f_ffff) | (1 << 28),
-                1,
-                0,
-            ],
-        )?;
-        wait(|| mem_r64(u.sem) == 1).map_err(|_| "IOMMU: AMD-Vi completion wait timed out")?;
-        // Nothing after the completion (frame release) may be hoisted above it.
-        core::sync::atomic::fence(Ordering::SeqCst);
-        Ok(())
+        inv_sync(&mut AmdQueue(u), &[], WAIT_SPINS)
+            .map_err(|_| "IOMMU: AMD-Vi completion wait timed out")
     }
 
     fn amd_inv_dte(u: &AmdUnit, devid: u16) -> Result<(), &'static str> {
@@ -1377,12 +1438,20 @@ mod hw {
 
     /// Invalidate `a`'s cached translations and wait for completion.
     fn flush_attached(st: &State, a: &Attached) -> Result<(), &'static str> {
-        match st.kind {
-            Kind::Vtd => flush(&st.units[a.unit].ok_or("IOMMU: unit gone")?),
+        flush_with(st.kind, &st.units, &st.amd, a)
+    }
+
+    fn flush_with(
+        kind: Kind,
+        units: &[Option<Unit>; MAX_DRHD],
+        amd: &[Option<AmdUnit>; MAX_IVHD],
+        a: &Attached,
+    ) -> Result<(), &'static str> {
+        match kind {
+            Kind::Vtd => flush(&units[a.unit].ok_or("IOMMU: unit gone")?),
             Kind::Amd => {
-                let u = st.amd[a.unit].ok_or("IOMMU: unit gone")?;
-                amd_inv_dom(&u, a.dom.did)?;
-                amd_sync(&u)
+                let u = amd[a.unit].ok_or("IOMMU: unit gone")?;
+                inv_sync(&mut AmdQueue(&u), &[a.dom.did as u64], WAIT_SPINS)
             }
         }
     }
@@ -1505,7 +1574,6 @@ mod hw {
         sid: u16,
         published: &mut Option<(u64, usize)>,
     ) -> Result<(), &'static str> {
-        let did = dom.did;
         // Firmware-reserved regions this device must keep reaching (RMRR).
         for r in info.rmrrs() {
             if r.scopes()
@@ -1519,24 +1587,16 @@ mod hw {
                 }
             }
         }
-        // Context table for this bus (shared per unit), then the device's entry.
-        let rt = unit.root;
-        let mut ctx = st.space.mem.read(rt, dev.bus as usize * 2) & PTE_ADDR_MASK;
-        if ctx == 0 {
-            ctx = st.space.alloc_table().map_err(DmaError::as_str)?;
-            st.space.mem.write(rt, dev.bus as usize * 2 + 1, 0);
-            st.space
-                .mem
-                .write(rt, dev.bus as usize * 2, root_entry(ctx));
-        }
+        // Context table for this bus (shared per unit), then the device's
+        // entry, present bit last (proved: `install_vtd_context`).
         let devfn = (sid & 0xff) as usize;
-        let (lo, hi) = context_entry(dom.root, did, dom.context_aw());
-        if st.space.mem.read(ctx, devfn * 2) & 1 != 0 {
-            return Err("IOMMU: context entry already present");
-        }
-        // hi first, then lo (present bit) publishes the entry.
-        st.space.mem.write(ctx, devfn * 2 + 1, hi);
-        st.space.mem.write(ctx, devfn * 2, lo);
+        st.space
+            .install_vtd_context(unit.root, dev.bus, devfn as u8, dom)
+            .map_err(|e| match e {
+                DmaError::Conflict => "IOMMU: context entry already present",
+                e => e.as_str(),
+            })?;
+        let ctx = st.space.mem.read(unit.root, dev.bus as usize * 2) & PTE_ADDR_MASK;
         *published = Some((ctx, devfn));
         flush(unit)
     }
@@ -1584,13 +1644,12 @@ mod hw {
         // Order: clear PTE, invalidate + wait for completion, only then drop
         // ownership. A failed invalidation keeps the ledger grant so the
         // frame can never be granted elsewhere while a stale IOTLB entry lives.
-        if !st.space.clear(&a.dom, frame) {
-            return false;
-        }
-        if flush_attached(&st, &a).is_err() {
-            return false;
-        }
-        st.space.release(&a.dom, frame)
+        // (proved on `IommuSpace::revoke_after`).
+        let st = &mut *st;
+        let (kind, units, amd) = (st.kind, st.units, st.amd);
+        st.space.revoke_after(&a.dom, frame, |_| {
+            flush_with(kind, &units, &amd, &a).is_ok()
+        })
     }
 
     /// Whether `dev`'s domain currently has a translation for `frame`.
@@ -2092,6 +2151,8 @@ mod proofs {
         n: usize,
         tables: usize,
         max_tables: usize,
+        /// Most recent write (hardware-visible publication order).
+        last: (u64, usize),
     }
 
     const TBASE: u64 = 0x100_0000;
@@ -2110,6 +2171,7 @@ mod proofs {
         }
         fn write(&mut self, t: u64, i: usize, v: u64) {
             assert!(t >= TBASE && ((t - TBASE) >> 12) < self.tables as u64 && i < 512);
+            self.last = (t, i);
             let mut k = 0;
             while k < self.n {
                 if self.key[k] == (t, i) {
@@ -2146,6 +2208,7 @@ mod proofs {
             n: 0,
             tables: 0,
             max_tables: 8,
+            last: (0, 0),
         });
         // Both hardware formats (VT-d second level and AMD-Vi v1).
         let fmt = if kani::any() {
@@ -2181,6 +2244,7 @@ mod proofs {
             n: 0,
             tables: 0,
             max_tables: 8,
+            last: (0, 0),
         });
         // Both hardware formats (VT-d second level and AMD-Vi v1).
         let fmt = if kani::any() {
@@ -2317,5 +2381,210 @@ mod proofs {
         let (d2, f2): (u8, u8) = (kani::any(), kani::any());
         kani::assume(d1 < 32 && d2 < 32 && f1 < 8 && f2 < 8 && (d1, f1) != (d2, f2));
         assert!(source_id(b1, d1, f1) != source_id(b1, d2, f2));
+    }
+
+    fn model_space<const C: usize>(max_tables: usize) -> IommuSpace<ModelMem<C>, 10> {
+        IommuSpace::new(ModelMem {
+            key: [(0, 0); C],
+            val: [0; C],
+            n: 0,
+            tables: 0,
+            max_tables,
+            last: (0, 0),
+        })
+    }
+
+    /// @proves_module:iommu
+    /// IO-1 VT-d table setup is fail-closed (production `install_vtd_context`,
+    /// used by `hw::vtd_build`): for any requester, any domain id, an optional
+    /// prior device on the same or another bus and nondeterministic table OOM,
+    /// `Err` leaves the requester's context entry exactly as before (absent or
+    /// the prior device's) and touches no other requester; `Ok` makes the
+    /// hardware walk see exactly `(dom.root, did)`, publishes it with the
+    /// present-bit qword as the final store, and never overwrites a present
+    /// entry. `clear_vtd_context` then blocks the device again.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_vtd_context_install_fail_closed() {
+        let mut s = model_space::<12>(kani::any_where(|n: &usize| *n >= 3 && *n <= 5));
+        let root = s.alloc_table().unwrap();
+        let levels = if kani::any() { 3 } else { 4 };
+        let did: u16 = kani::any_where(|d: &u16| *d >= 1 && *d <= 3);
+        let dom = s.new_domain(did, levels).unwrap();
+        let other = s.new_domain(9, 3).unwrap();
+        let (bus, devfn): (u8, u8) = (kani::any(), kani::any());
+        let (bus2, devfn2): (u8, u8) = (kani::any(), kani::any());
+        if kani::any() {
+            let _ = s.install_vtd_context(root, bus2, devfn2, &other);
+        }
+        let before = s.vtd_context(root, bus, devfn);
+        let other_before = s.vtd_context(root, bus2, devfn2);
+        match s.install_vtd_context(root, bus, devfn, &dom) {
+            Err(_) => {
+                assert!(s.vtd_context(root, bus, devfn) == before);
+                assert!(s.vtd_context(root, bus2, devfn2) == other_before);
+            }
+            Ok(()) => {
+                assert!(before.is_none());
+                assert!(s.vtd_context(root, bus, devfn) == Some((dom.root, did)));
+                let ctx = s.mem.read(root, bus as usize * 2) & PTE_ADDR_MASK;
+                assert!(s.ledger.owner(ctx >> 12) == Some(DID_IOMMU));
+                assert!(s.mem.last == (ctx, devfn as usize * 2));
+                if (bus2, devfn2) != (bus, devfn) {
+                    assert!(s.vtd_context(root, bus2, devfn2) == other_before);
+                }
+                s.clear_vtd_context(root, bus, devfn);
+                assert!(s.vtd_context(root, bus, devfn).is_none());
+            }
+        }
+    }
+
+    /// @proves_module:iommu
+    /// IO-3 revocation order (production `revoke_after`, used by `hw::unmap`):
+    /// the invalidation runs only after the leaf PTE is gone and while the
+    /// owner still holds the grant; the grant is released iff the invalidation
+    /// completed; on failure the frame stays owned by the revoking domain, so
+    /// no other domain can be granted it while a stale IOTLB entry may exist.
+    /// A foreign domain never triggers an invalidation or a release.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_revoke_releases_only_after_invalidation() {
+        let mut s = model_space::<8>(8);
+        let fmt = if kani::any() {
+            PteFormat::Vtd
+        } else {
+            PteFormat::AmdV1
+        };
+        let a = s.new_domain_fmt(1, 3, fmt).unwrap();
+        let b = s.new_domain_fmt(2, 3, fmt).unwrap();
+        let frame: u64 = kani::any();
+        kani::assume(s.map(&a, frame, kani::any()).is_ok());
+        let mut foreign_called = false;
+        assert!(!s.revoke_after(&b, frame, |_| {
+            foreign_called = true;
+            true
+        }));
+        assert!(!foreign_called);
+        let ok: bool = kani::any();
+        let mut called = false;
+        let r = s.revoke_after(&a, frame, |sp| {
+            assert!(sp.translate(&a, frame).is_none());
+            assert!(sp.ledger.owner(frame >> 12) == Some(a.did));
+            called = true;
+            ok
+        });
+        assert!(called);
+        assert!(s.translate(&a, frame).is_none());
+        assert!(r == ok);
+        if ok {
+            assert!(s.ledger.owner(frame >> 12).is_none());
+        } else {
+            assert!(s.ledger.owner(frame >> 12) == Some(a.did));
+            assert!(s.map(&b, frame, kani::any()).is_err());
+            // Retry after a failed invalidation: the PTE is already gone, so
+            // only `release` (which refuses while translated) completes it.
+            assert!(s.release(&a, frame));
+            assert!(s.ledger.owner(frame >> 12).is_none());
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Ev {
+        None,
+        Arm,
+        Push(u64),
+        Wait,
+        Ring,
+        Poll(InvPoll),
+    }
+
+    struct ModelQueue {
+        log: [Ev; 10],
+        n: usize,
+    }
+
+    impl ModelQueue {
+        fn rec(&mut self, e: Ev) {
+            assert!(self.n < self.log.len());
+            self.log[self.n] = e;
+            self.n += 1;
+        }
+    }
+
+    impl InvQueue for ModelQueue {
+        fn arm(&mut self) {
+            self.rec(Ev::Arm);
+        }
+        fn push(&mut self, d: u64) -> Result<(), &'static str> {
+            self.rec(Ev::Push(d));
+            if kani::any() { Ok(()) } else { Err("full") }
+        }
+        fn push_wait(&mut self) -> Result<(), &'static str> {
+            self.rec(Ev::Wait);
+            if kani::any() { Ok(()) } else { Err("full") }
+        }
+        fn ring(&mut self) {
+            self.rec(Ev::Ring);
+        }
+        fn poll(&mut self) -> InvPoll {
+            let p = match kani::any::<u8>() % 3 {
+                0 => InvPoll::Pending,
+                1 => InvPoll::Done,
+                _ => InvPoll::Error,
+            };
+            self.rec(Ev::Poll(p));
+            p
+        }
+    }
+
+    /// @proves_module:iommu
+    /// IO-3 invalidation-wait ordering (production `inv_sync`, the core of
+    /// `hw::qi_submit` (VT-d QI) and `hw::amd_sync`/`flush_with` (AMD-Vi)):
+    /// `Ok` only if the trace is exactly arm, every descriptor in order, the
+    /// wait descriptor, the doorbell, then polls ending in the first `Done`
+    /// with no error before it. The status is armed before the wait is
+    /// queued and nothing is polled before the doorbell; any error poll,
+    /// push failure or timeout is `Err`.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_inv_sync_wait_ordering() {
+        let descs = [kani::any::<u64>(), kani::any::<u64>()];
+        let nd: usize = kani::any_where(|n: &usize| *n <= 2);
+        let mut q = ModelQueue {
+            log: [Ev::None; 10],
+            n: 0,
+        };
+        let spins = 3;
+        let r = inv_sync(&mut q, &descs[..nd], spins);
+        assert!(q.log[0] == Ev::Arm);
+        let mut k = 1;
+        while k < q.n {
+            if let Ev::Poll(_) = q.log[k] {
+                assert!(k >= nd + 3 && q.log[nd + 2] == Ev::Ring);
+            }
+            k += 1;
+        }
+        if r.is_ok() {
+            let mut i = 0;
+            while i < nd {
+                assert!(q.log[1 + i] == Ev::Push(descs[i]));
+                i += 1;
+            }
+            assert!(q.log[1 + nd] == Ev::Wait);
+            assert!(q.log[2 + nd] == Ev::Ring);
+            assert!(q.log[q.n - 1] == Ev::Poll(InvPoll::Done));
+            let mut j = 3 + nd;
+            while j < q.n - 1 {
+                assert!(q.log[j] == Ev::Poll(InvPoll::Pending));
+                j += 1;
+            }
+        }
+        let mut j = 0;
+        while j < q.n {
+            if q.log[j] == Ev::Poll(InvPoll::Error) {
+                assert!(r.is_err());
+            }
+            j += 1;
+        }
     }
 }
