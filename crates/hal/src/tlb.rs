@@ -721,95 +721,11 @@ pub fn pinned_usercopy<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Local flush primitives available on this CPU.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct FlushCaps {
-    /// CPUID.07H:EBX[10].
-    pub invpcid: bool,
-    /// CR4.PCIDE (bit 17).
-    pub pcide: bool,
-}
-
-/// One local TLB invalidation instruction.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FlushOp {
-    /// `invlpg`: `va` in the current PCID, plus a global entry for `va`.
-    Invlpg(u64),
-    /// INVPCID type 0: non-global `va` in `pcid`.
-    InvpcidAddr { pcid: u16, va: u64 },
-    /// INVPCID type 1: every non-global entry of `pcid`.
-    InvpcidCtx(u16),
-    /// INVPCID type 2: everything, globals included.
-    InvpcidAll,
-    /// INVPCID type 3: every non-global entry of every PCID.
-    InvpcidAllNonGlobal,
-    /// `mov cr3, cr3` (bit 63 clear): non-global entries of the current PCID.
-    Cr3Reload,
-    /// CR4.PGE toggle: everything, every PCID.
-    Cr4PgeToggle,
-}
-
-/// KPTI pairs: the user PCID is the kernel PCID with this bit set (Linux's
-/// convention), so a CPU always knows the partner of its current PCID.
-pub const KPTI_USER_PCID_BIT: u16 = 1 << 11;
-const PCID_MAX: u16 = 0xfff;
-
-fn canonical(va: u64) -> bool {
-    (((va as i64) << 16) >> 16) as u64 == va
-}
-
-/// Invalidate non-global `va` in `pcid` (`current` is the PCID in CR3).
-/// Never emits an instruction that would #GP on `c`; over-flushes instead.
-pub fn plan_addr(c: FlushCaps, pcid: u16, va: u64, current: u16) -> FlushOp {
-    if !c.pcide || pcid == current {
-        FlushOp::Invlpg(va)
-    } else if c.invpcid && pcid <= PCID_MAX && canonical(va) {
-        FlushOp::InvpcidAddr { pcid, va }
-    } else {
-        FlushOp::Cr4PgeToggle
-    }
-}
-
-/// Invalidate every non-global entry of `pcid`.
-pub fn plan_ctx(c: FlushCaps, pcid: u16, current: u16) -> FlushOp {
-    if !c.pcide {
-        FlushOp::Cr3Reload
-    } else if c.invpcid && pcid <= PCID_MAX {
-        FlushOp::InvpcidCtx(pcid)
-    } else if pcid == current {
-        FlushOp::Cr3Reload
-    } else {
-        FlushOp::Cr4PgeToggle
-    }
-}
-
-/// Invalidate every non-global entry of every PCID (all user mappings).
-pub fn plan_all_nonglobal(c: FlushCaps) -> FlushOp {
-    if c.invpcid {
-        FlushOp::InvpcidAllNonGlobal
-    } else if c.pcide {
-        FlushOp::Cr4PgeToggle
-    } else {
-        FlushOp::Cr3Reload
-    }
-}
-
-/// Invalidate everything, globals and every PCID (the shootdown responder).
-pub fn plan_all(c: FlushCaps) -> FlushOp {
-    if c.invpcid {
-        FlushOp::InvpcidAll
-    } else {
-        FlushOp::Cr4PgeToggle
-    }
-}
-
-/// Initiator's local flush of `va`: the current PCID and its KPTI partner.
-pub fn plan_local_dual(c: FlushCaps, va: u64, current: u16) -> [FlushOp; 2] {
-    [
-        plan_addr(c, current, va, current),
-        plan_addr(c, current ^ KPTI_USER_PCID_BIT, va, current),
-    ]
-}
+// Flush selection (`FlushCaps`, `FlushOp`, `plan_*`, `canonical`): Verus-verified
+// in `tlb_plan`, re-exported here unchanged.
+pub use crate::tlb_plan::*;
+#[cfg(any(test, kani))]
+use crate::tlb_plan::canonical;
 
 /// The ops of [`plan_local_dual`] that actually run: an op equal to the
 /// first (both `Invlpg(va)` without PCIDs) is dropped, and a full flush
