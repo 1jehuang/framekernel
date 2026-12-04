@@ -1310,21 +1310,9 @@ mod x86_64 {
             let s = mm::alloc_frame_charged().ok()?;
             let s_addr = s.addr();
             core::mem::forget(s);
-            // SAFETY: `s_addr` is a fresh exclusively owned frame; `root` and
-            // `t` are live PML4 frames (read only). All are direct-mapped.
-            unsafe {
-                let dst = crate::phys::ptr::<u64>(s_addr);
-                let tp = crate::phys::ptr::<u64>(t) as *const u64;
-                let rp = crate::phys::ptr::<u64>(root) as *const u64;
-                for i in 0..512 {
-                    let e = if i < crate::phys::KERNEL_HALF_SLOT {
-                        rp.add(i).read_volatile()
-                    } else {
-                        tp.add(i).read_volatile()
-                    };
-                    dst.add(i).write_volatile(e);
-                }
-            }
+            // `s_addr` is a fresh exclusively owned frame; `root` and `t` are
+            // live PML4 frames (read only). Kani: `proves_fill_shadow`.
+            walk::fill_shadow_in(&mut ActiveTables, s_addr, root, t);
             Some(s_addr)
         }
 
@@ -1882,6 +1870,52 @@ pub fn retire_stale(leaf: StaleLeaf, ack: &FlushAck) -> Option<Unmapped> {
 }
 
 #[cfg(kani)]
+mod shadow_copy_proofs {
+    use super::walk::{TableMemory, fill_shadow_in};
+    use crate::phys::KERNEL_HALF_SLOT;
+
+    /// Three PML4 frames: shadow 0x1000, process root 0x2000, template 0x3000.
+    struct Three {
+        t: [[u64; 512]; 3],
+    }
+    impl TableMemory for Three {
+        fn read(&self, table: u64, index: usize) -> u64 {
+            assert!(index < 512);
+            self.t[(table / 0x1000 - 1) as usize][index]
+        }
+        fn write(&mut self, table: u64, index: usize, entry: u64) {
+            assert!(table == 0x1000 && index < 512);
+            self.t[0][index] = entry;
+        }
+        fn alloc_table(&mut self) -> Option<u64> {
+            None
+        }
+    }
+
+    /// `new_shadow`'s copy: every shadow slot equals the process root's in
+    /// the user half and the template's in the kernel half (so no kernel
+    /// mapping outside the template reaches the shadow), only the shadow is
+    /// written, and every access is in bounds.
+    /// @proves_module:paging
+    #[kani::proof]
+    #[kani::unwind(513)]
+    fn proves_fill_shadow() {
+        let mut m = Three { t: kani::any() };
+        let before = m.t;
+        fill_shadow_in(&mut m, 0x1000, 0x2000, 0x3000);
+        let k: usize = kani::any();
+        kani::assume(k < 512);
+        let want = if k < KERNEL_HALF_SLOT {
+            before[1][k]
+        } else {
+            before[2][k]
+        };
+        assert!(m.t[0][k] == want);
+        assert!(m.t[1][k] == before[1][k] && m.t[2][k] == before[2][k]);
+    }
+}
+
+#[cfg(kani)]
 mod stale_proofs {
     /// A stale leaf is reclaimed only after an acknowledged shootdown of its
     /// own root that began after the clear; any other ack leaks it.
@@ -2124,6 +2158,23 @@ pub(crate) mod walk {
         unmap_4k_entry_in,
     };
     use super::*;
+
+    /// Fill the KPTI shadow PML4 `dst`: user-half slots (`< KERNEL_HALF_SLOT`)
+    /// from the process root `root`, kernel-half slots from the KPTI template
+    /// `tmpl` (which maps only the entry allowlist).
+    pub(crate) fn fill_shadow_in<M: TableMemory>(m: &mut M, dst: u64, root: u64, tmpl: u64) {
+        let mut i = 0;
+        while i < 512 {
+            let src = if i < crate::phys::KERNEL_HALF_SLOT {
+                root
+            } else {
+                tmpl
+            };
+            let e = m.read(src, i);
+            m.write(dst, i, e);
+            i += 1;
+        }
+    }
 
     /// Allocate any missing intermediate tables (user-accessible) down to the
     /// page table covering `vaddr`, so a later leaf install there cannot fail.
