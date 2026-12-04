@@ -105,3 +105,9 @@ kernel ...`).
    door cannot hand out a replayed stream by construction.
 
 Naming: Lean `sidedoor_snapshot_O1` is the Kani harness `sidedoor_snapshot_o1` (Rust snake case).
+
+## Lean link
+
+`docs/LEAN-RUST-LINK.md`: parts of this module are extracted to Lean and the Tenancy
+theorems are instantiated with them (`~/form-lang/FormLang/RustLink.lean`). Gate:
+`scripts/verify-lean-link.sh`.
