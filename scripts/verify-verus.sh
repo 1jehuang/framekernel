@@ -55,6 +55,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    if top - p > 4096 - slot {|    if false {|KPTI maps an entry stack page that misses the frame or slot block"
+  "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    let p = low \& !OFF;|    let p = top \& !OFF;|KPTI entry stack page misses the interrupt frame below top"
   "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|used > max - n {|used > max {|charge accepts used + n beyond max (quota bypass)"
   "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|    if n > used {|    if n > used + 1 {|refund drives usage below zero"
   "crates/kernel/verus/mount_path.rs|crates/kernel/src/mount_path.rs|path[prefix.len()] == b'/'|path[prefix.len()] != 0|is_under accepts a sibling sharing a name prefix (/a vs /ab)"

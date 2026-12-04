@@ -1189,8 +1189,16 @@ mod x86_64 {
             let sec =
                 |n: &[u8]| crate::highhalf::section(n).is_some_and(|(s, l)| in_span(va, s, l));
             let mut top = false;
-            crate::trap::x86_64::entry_stack_tops(|t| top |= in_span(va, t - PAGE_SIZE, PAGE_SIZE));
+            crate::trap::x86_64::entry_stack_tops(|t| {
+                top |= stack_page(t).is_some_and(|p| in_span(va, p, PAGE_SIZE));
+            });
             sec(b".kentry") || sec(b".kdata") || top
+        }
+
+        /// The one page of an entry stack the shadow maps (Verus, KP-1:
+        /// holds the interrupt frame below `top` and the slot block above).
+        fn stack_page(top: u64) -> Option<u64> {
+            crate::kpti_plan::stack_top_page(top, crate::trap::x86_64::KPTI_SLOT_BYTES)
         }
 
         /// Visit the VA of every present leaf (any size counted per 4 KiB
@@ -1254,7 +1262,8 @@ mod x86_64 {
             n += map_span(t, data.0, data.1, PageFlags::KERNEL_RW)?;
             let mut err = None;
             crate::trap::x86_64::entry_stack_tops(|top| {
-                match map_span(t, top - PAGE_SIZE, PAGE_SIZE, PageFlags::KERNEL_RW) {
+                let span = stack_page(top).ok_or("KPTI entry frame straddles a page");
+                match span.and_then(|p| map_span(t, p, PAGE_SIZE, PageFlags::KERNEL_RW)) {
                     Ok(k) => n += k,
                     Err(e) => err = Some(e),
                 }
@@ -1339,6 +1348,9 @@ mod x86_64 {
                 let mut top_ok = true;
                 crate::trap::x86_64::entry_stack_tops(|top| {
                     top_ok &= walk::translate_in(&m, shadow, top - 8).is_some();
+                    // KP-1: only the top page; the next page down (deeper
+                    // kernel stack) stays out of user page tables.
+                    top_ok &= walk::translate_in(&m, shadow, ((top - 8) & !0xfff) - 8).is_none();
                 });
                 // Allowlist: every present kernel-half leaf of the shadow is
                 // an entry text/data page or an entry stack top, and the

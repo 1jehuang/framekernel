@@ -105,3 +105,45 @@ pub fn span_bounds(start: u64, len: u64) -> Option<(u64, u64)> {
     }
     Some((first, end))
 }
+
+/// Bytes below a TSS stack top that run under the user CR3 before an entry
+/// stub switches to the kernel root (hardware frame with error code: 48
+/// bytes, plus the stub's own pushes), with margin.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const ENTRY_FRAME_MAX: u64 = 256;
+
+/// The single page of an entry stack (RSP0 / #DF IST / NMI IST `top`) that
+/// the shadow root must map: it holds the interrupt frame below `top`
+/// (`[top - ENTRY_FRAME_MAX, top)`) and the KPTI slot block above it
+/// (`[top, top + slot)`). `None` when they straddle a page boundary (the
+/// stack layout is then wrong and the template build fails).
+///
+/// Proved (Verus): the result is one page base and that page contains both
+/// ranges. KP-1 then maps exactly that one page per stack: the previous
+/// span `[top - 4096, 4096)` with `top = end - 32` overlapped two pages and
+/// exposed 8 KiB of every kernel entry stack in every user address space.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        match r {
+            Some(p) => aligned(p) && top >= ENTRY_FRAME_MAX
+                && p <= top - ENTRY_FRAME_MAX
+                && (top as int) + (slot as int) <= (p as int) + 4096,
+            None => true,
+        },
+))]
+pub fn stack_top_page(top: u64, slot: u64) -> Option<u64> {
+    if top < ENTRY_FRAME_MAX || slot > 4096 {
+        return None;
+    }
+    let low = top - ENTRY_FRAME_MAX;
+    let p = low & !OFF;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(!OFF == !0xfffu64);
+        lemma_round_down(low);
+    }
+    if top - p > 4096 - slot {
+        return None;
+    }
+    Some(p)
+}
