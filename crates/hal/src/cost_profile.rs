@@ -6,7 +6,8 @@
 //! `predicted = proved op counts x CostProfile`, in picoseconds
 //! ([`predicted_ps`]).
 //!
-//! Profiles: `qemu_kvm` was calibrated by [`calibrate`] under QEMU/KVM. `c7i`, `c8i`, `c7a`, `c8a` hold first estimates and are marked
+//! Profiles: `qemu_kvm` holds QEMU/KVM boot medians but stays uncalibrated
+//! (hybrid, unpinned dev host). `c7i`, `c8i`, `c7a`, `c8a` hold first estimates and are marked
 //! UNCALIBRATED (`calibrated: false`) until a metal boot replaces them. At
 //! boot, [`calibrate`] measures every op with the TSC and the kernel logs
 //! the drift against the profile picked by [`detect`]. A ratio above 2x in
@@ -79,11 +80,17 @@ const fn ps(n: u64) -> Option<u64> {
 }
 
 /// QEMU/KVM (`scripts/run-qemu.sh`: `-accel kvm -cpu host`, 2 vCPUs).
-/// Calibrated from the boot `[cost-profile]` lines (2026-12-04). INVPCID,
+/// Values are boot `[cost-profile]` medians (2026-12-04). INVPCID and
 /// INVLPGB are not exposed to this guest and the default boot has no IOMMU.
+/// Marked UNCALIBRATED on purpose: the guest is unpinned and the dev host is
+/// a hybrid CPU (Core Ultra, P + E cores). Rounds within one boot agree
+/// within 1.3x, but whole boots differ by up to 6x (copy 6 vs 33 ps/byte,
+/// INVLPG 60 vs 139 ns) depending on which core type the vCPU landed on.
+/// That is a real hardware difference, not noise, so it is not a drift
+/// finding.
 pub const QEMU_KVM: CostProfile = CostProfile {
     name: "qemu_kvm",
-    calibrated: true,
+    calibrated: false,
     ps: [
         ns(140),
         ns(90),
@@ -298,6 +305,74 @@ pub const fn drift_finding(measured: Option<u64>, profiled: Option<u64>) -> Opti
 
 /// Measured latencies of every op on this CPU, picoseconds.
 pub type Measured = [Option<u64>; NOP];
+
+/// Spread of one op across independent calibration rounds, picoseconds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Spread {
+    pub min: u64,
+    pub median: u64,
+    pub max: u64,
+}
+
+impl Spread {
+    /// `max * 100 / min`: 100 means every round agreed.
+    pub const fn spread_x100(&self) -> u64 {
+        if self.min == 0 { 0 } else { (self.max as u128 * 100 / self.min as u128) as u64 }
+    }
+}
+
+/// Calibration rounds used at boot.
+pub const ROUNDS: usize = 5;
+
+/// Per-op min/median/max over `rounds`. An op is `None` unless every
+/// round measured it (an op present in only some rounds is not trusted).
+pub fn summarize(rounds: &[Measured]) -> [Option<Spread>; NOP] {
+    let mut out = [None; NOP];
+    if rounds.is_empty() || rounds.len() > 16 {
+        return out;
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut v = [0u64; 16];
+        let mut n = 0;
+        for r in rounds {
+            match r[i] {
+                Some(x) => {
+                    v[n] = x;
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        if n != rounds.len() {
+            continue;
+        }
+        let v = &mut v[..n];
+        v.sort_unstable();
+        *slot = Some(Spread { min: v[0], median: v[n / 2], max: v[n - 1] });
+    }
+    out
+}
+
+/// Noise-robust drift: a finding only when the median drifts over 2x AND
+/// every round lies beyond 2x on the same side (min above 2x, or max below
+/// 0.5x). An outlier round (host preemption, frequency dip) therefore
+/// cannot raise a finding. Returns the median's `ratio_x100`.
+pub const fn robust_drift_finding(s: Option<Spread>, profiled: Option<u64>) -> Option<u64> {
+    let Some(s) = s else { return None };
+    let Some(r) = drift_finding(Some(s.median), profiled) else { return None };
+    let Some(p) = profiled else { return None };
+    let p = p as u128;
+    if (s.min as u128) * 100 > p * 200 || (s.max as u128) * 100 < p * 50 { Some(r) } else { None }
+}
+
+/// [`calibrate`] run [`ROUNDS`] times and [`summarize`]d.
+pub fn calibrate_robust() -> [Option<Spread>; NOP] {
+    let mut r = [[None; NOP]; ROUNDS];
+    for m in r.iter_mut() {
+        *m = calibrate();
+    }
+    summarize(&r)
+}
 
 /// Boot microbenchmark: TSC-time every [`Op`] on the calling CPU (minimum
 /// over repetitions, so preemption and cold misses do not inflate it).
@@ -527,6 +602,35 @@ mod tests {
     }
 
     #[test]
+    fn summarize_takes_median_and_spread_and_drops_partial_ops() {
+        let mut r = [[None; NOP]; 5];
+        for (k, v) in [50u64, 10, 40, 30, 20].iter().enumerate() {
+            r[k][0] = Some(*v);
+            r[k][1] = if k == 2 { None } else { Some(1) };
+        }
+        let s = summarize(&r);
+        assert_eq!(s[0], Some(Spread { min: 10, median: 30, max: 50 }));
+        assert_eq!(s[0].unwrap().spread_x100(), 500);
+        assert_eq!(s[1], None);
+        assert_eq!(s[2], None);
+    }
+
+    #[test]
+    fn robust_drift_ignores_one_outlier_round() {
+        let sp = |min, median, max| Some(Spread { min, median, max });
+        // Median drifted but one round agrees with the profile: not a finding.
+        assert_eq!(robust_drift_finding(sp(150, 300, 400), Some(100)), None);
+        assert_eq!(robust_drift_finding(sp(10, 30, 60), Some(100)), None);
+        // Every round beyond 2x: finding, reported at the median.
+        assert_eq!(robust_drift_finding(sp(250, 300, 900), Some(100)), Some(300));
+        assert_eq!(robust_drift_finding(sp(10, 20, 40), Some(100)), Some(20));
+        // One wild round cannot raise a finding when the median is in range.
+        assert_eq!(robust_drift_finding(sp(90, 110, 10_000), Some(100)), None);
+        assert_eq!(robust_drift_finding(None, Some(100)), None);
+        assert_eq!(robust_drift_finding(sp(300, 300, 300), None), None);
+    }
+
+    #[test]
     fn profiles_detected_and_amd_only_invlpgb() {
         assert_eq!(profile_for(true, false, 6, 0x8f).unwrap().name, "qemu_kvm");
         assert_eq!(profile_for(false, false, 6, 0x8f).unwrap().name, "c7i");
@@ -537,7 +641,7 @@ mod tests {
         for p in PROFILES {
             let amd = p.name.ends_with('a');
             assert_eq!(p.ps[Op::Invlpgb as usize].is_some(), amd, "{}", p.name);
-            assert_eq!(p.calibrated, p.name == "qemu_kvm", "{}", p.name);
+            assert!(!p.calibrated, "{}: no profile is metal-calibrated yet", p.name);
         }
     }
 }

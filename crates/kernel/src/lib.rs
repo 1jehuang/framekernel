@@ -2864,35 +2864,30 @@ fn preempt_self(cur: &hal::syscall::UserRegs) -> Option<(hal::syscall::UserRegs,
 /// the cheapest remote-flush strategy per profile.
 fn cost_profile_report() {
     use hal::cost_profile as cp;
-    let m = cp::calibrate();
+    let m = cp::calibrate_robust();
     let prof = cp::detect();
     let name = prof.map_or("unknown", |p| p.name);
-    let cal = prof.map_or("-", |p| {
-        if p.calibrated {
-            "calibrated"
-        } else {
-            "UNCALIBRATED"
-        }
-    });
+    let cal = prof.map_or("-", |p| if p.calibrated { "calibrated" } else { "UNCALIBRATED" });
     let mut findings = 0;
     for i in 0..cp::NOP {
         let want = prof.and_then(|p| p.ps[i]);
-        let drift = cp::drift_finding(m[i], want);
+        let drift = cp::robust_drift_finding(m[i], want);
+        // Drift against an UNCALIBRATED profile is advisory, not a finding.
+        let drift = drift.filter(|_| prof.is_some_and(|p| p.calibrated));
         findings += usize::from(drift.is_some());
         kprintln!(
-            "[cost-profile] {} measured_ps={} profile_ps={}{}",
+            "[cost-profile] {} {} profile_ps={}{}",
             cp::OP_NAMES[i],
-            m[i].map_or(alloc::string::String::from("n/a"), |v| alloc::format!(
-                "{v}"
+            m[i].map_or(String::from("measured_ps=n/a"), |s| alloc::format!(
+                "median_ps={} min_ps={} max_ps={} spread={}.{:02}x",
+                s.median,
+                s.min,
+                s.max,
+                s.spread_x100() / 100,
+                s.spread_x100() % 100
             )),
-            want.map_or(alloc::string::String::from("n/a"), |v| alloc::format!(
-                "{v}"
-            )),
-            drift.map_or(alloc::string::String::new(), |r| alloc::format!(
-                " FINDING drift={}.{:02}x",
-                r / 100,
-                r % 100
-            )),
+            want.map_or(String::from("n/a"), |v| alloc::format!("{v}")),
+            drift.map_or(String::new(), |r| alloc::format!(" FINDING drift={}.{:02}x", r / 100, r % 100)),
         );
     }
     for p in cp::PROFILES {
