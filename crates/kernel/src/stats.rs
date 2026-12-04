@@ -288,6 +288,11 @@ static SCHED_BASE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Clear all counters at the start of a workload.
 pub fn reset() {
+    // `cost` feature: count HAL work per op for every workload
+    // (scripts/waste-report.sh, scripts/cost-budget.sh).
+    #[cfg(feature = "cost")]
+    hal::cost::set_enabled(true);
+    hal::cost::reset();
     for a in SYS_COUNT.iter().chain(SYS_CYC.iter()) {
         a.store(0, Relaxed);
     }
@@ -413,6 +418,7 @@ pub fn report(tag: &str, total: u64) {
             tl.push_str(&alloc::format!(" {}=n{}/cyc{}/avg{}", name, n, c, c / n));
         }
     }
+    report_cost(tag);
     let (rn, rc) = (d(TLB_CYC_N - 2), d(TLB_CYC_N - 1));
     hal::kprintln!(
         "[acct]   tlb_cycles{} resp=n{}/cyc{}/avg{}",
@@ -496,11 +502,7 @@ fn record(tag: &str, f: [u64; REC_FIELDS - 3]) {
 
 fn median(v: &mut [u64]) -> u64 {
     v.sort_unstable();
-    if v.is_empty() {
-        0
-    } else {
-        v[v.len() / 2]
-    }
+    if v.is_empty() { 0 } else { v[v.len() / 2] }
 }
 
 /// Re-print every run of consecutive same-tag workload samples as one line:
@@ -606,4 +608,45 @@ pub fn print_verdicts() {
         g(Verdict::EnaInternetHttp) > 0,
         id,
     );
+}
+
+/// One `[cost]` line per op that ran during the workload: invocations,
+/// exclusive ticks (retired instructions under `-icount`), and every nonzero
+/// HAL cost counter (`hal::cost::NAMES`). Parsed by `scripts/waste-report.py`.
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+fn report_cost(tag: &str) {
+    if !hal::cost::enabled() {
+        return;
+    }
+    for op in 0..hal::cost::NOPS {
+        let n = hal::cost::calls(op);
+        let r = hal::cost::row(op);
+        if n == 0 && r.iter().all(|&v| v == 0) {
+            continue;
+        }
+        let mut line = alloc::string::String::new();
+        for (i, v) in r.iter().enumerate() {
+            if *v != 0 {
+                line.push_str(&alloc::format!(" {}={}", hal::cost::NAMES[i], v));
+            }
+        }
+        match hal::cost::op_name(op) {
+            Some(name) => hal::kprintln!(
+                "[cost] {} op={} n={} ticks={}{}",
+                tag,
+                name,
+                n,
+                hal::cost::ticks(op),
+                line
+            ),
+            None => hal::kprintln!(
+                "[cost] {} op=sys{} n={} ticks={}{}",
+                tag,
+                op,
+                n,
+                hal::cost::ticks(op),
+                line
+            ),
+        }
+    }
 }

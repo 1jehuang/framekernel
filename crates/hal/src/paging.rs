@@ -231,6 +231,7 @@ mod x86_64 {
     pub(super) unsafe fn write_cr3(pml4_phys: u64) {
         // Shootdown scope: mark this CPU before it can cache a user root.
         crate::tlb::note_cr3(pml4_phys & ADDR_MASK);
+        crate::cost::add(crate::cost::Cost::Cr3Switch, 1);
         // SAFETY: Caller guarantees `pml4_phys` is a valid, 4 KiB-aligned PML4 table.
         unsafe {
             asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
@@ -532,6 +533,8 @@ mod x86_64 {
         }
         fn alloc_table(&mut self) -> Option<u64> {
             let frame = mm::alloc_frame()?;
+            crate::cost::add(crate::cost::Cost::PtPageAlloc, 1);
+            crate::cost::add(crate::cost::Cost::PageZeroed, 1);
             // SAFETY: newly allocated frame is exclusively ours; zero it before linking.
             unsafe {
                 core::ptr::write_bytes(crate::phys::ptr::<u8>(frame.addr()), 0, PAGE_SIZE as usize)
@@ -1100,6 +1103,7 @@ mod x86_64 {
             let src = crate::phys::ptr::<u64>(cur_pml4) as *const u64;
             let dst = crate::phys::ptr::<u64>(new_frame.addr());
             core::ptr::write_bytes(dst, 0, 512);
+            crate::cost::add(crate::cost::Cost::PageZeroed, 1);
             // Share the kernel-half direct map (slots 256..511) and slot 0,
             // which is empty once the kernel runs from the kernel half (only
             // the legacy BIOS entry still keeps a low identity map there).

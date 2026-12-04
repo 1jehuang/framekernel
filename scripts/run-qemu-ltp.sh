@@ -36,7 +36,9 @@ if [[ -z "${LTP_FULL_BOOT:-}" ]]; then
 fi
 tar --format=ustar -C "$RUSTC_ROOTFS_STAGE" -cf "$RUSTC_ROOTFS_ARCHIVE" bin lib64 usr workspace
 
-rustup run stable cargo build --release -p boot-uefi --target x86_64-unknown-uefi
+# RK_COST=1 / RK_ACCEL: see run-qemu-rustc.sh and scripts/cost-run.sh.
+rustup run stable cargo build ${RK_COST:+--features cost} --release -p boot-uefi --target x86_64-unknown-uefi
+read -r -a accel <<< "${RK_ACCEL:--enable-kvm -cpu host}"
 ESP="$RUN_DIR/esp"
 mkdir -p "$ESP/EFI/BOOT"
 cp "$ROOT/target/x86_64-unknown-uefi/release/boot-uefi.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
@@ -52,7 +54,7 @@ set +e
 : > "$SERIAL_LOG"
 "$STALL_RUN" "${QEMU_STALL_SECS:-180}" "$SERIAL_LOG" \
 timeout "${QEMU_TIMEOUT_SECONDS:-300}" qemu-system-x86_64 \
-  -machine q35 -enable-kvm -cpu host -smp "${LTP_SMP:-2}" -m 6144M \
+  -machine q35 "${accel[@]}" -smp "${LTP_SMP:-2}" -m 6144M \
   -nographic -serial stdio -monitor none \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
   -drive format=raw,file=fat:rw:"$ESP" \

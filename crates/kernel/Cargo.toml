@@ -13,6 +13,8 @@ smoltcp = { version = "0.12", default-features = false, features = ["alloc", "me
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(rk_kani_long)'] }
 
 [features]
+# Count HAL work (hal::cost) per syscall/op and print [cost] lines per workload.
+cost = []
 jcode-workload = []
 # M-lazy-1: mount an indexed rootfs from its .rk-index and page files in on
 # first read (opt-in until it matches eager steady state).

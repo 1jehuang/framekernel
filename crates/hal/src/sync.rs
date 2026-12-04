@@ -24,6 +24,15 @@ pub fn contended_spin() {
     crate::tlb::service_pending();
 }
 
+/// One acquisition after `spins` failed attempts (`hal::cost` counters).
+#[inline(always)]
+pub fn lock_cost(spins: u32) {
+    crate::cost::add(crate::cost::Cost::LockAcquire, 1);
+    if spins != 0 {
+        crate::cost::add(crate::cost::Cost::LockSpin, spins as u64);
+    }
+}
+
 /// Interior-mutable storage of lock-protected data. Production: a thin
 /// `core::cell::UnsafeCell`. Model worlds substitute a cell that reports
 /// unsynchronized concurrent accesses as data races.

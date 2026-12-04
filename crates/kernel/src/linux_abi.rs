@@ -4848,6 +4848,7 @@ impl ProcessContext {
     }
 
     fn sys_execve(&mut self, path_ptr: u64) -> i64 {
+        let _cost = hal::cost::scope(hal::cost::OP_EXEC);
         let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
@@ -6289,9 +6290,7 @@ fn alloc_frame_reclaim() -> Result<mm::PhysFrame, mm::ChargeErr> {
 
 /// [`alloc_frame_reclaim`] for callers already holding the cache lock:
 /// sweeps through `cache` instead of re-locking the (non-reentrant) spinlock.
-fn alloc_frame_reclaim_locked(
-    cache: &mut SharedRoPages,
-) -> Result<mm::PhysFrame, mm::ChargeErr> {
+fn alloc_frame_reclaim_locked(cache: &mut SharedRoPages) -> Result<mm::PhysFrame, mm::ChargeErr> {
     mm::alloc_frame_charged().or_else(|_| {
         sweep_shared_ro_locked(cache);
         mm::alloc_frame_charged()
@@ -6364,6 +6363,8 @@ pub fn take_current_process() -> Option<ProcessContext> {
 /// Demand-paging `#PF` handler registered with `hal::trap::set_page_fault_handler`.
 /// Faults in a single 4 KiB page from the matching `Vma` on first touch.
 pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
+    let _cost = hal::cost::scope(hal::cost::OP_FAULT);
+    hal::cost::add(hal::cost::Cost::PageFault, 1);
     let frame = crate::stats::enter();
     let (ok, kind) = handle_page_fault_inner(cr2, err);
     let kind = if ok || kind == crate::stats::Fault::MemcgOom {
@@ -6879,6 +6880,11 @@ fn resolve_fault(
 
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
+    let _cost = hal::cost::scope(if args.nr < hal::cost::NSYS as u64 {
+        args.nr as u16
+    } else {
+        hal::cost::OP_OTHER
+    });
     let frame = crate::stats::enter();
     let nr = args.nr;
     tasks::note_syscall_entry();

@@ -13,6 +13,10 @@ pub mod sync {
     #[inline]
     pub fn contended_spin() {}
 
+    /// No cost counters in the models.
+    #[inline]
+    pub fn lock_cost(_spins: u32) {}
+
     /// Lock-protected storage whose every guard dereference is a tracked
     /// mutable access: two guards alive at once (or an access not ordered
     /// by the lock's Acquire/Release) is reported by Loom as a data race.

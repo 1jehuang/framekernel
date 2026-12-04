@@ -378,6 +378,8 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
     if dst.is_empty() {
         return Ok(());
     }
+    crate::cost::add(crate::cost::Cost::CopyCalls, 1);
+    crate::cost::add(crate::cost::Cost::CopyInBytes, dst.len() as u64);
 
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
@@ -432,6 +434,8 @@ pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
     if src.is_empty() {
         return Ok(());
     }
+    crate::cost::add(crate::cost::Cost::CopyCalls, 1);
+    crate::cost::add(crate::cost::Cost::CopyOutBytes, src.len() as u64);
 
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {

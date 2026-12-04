@@ -1,7 +1,9 @@
 //! The kernel spinlock. Shared verbatim with `crates/modelcheck` (Loom), so
 //! everything it touches goes through `super::sync`.
 
-use super::sync::{AtomicBool, LockCell, Ordering, contended_spin, shim_const_fn, spin_loop};
+use super::sync::{
+    AtomicBool, LockCell, Ordering, contended_spin, lock_cost, shim_const_fn, spin_loop,
+};
 
 /// Simple spinlock for early single-core / SMP-safe kernel access.
 pub struct SpinLock<T> {
@@ -39,6 +41,7 @@ impl<T> SpinLock<T> {
                 contended_spin();
             }
         }
+        lock_cost(spins);
         SpinLockGuard { lock: self }
     }
 

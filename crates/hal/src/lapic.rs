@@ -145,6 +145,7 @@ mod imp {
 
     /// Send an IPI: `low` is the ICR low dword, `dest` the destination APIC ID.
     pub fn send_ipi(base: u64, dest: u32, low: u32) {
+        crate::cost::add(crate::cost::Cost::Ipi, 1);
         send_ipi_with(&mut Hw, is_x2apic(), base, dest, low)
     }
 

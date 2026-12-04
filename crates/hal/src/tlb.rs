@@ -265,6 +265,14 @@ mod hw {
 
     pub(super) fn exec(op: super::FlushOp) {
         use super::FlushOp::*;
+        crate::cost::add(
+            if matches!(op, Invlpg(_) | InvpcidAddr { .. }) {
+                crate::cost::Cost::TlbLocalPage
+            } else {
+                crate::cost::Cost::TlbLocalFull
+            },
+            1,
+        );
         match op {
             Invlpg(va) => invlpg(va),
             InvpcidAddr { pcid, va } => invpcid(0, pcid, va),
@@ -583,6 +591,14 @@ fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
     if remote {
         KIND_CYC[kind as usize].fetch_add(crate::rng::rdtsc().wrapping_sub(t0), Ordering::Relaxed);
         KIND_N[kind as usize].fetch_add(1, Ordering::Relaxed);
+        crate::cost::add(
+            if matches!(kind, Kind::Full | Kind::RootFull) {
+                crate::cost::Cost::TlbRemoteFull
+            } else {
+                crate::cost::Cost::TlbRemotePage
+            },
+            1,
+        );
         if ok {
             SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
         } else if FAILED.fetch_add(1, Ordering::Relaxed) == 0 {

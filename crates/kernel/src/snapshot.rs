@@ -38,6 +38,7 @@ pub fn freeze(
     rng: &SandboxRng,
     host_clock_ns: u64,
 ) -> TenantSnapshot {
+    let _cost = hal::cost::scope(hal::cost::OP_FREEZE);
     TenantSnapshot {
         tenant,
         vfs_snap: vfs.snapshot(),
@@ -57,6 +58,7 @@ pub fn thaw(
     host_clock_ns: u64,
     is_fork: bool,
 ) -> ThawedTenant {
+    let _cost = hal::cost::scope(hal::cost::OP_THAW);
     let mut vfs = CowVfs::new(quota_bytes);
     vfs.rollback(&snap.vfs_snap);
 
@@ -93,6 +95,7 @@ pub fn export_incremental_delta(
     base: &TenantSnapshot,
     cas: &mut SharedCasCache,
 ) -> IncrementalDelta {
+    let _cost = hal::cost::scope(hal::cost::OP_EXPORT);
     let changes = vfs.diff_since(&base.vfs_snap);
     let mut new_blobs = Vec::new();
     let mut seen_digests = BTreeSet::new();

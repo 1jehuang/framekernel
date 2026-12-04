@@ -25,6 +25,11 @@ fi
 [[ -n "${JCODE_PREBUILT:-}" && -z "${JCODE_INPUT_STAGE:-}" ]] &&
   { features=(--features jcode-workload); ram=16G; disk=3G; wall=600; }
 [[ -n "${CLANG_PROBE:-}" ]] && features+=(--features syscall-trace)
+# RK_COST=1: per-op HAL cost counters ([cost] lines, scripts/cost-run.sh).
+[[ -n "${RK_COST:-}" ]] && features+=(--features cost)
+# RK_ACCEL: QEMU accelerator args (scripts/cost-run.sh uses TCG -icount for
+# deterministic instruction counts).
+read -r -a accel <<< "${RK_ACCEL:--enable-kvm -cpu host}"
 rustup run stable cargo build "${features[@]}" --release -p boot-uefi --target x86_64-unknown-uefi
 ESP="$RUN_DIR/esp"
 mkdir -p "$ESP/EFI/BOOT"
@@ -42,7 +47,7 @@ set +e
 # Console-stall kill (600s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
 "$STALL_RUN" "${QEMU_STALL_SECS:-600}" - \
 timeout "${QEMU_TIMEOUT_SECONDS:-$wall}" qemu-system-x86_64 \
-  -machine q35 -enable-kvm -cpu host \
+  -machine q35 "${accel[@]}" \
   -smp "${RUSTC_SMP:-2}" -m "$ram" ${RUSTC_QEMU_PREALLOC:+-mem-prealloc} \
   -nographic -serial stdio -monitor none \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF" \

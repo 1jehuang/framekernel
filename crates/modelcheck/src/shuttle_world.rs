@@ -15,6 +15,10 @@ pub mod sync {
             const { std::cell::RefCell::new(None) };
     }
 
+    /// No cost counters in the models.
+    #[inline]
+    pub fn lock_cost(_spins: u32) {}
+
     #[inline]
     pub fn contended_spin() {
         CONTENDED.with(|c| {

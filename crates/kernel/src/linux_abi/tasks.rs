@@ -1140,6 +1140,7 @@ pub fn preempt_hook(regs: &UserRegs) -> Option<(UserRegs, u64)> {
 /// Fork a full copy of the caller (`fork`, `clone(SIGCHLD)`): the child gets a
 /// cloned PML4 and runs concurrently; the parent gets the child's pid.
 pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
+    let _cost = hal::cost::scope(hal::cost::OP_FORK);
     let regs = hal::syscall::current_user_regs();
     let mut g = cur_proc().lock();
     let mut s = SCHED.lock();

@@ -1180,6 +1180,7 @@ pub(crate) fn scrub_before_exposure<E>(
 
 /// Allocate one zeroed 4 KiB physical frame from the global allocator.
 pub fn alloc_frame() -> Option<PhysFrame> {
+    crate::cost::add(crate::cost::Cost::FrameAlloc, 1);
     let issued = FRAME_ALLOC.lock().alloc_frame().ok_or(());
     scrub_before_exposure(issued, 1, zero_frame).ok()
 }
@@ -1187,6 +1188,7 @@ pub fn alloc_frame() -> Option<PhysFrame> {
 /// Allocate one zeroed user-memory frame charged against the cgroup
 /// `memory.max`. The charge is dropped automatically when the frame is freed.
 pub fn alloc_frame_charged() -> Result<PhysFrame, ChargeErr> {
+    crate::cost::add(crate::cost::Cost::FrameAlloc, 1);
     let issued = FRAME_ALLOC.lock().alloc_charged();
     scrub_before_exposure(issued, 1, zero_frame)
 }
@@ -1311,6 +1313,7 @@ pub fn zero_frame(frame: &PhysFrame) {
     if !frame_write_admitted(frame) {
         return;
     }
+    crate::cost::add(crate::cost::Cost::PageZeroed, 1);
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     // SAFETY: Caller owns `frame`; under identity mapping `frame.addr` is writable RAM.
     unsafe {
@@ -1709,6 +1712,7 @@ impl LockedHeap {
 // SAFETY: LockedHeap serializes all allocations/deallocations via SpinLock.
 unsafe impl GlobalAlloc for LockedHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        crate::cost::add(crate::cost::Cost::HeapAlloc, 1);
         let mut heap = self.0.lock();
         let p = heap.alloc(layout);
         if !p.is_null() {
