@@ -7324,6 +7324,8 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     // must resume on it whatever raw CR3 switches the handler made.
     let entry_root = paging::active_pml4();
     let nr = args.nr;
+    // K-b1 audit (no-op unless built with `uaccess-ledger`).
+    hal::uaccess::ledger::begin();
     tasks::note_syscall_entry();
     if let Some(p) = cur_proc().lock().as_mut() {
         if p.wbuf.is_some() && p.syscall_observes_wbuf(&args) {
@@ -7346,6 +7348,7 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     if let Some(root) = ring3_root::fix_root(entry_root, paging::active_pml4(), gated) {
         paging::switch_pml4(root);
     }
+    hal::uaccess::ledger::end(nr);
     crate::stats::syscall(nr, crate::stats::exit(frame));
     action
 }
@@ -9128,6 +9131,8 @@ fn read_cstr_chunked(
         let k = buf.len().min(to_page).min(PATH_MAX - out.len());
         copy(at, &mut buf[..k])?;
         if let Some(z) = buf[..k].iter().position(|&b| b == 0) {
+            // K-b1 audit: bytes past the NUL were read, not consumed.
+            hal::uaccess::ledger::consumed_prefix(at, z + 1);
             out.extend_from_slice(&buf[..z]);
             return String::from_utf8(out).map_err(|_| -EINVAL);
         }

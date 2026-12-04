@@ -6,7 +6,7 @@ use crate::boot::PAGE_SIZE;
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
 use crate::paging;
 
-pub use crate::paging::pt_core::{is_valid_user_range, EFAULT, USER_MAX, USER_MIN};
+pub use crate::paging::pt_core::{EFAULT, USER_MAX, USER_MIN, is_valid_user_range};
 
 #[cfg(any(kani, target_os = "uefi", target_os = "none"))]
 use crate::paging::pt_core::fault;
@@ -242,16 +242,39 @@ fn user_page_accessible(
     root: u64,
     addr: u64,
     write: bool,
-    mut read_entry: impl FnMut(u64, usize) -> Option<u64>,
+    read_entry: impl FnMut(u64, usize) -> Option<u64>,
 ) -> bool {
+    user_page_access(root, addr, write, read_entry) != Access::Denied
+}
+
+/// Outcome of one permission walk. `CowShared`: allowed, but the level-1
+/// leaf is a fork-CoW share (logical W, hardware read-only) that a write
+/// must break first. Lets `copy_to_user` find CoW pages in the same walk
+/// that checks permissions (K-b1: one page walk per copy, not two).
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    Denied,
+    Allowed,
+    CowShared,
+}
+
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+#[inline]
+fn user_page_access(
+    root: u64,
+    addr: u64,
+    write: bool,
+    mut read_entry: impl FnMut(u64, usize) -> Option<u64>,
+) -> Access {
     if !is_valid_user_range(addr, 1) || root == 0 || root & TABLE_ADDRESS_MASK != root {
-        return false;
+        return Access::Denied;
     }
     let mut table = root;
     for shift in [39, 30, 21, 12] {
         let index = ((addr >> shift) & 0x1ff) as usize;
         let Some(entry) = read_entry(table, index) else {
-            return false;
+            return Access::Denied;
         };
         let required = paging::FLAG_PRESENT
             | paging::FLAG_USER
@@ -266,22 +289,30 @@ fn user_page_accessible(
             && !(cow_ok
                 && entry & (required & !paging::FLAG_WRITABLE) == required & !paging::FLAG_WRITABLE)
         {
-            return false;
+            return Access::Denied;
         }
         // At level 1 bit 7 is PAT, not a huge-page marker.
         if shift == 12 {
-            return true;
+            return if entry & required == required {
+                Access::Allowed
+            } else {
+                Access::CowShared
+            };
         }
         if entry & paging::FLAG_HUGE != 0 {
             // PS is reserved at PML4 level. Only 1 GiB and 2 MiB leaves stop early.
-            return shift == 30 || shift == 21;
+            return if shift == 30 || shift == 21 {
+                Access::Allowed
+            } else {
+                Access::Denied
+            };
         }
         table = entry & TABLE_ADDRESS_MASK;
         if table == 0 {
-            return false;
+            return Access::Denied;
         }
     }
-    false
+    Access::Denied
 }
 
 /// Adapts a per-page permission closure to the Verus-proved
@@ -326,19 +357,41 @@ fn copy_checked(
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+#[inline(always)]
+fn active_entry(table: u64, index: usize) -> Option<u64> {
+    // SAFETY: CR3 and the present non-leaf entries are kernel-owned valid
+    // identity-mapped page tables under the current HAL contract. The
+    // walker bounds index below 512. No concurrent table reclamation is
+    // permitted during usercopy. Proving/enforcing that ownership and
+    // synchronization contract remains a separate P0 obligation.
+    Some(unsafe {
+        core::ptr::read_volatile((crate::phys::ptr::<u64>(table) as *const u64).add(index))
+    })
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 fn active_page_accessible(write: bool) -> impl FnMut(u64) -> bool {
     let root = paging::active_pml4();
-    move |page| {
-        user_page_accessible(root, page, write, |table, index| {
-            // SAFETY: CR3 and the present non-leaf entries are kernel-owned valid
-            // identity-mapped page tables under the current HAL contract. The
-            // walker bounds index below 512. No concurrent table reclamation is
-            // permitted during usercopy. Proving/enforcing that ownership and
-            // synchronization contract remains a separate P0 obligation.
-            Some(unsafe {
-                core::ptr::read_volatile((crate::phys::ptr::<u64>(table) as *const u64).add(index))
-            })
-        })
+    move |page| user_page_accessible(root, page, write, active_entry)
+}
+
+/// `copy_to_user`'s first-pass page check: deny (and remember) the first
+/// fork-CoW share so it is broken outside the usercopy pin. Exactly
+/// [`user_page_accessible`] otherwise (same walk).
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+#[inline(always)]
+fn write_check_stop_at_cow<'a>(
+    root: u64,
+    cow_at: &'a mut Option<u64>,
+    mut read_entry: impl FnMut(u64, usize) -> Option<u64> + 'a,
+) -> impl FnMut(u64) -> bool + 'a {
+    move |page| match user_page_access(root, page, true, &mut read_entry) {
+        Access::Allowed => true,
+        Access::CowShared => {
+            *cow_at = Some(page);
+            false
+        }
+        Access::Denied => false,
     }
 }
 
@@ -359,7 +412,7 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
         let len = dst.len();
         // Usercopy pin: no TLB shootdown can complete (and so no frame or
         // page table can be released) while this walk + copy runs.
-        crate::tlb::pinned_usercopy(|| {
+        let r = crate::tlb::pinned_usercopy(|| {
             copy_checked(user_ptr, len, active_page_accessible(false), || {
                 // SAFETY: copy_checked runs this only after every source page passed
                 // the user/read permission walk. `dst` is an exclusively borrowed
@@ -367,7 +420,14 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
                 // registered instruction and is recovered to -EFAULT.
                 unsafe { instruction_copy::from_user(dst.as_mut_ptr(), user_ptr, len) }
             })
-        })
+        });
+        // K-b1 audit: only a successful copy counts as a consumed fetch (a
+        // failed copy's prefix is assumed discarded by the caller, as in
+        // `copy_in`'s fault-in-and-retry; not machine-checked).
+        if r.is_ok() {
+            ledger::note(false, user_ptr, len);
+        }
+        r
     }
 
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
@@ -412,13 +472,38 @@ pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
 
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        // Usercopy pin: no TLB shootdown can complete (and so no frame or
-        // page table can be released) while this walk + copy runs.
-        // Fork CoW: break shared pages up front, outside the usercopy pin, so
-        // the old frame's TLB shootdown can complete and free it. A share
-        // re-created by a racing fork is still broken by the trap path.
+        let copy = || {
+            // SAFETY: copy_checked runs this only after every destination page
+            // passed the user/write permission walk. `src` is a live kernel
+            // buffer. A concurrent unmap/write-protect faults at the registered
+            // instruction and is recovered to -EFAULT.
+            unsafe { instruction_copy::to_user(user_ptr, src.as_ptr(), src.len()) }
+        };
+        // One walk: the permission walk (under the usercopy pin: no TLB
+        // shootdown can complete, so no frame or table is released while it
+        // and the copy run) also spots fork-CoW shares. With none, that walk
+        // is the only one (the old pre-break pass walked every page twice).
+        let mut cow_at = None;
+        let root = paging::active_pml4();
+        let first = crate::tlb::pinned_usercopy(|| {
+            copy_checked(
+                user_ptr,
+                src.len(),
+                write_check_stop_at_cow(root, &mut cow_at, active_entry),
+                copy,
+            )
+        });
+        let Some(cow_page) = cow_at else {
+            if first.is_ok() {
+                ledger::note(true, user_ptr, src.len());
+            }
+            return first;
+        };
+        // Fork CoW: break shares outside the pin so the old frame's TLB
+        // shootdown can complete and free it, then walk + copy again. A
+        // share re-created by a racing fork is still broken by the trap path.
         let end = user_ptr.saturating_add(src.len() as u64);
-        let mut page = user_ptr & !(PAGE_SIZE - 1);
+        let mut page = cow_page;
         while page < end {
             match paging::cow_fault(page) {
                 paging::CowFault::OverLimit => {
@@ -430,15 +515,13 @@ pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), i64> {
             }
             page += PAGE_SIZE;
         }
-        crate::tlb::pinned_usercopy(|| {
-            copy_checked(user_ptr, src.len(), active_page_accessible(true), || {
-                // SAFETY: copy_checked runs this only after every destination page
-                // passed the user/write permission walk. `src` is a live kernel
-                // buffer. A concurrent unmap/write-protect faults at the registered
-                // instruction and is recovered to -EFAULT.
-                unsafe { instruction_copy::to_user(user_ptr, src.as_ptr(), src.len()) }
-            })
-        })
+        let r = crate::tlb::pinned_usercopy(|| {
+            copy_checked(user_ptr, src.len(), active_page_accessible(true), copy)
+        });
+        if r.is_ok() {
+            ledger::note(true, user_ptr, src.len());
+        }
+        r
     }
 
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
@@ -743,3 +826,6 @@ mod tests {
 #[cfg(kani)]
 #[path = "uaccess_proofs.rs"]
 mod proofs;
+
+#[path = "uaccess_ledger.rs"]
+pub mod ledger;

@@ -78,7 +78,13 @@ fn prove_permission_walk_matches_four_level_contract() {
     let p0 = entries[0] & required == required;
     let p1 = entries[1] & required == required;
     let p2 = entries[2] & required == required;
-    let p3 = entries[3] & required == required;
+    // Fork CoW: a level-1 leaf with logical W (COW + COW_W) admits a write
+    // (the copy's write fault or `copy_to_user`'s pre-break breaks it).
+    let cow3 = write
+        && entries[3] & (paging::FLAG_COW | paging::FLAG_COW_W)
+            == paging::FLAG_COW | paging::FLAG_COW_W
+        && entries[3] & REQUIRED_READ == REQUIRED_READ;
+    let p3 = entries[3] & required == required || cow3;
     let next0 = entries[0] & TABLE_ADDRESS_MASK != 0;
     let next1 = entries[1] & TABLE_ADDRESS_MASK != 0;
     let next2 = entries[2] & TABLE_ADDRESS_MASK != 0;
@@ -436,5 +442,121 @@ fn cost_usercopy_linear_and_single_copy() {
     } else {
         assert!(walks <= len / PAGE_SIZE as usize + 2);
         assert_eq!(copies == 1, result.is_ok());
+    }
+}
+
+// ---- K-b1: per-syscall copied-range ledger (`uaccess_ledger.rs`) ----
+
+/// `overlaps` is exactly "the two half-open ranges share a byte".
+#[kani::proof]
+fn prove_ledger_overlap_exact() {
+    let (a0, a1, b0, b1): (u64, u64, u64, u64) = kani::any();
+    // Ledger ranges are nonempty (`record` skips len 0; user addresses
+    // never reach u64::MAX, so `end > start`).
+    kani::assume(a0 < a1 && b0 < b1);
+    let x: u64 = kani::any();
+    let r = ledger::overlaps(a0, a1, b0, b1);
+    if a0 <= x && x < a1 && b0 <= x && x < b1 {
+        assert!(r);
+    }
+    if r {
+        let w = if a0 > b0 { a0 } else { b0 };
+        assert!(a0 <= w && w < a1 && b0 <= w && w < b1);
+    }
+}
+
+/// `record` reports an overlap iff the new nonempty range shares a byte
+/// with a range recorded earlier in the same syscall, and remembers it.
+#[kani::proof]
+#[kani::unwind(35)]
+fn prove_ledger_record_detects_every_refetch() {
+    let mut l = ledger::Ledger::new();
+    let n: usize = kani::any();
+    kani::assume(n <= 2);
+    let mut prev = [(0u64, 0u64); 2];
+    for (i, p) in prev.iter_mut().enumerate().take(n) {
+        let a: u64 = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len > 0 && len <= 1 << 20 && a <= USER_MAX);
+        l.record(a, len);
+        *p = (a, a + len as u64);
+        assert_eq!(l.range(i), *p);
+    }
+    let a: u64 = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 1 << 20 && a <= USER_MAX);
+    let hit = l.record(a, len);
+    let end = a + len as u64;
+    let mut expect = false;
+    for p in prev.iter().take(n) {
+        expect |= len > 0 && ledger::overlaps(a, end, p.0, p.1);
+    }
+    assert_eq!(hit, expect);
+    assert!(!l.overflow);
+}
+
+/// One walk for `copy_to_user`: the CoW-aware first pass allows exactly the
+/// pages `user_page_accessible(write)` allows, except it stops (and
+/// reports the page) at a fork-CoW share, which the permissive walk allows.
+#[kani::proof]
+#[kani::unwind(6)]
+fn prove_stop_at_cow_matches_write_walk() {
+    let addr: u64 = kani::any();
+    let entries: [u64; 4] = kani::any();
+    let (full, nreads) = trace_walk(addr, true, entries);
+    let cow_leaf = nreads == 4
+        && entries[3] & paging::FLAG_WRITABLE == 0
+        && entries[3] & (paging::FLAG_COW | paging::FLAG_COW_W)
+            == paging::FLAG_COW | paging::FLAG_COW_W;
+    let mut cow_at = None;
+    let mut reads = 0;
+    let ok = {
+        let mut f = write_check_stop_at_cow(ROOT, &mut cow_at, |table, index| {
+            let _ = (table, index);
+            let e = entries[reads];
+            reads += 1;
+            Some(e)
+        });
+        f(addr)
+    };
+    // Exact: stops iff the permissive walk allows and the leaf is a CoW share.
+    assert_eq!(ok, full && !cow_leaf);
+    assert_eq!(cow_at.is_some(), full && cow_leaf);
+    if ok {
+        assert!(full && cow_at.is_none());
+    } else if let Some(p) = cow_at {
+        assert!(full && p == addr);
+        let leaf = entries[3];
+        assert!(leaf & paging::FLAG_WRITABLE == 0);
+        assert!(
+            leaf & (paging::FLAG_COW | paging::FLAG_COW_W) == paging::FLAG_COW | paging::FLAG_COW_W
+        );
+    } else {
+        assert!(!full);
+    }
+}
+
+/// `trim_last` only ever shrinks the last record to a prefix of itself
+/// (never widens, never touches other records): trimming cannot hide a
+/// re-fetch of a consumed byte.
+#[kani::proof]
+#[kani::unwind(35)]
+fn prove_ledger_trim_only_shrinks_last() {
+    let mut l = ledger::Ledger::new();
+    let (a, la, b, lb): (u64, usize, u64, usize) = kani::any();
+    kani::assume(la > 0 && la <= 4096 && lb > 0 && lb <= 4096 && a <= USER_MAX && b <= USER_MAX);
+    l.record(a, la);
+    l.record(b, lb);
+    let before = (l.range(0), l.range(1));
+    let (addr, keep): (u64, usize) = kani::any();
+    l.trim_last(addr, keep);
+    assert_eq!(l.range(0), before.0);
+    let (s1, e1) = l.range(1);
+    assert_eq!(s1, before.1.0);
+    assert!(e1 <= before.1.1);
+    if addr == b && keep < lb {
+        assert_eq!(e1, b + keep as u64);
+    } else {
+        assert_eq!(e1, before.1.1);
     }
 }
