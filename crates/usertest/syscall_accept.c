@@ -147,6 +147,7 @@ static int snapshot_accept(void) {
     CHECK(raw_err(syscall(SYS_ioctl, 1, RK_FREEZE, 0)) == -ENOTTY);
     int sc = open("/proc/rk/snapshot", O_RDONLY);
     CHECK(sc >= 0);
+    CHECK(raw_err(syscall(SYS_ioctl, sc, 0x524b00ffUL, 0)) == -ENOTTY); /* unknown RK op */
     {
         /* MAP_SHARED memory across freeze/thaw. Anonymous: the snapshot
          * keeps the frozen bytes (copy-on-write) while the live process and

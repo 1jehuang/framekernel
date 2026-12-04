@@ -8767,7 +8767,8 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
                 Err(e) => e,
             })
         }
-        _ => SyscallAction::Return(-EINVAL),
+        // Linux: an ioctl the file does not implement is ENOTTY, not EINVAL.
+        _ => SyscallAction::Return(-ENOTTY),
     })
 }
 

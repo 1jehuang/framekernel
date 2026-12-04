@@ -53,10 +53,17 @@ production code in this repo; nothing here is proved in Lean.
   user mode (`on_enter_user`), an unaware thread joining the mm
   (`add_thread`), the CPU switching tenant (`on_tenant_switch`), and
   snapshot/restore.
-* **Not wired yet.** The side door is pure logic over a `Mapper` trait. No
-  userspace entry (planned: an fd from `/dev/rk-sidedoor` with Linux-shaped
-  `ioctl`s, so no new syscall numbers) and no production `Mapper` impl over
-  `hal::mm` exist yet. See "Unproven" below.
+* **Userspace entry.** No new syscall numbers. Each side-door op maps to
+  existing Linux ABI where Linux has a faithful equivalent, else to the one
+  reserved range: `ioctl`s `'R''K'+op` (`0x524b_00xx`) on `/proc/rk/snapshot`.
+
+  | Side-door op | Userspace entry | Errnos | Test |
+  |---|---|---|---|
+  | `batch_map` | `madvise(MADV_POPULATE_READ/WRITE)` | Linux-exact (see Unproven 2) | `syscall_accept.c`, host `madvise_populate_errnos_match_linux` |
+  | `snapshot` / `restore` | `RK_SNAP_FREEZE` / `RK_SNAP_THAW` (+ ROLLBACK, DROP, EXPORT, IMPORT) | unknown id `ENOENT`; another owner's `EPERM`; unknown op `ENOTTY` (Linux convention for an unimplemented ioctl); non-control fd `ENOTTY` | `syscall_accept.c` `snapshot_accept`, `run-qemu-snap.sh` |
+  | `cas_map` | `mmap(PROT_READ, MAP_PRIVATE)` of a file: `map_shared_file_page` maps the shared cross-tenant page-cache frame read-only, zero copy | Linux `mmap` errnos | existing mmap tests; visibility is the VFS (a tenant reaches only blobs in its mount tree) |
+  | `unmap_deferred` | **not exposed.** Linux `munmap` must flush before return, and no Linux interface lets a thread opt out. A future `RK_` op would need real `Domain` awareness + drain hooks in the scheduler; until then the kernel always takes the Linux path, which `unaware_linux_only` shows is the legal degenerate case | n/a | n/a |
+
 
 ## HAL price list
 
@@ -122,9 +129,10 @@ kernel ...`).
    `PROT_NONE` / write-to-RO `EINVAL`, would-`SIGBUS` `EFAULT`, memcg
    `ENOMEM`; checked natively on Linux 7.2 and by host test
    `madvise_populate_errnos_match_linux` + `syscall_accept.c` in QEMU).
-   No new syscall number, so aware programs stay Linux-portable. Still
-   unwired: snapshot/restore/cas_map/unmap_deferred via caps (no reserved
-   syscall range or `/dev` node yet).
+   No new syscall number, so aware programs stay Linux-portable.
+   snapshot/restore use the `/proc/rk/snapshot` ioctls and cas_map is
+   read-only file `mmap` (table above). `unmap_deferred` is not exposed:
+   production munmap always flushes before return.
 3. **O(1) fork of memory** is not implemented; fork is COW O(mapped pages).
 4. *(closed)* CAS visibility labels are stored on real blobs (`cas::Acl`).
 5. *(closed)* `snapshot::thaw` enforces the owner via `Requester`.
