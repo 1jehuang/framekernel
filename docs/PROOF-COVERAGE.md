@@ -77,8 +77,9 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | Row | Class | Proof | Owner |
 | --- | --- | --- | --- |
 | VFS root containment (pathwalk) | PROVED | Verus `pathwalk` (a14477e), any length/symlink depth | wyvern |
-| Snapshot decode reader | PROVED | Verus `snapshot_reader` (3257b9e), any input length | snapshot |
+| Snapshot decode reader | PROVED | Verus `snapshot_reader` (3257b9e) any input length + `records` loop composition (5ecd4a7, 1 mutant); per-record steps Kani | snapshot |
 | AF_UNIX abstract keys per namespace | PROVED | Verus `unix_keys` (30eb6b7) | net |
+| Cross-tenant pid reach | PROVED | Verus `reach.rs` (f3ceb1a, 2 mutants) + `verify-pid-reach.py` every-path lint (38 syscalls, 7 mutants) in the verify-verus gate | calf |
 | Mount-namespace composition of root containment | PARTIAL | Kani `prove_wired_walk_contained` (unwind 14) | open |
 | TLB rootset / PCID | PARTIAL | Verus `rootset_plan` in place + Kani + Loom; PCID reuse candidate held | raccoon |
 | TLB shootdown ack | PARTIAL | Kani bounded CPUs + Loom/Shuttle (b8618dc) | raccoon |
@@ -116,7 +117,7 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 Shell text contracts above: `python3 scripts/verify-hal-shells.py --mutants` (8 shells, 12 mutants); not yet wired into a gate script.
 
 Count (each module once, refreshed 2026-12-04 after c1ee588, 2e5599a, a4780c2,
-7df6223): **PROVED 8 / PARTIAL 50 / UNPROVED 2** of 60 rows, so 13% fully
+7df6223): **PROVED 9 / PARTIAL 50 / UNPROVED 2** of 61 rows, so 15% fully
 proved and 97% with some machine proof. Next promotions to PROVED,
 which already have an in-place Verus component: rootset, FA-1, FA-4, IO-2, IO-3,
 KP-1, and pt_core (wyvern).
@@ -151,8 +152,8 @@ Kani proofs are **bounded** (`kani::unwind(N)`, small state). Verus proofs are
 | Cross-tenant barriers (IBPB/VERW) | Proved (decision) + structural every-path @12abb5a | `mitigation.rs::prove_cross_tenant_barrier`; `scripts/verify-ring3-gate.py`: every Ring 3 entry (`run_user`) and return-path CR3 switch (syscall `cr3`, `load_next_image`) goes through `percpu::ring3_gate` -> `enter_tenant`, kernel never calls raw barriers (mutant: drop gate in `load_next_image` -> FAIL). Fixed bypasses: AP `ap_dispatch` resume and control-plane `/exec` entered Ring 3 unfenced | Superseded @c1ee588: every-path is now type-level (`Gated` token, compile_fail doc-tests); kernel-mode `switch_pml4` from kernel/src still raw |
 | Fork CSPRNG reseed | Proved (bounded) + every-path by type @12abb5a | `proofs.rs::prove_fork_rng_reseed_advances_epoch_and_diverges`, `prove_rng_fork_and_thaw_reseed` (unwind 6); `SandboxRng` is not `Clone`, fields private, copies only via reseeding `fork()` / `FrozenRng::thaw()` (snapshot); construction rules checked by `scripts/verify-ring3-gate.py` | Fresh `from_hardware` children rely on RDRAND quality |
 | Snapshot thaw clock | Proved (bounded) | `prove_thaw_clock_resumes_exactly_and_never_goes_back`, `prove_thaw_clock_chain_composes` | |
-| Snapshot decode | **Proved (Verus reader, unbounded)** @3257b9e + Kani steps | Verus `crates/kernel/verus/snapshot_reader.rs`: every read is panic-free and `count` is bounded by `max` and the bytes left, for inputs of any length (2 mutants); decoders are loops of these reads, Kani per-step harnesses + `prove_snapshot_decode_v{2,3}_panic_free_and_bounded` | Decoder loop composition is argued from the step harnesses, not a single Verus proof |
-| Cross-tenant pid / AF_UNIX reach | **Partial (AF_UNIX Verus, unbounded)** @30eb6b7, @9a3b37d | Verus `crates/kernel/verus/unix_keys.rs`: `abstract_key` injective in `(ns, name)` and disjoint from `inode_key` for names of any length (2 mutants). Kani `prove_kill_reach_same_tenant_or_child`, `prove_zombie_reach_same_tenant_or_child`; fixed: `kill(pid, 0)` returned 0 for another tenant's zombie | `resolve_vpid` call-site completeness for every pid-taking syscall not proved |
+| Snapshot decode | **Proved (Verus reader, unbounded)** @3257b9e + Kani steps | Verus `crates/kernel/verus/snapshot_reader.rs`: every read is panic-free and `count` is bounded by `max` and the bytes left, for inputs of any length (2 mutants); decoders are loops of these reads, Kani per-step harnesses + `prove_snapshot_decode_v{2,3}_panic_free_and_bounded` | Loop composition proved by Verus `snapshot_reader::records` (5ecd4a7, 1 mutant); per-record steps Kani |
+| Cross-tenant pid / AF_UNIX reach | **Proved (Verus, unbounded)** @f3ceb1a, @30eb6b7, @9a3b37d | Verus `crates/kernel/verus/reach.rs` (2 mutants) + `scripts/verify-pid-reach.py` call-site lint (7 mutants, in gate). Earlier: Verus `crates/kernel/verus/unix_keys.rs`: `abstract_key` injective in `(ns, name)` and disjoint from `inode_key` for names of any length (2 mutants). Kani `prove_kill_reach_same_tenant_or_child`, `prove_zombie_reach_same_tenant_or_child`; fixed: `kill(pid, 0)` returned 0 for another tenant's zombie | Call-site completeness by lint (structural, not Verus) |
 | IOMMU DMA isolation | Partial | 8 `iommu.rs` + 2 `dmar.rs` + `ivrs` + `dmaguard` harnesses | MMIO invalidation protocol, IOTLB, ATS/PASID, `.metal` acceptance |
 | KPTI | Partial | `prove_user_root_kernel_half_supervisor_only`, `prove_local_dual_covers_kpti_pair`, `prove_paranoid_swapgs_decision` | Exit-stub asm and the per-CPU pair slot (see rootset row) |
 | Secrets out of tenants | Partial | `boot.rs::prove_host_key_taken_once_and_wiped` | |
