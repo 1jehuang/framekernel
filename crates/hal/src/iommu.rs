@@ -384,8 +384,25 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
         Ok(())
     }
 
-    /// Remove `frame` from `dom`. Returns whether it was mapped there.
+    /// Remove `frame` from `dom` with no translation cache to invalidate (the
+    /// domain is not installed in any context entry/DTE). Returns whether it
+    /// was mapped there.
     pub fn unmap(&mut self, dom: &Domain, frame: u64) -> bool {
+        self.revoke_after(dom, frame, |_| true)
+    }
+
+    /// IO-3 revocation order: clear the leaf PTE, then run `invalidate` (the
+    /// IOTLB/context invalidation + completion wait, which sees the cleared
+    /// table), and only if it completed release the ledger grant. If it did
+    /// not, `dom` keeps owning the frame, so no other domain can be granted it
+    /// while a stale IOTLB entry may still reach it; a retry is possible.
+    /// Returns true iff the grant was released.
+    pub fn revoke_after(
+        &mut self,
+        dom: &Domain,
+        frame: u64,
+        invalidate: impl FnOnce(&Self) -> bool,
+    ) -> bool {
         if self.ledger.owner(frame >> 12) != Some(dom.did) || dom.did == DID_IOMMU {
             return false;
         }
@@ -393,7 +410,68 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
             return false;
         };
         self.mem.write(table, level_index(frame, 1), 0);
+        if !invalidate(self) {
+            return false;
+        }
         self.ledger.revoke(dom.did, frame >> 12)
+    }
+
+    /// IO-1 VT-d table setup for requester `(bus, devfn)` under root table
+    /// `root`: allocate the bus's context table if missing (root entry written
+    /// only after the allocation succeeded), then write the context entry's
+    /// high qword and, last, the low qword carrying the present bit, so the
+    /// hardware never observes a present entry with a stale domain id. On
+    /// `Err` the device's context entry is not present (DMA blocked).
+    pub fn install_vtd_context(
+        &mut self,
+        root: u64,
+        bus: u8,
+        devfn: u8,
+        dom: &Domain,
+    ) -> Result<(), DmaError> {
+        if dom.did == DID_IOMMU
+            || dom.fmt != PteFormat::Vtd
+            || !(dom.levels == 3 || dom.levels == 4)
+        {
+            return Err(DmaError::BadAddress);
+        }
+        let mut ctx = self.mem.read(root, bus as usize * 2) & PTE_ADDR_MASK;
+        if ctx == 0 {
+            ctx = self.alloc_table()?;
+            self.mem.write(root, bus as usize * 2 + 1, 0);
+            self.mem.write(root, bus as usize * 2, root_entry(ctx));
+        } else if self.ledger.owner(ctx >> 12) != Some(DID_IOMMU) {
+            // A root entry must point at an IOMMU-owned table frame.
+            return Err(DmaError::Conflict);
+        }
+        let (lo, hi) = context_entry(dom.root, dom.did, dom.context_aw());
+        self.mem.write(ctx, devfn as usize * 2 + 1, hi);
+        self.mem.write(ctx, devfn as usize * 2, lo);
+        Ok(())
+    }
+
+    /// Clear `(bus, devfn)`'s context entry (present bit first): fail-closed
+    /// rollback of [`Self::install_vtd_context`].
+    pub fn clear_vtd_context(&mut self, root: u64, bus: u8, devfn: u8) {
+        let ctx = self.mem.read(root, bus as usize * 2) & PTE_ADDR_MASK;
+        if ctx != 0 && self.ledger.owner(ctx >> 12) == Some(DID_IOMMU) {
+            self.mem.write(ctx, devfn as usize * 2, 0);
+            self.mem.write(ctx, devfn as usize * 2 + 1, 0);
+        }
+    }
+
+    /// The VT-d context entry hardware would use for `(bus, devfn)`:
+    /// `(slpt, did)` if the root and context entries are present.
+    pub fn vtd_context(&self, root: u64, bus: u8, devfn: u8) -> Option<(u64, u16)> {
+        let re = self.mem.read(root, bus as usize * 2);
+        if re & 1 == 0 {
+            return None;
+        }
+        let ctx = re & PTE_ADDR_MASK;
+        decode_context_entry(
+            self.mem.read(ctx, devfn as usize * 2),
+            self.mem.read(ctx, devfn as usize * 2 + 1),
+        )
     }
 
     fn leaf_table(&self, dom: &Domain, iova: u64) -> Option<u64> {
@@ -425,6 +503,53 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
             dom.fmt.writable(e),
         ))
     }
+}
+
+/// One poll of an invalidation completion: the wait descriptor's status
+/// store landed, still pending, or the hardware reported a queue error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvPoll {
+    Pending,
+    Done,
+    Error,
+}
+
+/// An invalidation queue (VT-d QI or AMD-Vi command buffer). The hardware
+/// implementations are thin MMIO shells; the ordering lives in [`inv_sync`].
+pub trait InvQueue {
+    /// Reset the completion status word the wait descriptor will store to.
+    fn arm(&mut self);
+    /// Place one invalidation descriptor.
+    fn push(&mut self, desc: u64) -> Result<(), &'static str>;
+    /// Place the completion-wait descriptor (status store) after all pushes.
+    fn push_wait(&mut self) -> Result<(), &'static str>;
+    /// Fence and publish everything queued to the hardware (tail doorbell).
+    fn ring(&mut self);
+    fn poll(&mut self) -> InvPoll;
+}
+
+/// IO-3 invalidation-wait ordering: arm the status word, queue `descs`, then
+/// the wait descriptor, publish, and report success only when a poll *after*
+/// publishing observed the wait's status store with no queue error. Hardware
+/// processes the queue in order, so `Ok` means every invalidation in `descs`
+/// completed. Any push failure, error poll or `spins` exhaustion is `Err`.
+pub fn inv_sync<Q: InvQueue>(q: &mut Q, descs: &[u64], spins: u32) -> Result<(), &'static str> {
+    q.arm();
+    for &d in descs {
+        q.push(d)?;
+    }
+    q.push_wait()?;
+    q.ring();
+    let mut n = 0;
+    while n < spins {
+        match q.poll() {
+            InvPoll::Done => return Ok(()),
+            InvPoll::Error => return Err("IOMMU: invalidation queue error"),
+            InvPoll::Pending => core::hint::spin_loop(),
+        }
+        n += 1;
+    }
+    Err("IOMMU: invalidation wait timed out")
 }
 
 // ---------------------------------------------------------------------------
@@ -650,6 +775,7 @@ mod hw {
     /// Submit `descs` then an invalidation wait, and poll for completion.
     fn qi_submit(u: &Unit, descs: &[u64]) -> Result<(), &'static str> {
         let mut tail = r64(u.base, REG_IQT) & 0xff0;
+        let start = tail;
         let mut put = |lo: u64, hi: u64| {
             mem_w64(u.iq + tail, lo);
             mem_w64(u.iq + tail + 8, hi);
@@ -661,9 +787,28 @@ mod hw {
         mem_w32(u.qsem, 0);
         let (lo, hi) = qi_wait(1, u.qsem);
         put(lo, hi);
+        // Descriptors and the cleared status word must be globally visible
+        // (written back on non-snooping units) before the tail doorbell.
+        let last = (tail + 0xff0) & 0xfc0;
+        let mut off = start & 0xfc0;
+        loop {
+            clflush(u.iq + off);
+            if off == last {
+                break;
+            }
+            off = (off + 64) & 0xfc0;
+        }
+        clflush(u.qsem);
         core::sync::atomic::fence(Ordering::SeqCst);
         w64(u.base, REG_IQT, tail);
-        wait(|| r32(u.base, REG_FSTS) & FSTS_IQE != 0 || mem_r32(u.qsem) == 1)?;
+        // The status write is a DMA write: re-fetch the line each poll and
+        // order later loads (callers releasing frames) after observing it.
+        wait(|| {
+            clflush(u.qsem);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            r32(u.base, REG_FSTS) & FSTS_IQE != 0 || mem_r32(u.qsem) == 1
+        })?;
+        core::sync::atomic::fence(Ordering::SeqCst);
         if r32(u.base, REG_FSTS) & FSTS_IQE != 0 {
             return Err("IOMMU: invalidation queue error");
         }
@@ -684,7 +829,9 @@ mod hw {
             u.iotlb,
             (1 << 63) | (1 << 60) | (1 << 49) | (1 << 48),
         );
-        wait(|| r64(u.base, u.iotlb) & (1 << 63) == 0)
+        wait(|| r64(u.base, u.iotlb) & (1 << 63) == 0)?;
+        core::sync::atomic::fence(Ordering::SeqCst);
+        Ok(())
     }
 
     fn init_unit(
@@ -958,7 +1105,10 @@ mod hw {
                 0,
             ],
         )?;
-        wait(|| mem_r64(u.sem) == 1).map_err(|_| "IOMMU: AMD-Vi completion wait timed out")
+        wait(|| mem_r64(u.sem) == 1).map_err(|_| "IOMMU: AMD-Vi completion wait timed out")?;
+        // Nothing after the completion (frame release) may be hoisted above it.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        Ok(())
     }
 
     fn amd_inv_dte(u: &AmdUnit, devid: u16) -> Result<(), &'static str> {
@@ -1130,16 +1280,33 @@ mod hw {
             if r.all || (r.devs.start <= sid && sid <= r.devs.end) {
                 let mut a = r.base & !(PAGE - 1);
                 while a <= r.limit {
-                    st.space.map(&dom, a, r.write).map_err(DmaError::as_str)?;
+                    if let Err(e) = st.space.map(&dom, a, r.write) {
+                        // Not yet published: plain software teardown.
+                        st.space.destroy_domain(&dom);
+                        return Err(e.as_str());
+                    }
                     a += PAGE;
                 }
             }
         }
         let q0 = amd_dte(dom.root, AMD_LEVELS);
         dte_write(&unit, sid, q0, did);
-        amd_inv_dte(&unit, sid)?;
-        amd_inv_dom(&unit, did)?;
-        amd_sync(&unit)?;
+        let pub_res = amd_inv_dte(&unit, sid)
+            .and_then(|_| amd_inv_dom(&unit, did))
+            .and_then(|_| amd_sync(&unit));
+        if let Err(e) = pub_res {
+            dte_write(&unit, sid, amd_blocked_dte(), 0);
+            if amd_inv_dte(&unit, sid)
+                .and_then(|_| amd_inv_dom(&unit, did))
+                .and_then(|_| amd_sync(&unit))
+                .is_err()
+            {
+                st.phase = Phase::Failed;
+                return Err(e);
+            }
+            st.space.destroy_domain(&dom);
+            return Err(e);
+        }
         st.attached[slot] = Some(Attached { sid, unit: ui, dom });
         crate::kprintln!(
             "[rust-kernel] IOMMU: attached {:02x}:{:02x}.{} to domain {did} (AMD-Vi)",
@@ -1242,6 +1409,45 @@ mod hw {
             .space
             .new_domain(did, unit.levels)
             .map_err(DmaError::as_str)?;
+        let mut published = None;
+        match vtd_build(&mut st, &info, dev, &unit, &dom, sid, &mut published) {
+            Ok(()) => {}
+            Err(e) => {
+                // Fail closed: unpublish the context entry and invalidate
+                // before releasing grants. If that cannot complete, hardware
+                // state is unknown: stop all bus mastering.
+                if let Some((ctx, devfn)) = published {
+                    st.space.mem.write(ctx, devfn * 2, 0);
+                    st.space.mem.write(ctx, devfn * 2 + 1, 0);
+                    if flush(&unit).is_err() {
+                        st.phase = Phase::Failed;
+                        return Err(e);
+                    }
+                }
+                st.space.destroy_domain(&dom);
+                return Err(e);
+            }
+        }
+        st.attached[slot] = Some(Attached { sid, unit: ui, dom });
+        crate::kprintln!(
+            "[rust-kernel] IOMMU: attached {:02x}:{:02x}.{} to domain {did}",
+            dev.bus,
+            dev.dev,
+            dev.func
+        );
+        Ok(true)
+    }
+
+    fn vtd_build(
+        st: &mut State,
+        info: &DmarInfo,
+        dev: &PciDevice,
+        unit: &Unit,
+        dom: &Domain,
+        sid: u16,
+        published: &mut Option<(u64, usize)>,
+    ) -> Result<(), &'static str> {
+        let did = dom.did;
         // Firmware-reserved regions this device must keep reaching (RMRR).
         for r in info.rmrrs() {
             if r.scopes()
@@ -1250,7 +1456,7 @@ mod hw {
             {
                 let mut a = r.base & !(PAGE - 1);
                 while a <= r.limit {
-                    st.space.map(&dom, a, true).map_err(DmaError::as_str)?;
+                    st.space.map(dom, a, true).map_err(DmaError::as_str)?;
                     a += PAGE;
                 }
             }
@@ -1267,17 +1473,14 @@ mod hw {
         }
         let devfn = (sid & 0xff) as usize;
         let (lo, hi) = context_entry(dom.root, did, dom.context_aw());
+        if st.space.mem.read(ctx, devfn * 2) & 1 != 0 {
+            return Err("IOMMU: context entry already present");
+        }
+        // hi first, then lo (present bit) publishes the entry.
         st.space.mem.write(ctx, devfn * 2 + 1, hi);
         st.space.mem.write(ctx, devfn * 2, lo);
-        flush(&unit)?;
-        st.attached[slot] = Some(Attached { sid, unit: ui, dom });
-        crate::kprintln!(
-            "[rust-kernel] IOMMU: attached {:02x}:{:02x}.{} to domain {did}",
-            dev.bus,
-            dev.dev,
-            dev.func
-        );
-        Ok(true)
+        *published = Some((ctx, devfn));
+        flush(unit)
     }
 
     pub(super) fn map(dev: &PciDevice, frame: u64, write: bool) -> Result<(), &'static str> {
@@ -1296,7 +1499,17 @@ mod hw {
         st.space
             .map(&a.dom, frame, write)
             .map_err(DmaError::as_str)?;
-        flush_attached(&st, &a)
+        if let Err(e) = flush_attached(&st, &a) {
+            // Invalidation state unknown: clear the PTE again so the caller's
+            // `maps()` check sees it gone only if a retry flush succeeds.
+            if st.space.clear(&a.dom, frame) && flush_attached(&st, &a).is_ok() {
+                st.space.release(&a.dom, frame);
+            } else {
+                st.phase = Phase::Failed;
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// True iff, on return, `dev` can no longer reach `frame`: either no
@@ -1310,10 +1523,16 @@ mod hw {
         let Some(a) = find(&st, source_id(dev.bus, dev.dev, dev.func)) else {
             return false;
         };
-        if !st.space.unmap(&a.dom, frame) {
+        // Order: clear PTE, invalidate + wait for completion, only then drop
+        // ownership. A failed invalidation keeps the ledger grant so the
+        // frame can never be granted elsewhere while a stale IOTLB entry lives.
+        if !st.space.clear(&a.dom, frame) {
             return false;
         }
-        flush_attached(&st, &a).is_ok()
+        if flush_attached(&st, &a).is_err() {
+            return false;
+        }
+        st.space.release(&a.dom, frame)
     }
 
     /// Whether `dev`'s domain currently has a translation for `frame`.
@@ -1739,6 +1958,40 @@ mod tests {
         let a = s.new_domain(1, 4).unwrap();
         assert_eq!(s.map(&a, 0x5000, true), Err(DmaError::NoMemory));
         assert_eq!(s.ledger.owner(5), None);
+    }
+
+    #[test]
+    fn clear_keeps_ownership_until_release() {
+        let mut s = space();
+        let a = s.new_domain(1, 4).unwrap();
+        let b = s.new_domain(2, 4).unwrap();
+        s.map(&a, 0x7000, true).unwrap();
+        assert!(s.clear(&a, 0x7000));
+        assert_eq!(s.translate(&a, 0x7000), None);
+        // Invalidation not yet complete: still owned, nobody else may take it.
+        assert_eq!(s.map(&b, 0x7000, true), Err(DmaError::Conflict));
+        assert!(s.release(&a, 0x7000));
+        s.map(&b, 0x7000, true).unwrap();
+        // Release refuses while the PTE is still live.
+        assert!(!s.release(&b, 0x7000));
+    }
+
+    #[test]
+    fn destroy_domain_revokes_every_grant() {
+        let mut s = space();
+        let a = s.new_domain(1, 4).unwrap();
+        for f in [0x1000u64, 0x20_0000, 0x4000_0000_0000 >> 4] {
+            s.map(&a, f, true).unwrap();
+        }
+        s.destroy_domain(&a);
+        for f in [0x1000u64, 0x20_0000, 0x4000_0000_0000 >> 4] {
+            assert_eq!(s.ledger.owner(f >> 12), None);
+            assert_eq!(s.translate(&a, f), None);
+        }
+        // Table frames stay IOMMU-owned and are never grantable.
+        assert_eq!(s.ledger.owner(a.root >> 12), Some(DID_IOMMU));
+        let b = s.new_domain(1, 4).unwrap();
+        s.map(&b, 0x1000, true).unwrap();
     }
 
     #[test]
