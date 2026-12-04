@@ -498,4 +498,73 @@ mod tests {
         assert_eq!(rq.pick_next_on(2, 6), Some((2, 0)));
         assert_eq!(rq.pick_next_on(3, 6), Some((1, 0))); // unpinned on exit
     }
+
+    /// No starvation (bounded-exhaustive): over every sequence of up to
+    /// `DEPTH` scheduler operations on two CPUs (picks, preemption via
+    /// re-pick, release, block/wake/enqueue of competing tasks, BSP pinning),
+    /// a runnable task's position in the ready queue never increases, so it
+    /// is dispatched within (position + 1) picks on CPU 0. Competing tasks
+    /// can only be appended behind it.
+    #[test]
+    fn runnable_task_is_never_overtaken() {
+        const A: TaskKey = (1, 0);
+        const B: TaskKey = (2, 0);
+        const C: TaskKey = (3, 0);
+        const DEPTH: usize = 6;
+        const OPS: usize = 9;
+        fn pos(rq: &RunQueue) -> Option<usize> {
+            rq.ready.iter().position(|t| *t == A)
+        }
+        fn step(rq: &mut RunQueue, op: usize, now: u64) -> Option<TaskKey> {
+            match op {
+                0 => return rq.pick_next_on(0, now),
+                1 => return rq.pick_next_on(1, now),
+                2 => rq.release_on(1, now),
+                3 => rq.block(B, &[WaitOn::Sleep], None),
+                4 => rq.block(C, &[WaitOn::PipeReadable(1)], None),
+                5 => {
+                    rq.wake(WaitOn::Sleep);
+                }
+                6 => rq.enqueue(B),
+                7 => rq.enqueue(C),
+                _ => rq.pin_bsp(B),
+            }
+            None
+        }
+        fn dfs(rq: &RunQueue, depth: usize, now: u64, seen: &mut u64) {
+            *seen += 1;
+            if depth == 0 {
+                return;
+            }
+            for op in 0..OPS {
+                let mut next = RunQueue::new();
+                next.ready = rq.ready.clone();
+                next.blocked = rq.blocked.clone();
+                next.current = rq.current;
+                next.bsp_only = rq.bsp_only.clone();
+                let before = pos(rq);
+                let picked = step(&mut next, op, now);
+                if let Some(p) = before {
+                    if op == 0 && p == 0 {
+                        assert_eq!(picked, Some(A), "CPU 0 skipped the head of the queue");
+                    }
+                    if let Some(q) = pos(&next) {
+                        assert!(q <= p, "runnable task overtaken: op {op} moved it {p} -> {q}");
+                    } else {
+                        assert!(next.is_running(A), "runnable task lost by op {op}");
+                    }
+                }
+                dfs(&next, depth - 1, now + 1, seen);
+            }
+        }
+        let mut rq = RunQueue::new();
+        for t in [A, B, C] {
+            rq.enqueue(t);
+        }
+        // Start with A behind both competitors.
+        rq.ready = [B, C, A].into_iter().collect();
+        let mut seen = 0;
+        dfs(&rq, DEPTH, 1, &mut seen);
+        assert!(seen > 500_000);
+    }
 }
