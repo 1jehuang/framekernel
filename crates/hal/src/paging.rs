@@ -754,21 +754,42 @@ mod x86_64 {
     /// chunk of up to 512 present leaves (per-page shootdowns for <= 8, one
     /// full flush otherwise). Private frames go to `free` only after every CPU
     /// acknowledged; on a failed shootdown they are leaked, never reused.
-    pub fn unmap_owned_range(start: u64, pages: u64, mut free: impl FnMut(PhysFrame)) {
+    pub fn unmap_owned_range(start: u64, pages: u64, free: impl FnMut(PhysFrame)) {
+        if try_unmap_owned_range(start, pages, free).is_err() {
+            pt_share_hw::SWALLOWED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `unmap_owned_range`, failing with `-ENOMEM` (nothing unmapped) when
+    /// unsharing a lazily shared boundary table cannot get its <= 6 frames.
+    pub fn try_unmap_owned_range(
+        start: u64,
+        pages: u64,
+        mut free: impl FnMut(PhysFrame),
+    ) -> Result<(), i64> {
         const PER_PAGE_LIMIT: usize = 8;
         const CHUNK: usize = 512;
         if fork_mapping_locked(read_cr3()) {
-            return;
+            return Ok(());
         }
+        let end = start.saturating_add(pages.saturating_mul(PAGE_SIZE));
+        pt_share_hw::prepare_unmap(read_cr3(), start, end).map_err(|_| -12i64)?;
         let mut cleared = [(0u64, 0u64); CHUNK];
         let mut i = 0;
-        while i < pages {
+        let mut unmap_fail = false;
+        while i < pages && !unmap_fail {
             let mut n = 0;
             while i < pages && n < CHUNK {
                 let va = start + i * PAGE_SIZE;
-                let e = pt_share_hw::private_path(read_cr3(), va)
-                    .ok()
-                    .and_then(|_g| walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), va));
+                // Private after `prepare_unmap` (a CLONE_VM sharer's racing
+                // fork could re-share: then this may allocate, and fail).
+                let e = match pt_share_hw::private_path(read_cr3(), va) {
+                    Ok(_g) => walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), va),
+                    Err(_) => {
+                        unmap_fail = true;
+                        break;
+                    }
+                };
                 if let Some(e) = e {
                     cleared[n] = (va, e);
                     n += 1;
@@ -797,6 +818,7 @@ mod x86_64 {
                 }
             }
         }
+        if unmap_fail { Err(-12) } else { Ok(()) }
     }
 
     /// Move every present 4 KiB leaf of `[old, old + pages)` to the same
@@ -888,23 +910,43 @@ mod x86_64 {
         start: u64,
         pages: u64,
         flags: PageFlags,
-        mut break_share: impl FnMut(u64, mm::SharedFrame),
+        break_share: impl FnMut(u64, mm::SharedFrame),
     ) {
+        if try_protect_range(start, pages, flags, break_share).is_err() {
+            pt_share_hw::SWALLOWED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `protect_range`, failing with `-ENOMEM` (no page changed) when
+    /// unsharing the lazily shared tables of the range cannot get frames.
+    pub fn try_protect_range(
+        start: u64,
+        pages: u64,
+        flags: PageFlags,
+        mut break_share: impl FnMut(u64, mm::SharedFrame),
+    ) -> Result<(), i64> {
         const PER_PAGE_LIMIT: usize = 8;
         const CHUNK: usize = 512;
         if fork_mapping_locked(read_cr3()) {
-            return;
+            return Ok(());
         }
+        let end = start.saturating_add(pages.saturating_mul(PAGE_SIZE));
+        pt_share_hw::prepare_protect(read_cr3(), start, end).map_err(|_| -12i64)?;
         let mut touched = [(0u64, 0u64, false); CHUNK];
         let mut i = 0;
-        while i < pages {
+        let mut fail = false;
+        while i < pages && !fail {
             let mut n = 0;
             while i < pages && n < CHUNK {
                 let va = start + i * PAGE_SIZE;
                 let root = read_cr3();
-                let t = pt_share_hw::private_path(root, va)
-                    .ok()
-                    .and_then(|_g| walk::protect_page_in(&mut ActiveTables, root, va, flags));
+                let t = match pt_share_hw::private_path(root, va) {
+                    Ok(_g) => walk::protect_page_in(&mut ActiveTables, root, va, flags),
+                    Err(_) => {
+                        fail = true;
+                        break;
+                    }
+                };
                 if let Some(t) = t {
                     touched[n] = t;
                     i += 1;
@@ -935,6 +977,7 @@ mod x86_64 {
                 }
             }
         }
+        if fail { Err(-12) } else { Ok(()) }
     }
 
     pub fn unmap_4k(vaddr: u64) -> Option<PhysFrame> {
@@ -1595,6 +1638,9 @@ mod x86_64 {
             // must not run under a root lock, so defer to `drain_retired`.
             pt_share_hw::defer_retire(table, level);
         }
+        fn retire_room(&self) -> bool {
+            pt_share_hw::retire_room() > 0
+        }
         fn cas(&mut self, table: u64, index: usize, expect: u64, new: u64) -> Result<(), u64> {
             // SAFETY: as for `cow_mark`: a live identity-mapped table frame,
             // index < 512, rewritten only by compare-exchange (the CPU's A/D
@@ -1631,6 +1677,9 @@ mod x86_64 {
         static ROOT_LOCKS: [SpinLock<()>; LOCKS] = [const { SpinLock::new(()) }; LOCKS];
         /// Tables a shootdown never acknowledged (leaked, never reused).
         pub(in super::super) static LEAKED: AtomicU64 = AtomicU64::new(0);
+        /// Unshare ENOMEMs dropped by a caller that cannot report them
+        /// (`unmap_owned_range`, `protect_range`): pages left as they were.
+        pub(in super::super) static SWALLOWED: AtomicU64 = AtomicU64::new(0);
         const PENDING: usize = 16;
         static RETIRE: SpinLock<([(u64, usize); PENDING], usize)> =
             SpinLock::new(([(0, 0); PENDING], 0));
@@ -1639,6 +1688,11 @@ mod x86_64 {
         /// Never held across a TLB shootdown.
         pub(in super::super) fn lock(root: u64) -> SpinLockGuard<'static, ()> {
             ROOT_LOCKS[((root >> 12) as usize) % LOCKS].lock()
+        }
+
+        /// Free slots in the deferred-retire queue.
+        pub(super) fn retire_room() -> usize {
+            PENDING - RETIRE.lock().1
         }
 
         pub(super) fn defer_retire(table: u64, level: usize) {
@@ -1697,6 +1751,70 @@ mod x86_64 {
                 table = e & ADDR_MASK;
             }
             Ok(())
+        }
+
+        /// Drop every lazily shared link of `root` whose whole span lies in
+        /// `[lo, hi)` (an unmap of that range): this space loses the
+        /// subtree, the other holders keep it, the last one retires it.
+        /// Never allocates. Caller holds `lock(root)`. `Err(())`: the retire
+        /// queue filled; drain it (no lock held) and call again.
+        pub(in super::super) fn drop_covered(root: u64, lo: u64, hi: u64) -> Result<(), ()> {
+            let r = fork_tree::drop_covered(&mut Hardware, root, lo, hi);
+            sync_l4(root, lo, hi);
+            r
+        }
+
+        /// Resync the KPTI shadow's user PML4 slots meeting `[lo, hi)`.
+        fn sync_l4(root: u64, lo: u64, hi: u64) {
+            let root = root & ADDR_MASK;
+            let shadow = pcid::TABLE.shadow(root);
+            let mut s = lo & !((1u64 << 39) - 1);
+            while s < hi && s < (1u64 << 47) {
+                kpti::sync_user_slot(root, shadow, s);
+                s += 1u64 << 39;
+            }
+        }
+
+        /// Unmap of `[lo, hi)`: make the two boundary paths private (the
+        /// only allocation, <= 3 tables each, charged), then drop every
+        /// shared subtree the range wholly covers (no allocation). On
+        /// `Err` nothing was unmapped. Drains retired tables itself.
+        pub(in super::super) fn prepare_unmap(root: u64, lo: u64, hi: u64) -> Result<(), &'static str> {
+            if hi <= lo {
+                return Ok(());
+            }
+            {
+                let _g = lock(root);
+                make_path_private(root, lo)?;
+                make_path_private(root, hi - 1)?;
+            }
+            loop {
+                let r = {
+                    let _g = lock(root);
+                    drop_covered(root, lo, hi)
+                };
+                drain_retired();
+                if r.is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+
+        /// Protect of `[lo, hi)`: every shared table meeting the range is
+        /// made private first, so a later failure cannot leave the range
+        /// half-protected. Allocates one table per shared table met.
+        pub(in super::super) fn prepare_protect(root: u64, lo: u64, hi: u64) -> Result<(), &'static str> {
+            if hi <= lo {
+                return Ok(());
+            }
+            let r = {
+                let _g = lock(root);
+                let r = fork_tree::unshare_range(&mut Hardware, root, lo, hi);
+                sync_l4(root, lo, hi);
+                r
+            };
+            drain_retired();
+            r
         }
 
         /// `lock(root)` + `make_path_private`: the guard to hold across the
@@ -2184,6 +2302,41 @@ pub fn unmap_owned_range(start: u64, pages: u64, mut free: impl FnMut(PhysFrame)
     x86_64::unmap_owned_range(start, pages, &mut free);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = (start, pages, &mut free);
+}
+
+/// `unmap_owned_range` that reports `-ENOMEM` (nothing unmapped) when a
+/// lazily shared page table on the range boundary cannot be unshared:
+/// at most 6 page-table frames, charged to the caller's cgroup.
+pub fn try_unmap_owned_range(
+    start: u64,
+    pages: u64,
+    mut free: impl FnMut(PhysFrame),
+) -> Result<(), i64> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::try_unmap_owned_range(start, pages, &mut free);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (start, pages, &mut free);
+        Ok(())
+    }
+}
+
+/// `protect_range` that reports `-ENOMEM` (no page changed) when the lazily
+/// shared page tables of the range cannot be unshared (one charged frame
+/// per shared table met).
+pub fn try_protect_range(
+    start: u64,
+    pages: u64,
+    flags: PageFlags,
+    mut break_share: impl FnMut(u64, crate::mm::SharedFrame),
+) -> Result<(), i64> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::try_protect_range(start, pages, flags, &mut break_share);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (start, pages, flags, &mut break_share);
+        Ok(())
+    }
 }
 
 /// Move present leaves of `[old, old + pages*4K)` to `new` without copying
@@ -2867,6 +3020,11 @@ mod fork_tree {
         {
             destroy(self, table, level);
         }
+        /// Whether `retire_subtree` can take another table now (a bounded
+        /// queue drained after a TLB flush on hardware).
+        fn retire_room(&self) -> bool {
+            true
+        }
         /// Atomically replace `table[index]` with `new` if it equals `expect`.
         fn cas(&mut self, table: u64, index: usize, expect: u64, new: u64) -> Result<(), u64> {
             let cur = self.entry(table, index);
@@ -3138,6 +3296,88 @@ mod fork_tree {
     /// reference. Writes and mapping changes later copy one table per level
     /// on demand ([`unshare_link`]). The caller flushes every CPU (the
     /// parent's links lost W) and resyncs the parent's KPTI shadow.
+    /// User slots of `table` (level 4: the low half) meeting `[lo, hi)`,
+    /// with each slot's base address. `base` is the table's own base.
+    fn slots_meeting(level: usize, base: u64, lo: u64, hi: u64) -> impl Iterator<Item = (usize, u64)> {
+        let shift = 12 + 9 * (level as u32 - 1);
+        let slots = if level == 4 { 256 } else { 512 };
+        let first = if lo > base { ((lo - base) >> shift) as usize } else { 0 };
+        (first.min(slots)..slots)
+            .map(move |i| (i, base + ((i as u64) << shift)))
+            .take_while(move |&(_, s)| s < hi)
+    }
+
+    /// Unmap side of lazy sharing: drop every shared link of `root` whose
+    /// whole span lies inside `[lo, hi)`; this space loses the subtree, the
+    /// other holders keep it, the last one retires it. Never allocates.
+    /// Links that only partly meet the range are left (the caller unshares
+    /// the two boundary paths first, and only boundary links are partial).
+    /// `Err(())`: no retire room; retry after draining.
+    pub(super) fn drop_covered(m: &mut impl ForkMemory, root: u64, lo: u64, hi: u64) -> Result<(), ()> {
+        fn walk(m: &mut impl ForkMemory, t: u64, level: usize, base: u64, lo: u64, hi: u64) -> Result<(), ()> {
+            let span = 1u64 << (12 + 9 * (level as u32 - 1));
+            for (i, s) in slots_meeting(level, base, lo, hi) {
+                let e = m.entry(t, i);
+                if e & FLAG_PRESENT == 0 || e & FLAG_HUGE != 0 {
+                    continue;
+                }
+                if crate::pt_share::is_shared_link(e) {
+                    if s < lo || s.saturating_add(span) > hi {
+                        continue;
+                    }
+                    if !m.retire_room() {
+                        return Err(());
+                    }
+                    if m.cas(t, i, e, 0).is_err() {
+                        continue;
+                    }
+                    if !m.cow_put(e & ADDRESS) {
+                        m.retire_subtree(e & ADDRESS, level - 1);
+                    }
+                } else if level > 2 {
+                    walk(m, e & ADDRESS, level - 1, s, lo, hi)?;
+                }
+            }
+            Ok(())
+        }
+        walk(m, root & ADDRESS, 4, 0, lo, hi)
+    }
+
+    /// Make every shared link of `root` meeting `[lo, hi)` private (before
+    /// a range protect, so a frame shortage changes nothing). One table per
+    /// shared link met; on `Err` the unshares done stay (they are invisible).
+    pub(super) fn unshare_range(
+        m: &mut impl ForkMemory,
+        root: u64,
+        lo: u64,
+        hi: u64,
+    ) -> Result<(), &'static str> {
+        fn walk(
+            m: &mut impl ForkMemory,
+            t: u64,
+            level: usize,
+            base: u64,
+            lo: u64,
+            hi: u64,
+        ) -> Result<(), &'static str> {
+            for (i, s) in slots_meeting(level, base, lo, hi) {
+                let mut e = m.entry(t, i);
+                if e & FLAG_PRESENT == 0 || e & FLAG_HUGE != 0 {
+                    continue;
+                }
+                if crate::pt_share::is_shared_link(e) {
+                    unshare_link(m, t, i, level)?;
+                    e = m.entry(t, i);
+                }
+                if level > 2 && e & FLAG_PRESENT != 0 {
+                    walk(m, e & ADDRESS, level - 1, s, lo, hi)?;
+                }
+            }
+            Ok(())
+        }
+        walk(m, root & ADDRESS, 4, 0, lo, hi)
+    }
+
     pub(super) fn share_tree(m: &mut impl ForkMemory, src: u64) -> Result<u64, &'static str> {
         for i in 2..512 {
             if m.entry(src, i) & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT | FLAG_USER {
@@ -4325,8 +4565,13 @@ mod fork_tests {
         shared: BTreeMap<u64, u32>,
         /// Extra CoW mappings per private frame (`cowref` model).
         cow: BTreeMap<u64, u32>,
+        /// Retire queue full (models `pt_share_hw`'s bounded queue).
+        no_room: bool,
     }
     impl ForkMemory for Memory {
+        fn retire_room(&self) -> bool {
+            !self.no_room
+        }
         fn alloc_zero(&mut self) -> Result<u64, &'static str> {
             self.remaining = self.remaining.checked_sub(1).ok_or("oom")?;
             self.next += 4096;
@@ -4551,6 +4796,195 @@ mod fork_tests {
         }
         assert!(m.cow.is_empty(), "{:?}", m.cow);
         assert!(m.pages.is_empty());
+    }
+
+    /// Model `make_path_private` for `va` (levels 4/3/2).
+    fn private_va(m: &mut Memory, root: u64, va: u64) -> Result<(), &'static str> {
+        let mut t = root;
+        for (level, shift) in [(4usize, 39u32), (3, 30), (2, 21)] {
+            let i = ((va >> shift) & 511) as usize;
+            if crate::pt_share::is_shared_link(m.entry(t, i)) {
+                unshare_link(m, t, i, level)?;
+            }
+            let e = m.entry(t, i);
+            if e & FLAG_PRESENT == 0 {
+                return Ok(());
+            }
+            t = e & 0x000f_ffff_ffff_f000;
+        }
+        Ok(())
+    }
+
+    /// Model munmap pre-pass: boundary paths, then covered drops.
+    fn prepare_unmap_model(m: &mut Memory, root: u64, lo: u64, hi: u64) -> Result<(), &'static str> {
+        private_va(m, root, lo)?;
+        private_va(m, root, hi - 1)?;
+        drop_covered(m, root, lo, hi).map_err(|_| "no room")
+    }
+
+    const VA1: u64 = (1 << 39) | (1 << 30) | (1 << 21) | (1 << 12);
+
+    #[test]
+    fn munmap_of_whole_shared_subtree_allocates_nothing() {
+        let mut m = Memory {
+            remaining: 10_000,
+            ..Default::default()
+        };
+        let (a, _, _) = lazy_tree(&mut m, 5);
+        let b = share_tree(&mut m, a).unwrap();
+        let before = m.remaining;
+        let parent = m.pages.clone();
+        // All of PML4 slot 1, plus slot 0 (absent) and part of slot 2.
+        prepare_unmap_model(&mut m, b, 0, 3 << 39).unwrap();
+        assert_eq!(m.remaining, before, "covered drop must not allocate");
+        assert_eq!(m.entry(b, 1), 0, "child lost the subtree");
+        assert!(m.cow.is_empty(), "child's link reference released");
+        // The parent still maps everything, unchanged except the share marker.
+        for (k, v) in &parent {
+            if *k != a && *k != b {
+                assert_eq!(&m.pages[k], v);
+            }
+        }
+        assert_ne!(m.entry(a, 1) & FLAG_PRESENT, 0);
+        destroy(&mut m, b, 4);
+        destroy(&mut m, a, 4);
+        assert!(m.pages.is_empty(), "{} frames leaked", m.pages.len());
+    }
+
+    #[test]
+    fn munmap_inside_shared_tables_allocates_at_most_six() {
+        for (lo, hi) in [
+            (VA1, VA1 + 4096),
+            (VA1, VA1 + 3 * 4096),
+            (VA1 - (1 << 21), VA1 + (1 << 30)),
+            (0, VA1 + 4096),
+        ] {
+            let mut m = Memory {
+                remaining: 10_000,
+                ..Default::default()
+            };
+            let (a, _, _) = lazy_tree(&mut m, 5);
+            let b = share_tree(&mut m, a).unwrap();
+            let before = m.remaining;
+            prepare_unmap_model(&mut m, b, lo, hi).unwrap();
+            assert!(before - m.remaining <= 6, "[{lo:#x},{hi:#x}): {}", before - m.remaining);
+            // After the pre-pass, no shared link meets the range anywhere.
+            let mut t = b;
+            for (level, shift) in [(4usize, 39u32), (3, 30), (2, 21)] {
+                let e = m.entry(t, ((lo >> shift) & 511) as usize);
+                if e & FLAG_PRESENT == 0 {
+                    break;
+                }
+                assert!(!crate::pt_share::is_shared_link(e), "level {level}");
+                t = e & 0x000f_ffff_ffff_f000;
+            }
+            destroy(&mut m, b, 4);
+            destroy(&mut m, a, 4);
+            assert!(m.cow.is_empty());
+            assert!(m.pages.is_empty(), "{} frames leaked", m.pages.len());
+        }
+    }
+
+    #[test]
+    fn munmap_oom_changes_nothing_visible() {
+        for budget in 0..3 {
+            let mut m = Memory {
+                remaining: 10_000,
+                ..Default::default()
+            };
+            let (a, _, _) = lazy_tree(&mut m, 5);
+            let b = share_tree(&mut m, a).unwrap();
+            let view = |m: &Memory| path(m, b)[3];
+            let leaf = view(&m);
+            m.remaining = budget;
+            assert!(prepare_unmap_model(&mut m, b, VA1, VA1 + 4096).is_err());
+            // The mapping the unmap would have cleared is still there.
+            assert_eq!(view(&m) & 0x000f_ffff_ffff_f000, leaf & 0x000f_ffff_ffff_f000);
+            m.remaining = 10_000;
+            destroy(&mut m, b, 4);
+            destroy(&mut m, a, 4);
+            assert!(m.cow.is_empty() && m.pages.is_empty());
+        }
+    }
+
+    #[test]
+    fn drop_covered_without_retire_room_changes_nothing() {
+        let mut m = Memory {
+            remaining: 10_000,
+            ..Default::default()
+        };
+        let (a, _, _) = lazy_tree(&mut m, 2);
+        let b = share_tree(&mut m, a).unwrap();
+        // The child is the last holder after the parent goes.
+        destroy(&mut m, a, 4);
+        let snap = m.pages.clone();
+        m.no_room = true;
+        assert!(drop_covered(&mut m, b, 0, 1 << 47).is_err());
+        assert_eq!(snap, m.pages);
+        m.no_room = false;
+        drop_covered(&mut m, b, 0, 1 << 47).unwrap();
+        assert_eq!(m.entry(b, 1), 0);
+        destroy(&mut m, b, 4);
+        assert!(m.cow.is_empty() && m.pages.is_empty());
+    }
+
+    #[test]
+    fn drop_covered_keeps_partly_covered_and_reaches_deep_links() {
+        let mut m = Memory {
+            remaining: 10_000,
+            ..Default::default()
+        };
+        let (a, _, _) = lazy_tree(&mut m, 3);
+        let b = share_tree(&mut m, a).unwrap();
+        // Partly covered shared link: kept (its other pages stay mapped).
+        let snap = m.pages.clone();
+        drop_covered(&mut m, b, VA1, VA1 + 4096).unwrap();
+        assert_eq!(snap, m.pages);
+        drop_covered(&mut m, b, 1 << 39, (1 << 39) + 4096).unwrap();
+        assert_eq!(snap, m.pages);
+        // Ends exactly where slot 1 starts: slot 1 untouched.
+        unshare_range(&mut m, b, 0, 1 << 39).unwrap();
+        assert_eq!(snap, m.pages);
+        // Private PML4/PDPT path, shared PD->PT link: a covered 2 MiB
+        // unmap drops it two levels down.
+        let pdpt = {
+            unshare_link(&mut m, b, 1, 4).unwrap();
+            m.entry(b, 1) & 0x000f_ffff_ffff_f000
+        };
+        unshare_link(&mut m, pdpt, 1, 3).unwrap();
+        let pd = m.entry(pdpt, 1) & 0x000f_ffff_ffff_f000;
+        assert!(crate::pt_share::is_shared_link(m.entry(pd, 1)));
+        let base = (1u64 << 39) | (1 << 30) | (1 << 21);
+        drop_covered(&mut m, b, base, base + (1 << 21)).unwrap();
+        assert_eq!(m.entry(pd, 1), 0);
+        destroy(&mut m, b, 4);
+        destroy(&mut m, a, 4);
+        assert!(m.cow.is_empty() && m.pages.is_empty());
+    }
+
+    #[test]
+    fn unshare_range_privatizes_exactly_the_range() {
+        let mut m = Memory {
+            remaining: 10_000,
+            ..Default::default()
+        };
+        let (a, _, _) = lazy_tree(&mut m, 3);
+        let b = share_tree(&mut m, a).unwrap();
+        // Outside: nothing changes.
+        let snap = m.pages.clone();
+        unshare_range(&mut m, b, 2 << 39, 3 << 39).unwrap();
+        assert_eq!(snap, m.pages);
+        let before = m.remaining;
+        unshare_range(&mut m, b, VA1, VA1 + 4096).unwrap();
+        assert_eq!(before - m.remaining, 3, "one table per shared level");
+        let p = path(&m, b);
+        for e in &p[..3] {
+            assert!(!crate::pt_share::is_shared_link(*e));
+            assert_ne!(e & FLAG_WRITABLE, 0);
+        }
+        destroy(&mut m, b, 4);
+        destroy(&mut m, a, 4);
+        assert!(m.cow.is_empty() && m.pages.is_empty());
     }
 
     #[test]
