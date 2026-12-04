@@ -37,6 +37,7 @@ pub mod cost;
 pub mod cost_profile;
 pub mod cowref;
 pub mod cowref_step;
+pub mod pt_share;
 pub mod debugreg;
 pub mod dma_ledger;
 pub mod dmaguard;
