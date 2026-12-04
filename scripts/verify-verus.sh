@@ -73,6 +73,9 @@ MUTANTS=(
   "crates/hal/verus/dma_ledger.rs|crates/hal/src/dma_ledger.rs|                if self.did[i] == did {|                if true {|IOMMU grant hands a frame owned by another domain (or DID_IOMMU) to a device"
   "crates/kernel/verus/unix_keys.rs|crates/kernel/src/unix_keys.rs|    push_le8(\&mut k, ns);|    push_le8(\&mut k, ns \& 0xff);|abstract key drops namespace bits (cross-tenant name collision)"
   "crates/kernel/verus/unix_keys.rs|crates/kernel/src/unix_keys.rs|    k.push(1u8);|    k.push(2u8);|path key shares the abstract tag"
+  "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    !was_present |    was_present |frame released after an unacknowledged TLB shootdown"
+  "crates/hal/verus/frame_stack.rs|crates/hal/src/frame_stack.rs|    if contains(stack, *len, addr) |    if false |recycled stack accepts a double free"
+  "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    let end = (stop + OFF) \& !OFF;|    let end = stop \& !OFF;|KPTI span drops the last partial page"
 )
 
 fail=0

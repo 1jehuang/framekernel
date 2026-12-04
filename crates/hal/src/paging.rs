@@ -582,7 +582,8 @@ mod x86_64 {
         // x86 never caches a non-present translation (SDM 4.10.2.3), and a fresh
         // intermediate table only replaced a non-present parent: filling a hole
         // needs no invalidation, so demand faults never IPI other CPUs.
-        if old & FLAG_PRESENT != 0 && !flush_tlb(vaddr) {
+        let present = old & FLAG_PRESENT != 0;
+        if !crate::tlb_retire::may_release(present, !present || flush_tlb(vaddr)) {
             // Stale translations may remain: leak the replaced leaf.
             return Ok(0);
         }
@@ -1711,7 +1712,7 @@ mod x86_64 {
     /// `va`. `false`: not acknowledged, the reference is leaked (never freed
     /// while a stale TLB entry could still read it). chick owns hardening.
     pub(super) fn cow_break_commit(va: u64, old: u64) -> bool {
-        if flush_tlb(va) {
+        if crate::tlb_retire::may_release(true, flush_tlb(va)) {
             mm::dealloc_frame(PhysFrame::from_cleared_leaf(old));
             true
         } else {
