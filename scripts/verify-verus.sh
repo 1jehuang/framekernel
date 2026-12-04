@@ -70,6 +70,8 @@ MUTANTS=(
   "crates/kernel/verus/cpu_acct.rs|crates/kernel/src/cpu_acct.rs|    let s = if sys < ps {|    let s = if false {|cpu.stat system_usec goes backward across reads"
   "crates/kernel/verus/cpu_acct.rs|crates/kernel/src/cpu_acct.rs|    } else if sys > hi {|    } else if sys > total {|cpu.stat user_usec goes backward across reads"
   "crates/kernel/verus/cpu_acct.rs|crates/kernel/src/cpu_acct.rs|    let total = if usage > floor { usage } else { floor };|    let total = usage;|cpu.stat usage_usec goes backward when the usage source drops"
+  "crates/kernel/verus/cpu_acct.rs|crates/kernel/src/cpu_acct.rs|    \|j: u64\| if j == k { b(j) + d } else { b(j) }|    \|j: u64\| if j == k { b(j) + d + d } else { b(j) }|per-tenant billing double counts a running delta"
+  "crates/kernel/verus/cpu_acct.rs|crates/kernel/src/cpu_acct.rs|Some((s, k)) => bump(b, k, delta_spec(s, t)), None => b };|Some((s, k)) => bump(b, k, delta_spec(s, t)), None => bump(b, 0, delta_spec(last, t)) };|idle CPU time billed to a tenant"
   "crates/kernel/verus/cgroup_members.rs|crates/kernel/src/cgroup_members.rs|ns == r.ns && (|(|cgroup.procs/threads lists tasks from another pid namespace (tenant leak)"
   "crates/kernel/verus/cgroup_members.rs|crates/kernel/src/cgroup_members.rs|(me == r.pid |(true |cgroup.procs lists zombies of other processes"
   "crates/kernel/verus/cgroup_members.rs|crates/kernel/src/cgroup_members.rs|            if r.tid == r.pid {|            if true {|cgroup.procs lists non-leader thread ids"

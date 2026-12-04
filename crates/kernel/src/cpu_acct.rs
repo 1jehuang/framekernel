@@ -170,6 +170,168 @@ pub proof fn lemma_reads_monotone(pu: u64, ps: u64, raw: Seq<(u64, u64)>)
     }
 }
 
+// ---- Per-tenant billing (cgroup cpu.stat per tenant) ----
+// The same per-CPU event stream, but a dispatch names the tenant (cgroup)
+// that owns the dispatched task; each charge goes to that tenant only.
+
+/// One CPU's scheduler event with the dispatched task's tenant.
+pub enum TEv {
+    Dispatch(u64, u64),
+    Release(u64),
+    Sample(u64),
+}
+
+pub open spec fn tev_time(e: TEv) -> u64 {
+    match e { TEv::Dispatch(t, _) => t, TEv::Release(t) => t, TEv::Sample(t) => t }
+}
+
+pub open spec fn bump(b: spec_fn(u64) -> int, k: u64, d: int) -> spec_fn(u64) -> int {
+    |j: u64| if j == k { b(j) + d } else { b(j) }
+}
+
+/// (billed per tenant, running (since, tenant), last event time, idle total).
+pub open spec fn trun(start: u64, evs: Seq<TEv>) -> (spec_fn(u64) -> int, Option<(u64, u64)>, u64, int)
+    decreases evs.len(),
+{
+    if evs.len() == 0 {
+        (|j: u64| 0int, None, start, 0)
+    } else {
+        let (b, cur, last, idle) = trun(start, evs.drop_last());
+        let e = evs.last();
+        let t = tev_time(e);
+        let b2 = match cur { Some((s, k)) => bump(b, k, delta_spec(s, t)), None => b };
+        let idle2 = match cur { Some(_) => idle, None => idle + delta_spec(last, t) };
+        let cur2 = match e {
+            TEv::Dispatch(_, k) => Some((t, k)),
+            TEv::Release(_) => None,
+            TEv::Sample(_) => match cur { Some((_, k)) => Some((t, k)), None => None },
+        };
+        (b2, cur2, t, idle2)
+    }
+}
+
+/// Sum of the bills of tenants `0..n`.
+pub open spec fn tsum(b: spec_fn(u64) -> int, n: u64) -> int
+    decreases n,
+{
+    if n == 0 { 0 } else { tsum(b, (n - 1) as u64) + b((n - 1) as u64) }
+}
+
+pub open spec fn tmonotone(start: u64, evs: Seq<TEv>) -> bool {
+    forall|i: int| 0 <= i < evs.len() ==>
+        (if i == 0 { start } else { tev_time(evs[i - 1]) }) <= tev_time(#[trigger] evs[i])
+}
+
+pub open spec fn tenants_below(evs: Seq<TEv>, n: u64) -> bool {
+    forall|i: int| 0 <= i < evs.len() ==> match #[trigger] evs[i] { TEv::Dispatch(_, k) => k < n, _ => true }
+}
+
+proof fn lemma_tsum_bump(b: spec_fn(u64) -> int, k: u64, d: int, n: u64)
+    requires k < n,
+    ensures tsum(bump(b, k, d), n) == tsum(b, n) + d,
+    decreases n,
+{
+    if (n - 1) as u64 != k {
+        lemma_tsum_bump(b, k, d, (n - 1) as u64);
+    } else {
+        lemma_tsum_frame(b, k, d, (n - 1) as u64);
+    }
+}
+
+proof fn lemma_tsum_zero(n: u64)
+    ensures tsum(|j: u64| 0int, n) == 0,
+    decreases n,
+{
+    if n > 0 { lemma_tsum_zero((n - 1) as u64); }
+}
+
+proof fn lemma_tsum_frame(b: spec_fn(u64) -> int, k: u64, d: int, n: u64)
+    requires n <= k,
+    ensures tsum(bump(b, k, d), n) == tsum(b, n),
+    decreases n,
+{
+    if n > 0 { lemma_tsum_frame(b, k, d, (n - 1) as u64); }
+}
+
+/// Per-tenant conservation: with nondecreasing clock reads and tenant ids
+/// below `n`, the tenants' bills plus idle time sum to the elapsed time, no
+/// bill is negative, and the running stamp is the last event time.
+pub proof fn lemma_tenant_conservation(start: u64, evs: Seq<TEv>, n: u64)
+    requires tmonotone(start, evs), tenants_below(evs, n),
+    ensures ({
+        let (b, cur, last, idle) = trun(start, evs);
+        &&& tsum(b, n) + idle == last - start
+        &&& idle >= 0 && last >= start
+        &&& forall|j: u64| #[trigger] b(j) >= 0
+        &&& (cur matches Some((s, k)) ==> s == last && k < n)
+    }),
+    decreases evs.len(),
+{
+    if evs.len() > 0 {
+        let p = evs.drop_last();
+        assert(tmonotone(start, p)) by {
+            assert forall|i: int| 0 <= i < p.len() implies
+                (if i == 0 { start } else { tev_time(p[i - 1]) }) <= tev_time(#[trigger] p[i]) by {
+                assert(p[i] == evs[i]);
+                if i > 0 { assert(p[i - 1] == evs[i - 1]); }
+            }
+        }
+        assert(tenants_below(p, n)) by {
+            assert forall|i: int| 0 <= i < p.len() implies
+                match #[trigger] p[i] { TEv::Dispatch(_, k) => k < n, _ => true } by {
+                assert(p[i] == evs[i]);
+            }
+        }
+        lemma_tenant_conservation(start, p, n);
+        let m = evs.len() - 1;
+        assert(evs[m] == evs.last());
+        if m > 0 { assert(evs[m - 1] == p.last()); }
+        let (b, cur, last, idle) = trun(start, p);
+        assert(last == if m == 0 { start } else { tev_time(evs[m - 1]) });
+        let t = tev_time(evs.last());
+        assert(t >= last);
+        assert(match evs[m] { TEv::Dispatch(_, k) => k < n, _ => true });
+        let (b2, cur2, last2, idle2) = trun(start, evs);
+        assert(last2 == t);
+        if let Some((s, k)) = cur {
+            lemma_tsum_bump(b, k, delta_spec(s, t), n);
+            assert(b2 == bump(b, k, delta_spec(s, t)));
+            assert(idle2 == idle);
+        } else {
+            assert(b2 == b);
+            assert(idle2 == idle + delta_spec(last, t));
+        }
+        assert forall|j: u64| #[trigger] b2(j) >= 0 by {
+            assert(b(j) >= 0);
+        }
+        assert(tsum(b2, n) + idle2 == last2 - start);
+        assert(idle2 >= 0 && last2 >= start);
+        match evs.last() {
+            TEv::Dispatch(_, k) => { assert(cur2 == Some((t, k))); }
+            TEv::Release(_) => { assert(cur2 is None); }
+            TEv::Sample(_) => {}
+        }
+        assert(cur2 matches Some((s, k)) ==> s == last2 && k < n);
+    } else {
+        lemma_tsum_zero(n);
+    }
+}
+
+/// No double count and idle never billed: one event changes at most the
+/// running tenant's bill, by exactly the time since its stamp, and an event
+/// on an idle CPU changes no bill at all.
+pub proof fn lemma_step_bills_only_running(start: u64, evs: Seq<TEv>, e: TEv)
+    ensures ({
+        let (b, cur, _, _) = trun(start, evs);
+        let b2 = trun(start, evs.push(e)).0;
+        &&& (cur is None ==> forall|j: u64| #[trigger] b2(j) == b(j))
+        &&& (cur matches Some((s, k)) ==> b2(k) == b(k) + delta_spec(s, tev_time(e))
+                && forall|j: u64| j != k ==> #[trigger] b2(j) == b(j))
+    }),
+{
+    assert(evs.push(e).drop_last() == evs);
+}
+
 } // verus!
 
 /// Charge `now - since` to `acc` (0 if the clock reads earlier than the
