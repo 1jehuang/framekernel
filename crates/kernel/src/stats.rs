@@ -311,6 +311,10 @@ pub fn reset() {
 /// Print a compact per-workload profile. `total` is the workload wall cycles.
 #[cfg(any(target_os = "uefi", target_os = "none"))]
 pub fn report(tag: &str, total: u64) {
+    {
+        let v: [u64; 12] = core::array::from_fn(|i| SXD[i].swap(0, core::sync::atomic::Ordering::Relaxed));
+        hal::kprintln!("[sxdiag] {} n={} cstr={} at={} isdir={} sock={} data={} mode={} nlink={} ino={} out={}", tag, v[11], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
+    }
     let mut sys_total = 0u64;
     let mut sys_n = 0u64;
     let mut top: [(u64, usize); 10] = [(0, 0); 10];
@@ -606,4 +610,13 @@ pub fn print_verdicts() {
         g(Verdict::EnaInternetHttp) > 0,
         id,
     );
+}
+
+/// DIAG (not for main): statx phase cycles.
+pub static SXD: [core::sync::atomic::AtomicU64; 12] = [const { core::sync::atomic::AtomicU64::new(0) }; 12];
+#[inline]
+pub fn sxd(i: usize, t0: &mut u64) {
+    let t = now();
+    SXD[i].fetch_add(t.wrapping_sub(*t0), core::sync::atomic::Ordering::Relaxed);
+    *t0 = t;
 }

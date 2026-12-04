@@ -4415,10 +4415,12 @@ impl ProcessContext {
         if flags as u32 & !0x7900 != 0 || flags as u32 & 0x6000 == 0x6000 {
             return -EINVAL;
         }
+        let mut t0 = crate::stats::now();
         let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
+        crate::stats::sxd(0, &mut t0);
         if flags & AT_SYMLINK_NOFOLLOW != 0 && !path.is_empty() && self.vfs.has_links() {
             if let Ok(p) = self.at_path(dirfd, path.clone()) {
                 if let Some(len) = self.lstat_link(&p) {
@@ -4473,8 +4475,12 @@ impl ProcessContext {
                 Ok(p) => p,
                 Err(e) => return e,
             };
+            crate::stats::sxd(1, &mut t0);
             let d = self.vfs.is_dir(&self.cwd, &path);
-            let l = if d || matches!(self.vfs.socket_id(&self.cwd, &path), Ok(Some(_))) {
+            crate::stats::sxd(2, &mut t0);
+            let sk = !d && matches!(self.vfs.socket_id(&self.cwd, &path), Ok(Some(_)));
+            crate::stats::sxd(3, &mut t0);
+            let l = if d || sk {
                 if d { 4096u64 } else { 0 }
             } else {
                 match self.file_data(&self.cwd, &path) {
@@ -4482,11 +4488,14 @@ impl ProcessContext {
                     Err(e) => return e.to_errno(),
                 }
             };
+            crate::stats::sxd(4, &mut t0);
+            crate::stats::SXD[11].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             (d, l, path)
         };
         let mut stx = [0u8; 256];
         stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
         let mode = node_mode(&self.vfs, "/", &norm) as u16;
+        crate::stats::sxd(5, &mut t0);
         stx[28..30].copy_from_slice(&mode.to_le_bytes());
         // stx_nlink, as `fstat` reports it (dirs 2, files their link count).
         let nlink: u32 = if is_dir {
@@ -4494,13 +4503,17 @@ impl ProcessContext {
         } else {
             self.vfs.nlink(&norm) as u32
         };
+        crate::stats::sxd(6, &mut t0);
         stx[16..20].copy_from_slice(&nlink.to_le_bytes());
         stx[32..40].copy_from_slice(&self.vfs.ino(&norm).to_le_bytes());
+        crate::stats::sxd(7, &mut t0);
         stx[140..144].copy_from_slice(&1u32.to_le_bytes()); // stx_dev_minor (st_dev 1)
         stx[40..48].copy_from_slice(&len.to_le_bytes());
-        self.copy_out(statx_ptr, &stx)
+        let r = self.copy_out(statx_ptr, &stx)
             .map(|()| 0)
-            .unwrap_or_else(|e| e)
+            .unwrap_or_else(|e| e);
+        crate::stats::sxd(8, &mut t0);
+        r
     }
 
     /// Target length if `path` (from cwd) names a symlink, unfollowed.
