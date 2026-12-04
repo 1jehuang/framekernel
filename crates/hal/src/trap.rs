@@ -211,27 +211,24 @@ impl IdtEntry {
     };
 
     pub(crate) fn interrupt_gate(handler: usize, ist: u8) -> Self {
+        let (lo, mid, hi) = plan::gate_offsets(handler as u64);
         Self {
-            offset_low: handler as u16,
+            offset_low: lo,
             selector: crate::privilege::KERNEL_CS,
-            ist: ist & 0x7,
-            type_attr: 0x8E, // Present, DPL=0, 64-bit interrupt gate
-            offset_mid: (handler >> 16) as u16,
-            offset_high: (handler >> 32) as u32,
+            ist: plan::gate_ist(ist),
+            type_attr: plan::GATE_TYPE_ATTR, // Present, DPL=0, 64-bit interrupt gate
+            offset_mid: mid,
+            offset_high: hi,
             _reserved: 0,
         }
     }
 }
 
-/// 16-byte 64-bit available-TSS system descriptor for `addr`/`limit`.
-pub(crate) const fn tss_descriptor(addr: u64, limit: u64) -> (u64, u64) {
-    let low = (limit & 0xFFFF)
-        | ((addr & 0x00FF_FFFF) << 16)
-        | (0x89u64 << 40) // Present, 64-bit available TSS
-        | (((limit >> 16) & 0xF) << 48)
-        | (((addr >> 24) & 0xFF) << 56);
-    (low, addr >> 32)
-}
+// IDT gate / TSS descriptor encodings: Verus-proved for every input
+// (root `crates/hal/verus/trap_plan.rs`).
+#[path = "trap_plan.rs"]
+mod plan;
+pub(crate) use plan::tss_descriptor;
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 pub(crate) mod x86_64 {

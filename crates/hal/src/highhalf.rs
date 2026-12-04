@@ -104,10 +104,8 @@ pub fn for_each_dir64(relocs: &[u8], size_of_image: u32, mut f: impl FnMut(u32))
             match v >> 12 {
                 REL_ABSOLUTE => {}
                 REL_DIR64 => {
-                    let rva = page.checked_add((v & 0xfff) as u32)?;
-                    if rva as u64 + 8 > size_of_image as u64 {
-                        return None;
-                    }
+                    // Verus: the slot lies wholly inside the image.
+                    let rva = plan::dir64_rva(page, v, size_of_image)?;
                     f(rva);
                     n += 1;
                 }
@@ -123,12 +121,13 @@ pub fn for_each_dir64(relocs: &[u8], size_of_image: u32, mut f: impl FnMut(u32))
 /// Relocated value of one DIR64 slot: only pointers into the image move.
 #[inline]
 pub fn relocate_value(v: u64, base: u64, size: u64) -> u64 {
-    if v >= base && v - base < size {
-        v + DIRECT_MAP_BASE
-    } else {
-        v
-    }
+    plan::relocate_value(v, base, size, DIRECT_MAP_BASE)
 }
+
+// Relocation arithmetic: Verus-proved for every input
+// (root `crates/hal/verus/highhalf_plan.rs`).
+#[path = "highhalf_plan.rs"]
+mod plan;
 
 /// ELF `R_X86_64_RELATIVE`.
 pub const R_X86_64_RELATIVE: u32 = 8;

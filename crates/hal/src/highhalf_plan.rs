@@ -1,0 +1,44 @@
+//! Pure relocation arithmetic for `highhalf.rs`.
+//!
+//! Verus (root `crates/hal/verus/highhalf_plan.rs`): every DIR64 slot handed
+//! to the patcher lies wholly inside the image (`rva + 8 <= size_of_image`),
+//! and relocation moves exactly the in-image pointers, by exactly the
+//! direct-map offset, without overflow for an image and offset below the
+//! address-space limits the caller guarantees.
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+/// RVA of one DIR64 relocation entry `v` in the block for `page`, if the
+/// 8-byte slot lies inside the image.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r matches Some(rva) ==> rva as int == page as int + (v & 0xfff) as int
+            && rva as u64 + 8 <= size_of_image as u64,
+))]
+pub const fn dir64_rva(page: u32, v: u16, size_of_image: u32) -> Option<u32> {
+    let Some(rva) = page.checked_add((v & 0xfff) as u32) else {
+        return None;
+    };
+    if rva as u64 + 8 > size_of_image as u64 {
+        return None;
+    }
+    Some(rva)
+}
+
+/// Move `v` by `off` iff it points into the image `[base, base + size)`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires base + size <= 1u64 << 47, off <= u64::MAX - ((1u64 << 47) - 1),
+    ensures
+        base <= v < base + size ==> r == v + off,
+        !(base <= v < base + size) ==> r == v,
+))]
+pub const fn relocate_value(v: u64, base: u64, size: u64, off: u64) -> u64 {
+    if v >= base && v - base < size {
+        v + off
+    } else {
+        v
+    }
+}
