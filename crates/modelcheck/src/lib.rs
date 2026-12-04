@@ -18,3 +18,5 @@ extern crate alloc;
 
 /// `tlb_protocol` names the Verus-proved prune plan as `crate::rootset_plan`.
 pub use hal::rootset_plan;
+/// ... and the Verus-proved ack predicate as `crate::tlb_ack`.
+pub use hal::tlb_ack;

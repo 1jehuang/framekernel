@@ -31,7 +31,9 @@ pub trait Responder {
 pub(crate) fn all_acked<A: Initiator>(a: &A, me: usize, g: u64) -> bool {
     let mut c = 0;
     while c < a.cpus() {
-        if c != me && a.is_target(c) && a.acked(c) < g {
+        // Verus (`crate::tlb_ack`): with `after_publish` acks, no CPU blocking
+        // `g` means every target flushed after `g` was published, any CPU count.
+        if crate::tlb_ack::blocks(c, me, a.is_target(c), a.acked(c), g) {
             return false;
         }
         c += 1;
@@ -117,7 +119,7 @@ pub fn acquire_step<W: Waiter>(w: &mut W) -> Wait {
 pub fn respond<R: Responder>(r: &mut R, cpu: usize) {
     let g = r.read_gen();
     r.flush_all();
-    r.ack(cpu, g);
+    r.ack(cpu, crate::tlb_ack::after_publish(g));
 }
 
 /// Per-CPU root set protocol, shared by production ([`CpuRoots`]) and the

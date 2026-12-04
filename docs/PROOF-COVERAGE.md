@@ -104,7 +104,7 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | Secrets out of tenants | PARTIAL | Kani host-key wipe only | open |
 | 25 unsafe modules with Kani `@proves_module` (acpi, context, cowref, debugreg, dmaguard, dmar, ena, highhalf, iommu, ivrs, lapic, mitigation, mm, nvme, paging, pci, privilege, rng, serial, smp, syscall logic, tlb, trap, uaccess, xstate) | PARTIAL x25 | Kani bounded, production-connected | various |
 | spinlock | PARTIAL | Loom exhaustive on production `SpinLock` (b8618dc) | raccoon |
-| percpu identity asm (RDTSCP/WRMSR) | UNPROVED | audit | koala |
+| percpu identity asm (RDTSCP/WRMSR) | PROVED (logic) | Verus `percpu_id` (any input): `cpu_id` always `< MAX_CPUS`, WRMSR EDX:EAX from `tsc_aux_regs`, write-then-read round-trip exact and injective (distinct CPUs never share an id), RDTSCP feature bit exact; 2 mutants. The two instructions themselves trusted | guppy |
 | boot (UEFI handoff, `ExitBootServices`) | PARTIAL | Verus `boot` in place: `push_plan` (region table in bounds for any count, merges only exact neighbours) + `host_key::next_state` (only `set` fills the slot, one `take` empties it, TAKEN absorbing) + 2 mutants; shell text contract. `ExitBootServices`/memory-map walk in boot-uefi: QEMU boot only | bonehound |
 | hwcap | PROVED | Verus `hwcap2_from_cr4` (any CR4: only bit 1, equals FSGSBASE) + mutant; shell is one `nomem` CR4 read (hardware trusted) | bonehound |
 | rtc | PROVED | Verus `bcd`/`conv`/`decode`/`settled` (any CMOS bytes: exact field decode, 12h hour < 24, year >= 1900) + mutant; shell = out 0x70 (NMI off) / in 0x71 | bonehound |
@@ -113,7 +113,7 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | e1000 | PARTIAL | Verus `e1000_ring` (descriptor offset/index/buffer location, RX decode + `rx_plan`) + mutant; fixed replay of a DD descriptor after a lost buffer grant (now halts RX, test). MMIO/DMA blocks: text contract only; QEMU-only driver | bonehound |
 | lib (COM1, isa-debug-exit) | PARTIAL | Verus `uart_tx::tx_step` (never more than 16 bytes outstanding per THRE poll, any length) + mutant; port asm text contract only | bonehound |
 | syscall asm | PARTIAL | entry/exit stubs: `verify-entry-asm.py` symbolic execution of the built image (koala); MSR writes, handler transmute, XSAVE semantics trusted | bonehound |
-| pagebuf | UNPROVED | text contract pins the two `from_raw_parts` views to one owned 4 KiB frame (not a proof); soundness = PhysFrame linear ownership | bonehound |
+| pagebuf | PROVED (view logic) | Verus `pagebuf_view::view_base` (any frame/offset): a view exists only for a non-placeholder page-aligned frame, equals its direct-map image with no wrap, and views of distinct frames are disjoint (`lemma_views_disjoint`); 2 mutants. Linearity: compile_fail doc-tests (no `Clone`, private frame). Trusted: direct map present | guppy |
 
 Shell text contracts above: `python3 scripts/verify-hal-shells.py --mutants` (8 shells, 12 mutants); not yet wired into a gate script.
 

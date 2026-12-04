@@ -55,6 +55,9 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|ack: s.ack.insert(s.inst[i].cpu, s.inst[i].v),|ack: s.ack.insert(s.inst[i].cpu, s.gen),|responder acks a generation newer than the one its flush covered"
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|        fresh: s.fresh.insert(s.inst[i].cpu, s.gen),|        fresh: s.fresh.insert(s.inst[i].cpu, s.gen - 1),|flush races a publish (flush not ordered after the generation read)"
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|    c != me \&\& target \&\& acked < g|    c != me \&\& target \&\& acked + 1 < g|all_acked accepts a target one generation behind"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        return USER_MIN <= user_ptr \&\& user_ptr < USER_MAX;|        return USER_MIN <= user_ptr \&\& user_ptr <= USER_MAX;|empty user range accepts USER_MAX (kernel-adjacent address)"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|cs \& 3 != 0|cs \& 1 != 0|usercopy fixup recovers a fault taken in user mode (CPL 2)"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        if page == last {|        if page >= first {|span validation accepts after checking only the first page"
