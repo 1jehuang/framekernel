@@ -194,7 +194,7 @@ impl ProcessContext {
         };
         match self.alloc_fd(FdEntry::Local(sock)) {
             Ok(fd) => {
-                self.fd_cloexec[fd] = ty & O_CLOEXEC != 0;
+                self.set_cloexec(fd, ty & O_CLOEXEC != 0);
                 fd as i64
             }
             Err(e) => e,
@@ -315,7 +315,7 @@ impl ProcessContext {
             Ok(n) => n,
             Err(e) => return e,
         };
-        self.fd_cloexec[nfd] = flags & O_CLOEXEC != 0;
+        self.set_cloexec(nfd, flags & O_CLOEXEC != 0);
         if addr != 0 {
             if let Err(e) = self.put_sun(addr, len_ptr, peer_name.as_deref()) {
                 let _ = self.close_fd(nfd);

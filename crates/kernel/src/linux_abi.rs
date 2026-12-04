@@ -992,8 +992,9 @@ impl ProcessContext {
             }
             0x541b => {
                 // FIONREAD
-                let size = match self.fds[fd].as_ref().unwrap() {
-                    FdEntry::PipeRead(PipeReader(pipe, _)) | FdEntry::PipeWrite(pipe) => {
+                let size = match self.fd_entry(fd) {
+                    None => return -EBADF,
+                    Some(FdEntry::PipeRead(PipeReader(pipe, _)) | FdEntry::PipeWrite(pipe)) => {
                         pipe.lock().data.len()
                     }
                     _ => return -ENOTTY,
@@ -1376,7 +1377,7 @@ impl ProcessContext {
 
     fn close_all_fds(&mut self) {
         for fd in 0..self.fds.len() {
-            if self.fds[fd].is_some() {
+            if self.fd_entry(fd).is_some() {
                 let _ = self.close_fd(fd);
             }
         }
@@ -1430,7 +1431,7 @@ impl ProcessContext {
     fn alloc_fd(&mut self, entry: FdEntry) -> Result<usize, i64> {
         match self.fds.alloc(entry) {
             Ok(i) => {
-                self.fd_cloexec[i] = false;
+                self.set_cloexec(i, false);
                 Ok(i)
             }
             Err((_, true)) => Err(-EMFILE),
@@ -1545,7 +1546,7 @@ impl ProcessContext {
             offset,
             writable,
         })?;
-        self.fd_cloexec[fd] = flags & O_CLOEXEC != 0;
+        self.set_cloexec(fd, flags & O_CLOEXEC != 0);
         Ok(fd)
     }
 
@@ -1580,7 +1581,7 @@ impl ProcessContext {
             offset,
             writable: true,
         })?;
-        self.fd_cloexec[fd] = flags & O_CLOEXEC != 0;
+        self.set_cloexec(fd, flags & O_CLOEXEC != 0);
         Ok(fd)
     }
 
@@ -2035,7 +2036,7 @@ impl ProcessContext {
     /// Close an open FD.
     pub fn close_fd(&mut self, fd: usize) -> Result<(), i64> {
         let entry = self.fds.take(fd).ok_or(-EBADF)?;
-        self.fd_cloexec[fd] = false;
+        self.set_cloexec(fd, false);
         if let FdEntry::File { path, .. } = &entry {
             let mut t = crate::reclock::LOCKS.lock();
             if !t.is_empty() {
@@ -2091,7 +2092,7 @@ impl ProcessContext {
                 if matches!(args.a2 as u32, 0x5450 | 0x5451)
                     && matches!(self.fds.get(args.a1 as usize), Some(Some(_))) =>
             {
-                self.fd_cloexec[args.a1 as usize] = args.a2 as u32 == 0x5451;
+                self.set_cloexec(args.a1 as usize, args.a2 as u32 == 0x5451);
                 0
             }
             SYS_IOCTL => self.sys_ioctl(args.a1 as usize, args.a2, args.a3),
@@ -2125,7 +2126,7 @@ impl ProcessContext {
                 } else {
                     let result = self.sys_dup2(args.a1 as usize, args.a2 as usize);
                     if result >= 0 {
-                        self.fd_cloexec[result as usize] = args.a3 & O_CLOEXEC != 0;
+                        self.set_cloexec(result as usize, args.a3 & O_CLOEXEC != 0);
                     }
                     result
                 }
@@ -2951,8 +2952,8 @@ impl ProcessContext {
             Ok(pair) => pair,
             Err(e) => return e,
         };
-        self.fd_cloexec[rfd] = flags & O_CLOEXEC != 0;
-        self.fd_cloexec[wfd] = flags & O_CLOEXEC != 0;
+        self.set_cloexec(rfd, flags & O_CLOEXEC != 0);
+        self.set_cloexec(wfd, flags & O_CLOEXEC != 0);
         if flags & O_NONBLOCK_FLAG != 0 {
             let _ = self.set_pipe_nonblocking(rfd, true);
             let _ = self.set_pipe_nonblocking(wfd, true);
@@ -4004,7 +4005,7 @@ impl ProcessContext {
         };
         match self.alloc_fd(FdEntry::EventFd(Arc::new(SpinLock::new(ev)))) {
             Ok(fd) => {
-                self.fd_cloexec[fd] = flags & O_CLOEXEC != 0;
+                self.set_cloexec(fd, flags & O_CLOEXEC != 0);
                 fd as i64
             }
             Err(e) => e,
@@ -4083,7 +4084,7 @@ impl ProcessContext {
         };
         match self.alloc_fd(FdEntry::SignalFd(Arc::new(SpinLock::new(st)))) {
             Ok(fd) => {
-                self.fd_cloexec[fd] = flags & O_CLOEXEC != 0;
+                self.set_cloexec(fd, flags & O_CLOEXEC != 0);
                 fd as i64
             }
             Err(e) => e,
@@ -4097,7 +4098,7 @@ impl ProcessContext {
         }
         match self.alloc_fd(FdEntry::Epoll(Arc::new(SpinLock::new(Vec::new())))) {
             Ok(fd) => {
-                self.fd_cloexec[fd] = flags & O_CLOEXEC != 0;
+                self.set_cloexec(fd, flags & O_CLOEXEC != 0);
                 fd as i64
             }
             Err(e) => e,
@@ -4271,6 +4272,19 @@ impl ProcessContext {
     }
 
     /// `Ok(0)` if `fd` names an open descriptor, else `Err(-EBADF)`.
+    /// Set `FD_CLOEXEC` for `fd`; an out-of-table fd is a no-op (callers
+    /// only pass fds they just validated or allocated), never a panic.
+    fn set_cloexec(&mut self, fd: usize, on: bool) {
+        if let Some(c) = self.fd_cloexec.get_mut(fd) {
+            *c = on;
+        }
+    }
+
+    /// The open entry for `fd`, or `None` for a closed or out-of-range fd.
+    fn fd_entry(&self, fd: usize) -> Option<&FdEntry> {
+        self.fds.get(fd).and_then(Option::as_ref)
+    }
+
     fn fd_or_ebadf(&self, fd: u64) -> Result<i64, i64> {
         match self.fds.get(fd as usize) {
             Some(Some(_)) => Ok(0),
@@ -4454,7 +4468,7 @@ impl ProcessContext {
     fn sys_fcntl(&mut self, fd: usize, cmd: u64, arg: u64) -> i64 {
         const F_DUPFD: u64 = 0;
         const F_DUPFD_CLOEXEC: u64 = 1030;
-        if fd >= self.fds.len() || self.fds[fd].is_none() {
+        if self.fd_entry(fd).is_none() {
             return -EBADF;
         }
         match cmd {
@@ -4463,26 +4477,26 @@ impl ProcessContext {
                 if min_fd >= self.fds.len() {
                     return -EINVAL;
                 }
-                let Some(entry) = self.fds[fd].clone() else {
+                let Some(entry) = self.fd_entry(fd).cloned() else {
                     return -EBADF;
                 };
                 for i in min_fd..self.fds.len() {
-                    if self.fds[i].is_none() {
+                    if self.fd_entry(i).is_none() {
                         if self.fds.install(i, entry.clone()).is_err() {
                             return -ENFILE;
                         }
                         if let FdEntry::PipeWrite(pipe) = &entry {
                             pipe.lock().writers += 1;
                         }
-                        self.fd_cloexec[i] = cmd == F_DUPFD_CLOEXEC;
+                        self.set_cloexec(i, cmd == F_DUPFD_CLOEXEC);
                         return i as i64;
                     }
                 }
                 -EMFILE
             }
-            1 => i64::from(self.fd_cloexec[fd]), // F_GETFD
+            1 => i64::from(self.fd_cloexec.get(fd).copied().unwrap_or(false)), // F_GETFD
             2 => {
-                self.fd_cloexec[fd] = arg & 1 != 0;
+                self.set_cloexec(fd, arg & 1 != 0);
                 0
             } // F_SETFD
             4 => {
@@ -4496,7 +4510,10 @@ impl ProcessContext {
             3 => {
                 // F_GETFL: access mode (+ O_NONBLOCK); stdio's fdopen checks it.
                 let nb = 0o4000;
-                match self.fds[fd].as_ref().expect("checked") {
+                let Some(cur) = self.fd_entry(fd) else {
+                    return -EBADF;
+                };
+                match cur {
                     FdEntry::File {
                         writable, offset, ..
                     } => {
@@ -4537,19 +4554,18 @@ impl ProcessContext {
                 }
             }
             // F_GETPIPE_SZ: the fixed pipe capacity; EBADF-like EINVAL otherwise.
-            1032 => match self.fds[fd].as_ref().expect("checked") {
-                FdEntry::PipeRead(_) | FdEntry::PipeWrite(_) => PIPE_CAP as i64,
-                _ => -EINVAL,
+            1032 => match self.fd_entry(fd) {
+                Some(FdEntry::PipeRead(_) | FdEntry::PipeWrite(_)) => PIPE_CAP as i64,
+                Some(_) => -EINVAL,
+                None => -EBADF,
             },
             // F_DUPFD_QUERY: 1 if `arg` names the same open file description.
             1027 => {
-                let Some(Some(other)) = self.fds.get(arg as i32 as usize) else {
+                let (Some(other), Some(cur)) = (self.fd_entry(arg as i32 as usize), self.fd_entry(fd))
+                else {
                     return -EBADF;
                 };
-                i64::from(same_description(
-                    self.fds[fd].as_ref().expect("checked"),
-                    other,
-                ))
+                i64::from(same_description(cur, other))
             }
             // F_GETLK / F_SETLK / F_SETLKW: POSIX record locks.
             5..=7 => self.fcntl_lock(fd, cmd, arg),
@@ -4586,7 +4602,7 @@ impl ProcessContext {
             // F_SETLEASE: regular files only; F_RDLCK needs a read-only
             // open (EAGAIN otherwise), F_WRLCK/F_UNLCK are accepted.
             1024 => {
-                let Some(FdEntry::File { writable, .. }) = self.fds[fd].as_ref() else {
+                let Some(FdEntry::File { writable, .. }) = self.fd_entry(fd) else {
                     return -EINVAL;
                 };
                 match arg {
@@ -4615,7 +4631,7 @@ impl ProcessContext {
             path,
             offset,
             writable,
-        }) = self.fds[fd].clone()
+        }) = self.fd_entry(fd).cloned()
         else {
             // Pipes, sockets, devices: no shared file to lock against, but
             // the `struct flock` is still read and validated (EFAULT/EINVAL),
@@ -5866,7 +5882,7 @@ impl ProcessContext {
         };
         match self.alloc_fd(entry) {
             Ok(fd) => {
-                if let Some(FdEntry::PipeWrite(pipe)) = &self.fds[fd] {
+                if let Some(FdEntry::PipeWrite(pipe)) = self.fd_entry(fd) {
                     pipe.lock().writers += 1;
                 }
                 fd as i64
@@ -5885,7 +5901,7 @@ impl ProcessContext {
         if oldfd == newfd {
             return newfd as i64;
         }
-        if self.fds[newfd].is_some() {
+        if self.fd_entry(newfd).is_some() {
             let _ = self.close_fd(newfd);
         }
         if let FdEntry::PipeWrite(pipe) = &entry {
@@ -5898,7 +5914,7 @@ impl ProcessContext {
             }
             return -ENFILE;
         }
-        self.fd_cloexec[newfd] = false;
+        self.set_cloexec(newfd, false);
         newfd as i64
     }
 
@@ -5979,8 +5995,8 @@ impl ProcessContext {
                 return Err(e);
             }
         };
-        self.fd_cloexec[first] = cloexec;
-        self.fd_cloexec[second] = cloexec;
+        self.set_cloexec(first, cloexec);
+        self.set_cloexec(second, cloexec);
         Ok((first, second))
     }
 
@@ -6243,7 +6259,7 @@ impl ProcessContext {
             if fds.len() < fit && !truncated_slot(&self.fds) {
                 match self.alloc_fd(e) {
                     Ok(fd) => {
-                        self.fd_cloexec[fd] = cloexec;
+                        self.set_cloexec(fd, cloexec);
                         fds.push(fd);
                     }
                     Err(_) => truncated = true,
