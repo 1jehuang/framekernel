@@ -26,7 +26,11 @@ pub const TX_FIFO: u32 = 16;
         r.1 == (if credit == 0 { TX_FIFO } else { credit }) - 1,
 ))]
 pub fn tx_step(credit: u32) -> (bool, u32) {
-    if credit == 0 { (true, TX_FIFO - 1) } else { (false, credit - 1) }
+    if credit == 0 {
+        (true, TX_FIFO - 1)
+    } else {
+        (false, credit - 1)
+    }
 }
 
 #[cfg(verus_keep_ghost)]

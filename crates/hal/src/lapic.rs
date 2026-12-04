@@ -15,10 +15,12 @@ pub fn is_x2apic() -> bool {
     X2APIC.load(Ordering::Relaxed)
 }
 
-/// x2APIC MSR index for an xAPIC MMIO register offset (SDM Vol. 3 Table 11-6).
-pub const fn x2apic_msr(offset: usize) -> u32 {
-    0x800 + (offset as u32 >> 4)
-}
+// Pure access decisions, Verus-proved for every input (root
+// `crates/hal/verus/lapic_plan.rs`); the functions below only execute them.
+#[path = "lapic_plan.rs"]
+pub mod plan;
+use plan::Access;
+pub use plan::x2apic_msr;
 
 /// Raw LAPIC access primitives. Production: `rdmsr`/`wrmsr`/volatile MMIO
 /// (`imp::Hw`). Kani: a recording model.
@@ -29,35 +31,33 @@ pub(crate) trait ApicPort {
     fn mmio_write(&mut self, addr: usize, v: u32);
 }
 
-pub(crate) const IA32_APIC_BASE: u32 = 0x1b;
-pub(crate) const APIC_EN: u64 = 1 << 11;
-pub(crate) const APIC_EXTD: u64 = 1 << 10;
+#[allow(unused_imports)] // used by the bare-metal `imp` and Kani `proofs`
+pub(crate) use plan::{APIC_EN, APIC_EXTD, IA32_APIC_BASE};
 
 /// Globally enable the LAPIC without ever leaving x2APIC. Returns
 /// `(original IA32_APIC_BASE, x2apic active)`.
 pub(crate) fn detect_with<P: ApicPort>(p: &mut P) -> (u64, bool) {
     let orig = p.rdmsr(IA32_APIC_BASE);
-    if orig & APIC_EN == 0 {
-        p.wrmsr(IA32_APIC_BASE, orig | APIC_EN);
+    let (w, x2) = plan::detect_plan(orig);
+    if let Some(v) = w {
+        p.wrmsr(IA32_APIC_BASE, v);
     }
-    (orig, orig & APIC_EXTD != 0)
+    (orig, x2)
 }
 
 #[inline]
 pub(crate) fn read_with<P: ApicPort>(p: &mut P, x2: bool, base: u64, offset: usize) -> u32 {
-    if x2 {
-        p.rdmsr(x2apic_msr(offset)) as u32
-    } else {
-        p.mmio_read(base as usize + offset)
+    match plan::access(x2, base, offset) {
+        Access::Msr(m) => p.rdmsr(m) as u32,
+        Access::Mmio(a) => p.mmio_read(a),
     }
 }
 
 #[inline]
 pub(crate) fn write_with<P: ApicPort>(p: &mut P, x2: bool, base: u64, offset: usize, val: u32) {
-    if x2 {
-        p.wrmsr(x2apic_msr(offset), val as u64);
-    } else {
-        p.mmio_write(base as usize + offset, val);
+    match plan::access(x2, base, offset) {
+        Access::Msr(m) => p.wrmsr(m, val as u64),
+        Access::Mmio(a) => p.mmio_write(a, val),
     }
 }
 
@@ -65,11 +65,13 @@ pub(crate) fn write_with<P: ApicPort>(p: &mut P, x2: bool, base: u64, offset: us
 /// write triggers delivery; x2APIC uses one 64-bit ICR MSR write.
 #[inline]
 pub(crate) fn send_ipi_with<P: ApicPort>(p: &mut P, x2: bool, base: u64, dest: u32, low: u32) {
-    if x2 {
-        p.wrmsr(0x830, (dest as u64) << 32 | low as u64);
-    } else {
-        write_with(p, false, base, 0x310, dest << 24);
-        write_with(p, false, base, 0x300, low);
+    // Order and values proved by Verus in `plan::ipi_plan`.
+    let (ops, n) = plan::ipi_plan(x2, base, dest, low);
+    for &(t, v) in &ops[..n] {
+        match t {
+            Access::Msr(m) => p.wrmsr(m, v),
+            Access::Mmio(a) => p.mmio_write(a, v as u32),
+        }
     }
 }
 

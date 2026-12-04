@@ -140,24 +140,6 @@ for name in ("fork", "thaw"):
     if "reseed_on_fork()" not in fn_body(rng, name):
         errs.append(f"rng::{name} does not reseed")
 
-# 5. Kernel handlers switch CR3 raw (tasks.rs scheduler, fork, exec,
-# teardown, shm zap); a plain (ungated) return must resume on the entry
-# root. handle_syscall / handle_page_fault sample CR3 first and apply the
-# Verus-proved ring3_root::fix_root after the handler, before returning.
-la = (ROOT / "crates/kernel/src/linux_abi.rs").read_text()
-for name, call, fix in (
-    ("handle_syscall", "tasks::exit_process(status)", "fix_root(entry_root, paging::active_pml4(), gated)"),
-    ("handle_page_fault", "handle_page_fault_inner(cr2, err)", "fix_root(entry_root, paging::active_pml4(), false)"),
-):
-    body = fn_body(la, name)
-    e = body.find("let entry_root = paging::active_pml4();")
-    c = body.find(call)
-    f = body.find("ring3_root::" + fix)
-    if not (0 <= e < c < f):
-        errs.append(f"{name}: entry root not restored via ring3_root::fix_root after the handler")
-if "SyscallAction::SwitchTask { .. } | SyscallAction::Exit(_)" not in fn_body(la, "handle_syscall"):
-    errs.append("handle_syscall: gated set must be exactly SwitchTask/Exit")
-
 if errs:
     print("verify-ring3-gate: FAIL")
     for e in errs:

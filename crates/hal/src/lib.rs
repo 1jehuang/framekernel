@@ -39,12 +39,15 @@ pub mod cowref_step;
 pub mod debugreg;
 pub mod dma_ledger;
 pub mod dmaguard;
+pub mod dmaguard_step;
 pub mod dmar;
 pub mod e1000;
 pub mod ena;
 pub(crate) mod frame_bitmap;
 pub(crate) mod frame_bump;
 pub(crate) mod frame_charge;
+pub(crate) mod ipi_charge;
+pub mod ipi_quota;
 pub(crate) mod frame_scrub;
 pub(crate) mod frame_stack;
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -66,6 +69,7 @@ pub mod kstack;
 pub mod lapic;
 pub mod memtype;
 pub mod mitigation;
+pub mod mitigation_policy;
 pub mod mm;
 pub mod nospec;
 pub mod nvme;
@@ -104,9 +108,10 @@ pub mod smp;
 pub mod spinlock;
 pub mod sync;
 pub mod syscall;
+pub mod syscall_msr;
 pub mod tlb;
 pub mod tlb_ack;
-pub mod uart_tx;
+pub mod tlb_plan;
 pub(crate) mod tlb_retire;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
@@ -114,7 +119,9 @@ pub(crate) mod tlb_retire;
 )]
 pub mod trap;
 pub mod uaccess;
+pub mod uart_tx;
 pub mod xstate;
+pub mod xstate_plan;
 
 pub use boot::{BootInfo, MAX_MEMORY_REGIONS, MemoryRegion, PAGE_SIZE};
 use core::fmt;

@@ -47,6 +47,14 @@ pub fn cpu_id() -> usize {
         }
         return crate::percpu_id::id_from_aux(aux);
     }
+    cpu_id_slow()
+}
+
+/// No-RDTSCP fallback, kept out of line so `cpu_id` inlines at every call
+/// site (`scripts/check-zero-cost-hal.py` found it emitted out of line).
+#[cold]
+#[inline(never)]
+fn cpu_id_slow() -> usize {
     crate::tlb::current_index().min(MAX_CPUS - 1)
 }
 
@@ -133,6 +141,15 @@ pub(crate) extern "sysv64" fn handle_resched_ipi() {
 /// Send the resched IPI to `cpu` (no-op for an offline or out-of-range CPU).
 pub fn send_resched_ipi(cpu: usize) {
     if cpu < online() {
+        crate::tlb::send_vector(cpu, RESCHED_VECTOR);
+    }
+}
+
+/// As [`send_resched_ipi`] for a kick a tenant caused (wake, fork, kill):
+/// charged to the tenant's IPI rate quota first (K-e).
+pub fn send_resched_ipi_charged(cpu: usize) {
+    if cpu < online() {
+        crate::ipi_quota::charge();
         crate::tlb::send_vector(cpu, RESCHED_VECTOR);
     }
 }
@@ -311,11 +328,16 @@ pub fn core_waits() -> u64 {
     CORE_WAITS.load(Ordering::Relaxed)
 }
 
+#[cfg(kani)]
+static GHOST_CAS: AtomicU64 = AtomicU64::new(0);
+
 /// Atomically apply `f` to `w`; false (unchanged) if `f` refuses.
 fn word_update(w: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> bool {
     let mut cur = w.load(Ordering::Acquire);
     loop {
         let Some(next) = f(cur) else { return false };
+        #[cfg(kani)]
+        GHOST_CAS.fetch_add(1, Ordering::Relaxed);
         match w.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return true,
             Err(x) => cur = x,
@@ -452,6 +474,37 @@ pub fn ring3_exit() {
 #[cfg(kani)]
 mod core_sched_proofs {
     use super::*;
+
+    /// Cost contract for the Ring 3 gate (production `ring3_enter`/
+    /// `ring3_gate`/`ring3_exit`, ghost-counted core-word CAS attempts and
+    /// barrier stubs, uncontended core): re-gating the tenant already held
+    /// costs no core-word RMW and no barrier (the per-syscall hot path);
+    /// switching tenants costs at most one release + one claim CAS and at
+    /// most the 3 policy barriers. Waiting on a sibling of another tenant is
+    /// core scheduling by design and is not modeled here.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn cost_ring3_gate_free_on_same_tenant() {
+        use crate::mitigation::GHOST_BARRIERS;
+        let a: u64 = kani::any();
+        let b: u64 = kani::any();
+        kani::assume(a != NO_TENANT && a <= MAX_TENANT && b != NO_TENANT && b <= MAX_TENANT);
+        SESSION.store(a, Ordering::Release);
+        let _g = ring3_enter();
+        let (c0, f0) = (GHOST_CAS.load(Ordering::Relaxed), GHOST_BARRIERS.load(Ordering::Relaxed));
+        SESSION.store(b, Ordering::Release);
+        let _h = ring3_gate();
+        let cas = GHOST_CAS.load(Ordering::Relaxed) - c0;
+        let fences = GHOST_BARRIERS.load(Ordering::Relaxed) - f0;
+        if a == b {
+            assert!(cas == 0 && fences == 0);
+        } else {
+            assert!(cas <= 2 && fences <= 3);
+        }
+        let c1 = GHOST_CAS.load(Ordering::Relaxed);
+        ring3_exit();
+        assert!(GHOST_CAS.load(Ordering::Relaxed) - c1 <= 1);
+    }
 
     /// Two SMT siblings run any interleaving of atomic steps through the
     /// production word transitions exactly as `ring3_gate`/`ring3_exit`

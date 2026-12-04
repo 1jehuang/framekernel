@@ -49,7 +49,11 @@ impl MtrrState {
     /// `nvar` is a public field: anything above [`MAX_VAR`] is clamped (it
     /// used to index `var[..nvar]` and panic).
     pub fn type_of(&self, phys: u64) -> u8 {
-        let n = if self.nvar < MAX_VAR { self.nvar } else { MAX_VAR };
+        let n = if self.nvar < MAX_VAR {
+            self.nvar
+        } else {
+            MAX_VAR
+        };
         mtrr_type(self.def_type, &self.var[..n], phys)
     }
 }

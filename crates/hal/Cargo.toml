@@ -14,3 +14,5 @@ nmi-user-test = []
 # Test build: fault in Ring 0 under a KPTI user CR3 and expect the printed
 # rk_kpti_ring0_fatal panic (exit 0x11), not a silent triple fault.
 kpti-fatal-test = []
+# Audit build (K-b1): per-syscall copied-range ledger, reports double fetches.
+uaccess-ledger = []

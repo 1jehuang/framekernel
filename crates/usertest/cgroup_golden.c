@@ -103,6 +103,15 @@ static void *second(void *a) {
     return a;
 }
 
+/* ~150 ms of this thread's own CPU. */
+static void *burn(void *arg) {
+    static volatile unsigned long sink;
+    long long t0 = now_us(CLOCK_THREAD_CPUTIME_ID);
+    while (now_us(CLOCK_THREAD_CPUTIME_ID) - t0 < 150000)
+        for (int i = 0; i < 1000000; i++) sink = sink + 1;
+    return arg;
+}
+
 int main(int argc, char **argv) {
     int require = argc > 1 && strcmp(argv[1], "--require") == 0;
     char cg[512] = {0};
@@ -146,6 +155,40 @@ int main(int argc, char **argv) {
     if (require) CHECK(9, c[0] - b[0] < 30000);
     printf("cgroup_golden: cpu.stat keys=%d busy=%lldus billed=%lldus idle_billed=%lldus\n",
            k, busy, b[0] - a[0], c[0] - b[0]);
+
+    /* Monotone across back-to-back reads (billing polls): every key. */
+    long long prev[NGOLD], cur[NGOLD];
+    memcpy(prev, c, sizeof prev);
+    for (int r = 0; r < 200; r++) {
+        cpu_stat(cur);
+        for (int i = 0; i < 3; i++) {
+            if (cur[i] < prev[i])
+                fprintf(stderr, "cgroup_golden: read %d key %s %lld -> %lld\n", r, GOLDEN[i],
+                        prev[i], cur[i]);
+            CHECK(25, cur[i] >= prev[i]);
+        }
+        CHECK(25, llabs(cur[0] - cur[1] - cur[2]) <= 1000);
+        memcpy(prev, cur, sizeof prev);
+    }
+
+    /* Two busy threads (parallel on SMP): billed usage tracks the
+     * process CPU clock, i.e. both CPUs' busy time, not wall time. */
+    {
+        pthread_t bt;
+        long long pc0 = now_us(CLOCK_PROCESS_CPUTIME_ID), pw0 = now_us(CLOCK_MONOTONIC);
+        cpu_stat(a);
+        CHECK(26, pthread_create(&bt, NULL, burn, NULL) == 0);
+        burn(NULL);
+        CHECK(26, pthread_join(bt, NULL) == 0);
+        long long pbusy = now_us(CLOCK_PROCESS_CPUTIME_ID) - pc0;
+        long long pwall = now_us(CLOCK_MONOTONIC) - pw0;
+        cpu_stat(b);
+        long long billed = b[0] - a[0];
+        printf("cgroup_golden: 2-thread busy=%lldus wall=%lldus billed=%lldus\n", pbusy, pwall,
+               billed);
+        CHECK(27, billed >= pbusy * 8 / 10);
+        if (require) CHECK(27, billed <= pbusy * 12 / 10 + 20000 && billed <= 2 * pwall + 20000);
+    }
 
     /* cpu.weight */
     char w[64];

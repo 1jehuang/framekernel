@@ -17,6 +17,8 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub struct Fenced(());
 
 static BARRIERS: AtomicU64 = AtomicU64::new(0);
+#[cfg(kani)]
+static GHOST_FENCES: AtomicU64 = AtomicU64::new(0);
 
 /// Serialize speculation: no later instruction executes, even
 /// speculatively, until earlier ones (the check's loads/compares) retire.
@@ -28,6 +30,8 @@ pub fn barrier() -> Fenced {
     unsafe {
         core::arch::asm!("lfence", options(nostack, preserves_flags));
     }
+    #[cfg(kani)]
+    GHOST_FENCES.fetch_add(1, Relaxed);
     BARRIERS.fetch_add(1, Relaxed);
     Fenced(())
 }
@@ -54,6 +58,16 @@ pub fn index_nospec(index: usize, size: usize) -> usize {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// Cost contract: one fence (ghost-counted in place of `lfence`) and one
+    /// counter bump per call, nothing else.
+    #[kani::proof]
+    fn cost_barrier_one_fence() {
+        let (f0, b0) = (GHOST_FENCES.load(Relaxed), BARRIERS.load(Relaxed));
+        let _ = barrier();
+        assert_eq!(GHOST_FENCES.load(Relaxed) - f0, 1);
+        assert_eq!(BARRIERS.load(Relaxed) - b0, 1);
+    }
 
     /// Masked index is always in bounds and is the identity in bounds.
     /// (Linux's mask, like ours, needs `size <= isize::MAX`.)

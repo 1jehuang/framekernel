@@ -45,6 +45,23 @@ pub struct FdTable<T: 'static> {
     slots: Vec<Option<T>>,
     charged: u64,
     ledger: &'static ObjLedger,
+    /// Every slot below `free_lo` is occupied: `alloc` (open, dup, socket)
+    /// scans from here, not from 0, so opening the next fd costs O(1) in
+    /// the number already open (K-a, `prove_fd_alloc_lowest_free_from_hint`).
+    free_lo: usize,
+}
+
+/// Lowest free slot at or above `lo` and the slots examined (ghost cost).
+pub(crate) fn first_free_from<T>(slots: &[Option<T>], lo: usize) -> (Option<usize>, usize) {
+    let (mut i, mut examined) = (lo, 0);
+    while i < slots.len() {
+        examined += 1;
+        if slots[i].is_none() {
+            return (Some(i), examined);
+        }
+        i += 1;
+    }
+    (None, examined)
 }
 
 impl<T> FdTable<T> {
@@ -56,6 +73,7 @@ impl<T> FdTable<T> {
             slots,
             charged: 0,
             ledger,
+            free_lo: 0,
         }
     }
 
@@ -68,6 +86,7 @@ impl<T> FdTable<T> {
             slots,
             charged: n,
             ledger,
+            free_lo: 0,
         }
     }
 
@@ -78,23 +97,29 @@ impl<T> FdTable<T> {
         let Some(slot) = self.slots.get_mut(fd) else {
             return Err(e);
         };
-        if slot.is_none() {
-            if self.ledger.try_add(1).is_err() {
-                return Err(e);
-            }
-            self.charged += 1;
+        // Verus `quota_step::fd_occupy_step` / `lemma_fd_history`:
+        // charged == occupied slots, ledger moves by the occupancy change.
+        // `charged` counts slots of a Vec, so it is far below u64::MAX.
+        let (charged, add) = crate::quota_step::fd_occupy_step(self.charged, slot.is_some());
+        if add > 0 && self.ledger.try_add(add).is_err() {
+            return Err(e);
         }
+        self.charged = charged;
         Ok(slot.replace(e))
     }
 
     /// Lowest free slot gets `e`. `Err(true)`: table full (`EMFILE`);
     /// `Err(false)`: tenant ledger full (`ENFILE`).
     pub fn alloc(&mut self, e: T) -> Result<usize, (T, bool)> {
-        let Some(fd) = self.slots.iter().position(|s| s.is_none()) else {
+        let Some(fd) = first_free_from(&self.slots, self.free_lo).0 else {
+            self.free_lo = self.slots.len();
             return Err((e, true));
         };
         match self.install(fd, e) {
-            Ok(_) => Ok(fd),
+            Ok(_) => {
+                self.free_lo = fd + 1;
+                Ok(fd)
+            }
             Err(e) => Err((e, false)),
         }
     }
@@ -102,8 +127,10 @@ impl<T> FdTable<T> {
     /// Empty slot `fd`, releasing its charge.
     pub fn take(&mut self, fd: usize) -> Option<T> {
         let e = self.slots.get_mut(fd)?.take()?;
-        self.charged -= 1;
-        self.ledger.sub(1);
+        self.free_lo = self.free_lo.min(fd);
+        let (charged, sub) = crate::quota_step::fd_release_step(self.charged);
+        self.charged = charged;
+        self.ledger.sub(sub);
         Some(e)
     }
 
@@ -156,6 +183,7 @@ impl<T> FdTable<T> {
             slots,
             charged: n,
             ledger: self.ledger,
+            free_lo: 0,
         })
     }
 }
@@ -283,6 +311,29 @@ mod kani_proofs {
         let pns: Option<u64> = kani::any();
         kani::assume(c.ns != 0 && parent != c.pid);
         assert_eq!(may_reach_zombie(c, pid, parent, pns), pns == Some(c.ns));
+    }
+
+    /// K-a proof (production `first_free_from`, `FdTable::alloc`'s scan):
+    /// for any slots and any hint `lo` below which every slot is occupied,
+    /// the scan returns exactly the lowest free fd (POSIX lowest-fd rule)
+    /// and examines only `fd - lo + 1` slots, so with the maintained hint an
+    /// open costs O(1) in the number of fds already open below it.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn prove_fd_alloc_lowest_free_from_hint() {
+        let slots: [Option<u8>; 5] = kani::any();
+        let lo: usize = kani::any();
+        kani::assume(lo <= 5);
+        for i in 0..lo {
+            kani::assume(slots[i].is_some());
+        }
+        let (got, steps) = first_free_from(&slots, lo);
+        let want = slots.iter().position(|s| s.is_none());
+        assert_eq!(got, want);
+        match got {
+            Some(fd) => assert_eq!(steps, fd - lo + 1),
+            None => assert_eq!(steps, 5 - lo),
+        }
     }
 
     /// Proof (P1.3): after exec no `O_CLOEXEC` fd survives and no flag is

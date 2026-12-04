@@ -51,14 +51,12 @@ pub(crate) trait ConfigSpace {
 }
 
 /// Mechanism #1 CONFIG_ADDRESS: enable bit, bus/dev/func, dword-aligned offset.
-#[inline]
-pub(crate) const fn config_address(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    0x8000_0000
-        | ((bus as u32) << 16)
-        | (((dev & 0x1F) as u32) << 11)
-        | (((func & 0x7) as u32) << 8)
-        | ((offset as u32) & 0xFC)
-}
+/// Verus-proved well formed and injective (root `crates/hal/verus/pci_cfg.rs`).
+#[path = "pci_cfg.rs"]
+mod cfg_addr;
+#[allow(unused_imports)] // used by the port-I/O backend and Kani `proofs`
+pub(crate) use cfg_addr::config_address;
+use cfg_addr::{bar_lo, cap_next, decode_off, msix_enable_masked, msix_table_size};
 
 /// Set Memory Space + Bus Master in the command register, nothing else.
 pub(crate) fn enable_bus_master_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) {
@@ -73,7 +71,7 @@ pub(crate) fn probe_bar_with<C: ConfigSpace>(c: &mut C, d: &PciDevice, idx: u8) 
     }
     let off = 0x10 + idx * 4;
     let cmd = c.read(d.bus, d.dev, d.func, 0x04);
-    c.write(d.bus, d.dev, d.func, 0x04, cmd & !0x3);
+    c.write(d.bus, d.dev, d.func, 0x04, decode_off(cmd));
     let raw = c.read(d.bus, d.dev, d.func, off);
     c.write(d.bus, d.dev, d.func, off, 0xFFFF_FFFF);
     let lo = c.read(d.bus, d.dev, d.func, off);
@@ -119,10 +117,10 @@ pub(crate) fn enable_msix_masked_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) 
         }
         let hdr = c.read(d.bus, d.dev, d.func, ptr);
         if hdr & 0xFF == 0x11 {
-            c.write(d.bus, d.dev, d.func, ptr, hdr | (0xC000 << 16));
-            return Some((((hdr >> 16) & 0x7FF) + 1) as u16);
+            c.write(d.bus, d.dev, d.func, ptr, msix_enable_masked(hdr));
+            return Some(msix_table_size(hdr));
         }
-        ptr = ((hdr >> 8) & 0xFC) as u8;
+        ptr = cap_next(hdr);
     }
     None
 }
@@ -176,7 +174,7 @@ pub(crate) fn enable_msi_with<C: ConfigSpace>(
             );
             return true;
         }
-        ptr = ((hdr >> 8) & 0xFC) as u8;
+        ptr = cap_next(hdr);
     }
     false
 }
@@ -201,7 +199,7 @@ fn msix_cap_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> Option<(u8, u16, u
                 t & !7,
             ));
         }
-        ptr = ((hdr >> 8) & 0xFC) as u8;
+        ptr = cap_next(hdr);
     }
     None
 }
@@ -254,15 +252,9 @@ pub(crate) fn assign_bar_with<C: ConfigSpace>(c: &mut C, d: &mut PciDevice, idx:
     }
     let off = 0x10 + idx * 4;
     let cmd = c.read(d.bus, d.dev, d.func, 0x04);
-    c.write(d.bus, d.dev, d.func, 0x04, cmd & !0x3);
+    c.write(d.bus, d.dev, d.func, 0x04, decode_off(cmd));
     let raw = c.read(d.bus, d.dev, d.func, off);
-    c.write(
-        d.bus,
-        d.dev,
-        d.func,
-        off,
-        (addr as u32 & !0xF) | (raw & 0xF),
-    );
+    c.write(d.bus, d.dev, d.func, off, bar_lo(addr, raw));
     if (raw & 0x6) == 0x4 && idx < 5 {
         c.write(d.bus, d.dev, d.func, off + 4, (addr >> 32) as u32);
     }

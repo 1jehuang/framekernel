@@ -216,7 +216,8 @@ impl RunQueue {
     /// Stop charging the running task at `now_ns` and requeue it if still runnable.
     fn put_current(&mut self, cpu: usize, now_ns: u64) {
         if let Some((t, since)) = self.current[cpu].take() {
-            *self.cpu_ns.entry(t).or_default() += now_ns.saturating_sub(since);
+            let c = self.cpu_ns.entry(t).or_default();
+            *c = crate::cpu_acct::charge_step(*c, since, now_ns);
             if !self.blocked.contains_key(&t) {
                 self.ready.push_back(t);
             }
@@ -304,8 +305,14 @@ impl RunQueue {
     /// Charge the running task up to `now_ns` without switching (accounting reads).
     pub fn charge(&mut self, now_ns: u64) {
         for (t, since) in self.current.iter_mut().flatten() {
-            *self.cpu_ns.entry(*t).or_default() += now_ns.saturating_sub(*since);
-            *since = now_ns;
+            let c = self.cpu_ns.entry(*t).or_default();
+            *c = crate::cpu_acct::charge_step(*c, *since, now_ns);
+            // Never restamp backward: a reader whose clock is behind the
+            // dispatching CPU's would make the next charge bill
+            // `since..dispatch` twice.
+            if now_ns > *since {
+                *since = now_ns;
+            }
         }
     }
 
@@ -439,6 +446,36 @@ mod tests {
         assert_eq!(rq.expire(50), 1);
     }
 
+    /// Conservation over SMP (cpu_acct proves the per-CPU step): the tasks'
+    /// charges sum to the CPUs' busy time, idle CPUs and blocked tasks are
+    /// never charged, an accounting read never double-charges, and a clock
+    /// read behind a dispatch stamp charges nothing.
+    #[test]
+    fn smp_charges_conserve_busy_time_and_skip_idle() {
+        let mut rq = RunQueue::new();
+        for t in [(1, 0), (1, 1), (2, 0)] {
+            rq.enqueue(t);
+        }
+        assert_eq!(rq.pick_next_on(0, 100), Some((1, 0)));
+        assert_eq!(rq.pick_next_on(1, 150), Some((1, 1)));
+        rq.charge(200); // read: charges up to 200 and restamps
+        rq.charge(200); // a second read at the same instant adds nothing
+        assert_eq!(rq.total_cpu_ns(), 100 + 50);
+        rq.block((1, 1), &[WaitOn::Sleep], None);
+        rq.release_on(1, 260); // CPU 1 idles from 260
+        assert_eq!(rq.pick_next_on(0, 300), Some((2, 0)));
+        rq.charge(250); // clock behind the stamp (skew): nothing charged
+        rq.release_on(0, 400);
+        // busy: cpu0 100..300 + 300..400, cpu1 150..260; idle cpu1 260..
+        assert_eq!(rq.cpu_ns((1, 0)), 200);
+        assert_eq!(rq.cpu_ns((1, 1)), 110);
+        assert_eq!(rq.cpu_ns((2, 0)), 100);
+        assert_eq!(rq.pid_cpu_ns(1), 310);
+        assert_eq!(rq.total_cpu_ns(), 300 + 110);
+        rq.charge(10_000); // both CPUs idle: nothing accrues
+        assert_eq!(rq.total_cpu_ns(), 410);
+    }
+
     #[test]
     fn idle_when_nothing_runnable() {
         let mut rq = RunQueue::new();
@@ -497,5 +534,74 @@ mod tests {
         rq.enqueue((1, 0));
         assert_eq!(rq.pick_next_on(2, 6), Some((2, 0)));
         assert_eq!(rq.pick_next_on(3, 6), Some((1, 0))); // unpinned on exit
+    }
+
+    /// No starvation (bounded-exhaustive): over every sequence of up to
+    /// `DEPTH` scheduler operations on two CPUs (picks, preemption via
+    /// re-pick, release, block/wake/enqueue of competing tasks, BSP pinning),
+    /// a runnable task's position in the ready queue never increases, so it
+    /// is dispatched within (position + 1) picks on CPU 0. Competing tasks
+    /// can only be appended behind it.
+    #[test]
+    fn runnable_task_is_never_overtaken() {
+        const A: TaskKey = (1, 0);
+        const B: TaskKey = (2, 0);
+        const C: TaskKey = (3, 0);
+        const DEPTH: usize = 6;
+        const OPS: usize = 9;
+        fn pos(rq: &RunQueue) -> Option<usize> {
+            rq.ready.iter().position(|t| *t == A)
+        }
+        fn step(rq: &mut RunQueue, op: usize, now: u64) -> Option<TaskKey> {
+            match op {
+                0 => return rq.pick_next_on(0, now),
+                1 => return rq.pick_next_on(1, now),
+                2 => rq.release_on(1, now),
+                3 => rq.block(B, &[WaitOn::Sleep], None),
+                4 => rq.block(C, &[WaitOn::PipeReadable(1)], None),
+                5 => {
+                    rq.wake(WaitOn::Sleep);
+                }
+                6 => rq.enqueue(B),
+                7 => rq.enqueue(C),
+                _ => rq.pin_bsp(B),
+            }
+            None
+        }
+        fn dfs(rq: &RunQueue, depth: usize, now: u64, seen: &mut u64) {
+            *seen += 1;
+            if depth == 0 {
+                return;
+            }
+            for op in 0..OPS {
+                let mut next = RunQueue::new();
+                next.ready = rq.ready.clone();
+                next.blocked = rq.blocked.clone();
+                next.current = rq.current;
+                next.bsp_only = rq.bsp_only.clone();
+                let before = pos(rq);
+                let picked = step(&mut next, op, now);
+                if let Some(p) = before {
+                    if op == 0 && p == 0 {
+                        assert_eq!(picked, Some(A), "CPU 0 skipped the head of the queue");
+                    }
+                    if let Some(q) = pos(&next) {
+                        assert!(q <= p, "runnable task overtaken: op {op} moved it {p} -> {q}");
+                    } else {
+                        assert!(next.is_running(A), "runnable task lost by op {op}");
+                    }
+                }
+                dfs(&next, depth - 1, now + 1, seen);
+            }
+        }
+        let mut rq = RunQueue::new();
+        for t in [A, B, C] {
+            rq.enqueue(t);
+        }
+        // Start with A behind both competitors.
+        rq.ready = [B, C, A].into_iter().collect();
+        let mut seen = 0;
+        dfs(&rq, DEPTH, 1, &mut seen);
+        assert!(seen > 500_000);
     }
 }

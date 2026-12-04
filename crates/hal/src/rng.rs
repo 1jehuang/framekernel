@@ -70,7 +70,11 @@ pub fn rdtsc() -> u64 {
         static FAKE_TSC: AtomicU64 = AtomicU64::new(1);
         FAKE_TSC.fetch_add(1000, Ordering::Relaxed)
     }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(kani)]
+    {
+        kani::any()
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri), not(kani)))]
     {
         let lo: u32;
         let hi: u32;
@@ -133,6 +137,15 @@ pub fn hardware_entropy_u64() -> u64 {
         struct Hw;
         impl EntropySource for Hw {
             fn has_rdrand(&mut self) -> bool {
+                // CPUID is serializing (~100+ cycles, a VM exit under KVM)
+                // and this runs on every fork reseed: probe once, cache.
+                use core::sync::atomic::{AtomicU8, Ordering};
+                static CACHED: AtomicU8 = AtomicU8::new(0); // 0 unknown, 1 no, 2 yes
+                match CACHED.load(Ordering::Relaxed) {
+                    1 => return false,
+                    2 => return true,
+                    _ => {}
+                }
                 let ecx: u32;
                 // SAFETY: `cpuid` with EAX=1 is standard on x86_64; rbx saved/restored.
                 unsafe {
@@ -147,7 +160,9 @@ pub fn hardware_entropy_u64() -> u64 {
                         options(nomem, preserves_flags),
                     );
                 }
-                ecx & (1 << 30) != 0
+                let yes = ecx & (1 << 30) != 0;
+                CACHED.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+                yes
             }
             fn rdrand(&mut self) -> (bool, u64) {
                 let val: u64;
@@ -184,6 +199,7 @@ mod proofs {
 
     struct Model {
         supported: bool,
+        probes: u32,
         calls: u32,
         unsupported_call: bool,
         good: Option<u64>,
@@ -191,6 +207,7 @@ mod proofs {
 
     impl EntropySource for Model {
         fn has_rdrand(&mut self) -> bool {
+            self.probes += 1;
             self.supported
         }
         fn rdrand(&mut self) -> (bool, u64) {
@@ -218,6 +235,7 @@ mod proofs {
     fn prove_rdrand_use_is_guarded_and_bounded() {
         let mut m = Model {
             supported: kani::any(),
+            probes: 0,
             calls: 0,
             unsupported_call: false,
             good: None,
@@ -226,6 +244,8 @@ mod proofs {
         let r = mix_entropy(&mut m, tsc);
         assert!(!m.unsupported_call);
         assert!(m.calls <= 8);
+        // Cost: one capability probe per call (cached CPUID in `Hw`).
+        assert!(m.probes == 1);
         match m.good {
             Some(v) => assert_eq!(r, v ^ tsc.rotate_left(17)),
             // Fallback value not re-derived here: a 64-bit symbolic multiply

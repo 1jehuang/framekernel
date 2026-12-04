@@ -51,40 +51,17 @@ pub fn probe_controller(dev: &PciDevice) -> Option<NvmeInfo> {
     }
 }
 
-/// NVMe queue depth used by the HAL driver (entries per queue).
-pub const NVME_QUEUE_DEPTH: u16 = 16;
-/// BAR0 window the HAL will write doorbells into. Device-reported CAP.DSTRD
-/// values that would place a used doorbell outside it are rejected at init.
-pub const NVME_DOORBELL_WINDOW: u64 = 0x4000;
+// Doorbell/slot/PRP geometry: Verus-proved for every input
+// (root `crates/hal/verus/nvme_plan.rs`).
+#[path = "nvme_plan.rs"]
+mod plan;
+pub use plan::{
+    NVME_DOORBELL_WINDOW, NVME_QUEUE_DEPTH, Prp2, PrpPlan, nvme_cq_slot_offset,
+    nvme_doorbell_offset, nvme_prp_plan, nvme_sq_slot_offset,
+};
 
-/// BAR0 offset of the SQ-tail (`completion == false`) or CQ-head doorbell of
-/// `qid` for doorbell stride `dstrd`, or `None` if `dstrd` is not a valid
-/// 4-bit CAP field or the register would leave `NVME_DOORBELL_WINDOW`.
-#[inline]
-pub const fn nvme_doorbell_offset(qid: u16, completion: bool, dstrd: u64) -> Option<u64> {
-    if dstrd > 15 {
-        return None;
-    }
-    let idx = 2 * qid as u64 + completion as u64;
-    let off = 0x1000 + idx * (4u64 << dstrd);
-    if off + 4 <= NVME_DOORBELL_WINDOW {
-        Some(off)
-    } else {
-        None
-    }
-}
-
-/// Byte offset of SQ slot `tail` (64-byte entries) inside the owned 4 KiB SQ frame.
-#[inline]
-pub const fn nvme_sq_slot_offset(tail: u16) -> usize {
-    (tail % NVME_QUEUE_DEPTH) as usize * 64
-}
-
-/// Byte offset of CQ slot `head` (16-byte entries) inside the owned 4 KiB CQ frame.
-#[inline]
-pub const fn nvme_cq_slot_offset(head: u16) -> usize {
-    (head % NVME_QUEUE_DEPTH) as usize * 16
-}
+/// Completion entries rejected as stray (wrong CID or SQ id).
+pub static NVME_STRAY_CQES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod driver {
@@ -213,14 +190,18 @@ mod driver {
                             as *const CqEntry,
                     )
                 };
-                let phase = ((cqe.status_cid >> 16) & 1) != 0;
-                if phase == self.cq_phase {
-                    let status = (cqe.status_cid >> 17) & 0x7FFF;
-                    self.cq_head += 1;
-                    if self.cq_head == QUEUE_DEPTH {
-                        self.cq_head = 0;
-                        self.cq_phase = !self.cq_phase;
-                    }
+                // Device-written entry: validated by the Verus-proved decoder
+                // (phase, CID and SQ id) before anything is trusted.
+                let verdict = super::plan::nvme_cqe_decode(
+                    cqe.sq_head_id,
+                    cqe.status_cid,
+                    cid,
+                    self.qid,
+                    self.cq_phase,
+                );
+                if verdict != super::plan::CqeVerdict::NotReady {
+                    (self.cq_head, self.cq_phase) =
+                        super::plan::nvme_cq_advance(self.cq_head % QUEUE_DEPTH, self.cq_phase);
                     let cq_db = bar0
                         + super::nvme_doorbell_offset(self.qid, true, dstrd)
                             .ok_or("NVMe doorbell outside admitted window")?;
@@ -228,10 +209,20 @@ mod driver {
                     unsafe {
                         core::ptr::write_volatile(cq_db as *mut u32, self.cq_head as u32);
                     }
-                    if status != 0 {
-                        break Err("NVMe command completed with non-zero status");
+                    match verdict {
+                        super::plan::CqeVerdict::Done(0) => break Ok(cqe.dw0),
+                        super::plan::CqeVerdict::Done(_) => {
+                            break Err("NVMe command completed with non-zero status");
+                        }
+                        // Stray (stale/duplicate/foreign CID): consumed, never
+                        // completes this command; counts against the timeout.
+                        _ => {
+                            super::NVME_STRAY_CQES
+                                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                            spins += 1;
+                            continue;
+                        }
                     }
-                    break Ok(cqe.dw0);
                 }
                 if self.irq && crate::trap::idle_until_interrupt() {
                     wakes += 1;
@@ -836,6 +827,22 @@ mod layout_tests {
     }
 
     #[test]
+    fn cqe_decode_rejects_hostile_entries() {
+        use plan::{CqeVerdict::*, nvme_cqe_decode as d};
+        // Phase not flipped: not ready regardless of contents.
+        assert_eq!(d(0, 0x0000_0007, 7, 0, true), NotReady);
+        // Right phase, wrong CID or wrong SQ id: stray, never Done.
+        assert_eq!(d(0, 0x0001_0008, 7, 0, true), Stray);
+        assert_eq!(d(1 << 16, 0x0001_0007, 7, 0, true), Stray);
+        // Match: status decoded.
+        assert_eq!(d(0, 0x0001_0007, 7, 0, true), Done(0));
+        assert_eq!(d(1 << 16, 0x0003_0007 | (5 << 17), 7, 1, true), Done(5));
+        // Head wraps and flips phase only at the end of the ring.
+        assert_eq!(plan::nvme_cq_advance(NVME_QUEUE_DEPTH - 1, true), (0, false));
+        assert_eq!(plan::nvme_cq_advance(0, true), (1, true));
+    }
+
+    #[test]
     fn prp_gate() {
         let g = |a: u64| a == 0x5000 || a == 0x7000;
         assert!(nvme_prps_granted(0, 0, &[], g));
@@ -845,44 +852,6 @@ mod layout_tests {
         assert!(!nvme_prps_granted(0x5000, 0x7000, &[0x7008], g));
         assert!(!nvme_prps_granted(0x5000, 0x7000, &[0], g));
     }
-}
-
-/// PRP2 field of a multi-page read over the pre-mapped bounce frames.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Prp2 {
-    /// One page: PRP2 unused.
-    None,
-    /// Two pages: PRP2 is bounce frame `.0`.
-    Direct(usize),
-    /// More: PRP2 is the PRP-list frame holding bounce frames `1..=n`.
-    List(usize),
-}
-
-/// Plan for `read_pages`: PRP1 is always bounce frame 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PrpPlan {
-    pub prp2: Prp2,
-    /// 0-based 512-byte block count (CDW12 NLB, 16 bits).
-    pub nlb: u16,
-}
-
-/// Bounce-frame layout for a `pages`-page read with `bulk_len` mapped frames.
-/// `None` if the request is empty, exceeds the mapped frames, or would not fit
-/// one 4 KiB PRP list / the 16-bit NLB field.
-#[inline]
-pub const fn nvme_prp_plan(pages: usize, bulk_len: usize) -> Option<PrpPlan> {
-    if pages == 0 || pages > bulk_len || pages > 512 {
-        return None;
-    }
-    let prp2 = match pages {
-        1 => Prp2::None,
-        2 => Prp2::Direct(1),
-        n => Prp2::List(n - 1),
-    };
-    Some(PrpPlan {
-        prp2,
-        nlb: (pages * 8 - 1) as u16,
-    })
 }
 
 /// Data-path DMA capability gate: every physical page an NVMe command lets
@@ -898,10 +867,12 @@ pub fn nvme_prps_granted(
     list: &[u64],
     granted: impl Fn(u64) -> bool,
 ) -> bool {
-    let page = |a: u64| a & !0xfff;
-    (prp1 == 0 || granted(page(prp1)))
-        && (prp2 == 0 || granted(page(prp2)))
-        && list.iter().all(|&a| a != 0 && a & 0xfff == 0 && granted(a))
+    // Page extraction and list-entry format proved in `plan` (Verus).
+    plan::prp_page(prp1).is_none_or(&granted)
+        && plan::prp_page(prp2).is_none_or(&granted)
+        && list
+            .iter()
+            .all(|&a| plan::prp_list_entry_ok(a) && granted(a))
 }
 
 #[cfg(kani)]
@@ -948,6 +919,38 @@ mod proofs {
         if used {
             assert!(!nvme_prps_granted(prp1, prp2, &list[..n], |a| has(&g, a)));
         }
+    }
+
+    /// @proves_module:nvme
+    /// Poll loop over a hostile completion ring (the production decoder and
+    /// head advance): for any device-written dwords, the outstanding command
+    /// completes at most once, only from an entry carrying its CID/SQ id and
+    /// the expected phase, and the head never leaves the ring.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_nvme_cq_poll_hostile_ring() {
+        let ring: [(u32, u32); 4] = kani::any();
+        let cid: u16 = kani::any();
+        let sqid: u16 = kani::any();
+        let (mut head, mut phase) = (0u16, true);
+        let mut done = 0;
+        for &(dw2, dw3) in ring.iter() {
+            match plan::nvme_cqe_decode(dw2, dw3, cid, sqid, phase) {
+                plan::CqeVerdict::NotReady => break,
+                v => {
+                    if let plan::CqeVerdict::Done(_) = v {
+                        assert!(dw3 & 0xffff == cid as u32 && dw2 >> 16 == sqid as u32);
+                        done += 1;
+                    }
+                    (head, phase) = plan::nvme_cq_advance(head, phase);
+                    assert!(head < NVME_QUEUE_DEPTH);
+                    if done == 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(done <= 1);
     }
 
     /// @proves_module:nvme

@@ -24,7 +24,10 @@
 //! Trusted: the `TableMemory` implementation honours its spec (the x86 backend
 //! reads/writes identity-mapped table frames; `alloc_table` returns a zeroed
 //! frame no table already uses).
-#![cfg_attr(not(any(test, kani, target_os = "uefi", target_os = "none")), allow(dead_code))]
+#![cfg_attr(
+    not(any(test, kani, target_os = "uefi", target_os = "none")),
+    allow(dead_code)
+)]
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -701,7 +704,11 @@ pub proof fn lemma_aligned_page(va: u64)
         r is Ok ==> (flags.0 & FLAG_USER != 0 ==> user_range_spec(vaddr, 4096)),
         r is Ok ==> flags.0 & !(FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE | FLAG_PROT_NONE) == 0,
 ))]
-pub(crate) fn checked_leaf_4k(vaddr: u64, frame: u64, flags: PageFlags) -> Result<u64, &'static str> {
+pub(crate) fn checked_leaf_4k(
+    vaddr: u64,
+    frame: u64,
+    flags: PageFlags,
+) -> Result<u64, &'static str> {
     const SUPPORTED: u64 = FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE;
     if !is_canonical_address(vaddr) || vaddr & 4095 != 0 {
         return Err("noncanonical or unaligned 4K virtual address");
@@ -857,7 +864,11 @@ pub(crate) fn next_or_alloc<M: TableMemory>(
         Some(t) => t,
         None => return Err("OOM allocating page table"),
     };
-    m.write(table, index, fresh | FLAG_PRESENT | FLAG_WRITABLE | user_bit);
+    m.write(
+        table,
+        index,
+        fresh | FLAG_PRESENT | FLAG_WRITABLE | user_bit,
+    );
     Ok(fresh)
 }
 
@@ -1526,7 +1537,11 @@ pub(crate) open spec fn span_ok<C: PageCheck>(c: C, addr: u64, len: usize) -> bo
         len > 0 && user_range_spec(addr, len) && span_ok(*old(check), addr, len) ==> r is Ok,
         forall|p: u64| #[trigger] final(check).accepts(p) == old(check).accepts(p),
 ))]
-pub(crate) fn validate_copy_span<C: PageCheck>(addr: u64, len: usize, check: &mut C) -> Result<(), i64> {
+pub(crate) fn validate_copy_span<C: PageCheck>(
+    addr: u64,
+    len: usize,
+    check: &mut C,
+) -> Result<(), i64> {
     if len == 0 || !is_valid_user_range(addr, len) {
         return Err(-EFAULT);
     }
@@ -1553,8 +1568,7 @@ pub(crate) fn validate_copy_span<C: PageCheck>(addr: u64, len: usize, check: &mu
             forall|p: u64| first <= p < page && p & 0xfff == 0 ==> #[trigger] old(check).accepts(p),
         decreases last - page,
     ))]
-    loop
-    {
+    loop {
         #[cfg(verus_keep_ghost)]
         proof! { assert(page + 4096 <= USER_MAX); assert(user_range_spec(page, 4096)); }
         if !check.accessible(page) {

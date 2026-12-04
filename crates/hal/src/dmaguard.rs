@@ -16,10 +16,7 @@
 
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
-const PAGE: u64 = 4096;
-const USER: u64 = 0b01;
-const DMA: u64 = 0b10;
-const PER_WORD: u64 = 32;
+use crate::dmaguard_step::{DMA, PER_WORD, USER};
 
 /// Outcome of a claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,19 +32,15 @@ pub enum Claim {
 fn claim_in(word: &AtomicU64, shift: u64, want: u64, forbid: u64) -> Claim {
     let mut cur = word.load(Ordering::Acquire);
     loop {
-        let tag = (cur >> shift) & 0b11;
-        if tag & forbid != 0 {
+        // Word value: Verus `dmaguard_step::claim_step` (never USER|DMA,
+        // other frames untouched).
+        let Some(next) = crate::dmaguard_step::claim_step(cur, shift, want, forbid) else {
             return Claim::Conflict;
-        }
-        if tag & want != 0 {
+        };
+        if next == cur {
             return Claim::Ok;
         }
-        match word.compare_exchange_weak(
-            cur,
-            cur | (want << shift),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match word.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return Claim::Ok,
             Err(now) => cur = now,
         }
@@ -56,7 +49,8 @@ fn claim_in(word: &AtomicU64, shift: u64, want: u64, forbid: u64) -> Claim {
 
 #[inline]
 fn clear_in(word: &AtomicU64, shift: u64) {
-    word.fetch_and(!(0b11 << shift), Ordering::Release);
+    // Clears exactly this frame's tag: Verus `dmaguard_step::clear_mask`.
+    word.fetch_and(crate::dmaguard_step::clear_mask(shift), Ordering::Release);
 }
 
 static TABLE: AtomicPtr<AtomicU64> = AtomicPtr::new(core::ptr::null_mut());
@@ -104,9 +98,10 @@ fn table() -> &'static [AtomicU64] {
 }
 
 fn slot(addr: u64) -> Option<(&'static AtomicU64, u64)> {
-    let idx = addr.checked_sub(BASE.load(Ordering::Relaxed))? / PAGE;
-    let w = table().get((idx / PER_WORD) as usize)?;
-    Some((w, (idx % PER_WORD) * 2))
+    let t = table();
+    // In-bounds word, even shift <= 62: Verus `dmaguard_step::slot_of`.
+    let (i, s) = crate::dmaguard_step::slot_of(addr, BASE.load(Ordering::Relaxed), t.len())?;
+    Some((&t[i], s))
 }
 
 /// Before mapping `addr` into a user address space. Frames outside the

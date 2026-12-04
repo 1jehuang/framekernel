@@ -78,9 +78,6 @@ pub const FEATURE_MAX_QUEUES_EXT: u8 = 7;
 pub const FEATURE_AENQ_CONFIG: u8 = 26;
 pub const FEATURE_HOST_ATTR_CONFIG: u8 = 28;
 
-/// Admin queue geometry (64-byte entries).
-pub const ADMIN_ENTRY_SIZE: usize = 64;
-
 /// Diagnostics for bring-up on real hardware: the last failed admin command as
 /// `opcode << 24 | status << 16 | feature_id << 8`, and the device's
 /// `supported_features` bitmap from DEVICE_ATTRIBUTES.
@@ -132,23 +129,52 @@ pub fn last_admin_failure() -> Option<(u8, u8, u8)> {
 pub fn supported_features() -> u32 {
     DEV_SUPPORTED_FEATURES.load(core::sync::atomic::Ordering::Relaxed)
 }
-pub const ADMIN_QUEUE_DEPTH: u16 = 32;
 pub const AENQ_DEPTH: u16 = 16;
 
-/// I/O ring depth (power of 2, free-running u16 counters are masked with depth-1).
-/// 256 = Linux's ENA_MIN_RING_SIZE: smaller IO rings are untested by AWS's own
-/// driver and are the leading suspect for c8a.metal's CREATE_SQ status 6.
-pub const ENA_RING_DEPTH: usize = 256;
-/// Per-descriptor packet buffer size. MTU is forced to 1500 so frames fit one buffer.
-pub const BUF_SIZE: usize = 2048;
-pub const ENA_MTU: u32 = 1500;
-const BUFS_PER_FRAME: usize = 4096 / BUF_SIZE;
-const BUF_FRAMES: usize = ENA_RING_DEPTH / BUFS_PER_FRAME;
+// Ring/doorbell geometry: Verus-proved for every counter and offset
+// (root `crates/hal/verus/ena_slots.rs`).
+#[path = "ena_slots.rs"]
+mod slots;
+pub use slots::{
+    ADMIN_ENTRY_SIZE, ADMIN_QUEUE_DEPTH, BUF_SIZE, ENA_DOORBELL_WINDOW, ENA_RING_DEPTH,
+    RX_CDESC_SIZE, RX_DESC_SIZE, TX_CDESC_SIZE, TX_DESC_SIZE, admin_slot_offset,
+    doorbell_offset_admitted, io_slot_offset,
+};
+use slots::{BUF_FRAMES, BUFS_PER_FRAME};
 
-pub const TX_DESC_SIZE: usize = 16;
-pub const TX_CDESC_SIZE: usize = 8;
-pub const RX_DESC_SIZE: usize = 16;
-pub const RX_CDESC_SIZE: usize = 16;
+/// RX/TX completions rejected because their device-written `req_id` named a
+/// slot the device did not own (out of ring, never posted, or already completed).
+pub static ENA_STRAY_CDESCS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Mark in-ring slot `slot` as owned by the device.
+fn own_set(map: &mut [u64; ENA_RING_DEPTH / 64], slot: usize) {
+    if slot < ENA_RING_DEPTH {
+        let (w, b) = slots::owned_bit(slot);
+        map[w] |= b;
+    }
+}
+
+/// Whether in-ring slot `slot` is owned by the device.
+fn own_test(map: &[u64; ENA_RING_DEPTH / 64], slot: usize) -> bool {
+    slot < ENA_RING_DEPTH && {
+        let (w, b) = slots::owned_bit(slot);
+        map[w] & b != 0
+    }
+}
+
+/// Consume a device-written completion `req_id`: true (and ownership returns
+/// to the driver) only if it names an in-ring slot the device owns, so each
+/// posting completes at most once.
+fn own_take(map: &mut [u64; ENA_RING_DEPTH / 64], id: u16) -> bool {
+    let ok = slots::tx_accept(id, own_test(map, id as usize));
+    if ok {
+        let (w, b) = slots::owned_bit(id as usize);
+        map[w] &= !b;
+    }
+    ok
+}
+
+pub const ENA_MTU: u32 = 1500;
 
 const DIRECTION_TX: u8 = 1;
 const DIRECTION_RX: u8 = 2;
@@ -746,29 +772,6 @@ pub fn probe(dev: &PciDevice) -> Option<EnaInfo> {
     })
 }
 
-/// Byte offset of admin slot `counter` inside its 4 KiB AQ/ACQ frame.
-/// Always 64-byte aligned with `off + 64 <= 4096` (proved below).
-#[inline]
-pub const fn admin_slot_offset(counter: u16) -> usize {
-    ((counter as usize) & (ADMIN_QUEUE_DEPTH as usize - 1)) * ADMIN_ENTRY_SIZE
-}
-
-/// Size of the BAR0 window the HAL will write I/O doorbells into.
-pub const ENA_DOORBELL_WINDOW: usize = 0x4000;
-
-/// Admission for a device-reported doorbell register offset: 4-byte aligned, inside the
-/// doorbell window and not one of the control registers below `0x1000`.
-#[inline]
-pub const fn doorbell_offset_admitted(offset: usize) -> bool {
-    offset.is_multiple_of(4) && offset >= 0x1000 && offset <= ENA_DOORBELL_WINDOW - 4
-}
-
-/// Byte offset of I/O ring slot `counter` for `entry` sized descriptors (`depth` entries).
-#[inline]
-pub const fn io_slot_offset(counter: u16, entry: usize) -> usize {
-    ((counter as usize) & (ENA_RING_DEPTH - 1)) * entry
-}
-
 #[inline]
 fn buf_addr(frames: &[PhysFrame; BUF_FRAMES], i: usize) -> u64 {
     frames[i / BUFS_PER_FRAME].addr() + ((i % BUFS_PER_FRAME) * BUF_SIZE) as u64
@@ -799,6 +802,10 @@ pub struct Ena {
     tx_tail: RingCursor,
     tx_cq_head: RingCursor,
     tx_inflight: usize,
+    /// Slots currently owned by the device (posted, not yet completed).
+    /// Completions naming any other slot are rejected (no double completion).
+    tx_owned: [u64; ENA_RING_DEPTH / 64],
+    rx_owned: [u64; ENA_RING_DEPTH / 64],
     rx_tail: RingCursor,
     rx_cq_head: RingCursor,
     tx_db: u32,
@@ -1036,6 +1043,8 @@ impl Ena {
             tx_tail: RingCursor::new(depth),
             tx_cq_head: RingCursor::new(depth),
             tx_inflight: 0,
+            tx_owned: [0; ENA_RING_DEPTH / 64],
+            rx_owned: [0; ENA_RING_DEPTH / 64],
             rx_tail: RingCursor::new(depth),
             rx_cq_head: RingCursor::new(depth),
             tx_db: 0,
@@ -1281,6 +1290,7 @@ impl Ena {
         }
         let d = encode_rx_desc(addr, BUF_SIZE as u16, slot as u16, self.rx_tail.phase());
         Self::write_bytes(&self.rx_sq, slot * RX_DESC_SIZE, &d);
+        own_set(&mut self.rx_owned, slot);
         self.rx_tail.advance();
     }
 
@@ -1291,12 +1301,17 @@ impl Ena {
                 &self.tx_cq,
                 io_slot_offset(self.tx_cq_head.counter, TX_CDESC_SIZE),
             );
-            if decode_tx_cdesc(&c, self.tx_cq_head.phase()).is_none() {
+            let Some(id) = decode_tx_cdesc(&c, self.tx_cq_head.phase()) else {
                 break;
-            }
+            };
             self.tx_cq_head.advance();
-            self.tx_inflight -= 1;
             reaped = true;
+            // Device-written req_id: only an in-flight slot completes, once.
+            if own_take(&mut self.tx_owned, id) {
+                self.tx_inflight -= 1;
+            } else {
+                ENA_STRAY_CDESCS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
         }
         if reaped && self.tx_cq_head_db != 0 {
             self.wr(self.tx_cq_head_db as usize, self.tx_cq_head.counter as u32);
@@ -1318,6 +1333,9 @@ impl Ena {
             return Err("ENA TX ring full");
         }
         let slot = self.tx_tail.slot();
+        if own_test(&self.tx_owned, slot) {
+            return Err("ENA TX slot still owned by device");
+        }
         let addr = buf_addr(&self.tx_bufs, slot);
         // LLQ entries also carry `addr` for bytes past the inline header.
         if !self.gate(addr, frame.len() as u64) {
@@ -1344,6 +1362,7 @@ impl Ena {
                 &d,
             );
         }
+        own_set(&mut self.tx_owned, slot);
         self.tx_tail.advance();
         self.tx_inflight += 1;
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -1399,13 +1418,20 @@ impl Ena {
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.rx_cq_head.advance();
             let id = comp.req_id as usize;
-            let len = comp.len as usize;
-            let got = if comp.first
-                && comp.last
-                && id < ENA_RING_DEPTH
-                && len > 0
-                && len <= out.len().min(BUF_SIZE)
-            {
+            // Device-written req_id/len: the Verus-proved gate admits only a
+            // posted, not-yet-completed slot with a length inside its buffer.
+            let owned = own_take(&mut self.rx_owned, comp.req_id);
+            if !owned {
+                ENA_STRAY_CDESCS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            let got = if let Some(len) = slots::rx_accept(
+                comp.first,
+                comp.last,
+                comp.req_id,
+                comp.len,
+                out.len(),
+                owned,
+            ) {
                 // SAFETY: `id < ENA_RING_DEPTH` selects a driver-owned RX buffer and
                 // `len <= BUF_SIZE` bounds the copy within it.
                 unsafe {
@@ -1419,8 +1445,12 @@ impl Ena {
             } else {
                 None // multi-descriptor or malformed frame: drop
             };
-            // Recycle: post a fresh buffer at the tail (buffer index == slot, rings move in lockstep).
-            self.post_rx();
+            // Recycle: post a fresh buffer at the tail (buffer index == slot, rings
+            // move in lockstep). A stray completion returned no buffer, so posting
+            // one would overrun the ring.
+            if owned {
+                self.post_rx();
+            }
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             self.wr(self.rx_db as usize, self.rx_tail.counter as u32);
             if self.rx_cq_head_db != 0 {
@@ -1465,6 +1495,10 @@ impl Ena {
         }
         let _ = crate::iommu::poll_faults();
         let slot = self.tx_tail.slot();
+        if own_test(&self.tx_owned, slot) {
+            crate::mm::dealloc_frame(f);
+            return Err("ENA stale probe: TX slot still owned by device");
+        }
         if self.llq_base != 0 {
             let frame = [0u8; STALE_PROBE_LEN];
             // Inline header comes from `frame`; the rest is fetched from the
@@ -1485,6 +1519,7 @@ impl Ena {
                 &d,
             );
         }
+        own_set(&mut self.tx_owned, slot);
         self.tx_tail.advance();
         self.tx_inflight += 1;
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -1867,6 +1902,34 @@ mod tests {
     }
 
     #[test]
+    fn hostile_completions_never_double_complete() {
+        let mut m = [0u64; ENA_RING_DEPTH / 64];
+        // Never posted, out of ring: rejected.
+        assert!(!own_take(&mut m, 3));
+        assert!(!own_take(&mut m, ENA_RING_DEPTH as u16));
+        assert!(!own_take(&mut m, u16::MAX));
+        own_set(&mut m, 3);
+        own_set(&mut m, 200);
+        assert!(own_test(&m, 200));
+        // Each posting completes exactly once.
+        assert!(own_take(&mut m, 3));
+        assert!(!own_take(&mut m, 3));
+        assert!(own_take(&mut m, 200));
+        assert_eq!(m, [0; ENA_RING_DEPTH / 64]);
+        // RX gate: length bounded by the posted buffer and the caller.
+        assert_eq!(slots::rx_accept(true, true, 3, 60, 1514, true), Some(60));
+        assert_eq!(slots::rx_accept(true, true, 3, 60, 1514, false), None);
+        assert_eq!(slots::rx_accept(true, true, 3, 0, 1514, true), None);
+        assert_eq!(slots::rx_accept(true, true, 3, 1515, 1514, true), None);
+        assert_eq!(
+            slots::rx_accept(true, true, 3, BUF_SIZE as u16 + 1, 9000, true),
+            None
+        );
+        assert_eq!(slots::rx_accept(true, false, 3, 60, 1514, true), None);
+        assert_eq!(slots::rx_accept(true, true, 256, 60, 1514, true), None);
+    }
+
+    #[test]
     fn doorbell_admission_and_slot_offsets() {
         for bad in [
             0,
@@ -2071,6 +2134,35 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// @proves_module:ena
+    /// TX reap over a hostile completion queue (production `own_set` /
+    /// `own_take`): whatever `req_id`s the device writes, in-flight never
+    /// underflows and each posted slot is reclaimed at most once.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_ena_reap_hostile_req_ids() {
+        let mut m = [0u64; ENA_RING_DEPTH / 64];
+        let posted: [u8; 2] = kani::any();
+        let mut inflight = 0usize;
+        for p in posted {
+            if !own_test(&m, p as usize) {
+                own_set(&mut m, p as usize);
+                inflight += 1;
+            }
+        }
+        let ids: [u16; 4] = kani::any();
+        let mut reclaimed = 0usize;
+        for id in ids {
+            if own_take(&mut m, id) {
+                assert!(posted.contains(&(id as u8)) && (id as usize) < ENA_RING_DEPTH);
+                assert!(inflight > 0);
+                inflight -= 1;
+                reclaimed += 1;
+            }
+        }
+        assert!(reclaimed <= 2 && inflight + reclaimed <= 2);
+    }
 
     /// @proves_module:ena
     /// Every admin slot the driver writes or polls lies inside its owned 4 KiB frame.

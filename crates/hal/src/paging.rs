@@ -314,8 +314,13 @@ mod x86_64 {
                 let on = option_env!("RK_NO_KPTI").is_none();
                 kpti::ON.store(on, Ordering::Release);
                 crate::kprintln!(
-                    "[rust-kernel] KPTI: {} ({n} kernel pages in user page tables)",
-                    if on { "on" } else { "off (RK_NO_KPTI)" }
+                    "[rust-kernel] KPTI: {} ({n} kernel pages in user page tables, sections {})",
+                    if on { "on" } else { "off (RK_NO_KPTI)" },
+                    if kpti::ATTESTED.load(Ordering::Acquire) {
+                        "attested"
+                    } else {
+                        "UNSTAMPED"
+                    }
                 );
             }
             Err(e) => crate::kprintln!("[rust-kernel] KPTI: off ({e})"),
@@ -1252,6 +1257,53 @@ mod x86_64 {
         /// built and the stubs are KPTI-aware).
         pub(in super::super) static ON: AtomicBool = AtomicBool::new(false);
 
+        /// Build-time attestation of the KPTI sections, stamped into the
+        /// linked image by `scripts/check-kpti-image.py --stamp` after it
+        /// validated them: `[MAGIC0, MAGIC1, state, kentry_rva, kentry_len,
+        /// kdata_rva, kdata_len]`, state 1 = stamped, 0 = not stamped.
+        #[used]
+        static KPTI_EXPECT: [u64; 7] = [
+            0x3150_5845_4954_504b, // "KPTIEXP1"
+            0x6d61_7473_2d31_506b, // "kP1-stam"
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+
+        fn expect(i: usize) -> u64 {
+            // SAFETY: in-bounds element of an immutable static; volatile so
+            // the post-link stamp is read rather than the compile-time zeros.
+            unsafe { (&raw const KPTI_EXPECT[i]).read_volatile() }
+        }
+
+        /// The image carried a build-time section stamp and the running
+        /// spans matched it (a stamped mismatch is fatal).
+        pub(in super::super) static ATTESTED: AtomicBool = AtomicBool::new(false);
+
+        /// KP-1: the runtime `.kentry`/`.kdata` spans must be well formed
+        /// (Verus `entry_sections_ok`) and, when the image is stamped, equal
+        /// what the build-time image check validated. Fatal otherwise: a
+        /// wrong span would map unintended kernel memory into every user root.
+        fn attest(text: (u64, u64), data: (u64, u64)) {
+            assert!(
+                crate::kpti_plan::entry_sections_ok(text.0, text.1, data.0, data.1),
+                "KP-1: malformed .kentry/.kdata spans"
+            );
+            if expect(2) != 1 {
+                return;
+            }
+            let ok = text.1 == expect(4)
+                && data.1 == expect(6)
+                && text.0.wrapping_sub(data.0) == expect(3).wrapping_sub(expect(5));
+            assert!(
+                ok,
+                "KP-1: .kentry/.kdata differ from the build-time image check"
+            );
+            ATTESTED.store(true, Ordering::Release);
+        }
+
         fn map_span(t: u64, start: u64, len: u64, flags: PageFlags) -> Result<u64, &'static str> {
             // Verified (Verus, KP-1): `[first, end)` holds exactly the pages
             // `in_span` (the allowlist check) accepts; a wrapping span is refused.
@@ -1278,6 +1330,7 @@ mod x86_64 {
             let t = core::mem::ManuallyDrop::new(t).addr();
             let text = crate::highhalf::section(b".kentry").ok_or("no .kentry section")?;
             let data = crate::highhalf::section(b".kdata").ok_or("no .kdata section")?;
+            attest(text, data);
             let mut n = map_span(t, text.0, text.1, PageFlags(FLAG_PRESENT))?;
             n += map_span(t, data.0, data.1, PageFlags::KERNEL_RW)?;
             let mut err = None;
@@ -1310,21 +1363,9 @@ mod x86_64 {
             let s = mm::alloc_frame_charged().ok()?;
             let s_addr = s.addr();
             core::mem::forget(s);
-            // SAFETY: `s_addr` is a fresh exclusively owned frame; `root` and
-            // `t` are live PML4 frames (read only). All are direct-mapped.
-            unsafe {
-                let dst = crate::phys::ptr::<u64>(s_addr);
-                let tp = crate::phys::ptr::<u64>(t) as *const u64;
-                let rp = crate::phys::ptr::<u64>(root) as *const u64;
-                for i in 0..512 {
-                    let e = if i < crate::phys::KERNEL_HALF_SLOT {
-                        rp.add(i).read_volatile()
-                    } else {
-                        tp.add(i).read_volatile()
-                    };
-                    dst.add(i).write_volatile(e);
-                }
-            }
+            // `s_addr` is a fresh exclusively owned frame; `root` and `t` are
+            // live PML4 frames (read only). Kani: `proves_fill_shadow`.
+            walk::fill_shadow_in(&mut ActiveTables, s_addr, root, t);
             Some(s_addr)
         }
 
@@ -1882,6 +1923,52 @@ pub fn retire_stale(leaf: StaleLeaf, ack: &FlushAck) -> Option<Unmapped> {
 }
 
 #[cfg(kani)]
+mod shadow_copy_proofs {
+    use super::walk::{TableMemory, fill_shadow_in};
+    use crate::phys::KERNEL_HALF_SLOT;
+
+    /// Three PML4 frames: shadow 0x1000, process root 0x2000, template 0x3000.
+    struct Three {
+        t: [[u64; 512]; 3],
+    }
+    impl TableMemory for Three {
+        fn read(&self, table: u64, index: usize) -> u64 {
+            assert!(index < 512);
+            self.t[(table / 0x1000 - 1) as usize][index]
+        }
+        fn write(&mut self, table: u64, index: usize, entry: u64) {
+            assert!(table == 0x1000 && index < 512);
+            self.t[0][index] = entry;
+        }
+        fn alloc_table(&mut self) -> Option<u64> {
+            None
+        }
+    }
+
+    /// `new_shadow`'s copy: every shadow slot equals the process root's in
+    /// the user half and the template's in the kernel half (so no kernel
+    /// mapping outside the template reaches the shadow), only the shadow is
+    /// written, and every access is in bounds.
+    /// @proves_module:paging
+    #[kani::proof]
+    #[kani::unwind(513)]
+    fn proves_fill_shadow() {
+        let mut m = Three { t: kani::any() };
+        let before = m.t;
+        fill_shadow_in(&mut m, 0x1000, 0x2000, 0x3000);
+        let k: usize = kani::any();
+        kani::assume(k < 512);
+        let want = if k < KERNEL_HALF_SLOT {
+            before[1][k]
+        } else {
+            before[2][k]
+        };
+        assert!(m.t[0][k] == want);
+        assert!(m.t[1][k] == before[1][k] && m.t[2][k] == before[2][k]);
+    }
+}
+
+#[cfg(kani)]
 mod stale_proofs {
     /// A stale leaf is reclaimed only after an acknowledged shootdown of its
     /// own root that began after the clear; any other ack leaks it.
@@ -2124,6 +2211,23 @@ pub(crate) mod walk {
         unmap_4k_entry_in,
     };
     use super::*;
+
+    /// Fill the KPTI shadow PML4 `dst`: user-half slots (`< KERNEL_HALF_SLOT`)
+    /// from the process root `root`, kernel-half slots from the KPTI template
+    /// `tmpl` (which maps only the entry allowlist).
+    pub(crate) fn fill_shadow_in<M: TableMemory>(m: &mut M, dst: u64, root: u64, tmpl: u64) {
+        let mut i = 0;
+        while i < 512 {
+            let src = if i < crate::phys::KERNEL_HALF_SLOT {
+                root
+            } else {
+                tmpl
+            };
+            let e = m.read(src, i);
+            m.write(dst, i, e);
+            i += 1;
+        }
+    }
 
     /// Allocate any missing intermediate tables (user-accessible) down to the
     /// page table covering `vaddr`, so a later leaf install there cannot fail.

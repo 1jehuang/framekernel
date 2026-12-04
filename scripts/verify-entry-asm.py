@@ -437,7 +437,9 @@ class Checker:
             return st.r[op]
         if op in R32:
             v = st.r[R32[op]]
-            return v if isinstance(v, int) else ("lo32", v)
+            # A 32-bit register operand is the low half (found by
+            # check-entry-semantics.py: `test eax,eax` on rax = 1<<32 is zero).
+            return v & 0xFFFFFFFF if isinstance(v, int) else ("lo32", v)
         if re.fullmatch(r"-?0x[0-9a-f]+|-?\d+", op):
             return int(op, 0) & MASK
         if "PTR" in op or "[" in op or "gs:" in op:
@@ -532,7 +534,9 @@ class Checker:
                     s.setreg(st, args[0], a[1] if a[0] == "G" else P(a[0], a[1]))
                 elif mn == "xor" and args[0] == args[1]:
                     s.setreg(st, args[0], 0)
+                    st.flags = None
                 elif mn in ("and", "sub", "add") and args[0] == "rsp":
+                    st.flags = None
                     rsp, k = st.r["rsp"], int(args[1], 0)
                     if mn == "sub":
                         st.r["rsp"] = P(rsp[1], rsp[2] - k)
@@ -563,6 +567,7 @@ class Checker:
                     else:
                         r = ("op", mn, a, b)
                     s.setreg(st, args[0], r)
+                    st.flags = None  # result flags are not modelled
                 elif mn == "rdmsr":
                     if st.r["rcx"] != 0xC0000101:
                         raise Fail(f"rdmsr of unexpected MSR {st.r['rcx']!r}")
@@ -609,6 +614,16 @@ class Checker:
                     st.if0 = True
                 elif mn in ("fxsave64", "xsave64", "xsavec64"):
                     a = addr_of(st, args[0])
+                    if mn != "fxsave64":
+                        s.xsave_rfbm(st, mn)
+                    if mn == "xsave64":
+                        # Standard-format XSAVE never writes header bytes 8..63;
+                        # XRSTOR #GPs on a stray bit, so they must be zeroed first.
+                        for off in range(512, 576, 8):
+                            v = st.mem.get((a[0], a[1] + off))
+                            if v != (8, 0):
+                                raise Fail(f"xsave64 header qword +{off:#x} not zeroed before save: {v!r}")
+                    st.fp_saved = True
                     # FXSAVE: 512 bytes. XSAVE/XSAVEC with XCR0_MANAGED (x87|SSE|AVX):
                     # at most legacy 512 + header 64 + AVX 256 = 832 bytes.
                     s.havoc(st, a[0], a[1], 512 if mn == "fxsave64" else 832)
@@ -620,6 +635,10 @@ class Checker:
                         st.fxarea, st.fxreset = a, False
                 elif mn in ("fxrstor64", "xrstor64"):
                     a = addr_of(st, args[0])
+                    if mn == "xrstor64":
+                        s.xsave_rfbm(st, mn)
+                    if s.spec.get("save_before_load") and a[0] != "G" and not getattr(st, "fp_saved", False):
+                        raise Fail(f"{mn} from {a!r} before the live FP state was saved (clobbers it)")
                     if mn == "fxrstor64" and a[0] == "G":
                         st.fxreset = True
                     elif mn == "fxrstor64" and s.spec.get("fx_contract") and getattr(st, "fxarea", None) is not None:
@@ -628,10 +647,12 @@ class Checker:
                         st.fxrestored = True
                 elif mn == "lock" and ops.startswith("inc"):
                     a = addr_of(st, ops.split(None, 1)[1])
+                    st.flags = None
                     if a[0] != "G":
                         raise Fail("lock inc on non-global")
                 elif mn == "call":
                     st.pc = pc
+                    st.flags = None  # SysV: callees clobber RFLAGS status bits
                     last = nxt >= len(s.insns) or s.insns[nxt][1].startswith("ud2")
                     s.do_call(st, last)
                     if last:
@@ -647,7 +668,17 @@ class Checker:
                 pc = nxt
         return s.paths
 
+    def xsave_rfbm(s, st, mn):
+        """XSAVE*/XRSTOR requested-feature bitmap EDX:EAX must be exactly
+        XCR0_MANAGED (x87|SSE|AVX): fewer bits leave user state live across
+        tasks, more bits overflow the 832-byte area bound."""
+        eax, edx = s.val(st, "eax"), s.val(st, "edx")
+        if not (isinstance(eax, int) and isinstance(edx, int)) or (eax & 0xFFFFFFFF, edx & 0xFFFFFFFF) != (0b111, 0):
+            raise Fail(f"{mn} RFBM edx:eax = {edx!r}:{eax!r}, not XCR0_MANAGED 0:0x7")
+
     def decide(s, st, mn):
+        if st.flags is None:
+            raise Fail(f"`{mn}` on flags the model does not track (written by arithmetic/call or never set)")
         kind, a, b = st.flags
         if isinstance(a, int) and isinstance(b, int):
             z = (a & b if kind == "test" else a - b) & MASK == 0
@@ -906,7 +937,7 @@ def trampoline_spec(name):
         CHAIN.append((name, st))
 
     return dict(init=init, post=post, exits={"iretq"}, kbases={"K", "EC"}, call_seq=[],
-                cr3_exit=lambda st, how: "U")
+                cr3_exit=lambda st, how: "U", save_before_load=not resume)
 
 
 CHAIN = []
@@ -1122,6 +1153,12 @@ MUTANTS = [
     ("IF: enter trampoline cli dropped", "enter_user_trampoline", _drop(lambda t: t == "cli")),
     ("IF: resume trampoline cli dropped", "resume_user_trampoline", _drop(lambda t: t == "cli")),
     ("IF: iret_resume cli dropped", "iret_resume", _drop(lambda t: t == "cli")),
+    # XSAVE/XRSTOR ordering and RFBM (enter_user_trampoline)
+    ("XSAVE: header qword not zeroed", "enter_user_trampoline", _drop(lambda t: t.startswith("mov    QWORD PTR [rsp+0x220],0x0"))),
+    ("XSAVE: RFBM edx not cleared", "enter_user_trampoline", _drop(lambda t: t.startswith("xor    edx,edx"), 0)),
+    ("XRSTOR: RFBM edx not cleared", "enter_user_trampoline", _drop(lambda t: t.startswith("xor    edx,edx"), 1)),
+    ("XRSTOR: RFBM eax wrong", "enter_user_trampoline", _sub("mov    eax,0x7", "mov    eax,0x3", 1)),
+    ("XSAVE: parent FP state not saved", "enter_user_trampoline", _drop(lambda t: t.startswith("xsave64"))),
     ("KPTI: trap CR3 from user slot", "isr_tlb_shootdown", _sub("mov    rax,QWORD PTR [rsp+0x30]", "mov    rax,QWORD PTR [rsp+0x38]")),
 ]
 
@@ -1165,7 +1202,7 @@ def main():
     d = d[: d.index("\n    }\n")]
     need(re.search(r"\breturn\b", d) is None and d.count("plan_sysret(") == 1,
          "dispatch_syscall has a return path that bypasses plan_sysret")
-    need(re.search(r"pub const XCR0_MANAGED: u64 = 0b111;", src("crates/hal/src/xstate.rs")),
+    need(re.search(r"pub const XCR0_MANAGED: u64 = 0b111;", src("crates/hal/src/xstate_plan.rs")),
          "XSAVE area bound assumes XCR0_MANAGED = x87|SSE|AVX")
     ga = re.findall(r"type_attr: (0x[0-9A-Fa-f]+)", TRAP_RS)
     need(ga and all(int(g, 16) == 0x8E for g in ga),

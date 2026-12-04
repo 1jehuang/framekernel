@@ -603,6 +603,20 @@ pub(crate) mod x86_64 {
     static AP_NMI_TOP: [AtomicU64; crate::tlb::MAX_CPUS] =
         [const { AtomicU64::new(0) }; crate::tlb::MAX_CPUS];
 
+    /// KP-1 ledger: the `[#DF IST, RSP0, NMI IST]` TSS values of each CPU, as
+    /// computed by the Verus-proved `kpti_plan::{tss_slot, ap_stack_slots}`
+    /// and written to that CPU's TSS. `entry_stack_tops` reports these (and
+    /// panics if the live TSS ever disagrees), so the KPTI template maps
+    /// pages derived from the proved layout, not from raw TSS reads.
+    static STACK_SLOTS: [[AtomicU64; 3]; crate::tlb::MAX_CPUS] =
+        [const { [const { AtomicU64::new(0) }; 3] }; crate::tlb::MAX_CPUS];
+
+    fn record_slots(cpu: usize, s: (u64, u64, u64)) {
+        STACK_SLOTS[cpu][0].store(s.0, Ordering::Release);
+        STACK_SLOTS[cpu][1].store(s.1, Ordering::Release);
+        STACK_SLOTS[cpu][2].store(s.2, Ordering::Release);
+    }
+
     /// NMI, paranoid entry (like Linux): an NMI can land anywhere, including
     /// between `syscall` and `swapgs`, so GS.base is read from the MSR and
     /// `swapgs` runs only if it is not a kernel entry slot
@@ -754,6 +768,11 @@ pub(crate) mod x86_64 {
             return false;
         }
         let top = |k: u64| base + (k + 1) * IST_PAGES * 4096;
+        // Verus (KP-1): three disjoint stacks, slot k in region k.
+        let Some(slots) = crate::kpti_plan::ap_stack_slots(base, IST_PAGES * 4096, KPTI_SLOT_BYTES)
+        else {
+            return false;
+        };
         // SAFETY: slot `index` belongs to this AP alone (indices are unique
         // per online CPU) and is written before the GDT/TR load that makes the
         // CPU use it. The descriptors are the BSP template plus a TSS
@@ -761,9 +780,10 @@ pub(crate) mod x86_64 {
         // live segment caches stay valid across `lgdt`.
         unsafe {
             let tss = &raw mut AP_TSS[index];
-            (*tss).ist[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = top(0) - KPTI_SLOT_BYTES;
-            (*tss).rsp[0] = top(1) - KPTI_SLOT_BYTES;
-            (*tss).ist[(NMI_IST_INDEX - 1) as usize] = top(2) - KPTI_SLOT_BYTES;
+            (*tss).ist[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = slots.0;
+            (*tss).rsp[0] = slots.1;
+            (*tss).ist[(NMI_IST_INDEX - 1) as usize] = slots.2;
+            record_slots(index, slots);
             AP_NMI_TOP[index].store(top(2), Ordering::Release);
             let gdt = &raw mut AP_GDT[index];
             let (lo, hi) =
@@ -845,7 +865,7 @@ pub(crate) mod x86_64 {
     }
 
     pub(crate) fn entry_stack_tops(mut f: impl FnMut(u64)) {
-        let mut each = |tss: *const Tss64| {
+        let mut each = |cpu: usize, tss: *const Tss64| {
             // SAFETY: reads of plain fields of a static TSS (packed: unaligned
             // reads). Written only during bring-up before the AP goes online.
             let (rsp0, ist) = unsafe {
@@ -854,20 +874,29 @@ pub(crate) mod x86_64 {
                     (&raw const (*tss).ist).read_unaligned(),
                 )
             };
-            for top in [
-                rsp0,
+            let live = [
                 ist[(DOUBLE_FAULT_IST_INDEX - 1) as usize],
+                rsp0,
                 ist[(NMI_IST_INDEX - 1) as usize],
-            ] {
+            ];
+            for (k, &raw_top) in live.iter().enumerate() {
+                // Report the proved ledger value; the raw TSS read is only a
+                // cross-check (a mismatch means the TSS was written outside
+                // the proved layout).
+                let top = STACK_SLOTS[cpu][k].load(Ordering::Acquire);
+                assert!(
+                    top == raw_top,
+                    "KP-1: TSS stack differs from the proved layout"
+                );
                 if top != 0 {
                     f(top);
                 }
             }
         };
-        each(&raw const TSS);
+        each(0, &raw const TSS);
         for i in 1..crate::tlb::MAX_CPUS {
             // SAFETY: in-bounds address of a static; no reference formed.
-            each(unsafe { &raw const AP_TSS[i] });
+            each(i, unsafe { &raw const AP_TSS[i] });
         }
     }
 
@@ -1643,15 +1672,25 @@ pub(crate) mod x86_64 {
     pub fn init() {
         // SAFETY: Single-threaded early boot; initializing static GDT, TSS, and IDT once.
         unsafe {
-            let ist1_top =
-                (&raw const DOUBLE_FAULT_STACK.0 as usize) + core::mem::size_of::<IstStack>();
-            TSS.ist[0] = ist1_top as u64 - KPTI_SLOT_BYTES;
-            let ring0_top =
-                (&raw const RING0_TRAP_STACK.0 as usize) + core::mem::size_of::<IstStack>();
-            TSS.rsp[0] = ring0_top as u64 - KPTI_SLOT_BYTES;
-            TSS.ist[(NMI_IST_INDEX - 1) as usize] = (&raw const NMI_STACK.0 as u64)
-                + core::mem::size_of::<IstStack>() as u64
-                - KPTI_SLOT_BYTES;
+            // Verus (KP-1): each slot is its own stack's `end - 32`, with the
+            // interrupt frame inside that stack's last page.
+            let slot = |s: u64| {
+                crate::kpti_plan::tss_slot(
+                    s,
+                    core::mem::size_of::<IstStack>() as u64,
+                    KPTI_SLOT_BYTES,
+                )
+                .expect("KP-1: BSP trap stack layout")
+            };
+            let slots = (
+                slot(&raw const DOUBLE_FAULT_STACK.0 as u64),
+                slot(&raw const RING0_TRAP_STACK.0 as u64),
+                slot(&raw const NMI_STACK.0 as u64),
+            );
+            TSS.ist[(DOUBLE_FAULT_IST_INDEX - 1) as usize] = slots.0;
+            TSS.rsp[0] = slots.1;
+            TSS.ist[(NMI_IST_INDEX - 1) as usize] = slots.2;
+            record_slots(0, slots);
 
             let tss_addr = &raw const TSS as u64;
             let tss_limit = (core::mem::size_of::<Tss64>() - 1) as u64;

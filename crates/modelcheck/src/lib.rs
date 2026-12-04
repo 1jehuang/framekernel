@@ -10,9 +10,10 @@
 //! * [`shuttle_world`]: randomized/PCT schedule exploration with Shuttle for
 //!   larger state spaces: multi-initiator shootdowns with the initiator lock.
 
+pub mod kernel_futex;
+pub mod kernel_runq;
 pub mod loom_world;
 pub mod shuttle_world;
-pub mod kernel_futex;
 
 extern crate alloc;
 

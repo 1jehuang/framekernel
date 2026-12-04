@@ -2,7 +2,7 @@
 //! locating the ACPI RSDP, and calling `ExitBootServices`.
 
 use core::ffi::c_void;
-use hal::{BootInfo, PAGE_SIZE};
+use hal::BootInfo;
 
 pub type EfiHandle = *mut c_void;
 pub type EfiStatus = usize;
@@ -334,17 +334,28 @@ pub unsafe fn exit_boot_services_and_collect_info(
         // SAFETY: Calling UEFI BootServices::ExitBootServices with the fresh map_key.
         let exit_status = unsafe { (bs.exit_boot_services)(image_handle, map_key) };
         if exit_status == EFI_SUCCESS {
+            let buf_len = core::mem::size_of::<MemoryMapBuf>();
+            let desc_min = core::mem::size_of::<EfiMemoryDescriptor>();
             let count = map_size / desc_size;
             for i in 0..count {
-                // SAFETY: `i * desc_size + size_of::<EfiMemoryDescriptor>() <= map_size`.
-                let desc = unsafe {
-                    core::ptr::read_unaligned(
-                        buf_ptr.add(i * desc_size) as *const EfiMemoryDescriptor
-                    )
+                // Verus `hal::boot::efi_desc_offset`: Some(off) only when
+                // off + desc_min <= map_size <= buf_len, for any firmware values.
+                let Some(off) =
+                    hal::boot::efi_desc_offset(map_size, buf_len, desc_size, desc_min, i)
+                else {
+                    break;
                 };
-                if desc.ty == EFI_CONVENTIONAL_MEMORY && desc.number_of_pages > 0 {
-                    let len = desc.number_of_pages.saturating_mul(PAGE_SIZE);
-                    info.push_usable_region(desc.physical_start, len);
+                // SAFETY: `off + size_of::<EfiMemoryDescriptor>() <= buf_len` (above),
+                // so the unaligned read stays inside MEMORY_MAP_BUF.
+                let desc = unsafe {
+                    core::ptr::read_unaligned(buf_ptr.add(off) as *const EfiMemoryDescriptor)
+                };
+                if let Some((start, len)) = hal::boot::efi_usable(
+                    desc.ty == EFI_CONVENTIONAL_MEMORY,
+                    desc.physical_start,
+                    desc.number_of_pages,
+                ) {
+                    info.push_usable_region(start, len);
                 }
             }
             return Ok(info);

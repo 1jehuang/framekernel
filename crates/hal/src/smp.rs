@@ -96,10 +96,12 @@ pub(crate) fn build_boot_page(cr3: u64, entry: u64) -> Option<[u8; 4096]> {
     Some(p)
 }
 
-/// 16-byte-aligned top of a `pages`-page AP stack at `base`.
-pub(crate) const fn ap_stack_top(base: u64, pages: u64) -> u64 {
-    (base + pages * 4096 - 16) & !0xF
-}
+// 16-byte-aligned AP stack top: Verus-proved for every page-aligned base and
+// page count (root `crates/hal/verus/smp_stack.rs`).
+#[path = "smp_stack.rs"]
+mod stack;
+#[allow(unused_imports)] // used by the bare-metal `imp` and Kani `proofs`
+pub(crate) use stack::ap_stack_top;
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod imp {

@@ -7,6 +7,7 @@ pub mod arena;
 pub mod bench;
 pub mod caps;
 pub mod cas;
+pub mod cas_admit;
 pub mod clock;
 pub(crate) mod clock_resync;
 pub mod control_plane;
@@ -30,10 +31,12 @@ pub(crate) mod reach;
 pub mod reclock;
 pub mod rng;
 pub mod runq;
+pub mod cpu_acct;
 pub mod sched;
 mod scripted;
 pub mod sidedoor;
 pub mod sidedoor_hal;
+pub mod sigmail;
 mod signal;
 pub mod smol_net;
 pub mod snapshot;
@@ -49,6 +52,8 @@ pub(crate) mod unix_keys;
 pub mod userns;
 pub mod vdso;
 pub mod vfs;
+#[cfg(test)]
+mod vfs_refine;
 
 #[cfg(fuzzing)]
 pub mod fuzz_api;
@@ -1371,6 +1376,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         }
     }
     assert!(nvme_found, "expected at least 1 NVMe controller");
+    cost_profile_report();
 
     // Snapshot CSPRNG fork re-seed self-test.
     let parent_rng = rng::SandboxRng::from_hardware();
@@ -2213,6 +2219,39 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         linux_abi::user_overlap(false)
                     );
                 }
+                // K-d tickless idle: a tenant asleep for 2 s with nothing
+                // else runnable. The BSP masks its timer or arms one one-shot
+                // per deadline (Verus `idle_timer_plan`) instead of the 4 ms
+                // periodic tick (~500 IRQs over 2 s).
+                if cproc.vfs.read_file("/", "/bin/sched_probe").is_ok() {
+                    let (irq0, ap0) = (hal::trap::bsp_timer_irqs(), hal::trap::ap_ticks());
+                    let (k0, m0, o0) = hal::trap::idle_arms();
+                    let t0 = crate::clock::tsc_to_ns(hal::rng::rdtsc());
+                    let (_, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        117,
+                        "/bin/sched_probe",
+                        &["/bin/sched_probe", "idle"],
+                    );
+                    let ms = (crate::clock::tsc_to_ns(hal::rng::rdtsc()) - t0) / 1_000_000;
+                    let irqs = hal::trap::bsp_timer_irqs() - irq0;
+                    let ap = hal::trap::ap_ticks() - ap0;
+                    let (k1, m1, o1) = hal::trap::idle_arms();
+                    kprintln!(
+                        "[rust-kernel] K-d tickless idle: bsp_timer_irqs={irqs} ap_ticks={ap} over {ms} ms (periodic tick: ~{}), idle halts masked={} one_shot={} periodic_kept={} (status={status})",
+                        ms / 4,
+                        m1 - m0,
+                        o1 - o0,
+                        k1 - k0
+                    );
+                    assert_eq!(status, 0, "K-d idle probe failed");
+                    assert!(ms >= 2000, "idle probe slept only {ms} ms");
+                    assert_eq!(k1, k0, "idle kept the periodic tick (LAPIC not calibrated)");
+                    assert!(
+                        (irqs + ap) * 10 < ms / 4,
+                        "K-d: {irqs}+{ap} timer IRQs over {ms} ms idle is periodic work"
+                    );
+                }
                 // cgroup v2 cpu.stat / cpu.weight / cgroup.procs / threads,
                 // the same binary build-rustc-rootfs.sh runs on host Linux.
                 if cproc.vfs.read_file("/", "/bin/cgroup_golden").is_ok() {
@@ -2822,4 +2861,50 @@ static PREEMPTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 fn preempt_self(cur: &hal::syscall::UserRegs) -> Option<(hal::syscall::UserRegs, u64)> {
     PREEMPTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     Some((*cur, hal::paging::active_pml4()))
+}
+
+/// Boot cost calibration (hal::cost_profile): measure every profiled op with
+/// the TSC, log it against the CPU's profile, flag drift above 2x, and print
+/// the cheapest remote-flush strategy per profile.
+fn cost_profile_report() {
+    use hal::cost_profile as cp;
+    let m = cp::calibrate_robust();
+    let prof = cp::detect();
+    let name = prof.map_or("unknown", |p| p.name);
+    let cal = prof.map_or("-", |p| if p.calibrated { "calibrated" } else { "UNCALIBRATED" });
+    let mut findings = 0;
+    for i in 0..cp::NOP {
+        let want = prof.and_then(|p| p.ps[i]);
+        let drift = cp::robust_drift_finding(m[i], want);
+        // Drift against an UNCALIBRATED profile is advisory, not a finding.
+        let drift = drift.filter(|_| prof.is_some_and(|p| p.calibrated));
+        findings += usize::from(drift.is_some());
+        kprintln!(
+            "[cost-profile] {} {} profile_ps={}{}",
+            cp::OP_NAMES[i],
+            m[i].map_or(String::from("measured_ps=n/a"), |s| alloc::format!(
+                "median_ps={} min_ps={} max_ps={} spread={}.{:02}x",
+                s.median,
+                s.min,
+                s.max,
+                s.spread_x100() / 100,
+                s.spread_x100() % 100
+            )),
+            want.map_or(String::from("n/a"), |v| alloc::format!("{v}")),
+            drift.map_or(String::new(), |r| alloc::format!(" FINDING drift={}.{:02}x", r / 100, r % 100)),
+        );
+    }
+    for p in cp::PROFILES {
+        kprintln!(
+            "[cost-profile] strategy {}: 1 page {:?}, 64 pages {:?}, 4096 pages {:?}",
+            p.name,
+            cp::cheapest_remote_flush(p, 1),
+            cp::cheapest_remote_flush(p, 64),
+            cp::cheapest_remote_flush(p, 4096)
+        );
+    }
+    kprintln!(
+        "[rust-kernel] cost profile: cpu={name} ({cal}) ops={} findings={findings}",
+        cp::NOP
+    );
 }

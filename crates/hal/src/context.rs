@@ -41,16 +41,10 @@ const _: () = {
 
 /// Offset of the synthetic return slot used by the actual preparation path.
 /// `ret` consumes eight bytes, leaving RSP % 16 == 8 at SysV function entry.
-fn return_slot_offset(base: usize, len: usize) -> Option<usize> {
-    let top = base.checked_add(len)? & !15;
-    let slot = top.checked_sub(16)?;
-    let offset = slot.checked_sub(base)?;
-    if offset.checked_add(8)? <= len {
-        Some(offset)
-    } else {
-        None
-    }
-}
+/// Verus-proved for every base/len (root `crates/hal/verus/context_slot.rs`).
+#[path = "context_slot.rs"]
+mod slot;
+use slot::return_slot_offset;
 
 impl CpuContext {
     /// Prepare the actual return slot and saved register image.

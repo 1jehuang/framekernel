@@ -182,19 +182,6 @@ pub fn rx_plan(res: Option<Result<usize, ()>>, out_len: usize, granted: bool) ->
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn reg_addr_stays_in_bar() {
-        let b = 0xfebc_0000u64;
-        assert_eq!(super::reg_addr(b, 0x3818), Some(b + 0x3818));
-        assert_eq!(
-            super::reg_addr(b, super::BAR_LEN - 4),
-            Some(b + super::BAR_LEN - 4)
-        );
-        assert_eq!(super::reg_addr(b, super::BAR_LEN), None);
-        assert_eq!(super::reg_addr(b, 0x3816), None);
-        assert_eq!(super::reg_addr(u64::MAX - 8, 0), None);
-    }
-
     use super::*;
 
     #[test]

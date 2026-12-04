@@ -231,6 +231,15 @@ pub(crate) struct LoadPhdr {
 
 /// Parse and validate the ELF64 header. Pure: no allocation, no mapping.
 pub(crate) fn parse_ehdr<I: Image + ?Sized>(image: &I) -> Result<Ehdr, &'static str> {
+    parse_ehdr_bias(image, None)
+}
+
+/// `parse_ehdr` with an explicit load bias (the `PT_INTERP` loader places the
+/// interpreter at a fixed base whatever its `e_type`).
+pub(crate) fn parse_ehdr_bias<I: Image + ?Sized>(
+    image: &I,
+    bias_override: Option<u64>,
+) -> Result<Ehdr, &'static str> {
     let id = ident(image).ok_or("invalid ELF magic")?;
     if id[0..4] != ELF_MAGIC {
         return Err("invalid ELF magic");
@@ -239,9 +248,10 @@ pub(crate) fn parse_ehdr<I: Image + ?Sized>(image: &I) -> Result<Ehdr, &'static 
         return Err("unsupported ELF class/endianness");
     }
     let e_type = read_u16(image, 16).ok_or("truncated ELF header")?;
-    let load_bias: u64 = match e_type {
-        2 => 0,             // ET_EXEC
-        3 => PIE_LOAD_BASE, // ET_DYN (PIE)
+    let load_bias: u64 = match (e_type, bias_override) {
+        (2 | 3, Some(b)) => b,
+        (2, None) => 0,             // ET_EXEC
+        (3, None) => PIE_LOAD_BASE, // ET_DYN (PIE)
         _ => return Err("ELF is not ET_EXEC or ET_DYN"),
     };
     let machine = read_u16(image, 18).ok_or("truncated ELF header")?;
@@ -332,6 +342,20 @@ pub(crate) fn read_load_phdr<I: Image + ?Sized>(
     }))
 }
 
+/// Validate the whole image (header and every program header) before any
+/// frame is allocated or page mapped, so a malformed binary is rejected
+/// (ENOEXEC) atomically. Pure: proven panic-free in `kani_proofs`.
+pub(crate) fn validate_elf<I: Image + ?Sized>(
+    image: &I,
+    bias_override: Option<u64>,
+) -> Result<Ehdr, &'static str> {
+    let h = parse_ehdr_bias(image, bias_override)?;
+    for i in 0..h.phnum {
+        read_load_phdr(image, h.phoff, h.phentsize, i, h.load_bias)?;
+    }
+    Ok(h)
+}
+
 fn load_elf64_shared<I: Image + ?Sized>(
     image: &I,
     shared: Option<&FileRef>,
@@ -345,7 +369,7 @@ fn load_elf64_shared<I: Image + ?Sized>(
         phentsize,
         phnum,
         load_bias,
-    } = parse_ehdr(image)?;
+    } = validate_elf(image, None)?;
 
     let mut mapped_pages = Vec::new();
     let mut file_segs = Vec::new();
@@ -606,81 +630,32 @@ fn load_elf64_at<I: Image + ?Sized>(
     shared: Option<&FileRef>,
     bias_override: Option<u64>,
 ) -> Result<LoadedElf, &'static str> {
-    let id = ident(image).ok_or("bad interp ELF")?;
-    if &id[0..4] != b"\x7fELF" || id[4] != 2 || id[5] != 1 {
-        return Err("invalid ELF64 header");
-    }
-    const ET_DYN: u16 = 3;
-    let e_type = read_u16(image, 16).ok_or("missing e_type")?;
-    let load_bias = match bias_override {
-        Some(b) => b,
-        None if e_type == ET_DYN => PIE_LOAD_BASE,
-        None => 0,
-    };
-    let entry_rip = read_u64(image, 24)
-        .ok_or("missing e_entry")?
-        .wrapping_add(load_bias);
-    let phoff = read_u64(image, 32).ok_or("missing e_phoff")? as usize;
-    let phentsize = read_u16(image, 54).ok_or("missing e_phentsize")? as usize;
-    let phnum = read_u16(image, 56).ok_or("missing e_phnum")? as usize;
-    if e_type != 2 && e_type != ET_DYN {
-        return Err("ELF is not ET_EXEC or ET_DYN");
-    }
-    if read_u16(image, 18) != Some(EM_X86_64) {
-        return Err("ELF is not x86_64");
-    }
-    if phentsize < 56 || phnum == 0 {
-        return Err("invalid ELF program header table");
-    }
-    // ET_EXEC loads at its fixed p_vaddr (bias 0), e.g. 0x400000. Addresses
-    // below USER_MIN (Linux mmap_min_addr) or outside the user half are
-    // rejected (ENOEXEC).
-    if !uaccess::is_valid_user_range(entry_rip, 1) {
-        return Err("ELF entry outside user range");
-    }
+    // Same validators as the main executable (W^X, file bounds, user range):
+    // the interpreter comes from the tenant-writable VFS.
+    let Ehdr {
+        entry_rip,
+        phoff,
+        phentsize,
+        phnum,
+        load_bias,
+    } = validate_elf(image, bias_override)?;
     let mut mapped_pages = Vec::new();
     let mut file_segs = Vec::new();
     for i in 0..phnum {
-        let off = phoff
-            .checked_add(i.checked_mul(phentsize).ok_or("phdr overflow")?)
-            .ok_or("phdr overflow")?;
-        if read_u32(image, off).ok_or("phdr")? != PT_LOAD {
+        let Some(LoadPhdr {
+            p_offset,
+            p_vaddr,
+            p_filesz,
+            p_memsz,
+            writable,
+            flags,
+        }) = read_load_phdr(image, phoff, phentsize, i, load_bias)?
+        else {
             continue;
-        }
-        let p_flags = read_u32(image, off + 4).ok_or("p_flags")?;
-        let p_offset = read_u64(image, off + 8).ok_or("p_offset")? as usize;
-        let p_vaddr = read_u64(image, off + 16)
-            .ok_or("p_vaddr")?
-            .wrapping_add(load_bias);
-        let p_filesz = read_u64(image, off + 32).ok_or("p_filesz")? as usize;
-        let p_memsz = read_u64(image, off + 40).ok_or("p_memsz")?;
-        if p_memsz == 0 {
-            continue;
-        }
-        if (p_filesz as u64) > p_memsz {
-            return Err("ELF p_filesz > p_memsz");
-        }
-        if p_offset
-            .checked_add(p_filesz)
-            .is_none_or(|e| e > image.len())
-        {
-            return Err("ELF segment out of file bounds");
-        }
-        if !uaccess::is_valid_user_range(p_vaddr, p_memsz as usize) {
-            return Err("ELF segment outside user range");
-        }
-        let mut raw_flags = FLAG_PRESENT | FLAG_USER;
-        if (p_flags & PF_W) != 0 {
-            raw_flags |= FLAG_WRITABLE;
-        }
-        if (p_flags & PF_X) == 0 {
-            raw_flags |= FLAG_NO_EXECUTE;
-        }
-        let flags = PageFlags(raw_flags);
+        };
         let start_page = p_vaddr & !(PAGE_SIZE - 1);
         let end_page = (p_vaddr + p_memsz + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let mut page = start_page;
-        let writable = (p_flags & PF_W) != 0;
         if map_ro_segment_shared(
             shared, writable, p_offset, p_vaddr, p_filesz, p_memsz, start_page, end_page, flags,
         ) {
@@ -876,6 +851,48 @@ mod parse_interp_tests {
     }
 }
 
+#[cfg(test)]
+mod validate_tests {
+    use super::*;
+
+    fn one_load(e_type: u16, p_flags: u32, p_offset: u64) -> Vec<u8> {
+        let mut img = build_selftest_elf64();
+        img[16..18].copy_from_slice(&e_type.to_le_bytes());
+        img[64 + 4..64 + 8].copy_from_slice(&p_flags.to_le_bytes());
+        img[64 + 8..64 + 16].copy_from_slice(&p_offset.to_le_bytes());
+        img
+    }
+
+    /// Regression: the `PT_INTERP` loader (`load_elf64_at`) duplicated the
+    /// phdr checks without W^X, so a tenant-written interpreter could map a
+    /// writable+executable segment. It now runs `validate_elf`.
+    #[test]
+    fn interp_wx_segment_rejected() {
+        let img = one_load(3, PF_W | PF_X | 4, 0);
+        assert_eq!(
+            validate_elf(&img, Some(0x0000_0080_0800_0000)),
+            Err("ELF PT_LOAD violates W^X")
+        );
+        assert!(validate_elf(&one_load(3, PF_X | 4, 0), Some(0x0000_0080_0800_0000)).is_ok());
+    }
+
+    #[test]
+    fn hostile_headers_are_errors_not_panics() {
+        assert!(validate_elf(&one_load(2, 5, u64::MAX), None).is_err());
+        let mut img = one_load(2, 5, 0);
+        img[32..40].copy_from_slice(&u64::MAX.to_le_bytes()); // e_phoff
+        assert!(validate_elf(&img, None).is_err());
+        let mut img = one_load(2, 5, 0);
+        img[64 + 40..64 + 48].copy_from_slice(&u64::MAX.to_le_bytes()); // p_memsz
+        assert!(validate_elf(&img, None).is_err());
+        let mut img = one_load(2, 5, 0);
+        img[56..58].copy_from_slice(&u16::MAX.to_le_bytes()); // e_phnum
+        assert!(validate_elf(&img, None).is_err());
+        assert!(validate_elf(&[0u8; 0][..], None).is_err());
+        assert!(validate_elf(&one_load(4, 5, 0), Some(0x1000_0000)).is_err());
+    }
+}
+
 /// P3.1: the ELF header/program-header validators that `load_elf64*` runs
 /// before touching page tables never panic on arbitrary bytes, and every
 /// accepted `PT_LOAD` satisfies the bounds the mapping loop relies on.
@@ -913,6 +930,33 @@ mod kani_proofs {
             // Page rounding in the loader cannot overflow.
             assert!(p.p_vaddr.checked_add(p.p_memsz + PAGE_SIZE - 1).is_some());
             assert!(!p.flags.is_wx_violation());
+        }
+    }
+
+    /// The whole pre-mapping validator (header + every phdr, with or without
+    /// an interpreter bias) is panic-free on arbitrary bytes and accepts only
+    /// images whose every PT_LOAD satisfies the mapping-loop bounds.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_elf_validate_panic_free() {
+        let buf: [u8; 120] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        kani::assume(u16::from_le_bytes([buf[56], buf[57]]) <= 2);
+        let img = &buf[..len];
+        let bias = if kani::any() { None } else { Some(kani::any()) };
+        if let Ok(h) = validate_elf(img, bias) {
+            assert!(len >= 64 && h.phnum >= 1 && h.phnum <= 2);
+            for i in 0..h.phnum {
+                match read_load_phdr(img, h.phoff, h.phentsize, i, h.load_bias) {
+                    Ok(Some(p)) => {
+                        assert!(p.p_offset + p.p_filesz <= len);
+                        assert!(!p.flags.is_wx_violation());
+                    }
+                    Ok(None) => {}
+                    Err(_) => panic!("validate_elf accepted a bad phdr"),
+                }
+            }
         }
     }
 }

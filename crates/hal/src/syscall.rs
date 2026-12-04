@@ -867,6 +867,29 @@ pub(crate) mod x86_64 {
             wrmsr(IA32_LSTAR, syscall_entry as *const () as u64);
             wrmsr(IA32_FMASK, crate::privilege::SYSCALL_FMASK); // IF/TF/DF/AC/NT
         }
+        check_syscall_msrs();
+        crate::kprintln!("[rust-kernel] syscall MSR spec (Verus syscall_msr::msrs_ok): BSP ok");
+    }
+
+    /// Read back this CPU's SYSCALL MSRs and halt unless they match the
+    /// Verus-specified [`crate::syscall_msr::msrs_ok`] (EFER bits, exact STAR,
+    /// FMASK clears IF/TF/DF/AC/NT, LSTAR inside `.kentry`). Kernel
+    /// configuration only: no user input reaches these values.
+    fn check_syscall_msrs() {
+        let (lo, len) = crate::highhalf::section(b".kentry").unwrap_or((0, 0));
+        // SAFETY: Ring 0 reads of architectural MSRs present on every x86_64 CPU.
+        let (efer, star, lstar, fmask) = unsafe {
+            (
+                rdmsr(IA32_EFER),
+                rdmsr(IA32_STAR),
+                rdmsr(IA32_LSTAR),
+                rdmsr(IA32_FMASK),
+            )
+        };
+        assert!(
+            crate::syscall_msr::msrs_ok(efer, star, lstar, fmask, lo, lo.saturating_add(len)),
+            "SYSCALL MSRs violate spec: efer={efer:#x} star={star:#x} lstar={lstar:#x} fmask={fmask:#x} kentry={lo:#x}+{len:#x}"
+        );
     }
 
     #[unsafe(naked)]
@@ -1785,6 +1808,7 @@ pub(crate) mod x86_64 {
             wrmsr(IA32_FMASK, crate::privilege::SYSCALL_FMASK);
             wrmsr(IA32_EFER, rdmsr(IA32_EFER) | EFER_SCE);
         }
+        check_syscall_msrs();
         AP_ARMED[me].store(true, Ordering::Release);
         true
     }
