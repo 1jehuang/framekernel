@@ -94,8 +94,9 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | KP-1 KPTI allowlist | PARTIAL | Verus `kpti_plan` in place; span sources trusted | macaque |
 | KPTI exit stubs / ucr3 pair slot | PARTIAL | Kani swapgs decision; asm contract in progress | koala |
 | Quotas (mem/PID/FD/disk) | PARTIAL | Kani bounded op sequences | quota |
-| Core scheduling | PARTIAL | Kani 8 steps, 2 siblings | hatchling |
-| Cross-tenant barriers | PARTIAL | Kani decision + text-level every-path check | hatchling |
+| Core scheduling | PROVED | Verus `coresched` (c1ee588): claim/release on production `core_claim`/`core_release`, any step sequence, no two tenants on one core; CAS atomicity is a hardware axiom | hatchling |
+| Cross-tenant barriers | PARTIAL | Kani decision (bounded); every-path now by the `Gated` type (row below) | hatchling |
+| Ring 3 dispatch through `ring3_gate` | PROVED-by-type | `percpu::Gated` token (c1ee588): Ring 3 entry and return-path CR3 load need it, only `gate_for` mints it; compile_fail doc-tests + `verify-ring3-gate.py`. Kernel-mode `switch_pml4` in kernel/src not yet covered | hatchling |
 | Fork CSPRNG reseed | PARTIAL | Kani + type-level copy rule | hatchling |
 | Snapshot thaw clock | PARTIAL | Kani bounded | snapshot |
 | Secrets out of tenants | PARTIAL | Kani host-key wipe only | open |
@@ -105,8 +106,8 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | boot (UEFI handoff, `ExitBootServices`) | UNPROVED | QEMU boot test only | dragon (session unknown) |
 | e1000, lib, syscall asm, kstack, memtype, hwcap, pagebuf, rtc | UNPROVED x8 | ledger: trusted/audited | unowned |
 
-Count (each module once): **PROVED 3 / PARTIAL 46 / UNPROVED 10** of 59 rows,
-so 5% fully proved and 83% with some machine proof. Next promotions to PROVED,
+Count (each module once): **PROVED 5 / PARTIAL 45 / UNPROVED 10** of 60 rows
+(PROVED includes 1 PROVED-by-type), so 8% fully proved and 83% with some machine proof. Next promotions to PROVED,
 which already have an in-place Verus component: rootset, FA-1, FA-4, IO-2, IO-3,
 KP-1, and pt_core (wyvern).
 
@@ -136,8 +137,8 @@ Kani proofs are **bounded** (`kani::unwind(N)`, small state). Verus proofs are
 | Frame allocator | Partial | `mm_proofs.rs::frame_lifecycle_zeroed_unique_and_tlb_safe` | Arbitrary histories, concurrency (Verus target) |
 | VFS root containment | Proved (bounded) | `prove_normalize_path_contained`, `prove_walk_contained`, `prove_wired_walk_contained` (unwind 14), `prove_join_stays_under_source`, `prove_tar_component_contained`, `prove_rk_index_entry_hdr_contained` | Paths longer than the unwind bound; mount namespace composition |
 | Quotas | Proved (bounded) | `quota.rs`: counter, txn (unwind 6), pid ledger (9), obj ledger (6), `prove_reset_releases_all` | Bounded op sequences |
-| Core scheduling (no cross-tenant SMT) | Proved (bounded) @12abb5a | Kani `hal::percpu::prove_core_sched_no_cross_tenant_siblings` (2 SMT siblings, any 8-step claim/release/switch interleaving through production `core_claim`/`core_release`, tenants 1..3) + `prove_core_claim_admits_only_owner` (all inputs); QEMU `scripts/run-qemu-smt-coresched.sh` (`-smp 4,cores=2,threads=2`: sibling held off while CPU 0 owns the core, then runs; waits=1, leaked claims=0) | Atomicity of the CAS word is assumed (sequential-interleaving model); AWS metal SMT run pending |
-| Cross-tenant barriers (IBPB/VERW) | Proved (decision) + structural every-path @12abb5a | `mitigation.rs::prove_cross_tenant_barrier`; `scripts/verify-ring3-gate.py`: every Ring 3 entry (`run_user`) and return-path CR3 switch (syscall `cr3`, `load_next_image`) goes through `percpu::ring3_gate` -> `enter_tenant`, kernel never calls raw barriers (mutant: drop gate in `load_next_image` -> FAIL). Fixed bypasses: AP `ap_dispatch` resume and control-plane `/exec` entered Ring 3 unfenced | Text-level check, not a Kani reachability proof |
+| Core scheduling (no cross-tenant SMT) | Proved (Verus, unbounded) @c1ee588 + Kani @12abb5a | Verus `crates/hal/verus/coresched.rs` on production `hal::coresched` (`lemma_every_execution`, `lemma_dispatch_every_path`, 6 mutants); Kani `hal::percpu::prove_core_sched_no_cross_tenant_siblings` (2 SMT siblings, any 8-step claim/release/switch interleaving through production `core_claim`/`core_release`, tenants 1..3) + `prove_core_claim_admits_only_owner` (all inputs); QEMU `scripts/run-qemu-smt-coresched.sh` (`-smp 4,cores=2,threads=2`: sibling held off while CPU 0 owns the core, then runs; waits=1, leaked claims=0) | Atomicity of the CAS word is assumed (sequential-interleaving model); AWS metal SMT run pending |
+| Cross-tenant barriers (IBPB/VERW) | Proved (decision) + structural every-path @12abb5a | `mitigation.rs::prove_cross_tenant_barrier`; `scripts/verify-ring3-gate.py`: every Ring 3 entry (`run_user`) and return-path CR3 switch (syscall `cr3`, `load_next_image`) goes through `percpu::ring3_gate` -> `enter_tenant`, kernel never calls raw barriers (mutant: drop gate in `load_next_image` -> FAIL). Fixed bypasses: AP `ap_dispatch` resume and control-plane `/exec` entered Ring 3 unfenced | Superseded @c1ee588: every-path is now type-level (`Gated` token, compile_fail doc-tests); kernel-mode `switch_pml4` from kernel/src still raw |
 | Fork CSPRNG reseed | Proved (bounded) + every-path by type @12abb5a | `proofs.rs::prove_fork_rng_reseed_advances_epoch_and_diverges`, `prove_rng_fork_and_thaw_reseed` (unwind 6); `SandboxRng` is not `Clone`, fields private, copies only via reseeding `fork()` / `FrozenRng::thaw()` (snapshot); construction rules checked by `scripts/verify-ring3-gate.py` | Fresh `from_hardware` children rely on RDRAND quality |
 | Snapshot thaw clock | Proved (bounded) | `prove_thaw_clock_resumes_exactly_and_never_goes_back`, `prove_thaw_clock_chain_composes` | |
 | Snapshot decode | Partial | `prove_snapshot_decode_v{2,3}_panic_free_and_bounded` (unwind 42), per-step harnesses | Unbounded loop (Verus target) |
