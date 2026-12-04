@@ -7,6 +7,8 @@
 //! hardware-facing code in `trap.rs` and `syscall.rs`.
 
 use crate::uaccess::USER_MAX;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 /// Kernel 64-bit code selector (GDT index 1, RPL 0).
 pub const KERNEL_CS: u16 = 0x08;
@@ -44,28 +46,41 @@ pub const STAR: u64 = (((KERNEL_DS | 3) as u64) << 48) | ((KERNEL_CS as u64) << 
 /// `IA32_FMASK`: clear IF, TF, DF, AC and NT on `syscall` entry.
 pub const SYSCALL_FMASK: u64 = RFLAGS_IF | RFLAGS_TF | RFLAGS_DF | RFLAGS_AC | RFLAGS_NT;
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RFLAGS_CF: u64 = 1 << 0;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RFLAGS_FIXED1: u64 = 1 << 1;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RFLAGS_PF: u64 = 1 << 2;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RFLAGS_AF: u64 = 1 << 4;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RFLAGS_ZF: u64 = 1 << 6;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RFLAGS_SF: u64 = 1 << 7;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RFLAGS_TF: u64 = 1 << 8;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RFLAGS_IF: u64 = 1 << 9;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RFLAGS_DF: u64 = 1 << 10;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RFLAGS_OF: u64 = 1 << 11;
 pub const RFLAGS_IOPL: u64 = 3 << 12;
 pub const RFLAGS_NT: u64 = 1 << 14;
 pub const RFLAGS_RF: u64 = 1 << 16;
 pub const RFLAGS_VM: u64 = 1 << 17;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RFLAGS_AC: u64 = 1 << 18;
 pub const RFLAGS_VIF: u64 = 1 << 19;
 pub const RFLAGS_VIP: u64 = 1 << 20;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RFLAGS_ID: u64 = 1 << 21;
 
 /// Flags userspace may control (same set Linux accepts from `sigreturn`):
 /// arithmetic flags, TF, DF, OF, AC and ID. IOPL, NT, RF, VM, VIF, VIP and all
 /// reserved bits are never user-controlled.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const USER_RFLAGS_MASK: u64 = RFLAGS_CF
     | RFLAGS_PF
     | RFLAGS_AF
@@ -82,16 +97,87 @@ pub const USER_ENTRY_RFLAGS: u64 = RFLAGS_IF | RFLAGS_FIXED1;
 
 /// Force a kernel-supplied or user-restored RFLAGS image to a Ring 3-safe value:
 /// IF and bit 1 set, IOPL 0, no NT/VM/RF/VIF/VIP, reserved bits clear.
+/// Verus (every u64): exactly the user-controllable bits are kept, IF and
+/// bit 1 forced, every other bit (IOPL, NT, RF, VM, VIF, VIP, reserved)
+/// clear; idempotent.
 #[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r == (rflags & 0x24_0DD5u64) | 0x202u64,
+        r & 0x3000u64 == 0u64,
+        r & 0x1b_4000u64 == 0u64,
+        r & 0x200u64 != 0u64 && r & 2u64 != 0u64,
+        r & !(0x24_0DD5u64 | 0x202u64) == 0u64,
+        r & 0x24_0DD5u64 == rflags & 0x24_0DD5u64,
+        (r & 0x24_0DD5u64) | 0x202u64 == r,
+))]
 pub const fn sanitize_user_rflags(rflags: u64) -> u64 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_rflags_consts();
+        assert(((rflags & 0x24_0DD5u64) | 0x200u64) | 2u64 == (rflags & 0x24_0DD5u64) | 0x202u64) by (bit_vector);
+        lemma_sanitized_bits(rflags);
+    }
     (rflags & USER_RFLAGS_MASK) | RFLAGS_IF | RFLAGS_FIXED1
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Values of the production RFLAGS constants (IOPL = 0x3000; NT|RF|VM|VIF|VIP
+/// = 0x1b_4000).
+pub proof fn lemma_rflags_consts()
+    ensures
+        USER_RFLAGS_MASK == 0x24_0DD5u64,
+        RFLAGS_IF == 0x200u64,
+        RFLAGS_FIXED1 == 2u64,
+{
+    assert(1u64 << 0u64 | 1u64 << 2u64 | 1u64 << 4u64 | 1u64 << 6u64 | 1u64 << 7u64 | 1u64 << 8u64
+        | 1u64 << 10u64 | 1u64 << 11u64 | 1u64 << 18u64 | 1u64 << 21u64 == 0x24_0DD5u64) by (bit_vector);
+    assert(1u64 << 9u64 == 0x200u64 && 1u64 << 1u64 == 2u64) by (bit_vector);
+}
+
+/// Bit facts of the sanitized image `(f & mask) | IF | bit1`.
+pub proof fn lemma_sanitized_bits(f: u64)
+    ensures ({
+        let r = (f & 0x24_0DD5u64) | 0x202u64;
+        r & 0x3000u64 == 0u64 && r & 0x1b_4000u64 == 0u64
+            && r & 0x200u64 != 0u64 && r & 2u64 != 0u64
+            && r & !(0x24_0DD5u64 | 0x202u64) == 0u64
+            && r & 0x24_0DD5u64 == f & 0x24_0DD5u64
+            && (r & 0x24_0DD5u64) | 0x202u64 == r
+    }),
+{
+    assert(((f & 0x24_0DD5u64) | 0x202u64) & 0x3000u64 == 0u64) by (bit_vector);
+    assert(((f & 0x24_0DD5u64) | 0x202u64) & 0x1b_4000u64 == 0u64) by (bit_vector);
+    assert(((f & 0x24_0DD5u64) | 0x202u64) & 0x200u64 != 0u64) by (bit_vector);
+    assert(((f & 0x24_0DD5u64) | 0x202u64) & 2u64 != 0u64) by (bit_vector);
+    assert(((f & 0x24_0DD5u64) | 0x202u64) & !(0x24_0DD5u64 | 0x202u64) == 0u64) by (bit_vector);
+    assert(((f & 0x24_0DD5u64) | 0x202u64) & 0x24_0DD5u64 == f & 0x24_0DD5u64) by (bit_vector);
+    assert((((f & 0x24_0DD5u64) | 0x202u64) & 0x24_0DD5u64) | 0x202u64 == (f & 0x24_0DD5u64) | 0x202u64) by (bit_vector);
+}
+
+/// Below `USER_MAX` (0x7FFF_FFFF_F000) means canonical lower half with the
+/// top guard page still above `a + 4096`.
+pub proof fn lemma_user_max_lower_half(a: u64)
+    requires a < USER_MAX,
+    ensures a >> 47 == 0, a + 4096 < 0x8000_0000_0000u64, (a + 4096) as u64 >> 47 == 0,
+{
+    assert(a < 0x0000_7FFF_FFFF_F000u64 ==> a >> 47u64 == 0u64) by (bit_vector);
+    let b = (a + 4096) as u64;
+    assert(b < 0x8000_0000_0000u64 ==> b >> 47u64 == 0u64) by (bit_vector);
+}
+
+} // verus!
 
 /// A Ring 3 instruction pointer or TLS base is admissible only below
 /// `USER_MAX`. This excludes every noncanonical address (so `sysretq` cannot
 /// take a #GP in Ring 0 on a user RSP, the Intel SYSRET erratum) and the top
 /// guard page (so `syscall` at the last user bytes cannot yield RCX = 2^47).
 #[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (rip < USER_MAX)))]
 pub const fn is_user_return_rip(rip: u64) -> bool {
     rip < USER_MAX
 }
@@ -99,6 +185,8 @@ pub const fn is_user_return_rip(rip: u64) -> bool {
 /// Initial/restored user stack pointer: may equal `USER_MAX` (empty stack at
 /// the top of user space) but never exceed it.
 #[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (rsp <= USER_MAX)))]
 pub const fn is_user_return_rsp(rsp: u64) -> bool {
     rsp <= USER_MAX
 }
@@ -106,6 +194,8 @@ pub const fn is_user_return_rsp(rsp: u64) -> bool {
 /// `FS.base` written by `wrmsr`: must be canonical lower-half user address so
 /// the WRMSR cannot #GP in Ring 0. Matches `arch_prctl(ARCH_SET_FS)` policy.
 #[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (base < USER_MAX)))]
 pub const fn is_user_fs_base(base: u64) -> bool {
     base < USER_MAX
 }
@@ -114,20 +204,35 @@ pub const fn is_user_fs_base(base: u64) -> bool {
 /// one of the per-CPU entry slots `[slots_lo, slots_lo + slots_bytes)`, so a
 /// GS.base outside that range is a live user value: `swapgs` on entry (and
 /// again on exit). Mirrored instruction for instruction by `isr_nmi`.
+/// Verus (every u64 triple with a non-wrapping slot range): swap exactly
+/// when `gs_base` lies outside `[slots_lo, slots_lo + slots_bytes)`.
 #[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires slots_lo + slots_bytes <= u64::MAX,
+    ensures r == !(slots_lo <= gs_base && gs_base < slots_lo + slots_bytes),
+))]
 pub const fn paranoid_needs_swapgs(gs_base: u64, slots_lo: u64, slots_bytes: u64) -> bool {
     gs_base.wrapping_sub(slots_lo) >= slots_bytes
 }
 
 /// User `GS.base` (`arch_prctl(ARCH_SET_GS)`): FS policy, plus never inside
 /// the entry-slot range, so paranoid entry cannot mistake it for the kernel's.
+/// Verus: admitted exactly when below `USER_MAX` and outside the slot range,
+/// so an admitted user GS is always swapped by paranoid entry.
 #[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires slots_lo + slots_bytes <= u64::MAX,
+    ensures r == (base < USER_MAX && !(slots_lo <= base && base < slots_lo + slots_bytes)),
+))]
 pub const fn is_user_gs_base(base: u64, slots_lo: u64, slots_bytes: u64) -> bool {
     is_user_fs_base(base) && paranoid_needs_swapgs(base, slots_lo, slots_bytes)
 }
 
 /// Register state admitted for a `sysretq` return. Exactly the fields that the
 /// privilege transition consumes are checked or rewritten.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReturnState {
     pub rip: u64,
@@ -138,7 +243,22 @@ pub struct ReturnState {
 
 /// Admit a register image for a Ring 3 return, or reject it (the caller must
 /// then terminate the thread rather than execute a privileged return).
+/// Verus (every register image): admitted exactly when RIP and FS.base are
+/// below `USER_MAX` (canonical lower half, bits 47..63 clear, outside the top
+/// guard page) and RSP is at most `USER_MAX`; admitted images are unchanged
+/// except RFLAGS = `sanitize_user_rflags(rflags)`.
 #[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r.is_some() == (rip < USER_MAX && rsp <= USER_MAX && fs_base < USER_MAX),
+        match r {
+            Some(st) => st.rip == rip && st.rsp == rsp && st.fs_base == fs_base
+                && st.rflags == (rflags & 0x24_0DD5u64) | 0x202u64
+                && st.rip >> 47 == 0 && st.fs_base >> 47 == 0 && st.rip + 4096 < 0x8000_0000_0000u64,
+            None => true,
+        },
+))]
 pub const fn checked_return_state(
     rip: u64,
     rflags: u64,
@@ -147,6 +267,11 @@ pub const fn checked_return_state(
 ) -> Option<ReturnState> {
     if !is_user_return_rip(rip) || !is_user_return_rsp(rsp) || !is_user_fs_base(fs_base) {
         return None;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_user_max_lower_half(rip);
+        lemma_user_max_lower_half(fs_base);
     }
     Some(ReturnState {
         rip,
@@ -158,6 +283,10 @@ pub const fn checked_return_state(
 
 /// Admit an initial `iretq` entry, returning Linux `-EFAULT` on rejection.
 #[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.is_ok() == (entry_rip < USER_MAX && user_rsp <= USER_MAX), r.is_err() ==> r == Err::<(), i32>(-14i32),
+))]
 pub const fn checked_user_entry(entry_rip: u64, user_rsp: u64) -> Result<(), i32> {
     if is_user_return_rip(entry_rip) && is_user_return_rsp(user_rsp) {
         Ok(())
