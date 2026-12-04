@@ -91,6 +91,13 @@ pub(super) struct Sched {
     /// Per CPU: pid that another CPU SIGKILLed while it ran here; the next
     /// Ring 3 tick (or its next park) retires it.
     doom: [Option<i64>; crate::runq::NCPU],
+    /// Non-SIGKILL signals (bitmask by pid) sent while the target ran on
+    /// another CPU. Its own CPU posts them at its next syscall return or
+    /// park ([`take_remote_signals`]), where the normal delivery acts.
+    remote_sig: BTreeMap<i64, u64>,
+    /// Cross-process `FUTEX_WAKE`s `(pid, tid, uaddr)` of threads parked in
+    /// a process that ran on another CPU; applied with [`Self::remote_sig`].
+    remote_unpark: Vec<(i64, u64, u64)>,
     /// cgroup `pids`: non-root tasks of this session (live or unreaped
     /// zombie), charged before creation (fork/vfork/thaw), uncharged when
     /// reaped, reset at session teardown.
@@ -298,6 +305,8 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     draining: false,
     running: [None; crate::runq::NCPU],
     doom: [None; crate::runq::NCPU],
+    remote_sig: BTreeMap::new(),
+    remote_unpark: Vec::new(),
     pids: crate::quota::TaskLedger::new(PIDS_MAX),
 });
 
@@ -422,8 +431,9 @@ fn on_cpu(s: &mut Sched, proc: &ProcessContext) {
     s.running[hal::percpu::cpu_id()] = Some((proc.pid, proc.task.parent, false, v));
 }
 
-/// `proc` stops being current: adopt any reparenting done meanwhile.
-fn off_cpu(s: &mut Sched, proc: &mut ProcessContext) {
+/// `proc` stops being current: adopt any reparenting done meanwhile and post
+/// signals other CPUs queued for it while it ran. True if any were posted.
+fn off_cpu(s: &mut Sched, proc: &mut ProcessContext) -> bool {
     for e in s.running.iter_mut() {
         if let Some((pid, pp, _, _)) = *e {
             if pid == proc.pid {
@@ -432,12 +442,77 @@ fn off_cpu(s: &mut Sched, proc: &mut ProcessContext) {
             }
         }
     }
+    take_remote_signals(s, proc)
+}
+
+/// Sessions with signals queued in [`Sched::remote_sig`] (a hint so the
+/// syscall return path skips `SCHED` when none are).
+static REMOTE_SIG: AtomicU64 = AtomicU64::new(0);
+
+/// Post to `proc` (current on this CPU, or being parked) the signals other
+/// CPUs sent it while it ran. True if any were posted.
+fn take_remote_signals(s: &mut Sched, proc: &mut ProcessContext) -> bool {
+    let mut any = false;
+    let mut i = 0;
+    while i < s.remote_unpark.len() {
+        let (pid, tid, uaddr) = s.remote_unpark[i];
+        if pid != proc.pid {
+            i += 1;
+            continue;
+        }
+        s.remote_unpark.swap_remove(i);
+        REMOTE_SIG.fetch_sub(1, Ordering::AcqRel);
+        let parked = &mut proc.futex_parked;
+        if let Some(j) = parked.iter().position(|e| e.2.tid == tid && e.0 == uaddr) {
+            let (_, _, t) = parked.remove(j);
+            proc.runnable.push_back(t);
+            any = true;
+        }
+    }
+    let Some(mut bits) = s.remote_sig.remove(&proc.pid) else {
+        return any;
+    };
+    REMOTE_SIG.fetch_sub(1, Ordering::AcqRel);
+    while bits != 0 {
+        let sig = u64::from(bits.trailing_zeros()) + 1;
+        bits &= bits - 1;
+        proc.sig_tkill &= !signal::sigbit(sig);
+        proc.post_signal(sig, None);
+    }
+    true
+}
+
+/// Syscall return on this CPU: post signals queued for the current process
+/// from other CPUs so the normal delivery (handler or fatal default) runs.
+pub(super) fn poll_remote_signals(proc: &mut ProcessContext) {
+    if REMOTE_SIG.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    take_remote_signals(&mut SCHED.lock(), proc);
+}
+
+/// Tenant CPU usage (ns) when the current session started (see
+/// [`session_usage_ns`]).
+static SESSION_CPU_BASE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Tenant `cpu.stat` usage while a session runs: the usage at its start
+/// plus the CPU time every task was charged on any CPU. A global wall-minus
+/// -kernel estimate breaks once APs run tasks (kernel time of several CPUs
+/// can exceed one CPU's wall time). `None` without a session.
+pub(crate) fn session_usage_ns() -> Option<u64> {
+    let mut s = SCHED.lock();
+    s.root?;
+    s.rq.charge(now_ns());
+    Some(SESSION_CPU_BASE_NS.load(Ordering::Relaxed) + s.rq.total_cpu_ns())
 }
 
 /// Adopt the running process as the session root on its first syscall.
 fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
     if s.root.is_none() {
         s.root = Some(proc.pid);
+        // Single-CPU usage so far; from here on tasks are charged per CPU.
+        let (u, k) = crate::stats::cpu_usage_cycles();
+        SESSION_CPU_BASE_NS.store(crate::clock::tsc_to_ns(u + k), Ordering::Relaxed);
         s.base = paging::active_pml4();
         proc.task.pml4 = s.base;
         proc.task.owns_pml4 = false;
@@ -677,7 +752,11 @@ fn switch_out(regs: UserRegs, block: Option<(&[WaitOn], Option<u64>)>, preempt: 
     // Park first: while `pick` idles with `SCHED` released, another CPU
     // may wake and run this task.
     let mut cur = g.take().expect("current");
-    off_cpu(&mut s, &mut cur);
+    if off_cpu(&mut s, &mut cur) && block.is_some() {
+        // A signal from another CPU raced this block: re-issue the call,
+        // whose signal check ends the wait.
+        s.rq.enqueue(key);
+    }
     cur.flush_wbuf();
     let pid = cur.pid;
     s.parked.insert(pid, Box::new(Parked { proc: cur, regs }));
@@ -1251,7 +1330,14 @@ pub(super) fn futex_wake_shared(key: u64, max: usize, waker: i64) -> usize {
         .lock()
         .wake(key, max, waker, |pid, tid, uaddr| {
             let Some(p) = s.parked.get_mut(&pid) else {
-                return false;
+                // Current on another CPU: its own CPU unparks the thread
+                // at its next syscall return or park.
+                if !s.running.iter().flatten().any(|e| e.0 == pid) {
+                    return false;
+                }
+                s.remote_unpark.push((pid, tid, uaddr));
+                REMOTE_SIG.fetch_add(1, Ordering::AcqRel);
+                return true;
             };
             let parked = &mut p.proc.futex_parked;
             let Some(i) = parked.iter().position(|e| e.2.tid == tid && e.0 == uaddr) else {
@@ -1372,6 +1458,9 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         s.mailbox.clear();
         s.running = [None; crate::runq::NCPU];
         s.doom = [None; crate::runq::NCPU];
+        s.remote_sig.clear();
+        s.remote_unpark.clear();
+        REMOTE_SIG.store(0, Ordering::Release);
         s.draining = false;
         // Every non-root task and zombie is gone: release the session's pids.
         // (already audited and released by `pids_teardown` above)
@@ -1562,6 +1651,14 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
                 // Ring 3 resched IPI runs the preempt hook now; if it races
                 // this lock, the CPU's next tick retires the task.
                 hal::percpu::send_resched_ipi(c);
+            } else if sig != 0 {
+                // Its disposition lives on that CPU: queue the signal for
+                // its next syscall return or park (Linux kill is async).
+                let e = s.remote_sig.entry(pid).or_insert_with(|| {
+                    REMOTE_SIG.fetch_add(1, Ordering::AcqRel);
+                    0
+                });
+                *e |= signal::sigbit(sig);
             }
             return Some(0);
         }
@@ -1730,6 +1827,8 @@ mod reseed_tests {
             draining: false,
             running: [None; crate::runq::NCPU],
             doom: [None; crate::runq::NCPU],
+            remote_sig: BTreeMap::new(),
+            remote_unpark: Vec::new(),
         };
         assert!(s.pids.spawn(2).is_ok());
         push_zombie(&mut s, true, (10, 11, 0, 11));

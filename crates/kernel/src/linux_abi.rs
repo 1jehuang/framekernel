@@ -115,6 +115,7 @@ const SYS_SETSID: u64 = 112;
 const SYS_RT_SIGPENDING: u64 = 127;
 const SYS_RT_SIGQUEUEINFO: u64 = 129;
 const SYS_RT_SIGSUSPEND: u64 = 130;
+const SYS_PAUSE: u64 = 34;
 const SYS_SIGALTSTACK: u64 = 131;
 const SYS_STATFS: u64 = 137;
 const SYS_FSTATFS: u64 = 138;
@@ -6520,7 +6521,13 @@ pub(crate) fn render_meminfo() -> String {
 pub(crate) fn render_cpu_stat() -> String {
     let (u, s) = crate::stats::cpu_usage_cycles();
     let us = |c: u64| crate::clock::tsc_to_ns(c) / 1000;
-    crate::stats::render_cpu_stat(us(u), us(s))
+    let Some(total) = tasks::session_usage_ns().map(|ns| ns / 1000) else {
+        return crate::stats::render_cpu_stat(us(u), us(s));
+    };
+    // Tasks may run on several CPUs: the per-task charge is the usage;
+    // non-idle kernel time (summed over CPUs) bounds its system share.
+    let sys = us(s).min(total);
+    crate::stats::render_cpu_stat(total - sys, sys)
 }
 
 /// Parse a cgroup v2 `pids.max` write: `max` or a task count.
@@ -7304,6 +7311,12 @@ fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
                 tasks::block_and_retry(args.nr, &[crate::runq::WaitOn::Sleep], None)
             }))
         }
+        SYS_PAUSE => {
+            // Linux: sleep until a handled or fatal signal, then -EINTR.
+            Some(signal_interrupt(args, false).unwrap_or_else(|| {
+                tasks::block_and_retry(args.nr, &[crate::runq::WaitOn::Sleep], None)
+            }))
+        }
         SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => {
             let (flags, ptr) = if args.nr == SYS_NANOSLEEP {
                 (0, args.a1)
@@ -7847,7 +7860,8 @@ impl ProcessContext {
 fn maybe_deliver_signal(ret: i64, action: &mut SyscallAction) {
     // A usercopy CoW break hit memory.max during this syscall: memcg OOM.
     let usercopy_oom = hal::uaccess::take_memcg_oom();
-    let (pending, oom) = cur_proc().lock().as_ref().map_or((false, false), |p| {
+    let (pending, oom) = cur_proc().lock().as_mut().map_or((false, false), |p| {
+        tasks::poll_remote_signals(p);
         if usercopy_oom {
             p.memcg_oom
                 .store(true, core::sync::atomic::Ordering::Relaxed);

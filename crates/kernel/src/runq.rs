@@ -326,6 +326,10 @@ impl RunQueue {
             .map(|(_, v)| *v)
             .sum()
     }
+    /// Total active CPU charged to every task (tenant `cpu.stat`).
+    pub fn total_cpu_ns(&self) -> u64 {
+        self.cpu_ns.values().sum()
+    }
     pub fn is_blocked(&self, t: TaskKey) -> bool {
         self.blocked.contains_key(&t)
     }
