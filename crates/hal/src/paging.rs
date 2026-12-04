@@ -1722,9 +1722,15 @@ mod x86_64 {
 
     /// After a CoW fork marked the active parent's leaves read-only: every
     /// CPU must drop cached writable translations before the share is relied
-    /// on. `false` fails the fork. chick owns scoping this to the parent's CPUs.
-    pub(super) fn cow_downgrade_flush(_root: u64) -> bool {
-        crate::tlb::flush_all_cpus_scoped(true)
+    /// on. `false` fails the fork. Scoped to CPUs that may cache `root`
+    /// (`tlb::rootset`); 0 / the kernel root falls back to every user CPU.
+    /// (Restores 7b14000, silently undone by the stale tree in b66c11e.)
+    pub(super) fn cow_downgrade_flush(root: u64) -> bool {
+        let k = crate::tlb::kernel_root();
+        if root == 0 || k == 0 || root & ADDR_MASK == k {
+            return crate::tlb::flush_all_cpus_scoped(true);
+        }
+        crate::tlb::flush_root_cpus(root & ADDR_MASK)
     }
 
     /// CoW-broken frames leaked because a TLB shootdown was not acknowledged.

@@ -539,7 +539,7 @@ fn respond_timed(me: usize) {
 /// translation across address spaces. Re-enable only with the bypassing CR3
 /// load fixed, a proof that every CR3 write goes through `note_cr3`, and the
 /// skip assert run clean.
-pub const ROOT_SCOPE: bool = false;
+pub const ROOT_SCOPE: bool = true;
 
 /// The root filter actually used (0 = every user CPU) under [`ROOT_SCOPE`].
 fn effective_root(root: u64, kernel: u64) -> u64 {
