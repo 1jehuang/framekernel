@@ -7,6 +7,7 @@
 //! addresses this module computes, so its bounds arguments rest on the
 //! `ensures` below:
 //!
+//! * [`reg_addr`]: every MMIO register access is aligned and inside BAR0.
 //! * [`desc_offset`]: a 16-byte descriptor at the returned offset lies inside
 //!   the ring's 4 KiB frame for ANY index (the index is reduced mod
 //!   [`RING_LEN`]).
@@ -36,6 +37,32 @@ pub const BUF_FRAMES: usize = RING_LEN / BUFS_PER_FRAME;
 pub const DESC_DD: u8 = 1 << 0;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RX_EOP: u8 = 1 << 1;
+
+/// Size of the e1000 register BAR (BAR0, 128 KiB).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const BAR_LEN: u64 = 0x2_0000;
+
+/// Address of the 32-bit register at `reg` in the BAR at `bar0`, or `None`
+/// if the access would be misaligned, leave the BAR, or wrap. Verus: a
+/// returned address is 4-byte aligned (given an aligned BAR) and the whole
+/// 4-byte access lies in `[bar0, bar0 + BAR_LEN)`. `E1000::rd`/`wr` only
+/// dereference addresses from here.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r.is_some() == (reg % 4 == 0 && reg + 4 <= BAR_LEN
+            && bar0 as int + BAR_LEN as int <= u64::MAX as int),
+        r.is_some() ==> (r.unwrap() as int == bar0 as int + reg as int
+            && bar0 as int <= r.unwrap() as int
+            && r.unwrap() as int + 4 <= bar0 as int + BAR_LEN as int
+            && (bar0 % 4 == 0 ==> r.unwrap() % 4 == 0)),
+))]
+pub fn reg_addr(bar0: u64, reg: u64) -> Option<u64> {
+    if reg % 4 != 0 || reg > BAR_LEN - 4 || bar0 > u64::MAX - BAR_LEN {
+        return None;
+    }
+    Some(bar0 + reg)
+}
 
 /// Byte offset of descriptor `i` in its ring frame.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -126,31 +153,82 @@ pub struct RxPlan {
 ))]
 pub fn rx_plan(res: Option<Result<usize, ()>>, out_len: usize, granted: bool) -> RxPlan {
     match res {
-        None => RxPlan { copy: None, rearm: false, advance: false, halt: false },
+        None => RxPlan {
+            copy: None,
+            rearm: false,
+            advance: false,
+            halt: false,
+        },
         Some(d) => {
             let copy = match d {
                 Ok(n) => {
-                    if 1 <= n && n <= BUF_SIZE && n <= out_len { Some(n) } else { None }
+                    if 1 <= n && n <= BUF_SIZE && n <= out_len {
+                        Some(n)
+                    } else {
+                        None
+                    }
                 }
                 Err(()) => None,
             };
-            RxPlan { copy, rearm: granted, advance: granted, halt: !granted }
+            RxPlan {
+                copy,
+                rearm: granted,
+                advance: granted,
+                halt: !granted,
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reg_addr_stays_in_bar() {
+        let b = 0xfebc_0000u64;
+        assert_eq!(super::reg_addr(b, 0x3818), Some(b + 0x3818));
+        assert_eq!(
+            super::reg_addr(b, super::BAR_LEN - 4),
+            Some(b + super::BAR_LEN - 4)
+        );
+        assert_eq!(super::reg_addr(b, super::BAR_LEN), None);
+        assert_eq!(super::reg_addr(b, 0x3816), None);
+        assert_eq!(super::reg_addr(u64::MAX - 8, 0), None);
+    }
+
     use super::*;
 
     #[test]
     fn revoked_slot_halts_instead_of_replaying() {
         let p = rx_plan(Some(Ok(64)), 1514, false);
-        assert_eq!(p, RxPlan { copy: Some(64), rearm: false, advance: false, halt: true });
+        assert_eq!(
+            p,
+            RxPlan {
+                copy: Some(64),
+                rearm: false,
+                advance: false,
+                halt: true
+            }
+        );
         let p = rx_plan(Some(Ok(64)), 1514, true);
-        assert_eq!(p, RxPlan { copy: Some(64), rearm: true, advance: true, halt: false });
+        assert_eq!(
+            p,
+            RxPlan {
+                copy: Some(64),
+                rearm: true,
+                advance: true,
+                halt: false
+            }
+        );
         assert_eq!(rx_plan(Some(Ok(64)), 10, true).copy, None);
-        assert_eq!(rx_plan(None, 10, false), RxPlan { copy: None, rearm: false, advance: false, halt: false });
+        assert_eq!(
+            rx_plan(None, 10, false),
+            RxPlan {
+                copy: None,
+                rearm: false,
+                advance: false,
+                halt: false
+            }
+        );
     }
 
     #[test]

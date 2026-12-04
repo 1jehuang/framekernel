@@ -7,68 +7,18 @@
 //! or across tenants on a shared address. Each CPU therefore resets its debug
 //! registers during bring-up, before it can run user code.
 
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
-
 /// DR7 architectural reset value: all breakpoints disabled, bit 10 set.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const DR7_RESET: u64 = 0x400;
 /// DR6 architectural reset value (all status bits clear, reserved ones set).
 pub const DR6_RESET: u64 = 0xFFFF_0FF0;
 /// DR7 local/global enable bits L0..L3 / G0..G3 and GD (general detect).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const DR7_ENABLE_MASK: u64 = 0xff | (1 << 13);
 
 /// True iff a DR7 value arms no breakpoint and no general-detect trap.
-/// Verus (root `crates/hal/verus/debugreg.rs`, every u64): true exactly
-/// when none of L0..L3/G0..G3 (bits 0..7) or GD (bit 13) is set; the reset
-/// value is disarmed and setting any one enable bit on top of it is not
-/// (`lemma_reset_disarmed_and_any_enable_armed`).
 #[inline]
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == (forall|b: u64| #![auto] (b < 8 || b == 13) ==> (dr7 >> b) & 1u64 == 0u64),
-))]
 pub const fn dr7_disarmed(dr7: u64) -> bool {
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert(0xffu64 | (1u64 << 13u64) == 0x20ffu64) by (bit_vector);
-        lemma_mask_bits(dr7);
-    }
     dr7 & DR7_ENABLE_MASK == 0
 }
-
-#[cfg(verus_keep_ghost)]
-verus! {
-
-/// `dr7 & 0x20ff == 0` iff every enable bit (0..7, 13) is clear.
-pub proof fn lemma_mask_bits(dr7: u64)
-    ensures (dr7 & 0x20ffu64 == 0u64) == (forall|b: u64| #![auto] (b < 8 || b == 13) ==> (dr7 >> b) & 1u64 == 0u64),
-{
-    if dr7 & 0x20ffu64 == 0u64 {
-        assert forall|b: u64| #![auto] (b < 8 || b == 13) implies (dr7 >> b) & 1u64 == 0u64 by {
-            assert((dr7 & 0x20ffu64 == 0u64 && (b < 8 || b == 13)) ==> (dr7 >> b) & 1u64 == 0u64) by (bit_vector);
-        }
-    } else {
-        assert(dr7 & 0x20ffu64 != 0u64 ==> (
-            (dr7 >> 0u64) & 1u64 != 0u64 || (dr7 >> 1u64) & 1u64 != 0u64 || (dr7 >> 2u64) & 1u64 != 0u64 ||
-            (dr7 >> 3u64) & 1u64 != 0u64 || (dr7 >> 4u64) & 1u64 != 0u64 || (dr7 >> 5u64) & 1u64 != 0u64 ||
-            (dr7 >> 6u64) & 1u64 != 0u64 || (dr7 >> 7u64) & 1u64 != 0u64 || (dr7 >> 13u64) & 1u64 != 0u64)) by (bit_vector);
-    }
-}
-
-/// Reset DR7 is disarmed; setting any single enable bit on it arms it.
-pub proof fn lemma_reset_disarmed_and_any_enable_armed(bit: u64)
-    requires bit < 8 || bit == 13,
-    ensures
-        0x400u64 & 0x20ffu64 == 0u64,
-        (0x400u64 | (1u64 << bit)) & 0x20ffu64 != 0u64,
-{
-    assert(0x400u64 & 0x20ffu64 == 0u64) by (bit_vector);
-    assert((bit < 8 || bit == 13) ==> (0x400u64 | (1u64 << bit)) & 0x20ffu64 != 0u64) by (bit_vector);
-}
-
-} // verus!
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod hw {

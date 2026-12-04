@@ -124,15 +124,22 @@ fn buf_addr(frames: &[PhysFrame; BUF_FRAMES], i: usize) -> u64 {
 impl E1000 {
     #[inline]
     fn rd(&self, reg: u64) -> u32 {
-        // SAFETY: `bar0` is the device's identity-mapped 128 KiB MMIO BAR and every
-        // register offset used by this driver is a 4-byte aligned offset below 0x6000.
-        unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(self.bar0 + reg)) }
+        let Some(addr) = ring::reg_addr(self.bar0, reg) else {
+            return 0;
+        };
+        // SAFETY: `bar0` is the device's identity-mapped 128 KiB MMIO BAR (`new`
+        // rejects a BAR that is unaligned or wraps), and `ring::reg_addr` (Verus)
+        // returns only a 4-byte aligned address whose access lies inside it.
+        unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(addr)) }
     }
 
     #[inline]
     fn wr(&self, reg: u64, val: u32) {
-        // SAFETY: Same BAR/offset invariant as `rd`.
-        unsafe { core::ptr::write_volatile(crate::phys::ptr::<u32>(self.bar0 + reg), val) }
+        let Some(addr) = ring::reg_addr(self.bar0, reg) else {
+            return;
+        };
+        // SAFETY: Same BAR/`ring::reg_addr` invariant as `rd`.
+        unsafe { core::ptr::write_volatile(crate::phys::ptr::<u32>(addr), val) }
     }
 
     fn desc_ptr(ring: &PhysFrame, i: usize) -> *mut [u8; 16] {
@@ -142,7 +149,11 @@ impl E1000 {
     /// Reset the controller, program rings and enable RX/TX, MSI-driven when
     /// the function has MSI (see `enable_irq`), else polled with IRQs masked.
     pub fn init(dev: &PciDevice) -> Result<Self, &'static str> {
-        if !is_e1000(dev) || dev.bar0 == 0 {
+        if !is_e1000(dev)
+            || dev.bar0 == 0
+            || dev.bar0 % 4 != 0
+            || ring::reg_addr(dev.bar0, 0).is_none()
+        {
             return Err("not an e1000 device");
         }
         // Unproved, QEMU-only driver (see scripts/unsafe-proof-ledger.txt):
@@ -332,7 +343,11 @@ impl E1000 {
             let d = unsafe { core::ptr::read_volatile(Self::desc_ptr(&self.rx_ring, i)) };
             let res = decode_rx_desc(&d);
             let rb = buf_addr(&self.rx_bufs, i);
-            let plan = ring::rx_plan(res, out.len(), res.is_some() && self.gate(rb, BUF_SIZE as u64));
+            let plan = ring::rx_plan(
+                res,
+                out.len(),
+                res.is_some() && self.gate(rb, BUF_SIZE as u64),
+            );
             if res.is_none() {
                 return None;
             }
