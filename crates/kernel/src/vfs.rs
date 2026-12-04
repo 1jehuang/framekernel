@@ -4,6 +4,7 @@
 //! `Arc<VfsLayer>` snapshots. Taking a snapshot, forking a parallel sandbox,
 //! or rolling back a destructive command is O(1) with zero file copying.
 
+use crate::overlay_step::{visible, Slot, Source};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -1126,13 +1127,19 @@ impl VfsState {
         if path.starts_with(ORPHAN_PREFIX) {
             return self.open.orphans.get(path);
         }
-        if let Some(e) = self.overlay.get(path) {
-            return match e {
-                OverlayEntry::Whiteout => None,
-                other => Some(other),
-            };
+        // The overlay-vs-layers decision is Verus-proved to refine a POSIX
+        // namespace (`overlay_step`).
+        let e = self.overlay.get(path);
+        let slot = match e {
+            None => Slot::Absent,
+            Some(OverlayEntry::Whiteout) => Slot::Whiteout,
+            Some(_) => Slot::Present,
+        };
+        match visible(slot) {
+            Source::Overlay => e,
+            Source::Hidden => None,
+            Source::Base => Self::lookup_in_layer(self.base.as_deref(), path),
         }
-        Self::lookup_in_layer(self.base.as_deref(), path)
     }
 
     /// Freeze the current mutable overlay into an immutable `VfsSnapshot`:

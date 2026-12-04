@@ -292,6 +292,8 @@ MUTANTS=(
   "crates/kernel/verus/cas_admit.rs|crates/kernel/src/cas_admit.rs|            if same_bytes(e, data) {|            if true {|CAS intern aliases distinct bytes on a digest collision (cross-tenant)"
   "crates/kernel/verus/cas_admit.rs|crates/kernel/src/cas_admit.rs|        if a[i] != b[i] {|        if a[i] != b[i] \&\& i > 0 {|same_bytes ignores the first byte (collision dedup aliases)"
   "crates/kernel/verus/cas_admit.rs|crates/kernel/src/cas_admit.rs|data.len() <= max - total {|data.len() <= max {|CAS cache grows past its byte budget"
+  "crates/kernel/verus/overlay_step.rs|crates/kernel/src/overlay_step.rs|Slot::Whiteout => Source::Hidden, // exec|Slot::Whiteout => Source::Base, // exec|unlinked path resurfaces from an older layer (whiteout ignored)"
+  "crates/kernel/verus/overlay_step.rs|crates/kernel/src/overlay_step.rs|Slot::Present => Source::Overlay, // exec|Slot::Present => Source::Base, // exec|a write in the overlay is shadowed by the frozen layers"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        return USER_MIN <= user_ptr \&\& user_ptr < USER_MAX;|        return USER_MIN <= user_ptr \&\& user_ptr <= USER_MAX;|empty user range accepts USER_MAX (kernel-adjacent address)"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|cs \& 3 != 0|cs \& 1 != 0|usercopy fixup recovers a fault taken in user mode (CPL 2)"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        if page == last {|        if page >= first {|span validation accepts after checking only the first page"

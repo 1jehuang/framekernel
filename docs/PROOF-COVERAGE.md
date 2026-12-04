@@ -79,7 +79,7 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | VFS root containment (pathwalk) | PROVED | Verus `pathwalk` (a14477e), any length/symlink depth | wyvern |
 | Snapshot decode reader | PROVED | Verus `snapshot_reader` (3257b9e) any input length + `records` loop composition (5ecd4a7, 1 mutant); per-record steps Kani | snapshot |
 | CAS dedup never aliases distinct bytes (cross-tenant) | PROVED (admission) | Verus `cas_admit` in place: `same_bytes` exact, `admit` Hit only onto identical stored bytes for ANY digest function; any-length histories keep stored bytes immutable, total <= budget, returned handle == input (3 mutants). FIXED: legacy CasDigest was trivially collidable (pinned 64-byte collision test) and intern, `vfs::diff_since` and image body dedup trusted it; now SHA-256 + byte compare at all sites | vfs-semantics |
-| CowVfs vs POSIX model | UNPROVED (tested) | Randomized refinement test `vfs_refine` (200 seeds x 600 ops incl. snapshot/rollback/fork/rename/link): errno, kinds, bytes, hardlink identity. FIXED: create under missing/non-dir parent, ENOTDIR on unlink/rmdir/link. Shared-page read-only is type-level (`Arc<[u8]>`), not proved | vfs-semantics |
+| CowVfs vs POSIX model | PARTIAL | Verus `crates/kernel/verus/overlay_step.rs`: production `overlay_step::visible` (the `lookup_entry` overlay/whiteout/layer choice) equals its spec; the `snapshot` fold is modeled by `merge_spec` (production: `vfs_index_merge::index_edit`, guppy), and the overlay state machine they induce refines an abstract path->contents namespace for histories of ANY length of write/create, unlink, snapshot, rollback-to-any-snapshot and fork/thaw (`lemma_history`, `lemma_fork`; snapshots immutable). 2 mutants killed. Trusted: BTreeMap/HAMT map behavior, path normalization (`pathwalk`), errno choice, rename/link/hardlink identity: those stay covered by the randomized refinement test `vfs_refine` (200 seeds x 600 ops). FIXED: create under missing/non-dir parent, ENOTDIR on unlink/rmdir/link | vfs-semantics |
 | Snapshot image import (hostile) | PROVED | Verus `image_parse` (any blob/file length), called by every `image_io` import parser: orphan page walk `orphan_entry`/`page_len` (`lemma_walk_step`), orphan quota `budget_take` + `lemma_budget` (accepted bytes over ANY object sequence <= importer budget), object headers `obj_kind`/`flag_word`/`file_off_ok`, shm tables `shm_page_ok` (`lemma_shm_push`: strictly increasing in-range indices) + `shm_map_ok`/`vma_inside`, state/thread layouts `state_layout_ok`/`threads_count` (every word read in bounds, whole records only, `chunks_exact`), fd records `fd_rec_ok`, zombies `zombie_ok` (19 mutants); byte reads via the Verus `snapshot_reader` row above. Trusted glue: the per-parser loops that only sequence these checks with `Rd` reads and build kernel objects, plus UTF-8/path string checks (host tests + `fuzz_import_blob_parsers_never_panic`, 20k inputs) | vfs-semantics |
 | Userspace no-panic (ELF validate + argcheck) | PARTIAL | Kani `prove_elf_validate_panic_free`, `prove_elf_ehdr_parse_panic_free`, `prove_elf_load_phdr_panic_free_and_bounded`, `prove_argcheck_total_and_exact` (9bc32e4, 7 mutants, bounded); static ratchet lint `lint-syscall-panics.py` (4 mutants). FIXED: PT_INTERP loader skipped W^X. Dispatcher-wide: UNPROVED (437 justified allowlisted sites, syz 600 progs 0 crashes) | no-panic |
 | AF_UNIX abstract keys per namespace | PROVED | Verus `unix_keys` (30eb6b7) | net |
@@ -124,12 +124,11 @@ Shell text contracts above: `python3 scripts/verify-hal-shells.py --mutants` (8 
 
 Count (each module once, recounted 2026-12-04 by eagle against this table
 at origin/main 832aa39; `x8`/`x17` rows count 8 and 17): **PROVED 33 /
-PARTIAL 31 / UNPROVED 2** of 66 rows (50% fully proved, 97% with some
-machine proof; quotas and snapshot image import now PROVED). Changes vs the previous 29/32/1 of 62: new rows CAS dedup
+PARTIAL 32 / UNPROVED 1** of 66 rows (50% fully proved, 98% with some
+machine proof; quotas and snapshot image import now PROVED, CowVfs vs POSIX model now PARTIAL via Verus `overlay_step`). Changes vs the previous 29/32/1 of 62: new rows CAS dedup
 (PROVED, `cas_admit`), CowVfs vs POSIX model (UNPROVED, randomized
 refinement test only), snapshot image import (UNPROVED, fuzzed only),
-userspace no-panic (PARTIAL, Kani). Still UNPROVED: CowVfs vs POSIX model,
-snapshot image import, shm zap. Properties tracked in the other tables
+userspace no-panic (PARTIAL, Kani). Still UNPROVED: shm zap. Properties tracked in the other tables
 (K-a..K-e cost rows, cgroup cpu.stat billing, VFS index C15, ENA/NVMe
 completion distrust inside the x17 row, ipi_charge) are not counted here.
 Next promotions: shm zap (coverage model), rootset, KP-1, IO-1..3,
