@@ -11,13 +11,17 @@
 #        3-way merged (git merge-file) onto origin's current version instead
 #        of overwriting it. Conflicts abort the push.
 #        --allow-delete  permit removing files or >200 lines from one file.
+#        --allow-revert  permit a change that undoes recent commits (see
+#        scripts/stale-guard.py: refuses trees that drop most of a recent
+#        commit's new lines and bring back the lines it replaced, the
+#        stale-tree overwrite of 9517e9e, 72ca6bd, 2c31e99, b66c11e).
 #
 # usage: scripts/safe-push.sh --sha COMMIT [--tree TREE] [--dry-run] [--allow-delete]
 #        Push an already-built (and gated) commit as-is, never reading the
 #        worktree. COMMIT must have exactly one parent == current origin/main
 #        (rebase and re-gate if main moved) and, with --tree, that exact tree.
 set -euo pipefail
-msg=""; dry=0; allowdel=0; since=""; paths=(); sha=""; wanttree=""
+msg=""; dry=0; allowdel=0; allowrev=0; since=""; paths=(); sha=""; wanttree=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --sha) sha="$2"; shift 2 ;;
@@ -26,6 +30,7 @@ while [ $# -gt 0 ]; do
     --dry-run) dry=1; shift ;;
     --since) since="$2"; shift 2 ;;
     --allow-delete) allowdel=1; shift ;;
+    --allow-revert) allowrev=1; shift ;;
     *) paths+=("$1"); shift ;;
   esac
 done
@@ -44,6 +49,7 @@ if [ -n "$sha" ]; then
   git diff --stat "$base" "$c"
   dels=$(git diff --numstat "$base" "$c" | awk '$2>200{print $3" (-"$2")"}')
   [ -z "$dels" ] || [ $allowdel = 1 ] || { echo "REFUSING: >200 deleted lines in: $dels (pass --allow-delete if intended)"; exit 1; }
+  [ $allowrev = 1 ] || python3 scripts/stale-guard.py "$base" "$c" || exit 1
   [ $dry = 1 ] && { echo "dry run, not pushed"; exit 0; }
   # Not a force push: a racing push makes this fail, never overwrites.
   git push -q origin "$c:refs/heads/main" && { echo "pushed $c"; exit 0; }
@@ -86,6 +92,7 @@ for attempt in 1 2 3; do
   git diff --stat "$base" "$tree"
   dels=$(git diff --numstat "$base" "$tree" | awk '$2>200{print $3" (-"$2")"}')
   [ -z "$dels" ] || [ $allowdel = 1 ] || { echo "REFUSING: >200 deleted lines in: $dels (pass --allow-delete if intended)"; exit 1; }
+  [ $allowrev = 1 ] || python3 scripts/stale-guard.py "$base" "$tree" || exit 1
   c=$(git commit-tree "$tree" -p "$base" -m "$msg")
   echo "commit $c"
   [ $dry = 1 ] && { echo "dry run, not pushed"; exit 0; }
