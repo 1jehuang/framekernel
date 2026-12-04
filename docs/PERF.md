@@ -91,3 +91,23 @@ The number of remote rounds did not change. Under nested KVM, up to 64
 per-VA local invalidations cost more than one full local flush. Retry on
 metal, where INVPCID does not trap, and only together with per-VA remote
 responders.
+
+## Re-measurement with the round-interleaved harness (5bd5814, 2026-12-04)
+
+Before 5bd5814, `scripts/qbench.sh` kept one boot per rev, so earlier qbench
+"n=N" A/Bs came from a single boot, and batch drift on the cloud nested-KVM
+runner is 10-20%. Each pair below was rerun with `scripts/qbench.sh A B` from
+harness rev 7415003: 5 boot rounds, order reversed each round, pooled per rev
+(build n=40 = 5 rounds x 8), and a round-resampled bootstrap 95% CI.
+A/A control (7415003 vs itself): every workload "no difference" (build d50
+-14.8% CI [-24.0,+0.8]), so effects smaller than ~15% on build stay unresolved.
+
+| claim | rerun | verdict |
+|---|---|---|
+| symlinks 717305e vs 53e452f: cargo-test +10.7%, build +4.3% | every workload n.s. (cargo-test -2.1% [-17.5,+27.1]) | withdrawn (it was layout or drift noise, as the section above says) |
+| be01bcd atomic symlink flag "no faster" | every workload n.s. (cargo-test +0.3% [-5.5,+11.1]) | confirmed (no measurable change) |
+| 2c31e99 NVMe MSI-X completions A/B | every workload n.s. (cargo-test +1.9% [-15.4,+14.2]) | unconfirmed (no wall-time effect resolvable on nested KVM) |
+| d740021 sched: build -2.3% (n=7) | cargo build 700.9 -> 550.7 Mcyc, -21.4% [-23.1,-7.1], n=35/35. cargo test -2.6% [-10.2,-0.1]. lld-wrap leak +909 frames per run on base, 0 on d740021 | confirmed (faster, and the -2.3% was an underestimate). Old revs predate the qbench-stats line format, so the CI comes from the same per-round bootstrap applied to raw `[workload]` cycles |
+| 1896d8d per-VA unmap flush, +101 Mcyc sys (section above), and koala's ranged DONTNEED dropped as a regression | qbench wall time every workload n.s. (cargo-test +6.5% [-20.8,+24.0]) | the sys negative came from 20-boot run-qemu-rustc, not qbench, so it stands. The DONTNEED "regression" is unconfirmed on wall time, so re-check it before abandoning it |
+| cd0f4cc per-root shootdown scope, "nothing else measurable" (c8c4543) | rustc_version -32.6% [-45.8,-23.8] (n=40). fork_private -22.7% and syscall_accept -19.0% (n=5, flagged). Every other workload n.s. | revised: rustc_version is faster at default smp. The IPI counts stand |
+| f6438cb TLB root scope (+23% / -14% cargo-test) | re-measured separately by humpback | pending |

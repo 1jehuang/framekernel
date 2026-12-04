@@ -47,3 +47,8 @@ run-qemu-rustc + run-qemu-forkrss, 40/40 runs rc=0.
 Conclusion: the only measurable saving is on CoW fork. With 2 vCPUs there is
 at most one remote CPU to skip. Not yet measured: -smp 8 and metal. That
 rerun is planned after SMP3b lands.
+
+Rerun with the round-interleaved qbench (5bd5814, 5 rounds, cd0f4cc vs its
+parent 8fbb5ce): rustc_version -32.6% wall cycles, CI95 [-45.8,-23.8], n=40.
+"Nothing else measurable" is therefore revised. See docs/PERF.md
+"Re-measurement with the round-interleaved harness".
