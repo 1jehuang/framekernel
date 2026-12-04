@@ -86,7 +86,7 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | Paging walk/map/unmap | PARTIAL | Kani 11 harnesses; Verus `pt_core` pending | wyvern |
 | FA-1 no double alloc/free | PARTIAL | Verus bitmap+stack in place; bump/coalesce model-only | macaque |
 | FA-2 zero before exposure | PARTIAL | model + Kani H6 | macaque |
-| FA-3 free only after unmap + TLB ack | PARTIAL | model | macaque |
+| FA-3 free only after unmap + TLB ack | PARTIAL | in place (`tlb_retire`, all release sites, 7df6223); ack truthfulness open | macaque |
 | FA-4 SharedFrame refcount | PARTIAL | Verus `step` in place; `RefTable` Kani | macaque |
 | IO-1 IOMMU fail-closed | PARTIAL | model + Kani | macaque |
 | IO-2 DMA only to granted frames | PARTIAL | Verus `dma_ledger` in place; PTE write model-only | macaque |
@@ -98,7 +98,7 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | Cross-tenant barriers | PARTIAL | Kani decision (bounded); every-path now by the `Gated` type (row below) | hatchling |
 | Ring 3 dispatch through `ring3_gate` | PARTIAL | `percpu::Gated` token (c1ee588): Ring 3 entry and return-path CR3 load need it, only `gate_for` mints it; compile_fail doc-tests + `verify-ring3-gate.py`. Gap: tasks.rs context switches load user roots via raw `switch_pml4` and return by plain sysret ungated; fix in progress (hal-side GATED_ROOT recheck + KernelAs token) | hatchling |
 | Fork CSPRNG reseed | PARTIAL | Kani + type-level copy rule | hatchling |
-| Snapshot thaw clock | **Proved (Verus, unbounded)** @2e5599a + Kani | Verus `crates/kernel/verus/clock_resync.rs` on production `guest_mono`/`thaw_mono_lag`: exact resume and zero drift over all u64, freeze/thaw chains of any length, 2 mutants killed; Kani `prove_thaw_clock_*` | |
+| Snapshot thaw clock | PROVED | Verus `crates/kernel/verus/clock_resync.rs` (2e5599a) on production `guest_mono`/`thaw_mono_lag`: exact resume and zero drift over all u64, freeze/thaw chains of any length, 2 mutants killed; Kani `prove_thaw_clock_*` | calf |
 | Secrets out of tenants | PARTIAL | Kani host-key wipe only | open |
 | 25 unsafe modules with Kani `@proves_module` (acpi, context, cowref, debugreg, dmaguard, dmar, ena, highhalf, iommu, ivrs, lapic, mitigation, mm, nvme, paging, pci, privilege, rng, serial, smp, syscall logic, tlb, trap, uaccess, xstate) | PARTIAL x25 | Kani bounded, production-connected | various |
 | spinlock | PARTIAL | Loom exhaustive on production `SpinLock` (b8618dc) | raccoon |
@@ -115,8 +115,9 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 
 Shell text contracts above: `python3 scripts/verify-hal-shells.py --mutants` (8 shells, 12 mutants); not yet wired into a gate script.
 
-Count (each module once): **PROVED 7 / PARTIAL 51 / UNPROVED 2** of 60 rows,
-so 12% fully proved and 97% with some machine proof. Next promotions to PROVED,
+Count (each module once, refreshed 2026-12-04 after c1ee588, 2e5599a, a4780c2,
+7df6223): **PROVED 8 / PARTIAL 50 / UNPROVED 2** of 60 rows, so 13% fully
+proved and 97% with some machine proof. Next promotions to PROVED,
 which already have an in-place Verus component: rootset, FA-1, FA-4, IO-2, IO-3,
 KP-1, and pt_core (wyvern).
 
