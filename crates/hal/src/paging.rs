@@ -4866,6 +4866,47 @@ mod fork_tests {
         }
     }
 
+    /// Two-phase shm zap: after the pre-pass (phase A) under the root lock,
+    /// the unmap (phase B) needs no frame for any page of the range, so it
+    /// cannot fail. Exhaustive over leaf-aligned ranges of the lazy tree.
+    #[test]
+    fn unmap_after_prepare_allocates_zero() {
+        let base = (1u64 << 39) | (1 << 30) | (1 << 21);
+        let leaves: [u64; 6] = [1, 2, 3, 4, 5, 500];
+        let mut bounds: std::vec::Vec<u64> = std::vec![0, base - (1 << 21), base, 1 << 39, 2 << 39];
+        for i in [0u64, 1, 2, 3, 4, 5, 6, 499, 500, 501, 512] {
+            bounds.push(base + i * 4096);
+        }
+        for &lo in &bounds {
+            for &hi in &bounds {
+                if hi <= lo {
+                    continue;
+                }
+                let mut m = Memory {
+                    remaining: 10_000,
+                    ..Default::default()
+                };
+                let (a, _, _) = lazy_tree(&mut m, 5);
+                let b = share_tree(&mut m, a).unwrap();
+                prepare_unmap_model(&mut m, b, lo, hi).unwrap();
+                // Phase B: no memory at all.
+                m.remaining = 0;
+                for &i in &leaves {
+                    let va = base + i * 4096;
+                    if (lo..hi).contains(&va) {
+                        private_va(&mut m, b, va).unwrap_or_else(|e| {
+                            panic!("[{lo:#x},{hi:#x}) page {i}: phase B allocated ({e})")
+                        });
+                    }
+                }
+                m.remaining = 10_000;
+                destroy(&mut m, b, 4);
+                destroy(&mut m, a, 4);
+                assert!(m.pages.is_empty(), "{} frames leaked", m.pages.len());
+            }
+        }
+    }
+
     #[test]
     fn munmap_oom_changes_nothing_visible() {
         for budget in 0..3 {
