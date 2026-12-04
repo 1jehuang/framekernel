@@ -1752,7 +1752,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             let va = sys(&mut p, 9, 0, 0x2000, 3, 0x22);
             assert!(va > 0, "K-b3: mmap {}", va);
             let va = va as u64;
-            let f = hal::mm::alloc_frame().expect("K-b3: frame");
+            let f = hal::mm::alloc_frame_charged().ok().expect("K-b3: frame");
             hal::paging::map_4k(va, f, hal::paging::PageFlags::USER_RW).expect("K-b3: map");
             hal::uaccess::copy_to_user(va, &0x5A5Au64.to_le_bytes()).expect("K-b3: write");
             let vmas = |p: &linux_abi::ProcessContext| p.vma_spans(va, va + 0x2000);
