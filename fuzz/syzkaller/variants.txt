@@ -1,0 +1,14 @@
+# Extra syzkaller call variants (exact names or `prefix*`) enabled on top of
+# enabled.txt. Calls listed in NOVARIANT in scripts/syz-gen.sh (open, openat,
+# ioctl, read, write, mount, ...) get only their base form plus these, because
+# their `$` variants mostly target Linux device drivers we do not have.
+ioctl$FIOCLEX
+ioctl$FIONCLEX
+ioctl$FIONREAD
+ioctl$int_in
+ioctl$int_out
+ioctl$auto_FIONBIO
+ioctl$auto_FIOASYNC
+ioctl$auto_TIOCGWINSZ
+ioctl$FICLONE
+ioctl$FS_IOC_GETFLAGS
