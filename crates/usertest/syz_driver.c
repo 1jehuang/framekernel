@@ -145,6 +145,18 @@ static int run(int argc, char **argv) {
     if (pid == 0) {
       setsid();
       if (chdir(dir) != 0) _exit(126);
+      // Seed the paths and children syzkaller programs name but rarely create
+      // (identical on both kernels): ./file0..2 regular, ./file3 a dir, and
+      // two exited children so wait4/waitid have something to reap.
+      for (int k = 0; k < 3; k++) {
+        char p[16];
+        snprintf(p, sizeof p, "./file%d", k);
+        int fd = open(p, O_CREAT | O_RDWR, 0666);
+        if (fd >= 0) { (void)!write(fd, "syz\n", 4); close(fd); }
+      }
+      mkdir("./file3", 0755);
+      for (int k = 0; k < 2; k++)
+        if (fork() == 0) _exit(0);
       dup2(1, 2);
       alarm(tmo);
       char *av[] = {exe, NULL};
