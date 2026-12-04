@@ -6,22 +6,10 @@ use crate::boot::PAGE_SIZE;
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
 use crate::paging;
 
-/// Inclusive lower bound of Ring 3 user virtual addresses: Linux's default
-/// `vm.mmap_min_addr` (64 KiB), so page 0 and the low 64 KiB stay unmapped.
-/// The kernel lives only in the kernel half (PML4[256..511]) on every boot
-/// path, so the whole lower half from here up is user space.
-pub const USER_MIN: u64 = 0x0000_0000_0001_0000;
+pub use crate::paging::pt_core::{is_valid_user_range, EFAULT, USER_MAX, USER_MIN};
 
-/// Exclusive upper bound of canonical user virtual addresses on x86_64
-/// (Linux `TASK_SIZE`: one guard page below the canonical hole).
-pub const USER_MAX: u64 = 0x0000_7FFF_FFFF_F000;
-
-/// Linux `EFAULT` errno value.
-pub const EFAULT: i64 = 14;
-
-#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
-#[path = "uaccess_fault.rs"]
-mod fault;
+#[cfg(any(kani, target_os = "uefi", target_os = "none"))]
+use crate::paging::pt_core::fault;
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod instruction_copy {
@@ -217,32 +205,17 @@ pub(crate) fn fault_recovery_target(rip: u64, cs: u64, error: u64, addr: u64) ->
     instruction_copy::recovery(rip, cs, error, addr)
 }
 
-/// Validate that `[user_ptr, user_ptr + len)` lies strictly within canonical Ring 3 user memory
-/// (`[USER_MIN, USER_MAX)`), never overlapping the kernel identity map in PML4[0].
-#[inline]
-pub fn is_valid_user_range(user_ptr: u64, len: usize) -> bool {
-    if len == 0 {
-        return (USER_MIN..USER_MAX).contains(&user_ptr);
-    }
-    if user_ptr < USER_MIN {
-        return false;
-    }
-    match user_ptr.checked_add(len as u64) {
-        Some(end) => end <= USER_MAX,
-        None => false,
-    }
-}
-
 /// Inclusive page bounds for a validated nonempty user range.
 /// Kept private so a caller cannot bypass the byte-range validation.
+/// (Model of the span `pt_core::validate_copy_span` walks; tests and Kani.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+#[cfg(any(test, kani))]
 struct UserPages {
     first: u64,
     last: u64,
 }
 
-#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+#[cfg(any(test, kani))]
 impl UserPages {
     #[inline]
     fn new(addr: u64, len: usize) -> Option<Self> {
@@ -311,31 +284,36 @@ fn user_page_accessible(
     false
 }
 
-/// Shared nonempty-span traversal. The caller supplies the permission decision
-/// for each page, so tests and proofs exercise the production early-return loop.
+/// Adapts a per-page permission closure to the Verus-proved
+/// [`pt_core::PageCheck`](crate::paging::pt_core::PageCheck) interface.
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
-fn validate_copy_span(
-    addr: u64,
-    len: usize,
-    mut page_accessible: impl FnMut(u64) -> bool,
-) -> Result<(), i64> {
-    let pages = UserPages::new(addr, len).ok_or(-EFAULT)?;
-    let mut page = pages.first;
-    loop {
-        if !page_accessible(page) {
-            return Err(-EFAULT);
-        }
-        if page == pages.last {
-            return Ok(());
-        }
-        page += PAGE_SIZE;
+struct ClosureCheck<F>(F);
+
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+impl<F: FnMut(u64) -> bool> crate::paging::pt_core::PageCheck for ClosureCheck<F> {
+    #[inline(always)]
+    fn accessible(&mut self, page: u64) -> bool {
+        (self.0)(page)
     }
 }
 
-/// The one composition used by both copy directions: empty copies succeed
-/// without touching memory, every page is validated before `copy` runs, and
-/// the copy status (0 or the fixup's -EFAULT) becomes the result. Kani runs
-/// this exact function with a modelled faulting copy instruction.
+/// Shared nonempty-span traversal (proved in `pt_core::validate_copy_span`).
+/// The caller supplies the permission decision for each page.
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+#[inline(always)]
+fn validate_copy_span(
+    addr: u64,
+    len: usize,
+    page_accessible: impl FnMut(u64) -> bool,
+) -> Result<(), i64> {
+    crate::paging::pt_core::validate_copy_span(addr, len, &mut ClosureCheck(page_accessible))
+}
+
+/// The one composition used by both copy directions (proved in
+/// `pt_core::copy_checked`): empty copies succeed without touching memory,
+/// every page is validated before `copy` runs, and the copy status (0 or the
+/// fixup's -EFAULT) becomes the result. Kani runs this exact function with a
+/// modelled faulting copy instruction.
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
 #[inline(always)]
 fn copy_checked(
@@ -344,12 +322,7 @@ fn copy_checked(
     page_accessible: impl FnMut(u64) -> bool,
     copy: impl FnOnce() -> i64,
 ) -> Result<(), i64> {
-    if len == 0 {
-        return Ok(());
-    }
-    validate_copy_span(addr, len, page_accessible)?;
-    let status = copy();
-    if status == 0 { Ok(()) } else { Err(status) }
+    crate::paging::pt_core::copy_checked(addr, len, &mut ClosureCheck(page_accessible), copy)
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]

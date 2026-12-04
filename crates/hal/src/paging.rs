@@ -2,38 +2,16 @@
 
 use crate::mm::PhysFrame;
 
-pub const FLAG_PRESENT: u64 = 1 << 0;
-pub const FLAG_WRITABLE: u64 = 1 << 1;
-pub const FLAG_USER: u64 = 1 << 2;
-pub const FLAG_HUGE: u64 = 1 << 7;
-pub const FLAG_NO_EXECUTE: u64 = 1 << 63;
-/// Software (AVL) bit: leaf frame is owned by a cross-address-space cache, not
-/// by this page table. Teardown and `unmap_owned_4k` never free such frames.
-pub const FLAG_SHARED: u64 = 1 << 9;
-/// Software (AVL) bit: a user leaf made inaccessible by `mprotect(PROT_NONE)`.
-/// The hardware Present bit is clear (every user and kernel access faults and
-/// `lookup_in` reports no translation, so usercopy returns EFAULT), but the
-/// entry keeps its frame, which this table still owns: teardown, unmap, move,
-/// fork and re-protect treat it as a live leaf. Never set on table entries.
-pub const FLAG_PROT_NONE: u64 = 1 << 10;
-/// Software (AVL) bit: fork copy-on-write (P2.4). The leaf's private frame
-/// may be mapped by other address spaces too (`cowref` counts the extra
-/// mappings), so the hardware Writable bit is clear. A write fault breaks the
-/// share in [`cow_fault`]: reuse in place if no other mapping remains, else
-/// copy. The frame is still owned by this table for teardown (freeing goes
-/// through `cowref::put`). Never set together with `FLAG_SHARED`.
-pub const FLAG_COW: u64 = 1 << 11;
-/// Ignored bit 52: the logical (VMA) write permission of a `FLAG_COW` leaf,
-/// whose hardware Writable bit is clear. Only meaningful with `FLAG_COW`.
-pub const FLAG_COW_W: u64 = 1 << 52;
-/// Ignored bit 52 on a `FLAG_SHARED` leaf. OVERLOADED: the same bit is
-/// `FLAG_COW_W` on a `FLAG_COW` leaf. The two never coexist (`FLAG_COW` is
-/// never set with `FLAG_SHARED`, see [`soft_bits_admitted`]), so readers must
-/// test it together with `FLAG_SHARED` (here) or `FLAG_COW` (CoW). The frame is a writable
-/// `MAP_SHARED` anonymous page ([`crate::mm::ShmOwner`]), not a read-only
-/// CAS cache frame. Only such leaves may be `FLAG_SHARED` and writable; fork
-/// aliases them (one more reference, W kept, never CoW-marked).
-pub const FLAG_SHM: u64 = 1 << 52;
+#[path = "pt_core.rs"]
+pub(crate) mod pt_core;
+
+pub use pt_core::{
+    leaf_live, p1_index, p2_index, p3_index, p4_index, soft_bits_admitted, PageFlags, COW_GEN_MASK,
+    COW_SOFT, FLAG_COW, FLAG_COW_W, FLAG_HUGE, FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_PROT_NONE,
+    FLAG_SHARED, FLAG_SHM, FLAG_USER, FLAG_WRITABLE,
+};
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+use pt_core::{checked_leaf_4k, is_canonical_address};
 
 /// A leaf fork aliases (one more `shared_refs` reference) instead of copying
 /// or CoW-marking: a read-only CAS frame, or a `FLAG_SHM` page (W allowed).
@@ -51,32 +29,7 @@ pub const fn cow_candidate(e: u64) -> bool {
         && !PageFlags(e).is_wx_violation()
 }
 
-/// Software leaf bits `map_4k_soft_in` admits for a leaf with hardware
-/// `flags`: CoW never with `FLAG_SHARED` or W; `FLAG_SHM` only with
-/// `FLAG_SHARED`; a writable `FLAG_SHARED` leaf only with `FLAG_SHM` (the CAS
-/// read-only invariant).
-#[inline]
-pub const fn soft_bits_admitted(soft: u64, flags: u64) -> bool {
-    let shared = soft & FLAG_SHARED != 0;
-    if soft & !(FLAG_SHARED | COW_SOFT) != 0 {
-        return false;
-    }
-    if shared {
-        // FLAG_SHM aliases FLAG_COW_W; any other CoW bit is refused.
-        soft & (FLAG_COW | COW_GEN_MASK) == 0
-            && (flags & FLAG_WRITABLE == 0 || soft & FLAG_SHM != 0)
-    } else {
-        soft & FLAG_COW == 0 || flags & FLAG_WRITABLE == 0
-    }
-}
-/// Ignored bits 53..=58: a generation bumped on every fork write-protect of a
-/// `FLAG_COW` leaf, so a fault's compare-exchange against an entry read before
-/// a concurrent fork shared the frame again fails instead of re-enabling W
-/// (the ABA a no-op re-mark would allow).
-pub const COW_GEN_MASK: u64 = 0x3f << 53;
 const COW_GEN_ONE: u64 = 1 << 53;
-/// All software bits a `FLAG_COW` leaf may carry.
-pub const COW_SOFT: u64 = FLAG_COW | FLAG_COW_W | COW_GEN_MASK;
 
 /// Write-protect a private leaf for fork CoW: clear W, set `FLAG_COW`, keep
 /// the logical write permission in `FLAG_COW_W`, bump the generation.
@@ -112,92 +65,6 @@ pub enum CowFault {
     NoMemory,
 }
 
-/// A live 4 KiB leaf: hardware-present, or a PROT_NONE leaf holding a frame.
-/// Only meaningful for level-1 entries (tables never carry `FLAG_PROT_NONE`).
-#[inline]
-pub const fn leaf_live(e: u64) -> bool {
-    e & (FLAG_PRESENT | FLAG_PROT_NONE) != 0
-}
-
-/// Page mapping flags with explicit W^X check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageFlags(pub u64);
-
-impl PageFlags {
-    pub const KERNEL_RW: Self = Self(FLAG_PRESENT | FLAG_WRITABLE | FLAG_NO_EXECUTE);
-    pub const KERNEL_RO: Self = Self(FLAG_PRESENT | FLAG_NO_EXECUTE);
-    pub const USER_RX: Self = Self(FLAG_PRESENT | FLAG_USER);
-    pub const USER_RW: Self = Self(FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE);
-    pub const USER_RO: Self = Self(FLAG_PRESENT | FLAG_USER | FLAG_NO_EXECUTE);
-    /// PROT_NONE leaf: not present to the MMU, frame retained.
-    pub const USER_NONE: Self = Self(FLAG_PROT_NONE | FLAG_USER | FLAG_NO_EXECUTE);
-
-    /// Returns true if both writable and executable (violates W^X).
-    #[inline]
-    pub const fn is_wx_violation(self) -> bool {
-        (self.0 & FLAG_WRITABLE) != 0 && (self.0 & FLAG_NO_EXECUTE) == 0
-    }
-}
-
-/// Admission policy for the ordinary 4 KiB mapper, before any table mutation.
-/// This prevents malformed addresses/flags from selecting an unintended leaf.
-/// It does not establish physical ownership or the CPU's MAXPHYADDR capability.
-#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
-fn checked_leaf_4k(vaddr: u64, frame: u64, flags: PageFlags) -> Result<u64, &'static str> {
-    const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
-    const SUPPORTED: u64 = FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE;
-    if !is_canonical_address(vaddr) || vaddr & 4095 != 0 {
-        return Err("noncanonical or unaligned 4K virtual address");
-    }
-    if frame == 0 || frame & ADDRESS != frame {
-        return Err("invalid 4K physical address encoding");
-    }
-    if flags == PageFlags::USER_NONE {
-        // The only admitted non-present leaf: exactly PROT_NONE|USER|NX.
-        if !crate::uaccess::is_valid_user_range(vaddr, 4096) {
-            return Err("user mapping outside supported user range");
-        }
-        return Ok(frame | flags.0);
-    }
-    if flags.0 & !SUPPORTED != 0 || flags.is_wx_violation() {
-        return Err("unsupported or W^X-violating 4K flags");
-    }
-    if flags.0 & FLAG_USER != 0 && !crate::uaccess::is_valid_user_range(vaddr, 4096) {
-        return Err("user mapping outside supported user range");
-    }
-    // P0.4 usercopy invariant: the lower half is user space only. A present
-    // supervisor leaf there would let a CPL0 copy (no SMAP fault on U=0)
-    // silently reach a kernel frame after the user-range walk validated it.
-    if flags.0 & FLAG_USER == 0 && vaddr < 0x0000_8000_0000_0000 {
-        return Err("supervisor mapping in the user half");
-    }
-    Ok(frame | flags.0 | FLAG_PRESENT)
-}
-
-#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
-const fn is_canonical_address(addr: u64) -> bool {
-    addr <= 0x0000_7fff_ffff_ffff || addr >= 0xffff_8000_0000_0000
-}
-
-#[inline]
-pub const fn p4_index(vaddr: u64) -> usize {
-    ((vaddr >> 39) & 0x1FF) as usize
-}
-
-#[inline]
-pub const fn p3_index(vaddr: u64) -> usize {
-    ((vaddr >> 30) & 0x1FF) as usize
-}
-
-#[inline]
-pub const fn p2_index(vaddr: u64) -> usize {
-    ((vaddr >> 21) & 0x1FF) as usize
-}
-
-#[inline]
-pub const fn p1_index(vaddr: u64) -> usize {
-    ((vaddr >> 12) & 0x1FF) as usize
-}
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod x86_64 {
@@ -2208,76 +2075,10 @@ pub fn switch_pml4(pml4_phys: u64) {
 #[cfg_attr(not(any(target_os = "uefi", target_os = "none")), allow(dead_code))]
 pub(crate) mod walk {
     use super::*;
-    pub(crate) const ADDR: u64 = 0x000f_ffff_ffff_f000;
-
-    /// Page-table frame access. `read`/`write` are only called on `root` or on a
-    /// table address taken from a present, non-huge entry, or returned by `alloc_table`.
-    pub(crate) trait TableMemory {
-        fn read(&self, table: u64, index: usize) -> u64;
-        fn write(&mut self, table: u64, index: usize, entry: u64);
-        /// A fresh, exclusively owned, zero-filled table frame.
-        fn alloc_table(&mut self) -> Option<u64>;
-    }
-
-    fn next_or_alloc<M: TableMemory>(
-        m: &mut M,
-        table: u64,
-        index: usize,
-        user_bit: u64,
-    ) -> Result<u64, &'static str> {
-        let entry = m.read(table, index);
-        if entry & FLAG_PRESENT != 0 {
-            if entry & FLAG_HUGE != 0 {
-                return Err("cannot descend into huge page");
-            }
-            // Promote USER on the ancestor if a user leaf is being installed.
-            if entry & user_bit != user_bit {
-                m.write(table, index, entry | user_bit);
-            }
-            return Ok(entry & ADDR);
-        }
-        let fresh = m.alloc_table().ok_or("OOM allocating page table")?;
-        m.write(
-            table,
-            index,
-            fresh | FLAG_PRESENT | FLAG_WRITABLE | user_bit,
-        );
-        Ok(fresh)
-    }
-
-    /// Admit and install a 4 KiB leaf under `root`. Replaces an existing 4K leaf.
-    pub(crate) fn map_4k_in<M: TableMemory>(
-        m: &mut M,
-        root: u64,
-        vaddr: u64,
-        frame: u64,
-        flags: PageFlags,
-    ) -> Result<u64, &'static str> {
-        map_4k_soft_in(m, root, vaddr, frame, flags, 0)
-    }
-
-    /// `map_4k_in` plus software-only leaf bits (`FLAG_SHARED`). Returns the
-    /// replaced leaf entry (0 if the slot was empty) so the caller can release it.
-    pub(crate) fn map_4k_soft_in<M: TableMemory>(
-        m: &mut M,
-        root: u64,
-        vaddr: u64,
-        frame: u64,
-        flags: PageFlags,
-        soft: u64,
-    ) -> Result<u64, &'static str> {
-        if !soft_bits_admitted(soft, flags.0) || flags.0 & (FLAG_SHARED | COW_SOFT) != 0 {
-            return Err("unsupported software leaf bits");
-        }
-        let leaf = checked_leaf_4k(vaddr, frame, flags)? | soft;
-        let user_bit = flags.0 & FLAG_USER;
-        let p3 = next_or_alloc(m, root, p4_index(vaddr), user_bit)?;
-        let p2 = next_or_alloc(m, p3, p3_index(vaddr), user_bit)?;
-        let p1 = next_or_alloc(m, p2, p2_index(vaddr), user_bit)?;
-        let old = m.read(p1, p1_index(vaddr));
-        m.write(p1, p1_index(vaddr), leaf);
-        Ok(if leaf_live(old) { old } else { 0 })
-    }
+    pub(crate) use super::pt_core::{
+        leaf_entry_in, map_4k_in, map_4k_soft_in, next_or_alloc, unmap_4k_entry_in, TableMemory,
+        ADDR,
+    };
 
     /// Allocate any missing intermediate tables (user-accessible) down to the
     /// page table covering `vaddr`, so a later leaf install there cannot fail.
@@ -2326,23 +2127,6 @@ pub(crate) mod walk {
         let removed = unmap_4k_entry_in(m, root, src);
         debug_assert_eq!(removed, Some(e));
         Ok(Some(prev))
-    }
-
-    /// The present 4 KiB leaf entry mapping `vaddr`, if any (no mutation).
-    pub(crate) fn leaf_entry_in<M: TableMemory>(m: &M, root: u64, vaddr: u64) -> Option<u64> {
-        if !is_canonical_address(vaddr) || vaddr & 4095 != 0 {
-            return None;
-        }
-        let mut table = root;
-        for idx in [p4_index(vaddr), p3_index(vaddr), p2_index(vaddr)] {
-            let e = m.read(table, idx);
-            if e & FLAG_PRESENT == 0 || e & FLAG_HUGE != 0 {
-                return None;
-            }
-            table = e & ADDR;
-        }
-        let e1 = m.read(table, p1_index(vaddr));
-        leaf_live(e1).then_some(e1)
     }
 
     /// One page of `protect_range`: rewrite a present 4 KiB leaf's protection
@@ -2595,31 +2379,6 @@ pub(crate) mod walk {
             m.write(pt, p1_index(va), 0);
         }
         Ok(new_pdpt)
-    }
-
-    /// Remove a present 4 KiB leaf and return the whole former entry.
-    pub(crate) fn unmap_4k_entry_in<M: TableMemory>(
-        m: &mut M,
-        root: u64,
-        vaddr: u64,
-    ) -> Option<u64> {
-        if !is_canonical_address(vaddr) || vaddr & 4095 != 0 {
-            return None;
-        }
-        let mut table = root;
-        for idx in [p4_index(vaddr), p3_index(vaddr), p2_index(vaddr)] {
-            let e = m.read(table, idx);
-            if e & FLAG_PRESENT == 0 || e & FLAG_HUGE != 0 {
-                return None;
-            }
-            table = e & ADDR;
-        }
-        let e1 = m.read(table, p1_index(vaddr));
-        if !leaf_live(e1) {
-            return None;
-        }
-        m.write(table, p1_index(vaddr), 0);
-        Some(e1)
     }
 
     /// Effective translation: physical address and permissions ANDed (U, W) or

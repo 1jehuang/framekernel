@@ -105,6 +105,12 @@ MUTANTS=(
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    if !acked |    if false |unmap reclaims a frame after an unacknowledged shootdown"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    ok \&\& leaf_root|    leaf_root|stale leaf retired by an unacknowledged flush"
   "crates/kernel/verus/snapshot_reader.rs|crates/kernel/src/snapshot_reader.rs|                if rest.len() >= before {|                if false {|records loop accepts a record that consumes nothing (allocation unbounded by input)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        return USER_MIN <= user_ptr \&\& user_ptr < USER_MAX;|        return USER_MIN <= user_ptr \&\& user_ptr <= USER_MAX;|empty user range accepts USER_MAX (kernel-adjacent address)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|cs \& 3 != 0|cs \& 1 != 0|usercopy fixup recovers a fault taken in user mode (CPL 2)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        if page == last {|        if page >= first {|span validation accepts after checking only the first page"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|if entry \& user_bit != user_bit {|if entry \& user_bit == user_bit {|map leaves a user leaf under a supervisor-only upper table (U not promoted)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|flags.is_wx_violation()|false|map admits a writable+executable leaf (W^X)"
+  "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|    m.write(table, p1_index(vaddr), 0);|    m.write(table, p2_index(vaddr), 0);|unmap clears a cell off the walked leaf"
 )
 
 fail=0

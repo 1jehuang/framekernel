@@ -94,7 +94,7 @@ production-connected `@proves_module` harness or an explicit entry in
 ### Instruction-scoped usercopy fault recovery
 
 On December 2, 2026, two additional Kani harnesses in
-`crates/hal/src/uaccess_fault.rs` passed against the exact classifier used by the
+`crates/hal/src/pt_core.rs` (module `fault`) passed against the exact classifier used by the
 real #PF handler:
 
 - `fixup_decision_exact_contract`: arbitrary instruction/recovery metadata, RIP,
