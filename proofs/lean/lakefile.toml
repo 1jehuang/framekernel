@@ -1,0 +1,12 @@
+name = "rk-proofs"
+defaultTargets = ["RkProofs"]
+
+# form-lang: the general cost/optimality/tenancy theory. Pinned by commit so a
+# kernel commit always names the exact theory its proofs were checked against.
+[[require]]
+name = "form-lang"
+git = "https://github.com/1jehuang/form-lang.git"
+rev = "6b6adba23fbb94be5cfbafd0364079f334a51946"
+
+[[lean_lib]]
+name = "RkProofs"
