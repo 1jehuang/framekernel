@@ -815,7 +815,7 @@ pub struct ProcessContext {
     pub(crate) caps: crate::caps::Caps,
     last_child_status: Option<(i64, i32)>,
     pub threads: ThreadTable,
-    fds: crate::ownership::FdTable<FdEntry>,
+    fds: Vec<Option<FdEntry>>,
     fd_cloexec: [bool; MAX_FDS],
     vmas: Vec<Vma>,
     active_tid: u64,
@@ -1094,22 +1094,14 @@ impl ProcessContext {
         ready
     }
 
-    /// Copy `parent`'s fd table (fork) or carry it over (exec, closing
-    /// `O_CLOEXEC` slots). Fork is refused with `EMFILE` when the copy would
-    /// exceed the tenant's fd quota ([`FDS`]); nothing is changed then.
-    fn inherit_fds(&mut self, parent: &Self, exec: bool) -> Result<(), i64> {
-        let mut ce = parent.fd_cloexec;
-        let fds = parent
-            .fds
-            .try_inherit(&mut ce, exec, |e| {
-                if let FdEntry::PipeWrite(pipe) = e {
-                    pipe.lock().writers += 1;
-                }
-            })
-            .map_err(|_| -EMFILE)?;
-        self.fds = fds;
-        self.fd_cloexec = ce;
-        Ok(())
+    fn inherit_fds(&mut self, parent: &Self, exec: bool) {
+        self.fds = parent.fds.clone();
+        self.fd_cloexec = parent.fd_cloexec;
+        crate::ownership::inherit_fd_table(&mut self.fds, &mut self.fd_cloexec, exec, |e| {
+            if let FdEntry::PipeWrite(pipe) = e {
+                pipe.lock().writers += 1;
+            }
+        });
     }
 
     /// Snapshot thaw of a process tree: give the clones private copies of the
@@ -1152,12 +1144,10 @@ impl ProcessContext {
         };
         for proc in tree.iter_mut() {
             for fd in 0..proc.fds.len() {
-                // Rewritten in place: occupancy (and the fd charge) is unchanged.
-                let Some(slot) = proc.fds.entry_mut(fd) else {
+                let Some(e) = proc.fds[fd].take() else {
                     continue;
                 };
-                let e = core::mem::replace(slot, FdEntry::Reset);
-                *slot = match e {
+                proc.fds[fd] = Some(match e {
                     FdEntry::PipeRead(PipeReader(ref old, _)) | FdEntry::PipeWrite(ref old) => {
                         let k = key(&e);
                         let internal = ends.get(&k).is_some_and(|&(r, w)| r && w);
@@ -1272,7 +1262,7 @@ impl ProcessContext {
                         }
                     }
                     other => other,
-                };
+                });
             }
         }
     }
@@ -1286,7 +1276,7 @@ impl ProcessContext {
     }
 
     pub fn new(pid: i64, vfs: CowVfs) -> Self {
-        let mut fds: Vec<Option<FdEntry>> = alloc::vec![None; MAX_FDS];
+        let mut fds = alloc::vec![None; MAX_FDS];
         fds[0] = Some(FdEntry::File {
             path: String::from("/dev/null"),
             offset: FileOff::new(0),
@@ -1306,7 +1296,7 @@ impl ProcessContext {
             caps: crate::caps::Caps::for_root(true),
             last_child_status: None,
             threads: ThreadTable::new(pid as u64),
-            fds: crate::ownership::FdTable::from_slots_forced(fds, &FDS),
+            fds,
             fd_cloexec: [false; MAX_FDS],
             vmas: Vec::new(),
             active_tid: pid as u64,
@@ -1333,14 +1323,14 @@ impl ProcessContext {
     }
 
     fn alloc_fd(&mut self, entry: FdEntry) -> Result<usize, i64> {
-        match self.fds.alloc(entry) {
-            Ok(i) => {
+        for (i, slot) in self.fds.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(entry);
                 self.fd_cloexec[i] = false;
-                Ok(i)
+                return Ok(i);
             }
-            Err((_, true)) => Err(-EMFILE),
-            Err((_, false)) => Err(-ENFILE),
         }
+        Err(-EMFILE)
     }
 
     /// Create an in-kernel pipe pair, returning `(read_fd, write_fd)`.
@@ -1359,7 +1349,7 @@ impl ProcessContext {
         match self.alloc_fd(FdEntry::PipeWrite(pipe)) {
             Ok(wfd) => Ok((rfd, wfd)),
             Err(e) => {
-                self.fds.take(rfd);
+                self.fds[rfd] = None;
                 Err(e)
             }
         }
@@ -1918,7 +1908,8 @@ impl ProcessContext {
 
     /// Close an open FD.
     pub fn close_fd(&mut self, fd: usize) -> Result<(), i64> {
-        let entry = self.fds.take(fd).ok_or(-EBADF)?;
+        let slot = self.fds.get_mut(fd).ok_or(-EBADF)?;
+        let entry = slot.take().ok_or(-EBADF)?;
         self.fd_cloexec[fd] = false;
         if let FdEntry::File { path, .. } = &entry {
             let mut t = crate::reclock::LOCKS.lock();
@@ -3197,6 +3188,23 @@ impl ProcessContext {
         if old_len == 0 || !uaccess::is_valid_user_range(old, old_len as usize) {
             return -EINVAL;
         }
+        // Linux: the old range must be mapped (one VMA there; contiguous
+        // VMAs here) or it is -EFAULT. Without this a huge unmapped range
+        // walked page by page below (a fuzz-found multi-second hang).
+        let end = old + old_len;
+        let mut cur = old;
+        while cur < end {
+            match self
+                .vmas
+                .iter()
+                .filter(|v| v.start <= cur && cur < v.end)
+                .map(|v| v.end)
+                .max()
+            {
+                Some(e) => cur = e,
+                None => return -EFAULT,
+            }
+        }
         if new_len <= old_len {
             if new_len < old_len {
                 let r = self.sys_munmap(old + new_len, old_len - new_len);
@@ -4254,17 +4262,13 @@ impl ProcessContext {
                 if min_fd >= self.fds.len() {
                     return -EINVAL;
                 }
-                let Some(entry) = self.fds[fd].clone() else {
-                    return -EBADF;
-                };
+                let entry = self.fds[fd].clone();
                 for i in min_fd..self.fds.len() {
                     if self.fds[i].is_none() {
-                        if self.fds.install(i, entry.clone()).is_err() {
-                            return -ENFILE;
-                        }
-                        if let FdEntry::PipeWrite(pipe) = &entry {
+                        if let Some(FdEntry::PipeWrite(pipe)) = &entry {
                             pipe.lock().writers += 1;
                         }
+                        self.fds[i] = entry;
                         self.fd_cloexec[i] = cmd == F_DUPFD_CLOEXEC;
                         return i as i64;
                     }
@@ -4887,6 +4891,7 @@ impl ProcessContext {
     }
 
     fn sys_execve(&mut self, path_ptr: u64) -> i64 {
+        let _cost = hal::cost::scope(hal::cost::OP_EXEC);
         let path = match self.read_user_cstr(path_ptr) {
             Ok(p) => p,
             Err(e) => return e,
@@ -5565,13 +5570,7 @@ impl ProcessContext {
         if let FdEntry::PipeWrite(pipe) = &entry {
             pipe.lock().writers += 1;
         }
-        if let Err(entry) = self.fds.install(newfd, entry) {
-            if let FdEntry::PipeWrite(pipe) = &entry {
-                let mut p = pipe.lock();
-                p.writers = p.writers.saturating_sub(1);
-            }
-            return -ENFILE;
-        }
+        self.fds[newfd] = Some(entry);
         self.fd_cloexec[newfd] = false;
         newfd as i64
     }
@@ -5649,7 +5648,7 @@ impl ProcessContext {
         })) {
             Ok(fd) => fd,
             Err(e) => {
-                self.fds.take(first);
+                self.fds[first] = None;
                 return Err(e);
             }
         };
@@ -6216,7 +6215,7 @@ pub(crate) use inet_sys::external_dns;
 pub(crate) use inet_sys::nic_poll_arms;
 use mount_sys::{SYS_MOUNT, SYS_MOUNT_SETATTR, SYS_OPENAT2, SYS_PIVOT_ROOT, SYS_UMOUNT2};
 pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
-pub(crate) use tasks::{idle_spins, idle_wakes};
+pub(crate) use tasks::{idle_spins, idle_wakes, user_overlap};
 pub use tasks::{preempt_hook, sched_counters};
 
 /// The process running on each CPU (SMP: indexed by `hal::percpu::cpu_id`).
@@ -6332,6 +6331,15 @@ fn alloc_frame_reclaim() -> Result<mm::PhysFrame, mm::ChargeErr> {
     })
 }
 
+/// [`alloc_frame_reclaim`] for callers already holding the cache lock:
+/// sweeps through `cache` instead of re-locking the (non-reentrant) spinlock.
+fn alloc_frame_reclaim_locked(cache: &mut SharedRoPages) -> Result<mm::PhysFrame, mm::ChargeErr> {
+    mm::alloc_frame_charged().or_else(|_| {
+        sweep_shared_ro_locked(cache);
+        mm::alloc_frame_charged()
+    })
+}
+
 /// Frames held by the cross-tenant shared read-only page cache.
 pub fn shared_ro_frames() -> usize {
     SHARED_RO_PAGES.lock().len()
@@ -6398,6 +6406,8 @@ pub fn take_current_process() -> Option<ProcessContext> {
 /// Demand-paging `#PF` handler registered with `hal::trap::set_page_fault_handler`.
 /// Faults in a single 4 KiB page from the matching `Vma` on first touch.
 pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
+    let _cost = hal::cost::scope(hal::cost::OP_FAULT);
+    hal::cost::add(hal::cost::Cost::PageFault, 1);
     let frame = crate::stats::enter();
     let (ok, kind) = handle_page_fault_inner(cr2, err);
     let kind = if ok || kind == crate::stats::Fault::MemcgOom {
@@ -6605,9 +6615,6 @@ pub(crate) const FILE_MAX: u64 = 16384;
 pub(crate) const FILE_MAX_PATH: &str = "/proc/sys/fs/file-max";
 /// The tenant's kernel-object ledger: pipes, eventfds, AF_UNIX/AF_INET
 /// sockets hold a [`crate::quota::KObj`] for their lifetime (`ENFILE`).
-/// Tenant fd quota: every occupied slot of every fd table (`ENFILE`).
-pub(crate) const FDS_MAX: u64 = tasks::PIDS_MAX * MAX_FDS as u64;
-pub(crate) static FDS: crate::quota::ObjLedger = crate::quota::ObjLedger::new(FDS_MAX);
 pub(crate) static KOBJS: crate::quota::ObjLedger = crate::quota::ObjLedger::new(FILE_MAX);
 
 /// `/proc/sys/fs/file-nr` (allocated, free, max) and `file-max` text.
@@ -6860,7 +6867,9 @@ fn resolve_fault(
                     p += PAGE_SIZE;
                     continue;
                 } else {
-                    let frame = match alloc_frame_reclaim() {
+                    // The cache lock is held: reclaim through the guard
+                    // (re-locking it here self-deadlocked at memory.max).
+                    let frame = match alloc_frame_reclaim_locked(&mut cache) {
                         Ok(f) => f,
                         Err(e) => return (false, memcg_fault(e)),
                     };
@@ -6914,6 +6923,11 @@ fn resolve_fault(
 
 /// Global syscall entry point passed to `hal::syscall::enter_user_mode`.
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
+    let _cost = hal::cost::scope(if args.nr < hal::cost::NSYS as u64 {
+        args.nr as u16
+    } else {
+        hal::cost::OP_OTHER
+    });
     let frame = crate::stats::enter();
     let nr = args.nr;
     tasks::note_syscall_entry();
@@ -8563,9 +8577,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     let mut child = ProcessContext::new(child_pid, CowVfs::new(0));
     child.cwd = parent.cwd.clone();
     child.exe = CowVfs::normalize_path(&parent.cwd, &path).unwrap_or(path);
-    if let Err(e) = child.inherit_fds(&parent, true) {
-        return SyscallAction::Return(e);
-    }
+    child.inherit_fds(&parent, true);
     // Zero-copy read-only ELF segments become file VMAs (path + offset), so
     // `/proc/self/maps`-style consumers and snapshot images see them as
     // file-backed instead of anonymous copies.
@@ -8789,16 +8801,16 @@ mod tests {
         assert_eq!(p.sys_fcntl(w, 3, 0), 1);
         // Thaw clones get a private (but internally shared) description.
         let mut q = ProcessContext::new(11, p.vfs.share());
-        q.inherit_fds(&p, false).unwrap();
+        q.inherit_fds(&p, false);
         ProcessContext::sever_external_fds(&mut [&mut q]);
         assert_eq!(q.sys_lseek(a, 4, 0), 4);
         assert_eq!(q.sys_lseek(b, 0, 1), 4);
         assert_eq!(p.sys_lseek(a, 0, 1), 1);
         // Parent and child thawed together keep sharing one description.
         let mut q2 = ProcessContext::new(11, p.vfs.share());
-        q2.inherit_fds(&p, false).unwrap();
+        q2.inherit_fds(&p, false);
         let mut q3 = ProcessContext::new(12, p.vfs.share());
-        q3.inherit_fds(&q2, false).unwrap();
+        q3.inherit_fds(&q2, false);
         ProcessContext::sever_external_fds(&mut [&mut q2, &mut q3]);
         assert_eq!(q3.sys_lseek(a, 7, 0), 7);
         assert_eq!(q2.sys_lseek(b, 0, 1), 7);
@@ -8926,9 +8938,7 @@ mod tests {
         let (a, b) = parent.local_pair(true).unwrap();
         parent.fd_cloexec[b] = false;
         let mut child = ProcessContext::new(801, CowVfs::new(4096));
-        child
-            .inherit_fds(&parent, true)
-            .expect("exec fd copy is forced");
+        child.inherit_fds(&parent, true);
         assert!(child.fds[a].is_none());
         parent.close_fd(b).unwrap();
         assert_eq!(parent.write_fd(a, &[0; PACKET_MAX + 1]), Err(-90));
@@ -8998,7 +9008,7 @@ mod tests {
         let (rfd, wfd) = parent.create_pipe().unwrap();
         let dup = parent.sys_dup(rfd) as usize;
         let mut child = ProcessContext::new(703, parent.vfs.fork());
-        child.inherit_fds(&parent, false).unwrap();
+        child.inherit_fds(&parent, false);
         assert_eq!(parent.close_fd(rfd), Ok(()));
         assert_eq!(parent.close_fd(dup), Ok(()));
         // The child's inherited read ends keep the pipe open.
@@ -9034,9 +9044,7 @@ mod tests {
         };
         assert_eq!(pipe.lock().writers, 3);
         let mut child = ProcessContext::new(701, parent.vfs.fork());
-        child
-            .inherit_fds(&parent, true)
-            .expect("exec fd copy is forced");
+        child.inherit_fds(&parent, true);
         assert!(child.fds[cloexec].is_none());
         assert!(child.fds[1].is_some());
         assert_eq!(pipe.lock().writers, 5);
