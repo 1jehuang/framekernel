@@ -113,7 +113,12 @@ static void *burn(void *arg) {
 }
 
 int main(int argc, char **argv) {
-    int require = argc > 1 && strcmp(argv[1], "--require") == 0;
+    int require = 0, parallel = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--require") == 0) require = 1;
+        /* THREAD-SMP gate: two busy threads overlap (wall ~ CPU / 2). */
+        if (strcmp(argv[i], "--require-parallel") == 0) parallel = 1;
+    }
     char cg[512] = {0};
     int fd = open("/proc/self/cgroup", O_RDONLY);
     CHECK(4, fd >= 0 && read(fd, cg, sizeof cg - 1) > 0);
@@ -188,6 +193,7 @@ int main(int argc, char **argv) {
                billed);
         CHECK(27, billed >= pbusy * 8 / 10);
         if (require) CHECK(27, billed <= pbusy * 12 / 10 + 20000 && billed <= 2 * pwall + 20000);
+        if (parallel && sysconf(_SC_NPROCESSORS_ONLN) >= 2) CHECK(28, pwall * 10 < pbusy * 7);
     }
 
     /* cpu.weight */
