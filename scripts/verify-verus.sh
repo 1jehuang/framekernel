@@ -67,6 +67,8 @@ MUTANTS=(
   "crates/hal/verus/frame_bitmap.rs|crates/hal/src/frame_bitmap.rs|(bm[word] >> bit) \& 1 == 1 {|(bm[word] >> bit) \& 1 == 2 {|bitmap release accepts a double free"
   "crates/hal/verus/frame_bitmap.rs|crates/hal/src/frame_bitmap.rs|    let n = w \& !(1u64 << bit);|    let n = w \& (w >> 1);|bitmap take_free clears the wrong bits"
   "crates/hal/verus/shared_refs.rs|crates/hal/src/shared_refs.rs|Ok(RefStep::Keep(count - 1))|Ok(RefStep::Keep(count))|shared refcount Dec loses no reference"
+  "crates/kernel/verus/snapshot_reader.rs|crates/kernel/src/snapshot_reader.rs|        if self.b.len() < n {|        if self.b.len() < n - 1 {|take reads past the end of the image"
+  "crates/kernel/verus/snapshot_reader.rs|crates/kernel/src/snapshot_reader.rs|        if n > self.b.len() as u64 {|        if n > self.b.len() as u64 + 1 {|count exceeds the bytes left (unbounded allocation)"
 )
 
 fail=0

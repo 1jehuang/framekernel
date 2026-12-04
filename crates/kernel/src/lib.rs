@@ -33,6 +33,7 @@ pub mod smol_net;
 pub mod sidedoor;
 pub mod snapshot;
 pub mod snapshot_image;
+pub(crate) mod snapshot_reader;
 pub mod snapshot_seal;
 pub mod stats;
 pub mod syscall_policy;

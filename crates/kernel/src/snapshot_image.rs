@@ -320,7 +320,7 @@ impl SnapImage {
         let nbodies = r.count(r.b.len() / (32 + PAGE))?;
         let mut bodies = BTreeMap::new();
         for _ in 0..nbodies {
-            let d = r.digest()?;
+            let d = digest(&mut r)?;
             let data = r.take(PAGE)?;
             if CasDigest::of(data) != d || bodies.insert(d, data.to_vec()).is_some() {
                 return Err(ImageError::BadPage);
@@ -406,7 +406,7 @@ pub(crate) fn decode_file_entry(r: &mut Reader<'_>) -> Result<(String, CasDigest
     if !path.starts_with('/') {
         return Err(ImageError::Invalid);
     }
-    Ok((String::from(path), r.digest()?))
+    Ok((String::from(path), digest(r)?))
 }
 
 pub(crate) fn decode_blobs(r: &mut Reader<'_>) -> Result<Vec<Vec<u8>>, ImageError> {
@@ -481,7 +481,7 @@ pub(crate) fn decode_page(
     let body = match r.u8()? {
         0 => PageBody::Zero,
         1 => {
-            let d = r.digest()?;
+            let d = digest(r)?;
             if !bodies.contains_key(&d) {
                 return Err(ImageError::BadPage);
             }
@@ -502,50 +502,20 @@ pub(crate) fn decode_page(
     Ok((va, body))
 }
 
-pub(crate) struct Reader<'a> {
-    pub(crate) b: &'a [u8],
+pub(crate) use crate::snapshot_reader::{ReadErr, Reader};
+
+impl From<ReadErr> for ImageError {
+    fn from(e: ReadErr) -> Self {
+        match e {
+            ReadErr::Truncated => ImageError::Truncated,
+            ReadErr::TooLarge => ImageError::TooLarge,
+        }
+    }
 }
 
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], ImageError> {
-        if self.b.len() < n {
-            return Err(ImageError::Truncated);
-        }
-        let (h, t) = self.b.split_at(n);
-        self.b = t;
-        Ok(h)
-    }
-    fn u8(&mut self) -> Result<u8, ImageError> {
-        Ok(self.take(1)?[0])
-    }
-    fn u64(&mut self) -> Result<u64, ImageError> {
-        let mut a = [0u8; 8];
-        a.copy_from_slice(self.take(8)?);
-        Ok(u64::from_le_bytes(a))
-    }
-    /// A count bounded by `max` (and by the bytes left, at >= 1 byte each).
-    pub(crate) fn count(&mut self, max: usize) -> Result<usize, ImageError> {
-        let n = self.u64()?;
-        if n > max as u64 {
-            return Err(ImageError::TooLarge);
-        }
-        if n > self.b.len() as u64 {
-            return Err(ImageError::Truncated);
-        }
-        Ok(n as usize)
-    }
-    fn bytes(&mut self, max: usize) -> Result<&'a [u8], ImageError> {
-        let n = self.count(max)?;
-        self.take(n)
-    }
-    fn digest(&mut self) -> Result<CasDigest, ImageError> {
-        Ok(CasDigest([
-            self.u64()?,
-            self.u64()?,
-            self.u64()?,
-            self.u64()?,
-        ]))
-    }
+/// A 32-byte `CasDigest` (four verified `u64` reads).
+fn digest(r: &mut Reader<'_>) -> Result<CasDigest, ImageError> {
+    Ok(CasDigest([r.u64()?, r.u64()?, r.u64()?, r.u64()?]))
 }
 
 #[cfg(test)]
