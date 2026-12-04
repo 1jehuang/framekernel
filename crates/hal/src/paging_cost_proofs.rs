@@ -249,3 +249,39 @@ fn cost_fresh_frame_zeroed_exactly_once() {
     assert_eq!(r.is_ok(), ok);
     assert_eq!(n, if ok { count } else { 0 });
 }
+
+/// @proves_module:tlb
+/// ONE INVLPG PER PAGE (production `tlb::plan_local`, run by
+/// `flush_page_local` and the shootdown initiator's local flush): for any
+/// caps, PCID and va, the executed ops contain at most one `invlpg`, never
+/// the same op twice, at most one full flush and nothing besides it, and
+/// still cover every op `plan_local_dual` planned (each dropped op equals or
+/// is subsumed by a kept one).
+#[kani::proof]
+#[kani::unwind(4)]
+fn cost_tlb_local_flush_one_op_per_page() {
+    use crate::tlb::FlushOp;
+    let c = crate::tlb::FlushCaps {
+        pcide: kani::any(),
+        invpcid: kani::any(),
+    };
+    let (va, cur): (u64, u16) = (kani::any(), kani::any());
+    let plan = crate::tlb::plan_local(c, va, cur);
+    let ops = plan.ops();
+    assert!(!ops.is_empty() && ops.len() <= 2);
+    let invlpgs = ops
+        .iter()
+        .filter(|o| matches!(o, FlushOp::Invlpg(_)))
+        .count();
+    assert!(invlpgs <= 1);
+    if ops.len() == 2 {
+        assert!(ops[0] != ops[1]);
+        assert!(!ops.contains(&FlushOp::Cr4PgeToggle));
+    }
+    for want in crate::tlb::plan_local_dual(c, va, cur) {
+        assert!(ops.contains(&want) || ops == [FlushOp::Cr4PgeToggle]);
+    }
+    if !c.pcide {
+        assert_eq!(ops, [FlushOp::Invlpg(va)]);
+    }
+}

@@ -334,7 +334,7 @@ impl Initiator for X86 {
         // KPTI: `invlpg` only reaches the current PCID, so also flush the
         // partner (kernel <-> user) PCID's entry for `va`.
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-        for op in plan_local_dual(hw::caps(), va, hw::current_pcid()) {
+        for &op in plan_local(hw::caps(), va, hw::current_pcid()).ops() {
             hw::exec(op);
         }
         let _ = va;
@@ -442,7 +442,7 @@ pub fn register_cpu(index: usize, base: u64) {
 /// stricter translation just refault and find the new entry.
 pub fn flush_page_local(va: u64) {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    for op in plan_local_dual(hw::caps(), va, hw::current_pcid()) {
+    for &op in plan_local(hw::caps(), va, hw::current_pcid()).ops() {
         hw::exec(op);
     }
     let _ = va;
@@ -777,6 +777,36 @@ pub fn plan_local_dual(c: FlushCaps, va: u64, current: u16) -> [FlushOp; 2] {
         plan_addr(c, current, va, current),
         plan_addr(c, current ^ KPTI_USER_PCID_BIT, va, current),
     ]
+}
+
+/// The ops of [`plan_local_dual`] that actually run: an op equal to the
+/// first (both `Invlpg(va)` without PCIDs) is dropped, and a full flush
+/// (`Cr4PgeToggle`) subsumes the `invlpg` before it. Cost contract
+/// `cost_tlb_local_flush_one_op_per_page`: at most one `invlpg` per page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LocalFlush {
+    ops: [FlushOp; 2],
+    n: usize,
+}
+
+impl LocalFlush {
+    pub fn ops(&self) -> &[FlushOp] {
+        &self.ops[..self.n]
+    }
+}
+
+pub fn plan_local(c: FlushCaps, va: u64, current: u16) -> LocalFlush {
+    let ops = plan_local_dual(c, va, current);
+    if ops[1] == FlushOp::Cr4PgeToggle {
+        LocalFlush {
+            ops: [ops[1], ops[1]],
+            n: 1,
+        }
+    } else if ops[0] == ops[1] {
+        LocalFlush { ops, n: 1 }
+    } else {
+        LocalFlush { ops, n: 2 }
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
