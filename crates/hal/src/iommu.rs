@@ -1795,6 +1795,23 @@ mod hw {
         st.phase == Phase::Active && find(&st, source_id(dev.bus, dev.dev, dev.func)).is_some()
     }
 
+    /// TSC cycles for one global IOTLB invalidation + completion wait on the
+    /// first unit (`hal::cost_profile` boot calibration). `None`: no IOMMU.
+    pub(super) fn bench_iotlb_flush() -> Option<u64> {
+        let st = STATE.lock();
+        if st.kind == Kind::Amd {
+            let u = st.amd.iter().flatten().next()?;
+            let t0 = crate::rng::rdtsc();
+            amd_inv_dom(u, 0).ok()?;
+            amd_sync(u).ok()?;
+            return Some(crate::rng::rdtsc().wrapping_sub(t0));
+        }
+        let u = st.units.iter().flatten().next()?;
+        let t0 = crate::rng::rdtsc();
+        flush(u).ok()?;
+        Some(crate::rng::rdtsc().wrapping_sub(t0))
+    }
+
     pub(super) fn poll_faults() -> usize {
         let st = STATE.lock();
         if st.kind == Kind::Amd {
@@ -1978,6 +1995,15 @@ pub fn interrupt_remapping_units() -> usize {
     return hw::ir_units();
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     0
+}
+
+/// TSC cycles of one global IOTLB invalidation with completion wait (cost
+/// calibration); `None` when no IOMMU unit is active.
+pub fn bench_iotlb_flush() -> Option<u64> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return hw::bench_iotlb_flush();
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    None
 }
 
 /// Log and clear recorded DMA remapping faults; returns how many were pending.

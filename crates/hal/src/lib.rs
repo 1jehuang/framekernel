@@ -34,6 +34,7 @@ pub mod boottime;
 pub mod context;
 pub mod coresched;
 pub mod cost;
+pub mod cost_profile;
 pub mod cowref;
 pub mod cowref_step;
 pub mod debugreg;

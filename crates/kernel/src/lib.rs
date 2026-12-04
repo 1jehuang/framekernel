@@ -1372,6 +1372,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         }
     }
     assert!(nvme_found, "expected at least 1 NVMe controller");
+    cost_profile_report();
 
     // Snapshot CSPRNG fork re-seed self-test.
     let parent_rng = rng::SandboxRng::from_hardware();
@@ -2856,4 +2857,55 @@ static PREEMPTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 fn preempt_self(cur: &hal::syscall::UserRegs) -> Option<(hal::syscall::UserRegs, u64)> {
     PREEMPTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     Some((*cur, hal::paging::active_pml4()))
+}
+
+/// Boot cost calibration (hal::cost_profile): measure every profiled op with
+/// the TSC, log it against the CPU's profile, flag drift above 2x, and print
+/// the cheapest remote-flush strategy per profile.
+fn cost_profile_report() {
+    use hal::cost_profile as cp;
+    let m = cp::calibrate();
+    let prof = cp::detect();
+    let name = prof.map_or("unknown", |p| p.name);
+    let cal = prof.map_or("-", |p| {
+        if p.calibrated {
+            "calibrated"
+        } else {
+            "UNCALIBRATED"
+        }
+    });
+    let mut findings = 0;
+    for i in 0..cp::NOP {
+        let want = prof.and_then(|p| p.ps[i]);
+        let drift = cp::drift_finding(m[i], want);
+        findings += usize::from(drift.is_some());
+        kprintln!(
+            "[cost-profile] {} measured_ps={} profile_ps={}{}",
+            cp::OP_NAMES[i],
+            m[i].map_or(alloc::string::String::from("n/a"), |v| alloc::format!(
+                "{v}"
+            )),
+            want.map_or(alloc::string::String::from("n/a"), |v| alloc::format!(
+                "{v}"
+            )),
+            drift.map_or(alloc::string::String::new(), |r| alloc::format!(
+                " FINDING drift={}.{:02}x",
+                r / 100,
+                r % 100
+            )),
+        );
+    }
+    for p in cp::PROFILES {
+        kprintln!(
+            "[cost-profile] strategy {}: 1 page {:?}, 64 pages {:?}, 4096 pages {:?}",
+            p.name,
+            cp::cheapest_remote_flush(p, 1),
+            cp::cheapest_remote_flush(p, 64),
+            cp::cheapest_remote_flush(p, 4096)
+        );
+    }
+    kprintln!(
+        "[rust-kernel] cost profile: cpu={name} ({cal}) ops={} findings={findings}",
+        cp::NOP
+    );
 }

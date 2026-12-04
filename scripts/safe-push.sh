@@ -48,6 +48,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 # HAL cost-completeness: every kernel->HAL fn has a cost contract or exemption.
+# Zero-cost HAL dispatch (AGENTS.md invariant 2): no `dyn Trait` in crates/hal
+# outside the allowlist. Source-only check (seconds); the inlining half needs a
+# release PDB (`scripts/check-zero-cost-hal.py --build`).
+if [ -z "$sha" ] && [ -f scripts/check-zero-cost-hal.py ]; then python3 scripts/check-zero-cost-hal.py || { echo "safe-push: zero-cost HAL gate failed (scripts/check-zero-cost-hal.py)"; exit 1; }; fi
 if [ -z "$sha" ] && [ -f scripts/check-hal-cost-complete.py ]; then python3 scripts/check-hal-cost-complete.py || { echo "safe-push: HAL cost-completeness gate failed (docs/hal-cost-manifest.txt)"; exit 1; }; fi
 if [ -n "$sha" ]; then
   [ -z "$msg$since" ] && [ ${#paths[@]} -eq 0 ] || { echo "--sha takes no -m/--since/paths" >&2; exit 2; }
