@@ -7300,6 +7300,7 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     // must resume on it whatever raw CR3 switches the handler made.
     let entry_root = paging::active_pml4();
     let nr = args.nr;
+    crate::stats::syscall_begin();
     // K-b1 audit (no-op unless built with `uaccess-ledger`).
     hal::uaccess::ledger::begin();
     tasks::note_syscall_entry();

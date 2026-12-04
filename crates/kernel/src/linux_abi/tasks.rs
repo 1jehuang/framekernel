@@ -700,7 +700,9 @@ fn kick_idle_aps(s: &Sched) {
     }
     // The BSP idles in `pick` (HLT, possibly with no timer armed): a wake
     // from an AP must interrupt it too.
-    for cpu in s.rq.kick_targets(hal::percpu::online(), hal::percpu::cpu_id()) {
+    for cpu in
+        s.rq.kick_targets(hal::percpu::online(), hal::percpu::cpu_id())
+    {
         hal::percpu::send_resched_ipi_charged(cpu);
     }
 }
@@ -799,6 +801,16 @@ fn syscall_wake_seq(cpu: usize) -> u64 {
 /// Park the current task with `regs` (optionally blocked) and resume the next
 /// one. Only an AP outside the timer path (`may_idle`) may go idle.
 fn switch_out(regs: UserRegs, block: Option<(&[WaitOn], Option<u64>)>, preempt: bool) -> Switch {
+    crate::stats::phase(crate::stats::Phase::SwitchOut, || {
+        switch_out_body(regs, block, preempt)
+    })
+}
+
+fn switch_out_body(
+    regs: UserRegs,
+    block: Option<(&[WaitOn], Option<u64>)>,
+    preempt: bool,
+) -> Switch {
     let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
     let Some(cur) = g.as_mut() else {
@@ -888,6 +900,17 @@ fn block_and_retry_inner(
     deadline: Option<u64>,
     rotate: bool,
 ) -> SyscallAction {
+    crate::stats::phase(crate::stats::Phase::Block, || {
+        block_and_retry_body(nr, on, deadline, rotate)
+    })
+}
+
+fn block_and_retry_body(
+    nr: u64,
+    on: &[WaitOn],
+    deadline: Option<u64>,
+    rotate: bool,
+) -> SyscallAction {
     let mut regs = hal::syscall::current_user_regs();
     regs.rcx -= 2;
     regs.rax = nr;
@@ -934,6 +957,10 @@ fn block_and_retry_inner(
 
 /// Park the active thread (`regs`) and resume the next runnable sibling.
 fn rotate_thread(regs: UserRegs) -> Option<SyscallAction> {
+    crate::stats::phase(crate::stats::Phase::Rotate, || rotate_thread_body(regs))
+}
+
+fn rotate_thread_body(regs: UserRegs) -> Option<SyscallAction> {
     let mut g = cur_proc().lock();
     let proc = g.as_mut()?;
     let next = proc.runnable.pop_front()?;

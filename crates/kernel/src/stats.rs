@@ -15,6 +15,42 @@ const NSYS: usize = 512;
 
 static SYS_COUNT: [AtomicU64; NSYS] = [const { AtomicU64::new(0) }; NSYS];
 static SYS_CYC: [AtomicU64; NSYS] = [const { AtomicU64::new(0) }; NSYS];
+/// Part of `SYS_CYC` the CPU sat idle (`pick` halt/spin) inside the call.
+static SYS_IDLE: [AtomicU64; NSYS] = [const { AtomicU64::new(0) }; NSYS];
+/// Idle cycles accrued on each CPU since its current syscall began.
+static CUR_IDLE: [AtomicU64; hal::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; hal::percpu::MAX_CPUS];
+
+/// Blocking-path phases (inclusive cycles), for the poll breakdown.
+#[derive(Clone, Copy)]
+pub enum Phase {
+    /// `block_and_retry` from entry to its returned action.
+    Block = 0,
+    /// `switch_out` (park, pick, resume selection), idle included.
+    SwitchOut,
+    /// Sibling-thread rotation.
+    Rotate,
+}
+const NPHASE: usize = 3;
+const PHASE_NAMES: [&str; NPHASE] = ["block_and_retry", "switch_out", "rotate"];
+static PHASE_N: [AtomicU64; NPHASE] = [const { AtomicU64::new(0) }; NPHASE];
+static PHASE_CYC: [AtomicU64; NPHASE] = [const { AtomicU64::new(0) }; NPHASE];
+
+/// Time `f` as `phase` (inclusive).
+#[inline]
+pub fn phase<R>(phase: Phase, f: impl FnOnce() -> R) -> R {
+    let t0 = now();
+    let r = f();
+    PHASE_N[phase as usize].fetch_add(1, Relaxed);
+    PHASE_CYC[phase as usize].fetch_add(now().wrapping_sub(t0), Relaxed);
+    r
+}
+
+/// A syscall starts on this CPU: idle before it is not its own.
+#[inline]
+pub fn syscall_begin() {
+    CUR_IDLE[hal::percpu::cpu_id()].store(0, Relaxed);
+}
 
 /// Page-fault kinds.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -144,8 +180,13 @@ pub fn user<R>(f: impl FnOnce() -> R) -> R {
 #[inline]
 pub fn syscall(nr: u64, cycles: u64) {
     let i = (nr as usize).min(NSYS - 1);
+    // The profile charges a syscall only its CPU work: a blocked poll that
+    // halted in `pick` waited, it did not compute. Billing is unchanged
+    // (`CPU_KERN` minus the global `CPU_IDLE`, see `cpu_acct`).
+    let idle = CUR_IDLE[hal::percpu::cpu_id()].swap(0, Relaxed);
     SYS_COUNT[i].fetch_add(1, Relaxed);
-    SYS_CYC[i].fetch_add(cycles, Relaxed);
+    SYS_CYC[i].fetch_add(cycles.saturating_sub(idle), Relaxed);
+    SYS_IDLE[i].fetch_add(idle, Relaxed);
     CPU_KERN.fetch_add(cycles, Relaxed);
 }
 
@@ -160,6 +201,7 @@ pub fn fault(kind: Fault, cycles: u64) {
 #[inline]
 pub fn idle(cycles: u64) {
     CPU_IDLE.fetch_add(cycles, Relaxed);
+    CUR_IDLE[hal::percpu::cpu_id()].fetch_add(cycles, Relaxed);
 }
 
 /// A new tenant cgroup starts at zero usage and the default weight.
@@ -306,7 +348,13 @@ pub fn reset() {
     #[cfg(feature = "cost")]
     hal::cost::set_enabled(true);
     hal::cost::reset();
-    for a in SYS_COUNT.iter().chain(SYS_CYC.iter()) {
+    for a in SYS_COUNT
+        .iter()
+        .chain(SYS_CYC.iter())
+        .chain(SYS_IDLE.iter())
+        .chain(PHASE_N.iter())
+        .chain(PHASE_CYC.iter())
+    {
         a.store(0, Relaxed);
     }
     USER_CYC.store(0, Relaxed);
@@ -384,13 +432,27 @@ pub fn report(tag: &str, total: u64) {
     );
     for (c, i) in top.iter().filter(|t| t.0 > 0) {
         hal::kprintln!(
-            "[acct]   sys {:>3} n={} cyc={} ({}%) avg={}",
+            "[acct]   sys {:>3} n={} cyc={} ({}%) avg={} idle={}",
             i,
             SYS_COUNT[*i].load(Relaxed),
             c,
             pct(*c),
-            c / SYS_COUNT[*i].load(Relaxed).max(1)
+            c / SYS_COUNT[*i].load(Relaxed).max(1),
+            SYS_IDLE[*i].load(Relaxed)
         );
+    }
+    for k in 0..NPHASE {
+        let n = PHASE_N[k].load(Relaxed);
+        if n > 0 {
+            let c = PHASE_CYC[k].load(Relaxed);
+            hal::kprintln!(
+                "[acct]   phase {} n={} cyc={} avg={}",
+                PHASE_NAMES[k],
+                n,
+                c,
+                c / n
+            );
+        }
     }
     for i in 0..NFAULT {
         let n = FAULT_COUNT[i].load(Relaxed);
