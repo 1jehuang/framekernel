@@ -1724,24 +1724,10 @@ mod x86_64 {
         /// table copy (or adoption) per shared level.
         pub(in super::super) fn make_path_private(root: u64, va: u64) -> Result<(), &'static str> {
             let root = root & ADDR_MASK;
-            let mut table = root;
-            for (level, shift) in [(4usize, 39u32), (3, 30), (2, 21)] {
-                let i = ((va >> shift) & 511) as usize;
-                let mut e = ForkMemory::entry(&Hardware, table, i);
-                if crate::pt_share::is_shared_link(e) {
-                    unshare_link(&mut Hardware, table, i, level)?;
-                    e = ForkMemory::entry(&Hardware, table, i);
-                    if level == 4 {
-                        // The KPTI shadow copies user PML4 slots: resync.
-                        kpti::sync_user_slot(root, pcid::TABLE.shadow(root), va);
-                    }
-                }
-                if e & FLAG_PRESENT == 0 || e & FLAG_HUGE != 0 {
-                    return Ok(());
-                }
-                table = e & ADDR_MASK;
-            }
-            Ok(())
+            // The KPTI shadow copies user PML4 slots: resync a changed one.
+            fork_tree::make_path_private(&mut Hardware, root, va, || {
+                kpti::sync_user_slot(root, pcid::TABLE.shadow(root), va);
+            })
         }
 
         /// Drop every lazily shared link of `root` whose whole span lies in
@@ -3419,6 +3405,35 @@ mod fork_tree {
     /// each) or, for a page table, CoW-aliases every leaf (`populate_slot`).
     /// Only the CPU-visible link changes here; a racing change of it is
     /// reported as `Err` after undoing the copy. Callers hold the root lock.
+    /// Make every link on the walk of `va` from `root` private (the
+    /// generic body of `pt_share_hw::make_path_private`): one unshare per
+    /// shared level, `l4_changed` after a PML4 slot was rewritten. Stops at
+    /// an absent or huge entry.
+    pub(super) fn make_path_private(
+        m: &mut impl ForkMemory,
+        root: u64,
+        va: u64,
+        mut l4_changed: impl FnMut(),
+    ) -> Result<(), &'static str> {
+        let mut table = root & ADDRESS;
+        for (level, shift) in [(4usize, 39u32), (3, 30), (2, 21)] {
+            let i = ((va >> shift) & 511) as usize;
+            let mut e = m.entry(table, i);
+            if crate::pt_share::is_shared_link(e) {
+                unshare_link(m, table, i, level)?;
+                e = m.entry(table, i);
+                if level == 4 {
+                    l4_changed();
+                }
+            }
+            if e & FLAG_PRESENT == 0 || e & FLAG_HUGE != 0 {
+                return Ok(());
+            }
+            table = e & ADDRESS;
+        }
+        Ok(())
+    }
+
     pub(super) fn unshare_link(
         m: &mut impl ForkMemory,
         table: u64,
@@ -4781,19 +4796,8 @@ mod fork_tests {
 
     /// Model `make_path_private` for `va` (levels 4/3/2).
     fn private_va(m: &mut Memory, root: u64, va: u64) -> Result<(), &'static str> {
-        let mut t = root;
-        for (level, shift) in [(4usize, 39u32), (3, 30), (2, 21)] {
-            let i = ((va >> shift) & 511) as usize;
-            if crate::pt_share::is_shared_link(m.entry(t, i)) {
-                unshare_link(m, t, i, level)?;
-            }
-            let e = m.entry(t, i);
-            if e & FLAG_PRESENT == 0 {
-                return Ok(());
-            }
-            t = e & 0x000f_ffff_ffff_f000;
-        }
-        Ok(())
+        // The production walk (`pt_share_hw::make_path_private`'s body).
+        super::fork_tree::make_path_private(m, root, va, || {})
     }
 
     /// Model munmap pre-pass: boundary paths, then covered drops.
