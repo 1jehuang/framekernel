@@ -27,3 +27,13 @@ extern crate alloc;
 pub use hal::rootset_plan;
 /// ... and the Verus-proved ack predicate as `crate::tlb_ack`.
 pub use hal::tlb_ack;
+
+/// One process-wide lock for every Shuttle model. Shuttle's panic handling
+/// is process-global, so a model run concurrently with a mutant test (which
+/// panics on purpose) can be reported as failed; the production statics the
+/// models share (`runq::WAKE_SEQ`) need it too. Take it for the whole check.
+pub fn shuttle_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+

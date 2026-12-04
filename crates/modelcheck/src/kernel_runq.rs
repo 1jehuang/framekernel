@@ -19,9 +19,8 @@ pub(crate) mod tests {
     use shuttle::thread;
 
     /// `WAKE_SEQ` is one process-wide static; tests must not share it.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+        crate::shuttle_serial()
     }
 
     const A: (i64, u64) = (10, 0);

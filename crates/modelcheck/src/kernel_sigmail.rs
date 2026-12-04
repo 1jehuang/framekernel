@@ -21,9 +21,8 @@ mod tests {
     use shuttle::thread;
 
     /// `PENDING` is one process-wide static; tests must not share it.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+        crate::shuttle_serial()
     }
 
     const PID: i64 = 10;

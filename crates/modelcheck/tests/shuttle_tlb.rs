@@ -16,6 +16,7 @@ fn shuttle_check(f: impl Fn() + Send + Sync + 'static) {
         .unwrap_or(2000);
     let f = std::sync::Arc::new(f);
     let g = f.clone();
+    let _serial = modelcheck::shuttle_serial();
     shuttle::check_pct(move || g(), n, 3);
     shuttle::check_random(move || f(), n);
 }

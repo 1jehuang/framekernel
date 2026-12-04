@@ -59,6 +59,7 @@ mod tests {
     }
 
     fn scenario(gate: bool) {
+        let _g = crate::shuttle_serial();
         shuttle::check_pct(
             move || {
                 let s = Arc::new(Mutex::new(Sched {
