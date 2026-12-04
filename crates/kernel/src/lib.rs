@@ -19,6 +19,7 @@ mod linux_abi;
 pub mod mounts;
 pub mod net;
 pub mod ownership;
+pub mod page_index;
 pub mod pathwalk;
 pub mod proc;
 pub mod procmaps;

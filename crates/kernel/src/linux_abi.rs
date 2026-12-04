@@ -6496,12 +6496,14 @@ pub fn console_capture_end() -> Vec<u8> {
 
 /// Host-wide zero-copy read-only CAS page cache: `(Arc_data_ptr, file_offset) -> PhysFrame`.
 /// Shared across all tenants and isolated PML4s for `USER_RX` `.so`/`.rlib` pages.
-/// Each entry pins its source `Arc` so the address key can never be reused by
-/// a different file's bytes while the entry exists, and holds the frame's
-/// owner reference (each mapping holds another; see `sweep_shared_ro`).
+/// Each cached file pins its source `Arc` (the per-file payload) so the
+/// address key can never be reused by a different file's bytes while any of
+/// its pages is cached; each page holds the frame's owner reference (each
+/// mapping holds another; see `sweep_shared_ro`). Per-file radix of page
+/// slots: one file lookup per fault instead of a global BTreeMap descent.
 static SHARED_RO_PAGES: SpinLock<SharedRoPages> =
-    SpinLock::new(alloc::collections::BTreeMap::new());
-type SharedRoPages = alloc::collections::BTreeMap<(usize, usize), (mm::SharedOwner, FileRef)>;
+    SpinLock::new(crate::page_index::PageIndex::new());
+type SharedRoPages = crate::page_index::PageIndex<usize, FileRef, mm::SharedOwner>;
 
 /// Map file page `file_pos` of `data` read-only at `va` from the shared
 /// cross-tenant page cache, filling the cache on a miss. Returns `Some(hit)`.
@@ -6511,9 +6513,9 @@ pub(crate) fn map_shared_file_page(
     va: u64,
     flags: PageFlags,
 ) -> Option<bool> {
-    let key = (Arc::as_ptr(data) as usize, file_pos);
+    let ptr = Arc::as_ptr(data) as usize;
     let mut cache = SHARED_RO_PAGES.lock();
-    let (shared, hit) = if let Some((o, _)) = cache.get(&key) {
+    let (shared, hit) = if let Some(o) = cache.get(ptr, file_pos) {
         (o.frame(), true)
     } else {
         let frame = mm::alloc_frame_charged().ok()?;
@@ -6522,7 +6524,7 @@ pub(crate) fn map_shared_file_page(
         match frame.into_shared() {
             Ok(owner) => {
                 let shared = owner.frame();
-                cache.insert(key, (owner, data.clone()));
+                cache.insert(ptr, file_pos, owner, || data.clone());
                 shared_ro_inserted(&mut cache);
                 (shared, false)
             }
@@ -6607,22 +6609,11 @@ fn shared_ro_inserted(cache: &mut SharedRoPages) {
 }
 
 fn sweep_shared_ro_locked(cache: &mut SharedRoPages) -> usize {
-    // Every cached page of a file holds its own clone of the `FileRef`.
-    let mut held: alloc::collections::BTreeMap<usize, usize> = alloc::collections::BTreeMap::new();
-    for &(ptr, _) in cache.keys() {
-        *held.entry(ptr).or_default() += 1;
-    }
-    let dead: alloc::vec::Vec<(usize, usize)> = cache
-        .iter()
-        .filter(|((ptr, _), (_, data))| Arc::strong_count(data) <= held[ptr])
-        .map(|(k, _)| *k)
-        .collect();
-    for k in &dead {
-        if let Some((owner, _)) = cache.remove(k) {
-            owner.release();
-        }
-    }
-    dead.len()
+    // The cache holds exactly one clone of each cached file's `FileRef`.
+    cache.remove_files_where(
+        |_, data| Arc::strong_count(data) <= 1,
+        |_, _, owner| owner.release(),
+    )
 }
 
 /// Install the active `ProcessContext` before entering Ring 3.
@@ -7080,10 +7071,15 @@ fn resolve_fault(
             let pos_hi = pos_lo + (hi - lo) as usize;
             let mut resident = [None; 16];
             let mut swept = false;
-            for (&(_, pos), (o, _)) in cache.range((ptr, pos_lo)..(ptr, pos_hi)) {
-                let off = pos - pos_lo;
-                if off % PAGE_SIZE as usize == 0 {
-                    resident[off / PAGE_SIZE as usize] = Some(o.frame());
+            if pos_lo % PAGE_SIZE as usize == 0 {
+                cache.for_each_aligned_in(ptr, pos_lo, pos_hi, |pos, o| {
+                    resident[(pos - pos_lo) / PAGE_SIZE as usize] = Some(o.frame());
+                });
+            } else {
+                for (i, r) in resident.iter_mut().enumerate().take(npages as usize) {
+                    *r = cache
+                        .get(ptr, pos_lo + i * PAGE_SIZE as usize)
+                        .map(|o| o.frame());
                 }
             }
             while p < hi {
@@ -7093,10 +7089,9 @@ fn resolve_fault(
                     continue;
                 }
                 let file_pos = pos_lo + i * PAGE_SIZE as usize;
-                let key = (ptr, file_pos);
                 // A miss insert may sweep the cache: after it, re-look up.
                 let hit = if swept {
-                    cache.get(&key).map(|(o, _)| o.frame())
+                    cache.get(ptr, file_pos).map(|o| o.frame())
                 } else {
                     resident[i]
                 };
@@ -7118,7 +7113,7 @@ fn resolve_fault(
                     match frame.into_shared() {
                         Ok(owner) => {
                             let shared = owner.frame();
-                            cache.insert(key, (owner, data.clone()));
+                            cache.insert(ptr, file_pos, owner, || data.clone());
                             shared_ro_inserted(&mut cache);
                             swept = true;
                             shared
