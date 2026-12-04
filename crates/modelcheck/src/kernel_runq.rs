@@ -12,7 +12,7 @@
 pub mod runq;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::runq::{RunQueue, WAKE_SEQ, WaitOn};
     use shuttle::sync::atomic::{AtomicU32, Ordering};
     use shuttle::sync::{Arc, Mutex};
@@ -20,7 +20,7 @@ mod tests {
 
     /// `WAKE_SEQ` is one process-wide static; tests must not share it.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 

@@ -157,9 +157,13 @@ mod imp {
         }
         loop {
             // SAFETY: AP is parked in Ring 0 with interrupts enabled only to
-            // take shootdown/resched IPIs (IDT loaded above); `sti; hlt` is atomic.
+            // take shootdown/resched IPIs (IDT loaded above); `sti; hlt` is
+            // atomic. `cli` after the wake: the idle hook checks the run
+            // queue with IF=0, so a resched IPI sent after that check stays
+            // latched and ends the next `hlt` instead of being consumed
+            // before it (a missed kick; modelcheck `kernel_idle_kick`).
             unsafe {
-                asm!("sti", "hlt", options(nomem, nostack));
+                asm!("sti", "hlt", "cli", options(nomem, nostack));
             }
             crate::percpu::ap_idle_step();
         }

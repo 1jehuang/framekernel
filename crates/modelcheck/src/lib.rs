@@ -12,7 +12,9 @@
 
 pub mod loom_world;
 pub mod shuttle_world;
+pub mod kernel_freeze;
 pub mod kernel_futex;
+pub mod kernel_idle_kick;
 pub mod kernel_runq;
 pub mod kernel_sigmail;
 

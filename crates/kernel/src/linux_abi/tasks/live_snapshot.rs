@@ -190,23 +190,11 @@ pub(in crate::linux_abi) const FREEZE_TREE: u64 = 1;
 
 /// Whether a descendant of `root` is on some CPU right now (not parked).
 fn running_in_tree(s: &Sched, root: i64) -> bool {
-    let mut tree = alloc::vec![root];
-    let mut i = 0;
-    while i < tree.len() {
-        let parent = tree[i];
-        for p in s.parked.values() {
-            if p.proc.task.parent == parent {
-                tree.push(p.proc.pid);
-            }
-        }
-        for &(pid, pp, _, _) in s.running.iter().flatten() {
-            if pp == parent && pid != root {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
+    crate::freeze_gate::running_in_tree(
+        s.parked.values().map(|p| (p.proc.pid, p.proc.task.parent)),
+        s.running.iter().flatten().map(|e| (e.0, e.1)),
+        root,
+    )
 }
 
 /// Freeze the caller (with `FREEZE_TREE`, also its live descendants).

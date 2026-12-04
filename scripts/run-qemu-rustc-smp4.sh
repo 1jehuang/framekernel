@@ -19,4 +19,11 @@ if [[ -z "$overlap" || "$overlap" -lt 2 ]]; then
   echo "FAIL: user processes never overlapped on 2 CPUs (overlap=${overlap:-missing})" >&2
   exit 1
 fi
+# No missed kick into tickless idle: an AP's cross-process FUTEX_WAKE of
+# the halted BSP root must IPI it (median wake latency < 2 ms).
+if ! grep -Fq 'idle kick: AP futex wake of the halted BSP root status=0' "$LOG"; then
+  echo "FAIL: BSP missed the AP futex wake kick (see sched_probe xwake)" >&2
+  exit 1
+fi
+grep -F 'sched_probe xwake' "$LOG" | tail -n1 || true
 echo "PASS: rustc acceptance under -smp 4, AP preempt ticks=$ticks overlap=$overlap"

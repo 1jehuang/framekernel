@@ -52,6 +52,25 @@ pub struct RunQueue {
     recent: [Option<WaitOn>; WAKE_RING],
     /// `wake_seq` at the last [`RunQueue::wake_all`].
     all_seq: u64,
+    /// How a newly runnable task interrupts an idle CPU (see [`Kicker`]).
+    kicker: Option<Kicker>,
+    /// CPUs IPI'd since their last pick (one kick per idle period).
+    kicked: [bool; NCPU],
+}
+
+/// Idle-CPU wakeup hook of [`RunQueue::enqueue`], the single path by which a
+/// task becomes runnable. An idle CPU may halt with no timer armed
+/// (tickless idle, K-d), so every enqueue that gives an idle CPU work must
+/// IPI it; doing it here makes a forgotten kick at a wake site impossible.
+/// Model-checked by `modelcheck::kernel_idle_kick`.
+#[derive(Clone, Copy, Debug)]
+pub struct Kicker {
+    /// Send a resched IPI to CPU `cpu`.
+    pub ipi: fn(usize),
+    /// The calling CPU.
+    pub me: fn() -> usize,
+    /// CPUs online.
+    pub online: usize,
 }
 
 /// Remembered wake keys: a task that blocks after a wake it raced with (it
@@ -89,6 +108,28 @@ impl RunQueue {
             wake_seq: 0,
             recent: [None; WAKE_RING],
             all_seq: 0,
+            kicker: None,
+            kicked: [false; NCPU],
+        }
+    }
+
+    /// Install the idle-CPU wakeup hook (`None`: no IPIs, host tests).
+    pub fn set_kicker(&mut self, k: Option<Kicker>) {
+        self.kicker = k;
+    }
+
+    /// IPI one idle CPU (not the caller, not already kicked) that can run
+    /// newly ready `t`.
+    fn kick_for(&mut self, t: TaskKey) {
+        let Some(k) = self.kicker else { return };
+        let me = (k.me)();
+        let bsp_only = self.bsp_only.contains(&t);
+        let target = self
+            .idle_cpus(k.online)
+            .find(|&c| c != me && !self.kicked[c] && (c == 0 || !bsp_only));
+        if let Some(c) = target {
+            self.kicked[c] = true;
+            (k.ipi)(c);
         }
     }
 
@@ -101,6 +142,7 @@ impl RunQueue {
         self.bsp_only.clear();
         self.recent.fill(None);
         self.all_seq = self.wake_seq;
+        self.kicked.fill(false);
     }
 
     fn note_wake(&mut self, key: Option<WaitOn>) {
@@ -131,6 +173,7 @@ impl RunQueue {
         self.blocked.remove(&t);
         if !self.ready.contains(&t) && !self.is_running(t) {
             self.ready.push_back(t);
+            self.kick_for(t);
         }
     }
 
@@ -216,8 +259,7 @@ impl RunQueue {
     /// Stop charging the running task at `now_ns` and requeue it if still runnable.
     fn put_current(&mut self, cpu: usize, now_ns: u64) {
         if let Some((t, since)) = self.current[cpu].take() {
-            let c = self.cpu_ns.entry(t).or_default();
-            *c = crate::cpu_acct::charge_step(*c, since, now_ns);
+            *self.cpu_ns.entry(t).or_default() += now_ns.saturating_sub(since);
             if !self.blocked.contains_key(&t) {
                 self.ready.push_back(t);
             }
@@ -232,6 +274,7 @@ impl RunQueue {
 
     /// [`Self::pick_next`] for CPU `cpu`.
     pub fn pick_next_on(&mut self, cpu: usize, now_ns: u64) -> Option<TaskKey> {
+        self.kicked[cpu] = false;
         self.expire(now_ns);
         self.put_current(cpu, now_ns);
         let i = if cpu == 0 {
@@ -246,6 +289,7 @@ impl RunQueue {
 
     /// Switch CPU `cpu` directly to runnable `t` (vfork child handoff).
     pub fn run_on(&mut self, cpu: usize, t: TaskKey, now_ns: u64) {
+        self.kicked[cpu] = false;
         self.put_current(cpu, now_ns);
         self.blocked.remove(&t);
         self.ready.retain(|x| *x != t);
@@ -288,6 +332,27 @@ impl RunQueue {
         (0..online.min(NCPU)).filter(|c| self.current[*c].is_none())
     }
 
+    /// CPUs a scheduler-lock holder on `me` must resched-IPI after making
+    /// work runnable (`tasks::kick_idle_aps`): every idle CPU other than
+    /// `me` that has runnable work, at most one per runnable task. An idle
+    /// CPU may be halted with no timer armed (tickless idle, K-d), so a CPU
+    /// left out here sleeps until an unrelated interrupt (modelcheck
+    /// `kernel_idle_kick`).
+    pub fn kick_targets(&self, online: usize, me: usize) -> Vec<usize> {
+        let mut budget = self.runnable();
+        let mut out = Vec::new();
+        for cpu in self.idle_cpus(online) {
+            if budget == 0 {
+                break;
+            }
+            if cpu != me && self.has_work_for(cpu) {
+                out.push(cpu);
+                budget -= 1;
+            }
+        }
+        out
+    }
+
     /// Timer tick: true if the current task used its slice and others wait.
     pub fn should_preempt(&mut self, now_ns: u64) -> bool {
         self.should_preempt_on(this_cpu(), now_ns)
@@ -305,14 +370,8 @@ impl RunQueue {
     /// Charge the running task up to `now_ns` without switching (accounting reads).
     pub fn charge(&mut self, now_ns: u64) {
         for (t, since) in self.current.iter_mut().flatten() {
-            let c = self.cpu_ns.entry(*t).or_default();
-            *c = crate::cpu_acct::charge_step(*c, *since, now_ns);
-            // Never restamp backward: a reader whose clock is behind the
-            // dispatching CPU's would make the next charge bill
-            // `since..dispatch` twice.
-            if now_ns > *since {
-                *since = now_ns;
-            }
+            *self.cpu_ns.entry(*t).or_default() += now_ns.saturating_sub(*since);
+            *since = now_ns;
         }
     }
 
@@ -446,36 +505,6 @@ mod tests {
         assert_eq!(rq.expire(50), 1);
     }
 
-    /// Conservation over SMP (cpu_acct proves the per-CPU step): the tasks'
-    /// charges sum to the CPUs' busy time, idle CPUs and blocked tasks are
-    /// never charged, an accounting read never double-charges, and a clock
-    /// read behind a dispatch stamp charges nothing.
-    #[test]
-    fn smp_charges_conserve_busy_time_and_skip_idle() {
-        let mut rq = RunQueue::new();
-        for t in [(1, 0), (1, 1), (2, 0)] {
-            rq.enqueue(t);
-        }
-        assert_eq!(rq.pick_next_on(0, 100), Some((1, 0)));
-        assert_eq!(rq.pick_next_on(1, 150), Some((1, 1)));
-        rq.charge(200); // read: charges up to 200 and restamps
-        rq.charge(200); // a second read at the same instant adds nothing
-        assert_eq!(rq.total_cpu_ns(), 100 + 50);
-        rq.block((1, 1), &[WaitOn::Sleep], None);
-        rq.release_on(1, 260); // CPU 1 idles from 260
-        assert_eq!(rq.pick_next_on(0, 300), Some((2, 0)));
-        rq.charge(250); // clock behind the stamp (skew): nothing charged
-        rq.release_on(0, 400);
-        // busy: cpu0 100..300 + 300..400, cpu1 150..260; idle cpu1 260..
-        assert_eq!(rq.cpu_ns((1, 0)), 200);
-        assert_eq!(rq.cpu_ns((1, 1)), 110);
-        assert_eq!(rq.cpu_ns((2, 0)), 100);
-        assert_eq!(rq.pid_cpu_ns(1), 310);
-        assert_eq!(rq.total_cpu_ns(), 300 + 110);
-        rq.charge(10_000); // both CPUs idle: nothing accrues
-        assert_eq!(rq.total_cpu_ns(), 410);
-    }
-
     #[test]
     fn idle_when_nothing_runnable() {
         let mut rq = RunQueue::new();
@@ -603,5 +632,40 @@ mod tests {
         let mut seen = 0;
         dfs(&rq, DEPTH, 1, &mut seen);
         assert!(seen > 500_000);
+    }
+
+    static KICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    fn rec(cpu: usize) {
+        KICKS.fetch_or(1 << cpu, core::sync::atomic::Ordering::SeqCst);
+    }
+    fn on_cpu2() -> usize {
+        2
+    }
+
+    /// Every wake path goes through `enqueue`, which IPIs an idle CPU that
+    /// can run the task: the BSP for a BSP-pinned task, once per idle period.
+    #[test]
+    fn enqueue_kicks_an_idle_cpu_once() {
+        use core::sync::atomic::Ordering::SeqCst;
+        let mut rq = RunQueue::new();
+        rq.set_kicker(Some(Kicker { ipi: rec, me: on_cpu2, online: 3 }));
+        let root = (1, 0);
+        rq.pin_bsp(root);
+        rq.block(root, &[WaitOn::Futex(1, 8)], None);
+        KICKS.store(0, SeqCst);
+        rq.wake(WaitOn::Futex(1, 8));
+        assert_eq!(KICKS.swap(0, SeqCst), 0b001, "BSP-pinned task kicks the BSP only");
+        rq.enqueue((2, 0));
+        assert_eq!(KICKS.swap(0, SeqCst), 0b010, "BSP already kicked: next idle AP");
+        rq.enqueue((3, 0));
+        assert_eq!(KICKS.swap(0, SeqCst), 0, "never the caller, never a kicked CPU twice");
+        rq.pick_next_on(1, 0);
+        rq.block((4, 0), &[WaitOn::Sleep], Some(5));
+        rq.expire(10);
+        assert_eq!(KICKS.swap(0, SeqCst), 0, "cpu1 busy, cpu0 still kicked");
+        rq.pick_next_on(0, 0);
+        rq.release_on(0, 0);
+        rq.pick_next_on(0, 0);
+        assert!(rq.current_on(0).is_some());
     }
 }

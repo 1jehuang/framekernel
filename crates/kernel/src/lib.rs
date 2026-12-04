@@ -12,6 +12,7 @@ pub(crate) mod clock_resync;
 pub mod control_plane;
 mod elf;
 pub mod filedata;
+pub mod freeze_gate;
 pub mod futex;
 pub mod inet;
 pub mod lazyfs;
@@ -30,7 +31,6 @@ pub(crate) mod reach;
 pub mod reclock;
 pub mod rng;
 pub mod runq;
-pub mod cpu_acct;
 pub mod sched;
 mod scripted;
 pub mod sidedoor;
@@ -2248,6 +2248,28 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         (irqs + ap) * 10 < ms / 4,
                         "K-d: {irqs}+{ap} timer IRQs over {ms} ms idle is periodic work"
                     );
+                }
+                // No missed kick into tickless idle: a child on an AP
+                // FUTEX_WAKEs the BSP-pinned root while the BSP halts with
+                // its timer masked, then hogs the AP without syscalls. The
+                // run queue's enqueue kick must IPI the BSP at once
+                // (modelcheck `kernel_idle_kick`).
+                if hal::percpu::online() > 1
+                    && hal::percpu::ap_entry_allowed()
+                    && cproc.vfs.read_file("/", "/bin/sched_probe").is_ok()
+                {
+                    let m0 = hal::trap::idle_arms().1;
+                    let (_, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        117,
+                        "/bin/sched_probe",
+                        &["/bin/sched_probe", "xwake"],
+                    );
+                    kprintln!(
+                        "[rust-kernel] idle kick: AP futex wake of the halted BSP root status={status} masked_halts={}",
+                        hal::trap::idle_arms().1 - m0
+                    );
+                    assert_eq!(status, 0, "idle kick: BSP missed the AP's futex wake kick");
                 }
                 // cgroup v2 cpu.stat / cpu.weight / cgroup.procs / threads,
                 // the same binary build-rustc-rootfs.sh runs on host Linux.

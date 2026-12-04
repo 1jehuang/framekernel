@@ -555,6 +555,11 @@ fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
         proc.task.pml4 = s.base;
         proc.task.owns_pml4 = false;
         let k = (proc.pid, 0);
+        s.rq.set_kicker(Some(crate::runq::Kicker {
+            ipi: kick_cpu,
+            me: hal::percpu::cpu_id,
+            online: hal::percpu::online(),
+        }));
         s.rq.enqueue(k);
         // The root returns into its BSP caller (`enter_user_mode`).
         s.rq.pin_bsp(k);
@@ -660,23 +665,23 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
     }
 }
 
+/// `runq::Kicker::ipi`: wake idle CPU `cpu` for newly runnable work. APs
+/// only once they may enter Ring 3; the BSP always (it idles in `pick`).
+fn kick_cpu(cpu: usize) {
+    if cpu == 0 || hal::percpu::ap_entry_allowed() {
+        hal::percpu::send_resched_ipi(cpu);
+    }
+}
+
 /// Resched-IPI idle APs that have runnable work (SMP dispatch).
 fn kick_idle_aps(s: &Sched) {
     if !hal::percpu::ap_entry_allowed() || s.draining {
         return;
     }
-    let me = hal::percpu::cpu_id();
-    let mut budget = s.rq.runnable();
-    for cpu in s.rq.idle_cpus(hal::percpu::online()) {
-        if budget == 0 {
-            break;
-        }
-        // The BSP idles in `pick` (HLT, no tick needed while another CPU
-        // runs): a wake from an AP must interrupt it too.
-        if cpu != me && s.rq.has_work_for(cpu) {
-            hal::percpu::send_resched_ipi(cpu);
-            budget -= 1;
-        }
+    // The BSP idles in `pick` (HLT, possibly with no timer armed): a wake
+    // from an AP must interrupt it too.
+    for cpu in s.rq.kick_targets(hal::percpu::online(), hal::percpu::cpu_id()) {
+        hal::percpu::send_resched_ipi(cpu);
     }
 }
 
@@ -1516,6 +1521,9 @@ pub(super) fn futex_wake_shared(key: u64, max: usize, waker: i64) -> usize {
         });
     if n > 0 {
         s.rq.wake(IO);
+        // A woken waiter may only run on a CPU halted in tickless idle (no
+        // timer armed): IPI it now, not at this CPU's next `pick`.
+        kick_idle_aps(s);
     }
     n
 }
