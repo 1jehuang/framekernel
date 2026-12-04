@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Mutant check for the paging cost-contract Kani harnesses
+# (crates/hal/src/paging_cost_proofs.rs): each mutant adds avoidable
+# page-table work to production code and must be KILLED.
+# usage: RK_IMAGE=rk-kani scripts/cloud-qemu.sh --mem64 scripts/kani-paging-cost-mutants.sh
+set -u
+T=${TMPDIR:-/tmp}
+FILES="crates/hal/src/paging.rs crates/hal/src/pt_core.rs"
+for f in $FILES; do cp "$f" "$T/rkmut-$(basename $f)"; done
+restore() { for f in $FILES; do cp "$T/rkmut-$(basename $f)" "$f"; done; }
+trap restore EXIT
+kani() { cargo kani -p hal --lib --output-format terse -Z stubbing --harness "$1" >"$2" 2>&1; }
+mut() { # name harness file python-expr
+  restore
+  python3 - "$3" "$4" <<'PY' || { echo "$1 APPLY-FAILED"; return; }
+import sys
+p = sys.argv[1]; s = open(p).read(); exec(sys.argv[2])
+open(p, 'w').write(s)
+PY
+  if kani "$2" "$T/rkmut-$1.log"; then echo "$1 SURVIVED"; else echo "$1 KILLED"; fi
+}
+H="cost_leaf_entry_read_only cost_absent_span_read_only cost_occupied_mask_bounded cost_move_page_bounded"
+restore
+for h in $H; do kani $h "$T/rkmut-base-$h.log" && echo "BASE $h OK" || { echo "BASE $h FAIL"; tail -5 "$T/rkmut-base-$h.log"; }; done
+mut M1 cost_absent_span_read_only crates/hal/src/paging.rs '
+a = "let size = 1u64 << shift;"
+assert s.count(a) == 1; s = s.replace(a, "let _ = m.read(table, idx);\n                " + a)'
+mut M2 cost_occupied_mask_bounded crates/hal/src/paging.rs '
+a = "if leaf_live(m.read(table, first + i))"
+assert s.count(a) == 1
+s = s.replace(a, "if leaf_entry_in(m, root, start + (i as u64) * 0x1000).is_some() || leaf_live(m.read(table, first + i))")'
+mut M3 cost_move_page_bounded crates/hal/src/paging.rs '
+a = "let Some(e) = leaf_entry_in(m, root, src) else {"
+assert s.count(a) == 1; s = s.replace(a, "let _ = leaf_entry_in(m, root, dst);\n        " + a)'
+mut M4 cost_leaf_entry_read_only crates/hal/src/pt_core.rs '
+a = "pub(crate) fn leaf_entry_in<M: TableMemory>(m: &M, root: u64, vaddr: u64) -> Option<u64> {\n"
+assert s.count(a) == 1; s = s.replace(a, a + "    let _ = walk_to_l1(m, root, vaddr);\n")'
+mut M5 cost_move_page_bounded crates/hal/src/paging.rs '
+a = "let removed = unmap_4k_entry_in(m, root, src);"
+assert s.count(a) == 1
+s = s.replace(a, "let _ = map_4k_soft_in(m, root, dst, e & ADDR, PageFlags(e & KEEP), e & (FLAG_SHARED | COW_SOFT));\n        " + a)'

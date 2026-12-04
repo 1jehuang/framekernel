@@ -307,3 +307,102 @@ fn cost_switch_pml4_one_cr3_no_flush_when_tagged() {
         assert_eq!(cr3, root);
     }
 }
+
+/// @proves_module:paging
+/// COST leaf lookup (production `leaf_entry_in`, the walk of
+/// `read_prot_none_page`): pure, one walk (<= 4 reads), no write or alloc.
+#[kani::proof]
+#[kani::unwind(10)]
+fn cost_leaf_entry_read_only() {
+    let mut m = Costed::new();
+    let va = any_page();
+    let _ = map_4k_in(&mut m, ROOT, va, any_frame(), PageFlags(kani::any()));
+    m.reset_cost();
+    let _ = leaf_entry_in(&m, ROOT, if kani::any() { va } else { any_page() });
+    assert!(m.reads.get() <= 4);
+    assert_eq!((m.writes, m.allocs), (0, 0));
+}
+
+/// @proves_module:paging
+/// COST absent span (production `walk::absent_span_pages`, run by
+/// `absent_span_pages`, `move_range` and `unmap_owned_range` to skip holes):
+/// pure, at most the 3 upper-level reads, and 0 reads for a rejected
+/// (misaligned or non-canonical) address.
+#[kani::proof]
+#[kani::unwind(10)]
+fn cost_absent_span_read_only() {
+    let mut m = Costed::new();
+    let va = any_page();
+    let _ = map_4k_in(&mut m, ROOT, va, any_frame(), PageFlags(kani::any()));
+    m.reset_cost();
+    let probe: u64 = if kani::any() { va } else { kani::any() };
+    let _ = super::walk::absent_span_pages(&m, ROOT, probe);
+    assert!(m.reads.get() <= 3);
+    if probe & 4095 != 0 || !is_canonical_address(probe) {
+        assert_eq!(m.reads.get(), 0);
+    }
+    assert_eq!((m.writes, m.allocs), (0, 0));
+}
+
+/// @proves_module:paging
+/// COST occupied_mask (production `occupied_mask_in`): pure. A window inside
+/// one leaf table costs one upper walk plus one read per page (3 + n); any
+/// other window costs at most two walks per page; n is clamped to 64.
+#[kani::proof]
+#[kani::unwind(10)]
+fn cost_occupied_mask_bounded() {
+    let mut m = Costed::new();
+    let va = any_page();
+    let _ = map_4k_in(&mut m, ROOT, va, any_frame(), PageFlags(kani::any()));
+    m.reset_cost();
+    let start: u64 = if kani::any() { va } else { kani::any() };
+    let n = u64::from(kani::any::<u8>() % 4);
+    let _ = occupied_mask_in(&m, ROOT, start, n);
+    assert_eq!((m.writes, m.allocs), (0, 0));
+    let last = start.wrapping_add(n.saturating_sub(1) * 0x1000);
+    let one_table = n > 0
+        && start & 4095 == 0
+        && last >= start
+        && is_canonical_address(start)
+        && is_canonical_address(last)
+        && start >> 21 == last >> 21;
+    if one_table {
+        assert!(m.reads.get() as u64 <= 3 + n);
+    } else {
+        assert!(m.reads.get() as u64 <= 8 * n);
+    }
+}
+
+/// @proves_module:paging
+/// COST move_range per page (production `move_page_in`): a hole costs one
+/// walk and no write; a move costs at most three walks, one table per
+/// missing destination level, and exactly two leaf stores when the
+/// destination tables already exist (install dst, clear src).
+#[kani::proof]
+#[kani::unwind(10)]
+fn cost_move_page_bounded() {
+    let mut m = Costed::new();
+    let src = any_page();
+    let dst = any_page();
+    let mapped = kani::any()
+        && map_4k_in(&mut m, ROOT, src, any_frame(), PageFlags(kani::any())).is_ok();
+    let need = missing_levels(&m, dst);
+    m.reset_cost();
+    let r = move_page_in(&mut m, ROOT, src, dst);
+    assert!(m.reads.get() <= 12);
+    assert!(m.allocs <= need && m.allocs <= 3);
+    assert!(m.writes <= m.allocs + 2);
+    match r {
+        Ok(None) => {
+            assert!(m.reads.get() <= 4);
+            assert_eq!((m.writes, m.allocs), (0, 0));
+        }
+        Ok(Some(_)) => {
+            assert!(mapped);
+            if need == 0 {
+                assert_eq!((m.writes, m.allocs), (2, 0));
+            }
+        }
+        Err(_) => {}
+    }
+}
