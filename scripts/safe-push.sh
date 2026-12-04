@@ -49,7 +49,7 @@ if [ -n "$sha" ]; then
   git diff --stat "$base" "$c"
   dels=$(git diff --numstat "$base" "$c" | awk '$2>200{print $3" (-"$2")"}')
   [ -z "$dels" ] || [ $allowdel = 1 ] || { echo "REFUSING: >200 deleted lines in: $dels (pass --allow-delete if intended)"; exit 1; }
-  [ $allowrev = 1 ] || python3 scripts/stale-guard.py "$base" "$c" || exit 1
+  [ $allowrev = 1 ] || git show origin/main:scripts/stale-guard.py | python3 - "$base" "$c" || exit 1
   [ $dry = 1 ] && { echo "dry run, not pushed"; exit 0; }
   # Not a force push: a racing push makes this fail, never overwrites.
   git push -q origin "$c:refs/heads/main" && { echo "pushed $c"; exit 0; }
@@ -92,7 +92,7 @@ for attempt in 1 2 3; do
   git diff --stat "$base" "$tree"
   dels=$(git diff --numstat "$base" "$tree" | awk '$2>200{print $3" (-"$2")"}')
   [ -z "$dels" ] || [ $allowdel = 1 ] || { echo "REFUSING: >200 deleted lines in: $dels (pass --allow-delete if intended)"; exit 1; }
-  [ $allowrev = 1 ] || python3 scripts/stale-guard.py "$base" "$tree" || exit 1
+  [ $allowrev = 1 ] || git show origin/main:scripts/stale-guard.py | python3 - "$base" "$tree" || exit 1
   c=$(git commit-tree "$tree" -p "$base" -m "$msg")
   echo "commit $c"
   [ $dry = 1 ] && { echo "dry run, not pushed"; exit 0; }
