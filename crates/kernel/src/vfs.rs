@@ -248,6 +248,20 @@ fn is_proc_ns_dir(p: &str) -> bool {
         })
 }
 
+/// One inode's `stat` fields ([`CowVfs::stat_node`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeView {
+    pub is_dir: bool,
+    pub is_sock: bool,
+    /// `st_size`: payload bytes, 4096 for a directory, 0 for a socket.
+    pub len: u64,
+    /// Full `st_mode` (type and permission bits).
+    pub mode: u32,
+    /// Link count of the name (directories: as `CowVfs::nlink` reports).
+    pub nlink: u64,
+    pub ino: u64,
+}
+
 /// Per-sandbox Copy-on-Write filesystem with quota enforcement.
 ///
 /// A cheap handle: [`CowVfs::share`] gives another handle to the same
@@ -660,7 +674,6 @@ impl CowVfs {
         v
     }
     pub fn rollback(&mut self, snap: &VfsSnapshot) {
-        let _cost = hal::cost::scope(hal::cost::OP_ROLLBACK);
         let mut s = self.inner.lock();
         s.rollback(snap);
         self.links.store(s.links, Ordering::Release);
@@ -867,6 +880,57 @@ impl CowVfs {
     pub fn socket_id(&self, cwd: &str, raw: &str) -> Result<Option<u64>, VfsError> {
         let (mut g, p) = self.xg(cwd, raw, false)?;
         g.socket_id("/", &p)
+    }
+    /// stat fast path: every `stat` field of an ordinary VFS inode from ONE
+    /// path resolve (the same proved walk as `xl`) and ONE state lock,
+    /// instead of separate `is_dir`/`socket_id`/`read_file`/`st_mode`/
+    /// `nlink`/`ino` resolves. `None`: not an ordinary inode (fd handle,
+    /// trailing slash, /proc, /sys, /dev, userns or mount pseudo files,
+    /// symlink, missing name or any error); callers use the per-field path,
+    /// which keeps every errno and pseudo-file answer unchanged.
+    /// `ino`/`nlink` are looked up at the lexical name exactly like
+    /// [`CowVfs::ino`]/[`CowVfs::nlink`] (see `stat_node_matches_fields`).
+    pub fn stat_node(&self, cwd: &str, raw: &str) -> Option<NodeView> {
+        if raw.starts_with(HANDLE_PREFIX) || raw.ends_with('/') || raw.is_empty() {
+            return None;
+        }
+        let p = self.xl(cwd, raw, false).ok()?;
+        if p.starts_with("/proc/")
+            || p.starts_with("/sys/")
+            || p.starts_with("/dev/")
+            || p == "/proc"
+            || crate::userns::File::from_path(&p).is_some()
+        {
+            return None;
+        }
+        // `ino`/`nlink` key: the lexical name's backing path (what
+        // `CowVfs::ino(normalize(cwd, raw))` uses), which differs from the
+        // walked `p` only when links exist.
+        let key = if self.has_links() {
+            Some(
+                self.backing(&VfsState::normalize_path(cwd, raw).ok()?)
+                    .ok()?,
+            )
+        } else {
+            None
+        };
+        let g = self.inner.lock();
+        let (is_dir, is_sock, len, mode) = match g.lookup_entry(&p)? {
+            OverlayEntry::File(d, m) => (false, false, d.len() as u64, 0o100000 | u32::from(*m)),
+            OverlayEntry::Lazy(f, m) => (false, false, f.size, 0o100000 | u32::from(*m)),
+            OverlayEntry::Dir(m) => (true, false, 4096, 0o040000 | u32::from(*m)),
+            OverlayEntry::Socket(_, m) => (false, true, 0, 0o140000 | u32::from(*m)),
+            OverlayEntry::Symlink(_) | OverlayEntry::Whiteout => return None,
+        };
+        let k = key.as_deref().unwrap_or(&p);
+        Some(NodeView {
+            is_dir,
+            is_sock,
+            len,
+            mode,
+            nlink: g.nlink(k),
+            ino: g.ino(k),
+        })
     }
     pub fn delta_bytes(&self) -> usize {
         self.inner.lock().delta_bytes()
@@ -2417,6 +2481,111 @@ impl VfsState {
 
 #[cfg(test)]
 mod tests {
+    /// Per-field answers the old statx/newfstatat paths assembled.
+    fn old_view(v: &CowVfs, cwd: &str, raw: &str) -> Option<NodeView> {
+        let d = v.is_dir(cwd, raw);
+        let s = matches!(v.socket_id(cwd, raw), Ok(Some(_)));
+        let len = if d {
+            4096
+        } else if s {
+            0
+        } else {
+            v.read_file(cwd, raw).ok()?.len() as u64
+        };
+        let mode = v.st_mode(cwd, raw).ok()?;
+        let norm = CowVfs::normalize_path(cwd, raw).ok()?;
+        Some(NodeView {
+            is_dir: d,
+            is_sock: s,
+            len,
+            mode,
+            nlink: v.nlink(&norm),
+            ino: v.ino(&norm),
+        })
+    }
+
+    fn check_all(v: &CowVfs, cwd: &str, paths: &[&str]) {
+        for p in paths {
+            if let Some(n) = v.stat_node(cwd, p) {
+                assert_eq!(Some(n), old_view(v, cwd, p), "stat_node({cwd}, {p})");
+            }
+        }
+    }
+
+    #[test]
+    fn stat_node_matches_fields() {
+        let mut v = CowVfs::new(1 << 20);
+        v.mkdir("/", "/d").unwrap();
+        v.mkdir_mode("/", "/d/m", 0o700).unwrap();
+        v.write_file("/", "/d/f", b"hello").unwrap();
+        v.chmod("/", "/d/f", 0o751).unwrap();
+        v.write_file("/", "/d/g", b"").unwrap();
+        v.link("/", "/d/f", "/d/h", false).unwrap();
+        v.mksock("/", "/d/s", 7).unwrap();
+        v.write_file("/", "/gone", b"x").unwrap();
+        let snap = v.snapshot();
+        let mut v = CowVfs::fork_from(&v, &snap);
+        v.unlink("/", "/gone").unwrap();
+        v.write_file("/", "/d/g", b"layered").unwrap();
+        let ps = [
+            "/d",
+            "/d/m",
+            "/d/f",
+            "/d/g",
+            "/d/h",
+            "/d/s",
+            "/gone",
+            "/nope",
+            "f",
+            "./f",
+            "../d/f",
+            "m",
+            "/d/f/",
+            "/d/f/x",
+            "/d/",
+            "",
+            "/proc/self/stat",
+            "/dev/null",
+        ];
+        check_all(&v, "/", &ps);
+        check_all(&v, "/d", &ps);
+        let f = v.stat_node("/", "/d/f").unwrap();
+        assert_eq!((f.len, f.mode, f.nlink), (5, 0o100751, 2));
+        assert_eq!(f.ino, v.stat_node("/", "/d/h").unwrap().ino);
+        assert_eq!(v.stat_node("/", "/d/m").unwrap().mode, 0o040700);
+        assert_eq!(v.stat_node("/", "/d/s").unwrap().mode & 0o170000, 0o140000);
+        assert_eq!(v.stat_node("/", "/d/g").unwrap().len, 7);
+        // Errors and ENOTDIR (trailing slash on a file) stay on the slow path.
+        for p in ["/gone", "/nope", "/d/f/", "/d/f/x", ""] {
+            assert_eq!(v.stat_node("/", p), None, "{p}");
+        }
+        assert!(v.read_file("/", "/d/f/x").is_err());
+        // Symlinks: followed views equal the target; the link itself is slow path.
+        v.symlink(b"f", "/", "/d/l").unwrap();
+        v.symlink(b"d", "/", "/dl").unwrap();
+        let ps2 = ["/d/l", "/dl/f", "/dl/l", "/dl/../d/f", "/dl/s", "/dl"];
+        check_all(&v, "/", &ps2);
+        assert_eq!(v.stat_node("/", "/d/l").unwrap().len, 5);
+        assert_eq!(v.stat_node("/", "/dl").unwrap().is_dir, true);
+        // A bind mount: paths resolve through the mount table.
+        let mut m = v.unshare_mounts(false);
+        m.mkdir("/", "/mnt").unwrap();
+        m.with_mounts(|t| t.bind("/d", "/mnt", false)).unwrap();
+        let ps3 = [
+            "/mnt",
+            "/mnt/f",
+            "/mnt/h",
+            "/mnt/s",
+            "/mnt/l",
+            "/mnt/nope",
+            "/mnt/f/",
+        ];
+        check_all(&m, "/", &ps3);
+        check_all(&m, "/mnt", &["f", "../mnt/f", "m"]);
+        assert_eq!(m.stat_node("/", "/mnt/f").unwrap().len, 5);
+        assert_eq!(m.stat_node("/", "/mnt/nope"), None);
+    }
+
     /// cargo/rustc (std available_parallelism) and jemalloc read these on a
     /// rootfs that has no `/sys` directory: the walk must pass through.
     #[test]
