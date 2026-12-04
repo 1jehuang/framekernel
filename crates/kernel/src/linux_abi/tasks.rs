@@ -698,22 +698,26 @@ fn kick_idle_aps(s: &Sched) {
 /// (the task is parked or gone; the AP idle hook dispatches again).
 pub(super) const AP_IDLE_EXIT: i32 = 0x4150;
 
+/// AP preempt tick initial count (QEMU: ~4 ms).
+const AP_TICK: u32 = 250_000;
+
 /// AP idle hook: run runnable tasks on this AP until none is left for it.
 pub fn ap_dispatch() {
     let cpu = hal::percpu::cpu_id();
     if cpu == 0 {
         return;
     }
-    // Once per AP: a Ring 3 CPU hog here must still be preempted and killable.
-    hal::trap::arm_ap_preempt_timer(250_000);
     loop {
         let (regs, pml4) = {
             let mut g = cur_proc().lock();
             let mut s = SCHED.lock();
             if s.root.is_none() || s.draining || g.is_some() {
+                // Parked AP: no periodic tick (K-d); IPIs wake it.
+                hal::trap::set_ap_preempt_tick(AP_TICK, false);
                 return;
             }
             let Some(k) = s.rq.pick_next_on(cpu, now_ns()) else {
+                hal::trap::set_ap_preempt_tick(AP_TICK, false);
                 return;
             };
             let n = s.parked.remove(&k.0).expect("runnable task is parked");
@@ -723,6 +727,8 @@ pub fn ap_dispatch() {
             *g = Some(n.proc);
             (n.regs, pml4)
         };
+        // A Ring 3 CPU hog here must still be preempted and killable.
+        hal::trap::set_ap_preempt_tick(AP_TICK, true);
         let mut code = hal::syscall::resume_user(&regs, pml4, super::handle_syscall);
         // A rejected image (or any non-idle return) leaves the task current:
         // kill it like a fatal signal and keep dispatching.

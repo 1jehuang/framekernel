@@ -285,3 +285,25 @@ fn cost_tlb_local_flush_one_op_per_page() {
         assert_eq!(ops, [FlushOp::Invlpg(va)]);
     }
 }
+
+/// @proves_module:paging
+/// H9 (production `pcid::switch_cr3`, the one value `switch_pml4` writes):
+/// one CR3 load whose address is the root; with PCIDE and a tagged root it
+/// carries NOFLUSH and that PCID (no TLB flush); NOFLUSH or PCID bits never
+/// appear without PCIDE or for an untagged root (which must flush).
+#[kani::proof]
+fn cost_switch_pml4_one_cr3_no_flush_when_tagged() {
+    use crate::paging::pcid::{CR3_NOFLUSH, MAX_KPCID, switch_cr3};
+    let (phys, on): (u64, bool) = (kani::any(), kani::any());
+    let lookup: Option<u16> = kani::any();
+    let (cr3, p) = switch_cr3(phys, lookup, on);
+    let root = phys & 0x000F_FFFF_FFFF_F000;
+    assert_eq!(cr3 & 0x000F_FFFF_FFFF_F000, root);
+    let tagged = matches!(lookup, Some(k) if on && k >= 1 && k <= MAX_KPCID);
+    if tagged {
+        assert_eq!(cr3, root | p as u64 | CR3_NOFLUSH);
+        assert_eq!(Some(p), lookup);
+    } else {
+        assert_eq!(cr3, root);
+    }
+}

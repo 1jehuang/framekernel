@@ -6,9 +6,9 @@ use crate::mm::PhysFrame;
 pub(crate) mod pt_core;
 
 pub use pt_core::{
-    leaf_live, p1_index, p2_index, p3_index, p4_index, soft_bits_admitted, PageFlags, COW_GEN_MASK,
-    COW_SOFT, FLAG_COW, FLAG_COW_W, FLAG_HUGE, FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_PROT_NONE,
-    FLAG_SHARED, FLAG_SHM, FLAG_USER, FLAG_WRITABLE,
+    COW_GEN_MASK, COW_SOFT, FLAG_COW, FLAG_COW_W, FLAG_HUGE, FLAG_NO_EXECUTE, FLAG_PRESENT,
+    FLAG_PROT_NONE, FLAG_SHARED, FLAG_SHM, FLAG_USER, FLAG_WRITABLE, PageFlags, leaf_live,
+    p1_index, p2_index, p3_index, p4_index, soft_bits_admitted,
 };
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
 use pt_core::{checked_leaf_4k, is_canonical_address};
@@ -64,7 +64,6 @@ pub enum CowFault {
     /// No free frame for the copy.
     NoMemory,
 }
-
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod x86_64 {
@@ -1060,16 +1059,16 @@ mod x86_64 {
     pub fn switch_pml4(pml4_phys: u64) {
         let root = pml4_phys & ADDR_MASK;
         let on = pcide();
-        let p = if on {
-            pcid::TABLE.lookup(root).unwrap_or(0)
-        } else {
-            0
-        };
+        let (cr3, p) = pcid::switch_cr3(
+            pml4_phys,
+            if on { pcid::TABLE.lookup(root) } else { None },
+            on,
+        );
         // SAFETY: `root` is a valid 4 KiB-aligned PML4 frame sharing the
         // kernel half; PCID bits and NOFLUSH are set only with CR4.PCIDE=1
-        // and p <= MAX_KPCID.
+        // and p <= MAX_KPCID (`cost_switch_pml4_one_cr3_no_flush_when_tagged`).
         unsafe {
-            write_cr3(pcid::cr3_value(root, p, on));
+            write_cr3(cr3);
         }
         publish_cr3_pair(root, p, on);
     }
@@ -2074,11 +2073,11 @@ pub fn switch_pml4(pml4_phys: u64) {
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
 #[cfg_attr(not(any(target_os = "uefi", target_os = "none")), allow(dead_code))]
 pub(crate) mod walk {
-    use super::*;
     pub(crate) use super::pt_core::{
-        leaf_entry_in, map_4k_in, map_4k_soft_in, next_or_alloc, unmap_4k_entry_in, TableMemory,
-        ADDR,
+        ADDR, TableMemory, leaf_entry_in, map_4k_in, map_4k_soft_in, next_or_alloc,
+        unmap_4k_entry_in,
     };
+    use super::*;
 
     /// Allocate any missing intermediate tables (user-accessible) down to the
     /// page table covering `vaddr`, so a later leaf install there cannot fail.
@@ -4218,6 +4217,20 @@ pub mod pcid {
         } else {
             root | p as u64 | CR3_NOFLUSH
         }
+    }
+
+    /// The single CR3 value `switch_pml4` loads for `pml4_phys`, given the
+    /// root's PCID table lookup (only consulted with PCIDE) and CR4.PCIDE,
+    /// plus the PCID it runs under. Cost contract H9: one CR3 write, carrying
+    /// NOFLUSH (no TLB flush) exactly when the root is PCID-tagged.
+    #[inline]
+    pub const fn switch_cr3(pml4_phys: u64, lookup: Option<u16>, pcide: bool) -> (u64, u16) {
+        let root = pml4_phys & 0x000F_FFFF_FFFF_F000;
+        let p = match lookup {
+            Some(p) if pcide && p <= MAX_KPCID => p,
+            _ => 0,
+        };
+        (cr3_value(root, p, pcide), p)
     }
 
     #[cfg(test)]

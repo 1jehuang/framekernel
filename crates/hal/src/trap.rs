@@ -1746,18 +1746,31 @@ pub(crate) mod x86_64 {
     pub(super) static AP_TIMER_ARMED: [core::sync::atomic::AtomicBool; crate::percpu::MAX_CPUS] =
         [const { core::sync::atomic::AtomicBool::new(false) }; crate::percpu::MAX_CPUS];
 
-    /// Arm the calling AP's LAPIC periodic preempt tick once (idempotent).
-    pub fn arm_ap_preempt_timer(initial_count: u32) {
+    /// Start (`on`) or stop the calling AP's LAPIC periodic preempt tick.
+    /// Programs the LAPIC only on a transition (`super::ap_tick_plan`), so a
+    /// parked AP takes no ticks and a running one pays no MMIO per dispatch.
+    pub fn set_ap_preempt_tick(initial_count: u32, on: bool) {
         let cpu = crate::percpu::cpu_id();
-        if cpu == 0 || AP_TIMER_ARMED[cpu].swap(true, Ordering::AcqRel) {
+        if cpu == 0 {
             return;
         }
+        let Some(want) = super::ap_tick_plan(AP_TIMER_ARMED[cpu].load(Ordering::Acquire), on)
+        else {
+            return;
+        };
         let base = LAPIC_BASE.load(Ordering::Relaxed);
         // Local APIC registers are per CPU: these writes program only this
-        // AP's divider (/16) and periodic LVT timer on the existing vector.
-        crate::lapic::write(base, 0x3E0, 0x3);
-        crate::lapic::write(base, 0x320, (1 << 17) | (LAPIC_TIMER_VECTOR as u32));
-        crate::lapic::write(base, 0x380, initial_count);
+        // AP's divider (/16) and periodic LVT timer on the existing vector,
+        // or mask it and zero its count (timer stopped).
+        if want {
+            crate::lapic::write(base, 0x3E0, 0x3);
+            crate::lapic::write(base, 0x320, (1 << 17) | (LAPIC_TIMER_VECTOR as u32));
+            crate::lapic::write(base, 0x380, initial_count);
+        } else {
+            crate::lapic::write(base, 0x320, 1 << 16);
+            crate::lapic::write(base, 0x380, 0);
+        }
+        AP_TIMER_ARMED[cpu].store(want, Ordering::Release);
     }
 
     pub(super) fn apic_id(base: u64) -> u32 {
@@ -1973,13 +1986,57 @@ pub fn ap_ticks() -> u64 {
     0
 }
 
-/// Arm the calling AP's preempt tick (once per CPU; no-op on the BSP and on
-/// hosted builds). Call before an AP first enters Ring 3.
-pub fn arm_ap_preempt_timer(initial_count: u32) {
+/// LAPIC reprogramming for an AP preempt tick currently `armed` that should
+/// be `want`: `Some(state)` to program, `None` for no work. Cost contract
+/// K-d (`cost_idle_ap_takes_no_ticks`): a parked AP's tick is stopped and
+/// staying parked or staying busy costs zero LAPIC writes.
+#[inline]
+pub const fn ap_tick_plan(armed: bool, want: bool) -> Option<bool> {
+    if armed == want { None } else { Some(want) }
+}
+
+/// Run (`on`, before an AP enters Ring 3: a CPU hog must stay preemptible)
+/// or stop (the AP parks with nothing runnable: no periodic idle work) the
+/// calling AP's preempt tick. No-op on the BSP and on hosted builds.
+pub fn set_ap_preempt_tick(initial_count: u32, on: bool) {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    x86_64::arm_ap_preempt_timer(initial_count);
+    x86_64::set_ap_preempt_tick(initial_count, on);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
-    let _ = initial_count;
+    let _ = (initial_count, on);
+}
+
+#[cfg(kani)]
+mod tick_cost_proofs {
+    /// @proves_module:trap
+    /// K-d (AP half): drive production `ap_tick_plan` through any sequence
+    /// of dispatch decisions (run a task / park). Ghost counts: LAPIC
+    /// programmings and ticks taken while parked. After every step the
+    /// timer state equals the decision, a parked AP takes zero ticks, and
+    /// LAPIC writes == number of run/park transitions (none while steady).
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn cost_idle_ap_takes_no_ticks() {
+        let mut armed = false;
+        let mut prev = false;
+        let (mut writes, mut transitions, mut idle_ticks) = (0u32, 0u32, 0u32);
+        for _ in 0..6 {
+            let want: bool = kani::any();
+            if let Some(s) = super::ap_tick_plan(armed, want) {
+                armed = s;
+                writes += 1;
+            }
+            if want != prev {
+                transitions += 1;
+            }
+            prev = want;
+            assert_eq!(armed, want);
+            if !want && armed {
+                idle_ticks += 1;
+            }
+            assert_eq!(writes, transitions);
+        }
+        assert_eq!(idle_ticks, 0);
+    }
 }
 
 /// Arm the periodic LAPIC timer for Ring 3 preemption (see

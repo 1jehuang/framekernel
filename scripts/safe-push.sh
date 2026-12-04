@@ -47,6 +47,8 @@ while [ $# -gt 0 ]; do
     *) paths+=("$1"); shift ;;
   esac
 done
+# HAL cost-completeness: every kernel->HAL fn has a cost contract or exemption.
+if [ -z "$sha" ] && [ -f scripts/check-hal-cost-complete.py ]; then python3 scripts/check-hal-cost-complete.py || { echo "safe-push: HAL cost-completeness gate failed (docs/hal-cost-manifest.txt)"; exit 1; }; fi
 if [ -n "$sha" ]; then
   [ -z "$msg$since" ] && [ ${#paths[@]} -eq 0 ] || { echo "--sha takes no -m/--since/paths" >&2; exit 2; }
   cd "$(git rev-parse --show-toplevel)"
