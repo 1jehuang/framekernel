@@ -9,6 +9,7 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PAGE_SIZE: u64 = 4096;
 #[cfg(not(kani))]
 pub const MAX_MEMORY_REGIONS: usize = 128;
@@ -132,6 +133,78 @@ pub fn push_plan(count: usize, max: usize, last_end: u64, start: u64, len: u64) 
     }
 }
 
+/// Byte offset of UEFI memory descriptor `i` in the `GetMemoryMap` buffer,
+/// or `None` if any of its `desc_min` bytes would lie outside the map the
+/// firmware reported or outside our buffer (a firmware `map_size` larger
+/// than the buffer, a `desc_size` below the struct size, or an index past
+/// the map). Verus: `Some(off)` implies `off == i * desc_size` and
+/// `off + desc_min <= map_size <= buf_len`, so the read is in bounds for
+/// every firmware-supplied value.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        match r {
+            Some(off) => off as int == i as int * desc_size as int
+                && off as int + desc_min as int <= map_size as int
+                && map_size <= buf_len,
+            None => true,
+        },
+))]
+pub fn efi_desc_offset(
+    map_size: usize,
+    buf_len: usize,
+    desc_size: usize,
+    desc_min: usize,
+    i: usize,
+) -> Option<usize> {
+    if map_size > buf_len || desc_size < desc_min || desc_size == 0 {
+        return None;
+    }
+    if i > map_size / desc_size {
+        return None;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(i as int * desc_size as int <= map_size as int) by (nonlinear_arith)
+            requires i <= map_size / desc_size, desc_size > 0;
+    }
+    let off = i * desc_size;
+    if desc_min > map_size - off {
+        return None;
+    }
+    Some(off)
+}
+
+/// The usable RAM range a UEFI descriptor contributes: only
+/// `EfiConventionalMemory` with at least one page, a 4 KiB-aligned start
+/// and an end that does not pass `u64::MAX`. Verus: `Some((s, l))` implies
+/// `s == start`, `l == pages * 4096 > 0`, `s` page aligned and `s + l` does
+/// not wrap. (Previously a huge `pages` saturated to a bogus length and an
+/// unaligned start reached the frame allocator.)
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        match r {
+            Some((s, l)) => conventional && s == start && l as int == pages as int * 4096
+                && l > 0 && s % 4096 == 0 && s as int + l as int <= u64::MAX as int,
+            None => true,
+        },
+))]
+pub fn efi_usable(conventional: bool, start: u64, pages: u64) -> Option<(u64, u64)> {
+    if !conventional || pages == 0 || start % PAGE_SIZE != 0 {
+        return None;
+    }
+    if pages > (u64::MAX - start) / PAGE_SIZE {
+        return None;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(pages as int * 4096 <= u64::MAX as int - start as int) by (nonlinear_arith)
+            requires pages <= (u64::MAX - start) / 4096, start <= u64::MAX;
+    }
+    Some((start, pages * PAGE_SIZE))
+}
+
 impl BootInfo {
     pub const fn empty() -> Self {
         Self {
@@ -147,7 +220,11 @@ impl BootInfo {
     /// Record a usable physical RAM region, coalescing adjacent ranges when possible.
     pub fn push_usable_region(&mut self, start: u64, len: u64) {
         let n = self.usable_region_count.min(MAX_MEMORY_REGIONS);
-        let last_end = if n > 0 { self.usable_regions[n - 1].end() } else { 0 };
+        let last_end = if n > 0 {
+            self.usable_regions[n - 1].end()
+        } else {
+            0
+        };
         match push_plan(n, MAX_MEMORY_REGIONS, last_end, start, len) {
             PushPlan::Skip | PushPlan::Full => {}
             PushPlan::Extend => {
@@ -227,7 +304,9 @@ pub mod host_key {
 
     fn cas(op: Op, success: Ordering) -> bool {
         let (from, to) = next_state(op);
-        SLOT.state.compare_exchange(from, to, success, Ordering::Relaxed).is_ok()
+        SLOT.state
+            .compare_exchange(from, to, success, Ordering::Relaxed)
+            .is_ok()
     }
 
     fn publish(op: Op) {
@@ -311,12 +390,45 @@ mod mem_quota_tests {
     use super::*;
 
     #[test]
+    fn efi_map_plan_rejects_bad_firmware_values() {
+        // In bounds.
+        assert_eq!(efi_desc_offset(96, 4096, 48, 40, 1), Some(48));
+        // Index past the map, map larger than the buffer, short descriptors.
+        assert_eq!(efi_desc_offset(96, 4096, 48, 40, 2), None);
+        assert_eq!(efi_desc_offset(8192, 4096, 48, 40, 0), None);
+        assert_eq!(efi_desc_offset(96, 4096, 32, 40, 0), None);
+        assert_eq!(efi_desc_offset(96, 4096, 0, 0, 0), None);
+        assert_eq!(
+            efi_desc_offset(usize::MAX, usize::MAX, 48, 40, usize::MAX),
+            None
+        );
+        // Usable ranges.
+        assert_eq!(efi_usable(true, 0x1000, 2), Some((0x1000, 0x2000)));
+        assert_eq!(efi_usable(false, 0x1000, 2), None);
+        assert_eq!(efi_usable(true, 0x1000, 0), None);
+        assert_eq!(efi_usable(true, 0x1001, 1), None); // unaligned start
+        assert_eq!(efi_usable(true, 0x1000, u64::MAX), None); // was saturated
+        assert_eq!(efi_usable(true, u64::MAX - 0xfff, 1), None); // start unaligned at top
+        assert_eq!(efi_usable(true, u64::MAX & !0xfff, 1), None); // end would be 2^64
+        assert_eq!(
+            efi_usable(true, u64::MAX & !0x1fff, 1),
+            Some((u64::MAX & !0x1fff, 0x1000))
+        );
+    }
+
+    #[test]
     fn push_plan_bounds_and_merge() {
         let mut b = BootInfo::empty();
         b.push_usable_region(0x1000, 0x1000);
         b.push_usable_region(0x2000, 0x1000); // adjacent: merged
         b.push_usable_region(0x9000, 0); // empty: skipped
-        assert_eq!(b.usable_regions(), &[MemoryRegion { start: 0x1000, len: 0x2000 }]);
+        assert_eq!(
+            b.usable_regions(),
+            &[MemoryRegion {
+                start: 0x1000,
+                len: 0x2000
+            }]
+        );
         for i in 0..2 * MAX_MEMORY_REGIONS as u64 {
             b.push_usable_region(0x10_0000 + i * 0x2000, 0x1000);
         }
