@@ -32,6 +32,9 @@ pub mod sync {
     }
 }
 
+#[path = "../../hal/src/ipi_bucket.rs"]
+pub mod ipi_bucket;
+
 #[path = "../../hal/src/spinlock.rs"]
 pub mod spinlock;
 

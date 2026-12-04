@@ -7298,6 +7298,9 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
         paging::switch_pml4(root);
     }
     hal::uaccess::ledger::end(nr);
+    // K-e: no lock held here; this CPU pays the IPI debt it ran up during
+    // the syscall (sends never wait, see `hal::ipi_quota`).
+    hal::ipi_quota::pay_debt();
     crate::stats::syscall(nr, crate::stats::exit(frame));
     action
 }

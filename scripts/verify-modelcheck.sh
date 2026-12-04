@@ -6,6 +6,7 @@
 #   loom_spinlock    hal/src/spinlock.rs   mutual exclusion, try_lock, unlocked
 #   loom_tlb         hal/src/tlb_protocol.rs shootdown ack => no stale TLB
 #   loom_frame_alloc hal/src/mm.rs FrameAllocator: FA-1/FA-2 + charge bound
+#   loom_ipi_bucket  hal/src/ipi_bucket.rs IPI quota: each period minted once, no overdraw
 #   shuttle_tlb      rootset skip soundness, PCID retention (found + fixed the
 #                    prune slot-move violation)
 #   kernel_futex     kernel/src/linux_abi/futex_shared.rs in tasks::futex_wait

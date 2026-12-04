@@ -2,10 +2,10 @@
 //! the TSC. Every IPI a tenant causes (user-scoped TLB shootdown rounds in
 //! `tlb::X86::send_ipi`, scheduler kicks/kills in
 //! `percpu::send_resched_ipi_charged`) must first take a token through
-//! [`take`]; when the bucket is empty the sender waits (still answering
-//! shootdown requests) until [`refill`] mints one from elapsed time. The
-//! IPI is never dropped: TLB and wake IPIs are needed for correctness, so
-//! the quota bounds the rate by delaying the tenant, not by losing work.
+//! [`take`] (`ipi_bucket`, Loom-checked atomics); with none left the send
+//! still goes out and books debt that the charging CPU alone pays, waiting
+//! for [`refill`] to mint tokens from the TSC, at its next lock-free point
+//! (`ipi_quota::pay_debt`). IPIs are never dropped or delayed at the send.
 //!
 //! This exact file is compiled by rustc into `hal` and verified by Verus
 //! (`scripts/verify-verus.sh`, crate root `crates/hal/verus/ipi_charge.rs`).
@@ -32,7 +32,7 @@ use vstd::prelude::*;
             && *final(last) == *old(last) + k * period
             && *final(last) <= now,
 ))]
-pub(crate) fn mint(last: &mut u64, now: u64, period: u64) -> u64 {
+pub fn mint(last: &mut u64, now: u64, period: u64) -> u64 {
     if now <= *last {
         return 0;
     }
@@ -54,7 +54,7 @@ pub(crate) fn mint(last: &mut u64, now: u64, period: u64) -> u64 {
     ensures
         *final(tokens) == if *old(tokens) + k >= burst { burst as int } else { *old(tokens) + k },
 ))]
-pub(crate) fn credit(tokens: &mut u64, k: u64, burst: u64) {
+pub fn credit(tokens: &mut u64, k: u64, burst: u64) {
     *tokens = if k >= burst - *tokens { burst } else { *tokens + k };
 }
 
@@ -75,7 +75,7 @@ pub(crate) fn credit(tokens: &mut u64, k: u64, burst: u64) {
             &&& *final(tokens) == if *old(tokens) + k >= burst { burst as int } else { *old(tokens) + k }
         }),
 ))]
-pub(crate) fn refill(tokens: &mut u64, last: &mut u64, now: u64, burst: u64, period: u64) {
+pub fn refill(tokens: &mut u64, last: &mut u64, now: u64, burst: u64, period: u64) {
     let k = mint(last, now, period);
     credit(tokens, k, burst);
 }
@@ -87,7 +87,7 @@ pub(crate) fn refill(tokens: &mut u64, last: &mut u64, now: u64, burst: u64, per
         r ==> *final(tokens) == *old(tokens) - n,
         !r ==> *final(tokens) == *old(tokens),
 ))]
-pub(crate) fn take(tokens: &mut u64, n: u64) -> bool {
+pub fn take(tokens: &mut u64, n: u64) -> bool {
     if *tokens < n {
         return false;
     }

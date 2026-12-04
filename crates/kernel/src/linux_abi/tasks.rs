@@ -1189,6 +1189,9 @@ fn futex_word_changed(proc: &mut ProcessContext, uaddr: u64, val: u64) -> bool {
 /// Timer hook: preempt the running task once its slice is used and another
 /// task is runnable. Runs on the trap stack with IF off; never blocks.
 pub fn preempt_hook(regs: &UserRegs) -> Option<(UserRegs, u64)> {
+    // K-e: Ring 3 tick, no lock held: pay IPI debt from page faults (CoW
+    // shootdowns) taken since the last syscall. Delays this CPU only.
+    hal::ipi_quota::pay_debt();
     {
         let cpu = hal::percpu::cpu_id();
         let mut s = SCHED.try_lock()?;

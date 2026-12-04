@@ -31,6 +31,8 @@ extern crate alloc;
 pub use hal::rootset_plan;
 /// ... and the Verus-proved ack predicate as `crate::tlb_ack`.
 pub use hal::tlb_ack;
+/// `ipi_bucket` names the Verus-proved token arithmetic as `crate::ipi_charge`.
+pub use hal::ipi_charge;
 
 /// One process-wide lock for every Shuttle model. Shuttle's panic handling
 /// is process-global, so a model run concurrently with a mutant test (which
