@@ -67,6 +67,7 @@ pub mod kstack;
 pub mod lapic;
 pub mod memtype;
 pub mod mitigation;
+pub mod mitigation_policy;
 pub mod mm;
 pub mod nospec;
 pub mod nvme;

@@ -13,61 +13,9 @@
 
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CpuMitigationCaps {
-    pub ibpb: bool,
-    pub md_clear: bool,
-    pub pcid: bool,
-    /// CPUID.7.EDX[28]: `IA32_FLUSH_CMD` exists.
-    pub l1d_flush: bool,
-    /// Raw `IA32_ARCH_CAPABILITIES` (0 when CPUID.7.EDX[29] is clear: the
-    /// CPU claims no immunities, so every supported barrier is needed).
-    pub arch_caps: u64,
-}
-
-/// `IA32_ARCH_CAPABILITIES` bits (Intel SDM vol. 4, table 2-2).
-pub const ARCH_CAP_RDCL_NO: u64 = 1 << 0;
-pub const ARCH_CAP_MDS_NO: u64 = 1 << 5;
-pub const ARCH_CAP_TAA_NO: u64 = 1 << 8;
-
-/// Barriers a cross-tenant switch issues on this CPU.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SwitchPolicy {
-    pub ibpb: bool,
-    pub verw: bool,
-    pub l1d: bool,
-}
-
-impl SwitchPolicy {
-    const fn bits(self) -> u8 {
-        self.ibpb as u8 | (self.verw as u8) << 1 | (self.l1d as u8) << 2
-    }
-    const fn from_bits(b: u8) -> Self {
-        Self { ibpb: b & 1 != 0, verw: b & 2 != 0, l1d: b & 4 != 0 }
-    }
-}
-
-/// Which barriers `caps` calls for (Linux `bugs.c` policy, switch-time only):
-/// IBPB whenever supported (no `*_NO` bit covers cross-address-space BTB
-/// reuse); VERW when `MD_CLEAR` exists unless the part is both `MDS_NO` and
-/// `TAA_NO`; L1D flush when supported unless `RDCL_NO` (not L1TF-affected).
-pub const fn policy(caps: CpuMitigationCaps) -> SwitchPolicy {
-    let immune_mds = caps.arch_caps & ARCH_CAP_MDS_NO != 0 && caps.arch_caps & ARCH_CAP_TAA_NO != 0;
-    SwitchPolicy {
-        ibpb: caps.ibpb,
-        verw: caps.md_clear && !immune_mds,
-        l1d: caps.l1d_flush && caps.arch_caps & ARCH_CAP_RDCL_NO == 0,
-    }
-}
-
-/// The barriers to issue before CPU-local tenant `prev` hands over to `next`
-/// (none for the same tenant: its own state is not a secret from itself).
-/// `NO_TENANT` is the kernel/control plane, which is a distinct party, so
-/// the first tenant after boot is fenced off from the kernel's residue too.
-#[inline]
-pub const fn switch_actions(prev: u64, next: u64, p: SwitchPolicy) -> SwitchPolicy {
-    if prev == next { SwitchPolicy { ibpb: false, verw: false, l1d: false } } else { p }
-}
+// Pure policy (types, `policy`, `switch_actions`): Verus-verified in
+// `mitigation_policy`, re-exported here unchanged.
+pub use crate::mitigation_policy::*;
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod imp {
