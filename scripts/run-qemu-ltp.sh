@@ -52,7 +52,7 @@ set +e
 : > "$SERIAL_LOG"
 "$STALL_RUN" "${QEMU_STALL_SECS:-180}" "$SERIAL_LOG" \
 timeout "${QEMU_TIMEOUT_SECONDS:-300}" qemu-system-x86_64 \
-  -machine q35 -enable-kvm -cpu host -smp 2 -m 6144M \
+  -machine q35 -enable-kvm -cpu host -smp "${LTP_SMP:-2}" -m 6144M \
   -nographic -serial stdio -monitor none \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
   -drive format=raw,file=fat:rw:"$ESP" \
