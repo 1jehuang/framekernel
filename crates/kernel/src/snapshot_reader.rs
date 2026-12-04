@@ -74,7 +74,9 @@ impl<'a> Reader<'a> {
     ))]
     pub(crate) fn u64(&mut self) -> Result<u64, ReadErr> {
         let h = self.take(8)?;
-        Ok(u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]))
+        Ok(u64::from_le_bytes([
+            h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+        ]))
     }
 
     /// A count bounded by `max` (and by the bytes left, at >= 1 byte each).
@@ -111,4 +113,72 @@ impl<'a> Reader<'a> {
         let n = self.count(max)?;
         self.take(n)
     }
+}
+
+/// Why [`records`] stopped: a record decoder failed, or it returned without
+/// consuming input (impossible for every production record, each at least
+/// 8 bytes; checked at run time so the bound below needs no step contract).
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum SeqErr<E> {
+    Step(E),
+    Stall,
+}
+
+/// Decode `n` records with `step` (input, carried state) -> (record, state,
+/// rest). The loop shape of every snapshot section decoder. Verus proves
+/// for inputs of ANY length and ANY `n`: it never panics, each record
+/// consumes at least one byte, so on success `n` records fit in the bytes
+/// consumed, the result has exactly `n` records, and the up-front capacity
+/// is at most `cap` (allocation is bounded by the input, not by `n`).
+/// Per-record panic freedom is the step's own proof (Kani step harnesses).
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        forall|x: &'a [u8], s: S| step.requires((x, s)),
+    ensures
+        final(r).b.len() <= old(r).b.len(),
+        match res {
+            Ok(v) => v.len() == n && n + final(r).b.len() <= old(r).b.len(),
+            Err(_) => true,
+        },
+))]
+pub(crate) fn records<'a, T, S: Copy, E, F>(
+    r: &mut Reader<'a>,
+    n: usize,
+    cap: usize,
+    init: S,
+    step: F,
+) -> Result<Vec<T>, SeqErr<E>>
+where
+    F: Fn(&'a [u8], S) -> Result<(T, S, &'a [u8]), E>,
+{
+    let mut v: Vec<T> = Vec::with_capacity(if n < cap { n } else { cap });
+    let mut s = init;
+    let start = r.b.len();
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= n,
+            v.len() == i,
+            start == old(r).b.len(),
+            r.b.len() + i <= start,
+            forall|x: &'a [u8], s: S| step.requires((x, s)),
+        decreases n - i,
+    ))]
+    while i < n {
+        let before = r.b.len();
+        match step(r.b, s) {
+            Err(e) => return Err(SeqErr::Step(e)),
+            Ok((x, ns, rest)) => {
+                if rest.len() >= before {
+                    return Err(SeqErr::Stall);
+                }
+                r.b = rest;
+                s = ns;
+                v.push(x);
+            }
+        }
+        i += 1;
+    }
+    Ok(v)
 }

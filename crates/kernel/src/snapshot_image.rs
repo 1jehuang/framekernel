@@ -386,11 +386,10 @@ pub(crate) fn decode_proc_header(
 
 pub(crate) fn decode_files(r: &mut Reader<'_>) -> Result<Vec<(String, CasDigest)>, ImageError> {
     let nfiles = r.count(MAX_RECORDS)?;
-    let mut files: Vec<(String, CasDigest)> = Vec::with_capacity(nfiles.min(256));
-    for _ in 0..nfiles {
-        files.push(decode_file_entry(r)?);
-    }
-    Ok(files)
+    seq(records(r, nfiles, 256, (), |b, ()| {
+        let mut r = Reader { b };
+        Ok((decode_file_entry(&mut r)?, (), r.b))
+    }))
 }
 
 /// UTF-8 check for decoded paths. Kani step harnesses stub this with a
@@ -411,11 +410,10 @@ pub(crate) fn decode_file_entry(r: &mut Reader<'_>) -> Result<(String, CasDigest
 
 pub(crate) fn decode_blobs(r: &mut Reader<'_>) -> Result<Vec<Vec<u8>>, ImageError> {
     let nblobs = r.count(MAX_RECORDS)?;
-    let mut blobs = Vec::with_capacity(nblobs.min(64));
-    for _ in 0..nblobs {
-        blobs.push(decode_blob(r)?);
-    }
-    Ok(blobs)
+    seq(records(r, nblobs, 64, (), |b, ()| {
+        let mut r = Reader { b };
+        Ok((decode_blob(&mut r)?, (), r.b))
+    }))
 }
 
 /// One blob record. Kani: `prove_snapshot_blob_step`.
@@ -425,11 +423,10 @@ pub(crate) fn decode_blob(r: &mut Reader<'_>) -> Result<Vec<u8>, ImageError> {
 
 pub(crate) fn decode_vmas(r: &mut Reader<'_>) -> Result<Vec<VmaRecord>, ImageError> {
     let nvmas = r.count(MAX_RECORDS)?;
-    let mut vmas = Vec::with_capacity(nvmas.min(1024));
-    for _ in 0..nvmas {
-        vmas.push(decode_vma(r)?);
-    }
-    Ok(vmas)
+    seq(records(r, nvmas, 1024, (), |b, ()| {
+        let mut r = Reader { b };
+        Ok((decode_vma(&mut r)?, (), r.b))
+    }))
 }
 
 /// One VMA record. Kani: `prove_snapshot_vma_step`.
@@ -457,12 +454,11 @@ pub(crate) fn decode_pages(
     nfiles: usize,
 ) -> Result<Vec<(u64, PageBody)>, ImageError> {
     let npages = r.count(MAX_PAGES)?;
-    let mut pages = Vec::with_capacity(npages.min(r.b.len() / 9));
-    let mut last: Option<u64> = None;
-    for _ in 0..npages {
-        pages.push(decode_page(r, &mut last, bodies, nfiles)?);
-    }
-    Ok(pages)
+    let cap = r.b.len() / 9;
+    seq(records(r, npages, cap, None, |b, mut last| {
+        let mut r = Reader { b };
+        Ok((decode_page(&mut r, &mut last, bodies, nfiles)?, last, r.b))
+    }))
 }
 
 /// One page record; `last` is the previous VA (strictly increasing).
@@ -502,7 +498,16 @@ pub(crate) fn decode_page(
     Ok((va, body))
 }
 
-pub(crate) use crate::snapshot_reader::{ReadErr, Reader};
+pub(crate) use crate::snapshot_reader::{records, ReadErr, Reader, SeqErr};
+
+/// A [`records`] result as an image result. `Stall` cannot happen (every
+/// record is at least 8 bytes) and is reported as truncation.
+fn seq<T>(r: Result<Vec<T>, SeqErr<ImageError>>) -> Result<Vec<T>, ImageError> {
+    r.map_err(|e| match e {
+        SeqErr::Step(e) => e,
+        SeqErr::Stall => ImageError::Truncated,
+    })
+}
 
 impl From<ReadErr> for ImageError {
     fn from(e: ReadErr) -> Self {
