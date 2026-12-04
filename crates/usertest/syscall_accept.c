@@ -1710,6 +1710,19 @@ static int path_page_edge_accept(void) {
     memset(l, 'a', 2 * 4096);
     l[0] = '/';
     CHECK(raw_err(syscall(SYS_openat, AT_FDCWD, l + 100, O_RDONLY)) == -ENAMETOOLONG);
+    /* PATH_MAX edge, read in page-bounded chunks: 4095 bytes + NUL fits,
+       4096 non-NUL bytes is ENAMETOOLONG (Linux getname). Both straddle the
+       page boundary inside l. */
+    memset(l, '/', 2 * 4096);
+    l[100 + 4095] = 0;
+    struct stat pst;
+    CHECK(stat(l + 100, &pst) == 0 && S_ISDIR(pst.st_mode));
+    l[100 + 4095] = '/';
+    l[100 + 4096] = 0;
+    CHECK(raw_err(syscall(SYS_openat, AT_FDCWD, l + 100, O_RDONLY)) == -ENAMETOOLONG);
+    /* A short path straddling the boundary of two mapped pages. */
+    memcpy(l + 4096 - 4, "/workspace", 11);
+    CHECK(stat(l + 4096 - 4, &pst) == 0 && S_ISDIR(pst.st_mode));
     CHECK(munmap(l, 2 * 4096) == 0);
     CHECK(munmap(big, 4096) == 0);
     return 0;

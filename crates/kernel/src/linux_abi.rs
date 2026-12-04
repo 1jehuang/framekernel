@@ -2300,16 +2300,7 @@ impl ProcessContext {
     }
 
     fn read_user_cstr(&self, ptr: u64) -> Result<String, i64> {
-        let mut out = Vec::new();
-        let mut byte = [0u8; 1];
-        for i in 0..4096u64 {
-            self.copy_in(ptr.checked_add(i).ok_or(-EFAULT)?, &mut byte)?;
-            if byte[0] == 0 {
-                return String::from_utf8(out).map_err(|_| -EINVAL);
-            }
-            out.push(byte[0]);
-        }
-        Err(-36) // -ENAMETOOLONG: no NUL within PATH_MAX, as Linux getname().
+        read_cstr_chunked(ptr, |at, buf| self.copy_in(at, buf))
     }
 
     fn sys_read(&mut self, fd: u64, buf_ptr: u64, count: u64) -> i64 {
@@ -8531,8 +8522,92 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     tasks::exec_replace(parent, child, child_pml4, loaded)
 }
 
+/// Linux getname(): read a NUL-terminated user string of at most
+/// PATH_MAX-1 bytes through `copy`, in chunks of up to 256 bytes that never
+/// cross a page boundary. A chunk is wholly mapped or faults as one, so
+/// bytes past the NUL are read only from the page holding it: EFAULT and
+/// ENAMETOOLONG match a byte-wise read. One uaccess per chunk, not per
+/// byte (e25ab37 did this; 72ca6bd's stale tree silently restored the
+/// per-byte loop, so `cstr_copy_calls_are_chunked` pins the call count).
+fn read_cstr_chunked(
+    ptr: u64,
+    mut copy: impl FnMut(u64, &mut [u8]) -> Result<(), i64>,
+) -> Result<String, i64> {
+    const PATH_MAX: usize = 4096;
+    let mut out = Vec::with_capacity(64);
+    let mut buf = [0u8; 256];
+    while out.len() < PATH_MAX {
+        let at = ptr.checked_add(out.len() as u64).ok_or(-EFAULT)?;
+        let to_page = 4096 - (at & 4095) as usize;
+        let k = buf.len().min(to_page).min(PATH_MAX - out.len());
+        copy(at, &mut buf[..k])?;
+        if let Some(z) = buf[..k].iter().position(|&b| b == 0) {
+            out.extend_from_slice(&buf[..z]);
+            return String::from_utf8(out).map_err(|_| -EINVAL);
+        }
+        out.extend_from_slice(&buf[..k]);
+    }
+    Err(-36) // -ENAMETOOLONG: no NUL within PATH_MAX, as Linux getname().
+}
+
 #[cfg(test)]
 mod tests {
+    /// User memory model for read_cstr_chunked: `mem` mapped at `base`,
+    /// everything else faults. Returns (result, copy calls).
+    fn cstr_run(base: u64, mem: &[u8], ptr: u64) -> (Result<String, i64>, usize) {
+        let mut calls = 0;
+        let r = super::read_cstr_chunked(ptr, |at, buf| {
+            calls += 1;
+            let Some(end) = at.checked_add(buf.len() as u64) else {
+                return Err(-super::EFAULT);
+            };
+            if at < base || end > base + mem.len() as u64 {
+                return Err(-super::EFAULT);
+            }
+            let o = (at - base) as usize;
+            buf.copy_from_slice(&mem[o..o + buf.len()]);
+            Ok(())
+        });
+        (r, calls)
+    }
+
+    #[test]
+    fn cstr_copy_calls_are_chunked() {
+        let base = 0x10000u64;
+        let mut mem = alloc::vec![b'a'; 3 * 4096];
+        // 60-byte path: one call (the per-byte loop made 61).
+        mem[60] = 0;
+        let (r, n) = cstr_run(base, &mem, base);
+        assert_eq!(r.unwrap().len(), 60);
+        assert_eq!(n, 1);
+        // PATH_MAX-1 bytes starting mid-page: at most ceil(4095/256)+2 calls.
+        mem[60] = b'a';
+        mem[100 + 4095] = 0;
+        let (r, n) = cstr_run(base, &mem, base + 100);
+        assert_eq!(r.unwrap().len(), 4095);
+        assert!(n <= 18, "{n} copy calls for a 4095-byte path");
+        // PATH_MAX bytes without NUL: ENAMETOOLONG.
+        mem[100 + 4095] = b'a';
+        assert_eq!(cstr_run(base, &mem, base + 100).0, Err(-36));
+    }
+
+    #[test]
+    fn cstr_faults_like_bytewise() {
+        let base = 0x10000u64;
+        let mut mem = alloc::vec![b'/'; 4096];
+        // NUL in the last mapped byte: fine even though the next page is unmapped.
+        mem[4095] = 0;
+        assert_eq!(cstr_run(base, &mem, base + 4000).0.unwrap().len(), 95);
+        // No NUL before the hole: EFAULT.
+        mem[4095] = b'/';
+        assert_eq!(cstr_run(base, &mem, base + 4000).0, Err(-super::EFAULT));
+        // Non-UTF-8: EINVAL; pointer wrap: EFAULT.
+        mem[4000] = 0xff;
+        mem[4001] = 0;
+        assert_eq!(cstr_run(base, &mem, base + 4000).0, Err(-super::EINVAL));
+        assert_eq!(cstr_run(base, &mem, u64::MAX).0, Err(-super::EFAULT));
+    }
+
     use super::*;
 
     /// mprotect's Linux ENOMEM rule: every page must be mapped (VMA, brk
