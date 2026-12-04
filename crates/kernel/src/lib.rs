@@ -30,6 +30,7 @@ pub mod sched;
 mod scripted;
 mod signal;
 pub mod smol_net;
+pub mod sidedoor;
 pub mod snapshot;
 pub mod snapshot_image;
 pub mod snapshot_seal;
