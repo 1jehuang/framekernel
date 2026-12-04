@@ -416,6 +416,25 @@ mod x86_64 {
         }
     }
 
+    /// `ActiveTables` for mappings a tenant causes: every intermediate table
+    /// is charged to the cgroup `memory.max` (K-e) and uncharged when the
+    /// table is freed (`dealloc_frame` clears the charge bit). Over the
+    /// limit the walk fails like any OOM, so the mapping is refused.
+    pub(super) struct TenantTables;
+    impl walk::TableMemory for TenantTables {
+        fn read(&self, table: u64, index: usize) -> u64 {
+            walk::TableMemory::read(&ActiveTables, table, index)
+        }
+        fn write(&mut self, table: u64, index: usize, entry: u64) {
+            walk::TableMemory::write(&mut ActiveTables, table, index, entry)
+        }
+        fn alloc_table(&mut self) -> Option<u64> {
+            let frame = mm::alloc_frame_charged().ok()?;
+            crate::cost::add(crate::cost::Cost::PtPageAlloc, 1);
+            Some(frame.addr())
+        }
+    }
+
     /// Release a leaf replaced or removed from the active tree (after its
     /// shootdown). Private leaves return to the allocator; a `FLAG_SHARED`
     /// leaf drops its reference on the shared frame.
@@ -453,7 +472,7 @@ mod x86_64 {
         {
             return Err("user mapping of a DMA-pinned frame");
         }
-        let old = walk::map_4k_in(&mut ActiveTables, read_cr3(), vaddr, frame.addr(), flags)?;
+        let old = walk::map_4k_in(&mut TenantTables, read_cr3(), vaddr, frame.addr(), flags)?;
         // x86 never caches a non-present translation (SDM 4.10.2.3), and a fresh
         // intermediate table only replaced a non-present parent: filling a hole
         // needs no invalidation, so demand faults never IPI other CPUs.
@@ -507,7 +526,7 @@ mod x86_64 {
             return Err("shared frame is no longer live");
         }
         let old = match walk::map_4k_soft_in(
-            &mut ActiveTables,
+            &mut TenantTables,
             read_cr3(),
             vaddr,
             frame.addr(),
@@ -547,7 +566,7 @@ mod x86_64 {
             return Err("shared memory frame is no longer live");
         }
         let old = match walk::map_4k_soft_in(
-            &mut ActiveTables,
+            &mut TenantTables,
             read_cr3(),
             vaddr,
             frame.addr(),
@@ -769,7 +788,7 @@ mod x86_64 {
                 continue;
             }
             if translate(va).is_some() {
-                walk::ensure_leaf_table_in(&mut ActiveTables, read_cr3(), new + i * PAGE_SIZE)?;
+                walk::ensure_leaf_table_in(&mut TenantTables, read_cr3(), new + i * PAGE_SIZE)?;
             }
             i += 1;
         }
@@ -784,7 +803,7 @@ mod x86_64 {
                 continue;
             }
             let dst = new + i * PAGE_SIZE;
-            match walk::move_page_in(&mut ActiveTables, read_cr3(), va, dst) {
+            match walk::move_page_in(&mut TenantTables, read_cr3(), va, dst) {
                 Ok(None) => {}
                 Ok(Some(prev)) => {
                     moved += 1;
@@ -1018,7 +1037,8 @@ mod x86_64 {
     /// Allocate a fresh per-process PML4 that shares the kernel half
     /// (PML4[256..511]) and leaves the lower half empty.
     pub fn create_user_pml4() -> Option<u64> {
-        let new_frame = mm::alloc_frame()?;
+        // Charged (K-e): the root is a frame the tenant's process causes.
+        let new_frame = mm::alloc_frame_charged().ok()?;
         let cur_pml4 = read_cr3() & ADDR_MASK;
         // SAFETY: Both `cur_pml4` and `new_frame.addr` are valid 4 KiB-aligned
         // physical frames in the identity-mapped region.
@@ -1286,7 +1306,8 @@ mod x86_64 {
             if t == 0 {
                 return None;
             }
-            let s = mm::alloc_frame()?;
+            // Charged (K-e): one shadow per tenant user root.
+            let s = mm::alloc_frame_charged().ok()?;
             let s_addr = s.addr();
             core::mem::forget(s);
             // SAFETY: `s_addr` is a fresh exclusively owned frame; `root` and
@@ -1419,7 +1440,11 @@ mod x86_64 {
     pub(super) struct Hardware;
     impl ForkMemory for Hardware {
         fn alloc_zero(&mut self) -> Result<u64, &'static str> {
-            let f = mm::alloc_frame().ok_or("OOM cloning address space")?;
+            // Charged (K-e): fork's page-table frames belong to the child.
+            let f = mm::alloc_frame_charged().map_err(|e| match e {
+                mm::ChargeErr::OverLimit => "memory.max exceeded cloning address space",
+                mm::ChargeErr::NoMemory => "OOM cloning address space",
+            })?;
             Ok(f.addr())
         }
         fn alloc_leaf(&mut self) -> Result<u64, &'static str> {

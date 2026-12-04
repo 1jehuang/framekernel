@@ -37,5 +37,45 @@ for b in bad: print('frame issued without scrub_before_exposure:', b)
 sys.exit(1 if bad else 0)
 PY
 then fail=1; fi
+# K-e: every frame a tenant causes is charged to its memory.max
+# (`alloc_frame_charged`, arithmetic Verus-verified in `frame_charge`). The
+# HAL's uncharged sources are a closed, reasoned set; a new one fails here.
+if ! python3 - "$H" <<'PY'
+import os, re, sys
+ALLOWED = {
+    'e1000.rs': (2, 'NIC DMA rings and probe frame, boot-time device state'),
+    'ena.rs': (2, 'NIC DMA rings and probe frame, boot-time device state'),
+    'nvme.rs': (7, 'NVMe queues, DMA bounce/PRP buffers and probes, device state'),
+    'iommu.rs': (2, 'IOMMU translation tables and device table, boot-time'),
+    'smp.rs': (1, 'AP boot stacks, one per CPU'),
+    'syscall.rs': (1, 'per-CPU syscall stacks'),
+    'trap.rs': (1, 'per-CPU IST stacks'),
+    'uaccess.rs': (1, 'usercopy boot selftest, freed at once'),
+    'pagebuf.rs': (1, 'tmpfs/page-cache file pages: bounded by the VFS disk-delta quota (max_bytes), shared CAS pages are not one tenant\'s'),
+    'paging.rs': (5, 'boot PML4 clone, kernel/boot ActiveTables (tenant walks use TenantTables), KPTI template, 2 selftests'),
+}
+root = sys.argv[1]
+pat = re.compile(r'mm::alloc_frame\(\)|mm::alloc_contiguous\(')
+bad = []
+for f in sorted(os.listdir(root)):
+    if not f.endswith('.rs') or f == 'mm.rs' or 'proofs' in f:
+        continue
+    n = sum(len(pat.findall(l)) for l in open(os.path.join(root, f))
+            if not l.lstrip().startswith('//'))
+    want = ALLOWED.get(f, (0, ''))[0]
+    if n != want:
+        bad.append(f'{f}: {n} uncharged frame sites, registry says {want}')
+# The tenant-caused paging sites themselves must be charged.
+L = open(os.path.join(root, 'paging.rs')).read().split('\n')
+for anchor in ('impl walk::TableMemory for TenantTables', 'pub fn create_user_pml4()',
+               'pub(in super::super) fn new_shadow(', 'fn alloc_zero(&mut self)'):
+    idx = [i for i, l in enumerate(L) if anchor in l]
+    win = [l for i in idx for l in L[i:i + 12]]
+    if not any('alloc_frame_charged' in x for x in win) or any('mm::alloc_frame()' in x for x in win):
+        bad.append(f'paging.rs: {anchor!r} does not allocate via alloc_frame_charged')
+for b in bad: print('K-e uncharged frame source not registered:', b)
+sys.exit(1 if bad else 0)
+PY
+then fail=1; fi
 (( fail )) && exit 1
 echo "frame mints: OK (closed set)"

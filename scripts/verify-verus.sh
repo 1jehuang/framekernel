@@ -110,6 +110,8 @@ MUTANTS=(
   "crates/hal/verus/frame_scrub.rs|crates/hal/src/frame_scrub.rs|        let a = head + i * PAGE;|        let a = head + i;|scrub of a multi-frame span zeroes the wrong frames"
   "crates/hal/verus/frame_charge.rs|crates/hal/src/frame_charge.rs|    if *used >= limit {|    if *used > limit {|charge admitted at memory.max (usage exceeds limit)"
   "crates/hal/verus/frame_charge.rs|crates/hal/src/frame_charge.rs|    *used += 1;|    *used += 0;|admitted frame not counted against memory.max"
+  "crates/hal/verus/frame_charge.rs|crates/hal/src/frame_charge.rs|    if *used >= limit {|    if *used > limit {|charge admitted at memory.max (usage exceeds limit)"
+  "crates/hal/verus/frame_charge.rs|crates/hal/src/frame_charge.rs|    *used += 1;|    *used += 0;|admitted frame not counted against memory.max"
   "crates/hal/verus/frame_stack.rs|crates/hal/src/frame_stack.rs|    if contains(stack, *len, addr) |    if false |recycled stack accepts a double free"
   "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    let end = (stop + OFF) \& !OFF;|    let end = stop \& !OFF;|KPTI span drops the last partial page"
   "crates/kernel/verus/clock_resync.rs|crates/kernel/src/clock_resync.rs|    src_lag.wrapping_add(now_ns.wrapping_sub(frozen_ns))|    src_lag.wrapping_add(now_ns.wrapping_sub(frozen_ns) / 2)|thaw counts only part of the frozen interval (clock jumps forward)"

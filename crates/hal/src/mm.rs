@@ -524,8 +524,12 @@ impl FrameAllocator {
         let frame = self.alloc_frame().ok_or(ChargeErr::NoMemory)?;
         match self.charge_index(frame.addr) {
             Some((word, bit)) => {
+                // Verified (Verus, K-e): admits only below `memory.max`.
+                if !crate::frame_charge::admit(&mut self.charged_frames, self.charge_limit) {
+                    self.try_dealloc_frame(frame);
+                    return Err(ChargeErr::OverLimit);
+                }
                 self.charged.as_deref_mut().expect("checked charge map")[word] |= bit;
-                self.charged_frames += 1;
                 Ok(frame)
             }
             None => {
@@ -889,7 +893,7 @@ impl FrameAllocator {
             if let Some(cm) = self.charged.as_deref_mut() {
                 if cm[word] & bit != 0 {
                     cm[word] &= !bit;
-                    self.charged_frames -= 1;
+                    crate::frame_charge::release(&mut self.charged_frames);
                 }
             }
             if let Some(sm) = self.summary.as_deref_mut() {
