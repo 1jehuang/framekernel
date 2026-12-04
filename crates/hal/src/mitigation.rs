@@ -143,7 +143,7 @@ mod imp {
 }
 
 #[cfg(kani)]
-static GHOST_BARRIERS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static GHOST_BARRIERS: AtomicU64 = AtomicU64::new(0);
 
 pub use imp::{detect_caps, ibpb_barrier, l1d_flush, verw_mds_clear};
 
