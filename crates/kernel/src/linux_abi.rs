@@ -4573,7 +4573,8 @@ impl ProcessContext {
             },
             // F_DUPFD_QUERY: 1 if `arg` names the same open file description.
             1027 => {
-                let (Some(other), Some(cur)) = (self.fd_entry(arg as i32 as usize), self.fd_entry(fd))
+                let (Some(other), Some(cur)) =
+                    (self.fd_entry(arg as i32 as usize), self.fd_entry(fd))
                 else {
                     return -EBADF;
                 };
@@ -6556,6 +6557,7 @@ fn truncated_slot(fds: &[Option<FdEntry>]) -> bool {
 }
 
 pub(crate) mod argcheck;
+mod dock;
 mod futex_shared;
 mod inet_sys;
 mod mount_sys;
@@ -6574,14 +6576,11 @@ pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
 pub(crate) use tasks::{idle_spins, idle_wakes, user_overlap};
 pub use tasks::{preempt_hook, sched_counters};
 
-/// The process running on each CPU (SMP: indexed by `hal::percpu::cpu_id`).
-static CURRENT_PROCS: [SpinLock<Option<ProcessContext>>; hal::percpu::MAX_CPUS] =
-    [const { SpinLock::new(None) }; hal::percpu::MAX_CPUS];
-
-/// This CPU's current-process slot.
+/// This CPU's current-process slot: the dock its process lives in
+/// (`dock`; by default the CPU's own).
 #[inline]
 pub(crate) fn cur_proc() -> &'static SpinLock<Option<ProcessContext>> {
-    &CURRENT_PROCS[hal::percpu::cpu_id()]
+    dock::current(hal::percpu::cpu_id())
 }
 /// Bench-harness console capture: while on, tenant writes to the console
 /// fd land in a bounded memory buffer instead of the (synchronous, ~100k
