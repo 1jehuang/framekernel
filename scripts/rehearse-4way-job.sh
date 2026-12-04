@@ -33,12 +33,19 @@ R="$ROOT/target/rehearse"; mkdir -p "$R"
 truncate -s 64M "$R/bootdisk.img"
 truncate -s "${G}G" "$R/rootfs.img"; dd if="$T" of="$R/rootfs.img" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
 set +e
+# rk QEMU: hard wall timeout plus a console-stall kill. A KVM internal error
+# ("entry failed, hardware error 0x7") pauses the VM and QEMU never exits; on
+# 2026-12-04 that held the runner 48 min. stall-run kills the whole QEMU process
+# group after RK_STALL_SECS (default 1800, same as the metal console stall) of
+# no console output, whatever state QEMU is in. Test: scripts/test-stall-run.sh.
+: > "$O/rk-console.log"
+"$ROOT/scripts/stall-run.sh" "${RK_STALL_SECS:-1800}" "$O/rk-console.log" \
 timeout "${QEMU_TIMEOUT_SECONDS:-5400}" qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp 4 -m "${QEMU_MEM:-16G}" \
   -nographic -serial stdio -monitor none -device intel-iommu,aw-bits=48 \
   -drive file="$ROOT/target/rust-kernel-bios.img",format=raw,if=ide,snapshot=on \
   -drive file="$R/bootdisk.img",format=raw,if=none,id=a -device nvme,serial=bootdisk-sim,drive=a \
   -drive file="$R/rootfs.img",format=raw,if=none,id=b -device nvme,serial=ebs-rootfs,drive=b \
-  -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot > "$O/rk-console.log" 2>&1
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
 echo "[rehearse] rk QEMU rc=$?"
 set -e
 grep -a '^\[verdict\]' "$O/rk-console.log" | tail -1 || echo "[rehearse] rk: NO [verdict] line"
