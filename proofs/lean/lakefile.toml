@@ -6,7 +6,7 @@ defaultTargets = ["RkProofs"]
 [[require]]
 name = "form-lang"
 git = "https://github.com/1jehuang/form-lang.git"
-rev = "6b6adba23fbb94be5cfbafd0364079f334a51946"
+rev = "58115ce8d67c17b3428b8b5e21242b5830a50daf"
 
 [[lean_lib]]
 name = "RkProofs"

@@ -105,6 +105,29 @@ pub proof fn lemma_mix_injective(s: St, e: St, f: St, epoch: u64, k: nat)
     lemma_never_converge(mix_spec(s, e, epoch), mix_spec(s, f, epoch), k);
 }
 
+/// The single entropy vector whose reseed is a no-op at `epoch`: every word
+/// is `0 - epoch` (wrapping), so `wadd(word, epoch) == 0`.
+pub open spec fn cancel(epoch: u64) -> St {
+    let z = ((0x1_0000_0000_0000_0000 - epoch as int) % 0x1_0000_0000_0000_0000) as u64;
+    (z, z, z, z)
+}
+
+/// A reseeded fork/thaw child never replays its parent: unless the drawn
+/// entropy is exactly `cancel(epoch)` (probability 2^-256), the child's state
+/// differs from the parent's after ANY equal number of steps.
+/// (`RkProofs/RustSnapshot.lean` `child_differs_parent` mirrors this.)
+pub proof fn lemma_child_differs(s: St, e: St, epoch: u64, k: nat)
+    requires e != cancel(epoch),
+    ensures iter(mix_spec(s, e, epoch), k) != iter(s, k),
+{
+    let z = cancel(epoch).0;
+    assert(wadd(z, epoch) == 0);
+    let (s0, s1, s2, s3) = s;
+    assert(s0 ^ 0u64 == s0 && s1 ^ 0u64 == s1 && s2 ^ 0u64 == s2 && s3 ^ 0u64 == s3) by (bit_vector);
+    assert(mix_spec(s, cancel(epoch), epoch) == s);
+    lemma_mix_injective(s, e, cancel(epoch), epoch, k);
+}
+
 } // verus!
 
 /// One xoshiro256** step: returns the output and advances `s`.
