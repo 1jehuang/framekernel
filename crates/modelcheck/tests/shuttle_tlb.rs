@@ -166,3 +166,45 @@ fn rootset_skip_is_sound_against_concurrent_note_and_prune() {
         });
     }
 }
+
+/// PCID retention (hedgehog's scenario). A CPU runs on R1 and has a TLB entry
+/// filled from the old PTE. It switches to R2 with NOFLUSH, so its PCID-tagged
+/// R1 entries stay. Its IPI (full flush, then `prune`) fires at some step
+/// `at`, possibly dropping R1 from the set. A remote downgrade of R1 changes
+/// the PTE and scans `holds(R1)`. The CPU then switches back to R1 (`note`
+/// first, then the CR3 load) and keeps walking. A skipped R1 must have no
+/// stale translation at the end.
+#[test]
+fn rootset_pcid_retention_switch_away_and_back() {
+    for at in 0..40 {
+        shuttle_check(move || {
+            let r = Arc::new(Roots::new(R1));
+            rootset::note(&mut r.cells(), R1);
+            r.fill(); // stale-capable R1 entry before the downgrade
+            let rc = r.clone();
+            let cpu = thread::spawn(move || {
+                let mut s = Irq {
+                    r: &rc,
+                    step: std::cell::Cell::new(0),
+                    at,
+                };
+                rootset::note(&mut s, R2);
+                s.tick();
+                rc.cr3.store(R2, Ordering::SeqCst); // NOFLUSH: R1 entries kept
+                s.tick();
+                rootset::note(&mut s, R1);
+                s.tick();
+                rc.cr3.store(R1, Ordering::SeqCst);
+                s.tick();
+                s.tick();
+            });
+            r.pte_changed.store(true, Ordering::SeqCst);
+            let skipped = !rootset::holds(&r.cells(), R1);
+            cpu.join().unwrap();
+            assert!(
+                !(skipped && r.stale[0].load(Ordering::SeqCst)),
+                "irq at step {at}: downgrade skipped R1 but the CPU kept a stale R1 translation"
+            );
+        });
+    }
+}
