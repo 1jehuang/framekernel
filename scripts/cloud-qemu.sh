@@ -288,6 +288,9 @@ WRAP=(); [[ -n "${JOB_RUST:-}" ]] && WRAP=(scripts/cloud-rust-wrap.sh "$JOB_RUST
 # FORKRSS_N=30 ran at the default). Allowlist: SAMPLES, N, *_N, *_SAMPLES,
 # *_SIZES, *_BENCH, *_ITERS, *_RSS_MB, *_REPEATS. Passed as `env K=V` in front of
 # the job argv, so it works with any rk-job version already baked into a runner.
+# Full console of every job (incl. QEMU serial) is kept locally so
+# intermittent panics stay diagnosable even when the job writes no $JOB_OUT.
+mkdir -p "$ROOT/target/cloud-qemu/$JOB"; CONSOLE="$ROOT/target/cloud-qemu/$JOB/console.log"
 FWD=()
 while IFS= read -r k; do
   [[ "$k" =~ ^(SAMPLES|N|[A-Z][A-Z0-9_]*_(N|SAMPLES|SIZES|BENCH|ITERS|RSS_MB|REPEATS))$ ]] || continue
@@ -295,8 +298,8 @@ while IFS= read -r k; do
   FWD+=("$k=${!k}")
 done < <(compgen -e | sort)
 (( ${#FWD[@]} )) && { log "forwarding env: ${FWD[*]}"; WRAP=(env "${FWD[@]}" "${WRAP[@]}"); }
-"${RS[@]}" ubuntu@"$ip" RK_IMAGE="${RK_IMAGE:-rk-arch}" KANI_JOBS="${KANI_JOBS:-}" BIOS_FEATURES="${BIOS_FEATURES:-}" AWS_METAL_TYPE="${AWS_METAL_TYPE:-}" RELEASE="${RELEASE:-}" bash /usr/local/bin/rk-job "$JOB" "$SHA" "$DIRTY" "${WRAP[@]@Q}" "$@"
-rc=$?
+"${RS[@]}" ubuntu@"$ip" RK_IMAGE="${RK_IMAGE:-rk-arch}" KANI_JOBS="${KANI_JOBS:-}" BIOS_FEATURES="${BIOS_FEATURES:-}" AWS_METAL_TYPE="${AWS_METAL_TYPE:-}" RELEASE="${RELEASE:-}" bash /usr/local/bin/rk-job "$JOB" "$SHA" "$DIRTY" "${WRAP[@]@Q}" "$@" 2>&1 | tee "$CONSOLE"
+rc=${PIPESTATUS[0]}
 set -e
 # Mark the job finished for rk-prune.sh (also covers runners whose rk-job predates it).
 "${RS[@]}" ubuntu@"$ip" "test -d /srv/rk/jobs/$JOB/out && echo $rc > /srv/rk/jobs/$JOB/out/rc" || true
