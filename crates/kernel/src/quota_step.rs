@@ -379,6 +379,40 @@ pub proof fn lemma_fd_history(charged: u64, base: int, occ: Seq<bool>, ops: Seq<
     }
 }
 
+/// fork/exec copy: slot `i` of the child is occupied iff the parent's was
+/// and it is not closed by exec (`cloexec` shorter than the table = kept).
+pub open spec fn inherit_occ(occ: Seq<bool>, clo: Seq<bool>, exec: bool) -> Seq<bool> {
+    Seq::new(occ.len(), |i: int| occ[i] && !fd_drop_spec(exec, i < clo.len() && clo[i]))
+}
+
+pub open spec fn fd_drop_spec(exec: bool, cloexec: bool) -> bool {
+    exec && cloexec
+}
+
+/// What `try_inherit`/`from_slots_forced` charge after counting slots
+/// `0..k` through `fd_count_step`.
+pub open spec fn inherit_prefix(occ: Seq<bool>, clo: Seq<bool>, exec: bool, k: int) -> int {
+    occ_count(inherit_occ(occ, clo, exec).subrange(0, k))
+}
+
+/// One more slot counted: the charge for the first `k + 1` slots is the
+/// charge for `k` plus this slot's survival, and the full count is the
+/// child's occupied-slot count, so `charged == occupied` holds for the
+/// child of ANY table size (Kani `prove_try_inherit_*` bounds lifted).
+pub proof fn lemma_inherit_prefix(occ: Seq<bool>, clo: Seq<bool>, exec: bool, k: int)
+    requires 0 <= k < occ.len(),
+    ensures
+        inherit_prefix(occ, clo, exec, k + 1) == inherit_prefix(occ, clo, exec, k)
+            + if inherit_occ(occ, clo, exec)[k] { 1int } else { 0int },
+        inherit_prefix(occ, clo, exec, k) <= k,
+        inherit_prefix(occ, clo, exec, occ.len() as int) == occ_count(inherit_occ(occ, clo, exec)),
+{
+    let o = inherit_occ(occ, clo, exec);
+    assert(o.subrange(0, k + 1).drop_last() =~= o.subrange(0, k));
+    assert(o.subrange(0, occ.len() as int) =~= o);
+    lemma_occ_bounds(o.subrange(0, k));
+}
+
 } // verus!
 
 /// One `Txn::charge` step on one counter: charge `n` against `max` and add it
@@ -466,6 +500,29 @@ pub const fn fd_occupy_step(charged: u64, was: bool) -> (u64, u64) {
 ))]
 pub const fn fd_release_step(charged: u64) -> (u64, u64) {
     (charged - 1, 1)
+}
+
+/// `inherit_fd_table`: exec closes a CLOEXEC slot.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == fd_drop_spec(exec, cloexec),
+))]
+pub const fn fd_drop_on_exec(exec: bool, cloexec: bool) -> bool {
+    let drop = exec && cloexec;
+    drop
+}
+
+/// `try_inherit`/`from_slots_forced` counting loop: one slot of the copy,
+/// occupied iff `survives`. `n` counts at most the slots already seen.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires n < u64::MAX,
+    ensures r == n + if survives { 1u64 } else { 0u64 },
+))]
+pub const fn fd_count_step(n: u64, survives: bool) -> u64 {
+    if survives { n + 1 } else { n }
 }
 
 /// One charge attempt: `Some(used + n)` if it fits under `max`, else `None`
