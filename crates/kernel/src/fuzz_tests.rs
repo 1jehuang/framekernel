@@ -295,3 +295,59 @@ fn madvise_huge_unmapped_range_returns_enomem_without_spinning() {
     }
     assert!(t.elapsed() < std::time::Duration::from_secs(1));
 }
+
+/// Replay a `dispatch` fuzz input exactly as `fuzz_api::dispatch` does.
+fn replay_dispatch(data: &[u8]) {
+    let mut proc = ProcessContext::new(7, CowVfs::new(1 << 16));
+    let w = |c: &[u8], i: usize| u64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap());
+    for c in data.chunks_exact(56).take(64) {
+        let nr = w(c, 0) % 512;
+        if nr == 60 || nr == 231 {
+            continue;
+        }
+        let _ = proc.dispatch(SyscallArgs {
+            nr,
+            a1: w(c, 1),
+            a2: w(c, 2),
+            a3: w(c, 3),
+            a4: w(c, 4),
+            a5: w(c, 5),
+            a6: w(c, 6),
+        });
+    }
+}
+
+/// P3.1 regression (4 h seeded dispatch fuzz, timeout-466ebe4a): a shared
+/// read-only file fault that missed the cache at the frame limit called the
+/// reclaiming allocator with the cache spinlock held, and the sweep re-locked
+/// it: a self-deadlock (kernel hang) instead of reclaim or `-ENOMEM`/SIGBUS.
+#[test]
+fn regress_dispatch_shared_ro_reclaim_no_self_deadlock() {
+    replay_dispatch(include_bytes!(
+        "../fuzz/regressions/dispatch/timeout-466ebe4ab0846184a4a17af76588d42e1cf14e52"
+    ));
+}
+
+/// P3.1 regression (dispatch fuzz timeouts 61e111dd, 45631131): `mremap`
+/// of a huge unmapped range walked it page by page for seconds. Linux
+/// returns `-EFAULT` when the old range is not mapped.
+#[test]
+fn regress_mremap_unmapped_range_is_efault_not_a_page_walk() {
+    let mut proc = ProcessContext::new(7, CowVfs::new(4096));
+    let args = SyscallArgs {
+        nr: 25,
+        a1: 0x1000_0000,
+        a2: 1 << 40,
+        a3: 1 << 41,
+        a4: 1,
+        a5: 0,
+        a6: 0,
+    };
+    assert!(matches!(proc.dispatch(args), SyscallAction::Return(-14)));
+    for a in [
+        &include_bytes!("../fuzz/regressions/dispatch/timeout-61e111dd35dfe613143be5ea7bffcdc5fee9b1f1")[..],
+        &include_bytes!("../fuzz/regressions/dispatch/timeout-45631131a36ae1cc5e6c37c646e2bddcff64d0ed")[..],
+    ] {
+        replay_dispatch(a);
+    }
+}

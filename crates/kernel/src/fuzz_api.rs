@@ -86,7 +86,7 @@ pub fn dispatch(data: &[u8]) {
         if nr == 60 || nr == 231 {
             continue;
         }
-        let _ = proc.dispatch(SyscallArgs {
+        let action = proc.dispatch(SyscallArgs {
             nr,
             a1: w(c, 1),
             a2: w(c, 2),
@@ -95,5 +95,14 @@ pub fn dispatch(data: &[u8]) {
             a5: w(c, 5),
             a6: w(c, 6),
         });
+        // Every rejected input must surface as a real Linux errno: a value in
+        // the kernel's error window [-4095, -1] must be -1..=-133 (EPERM..
+        // EHWPOISON); internal codes (ERESTART*, 512+) must never leak.
+        if let hal::syscall::SyscallAction::Return(r) = action {
+            assert!(
+                !(-4095..=-134).contains(&r),
+                "syscall {nr} returned non-Linux errno {r}"
+            );
+        }
     }
 }

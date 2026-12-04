@@ -37,8 +37,12 @@ if [[ ${#traces[@]} -gt 0 ]]; then
 else
   echo "WARNING: no syscall traces; fuzzing unseeded"
 fi
-FUZZ_TIMEOUT=${FUZZ_TIMEOUT:-10} "$ROOT/scripts/fuzz.sh" "$SECS" dispatch
+# Keep going past findings so one hang does not end a 4 h campaign: every
+# crash/timeout is still written to artifacts/ and fails the job.
+FUZZ_EXTRA="-fork=${FUZZ_FORKS:-8} -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1" \
+  FUZZ_TIMEOUT=${FUZZ_TIMEOUT:-10} "$ROOT/scripts/fuzz.sh" "$SECS" dispatch
 rc=$?
+ls "$FUZZ/artifacts/dispatch" 2>/dev/null | grep -q . && rc=1
 # Coverage of the kernel sources over the final corpus.
 FUZZ_ROOT="${CARGO_FUZZ_ROOT:-${TMPDIR:-/tmp}/rk-cargo-fuzz}"
 export PATH="$FUZZ_ROOT/bin:$PATH"
@@ -52,6 +56,13 @@ if cargo +nightly fuzz coverage dispatch >/dev/null 2>&1; then
     > "${JOB_OUT:-.}/dispatch-coverage.txt" 2>&1
   tail -3 "${JOB_OUT:-.}/dispatch-coverage.txt"
   grep -E 'linux_abi|syscall|vfs\.rs' "${JOB_OUT:-.}/dispatch-coverage.txt" | head -20
+  # Per-function coverage of the syscall layer; the top uncovered handlers.
+  "$LLVM_BIN/llvm-cov" report "$BIN" -instr-profile=coverage/dispatch/coverage.profdata \
+    -show-functions $(ls "$ROOT"/crates/kernel/src/linux_abi.rs "$ROOT"/crates/kernel/src/linux_abi/*.rs) \
+    > "${JOB_OUT:-.}/dispatch-functions.txt" 2>&1
+  echo "== uncovered sys_* handlers (0 executed regions), largest first"
+  awk '$1 ~ /sys_/ && $3 == $2 {print $2, $1}' "${JOB_OUT:-.}/dispatch-functions.txt" \
+    | sort -rn | head -20 | tee "${JOB_OUT:-.}/dispatch-uncovered-top20.txt"
 else
   echo "coverage build failed"
 fi

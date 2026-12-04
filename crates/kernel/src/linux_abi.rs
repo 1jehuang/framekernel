@@ -3169,6 +3169,23 @@ impl ProcessContext {
         if old_len == 0 || !uaccess::is_valid_user_range(old, old_len as usize) {
             return -EINVAL;
         }
+        // Linux: the old range must be mapped (one VMA there; contiguous
+        // VMAs here) or it is -EFAULT. Without this a huge unmapped range
+        // walked page by page below (a fuzz-found multi-second hang).
+        let end = old + old_len;
+        let mut cur = old;
+        while cur < end {
+            match self
+                .vmas
+                .iter()
+                .filter(|v| v.start <= cur && cur < v.end)
+                .map(|v| v.end)
+                .max()
+            {
+                Some(e) => cur = e,
+                None => return -EFAULT,
+            }
+        }
         if new_len <= old_len {
             if new_len < old_len {
                 let r = self.sys_munmap(old + new_len, old_len - new_len);
@@ -6275,6 +6292,17 @@ fn alloc_frame_reclaim() -> Result<mm::PhysFrame, mm::ChargeErr> {
     })
 }
 
+/// [`alloc_frame_reclaim`] for callers already holding the cache lock:
+/// sweeps through `cache` instead of re-locking the (non-reentrant) spinlock.
+fn alloc_frame_reclaim_locked(
+    cache: &mut SharedRoPages,
+) -> Result<mm::PhysFrame, mm::ChargeErr> {
+    mm::alloc_frame_charged().or_else(|_| {
+        sweep_shared_ro_locked(cache);
+        mm::alloc_frame_charged()
+    })
+}
+
 /// Frames held by the cross-tenant shared read-only page cache.
 pub fn shared_ro_frames() -> usize {
     SHARED_RO_PAGES.lock().len()
@@ -6800,7 +6828,9 @@ fn resolve_fault(
                     p += PAGE_SIZE;
                     continue;
                 } else {
-                    let frame = match alloc_frame_reclaim() {
+                    // The cache lock is held: reclaim through the guard
+                    // (re-locking it here self-deadlocked at memory.max).
+                    let frame = match alloc_frame_reclaim_locked(&mut cache) {
                         Ok(f) => f,
                         Err(e) => return (false, memcg_fault(e)),
                     };
