@@ -384,14 +384,39 @@ pub(crate) fn cpu_slot() -> usize {
     self_index().min(MAX_CPUS - 1)
 }
 
+/// Reverse map APIC id -> CPU index + 1 (0 = not registered here), for
+/// APIC ids below [`SLOT_OF_APIC_LEN`]. Makes [`self_index`] one load on the
+/// hot path (every CR3 switch calls it twice) instead of an `O(ncpus)` scan of
+/// [`APIC_ID`]. Written once per CPU in [`register_cpu`].
+const SLOT_OF_APIC_LEN: usize = 1024;
+static SLOT_OF_APIC: [AtomicU32; SLOT_OF_APIC_LEN] =
+    [const { AtomicU32::new(0) }; SLOT_OF_APIC_LEN];
+
+/// Index of the CPU whose APIC id is `id`: one reverse-map load when `id` is
+/// small and registered, else `scan(id)` (x2APIC ids beyond the table, or
+/// before registration). Agrees with the scan because [`register_cpu`]
+/// writes both maps for the same (index, id).
+#[inline]
+fn index_of_apic(id: u32, rev: &[AtomicU32], scan: impl FnOnce(u32) -> usize) -> usize {
+    match rev.get(id as usize).map(|e| e.load(Ordering::Acquire)) {
+        Some(v) if v != 0 => v as usize - 1,
+        _ => scan(id),
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+#[cold]
+fn scan_apic(id: u32) -> usize {
+    let n = NCPUS.load(Ordering::Acquire) as usize;
+    (0..n)
+        .find(|&c| APIC_ID[c].load(Ordering::Acquire) == id)
+        .unwrap_or(0)
+}
+
 fn self_index() -> usize {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        let id = hw::current_apic_id();
-        let n = NCPUS.load(Ordering::Acquire) as usize;
-        (0..n)
-            .find(|&c| APIC_ID[c].load(Ordering::Acquire) == id)
-            .unwrap_or(0)
+        index_of_apic(hw::current_apic_id(), &SLOT_OF_APIC, scan_apic)
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     0
@@ -434,7 +459,13 @@ pub fn register_cpu(index: usize, base: u64) {
     }
     LAPIC.store(base, Ordering::Relaxed);
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    APIC_ID[index].store(hw::current_apic_id(), Ordering::Release);
+    {
+        let id = hw::current_apic_id();
+        APIC_ID[index].store(id, Ordering::Release);
+        if let Some(e) = SLOT_OF_APIC.get(id as usize) {
+            e.store(index as u32 + 1, Ordering::Release);
+        }
+    }
     NCPUS.fetch_max(index as u32 + 1, Ordering::AcqRel);
     ONLINE[index].store(true, Ordering::SeqCst);
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -728,9 +759,9 @@ pub fn pinned_usercopy<R>(f: impl FnOnce() -> R) -> R {
 
 // Flush selection (`FlushCaps`, `FlushOp`, `plan_*`, `canonical`): Verus-verified
 // in `tlb_plan`, re-exported here unchanged.
-pub use crate::tlb_plan::*;
 #[cfg(any(test, kani))]
 use crate::tlb_plan::canonical;
+pub use crate::tlb_plan::*;
 
 /// The ops of [`plan_local_dual`] that actually run: an op equal to the
 /// first (both `Invlpg(va)` without PCIDs) is dropped, and a full flush
@@ -2055,5 +2086,40 @@ mod range_flush_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod self_index_tests {
+    use super::*;
+
+    #[test]
+    fn self_index_hot_path_does_not_scan() {
+        let rev: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+        rev[5].store(3 + 1, Ordering::Release);
+        let mut scans = 0;
+        assert_eq!(
+            index_of_apic(5, &rev, |_| {
+                scans += 1;
+                9
+            }),
+            3
+        );
+        assert_eq!(scans, 0, "registered APIC id must not scan APIC_ID");
+        assert_eq!(
+            index_of_apic(6, &rev, |_| {
+                scans += 1;
+                2
+            }),
+            2
+        );
+        assert_eq!(
+            index_of_apic(4000, &rev, |_| {
+                scans += 1;
+                7
+            }),
+            7
+        );
+        assert_eq!(scans, 2, "unregistered or large ids fall back to the scan");
     }
 }
