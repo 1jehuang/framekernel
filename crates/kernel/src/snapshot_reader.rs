@@ -9,6 +9,9 @@
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+// Kernel builds are no_std; the Verus root is a std crate (prelude Vec).
+#[cfg(not(verus_keep_ghost))]
+use alloc::vec::Vec;
 
 /// Why a read failed (mapped to `snapshot_image::ImageError`).
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
