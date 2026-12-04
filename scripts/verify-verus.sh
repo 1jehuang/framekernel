@@ -155,6 +155,8 @@ MUTANTS=(
   "crates/hal/verus/ivrs_parse.rs|crates/hal/src/ivrs_parse.rs|    if start <= end && h.range_count < MAX_RANGES {|    if h.range_count < MAX_RANGES {|IVRS records an inverted DeviceID range"
   "crates/hal/verus/ivrs_parse.rs|crates/hal/src/ivrs_parse.rs|size != 0 && size - 1 <= u64::MAX - base {|size != 0 {|IVMD limit overflows"
   "crates/hal/verus/ivrs_parse.rs|crates/hal/src/ivrs_parse.rs|                if devs.start <= devs.end {|                if true {|IVMD records an inverted DeviceID range"
+  "crates/hal/verus/lapic_plan.rs|crates/hal/src/lapic_plan.rs|(Access::Mmio(base as usize + 0x310), hi as u64)|(Access::Mmio(base as usize + 0x300), hi as u64)|xAPIC IPI triggers before the destination is written"
+  "crates/hal/verus/lapic_plan.rs|crates/hal/src/lapic_plan.rs|(Access::Msr(0x830), v)], 1)|(Access::Msr(0x830), v)], 2)|x2APIC IPI sent twice"
   "crates/hal/verus/debugreg.rs|crates/hal/src/debugreg.rs|(1 << 13);|(1 << 12);|DR7 with GD (general detect) armed reported as disarmed"
   "crates/hal/verus/debugreg.rs|crates/hal/src/debugreg.rs|    dr7 \& DR7_ENABLE_MASK == 0|    dr7 \& DR7_ENABLE_MASK \& 0x0f == 0|DR7 with G2/G3 or L2/L3 armed reported as disarmed"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    !was_present |    was_present |frame released after an unacknowledged TLB shootdown"
