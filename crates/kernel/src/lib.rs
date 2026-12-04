@@ -31,6 +31,7 @@ pub(crate) mod reach;
 pub mod reclock;
 pub mod rng;
 pub mod runq;
+pub mod cpu_acct;
 pub mod sched;
 mod scripted;
 pub mod sidedoor;
