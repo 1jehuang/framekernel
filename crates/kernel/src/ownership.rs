@@ -22,6 +22,18 @@ pub fn may_reach(caller: Owner, target: Owner) -> bool {
     caller.ns == 0 || target.ns == caller.ns || target.parent == caller.pid
 }
 
+/// May `caller` reach zombie `pid` whose parent is `parent`? A zombie's
+/// namespace is taken from its live parent (`parent_ns`); an orphan's is
+/// unknown, so only namespace 0 or the parent itself reaches it (fail
+/// closed). Production: `kill`'s zombie path in `linux_abi::tasks`.
+#[inline]
+pub fn may_reach_zombie(caller: Owner, pid: i64, parent: i64, parent_ns: Option<u64>) -> bool {
+    match parent_ns {
+        Some(ns) => may_reach(caller, Owner { pid, ns, parent }),
+        None => caller.ns == 0 || parent == caller.pid,
+    }
+}
+
 /// Fork/exec fd inheritance over a copied table: on `exec`, every
 /// `O_CLOEXEC` slot is closed and its flag cleared; `keep` runs once for
 /// every entry that stays open (e.g. to take a pipe writer reference).
@@ -235,6 +247,11 @@ mod tests {
         assert!(!may_reach(a, root));
         assert!(may_reach(a, a_child));
         assert!(!may_reach(b, a_child));
+        // Zombies: another tenant's are invisible, orphans only to ns 0.
+        assert!(!may_reach_zombie(b, 13, 10, Some(5)));
+        assert!(may_reach_zombie(a, 13, 10, Some(5)));
+        assert!(!may_reach_zombie(b, 13, 99, None));
+        assert!(may_reach_zombie(root, 13, 99, None));
     }
 
     #[test]
@@ -274,6 +291,21 @@ mod kani_proofs {
         if t.ns == 0 && t.parent != c.pid {
             assert!(!may_reach(c, t));
         }
+    }
+
+    /// Proof: a tenant never reaches another tenant's zombie or an orphan
+    /// it did not parent (`kill(pid, 0)` cannot probe across tenants).
+    #[kani::proof]
+    fn prove_zombie_reach_same_tenant_or_child() {
+        let c = Owner {
+            pid: kani::any(),
+            ns: kani::any(),
+            parent: kani::any(),
+        };
+        let (pid, parent): (i64, i64) = (kani::any(), kani::any());
+        let pns: Option<u64> = kani::any();
+        kani::assume(c.ns != 0 && parent != c.pid);
+        assert_eq!(may_reach_zombie(c, pid, parent, pns), pns == Some(c.ns));
     }
 
     /// Proof (P1.3): after exec no `O_CLOEXEC` fd survives and no flag is

@@ -1704,7 +1704,17 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
         }
     }
     let Some(p) = s.parked.get(&pid) else {
-        let zombie = s.zombies.iter().any(|z| z.1 == pid);
+        // P1.3: a zombie is reachable only like a live process; its
+        // namespace is its (live) parent's, and an orphan's is unknown, so
+        // only namespace 0 sees it. Another tenant's zombie is ESRCH, not 0.
+        let us = crate::ownership::Owner {
+            pid: cur.pid,
+            ns: cur.task.ns,
+            parent: cur.task.parent,
+        };
+        let zombie = s.zombies.iter().any(|z| {
+            z.1 == pid && crate::ownership::may_reach_zombie(us, pid, z.0, task_ns(&s, z.0))
+        });
         return Some(if zombie { 0 } else { -crate::proc::ESRCH });
     };
     // P1.3: another tenant's processes do not exist for this caller.
