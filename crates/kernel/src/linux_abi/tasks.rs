@@ -2137,16 +2137,22 @@ fn shm_span(v: &Vma, lo: u64, hi: u64) -> Option<(u64, u64)> {
 
 /// Unmap pages `[lo, hi)` of `obj` from every address space that maps it
 /// (the caller's and every parked task's), so each refaults to the
-/// object's current frame.
+/// object's current frame. `false`: some space could not unshare a lazily
+/// shared page table (out of memory) and may still map those pages; the
+/// caller must not free or replace them.
+#[must_use]
 pub(super) fn shm_zap(
     cur: &ProcessContext,
     obj: &alloc::sync::Arc<super::shm_anon::ShmObject>,
     lo: u64,
     hi: u64,
-) {
+) -> bool {
+    let failed = core::cell::Cell::new(false);
     let zap = |v: &Vma| {
         if let Some((va, n)) = shm_span(v, lo, hi) {
-            paging::unmap_owned_range(va, n, mm::dealloc_frame);
+            if paging::try_unmap_owned_range(va, n, mm::dealloc_frame).is_err() {
+                failed.set(true);
+            }
         }
     };
     let mut seen: Vec<u64> = Vec::new();
@@ -2209,6 +2215,7 @@ pub(super) fn shm_zap(
         }
         s = SCHED.lock();
     }
+    !failed.get()
 }
 
 /// A shrinking truncate of a file with shared mappings (Linux
@@ -2219,6 +2226,9 @@ pub(super) fn shm_truncate_mappers(
     obj: &alloc::sync::Arc<super::shm_anon::ShmObject>,
     first: u64,
 ) {
-    shm_zap(cur, obj, first, u64::MAX);
-    obj.truncate_from(first);
+    // A mapper that could not drop the pages still maps them: keep them in
+    // the object (no SIGBUS past EOF there, but no freed frame mapped).
+    if shm_zap(cur, obj, first, u64::MAX) {
+        obj.truncate_from(first);
+    }
 }

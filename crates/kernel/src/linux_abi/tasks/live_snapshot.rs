@@ -74,8 +74,11 @@ fn snapshot_shm<'a>(procs: impl Iterator<Item = &'a mut ProcessContext>) -> Opti
 /// Write-protect every mapping of the anonymous shared objects of `procs`
 /// in every address space that maps them (`all`), so a later write copies
 /// rather than changing frames a snapshot holds. Done (and flushed) before
-/// `snapshot_shm` takes references.
-fn protect_shm(cur: &ProcessContext, all: &[&ProcessContext]) {
+/// `snapshot_shm` takes references. `false`: out of memory unsharing a
+/// lazily shared page table, so some mapping may still be writable.
+#[must_use]
+fn protect_shm(cur: &ProcessContext, all: &[&ProcessContext]) -> bool {
+    let mut ok = true;
     let mut objs: Vec<ShmArc> = Vec::new();
     for p in core::iter::once(cur).chain(all.iter().copied()) {
         for o in p.mm().vmas.iter().filter_map(|v| v.shm.as_ref()) {
@@ -88,23 +91,35 @@ fn protect_shm(cur: &ProcessContext, all: &[&ProcessContext]) {
         let procs = core::iter::once(cur).chain(all.iter().copied());
         in_each_mapper(procs, o, |v| {
             let ro = PageFlags(v.flags.0 & !paging::FLAG_WRITABLE);
-            paging::protect_range(v.start, (v.end - v.start) / PAGE_SIZE, ro, |_, _| {});
+            let n = (v.end - v.start) / PAGE_SIZE;
+            if paging::try_protect_range(v.start, n, ro, |_, _| {}).is_err() {
+                ok = false;
+            }
         });
     }
+    ok
 }
 
 /// Drop every `MAP_SHARED` leaf from the address space `pml4` (a frozen
 /// clone): thawed clones fault shared pages through their own objects.
-fn strip_shm(p: &ProcessContext, pml4: u64) {
+/// `false`: out of memory unsharing a page table of the clone.
+#[must_use]
+fn strip_shm(p: &ProcessContext, pml4: u64) -> bool {
     if !p.has_shm() {
-        return;
+        return true;
     }
+    let mut ok = true;
     let active = paging::active_pml4();
     paging::switch_pml4(pml4);
     for v in p.mm().vmas.iter().filter(|v| v.shm.is_some()) {
-        paging::unmap_owned_range(v.start, (v.end - v.start) / PAGE_SIZE, mm::dealloc_frame);
+        let n = (v.end - v.start) / PAGE_SIZE;
+        if paging::try_unmap_owned_range(v.start, n, mm::dealloc_frame).is_err() {
+            ok = false;
+            break;
+        }
     }
     paging::switch_pml4(active);
+    ok
 }
 
 /// Take file `MAP_SHARED` objects out of a template (`proc` index `pi`).
@@ -265,7 +280,10 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
     let any_shm = cur.has_shm() || order.iter().any(|p| s.parked[p].proc.has_shm());
     if any_shm {
         let others: Vec<&ProcessContext> = s.parked.values().map(|p| &p.proc).collect();
-        protect_shm(cur, &others);
+        // Leaves already made read-only just refault writable: harmless.
+        if !protect_shm(cur, &others) {
+            return SyscallAction::Return(-ENOMEM);
+        }
     }
     let mut snaps = SNAPSHOTS.lock();
     if snaps.len() >= MAX_SNAPSHOTS {
@@ -289,7 +307,14 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             .iter()
             .position(|&x| x == p.proc.task.parent)
             .expect("tree order");
-        strip_shm(&p.proc, m4);
+        if !strip_shm(&p.proc, m4) {
+            let _ = paging::destroy_user_pml4(m4);
+            for m in members {
+                let _ = paging::destroy_user_pml4(m.pml4);
+            }
+            let _ = paging::destroy_user_pml4(pml4);
+            return SyscallAction::Return(-ENOMEM);
+        }
         members.push(Member {
             proc: capture(&p.proc, 0),
             regs: p.regs,
@@ -299,7 +324,13 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
         index.push(*pid);
     }
     drop(s);
-    strip_shm(cur, pml4);
+    if !strip_shm(cur, pml4) {
+        for m in members {
+            let _ = paging::destroy_user_pml4(m.pml4);
+        }
+        let _ = paging::destroy_user_pml4(pml4);
+        return SyscallAction::Return(-ENOMEM);
+    }
     cur.flush_wbuf();
     let mut tmpl = capture(cur, 0);
     let mut file_shm = Vec::new();

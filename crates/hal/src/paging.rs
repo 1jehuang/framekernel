@@ -754,13 +754,7 @@ mod x86_64 {
     /// chunk of up to 512 present leaves (per-page shootdowns for <= 8, one
     /// full flush otherwise). Private frames go to `free` only after every CPU
     /// acknowledged; on a failed shootdown they are leaked, never reused.
-    pub fn unmap_owned_range(start: u64, pages: u64, free: impl FnMut(PhysFrame)) {
-        if try_unmap_owned_range(start, pages, free).is_err() {
-            pt_share_hw::SWALLOWED.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// `unmap_owned_range`, failing with `-ENOMEM` (nothing unmapped) when
+    /// The unmap of `pages` pages, failing with `-ENOMEM` (nothing unmapped) when
     /// unsharing a lazily shared boundary table cannot get its <= 6 frames.
     pub fn try_unmap_owned_range(
         start: u64,
@@ -903,21 +897,10 @@ mod x86_64 {
 
     /// Rewrite the protection of every present leaf in `pages` pages from
     /// `start` in place (frame and `FLAG_SHARED` kept), batching invalidation
-    /// like `unmap_owned_range`. A shared leaf that `flags` would make writable
+    /// like `try_unmap_owned_range`. A shared leaf that `flags` would make writable
     /// is unmapped instead and handed to `break_share` after every CPU acked,
     /// so a cross-tenant cache frame is never writable.
-    pub fn protect_range(
-        start: u64,
-        pages: u64,
-        flags: PageFlags,
-        break_share: impl FnMut(u64, mm::SharedFrame),
-    ) {
-        if try_protect_range(start, pages, flags, break_share).is_err() {
-            pt_share_hw::SWALLOWED.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// `protect_range`, failing with `-ENOMEM` (no page changed) when
+    /// The protect, failing with `-ENOMEM` (no page changed) when
     /// unsharing the lazily shared tables of the range cannot get frames.
     pub fn try_protect_range(
         start: u64,
@@ -1567,6 +1550,14 @@ mod x86_64 {
     pub(super) struct Hardware;
     impl ForkMemory for Hardware {
         fn alloc_zero(&mut self) -> Result<u64, &'static str> {
+            let inj = pt_share_hw::INJECT_FAIL.load(Ordering::Acquire);
+            if inj != 0
+                && pt_share_hw::INJECT_FAIL
+                    .compare_exchange(inj, inj - 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return Err("OOM (injected) cloning address space");
+            }
             // Charged (K-e): fork's page-table frames belong to the child.
             let f = mm::alloc_frame_charged().map_err(|e| match e {
                 mm::ChargeErr::OverLimit => "memory.max exceeded cloning address space",
@@ -1677,9 +1668,9 @@ mod x86_64 {
         static ROOT_LOCKS: [SpinLock<()>; LOCKS] = [const { SpinLock::new(()) }; LOCKS];
         /// Tables a shootdown never acknowledged (leaked, never reused).
         pub(in super::super) static LEAKED: AtomicU64 = AtomicU64::new(0);
-        /// Unshare ENOMEMs dropped by a caller that cannot report them
-        /// (`unmap_owned_range`, `protect_range`): pages left as they were.
-        pub(in super::super) static SWALLOWED: AtomicU64 = AtomicU64::new(0);
+        /// Boot self-test fault injection: fail the next N page-table frame
+        /// allocations (`paging::inject_pt_alloc_failures`).
+        pub(in super::super) static INJECT_FAIL: AtomicU64 = AtomicU64::new(0);
         const PENDING: usize = 16;
         static RETIRE: SpinLock<([(u64, usize); PENDING], usize)> =
             SpinLock::new(([(0, 0); PENDING], 0));
@@ -2295,18 +2286,20 @@ pub fn unmap_owned_4k(vaddr: u64) -> Option<PhysFrame> {
     unmap_4k(vaddr)
 }
 
-/// Unmap a page range with batched TLB invalidation; private frames are passed
-/// to `free` only after every CPU acknowledged.
-pub fn unmap_owned_range(start: u64, pages: u64, mut free: impl FnMut(PhysFrame)) {
+/// Boot self-test fault injection: the next `n` page-table frame
+/// allocations (fork, pt_share unshare) fail as if out of memory.
+#[doc(hidden)]
+pub fn inject_pt_alloc_failures(n: u64) {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    x86_64::unmap_owned_range(start, pages, &mut free);
+    x86_64::pt_share_hw::INJECT_FAIL.store(n, core::sync::atomic::Ordering::Release);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
-    let _ = (start, pages, &mut free);
+    let _ = n;
 }
 
-/// `unmap_owned_range` that reports `-ENOMEM` (nothing unmapped) when a
-/// lazily shared page table on the range boundary cannot be unshared:
-/// at most 6 page-table frames, charged to the caller's cgroup.
+/// Unmap a page range with batched TLB invalidation; private frames go to
+/// `free` only after every CPU acknowledged. `-ENOMEM` (nothing unmapped)
+/// when a lazily shared page table on the range boundary cannot be
+/// unshared: at most 6 page-table frames, charged to the caller's cgroup.
 pub fn try_unmap_owned_range(
     start: u64,
     pages: u64,
@@ -2321,7 +2314,10 @@ pub fn try_unmap_owned_range(
     }
 }
 
-/// `protect_range` that reports `-ENOMEM` (no page changed) when the lazily
+/// Change the protection of present leaves in a page range with batched TLB
+/// invalidation. Shared leaves made writable are unmapped and passed to
+/// `break_share(vaddr, frame)` after every CPU acknowledged. `-ENOMEM` (no
+/// page changed) when the lazily
 /// shared page tables of the range cannot be unshared (one charged frame
 /// per shared table met).
 pub fn try_protect_range(
@@ -2349,21 +2345,6 @@ pub fn move_range(old: u64, new: u64, pages: u64) -> Result<(), &'static str> {
         let _ = (old, new, pages);
         Err("page tables are unavailable on hosted targets")
     }
-}
-
-/// Change the protection of present leaves in a page range with batched TLB
-/// invalidation. Shared leaves made writable are unmapped and passed to
-/// `break_share(vaddr, frame)` after every CPU acknowledged.
-pub fn protect_range(
-    start: u64,
-    pages: u64,
-    flags: PageFlags,
-    mut break_share: impl FnMut(u64, crate::mm::SharedFrame),
-) {
-    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    x86_64::protect_range(start, pages, flags, &mut break_share);
-    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
-    let _ = (start, pages, flags, &mut break_share);
 }
 
 /// Release an inactive user address space: private leaves, tables and root.

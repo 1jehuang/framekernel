@@ -3263,7 +3263,9 @@ impl ProcessContext {
         // PROT_NONE: present leaves become non-present `USER_NONE` leaves that
         // keep their frame (data survives a later mprotect back), so every
         // user access and usercopy faults.
-        paging::protect_range(
+        // ENOMEM (unsharing lazily shared page tables): no leaf and no VMA
+        // changed.
+        if let Err(e) = paging::try_protect_range(
             start,
             (end - start) / PAGE_SIZE,
             if prot == 0 {
@@ -3281,7 +3283,9 @@ impl ProcessContext {
                     }
                 }
             },
-        );
+        ) {
+            return e;
+        }
         // Split the VMAs straddling the edges; the pieces inside take the
         // new protection (O(log n) to find them).
         self.mm()
@@ -3386,7 +3390,11 @@ impl ProcessContext {
         let Some(pages) = len.checked_add(PAGE_SIZE - 1).map(|n| n / PAGE_SIZE) else {
             return -EINVAL;
         };
-        paging::unmap_owned_range(addr, pages, mm::dealloc_frame);
+        // ENOMEM (unsharing a lazily shared boundary page table): nothing
+        // unmapped and the VMAs kept, so the range stays fully mapped.
+        if let Err(e) = paging::try_unmap_owned_range(addr, pages, mm::dealloc_frame) {
+            return e;
+        }
         self.drop_vmas(addr, addr + pages * PAGE_SIZE);
         0
     }
@@ -3501,7 +3509,11 @@ impl ProcessContext {
             if let Some(v) = self.mm().vmas.find(p) {
                 let run_end = v.end.min(end);
                 if advice == MADV_DONTNEED {
-                    paging::unmap_owned_range(p, (run_end - p) / PAGE_SIZE, mm::dealloc_frame);
+                    if let Err(e) =
+                        paging::try_unmap_owned_range(p, (run_end - p) / PAGE_SIZE, mm::dealloc_frame)
+                    {
+                        return e;
+                    }
                 }
                 p = run_end;
                 continue;
@@ -7142,7 +7154,13 @@ fn resolve_fault(
             // `shm_zap` walks every mapper's VMAs, this one's included: the
             // non-reentrant mm guard must be released first (it deadlocked).
             drop(mm);
-            tasks::shm_zap(proc, &shm, index, index + 1);
+            if !tasks::shm_zap(proc, &shm, index, index + 1) {
+                // Out of memory unsharing a mapper's page table: that
+                // mapper still maps the old frame (its PTE keeps the ref,
+                // so nothing is freed under it). Fail rather than map a
+                // copy it would not see.
+                return (false, Fault::Failed);
+            }
             // Re-take it for the refault: another mapper's concurrent zap
             // must not run between picking the frame and mapping it (that
             // left a stale frame mapped and its shared ref leaked).

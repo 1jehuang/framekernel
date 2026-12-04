@@ -1701,6 +1701,35 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             0xDEAD_BEEF_CAFE_BABE,
             "M9a: child write leaked into parent PML4!"
         );
+        // K-b3: munmap of a lazily shared range fails cleanly on OOM. Fork
+        // again (the tables are shared), inject a page-table allocation
+        // failure, and require -ENOMEM with the page still mapped and
+        // intact; then the retry succeeds and unmaps.
+        let pml4_fork2 = hal::paging::clone_user_pml4(pml4_a).expect("K-b3: second fork");
+        hal::paging::switch_pml4(pml4_fork2);
+        hal::paging::inject_pt_alloc_failures(64);
+        let r = hal::paging::try_unmap_owned_range(test_va, 1, |_| {});
+        hal::paging::inject_pt_alloc_failures(0);
+        assert_eq!(r, Err(-12), "K-b3: munmap under OOM must fail with ENOMEM");
+        let mut kb3 = [0u8; 8];
+        hal::uaccess::copy_from_user(test_va, &mut kb3).expect("K-b3: page kept after ENOMEM");
+        assert_eq!(u64::from_le_bytes(kb3), 0xDEAD_BEEF_CAFE_BABE);
+        let r = hal::paging::try_protect_range(
+            test_va,
+            1,
+            hal::paging::PageFlags::USER_RO,
+            |_, _| {},
+        );
+        assert!(r.is_ok(), "K-b3: protect after injection cleared");
+        hal::paging::try_unmap_owned_range(test_va, 1, hal::mm::dealloc_frame)
+            .expect("K-b3: munmap retry");
+        assert_eq!(hal::paging::translate(test_va), None, "K-b3: retry unmapped");
+        hal::paging::switch_pml4(pml4_a);
+        let mut kb3p = [0u8; 8];
+        hal::uaccess::copy_from_user(test_va, &mut kb3p).expect("K-b3: parent intact");
+        assert_eq!(u64::from_le_bytes(kb3p), 0xDEAD_BEEF_CAFE_BABE);
+        kprintln!("[rust-kernel] K-b3 ok: munmap/mprotect of a shared table: ENOMEM leaves it mapped, retry succeeds");
+
         hal::paging::switch_pml4(kernel_pml4);
         kprintln!(
             "[rust-kernel] M9a ok: fork clone_user_pml4 isolation verified ({:#x} -> {:#x})",
