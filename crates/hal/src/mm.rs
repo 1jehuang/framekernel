@@ -703,9 +703,8 @@ impl FrameAllocator {
                 }
             }
         }
-        if self.recycled_count > 0 {
-            self.recycled_count -= 1;
-            let addr = self.recycled[self.recycled_count];
+        // Verified (Verus, FA-1): issues a recycled frame exactly once.
+        if let Some(addr) = crate::frame_stack::pop(&self.recycled, &mut self.recycled_count) {
             self.allocated_frames += 1;
             return Some(PhysFrame::from_raw(addr));
         }
@@ -842,7 +841,7 @@ impl FrameAllocator {
             let index = (index / PAGE_SIZE) as usize;
             return index / 64 < bm.len() && bm[index / 64] & (1 << (index % 64)) == 0;
         }
-        !self.recycled[..self.recycled_count].contains(&addr)
+        !crate::frame_stack::contains(&self.recycled, self.recycled_count, addr)
     }
 
     /// Free `frame`; on success its DMA/user exclusion tags are cleared
@@ -902,10 +901,8 @@ impl FrameAllocator {
             self.allocated_frames -= 1;
             return true;
         }
-        for i in 0..self.recycled_count {
-            if self.recycled[i] == frame.addr {
-                return false;
-            }
+        if crate::frame_stack::contains(&self.recycled, self.recycled_count, frame.addr) {
+            return false;
         }
         let Some(region) = (0..self.region_count)
             .find(|&i| self.region_starts[i] <= frame.addr && frame.addr < self.regions[i].start)
@@ -928,8 +925,11 @@ impl FrameAllocator {
             self.unreclaimed_frames += 1;
             return false;
         }
-        self.recycled[self.recycled_count] = frame.addr;
-        self.recycled_count += 1;
+        // Verified (Verus, FA-1): refuses a double free; never holds a
+        // frame twice.
+        if !crate::frame_stack::push(&mut self.recycled, &mut self.recycled_count, frame.addr) {
+            return false;
+        }
         self.allocated_frames -= 1;
         true
     }

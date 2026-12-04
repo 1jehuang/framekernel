@@ -106,7 +106,7 @@ Kani proofs are **bounded** (`kani::unwind(N)`, small state). Verus proofs are
 
 | # | Invariant | Status | Evidence | Gap |
 | --- | --- | --- | --- | --- |
-| FA-1 | No double allocation / double free | **Proved (bitmap path, in place)**; model for the rest | `frame_bitmap::{take_free, release}` called by `FrameAllocator::{alloc_frame, dealloc_frame}` (any bitmap length, 2 mutants). Model: `frame_spec` (4738582). | Model only for the `recycled` stack and `alloc_contiguous` paths of `FrameAllocator`; locking (`SpinLock` exclusivity) assumed |
+| FA-1 | No double allocation / double free | **Proved (bitmap + recycled stack, in place)** | `frame_bitmap::{take_free, release}` and `frame_stack::{push, pop, contains}` called by `FrameAllocator::{alloc_frame, dealloc_frame}` (Verus, any size/history). Model: `frame_spec` (4738582). | `alloc_contiguous` bump path and `coalesce_into_bump` swap-remove still model-only; `SpinLock` exclusivity assumed |
 | FA-2 | Frame zeroed before exposure | Partial (model) | `frame_spec` (4738582) | Model of a proof; does not yet cover `mm::scrub_before_exposure` callers (Kani H6 covers them bounded) |
 | FA-3 | Freed only after unmap and TLB ack | Partial (model) | `frame_spec` (4738582) | Model of a proof; does not yet cover `tlb::shootdown` ack path or `paging::unmap_4k` -> `dealloc_frame` ordering |
 | FA-4 | SharedFrame refcount conservation | Partial: `step` proved in place | `shared_refs::step` (Verus, any count: Inc/Dec move exactly one, no revival, no wrap, `Free` iff last ref). Model: `frame_spec`. | `RefTable` (probing, backward-shift delete) still `verifier::external`, Kani-bounded only; `mm::shared_inc/shared_dec` callers not covered |
