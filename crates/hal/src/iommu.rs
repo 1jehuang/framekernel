@@ -53,10 +53,12 @@ pub const fn context_entry(slpt: u64, did: u16, aw: u8) -> (u64, u64) {
 }
 
 /// AMD-Vi device table entry bits (AMD IOMMU spec, DTE quadword 0).
-pub const DTE_V: u64 = 1 << 0;
-pub const DTE_TV: u64 = 1 << 1;
-pub const DTE_IR: u64 = 1 << 61;
-pub const DTE_IW: u64 = 1 << 62;
+pub use plan::{DTE_IR, DTE_IW, DTE_TV, DTE_V};
+
+/// Pure decision/publication plans, Verus-verified (root
+/// `crates/hal/verus/iommu_plan.rs`).
+#[path = "iommu_plan.rs"]
+pub mod plan;
 /// DTE Mode field (paging levels), bits 11:9.
 const DTE_MODE_SHIFT: u32 = 9;
 
@@ -64,7 +66,7 @@ const DTE_MODE_SHIFT: u32 = 9;
 /// IR=IW=0, so every DMA from the DeviceID is denied.
 #[inline]
 pub const fn amd_blocked_dte() -> u64 {
-    DTE_V | DTE_TV
+    plan::DTE_BLOCKED
 }
 
 /// Translating AMD-Vi DTE quadword 0 for a domain rooted at `root` with
@@ -85,7 +87,7 @@ pub const fn amd_dte(root: u64, levels: u8) -> u64 {
 #[inline]
 pub const fn decode_amd_dte(q0: u64, q1: u64) -> Option<(u64, u8, u16)> {
     let mode = ((q0 >> DTE_MODE_SHIFT) & 7) as u8;
-    if q0 & DTE_V == 0 || q0 & DTE_TV == 0 || mode == 0 || q0 & (DTE_IR | DTE_IW) == 0 {
+    if !plan::dte_translates(q0) {
         return None;
     }
     Some((q0 & PTE_ADDR_MASK, mode, (q1 & 0xffff) as u16))
@@ -638,20 +640,15 @@ pub(crate) fn admit(
     phase_failed: bool,
     require: bool,
 ) -> Result<bool, &'static str> {
-    if phase_failed {
-        return Err(
+    match plan::admit_plan(phase_active, phase_failed, require) {
+        Some(t) => Ok(t),
+        None if phase_failed => Err(
             "IOMMU: DMAR advertised but remapping failed to initialize; refusing bus mastering (fail-closed)",
-        );
-    }
-    if phase_active {
-        return Ok(true);
-    }
-    if require {
-        return Err(
+        ),
+        None => Err(
             "IOMMU: no DMAR/IVRS on this host (fail-closed; opt out only with RK_REQUIRE_IOMMU=0); refusing bus mastering",
-        );
+        ),
     }
-    Ok(false)
 }
 
 /// Parse the `RK_REQUIRE_IOMMU` build switch: only the exact value `0`
@@ -1181,16 +1178,25 @@ mod hw {
             return;
         };
         let e = u.dt + off;
-        mem_w64(e + 24, 0);
+        // Block, fill quadwords 3..1, publish quadword 0 last (proved:
+        // `plan::amd_dte_publish`, `prove_amd_dte_publish_never_half_translates`).
         let q2 = if u.irt == 0 {
             0
         } else {
             amd_dte_intr(u.irt, AMD_IRT_LEN_LOG2)
         };
-        mem_w64(e + 16, q2);
-        mem_w64(e + 8, did as u64);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        mem_w64(e, q0);
+        let steps = plan::amd_dte_publish(q0, did, q2);
+        let mut i = 0;
+        while i < steps.len() {
+            if i == steps.len() - 1 {
+                core::sync::atomic::fence(Ordering::SeqCst);
+            }
+            mem_w64(e + steps[i].0, steps[i].1);
+            if i == 0 {
+                core::sync::atomic::fence(Ordering::SeqCst);
+            }
+            i += 1;
+        }
     }
 
     fn amd_submit(u: &AmdUnit, cmd: [u32; 4]) -> Result<(), &'static str> {
@@ -1448,15 +1454,11 @@ mod hw {
             .and_then(|_| amd_sync(&unit));
         if let Err(e) = pub_res {
             dte_write(&unit, sid, amd_blocked_dte(), 0);
-            if amd_inv_dte(&unit, sid)
+            let rollback_ok = amd_inv_dte(&unit, sid)
                 .and_then(|_| amd_inv_dom(&unit, did))
                 .and_then(|_| amd_sync(&unit))
-                .is_err()
-            {
-                st.phase = Phase::Failed;
-                return Err(e);
-            }
-            st.space.destroy_domain(&dom);
+                .is_ok();
+            end_failed_attach(st, &dom, rollback_ok);
             return Err(e);
         }
         st.attached[slot] = Some(Attached { sid, unit: ui, dom });
@@ -1527,6 +1529,16 @@ mod hw {
         }
     }
 
+    /// Failed attach (proved decision: `plan::attach_end`): destroy the
+    /// unpublished domain only if the rollback invalidation completed;
+    /// otherwise keep its grants and stop all DMA (`Phase::Failed`).
+    fn end_failed_attach(st: &mut State, dom: &Domain, rollback_ok: bool) {
+        match plan::attach_end(false, rollback_ok) {
+            plan::AttachEnd::Destroyed => st.space.destroy_domain(dom),
+            plan::AttachEnd::Poison | plan::AttachEnd::Attached => st.phase = Phase::Failed,
+        }
+    }
+
     fn find(st: &State, sid: u16) -> Option<Attached> {
         st.attached.iter().flatten().find(|a| a.sid == sid).copied()
     }
@@ -1576,15 +1588,13 @@ mod hw {
                 // Fail closed: unpublish the context entry and invalidate
                 // before releasing grants. If that cannot complete, hardware
                 // state is unknown: stop all bus mastering.
+                let mut rollback_ok = true;
                 if let Some((ctx, devfn)) = published {
                     st.space.mem.write(ctx, devfn * 2, 0);
                     st.space.mem.write(ctx, devfn * 2 + 1, 0);
-                    if flush(&unit).is_err() {
-                        st.phase = Phase::Failed;
-                        return Err(e);
-                    }
+                    rollback_ok = flush(&unit).is_ok();
                 }
-                st.space.destroy_domain(&dom);
+                end_failed_attach(&mut st, &dom, rollback_ok);
                 return Err(e);
             }
         }
@@ -1636,11 +1646,10 @@ mod hw {
 
     pub(super) fn map(dev: &PciDevice, frame: u64, write: bool) -> Result<(), &'static str> {
         let mut st = STATE.lock();
-        if st.phase == Phase::Failed {
-            return Err("IOMMU: fail-closed");
-        }
-        if st.phase != Phase::Active {
-            return Ok(());
+        match plan::dma_gate(st.phase == Phase::Active, st.phase == Phase::Failed) {
+            None => return Err("IOMMU: fail-closed"),
+            Some(false) => return Ok(()),
+            Some(true) => {}
         }
         let a = find(&st, source_id(dev.bus, dev.dev, dev.func))
             .ok_or("IOMMU: DMA map for unattached device")?;
@@ -1653,10 +1662,13 @@ mod hw {
         if let Err(e) = flush_attached(&st, &a) {
             // Invalidation state unknown: clear the PTE again so the caller's
             // `maps()` check sees it gone only if a retry flush succeeds.
-            if st.space.clear(&a.dom, frame) && flush_attached(&st, &a).is_ok() {
-                st.space.release(&a.dom, frame);
-            } else {
-                st.phase = Phase::Failed;
+            let cleared = st.space.clear(&a.dom, frame);
+            let reflush_ok = cleared && flush_attached(&st, &a).is_ok();
+            match plan::map_flush_end(cleared, reflush_ok) {
+                plan::FlushEnd::Release => {
+                    st.space.release(&a.dom, frame);
+                }
+                plan::FlushEnd::Poison => st.phase = Phase::Failed,
             }
             return Err(e);
         }
@@ -2626,5 +2638,60 @@ mod proofs {
             }
             j += 1;
         }
+    }
+
+    /// @proves_module:iommu
+    /// IO-1 AMD-Vi DTE publication (production `plan::amd_dte_publish`, the
+    /// store sequence `hw::dte_write` executes): starting from any old DTE,
+    /// after every store but the last the hardware decode denies all DMA,
+    /// and after the last it translates exactly `(root, levels, did)`. A
+    /// blocked rollback (`amd_blocked_dte`) denies DMA after every store.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn prove_amd_dte_publish_never_half_translates() {
+        let mut dte: [u64; 4] = kani::any();
+        let root: u64 = kani::any::<u64>() & PTE_ADDR_MASK;
+        let levels: u8 = kani::any_where(|l: &u8| *l >= 1 && *l <= 6);
+        let did: u16 = kani::any();
+        let block: bool = kani::any();
+        let q0 = if block {
+            amd_blocked_dte()
+        } else {
+            amd_dte(root, levels)
+        };
+        let steps = plan::amd_dte_publish(q0, did, kani::any());
+        let mut i = 0;
+        while i < steps.len() {
+            let (off, v) = steps[i];
+            assert!(off % 8 == 0 && off < 32);
+            dte[(off / 8) as usize] = v;
+            let view = decode_amd_dte(dte[0], dte[1]);
+            if i + 1 < steps.len() || block {
+                assert!(view.is_none());
+            } else {
+                assert!(view == Some((root, levels, did)));
+            }
+            i += 1;
+        }
+    }
+
+    /// @proves_module:iommu
+    /// Flush failure => no-DMA: the decisions the hw shell takes after a
+    /// failed invalidation release grants only after a completed retry and
+    /// otherwise poison; a poisoned (Failed) IOMMU refuses every attach and
+    /// every DMA map.
+    #[kani::proof]
+    fn prove_flush_failure_enters_no_dma() {
+        let (a, b, c): (bool, bool, bool) = kani::any();
+        if plan::map_flush_end(a, b) == plan::FlushEnd::Release {
+            assert!(a && b);
+        }
+        match plan::attach_end(false, a) {
+            plan::AttachEnd::Destroyed => assert!(a),
+            plan::AttachEnd::Poison => assert!(!a),
+            plan::AttachEnd::Attached => unreachable!(),
+        }
+        assert!(plan::dma_gate(c, true).is_none());
+        assert!(admit(c, true, b).is_err());
     }
 }
