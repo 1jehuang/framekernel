@@ -15,6 +15,9 @@ pub mod shuttle_world;
 pub mod kernel_freeze;
 pub mod kernel_futex;
 pub mod kernel_idle_kick;
+/// `runq.rs` calls `crate::cpu_acct::charge_step` (Verus items are cfg-gated).
+#[path = "../../kernel/src/cpu_acct.rs"]
+pub mod cpu_acct;
 pub mod kernel_runq;
 pub mod kernel_sigmail;
 
