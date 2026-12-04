@@ -20,6 +20,8 @@ import re
 import sys
 
 SAMPLE = re.compile(r"\[bench-sample\] (\S+) i=\d+ cyc=(\d+)")
+# Per-call microbench samples (stat_bench.c), pooled as kcyc rows `stat_KIND_kcyc`.
+STAT = re.compile(r"\[stat-bench\] (\S+) sample=\d+ cyc_per_call=(\d+)")
 
 
 def q(v, p):
@@ -41,6 +43,9 @@ def load(out, tag):
                 m = SAMPLE.search(line)
                 if m:
                     per[m.group(1)].append(int(m.group(2)) / 1e6)
+                m = STAT.search(line)
+                if m:
+                    per[f"stat_{m.group(1)}_kcyc"].append(int(m.group(2)) / 1e3)
         for k, v in per.items():
             rounds[k].append(v)
     return rounds

@@ -74,6 +74,7 @@ for l in sys.stdin:
   ex=' '.join(re.findall(r'(?:idle~|switches|preempts)=\S+',l))
   print(f'   {m[1]:<24} med/min/max/user/sys/fault', ' '.join(f'{int(x)/1e6:.1f}' for x in m.groups()[2:]),'Mcyc',ex)"
   grep -a '\[getpid-bench\] summary' "$log" | sed 's/^.*\[getpid-bench\]/   getpid_raw/'
+  grep -a '\[stat-bench\] summary' "$log" | sed 's/^.*\[stat-bench\] summary/   stat/'
   # Frame-leak gate: workloads must return every frame between repeats
   # (fe532dd leaked ~908 frames per root execve). cargo build/test write
   # target/ into a VFS fork dropped after each repeat; the mmapped outputs'

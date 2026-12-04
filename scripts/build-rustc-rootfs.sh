@@ -174,6 +174,12 @@ mkdir -p "$STAGE/workspace/acceptance.d"
 printf '%s\n' /workspace /bin/getpid_bench "${GETPID_ITERS:-200000}" "${GETPID_SAMPLES:-15}" \
   > "$STAGE/workspace/acceptance.d/30-getpid.run"
 : > "$STAGE/workspace/acceptance.d/30-getpid.once"
+# Path stat bench (stat_bench.c: statx/newfstatat file, dir, ENOENT; resolve
+# cost A/B). Always staged and run once (.once: it samples internally).
+gcc -O2 -Wall -Werror -static "$ROOT/crates/usertest/stat_bench.c" -o "$STAGE/bin/stat_bench"
+printf '%s\n' /workspace /bin/stat_bench "${STATB_ITERS:-20000}" "${STATB_SAMPLES:-15}" \
+  > "$STAGE/workspace/acceptance.d/31-statx.run"
+: > "$STAGE/workspace/acceptance.d/31-statx.once"
 # RSS-scaled fork bench (fork_rss.c, FORKRSS_BENCH=1 4-way flag): ONE static
 # binary run once per platform (.once: rk runs it like snap_bench; .raw: the
 # baseline runners run it once and pass its FORKRSS lines through tagged).
