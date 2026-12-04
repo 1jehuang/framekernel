@@ -18,3 +18,10 @@ import RkProofs.RustCost
 #print axioms RkProofs.RustCost.bills_only_running
 #print axioms RkProofs.RustCost.charge_implements_step
 #print axioms RkProofs.RustCost.billing_facts_pinned
+#print axioms RkProofs.Kernel.rk_kernel_isolation
+#print axioms FormLang.RustSnapshot.snapshot_noninterference
+#print axioms FormLang.RustSnapshot.fork_child_reseeded
+#print axioms FormLang.RustSnapshot.freeze_restore_clock
+#print axioms FormLang.RustSnapshot.restore_child_reseeded
+#print axioms FormLang.RustSnapshot.snapshot_facts_pinned
+#print axioms FormLang.RustIsolation.noninterference

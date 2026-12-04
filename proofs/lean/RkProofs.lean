@@ -5,6 +5,7 @@ import RkProofs.RustHalLink
 import RkProofs.RustTenancyLink
 import RkProofs.RustAddrSpace
 import RkProofs.EndToEnd
+import RkProofs.Kernel
 import RkProofs.RustBilling
 import RkProofs.RustPtCross
 import RkProofs.RustCheckSpec
