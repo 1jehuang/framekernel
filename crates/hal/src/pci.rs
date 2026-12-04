@@ -51,14 +51,11 @@ pub(crate) trait ConfigSpace {
 }
 
 /// Mechanism #1 CONFIG_ADDRESS: enable bit, bus/dev/func, dword-aligned offset.
-#[inline]
-pub(crate) const fn config_address(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    0x8000_0000
-        | ((bus as u32) << 16)
-        | (((dev & 0x1F) as u32) << 11)
-        | (((func & 0x7) as u32) << 8)
-        | ((offset as u32) & 0xFC)
-}
+/// Verus-proved well formed and injective (root `crates/hal/verus/pci_cfg.rs`).
+#[path = "pci_cfg.rs"]
+mod cfg_addr;
+#[allow(unused_imports)] // used by the port-I/O backend and Kani `proofs`
+pub(crate) use cfg_addr::config_address;
 
 /// Set Memory Space + Bus Master in the command register, nothing else.
 pub(crate) fn enable_bus_master_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) {

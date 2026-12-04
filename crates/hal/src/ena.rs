@@ -78,9 +78,6 @@ pub const FEATURE_MAX_QUEUES_EXT: u8 = 7;
 pub const FEATURE_AENQ_CONFIG: u8 = 26;
 pub const FEATURE_HOST_ATTR_CONFIG: u8 = 28;
 
-/// Admin queue geometry (64-byte entries).
-pub const ADMIN_ENTRY_SIZE: usize = 64;
-
 /// Diagnostics for bring-up on real hardware: the last failed admin command as
 /// `opcode << 24 | status << 16 | feature_id << 8`, and the device's
 /// `supported_features` bitmap from DEVICE_ATTRIBUTES.
@@ -132,23 +129,20 @@ pub fn last_admin_failure() -> Option<(u8, u8, u8)> {
 pub fn supported_features() -> u32 {
     DEV_SUPPORTED_FEATURES.load(core::sync::atomic::Ordering::Relaxed)
 }
-pub const ADMIN_QUEUE_DEPTH: u16 = 32;
 pub const AENQ_DEPTH: u16 = 16;
 
-/// I/O ring depth (power of 2, free-running u16 counters are masked with depth-1).
-/// 256 = Linux's ENA_MIN_RING_SIZE: smaller IO rings are untested by AWS's own
-/// driver and are the leading suspect for c8a.metal's CREATE_SQ status 6.
-pub const ENA_RING_DEPTH: usize = 256;
-/// Per-descriptor packet buffer size. MTU is forced to 1500 so frames fit one buffer.
-pub const BUF_SIZE: usize = 2048;
-pub const ENA_MTU: u32 = 1500;
-const BUFS_PER_FRAME: usize = 4096 / BUF_SIZE;
-const BUF_FRAMES: usize = ENA_RING_DEPTH / BUFS_PER_FRAME;
+// Ring/doorbell geometry: Verus-proved for every counter and offset
+// (root `crates/hal/verus/ena_slots.rs`).
+#[path = "ena_slots.rs"]
+mod slots;
+pub use slots::{
+    ADMIN_ENTRY_SIZE, ADMIN_QUEUE_DEPTH, BUF_SIZE, ENA_DOORBELL_WINDOW, ENA_RING_DEPTH,
+    RX_CDESC_SIZE, RX_DESC_SIZE, TX_CDESC_SIZE, TX_DESC_SIZE, admin_slot_offset,
+    doorbell_offset_admitted, io_slot_offset,
+};
+use slots::{BUF_FRAMES, BUFS_PER_FRAME};
 
-pub const TX_DESC_SIZE: usize = 16;
-pub const TX_CDESC_SIZE: usize = 8;
-pub const RX_DESC_SIZE: usize = 16;
-pub const RX_CDESC_SIZE: usize = 16;
+pub const ENA_MTU: u32 = 1500;
 
 const DIRECTION_TX: u8 = 1;
 const DIRECTION_RX: u8 = 2;
@@ -744,29 +738,6 @@ pub fn probe(dev: &PciDevice) -> Option<EnaInfo> {
         controller_version: ctrl_ver,
         caps,
     })
-}
-
-/// Byte offset of admin slot `counter` inside its 4 KiB AQ/ACQ frame.
-/// Always 64-byte aligned with `off + 64 <= 4096` (proved below).
-#[inline]
-pub const fn admin_slot_offset(counter: u16) -> usize {
-    ((counter as usize) & (ADMIN_QUEUE_DEPTH as usize - 1)) * ADMIN_ENTRY_SIZE
-}
-
-/// Size of the BAR0 window the HAL will write I/O doorbells into.
-pub const ENA_DOORBELL_WINDOW: usize = 0x4000;
-
-/// Admission for a device-reported doorbell register offset: 4-byte aligned, inside the
-/// doorbell window and not one of the control registers below `0x1000`.
-#[inline]
-pub const fn doorbell_offset_admitted(offset: usize) -> bool {
-    offset.is_multiple_of(4) && offset >= 0x1000 && offset <= ENA_DOORBELL_WINDOW - 4
-}
-
-/// Byte offset of I/O ring slot `counter` for `entry` sized descriptors (`depth` entries).
-#[inline]
-pub const fn io_slot_offset(counter: u16, entry: usize) -> usize {
-    ((counter as usize) & (ENA_RING_DEPTH - 1)) * entry
 }
 
 #[inline]

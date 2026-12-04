@@ -51,40 +51,14 @@ pub fn probe_controller(dev: &PciDevice) -> Option<NvmeInfo> {
     }
 }
 
-/// NVMe queue depth used by the HAL driver (entries per queue).
-pub const NVME_QUEUE_DEPTH: u16 = 16;
-/// BAR0 window the HAL will write doorbells into. Device-reported CAP.DSTRD
-/// values that would place a used doorbell outside it are rejected at init.
-pub const NVME_DOORBELL_WINDOW: u64 = 0x4000;
-
-/// BAR0 offset of the SQ-tail (`completion == false`) or CQ-head doorbell of
-/// `qid` for doorbell stride `dstrd`, or `None` if `dstrd` is not a valid
-/// 4-bit CAP field or the register would leave `NVME_DOORBELL_WINDOW`.
-#[inline]
-pub const fn nvme_doorbell_offset(qid: u16, completion: bool, dstrd: u64) -> Option<u64> {
-    if dstrd > 15 {
-        return None;
-    }
-    let idx = 2 * qid as u64 + completion as u64;
-    let off = 0x1000 + idx * (4u64 << dstrd);
-    if off + 4 <= NVME_DOORBELL_WINDOW {
-        Some(off)
-    } else {
-        None
-    }
-}
-
-/// Byte offset of SQ slot `tail` (64-byte entries) inside the owned 4 KiB SQ frame.
-#[inline]
-pub const fn nvme_sq_slot_offset(tail: u16) -> usize {
-    (tail % NVME_QUEUE_DEPTH) as usize * 64
-}
-
-/// Byte offset of CQ slot `head` (16-byte entries) inside the owned 4 KiB CQ frame.
-#[inline]
-pub const fn nvme_cq_slot_offset(head: u16) -> usize {
-    (head % NVME_QUEUE_DEPTH) as usize * 16
-}
+// Doorbell/slot/PRP geometry: Verus-proved for every input
+// (root `crates/hal/verus/nvme_plan.rs`).
+#[path = "nvme_plan.rs"]
+mod plan;
+pub use plan::{
+    NVME_DOORBELL_WINDOW, NVME_QUEUE_DEPTH, Prp2, PrpPlan, nvme_cq_slot_offset,
+    nvme_doorbell_offset, nvme_prp_plan, nvme_sq_slot_offset,
+};
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod driver {
@@ -845,44 +819,6 @@ mod layout_tests {
         assert!(!nvme_prps_granted(0x5000, 0x7000, &[0x7008], g));
         assert!(!nvme_prps_granted(0x5000, 0x7000, &[0], g));
     }
-}
-
-/// PRP2 field of a multi-page read over the pre-mapped bounce frames.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Prp2 {
-    /// One page: PRP2 unused.
-    None,
-    /// Two pages: PRP2 is bounce frame `.0`.
-    Direct(usize),
-    /// More: PRP2 is the PRP-list frame holding bounce frames `1..=n`.
-    List(usize),
-}
-
-/// Plan for `read_pages`: PRP1 is always bounce frame 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PrpPlan {
-    pub prp2: Prp2,
-    /// 0-based 512-byte block count (CDW12 NLB, 16 bits).
-    pub nlb: u16,
-}
-
-/// Bounce-frame layout for a `pages`-page read with `bulk_len` mapped frames.
-/// `None` if the request is empty, exceeds the mapped frames, or would not fit
-/// one 4 KiB PRP list / the 16-bit NLB field.
-#[inline]
-pub const fn nvme_prp_plan(pages: usize, bulk_len: usize) -> Option<PrpPlan> {
-    if pages == 0 || pages > bulk_len || pages > 512 {
-        return None;
-    }
-    let prp2 = match pages {
-        1 => Prp2::None,
-        2 => Prp2::Direct(1),
-        n => Prp2::List(n - 1),
-    };
-    Some(PrpPlan {
-        prp2,
-        nlb: (pages * 8 - 1) as u16,
-    })
 }
 
 /// Data-path DMA capability gate: every physical page an NVMe command lets
