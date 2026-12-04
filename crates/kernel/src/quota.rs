@@ -182,6 +182,13 @@ impl TaskLedger {
     }
 }
 
+/// Atomics for the path-included lock-free core (Loom swaps these).
+mod ledger_sync {
+    pub use core::sync::atomic::{AtomicU64, Ordering};
+}
+#[path = "obj_ledger.rs"]
+mod obj_ledger;
+
 /// A tenant's open kernel objects (Linux `file-nr` / `fs.file-max`): pipes,
 /// eventfds, sockets. Lock-free so any CPU can charge. Every object holds a
 /// [`KObj`] token for its lifetime, so the charge is released exactly once
@@ -223,35 +230,28 @@ impl ObjLedger {
     /// Raw limited charge for holders that track their own count (the fd
     /// table): pair every `Ok` with exactly one [`Self::sub`].
     pub(crate) fn try_add(&self, n: u64) -> Result<(), QuotaErr> {
-        use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
-        let max = self.max.load(Relaxed);
-        let mut cur = self.used.load(Acquire);
-        loop {
-            let next = match crate::quota_step::charge_step(cur, n, max) {
-                Some(v) => v,
-                _ => return Err(QuotaErr::OverLimit),
-            };
-            match self.used.compare_exchange_weak(cur, next, AcqRel, Acquire) {
-                Ok(_) => return Ok(()),
-                Err(now) => cur = now,
-            }
+        let max = self.max.load(core::sync::atomic::Ordering::Relaxed);
+        if obj_ledger::try_add_at(&self.used, max, n) {
+            Ok(())
+        } else {
+            Err(QuotaErr::OverLimit)
         }
     }
 
     /// Raw forced charge (thaw of already-charged objects).
     pub(crate) fn add_forced(&self, n: u64) {
-        self.used.fetch_add(n, core::sync::atomic::Ordering::AcqRel);
+        obj_ledger::add_forced_at(&self.used, n);
     }
 
     /// Release a raw charge.
     pub(crate) fn sub(&self, n: u64) {
-        self.used.fetch_sub(n, core::sync::atomic::Ordering::AcqRel);
+        obj_ledger::sub_at(&self.used, n);
     }
 
     /// Charge without the limit check: re-creating objects that were already
     /// charged when first made (snapshot thaw copies), so they stay counted.
     pub fn charge_forced(&'static self, n: u64) -> KObj {
-        self.used.fetch_add(n, core::sync::atomic::Ordering::AcqRel);
+        obj_ledger::add_forced_at(&self.used, n);
         KObj { l: self, n }
     }
 }
@@ -264,9 +264,7 @@ pub struct KObj {
 
 impl Drop for KObj {
     fn drop(&mut self) {
-        self.l
-            .used
-            .fetch_sub(self.n, core::sync::atomic::Ordering::AcqRel);
+        obj_ledger::sub_at(&self.l.used, self.n);
     }
 }
 

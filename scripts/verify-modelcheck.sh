@@ -13,6 +13,8 @@
 #                    should_panic so the checker keeps proving the fix matters)
 #   shuttle_tlb kpti raw entry/exit-stub CR3 loads (gs:[48]/[56], no
 #                    note_cr3): rootset stays sound (no violation)
+#   kernel_objledger kernel/src/obj_ledger.rs ObjLedger CAS: no charge past max,
+#                    no lost update (load/store mutant caught)
 #   shuttle_cow_timeout CoW break after an unacknowledged shootdown
 #                    (tlb::stale_possible re-flush); mutation loses writes
 #

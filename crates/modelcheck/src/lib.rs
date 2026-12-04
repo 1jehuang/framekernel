@@ -20,6 +20,10 @@ pub mod kernel_idle_kick;
 pub mod cpu_acct;
 pub mod kernel_runq;
 pub mod kernel_sigmail;
+/// `obj_ledger.rs` commits `crate::quota_step::charge_step` per CAS.
+#[path = "../../kernel/src/quota_step.rs"]
+pub mod quota_step;
+pub mod kernel_objledger;
 
 extern crate alloc;
 
