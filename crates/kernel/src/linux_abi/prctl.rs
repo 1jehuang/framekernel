@@ -26,6 +26,11 @@ pub const PR_SET_THP_DISABLE: u64 = 41;
 pub const PR_GET_THP_DISABLE: u64 = 42;
 pub const PR_CAP_AMBIENT: u64 = 47;
 pub const PR_SET_VMA: u64 = 0x5356_4d41;
+pub const PR_GET_TIMING: u64 = 13;
+pub const PR_SET_TIMING: u64 = 14;
+pub const PR_GET_TSC: u64 = 25;
+pub const PR_TASK_PERF_EVENTS_DISABLE: u64 = 31;
+pub const PR_TASK_PERF_EVENTS_ENABLE: u64 = 32;
 
 /// Per-process prctl state. `comm` is the 16-byte TASK_COMM_LEN name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +95,9 @@ pub enum Op {
     WriteName(u64),
     /// Write this `int` to the user pointer, then return 0.
     WriteInt(u64, i32),
+    /// PR_SET_VMA_ANON_NAME: name pointer (0 clears; else read, EFAULT),
+    /// then `start` must be page aligned (EINVAL). Naming is advisory.
+    SetVmaName { start: u64, name: u64 },
 }
 
 /// Decode and apply `prctl(option, a2, a3, a4, a5)` to `st`.
@@ -168,8 +176,20 @@ pub fn prctl(st: &mut PrctlState, option: u64, a2: u64, a3: u64, a4: u64, a5: u6
         }
         // Ambient capability ops: nothing is raised; reads report 0.
         PR_CAP_AMBIENT => Op::Ret(0),
-        // Anonymous VMA naming is advisory (glibc ignores failure).
-        PR_SET_VMA => Op::Ret(0),
+        // Anonymous VMA naming is advisory (glibc ignores failure), but the
+        // argument checks match prctl_set_vma: only PR_SET_VMA_ANON_NAME (0).
+        PR_SET_VMA if a2 != 0 => Op::Ret(-EINVAL),
+        PR_SET_VMA => Op::SetVmaName {
+            start: a3,
+            name: a5,
+        },
+        // Linux only supports statistical timing (PR_TIMING_STATISTICAL).
+        PR_GET_TIMING => Op::Ret(0),
+        PR_SET_TIMING => Op::Ret(if a2 == 0 { 0 } else { -EINVAL }),
+        // RDTSC is always enabled (PR_TSC_ENABLE).
+        PR_GET_TSC => Op::WriteInt(a2, 1),
+        // No perf events exist, so there are none to toggle.
+        PR_TASK_PERF_EVENTS_DISABLE | PR_TASK_PERF_EVENTS_ENABLE => Op::Ret(0),
         _ => Op::Ret(-EINVAL),
     }
 }
@@ -246,6 +266,23 @@ mod tests {
         assert_eq!(prctl(&mut st, PR_SET_DUMPABLE, 0, 0, 0, 0), Op::Ret(0));
         assert_eq!(prctl(&mut st, PR_GET_DUMPABLE, 0, 0, 0, 0), Op::Ret(0));
         assert_eq!(prctl(&mut st, 0x7f_ffff, 0, 0, 0, 0), Op::Ret(-EINVAL));
-        assert_eq!(prctl(&mut st, PR_SET_VMA, 0, 0, 0, 0), Op::Ret(0));
+        assert_eq!(
+            prctl(&mut st, PR_SET_VMA, 0, 0x1000, 0, 0),
+            Op::SetVmaName {
+                start: 0x1000,
+                name: 0
+            }
+        );
+        assert_eq!(prctl(&mut st, PR_SET_VMA, 2, 0, 0, 0), Op::Ret(-EINVAL));
+        assert_eq!(prctl(&mut st, PR_GET_TIMING, 9, 1, 2, 3), Op::Ret(0));
+        assert_eq!(prctl(&mut st, PR_SET_TIMING, 1, 0, 0, 0), Op::Ret(-EINVAL));
+        assert_eq!(
+            prctl(&mut st, PR_GET_TSC, 0x10, 0, 0, 0),
+            Op::WriteInt(0x10, 1)
+        );
+        assert_eq!(
+            prctl(&mut st, PR_TASK_PERF_EVENTS_DISABLE, 5, 0, 0, 0),
+            Op::Ret(0)
+        );
     }
 }

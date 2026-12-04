@@ -587,3 +587,90 @@ mod kani_proofs {
         assert_ne!(abstract_key(ns1, na), inode_key(id));
     }
 }
+
+impl ProcessContext {
+    /// `setsockopt` on an AF_UNIX socket: only `SOL_SOCKET` exists (unix
+    /// sockets have no protocol-level `setsockopt`, so Linux answers
+    /// `EOPNOTSUPP`); the generic options are accepted with no effect.
+    pub(super) fn sys_local_setsockopt(
+        &mut self,
+        level: u64,
+        name: u64,
+        val: u64,
+        len: u64,
+    ) -> i64 {
+        if level as u32 != 1 {
+            return -EOPNOTSUPP;
+        }
+        let len = len as u32 as i32;
+        if len < 4 {
+            return -EINVAL;
+        }
+        let need = match name {
+            // SO_LINGER (struct linger), SO_RCVTIMEO/SO_SNDTIMEO (timeval).
+            13 => 8,
+            20 | 21 => 16,
+            // SO_REUSEADDR, SO_KEEPALIVE, SO_SNDBUF, SO_RCVBUF, SO_BROADCAST,
+            // SO_OOBINLINE, SO_PASSCRED, SO_REUSEPORT, SO_PRIORITY.
+            2 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 16 => 4,
+            _ => return -92,
+        };
+        if len < need {
+            return -EINVAL;
+        }
+        let mut b = [0u8; 16];
+        match self.copy_in(val, &mut b[..need as usize]) {
+            Ok(()) => 0,
+            Err(e) => e,
+        }
+    }
+
+    /// `getsockopt` on an AF_UNIX socket (see [`Self::sys_local_setsockopt`]).
+    pub(super) fn sys_local_getsockopt(
+        &mut self,
+        fd: usize,
+        level: u64,
+        name: u64,
+        val: u64,
+        len_ptr: u64,
+    ) -> i64 {
+        if level as u32 != 1 {
+            return -EOPNOTSUPP;
+        }
+        let stream = match self.fds.get(fd) {
+            Some(Some(FdEntry::Local(s))) => s.stream,
+            _ => return -EBADF,
+        };
+        let mut lb = [0u8; 4];
+        if let Err(e) = self.copy_in(len_ptr, &mut lb) {
+            return e;
+        }
+        let avail = i32::from_le_bytes(lb);
+        if avail < 0 {
+            return -EINVAL;
+        }
+        let v: i32 = match name {
+            3 => {
+                if stream {
+                    1
+                } else {
+                    2
+                }
+            } // SO_TYPE
+            4 | 6 | 9 | 10 | 12 | 15 | 16 | 2 => 0,
+            7 | 8 => 212_992, // SO_SNDBUF/SO_RCVBUF
+            38 => 0,          // SO_PROTOCOL
+            39 => 1,          // SO_DOMAIN
+            _ => return -92,
+        };
+        let n = (avail as usize).min(4);
+        if n != 0 {
+            if let Err(e) = self.copy_out(val, &v.to_le_bytes()[..n]) {
+                return e;
+            }
+        }
+        self.copy_out(len_ptr, &(n as i32).to_le_bytes())
+            .map(|()| 0)
+            .unwrap_or_else(|e| e)
+    }
+}

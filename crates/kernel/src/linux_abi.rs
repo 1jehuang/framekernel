@@ -764,6 +764,23 @@ enum FdEntry {
     Reset,
 }
 
+/// Whether two fd entries share one open file description (dup/fork).
+fn same_description(a: &FdEntry, b: &FdEntry) -> bool {
+    use FdEntry as E;
+    match (a, b) {
+        (E::Local(x), E::Local(y)) => Arc::ptr_eq(&x.link, &y.link),
+        (E::ConsoleOut, E::ConsoleOut) | (E::Reset, E::Reset) => true,
+        (E::File { offset: x, .. }, E::File { offset: y, .. }) => Arc::ptr_eq(&x.0, &y.0),
+        (E::PipeRead(x), E::PipeRead(y)) => Arc::ptr_eq(&x.0, &y.0),
+        (E::PipeWrite(x), E::PipeWrite(y)) => Arc::ptr_eq(x, y),
+        (E::Epoll(x), E::Epoll(y)) => Arc::ptr_eq(x, y),
+        (E::EventFd(x), E::EventFd(y)) => Arc::ptr_eq(x, y),
+        (E::SignalFd(x), E::SignalFd(y)) => Arc::ptr_eq(x, y),
+        (E::Socket(x), E::Socket(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
 /// VMA protection for `PROT_NONE`: no present bit, so no fault path maps it.
 const PROT_NONE_FLAGS: PageFlags = PageFlags(0);
 
@@ -1981,6 +1998,14 @@ impl ProcessContext {
             SYS_STATX => self.sys_statx(args.a1 as i64, args.a2, args.a3, args.a5),
             SYS_LINK => self.sys_link(args.a1, args.a2, false),
             SYS_SYMLINK => self.sys_symlinkat(args.a1, AT_FDCWD, args.a2),
+            // FIONCLEX / FIOCLEX: valid on every open fd (do_vfs_ioctl).
+            SYS_IOCTL
+                if matches!(args.a2 as u32, 0x5450 | 0x5451)
+                    && matches!(self.fds.get(args.a1 as usize), Some(Some(_))) =>
+            {
+                self.fd_cloexec[args.a1 as usize] = args.a2 as u32 == 0x5451;
+                0
+            }
             SYS_IOCTL => self.sys_ioctl(args.a1 as usize, args.a2, args.a3),
             SYS_PREAD64 => self.sys_pread64(args.a1 as usize, args.a2, args.a3, args.a4),
             SYS_PWRITE64 => self.sys_pwrite64(args.a1 as usize, args.a2, args.a3, args.a4),
@@ -2057,6 +2082,18 @@ impl ProcessContext {
             SYS_SHUTDOWN => self.sys_shutdown(args.a1 as usize, args.a2),
             SYS_GETSOCKNAME => self.sys_getname(args.a1 as usize, args.a2, args.a3, false),
             SYS_GETPEERNAME => self.sys_getname(args.a1 as usize, args.a2, args.a3, true),
+            SYS_SETSOCKOPT | SYS_GETSOCKOPT
+                if matches!(
+                    self.fds.get(args.a1 as usize),
+                    Some(Some(FdEntry::Local(_)))
+                ) =>
+            {
+                if args.nr == SYS_SETSOCKOPT {
+                    self.sys_local_setsockopt(args.a2, args.a3, args.a4, args.a5)
+                } else {
+                    self.sys_local_getsockopt(args.a1 as usize, args.a2, args.a3, args.a4, args.a5)
+                }
+            }
             SYS_SETSOCKOPT => {
                 self.sys_setsockopt(args.a1 as usize, args.a2, args.a3, args.a4, args.a5)
             }
@@ -2885,6 +2922,14 @@ impl ProcessContext {
         const MAP_FIXED: u64 = 0x10;
         const PROT_WRITE: u64 = 0x2;
         const PROT_EXEC: u64 = 0x4;
+        // x86 sys_mmap checks the offset alignment, then ksys_mmap_pgoff
+        // looks the fd up (EBADF) before do_mmap validates len/prot/flags.
+        if off % PAGE_SIZE == 0
+            && flags & MAP_ANONYMOUS == 0
+            && (fd < 0 || !matches!(self.fds.get(fd as usize), Some(Some(_))))
+        {
+            return -EBADF;
+        }
         if len == 0 {
             return -EINVAL;
         }
@@ -3410,7 +3455,13 @@ impl ProcessContext {
             return -EINVAL;
         };
         if end > uaccess::USER_MAX {
-            return -EINVAL;
+            // Linux: a valid advice on a range past TASK_SIZE finds no VMA
+            // (ENOMEM); an unknown advice is still EINVAL first.
+            return match advice {
+                0..=4 | 8 | 10..=17 | 19..=23 if end != addr => -ENOMEM,
+                0..=4 | 8 | 10..=17 | 19..=23 => 0,
+                _ => -EINVAL,
+            };
         }
         match advice {
             // NORMAL RANDOM SEQUENTIAL WILLNEED FREE DONTFORK DOFORK MERGEABLE
@@ -3578,9 +3629,21 @@ impl ProcessContext {
                     Err(e) => e,
                 }
             }
-            // ARCH_SHSTK_LOCK: Linux records the locked feature bits before
-            // any CPU-support check and always succeeds.
-            0x5004 => 0,
+            // ARCH_SHSTK_LOCK (0x5003): Linux records the locked feature
+            // bits before any CPU-support check and always succeeds.
+            // ARCH_SHSTK_UNLOCK (0x5004) is ptrace-only: EINVAL for self.
+            // (No feature can be enabled here, so locked bits never matter.)
+            0x5003 => 0,
+            // ARCH_SHSTK_ENABLE / DISABLE (shstk_prctl): one feature at a
+            // time, SHSTK (1) or WRSS (2) reach the CPU-support check
+            // (EOPNOTSUPP: no user shadow stacks); anything else EINVAL.
+            0x5001 | 0x5002 => {
+                if addr.count_ones() == 1 && addr & 3 != 0 {
+                    -95 // EOPNOTSUPP
+                } else {
+                    -EINVAL
+                }
+            }
             // ARCH_SHSTK_STATUS: no shadow-stack features enabled.
             0x5005 => match self.copy_out(addr, &0u64.to_le_bytes()) {
                 Ok(()) => 0,
@@ -3946,6 +4009,15 @@ impl ProcessContext {
                 .copy_out(ptr, &v.to_le_bytes())
                 .map(|()| 0)
                 .unwrap_or_else(|e| e),
+            prctl::Op::SetVmaName { start, name } => {
+                let mut b = [0u8; 1];
+                if name != 0 {
+                    if let Err(e) = self.copy_in(name, &mut b) {
+                        return e;
+                    }
+                }
+                if start & 0xfff != 0 { -EINVAL } else { 0 }
+            }
         }
     }
 
@@ -4435,6 +4507,16 @@ impl ProcessContext {
                 FdEntry::PipeRead(_) | FdEntry::PipeWrite(_) => PIPE_CAP as i64,
                 _ => -EINVAL,
             },
+            // F_DUPFD_QUERY: 1 if `arg` names the same open file description.
+            1027 => {
+                let Some(Some(other)) = self.fds.get(arg as i32 as usize) else {
+                    return -EBADF;
+                };
+                i64::from(same_description(
+                    self.fds[fd].as_ref().expect("checked"),
+                    other,
+                ))
+            }
             // F_GETLK / F_SETLK / F_SETLKW: POSIX record locks.
             5..=7 => self.fcntl_lock(fd, cmd, arg),
             // F_SETSIG: 0 (default SIGIO) or a valid signal number.
@@ -4829,6 +4911,11 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
+        // vfs_statx: AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH |
+        // AT_STATX_SYNC_TYPE only (checked after the name is copied in).
+        if flags & !(0x100 | 0x800 | 0x1000 | 0x6000) != 0 {
+            return -EINVAL;
+        }
         // glibc implements fstat(fd, &st) via newfstatat(fd, "", &st, AT_EMPTY_PATH).
         if dirfd >= 0 && path.is_empty() {
             return self.sys_fstat(dirfd as usize, stat_ptr);
@@ -7533,11 +7620,36 @@ fn timespec_ns(ptr: u64) -> Result<u64, i64> {
         .saturating_add(nsec as u64))
 }
 
+/// Linux `wait4`/`kernel_waitid` argument checks, done before any child
+/// lookup so a bad call is EINVAL even with no children (not ECHILD).
+fn wait_args_invalid(args: &SyscallArgs) -> bool {
+    const WNOHANG: u64 = 1;
+    const WSTOPPED: u64 = 2;
+    const WEXITED: u64 = 4;
+    const WCONTINUED: u64 = 8;
+    const WNOWAIT: u64 = 0x0100_0000;
+    const W_ALL_CLONE_NOTHREAD: u64 = 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
+    if args.nr == SYS_WAIT4 {
+        return args.a3 & !(WNOHANG | WSTOPPED | WCONTINUED | W_ALL_CLONE_NOTHREAD) != 0;
+    }
+    let opts = args.a4;
+    let id = args.a2 as i64 as i32;
+    opts & !(WNOHANG | WSTOPPED | WEXITED | WCONTINUED | WNOWAIT | W_ALL_CLONE_NOTHREAD) != 0
+        || opts & (WEXITED | WSTOPPED | WCONTINUED) == 0
+        || match args.a1 {
+            0 | 3 => false,
+            1 => id <= 0,
+            2 => id < 0,
+            _ => true,
+        }
+}
+
 /// Waits that must block before the handler runs: `wait4`/`waitid` on a
 /// live child and relative `nanosleep`/`clock_nanosleep`.
 fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
     const WNOHANG: u64 = 1;
     match args.nr {
+        SYS_WAIT4 | SYS_WAITID if wait_args_invalid(args) => Some(SyscallAction::Return(-EINVAL)),
         SYS_WAIT4 => {
             let pid = args.a1 as i64 as i32 as i64;
             tasks::prepare_wait(args, if pid > 0 { pid } else { -1 }, args.a3 & WNOHANG != 0)
@@ -8233,7 +8345,13 @@ fn sys_itimer(args: &SyscallArgs) -> i64 {
             let (left, _) = proc.real_timer.set(now, ns, 0);
             crate::timedwait::alarm_secs_left(left) as i64
         }
-        SYS_GETITIMER | SYS_SETITIMER if args.a1 != ITIMER_REAL => -EINVAL,
+        SYS_GETITIMER | SYS_SETITIMER if args.a1 > 2 => -EINVAL,
+        // ITIMER_VIRTUAL / ITIMER_PROF: CPU-time timers are never armed (an
+        // arming setitimer stays EINVAL below), so they read as disarmed.
+        SYS_GETITIMER if args.a1 != ITIMER_REAL => match proc.copy_out(args.a2, &[0u8; 32]) {
+            Ok(()) => 0,
+            Err(_) => -EFAULT,
+        },
         SYS_GETITIMER => {
             let mut out = [0u8; 32];
             out[..16].copy_from_slice(&tv(proc.real_timer.interval));
@@ -8258,7 +8376,14 @@ fn sys_itimer(args: &SyscallArgs) -> i64 {
                 (Ok(i), Ok(v)) => (i, v),
                 _ => return -EINVAL,
             };
-            let (left, old_int) = proc.real_timer.set(now, value, interval);
+            let (left, old_int) = if args.a1 != ITIMER_REAL {
+                if value != 0 {
+                    return -EINVAL;
+                }
+                (0, 0)
+            } else {
+                proc.real_timer.set(now, value, interval)
+            };
             if args.a3 != 0 {
                 let mut out = [0u8; 32];
                 out[..16].copy_from_slice(&tv(old_int));
