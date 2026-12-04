@@ -55,6 +55,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/rng_core.rs|crates/kernel/src/rng_core.rs|    s[2] ^= s[0];|    s[2] ^= s[1];|CSPRNG step diverges from the proved injective xoshiro step"
+  "crates/kernel/verus/rng_core.rs|crates/kernel/src/rng_core.rs|    s[1] ^= e[1].wrapping_add(epoch);|    s[1] ^= e[0].wrapping_add(epoch);|fork reseed ignores one entropy word"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|ack: s.ack.insert(s.inst[i].cpu, s.inst[i].v),|ack: s.ack.insert(s.inst[i].cpu, s.gen),|responder acks a generation newer than the one its flush covered"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|        fresh: s.fresh.insert(s.inst[i].cpu, s.gen),|        fresh: s.fresh.insert(s.inst[i].cpu, s.gen - 1),|flush races a publish (flush not ordered after the generation read)"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|    c != me \&\& target \&\& acked < g|    c != me \&\& target \&\& acked + 1 < g|all_acked accepts a target one generation behind"
