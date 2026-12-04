@@ -39,6 +39,7 @@ pub mod cowref_step;
 pub mod debugreg;
 pub mod dma_ledger;
 pub mod dmaguard;
+pub mod dmaguard_step;
 pub mod dmar;
 pub mod e1000;
 pub mod ena;
