@@ -34,6 +34,7 @@ pub mod sched;
 mod scripted;
 pub mod sidedoor;
 pub mod sidedoor_hal;
+pub mod sigmail;
 mod signal;
 pub mod smol_net;
 pub mod snapshot;

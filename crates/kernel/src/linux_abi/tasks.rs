@@ -95,13 +95,10 @@ pub(super) struct Sched {
     /// Per CPU: pid that another CPU SIGKILLed while it ran here; the next
     /// Ring 3 tick (or its next park) retires it.
     doom: [Option<i64>; crate::runq::NCPU],
-    /// Non-SIGKILL signals (bitmask by pid) sent while the target ran on
-    /// another CPU. Its own CPU posts them at its next syscall return or
-    /// park ([`take_remote_signals`]), where the normal delivery acts.
-    remote_sig: BTreeMap<i64, u64>,
-    /// Cross-process `FUTEX_WAKE`s `(pid, tid, uaddr)` of threads parked in
-    /// a process that ran on another CPU; applied with [`Self::remote_sig`].
-    remote_unpark: Vec<(i64, u64, u64)>,
+    /// Non-SIGKILL signals and cross-process `FUTEX_WAKE`s sent while the
+    /// target ran on another CPU ([`crate::sigmail`]). Its own CPU takes them
+    /// at its next syscall return or park ([`take_remote_signals`]).
+    mail: crate::sigmail::SigMail,
     /// cgroup `pids`: non-root tasks of this session (live or unreaped
     /// zombie), charged before creation (fork/vfork/thaw), uncharged when
     /// reaped, reset at session teardown.
@@ -340,8 +337,7 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     running: [None; crate::runq::NCPU],
     running_mm: [const { None }; crate::runq::NCPU],
     doom: [None; crate::runq::NCPU],
-    remote_sig: BTreeMap::new(),
-    remote_unpark: Vec::new(),
+    mail: crate::sigmail::SigMail::new(),
     pids: crate::quota::TaskLedger::new(PIDS_MAX),
     mm_share: BTreeMap::new(),
 });
@@ -498,23 +494,12 @@ fn off_cpu(s: &mut Sched, proc: &mut ProcessContext) -> bool {
     take_remote_signals(s, proc)
 }
 
-/// Sessions with signals queued in [`Sched::remote_sig`] (a hint so the
-/// syscall return path skips `SCHED` when none are).
-static REMOTE_SIG: AtomicU64 = AtomicU64::new(0);
-
 /// Post to `proc` (current on this CPU, or being parked) the signals other
 /// CPUs sent it while it ran. True if any were posted.
 fn take_remote_signals(s: &mut Sched, proc: &mut ProcessContext) -> bool {
+    let mail = s.mail.take(proc.pid);
     let mut any = false;
-    let mut i = 0;
-    while i < s.remote_unpark.len() {
-        let (pid, tid, uaddr) = s.remote_unpark[i];
-        if pid != proc.pid {
-            i += 1;
-            continue;
-        }
-        s.remote_unpark.swap_remove(i);
-        REMOTE_SIG.fetch_sub(1, Ordering::AcqRel);
+    for (tid, uaddr) in mail.unpark {
         let parked = &mut proc.futex_parked;
         if let Some(j) = parked.iter().position(|e| e.2.tid == tid && e.0 == uaddr) {
             let (_, _, t) = parked.remove(j);
@@ -522,10 +507,10 @@ fn take_remote_signals(s: &mut Sched, proc: &mut ProcessContext) -> bool {
             any = true;
         }
     }
-    let Some(mut bits) = s.remote_sig.remove(&proc.pid) else {
+    if mail.sigs == 0 {
         return any;
-    };
-    REMOTE_SIG.fetch_sub(1, Ordering::AcqRel);
+    }
+    let mut bits = mail.sigs;
     while bits != 0 {
         let sig = u64::from(bits.trailing_zeros()) + 1;
         bits &= bits - 1;
@@ -538,7 +523,7 @@ fn take_remote_signals(s: &mut Sched, proc: &mut ProcessContext) -> bool {
 /// Syscall return on this CPU: post signals queued for the current process
 /// from other CPUs so the normal delivery (handler or fatal default) runs.
 pub(super) fn poll_remote_signals(proc: &mut ProcessContext) {
-    if REMOTE_SIG.load(Ordering::Acquire) == 0 {
+    if !crate::sigmail::may_have_mail() {
         return;
     }
     take_remote_signals(&mut SCHED.lock(), proc);
@@ -1513,8 +1498,7 @@ pub(super) fn futex_wake_shared(key: u64, max: usize, waker: i64) -> usize {
                 if !s.running.iter().flatten().any(|e| e.0 == pid) {
                     return false;
                 }
-                s.remote_unpark.push((pid, tid, uaddr));
-                REMOTE_SIG.fetch_add(1, Ordering::AcqRel);
+                s.mail.post_unpark(pid, tid, uaddr);
                 return true;
             };
             let parked = &mut p.proc.futex_parked;
@@ -1637,9 +1621,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         s.mailbox.clear();
         s.running = [None; crate::runq::NCPU];
         s.doom = [None; crate::runq::NCPU];
-        s.remote_sig.clear();
-        s.remote_unpark.clear();
-        REMOTE_SIG.store(0, Ordering::Release);
+        s.mail.clear();
         s.draining = false;
         // Every non-root task and zombie is gone: release the session's pids.
         // (already audited and released by `pids_teardown` above)
@@ -1833,11 +1815,7 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
             } else if sig != 0 {
                 // Its disposition lives on that CPU: queue the signal for
                 // its next syscall return or park (Linux kill is async).
-                let e = s.remote_sig.entry(pid).or_insert_with(|| {
-                    REMOTE_SIG.fetch_add(1, Ordering::AcqRel);
-                    0
-                });
-                *e |= signal::sigbit(sig);
+                s.mail.post_signal(pid, signal::sigbit(sig));
             }
             return Some(0);
         }
@@ -2019,8 +1997,7 @@ mod reseed_tests {
             running: [None; crate::runq::NCPU],
             running_mm: [const { None }; crate::runq::NCPU],
             doom: [None; crate::runq::NCPU],
-            remote_sig: BTreeMap::new(),
-            remote_unpark: Vec::new(),
+            mail: crate::sigmail::SigMail::new(),
             mm_share: BTreeMap::new(),
         };
         assert!(s.pids.spawn(2).is_ok());
