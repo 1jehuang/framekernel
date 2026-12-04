@@ -103,11 +103,23 @@ NOW=$(aws ec2 describe-spot-price-history --region "$REGION" --instance-types "$
   --query 'min(SpotPriceHistory[].SpotPrice)' --output text 2>/dev/null) || NOW=
 [[ $NOW =~ ^[0-9.]+$ ]] || NOW=unknown
 export SPOT_MAX_PRICE="${SPOT_MAX_PRICE:-1.60}"
-[[ $SPOT == 1 ]] || { echo "[combined] SPOT=0 not budgeted; refusing" >&2; exit 2; }
+# SPOT=0: on-demand. No MaxPrice exists, so budget at the published on-demand
+# rate (AWS Pricing API, us-east-1 c8a.metal-24xl = $5.17296/h on 2026-12-04);
+# ONDEMAND_USD_H overrides. Both 'now' and worst case use it.
+if [[ $SPOT != 1 ]]; then
+  OD=$(aws pricing get-products --region us-east-1 --service-code AmazonEC2 --filters \
+    Type=TERM_MATCH,Field=instanceType,Value="$AWS_METAL_TYPE" Type=TERM_MATCH,Field=operatingSystem,Value=Linux \
+    Type=TERM_MATCH,Field=tenancy,Value=Shared Type=TERM_MATCH,Field=preInstalledSw,Value=NA \
+    Type=TERM_MATCH,Field=capacitystatus,Value=Used Type=TERM_MATCH,Field=regionCode,Value="$REGION" \
+    --query 'PriceList[0]' --output text 2>/dev/null | grep -o '"USD":"[0-9.]*"' | head -1 | grep -o '[0-9.]*[0-9]') || OD=
+  ONDEMAND_USD_H="${ONDEMAND_USD_H:-$OD}"
+  [[ $ONDEMAND_USD_H =~ ^[0-9.]+$ ]] && [[ $ONDEMAND_USD_H != 0* ]] || { echo "[combined] SPOT=0: cannot read on-demand price; set ONDEMAND_USD_H; refusing" >&2; exit 2; }
+  SPOT_MAX_PRICE=$ONDEMAND_USD_H NOW=$ONDEMAND_USD_H  # launchers ignore it unless SPOT=1
+fi
 plan() {
   local acc=$((ACCEPT_TTL+G)) rk=$(( $(ttl "$RK_SAMPLE_SECS")+G )) li=$(( $(ttl "$LINUX_SAMPLE_SECS")+G ))
   local gv=$(( $(ttl "$GVISOR_SAMPLE_SECS")+G )) fc=$(( $(ttl "$FC_SAMPLE_SECS")+G ))
-  echo "[combined] plan rev=$REV type=$AWS_METAL_TYPE region=$REGION spot=$SPOT samples=$SAMPLES snap=$SNAP_BENCH forkrss=$FORKRSS_BENCH spot_now=\$$NOW/h bid_cap=\$$SPOT_MAX_PRICE/h"
+  echo "[combined] plan rev=$REV type=$AWS_METAL_TYPE region=$REGION spot=$SPOT samples=$SAMPLES snap=$SNAP_BENCH forkrss=$FORKRSS_BENCH spot_now=\$$NOW/h bid_cap=\$$SPOT_MAX_PRICE/h${ONDEMAND_USD_H:+ (on-demand rate)}"
   echo "  0. runner: cloud-qemu --rev $REV build-combined-inputs-job.sh (BIOS_FEATURES=jcode-workload)"
   echo "  1. acceptance: 1x $AWS_METAL_TYPE, TTL ${ACCEPT_TTL}s+${G}s guard; markers:"
   printf '       %s\n' "${JCODE_MARKERS[@]}" "P0.5 AP Ring 3: gate open, N/N APs armed ... N/N APs (N=${EXPECT_APS:-95})" "[verdict] ena=ok" "$ENA_STALE_MARKER" "/$ENA_IRQ_RE/" "$ENA_ATTACH_MARKER" "/$NVME_IRQ_RE/"
