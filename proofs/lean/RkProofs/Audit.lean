@@ -1,4 +1,5 @@
 import RkProofs
+import RkProofs.RustCost
 /-! Axiom audit: every headline theorem must depend only on propext, Classical.choice, Quot.sound. -/
 #print axioms RkProofs.EndToEnd.rk_tenant_isolation
 #print axioms FormLang.RustAddrSpace.rust_paging_refines
@@ -10,3 +11,10 @@ import RkProofs
 #print axioms RkProofs.RustPtCross.rust_map_refines
 #print axioms RkProofs.RustPtCross.rust_unmap_refines
 #print axioms RkProofs.RustCheckSpec.check_iff
+#print axioms RkProofs.RustCost.worst_case
+#print axioms RkProofs.RustCost.snapshot_fork_cycles
+#print axioms RkProofs.RustCost.conservation
+#print axioms RkProofs.RustCost.idle_never_billed
+#print axioms RkProofs.RustCost.bills_only_running
+#print axioms RkProofs.RustCost.charge_implements_step
+#print axioms RkProofs.RustCost.billing_facts_pinned
