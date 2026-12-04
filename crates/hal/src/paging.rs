@@ -1258,10 +1258,8 @@ mod x86_64 {
         /// Kernel pages `build` mapped (the allowlist size).
         static MAPPED: AtomicU64 = AtomicU64::new(0);
 
-        fn in_span(va: u64, start: u64, len: u64) -> bool {
-            let first = start & !(PAGE_SIZE - 1);
-            va >= first && va < start + len
-        }
+        // Verified (Verus, KP-1): exactly the pages overlapping the span.
+        use crate::kpti_plan::in_span;
 
         /// The KPTI allowlist: `.kentry`, `.kdata`, each TSS stack top page.
         fn allowed(va: u64) -> bool {
@@ -1304,8 +1302,10 @@ mod x86_64 {
         pub(in super::super) static ON: AtomicBool = AtomicBool::new(false);
 
         fn map_span(t: u64, start: u64, len: u64, flags: PageFlags) -> Result<u64, &'static str> {
-            let first = start & !(PAGE_SIZE - 1);
-            let end = (start + len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+            // Verified (Verus, KP-1): `[first, end)` holds exactly the pages
+            // `in_span` (the allowlist check) accepts; a wrapping span is refused.
+            let (first, end) =
+                crate::kpti_plan::span_bounds(start, len).ok_or("KPTI span wraps")?;
             let mut va = first;
             while va < end {
                 if va < 0xffff_8000_0000_0000 {

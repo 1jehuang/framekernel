@@ -113,7 +113,7 @@ Kani proofs are **bounded** (`kani::unwind(N)`, small state). Verus proofs are
 | IO-1 | IOMMU fail-closed | Partial (model) | `iommu_spec` (4738582) | Model of a proof; does not yet cover `iommu.rs` VT-d/AMD-Vi table setup (unsafe MMIO) |
 | IO-2 | DMA only to granted frames | **Proved (ledger, in place)** | `dma_ledger::DmaLedger::{grant, owner}` (Verus, any capacity/history): ledger exclusive, grant never takes another domain's or `DID_IOMMU` frame, failure changes nothing. Model: `iommu_spec`. | `IommuSpace::map` page-table write and hardware walk still model-only (Kani bounded) |
 | IO-3 | Revocation complete before reuse | Partial: ledger revoke proved in place | `DmaLedger::revoke` (Verus): only the owner revokes, after it the frame has no owner and others are unchanged. Model: `iommu_spec`. | `IommuSpace::unmap` PTE clear + IOTLB invalidation-wait ordering not covered (unsafe MMIO) |
-| KP-1 | User page tables map only the `.kentry` allowlist | Partial (model) | `kpti_spec` (4738582) | Model; does not yet cover `paging.rs` KPTI template build or `highhalf.rs` `.kentry` symbols |
+| KP-1 | User page tables map only the `.kentry` allowlist | Partial: page selection proved in place | `kpti_plan::{in_span, span_bounds}` used by `paging::kpti::{allowed, map_span}` (Verus, any span): template pages are exactly those overlapping an allowlist span, wrapping spans refused. Model: `kpti_spec`. | Section/TSS span sources (`highhalf::section`, `entry_stack_tops`) and the `map_4k_in` walk trusted (Kani bounded); `new_shadow` copy loop is unsafe |
 
 ### Unsafe HAL modules
 

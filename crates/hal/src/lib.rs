@@ -51,6 +51,7 @@ pub mod hwcap;
 )]
 pub mod iommu;
 pub mod ivrs;
+pub(crate) mod kpti_plan;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
     allow(dead_code)
