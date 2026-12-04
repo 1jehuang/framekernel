@@ -111,8 +111,8 @@ Kani proofs are **bounded** (`kani::unwind(N)`, small state). Verus proofs are
 | FA-3 | Freed only after unmap and TLB ack | Partial (model) | `frame_spec` (4738582) | Model of a proof; does not yet cover `tlb::shootdown` ack path or `paging::unmap_4k` -> `dealloc_frame` ordering |
 | FA-4 | SharedFrame refcount conservation | Partial: `step` proved in place | `shared_refs::step` (Verus, any count: Inc/Dec move exactly one, no revival, no wrap, `Free` iff last ref). Model: `frame_spec`. | `RefTable` (probing, backward-shift delete) still `verifier::external`, Kani-bounded only; `mm::shared_inc/shared_dec` callers not covered |
 | IO-1 | IOMMU fail-closed | Partial (model) | `iommu_spec` (4738582) | Model of a proof; does not yet cover `iommu.rs` VT-d/AMD-Vi table setup (unsafe MMIO) |
-| IO-2 | DMA only to granted frames | Partial (model) | `iommu_spec` (4738582) | Model; does not yet cover `iommu.rs` DmaLedger grant path |
-| IO-3 | Revocation complete before reuse | Partial (model) | `iommu_spec` (4738582) | Model; does not yet cover `iommu.rs` revoke + invalidation-wait, IOTLB |
+| IO-2 | DMA only to granted frames | **Proved (ledger, in place)** | `dma_ledger::DmaLedger::{grant, owner}` (Verus, any capacity/history): ledger exclusive, grant never takes another domain's or `DID_IOMMU` frame, failure changes nothing. Model: `iommu_spec`. | `IommuSpace::map` page-table write and hardware walk still model-only (Kani bounded) |
+| IO-3 | Revocation complete before reuse | Partial: ledger revoke proved in place | `DmaLedger::revoke` (Verus): only the owner revokes, after it the frame has no owner and others are unchanged. Model: `iommu_spec`. | `IommuSpace::unmap` PTE clear + IOTLB invalidation-wait ordering not covered (unsafe MMIO) |
 | KP-1 | User page tables map only the `.kentry` allowlist | Partial (model) | `kpti_spec` (4738582) | Model; does not yet cover `paging.rs` KPTI template build or `highhalf.rs` `.kentry` symbols |
 
 ### Unsafe HAL modules

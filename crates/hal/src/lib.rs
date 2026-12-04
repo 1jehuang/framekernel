@@ -35,6 +35,7 @@ pub mod context;
 pub mod cost;
 pub mod cowref;
 pub mod debugreg;
+pub mod dma_ledger;
 pub mod dmaguard;
 pub mod dmar;
 pub mod e1000;

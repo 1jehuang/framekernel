@@ -20,37 +20,14 @@
 use crate::pci::PciDevice;
 
 pub const PAGE: u64 = 4096;
-/// Domain id reserved for IOMMU-internal structures (root/context/page tables).
-pub const DID_IOMMU: u16 = 0;
+// Verified (Verus, IO-2/IO-3): the ownership ledger lives in a pure module.
+pub use crate::dma_ledger::{DID_IOMMU, DmaError, DmaLedger};
 pub const MAX_DOMAINS: usize = 16;
 pub const MAX_DMA_FRAMES: usize = 4096;
 
 const PTE_R: u64 = 1 << 0;
 const PTE_W: u64 = 1 << 1;
 const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DmaError {
-    /// Frame already owned by another domain (or by IOMMU structures).
-    Conflict,
-    /// Ledger capacity exhausted.
-    Full,
-    /// IOVA beyond the domain's address width or misaligned.
-    BadAddress,
-    /// Page-table frame allocation failed.
-    NoMemory,
-}
-
-impl DmaError {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            DmaError::Conflict => "IOMMU: frame owned by another DMA domain",
-            DmaError::Full => "IOMMU: DMA ledger full",
-            DmaError::BadAddress => "IOMMU: DMA address outside domain width",
-            DmaError::NoMemory => "IOMMU: OOM allocating page table",
-        }
-    }
-}
 
 /// PCI requester id (`bus << 8 | dev << 3 | func`).
 #[inline]
@@ -240,89 +217,6 @@ pub const fn decode_context_entry(lo: u64, hi: u64) -> Option<(u64, u16)> {
         return None;
     }
     Some((lo & PTE_ADDR_MASK, ((hi >> 8) & 0xffff) as u16))
-}
-
-/// Exclusive frame-number -> domain ownership ledger, sorted by frame number
-/// so ownership lookups are O(log n) binary searches.
-pub struct DmaLedger<const N: usize> {
-    pfn: [u64; N],
-    did: [u16; N],
-    len: usize,
-}
-
-impl<const N: usize> Default for DmaLedger<N> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<const N: usize> DmaLedger<N> {
-    pub const fn new() -> Self {
-        Self {
-            pfn: [0; N],
-            did: [0; N],
-            len: 0,
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// `Ok(i)`: `pfn` is at `i`. `Err(i)`: insertion point keeping order.
-    fn search(&self, pfn: u64) -> Result<usize, usize> {
-        self.pfn[..self.len].binary_search(&pfn)
-    }
-
-    pub fn owner(&self, pfn: u64) -> Option<u16> {
-        self.search(pfn).ok().map(|i| self.did[i])
-    }
-
-    /// Grant `pfn` to `did`. Idempotent for the same domain; fails if any
-    /// other domain (including [`DID_IOMMU`]) owns it.
-    pub fn grant(&mut self, did: u16, pfn: u64) -> Result<(), DmaError> {
-        match self.search(pfn) {
-            Ok(i) if self.did[i] == did => Ok(()),
-            Ok(_) => Err(DmaError::Conflict),
-            Err(_) if self.len == N => Err(DmaError::Full),
-            Err(i) => {
-                // Element-wise shift (not copy_within): same semantics, but the
-                // verifier sees a bounded loop instead of a symbolic-length memmove.
-                let mut k = self.len;
-                while k > i {
-                    self.pfn[k] = self.pfn[k - 1];
-                    self.did[k] = self.did[k - 1];
-                    k -= 1;
-                }
-                self.pfn[i] = pfn;
-                self.did[i] = did;
-                self.len += 1;
-                Ok(())
-            }
-        }
-    }
-
-    /// Revoke `pfn` from `did`; returns whether it was owned by `did`.
-    pub fn revoke(&mut self, did: u16, pfn: u64) -> bool {
-        let Ok(i) = self.search(pfn) else {
-            return false;
-        };
-        if self.did[i] != did {
-            return false;
-        }
-        let mut k = i;
-        while k + 1 < self.len {
-            self.pfn[k] = self.pfn[k + 1];
-            self.did[k] = self.did[k + 1];
-            k += 1;
-        }
-        self.len -= 1;
-        true
-    }
 }
 
 /// Physical memory holding IOMMU page tables (512 x u64 per table frame).
@@ -2025,37 +1919,6 @@ mod proofs {
                 assert!(!span_granted(addr, len, |a| has(a, 0, g1) && a != g0));
             }
         }
-    }
-
-    /// @proves_module:iommu
-    /// The ownership ledger never lets two domains own one frame, and stays
-    /// sorted (strictly increasing frame numbers) after any grant/revoke mix.
-    #[kani::proof]
-    #[kani::unwind(5)]
-    fn prove_ledger_exclusive() {
-        let mut l: DmaLedger<3> = DmaLedger::new();
-        let pfn: u64 = kani::any();
-        for _ in 0..3 {
-            let did: u16 = kani::any();
-            let p: u64 = kani::any();
-            if kani::any() {
-                let _ = l.grant(did, p);
-            } else {
-                let _ = l.revoke(did, p);
-            }
-        }
-        // The sorted ledger (2ed7587) stays strictly increasing, which is
-        // what makes its binary-search lookups exact.
-        assert!(l.len <= 3);
-        for i in 1..l.len {
-            assert!(l.pfn[i - 1] < l.pfn[i]);
-        }
-        let d1: u16 = kani::any();
-        let d2: u16 = kani::any();
-        kani::assume(d1 != d2);
-        let first = l.grant(d1, pfn).is_ok();
-        let second = l.grant(d2, pfn).is_ok();
-        assert!(!(first && second));
     }
 
     /// @proves_module:iommu
