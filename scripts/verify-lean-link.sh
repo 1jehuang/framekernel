@@ -18,13 +18,17 @@ SRC="$ROOT/crates/kernel/src/sidedoor.rs"
 echo "[lean-link] drift check"
 python3 "$X" --check
 
-echo "[lean-link] lake build FormLang.RustLink"
-(cd "$FORM" && lake build FormLang.RustLink >/dev/null)
-ax=$(cd "$FORM" && printf 'import FormLang.RustLink\n%s\n' \
+echo "[lean-link] lake build FormLang.RustLink FormLang.RustLink2"
+(cd "$FORM" && lake build FormLang.RustLink FormLang.RustLink2 >/dev/null)
+ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\n%s\n%s\n' \
   "$(for t in linux_run_exact rk_linux_zero_cost check_sound restrict_sub rk_cap_tenant_scoped \
       rk_share_public_only rk_cross_tenant_flush_unskippable snapshotCost_le rk_snapshot_o1 \
       restoreOk_owner rk_restore_owner_only shared_always_flushes unaware_always_flushes \
       rk_unaware_linux_only linuxRef_cost rk_quota_bounds_aware; do echo "#print axioms FormLang.RustLink.$t"; done)" \
+  "$(for t in linuxRunM_eff restore_owner_only budgetCharge_ok budgetCharge_err_unchanged casMap_acl \
+      casMap_budget drain_ok unmapDeferred_defers_only_safe snapshot_ok mmapPopulate_alloc_fail \
+      linuxRunM_matches_mirror restore_matches_mirror unmapDeferred_matches_mirror; do
+      echo "#print axioms FormLang.RustLink2.$t"; done)" \
   | lake env lean --stdin 2>&1)
 if grep -Eq 'sorryAx|error' <<<"$ax"; then echo "$ax"; echo "[lean-link] FAIL: sorry/error"; exit 1; fi
 if grep -o 'axioms: \[[^]]*\]' <<<"$ax" | tr -d '[]' | tr ',' '\n' | sed 's/axioms://; s/ //g' \
@@ -34,7 +38,7 @@ if grep -o 'axioms: \[[^]]*\]' <<<"$ax" | tr -d '[]' | tr ',' '\n' | sed 's/axio
 echo "[lean-link] mutants (each must break the Lean link)"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/FormLang"
-cp "$FORM/FormLang/RustLink.lean" "$tmp/FormLang/"
+cp "$FORM/FormLang/RustLink.lean" "$FORM/FormLang/RustRuntime.lean" "$FORM/FormLang/RustLink2.lean" "$tmp/FormLang/"
 LP="$tmp:$FORM/.lake/build/lib/lean"
 mutants=(
   's/pub const FLUSH: Cost = c(0, 0, 0, 1, 0, 0);/pub const FLUSH: Cost = c(0, 0, 0, 0, 0, 0);/'
@@ -42,6 +46,10 @@ mutants=(
   's/self.charge(price::MAP_4K);/self.charge(price::REMAP_4K);/'
   's/|| cap.tenant != owner //'
   's/rights: self.rights \& keep,/rights: self.rights | keep,/'
+  's/        if d.tenant != tok.owner {/        if false \&\& d.tenant != tok.owner {/'
+  's/Visibility::Private(t) if t == d.tenant => {}/Visibility::Private(t) if t == t => {}/'
+  's/Some(u) if u <= self.max =>/Some(u) if u <= self.max + 1 =>/'
+  's/        if shared_cross_tenant || !d.may_defer() {/        if !d.may_defer() {/'
 )
 for m in "${mutants[@]}"; do
   sed "$m" "$SRC" > "$tmp/sidedoor.rs"
@@ -54,7 +62,10 @@ for m in "${mutants[@]}"; do
   ok=1
   (cd "$FORM" && LEAN_PATH="$LP" lean "$tmp/FormLang/RustSidedoorGen.lean" \
       -o "$tmp/FormLang/RustSidedoorGen.olean" >/dev/null 2>&1 &&
-   LEAN_PATH="$LP" lean "$tmp/FormLang/RustLink.lean" >/dev/null 2>&1) || ok=0
+   LEAN_PATH="$LP" lean "$tmp/FormLang/RustLink.lean" -o "$tmp/FormLang/RustLink.olean" >/dev/null 2>&1 &&
+   LEAN_PATH="$LP" lean "$tmp/FormLang/RustRuntime.lean" -o "$tmp/FormLang/RustRuntime.olean" >/dev/null 2>&1 &&
+   LEAN_PATH="$LP" lean "$tmp/FormLang/RustSidedoorOps.lean" -o "$tmp/FormLang/RustSidedoorOps.olean" >/dev/null 2>&1 &&
+   LEAN_PATH="$LP" lean "$tmp/FormLang/RustLink2.lean" >/dev/null 2>&1) || ok=0
   if [[ $ok == 1 ]]; then echo "[lean-link] FAIL: Lean proofs survived mutant: $m"; exit 1; fi
   echo "[lean-link] mutant killed: $m"
 done
