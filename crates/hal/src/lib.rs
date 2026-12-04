@@ -104,6 +104,7 @@ pub mod smp;
 pub mod spinlock;
 pub mod sync;
 pub mod syscall;
+pub mod syscall_msr;
 pub mod tlb;
 pub mod tlb_ack;
 pub mod uart_tx;
