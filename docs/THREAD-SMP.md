@@ -64,6 +64,22 @@ main-thread-only listing for processes running elsewhere.
 - Kani/Verus: lock-order is enforced by types (a `SchedGuard` token required
   to wake), plus existing conservation proof.
 
+## Temporary constraint: satellites are AP-only
+
+`RunQueue::pin_ap` keeps satellite threads off CPU 0. Reason: the BSP has
+no idle dispatch loop. It always runs inside the session root's
+`enter_user_mode` chain, and its picks resume `(pid, 0)` process tasks
+through `SwitchTask`. APs dispatch from `ap_dispatch`, which is where
+satellite entry (thread regs, shared mm root, dock attach on syscall) is
+built first. Cost: on an N-core host a process gets at most N-1 parallel
+threads, which matters on `.metal` codegen.
+
+Removal condition: drop `pin_ap` once a BSP pick can resume a satellite,
+meaning `SwitchTask` (or a new `SwitchSatellite` action) carries the
+satellite image and the BSP's park path re-enters the root caller only for
+`bsp_only` keys. Acceptance: the 2-thread gate passes with `-smp 2`, where
+only one AP exists, and shows wall close to CPU/2.
+
 ## Steps
 
 1. Move shared fields behind `Arc<SpinLock<ProcShared>>` with one thread per
