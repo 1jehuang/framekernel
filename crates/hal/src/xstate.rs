@@ -20,15 +20,9 @@
 //! executes VEX instructions, so traps that only `FXSAVE` (page fault) cannot
 //! disturb the live user YMM upper halves.
 
-/// XCR0 components this kernel manages: x87 (0), SSE (1), AVX (2).
-pub const XCR0_MANAGED: u64 = 0b111;
-/// Size of the standard-format XSAVE area for [`XCR0_MANAGED`]:
-/// 512 legacy + 64 header + 256 YMM_Hi128 at architectural offset 576.
-pub const XSAVE_AVX_BYTES: usize = 832;
-/// Byte offset of the XSAVE header (XSTATE_BV) in the save area.
-pub const XSAVE_HEADER_OFFSET: usize = 512;
-/// Architectural offset of the AVX (YMM_Hi128) component in standard format.
-pub const XSAVE_AVX_OFFSET: u32 = 576;
+// Pure decisions and constants: Verus-verified in `xstate_plan`,
+// re-exported here unchanged.
+pub use crate::xstate_plan::*;
 
 /// 0: FXSAVE. 1: CR4.OSXSAVE set and XCR0 = [`XCR0_MANAGED`], save with
 /// XSAVE64. 2: as 1, but save with XSAVEC64 (read by entry asm).
@@ -42,47 +36,10 @@ pub const XSAVE_AVX_OFFSET: u32 = 576;
 /// area still matching the last XRSTOR: every save is self-contained.
 pub(crate) static XSAVE_ON: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
-/// Pure enable decision from CPUID values: leaf 1 ECX, leaf 0xD sub-leaf 0 EAX
-/// (supported XCR0 low bits), and leaf 0xD sub-leaf 2 EAX/EBX (AVX size and
-/// offset). Returns the XCR0 value to program, or `None` to stay on FXSAVE.
-pub fn plan_xcr0(
-    leaf1_ecx: u32,
-    d0_eax: u32,
-    d2_eax: u32,
-    d2_ebx: u32,
-    area: usize,
-) -> Option<u64> {
-    const XSAVE: u32 = 1 << 26;
-    const AVX: u32 = 1 << 28;
-    if leaf1_ecx & XSAVE == 0 || leaf1_ecx & AVX == 0 {
-        return None;
-    }
-    if u64::from(d0_eax) & XCR0_MANAGED != XCR0_MANAGED {
-        return None;
-    }
-    // The AVX component must sit where the standard format puts it and fit.
-    if d2_ebx != XSAVE_AVX_OFFSET || (d2_ebx as usize).checked_add(d2_eax as usize)? > area {
-        return None;
-    }
-    Some(XCR0_MANAGED)
-}
-
-/// [`XSAVE_ON`] value selecting XSAVEC64 saves.
-pub const XSAVE_MODE_XSAVEC: u8 = 2;
-
 /// Whether saves use the compacted XSAVEC64 form.
 #[inline]
 pub fn compacted() -> bool {
     XSAVE_ON.load(core::sync::atomic::Ordering::Relaxed) == XSAVE_MODE_XSAVEC
-}
-
-/// Pure save-instruction choice from CPUID 0xD sub-leaf 1 EAX.
-pub fn plan_save_mode(d1_eax: u32) -> u8 {
-    if d1_eax & (1 << 1) != 0 {
-        XSAVE_MODE_XSAVEC
-    } else {
-        1
-    }
 }
 
 /// Whether user YMM state is XSAVE-managed on this CPU.

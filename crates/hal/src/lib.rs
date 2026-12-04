@@ -118,6 +118,7 @@ pub(crate) mod tlb_retire;
 pub mod trap;
 pub mod uaccess;
 pub mod xstate;
+pub mod xstate_plan;
 
 pub use boot::{BootInfo, MAX_MEMORY_REGIONS, MemoryRegion, PAGE_SIZE};
 use core::fmt;
