@@ -729,6 +729,25 @@ fn respond_timed(me: usize) {
 /// Root filter for a shootdown: 0 (no filter) for the kernel root, whose
 /// translations no root set tracks. Before paging init (`kernel == 0`) no
 /// user root exists, so `root` is kept.
+/// Per-root shootdown scoping on/off. OFF: every root-scoped flush
+/// (`flush_page_root`, `flush_root_cpus`) targets every CPU that may run
+/// user code, like `flush_page_scoped`. Disabled 2026-12-04: since SMP3b
+/// (user tasks on APs) a CPU can cache a root missing from its `rootset`
+/// (CoW downgrade scoping made run-qemu-rustc fault 3/3), i.e. a stale
+/// translation across address spaces. Re-enable only with the bypassing CR3
+/// load fixed, a proof that every CR3 write goes through `note_cr3`, and the
+/// skip assert run clean.
+pub const ROOT_SCOPE: bool = false;
+
+/// The root filter actually used (0 = every user CPU) under [`ROOT_SCOPE`].
+fn effective_root(root: u64, kernel: u64) -> u64 {
+    if ROOT_SCOPE {
+        scoped_root(root, kernel)
+    } else {
+        0
+    }
+}
+
 fn scoped_root(root: u64, kernel: u64) -> u64 {
     if kernel != 0 && root == kernel {
         0
@@ -741,7 +760,7 @@ fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
     let t0 = crate::rng::rdtsc();
     // The kernel root is never noted in a root set, so scoping by it would
     // skip every remote CPU: treat it (and 0) as "every user CPU".
-    let root = scoped_root(root, KERNEL_ROOT.load(Ordering::SeqCst));
+    let root = effective_root(root, KERNEL_ROOT.load(Ordering::SeqCst));
     let me = self_index();
     // Liveness: a would-be initiator (possibly with interrupts off) keeps
     // answering the current holder's request while it waits for the lock, so
@@ -1185,9 +1204,11 @@ pub fn selftest() -> Result<usize, &'static str> {
             return Err("TLB shootdown: an AP's ack is behind the request");
         }
     }
-    // Per-root scope: a root no CPU ever loaded interrupts nobody.
+    // Per-root scope: a root no CPU ever loaded interrupts nobody. With
+    // ROOT_SCOPE off it must still be acknowledged (falls back to every
+    // user CPU).
     let before = stats().0;
-    if !flush_root_cpus(0x000f_ffff_ffff_f000) || stats().0 != before {
+    if !flush_root_cpus(0x000f_ffff_ffff_f000) || (ROOT_SCOPE && stats().0 != before) {
         return Err("per-root shootdown targeted a CPU that never loaded the root");
     }
     Ok(n.saturating_sub(1))
@@ -2141,6 +2162,16 @@ mod rootset_tests {
         assert_eq!(super::scoped_root(0, k), 0);
         assert_eq!(super::scoped_root(0x5000, 0), 0x5000);
         assert_eq!(super::scoped_root(0x5000, k), 0x5000);
+    }
+
+    #[test]
+    fn root_scope_off_targets_every_user_cpu() {
+        let k = 0x1000;
+        for r in [0, k, 0x5000, 0xdead_0000] {
+            let want = if super::ROOT_SCOPE { super::scoped_root(r, k) } else { 0 };
+            assert_eq!(super::effective_root(r, k), want);
+        }
+        assert!(!super::ROOT_SCOPE, "root scoping is unsound under SMP3b until the note_cr3 bypass is fixed");
     }
 
     fn quiet(_: &mut M) -> u8 {
