@@ -96,7 +96,11 @@ pub const fn admit_plan(active: bool, failed: bool, require: bool) -> Option<boo
         r == Some(true) ==> active && !failed,
 ))]
 pub const fn dma_gate(active: bool, failed: bool) -> Option<bool> {
-    if failed { None } else { Some(active) }
+    if failed {
+        None
+    } else {
+        Some(active)
+    }
 }
 
 /// Outcome after a failed post-map invalidation.
