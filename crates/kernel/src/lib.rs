@@ -41,6 +41,7 @@ pub mod syscall_policy;
 pub mod tarfs;
 pub mod thread;
 pub mod timedwait;
+pub(crate) mod unix_keys;
 pub mod userns;
 pub mod vdso;
 pub mod vfs;

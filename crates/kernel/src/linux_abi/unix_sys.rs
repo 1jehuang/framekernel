@@ -60,21 +60,8 @@ static AUTOBIND: AtomicU64 = AtomicU64::new(0);
 /// Socket inode ids (registry key `[1, id...]`, disjoint from abstract keys).
 static INODE_IDS: AtomicU64 = AtomicU64::new(1);
 
-/// Registry key of abstract name `name` (leading NUL included) in
-/// namespace `ns`: tag 2, the namespace, then the name. Injective in
-/// `(ns, name)` and disjoint from every [`inode_key`] (tag 1).
-pub(crate) fn abstract_key(ns: u64, name: &[u8]) -> Vec<u8> {
-    let mut k = alloc::vec![2u8];
-    k.extend_from_slice(&ns.to_le_bytes());
-    k.extend_from_slice(name);
-    k
-}
-
-pub(crate) fn inode_key(id: u64) -> Vec<u8> {
-    let mut k = alloc::vec![1u8];
-    k.extend_from_slice(&id.to_le_bytes());
-    k
-}
+// Registry keys: Verus-proved injective and disjoint at any name length.
+pub(crate) use crate::unix_keys::{abstract_key, inode_key};
 
 /// State shared by every descriptor of one named-capable AF_UNIX socket.
 pub(super) struct UnixMeta {
