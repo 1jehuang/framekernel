@@ -12,6 +12,18 @@ use alloc::vec::Vec;
 /// Scheduler task key: `(pid, tid)`.
 pub type TaskKey = (i64, u64);
 
+/// May CPU `cpu` run `t`? `bsp_only` tasks resume into the BSP caller;
+/// `ap_only` tasks (satellite threads, docs/THREAD-SMP.md) are dispatched
+/// by an AP only.
+#[inline]
+fn cpu_may_run(cpu: usize, t: TaskKey, bsp_only: &[TaskKey], ap_only: &[TaskKey]) -> bool {
+    if cpu == 0 {
+        !ap_only.contains(&t)
+    } else {
+        !bsp_only.contains(&t)
+    }
+}
+
 /// What a blocked task is waiting for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WaitOn {
@@ -55,6 +67,8 @@ pub struct RunQueue {
     current: [Option<(TaskKey, u64)>; NCPU],
     /// Tasks only CPU 0 may run (the session root resumes into its BSP caller).
     bsp_only: Vec<TaskKey>,
+    /// Tasks CPU 0 never runs (satellite threads, docs/THREAD-SMP.md).
+    ap_only: Vec<TaskKey>,
     /// Wake events so far; `recent` holds the last [`WAKE_RING`] keys.
     wake_seq: u64,
     recent: [Option<WaitOn>; WAKE_RING],
@@ -117,6 +131,7 @@ impl RunQueue {
             cpu_ns: BTreeMap::new(),
             current: [None; NCPU],
             bsp_only: Vec::new(),
+            ap_only: Vec::new(),
             wake_seq: 0,
             recent: [None; WAKE_RING],
             all_seq: 0,
@@ -135,10 +150,9 @@ impl RunQueue {
     fn kick_for(&mut self, t: TaskKey) {
         let Some(k) = self.kicker else { return };
         let me = (k.me)();
-        let bsp_only = self.bsp_only.contains(&t);
-        let target = self
-            .idle_cpus(k.online)
-            .find(|&c| c != me && !self.kicked[c] && (c == 0 || !bsp_only));
+        let target = self.idle_cpus(k.online).find(|&c| {
+            c != me && !self.kicked[c] && cpu_may_run(c, t, &self.bsp_only, &self.ap_only)
+        });
         if let Some(c) = target {
             self.kicked[c] = true;
             (k.ipi)(c);
@@ -154,6 +168,7 @@ impl RunQueue {
         self.cpu_ns.clear();
         self.current.fill(None);
         self.bsp_only.clear();
+        self.ap_only.clear();
         self.recent.fill(None);
         self.all_seq = self.wake_seq;
         self.kicked.fill(false);
@@ -287,6 +302,7 @@ impl RunQueue {
         self.ready.retain(|x| *x != t);
         self.unblock(t);
         self.bsp_only.retain(|x| *x != t);
+        self.ap_only.retain(|x| *x != t);
         for c in self.current.iter_mut() {
             if c.map(|c| c.0) == Some(t) {
                 *c = None;
@@ -321,11 +337,10 @@ impl RunQueue {
         self.kicked[cpu] = false;
         self.expire(now_ns);
         self.put_current(cpu, now_ns);
-        let i = if cpu == 0 {
-            0
-        } else {
-            self.ready.iter().position(|t| !self.bsp_only.contains(t))?
-        };
+        let i = self
+            .ready
+            .iter()
+            .position(|t| cpu_may_run(cpu, *t, &self.bsp_only, &self.ap_only))?;
         let t = self.ready.remove(i)?;
         self.current[cpu] = Some((t, now_ns));
         Some(t)
@@ -347,6 +362,13 @@ impl RunQueue {
         }
     }
 
+    /// CPU 0 never runs `t` (a satellite thread) from now on.
+    pub fn pin_ap(&mut self, t: TaskKey) {
+        if !self.ap_only.contains(&t) {
+            self.ap_only.push(t);
+        }
+    }
+
     /// True if a CPU other than `cpu` is running a task.
     pub fn running_elsewhere(&self, cpu: usize) -> bool {
         self.current
@@ -357,11 +379,9 @@ impl RunQueue {
 
     /// True if some queued task may run on CPU `cpu`.
     pub fn has_work_for(&self, cpu: usize) -> bool {
-        if cpu == 0 {
-            !self.ready.is_empty()
-        } else {
-            self.ready.iter().any(|t| !self.bsp_only.contains(t))
-        }
+        self.ready
+            .iter()
+            .any(|t| cpu_may_run(cpu, *t, &self.bsp_only, &self.ap_only))
     }
 
     /// Give up CPU `cpu` without picking (it goes idle); the task is
@@ -593,6 +613,25 @@ mod tests {
         assert_eq!(rq.expire(50), 1);
     }
 
+    /// Satellite threads (`pin_ap`) run on APs only and stay charged.
+    #[test]
+    fn ap_only_tasks_never_run_on_bsp() {
+        let mut rq = RunQueue::new();
+        rq.pin_ap((5, 7));
+        rq.enqueue((5, 7));
+        assert!(!rq.has_work_for(0));
+        assert_eq!(rq.pick_next_on(0, 10), None);
+        rq.enqueue((6, 0));
+        assert_eq!(rq.pick_next_on(0, 20), Some((6, 0)));
+        assert!(rq.has_work_for(1));
+        assert_eq!(rq.pick_next_on(1, 30), Some((5, 7)));
+        rq.release_on(1, 50);
+        rq.remove((5, 7));
+        assert_eq!(rq.cpu_ns((5, 7)), 20);
+        assert_eq!(rq.pid_cpu_ns(5), 20);
+        assert_eq!(rq.pick_next_on(1, 60), None);
+    }
+
     /// Conservation over SMP (cpu_acct proves the per-CPU step): the tasks'
     /// charges sum to the CPUs' busy time, idle CPUs and blocked tasks are
     /// never charged, an accounting read never double-charges, and a clock
@@ -728,6 +767,7 @@ mod tests {
                 next.by_deadline = rq.by_deadline.clone();
                 next.current = rq.current;
                 next.bsp_only = rq.bsp_only.clone();
+                next.ap_only = rq.ap_only.clone();
                 let before = pos(rq);
                 let picked = step(&mut next, op, now);
                 if let Some(p) = before {
