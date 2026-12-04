@@ -125,6 +125,9 @@ mod driver {
         /// CQ created with IEN on a deliverable MSI-X vector and waits may
         /// halt (see `NvmeController::set_irq_wait`).
         irq: bool,
+        /// One-shot: the next IRQ-mode wait halts before its first CQ check,
+        /// so the CQE stays unconsumed and the device must raise its MSI-X.
+        halt_first: bool,
     }
 
     impl QueuePair {
@@ -140,6 +143,7 @@ mod driver {
                 cq_phase: true,
                 next_cid: 1,
                 irq: false,
+                halt_first: false,
             })
         }
 
@@ -178,6 +182,13 @@ mod driver {
             // between the check and `sti; hlt` is delivered by the `hlt`.
             let mut spins = 0u64;
             let mut wakes = 0u32;
+            // IF=0 here, so an MSI raised before the halt is delivered by it.
+            if core::mem::take(&mut self.halt_first)
+                && self.irq
+                && crate::trap::idle_until_interrupt()
+            {
+                wakes += 1;
+            }
             let res = loop {
                 if spins >= 5_000_000 || wakes >= super::NVME_MAX_IRQ_WAKES {
                     break Err("NVMe command timed out");
@@ -464,6 +475,20 @@ mod driver {
         pub fn set_irq_wait(&mut self, on: bool) -> bool {
             self.io.irq = on && self.io_irq_capable;
             self.io.irq
+        }
+
+        /// Deterministic MSI-X liveness probe: one NVM Flush (opcode 0x00)
+        /// whose waiter halts before looking at the CQ, so the completion is
+        /// never consumed early and the device must interrupt. A dead route
+        /// shows up as a backstop-tick wake with no device IRQ.
+        pub fn irq_probe(&mut self) -> Result<(), &'static str> {
+            let mut cmd = SqEntry::ZERO;
+            cmd.cdw0 = 0x00; // NVM Flush
+            cmd.nsid = 1;
+            self.io.halt_first = true;
+            let r = self.submit(true, cmd, &[]);
+            self.io.halt_first = false;
+            r.map(|_| ())
         }
 
         /// Issue Identify Controller (opcode 0x06, CNS=1) and return the 20-byte ASCII serial.

@@ -30,7 +30,17 @@ set -euo pipefail
 gate_ok() {
   local g t; g="$(git rev-parse --path-format=absolute --git-common-dir)/rk-gates"; t=$(git rev-parse "$1^{tree}")
   if [ -n "$nogate" ]; then mkdir -p "$g"; echo "BYPASS $1 tree=$t by=${USER:-?}/${JCODE_SESSION_NAME:-?} reason=$nogate at=$(date -u +%FT%TZ)" >> "$g/BYPASS"; echo "gate bypassed: $nogate"; return 0; fi
-  [ -s "$g/$t" ] && { echo "gate: $(tail -1 "$g/$t")"; return 0; }
+  [ -n "$(grep -v '^ir-gate ' "$g/$t" 2>/dev/null)" ] && { echo "gate: $(grep -v '^ir-gate ' "$g/$t" | tail -1)"; return 0; }
+  return 1
+}
+# Pushes touching interrupt remapping / MSI / NVMe IRQ paths also need
+# scripts/ir-gate.sh (VT-d + AMD-Vi IR boots on the cloud runner, ~1 min).
+IR_GATE_PATHS='^(crates/hal/src/(iommu|ivrs|irq|nvme|msi)[^/]*\.rs|scripts/(run-qemu[^/]*|ir-gate)\.sh)$'
+ir_gate_needed() { git diff --name-only "$1" "$2" | grep -qE "$IR_GATE_PATHS"; }
+ir_gate_ok() {
+  local g t; g="$(git rev-parse --path-format=absolute --git-common-dir)/rk-gates"; t=$(git rev-parse "$1^{tree}")
+  [ -n "$nogate" ] && return 0
+  grep -q '^ir-gate pass' "$g/$t" 2>/dev/null && { echo "ir-gate: $(grep '^ir-gate pass' "$g/$t" | tail -1)"; return 0; }
   return 1
 }
 nogate=""; msg=""; dry=0; allowdel=0; allowrev=0; since=""; paths=(); sha=""; wanttree=""
@@ -75,6 +85,7 @@ if [ -n "$sha" ]; then
   [ -z "$dels" ] || [ $allowdel = 1 ] || { echo "REFUSING: >200 deleted lines in: $dels (pass --allow-delete if intended)"; exit 1; }
   [ $allowrev = 1 ] || git show origin/main:scripts/stale-guard.py | python3 - "$base" "$c" || exit 1
   gate_ok "$c" || { echo "REFUSING: no guest gate for tree of $c. Run: scripts/guest-check.sh $c  (or cloud-qemu.sh --rev $c scripts/run-qemu.sh)"; exit 1; }
+  ! ir_gate_needed "$base" "$c" || ir_gate_ok "$c" || { echo "REFUSING: $c touches interrupt-remapping paths; run: scripts/ir-gate.sh $c"; exit 1; }
   [ $dry = 1 ] && { echo "dry run, not pushed"; exit 0; }
   # Not a force push: a racing push makes this fail, never overwrites.
   git push -q origin "$c:refs/heads/main" && { echo "pushed $c"; exit 0; }
@@ -121,6 +132,7 @@ for attempt in 1 2 3; do
   c=$(git commit-tree "$tree" -p "$base" -m "$msg")
   echo "commit $c"
   gate_ok "$c" || scripts/guest-check.sh "$c" || { echo "REFUSING: guest-check failed for $c"; exit 1; }
+  ! ir_gate_needed "$base" "$c" || ir_gate_ok "$c" || scripts/ir-gate.sh "$c" || { echo "REFUSING: ir-gate failed for $c"; exit 1; }
   [ $dry = 1 ] && { echo "dry run, not pushed"; exit 0; }
   if git push -q origin "$c:refs/heads/main"; then echo "pushed $c"; exit 0; fi
   echo "push raced, retrying on new origin/main"
