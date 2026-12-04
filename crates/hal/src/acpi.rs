@@ -1,27 +1,11 @@
 //! Minimal ACPI RSDP -> XSDT/RSDT -> MADT parser for Local APIC and CPU topology discovery.
 
-pub const MAX_CPUS: usize = 256;
-
-#[derive(Debug, Clone, Copy)]
-pub struct CpuTopology {
-    pub lapic_addr: u64,
-    pub apic_ids: [u8; MAX_CPUS],
-    pub cpu_count: usize,
-}
-
-impl CpuTopology {
-    pub const fn empty() -> Self {
-        Self {
-            lapic_addr: 0xFEE0_0000,
-            apic_ids: [0; MAX_CPUS],
-            cpu_count: 0,
-        }
-    }
-
-    pub fn apic_ids(&self) -> &[u8] {
-        &self.apic_ids[..self.cpu_count]
-    }
-}
+// MADT parser and topology: index-based and Verus-proved panic-free and
+// bounded for every byte string (root `crates/hal/verus/acpi_madt.rs`).
+#[path = "acpi_madt.rs"]
+mod madt;
+pub use madt::{CpuTopology, MAX_CPUS, parse_madt_bytes};
+const _: () = assert!(madt::SDT_HDR == core::mem::size_of::<SdtHeader>());
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -164,81 +148,6 @@ fn parse_madt(madt_addr: u64) -> Option<CpuTopology> {
         fallback.apic_ids[0] = 0;
         fallback.cpu_count = 1;
         return Some(fallback);
-    }
-    Some(topo)
-}
-
-#[inline]
-fn le_u32(b: &[u8], at: usize) -> Option<u32> {
-    let s = b.get(at..at.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-#[inline]
-fn le_u64(b: &[u8], at: usize) -> Option<u64> {
-    let lo = le_u32(b, at)? as u64;
-    let hi = le_u32(b, at.checked_add(4)?)? as u64;
-    Some(lo | (hi << 32))
-}
-
-/// Safe, panic-free MADT parser over the raw table bytes (header included).
-///
-/// Firmware tables are untrusted input: arbitrary bytes never panic, never read
-/// outside `table`, and never record more than `MAX_CPUS` APIC IDs. Returns
-/// `None` if the signature is not `APIC` or the table is shorter than its
-/// header plus the 8-byte MADT prefix. A returned topology may have
-/// `cpu_count == 0`; the caller applies the BSP fallback.
-pub fn parse_madt_bytes(table: &[u8]) -> Option<CpuTopology> {
-    const HDR: usize = core::mem::size_of::<SdtHeader>();
-    if table.len() < HDR + 8 || table.get(0..4)? != b"APIC" {
-        return None;
-    }
-    let total_len = (le_u32(table, 4)? as usize).min(table.len());
-    if total_len < HDR + 8 {
-        return None;
-    }
-    let table = &table[..total_len];
-
-    let mut topo = CpuTopology::empty();
-    topo.lapic_addr = le_u32(table, HDR)? as u64;
-
-    let mut offset = HDR + 8;
-    while let Some(&[entry_type, len]) = table.get(offset..offset + 2) {
-        let entry_len = len as usize;
-        let Some(entry) = table.get(offset..offset.saturating_add(entry_len)) else {
-            break;
-        };
-        if entry_len < 2 {
-            break;
-        }
-        match entry_type {
-            // Type 0: Processor Local APIC. Flags bit 0: enabled, bit 1: online capable.
-            0 if entry_len >= 8 => {
-                let apic_id = entry[3];
-                let flags = le_u32(entry, 4).unwrap_or(0);
-                if (flags & 0x3) != 0 && topo.cpu_count < MAX_CPUS {
-                    topo.apic_ids[topo.cpu_count] = apic_id;
-                    topo.cpu_count += 1;
-                }
-            }
-            // Type 5: Local APIC Address Override (64-bit).
-            5 if entry_len >= 12 => {
-                if let Some(addr) = le_u64(entry, 4) {
-                    topo.lapic_addr = addr;
-                }
-            }
-            // Type 9: Processor Local x2APIC (modern AWS Nitro c7i/c8i/c8a).
-            9 if entry_len >= 16 => {
-                let x2apic_id = le_u32(entry, 4).unwrap_or(0);
-                let flags = le_u32(entry, 8).unwrap_or(0);
-                if (flags & 0x3) != 0 && topo.cpu_count < MAX_CPUS {
-                    topo.apic_ids[topo.cpu_count] = x2apic_id as u8;
-                    topo.cpu_count += 1;
-                }
-            }
-            _ => {}
-        }
-        offset += entry_len;
     }
     Some(topo)
 }

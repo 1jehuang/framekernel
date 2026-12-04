@@ -4,44 +4,15 @@
 //! Firmware tables are untrusted input: arbitrary bytes never panic, never read
 //! outside the slice and never record more than the fixed capacities below.
 
-#[cfg(not(kani))]
-pub const MAX_DRHD: usize = 8;
-/// Proof bound: smaller capacity keeps CBMC tractable; every capacity check
-/// uses the same constant, so the bounds argument is structural.
-#[cfg(kani)]
-pub const MAX_DRHD: usize = 2;
-#[cfg(not(kani))]
-pub const MAX_SCOPES: usize = 16;
-/// Proof bound: smaller capacity keeps CBMC tractable; every capacity check
-/// uses the same constant, so the bounds argument is structural.
-#[cfg(kani)]
-pub const MAX_SCOPES: usize = 2;
-#[cfg(not(kani))]
-pub const MAX_RMRR: usize = 8;
-/// Proof bound: smaller capacity keeps CBMC tractable; every capacity check
-/// uses the same constant, so the bounds argument is structural.
-#[cfg(kani)]
-pub const MAX_RMRR: usize = 2;
-/// Device-scope path hops kept (PCIe switch trees on `.metal` use 2-4).
-pub const MAX_PATH: usize = 6;
-
-const HDR: usize = 36;
-const DMAR_PREFIX: usize = HDR + 12;
-
-/// One PCI endpoint/bridge named by a DMAR device scope: start bus plus a
-/// path of (device, function) hops through bridges (VT-d spec 8.3.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DeviceScope {
-    /// 1 = PCI endpoint, 2 = PCI sub-hierarchy, 3 = IOAPIC, 4 = HPET, 5 = ACPI namespace.
-    pub kind: u8,
-    /// Start bus number.
-    pub bus: u8,
-    /// First hop (kept for single-hop callers).
-    pub dev: u8,
-    pub func: u8,
-    pub path: [(u8, u8); MAX_PATH],
-    pub path_len: u8,
-}
+// Parser and table types: index-based and Verus-proved (root
+// `crates/hal/verus/dmar_parse.rs`, all byte strings, production capacities).
+#[path = "dmar_parse.rs"]
+mod parse;
+#[allow(unused_imports)]
+pub use parse::{
+    DMAR_PREFIX, DeviceScope, DmarInfo, Drhd, HDR, MAX_DRHD, MAX_PATH, MAX_RMRR, MAX_SCOPES, Rmrr,
+    parse_dmar_bytes, parse_scopes,
+};
 
 /// Bridge lookup: `(bus, dev, func)` -> `Some((secondary, subordinate))` if it
 /// is a present type-1 (PCI-to-PCI) function. Production reads config space.
@@ -108,33 +79,7 @@ impl DeviceScope {
     }
 }
 
-/// DMA Remapping Hardware unit Definition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Drhd {
-    pub reg_base: u64,
-    pub segment: u16,
-    /// `INCLUDE_PCI_ALL`: this unit owns every device not claimed by another unit.
-    pub include_all: bool,
-    pub scopes: [DeviceScope; MAX_SCOPES],
-    pub scope_count: usize,
-}
-
 impl Drhd {
-    const EMPTY: Self = Self {
-        reg_base: 0,
-        segment: 0,
-        include_all: false,
-        scopes: [DeviceScope {
-            kind: 0,
-            bus: 0,
-            dev: 0,
-            func: 0,
-            path: [(0, 0); MAX_PATH],
-            path_len: 0,
-        }; MAX_SCOPES],
-        scope_count: 0,
-    };
-
     pub fn scopes(&self) -> &[DeviceScope] {
         &self.scopes[..self.scope_count]
     }
@@ -148,45 +93,10 @@ impl Drhd {
     }
 }
 
-/// Reserved Memory Region Reporting: firmware ranges devices may DMA to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rmrr {
-    pub base: u64,
-    /// Inclusive limit address.
-    pub limit: u64,
-    pub scopes: [DeviceScope; MAX_SCOPES],
-    pub scope_count: usize,
-}
-
 impl Rmrr {
-    const EMPTY: Self = Self {
-        base: 0,
-        limit: 0,
-        scopes: [DeviceScope {
-            kind: 0,
-            bus: 0,
-            dev: 0,
-            func: 0,
-            path: [(0, 0); MAX_PATH],
-            path_len: 0,
-        }; MAX_SCOPES],
-        scope_count: 0,
-    };
-
     pub fn scopes(&self) -> &[DeviceScope] {
         &self.scopes[..self.scope_count]
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DmarInfo {
-    /// Host address width (bits) = HAW field + 1.
-    pub host_addr_width: u8,
-    pub flags: u8,
-    pub drhd: [Drhd; MAX_DRHD],
-    pub drhd_count: usize,
-    pub rmrr: [Rmrr; MAX_RMRR],
-    pub rmrr_count: usize,
 }
 
 impl DmarInfo {
@@ -219,109 +129,6 @@ impl DmarInfo {
             .position(|u| u.segment == 0 && u.claims_with(b, bus, dev, func))
             .or_else(|| units.iter().position(|u| u.segment == 0 && u.include_all))
     }
-}
-
-#[inline]
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    let s = b.get(at..at.checked_add(2)?)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-#[inline]
-fn u64_at(b: &[u8], at: usize) -> Option<u64> {
-    let s = b.get(at..at.checked_add(8)?)?;
-    let mut a = [0u8; 8];
-    a.copy_from_slice(s);
-    Some(u64::from_le_bytes(a))
-}
-
-/// Parse device scopes in `b`, appending up to `MAX_SCOPES`.
-fn parse_scopes(mut b: &[u8], out: &mut [DeviceScope; MAX_SCOPES]) -> usize {
-    let mut n = 0;
-    while let Some(&[kind, len]) = b.get(0..2) {
-        let len = len as usize;
-        if len < 6 || len > b.len() {
-            break;
-        }
-        let entry = &b[..len];
-        // Path is (device, function) pairs starting at offset 6.
-        let hops = (len - 6) / 2;
-        if len >= 8 && hops <= MAX_PATH && n < MAX_SCOPES {
-            let mut path = [(0u8, 0u8); MAX_PATH];
-            let mut i = 0;
-            while i < hops {
-                path[i] = (entry[6 + 2 * i] & 0x1f, entry[7 + 2 * i] & 0x7);
-                i += 1;
-            }
-            out[n] = DeviceScope {
-                kind,
-                bus: entry[5],
-                dev: path[0].0,
-                func: path[0].1,
-                path,
-                path_len: hops as u8,
-            };
-            n += 1;
-        }
-        b = &b[len..];
-    }
-    n
-}
-
-/// Parse a full `DMAR` table (header included). Returns `None` for a bad
-/// signature or a table shorter than the 48-byte DMAR prefix.
-pub fn parse_dmar_bytes(table: &[u8]) -> Option<DmarInfo> {
-    if table.len() < DMAR_PREFIX || table.get(0..4)? != b"DMAR" {
-        return None;
-    }
-    let total =
-        (u32::from_le_bytes([table[4], table[5], table[6], table[7]]) as usize).min(table.len());
-    if total < DMAR_PREFIX {
-        return None;
-    }
-    let table = &table[..total];
-    let mut info = DmarInfo {
-        host_addr_width: table[HDR].saturating_add(1),
-        flags: table[HDR + 1],
-        drhd: [Drhd::EMPTY; MAX_DRHD],
-        drhd_count: 0,
-        rmrr: [Rmrr::EMPTY; MAX_RMRR],
-        rmrr_count: 0,
-    };
-    let mut off = DMAR_PREFIX;
-    while let (Some(ty), Some(len)) = (u16_at(table, off), u16_at(table, off + 2)) {
-        let len = len as usize;
-        if len < 4 {
-            break;
-        }
-        let Some(s) = table.get(off..off.saturating_add(len)) else {
-            break;
-        };
-        match ty {
-            0 if len >= 16 && info.drhd_count < MAX_DRHD => {
-                let d = &mut info.drhd[info.drhd_count];
-                d.include_all = s[4] & 1 != 0;
-                d.segment = u16_at(s, 6).unwrap_or(0);
-                d.reg_base = u64_at(s, 8).unwrap_or(0);
-                d.scope_count = parse_scopes(&s[16..], &mut d.scopes);
-                if d.reg_base != 0 && d.reg_base & 0xfff == 0 {
-                    info.drhd_count += 1;
-                }
-            }
-            1 if len >= 24 && info.rmrr_count < MAX_RMRR => {
-                let r = &mut info.rmrr[info.rmrr_count];
-                r.base = u64_at(s, 8).unwrap_or(0);
-                r.limit = u64_at(s, 16).unwrap_or(0);
-                r.scope_count = parse_scopes(&s[24..], &mut r.scopes);
-                if u16_at(s, 6) == Some(0) && r.base <= r.limit {
-                    info.rmrr_count += 1;
-                }
-            }
-            _ => {}
-        }
-        off += len;
-    }
-    Some(info)
 }
 
 #[cfg(test)]
@@ -540,8 +347,8 @@ mod proofs {
         let buf: [u8; 16] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
-        let mut out = Drhd::EMPTY.scopes;
-        let n = parse_scopes(&buf[..len], &mut out);
+        let mut out = parse::empty_drhd().scopes;
+        let n = parse_scopes(&buf, 0, len, &mut out);
         assert!(n <= MAX_SCOPES);
         for sc in &out[..n] {
             let h = sc.path_len as usize;
