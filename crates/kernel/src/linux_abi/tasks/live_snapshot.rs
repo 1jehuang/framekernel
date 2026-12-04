@@ -180,6 +180,27 @@ fn clone_space(pml4: u64, lagged_vvar: bool) -> Option<u64> {
 /// `FREEZE` flag: also freeze every live descendant process (a process tree).
 pub(in crate::linux_abi) const FREEZE_TREE: u64 = 1;
 
+/// Whether a descendant of `root` is on some CPU right now (not parked).
+fn running_in_tree(s: &Sched, root: i64) -> bool {
+    let mut tree = alloc::vec![root];
+    let mut i = 0;
+    while i < tree.len() {
+        let parent = tree[i];
+        for p in s.parked.values() {
+            if p.proc.task.parent == parent {
+                tree.push(p.proc.pid);
+            }
+        }
+        for &(pid, pp, _, _) in s.running.iter().flatten() {
+            if pp == parent && pid != root {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Freeze the caller (with `FREEZE_TREE`, also its live descendants).
 /// Returns the snapshot id; a thawed clone sees 0.
 pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
@@ -202,6 +223,19 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
     let mut order: Vec<i64> = Vec::new();
     let mut tree_zombies: Vec<(usize, i64, i32)> = Vec::new();
     if flags & FREEZE_TREE != 0 {
+        // A descendant still on another CPU is not parked yet and would be
+        // silently left out: wait for it to park (syscall block or tick).
+        let limit = now_ns().saturating_add(1_000_000_000);
+        while running_in_tree(&s, cur.pid) {
+            if now_ns() > limit {
+                return SyscallAction::Return(-EBUSY);
+            }
+            s.unlocked(|| {
+                // IF=0: keep answering that CPU's shootdowns meanwhile.
+                hal::tlb::service_pending();
+                core::hint::spin_loop();
+            });
+        }
         let mut i = 0;
         let mut pids = alloc::vec![cur.pid];
         while i < pids.len() {
@@ -422,7 +456,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     let root = tree[0].0.pid;
     for (proc, regs) in tree {
         let pid = proc.pid;
-        s.parked.insert(pid, Parked { proc, regs });
+        s.parked.insert(pid, Box::new(Parked { proc, regs }));
         s.rq.enqueue((pid, 0));
     }
     LAST_THAW_NS.store(now_ns().saturating_sub(t0), Ordering::Relaxed);

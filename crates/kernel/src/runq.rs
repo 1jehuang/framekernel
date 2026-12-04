@@ -45,7 +45,22 @@ pub struct RunQueue {
     cpu_ns: BTreeMap<TaskKey, u64>,
     /// Per-CPU running task and the time it was dispatched.
     current: [Option<(TaskKey, u64)>; NCPU],
+    /// Tasks only CPU 0 may run (the session root resumes into its BSP caller).
+    bsp_only: Vec<TaskKey>,
+    /// Wake events so far; `recent` holds the last [`WAKE_RING`] keys.
+    wake_seq: u64,
+    recent: [Option<WaitOn>; WAKE_RING],
+    /// `wake_seq` at the last [`RunQueue::wake_all`].
+    all_seq: u64,
 }
+
+/// Remembered wake keys: a task that blocks after a wake it raced with (it
+/// was still running on another CPU) sees it here and is not parked.
+pub const WAKE_RING: usize = 64;
+
+/// Mirror of the latest `wake_seq`, readable without the scheduler lock (a
+/// syscall entry snapshots it; anything older than the snapshot was seen).
+pub static WAKE_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// CPUs the scheduler tracks (matches `hal::percpu::MAX_CPUS`).
 pub const NCPU: usize = hal::percpu::MAX_CPUS;
@@ -70,7 +85,45 @@ impl RunQueue {
             blocked: BTreeMap::new(),
             cpu_ns: BTreeMap::new(),
             current: [None; NCPU],
+            bsp_only: Vec::new(),
+            wake_seq: 0,
+            recent: [None; WAKE_RING],
+            all_seq: 0,
         }
+    }
+
+    /// Forget every task, in place (no by-value per-CPU table on the stack).
+    pub fn reset(&mut self) {
+        self.ready.clear();
+        self.blocked.clear();
+        self.cpu_ns.clear();
+        self.current.fill(None);
+        self.bsp_only.clear();
+        self.recent.fill(None);
+        self.all_seq = self.wake_seq;
+    }
+
+    fn note_wake(&mut self, key: Option<WaitOn>) {
+        self.wake_seq += 1;
+        self.recent[(self.wake_seq % WAKE_RING as u64) as usize] = key;
+        if key.is_none() {
+            self.all_seq = self.wake_seq;
+        }
+        WAKE_SEQ.store(self.wake_seq, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether any of `on` was signalled after wake event `since` (or the
+    /// ring no longer reaches back that far): a task about to block on `on`
+    /// that started its check at `since` must re-check instead of sleeping.
+    pub fn woken_since(&self, on: &[WaitOn], since: u64) -> bool {
+        if self.wake_seq <= since {
+            return false;
+        }
+        if self.all_seq > since || self.wake_seq - since >= WAKE_RING as u64 {
+            return true;
+        }
+        (since + 1..=self.wake_seq)
+            .any(|q| self.recent[(q % WAKE_RING as u64) as usize].is_some_and(|k| on.contains(&k)))
     }
 
     /// Make a new or woken task runnable (idempotent).
@@ -100,6 +153,7 @@ impl RunQueue {
 
     /// Wake at most `n` tasks waiting on `key`, oldest key order (futex FIFO-ish).
     pub fn wake_n(&mut self, key: WaitOn, n: usize) -> usize {
+        self.note_wake(Some(key));
         let hits: Vec<TaskKey> = self
             .blocked
             .iter()
@@ -115,6 +169,7 @@ impl RunQueue {
 
     /// Wake every blocked task (deadlock breaker; waiters re-check).
     pub fn wake_all(&mut self) -> usize {
+        self.note_wake(None);
         let hits: Vec<TaskKey> = self.blocked.keys().copied().collect();
         for t in &hits {
             self.enqueue(*t);
@@ -145,6 +200,7 @@ impl RunQueue {
     pub fn remove(&mut self, t: TaskKey) {
         self.ready.retain(|x| *x != t);
         self.blocked.remove(&t);
+        self.bsp_only.retain(|x| *x != t);
         for c in self.current.iter_mut() {
             if c.map(|c| c.0) == Some(t) {
                 *c = None;
@@ -177,9 +233,46 @@ impl RunQueue {
     pub fn pick_next_on(&mut self, cpu: usize, now_ns: u64) -> Option<TaskKey> {
         self.expire(now_ns);
         self.put_current(cpu, now_ns);
-        let t = self.ready.pop_front()?;
+        let i = if cpu == 0 {
+            0
+        } else {
+            self.ready.iter().position(|t| !self.bsp_only.contains(t))?
+        };
+        let t = self.ready.remove(i)?;
         self.current[cpu] = Some((t, now_ns));
         Some(t)
+    }
+
+    /// Switch CPU `cpu` directly to runnable `t` (vfork child handoff).
+    pub fn run_on(&mut self, cpu: usize, t: TaskKey, now_ns: u64) {
+        self.put_current(cpu, now_ns);
+        self.blocked.remove(&t);
+        self.ready.retain(|x| *x != t);
+        self.current[cpu] = Some((t, now_ns));
+    }
+
+    /// Only CPU 0 may run `t` from now on.
+    pub fn pin_bsp(&mut self, t: TaskKey) {
+        if !self.bsp_only.contains(&t) {
+            self.bsp_only.push(t);
+        }
+    }
+
+    /// True if a CPU other than `cpu` is running a task.
+    pub fn running_elsewhere(&self, cpu: usize) -> bool {
+        self.current
+            .iter()
+            .enumerate()
+            .any(|(c, t)| c != cpu && t.is_some())
+    }
+
+    /// True if some queued task may run on CPU `cpu`.
+    pub fn has_work_for(&self, cpu: usize) -> bool {
+        if cpu == 0 {
+            !self.ready.is_empty()
+        } else {
+            self.ready.iter().any(|t| !self.bsp_only.contains(t))
+        }
     }
 
     /// Give up CPU `cpu` without picking (it goes idle); the task is
@@ -203,8 +296,8 @@ impl RunQueue {
     pub fn should_preempt_on(&mut self, cpu: usize, now_ns: u64) -> bool {
         self.expire(now_ns);
         match self.current[cpu] {
-            Some((_, since)) => !self.ready.is_empty() && now_ns.saturating_sub(since) >= SLICE_NS,
-            None => !self.ready.is_empty(),
+            Some((_, since)) => self.has_work_for(cpu) && now_ns.saturating_sub(since) >= SLICE_NS,
+            None => self.has_work_for(cpu),
         }
     }
 
@@ -244,6 +337,31 @@ impl RunQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_raced_before_block_is_not_lost() {
+        let mut rq = RunQueue::new();
+        let p = WaitOn::PipeReadable(7);
+        let since = rq.wake_seq;
+        // Writer on another CPU wakes before the reader blocked: no hit.
+        assert_eq!(rq.wake(p), 0);
+        assert!(rq.woken_since(&[p], since));
+        assert!(!rq.woken_since(&[WaitOn::PipeReadable(8)], since));
+        assert!(!rq.woken_since(&[p], rq.wake_seq));
+    }
+
+    #[test]
+    fn wake_ring_overflow_and_wake_all_are_conservative() {
+        let mut rq = RunQueue::new();
+        let since = rq.wake_seq;
+        for i in 0..WAKE_RING {
+            rq.wake(WaitOn::Futex(1, i as u64));
+        }
+        assert!(rq.woken_since(&[WaitOn::Sleep], since));
+        let since = rq.wake_seq;
+        rq.wake_all();
+        assert!(rq.woken_since(&[WaitOn::Sleep], since));
+    }
 
     #[test]
     fn round_robin_and_slice_preemption() {
@@ -353,5 +471,27 @@ mod tests {
         assert_eq!(rq.pick_next_on(0, 2 * SLICE_NS), Some((2, 0)));
         assert_eq!(rq.cpu_ns((1, 0)), 2 * SLICE_NS);
         assert_eq!(rq.cpu_ns((2, 0)), SLICE_NS);
+    }
+
+    #[test]
+    fn bsp_pinned_root_and_direct_handoff() {
+        let mut rq = RunQueue::new();
+        rq.enqueue((1, 0));
+        rq.pin_bsp((1, 0));
+        rq.enqueue((2, 0));
+        assert!(rq.has_work_for(1));
+        assert_eq!(rq.pick_next_on(1, 0), Some((2, 0)));
+        assert!(!rq.has_work_for(1));
+        assert_eq!(rq.pick_next_on(2, 0), None);
+        assert!(rq.running_elsewhere(0));
+        assert_eq!(rq.pick_next_on(0, 0), Some((1, 0)));
+        rq.block((3, 0), &[WaitOn::Sleep], None);
+        rq.run_on(1, (3, 0), 5);
+        assert_eq!(rq.current_on(1), Some((3, 0)));
+        assert_eq!(rq.runnable(), 1); // (2, 0) went back to the queue
+        rq.remove((1, 0));
+        rq.enqueue((1, 0));
+        assert_eq!(rq.pick_next_on(2, 6), Some((2, 0)));
+        assert_eq!(rq.pick_next_on(3, 6), Some((1, 0))); // unpinned on exit
     }
 }

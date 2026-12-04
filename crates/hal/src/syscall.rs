@@ -323,7 +323,13 @@ pub type SyscallHandler = fn(SyscallArgs) -> SyscallAction;
 
 /// Timer-preemption hook: gets the full interrupted Ring 3 image (`iret` set)
 /// and returns the task to resume plus its PML4, or `None` to keep running.
+/// A returned PML4 of [`PREEMPT_KILL_CURRENT`] instead kills the interrupted
+/// task with SIGKILL through the fatal-trap path (the regs are ignored).
 pub type PreemptHook = fn(&UserRegs) -> Option<(UserRegs, u64)>;
+
+/// Sentinel PML4 for [`PreemptHook`]: SIGKILL the interrupted task (a kill
+/// from another CPU of a task running here without syscalls).
+pub const PREEMPT_KILL_CURRENT: u64 = u64::MAX;
 
 /// Fatal Ring 3 trap (signal number): retire the current task and return the
 /// next one to run, or `None` to end the whole user entry.
@@ -1229,6 +1235,15 @@ pub(crate) mod x86_64 {
         let Some((next, pml4)) = hook(&cur) else {
             return;
         };
+        if pml4 == super::PREEMPT_KILL_CURRENT {
+            // Ring 3 timer frame: retire the task like a fatal trap.
+            kill_current_from_trap(9);
+            let code = crate::trap::user_fault_exit_code();
+            if code != 0 {
+                terminate_user_from_trap(code);
+            }
+            return;
+        }
         load_next_image(frame, &next, pml4);
     }
 

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# SMP3b: the full rustc acceptance under -smp 4. Ring 3 tasks run on APs, so
+# sched_probe's CPU hog must be preempted by the AP's own LAPIC tick and its
+# cross-CPU SIGKILL must land (resched IPI -> preempt_user), or the probe hangs.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RUSTC_SMP=4 "$ROOT/scripts/run-qemu-rustc.sh"
+LOG="$ROOT/target/qemu-rustc.serial.log"
+line=$(grep -F 'scheduler acceptance: pingpong/hog/futex passed' "$LOG" | head -n1)
+ticks=$(sed -nE 's/.* ap_ticks=([0-9]+).*/\1/p' <<<"$line")
+if [[ -z "$ticks" || "$ticks" -eq 0 ]]; then
+  echo "FAIL: no AP preempt ticks under -smp 4 (ap_ticks=${ticks:-missing})" >&2
+  exit 1
+fi
+echo "PASS: rustc acceptance under -smp 4, AP preempt ticks=$ticks"

@@ -84,14 +84,14 @@ check_markers() {
 }
 
 # TTLs exactly as aws-4way-bench.sh computes them (measured per-sample x SAMPLES x 1.5).
-: "${RK_SAMPLE_SECS:=56}" "${LINUX_SAMPLE_SECS:=11}" "${GVISOR_SAMPLE_SECS:=22}" "${FC_SAMPLE_SECS:=22}" "${TTL_FLOOR_SECS:=900}"
+: "${RK_SAMPLE_SECS:=56}" "${LINUX_SAMPLE_SECS:=11}" "${GVISOR_SAMPLE_SECS:=22}" "${FC_SAMPLE_SECS:=11}" "${TTL_FLOOR_SECS:=900}"
 export RK_SAMPLE_SECS LINUX_SAMPLE_SECS GVISOR_SAMPLE_SECS FC_SAMPLE_SECS TTL_FLOOR_SECS
 # SNAP_BENCH=1 (live-snapshot workload, scripts/snap-bench-host.py) adds
 # SNAP_EXTRA_SECS to every instance: 2 sizes x SNAP_SAMPLES checkpoint rounds.
-: "${SNAP_BENCH:=0}" "${SNAP_EXTRA_SECS:=750}"
+: "${SNAP_BENCH:=0}" "${SNAP_EXTRA_SECS:=1200}"
 export SNAP_BENCH SNAP_EXTRA_SECS
 # FORKRSS_BENCH (default ON here): fork_rss 64/512/2048 MB, n=30, all 4 systems.
-: "${FORKRSS_BENCH:=1}" "${FORKRSS_EXTRA_SECS:=300}"
+: "${FORKRSS_BENCH:=1}" "${FORKRSS_EXTRA_SECS:=600}"
 export FORKRSS_BENCH FORKRSS_EXTRA_SECS
 ttl() { local t=$(( $1 * SAMPLES * 3 / 2 )); (( t > TTL_FLOOR_SECS )) || t=$TTL_FLOOR_SECS; [[ "$SNAP_BENCH" == 1 ]] && t=$((t + SNAP_EXTRA_SECS)); [[ "$FORKRSS_BENCH" == 1 ]] && t=$((t + FORKRSS_EXTRA_SECS)); echo "$t"; }
 G=180  # TTL guard grace per instance
@@ -103,28 +103,11 @@ NOW=$(aws ec2 describe-spot-price-history --region "$REGION" --instance-types "$
   --query 'min(SpotPriceHistory[].SpotPrice)' --output text 2>/dev/null) || NOW=
 [[ $NOW =~ ^[0-9.]+$ ]] || NOW=unknown
 export SPOT_MAX_PRICE="${SPOT_MAX_PRICE:-1.60}"
-# SPOT=0: on-demand. No MaxPrice exists, so budget at the published on-demand
-# rate (AWS Pricing API, us-east-1 c8a.metal-24xl = $5.17296/h on 2026-12-04);
-# ONDEMAND_USD_H overrides. Both 'now' and worst case use it.
-if [[ $SPOT != 1 ]]; then
-  OD=$(aws pricing get-products --region us-east-1 --service-code AmazonEC2 --filters \
-    Type=TERM_MATCH,Field=instanceType,Value="$AWS_METAL_TYPE" Type=TERM_MATCH,Field=operatingSystem,Value=Linux \
-    Type=TERM_MATCH,Field=tenancy,Value=Shared Type=TERM_MATCH,Field=preInstalledSw,Value=NA \
-    Type=TERM_MATCH,Field=capacitystatus,Value=Used Type=TERM_MATCH,Field=regionCode,Value="$REGION" \
-    --query 'PriceList[0]' --output text 2>/dev/null | grep -o '"USD":"[0-9.]*"' | head -1 | grep -o '[0-9.]*[0-9]') || OD=
-  ONDEMAND_USD_H="${ONDEMAND_USD_H:-$OD}"
-  [[ $ONDEMAND_USD_H =~ ^[0-9.]+$ ]] && [[ $ONDEMAND_USD_H != 0* ]] || { echo "[combined] SPOT=0: cannot read on-demand price; set ONDEMAND_USD_H; refusing" >&2; exit 2; }
-  SPOT_MAX_PRICE=$ONDEMAND_USD_H NOW=$ONDEMAND_USD_H  # launchers ignore it unless SPOT=1
-fi
-# TTL sizing evidence (rehearsal 30ce0b4, SAMPLES=2, summed measured ns): snap
-# <=6.6 s and forkrss rt <=17 s per system, i.e. <=~350 s at n=30, so 750+300 s
-# extras keep >2.5x margin. FC bench was ~21 s/sample (63 s / 3 incl. warmup),
-# above the old 11 s guess, so FC_SAMPLE_SECS=22. Whole 3-system rehearsal
-# wall time: 131-205 s.
+[[ $SPOT == 1 ]] || { echo "[combined] SPOT=0 not budgeted; refusing" >&2; exit 2; }
 plan() {
   local acc=$((ACCEPT_TTL+G)) rk=$(( $(ttl "$RK_SAMPLE_SECS")+G )) li=$(( $(ttl "$LINUX_SAMPLE_SECS")+G ))
   local gv=$(( $(ttl "$GVISOR_SAMPLE_SECS")+G )) fc=$(( $(ttl "$FC_SAMPLE_SECS")+G ))
-  echo "[combined] plan rev=$REV type=$AWS_METAL_TYPE region=$REGION spot=$SPOT samples=$SAMPLES snap=$SNAP_BENCH forkrss=$FORKRSS_BENCH spot_now=\$$NOW/h bid_cap=\$$SPOT_MAX_PRICE/h${ONDEMAND_USD_H:+ (on-demand rate)}"
+  echo "[combined] plan rev=$REV type=$AWS_METAL_TYPE region=$REGION spot=$SPOT samples=$SAMPLES snap=$SNAP_BENCH forkrss=$FORKRSS_BENCH spot_now=\$$NOW/h bid_cap=\$$SPOT_MAX_PRICE/h"
   echo "  0. runner: cloud-qemu --rev $REV build-combined-inputs-job.sh (BIOS_FEATURES=jcode-workload)"
   echo "  1. acceptance: 1x $AWS_METAL_TYPE, TTL ${ACCEPT_TTL}s+${G}s guard; markers:"
   printf '       %s\n' "${JCODE_MARKERS[@]}" "P0.5 AP Ring 3: gate open, N/N APs armed ... N/N APs (N=${EXPECT_APS:-95})" "[verdict] ena=ok" "$ENA_STALE_MARKER" "/$ENA_IRQ_RE/" "$ENA_ATTACH_MARKER" "/$NVME_IRQ_RE/"

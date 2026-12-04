@@ -17,6 +17,7 @@ use crate::runq::{RunQueue, WaitOn};
 use crate::timedwait::{self, ETIMEDOUT, Timeout};
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use hal::mm::SpinLockGuard;
 use hal::syscall::UserRegs;
 
 /// Woken whenever any task switches out: pipe/epoll/poll readiness may have
@@ -61,7 +62,9 @@ struct Parked {
 }
 
 pub(super) struct Sched {
-    parked: BTreeMap<i64, Parked>,
+    /// Boxed: a by-value `Parked` (~7 KiB) made every B-tree node op a
+    /// multi-KiB debug frame on the syscall stack (#DF overflow).
+    parked: BTreeMap<i64, Box<Parked>>,
     rq: RunQueue,
     /// `(parent, pid, status, vpid)` of exited, unreaped children (`vpid`:
     /// the pid its parent sees, see `ProcessContext::vpid`).
@@ -76,6 +79,18 @@ pub(super) struct Sched {
     /// Snapshot result mailbox `(poster, its parent, bytes)`: freed when
     /// collected, when the parent reaps the poster, or when the parent exits.
     mailbox: Vec<(i64, i64, [u8; 16])>,
+    /// The root is exiting: APs stop dispatching and go idle.
+    draining: bool,
+    /// `pid -> parent` of tasks current on some CPU (neither parked nor
+    /// zombie). Authoritative for their parent: exit reparents here, and
+    /// [`off_cpu`] writes it back when the task parks.
+    /// Per CPU `(pid, parent, child_event, (ns, vpid))`; allocation-free.
+    /// `child_event`: a child exited since this task's last `prepare_wait`,
+    /// so a wait that then blocks must not sleep through the missed wake.
+    running: [Option<(i64, i64, bool, (u64, i64))>; crate::runq::NCPU],
+    /// Per CPU: pid that another CPU SIGKILLed while it ran here; the next
+    /// Ring 3 tick (or its next park) retires it.
+    doom: [Option<i64>; crate::runq::NCPU],
     /// cgroup `pids`: non-root tasks of this session (live or unreaped
     /// zombie), charged before creation (fork/vfork/thaw), uncharged when
     /// reaped, reset at session teardown.
@@ -117,6 +132,17 @@ pub(super) fn cgroup_members(cur: &ProcessContext) -> (Vec<i64>, Vec<i64>) {
                 .filter(|t| t.state != crate::thread::ThreadState::Exited)
                 .map(|t| t.tid as i64),
         );
+    }
+    // Tasks current on another CPU are neither `cur` nor parked. Their
+    // thread tables live with them, so list only the main thread.
+    let me = hal::percpu::cpu_id();
+    for (c, e) in s.running.iter().enumerate() {
+        if let Some((pid, _, _, (ns, vpid))) = *e {
+            if c != me && pid != cur.pid && ns == cur.task.ns {
+                procs.push(vpid);
+                threads.push(vpid);
+            }
+        }
     }
     procs.sort_unstable();
     procs.dedup();
@@ -190,11 +216,24 @@ fn resolve_vpid(s: &Sched, ns: u64, pid: i64) -> i64 {
     if ns == 0 || pid <= 0 {
         return pid;
     }
+    // A task current on another CPU is not parked but still resolvable.
     s.parked
         .values()
-        .map(|p| &p.proc)
-        .find(|p| p.task.ns == ns && p.vpid == pid && p.pid != pid)
-        .map_or(pid, |p| p.pid)
+        .map(|p| (p.proc.pid, (p.proc.task.ns, p.proc.vpid)))
+        .chain(s.running.iter().flatten().map(|e| (e.0, e.3)))
+        .find(|&(real, v)| v == (ns, pid) && real != pid)
+        .map_or(pid, |(real, _)| real)
+}
+
+/// Namespace of live task `pid`, parked or current on some CPU.
+fn task_ns(s: &Sched, pid: i64) -> Option<u64> {
+    s.parked.get(&pid).map(|p| p.proc.task.ns).or_else(|| {
+        s.running
+            .iter()
+            .flatten()
+            .find(|e| e.0 == pid)
+            .map(|e| e.3.0)
+    })
 }
 
 /// The pid a parent in namespace `pns` knows `child` by: its frozen `vpid`
@@ -256,6 +295,9 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     switches: 0,
     ns_refs: BTreeMap::new(),
     mailbox: Vec::new(),
+    draining: false,
+    running: [None; crate::runq::NCPU],
+    doom: [None; crate::runq::NCPU],
     pids: crate::quota::TaskLedger::new(PIDS_MAX),
 });
 
@@ -353,6 +395,45 @@ pub fn sched_counters() -> (u64, u64) {
     (s.preempts, s.switches)
 }
 
+/// A child of `parent` exited or was killed. If `parent` is current on a
+/// CPU it may be between `prepare_wait` and blocking: remember the event.
+fn child_event(s: &mut Sched, parent: i64) {
+    for e in s.running.iter_mut().flatten() {
+        if e.0 == parent {
+            e.2 = true;
+        }
+    }
+}
+
+/// Take `pid`'s pending child event.
+fn take_child_event(s: &mut Sched, pid: i64) -> bool {
+    let mut had = false;
+    for e in s.running.iter_mut().flatten() {
+        if e.0 == pid {
+            had |= core::mem::replace(&mut e.2, false);
+        }
+    }
+    had
+}
+
+/// `proc` becomes current on this CPU.
+fn on_cpu(s: &mut Sched, proc: &ProcessContext) {
+    let v = (proc.task.ns, proc.vpid);
+    s.running[hal::percpu::cpu_id()] = Some((proc.pid, proc.task.parent, false, v));
+}
+
+/// `proc` stops being current: adopt any reparenting done meanwhile.
+fn off_cpu(s: &mut Sched, proc: &mut ProcessContext) {
+    for e in s.running.iter_mut() {
+        if let Some((pid, pp, _, _)) = *e {
+            if pid == proc.pid {
+                proc.task.parent = pp;
+                *e = None;
+            }
+        }
+    }
+}
+
 /// Adopt the running process as the session root on its first syscall.
 fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
     if s.root.is_none() {
@@ -362,7 +443,10 @@ fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
         proc.task.owns_pml4 = false;
         let k = (proc.pid, 0);
         s.rq.enqueue(k);
+        // The root returns into its BSP caller (`enter_user_mode`).
+        s.rq.pin_bsp(k);
         s.rq.pick_next(now_ns());
+        hal::percpu::set_ap_idle_hook(ap_dispatch);
     }
 }
 
@@ -389,82 +473,253 @@ pub(super) fn with_session<R>(f: impl FnOnce(&mut ProcessContext, &mut Sched) ->
 /// preemption tick plus margin).
 const IDLE_SPIN_NS: u64 = 5_000_000;
 
-/// Pick the next runnable task, idling (spinning to the earliest deadline)
-/// when only sleepers remain. A full deadlock spuriously wakes everyone, so a
-/// genuinely stuck workload spins like a hung Linux one instead of panicking.
 /// CPU 0 `hlt` wakeups in the idle loop: the idle wakeup rate the NIC-IRQ
 /// acceptance bounds.
-static IDLE_WAKES: AtomicU64 = AtomicU64::new(0);
-/// CPU 0 idle-loop busy-spin iterations (a deadline under one tick away).
-static IDLE_SPINS: AtomicU64 = AtomicU64::new(0);
+static IDLE_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// CPU 0 idle-loop busy-spin iterations (a deadline under one tick away,
+/// e.g. the 1 ms NIC poll): idle CPU burned instead of halted.
+static IDLE_SPINS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn idle_spins() -> u64 {
-    IDLE_SPINS.load(Ordering::Relaxed)
+    IDLE_SPINS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) fn idle_wakes() -> u64 {
-    IDLE_WAKES.load(Ordering::Relaxed)
+    IDLE_WAKES.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-fn pick(s: &mut Sched) -> i64 {
+/// Pick the next runnable task for this CPU. CPU 0 idles (with `SCHED`
+/// released, so other CPUs can wake work) until one is runnable; when only
+/// sleepers remain and no other CPU runs a task, a full deadlock spuriously
+/// wakes everyone, so a genuinely stuck workload spins like a hung Linux one
+/// instead of panicking. An AP returns `None` instead of idling here.
+#[inline(never)]
+fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
+    let cpu = hal::percpu::cpu_id();
+    // The session root is tearing everything down: APs take nothing new.
+    if cpu != 0 && s.draining {
+        return None;
+    }
+    kick_idle_aps(s);
     loop {
         let now = now_ns();
-        if let Some(k) = s.rq.pick_next(now) {
-            return k.0;
+        if let Some(k) = s.rq.pick_next_on(cpu, now) {
+            return Some(k.0);
         }
-        match s.rq.next_deadline() {
-            Some(d) => {
-                // HLT through whole ticks; spin only the sub-tick remainder
-                // so short sleeps stay precise. Not tenant CPU usage.
-                let t0 = hal::rng::rdtsc();
-                while now_ns() < d {
-                    if d.saturating_sub(now_ns()) <= IDLE_SPIN_NS
-                        || !hal::trap::idle_until_interrupt()
-                    {
-                        core::hint::spin_loop();
-                        IDLE_SPINS.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        IDLE_WAKES.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                crate::stats::idle(hal::rng::rdtsc().wrapping_sub(t0));
+        if cpu != 0 {
+            return None;
+        }
+        // A NIC completion interrupt (which woke the `hlt` below) makes the
+        // I/O waiters runnable again so they re-poll the socket stack.
+        if hal::trap::take_device_irq() {
+            s.rq.wake(IO);
+            continue;
+        }
+        let deadline = s.rq.next_deadline();
+        // With interrupt-driven NIC completions, I/O waiters with no timed
+        // deadline are not a deadlock: the next frame wakes them.
+        if deadline.is_none() && !s.rq.running_elsewhere(cpu) && !hal::trap::net_irq_live() {
+            s.rq.wake_all();
+            continue;
+        }
+        // HLT through whole ticks; spin only the sub-tick remainder so
+        // short sleeps stay precise. Idle in the base space: the task last
+        // run here is parked and may exit (and free its tables) elsewhere.
+        if s.base != 0 && paging::active_pml4() != s.base {
+            paging::switch_pml4(s.base);
+        }
+        // Not tenant CPU usage.
+        let t0 = hal::rng::rdtsc();
+        s.unlocked(|| {
+            let left = deadline.map_or(u64::MAX, |d| d.saturating_sub(now_ns()));
+            if left <= IDLE_SPIN_NS || !hal::trap::idle_until_interrupt() {
+                // IF=0 here: answer AP shootdowns (an exiting AP task's
+                // teardown) or they time out and leak the freed frames.
+                hal::tlb::service_pending();
+                core::hint::spin_loop();
+                IDLE_SPINS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            } else {
+                IDLE_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
-            None => {
-                s.rq.wake_all();
-            }
+        });
+        crate::stats::idle(hal::rng::rdtsc().wrapping_sub(t0));
+    }
+}
+
+/// Resched-IPI idle APs that have runnable work (SMP dispatch).
+fn kick_idle_aps(s: &Sched) {
+    if !hal::percpu::ap_entry_allowed() || s.draining {
+        return;
+    }
+    let me = hal::percpu::cpu_id();
+    let mut budget = s.rq.runnable();
+    for cpu in s.rq.idle_cpus(hal::percpu::online()) {
+        if budget == 0 {
+            break;
+        }
+        // The BSP idles in `pick` (HLT, no tick needed while another CPU
+        // runs): a wake from an AP must interrupt it too.
+        if cpu != me && s.rq.has_work_for(cpu) {
+            hal::percpu::send_resched_ipi(cpu);
+            budget -= 1;
         }
     }
+}
+
+/// `resume_user` exit code an AP's task returns with when its CPU goes idle
+/// (the task is parked or gone; the AP idle hook dispatches again).
+pub(super) const AP_IDLE_EXIT: i32 = 0x4150;
+
+/// AP idle hook: run runnable tasks on this AP until none is left for it.
+pub fn ap_dispatch() {
+    let cpu = hal::percpu::cpu_id();
+    if cpu == 0 {
+        return;
+    }
+    // Once per AP: a Ring 3 CPU hog here must still be preempted and killable.
+    hal::trap::arm_ap_preempt_timer(250_000);
+    loop {
+        let (regs, pml4) = {
+            let mut g = cur_proc().lock();
+            let mut s = SCHED.lock();
+            if s.root.is_none() || s.draining || g.is_some() {
+                return;
+            }
+            let Some(k) = s.rq.pick_next_on(cpu, now_ns()) else {
+                return;
+            };
+            let n = s.parked.remove(&k.0).expect("runnable task is parked");
+            let pml4 = n.proc.task.pml4;
+            s.switches += 1;
+            on_cpu(&mut s, &n.proc);
+            *g = Some(n.proc);
+            (n.regs, pml4)
+        };
+        let mut code = hal::syscall::resume_user(&regs, pml4, super::handle_syscall);
+        // A rejected image (or any non-idle return) leaves the task current:
+        // kill it like a fatal signal and keep dispatching.
+        while code != AP_IDLE_EXIT && cur_proc().lock().is_some() {
+            code = match exit_process(128 + 11) {
+                SyscallAction::SwitchTask { regs, pml4 } => {
+                    hal::syscall::resume_user(&regs, pml4, super::handle_syscall)
+                }
+                _ => AP_IDLE_EXIT,
+            };
+        }
+        // Idle in the kernel space, never a parked task's tables: that task
+        // may exit elsewhere and free them while this AP keeps taking ticks.
+        let k = hal::tlb::kernel_root();
+        if k != 0 && paging::active_pml4() != k {
+            paging::switch_pml4(k);
+        }
+    }
+}
+
+/// What [`switch_out`] did.
+enum Switch {
+    /// The current task keeps running.
+    Keep,
+    /// Resume this task image in this address space.
+    To(UserRegs, u64),
+    /// Nothing runnable for this AP: the task is parked, the CPU goes idle.
+    Idle,
+}
+
+impl Switch {
+    /// `keep` is built only when needed: debug-build frames hold every
+    /// `UserRegs` copy, and the futex/block path runs deep on the syscall stack.
+    fn action(self, keep: impl FnOnce() -> SyscallAction) -> SyscallAction {
+        match self {
+            Switch::Keep => keep(),
+            Switch::To(regs, pml4) => SyscallAction::SwitchTask { regs, pml4 },
+            Switch::Idle => SyscallAction::Exit(AP_IDLE_EXIT),
+        }
+    }
+}
+
+/// Per CPU: `runq::WAKE_SEQ` when its current syscall started.
+static SYSCALL_WAKE_SEQ: [AtomicU64; crate::runq::NCPU] =
+    [const { AtomicU64::new(0) }; crate::runq::NCPU];
+
+/// Syscall entry: wakes up to now are seen by whatever this syscall checks.
+pub(super) fn note_syscall_entry() {
+    let seq = crate::runq::WAKE_SEQ.load(core::sync::atomic::Ordering::Acquire);
+    SYSCALL_WAKE_SEQ[hal::percpu::cpu_id()].store(seq, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn syscall_wake_seq(cpu: usize) -> u64 {
+    SYSCALL_WAKE_SEQ[cpu].load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Park the current task with `regs` (optionally blocked) and resume the next
-/// one. Returns `None` if the current task itself should keep running.
-fn switch_out(
-    regs: UserRegs,
-    block: Option<(&[WaitOn], Option<u64>)>,
-    preempt: bool,
-) -> Option<(UserRegs, u64)> {
+/// one. Only an AP outside the timer path (`may_idle`) may go idle.
+fn switch_out(regs: UserRegs, block: Option<(&[WaitOn], Option<u64>)>, preempt: bool) -> Switch {
     let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
-    let cur = g.as_mut()?;
+    let Some(cur) = g.as_mut() else {
+        return Switch::Keep;
+    };
     ensure_session(cur, &mut s);
     let key = (cur.pid, 0);
+    let cpu = hal::percpu::cpu_id();
+    // Before this CPU's own IO wake below, which must not count as missed.
+    let raced = block.is_some_and(|(on, _)| s.rq.woken_since(on, syscall_wake_seq(cpu)));
     s.rq.wake(IO);
     if let Some((on, deadline)) = block {
-        s.rq.block(key, on, deadline);
+        // A wake that ran on another CPU after this syscall's check but
+        // before this block found nobody blocked: re-issue instead.
+        let missed =
+            raced || (on.contains(&WaitOn::ChildOf(cur.pid)) && take_child_event(&mut s, cur.pid));
+        if !missed {
+            s.rq.block(key, on, deadline);
+        }
     }
-    let next = pick(&mut s);
-    if next == cur.pid {
-        return None;
-    }
+    // Park first: while `pick` idles with `SCHED` released, another CPU
+    // may wake and run this task.
     let mut cur = g.take().expect("current");
+    off_cpu(&mut s, &mut cur);
     cur.flush_wbuf();
-    let mut n = s.parked.remove(&next).expect("runnable task is parked");
-    let pml4 = n.proc.task.pml4;
-    s.parked.insert(cur.pid, Parked { proc: cur, regs });
+    let pid = cur.pid;
+    s.parked.insert(pid, Box::new(Parked { proc: cur, regs }));
+    if !preempt && s.doom[cpu] == Some(pid) {
+        // SIGKILLed from another CPU before a Ring 3 tick: retire it now,
+        // off its own page tables.
+        s.doom[cpu] = None;
+        if s.base != 0 {
+            paging::switch_pml4(s.base);
+        }
+        kill_parked(&mut s, pid, SIGKILL, None);
+    }
+    let next = match pick(&mut s) {
+        Some(n) => n,
+        None if cpu != 0 && !preempt => {
+            // Never idle on a parked task's page tables: another CPU may
+            // run it, exit it, and free them under this CPU's CR3.
+            if s.base != 0 {
+                paging::switch_pml4(s.base);
+            }
+            return Switch::Idle;
+        }
+        None => {
+            // Timer path on an AP: the work it saw was taken; keep going.
+            s.rq.run_on(cpu, key, now_ns());
+            pid
+        }
+    };
+    let Parked { proc, regs } = *s.parked.remove(&next).expect("runnable task is parked");
+    let pml4 = proc.task.pml4;
+    on_cpu(&mut s, &proc);
+    *g = Some(proc);
+    if next == pid && paging::active_pml4() == pml4 {
+        return Switch::Keep;
+    }
+    if next == pid {
+        // `pick` idled in the base space: resume this task in its own.
+        return Switch::To(regs, pml4);
+    }
     s.switches += 1;
     s.preempts += u64::from(preempt);
-    *g = Some(n.proc);
-    Some((n.regs, pml4))
+    Switch::To(regs, pml4)
 }
 
 /// Block the caller on `on` and re-issue syscall `nr` when woken.
@@ -516,18 +771,16 @@ fn block_and_retry_inner(
             .try_lock()
             .is_some_and(|mut s| s.root.is_some() && s.rq.should_preempt(now_ns()));
         if slice_up {
-            if let Some((r, pml4)) = switch_out(regs, None, true) {
-                return SyscallAction::SwitchTask { regs: r, pml4 };
+            match switch_out(regs, None, true) {
+                Switch::Keep => {}
+                s => return s.action(|| SyscallAction::SwitchThread(regs)),
             }
         }
         if let Some(a) = rotate_thread(regs) {
             return a;
         }
     }
-    match switch_out(regs, Some((on, deadline)), false) {
-        Some((r, pml4)) => SyscallAction::SwitchTask { regs: r, pml4 },
-        None => SyscallAction::SwitchThread(regs),
-    }
+    switch_out(regs, Some((on, deadline)), false).action(|| SyscallAction::SwitchThread(regs))
 }
 
 /// Park the active thread (`regs`) and resume the next runnable sibling.
@@ -564,10 +817,7 @@ fn rotate_thread(regs: UserRegs) -> Option<SyscallAction> {
 pub(super) fn yield_process() -> SyscallAction {
     let mut regs = hal::syscall::current_user_regs();
     regs.rax = 0;
-    match switch_out(regs, None, false) {
-        Some((r, pml4)) => SyscallAction::SwitchTask { regs: r, pml4 },
-        None => SyscallAction::Return(0),
-    }
+    switch_out(regs, None, false).action(|| SyscallAction::Return(0))
 }
 
 /// Timed-wait bookkeeping for a re-issued call: `Some(0)` means the deadline
@@ -772,8 +1022,14 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
 /// task is runnable. Runs on the trap stack with IF off; never blocks.
 pub fn preempt_hook(regs: &UserRegs) -> Option<(UserRegs, u64)> {
     {
+        let cpu = hal::percpu::cpu_id();
         let mut s = SCHED.try_lock()?;
         s.root?;
+        if doomed_here(s.doom[cpu], s.running[cpu]) {
+            // SIGKILL from another CPU: hal retires it via `user_fault_hook`.
+            s.doom[cpu] = None;
+            return Some((*regs, hal::syscall::PREEMPT_KILL_CURRENT));
+        }
         if !s.rq.should_preempt(now_ns()) {
             return None;
         }
@@ -781,7 +1037,10 @@ pub fn preempt_hook(regs: &UserRegs) -> Option<(UserRegs, u64)> {
     if cur_proc().try_lock().is_none() {
         return None;
     }
-    switch_out(*regs, None, true)
+    match switch_out(*regs, None, true) {
+        Switch::To(r, pml4) => Some((r, pml4)),
+        Switch::Keep | Switch::Idle => None,
+    }
 }
 
 /// Fork a full copy of the caller (`fork`, `clone(SIGCHLD)`): the child gets a
@@ -827,12 +1086,13 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
     child_regs.rax = 0;
     s.parked.insert(
         pid,
-        Parked {
+        Box::new(Parked {
             proc: child,
             regs: child_regs,
-        },
+        }),
     );
     s.rq.enqueue((pid, 0));
+    kick_idle_aps(&s);
     SyscallAction::Return(pid)
 }
 
@@ -865,14 +1125,16 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
     }
     // The parent resumes (not re-issues) with the child's pid once woken.
     regs.rax = pid as u64;
-    let parent = g.take().expect("current");
+    let mut parent = g.take().expect("current");
+    off_cpu(&mut s, &mut parent);
     let ppid = parent.pid;
     s.rq.block((ppid, 0), &[WaitOn::VforkDone(pid)], None);
-    s.parked.insert(ppid, Parked { proc: parent, regs });
-    s.rq.enqueue((pid, 0));
-    let next = pick(&mut s);
-    debug_assert_eq!(next, pid);
+    s.parked
+        .insert(ppid, Box::new(Parked { proc: parent, regs }));
+    // The child runs first, on this CPU.
+    s.rq.run_on(hal::percpu::cpu_id(), (pid, 0), now_ns());
     s.switches += 1;
+    on_cpu(&mut s, &child);
     *g = Some(child);
     SyscallAction::SwitchThread(child_regs)
 }
@@ -998,7 +1260,7 @@ pub(super) fn futex_wake_shared(key: u64, max: usize, waker: i64) -> usize {
             let (_, _, t) = parked.remove(i);
             p.proc.runnable.push_back(t);
             if s.rq.is_blocked((pid, 0)) {
-                s.rq.remove((pid, 0));
+                // `enqueue` unblocks; `remove` would drop the root's BSP pin.
                 s.rq.enqueue((pid, 0));
             }
             true
@@ -1025,12 +1287,49 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         pids_teardown(&mut s, extra_threads(cur));
         return SyscallAction::Exit(status);
     }
+    #[cfg(feature = "jcode-workload")]
+    {
+        static EXITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        let n = EXITS.fetch_add(1, Ordering::Relaxed);
+        if n % 200 == 0 {
+            hal::kprintln!(
+                "[memlog] exits={} frames={:?} charge={:?} shared={:?} heap={} parked={}",
+                n,
+                mm::frame_stats(),
+                mm::charge_stats(),
+                mm::shared_frame_stats(),
+                mm::heap_in_use(),
+                s.parked.len()
+            );
+        }
+    }
     cur.flush_wbuf();
     cur.close_all_fds();
     release_vfork(&mut s, cur);
     let pid = cur.pid;
     futex_shared::SHARED.lock().purge(pid);
     if s.root == Some(pid) {
+        // Let every AP retire its task and go idle before tearing down.
+        // Linux SIGKILLs every survivor when a pid namespace's init exits
+        // (zap_pid_ns_processes): a task that never blocks (a retry loop,
+        // a CPU hog) would otherwise keep its AP busy forever.
+        s.draining = true;
+        let me = hal::percpu::cpu_id();
+        while s.rq.running_elsewhere(me) {
+            let running = s.running;
+            for (c, e) in running.iter().enumerate() {
+                if let Some((p, ..)) = *e {
+                    if c != me && s.doom[c] != Some(p) {
+                        s.doom[c] = Some(p);
+                        hal::percpu::send_resched_ipi(c);
+                    }
+                }
+            }
+            s.unlocked(|| {
+                hal::tlb::service_pending();
+                core::hint::spin_loop();
+            });
+        }
         // Session over: Linux would reparent survivors to init; the kernel
         // caller owns this session, so tear every remaining task down.
         let base = s.base;
@@ -1062,25 +1361,29 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
             cur.task.owns_pml4 = false;
         }
         cur.task.pml4 = 0;
-        *s = Sched {
-            parked: BTreeMap::new(),
-            rq: RunQueue::new(),
-            zombies: Vec::new(),
-            root: None,
-            base: 0,
-            preempts: s.preempts,
-            switches: s.switches,
-            ns_refs: BTreeMap::new(),
-            mailbox: Vec::new(),
-            pids: crate::quota::TaskLedger::new(PIDS_MAX),
-        };
+        // Reset in place: a by-value `Sched` (with its per-CPU run-queue
+        // table) on this syscall stack overflowed into the guard page.
+        s.parked.clear();
+        s.rq.reset();
+        s.zombies.clear();
+        s.root = None;
+        s.base = 0;
+        s.ns_refs.clear();
+        s.mailbox.clear();
+        s.running = [None; crate::runq::NCPU];
+        s.doom = [None; crate::runq::NCPU];
+        s.draining = false;
         // Every non-root task and zombie is gone: release the session's pids.
         // (already audited and released by `pids_teardown` above)
+        s.pids.teardown(0, PIDS_MAX);
         return SyscallAction::Exit(status);
+    }
+    if let Some(&(_, pp, _, _)) = s.running.iter().flatten().find(|e| e.0 == pid) {
+        cur.task.parent = pp;
     }
     let parent = cur.task.parent;
     s.mailbox.retain(|e| e.1 != pid);
-    let pns = s.parked.get(&parent).map(|p| p.proc.task.ns);
+    let pns = task_ns(&s, parent);
     let seen = seen_by_parent(pns, cur);
     let autoreap = s
         .parked
@@ -1097,7 +1400,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
             p.proc.post_signal(17, None);
             let in_vfork = p.proc.task.vfork_parent.is_some();
             if !in_vfork && s.rq.is_blocked((parent, 0)) {
-                s.rq.remove((parent, 0));
+                // `enqueue` unblocks; `remove` would drop the root's BSP pin.
                 s.rq.enqueue((parent, 0));
             }
         }
@@ -1113,20 +1416,33 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
             z.0 = root;
         }
     }
+    for e in s.running.iter_mut().flatten() {
+        if e.1 == pid {
+            e.1 = root;
+        }
+    }
     s.rq.wake(WaitOn::ChildOf(parent));
+    child_event(&mut s, parent);
     s.rq.remove((pid, 0));
     s.rq.wake(IO);
-    let next = pick(&mut s);
     let mut dead = g.take().expect("current");
-    let mut n = s.parked.remove(&next).expect("runnable task is parked");
+    off_cpu(&mut s, &mut dead);
     // Its other threads die with it (the main task stays charged as a
     // zombie until reaped).
     s.pids.threads_gone(extra_threads(&dead));
     let ns = dead.task.ns;
     ns_put(&mut s, ns);
+    let Some(next) = pick(&mut s) else {
+        // AP with nothing to run: idle in the session's base space.
+        let base = s.base;
+        teardown_space(&mut dead.task, base);
+        return SyscallAction::Exit(AP_IDLE_EXIT);
+    };
+    let n = s.parked.remove(&next).expect("runnable task is parked");
     let pml4 = n.proc.task.pml4;
     teardown_space(&mut dead.task, pml4);
     s.switches += 1;
+    on_cpu(&mut s, &n.proc);
     *g = Some(n.proc);
     SyscallAction::SwitchTask { regs: n.regs, pml4 }
 }
@@ -1141,6 +1457,7 @@ pub(super) fn prepare_wait(args: &SyscallArgs, want: i64, nohang: bool) -> Optio
             return None;
         }
         let me = proc.pid;
+        take_child_event(s, me);
         let vwant = want;
         let want = resolve_vpid(s, proc.task.ns, want);
         let matches = |pid: i64| want == -1 || want == pid;
@@ -1165,10 +1482,15 @@ pub(super) fn prepare_wait(args: &SyscallArgs, want: i64, nohang: bool) -> Optio
             proc.last_child_status = Some((z.3, z.2));
             return None;
         }
+        // A child current on another CPU is alive too (not parked).
         let live = s
             .parked
             .values()
-            .any(|p| p.proc.task.parent == me && matches(p.proc.pid));
+            .any(|p| p.proc.task.parent == me && matches(p.proc.pid))
+            || s.running
+                .iter()
+                .flatten()
+                .any(|e| e.1 == me && matches(e.0));
         if !live {
             return None;
         }
@@ -1221,10 +1543,42 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
     let cur = g.as_mut()?;
     ensure_session(cur, &mut s);
     let pid = resolve_vpid(&s, cur.task.ns, pid);
+    if !s.parked.contains_key(&pid) {
+        // Current on another CPU: no syscall may ever park it (a CPU hog),
+        // so its CPU's next Ring 3 tick retires it (Linux kill is async).
+        let hit = running_elsewhere(&s.running, pid, hal::percpu::cpu_id());
+        if let Some((c, (_, parent, _, (ns, _)))) = hit {
+            let them = crate::ownership::Owner { pid, ns, parent };
+            let us = crate::ownership::Owner {
+                pid: cur.pid,
+                ns: cur.task.ns,
+                parent: cur.task.parent,
+            };
+            if !crate::ownership::may_reach(us, them) {
+                return Some(-crate::proc::ESRCH);
+            }
+            if sig == SIGKILL {
+                s.doom[c] = Some(pid);
+                // Ring 3 resched IPI runs the preempt hook now; if it races
+                // this lock, the CPU's next tick retires the task.
+                hal::percpu::send_resched_ipi(c);
+            }
+            return Some(0);
+        }
+    }
     let Some(p) = s.parked.get(&pid) else {
         let zombie = s.zombies.iter().any(|z| z.1 == pid);
         return Some(if zombie { 0 } else { -crate::proc::ESRCH });
     };
+    // P1.3: another tenant's processes do not exist for this caller.
+    let owner = |q: &ProcessContext| crate::ownership::Owner {
+        pid: q.pid,
+        ns: q.task.ns,
+        parent: q.task.parent,
+    };
+    if !crate::ownership::may_reach(owner(cur), owner(&p.proc)) {
+        return Some(-crate::proc::ESRCH);
+    }
     if sig == 0 {
         return Some(0);
     }
@@ -1249,17 +1603,29 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
         p.proc.sig_tkill &= !signal::sigbit(sig);
         p.proc.post_signal(sig, None);
         if !in_vfork && s.rq.is_blocked((pid, 0)) {
-            s.rq.remove((pid, 0));
+            // `enqueue` unblocks; `remove` would drop the root's BSP pin.
             s.rq.enqueue((pid, 0));
         }
         return Some(0);
     }
+    kill_parked(
+        &mut s,
+        pid,
+        sig,
+        Some((cur.pid, cur.task.ns, no_child_wait(cur))),
+    );
+    Some(0)
+}
+
+/// Retire parked `pid` with fatal `sig` (a zombie for its parent).
+/// `killer`: the caller's `(pid, ns, no_child_wait)`, which is not parked.
+fn kill_parked(s: &mut Sched, pid: i64, sig: u64, killer: Option<(i64, u64, bool)>) {
     let mut p = s.parked.remove(&pid).expect("checked");
     futex_shared::SHARED.lock().purge(pid);
     s.pids.threads_gone(extra_threads(&p.proc));
-    ns_put(&mut s, p.proc.task.ns);
+    ns_put(s, p.proc.task.ns);
     p.proc.close_all_fds();
-    release_vfork(&mut s, &mut p.proc);
+    release_vfork(s, &mut p.proc);
     let active = paging::active_pml4();
     if p.proc.task.pml4 != active {
         paging::switch_pml4(p.proc.task.pml4);
@@ -1269,23 +1635,71 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
         p.proc.task.loaded = None;
     }
     let parent = p.proc.task.parent;
-    let pns = if parent == cur.pid {
-        Some(cur.task.ns)
-    } else {
-        s.parked.get(&parent).map(|q| q.proc.task.ns)
+    let pns = match killer {
+        Some((k, ns, _)) if k == parent => Some(ns),
+        _ => task_ns(s, parent),
     };
     let seen = seen_by_parent(pns, &p.proc);
-    let autoreap = if parent == cur.pid {
-        no_child_wait(cur)
-    } else {
-        s.parked
+    let autoreap = match killer {
+        Some((k, _, ncw)) if k == parent => ncw,
+        _ => s
+            .parked
             .get(&parent)
-            .is_some_and(|q| no_child_wait(&q.proc))
+            .is_some_and(|q| no_child_wait(&q.proc)),
     };
-    push_zombie(&mut s, autoreap, (parent, pid, SIGNALED | sig as i32, seen));
+    push_zombie(s, autoreap, (parent, pid, SIGNALED | sig as i32, seen));
     s.rq.remove((pid, 0));
     s.rq.wake(WaitOn::ChildOf(parent));
-    Some(0)
+    child_event(s, parent);
+}
+
+/// Per-CPU running entry: `(pid, parent, child_event, (ns, vpid))`.
+type RunningEntry = (i64, i64, bool, (u64, i64));
+
+/// The CPU other than `me` on which `pid` is current, with its entry.
+fn running_elsewhere(
+    running: &[Option<RunningEntry>],
+    pid: i64,
+    me: usize,
+) -> Option<(usize, RunningEntry)> {
+    running
+        .iter()
+        .enumerate()
+        .find_map(|(c, e)| e.filter(|e| e.0 == pid && c != me).map(|e| (c, e)))
+}
+
+/// A cross-CPU SIGKILL targets exactly the task current on this CPU (a
+/// stale mark for a task that already left never kills its successor).
+fn doomed_here(doom: Option<i64>, running: Option<RunningEntry>) -> bool {
+    doom.is_some() && running.map(|e| e.0) == doom
+}
+
+#[cfg(test)]
+mod cross_cpu_kill_tests {
+    use super::*;
+
+    fn entry(pid: i64) -> Option<RunningEntry> {
+        Some((pid, 1, false, (0, pid)))
+    }
+
+    #[test]
+    fn finds_target_only_on_other_cpus() {
+        let running = [entry(7), None, entry(9), entry(11)];
+        assert_eq!(running_elsewhere(&running, 9, 0).map(|h| h.0), Some(2));
+        // The caller's own CPU is never a remote hit.
+        assert_eq!(running_elsewhere(&running, 7, 0), None);
+        assert_eq!(running_elsewhere(&running, 7, 3).map(|h| h.0), Some(0));
+        assert_eq!(running_elsewhere(&running, 42, 0), None);
+    }
+
+    #[test]
+    fn doom_hits_only_the_marked_current_task() {
+        assert!(doomed_here(Some(9), entry(9)));
+        assert!(!doomed_here(None, entry(9)));
+        // The target parked and another task now runs here: no kill.
+        assert!(!doomed_here(Some(9), entry(10)));
+        assert!(!doomed_here(Some(9), None));
+    }
 }
 
 #[cfg(test)]
@@ -1313,6 +1727,9 @@ mod reseed_tests {
             ns_refs: BTreeMap::new(),
             mailbox: Vec::new(),
             pids: crate::quota::TaskLedger::new(PIDS_MAX),
+            draining: false,
+            running: [None; crate::runq::NCPU],
+            doom: [None; crate::runq::NCPU],
         };
         assert!(s.pids.spawn(2).is_ok());
         push_zombie(&mut s, true, (10, 11, 0, 11));

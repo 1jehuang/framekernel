@@ -2184,7 +2184,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     cproc.vfs = probe.vfs;
                     let (preempts, switches) = linux_abi::sched_counters();
                     kprintln!(
-                        "[rust-kernel] scheduler acceptance: pingpong/hog/futex passed preempts={preempts} switches={switches}"
+                        "[rust-kernel] scheduler acceptance: pingpong/hog/futex passed preempts={preempts} switches={switches} ap_ticks={}",
+                        hal::trap::ap_ticks()
                     );
                 }
                 // cgroup v2 cpu.stat / cpu.weight / cgroup.procs / threads,

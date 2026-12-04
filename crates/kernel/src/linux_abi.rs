@@ -6850,6 +6850,7 @@ fn resolve_fault(
 pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     let frame = crate::stats::enter();
     let nr = args.nr;
+    tasks::note_syscall_entry();
     if let Some(p) = cur_proc().lock().as_mut() {
         if p.wbuf.is_some() && p.syscall_observes_wbuf(&args) {
             p.flush_wbuf();

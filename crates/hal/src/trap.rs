@@ -550,6 +550,8 @@ pub(crate) mod x86_64 {
 
     static BREAKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
     static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
+    /// LAPIC ticks taken on APs (their per-CPU preempt timers) since boot.
+    pub(super) static AP_TICKS: AtomicU64 = AtomicU64::new(0);
     pub(super) static LAPIC_BASE: AtomicU64 = AtomicU64::new(0xFEE0_0000);
 
     #[repr(C, packed)]
@@ -1030,7 +1032,13 @@ pub(crate) mod x86_64 {
     }
 
     extern "sysv64" fn handle_lapic_timer() {
-        TIMER_TICKS.fetch_add(1, Ordering::SeqCst);
+        // Only the BSP tick feeds the global count (`stop_preempt_timer`,
+        // tick budgets); AP preempt ticks just ack.
+        if crate::percpu::cpu_id() == 0 {
+            TIMER_TICKS.fetch_add(1, Ordering::SeqCst);
+        } else {
+            AP_TICKS.fetch_add(1, Ordering::Relaxed);
+        }
         let base = LAPIC_BASE.load(Ordering::Relaxed);
         // Writing 0 to the EOI register (0xB0 / x2APIC MSR 0x80B) acks the IRQ.
         crate::lapic::write(base, 0xB0, 0);
@@ -1043,6 +1051,10 @@ pub(crate) mod x86_64 {
     /// kernel tick hook (sleep deadlines). Never switches context.
     extern "sysv64" fn handle_kernel_tick() {
         handle_lapic_timer();
+        if crate::percpu::cpu_id() != 0 {
+            // The kernel tick hook (sleep deadlines) stays BSP-only.
+            return;
+        }
         let h = KERNEL_TICK_HOOK.load(Ordering::Acquire);
         if h != 0 {
             // SAFETY: stored from a valid `fn()` by `set_kernel_tick_hook`.
@@ -1143,12 +1155,57 @@ pub(crate) mod x86_64 {
     #[unsafe(naked)]
     #[unsafe(link_section = ".kentry")]
     unsafe extern "sysv64" fn isr_resched() {
+        // SAFETY: interrupt gate (IF clear). From Ring 3 save every GPR in
+        // `PreemptFrame` order on the TSS RSP0 trap stack (same layout as the
+        // Ring 3 timer path), ack, then let `preempt_user` switch or retire
+        // the task so a cross-CPU kill or wakeup lands without waiting a tick.
         naked_asm!(
             kpti_enter!(noerr),
             "cmp byte ptr [rip + {smap}], 0",
             "je 90f",
             "clac",
             "90:",
+            "test qword ptr [rsp + 8], 3",
+            "jz 2f",
+            "push rax",
+            "push rdi",
+            "push rsi",
+            "push rdx",
+            "push r10",
+            "push r8",
+            "push r9",
+            "push rcx",
+            "push r11",
+            "push rbx",
+            "push rbp",
+            "push r12",
+            "push r13",
+            "push r14",
+            "push r15",
+            "mov rbp, rsp",
+            "and rsp, -16",
+            "cld",
+            "call {handler}",
+            "mov rdi, rbp",
+            "call {preempt}",
+            "mov rsp, rbp",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            "pop r11",
+            "pop rcx",
+            "pop r9",
+            "pop r8",
+            "pop r10",
+            "pop rdx",
+            "pop rsi",
+            "pop rdi",
+            "pop rax",
+            kpti_iretq!(),
+            "2:",
             "push rax",
             "push rcx",
             "push rdx",
@@ -1171,6 +1228,7 @@ pub(crate) mod x86_64 {
             "pop rax",
             kpti_iretq!(),
             handler = sym crate::percpu::handle_resched_ipi,
+            preempt = sym crate::syscall::x86_64::preempt_user,
             smap = sym crate::uaccess::SMAP_ACTIVE,
         );
     }
@@ -1684,6 +1742,23 @@ pub(crate) mod x86_64 {
     /// LAPIC is per-CPU, so only that CPU may HLT waiting for a tick.
     pub(super) static TIMER_ARMED: core::sync::atomic::AtomicU32 =
         core::sync::atomic::AtomicU32::new(0);
+    /// Per-AP preempt tick armed (index = CPU; the BSP uses `TIMER_ARMED`).
+    pub(super) static AP_TIMER_ARMED: [core::sync::atomic::AtomicBool; crate::percpu::MAX_CPUS] =
+        [const { core::sync::atomic::AtomicBool::new(false) }; crate::percpu::MAX_CPUS];
+
+    /// Arm the calling AP's LAPIC periodic preempt tick once (idempotent).
+    pub fn arm_ap_preempt_timer(initial_count: u32) {
+        let cpu = crate::percpu::cpu_id();
+        if cpu == 0 || AP_TIMER_ARMED[cpu].swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let base = LAPIC_BASE.load(Ordering::Relaxed);
+        // Local APIC registers are per CPU: these writes program only this
+        // AP's divider (/16) and periodic LVT timer on the existing vector.
+        crate::lapic::write(base, 0x3E0, 0x3);
+        crate::lapic::write(base, 0x320, (1 << 17) | (LAPIC_TIMER_VECTOR as u32));
+        crate::lapic::write(base, 0x380, initial_count);
+    }
 
     pub(super) fn apic_id(base: u64) -> u32 {
         let raw = crate::lapic::read(base, 0x20);
@@ -1890,6 +1965,23 @@ pub fn trigger_breakpoint_selftest() -> u64 {
     }
 }
 
+/// LAPIC preempt ticks taken on APs since boot (0 on hosted builds).
+pub fn ap_ticks() -> u64 {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::AP_TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    0
+}
+
+/// Arm the calling AP's preempt tick (once per CPU; no-op on the BSP and on
+/// hosted builds). Call before an AP first enters Ring 3.
+pub fn arm_ap_preempt_timer(initial_count: u32) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    x86_64::arm_ap_preempt_timer(initial_count);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    let _ = initial_count;
+}
+
 /// Arm the periodic LAPIC timer for Ring 3 preemption (see
 /// `syscall::set_preempt_hook`). QEMU: bus 1 GHz / 16, so 250_000 ~= 4 ms.
 pub fn start_preempt_timer(lapic_addr: u64, initial_count: u32) {
@@ -1922,7 +2014,8 @@ pub fn idle_until_interrupt() -> bool {
         use core::sync::atomic::Ordering;
         let armed = x86_64::TIMER_ARMED.load(Ordering::Acquire);
         let base = x86_64::LAPIC_BASE.load(Ordering::Relaxed);
-        if armed == 0 || x86_64::apic_id(base) + 1 != armed {
+        let ap_armed = x86_64::AP_TIMER_ARMED[crate::percpu::cpu_id()].load(Ordering::Acquire);
+        if !ap_armed && (armed == 0 || x86_64::apic_id(base) + 1 != armed) {
             return false;
         }
         // SAFETY: the IDT has a Ring 0 LAPIC timer path that acks and returns;

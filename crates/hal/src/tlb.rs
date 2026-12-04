@@ -539,7 +539,6 @@ impl Initiator for X86 {
     }
     fn publish(&mut self, generation: u64) {
         REQ_GEN.store(generation, Ordering::SeqCst);
-        SEND_TSC.store(crate::rng::rdtsc(), Ordering::Relaxed);
     }
     fn send_ipi(&mut self, cpu: usize) {
         // Fixed delivery, physical destination, level assert.
@@ -698,21 +697,6 @@ static KIND_CYC: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 /// Responder side: answered requests and cycles spent flushing + acking.
 static RESP_N: AtomicU64 = AtomicU64::new(0);
 static RESP_CYC: AtomicU64 = AtomicU64::new(0);
-/// TSC when the current request was published (just before the IPIs).
-static SEND_TSC: AtomicU64 = AtomicU64::new(0);
-/// Per responder: TSC on entry to its latest answer (before the flush).
-static RECV_TSC: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-/// Acked remote rounds split by phase: [rounds, pre (lock wait + local flush
-/// until publish), ipi (publish to the LAST responder's entry stamp),
-/// tail (last responder entry to all-acked: its flush + ack + our spin)].
-static SPLIT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-/// `[rounds, pre_cycles, ipi_cycles, tail_cycles]` over acked remote
-/// rounds (see [`SPLIT`]). Assumes invariant, synchronized TSCs (Nitro, KVM).
-/// Monotonic; callers diff two snapshots.
-pub fn shootdown_split() -> [u64; 4] {
-    core::array::from_fn(|i| SPLIT[i].load(Ordering::Relaxed))
-}
 
 /// Per-kind `(rounds, initiator_cycles)` and responder `(answers, cycles)`.
 /// Monotonic; callers diff two snapshots.
@@ -737,9 +721,6 @@ pub fn cycle_stats() -> ([(u64, u64); KINDS], (u64, u64)) {
 #[inline]
 fn respond_timed(me: usize) {
     let t0 = crate::rng::rdtsc();
-    if me < MAX_CPUS {
-        RECV_TSC[me].store(t0, Ordering::Relaxed);
-    }
     respond(&mut X86Responder, me);
     RESP_CYC.fetch_add(crate::rng::rdtsc().wrapping_sub(t0), Ordering::Relaxed);
     RESP_N.fetch_add(1, Ordering::Relaxed);
@@ -787,25 +768,7 @@ fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
     let remote = (0..a.cpus()).any(|c| c != me && a.is_target(c));
     let ok = shootdown(&mut generation, &mut a, va, SPINS);
     if remote {
-        let t_end = crate::rng::rdtsc();
-        if ok {
-            // Acked: every target's RECV_TSC is from an answer to this
-            // generation (we still hold the lock, no newer one exists).
-            let send = SEND_TSC.load(Ordering::Relaxed);
-            let last = (0..a.cpus())
-                .filter(|&c| c != me && c < MAX_CPUS && a.is_target(c))
-                .map(|c| RECV_TSC[c].load(Ordering::Relaxed))
-                .max()
-                .unwrap_or(send)
-                .clamp(send, t_end);
-            for (i, v) in [1, send.saturating_sub(t0), last - send, t_end - last]
-                .into_iter()
-                .enumerate()
-            {
-                SPLIT[i].fetch_add(v, Ordering::Relaxed);
-            }
-        }
-        KIND_CYC[kind as usize].fetch_add(t_end.wrapping_sub(t0), Ordering::Relaxed);
+        KIND_CYC[kind as usize].fetch_add(crate::rng::rdtsc().wrapping_sub(t0), Ordering::Relaxed);
         KIND_N[kind as usize].fetch_add(1, Ordering::Relaxed);
         if ok {
             SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
