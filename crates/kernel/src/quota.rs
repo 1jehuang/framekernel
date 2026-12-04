@@ -105,7 +105,8 @@ impl Counter {
 /// account tasks (processes and `CLONE_THREAD` threads). Linux `pids.max`
 /// semantics: a process stays charged as a zombie until reaped; a thread is
 /// released when it exits, when `execve` kills it (de_thread) or when its
-/// process exits. Invariant (proved by `prove_pid_ledger_matches_tasks`):
+/// process exits. Invariant (Verus `quota_step::lemma_pids_history` for any number of
+/// processes and any event history; Kani `prove_pid_ledger_matches_tasks`):
 /// `used() == live processes + their extra threads + zombies`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TaskLedger {
@@ -135,26 +136,41 @@ impl TaskLedger {
     /// of an `n`-task tree), before anything is created.
     #[inline]
     pub fn spawn(&mut self, n: u64) -> Result<(), QuotaErr> {
-        self.c.try_charge(n)
+        match crate::quota_step::pids_spawn_step(self.c.used, n, self.c.max) {
+            Some(v) => {
+                self.c.used = v;
+                Ok(())
+            }
+            None => Err(QuotaErr::OverLimit),
+        }
     }
 
     /// Creation failed after [`Self::spawn`]: refund exactly that charge.
     #[inline]
     pub fn abort_spawn(&mut self, n: u64) {
-        self.c.uncharge(n);
+        self.gone(n);
     }
 
     /// `n` threads are gone (thread exit, exec de_thread, or a process
     /// exiting with `n` extra threads; its main task becomes a zombie).
     #[inline]
     pub fn threads_gone(&mut self, n: u64) {
-        self.c.uncharge(n);
+        self.gone(n);
+    }
+
+    #[inline]
+    fn gone(&mut self, n: u64) {
+        if let Some(v) = crate::quota_step::pids_gone_step(self.c.used, n) {
+            self.c.used = v;
+        }
     }
 
     /// A zombie was reaped: its task's charge is released exactly once.
     #[inline]
     pub fn reap(&mut self) {
-        self.c.uncharge(1);
+        if let Some(v) = crate::quota_step::pids_reap_step(self.c.used) {
+            self.c.used = v;
+        }
     }
 
     /// Session end with `expected` tasks still alive: release everything,

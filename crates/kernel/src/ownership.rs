@@ -97,12 +97,14 @@ impl<T> FdTable<T> {
         let Some(slot) = self.slots.get_mut(fd) else {
             return Err(e);
         };
-        if slot.is_none() {
-            if self.ledger.try_add(1).is_err() {
-                return Err(e);
-            }
-            self.charged += 1;
+        // Verus `quota_step::fd_occupy_step` / `lemma_fd_history`:
+        // charged == occupied slots, ledger moves by the occupancy change.
+        // `charged` counts slots of a Vec, so it is far below u64::MAX.
+        let (charged, add) = crate::quota_step::fd_occupy_step(self.charged, slot.is_some());
+        if add > 0 && self.ledger.try_add(add).is_err() {
+            return Err(e);
         }
+        self.charged = charged;
         Ok(slot.replace(e))
     }
 
@@ -126,8 +128,9 @@ impl<T> FdTable<T> {
     pub fn take(&mut self, fd: usize) -> Option<T> {
         let e = self.slots.get_mut(fd)?.take()?;
         self.free_lo = self.free_lo.min(fd);
-        self.charged -= 1;
-        self.ledger.sub(1);
+        let (charged, sub) = crate::quota_step::fd_release_step(self.charged);
+        self.charged = charged;
+        self.ledger.sub(sub);
         Some(e)
     }
 
