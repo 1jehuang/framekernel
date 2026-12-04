@@ -153,35 +153,55 @@ fn pids_teardown(s: &mut Sched, expected: u64) {
 /// `cur` sees it: live processes (zombies have left the cgroup, as on
 /// Linux) in `cur`'s pid namespace, by the ids that namespace uses, sorted.
 pub(super) fn cgroup_members(cur: &ProcessContext) -> (Vec<i64>, Vec<i64>) {
+    use crate::cgroup_members::{Rec, collect};
     let s = SCHED.lock();
-    let mut procs = Vec::new();
-    let mut threads = Vec::new();
+    let mut recs = Vec::new();
     let others = s.parked.values().map(|p| &p.proc);
     for p in core::iter::once(cur).chain(others) {
-        if p.task.ns != cur.task.ns || (p.pid != cur.pid && s.zombies.iter().any(|z| z.1 == p.pid))
-        {
-            continue;
-        }
-        procs.push(p.vpid);
-        threads.extend(
-            p.threads
-                .threads
-                .values()
-                .filter(|t| t.state != crate::thread::ThreadState::Exited)
-                .map(|t| t.tid as i64),
-        );
-    }
-    // Tasks current on another CPU are neither `cur` nor parked. Their
-    // thread tables live with them, so list only the main thread.
-    let me = hal::percpu::cpu_id();
-    for (c, e) in s.running.iter().enumerate() {
-        if let Some((pid, _, _, (ns, vpid))) = *e {
-            if c != me && pid != cur.pid && ns == cur.task.ns {
-                procs.push(vpid);
-                threads.push(vpid);
+        let zombie = s.zombies.iter().any(|z| z.1 == p.pid);
+        // The main thread is always a member while the process lives (its
+        // thread-table entry may be absent before the first clone).
+        recs.push(Rec {
+            ns: p.task.ns,
+            pid: p.pid,
+            vpid: p.vpid,
+            tid: p.pid,
+            zombie,
+        });
+        for t in p.threads.threads.values() {
+            let tid = t.tid as i64;
+            if t.state != crate::thread::ThreadState::Exited && tid != p.pid {
+                recs.push(Rec {
+                    ns: p.task.ns,
+                    pid: p.pid,
+                    vpid: p.vpid,
+                    tid,
+                    zombie,
+                });
             }
         }
     }
+    // Tasks current on another CPU are neither `cur` nor parked. Their
+    // thread tables travel with the ProcessContext, so only the main thread
+    // is listed until thread state is split out (docs/THREAD-SMP.md).
+    let me = hal::percpu::cpu_id();
+    for (c, e) in s.running.iter().enumerate() {
+        if let Some((pid, _, _, (ns, vpid))) = *e {
+            if c != me && pid != cur.pid {
+                recs.push(Rec {
+                    ns,
+                    pid,
+                    vpid,
+                    tid: pid,
+                    zombie: false,
+                });
+            }
+        }
+    }
+    drop(s);
+    // Proved (crates/kernel/verus/cgroup_members.rs): only visible records
+    // are listed, every visible one is, and procs holds main threads only.
+    let (mut procs, mut threads) = collect(cur.task.ns, cur.pid, &recs);
     procs.sort_unstable();
     procs.dedup();
     threads.sort_unstable();
