@@ -6,6 +6,34 @@ use super::sync::{
 };
 
 /// Simple spinlock for early single-core / SMP-safe kernel access.
+///
+/// Control (compiles): `Send` data is shareable and a guard is usable in scope.
+///
+/// ```
+/// fn sync<S: Sync>() {}
+/// sync::<hal::spinlock::SpinLock<std::sync::Arc<u8>>>();
+/// let l = hal::spinlock::SpinLock::new(0u8);
+/// *l.lock() += 1;
+/// assert_eq!(*l.lock(), 1);
+/// ```
+///
+/// The `unsafe impl Sync` requires `T: Send`, so non-`Send` data cannot be
+/// shared across CPUs:
+///
+/// ```compile_fail
+/// fn sync<S: Sync>() {}
+/// sync::<hal::spinlock::SpinLock<std::rc::Rc<u8>>>();
+/// ```
+///
+/// A guard borrows its lock, so the data reference cannot outlive the lock:
+///
+/// ```compile_fail
+/// let r = {
+///     let l = hal::spinlock::SpinLock::new(0u8);
+///     let g = l.lock();
+///     g
+/// };
+/// ```
 pub struct SpinLock<T> {
     locked: AtomicBool,
     data: LockCell<T>,
