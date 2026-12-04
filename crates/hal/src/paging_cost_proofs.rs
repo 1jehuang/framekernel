@@ -406,3 +406,32 @@ fn cost_move_page_bounded() {
         Err(_) => {}
     }
 }
+
+/// @proves_module:paging
+/// COST map_4k_shared / map_4k_shm (production `map_4k_soft_in` with
+/// software leaf bits): one walk, <= 4 reads, <= 4 writes, allocations
+/// exactly the missing levels on success, and a single leaf store when the
+/// tables already exist. The caller flushes only if a present leaf was
+/// replaced (`old & FLAG_PRESENT`), i.e. at most one shootdown per call.
+#[kani::proof]
+#[kani::unwind(10)]
+fn cost_map_4k_soft_exact() {
+    let mut m = Costed::new();
+    let va = any_page();
+    if kani::any() {
+        let _ = map_4k_in(&mut m, ROOT, va, any_frame(), PageFlags(kani::any()));
+    }
+    let need = missing_levels(&m, va);
+    m.reset_cost();
+    let soft = if kani::any() { FLAG_SHARED } else { 0 };
+    let r = map_4k_soft_in(&mut m, ROOT, va, any_frame(), PageFlags(kani::any()), soft);
+    assert!(m.reads.get() <= 4);
+    assert!(m.writes <= 4);
+    if r.is_ok() {
+        assert_eq!(m.allocs, need);
+        assert_eq!(m.reads.get(), 4);
+        if need == 0 {
+            assert_eq!(m.writes, 1);
+        }
+    }
+}
