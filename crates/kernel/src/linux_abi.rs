@@ -3399,6 +3399,16 @@ impl ProcessContext {
         0
     }
 
+    /// `(start, end, flags)` of the VMAs meeting `[lo, hi)` (boot self-tests).
+    pub(crate) fn vma_spans(&self, lo: u64, hi: u64) -> Vec<(u64, u64, u64)> {
+        self.mm()
+            .vmas
+            .overlapping(lo, hi)
+            .iter()
+            .map(|v| (v.start, v.end, v.flags.0))
+            .collect()
+    }
+
     /// Write back every shared file object mapped in `[start, end)` (munmap,
     /// msync, exit, exec): their stores become the VFS payload.
     pub(crate) fn writeback_shared_files(&self, start: u64, end: u64) {

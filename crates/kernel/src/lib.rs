@@ -1731,6 +1731,50 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         assert_eq!(u64::from_le_bytes(kb3p), 0xDEAD_BEEF_CAFE_BABE);
         kprintln!("[rust-kernel] K-b3 ok: munmap/mprotect of a shared table: ENOMEM leaves it mapped, retry succeeds");
 
+        // K-b3 (syscall level): munmap/mprotect ENOMEM leave the VMA list
+        // unchanged too, not just the PTEs.
+        {
+            use hal::syscall::{SyscallAction, SyscallArgs};
+            let sys = |p: &mut linux_abi::ProcessContext, nr, a1, a2, a3, a4| {
+                let r = p.dispatch(SyscallArgs { nr, a1, a2, a3, a4, a5: u64::MAX, a6: 0 });
+                match r {
+                    SyscallAction::Return(v) => v,
+                    _ => panic!("K-b3: unexpected syscall action"),
+                }
+            };
+            let space = hal::paging::create_user_pml4().expect("K-b3: pml4");
+            hal::paging::switch_pml4(space);
+            let mut p = linux_abi::ProcessContext::new(77, vfs::CowVfs::new(64 * 1024));
+            // mmap(NULL, 2 pages, RW, MAP_PRIVATE|MAP_ANONYMOUS)
+            let va = sys(&mut p, 9, 0, 0x2000, 3, 0x22);
+            assert!(va > 0, "K-b3: mmap {}", va);
+            let va = va as u64;
+            let f = hal::mm::alloc_frame().expect("K-b3: frame");
+            hal::paging::map_4k(va, f, hal::paging::PageFlags::USER_RW).expect("K-b3: map");
+            hal::uaccess::copy_to_user(va, &0x5A5Au64.to_le_bytes()).expect("K-b3: write");
+            let vmas = |p: &linux_abi::ProcessContext| p.vma_spans(va, va + 0x2000);
+            let before = vmas(&p);
+            assert!(!before.is_empty(), "K-b3: mmap made a VMA");
+            let sibling = hal::paging::clone_user_pml4(space).expect("K-b3: fork");
+            hal::paging::inject_pt_alloc_failures(64);
+            let un = sys(&mut p, 11, va + 0x1000, 0x1000, 0, 0);
+            let pr = sys(&mut p, 10, va, 0x1000, 1, 0);
+            hal::paging::inject_pt_alloc_failures(0);
+            assert_eq!(un, -12, "K-b3: munmap under OOM");
+            assert_eq!(pr, -12, "K-b3: mprotect under OOM");
+            assert_eq!(vmas(&p), before, "K-b3: ENOMEM changed the VMA list");
+            let mut b = [0u8; 8];
+            hal::uaccess::copy_from_user(va, &mut b).expect("K-b3: still mapped");
+            assert_eq!(u64::from_le_bytes(b), 0x5A5A);
+            assert_eq!(sys(&mut p, 11, va + 0x1000, 0x1000, 0, 0), 0, "K-b3: munmap retry");
+            assert_ne!(vmas(&p), before, "K-b3: munmap retry split the VMA");
+            hal::paging::switch_pml4(kernel_pml4);
+            let _ = hal::paging::destroy_user_pml4(sibling);
+            drop(p);
+            let _ = hal::paging::destroy_user_pml4(space);
+        }
+        kprintln!("[rust-kernel] K-b3 ok: munmap/mprotect ENOMEM leave the VMA list unchanged");
+
         hal::paging::switch_pml4(kernel_pml4);
         kprintln!(
             "[rust-kernel] M9a ok: fork clone_user_pml4 isolation verified ({:#x} -> {:#x})",
