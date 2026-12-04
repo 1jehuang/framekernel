@@ -11,39 +11,11 @@ use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 pub const GAS_SYSTEM_MEMORY: u8 = 0;
 pub const GAS_SYSTEM_IO: u8 = 1;
 
-/// A console UART described by firmware (SPCR) or found on PCI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConsoleUart {
-    /// 0 = system memory (MMIO), 1 = system I/O (port).
-    pub space: u8,
-    pub base: u64,
-    /// Distance in bytes between consecutive 16550 registers (1 or 4).
-    pub stride: u8,
-    /// Access width in bytes (1 or 4).
-    pub access: u8,
-    /// Baud rate in bits/s, or 0 for "as configured by firmware".
-    pub baud: u32,
-}
-
-impl ConsoleUart {
-    /// Address of 16550 register `reg` (0..=7).
-    #[inline]
-    pub const fn reg_addr(&self, reg: u8) -> u64 {
-        self.base + reg as u64 * self.stride as u64
-    }
-
-    /// The 8-register window is well formed: stride/access in {1, 4}, each
-    /// access no wider than the stride (no straddling a neighbour register),
-    /// naturally aligned, and `base + 8 * stride` does not overflow.
-    pub const fn valid_window(&self) -> bool {
-        (self.stride == 1 || self.stride == 4)
-            && (self.access == 1 || self.access == 4)
-            && self.access <= self.stride
-            && self.base % self.access as u64 == 0
-            && self.base != 0
-            && self.base.checked_add(8 * self.stride as u64).is_some()
-    }
-}
+// `ConsoleUart`, `reg_addr` and `valid_window`: Verus-proved register window
+// (root `crates/hal/verus/serial_window.rs`).
+#[path = "serial_window.rs"]
+mod window;
+pub use window::ConsoleUart;
 
 const SPCR_MIN_LEN: usize = 64;
 
