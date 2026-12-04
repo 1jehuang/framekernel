@@ -337,6 +337,16 @@ EOF
 # JCODE_PREBUILT diagnosis skips the vendor fixture (needs a seeded registry).
 [[ -n "${JCODE_PREBUILT:-}" ]] || "$ROOT/scripts/stage-cargo-vendor-fixture.sh" "$STAGE"
 "$ROOT/scripts/stage-cargo-proc-macro-fixture.sh" "$STAGE"
+# Build script doing tempfile-crate temp/persist patterns under $TMPDIR.
+"$ROOT/scripts/stage-cargo-tempfile-fixture.sh" "$STAGE"
+# Agent workspace git: commit, gc (repack/prune/pack-refs), fsck, history.
+"$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/git_accept.rs" \
+  -C linker=/usr/bin/gcc -o "$STAGE/bin/git_accept"
+copy_shared_deps "$STAGE/bin/git_accept"
+cp -L "$(command -v git)" "$STAGE/bin/git"
+copy_shared_deps "$STAGE/bin/git"
+printf '%s\n' /workspace /bin/git_accept /bin/git /workspace/git-accept-ws \
+  > "$STAGE/workspace/acceptance.d/37-git-gc.run"
 
 # Direct rustc is intentionally used here, not a project build: this tests the
 # exact staged toolchain/linker ABI in an isolated root with no host libraries.

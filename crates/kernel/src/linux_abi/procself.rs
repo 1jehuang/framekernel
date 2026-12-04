@@ -200,8 +200,9 @@ impl ProcessContext {
     /// present leaves, O(resident) (rustc reads `statm` for -Z time-passes).
     fn vm_pages(&self) -> (u64, u64) {
         let pg = hal::PAGE_SIZE as u64;
-        let heap = super::USER_BRK_BASE..self.brk_cur.max(super::USER_BRK_BASE);
-        let mut size: u64 = self.vmas.iter().map(|v| (v.end - v.start) / pg).sum();
+        let mm = self.mm();
+        let heap = super::USER_BRK_BASE..mm.brk_cur.max(super::USER_BRK_BASE);
+        let mut size: u64 = mm.vmas.iter().map(|v| (v.end - v.start) / pg).sum();
         size += (heap.end - heap.start).div_ceil(pg);
         let mut rss = 0u64;
         let _ = hal::paging::for_each_user_page(&mut |va, f| {
@@ -209,7 +210,7 @@ impl ProcessContext {
                 return;
             }
             rss += 1;
-            if !heap.contains(&va) && !self.vmas.iter().any(|v| v.start <= va && va < v.end) {
+            if !heap.contains(&va) && !mm.vmas.iter().any(|v| v.start <= va && va < v.end) {
                 size += 1;
             }
         });
@@ -217,7 +218,8 @@ impl ProcessContext {
     }
 
     fn render_maps(&self) -> String {
-        let mut v: Vec<&Vma> = self.vmas.iter().collect();
+        let mm = self.mm();
+        let mut v: Vec<&Vma> = mm.vmas.iter().collect();
         v.sort_by_key(|m| m.start);
         let mut lines: Vec<MapLine<'_>> = v
             .iter()
@@ -233,8 +235,8 @@ impl ProcessContext {
         // Linux names the brk area `[heap]` once it has grown, and always
         // lists the main thread's `[stack]` (here: the mapped initial pages).
         let rw = hal::paging::PageFlags::USER_RW.0;
-        if self.brk_cur > super::USER_BRK_BASE {
-            let end = self.brk_cur.next_multiple_of(hal::PAGE_SIZE);
+        if mm.brk_cur > super::USER_BRK_BASE {
+            let end = mm.brk_cur.next_multiple_of(hal::PAGE_SIZE);
             lines.push(MapLine {
                 name: "[heap]",
                 ..map_line(super::USER_BRK_BASE, end, rw, 0, None)

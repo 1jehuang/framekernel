@@ -52,7 +52,7 @@ type ShmArc = alloc::sync::Arc<super::super::shm_anon::ShmObject>;
 fn snapshot_shm<'a>(procs: impl Iterator<Item = &'a mut ProcessContext>) -> Option<()> {
     let mut map: Vec<(ShmArc, ShmArc)> = Vec::new();
     for p in procs {
-        for v in p.vmas.iter_mut() {
+        for v in p.mm().vmas.iter_mut() {
             let Some(o) = v.shm.as_ref().filter(|o| o.file.is_none()) else {
                 continue;
             };
@@ -77,7 +77,7 @@ fn snapshot_shm<'a>(procs: impl Iterator<Item = &'a mut ProcessContext>) -> Opti
 fn protect_shm(cur: &ProcessContext, all: &[&ProcessContext]) {
     let mut objs: Vec<ShmArc> = Vec::new();
     for p in core::iter::once(cur).chain(all.iter().copied()) {
-        for o in p.vmas.iter().filter_map(|v| v.shm.as_ref()) {
+        for o in p.mm().vmas.iter().filter_map(|v| v.shm.as_ref()) {
             if o.file.is_none() && !objs.iter().any(|x| alloc::sync::Arc::ptr_eq(x, o)) {
                 objs.push(o.clone());
             }
@@ -100,7 +100,7 @@ fn strip_shm(p: &ProcessContext, pml4: u64) {
     }
     let active = paging::active_pml4();
     paging::switch_pml4(pml4);
-    for v in p.vmas.iter().filter(|v| v.shm.is_some()) {
+    for v in p.mm().vmas.iter().filter(|v| v.shm.is_some()) {
         paging::unmap_owned_range(v.start, (v.end - v.start) / PAGE_SIZE, mm::dealloc_frame);
     }
     paging::switch_pml4(active);
@@ -112,10 +112,15 @@ fn take_file_shm(
     pi: usize,
     out: &mut Vec<(usize, usize, alloc::string::String)>,
 ) {
-    for (vi, v) in p.vmas.iter_mut().enumerate() {
-        if let Some(f) = v.shm.as_ref().and_then(|o| o.file.as_ref()) {
+    for (vi, v) in p.mm().vmas.iter_mut().enumerate() {
+        if let Some(o) = v.shm.take_if(|o| o.file.is_some()) {
+            // The frozen bytes (images name the file by this payload).
+            o.writeback();
+            if let Some(d) = o.file_data() {
+                v.file_data = Some(d);
+            }
+            let f = o.file.as_ref().expect("file object");
             out.push((pi, vi, f.key.clone()));
-            v.shm = None;
         }
     }
 }
@@ -154,7 +159,7 @@ fn capture(p: &ProcessContext, pid: i64) -> ProcessContext {
     let Ok(mut c) = spawn_child_context_with(p, pid, true) else {
         unreachable!("forced fd charge cannot fail")
     };
-    c.vmas = p.vmas.clone();
+    c.set_mm(p.mm().clone());
     c.threads = p.threads.clone();
     c.active_tid = p.active_tid;
     // Per-clone pid namespace: it keeps seeing the frozen pid and tids.
@@ -218,8 +223,9 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
         return SyscallAction::Return(-ENOSYS);
     };
     ensure_session(cur, &mut s);
-    if cur.task.vfork_parent.is_some() {
-        // A vfork child borrows its parent's address space.
+    if cur.task.vfork_parent.is_some() || cur.mm_shared() {
+        // A vfork child or CLONE_VM sharer shares its address space with a
+        // process the snapshot would not own.
         return SyscallAction::Return(-EINVAL);
     }
     // Descendants in tree order (a parent before its children).
@@ -247,7 +253,10 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
                 if p.proc.task.parent == parent {
                     // vfork pairs share one address space; other namespaces
                     // are not part of this snapshot's files.
-                    if p.proc.task.vfork_parent.is_some() || p.proc.task.ns != cur.task.ns {
+                    if p.proc.task.vfork_parent.is_some()
+                        || p.proc.mm_shared()
+                        || p.proc.task.ns != cur.task.ns
+                    {
                         return SyscallAction::Return(-EINVAL);
                     }
                     pids.push(p.proc.pid);
@@ -440,7 +449,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     }
     for (pi, vi, key) in &snap.file_shm {
         let o = super::super::shm_file::get_or_create(&vfs, key);
-        if let Some(v) = tree[*pi].0.vmas.get_mut(*vi) {
+        if let Some(v) = tree[*pi].0.mm().vmas.get_mut(*vi) {
             v.shm = o;
         }
     }

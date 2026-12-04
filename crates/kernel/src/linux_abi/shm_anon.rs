@@ -175,6 +175,41 @@ impl ShmObject {
     pub(crate) fn resident(&self) -> usize {
         self.pages.lock().len()
     }
+
+    /// Visit every resident page `(index, bytes)` in index order (image
+    /// export of an anonymous object).
+    pub(crate) fn for_each_page(&self, mut f: impl FnMut(u64, &[u8; 4096])) {
+        let pages = self.pages.lock();
+        let mut buf = alloc::boxed::Box::new([0u8; 4096]);
+        for (&i, o) in pages.iter() {
+            o.read_page(&mut buf);
+            f(i, &buf);
+        }
+    }
+
+    /// An anonymous object holding a fresh charged copy of each page
+    /// (image import). Nothing stays allocated on error.
+    pub(crate) fn from_pages<'a>(
+        pages: impl IntoIterator<Item = (u64, &'a [u8])>,
+    ) -> Result<ShmObject, ShmErr> {
+        let obj = ShmObject::new();
+        {
+            let mut map = obj.pages.lock();
+            for (i, data) in pages {
+                let frame = mm::alloc_frame_charged().map_err(ShmErr::Charge)?;
+                mm::zero_frame(&frame);
+                let _ = mm::write_frame(&frame, 0, &data[..data.len().min(4096)]);
+                let owner = frame.into_shm().map_err(|f| {
+                    mm::dealloc_frame(f);
+                    ShmErr::Full
+                })?;
+                if let Some(old) = map.insert(i, owner) {
+                    drop_owner(old);
+                }
+            }
+        }
+        Ok(obj)
+    }
 }
 
 impl Drop for ShmObject {

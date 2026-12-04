@@ -190,9 +190,13 @@ fn regs_from_blob(b: &[u8], v2: bool) -> Option<UserRegs> {
 /// `frozen`: the kernel MONOTONIC at freeze. The image records the process's
 /// own MONOTONIC view (`frozen - lag`), which is boot-independent.
 fn state_blob(p: &ProcessContext, frozen: u64) -> Vec<u8> {
+    let (brk, next) = {
+        let mm = p.mm();
+        (mm.brk_cur, mm.mmap_next)
+    };
     let mut v = alloc::vec![
-        p.brk_cur,
-        p.mmap_next,
+        brk,
+        next,
         frozen.wrapping_sub(p.mono_lag),
         p.sig_blocked,
         p.active_clear_tid,
@@ -237,8 +241,11 @@ fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
             mask: w(o + 3),
         };
     }
-    p.brk_cur = w(0);
-    p.mmap_next = w(1);
+    {
+        let mut mm = p.mm();
+        mm.brk_cur = w(0);
+        mm.mmap_next = w(1);
+    }
     p.mono_lag = mono_ns.wrapping_sub(w(2));
     p.sig_blocked = w(3) & !((1 << (9 - 1)) | (1 << (19 - 1))); // never SIGKILL/SIGSTOP
     p.active_clear_tid = w(4);
@@ -839,8 +846,8 @@ type FileMap = BTreeMap<u64, (Arc<str>, FileRef, u64)>;
 
 /// The file page `va` maps in `p` (newest VMA wins): path, data, offset, if
 /// the offset lies inside the file.
-fn file_source(p: &ProcessContext, va: u64) -> Option<(Arc<str>, FileRef, u64)> {
-    let v = p.vmas.iter().rev().find(|v| v.start <= va && va < v.end)?;
+fn file_source(vmas: &[Vma], va: u64) -> Option<(Arc<str>, FileRef, u64)> {
+    let v = vmas.iter().rev().find(|v| v.start <= va && va < v.end)?;
     let (data, path) = (v.file_data.as_ref()?, v.file_path.as_ref()?);
     let off = v.file_off + (va - v.start);
     (off % PAGE_SIZE == 0 && (off as usize) < data.len()).then(|| (path.clone(), data.clone(), off))
@@ -853,10 +860,16 @@ fn file_page(data: &FileData, off: u64, out: &mut [u8; crate::snapshot_image::PA
 }
 
 /// VMAs (as protections) and the pages of one frozen address space.
-fn export_space(p: &ProcessContext, pml4: u64) -> Result<(Vec<VmaRecordT>, PageMap, FileMap), i64> {
+/// `shm_vmas`: indices of `MAP_SHARED` VMAs, carried by the shm blob.
+fn export_space(
+    p: &ProcessContext,
+    pml4: u64,
+    shm_vmas: &[usize],
+) -> Result<(Vec<VmaRecordT>, PageMap, FileMap), i64> {
     // Kernel VMAs (newer win), then each resident page's real protection.
+    let mm = p.mm();
     let mut paint = VmaPainter::default();
-    for v in &p.vmas {
+    for v in mm.vmas.iter() {
         paint.paint(v.start, v.end, prot_of(v.flags));
     }
     let active = paging::active_pml4();
@@ -885,7 +898,7 @@ fn export_space(p: &ProcessContext, pml4: u64) -> Result<(Vec<VmaRecordT>, PageM
                 result = Err(e);
                 break;
             }
-            if let Some(src) = file_source(p, va) {
+            if let Some(src) = file_source(&mm.vmas, va) {
                 file_page(&src.1, src.2, &mut fbuf);
                 if fbuf == buf {
                     files.insert(va, src);
@@ -899,17 +912,20 @@ fn export_space(p: &ProcessContext, pml4: u64) -> Result<(Vec<VmaRecordT>, PageM
     result?;
     // Non-resident pages of file mappings: named by file when inside it,
     // otherwise materialized (zero past EOF, or a path-less mapping).
-    for v in &p.vmas {
+    for (vi, v) in mm.vmas.iter().enumerate() {
         let Some(data) = v.file_data.as_ref() else {
             continue;
         };
+        if shm_vmas.contains(&vi) {
+            continue;
+        }
         let mut va = v.start;
         while va < v.end {
             if !pages.contains_key(&va) && !files.contains_key(&va) && !in_vdso(va) {
                 if pages.len() + files.len() >= crate::snapshot_image::MAX_PAGES {
                     return Err(-ENOMEM);
                 }
-                match file_source(p, va) {
+                match file_source(&mm.vmas, va) {
                     Some(src) => {
                         files.insert(va, src);
                     }
@@ -930,6 +946,179 @@ fn export_space(p: &ProcessContext, pml4: u64) -> Result<(Vec<VmaRecordT>, PageM
 
 type VmaRecordT = crate::snapshot_image::VmaRecord;
 
+/// Optional 7th blob of process 0: the tree's `MAP_SHARED` memory.
+/// `[n_objs] ([n_pages] ([index, digest x4])*)*` for anonymous objects
+/// (page bodies are the image's deduplicated bodies), then
+/// `[n_maps] ([proc, start, end, prot, kind, x, file_off])*`, `kind`
+/// `SHM_ANON` (`x` = object id) or `SHM_FILE` (`x` = `img.files` index: the
+/// frozen file, rebound to the importer's file of that name and contents).
+const SHM_ANON: u64 = 0;
+const SHM_FILE: u64 = 1;
+/// Most shared mappings one image may carry.
+const MAX_SHM_MAPS: usize = 4096;
+
+/// The shm blob of `snap` (empty if it has no shared memory) and, per
+/// process, the indices of the VMAs it carries.
+fn shm_blob(snap: &LiveSnapshot, img: &mut SnapImage) -> Result<(Vec<u8>, Vec<Vec<usize>>), i64> {
+    let procs: Vec<&ProcessContext> = core::iter::once(&snap.proc)
+        .chain(snap.members.iter().map(|m| &m.proc))
+        .collect();
+    let mut per: Vec<Vec<usize>> = alloc::vec![Vec::new(); procs.len()];
+    let mut objs = Vec::new();
+    let mut ids: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut nobj = 0u64;
+    let mut maps = Vec::new();
+    let mut nmaps = 0usize;
+    let mut digests: BTreeMap<usize, crate::cas::CasDigest> = BTreeMap::new();
+    for (pi, p) in procs.iter().enumerate() {
+        for (vi, v) in p.mm().vmas.iter().enumerate() {
+            let key = snap
+                .file_shm
+                .iter()
+                .find(|(a, b, _)| *a == pi && *b == vi)
+                .map(|t| t.2.as_str());
+            let (kind, x) = if let Some(o) = v.shm.as_ref() {
+                let id = *ids.entry(Arc::as_ptr(o) as usize).or_insert_with(|| {
+                    let mut table = Vec::new();
+                    let mut n = 0u64;
+                    o.for_each_page(|i, pg| {
+                        let d = crate::cas::CasDigest::of(pg);
+                        table.extend(words(&[i, d.0[0], d.0[1], d.0[2], d.0[3]]));
+                        img.bodies.entry(d).or_insert_with(|| pg.to_vec());
+                        n += 1;
+                    });
+                    objs.extend(words(&[n]));
+                    objs.extend(table);
+                    nobj += 1;
+                    nobj - 1
+                });
+                (SHM_ANON, id)
+            } else if let Some(key) = key {
+                // An unlinked file has no name to rebind to in another VFS.
+                let (name, deleted) = snap.vfs.handle_name(key).ok_or(-EINVAL)?;
+                let data = v.file_data.as_ref().ok_or(-EINVAL)?;
+                if deleted {
+                    return Err(-EINVAL);
+                }
+                let d = *digests
+                    .entry(Arc::as_ptr(data) as usize)
+                    .or_insert_with(|| data.digest());
+                (SHM_FILE, img.file_index(&name, d) as u64)
+            } else {
+                continue;
+            };
+            nmaps += 1;
+            if nmaps > MAX_SHM_MAPS {
+                return Err(-ENOMEM);
+            }
+            maps.extend(words(&[
+                pi as u64,
+                v.start,
+                v.end,
+                prot_of(v.flags),
+                kind,
+                x,
+                v.file_off,
+            ]));
+            per[pi].push(vi);
+        }
+    }
+    if nmaps == 0 {
+        return Ok((Vec::new(), per));
+    }
+    let mut b = words(&[nobj]);
+    b.extend(objs);
+    b.extend(words(&[nmaps as u64]));
+    b.extend(maps);
+    if b.len() > crate::snapshot_image::MAX_BLOB {
+        return Err(-ENOMEM);
+    }
+    Ok((b, per))
+}
+
+/// One decoded shared mapping.
+struct ShmMap {
+    proc: usize,
+    start: u64,
+    end: u64,
+    flags: PageFlags,
+    kind: u64,
+    x: usize,
+    file_off: u64,
+}
+
+/// Decode an untrusted shm blob: page tables of anonymous objects (known
+/// bodies, strictly increasing indices) and page-aligned mappings inside
+/// a VMA of their process.
+fn shm_from_blob(
+    b: &[u8],
+    img: &SnapImage,
+) -> Option<(Vec<Vec<(u64, crate::cas::CasDigest)>>, Vec<ShmMap>)> {
+    let mut r = Rd::new(b);
+    let nobj = r.u64()? as usize;
+    if nobj > MAX_SHM_MAPS {
+        return None;
+    }
+    let mut objs = Vec::with_capacity(nobj);
+    for _ in 0..nobj {
+        let n = r.u64()? as usize;
+        if n > crate::snapshot_image::MAX_PAGES {
+            return None;
+        }
+        let mut pages: Vec<(u64, crate::cas::CasDigest)> = Vec::with_capacity(n.min(4096));
+        for _ in 0..n {
+            let i = r.u64()?;
+            let d = crate::cas::CasDigest([r.u64()?, r.u64()?, r.u64()?, r.u64()?]);
+            if i > (1 << 40)
+                || pages.last().is_some_and(|l| l.0 >= i)
+                || !img.bodies.contains_key(&d)
+            {
+                return None;
+            }
+            pages.push((i, d));
+        }
+        objs.push(pages);
+    }
+    let nmaps = r.u64()? as usize;
+    if nmaps == 0 || nmaps > MAX_SHM_MAPS {
+        return None;
+    }
+    let mut maps = Vec::with_capacity(nmaps);
+    for _ in 0..nmaps {
+        let w: [u64; 7] = [
+            r.u64()?,
+            r.u64()?,
+            r.u64()?,
+            r.u64()?,
+            r.u64()?,
+            r.u64()?,
+            r.u64()?,
+        ];
+        let [proc, start, end, prot, kind, x, file_off] = w;
+        let pi = img.procs.get(proc as usize)?;
+        let aligned = (start | end | file_off) % PAGE_SIZE == 0 && start < end;
+        let inside = pi.vmas.iter().any(|v| v.start <= start && end <= v.end);
+        let target = match kind {
+            SHM_ANON => (x as usize) < objs.len(),
+            SHM_FILE => (x as usize) < img.files.len(),
+            _ => false,
+        };
+        if !aligned || !inside || !target || prot > PROT_NONE || file_off > 1 << 52 {
+            return None;
+        }
+        maps.push(ShmMap {
+            proc: proc as usize,
+            start,
+            end,
+            flags: flags_of(prot),
+            kind,
+            x: x as usize,
+            file_off,
+        });
+    }
+    r.done().then_some((objs, maps))
+}
+
 /// Serialize snapshot `id` (owned by `caller`), its whole frozen tree, into
 /// a sealed image.
 pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64> {
@@ -939,18 +1128,14 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
         return Err(-EPERM);
     }
     // Shared memory lives in objects, not in the frozen page tables: the
-    // image format has no record for it yet.
-    if !snap.file_shm.is_empty()
-        || snap.proc.has_shm()
-        || snap.members.iter().any(|m| m.proc.has_shm())
-    {
-        return Err(-EINVAL);
-    }
+    // shm blob carries it (anonymous objects as page bodies, file objects
+    // by the frozen file).
     let frozen = snap.frozen_mono_ns;
     let mut img = SnapImage {
         mono_ns: frozen,
         ..Default::default()
     };
+    let (shm, shm_vmas) = shm_blob(snap, &mut img)?;
     let mut objs = ObjOut::default();
     // Whole-file digests, once per distinct file object.
     let mut digests: BTreeMap<usize, crate::cas::CasDigest> = BTreeMap::new();
@@ -960,7 +1145,7 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
             .map(|m| (&m.proc, &m.regs, m.pml4, Some(m.parent as u32))),
     );
     for (i, (p, regs, pml4, parent)) in procs.enumerate() {
-        let (vmas, pages, files) = export_space(p, pml4)?;
+        let (vmas, pages, files) = export_space(p, pml4, &shm_vmas[i])?;
         img.procs.push(ProcImage {
             parent,
             vpid: p.vpid,
@@ -998,6 +1183,9 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     }
     img.procs[0].blobs.push(ob);
     img.procs[0].blobs.push(zombies_blob(&snap.zombies));
+    if !shm.is_empty() {
+        img.procs[0].blobs.push(shm);
+    }
     drop(snaps);
     report_breakdown(&img);
     let (key, tenant) = seal_key();
@@ -1139,10 +1327,10 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     let mut vpids = BTreeMap::new();
     let mut regs = Vec::with_capacity(n);
     for (i, pi) in img.procs.iter().enumerate() {
-        let want = if i == 0 { 6 } else { 4 };
+        let want = if i == 0 { 6..=7 } else { 4..=4 };
         if pi.vpid <= 0
             || pi.vpid > i32::MAX as i64
-            || pi.blobs.len() != want
+            || !want.contains(&pi.blobs.len())
             || vpids.insert(pi.vpid, ()).is_some()
         {
             return Err(-EINVAL);
@@ -1162,6 +1350,10 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     if zombies.iter().any(|z| vpids.insert(z.1, ()).is_some()) {
         return Err(-EINVAL);
     }
+    let (shm_objs, shm_maps) = match img.procs[0].blobs.get(6) {
+        Some(b) => shm_from_blob(b, &img).ok_or(-EINVAL)?,
+        None => (Vec::new(), Vec::new()),
+    };
     // The image may come from another boot (another host, a stepped wall
     // clock): REALTIME resyncs to the RTC when it is off by > 1 s.
     crate::linux_abi::resync_realtime();
@@ -1204,14 +1396,30 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
         }
         need += pi.pages.len() as u64 + pi.pages.len() as u64 / 256 + 8;
     }
+    need += shm_objs.iter().map(|o| o.len() as u64).sum::<u64>();
     let (used, total) = mm::frame_stats();
     if need > total.saturating_sub(used) / 2 {
         return Err(-ENOMEM);
     }
+    // Anonymous shared objects: one fresh charged copy each, shared by
+    // every mapping of it in the tree (thaw then snapshots them CoW).
+    let mut shm_arcs: Vec<Arc<crate::linux_abi::shm_anon::ShmObject>> = Vec::new();
+    for pages in &shm_objs {
+        let it = pages.iter().map(|(i, d)| (*i, img.bodies[d].as_slice()));
+        match crate::linux_abi::shm_anon::ShmObject::from_pages(it) {
+            Ok(o) => shm_arcs.push(Arc::new(o)),
+            Err(_) => return Err(-ENOMEM),
+        }
+    }
+    // Shared file mappings name the importer's file (checked above against
+    // the frozen digest): its fd handle key in the snapshot namespace, held
+    // until the namespace is captured.
+    let mut held = Vec::new();
+    let mut file_shm = Vec::new();
     // Templates; any failure drops them with their FDs closed.
     let mut tmpls: Vec<ProcessContext> = Vec::with_capacity(n);
     let mut bad = false;
-    for pi in &img.procs {
+    for (pidx, pi) in img.procs.iter().enumerate() {
         let mut t = capture(cur, 0);
         let ok = apply_fds(&mut t, &pi.blobs[3], &objs).is_some()
             && apply_state(&mut t, &pi.blobs[1], mono_ns).is_some()
@@ -1219,7 +1427,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
                 t.vpid = pi.vpid;
                 apply_threads(&mut t, &pi.blobs[2], mono_ns, img.v2_regs).is_some()
             };
-        t.vmas = pi
+        t.mm().vmas = pi
             .vmas
             .iter()
             .map(|v| Vma {
@@ -1245,7 +1453,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             };
             let (data, path) = (&files[file as usize], &img.files[file as usize].0);
             let flags = flags_of(pi.vmas[vi].flags);
-            if let Some(l) = t.vmas.last_mut().filter(|l| {
+            if let Some(l) = t.mm().vmas.last_mut().filter(|l| {
                 l.end == *va
                     && l.flags == flags
                     && l.file_data.as_ref().is_some_and(|d| Arc::ptr_eq(d, data))
@@ -1254,7 +1462,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
                 l.end += PAGE_SIZE;
                 continue;
             }
-            t.vmas.push(Vma {
+            t.mm().vmas.push(Vma {
                 start: *va,
                 end: *va + PAGE_SIZE,
                 flags,
@@ -1264,6 +1472,39 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
                 shared: false,
                 shm: None,
             });
+        }
+        let mut ok = ok;
+        let mine: Vec<&ShmMap> = shm_maps.iter().filter(|m| m.proc == pidx).collect();
+        // Carve every range first: shm VMA indices must not shift after.
+        for m in &mine {
+            carve(&mut t.mm().vmas, m.start, m.end);
+        }
+        for m in mine {
+            let mut v = Vma {
+                start: m.start,
+                end: m.end,
+                flags: m.flags,
+                file_data: None,
+                file_off: m.file_off,
+                file_path: None,
+                shared: true,
+                shm: None,
+            };
+            if m.kind == SHM_ANON {
+                v.shm = Some(shm_arcs[m.x].clone());
+            } else {
+                let path = &img.files[m.x].0;
+                match cur.vfs.open_handle(path) {
+                    Some((key, tok)) => {
+                        held.push(tok);
+                        file_shm.push((pidx, t.mm().vmas.len(), key));
+                    }
+                    None => ok = false,
+                }
+                v.file_data = Some(files[m.x].clone());
+                v.file_path = Some(Arc::from(path.as_str()));
+            }
+            t.mm().vmas.push(v);
         }
         tmpls.push(t);
         if !ok {
@@ -1322,15 +1563,165 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             owner: cur.pid,
             members,
             zombies,
-            file_shm: Vec::new(),
+            file_shm,
         },
     );
+    drop(held);
     Ok(id)
+}
+
+/// Remove `[start, end)` from `vmas`, splitting VMAs that straddle it.
+fn carve(vmas: &mut Vec<Vma>, start: u64, end: u64) {
+    let mut out = Vec::with_capacity(vmas.len() + 1);
+    for v in vmas.drain(..) {
+        if v.end <= start || v.start >= end {
+            out.push(v);
+            continue;
+        }
+        if v.start < start {
+            let mut l = v.clone();
+            l.end = start;
+            out.push(l);
+        }
+        if v.end > end {
+            let mut r = v.clone();
+            if r.file_data.is_some() || r.shm.is_some() {
+                r.file_off += end - r.start;
+            }
+            r.start = end;
+            out.push(r);
+        }
+    }
+    *vmas = out;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shm blob decoder accepts a well-formed table and rejects every
+    /// forgery: unknown bodies, unsorted pages, unaligned or out-of-VMA
+    /// ranges, dangling object/file ids, bad prot, trailing bytes.
+    #[test]
+    fn shm_blob_decodes_and_rejects_forgeries() {
+        let mut img = SnapImage::default();
+        let pg = [9u8; crate::snapshot_image::PAGE];
+        let d = crate::cas::CasDigest::of(&pg);
+        img.bodies.insert(d, pg.to_vec());
+        img.files.push((String::from("/f"), d));
+        img.procs.push(ProcImage {
+            parent: None,
+            vpid: 1,
+            blobs: Vec::new(),
+            vmas: alloc::vec![crate::snapshot_image::VmaRecord {
+                start: 0x10000,
+                end: 0x14000,
+                flags: PROT_RW,
+                file: None,
+            }],
+            pages: Vec::new(),
+        });
+        let dw = d.0;
+        let blob = |pages: &[[u64; 5]], maps: &[[u64; 7]], tail: bool| {
+            let mut b = words(&[1, pages.len() as u64]);
+            for p in pages {
+                b.extend(words(p));
+            }
+            b.extend(words(&[maps.len() as u64]));
+            for m in maps {
+                b.extend(words(m));
+            }
+            if tail {
+                b.push(0);
+            }
+            b
+        };
+        let good_pages = [
+            [0, dw[0], dw[1], dw[2], dw[3]],
+            [3, dw[0], dw[1], dw[2], dw[3]],
+        ];
+        let anon = [0, 0x10000, 0x12000, PROT_RW, SHM_ANON, 0, 0];
+        let file = [0, 0x12000, 0x14000, PROT_RW, SHM_FILE, 0, 0x1000];
+        let (objs, maps) = shm_from_blob(&blob(&good_pages, &[anon, file], false), &img).unwrap();
+        assert_eq!(objs[0].len(), 2);
+        assert_eq!(maps.len(), 2);
+        assert_eq!(
+            (maps[1].kind, maps[1].x, maps[1].file_off),
+            (SHM_FILE, 0, 0x1000)
+        );
+        let bad_digest = [[0, dw[0] ^ 1, dw[1], dw[2], dw[3]]];
+        let unsorted = [good_pages[1], good_pages[0]];
+        let forged: [&[u8]; 9] = [
+            &blob(&bad_digest, &[anon], false),
+            &blob(&unsorted, &[anon], false),
+            &blob(
+                &good_pages,
+                &[[0, 0x10001, 0x12000, PROT_RW, SHM_ANON, 0, 0]],
+                false,
+            ),
+            &blob(
+                &good_pages,
+                &[[0, 0x10000, 0x15000, PROT_RW, SHM_ANON, 0, 0]],
+                false,
+            ),
+            &blob(
+                &good_pages,
+                &[[0, 0x10000, 0x12000, PROT_RW, SHM_ANON, 1, 0]],
+                false,
+            ),
+            &blob(
+                &good_pages,
+                &[[0, 0x10000, 0x12000, PROT_RW, SHM_FILE, 1, 0]],
+                false,
+            ),
+            &blob(
+                &good_pages,
+                &[[1, 0x10000, 0x12000, PROT_RW, SHM_ANON, 0, 0]],
+                false,
+            ),
+            &blob(
+                &good_pages,
+                &[[0, 0x10000, 0x12000, 4, SHM_ANON, 0, 0]],
+                false,
+            ),
+            &blob(&good_pages, &[anon], true),
+        ];
+        for (i, b) in forged.iter().enumerate() {
+            assert!(shm_from_blob(b, &img).is_none(), "forgery {i} accepted");
+        }
+        assert!(shm_from_blob(&blob(&good_pages, &[], false), &img).is_none());
+    }
+
+    #[test]
+    fn carve_splits_and_keeps_file_offsets() {
+        let v = |s: u64, e: u64, off: u64, file: bool| Vma {
+            start: s,
+            end: e,
+            flags: PageFlags::USER_RW,
+            file_data: file.then(|| Arc::new(FileData::new())),
+            file_off: off,
+            file_path: None,
+            shared: false,
+            shm: None,
+        };
+        let mut vmas = alloc::vec![v(0x1000, 0x5000, 0, false), v(0x8000, 0xa000, 0x3000, true)];
+        carve(&mut vmas, 0x2000, 0x3000);
+        carve(&mut vmas, 0x9000, 0xa000);
+        let got: Vec<(u64, u64, u64)> = vmas.iter().map(|v| (v.start, v.end, v.file_off)).collect();
+        assert_eq!(
+            got,
+            [
+                (0x1000, 0x2000, 0),
+                (0x3000, 0x5000, 0),
+                (0x8000, 0x9000, 0x3000)
+            ]
+        );
+        carve(&mut vmas, 0x8000, 0x8000 + 0x800);
+        assert_eq!(
+            vmas.last().map(|v| (v.start, v.file_off)),
+            Some((0x8800, 0x3800))
+        );
+    }
 
     fn regs() -> UserRegs {
         UserRegs {

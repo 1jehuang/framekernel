@@ -31,6 +31,9 @@ fi
 
 STAGE="$RUN/rootfs"; mkdir -p "$STAGE/bin" "$STAGE/xboot"
 cc -O2 -static crates/usertest/snap_xboot.c -o "$STAGE/bin/snap_xboot"
+# MAP_SHARED file of the image: the same bytes on every boot (i*13+1).
+python3 -c 'import sys; sys.stdout.buffer.write(bytes((i * 13 + 1) & 255 for i in range(8192)))' \
+  > "$STAGE/xboot/shared.dat"
 
 mkvars() { # name attr hexbyte
   python3 scripts/ovmf-set-var.py "$VARS_TMPL" "$RUN/$1.fd" RkSnapKey \

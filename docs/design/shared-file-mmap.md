@@ -142,12 +142,26 @@ and other namespaces.
   captured file VMAs fresh, empty objects bound to the snapshot's VFS fork,
   so thaw refaults from frozen `FileData`. A thawed clone never sees live
   writes, and the live tree never sees the clone's writes.
-- Anonymous `MAP_SHARED` could reuse this: copy the object into the clone
-  privately. It stays `EINVAL` until then.
-- **export/import**: pages are named by `(path, offset, digest)` as today,
-  which is correct after writeback.
+- Anonymous `MAP_SHARED`: freeze snapshots each object copy-on-write
+  (the frames are shared and become read-only in every holder; a write
+  copies the page into the writer's object). Each thaw gets its own CoW
+  copy, shared by every process of the thawed tree.
+- **export/import**: private pages are named by `(path, offset, digest)` as
+  today, which is correct after writeback. Shared mappings travel in an
+  optional 7th blob of process 0: anonymous objects as tables of
+  `(page index, body digest)` over the image's deduplicated page bodies,
+  and each shared VMA as `(proc, range, prot, anon object | image file,
+  file offset)`. Import rebuilds one object per anonymous entry (charged,
+  bounded by the same free-frame check as private pages) and rebinds file
+  entries to the importer's file of that name, which must hold the frozen
+  digest, as for private file pages. A shared mapping of an unlinked file
+  cannot be exported (`EINVAL`): another VFS has no name to rebind it to.
+  `scripts/run-qemu-xboot.sh` checks a two-process anonymous and file
+  sharing tree across boots.
 - **rollback** while a live object exists for a file the rollback changes:
-  `EBUSY` in v1. That avoids silently diverging mappings.
+  `EBUSY` in v1. That avoids silently diverging mappings. Known gap: a
+  rollback with any live shared file mapping in the namespace stays
+  `EBUSY` until objects can be rebound to the rolled-back files.
 
 ## 8. Quota
 

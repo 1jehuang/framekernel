@@ -74,6 +74,8 @@ for marker in \
   'scripted acceptance 30-cargo-vendor-test passed' \
   'scripted acceptance 40-concurrency passed' \
   'scripted acceptance 35-cargo-proc-macro passed' \
+  'scripted acceptance 36-cargo-tempfile passed' \
+  'scripted acceptance 37-git-gc passed' \
   'scripted acceptance 42-realloc passed' \
   'scripted acceptance 44-timed-waits-linux passed' \
   'scripted acceptance 45-lld-wrap passed' \

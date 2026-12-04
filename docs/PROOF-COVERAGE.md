@@ -85,6 +85,7 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | TLB shootdown ack | PARTIAL | Kani bounded CPUs + Loom/Shuttle (b8618dc) | raccoon |
 | uaccess | PROVED (logic) | Verus `pt_core` (b8cbc17, any address/length): `is_valid_user_range`, `validate_copy_span` (Ok iff range valid and every page accepted, else EFAULT), `fault::recovery_target` exact (only kernel-mode copy-site faults recover) + Kani. `rep movsb` asm itself trusted | wyvern |
 | Paging walk/map/unmap | PROVED (logic) | Verus `pt_core` (b8cbc17, unbounded table memory): `map_4k_in`/`unmap_4k_entry_in`/`walk_to_l1`/`leaf_entry_in` exact effect, W^X refused, FLAG_USER only on user ranges, cross-root non-interference; 6 mutants killed. Kani harnesses kept. Hardware MMU/TLB trusted | wyvern |
+| shm zap coverage (every mapper: cur, parked, running on another CPU) | UNPROVED | QEMU `snap_xboot` `running_mapper_sees_write` (fails 3/3 without the fix); Kani model of the cur/parked/`running_mm` walk + try_lock retry planned (PARTIAL) | wolf |
 | FA-1 no double alloc/free | PARTIAL | Verus bitmap+stack in place; bump/coalesce model-only | macaque |
 | FA-2 zero before exposure | PARTIAL | model + Kani H6 | macaque |
 | FA-3 free only after unmap + TLB ack | PARTIAL | in place (`tlb_retire`, all release sites, 7df6223); ack truthfulness open | macaque |
@@ -117,8 +118,8 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 Shell text contracts above: `python3 scripts/verify-hal-shells.py --mutants` (8 shells, 12 mutants); not yet wired into a gate script.
 
 Count (each module once, refreshed 2026-12-04 after c1ee588, 2e5599a, a4780c2,
-7df6223): **PROVED 9 / PARTIAL 50 / UNPROVED 2** of 61 rows, so 15% fully
-proved and 97% with some machine proof. Next promotions to PROVED,
+7df6223; shm zap row added): **PROVED 9 / PARTIAL 50 / UNPROVED 3** of 62 rows, so 15% fully
+proved and 95% with some machine proof. Next promotions to PROVED,
 which already have an in-place Verus component: rootset, FA-1, FA-4, IO-2, IO-3,
 KP-1, and pt_core (wyvern).
 

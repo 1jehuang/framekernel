@@ -88,6 +88,10 @@ pub(super) struct Sched {
     /// `child_event`: a child exited since this task's last `prepare_wait`,
     /// so a wait that then blocks must not sleep through the missed wake.
     running: [Option<(i64, i64, bool, (u64, i64))>; crate::runq::NCPU],
+    /// Per CPU: the address space (`pml4`, mm) of the task in `running`, so
+    /// [`shm_zap`] also reaches mappers current on another CPU.
+    /// Weak: it must not count as a sharer (`mm_shared`, freeze, exec).
+    running_mm: [Option<(u64, alloc::sync::Weak<SpinLock<super::MmState>>)>; crate::runq::NCPU],
     /// Per CPU: pid that another CPU SIGKILLed while it ran here; the next
     /// Ring 3 tick (or its next park) retires it.
     doom: [Option<i64>; crate::runq::NCPU],
@@ -102,6 +106,36 @@ pub(super) struct Sched {
     /// zombie), charged before creation (fork/vfork/thaw), uncharged when
     /// reaped, reset at session teardown.
     pids: crate::quota::TaskLedger,
+    /// Address spaces shared by `clone(CLONE_VM)` processes, by PML4. The
+    /// last sharer to exit or exec tears the space down (Linux `mm_users`).
+    mm_share: BTreeMap<u64, MmShare>,
+}
+
+/// One `CLONE_VM`-shared address space: `refs` live sharers; `owned`/`loaded`
+/// are the creator's teardown duties, handed to whoever drops the last ref.
+struct MmShare {
+    refs: usize,
+    owned: bool,
+    loaded: Option<crate::elf::LoadedElf>,
+}
+
+/// Drop `task`'s reference to a `CLONE_VM`-shared space. Returns true while
+/// other sharers remain (the space must stay mapped); on the last reference
+/// the creator's teardown duties move back onto `task`.
+fn mm_put(mm: &mut BTreeMap<u64, MmShare>, task: &mut TaskMeta) -> bool {
+    let Some(e) = mm.get_mut(&task.pml4) else {
+        return false;
+    };
+    if e.refs > 1 {
+        e.refs -= 1;
+        task.owns_pml4 = false;
+        task.loaded = None;
+        return true;
+    }
+    let e = mm.remove(&task.pml4).expect("present");
+    task.owns_pml4 = e.owned;
+    task.loaded = e.loaded;
+    false
 }
 
 /// Session teardowns whose `pids` charge did not match the tasks left.
@@ -304,10 +338,12 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     mailbox: Vec::new(),
     draining: false,
     running: [None; crate::runq::NCPU],
+    running_mm: [const { None }; crate::runq::NCPU],
     doom: [None; crate::runq::NCPU],
     remote_sig: BTreeMap::new(),
     remote_unpark: Vec::new(),
     pids: crate::quota::TaskLedger::new(PIDS_MAX),
+    mm_share: BTreeMap::new(),
 });
 
 #[cfg(feature = "jcode-workload")]
@@ -429,6 +465,7 @@ fn take_child_event(s: &mut Sched, pid: i64) -> bool {
 fn on_cpu(s: &mut Sched, proc: &ProcessContext) {
     let v = (proc.task.ns, proc.vpid);
     s.running[hal::percpu::cpu_id()] = Some((proc.pid, proc.task.parent, false, v));
+    s.running_mm[hal::percpu::cpu_id()] = Some((proc.task.pml4, Arc::downgrade(proc.mm_arc())));
     let n = s.running.iter().flatten().count() as u64;
     USER_OVERLAP.fetch_max(n, Ordering::Relaxed);
 }
@@ -449,11 +486,12 @@ pub(crate) fn user_overlap(reset: bool) -> u64 {
 /// `proc` stops being current: adopt any reparenting done meanwhile and post
 /// signals other CPUs queued for it while it ran. True if any were posted.
 fn off_cpu(s: &mut Sched, proc: &mut ProcessContext) -> bool {
-    for e in s.running.iter_mut() {
+    for (e, m) in s.running.iter_mut().zip(s.running_mm.iter_mut()) {
         if let Some((pid, pp, _, _)) = *e {
             if pid == proc.pid {
                 proc.task.parent = pp;
                 *e = None;
+                *m = None;
             }
         }
     }
@@ -1198,7 +1236,6 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
             return SyscallAction::Return(e);
         }
     };
-    child.vmas = parent.vmas.clone();
     child.task.pml4 = child_pml4;
     child.task.owns_pml4 = true;
     child.active_clear_tid = tidptr.unwrap_or(0);
@@ -1239,7 +1276,8 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
             return SyscallAction::Return(e);
         }
     };
-    child.vmas = core::mem::take(&mut parent.vmas);
+    // vfork borrows the parent's mm (Linux: CLONE_VM | CLONE_VFORK).
+    child.share_mm_of(parent);
     child.task.pml4 = parent.task.pml4;
     child.task.owns_pml4 = false;
     child.task.vfork_parent = Some(parent.pid);
@@ -1266,6 +1304,80 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
     SyscallAction::SwitchThread(child_regs)
 }
 
+/// `clone(CLONE_VM | sig)` without `CLONE_THREAD`/`CLONE_VFORK`: a new
+/// process that runs concurrently in the caller's address space (Linux
+/// `copy_mm` with `CLONE_VM`: `mm_users++`). Both may run on different CPUs;
+/// the space is refcounted in `Sched::mm_share` and destroyed by the last
+/// sharer (shootdowns there cover every CPU that ran it).
+///
+/// `ptid`/`ctid`: `CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID` targets (shared
+/// memory, so both writes land in the one space). VMA, brk and mmap-cursor
+/// bookkeeping is shared too (one `Arc`'d `MmState`, Linux `mm_struct`), so
+/// an mmap or munmap by either sharer is seen by both and their mmap
+/// cursors never hand out the same range twice.
+pub(super) fn clone_vm_process(
+    child_stack: u64,
+    ptid: Option<u64>,
+    ctid: Option<u64>,
+    tls: Option<u64>,
+) -> SyscallAction {
+    let regs = hal::syscall::current_user_regs();
+    let mut g = cur_proc().lock();
+    let mut s = SCHED.lock();
+    let Some(parent) = g.as_mut() else {
+        return SyscallAction::Return(-ENOSYS);
+    };
+    ensure_session(parent, &mut s);
+    if s.pids.spawn(1).is_err() {
+        return SyscallAction::Return(-EAGAIN);
+    }
+    let pid = alloc_pid();
+    for ptr in [ptid, ctid].into_iter().flatten() {
+        if uaccess::copy_to_user(ptr, &(pid as i32).to_le_bytes()).is_err() {
+            s.pids.abort_spawn(1);
+            return SyscallAction::Return(-EFAULT);
+        }
+    }
+    parent.flush_wbuf();
+    let mut child = match spawn_child_context(parent, pid) {
+        Ok(c) => c,
+        Err(e) => {
+            s.pids.abort_spawn(1);
+            return SyscallAction::Return(e);
+        }
+    };
+    let pml4 = parent.task.pml4;
+    let e = s.mm_share.entry(pml4).or_insert_with(|| MmShare {
+        refs: 1,
+        owned: parent.task.owns_pml4,
+        loaded: parent.task.loaded.take(),
+    });
+    e.refs += 1;
+    parent.task.owns_pml4 = false;
+    child.share_mm_of(parent);
+    child.task.pml4 = pml4;
+    child.task.owns_pml4 = false;
+    ns_get(&mut s, child.task.ns);
+    let mut child_regs = regs;
+    child_regs.rax = 0;
+    if child_stack != 0 {
+        child_regs.rsp = child_stack;
+    }
+    if let Some(t) = tls {
+        child_regs.fs_base = t;
+    }
+    s.parked.insert(
+        pid,
+        Box::new(Parked {
+            proc: child,
+            regs: child_regs,
+        }),
+    );
+    s.rq.enqueue((pid, 0));
+    kick_idle_aps(&s);
+    SyscallAction::Return(pid)
+}
+
 /// Common child construction for fork/vfork (fds, signals, cwd, CSPRNG).
 /// `Err(EMFILE)`: the fd-table copy would exceed the tenant fd quota.
 fn spawn_child_context(parent: &ProcessContext, pid: i64) -> Result<ProcessContext, i64> {
@@ -1284,8 +1396,8 @@ fn spawn_child_context_with(
     child.exe = parent.exe.clone();
     child.prctl = parent.prctl.for_child();
     child.inherit_fds_with(parent, false, force)?;
-    child.brk_cur = parent.brk_cur;
-    child.mmap_next = parent.mmap_next;
+    // Private copy (fork); vfork and CLONE_VM replace it with the parent's.
+    child.set_mm(parent.mm().clone());
     child.rlimits = parent.rlimits;
     child.caps = parent.caps;
     child.sigact = parent.sigact.clone();
@@ -1298,14 +1410,9 @@ fn spawn_child_context_with(
 }
 
 /// A vfork child is done with the borrowed address space (exec or exit):
-/// hand brk/mmap/VMA bookkeeping back and wake the parent.
+/// the shared mm needs no handback; wake the parent.
 fn release_vfork(s: &mut Sched, child: &mut ProcessContext) {
     if let Some(pp) = child.task.vfork_parent.take() {
-        if let Some(p) = s.parked.get_mut(&pp) {
-            p.proc.brk_cur = child.brk_cur;
-            p.proc.mmap_next = child.mmap_next;
-            p.proc.vmas = core::mem::take(&mut child.vmas);
-        }
         s.rq.wake(WaitOn::VforkDone(child.pid));
     }
 }
@@ -1321,6 +1428,8 @@ pub(super) fn exec_replace(
     let mut s = SCHED.lock();
     ensure_session(&mut old, &mut s);
     release_vfork(&mut s, &mut old);
+    // A CLONE_VM sharer gets a fresh mm on exec; the old one stays for the rest.
+    mm_put(&mut s.mm_share, &mut old.task);
     if old.task.owns_pml4 {
         paging::switch_pml4(old.task.pml4);
         if let Some(l) = old.task.loaded.take() {
@@ -1361,7 +1470,11 @@ pub(super) fn exec_replace(
 }
 
 /// Release a dead task's address space. `active` must be its PML4.
-fn teardown_space(task: &mut TaskMeta, resume_pml4: u64) {
+fn teardown_space(mm: &mut BTreeMap<u64, MmShare>, task: &mut TaskMeta, resume_pml4: u64) {
+    if mm_put(mm, task) {
+        paging::switch_pml4(resume_pml4);
+        return;
+    }
     if let Some(l) = task.loaded.take() {
         // A private PML4 is destroyed below, which frees every leaf (owned
         // frames and shared-cache references) in one table walk with one
@@ -1497,18 +1610,19 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
             // Resume on `base`: `destroy_user_pml4` refuses the active root,
             // so resuming on the task's own PML4 leaked every survivor's
             // address space (and its shared-frame references).
-            teardown_space(&mut p.proc.task, base);
+            teardown_space(&mut s.mm_share, &mut p.proc.task, base);
         }
         if cur.task.owns_pml4 {
             // The root exec'd into its own PML4; hand the caller its own back.
             paging::switch_pml4(cur.task.pml4);
-            teardown_space(&mut cur.task, base);
+            teardown_space(&mut s.mm_share, &mut cur.task, base);
             cur.task.owns_pml4 = false;
         }
         cur.task.pml4 = 0;
         // Reset in place: a by-value `Sched` (with its per-CPU run-queue
         // table) on this syscall stack overflowed into the guard page.
         s.parked.clear();
+        s.mm_share.clear();
         s.rq.reset();
         s.zombies.clear();
         s.root = None;
@@ -1583,12 +1697,12 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     let Some(next) = pick(&mut s) else {
         // AP with nothing to run: idle in the session's base space.
         let base = s.base;
-        teardown_space(&mut dead.task, base);
+        teardown_space(&mut s.mm_share, &mut dead.task, base);
         return SyscallAction::Exit(AP_IDLE_EXIT);
     };
     let n = s.parked.remove(&next).expect("runnable task is parked");
     let pml4 = n.proc.task.pml4;
-    teardown_space(&mut dead.task, pml4);
+    teardown_space(&mut s.mm_share, &mut dead.task, pml4);
     s.switches += 1;
     on_cpu(&mut s, &n.proc);
     *g = Some(n.proc);
@@ -1795,8 +1909,10 @@ fn kill_parked(s: &mut Sched, pid: i64, sig: u64, killer: Option<(i64, u64, bool
     let active = paging::active_pml4();
     if p.proc.task.pml4 != active {
         paging::switch_pml4(p.proc.task.pml4);
-        teardown_space(&mut p.proc.task, active);
+        teardown_space(&mut s.mm_share, &mut p.proc.task, active);
     } else {
+        // Killed by a CLONE_VM sibling running in this very space.
+        mm_put(&mut s.mm_share, &mut p.proc.task);
         p.proc.task.owns_pml4 = false;
         p.proc.task.loaded = None;
     }
@@ -1895,15 +2011,38 @@ mod reseed_tests {
             pids: crate::quota::TaskLedger::new(PIDS_MAX),
             draining: false,
             running: [None; crate::runq::NCPU],
+            running_mm: [const { None }; crate::runq::NCPU],
             doom: [None; crate::runq::NCPU],
             remote_sig: BTreeMap::new(),
             remote_unpark: Vec::new(),
+            mm_share: BTreeMap::new(),
         };
         assert!(s.pids.spawn(2).is_ok());
         push_zombie(&mut s, true, (10, 11, 0, 11));
         push_zombie(&mut s, false, (10, 12, 0, 12));
         assert_eq!(s.zombies.len(), 1);
         assert_eq!(s.pids.used(), 1);
+    }
+
+    #[test]
+    fn clone_vm_shares_mm_and_fork_copies_it() {
+        let mut parent = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
+        parent.mm().mmap_next = 0x7000_0000;
+        let mut forked = spawn_child_context(&parent, 11).unwrap();
+        let mut sharer = spawn_child_context(&parent, 12).unwrap();
+        sharer.share_mm_of(&parent);
+        assert!(parent.mm_shared() && sharer.mm_shared() && !forked.mm_shared());
+        // A sharer's mmap cursor and brk move for both (one mm_struct).
+        sharer.mm().mmap_next += 0x1000;
+        sharer.mm().brk_cur += 0x2000;
+        assert_eq!(parent.mm().mmap_next, 0x7000_1000);
+        let brk = sharer.mm().brk_cur;
+        assert_eq!(parent.mm().brk_cur, brk);
+        // A fork child's copy does not.
+        forked.mm().mmap_next = 0;
+        assert_eq!(parent.mm().mmap_next, 0x7000_1000);
+        drop(sharer);
+        assert!(!parent.mm_shared());
     }
 
     /// Every forked / snapshot-captured context is built by
@@ -1927,29 +2066,44 @@ mod reseed_tests {
 pub(super) fn in_each_mapper<'a>(
     procs: impl Iterator<Item = &'a ProcessContext>,
     obj: &alloc::sync::Arc<super::shm_anon::ShmObject>,
+    f: impl FnMut(&Vma),
+) {
+    let mut seen: Vec<u64> = Vec::new();
+    in_each_space(
+        procs.map(|p| (p.task.pml4, &**p.mm_arc())),
+        obj,
+        &mut seen,
+        f,
+    );
+}
+
+/// [`in_each_mapper`] over `(pml4, mm)` spaces, skipping roots in `seen`.
+fn in_each_space<'a>(
+    spaces: impl Iterator<Item = (u64, &'a SpinLock<super::MmState>)>,
+    obj: &alloc::sync::Arc<super::shm_anon::ShmObject>,
+    seen: &mut Vec<u64>,
     mut f: impl FnMut(&Vma),
 ) {
     let active = paging::active_pml4();
-    let mut seen: Vec<u64> = Vec::new();
     let maps = |v: &Vma| {
         v.shm
             .as_ref()
             .is_some_and(|o| alloc::sync::Arc::ptr_eq(o, obj))
     };
-    for p in procs {
-        let root = if p.task.pml4 == 0 {
-            active
-        } else {
-            p.task.pml4
-        };
-        if seen.contains(&root) || !p.vmas.iter().any(maps) {
+    for (pml4, mm) in spaces {
+        let root = if pml4 == 0 { active } else { pml4 };
+        if seen.contains(&root) {
+            continue;
+        }
+        let mm = mm.lock();
+        if !mm.vmas.iter().any(maps) {
             continue;
         }
         seen.push(root);
         if root != paging::active_pml4() {
             paging::switch_pml4(root);
         }
-        for v in p.vmas.iter().filter(|v| maps(v)) {
+        for v in mm.vmas.iter().filter(|v| maps(v)) {
             f(v);
         }
     }
@@ -1975,13 +2129,71 @@ pub(super) fn shm_zap(
     lo: u64,
     hi: u64,
 ) {
-    let s = SCHED.lock();
-    let procs = core::iter::once(cur).chain(s.parked.values().map(|p| &p.proc));
-    in_each_mapper(procs, obj, |v| {
+    let zap = |v: &Vma| {
         if let Some((va, n)) = shm_span(v, lo, hi) {
             paging::unmap_owned_range(va, n, mm::dealloc_frame);
         }
-    });
+    };
+    let mut seen: Vec<u64> = Vec::new();
+    let s = SCHED.lock();
+    let procs = core::iter::once(cur).chain(s.parked.values().map(|p| &p.proc));
+    in_each_space(
+        procs.map(|p| (p.task.pml4, &**p.mm_arc())),
+        obj,
+        &mut seen,
+        zap,
+    );
+    // Mappers current on other CPUs (SMP) are neither `cur` nor parked:
+    // missing them left their stale frame mapped (a lost shared write and
+    // leaked shared refs). SCHED stays held so none can tear its space
+    // down meanwhile; a remote task may hold its own mm lock while it
+    // waits for SCHED, so take those with `try_lock` and retry after
+    // briefly releasing SCHED.
+    let mut s = s;
+    loop {
+        let mut busy = false;
+        let active = paging::active_pml4();
+        for (pml4, m) in s.running_mm.iter().flatten() {
+            if *pml4 == 0 || seen.contains(pml4) {
+                continue;
+            }
+            let Some(m) = m.upgrade() else {
+                continue;
+            };
+            let Some(g) = m.try_lock() else {
+                busy = true;
+                continue;
+            };
+            seen.push(*pml4);
+            let maps = |v: &&Vma| {
+                v.shm
+                    .as_ref()
+                    .is_some_and(|o| alloc::sync::Arc::ptr_eq(o, obj))
+            };
+            if !g.vmas.iter().any(|v| maps(&v)) {
+                continue;
+            }
+            if *pml4 != paging::active_pml4() {
+                paging::switch_pml4(*pml4);
+            }
+            for v in g.vmas.iter().filter(maps) {
+                zap(v);
+            }
+        }
+        if paging::active_pml4() != active {
+            paging::switch_pml4(active);
+        }
+        if !busy {
+            break;
+        }
+        drop(s);
+        // Back off long enough that a remote CPU spinning on SCHED (while
+        // holding its mm) wins it, finishes, and drops its mm lock.
+        for _ in 0..1024 {
+            core::hint::spin_loop();
+        }
+        s = SCHED.lock();
+    }
 }
 
 /// A shrinking truncate of a file with shared mappings (Linux

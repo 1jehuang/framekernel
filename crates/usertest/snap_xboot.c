@@ -12,6 +12,14 @@
  * its bytes. Boot 1 also thaws locally; on both thaws the clone must read
  * the frozen bytes (not a later write by the live process), see nlink 0
  * and a "(deleted)" /proc/self/fd link.
+ *
+ * Shared memory: the tree is frozen with FREEZE_TREE. The root and a forked
+ * child (blocked in read) share an anonymous MAP_SHARED region and a
+ * MAP_SHARED mapping of /xboot/shared.dat (staged identically on every
+ * boot, unmodified before the freeze). After each thaw the root writes both
+ * and wakes the child, which must see the writes, write the second pages,
+ * and exit 9; the root must see the child's writes. The live tree must not
+ * see a thawed tree's writes.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -52,6 +60,76 @@ static int orphan_fd = -1;
 #define ORPHAN_LEN 9000
 static unsigned char orphan_byte(int i) { return (unsigned char)(i * 7 + 3); }
 
+#define FREEZE_TREE 1UL
+#define SHARED_LEN 8192
+static unsigned char file_byte(int i) { return (unsigned char)(i * 13 + 1); }
+static volatile unsigned char *anon, *fmap;
+static int shm_fd = -1, wake[2], ack[2];
+static pid_t kid;
+
+/* The child half: blocked in read until the root has written. */
+static void kid_body(void) {
+    char c;
+    if (read(wake[0], &c, 1) != 1) _exit(1);
+    unsigned char b = 0;
+    int bad = anon[0] != 0x11 || fmap[0] != 0x22;
+    bad |= (pread(shm_fd, &b, 1, 0) != 1 || b != 0x22) << 1;
+    anon[4096] = 0x33;
+    fmap[4096] = 0x44;
+    if (write(ack[1], "k", 1) != 1) _exit(2);
+    _exit(bad ? 20 + bad : 9);
+}
+
+/* A shared write must reach a mapper that is running (current on another
+ * CPU, never parked) when the write privatizes a snapshot-held frame: the
+ * zap has to cover running address spaces, not only parked ones. The kid
+ * spins on anon[0] without syscalls; 0 on success. */
+static int running_mapper_sees_write(void) {
+    int ready[2];
+    if (pipe(ready) != 0) return 1;
+    pid_t k = fork();
+    if (k < 0) return 2;
+    if (k == 0) {
+        unsigned char first = anon[0];
+        if (write(ready[1], &first, 1) != 1) _exit(3);
+        long long end = ns(CLOCK_MONOTONIC) + 3000000000LL;
+        while (anon[0] != 0x55)
+            if (ns(CLOCK_MONOTONIC) > end) _exit(4);
+        _exit(0);
+    }
+    char c;
+    if (read(ready[0], &c, 1) != 1) return 5;
+    usleep(20000); /* the kid is spinning on its CPU */
+    anon[0] = 0x55;
+    int st;
+    if (waitpid(k, &st, 0) != k) return 6;
+    close(ready[0]);
+    close(ready[1]);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        fprintf(stderr, "running mapper status %#x\n", st);
+        return 7;
+    }
+    return 0;
+}
+
+/* One root round over the shared tree: 0 or a failure bit set. */
+static int shm_round(void) {
+    char c;
+    int st;
+    anon[0] = 0x11;
+    fmap[0] = 0x22;
+    if (write(wake[1], "w", 1) != 1 || read(ack[0], &c, 1) != 1) return 1;
+    int bad = (anon[4096] != 0x33 || fmap[4096] != 0x44) << 1;
+    unsigned char b = 0;
+    bad |= (pread(shm_fd, &b, 1, 4096) != 1 || b != 0x44) << 2;
+    if (waitpid(kid, &st, 0) != kid) return bad | 8;
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 9) {
+        fprintf(stderr, "shm kid status %#x\n", st);
+        bad |= 16;
+    }
+    return bad;
+}
+
 static int orphan_ok(void) {
     static unsigned char b[ORPHAN_LEN + 16];
     struct stat st;
@@ -76,6 +154,9 @@ static int clone_body(void) {
     bad |= (m < frozen_mono || m > frozen_mono + 2000000000LL) << 1;
     bad |= (r < frozen_real) << 2;
     bad |= !orphan_ok() << 3;
+    int sr = shm_round();
+    if (sr) fprintf(stderr, "clone shm_round=%#x\n", sr);
+    bad |= (sr != 0) << 4;
     if (bad) fprintf(stderr, "clone bad=%d mono %lld->%lld real %lld->%lld\n", bad, frozen_mono, m, frozen_real, r);
     _exit(bad ? 100 + bad : 42);
 }
@@ -90,7 +171,20 @@ static int export_stage(int sc) {
     CHECK(orphan_fd >= 0);
     CHECK(write(orphan_fd, pat, ORPHAN_LEN) == ORPHAN_LEN);
     CHECK(unlink("/tmp/xorphan") == 0);
-    long id = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
+    anon = mmap(NULL, SHARED_LEN, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(anon != MAP_FAILED);
+    anon[0] = 'A'; /* page 1 stays untouched (not resident) */
+    shm_fd = open("/xboot/shared.dat", O_RDWR);
+    CHECK(shm_fd >= 0);
+    fmap = mmap(NULL, SHARED_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+    CHECK(fmap != MAP_FAILED);
+    CHECK(fmap[0] == file_byte(0) && fmap[SHARED_LEN - 1] == file_byte(SHARED_LEN - 1));
+    CHECK(pipe(wake) == 0 && pipe(ack) == 0);
+    kid = fork();
+    CHECK(kid >= 0);
+    if (kid == 0) kid_body();
+    usleep(100000); /* the child parks in read() */
+    long id = syscall(SYS_ioctl, sc, RK_FREEZE, FREEZE_TREE);
     if (id == 0) clone_body();
     CHECK(id > 0);
     /* The live process changes its copy; the snapshot must not see it. */
@@ -102,6 +196,10 @@ static int export_stage(int sc) {
     CHECK(WEXITSTATUS(st) == 42);
     char four[4];
     CHECK(pread(orphan_fd, four, 4, 0) == 4 && memcmp(four, "LIVE", 4) == 0);
+    /* The thawed tree's shared writes stay in the thawed tree. */
+    CHECK(anon[0] == 'A' && anon[4096] == 0 && fmap[0] == file_byte(0));
+    CHECK(running_mapper_sees_write() == 0);
+    CHECK(shm_round() == 0);
     printf("XBOOT-LOCAL-THAWED\n");
     size_t cap = 64 << 20;
     unsigned char *img = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

@@ -816,6 +816,27 @@ struct SavedThread {
     flags: u64,
 }
 
+/// A process's (possibly `CLONE_VM`-shared) address-space bookkeeping.
+pub(crate) type MmArc = Arc<SpinLock<MmState>>;
+
+/// Linux `mm_struct` bookkeeping: see [`ProcessContext::mm`].
+#[derive(Clone)]
+pub(crate) struct MmState {
+    pub(crate) brk_cur: u64,
+    pub(crate) mmap_next: u64,
+    pub(crate) vmas: Vec<Vma>,
+}
+
+impl MmState {
+    fn new_shared() -> Arc<SpinLock<MmState>> {
+        Arc::new(SpinLock::new(MmState {
+            brk_cur: USER_BRK_BASE,
+            mmap_next: USER_MMAP_BASE,
+            vmas: Vec::new(),
+        }))
+    }
+}
+
 /// Per-process Linux ABI state (isolated CoW VFS, CSPRNG, brk/mmap, cwd, and FD table).
 pub struct ProcessContext {
     pub pid: i64,
@@ -824,8 +845,11 @@ pub struct ProcessContext {
     pub exe: String,
     pub vfs: CowVfs,
     pub rng: SandboxRng,
-    brk_cur: u64,
-    mmap_next: u64,
+    /// Address-space bookkeeping (VMAs, brk, mmap cursor). Shared by every
+    /// `clone(CLONE_VM)` sharer of the same page tables (Linux `mm_struct`),
+    /// private otherwise. Lock order: process lock, then `mm`. Never held
+    /// across uaccess (the fault path takes it).
+    mm: MmArc,
     /// `(rlim_cur, rlim_max)` per resource, inherited across fork and exec.
     pub(crate) rlimits: [(u64, u64); RLIM_NLIMITS],
     /// Capability sets; inherited across fork, transformed by exec.
@@ -834,7 +858,6 @@ pub struct ProcessContext {
     pub threads: ThreadTable,
     fds: crate::ownership::FdTable<FdEntry>,
     fd_cloexec: [bool; MAX_FDS],
-    vmas: Vec<Vma>,
     active_tid: u64,
     /// The pid this process sees for itself (`getpid`, self `kill`/`tgkill`):
     /// its global `pid`, except in a snapshot clone, which keeps the frozen
@@ -891,6 +914,33 @@ pub struct ProcessContext {
 }
 
 impl ProcessContext {
+    /// Lock this process's address-space bookkeeping. Statement-scoped
+    /// uses only where another `mm()` or a fault can follow (non-reentrant).
+    pub(crate) fn mm(&self) -> hal::mm::SpinLockGuard<'_, MmState> {
+        self.mm.lock()
+    }
+
+    /// The shared handle to this process's address-space bookkeeping.
+    pub(crate) fn mm_arc(&self) -> &MmArc {
+        &self.mm
+    }
+
+    /// Is this address space shared with another process (vfork, `CLONE_VM`)?
+    pub(crate) fn mm_shared(&self) -> bool {
+        Arc::strong_count(&self.mm) > 1
+    }
+
+    /// Join `other`'s address-space bookkeeping (`CLONE_VM`).
+    pub(crate) fn share_mm_of(&mut self, other: &ProcessContext) {
+        self.mm = other.mm.clone();
+    }
+
+    /// Give this process private bookkeeping: a copy (fork, snapshot clone)
+    /// or fresh state.
+    pub(crate) fn set_mm(&mut self, st: MmState) {
+        self.mm = Arc::new(SpinLock::new(st));
+    }
+
     fn set_pipe_nonblocking(&self, fd: usize, enabled: bool) -> Result<(), i64> {
         match self.fds.get(fd).and_then(Option::as_ref).ok_or(-EBADF)? {
             FdEntry::PipeRead(pipe) => pipe.lock().read_nonblocking = enabled,
@@ -1328,15 +1378,13 @@ impl ProcessContext {
             exe: String::from("/workspace/bin/rust-kernel"),
             vfs,
             rng: SandboxRng::from_hardware(),
-            brk_cur: USER_BRK_BASE,
-            mmap_next: USER_MMAP_BASE,
+            mm: MmState::new_shared(),
             rlimits: default_rlimits(),
             caps: crate::caps::Caps::for_root(true),
             last_child_status: None,
             threads: ThreadTable::new(pid as u64),
             fds: crate::ownership::FdTable::from_slots_forced(fds, &FDS),
             fd_cloexec: [false; MAX_FDS],
-            vmas: Vec::new(),
             active_tid: pid as u64,
             vpid: pid,
             active_clear_tid: 0,
@@ -1991,7 +2039,7 @@ impl ProcessContext {
                 SYS_MMAP | SYS_MREMAP | SYS_MPROTECT | SYS_MUNMAP => {
                     return SyscallAction::Return(-ENOMEM);
                 }
-                SYS_BRK => return SyscallAction::Return(self.brk_cur as i64),
+                SYS_BRK => return SyscallAction::Return(self.mm().brk_cur as i64),
                 _ => (),
             }
         }
@@ -2631,7 +2679,7 @@ impl ProcessContext {
     /// process (`EINVAL`): a frozen image cannot keep sharing writable
     /// frames with the live processes it was cut from.
     fn has_shm(&self) -> bool {
-        self.vmas.iter().any(|v| v.shm.is_some())
+        self.mm().vmas.iter().any(|v| v.shm.is_some())
     }
     fn private_fork_fault(page: u64, vma: &Vma) -> bool {
         let mut buf = alloc::vec![0u8; PAGE_SIZE as usize];
@@ -2671,6 +2719,7 @@ impl ProcessContext {
         while page < end {
             let shm_write = write
                 && self
+                    .mm()
                     .vmas
                     .iter()
                     .any(|v| v.shm.is_some() && page >= v.start && page < v.end);
@@ -2909,37 +2958,38 @@ impl ProcessContext {
     }
 
     fn sys_brk(&mut self, addr: u64) -> i64 {
+        let mut mm = self.mm();
         if addr == 0 || addr < USER_BRK_BASE {
-            return self.brk_cur as i64;
+            return mm.brk_cur as i64;
         }
         // Keep the brk arena below mmap allocations. Invalid
         // requests return the unchanged break, as required by the raw Linux ABI.
         if addr > USER_MMAP_BASE {
-            return self.brk_cur as i64;
+            return mm.brk_cur as i64;
         }
-        let old_end = (self.brk_cur + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let old_end = (mm.brk_cur + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let new_end = (addr + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         // An unusual ELF or MAP_FIXED mapping can occupy the heap window.
         // Never replace its PTEs while extending the break.
         if (old_end..new_end).step_by(PAGE_SIZE as usize).any(|p| {
-            paging::translate(p).is_some() || self.vmas.iter().any(|v| v.start <= p && p < v.end)
+            paging::translate(p).is_some() || mm.vmas.iter().any(|v| v.start <= p && p < v.end)
         }) {
-            return self.brk_cur as i64;
+            return mm.brk_cur as i64;
         }
         let mut page = old_end;
         while page < new_end {
             // Charged: at memory.max brk fails (glibc reports ENOMEM).
             let Ok(frame) = alloc_frame_reclaim() else {
-                return self.brk_cur as i64;
+                return mm.brk_cur as i64;
             };
             // map_4k consumes the frame and frees it on error.
             if paging::map_4k(page, frame, PageFlags::USER_RW).is_err() {
-                return self.brk_cur as i64;
+                return mm.brk_cur as i64;
             }
             page += PAGE_SIZE;
         }
-        self.brk_cur = addr;
-        self.brk_cur as i64
+        mm.brk_cur = addr;
+        mm.brk_cur as i64
     }
 
     fn sys_mmap(&mut self, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off: u64) -> i64 {
@@ -3005,7 +3055,7 @@ impl ProcessContext {
         {
             return -EINVAL;
         }
-        if !fixed && !uaccess::is_valid_user_range(self.mmap_next, rounded_len as usize) {
+        if !fixed && !uaccess::is_valid_user_range(self.mm().mmap_next, rounded_len as usize) {
             return -ENOMEM;
         }
         let is_anon = (flags & MAP_ANONYMOUS) != 0;
@@ -3066,15 +3116,16 @@ impl ProcessContext {
         };
 
         let pages = rounded_len / PAGE_SIZE;
+        let mut mm = self.mm();
         let base = if fixed && addr != 0 && (addr % PAGE_SIZE) == 0 {
             addr
         } else {
-            let b = self.mmap_next;
-            self.mmap_next = b + pages * PAGE_SIZE;
+            let b = mm.mmap_next;
+            mm.mmap_next = b + pages * PAGE_SIZE;
             b
         };
         let end = base + pages * PAGE_SIZE;
-        if noreplace && self.vmas.iter().any(|v| v.start < end && base < v.end) {
+        if noreplace && mm.vmas.iter().any(|v| v.start < end && base < v.end) {
             return -17; // EEXIST
         }
         // If MAP_FIXED overlays a small previously-faulted region (e.g. .bss over .data),
@@ -3100,7 +3151,7 @@ impl ProcessContext {
         } else {
             (page_flags, off)
         };
-        self.vmas.push(Vma {
+        mm.vmas.push(Vma {
             start: base,
             end,
             flags: page_flags,
@@ -3118,17 +3169,18 @@ impl ProcessContext {
     /// present leaf, the brk heap and the stack window count too. VMA, heap
     /// and stack spans are skipped whole, so huge reservations stay O(VMAs).
     fn range_is_mapped(&self, start: u64, end: u64) -> bool {
+        let mm = self.mm();
         let mut p = start;
         while p < end {
-            let span_end = self
+            let span_end = mm
                 .vmas
                 .iter()
                 .find(|v| v.start <= p && p < v.end)
                 .map(|v| v.end)
                 .or_else(|| {
-                    (USER_BRK_BASE..self.brk_cur)
+                    (USER_BRK_BASE..mm.brk_cur)
                         .contains(&p)
-                        .then_some(self.brk_cur)
+                        .then_some(mm.brk_cur)
                 })
                 .or_else(|| {
                     (STACK_GROWTH.start..crate::elf::USER_STACK_TOP)
@@ -3216,9 +3268,10 @@ impl ProcessContext {
         // Split partially covered VMAs in place (order is significant: the
         // newest overlapping VMA wins), so later faults use the new
         // protection. Rebuilding the whole list cost ~90k cycles per call.
+        let mut mm = self.mm();
         let mut i = 0;
-        while i < self.vmas.len() {
-            let vma = &mut self.vmas[i];
+        while i < mm.vmas.len() {
+            let vma = &mut mm.vmas[i];
             if vma.end <= start || vma.start >= end {
                 i += 1;
                 continue;
@@ -3245,18 +3298,18 @@ impl ProcessContext {
                     start: lo,
                     end: start,
                     flags: old_flags,
-                    file_data: self.vmas[i].file_data.clone(),
-                    file_off: self.vmas[i].file_off - (start - lo),
-                    file_path: self.vmas[i].file_path.clone(),
-                    shared: self.vmas[i].shared,
-                    shm: self.vmas[i].shm.clone(),
+                    file_data: mm.vmas[i].file_data.clone(),
+                    file_off: mm.vmas[i].file_off - (start - lo),
+                    file_path: mm.vmas[i].file_path.clone(),
+                    shared: mm.vmas[i].shared,
+                    shm: mm.vmas[i].shm.clone(),
                 };
-                self.vmas.insert(i, head);
+                mm.vmas.insert(i, head);
                 i += 1;
             }
             i += 1;
             if let Some(t) = tail {
-                self.vmas.insert(i, t);
+                mm.vmas.insert(i, t);
                 i += 1;
             }
         }
@@ -3284,13 +3337,14 @@ impl ProcessContext {
         let end = old + old_len;
         let mut cur = old;
         while cur < end {
-            match self
+            let hit = self
+                .mm()
                 .vmas
                 .iter()
                 .filter(|v| v.start <= cur && cur < v.end)
                 .map(|v| v.end)
-                .max()
-            {
+                .max();
+            match hit {
                 Some(e) => cur = e,
                 None => return -EFAULT,
             }
@@ -3314,6 +3368,7 @@ impl ProcessContext {
         let new = new as u64;
         // Anonymous source: move the PTEs like Linux (no copy, no faults).
         let file_backed = self
+            .mm()
             .vmas
             .iter()
             .any(|v| v.start < old + old_len && old < v.end && v.file_data.is_some());
@@ -3326,6 +3381,7 @@ impl ProcessContext {
         while off < old_len {
             let src = old + off;
             let file_backed = self
+                .mm()
                 .vmas
                 .iter()
                 .any(|v| v.start <= src && src < v.end && v.file_data.is_some());
@@ -3369,14 +3425,22 @@ impl ProcessContext {
     /// Write back every shared file object mapped in `[start, end)` (munmap,
     /// msync, exit, exec): their stores become the VFS payload.
     pub(crate) fn writeback_shared_files(&self, start: u64, end: u64) {
-        let mut done: Vec<*const shm_anon::ShmObject> = Vec::new();
-        for v in self.vmas.iter().filter(|v| v.start < end && start < v.end) {
+        let mut done: Vec<Arc<shm_anon::ShmObject>> = Vec::new();
+        for v in self
+            .mm()
+            .vmas
+            .iter()
+            .filter(|v| v.start < end && start < v.end)
+        {
             if let Some(o) = v.shm.as_ref().filter(|o| o.file.is_some()) {
-                if !done.contains(&Arc::as_ptr(o)) {
-                    done.push(Arc::as_ptr(o));
-                    o.writeback();
+                if !done.iter().any(|d| Arc::ptr_eq(d, o)) {
+                    done.push(o.clone());
                 }
             }
+        }
+        // Outside the mm lock: writeback takes VFS locks.
+        for o in done {
+            o.writeback();
         }
     }
 
@@ -3423,15 +3487,16 @@ impl ProcessContext {
     /// unmapped file's `FileRef` is released.
     fn drop_vmas(&mut self, start: u64, end: u64) {
         self.writeback_shared_files(start, end);
+        let mut mm = self.mm();
         let mut i = 0;
-        while i < self.vmas.len() {
-            let v = &mut self.vmas[i];
+        while i < mm.vmas.len() {
+            let v = &mut mm.vmas[i];
             if v.end <= start || v.start >= end {
                 i += 1;
                 continue;
             }
             if v.start >= start && v.end <= end {
-                self.vmas.remove(i);
+                mm.vmas.remove(i);
                 continue;
             }
             if v.start < start && v.end > end {
@@ -3446,7 +3511,7 @@ impl ProcessContext {
                     shm: v.shm.clone(),
                 };
                 v.end = start;
-                self.vmas.insert(i + 1, tail);
+                mm.vmas.insert(i + 1, tail);
                 i += 2;
                 continue;
             }
@@ -3504,7 +3569,7 @@ impl ProcessContext {
             // VMA-backed runs are dropped as one range: absent page-table
             // spans are skipped and the TLB flush is batched (jemalloc purges
             // multi-MiB extents; per-page walks + flushes made this O(len)).
-            if let Some(v) = self.vmas.iter().find(|v| v.start <= p && p < v.end) {
+            if let Some(v) = self.mm().vmas.iter().find(|v| v.start <= p && p < v.end) {
                 let run_end = v.end.min(end);
                 if advice == MADV_DONTNEED {
                     paging::unmap_owned_range(p, (run_end - p) / PAGE_SIZE, mm::dealloc_frame);
@@ -3518,7 +3583,13 @@ impl ProcessContext {
             let skip = paging::absent_span_pages(p);
             if skip > 0 {
                 hole = true;
-                let next_vma = self.vmas.iter().map(|v| v.start).filter(|&s| s > p).min();
+                let next_vma = self
+                    .mm()
+                    .vmas
+                    .iter()
+                    .map(|v| v.start)
+                    .filter(|&s| s > p)
+                    .min();
                 p = p
                     .saturating_add(skip.saturating_mul(PAGE_SIZE))
                     .min(end)
@@ -3551,26 +3622,31 @@ impl ProcessContext {
         use crate::stats::Fault;
         let mut p = addr;
         while p < end {
-            let Some(v) = self.vmas.iter().rev().find(|v| v.start <= p && p < v.end) else {
-                return -ENOMEM;
-            };
-            let f = v.flags.0;
-            if f & paging::FLAG_PRESENT == 0 || (write && f & paging::FLAG_WRITABLE == 0) {
-                return -EINVAL;
-            }
-            // Spectre v1: the VMA bounds/permission checks gate the fault-in.
-            let _ = hal::nospec::barrier();
-            let shm = v.shm.is_some();
-            // A file page wholly past EOF would SIGBUS on access (shared
-            // objects are checked in resolve_fault): EFAULT, as in Linux.
-            if !shm {
-                if let Some(d) = v.file_data.as_ref() {
-                    let off = v.file_off.saturating_add(p - v.start);
-                    if off >= (d.len() as u64).next_multiple_of(PAGE_SIZE) {
-                        return -EFAULT;
+            // The mm guard covers only the VMA checks: resolve_fault takes it.
+            let shm = {
+                let mm = self.mm();
+                let Some(v) = mm.vmas.iter().rev().find(|v| v.start <= p && p < v.end) else {
+                    return -ENOMEM;
+                };
+                let f = v.flags.0;
+                if f & paging::FLAG_PRESENT == 0 || (write && f & paging::FLAG_WRITABLE == 0) {
+                    return -EINVAL;
+                }
+                let shm = v.shm.is_some();
+                // A file page wholly past EOF would SIGBUS on access (shared
+                // objects are checked in resolve_fault): EFAULT, as in Linux.
+                if !shm {
+                    if let Some(d) = v.file_data.as_ref() {
+                        let off = v.file_off.saturating_add(p - v.start);
+                        if off >= (d.len() as u64).next_multiple_of(PAGE_SIZE) {
+                            return -EFAULT;
+                        }
                     }
                 }
-            }
+                shm
+            };
+            // Spectre v1: the VMA bounds/permission checks gate the fault-in.
+            let _ = hal::nospec::barrier();
             let (ok, kind) = if paging::translate(p).is_none() {
                 resolve_fault(self, p, false, write)
             } else if write {
@@ -3902,7 +3978,15 @@ impl ProcessContext {
     }
 
     fn sys_clone(&mut self, flags: u64, child_stack: u64, tls: u64) -> i64 {
+        const CLONE_VM: u64 = 0x100;
+        const CLONE_SIGHAND: u64 = 0x800;
         const CLONE_THREAD: u64 = 0x0001_0000;
+        // Linux copy_process: CLONE_THREAD needs CLONE_SIGHAND, which needs CLONE_VM.
+        if (flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0)
+            || (flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0)
+        {
+            return -EINVAL;
+        }
         if (flags & CLONE_THREAD) != 0 {
             let tid = tasks::alloc_pid() as u64;
             return self.threads.spawn_thread_as(tid, child_stack, tls) as i64;
@@ -3952,11 +4036,13 @@ impl ProcessContext {
     /// the word when it lies in a `MAP_SHARED` mapping (shared across
     /// processes), else `None` (keyed by `(mm, address)`, like private ops).
     fn futex_shared_key(&self, uaddr: u64) -> Option<u64> {
-        let v = self
+        let shared = self
+            .mm()
             .vmas
             .iter()
-            .find(|v| v.start <= uaddr && uaddr < v.end)?;
-        if !v.shared {
+            .find(|v| v.start <= uaddr && uaddr < v.end)?
+            .shared;
+        if !shared {
             return None;
         }
         paging::translate(uaddr)
@@ -6710,7 +6796,8 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
                 cr2,
                 err
             );
-            for v in p.vmas.iter().filter(|v| cr2 >= v.start && cr2 < v.end) {
+            let mm = p.mm();
+            for v in mm.vmas.iter().filter(|v| cr2 >= v.start && cr2 < v.end) {
                 hal::kprintln!(
                     "[pf-diag]   covering vma {:#x}-{:#x} flags={:#x} file={}",
                     v.start,
@@ -6719,7 +6806,7 @@ pub fn handle_page_fault(cr2: u64, err: u64) -> bool {
                     v.file_data.is_some()
                 );
             }
-            for v in p.vmas.iter().filter(|v| v.file_data.is_some()).take(96) {
+            for v in mm.vmas.iter().filter(|v| v.file_data.is_some()).take(96) {
                 hal::kprintln!(
                     "[pf-diag]   vma {:#x}-{:#x} off={:#x} len={:#x}",
                     v.start,
@@ -6784,11 +6871,12 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
                     // by a freeze snapshot): object-level CoW.
                     let guard = cur_proc().lock();
                     if let Some(proc) = guard.as_ref() {
-                        if proc
+                        let shm = proc
+                            .mm()
                             .vmas
                             .iter()
-                            .any(|v| v.shm.is_some() && cr2 >= v.start && cr2 < v.end)
-                        {
+                            .any(|v| v.shm.is_some() && cr2 >= v.start && cr2 < v.end);
+                        if shm {
                             return resolve_fault(proc, cr2, true, true);
                         }
                     }
@@ -6991,7 +7079,10 @@ fn resolve_fault(
     write: bool,
 ) -> (bool, crate::stats::Fault) {
     use crate::stats::Fault;
-    let Some(vma) = proc
+    // Held for the whole resolve: a CLONE_VM sharer cannot unmap the VMA
+    // (and drop its file data) under us. Nothing below re-takes it.
+    let mm = proc.mm();
+    let Some(vma) = mm
         .vmas
         .iter()
         .rev()
@@ -7014,11 +7105,11 @@ fn resolve_fault(
             proc.pid,
             proc.exe,
             cr2,
-            proc.vmas.len(),
-            proc.mmap_next,
-            proc.brk_cur
+            mm.vmas.len(),
+            mm.mmap_next,
+            mm.brk_cur
         );
-        for v in proc.vmas.iter() {
+        for v in mm.vmas.iter() {
             if v.end + 0x4000_0000 > cr2 && v.start < cr2 + 0x4000_0000 {
                 hal::kprintln!(
                     "[pf-diag]   vma {:#x}-{:#x} flags={:#x}",
@@ -7076,12 +7167,20 @@ fn resolve_fault(
             }
         });
         let fill_ref = fill.as_ref().map(|f| f as &dyn Fn(&mm::PhysFrame));
-        let mut r = shm.fault(index, page, vma.flags, fill_ref, write);
+        let (shm, flags) = (shm.clone(), vma.flags);
+        let mut r = shm.fault(index, page, flags, fill_ref, write);
         if let Ok(shm_anon::Faulted::Copied) = r {
             // This object now has a private copy: every mapping of the
             // held frame by this object goes, then the write maps the copy.
-            tasks::shm_zap(proc, shm, index, index + 1);
-            r = shm.fault(index, page, vma.flags, fill_ref, write);
+            // `shm_zap` walks every mapper's VMAs, this one's included: the
+            // non-reentrant mm guard must be released first (it deadlocked).
+            drop(mm);
+            tasks::shm_zap(proc, &shm, index, index + 1);
+            // Re-take it for the refault: another mapper's concurrent zap
+            // must not run between picking the frame and mapping it (that
+            // left a stale frame mapped and its shared ref leaked).
+            let _mm = proc.mm();
+            r = shm.fault(index, page, flags, fill_ref, write);
         }
         return match r {
             Ok(_) if data.is_some() => (true, Fault::FilePrivate),
@@ -7108,12 +7207,12 @@ fn resolve_fault(
             // Only fill neighbors whose topmost (newest) VMA is this one:
             // MAP_FIXED overlays (ld.so segments over a whole-file mapping)
             // must keep their own protection. Newer VMAs sit later in `vmas`.
-            let idx = proc
+            let idx = mm
                 .vmas
                 .iter()
                 .rposition(|v| core::ptr::eq(v, vma))
-                .unwrap_or(proc.vmas.len());
-            let overlays: alloc::vec::Vec<(u64, u64)> = proc.vmas[idx + 1..]
+                .unwrap_or(mm.vmas.len());
+            let overlays: alloc::vec::Vec<(u64, u64)> = mm.vmas[idx + 1..]
                 .iter()
                 .filter(|v| v.start < hi && v.end > lo)
                 .map(|v| (v.start, v.end))
@@ -7308,18 +7407,33 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
         }
         return action;
     }
-    // clone(CLONE_VM) without CLONE_THREAD (glibc clone(fn, stack, CLONE_VM
-    // | SIGCHLD)): a process sharing the caller's address space. Modelled
-    // with the vfork borrow (the caller resumes when the child exits or
-    // execs), which keeps one owner of the VMA bookkeeping at a time.
+    // clone(CLONE_VM | sig) without CLONE_VFORK: a process running
+    // concurrently in the caller's address space (shared mm). CLONE_FS and
+    // CLONE_FILES are accepted as before (342bf06; fs/fd state is copied).
     const CLONE_VM: u64 = 0x100;
-    const VM_SHARE_OK: u64 = CLONE_VM | 0x4000 | 0x200 | 0x400 | 0xff;
+    const CLONE_VFORK: u64 = 0x4000;
+    const CLONE_SETTLS: u64 = 0x0008_0000;
+    const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+    const VM_OK: u64 = 0xff | CLONE_VM | 0x200 | 0x400;
+    if args.nr == SYS_CLONE
+        && args.a1 & CLONE_VM != 0
+        && args.a1 & CLONE_VFORK == 0
+        && args.a1 & !(VM_OK | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID) == 0
+    {
+        let opt = |bit: u64, v: u64| (args.a1 & bit != 0).then_some(v);
+        return tasks::clone_vm_process(
+            args.a2,
+            opt(CLONE_PARENT_SETTID, args.a3),
+            opt(CLONE_CHILD_SETTID, args.a4),
+            opt(CLONE_SETTLS, args.a5),
+        );
+    }
     if args.nr == SYS_VFORK
         || (args.nr == SYS_CLONE && args.a1 == CLONE_VFORK_VM_SIGCHLD)
         || (args.nr == SYS_CLONE
-            && args.a1 & CLONE_VM != 0
-            && args.a1 & !VM_SHARE_OK == 0
-            && args.a2 != 0)
+            && args.a1 & (CLONE_VM | CLONE_VFORK) == CLONE_VM | CLONE_VFORK
+            && args.a1 & !(VM_OK | CLONE_VFORK) == 0)
     {
         return tasks::vfork_process(if args.nr == SYS_CLONE { args.a2 } else { 0 });
     }
@@ -8949,7 +9063,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
             (None, true) => continue,
             (_, false) => (elf_bytes.clone(), exe.clone()),
         };
-        child.vmas.push(Vma {
+        child.mm().vmas.push(Vma {
             start: seg.start,
             end: seg.end,
             flags: seg.flags,
@@ -9086,7 +9200,7 @@ mod tests {
     fn mprotect_range_must_be_fully_mapped() {
         let mut p = ProcessContext::new(9, CowVfs::new(4096));
         let b = USER_MMAP_BASE;
-        p.vmas.push(Vma {
+        p.mm().vmas.push(Vma {
             start: b,
             end: b + 2 * PAGE_SIZE,
             flags: PageFlags::USER_RW,
@@ -9099,7 +9213,7 @@ mod tests {
         assert!(p.range_is_mapped(b, b + 2 * PAGE_SIZE));
         assert!(!p.range_is_mapped(b, b + 3 * PAGE_SIZE));
         assert!(!p.range_is_mapped(b + 4 * PAGE_SIZE, b + 5 * PAGE_SIZE));
-        p.brk_cur = USER_BRK_BASE + 3 * PAGE_SIZE;
+        p.mm().brk_cur = USER_BRK_BASE + 3 * PAGE_SIZE;
         assert!(p.range_is_mapped(USER_BRK_BASE, USER_BRK_BASE + 3 * PAGE_SIZE));
         assert!(!p.range_is_mapped(USER_BRK_BASE, USER_BRK_BASE + 4 * PAGE_SIZE));
         let top = crate::elf::USER_STACK_TOP;
@@ -9120,8 +9234,11 @@ mod tests {
             shared: false,
             shm: None,
         };
-        p.vmas.push(vma(b, b + PAGE_SIZE, PageFlags::USER_NONE));
-        p.vmas
+        p.mm()
+            .vmas
+            .push(vma(b, b + PAGE_SIZE, PageFlags::USER_NONE));
+        p.mm()
+            .vmas
             .push(vma(b + PAGE_SIZE, b + 2 * PAGE_SIZE, PageFlags::USER_RO));
         // Unaligned start, unknown advice: EINVAL; empty range: 0.
         assert_eq!(p.sys_madvise(b + 1, 4096, 23), -EINVAL);
