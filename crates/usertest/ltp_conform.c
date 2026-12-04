@@ -556,6 +556,80 @@ static int t_futex_xproc_cow(void) {
     CHECK(f != MAP_FAILED);
     return xproc_wait(f, FUTEX_WAIT, FUTEX_WAKE, 0);
 }
+// VMA race stress: threads of one mm mmap/fault/mprotect/munmap at once (on
+// several CPUs once CLONE_VM threads run in parallel). Every page a thread
+// maps fresh must read zero (no foreign bytes from a frame another thread
+// freed), keep exactly what it wrote across mprotect, and concurrent mmaps
+// must never overlap. Threads also race first-touch faults and MAP_FIXED
+// replacement on one shared region, whose words must only ever hold zero or
+// a whole value some thread stored there.
+#define VMA_T 4
+#define VMA_ITERS 150
+#define VMA_PAGES 8
+#define VMA_SHARED 16
+static char *vma_shared;
+static volatile int vma_go;
+static void *vma_worker(void *arg) {
+    long id = (long)arg;
+    long pg = sysconf(_SC_PAGESIZE);
+    while (!__atomic_load_n(&vma_go, __ATOMIC_ACQUIRE)) sched_yield();
+    unsigned seed = (unsigned)id * 2654435761u + 1;
+    for (int it = 0; it < VMA_ITERS; it++) {
+        size_t len = (size_t)pg * VMA_PAGES;
+        unsigned char *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) return (void *)1;
+        for (size_t i = 0; i < len; i += 64)
+            if (m[i]) return (void *)2;  // foreign bytes in a fresh page
+        unsigned char tag = (unsigned char)(id * 61 + it) | 1;
+        memset(m, tag, len);
+        if (mprotect(m + pg, (size_t)pg * 2, PROT_READ)) return (void *)3;
+        for (size_t i = 0; i < len; i += 32)
+            if (m[i] != tag) return (void *)4;  // lost or foreign data
+        if (mprotect(m + pg, (size_t)pg * 2, PROT_READ | PROT_WRITE)) return (void *)5;
+        m[pg + 7] = tag ^ 0xff;
+        if (m[pg + 7] != (unsigned char)(tag ^ 0xff) || m[pg + 8] != tag) return (void *)6;
+        // Partial munmap splits the VMA; the rest must stay intact.
+        if (munmap(m + pg * 4, (size_t)pg * 2)) return (void *)7;
+        if (m[pg * 6] != tag || m[pg * 3] != tag) return (void *)8;
+        if (munmap(m, len)) return (void *)9;
+        // Shared region: race first-touch faults and MAP_FIXED replacement.
+        seed = seed * 1103515245u + 12345u;
+        int p = (int)((seed >> 8) % VMA_SHARED);
+        uint32_t *w = (uint32_t *)(vma_shared + (size_t)p * pg);
+        uint32_t v = __atomic_load_n(&w[id], __ATOMIC_RELAXED);
+        if (v != 0 && (v >> 16) != (uint32_t)(0xA000 + id)) return (void *)10;
+        __atomic_store_n(&w[id], ((uint32_t)(0xA000 + id) << 16) | (uint32_t)it, __ATOMIC_RELAXED);
+        for (int t = 0; t < VMA_T; t++) {
+            uint32_t o = __atomic_load_n(&w[t], __ATOMIC_RELAXED);
+            if (o != 0 && (o >> 16) != (uint32_t)(0xA000 + t)) return (void *)11;
+        }
+        if ((seed >> 4) % 8 == 0) {
+            // Replace the page under the other threads: fresh zero page.
+            void *r = mmap(w, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (r != (void *)w) return (void *)12;
+        }
+    }
+    return NULL;
+}
+static int t_vma_mt(void) {
+    long pg = sysconf(_SC_PAGESIZE);
+    vma_shared = mmap(NULL, (size_t)pg * VMA_SHARED, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(vma_shared != MAP_FAILED);
+    pthread_t th[VMA_T];
+    vma_go = 0;
+    for (long i = 0; i < VMA_T; i++) CHECK(pthread_create(&th[i], NULL, vma_worker, (void *)i) == 0);
+    __atomic_store_n(&vma_go, 1, __ATOMIC_RELEASE);
+    long bad = 0;
+    for (int i = 0; i < VMA_T; i++) {
+        void *r;
+        CHECK(pthread_join(th[i], &r) == 0);
+        if (r && !bad) bad = (long)r;
+    }
+    errno = (int)bad;  // worker failure code, reported as errno
+    CHECK(bad == 0);
+    CHECK(munmap(vma_shared, (size_t)pg * VMA_SHARED) == 0);
+    return 0;
+}
 static volatile int mt_done;
 static void *mt_sibling(void *a) {
     (void)a;
@@ -2041,6 +2115,7 @@ static const struct tcase cases[] = {
     {"futex_xproc_private", t_futex_xproc_private},
     {"futex_xproc_cow", t_futex_xproc_cow},
     {"futex_xproc_mt", t_futex_xproc_mt},
+    {"vma_mt", t_vma_mt},
     {"futex_bitset", t_futex_bitset},
     {"fork01", t_fork01},
     {"fork_nested", t_fork_nested},
