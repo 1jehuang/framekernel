@@ -2840,7 +2840,6 @@ impl ProcessContext {
             let Ok(frame) = alloc_frame_reclaim() else {
                 return self.brk_cur as i64;
             };
-            mm::zero_frame(&frame);
             // map_4k consumes the frame and frees it on error.
             if paging::map_4k(page, frame, PageFlags::USER_RW).is_err() {
                 return self.brk_cur as i64;
@@ -6272,13 +6271,9 @@ fn copy_file_page(frame: &mm::PhysFrame, data: &FileData, file_pos: usize) -> us
     done
 }
 
-/// Fill a fresh `frame` with file page `file_pos` of `data`, zeroing any
-/// part past EOF.
+/// Fill a fresh (allocator-zeroed) `frame` with file page `file_pos` of
+/// `data`; the part past EOF is already zero, so it is not zeroed again.
 fn fill_file_frame(frame: &mm::PhysFrame, data: &FileData, file_pos: usize) {
-    if data.len().saturating_sub(file_pos) < PAGE_SIZE as usize {
-        mm::zero_frame(frame);
-        crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
-    }
     copy_file_page(frame, data, file_pos);
 }
 
@@ -6868,7 +6863,6 @@ fn resolve_fault(
         Ok(f) => f,
         Err(e) => return (false, memcg_fault(e)),
     };
-    mm::zero_frame(&frame);
     crate::stats::add(crate::stats::Ctr::ZeroBytes, PAGE_SIZE);
     if let Some(ref data) = vma.file_data {
         let file_pos = (vma.file_off + (page - vma.start)) as usize;

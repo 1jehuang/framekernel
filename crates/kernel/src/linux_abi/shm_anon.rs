@@ -118,7 +118,6 @@ impl ShmObject {
         let mut fresh = false;
         if !pages.contains_key(&index) {
             let frame = mm::alloc_frame_charged().map_err(ShmErr::Charge)?;
-            mm::zero_frame(&frame);
             if let Some(fill) = fill {
                 fill(&frame);
             }

@@ -485,7 +485,6 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
         return Err("usercopy test addresses already mapped");
     }
     let frame = mm::alloc_frame().ok_or("OOM in usercopy selftest")?;
-    mm::zero_frame(&frame);
     let result = (|| {
         mm::write_frame(&frame, 0, &[0x5a]).map_err(|_| "usercopy seed failed")?;
         paging::map_4k_borrowed(addr, &frame, PageFlags::USER_RO)?;

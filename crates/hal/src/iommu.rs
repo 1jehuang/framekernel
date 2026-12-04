@@ -635,7 +635,6 @@ mod hw {
         }
         fn alloc_table(&mut self) -> Option<u64> {
             let f = mm::alloc_frame()?;
-            mm::zero_frame(&f);
             if !self.coherent {
                 for off in (0..PAGE).step_by(64) {
                     clflush(f.addr() + off);

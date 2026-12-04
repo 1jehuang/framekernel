@@ -1099,7 +1099,8 @@ fn build_space(img: &SnapImage, pi: &ProcImage, files: &[FileRef]) -> Result<u64
             Some(data) => {
                 let _ = mm::write_frame(&frame, 0, data);
             }
-            None => mm::zero_frame(&frame),
+            // alloc_frame_charged() already zeroed the frame (cost contract).
+            None => {}
         }
         if matches!(body, PageBody::Data(_)) {
             crate::stats::add(crate::stats::Ctr::CopyBytes, PAGE_SIZE);

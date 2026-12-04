@@ -25,7 +25,6 @@ impl PageBuf {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     pub fn new_zeroed() -> Option<Self> {
         let frame = crate::mm::alloc_frame()?;
-        crate::mm::zero_frame(&frame);
         Some(Self { frame })
     }
 
