@@ -124,14 +124,43 @@ check_root() {
   fi
 }
 
+# classify OUT: is a failing Verus run a genuine verification kill? Only if
+# Verus reached verification ("N verified, M errors", M>0) AND reported no
+# compile/resolution error (rustc error codes, unresolved names, type
+# errors). Anything else is VACUOUS: the mutant never got checked.
+classify() {
+  if grep -Eq '^error(\[E[0-9]+\])?: (cannot find|unresolved|failed to resolve|mismatched types|expected|no (method|field|function)|use of undeclared)' <<<"$1" \
+     || grep -Eq '^error\[E[0-9]+\]' <<<"$1"; then
+    echo vacuous
+  elif grep -Eq 'verification results:: [0-9]+ verified, [1-9][0-9]* errors' <<<"$1"; then
+    echo killed
+  else
+    echo vacuous
+  fi
+}
+# Must-fail self-test of the classifier (no Verus needed): a resolution error
+# that still printed a results line is vacuous; a plain postcondition
+# failure is a kill.
+[[ $(classify $'error[E0412]: cannot find type `Vec` in this scope\nverification results:: 3 verified, 1 errors') == vacuous ]] \
+  && [[ $(classify $'error: postcondition not satisfied\nverification results:: 7 verified, 1 errors\nerror: aborting due to 1 previous error') == killed ]] \
+  && [[ $(classify $'error: aborting due to 1 previous error') == vacuous ]] \
+  || { echo "[verus] FAIL classifier self-test" >&2; exit 1; }
+
 shopt -s nullglob
 roots=(crates/*/verus/*.rs)
+declare -A rootok=()
 [[ ${#roots[@]} -gt 0 ]] || { echo "[verus] no crate roots" >&2; exit 1; }
 for r in "${roots[@]}"; do
   check_root "$r" || { fail=1; continue; }
   t0=$(date +%s)
   if out=$("$VERUS" --triggers-mode silent "$r" 2>&1); then
-    echo "[verus] PASS $r ($(grep -o 'verification results:: .*' <<<"$out")) $(( $(date +%s) - t0 ))s"
+    if grep -Eq 'verification results:: [1-9][0-9]* verified, 0 errors' <<<"$out"; then
+      rootok[$r]=1
+      echo "[verus] PASS $r ($(grep -o 'verification results:: .*' <<<"$out")) $(( $(date +%s) - t0 ))s"
+    else
+      echo "$out" | tail -20
+      echo "[verus] FAIL $r: exited 0 but did not verify anything" >&2; fail=1
+    fi
   else
     echo "$out" | tail -40
     echo "[verus] FAIL $r" >&2; fail=1
@@ -139,8 +168,26 @@ for r in "${roots[@]}"; do
 done
 
 # Mutants run on a scratch copy of the tree (same relative layout).
+# End-to-end must-fail control: a real Verus run on a root whose production
+# file gained a resolution error (f2f9305-style missing import) must be
+# classified VACUOUS, never as a kill.
+vr=crates/kernel/verus/snapshot_reader.rs
+if [[ -n ${rootok[$vr]:-} ]]; then
+  tmp=$(mktemp -d); mkdir -p "$tmp/crates/kernel"
+  cp -r crates/kernel/src crates/kernel/verus "$tmp/crates/kernel/"
+  printf '\nfn __rk_vacuous_control() -> RkUndefinedType { 0 }\n' >> "$tmp/crates/kernel/src/snapshot_reader.rs"
+  vout=$("$VERUS" --triggers-mode silent "$tmp/$vr" 2>&1) && vc=survived || vc=$(classify "$vout")
+  if [[ $vc == vacuous ]]; then echo "[verus] vacuous-control OK (compile error not counted as a kill)"
+  else echo "[verus] FAIL vacuous-control classified '$vc'" >&2; grep -m5 -E '^error' <<<"$vout" >&2; fail=1; fi
+  rm -rf "$tmp"
+else
+  echo "[verus] FAIL vacuous-control needs $vr to verify" >&2; fail=1
+fi
 for m in "${MUTANTS[@]}"; do
   IFS='|' read -r r f old new what <<<"$m"
+  if [[ -z ${rootok[$r]:-} ]]; then
+    echo "[verus] FAIL mutant '$what': root $r did not verify unmutated, kill would be vacuous" >&2; fail=1; continue
+  fi
   tmp=$(mktemp -d)
   # Copy the whole crate (src + verus) so roots that #[path]-include several
   # files still compile; a compile error must not count as a kill.
@@ -158,10 +205,10 @@ EOF
     echo "[verus] FAIL mutant '$what': pattern not found exactly once in $f (update MUTANTS)" >&2; fail=1
   elif mout=$("$VERUS" --triggers-mode silent "$tmp/$r" 2>&1); then
     echo "[verus] FAIL mutant survived: $what ($f)" >&2; fail=1
-  elif grep -Eq 'verification results:: [0-9]+ verified, [1-9][0-9]* errors' <<<"$mout"; then
+  elif [[ $(classify "$mout") == killed ]]; then
     echo "[verus] killed mutant: $what"
   else
-    echo "[verus] FAIL mutant '$what' did not reach verification (compile error, vacuous kill):" >&2
+    echo "[verus] FAIL mutant '$what' VACUOUS: compile/resolution error, not a verification failure:" >&2
     grep -m5 -E '^error' <<<"$mout" >&2; fail=1
   fi
   rm -rf "$tmp"
