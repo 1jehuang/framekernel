@@ -122,15 +122,18 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 
 Shell text contracts above: `python3 scripts/verify-hal-shells.py --mutants` (8 shells, 12 mutants); not yet wired into a gate script.
 
-Count (each module once, recounted 2026-12-04 by eagle against the table
-above at c9b4691): **PROVED 29 / PARTIAL 32 / UNPROVED 1** of 62 rows (47%
-fully proved, 98% with some machine proof). Changes vs the previous 9/50/3
-(stale): FA-3, FA-4 (36c51b5, 6a464fa), cross-tenant barriers (0b57388), the
-8 whole-module Verus lifts split out of the old 25-module row; 9 rows already
-PROVED (pid reach, rtc, hwcap, memtype, pagebuf, percpu, Ring 3, rng, clock)
-were not reflected in the old count. Still UNPROVED: shm zap.
-Next promotions: rootset, KP-1, IO-1..3, quotas (TaskLedger ghost), mount-ns
-glue.
+Count (each module once, recounted 2026-12-04 by eagle against this table
+at origin/main 41fc20a; `x8`/`x17` rows count 8 and 17): **PROVED 30 /
+PARTIAL 33 / UNPROVED 3** of 66 rows (45% fully proved, 95% with some
+machine proof). Changes vs the previous 29/32/1 of 62: new rows CAS dedup
+(PROVED, `cas_admit`), CowVfs vs POSIX model (UNPROVED, randomized
+refinement test only), snapshot image import (UNPROVED, fuzzed only),
+userspace no-panic (PARTIAL, Kani). Still UNPROVED: CowVfs vs POSIX model,
+snapshot image import, shm zap. Properties tracked in the other tables
+(K-a..K-e cost rows, cgroup cpu.stat billing, VFS index C15, ENA/NVMe
+completion distrust inside the x17 row, ipi_charge) are not counted here.
+Next promotions: shm zap (coverage model), rootset, KP-1, IO-1..3,
+quotas (ObjLedger CAS, fork-copy counts), mount-ns glue, boot config walk.
 
 ### Toolchain pins
 
