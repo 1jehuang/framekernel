@@ -22,9 +22,9 @@ export KERNEL_SRC_DIR="${KERNEL_SRC_DIR:-$(dirname "$SRC")}"
 echo "[lean-link] drift check"
 python3 "$X" --check
 
-echo "[lean-link] lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink"
-(cd "$FORM" && lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink >/dev/null)
-ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLink\nimport FormLang.RustTenancyLink\n%s\n%s\n%s\n%s\n' \
+echo "[lean-link] lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink FormLang.RustAddrSpace"
+(cd "$FORM" && lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink FormLang.RustAddrSpace >/dev/null)
+ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLink\nimport FormLang.RustTenancyLink\nimport FormLang.RustAddrSpace\n%s\n%s\n%s\n%s\n%s\n' \
   "$(for t in linux_run_exact rk_linux_zero_cost check_sound restrict_sub rk_cap_tenant_scoped \
       rk_share_public_only rk_cross_tenant_flush_unskippable snapshotCost_le rk_snapshot_o1 \
       restoreOk_owner rk_restore_owner_only shared_always_flushes unaware_always_flushes \
@@ -38,6 +38,8 @@ ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLin
       echo "#print axioms FormLang.RustHalLink.$t"; done)" \
   "$(for t in admitted_wf rust_admitted_refines checkM_ok uaccess_core_agree valid_in_window uacc_own uaccess_wf rust_uaccess_refines; do
       echo "#print axioms FormLang.RustTenancyLink.$t"; done)" \
+  "$(for t in inv_step reach_inv sep frameOwner_eq pacc_own paging_wf rust_paging_refines verus_facts_pinned; do
+      echo "#print axioms FormLang.RustAddrSpace.$t"; done)" \
   | lake env lean --stdin 2>&1)
 if grep -Eq 'sorryAx|error' <<<"$ax"; then echo "$ax"; echo "[lean-link] FAIL: sorry/error"; exit 1; fi
 if grep -o 'axioms: \[[^]]*\]' <<<"$ax" | tr -d '[]' | tr ',' '\n' | sed 's/axioms://; s/ //g' \
@@ -51,8 +53,8 @@ echo "[lean-link] mutants (each must break the Lean link)"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/FormLang"
 cp "$FORM/.lake/build/lib/lean/FormLang/"*.olean "$tmp/FormLang/"
-for f in RustLink RustRuntime RustLink2 RustHalLink RustTenancyLink; do cp "$FORM/FormLang/$f.lean" "$tmp/FormLang/"; done
-CHAIN=(RustSidedoorGen RustLink RustRuntime RustSidedoorOps RustHalCostGen RustLink2 RustHalLink RustTenancyLink)
+for f in RustLink RustRuntime RustLink2 RustHalLink RustTenancyLink RustAddrSpace; do cp "$FORM/FormLang/$f.lean" "$tmp/FormLang/"; done
+CHAIN=(RustSidedoorGen RustLink RustRuntime RustSidedoorOps RustHalCostGen RustLink2 RustHalLink RustTenancyLink RustAddrSpace)
 relean() {  # regenerate from the given env, then recompile the chain; 0 = all proofs hold
   env "$@" SIDEDOOR_LEAN_OUT="$tmp/FormLang/RustSidedoorGen.lean" SIDEDOOR_PINS="$tmp/pins.txt" \
     python3 "$X" --write >/dev/null 2>&1 || return 2
@@ -121,4 +123,18 @@ for m in "${ua_mutants[@]}"; do
   kill_check "$m" HAL_SRC="$tmp/h"
 done
 cp "$HAL_SRC/uaccess.rs" "$tmp/h/uaccess.rs"
+
+echo "[lean-link] address-space separation mutants on frame_spec.rs / pt_core.rs"
+as_mutants=(
+  'frame_spec.rs|s/    ensures inv(alloc(s, f)), !s.live.contains(f),/    ensures inv(alloc(s, f)),/'
+  'frame_spec.rs|/fn lemma_free_private/,/^{/s/, !s.refs.dom().contains(f),/,/'
+  'pt_core.rs|s/^        soft & FLAG_COW == 0 || flags & FLAG_WRITABLE == 0$/        true/'
+)
+for e in "${as_mutants[@]}"; do
+  f=${e%%|*}; m=${e#*|}
+  sed "$m" "$HAL_SRC/$f" > "$tmp/h/$f"
+  if cmp -s "$tmp/h/$f" "$HAL_SRC/$f"; then echo "[lean-link] AS mutant did not apply: $m"; exit 1; fi
+  kill_check "$f: $m" HAL_SRC="$tmp/h"
+  cp "$HAL_SRC/$f" "$tmp/h/$f"
+done
 echo "[lean-link] PASS"
