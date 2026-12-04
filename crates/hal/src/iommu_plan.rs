@@ -298,13 +298,17 @@ pub const fn qi_wait(status: u32, addr: u64) -> (u64, u64) {
         (tail & 0xff0) == 0xff0 ==> r == 0,
 ))]
 pub const fn qi_next_tail(tail: u64) -> u64 {
-    let r = ((tail & 0xff0) + 16) & 0xff0;
+    let t = tail & 0xff0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(t <= 0xff0) by (bit_vector) requires t == tail & 0xff0u64; }
+    let r = (t + 16) & 0xff0;
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(r & 0xf == 0 && r < 4096
-            && ((tail & 0xff0) < 0xff0 ==> r == (tail & 0xff0) + 16)
-            && ((tail & 0xff0) == 0xff0 ==> r == 0)) by (bit_vector)
-            requires r == ((tail & 0xff0) + 16) & 0xff0;
+            && (t < 0xff0 ==> r == t + 16)
+            && (t == 0xff0 ==> r == 0)) by (bit_vector)
+            requires r == ((t + 16) as u64) & 0xff0u64, t <= 0xff0, t & 0xf == 0;
+        assert(t & 0xf == 0) by (bit_vector) requires t == tail & 0xff0u64;
     }
     r
 }
@@ -385,5 +389,8 @@ pub const fn amd_cmd_completion_wait(sem: u64, data: u64) -> (u64, u64) {
     ensures r.0 as u64 == lo & 0xffff, r.1 == ((lo >> 53) & 1 == 1), r.2 == lo >> 60,
 ))]
 pub const fn amd_event_decode(lo: u64) -> (u16, bool, u64) {
-    ((lo & 0xffff) as u16, (lo >> 53) & 1 == 1, lo >> 60)
+    let d = lo & 0xffff;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(d <= 0xffff) by (bit_vector) requires d == lo & 0xffffu64; }
+    (d as u16, (lo >> 53) & 1 == 1, lo >> 60)
 }
