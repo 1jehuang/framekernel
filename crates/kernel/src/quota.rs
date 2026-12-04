@@ -65,8 +65,8 @@ impl Counter {
     /// Charge `n` units, or change nothing and fail if it would exceed `max`.
     #[inline]
     pub fn try_charge(&mut self, n: u64) -> Result<(), QuotaErr> {
-        match self.used.checked_add(n) {
-            Some(v) if v <= self.max => {
+        match crate::quota_step::charge_step(self.used, n, self.max) {
+            Some(v) => {
                 self.used = v;
                 Ok(())
             }
@@ -79,7 +79,7 @@ impl Counter {
     /// than wrapping, so usage can never go negative.
     #[inline]
     pub fn uncharge(&mut self, n: u64) -> bool {
-        match self.used.checked_sub(n) {
+        match crate::quota_step::uncharge_step(self.used, n) {
             Some(v) => {
                 self.used = v;
                 true
@@ -211,8 +211,8 @@ impl ObjLedger {
         let max = self.max.load(Relaxed);
         let mut cur = self.used.load(Acquire);
         loop {
-            let next = match cur.checked_add(n) {
-                Some(v) if v <= max => v,
+            let next = match crate::quota_step::charge_step(cur, n, max) {
+                Some(v) => v,
                 _ => return Err(QuotaErr::OverLimit),
             };
             match self.used.compare_exchange_weak(cur, next, AcqRel, Acquire) {

@@ -55,6 +55,10 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|used > max - n {|used > max {|charge accepts used + n beyond max (quota bypass)"
+  "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|    if n > used {|    if n > used + 1 {|refund drives usage below zero"
+  "crates/kernel/verus/mount_path.rs|crates/kernel/src/mount_path.rs|path[prefix.len()] == b'/'|path[prefix.len()] != 0|is_under accepts a sibling sharing a name prefix (/a vs /ab)"
+  "crates/kernel/verus/mount_path.rs|crates/kernel/src/mount_path.rs|if p[j] == b'.'|if p[j] == b'!'|normalized check lets . and .. components through to the backing walk"
   "crates/kernel/verus/rng_core.rs|crates/kernel/src/rng_core.rs|    s[2] ^= s[0];|    s[2] ^= s[1];|CSPRNG step diverges from the proved injective xoshiro step"
   "crates/kernel/verus/rng_core.rs|crates/kernel/src/rng_core.rs|    s[1] ^= e[1].wrapping_add(epoch);|    s[1] ^= e[0].wrapping_add(epoch);|fork reseed ignores one entropy word"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|ack: s.ack.insert(s.inst[i].cpu, s.inst[i].v),|ack: s.ack.insert(s.inst[i].cpu, s.gen),|responder acks a generation newer than the one its flush covered"

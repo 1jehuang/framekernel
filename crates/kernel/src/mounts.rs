@@ -124,23 +124,8 @@ pub fn is_under(path: &str, prefix: &str) -> bool {
     is_under_bytes(path.as_bytes(), prefix.as_bytes())
 }
 
-/// Byte-level core of [`is_under`] (proved by Kani).
-pub fn is_under_bytes(path: &[u8], prefix: &[u8]) -> bool {
-    if prefix == b"/" {
-        return path.first() == Some(&b'/');
-    }
-    if path.len() < prefix.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < prefix.len() {
-        if path[i] != prefix[i] {
-            return false;
-        }
-        i += 1;
-    }
-    path.len() == prefix.len() || path[prefix.len()] == b'/'
-}
+/// Byte-level core of [`is_under`] (Verus, `mount_path`).
+pub use crate::mount_path::is_under_bytes;
 
 /// `path` with component prefix `prefix` removed ("" when equal).
 fn strip<'a>(path: &'a str, prefix: &str) -> &'a str {
@@ -190,29 +175,8 @@ pub fn is_normalized(p: &str) -> bool {
     is_normalized_bytes(p.as_bytes())
 }
 
-/// Byte-level core of [`is_normalized`].
-pub fn is_normalized_bytes(p: &[u8]) -> bool {
-    if p == b"/" {
-        return true;
-    }
-    if p.first() != Some(&b'/') || p.last() == Some(&b'/') {
-        return false;
-    }
-    // Every component (between slashes) must be non-empty and not `.`/`..`.
-    let mut start = 1;
-    let mut i = 1;
-    while i <= p.len() {
-        if i == p.len() || p[i] == b'/' {
-            let c = &p[start..i];
-            if c.is_empty() || c == b"." || c == b".." {
-                return false;
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-    true
-}
+/// Byte-level core of [`is_normalized`] (Verus, `mount_path`).
+pub use crate::mount_path::is_normalized_bytes;
 
 impl Default for MountTable {
     fn default() -> Self {
