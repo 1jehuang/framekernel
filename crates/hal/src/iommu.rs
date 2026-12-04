@@ -406,14 +406,72 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
         if self.ledger.owner(frame >> 12) != Some(dom.did) || dom.did == DID_IOMMU {
             return false;
         }
+        if !self.clear(dom, frame) || !invalidate(self) {
+            return false;
+        }
+        self.release(dom, frame)
+    }
+
+    /// Step 1 of revocation: clear `dom`'s leaf PTE for `frame` but keep the
+    /// ledger grant (stale IOTLB entries may still reach the frame). Returns
+    /// whether a live leaf owned by `dom` was cleared.
+    pub fn clear(&mut self, dom: &Domain, frame: u64) -> bool {
+        if self.ledger.owner(frame >> 12) != Some(dom.did) || dom.did == DID_IOMMU {
+            return false;
+        }
         let Some(table) = self.leaf_table(dom, frame) else {
             return false;
         };
-        self.mem.write(table, level_index(frame, 1), 0);
-        if !invalidate(self) {
+        let idx = level_index(frame, 1);
+        if !dom.fmt.present(self.mem.read(table, idx)) {
+            return false;
+        }
+        self.mem.write(table, idx, 0);
+        true
+    }
+
+    /// Step 3 of revocation (after the invalidation completed): drop `dom`'s
+    /// grant of `frame`. Refused while `dom` still translates the frame.
+    pub fn release(&mut self, dom: &Domain, frame: u64) -> bool {
+        if dom.did == DID_IOMMU || self.translate(dom, frame & !(PAGE - 1)).is_some() {
             return false;
         }
         self.ledger.revoke(dom.did, frame >> 12)
+    }
+
+    /// Tear down a domain that was never published to hardware (no context
+    /// entry/DTE references it): clear every leaf and revoke every grant.
+    /// Table frames stay owned by [`DID_IOMMU`] (never grantable).
+    pub fn destroy_domain(&mut self, dom: &Domain) {
+        if dom.did == DID_IOMMU {
+            return;
+        }
+        // Explicit-stack walk: (table, level, next index) per level.
+        let mut stack = [(0u64, 0u8, 0usize); 5];
+        let mut sp = 1;
+        stack[0] = (dom.root, dom.levels, 0);
+        while sp > 0 {
+            let (table, level, idx) = stack[sp - 1];
+            if idx == 512 {
+                sp -= 1;
+                continue;
+            }
+            stack[sp - 1].2 = idx + 1;
+            let e = self.mem.read(table, idx);
+            if !dom.fmt.present(e) {
+                continue;
+            }
+            let next = e & PTE_ADDR_MASK;
+            if level > 1 {
+                if self.ledger.owner(next >> 12) == Some(DID_IOMMU) && sp < stack.len() {
+                    stack[sp] = (next, level - 1, 0);
+                    sp += 1;
+                }
+            } else {
+                self.mem.write(table, idx, 0);
+                self.ledger.revoke(dom.did, next >> 12);
+            }
+        }
     }
 
     /// IO-1 VT-d table setup for requester `(bus, devfn)` under root table
