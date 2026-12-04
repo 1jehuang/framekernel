@@ -65,7 +65,7 @@ def copyGated : Bool := true
 def verusFacts : List (String × String) := [
   ("frame_spec.rs::lemma_alloc", "fn lemma_alloc(s: FrameModel, f: u64) requires inv(s), s.free.contains(f), ensures inv(alloc(s, f)), !s.live.contains(f),"),
   ("frame_spec.rs::lemma_free_private", "fn lemma_free_private(s: FrameModel, f: u64) requires inv(s), s.live.contains(f), !s.refs.dom().contains(f), ensures inv(free_private(s, f)),"),
-  ("frame_spec.rs::lemma_share", "fn lemma_share(s: FrameModel, f: u64) requires inv(s), s.live.contains(f), !s.refs.dom().contains(f), ensures inv(share(s, f)),"),
+  ("frame_spec.rs::lemma_share", "fn lemma_share(s: FrameModel, f: u64) requires inv(s), s.live.contains(f), !s.refs.dom().contains(f), cnt(s.ptes, f) == 0, ensures inv(share(s, f)), share(s, f).refs[f] == 1,"),
   ("pt_core.rs::lemma_cross_root", "fn lemma_cross_root<M: TableMemory>(o: M, f: M, a: u64, va: u64, kmax: int, b: u64) requires wf(o, b), path_effect(o, f, a, va, kmax), off_path(o, a, va, b), 0 <= kmax <= 3, ensures mmu_view_same(o, f, b), forall|v: u64| #[trigger] view(f, b, v) == view(o, b, v),"),
   ("pt_core.rs::soft_bits_admitted", "verus_spec(r => ensures r ==> soft & !(FLAG_SHARED | COW_SOFT) == 0))] pub const BODY { let shared = soft & FLAG_SHARED != 0; if soft & !(FLAG_SHARED | COW_SOFT) != 0 { return false; } if shared { soft & (FLAG_COW | COW_GEN_MASK) == 0 && (flags & FLAG_WRITABLE == 0 || soft & FLAG_SHM != 0) } else { soft & FLAG_COW == 0 || flags & FLAG_WRITABLE == 0 } }")
 ]

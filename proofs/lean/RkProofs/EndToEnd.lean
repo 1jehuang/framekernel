@@ -31,7 +31,6 @@ Trusted, stated honestly:
 * the Rust step relation `RustAddrSpace.Step` mirrors the Verus lemmas
   (drift-checked by `scripts/verify-lean-link.sh`, Verus checked by
   `scripts/verify-verus.sh`);
-* `newShared` takes a never-private frame (documented in `RustAddrSpace`).
 -/
 
 namespace RkProofs.EndToEnd

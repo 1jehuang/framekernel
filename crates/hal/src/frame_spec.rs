@@ -176,9 +176,15 @@ pub open spec fn share(s: FrameModel, f: u64) -> FrameModel {
     }
 }
 
+/// Promotion to shared happens only through `PhysFrame::into_shared` /
+/// `into_shm` / `PublishedFrame::new`, which consume the exclusive owner
+/// token. Every private mapper (`paging::map_4k`) also consumes that token,
+/// so a frame still held as a token has no PTE: `cnt(s.ptes, f) == 0`. A live
+/// private frame that some tenant maps is therefore never promoted to shared,
+/// and the new shared frame starts with only the owner reference.
 pub proof fn lemma_share(s: FrameModel, f: u64)
-    requires inv(s), s.live.contains(f), !s.refs.dom().contains(f),
-    ensures inv(share(s, f)),
+    requires inv(s), s.live.contains(f), !s.refs.dom().contains(f), cnt(s.ptes, f) == 0,
+    ensures inv(share(s, f)), share(s, f).refs[f] == 1,
 {
 }
 

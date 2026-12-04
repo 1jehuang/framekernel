@@ -26,9 +26,12 @@ Theorem `sep`: a private frame is mapped by exactly one (tenant, va); hence
 `frameOwner` is well defined, and every uaccess-admitted access a tenant makes
 through its own root to a private frame targets a frame it owns.
 
-Remaining assumption (documented): `newShared` registers a frame that was
-never private (the CAS cache allocates fresh); Rust does not yet prove that a
-live private frame is never promoted to shared.
+`newShared` no longer assumes a never-live frame: its precondition is exactly
+`frame_spec::lemma_share`'s (`cnt(s.ptes, f) == 0`, `!refs.contains(f)`): the
+frame is mapped by no PTE and is not yet shared. Rust enforces this because
+promotion (`PhysFrame::into_shared`/`into_shm`) and private mapping
+(`paging::map_4k`) both consume the exclusive owner token, so a live private
+frame that some tenant maps is never promoted to shared.
 -/
 
 namespace FormLang.RustAddrSpace
@@ -45,8 +48,9 @@ inductive Step : AS → AS → Prop
   | mapPriv (s : AS) (u va f : Nat) (hf : s.live f = false) (hv : s.map u va = none) :
       Step s { s with live := fun g => g == f || s.live g,
                       map := fun v w => if v = u ∧ w = va then some (f, false) else s.map v w }
-  /-- CAS registration of a fresh frame as shared (`lemma_share`). -/
-  | newShared (s : AS) (f : Nat) (hf : s.live f = false) :
+  /-- Promote an unmapped, unshared frame (`lemma_share`: `cnt(ptes, f) == 0`). -/
+  | newShared (s : AS) (f : Nat) (hm : ∀ v w b, s.map v w ≠ some (f, b))
+      (hs : s.shared f = false) :
       Step s { s with live := fun g => g == f || s.live g, shared := fun g => g == f || s.shared g }
   /-- `FLAG_SHARED` leaf of a registered shared frame (`soft_bits_admitted`). -/
   | mapShared (s : AS) (u va f : Nat) (hf : s.shared f = true) (hv : s.map u va = none) :
@@ -94,13 +98,13 @@ theorem inv_step {s t : AS} (h : Inv s) (st : Step s t) : Inv t := by
       · simp [e1] at h1; simp [e2] at h2; have := hl _ _ _ _ h2; simp_all
       · simp [e2] at h2; simp [e1] at h1; have := hl _ _ _ _ h1; simp_all
       · simp [e1] at h1; simp [e2] at h2; exact hu _ _ _ _ _ h1 h2
-  | newShared f hf =>
+  | newShared f hm0 hs0 =>
     refine ⟨?_, ?_, ?_, ?_⟩
     · intro v w g b hm; simp [hl _ _ _ _ hm]
     · intro v w g b hm; dsimp only
       have := hb _ _ _ _ hm
       by_cases e : g = f
-      · subst e; have := hl _ _ _ _ hm; simp_all
+      · subst e; exact absurd hm (hm0 _ _ _)
       · simp [e, this]
     · intro g hg; dsimp only at hg ⊢
       by_cases e : g = f
@@ -239,7 +243,7 @@ statements (reviewed). Any Rust edit to them breaks this proof. -/
 theorem verus_facts_pinned : verusFacts = [
   ("frame_spec.rs::lemma_alloc", "fn lemma_alloc(s: FrameModel, f: u64) requires inv(s), s.free.contains(f), ensures inv(alloc(s, f)), !s.live.contains(f),"),
   ("frame_spec.rs::lemma_free_private", "fn lemma_free_private(s: FrameModel, f: u64) requires inv(s), s.live.contains(f), !s.refs.dom().contains(f), ensures inv(free_private(s, f)),"),
-  ("frame_spec.rs::lemma_share", "fn lemma_share(s: FrameModel, f: u64) requires inv(s), s.live.contains(f), !s.refs.dom().contains(f), ensures inv(share(s, f)),"),
+  ("frame_spec.rs::lemma_share", "fn lemma_share(s: FrameModel, f: u64) requires inv(s), s.live.contains(f), !s.refs.dom().contains(f), cnt(s.ptes, f) == 0, ensures inv(share(s, f)), share(s, f).refs[f] == 1,"),
   ("pt_core.rs::lemma_cross_root", "fn lemma_cross_root<M: TableMemory>(o: M, f: M, a: u64, va: u64, kmax: int, b: u64) requires wf(o, b), path_effect(o, f, a, va, kmax), off_path(o, a, va, b), 0 <= kmax <= 3, ensures mmu_view_same(o, f, b), forall|v: u64| #[trigger] view(f, b, v) == view(o, b, v),"),
   ("pt_core.rs::soft_bits_admitted", "verus_spec(r => ensures r ==> soft & !(FLAG_SHARED | COW_SOFT) == 0))] pub const BODY { let shared = soft & FLAG_SHARED != 0; if soft & !(FLAG_SHARED | COW_SOFT) != 0 { return false; } if shared { soft & (FLAG_COW | COW_GEN_MASK) == 0 && (flags & FLAG_WRITABLE == 0 || soft & FLAG_SHM != 0) } else { soft & FLAG_COW == 0 || flags & FLAG_WRITABLE == 0 } }")] := rfl
 
