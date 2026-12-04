@@ -384,8 +384,8 @@ fn cost_move_page_bounded() {
     let mut m = Costed::new();
     let src = any_page();
     let dst = any_page();
-    let mapped = kani::any()
-        && map_4k_in(&mut m, ROOT, src, any_frame(), PageFlags(kani::any())).is_ok();
+    let mapped =
+        kani::any() && map_4k_in(&mut m, ROOT, src, any_frame(), PageFlags(kani::any())).is_ok();
     let need = missing_levels(&m, dst);
     m.reset_cost();
     let r = move_page_in(&mut m, ROOT, src, dst);
@@ -434,4 +434,74 @@ fn cost_map_4k_soft_exact() {
             assert_eq!(m.writes, 1);
         }
     }
+}
+
+/// @proves_module:paging
+/// COST retire_stale (production `tlb_retire::{may_retire, reclaim_leaf}`,
+/// the whole body of `retire_stale`): O(1), no table access, and at most one
+/// frame released, only when the covering flush was acknowledged, covered
+/// the leaf's root and began after the leaf was cleared.
+#[kani::proof]
+fn cost_retire_stale_releases_at_most_one() {
+    use crate::tlb_retire::{Reclaim, may_retire, reclaim_leaf};
+    let (entry, seq, root, aseq, aroot, ok): (u64, u64, u64, u64, u64, bool) = (
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    );
+    let acked = may_retire(seq, root, aseq, aroot, ok);
+    match reclaim_leaf(entry, acked) {
+        Reclaim::Leak => assert!(!acked || entry & FLAG_PRESENT == 0),
+        Reclaim::Owned(a) | Reclaim::Shared(a) => {
+            assert!(ok && root == aroot && seq < aseq);
+            assert_eq!(a, entry & ADDR);
+        }
+    }
+}
+
+/// @proves_module:mm
+/// COST dealloc_frame / dealloc_frames (production
+/// `FrameAllocator::dealloc_frame(s)`): each call returns at most one frame
+/// to the pool (`allocated_frames` drops by exactly the reclaimed count);
+/// a double free reclaims nothing and changes no count.
+#[kani::proof]
+#[kani::unwind(8)]
+fn cost_dealloc_one_frame_per_call() {
+    let mut info = crate::boot::BootInfo::empty();
+    info.push_usable_region(0x10_0000, 3 * 4096);
+    let mut fa = crate::mm::FrameAllocator::empty();
+    fa.init_from_boot_info(&info);
+    let Some(f) = fa.alloc_frame() else { return };
+    // A second live frame, so a double decrement cannot hide in saturation.
+    let Some(_g) = fa.alloc_frame() else { return };
+    let addr = f.addr();
+    let before = fa.allocated_frames();
+    let n = fa.dealloc_frames([f]);
+    assert_eq!(n, 1);
+    assert_eq!(fa.allocated_frames(), before - n as u64);
+    let again = crate::mm::PhysFrame::from_cleared_leaf(addr);
+    let mid = fa.allocated_frames();
+    assert_eq!(fa.dealloc_frames([again]), 0);
+    assert_eq!(fa.allocated_frames(), mid);
+}
+
+/// @proves_module:mm
+/// COST zero_frame: one counted page zeroing (`Cost::PageZeroed`) per call
+/// for an admitted frame, never two.
+#[kani::proof]
+#[kani::unwind(260)]
+fn cost_zero_frame_counts_once() {
+    use crate::cost::{Cost, OP_OTHER, get, set_enabled};
+    let mut info = crate::boot::BootInfo::empty();
+    info.push_usable_region(0x10_0000, 4096);
+    let mut fa = crate::mm::FrameAllocator::empty();
+    fa.init_from_boot_info(&info);
+    let Some(f) = fa.alloc_frame() else { return };
+    set_enabled(true);
+    let before = get(OP_OTHER as usize, Cost::PageZeroed);
+    crate::mm::zero_frame(&f);
+    assert_eq!(get(OP_OTHER as usize, Cost::PageZeroed), before + 1);
 }
