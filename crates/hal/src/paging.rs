@@ -887,7 +887,7 @@ mod x86_64 {
         walk::absent_span_pages(&ActiveTables, read_cr3(), vaddr)
     }
 
-    pub fn for_each_user_page(f: &mut dyn FnMut(u64, PageFlags)) -> Result<(), &'static str> {
+    pub fn for_each_user_page<F: FnMut(u64, PageFlags)>(f: &mut F) -> Result<(), &'static str> {
         const KEEP: u64 =
             FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE | FLAG_PROT_NONE;
         walk::for_each_user_leaf_in(&ActiveTables, read_cr3(), &mut |va, e| {
@@ -2010,7 +2010,7 @@ pub fn read_prot_none_page(va: u64, buf: &mut [u8; 4096]) -> Result<(), &'static
 /// `FLAG_PROT_NONE` in the flags) of the active address space in
 /// ascending order with its effective leaf flags (present/writable/user/NX).
 /// Used to serialize a snapshot's address space (switch to it first).
-pub fn for_each_user_page(f: &mut dyn FnMut(u64, PageFlags)) -> Result<(), &'static str> {
+pub fn for_each_user_page<F: FnMut(u64, PageFlags)>(f: &mut F) -> Result<(), &'static str> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::for_each_user_page(f)
@@ -2458,17 +2458,17 @@ pub(crate) mod walk {
     /// ascending address order as `(vaddr, leaf entry)`. Supervisor-only
     /// subtrees are skipped; a huge user leaf is an error (never created for
     /// user space). Read-only: no table is modified.
-    pub(crate) fn for_each_user_leaf_in<M: TableMemory>(
+    pub(crate) fn for_each_user_leaf_in<M: TableMemory, F: FnMut(u64, u64)>(
         m: &M,
         root: u64,
-        f: &mut dyn FnMut(u64, u64),
+        f: &mut F,
     ) -> Result<(), &'static str> {
-        fn rec<M: TableMemory>(
+        fn rec<M: TableMemory, F: FnMut(u64, u64)>(
             m: &M,
             table: u64,
             level: usize,
             base: u64,
-            f: &mut dyn FnMut(u64, u64),
+            f: &mut F,
         ) -> Result<(), &'static str> {
             let n = if level == 4 { 256 } else { 512 };
             let shift = 12 + 9 * (level as u64 - 1);
