@@ -6,3 +6,5 @@ import RkProofs.RustTenancyLink
 import RkProofs.RustAddrSpace
 import RkProofs.EndToEnd
 import RkProofs.RustBilling
+import RkProofs.RustPtCross
+import RkProofs.RustCheckSpec

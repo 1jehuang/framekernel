@@ -23,6 +23,7 @@ echo "[lean-link] drift check"
 python3 "$X" --check
 python3 "$ROOT/scripts/verus_facts_lean.py" --check
 "$ROOT/scripts/verify-pt-walk-lean.sh"  # pt_core walker == MMU spec in Lean, + mutants
+"$ROOT/scripts/verify-pt-cross-lean.sh"  # pt_core map/unmap cross-root + sidedoor check in Lean, + mutants
 # form-lang's generated isolationFacts must be the repo's reviewed pin.
 python3 - "$FORM/FormLang/RustHalCostGen.lean" "$ROOT/scripts/isolation-facts.pinned" <<'PY'
 import sys
