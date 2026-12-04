@@ -32,8 +32,8 @@ pub mod acpi;
 pub mod boot;
 pub mod boottime;
 pub mod context;
-pub mod debugreg;
 pub mod cowref;
+pub mod debugreg;
 pub mod dmaguard;
 pub mod dmar;
 pub mod e1000;
@@ -86,6 +86,8 @@ mod shared_refs;
     allow(dead_code)
 )]
 pub mod smp;
+pub mod spinlock;
+pub mod sync;
 pub mod syscall;
 pub mod tlb;
 #[cfg_attr(
