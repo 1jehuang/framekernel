@@ -94,6 +94,22 @@ impl Table {
         self.0.retain(|w| !(w.pid == pid && w.tid == tid));
     }
 
+    /// The re-check after arming saw the word changed. A wake that already
+    /// chose this waiter was counted by FUTEX_WAKE, so the wait must report
+    /// it (return 0, Linux `futex_wait_setup`/`unqueue_me` semantics) rather
+    /// than EAGAIN, or that wake is consumed by nobody. True = woken.
+    pub(super) fn cancel_or_woken(&mut self, pid: i64, tid: u64) -> bool {
+        match self.0.iter().position(|w| w.pid == pid && w.tid == tid) {
+            // Parked waiter removed by `wake` (unpark queued): woken.
+            None => true,
+            Some(i) => {
+                let woken = self.0[i].woken;
+                self.0.remove(i);
+                woken
+            }
+        }
+    }
+
     /// Process exit / exec: drop every entry of `pid`.
     pub(super) fn purge(&mut self, pid: i64) {
         self.0.retain(|w| w.pid != pid);

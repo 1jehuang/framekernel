@@ -1,0 +1,2 @@
+# Tests excluded from scripts/verify-miri.sh: <crate> <test filter>  # reason
+hal context::tests::guard_rejects_reentry_and_releases  # naked_asm context switch (switch_context_raw); Miri cannot interpret asm

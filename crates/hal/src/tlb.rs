@@ -587,7 +587,23 @@ fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
         root,
     };
     let remote = (0..a.cpus()).any(|c| c != me && a.is_target(c));
-    let ok = shootdown(&mut generation, &mut a, va, SPINS);
+    // Escalate, never give up on the first timeout: a responder that is
+    // slow (long interrupts-off section, pinned usercopy) gets the request
+    // re-sent. A shootdown that still fails leaves stale translations behind,
+    // recorded in `TIMEOUT_TAINT` so CoW breaks re-flush before copying.
+    let mut ok = shootdown(&mut generation, &mut a, va, SPINS);
+    let mut round = 0;
+    while !ok && round < TIMEOUT_RETRIES {
+        ok = shootdown(&mut generation, &mut a, va, SPINS);
+        round += 1;
+    }
+    if !ok {
+        TIMEOUT_TAINT.store(true, Ordering::SeqCst);
+    } else if kind == Kind::Full && !user_only {
+        // Every CPU flushed everything after the taint was set (the store is
+        // SeqCst before this round's publish), so nothing stale survives.
+        TIMEOUT_TAINT.store(false, Ordering::SeqCst);
+    }
     if remote {
         KIND_CYC[kind as usize].fetch_add(crate::rng::rdtsc().wrapping_sub(t0), Ordering::Relaxed);
         KIND_N[kind as usize].fetch_add(1, Ordering::Relaxed);
@@ -608,6 +624,22 @@ fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
         }
     }
     ok
+}
+
+/// Extra request rounds after a shootdown timed out before reporting failure.
+const TIMEOUT_RETRIES: u32 = 2;
+
+/// Sticky: some shootdown was never acknowledged, so a CPU may still hold a
+/// stale (possibly writable) translation of any frame changed since. Cleared
+/// only by an acknowledged full flush of every CPU.
+static TIMEOUT_TAINT: AtomicBool = AtomicBool::new(false);
+
+/// A CPU may cache a stale translation from an unacknowledged shootdown.
+/// CoW break must then complete a full flush before copying the old frame:
+/// writes through a stale writable entry would otherwise land in the old
+/// frame after the copy and be lost (docs/tla cfg tlb_timeout).
+pub fn stale_possible() -> bool {
+    TIMEOUT_TAINT.load(Ordering::SeqCst)
 }
 
 struct X86Waiter {

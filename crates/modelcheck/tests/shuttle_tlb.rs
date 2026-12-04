@@ -36,6 +36,18 @@ const KERNEL: u64 = 0x10_0000;
 const R1: u64 = 0x20_0000;
 const R2: u64 = 0x30_0000;
 const TRACKED: [u64; 2] = [R1, R2];
+/// KPTI shadow roots: Ring 3 runs on these; they borrow their owner's lower
+/// half, so a walk under S1 caches R1's user translations.
+const S1: u64 = 0x21_0000;
+const S2: u64 = 0x31_0000;
+
+fn owner(cr3: u64) -> u64 {
+    match cr3 {
+        S1 => R1,
+        S2 => R2,
+        r => r,
+    }
+}
 
 impl Roots {
     fn new(cur: u64) -> Self {
@@ -57,7 +69,7 @@ impl Roots {
     }
     /// Page walk under the current CR3 (the walker may run at any time).
     fn fill(&self) {
-        let cur = self.cr3.load(Ordering::SeqCst);
+        let cur = owner(self.cr3.load(Ordering::SeqCst));
         if let Some(i) = TRACKED.iter().position(|&r| r == cur)
             && !self.pte_changed.load(Ordering::SeqCst)
         {
@@ -204,6 +216,55 @@ fn rootset_pcid_retention_switch_away_and_back() {
             assert!(
                 !(skipped && r.stale[0].load(Ordering::SeqCst)),
                 "irq at step {at}: downgrade skipped R1 but the CPU kept a stale R1 translation"
+            );
+        });
+    }
+}
+
+/// KPTI raw CR3 loads (scorpion finding a): the syscall/IRQ entry and exit
+/// stubs `mov cr3` the published pair (`gs:[48]` kernel root, `gs:[56]`
+/// shadow) without `note_cr3`, and an IRQ/NMI can run `prune` while CR3 is
+/// the shadow, so `cur` is the shadow root, not R1. The CPU runs on R1
+/// (user on S1), switches to R2 (user on S2) and back to R1 with NOFLUSH,
+/// crossing the stubs at every stage; its shootdown IPI fires at every step
+/// `at`. A remote downgrade of R1 scans `holds(R1)`; a skipped CPU must not
+/// keep a stale R1 translation (cached under R1 or S1).
+#[test]
+fn rootset_kpti_raw_stub_cr3_loads() {
+    for at in 0..48 {
+        shuttle_check(move || {
+            let r = Arc::new(Roots::new(R1));
+            rootset::note(&mut r.cells(), R1);
+            r.fill();
+            let rc = r.clone();
+            let cpu = thread::spawn(move || {
+                let mut s = Irq {
+                    r: &rc,
+                    step: std::cell::Cell::new(0),
+                    at,
+                };
+                let raw = |s: &Irq, v: u64| {
+                    s.tick();
+                    rc.cr3.store(v, Ordering::SeqCst);
+                    s.tick();
+                };
+                raw(&s, S1); // exit stub: gs:[56]
+                raw(&s, R1); // entry stub: gs:[48]
+                rootset::note(&mut s, R2); // switch_pml4(R2)
+                raw(&s, R2);
+                raw(&s, S2);
+                raw(&s, R2);
+                rootset::note(&mut s, R1); // switch_pml4(R1), NOFLUSH
+                raw(&s, R1);
+                raw(&s, S1);
+                s.tick();
+            });
+            r.pte_changed.store(true, Ordering::SeqCst);
+            let skipped = !rootset::holds(&r.cells(), R1);
+            cpu.join().unwrap();
+            assert!(
+                !(skipped && r.stale[0].load(Ordering::SeqCst)),
+                "irq at step {at}: downgrade skipped R1 but a raw stub CR3 load kept a stale R1 translation"
             );
         });
     }

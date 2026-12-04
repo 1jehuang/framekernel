@@ -197,3 +197,28 @@ identity asm is not proved.
 2. Verus, unbounded: page-table walk, frame allocator, snapshot decode loops.
 3. ~~Core scheduling Kani/Verus proof.~~ Done (Kani, 12abb5a).
 4. ~~Every-path reachability: fork reseed, IBPB/VERW on switch.~~ Done structurally (12abb5a); a Kani reachability proof is still open.
+
+## Concurrency (model checking + Miri)
+
+Loom (exhaustive, C11 memory model) and Shuttle (DFS / PCT / random
+schedules) run the **production source files** (path-included through the
+`hal::sync` shim, no copies) in `crates/modelcheck`. Gate:
+`scripts/cloud-qemu.sh scripts/verify-modelcheck.sh` (or
+`justrust test -p modelcheck --release`). Miri gate (UB, Stacked Borrows,
+strict provenance) on every `hal`/`kernel` host unit test:
+`scripts/cloud-qemu.sh --mem64 scripts/verify-miri.sh`; documented skips in
+`scripts/miri-skip.txt`. Status as in (1); **VIOLATION** = the checker
+found a real bug, fixed in the listed rev, old order kept as a
+`should_panic` mutation check.
+
+| # | Guarantee | Check | Rev | Bounds | Status |
+|---|---|---|---|---|---|
+| C1 | `SpinLock`: mutual exclusion, `try_lock`, `SpinLockGuard::unlocked` window | `tests/loom_spinlock.rs` (hal/src/spinlock.rs) | b8618dc | Loom exhaustive, 2-3 threads | PROVED |
+| C2 | TLB shootdown: an acknowledged generation implies no stale translation | `tests/loom_tlb.rs` (hal/src/tlb_protocol.rs) | b8618dc | Loom exhaustive, 2 CPUs | PROVED |
+| C3 | `rootset` skip soundness vs concurrent `note`/`prune` (IRQ at every step) | `shuttle_tlb::rootset_skip_is_sound_against_concurrent_note_and_prune` | b8618dc | PCT d3 + random, 20000 iters/step | VIOLATION fixed: `prune` moved a kept root between slots, a torn `holds()` scan skipped a CPU with a stale entry (missed by the Kani model, which scans atomically) |
+| C4 | PCID retention: switch away (NOFLUSH) and back with a prune in between | `shuttle_tlb::rootset_pcid_retention_switch_away_and_back` | 63b2505 | same | PROVED |
+| C5 | KPTI entry/exit stubs' raw CR3 loads (`gs:[48]`/`[56]`, no `note_cr3`), prune while on the shadow root | `shuttle_tlb::rootset_kpti_raw_stub_cr3_loads` | 26bc01a | same, 48 IRQ positions | PROVED (sound: the stubs only load the published pair of the noted root, kept as `last`); ROOT_SCOPE stays false |
+| C6 | Cross-process futex: a waiter that blocked on the old value is woken by a later FUTEX_WAKE (parked-thread and single-thread paths) | `src/kernel_futex.rs` (kernel/src/linux_abi/futex_shared.rs, tasks::futex_wait order) | 5ac8b13 | Shuttle DFS exhaustive | VIOLATION fixed: check-then-arm lost the wakeup; now arm, re-read, cancel+EAGAIN (Linux order) |
+| C7 | CoW break after an unacknowledged shootdown never loses a write through a stale writable entry | `tests/shuttle_cow_timeout.rs` (protocol model of paging cow + `tlb::stale_possible`) | 26bc01a | PCT d3 + random | VIOLATION fixed (TLA+ `tlb_timeout`, scorpion): shootdowns escalate (re-sent), a final timeout taints, CoW break re-flushes before copying |
+| C8 | `hal` + `kernel` host unit tests free of UB under Miri | `scripts/verify-miri.sh` | 05d15a0 | strict provenance | OPEN: discovery run in progress; asm-only tests skipped with reasons |
+| OPEN | run queue / park / IPI wake (`tasks.rs` REMOTE_SIG, pick/idle/kick), frame-allocator lock, snapshot freeze vs running threads | not yet modeled | | | OPEN |

@@ -1046,6 +1046,18 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
         if t.expired(now) {
             return FutexWait::Act(SyscallAction::Return(-ETIMEDOUT));
         }
+        // Linux order: enqueue before the final word check, so a remote
+        // FUTEX_WAKE after the word changed always finds this waiter
+        // (modelcheck kernel_futex proves the check-then-arm order loses it).
+        if let Some(k) = nonpriv.then(|| proc.futex_shared_key(args.a1)).flatten() {
+            futex_shared::SHARED
+                .lock()
+                .arm_parked(me.0, me.1, k, args.a1);
+            if futex_word_changed(proc, args.a1, args.a3) {
+                let woken = futex_shared::SHARED.lock().cancel_or_woken(me.0, me.1);
+                return FutexWait::Act(SyscallAction::Return(if woken { 0 } else { -EAGAIN }));
+            }
+        }
         let next = proc.runnable.pop_front().expect("nonempty");
         let mut regs = hal::syscall::current_user_regs();
         regs.rax = 0;
@@ -1062,12 +1074,6 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
                 0
             },
         };
-        // A shared word: other processes' wakes reach this parked thread.
-        if let Some(k) = nonpriv.then(|| proc.futex_shared_key(args.a1)).flatten() {
-            futex_shared::SHARED
-                .lock()
-                .arm_parked(me.0, me.1, k, args.a1);
-        }
         proc.futex_parked.push((args.a1, t.deadline(), saved));
         proc.active_tid = next.tid;
         proc.sig_blocked = next.sig_blocked;
@@ -1087,6 +1093,13 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
     };
     if let Some(k) = key {
         futex_shared::SHARED.lock().arm(me.0, me.1, k);
+        // Re-check after enqueueing (Linux order). A wake that ran before
+        // arm() left no mark; the word change it published is seen here.
+        if futex_word_changed(proc, args.a1, args.a3) {
+            proc.task.wait_deadline = None;
+            let woken = futex_shared::SHARED.lock().cancel_or_woken(me.0, me.1);
+            return FutexWait::Act(SyscallAction::Return(if woken { 0 } else { -EAGAIN }));
+        }
     }
     if ts.is_none() {
         return match key {
@@ -1110,6 +1123,12 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
         return FutexWait::Act(SyscallAction::Return(-ETIMEDOUT));
     }
     FutexWait::Block(d)
+}
+
+/// Re-read a futex word after enqueueing; a fault counts as changed.
+fn futex_word_changed(proc: &mut ProcessContext, uaddr: u64, val: u64) -> bool {
+    let mut cur = [0u8; 4];
+    proc.copy_in(uaddr, &mut cur).is_err() || u32::from_le_bytes(cur) != val as u32
 }
 
 /// Timer hook: preempt the running task once its slice is used and another

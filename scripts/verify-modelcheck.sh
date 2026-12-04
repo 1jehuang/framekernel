@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Concurrency model checking of production kernel code (crates/modelcheck):
+# Loom (exhaustive, C11 memory model) and Shuttle (DFS / PCT / random
+# schedules) over the real hal/kernel source files, path-included through the
+# hal::sync shim (no copies):
+#   loom_spinlock    hal/src/spinlock.rs   mutual exclusion, try_lock, unlocked
+#   loom_tlb         hal/src/tlb_protocol.rs shootdown ack => no stale TLB
+#   shuttle_tlb      rootset skip soundness, PCID retention (found + fixed the
+#                    prune slot-move violation)
+#   kernel_futex     kernel/src/linux_abi/futex_shared.rs in tasks::futex_wait
+#                    order (found + fixed a lost wakeup; old orders kept as
+#                    should_panic so the checker keeps proving the fix matters)
+#   shuttle_tlb kpti raw entry/exit-stub CR3 loads (gs:[48]/[56], no
+#                    note_cr3): rootset stays sound (no violation)
+#   shuttle_cow_timeout CoW break after an unacknowledged shootdown
+#                    (tlb::stale_possible re-flush); mutation loses writes
+#
+# Heavy: run on the cloud runner, or locally via justrust (remote build):
+#   scripts/cloud-qemu.sh scripts/verify-modelcheck.sh
+#   justrust test -p modelcheck --release
+# Env: MODELCHECK_ITERS (Shuttle random/PCT iterations, default 2000; the
+# gate uses 20000).
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+export MODELCHECK_ITERS="${MODELCHECK_ITERS:-20000}"
+if command -v justrust >/dev/null 2>&1; then
+  justrust test -p modelcheck --release -- --test-threads=1
+else
+  cargo test -p modelcheck --release -- --test-threads=1
+fi
+echo "OK: modelcheck clean (MODELCHECK_ITERS=$MODELCHECK_ITERS)"

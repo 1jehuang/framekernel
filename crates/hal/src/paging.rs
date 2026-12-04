@@ -1673,6 +1673,13 @@ mod x86_64 {
                 }
                 continue;
             }
+            // A timed-out shootdown (fork downgrade) may have left another
+            // CPU a writable translation of `old`: drain it before the copy
+            // so no write lands in `old` after it was copied. Not
+            // acknowledged: change nothing and let the fault retry.
+            if crate::tlb::stale_possible() && !crate::tlb::flush_all_cpus() {
+                return CowFault::Resolved;
+            }
             let new = match mm::alloc_frame_charged() {
                 Ok(f) => f,
                 Err(mm::ChargeErr::OverLimit) => return CowFault::OverLimit,
