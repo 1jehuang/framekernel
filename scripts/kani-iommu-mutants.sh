@@ -11,7 +11,7 @@ import sys
 p='crates/hal/src/iommu.rs'; s=open(p).read(); exec(sys.argv[1])
 open(p,'w').write(s)
 PY
-  if cargo kani -p hal --lib --output-format terse -Z stubbing --harness "$2" >${TMPDIR:-/tmp}/rkmut-$1.log 2>&1; then echo "$1 SURVIVED"; else echo "$1 KILLED"; grep -m3 -E "FAILURE|Failed Checks|error" ${TMPDIR:-/tmp}/rkmut-$1.log; fi
+  if cargo kani -p hal --lib --output-format terse -Z stubbing --harness "$2" >${TMPDIR:-/tmp}/rkmut-$1.log 2>&1; then echo "$1 SURVIVED"; else echo "$1 KILLED"; grep -m4 -E "VERIFICATION:|Failed Checks|^error(\[|:)|Check [0-9]+:.*FAILURE" ${TMPDIR:-/tmp}/rkmut-$1.log; fi
 }
 H1=prove_vtd_context_install_fail_closed H4=prove_revoke_releases_only_after_invalidation H6=prove_inv_sync_wait_ordering
 cp ${TMPDIR:-/tmp}/rkmut-orig.rs $F
