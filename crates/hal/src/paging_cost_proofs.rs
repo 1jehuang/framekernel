@@ -1,0 +1,224 @@
+//! HAL cost contract, page-table half (Kani, production `walk::*_in` code).
+//!
+//! Ghost cost counters: a `TableMemory` model that counts every page-table
+//! entry read, entry write and table-frame allocation (the expensive effects a
+//! walk can have: cache-missing loads, stores the MMU must observe, and
+//! zeroed 4 KiB frames). Each harness proves an EXACT or tight bound on those
+//! counters for one production primitive, so a regression that adds a walk,
+//! a redundant write, or an avoidable table allocation fails the proof.
+//! Rows: docs/PROOF-COVERAGE.md, "Performance (cost contract)".
+use super::walk::*;
+use super::*;
+
+const N: usize = 6;
+const C: usize = 8;
+
+/// Sparse bounded page-table memory with ghost cost counters.
+struct Costed {
+    key: [(u64, usize); C],
+    val: [u64; C],
+    n: usize,
+    used: usize,
+    reads: core::cell::Cell<u32>,
+    writes: u32,
+    allocs: u32,
+}
+
+impl Costed {
+    fn new() -> Self {
+        Self {
+            key: [(0, 0); C],
+            val: [0; C],
+            n: 0,
+            used: 1,
+            reads: core::cell::Cell::new(0),
+            writes: 0,
+            allocs: 0,
+        }
+    }
+    fn reset_cost(&mut self) {
+        self.reads.set(0);
+        self.writes = 0;
+        self.allocs = 0;
+    }
+    fn get(&self, table: u64, index: usize) -> u64 {
+        assert!(table % 4096 == 0 && table >= 0x1000);
+        assert!(table / 0x1000 <= self.used as u64 && index < 512);
+        let mut k = 0;
+        while k < self.n {
+            if self.key[k] == (table, index) {
+                return self.val[k];
+            }
+            k += 1;
+        }
+        0
+    }
+}
+
+impl TableMemory for Costed {
+    fn read(&self, table: u64, index: usize) -> u64 {
+        // `read` takes &self: count through a ghost cell.
+        self.reads.set(self.reads.get() + 1);
+        self.get(table, index)
+    }
+    fn write(&mut self, table: u64, index: usize, entry: u64) {
+        let _ = self.get(table, index);
+        self.writes += 1;
+        let mut k = 0;
+        while k < self.n {
+            if self.key[k] == (table, index) {
+                self.val[k] = entry;
+                return;
+            }
+            k += 1;
+        }
+        assert!(self.n < C);
+        self.key[self.n] = (table, index);
+        self.val[self.n] = entry;
+        self.n += 1;
+    }
+    fn alloc_table(&mut self) -> Option<u64> {
+        if self.used == N || kani::any() {
+            return None;
+        }
+        self.used += 1;
+        self.allocs += 1;
+        Some(0x1000 * self.used as u64)
+    }
+}
+
+const ROOT: u64 = 0x1000;
+
+fn any_page() -> u64 {
+    let va: u64 = kani::any();
+    kani::assume(va & 4095 == 0);
+    va
+}
+fn any_frame() -> u64 {
+    let pa: u64 = kani::any();
+    kani::assume(pa > 0x1000 * N as u64);
+    pa
+}
+
+/// Number of missing intermediate levels on the walk to `va`'s leaf table.
+fn missing_levels(m: &Costed, va: u64) -> u32 {
+    let mut t = ROOT;
+    let mut missing = 0;
+    let mut present = true;
+    for idx in [p4_index(va), p3_index(va), p2_index(va)] {
+        if present {
+            let e = m.get(t, idx);
+            if e & FLAG_PRESENT != 0 {
+                t = e & ADDR;
+                continue;
+            }
+            present = false;
+        }
+        missing += 1;
+    }
+    missing
+}
+
+/// @proves_module:paging
+/// COST map_4k: one 4-level walk. reads <= 4, writes <= 4, and on success
+/// allocs == exactly the number of missing levels (never a spare table,
+/// never re-allocating an existing one) and the leaf is written once.
+#[kani::proof]
+#[kani::unwind(10)]
+fn cost_map_4k_exact() {
+    let mut m = Costed::new();
+    let va = any_page();
+    let need = missing_levels(&m, va);
+    let r = map_4k_in(&mut m, ROOT, va, any_frame(), PageFlags(kani::any()));
+    assert!(m.reads.get() <= 4);
+    assert!(m.writes <= 4);
+    assert!(m.allocs <= 3);
+    if r.is_ok() {
+        assert_eq!(m.allocs, need);
+        assert_eq!(m.reads.get(), 4);
+    }
+}
+
+/// @proves_module:paging
+/// NO AVOIDABLE WORK map_4k: remapping a page whose tables exist (same
+/// privilege) costs exactly 4 reads, 1 write (the leaf), 0 allocations.
+#[kani::proof]
+#[kani::unwind(10)]
+fn cost_remap_populated_is_one_write() {
+    let mut m = Costed::new();
+    let va = any_page();
+    let flags = PageFlags(kani::any());
+    kani::assume(map_4k_in(&mut m, ROOT, va, any_frame(), flags).is_ok());
+    m.reset_cost();
+    let r = map_4k_in(&mut m, ROOT, va, any_frame(), flags);
+    if r.is_ok() {
+        assert_eq!(m.allocs, 0);
+        assert_eq!(m.writes, 1);
+        assert_eq!(m.reads.get(), 4);
+    }
+}
+
+/// @proves_module:paging
+/// COST unmap_4k: never allocates, reads <= 4, and writes exactly once iff
+/// a leaf was removed (no write on a miss).
+#[kani::proof]
+#[kani::unwind(10)]
+fn cost_unmap_4k_exact() {
+    let mut m = Costed::new();
+    let va = any_page();
+    if kani::any() {
+        let _ = map_4k_in(&mut m, ROOT, va, any_frame(), PageFlags(kani::any()));
+    }
+    let probe = if kani::any() { va } else { any_page() };
+    m.reset_cost();
+    let r = unmap_4k_entry_in(&mut m, ROOT, probe);
+    assert_eq!(m.allocs, 0);
+    assert!(m.reads.get() <= 4);
+    assert_eq!(m.writes, u32::from(r.is_some()));
+}
+
+/// @proves_module:paging
+/// COST lookup/translate: pure, <= 4 reads, no writes, no allocations.
+#[kani::proof]
+#[kani::unwind(10)]
+fn cost_lookup_read_only() {
+    let mut m = Costed::new();
+    let va = any_page();
+    let _ = map_4k_in(&mut m, ROOT, va, any_frame(), PageFlags(kani::any()));
+    m.reset_cost();
+    let _ = lookup_in(&m, ROOT, if kani::any() { va } else { any_page() });
+    assert!(m.reads.get() <= 4);
+    assert_eq!((m.writes, m.allocs), (0, 0));
+}
+
+/// @proves_module:paging
+/// NO AVOIDABLE WORK protect_page (one page of mprotect): one walk (<= 4
+/// reads), no allocation, no write when no live leaf exists, and exactly
+/// one store (the leaf) when the ancestors already carry the USER bit.
+/// Before this proof the leaf was unmapped and remapped: 8 reads, 2 writes.
+#[kani::proof]
+#[kani::unwind(10)]
+fn cost_protect_page_one_walk() {
+    let mut m = Costed::new();
+    let va = any_page();
+    let flags = PageFlags(kani::any());
+    let mapped = kani::any()
+        && map_4k_in(
+            &mut m,
+            ROOT,
+            va,
+            any_frame(),
+            PageFlags(flags.0 | FLAG_USER),
+        )
+        .is_ok();
+    m.reset_cost();
+    let r = protect_page_in(&mut m, ROOT, va, flags);
+    assert_eq!(m.allocs, 0);
+    assert!(m.reads.get() <= 4);
+    if r.is_none() {
+        assert_eq!(m.writes, 0);
+    } else {
+        assert!(mapped);
+        assert_eq!(m.writes, 1);
+    }
+}

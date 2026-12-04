@@ -2201,32 +2201,67 @@ pub(crate) mod walk {
         // Reject flags the reinstall would refuse *before* unmapping, so a bad
         // request never silently drops (and leaks) a mapped frame.
         checked_leaf_4k(va, 0x1000, flags).ok()?;
-        let e = unmap_4k_entry_in(m, root, va)?;
-        if e & (FLAG_SHARED | FLAG_SHM) == FLAG_SHARED && flags.0 & FLAG_WRITABLE != 0 {
-            return Some((va, e, true));
+        // One walk, one leaf store (cost contract `cost_protect_page_one_walk`):
+        // the leaf is rewritten in place instead of unmap + remap (two walks).
+        let mut anc = [(0u64, 0usize, 0u64); 3];
+        let mut table = root;
+        for (k, idx) in [p4_index(va), p3_index(va), p2_index(va)]
+            .into_iter()
+            .enumerate()
+        {
+            let a = m.read(table, idx);
+            if a & FLAG_PRESENT == 0 || a & FLAG_HUGE != 0 {
+                return None;
+            }
+            anc[k] = (table, idx, a);
+            table = a & ADDR;
         }
-        if e & FLAG_COW != 0 {
-            // Fork CoW: the frame may still be shared, so W stays clear and
-            // the new permission is recorded in `FLAG_COW_W`; a write breaks
-            // the share in `cow_fault`.
-            let w = if flags.0 & FLAG_WRITABLE != 0 {
-                FLAG_COW_W
+        let e = m.read(table, p1_index(va));
+        if !leaf_live(e) {
+            return None;
+        }
+        let (fl, soft, broken) =
+            if e & (FLAG_SHARED | FLAG_SHM) == FLAG_SHARED && flags.0 & FLAG_WRITABLE != 0 {
+                (flags, 0, true)
+            } else if e & FLAG_COW != 0 {
+                // Fork CoW: the frame may still be shared, so W stays clear and
+                // the new permission is recorded in `FLAG_COW_W`; a write breaks
+                // the share in `cow_fault`.
+                let w = if flags.0 & FLAG_WRITABLE != 0 {
+                    FLAG_COW_W
+                } else {
+                    0
+                };
+                (
+                    PageFlags(flags.0 & !FLAG_WRITABLE),
+                    (e & (FLAG_COW | COW_GEN_MASK)) | w,
+                    false,
+                )
+            } else if e & FLAG_SHARED != 0 {
+                (flags, e & (FLAG_SHARED | FLAG_SHM), false)
             } else {
-                0
+                (flags, 0, false)
             };
-            let soft = (e & (FLAG_COW | COW_GEN_MASK)) | w;
-            let ro = PageFlags(flags.0 & !FLAG_WRITABLE);
-            let _ = map_4k_soft_in(m, root, va, e & ADDR, ro, soft);
-            return Some((va, e, false));
-        }
-        // Reinstalls the same frame: tables already exist, cannot fail.
-        let soft = if e & FLAG_SHARED != 0 {
-            e & (FLAG_SHARED | FLAG_SHM)
+        // Same admission as `map_4k_soft_in`; a refused leaf ends unmapped,
+        // exactly as the former unmap + failed reinstall did.
+        let leaf =
+            if broken || !soft_bits_admitted(soft, fl.0) || fl.0 & (FLAG_SHARED | COW_SOFT) != 0 {
+                None
+            } else {
+                checked_leaf_4k(va, e & ADDR, fl).ok().map(|l| l | soft)
+            };
+        if let Some(l) = leaf {
+            let user_bit = fl.0 & FLAG_USER;
+            for (t, i, a) in anc {
+                if a & user_bit != user_bit {
+                    m.write(t, i, a | user_bit);
+                }
+            }
+            m.write(table, p1_index(va), l);
         } else {
-            0
-        };
-        let _ = map_4k_soft_in(m, root, va, e & ADDR, flags, soft);
-        Some((va, e, false))
+            m.write(table, p1_index(va), 0);
+        }
+        Some((va, e, broken))
     }
 
     /// Remove a present 4 KiB leaf and return its frame address.
@@ -3443,6 +3478,10 @@ mod tests {
         assert!(PageFlags(FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER).is_wx_violation());
     }
 }
+
+#[cfg(kani)]
+#[path = "paging_cost_proofs.rs"]
+mod paging_cost_proofs;
 
 #[cfg(kani)]
 mod mapping_proofs {
