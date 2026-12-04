@@ -127,6 +127,7 @@ pub fn respond<R: Responder>(r: &mut R, cpu: usize) {
 /// the CPU itself (IPI context), so it may interrupt `note` at any step.
 pub mod rootset {
     pub const SLOTS: usize = super::ROOT_SLOTS;
+    const _: () = assert!(SLOTS == crate::rootset_plan::SLOTS);
 
     pub trait Slots {
         fn get(&self, i: usize) -> u64;
@@ -181,40 +182,28 @@ pub mod rootset {
     /// the slots that are not kept, add a kept root that is missing, and
     /// only then drop the overflow flag.
     pub fn prune<S: Slots>(s: &mut S, cur: u64, kernel: u64) {
+        // The writes are the Verus-proved plan (`crate::rootset_plan`,
+        // scripts/verify-verus.sh): a slot holding a kept root is never
+        // written, so kept roots never move; the overflow flag is dropped
+        // last and only once both kept roots are present.
         let last = s.last();
-        let keep = |r: u64| if r == kernel { 0 } else { r };
-        let (a, b) = (keep(cur), keep(last));
+        let mut snap = [0u64; SLOTS];
         let mut i = 0;
         while i < SLOTS {
-            let v = s.get(i);
-            if v != 0 && v != a && v != b {
-                s.set(i, 0);
+            snap[i] = s.get(i);
+            i += 1;
+        }
+        let (plan, clear_ovf) = crate::rootset_plan::prune_plan(snap, cur, last, kernel);
+        let mut i = 0;
+        while i < SLOTS {
+            if let Some(v) = plan[i] {
+                s.set(i, v);
             }
             i += 1;
         }
-        for r in [a, b] {
-            if r == 0 {
-                continue;
-            }
-            let mut free = None;
-            let mut present = false;
-            let mut i = 0;
-            while i < SLOTS {
-                let v = s.get(i);
-                present |= v == r;
-                if v == 0 && free.is_none() {
-                    free = Some(i);
-                }
-                i += 1;
-            }
-            if !present {
-                // At most two roots are kept, so a slot is free.
-                if let Some(i) = free {
-                    s.set(i, r);
-                }
-            }
+        if clear_ovf {
+            s.set_ovf(false);
         }
-        s.set_ovf(false);
     }
 
     /// May this CPU hold translations of `root`?

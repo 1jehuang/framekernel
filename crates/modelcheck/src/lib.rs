@@ -15,3 +15,6 @@ pub mod shuttle_world;
 pub mod kernel_futex;
 
 extern crate alloc;
+
+/// `tlb_protocol` names the Verus-proved prune plan as `crate::rootset_plan`.
+pub use hal::rootset_plan;
