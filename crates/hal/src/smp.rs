@@ -8,6 +8,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 /// Number of CPUs online (starts at 1 for the BSP).
 static ONLINE_CPUS: AtomicU32 = AtomicU32::new(1);
 
+/// Next CPU index to hand out (BSP is 0). Claimed with one `fetch_add` so
+/// two APs can never share an index, even when a timed-out AP checks in late
+/// while the next one is starting (a plain load of `ONLINE_CPUS` could race).
+static NEXT_INDEX: AtomicU32 = AtomicU32::new(1);
+
 /// Return the count of currently online CPUs.
 pub fn online_cpu_count() -> u32 {
     ONLINE_CPUS.load(Ordering::Acquire)
@@ -129,10 +134,18 @@ mod imp {
             crate::lapic::enable_x2apic();
         }
         crate::lapic::software_enable(base, 0xFF);
-        let index = ONLINE_CPUS.load(Ordering::Acquire) as usize;
+        let index = NEXT_INDEX.fetch_add(1, Ordering::AcqRel) as usize;
+        if index >= crate::percpu::MAX_CPUS {
+            // No per-CPU slot: never check in, never run per-CPU code.
+            loop {
+                // SAFETY: Ring 0 park with interrupts masked; touches no memory.
+                unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
+            }
+        }
         // Online for shootdowns (then full local flush) before checking in.
         crate::tlb::register_cpu(index, base);
-        crate::percpu::init_cpu(index, false);
+        let identified = crate::percpu::init_cpu(index, false);
+        debug_assert!(identified, "index < MAX_CPUS checked above");
         crate::syscall::ap_claim_syscall_stack();
         crate::trap::ap_install_tss(index);
         ONLINE_CPUS.fetch_add(1, Ordering::AcqRel);
@@ -186,7 +199,8 @@ mod imp {
         // context switch on that AP raises #UD. Idempotent with the later
         // call from `syscall::init`.
         crate::xstate::init_cpu(true);
-        crate::percpu::init_cpu(0, true);
+        let identified = crate::percpu::init_cpu(0, true);
+        debug_assert!(identified, "index 0 always has a slot");
         // Kernel GS invariant on the BSP before any AP can send it an NMI.
         crate::syscall::x86_64::install_entry_cpu();
         let cr3: u64;

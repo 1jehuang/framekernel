@@ -66,6 +66,8 @@ MUTANTS=(
   "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|if !kept && v != 0 {|if v != 0 {|prune clears a kept (possibly cached) root"
   "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|    plan[free] = Some(r);|    plan[0] = Some(r);|prune overwrites a slot that may hold a kept root"
   "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|        if v == 0 \&\& free == SLOTS {|        if free == SLOTS {|place picks a non-free slot"
+  "crates/hal/verus/cpu_ident.rs|crates/hal/src/cpu_ident.rs|    if index < MAX_CPUS {|    if index <= MAX_CPUS {|CPU MAX_CPUS gets an identity that aliases another CPU"
+  "crates/hal/verus/cpu_ident.rs|crates/hal/src/cpu_ident.rs|    let a = aux as usize;|    let a = (aux / 2) as usize;|decode maps two CPUs to one identity"
   "crates/hal/verus/frame_spec.rs|crates/hal/src/frame_spec.rs|    if quiescent(s, f) {|    if cnt(s.pins, f) == 0 {|frame freed while a PTE or unacked TLB entry still reaches it"
   "crates/hal/verus/iommu_spec.rs|crates/hal/src/iommu_spec.rs|ledger: s.ledger.remove(f), pt: s.pt.remove((d, f))|ledger: s.ledger.remove(f), pt: s.pt|IOMMU unmap revokes the grant but leaves the PTE"
   "crates/hal/verus/kpti_spec.rs|crates/hal/src/kpti_spec.rs|    va % PAGE == 0 \&\& in_span(va, s)|    va % PAGE == 0|KPTI template maps pages outside the allowlist spans"

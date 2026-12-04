@@ -103,7 +103,7 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | Secrets out of tenants | PARTIAL | Kani host-key wipe only | open |
 | 25 unsafe modules with Kani `@proves_module` (acpi, context, cowref, debugreg, dmaguard, dmar, ena, highhalf, iommu, ivrs, lapic, mitigation, mm, nvme, paging, pci, privilege, rng, serial, smp, syscall logic, tlb, trap, uaccess, xstate) | PARTIAL x25 | Kani bounded, production-connected | various |
 | spinlock | PARTIAL | Loom exhaustive on production `SpinLock` (b8618dc) | raccoon |
-| percpu identity asm (RDTSCP/WRMSR) | UNPROVED | audit | koala |
+| percpu identity asm (RDTSCP/WRMSR) | PARTIAL | Verus `cpu_ident` (index in bounds, injective, 2 mutants) + text-pinned asm sites (`identity_asm_contract`); unique AP index claim | koala |
 | boot (UEFI handoff, `ExitBootServices`) | PARTIAL | Verus `boot` in place: `push_plan` (region table in bounds for any count, merges only exact neighbours) + `host_key::next_state` (only `set` fills the slot, one `take` empties it, TAKEN absorbing) + 2 mutants; shell text contract. `ExitBootServices`/memory-map walk in boot-uefi: QEMU boot only | bonehound |
 | hwcap | PROVED | Verus `hwcap2_from_cr4` (any CR4: only bit 1, equals FSGSBASE) + mutant; shell is one `nomem` CR4 read (hardware trusted) | bonehound |
 | rtc | PROVED | Verus `bcd`/`conv`/`decode`/`settled` (any CMOS bytes: exact field decode, 12h hour < 24, year >= 1900) + mutant; shell = out 0x70 (NMI off) / in 0x71 | bonehound |
@@ -117,8 +117,8 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 Shell text contracts above: `python3 scripts/verify-hal-shells.py --mutants` (8 shells, 12 mutants); not yet wired into a gate script.
 
 Count (each module once, refreshed 2026-12-04 after c1ee588, 2e5599a, a4780c2,
-7df6223): **PROVED 9 / PARTIAL 50 / UNPROVED 2** of 61 rows, so 15% fully
-proved and 97% with some machine proof. Next promotions to PROVED,
+7df6223, PC-1): **PROVED 9 / PARTIAL 51 / UNPROVED 1** of 61 rows, so 15% fully
+proved and 98% with some machine proof. Next promotions to PROVED,
 which already have an in-place Verus component: rootset, FA-1, FA-4, IO-2, IO-3,
 KP-1, and pt_core (wyvern).
 
@@ -148,6 +148,7 @@ Kani proofs are **bounded** (`kani::unwind(N)`, small state). Verus proofs are
 | Frame allocator | Partial | `mm_proofs.rs::frame_lifecycle_zeroed_unique_and_tlb_safe` | Arbitrary histories, concurrency (Verus target) |
 | VFS root containment | **Proved (Verus, unbounded)** @a14477e + Kani | Verus `crates/kernel/verus/pathwalk.rs` on production `pathwalk` (25 verified): every walk result stays under the tenant root for any path length and symlink depth, 3 mutants killed. Kani: `prove_normalize_path_contained`, `prove_wired_walk_contained`, `prove_join_stays_under_source`, `prove_tar_component_contained`, `prove_rk_index_entry_hdr_contained` | Mount namespace composition |
 | Quotas | Proved (bounded) + fds charged @f979563 | `quota.rs`: counter, txn (unwind 6), pid ledger (9), obj ledger (6), `prove_reset_releases_all`; FDS ledger: `FdTable` charges every occupied slot (EMFILE/ENFILE), all-or-nothing fork, Kani `prove_fdtable_charge_matches_slots`, `prove_fdtable_inherit_charges_survivors`. Thread pids audit (calf): clone charges before spawn, exit/exec/teardown release via `threads_gone`, leak audit at teardown | Bounded op sequences (not Verus) |
+| Per-CPU identity (RDTSCP / IA32_TSC_AUX) | **Partial**: index logic proved (Verus), asm sites text-pinned only | Verus PC-1 (`cpu_ident`, root `crates/hal/verus/cpu_ident.rs`): `aux_encode` identifies only indices `< MAX_CPUS` and returns the index itself; `aux_decode` is always `< MAX_CPUS` and inverts it (distinct CPUs, distinct identities), 2 mutants. Host test `percpu::ident_tests::identity_asm_contract`: RDTSCP/RDPID/TSC_AUX only in `percpu.rs`, one RDTSCP in `cpu_id` decoded only by `aux_decode`, one WRMSR in `init_cpu` writing the `aux_encode` value after refusal; AP index from a unique `NEXT_INDEX.fetch_add` (was a racy `ONLINE_CPUS.load`, could alias a late AP with the next) with out-of-range APs parked before any per-CPU state; `init_cpu` callers = BSP(0) + AP only (mutant: racy load -> FAIL) | Hardware semantics of RDTSCP/WRMSR trusted; text-level asm check; late AP shares the boot mailbox stack slot (pre-existing, separate) |
 | Core scheduling (no cross-tenant SMT) | Proved (Verus, unbounded) @c1ee588 + Kani @12abb5a | Verus `crates/hal/verus/coresched.rs` on production `hal::coresched` (`lemma_every_execution`, `lemma_dispatch_every_path`, 6 mutants); Kani `hal::percpu::prove_core_sched_no_cross_tenant_siblings` (2 SMT siblings, any 8-step claim/release/switch interleaving through production `core_claim`/`core_release`, tenants 1..3) + `prove_core_claim_admits_only_owner` (all inputs); QEMU `scripts/run-qemu-smt-coresched.sh` (`-smp 4,cores=2,threads=2`: sibling held off while CPU 0 owns the core, then runs; waits=1, leaked claims=0) | Atomicity of the CAS word is assumed (sequential-interleaving model); AWS metal SMT run pending |
 | Cross-tenant barriers (IBPB/VERW) | Proved (decision) + structural every-path @12abb5a | `mitigation.rs::prove_cross_tenant_barrier`; `scripts/verify-ring3-gate.py`: every Ring 3 entry (`run_user`) and return-path CR3 switch (syscall `cr3`, `load_next_image`) goes through `percpu::ring3_gate` -> `enter_tenant`, kernel never calls raw barriers (mutant: drop gate in `load_next_image` -> FAIL). Fixed bypasses: AP `ap_dispatch` resume and control-plane `/exec` entered Ring 3 unfenced | Superseded @c1ee588: every-path is now type-level (`Gated` token, compile_fail doc-tests); kernel-mode `switch_pml4` from kernel/src still raw |
 | Fork CSPRNG reseed | Proved (bounded) + every-path by type @12abb5a | `proofs.rs::prove_fork_rng_reseed_advances_epoch_and_diverges`, `prove_rng_fork_and_thaw_reseed` (unwind 6); `SandboxRng` is not `Clone`, fields private, copies only via reseeding `fork()` / `FrozenRng::thaw()` (snapshot); construction rules checked by `scripts/verify-ring3-gate.py` | Fresh `from_hardware` children rely on RDRAND quality |
@@ -184,7 +185,7 @@ lib, syscall asm, kstack, memtype, hwcap, pagebuf, rtc. Not covered by either
 list yet: boot (UNPROVED). spinlock is Loom-checked (modelcheck); `proofs` is
 test-only. percpu: Kani on the
 core-scheduling word transitions (`core_claim`/`core_release`); its RDTSCP/WRMSR
-identity asm is not proved.
+identity is covered by the PC-1 row above.
 
 ### Next proof targets
 

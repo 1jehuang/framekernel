@@ -44,7 +44,7 @@ pub fn cpu_id() -> usize {
             core::arch::asm!("rdtscp", out("eax") _, out("edx") _, out("ecx") aux,
                 options(nomem, nostack, preserves_flags));
         }
-        return (aux as usize).min(MAX_CPUS - 1);
+        return crate::cpu_ident::aux_decode(aux);
     }
     crate::tlb::current_index().min(MAX_CPUS - 1)
 }
@@ -54,8 +54,16 @@ pub fn online() -> usize {
     crate::smp::online_cpu_count() as usize
 }
 
+const _: () = assert!(crate::cpu_ident::MAX_CPUS == MAX_CPUS);
+
 /// Program the calling CPU's identity. Call once per CPU at bring-up.
-pub fn init_cpu(index: usize, bsp: bool) {
+/// `false`: `index` has no per-CPU slot (no identity was programmed); the
+/// caller must park the CPU before it touches any per-CPU state.
+#[must_use]
+pub fn init_cpu(index: usize, bsp: bool) -> bool {
+    let Some(aux) = crate::cpu_ident::aux_encode(index) else {
+        return false;
+    };
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         if bsp {
@@ -67,16 +75,15 @@ pub fn init_cpu(index: usize, bsp: bool) {
             // SAFETY: Ring 0; IA32_TSC_AUX exists when RDTSCP is supported and
             // accepts any 32-bit value.
             unsafe {
-                core::arch::asm!("wrmsr", in("ecx") 0xC000_0103u32, in("eax") index as u32,
+                core::arch::asm!("wrmsr", in("ecx") 0xC000_0103u32, in("eax") aux,
                     in("edx") 0u32, options(nomem, nostack, preserves_flags));
             }
         }
     }
-    let _ = bsp;
-    if index < MAX_CPUS {
-        SELF_ID[index].store(cpu_id(), Ordering::Release);
-        CORE_KEY[index].store(physical_core_key(), Ordering::Release);
-    }
+    let _ = (bsp, aux);
+    SELF_ID[index].store(cpu_id(), Ordering::Release);
+    CORE_KEY[index].store(physical_core_key(), Ordering::Release);
+    true
 }
 
 /// True iff every online CPU reported its own index from `cpu_id()`.
@@ -404,6 +411,10 @@ fn gate_for(cpu: usize, want: u64) -> Gated {
         let mut waited = false;
         while !word_update(w, |x| core_claim(x, want)) {
             waited = true;
+            // Often IF=0 here, and the sibling holding the core may be a
+            // shootdown initiator waiting on this CPU's ack: answer it, or it
+            // gives up and this CPU keeps a stale translation.
+            crate::tlb::service_pending();
             core::hint::spin_loop();
         }
         if waited {
@@ -519,5 +530,169 @@ mod core_sched_tests {
         assert_eq!(free, 0);
         assert_eq!(core_owner(core_claim(free, 6).unwrap()), 6);
         assert_eq!(core_claim(0, NO_TENANT), None);
+    }
+}
+
+/// PC-1 asm contract: the parts of the per-CPU identity Verus cannot see
+/// (`cpu_ident` proves the encode/decode logic).
+#[cfg(test)]
+mod ident_tests {
+    fn src(p: &str) -> String {
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/").to_owned() + p)
+            .unwrap()
+    }
+
+    /// Every hal source file, with its name relative to `src/`.
+    fn all() -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let name = p
+                        .strip_prefix(concat!(env!("CARGO_MANIFEST_DIR"), "/src/"))
+                        .unwrap();
+                    out.push((
+                        name.display().to_string(),
+                        std::fs::read_to_string(&p).unwrap(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Body of the first `fn name(` item in `s` (brace matched).
+    fn body<'a>(s: &'a str, name: &str) -> &'a str {
+        let at = s
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name}"));
+        let open = at + s[at..].find('{').unwrap();
+        let mut depth = 0;
+        for (i, c) in s[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &s[open..open + i + 1];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced fn {name}")
+    }
+
+    /// Code only: drop `//` comments so prose cannot satisfy or trip a check.
+    fn code(s: &str) -> String {
+        s.lines()
+            .map(|l| l.split("//").next().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn identity_asm_contract() {
+        let lower = |s: &str| code(s).to_ascii_lowercase();
+        // RDTSCP / RDPID (both read TSC_AUX) and IA32_TSC_AUX writes appear
+        // only in percpu.rs.
+        for (name, s) in all() {
+            if name == "percpu.rs" {
+                continue;
+            }
+            let c = lower(&s);
+            for bad in ["\"rdtscp", "rdpid", "0xc000_0103", "0xc0000103"] {
+                assert!(
+                    !c.contains(bad),
+                    "{name}: TSC_AUX access `{bad}` outside percpu.rs"
+                );
+            }
+        }
+        let full = src("percpu.rs");
+        // Production code only (this test module names the patterns too).
+        let p = full[..full.find("mod ident_tests").unwrap()].to_owned();
+        let c = lower(&p);
+        assert_eq!(c.matches("\"rdtscp\"").count(), 1, "exactly one RDTSCP");
+        assert_eq!(
+            c.matches("0xc000_0103").count(),
+            1,
+            "exactly one TSC_AUX write"
+        );
+        assert!(!c.contains("rdpid"));
+        // RDTSCP sits in cpu_id and is decoded only by the proved aux_decode.
+        let id = code(body(&p, "cpu_id"));
+        assert!(id.contains("\"rdtscp\""), "RDTSCP moved out of cpu_id");
+        assert!(
+            id.contains("return crate::cpu_ident::aux_decode(aux);"),
+            "cpu_id must decode via aux_decode"
+        );
+        assert_eq!(
+            id.matches("aux").count(),
+            4,
+            "aux used other than decl + out(ecx) + aux_decode(aux)"
+        );
+        // The WRMSR sits in init_cpu, writes the aux_encode value, and only
+        // after aux_encode accepted the index (refusal returns first).
+        let init = code(body(&p, "init_cpu"));
+        let enc = init
+            .find("let Some(aux) = crate::cpu_ident::aux_encode(index) else {")
+            .expect("encode");
+        let refuse = init.find("return false;").expect("refusal");
+        let wr = init.find("\"wrmsr\"").expect("wrmsr in init_cpu");
+        assert!(enc < refuse && refuse < wr, "WRMSR before the slot check");
+        assert!(
+            init[wr..].contains("in(\"eax\") aux,") && init[wr..].contains("in(\"edx\") 0u32"),
+            "TSC_AUX must be written with exactly the encoded index"
+        );
+        assert_eq!(init.matches("SELF_ID[index]").count(), 1);
+        // Index assignment: one unique fetch_add per AP, refused APs park
+        // before any per-CPU state, the BSP takes 0, nobody else calls init_cpu.
+        let smp = code(&src("smp.rs"));
+        let ap = body(&smp, "ap_entry64");
+        let claim = ap
+            .find("let index = NEXT_INDEX.fetch_add(1, Ordering::AcqRel) as usize;")
+            .expect("unique claim");
+        let park = ap
+            .find("if index >= crate::percpu::MAX_CPUS {")
+            .expect("bound check");
+        let reg = ap
+            .find("crate::tlb::register_cpu(index, base);")
+            .expect("register");
+        let ini = ap
+            .find("crate::percpu::init_cpu(index, false)")
+            .expect("init");
+        assert!(claim < park && park < reg && reg < ini);
+        assert!(
+            !ap.contains("ONLINE_CPUS.load"),
+            "index must not come from a racy load"
+        );
+        assert_eq!(
+            smp.matches("NEXT_INDEX.").count(),
+            1,
+            "NEXT_INDEX only claimed, never reset"
+        );
+        let calls: Vec<_> = all()
+            .into_iter()
+            .flat_map(|(n, s)| {
+                let s = s.split("mod ident_tests").next().unwrap().to_owned();
+                code(&s)
+                    .matches("percpu::init_cpu(")
+                    .map(move |_| n.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            ["smp.rs", "smp.rs"],
+            "init_cpu callers: AP + BSP only"
+        );
+        assert!(smp.contains("crate::percpu::init_cpu(0, true)"));
     }
 }
