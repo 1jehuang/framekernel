@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Verus gate: verify every production module that carries Verus specs.
+#
+# Run on the mem64 cloud runner, never the laptop:
+#   scripts/cloud-qemu.sh --mem64 scripts/verify-verus.sh
+# (works in the stock rk-arch image: Verus and its pinned toolchain are
+# downloaded once into $VERUS_CACHE, /srv/rk/verus on the runner).
+#
+# What is verified: crate roots crates/*/verus/*.rs. Each root may only pull
+# production files in by `#[path = "../src/..."] mod x;` (checked below), so
+# Verus checks the exact code rustc compiles into the kernel, never a copy.
+# Production files attach specs with `cfg_attr(verus_keep_ghost, verus_spec(..))`
+# and `verus! {}` blocks under `cfg(verus_keep_ghost)`: a normal build sees
+# plain Rust and has no Verus dependency.
+#
+# Each root then has mutants (MUTANTS below) that must FAIL verification, so
+# a vacuous spec or a no-op proof cannot pass the gate.
+#
+# Toolchain pin (update all three together; see docs/PROOF-COVERAGE.md):
+VERUS_VERSION=0.2026.11.29.f823b28
+VERUS_SHA256=1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16
+VERUS_RUST=1.100.0   # version.json "toolchain" of that release
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+if [[ -w /srv/rk ]]; then def_cache=/srv/rk/verus; else def_cache="$HOME/.cache/rk-verus"; fi
+CACHE="${VERUS_CACHE:-$def_cache}"
+VDIR="$CACHE/$VERUS_VERSION"
+export RUSTUP_HOME="${VERUS_RUSTUP_HOME:-$CACHE/rustup}"
+export CARGO_HOME="${VERUS_CARGO_HOME:-$CACHE/cargo}"
+mkdir -p "$CACHE"
+
+if [[ ! -x "$VDIR/verus-x86-linux/verus" ]]; then
+  echo "[verus] installing $VERUS_VERSION into $VDIR"
+  tmp=$(mktemp -d "$CACHE/dl.XXXXXX")
+  url="https://github.com/verus-lang/verus/releases/download/release/$VERUS_VERSION/verus-$VERUS_VERSION-x86-linux.zip"
+  curl -fsSL --retry 3 -o "$tmp/v.zip" "$url"
+  echo "$VERUS_SHA256  $tmp/v.zip" | sha256sum -c - >/dev/null || { echo "[verus] sha256 mismatch for $url" >&2; exit 2; }
+  (cd "$tmp" && python3 -c 'import zipfile,sys; zipfile.ZipFile("v.zip").extractall(".")')
+  chmod +x "$tmp"/verus-x86-linux/{verus,rust_verify,z3,cargo-verus}
+  rm -f "$tmp/v.zip"
+  mv "$tmp" "$VDIR"
+fi
+if [[ ! -x "$RUSTUP_HOME/toolchains/$VERUS_RUST-x86_64-unknown-linux-gnu/bin/rustc" ]]; then
+  if [[ ! -x "$CARGO_HOME/bin/rustup" ]] && ! command -v rustup >/dev/null; then
+    curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none >/dev/null
+  fi
+  RUSTUP="$(command -v rustup || echo "$CARGO_HOME/bin/rustup")"
+  "$RUSTUP" toolchain install "$VERUS_RUST" --profile minimal >/dev/null
+fi
+VERUS="$VDIR/verus-x86-linux/verus"
+"$VERUS" --version 2>&1 | grep -E 'Version|Toolchain' | sed 's/^/[verus] /'
+echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
+
+# Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
+MUTANTS=(
+  "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|if !kept && v != 0 {|if v != 0 {|prune clears a kept (possibly cached) root"
+  "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|    plan[free] = Some(r);|    plan[0] = Some(r);|prune overwrites a slot that may hold a kept root"
+  "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|        if v == 0 \&\& free == SLOTS {|        if free == SLOTS {|place picks a non-free slot"
+)
+
+fail=0
+check_root() {
+  local r=$1
+  # Only production modules by path; no item definitions in the root.
+  if grep -vE '^\s*(//|#!\[|#\[path = "\.\./src/[^"]+"\]$|pub mod [a-z_0-9]+;$|mod [a-z_0-9]+;$|fn main\(\) \{\}$|$)' "$r" | grep -q .; then
+    echo "[verus] FAIL $r: roots may only include production files by #[path] (no copies)" >&2
+    grep -nvE '^\s*(//|#!\[|#\[path = "\.\./src/[^"]+"\]$|pub mod [a-z_0-9]+;$|mod [a-z_0-9]+;$|fn main\(\) \{\}$|$)' "$r" >&2
+    return 1
+  fi
+}
+
+shopt -s nullglob
+roots=(crates/*/verus/*.rs)
+[[ ${#roots[@]} -gt 0 ]] || { echo "[verus] no crate roots" >&2; exit 1; }
+for r in "${roots[@]}"; do
+  check_root "$r" || { fail=1; continue; }
+  t0=$(date +%s)
+  if out=$("$VERUS" --triggers-mode silent "$r" 2>&1); then
+    echo "[verus] PASS $r ($(grep -o 'verification results:: .*' <<<"$out")) $(( $(date +%s) - t0 ))s"
+  else
+    echo "$out" | tail -40
+    echo "[verus] FAIL $r" >&2; fail=1
+  fi
+done
+
+# Mutants run on a scratch copy of the tree (same relative layout).
+for m in "${MUTANTS[@]}"; do
+  IFS='|' read -r r f old new what <<<"$m"
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/$(dirname "$r")" "$tmp/$(dirname "$f")"
+  cp "$r" "$tmp/$r"; cp "$f" "$tmp/$f"
+  if ! OLD="$old" NEW="$new" python3 - "$tmp/$f" <<'EOF'
+import os, sys
+p = sys.argv[1]; s = open(p).read(); o = os.environ["OLD"].replace("\\&", "&"); n = os.environ["NEW"].replace("\\&", "&")
+if s.count(o) != 1:
+    sys.exit(1)
+open(p, "w").write(s.replace(o, n))
+EOF
+  then
+    echo "[verus] FAIL mutant '$what': pattern not found exactly once in $f (update MUTANTS)" >&2; fail=1
+  elif "$VERUS" --triggers-mode silent "$tmp/$r" >/dev/null 2>&1; then
+    echo "[verus] FAIL mutant survived: $what ($f)" >&2; fail=1
+  else
+    echo "[verus] killed mutant: $what"
+  fi
+  rm -rf "$tmp"
+done
+[[ $fail == 0 ]] && echo "[verus] OK" || { echo "[verus] FAILED" >&2; exit 1; }
