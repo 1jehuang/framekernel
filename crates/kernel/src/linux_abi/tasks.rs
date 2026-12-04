@@ -644,8 +644,9 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
         // Not tenant CPU usage.
         let t0 = hal::rng::rdtsc();
         s.unlocked(|| {
-            let left = deadline.map_or(u64::MAX, |d| d.saturating_sub(now_ns()));
-            if left <= IDLE_SPIN_NS || !hal::trap::idle_until_interrupt() {
+            let left = deadline.map(|d| d.saturating_sub(now_ns()));
+            // Tickless (K-d): no deadline arms no timer, else a one-shot.
+            if left.is_some_and(|l| l <= IDLE_SPIN_NS) || !hal::trap::idle_until_deadline(left) {
                 // IF=0 here: answer AP shootdowns (an exiting AP task's
                 // teardown) or they time out and leak the freed frames.
                 hal::tlb::service_pending();

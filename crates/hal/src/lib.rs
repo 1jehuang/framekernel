@@ -107,6 +107,7 @@ pub mod spinlock;
 pub mod sync;
 pub mod syscall;
 pub mod syscall_msr;
+pub mod idle_timer;
 pub mod tlb;
 pub mod tlb_plan;
 pub mod tlb_ack;

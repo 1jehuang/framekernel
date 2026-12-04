@@ -83,6 +83,8 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("echo") => return echo_child(),
         Some("hog") => hog(),
+        // K-d: an idle tenant (one task asleep 2 s, nothing else runnable).
+        Some("idle") => return std::thread::sleep(std::time::Duration::from_secs(2)),
         _ => {}
     }
     let exe = &args[0];

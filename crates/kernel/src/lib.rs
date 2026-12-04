@@ -2214,6 +2214,39 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         linux_abi::user_overlap(false)
                     );
                 }
+                // K-d tickless idle: a tenant asleep for 2 s with nothing
+                // else runnable. The BSP masks its timer or arms one one-shot
+                // per deadline (Verus `idle_timer_plan`) instead of the 4 ms
+                // periodic tick (~500 IRQs over 2 s).
+                if cproc.vfs.read_file("/", "/bin/sched_probe").is_ok() {
+                    let (irq0, ap0) = (hal::trap::bsp_timer_irqs(), hal::trap::ap_ticks());
+                    let (k0, m0, o0) = hal::trap::idle_arms();
+                    let t0 = crate::clock::tsc_to_ns(hal::rng::rdtsc());
+                    let (_, status) = run_build_fixture(
+                        cproc.vfs.fork(),
+                        117,
+                        "/bin/sched_probe",
+                        &["/bin/sched_probe", "idle"],
+                    );
+                    let ms = (crate::clock::tsc_to_ns(hal::rng::rdtsc()) - t0) / 1_000_000;
+                    let irqs = hal::trap::bsp_timer_irqs() - irq0;
+                    let ap = hal::trap::ap_ticks() - ap0;
+                    let (k1, m1, o1) = hal::trap::idle_arms();
+                    kprintln!(
+                        "[rust-kernel] K-d tickless idle: bsp_timer_irqs={irqs} ap_ticks={ap} over {ms} ms (periodic tick: ~{}), idle halts masked={} one_shot={} periodic_kept={} (status={status})",
+                        ms / 4,
+                        m1 - m0,
+                        o1 - o0,
+                        k1 - k0
+                    );
+                    assert_eq!(status, 0, "K-d idle probe failed");
+                    assert!(ms >= 2000, "idle probe slept only {ms} ms");
+                    assert_eq!(k1, k0, "idle kept the periodic tick (LAPIC not calibrated)");
+                    assert!(
+                        (irqs + ap) * 10 < ms / 4,
+                        "K-d: {irqs}+{ap} timer IRQs over {ms} ms idle is periodic work"
+                    );
+                }
                 // cgroup v2 cpu.stat / cpu.weight / cgroup.procs / threads,
                 // the same binary build-rustc-rootfs.sh runs on host Linux.
                 if cproc.vfs.read_file("/", "/bin/cgroup_golden").is_ok() {

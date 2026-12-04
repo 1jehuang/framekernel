@@ -79,7 +79,8 @@ for marker in \
   'scripted acceptance 42-realloc passed' \
   'scripted acceptance 44-timed-waits-linux passed' \
   'scripted acceptance 45-lld-wrap passed' \
-  'scheduler acceptance: pingpong/hog/futex passed'; do
+  'scheduler acceptance: pingpong/hog/futex passed' \
+  'K-d tickless idle: bsp_timer_irqs='; do
   if ! grep -Fq "$marker" "$SERIAL_LOG"; then
     echo "Missing mandatory acceptance marker: $marker" >&2
     exit 1

@@ -549,7 +549,7 @@ pub(crate) mod x86_64 {
     const LAPIC_SPURIOUS_VECTOR: u8 = 0xFF;
 
     static BREAKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
-    static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
     /// LAPIC ticks taken on APs (their per-CPU preempt timers) since boot.
     pub(super) static AP_TICKS: AtomicU64 = AtomicU64::new(0);
     pub(super) static LAPIC_BASE: AtomicU64 = AtomicU64::new(0xFEE0_0000);
@@ -1844,14 +1844,86 @@ pub(crate) mod x86_64 {
         crate::lapic::write(lapic_addr, 0x350, lint0 | (1 << 16));
     }
 
+    /// BSP periodic preempt tick count, restored after a tickless idle halt.
+    pub(super) static BSP_PERIOD: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+    /// LAPIC timer counts (divide 16) per millisecond; 0 until calibrated.
+    pub(super) static LAPIC_PER_MS: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(0);
+    /// BSP idle halts by armed timer kind: [kept periodic, masked, one-shot].
+    pub(super) static IDLE_ARMS: [core::sync::atomic::AtomicU64; 3] =
+        [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+
+    /// Count LAPIC timer decrements (divide 16, masked one-shot) over 1 ms
+    /// of TSC time. Runs once, on the first `start_preempt_timer`.
+    fn calibrate_lapic(lapic_addr: u64) {
+        use crate::lapic;
+        if LAPIC_PER_MS.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        let hz = crate::rng::tsc_hz().0;
+        if hz < 1_000_000 {
+            return; // stays uncalibrated: idle keeps the periodic tick
+        }
+        lapic::write(lapic_addr, 0x320, (1 << 16) | (LAPIC_TIMER_VECTOR as u32));
+        lapic::write(lapic_addr, 0x380, u32::MAX);
+        let t0 = crate::rng::rdtsc();
+        while crate::rng::rdtsc().wrapping_sub(t0) < hz / 1000 {
+            core::hint::spin_loop();
+        }
+        let n = u32::MAX - lapic::read(lapic_addr, 0x390);
+        lapic::write(lapic_addr, 0x380, 0);
+        LAPIC_PER_MS.store(n, Ordering::Relaxed);
+    }
+
+    /// BSP idle halt with the timer `idle_timer_plan` chooses for `left_ns`,
+    /// then the periodic preempt tick restored. `false`: the BSP tick is not
+    /// armed on this CPU (caller falls back to `idle_until_interrupt`).
+    pub(super) fn idle_until_deadline(left_ns: Option<u64>) -> bool {
+        use crate::idle_timer::{IdleTimer, idle_timer_plan};
+        let base = LAPIC_BASE.load(Ordering::Relaxed);
+        let armed = TIMER_ARMED.load(Ordering::Acquire);
+        if armed == 0 || apic_id(base) + 1 != armed {
+            return false;
+        }
+        let period = BSP_PERIOD.load(Ordering::Relaxed);
+        let plan = idle_timer_plan(left_ns, LAPIC_PER_MS.load(Ordering::Relaxed));
+        let kind = match plan {
+            IdleTimer::Keep => 0,
+            IdleTimer::Off => {
+                crate::lapic::write(base, 0x320, 1 << 16);
+                crate::lapic::write(base, 0x380, 0);
+                1
+            }
+            IdleTimer::OneShot(c) => {
+                crate::lapic::write(base, 0x320, LAPIC_TIMER_VECTOR as u32);
+                crate::lapic::write(base, 0x380, c);
+                2
+            }
+        };
+        IDLE_ARMS[kind].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: as `idle_until_interrupt`: the Ring 0 timer/IPI/device
+        // paths ack and return, `sti; hlt` is atomic w.r.t. the interrupt
+        // window and `cli` restores the caller's IF=0.
+        unsafe { core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+        if kind != 0 {
+            // Back to the periodic preempt tick before any task runs.
+            crate::lapic::write(base, 0x320, (1 << 17) | (LAPIC_TIMER_VECTOR as u32));
+            crate::lapic::write(base, 0x380, period);
+        }
+        true
+    }
+
     pub fn start_preempt_timer(lapic_addr: u64, initial_count: u32) {
         LAPIC_BASE.store(lapic_addr, Ordering::Relaxed);
-        TIMER_ARMED.store(apic_id(lapic_addr) + 1, Ordering::Release);
         crate::lapic::detect();
         use crate::lapic;
         disable_legacy_pic(lapic_addr);
         lapic::write(lapic_addr, 0xF0, 0x100 | (LAPIC_SPURIOUS_VECTOR as u32));
         lapic::write(lapic_addr, 0x3E0, 0x3);
+        calibrate_lapic(lapic_addr);
+        BSP_PERIOD.store(initial_count, Ordering::Relaxed);
+        TIMER_ARMED.store(apic_id(lapic_addr) + 1, Ordering::Release);
         lapic::write(lapic_addr, 0x320, (1 << 17) | (LAPIC_TIMER_VECTOR as u32));
         lapic::write(lapic_addr, 0x380, initial_count);
     }
@@ -2116,6 +2188,40 @@ pub fn idle_until_interrupt() -> bool {
     }
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     false
+}
+
+/// Tickless idle (K-d): halt this CPU until an interrupt with the LAPIC
+/// timer armed by Verus-proved `idle_timer::idle_timer_plan`: masked when
+/// nothing is due (`left_ns == None`), one-shot at or before the deadline
+/// otherwise; the periodic preempt tick is restored on wake. Falls back to
+/// `idle_until_interrupt` off the BSP tick. `false`: did not halt.
+pub fn idle_until_deadline(left_ns: Option<u64>) -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    if x86_64::idle_until_deadline(left_ns) {
+        return true;
+    }
+    let _ = left_ns;
+    idle_until_interrupt()
+}
+
+/// BSP idle halts by timer armed: (periodic kept, masked, one-shot).
+pub fn idle_arms() -> (u64, u64, u64) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        let a = &x86_64::IDLE_ARMS;
+        return (a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed));
+    }
+    #[allow(unreachable_code)]
+    (0, 0, 0)
+}
+
+/// BSP LAPIC timer interrupts since boot (periodic + idle one-shots).
+pub fn bsp_timer_irqs() -> u64 {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::TIMER_TICKS.load(core::sync::atomic::Ordering::SeqCst);
+    #[allow(unreachable_code)]
+    0
 }
 
 /// Device MSI/MSI-X deliveries on `DEVICE_IRQ_VECTOR` since boot.
