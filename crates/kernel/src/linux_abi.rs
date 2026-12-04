@@ -1782,7 +1782,7 @@ impl ProcessContext {
             }
         }
         // Live shared mappings may hold newer bytes under any name.
-        if !shm_file::all_in(&self.vfs).is_empty() {
+        if shm_file::any_in(&self.vfs) {
             return None;
         }
         self.vfs.stat_node(&self.cwd, path)
@@ -5217,7 +5217,11 @@ impl ProcessContext {
     /// ordinary inode, use [`Self::fstat_file_slow`]. Byte-identical to the
     /// slow path (`fstat_fast_matches_slow`).
     fn fstat_file_fast(&self, path: &str, st: &mut [u8; 144]) -> bool {
-        let Some(v) = path.starts_with('/').then(|| self.stat_fast(path)).flatten() else {
+        let Some(v) = path
+            .starts_with('/')
+            .then(|| self.stat_fast(path))
+            .flatten()
+        else {
             return false;
         };
         st[0..8].copy_from_slice(&1u64.to_le_bytes());
@@ -5231,7 +5235,7 @@ impl ProcessContext {
     }
 
     fn fstat_file_slow(&self, path: &str, st: &mut [u8; 144]) {
-                let pmode = self.proc_self_mode(path);
+        let pmode = self.proc_self_mode(path);
         let is_dir = self.vfs.is_dir("/", path) || pmode == Some(0o040500);
         let len = if is_dir {
             4096i64

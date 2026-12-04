@@ -57,13 +57,38 @@ pub(crate) fn all_in(vfs: &CowVfs) -> Vec<Arc<ShmObject>> {
     if LIVE.load(Ordering::Relaxed) == 0 {
         return Vec::new();
     }
-    let ns = vfs.ns_id();
-    REG.lock()
-        .iter()
-        .filter(|((n, _), _)| *n == ns)
+    let reg = REG.lock();
+    ns_entries(&reg, vfs.ns_id())
         .filter_map(|(_, w)| w.upgrade())
         .collect()
 }
+
+/// Does `vfs`'s namespace have a live shared file mapping? (stat/fstat
+/// fast-path guard: no allocation, and other tenants' mappings neither
+/// cost anything nor disable this tenant's fast path.)
+pub(crate) fn any_in(vfs: &CowVfs) -> bool {
+    if LIVE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let reg = REG.lock();
+    ns_entries(&reg, vfs.ns_id()).any(|(_, w)| w.strong_count() > 0)
+}
+
+/// `ns`'s entries only: a key range, O(log n + own entries), never a scan
+/// of other tenants' objects (K-a: cost independent of tenant count).
+fn ns_entries(
+    reg: &BTreeMap<(usize, String), Weak<ShmObject>>,
+    ns: usize,
+) -> impl Iterator<Item = (&(usize, String), &Weak<ShmObject>)> {
+    let r = reg.range((ns, String::new())..);
+    r.take_while(move |((n, _), _)| *n == ns).inspect(|_| {
+        #[cfg(test)]
+        EXAMINED.fetch_add(1, Ordering::Relaxed);
+    })
+}
+
+#[cfg(test)]
+static EXAMINED: AtomicUsize = AtomicUsize::new(0);
 
 /// The object of file `key`, created if none is live. `None` if `key` is
 /// not an open regular file handle.
@@ -181,6 +206,7 @@ mod tests {
         let other = v.fork();
         assert!(lookup(&other, &key).is_none());
         assert_eq!(all_in(&v).len(), 1);
+        assert!(any_in(&v) && !any_in(&other));
         // The object keeps the inode open after the fd closes; a rename
         // while mapped still names the same file.
         drop(tok);
@@ -189,6 +215,30 @@ mod tests {
         assert!(get_or_create(&v, "/tmp/n").is_none());
         drop(o);
         assert!(lookup(&v, &key).is_none());
+    }
+
+    /// K-a cost: a namespace's lookup visits only its own entries, however
+    /// many shared mappings other tenants hold.
+    #[test]
+    fn all_in_cost_independent_of_other_tenants() {
+        let mut a = CowVfs::new(1 << 20);
+        a.write_file("/", "/tmp/m", b"x").unwrap();
+        let (ka, _ta) = a.open_handle("/tmp/m").unwrap();
+        let _oa = get_or_create(&a, &ka).unwrap();
+        let mut held = Vec::new();
+        for i in 0..32 {
+            let mut b = CowVfs::new(1 << 20);
+            let name = alloc::format!("/tmp/b{i}");
+            b.write_file("/", &name, b"y").unwrap();
+            let (kb, tb) = b.open_handle(&name).unwrap();
+            held.push((get_or_create(&b, &kb).unwrap(), tb, b));
+        }
+        let e0 = EXAMINED.load(Ordering::Relaxed);
+        assert_eq!(all_in(&a).len(), 1);
+        assert!(any_in(&a));
+        // Tests run in parallel and may bump the counter too; a scan of the
+        // 32 foreign entries would add >= 32 per call.
+        assert!(EXAMINED.load(Ordering::Relaxed) - e0 < 32);
     }
 
     #[test]
