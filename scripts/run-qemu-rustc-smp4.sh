@@ -12,4 +12,11 @@ if [[ -z "$ticks" || "$ticks" -eq 0 ]]; then
   echo "FAIL: no AP preempt ticks under -smp 4 (ap_ticks=${ticks:-missing})" >&2
   exit 1
 fi
-echo "PASS: rustc acceptance under -smp 4, AP preempt ticks=$ticks"
+# SMP4: the probe's hog and ping-pong processes must have been current on
+# two CPUs at the same time (not merely time-sliced on one).
+overlap=$(sed -nE 's/.* overlap=([0-9]+).*/\1/p' <<<"$line")
+if [[ -z "$overlap" || "$overlap" -lt 2 ]]; then
+  echo "FAIL: user processes never overlapped on 2 CPUs (overlap=${overlap:-missing})" >&2
+  exit 1
+fi
+echo "PASS: rustc acceptance under -smp 4, AP preempt ticks=$ticks overlap=$overlap"

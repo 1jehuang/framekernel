@@ -2174,6 +2174,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 hal::syscall::set_preempt_hook(Some(linux_abi::preempt_hook));
                 hal::trap::start_preempt_timer(hal::trap::lapic_base(), 250_000);
                 if cproc.vfs.read_file("/", "/bin/sched_probe").is_ok() {
+                    linux_abi::user_overlap(true);
                     let (probe, status) = run_build_fixture(
                         cproc.vfs.fork(),
                         117,
@@ -2184,8 +2185,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     cproc.vfs = probe.vfs;
                     let (preempts, switches) = linux_abi::sched_counters();
                     kprintln!(
-                        "[rust-kernel] scheduler acceptance: pingpong/hog/futex passed preempts={preempts} switches={switches} ap_ticks={}",
-                        hal::trap::ap_ticks()
+                        "[rust-kernel] scheduler acceptance: pingpong/hog/futex passed preempts={preempts} switches={switches} ap_ticks={} overlap={}",
+                        hal::trap::ap_ticks(),
+                        linux_abi::user_overlap(false)
                     );
                 }
                 // cgroup v2 cpu.stat / cpu.weight / cgroup.procs / threads,

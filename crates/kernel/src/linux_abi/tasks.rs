@@ -429,6 +429,21 @@ fn take_child_event(s: &mut Sched, pid: i64) -> bool {
 fn on_cpu(s: &mut Sched, proc: &ProcessContext) {
     let v = (proc.task.ns, proc.vpid);
     s.running[hal::percpu::cpu_id()] = Some((proc.pid, proc.task.parent, false, v));
+    let n = s.running.iter().flatten().count() as u64;
+    USER_OVERLAP.fetch_max(n, Ordering::Relaxed);
+}
+
+/// Most processes ever current on distinct CPUs at once (SMP4 acceptance:
+/// two runnable processes must really overlap on two CPUs).
+static USER_OVERLAP: AtomicU64 = AtomicU64::new(0);
+
+/// Read and restart the [`USER_OVERLAP`] high-water mark.
+pub(crate) fn user_overlap(reset: bool) -> u64 {
+    if reset {
+        USER_OVERLAP.swap(0, Ordering::Relaxed)
+    } else {
+        USER_OVERLAP.load(Ordering::Relaxed)
+    }
 }
 
 /// `proc` stops being current: adopt any reparenting done meanwhile and post

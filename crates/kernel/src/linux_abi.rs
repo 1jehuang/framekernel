@@ -6172,7 +6172,7 @@ pub(crate) use inet_sys::external_dns;
 pub(crate) use inet_sys::nic_poll_arms;
 use mount_sys::{SYS_MOUNT, SYS_MOUNT_SETATTR, SYS_OPENAT2, SYS_PIVOT_ROOT, SYS_UMOUNT2};
 pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
-pub(crate) use tasks::{idle_spins, idle_wakes};
+pub(crate) use tasks::{idle_spins, idle_wakes, user_overlap};
 pub use tasks::{preempt_hook, sched_counters};
 
 /// The process running on each CPU (SMP: indexed by `hal::percpu::cpu_id`).
