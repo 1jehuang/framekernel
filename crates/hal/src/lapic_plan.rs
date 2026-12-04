@@ -132,3 +132,42 @@ pub fn icr_xapic_high(dest: u32) -> u32 {
     }
     dest << 24
 }
+
+/// Ordered register writes for one IPI: `(target, value)` pairs, the first
+/// `n` of which are performed in order. xAPIC writes ICR high (destination)
+/// strictly before ICR low, whose write triggers delivery; x2APIC issues a
+/// single 64-bit ICR MSR write.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        x2 || dest < 256,
+        base % 0x1000 == 0,
+        base < 0x100_0000_0000u64,
+    ensures
+        x2 ==> r.1 == 1 && r.0[0].0 == Access::Msr(0x830)
+            && r.0[0].1 >> 32 == dest as u64 && r.0[0].1 & 0xffff_ffffu64 == low as u64,
+        !x2 ==> r.1 == 2
+            && r.0[0].0 == Access::Mmio((base + 0x310) as usize) && r.0[0].1 >> 24 == dest as u64
+            && r.0[0].1 & 0x00ff_ffffu64 == 0
+            && r.0[1].0 == Access::Mmio((base + 0x300) as usize) && r.0[1].1 == low as u64,
+))]
+pub fn ipi_plan(x2: bool, base: u64, dest: u32, low: u32) -> ([(Access, u64); 2], usize) {
+    if x2 {
+        let v = icr_x2(dest, low);
+        ([(Access::Msr(0x830), v), (Access::Msr(0x830), v)], 1)
+    } else {
+        let hi = icr_xapic_high(dest);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(hi >> 24u32 == dest ==> (hi as u64) >> 24u64 == dest as u64) by (bit_vector);
+            assert(hi & 0x00ff_ffffu32 == 0u32 ==> (hi as u64) & 0x00ff_ffffu64 == 0u64) by (bit_vector);
+        }
+        (
+            [
+                (Access::Mmio(base as usize + 0x310), hi as u64),
+                (Access::Mmio(base as usize + 0x300), low as u64),
+            ],
+            2,
+        )
+    }
+}

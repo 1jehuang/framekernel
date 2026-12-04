@@ -65,11 +65,13 @@ pub(crate) fn write_with<P: ApicPort>(p: &mut P, x2: bool, base: u64, offset: us
 /// write triggers delivery; x2APIC uses one 64-bit ICR MSR write.
 #[inline]
 pub(crate) fn send_ipi_with<P: ApicPort>(p: &mut P, x2: bool, base: u64, dest: u32, low: u32) {
-    if x2 {
-        p.wrmsr(0x830, plan::icr_x2(dest, low));
-    } else {
-        write_with(p, false, base, 0x310, plan::icr_xapic_high(dest));
-        write_with(p, false, base, 0x300, low);
+    // Order and values proved by Verus in `plan::ipi_plan`.
+    let (ops, n) = plan::ipi_plan(x2, base, dest, low);
+    for &(t, v) in &ops[..n] {
+        match t {
+            Access::Msr(m) => p.wrmsr(m, v),
+            Access::Mmio(a) => p.mmio_write(a, v as u32),
+        }
     }
 }
 
