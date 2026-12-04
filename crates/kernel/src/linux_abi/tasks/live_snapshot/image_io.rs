@@ -506,7 +506,7 @@ fn fds_blob(
                             table.push(0);
                             continue;
                         }
-                        let d = crate::cas::CasDigest::of(&pg);
+                        let d = crate::cas::CasDigest::image_key(&pg);
                         table.push(1);
                         for x in d.0 {
                             table.extend(x.to_le_bytes());
@@ -985,7 +985,7 @@ fn shm_blob(snap: &LiveSnapshot, img: &mut SnapImage) -> Result<(Vec<u8>, Vec<Ve
                     let mut table = Vec::new();
                     let mut n = 0u64;
                     o.for_each_page(|i, pg| {
-                        let d = crate::cas::CasDigest::of(pg);
+                        let d = crate::cas::CasDigest::image_key(pg);
                         table.extend(words(&[i, d.0[0], d.0[1], d.0[2], d.0[3]]));
                         clash |= !crate::snapshot_image::put_body(&mut img.bodies, d, pg);
                         n += 1;
@@ -1607,7 +1607,7 @@ mod tests {
         };
         let mut img = SnapImage::default();
         let pg = [7u8; crate::snapshot_image::PAGE];
-        let d = crate::cas::CasDigest::of(&pg);
+        let d = crate::cas::CasDigest::image_key(&pg);
         img.bodies.insert(d, pg.to_vec());
         for iter in 0..20_000 {
             let len = (next() % 600) as usize;
@@ -1649,7 +1649,7 @@ mod tests {
     fn shm_blob_decodes_and_rejects_forgeries() {
         let mut img = SnapImage::default();
         let pg = [9u8; crate::snapshot_image::PAGE];
-        let d = crate::cas::CasDigest::of(&pg);
+        let d = crate::cas::CasDigest::image_key(&pg);
         img.bodies.insert(d, pg.to_vec());
         img.files.push((String::from("/f"), d));
         img.procs.push(ProcImage {

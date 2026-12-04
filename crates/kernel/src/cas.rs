@@ -104,6 +104,41 @@ impl CasDigest {
         }
         Self(w)
     }
+
+    /// Fast NON-collision-resistant key (~0.3 us per 4 KiB page vs ~14 us
+    /// for software SHA-256): the old 4-lane multiply/rotate mix. Only for
+    /// snapshot-image page body tables, where every key hit is
+    /// byte-compared (`snapshot_image::put_body`) and all bodies belong to
+    /// the one exported workload, so a crafted collision can only fail that
+    /// workload's own export (EIO), never alias bytes. Never use it where a
+    /// digest alone selects content (`SharedCasCache::get`, file identity).
+    pub fn image_key(data: &[u8]) -> Self {
+        const P0: u64 = 0x9e37_79b9_7f4a_7c15;
+        const P1: u64 = 0xbf58_476d_1ce4_e5b9;
+        let mut h: [u64; 4] = [
+            0xcbf2_9ce4_8422_2325,
+            0x8422_2325_cbf2_9ce4,
+            0x1000_0000_01b3_a5c7,
+            0x9e37_79b9_7f4a_7c15,
+        ];
+        let mut words = data.chunks_exact(32);
+        for c in &mut words {
+            let w = |i: usize| u64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap());
+            h[0] = (h[0] ^ w(0)).wrapping_mul(P0).rotate_left(27);
+            h[1] = (h[1] ^ w(1)).wrapping_mul(P1).rotate_left(31);
+            h[2] = (h[2] ^ w(2)).wrapping_mul(P0).rotate_left(29);
+            h[3] = (h[3] ^ w(3)).wrapping_mul(P1).rotate_left(33);
+        }
+        for (i, &b) in words.remainder().iter().enumerate() {
+            h[i & 3] = (h[i & 3] ^ b as u64).wrapping_mul(P0).rotate_left(13);
+        }
+        for (lane, v) in h.iter_mut().enumerate() {
+            *v ^= (data.len() as u64).wrapping_add(lane as u64);
+            *v = v.wrapping_mul(P0);
+            *v ^= *v >> 31;
+        }
+        Self(h)
+    }
 }
 
 /// Host-wide deduplicated read-only CAS page cache.
@@ -204,7 +239,7 @@ impl SharedCasCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -246,40 +281,13 @@ mod tests {
         assert!(cas.get(&d, Reader::Tenant(TenantId(3))).is_some());
     }
 
-    /// The pre-SHA digest (verbatim), kept only to pin the regression.
     fn legacy_digest(data: &[u8]) -> [u64; 4] {
-        const P0: u64 = 0x9e37_79b9_7f4a_7c15;
-        const P1: u64 = 0xbf58_476d_1ce4_e5b9;
-        let mut h = [
-            0xcbf2_9ce4_8422_2325u64,
-            0x8422_2325_cbf2_9ce4,
-            0x1000_0000_01b3_a5c7,
-            0x9e37_79b9_7f4a_7c15,
-        ];
-        let rot = [27, 31, 29, 33];
-        let p = [P0, P1, P0, P1];
-        let mut words = data.chunks_exact(32);
-        for c in &mut words {
-            for l in 0..4 {
-                let w = u64::from_le_bytes(c[l * 8..l * 8 + 8].try_into().unwrap());
-                h[l] = (h[l] ^ w).wrapping_mul(p[l]).rotate_left(rot[l]);
-            }
-        }
-        for (i, &b) in words.remainder().iter().enumerate() {
-            h[i & 3] = (h[i & 3] ^ (b as u64)).wrapping_mul(P0).rotate_left(13);
-        }
-        let len = data.len() as u64;
-        for (lane, v) in h.iter_mut().enumerate() {
-            *v ^= len.wrapping_add(lane as u64);
-            *v = v.wrapping_mul(P0);
-            *v ^= *v >> 31;
-        }
-        h
+        CasDigest::image_key(data).0
     }
 
     /// Two distinct 64-byte inputs with equal legacy digests: block two
     /// cancels block one's lane state (`b' = b ^ s(a) ^ s(a')`).
-    fn legacy_collision() -> ([u8; 64], [u8; 64]) {
+    pub(crate) fn legacy_collision() -> ([u8; 64], [u8; 64]) {
         let one_block = |a: &[u8]| {
             // State after the first block = legacy digest internals; redo it.
             const P0: u64 = 0x9e37_79b9_7f4a_7c15;

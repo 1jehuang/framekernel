@@ -17,6 +17,63 @@ const PAGE: usize = 4096;
 pub struct FileData {
     len: usize,
     pages: Vec<Arc<PageBuf>>,
+    digest: DigestCache,
+}
+
+/// Memoized `FileData::digest` (SHA-256 is ~14 us per 4 KiB page in
+/// software, so an unchanged mapped file is hashed once, not per image
+/// export/import). Every content or length change goes through
+/// `invalidate` (`page_mut`, `reserve_pages`, `set_len`). Racing readers may
+/// both compute and store the same value; a reader trusts the words only
+/// after observing `ok` with Acquire.
+#[derive(Default)]
+struct DigestCache {
+    ok: core::sync::atomic::AtomicBool,
+    w: [core::sync::atomic::AtomicU64; 4],
+}
+
+impl DigestCache {
+    const fn new() -> Self {
+        use core::sync::atomic::{AtomicBool, AtomicU64};
+        Self {
+            ok: AtomicBool::new(false),
+            w: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+        }
+    }
+    fn get(&self) -> Option<crate::cas::CasDigest> {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+        if !self.ok.load(Acquire) {
+            return None;
+        }
+        Some(crate::cas::CasDigest(core::array::from_fn(|i| {
+            self.w[i].load(Relaxed)
+        })))
+    }
+    fn put(&self, d: crate::cas::CasDigest) {
+        use core::sync::atomic::Ordering::{Relaxed, Release};
+        for (a, v) in self.w.iter().zip(d.0) {
+            a.store(v, Relaxed);
+        }
+        self.ok.store(true, Release);
+    }
+    fn invalidate(&mut self) {
+        *self.ok.get_mut() = false;
+    }
+}
+
+impl Clone for DigestCache {
+    fn clone(&self) -> Self {
+        let c = Self::new();
+        if let Some(d) = self.get() {
+            c.put(d);
+        }
+        c
+    }
 }
 
 impl core::fmt::Debug for FileData {
@@ -61,6 +118,7 @@ impl FileData {
         Self {
             len: 0,
             pages: Vec::new(),
+            digest: DigestCache::new(),
         }
     }
 
@@ -128,6 +186,7 @@ impl FileData {
     /// Linux `truncate`: shrink drops pages and zeroes the tail of the last
     /// one; grow reads back as zeros.
     pub fn set_len(&mut self, len: usize) -> Option<()> {
+        self.digest.invalidate();
         if len < self.len {
             self.pages.truncate(len.div_ceil(PAGE));
             if len % PAGE != 0 {
@@ -172,7 +231,6 @@ impl FileData {
         Some(Ok(()))
     }
 
-    /// Frames backing this file (one per page).
     /// Exact content equality, page by page (`cas_admit::same_bytes`).
     /// Dedup and "unchanged" decisions use this, never a digest match.
     pub fn same_content(&self, other: &Self) -> bool {
@@ -187,8 +245,14 @@ impl FileData {
     }
 
     /// Content digest, equal to `CasDigest::of(&self.to_vec())` without the copy.
+    /// Memoized until the next mutation (`DigestCache`).
     pub fn digest(&self) -> crate::cas::CasDigest {
-        crate::cas::CasDigest::of_chunks((0..self.pages.len()).map(|i| self.page(i)))
+        if let Some(d) = self.digest.get() {
+            return d;
+        }
+        let d = crate::cas::CasDigest::of_chunks((0..self.pages.len()).map(|i| self.page(i)));
+        self.digest.put(d);
+        d
     }
 
     /// Contiguous copy (tests and cold whole-file consumers).
@@ -201,6 +265,7 @@ impl FileData {
     }
 
     fn reserve_pages(&mut self, n: usize) -> Option<()> {
+        self.digest.invalidate();
         while self.pages.len() < n {
             self.pages.push(Arc::new(PageBuf::new_zeroed()?));
         }
@@ -208,6 +273,7 @@ impl FileData {
     }
 
     fn page_mut(&mut self, i: usize) -> Option<&mut [u8]> {
+        self.digest.invalidate();
         let slot = self.pages.get_mut(i)?;
         if Arc::get_mut(slot).is_none() {
             *slot = Arc::new(slot.try_clone()?);
@@ -240,6 +306,32 @@ mod tests {
             let f = FileData::from_bytes(&v).unwrap();
             assert_eq!(f.digest(), crate::cas::CasDigest::of(&v));
         }
+    }
+
+    /// The memoized digest tracks every mutation path (write, CoW clone
+    /// then write, truncate, grow, try_for_each_mut).
+    #[test]
+    fn digest_cache_invalidated_by_every_mutation() {
+        let fresh = |f: &FileData| crate::cas::CasDigest::of(&f.to_vec());
+        let mut f = FileData::from_bytes(&[3u8; 9000]).unwrap();
+        assert_eq!(f.digest(), fresh(&f));
+        let g = f.clone();
+        f.write_at(100, b"x").unwrap();
+        assert_eq!(f.digest(), fresh(&f));
+        assert_eq!(g.digest(), fresh(&g));
+        assert_ne!(f.digest(), g.digest());
+        f.set_len(4096).unwrap();
+        assert_eq!(f.digest(), fresh(&f));
+        f.set_len(5000).unwrap();
+        assert_eq!(f.digest(), fresh(&f));
+        let len = f.len();
+        f.try_for_each_mut(0, len, |_, s| {
+            s.fill(7);
+            Ok::<(), ()>(())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(f.digest(), fresh(&f));
     }
 
     #[test]

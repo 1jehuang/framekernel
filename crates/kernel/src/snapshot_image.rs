@@ -239,7 +239,7 @@ impl SnapImage {
         let body = if data.iter().all(|&b| b == 0) {
             PageBody::Zero
         } else {
-            let d = CasDigest::of(data);
+            let d = CasDigest::image_key(data);
             if !put_body(&mut self.bodies, d, data) {
                 return false;
             }
@@ -345,7 +345,7 @@ impl SnapImage {
         for _ in 0..nbodies {
             let d = digest(&mut r)?;
             let data = r.take(PAGE)?;
-            if CasDigest::of(data) != d || bodies.insert(d, data.to_vec()).is_some() {
+            if CasDigest::image_key(data) != d || bodies.insert(d, data.to_vec()).is_some() {
                 return Err(ImageError::BadPage);
             }
         }
@@ -608,6 +608,24 @@ mod tests {
         // One shared file entry; file pages carry no body.
         assert_eq!(back.files.len(), 1);
         assert_eq!(back.body(&back.procs[1].pages[3].1), None);
+    }
+
+    /// Page bodies are keyed by the fast, collidable `image_key`: two
+    /// distinct pages with equal keys are never aliased: export refuses the
+    /// second page (decode rejects duplicate keys, see `decode`).
+    #[test]
+    fn image_key_collision_never_aliases_pages() {
+        let (x, y) = crate::cas::tests::legacy_collision();
+        let (mut px, mut py) = ([0u8; PAGE], [0u8; PAGE]);
+        px[..64].copy_from_slice(&x);
+        py[..64].copy_from_slice(&y);
+        assert_ne!(px, py);
+        assert_eq!(CasDigest::image_key(&px), CasDigest::image_key(&py));
+        let mut img = sample();
+        assert!(img.push_page(0, 0x50_0000, &py));
+        assert!(!img.push_page(0, 0x50_1000, &px), "collision refused");
+        let d = CasDigest::image_key(&py);
+        assert_eq!(img.bodies[&d], py.to_vec());
     }
 
     #[test]
