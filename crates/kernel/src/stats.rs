@@ -270,6 +270,8 @@ static TLB_BASE: AtomicU64 = AtomicU64::new(0);
 /// responder (answers, cycles).
 const TLB_CYC_N: usize = hal::tlb::KINDS * 2 + 2;
 static TLB_CYC_BASE: [AtomicU64; TLB_CYC_N] = [const { AtomicU64::new(0) }; TLB_CYC_N];
+/// `hal::tlb::shootdown_split()` at `reset()`.
+static TLB_SPLIT_BASE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn tlb_cycle_snapshot() -> [u64; TLB_CYC_N] {
     let (k, r) = hal::tlb::cycle_stats();
@@ -301,6 +303,9 @@ pub fn reset() {
     #[cfg(any(target_os = "uefi", target_os = "none"))]
     TLB_BASE.store(hal::tlb::stats().0, Relaxed);
     for (b, v) in TLB_CYC_BASE.iter().zip(tlb_cycle_snapshot()) {
+        b.store(v, Relaxed);
+    }
+    for (b, v) in TLB_SPLIT_BASE.iter().zip(hal::tlb::shootdown_split()) {
         b.store(v, Relaxed);
     }
     let (p, w) = crate::linux_abi::sched_counters();
@@ -421,6 +426,21 @@ pub fn report(tag: &str, total: u64) {
         rc,
         rc.checked_div(rn).unwrap_or(0)
     );
+    // Acked remote rounds split by phase (responder rdtsc stamp): lock wait +
+    // local flush, IPI send to last responder entry, then its flush + ack +
+    // our final spin.
+    let s = hal::tlb::shootdown_split();
+    let sd = |i: usize| s[i].wrapping_sub(TLB_SPLIT_BASE[i].load(Relaxed));
+    let n = sd(0);
+    if n != 0 {
+        hal::kprintln!(
+            "[acct]   tlb_split n={} pre_avg={} ipi_avg={} ack_tail_avg={}",
+            n,
+            sd(1) / n,
+            sd(2) / n,
+            sd(3) / n
+        );
+    }
 }
 
 /// Per-sample records kept so a compact summary can be re-printed at the end
