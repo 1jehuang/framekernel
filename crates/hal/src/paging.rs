@@ -3032,6 +3032,142 @@ pub fn selftest() -> Result<(), &'static str> {
 mod tests {
     use super::*;
 
+    /// Shootdown root scoping (`tlb::rootset`) is sound only if every CR3
+    /// load that can bring a user root into this CPU's TLB is either
+    /// `write_cr3` (which notes the root first) or loads a value that
+    /// `set_cr3_pair` derived from a root `switch_pml4` just noted. Any new
+    /// `mov cr3` must be added here with that argument.
+    #[test]
+    fn every_cr3_write_is_rootset_tracked() {
+        const SRC: [(&str, &str); 5] = [
+            ("paging.rs", include_str!("paging.rs")),
+            ("syscall.rs", include_str!("syscall.rs")),
+            ("tlb.rs", include_str!("tlb.rs")),
+            ("trap.rs", include_str!("trap.rs")),
+            ("smp.rs", include_str!("smp.rs")),
+        ];
+        // (file, enclosing fn/macro): why it cannot load an unnoted user root.
+        const ALLOWED: [(&str, &str); 17] = [
+            ("paging.rs", "fn write_cr3"),               // note_cr3 first
+            ("paging.rs", "fn cr3_noflush_cycles"),      // reloads live CR3
+            ("syscall.rs", "fn syscall_entry"),          // kcr3 / ucr3 slots
+            ("syscall.rs", "fn iret_resume"),            // ucr3 slot
+            ("syscall.rs", "fn enter_user_trampoline"),  // ucr3 slot
+            ("syscall.rs", "fn resume_user_trampoline"), // ucr3 slot
+            ("syscall.rs", "fn resume_trampoline_shares_entry_prologue"), // test text
+            (
+                "syscall.rs",
+                "fn syscall_entry_asm_matches_frame_and_restores_user_state",
+            ), // test text
+            ("tlb.rs", "fn adopt_kernel_root"),          // kernel root (untracked by design)
+            ("tlb.rs", "fn exec"),                       // reloads live CR3
+            ("trap.rs", "macro_rules! kpti_enter"),      // kcr3 slot
+            ("trap.rs", "fn rk_kpti_ring0_fatal"),       // kernel root, then halts
+            ("trap.rs", "fn kpti_fatal_test_asm"),       // test feature only
+            ("trap.rs", "macro_rules! kpti_iretq"),      // ucr3 slot
+            ("trap.rs", "macro_rules! kpti_paranoid_enter"), // kcr3 slot
+            ("trap.rs", "macro_rules! kpti_paranoid_iretq"), // CR3 saved at entry
+            ("smp.rs", "fn online_cpu_count"),           // AP trampoline: kernel root
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (file, text) in SRC {
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, l) in lines.iter().enumerate() {
+                let s = l.trim_start();
+                let hit = (s.contains("mov cr3,") && !s.starts_with("//"))
+                    || s.contains("0x0F, 0x22, 0xD8");
+                if !hit {
+                    continue;
+                }
+                let owner = lines[..=i]
+                    .iter()
+                    .rev()
+                    .find_map(|l| {
+                        let t = l.trim_start();
+                        let k = t.find("fn ").or_else(|| t.find("macro_rules! "))?;
+                        // Only item headers (`pub(crate) unsafe extern "sysv64" fn`).
+                        let header = t[..k].split_whitespace().all(|w| {
+                            matches!(
+                                w,
+                                "pub"
+                                    | "pub(crate)"
+                                    | "pub(super)"
+                                    | "unsafe"
+                                    | "extern"
+                                    | "\"sysv64\""
+                                    | "\"C\""
+                                    | "const"
+                            )
+                        });
+                        if !header {
+                            return None;
+                        }
+                        let rest = &t[k..];
+                        let end = rest
+                            .char_indices()
+                            .skip_while(|&(_, c)| c != ' ')
+                            .skip(1)
+                            .find(|&(_, c)| !(c.is_alphanumeric() || c == '_'))
+                            .map_or(rest.len(), |(j, _)| j);
+                        Some(&rest[..end])
+                    })
+                    .unwrap_or("?");
+                if owner == "fn every_cr3_write_is_rootset_tracked" {
+                    continue;
+                }
+                assert!(
+                    ALLOWED.contains(&(file, owner)),
+                    "{file}:{}: CR3 write in `{owner}` bypasses tlb::note_cr3",
+                    i + 1
+                );
+                seen.insert((file, owner));
+            }
+        }
+        assert_eq!(seen.len(), ALLOWED.len(), "stale ALLOWED entry");
+
+        // write_cr3 notes before it loads.
+        let p = SRC[0].1;
+        let w = &p[p.find("unsafe fn write_cr3(").unwrap()..];
+        let w = &w[..w.find("\n    }\n").unwrap()];
+        assert!(w.find("note_cr3(").unwrap() < w.find("mov cr3").unwrap());
+
+        // The KPTI slots (kcr3/ucr3) hold the pair of a root this CPU has
+        // loaded through write_cr3 (so noted): set_cr3_pair is called only
+        // by publish_cr3_pair, whose root is either the one switch_pml4
+        // just wrote or the live CR3 (sync_cr3_pair).
+        let me = p.find("fn every_cr3_write_is_rootset_tracked").unwrap();
+        let p_rest = &p[..me];
+        let body = |name: &str| {
+            let b = &p_rest[p_rest.find(name).unwrap()..];
+            &b[..b.find("\n    }\n").unwrap()]
+        };
+        let publish = body("fn publish_cr3_pair(");
+        assert_eq!(publish.matches("set_cr3_pair(").count(), 2);
+        assert_eq!(
+            p_rest.matches("set_cr3_pair(").count(),
+            2,
+            "caller outside publish_cr3_pair"
+        );
+        let sw = body("pub fn switch_pml4(pml4_phys: u64) {\n        let root");
+        assert!(sw.find("write_cr3(").unwrap() < sw.find("publish_cr3_pair(").unwrap());
+        let sync = body("fn sync_cr3_pair(");
+        assert!(sync.contains("let root = raw_cr3() & ADDR_MASK;"));
+        // definition + switch_pml4 + sync_cr3_pair
+        assert_eq!(p_rest.matches("publish_cr3_pair(").count(), 3);
+        // Elsewhere only the definition (syscall.rs) and its stack-slot
+        // forward (`set_stack_cr3_pair`: definition + that one call).
+        for (file, text, pair, stack) in [
+            ("syscall.rs", SRC[1].1, 1, 1),
+            ("tlb.rs", SRC[2].1, 0, 0),
+            ("trap.rs", SRC[3].1, 0, 1),
+            ("smp.rs", SRC[4].1, 0, 0),
+        ] {
+            assert_eq!(text.matches("set_cr3_pair(").count(), pair, "{file}");
+            assert_eq!(text.matches("set_stack_cr3_pair(").count(), stack, "{file}");
+            assert_eq!(text.matches("publish_cr3_pair(").count(), 0, "{file}");
+        }
+    }
+
     #[derive(Default)]
     struct Tables {
         t: std::collections::BTreeMap<u64, [u64; 512]>,
