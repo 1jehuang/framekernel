@@ -42,6 +42,7 @@ pub mod dmar;
 pub mod e1000;
 pub mod ena;
 pub(crate) mod frame_bitmap;
+pub(crate) mod frame_bump;
 pub(crate) mod frame_stack;
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod heap_guard_selftest;

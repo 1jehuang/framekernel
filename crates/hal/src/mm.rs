@@ -719,10 +719,9 @@ impl FrameAllocator {
         let needed = count.checked_mul(PAGE_SIZE)?;
         for i in 0..self.region_count {
             let r = &mut self.regions[i];
-            if r.len >= needed {
-                let addr = r.start;
-                r.start += needed;
-                r.len -= needed;
+            // Verified (Verus, FA-1): issues only never-issued frames and
+            // moves the bump pointer past them, region end unchanged.
+            if let Some(addr) = crate::frame_bump::carve(&mut r.start, &mut r.len, needed) {
                 self.allocated_frames += count;
                 return Some(PhysFrame::from_raw(addr));
             }
@@ -913,9 +912,11 @@ impl FrameAllocator {
             // Stack full: the frame directly below a region's bump pointer goes
             // back to that never-issued region, then any recycled frames that
             // became adjacent follow it. Never lose a frame that can be merged.
-            if frame.addr + PAGE_SIZE == self.regions[region].start {
-                self.regions[region].start = frame.addr;
-                self.regions[region].len += PAGE_SIZE;
+            // Verified (Verus, FA-1): takes back only the frame directly
+            // below the bump pointer, inside the region.
+            let lo = self.region_starts[region];
+            let r = &mut self.regions[region];
+            if crate::frame_bump::extend_down(&mut r.start, &mut r.len, lo, frame.addr) {
                 self.allocated_frames -= 1;
                 self.coalesce_into_bump(region);
                 return true;
@@ -938,22 +939,23 @@ impl FrameAllocator {
     /// never-issued range (swap-remove from the stack). Keeps each frame in
     /// exactly one place: recycled XOR above the bump pointer.
     fn coalesce_into_bump(&mut self, region: usize) {
-        let mut i = 0;
-        while i < self.recycled_count {
-            let addr = self.recycled[i];
-            if addr + PAGE_SIZE == self.regions[region].start
-                && addr >= self.region_starts[region]
-                && self.pin_slot(addr).is_none()
-            {
-                self.regions[region].start = addr;
-                self.regions[region].len += PAGE_SIZE;
-                self.recycled_count -= 1;
-                self.recycled[i] = self.recycled[self.recycled_count];
-                i = 0;
-            } else {
-                i += 1;
-            }
-        }
+        let lo = self.region_starts[region];
+        let (buckets, pins, hw) = (&self.pin_buckets, &self.dma_pins, self.pins_hw);
+        let r = &mut self.regions[region];
+        // Verified (Verus, FA-1): every frame leaving the stack lands in the
+        // never-issued range and vice versa; the stack stays distinct and
+        // no recycled frame is left above the bump pointer.
+        crate::frame_bump::coalesce(
+            &mut self.recycled,
+            &mut self.recycled_count,
+            lo,
+            &mut r.start,
+            &mut r.len,
+            |a| {
+                buckets[pin_bucket(a)] != 0
+                    && pins[..hw].iter().any(|p| p.count != 0 && p.addr == a)
+            },
+        );
     }
 
     /// Frames freed while the stack was full and not mergeable (stack-only mode).
@@ -988,6 +990,8 @@ const fn align_up(addr: u64, align: u64) -> u64 {
 const fn align_down(addr: u64, align: u64) -> u64 {
     addr & !(align - 1)
 }
+
+const _: () = assert!(crate::frame_bump::PAGE == PAGE_SIZE);
 
 static FRAME_ALLOC: SpinLock<FrameAllocator> = SpinLock::new(FrameAllocator::empty());
 
