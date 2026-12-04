@@ -20,5 +20,22 @@ allow 'PhysFrame::placeholder\|fn placeholder' 'mm|pagebuf|nvme|e1000|ena'
 # No struct-literal construction outside mm (private fields make it a
 # compile error anyway; this keeps the reason visible).
 allow 'PhysFrame *{ *addr\|SharedFrame *{ *addr' 'mm'
+# FA-2: every allocator issue outside boot `init` returns through the
+# Verus-verified scrub (`scrub_before_exposure` -> `frame_scrub::scrub_span`).
+if ! python3 - "$H/mm.rs" <<'PY'
+import re, sys
+L = open(sys.argv[1]).read().split('\n')
+bad = []
+fn = None
+for i, l in enumerate(L):
+    m = re.match(r'\s*pub(?:\(crate\))? fn (\w+)', l)
+    if m and not l.startswith('    '): fn = m.group(1)
+    if re.search(r'FRAME_ALLOC\.lock\(\)\.alloc', l) and fn != 'init':
+        if not any('scrub_before_exposure(issued' in x for x in L[i + 1:i + 3]):
+            bad.append(f'{sys.argv[1]}:{i + 1} ({fn})')
+for b in bad: print('frame issued without scrub_before_exposure:', b)
+sys.exit(1 if bad else 0)
+PY
+then fail=1; fi
 (( fail )) && exit 1
 echo "frame mints: OK (closed set)"

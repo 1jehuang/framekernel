@@ -992,6 +992,7 @@ const fn align_down(addr: u64, align: u64) -> u64 {
 }
 
 const _: () = assert!(crate::frame_bump::PAGE == PAGE_SIZE);
+const _: () = assert!(crate::frame_scrub::PAGE == PAGE_SIZE);
 
 static FRAME_ALLOC: SpinLock<FrameAllocator> = SpinLock::new(FrameAllocator::empty());
 
@@ -1171,12 +1172,17 @@ pub(crate) fn scrub_before_exposure<E>(
     count: u64,
     mut scrub: impl FnMut(&PhysFrame),
 ) -> Result<PhysFrame, E> {
-    if let Ok(head) = &issued {
-        let mut i = 0;
-        while i < count {
-            scrub(&PhysFrame::from_raw(head.addr + i * PAGE_SIZE));
-            i += 1;
+    struct Each<F>(F);
+    impl<F: FnMut(&PhysFrame)> crate::frame_scrub::Scrubber for Each<F> {
+        #[inline]
+        fn scrub(&mut self, addr: u64) {
+            (self.0)(&PhysFrame::from_raw(addr));
         }
+    }
+    if let Ok(head) = &issued {
+        // Verified (Verus, FA-2): every issued frame of the span is scrubbed
+        // exactly once, nothing else, for any `count`.
+        crate::frame_scrub::scrub_span(&mut Each(&mut scrub), head.addr, count);
     }
     issued
 }
