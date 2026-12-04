@@ -8990,7 +8990,7 @@ mod tests {
         assert_eq!(p.sys_fcntl(r, 0x7fff, 0), -EINVAL);
         assert_eq!(p.sys_fcntl(r, 1032, 0), PIPE_CAP as i64);
         assert_eq!(p.sys_fcntl(w, 1032, 0), PIPE_CAP as i64);
-        assert_eq!(p.sys_fcntl(r, 6, 0), 0);
+        assert_eq!(p.sys_fcntl(r, 6, 0), -EFAULT); // Linux copies the flock first
         assert_eq!(p.sys_lseek(r, 0, 0), -ESPIPE);
         assert_eq!(p.sys_lseek(w, 0, 1), -ESPIPE);
         assert_eq!(p.sys_pipe2(0, 0x4), -EINVAL);

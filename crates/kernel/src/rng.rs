@@ -133,9 +133,7 @@ mod tests {
         let parent = SandboxRng::from_hardware();
         let mut child_a = parent.fork();
         let mut child_b = parent.fork();
-
-        child_a.reseed_on_fork();
-        child_b.reseed_on_fork();
+        // `fork` itself reseeds (12abb5a): epoch 1 with no explicit call.
 
         assert_eq!(child_a.fork_epoch(), 1);
         assert_eq!(child_b.fork_epoch(), 1);
