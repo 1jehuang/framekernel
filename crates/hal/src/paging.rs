@@ -1182,9 +1182,12 @@ mod x86_64 {
             } else {
                 0
             };
+            // Bit 11 tags every user CR3 (with CR4.PCIDE=0 the MMU ignores
+            // bits 11:5): Ring 0 entry stubs test it to refuse running
+            // kernel code under a user root (`trap::kpti_enter`).
             crate::syscall::x86_64::set_cr3_pair(
                 pcid::cr3_value(root, p, on),
-                pcid::cr3_value(shadow, u, on),
+                pcid::cr3_value(shadow, u, on) | crate::tlb::KPTI_USER_PCID_BIT as u64,
             );
         } else {
             crate::syscall::x86_64::set_cr3_pair(0, 0);
@@ -1444,6 +1447,29 @@ mod x86_64 {
                     || sync_user_slot(root, shadow, va)
                 {
                     return Err("KPTI shadow user-half sync");
+                }
+                // Test build: #UD in Ring 0 under this shadow (bit-11 tagged)
+                // on a shadow-mapped entry stack top. Must end in the printed
+                // `rk_kpti_ring0_fatal` panic; never returns.
+                #[cfg(feature = "kpti-fatal-test")]
+                {
+                    let mut stack = 0u64;
+                    crate::trap::x86_64::entry_stack_tops(|top| {
+                        if stack == 0 {
+                            stack = top & !0xf;
+                        }
+                    });
+                    crate::kprintln!(
+                        "[kpti-fatal-test] ud2 in Ring 0 under user CR3 {:#x}",
+                        shadow | 0x800
+                    );
+                    // Guarded so the `-> !` call leaves `Ok(())` reachable.
+                    if shadow != 0 {
+                        crate::trap::x86_64::kpti_fatal_test(
+                            shadow | crate::tlb::KPTI_USER_PCID_BIT as u64,
+                            stack,
+                        );
+                    }
                 }
                 Ok(())
             })();

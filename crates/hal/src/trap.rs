@@ -251,35 +251,147 @@ pub(crate) mod x86_64 {
     /// KPTI entry from Ring 3: the very first instructions of a non-IST stub
     /// (before any non-stack memory access). Loads this CPU's kernel CR3 from
     /// the RSP0 slot block when the interrupted CS is Ring 3 and KPTI is on.
+    ///
+    /// From Ring 0 it checks that CR3 is not a KPTI user (shadow) root: every
+    /// published user CR3 carries `tlb::KPTI_USER_PCID_BIT` (bit 11, ignored
+    /// by the MMU when CR4.PCIDE=0), kernel roots never do. A Ring 0 entry
+    /// under a user root cannot touch kernel data, so it jumps to
+    /// `rk_kpti_ring0_fatal` (kernel root, private stack, printed panic)
+    /// instead of faulting recursively into a silent triple fault.
     macro_rules! kpti_enter {
         (noerr) => {
-            concat!(
-                "test byte ptr [rsp + 8], 3\n",
-                "jz 62f\n",
-                "push rax\n",
-                "mov rax, [rsp + 48]\n",
-                "test rax, rax\n",
-                "jz 61f\n",
-                "mov cr3, rax\n",
-                "61:\n",
-                "pop rax\n",
-                "62:\n"
-            )
+            kpti_enter!(@ "8", "48")
         };
         (err) => {
+            kpti_enter!(@ "16", "56")
+        };
+        (@ $cs:literal, $k:literal) => {
             concat!(
-                "test byte ptr [rsp + 16], 3\n",
-                "jz 62f\n",
+                "test byte ptr [rsp + ", $cs, "], 3\n",
+                "jz 60f\n",
                 "push rax\n",
-                "mov rax, [rsp + 56]\n",
+                "mov rax, [rsp + ", $k, "]\n",
                 "test rax, rax\n",
                 "jz 61f\n",
                 "mov cr3, rax\n",
                 "61:\n",
                 "pop rax\n",
+                "jmp 62f\n",
+                "60:\n",
+                "push rax\n",
+                "mov rax, cr3\n",
+                "test eax, 0x800\n",
+                "pop rax\n",
+                "jnz rk_kpti_ring0_fatal\n",
                 "62:\n"
             )
         };
+    }
+
+    /// Kernel root for [`rk_kpti_ring0_fatal`] (`.kdata`: readable under a
+    /// user root). Set with the kernel root in `tlb::set_kernel_root`.
+    #[unsafe(link_section = ".kdata")]
+    pub(crate) static KPTI_FATAL_CR3: AtomicU64 = AtomicU64::new(0);
+    /// First CPU to take the fatal path owns its stack; others halt.
+    #[unsafe(link_section = ".kdata")]
+    static KPTI_FATAL_OWNER: AtomicU64 = AtomicU64::new(0);
+    const KPTI_FATAL_STACK_BYTES: usize = 16 * 1024;
+    #[repr(C, align(16))]
+    struct FatalStack([u8; KPTI_FATAL_STACK_BYTES]);
+    static mut KPTI_FATAL_STACK: FatalStack = FatalStack([0; KPTI_FATAL_STACK_BYTES]);
+
+    /// Ring 0 entry found a KPTI user root live (see `kpti_enter`). Runs
+    /// under that root until `mov cr3`, so it touches only `.kentry` code and
+    /// `.kdata` statics first; RSP (the interrupted frame) is never written.
+    #[unsafe(naked)]
+    #[unsafe(no_mangle)]
+    #[unsafe(link_section = ".kentry")]
+    unsafe extern "sysv64" fn rk_kpti_ring0_fatal() -> ! {
+        naked_asm!(
+            "cli",
+            "mov rdi, rsp",
+            "mov rsi, cr3",
+            "mov rax, [rip + {cr3}]",
+            "test rax, rax",
+            "jz 2f",
+            "mov cr3, rax",
+            "mov eax, 1",
+            "xchg rax, [rip + {owner}]",
+            "test rax, rax",
+            "jnz 2f",
+            "lea rsp, [rip + {stack}]",
+            "add rsp, {bytes}",
+            "cld",
+            "call {report}",
+            "2:",
+            "cli",
+            "hlt",
+            "jmp 2b",
+            cr3 = sym KPTI_FATAL_CR3,
+            owner = sym KPTI_FATAL_OWNER,
+            stack = sym KPTI_FATAL_STACK,
+            bytes = const KPTI_FATAL_STACK_BYTES,
+            report = sym kpti_ring0_fatal_report,
+        );
+    }
+
+    /// Print the interrupted frame and stop (never resumes).
+    extern "sysv64" fn kpti_ring0_fatal_report(frame: *const u64, user_cr3: u64) -> ! {
+        let mut w = [0u64; 6];
+        for (i, v) in w.iter_mut().enumerate() {
+            // SAFETY: `frame` is the Ring 0 RSP at exception entry: a kernel
+            // stack (or `.kdata` exit area) mapped under the kernel root now
+            // in CR3; the CPU pushed at least the 5-word iret frame (plus an
+            // error code for some vectors) there, and the 6th word is the
+            // stack above it, still kernel memory.
+            *v = unsafe { frame.add(i).read_volatile() };
+        }
+        let cr2: u64;
+        // SAFETY: reading CR2 has no side effects.
+        unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) };
+        kprintln!(
+            "[rust-kernel] FATAL: Ring 0 entry under KPTI user CR3 {:#x} cpu={} cr2={:#x} frame={:#x} [{:#x} {:#x} {:#x} {:#x} {:#x} {:#x}]",
+            user_cr3,
+            crate::percpu::cpu_id(),
+            cr2,
+            frame as u64,
+            w[0],
+            w[1],
+            w[2],
+            w[3],
+            w[4],
+            w[5]
+        );
+        panic!("Ring 0 exception under a KPTI user CR3");
+    }
+
+    /// Test build only: switch to `stack` (if nonzero) and the KPTI user root
+    /// `cr3`, then `ud2` in Ring 0. The #UD stub must divert to
+    /// [`rk_kpti_ring0_fatal`].
+    #[cfg(feature = "kpti-fatal-test")]
+    #[unsafe(naked)]
+    #[unsafe(link_section = ".kentry")]
+    unsafe extern "sysv64" fn kpti_fatal_test_asm(cr3: u64, stack: u64) -> ! {
+        naked_asm!(
+            "cli",
+            "test rsi, rsi",
+            "jz 2f",
+            "mov rsp, rsi",
+            "2:",
+            "mov cr3, rdi",
+            "ud2",
+            "3:",
+            "hlt",
+            "jmp 3b",
+        );
+    }
+
+    #[cfg(feature = "kpti-fatal-test")]
+    pub(crate) fn kpti_fatal_test(cr3: u64, stack: u64) -> ! {
+        // SAFETY: deliberate fatal test; never returns (the #UD stub takes
+        // `rk_kpti_ring0_fatal`, which panics). `stack` is 0 or an entry
+        // stack top mapped in the shadow root `cr3`; code is in `.kentry`.
+        unsafe { kpti_fatal_test_asm(cr3, stack) }
     }
 
     /// KPTI exit: replaces `iretq` with RSP at the iret frame. Returning to
@@ -321,15 +433,20 @@ pub(crate) mod x86_64 {
                 "xor ecx, ecx\n",
                 "mov [rsp + ", $r, "], rcx\n",
                 "mov rax, cr3\n",
+                // Any KPTI user root (bit 11, see `kpti_enter`); one that is
+                // not this CPU's published user CR3 cannot be resumed, so it
+                // takes the printed fatal path instead of the Rust handler.
+                "test eax, 0x800\n",
+                "jz 65f\n",
                 "mov rcx, [rsp + ", $u, "]\n",
                 "btr rcx, 63\n",
-                "test rcx, rcx\n",
-                "jz 65f\n",
                 "cmp rax, rcx\n",
-                "jne 65f\n",
+                "jne rk_kpti_ring0_fatal\n",
                 "mov rcx, [rsp + ", $u, "]\n",
                 "mov [rsp + ", $r, "], rcx\n",
                 "mov rcx, [rsp + ", $k, "]\n",
+                "test rcx, rcx\n",
+                "jz 65f\n",
                 "mov cr3, rcx\n",
                 "65:\n",
                 "pop rcx\n",

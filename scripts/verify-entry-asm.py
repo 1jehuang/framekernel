@@ -577,9 +577,17 @@ class Checker:
                     st.flags = ("cs", s.val(st, args[0]), 3)
                 elif mn in ("cmp", "test"):
                     a, b = s.val(st, args[0]), s.val(st, args[1])
+                    if (isinstance(a, tuple) and a[0] == "lo32" and isinstance(a[1], tuple)
+                            and a[1][0] == "cr3val" and b == 0x800):
+                        a = a[1]  # `test eax, 0x800`: bit 11 is in the low half
                     st.flags = (mn, a, b)
                 elif mn.startswith("j"):
                     tgt = int(args[0], 16)
+                    if mn != "jmp" and tgt not in s.idx and s.decide(st, mn) is False:
+                        # Never taken under the CR3 axiom: the bit-11 escape
+                        # to rk_kpti_ring0_fatal (Ring 0 under a user root).
+                        pc = nxt
+                        continue
                     if tgt not in s.idx:
                         raise Fail(f"jump to {tgt:#x} outside the stub")
                     if mn == "jmp":
@@ -645,6 +653,11 @@ class Checker:
             z = (a & b if kind == "test" else a - b) & MASK == 0
             lt = kind == "cmp" and a < b
             return {"je": z, "jne": not z, "jb": lt, "jae": not lt, "jz": z, "jnz": not z}[mn]
+        if (kind == "test" and isinstance(a, tuple) and a[0] == "cr3val"
+                and b == 0x800 and a[1] in ("K", "U")):
+            # KPTI_USER_PCID_BIT tags exactly the published user CR3
+            z = a[1] == "K"
+            return {"je": z, "jne": not z, "jz": z, "jnz": not z}[mn]
         k = s.key(st)
         if k in st.facts:
             v = st.facts[k]
@@ -661,6 +674,8 @@ class Checker:
             return ("cs", a)
         if kind == "test" and a == b and s.slot_kind(a):
             return ("kpti_off",)
+        if kind == "test" and isinstance(a, tuple) and a[0] == "cr3val" and b == 0x800:
+            return ("cr3_untagged", a[1])
         if kind == "cmp" and isinstance(a, tuple) and a[0] == "cr3val" and s.slot_kind(b) == "U":
             return ("cr3_is_user", a[1])
         return (kind, a, b)
@@ -682,6 +697,11 @@ class Checker:
             st.ring3 = not v
             if st.cr3 == "E":
                 st.cr3 = "U" if st.ring3 else "K"
+                st.cr3_entry = st.cr3
+        if k[0] == "cr3_untagged":
+            st.facts[("cr3_is_user", k[1])] = not v
+            if st.cr3 == "E":
+                st.cr3 = "K" if v else "U"
                 st.cr3_entry = st.cr3
         if k[0] == "cr3_is_user":
             if st.cr3 == "E":

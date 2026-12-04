@@ -172,6 +172,9 @@ static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 /// Record the kernel root. Until called, every change targets all CPUs.
 pub fn set_kernel_root(root: u64) {
     KERNEL_ROOT.store(root, Ordering::SeqCst);
+    // Ring 0 entries that find a KPTI user root live escape to this root.
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    crate::trap::x86_64::KPTI_FATAL_CR3.store(root, Ordering::SeqCst);
 }
 
 /// The registered kernel root (0 if paging is not initialized).
