@@ -1,0 +1,23 @@
+# file | kind | count | justification  (scripts/lint-syscall-panics.py)
+crates/kernel/src/elf.rs | index | 22 | build_selftest_elf64 writes a kernel-built fixture at constant offsets into a buffer sized for them; parse paths use Image::read (bounds-checked) only
+crates/kernel/src/linux_abi.rs | expect | 6 | fcntl `self.fds[fd].expect("checked")` after the EBADF lookup in the same arm; nanosleep/clock words are `[..8].try_into()` of fixed-size copy_in buffers (infallible)
+crates/kernel/src/linux_abi.rs | index | 256 | pre-existing; fd-table indexing follows the EBADF lookup, fixed-size copy_in headers use constant ranges. Not yet individually audited: ratchet only, no new sites
+crates/kernel/src/linux_abi.rs | unwrap | 30 | all but two are `fixed[a..b].try_into().unwrap()` on fixed-size copy_in buffers (infallible); FIONREAD fds[fd] follows the EBADF lookup; write_buffered wbuf is set just above
+crates/kernel/src/linux_abi/futex_shared.rs | index | 4 | waiter Vec indexed by an `iter().position()` result or under `i < len()` loop guard
+crates/kernel/src/linux_abi/inet_sys.rs | index | 12 | fd-table `[fd]` after EBADF lookup; constant ranges into the fixed msghdr; `[..n]` clamped. Ratchet only
+crates/kernel/src/linux_abi/inet_sys.rs | unwrap | 3 | `hdr[o..o+8].try_into()` on the fixed 56-byte msghdr with constant o (infallible)
+crates/kernel/src/linux_abi/mount_sys.rs | index | 4 | `[VER0..]`/`[i*8..]` after the size >= VER0 check and i < fixed word count
+crates/kernel/src/linux_abi/prctl.rs | index | 2 | `[..n]` with n clamped to the buffer length
+crates/kernel/src/linux_abi/procself.rs | index | 2 | `[..base.len().min(15)]` and `[..set]` within the fixed comm buffer
+crates/kernel/src/linux_abi/shm_anon.rs | expect | 1 | insert replaces a key proven present by the preceding lookup under the same lock
+crates/kernel/src/linux_abi/shm_anon.rs | index | 3 | `pages[&index]` after the entry was found or inserted above under the same lock; `[..data.len().min(4096)]` is clamped
+crates/kernel/src/linux_abi/shm_file.rs | index | 3 | `[..cur.len()]` slices a buffer at least cur.len() long (min-clamped)
+crates/kernel/src/linux_abi/tasks.rs | expect | 10 | scheduler invariants (runnable task is parked, current is set, mm entry present); not reachable from syscall arguments. Candidate for Verus (tasks.rs owner: ask)
+crates/kernel/src/linux_abi/tasks.rs | index | 17 | pre-existing; ratchet only
+crates/kernel/src/linux_abi/tasks.rs | unwrap | 2 | `b[..8]`/`b[8..]` try_into on a fixed 16-byte timespec copy_in buffer (infallible)
+crates/kernel/src/linux_abi/tasks/live_snapshot.rs | expect | 3 | snapshot table/tree invariants checked earlier in the same call (id looked up above, tree order built by the encoder)
+crates/kernel/src/linux_abi/tasks/live_snapshot.rs | index | 7 | pre-existing; ratchet only
+crates/kernel/src/linux_abi/tasks/live_snapshot.rs | panic | 1 | forced (uncharged) fd insert cannot fail: unreachable by construction
+crates/kernel/src/linux_abi/tasks/live_snapshot/image_io.rs | expect | 5 | word(): every caller length-checks the blob first (regs_from_blob/apply_state/apply_threads); restore: n >= 1 and parents-first checked by decode
+crates/kernel/src/linux_abi/tasks/live_snapshot/image_io.rs | index | 35 | blob decoders index after explicit length checks (Verus snapshot_reader covers the reader); ratchet only
+crates/kernel/src/linux_abi/unix_sys.rs | index | 9 | fd-table `[fd]` after EBADF lookup; `[..n]`/`[..end]` with n,end clamped to the buffer length. Ratchet only

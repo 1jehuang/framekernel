@@ -128,3 +128,32 @@ mod tests {
         assert_eq!(mmap_type(0x03), Ok(()));
     }
 }
+
+/// Panic-freedom for every argument decoder above over all 2^64 inputs, and
+/// each accepts exactly Linux's domain (the mutant gate
+/// `scripts/kani-nopanic-mutants.sh` flips each bound and must fail).
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_argcheck_total_and_exact() {
+        let a: u64 = kani::any();
+        let b: u64 = kani::any();
+        assert_eq!(iovcnt(a).is_ok(), a <= UIO_MAXIOV);
+        if let Ok(n) = iovcnt(a) {
+            assert!(n as u64 == a);
+        }
+        assert_eq!(getrandom_flags(a).is_ok(), a <= 5 && a != 6);
+        assert_eq!(access_args(a, b).is_ok(), a <= 7 && b & !0x1300 == 0);
+        assert_eq!(socketpair_domain(a).is_ok(), a == 1);
+        assert_eq!(mmap_type(a).is_ok(), a & 3 != 0);
+        assert_eq!(file_pos(a).is_ok(), a <= i64::MAX as u64);
+        for r in [iovcnt(a).map(|_| ()), getrandom_flags(a), access_args(a, b), socketpair_domain(a), mmap_type(a), file_pos(a)] {
+            if let Err(e) = r {
+                assert!(e == -EINVAL || e == -EOPNOTSUPP || e == -EAFNOSUPPORT);
+            }
+        }
+    }
+}
