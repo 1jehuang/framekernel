@@ -1,0 +1,31 @@
+name: lean-proofs
+on:
+  push:
+    paths: ["proofs/lean/**", "crates/**", "scripts/**", ".github/workflows/lean.yml"]
+  pull_request:
+jobs:
+  lean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: proofs/lean/.lake
+          key: lake-${{ hashFiles('proofs/lean/lake-manifest.json', 'proofs/lean/lean-toolchain') }}
+      - name: lake build
+        working-directory: proofs/lean
+        run: lake build
+      - name: Axiom audit (standard axioms only)
+        working-directory: proofs/lean
+        run: |
+          out=$(lake env lean RkProofs/Audit.lean 2>&1); echo "$out"
+          if grep -Eq 'sorryAx|error' <<<"$out"; then exit 1; fi
+          if grep -o 'axioms: \[[^]]*\]' <<<"$out" | tr -d '[]' | tr ',' '\n' | sed 's/axioms://; s/ //g' \
+             | grep -v '^$' | grep -vxE 'propext|Classical.choice|Quot.sound' | grep -q .; then exit 1; fi
+      - name: Lean-Rust link gate (drift + proofs + mutants)
+        run: ./scripts/verify-lean-link.sh

@@ -24,12 +24,12 @@ def halCalls : MCall → List String
 (transitive call closure over crates/hal/src). -/
 def halMayCharge : MCall → List HalCost
   | .map4k => [.Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull, .PageZeroed, .PtPageAlloc, .FrameAlloc]
-  | .unmap4k => []
-  | .protect4k => []
+  | .unmap4k => [.PageZeroed, .FrameAlloc]
+  | .protect4k => [.PageZeroed, .FrameAlloc]
   | .freshFrame => [.PageZeroed, .FrameAlloc]
   | .flush => [.Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull]
   | .copyBytes _ => []
-  | .switchRoot => [.Cr3Switch]
+  | .switchRoot => [.Cr3Switch, .TlbLocalPage, .TlbLocalFull]
 
 /-- Real Linux mm syscall handlers (crates/kernel/src/linux_abi.rs). -/
 inductive Sys | mmap | munmap | mprotect
@@ -39,8 +39,8 @@ inductive Sys | mmap | munmap | mprotect
 closure over crates/kernel/src + crates/hal/src, merged by fn name). -/
 def sysMayCharge : Sys → List HalCost
   | .mmap => [.Cr3Switch, .Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull, .PageZeroed, .FrameAlloc]
-  | .munmap => [.Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull]
-  | .mprotect => [.Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull, .PageZeroed, .PtPageAlloc, .FrameAlloc]
+  | .munmap => [.Cr3Switch, .Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull, .PageZeroed, .FrameAlloc]
+  | .mprotect => [.Cr3Switch, .Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull, .PageZeroed, .PtPageAlloc, .FrameAlloc]
 
 def USER_MIN : Nat := 65536
 def USER_MAX : Nat := 140737488351232
@@ -69,6 +69,39 @@ def verusFacts : List (String × String) := [
   ("frame_spec.rs::lemma_mapped_private_not_shareable", "fn lemma_mapped_private_not_shareable(s: FrameModel, f: u64) requires inv(s), s.live.contains(f), !s.refs.dom().contains(f), cnt(s.ptes, f) > 0, ensures !(s.live.contains(f) && !s.refs.dom().contains(f) && cnt(s.ptes, f) == 0), !map_pte(s, f).refs.dom().contains(f), cnt(map_pte(s, f).ptes, f) > 0,"),
   ("pt_core.rs::lemma_cross_root", "fn lemma_cross_root<M: TableMemory>(o: M, f: M, a: u64, va: u64, kmax: int, b: u64) requires wf(o, b), path_effect(o, f, a, va, kmax), off_path(o, a, va, b), 0 <= kmax <= 3, ensures mmu_view_same(o, f, b), forall|v: u64| #[trigger] view(f, b, v) == view(o, b, v),"),
   ("pt_core.rs::soft_bits_admitted", "verus_spec(r => ensures r ==> soft & !(FLAG_SHARED | COW_SOFT) == 0))] pub const BODY { let shared = soft & FLAG_SHARED != 0; if soft & !(FLAG_SHARED | COW_SOFT) != 0 { return false; } if shared { soft & (FLAG_COW | COW_GEN_MASK) == 0 && (flags & FLAG_WRITABLE == 0 || soft & FLAG_SHM != 0) } else { soft & FLAG_COW == 0 || flags & FLAG_WRITABLE == 0 } }")
+]
+
+/-- Verus/Kani statements composed by `RustIsolation` (pinned, extracted). -/
+def isolationFacts : List (String × String) := [
+  ("frame_spec.rs::quiescent", "fn quiescent(s: FrameModel, f: u64) -> bool { cnt(s.ptes, f) == 0 && !s.tlb_pending.contains(f) && cnt(s.pins, f) == 0 }"),
+  ("frame_spec.rs::lemma_tlb_ack", "fn lemma_tlb_ack(s: FrameModel, f: u64) requires inv(s), ensures inv(tlb_ack(s, f)),"),
+  ("pt_core.rs::lemma_cross_root", "fn lemma_cross_root<M: TableMemory>(o: M, f: M, a: u64, va: u64, kmax: int, b: u64) requires wf(o, b), path_effect(o, f, a, va, kmax), off_path(o, a, va, b), 0 <= kmax <= 3, ensures mmu_view_same(o, f, b), forall|v: u64| #[trigger] view(f, b, v) == view(o, b, v),"),
+  ("quota_step.rs::charge_spec", "fn charge_spec(used: u64, n: u64, max: u64) -> Option<u64> { if used as int + n as int <= max as int { Some((used + n) as u64) } else { None } }"),
+  ("quota_step.rs::charge_step", "verus_spec(r => ensures r == charge_spec(used, n, max), ))] fn charge_step(used: u64, n: u64, max: u64) -> Option<u64>"),
+  ("quota_step.rs::uncharge_step", "verus_spec(r => ensures r == uncharge_spec(used, n), ))] fn uncharge_step(used: u64, n: u64) -> Option<u64>"),
+  ("quota_step.rs::lemma_history", "fn lemma_history(used: u64, max: u64, ops: Seq<Op>) ensures run(used, max, ops).0 as int == used as int + net(used, max, ops), ops.len() > 0 ==> match ops.last() { Op::Charge(n) => { let (u, m) = run(used, max, ops.drop_last()); charge_spec(u, n, m).is_some() ==> run(used, max, ops).0 <= m }, _ => true, }, decreases ops.len(),"),
+  ("mount_path.rs::under_spec", "fn under_spec(path: Seq<u8>, prefix: Seq<u8>) -> bool { if is_root(prefix) { path.len() > 0 && path[0] == 0x2f } else { path.len() >= prefix.len() && path.subrange(0, prefix.len() as int) =~= prefix && (path.len() == prefix.len() || path[prefix.len() as int] == 0x2f) } }"),
+  ("mount_path.rs::lemma_resolve_contained", "fn lemma_resolve_contained(path: Seq<u8>, t: Seq<u8>, src: Seq<u8>) requires contained(path), contained(t), contained(src), under_spec(path, t), ensures contained(join_spec(src, rest_spec(path, t))), under_spec(join_spec(src, rest_spec(path, t)), src),"),
+  ("mount_path.rs::is_under_bytes", "verus_spec(r => ensures r == under_spec(path@, prefix@), ))] fn is_under_bytes(path: &[u8], prefix: &[u8]) -> bool"),
+  ("mount_path.rs::is_normalized_bytes", "verus_spec(r => ensures r == contained(p@), ))] fn is_normalized_bytes(p: &[u8]) -> bool"),
+  ("rng_core.rs::lemma_mix_injective", "fn lemma_mix_injective(s: St, e: St, f: St, epoch: u64, k: nat) requires e != f, ensures iter(mix_spec(s, e, epoch), k) != iter(mix_spec(s, f, epoch), k),"),
+  ("rng_core.rs::lemma_never_converge", "fn lemma_never_converge(x: St, y: St, k: nat) requires x != y, ensures iter(x, k) != iter(y, k), decreases k,"),
+  ("rng_core.rs::reseed_mix", "verus_spec( ensures (final(s)[0], final(s)[1], final(s)[2], final(s)[3]) == mix_spec( (old(s)[0], old(s)[1], old(s)[2], old(s)[3]), (e[0], e[1], e[2], e[3]), epoch), ))] fn reseed_mix(s: &mut [u64; 4], e: [u64; 4], epoch: u64)"),
+  ("coresched.rs::inv", "fn inv(w: u64, held: Map<int, u64>) -> bool { &&& held.dom().finite() &&& holders(w) == held.dom().len() &&& forall|c: int| #[trigger] held.contains_key(c) ==> held[c] == owner_of(w) && held[c] != NO_TENANT &&& owner_of(w) <= MAX_TENANT }"),
+  ("coresched.rs::lemma_no_two_tenants", "fn lemma_no_two_tenants(w: u64, held: Map<int, u64>, a: int, b: int) requires inv(w, held), held.contains_key(a), held.contains_key(b), ensures held[a] == held[b],"),
+  ("coresched.rs::lemma_every_execution", "fn lemma_every_execution(steps: Seq<Step>, s: (u64, Map<int, u64>)) requires inv(s.0, s.1), ensures inv(run(s, steps).0, run(s, steps).1), decreases steps.len(),"),
+  ("coresched.rs::core_claim", "verus_spec(res => ensures res == claim_spec(word, tenant), ))] fn core_claim(word: u64, tenant: u64) -> Option<u64>"),
+  ("tlb_ack.rs::lemma_trace_acked_implies_flushed", "fn lemma_trace_acked_implies_flushed( tr: Seq<St>, n: int, k: int, me: int, target: spec_fn(int) -> bool, g: int, ) requires tr.len() > 0, init(tr[0], n), 0 <= k < tr.len(), forall|j: int| 0 <= j < tr.len() - 1 ==> step(#[trigger] tr[j], tr[j + 1], n), all_acked(tr[k], n, me, target, g), ensures all_flushed(tr[k], n, me, target, g),"),
+  ("tlb_ack.rs::blocks", "verus_spec(r => ensures r == (c != me && target && acked < g), ))] fn blocks(c: usize, me: usize, target: bool, acked: u64, g: u64) -> bool"),
+  ("pcid_reuse.rs::lemma_loaded_entries_current", "fn lemma_loaded_entries_current(s: St, c: int, p: int, e: (int, int, nat)) requires inv(s), !(s.pending)(c, p), s.tlb.contains(e), e.0 == c, e.1 == p, ensures e.2 == s.epoch[p],"),
+  ("kpti_plan.rs::in_span", "verus_spec(r => ensures r == overlaps(va, start, len), ))] fn in_span(va: u64, start: u64, len: u64) -> bool"),
+  ("kpti_plan.rs::stack_top_page", "verus_spec(r => ensures match r { Some(p) => aligned(p) && top >= ENTRY_FRAME_MAX && p <= top - ENTRY_FRAME_MAX && (top as int) + (slot as int) <= (p as int) + 4096, None => true, }, ))] fn stack_top_page(top: u64, slot: u64) -> Option<u64>"),
+  ("dma_ledger.rs::owns", "fn owns(&self, p: u64, d: u16) -> bool { exists|i: int| 0 <= i < self.len && self.pfn@[i] == p && self.did@[i] == d }"),
+  ("dma_ledger.rs::lemma_exclusive", "fn lemma_exclusive<const N: usize>(l: &DmaLedger<N>, p: u64, d1: u16, d2: u16) requires l.wf(), l.owns(p, d1), l.owns(p, d2), ensures d1 == d2,"),
+  ("dma_ledger.rs::grant", "verus_spec(r => requires old(self).wf(), ensures final(self).wf(), r == Ok::<(), DmaError>(()) ==> final(self).owns(pfn, did) && final(self).same_except(old(self), pfn), r == Ok::<(), DmaError>(()) ==> forall|d: u16| final(self).owns(pfn, d) ==> d == did, r != Ok::<(), DmaError>(()) ==> *final(self) == *old(self), r == Err::<(), DmaError>(DmaError::Conflict) ==> exists|d: u16| d != did && old(self).owns(pfn, d), r == Err::<(), DmaError>(DmaError::Full) ==> old(self).spec_len() == N, r == Err::<(), DmaError>(DmaError::Full) || r == Err::<(), DmaError>(DmaError::Conflict) || r == Ok::<(), DmaError>(()), (exists|d: u16| d != did && old(self).owns(pfn, d)) ==> r == Err::<(), DmaError>(DmaError::Conflict), ))] fn grant(&mut self, did: u16, pfn: u64) -> Result<(), DmaError>"),
+  ("dma_ledger.rs::revoke", "verus_spec(r => requires old(self).wf(), ensures final(self).wf(), r == old(self).owns(pfn, did), r ==> !final(self).tracked_pfn(pfn) && final(self).same_except(old(self), pfn), !r ==> *final(self) == *old(self), ))] fn revoke(&mut self, did: u16, pfn: u64) -> bool"),
+  ("idle_timer.rs::idle_timer_plan", "verus_spec(r => ensures counts_per_ms == 0 ==> r == IdleTimer::Keep, counts_per_ms != 0 && left_ns.is_none() ==> r == IdleTimer::Off, counts_per_ms != 0 && left_ns.is_some() ==> (match r { IdleTimer::OneShot(c) => c >= 1 && (c == 1 || (c as int) * 1_000_000 <= (left_ns.unwrap() as int) * (counts_per_ms as int)), _ => false, }), ))] fn idle_timer_plan(left_ns: Option<u64>, counts_per_ms: u32) -> IdleTimer"),
+  ("sigmail.rs::prove_take_only_own_mail", "fn prove_take_only_own_mail() { let p: i64 = kani::any(); let q: i64 = kani::any(); kani::assume(p != q); let ops: [(bool, bool, u8, u8); 3] = kani::any(); let mut m = SigMail::new(); let mut twin = SigMail::new(); let mut want_sigs = 0u64; let mut want_unpark: Vec<(u64, u64)> = Vec::new(); let mut i = 0; while i < ops.len() { let (to_p, sig, a, b) = ops[i]; let pid = if to_p { p } else { q }; if sig { m.post_signal(pid, 1u64 << (a % 64)); twin.post_signal(pid, 1u64 << (a % 64)); if to_p { want_sigs |= 1u64 << (a % 64); } } else { m.post_unpark(pid, a as u64, b as u64); twin.post_unpark(pid, a as u64, b as u64); if to_p { want_unpark.push((a as u64, b as u64)); } } i += 1; } let got = m.take(p); assert!(got.sigs == want_sigs); assert!(same_unparks(&got.unpark, &want_unpark)); let other = m.take(q); let other_twin = twin.take(q); assert!(other.sigs == other_twin.sigs); assert!(same_unparks(&other.unpark, &other_twin.unpark)); assert!(m.queued() == 0); }")
 ]
 
 end FormLang.RustGen

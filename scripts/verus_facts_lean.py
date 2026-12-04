@@ -11,6 +11,7 @@ FACTS = [
     ("frame_spec.rs", "lemma_alloc"),
     ("frame_spec.rs", "lemma_free_private"),
     ("frame_spec.rs", "lemma_share"),
+    ("frame_spec.rs", "lemma_mapped_private_not_shareable"),
     ("pt_core.rs", "lemma_cross_root"),
     ("pt_core.rs", "soft_bits_admitted"),
 ]

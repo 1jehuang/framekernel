@@ -35,17 +35,34 @@ theorem flush_free_sound (c : MCall) (hc : c ≠ .map4k) (h0 : (charge c).get .f
   cases c <;> first | exact absurd rfl hc | (revert h0; decide) | rfl
 
 /-- A model call priced with no allocation reaches no frame/page-table allocation counter. -/
-theorem alloc_free_sound (c : MCall) (h0 : (charge c).get .alloc = 0) :
+theorem alloc_free_sound (c : MCall) (hc : c ≠ .unmap4k ∧ c ≠ .protect4k)
+    (h0 : (charge c).get .alloc = 0) :
     none_of [.FrameAlloc, .PtPageAlloc] (halMayCharge c) = true := by
-  cases c <;> first | (revert h0; decide) | rfl
+  cases c <;> first | exact absurd rfl hc.1 | exact absurd rfl hc.2 | (revert h0; decide) | rfl
 
 /-- A model call priced with no zeroing reaches no page-zeroing counter. -/
-theorem zero_free_sound (c : MCall) (h0 : (charge c).get .zero = 0) :
+theorem zero_free_sound (c : MCall) (hc : c ≠ .unmap4k ∧ c ≠ .protect4k)
+    (h0 : (charge c).get .zero = 0) :
     none_of [.PageZeroed] (halMayCharge c) = true := by
-  cases c <;> first | (revert h0; decide) | rfl
+  cases c <;> first | exact absurd rfl hc.1 | exact absurd rfl hc.2 | (revert h0; decide) | rfl
 
-/-- `switchRoot` (snapshot/restore) does exactly one kind of hardware work: a CR3 load. -/
-theorem switchRoot_only_cr3 : halMayCharge .switchRoot = [.Cr3Switch] := by decide
+/-- Gap (found by this link, regression-pinned): since O(1) fork (K-b3,
+lazily shared user page tables), clearing or downgrading a leaf may first
+unshare the page-table path (`private_path` → `make_path_private` →
+`unshare_link` → `alloc_zero`), allocating and zeroing a frame. The side-door
+prices `UNMAP_4K`/`PROTECT_4K` charge no allocation, and the op can now fail
+with ENOMEM. -/
+theorem stale_ops_unshare_excess :
+    halMayCharge .unmap4k = [.PageZeroed, .FrameAlloc] ∧
+    halMayCharge .protect4k = [.PageZeroed, .FrameAlloc] := by decide
+
+/-- `switchRoot` (snapshot/restore) may do only CR3 work plus local TLB
+invalidation: since the PCID switch path (`pcid::switch_cr3` / KPTI CR3
+pair) can reach `tlb::exec` for a recycled PCID, the extracted may-set grew
+from `[Cr3Switch]` to include local page/full flushes. Never a remote
+shootdown, allocation, zeroing or copy. -/
+theorem switchRoot_only_cr3 :
+    halMayCharge .switchRoot = [.Cr3Switch, .TlbLocalPage, .TlbLocalFull] := by decide
 
 /-! ### (e) Real mm syscalls vs the `linux_run` price list
 
@@ -63,16 +80,20 @@ def linuxMay (op : LinuxOp) : List HalCost := (progCalls (linuxRunP op)).flatMap
 
 def subL (a b : List HalCost) : Bool := a.all (b.contains ·)
 
-/-- Real `munmap` does no hardware work beyond what `linux_run`'s `Munmap`
-(unmap4k × n + one flush) prices. -/
-theorem munmap_within_price (n : Nat) : subL (sysMayCharge .munmap) (linuxMay (.Munmap n)) = true := by
+/-- Gap: real `munmap` may also reach a CR3 switch (file write-back path),
+which `linux_run`'s `Munmap` does not price. (Its K-b3 path-unsharing
+allocation is inside `halMayCharge .unmap4k`, see `stale_ops_unshare_excess`.)
+Before K-b3 this was `subL ... = true` (no excess). -/
+theorem munmap_excess (n : Nat) :
+    (sysMayCharge .munmap).filter (fun k => !(linuxMay (.Munmap n)).contains k) =
+      [.Cr3Switch] := by
   simp only [linuxMay, linuxRunP, progCalls]; decide
 
 /-- Gap (documented, regression-pinned): real `mprotect` may also allocate and
 zero (CoW break via `alloc_frame_reclaim`), which the `Mprotect` price omits. -/
 theorem mprotect_excess (n : Nat) :
     (sysMayCharge .mprotect).filter (fun k => !(linuxMay (.Mprotect n)).contains k) =
-      [.PageZeroed, .PtPageAlloc, .FrameAlloc] := by
+      [.Cr3Switch, .PtPageAlloc] := by
   simp only [linuxMay, linuxRunP, progCalls]; decide
 
 /-- Gap: real `mmap` may also flush TLBs (MAP_FIXED replace via `unmap_owned_4k`)

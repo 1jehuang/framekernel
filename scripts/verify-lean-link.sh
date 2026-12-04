@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Lean <-> Rust link gate for the side door (docs/LEAN-RUST-LINK.md).
 #
-# 1. Drift: sidedoor.rs must still generate exactly ~/form-lang/FormLang/
+# 1. Drift: sidedoor.rs must still generate exactly proofs/lean/RkProofs/
 #    RustSidedoorGen.lean, and hand-mirrored fns must match their pinned hashes.
 # 2. Proof: FormLang.RustLink (Tenancy theorems instantiated with the Rust code)
 #    builds with no sorry and only standard axioms.
@@ -10,8 +10,7 @@
 # Light: a few seconds of Lean elaboration once form-lang is built.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-FORM="${FORM_LANG:-$HOME/form-lang}"
-export FORM_LANG="$FORM"
+LEAN="$ROOT/proofs/lean"
 X="$ROOT/scripts/sidedoor-lean-extract.py"
 SRC="${SIDEDOOR_SRC:-$ROOT/crates/kernel/src/sidedoor.rs}"
 export SIDEDOOR_HAL_SRC="${SIDEDOOR_HAL_SRC:-$(dirname "$SRC")/sidedoor_hal.rs}"
@@ -22,18 +21,20 @@ export KERNEL_SRC_DIR="${KERNEL_SRC_DIR:-$(dirname "$SRC")}"
 echo "[lean-link] drift check"
 python3 "$X" --check
 python3 "$ROOT/scripts/verus_facts_lean.py" --check
-"$ROOT/scripts/verify-pt-walk-lean.sh"  # pt_core walker == MMU spec in Lean, + mutants
 "$ROOT/scripts/verify-pt-cross-lean.sh"  # pt_core map/unmap cross-root + sidedoor check in Lean, + mutants
+"$ROOT/scripts/verify-snapshot-lean.sh"  # snapshot freeze/thaw/fork isolation, reseed, clock + mutants
+"$ROOT/scripts/verify-cost-lean.sh"  # cost bounds + billing + mutants
+"$ROOT/scripts/verify-pt-walk-lean.sh"  # pt_core walker == MMU spec in Lean, + mutants
 # form-lang's generated isolationFacts must be the repo's reviewed pin.
-python3 - "$FORM/FormLang/RustHalCostGen.lean" "$ROOT/scripts/isolation-facts.pinned" <<'PY'
+python3 - "$LEAN/RkProofs/RustHalCostGen.lean" "$ROOT/scripts/isolation-facts.pinned" <<'PY'
 import sys
 g, p = open(sys.argv[1]).read(), open(sys.argv[2]).read()
-if p not in g: sys.exit("[lean-link] FAIL: form-lang isolationFacts != scripts/isolation-facts.pinned")
+if p not in g: sys.exit("[lean-link] FAIL: RkProofs isolationFacts != scripts/isolation-facts.pinned")
 PY
 
-echo "[lean-link] lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink FormLang.RustAddrSpace FormLang.RustIsolation"
-(cd "$FORM" && lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink FormLang.RustAddrSpace FormLang.RustIsolation >/dev/null)
-ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLink\nimport FormLang.RustTenancyLink\nimport FormLang.RustAddrSpace\nimport FormLang.RustIsolation\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+echo "[lean-link] lake build RkProofs (proofs/lean)"
+(cd "$LEAN" && lake build RkProofs >/dev/null)
+ax=$(cd "$LEAN" && printf 'import RkProofs\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
   "$(for t in linux_run_exact rk_linux_zero_cost check_sound restrict_sub rk_cap_tenant_scoped \
       rk_share_public_only rk_cross_tenant_flush_unskippable snapshotCost_le rk_snapshot_o1 \
       restoreOk_owner rk_restore_owner_only shared_always_flushes unaware_always_flushes \
@@ -43,7 +44,7 @@ ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLin
       linuxRunM_matches_mirror restore_matches_mirror unmapDeferred_matches_mirror \
       addThread_ok becomeAware_ok call_total drain_total snapshot_total casMap_cost rk_cShare_extracted rk_cSnap_extracted addC_eq_release; do
       echo "#print axioms FormLang.RustLink2.$t"; done)" \
-  "$(for t in stale_ops_no_tlb flush_free_sound alloc_free_sound zero_free_sound switchRoot_only_cr3 munmap_within_price mprotect_excess mmap_excess; do
+  "$(for t in stale_ops_no_tlb flush_free_sound alloc_free_sound zero_free_sound stale_ops_unshare_excess switchRoot_only_cr3 munmap_excess mprotect_excess mmap_excess; do
       echo "#print axioms FormLang.RustHalLink.$t"; done)" \
   "$(for t in admitted_wf rust_admitted_refines checkM_ok uaccess_core_agree valid_in_window uacc_own uaccess_wf rust_uaccess_refines; do
       echo "#print axioms FormLang.RustTenancyLink.$t"; done)" \
@@ -53,27 +54,30 @@ ax=$(cd "$FORM" && printf 'import FormLang.RustLink2\nimport FormLang.RustHalLin
       files_isolated pids_isolated dma_isolated reachable_mem isolation_facts_pinned \
       roots_disjoint_of_siblings noninterference_siblings; do
       echo "#print axioms FormLang.RustIsolation.$t"; done)" \
+  "$(for t in purge_lift rk_tenant_isolation; do echo "#print axioms RkProofs.EndToEnd.$t"; done)" \
   | lake env lean --stdin 2>&1)
 if grep -Eq 'sorryAx|error' <<<"$ax"; then echo "$ax"; echo "[lean-link] FAIL: sorry/error"; exit 1; fi
 if grep -o 'axioms: \[[^]]*\]' <<<"$ax" | tr -d '[]' | tr ',' '\n' | sed 's/axioms://; s/ //g' \
    | grep -v '^$' | grep -vxE 'propext|Classical.choice|Quot.sound' | grep -q .; then
   echo "$ax"; echo "[lean-link] FAIL: non-standard axiom"; exit 1; fi
 echo "[lean-link] mutants (each must break the Lean link)"
-# Sandbox: a copy of form-lang's built oleans; mutated modules are regenerated
+# Sandbox: a copy of the built oleans (form-lang dep + RkProofs); mutated modules are regenerated
 # and the whole Rust-link chain recompiled there (`lean --root`), so the stock
 # build is untouched. A control run (no mutation) must pass first, otherwise a
 # "kill" would be vacuous.
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/FormLang"
-cp "$FORM/.lake/build/lib/lean/FormLang/"*.olean "$tmp/FormLang/"
-for f in RustLink RustRuntime RustLink2 RustHalLink RustTenancyLink RustAddrSpace RustIsolation; do cp "$FORM/FormLang/$f.lean" "$tmp/FormLang/"; done
-CHAIN=(RustSidedoorGen RustLink RustRuntime RustSidedoorOps RustHalCostGen RustLink2 RustHalLink RustTenancyLink RustAddrSpace RustIsolation)
+mkdir -p "$tmp/FormLang" "$tmp/RkProofs"
+cp -r "$LEAN/.lake/packages/form-lang/.lake/build/lib/lean/FormLang/." "$tmp/FormLang/"
+cp "$LEAN/.lake/packages/form-lang/.lake/build/lib/lean/FormLang.olean" "$tmp/" 2>/dev/null || true
+cp "$LEAN/.lake/build/lib/lean/RkProofs/"*.olean "$tmp/RkProofs/"
+for f in RustLink RustRuntime RustLink2 RustHalLink RustTenancyLink RustAddrSpace RustIsolation EndToEnd; do cp "$LEAN/RkProofs/$f.lean" "$tmp/RkProofs/"; done
+CHAIN=(RustSidedoorGen RustLink RustRuntime RustSidedoorOps RustHalCostGen RustLink2 RustHalLink RustTenancyLink RustAddrSpace RustIsolation EndToEnd)
 relean() {  # regenerate from the given env, then recompile the chain; 0 = all proofs hold
-  env "$@" SIDEDOOR_LEAN_OUT="$tmp/FormLang/RustSidedoorGen.lean" SIDEDOOR_PINS="$tmp/pins.txt" \
+  env "$@" SIDEDOOR_LEAN_OUT="$tmp/RkProofs/RustSidedoorGen.lean" SIDEDOOR_PINS="$tmp/pins.txt" \
     python3 "$X" --write >/dev/null 2>&1 || return 2
   local f
   for f in "${CHAIN[@]}"; do
-    (cd "$tmp" && LEAN_PATH="$tmp" lean --root="$tmp" "FormLang/$f.lean" -o "FormLang/$f.olean" >"$tmp/last.log" 2>&1) || return 1
+    (cd "$tmp" && LEAN_PATH="$tmp" lean --root="$tmp" "RkProofs/$f.lean" -o "RkProofs/$f.olean" >"$tmp/last.log" 2>&1) || return 1
   done
 }
 relean SIDEDOOR_SRC="$SRC" || { cat "$tmp/last.log"; echo "[lean-link] FAIL: control (unmutated) does not compile in sandbox"; exit 1; }
@@ -118,10 +122,10 @@ done
 
 echo "[lean-link] syscall mutant on linux_abi.rs"
 ksrc=$(dirname "$SRC"); mkdir -p "$tmp/k"; cp -r "$ksrc/." "$tmp/k/"
-m='s/        paging::unmap_owned_range(addr, pages, mm::dealloc_frame);/        let _ = alloc_frame_reclaim(); paging::unmap_owned_range(addr, pages, mm::dealloc_frame);/'
+m='s/        if let Err(e) = paging::try_unmap_owned_range(addr, pages, mm::dealloc_frame) {/        let _ = alloc_table(); if let Err(e) = paging::try_unmap_owned_range(addr, pages, mm::dealloc_frame) {/'
 sed "$m" "$ksrc/linux_abi.rs" > "$tmp/k/linux_abi.rs"
 if cmp -s "$tmp/k/linux_abi.rs" "$ksrc/linux_abi.rs"; then echo "[lean-link] syscall mutant did not apply"; exit 1; fi
-kill_check "munmap allocates: $m" KERNEL_SRC_DIR="$tmp/k"
+kill_check "munmap allocates a page-table page (beyond its K-b3 unshare frame): $m" KERNEL_SRC_DIR="$tmp/k"
 cp "$ksrc/linux_abi.rs" "$tmp/k/linux_abi.rs"
 
 echo "[lean-link] uaccess mutants on the user-range gate (uaccess.rs re-exports pt_core's)"

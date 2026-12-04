@@ -1,4 +1,4 @@
-import FormLang.RustIsolation
+import RkProofs.RustIsolation
 import RkProofs.RustSnapshotGen
 
 /-!

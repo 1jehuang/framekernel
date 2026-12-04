@@ -8,3 +8,6 @@ import RkProofs.EndToEnd
 import RkProofs.RustBilling
 import RkProofs.RustPtCross
 import RkProofs.RustCheckSpec
+import RkProofs.RustIsolation
+import RkProofs.RustCost
+import RkProofs.RustSnapshot
