@@ -48,6 +48,8 @@ pub mod ena;
 pub(crate) mod frame_bitmap;
 pub(crate) mod frame_bump;
 pub(crate) mod frame_charge;
+pub(crate) mod ipi_charge;
+pub mod ipi_quota;
 pub(crate) mod frame_scrub;
 pub(crate) mod frame_stack;
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]

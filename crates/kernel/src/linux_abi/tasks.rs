@@ -689,7 +689,7 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
 /// only once they may enter Ring 3; the BSP always (it idles in `pick`).
 fn kick_cpu(cpu: usize) {
     if cpu == 0 || hal::percpu::ap_entry_allowed() {
-        hal::percpu::send_resched_ipi(cpu);
+        hal::percpu::send_resched_ipi_charged(cpu);
     }
 }
 
@@ -701,7 +701,7 @@ fn kick_idle_aps(s: &Sched) {
     // The BSP idles in `pick` (HLT, possibly with no timer armed): a wake
     // from an AP must interrupt it too.
     for cpu in s.rq.kick_targets(hal::percpu::online(), hal::percpu::cpu_id()) {
-        hal::percpu::send_resched_ipi(cpu);
+        hal::percpu::send_resched_ipi_charged(cpu);
     }
 }
 
@@ -1840,7 +1840,7 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
                 s.doom[c] = Some(pid);
                 // Ring 3 resched IPI runs the preempt hook now; if it races
                 // this lock, the CPU's next tick retires the task.
-                hal::percpu::send_resched_ipi(c);
+                hal::percpu::send_resched_ipi_charged(c);
             } else if sig != 0 {
                 // Its disposition lives on that CPU: queue the signal for
                 // its next syscall return or park (Linux kill is async).

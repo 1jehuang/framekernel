@@ -145,6 +145,15 @@ pub fn send_resched_ipi(cpu: usize) {
     }
 }
 
+/// As [`send_resched_ipi`] for a kick a tenant caused (wake, fork, kill):
+/// charged to the tenant's IPI rate quota first (K-e).
+pub fn send_resched_ipi_charged(cpu: usize) {
+    if cpu < online() {
+        crate::ipi_quota::charge();
+        crate::tlb::send_vector(cpu, RESCHED_VECTOR);
+    }
+}
+
 /// Scheduler hook an AP runs after each wakeup once AP entry is allowed.
 pub fn set_ap_idle_hook(hook: fn()) {
     AP_IDLE_HOOK.store(hook as usize, Ordering::Release);

@@ -343,6 +343,11 @@ impl Initiator for X86 {
         GEN.publish(generation);
     }
     fn send_ipi(&mut self, cpu: usize) {
+        // K-e: a user-scoped shootdown is tenant-caused; each IPI takes a
+        // token from the tenant's rate quota first (waits, never drops).
+        if self.user_only || self.root != 0 {
+            crate::ipi_quota::charge();
+        }
         // Fixed delivery, physical destination, level assert.
         crate::lapic::send_ipi(
             LAPIC.load(Ordering::Relaxed),
