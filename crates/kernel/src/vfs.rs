@@ -1109,14 +1109,14 @@ impl VfsState {
     /// a whiteout hides older layers. Cost grows with layer depth.
     #[cfg(test)]
     fn lookup_walk<'a>(mut cur: Option<&'a VfsLayer>, path: &str) -> Option<&'a OverlayEntry> {
+        use crate::vfs_index_merge::{WalkStep, walk_step};
         while let Some(layer) = cur {
-            if let Some(e) = layer.entries.get(path) {
-                return match e {
-                    OverlayEntry::Whiteout => None,
-                    other => Some(other),
-                };
+            let e = layer.entries.get(path);
+            match walk_step(e.is_some(), matches!(e, Some(OverlayEntry::Whiteout))) {
+                WalkStep::Below => cur = layer.parent.as_deref(),
+                WalkStep::Hidden => return None,
+                WalkStep::Found => return e,
             }
-            cur = layer.parent.as_deref();
         }
         None
     }
@@ -1144,10 +1144,13 @@ impl VfsState {
             // Path-copy only this layer's changes into the parent's merged
             // index: O(|overlay|), the parent index is shared.
             let mut index = parent.as_ref().map(|p| p.index.clone()).unwrap_or_default();
+            // Verus `vfs_index_merge::lemma_index_refines_walk`: folding
+            // `index_edit` over layers equals the walk, for any depth.
+            use crate::vfs_index_merge::{IndexEdit, index_edit};
             for (k, e) in &entries {
-                match e {
-                    OverlayEntry::Whiteout => index.remove(k),
-                    e => index.insert(k, e.clone()),
+                match index_edit(matches!(e, OverlayEntry::Whiteout)) {
+                    IndexEdit::Remove => index.remove(k),
+                    IndexEdit::Insert => index.insert(k, e.clone()),
                 }
             }
             let layer = Arc::new(VfsLayer { parent, entries, index });

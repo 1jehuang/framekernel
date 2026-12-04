@@ -56,6 +56,7 @@ pub mod userns;
 pub mod vdso;
 pub mod vfs;
 pub mod vfs_index;
+pub mod vfs_index_merge;
 pub mod vfs_index_step;
 #[cfg(test)]
 mod vfs_refine;
