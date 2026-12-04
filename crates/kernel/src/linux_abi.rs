@@ -2300,14 +2300,24 @@ impl ProcessContext {
     }
 
     fn read_user_cstr(&self, ptr: u64) -> Result<String, i64> {
-        let mut out = Vec::new();
-        let mut byte = [0u8; 1];
-        for i in 0..4096u64 {
-            self.copy_in(ptr.checked_add(i).ok_or(-EFAULT)?, &mut byte)?;
-            if byte[0] == 0 {
+        // Copy in chunks that never cross a page boundary: a chunk is either
+        // wholly mapped or faults as one, so bytes past the NUL in the same
+        // page are readable exactly when the NUL is (Linux
+        // strncpy_from_user). One uaccess per chunk instead of per byte:
+        // path-heavy builds spent ~29k cycles per statx here.
+        const PATH_MAX: usize = 4096;
+        let mut out = Vec::with_capacity(64);
+        let mut buf = [0u8; 256];
+        while out.len() < PATH_MAX {
+            let at = ptr.checked_add(out.len() as u64).ok_or(-EFAULT)?;
+            let to_page = 4096 - (at & 4095) as usize;
+            let k = buf.len().min(to_page).min(PATH_MAX - out.len());
+            self.copy_in(at, &mut buf[..k])?;
+            if let Some(z) = buf[..k].iter().position(|&b| b == 0) {
+                out.extend_from_slice(&buf[..z]);
                 return String::from_utf8(out).map_err(|_| -EINVAL);
             }
-            out.push(byte[0]);
+            out.extend_from_slice(&buf[..k]);
         }
         Err(-36) // -ENAMETOOLONG: no NUL within PATH_MAX, as Linux getname().
     }
