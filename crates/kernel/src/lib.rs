@@ -16,9 +16,9 @@ pub mod inet;
 pub mod lazyfs;
 mod linux_abi;
 pub mod mounts;
-pub mod pathwalk;
 pub mod net;
 pub mod ownership;
+pub mod pathwalk;
 pub mod proc;
 pub mod procmaps;
 pub mod proofs;
@@ -28,9 +28,10 @@ pub mod rng;
 pub mod runq;
 pub mod sched;
 mod scripted;
+pub mod sidedoor;
+pub mod sidedoor_hal;
 mod signal;
 pub mod smol_net;
-pub mod sidedoor;
 pub mod snapshot;
 pub mod snapshot_image;
 pub(crate) mod snapshot_reader;
@@ -204,7 +205,10 @@ fn run_build_fixture_in(
     // PML4s without a per-page unmap): no leaf may still reference a shared
     // frame, or the frame would never be freed.
     let mapped = hal::mm::shared_mapped_refs();
-    assert!(mapped == 0, "{path}: {mapped} shared-frame refs leaked by teardown");
+    assert!(
+        mapped == 0,
+        "{path}: {mapped} shared-frame refs leaked by teardown"
+    );
     let tsc_hz = hal::rng::tsc_hz().0.max(1);
     kprintln!(
         "[workload] {} {} status={} cycles={} ms={} frames_in_use={} shared_ro={} shared_freed={} heap={}K label={}",
@@ -1088,7 +1092,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 let mut ctrl = hal::nvme::NvmeController::init(dev).expect("M6e: nvme init");
                 let mut cas = cas::SharedCasCache::new(64 * 1024);
                 let payload = b"justrust-cas-rlib-block-v1";
-                let (digest, blob) = cas.intern(payload, cas::Label::Public).expect("M6e: cas intern");
+                let (digest, blob) = cas
+                    .intern(payload, cas::Label::Public)
+                    .expect("M6e: cas intern");
                 let mut sector = [0u8; 512];
                 sector[..4].copy_from_slice(&(blob.len() as u32).to_le_bytes());
                 sector[4..4 + blob.len()].copy_from_slice(&blob);
@@ -1631,6 +1637,14 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             "[rust-kernel] M6c ok: per-process isolated PML4 verified ({:#x} vs {:#x})",
             pml4_a,
             pml4_b
+        );
+
+        // Side-door refinement: HalMapper pays the model's list prices.
+        if let Err(e) = sidedoor_hal::boot_selftest() {
+            panic!("sidedoor HalMapper refinement: {}", e);
+        }
+        kprintln!(
+            "[rust-kernel] sidedoor ok: HalMapper refines list prices (1 flush per munmap/mprotect, 0 for deferred unmap until drain)"
         );
 
         // M9a: Verify clone_user_pml4 isolates parent and child memory for fork()

@@ -532,13 +532,11 @@ mod x86_64 {
             }
         }
         fn alloc_table(&mut self) -> Option<u64> {
+            // `alloc_frame` already zeroed it (`scrub_before_exposure`,
+            // Kani `cost_fresh_frame_zeroed_exactly_once`): a table page is
+            // zeroed once, not twice.
             let frame = mm::alloc_frame()?;
             crate::cost::add(crate::cost::Cost::PtPageAlloc, 1);
-            crate::cost::add(crate::cost::Cost::PageZeroed, 1);
-            // SAFETY: newly allocated frame is exclusively ours; zero it before linking.
-            unsafe {
-                core::ptr::write_bytes(crate::phys::ptr::<u8>(frame.addr()), 0, PAGE_SIZE as usize)
-            };
             Some(frame.addr())
         }
     }
@@ -708,6 +706,54 @@ mod x86_64 {
                 let f = mm::SharedFrame::from_shared_leaf(a);
                 mm::shared_dec(f);
                 super::hands_out_shared(e).then_some(Unmapped::Shared(f))
+            }
+            super::Reclaim::Owned(a) => Some(Unmapped::Owned(PhysFrame::from_cleared_leaf(a))),
+        }
+    }
+
+    /// Clear a leaf without a shootdown (see [`super::StaleLeaf`]).
+    pub fn unmap_4k_stale(vaddr: u64) -> Option<super::StaleLeaf> {
+        let root = read_cr3();
+        if fork_mapping_locked(root) {
+            return None;
+        }
+        let e = walk::unmap_4k_entry_in(&mut ActiveTables, root, vaddr)?;
+        Some(super::StaleLeaf {
+            entry: e,
+            root,
+            seq: super::stale_tick(),
+        })
+    }
+
+    /// Downgrade a leaf to read-only without a shootdown. Refuses writable
+    /// flags (an upgrade may need a CoW/share break, which flushes first).
+    pub fn protect_4k_stale(vaddr: u64, flags: PageFlags) -> bool {
+        let root = read_cr3();
+        if flags.0 & FLAG_WRITABLE != 0 || fork_mapping_locked(root) {
+            return false;
+        }
+        walk::protect_page_in(&mut ActiveTables, root, vaddr, flags).is_some()
+    }
+
+    /// One shootdown covering every stale leaf of `root` cleared so far.
+    pub fn flush_stale(root: u64) -> super::FlushAck {
+        let seq = super::stale_tick();
+        let ok = if root == read_cr3() {
+            crate::tlb::flush_root_cpus(root)
+        } else {
+            crate::tlb::flush_all_cpus_scoped(false)
+        };
+        super::FlushAck { root, seq, ok }
+    }
+
+    pub fn retire_stale(leaf: super::StaleLeaf, ack: &super::FlushAck) -> Option<Unmapped> {
+        let ok = super::may_retire(leaf.seq, leaf.root, ack.seq, ack.root, ack.ok);
+        match super::reclaim_leaf(leaf.entry, ok) {
+            super::Reclaim::Leak => None,
+            super::Reclaim::Shared(a) => {
+                let f = mm::SharedFrame::from_shared_leaf(a);
+                mm::shared_dec(f);
+                super::hands_out_shared(leaf.entry).then_some(Unmapped::Shared(f))
             }
             super::Reclaim::Owned(a) => Some(Unmapped::Owned(PhysFrame::from_cleared_leaf(a))),
         }
@@ -1102,8 +1148,8 @@ mod x86_64 {
         unsafe {
             let src = crate::phys::ptr::<u64>(cur_pml4) as *const u64;
             let dst = crate::phys::ptr::<u64>(new_frame.addr());
-            core::ptr::write_bytes(dst, 0, 512);
-            crate::cost::add(crate::cost::Cost::PageZeroed, 1);
+            // No zeroing: the frame is fresh from `alloc_frame` (already
+            // zeroed) and the loop below writes all 512 entries anyway.
             // Share the kernel-half direct map (slots 256..511) and slot 0,
             // which is empty once the kernel runs from the kernel half (only
             // the legacy BIOS entry still keeps a low identity map there).
@@ -1830,6 +1876,146 @@ pub fn unmap_4k_entry(vaddr: u64) -> Option<Unmapped> {
     {
         let _ = vaddr;
         None
+    }
+}
+
+/// A leaf cleared without a TLB shootdown (deferred flush, side door).
+///
+/// Linear: its frame is reclaimed only by [`retire_stale`] with a
+/// [`FlushAck`] from a shootdown of the same root that *started after* the
+/// clear. Dropping it leaks the frame (never reissued while a stale
+/// translation may exist). Until retired, CPUs may still reach the old frame
+/// through cached translations of the same address space only.
+#[must_use = "dropping a StaleLeaf leaks its frame"]
+#[derive(Debug)]
+pub struct StaleLeaf {
+    entry: u64,
+    root: u64,
+    seq: u64,
+}
+
+impl StaleLeaf {
+    /// Root (CR3) whose leaf was cleared.
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+}
+
+/// Proof that every CPU that may cache `root` was flushed after `seq`.
+/// Only [`flush_stale`] constructs one.
+#[derive(Debug)]
+pub struct FlushAck {
+    root: u64,
+    seq: u64,
+    ok: bool,
+}
+
+impl FlushAck {
+    /// Whether every CPU acknowledged.
+    pub fn acked(&self) -> bool {
+        self.ok
+    }
+}
+
+static STALE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Totally ordered ticket. A leaf takes one *after* its clear; a flush
+/// takes one *before* it starts, so `leaf.seq < ack.seq` implies the clear
+/// happened before the flush began.
+#[cfg_attr(
+    not(any(kani, target_os = "uefi", target_os = "none")),
+    allow(dead_code)
+)]
+fn stale_tick() -> u64 {
+    STALE_SEQ.fetch_add(1, Ordering::SeqCst)
+}
+
+/// The retire rule (Kani `stale_leaf_never_reclaimed_early`).
+#[inline]
+pub(crate) const fn may_retire(
+    leaf_seq: u64,
+    leaf_root: u64,
+    ack_seq: u64,
+    ack_root: u64,
+    ok: bool,
+) -> bool {
+    ok && leaf_root == ack_root && leaf_seq < ack_seq
+}
+
+/// Clear a 4 KiB leaf of the active root with no shootdown.
+pub fn unmap_4k_stale(vaddr: u64) -> Option<StaleLeaf> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::unmap_4k_stale(vaddr)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = vaddr;
+        None
+    }
+}
+
+/// Downgrade a leaf of the active root (no W) with no shootdown; the caller
+/// must [`flush_stale`] before any Linux-visible point.
+pub fn protect_4k_stale(vaddr: u64, flags: PageFlags) -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::protect_4k_stale(vaddr, flags)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (vaddr, flags);
+        false
+    }
+}
+
+/// One shootdown of `root` (all CPUs that may cache it).
+pub fn flush_stale(root: u64) -> FlushAck {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::flush_stale(root)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        FlushAck {
+            root,
+            seq: STALE_SEQ.fetch_add(1, Ordering::SeqCst),
+            ok: false,
+        }
+    }
+}
+
+/// Reclaim a stale leaf's frame; `None` (leaked) unless `ack` covers it.
+pub fn retire_stale(leaf: StaleLeaf, ack: &FlushAck) -> Option<Unmapped> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        x86_64::retire_stale(leaf, ack)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (leaf, ack);
+        None
+    }
+}
+
+#[cfg(kani)]
+mod stale_proofs {
+    /// A stale leaf is reclaimed only after an acknowledged shootdown of its
+    /// own root that began after the clear; any other ack leaks it.
+    #[kani::proof]
+    fn stale_leaf_never_reclaimed_early() {
+        let (ls, lr, as_, ar, ok): (u64, u64, u64, u64, bool) = (
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+        );
+        let entry: u64 = kani::any();
+        let r = super::reclaim_leaf(entry, super::may_retire(ls, lr, as_, ar, ok));
+        if !ok || lr != ar || ls >= as_ {
+            assert!(r == super::Reclaim::Leak);
+        }
     }
 }
 

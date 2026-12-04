@@ -87,10 +87,21 @@ kernel ...`).
 
 ## Unproven (honest list)
 
-1. **Refinement gap.** All side-door proofs are over `CountingMapper`, a
-   ghost meter charging list prices. Nothing proves the production HAL
-   charges those prices end to end (H1-H7 prove the walks; `FLUSH` and the
-   root switch are not proved), nor that real syscalls refine `linux_run`.
+1. **Refinement gap (narrowed).** The side-door proofs are generic over
+   `Mapper`; `sidedoor_hal::HalMapper` is the production instance (one HAL
+   call per model call). The boot check `sidedoor_hal::boot_selftest`
+   (QEMU, and bare metal through the same boot path) measures `hal::cost`
+   counters per op and requires: populate n = n data frames + <= 3n table
+   frames, each zeroed exactly once, 0 flushes; munmap/mprotect n = exactly
+   one root shootdown for n = 1 and 16; deferred unmap = 0 flushes, leaves
+   absent, one flush at drain. PTE read/write counts are not observable at
+   runtime and rest on H1-H5. Deferral is sound by HAL Kani
+   `stale_leaf_never_reclaimed_early` (a cleared leaf's frame is reclaimed
+   only after an acknowledged shootdown of its root that began after the
+   clear; mutant-checked). Still open: `FLUSH` itself (H8) and that real
+   Linux syscalls refine `linux_run`. Found by the check and fixed: page
+   table pages and new user PML4s were zeroed twice (`alloc_table`,
+   `create_user_pml4`).
 2. **Not reachable from userspace.** No ioctl/`/dev` node; no production
    `Mapper`. Until wired, the side door delivers no speedup.
 3. **O(1) fork of memory** is not implemented; fork is COW O(mapped pages).
@@ -104,7 +115,19 @@ kernel ...`).
    reseeding `thaw`); `SandboxRng` is not `Clone` (12abb5a), so the side
    door cannot hand out a replayed stream by construction.
 
-Naming: Lean `sidedoor_snapshot_O1` is the Kani harness `sidedoor_snapshot_o1` (Rust snake case).
+## Lean name map (form-lang c347d11)
+
+| Lean | kernel |
+|---|---|
+| `linux_zero_cost`, `cap_tenant_scoped`, `share_public_only`, `cross_tenant_flush_unskippable`, `unaware_linux_only`, `quota_bounds_aware` | same-named Kani harnesses |
+| `Isa.sidedoor_snapshot_o1` | `sidedoor_snapshot_o1` |
+| `KParams.fork_reseeds`, `KParams.restore_owner_only` | covered by `sidedoor_snapshot_o1` (side door) and `snapshot::owner_proofs::restore_owner_only_thaw` (production thaw) |
+| `Isa.sidedoor_flush_scoped` | `unaware_linux_only` (case 0) plus the boot check's deferred-unmap row |
+| (not modeled in Lean) | `sidedoor_batch_map_exact`, `cas_map_zero_copy` |
+
+Lean's cost vector is ISA-level (instr, lines, loads, ptWrites, flush); the
+kernel's is HAL-level (reads, writes, allocs, flushes, bytes, zeroed). The
+link is the HAL price list above, not a field-for-field equality.
 
 ## Lean link
 
