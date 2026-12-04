@@ -76,6 +76,20 @@ def main():
                     f"restores {undo_del} of its deleted lines"
                 )
                 break
+    # Pinned lines (scripts/stale-guard-pins.txt on BASE, "path<TAB>line"):
+    # launch-critical lines a stale overwrite must never drop, even when the
+    # heuristic above misses it (c079320 silently reverted c8a-combined.sh's
+    # SPOT=0 budgeting). Remove a pin in the same commit to change it on purpose.
+    pins = git("show", f"{base}:scripts/stale-guard-pins.txt", ok=True) or ""
+    newpins = git("show", f"{new}:scripts/stale-guard-pins.txt", ok=True) or ""
+    for pin in pins.splitlines():
+        if not pin.strip() or pin.startswith("#") or "\t" not in pin:
+            continue
+        if pin not in newpins.splitlines():
+            continue  # pin deliberately removed in this change
+        path, want = pin.split("\t", 1)
+        if path in files and want not in (git("show", f"{new}:{path}", ok=True) or ""):
+            hits.append(f"  {path}: drops pinned line (scripts/stale-guard-pins.txt): {want[:90]}")
     if hits:
         print("REFUSING: change looks built from a stale tree (it undoes recent commits):")
         print("\n".join(hits))

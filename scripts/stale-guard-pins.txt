@@ -1,0 +1,8 @@
+# path<TAB>exact substring that must stay in that file (see stale-guard.py).
+scripts/c8a-combined.sh	if [[ $SPOT != 1 ]]; then
+scripts/c8a-combined.sh	ONDEMAND_USD_H="${ONDEMAND_USD_H:-$OD}"
+scripts/c8a-combined.sh	"${SNAP_EXTRA_SECS:=750}"
+scripts/c8a-combined.sh	"${FORKRSS_EXTRA_SECS:=300}"
+scripts/c8a-combined.sh	"${FC_SAMPLE_SECS:=22}"
+scripts/c8a-combined.sh	"${NVME_FAILFAST:=1}"
+scripts/aws-metal-boot-test.sh	. "$ROOT/scripts/aws-serial-watch.sh"
