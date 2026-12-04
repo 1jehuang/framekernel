@@ -160,3 +160,7 @@ uaccess::copy_to_user = cost_usercopy_linear_and_single_copy
 uaccess::take_memcg_oom = OPEN
 xstate::compacted = EXEMPT: O(1) register/atomic read or pure check, no table/flush/IPI/alloc effect
 xstate::enabled = EXEMPT: O(1) register/atomic read or pure check, no table/flush/IPI/alloc effect
+paging::try_unmap_owned_range = cost_try_unmap_owned_range_le6,cost_unmap_4k_exact
+paging::try_protect_range = cost_try_protect_range_one_per_shared_table,cost_protect_page_one_walk
+paging::try_prepare_unmap = cost_try_unmap_owned_range_le6
+paging::inject_pt_alloc_failures = EXEMPT: test-only fault injection counter, O(1) atomic store, never on a production path

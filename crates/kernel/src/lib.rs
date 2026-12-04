@@ -1710,6 +1710,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         // intact; then the retry succeeds and unmaps.
         let pml4_fork2 = hal::paging::clone_user_pml4(pml4_a).expect("K-b3: second fork");
         hal::paging::switch_pml4(pml4_fork2);
+        // Phase A under OOM fails cleanly too, and changes nothing.
+        hal::paging::inject_pt_alloc_failures(64);
+        assert_eq!(hal::paging::try_prepare_unmap(test_va, 1), Err(-12), "K-b3: phase A OOM");
         hal::paging::inject_pt_alloc_failures(64);
         let r = hal::paging::try_unmap_owned_range(test_va, 1, |_| {});
         hal::paging::inject_pt_alloc_failures(0);
@@ -1724,8 +1727,15 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             |_, _| {},
         );
         assert!(r.is_ok(), "K-b3: protect after injection cleared");
-        hal::paging::try_unmap_owned_range(test_va, 1, hal::mm::dealloc_frame)
-            .expect("K-b3: munmap retry");
+        // Two-phase: after phase A, phase B needs no frame even under OOM.
+        // Fork again first so the path is shared once more.
+        let pml4_fork3 = hal::paging::clone_user_pml4(pml4_fork2).expect("K-b3: third fork");
+        hal::paging::try_prepare_unmap(test_va, 1).expect("K-b3: phase A");
+        hal::paging::inject_pt_alloc_failures(64);
+        let b = hal::paging::try_unmap_owned_range(test_va, 1, hal::mm::dealloc_frame);
+        hal::paging::inject_pt_alloc_failures(0);
+        assert_eq!(b, Ok(()), "K-b3: phase B allocated after phase A");
+        let _ = hal::paging::destroy_user_pml4(pml4_fork3);
         assert_eq!(hal::paging::translate(test_va), None, "K-b3: retry unmapped");
         hal::paging::switch_pml4(pml4_a);
         let mut kb3p = [0u8; 8];
