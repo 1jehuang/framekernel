@@ -47,7 +47,7 @@ passes; **OPEN** = not yet proved (gap stated).
 
 | # | Guarantee | Harness | Rev | Bounds | Status |
 |---|---|---|---|---|---|
-| K-a | proportional cost: read/write/open/stat/mmap cost linear in request size, independent of open fds, tenants, workspace size | - | - | - | OPEN. Building blocks: H1-H7 give per-page and per-byte linear costs; still needed: fd-table and dentry lookups as O(1)/O(path) harnesses |
+| K-a | proportional cost: read/write/open/stat/mmap cost linear in request size, independent of open fds, tenants, workspace size | `ownership` `prove_fd_alloc_lowest_free_from_hint` (production `first_free_from`, `FdTable::alloc`) | HEAD | 5 slots, any occupancy/hint | PARTIAL, FIXED: fd allocation (open/dup/socket/pipe) scanned from fd 0 every call, O(open fds); now scans from a maintained low-water hint (every slot below it occupied), proved to return the POSIX lowest free fd while examining only `fd - hint + 1` slots (ghost-counted; mutant that scans from 0 fails). Still OPEN: dentry/path lookup O(path) and stat/mmap harnesses; hint maintenance in `take`/`alloc` is unit-tested, not proved |
 | K-b1 | each user byte copied at most once per call | H7 (HAL half) | | | PARTIAL: HAL proved; per-syscall composition (no bounce buffers) OPEN. Note: `copy_to_user` walks each page twice (CoW pre-break walk + permission walk), linear but 2x |
 | K-b2 | each fresh frame zeroed exactly once | H6 + `check-no-double-zero.py` | | | PROVED (HAL) + gated (callers) |
 | K-b3 | snapshot freeze/fork/rollback O(1) in data size | - | - | - | OPEN |
