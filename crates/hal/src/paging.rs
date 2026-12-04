@@ -97,6 +97,15 @@ mod x86_64 {
     pub(super) unsafe fn write_cr3(pml4_phys: u64) {
         // Shootdown scope: mark this CPU before it can cache a user root.
         crate::tlb::note_cr3(pml4_phys & ADDR_MASK);
+        // PCID reuse (`crate::pcid_reuse`): a PCID released since this CPU
+        // last flushed it may still tag the previous owner's entries here;
+        // drop them (and the KPTI partner's) before loading it, NOFLUSH or
+        // not. Every CR3 load of a kernel PCID goes through here.
+        let p = (pml4_phys & 0x7ff) as u16;
+        if pcid::take_pending(crate::tlb::cpu_slot(), p) {
+            crate::tlb::invpcid_single_ctx(p);
+            crate::tlb::invpcid_single_ctx(p | crate::tlb::KPTI_USER_PCID_BIT);
+        }
         crate::cost::add(crate::cost::Cost::Cr3Switch, 1);
         // SAFETY: Caller guarantees `pml4_phys` is a valid, 4 KiB-aligned PML4 table.
         unsafe {
@@ -4191,6 +4200,10 @@ pub mod pcid {
         /// caller to free. Caller: after an acknowledged all-PCID flush.
         pub fn release(&self, root: u64) -> u64 {
             if let Some(p) = self.lookup(root) {
+                // Before `p` can be reassigned: every CPU flushes `p` (and
+                // its KPTI partner) before its next load of `p`
+                // (`crate::pcid_reuse`, Verus-proved protocol).
+                mark_released(p);
                 let s = self.shadows[p as usize].swap(0, Ordering::AcqRel);
                 let _ = self.roots[p as usize].compare_exchange(
                     root,
@@ -4205,6 +4218,35 @@ pub mod pcid {
     }
 
     pub static TABLE: Table = Table::new();
+
+    const NCPU: usize = crate::tlb::MAX_CPUS;
+    const WORDS: usize = crate::pcid_reuse::WORDS;
+    const _: () = assert!(crate::pcid_reuse::PCIDS == SLOTS);
+
+    /// Per CPU: kernel PCIDs released since this CPU last flushed them. Set
+    /// for every CPU by `release` (before the slot is freed, so before any
+    /// reassignment, AcqRel chain through `roots`), cleared by
+    /// [`take_pending`] right before this CPU flushes and loads the PCID.
+    static PENDING: [[AtomicU64; WORDS]; NCPU] =
+        [const { [const { AtomicU64::new(0) }; WORDS] }; NCPU];
+
+    fn mark_released(p: u16) {
+        let (w, m) = crate::pcid_reuse::bit(p);
+        for cpu in PENDING.iter() {
+            cpu[w].fetch_or(m, Ordering::AcqRel);
+        }
+    }
+
+    /// On CPU `cpu`, about to load PCID `p`: whether `p` must be flushed
+    /// first (it was released since this CPU last flushed it). Clears it.
+    pub fn take_pending(cpu: usize, p: u16) -> bool {
+        if p == 0 {
+            return false;
+        }
+        let (w, m) = crate::pcid_reuse::bit(p);
+        let slot = &PENDING[cpu.min(NCPU - 1)][w];
+        slot.load(Ordering::Acquire) & m != 0 && slot.fetch_and(!m, Ordering::AcqRel) & m != 0
+    }
 
     /// CR3 NOFLUSH bit (only legal with CR4.PCIDE=1).
     pub const CR3_NOFLUSH: u64 = 1 << 63;
@@ -4237,6 +4279,23 @@ pub mod pcid {
     mod tests {
         use super::*;
         extern crate std;
+
+        #[test]
+        fn release_marks_pcid_pending_on_every_cpu() {
+            // Global PENDING is shared with other tests (which only ever set
+            // bits), so assert only what they cannot undo.
+            let t = std::boxed::Box::new(Table::new());
+            let p = t.assign(0x7_7000);
+            assert_ne!(p, 0);
+            t.release(0x7_7000);
+            for cpu in [0, 200, NCPU - 1] {
+                assert!(
+                    take_pending(cpu, p),
+                    "cpu {cpu} must flush {p} before reuse"
+                );
+            }
+            assert!(!take_pending(3, 0), "PCID 0 is never loaded NOFLUSH");
+        }
 
         #[test]
         fn assign_lookup_release_reuse() {

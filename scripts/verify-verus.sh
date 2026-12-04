@@ -84,6 +84,7 @@ MUTANTS=(
   "crates/kernel/verus/snapshot_reader.rs|crates/kernel/src/snapshot_reader.rs|        if n > self.b.len() as u64 {|        if n > self.b.len() as u64 + 1 {|count exceeds the bytes left (unbounded allocation)"
   "crates/hal/verus/dma_ledger.rs|crates/hal/src/dma_ledger.rs|        if self.did[i] != did {|        if false {|IOMMU revoke strips another domain's DMA grant"
   "crates/hal/verus/dma_ledger.rs|crates/hal/src/dma_ledger.rs|                if self.did[i] == did {|                if true {|IOMMU grant hands a frame owned by another domain (or DID_IOMMU) to a device"
+  "crates/hal/verus/pcid_reuse.rs|crates/hal/src/pcid_reuse.rs|    (k / 64, 1u64 << (k % 64) as u64)|    (k / 64, 1u64 << (k % 63) as u64)|PCID pending bit marks a different PCID than the one released"
   "crates/kernel/verus/unix_keys.rs|crates/kernel/src/unix_keys.rs|    push_le8(\&mut k, ns);|    push_le8(\&mut k, ns \& 0xff);|abstract key drops namespace bits (cross-tenant name collision)"
   "crates/kernel/verus/unix_keys.rs|crates/kernel/src/unix_keys.rs|    k.push(1u8);|    k.push(2u8);|path key shares the abstract tag"
   "crates/hal/verus/tlb_retire.rs|crates/hal/src/tlb_retire.rs|    !was_present |    was_present |frame released after an unacknowledged TLB shootdown"

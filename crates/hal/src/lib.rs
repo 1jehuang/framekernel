@@ -73,6 +73,7 @@ pub mod paging;
     allow(dead_code)
 )]
 pub mod pci;
+pub mod pcid_reuse;
 pub mod percpu;
 pub mod phys;
 pub mod privilege;
