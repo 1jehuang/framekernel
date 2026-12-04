@@ -351,3 +351,28 @@ fn regress_mremap_unmapped_range_is_efault_not_a_page_walk() {
         replay_dispatch(a);
     }
 }
+
+/// P3.1 regression (4 h dispatch fuzz crashes 3ddb2d41, f599697b): a file
+/// `mmap` at an offset near `u64::MAX` overflowed `file_off + len` in the
+/// fault path (newfstatat/openat reading a path from it panicked). Linux
+/// returns `-EOVERFLOW` for a mapping that ends past `MAX_LFS_FILESIZE`.
+#[test]
+fn regress_mmap_offset_overflow_is_eoverflow_not_a_fault_panic() {
+    let mut proc = ProcessContext::new(7, CowVfs::new(4096));
+    let args = SyscallArgs {
+        nr: 9,
+        a1: 0,
+        a2: 4096,
+        a3: 1,
+        a4: 2,
+        a5: 0,
+        a6: u64::MAX & !0xfff,
+    };
+    assert!(matches!(proc.dispatch(args), SyscallAction::Return(-75)));
+    for a in [
+        &include_bytes!("../fuzz/regressions/dispatch/crash-3ddb2d4196324b2cc86145b08a347fe7df971222")[..],
+        &include_bytes!("../fuzz/regressions/dispatch/crash-f599697b6b30147d32f856298ab8c35990ffbc07")[..],
+    ] {
+        replay_dispatch(a);
+    }
+}
