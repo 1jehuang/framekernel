@@ -683,16 +683,13 @@ impl FrameAllocator {
     pub fn alloc_frame(&mut self) -> Option<PhysFrame> {
         if self.bitmap_free > 0 {
             if let Some(words) = self.bitmap.as_deref().map(<[u64]>::len) {
-                let mut i = self
+                let from = self
                     .next_free_word(self.bitmap_hint, words)
                     .unwrap_or(self.bitmap_hint);
                 let bm = self.bitmap.as_deref_mut().expect("checked bitmap");
-                while i < bm.len() && bm[i] == 0 {
-                    i += 1;
-                }
-                if i < bm.len() {
-                    let bit = bm[i].trailing_zeros() as u64;
-                    bm[i] &= bm[i] - 1;
+                // Verified (Verus, FA-1): issues only a free frame and clears
+                // exactly its bit.
+                if let Some((i, bit)) = crate::frame_bitmap::take_free(bm, from) {
                     if bm[i] == 0 {
                         if let Some(sm) = self.summary.as_deref_mut() {
                             sm[i / 64] &= !(1 << (i % 64));
@@ -884,11 +881,13 @@ impl FrameAllocator {
             };
             let index = (index / PAGE_SIZE) as usize;
             let bm = self.bitmap.as_deref_mut().expect("checked bitmap");
-            let (word, bit) = (index / 64, 1u64 << (index % 64));
-            if !issued || word >= bm.len() || bm[word] & bit != 0 {
+            let (word, shift) = (index / 64, (index % 64) as u64);
+            let bit = 1u64 << shift;
+            // Verified (Verus, FA-1): refuses a double free without any
+            // state change; otherwise frees exactly this frame.
+            if !issued || !crate::frame_bitmap::release(bm, word, shift) {
                 return false;
             }
-            bm[word] |= bit;
             if let Some(cm) = self.charged.as_deref_mut() {
                 if cm[word] & bit != 0 {
                     cm[word] &= !bit;

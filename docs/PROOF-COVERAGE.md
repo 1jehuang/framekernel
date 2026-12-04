@@ -102,6 +102,19 @@ Kani proofs are **bounded** (`kani::unwind(N)`, small state). Verus proofs are
 | KPTI | Partial | `prove_user_root_kernel_half_supervisor_only`, `prove_local_dual_covers_kpti_pair`, `prove_paranoid_swapgs_decision` | Exit-stub asm and the per-CPU pair slot (see rootset row) |
 | Secrets out of tenants | Partial | `boot.rs::prove_host_key_taken_once_and_wiped` | |
 
+#### Frame allocator, IOMMU, KPTI (macaque, unbounded Verus)
+
+| # | Invariant | Status | Evidence | Gap |
+| --- | --- | --- | --- | --- |
+| FA-1 | No double allocation / double free | **Proved (bitmap path, in place)**; model for the rest | `frame_bitmap::{take_free, release}` called by `FrameAllocator::{alloc_frame, dealloc_frame}` (any bitmap length, 2 mutants). Model: `frame_spec` (4738582). | Model only for the `recycled` stack and `alloc_contiguous` paths of `FrameAllocator`; locking (`SpinLock` exclusivity) assumed |
+| FA-2 | Frame zeroed before exposure | Partial (model) | `frame_spec` (4738582) | Model of a proof; does not yet cover `mm::scrub_before_exposure` callers (Kani H6 covers them bounded) |
+| FA-3 | Freed only after unmap and TLB ack | Partial (model) | `frame_spec` (4738582) | Model of a proof; does not yet cover `tlb::shootdown` ack path or `paging::unmap_4k` -> `dealloc_frame` ordering |
+| FA-4 | SharedFrame refcount conservation | Partial: `step` proved in place | `shared_refs::step` (Verus, any count: Inc/Dec move exactly one, no revival, no wrap, `Free` iff last ref). Model: `frame_spec`. | `RefTable` (probing, backward-shift delete) still `verifier::external`, Kani-bounded only; `mm::shared_inc/shared_dec` callers not covered |
+| IO-1 | IOMMU fail-closed | Partial (model) | `iommu_spec` (4738582) | Model of a proof; does not yet cover `iommu.rs` VT-d/AMD-Vi table setup (unsafe MMIO) |
+| IO-2 | DMA only to granted frames | Partial (model) | `iommu_spec` (4738582) | Model; does not yet cover `iommu.rs` DmaLedger grant path |
+| IO-3 | Revocation complete before reuse | Partial (model) | `iommu_spec` (4738582) | Model; does not yet cover `iommu.rs` revoke + invalidation-wait, IOTLB |
+| KP-1 | User page tables map only the `.kentry` allowlist | Partial (model) | `kpti_spec` (4738582) | Model; does not yet cover `paging.rs` KPTI template build or `highhalf.rs` `.kentry` symbols |
+
 ### Unsafe HAL modules
 
 Tagged with a production-connected Kani harness (`@proves_module`): acpi,

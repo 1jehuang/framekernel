@@ -64,6 +64,9 @@ MUTANTS=(
   "crates/kernel/verus/pathwalk.rs|crates/kernel/src/pathwalk.rs|        if clen == 2 \&\& dot \&\& scratch[start + 1] == b'.' {|        if clen == 2 \&\& dot \&\& scratch[start + 1] == b'x' {|walk appends a '..' component (escapes the tenant root)"
   "crates/kernel/verus/pathwalk.rs|crates/kernel/src/pathwalk.rs|        if clen == 1 \&\& dot {|        if clen == 1 \&\& dot \&\& false {|walk appends a '.' component"
   "crates/kernel/verus/pathwalk.rs|crates/kernel/src/pathwalk.rs|    if k - 1 < n { k - 1 } else { 0 }|    if k - 1 < n { k } else { 0 }|'..' leaves a trailing slash / empty component"
+  "crates/hal/verus/frame_bitmap.rs|crates/hal/src/frame_bitmap.rs|(bm[word] >> bit) \& 1 == 1 {|(bm[word] >> bit) \& 1 == 2 {|bitmap release accepts a double free"
+  "crates/hal/verus/frame_bitmap.rs|crates/hal/src/frame_bitmap.rs|    let n = w \& !(1u64 << bit);|    let n = w \& (w >> 1);|bitmap take_free clears the wrong bits"
+  "crates/hal/verus/shared_refs.rs|crates/hal/src/shared_refs.rs|Ok(RefStep::Keep(count - 1))|Ok(RefStep::Keep(count))|shared refcount Dec loses no reference"
 )
 
 fail=0

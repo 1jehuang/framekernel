@@ -12,7 +12,11 @@
 //! fixed-capacity open-addressing map (linear probing, backward-shift
 //! deletion, element loops only).
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 /// One reference-count transition.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefOp {
     /// A new PTE (or fork alias) maps the frame.
@@ -22,6 +26,7 @@ pub(crate) enum RefOp {
 }
 
 /// Outcome of a valid transition.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefStep {
     /// Frame stays live with this many references.
@@ -31,6 +36,7 @@ pub(crate) enum RefStep {
 }
 
 /// A transition that must be refused (never panics, never wraps).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefErr {
     /// The frame is not tracked (never shared, already freed, or forged).
@@ -40,6 +46,20 @@ pub(crate) enum RefErr {
 }
 
 /// Pure transition from `count` (`0` = untracked).
+///
+/// Verified (Verus, FA-4 refcount conservation, any `count`): Inc adds
+/// exactly one reference and Dec removes exactly one; an untracked (0) frame
+/// is never revived; the count never wraps; `Free` is returned exactly when
+/// the last reference goes, never while one remains.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        count == 0 ==> r == Err::<RefStep, RefErr>(RefErr::Untracked),
+        op == RefOp::Inc && count == u32::MAX ==> r == Err::<RefStep, RefErr>(RefErr::Saturated),
+        op == RefOp::Inc && 0 < count < u32::MAX ==> r == Ok::<RefStep, RefErr>(RefStep::Keep((count + 1) as u32)),
+        op == RefOp::Dec && count == 1 ==> r == Ok::<RefStep, RefErr>(RefStep::Free),
+        op == RefOp::Dec && count > 1 ==> r == Ok::<RefStep, RefErr>(RefStep::Keep((count - 1) as u32)),
+        r == Ok::<RefStep, RefErr>(RefStep::Free) ==> op == RefOp::Dec && count == 1,
+))]
 #[inline]
 pub(crate) const fn step(count: u32, op: RefOp) -> Result<RefStep, RefErr> {
     match op {
@@ -71,12 +91,14 @@ pub(crate) const CAPACITY: usize = 1 << 17;
 #[cfg(kani)]
 pub(crate) const CAPACITY: usize = 4;
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 #[derive(Clone, Copy)]
 struct Slot {
     addr: u64,
     count: u32,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 /// Fixed-capacity map: frame address -> reference count (> 0).
 pub(crate) struct RefTable<const N: usize> {
     /// Address and count share one slot so a probe touches one cache line.
@@ -85,6 +107,7 @@ pub(crate) struct RefTable<const N: usize> {
     len: usize,
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
 impl<const N: usize> RefTable<N> {
     pub(crate) const fn new() -> Self {
         Self {
