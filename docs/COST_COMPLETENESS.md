@@ -73,10 +73,10 @@ test or runtime gate), OPEN.
 | `sidedoor_batch_map_exact` | authorized batch costs exactly the Linux price; refused costs 0 | Kani `sidedoor_batch_map_exact` | PROVED (model). Saving vs Linux is the per-syscall entry/exit glue, which this cost vector does not price |
 | `sidedoor_flush_scoped` | a legal deferral issues 0 flushes; deferral only when every thread of the mm is aware | Kani `unaware_linux_only` (case 0) | PROVED (model) |
 | `cap_tenant_scoped` | `check(cap, u, r)` ok => `u == cap.tenant` and cap holds `r`; `restrict` never adds rights or changes tenant; revocation total | Kani `cap_tenant_scoped`; test `caps_are_tenant_scoped_and_revocable` | PROVED. Unforgeability rests on Rust privacy (no `unsafe` in `kernel`), not on a proof |
-| `share_public_only` | a successful map is of `Public` or own `Private` content; refused maps spend nothing | Kani `share_public_only` | PROVED (model). The `Visibility` label of real CAS blobs (`cas.rs`) is not yet tracked: today `SharedCasCache` has no owner field |
+| `share_public_only` | a successful map is of `Public` or own `Private` content; refused maps spend nothing | Kani `share_public_only` | PROVED (model). Production: `cas::SharedCasCache` stores an `Acl` per blob (`Visibility` = `cas::Label`); `get` for a tenant returns a blob only if it is `Public` or that tenant interned it, and misses are indistinguishable from absent. Kani `cas::proofs::share_public_only_cas_acl`; test `private_blobs_never_reach_other_tenants` |
 | `cross_tenant_flush_unskippable` | unmapping cross-tenant-shared pages always flushes before return; a tenant switch always drains | Kani `cross_tenant_flush_unskippable` | PROVED (model). Real switch path: KPTI/PCID retention model checks (`crates/modelcheck`, Shuttle) are separate |
 | `fork_reseeds` | the generator returned by restore/fork has `fork_epoch = frozen + 1` | Kani `sidedoor_snapshot_o1`; existing `proofs::prove_fork_rng_reseed_advances_epoch_and_diverges` | PROVED |
-| `restore_owner_only` | restore succeeds only with a cap of the snapshot's owner into the owner's domain | Kani `sidedoor_snapshot_o1` | PROVED for the side door. **The existing `snapshot::thaw` takes any `new_tenant` with no owner check**; it is control-plane only, but nothing proves no tenant-reachable path calls it |
+| `restore_owner_only` | restore succeeds only with a cap of the snapshot's owner into the owner's domain | Kani `sidedoor_snapshot_o1` | PROVED for the side door and for `snapshot::thaw`: it takes a `Requester`, and a tenant may thaw only its own snapshot into itself (else EPERM). Kani `snapshot::owner_proofs::restore_owner_only_thaw`; test `freeze_and_fork_thaw_resyncs_clock_isolates_vfs_and_reseeds_rng` asserts the three rejections |
 | `unaware_linux_only` | inductive invariant `unaware_threads > 0 => pending == 0` across every side-door and scheduler step; an unaware thread entering user mode sees `pending == 0` | Kani `unaware_linux_only`; test `deferred_flush_never_reaches_unaware_threads` | PROVED (model, one step from any invariant state, which is the inductive step) |
 | `quota_bounds_aware` | over any sequence of CAS maps the pins forced on the shared cache equal the tenant budget's `used` and never exceed `max` | Kani `quota_bounds_aware` (4 steps), `share_public_only` | PROVED for CAS pins (bounded sequence). Other interference (cache/memory bandwidth, IPIs to shared CPUs) is not budgeted; core scheduling (`P1.4`) is the mitigation, not a bound |
 
@@ -94,9 +94,8 @@ kernel ...`).
 2. **Not reachable from userspace.** No ioctl/`/dev` node; no production
    `Mapper`. Until wired, the side door delivers no speedup.
 3. **O(1) fork of memory** is not implemented; fork is COW O(mapped pages).
-4. **CAS visibility labels** are not stored on real blobs.
-5. **`snapshot::thaw` owner check** is missing on the existing control-plane
-   path (side-door `restore` has it).
+4. *(closed)* CAS visibility labels are stored on real blobs (`cas::Acl`).
+5. *(closed)* `snapshot::thaw` enforces the owner via `Requester`.
 6. **Interference** beyond CAS pins (shared LLC, DRAM bandwidth, IPIs) is not
    bounded; `TenantBound` holds only for the counted resource.
 7. **Linux-visible equivalence** is argued per hook (flush drained before any
@@ -104,3 +103,5 @@ kernel ...`).
 8. **CSPRNG**: `SnapToken` holds a `FrozenRng` (no output until a
    reseeding `thaw`); `SandboxRng` is not `Clone` (12abb5a), so the side
    door cannot hand out a replayed stream by construction.
+
+Naming: Lean `sidedoor_snapshot_O1` is the Kani harness `sidedoor_snapshot_o1` (Rust snake case).

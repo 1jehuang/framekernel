@@ -264,12 +264,8 @@ impl SideCap {
     }
 }
 
-/// CAS blob visibility. Cross-tenant mapping requires `Public`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Visibility {
-    Public,
-    Private(TenantId),
-}
+/// CAS blob visibility: the production label of `cas::SharedCasCache`.
+pub use crate::cas::Label as Visibility;
 
 /// An address space (one `mm`): owner tenant, thread census, pending flushes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

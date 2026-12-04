@@ -48,10 +48,10 @@ pub fn run_all(iters: u64) -> BenchReport {
     // 3. SharedCasCache zero-copy dedup hit
     let mut cas = SharedCasCache::new(1024 * 1024);
     let blob = [0xABu8; 4096];
-    let _ = cas.intern(&blob);
+    let _ = cas.intern(&blob, crate::cas::Label::Public);
     let t0 = read_cycles();
     for _ in 0..iters {
-        let _ = cas.intern(&blob);
+        let _ = cas.intern(&blob, crate::cas::Label::Public);
     }
     let cas_hit_cycles = read_cycles().saturating_sub(t0) / iters;
 

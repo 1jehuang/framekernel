@@ -8,7 +8,7 @@ use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::cas::{CasDigest, SharedCasCache};
+use crate::cas::{CasDigest, Label, Reader, SharedCasCache};
 use crate::rng::SandboxRng;
 use crate::sched::TenantId;
 use crate::vfs::{CowVfs, VfsChangeKind, VfsDiffEntry, VfsError, VfsSnapshot};
@@ -53,11 +53,15 @@ pub fn freeze(
 /// on fork and on restore** so two clones from the same snapshot never produce identical random streams.
 pub fn thaw(
     snap: &TenantSnapshot,
+    by: Requester,
     new_tenant: TenantId,
     quota_bytes: usize,
     host_clock_ns: u64,
     is_fork: bool,
-) -> ThawedTenant {
+) -> Result<ThawedTenant, i64> {
+    if !may_thaw(snap.tenant, by, new_tenant) {
+        return Err(-1); // EPERM
+    }
     let _cost = hal::cost::scope(hal::cost::OP_THAW);
     let mut vfs = CowVfs::new(quota_bytes);
     vfs.rollback(&snap.vfs_snap);
@@ -68,11 +72,47 @@ pub fn thaw(
     let rng = snap.base_rng.thaw();
 
     let clock_offset_ns = host_clock_ns.saturating_sub(snap.frozen_at_ns);
-    ThawedTenant {
+    Ok(ThawedTenant {
         tenant: new_tenant,
         vfs,
         rng,
         clock_offset_ns,
+    })
+}
+
+/// Who asks for a thaw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Requester {
+    /// The host control plane (operator fork of a workspace into a new
+    /// sandbox). Never reachable from a tenant.
+    ControlPlane,
+    /// A tenant (side door / userspace).
+    Tenant(TenantId),
+}
+
+/// `restore_owner_only`: a tenant may thaw only its own snapshot, and only
+/// into itself; the control plane may thaw into any tenant.
+pub const fn may_thaw(owner: TenantId, by: Requester, new_tenant: TenantId) -> bool {
+    match by {
+        Requester::ControlPlane => true,
+        Requester::Tenant(t) => t.0 == owner.0 && new_tenant.0 == owner.0,
+    }
+}
+
+#[allow(unexpected_cfgs)]
+#[cfg(kani)]
+mod owner_proofs {
+    use super::*;
+
+    /// restore_owner_only (production `may_thaw`, the gate of `thaw`): a
+    /// tenant request succeeds iff it is the owner thawing into itself.
+    #[kani::proof]
+    fn restore_owner_only_thaw() {
+        let owner = TenantId(kani::any());
+        let t = TenantId(kani::any());
+        let new_t = TenantId(kani::any());
+        let ok = may_thaw(owner, Requester::Tenant(t), new_t);
+        assert_eq!(ok, t == owner && new_t == owner);
     }
 }
 
@@ -102,13 +142,15 @@ pub fn export_incremental_delta(
 
     for entry in &changes {
         if let VfsChangeKind::FileModified { digest, .. } = entry.kind {
-            if seen_digests.insert(digest) && cas.get(&digest).is_none() {
+            if seen_digests.insert(digest)
+                && cas.get(&digest, Reader::Tenant(base.tenant)).is_none()
+            {
                 if let Ok(bytes) = vfs.read_file("/", &entry.path) {
                     total_blob_bytes = total_blob_bytes.saturating_add(bytes.len());
                     // Export blobs are contiguous (upload format); this
                     // cold path is the only place file frames are joined.
                     let v = bytes.to_vec();
-                    let blob = match cas.intern(&v) {
+                    let blob = match cas.intern(&v, Label::Private(base.tenant)) {
                         Some((_, a)) => a,
                         None => Arc::from(v),
                     };
@@ -131,6 +173,7 @@ pub fn apply_incremental_delta(
     vfs: &mut CowVfs,
     delta: &IncrementalDelta,
     cas: &mut SharedCasCache,
+    reader: Reader,
 ) -> Result<(), VfsError> {
     // Links last: their targets must already hold the final content.
     let (links, rest): (Vec<_>, Vec<_>) = delta
@@ -169,7 +212,7 @@ pub fn apply_incremental_delta(
                     .iter()
                     .find(|(d, _)| *d == digest)
                     .map(|(_, b)| Arc::clone(b))
-                    .or_else(|| cas.get(&digest))
+                    .or_else(|| cas.get(&digest, reader))
                     .ok_or(VfsError::NotFound)?;
                 vfs.write_file_mode("/", &entry.path, &bytes, mode)?;
             }
@@ -209,7 +252,52 @@ mod tests {
         let mut vfs = CowVfs::new(4096);
         let mut rng = SandboxRng::from_hardware();
         let snap = freeze(TenantId(1), &mut vfs, &rng, 10);
-        let mut restored = thaw(&snap, TenantId(1), 4096, 20, false);
+        let mut restored = thaw(
+            &snap,
+            Requester::Tenant(TenantId(1)),
+            TenantId(1),
+            4096,
+            20,
+            false,
+        )
+        .unwrap();
+        // restore_owner_only: no other tenant may restore it or thaw it into itself.
+        assert_eq!(
+            thaw(
+                &snap,
+                Requester::Tenant(TenantId(2)),
+                TenantId(2),
+                4096,
+                20,
+                false
+            )
+            .err(),
+            Some(-1)
+        );
+        assert_eq!(
+            thaw(
+                &snap,
+                Requester::Tenant(TenantId(2)),
+                TenantId(1),
+                4096,
+                20,
+                false
+            )
+            .err(),
+            Some(-1)
+        );
+        assert_eq!(
+            thaw(
+                &snap,
+                Requester::Tenant(TenantId(1)),
+                TenantId(2),
+                4096,
+                20,
+                false
+            )
+            .err(),
+            Some(-1)
+        );
         assert_eq!(restored.rng.fork_epoch(), rng.fork_epoch() + 1);
         assert_ne!(restored.rng.next_u64(), rng.next_u64());
     }
@@ -262,8 +350,24 @@ mod tests {
         let snap = freeze(TenantId(1), &mut vfs, &rng, 1_000_000);
 
         // Two independent forks thawed 5 seconds later.
-        let mut t1 = thaw(&snap, TenantId(2), 4096, 6_000_000_000, true);
-        let mut t2 = thaw(&snap, TenantId(3), 4096, 6_000_000_000, true);
+        let mut t1 = thaw(
+            &snap,
+            Requester::ControlPlane,
+            TenantId(2),
+            4096,
+            6_000_000_000,
+            true,
+        )
+        .unwrap();
+        let mut t2 = thaw(
+            &snap,
+            Requester::ControlPlane,
+            TenantId(3),
+            4096,
+            6_000_000_000,
+            true,
+        )
+        .unwrap();
 
         assert_eq!(t1.clock_offset_ns, 5_999_000_000);
         assert_eq!(
@@ -301,8 +405,16 @@ mod tests {
         let delta = export_incremental_delta(&vfs, &base_snap, &mut cas);
         assert_eq!(delta.changes.len(), 3);
 
-        let mut remote = thaw(&base_snap, TenantId(2), 1024 * 1024, 200, true);
-        apply_incremental_delta(&mut remote.vfs, &delta, &mut cas).unwrap();
+        let mut remote = thaw(
+            &base_snap,
+            Requester::ControlPlane,
+            TenantId(2),
+            1024 * 1024,
+            200,
+            true,
+        )
+        .unwrap();
+        apply_incremental_delta(&mut remote.vfs, &delta, &mut cas, Reader::ControlPlane).unwrap();
         assert_eq!(
             remote.vfs.st_mode("/workspace", "run.sh").unwrap(),
             0o100755
@@ -339,8 +451,16 @@ mod tests {
             && matches!(k, VfsChangeKind::Linked { to, .. } if to == "/workspace/z")));
         assert_eq!(delta.new_blobs.len(), 1);
 
-        let mut remote = thaw(&base_snap, TenantId(2), 1024 * 1024, 200, true);
-        apply_incremental_delta(&mut remote.vfs, &delta, &mut cas).unwrap();
+        let mut remote = thaw(
+            &base_snap,
+            Requester::ControlPlane,
+            TenantId(2),
+            1024 * 1024,
+            200,
+            true,
+        )
+        .unwrap();
+        apply_incremental_delta(&mut remote.vfs, &delta, &mut cas, Reader::ControlPlane).unwrap();
         for (p, n) in [("a", 2), ("b", 2), ("y", 2), ("z", 2)] {
             assert_eq!(
                 remote.vfs.nlink(&alloc::format!("/workspace/{p}")),
@@ -380,8 +500,16 @@ mod tests {
         assert_eq!(delta.total_blob_bytes, b"same content".len());
 
         // Thaw on a second host from base_snap + apply incremental delta.
-        let mut remote = thaw(&base_snap, TenantId(2), 1024 * 1024, 200, true);
-        apply_incremental_delta(&mut remote.vfs, &delta, &mut cas).unwrap();
+        let mut remote = thaw(
+            &base_snap,
+            Requester::ControlPlane,
+            TenantId(2),
+            1024 * 1024,
+            200,
+            true,
+        )
+        .unwrap();
+        apply_incremental_delta(&mut remote.vfs, &delta, &mut cas, Reader::ControlPlane).unwrap();
         assert_eq!(
             &*remote.vfs.read_file("/workspace", "base.rs").unwrap(),
             b"unchanged base"

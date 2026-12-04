@@ -1087,7 +1087,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 let mut ctrl = hal::nvme::NvmeController::init(dev).expect("M6e: nvme init");
                 let mut cas = cas::SharedCasCache::new(64 * 1024);
                 let payload = b"justrust-cas-rlib-block-v1";
-                let (digest, blob) = cas.intern(payload).expect("M6e: cas intern");
+                let (digest, blob) = cas.intern(payload, cas::Label::Public).expect("M6e: cas intern");
                 let mut sector = [0u8; 512];
                 sector[..4].copy_from_slice(&(blob.len() as u32).to_le_bytes());
                 sector[4..4 + blob.len()].copy_from_slice(&blob);
@@ -1099,7 +1099,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 let rlen = u32::from_le_bytes(read_sec[..4].try_into().unwrap()) as usize;
                 let mut cas2 = cas::SharedCasCache::new(64 * 1024);
                 let (digest2, blob2) = cas2
-                    .intern(&read_sec[4..4 + rlen])
+                    .intern(&read_sec[4..4 + rlen], cas::Label::Public)
                     .expect("M6e: cas2 intern");
                 assert_eq!(
                     digest, digest2,
