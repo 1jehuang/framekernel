@@ -271,14 +271,23 @@ fn user_page_access(
         return Access::Denied;
     }
     let mut table = root;
+    // O(1) fork: a lazily shared table link (pt_share) has W clear but is
+    // logically writable; a write through it needs a share break first.
+    let mut via_shared = false;
     for shift in [39, 30, 21, 12] {
         let index = ((addr >> shift) & 0x1ff) as usize;
         let Some(entry) = read_entry(table, index) else {
             return Access::Denied;
         };
+        let shared_link = shift != 12 && write && crate::pt_share::is_shared_link(entry);
+        via_shared |= shared_link;
         let required = paging::FLAG_PRESENT
             | paging::FLAG_USER
-            | if write { paging::FLAG_WRITABLE } else { 0 };
+            | if write && !shared_link {
+                paging::FLAG_WRITABLE
+            } else {
+                0
+            };
         // Fork CoW: a level-1 leaf with logical W (`FLAG_COW_W`) is writable;
         // the copy's write fault breaks the share in the trap handler.
         let cow_ok = shift == 12
@@ -293,7 +302,7 @@ fn user_page_access(
         }
         // At level 1 bit 7 is PAT, not a huge-page marker.
         if shift == 12 {
-            return if entry & required == required {
+            return if entry & required == required && !via_shared {
                 Access::Allowed
             } else {
                 Access::CowShared

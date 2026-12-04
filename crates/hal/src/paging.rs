@@ -400,6 +400,15 @@ mod x86_64 {
             }
         }
         fn write(&mut self, table: u64, index: usize, entry: u64) {
+            // O(1) fork backstop: a table linked by more than one link
+            // (pt_share) is never written through the walker; mutations
+            // make their path private first (`pt_share_hw::private_path`).
+            // Reaching here means a path skipped that: stop, never let one
+            // tenant's mapping change land in another's tables.
+            assert!(
+                !crate::cowref::is_shared(table),
+                "write into a shared page table"
+            );
             // SAFETY: as for `read`; the caller holds the only mutator of the active tree.
             unsafe {
                 (crate::phys::ptr::<u64>(table))
@@ -473,7 +482,12 @@ mod x86_64 {
         {
             return Err("user mapping of a DMA-pinned frame");
         }
-        let old = walk::map_4k_in(&mut TenantTables, read_cr3(), vaddr, frame.addr(), flags)?;
+        let old = {
+            let root = read_cr3();
+            let _g = pt_share_hw::private_path(root, vaddr)?;
+            walk::map_4k_in(&mut TenantTables, root, vaddr, frame.addr(), flags)?
+        };
+        pt_share_hw::drain_retired();
         // x86 never caches a non-present translation (SDM 4.10.2.3), and a fresh
         // intermediate table only replaced a non-present parent: filling a hole
         // needs no invalidation, so demand faults never IPI other CPUs.
@@ -526,14 +540,16 @@ mod x86_64 {
         if !mm::shared_inc(frame) {
             return Err("shared frame is no longer live");
         }
-        let old = match walk::map_4k_soft_in(
-            &mut TenantTables,
-            read_cr3(),
-            vaddr,
-            frame.addr(),
-            flags,
-            FLAG_SHARED,
-        ) {
+        let old = match pt_share_hw::private_path(read_cr3(), vaddr).and_then(|_g| {
+            walk::map_4k_soft_in(
+                &mut TenantTables,
+                read_cr3(),
+                vaddr,
+                frame.addr(),
+                flags,
+                FLAG_SHARED,
+            )
+        }) {
             Ok(old) => old,
             Err(e) => {
                 mm::shared_dec(frame);
@@ -566,14 +582,16 @@ mod x86_64 {
         if !mm::shared_inc(f) {
             return Err("shared memory frame is no longer live");
         }
-        let old = match walk::map_4k_soft_in(
-            &mut TenantTables,
-            read_cr3(),
-            vaddr,
-            frame.addr(),
-            flags,
-            FLAG_SHARED | FLAG_SHM,
-        ) {
+        let old = match pt_share_hw::private_path(read_cr3(), vaddr).and_then(|_g| {
+            walk::map_4k_soft_in(
+                &mut TenantTables,
+                read_cr3(),
+                vaddr,
+                frame.addr(),
+                flags,
+                FLAG_SHARED | FLAG_SHM,
+            )
+        }) {
             Ok(old) => old,
             Err(e) => {
                 mm::shared_dec(f);
@@ -594,7 +612,11 @@ mod x86_64 {
         if fork_mapping_locked(read_cr3()) {
             return None;
         }
-        let e = walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), vaddr)?;
+        let e = {
+            let _g = pt_share_hw::private_path(read_cr3(), vaddr).ok()?;
+            walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), vaddr)?
+        };
+        pt_share_hw::drain_retired();
         // Never hand back a frame another CPU may still reach: leak it.
         match super::reclaim_leaf(e, flush_tlb(vaddr)) {
             super::Reclaim::Leak => None,
@@ -613,7 +635,10 @@ mod x86_64 {
         if fork_mapping_locked(root) {
             return None;
         }
-        let e = walk::unmap_4k_entry_in(&mut ActiveTables, root, vaddr)?;
+        let e = {
+            let _g = pt_share_hw::private_path(root, vaddr).ok()?;
+            walk::unmap_4k_entry_in(&mut ActiveTables, root, vaddr)?
+        };
         Some(super::StaleLeaf {
             entry: e,
             root,
@@ -628,6 +653,9 @@ mod x86_64 {
         if flags.0 & FLAG_WRITABLE != 0 || fork_mapping_locked(root) {
             return false;
         }
+        let Ok(_g) = pt_share_hw::private_path(root, vaddr) else {
+            return false;
+        };
         walk::protect_page_in(&mut ActiveTables, root, vaddr, flags).is_some()
     }
 
@@ -684,7 +712,12 @@ mod x86_64 {
                 if !live {
                     continue;
                 }
-                if level > 1 && e & FLAG_HUGE == 0 {
+                if level > 1
+                    && crate::pt_share::is_shared_link(e)
+                    && crate::cowref::put(e & ADDR_MASK) == crate::cowref::Put::Shared
+                {
+                    // Lazily shared table: another link keeps it.
+                } else if level > 1 && e & FLAG_HUGE == 0 {
                     free_level(e & ADDR_MASK, level - 1);
                 } else if level == 1 && e & FLAG_SHARED == 0 {
                     mm::dealloc_frame(PhysFrame::from_cleared_leaf(e & ADDR_MASK));
@@ -733,7 +766,10 @@ mod x86_64 {
             let mut n = 0;
             while i < pages && n < CHUNK {
                 let va = start + i * PAGE_SIZE;
-                if let Some(e) = walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), va) {
+                let e = pt_share_hw::private_path(read_cr3(), va)
+                    .ok()
+                    .and_then(|_g| walk::unmap_4k_entry_in(&mut ActiveTables, read_cr3(), va));
+                if let Some(e) = e {
                     cleared[n] = (va, e);
                     n += 1;
                     i += 1;
@@ -789,7 +825,11 @@ mod x86_64 {
                 continue;
             }
             if translate(va).is_some() {
-                walk::ensure_leaf_table_in(&mut TenantTables, read_cr3(), new + i * PAGE_SIZE)?;
+                // Unsharing (O(1) fork) can fail too: do it in this pass.
+                let root = read_cr3();
+                let _g = pt_share_hw::private_path(root, va)?;
+                pt_share_hw::make_path_private(root, new + i * PAGE_SIZE)?;
+                walk::ensure_leaf_table_in(&mut TenantTables, root, new + i * PAGE_SIZE)?;
             }
             i += 1;
         }
@@ -804,7 +844,14 @@ mod x86_64 {
                 continue;
             }
             let dst = new + i * PAGE_SIZE;
-            match walk::move_page_in(&mut TenantTables, read_cr3(), va, dst) {
+            let r = {
+                let root = read_cr3();
+                let _g = pt_share_hw::lock(root);
+                pt_share_hw::make_path_private(root, va)
+                    .and_then(|()| pt_share_hw::make_path_private(root, dst))
+                    .and_then(|()| walk::move_page_in(&mut TenantTables, root, va, dst))
+            };
+            match r {
                 Ok(None) => {}
                 Ok(Some(prev)) => {
                     moved += 1;
@@ -855,7 +902,10 @@ mod x86_64 {
             while i < pages && n < CHUNK {
                 let va = start + i * PAGE_SIZE;
                 let root = read_cr3();
-                if let Some(t) = walk::protect_page_in(&mut ActiveTables, root, va, flags) {
+                let t = pt_share_hw::private_path(root, va)
+                    .ok()
+                    .and_then(|_g| walk::protect_page_in(&mut ActiveTables, root, va, flags));
+                if let Some(t) = t {
                     touched[n] = t;
                     i += 1;
                 } else {
@@ -1534,6 +1584,27 @@ mod x86_64 {
             // alias cannot hand a device-visible frame to a second tenant.
             crate::cowref::share(frame)
         }
+        fn cow_put(&mut self, frame: u64) -> bool {
+            crate::cowref::put(frame) == crate::cowref::Put::Shared
+        }
+        fn cow_is_shared(&self, frame: u64) -> bool {
+            crate::cowref::is_shared(frame)
+        }
+        fn retire_subtree(&mut self, table: u64, level: usize) {
+            // Any CPU may still cache a path into `table`; the shootdown
+            // must not run under a root lock, so defer to `drain_retired`.
+            pt_share_hw::defer_retire(table, level);
+        }
+        fn cas(&mut self, table: u64, index: usize, expect: u64, new: u64) -> Result<(), u64> {
+            // SAFETY: as for `cow_mark`: a live identity-mapped table frame,
+            // index < 512, rewritten only by compare-exchange (the CPU's A/D
+            // updates are locked RMWs on the same word).
+            let slot = unsafe {
+                core::sync::atomic::AtomicU64::from_ptr(crate::phys::ptr::<u64>(table).add(index & 511))
+            };
+            slot.compare_exchange(expect, new, Ordering::AcqRel, Ordering::Acquire)
+                .map(|_| ())
+        }
         fn cow_mark(&mut self, table: u64, index: usize, expect: u64) -> Result<u64, u64> {
             let marked = cow_mark_entry(expect);
             // SAFETY: `table` is a live identity-mapped page-table frame of the
@@ -1546,6 +1617,97 @@ mod x86_64 {
             };
             slot.compare_exchange(expect, marked, Ordering::AcqRel, Ordering::Acquire)
                 .map(|_| marked)
+        }
+    }
+
+    /// Lazily shared user page tables (O(1) fork, `pt_share`): per-root
+    /// locks, the path unshare every mutation runs first, and deferred
+    /// retirement of tables whose last link went.
+    pub(super) mod pt_share_hw {
+        use super::*;
+        use crate::spinlock::{SpinLock, SpinLockGuard};
+
+        const LOCKS: usize = 64;
+        static ROOT_LOCKS: [SpinLock<()>; LOCKS] = [const { SpinLock::new(()) }; LOCKS];
+        /// Tables a shootdown never acknowledged (leaked, never reused).
+        pub(in super::super) static LEAKED: AtomicU64 = AtomicU64::new(0);
+        const PENDING: usize = 16;
+        static RETIRE: SpinLock<([(u64, usize); PENDING], usize)> =
+            SpinLock::new(([(0, 0); PENDING], 0));
+
+        /// Serializes fork (sharing), unshare and table mutation of `root`.
+        /// Never held across a TLB shootdown.
+        pub(in super::super) fn lock(root: u64) -> SpinLockGuard<'static, ()> {
+            ROOT_LOCKS[((root >> 12) as usize) % LOCKS].lock()
+        }
+
+        pub(super) fn defer_retire(table: u64, level: usize) {
+            let mut g = RETIRE.lock();
+            if g.1 < PENDING {
+                let n = g.1;
+                g.0[n] = (table, level);
+                g.1 += 1;
+            } else {
+                LEAKED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        /// Free deferred tables after one all-CPU flush. Call with no root
+        /// lock held.
+        pub(in super::super) fn drain_retired() {
+            let (list, n) = {
+                let mut g = RETIRE.lock();
+                let out = (g.0, g.1);
+                g.1 = 0;
+                out
+            };
+            if n == 0 {
+                return;
+            }
+            if crate::tlb_retire::may_release(true, crate::tlb::flush_all_cpus_scoped(true)) {
+                for &(t, level) in &list[..n] {
+                    destroy(&mut Hardware, t, level);
+                }
+            } else {
+                LEAKED.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+
+        /// Make every link on the walk of `va` in `root` private, so the
+        /// tables a mutation writes belong to `root` alone. Caller holds
+        /// `lock(root)`. O(1) when nothing on the path is shared; else one
+        /// table copy (or adoption) per shared level.
+        pub(in super::super) fn make_path_private(root: u64, va: u64) -> Result<(), &'static str> {
+            let root = root & ADDR_MASK;
+            let mut table = root;
+            for (level, shift) in [(4usize, 39u32), (3, 30), (2, 21)] {
+                let i = ((va >> shift) & 511) as usize;
+                let mut e = ForkMemory::entry(&Hardware, table, i);
+                if crate::pt_share::is_shared_link(e) {
+                    unshare_link(&mut Hardware, table, i, level)?;
+                    e = ForkMemory::entry(&Hardware, table, i);
+                    if level == 4 {
+                        // The KPTI shadow copies user PML4 slots: resync.
+                        kpti::sync_user_slot(root, pcid::TABLE.shadow(root), va);
+                    }
+                }
+                if e & FLAG_PRESENT == 0 || e & FLAG_HUGE != 0 {
+                    return Ok(());
+                }
+                table = e & ADDR_MASK;
+            }
+            Ok(())
+        }
+
+        /// `lock(root)` + `make_path_private`: the guard to hold across the
+        /// mutating walk of `va`.
+        pub(in super::super) fn private_path(
+            root: u64,
+            va: u64,
+        ) -> Result<SpinLockGuard<'static, ()>, &'static str> {
+            let g = lock(root);
+            make_path_private(root, va)?;
+            Ok(g)
         }
     }
 
@@ -1584,8 +1746,37 @@ mod x86_64 {
             return CowFault::NotCow;
         }
         let va = va & !(PAGE_SIZE - 1);
+        // O(1) fork: a write under a lazily shared table (W clear on a link)
+        // first makes the path private, one table per shared level.
+        let unshared = {
+            let _g = pt_share_hw::lock(root);
+            pt_share_hw::make_path_private(root, va)
+        };
+        pt_share_hw::drain_retired();
+        if let Err(e) = unshared {
+            return if e.starts_with("memory.max") {
+                CowFault::OverLimit
+            } else {
+                CowFault::NoMemory
+            };
+        }
         let Some(slot) = leaf_slot(root, va) else {
             return CowFault::NotCow;
+        };
+        // Install a leaf only while the path is still private to `root` and
+        // still leads to `slot` (a racing fork may have re-shared it).
+        // `None`: the path changed, let the access fault again.
+        let install = |e: u64, ne: u64| -> Option<bool> {
+            let _g = pt_share_hw::lock(root);
+            if pt_share_hw::make_path_private(root, va).is_err()
+                || !leaf_slot(root, va).is_some_and(|s| core::ptr::eq(s, slot))
+            {
+                return None;
+            }
+            Some(
+                slot.compare_exchange(e, ne, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok(),
+            )
         };
         loop {
             let e = slot.load(Ordering::Acquire);
@@ -1605,19 +1796,14 @@ mod x86_64 {
             if !crate::cowref::is_shared(old) {
                 // Sole mapping left: re-enable W in place. Upgrading needs only
                 // a local invalidation (other CPUs refault and see W).
-                if slot
-                    .compare_exchange(
-                        e,
-                        cow_break_entry(e, old),
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-                {
-                    flush_local(va);
-                    return CowFault::Resolved;
+                match install(e, cow_break_entry(e, old)) {
+                    Some(true) => {
+                        flush_local(va);
+                        return CowFault::Resolved;
+                    }
+                    Some(false) => continue,
+                    None => return CowFault::Resolved,
                 }
-                continue;
             }
             // A timed-out shootdown (fork downgrade) may have left another
             // CPU a writable translation of `old`: drain it before the copy
@@ -1646,12 +1832,16 @@ mod x86_64 {
                 )
             };
             let ne = cow_break_entry(e, new.addr());
-            if slot
-                .compare_exchange(e, ne, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                mm::dealloc_frame(new);
-                continue;
+            match install(e, ne) {
+                Some(true) => {}
+                Some(false) => {
+                    mm::dealloc_frame(new);
+                    continue;
+                }
+                None => {
+                    mm::dealloc_frame(new);
+                    return CowFault::Resolved;
+                }
             }
             // The leaf owns `new` now. Other CPUs may still cache the old
             // read-only translation: drop this mapping's reference on `old`
@@ -2660,6 +2850,32 @@ mod fork_tree {
             self.set(table, index, marked);
             Ok(marked)
         }
+        /// Drop one extra `cowref` reference on `frame` if it has one:
+        /// `true` iff another holder remains (nothing else to do).
+        fn cow_put(&mut self, _frame: u64) -> bool {
+            false
+        }
+        /// `frame` has an extra `cowref` reference (another holder).
+        fn cow_is_shared(&self, _frame: u64) -> bool {
+            false
+        }
+        /// Free a table subtree no link reaches any more, once no CPU can
+        /// still cache a path into it.
+        fn retire_subtree(&mut self, table: u64, level: usize)
+        where
+            Self: Sized,
+        {
+            destroy(self, table, level);
+        }
+        /// Atomically replace `table[index]` with `new` if it equals `expect`.
+        fn cas(&mut self, table: u64, index: usize, expect: u64, new: u64) -> Result<(), u64> {
+            let cur = self.entry(table, index);
+            if cur != expect {
+                return Err(cur);
+            }
+            self.set(table, index, new);
+            Ok(())
+        }
     }
     pub(super) fn checked_slot(
         owner: u64,
@@ -2749,6 +2965,12 @@ mod fork_tree {
                 }
                 if level == 1 && is_alias_leaf(e) {
                     m.unshare(e & ADDRESS);
+                } else if level > 1
+                    && crate::pt_share::is_shared_link(e)
+                    && m.cow_put(e & ADDRESS)
+                {
+                    // Lazily shared table (O(1) fork): another link still
+                    // holds it and its subtree; only our reference goes.
                 } else {
                     destroy(m, e & ADDRESS, level - 1);
                 }
@@ -2856,7 +3078,13 @@ mod fork_tree {
             } else {
                 // Never carry CoW soft bits (stale generation, or bit 52
                 // overloaded by other leaf kinds) onto a private copy.
-                child | (e & !(ADDRESS | if level == 1 { COW_SOFT } else { 0 }))
+                if level == 1 {
+                    child | (e & !(ADDRESS | COW_SOFT))
+                } else {
+                    // A deep copy is private: a lazily shared link becomes
+                    // an ordinary writable link to the fresh table.
+                    crate::pt_share::private_link(e, child)
+                }
             };
             let keep = if level == 1 { !FLAG_SHARED } else { !0 };
             m.set(dst, i, entry & keep);
@@ -2901,6 +3129,148 @@ mod fork_tree {
             return Err(e);
         }
         Ok(dst)
+    }
+
+    /// O(1) live fork: the child links the parent's user PDPTs (PML4 slots
+    /// 0 and 1) instead of copying the tree. Both links become
+    /// `pt_share::shared_link` (W clear, so nothing below is writable
+    /// through either root) and each linked table takes one `cowref`
+    /// reference. Writes and mapping changes later copy one table per level
+    /// on demand ([`unshare_link`]). The caller flushes every CPU (the
+    /// parent's links lost W) and resyncs the parent's KPTI shadow.
+    pub(super) fn share_tree(m: &mut impl ForkMemory, src: u64) -> Result<u64, &'static str> {
+        for i in 2..512 {
+            if m.entry(src, i) & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT | FLAG_USER {
+                return Err("user mapping outside reserved fork slots");
+            }
+        }
+        let dst = m.alloc_zero()?;
+        let s0 = m.entry(src, 0);
+        if s0 & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT {
+            m.set(dst, 0, s0);
+        }
+        for i in 256..512 {
+            let e = m.entry(src, i);
+            if e & FLAG_PRESENT != 0 {
+                m.set(dst, i, e & !FLAG_USER);
+            }
+        }
+        for i in 0..2 {
+            let mut e = m.entry(src, i);
+            loop {
+                if e & (FLAG_PRESENT | FLAG_USER) != FLAG_PRESENT | FLAG_USER {
+                    break;
+                }
+                if e & FLAG_HUGE != 0 {
+                    destroy(m, dst, 4);
+                    return Err("unsupported user mapping in serialized fork");
+                }
+                if !m.cow_share(e & ADDRESS) {
+                    // Reference count saturated: copy this slot eagerly.
+                    if let Err(x) = populate_slot(m, src, dst, i, 4, true) {
+                        destroy(m, dst, 4);
+                        return Err(x);
+                    }
+                    break;
+                }
+                let n = crate::pt_share::shared_link(e);
+                match m.cas(src, i, e, n) {
+                    Ok(()) => {
+                        m.set(dst, i, n);
+                        break;
+                    }
+                    Err(now) => {
+                        // The CPU set A, or another path changed the slot:
+                        // drop the reference and retry on the new value.
+                        m.cow_put(e & ADDRESS);
+                        e = now;
+                    }
+                }
+            }
+        }
+        Ok(dst)
+    }
+
+    /// Make the link `table[i]` (an entry of a level-`level` table, 2..=4)
+    /// private if it is a shared link: adopt the linked table when this is
+    /// its only link, else copy it. The copy pushes every child link down
+    /// (`pt_share::push_down`: shared form in both tables, one reference
+    /// each) or, for a page table, CoW-aliases every leaf (`populate_slot`).
+    /// Only the CPU-visible link changes here; a racing change of it is
+    /// reported as `Err` after undoing the copy. Callers hold the root lock.
+    pub(super) fn unshare_link(
+        m: &mut impl ForkMemory,
+        table: u64,
+        i: usize,
+        level: usize,
+    ) -> Result<(), &'static str> {
+        let e = m.entry(table, i);
+        if level < 2 || !crate::pt_share::is_shared_link(e) {
+            return Ok(());
+        }
+        let t = e & ADDRESS;
+        if !m.cow_is_shared(t) {
+            return m
+                .cas(table, i, e, crate::pt_share::adopt_link(e))
+                .map_err(|_| "page-table link changed during unshare");
+        }
+        let new = m.alloc_zero()?;
+        let child = level - 1;
+        for j in 0..512 {
+            if child == 1 {
+                if let Err(x) = populate_slot(m, t, new, j, 1, true) {
+                    destroy(m, new, 1);
+                    return Err(x);
+                }
+                continue;
+            }
+            let mut c = m.entry(t, j);
+            loop {
+                match crate::pt_share::push_down(c) {
+                    crate::pt_share::PushDown::Keep => {
+                        m.set(new, j, c);
+                        break;
+                    }
+                    crate::pt_share::PushDown::Huge => {
+                        destroy(m, new, child);
+                        return Err("unsupported user mapping in serialized fork");
+                    }
+                    crate::pt_share::PushDown::Share(n) => {
+                        if !m.cow_share(c & ADDRESS) {
+                            if let Err(x) = populate_slot(m, t, new, j, child, true) {
+                                destroy(m, new, child);
+                                return Err(x);
+                            }
+                            break;
+                        }
+                        if c != n {
+                            if let Err(now) = m.cas(t, j, c, n) {
+                                m.cow_put(c & ADDRESS);
+                                c = now;
+                                continue;
+                            }
+                        }
+                        m.set(new, j, n);
+                        break;
+                    }
+                }
+            }
+        }
+        match m.cas(table, i, e, crate::pt_share::private_link(e, new)) {
+            Ok(()) => {
+                // Our link no longer holds `t`: drop its reference. If the
+                // other holders let go meanwhile, ours was the last one and
+                // `t` (with its references) is retired after a flush.
+                if !m.cow_put(t) {
+                    m.retire_subtree(t, child);
+                }
+                Ok(())
+            }
+            Err(_) => {
+                destroy(m, new, child);
+                Err("page-table link changed during unshare")
+            }
+        }
     }
 }
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -3100,7 +3470,19 @@ pub fn clone_user_pml4(src_pml4: u64) -> Option<u64> {
     }
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
-        let child = match clone_tree(&mut x86_64::Hardware, src_pml4, true) {
+        // O(1) fork: share the user PDPTs (pt_share), copy on demand.
+        let shared = {
+            let _g = x86_64::pt_share_hw::lock(src_pml4);
+            let r = share_tree(&mut x86_64::Hardware, src_pml4);
+            // The parent's user PML4 links lost W: its KPTI shadow copies
+            // them and must not keep a writable link to a shared table.
+            let shadow = pcid::TABLE.shadow(src_pml4 & 0x000f_ffff_ffff_f000);
+            x86_64::kpti::sync_user_slot(src_pml4, shadow, 0);
+            x86_64::kpti::sync_user_slot(src_pml4, shadow, 1 << 39);
+            r
+        };
+        x86_64::pt_share_hw::drain_retired();
+        let child = match shared {
             Ok(c) => c,
             Err(e) => {
                 crate::kprintln!("[rust-kernel] fork clone failed: {e}");
@@ -3995,6 +4377,198 @@ mod fork_tests {
                 self.shared.remove(&f);
             }
         }
+        fn cow_put(&mut self, f: u64) -> bool {
+            match self.cow.get_mut(&f) {
+                Some(c) => {
+                    *c -= 1;
+                    if *c == 0 {
+                        self.cow.remove(&f);
+                    }
+                    true
+                }
+                None => false,
+            }
+        }
+        fn cow_is_shared(&self, f: u64) -> bool {
+            self.cow.contains_key(&f)
+        }
+    }
+
+    /// Root with `n` RW leaves under slot 1 (one PDPT/PD/PT path) and one
+    /// RX leaf; returns (root, pt, first leaf).
+    fn lazy_tree(m: &mut Memory, n: usize) -> (u64, u64, u64) {
+        let root = m.alloc_zero().unwrap();
+        let mut table = root;
+        for _ in 0..3 {
+            let sub = m.alloc_zero().unwrap();
+            m.set(table, 1, sub | 7);
+            table = sub;
+        }
+        let mut first = 0;
+        for i in 0..n {
+            let leaf = m.alloc_zero().unwrap();
+            m.set(leaf, 0, 100 + i as u64);
+            m.set(table, 1 + i, leaf | PageFlags::USER_RW.0);
+            if i == 0 {
+                first = leaf;
+            }
+        }
+        let text = m.alloc_zero().unwrap();
+        m.set(table, 500, text | PageFlags::USER_RX.0);
+        (root, table, first)
+    }
+
+    fn path(m: &Memory, root: u64) -> [u64; 4] {
+        let mut out = [0; 4];
+        let mut t = root;
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = m.entry(t, 1);
+            if k < 3 {
+                t = *o & 0x000f_ffff_ffff_f000;
+            }
+        }
+        out
+    }
+
+    /// Unshare the whole walk of the model address (slot 1 / 1 / 1 / 1).
+    fn unshare_walk(m: &mut Memory, root: u64) {
+        let mut t = root;
+        for level in [4, 3, 2] {
+            unshare_link(m, t, 1, level).unwrap();
+            t = m.entry(t, 1) & 0x000f_ffff_ffff_f000;
+        }
+    }
+
+    #[test]
+    fn lazy_fork_is_constant_cost_and_write_protects_both_roots() {
+        for n in [1usize, 8, 300] {
+            let mut m = Memory {
+                remaining: 10_000,
+                ..Default::default()
+            };
+            let (root, _, _) = lazy_tree(&mut m, n);
+            let before = m.remaining;
+            let child = share_tree(&mut m, root).unwrap();
+            // One frame (the child root) whatever the mapped size.
+            assert_eq!(before - m.remaining, 1, "n = {n}");
+            let (p, c) = (m.entry(root, 1), m.entry(child, 1));
+            assert_eq!(p, c);
+            assert_eq!(p & FLAG_WRITABLE, 0);
+            assert!(crate::pt_share::is_shared_link(p));
+            assert_eq!(m.cow.get(&(p & 0x000f_ffff_ffff_f000)), Some(&1));
+            // Effective W along the walk is clear in both roots.
+            for r in [root, child] {
+                assert_eq!(path(&m, r).iter().fold(!0, |a, e| a & e) & FLAG_WRITABLE, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_unshare_isolates_and_teardown_frees_everything() {
+        let mut m = Memory {
+            remaining: 10_000,
+            ..Default::default()
+        };
+        let (root, _, leaf) = lazy_tree(&mut m, 4);
+        let pages_before = m.pages.clone();
+        let child = share_tree(&mut m, root).unwrap();
+        unshare_walk(&mut m, child);
+        let (pp, cp) = (path(&m, root), path(&m, child));
+        // Child owns a private PDPT/PD/PT path, links writable, no marker.
+        for k in 0..3 {
+            assert_ne!(pp[k] & 0x000f_ffff_ffff_f000, cp[k] & 0x000f_ffff_ffff_f000);
+            assert_ne!(cp[k] & FLAG_WRITABLE, 0);
+            assert!(!crate::pt_share::is_shared_link(cp[k]));
+        }
+        // Same data frame, CoW-marked (not writable) in both leaves.
+        assert_eq!(pp[3] & 0x000f_ffff_ffff_f000, leaf);
+        assert_eq!(cp[3] & 0x000f_ffff_ffff_f000, leaf);
+        assert_eq!(pp[3] & FLAG_WRITABLE, 0);
+        assert_eq!(cp[3] & FLAG_WRITABLE, 0);
+        assert_ne!(cp[3] & FLAG_COW, 0);
+        // Parent's walk is still write-protected through its shared link.
+        assert_eq!(pp.iter().fold(!0, |a, e| a & e) & FLAG_WRITABLE, 0);
+        // A second unshare of a private path changes nothing.
+        let snap = m.pages.clone();
+        unshare_walk(&mut m, child);
+        assert_eq!(snap, m.pages);
+        destroy(&mut m, child, 4);
+        // The parent now holds everything alone: it adopts without copying.
+        let r = m.remaining;
+        unshare_walk(&mut m, root);
+        let pp2 = path(&m, root);
+        assert_eq!(m.remaining, r, "adoption allocates nothing");
+        assert_ne!(pp2.iter().take(3).fold(!0, |a, e| a & e) & FLAG_WRITABLE, 0);
+        destroy(&mut m, root, 4);
+        assert!(m.cow.is_empty(), "references leaked: {:?}", m.cow);
+        assert!(
+            m.pages.keys().all(|k| !pages_before.contains_key(k)),
+            "frames leaked"
+        );
+    }
+
+    #[test]
+    fn lazy_unshare_oom_rolls_back_without_leaks() {
+        for budget in 0..4 {
+            let mut m = Memory {
+                remaining: 10_000,
+                ..Default::default()
+            };
+            let (root, _, _) = lazy_tree(&mut m, 3);
+            let child = share_tree(&mut m, root).unwrap();
+            m.remaining = budget;
+            let mut t = child;
+            for level in [4, 3, 2] {
+                if unshare_link(&mut m, t, 1, level).is_err() {
+                    break;
+                }
+                t = m.entry(t, 1) & 0x000f_ffff_ffff_f000;
+            }
+            m.remaining = 10_000;
+            destroy(&mut m, child, 4);
+            destroy(&mut m, root, 4);
+            assert!(m.cow.is_empty(), "budget {budget}: {:?}", m.cow);
+            assert!(m.pages.is_empty(), "budget {budget}: {} frames leaked", m.pages.len());
+        }
+    }
+
+    #[test]
+    fn eager_clone_of_shared_tree_makes_private_writable_links() {
+        let mut m = Memory {
+            remaining: 10_000,
+            ..Default::default()
+        };
+        let (a, _, _) = lazy_tree(&mut m, 2);
+        let b = share_tree(&mut m, a).unwrap();
+        let c = clone_tree(&mut m, b, true).unwrap();
+        let cp = path(&m, c);
+        for e in &cp[..3] {
+            assert_ne!(e & FLAG_WRITABLE, 0);
+            assert!(!crate::pt_share::is_shared_link(*e));
+        }
+        for r in [c, b, a] {
+            destroy(&mut m, r, 4);
+        }
+        assert!(m.cow.is_empty(), "{:?}", m.cow);
+        assert!(m.pages.is_empty());
+    }
+
+    #[test]
+    fn nested_lazy_forks_count_every_link() {
+        let mut m = Memory {
+            remaining: 10_000,
+            ..Default::default()
+        };
+        let (a, _, _) = lazy_tree(&mut m, 2);
+        let b = share_tree(&mut m, a).unwrap();
+        let c = share_tree(&mut m, b).unwrap();
+        unshare_walk(&mut m, b);
+        unshare_walk(&mut m, c);
+        for r in [b, a, c] {
+            destroy(&mut m, r, 4);
+        }
+        assert!(m.cow.is_empty(), "{:?}", m.cow);
+        assert!(m.pages.is_empty(), "{} frames leaked", m.pages.len());
     }
     #[test]
     fn slot_rejects_foreign_cpu_and_exec_root() {
