@@ -24,6 +24,8 @@ else
   EFI_BIN="$ROOT/target/x86_64-unknown-uefi/debug/boot-uefi.efi"
 fi
 "$ROOT/scripts/check-kernel-softfloat.sh" "$EFI_BIN"
+# Tenant-noninterference drift gate (docs/LEAN-RUST-LINK.md): no form-lang needed.
+python3 "$ROOT/scripts/verus_facts_lean.py" --check
 # KP-1: the image's .kentry/.kdata spans are what the Verus KPTI plan assumes.
 if command -v llvm-pdbutil >/dev/null && command -v llvm-readobj >/dev/null; then
   python3 "$ROOT/scripts/check-kpti-image.py" --selftest --stamp "$EFI_BIN" "$(dirname "$EFI_BIN")/boot_uefi.pdb"

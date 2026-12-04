@@ -168,3 +168,39 @@ def generate_iso(hal_dir, kernel_dir, repo_root):
         out.append(f'  ("{f}::{name}", "{s}")' + ("," if i < len(ISO_FACTS) - 1 else ""))
     out.append("]")
     return "\n".join(out) + "\n"
+
+
+PINNED_ISO = "scripts/isolation-facts.pinned"
+
+
+def _main():
+    """Self-contained drift gate for `RustIsolation.noninterference`: the
+    statements it composes (`isolationFacts`) must equal the reviewed copy in
+    scripts/isolation-facts.pinned (which form-lang's `isolation_facts_pinned`
+    `rfl` also pins). No form-lang checkout needed, so it runs everywhere.
+      --check  exit 1 on drift      --write  re-pin after re-checking the Lean proof"""
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    hal = os.environ.get("HAL_SRC", os.path.join(root, "crates/hal/src"))
+    ker = os.environ.get("KERNEL_SRC_DIR", os.path.join(root, "crates/kernel/src"))
+    try:
+        got = generate_iso(hal, ker, root)
+    except (Fail, OSError) as e:
+        print(f"isolation-facts: FAIL {e}", file=sys.stderr)
+        return 2
+    p = os.path.join(root, PINNED_ISO)
+    if "--write" in sys.argv:
+        open(p, "w").write(got)
+        print(f"wrote {PINNED_ISO}")
+        return 0
+    if not os.path.exists(p) or open(p).read() != got:
+        print(f"isolation-facts: DRIFT: a Verus/Kani fact composed by FormLang/RustIsolation.lean changed.\n"
+              f"  Re-check the Lean theorem (scripts/verify-lean-link.sh), then rerun "
+              f"scripts/verus_facts_lean.py --write and scripts/sidedoor-lean-extract.py --write.", file=sys.stderr)
+        return 1
+    print("isolation-facts: no drift")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

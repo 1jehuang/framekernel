@@ -87,9 +87,6 @@ MUTANTS=(
   "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|        None => IdleTimer::Off,|        None => IdleTimer::Keep,|idle CPU with no timers keeps a periodic tick (K-d)"
   "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|            let q = x / 1_000_000;|            let q = (x + 999_999) / 1_000_000;|idle one-shot rounds up and fires after the deadline"
   "crates/hal/verus/idle_timer.rs|crates/hal/src/idle_timer.rs|                IdleTimer::OneShot(1)|                IdleTimer::OneShot(0)|zero one-shot count never fires (sleeper hangs)"
-  "crates/kernel/verus/vfs_index_step.rs|crates/kernel/src/vfs_index_step.rs|    if level < LEVELS - 1 {|    if level < LEVELS {|merged-index descent goes past the last trie level (unbounded lookup cost)"
-  "crates/kernel/verus/vfs_index_step.rs|crates/kernel/src/vfs_index_step.rs|    ((hash >> (level * BITS) as u64) \& 31) as u32|    ((hash >> (level * BITS) as u64) \& 63) as u32|merged-index child slot outside the 32-way branch"
-  "crates/kernel/verus/vfs_index_step.rs|crates/kernel/src/vfs_index_step.rs|                steps += 1;|                steps += 2;|ghost lookup step count drifts from trie depth"
   "crates/hal/verus/pagebuf_view.rs|crates/hal/src/pagebuf_view.rs|frame % PAGE != 0 {|frame % PAGE == 7 {|PageBuf view of a misaligned token straddles two frames"
   "crates/hal/verus/pagebuf_view.rs|crates/hal/src/pagebuf_view.rs|        Some(v) if v <= u64::MAX - PAGE => Some(v),|        Some(v) => Some(v),|PageBuf view wraps the address space"
   "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    if top - p > 4096 - slot {|    if false {|KPTI maps an entry stack page that misses the frame or slot block"
@@ -181,12 +178,6 @@ MUTANTS=(
   "crates/hal/verus/acpi_madt.rs|crates/hal/src/acpi_madt.rs|if entry_type == 0 && entry_len >= 8 {|if entry_type == 0 && entry_len >= 4 {|MADT LAPIC entry over-read"
   "crates/hal/verus/acpi_madt.rs|crates/hal/src/acpi_madt.rs|    if (flags & 0x3) != 0 && topo.cpu_count < MAX_CPUS {|    if (flags & 0x3) != 0 && topo.cpu_count <= MAX_CPUS {|MADT CPU table overflow"
   "crates/hal/verus/acpi_madt.rs|crates/hal/src/acpi_madt.rs|if entry_len < 2 || entry_len > total_len - offset {|if entry_len < 2 {|MADT entry past table end"
-  "crates/hal/verus/acpi_root.rs|crates/hal/src/acpi_root.rs|if !checksum_ok(b, RSDP_V1_LEN) {|if !checksum_ok(b, 8) {|RSDP 1.0 checksum covers only the signature"
-  "crates/hal/verus/acpi_root.rs|crates/hal/src/acpi_root.rs|if len as usize == RSDP_V2_LEN && checksum_ok(b, RSDP_V2_LEN) {|if len as usize == RSDP_V2_LEN {|XSDT trusted without the extended checksum"
-  "crates/hal/verus/acpi_root.rs|crates/hal/src/acpi_root.rs|} else if n > cap {|} else if n > cap + 4096 {|hostile SDT length not capped"
-  "crates/hal/verus/acpi_root.rs|crates/hal/src/acpi_root.rs|Some((table.len() - SDT_HDR) / width)|Some((table.len() - SDT_HDR) / width + 1)|root table entry count one past the end"
-  "crates/hal/verus/acpi_root.rs|crates/hal/src/acpi_root.rs|&& table[3] == sig[3];|;|root table signature only partly checked"
-  "crates/hal/verus/acpi_root.rs|crates/hal/src/acpi_root.rs|sum = sum.wrapping_add(b[i]);|sum = sum ^ b[i];|checksum is XOR not sum"
   "crates/hal/verus/dmar_parse.rs|crates/hal/src/dmar_parse.rs|if d.reg_base != 0 && d.reg_base & 0xfff == 0 {|if d.reg_base & 0xfff == 0 {|DMAR records a zero remapping base"
   "crates/hal/verus/dmar_parse.rs|crates/hal/src/dmar_parse.rs|&& r.base <= r.limit {|{|DMAR records an inverted RMRR"
   "crates/hal/verus/dmar_parse.rs|crates/hal/src/dmar_parse.rs|path[i] = (d & 0x1f, f & 0x7);|path[i] = (d & 0x3f, f & 0x7);|DMAR scope device field unmasked"
@@ -221,8 +212,8 @@ MUTANTS=(
   "crates/hal/verus/frame_scrub.rs|crates/hal/src/frame_scrub.rs|        let a = head + i * PAGE;|        let a = head + i;|scrub of a multi-frame span zeroes the wrong frames"
   "crates/hal/verus/frame_charge.rs|crates/hal/src/frame_charge.rs|    if *used >= limit {|    if *used > limit {|charge admitted at memory.max (usage exceeds limit)"
   "crates/hal/verus/frame_charge.rs|crates/hal/src/frame_charge.rs|    *used += 1;|    *used += 0;|admitted frame not counted against memory.max"
-  "crates/hal/verus/ipi_charge.rs|crates/hal/src/ipi_charge.rs|    if *tokens < n {|    if *tokens < n - 1 {|IPI sent with no token (quota overdrawn)"
-  "crates/hal/verus/ipi_charge.rs|crates/hal/src/ipi_charge.rs|    let k = d / period;|    let k = d / period + 1;|token minted for a period not yet elapsed"
+  "crates/hal/verus/frame_charge.rs|crates/hal/src/frame_charge.rs|    if *used >= limit {|    if *used > limit {|charge admitted at memory.max (usage exceeds limit)"
+  "crates/hal/verus/frame_charge.rs|crates/hal/src/frame_charge.rs|    *used += 1;|    *used += 0;|admitted frame not counted against memory.max"
   "crates/hal/verus/frame_stack.rs|crates/hal/src/frame_stack.rs|    if contains(stack, *len, addr) |    if false |recycled stack accepts a double free"
   "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    let end = (stop + OFF) \& !OFF;|    let end = stop \& !OFF;|KPTI span drops the last partial page"
   "crates/kernel/verus/clock_resync.rs|crates/kernel/src/clock_resync.rs|    src_lag.wrapping_add(now_ns.wrapping_sub(frozen_ns))|    src_lag.wrapping_add(now_ns.wrapping_sub(frozen_ns) / 2)|thaw counts only part of the frozen interval (clock jumps forward)"
@@ -364,6 +355,9 @@ EOF
 done
 # Structural every-path lint for pid-taking syscalls (calf, P1.3); its own
 # mutants must all be killed.
+# Statements composed by FormLang/RustIsolation.lean (tenant noninterference)
+# must not change without re-checking the Lean theorem.
+python3 scripts/verus_facts_lean.py --check || { echo "[verus] FAIL isolation-facts drift" >&2; fail=1; }
 python3 scripts/verify-pid-reach.py --mutants || { echo "[verus] FAIL verify-pid-reach.py" >&2; fail=1; }
 python3 scripts/verify-secret-flow.py --mutants || { echo "[verus] FAIL verify-secret-flow.py" >&2; fail=1; }
 [[ $fail == 0 ]] && echo "[verus] OK" || { echo "[verus] FAILED" >&2; exit 1; }

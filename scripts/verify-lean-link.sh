@@ -21,6 +21,13 @@ export KERNEL_SRC_DIR="${KERNEL_SRC_DIR:-$(dirname "$SRC")}"
 
 echo "[lean-link] drift check"
 python3 "$X" --check
+python3 "$ROOT/scripts/verus_facts_lean.py" --check
+# form-lang's generated isolationFacts must be the repo's reviewed pin.
+python3 - "$FORM/FormLang/RustHalCostGen.lean" "$ROOT/scripts/isolation-facts.pinned" <<'PY'
+import sys
+g, p = open(sys.argv[1]).read(), open(sys.argv[2]).read()
+if p not in g: sys.exit("[lean-link] FAIL: form-lang isolationFacts != scripts/isolation-facts.pinned")
+PY
 
 echo "[lean-link] lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink FormLang.RustAddrSpace FormLang.RustIsolation"
 (cd "$FORM" && lake build FormLang.RustLink FormLang.RustLink2 FormLang.RustHalLink FormLang.RustTenancyLink FormLang.RustAddrSpace FormLang.RustIsolation >/dev/null)
