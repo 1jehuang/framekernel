@@ -104,8 +104,11 @@ done
 for m in "${MUTANTS[@]}"; do
   IFS='|' read -r r f old new what <<<"$m"
   tmp=$(mktemp -d)
-  mkdir -p "$tmp/$(dirname "$r")" "$tmp/$(dirname "$f")"
-  cp "$r" "$tmp/$r"; cp "$f" "$tmp/$f"
+  # Copy the whole crate (src + verus) so roots that #[path]-include several
+  # files still compile; a compile error must not count as a kill.
+  crate=$(echo "$r" | cut -d/ -f1-2)
+  mkdir -p "$tmp/$crate"
+  cp -r "$crate/src" "$crate/verus" "$tmp/$crate/"
   if ! OLD="$old" NEW="$new" python3 - "$tmp/$f" <<'EOF'
 import os, sys
 p = sys.argv[1]; s = open(p).read(); o = os.environ["OLD"].replace("\\&", "&"); n = os.environ["NEW"].replace("\\&", "&")
@@ -115,10 +118,13 @@ open(p, "w").write(s.replace(o, n))
 EOF
   then
     echo "[verus] FAIL mutant '$what': pattern not found exactly once in $f (update MUTANTS)" >&2; fail=1
-  elif "$VERUS" --triggers-mode silent "$tmp/$r" >/dev/null 2>&1; then
+  elif mout=$("$VERUS" --triggers-mode silent "$tmp/$r" 2>&1); then
     echo "[verus] FAIL mutant survived: $what ($f)" >&2; fail=1
-  else
+  elif grep -Eq 'verification results:: [0-9]+ verified, [1-9][0-9]* errors' <<<"$mout"; then
     echo "[verus] killed mutant: $what"
+  else
+    echo "[verus] FAIL mutant '$what' did not reach verification (compile error, vacuous kill):" >&2
+    grep -m5 -E '^error' <<<"$mout" >&2; fail=1
   fi
   rm -rf "$tmp"
 done
