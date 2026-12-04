@@ -84,14 +84,14 @@ check_markers() {
 }
 
 # TTLs exactly as aws-4way-bench.sh computes them (measured per-sample x SAMPLES x 1.5).
-: "${RK_SAMPLE_SECS:=56}" "${LINUX_SAMPLE_SECS:=11}" "${GVISOR_SAMPLE_SECS:=22}" "${FC_SAMPLE_SECS:=11}" "${TTL_FLOOR_SECS:=900}"
+: "${RK_SAMPLE_SECS:=56}" "${LINUX_SAMPLE_SECS:=11}" "${GVISOR_SAMPLE_SECS:=22}" "${FC_SAMPLE_SECS:=22}" "${TTL_FLOOR_SECS:=900}"
 export RK_SAMPLE_SECS LINUX_SAMPLE_SECS GVISOR_SAMPLE_SECS FC_SAMPLE_SECS TTL_FLOOR_SECS
 # SNAP_BENCH=1 (live-snapshot workload, scripts/snap-bench-host.py) adds
 # SNAP_EXTRA_SECS to every instance: 2 sizes x SNAP_SAMPLES checkpoint rounds.
-: "${SNAP_BENCH:=0}" "${SNAP_EXTRA_SECS:=1200}"
+: "${SNAP_BENCH:=0}" "${SNAP_EXTRA_SECS:=750}"
 export SNAP_BENCH SNAP_EXTRA_SECS
 # FORKRSS_BENCH (default ON here): fork_rss 64/512/2048 MB, n=30, all 4 systems.
-: "${FORKRSS_BENCH:=1}" "${FORKRSS_EXTRA_SECS:=600}"
+: "${FORKRSS_BENCH:=1}" "${FORKRSS_EXTRA_SECS:=300}"
 export FORKRSS_BENCH FORKRSS_EXTRA_SECS
 ttl() { local t=$(( $1 * SAMPLES * 3 / 2 )); (( t > TTL_FLOOR_SECS )) || t=$TTL_FLOOR_SECS; [[ "$SNAP_BENCH" == 1 ]] && t=$((t + SNAP_EXTRA_SECS)); [[ "$FORKRSS_BENCH" == 1 ]] && t=$((t + FORKRSS_EXTRA_SECS)); echo "$t"; }
 G=180  # TTL guard grace per instance
@@ -103,19 +103,40 @@ NOW=$(aws ec2 describe-spot-price-history --region "$REGION" --instance-types "$
   --query 'min(SpotPriceHistory[].SpotPrice)' --output text 2>/dev/null) || NOW=
 [[ $NOW =~ ^[0-9.]+$ ]] || NOW=unknown
 export SPOT_MAX_PRICE="${SPOT_MAX_PRICE:-1.60}"
-[[ $SPOT == 1 ]] || { echo "[combined] SPOT=0 not budgeted; refusing" >&2; exit 2; }
+# SPOT=0: on-demand. No MaxPrice exists, so budget at the published on-demand
+# rate (AWS Pricing API, us-east-1 c8a.metal-24xl = $5.17296/h on 2026-12-04);
+# ONDEMAND_USD_H overrides. Both 'now' and worst case use it.
+if [[ $SPOT != 1 ]]; then
+  OD=$(aws pricing get-products --region us-east-1 --service-code AmazonEC2 --filters \
+    Type=TERM_MATCH,Field=instanceType,Value="$AWS_METAL_TYPE" Type=TERM_MATCH,Field=operatingSystem,Value=Linux \
+    Type=TERM_MATCH,Field=tenancy,Value=Shared Type=TERM_MATCH,Field=preInstalledSw,Value=NA \
+    Type=TERM_MATCH,Field=capacitystatus,Value=Used Type=TERM_MATCH,Field=regionCode,Value="$REGION" \
+    --query 'PriceList[0]' --output text 2>/dev/null | grep -o '"USD":"[0-9.]*"' | head -1 | grep -o '[0-9.]*[0-9]') || OD=
+  ONDEMAND_USD_H="${ONDEMAND_USD_H:-$OD}"
+  [[ $ONDEMAND_USD_H =~ ^[0-9.]+$ ]] && [[ $ONDEMAND_USD_H != 0* ]] || { echo "[combined] SPOT=0: cannot read on-demand price; set ONDEMAND_USD_H; refusing" >&2; exit 2; }
+  SPOT_MAX_PRICE=$ONDEMAND_USD_H NOW=$ONDEMAND_USD_H  # launchers ignore it unless SPOT=1
+fi
+# TTL sizing evidence (rehearsal 30ce0b4, SAMPLES=2, summed measured ns): snap
+# <=6.6 s and forkrss rt <=17 s per system, i.e. <=~350 s at n=30, so 750+300 s
+# extras keep >2.5x margin. FC bench was ~21 s/sample (63 s / 3 incl. warmup),
+# above the old 11 s guess, so FC_SAMPLE_SECS=22. Whole 3-system rehearsal
+# wall time: 131-205 s.
+# Phase-1 NVMe fail-fast (aws-serial-watch.sh): the 7415003 on-demand run sat
+# at ~43 s per NVMe IRQ read. Abort + terminate as soon as that is visible.
+: "${NVME_FAILFAST:=1}" "${NVME_FAILFAST_BOOT_SECS:=1200}" "${NVME_FAILFAST_SECS:=600}" "${NVME_IRQ_MAX_US:=10000}"
+export NVME_FAILFAST NVME_FAILFAST_BOOT_SECS NVME_FAILFAST_SECS NVME_IRQ_MAX_US
 plan() {
   local acc=$((ACCEPT_TTL+G)) rk=$(( $(ttl "$RK_SAMPLE_SECS")+G )) li=$(( $(ttl "$LINUX_SAMPLE_SECS")+G ))
   local gv=$(( $(ttl "$GVISOR_SAMPLE_SECS")+G )) fc=$(( $(ttl "$FC_SAMPLE_SECS")+G ))
-  echo "[combined] plan rev=$REV type=$AWS_METAL_TYPE region=$REGION spot=$SPOT samples=$SAMPLES snap=$SNAP_BENCH forkrss=$FORKRSS_BENCH spot_now=\$$NOW/h bid_cap=\$$SPOT_MAX_PRICE/h"
+  echo "[combined] plan rev=$REV type=$AWS_METAL_TYPE region=$REGION spot=$SPOT samples=$SAMPLES snap=$SNAP_BENCH forkrss=$FORKRSS_BENCH spot_now=\$$NOW/h bid_cap=\$$SPOT_MAX_PRICE/h${ONDEMAND_USD_H:+ (on-demand rate)}"
   echo "  0. runner: cloud-qemu --rev $REV build-combined-inputs-job.sh (BIOS_FEATURES=jcode-workload)"
   echo "  1. acceptance: 1x $AWS_METAL_TYPE, TTL ${ACCEPT_TTL}s+${G}s guard; markers:"
   printf '       %s\n' "${JCODE_MARKERS[@]}" "P0.5 AP Ring 3: gate open, N/N APs armed ... N/N APs (N=${EXPECT_APS:-95})" "[verdict] ena=ok" "$ENA_STALE_MARKER" "/$ENA_IRQ_RE/" "$ENA_ATTACH_MARKER" "/$NVME_IRQ_RE/"
   echo "  2. if 1 passed: aws-4way-bench.sh RUNNER_BUILD=1 BENCH_REV=$REV SAMPLES=$SAMPLES, 4x $AWS_METAL_TYPE (parallel up to the quota preflight's wave size)"
   echo "       TTL = per-sample(s) x $SAMPLES x 1.5, floor ${TTL_FLOOR_SECS}s: rk ${RK_SAMPLE_SECS}->$(ttl "$RK_SAMPLE_SECS")s linux ${LINUX_SAMPLE_SECS}->$(ttl "$LINUX_SAMPLE_SECS")s gvisor ${GVISOR_SAMPLE_SECS}->$(ttl "$GVISOR_SAMPLE_SECS")s fc ${FC_SAMPLE_SECS}->$(ttl "$FC_SAMPLE_SECS")s (+${G}s guard each)"
   echo "  3. aws-reap.sh (skips jcode:managed); table: target/4way-*-$REV/table.md"
-  python3 - "$NOW" "$SPOT_MAX_PRICE" "$EBS_USD" "$MAX_USD" "$acc" "$rk" "$li" "$gv" "$fc" <<'PY'
-import sys
+  FF_BOOT=$NVME_FAILFAST_BOOT_SECS FF_SECS=$NVME_FAILFAST_SECS FF_US=$NVME_IRQ_MAX_US G_SECS=$G python3 - "$NOW" "$SPOT_MAX_PRICE" "$EBS_USD" "$MAX_USD" "$acc" "$rk" "$li" "$gv" "$fc" <<'PY'
+import os, sys
 now,cap_p,ebs,mx=sys.argv[1],float(sys.argv[2]),float(sys.argv[3]),float(sys.argv[4])
 acc,rk,li,gv,fc=(int(x)/3600 for x in sys.argv[5:])
 h=acc+rk+li+gv+fc; worst=h*cap_p+ebs
@@ -124,6 +145,8 @@ exp=0.75+0.5*(rk+li+gv+fc)
 print(f"[combined] cost: expected ~{exp:.1f} instance-h = ~${exp*p+ebs/2:.2f} at spot now; "
       f"worst case (all TTLs, bid cap) {h:.2f} instance-h x ${cap_p:.2f} + ${ebs:.0f} EBS = ${worst:.2f}")
 print(f"[combined] phase-1 fail stops spend at <= ${acc*cap_p+ebs/2:.2f}")
+ff=(int(os.environ["FF_BOOT"])+int(os.environ["FF_SECS"])+int(os.environ["G_SECS"]))/3600
+print(f"[combined] phase-1 NVMe fail-fast (no serial in {os.environ['FF_BOOT']}s, or no nvme-irq / irq median >{os.environ['FF_US']}us within {os.environ['FF_SECS']}s of first serial): spend <= {ff:.2f} instance-h = ${ff*cap_p+ebs/2:.2f}")
 print(f"[combined] spend guard: worst ${worst:.2f} {'<=' if worst<=mx else '>'} MAX_USD ${mx:.2f}")
 sys.exit(0 if worst<=mx else 3)
 PY
@@ -173,8 +196,10 @@ if [[ $DRY == 1 ]]; then
   (( $# )) || { echo "[combined] dry-run: no serial log given, marker check skipped"; exit 0; }
   T=$(mktemp); cat "$@" > "$T"
   echo "[combined] dry-run: markers vs $*"
-  check_markers "$T" "${EXPECT_APS:-}"; miss=$?; rm -f "$T"
-  echo "[combined] dry-run: $miss marker(s) missing"; exit $(( miss > 0 ))
+  check_markers "$T" "${EXPECT_APS:-}"; miss=$?
+  ffrc=0; "$ROOT/scripts/aws-serial-watch.sh" --replay "$T" || ffrc=$?; rm -f "$T"
+  (( ffrc == 3 )) && echo "[combined] dry-run: phase 1 would FAIL-FAST and terminate (NVME_FAILFAST=$NVME_FAILFAST)"
+  echo "[combined] dry-run: $miss marker(s) missing"; exit $(( miss > 0 || ffrc == 3 ))
 fi
 
 OUT="$ROOT/target/combined-$(date +%Y%m%d-%H%M%S)-$REV"; mkdir -p "$OUT"
@@ -199,6 +224,11 @@ SUCCESS_PATTERN='Jcode acceptance: exec-worker|FATAL|panicked|\[verdict\].*ena=f
   "$ROOT/scripts/aws-metal-boot-test.sh" > "$OUT/accept.log" 2>&1 & wait $!; arc=$?
 I=$(sed -nE 's/.*instance launched: (i-[0-9a-f]+).*/\1/p' "$OUT/accept.log" | head -1)
 [[ -n $I ]] && cp "/tmp/rk-console-$I.all.log" "$OUT/accept-console.log" 2>/dev/null
+if (( arc == 3 )); then
+  echo "[combined] phase 1 FAIL-FAST: $(grep -a 'FAIL-FAST' "$OUT/accept.log" | tail -1); reaping now, phase 2 not launched"
+  "$ROOT/scripts/aws-reap.sh" >> "$OUT/reap.log" 2>&1 || true
+  exit 1
+fi
 [[ -s $OUT/accept-console.log ]] || { echo "[combined] phase 1: no console (rc=$arc, see $OUT/accept.log)"; exit 1; }
 check_markers "$OUT/accept-console.log" "${EXPECT_APS:-95}" | tee "$OUT/markers.txt"; miss=${PIPESTATUS[0]}
 (( miss == 0 )) || { echo "[combined] phase 1 FAILED ($miss missing, harness rc=$arc); phase 2 not launched"; exit 1; }

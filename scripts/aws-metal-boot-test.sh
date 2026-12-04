@@ -193,28 +193,46 @@ DEADLINE=$(( $(date +%s) + MAX_WAIT_SECS + ${GUARD_GRACE_SECS:-180} ))
 setsid nohup "$ROOT/scripts/aws-ttl-guard.sh" "$REGION" "$INSTANCE_ID" "$DEADLINE" "$AMI_ID" "$SNAP_ID" >/dev/null 2>&1 < /dev/null &
 echo "[aws-metal] TTL guard armed (log /tmp/rk-aws-guard-$INSTANCE_ID.log)"
 
+# Stream the real serial: merge the --latest window with the full buffer
+# (--latest alone stayed empty for minutes on c8a.metal), echo each new line
+# live as "[serial] ...", and optionally fail fast on NVMe IRQ (see
+# aws-serial-watch.sh). The accumulated, de-duplicated log is .all.log.
+. "$ROOT/scripts/aws-serial-watch.sh"
+ALL="/tmp/rk-console-$INSTANCE_ID.all.log"
+LAUNCH_TS=$(date +%s)
 for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
-  OUT=$(aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query 'Output' --output text 2>/dev/null || true)
+  LATEST=$(aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --latest --query 'Output' --output text 2>/dev/null || true)
+  FULL=$(aws ec2 get-console-output --region "$REGION" --instance-id "$INSTANCE_ID" --query 'Output' --output text 2>/dev/null || true)
+  [[ $LATEST == None ]] && LATEST=""; [[ $FULL == None ]] && FULL=""
+  sw_ingest "$ALL" "$FULL"$'\n'"$LATEST"
+  OUT=$LATEST; [[ -n $OUT ]] || OUT=$FULL
+  if [[ "${NVME_FAILFAST:-0}" == 1 && -z $SW_FIRST_TS ]] && (( $(date +%s) - LAUNCH_TS >= ${NVME_FAILFAST_BOOT_SECS:-1200} )); then
+    echo "[aws-metal] FAIL-FAST: no serial output within ${NVME_FAILFAST_BOOT_SECS:-1200}s of launch; terminating now (EXIT trap)" >&2
+    exit 3
+  fi
+  if [[ "${NVME_FAILFAST:-0}" == 1 && -n $SW_FIRST_TS ]]; then
+    if ! sw_nvme_check "$ALL" $(( $(date +%s) - SW_FIRST_TS )); then
+      echo "[aws-metal] FAIL-FAST: $SW_REASON; terminating now (EXIT trap)" >&2
+      exit 3
+    fi
+  fi
   # Per-workload hard timeout for the rk guest: if the serial console has not
   # changed for RK_STALL_SECS (default 1800, the baselines' per-workload limit),
   # one workload is hung. Record TIMEOUT with the last line and stop (the EXIT
   # trap terminates the instance) instead of burning the rest of the TTL.
-  sum=$(printf '%s' "$OUT" | md5sum | cut -c1-32)
-  if [[ -n "$OUT" && "$sum" == "${last_sum:-}" ]]; then
+  sum=$SW_SEEN
+  if (( SW_SEEN > 0 )) && [[ "$sum" == "${last_sum:-}" ]]; then
     if (( $(date +%s) - stall_since >= ${RK_STALL_SECS:-1800} )); then
-      echo "[aws-metal] TIMEOUT: no console progress for ${RK_STALL_SECS:-1800}s; last line: $(printf '%s\n' "$OUT" | grep -av '^\s*$' | tail -n 1)" >&2
-      printf '%s\n' "$OUT" >> "/tmp/rk-console-$INSTANCE_ID.all.log"
+      echo "[aws-metal] TIMEOUT: no console progress for ${RK_STALL_SECS:-1800}s; last line: $(tail -n 1 "$ALL")" >&2
       exit 1
     fi
   else
     last_sum=$sum; stall_since=$(date +%s)
   fi
   printf '%s\n' "$OUT" > "/tmp/rk-console-$INSTANCE_ID.log"
-  # get-console-output --latest is a 64 KiB window: keep every snapshot so
-  # markers that scroll out early are still checkable.
-  printf '%s\n' "$OUT" >> "/tmp/rk-console-$INSTANCE_ID.all.log"
   # Wait for the full self-test (and [bench] line), not just the first marker.
-  if echo "$OUT" | grep -qE "${SUCCESS_PATTERN:-self-tests passed}"; then
+  if grep -aqE "${SUCCESS_PATTERN:-self-tests passed}" "$ALL" 2>/dev/null; then
+    OUT=$(cat "$ALL")
     if [[ "$INSTANCE_TYPE" == *metal* ]]; then KIND="bare-metal"; else KIND="NON-METAL (virtualized Nitro, interim evidence only)"; fi
     echo "[aws-metal] SUCCESS: $KIND serial boot verified on $INSTANCE_TYPE!"
     echo "----------------------------------------------------------------"
@@ -222,7 +240,6 @@ for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
     echo "----------------------------------------------------------------"
     # ENA lines print early and can scroll out of the 64 KiB window on long
     # workload-bench runs, so check the accumulated log.
-    ALL="/tmp/rk-console-$INSTANCE_ID.all.log"
     grep -a "ENA" "$ALL" | awk '!s[$0]++' || true
     if grep -aq "ENA NET ok: external HTTP GET /latest/meta-data/instance-id status=\"HTTP/1.0 200 OK\".*body=\"$INSTANCE_ID\"" "$ALL"; then
       echo "[aws-metal] ENA external TCP/HTTP verified: kernel fetched its own instance-id $INSTANCE_ID from IMDS"
@@ -269,7 +286,7 @@ for i in $(seq 1 $((MAX_WAIT_SECS / 10))); do
     fi
     exit 0
   fi
-  echo "[aws-metal] waiting for serial console output ($((i * 10))s / ${MAX_WAIT_SECS}s)..."
+  echo "[aws-metal] t=$((i * 10))s/${MAX_WAIT_SECS}s serial_lines=$SW_SEEN"
   sleep 10
 done
 
