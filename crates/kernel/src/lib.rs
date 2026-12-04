@@ -54,6 +54,8 @@ pub(crate) mod unix_keys;
 pub mod userns;
 pub mod vdso;
 pub mod vfs;
+pub mod vfs_index;
+pub mod vfs_index_step;
 #[cfg(test)]
 mod vfs_refine;
 

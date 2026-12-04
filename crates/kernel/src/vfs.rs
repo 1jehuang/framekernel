@@ -93,6 +93,9 @@ enum OverlayEntry {
 struct VfsLayer {
     parent: Option<Arc<VfsLayer>>,
     entries: BTreeMap<String, OverlayEntry>,
+    /// Merged view of this layer and every ancestor, whiteouts applied
+    /// (`crate::vfs_index`): lookups cost O(1) in layer depth.
+    index: crate::vfs_index::PathIndex<OverlayEntry>,
 }
 
 /// An immutable, O(1)-cloneable filesystem snapshot handle.
@@ -1095,7 +1098,17 @@ impl VfsState {
         String::from_utf8(out).map_err(|_| VfsError::InvalidPath)
     }
 
-    fn lookup_in_layer<'a>(mut cur: Option<&'a VfsLayer>, path: &str) -> Option<&'a OverlayEntry> {
+    /// `path` in the merged view of `cur` and its ancestors: one index
+    /// lookup, independent of layer depth (equals [`Self::lookup_walk`],
+    /// test `vfs_index_equals_layer_walk`).
+    fn lookup_in_layer<'a>(cur: Option<&'a VfsLayer>, path: &str) -> Option<&'a OverlayEntry> {
+        cur.and_then(|l| l.index.get(path))
+    }
+
+    /// Reference semantics of [`Self::lookup_in_layer`]: newest layer first,
+    /// a whiteout hides older layers. Cost grows with layer depth.
+    #[cfg(test)]
+    fn lookup_walk<'a>(mut cur: Option<&'a VfsLayer>, path: &str) -> Option<&'a OverlayEntry> {
         while let Some(layer) = cur {
             if let Some(e) = layer.entries.get(path) {
                 return match e {
@@ -1122,14 +1135,22 @@ impl VfsState {
         Self::lookup_in_layer(self.base.as_deref(), path)
     }
 
-    /// Freeze the current mutable overlay into an immutable `VfsSnapshot` in O(1).
+    /// Freeze the current mutable overlay into an immutable `VfsSnapshot`:
+    /// O(1) in data size, O(changed paths) to extend the merged index.
     pub fn snapshot(&mut self) -> VfsSnapshot {
         if !self.overlay.is_empty() {
             let entries = core::mem::take(&mut self.overlay);
-            let layer = Arc::new(VfsLayer {
-                parent: self.base.take(),
-                entries,
-            });
+            let parent = self.base.take();
+            // Path-copy only this layer's changes into the parent's merged
+            // index: O(|overlay|), the parent index is shared.
+            let mut index = parent.as_ref().map(|p| p.index.clone()).unwrap_or_default();
+            for (k, e) in &entries {
+                match e {
+                    OverlayEntry::Whiteout => index.remove(k),
+                    e => index.insert(k, e.clone()),
+                }
+            }
+            let layer = Arc::new(VfsLayer { parent, entries, index });
             self.base = Some(layer);
         }
         VfsSnapshot {
@@ -2497,6 +2518,10 @@ impl VfsState {
             .collect())
     }
 }
+
+#[cfg(test)]
+#[path = "vfs_index_refine.rs"]
+mod index_refine;
 
 #[cfg(test)]
 mod tests {
