@@ -98,6 +98,7 @@ pub mod spinlock;
 pub mod sync;
 pub mod syscall;
 pub mod tlb;
+pub mod uart_tx;
 pub(crate) mod tlb_retire;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
@@ -159,9 +160,6 @@ mod arch {
         }
     }
 
-    /// 16550A transmit FIFO depth (enabled by `init_serial`'s FCR write).
-    const TX_FIFO: u32 = 16;
-
     /// Write `bytes` (with `\n` -> `\r\n`), polling LSR.THRE once per FIFO
     /// fill instead of once per byte: THRE set means the TX FIFO is empty,
     /// so 16 bytes fit. Halves the port I/O (each a VM exit under KVM).
@@ -169,19 +167,22 @@ mod arch {
     pub fn write_serial_batched(bytes: &[u8]) {
         let mut credit = 0u32;
         let mut put = |b: u8| {
+            // Verus-proved `uart_tx::tx_step`: poll exactly when no credit is
+            // left; at most TX_FIFO bytes follow each THRE observation.
+            let (poll, next) = crate::uart_tx::tx_step(credit);
             // SAFETY: COM1 LSR (0x3FD) and THR (0x3F8) are standard 16550
-            // ports; `credit` never exceeds the FIFO space proven free by
-            // the last THRE observation, and the caller excludes other writers.
+            // ports; per `tx_step` the FIFO space proven free by the last
+            // THRE observation is never exceeded, and the caller excludes
+            // other writers.
             unsafe {
-                if credit == 0 {
+                if poll {
                     while (inb(COM1 + 5) & 0x20) == 0 {
                         core::hint::spin_loop();
                     }
-                    credit = TX_FIFO;
                 }
                 outb(COM1, b);
             }
-            credit -= 1;
+            credit = next;
         };
         for &b in bytes {
             if b == b'\n' {

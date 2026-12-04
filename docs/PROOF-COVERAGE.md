@@ -103,11 +103,20 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | 25 unsafe modules with Kani `@proves_module` (acpi, context, cowref, debugreg, dmaguard, dmar, ena, highhalf, iommu, ivrs, lapic, mitigation, mm, nvme, paging, pci, privilege, rng, serial, smp, syscall logic, tlb, trap, uaccess, xstate) | PARTIAL x25 | Kani bounded, production-connected | various |
 | spinlock | PARTIAL | Loom exhaustive on production `SpinLock` (b8618dc) | raccoon |
 | percpu identity asm (RDTSCP/WRMSR) | UNPROVED | audit | koala |
-| boot (UEFI handoff, `ExitBootServices`) | UNPROVED | QEMU boot test only | dragon (session unknown) |
-| e1000, lib, syscall asm, kstack, memtype, hwcap, pagebuf, rtc | UNPROVED x8 | ledger: trusted/audited | unowned |
+| boot (UEFI handoff, `ExitBootServices`) | PARTIAL | Verus `boot` in place: `push_plan` (region table in bounds for any count, merges only exact neighbours) + `host_key::next_state` (only `set` fills the slot, one `take` empties it, TAKEN absorbing) + 2 mutants; shell text contract. `ExitBootServices`/memory-map walk in boot-uefi: QEMU boot only | bonehound |
+| hwcap | PROVED | Verus `hwcap2_from_cr4` (any CR4: only bit 1, equals FSGSBASE) + mutant; shell is one `nomem` CR4 read (hardware trusted) | bonehound |
+| rtc | PROVED | Verus `bcd`/`conv`/`decode`/`settled` (any CMOS bytes: exact field decode, 12h hour < 24, year >= 1900) + mutant; shell = out 0x70 (NMI off) / in 0x71 | bonehound |
+| memtype | PROVED | Verus `mtrr_type`/`combine` (any MTRR set: SDM overlap rule) + mutant; fixed panic on nvar > 16 (clamped, test). Shell = read-only RDMSR/CR0 | bonehound |
+| kstack | PARTIAL | Verus `guard_slot`/`guard_hit` (no wrap, table in bounds) + mutant; fixed guard table undersized (8 -> 10 per AP), silent drop, `g+PAGE+64` overflow (tests). Stack-switch asm: text contract only | bonehound |
+| e1000 | PARTIAL | Verus `e1000_ring` (descriptor offset/index/buffer location, RX decode + `rx_plan`) + mutant; fixed replay of a DD descriptor after a lost buffer grant (now halts RX, test). MMIO/DMA blocks: text contract only; QEMU-only driver | bonehound |
+| lib (COM1, isa-debug-exit) | PARTIAL | Verus `uart_tx::tx_step` (never more than 16 bytes outstanding per THRE poll, any length) + mutant; port asm text contract only | bonehound |
+| syscall asm | PARTIAL | entry/exit stubs: `verify-entry-asm.py` symbolic execution of the built image (koala); MSR writes, handler transmute, XSAVE semantics trusted | bonehound |
+| pagebuf | UNPROVED | text contract pins the two `from_raw_parts` views to one owned 4 KiB frame (not a proof); soundness = PhysFrame linear ownership | bonehound |
 
-Count (each module once): **PROVED 4 / PARTIAL 46 / UNPROVED 10** of 60 rows,
-so 7% fully proved and 83% with some machine proof. Next promotions to PROVED,
+Shell text contracts above: `python3 scripts/verify-hal-shells.py --mutants` (8 shells, 12 mutants); not yet wired into a gate script.
+
+Count (each module once): **PROVED 7 / PARTIAL 51 / UNPROVED 2** of 60 rows,
+so 12% fully proved and 97% with some machine proof. Next promotions to PROVED,
 which already have an in-place Verus component: rootset, FA-1, FA-4, IO-2, IO-3,
 KP-1, and pt_core (wyvern).
 

@@ -92,6 +92,14 @@ MUTANTS=(
   "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|        Ev::Enter(t) => i > 0 \&\& evs[i - 1] == Ev::Gate(t) \&\& t != NO_TENANT,|        Ev::Enter(t) => t != NO_TENANT,|a Ring 3 entry path that skips ring3_gate"
   "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|fenced: t, user: c.user|fenced: c.fenced, user: c.user|ring3_gate claims the core but skips the IBPB/VERW fence"
   "crates/hal/verus/coresched.rs|crates/hal/src/coresched.rs|    let claim = held != want;|    let claim = held == NO_TENANT;|ring3_gate keeps a claim for the previous tenant"
+  "crates/hal/verus/hwcap.rs|crates/hal/src/hwcap.rs|    if cr4 \& CR4_FSGSBASE != 0 {|    if cr4 \& 1 != 0 {|AT_HWCAP2 FSGSBASE reported from the wrong CR4 bit"
+  "crates/hal/verus/rtc.rs|crates/hal/src/rtc.rs|    (v >> 4) * 10 + (v \& 0x0f)|    (v >> 4) * 16 + (v \& 0x0f)|CMOS BCD decoded as hex"
+  "crates/hal/verus/memtype.rs|crates/hal/src/memtype.rs|            } else if a < t {|            } else if a > t {|overlapping MTRRs resolve to the weaker memory type"
+  "crates/hal/verus/kstack.rs|crates/hal/src/kstack.rs|    rsp >= g \&\& rsp - g < PAGE as u64 + GUARD_SLACK|    rsp + 1 >= g \&\& rsp - g < PAGE as u64 + GUARD_SLACK|stack-overflow guard check underflows on rsp just below the guard"
+  "crates/hal/verus/e1000_ring.rs|crates/hal/src/e1000_ring.rs|    (i + 1) % RING_LEN|    i + 1|descriptor ring index runs off the end of the ring"
+  "crates/hal/verus/uart_tx.rs|crates/hal/src/uart_tx.rs|    if credit == 0 { (true, TX_FIFO - 1) } else { (false, credit - 1) }|    if credit == 0 { (true, TX_FIFO) } else { (false, credit - 1) }|COM1 writer overruns the 16-byte TX FIFO"
+  "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|            Op::Close => (EMPTY, TAKEN),|            Op::Close => (TAKEN, EMPTY),|closed host-key slot can be reopened for a late set"
+  "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|    } else if count < max {|    } else if count <= max {|memory region table written one past its end"
 )
 
 fail=0

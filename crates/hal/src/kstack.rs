@@ -5,25 +5,65 @@
 //! than silently corrupting adjacent memory.
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 /// Usable bytes of the BSP boot stack (above its guard page).
 pub const BOOT_STACK_BYTES: usize = 512 * 1024;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 const PAGE: usize = 4096;
+/// Bytes above a guard page still attributed to it (a push that faulted
+/// just past the guard).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const GUARD_SLACK: u64 = 64;
 
 /// Guard pages below AP stacks, recorded by `smp::start_aps` (which runs
 /// before `paging::init` installs them).
-/// Capacity: per AP one kernel-stack guard plus up to 7 syscall-stack
-/// depth-slice guards (`syscall::MAX_ENTRY_DEPTH` is 6).
-pub(crate) const GUARD_CAP: usize = crate::acpi::MAX_CPUS * 8;
+/// Guards registered per AP: one kernel stack (`smp::start_aps`), one per
+/// syscall depth slice (`syscall::MAX_ENTRY_DEPTH` = 6) and three IST stacks
+/// (#DF, RSP0, NMI, `trap::ap_prepare_trap_stacks`). The old capacity
+/// (8 per AP) forgot the IST stacks: with more than ~205 APs the last
+/// registrations were silently dropped and those stacks ran unguarded.
+pub(crate) const GUARDS_PER_AP: usize = 1 + 6 + 3;
+/// `acpi::MAX_CPUS`, restated so the Verus root needs no other module.
+const MAX_CPUS: usize = 256;
+#[cfg(not(verus_keep_ghost))]
+const _: () = assert!(MAX_CPUS == crate::acpi::MAX_CPUS);
+pub(crate) const GUARD_CAP: usize = MAX_CPUS * GUARDS_PER_AP;
 static AP_GUARDS: [AtomicU64; GUARD_CAP] = [const { AtomicU64::new(0) }; GUARD_CAP];
 static AP_GUARD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Table slot for the `i`-th registration: in bounds, or `None` when full.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (if i < cap { Some(i) } else { None::<usize> })
+))]
+fn guard_slot(i: usize, cap: usize) -> Option<usize> {
+    if i < cap { Some(i) } else { None }
+}
+
 /// Record the guard page (lowest page) of a freshly allocated AP stack.
+/// A full table is a kernel bug (capacity is sized for `MAX_CPUS`): refuse
+/// loudly at boot rather than leave a stack unguarded.
 pub(crate) fn register_ap_guard(page: u64) {
     let i = AP_GUARD_COUNT.fetch_add(1, Ordering::AcqRel);
-    if i < AP_GUARDS.len() {
-        AP_GUARDS[i].store(page, Ordering::Release);
+    match guard_slot(i, AP_GUARDS.len()) {
+        Some(i) => AP_GUARDS[i].store(page, Ordering::Release),
+        None => panic!("kstack: AP guard table full ({GUARD_CAP}); stack would run unguarded"),
     }
+}
+
+/// Whether `rsp` lies in the guard page at `g` or in the slack just above
+/// it. Verus (root `crates/hal/verus/kstack.rs`, every input): exactly the
+/// mathematical window `g <= rsp < g + 4096 + 64`, with no wraparound for a
+/// guard near the top of the address space (the old `g + PAGE + 64` could
+/// overflow).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == (g as int <= rsp as int && (rsp as int) < g as int + 4096 + 64)
+))]
+fn guard_hit(rsp: u64, g: u64) -> bool {
+    rsp >= g && rsp - g < PAGE as u64 + GUARD_SLACK
 }
 
 /// Every guard page owned by this module (boot stack + recorded AP stacks).
@@ -42,7 +82,7 @@ pub(crate) fn for_each_guard(mut f: impl FnMut(u64)) {
 /// Whether `rsp` lies in (or just above) one of this module's guard pages.
 pub(crate) fn in_guard(rsp: u64) -> bool {
     let mut hit = false;
-    for_each_guard(|g| hit |= rsp >= g && rsp < g + PAGE as u64 + 64);
+    for_each_guard(|g| hit |= guard_hit(rsp, g));
     hit
 }
 
@@ -50,6 +90,10 @@ pub(crate) fn in_guard(rsp: u64) -> bool {
 mod imp {
     use super::{BOOT_STACK_BYTES, PAGE};
     use core::arch::asm;
+
+    // The SysV ABI needs RSP 16-byte aligned at the `call`: the stack top is
+    // the 4 KiB-aligned base plus this size.
+    const _: () = assert!((PAGE + BOOT_STACK_BYTES) % 4096 == 0);
 
     #[repr(C, align(4096))]
     struct BootStack([u8; PAGE + BOOT_STACK_BYTES]);
@@ -102,5 +146,23 @@ mod tests {
         assert!(seen);
         assert!(in_guard(0x40_0ff8));
         assert!(!in_guard(0x3f_fff8));
+    }
+
+    #[test]
+    fn guard_window_does_not_wrap() {
+        let g = u64::MAX & !0xfff; // top page of the address space
+        assert!(guard_hit(g, g));
+        assert!(guard_hit(u64::MAX, g));
+        assert!(!guard_hit(0, g)); // old `g + PAGE + 64` wrapped (overflow panic in debug)
+        assert!(!guard_hit(0x1000 + 4096 + 64, 0x1000));
+        assert!(guard_hit(0x1000 + 4096 + 63, 0x1000));
+    }
+
+    #[test]
+    fn capacity_covers_every_ap_registration() {
+        // Every AP registers 1 kernel + 6 syscall + 3 IST guards.
+        assert!(GUARD_CAP >= (crate::acpi::MAX_CPUS - 1) * (1 + 6 + 3));
+        assert_eq!(guard_slot(GUARD_CAP - 1, GUARD_CAP), Some(GUARD_CAP - 1));
+        assert_eq!(guard_slot(GUARD_CAP, GUARD_CAP), None);
     }
 }
