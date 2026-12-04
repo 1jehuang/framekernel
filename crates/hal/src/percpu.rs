@@ -39,12 +39,13 @@ pub fn cpu_id() -> usize {
     if RDTSCP.load(Ordering::Relaxed) {
         let aux: u32;
         // SAFETY: RDTSCP is supported (checked at init); it only reads the TSC
-        // and IA32_TSC_AUX into registers.
+        // and IA32_TSC_AUX into registers. Register contract and the
+        // index round-trip: Verus `percpu_id`.
         unsafe {
             core::arch::asm!("rdtscp", out("eax") _, out("edx") _, out("ecx") aux,
                 options(nomem, nostack, preserves_flags));
         }
-        return (aux as usize).min(MAX_CPUS - 1);
+        return crate::percpu_id::id_from_aux(aux);
     }
     crate::tlb::current_index().min(MAX_CPUS - 1)
 }
@@ -61,14 +62,18 @@ pub fn init_cpu(index: usize, bsp: bool) {
         if bsp {
             // CPUID 0x8000_0001 EDX bit 27: RDTSCP / IA32_TSC_AUX.
             let ext = core::arch::x86_64::__cpuid(0x8000_0001);
-            RDTSCP.store(ext.edx & (1 << 27) != 0, Ordering::Release);
+            RDTSCP.store(
+                crate::percpu_id::rdtscp_supported(ext.edx),
+                Ordering::Release,
+            );
         }
-        if RDTSCP.load(Ordering::Acquire) {
+        if RDTSCP.load(Ordering::Acquire) && index < MAX_CPUS {
+            let (eax, edx) = crate::percpu_id::tsc_aux_regs(index);
             // SAFETY: Ring 0; IA32_TSC_AUX exists when RDTSCP is supported and
-            // accepts any 32-bit value.
+            // accepts any 32-bit value (EDX = 0 per `tsc_aux_regs`).
             unsafe {
-                core::arch::asm!("wrmsr", in("ecx") 0xC000_0103u32, in("eax") index as u32,
-                    in("edx") 0u32, options(nomem, nostack, preserves_flags));
+                core::arch::asm!("wrmsr", in("ecx") crate::percpu_id::TSC_AUX_MSR, in("eax") eax,
+                    in("edx") edx, options(nomem, nostack, preserves_flags));
             }
         }
     }

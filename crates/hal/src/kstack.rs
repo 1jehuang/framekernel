@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use vstd::prelude::*;
 
 /// Usable bytes of the BSP boot stack (above its guard page).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const BOOT_STACK_BYTES: usize = 512 * 1024;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const PAGE: usize = 4096;
@@ -66,6 +67,31 @@ fn guard_hit(rsp: u64, g: u64) -> bool {
     rsp >= g && rsp - g < PAGE as u64 + GUARD_SLACK
 }
 
+/// Initial RSP for `run_on_boot_stack`: the end of the `[guard | stack]`
+/// static at `base`. Verus (every input): `None` unless `base` is page
+/// aligned and the stack fits below the top of the address space; otherwise
+/// exactly `base + PAGE + BOOT_STACK_BYTES`, 16-byte aligned (SysV ABI at the
+/// `call`), with all `BOOT_STACK_BYTES` lying above the guard page, so the
+/// first push lands in the stack and the deepest overflow hits the guard.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r.is_some() == (base % 4096 == 0 && base as int + 4096 + 512 * 1024 <= u64::MAX as int),
+        r.is_some() ==> (r.unwrap() as int == base as int + 4096 + 512 * 1024
+            && r.unwrap() % 16 == 0
+            && r.unwrap() as int - 512 * 1024 == base as int + 4096),
+))]
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
+    allow(dead_code)
+)]
+fn boot_stack_top(base: u64) -> Option<u64> {
+    if base % PAGE as u64 != 0 {
+        return None;
+    }
+    base.checked_add((PAGE + BOOT_STACK_BYTES) as u64)
+}
+
 /// Every guard page owned by this module (boot stack + recorded AP stacks).
 pub(crate) fn for_each_guard(mut f: impl FnMut(u64)) {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
@@ -111,10 +137,14 @@ mod imp {
             !ENTERED.swap(true, core::sync::atomic::Ordering::AcqRel),
             "boot stack entered twice"
         );
-        let top = (&raw const BOOT_STACK as u64) + (PAGE + BOOT_STACK_BYTES) as u64;
-        // SAFETY: `top` is the 4 KiB-aligned end of a static stack nothing else
+        let top = match super::boot_stack_top(&raw const BOOT_STACK as u64) {
+            Some(t) => t,
+            None => panic!("boot stack misplaced"),
+        };
+        // SAFETY: `top` is the end of a static stack nothing else
         // uses; only the BSP calls this, once, before any other code runs on
-        // it (the ENTERED flag enforces once). RSP is 16-byte aligned at the `call`, as the SysV ABI requires,
+        // it (the ENTERED flag enforces once). RSP is 16-byte aligned at the `call`
+        // (Verus `boot_stack_top`), as the SysV ABI requires,
         // and `f` never returns, so the abandoned firmware stack is not reused.
         unsafe {
             asm!(
@@ -145,6 +175,9 @@ mod tests {
         for_each_guard(|g| seen |= g == 0x40_0000);
         assert!(seen);
         assert!(in_guard(0x40_0ff8));
+        assert_eq!(boot_stack_top(0x1000), Some(0x1000 + 4096 + 512 * 1024));
+        assert_eq!(boot_stack_top(0x1008), None);
+        assert_eq!(boot_stack_top(u64::MAX & !0xfff), None);
         assert!(!in_guard(0x3f_fff8));
     }
 

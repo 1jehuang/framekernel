@@ -55,6 +55,10 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/percpu_id.rs|crates/hal/src/percpu_id.rs|    if a < MAX_CPUS { a } else { MAX_CPUS - 1 }|    if a < MAX_CPUS { a } else { MAX_CPUS }|cpu_id indexes per-CPU arrays out of bounds on a clobbered TSC_AUX"
+  "crates/hal/verus/percpu_id.rs|crates/hal/src/percpu_id.rs|    (index as u32, 0)|    ((index as u32) >> 1, 0)|two CPUs programmed with the same identity"
+  "crates/hal/verus/pagebuf_view.rs|crates/hal/src/pagebuf_view.rs|frame % PAGE != 0 {|frame % PAGE == 7 {|PageBuf view of a misaligned token straddles two frames"
+  "crates/hal/verus/pagebuf_view.rs|crates/hal/src/pagebuf_view.rs|        Some(v) if v <= u64::MAX - PAGE => Some(v),|        Some(v) => Some(v),|PageBuf view wraps the address space"
   "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    if top - p > 4096 - slot {|    if false {|KPTI maps an entry stack page that misses the frame or slot block"
   "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    let p = low \& !OFF;|    let p = top \& !OFF;|KPTI entry stack page misses the interrupt frame below top"
   "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|used > max - n {|used > max {|charge accepts used + n beyond max (quota bypass)"
@@ -114,8 +118,9 @@ MUTANTS=(
   "crates/hal/verus/rtc.rs|crates/hal/src/rtc.rs|    (v >> 4) * 10 + (v \& 0x0f)|    (v >> 4) * 16 + (v \& 0x0f)|CMOS BCD decoded as hex"
   "crates/hal/verus/memtype.rs|crates/hal/src/memtype.rs|            } else if a < t {|            } else if a > t {|overlapping MTRRs resolve to the weaker memory type"
   "crates/hal/verus/kstack.rs|crates/hal/src/kstack.rs|    rsp >= g \&\& rsp - g < PAGE as u64 + GUARD_SLACK|    rsp + 1 >= g \&\& rsp - g < PAGE as u64 + GUARD_SLACK|stack-overflow guard check underflows on rsp just below the guard"
+  "crates/hal/verus/kstack.rs|crates/hal/src/kstack.rs|    if base % PAGE as u64 != 0 {|    if base % 8 != 0 {|boot stack RSP misaligned at the call (SysV ABI) / stack straddles the guard"
   "crates/hal/verus/e1000_ring.rs|crates/hal/src/e1000_ring.rs|    (i + 1) % RING_LEN|    i + 1|descriptor ring index runs off the end of the ring"
-  "crates/hal/verus/uart_tx.rs|crates/hal/src/uart_tx.rs|    if credit == 0 { (true, TX_FIFO - 1) } else { (false, credit - 1) }|    if credit == 0 { (true, TX_FIFO) } else { (false, credit - 1) }|COM1 writer overruns the 16-byte TX FIFO"
+  "crates/hal/verus/uart_tx.rs|crates/hal/src/uart_tx.rs|(true, TX_FIFO - 1)|(true, TX_FIFO)|COM1 writer overruns the 16-byte TX FIFO"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|            Op::Close => (EMPTY, TAKEN),|            Op::Close => (TAKEN, EMPTY),|closed host-key slot can be reopened for a late set"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|    } else if count < max {|    } else if count <= max {|memory region table written one past its end"
   "crates/kernel/verus/reach.rs|crates/kernel/src/reach.rs|    caller.ns == 0 |    caller.ns < 2 |tenant namespace 1 reaches every process"

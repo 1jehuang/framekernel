@@ -13,6 +13,15 @@ const PAGE_SIZE: u64 = 4096;
 const LEN: usize = PAGE_SIZE as usize;
 
 /// An exclusively owned, zero-initialised 4 KiB page.
+///
+/// Linear: no `Clone`, and the frame is private, so two `PageBuf`s never
+/// share a frame (their views are disjoint, `pagebuf_view`).
+/// ```compile_fail
+/// fn dup(p: &hal::pagebuf::PageBuf) -> hal::pagebuf::PageBuf { p.clone() }
+/// ```
+/// ```compile_fail
+/// fn steal(p: hal::pagebuf::PageBuf) { let _ = p.frame; }
+/// ```
 pub struct PageBuf {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     frame: crate::mm::PhysFrame,
@@ -45,15 +54,32 @@ impl PageBuf {
         0
     }
 
+    /// Direct-map base of the owned frame (Verus `pagebuf_view::view_base`).
+    /// A live `PageBuf` always holds an allocator-issued frame, so `None`
+    /// (placeholder, misaligned, wrapping) is a HAL bug, not user input.
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    #[inline]
+    fn view(&self) -> u64 {
+        match crate::pagebuf_view::view_base(self.frame.addr(), crate::phys::offset()) {
+            Some(v) => v,
+            None => panic!(
+                "PageBuf: frame {:#x} has no direct-map view",
+                self.frame.addr()
+            ),
+        }
+    }
+
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-        // SAFETY: `self.frame` is a 4 KiB-aligned frame this value owns
-        // exclusively (allocated in `new_zeroed`, freed only in `drop`), and
-        // `phys::ptr` returns its direct-map alias, valid for LEN bytes. The
-        // shared borrow of `self` forbids concurrent `as_mut_slice`.
+        // SAFETY: `self.frame` is a frame this value owns exclusively
+        // (allocated in `new_zeroed`, freed only in `drop`). `view` is the
+        // Verus-proved `pagebuf_view::view_base`: the direct-map image of
+        // exactly that one page-aligned, non-placeholder frame, no wrap, and
+        // disjoint from every other frame's view. The shared borrow of `self`
+        // forbids concurrent `as_mut_slice`.
         unsafe {
-            core::slice::from_raw_parts(crate::phys::ptr::<u8>(self.frame.addr()) as *const u8, LEN)
+            core::slice::from_raw_parts(self.view() as *const u8, LEN)
         }
         #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
         &self.bytes[..]
@@ -64,7 +90,7 @@ impl PageBuf {
         #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
         // SAFETY: as in `as_slice`; `&mut self` guarantees unique access.
         unsafe {
-            core::slice::from_raw_parts_mut(crate::phys::ptr::<u8>(self.frame.addr()), LEN)
+            core::slice::from_raw_parts_mut(self.view() as *mut u8, LEN)
         }
         #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
         &mut self.bytes[..]

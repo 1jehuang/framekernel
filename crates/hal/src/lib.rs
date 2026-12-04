@@ -68,6 +68,7 @@ pub mod mm;
 pub mod nospec;
 pub mod nvme;
 pub mod pagebuf;
+pub mod pagebuf_view;
 pub mod paging;
 #[cfg_attr(
     not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))),
@@ -76,6 +77,7 @@ pub mod paging;
 pub mod pci;
 pub mod pcid_reuse;
 pub mod percpu;
+pub mod percpu_id;
 pub mod phys;
 pub mod privilege;
 pub mod proofs;
