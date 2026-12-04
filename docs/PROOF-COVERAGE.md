@@ -93,9 +93,9 @@ Kani proofs are **bounded** (`kani::unwind(N)`, small state). Verus proofs are
 | Frame allocator | Partial | `mm_proofs.rs::frame_lifecycle_zeroed_unique_and_tlb_safe` | Arbitrary histories, concurrency (Verus target) |
 | VFS root containment | Proved (bounded) | `prove_normalize_path_contained`, `prove_walk_contained`, `prove_wired_walk_contained` (unwind 14), `prove_join_stays_under_source`, `prove_tar_component_contained`, `prove_rk_index_entry_hdr_contained` | Paths longer than the unwind bound; mount namespace composition |
 | Quotas | Proved (bounded) | `quota.rs`: counter, txn (unwind 6), pid ledger (9), obj ledger (6), `prove_reset_releases_all` | Bounded op sequences |
-| Core scheduling (no cross-tenant SMT) | **Unproved** | host test `sched.rs::no_cross_tenant_smt_invariant` | No Kani/Verus proof |
-| Cross-tenant barriers (IBPB/VERW) | Partial | `mitigation.rs::prove_cross_tenant_barrier` | Called on every switch path not proved |
-| Fork CSPRNG reseed | Proved (bounded) | `proofs.rs::prove_fork_rng_reseed_advances_epoch_and_diverges` (unwind 6) | Every fork path reaches it, not proved |
+| Core scheduling (no cross-tenant SMT) | Proved (bounded) @12abb5a | Kani `hal::percpu::prove_core_sched_no_cross_tenant_siblings` (2 SMT siblings, any 8-step claim/release/switch interleaving through production `core_claim`/`core_release`, tenants 1..3) + `prove_core_claim_admits_only_owner` (all inputs); QEMU `scripts/run-qemu-smt-coresched.sh` (`-smp 4,cores=2,threads=2`: sibling held off while CPU 0 owns the core, then runs; waits=1, leaked claims=0) | Atomicity of the CAS word is assumed (sequential-interleaving model); AWS metal SMT run pending |
+| Cross-tenant barriers (IBPB/VERW) | Proved (decision) + structural every-path @12abb5a | `mitigation.rs::prove_cross_tenant_barrier`; `scripts/verify-ring3-gate.py`: every Ring 3 entry (`run_user`) and return-path CR3 switch (syscall `cr3`, `load_next_image`) goes through `percpu::ring3_gate` -> `enter_tenant`, kernel never calls raw barriers (mutant: drop gate in `load_next_image` -> FAIL). Fixed bypasses: AP `ap_dispatch` resume and control-plane `/exec` entered Ring 3 unfenced | Text-level check, not a Kani reachability proof |
+| Fork CSPRNG reseed | Proved (bounded) + every-path by type @12abb5a | `proofs.rs::prove_fork_rng_reseed_advances_epoch_and_diverges`, `prove_rng_fork_and_thaw_reseed` (unwind 6); `SandboxRng` is not `Clone`, fields private, copies only via reseeding `fork()` / `FrozenRng::thaw()` (snapshot); construction rules checked by `scripts/verify-ring3-gate.py` | Fresh `from_hardware` children rely on RDRAND quality |
 | Snapshot thaw clock | Proved (bounded) | `prove_thaw_clock_resumes_exactly_and_never_goes_back`, `prove_thaw_clock_chain_composes` | |
 | Snapshot decode | Partial | `prove_snapshot_decode_v{2,3}_panic_free_and_bounded` (unwind 42), per-step harnesses | Unbounded loop (Verus target) |
 | IOMMU DMA isolation | Partial | 8 `iommu.rs` + 2 `dmar.rs` + `ivrs` + `dmaguard` harnesses | MMIO invalidation protocol, IOTLB, ATS/PASID, `.metal` acceptance |
@@ -112,7 +112,9 @@ mitigation, mm, nvme, paging, pci, privilege, rng, serial, smp, syscall
 
 Listed as unproved or trusted in `scripts/unsafe-proof-ledger.txt`: e1000,
 lib, syscall asm, kstack, memtype, hwcap, pagebuf, rtc. Not covered by either
-list yet and to be checked: boot, percpu, proofs, spinlock.
+list yet and to be checked: boot, proofs, spinlock. percpu: Kani on the
+core-scheduling word transitions (`core_claim`/`core_release`); its RDTSCP/WRMSR
+identity asm is not proved.
 
 ### Next proof targets
 
@@ -123,5 +125,5 @@ list yet and to be checked: boot, percpu, proofs, spinlock.
    frame bumps its generation. Repro: `refs/humpback/cowrestore` (1b3dcef) +
    `ROOT_SCOPE=true` fails `run-qemu-rustc` 3/3.
 2. Verus, unbounded: page-table walk, frame allocator, snapshot decode loops.
-3. Core scheduling Kani/Verus proof.
-4. Every-path reachability: fork reseed, IBPB/VERW on switch.
+3. ~~Core scheduling Kani/Verus proof.~~ Done (Kani, 12abb5a).
+4. ~~Every-path reachability: fork reseed, IBPB/VERW on switch.~~ Done structurally (12abb5a); a Kani reachability proof is still open.
