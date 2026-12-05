@@ -342,6 +342,7 @@ MUTANTS=(
   "crates/kernel/verus/cas_admit.rs|crates/kernel/src/cas_admit.rs|data.len() <= max - total {|data.len() <= max {|CAS cache grows past its byte budget"
   "crates/kernel/verus/cas_acl.rs|crates/kernel/src/cas_acl.rs|        Slot::Tenant(u) => u == t, // exec|        Slot::Tenant(_u) => true, // exec|CAS lookup returns another tenant's private blob"
   "crates/kernel/verus/cas_acl.rs|crates/kernel/src/cas_acl.rs|        Some(t) => Slot::Tenant(t),|        Some(_t) => Slot::Public,|private intern stored in the shared public slot (cross-tenant dedup oracle)"
+  "crates/kernel/verus/cas_acl.rs|crates/kernel/src/cas_acl.rs|        Slot::Tenant(u) => Slot::Tenant(u), // pool|        Slot::Tenant(_u) => Slot::Public, // pool|private interns charged to the shared pool (Full reveals other tenants' usage)"
   "crates/kernel/verus/cas_acl.rs|crates/kernel/src/cas_acl.rs|    (Slot::Public, home(who))|    (Slot::Public, Slot::Tenant(0))|intern probes tenant 0's private slot (another tenant's blobs observable)"
   "crates/kernel/verus/overlay_step.rs|crates/kernel/src/overlay_step.rs|Slot::Whiteout => Source::Hidden, // exec|Slot::Whiteout => Source::Base, // exec|unlinked path resurfaces from an older layer (whiteout ignored)"
   "crates/kernel/verus/overlay_step.rs|crates/kernel/src/overlay_step.rs|Slot::Present => Source::Overlay, // exec|Slot::Present => Source::Base, // exec|a write in the overlay is shadowed by the frozen layers"

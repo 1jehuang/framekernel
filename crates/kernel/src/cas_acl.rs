@@ -20,8 +20,9 @@
 //!   the slots visible to `t` agree on everything `t` probes, so every
 //!   outcome `t` sees is the same whatever other tenants stored.
 //!
-//! Residual channel (not content): `Full` depends on the host-wide byte
-//! budget, i.e. on other tenants' total private bytes, never on which bytes.
+//! - `pool`: an insert is charged to its own slot's byte pool, so `Full`
+//!   for `t` depends only on the public pool and `t`'s own budget, never
+//!   on how many bytes other tenants hold.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -92,22 +93,50 @@ pub fn probe(who: Option<u64>) -> (Slot, Slot) {
     (Slot::Public, home(who))
 }
 
+/// The byte pool an insert into slot `s` is charged to: the slot's own
+/// (public content to the reserved public pool, tenant t's private content
+/// to t's budget), so `Full` for t depends only on t-visible pools.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r == pool_spec(s),
+        forall|t: u64| visible_spec(s, t) ==> visible_spec(r, t),
+))]
+pub fn pool(s: Slot) -> Slot {
+    match s {
+        Slot::Public => Slot::Public,
+        Slot::Tenant(u) => Slot::Tenant(u), // pool
+    }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 
-/// Noninterference: caches `a`, `b` (slot contents for one digest) that
-/// agree on every slot visible to `t` agree on both slots `t` probes, so
-/// every intern/lookup outcome `t` sees (a function of the probed slots and
-/// its own input) is the same: other tenants' private blobs are
-/// unobservable.
+/// Noninterference: caches `a`, `b` (per slot: the blob under one digest
+/// and that slot's pool usage and budget) that agree on every slot visible
+/// to `t` agree on both slots `t` probes and on the pool its insert is
+/// charged to, so every intern/lookup outcome `t` sees (Hit, Insert,
+/// Collision, Full, the handle) is the same: other tenants' private blobs
+/// and byte usage are unobservable.
 pub proof fn lemma_noninterference<V>(a: spec_fn(Slot) -> V, b: spec_fn(Slot) -> V, t: u64)
     requires forall|s: Slot| visible_spec(s, t) ==> a(s) == b(s),
     ensures
         a(Slot::Public) == b(Slot::Public),
         a(Slot::Tenant(t)) == b(Slot::Tenant(t)),
+        forall|who: Option<u64>| who == Some(t) || who == None::<u64> ==>
+            a(pool_spec(home_spec(who))) == b(pool_spec(home_spec(who))),
 {
     assert(visible_spec(Slot::Public, t));
     assert(visible_spec(Slot::Tenant(t), t));
+}
+
+/// Each slot is charged to its own pool.
+pub open spec fn pool_spec(s: Slot) -> Slot {
+    s
+}
+
+pub open spec fn home_spec(owner: Option<u64>) -> Slot {
+    match owner { None => Slot::Public, Some(t) => Slot::Tenant(t) }
 }
 
 /// A tenant never sees another tenant's slot.

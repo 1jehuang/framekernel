@@ -30,7 +30,7 @@ pub enum Reader {
     Tenant(TenantId),
 }
 
-use crate::cas_acl::{Slot, probe, visible};
+use crate::cas_acl::{Slot, pool, probe, visible};
 
 fn owner(label: Label) -> Option<u64> {
     match label {
@@ -113,31 +113,64 @@ impl CasDigest {
 /// deduplicated only within their tenant (`cas_acl`, Verus): what an intern
 /// or lookup by tenant `t` returns depends only on public blobs and `t`'s
 /// own, never on what other tenants hold. There is no eviction: blobs are
-/// `Arc`-held by every mapping and the cache only grows to `max_bytes`.
+/// `Arc`-held by every mapping and the cache only grows to its budgets.
+///
+/// Bytes are charged to the pool of the slot they land in
+/// (`cas_acl::pool`): public content to the reserved public pool, a
+/// tenant's private content to that tenant's own `quota::Counter`. So an
+/// intern's `Full` depends only on the interner's own pool (and the public
+/// one), never on how much other tenants stored.
 pub struct SharedCasCache {
     blobs: BTreeMap<(CasDigest, Slot), Arc<[u8]>>,
     total_bytes: usize,
-    max_bytes: usize,
+    /// Byte budget per pool (`Slot::Public`: the reserved public pool;
+    /// `Slot::Tenant(t)`: tenant t's private CAS bytes).
+    pools: BTreeMap<Slot, crate::quota::Counter>,
+    /// Budget of a tenant pool not configured by `set_tenant_budget`.
+    tenant_default: u64,
     hits: u64,
     misses: u64,
     collisions: u64,
 }
 
 impl SharedCasCache {
+    /// A cache whose public pool and every tenant's private pool may each
+    /// hold `max_bytes`.
     pub fn new(max_bytes: usize) -> Self {
+        let mut pools = BTreeMap::new();
+        pools.insert(Slot::Public, crate::quota::Counter::new(max_bytes as u64));
         Self {
             blobs: BTreeMap::new(),
             total_bytes: 0,
-            max_bytes,
+            pools,
+            tenant_default: max_bytes as u64,
             hits: 0,
             misses: 0,
             collisions: 0,
         }
     }
 
+    /// Set tenant `t`'s private CAS byte budget (lowering below usage is
+    /// allowed: further private interns fail with `Full`).
+    pub fn set_tenant_budget(&mut self, t: TenantId, max_bytes: u64) {
+        self.pool_mut(Slot::Tenant(t.0)).set_max(max_bytes);
+    }
+
+    /// Bytes charged to tenant `t`'s private pool.
+    pub fn tenant_bytes(&self, t: TenantId) -> u64 {
+        self.pools.get(&Slot::Tenant(t.0)).map_or(0, |c| c.used())
+    }
+
+    fn pool_mut(&mut self, s: Slot) -> &mut crate::quota::Counter {
+        let d = self.tenant_default;
+        self.pools
+            .entry(s)
+            .or_insert_with(|| crate::quota::Counter::new(d))
+    }
+
     /// Insert or deduplicate an immutable blob under `label`, returning its
     /// digest and a shared zero-copy handle. Returns `None` if inserting a new
-    /// blob would exceed `max_bytes`.
+    /// blob would exceed its pool's budget (the labeller's own pool).
     pub fn intern(&mut self, data: &[u8], label: Label) -> Option<(CasDigest, Arc<[u8]>)> {
         self.intern_at(CasDigest::of(data), data, label)
     }
@@ -161,7 +194,14 @@ impl SharedCasCache {
             return Some((digest, Arc::clone(p)));
         }
         let existing = self.blobs.get(&(digest, home)).map(|b| &b[..]);
-        match crate::cas_admit::admit(existing, data, self.total_bytes, self.max_bytes) {
+        // Only the interner's own pool decides `Full` (cas_acl::pool).
+        let budget = self
+            .pools
+            .get(&pool(home))
+            .copied()
+            .unwrap_or(crate::quota::Counter::new(self.tenant_default));
+        let (used, max) = (budget.used() as usize, budget.max() as usize);
+        match crate::cas_admit::admit(existing, data, used, max) {
             Admit::Hit => {
                 let existing = self.blobs.get(&(digest, home))?;
                 self.hits += 1;
@@ -173,6 +213,9 @@ impl SharedCasCache {
             }
             Admit::Full => None,
             Admit::Insert => {
+                self.pool_mut(pool(home))
+                    .try_charge(data.len() as u64)
+                    .ok()?;
                 let arc: Arc<[u8]> = Arc::from(data);
                 self.total_bytes += data.len();
                 self.blobs.insert((digest, home), Arc::clone(&arc));
@@ -283,6 +326,28 @@ pub(crate) mod tests {
         assert!(cas.get(&d, Reader::Tenant(TenantId(3))).is_some());
     }
 
+    /// Residual closed: B's `Full` depends only on B's own budget, not on
+    /// how many bytes A stored.
+    #[test]
+    fn full_depends_only_on_own_pool() {
+        let (a, b) = (TenantId(1), TenantId(2));
+        let mut cas = SharedCasCache::new(16);
+        assert!(cas.intern(&[1u8; 16], Label::Private(a)).is_some());
+        assert!(cas.intern(&[2u8; 1], Label::Private(a)).is_none(), "A full");
+        assert!(
+            cas.intern(&[3u8; 16], Label::Private(b)).is_some(),
+            "B unaffected"
+        );
+        assert!(
+            cas.intern(&[4u8; 16], Label::Public).is_some(),
+            "public pool reserved"
+        );
+        assert_eq!((cas.tenant_bytes(a), cas.tenant_bytes(b)), (16, 16));
+        cas.set_tenant_budget(b, 20);
+        assert!(cas.intern(&[5u8; 4], Label::Private(b)).is_some());
+        assert!(cas.intern(&[6u8; 1], Label::Private(b)).is_none());
+    }
+
     /// Noninterference: tenant B's observable results (each intern's
     /// outcome and handle bytes, each lookup) are identical whether or not
     /// tenant A interned anything private, for random histories.
@@ -298,9 +363,10 @@ pub(crate) mod tests {
                 x % n
             };
             let blobs: alloc::vec::Vec<alloc::vec::Vec<u8>> =
-                (0..6u8).map(|i| alloc::vec![i; 8]).collect();
-            let mut with_a = SharedCasCache::new(1 << 20);
-            let mut without = SharedCasCache::new(1 << 20);
+                (0..6u8).map(|i| alloc::vec![i; 4 + i as usize]).collect();
+            // Small budgets so `Full` is reached and compared too.
+            let mut with_a = SharedCasCache::new(24);
+            let mut without = SharedCasCache::new(24);
             for _ in 0..60 {
                 let blob = &blobs[rnd(6) as usize];
                 match rnd(4) {
