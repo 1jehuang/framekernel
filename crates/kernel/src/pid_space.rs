@@ -6,9 +6,9 @@
 //! fork count into every pid the next tenant sees (`getpid`, `gettid`, fork
 //! and clone results, `wait` status, `/proc/<pid>`, `cgroup.procs`), a
 //! cross-tenant fork-rate channel. Instead every id handed out in a session
-//! comes from [`PidSpace`], which is reset when the session starts
-//! (`tasks::ensure_session`, only when no session is live, so no live
-//! process id is ever reused).
+//! comes from [`PidSpace`], which is reset at session teardown (root exit,
+//! after every task and zombie is gone, so no live process id is ever
+//! reused).
 //!
 //! Verus (`crates/kernel/verus/pid_space.rs`) proves, for every counter
 //! state left by earlier tenants: after `reset`, the k-th allocation is

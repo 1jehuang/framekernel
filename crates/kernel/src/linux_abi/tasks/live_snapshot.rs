@@ -34,6 +34,8 @@ struct LiveSnapshot {
     frozen_mono_ns: u64,
     /// Pid that took the snapshot: only it (or its descendants' thaws) may use it.
     owner: i64,
+    /// Session epoch it was taken in (`snap_scope::may_resolve`).
+    epoch: u64,
     /// Frozen descendants, parents first (empty unless `FREEZE_TREE`).
     members: Vec<Member>,
     /// Unreaped zombies of the tree: `(parent index, vpid, status)`.
@@ -142,9 +144,25 @@ fn take_file_shm(
 }
 
 static SNAPSHOTS: SpinLock<BTreeMap<u64, LiveSnapshot>> = SpinLock::new(BTreeMap::new());
-/// Snapshot ids of the current session. Reset by `end_session`, so a
-/// tenant's ids never encode how many snapshots earlier tenants took.
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Snapshot ids and epoch of the current session (`snap_scope`, Verus):
+/// ids restart each session (no freeze-count channel) and a snapshot only
+/// resolves for its owner in the session that took it.
+static SCOPE: SpinLock<crate::snap_scope::SnapScope> =
+    SpinLock::new(crate::snap_scope::SnapScope::new());
+
+/// The only snapshot lookup: snapshot `id` if `caller` may use it now.
+fn resolve(
+    snaps: &BTreeMap<u64, LiveSnapshot>,
+    id: u64,
+    caller: i64,
+) -> Result<&LiveSnapshot, i64> {
+    let snap = snaps.get(&id).ok_or(-ENOENT)?;
+    let cur_epoch = SCOPE.lock().epoch;
+    if !crate::snap_scope::may_resolve(snap.owner, snap.epoch, caller, cur_epoch) {
+        return Err(-EPERM);
+    }
+    Ok(snap)
+}
 /// Thawed filesystem namespace ids (0 is the session's own).
 static NEXT_NS: AtomicU64 = AtomicU64::new(1);
 
@@ -163,7 +181,7 @@ pub(in crate::linux_abi) fn end_session() {
         }
         let _ = paging::destroy_user_pml4(snap.pml4);
     }
-    NEXT_ID.store(1, Ordering::Relaxed);
+    SCOPE.lock().end_session();
     NEXT_NS.store(1, Ordering::Relaxed);
 }
 /// `[acct]` timings: last freeze / thaw cost in ns.
@@ -310,6 +328,9 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
     if snaps.len() >= MAX_SNAPSHOTS {
         return SyscallAction::Return(-ENOSPC);
     }
+    let Some((id, epoch)) = SCOPE.lock().alloc() else {
+        return SyscallAction::Return(-ENOSPC);
+    };
     let Some(pml4) = paging::clone_user_pml4(paging::active_pml4()) else {
         return SyscallAction::Return(-ENOMEM);
     };
@@ -370,7 +391,6 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
         }
     }
     regs.rax = 0;
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     snaps.insert(
         id,
         LiveSnapshot {
@@ -380,6 +400,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             vfs: cur.vfs.snapshot(),
             frozen_mono_ns: t0,
             owner: cur.pid,
+            epoch,
             members,
             zombies: tree_zombies,
             file_shm,
@@ -400,12 +421,10 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     };
     ensure_session(cur, &mut s);
     let snaps = SNAPSHOTS.lock();
-    let Some(snap) = snaps.get(&id) else {
-        return SyscallAction::Return(-ENOENT);
+    let snap = match resolve(&snaps, id, cur.pid) {
+        Ok(s) => s,
+        Err(e) => return SyscallAction::Return(e),
     };
-    if snap.owner != cur.pid {
-        return SyscallAction::Return(-EPERM);
-    }
     let tp = now_ns();
     // pids.max: the whole thawed tree (members and frozen zombies) is
     // charged up front, all or nothing; a failed clone refunds it.
@@ -547,24 +566,21 @@ pub(in crate::linux_abi) fn rollback_files(id: u64) -> i64 {
         return -ENOSYS;
     };
     let snaps = SNAPSHOTS.lock();
-    match snaps.get(&id) {
-        Some(snap) if snap.owner == cur.pid => {
+    match resolve(&snaps, id, cur.pid) {
+        Ok(snap) => {
             cur.wbuf = None;
             cur.vfs.rollback(&snap.vfs);
             0
         }
-        Some(_) => -EPERM,
-        None => -ENOENT,
+        Err(e) => e,
     }
 }
 
 /// Free snapshot `id` (its PML4 and every frame no clone still shares).
 pub(in crate::linux_abi) fn drop_snapshot(id: u64, caller: i64) -> i64 {
     let mut snaps = SNAPSHOTS.lock();
-    match snaps.get(&id) {
-        Some(snap) if snap.owner != caller => return -EPERM,
-        None => return -ENOENT,
-        Some(_) => {}
+    if let Err(e) = resolve(&snaps, id, caller) {
+        return e;
     }
     let mut snap = snaps.remove(&id).expect("checked above");
     drop(snaps);

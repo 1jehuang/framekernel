@@ -1137,10 +1137,7 @@ fn shm_from_blob(
 /// a sealed image.
 pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64> {
     let snaps = SNAPSHOTS.lock();
-    let snap = snaps.get(&id).ok_or(-ENOENT)?;
-    if snap.owner != caller {
-        return Err(-EPERM);
-    }
+    let snap = resolve(&snaps, id, caller)?;
     // Shared memory lives in objects, not in the frozen page tables: the
     // shm blob carries it (anonymous objects as page bodies, file objects
     // by the frozen file).
@@ -1552,6 +1549,10 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
         close(&mut tmpls);
         return Err(-ENOSPC);
     }
+    let Some((id, epoch)) = SCOPE.lock().alloc() else {
+        close(&mut tmpls);
+        return Err(-ENOSPC);
+    };
     let mut spaces: Vec<u64> = Vec::with_capacity(n);
     for pi in &img.procs {
         match build_space(&img, pi, &files) {
@@ -1577,7 +1578,6 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             parent: pi.parent.expect("decode: non-root has a parent") as usize,
         })
         .collect();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     snaps.insert(
         id,
         LiveSnapshot {
@@ -1587,6 +1587,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             vfs: cur.vfs.snapshot(),
             frozen_mono_ns: mono_ns,
             owner: cur.pid,
+            epoch,
             members,
             zombies,
             file_shm,

@@ -47,6 +47,7 @@ pub mod sidedoor_hal;
 pub mod sigmail;
 mod signal;
 pub mod smol_net;
+pub mod snap_scope;
 pub mod snapshot;
 pub mod snapshot_image;
 pub(crate) mod snapshot_reader;
