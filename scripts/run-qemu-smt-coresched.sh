@@ -15,4 +15,6 @@ set -e
 [[ $rc -eq 0 ]] || { echo "FAIL: kernel suite rc=$rc" >&2; exit 1; }
 grep -Eq 'P1.4 core-sched: CPU 0 \+ sibling CPU [0-9]+ \(2 threads/core\): tenant [0-9]+ held off while tenant [0-9]+ owned the core, ran after release \(waits=[1-9][0-9]*, leaked claims=0\)' "$LOG" ||
   { echo "FAIL: SMT core-scheduling probe" >&2; exit 1; }
-echo "PASS: SMT core scheduling"
+grep -Eq 'P1.4 core-sched concurrent: tenant ([0-9]+) held CPU 0.s core while tenant ([0-9]+) ran Ring 3 on CPU [0-9]+ \(session tenant [0-9]+; owners [0-9]+/[0-9]+, leaked claims=0\)' "$LOG" ||
+  { echo "FAIL: two tenants did not run concurrently on separate cores" >&2; exit 1; }
+echo "PASS: SMT core scheduling (sibling exclusion + 2 tenants concurrent)"

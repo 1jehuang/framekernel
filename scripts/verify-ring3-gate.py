@@ -94,8 +94,13 @@ if re.search(r"derive\([^)]*\b(Clone|Copy)\b", pre[pre.rfind("\n\n"):]) or re.se
 pc_code = "\n".join(l for l in pc.splitlines() if not l.strip().startswith("//"))
 if len(re.findall(r"Gated\s*\{\s*tenant", pc_code)) != 2:  # decl + gate_for
     errs.append("percpu::Gated constructed outside gate_for")
-if "Gated { tenant: want }" not in fn_body(pc, "gate_for"):
-    errs.append("gate_for does not mint the token")
+gf = fn_body(pc, "gate_for")
+# Token minted only after the proved state machine reached Ready (Verus
+# `coresched::gate_fenced`/`gate_ready`), from the state's own tenant.
+if "Gated { tenant: g.want }" not in gf or not re.search(
+    r"gate_fenced\(g\);\s*assert!\(gate_ready\(g\)[^;]*;\s*Gated \{ tenant: g\.want \}", gf
+):
+    errs.append("gate_for does not mint the token after the proved fence step")
 
 # No public constructor other than the gate: every fn returning `Gated` is
 # one of the known gate entry points, and each of them reaches gate_for.
@@ -109,8 +114,8 @@ for code in ("compile_fail,E0451", "compile_fail,E0599", "compile_fail,E0061"):
     if code not in pc:
         errs.append(f"percpu::Gated lost its {code} doc-test")
 
-gate = fn_body(pc, "gate_for") + fn_body(pc, "ring3_gate")
-for need in ("core_claim(", "mitigation::enter_tenant(", "session_tenant()"):
+gate = fn_body(pc, "gate_for") + fn_body(pc, "ring3_gate") + fn_body(pc, "word_step")
+for need in ("word_step(", "gate_word_step(", "mitigation::enter_tenant(", "gate_tenant(cpu)"):
     if need not in gate:
         errs.append(f"ring3_gate missing {need}")
 

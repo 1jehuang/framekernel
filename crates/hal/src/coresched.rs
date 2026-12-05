@@ -25,9 +25,13 @@
 //! dispatch machine `Kern -> Rel -> Claim (spin) -> Fence -> Ready -> User`
 //! with `Trap` (syscall, fault, timer preemption, IPI, NMI) and `Exit`
 //! (outermost `ring3_exit`: task exit, idle, thread lease end), every step of
-//! every CPU interleaved with every other. Steps use the production specs
-//! (`gate_plan`, `core_claim`, `core_release`, `mitigation_policy::
-//! switch_actions`, each proved equal to its exec fn). From boot, in every
+//! every CPU interleaved with every other. Each CPU gates for its own tenant,
+//! so any number of tenants run concurrently on different cores. The word
+//! and fence steps are the specs of the exec fns `percpu::gate_for` /
+//! `ring3_exit` actually call (`gate_begin`, `gate_word_step` per CAS,
+//! `gate_fenced`, `gate_ready`, built on `gate_plan`, `core_claim`,
+//! `core_release`, `mitigation_policy::switch_actions`), so the step order
+//! is proved, not trusted. From boot, in every
 //! reachable state: two SMT siblings both in Ring 3 run the same tenant, a
 //! CPU in Ring 3 holds its core for and was fenced for that tenant, and
 //! every Ring 3 entry starts with the boot policy's IBPB/VERW/L1D-covered
@@ -39,9 +43,11 @@
 //! it last left Ring 3; `HELD`/`CORE_WORD` change only inside `gate_for` /
 //! `ring3_exit`; the gate runs with IRQs off (its steps never nest on one
 //! CPU); a CPU that stops running a tenant's user context for good (idle,
-//! lease end) calls the outermost `ring3_exit`. Trusted, not proved: the CAS
-//! is atomic, `verify-ring3-gate.py` (structural) for "every entry is
-//! gated", and `gate_for` performing exactly the modelled step order.
+//! lease end) calls the outermost `ring3_exit`; the scheduler names the
+//! dispatched task's tenant (`percpu::set_cpu_tenant`) before the gate.
+//! Trusted, not proved: the CAS is atomic, `verify-ring3-gate.py`
+//! (structural) for "every entry is gated" and "the token is minted only
+//! after `gate_fenced` reached Ready", and dispatch calling `set_cpu_tenant`.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -351,18 +357,10 @@ pub fn core_owner(word: u64) -> u64 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Whole-system model: any number of CPUs on any SMT topology, every CPU's
-// dispatch (gate, fence, Ring 3 entry, trap, exit) interleaved arbitrarily
-// with every other CPU's, the gate split into its separate atomic steps.
-// ---------------------------------------------------------------------------
-#[cfg(verus_keep_ghost)]
-verus! {
-
-use crate::mitigation_policy::{SwitchPolicy, actions, after, covered_clean};
-
 /// Where a CPU is in `percpu::gate_for` / Ring 3 (IRQs are off inside the
 /// gate, so its steps never nest on one CPU; other CPUs interleave freely).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub enum Ph {
     /// Kernel mode, outside the gate (syscall/trap handler, idle loop,
     /// scheduler, IPI handler, between thread leases).
@@ -377,6 +375,157 @@ pub enum Ph {
     Ready,
     /// Ring 3 code of `want` runs.
     User,
+}
+
+/// One CPU's side of the gate as `percpu::gate_for` / `ring3_exit` run it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub struct GateCpu {
+    /// Tenant this CPU's claim is counted for (`NO_TENANT` = none).
+    pub held: u64,
+    /// Tenant being gated in.
+    pub want: u64,
+    pub ph: Ph,
+}
+
+/// `gate_for(want)` starts: CPU in the kernel holding `held`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (GateCpu { held, want, ph: Ph::Rel })))]
+#[inline]
+pub fn gate_begin(held: u64, want: u64) -> GateCpu {
+    GateCpu {
+        held,
+        want,
+        ph: Ph::Rel,
+    }
+}
+
+/// One atomic core-word step of this CPU, given the word value `word` the
+/// CAS read: the next CPU state, and the word to CAS in (`None` = no write).
+/// `Rel`: drop a claim for another tenant (`gate_plan`). `Claim`: try
+/// `core_claim` (no change while another tenant owns the core: spin).
+/// `Kern`: outermost `ring3_exit`, release any claim. The whole-system
+/// proof (`sys_step`) uses exactly this function's spec.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == word_step_spec(g, word)))]
+#[inline]
+pub fn gate_word_step(g: GateCpu, word: u64) -> (GateCpu, Option<u64>) {
+    match g.ph {
+        Ph::Rel => {
+            let plan = gate_plan(g.held, g.want);
+            let ph = if plan.claim { Ph::Claim } else { Ph::Fence };
+            if plan.release {
+                (
+                    GateCpu {
+                        held: NO_TENANT,
+                        want: g.want,
+                        ph,
+                    },
+                    Some(core_release(word)),
+                )
+            } else {
+                (
+                    GateCpu {
+                        held: g.held,
+                        want: g.want,
+                        ph,
+                    },
+                    None,
+                )
+            }
+        }
+        Ph::Claim => match core_claim(word, g.want) {
+            Some(w2) => (
+                GateCpu {
+                    held: g.want,
+                    want: g.want,
+                    ph: Ph::Fence,
+                },
+                Some(w2),
+            ),
+            None => (g, None),
+        },
+        Ph::Kern => {
+            if g.held != NO_TENANT {
+                (
+                    GateCpu {
+                        held: NO_TENANT,
+                        want: g.want,
+                        ph: Ph::Kern,
+                    },
+                    Some(core_release(word)),
+                )
+            } else {
+                (g, None)
+            }
+        }
+        _ => (g, None),
+    }
+}
+
+/// `mitigation::enter_tenant(want)` has run: the gate may mint `Gated`.
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == fence_spec(g)))]
+#[inline]
+pub fn gate_fenced(g: GateCpu) -> GateCpu {
+    match g.ph {
+        Ph::Fence => GateCpu {
+            held: g.held,
+            want: g.want,
+            ph: Ph::Ready,
+        },
+        _ => g,
+    }
+}
+
+/// The gate may hand out its `Gated` token (claim held for `want`, fenced).
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (g.ph == Ph::Ready)))]
+#[inline]
+pub fn gate_ready(g: GateCpu) -> bool {
+    matches!(g.ph, Ph::Ready)
+}
+
+// ---------------------------------------------------------------------------
+// Whole-system model: any number of CPUs on any SMT topology, every CPU's
+// dispatch (gate, fence, Ring 3 entry, trap, exit) interleaved arbitrarily
+// with every other CPU's, the gate split into its separate atomic steps.
+// ---------------------------------------------------------------------------
+#[cfg(verus_keep_ghost)]
+verus! {
+
+use crate::mitigation_policy::{SwitchPolicy, actions, after, covered_clean};
+
+pub open spec fn word_step_spec(g: GateCpu, word: u64) -> (GateCpu, Option<u64>) {
+    match g.ph {
+        Ph::Rel => {
+            let plan = gate_plan_spec(g.held, g.want);
+            let ph = if plan.claim { Ph::Claim } else { Ph::Fence };
+            if plan.release { (GateCpu { held: NO_TENANT, want: g.want, ph }, Some(release_spec(word))) }
+            else { (GateCpu { held: g.held, want: g.want, ph }, None) }
+        },
+        Ph::Claim => match claim_spec(word, g.want) {
+            Some(w2) => (GateCpu { held: g.want, want: g.want, ph: Ph::Fence }, Some(w2)),
+            None => (g, None),
+        },
+        Ph::Kern => if g.held != NO_TENANT {
+            (GateCpu { held: NO_TENANT, want: g.want, ph: Ph::Kern }, Some(release_spec(word)))
+        } else { (g, None) },
+        _ => (g, None),
+    }
+}
+
+pub open spec fn fence_spec(g: GateCpu) -> GateCpu {
+    match g.ph { Ph::Fence => GateCpu { ph: Ph::Ready, ..g }, _ => g }
+}
+
+pub open spec fn gc(h: Hw) -> GateCpu { GateCpu { held: h.held, want: h.want, ph: h.ph } }
+
+/// A core-word step of CPU `c` (state `h`, slot `k`), through the spec of
+/// the production `gate_word_step`.
+pub open spec fn word_move(s: Sys, c: int, h: Hw, k: int) -> Sys {
+    let r = word_step_spec(gc(h), s.word[k]);
+    Sys {
+        word: match r.1 { Some(x) => s.word.insert(k, x), None => s.word },
+        cpu: s.cpu.insert(c, Hw { held: r.0.held, ph: r.0.ph, ..h }),
+        ..s
+    }
 }
 
 /// One CPU: `held` = its claim (`HELD`; ghost-exact, i.e. dropped at the
@@ -443,24 +592,13 @@ pub open spec fn sys_step(s: Sys, c: int, a: Act) -> Sys {
         let w = s.word[k];
         match (a, h.ph) {
             (Act::Gate(t), Ph::Kern) => if t != NO_TENANT { upd(s, c, Hw { ph: Ph::Rel, want: t, ..h }) } else { s },
-            (Act::Rel, Ph::Rel) => {
-                let plan = gate_plan_spec(h.held, h.want);
-                let nph = if plan.claim { Ph::Claim } else { Ph::Fence };
-                if plan.release {
-                    Sys { word: s.word.insert(k, release_spec(w)), cpu: s.cpu.insert(c, Hw { held: NO_TENANT, ph: nph, ..h }), ..s }
-                } else { upd(s, c, Hw { ph: nph, ..h }) }
-            },
-            (Act::Try, Ph::Claim) => match claim_spec(w, h.want) {
-                Some(w2) => Sys { word: s.word.insert(k, w2), cpu: s.cpu.insert(c, Hw { held: h.want, ph: Ph::Fence, ..h }), ..s },
-                None => s,
-            },
+            (Act::Rel, Ph::Rel) => word_move(s, c, h, k),
+            (Act::Try, Ph::Claim) => word_move(s, c, h, k),
             (Act::Fence, Ph::Fence) => upd(s, c, Hw {
-                res: after(h.res, h.want, actions(h.cur, h.want, s.p)), cur: h.want, ph: Ph::Ready, ..h }),
+                res: after(h.res, h.want, actions(h.cur, h.want, s.p)), cur: h.want, ph: fence_spec(gc(h)).ph, ..h }),
             (Act::Enter, Ph::Ready) => upd(s, c, Hw { user: h.want, res: (h.want, h.want, h.want), ph: Ph::User, ..h }),
             (Act::Trap, Ph::User) => upd(s, c, Hw { user: NO_TENANT, ph: Ph::Kern, ..h }),
-            (Act::Exit, Ph::Kern) => if h.held != NO_TENANT {
-                Sys { word: s.word.insert(k, release_spec(w)), cpu: s.cpu.insert(c, Hw { held: NO_TENANT, ..h }), ..s }
-            } else { s },
+            (Act::Exit, Ph::Kern) => word_move(s, c, h, k),
             _ => s,
         }
     }

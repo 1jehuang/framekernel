@@ -318,6 +318,27 @@ pub fn session_tenant() -> u64 {
     SESSION.load(Ordering::Acquire)
 }
 
+/// Tenant of the task each CPU is dispatching (`NO_TENANT` = none set: fall
+/// back to the session tenant, e.g. boot selftests).
+static CPU_TENANT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(NO_TENANT) }; MAX_CPUS];
+
+/// The scheduler is about to run a task of tenant `t` on this CPU: every
+/// later Ring 3 gate on this CPU (`ring3_enter`/`ring3_gate`/`ring3_resume`)
+/// claims the core and fences for `t`, so different tenants can run on
+/// different cores at the same time. `NO_TENANT` or ids above
+/// `MAX_TENANT` restore the session fallback.
+pub fn set_cpu_tenant(t: u64) {
+    let t = if t > MAX_TENANT { NO_TENANT } else { t };
+    CPU_TENANT[cpu_id()].store(t, Ordering::Release);
+}
+
+/// Tenant the next gate on `cpu` claims for: the dispatched task's, else the
+/// session tenant.
+pub fn gate_tenant(cpu: usize) -> u64 {
+    let t = CPU_TENANT[cpu.min(MAX_CPUS - 1)].load(Ordering::Acquire);
+    if t == NO_TENANT { session_tenant() } else { t }
+}
+
 /// Owner of `cpu`'s core right now (`NO_TENANT` if no claim is held).
 pub fn core_owner_of(cpu: usize) -> u64 {
     core_owner(CORE_WORD[core_slot(cpu)].load(Ordering::Acquire))
@@ -395,7 +416,7 @@ impl Gated {
 /// from whatever ran here before (return-path CR3 switch to another task).
 pub fn ring3_gate() -> Gated {
     let cpu = cpu_id();
-    let want = session_tenant();
+    let want = gate_tenant(cpu);
     let d = GATE_DEPTH[cpu].load(Ordering::Acquire) as usize;
     if (1..=GATE_LEVELS).contains(&d) {
         GATE_STACK[cpu][d - 1].store(want, Ordering::Release);
@@ -411,7 +432,7 @@ pub fn ring3_resume() -> Gated {
     let cpu = cpu_id();
     let held = HELD[cpu].load(Ordering::Acquire);
     let want = if held == NO_TENANT {
-        session_tenant()
+        gate_tenant(cpu)
     } else {
         held
     };
@@ -420,33 +441,51 @@ pub fn ring3_resume() -> Gated {
 
 /// Claim this CPU's core for `want` (dropping an older claim first, then
 /// spinning until no sibling runs another tenant) and fence.
+///
+/// Driven step by step by the Verus-proved `coresched` state machine
+/// (`gate_begin` -> `gate_word_step` per CAS -> `gate_fenced`), so the
+/// order release, claim, fence, token is the proved one, not a copy of it.
 fn gate_for(cpu: usize, want: u64) -> Gated {
-    let held = HELD[cpu].load(Ordering::Acquire);
-    let plan = crate::coresched::gate_plan(held, want);
+    use crate::coresched::{Ph, gate_begin, gate_fenced, gate_ready};
     let w = &CORE_WORD[core_slot(cpu)];
-    if plan.release {
-        word_update(w, |x| Some(core_release(x)));
-    }
-    if plan.claim {
-        let mut waited = false;
-        while !word_update(w, |x| core_claim(x, want)) {
+    let mut g = gate_begin(HELD[cpu].load(Ordering::Acquire), want);
+    let mut waited = false;
+    while matches!(g.ph, Ph::Rel | Ph::Claim) {
+        let before = g.ph;
+        g = word_step(w, g);
+        if before == Ph::Claim && g.ph == Ph::Claim {
             waited = true;
             core::hint::spin_loop();
         }
-        if waited {
-            CORE_WAITS.fetch_add(1, Ordering::Relaxed);
-        }
-        HELD[cpu].store(want, Ordering::Release);
     }
+    if waited {
+        CORE_WAITS.fetch_add(1, Ordering::Relaxed);
+    }
+    HELD[cpu].store(g.held, Ordering::Release);
     // Barriers iff the tenant loaded on this CPU changes (proved decision).
-    crate::mitigation::enter_tenant(want);
-    Gated { tenant: want }
+    crate::mitigation::enter_tenant(g.want);
+    let g = gate_fenced(g);
+    assert!(gate_ready(g), "core gate left unfenced");
+    Gated { tenant: g.want }
+}
+
+/// One atomic `coresched::gate_word_step` on `w`: the CAS installs the
+/// step's word and the returned state is the one computed from the value
+/// the successful CAS (or the final no-write read) saw.
+fn word_step(w: &AtomicU64, g: crate::coresched::GateCpu) -> crate::coresched::GateCpu {
+    let next = core::cell::Cell::new(g);
+    word_update(w, |x| {
+        let (n, nw) = crate::coresched::gate_word_step(g, x);
+        next.set(n);
+        nw
+    });
+    next.get()
 }
 
 /// `run_user` prologue: claim the core and fence (see `ring3_gate`).
 pub fn ring3_enter() -> Gated {
     let cpu = cpu_id();
-    let want = session_tenant();
+    let want = gate_tenant(cpu);
     let d = GATE_DEPTH[cpu].fetch_add(1, Ordering::AcqRel) as usize;
     if d < GATE_LEVELS {
         GATE_STACK[cpu][d].store(want, Ordering::Release);
@@ -462,9 +501,12 @@ pub fn ring3_exit() {
     let d = GATE_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel) as usize;
     if d == 1 {
         let held = HELD[cpu].swap(NO_TENANT, Ordering::AcqRel);
-        if held != NO_TENANT {
-            word_update(&CORE_WORD[core_slot(cpu)], |x| Some(core_release(x)));
-        }
+        let g = crate::coresched::GateCpu {
+            held,
+            want: NO_TENANT,
+            ph: crate::coresched::Ph::Kern,
+        };
+        let _ = word_step(&CORE_WORD[core_slot(cpu)], g);
     } else if (2..=GATE_LEVELS + 1).contains(&d) {
         let outer = GATE_STACK[cpu][d - 2].load(Ordering::Acquire);
         let _restored = gate_for(cpu, outer);
@@ -491,7 +533,10 @@ mod core_sched_proofs {
         kani::assume(a != NO_TENANT && a <= MAX_TENANT && b != NO_TENANT && b <= MAX_TENANT);
         SESSION.store(a, Ordering::Release);
         let _g = ring3_enter();
-        let (c0, f0) = (GHOST_CAS.load(Ordering::Relaxed), GHOST_BARRIERS.load(Ordering::Relaxed));
+        let (c0, f0) = (
+            GHOST_CAS.load(Ordering::Relaxed),
+            GHOST_BARRIERS.load(Ordering::Relaxed),
+        );
         SESSION.store(b, Ordering::Release);
         let _h = ring3_gate();
         let cas = GHOST_CAS.load(Ordering::Relaxed) - c0;

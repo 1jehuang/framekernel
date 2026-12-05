@@ -2952,6 +2952,10 @@ static AP_PROBE_CPU: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(usize::MAX);
 /// User root the probe runs in.
 static AP_PROBE_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Tenant the AP probe job is dispatched as (`NO_TENANT` = session tenant).
+static AP_PROBE_TENANT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Owner of the probing AP's core seen from inside its first syscall.
+static AP_PROBE_OWNER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Exit status of the last AP probe run.
 static AP_PROBE_STATUS: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
 /// Syscalls the probe saw, and how many arrived on a CPU other than the target.
@@ -2964,6 +2968,12 @@ static AP_PROBE_WRONG_CPU: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 fn ap_probe_syscall(a: hal::syscall::SyscallArgs) -> hal::syscall::SyscallAction {
     use core::sync::atomic::Ordering;
     AP_PROBE_SYSCALLS.fetch_add(1, Ordering::AcqRel);
+    let _ = AP_PROBE_OWNER.compare_exchange(
+        0,
+        hal::percpu::core_owner_of(hal::percpu::cpu_id()),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
     if hal::percpu::cpu_id() != AP_PROBE_CPU.load(Ordering::Acquire) {
         AP_PROBE_WRONG_CPU.fetch_add(1, Ordering::AcqRel);
     }
@@ -2989,6 +2999,8 @@ fn ap_probe_hook() {
     let root = AP_PROBE_ROOT.load(Ordering::Acquire);
     let old = hal::paging::active_pml4();
     hal::paging::switch_pml4(root);
+    // Dispatch as the job's tenant, as the scheduler does for a task.
+    hal::percpu::set_cpu_tenant(AP_PROBE_TENANT.load(Ordering::Acquire));
     let status = match elf::load_elf64(&elf_bytes) {
         Ok(loaded) => {
             let s =
@@ -3001,6 +3013,7 @@ fn ap_probe_hook() {
             -8 // ENOEXEC
         }
     };
+    hal::percpu::set_cpu_tenant(hal::percpu::NO_TENANT);
     hal::paging::switch_pml4(old);
     AP_PROBE_STATUS.store(status, Ordering::Release);
     AP_PROBE_CPU.store(usize::MAX, Ordering::Release);
@@ -3051,6 +3064,67 @@ fn ap_ring3_probe(online: usize) {
         online - 1
     );
     core_sched_probe(online);
+    core_sched_concurrent_probe(online);
+}
+
+/// P1.4 multi-tenant: the gate claims for the dispatched task's tenant
+/// (`hal::percpu::set_cpu_tenant`), not the global session, so tenant A on
+/// CPU 0's core and tenant B on another core run Ring 3 at the same time
+/// while the session names a third tenant.
+fn core_sched_concurrent_probe(online: usize) {
+    use core::sync::atomic::Ordering;
+    let Some(far) = (1..online).find(|&c| hal::percpu::core_slot(c) != hal::percpu::core_slot(0))
+    else {
+        kprintln!(
+            "[rust-kernel] P1.4 core-sched concurrent: one core only ({online} CPUs), skipped"
+        );
+        return;
+    };
+    let a = hal::percpu::begin_session();
+    let b = hal::percpu::begin_session();
+    let c = hal::percpu::begin_session(); // session tenant: neither A nor B
+    hal::percpu::set_cpu_tenant(a);
+    let gate = hal::percpu::ring3_enter(); // CPU 0's core now held for A
+    assert_eq!(gate.tenant(), a, "gate ignored the dispatched tenant");
+    AP_PROBE_OWNER.store(0, Ordering::Release);
+    AP_PROBE_TENANT.store(b, Ordering::Release);
+    AP_PROBE_STATUS.store(i64::MIN, Ordering::Release);
+    let root = hal::paging::create_user_pml4().expect("concurrent probe root");
+    AP_PROBE_ROOT.store(root, Ordering::Release);
+    AP_PROBE_CPU.store(far, Ordering::Release);
+    hal::percpu::send_resched_ipi(far);
+    let mut spins = 0u64;
+    while AP_PROBE_CPU.load(Ordering::Acquire) == far && spins < 200_000_000 {
+        hal::tlb::service_pending();
+        assert_eq!(
+            hal::percpu::core_owner_of(0),
+            a,
+            "CPU 0 lost its claim for A"
+        );
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    let st = AP_PROBE_STATUS.load(Ordering::Acquire);
+    let owner_far = AP_PROBE_OWNER.load(Ordering::Acquire);
+    let owner_0 = hal::percpu::core_owner_of(0);
+    AP_PROBE_CPU.store(usize::MAX, Ordering::Release);
+    AP_PROBE_TENANT.store(hal::percpu::NO_TENANT, Ordering::Release);
+    hal::percpu::ring3_exit();
+    hal::percpu::set_cpu_tenant(hal::percpu::NO_TENANT);
+    hal::paging::destroy_user_pml4(root).expect("concurrent probe root teardown");
+    assert_eq!(st, 42, "tenant B on CPU {far} while A held CPU 0's core");
+    assert_eq!(
+        owner_far, b,
+        "CPU {far} ran Ring 3 under a claim for another tenant"
+    );
+    assert_eq!(owner_0, a);
+    let leaked = (0..online)
+        .filter(|&x| hal::percpu::core_owner_of(x) != hal::percpu::NO_TENANT)
+        .count();
+    assert_eq!(leaked, 0, "core claims leaked");
+    kprintln!(
+        "[rust-kernel] P1.4 core-sched concurrent: tenant {a} held CPU 0's core while tenant {b} ran Ring 3 on CPU {far} (session tenant {c}; owners {owner_0}/{owner_far}, leaked claims=0)"
+    );
 }
 
 /// P1.4 core scheduling on real SMT siblings: while the BSP holds its core
