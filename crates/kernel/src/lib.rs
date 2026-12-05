@@ -226,11 +226,13 @@ fn run_build_fixture_in(
     // Every address space of the session is gone (exit teardown frees child
     // PML4s without a per-page unmap): no leaf may still reference a shared
     // frame, or the frame would never be freed.
+    // A leak is a kernel bug a tenant's syscalls may trigger: report it as a
+    // structured failure (non-zero exit), never a panic.
     let mapped = hal::mm::shared_mapped_refs();
-    assert!(
-        mapped == 0,
-        "{path}: {mapped} shared-frame refs leaked by teardown"
-    );
+    if mapped != 0 {
+        kprintln!("[acceptance] FAIL {path}: {mapped} shared-frame refs leaked by teardown");
+        hal::exit_qemu(0x11);
+    }
     let tsc_hz = hal::rng::tsc_hz().0.max(1);
     kprintln!(
         "[workload] {} {} status={} cycles={} ms={} frames_in_use={} shared_ro={} shared_freed={} heap={}K label={}",

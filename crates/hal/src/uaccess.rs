@@ -310,8 +310,12 @@ fn user_page_access(
         }
         if entry & paging::FLAG_HUGE != 0 {
             // PS is reserved at PML4 level. Only 1 GiB and 2 MiB leaves stop early.
-            return if shift == 30 || shift == 21 {
+            // A huge leaf reached through a lazily shared link is still
+            // shared with another space: a write must break the share.
+            return if (shift == 30 || shift == 21) && !via_shared {
                 Access::Allowed
+            } else if shift == 30 || shift == 21 {
+                Access::CowShared
             } else {
                 Access::Denied
             };
