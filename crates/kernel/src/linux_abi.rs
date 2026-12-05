@@ -2015,9 +2015,15 @@ impl ProcessContext {
         if end > buf.len() {
             buf.set_len(end).ok_or(-ENOSPC)?;
         }
-        let copy = |buf: &mut FileData| -> Result<(), i64> {
-            buf.try_for_each_mut(offset, end, |o, dst| {
-                uaccess::copy_from_user(user_ptr + o as u64, dst)
+        // `done`: bytes already copied. The retry resumes there, so no user
+        // byte is fetched twice in this syscall (K-b1).
+        let mut done = 0usize;
+        let mut copy = |buf: &mut FileData| -> Result<(), i64> {
+            let base = done;
+            buf.try_for_each_mut(offset + base, end, |o, dst| {
+                uaccess::copy_from_user(user_ptr + (base + o) as u64, dst)?;
+                done = base + o + dst.len();
+                Ok(())
             })
             .unwrap_or(Err(-ENOSPC))
         };
@@ -6255,7 +6261,10 @@ impl ProcessContext {
         // set (msg_namelen 0 for an unnamed sender); then controllen, flags.
         let name_ptr = word(0);
         if name_ptr != 0 {
-            if let Err(e) = self.put_sender(name_ptr, msg_ptr + 8, from.as_deref()) {
+            // msg_namelen comes from the header already fetched: re-reading
+            // it from user memory was a double fetch (K-b1 ledger, syz).
+            let avail = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+            if let Err(e) = self.put_sender_avail(name_ptr, msg_ptr + 8, avail, from.as_deref()) {
                 return e;
             }
         }
@@ -7632,7 +7641,10 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
             // ...) before waiting, so try once and only block on EAGAIN.
             if retry_read && (inet || matches!(args.nr, SYS_RECVMSG | SYS_SPLICE | SYS_WRITE)) {
                 match proc.dispatch(args) {
-                    SyscallAction::Return(r) if r == -EAGAIN => {}
+                    // An EAGAIN attempt consumed nothing (no byte queued, no
+                    // state changed), so the retry after the wait is a fresh
+                    // fetch, as if the syscall were restarted (K-b1 ledger).
+                    SyscallAction::Return(r) if r == -EAGAIN => hal::uaccess::ledger::begin(),
                     other => {
                         tasks::PROGRESS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         return other;
@@ -7972,6 +7984,9 @@ fn blocking_epilogue(args: &SyscallArgs, action: SyscallAction) -> SyscallAction
             )
         });
     }
+    // The poll attempt is done; the timeout is a separate argument object
+    // that may alias the fd array (per-object boundary, as in execve).
+    hal::uaccess::ledger::begin();
     let timeout_ns: Option<Option<u64>> = match args.nr {
         SYS_POLL => Some(ms_timeout(args.a3)),
         SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => Some(ms_timeout(args.a4)),
@@ -9034,6 +9049,11 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
             return SyscallAction::Return(e);
         }
     };
+    // `filename`, `argv` and `envp` are separate execve arguments that may
+    // alias (argv[0] usually *is* filename). Like Linux (getname, then
+    // copy_strings per array) each is fetched exactly once; the K-b1 ledger
+    // checks re-fetches within one object, not aliasing across them.
+    hal::uaccess::ledger::begin();
     let mut argv_owned = match read_user_str_array(&parent, argv_ptr, 1024) {
         Ok(args) => args,
         Err(e) => {
@@ -9044,6 +9064,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     if argv_owned.is_empty() {
         argv_owned.push(path.clone());
     }
+    hal::uaccess::ledger::begin();
     let envp_owned = match read_user_str_array(&parent, envp_ptr, 1024) {
         Ok(env) => env,
         Err(e) => {

@@ -334,10 +334,20 @@ impl ProcessContext {
         len_ptr: u64,
         name: Option<&[u8]>,
     ) -> Result<(), i64> {
-        let raw = name.map(|n| encode_name(Some(n))).unwrap_or_default();
         let mut lb = [0u8; 4];
         self.copy_in(len_ptr, &mut lb)?;
-        let avail = i32::from_le_bytes(lb);
+        self.put_sender_avail(addr, len_ptr, i32::from_le_bytes(lb), name)
+    }
+
+    /// `put_sender` with the caller's already-fetched `*len_ptr` (`avail`).
+    pub(super) fn put_sender_avail(
+        &self,
+        addr: u64,
+        len_ptr: u64,
+        avail: i32,
+        name: Option<&[u8]>,
+    ) -> Result<(), i64> {
+        let raw = name.map(|n| encode_name(Some(n))).unwrap_or_default();
         if avail < 0 {
             return Err(-EINVAL);
         }
