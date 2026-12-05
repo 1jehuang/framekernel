@@ -5,6 +5,24 @@
 //! or rolling back a destructive command is O(1) with zero file copying.
 
 use crate::overlay_step::{visible, Slot, Source};
+use crate::vfs_errno::{
+    link_decide, rename_decide, rmdir_decide, unlink_decide, Anc, Fail, Kind, RenameAct,
+    RenameFacts,
+};
+
+/// The `VfsError` of a proved errno decision.
+fn fail_err(f: Fail) -> VfsError {
+    match f {
+        Fail::NoEnt => VfsError::NotFound,
+        Fail::NotDir => VfsError::NotDir,
+        Fail::Busy => VfsError::Busy,
+        Fail::Exist => VfsError::AlreadyExists,
+        Fail::Inval => VfsError::InvalidPath,
+        Fail::IsDir => VfsError::IsDir,
+        Fail::NotEmpty => VfsError::NotEmpty,
+        Fail::Perm => VfsError::NotPermitted,
+    }
+}
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -1628,15 +1646,17 @@ impl VfsState {
     pub fn link(&mut self, cwd: &str, old: &str, new: &str) -> Result<(), VfsError> {
         let old = Self::normalize_path(cwd, old)?;
         let new = Self::normalize_path(cwd, new)?;
-        let entry = match self.lookup_entry(&old) {
-            Some(OverlayEntry::Dir(_)) => return Err(VfsError::NotPermitted),
-            Some(OverlayEntry::Whiteout) | None => return Err(self.missing(&old)),
-            Some(e) => e.clone(),
+        // Linux errno order (`vfs_errno::link_decide`, Verus-proved).
+        link_decide(
+            self.anc(&old),
+            self.kind(&old),
+            self.anc(&new),
+            self.kind(&new),
+        )
+        .map_err(fail_err)?;
+        let Some(entry) = self.lookup_entry(&old).cloned() else {
+            return Err(VfsError::NotFound);
         };
-        if self.lookup_entry(&new).is_some() {
-            return Err(VfsError::AlreadyExists);
-        }
-        self.check_ancestors(&new)?;
         self.admit_name(&new)?;
         self.charges.insert(new.clone(), 0);
         self.overlay.insert(new.clone(), entry);
@@ -1707,6 +1727,24 @@ impl VfsState {
             }
         }
         Ok(())
+    }
+
+    /// Ancestor walk of `path` for the errno decisions.
+    fn anc(&self, path: &str) -> Anc {
+        match self.check_ancestors(path) {
+            Ok(()) => Anc::Ok,
+            Err(VfsError::NotDir) => Anc::NotDir,
+            Err(_) => Anc::Missing,
+        }
+    }
+
+    /// What `path` resolves to, for the errno decisions.
+    fn kind(&self, path: &str) -> Kind {
+        match self.lookup_entry(path) {
+            None | Some(OverlayEntry::Whiteout) => Kind::Absent,
+            Some(OverlayEntry::Dir(_)) => Kind::Dir,
+            Some(_) => Kind::NonDir,
+        }
     }
 
     /// Errno for a name that does not exist: ENOTDIR if an ancestor is
@@ -2116,17 +2154,10 @@ impl VfsState {
     /// Remove only a visible empty directory, preserving the immutable base.
     pub fn rmdir(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
-        if path == "/" {
-            return Err(VfsError::Busy);
-        }
-        match self.lookup_entry(&path) {
-            None => return Err(self.missing(&path)),
-            Some(OverlayEntry::Dir(_)) => (),
-            _ => return Err(VfsError::NotDir),
-        }
-        if !self.descendants(&path).is_empty() {
-            return Err(VfsError::NotEmpty);
-        }
+        let k = self.kind(&path);
+        let nonempty = k == Kind::Dir && !self.descendants(&path).is_empty();
+        // Linux errno order (`vfs_errno::rmdir_decide`, Verus-proved).
+        rmdir_decide(self.anc(&path), path == "/", k, nonempty).map_err(fail_err)?;
         self.charges.remove(&path);
         let _ = self.forget_ino(&path);
         self.hide(path);
@@ -2151,6 +2182,8 @@ impl VfsState {
     /// Remove a file at `path` (records a whiteout in the CoW overlay).
     pub fn unlink(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
+        // Linux errno order (`vfs_errno::unlink_decide`, Verus-proved).
+        unlink_decide(self.anc(&path), self.kind(&path)).map_err(fail_err)?;
         match self.lookup_entry(&path) {
             Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..) | OverlayEntry::Symlink(_)) => {
                 self.drop_name(&path);
@@ -2198,62 +2231,35 @@ impl VfsState {
         }
         let old = Self::normalize_path(cwd, old)?;
         let new = Self::normalize_path(cwd, new)?;
-        if old == "/" || new == "/" {
-            return Err(VfsError::Busy);
-        }
-        for path in [&old, &new] {
-            for (slash, _) in path.match_indices('/').skip(1) {
-                match self.lookup_entry(&path[..slash]) {
-                    Some(OverlayEntry::Dir(_)) => (),
-                    None => return Err(VfsError::NotFound),
-                    _ => return Err(VfsError::NotDir),
-                }
-            }
-        }
-        let src = self.lookup_entry(&old).ok_or(VfsError::NotFound)?.clone();
-        let dst = self.lookup_entry(&new);
-        if noreplace && dst.is_some() {
-            return Err(VfsError::AlreadyExists);
-        }
-        if old == new {
+        let below = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
+        let (src_k, dst_k) = (self.kind(&old), self.kind(&new));
+        let facts = RenameFacts {
+            old_anc: self.anc(&old),
+            new_anc: self.anc(&new),
+            root: old == "/" || new == "/",
+            src: src_k,
+            dst: dst_k,
+            noreplace,
+            same_path: old == new,
+            // `/` is below nothing; under `/` is handled by `root`.
+            new_under_old: below(&new, &old),
+            old_under_new: below(&old, &new),
+            same_ino: dst_k != Kind::Absent
+                && self
+                    .inos
+                    .names
+                    .get(&self.ino(&old))
+                    .is_some_and(|n| n.contains(&new)),
+            dst_nonempty: dst_k == Kind::Dir && !self.descendants(&new).is_empty(),
+        };
+        // Linux errno order (`vfs_errno::rename_decide`, Verus-proved).
+        if rename_decide(facts).map_err(fail_err)? == RenameAct::Noop {
             return Ok(());
         }
-        // Two names of one inode: Linux rename does nothing and succeeds.
-        if dst.is_some()
-            && self
-                .inos
-                .names
-                .get(&self.ino(&old))
-                .is_some_and(|n| n.contains(&new))
-        {
-            return Ok(());
-        }
-        let is_dir = matches!(src, OverlayEntry::Dir(_));
-        if is_dir
-            && new
-                .strip_prefix(&old)
-                .is_some_and(|rest| rest.starts_with('/'))
-        {
-            return Err(VfsError::InvalidPath);
-        }
-        match (is_dir, dst) {
-            (
-                true,
-                Some(
-                    OverlayEntry::File(..)
-                    | OverlayEntry::Lazy(..)
-                    | OverlayEntry::Socket(..)
-                    | OverlayEntry::Symlink(_),
-                ),
-            ) => {
-                return Err(VfsError::NotDir);
-            }
-            (false, Some(OverlayEntry::Dir(_))) => return Err(VfsError::IsDir),
-            (_, Some(OverlayEntry::Dir(_))) if !self.descendants(&new).is_empty() => {
-                return Err(VfsError::NotEmpty);
-            }
-            _ => (),
-        }
+        let Some(src) = self.lookup_entry(&old).cloned() else {
+            return Err(VfsError::NotFound);
+        };
+        let is_dir = src_k == Kind::Dir;
         let mut moves = if is_dir {
             self.descendants(&old)
         } else {

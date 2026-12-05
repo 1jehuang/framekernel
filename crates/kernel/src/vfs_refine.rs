@@ -118,14 +118,14 @@ impl Model {
     }
     fn link(&mut self, old: &str, new: &str) -> Result<(), VfsError> {
         self.walk(old)?;
-        let n = match self.nodes.get(old) {
-            None => return Err(VfsError::NotFound),
-            Some(N::Dir) => return Err(VfsError::NotPermitted),
-            Some(n) => n.clone(),
-        };
+        let n = self.nodes.get(old).cloned().ok_or(VfsError::NotFound)?;
+        // Linux `filename_create` (EEXIST) runs before `vfs_link` (EPERM).
         self.walk(new)?;
         if self.nodes.contains_key(new) {
             return Err(VfsError::AlreadyExists);
+        }
+        if n == N::Dir {
+            return Err(VfsError::NotPermitted);
         }
         self.nodes.insert(new.into(), n);
         Ok(())
@@ -138,15 +138,19 @@ impl Model {
             return Ok(());
         }
         let dst = self.nodes.get(new).cloned();
+        // Linux `do_renameat2` trap checks precede `vfs_rename`.
+        if new.starts_with(&alloc::format!("{old}/")) {
+            return Err(VfsError::InvalidPath); // source is an ancestor of target
+        }
+        if old.starts_with(&alloc::format!("{new}/")) {
+            return Err(VfsError::NotEmpty); // target is an ancestor of source
+        }
         if let (N::File(a), Some(N::File(b))) = (&src, &dst) {
             if a == b {
                 return Ok(()); // two names of one inode
             }
         }
         let is_dir = src == N::Dir;
-        if is_dir && new.starts_with(&alloc::format!("{old}/")) {
-            return Err(VfsError::InvalidPath);
-        }
         match (is_dir, &dst) {
             (true, Some(N::File(_))) => return Err(VfsError::NotDir),
             (false, Some(N::Dir)) => return Err(VfsError::IsDir),
@@ -317,4 +321,30 @@ fn create_and_remove_walk_ancestors_like_linux() {
     );
     assert_eq!(v.unlink("/", "/tmp/nodir/x"), Err(VfsError::NotFound));
     assert!(v.stat_node("/", "/tmp/nodir/x").is_none());
+}
+
+/// Regressions for the Linux errno order now selected by the Verus-proved
+/// `vfs_errno` decisions: `do_renameat2`'s trap check gives ENOTEMPTY when
+/// the target is an ancestor of the source (was EISDIR), and `do_linkat`
+/// reports EEXIST (`filename_create`) before EPERM for a directory (was
+/// EPERM); rename over a whiteout and a directory rename move the subtree.
+#[test]
+fn rename_and_link_errno_order_like_linux() {
+    let mut v = CowVfs::new(1 << 20);
+    v.mkdir("/", "/w").unwrap();
+    v.write_file("/", "/w/b", b"x").unwrap();
+    assert_eq!(v.rename("/", "/w/b", "/w", false), Err(VfsError::NotEmpty));
+    v.mkdir("/", "/d").unwrap();
+    assert_eq!(v.link("/", "/d", "/w/b", false), Err(VfsError::AlreadyExists));
+    assert_eq!(v.link("/", "/d", "/w/c", false), Err(VfsError::NotPermitted));
+    assert_eq!(v.rename("/", "/d", "/d/e", false), Err(VfsError::InvalidPath));
+    // Rename over a whiteout: `/w/b` deleted in a later overlay than its
+    // snapshot, then reused as a rename target.
+    let _snap = v.snapshot();
+    v.unlink("/", "/w/b").unwrap();
+    v.write_file("/", "/d/f", b"y").unwrap();
+    v.rename("/", "/d", "/w/b", false).unwrap();
+    assert_eq!(v.read_file("/", "/w/b/f").unwrap().to_vec(), b"y");
+    assert!(v.stat_node("/", "/d/f").is_none());
+    assert!(v.stat_node("/", "/d").is_none());
 }

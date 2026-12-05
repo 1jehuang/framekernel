@@ -19,8 +19,9 @@
 //!
 //! Trusted, not proved here: `BTreeMap`/persistent-index container
 //! operations (`get`/`insert`/`remove` behave as maps), path
-//! normalization (Verus `pathwalk`), and errno selection
-//! (`vfs_refine` randomized model test).
+//! normalization (Verus `pathwalk`), and the subtree enumeration
+//! (`descendants`) that builds a rename's `mv`/`src` maps. Errno selection
+//! is proved against Linux's order in `vfs_errno`.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -134,6 +135,23 @@ pub enum Op {
     Remove(int),
     Snapshot,
     Rollback(nat),
+    /// `rename(old, new)` after `rename_decide` returned `Move`: `mv(j)`
+    /// is the source path whose entry lands at destination `j` (the
+    /// subtree of `old` re-rooted under `new`, so a directory rename moves
+    /// every descendant), `src(j)` marks the vacated source paths. The
+    /// destination may hold a whiteout or an entry (rename over a
+    /// whiteout, replace); either is overwritten.
+    Rename(spec_fn(int) -> Option<int>, spec_fn(int) -> bool),
+    /// `link(old, new)`: the new name refers to the same entry (inode).
+    Link(int, int),
+}
+
+/// The trap checks `rename_decide` enforces (`new` not under `old`, `old`
+/// not under `new`, `old != new`) make the moved destinations and the
+/// vacated sources disjoint, so the production loop's one-at-a-time
+/// `hide(from)`/`overlay.insert(to)` equals this simultaneous update.
+pub open spec fn rename_wf(mv: spec_fn(int) -> Option<int>, src: spec_fn(int) -> bool) -> bool {
+    &&& forall|j: int| #[trigger] mv(j) is Some ==> !src(j) && src(mv(j).unwrap())
 }
 
 /// Abstract POSIX namespace: the current map plus all snapshots taken.
@@ -156,6 +174,14 @@ pub open spec fn abs_step(a: Abs, op: Op) -> Abs {
         Op::Remove(k) => Abs { m: |j: int| if j == k { None } else { (a.m)(j) }, snaps: a.snaps },
         Op::Snapshot => Abs { m: a.m, snaps: a.snaps.push(a.m) },
         Op::Rollback(i) => if i < a.snaps.len() { Abs { m: a.snaps[i as int], snaps: a.snaps } } else { a },
+        Op::Rename(mv, src) => Abs {
+            m: |j: int| match mv(j) {
+                Some(s) => (a.m)(s),
+                None => if src(j) { None } else { (a.m)(j) },
+            },
+            snaps: a.snaps,
+        },
+        Op::Link(o, n) => Abs { m: |j: int| if j == n { (a.m)(o) } else { (a.m)(j) }, snaps: a.snaps },
     }
 }
 
@@ -174,6 +200,22 @@ pub open spec fn conc_step(c: Conc, op: Op) -> Conc {
             Conc { s: frozen(n), snaps: c.snaps.push(n) }
         },
         Op::Rollback(i) => if i < c.snaps.len() { Conc { s: frozen(c.snaps[i as int]), snaps: c.snaps } } else { c },
+        // `overlay.insert(to, lookup_entry(from))` + `hide(from)`.
+        Op::Rename(mv, src) => Conc {
+            s: St {
+                ov: |j: int| match mv(j) {
+                    Some(s) => Some(look(c.s, s)),
+                    None => if src(j) { Some(None::<int>) } else { (c.s.ov)(j) },
+                },
+                idx: c.s.idx,
+            },
+            snaps: c.snaps,
+        },
+        // `overlay.insert(new, lookup_entry(old))`.
+        Op::Link(o, n) => Conc {
+            s: St { ov: |j: int| if j == n { Some(look(c.s, o)) } else { (c.s.ov)(j) }, idx: c.s.idx },
+            snaps: c.snaps,
+        },
     }
 }
 
@@ -241,6 +283,18 @@ pub proof fn lemma_step(c: Conc, a: Abs, op: Op)
                 }
             }
         },
+        Op::Rename(mv, src) => {
+            assert forall|j: int| #[trigger] look(c2.s, j) == (a2.m)(j) by {
+                assert(look(c.s, j) == (a.m)(j));
+                if let Some(s) = mv(j) { assert(look(c.s, s) == (a.m)(s)); }
+            }
+        },
+        Op::Link(o, n) => {
+            assert forall|j: int| #[trigger] look(c2.s, j) == (a2.m)(j) by {
+                assert(look(c.s, j) == (a.m)(j));
+                assert(look(c.s, o) == (a.m)(o));
+            }
+        },
     }
 }
 
@@ -267,6 +321,27 @@ pub proof fn lemma_fork(c: Conc, a: Abs, i: int)
     assert forall|j: int| #[trigger] look(frozen(c.snaps[i]), j) == (a.snaps[i])(j) by {
         assert((c.snaps[i])(j) == (a.snaps[i])(j));
     }
+}
+
+/// Rename moves contents: each destination shows its source's old entry
+/// (also when it held a whiteout or a frozen-layer entry), each vacated
+/// source is gone, and every other path is unchanged.
+pub proof fn lemma_rename_moves(c: Conc, mv: spec_fn(int) -> Option<int>, src: spec_fn(int) -> bool)
+    requires rename_wf(mv, src),
+    ensures
+        forall|j: int| #[trigger] mv(j) is Some ==> look(conc_step(c, Op::Rename(mv, src)).s, j) == look(c.s, mv(j).unwrap()),
+        forall|j: int| #[trigger] src(j) ==> look(conc_step(c, Op::Rename(mv, src)).s, j) is None,
+        forall|j: int| mv(j) is None && !src(j) ==> #[trigger] look(conc_step(c, Op::Rename(mv, src)).s, j) == look(c.s, j),
+{
+}
+
+/// Hardlink identity: after `link(o, n)` both names resolve to the same
+/// entry, which is `o`'s entry before the link.
+pub proof fn lemma_link_identity(c: Conc, o: int, n: int)
+    ensures
+        look(conc_step(c, Op::Link(o, n)).s, n) == look(c.s, o),
+        look(conc_step(c, Op::Link(o, n)).s, o) == look(c.s, o),
+{
 }
 
 /// An empty namespace refines the empty map.
