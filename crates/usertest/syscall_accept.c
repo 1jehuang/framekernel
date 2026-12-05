@@ -264,7 +264,11 @@ static int snapshot_accept(void) {
             int gs = 0;
             bad |= (gc < 0 || read(g[0], &gm, sizeof gm) != (long)sizeof gm ||
                     waitpid(gc, &gs, 0) != gc || gs != 0) << 6;
-            bad |= (memcmp(gm.r, r, 16) == 0) << 6;                 /* fresh stream */
+            /* fresh stream: not the clone's past or next output (a copied,
+               unreseeded generator would replay the clone's next 16 bytes) */
+            unsigned char r2[16];
+            bad |= (syscall(SYS_getrandom, r2, 16, 0) != 16) << 6;
+            bad |= (memcmp(gm.r, r, 16) == 0 || memcmp(gm.r, r2, 16) == 0) << 6;
             bad |= (gm.ns < 0 || gm.ns < (long)ts_ns(&m1)) << 2;   /* never backward */
             close(g[0]);
             close(g[1]);
