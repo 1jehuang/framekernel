@@ -23,6 +23,14 @@ use hal::syscall::UserRegs;
 /// Woken whenever any task switches out: pipe/epoll/poll readiness may have
 /// changed. Waiters re-check, so over-waking is correct.
 pub(super) const IO: WaitOn = WaitOn::PipeReadable(0);
+/// Wait key of the AF_INET stack: any socket call, and a NIC interrupt.
+pub(super) const NET_KEY: usize = 1;
+pub(super) const NET: WaitOn = WaitOn::PipeReadable(NET_KEY);
+/// Wait key of process `pid`'s signalfds: a signal posted to it. Odd and
+/// never 1, so disjoint from pipe addresses and [`NET_KEY`].
+pub(super) fn sig_key(pid: i64) -> usize {
+    ((pid as usize) << 4) | 3
+}
 
 /// Process and thread ids of the current session (never collide within it).
 /// Reset when the session ends, so the next tenant's ids never encode how
@@ -665,6 +673,7 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
         // I/O waiters runnable again so they re-poll the socket stack.
         if hal::trap::take_device_irq() {
             s.rq.wake(IO);
+            s.rq.wake(NET);
             continue;
         }
         let deadline = s.rq.next_deadline();
@@ -1057,7 +1066,7 @@ fn block_and_retry_body(
     // the earliest deadline of any sibling (parked or retrying).
     let mut deadline = deadline;
     // External NIC frames raise no wakeup: I/O waiters poll it.
-    if on.contains(&IO) {
+    if on.contains(&IO) || on.contains(&NET) {
         if let Some(t) = super::inet_sys::nic_poll_deadline() {
             deadline = Some(deadline.map_or(t, |x| x.min(t)));
         }
@@ -2127,8 +2136,11 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
         .sigact
         .get(sig as usize - 1)
         .map_or(signal::SIG_DFL, |a| a.handler);
-    if !(sig == SIGKILL || (h == signal::SIG_DFL && default_terminates(sig))) {
-        if h == signal::SIG_IGN || h == signal::SIG_DFL {
+    // A signal every thread blocks stays pending (sigwait, signalfd) even
+    // when its default action terminates; only SIGKILL ignores the mask.
+    let blocked = p.proc.all_threads_block(signal::sigbit(sig));
+    if !(sig == SIGKILL || (h == signal::SIG_DFL && default_terminates(sig) && !blocked)) {
+        if h == signal::SIG_IGN || (h == signal::SIG_DFL && !blocked) {
             return Some(0);
         }
         // Caught: queue it and wake the process out of an interruptible

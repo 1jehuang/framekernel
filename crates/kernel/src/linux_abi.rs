@@ -1199,6 +1199,8 @@ impl ProcessContext {
             FdEntry::PipeRead(p) => add(p.key()),
             FdEntry::PipeWrite(p) => add(p.key()),
             FdEntry::EventFd(e) => add(e.key()),
+            FdEntry::Socket(_) => add(tasks::NET_KEY),
+            FdEntry::SignalFd(_) => add(tasks::sig_key(self.pid)),
             // A named listener: its pending-connection queue.
             FdEntry::Local(l) if l.unix.as_ref().and_then(|m| m.listening()).is_some() => {
                 add(l.unix.as_ref()?.listening()?.key());
@@ -8626,6 +8628,8 @@ impl ProcessContext {
     /// woken thread parked in `FUTEX_WAIT` re-issues the call, which then
     /// sees the signal and returns `EINTR` or restarts after the handler.
     fn post_signal(&mut self, sig: u64, tid: Option<u64>) {
+        // Readiness of this process's signalfds (keyed wait).
+        pipe_wake::note(tasks::sig_key(self.pid));
         // A fresh post replaces any queued siginfo (sigqueueinfo re-adds it).
         self.sig_qinfo.retain(|e| e.0 != sig);
         let bit = signal::sigbit(sig);

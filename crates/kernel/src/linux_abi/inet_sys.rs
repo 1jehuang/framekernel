@@ -12,7 +12,16 @@ use crate::inet::{self, Kind, Sock, Stack};
 static STACK: SpinLock<Option<Stack>> = SpinLock::new(None);
 
 /// Run `f` on the global stack after advancing its clock.
+///
+/// Any socket call may change readiness (data, window, connection state,
+/// loopback frames processed by the poll): queue the stack's keyed wake.
 fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> R {
+    super::pipe_wake::note(tasks::NET_KEY);
+    with_stack_quiet(f)
+}
+
+/// [`with_stack`] for a readiness query, which wakes nobody.
+fn with_stack_quiet<R>(f: impl FnOnce(&mut Stack) -> R) -> R {
     let now_ms = tasks::now_ns() / 1_000_000;
     let mut g = STACK.lock();
     let st = g.get_or_insert_with(|| Stack::new(now_ms));
@@ -130,7 +139,7 @@ const MSG_MORE: u64 = 0x8000;
 /// poll/epoll readiness of an AF_INET descriptor.
 pub(super) fn revents(f: &InetFile, events: u16) -> u16 {
     let s = f.sock.lock();
-    let r = with_stack(|st| st.readiness(&s));
+    let r = with_stack_quiet(|st| st.readiness(&s));
     r & (events | inet::POLLERR | inet::POLLHUP)
 }
 

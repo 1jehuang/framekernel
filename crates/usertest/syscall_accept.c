@@ -2,6 +2,7 @@
 // fsync family, madvise, getpgid/getsid, time, linkat. Exit 0 on success.
 #define _GNU_SOURCE
 #include <sys/eventfd.h>
+#include <sys/signalfd.h>
 #include <stdint.h>
 #include <cpuid.h>
 #include <errno.h>
@@ -1202,6 +1203,33 @@ static int inet_accept(void) {
         CHECK(pf.revents & (mode == 0 ? POLLIN : POLLHUP));
         CHECK(waitpid(w, &status, 0) == w && WIFEXITED(status) && WEXITSTATUS(status) == 0);
         close(sv[0]);
+    }
+
+    /* Keyed signalfd wakes: a blocking read (mode 0) or poll (mode 1) on a
+     * signalfd, woken by a delayed kill from another process. */
+    for (int mode = 0; mode < 2; mode++) {
+        sigset_t ss, old;
+        sigemptyset(&ss);
+        sigaddset(&ss, SIGUSR1);
+        CHECK(sigprocmask(SIG_BLOCK, &ss, &old) == 0);
+        int sfd = signalfd(-1, &ss, SFD_CLOEXEC);
+        CHECK(sfd >= 0);
+        pid_t parent = getpid(), w = fork();
+        int status;
+        if (w == 0) {
+            struct timespec nap = {0, 20 * 1000 * 1000};
+            nanosleep(&nap, NULL);
+            _exit(kill(parent, SIGUSR1) == 0 ? 0 : 1);
+        }
+        if (mode == 1) {
+            struct pollfd pf = {.fd = sfd, .events = POLLIN};
+            CHECK(poll(&pf, 1, -1) == 1 && (pf.revents & POLLIN));
+        }
+        struct signalfd_siginfo si;
+        CHECK(read(sfd, &si, sizeof si) == sizeof si && si.ssi_signo == SIGUSR1);
+        CHECK(waitpid(w, &status, 0) == w && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        close(sfd);
+        CHECK(sigprocmask(SIG_SETMASK, &old, NULL) == 0);
     }
 
     /* UDP */
