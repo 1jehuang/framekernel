@@ -4,7 +4,7 @@
 //! (`scripts/verify-verus.sh`, crate root `crates/kernel/verus/vfs_index_step.rs`).
 //! `PathIndex::get_counted` goes one trie level deeper only via
 //! [`descend`]; at the last level a branch's children are full-hash
-//! collision leaves (`vfs_index::kid_level`). The ghost step counter of
+//! collision leaves. The ghost step counter of
 //! that loop is therefore bounded by [`LEVELS`] + 1, whatever the number of
 //! CowVfs layers or indexed paths (K-a / K-b3: lookup cost is O(1) in layer
 //! depth and workspace size, plus hashing the path once).

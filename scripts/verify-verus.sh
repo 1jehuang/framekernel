@@ -106,6 +106,12 @@ MUTANTS=(
   "crates/kernel/verus/vfs_index_merge.rs|crates/kernel/src/vfs_index_merge.rs|    } else if is_whiteout {|    } else if false {|walk ignores whiteouts (decision drifts from its spec)"
   "crates/kernel/verus/vfs_index_merge.rs|crates/kernel/src/vfs_index_merge.rs|            WalkStep::Hidden => None,|            WalkStep::Hidden => walk(layers.drop_last(), k),|index disagrees with a walk that sees through whiteouts"
   "crates/kernel/verus/vfs_index_merge.rs|crates/kernel/src/vfs_index_merge.rs|                IndexEdit::Insert => top[k],|                IndexEdit::Insert => index_of(layers.drop_last(), k),|index keeps the older layer's entry over the newer one"
+  "crates/kernel/verus/vfs_index.rs|crates/kernel/src/vfs_index.rs|        if kids[i - 1].0 == s {|        if kids[i - 1].0 != s {|HAMT lookup descends into the wrong child slot"
+  "crates/kernel/verus/vfs_index.rs|crates/kernel/src/vfs_index.rs|                        out[i] = (ka, v);|                        out.push((ka, v));|HAMT replace appends a duplicate key to a collision bucket"
+  "crates/kernel/verus/vfs_index.rs|crates/kernel/src/vfs_index.rs|        kids.push((ib, b));|        kids.push((ia, b));|HAMT split files the new leaf under the old leaf's slot"
+  "crates/kernel/verus/vfs_index.rs|crates/kernel/src/vfs_index.rs|            if out.len() == 1 \&\& is_leaf_node(\&*out[0].1) {|            if out.len() == 1 {|HAMT remove hoists a branch above its level"
+  "crates/kernel/verus/vfs_index.rs|crates/kernel/src/vfs_index.rs|    ((h >> (level * 5) as u64) \& 31) as u32|    ((h >> (level * 5) as u64) \& 15) as u32|HAMT slot drops a hash bit"
+  "crates/kernel/verus/vfs_index.rs|crates/kernel/src/vfs_index.rs|                    self.root = root;|                    self.root = None;|HAMT remove drops the whole index"
   "crates/hal/verus/pagebuf_view.rs|crates/hal/src/pagebuf_view.rs|frame % PAGE != 0 {|frame % PAGE == 7 {|PageBuf view of a misaligned token straddles two frames"
   "crates/hal/verus/pagebuf_view.rs|crates/hal/src/pagebuf_view.rs|        Some(v) if v <= u64::MAX - PAGE => Some(v),|        Some(v) => Some(v),|PageBuf view wraps the address space"
   "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    if top - p > 4096 - slot {|    if false {|KPTI maps an entry stack page that misses the frame or slot block"
@@ -321,9 +327,9 @@ fail=0
 check_root() {
   local r=$1
   # Only production modules by path; no item definitions in the root.
-  if grep -vE '^\s*(//|#!\[|#\[path = "\.\./src/[^"]+"\]$|pub mod [a-z_0-9]+;$|mod [a-z_0-9]+;$|fn main\(\) \{\}$|$)' "$r" | grep -q .; then
+  if grep -vE '^\s*(//|#!\[|#\[path = "\.\./src/[^"]+"\]$|pub mod [a-z_0-9]+;$|mod [a-z_0-9]+;$|extern crate alloc;$|fn main\(\) \{\}$|$)' "$r" | grep -q .; then
     echo "[verus] FAIL $r: roots may only include production files by #[path] (no copies)" >&2
-    grep -nvE '^\s*(//|#!\[|#\[path = "\.\./src/[^"]+"\]$|pub mod [a-z_0-9]+;$|mod [a-z_0-9]+;$|fn main\(\) \{\}$|$)' "$r" >&2
+    grep -nvE '^\s*(//|#!\[|#\[path = "\.\./src/[^"]+"\]$|pub mod [a-z_0-9]+;$|mod [a-z_0-9]+;$|extern crate alloc;$|fn main\(\) \{\}$|$)' "$r" >&2
     return 1
   fi
 }
