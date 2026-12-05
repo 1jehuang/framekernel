@@ -250,6 +250,25 @@ static int snapshot_accept(void) {
         bad |= (ts_ns(&b1) - ts_ns(&b0) < 200000000L) << 4;  /* BOOTTIME includes it */
         bad |= (ts_ns(&mv) < ts_ns(&m1)) << 5;               /* vDSO and syscall agree */
         bad |= (syscall(SYS_getrandom, r, 16, 0) != 16) << 6;
+        { /* fork of a thawed clone: reseeded again, clock still monotonic */
+            int g[2];
+            struct { unsigned char r[16]; long ns; } gm = {{0}, 0};
+            pid_t gc = pipe(g) ? -1 : fork();
+            if (gc == 0) {
+                struct timespec m2;
+                long ok = syscall(SYS_getrandom, gm.r, 16, 0) == 16 &&
+                          clock_gettime(CLOCK_MONOTONIC, &m2) == 0;
+                gm.ns = ok ? (long)ts_ns(&m2) : -1;
+                _exit(write(g[1], &gm, sizeof gm) == (long)sizeof gm ? 0 : 1);
+            }
+            int gs = 0;
+            bad |= (gc < 0 || read(g[0], &gm, sizeof gm) != (long)sizeof gm ||
+                    waitpid(gc, &gs, 0) != gc || gs != 0) << 6;
+            bad |= (memcmp(gm.r, r, 16) == 0) << 6;                 /* fresh stream */
+            bad |= (gm.ns < 0 || gm.ns < (long)ts_ns(&m1)) << 2;   /* never backward */
+            close(g[0]);
+            close(g[1]);
+        }
         /* p: both ends frozen, so a private copy; q[1]: cut. */
         unsigned char back[16];
         bad |= (write(p[1], r, 16) != 16 || read(p[0], back, 16) != 16) << 6;

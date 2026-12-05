@@ -55,6 +55,18 @@ pub proof fn lemma_chain_resumes(lag: u64, steps: Seq<(u64, u64)>)
     lemma_thaw_exact(chain(lag, steps.drop_last()), f, n, 0);
 }
 
+/// Image import then thaw: a clone imported at host time `mono_ns` with the
+/// exported CLOCK_MONOTONIC `guest` (the snapshot's frozen time becomes
+/// `mono_ns`), thawed at any later or earlier host time `now`, resumes at
+/// exactly `guest`.
+pub proof fn lemma_import_then_thaw(mono_ns: u64, guest: u64, now: u64)
+    ensures
+        wsub(mono_ns, wsub(mono_ns, guest)) == guest,
+        wsub(now, wadd(wsub(mono_ns, guest), wsub(now, mono_ns))) == guest,
+{
+    lemma_thaw_exact(wsub(mono_ns, guest), mono_ns, now, 0);
+}
+
 } // verus!
 
 /// A process's `CLOCK_MONOTONIC` at host monotonic time `host_ns`, given its
@@ -78,4 +90,20 @@ pub const fn guest_mono(host_ns: u64, mono_lag: u64) -> u64 {
 ))]
 pub const fn thaw_mono_lag(src_lag: u64, frozen_ns: u64, now_ns: u64) -> u64 {
     src_lag.wrapping_add(now_ns.wrapping_sub(frozen_ns))
+}
+
+/// `mono_lag` of a process imported from an image at host time `mono_ns`
+/// (the snapshot's new frozen time) whose exported CLOCK_MONOTONIC is
+/// `guest`: it reads exactly `guest` at `mono_ns`, so a later thaw
+/// (`thaw_mono_lag`) resumes at `guest` (`lemma_import_then_thaw`).
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == wsub(mono_ns, guest), wsub(mono_ns, r) == guest,
+))]
+pub const fn import_mono_lag(mono_ns: u64, guest: u64) -> u64 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_import_then_thaw(mono_ns, guest, mono_ns);
+    }
+    mono_ns.wrapping_sub(guest)
 }

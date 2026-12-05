@@ -162,7 +162,7 @@ pub fn realtime_offset_ns() -> u64 {
 }
 
 // Verus-proved drift-free freeze/thaw resync (any chain length).
-pub use crate::clock_resync::{guest_mono, thaw_mono_lag};
+pub use crate::clock_resync::{guest_mono, import_mono_lag, thaw_mono_lag};
 
 /// Split ns into a Linux `struct timespec` (`tv_sec`, `tv_nsec`).
 pub fn timespec(ns: u64) -> [u8; 16] {

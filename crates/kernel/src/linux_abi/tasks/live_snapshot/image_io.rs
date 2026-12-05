@@ -247,7 +247,7 @@ fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
         mm.brk_cur = w(0);
         mm.mmap_next = w(1);
     }
-    p.mono_lag = mono_ns.wrapping_sub(w(2));
+    p.mono_lag = crate::clock::import_mono_lag(mono_ns, w(2));
     p.sig_blocked = w(3) & !((1 << (9 - 1)) | (1 << (19 - 1))); // never SIGKILL/SIGSTOP
     p.active_clear_tid = w(4);
     p.sigact = acts;
