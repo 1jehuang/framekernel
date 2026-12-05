@@ -55,6 +55,14 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/irte_plan.rs|crates/hal/src/irte_plan.rs|DEVICE_IRQ_VECTOR: u8 = 0xF3|DEVICE_IRQ_VECTOR: u8 = 0xF4|device grants may name the reschedule IPI"
+  "crates/hal/verus/irte_plan.rs|crates/hal/src/irte_plan.rs|(sid as u64) \| (1 << 18)|(sid as u64) \| (1 << 19)|VT-d IRTE without source-id validation (SVT)"
+  "crates/hal/verus/irte_plan.rs|crates/hal/src/irte_plan.rs|            if inv_done {|            if true {|IRTE reusable before the interrupt-entry-cache invalidation completes"
+  "crates/hal/verus/irte_plan.rs|crates/hal/src/irte_plan.rs|        IrteSlot::Free => {}|        IrteSlot::Draining(_) => {}|IRTE allocated while its stale grant may still be cached"
+  "crates/hal/verus/irte_plan.rs|crates/hal/src/irte_plan.rs| \|\| !dest_allowed(dests, dest)||IRTE destination outside the owner's CPU set"
+  "crates/hal/verus/irte_plan.rs|crates/hal/src/irte_plan.rs|IrteSlot::Live(g) => Some(IrteSlot::Draining(g)),|IrteSlot::Live(_) => Some(IrteSlot::Free),|IRTE retire skips draining"
+  "crates/hal/verus/irte_plan.rs|crates/hal/src/irte_plan.rs|(vector as u32) << 16;|(vector as u32) << 17;|AMD-Vi IRTE vector in the wrong field"
+  "crates/hal/verus/irte_plan.rs|crates/hal/src/irte_plan.rs|let a = 0xFEE0_0000 \| ((h \& 0x7fff) << 5)|let a = 0xFEE0_0000 \| ((h \& 0x3fff) << 5)|remappable MSI selects another device's IRTE handle"
   "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|(1 << 7);|(1 << 5);|VT-d IOTLB invalidation without read drain"
   "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|let lo = 0x25 |let lo = 0x35 |VT-d invalidation wait raises an interrupt instead of writing status"
   "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|(d << 8);|(d << 3);|VT-d context entry DID in the wrong field (domains alias)"

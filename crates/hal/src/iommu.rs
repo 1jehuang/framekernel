@@ -54,6 +54,17 @@ pub use plan::{DTE_IR, DTE_IW, DTE_TV, DTE_V};
 /// `crates/hal/verus/iommu_plan.rs`).
 #[path = "iommu_plan.rs"]
 pub mod plan;
+
+/// Interrupt isolation plan (IRTE encoders, vector policy, entry life
+/// cycle), Verus-verified (root `crates/hal/verus/irte_plan.rs`).
+#[path = "irte_plan.rs"]
+pub mod irte_plan;
+pub use irte_plan::{
+    amd_irte, decode_amd_irte, decode_vtd_irte, vtd_irte, vtd_msi_handle, vtd_msi_remappable,
+};
+const _: () = assert!(irte_plan::DEVICE_IRQ_VECTOR == crate::lapic::DEVICE_IRQ_VECTOR);
+const _: () = assert!(irte_plan::TLB_VECTOR == crate::tlb::TLB_VECTOR);
+const _: () = assert!(irte_plan::RESCHED_VECTOR == crate::percpu::RESCHED_VECTOR);
 /// DTE Mode field (paging levels), bits 11:9.
 const DTE_MODE_SHIFT: u32 = 9;
 
@@ -129,13 +140,6 @@ pub const fn decode_amd_dte_intr(q2: u64) -> Option<(u64, u8)> {
     Some((q2 & DTE_IRT_MASK, ((q2 >> DTE_INTTABLEN_SHIFT) & 0xf) as u8))
 }
 
-/// AMD-Vi basic-format (32-bit) IRTE: RemapEn, fixed delivery, physical
-/// destination mode, `vector` to xAPIC `dest`.
-#[inline]
-pub const fn amd_irte(vector: u8, dest: u8) -> u32 {
-    1 | (dest as u32) << 8 | (vector as u32) << 16
-}
-
 /// Byte offset of `devid`'s 32-byte entry in a device table of `entries`
 /// entries, or `None` if out of range.
 #[inline]
@@ -151,54 +155,6 @@ pub const fn amd_dte_offset(devid: u16, entries: u64) -> Option<u64> {
 /// page of 16-byte IRTEs; IRTA.S = 7 encodes 2^(7+1) entries).
 pub const IRT_ENTRIES: u16 = 256;
 pub const IRTA_SIZE_FIELD: u64 = 7;
-
-/// VT-d remapped-format IRTE `(lo, hi)`: present, physical destination mode,
-/// edge triggered, fixed delivery, `vector` to xAPIC `dest`, and source-id
-/// validation (SVT=01, SQ=00) so only requester `sid` may use the entry.
-#[inline]
-pub const fn vtd_irte(vector: u8, dest: u8, sid: u16) -> (u64, u64) {
-    (
-        1 | ((vector as u64) << 16) | ((dest as u64) << 40),
-        (sid as u64) | (1 << 18),
-    )
-}
-
-/// Decode an IRTE to `(vector, dest, sid)` only if it is present, fixed /
-/// physical / edge, and validates the full 16-bit requester id. Any other
-/// entry (including the all-zero not-present entry) yields `None`: no
-/// interrupt can be produced from it for an arbitrary requester.
-#[inline]
-pub const fn decode_vtd_irte(lo: u64, hi: u64) -> Option<(u8, u8, u16)> {
-    if lo & 1 == 0 || lo & 0b1111_1100 != 0 || lo & (1 << 15) != 0 || (hi >> 16) & 0xf != 0b0100 {
-        return None;
-    }
-    Some((
-        ((lo >> 16) & 0xff) as u8,
-        ((lo >> 40) & 0xff) as u8,
-        (hi & 0xffff) as u16,
-    ))
-}
-
-/// Remappable-format MSI address/data for IRTE `handle` (SHV = 0). The
-/// address stays in the 0xFEEx_xxxx interrupt window with bit 4 (format) set,
-/// which VT-d routes through the IRTE instead of the compatibility path.
-#[inline]
-pub const fn vtd_msi_remappable(handle: u16) -> (u32, u32) {
-    (
-        0xFEE0_0000 | (((handle as u32) & 0x7fff) << 5) | (1 << 4) | (((handle as u32) >> 15) << 2),
-        0,
-    )
-}
-
-/// IRTE handle a remappable-format MSI address selects, `None` for
-/// compatibility format or an address outside the interrupt window.
-#[inline]
-pub const fn vtd_msi_handle(addr: u32) -> Option<u16> {
-    if addr & 0xFFF0_0000 != 0xFEE0_0000 || addr & (1 << 4) == 0 {
-        return None;
-    }
-    Some((((addr >> 5) & 0x7fff) | (((addr >> 2) & 1) << 15)) as u16)
-}
 
 /// VT-d queued-invalidation descriptors (low qword; high qword 0 except for
 /// wait). Global context-cache, global IOTLB with read/write drain, global
@@ -788,6 +744,10 @@ mod hw {
         amd: [Option<AmdUnit>; MAX_IVHD],
         units: [Option<Unit>; MAX_DRHD],
         attached: [Option<Attached>; MAX_DOMAINS],
+        /// Interrupt entry of attached slot `i` (VT-d handle `i + 1`, or the
+        /// AMD-Vi private IRT `amd_irt[i]` of that DeviceID).
+        irq: [irte_plan::IrteSlot; MAX_DOMAINS],
+        amd_irt: [u64; MAX_DOMAINS],
         space: IommuSpace<PhysMem, MAX_DMA_FRAMES>,
     }
 
@@ -799,6 +759,8 @@ mod hw {
         amd: [None; MAX_IVHD],
         units: [None; MAX_DRHD],
         attached: [None; MAX_DOMAINS],
+        irq: [irte_plan::IrteSlot::Free; MAX_DOMAINS],
+        amd_irt: [0; MAX_DOMAINS],
         space: IommuSpace::new(PhysMem { coherent: true }),
     });
 
@@ -1727,6 +1689,10 @@ mod hw {
             + st.amd.iter().flatten().filter(|u| u.irt != 0).count()
     }
 
+    /// Device interrupts are kernel-owned today: any xAPIC destination.
+    /// A tenant-owned device would pass its tenant's CPU mask instead.
+    const ANY_CPU: [u64; 4] = [u64::MAX; 4];
+
     /// Route one MSI from attached `dev` to `vector` on xAPIC `dest`, returning
     /// the `(address, data)` the device must emit. VT-d with IR: a
     /// source-validated IRTE at a per-device handle plus a remappable-format
@@ -1738,6 +1704,9 @@ mod hw {
         vector: u8,
         dest: u8,
     ) -> Result<(u32, u32), &'static str> {
+        if !irte_plan::vector_assignable(vector) {
+            return Err("IOMMU: MSI vector reserved for the kernel");
+        }
         let compat = (0xFEE0_0000 | (dest as u32) << 12, vector as u32);
         let mut st = STATE.lock();
         if st.phase != Phase::Active {
@@ -1758,13 +1727,25 @@ mod hw {
                 }
                 // One handle per attached device (slot + 1 < IRT_ENTRIES).
                 let handle = slot as u16 + 1;
-                let (lo, hi) = vtd_irte(vector, dest, sid);
                 let e = u.irt + handle as u64 * 16;
-                mem_w64(e, 0);
-                core::sync::atomic::fence(Ordering::SeqCst);
+                // Re-route: retire the old grant and drain the interrupt
+                // entry cache before the entry may be reused.
+                if let Some(d) = irte_plan::irte_retire(st.irq[slot]) {
+                    mem_w64(e, irte_plan::VTD_IRTE_RETIRED.0);
+                    core::sync::atomic::fence(Ordering::SeqCst);
+                    mem_w64(e + 8, irte_plan::VTD_IRTE_RETIRED.1);
+                    st.irq[slot] = d;
+                }
+                if matches!(st.irq[slot], irte_plan::IrteSlot::Draining(_)) {
+                    let done = qi_submit(&u, &[QI_IEC_GLOBAL]).is_ok();
+                    st.irq[slot] = irte_plan::irte_drained(st.irq[slot], done);
+                }
+                let (n, lo, hi) = irte_plan::irte_alloc(st.irq[slot], sid, vector, dest, &ANY_CPU)
+                    .ok_or("IOMMU: IRTE not reusable (invalidation incomplete)")?;
                 mem_w64(e + 8, hi);
                 core::sync::atomic::fence(Ordering::SeqCst);
                 mem_w64(e, lo);
+                st.irq[slot] = n;
                 qi_submit(&u, &[QI_IEC_GLOBAL])?;
                 Ok(vtd_msi_remappable(handle))
             }
@@ -1776,13 +1757,34 @@ mod hw {
                 let Some(off) = amd_dte_offset(sid, u.entries()) else {
                     return Err("IOMMU: DeviceID beyond AMD-Vi device table");
                 };
-                let irt = st.space.alloc_table().map_err(DmaError::as_str)?;
+                // INVALIDATE_INTERRUPT_TABLE for this DeviceID + completion wait.
+                let inv_irt = |u: &AmdUnit| -> Result<(), &'static str> {
+                    amd_submit(u, [sid as u32, 5 << 28, 0, 0])?;
+                    amd_sync(u)
+                };
+                if let Some(d) = irte_plan::irte_retire(st.irq[slot]) {
+                    mem_w32(st.amd_irt[slot], 0);
+                    st.irq[slot] = d;
+                }
+                if matches!(st.irq[slot], irte_plan::IrteSlot::Draining(_)) {
+                    let done = inv_irt(&u).is_ok();
+                    st.irq[slot] = irte_plan::irte_drained(st.irq[slot], done);
+                }
+                let (n, _, _) = irte_plan::irte_alloc(st.irq[slot], sid, vector, dest, &ANY_CPU)
+                    .ok_or("IOMMU: IRTE not reusable (invalidation incomplete)")?;
+                let fresh = st.amd_irt[slot] == 0;
+                if fresh {
+                    st.amd_irt[slot] = st.space.alloc_table().map_err(DmaError::as_str)?;
+                }
+                let irt = st.amd_irt[slot];
                 mem_w32(irt, amd_irte(vector, dest));
+                st.irq[slot] = n;
                 core::sync::atomic::fence(Ordering::SeqCst);
-                mem_w64(u.dt + off + 16, amd_dte_intr(irt, AMD_IRT_LEN_LOG2));
-                amd_inv_dte(&u, sid)?;
-                amd_submit(&u, [sid as u32, 5 << 28, 0, 0])?;
-                amd_sync(&u)?;
+                if fresh {
+                    mem_w64(u.dt + off + 16, amd_dte_intr(irt, AMD_IRT_LEN_LOG2));
+                    amd_inv_dte(&u, sid)?;
+                }
+                inv_irt(&u)?;
                 Ok((0xFEE0_0000 | (dest as u32) << 12, 0))
             }
         }
