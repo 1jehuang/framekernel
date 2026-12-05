@@ -2115,7 +2115,7 @@ impl VfsState {
                 return pseudo(alloc::format!("{}\n", crate::stats::cpu_weight()).as_bytes());
             }
             "/sys/fs/cgroup/memory.current" => {
-                let (cur, _) = hal::mm::charge_stats();
+                let (cur, _) = crate::linux_abi::memcg_stats();
                 return pseudo(alloc::format!("{}\n", cur * hal::PAGE_SIZE).as_bytes());
             }
             "/sys/fs/cgroup/pids.current" => {
@@ -2131,13 +2131,11 @@ impl VfsState {
                 return pseudo(crate::linux_abi::render_file_nr().1.as_bytes());
             }
             crate::linux_abi::MEMORY_MAX_PATH => {
-                let max =
-                    crate::linux_abi::MEMCG_TENANT_MAX.load(core::sync::atomic::Ordering::Relaxed);
+                let max = crate::linux_abi::memcg_tenant_max();
                 return pseudo(crate::linux_abi::render_memory_max(max).as_bytes());
             }
             "/sys/fs/cgroup/memory.events" => {
-                let kills =
-                    crate::linux_abi::MEMCG_OOM_KILLS.load(core::sync::atomic::Ordering::Relaxed);
+                let kills = crate::linux_abi::memcg_oom_kills();
                 let text = alloc::format!(
                     "low 0\nhigh 0\nmax {kills}\noom {kills}\noom_kill {kills}\noom_group_kill 0\n"
                 );

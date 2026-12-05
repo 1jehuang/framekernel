@@ -2364,7 +2364,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     // uncharged, and silently widens the tenant's headroom.
                     linux_abi::sweep_shared_ro();
                     let launch = LAUNCH_MEM_QUOTA.load(core::sync::atomic::Ordering::Relaxed);
-                    let quota = (hal::mm::charge_stats().0 + MEMCG_ACCEPT_QUOTA_FRAMES).min(launch);
+                    let quota = (crate::linux_abi::memcg_stats().0 + MEMCG_ACCEPT_QUOTA_FRAMES).min(launch);
                     linux_abi::set_memcg_quota(quota);
                     // And a CoW delta inode ceiling memcg_accept fills (ENOSPC).
                     let mut mvfs = cproc.vfs.fork();
@@ -2375,7 +2375,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         "/bin/memcg_accept",
                         &["/bin/memcg_accept", "--require"],
                     );
-                    let (cur, max) = hal::mm::charge_stats();
+                    let (cur, max) = crate::linux_abi::memcg_stats();
                     linux_abi::set_memcg_quota(launch);
                     assert_eq!(status, 0, "cgroup memory.max acceptance failed");
                     assert_eq!(max, quota, "tenant lifted the control-plane memory quota");
@@ -2702,7 +2702,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 // firmware (control-plane) memory quota from inside.
                 let (_, status) =
                     run_build_fixture(dyn_vfs, 121, "/bin/memcg_launch", &["/bin/memcg_launch"]);
-                let (_, max) = hal::mm::charge_stats();
+                let (_, max) = crate::linux_abi::memcg_stats();
                 kprintln!(
                     "[rust-kernel] memcg_launch status={} charge_limit={}",
                     status,

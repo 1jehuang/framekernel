@@ -2039,8 +2039,9 @@ impl ProcessContext {
             // Linux hierarchy: the tenant cgroup's own value is stored as
             // written; the control-plane quota is the parent's memory.max,
             // so the effective limit is the minimum of the two.
-            MEMCG_TENANT_MAX.store(frames, core::sync::atomic::Ordering::Relaxed);
-            apply_memcg_limit();
+            let d = hal::mm::current_domain();
+            MEMCG_TENANT_MAX[d as usize].store(frames, core::sync::atomic::Ordering::Relaxed);
+            apply_memcg_limit(d);
             return offset.checked_add(src.len()).ok_or(-EINVAL);
         }
         if self.wbuf.as_ref().is_some_and(|(p, _)| p != path) {
@@ -7083,9 +7084,15 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
     r
 }
 
-/// cgroup v2 `memory.events` `oom_kill`: tasks killed at `memory.max`.
-pub(crate) static MEMCG_OOM_KILLS: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+/// cgroup v2 `memory.events` `oom_kill` per charge domain (tenant):
+/// tasks killed at that tenant's `memory.max`.
+pub(crate) static MEMCG_OOM_KILLS: [core::sync::atomic::AtomicU64; hal::mm::CHARGE_DOMAINS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; hal::mm::CHARGE_DOMAINS];
+
+/// The calling task's tenant `oom_kill` count.
+pub(crate) fn memcg_oom_kills() -> u64 {
+    MEMCG_OOM_KILLS[hal::mm::current_domain() as usize].load(core::sync::atomic::Ordering::Relaxed)
+}
 
 pub(crate) const MEMORY_MAX_PATH: &str = "/sys/fs/cgroup/memory.max";
 pub(crate) const PIDS_MAX_PATH: &str = "/sys/fs/cgroup/pids.max";
@@ -7121,7 +7128,7 @@ pub(crate) fn render_cpu_list(n: usize) -> String {
 pub(crate) fn tenant_mem() -> (u64, u64) {
     let pg = hal::PAGE_SIZE as u64;
     let (used_all, phys) = hal::mm::frame_stats();
-    let (charged, limit) = hal::mm::charge_stats();
+    let (charged, limit) = memcg_stats();
     let total = phys.min(limit);
     let free = total
         .saturating_sub(charged)
@@ -7191,31 +7198,56 @@ pub(crate) fn render_pids() -> (String, String) {
     (alloc::format!("{}\n", cur), alloc::format!("{}\n", max))
 }
 
-/// Control-plane quota in frames (`u64::MAX` = none): the parent cgroup's
-/// `memory.max`, which the tenant can neither read nor lift.
-pub(crate) static MEMCG_CEILING: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(u64::MAX);
+/// Control-plane quota per tenant (charge domain) in frames (`u64::MAX` =
+/// none): the parent cgroup's `memory.max`, which the tenant can neither
+/// read nor lift.
+pub(crate) static MEMCG_CEILING: [core::sync::atomic::AtomicU64; hal::mm::CHARGE_DOMAINS] =
+    [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; hal::mm::CHARGE_DOMAINS];
 
-/// The tenant cgroup's own `memory.max` (frames) as last written.
-pub(crate) static MEMCG_TENANT_MAX: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(u64::MAX);
+/// Each tenant cgroup's own `memory.max` (frames) as last written.
+pub(crate) static MEMCG_TENANT_MAX: [core::sync::atomic::AtomicU64; hal::mm::CHARGE_DOMAINS] =
+    [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; hal::mm::CHARGE_DOMAINS];
 
-fn apply_memcg_limit() {
+/// Effective limit of tenant `d`: its own value capped by its quota. Each
+/// tenant is its own HAL charge domain, so one tenant's usage never counts
+/// against another's `memory.max`.
+fn apply_memcg_limit(d: u8) {
     use core::sync::atomic::Ordering::Relaxed;
-    hal::mm::set_charge_limit(
-        MEMCG_TENANT_MAX
+    let d = d as usize;
+    hal::mm::set_domain_limit(
+        d as u8,
+        MEMCG_TENANT_MAX[d]
             .load(Relaxed)
-            .min(MEMCG_CEILING.load(Relaxed)),
+            .min(MEMCG_CEILING[d].load(Relaxed)),
     );
 }
 
-/// Control plane, at tenant launch: set the tenant memory quota (frames,
-/// `u64::MAX` = none) and reset the tenant's own `memory.max` to `max`.
+/// The calling tenant's `(memory.current, memory.max)` in frames.
+pub(crate) fn memcg_stats() -> (u64, u64) {
+    hal::mm::domain_stats(hal::mm::current_domain())
+}
+
+/// The calling tenant's own `memory.max` (frames) as last written.
+pub(crate) fn memcg_tenant_max() -> u64 {
+    MEMCG_TENANT_MAX[hal::mm::current_domain() as usize].load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Control plane, at tenant launch: set the memory quota (frames,
+/// `u64::MAX` = none) of the tenant this CPU charges (its domain) and reset
+/// that tenant's own `memory.max` to `max`.
 pub fn set_memcg_quota(frames: u64) {
+    set_memcg_quota_for(hal::mm::current_domain(), frames);
+}
+
+/// Control plane: set tenant (charge domain) `d`'s memory quota.
+pub fn set_memcg_quota_for(d: u8, frames: u64) {
     use core::sync::atomic::Ordering::Relaxed;
-    MEMCG_CEILING.store(frames, Relaxed);
-    MEMCG_TENANT_MAX.store(u64::MAX, Relaxed);
-    apply_memcg_limit();
+    if d == 0 || d as usize >= hal::mm::CHARGE_DOMAINS {
+        return;
+    }
+    MEMCG_CEILING[d as usize].store(frames, Relaxed);
+    MEMCG_TENANT_MAX[d as usize].store(u64::MAX, Relaxed);
+    apply_memcg_limit(d);
 }
 
 /// Parse a cgroup v2 `memory.max` write: `max` or a byte count (rounded
@@ -7250,7 +7282,7 @@ fn memcg_fault(e: mm::ChargeErr) -> crate::stats::Fault {
 
 /// Usage has reached `memory.max` (the next charge would fail).
 fn memcg_at_limit() -> bool {
-    let (cur, max) = mm::charge_stats();
+    let (cur, max) = memcg_stats();
     cur >= max
 }
 
@@ -8410,7 +8442,8 @@ fn memcg_oom_kill_current() -> bool {
             .swap(false, core::sync::atomic::Ordering::Relaxed)
     });
     if oom {
-        MEMCG_OOM_KILLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        MEMCG_OOM_KILLS[hal::mm::current_domain() as usize]
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         hal::kprintln!("[memcg] memory.max reached: OOM kill (SIGKILL)");
     }
     oom
