@@ -180,6 +180,11 @@ impl<K: Copy> WakeRing<K> {
         ensures
             hits(log, since as int, hs) ==> r,
             since < self.all_spec() ==> r,
+            // Exact otherwise: a true answer for a snapshot at or after the
+            // last reset/wake-all, within the ring, comes only from an event
+            // after `since`; slots written before a reset are never read.
+            r ==> since < self.all_spec() || self.seq_spec() - since >= WAKE_RING
+                || hits(log, since as int, hs),
     ))]
     pub fn woken_since<F: Fn(K) -> bool>(&self, hit: F, since: u64) -> bool {
         if self.seq <= since {
@@ -211,6 +216,8 @@ impl<K: Copy> WakeRing<K> {
             }
             if let Some(k) = self.recent[(q % WAKE_RING as u64) as usize] {
                 if hit(k) {
+                    #[cfg(verus_keep_ghost)]
+                    proof! { assert(hits_at(log, q as int, hs)); }
                     return true;
                 }
             }

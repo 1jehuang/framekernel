@@ -180,6 +180,7 @@ MUTANTS=(
   "crates/kernel/verus/wake_ring.rs|crates/kernel/src/wake_ring.rs|self.seq - since >= WAKE_RING as u64|self.seq - since > WAKE_RING as u64|woken_since trusts a ring that wrapped onto its oldest slot (lost wakeup)"
   "crates/kernel/verus/wake_ring.rs|crates/kernel/src/wake_ring.rs|if key.is_none() {|if false {|wake-all not remembered by the wake ring (lost wakeup)"
   "crates/kernel/verus/wake_ring.rs|crates/kernel/src/wake_ring.rs|        self.all = now;|        self.all = 0;|RunQueue::reset keeps answering from stale ring slots"
+  "crates/kernel/verus/wake_ring.rs|crates/kernel/src/wake_ring.rs|let q = since + d + 1;|let q = since + d;|woken_since reads the slot of an event at or before the snapshot (stale or pre-reset key answers true)"
   "crates/kernel/verus/wake_ring.rs|crates/kernel/src/wake_ring.rs|if hit(k) {|if !hit(k) {|woken_since misses a wake of a waited key"
   "crates/kernel/verus/wake_ring.rs|crates/kernel/src/wake_ring.rs|require !hits(pre.log, since as int, \\|x: int\\| keys.contains(x));|require true;|switch_out blocks without consulting woken_since (C11 lost wakeup)"
   "crates/kernel/verus/wake_ring.rs|crates/kernel/src/wake_ring.rs|update task = after_wake(pre.task, Some(k));|update task = pre.task;|drain_pipe_wakes drops a queued key without waking its waiters"
