@@ -1,0 +1,102 @@
+//! Who a `/proc/<who>/...` path names, and the one access rule for every
+//! per-process proc file (`stat`, `status`, `comm`, `maps`, `statm`, `fd/`,
+//! the `fd/N` magic links): a process reads only its own entries, named
+//! as `self`, `thread-self` or its own pid **as seen in its pid
+//! namespace** (vpid). Any other pid (another process, another tenant,
+//! another namespace's pid that happens to collide) names nothing.
+//! Verus-verified in place (crate root `crates/kernel/verus/proc_target.rs`).
+//!
+//! No per-process file exposes `environ`, `cmdline`, `auxv`, `mem` or
+//! `exe` of any process: those paths name nothing (ENOENT), so env/argv
+//! secrets never cross a process, let alone a tenant (host fuzz
+//! `linux_abi::procself::tests::proc_pid_files_never_cross_processes`).
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// A parsed `<who>` component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    /// `self` or `thread-self`.
+    SelfLink,
+    /// A decimal pid.
+    Pid(i64),
+    /// Anything else.
+    Bad,
+}
+
+/// The access rule: the reader with namespace pid `me` may open `w`.
+pub open spec fn may_open_spec(w: Who, me: i64) -> bool {
+    match w {
+        Who::SelfLink => true,
+        Who::Pid(n) => n == me,
+        Who::Bad => false,
+    }
+}
+
+} // verus!
+
+#[cfg(not(verus_keep_ghost))]
+/// A parsed `<who>` component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    /// `self` or `thread-self`.
+    SelfLink,
+    /// A decimal pid.
+    Pid(i64),
+    /// Anything else.
+    Bad,
+}
+
+/// May the process whose namespace pid is `me` open `/proc/<w>/...`?
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r == may_open_spec(w, me),
+        r ==> (w == Who::SelfLink || w == Who::Pid(me)),
+))]
+pub fn may_open(w: Who, me: i64) -> bool {
+    match w {
+        Who::SelfLink => true,  // exec
+        Who::Pid(n) => n == me, // exec
+        Who::Bad => false,      // exec
+    }
+}
+
+/// Parse `<who>`: `self`, `thread-self`, or plain decimal digits.
+pub fn parse_who(s: &str) -> Who {
+    if s == "self" || s == "thread-self" {
+        Who::SelfLink
+    } else if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse().map_or(Who::Bad, Who::Pid)
+    } else {
+        Who::Bad
+    }
+}
+
+/// `/proc/<who>/<rest>` → `rest` when the reader (namespace pid `me`) may
+/// open it, else `None`.
+pub fn own_entry(p: &str, me: i64) -> Option<&str> {
+    let (who, rest) = p.strip_prefix("/proc/")?.split_once('/')?;
+    may_open(parse_who(who), me).then_some(rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_own_namespace_pid() {
+        assert_eq!(own_entry("/proc/self/stat", 7), Some("stat"));
+        assert_eq!(own_entry("/proc/thread-self/fd/3", 7), Some("fd/3"));
+        assert_eq!(own_entry("/proc/7/maps", 7), Some("maps"));
+        assert_eq!(own_entry("/proc/8/maps", 7), None);
+        assert_eq!(own_entry("/proc/+7/maps", 7), None);
+        assert_eq!(own_entry("/proc/07x/maps", 7), None);
+        assert_eq!(own_entry("/proc/99999999999999999999/maps", 7), None);
+        assert_eq!(own_entry("/proc/self", 7), None);
+    }
+}

@@ -46,12 +46,11 @@ const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_NO_AUTOMOUNT: u64 = 0x800;
 const AT_RECURSIVE: u64 = 0x8000;
 
-/// `/proc/self/fd/N` or `/proc/<own pid>/fd/N` → `N` (Linux magic links).
-fn proc_fd_num(p: &str, pid: i64) -> Option<usize> {
-    let rest = p.strip_prefix("/proc/")?;
-    let (who, n) = rest.split_once("/fd/")?;
-    let me = who == "self" || who.parse::<i64>().ok() == Some(pid);
-    if !me || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+/// `/proc/self/fd/N` or `/proc/<own namespace pid>/fd/N` → `N` (Linux
+/// magic links); access through the Verus gate `proc_target::may_open`.
+fn proc_fd_num(p: &str, vpid: i64) -> Option<usize> {
+    let n = crate::proc_target::own_entry(p, vpid)?.strip_prefix("fd/")?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     n.parse().ok()
@@ -87,7 +86,7 @@ const MS_MGC_MSK: u64 = 0xFFFF_0000;
 impl ProcessContext {
     /// Path an fd refers to through a `/proc/self/fd/N` magic link.
     pub(super) fn proc_fd_target(&self, p: &str) -> Option<String> {
-        let n = proc_fd_num(p, self.pid)?;
+        let n = proc_fd_num(p, self.vpid)?;
         match self.fds.get(n).and_then(Option::as_ref) {
             Some(FdEntry::File { path, .. }) => Some(path.clone()),
             _ => None,
@@ -428,6 +427,7 @@ mod tests {
         assert_eq!(proc_fd_num("/proc/self/fd/", 42), None);
         assert_eq!(proc_fd_num("/proc/self/fd/1x", 42), None);
         assert_eq!(proc_fd_num("/proc/self/fdinfo/1", 42), None);
+        assert_eq!(proc_fd_num("/proc/thread-self/fd/2", 42), Some(2));
     }
 
     #[test]

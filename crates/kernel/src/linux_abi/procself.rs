@@ -21,13 +21,11 @@ pub(super) enum File {
     Status,
 }
 
-/// `/proc/self/<f>` or `/proc/<pid>/<f>` (the caller's own pid) → `f`.
-pub(super) fn classify(p: &str, pid: i64) -> Option<File> {
-    let rest = p.strip_prefix("/proc/")?;
-    let (who, f) = rest.split_once('/')?;
-    if who != "self" && who.parse::<i64>().ok() != Some(pid) {
-        return None;
-    }
+/// `/proc/self/<f>` or `/proc/<vpid>/<f>` (the caller's own pid in its
+/// pid namespace) → `f`; access through the Verus gate
+/// `proc_target::may_open`, so no other process's entry is ever named.
+pub(super) fn classify(p: &str, vpid: i64) -> Option<File> {
+    let f = crate::proc_target::own_entry(p, vpid)?;
     Some(match f.trim_end_matches('/') {
         "stat" => File::Stat,
         "comm" => File::Comm,
@@ -274,6 +272,98 @@ fn map_line(start: u64, end: u64, f: u64, off: u64, path: Option<&str>) -> MapLi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tenant(pid: i64, vpid: i64, secret: &str) -> ProcessContext {
+        let mut p = ProcessContext::new(pid, crate::vfs::CowVfs::new(1 << 20));
+        p.vpid = vpid;
+        p.exe = alloc::format!("/bin/{secret}");
+        p.prctl.comm = [0; 16];
+        p.prctl.comm[..secret.len().min(15)]
+            .copy_from_slice(&secret.as_bytes()[..secret.len().min(15)]);
+        p
+    }
+
+    fn observe(r: &ProcessContext, path: &str) -> (Option<Vec<u8>>, Option<u32>, Option<String>) {
+        let data = r.file_data("/", path).ok().map(|d| {
+            let mut b = alloc::vec![0u8; d.len()];
+            d.read_at(0, &mut b);
+            b
+        });
+        (data, r.proc_self_mode(path), r.proc_fd_target(path))
+    }
+
+    /// Two tenants, including colliding namespace pids: everything tenant
+    /// B observes under `/proc/<any>/...` is the same whatever tenant A's
+    /// comm/exe/argv secret is, never contains it, and other pids (global
+    /// or namespace) name nothing. environ/cmdline/auxv/mem name nothing.
+    #[test]
+    fn proc_pid_files_never_cross_processes() {
+        let files = [
+            "stat",
+            "status",
+            "comm",
+            "maps",
+            "statm",
+            "fd",
+            "fd/0",
+            "fd/3",
+            "environ",
+            "cmdline",
+            "auxv",
+            "mem",
+            "exe",
+            "cwd",
+            "root",
+            "mountinfo",
+        ];
+        for (a_pid, a_vpid, b_pid, b_vpid) in [(10, 10, 20, 20), (10, 1, 20, 1), (10, 3, 20, 10)] {
+            let mut b = tenant(b_pid, b_vpid, "bee");
+            b.vfs.write_file("/", "/f", b"x").unwrap();
+            let fd = b
+                .alloc_fd(super::super::FdEntry::File {
+                    path: String::from("/f"),
+                    offset: super::super::FileOff::new(0),
+                    writable: false,
+                })
+                .unwrap();
+            assert_eq!(
+                b.proc_fd_target(&alloc::format!("/proc/{b_vpid}/fd/{fd}"))
+                    .as_deref(),
+                Some("/f")
+            );
+            let views: Vec<_> = ["SECRETAAAA1", "SECRETZZZZ2"]
+                .iter()
+                .map(|sec| {
+                    let a = tenant(a_pid, a_vpid, sec);
+                    let mut seen = Vec::new();
+                    for who in ["self", "thread-self", "1", "3", "10", "20", "99"] {
+                        for f in files {
+                            let path = alloc::format!("/proc/{who}/{f}");
+                            let o = observe(&b, &path);
+                            let own =
+                                who == "self" || who == "thread-self" || who.parse() == Ok(b_vpid);
+                            if !own {
+                                assert_eq!(
+                                    o,
+                                    (None, None, None),
+                                    "{path}: other pid named something"
+                                );
+                            }
+                            if matches!(f, "environ" | "cmdline" | "auxv" | "mem") {
+                                assert_eq!(o.0, None, "{path}");
+                            }
+                            let txt = alloc::format!("{o:?}");
+                            assert!(!txt.contains("SECRET"), "{path}: {txt}");
+                            seen.push(o);
+                        }
+                    }
+                    drop(a);
+                    seen
+                })
+                .collect();
+            assert_eq!(views[0], views[1], "B's view depends on A's secrets");
+        }
+    }
 
     #[test]
     fn classify_self_and_own_pid_only() {
