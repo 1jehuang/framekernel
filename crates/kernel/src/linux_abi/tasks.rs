@@ -738,6 +738,19 @@ pub fn ap_dispatch() {
                 return;
             }
             let Some(k) = s.rq.pick_next_on(cpu, now_ns()) else {
+                drop(s);
+                drop(g);
+                // No process for this AP: run a sibling thread of one
+                // running elsewhere (THREAD-SMP leases).
+                if let Some((regs, pml4)) = lease::take(cpu) {
+                    hal::trap::set_ap_preempt_tick(AP_TICK, true);
+                    let _ = hal::syscall::resume_user(&regs, pml4, super::handle_syscall);
+                    let k = hal::tlb::kernel_root();
+                    if k != 0 && paging::active_pml4() != k {
+                        paging::switch_pml4(k);
+                    }
+                    continue;
+                }
                 hal::trap::set_ap_preempt_tick(AP_TICK, false);
                 return;
             };
@@ -1051,6 +1064,7 @@ pub(super) fn current_mono_lag() -> u64 {
     cur_proc().lock().as_ref().map_or(0, |p| p.mono_lag)
 }
 
+pub(super) mod lease;
 mod live_snapshot;
 pub(super) use live_snapshot::{
     MAX_IMAGE as MAX_SNAPSHOT_IMAGE, drop_snapshot, export as export_snapshot, freeze,
@@ -1227,6 +1241,9 @@ pub fn preempt_hook(regs: &UserRegs) -> Option<(UserRegs, u64)> {
     // K-e: Ring 3 tick, no lock held: pay IPI debt from page faults (CoW
     // shootdowns) taken since the last syscall. Delays this CPU only.
     hal::ipi_quota::pay_debt();
+    if let Some(r) = lease::tick(regs) {
+        return r;
+    }
     {
         let cpu = hal::percpu::cpu_id();
         let mut s = SCHED.try_lock()?;

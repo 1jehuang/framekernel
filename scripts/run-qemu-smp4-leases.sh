@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# THREAD-SMP step 3: thread leases under -smp 4. cgroup_golden's two busy
+# threads must overlap on two CPUs (CHECK 28 via --require-parallel), and
+# the whole rustc acceptance must stay green with leases on.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RK_LEASES=1 "$ROOT/scripts/run-qemu-rustc-smp4.sh"
+LOG="$ROOT/target/qemu-rustc.serial.log"
+line=$(grep -F 'thread leases: taken=' "$LOG" | head -n1 || true)
+taken=$(sed -nE 's/.* taken=([0-9]+).*/\1/p' <<<"$line")
+if [[ -z "$taken" || "$taken" -eq 0 ]]; then
+  echo "FAIL: no thread lease taken (${line:-no lease line})" >&2
+  exit 1
+fi
+grep -Fq 'cgroup cpu acceptance:' "$LOG" || { echo "FAIL: cgroup golden" >&2; exit 1; }
+echo "PASS: thread leases under -smp 4: $line"

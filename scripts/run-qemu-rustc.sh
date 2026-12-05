@@ -27,6 +27,8 @@ fi
 [[ -n "${CLANG_PROBE:-}" ]] && features+=(--features syscall-trace)
 # RK_COST=1: per-op HAL cost counters ([cost] lines, scripts/cost-run.sh).
 [[ -n "${RK_COST:-}" ]] && features+=(--features cost)
+# RK_LEASES=1: THREAD-SMP thread leases (scripts/run-qemu-smp4-leases.sh).
+[[ -n "${RK_LEASES:-}" ]] && features+=(--features thread-leases)
 # RK_ACCEL: QEMU accelerator args (scripts/cost-run.sh uses TCG -icount for
 # deterministic instruction counts).
 read -r -a accel <<< "${RK_ACCEL:--enable-kvm -cpu host}"

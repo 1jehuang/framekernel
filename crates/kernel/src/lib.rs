@@ -2397,12 +2397,23 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 // cgroup v2 cpu.stat / cpu.weight / cgroup.procs / threads,
                 // the same binary build-rustc-rootfs.sh runs on host Linux.
                 if cproc.vfs.read_file("/", "/bin/cgroup_golden").is_ok() {
-                    let (_, status) = run_build_fixture(
-                        cproc.vfs.fork(),
-                        117,
-                        "/bin/cgroup_golden",
-                        &["/bin/cgroup_golden", "--require"],
-                    );
+                    // THREAD-SMP leases: two threads must really overlap
+                    // (CHECK 28: wall well under the CPU they used).
+                    let parallel = linux_abi::thread_leases_enabled() && hal::percpu::online() > 1;
+                    let argv: &[&str] = if parallel {
+                        &["/bin/cgroup_golden", "--require", "--require-parallel"]
+                    } else {
+                        &["/bin/cgroup_golden", "--require"]
+                    };
+                    let (_, status) =
+                        run_build_fixture(cproc.vfs.fork(), 117, "/bin/cgroup_golden", argv);
+                    if parallel {
+                        let (taken, faults, in_place) = linux_abi::thread_lease_counts();
+                        kprintln!(
+                            "[rust-kernel] thread leases: taken={taken} fault_merges={faults} in_place={in_place} miss={:?} golden status={status}",
+                            linux_abi::thread_lease_miss()
+                        );
+                    }
                     assert_eq!(status, 0, "cgroup v2 cpu golden acceptance failed");
                     kprintln!(
                         "[rust-kernel] cgroup cpu acceptance: cpu.stat billed busy/not idle, cpu.weight, cgroup.procs/threads"

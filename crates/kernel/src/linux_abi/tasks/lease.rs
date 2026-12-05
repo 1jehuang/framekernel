@@ -1,0 +1,412 @@
+//! THREAD-SMP step 3: thread leases (docs/THREAD-SMP.md).
+//!
+//! An idle AP leases a runnable sibling thread of a process running on
+//! another CPU and runs it in Ring 3 in parallel, as run-queue task
+//! `(pid, tid)` (`pin_ap`, billed by `cpu_acct` on this CPU like any task).
+//! The thread's `SavedThread` moves to `ProcessContext::leased`, so signal
+//! posting and thread listing still see it. The leasing CPU has no current
+//! process (its dock is empty), so it cannot run any process-level kernel
+//! path. Every kernel entry of the satellite (syscall, tick, unresolved
+//! fault) merges the thread back into `runnable` with its live image, with
+//! a syscall rewound to re-issue, and the CPU drops back to `ap_dispatch`.
+//! The owner CPU then runs the syscall with the usual serialized semantics.
+//!
+//! Off by default (`ENABLED`): until lease teardown (step 4) lands, exit,
+//! execve and kill do not wait for leased CPUs to leave the address space.
+
+use super::*;
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
+
+/// Leasing is on (test/bench opt-in until step 4 lands).
+pub(crate) static ENABLED: AtomicBool = AtomicBool::new(cfg!(feature = "thread-leases"));
+
+const NCPU: usize = crate::runq::NCPU;
+/// Per CPU: pid of the leased thread (0: none) and its tid.
+static PID: [AtomicI64; NCPU] = [const { AtomicI64::new(0) }; NCPU];
+static TID: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
+/// Per CPU: the owner wants the lease back at the next tick (a signal).
+static RECALL: [AtomicBool; NCPU] = [const { AtomicBool::new(false) }; NCPU];
+/// Per CPU: a trap merged the lease; the fatal-fault hook must not kill.
+static MERGED_IN_TRAP: [AtomicBool; NCPU] = [const { AtomicBool::new(false) }; NCPU];
+/// Per CPU: the leased process's `CLOCK_MONOTONIC` lag (frozen time).
+static MONO_LAG: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
+/// First syscalls that merged a lease (diagnostic).
+pub(crate) static NRS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Per CPU: the CPU whose dock held the leased thread's process.
+static OWNER: [AtomicUsize; NCPU] = [const { AtomicUsize::new(0) }; NCPU];
+/// Syscalls a leased CPU served in place (no merge).
+/// `take` misses by reason: [no pid, dock busy, other pid, none runnable],
+/// then merges by cause: [tick, syscall, in-place copy fault, recall].
+pub(crate) static MISS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+pub(crate) static IN_PLACE: AtomicU64 = AtomicU64::new(0);
+/// Leases taken / merged so far (QEMU gates read these).
+pub(crate) static TAKEN: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MERGED_FAULT: AtomicU64 = AtomicU64::new(0);
+
+/// True if CPU `cpu` runs a leased thread.
+#[inline]
+pub(crate) fn active(cpu: usize) -> bool {
+    PID[cpu].load(Ordering::Acquire) != 0
+}
+
+/// Ask CPU `cpu` (leasing a thread of the caller's process) to hand it back.
+pub(crate) fn recall(cpu: usize) {
+    RECALL[cpu].store(true, Ordering::Release);
+}
+
+/// `ap_dispatch` found no process for this AP: lease a sibling thread of a
+/// process running elsewhere. No lock held on entry. Returns the image to
+/// enter and its root.
+pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
+    if !ENABLED.load(Ordering::Relaxed) || cpu == 0 {
+        return None;
+    }
+    // Read one `running` slot at a time: a copy of the whole per-CPU table
+    // is kilobytes on the small AP idle stack (#DF).
+    for c in 0..hal::percpu::online().min(NCPU) {
+        if c == cpu {
+            continue;
+        }
+        let pid = {
+            let s = SCHED.lock();
+            if s.root.is_none() || s.draining {
+                return None;
+            }
+            // The session root runs on the BSP without a `running` entry
+            // until it first switches; the dock pid check below confirms.
+            match s.running[c]
+                .map(|e| e.0)
+                .or(if c == 0 { s.root } else { None })
+            {
+                Some(pid) => pid,
+                None => {
+                    MISS[0].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+        };
+        // Lock order: dock, then SCHED. `try_lock`: never wait on a CPU
+        // that is inside a syscall for this process.
+        let Some(mut g) = crate::linux_abi::dock::current(c).try_lock() else {
+            MISS[1].fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let Some(p) = g.as_mut() else { continue };
+        if p.pid != pid || p.task.pml4 == 0 {
+            MISS[2].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        // A thread handed back at an unexecuted syscall waits for its
+        // owner: leasing it again would rewind it forever (livelock).
+        let i = p
+            .runnable
+            .iter()
+            .position(|t| !rewound(pid, t.tid, t.regs.rcx));
+        let Some(t) = i.and_then(|i| p.runnable.remove(i)) else {
+            MISS[3].fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let (tid, regs, pml4) = (t.tid, t.regs, p.task.pml4);
+        MONO_LAG[cpu].store(p.mono_lag, Ordering::Relaxed);
+        OWNER[cpu].store(c, Ordering::Relaxed);
+        p.leased.push((cpu, t));
+        {
+            let mut s = SCHED.lock();
+            s.rq.pin_ap((pid, tid));
+            s.rq.run_on(cpu, (pid, tid), now_ns());
+        }
+        TID[cpu].store(tid, Ordering::Relaxed);
+        PID[cpu].store(pid, Ordering::Release);
+        TAKEN.fetch_add(1, Ordering::Relaxed);
+        return Some((regs, pml4));
+    }
+    None
+}
+
+/// Hand this CPU's lease back with live image `regs`. False if none.
+fn merge(cpu: usize, regs: UserRegs) -> bool {
+    merge_with(cpu, Some(regs), 0)
+}
+
+/// [`merge`]; `regs: None` keeps the lease-time image, `sig` is made
+/// pending for the thread.
+fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
+    let pid = PID[cpu].swap(0, Ordering::AcqRel);
+    if pid == 0 {
+        return false;
+    }
+    let tid = TID[cpu].load(Ordering::Relaxed);
+    RECALL[cpu].store(false, Ordering::Relaxed);
+    {
+        let mut s = SCHED.lock();
+        s.rq.release_on(cpu, now_ns());
+        s.rq.remove((pid, tid));
+    }
+    loop {
+        let c = {
+            let mut s = SCHED.lock();
+            if let Some(p) = s.parked.get_mut(&pid) {
+                put_back(&mut p.proc, tid, regs, sig);
+                if s.rq.is_blocked((pid, 0)) {
+                    s.rq.enqueue((pid, 0));
+                }
+                return true;
+            }
+            s.running.iter().position(|e| e.is_some_and(|e| e.0 == pid))
+        };
+        // Gone (exited): the thread died with its process.
+        let Some(c) = c else { return true };
+        if let Some(mut g) = crate::linux_abi::dock::current(c).try_lock() {
+            if let Some(p) = g.as_mut().filter(|p| p.pid == pid) {
+                put_back(p, tid, regs, sig);
+                return true;
+            }
+        }
+        // IF may be clear (trap path): answer shootdowns while waiting.
+        hal::tlb::service_pending();
+        core::hint::spin_loop();
+    }
+}
+
+fn put_back(p: &mut ProcessContext, tid: u64, regs: Option<UserRegs>, sig: u64) {
+    if let Some(i) = p.leased.iter().position(|e| e.1.tid == tid) {
+        let (_, mut t) = p.leased.swap_remove(i);
+        if let Some(r) = regs {
+            t.regs = r;
+        }
+        t.sig_pending |= sig;
+        p.runnable.push_back(t);
+    }
+}
+
+/// Syscall entry on a leasing CPU: rewind the call so the owner re-issues
+/// it and go idle. Runs first in `handle_syscall`, before any side effect;
+/// a leasing CPU has no current process, so no syscall path could act for
+/// it anyway (asserted).
+#[inline]
+pub(crate) fn syscall_entry(nr: u64) -> Option<SyscallAction> {
+    let cpu = hal::percpu::cpu_id();
+    if !active(cpu) {
+        if ENABLED.load(Ordering::Relaxed) {
+            nudge(cpu);
+        }
+        return None;
+    }
+    if let Some(a) = in_place(cpu, nr) {
+        return Some(a);
+    }
+    let k = MISS[5].fetch_add(1, Ordering::Relaxed) as usize;
+    NRS[k % 8].store(nr, Ordering::Relaxed);
+    debug_assert!(cur_proc().try_lock().is_none_or(|g| g.is_none()));
+    let mut regs = hal::syscall::current_user_regs();
+    regs.rcx -= 2;
+    regs.rax = nr;
+    note_rewound(
+        PID[cpu].load(Ordering::Acquire),
+        TID[cpu].load(Ordering::Relaxed),
+        regs.rcx,
+    );
+    merge(cpu, regs);
+    Some(SyscallAction::Exit(AP_IDLE_EXIT))
+}
+
+/// Ring 3 tick on a leasing CPU. `None`: not leasing. `Some(None)`: keep
+/// running. `Some(Some(_))`: merged; retire this image (the hal fault path
+/// then returns to `ap_dispatch`).
+pub(super) fn tick(regs: &UserRegs) -> Option<Option<(UserRegs, u64)>> {
+    let cpu = hal::percpu::cpu_id();
+    if !active(cpu) {
+        return None;
+    }
+    let give_back = RECALL[cpu].load(Ordering::Acquire)
+        || SCHED
+            .try_lock()
+            .is_some_and(|mut s| s.draining || s.rq.should_preempt(now_ns()));
+    if !give_back {
+        return Some(None);
+    }
+    MISS[if RECALL[cpu].load(Ordering::Relaxed) {
+        7
+    } else {
+        4
+    }]
+    .fetch_add(1, Ordering::Relaxed);
+    merge(cpu, *regs);
+    MERGED_IN_TRAP[cpu].store(true, Ordering::Release);
+    Some(Some((*regs, hal::syscall::PREEMPT_KILL_CURRENT)))
+}
+
+/// Unresolved user fault on a leasing CPU with its live image: merge so the
+/// owner re-executes the instruction (and resolves or signals the fault
+/// with the process context). True if this CPU was leasing.
+pub(crate) fn fault(regs: &UserRegs) -> bool {
+    let cpu = hal::percpu::cpu_id();
+    if !merge(cpu, *regs) {
+        return false;
+    }
+    MERGED_FAULT.fetch_add(1, Ordering::Relaxed);
+    MERGED_IN_TRAP[cpu].store(true, Ordering::Release);
+    true
+}
+
+/// Fatal-fault hook on this CPU: true if a lease was merged by the trap
+/// (do not kill anything; the CPU goes back to `ap_dispatch`).
+pub(crate) fn fatal_hook_merged() -> bool {
+    let cpu = hal::percpu::cpu_id();
+    if MERGED_IN_TRAP[cpu].swap(false, Ordering::AcqRel) {
+        return true;
+    }
+    // A fatal trap that brought no live image (no signal hook ran): the
+    // thread cannot resume. Hand it back at its lease-time image with a
+    // thread-directed SIGSEGV, which the owner delivers (fatal by default).
+    merge_with(cpu, None, crate::signal::sigbit(11))
+}
+
+/// Active CPU of process `pid` so far (`CLOCK_PROCESS_CPUTIME_ID`): every
+/// task key of the pid, owner and leased threads, charged up to now.
+pub(crate) fn process_cpu_ns(pid: i64) -> u64 {
+    let mut s = SCHED.lock();
+    // No session yet: the process runs alone on this CPU, uncharged.
+    // Without leases the clock stays wall time (the old behavior) until
+    // the charge clock is gated on its own.
+    if s.root.is_none() || !ENABLED.load(Ordering::Relaxed) {
+        return crate::linux_abi::mono_ns();
+    }
+    s.rq.charge(now_ns());
+    s.rq.pid_cpu_ns(pid)
+}
+
+/// Syscalls a leased thread serves on its own CPU without the process
+/// lock: they read no process state but the lease-time snapshot. A
+/// user-copy fault returns `None` (merge and let the owner fault it in);
+/// a partial write is harmless since the owner re-executes the call.
+fn in_place(cpu: usize, nr: u64) -> Option<SyscallAction> {
+    const SYS_RT_SIGPROCMASK: u64 = 14;
+    const SYS_CLOCK_GETTIME: u64 = 228;
+    if nr == SYS_RT_SIGPROCMASK {
+        return sigprocmask(cpu);
+    }
+    // Accepted without effect by the owner path too (`dispatch`).
+    if nr == SYS_SET_ROBUST_LIST || nr == SYS_RSEQ {
+        IN_PLACE.fetch_add(1, Ordering::Relaxed);
+        return Some(SyscallAction::Return(0));
+    }
+    if nr != SYS_CLOCK_GETTIME {
+        return None;
+    }
+    let regs = hal::syscall::current_user_regs();
+    let (clk, tp) = (regs.rdi, regs.rsi);
+    let ns = match crate::clock::base_of(clk)? {
+        crate::clock::Base::Real => crate::linux_abi::realtime_ns(),
+        crate::clock::Base::Mono
+            if matches!(
+                clk,
+                crate::clock::CLOCK_BOOTTIME | crate::clock::CLOCK_BOOTTIME_ALARM
+            ) =>
+        {
+            crate::linux_abi::mono_ns()
+        }
+        crate::clock::Base::Mono => {
+            crate::linux_abi::mono_ns().wrapping_sub(MONO_LAG[cpu].load(Ordering::Relaxed))
+        }
+        crate::clock::Base::Cpu => process_cpu_ns(PID[cpu].load(Ordering::Acquire)),
+    };
+    if hal::uaccess::copy_to_user(tp, &crate::clock::timespec(ns)).is_err() {
+        MISS[6].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    IN_PLACE.fetch_add(1, Ordering::Relaxed);
+    Some(SyscallAction::Return(0))
+}
+
+/// Threads handed back at an unexecuted syscall: `(pid, tid, rip)`. The
+/// owner executing it moves the thread's saved rip on, which retires the
+/// entry implicitly; a full table only forgoes lease chances.
+static REWOUND: SpinLock<[(i64, u64, u64); 16]> = SpinLock::new([(0, 0, 0); 16]);
+
+fn note_rewound(pid: i64, tid: u64, rip: u64) {
+    let mut r = REWOUND.lock();
+    let i = r
+        .iter()
+        .position(|e| e.0 == pid && e.1 == tid)
+        .or_else(|| r.iter().position(|e| e.0 == 0))
+        .unwrap_or((tid as usize) % 16);
+    r[i] = (pid, tid, rip);
+}
+
+fn rewound(pid: i64, tid: u64, rip: u64) -> bool {
+    REWOUND
+        .lock()
+        .iter()
+        .any(|e| e.0 == pid && e.1 == tid && e.2 == rip)
+}
+
+/// `rt_sigprocmask` for a leased thread: its mask lives in its `leased`
+/// entry, updated under the owner's dock lock (`try_lock`: never wait).
+/// Falls back (merge, owner re-executes) on a busy dock, a bad argument,
+/// or a pending signal the new mask would unblock. The only side effect
+/// before the commit is writing `oset`, which re-execution repeats.
+fn sigprocmask(cpu: usize) -> Option<SyscallAction> {
+    let regs = hal::syscall::current_user_regs();
+    let (how, set, oset, size) = (regs.rdi, regs.rsi, regs.rdx, regs.r10);
+    if size != 8 || how > 2 {
+        return None;
+    }
+    let s = if set != 0 {
+        let mut raw = [0u8; 8];
+        hal::uaccess::copy_from_user(set, &mut raw).ok()?;
+        Some(u64::from_le_bytes(raw))
+    } else {
+        None
+    };
+    let pid = PID[cpu].load(Ordering::Acquire);
+    let Some(mut g) =
+        crate::linux_abi::dock::current(OWNER[cpu].load(Ordering::Relaxed)).try_lock()
+    else {
+        MISS[4].fetch_add(1 << 16, Ordering::Relaxed);
+        return None;
+    };
+    let p = g.as_mut().filter(|p| p.pid == pid)?;
+    let pending = p.sig_pending;
+    let t = &mut p.leased.iter_mut().find(|e| e.0 == cpu)?.1;
+    let old = t.sig_blocked;
+    let new = match (how, s) {
+        (_, None) => old,
+        (0, Some(s)) => old | s,
+        (1, Some(s)) => old & !s,
+        (_, Some(s)) => s,
+    } & !crate::signal::UNBLOCKABLE;
+    if (pending | t.sig_pending) & !new != 0 {
+        MISS[4].fetch_add(1 << 32, Ordering::Relaxed);
+        return None;
+    }
+    if oset != 0 {
+        hal::uaccess::copy_to_user(oset, &old.to_le_bytes()).ok()?;
+    }
+    t.sig_blocked = new;
+    IN_PLACE.fetch_add(1, Ordering::Relaxed);
+    Some(SyscallAction::Return(0))
+}
+
+/// Owner-side syscall entry: sibling threads become runnable inside a
+/// process without an rq enqueue, so no IPI wakes a parked AP. Kick one
+/// idle AP when this process has a leasable thread.
+fn nudge(cpu: usize) {
+    let has = cur_proc()
+        .try_lock()
+        .is_some_and(|g| g.as_ref().is_some_and(|p| !p.runnable.is_empty()));
+    if !has {
+        return;
+    }
+    let idle = {
+        let Some(s) = SCHED.try_lock() else { return };
+        if s.root.is_none() || s.draining {
+            return;
+        }
+        (1..hal::percpu::online().min(NCPU))
+            .find(|&c| c != cpu && s.running[c].is_none() && !active(c))
+    };
+    if let Some(c) = idle {
+        kick_cpu(c);
+    }
+}

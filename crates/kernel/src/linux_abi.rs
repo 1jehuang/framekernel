@@ -886,6 +886,9 @@ pub struct ProcessContext {
     pub(crate) vpid: i64,
     active_clear_tid: u64,
     runnable: VecDeque<SavedThread>,
+    /// Sibling threads leased to another CPU (`tasks::lease`): running in
+    /// Ring 3 there; `regs` is the lease-time image until merged back.
+    leased: Vec<(usize, SavedThread)>,
     /// Sibling threads parked in an untimed `FUTEX_WAIT`, keyed by uaddr.
     futex_parked: Vec<(u64, Option<u64>, SavedThread)>,
     /// Scheduler task metadata (parent, PML4, timed wait).
@@ -1409,6 +1412,7 @@ impl ProcessContext {
             vpid: pid,
             active_clear_tid: 0,
             runnable: VecDeque::new(),
+            leased: Vec::new(),
             futex_parked: Vec::new(),
             task: tasks::TaskMeta::default(),
             wbuf: None,
@@ -3721,7 +3725,7 @@ impl ProcessContext {
                 mono_ns()
             }
             crate::clock::Base::Mono => mono_ns().wrapping_sub(self.mono_lag),
-            crate::clock::Base::Cpu => mono_ns(),
+            crate::clock::Base::Cpu => tasks::lease::process_cpu_ns(self.pid),
         };
         self.copy_out(tp_ptr, &crate::clock::timespec(ns))
             .map(|()| 0)
@@ -5318,6 +5322,9 @@ impl ProcessContext {
                 for e in self.futex_parked.iter_mut() {
                     e.2.sig_pending &= !bit;
                 }
+                for e in self.leased.iter_mut() {
+                    e.1.sig_pending &= !bit;
+                }
             }
         }
         if oact_ptr != 0 {
@@ -6591,6 +6598,34 @@ pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
 pub(crate) use tasks::{idle_spins, idle_wakes, user_overlap};
 pub use tasks::{preempt_hook, sched_counters};
 
+/// THREAD-SMP thread leases are on (`tasks::lease`).
+pub(crate) fn thread_leases_enabled() -> bool {
+    tasks::lease::ENABLED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `take` miss counters (diagnostic).
+pub(crate) fn thread_lease_miss() -> [u64; 16] {
+    let mut r = [0; 16];
+    for i in 0..8 {
+        r[8 + i] = tasks::lease::NRS[i].load(core::sync::atomic::Ordering::Relaxed);
+    }
+    let m = tasks::lease::MISS
+        .each_ref()
+        .map(|a| a.load(core::sync::atomic::Ordering::Relaxed));
+    r[..8].copy_from_slice(&m);
+    r
+}
+
+/// Thread leases taken and merged back by an unresolved fault so far.
+pub(crate) fn thread_lease_counts() -> (u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (
+        tasks::lease::TAKEN.load(Relaxed),
+        tasks::lease::MERGED_FAULT.load(Relaxed),
+        tasks::lease::IN_PLACE.load(Relaxed),
+    )
+}
+
 /// This CPU's current-process slot: the dock its process lives in
 /// (`dock`; by default the CPU's own).
 #[inline]
@@ -7306,6 +7341,11 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     let entry_root = paging::active_pml4();
     let nr = args.nr;
     crate::stats::syscall_begin();
+    // THREAD-SMP lease: rewound for the owner before any side effect.
+    if let Some(a) = tasks::lease::syscall_entry(nr) {
+        crate::stats::syscall(nr, crate::stats::exit(frame));
+        return a;
+    }
     // K-b1 audit (no-op unless built with `uaccess-ledger`).
     hal::uaccess::ledger::begin();
     tasks::note_syscall_entry();
@@ -8049,6 +8089,9 @@ pub const SIGSEGV_STATUS: i32 = SIGNALED | 11;
 /// `hal` fatal-trap hook: the faulting task dies with `sig` (like the default
 /// action of an unhandled SIGSEGV); keep running the rest of the session.
 pub fn user_fault_hook(sig: i32) -> Option<(hal::syscall::UserRegs, u64)> {
+    if tasks::lease::fatal_hook_merged() {
+        return None;
+    }
     // A #PF at cgroup memory.max is a memcg OOM kill: SIGKILL, not SIGSEGV.
     let bus = cur_proc().lock().as_ref().is_some_and(|p| {
         p.fault_sigbus
@@ -8099,6 +8142,10 @@ pub fn user_signal_hook(
         f
     };
     let sig = f.sig as u64;
+    // A leased thread's fault: its owner re-executes it with the process.
+    if tasks::lease::fault(regs) {
+        return None;
+    }
     if !(1..=64).contains(&sig) {
         return None;
     }
@@ -8309,6 +8356,7 @@ impl ProcessContext {
         self.runnable
             .iter()
             .chain(self.futex_parked.iter().map(|e| &e.2))
+            .chain(self.leased.iter().map(|e| &e.1))
             .find(|t| t.tid == tid)
             .map(|t| t.sig_blocked)
     }
@@ -8317,6 +8365,7 @@ impl ProcessContext {
         self.sig_blocked & bit != 0
             && self.runnable.iter().all(|t| t.sig_blocked & bit != 0)
             && self.futex_parked.iter().all(|e| e.2.sig_blocked & bit != 0)
+            && self.leased.iter().all(|e| e.1.sig_blocked & bit != 0)
     }
 
     /// Linux `EPIPE` from a write to a pipe or socket also sends the writing
@@ -8353,6 +8402,10 @@ impl ProcessContext {
             Some(t) if t != self.active_tid => {
                 if let Some(th) = self.runnable.iter_mut().find(|th| th.tid == t) {
                     th.sig_pending |= bit;
+                } else if let Some(e) = self.leased.iter_mut().find(|e| e.1.tid == t) {
+                    // Merged back at its next tick, then delivered.
+                    e.1.sig_pending |= bit;
+                    tasks::lease::recall(e.0);
                 } else if let Some(i) = self.futex_parked.iter().position(|e| e.2.tid == t) {
                     self.futex_parked[i].2.sig_pending |= bit;
                     self.unpark_for_signal(i);

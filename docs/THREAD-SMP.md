@@ -91,16 +91,41 @@ and each one stays green on its own:
    dock the CPU is attached to. Its default is the CPU's own dock, which is
    identical to the old `CURRENT_PROCS`. A shared-dock pool and `attach`
    exist but have no callers yet.
-3. Thread leases (next). A sibling `SavedThread` in `runnable` can be
-   leased to an idle AP, which runs it in user mode on the process's
-   (shared) page tables under key `(pid, tid)` with `pin_ap`. The entry
-   stays in `runnable`, marked leased, so signal posting, `cgroup.threads`,
-   tgkill and freeze still see the thread. Leased entries are skipped by
-   rotation, futex and exit pops. Any kernel entry of the satellite (syscall,
-   tick, fault) merges it back: the satellite writes its regs into the entry
-   (a syscall is rewound to re-issue) and clears the lease. The process's
-   own CPU then runs the syscall with the usual serialized semantics. This
-   moves compute in parallel first, and syscalls follow in step 5.
+3. Thread leases (`linux_abi/tasks/lease.rs`), behind the `thread-leases`
+   feature and OFF by default until step 4 lands. An idle AP (`ap_dispatch`
+   finds nothing to pick) takes a sibling `SavedThread` from the `runnable`
+   queue of a process current elsewhere (`try_lock` of that CPU's dock),
+   moves it to `ProcessContext::leased`, and runs it in Ring 3 on the
+   process's page tables under key `(pid, tid)` with `pin_ap`, so `cpu_acct`
+   bills the lease to that key. Signal posting, the blocked check and
+   pending-clear see leased entries; a thread-directed signal recalls the
+   lease at its next tick. Owner-side syscalls kick one idle AP when the
+   process has runnable siblings (no rq enqueue covers them).
+   Kernel entries of the leased thread:
+   - Served in place without the process lock: `clock_gettime`,
+     `set_robust_list`/`rseq` (no-ops, as on the owner path), and
+     `rt_sigprocmask` (under `try_lock` of the owner dock, falling back if a
+     pending signal would be unblocked).
+   - Everything else merges: the syscall is rewound (`rcx -= 2`, `rax = nr`)
+     before any side effect and the thread goes back to `runnable`. A
+     rewound thread is not leased again until its owner has run that
+     syscall, which would otherwise livelock.
+   - Ticks merge on recall, drain or `should_preempt`. A fault that the
+     leasing CPU cannot resolve (no process lock there) merges and the owner
+     re-executes it (`fault_merges` counter).
+   With leases on, `CLOCK_PROCESS_CPUTIME_ID` reads the summed `cpu_acct`
+   charge of the pid. Without them it stays wall time for now (a
+   default-on switch needs its own gate run). The stale-TLB checks
+   (CHECK 29/30) run only with `--require-parallel`: without leases a
+   Ring 3 spinner starves its sibling threads (no in-process time slicing in
+   Ring 3), so the test would hang. `CLOCK_THREAD_CPUTIME_ID` still reads the
+   process clock: per-thread time is not yet tracked for owner-run threads.
+   Gate: `scripts/run-qemu-smp4-leases.sh` (cgroup_golden CHECK 28, measured
+   2-thread busy=156 ms over wall=78 ms on -smp 4). Known open: the full
+   rustc-smp4 workload under leases fails in the offline Cargo fixture
+   (build script; repeated fault merges then an instruction-fetch fault),
+   which is the step 4 teardown hazard (exec/exit while a lease runs) or a
+   fault-merge bug. Do not enable leases by default before that passes.
 4. Lease teardown. exit_group, execve, kill and mm teardown mark the process
    doomed, IPI the leasing CPUs, and wait until no entry is leased before
    unmapping. Freeze counts leased tids.

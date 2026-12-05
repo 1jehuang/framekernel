@@ -11,9 +11,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -53,6 +57,60 @@ static int put(const char *name, const char *text) {
     close(fd);
     errno = e;
     return r == (ssize_t)strlen(text) ? 0 : -1;
+}
+
+/* TLB coherence under thread parallelism (THREAD-SMP leases): a thread
+ * spinning on a page while another unmaps or protects it must fault once
+ * the unmapping call returned, never read through a stale translation. */
+static volatile int *tp;
+static atomic_int tstate, tstale, tfault, tspins;
+static sigjmp_buf tjb;
+static void tsegv(int s) {
+    (void)s;
+    atomic_store(&tfault, 1);
+    siglongjmp(tjb, 1);
+}
+static void *toucher(void *x) {
+    (void)x;
+    if (sigsetjmp(tjb, 1)) return NULL;
+    for (;;) {
+        int st = atomic_load(&tstate);
+        int v = *tp;
+        (void)v;
+        atomic_fetch_add(&tspins, 1);
+        if (st) {
+            atomic_store(&tstale, 1);
+            return NULL;
+        }
+    }
+}
+/* 0 ok, else the failing step. `prot`: mprotect(PROT_NONE), else munmap. */
+static int tlb_case(int prot) {
+    int *pg = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pg == MAP_FAILED) return 1;
+    *pg = 1;
+    tp = pg;
+    atomic_store(&tstate, 0);
+    atomic_store(&tstale, 0);
+    atomic_store(&tfault, 0);
+    atomic_store(&tspins, 0);
+    struct sigaction sa = {0}, old;
+    sa.sa_handler = tsegv;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSEGV, &sa, &old)) return 2;
+    pthread_t t;
+    if (pthread_create(&t, NULL, toucher, NULL)) return 3;
+    /* Stay in Ring 3 while the toucher spins (it runs elsewhere). */
+    while (atomic_load(&tspins) < 100000) {
+    }
+    int r = prot ? mprotect(pg, 4096, PROT_NONE) : munmap(pg, 4096);
+    atomic_store(&tstate, 1);
+    if (r) return 4;
+    pthread_join(t, NULL);
+    sigaction(SIGSEGV, &old, NULL);
+    if (prot) munmap(pg, 4096);
+    if (atomic_load(&tstale)) return 5;
+    return atomic_load(&tfault) ? 0 : 6;
 }
 
 static const char *GOLDEN[] = {"usage_usec", "user_usec", "system_usec",
@@ -194,6 +252,15 @@ int main(int argc, char **argv) {
         CHECK(27, billed >= pbusy * 8 / 10);
         if (require) CHECK(27, billed <= pbusy * 12 / 10 + 20000 && billed <= 2 * pwall + 20000);
         if (parallel && sysconf(_SC_NPROCESSORS_ONLN) >= 2) CHECK(28, pwall * 10 < pbusy * 7);
+    }
+
+    /* Needs the toucher to run on another CPU while main spins in Ring 3
+     * (no sibling time slicing in Ring 3 without THREAD-SMP leases). */
+    if (parallel && sysconf(_SC_NPROCESSORS_ONLN) >= 2) {
+        int um = tlb_case(0), mp = tlb_case(1);
+        printf("cgroup_golden: tlb munmap=%d mprotect=%d\n", um, mp);
+        CHECK(29, um == 0);
+        CHECK(30, mp == 0);
     }
 
     /* cpu.weight */

@@ -23,6 +23,9 @@ jcode-bench = []
 syscall-trace = []
 uaccess-ledger = ["hal/uaccess-ledger"]
 workload-bench = []
+# THREAD-SMP thread leases (docs/THREAD-SMP.md step 3), opt-in until lease
+# teardown (step 4) lands.
+thread-leases = []
 stack-guard-test = ["hal/stack-guard-test"]
 nmi-user-test = ["hal/nmi-user-test"]
 kpti-fatal-test = ["hal/kpti-fatal-test"]
