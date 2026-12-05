@@ -1,6 +1,11 @@
 //! The kernel spinlock. Shared verbatim with `crates/modelcheck` (Loom), so
 //! everything it touches goes through `super::sync`.
 
+/// Lock-word protocol, Verus-verified (root `crates/hal/verus/spinlock_plan.rs`).
+#[path = "spinlock_plan.rs"]
+pub mod plan;
+use plan::{ACQUIRE_EXPECT, ACQUIRE_NEW, INIT_VALUE, RELEASE_VALUE};
+
 use super::sync::{
     AtomicBool, LockCell, Ordering, contended_spin, lock_cost, shim_const_fn, spin_loop,
 };
@@ -46,7 +51,7 @@ impl<T> SpinLock<T> {
     shim_const_fn! {
     pub fn new(data: T) -> Self {
         Self {
-            locked: AtomicBool::new(false),
+            locked: AtomicBool::new(INIT_VALUE),
             data: LockCell::new(data),
         }
     }
@@ -56,7 +61,12 @@ impl<T> SpinLock<T> {
         let mut spins: u32 = 0;
         while self
             .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange_weak(
+                ACQUIRE_EXPECT,
+                ACQUIRE_NEW,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
             .is_err()
         {
             spin_loop();
@@ -76,7 +86,12 @@ impl<T> SpinLock<T> {
     /// Acquire without spinning; `None` if held.
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         self.locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(
+                ACQUIRE_EXPECT,
+                ACQUIRE_NEW,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
             .ok()
             .map(|_| SpinLockGuard { lock: self })
     }
@@ -103,7 +118,7 @@ impl<T> core::ops::DerefMut for SpinLockGuard<'_, T> {
 
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
-        self.lock.locked.store(false, Ordering::Release);
+        self.lock.locked.store(RELEASE_VALUE, Ordering::Release);
     }
 }
 
@@ -112,7 +127,7 @@ impl<T> SpinLockGuard<'_, T> {
     /// able to interrupt with work), then reacquire it. The guarded data may
     /// have changed when this returns.
     pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
-        self.lock.locked.store(false, Ordering::Release);
+        self.lock.locked.store(RELEASE_VALUE, Ordering::Release);
         let r = f();
         // Reacquire through `lock` (answers pending TLB shootdowns while
         // spinning) and keep this guard as the sole owner.

@@ -55,6 +55,10 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/spinlock_plan.rs|crates/hal/src/spinlock_plan.rs|pub const RELEASE_VALUE: bool = false;|pub const RELEASE_VALUE: bool = true;|SpinLock drop leaves the word locked (lost unlock)"
+  "crates/hal/verus/spinlock_plan.rs|crates/hal/src/spinlock_plan.rs|pub const ACQUIRE_EXPECT: bool = false;|pub const ACQUIRE_EXPECT: bool = true;|SpinLock acquire succeeds while held (two holders)"
+  "crates/hal/verus/spinlock_plan.rs|crates/hal/src/spinlock_plan.rs|pub const INIT_VALUE: bool = false;|pub const INIT_VALUE: bool = true;|SpinLock starts locked with no holder"
+  "crates/hal/verus/spinlock_plan.rs|crates/hal/src/spinlock_plan.rs|Step::Drop(t) => s.pc.dom().contains(t) \&\& s.pc[t] == Pc::Held,|Step::Drop(t) => s.pc.dom().contains(t),|SpinLock released by a thread that does not hold it"
   "crates/hal/verus/irte_plan.rs|crates/hal/src/irte_plan.rs|DEVICE_IRQ_VECTOR: u8 = 0xF3|DEVICE_IRQ_VECTOR: u8 = 0xF4|device grants may name the reschedule IPI"
   "crates/hal/verus/irte_plan.rs|crates/hal/src/irte_plan.rs|(sid as u64) \| (1 << 18)|(sid as u64) \| (1 << 19)|VT-d IRTE without source-id validation (SVT)"
   "crates/hal/verus/irte_plan.rs|crates/hal/src/irte_plan.rs|            if inv_done {|            if true {|IRTE reusable before the interrupt-entry-cache invalidation completes"
