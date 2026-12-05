@@ -2042,7 +2042,7 @@ impl ProcessContext {
             // written; the control-plane quota is the parent's memory.max,
             // so the effective limit is the minimum of the two.
             let d = hal::mm::current_domain();
-            MEMCG_TENANT_MAX[d as usize].store(frames, core::sync::atomic::Ordering::Relaxed);
+            memcg_slot(&MEMCG_TENANT_MAX, d as usize).store(frames, core::sync::atomic::Ordering::Relaxed);
             apply_memcg_limit(d);
             return offset.checked_add(src.len()).ok_or(-EINVAL);
         }
@@ -7088,12 +7088,23 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
 
 /// cgroup v2 `memory.events` `oom_kill` per charge domain (tenant):
 /// tasks killed at that tenant's `memory.max`.
+/// Per-domain memcg counter slot. `hal::mm` keeps domain ids below
+/// `CHARGE_DOMAINS`; an out-of-range id (never produced) lands in a sink
+/// instead of panicking on a syscall path.
+fn memcg_slot(
+    a: &'static [core::sync::atomic::AtomicU64; hal::mm::CHARGE_DOMAINS],
+    d: usize,
+) -> &'static core::sync::atomic::AtomicU64 {
+    static SINK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    a.get(d).unwrap_or(&SINK)
+}
+
 pub(crate) static MEMCG_OOM_KILLS: [core::sync::atomic::AtomicU64; hal::mm::CHARGE_DOMAINS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; hal::mm::CHARGE_DOMAINS];
 
 /// The calling task's tenant `oom_kill` count.
 pub(crate) fn memcg_oom_kills() -> u64 {
-    MEMCG_OOM_KILLS[hal::mm::current_domain() as usize].load(core::sync::atomic::Ordering::Relaxed)
+    memcg_slot(&MEMCG_OOM_KILLS, hal::mm::current_domain() as usize).load(core::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) const MEMORY_MAX_PATH: &str = "/sys/fs/cgroup/memory.max";
@@ -7218,9 +7229,9 @@ fn apply_memcg_limit(d: u8) {
     let d = d as usize;
     hal::mm::set_domain_limit(
         d as u8,
-        MEMCG_TENANT_MAX[d]
+        memcg_slot(&MEMCG_TENANT_MAX, d)
             .load(Relaxed)
-            .min(MEMCG_CEILING[d].load(Relaxed)),
+            .min(memcg_slot(&MEMCG_CEILING, d).load(Relaxed)),
     );
 }
 
@@ -7231,7 +7242,7 @@ pub(crate) fn memcg_stats() -> (u64, u64) {
 
 /// The calling tenant's own `memory.max` (frames) as last written.
 pub(crate) fn memcg_tenant_max() -> u64 {
-    MEMCG_TENANT_MAX[hal::mm::current_domain() as usize].load(core::sync::atomic::Ordering::Relaxed)
+    memcg_slot(&MEMCG_TENANT_MAX, hal::mm::current_domain() as usize).load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Control plane, at tenant launch: set the memory quota (frames,
@@ -7247,8 +7258,8 @@ pub fn set_memcg_quota_for(d: u8, frames: u64) {
     if d == 0 || d as usize >= hal::mm::CHARGE_DOMAINS {
         return;
     }
-    MEMCG_CEILING[d as usize].store(frames, Relaxed);
-    MEMCG_TENANT_MAX[d as usize].store(u64::MAX, Relaxed);
+    memcg_slot(&MEMCG_CEILING, d as usize).store(frames, Relaxed);
+    memcg_slot(&MEMCG_TENANT_MAX, d as usize).store(u64::MAX, Relaxed);
     apply_memcg_limit(d);
 }
 
@@ -8447,7 +8458,7 @@ fn memcg_oom_kill_current() -> bool {
             .swap(false, core::sync::atomic::Ordering::Relaxed)
     });
     if oom {
-        MEMCG_OOM_KILLS[hal::mm::current_domain() as usize]
+        memcg_slot(&MEMCG_OOM_KILLS, hal::mm::current_domain() as usize)
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         hal::kprintln!("[memcg] memory.max reached: OOM kill (SIGKILL)");
     }
