@@ -50,6 +50,7 @@ GATES=(
   "run-qemu|std|scripts/run-qemu.sh|all (also runs check-kernel-softfloat)"
   "run-qemu-smp4-loop|std|scripts/run-qemu-smp4-loop.sh 5|smp"
   "run-qemu-smp4-entry|std|scripts/run-qemu-smp4-entry.sh|tlb-kpti"
+  "run-qemu-smp192|std|scripts/run-qemu-smp192.sh|smp kstack"
   "run-qemu-rustc-smp4|std|scripts/run-qemu-rustc-smp4.sh|perf"
   "run-qemu-net|std|scripts/run-qemu-net.sh|net"
   "run-qemu-net-iommu|std|scripts/run-qemu-net-iommu.sh|iommu-dma"

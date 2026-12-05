@@ -92,7 +92,7 @@ qemu-system-x86_64 \
   "${CPU_ARGS[@]}" \
   "${IOMMU_ARGS[@]}" \
   -smp "${SMP:-2}" \
-  -m 256M \
+  -m "${MEM:-256M}" \
   -nographic \
   -serial stdio \
   -monitor none \
