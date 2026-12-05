@@ -174,24 +174,27 @@ mod kani_proofs {
         kani::assume(p != q);
         let ops: [(bool, bool, u8, u8); 3] = kani::any();
         let mut m = SigMail::new();
-        let mut twin = SigMail::new();
         let mut want_sigs = 0u64;
         let mut want_unpark: Vec<(u64, u64)> = Vec::new();
+        let mut q_sigs = 0u64;
+        let mut q_unpark: Vec<(u64, u64)> = Vec::new();
         let mut i = 0;
         while i < ops.len() {
             let (to_p, sig, a, b) = ops[i];
             let pid = if to_p { p } else { q };
             if sig {
                 m.post_signal(pid, 1u64 << (a % 64));
-                twin.post_signal(pid, 1u64 << (a % 64));
                 if to_p {
                     want_sigs |= 1u64 << (a % 64);
+                } else {
+                    q_sigs |= 1u64 << (a % 64);
                 }
             } else {
                 m.post_unpark(pid, a as u64, b as u64);
-                twin.post_unpark(pid, a as u64, b as u64);
                 if to_p {
                     want_unpark.push((a as u64, b as u64));
+                } else {
+                    q_unpark.push((a as u64, b as u64));
                 }
             }
             i += 1;
@@ -201,9 +204,8 @@ mod kani_proofs {
         assert!(same_unparks(&got.unpark, &want_unpark));
         // The other pid (another tenant's process) is untouched.
         let other = m.take(q);
-        let other_twin = twin.take(q);
-        assert!(other.sigs == other_twin.sigs);
-        assert!(same_unparks(&other.unpark, &other_twin.unpark));
+        assert!(other.sigs == q_sigs);
+        assert!(same_unparks(&other.unpark, &q_unpark));
         assert!(m.queued() == 0);
     }
 }
