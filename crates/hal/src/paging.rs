@@ -4224,6 +4224,9 @@ mod tests {
 #[cfg(kani)]
 #[path = "paging_cost_proofs.rs"]
 mod paging_cost_proofs;
+#[cfg(kani)]
+#[path = "kstack_guard_proofs.rs"]
+mod kstack_guard_proofs;
 
 #[cfg(kani)]
 #[path = "fork_cost_proofs.rs"]
