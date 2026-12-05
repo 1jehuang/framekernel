@@ -163,7 +163,15 @@ and each one stays green on its own:
    lines are merged faults the owner resolves (also seen with fault_merges=3
    in a passing run). A merged fault is also noted as rewound, so the thread
    is not leased again before its owner resolves it.
-   Leases stay off by default until the reclaim handshake is model-checked.
+   The reclaim handshake itself lives in `kernel/src/lease_handshake.rs`
+   and is model-checked by `modelcheck::kernel_lease` (Shuttle PCT and
+   random). Properties: no CPU is on a root after its reclaimer starts
+   freeing it, no image is lost, no deadlock. Four mutants fail (left before
+   leaving the root, blocking `SCHED` in the hand-back, reclaim without
+   waiting, publishing after the dock is released). The model has one
+   lessee and one reclaimer.
+   Leases are still off by default (feature `thread-leases`) until the
+   coordinator flips them.
    `CLOCK_THREAD_CPUTIME_ID` still reads the process clock.
 5. Satellite syscalls and faults in place: the satellite attaches to the
    process's shared dock (step 2) and runs `handle_syscall` / `resolve_fault`

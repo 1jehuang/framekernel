@@ -16,6 +16,9 @@
 #                    note_cr3): rootset stays sound (no violation)
 #   kernel_objledger kernel/src/obj_ledger.rs ObjLedger CAS: no charge past max,
 #                    no lost update (load/store mutant caught)
+#   kernel_lease     kernel/src/lease_handshake.rs THREAD-SMP reclaim
+#                    WANT/SLOT/HELD: no CPU on a root once it is freed, no
+#                    lost image, no deadlock (4 mutants caught)
 #   shuttle_cow_timeout CoW break after an unacknowledged shootdown
 #                    (tlb::stale_possible re-flush); mutation loses writes
 #

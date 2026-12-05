@@ -16,6 +16,7 @@ pub mod cpu_acct;
 pub mod kernel_freeze;
 pub mod kernel_futex;
 pub mod kernel_idle_kick;
+pub mod kernel_lease;
 pub mod kernel_objledger;
 pub mod kernel_poll_keyed;
 pub mod kernel_runq;

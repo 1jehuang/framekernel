@@ -19,14 +19,18 @@
 //! the images (put back by freeze, dropped by exit/exec/kill).
 
 use super::*;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
+use crate::lease_handshake::{Lease, Merge};
+use core::sync::atomic::{AtomicBool, AtomicUsize};
 
 /// Leasing is on (test/bench opt-in until the full rustc gate passes).
 pub(crate) static ENABLED: AtomicBool = AtomicBool::new(cfg!(feature = "thread-leases"));
 
 const NCPU: usize = crate::runq::NCPU;
-/// Per CPU: pid of the leased thread (0: none) and its tid.
-static PID: [AtomicI64; NCPU] = [const { AtomicI64::new(0) }; NCPU];
+/// Per CPU: the reclaim handshake (`crate::lease_handshake`, model-checked
+/// by `modelcheck::kernel_lease`): leased pid (0: none), the root this CPU
+/// may still be on and its pid, and the reclaimer's `want` flag.
+static LEASE: [Lease; NCPU] = [const { Lease::new() }; NCPU];
+/// Per CPU: tid of the leased thread (published by the lease pid).
 static TID: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 /// Per CPU: the owner wants the lease back at the next tick (a signal).
 static RECALL: [AtomicBool; NCPU] = [const { AtomicBool::new(false) }; NCPU];
@@ -34,13 +38,6 @@ static RECALL: [AtomicBool; NCPU] = [const { AtomicBool::new(false) }; NCPU];
 static MERGED_IN_TRAP: [AtomicBool; NCPU] = [const { AtomicBool::new(false) }; NCPU];
 /// Per CPU: the leased process's `CLOCK_MONOTONIC` lag (frozen time).
 static MONO_LAG: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
-/// Per CPU: `(pml4, pid)` of the lease whose root this CPU may still be
-/// on. Set by `take` (under the owner's dock, after its `SCHED` section),
-/// cleared by `left` once the CPU is back on the kernel root.
-static HELD: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
-static HELD_PID: [AtomicI64; NCPU] = [const { AtomicI64::new(0) }; NCPU];
-/// Per CPU: a `reclaim` waits for this lease: hand the image to `SLOT`.
-static WANT: [AtomicBool; NCPU] = [const { AtomicBool::new(false) }; NCPU];
 /// A handed-back lease image for `reclaim`.
 #[derive(Clone, Copy)]
 pub(super) struct Handback {
@@ -71,7 +68,7 @@ pub(crate) static MERGED_FAULT: AtomicU64 = AtomicU64::new(0);
 /// True if CPU `cpu` runs a leased thread.
 #[inline]
 pub(crate) fn active(cpu: usize) -> bool {
-    PID[cpu].load(Ordering::Acquire) != 0
+    LEASE[cpu].leased() != 0
 }
 
 /// Ask CPU `cpu` (leasing a thread of the caller's process) to hand it back.
@@ -143,10 +140,8 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         // After the `SCHED` section: a `reclaim` (which holds `SCHED`)
         // never waits on a CPU still blocked on it here. Still under the
         // dock, so the process cannot be torn down before this is visible.
-        HELD_PID[cpu].store(pid, Ordering::Relaxed);
-        HELD[cpu].store(pml4, Ordering::Release);
         TID[cpu].store(tid, Ordering::Relaxed);
-        PID[cpu].store(pid, Ordering::Release);
+        LEASE[cpu].publish(pid as u64, pml4);
         TAKEN.fetch_add(1, Ordering::Relaxed);
         return Some((regs, pml4));
     }
@@ -163,7 +158,7 @@ fn merge(cpu: usize, regs: UserRegs) -> bool {
 /// so a `reclaim` (which holds `SCHED` and maybe the owner's dock) is
 /// always answered through `SLOT` instead of waiting on those locks.
 fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
-    let pid = PID[cpu].load(Ordering::Acquire);
+    let pid = LEASE[cpu].leased() as i64;
     if pid == 0 {
         return false;
     }
@@ -177,19 +172,12 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
             core::hint::spin_loop();
         }
     }
-    let done = |cpu: usize| PID[cpu].store(0, Ordering::Release);
-    loop {
-        if WANT[cpu].load(Ordering::Acquire) {
-            *SLOT[cpu].lock() = Some(Handback {
-                pid,
-                tid,
-                regs,
-                sig,
-            });
-            done(cpu);
-            return true;
-        }
-        let owner = if let Some(mut s) = SCHED.try_lock() {
+    // The ordinary hand-back under the owner's locks (`try_lock` only).
+    let locked = || -> bool {
+        let owner = {
+            let Some(mut s) = SCHED.try_lock() else {
+                return false;
+            };
             // The session root runs on the BSP without a `running` entry
             // until it first switches (as in `take`).
             let owner = s
@@ -209,28 +197,40 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
                 if parked && s.rq.is_blocked((pid, 0)) {
                     s.rq.enqueue((pid, 0));
                 }
-                done(cpu);
                 return true;
             }
             owner
-        } else {
-            None
         };
-        if let Some(c) = owner {
-            // Lock order: dock, then SCHED (both `try_lock`: never wait).
-            if let Some(mut g) = crate::linux_abi::dock::current(c).try_lock() {
-                if let Some(mut s) = SCHED.try_lock() {
-                    if let Some(p) = g.as_mut().filter(|p| p.pid == pid) {
-                        put_back(p, tid, regs, sig);
-                    } else if let Some(p) = s.parked.get_mut(&pid) {
-                        put_back(&mut p.proc, tid, regs, sig);
-                    }
-                    s.rq.release_on(cpu, now_ns());
-                    s.rq.remove((pid, tid));
-                    done(cpu);
-                    return true;
-                }
-            }
+        let Some(c) = owner else { return false };
+        // Lock order: dock, then SCHED (both `try_lock`: never wait).
+        let Some(mut g) = crate::linux_abi::dock::current(c).try_lock() else {
+            return false;
+        };
+        let Some(mut s) = SCHED.try_lock() else {
+            return false;
+        };
+        if let Some(p) = g.as_mut().filter(|p| p.pid == pid) {
+            put_back(p, tid, regs, sig);
+        } else if let Some(p) = s.parked.get_mut(&pid) {
+            put_back(&mut p.proc, tid, regs, sig);
+        }
+        s.rq.release_on(cpu, now_ns());
+        s.rq.remove((pid, tid));
+        true
+    };
+    loop {
+        // A reclaim waiting on this CPU gets the image through `SLOT`.
+        let deposit = || {
+            *SLOT[cpu].lock() = Some(Handback {
+                pid,
+                tid,
+                regs,
+                sig,
+            })
+        };
+        match LEASE[cpu].merge_step(deposit, &locked) {
+            Merge::Retry => {}
+            _ => return true,
         }
         // IF may be clear (trap path): answer shootdowns while waiting.
         hal::tlb::service_pending();
@@ -240,7 +240,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
 
 /// This CPU is back on the kernel root after a lease (`ap_dispatch`).
 pub(super) fn left(cpu: usize) {
-    HELD[cpu].store(0, Ordering::Release);
+    LEASE[cpu].left();
 }
 
 /// Take every lease of `pid` in address space `pml4` back from the CPUs
@@ -255,12 +255,8 @@ pub(super) fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
     let me = hal::percpu::cpu_id();
     let mut mine = [false; NCPU];
     for c in 0..NCPU {
-        if c != me
-            && HELD[c].load(Ordering::Acquire) == pml4
-            && HELD_PID[c].load(Ordering::Relaxed) == pid
-        {
+        if c != me && LEASE[c].request(pml4, pid as u64) {
             mine[c] = true;
-            WANT[c].store(true, Ordering::Release);
             RECALL[c].store(true, Ordering::Release);
             kick_cpu(c);
         }
@@ -268,13 +264,13 @@ pub(super) fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
     for c in (0..NCPU).filter(|&c| mine[c]) {
         let t0 = now_ns();
         let mut warned = false;
-        while HELD[c].load(Ordering::Acquire) == pml4 {
+        while !LEASE[c].settled(pml4) {
             if !warned && now_ns().saturating_sub(t0) > 500_000_000 {
                 warned = true;
                 hal::kprintln!(
                     "[lease] reclaim stuck: me={me} cpu={c} pid={pid} lease_pid={} want={} recall={} slot={}",
-                    PID[c].load(Ordering::Relaxed),
-                    WANT[c].load(Ordering::Relaxed),
+                    LEASE[c].leased(),
+                    LEASE[c].want.load(Ordering::Relaxed),
                     RECALL[c].load(Ordering::Relaxed),
                     SLOT[c].lock().is_some()
                 );
@@ -282,7 +278,7 @@ pub(super) fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
             hal::tlb::service_pending();
             core::hint::spin_loop();
         }
-        WANT[c].store(false, Ordering::Release);
+        LEASE[c].finish();
         if let Some(h) = SLOT[c].lock().take() {
             let key = (h.pid, h.tid);
             if s.rq.is_running(key) {
@@ -337,7 +333,7 @@ pub(crate) fn syscall_entry(nr: u64) -> Option<SyscallAction> {
     regs.rcx -= 2;
     regs.rax = nr;
     note_rewound(
-        PID[cpu].load(Ordering::Acquire),
+        LEASE[cpu].leased() as i64,
         TID[cpu].load(Ordering::Relaxed),
         regs.rcx,
     );
@@ -376,7 +372,7 @@ pub(super) fn tick(regs: &UserRegs) -> Option<Option<(UserRegs, u64)>> {
 /// with the process context). True if this CPU was leasing.
 pub(crate) fn fault(regs: &UserRegs) -> bool {
     let cpu = hal::percpu::cpu_id();
-    let pid = PID[cpu].load(Ordering::Acquire);
+    let pid = LEASE[cpu].leased() as i64;
     if pid != 0 {
         // Like a rewound syscall: only the owner can resolve it, so do not
         // lease the thread again (it would fault again) until it has.
@@ -454,7 +450,7 @@ fn in_place(cpu: usize, nr: u64) -> Option<SyscallAction> {
         crate::clock::Base::Cpu => {
             let mut s = SCHED.try_lock()?;
             s.rq.charge(now_ns());
-            s.rq.pid_cpu_ns(PID[cpu].load(Ordering::Acquire))
+            s.rq.pid_cpu_ns(LEASE[cpu].leased() as i64)
         }
     };
     if hal::uaccess::copy_to_user(tp, &crate::clock::timespec(ns)).is_err() {
@@ -517,7 +513,7 @@ fn sigprocmask(cpu: usize) -> Option<SyscallAction> {
     } else {
         None
     };
-    let pid = PID[cpu].load(Ordering::Acquire);
+    let pid = LEASE[cpu].leased() as i64;
     let Some(mut g) =
         crate::linux_abi::dock::current(OWNER[cpu].load(Ordering::Relaxed)).try_lock()
     else {

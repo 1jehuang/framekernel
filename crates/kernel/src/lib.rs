@@ -21,6 +21,16 @@ pub mod futex;
 pub(crate) mod image_parse;
 pub mod inet;
 pub mod lazyfs;
+pub mod lease_handshake;
+/// Atomics of model-checked pure modules (`lease_handshake`): `core` here;
+/// `crates/modelcheck` path-includes the same files against Shuttle's.
+mod sync {
+    pub use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    macro_rules! shim_const_fn {
+        ($(#[$m:meta])* $v:vis fn $($rest:tt)*) => { $(#[$m])* $v const fn $($rest)* };
+    }
+    pub(crate) use shim_const_fn;
+}
 pub mod link_charge;
 mod linux_abi;
 pub mod mount_path;
