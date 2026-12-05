@@ -2380,14 +2380,63 @@ pub(super) fn shm_zap(
     lo: u64,
     hi: u64,
 ) -> bool {
+    // Two-phase (K-b3), all-or-nothing under a page-table frame shortage:
+    // phase A (`try_prepare_unmap`) makes every mapper's tables private
+    // without any user-visible change; only if it succeeded everywhere does
+    // phase B unmap, which then needs no frame (Kani cost proofs) unless a
+    // fork re-shared a path in between, in which case A runs again.
+    for _ in 0..SHM_ZAP_ROUNDS {
+        if !shm_prepare_zap(cur, obj, lo, hi) {
+            // Nothing unmapped anywhere: the caller reports ENOMEM / keeps
+            // the pages.
+            return false;
+        }
+        let failed = core::cell::Cell::new(false);
+        shm_each_mapper(cur, obj, |v: &Vma| {
+            if let Some((va, n)) = shm_span(v, lo, hi) {
+                if paging::try_unmap_owned_range(va, n, mm::dealloc_frame).is_err() {
+                    failed.set(true);
+                }
+            }
+        });
+        if !failed.get() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Phase A of `shm_zap` alone: make the page tables over `[lo, hi)` of
+/// every mapper of `obj` private. No user-visible change; `false` if a
+/// table frame could not be had (then nothing should be changed either).
+pub(super) fn shm_prepare_zap(
+    cur: &ProcessContext,
+    obj: &alloc::sync::Arc<super::shm_anon::ShmObject>,
+    lo: u64,
+    hi: u64,
+) -> bool {
     let failed = core::cell::Cell::new(false);
-    let zap = |v: &Vma| {
+    shm_each_mapper(cur, obj, |v: &Vma| {
         if let Some((va, n)) = shm_span(v, lo, hi) {
-            if paging::try_unmap_owned_range(va, n, mm::dealloc_frame).is_err() {
+            if paging::try_prepare_unmap(va, n).is_err() {
                 failed.set(true);
             }
         }
-    };
+    });
+    !failed.get()
+}
+
+/// Rounds of phase A + B before `shm_zap` gives up (each B failure means a
+/// concurrent fork re-shared a mapper's tables after its phase A).
+const SHM_ZAP_ROUNDS: usize = 4;
+
+/// Run `zap` on every VMA mapping `obj`, in the address space of every task
+/// that maps it (`cur`, parked and running on other CPUs), each space once.
+fn shm_each_mapper(
+    cur: &ProcessContext,
+    obj: &alloc::sync::Arc<super::shm_anon::ShmObject>,
+    zap: impl Fn(&Vma),
+) {
     let mut seen: Vec<u64> = Vec::new();
     let s = SCHED.lock();
     let procs = core::iter::once(cur).chain(s.parked.values().map(|p| &p.proc));
@@ -2395,7 +2444,7 @@ pub(super) fn shm_zap(
         procs.map(|p| (p.task.pml4, &**p.mm_arc())),
         obj,
         &mut seen,
-        zap,
+        &zap,
     );
     // Mappers current on other CPUs (SMP) are neither `cur` nor parked:
     // missing them left their stale frame mapped (a lost shared write and
@@ -2455,7 +2504,6 @@ pub(super) fn shm_zap(
         }
         s = SCHED.lock();
     }
-    !failed.get()
 }
 
 /// A shrinking truncate of a file with shared mappings (Linux

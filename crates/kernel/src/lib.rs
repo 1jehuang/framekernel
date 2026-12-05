@@ -1728,6 +1728,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         // intact; then the retry succeeds and unmaps.
         let pml4_fork2 = hal::paging::clone_user_pml4(pml4_a).expect("K-b3: second fork");
         hal::paging::switch_pml4(pml4_fork2);
+        // Phase A under OOM fails cleanly too, and changes nothing.
+        hal::paging::inject_pt_alloc_failures(64);
+        assert_eq!(hal::paging::try_prepare_unmap(test_va, 1), Err(-12), "K-b3: phase A OOM");
         hal::paging::inject_pt_alloc_failures(64);
         let r = hal::paging::try_unmap_owned_range(test_va, 1, |_| {});
         hal::paging::inject_pt_alloc_failures(0);
@@ -1738,8 +1741,15 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         let r =
             hal::paging::try_protect_range(test_va, 1, hal::paging::PageFlags::USER_RO, |_, _| {});
         assert!(r.is_ok(), "K-b3: protect after injection cleared");
-        hal::paging::try_unmap_owned_range(test_va, 1, hal::mm::dealloc_frame)
-            .expect("K-b3: munmap retry");
+        // Two-phase: after phase A, phase B needs no frame even under OOM.
+        // Fork again first so the path is shared once more.
+        let pml4_fork3 = hal::paging::clone_user_pml4(pml4_fork2).expect("K-b3: third fork");
+        hal::paging::try_prepare_unmap(test_va, 1).expect("K-b3: phase A");
+        hal::paging::inject_pt_alloc_failures(64);
+        let b = hal::paging::try_unmap_owned_range(test_va, 1, hal::mm::dealloc_frame);
+        hal::paging::inject_pt_alloc_failures(0);
+        assert_eq!(b, Ok(()), "K-b3: phase B allocated after phase A");
+        let _ = hal::paging::destroy_user_pml4(pml4_fork3);
         assert_eq!(
             hal::paging::translate(test_va),
             None,
@@ -1806,8 +1816,52 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             let _ = hal::paging::destroy_user_pml4(sibling);
             drop(p);
             let _ = hal::paging::destroy_user_pml4(space);
+
+            // Two-phase shm zap: ftruncate of a MAP_SHARED file whose
+            // mapping sits in fork-shared page tables fails with ENOMEM
+            // under a table-frame shortage and changes nothing (file length,
+            // mapping); the retry truncates and drops the page.
+            let sys6 = |p: &mut linux_abi::ProcessContext, nr, a1, a2, a3, a4, a5, a6| {
+                match p.dispatch(SyscallArgs { nr, a1, a2, a3, a4, a5, a6 }) {
+                    SyscallAction::Return(v) => v,
+                    _ => panic!("K-b3: unexpected syscall action"),
+                }
+            };
+            let space = hal::paging::create_user_pml4().expect("K-b3: pml4");
+            hal::paging::switch_pml4(space);
+            let mut fvfs = vfs::CowVfs::new(64 * 1024);
+            fvfs.write_file("/", "f", &[7u8; 8192]).expect("K-b3: file");
+            let mut q = linux_abi::ProcessContext::new(78, fvfs);
+            let sva = sys(&mut q, 9, 0, 0x1000, 3, 0x22) as u64;
+            let f = hal::mm::alloc_frame_charged().ok().expect("K-b3: frame");
+            hal::paging::map_4k(sva, f, hal::paging::PageFlags::USER_RW).expect("K-b3: map");
+            hal::uaccess::copy_to_user(sva, b"/f\0").expect("K-b3: path");
+            let fd = sys(&mut q, 2, sva, 2, 0, 0);
+            assert!(fd >= 0, "K-b3: open {}", fd);
+            // mmap(NULL, 2 pages, RW, MAP_SHARED, fd, 0)
+            let mva = sys6(&mut q, 9, 0, 0x2000, 3, 0x01, fd as u64, 0);
+            assert!(mva > 0, "K-b3: shared mmap {}", mva);
+            let page = mva as u64 + 0x1000;
+            linux_abi::set_current_process(q);
+            assert!(linux_abi::handle_page_fault(page, 6), "K-b3: shm fault");
+            let mut q = linux_abi::take_current_process().expect("K-b3: proc");
+            assert!(hal::paging::translate(page).is_some(), "K-b3: shm page mapped");
+            let sibling = hal::paging::clone_user_pml4(space).expect("K-b3: fork");
+            hal::paging::inject_pt_alloc_failures(64);
+            let r = sys(&mut q, 77, fd as u64, 0, 0, 0);
+            hal::paging::inject_pt_alloc_failures(0);
+            assert_eq!(r, -12, "K-b3: ftruncate under OOM");
+            let len = q.vfs.read_file("/", "f").map(|d| d.len());
+            assert_eq!(len.ok(), Some(8192), "K-b3: ENOMEM truncated the file");
+            assert!(hal::paging::translate(page).is_some(), "K-b3: ENOMEM unmapped");
+            assert_eq!(sys(&mut q, 77, fd as u64, 0, 0, 0), 0, "K-b3: ftruncate retry");
+            assert_eq!(hal::paging::translate(page), None, "K-b3: page past EOF still mapped");
+            hal::paging::switch_pml4(kernel_pml4);
+            let _ = hal::paging::destroy_user_pml4(sibling);
+            drop(q);
+            let _ = hal::paging::destroy_user_pml4(space);
         }
-        kprintln!("[rust-kernel] K-b3 ok: munmap/mprotect ENOMEM leave the VMA list unchanged");
+        kprintln!("[rust-kernel] K-b3 ok: munmap/mprotect/ftruncate ENOMEM leave VMAs, file and mappings unchanged");
 
         hal::paging::switch_pml4(kernel_pml4);
         kprintln!(

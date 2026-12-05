@@ -86,6 +86,20 @@ impl ShmObject {
     /// allocating it on first use (filled by `fill`, else zeroed). A frame
     /// that other objects also hold is mapped read-only, and a `write`
     /// fault copies it first (`Faulted::Copied`).
+    /// Whether `fault(index, .., write)` on a mapping with `writable` would
+    /// copy (`Faulted::Copied`): a write to a frame other objects hold.
+    /// Lets the caller do the fallible part of the zap (page-table unshare)
+    /// before the copy changes the object.
+    pub(crate) fn would_copy(&self, index: u64, writable: bool, write: bool) -> bool {
+        write
+            && writable
+            && self
+                .pages
+                .lock()
+                .get(&index)
+                .is_some_and(|o| held(o.addr()))
+    }
+
     pub(crate) fn fault(
         &self,
         index: u64,

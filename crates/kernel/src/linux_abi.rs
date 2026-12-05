@@ -3542,6 +3542,15 @@ impl ProcessContext {
 
     /// After a truncate of `o`'s file: pages wholly past the new EOF leave
     /// every mapping (later access is SIGBUS), the rest re-read the file.
+    /// Phase A of the truncate's zap (K-b3), before the file changes: the
+    /// page tables of every mapping past the new EOF are made private, so
+    /// the zap after the truncate needs no frame. `false`: no frame, the
+    /// caller fails with ENOMEM and nothing (file, mappings) changed.
+    fn shm_prepare_truncate(&self, o: &Arc<shm_anon::ShmObject>, new_len: usize) -> bool {
+        let first = new_len.div_ceil(PAGE_SIZE as usize) as u64;
+        !o.has_from(first) || tasks::shm_prepare_zap(self, o, first, u64::MAX)
+    }
+
     fn shm_after_truncate(&self, o: &Arc<shm_anon::ShmObject>) {
         let len = o.file_data().map_or(0, |d| d.len());
         let first = len.div_ceil(PAGE_SIZE as usize) as u64;
@@ -3891,6 +3900,9 @@ impl ProcessContext {
         }
         let shm = shm_file::lookup(&self.vfs, &path);
         if let Some(o) = &shm {
+            if !self.shm_prepare_truncate(o, new_len) {
+                return -ENOMEM;
+            }
             o.writeback();
         }
         let r = self
@@ -4507,6 +4519,11 @@ impl ProcessContext {
         }
         // Only the truncated file's own object (K-a: not every mapping).
         let live = shm_file::lookup_path(&self.vfs, &self.cwd, &path);
+        for o in &live {
+            if !self.shm_prepare_truncate(o, new_len) {
+                return -ENOMEM;
+            }
+        }
         for o in &live {
             o.writeback();
         }
@@ -7239,7 +7256,7 @@ fn resolve_fault(
     use crate::stats::Fault;
     // Held for the whole resolve: a CLONE_VM sharer cannot unmap the VMA
     // (and drop its file data) under us. Nothing below re-takes it.
-    let mm = proc.mm();
+    let mut mm = proc.mm();
     let Some(vma) = mm.vmas.find(cr2).or_else(|| {
         // Grow down only within RLIMIT_STACK (capped by the reserved window).
         let lim = proc.rlimits[RLIMIT_STACK]
@@ -7319,6 +7336,17 @@ fn resolve_fault(
         });
         let fill_ref = fill.as_ref().map(|f| f as &dyn Fn(&mm::PhysFrame));
         let (shm, flags) = (shm.clone(), vma.flags);
+        let writable = flags.0 & hal::paging::FLAG_WRITABLE != 0;
+        if shm.would_copy(index, writable, write) {
+            // Two-phase (K-b3): unshare every mapper's page tables over the
+            // page before the copy, so a frame shortage fails the fault
+            // with the object unchanged (coherent), not after the copy.
+            drop(mm);
+            if !tasks::shm_prepare_zap(proc, &shm, index, index + 1) {
+                return (false, Fault::Failed);
+            }
+            mm = proc.mm();
+        }
         let mut r = shm.fault(index, page, flags, fill_ref, write);
         if let Ok(shm_anon::Faulted::Copied) = r {
             // This object now has a private copy: every mapping of the
