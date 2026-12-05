@@ -230,6 +230,11 @@ fn run_build_fixture_in(
     // frame, or the frame would never be freed.
     // A leak is a kernel bug a tenant's syscalls may trigger: report it as a
     // structured failure (non-zero exit), never a panic.
+    let late = linux_abi::OVERSLEEPS.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if late != 0 {
+        kprintln!("[acceptance] FAIL {path}: {late} timed sleepers overslept (BSP timer not re-armed)");
+        hal::exit_qemu(0x11);
+    }
     let mapped = hal::mm::shared_mapped_refs();
     if mapped != 0 {
         kprintln!("[acceptance] FAIL {path}: {mapped} shared-frame refs leaked by teardown");

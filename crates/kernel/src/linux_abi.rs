@@ -1156,30 +1156,61 @@ impl ProcessContext {
             if fd < 0 {
                 continue;
             }
-            let key = match self.fds.get(fd as usize).and_then(Option::as_ref)? {
-                FdEntry::PipeRead(p) => p.key(),
-                FdEntry::PipeWrite(p) => p.key(),
-                FdEntry::EventFd(e) => e.key(),
-                // socketpair ends: their own inbox (data, EOF) and the
-                // peer's (room, peer gone). Named AF_UNIX sockets also
-                // change on connect/accept: global key.
-                FdEntry::Local(l) if l.unix.is_none() => {
-                    if let Some(p) = l.peer().upgrade() {
-                        let k = crate::runq::WaitOn::PipeReadable(p.key());
-                        if !keys.contains(&k) {
-                            keys.push(k);
-                        }
-                    }
-                    l.inbox.key()
-                }
-                _ => return None,
-            };
+            self.fd_wait_keys(fd, &mut keys)?;
+        }
+        (!keys.is_empty()).then_some(keys)
+    }
+
+    /// Keyed wait set of an `epoll_wait` on `epfd` that found nothing
+    /// ready: the keys of every registered fd (see [`Self::poll_wait_keys`]).
+    fn epoll_wait_keys(&self, epfd: u64) -> Option<Vec<crate::runq::WaitOn>> {
+        if !self.runnable.is_empty() || !self.futex_parked.is_empty() {
+            return None;
+        }
+        let Some(FdEntry::Epoll(ep)) = self
+            .fds
+            .get(usize::try_from(epfd).ok()?)
+            .and_then(Option::as_ref)
+        else {
+            return None;
+        };
+        let fds: Vec<i32> = ep.lock().iter().map(|i| i.fd).collect();
+        let mut keys = Vec::new();
+        for fd in fds {
+            self.fd_wait_keys(fd, &mut keys)?;
+        }
+        (!keys.is_empty()).then_some(keys)
+    }
+
+    /// Add the readiness keys of `fd` to `keys`; `None` when its readiness
+    /// changes are not keyed (it must wait on the global `IO` key).
+    fn fd_wait_keys(&self, fd: i32, keys: &mut Vec<crate::runq::WaitOn>) -> Option<()> {
+        let mut add = |key: usize| {
             let k = crate::runq::WaitOn::PipeReadable(key);
             if !keys.contains(&k) {
                 keys.push(k);
             }
+        };
+        match self
+            .fds
+            .get(usize::try_from(fd).ok()?)
+            .and_then(Option::as_ref)?
+        {
+            FdEntry::PipeRead(p) => add(p.key()),
+            FdEntry::PipeWrite(p) => add(p.key()),
+            FdEntry::EventFd(e) => add(e.key()),
+            // socketpair ends: their own inbox (data, EOF) and the peer's
+            // (room, peer gone). Named AF_UNIX sockets also change on
+            // connect/accept: global key.
+            FdEntry::Local(l) if l.unix.is_none() => {
+                if let Some(p) = l.peer().upgrade() {
+                    add(p.key());
+                }
+                add(l.inbox.key());
+            }
+            _ => return None,
         }
-        (!keys.is_empty()).then_some(keys)
+        Some(())
     }
 
     /// `select`/`pselect6` readiness scan over `fd_set`s (no blocking here;
@@ -1369,7 +1400,9 @@ impl ProcessContext {
                                 let pk = Arc::as_ptr(&p) as usize;
                                 let pb = boxes
                                     .entry(pk)
-                                    .or_insert_with(|| Arc::new(pipe_wake::PipeCell::new(p.lock().clone())))
+                                    .or_insert_with(|| {
+                                        Arc::new(pipe_wake::PipeCell::new(p.lock().clone()))
+                                    })
                                     .clone();
                                 Arc::downgrade(&pb)
                             }
@@ -6676,8 +6709,8 @@ pub(crate) use inet_sys::external_dns;
 pub(crate) use inet_sys::nic_poll_arms;
 use mount_sys::{SYS_MOUNT, SYS_MOUNT_SETATTR, SYS_OPENAT2, SYS_PIVOT_ROOT, SYS_UMOUNT2};
 pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
+pub use tasks::{OVERSLEEPS, preempt_hook, sched_counters};
 pub(crate) use tasks::{idle_spins, idle_wakes, user_overlap};
-pub use tasks::{preempt_hook, sched_counters};
 
 /// THREAD-SMP thread leases are on (`tasks::lease`).
 pub(crate) fn thread_leases_enabled() -> bool {
@@ -8107,13 +8140,16 @@ fn blocking_epilogue(args: &SyscallArgs, action: SyscallAction) -> SyscallAction
     }
     match tasks::with_session(|p, _| tasks::timed_wait(p, timeout)) {
         Some(Ok(d)) => signal_interrupt(args, d.is_some()).unwrap_or_else(|| {
-            let keyed = if matches!(args.nr, SYS_POLL | SYS_PPOLL) {
-                cur_proc()
+            let keyed = match args.nr {
+                SYS_POLL | SYS_PPOLL => cur_proc()
                     .lock()
                     .as_ref()
-                    .and_then(|p| p.poll_wait_keys(args.a1, args.a2))
-            } else {
-                None
+                    .and_then(|p| p.poll_wait_keys(args.a1, args.a2)),
+                SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => cur_proc()
+                    .lock()
+                    .as_ref()
+                    .and_then(|p| p.epoll_wait_keys(args.a1)),
+                _ => None,
             };
             match keyed {
                 Some(keys) => tasks::block_and_retry(args.nr, &keys, d),

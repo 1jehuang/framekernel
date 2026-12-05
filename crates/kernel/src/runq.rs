@@ -293,6 +293,11 @@ impl RunQueue {
     }
 
     /// Earliest pending deadline (for programming the idle wakeup).
+    /// The earliest timed sleeper and its deadline.
+    pub fn next_deadline_task(&self) -> Option<(u64, TaskKey)> {
+        self.by_deadline.first().copied()
+    }
+
     pub fn next_deadline(&self) -> Option<u64> {
         self.by_deadline.first().map(|&(d, _)| d)
     }

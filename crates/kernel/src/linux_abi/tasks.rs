@@ -682,8 +682,13 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
         // Not tenant CPU usage.
         let t0 = hal::rng::rdtsc();
         s.bsp_idle = Some(deadline);
+        let halt_ns = now_ns();
         s.unlocked(|| {
-            let left = deadline.map(|d| d.saturating_sub(now_ns()));
+            // Backstop: never halt past IDLE_BACKSTOP_NS, so a missed
+            // timer re-arm (an oversleep) is detected and recovered.
+            let left = Some(
+                deadline.map_or(IDLE_BACKSTOP_NS, |d| d.saturating_sub(now_ns()).min(IDLE_BACKSTOP_NS)),
+            );
             // Tickless (K-d): no deadline arms no timer, else a one-shot.
             if left.is_some_and(|l| l <= IDLE_SPIN_NS) || !hal::trap::idle_until_deadline(left) {
                 // IF=0 here: answer AP shootdowns (an exiting AP task's
@@ -696,6 +701,7 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
             }
         });
         s.bsp_idle = None;
+        note_oversleep(s, halt_ns, now_ns());
         crate::stats::idle(hal::rng::rdtsc().wrapping_sub(t0));
     }
 }
@@ -826,6 +832,31 @@ fn kick_bsp_for_deadline(s: &mut Sched, deadline: Option<u64>) {
             // Once per halt: the BSP re-arms on wake and clears this.
             s.bsp_idle = Some(Some(d));
             kick_cpu(0);
+        }
+    }
+}
+
+/// Longest BSP halt: one wake per second on an idle machine.
+const IDLE_BACKSTOP_NS: u64 = 1_000_000_000;
+/// A timed sleeper this late was overslept (the BSP missed a re-arm).
+const OVERSLEEP_NS: u64 = 500_000_000;
+
+/// Timed sleepers woken more than [`OVERSLEEP_NS`] late (a kernel timer
+/// bug; the acceptance runner fails the workload on any).
+pub static OVERSLEEPS: AtomicU64 = AtomicU64::new(0);
+
+/// After a BSP halt from `halt` to `now`: a sleeper whose deadline fell
+/// inside the halt and passed long before the wake was overslept (busy
+/// CPUs running late are not counted, only a halt that missed its timer).
+fn note_oversleep(s: &Sched, halt: u64, now: u64) {
+    if let Some((d, t)) = s.rq.next_deadline_task() {
+        if d >= halt && now > d + OVERSLEEP_NS {
+            OVERSLEEPS.fetch_add(1, Ordering::Relaxed);
+            hal::kprintln!(
+                "[oversleep] task {:?} woke {} ms past its deadline",
+                t,
+                (now - d) / 1_000_000
+            );
         }
     }
 }
