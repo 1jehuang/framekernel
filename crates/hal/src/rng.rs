@@ -104,16 +104,19 @@ pub(crate) trait EntropySource {
 
 /// RDRAND (up to 8 retries, only if supported) mixed with the TSC; falls back
 /// to a TSC hash. Never returns a value RDRAND flagged invalid (CF = 0).
+/// Decisions are the Verus-proved `rng_plan` steps.
 pub(crate) fn mix_entropy<E: EntropySource>(e: &mut E, tsc: u64) -> u64 {
-    if e.has_rdrand() {
-        for _ in 0..8 {
-            let (ok, val) = e.rdrand();
-            if ok {
-                return val ^ tsc.rotate_left(17);
-            }
+    use crate::rng_plan::{accept, fallback, may_rdrand};
+    let supported = e.has_rdrand();
+    let mut tries = 0;
+    while may_rdrand(supported, tries) {
+        tries += 1;
+        let (ok, val) = e.rdrand();
+        if let Some(seed) = accept(ok, val, tsc) {
+            return seed;
         }
     }
-    tsc.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    fallback(tsc)
 }
 
 /// Read 64 bits of hardware entropy from `RDRAND` (with `RDTSC` mixing fallback).

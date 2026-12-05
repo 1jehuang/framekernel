@@ -96,6 +96,7 @@ pub mod proofs;
     allow(dead_code)
 )]
 pub mod rng;
+pub mod rng_plan;
 pub mod rootset_plan;
 pub mod rtc;
 pub mod serial;
