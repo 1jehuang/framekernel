@@ -6397,7 +6397,7 @@ impl ProcessContext {
         if name_ptr != 0 {
             // msg_namelen comes from the header already fetched: re-reading
             // it from user memory was a double fetch (K-b1 ledger, syz).
-            let avail = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
+            let avail = i32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
             if let Err(e) = self.put_sender_avail(name_ptr, msg_ptr + 8, avail, from.as_deref()) {
                 return e;
             }
