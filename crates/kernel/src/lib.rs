@@ -235,6 +235,11 @@ fn run_build_fixture_in(
         kprintln!("[acceptance] FAIL {path}: {late} timed sleepers overslept (BSP timer not re-armed)");
         hal::exit_qemu(0x11);
     }
+    let lost = linux_abi::LOST_WAKES.swap(0, core::sync::atomic::Ordering::Relaxed);
+    if lost != 0 {
+        kprintln!("[acceptance] FAIL {path}: {lost} lost wakeups (all tasks blocked untimed for 5 s)");
+        hal::exit_qemu(0x11);
+    }
     let mapped = hal::mm::shared_mapped_refs();
     if mapped != 0 {
         kprintln!("[acceptance] FAIL {path}: {mapped} shared-frame refs leaked by teardown");

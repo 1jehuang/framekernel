@@ -6709,7 +6709,7 @@ pub(crate) use inet_sys::external_dns;
 pub(crate) use inet_sys::nic_poll_arms;
 use mount_sys::{SYS_MOUNT, SYS_MOUNT_SETATTR, SYS_OPENAT2, SYS_PIVOT_ROOT, SYS_UMOUNT2};
 pub(crate) use tasks::PIDS_AUDIT_MISMATCH;
-pub use tasks::{OVERSLEEPS, preempt_hook, sched_counters};
+pub use tasks::{LOST_WAKES, OVERSLEEPS, preempt_hook, sched_counters};
 pub(crate) use tasks::{idle_spins, idle_wakes, user_overlap};
 
 /// THREAD-SMP thread leases are on (`tasks::lease`).
@@ -7680,6 +7680,7 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     {
         let mut guard = cur_proc().lock();
         let mut proc_level = None;
+        let mut read_keys: Option<Vec<crate::runq::WaitOn>> = None;
         if let Some(proc) = guard.as_mut() {
             const MSG_DONTWAIT: u64 = 0x40;
             let is_read = args.nr == SYS_READ
@@ -7862,6 +7863,14 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                 return SyscallAction::SwitchThread(next.regs);
             }
             proc_level = Some(retry_read);
+            // A lone blocking pipe/socketpair read or pipe write waits on
+            // that fd's keys rather than the global IO key.
+            if retry_read && proc.futex_parked.is_empty() {
+                let mut k = Vec::new();
+                if proc.fd_wait_keys(args.a1 as i32, &mut k).is_some() {
+                    read_keys = Some(k);
+                }
+            }
         }
         drop(guard);
         match proc_level {
@@ -7879,7 +7888,10 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                         );
                     }
                 }
-                return tasks::block_and_retry(args.nr, &[tasks::IO], None);
+                return match &read_keys {
+                    Some(k) => tasks::block_and_retry(args.nr, k, None),
+                    None => tasks::block_and_retry(args.nr, &[tasks::IO], None),
+                };
             }
             Some(false) if args.nr == SYS_SCHED_YIELD => return tasks::yield_process(),
             _ => {}

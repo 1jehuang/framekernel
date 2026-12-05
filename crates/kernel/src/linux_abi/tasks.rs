@@ -655,6 +655,7 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
         drain_pipe_wakes(s);
         let now = now_ns();
         if let Some(k) = s.rq.pick_next_on(cpu, now) {
+            STUCK_SINCE.store(0, Ordering::Relaxed);
             return Some(k.0);
         }
         if cpu != 0 {
@@ -667,6 +668,9 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
             continue;
         }
         let deadline = s.rq.next_deadline();
+        if lost_wake_check(s, deadline, now) {
+            continue;
+        }
         // With interrupt-driven NIC completions, I/O waiters with no timed
         // deadline are not a deadlock: the next frame wakes them.
         if deadline.is_none() && !s.rq.running_elsewhere(cpu) && !hal::trap::net_irq_live() {
@@ -840,6 +844,37 @@ fn kick_bsp_for_deadline(s: &mut Sched, deadline: Option<u64>) {
 
 /// Longest BSP halt: one wake per second on an idle machine.
 const IDLE_BACKSTOP_NS: u64 = 1_000_000_000;
+/// Every task blocked untimed with no CPU running one for this long is a
+/// lost wakeup (or a stalled device): report it, then wake everyone.
+const LOST_WAKE_NS: u64 = 5_000_000_000;
+
+/// Since when the BSP has seen only untimed blockers and idle CPUs (0: not).
+static STUCK_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// Lost-wakeup recoveries (see [`LOST_WAKE_NS`]); acceptance fails on any.
+pub static LOST_WAKES: AtomicU64 = AtomicU64::new(0);
+
+/// Detect and recover a lost wakeup; `true` when it woke everyone.
+fn lost_wake_check(s: &mut Sched, deadline: Option<u64>, now: u64) -> bool {
+    if deadline.is_some() || s.rq.running_elsewhere(0) {
+        STUCK_SINCE.store(0, Ordering::Relaxed);
+        return false;
+    }
+    let since = STUCK_SINCE.load(Ordering::Relaxed);
+    if since == 0 {
+        STUCK_SINCE.store(now.max(1), Ordering::Relaxed);
+        return false;
+    }
+    if now.saturating_sub(since) < LOST_WAKE_NS {
+        return false;
+    }
+    STUCK_SINCE.store(0, Ordering::Relaxed);
+    LOST_WAKES.fetch_add(1, Ordering::Relaxed);
+    let n = s.rq.wake_all();
+    hal::kprintln!("[lost-wake] {n} untimed blockers, no CPU running, for 5 s: woke all");
+    true
+}
+
 /// A timed sleeper this late was overslept (the BSP missed a re-arm).
 const OVERSLEEP_NS: u64 = 500_000_000;
 
