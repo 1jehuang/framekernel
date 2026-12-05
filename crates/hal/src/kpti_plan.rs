@@ -152,16 +152,21 @@ pub fn stack_top_page(top: u64, slot: u64) -> Option<u64> {
 /// `[start, start + bytes)`: `top - slot`, the KPTI slot block sitting in the
 /// stack's last `slot` bytes. `None` for a stack that wraps, is under one
 /// page, does not end on a page boundary, or whose slot block leaves no room
-/// for the interrupt frame in the top page.
+/// for the interrupt frame in the top page, or whose slot block is not a
+/// whole number of 16-byte units holding at least the (kernel, user) CR3 pair.
 ///
 /// Proved (Verus): the value is `end - slot` with `end` page-aligned and at
 /// least a page above `start`, and the interrupt frame below it
 /// (`ENTRY_FRAME_MAX` bytes) stays inside the stack, so `stack_top_page`
-/// of it is the stack's own last page.
+/// of it is the stack's own last page. It is 16-byte aligned, so the CPU's
+/// 64-bit stack switch (`RSP = TSS value & !0xf`, SDM 6.14.2) uses it
+/// unchanged: this is the `TS` base `scripts/verify-entry-asm.py` assumes
+/// (frame at `TS - 40/48`, CR3 pair at `[TS]`, `[TS + 8]`).
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         match r {
             Some(v) => (v as int) + (slot as int) == (start as int) + (bytes as int)
+                && v & 0xf == 0 && slot >= 16
                 && (start as int) + 4096 <= (start as int) + (bytes as int)
                 && aligned((start + bytes) as u64)
                 && (start as int) + (ENTRY_FRAME_MAX as int) <= (v as int),
@@ -169,7 +174,12 @@ pub fn stack_top_page(top: u64, slot: u64) -> Option<u64> {
         },
 ))]
 pub fn tss_slot(start: u64, bytes: u64, slot: u64) -> Option<u64> {
-    if slot > 4096 - ENTRY_FRAME_MAX || bytes < 4096 || start > u64::MAX - bytes {
+    if slot > 4096 - ENTRY_FRAME_MAX
+        || slot < 16
+        || slot & 0xf != 0
+        || bytes < 4096
+        || start > u64::MAX - bytes
+    {
         return None;
     }
     let end = start + bytes;
@@ -179,6 +189,11 @@ pub fn tss_slot(start: u64, bytes: u64, slot: u64) -> Option<u64> {
     }
     if end & OFF != 0 {
         return None;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(end & 0xfff == 0 && slot & 0xf == 0 && slot <= end ==> (end - slot) as u64 & 0xf == 0)
+            by (bit_vector);
     }
     Some(end - slot)
 }

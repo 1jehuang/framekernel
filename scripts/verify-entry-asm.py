@@ -362,6 +362,111 @@ def size_of(op):
     return 8
 
 
+# ---------------------------------------------------------------------------
+# PRIVILEGED AXIOMS: the trusted base of this checker.
+#
+# Unprivileged instruction semantics (mov/push/pop/lea/xchg/cmp/test/jcc/...)
+# are differentially tested against the host CPU by
+# scripts/check-entry-semantics.py. The instructions below cannot run in user
+# mode, so their effect is stated here, once, as the SDM describes it, and the
+# symbolic executor calls only these functions for them. Reviewing this block
+# (plus `xsave_rfbm`, the XSAVE family, owned by guppy) is reviewing the trust.
+#
+#   ax_trap_entry   interrupt/exception delivery on a TSS stack (SDM 6.14.2)
+#   ax_swapgs       GS.base <-> IA32_KERNEL_GS_BASE (SDM SWAPGS)
+#   ax_cr3_write    mov cr3, r64: the new root is the published slot it came
+#                   from (bit 63 no-flush masked by btr is the same root)
+#   ax_cr3_read     mov r64, cr3: reads the active root's value
+#   ax_rdmsr        rdmsr IA32_GS_BASE only: EDX:EAX = active GS.base
+#   ax_exit         iretq/sysretq end the path; the contract (`post`) checks
+#                   the frame/registers they consume (SDM IRET, SYSRET)
+# ---------------------------------------------------------------------------
+KPTI_PLAN_RS = src("crates/hal/src/kpti_plan.rs")
+KPTI_SLOT_BYTES = int(re.search(r"const KPTI_SLOT_BYTES: u64 = (\d+);", TRAP_RS).group(1))
+ENTRY_FRAME_MAX = int(re.search(r"pub const ENTRY_FRAME_MAX: u64 = (\d+);", KPTI_PLAN_RS).group(1))
+IA32_GS_BASE = 0xC0000101
+
+
+def ts_axiom_premises():
+    """Link the TS base to the Verus-proved TSS layout.
+
+    Axiom (SDM 6.14.2): on delivery through a TSS stack the CPU sets
+    RSP = (TSS.RSP0 or IST[n]) & ~0xF and pushes SS, RSP, RFLAGS, CS, RIP
+    [, error code]. The stubs are checked with TS = that TSS value, frame at
+    TS-40 (TS-48), CR3 pair at [TS], [TS+8]. That is exact only if the TSS
+    value is 16-byte aligned and the slot block holds both qwords; the stubs'
+    user-CR3 accesses stay inside the one page KPTI maps only if they are
+    within [TS-ENTRY_FRAME_MAX, TS+KPTI_SLOT_BYTES) (Verus stack_top_page).
+    Returns failures (empty when every premise holds in the source)."""
+    bad = []
+    m = re.search(r"verus_spec\(r =>(.*?)\)\)\]\s*pub fn tss_slot\(", KPTI_PLAN_RS, re.S)
+    ens = re.sub(r"\s+", " ", m.group(1)) if m else ""
+    for need_ in ("v & 0xf == 0", "slot >= 16",
+                  "(v as int) + (slot as int) == (start as int) + (bytes as int)",
+                  "(start as int) + (ENTRY_FRAME_MAX as int) <= (v as int)"):
+        if need_ not in ens:
+            bad.append(f"tss_slot ensures lacks `{need_}`")
+    if "(top as int) + (slot as int) <= (p as int) + 4096" not in re.sub(r"\s+", " ", KPTI_PLAN_RS):
+        bad.append("stack_top_page no longer proves the slot block is in the mapped page")
+    # Every TSS stack write takes a value from the proved plan (`slots.N`,
+    # which come only from tss_slot / ap_stack_slots).
+    writes = re.findall(r"\.(rsp\[0\]|ist\[[^\]]*\])\s*=\s*([^;]*);", TRAP_RS)
+    if len(writes) < 6:
+        bad.append(f"expected >= 6 TSS stack writes in trap.rs, found {len(writes)}")
+    for f, v in writes:
+        if not re.fullmatch(r"slots\.[012]", v.strip()):
+            bad.append(f"TSS {f} = {v.strip()} is not a proved slot")
+    for n in re.findall(r"(?:tss_slot|ap_stack_slots)\([^;]*?,\s*(\w+),?\s*\)", TRAP_RS, re.S):
+        if n != "KPTI_SLOT_BYTES":
+            bad.append(f"TSS slot computed with slot size {n}, not KPTI_SLOT_BYTES")
+    if KPTI_SLOT_BYTES < 16 or KPTI_SLOT_BYTES % 16:
+        bad.append(f"KPTI_SLOT_BYTES={KPTI_SLOT_BYTES} cannot hold the CR3 pair 16-aligned")
+    return bad
+
+
+def ts_span(st, b, off):
+    """Offset range [lo, hi] from TS of `b + off` (`and rsp` re-alignment
+    bases sit up to align-1 below their parent)."""
+    lo = hi = off
+    while b in st.rel:
+        par, up = st.rel[b]
+        lo += up - (st.align.get(b, 1) - 1)
+        hi += up
+        b = par
+    return lo, hi
+
+
+def ax_trap_entry(st, frame_off):
+    """Hardware frame pushed below the proved TSS value TS (premises above)."""
+    st.r["rsp"] = P("TS", frame_off)
+    st.align = {"TS": 16}
+
+
+def ax_swapgs(st):
+    st.gs, st.kgs = st.kgs, st.gs
+    st.swaps += 1
+
+
+def ax_cr3_write(st, kind):
+    """`kind` is the published slot the source value came from ('K'/'U')."""
+    st.cr3 = kind
+    st.cr3_writes = getattr(st, "cr3_writes", 0) + 1
+
+
+def ax_cr3_read(st):
+    return ("cr3val", st.cr3)
+
+
+def ax_rdmsr(st):
+    if st.r["rcx"] != IA32_GS_BASE:
+        raise Fail(f"rdmsr of unexpected MSR {st.r['rcx']!r}")
+    st.r["rax"] = ("msrlo", IA32_GS_BASE, st.gs)
+    st.r["rdx"] = ("msrhi", IA32_GS_BASE, st.gs)
+
+
+AX_EXIT = ("iretq", "sysretq")
+
+
 class Checker:
     def __init__(s, name, insns, spec):
         s.name, s.insns, s.spec = name, insns, spec
@@ -385,6 +490,11 @@ class Checker:
             return
         if a[0] == "G" or root(st, a[0]) not in ("TS", "EC"):
             raise Fail(f"`{op}` touches {a[0]!r} under the {st.cr3} CR3 (not mapped in the KPTI shadow)")
+        if root(st, a[0]) == "TS":
+            lo, hi = ts_span(st, a[0], a[1])
+            if lo < -ENTRY_FRAME_MAX or hi + 8 > KPTI_SLOT_BYTES:
+                raise Fail(f"`{op}` at TS{lo:+#x}..{hi:+#x} under the {st.cr3} CR3 is outside the "
+                           f"mapped entry-stack page [TS-{ENTRY_FRAME_MAX}, TS+{KPTI_SLOT_BYTES})")
 
     def slot_kind(s, v):
         """Which published CR3 a value is: 'K', 'U' or None."""
@@ -484,12 +594,11 @@ class Checker:
                         raise Fail(f"CR3 loaded from {st.r.get(args[1])!r}, not a published KPTI slot")
                     if st.cr3 == "E":
                         raise Fail("CR3 written before the entry CR3 is known")
-                    st.cr3 = k
-                    st.cr3_writes = getattr(st, "cr3_writes", 0) + 1
+                    ax_cr3_write(st, k)
                     pc = nxt
                     continue
                 if mn == "mov" and len(args) == 2 and args[1] == "cr3":
-                    s.setreg(st, args[0], ("cr3val", st.cr3))
+                    s.setreg(st, args[0], ax_cr3_read(st))
                     pc = nxt
                     continue
                 if mn == "rep" and ops.startswith("movs QWORD"):
@@ -505,8 +614,7 @@ class Checker:
                     pc = nxt
                     continue
                 if mn == "swapgs":
-                    st.gs, st.kgs = st.kgs, st.gs
-                    st.swaps += 1
+                    ax_swapgs(st)
                 elif mn == "push":
                     v = s.val(st, args[0])
                     rsp = st.r["rsp"]
@@ -569,10 +677,7 @@ class Checker:
                     s.setreg(st, args[0], r)
                     st.flags = None  # result flags are not modelled
                 elif mn == "rdmsr":
-                    if st.r["rcx"] != 0xC0000101:
-                        raise Fail(f"rdmsr of unexpected MSR {st.r['rcx']!r}")
-                    st.r["rax"] = ("msrlo", 0xC0000101, st.gs)
-                    st.r["rdx"] = ("msrhi", 0xC0000101, st.gs)
+                    ax_rdmsr(st)
                 elif mn == "test" and args[1] == "0x3" and args[0].startswith("BYTE PTR [rsp+"):
                     # iret-frame CS privilege test: frame CS is at the hardware
                     # frame (TS-32) on entry, or wherever RSP+8 is on exit.
@@ -660,7 +765,7 @@ class Checker:
                         break
                 elif mn == "ud2":
                     raise Fail("ud2 reached (a noreturn call returned?)")
-                elif mn in ("iretq", "sysretq", "ret"):
+                elif mn in AX_EXIT + ("ret",):
                     s.end(st, mn)
                     break
                 else:
@@ -993,8 +1098,7 @@ def trap_spec(name, errcode, smap, slots):
     def init():
         st = St()
         st.r = {r: f"i_{r}" for r in GPR}
-        st.r["rsp"] = P("TS", frame_off)
-        st.align = {"TS": 16}
+        ax_trap_entry(st, frame_off)
         st.gs, st.kgs = "G0", "K0"
         st.df0 = st.ac0 = False
         st.vec, st.errcode = vec, errcode
@@ -1160,7 +1264,43 @@ MUTANTS = [
     ("XRSTOR: RFBM eax wrong", "enter_user_trampoline", _sub("mov    eax,0x7", "mov    eax,0x3", 1)),
     ("XSAVE: parent FP state not saved", "enter_user_trampoline", _drop(lambda t: t.startswith("xsave64"))),
     ("KPTI: trap CR3 from user slot", "isr_tlb_shootdown", _sub("mov    rax,QWORD PTR [rsp+0x30]", "mov    rax,QWORD PTR [rsp+0x38]")),
+    ("KPTI: user-CR3 load beyond the TSS slot block (unmapped)", "isr_tlb_shootdown", _sub("mov    rax,QWORD PTR [rsp+0x30]", "mov    rax,QWORD PTR [rsp+0x50]")),
+    ("KPTI: user-CR3 store below the mapped frame page", "isr_tlb_shootdown",
+     lambda ins: ins[:1] + [(ins[1][0], "mov    QWORD PTR [rsp-0x120],rax")] + ins[1:]),
 ]
+
+# Source mutants of the TS-axiom premises (Verus tss_slot / TSS writes).
+PREMISE_MUTANTS = [
+    ("tss_slot alignment ensures dropped", "KPTI_PLAN_RS", "&& v & 0xf == 0 ", ""),
+    ("tss_slot frame-room ensures dropped", "KPTI_PLAN_RS", "&& (start as int) + (ENTRY_FRAME_MAX as int) <= (v as int),", ","),
+    ("BSP RSP0 written from a raw stack address", "TRAP_RS", "TSS.rsp[0] = slots.1;", "TSS.rsp[0] = top;"),
+    ("AP NMI IST written from a raw stack address", "TRAP_RS",
+     "(*tss).ist[(NMI_IST_INDEX - 1) as usize] = slots.2;", "(*tss).ist[(NMI_IST_INDEX - 1) as usize] = top(2);"),
+    ("TSS slot sized by a non-KPTI constant", "TRAP_RS", "IST_PAGES * 4096, KPTI_SLOT_BYTES)", "IST_PAGES * 4096, 24)"),
+]
+
+
+def premise_selftest():
+    global KPTI_PLAN_RS, TRAP_RS
+    bad = 0
+    if ts_axiom_premises():
+        print(f"  FAIL TS premises do not hold unmutated: {ts_axiom_premises()}")
+        return 1
+    for what, var, old, new in PREMISE_MUTANTS:
+        saved = (KPTI_PLAN_RS, TRAP_RS)
+        text = globals()[var]
+        if text.count(old) != 1:
+            print(f"  FAIL premise mutant `{what}`: pattern not found once")
+            bad += 1
+            continue
+        globals()[var] = text.replace(old, new)
+        try:
+            caught = bool(ts_axiom_premises())
+        finally:
+            KPTI_PLAN_RS, TRAP_RS = saved
+        print(f"  {'OK  ' if caught else 'FAIL'} premise mutant `{what}`: {'rejected' if caught else 'accepted'}")
+        bad += not caught
+    return bad
 
 
 def selftest(fns, jobs_for):
@@ -1210,6 +1350,8 @@ def main():
           for g in re.findall(r"type_attr: (0x[0-9A-Fa-f]+|plan::GATE_TYPE_ATTR)", TRAP_RS)]
     need(ga and all(g.startswith("0x") and int(g, 16) == 0x8E for g in ga),
          f"IDT gate types {ga}: the IF=0 entry axiom needs interrupt gates (0x8E) only")
+    for p in ts_axiom_premises():
+        need(False, f"TS axiom premise: {p}")
     fns = load_functions(efi, pdb)
     smap = None
     # SMAP_ACTIVE / ENTRY_CPU addresses: taken from the first stub that
@@ -1236,8 +1378,8 @@ def main():
         return trampoline_spec(stub), SYSCALL_RS
 
     if "--selftest" in sys.argv:
-        bad = selftest(fns, jobs_for)
-        print(f"verify-entry-asm selftest: {len(MUTANTS)} mutants, {bad} failure(s)")
+        bad = selftest(fns, jobs_for) + premise_selftest()
+        print(f"verify-entry-asm selftest: {len(MUTANTS)} mutants + {len(PREMISE_MUTANTS)} premise mutants, {bad} failure(s)")
         sys.exit(1 if bad else 0)
     jobs = [("syscall_entry", SYSCALL_RS, syscall_spec()),
             ("iret_resume", SYSCALL_RS, iret_resume_spec()),
