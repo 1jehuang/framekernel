@@ -518,9 +518,28 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
     }
 }
 
-/// Per-CPU "a usercopy hit cgroup `memory.max`" flags (see [`note_memcg_oom`]).
-static MEMCG_OOM: [core::sync::atomic::AtomicBool; crate::tlb::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicBool::new(false) }; crate::tlb::MAX_CPUS];
+/// Per-CPU "a usercopy hit cgroup `memory.max`" marks (see [`note_memcg_oom`]):
+/// the address-space root (`active_pml4() | 1`) the over-limit copy ran on, or
+/// 0. Tagged by root, not a bare flag: a usercopy whose syscall never takes
+/// the `Return` path (the `CLONE_CHILD_CLEARTID` store of an exiting thread,
+/// a blocking retry) leaves its mark behind, and a bare per-CPU flag then
+/// SIGKILLed whichever unrelated task next returned from a syscall on that
+/// CPU (smp4 memcg_accept check 82: the waiting parent was OOM-killed).
+static MEMCG_OOM: [core::sync::atomic::AtomicU64; crate::tlb::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; crate::tlb::MAX_CPUS];
+
+/// The mark [`note_memcg_oom`] stores for address-space root `root`.
+#[inline]
+pub const fn memcg_oom_mark(root: u64) -> u64 {
+    root | 1
+}
+
+/// Pure core of [`take_memcg_oom`]: whether the CPU's `mark` belongs to the
+/// task on `root` (only then is it consumed).
+#[inline]
+pub const fn memcg_oom_owned(mark: u64, root: u64) -> bool {
+    mark != 0 && mark == memcg_oom_mark(root)
+}
 
 /// A kernel usercopy write needed a CoW break whose frame charge hit the
 /// cgroup `memory.max`. Linux charges in the fault (`do_wp_page` ->
@@ -528,15 +547,85 @@ static MEMCG_OOM: [core::sync::atomic::AtomicBool; crate::tlb::MAX_CPUS] =
 /// usercopy itself fails with -EFAULT (`kernelmode_fixup_or_oops`), so the
 /// syscall never returns to user mode. The copy returns -EFAULT here; the
 /// syscall return path consumes this flag with [`take_memcg_oom`] and kills
-/// the task. Ring 0 never switches tasks mid-syscall, so the flag is
-/// consumed on the CPU (and by the task) that set it.
+/// the task. The mark is tagged with the address-space root so only the
+/// task that set it consumes it.
 pub fn note_memcg_oom() {
-    MEMCG_OOM[crate::tlb::cpu_slot()].store(true, core::sync::atomic::Ordering::Relaxed);
+    MEMCG_OOM[crate::tlb::cpu_slot()].store(
+        memcg_oom_mark(crate::paging::active_pml4()),
+        core::sync::atomic::Ordering::Relaxed,
+    );
 }
 
-/// Consume this CPU's [`note_memcg_oom`] flag.
+/// Consume this CPU's [`note_memcg_oom`] mark if the current address space
+/// set it. A mark left by another task (one that exited or blocked before
+/// its syscall returned) is never charged to the caller.
 pub fn take_memcg_oom() -> bool {
-    MEMCG_OOM[crate::tlb::cpu_slot()].swap(false, core::sync::atomic::Ordering::Relaxed)
+    let slot = &MEMCG_OOM[crate::tlb::cpu_slot()];
+    let mark = slot.load(core::sync::atomic::Ordering::Relaxed);
+    if !memcg_oom_owned(mark, crate::paging::active_pml4()) {
+        static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        if mark != 0 && !SEEN.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            // Evidence for the smp4 check 82 class of bug: before marks
+            // were tagged, this caller would have been OOM-killed.
+            crate::kprintln!("[memcg] usercopy OOM mark of another address space ignored");
+        }
+        return false;
+    }
+    slot.compare_exchange(
+        mark,
+        0,
+        core::sync::atomic::Ordering::Relaxed,
+        core::sync::atomic::Ordering::Relaxed,
+    )
+    .is_ok()
+}
+
+/// Drop every CPU's [`note_memcg_oom`] mark for `root` (its address space
+/// is being destroyed; the frame may become another task's root).
+pub fn forget_memcg_oom(root: u64) {
+    let m = memcg_oom_mark(root & !0xfff);
+    for slot in MEMCG_OOM.iter() {
+        let _ = slot.compare_exchange(
+            m,
+            0,
+            core::sync::atomic::Ordering::Relaxed,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+#[cfg(test)]
+mod memcg_oom_mark_tests {
+    use super::*;
+
+    /// Regression (smp4 memcg_accept check 82): a mark left on a CPU by one
+    /// address space is never consumed by another, so an unrelated task
+    /// returning from a syscall there is not OOM-killed.
+    #[test]
+    fn mark_is_owned_only_by_its_root() {
+        let a = 0x1234_5000;
+        let b = 0x8888_0000;
+        assert!(memcg_oom_owned(memcg_oom_mark(a), a));
+        assert!(!memcg_oom_owned(memcg_oom_mark(a), b));
+        assert!(!memcg_oom_owned(0, a));
+        // Root 0 (hosted) still distinguishes "no mark" from a mark.
+        assert!(memcg_oom_owned(memcg_oom_mark(0), 0));
+        assert!(!memcg_oom_owned(0, 0));
+    }
+
+    #[test]
+    fn take_ignores_foreign_marks_and_forget_clears() {
+        let me = crate::tlb::cpu_slot();
+        let here = crate::paging::active_pml4();
+        let other = here ^ 0x10_0000;
+        MEMCG_OOM[me].store(memcg_oom_mark(other), core::sync::atomic::Ordering::Relaxed);
+        assert!(!take_memcg_oom(), "foreign mark consumed (wrong victim)");
+        forget_memcg_oom(other);
+        assert_eq!(MEMCG_OOM[me].load(core::sync::atomic::Ordering::Relaxed), 0);
+        note_memcg_oom();
+        assert!(take_memcg_oom());
+        assert!(!take_memcg_oom(), "consumed once");
+    }
 }
 
 /// Copy `src.len()` bytes from kernel slice `src` to userspace address `user_ptr`.

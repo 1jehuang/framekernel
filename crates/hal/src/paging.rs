@@ -2341,6 +2341,9 @@ pub fn move_range(old: u64, new: u64, pages: u64) -> Result<(), &'static str> {
 /// Release an inactive user address space: private leaves, tables and root.
 /// Frames mapped with `map_4k_shared` stay owned by their cache.
 pub fn destroy_user_pml4(root: u64) -> Result<(), &'static str> {
+    // A memcg OOM mark its task never consumed must not outlive the root:
+    // the frame can be reissued as another task's PML4.
+    crate::uaccess::forget_memcg_oom(root);
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     {
         x86_64::destroy_user_pml4(root)

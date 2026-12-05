@@ -529,13 +529,20 @@ impl FrameAllocator {
         }
         let frame = self.alloc_frame().ok_or(ChargeErr::NoMemory)?;
         match self.charge_index(frame.addr) {
-            Some((word, bit)) => {
-                // Verified (Verus, K-e): admits only below `memory.max`.
-                if !crate::frame_charge::admit(&mut self.charged_frames, self.charge_limit) {
+            Some((word, shift)) => {
+                // Verified (Verus, K-e): admits only below `memory.max` and
+                // keeps `charged_frames` == set bits of the charge map.
+                let cm = self.charged.as_deref_mut().expect("checked charge map");
+                if !crate::frame_charge::charge_bit(
+                    cm,
+                    &mut self.charged_frames,
+                    self.charge_limit,
+                    word,
+                    shift,
+                ) {
                     self.try_dealloc_frame(frame);
                     return Err(ChargeErr::OverLimit);
                 }
-                self.charged.as_deref_mut().expect("checked charge map")[word] |= bit;
                 Ok(frame)
             }
             None => {
@@ -548,7 +555,7 @@ impl FrameAllocator {
     fn charge_index(&self, addr: u64) -> Option<(usize, u64)> {
         let cm = self.charged.as_deref()?;
         let index = (addr.checked_sub(self.bitmap_base)? / PAGE_SIZE) as usize;
-        (index / 64 < cm.len()).then_some((index / 64, 1u64 << (index % 64)))
+        (index / 64 < cm.len()).then_some((index / 64, (index % 64) as u64))
     }
 
     /// `(memory.current, memory.max)` in frames.
@@ -890,16 +897,16 @@ impl FrameAllocator {
             let index = (index / PAGE_SIZE) as usize;
             let bm = self.bitmap.as_deref_mut().expect("checked bitmap");
             let (word, shift) = (index / 64, (index % 64) as u64);
-            let bit = 1u64 << shift;
             // Verified (Verus, FA-1): refuses a double free without any
             // state change; otherwise frees exactly this frame.
             if !issued || !crate::frame_bitmap::release(bm, word, shift) {
                 return false;
             }
             if let Some(cm) = self.charged.as_deref_mut() {
-                if cm[word] & bit != 0 {
-                    cm[word] &= !bit;
-                    crate::frame_charge::release(&mut self.charged_frames);
+                if word < cm.len() {
+                    // Verified (Verus, K-e): uncharges exactly a charged
+                    // frame, keeping `charged_frames` == set bits.
+                    crate::frame_charge::uncharge_bit(cm, &mut self.charged_frames, word, shift);
                 }
             }
             if let Some(sm) = self.summary.as_deref_mut() {
@@ -1813,6 +1820,67 @@ mod tests {
         let p = alloc.alloc_frame().unwrap();
         alloc.dealloc_frame(p);
         assert_eq!(alloc.charge_stats().0, 0);
+    }
+
+    /// memcg ledger: over a pseudo-random history of charged/plain
+    /// allocations, frees and double frees with a moving `memory.max`,
+    /// `memory.current` always equals the number of set charge-map bits (the
+    /// charged resident frames) and never rises past the limit.
+    #[test]
+    fn memory_charge_equals_resident_charged_frames() {
+        let mut info = BootInfo::empty();
+        info.push_usable_region(0x20_0000, 512 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::empty();
+        alloc.init_from_boot_info(&info);
+        let (base, end) = alloc.span();
+        let words = ((end - base) / PAGE_SIZE).div_ceil(64) as usize;
+        assert!(alloc.enable_bitmap(Box::leak(vec![0u64; words].into_boxed_slice())));
+        assert!(alloc.enable_charge(Box::leak(vec![0u64; words].into_boxed_slice())));
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut live: Vec<(PhysFrame, bool)> = Vec::new();
+        let mut limit = 64;
+        alloc.set_charge_limit(limit);
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let before = alloc.charge_stats().0;
+            match x % 7 {
+                0 | 1 | 2 => {
+                    if let Ok(f) = alloc.alloc_charged() {
+                        live.push((f, true));
+                    }
+                }
+                3 => {
+                    if let Some(f) = alloc.alloc_frame() {
+                        live.push((f, false));
+                    }
+                }
+                4 | 5 if !live.is_empty() => {
+                    let (f, _) = live.swap_remove((x as usize >> 8) % live.len());
+                    let a = f.addr;
+                    alloc.dealloc_frame(f);
+                    if x & 0x100 != 0 {
+                        alloc.dealloc_frame(PhysFrame::from_raw(a));
+                    }
+                }
+                _ => {
+                    limit = (x >> 20) % 96;
+                    alloc.set_charge_limit(limit);
+                }
+            }
+            let (cur, max) = alloc.charge_stats();
+            let bits: u64 = alloc
+                .charged
+                .as_deref()
+                .unwrap()
+                .iter()
+                .map(|w| w.count_ones() as u64)
+                .sum();
+            assert_eq!(cur, bits, "memory.current == charged resident frames");
+            assert_eq!(cur, live.iter().filter(|l| l.1).count() as u64);
+            assert!(cur <= max || cur <= before, "a charge never passes memory.max");
+        }
     }
 
     #[test]

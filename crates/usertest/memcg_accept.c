@@ -184,8 +184,12 @@ int main(int argc, char **argv) {
      * page, so it succeeds at the limit; the child's first write to each
      * shared page charges the CoW copy, and past memory.max that is a memcg
      * OOM kill, whether the write is from user mode (mode 0) or a syscall's
-     * copy_to_user (mode 1, pread). The parent's pages stay intact. */
-    for (int mode = 0; mode < 2; mode++) {
+     * copy_to_user (mode 1, pread). The parent's pages stay intact.
+     * Mode 1 repeats: the usercopy OOM mark is per CPU, and one left behind
+     * by the killed grandchild used to OOM-kill the waiting middle process
+     * when it next returned from a syscall on that CPU (smp4 flake). */
+    for (int it = 0; it < 9; it++) {
+        int mode = it ? 1 : 0;
         long kills = oom_kills();
         pid = fork();
         CHECK(80, pid >= 0);
