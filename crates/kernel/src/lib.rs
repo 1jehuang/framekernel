@@ -80,6 +80,7 @@ pub mod vfs_errno;
 pub mod vfs_index;
 pub mod vfs_index_merge;
 pub mod vfs_index_step;
+pub mod wake_ring;
 #[cfg(test)]
 mod vfs_refine;
 

@@ -69,11 +69,9 @@ pub struct RunQueue {
     bsp_only: Vec<TaskKey>,
     /// Tasks CPU 0 never runs (satellite threads, docs/THREAD-SMP.md).
     ap_only: Vec<TaskKey>,
-    /// Wake events so far; `recent` holds the last [`WAKE_RING`] keys.
-    wake_seq: u64,
-    recent: [Option<WaitOn>; WAKE_RING],
-    /// `wake_seq` at the last [`RunQueue::wake_all`].
-    all_seq: u64,
+    /// Wake events so far and the last [`WAKE_RING`] keys (Verus-proved,
+    /// `crate::wake_ring`).
+    ring: WakeRing<WaitOn>,
     /// How a newly runnable task interrupts an idle CPU (see [`Kicker`]).
     kicker: Option<Kicker>,
     /// CPUs IPI'd since their last pick (one kick per idle period).
@@ -97,7 +95,7 @@ pub struct Kicker {
 
 /// Remembered wake keys: a task that blocks after a wake it raced with (it
 /// was still running on another CPU) sees it here and is not parked.
-pub const WAKE_RING: usize = 64;
+pub use crate::wake_ring::{WAKE_RING, WakeRing};
 
 /// Mirror of the latest `wake_seq`, readable without the scheduler lock (a
 /// syscall entry snapshots it; anything older than the snapshot was seen).
@@ -132,9 +130,7 @@ impl RunQueue {
             current: [None; NCPU],
             bsp_only: Vec::new(),
             ap_only: Vec::new(),
-            wake_seq: 0,
-            recent: [None; WAKE_RING],
-            all_seq: 0,
+            ring: WakeRing::new(),
             kicker: None,
             kicked: [false; NCPU],
         }
@@ -169,32 +165,22 @@ impl RunQueue {
         self.current.fill(None);
         self.bsp_only.clear();
         self.ap_only.clear();
-        self.recent.fill(None);
-        self.all_seq = self.wake_seq;
+        self.ring.reset();
         self.kicked.fill(false);
     }
 
     fn note_wake(&mut self, key: Option<WaitOn>) {
-        self.wake_seq += 1;
-        self.recent[(self.wake_seq % WAKE_RING as u64) as usize] = key;
-        if key.is_none() {
-            self.all_seq = self.wake_seq;
-        }
-        WAKE_SEQ.store(self.wake_seq, core::sync::atomic::Ordering::Release);
+        self.ring.note(key);
+        // x86: plain MOV (TSO store). Release: a syscall entry that reads
+        // this value also sees every state change the woken key published.
+        WAKE_SEQ.store(self.ring.seq(), core::sync::atomic::Ordering::Release);
     }
 
     /// Whether any of `on` was signalled after wake event `since` (or the
     /// ring no longer reaches back that far): a task about to block on `on`
     /// that started its check at `since` must re-check instead of sleeping.
     pub fn woken_since(&self, on: &[WaitOn], since: u64) -> bool {
-        if self.wake_seq <= since {
-            return false;
-        }
-        if self.all_seq > since || self.wake_seq - since >= WAKE_RING as u64 {
-            return true;
-        }
-        (since + 1..=self.wake_seq)
-            .any(|q| self.recent[(q % WAKE_RING as u64) as usize].is_some_and(|k| on.contains(&k)))
+        self.ring.woken_since(|k| on.contains(&k), since)
     }
 
     /// Drop `t` from `blocked` and its indexes.
@@ -487,23 +473,23 @@ mod tests {
     fn wake_raced_before_block_is_not_lost() {
         let mut rq = RunQueue::new();
         let p = WaitOn::PipeReadable(7);
-        let since = rq.wake_seq;
+        let since = rq.ring.seq();
         // Writer on another CPU wakes before the reader blocked: no hit.
         assert_eq!(rq.wake(p), 0);
         assert!(rq.woken_since(&[p], since));
         assert!(!rq.woken_since(&[WaitOn::PipeReadable(8)], since));
-        assert!(!rq.woken_since(&[p], rq.wake_seq));
+        assert!(!rq.woken_since(&[p], rq.ring.seq()));
     }
 
     #[test]
     fn wake_ring_overflow_and_wake_all_are_conservative() {
         let mut rq = RunQueue::new();
-        let since = rq.wake_seq;
+        let since = rq.ring.seq();
         for i in 0..WAKE_RING {
             rq.wake(WaitOn::Futex(1, i as u64));
         }
         assert!(rq.woken_since(&[WaitOn::Sleep], since));
-        let since = rq.wake_seq;
+        let since = rq.ring.seq();
         rq.wake_all();
         assert!(rq.woken_since(&[WaitOn::Sleep], since));
     }

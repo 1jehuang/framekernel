@@ -26,6 +26,9 @@ pub mod loom_world;
 #[path = "../../kernel/src/quota_step.rs"]
 pub mod quota_step;
 pub mod shuttle_world;
+/// `runq.rs` embeds the Verus-proved wake ring.
+#[path = "../../kernel/src/wake_ring.rs"]
+pub mod wake_ring;
 
 extern crate alloc;
 
