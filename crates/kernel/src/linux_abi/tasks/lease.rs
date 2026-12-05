@@ -376,6 +376,12 @@ pub(super) fn tick(regs: &UserRegs) -> Option<Option<(UserRegs, u64)>> {
 /// with the process context). True if this CPU was leasing.
 pub(crate) fn fault(regs: &UserRegs) -> bool {
     let cpu = hal::percpu::cpu_id();
+    let pid = PID[cpu].load(Ordering::Acquire);
+    if pid != 0 {
+        // Like a rewound syscall: only the owner can resolve it, so do not
+        // lease the thread again (it would fault again) until it has.
+        note_rewound(pid, TID[cpu].load(Ordering::Relaxed), regs.rcx);
+    }
     if !merge(cpu, *regs) {
         return false;
     }

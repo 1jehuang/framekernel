@@ -1776,6 +1776,18 @@ pub(super) fn futex_wake_shared(key: u64, max: usize, waker: i64) -> usize {
 }
 
 /// The current process exits with internal `status`.
+/// Take every leased thread of `proc` back into its `runnable` list (a
+/// thread exit with no runnable sibling must not end the process while
+/// siblings run on other CPUs). Caller holds `proc`'s dock.
+pub(super) fn recall_leases(proc: &mut ProcessContext) {
+    if proc.leased.is_empty() {
+        return;
+    }
+    let mut s = SCHED.lock();
+    let hs = lease::reclaim(&mut s, proc.task.pml4, proc.pid);
+    lease::restore(proc, hs);
+}
+
 pub(super) fn exit_process(status: i32) -> SyscallAction {
     let mut g = cur_proc().lock();
     let mut s = SCHED.lock();

@@ -154,10 +154,16 @@ and each one stays green on its own:
    (`MERGE_DELAY_NS`) before every hand-back keeps the leasing CPU on the
    root while the teardown starts. Measured: all 4 cases pass and
    reclaimed=4.
-   Known open: the full rustc-smp4 workload under leases still fails in the
-   offline Cargo fixture. It loops on a user write fault (`err=0x6`, the same
-   rip and address each time, SIGSEGV), so the remaining cause is in fault
-   merging, not teardown. Leases stay off by default until that passes.
+   The full rustc-smp4 workload under leases now passes
+   (`scripts/run-qemu-smp4-leases.sh`). Its offline Cargo failure was not
+   fault merging. A thread `exit` with no runnable sibling ended the whole
+   process with status 0 while siblings were still leased on other CPUs, so
+   cargo/rustc lost work and reported success. `SYS_EXIT` now calls
+   `tasks::recall_leases` first. The repeated `err=0x6` / `err=0x14` user #PF
+   lines are merged faults the owner resolves (also seen with fault_merges=3
+   in a passing run). A merged fault is also noted as rewound, so the thread
+   is not leased again before its owner resolves it.
+   Leases stay off by default until the reclaim handshake is model-checked.
    `CLOCK_THREAD_CPUTIME_ID` still reads the process clock.
 5. Satellite syscalls and faults in place: the satellite attaches to the
    process's shared dock (step 2) and runs `handle_syscall` / `resolve_fault`

@@ -7975,6 +7975,9 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                 let tid_addr = proc.active_clear_tid;
                 proc.wake_parked(tid_addr, usize::MAX);
             }
+            if proc.runnable.is_empty() {
+                tasks::recall_leases(proc);
+            }
             if let Some(next) = proc.runnable.pop_front() {
                 // The exiting thread is gone: drop its table entry and its
                 // pids charge (the table no longer grows per spawned thread).
