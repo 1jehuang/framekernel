@@ -524,7 +524,7 @@ impl ProcessContext {
         let mut namelen = 0u32;
         if name != 0 {
             if let Some(ep) = from {
-                let avail = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+                let avail = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
                 let raw = inet::encode_sockaddr(ep);
                 let k = avail.min(16);
                 if k != 0 {

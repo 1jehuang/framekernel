@@ -6546,7 +6546,7 @@ impl ProcessContext {
             return e;
         }
         let word = |o: usize| u64::from_le_bytes(hdr[o..o + 8].try_into().unwrap());
-        let namelen = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let namelen = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
         let (iov_ptr, iov_cnt, ctl_ptr, ctl_len) = (word(16), word(24), word(32), word(40));
         let iovs = match self.import_iovecs(iov_ptr, iov_cnt, -90) {
             Ok(v) => v,
