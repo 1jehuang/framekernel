@@ -75,9 +75,18 @@ fn prove_permission_walk_matches_four_level_contract() {
     let required = REQUIRED_READ | if write { paging::FLAG_WRITABLE } else { 0 };
     // Unrolled specification includes every possible entry bit pattern and leaf
     // depth. It is independent of the production walk's loop and early returns.
-    let p0 = entries[0] & required == required;
-    let p1 = entries[1] & required == required;
-    let p2 = entries[2] & required == required;
+    // O(1) fork: a lazily shared link (P, U, TBL_SHARED, W and PS clear)
+    // admits a write; the access reports the share for a break first.
+    let link_ok = |e: u64| {
+        e & required == required
+            || (write
+                && e & REQUIRED_READ == REQUIRED_READ
+                && e & (paging::FLAG_PRESENT | paging::FLAG_WRITABLE | paging::FLAG_HUGE | (1 << 11))
+                    == paging::FLAG_PRESENT | (1 << 11))
+    };
+    let p0 = link_ok(entries[0]);
+    let p1 = link_ok(entries[1]);
+    let p2 = link_ok(entries[2]);
     // Fork CoW: a level-1 leaf with logical W (COW + COW_W) admits a write
     // (the copy's write fault or `copy_to_user`'s pre-break breaks it).
     let cow3 = write
@@ -504,10 +513,19 @@ fn prove_stop_at_cow_matches_write_walk() {
     let addr: u64 = kani::any();
     let entries: [u64; 4] = kani::any();
     let (full, nreads) = trace_walk(addr, true, entries);
-    let cow_leaf = nreads == 4
-        && entries[3] & paging::FLAG_WRITABLE == 0
-        && entries[3] & (paging::FLAG_COW | paging::FLAG_COW_W)
-            == paging::FLAG_COW | paging::FLAG_COW_W;
+    // A link read above the stopping level is lazily shared (pt_share).
+    let shared = |e: u64| {
+        e & (paging::FLAG_PRESENT | paging::FLAG_WRITABLE | paging::FLAG_HUGE | (1 << 11))
+            == paging::FLAG_PRESENT | (1 << 11)
+    };
+    let via_shared = (nreads > 1 && shared(entries[0]))
+        || (nreads > 2 && shared(entries[1]))
+        || (nreads > 3 && shared(entries[2]));
+    let cow_leaf = via_shared
+        || (nreads == 4
+            && entries[3] & paging::FLAG_WRITABLE == 0
+            && entries[3] & (paging::FLAG_COW | paging::FLAG_COW_W)
+                == paging::FLAG_COW | paging::FLAG_COW_W);
     let mut cow_at = None;
     let mut reads = 0;
     let ok = {
@@ -526,11 +544,14 @@ fn prove_stop_at_cow_matches_write_walk() {
         assert!(full && cow_at.is_none());
     } else if let Some(p) = cow_at {
         assert!(full && p == addr);
-        let leaf = entries[3];
-        assert!(leaf & paging::FLAG_WRITABLE == 0);
-        assert!(
-            leaf & (paging::FLAG_COW | paging::FLAG_COW_W) == paging::FLAG_COW | paging::FLAG_COW_W
-        );
+        if !via_shared {
+            let leaf = entries[3];
+            assert!(leaf & paging::FLAG_WRITABLE == 0);
+            assert!(
+                leaf & (paging::FLAG_COW | paging::FLAG_COW_W)
+                    == paging::FLAG_COW | paging::FLAG_COW_W
+            );
+        }
     } else {
         assert!(!full);
     }
