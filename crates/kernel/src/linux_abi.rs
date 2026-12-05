@@ -1953,7 +1953,7 @@ impl ProcessContext {
         // A file with live shared mappings: their stores are the newest bytes.
         // Only this file's object: other mappings' stores are not its bytes.
         if let Some(o) = shm_file::lookup_path(&self.vfs, cwd, raw) {
-            o.writeback();
+            shm_file::writeback_dirty(self, &o);
         }
         if let Some((wpath, buf)) = self.wbuf.as_ref() {
             if CowVfs::normalize_path(cwd, raw).is_ok_and(|p| p == *wpath) {
@@ -1987,7 +1987,7 @@ impl ProcessContext {
     fn shm_write_begin(&mut self, path: &str) -> Option<Arc<shm_anon::ShmObject>> {
         let o = shm_file::lookup(&self.vfs, path)?;
         self.flush_wbuf();
-        o.writeback();
+        shm_file::writeback_dirty(self, &o);
         Some(o)
     }
 
@@ -3549,7 +3549,7 @@ impl ProcessContext {
         }
         // Outside the mm lock: writeback takes VFS locks.
         for o in done {
-            o.writeback();
+            shm_file::writeback_dirty(self, &o);
         }
     }
 
@@ -3894,7 +3894,7 @@ impl ProcessContext {
                 let o = shm_file::lookup(&self.vfs, path);
                 self.flush_wbuf();
                 if let Some(o) = o {
-                    o.writeback();
+                    shm_file::writeback_dirty(self, &o);
                 }
                 0
             }
@@ -3916,7 +3916,7 @@ impl ProcessContext {
             if !self.shm_prepare_truncate(o, new_len) {
                 return -ENOMEM;
             }
-            o.writeback();
+            shm_file::writeback_dirty(self, &o);
         }
         let r = self
             .vfs
@@ -4538,7 +4538,7 @@ impl ProcessContext {
             }
         }
         for o in &live {
-            o.writeback();
+            shm_file::writeback_dirty(self, &o);
         }
         let r = self
             .vfs

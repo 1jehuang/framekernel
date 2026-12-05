@@ -1874,6 +1874,67 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             let _ = hal::paging::destroy_user_pml4(space);
         }
         kprintln!("[rust-kernel] K-b3 ok: munmap/mprotect/ftruncate ENOMEM leave VMAs, file and mappings unchanged");
+        {
+            // O(dirty) shared file writeback: of 64 faulted-in pages of a
+            // MAP_SHARED file, fsync copies exactly the 2 written ones, a
+            // read fault maps read-only, and a store after the writeback
+            // re-faults (re-recorded) and reaches the file at the next one.
+            let sys6 = |p: &mut linux_abi::ProcessContext, nr, a1, a2, a3, a4, a5, a6| {
+                match p.dispatch(hal::syscall::SyscallArgs { nr, a1, a2, a3, a4, a5, a6 }) {
+                    hal::syscall::SyscallAction::Return(v) => v,
+                    _ => panic!("K-b3 wb: unexpected syscall action"),
+                }
+            };
+            let sys = |p: &mut linux_abi::ProcessContext, nr, a1, a2, a3, a4| {
+                sys6(p, nr, a1, a2, a3, a4, 0, 0)
+            };
+            let space = hal::paging::create_user_pml4().expect("K-b3 wb: pml4");
+            hal::paging::switch_pml4(space);
+            let mut fvfs = vfs::CowVfs::new(1024 * 1024);
+            fvfs.write_file("/", "g", &[1u8; 64 * 4096]).expect("K-b3 wb: file");
+            let mut q = linux_abi::ProcessContext::new(79, fvfs);
+            let sva = sys(&mut q, 9, 0, 0x1000, 3, 0x22) as u64;
+            let f = hal::mm::alloc_frame_charged().ok().expect("K-b3 wb: frame");
+            hal::paging::map_4k(sva, f, hal::paging::PageFlags::USER_RW).expect("K-b3 wb: map");
+            hal::uaccess::copy_to_user(sva, b"/g\0").expect("K-b3 wb: path");
+            let fd = sys(&mut q, 2, sva, 2, 0, 0);
+            assert!(fd >= 0, "K-b3 wb: open {}", fd);
+            let mva = sys6(&mut q, 9, 0, 64 * 0x1000, 3, 0x01, fd as u64, 0);
+            assert!(mva > 0, "K-b3 wb: shared mmap {}", mva);
+            let mva = mva as u64;
+            linux_abi::set_current_process(q);
+            for i in 0..64u64 {
+                assert!(linux_abi::handle_page_fault(mva + i * 4096, 4), "K-b3 wb: read fault");
+            }
+            assert!(
+                hal::uaccess::copy_to_user(mva + 5 * 4096, &[9u8]).is_err(),
+                "K-b3 wb: read fault mapped a file page writable"
+            );
+            for i in [5u64, 40] {
+                assert!(linux_abi::handle_page_fault(mva + i * 4096, 6), "K-b3 wb: write fault");
+                hal::uaccess::copy_to_user(mva + i * 4096, &[9u8]).expect("K-b3 wb: store");
+            }
+            let mut q = linux_abi::take_current_process().expect("K-b3 wb: proc");
+            let c0 = linux_abi::shm_file::wb_pages();
+            assert_eq!(sys(&mut q, 74, fd as u64, 0, 0, 0), 0, "K-b3 wb: fsync");
+            assert_eq!(linux_abi::shm_file::wb_pages() - c0, 2, "K-b3 wb: fsync copied clean pages");
+            let d = q.vfs.read_file("/", "g").expect("K-b3 wb: read");
+            assert_eq!((d.page(5)[0], d.page(40)[0], d.page(6)[0]), (9, 9, 1), "K-b3 wb: bytes");
+            assert_eq!(hal::paging::translate(mva + 5 * 4096), None, "K-b3 wb: written page still mapped");
+            linux_abi::set_current_process(q);
+            assert!(linux_abi::handle_page_fault(mva + 5 * 4096, 6), "K-b3 wb: re-fault");
+            hal::uaccess::copy_to_user(mva + 5 * 4096 + 1, &[8u8]).expect("K-b3 wb: store 2");
+            let mut q = linux_abi::take_current_process().expect("K-b3 wb: proc");
+            let c0 = linux_abi::shm_file::wb_pages();
+            assert_eq!(sys(&mut q, 74, fd as u64, 0, 0, 0), 0, "K-b3 wb: fsync 2");
+            assert_eq!(linux_abi::shm_file::wb_pages() - c0, 1, "K-b3 wb: second fsync cost");
+            let d = q.vfs.read_file("/", "g").expect("K-b3 wb: read 2");
+            assert_eq!(d.page(5)[1], 8, "K-b3 wb: store after writeback lost");
+            hal::paging::switch_pml4(kernel_pml4);
+            drop(q);
+            let _ = hal::paging::destroy_user_pml4(space);
+        }
+        kprintln!("[rust-kernel] K-b3 ok: shared file writeback copies only written pages (2 of 64), later stores kept");
 
         hal::paging::switch_pml4(kernel_pml4);
         kprintln!(

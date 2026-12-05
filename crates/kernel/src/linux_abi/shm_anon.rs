@@ -19,6 +19,9 @@ pub(crate) struct ShmObject {
     /// `Some` for a `MAP_SHARED` file mapping (see `shm_file`): the page
     /// cache of that inode, written back into the VFS.
     pub(crate) file: Option<super::shm_file::FileBack>,
+    /// File objects: pages written since the last writeback (a file page
+    /// is mapped writable only by a write fault, which records it here).
+    pub(crate) dirty: SpinLock<crate::shm_dirty::DirtySet>,
 }
 
 /// Frames held by more than one object (a live object and its freeze
@@ -67,6 +70,7 @@ impl ShmObject {
         Self {
             pages: SpinLock::new(BTreeMap::new()),
             file: None,
+            dirty: SpinLock::new(crate::shm_dirty::DirtySet::new()),
         }
     }
 
@@ -74,6 +78,7 @@ impl ShmObject {
         Self {
             pages: SpinLock::new(BTreeMap::new()),
             file: Some(file),
+            dirty: SpinLock::new(crate::shm_dirty::DirtySet::new()),
         }
     }
 
@@ -142,6 +147,17 @@ impl ShmObject {
             pages.insert(index, owner);
             fresh = true;
         }
+        // A file page is mapped writable only by a write fault, which
+        // records it dirty first (O(dirty) writeback, `shm_dirty`): a
+        // store through a read-only mapping faults back here.
+        let flags = if self.file.is_none() {
+            flags
+        } else if write && writable {
+            self.dirty.lock().mark(index);
+            flags
+        } else {
+            hal::paging::PageFlags(flags.0 & !hal::paging::FLAG_WRITABLE)
+        };
         hal::paging::map_4k_shm(va, &pages[&index], flags).map_err(|_| ShmErr::Full)?;
         Ok(Faulted::Mapped(fresh))
     }
@@ -167,6 +183,7 @@ impl ShmObject {
         Some(Self {
             pages: SpinLock::new(out),
             file: None,
+            dirty: SpinLock::new(crate::shm_dirty::DirtySet::new()),
         })
     }
 
@@ -174,6 +191,7 @@ impl ShmObject {
     /// the caller has unmapped them everywhere first).
     pub(crate) fn truncate_from(&self, first: u64) {
         let gone = self.pages.lock().split_off(&first);
+        self.dirty.lock().forget_from(first);
         for owner in gone.into_values() {
             drop_owner(owner);
         }

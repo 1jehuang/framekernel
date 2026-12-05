@@ -133,6 +133,66 @@ pub(crate) fn get_or_create(vfs: &CowVfs, key: &str) -> Option<Arc<ShmObject>> {
     Some(obj)
 }
 
+/// Pages copied by writebacks so far (cost tests: O(dirty)).
+static WB_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn wb_pages() -> usize {
+    WB_PAGES.load(Ordering::Relaxed)
+}
+
+/// O(dirty pages) writeback (K-b3): copy only the pages written since the
+/// last writeback, in the `shm_dirty` order. Take the recorded indices
+/// under the page lock (a write fault records and maps under it, so it is
+/// either wholly before the take or re-records after), unmap them from
+/// every mapper (`tasks::shm_zap`; a later store write-faults and
+/// re-records), and copy only after every CPU acknowledged the flush. If
+/// the zap or a shootdown failed, the pages stay recorded (a still
+/// writable mapping's stores are caught by the next writeback) and are
+/// copied anyway. The caller must not hold its mm lock.
+pub(crate) fn writeback_dirty(cur: &super::ProcessContext, o: &Arc<ShmObject>) {
+    let Some(_f) = o.file.as_ref() else {
+        return;
+    };
+    #[cfg(test)]
+    _f.wb.fetch_add(1, Ordering::Relaxed);
+    let taken = {
+        let _pages = o.pages();
+        o.dirty.lock().take()
+    };
+    if taken.pages().is_empty() {
+        return;
+    }
+    let failed0 = hal::tlb::stats().1;
+    let mut zapped = true;
+    let idx = taken.pages();
+    let mut k = 0;
+    while k < idx.len() {
+        // One zap per run of consecutive indices.
+        let lo = idx[k];
+        let mut hi = lo + 1;
+        k += 1;
+        while k < idx.len() && idx[k] == hi {
+            hi += 1;
+            k += 1;
+        }
+        zapped &= super::tasks::shm_zap(cur, o, lo, hi);
+    }
+    if zapped && hal::tlb::stats().1 == failed0 {
+        let p = taken.protected(crate::shm_dirty::WpAcked::after_acked_flush());
+        o.copy_back(Some(p.pages()));
+    } else {
+        let pages: Vec<u64> = taken.pages().to_vec();
+        {
+            let _pages = o.pages();
+            let mut d = o.dirty.lock();
+            for &i in &pages {
+                d.mark(i);
+            }
+        }
+        o.copy_back(Some(&pages));
+    }
+}
+
 impl ShmObject {
     /// Current payload of the backing file.
     pub(crate) fn file_data(&self) -> Option<Arc<FileData>> {
@@ -144,25 +204,38 @@ impl ShmObject {
     /// exit, freeze, and before any read of the payload). Only pages whose
     /// bytes differ are rewritten; the file length never changes here.
     pub(crate) fn writeback(&self) {
+        #[cfg(test)]
+        if let Some(f) = self.file.as_ref() {
+            f.wb.fetch_add(1, Ordering::Relaxed);
+        }
+        self.copy_back(None);
+    }
+
+    /// Copy the pages `only` (all resident pages if `None`) into the VFS
+    /// payload where their bytes differ.
+    fn copy_back(&self, only: Option<&[u64]>) {
         let Some(f) = self.file.as_ref() else {
             return;
         };
-        #[cfg(test)]
-        f.wb.fetch_add(1, Ordering::Relaxed);
         let snap: Vec<(u64, alloc::boxed::Box<[u8; PAGE]>)> = {
             let pages = self.pages();
-            pages
-                .iter()
-                .map(|(&i, o)| {
-                    let mut b = alloc::boxed::Box::new([0u8; PAGE]);
-                    o.read_page(&mut b);
-                    (i, b)
-                })
-                .collect()
+            let read = |(i, o): (u64, &hal::mm::ShmOwner)| {
+                let mut b = alloc::boxed::Box::new([0u8; PAGE]);
+                o.read_page(&mut b);
+                (i, b)
+            };
+            match only {
+                None => pages.iter().map(|(&i, o)| read((i, o))).collect(),
+                Some(idx) => idx
+                    .iter()
+                    .filter_map(|i| pages.get(i).map(|o| read((*i, o))))
+                    .collect(),
+            }
         };
         if snap.is_empty() {
             return;
         }
+        WB_PAGES.fetch_add(snap.len(), Ordering::Relaxed);
         let Ok(data) = f.vfs.read_file("/", &f.key) else {
             return;
         };
