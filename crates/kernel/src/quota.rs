@@ -185,6 +185,21 @@ impl TaskLedger {
 /// Atomics for the path-included lock-free core (Loom swaps these).
 mod ledger_sync {
     pub use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// `const fn` in production (see `hal::sync`).
+    macro_rules! shim_const_fn {
+        ($(#[$m:meta])* $v:vis fn $($rest:tt)*) => { $(#[$m])* $v const fn $($rest)* };
+    }
+    pub(crate) use shim_const_fn;
+
+    /// The real atomic with the stated orderings; the ghost block is for
+    /// the Verus world (`hal/src/sync_verus.rs`).
+    macro_rules! atomic_op {
+        ($a:expr => $op:ident($($arg:expr),*) @ $($ord:ident),+ ; $($ghost:tt)*) => {
+            $a.$op($($arg,)* $(::core::sync::atomic::Ordering::$ord),+)
+        };
+    }
+    pub(crate) use atomic_op;
 }
 #[path = "obj_ledger.rs"]
 mod obj_ledger;
@@ -195,20 +210,20 @@ mod obj_ledger;
 /// when the last reference (fd, in-flight SCM_RIGHTS packet, snapshot) drops:
 /// conservation is by construction (`prove_obj_ledger_conserves`).
 pub struct ObjLedger {
-    used: core::sync::atomic::AtomicU64,
+    used: obj_ledger::Used,
     max: core::sync::atomic::AtomicU64,
 }
 
 impl ObjLedger {
     pub const fn new(max: u64) -> Self {
         Self {
-            used: core::sync::atomic::AtomicU64::new(0),
+            used: obj_ledger::Used::new(),
             max: core::sync::atomic::AtomicU64::new(max),
         }
     }
 
     pub fn used(&self) -> u64 {
-        self.used.load(core::sync::atomic::Ordering::Relaxed)
+        self.used.load()
     }
 
     pub fn max(&self) -> u64 {
@@ -231,7 +246,7 @@ impl ObjLedger {
     /// table): pair every `Ok` with exactly one [`Self::sub`].
     pub(crate) fn try_add(&self, n: u64) -> Result<(), QuotaErr> {
         let max = self.max.load(core::sync::atomic::Ordering::Relaxed);
-        if obj_ledger::try_add_at(&self.used, max, n) {
+        if self.used.try_add(max, n) {
             Ok(())
         } else {
             Err(QuotaErr::OverLimit)
@@ -240,18 +255,18 @@ impl ObjLedger {
 
     /// Raw forced charge (thaw of already-charged objects).
     pub(crate) fn add_forced(&self, n: u64) {
-        obj_ledger::add_forced_at(&self.used, n);
+        self.used.add_forced(n);
     }
 
     /// Release a raw charge.
     pub(crate) fn sub(&self, n: u64) {
-        obj_ledger::sub_at(&self.used, n);
+        self.used.sub(n);
     }
 
     /// Charge without the limit check: re-creating objects that were already
     /// charged when first made (snapshot thaw copies), so they stay counted.
     pub fn charge_forced(&'static self, n: u64) -> KObj {
-        obj_ledger::add_forced_at(&self.used, n);
+        self.used.add_forced(n);
         KObj { l: self, n }
     }
 }
@@ -264,7 +279,7 @@ pub struct KObj {
 
 impl Drop for KObj {
     fn drop(&mut self) {
-        obj_ledger::sub_at(&self.l.used, self.n);
+        self.l.used.sub(self.n);
     }
 }
 

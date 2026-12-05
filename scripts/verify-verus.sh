@@ -191,6 +191,14 @@ MUTANTS=(
   "crates/kernel/verus/sigmail.rs|crates/kernel/src/sigmail.rs|pre.sig.insert(pid, pre.sig[pid].insert(s))|pre.sig.insert(pid, Set::empty().insert(s))|post_signal overwrites earlier queued bits (lost signal)"
   "crates/kernel/verus/sigmail.rs|crates/kernel/src/sigmail.rs|update unp = pre.unp.remove(id);|update unp = pre.unp;|take leaves the unpark queued (thread unparked twice)"
   "crates/kernel/verus/sigmail.rs|crates/kernel/src/sigmail.rs|            update pending = 0;|            update pending = pre.pending;|clear keeps a stale PENDING count"
+<<<<<<< scripts/verify-verus.sh
+  "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|charge_step(cur, n, max)|charge_step(cur, n, u64::MAX)|try_add ignores the limit (overcharge past max)"
+  "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|fetch_sub(n) @|fetch_sub(n / 2) @|sub releases less than charged (leaked quota)"
+  "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|fetch_add(n) @|fetch_add(n / 2) @|add_forced charges less than held (undercount)"
+  "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|                    ok = true;|                    ok = false;|try_add reports failure after a successful CAS (charge leaked)"
+  "crates/kernel/verus/obj_ledger.rs|crates/kernel/src/obj_ledger.rs|            update used = pre.used + n;|            update used = pre.used + n + 1;|charge_limited bumps used off by one"
+=======
+>>>>>>> scripts/verify-verus.sh.theirs
   "crates/kernel/verus/snapshot_reader.rs|crates/kernel/src/snapshot_reader.rs|        if self.b.len() < n {|        if self.b.len() < n - 1 {|take reads past the end of the image"
   "crates/kernel/verus/snapshot_reader.rs|crates/kernel/src/snapshot_reader.rs|        if n > self.b.len() as u64 {|        if n > self.b.len() as u64 + 1 {|count exceeds the bytes left (unbounded allocation)"
   "crates/hal/verus/dma_ledger.rs|crates/hal/src/dma_ledger.rs|        if self.did[i] != did {|        if false {|IOMMU revoke strips another domain's DMA grant"

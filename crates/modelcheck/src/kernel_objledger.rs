@@ -6,23 +6,50 @@
 //! exactly accepted charges + forced charges - releases (no lost update).
 
 mod ledger_sync {
-    pub use loom::sync::atomic::{AtomicU64, Ordering};
+    pub(crate) use crate::loom_world::sync::{AtomicU64, Ordering, atomic_op, shim_const_fn};
 }
 #[path = "../../kernel/src/obj_ledger.rs"]
 pub mod obj_ledger;
 
 #[cfg(test)]
 mod tests {
-    use super::obj_ledger::{add_forced_at, sub_at, try_add_at};
+    use super::obj_ledger::Used;
     use loom::sync::Arc;
     use loom::sync::atomic::{AtomicU64, Ordering};
     use loom::thread;
 
+    /// A counter the race below can drive: the production `Used`, or a raw
+    /// atomic for the checker-sanity mutant.
+    trait Ctr: Send + Sync + 'static {
+        fn mk() -> Self;
+        fn get(&self) -> u64;
+    }
+    impl Ctr for Used {
+        fn mk() -> Self {
+            Used::new()
+        }
+        fn get(&self) -> u64 {
+            self.load()
+        }
+    }
+    impl Ctr for AtomicU64 {
+        fn mk() -> Self {
+            AtomicU64::new(0)
+        }
+        fn get(&self) -> u64 {
+            self.load(Ordering::SeqCst)
+        }
+    }
+
+    fn try_add_at(u: &Used, max: u64, n: u64) -> bool {
+        u.try_add(max, n)
+    }
+
     /// Two CPUs race limited charges of 2 against max 3 from usage 0:
     /// exactly one wins, usage is 2.
-    fn race(add: fn(&AtomicU64, u64, u64) -> bool) {
+    fn race<C: Ctr>(add: fn(&C, u64, u64) -> bool) {
         loom::model(move || {
-            let used = Arc::new(AtomicU64::new(0));
+            let used = Arc::new(C::mk());
             let hs: Vec<_> = (0..2)
                 .map(|_| {
                     let u = used.clone();
@@ -33,7 +60,7 @@ mod tests {
                 .into_iter()
                 .map(|h| h.join().unwrap() as u64)
                 .sum::<u64>();
-            let fin = used.load(Ordering::SeqCst);
+            let fin = used.get();
             assert!(fin <= 3, "limited charges exceeded max: {fin}");
             assert_eq!(fin, 2 * wins, "lost update");
         });
@@ -48,19 +75,20 @@ mod tests {
     #[test]
     fn mixed_charge_forced_release_conserves() {
         loom::model(|| {
-            let used = Arc::new(AtomicU64::new(1));
+            let used = Arc::new(Used::new());
+            used.add_forced(1);
             let a = {
                 let u = used.clone();
                 thread::spawn(move || try_add_at(&u, 4, 2))
             };
             let b = {
                 let u = used.clone();
-                thread::spawn(move || add_forced_at(&u, 3))
+                thread::spawn(move || u.add_forced(3))
             };
-            sub_at(&used, 1);
+            used.sub(1);
             let ok = a.join().unwrap();
             b.join().unwrap();
-            assert_eq!(used.load(Ordering::SeqCst), 3 + if ok { 2 } else { 0 });
+            assert_eq!(used.load(), 3 + if ok { 2 } else { 0 });
         });
     }
 
