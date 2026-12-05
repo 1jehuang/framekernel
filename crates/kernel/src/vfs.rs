@@ -4,10 +4,11 @@
 //! `Arc<VfsLayer>` snapshots. Taking a snapshot, forking a parallel sandbox,
 //! or rolling back a destructive command is O(1) with zero file copying.
 
-use crate::overlay_step::{visible, Slot, Source};
+use crate::overlay_move::{plan, under};
+use crate::overlay_step::{Slot, Source, visible};
 use crate::vfs_errno::{
-    link_decide, rename_decide, rmdir_decide, unlink_decide, Anc, Fail, Kind, RenameAct,
-    RenameFacts,
+    Anc, Fail, Kind, RenameAct, RenameFacts, link_decide, rename_decide, rmdir_decide,
+    unlink_decide,
 };
 
 /// The `VfsError` of a proved errno decision.
@@ -2203,18 +2204,25 @@ impl VfsState {
 
     /// Collect subtree entries newest-first, retaining whiteouts until older layers are merged.
     fn descendants(&self, path: &str) -> BTreeMap<String, OverlayEntry> {
+        // Candidates: every key under `path/` in the overlay or any layer
+        // (ordered-map range, trusted). Each is resolved through
+        // `lookup_entry` (the proved `visible` + merged index), so the
+        // result is exactly the visible subtree the overlay model moves.
         let prefix = format!("{path}/");
         let mut found = BTreeMap::new();
         let layers = core::iter::successors(self.base.as_deref(), |layer| layer.parent.as_deref());
         for map in core::iter::once(&self.overlay).chain(layers.map(|l| &l.entries)) {
-            for (key, entry) in map
+            for (key, _) in map
                 .range(prefix.clone()..)
                 .take_while(|(key, _)| key.starts_with(&prefix))
             {
-                found.entry(key.clone()).or_insert_with(|| entry.clone());
+                if !found.contains_key(key) {
+                    if let Some(e) = self.lookup_entry(key) {
+                        found.insert(key.clone(), e.clone());
+                    }
+                }
             }
         }
-        found.retain(|_, e| !matches!(e, OverlayEntry::Whiteout));
         found
     }
 
@@ -2231,7 +2239,7 @@ impl VfsState {
         }
         let old = Self::normalize_path(cwd, old)?;
         let new = Self::normalize_path(cwd, new)?;
-        let below = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
+        let below = |a: &str, b: &str| under(a.as_bytes(), b.as_bytes());
         let (src_k, dst_k) = (self.kind(&old), self.kind(&new));
         let facts = RenameFacts {
             old_anc: self.anc(&old),
@@ -2266,6 +2274,17 @@ impl VfsState {
             BTreeMap::new()
         };
         moves.insert(old.clone(), src);
+        // Destinations from the Verus-proved `overlay_move::plan`: each is
+        // its source rebased under `new`, none is a source and none
+        // repeats, so this one-at-a-time loop equals the simultaneous
+        // `Rename` step of the `overlay_step` model.
+        let froms: Vec<Vec<u8>> = moves.keys().map(|k| k.as_bytes().to_vec()).collect();
+        let tos = plan(&froms, old.as_bytes(), new.as_bytes())
+            .ok_or(VfsError::InvalidPath)?
+            .into_iter()
+            .map(String::from_utf8) // UTF-8 suffix onto a UTF-8 prefix: never fails
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(|_| VfsError::InvalidPath)?;
         // Every destination becomes this sandbox's inode; names copied up
         // from a lower layer are new ones (ENOSPC before anything moves).
         let copied_up = moves
@@ -2276,8 +2295,7 @@ impl VfsState {
             return Err(VfsError::QuotaExceeded);
         }
         let mut renumber = Vec::with_capacity(moves.len());
-        for (from, entry) in moves {
-            let to = format!("{new}{}", &from[old.len()..]);
+        for ((from, entry), to) in moves.into_iter().zip(tos) {
             renumber.push((self.ino(&from), from.clone(), to.clone()));
             self.drop_name(&to);
             let charge = self.charges.remove(&from).unwrap_or(0);

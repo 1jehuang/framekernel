@@ -335,9 +335,18 @@ fn rename_and_link_errno_order_like_linux() {
     v.write_file("/", "/w/b", b"x").unwrap();
     assert_eq!(v.rename("/", "/w/b", "/w", false), Err(VfsError::NotEmpty));
     v.mkdir("/", "/d").unwrap();
-    assert_eq!(v.link("/", "/d", "/w/b", false), Err(VfsError::AlreadyExists));
-    assert_eq!(v.link("/", "/d", "/w/c", false), Err(VfsError::NotPermitted));
-    assert_eq!(v.rename("/", "/d", "/d/e", false), Err(VfsError::InvalidPath));
+    assert_eq!(
+        v.link("/", "/d", "/w/b", false),
+        Err(VfsError::AlreadyExists)
+    );
+    assert_eq!(
+        v.link("/", "/d", "/w/c", false),
+        Err(VfsError::NotPermitted)
+    );
+    assert_eq!(
+        v.rename("/", "/d", "/d/e", false),
+        Err(VfsError::InvalidPath)
+    );
     // Rename over a whiteout: `/w/b` deleted in a later overlay than its
     // snapshot, then reused as a rename target.
     let _snap = v.snapshot();

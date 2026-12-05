@@ -25,6 +25,7 @@ mod linux_abi;
 pub mod mount_path;
 pub mod mounts;
 pub mod net;
+pub mod overlay_move;
 pub mod overlay_step;
 pub mod ownership;
 pub mod pathwalk;
