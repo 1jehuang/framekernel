@@ -1720,6 +1720,8 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         s.root = None;
         // Next tenant: fresh id space (no cross-tenant fork-rate channel).
         PIDS.lock().reset();
+        // Snapshots are owned by session pids: they end with the session.
+        live_snapshot::end_session();
         s.base = 0;
         s.ns_refs.clear();
         s.mailbox.clear();

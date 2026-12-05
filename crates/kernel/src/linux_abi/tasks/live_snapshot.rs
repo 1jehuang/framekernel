@@ -142,9 +142,30 @@ fn take_file_shm(
 }
 
 static SNAPSHOTS: SpinLock<BTreeMap<u64, LiveSnapshot>> = SpinLock::new(BTreeMap::new());
+/// Snapshot ids of the current session. Reset by `end_session`, so a
+/// tenant's ids never encode how many snapshots earlier tenants took.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Thawed filesystem namespace ids (0 is the session's own).
 static NEXT_NS: AtomicU64 = AtomicU64::new(1);
+
+/// Session teardown: free every live snapshot and restart the id spaces.
+/// Owners are session pids, and pids restart each session (`pid_space`),
+/// so a snapshot that outlived its session could be thawed by whichever
+/// next-tenant task got the same pid. Before pid reset these were already
+/// unreachable (owner pid never recurs), so only leaked memory is lost.
+pub(in crate::linux_abi) fn end_session() {
+    let snaps = core::mem::take(&mut *SNAPSHOTS.lock());
+    for (_, mut snap) in snaps {
+        snap.proc.close_all_fds();
+        for m in snap.members.iter_mut() {
+            m.proc.close_all_fds();
+            let _ = paging::destroy_user_pml4(m.pml4);
+        }
+        let _ = paging::destroy_user_pml4(snap.pml4);
+    }
+    NEXT_ID.store(1, Ordering::Relaxed);
+    NEXT_NS.store(1, Ordering::Relaxed);
+}
 /// `[acct]` timings: last freeze / thaw cost in ns.
 static LAST_FREEZE_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_THAW_NS: AtomicU64 = AtomicU64::new(0);
