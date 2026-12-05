@@ -7,6 +7,7 @@ pub mod arena;
 pub mod bench;
 pub mod caps;
 pub mod cas;
+pub mod cas_acl;
 pub mod cas_admit;
 pub mod cgroup_members;
 pub mod clock;

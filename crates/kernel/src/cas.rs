@@ -30,46 +30,12 @@ pub enum Reader {
     Tenant(TenantId),
 }
 
-/// Readers of one blob: public, or the tenants that interned it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Acl {
-    public: bool,
-    owners: Vec<TenantId>,
-}
+use crate::cas_acl::{Slot, probe, visible};
 
-impl Acl {
-    pub fn of(label: Label) -> Self {
-        match label {
-            Label::Public => Acl {
-                public: true,
-                owners: Vec::new(),
-            },
-            Label::Private(t) => Acl {
-                public: false,
-                owners: alloc::vec![t],
-            },
-        }
-    }
-    /// Another intern of the same bytes widens access only to its labeller
-    /// (it demonstrably has the bytes) or to everyone if it is public.
-    pub fn add(&mut self, label: Label) {
-        match label {
-            Label::Public => {
-                self.public = true;
-                self.owners.clear();
-            }
-            Label::Private(t) => {
-                if !self.public && !self.owners.contains(&t) {
-                    self.owners.push(t);
-                }
-            }
-        }
-    }
-    pub fn readable_by(&self, r: Reader) -> bool {
-        match r {
-            Reader::ControlPlane => true,
-            Reader::Tenant(t) => self.public || self.owners.contains(&t),
-        }
+fn owner(label: Label) -> Option<u64> {
+    match label {
+        Label::Public => None,
+        Label::Private(t) => Some(t.0),
     }
 }
 
@@ -142,8 +108,14 @@ impl CasDigest {
 }
 
 /// Host-wide deduplicated read-only CAS page cache.
+///
+/// Public blobs are one physical copy for every tenant. Private blobs are
+/// deduplicated only within their tenant (`cas_acl`, Verus): what an intern
+/// or lookup by tenant `t` returns depends only on public blobs and `t`'s
+/// own, never on what other tenants hold. There is no eviction: blobs are
+/// `Arc`-held by every mapping and the cache only grows to `max_bytes`.
 pub struct SharedCasCache {
-    blobs: BTreeMap<CasDigest, (Arc<[u8]>, Acl)>,
+    blobs: BTreeMap<(CasDigest, Slot), Arc<[u8]>>,
     total_bytes: usize,
     max_bytes: usize,
     hits: u64,
@@ -165,27 +137,34 @@ impl SharedCasCache {
 
     /// Insert or deduplicate an immutable blob under `label`, returning its
     /// digest and a shared zero-copy handle. Returns `None` if inserting a new
-    /// blob would exceed `max_bytes`. Deduplication is physical only: a
-    /// private blob stays unreadable to other tenants.
+    /// blob would exceed `max_bytes`.
     pub fn intern(&mut self, data: &[u8], label: Label) -> Option<(CasDigest, Arc<[u8]>)> {
         self.intern_at(CasDigest::of(data), data, label)
     }
 
-    /// `intern` under a given digest. Whether to share an existing blob is
-    /// decided by `cas_admit::admit` (Verus-proved): only onto identical
-    /// bytes, never onto a mere digest match.
+    /// `intern` under a given digest. Probes only the public slot and the
+    /// labeller's own (`cas_acl::probe`); whether to share is decided by
+    /// `cas_admit::admit` (Verus-proved): only onto identical bytes.
     fn intern_at(
         &mut self,
         digest: CasDigest,
         data: &[u8],
         label: Label,
     ) -> Option<(CasDigest, Arc<[u8]>)> {
-        let existing = self.blobs.get(&digest).map(|(b, _)| &b[..]);
+        let (public, home) = probe(owner(label));
+        // A public copy of these exact bytes serves a private intern too.
+        if home != public
+            && let Some(p) = self.blobs.get(&(digest, public))
+            && crate::cas_admit::same_bytes(p, data)
+        {
+            self.hits += 1;
+            return Some((digest, Arc::clone(p)));
+        }
+        let existing = self.blobs.get(&(digest, home)).map(|b| &b[..]);
         match crate::cas_admit::admit(existing, data, self.total_bytes, self.max_bytes) {
             Admit::Hit => {
-                let (existing, acl) = self.blobs.get_mut(&digest)?;
+                let existing = self.blobs.get(&(digest, home))?;
                 self.hits += 1;
-                acl.add(label);
                 Some((digest, Arc::clone(existing)))
             }
             Admit::Collision => {
@@ -196,8 +175,7 @@ impl SharedCasCache {
             Admit::Insert => {
                 let arc: Arc<[u8]> = Arc::from(data);
                 self.total_bytes += data.len();
-                self.blobs
-                    .insert(digest, (Arc::clone(&arc), Acl::of(label)));
+                self.blobs.insert((digest, home), Arc::clone(&arc));
                 self.misses += 1;
                 Some((digest, arc))
             }
@@ -209,22 +187,43 @@ impl SharedCasCache {
         self.collisions
     }
 
-    /// Look up a blob by digest for `reader` (zero-copy `Arc` clone). A blob
-    /// the reader may not see is indistinguishable from a missing one, so
-    /// the lookup is no presence oracle for other tenants' content.
+    /// Look up a blob by digest for `reader` (zero-copy `Arc` clone). A
+    /// tenant sees only public blobs and its own: another tenant's blob is
+    /// indistinguishable from a missing one (no presence oracle).
     pub fn get(&mut self, digest: &CasDigest, reader: Reader) -> Option<Arc<[u8]>> {
-        match self.blobs.get(digest) {
-            Some((b, acl)) if acl.readable_by(reader) => {
-                self.hits += 1;
-                Some(Arc::clone(b))
+        let found = match reader {
+            Reader::Tenant(t) => {
+                let (public, home) = probe(Some(t.0));
+                // Own copy first: under a (forced) digest collision a
+                // tenant still gets the bytes it interned.
+                [home, public]
+                    .into_iter()
+                    .filter(|s| visible(*s, t.0))
+                    .find_map(|s| self.blobs.get(&(*digest, s)))
             }
-            _ => {
+            // Host control plane: any copy (export, cross-host sync).
+            Reader::ControlPlane => self
+                .blobs
+                .range((*digest, Slot::Public)..)
+                .next()
+                .filter(|((d, _), _)| d == digest)
+                .map(|(_, b)| b),
+        }
+        .cloned();
+        match found {
+            Some(b) => {
+                self.hits += 1;
+                Some(b)
+            }
+            None => {
                 self.misses += 1;
                 None
             }
         }
     }
 
+    /// Physical copies held (one per public blob, one per tenant per
+    /// private blob).
     pub fn unique_blobs(&self) -> usize {
         self.blobs.len()
     }
@@ -271,14 +270,74 @@ pub(crate) mod tests {
         assert!(cas.get(&d, Reader::Tenant(a)).is_some());
         assert!(cas.get(&d, Reader::Tenant(b)).is_none());
         assert!(cas.get(&d, Reader::ControlPlane).is_some());
-        // B interning the same bytes proves B has them: B may now read, and
-        // it shares the one physical copy.
+        // B interning the same bytes gets its own copy: nothing B observes
+        // (hit/miss, bytes charged) reveals that A holds them.
+        let before = (cas.stats(), cas.total_bytes());
         let (_, pb) = cas.intern(b"secret", Label::Private(b)).unwrap();
+        assert_eq!(cas.stats().1, before.0.1 + 1, "B's intern is a miss");
+        assert_eq!(cas.total_bytes(), before.1 + 6);
         let pa = cas.get(&d, Reader::Tenant(a)).unwrap();
-        assert!(Arc::ptr_eq(&pa, &pb));
+        assert!(!Arc::ptr_eq(&pa, &pb));
         assert!(cas.get(&d, Reader::Tenant(TenantId(3))).is_none());
         cas.intern(b"secret", Label::Public).unwrap();
         assert!(cas.get(&d, Reader::Tenant(TenantId(3))).is_some());
+    }
+
+    /// Noninterference: tenant B's observable results (each intern's
+    /// outcome and handle bytes, each lookup) are identical whether or not
+    /// tenant A interned anything private, for random histories.
+    #[test]
+    fn private_interns_are_unobservable_across_tenants() {
+        let (a, b) = (TenantId(1), TenantId(2));
+        for seed in 1..=100u64 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            let blobs: alloc::vec::Vec<alloc::vec::Vec<u8>> =
+                (0..6u8).map(|i| alloc::vec![i; 8]).collect();
+            let mut with_a = SharedCasCache::new(1 << 20);
+            let mut without = SharedCasCache::new(1 << 20);
+            for _ in 0..60 {
+                let blob = &blobs[rnd(6) as usize];
+                match rnd(4) {
+                    0 => {
+                        with_a.intern(blob, Label::Private(a));
+                    }
+                    1 => {
+                        let l = Label::Public;
+                        let r1 = with_a.intern(blob, l).map(|(d, v)| (d, v.to_vec()));
+                        let r2 = without.intern(blob, l).map(|(d, v)| (d, v.to_vec()));
+                        assert_eq!(r1, r2);
+                    }
+                    2 => {
+                        let h0 = (with_a.stats(), without.stats());
+                        let r1 = with_a
+                            .intern(blob, Label::Private(b))
+                            .map(|(d, v)| (d, v.to_vec()));
+                        let r2 = without
+                            .intern(blob, Label::Private(b))
+                            .map(|(d, v)| (d, v.to_vec()));
+                        assert_eq!(r1, r2);
+                        let hit = |s: (u64, u64), s0: (u64, u64)| s.0 > s0.0;
+                        assert_eq!(
+                            hit(with_a.stats(), h0.0),
+                            hit(without.stats(), h0.1),
+                            "seed {seed}: B's hit/miss leaks A"
+                        );
+                    }
+                    _ => {
+                        let d = CasDigest::of(blob);
+                        let r1 = with_a.get(&d, Reader::Tenant(b)).map(|v| v.to_vec());
+                        let r2 = without.get(&d, Reader::Tenant(b)).map(|v| v.to_vec());
+                        assert_eq!(r1, r2, "seed {seed}: B's lookup sees A");
+                    }
+                }
+            }
+        }
     }
 
     fn legacy_digest(data: &[u8]) -> [u64; 4] {
@@ -333,12 +392,25 @@ pub(crate) mod tests {
         let d = CasDigest(legacy_digest(&y));
         let (_, a) = cas.intern_at(d, &y, Label::Private(atk)).unwrap();
         assert_eq!(&a[..], &y[..]);
-        assert!(cas.intern_at(d, &x, Label::Public).is_none());
-        assert!(cas.intern_at(d, &x, Label::Private(vic)).is_none());
+        // Another tenant's private blob is invisible: the victim's intern of
+        // different bytes under the same digest is unaffected (no planted
+        // collision refuses it) and gets its own bytes.
+        let (_, v) = cas.intern_at(d, &x, Label::Private(vic)).unwrap();
+        assert_eq!(&v[..], &x[..]);
+        assert_eq!(cas.collisions(), 0);
+        // Within one slot a collision is refused, never aliased.
+        assert!(cas.intern_at(d, &x, Label::Private(atk)).is_none());
+        assert!(cas.intern_at(d, &y, Label::Private(vic)).is_none());
         assert_eq!(cas.collisions(), 2);
-        // The attacker's blob stays private and unchanged.
-        assert!(cas.get(&d, Reader::Tenant(vic)).is_none());
+        // A public intern of x is shared but never replaces y for the
+        // attacker; the attacker's blob stays private and unchanged.
+        assert_eq!(&cas.intern_at(d, &x, Label::Public).unwrap().1[..], &x[..]);
+        assert_eq!(&cas.get(&d, Reader::Tenant(vic)).unwrap()[..], &x[..]);
         assert_eq!(&cas.get(&d, Reader::Tenant(atk)).unwrap()[..], &y[..]);
+        assert_eq!(
+            &cas.get(&d, Reader::Tenant(TenantId(3))).unwrap()[..],
+            &x[..]
+        );
     }
 
     #[test]
@@ -352,38 +424,6 @@ pub(crate) mod tests {
         assert_eq!(
             CasDigest::of(&v),
             CasDigest::of_chunks([&v[..7], &v[7..4096], &v[4096..]])
-        );
-    }
-}
-
-#[allow(unexpected_cfgs)]
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    fn any_label() -> Label {
-        if kani::any() {
-            Label::Public
-        } else {
-            Label::Private(TenantId(kani::any::<u8>() as u64))
-        }
-    }
-
-    /// share_public_only (production `Acl`): after any two interns of the
-    /// same bytes, a tenant can read the blob iff some intern was `Public`
-    /// or was labelled with that tenant.
-    #[kani::proof]
-    #[kani::unwind(4)]
-    fn share_public_only_cas_acl() {
-        let l1 = any_label();
-        let l2 = any_label();
-        let mut acl = Acl::of(l1);
-        acl.add(l2);
-        let t = TenantId(kani::any::<u8>() as u64);
-        let allowed = |l: Label| l == Label::Public || l == Label::Private(t);
-        assert_eq!(
-            acl.readable_by(Reader::Tenant(t)),
-            allowed(l1) || allowed(l2)
         );
     }
 }
