@@ -262,6 +262,11 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
         if t & (PAGE - 1) != 0 || t & !PTE_ADDR_MASK != 0 {
             return Err(DmaError::BadAddress);
         }
+        // `grant` is idempotent for the same owner: an allocator handing back
+        // a live table frame would alias two tables, so demand a fresh frame.
+        if self.ledger.owner(t >> 12).is_some() {
+            return Err(DmaError::Conflict);
+        }
         self.ledger.grant(DID_IOMMU, t >> 12)?;
         Ok(t)
     }
@@ -2782,6 +2787,7 @@ mod proofs {
         });
         let (pd, pf): (u16, u64) = (kani::any(), kani::any());
         let _ = s.ledger.grant(pd, pf);
+        let held = s.ledger.owner(pf) == Some(pd);
         let other: u64 = kani::any();
         let before = s.ledger.owner(other);
         let mut w = SpaceWalk {
@@ -2793,7 +2799,7 @@ mod proofs {
                 Some(t) => {
                     assert!(t & (PAGE - 1) == 0 && t & !PTE_ADDR_MASK == 0);
                     assert!(w.sp.ledger.owner(t >> 12) == Some(DID_IOMMU));
-                    assert!(!(pd == DID_IOMMU && pf == t >> 12));
+                    assert!(!(held && pf == t >> 12));
                     let i: usize = kani::any();
                     kani::assume(i < 512);
                     assert!(w.io_read(t, i) == 0);

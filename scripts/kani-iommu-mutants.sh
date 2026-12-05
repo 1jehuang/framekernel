@@ -13,9 +13,9 @@ open(p,'w').write(s)
 PY
   if cargo kani -p hal --lib --output-format terse -Z stubbing --harness "$2" >${TMPDIR:-/tmp}/rkmut-$1.log 2>&1; then echo "$1 SURVIVED"; else echo "$1 KILLED"; grep -m4 -E "VERIFICATION:|Failed Checks|^error(\[|:)|Check [0-9]+:.*FAILURE" ${TMPDIR:-/tmp}/rkmut-$1.log; fi
 }
-H1=prove_vtd_context_install_fail_closed H4=prove_revoke_releases_only_after_invalidation H6=prove_inv_sync_wait_ordering
+H1=prove_vtd_context_install_fail_closed H4=prove_revoke_releases_only_after_invalidation H6=prove_inv_sync_wait_ordering H7=prove_spacewalk_io_mem_contract
 cp ${TMPDIR:-/tmp}/rkmut-orig.rs $F
-for h in $H1 $H4 $H6; do cargo kani -p hal --lib --output-format terse -Z stubbing --harness $h >${TMPDIR:-/tmp}/rkmut-base-$h.log 2>&1 && echo "BASE $h OK" || { echo "BASE $h FAIL"; tail -5 ${TMPDIR:-/tmp}/rkmut-base-$h.log; }; done
+for h in $H1 $H4 $H6 $H7; do cargo kani -p hal --lib --output-format terse -Z stubbing --harness $h >${TMPDIR:-/tmp}/rkmut-base-$h.log 2>&1 && echo "BASE $h OK" || { echo "BASE $h FAIL"; tail -5 ${TMPDIR:-/tmp}/rkmut-base-$h.log; }; done
 mut M1 $H1 '
 a="        self.mem.write(ctx, devfn as usize * 2 + 1, hi);\n        self.mem.write(ctx, devfn as usize * 2, lo);"
 b="        self.mem.write(ctx, devfn as usize * 2, lo);\n        self.mem.write(ctx, devfn as usize * 2 + 1, hi);"
@@ -43,5 +43,17 @@ a="    q.arm();\n    for &d in descs {"
 assert a in s; s=s.replace(a,"    for &d in descs {",1)
 a="    q.ring();\n    let mut n = 0;"
 assert a in s; s=s.replace(a,"    q.ring();\n    q.arm();\n    let mut n = 0;",1)'
+mut M8 $H7 '
+a="if t & (PAGE - 1) != 0 || t & !PTE_ADDR_MASK != 0 {"
+assert a in s; s=s.replace(a,"if t & (PAGE - 1) != 0 {",1)'
+mut M9 $H7 '
+a="        match self.sp.alloc_table() {"
+assert a in s; s=s.replace(a,"        match self.sp.mem.alloc_table().ok_or(DmaError::NoMemory) {",1)'
+mut M10 $H7 '
+a="                self.err = Some(e);"
+assert a in s; s=s.replace(a,"                let _ = e;",1)'
+mut M11 $H7 '
+a="        if self.ledger.owner(t >> 12).is_some() {\n            return Err(DmaError::Conflict);\n        }\n"
+assert a in s; s=s.replace(a,"",1)'
 cp ${TMPDIR:-/tmp}/rkmut-orig.rs $F
 cp ${TMPDIR:-/tmp}/rkmut-orig.rs $F
