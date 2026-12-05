@@ -4,6 +4,8 @@ use crate::mm::PhysFrame;
 
 #[path = "pt_core.rs"]
 pub(crate) mod pt_core;
+#[path = "protect_plan.rs"]
+pub(crate) mod protect_plan;
 
 pub use pt_core::{
     COW_GEN_MASK, COW_SOFT, FLAG_COW, FLAG_COW_W, FLAG_HUGE, FLAG_NO_EXECUTE, FLAG_PRESENT,
@@ -2649,38 +2651,13 @@ pub(crate) mod walk {
         if !leaf_live(e) {
             return None;
         }
-        let (fl, soft, broken) =
-            if e & (FLAG_SHARED | FLAG_SHM) == FLAG_SHARED && flags.0 & FLAG_WRITABLE != 0 {
-                (flags, 0, true)
-            } else if e & FLAG_COW != 0 {
-                // Fork CoW: the frame may still be shared, so W stays clear and
-                // the new permission is recorded in `FLAG_COW_W`; a write breaks
-                // the share in `cow_fault`.
-                let w = if flags.0 & FLAG_WRITABLE != 0 {
-                    FLAG_COW_W
-                } else {
-                    0
-                };
-                (
-                    PageFlags(flags.0 & !FLAG_WRITABLE),
-                    (e & (FLAG_COW | COW_GEN_MASK)) | w,
-                    false,
-                )
-            } else if e & FLAG_SHARED != 0 {
-                (flags, e & (FLAG_SHARED | FLAG_SHM), false)
-            } else {
-                (flags, 0, false)
-            };
-        // Same admission as `map_4k_soft_in`; a refused leaf ends unmapped,
-        // exactly as the former unmap + failed reinstall did.
-        let leaf =
-            if broken || !soft_bits_admitted(soft, fl.0) || fl.0 & (FLAG_SHARED | COW_SOFT) != 0 {
-                None
-            } else {
-                checked_leaf_4k(va, e & ADDR, fl).ok().map(|l| l | soft)
-            };
+        // Verus (`protect_plan::protect_leaf`): a shared CAS leaf is never
+        // left writable, a CoW leaf never gets hardware W and keeps its mark,
+        // the frame is kept; a refused leaf ends unmapped (leaf 0).
+        let (l, broken) = super::protect_plan::protect_leaf(va, e, flags);
+        let leaf = if l != 0 { Some(l) } else { None };
         if let Some(l) = leaf {
-            let user_bit = fl.0 & FLAG_USER;
+            let user_bit = flags.0 & FLAG_USER;
             for (t, i, a) in anc {
                 if a & user_bit != user_bit {
                     m.write(t, i, a | user_bit);
