@@ -756,6 +756,19 @@ mod x86_64 {
     /// acknowledged; on a failed shootdown they are leaked, never reused.
     /// The unmap of `pages` pages, failing with `-ENOMEM` (nothing unmapped) when
     /// unsharing a lazily shared boundary table cannot get its <= 6 frames.
+    /// Phase A of a two-phase unmap: unshare the range's boundary paths
+    /// and drop covered shared subtrees of the active space, so a later
+    /// `try_unmap_owned_range` of the same range needs no frame (proved in
+    /// fork_tests / paging_cost_proofs) unless a fork re-shared it since.
+    /// Changes nothing user-visible; `-ENOMEM` if a table cannot be had.
+    pub fn try_prepare_unmap(start: u64, pages: u64) -> Result<(), i64> {
+        if fork_mapping_locked(read_cr3()) {
+            return Ok(());
+        }
+        let end = start.saturating_add(pages.saturating_mul(PAGE_SIZE));
+        pt_share_hw::prepare_unmap(read_cr3(), start, end).map_err(|_| -12i64)
+    }
+
     pub fn try_unmap_owned_range(
         start: u64,
         pages: u64,
@@ -2280,6 +2293,20 @@ pub fn inject_pt_alloc_failures(n: u64) {
     x86_64::pt_share_hw::INJECT_FAIL.store(n, core::sync::atomic::Ordering::Release);
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = n;
+}
+
+/// Phase A of a two-phase unmap of `pages` pages from `start` in the active
+/// space: after it, `try_unmap_owned_range` of the same range allocates no
+/// page-table frame (unless a fork re-shared the tables in between). No
+/// user-visible change; `-ENOMEM` if unsharing needs a frame it cannot get.
+pub fn try_prepare_unmap(start: u64, pages: u64) -> Result<(), i64> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    return x86_64::try_prepare_unmap(start, pages);
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (start, pages);
+        Ok(())
+    }
 }
 
 /// Unmap a page range with batched TLB invalidation; private frames go to
@@ -4159,6 +4186,10 @@ mod tests {
 #[cfg(kani)]
 #[path = "paging_cost_proofs.rs"]
 mod paging_cost_proofs;
+
+#[cfg(kani)]
+#[path = "fork_cost_proofs.rs"]
+mod fork_cost_proofs;
 
 #[cfg(kani)]
 mod mapping_proofs {
