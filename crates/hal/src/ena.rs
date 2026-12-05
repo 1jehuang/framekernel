@@ -138,7 +138,7 @@ mod slots;
 pub use slots::{
     ADMIN_ENTRY_SIZE, ADMIN_QUEUE_DEPTH, BUF_SIZE, ENA_DOORBELL_WINDOW, ENA_RING_DEPTH,
     RX_CDESC_SIZE, RX_DESC_SIZE, TX_CDESC_SIZE, TX_DESC_SIZE, admin_slot_offset,
-    doorbell_offset_admitted, io_slot_offset,
+    doorbell_offset_admitted, io_slot_offset, owned_bit, rx_accept, tx_accept,
 };
 use slots::{BUF_FRAMES, BUFS_PER_FRAME};
 

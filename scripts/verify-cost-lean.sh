@@ -11,6 +11,7 @@ KERNEL_SRC_DIR="${KERNEL_SRC_DIR:-$ROOT/crates/kernel/src}"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 python3 "$ROOT/scripts/cost_lean.py" --check
 python3 "$ROOT/scripts/cost-profile-check.py" --self-test >/dev/null
+python3 "$ROOT/scripts/perf-op-contract.py" --self-test >/dev/null
 (cd "$LEAN" && lake build RkProofs.RustCost >/dev/null)
 cax=$(cd "$LEAN" && printf 'import RkProofs.RustCost\n%s\n' "$(for t in mmap_cycles munmap_cycles mprotect_cycles \
   rw_cycles worst_case snapshot_fork_cycles c8a_munmap1 c8i_munmap1 statStep_sound conservation idle_never_billed \

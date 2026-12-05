@@ -42,10 +42,29 @@ pub enum Op {
     CopyByte,
     /// Zeroing one 4 KiB page.
     Zero4k,
+    /// ENA completion distrust gate, per completion (1581afa):
+    /// `ena_slots::{rx_accept, tx_accept}` plus the device-ownership bit
+    /// check and clear. Boot-measured over a full ring.
+    EnaCdesc,
+    // Kernel perf rows (PROOF-COVERAGE "Kernel guarantees", perf). Not
+    // boot-measured: `calibrate` leaves them `None`; the .metal run
+    // (`scripts/aws-metal-calibrate.sh`) derives them from the workload's
+    // `[cost]` ticks/op and `[bench] tsc_hz`.
+    /// `syscall` + `sysret` round trip incl. KPTI CR3 pair (`getpid`).
+    SyscallRtt,
+    /// `fstat` on an open fd through the stat fast path, excl. entry/exit.
+    FstatFast,
+    /// User page fault on a present VMA (trap, walk, one frame map, iret).
+    PageFault,
+    /// Voluntary context switch between two tasks of one tenant
+    /// (`sched_yield` with a runnable peer), excl. entry/exit.
+    CtxSwitch,
+    /// `poll` wake: pipe write to a parked poller resumed on its CPU.
+    PollWake,
 }
 
 /// Number of [`Op`]s.
-pub const NOP: usize = 10;
+pub const NOP: usize = 16;
 /// Log names, indexed by `Op as usize`.
 pub const OP_NAMES: [&str; NOP] = [
     "cr3",
@@ -58,6 +77,22 @@ pub const OP_NAMES: [&str; NOP] = [
     "iotlb_inv",
     "copy_byte",
     "zero_4k",
+    "ena_cdesc",
+    "syscall_rtt",
+    "fstat_fast",
+    "page_fault",
+    "ctx_switch",
+    "poll_wake",
+];
+
+/// `[cost]` workload op (`hal::cost` row) each kernel perf [`Op`] is read
+/// from by the .metal calibration (`ticks / n`, TSC ticks).
+pub const WORKLOAD_OPS: [(Op, &str); 5] = [
+    (Op::SyscallRtt, "sys39"),
+    (Op::FstatFast, "sys5"),
+    (Op::PageFault, "fault"),
+    (Op::CtxSwitch, "sys24"),
+    (Op::PollWake, "sys7"),
 ];
 
 /// Latency per op in picoseconds (`None`: the CPU does not have the op).
@@ -102,6 +137,12 @@ pub const QEMU_KVM: CostProfile = CostProfile {
         None,
         ps(40),
         ns(160),
+        ns(21),
+        ns(900),
+        ns(300),
+        ns(2500),
+        ns(3000),
+        ns(8000),
     ],
 };
 /// c7i (Sapphire Rapids). UNCALIBRATED estimate.
@@ -119,6 +160,12 @@ pub const C7I: CostProfile = CostProfile {
         ns(1000),
         ps(40),
         ns(150),
+        ns(15),
+        ns(250),
+        ns(120),
+        ns(900),
+        ns(1200),
+        ns(3000),
     ],
 };
 /// c8i (Granite Rapids). UNCALIBRATED estimate.
@@ -136,6 +183,12 @@ pub const C8I: CostProfile = CostProfile {
         ns(1000),
         ps(35),
         ns(130),
+        ns(14),
+        ns(230),
+        ns(110),
+        ns(850),
+        ns(1100),
+        ns(2800),
     ],
 };
 /// c7a (Genoa, Zen 4). UNCALIBRATED estimate.
@@ -153,6 +206,12 @@ pub const C7A: CostProfile = CostProfile {
         ns(1500),
         ps(40),
         ns(140),
+        ns(14),
+        ns(220),
+        ns(110),
+        ns(800),
+        ns(1100),
+        ns(2800),
     ],
 };
 /// c8a (Turin, Zen 5). UNCALIBRATED estimate.
@@ -170,6 +229,12 @@ pub const C8A: CostProfile = CostProfile {
         ns(1500),
         ps(30),
         ns(120),
+        ns(13),
+        ns(200),
+        ns(100),
+        ns(750),
+        ns(1000),
+        ns(2600),
     ],
 };
 
@@ -293,11 +358,7 @@ pub const fn drift_finding(measured: Option<u64>, profiled: Option<u64>) -> Opti
     match (measured, profiled) {
         (Some(m), Some(p)) if m > 0 && p > 0 => {
             let r = (m as u128 * 100 / p as u128) as u64;
-            if r > 200 || r < 50 {
-                Some(r)
-            } else {
-                None
-            }
+            if r > 200 || r < 50 { Some(r) } else { None }
         }
         _ => None,
     }
@@ -317,7 +378,11 @@ pub struct Spread {
 impl Spread {
     /// `max * 100 / min`: 100 means every round agreed.
     pub const fn spread_x100(&self) -> u64 {
-        if self.min == 0 { 0 } else { (self.max as u128 * 100 / self.min as u128) as u64 }
+        if self.min == 0 {
+            0
+        } else {
+            (self.max as u128 * 100 / self.min as u128) as u64
+        }
     }
 }
 
@@ -348,7 +413,11 @@ pub fn summarize(rounds: &[Measured]) -> [Option<Spread>; NOP] {
         }
         let v = &mut v[..n];
         v.sort_unstable();
-        *slot = Some(Spread { min: v[0], median: v[n / 2], max: v[n - 1] });
+        *slot = Some(Spread {
+            min: v[0],
+            median: v[n / 2],
+            max: v[n - 1],
+        });
     }
     out
 }
@@ -359,10 +428,16 @@ pub fn summarize(rounds: &[Measured]) -> [Option<Spread>; NOP] {
 /// cannot raise a finding. Returns the median's `ratio_x100`.
 pub const fn robust_drift_finding(s: Option<Spread>, profiled: Option<u64>) -> Option<u64> {
     let Some(s) = s else { return None };
-    let Some(r) = drift_finding(Some(s.median), profiled) else { return None };
+    let Some(r) = drift_finding(Some(s.median), profiled) else {
+        return None;
+    };
     let Some(p) = profiled else { return None };
     let p = p as u128;
-    if (s.min as u128) * 100 > p * 200 || (s.max as u128) * 100 < p * 50 { Some(r) } else { None }
+    if (s.min as u128) * 100 > p * 200 || (s.max as u128) * 100 < p * 50 {
+        Some(r)
+    } else {
+        None
+    }
 }
 
 /// [`calibrate`] run [`ROUNDS`] times and [`summarize`]d.
@@ -395,7 +470,7 @@ pub fn detect() -> Option<&'static CostProfile> {
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod hw {
-    use super::{Measured, Op, NOP};
+    use super::{Measured, NOP, Op};
     use core::arch::asm;
     use core::arch::x86_64::{__cpuid, __cpuid_count};
 
@@ -519,6 +594,25 @@ mod hw {
             core::hint::black_box(&mut dst[..4096]).fill(0);
         });
         out[Op::Zero4k as usize] = Some(to_ps(c, 1));
+        drop(b);
+        // ENA distrust gate over a full ring of completions: ownership
+        // check, `rx_accept`/`tx_accept`, ownership clear (production fns).
+        let mut owned = [u64::MAX; crate::ena::ENA_RING_DEPTH / 64];
+        let n = crate::ena::ENA_RING_DEPTH;
+        let c = min_cycles(|| {
+            let o = core::hint::black_box(&mut owned);
+            for id in 0..n {
+                let (w, m) = crate::ena::owned_bit(id);
+                let own = o[w] & m != 0;
+                let rx = crate::ena::rx_accept(true, true, id as u16, 1500, 2048, own);
+                let tx = crate::ena::tx_accept(id as u16, own);
+                if rx.is_some() && tx {
+                    o[w] &= !m;
+                }
+            }
+            o.fill(u64::MAX);
+        });
+        out[Op::EnaCdesc as usize] = Some(to_ps(c, n as u64));
         out
     }
 }
@@ -609,7 +703,14 @@ mod tests {
             r[k][1] = if k == 2 { None } else { Some(1) };
         }
         let s = summarize(&r);
-        assert_eq!(s[0], Some(Spread { min: 10, median: 30, max: 50 }));
+        assert_eq!(
+            s[0],
+            Some(Spread {
+                min: 10,
+                median: 30,
+                max: 50
+            })
+        );
         assert_eq!(s[0].unwrap().spread_x100(), 500);
         assert_eq!(s[1], None);
         assert_eq!(s[2], None);
@@ -622,12 +723,41 @@ mod tests {
         assert_eq!(robust_drift_finding(sp(150, 300, 400), Some(100)), None);
         assert_eq!(robust_drift_finding(sp(10, 30, 60), Some(100)), None);
         // Every round beyond 2x: finding, reported at the median.
-        assert_eq!(robust_drift_finding(sp(250, 300, 900), Some(100)), Some(300));
+        assert_eq!(
+            robust_drift_finding(sp(250, 300, 900), Some(100)),
+            Some(300)
+        );
         assert_eq!(robust_drift_finding(sp(10, 20, 40), Some(100)), Some(20));
         // One wild round cannot raise a finding when the median is in range.
         assert_eq!(robust_drift_finding(sp(90, 110, 10_000), Some(100)), None);
         assert_eq!(robust_drift_finding(None, Some(100)), None);
         assert_eq!(robust_drift_finding(sp(300, 300, 300), None), None);
+    }
+
+    #[test]
+    fn perf_rows_priced_in_every_profile_and_read_from_workload() {
+        for p in PROFILES {
+            for op in [
+                Op::EnaCdesc,
+                Op::SyscallRtt,
+                Op::FstatFast,
+                Op::PageFault,
+                Op::CtxSwitch,
+                Op::PollWake,
+            ] {
+                assert!(p.ps[op as usize].is_some(), "{} {:?}", p.name, op);
+            }
+            // A fault or switch includes at least one syscall-class entry.
+            assert!(p.ps[Op::PageFault as usize] > p.ps[Op::FstatFast as usize]);
+        }
+        assert_eq!(OP_NAMES.len(), NOP);
+        assert_eq!(Op::PollWake as usize, NOP - 1);
+        for (op, row) in WORKLOAD_OPS {
+            assert!(
+                op as usize > Op::EnaCdesc as usize,
+                "{row}: boot-measured op"
+            );
+        }
     }
 
     #[test]
@@ -641,7 +771,11 @@ mod tests {
         for p in PROFILES {
             let amd = p.name.ends_with('a');
             assert_eq!(p.ps[Op::Invlpgb as usize].is_some(), amd, "{}", p.name);
-            assert!(!p.calibrated, "{}: no profile is metal-calibrated yet", p.name);
+            assert!(
+                !p.calibrated,
+                "{}: no profile is metal-calibrated yet",
+                p.name
+            );
         }
     }
 }

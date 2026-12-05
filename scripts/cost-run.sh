@@ -41,4 +41,12 @@ echo "[cost-run] $w rc=$rc cost_lines=$n"
 # The counters are the product; a workload failure is reported, not fatal,
 # as long as some ops were counted.
 [[ "$n" -gt 0 ]] || exit "${rc:-1}"
+# Kernel perf rows K-p1..K-p5: per-call op-count contracts (fatal).
+logs=()
+for f in "$ROOT"/target/qemu-rustc.serial.log "$ROOT"/target/ltp-qemu/serial.log; do
+  [[ -f "$f" ]] && logs+=("$f")
+done
+pc=0
+python3 "$ROOT/scripts/perf-op-contract.py" "${logs[@]}" || pc=$?
+[[ "$pc" -eq 1 ]] && exit 1
 exit 0
