@@ -205,7 +205,7 @@ justrust test -p hal --lib
   - [x] Intel VT-d DMA remapping: DMAR parsing, per-device second-level domains for NVMe/e1000/ENA, fault recording, Kani domain-confinement proofs, QEMU `scripts/run-qemu-iommu.sh` (AWS `.metal` acceptance pending)
   - [x] O(1) Snapshot Freeze/Thaw & Fork engine with clock resync and mandatory fork CSPRNG re-seed (`crates/kernel/src/snapshot.rs`)
   - [x] Kani formal verification proof harnesses & property tests for `hal::uaccess` and W^X paging (`crates/hal/src/proofs.rs`)
-- [ ] **M6: Production `justrust` & Jcode on AWS `.metal`**
+- [ ] **M6: Production `justrust` & Jcode on AWS `.metal`** (readiness gates for the Jcode sandbox: [docs/JCODE-SANDBOX-READINESS.md](docs/JCODE-SANDBOX-READINESS.md))
   - [x] Disposable AWS Nitro UEFI AMI/EBS Direct boot harness with bounded-TTL auto-termination (`scripts/aws-metal-boot-test.sh`)
   - [x] **Virtualized AWS Nitro boot verified (`c7i.large`, not `.metal`)**: UEFI `ExitBootServices`, 3,963 MiB RAM, ACPI MADT x2APIC (2 CPUs), 39 PCIe devices, real AWS EBS NVMe v1.4.0 DMA R/W (`serial="vol000068116513bcf60"`), per-process isolated PML4 + `clone_user_pml4`, and full `std` Rust + `musl` libc in Ring 3
   - [x] Hybrid BIOS+UEFI boot image for `legacy-bios` `.metal` (`BIOS_LAYOUT=hybrid`, `scripts/run-qemu-hybrid.sh` boots one image under SeaBIOS and OVMF; `BOOT_MODE=hybrid` boots on `c7i.metal-24xl`)
