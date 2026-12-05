@@ -97,22 +97,26 @@ mod x86_64 {
 
     #[inline]
     pub(super) unsafe fn write_cr3(pml4_phys: u64) {
-        // Shootdown scope: mark this CPU before it can cache a user root.
-        crate::tlb::note_cr3(pml4_phys & ADDR_MASK);
-        // PCID reuse (`crate::pcid_reuse`): a PCID released since this CPU
-        // last flushed it may still tag the previous owner's entries here;
-        // drop them (and the KPTI partner's) before loading it, NOFLUSH or
-        // not. Every CR3 load of a kernel PCID goes through here.
-        let p = (pml4_phys & 0x7ff) as u16;
-        if pcid::take_pending(crate::tlb::cpu_slot(), p) {
-            crate::tlb::invpcid_single_ctx(p);
-            crate::tlb::invpcid_single_ctx(p | crate::tlb::KPTI_USER_PCID_BIT);
-        }
-        crate::cost::add(crate::cost::Cost::Cr3Switch, 1);
-        // SAFETY: Caller guarantees `pml4_phys` is a valid, 4 KiB-aligned PML4 table.
-        unsafe {
-            asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
-        }
+        // IF=0 across note -> pending flush -> load: all three act on the same
+        // CPU (`note_cr3` CPU stability, rootset invariant).
+        crate::tlb::pinned_irq_off(|| {
+            // Shootdown scope: mark this CPU before it can cache a user root.
+            crate::tlb::note_cr3(pml4_phys & ADDR_MASK);
+            // PCID reuse (`crate::pcid_reuse`): a PCID released since this CPU
+            // last flushed it may still tag the previous owner's entries here;
+            // drop them (and the KPTI partner's) before loading it, NOFLUSH or
+            // not. Every CR3 load of a kernel PCID goes through here.
+            let p = (pml4_phys & 0x7ff) as u16;
+            if pcid::take_pending(crate::tlb::cpu_slot(), p) {
+                crate::tlb::invpcid_single_ctx(p);
+                crate::tlb::invpcid_single_ctx(p | crate::tlb::KPTI_USER_PCID_BIT);
+            }
+            crate::cost::add(crate::cost::Cost::Cr3Switch, 1);
+            // SAFETY: Caller guarantees `pml4_phys` is a valid, 4 KiB-aligned PML4 table.
+            unsafe {
+                asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
+            }
+        })
     }
 
     /// Median TSC cycles of one NOFLUSH reload of the live CR3 (same root and

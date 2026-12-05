@@ -318,6 +318,22 @@ pub struct X86 {
     root: u64,
 }
 
+/// H10/K-c target rule: a CPU gets a shootdown IPI iff it is online, may run
+/// user code (when user-scoped) and, for a root-scoped flush, may cache the
+/// root (`rootset::holds`). Kani `prove_ipi_count_equals_root_holders`: the
+/// production `shootdown` sends exactly one IPI to each such CPU other than
+/// the initiator and none to any other CPU.
+#[inline]
+fn wants_ipi(
+    online: bool,
+    user_only: bool,
+    user: impl FnOnce() -> bool,
+    root: u64,
+    holds: impl FnOnce() -> bool,
+) -> bool {
+    online && (!user_only || user()) && (root == 0 || holds())
+}
+
 impl Initiator for X86 {
     fn cpus(&self) -> usize {
         NCPUS.load(Ordering::Acquire) as usize
@@ -326,9 +342,13 @@ impl Initiator for X86 {
         self.me
     }
     fn is_target(&self, cpu: usize) -> bool {
-        ONLINE[cpu].load(Ordering::SeqCst)
-            && (!self.user_only || USER_CPU[cpu].load(Ordering::SeqCst))
-            && (self.root == 0 || rootset::holds(&CpuRoots(cpu), self.root))
+        wants_ipi(
+            ONLINE[cpu].load(Ordering::SeqCst),
+            self.user_only,
+            || USER_CPU[cpu].load(Ordering::SeqCst),
+            self.root,
+            || rootset::holds(&CpuRoots(cpu), self.root),
+        )
     }
     fn local_flush(&mut self, va: u64) {
         // KPTI: `invlpg` only reaches the current PCID, so also flush the
@@ -377,6 +397,19 @@ impl Responder for X86Responder {
     fn ack(&mut self, cpu: usize, generation: u64) {
         GEN.ack(cpu, generation);
     }
+}
+
+/// Run `f` with maskable interrupts off (previous IF restored), so it stays
+/// on one CPU: `paging::write_cr3` records the root in this CPU's root set
+/// and loads it on the same CPU (no migration or nested switch in between).
+#[inline]
+pub(crate) fn pinned_irq_off<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        hw::irq_off(f)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    f()
 }
 
 /// This CPU's slot in per-CPU tables (`< MAX_CPUS`).
@@ -567,15 +600,16 @@ fn respond_timed(me: usize) {
 /// Root filter for a shootdown: 0 (no filter) for the kernel root, whose
 /// translations no root set tracks. Before paging init (`kernel == 0`) no
 /// user root exists, so `root` is kept.
-/// Per-root shootdown scoping on/off. OFF: every root-scoped flush
-/// (`flush_page_root`, `flush_root_cpus`) targets every CPU that may run
-/// user code, like `flush_page_scoped`. Disabled 2026-12-04: since SMP3b
-/// (user tasks on APs) a CPU can cache a root missing from its `rootset`
-/// (CoW downgrade scoping made run-qemu-rustc fault 3/3), i.e. a stale
-/// translation across address spaces. Re-enable only with the bypassing CR3
-/// load fixed, a proof that every CR3 write goes through `note_cr3`, and the
-/// skip assert run clean.
-pub const ROOT_SCOPE: bool = false;
+/// Per-root shootdown scoping on/off. ON (H10/K-c): a root-scoped flush
+/// (`flush_page_root`, `flush_root_cpus`) IPIs only CPUs whose root set may
+/// hold the root. Re-enabled 2026-12-05 once the three holes behind the SMP3b
+/// fault were closed: every CR3 write goes through `paging::write_cr3`
+/// (`note_cr3` first, raw KPTI stub loads only the noted pair: C5), the
+/// note/flush/load runs with IF=0 on one CPU (`pinned_irq_off`), and a
+/// reused PCID is flushed before its first load (`pcid_reuse`, Verus).
+/// Skip soundness: Kani `prove_root_scope_skip_is_sound`; precision:
+/// `prove_ipi_count_equals_root_holders`.
+pub const ROOT_SCOPE: bool = true;
 
 /// The root filter actually used (0 = every user CPU) under [`ROOT_SCOPE`].
 fn effective_root(root: u64, kernel: u64) -> u64 {
@@ -1987,7 +2021,7 @@ mod rootset_tests {
     }
 
     #[test]
-    fn root_scope_off_targets_every_user_cpu() {
+    fn root_scope_filter_matches_flag() {
         let k = 0x1000;
         for r in [0, k, 0x5000, 0xdead_0000] {
             let want = if super::ROOT_SCOPE {
@@ -1998,8 +2032,8 @@ mod rootset_tests {
             assert_eq!(super::effective_root(r, k), want);
         }
         assert!(
-            !super::ROOT_SCOPE,
-            "root scoping is unsound under SMP3b until the note_cr3 bypass is fixed"
+            super::ROOT_SCOPE,
+            "H10/K-c: root-scoped shootdowns are enabled"
         );
     }
 
@@ -2121,5 +2155,88 @@ mod self_index_tests {
             7
         );
         assert_eq!(scans, 2, "unregistered or large ids fall back to the scan");
+    }
+}
+
+#[cfg(kani)]
+mod ipi_count_proofs {
+    use super::*;
+
+    const N: usize = 4;
+
+    struct Count {
+        n: usize,
+        me: usize,
+        target: [bool; N],
+        ipis: [u8; N],
+        req: u64,
+        ack: [u64; N],
+    }
+
+    impl Initiator for Count {
+        fn cpus(&self) -> usize {
+            self.n
+        }
+        fn self_index(&self) -> usize {
+            self.me
+        }
+        fn is_target(&self, cpu: usize) -> bool {
+            self.target[cpu]
+        }
+        fn local_flush(&mut self, _va: u64) {}
+        fn publish(&mut self, generation: u64) {
+            self.req = generation;
+        }
+        fn send_ipi(&mut self, cpu: usize) {
+            self.ipis[cpu] += 1;
+            self.ack[cpu] = self.req;
+        }
+        fn acked(&self, cpu: usize) -> u64 {
+            self.ack[cpu]
+        }
+        fn relax(&mut self) {}
+    }
+
+    /// @proves_module:tlb
+    /// H10/K-c precision: the production `shootdown` over the production
+    /// target rule (`wants_ipi`) sends exactly one IPI to every CPU other
+    /// than the initiator that is online, may run user code (user-scoped
+    /// flush) and may cache the root (root-scoped flush), and none to any
+    /// other CPU. So the IPI count equals the number of root holders.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_ipi_count_equals_root_holders() {
+        let n: usize = kani::any();
+        kani::assume(n >= 1 && n <= N);
+        let me: usize = kani::any();
+        kani::assume(me < n);
+        let online: [bool; N] = kani::any();
+        let user: [bool; N] = kani::any();
+        let holds: [bool; N] = kani::any();
+        let user_only: bool = kani::any();
+        let root: u64 = kani::any();
+        let mut target = [false; N];
+        let mut c = 0;
+        while c < N {
+            target[c] = wants_ipi(online[c], user_only, || user[c], root, || holds[c]);
+            c += 1;
+        }
+        let g0: u64 = kani::any();
+        kani::assume(g0 < u64::MAX - 1);
+        let mut m = Count { n, me, target, ipis: [0; N], req: g0, ack: [g0; N] };
+        let mut generation = g0;
+        assert!(shootdown(&mut generation, &mut m, 0x4000, 1));
+        let mut want = 0u32;
+        let mut got = 0u32;
+        let mut c = 0;
+        while c < n {
+            let spec = c != me && online[c] && (!user_only || user[c]) && (root == 0 || holds[c]);
+            assert_eq!(m.ipis[c], spec as u8, "IPI iff the CPU may cache the root");
+            want += spec as u32;
+            got += m.ipis[c] as u32;
+            c += 1;
+        }
+        assert_eq!(got, want);
+        kani::cover!(root != 0 && got == 1 && n == N);
     }
 }
