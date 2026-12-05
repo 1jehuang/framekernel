@@ -34,6 +34,8 @@ pub(crate) struct FileBack {
     pub(crate) key: String,
     vfs: CowVfs,
     _open: Arc<OpenToken>,
+    /// `writeback_dirty` calls between their take and their copy.
+    inflight: AtomicUsize,
     /// Ghost: writebacks of this object (cost tests).
     #[cfg(test)]
     pub(crate) wb: AtomicUsize,
@@ -125,6 +127,7 @@ pub(crate) fn get_or_create(vfs: &CowVfs, key: &str) -> Option<Arc<ShmObject>> {
         key: String::from(key),
         vfs: vfs.share(),
         _open: open,
+        inflight: AtomicUsize::new(0),
         #[cfg(test)]
         wb: AtomicUsize::new(0),
     }));
@@ -150,34 +153,34 @@ pub(crate) fn wb_pages() -> usize {
 /// writable mapping's stores are caught by the next writeback) and are
 /// copied anyway. The caller must not hold its mm lock.
 pub(crate) fn writeback_dirty(cur: &super::ProcessContext, o: &Arc<ShmObject>) {
-    let Some(_f) = o.file.as_ref() else {
+    let Some(f) = o.file.as_ref() else {
         return;
     };
     #[cfg(test)]
-    _f.wb.fetch_add(1, Ordering::Relaxed);
+    f.wb.fetch_add(1, Ordering::Relaxed);
     let taken = {
         let _pages = o.pages();
+        f.inflight.fetch_add(1, Ordering::SeqCst);
         o.dirty.lock().take()
     };
     if taken.pages().is_empty() {
+        f.inflight.fetch_sub(1, Ordering::SeqCst);
         return;
     }
     let failed0 = hal::tlb::stats().1;
     let mut zapped = true;
     let idx = taken.pages();
-    let mut k = 0;
-    while k < idx.len() {
+    let mut it = idx.iter().copied().peekable();
+    while let Some(lo) = it.next() {
         // One zap per run of consecutive indices.
-        let lo = idx[k];
         let mut hi = lo + 1;
-        k += 1;
-        while k < idx.len() && idx[k] == hi {
+        while it.next_if_eq(&hi).is_some() {
             hi += 1;
-            k += 1;
         }
         zapped &= super::tasks::shm_zap(cur, o, lo, hi);
     }
-    if zapped && hal::tlb::stats().1 == failed0 {
+    let acked = hal::tlb::stats().1 == failed0;
+    if !crate::shm_wb_plan::keep_dirty(zapped, acked) {
         let p = taken.protected(crate::shm_dirty::WpAcked::after_acked_flush());
         o.copy_back(Some(p.pages()));
     } else {
@@ -191,6 +194,34 @@ pub(crate) fn writeback_dirty(cur: &super::ProcessContext, o: &Arc<ShmObject>) {
         }
         o.copy_back(Some(&pages));
     }
+    f.inflight.fetch_sub(1, Ordering::SeqCst);
+}
+
+impl ShmObject {
+    /// Snapshot/freeze writeback in O(dirty pages), without a process
+    /// context: copy the recorded pages and leave them recorded (still
+    /// mapped writable, a later store is caught by the next writeback).
+    /// While a `writeback_dirty` has taken pages it has not copied yet,
+    /// copy every page (`shm_wb_plan::peek_full`, Verus: the snapshot
+    /// misses no write).
+    pub(crate) fn writeback_snapshot(&self) {
+        let Some(f) = self.file.as_ref() else {
+            return;
+        };
+        let only = {
+            let _pages = self.pages();
+            let inflight = f.inflight.load(Ordering::SeqCst) != 0;
+            if crate::shm_wb_plan::peek_full(inflight) {
+                None
+            } else {
+                Some(self.dirty.lock().indices())
+            }
+        };
+        if only.as_ref().is_some_and(|v| v.is_empty()) {
+            return;
+        }
+        self.copy_back(only.as_deref());
+    }
 }
 
 impl ShmObject {
@@ -198,17 +229,6 @@ impl ShmObject {
     pub(crate) fn file_data(&self) -> Option<Arc<FileData>> {
         let f = self.file.as_ref()?;
         f.vfs.read_file("/", &f.key).ok()
-    }
-
-    /// Bring the VFS payload up to date with the frames (msync, munmap,
-    /// exit, freeze, and before any read of the payload). Only pages whose
-    /// bytes differ are rewritten; the file length never changes here.
-    pub(crate) fn writeback(&self) {
-        #[cfg(test)]
-        if let Some(f) = self.file.as_ref() {
-            f.wb.fetch_add(1, Ordering::Relaxed);
-        }
-        self.copy_back(None);
     }
 
     /// Copy the pages `only` (all resident pages if `None`) into the VFS

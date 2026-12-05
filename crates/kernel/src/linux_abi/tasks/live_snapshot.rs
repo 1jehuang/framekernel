@@ -133,7 +133,7 @@ fn take_file_shm(
     for v in p.mm().vmas.iter_mut() {
         if let Some(o) = v.shm.take_if(|o| o.file.is_some()) {
             // The frozen bytes (images name the file by this payload).
-            o.writeback();
+            o.writeback_snapshot();
             if let Some(d) = o.file_data() {
                 v.file_data = Some(d);
             }

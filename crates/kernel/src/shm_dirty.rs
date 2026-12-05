@@ -70,6 +70,11 @@ impl DirtySet {
         self.set.is_empty()
     }
 
+    /// The recorded indices, left recorded (snapshot copy). O(dirty).
+    pub fn indices(&self) -> Vec<u64> {
+        self.set.iter().copied().collect()
+    }
+
     /// Pages truncated away need no writeback.
     pub fn forget_from(&mut self, first: u64) {
         let _ = self.set.split_off(&first);

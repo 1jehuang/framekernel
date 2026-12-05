@@ -150,10 +150,13 @@ impl ShmObject {
         // A file page is mapped writable only by a write fault, which
         // records it dirty first (O(dirty) writeback, `shm_dirty`): a
         // store through a read-only mapping faults back here.
-        let flags = if self.file.is_none() {
-            flags
-        } else if write && writable {
+        // (`crate::shm_wb_plan::fault_plan`, Verus: no lost write.)
+        let (map_w, mark) =
+            crate::shm_wb_plan::fault_plan(self.file.is_some(), write, writable);
+        if mark {
             self.dirty.lock().mark(index);
+        }
+        let flags = if map_w {
             flags
         } else {
             hal::paging::PageFlags(flags.0 & !hal::paging::FLAG_WRITABLE)

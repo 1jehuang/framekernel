@@ -56,6 +56,7 @@ mod scripted;
 pub mod shm_cover;
 pub mod shm_zap_plan;
 pub mod shm_dirty;
+pub mod shm_wb_plan;
 pub mod sidedoor;
 pub mod sidedoor_hal;
 pub mod sigmail;
@@ -1926,16 +1927,26 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             assert!(linux_abi::handle_page_fault(mva + 5 * 4096, 6), "K-b3 wb: re-fault");
             hal::uaccess::copy_to_user(mva + 5 * 4096 + 1, &[8u8]).expect("K-b3 wb: store 2");
             let mut q = linux_abi::take_current_process().expect("K-b3 wb: proc");
+            // Snapshot without a process context: O(dirty), keeps the set.
+            let c0 = linux_abi::shm_file::wb_pages();
+            let snap = q.vfs.snapshot();
+            assert_eq!(linux_abi::shm_file::wb_pages() - c0, 1, "K-b3 wb: snapshot cost");
+            drop(snap);
             let c0 = linux_abi::shm_file::wb_pages();
             assert_eq!(sys(&mut q, 74, fd as u64, 0, 0, 0), 0, "K-b3 wb: fsync 2");
             assert_eq!(linux_abi::shm_file::wb_pages() - c0, 1, "K-b3 wb: second fsync cost");
             let d = q.vfs.read_file("/", "g").expect("K-b3 wb: read 2");
             assert_eq!(d.page(5)[1], 8, "K-b3 wb: store after writeback lost");
+            assert_eq!(
+                linux_abi::shm_file::wb_pages() - c0,
+                1,
+                "K-b3 wb: snapshot dropped the dirty record"
+            );
             hal::paging::switch_pml4(kernel_pml4);
             drop(q);
             let _ = hal::paging::destroy_user_pml4(space);
         }
-        kprintln!("[rust-kernel] K-b3 ok: shared file writeback copies only written pages (2 of 64), later stores kept");
+        kprintln!("[rust-kernel] K-b3 ok: shared file writeback copies only written pages (2 of 64), later stores kept, snapshot O(dirty)");
 
         hal::paging::switch_pml4(kernel_pml4);
         kprintln!(

@@ -681,7 +681,7 @@ impl CowVfs {
     pub fn snapshot(&mut self) -> VfsSnapshot {
         // Stores through live shared file mappings are part of the files.
         for o in crate::linux_abi::shm_file::all_in(self) {
-            o.writeback();
+            o.writeback_snapshot();
         }
         self.inner.lock().snapshot()
     }
