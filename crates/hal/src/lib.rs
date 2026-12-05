@@ -98,6 +98,7 @@ pub mod proofs;
 pub mod rng;
 pub mod rng_plan;
 pub mod uaccess_walk;
+pub mod mm_plan;
 pub mod rootset_plan;
 pub mod rtc;
 pub mod serial;

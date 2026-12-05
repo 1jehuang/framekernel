@@ -125,7 +125,8 @@ impl PhysFrame {
     )]
     #[cfg_attr(not(any(test, kani)), allow(dead_code))]
     pub(crate) const fn new(addr: u64) -> Option<Self> {
-        if addr % PAGE_SIZE == 0 {
+        // Verus: mm_plan::frame_aligned is exactly 4 KiB alignment.
+        if crate::mm_plan::frame_aligned(addr) {
             Some(Self::from_raw(addr))
         } else {
             None
@@ -328,7 +329,7 @@ impl SharedFrame {
 /// wrap past the bound in release builds.
 #[inline]
 pub(crate) const fn published_store_admitted(offset: usize) -> bool {
-    offset.is_multiple_of(8) && offset <= PAGE_SIZE as usize - 8
+    crate::mm_plan::published_store_admitted(offset)
 }
 
 /// A kernel-written page published read-only to every user address space (the
@@ -1010,6 +1011,7 @@ const fn align_down(addr: u64, align: u64) -> u64 {
 
 const _: () = assert!(crate::frame_bump::PAGE == PAGE_SIZE);
 const _: () = assert!(crate::frame_scrub::PAGE == PAGE_SIZE);
+const _: () = assert!(crate::mm_plan::PAGE == PAGE_SIZE);
 
 static FRAME_ALLOC: SpinLock<FrameAllocator> = SpinLock::new(FrameAllocator::empty());
 
@@ -1024,9 +1026,7 @@ static HEAP_RESERVED_END: AtomicU64 = AtomicU64::new(0);
 /// True when the 4 KiB page containing `addr` overlaps `[start, end)`.
 #[inline]
 pub(crate) const fn page_overlaps_range(addr: u64, start: u64, end: u64) -> bool {
-    let page = align_down(addr, PAGE_SIZE);
-    let page_end = page.saturating_add(PAGE_SIZE);
-    start < end && page < end && start < page_end
+    crate::mm_plan::page_overlaps_range(addr, start, end)
 }
 
 /// True if `frame` names memory permanently reserved for the kernel heap.
