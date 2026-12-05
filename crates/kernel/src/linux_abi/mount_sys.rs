@@ -257,7 +257,7 @@ impl ProcessContext {
                     .mounts()
                     .iter()
                     .filter(|m| m.target == p || (rec && mounts::is_under(&m.target, &p)))
-                    .map(|m| (m.target.clone(), m.flags))
+                    .map(|m| (String::from(m.target.as_str()), m.flags))
                     .collect();
                 if targets.iter().all(|(tg, _)| *tg != p) {
                     return Err(-EINVAL);

@@ -7,6 +7,12 @@
 //! the tenant's own `CowVfs`: `mount.source + rest`.
 //!
 //! Containment by construction:
+//! - every mount `target` and `source` is a [`NormPath`], whose Verus type
+//!   invariant (`mount_path`) is `pathwalk::contained`: no table state
+//!   reachable by any sequence of operations can hold an unnormalized path;
+//!   operations build every new path before mutating, so a failed check is
+//!   an atomic `EINVAL` (and the Verus liveness lemmas show it never fires
+//!   for well-formed inputs);
 //! - a mount's `source` is always a backing path that the creator could
 //!   itself resolve (bind) or a fresh private directory under
 //!   [`PRIVATE_ROOT`] (tmpfs), so no mount operation can name anything the
@@ -89,10 +95,11 @@ pub enum Prop {
 pub struct Mount {
     pub id: u32,
     pub parent: u32,
-    /// Namespace path of the mount point (normalized).
-    pub target: String,
-    /// Backing path in the tenant `CowVfs` (normalized).
-    pub source: String,
+    /// Namespace path of the mount point (normalized by type: `NormPath`'s
+    /// Verus type invariant is `pathwalk::contained`).
+    pub target: NormPath,
+    /// Backing path in the tenant `CowVfs` (normalized by type).
+    pub source: NormPath,
     pub kind: Kind,
     /// `MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC` subset.
     pub flags: u64,
@@ -126,6 +133,14 @@ pub fn is_under(path: &str, prefix: &str) -> bool {
 
 /// Byte-level core of [`is_under`] (Verus, `mount_path`).
 pub use crate::mount_path::is_under_bytes;
+
+/// Normalized path, by Verus type invariant (`mount_path`).
+pub use crate::mount_path::NormPath;
+
+/// `NormPath` of `s`, or `EINVAL` if `s` is not normalized.
+fn norm(s: String) -> Result<NormPath, i64> {
+    NormPath::new(s).ok_or(-EINVAL)
+}
 
 /// `path` with component prefix `prefix` removed ("" when equal).
 ///
@@ -196,8 +211,8 @@ impl MountTable {
             mounts: alloc::vec![Mount {
                 id: 1,
                 parent: 1,
-                target: String::from("/"),
-                source: String::from("/"),
+                target: NormPath::root(),
+                source: NormPath::root(),
                 kind: Kind::Bind,
                 flags: 0,
                 prop: Prop::Shared,
@@ -250,13 +265,20 @@ impl MountTable {
         self.mounts.iter().rposition(|m| m.target == path)
     }
 
-    fn push(&mut self, parent: u32, target: &str, source: String, kind: Kind, flags: u64) -> u32 {
+    fn push(
+        &mut self,
+        parent: u32,
+        target: NormPath,
+        source: NormPath,
+        kind: Kind,
+        flags: u64,
+    ) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         self.mounts.push(Mount {
             id,
             parent,
-            target: String::from(target),
+            target,
             source,
             kind,
             flags: flags & MNT_FLAGS,
@@ -269,9 +291,7 @@ impl MountTable {
     /// `mount(src, target, NULL, MS_BIND[|MS_REC], NULL)`.
     pub fn bind(&mut self, src: &str, target: &str, rec: bool) -> Result<(), i64> {
         let r = self.resolve(src)?;
-        if !is_normalized(target) {
-            return Err(-EINVAL);
-        }
+        let target_p = norm(String::from(target))?;
         let si = self.covering(src);
         if self.mounts[si].prop == Prop::Unbindable {
             return Err(-EINVAL);
@@ -290,10 +310,15 @@ impl MountTable {
         } else {
             Vec::new()
         };
-        let top = self.push(parent, target, r.backing, kind, r.flags);
+        // All new paths are built (and checked) before the table changes.
+        let source_p = norm(r.backing)?;
+        let mut kids: Vec<(NormPath, Mount)> = Vec::new();
         for m in subs {
-            let t = join_under(target, strip(&m.target, src));
-            let id = self.push(top, &t, m.source.clone(), m.kind, m.flags);
+            kids.push((norm(join_under(target, strip(&m.target, src)))?, m));
+        }
+        let top = self.push(parent, target_p, source_p, kind, r.flags);
+        for (t, m) in kids {
+            let id = self.push(top, t, m.source.clone(), m.kind, m.flags);
             if let Some(n) = self.mounts.iter_mut().find(|x| x.id == id) {
                 n.locked = m.locked;
             }
@@ -303,19 +328,24 @@ impl MountTable {
 
     /// New `proc` or `tmpfs` instance at `target`.
     pub fn mount_fs(&mut self, fstype: &str, target: &str, flags: u64) -> Result<String, i64> {
-        if !is_normalized(target) {
-            return Err(-EINVAL);
-        }
+        let target_p = norm(String::from(target))?;
         let parent = self.mounts[self.covering(target)].id;
         match fstype {
             "proc" => {
-                self.push(parent, target, String::from("/proc"), Kind::Proc, flags);
+                self.push(
+                    parent,
+                    target_p,
+                    norm(String::from("/proc"))?,
+                    Kind::Proc,
+                    flags,
+                );
                 Ok(String::from("/proc"))
             }
             "tmpfs" => {
                 let dir = format!("{}/{}", PRIVATE_ROOT, self.next_tmp);
+                let dir_p = norm(dir.clone())?;
                 self.next_tmp += 1;
-                self.push(parent, target, dir.clone(), Kind::Tmpfs, flags);
+                self.push(parent, target_p, dir_p, Kind::Tmpfs, flags);
                 Ok(dir)
             }
             _ => Err(-ENODEV),
@@ -367,10 +397,17 @@ impl MountTable {
         let id = self.mounts[i].id;
         let sub = self.descendants(id);
         let parent = self.mounts[self.covering(target)].id;
-        for m in &mut self.mounts {
+        let mut moved: Vec<(usize, NormPath)> = Vec::new();
+        for (k, m) in self.mounts.iter().enumerate() {
             if m.id == id || sub.contains(&m.id) {
-                m.target = join_under(target, strip(&m.target, src));
+                if !is_under(&m.target, src) {
+                    return Err(-EINVAL);
+                }
+                moved.push((k, norm(join_under(target, strip(&m.target, src)))?));
             }
+        }
+        for (k, t) in moved {
+            self.mounts[k].target = t;
         }
         self.mounts[i].parent = parent;
         Ok(())
@@ -448,6 +485,11 @@ impl MountTable {
             }
         }
         hidden.retain(|id| !keep.contains(id));
+        // New targets are built (and checked) before the table changes.
+        let mut remapped: Vec<(u32, NormPath)> = Vec::new();
+        for m in self.mounts.iter().filter(|m| !hidden.contains(&m.id)) {
+            remapped.push((m.id, norm(pivot_remap(&m.target, new_root, put_old))?));
+        }
         self.mounts.retain(|m| !hidden.contains(&m.id));
         // Old-root mounts are attached at put_old, on top of anything already
         // there (with put_old == new_root they cover the new root, which is
@@ -457,8 +499,10 @@ impl MountTable {
             .partition(|m| is_under(&m.target, new_root));
         inner.extend(outer);
         self.mounts = inner;
-        for m in &mut self.mounts {
-            m.target = pivot_remap(&m.target, new_root, put_old);
+        for (id, t) in remapped {
+            if let Some(m) = self.mounts.iter_mut().find(|m| m.id == id) {
+                m.target = t;
+            }
         }
         // The new root becomes the first (root) mount.
         let ni = self

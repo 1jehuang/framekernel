@@ -129,6 +129,48 @@ pub proof fn lemma_resolve_contained(path: Seq<u8>, t: Seq<u8>, src: Seq<u8>)
     }
 }
 
+/// `mounts::pivot_remap(p, nr, po)`.
+pub open spec fn pivot_spec(p: Seq<u8>, nr: Seq<u8>, po: Seq<u8>) -> Seq<u8> {
+    if under_spec(p, nr) {
+        let r = rest_spec(p, nr);
+        if r.len() == 0 { seq![0x2fu8] } else { r }
+    } else {
+        let pr0 = rest_spec(po, nr);
+        let pr = if pr0.len() == 0 { seq![0x2fu8] } else { pr0 };
+        join_spec(pr, rest_spec(p, seq![0x2fu8]))
+    }
+}
+
+/// A non-empty rest of a contained path under a contained prefix is contained.
+pub proof fn lemma_rest_contained(p: Seq<u8>, t: Seq<u8>)
+    requires contained(p), contained(t), under_spec(p, t), rest_spec(p, t).len() > 0,
+    ensures contained(rest_spec(p, t)),
+{
+    if !is_root(t) {
+        lemma_suffix(p, t.len() as int);
+    } else {
+        assert(!is_root(p));
+    }
+}
+
+/// `pivot_root` never produces an uncontained mount target, so the
+/// `NormPath` check in `MountTable::pivot_root` never fails spuriously.
+pub proof fn lemma_pivot_contained(p: Seq<u8>, nr: Seq<u8>, po: Seq<u8>)
+    requires contained(p), contained(nr), contained(po), under_spec(po, nr),
+    ensures contained(pivot_spec(p, nr, po)),
+{
+    assert(contained(seq![0x2fu8]));
+    if under_spec(p, nr) {
+        if rest_spec(p, nr).len() > 0 { lemma_rest_contained(p, nr); }
+    } else {
+        let pr0 = rest_spec(po, nr);
+        let pr = if pr0.len() == 0 { seq![0x2fu8] } else { pr0 };
+        if pr0.len() > 0 { lemma_rest_contained(po, nr); }
+        assert(under_spec(p, seq![0x2fu8]));
+        lemma_resolve_contained(p, seq![0x2fu8], pr);
+    }
+}
+
 } // verus!
 
 /// Is `prefix` a component prefix of `path` (both normalized)?
@@ -270,4 +312,155 @@ pub fn join_kind(base: &[u8], rest: &[u8]) -> Join {
     #[cfg(verus_keep_ghost)]
     proof! { if is_root(base@) { assert(base.len() == 1 && base[0] == 0x2f); } }
     Join::Concat
+}
+
+// ---------------------------------------------------------------------------
+// Mount-table invariant by type: every mount `target` and `source` is a
+// `NormPath`, whose Verus type invariant is `pathwalk::contained` of its
+// bytes (normalized absolute path: no empty, `.` or `..` component, so the
+// backing walk can never climb above the tenant root through it). The field
+// is private to this module and every constructor here is verified, so ANY
+// `Vec<Mount>` (any sequence of mount/umount/move/pivot/rbind/clone-ns steps,
+// whatever `Vec` reshuffling they do) satisfies
+// `forall i. contained(ms[i].target) && contained(ms[i].source)`;
+// `all_contained` states that Seq-level fact over a slice.
+//
+// Trusted base (std, not Verus): `String::as_bytes` returns the string's
+// bytes (`bytes_of`), `String::clone` copies them (`impl Clone`), and the
+// literal `"/"` is the byte `/` (`root_string`).
+// ---------------------------------------------------------------------------
+
+extern crate alloc;
+use alloc::string::String;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// The bytes of a `String` (UTF-8 encoding).
+pub uninterp spec fn sb(s: String) -> Seq<u8>;
+
+} // verus!
+
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == sb(*s)))]
+fn bytes_of(s: &String) -> &[u8] {
+    s.as_bytes()
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures sb(r) == seq![0x2fu8]))]
+fn root_string() -> String {
+    String::from("/")
+}
+
+/// A normalized absolute path (`pathwalk::contained`), by type invariant.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, PartialEq, Eq)]
+pub struct NormPath {
+    s: String,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+impl NormPath {
+    pub closed spec fn bytes(self) -> Seq<u8> { sb(self.s) }
+
+    #[verifier::type_invariant]
+    spec fn inv(self) -> bool { contained(sb(self.s)) }
+}
+} // verus!
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl NormPath {
+    /// `s` if it is normalized; `None` otherwise (callers return `EINVAL`).
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            r is Some == contained(sb(s)),
+            r matches Some(p) ==> p.bytes() == sb(s),
+    ))]
+    pub fn new(s: String) -> Option<NormPath> {
+        if is_normalized_bytes(bytes_of(&s)) {
+            Some(NormPath { s })
+        } else {
+            None
+        }
+    }
+
+    /// `/`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r.bytes() == seq![0x2fu8]))]
+    pub fn root() -> NormPath {
+        let s = root_string();
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(contained(seq![0x2fu8])); }
+        NormPath { s }
+    }
+
+    /// The path's bytes, `contained` by the type invariant.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r@ == self.bytes(), contained(r@)))]
+    pub fn as_bytes(&self) -> &[u8] {
+        #[cfg(verus_keep_ghost)]
+        proof! { use_type_invariant(self); }
+        bytes_of(&self.s)
+    }
+}
+
+/// Seq view of a mount table's paths: every element is `contained`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures forall|i: int| 0 <= i < v.len() ==> #[trigger] contained(v@[i].bytes()),
+))]
+pub fn all_contained(v: &[NormPath]) {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= v.len(), forall|k: int| 0 <= k < i ==> #[trigger] contained(v@[k].bytes()),
+        decreases v.len() - i,
+    ))]
+    while i < v.len() {
+        let _ = v[i].as_bytes();
+        i += 1;
+    }
+}
+
+impl NormPath {
+    pub fn as_str(&self) -> &str {
+        &self.s
+    }
+}
+
+/// Trusted: `String::clone` copies the bytes, so the copy is `contained`.
+impl Clone for NormPath {
+    fn clone(&self) -> Self {
+        NormPath { s: self.s.clone() }
+    }
+}
+
+impl core::ops::Deref for NormPath {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.s
+    }
+}
+
+impl core::fmt::Display for NormPath {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.s)
+    }
+}
+
+impl PartialEq<str> for NormPath {
+    fn eq(&self, o: &str) -> bool {
+        self.s == o
+    }
+}
+
+impl PartialEq<&str> for NormPath {
+    fn eq(&self, o: &&str) -> bool {
+        self.s == *o
+    }
+}
+
+impl PartialEq<String> for NormPath {
+    fn eq(&self, o: &String) -> bool {
+        &self.s == o
+    }
 }

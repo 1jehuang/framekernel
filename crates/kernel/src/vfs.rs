@@ -531,7 +531,11 @@ impl CowVfs {
             ),
             Some(m) => {
                 let t = m.lock();
-                let targets: Vec<String> = t.mounts().iter().map(|m| m.target.clone()).collect();
+                let targets: Vec<String> = t
+                    .mounts()
+                    .iter()
+                    .map(|m| String::from(m.target.as_str()))
+                    .collect();
                 (t.render_mountinfo(), targets)
             }
         };
