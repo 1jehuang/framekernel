@@ -93,11 +93,26 @@ run_gate() { # name runner cmd
 }
 
 pids=()
-for g in "${GATES[@]}"; do
+heavy=()
+ORDERED=()
+for g in "${GATES[@]}"; do [[ $g =~ \|(mem64|kani)\| ]] || ORDERED+=("$g"); done
+for g in "${GATES[@]}"; do [[ $g =~ \|(mem64|kani)\| ]] && ORDERED+=("$g"); done
+for g in "${ORDERED[@]}"; do
   IFS='|' read -r name runner cmd owner <<<"$g"
   [ -n "$only" ] && ! [[ $name =~ $only ]] && continue
   rm -f "$out/$name.rc"
-  run_gate "$name" "$runner" "$cmd" &
+  if [[ $runner == mem64 || $runner == kani ]]; then
+    # Heavy gates share one mem64 host: cap concurrency (RK_VA_HEAVY, default 2)
+    # so ten Kani/Verus/Lean jobs do not thrash 8 cores for hours.
+    while (( ${#heavy[@]} >= ${RK_VA_HEAVY:-2} )); do
+      wait -n "${heavy[@]}" 2>/dev/null
+      live=(); for p in "${heavy[@]}"; do kill -0 "$p" 2>/dev/null && live+=("$p"); done; heavy=("${live[@]}")
+    done
+    run_gate "$name" "$runner" "$cmd" &
+    heavy+=($!)
+  else
+    run_gate "$name" "$runner" "$cmd" &
+  fi
   pids+=($!)
 done
 wait "${pids[@]}" 2>/dev/null
