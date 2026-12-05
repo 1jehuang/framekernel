@@ -277,12 +277,20 @@ const PIPE_CAP: usize = 64 * 1024;
 
 /// A pipe read end: the buffer plus a liveness token (see `PipeBuf::readers`).
 #[derive(Clone)]
-struct PipeReader(Arc<SpinLock<PipeBuf>>, Arc<()>);
+struct PipeReader(Arc<pipe_wake::PipeCell<PipeBuf>>, Arc<()>);
 
 impl core::ops::Deref for PipeReader {
-    type Target = Arc<SpinLock<PipeBuf>>;
+    type Target = Arc<pipe_wake::PipeCell<PipeBuf>>;
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+/// A read end going away can make the write side `POLLERR`: wake its
+/// pollers (queued, drained after this reference is gone).
+impl Drop for PipeReader {
+    fn drop(&mut self) {
+        pipe_wake::note(self.0.key());
     }
 }
 
@@ -752,7 +760,7 @@ enum FdEntry {
         writable: bool,
     },
     PipeRead(PipeReader),
-    PipeWrite(Arc<SpinLock<PipeBuf>>),
+    PipeWrite(Arc<pipe_wake::PipeCell<PipeBuf>>),
     /// Interest list: (fd, events, user data, last reported edge-triggered bits).
     Epoll(Arc<SpinLock<Vec<EpollItem>>>),
     EventFd(Arc<SpinLock<EventCounter>>),
@@ -1117,6 +1125,39 @@ impl ProcessContext {
         ready
     }
 
+    /// Keyed wait set of a `poll`/`ppoll` that found nothing ready: one
+    /// `PipeReadable(pipe)` per polled pipe end (writers' and readers'
+    /// changes both wake it, see `pipe_wake`). `None` when any polled fd
+    /// is not a pipe: that poll keeps waiting on the global `IO` key.
+    ///
+    /// Single-threaded callers only: a process with sibling threads blocks
+    /// on the wait set of whichever thread rotated last (`block_and_retry`).
+    fn poll_wait_keys(&self, fds_ptr: u64, nfds: u64) -> Option<Vec<crate::runq::WaitOn>> {
+        if !self.runnable.is_empty() || !self.futex_parked.is_empty() {
+            return None;
+        }
+        let mut keys = Vec::new();
+        for index in 0..nfds.min(MAX_FDS as u64) {
+            let mut pollfd = [0; 8];
+            self.copy_in(fds_ptr.checked_add(index * 8)?, &mut pollfd)
+                .ok()?;
+            let fd = i32::from_le_bytes(pollfd[..4].try_into().unwrap());
+            if fd < 0 {
+                continue;
+            }
+            let key = match self.fds.get(fd as usize).and_then(Option::as_ref)? {
+                FdEntry::PipeRead(p) => p.key(),
+                FdEntry::PipeWrite(p) => p.key(),
+                _ => return None,
+            };
+            let k = crate::runq::WaitOn::PipeReadable(key);
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        (!keys.is_empty()).then_some(keys)
+    }
+
     /// `select`/`pselect6` readiness scan over `fd_set`s (no blocking here;
     /// the timeout is handled by `blocking_epilogue`).
     fn sys_select(&self, nfds: u64, rd: u64, wr: u64, ex: u64) -> i64 {
@@ -1239,7 +1280,8 @@ impl ProcessContext {
                 _ => {}
             }
         }
-        let mut pipes: BTreeMap<usize, (Arc<SpinLock<PipeBuf>>, Arc<()>)> = BTreeMap::new();
+        let mut pipes: BTreeMap<usize, (Arc<pipe_wake::PipeCell<PipeBuf>>, Arc<()>)> =
+            BTreeMap::new();
         let mut boxes: BTreeMap<usize, Arc<Inbox>> = BTreeMap::new();
         let mut events: BTreeMap<usize, Arc<SpinLock<EventCounter>>> = BTreeMap::new();
         let mut epolls = BTreeMap::new();
@@ -1270,7 +1312,7 @@ impl ProcessContext {
                                 // Read ends inside the tree share this token;
                                 // without one, the map drop leaves writers EPIPE.
                                 let token = Arc::new(());
-                                let buf = Arc::new(SpinLock::new(PipeBuf {
+                                let buf = Arc::new(pipe_wake::PipeCell::new(PipeBuf {
                                     data: if is_write && !internal {
                                         VecDeque::new()
                                     } else {
@@ -1447,7 +1489,7 @@ impl ProcessContext {
     pub fn create_pipe(&mut self) -> Result<(usize, usize), i64> {
         let kobj = KOBJS.charge(2).map_err(|_| -ENFILE)?;
         let token = Arc::new(());
-        let pipe = Arc::new(SpinLock::new(PipeBuf {
+        let pipe = Arc::new(pipe_wake::PipeCell::new(PipeBuf {
             data: VecDeque::new(),
             writers: 1,
             readers: Arc::downgrade(&token),
@@ -2532,7 +2574,12 @@ impl ProcessContext {
     /// copied; a fault before any byte returns EFAULT with the pipe intact.
     /// The pipe lock is held across the copy so a concurrent reader cannot
     /// take the same bytes.
-    fn pipe_read_to_user(&mut self, pipe: Arc<SpinLock<PipeBuf>>, buf_ptr: u64, len: usize) -> i64 {
+    fn pipe_read_to_user(
+        &mut self,
+        pipe: Arc<pipe_wake::PipeCell<PipeBuf>>,
+        buf_ptr: u64,
+        len: usize,
+    ) -> i64 {
         let mut p = pipe.lock();
         if len == 0 {
             return 0;
@@ -6592,6 +6639,7 @@ mod dock;
 mod futex_shared;
 mod inet_sys;
 mod mount_sys;
+mod pipe_wake;
 pub(crate) mod prctl;
 mod procself;
 mod shm_anon;
@@ -7383,6 +7431,7 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     // K-e: no lock held here; this CPU pays the IPI debt it ran up during
     // the syscall (sends never wait, see `hal::ipi_quota`).
     hal::ipi_quota::pay_debt();
+    tasks::flush_pipe_wakes();
     crate::stats::syscall(nr, crate::stats::exit(frame));
     action
 }
@@ -8033,8 +8082,20 @@ fn blocking_epilogue(args: &SyscallArgs, action: SyscallAction) -> SyscallAction
         return action;
     }
     match tasks::with_session(|p, _| tasks::timed_wait(p, timeout)) {
-        Some(Ok(d)) => signal_interrupt(args, d.is_some())
-            .unwrap_or_else(|| tasks::block_and_retry(args.nr, &[tasks::IO], d)),
+        Some(Ok(d)) => signal_interrupt(args, d.is_some()).unwrap_or_else(|| {
+            let keyed = if matches!(args.nr, SYS_POLL | SYS_PPOLL) {
+                cur_proc()
+                    .lock()
+                    .as_ref()
+                    .and_then(|p| p.poll_wait_keys(args.a1, args.a2))
+            } else {
+                None
+            };
+            match keyed {
+                Some(keys) => tasks::block_and_retry(args.nr, &keys, d),
+                None => tasks::block_and_retry(args.nr, &[tasks::IO], d),
+            }
+        }),
         Some(Err(())) => {
             // Deadline passed with nothing ready: `select` reports 0 left.
             select_zero_sets(args);

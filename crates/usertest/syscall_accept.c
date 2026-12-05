@@ -1058,6 +1058,44 @@ static int inet_accept(void) {
         close(pp[1]);
     }
 
+    /* Keyed pipe wakes (pipe_wake.rs): an untimed poll blocked on pipes is
+     * woken by the other end's write or close from another process (another
+     * CPU under -smp 4), including a two-pipe poll woken by its second fd. */
+    for (int mode = 0; mode < 4; mode++) {
+        int a[2], b[2], status;
+        CHECK(pipe(a) == 0 && pipe(b) == 0);
+        pid_t w = fork();
+        if (w == 0) {
+            struct timespec nap = {0, 20 * 1000 * 1000};
+            nanosleep(&nap, NULL);
+            if (mode == 0) _exit(write(a[1], "p", 1) == 1 ? 0 : 1);
+            if (mode == 1) { close(a[1]); _exit(0); }
+            if (mode == 2) { close(a[0]); _exit(0); }
+            _exit(write(b[1], "q", 1) == 1 ? 0 : 1);
+        }
+        if (mode == 1) close(a[1]);
+        if (mode == 2) close(a[0]);
+        struct pollfd pf[2] = {
+            {.fd = mode == 2 ? a[1] : a[0], .events = mode == 2 ? 0 : POLLIN},
+            {.fd = b[0], .events = POLLIN},
+        };
+        if (mode == 2) { /* fill so POLLOUT is not ready until the reader goes */
+            fcntl(a[1], F_SETFL, O_NONBLOCK);
+            char blk[4096] = {0};
+            while (write(a[1], blk, sizeof blk) > 0) {}
+            pf[0].events = POLLOUT;
+        }
+        signal(SIGPIPE, SIG_IGN);
+        int n = poll(pf, mode == 3 ? 2 : 1, -1);
+        CHECK(n == 1);
+        if (mode == 0) CHECK(pf[0].revents & POLLIN);
+        if (mode == 1) CHECK(pf[0].revents & POLLHUP);
+        if (mode == 2) CHECK(pf[0].revents & POLLERR);
+        if (mode == 3) CHECK(pf[1].revents & POLLIN);
+        CHECK(waitpid(w, &status, 0) == w && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        for (int i = 0; i < 2; i++) { close(a[i]); close(b[i]); }
+    }
+
     /* UDP */
     int u1 = socket(AF_INET, SOCK_DGRAM, 0), u2 = socket(AF_INET, SOCK_DGRAM, 0);
     CHECK(u1 >= 0 && u2 >= 0);

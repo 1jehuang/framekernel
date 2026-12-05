@@ -605,7 +605,7 @@ fn fds_blob(
 enum Obj {
     /// The buffer and its read-end liveness token (only imported read ends
     /// keep it, so a pipe with no reader in the image gives `EPIPE`).
-    Pipe(Arc<SpinLock<PipeBuf>>, Arc<()>),
+    Pipe(Arc<pipe_wake::PipeCell<PipeBuf>>, Arc<()>),
     Event(Arc<SpinLock<EventCounter>>),
     File(FileOff),
     Orphan(FileRef, u16),
@@ -637,7 +637,7 @@ fn objects_from_blob(
         out.push(match ip::obj_kind(k, a, bb, c, data.is_empty())? {
             OBJ_PIPE => {
                 let token = Arc::new(());
-                let buf = Arc::new(SpinLock::new(PipeBuf {
+                let buf = Arc::new(pipe_wake::PipeCell::new(PipeBuf {
                     data: data.iter().copied().collect(),
                     writers: 0,
                     readers: Arc::downgrade(&token),

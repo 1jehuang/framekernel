@@ -10,29 +10,30 @@
 //! * [`shuttle_world`]: randomized/PCT schedule exploration with Shuttle for
 //!   larger state spaces: multi-initiator shootdowns with the initiator lock.
 
-pub mod loom_world;
-pub mod shuttle_world;
-pub mod kernel_freeze;
-pub mod kernel_futex;
-pub mod kernel_idle_kick;
 /// `runq.rs` calls `crate::cpu_acct::charge_step` (Verus items are cfg-gated).
 #[path = "../../kernel/src/cpu_acct.rs"]
 pub mod cpu_acct;
+pub mod kernel_freeze;
+pub mod kernel_futex;
+pub mod kernel_idle_kick;
+pub mod kernel_objledger;
+pub mod kernel_poll_keyed;
 pub mod kernel_runq;
 pub mod kernel_sigmail;
+pub mod loom_world;
 /// `obj_ledger.rs` commits `crate::quota_step::charge_step` per CAS.
 #[path = "../../kernel/src/quota_step.rs"]
 pub mod quota_step;
-pub mod kernel_objledger;
+pub mod shuttle_world;
 
 extern crate alloc;
 
+/// `ipi_bucket` names the Verus-proved token arithmetic as `crate::ipi_charge`.
+pub use hal::ipi_charge;
 /// `tlb_protocol` names the Verus-proved prune plan as `crate::rootset_plan`.
 pub use hal::rootset_plan;
 /// ... and the Verus-proved ack predicate as `crate::tlb_ack`.
 pub use hal::tlb_ack;
-/// `ipi_bucket` names the Verus-proved token arithmetic as `crate::ipi_charge`.
-pub use hal::ipi_charge;
 
 /// One process-wide lock for every Shuttle model. Shuttle's panic handling
 /// is process-global, so a model run concurrently with a mutant test (which
@@ -42,4 +43,3 @@ pub fn shuttle_serial() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
-

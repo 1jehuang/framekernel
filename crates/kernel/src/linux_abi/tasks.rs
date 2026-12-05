@@ -74,6 +74,9 @@ pub(super) struct Sched {
     /// multi-KiB debug frame on the syscall stack (#DF overflow).
     parked: BTreeMap<i64, Box<Parked>>,
     rq: RunQueue,
+    /// While the BSP halts in `pick`: the wake deadline it armed (`None`:
+    /// tickless, no timer). A new earlier block deadline must re-arm it.
+    bsp_idle: Option<Option<u64>>,
     /// `(parent, pid, status, vpid)` of exited, unreaped children (`vpid`:
     /// the pid its parent sees, see `ProcessContext::vpid`).
     zombies: Vec<(i64, i64, i32, i64)>,
@@ -354,6 +357,7 @@ fn ns_put(s: &mut Sched, ns: u64) {
 static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     parked: BTreeMap::new(),
     rq: RunQueue::new(),
+    bsp_idle: None,
     zombies: Vec::new(),
     root: None,
     base: 0,
@@ -648,6 +652,7 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
     }
     kick_idle_aps(s);
     loop {
+        drain_pipe_wakes(s);
         let now = now_ns();
         if let Some(k) = s.rq.pick_next_on(cpu, now) {
             return Some(k.0);
@@ -676,6 +681,7 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
         }
         // Not tenant CPU usage.
         let t0 = hal::rng::rdtsc();
+        s.bsp_idle = Some(deadline);
         s.unlocked(|| {
             let left = deadline.map(|d| d.saturating_sub(now_ns()));
             // Tickless (K-d): no deadline arms no timer, else a one-shot.
@@ -689,6 +695,7 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
                 IDLE_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
         });
+        s.bsp_idle = None;
         crate::stats::idle(hal::rng::rdtsc().wrapping_sub(t0));
     }
 }
@@ -805,6 +812,38 @@ impl Switch {
     }
 }
 
+/// A block with `deadline` on an AP: the BSP is the deadline timekeeper
+/// (APs park tickless). If it halts armed later than `deadline` (or with no
+/// timer at all), IPI it so `pick` re-arms. Without this a lone sleeper
+/// overslept until some unrelated wake happened to kick the BSP.
+fn kick_bsp_for_deadline(s: &mut Sched, deadline: Option<u64>) {
+    let Some(d) = deadline else { return };
+    if hal::percpu::cpu_id() == 0 {
+        return;
+    }
+    if let Some(armed) = s.bsp_idle {
+        if armed.is_none_or(|a| d < a) {
+            // Once per halt: the BSP re-arms on wake and clears this.
+            s.bsp_idle = Some(Some(d));
+            kick_cpu(0);
+        }
+    }
+}
+
+/// Turn this CPU's queued pipe readiness changes into keyed wakes.
+fn drain_pipe_wakes(s: &mut Sched) {
+    for k in super::pipe_wake::take() {
+        s.rq.wake(WaitOn::PipeReadable(k));
+    }
+}
+
+/// Syscall exit: deliver the pipe wakes this call queued (no lock held).
+pub(super) fn flush_pipe_wakes() {
+    if super::pipe_wake::pending() {
+        drain_pipe_wakes(&mut SCHED.lock());
+    }
+}
+
 /// Per CPU: `runq::WAKE_SEQ` when its current syscall started.
 static SYSCALL_WAKE_SEQ: [AtomicU64; crate::runq::NCPU] =
     [const { AtomicU64::new(0) }; crate::runq::NCPU];
@@ -843,6 +882,7 @@ fn switch_out_body(
     // Before this CPU's own IO wake below, which must not count as missed.
     let raced = block.is_some_and(|(on, _)| s.rq.woken_since(on, syscall_wake_seq(cpu)));
     s.rq.wake(IO);
+    drain_pipe_wakes(&mut s);
     if let Some((on, deadline)) = block {
         // A wake that ran on another CPU after this syscall's check but
         // before this block found nobody blocked: re-issue instead.
@@ -850,6 +890,7 @@ fn switch_out_body(
             raced || (on.contains(&WaitOn::ChildOf(cur.pid)) && take_child_event(&mut s, cur.pid));
         if !missed {
             s.rq.block(key, on, deadline);
+            kick_bsp_for_deadline(&mut s, deadline);
         }
     }
     // Park first: while `pick` idles with `SCHED` released, another CPU
@@ -861,6 +902,7 @@ fn switch_out_body(
         s.rq.enqueue(key);
     }
     cur.flush_wbuf();
+    drain_pipe_wakes(&mut s);
     let pid = cur.pid;
     s.parked.insert(pid, Box::new(Parked { proc: cur, regs }));
     if !preempt && s.doom[cpu] == Some(pid) {
@@ -2091,6 +2133,7 @@ mod reseed_tests {
         let mut s = Sched {
             parked: BTreeMap::new(),
             rq: RunQueue::new(),
+            bsp_idle: None,
             zombies: Vec::new(),
             root: None,
             base: 0,
