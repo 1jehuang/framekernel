@@ -2397,25 +2397,34 @@ pub(super) fn shm_zap(
     // without any user-visible change; only if it succeeded everywhere does
     // phase B unmap, which then needs no frame (Kani cost proofs) unless a
     // fork re-shared a path in between, in which case A runs again.
-    for _ in 0..SHM_ZAP_ROUNDS {
-        if !shm_prepare_zap(cur, obj, lo, hi) {
-            // Nothing unmapped anywhere: the caller reports ENOMEM / keeps
-            // the pages.
-            return false;
-        }
-        let failed = core::cell::Cell::new(false);
-        shm_each_mapper(cur, obj, |v: &Vma| {
-            if let Some((va, n)) = shm_span(v, lo, hi) {
-                if paging::try_unmap_owned_range(va, n, mm::dealloc_frame).is_err() {
-                    failed.set(true);
+    // Decisions: `crate::shm_zap_plan::next` (Verus-proved: commit only
+    // after an all-mapper B that followed an all-mapper A, <= ZAP_ROUNDS).
+    use crate::shm_zap_plan as plan;
+    let (mut phase, mut round) = (plan::PREPARE, 0u8);
+    loop {
+        let ok = if phase == plan::PREPARE {
+            shm_prepare_zap(cur, obj, lo, hi)
+        } else {
+            let failed = core::cell::Cell::new(false);
+            shm_each_mapper(cur, obj, |v: &Vma| {
+                if let Some((va, n)) = shm_span(v, lo, hi) {
+                    if paging::try_unmap_owned_range(va, n, mm::dealloc_frame).is_err() {
+                        failed.set(true);
+                    }
                 }
-            }
-        });
-        if !failed.get() {
+            });
+            !failed.get()
+        };
+        (phase, round) = plan::next(phase, round, ok);
+        if phase == plan::COMMIT {
             return true;
         }
+        if phase == plan::ABORT {
+            // The caller reports ENOMEM and leaves the object unchanged;
+            // a page unmapped by a partial B refaults to the same frame.
+            return false;
+        }
     }
-    false
 }
 
 /// Phase A of `shm_zap` alone: make the page tables over `[lo, hi)` of
@@ -2437,10 +2446,6 @@ pub(super) fn shm_prepare_zap(
     });
     !failed.get()
 }
-
-/// Rounds of phase A + B before `shm_zap` gives up (each B failure means a
-/// concurrent fork re-shared a mapper's tables after its phase A).
-const SHM_ZAP_ROUNDS: usize = 4;
 
 /// Run `zap` on every VMA mapping `obj`, in the address space of every task
 /// that maps it (`cur`, parked and running on other CPUs), each space once.

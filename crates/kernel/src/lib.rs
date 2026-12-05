@@ -42,6 +42,7 @@ pub mod runq;
 pub mod sched;
 mod scripted;
 pub mod shm_cover;
+pub mod shm_zap_plan;
 pub mod shm_dirty;
 pub mod sidedoor;
 pub mod sidedoor_hal;

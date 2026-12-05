@@ -90,7 +90,7 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 | TLB shootdown ack | PROVED (protocol, any CPU count) | Verus `tlb_ack` (a5f2d98): `lemma_trace_acked_implies_flushed`, any N CPUs, any interleaving, nested/concurrent responders: once no CPU `blocks` g, every target fully flushed after g was published; production `all_acked`/`respond` call the proved `blocks`/`after_publish`; 3 mutants. Orderings: Loom (b8618dc). Trusted: IPI delivery, `flush_all` invalidates every PCID (hardware) | raccoon, vole |
 | uaccess | PROVED (logic) | Verus `pt_core` (b8cbc17, any address/length): `is_valid_user_range`, `validate_copy_span` (Ok iff range valid and every page accepted, else EFAULT), `fault::recovery_target` exact (only kernel-mode copy-site faults recover) + Kani. `rep movsb` asm itself trusted | wyvern |
 | Paging walk/map/unmap | PROVED (logic) | Verus `pt_core` (b8cbc17, unbounded table memory): `map_4k_in`/`unmap_4k_entry_in`/`walk_to_l1`/`leaf_entry_in` exact effect, W^X refused, FLAG_USER only on user ranges, cross-root non-interference; 6 mutants killed. Kani harnesses kept. Hardware MMU/TLB trusted | wyvern |
-| shm zap coverage (every mapper: cur, parked, running on another CPU) | UNPROVED | Fixed in af1caf2 (`Sched::running_mm`: zap also reaches mappers current on another CPU); QEMU `snap_xboot` `running_mapper_sees_write` (fails 3/3 without the fix). No proof on main yet (model in progress, wolf) | wolf |
+| shm zap (coverage: every mapper, cur, parked, running on another CPU; two-phase all-or-nothing under ENOMEM) | PARTIAL | Coverage core `shm_cover::sweep` Kani (hare 319194d); round/commit decisions `shm_zap_plan::next` Verus, driving `tasks::shm_zap` in place (commit only after an all-mapper unmap pass that followed an all-mapper prepare pass, failed prepare aborts before any unmap, re-share re-prepares at most 4 rounds then ENOMEM; 3 mutants); phase B allocates 0 after A: Kani `cost_try_unmap_*` (results pending). QEMU `snap_xboot` `running_mapper_sees_write`, K-b3 ftruncate-under-OOM boot test (mutant killed). Open: composition of sweep + mm locking is not proved | nautilus, hare |
 | FA-1 no double alloc/free | PROVED (logic) | Verus in place: bitmap+stack, and `frame_bump::{carve, extend_down, coalesce}` (bump path + stack-full coalescing, any region/history, 4 mutants killed). `SpinLock` exclusivity and the caller-side `below`/aligned preconditions in `mm.rs` (not Verus-checked) assumed | macaque |
 | FA-2 zero before exposure | PROVED (logic) | Verus in place `frame_scrub::scrub_span` (body of `mm::scrub_before_exposure`, any count: every issued frame zeroed, exactly `count` scrubs, nothing else touched; 2 mutants killed) + gate in `check-frame-mints.sh`: every `FRAME_ALLOC` issue outside boot `init` returns through it. Trusted: `zero_frame` memset meets the `Scrubber` contract | macaque |
 | FA-3 free only after unmap + TLB ack | PROVED (logic) | in place (`tlb_retire`, all release sites, 7df6223); ack truth: `tlb_ack` theorem on production `all_acked` (a5f2d98, 36c51b5), the only true-return of `shootdown` besides no-remote-target; trusted: IPI delivery, `flush_all` hardware | macaque, vole, dromedary |
@@ -126,11 +126,11 @@ Shell text contracts above: `python3 scripts/verify-hal-shells.py --mutants` (8 
 
 Count (each module once, recounted 2026-12-04 by eagle against this table
 at origin/main 832aa39; `x8`/`x17` rows count 8 and 17): **PROVED 35 /
-PARTIAL 30 / UNPROVED 1** of 66 rows (53% fully proved, 98% with some
+PARTIAL 31 / UNPROVED 0** of 66 rows (53% fully proved, 98% with some
 machine proof; quotas and snapshot image import now PROVED, CowVfs vs POSIX model now PROVED via Verus `overlay_step`/`vfs_errno`/`overlay_move`, mount-namespace composition now PROVED via the `NormPath` type invariant). Changes vs the previous 29/32/1 of 62: new rows CAS dedup
 (PROVED, `cas_admit`), CowVfs vs POSIX model (UNPROVED, randomized
 refinement test only), snapshot image import (UNPROVED, fuzzed only),
-userspace no-panic (PARTIAL, Kani). Still UNPROVED: shm zap. Properties tracked in the other tables
+userspace no-panic (PARTIAL, Kani). shm zap now PARTIAL (Verus `shm_zap_plan` + Kani sweep). Properties tracked in the other tables
 (K-a..K-e cost rows, cgroup cpu.stat billing, VFS index C15, ENA/NVMe
 completion distrust inside the x17 row, ipi_charge) are not counted here.
 Next promotions: shm zap (coverage model), rootset, KP-1, IO-1..3,
