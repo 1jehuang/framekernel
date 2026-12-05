@@ -19,6 +19,29 @@
 //! (`lemma_claim_preserves`, `lemma_release_preserves`). Hence
 //! `lemma_no_two_tenants`: two CPUs of one core never hold claims for
 //! different tenants at the same time.
+//!
+//! Whole system (Verus, unbounded, `lemma_no_cross_tenant_smt`): any finite
+//! number of CPUs on any SMT topology (`core_slot` map), each running the
+//! dispatch machine `Kern -> Rel -> Claim (spin) -> Fence -> Ready -> User`
+//! with `Trap` (syscall, fault, timer preemption, IPI, NMI) and `Exit`
+//! (outermost `ring3_exit`: task exit, idle, thread lease end), every step of
+//! every CPU interleaved with every other. Steps use the production specs
+//! (`gate_plan`, `core_claim`, `core_release`, `mitigation_policy::
+//! switch_actions`, each proved equal to its exec fn). From boot, in every
+//! reachable state: two SMT siblings both in Ring 3 run the same tenant, a
+//! CPU in Ring 3 holds its core for and was fenced for that tenant, and
+//! every Ring 3 entry starts with the boot policy's IBPB/VERW/L1D-covered
+//! structures holding only the entering tenant's residue
+//! (`lemma_enter_fenced`).
+//!
+//! Invariant every dispatch path (incl. thread leases) must keep: Ring 3 is
+//! entered only with a `Gated` token minted by `gate_for` on that CPU since
+//! it last left Ring 3; `HELD`/`CORE_WORD` change only inside `gate_for` /
+//! `ring3_exit`; the gate runs with IRQs off (its steps never nest on one
+//! CPU); a CPU that stops running a tenant's user context for good (idle,
+//! lease end) calls the outermost `ring3_exit`. Trusted, not proved: the CAS
+//! is atomic, `verify-ring3-gate.py` (structural) for "every entry is
+//! gated", and `gate_for` performing exactly the modelled step order.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -327,3 +350,242 @@ pub fn core_owner(word: u64) -> u64 {
         word / HOLDERS
     }
 }
+
+// ---------------------------------------------------------------------------
+// Whole-system model: any number of CPUs on any SMT topology, every CPU's
+// dispatch (gate, fence, Ring 3 entry, trap, exit) interleaved arbitrarily
+// with every other CPU's, the gate split into its separate atomic steps.
+// ---------------------------------------------------------------------------
+#[cfg(verus_keep_ghost)]
+verus! {
+
+use crate::mitigation_policy::{SwitchPolicy, actions, after, covered_clean};
+
+/// Where a CPU is in `percpu::gate_for` / Ring 3 (IRQs are off inside the
+/// gate, so its steps never nest on one CPU; other CPUs interleave freely).
+pub enum Ph {
+    /// Kernel mode, outside the gate (syscall/trap handler, idle loop,
+    /// scheduler, IPI handler, between thread leases).
+    Kern,
+    /// `gate_for` entered for `want`: next is the `gate_plan` release CAS.
+    Rel,
+    /// Spinning on the `core_claim` CAS for `want`.
+    Claim,
+    /// Claim admitted: next is `mitigation::enter_tenant(want)`.
+    Fence,
+    /// `Gated` token issued for `want`: next is sysret/iret to Ring 3.
+    Ready,
+    /// Ring 3 code of `want` runs.
+    User,
+}
+
+/// One CPU: `held` = its claim (`HELD`; ghost-exact, i.e. dropped at the
+/// release CAS, where the production `HELD` store lags harmlessly because
+/// only this CPU reads it), `cur` = `percpu::current_tenant` (the `prev` of
+/// `enter_tenant`), `res` = last party whose state is in (BTB, CPU buffers,
+/// L1D), `user` = tenant in Ring 3 (`NO_TENANT` = kernel mode).
+pub struct Hw { pub held: u64, pub cur: u64, pub res: (u64, u64, u64), pub user: u64, pub ph: Ph, pub want: u64 }
+
+/// Every dispatch action. Preemption, IPIs, NMIs, faults and syscalls are
+/// all `Trap` (Ring 3 -> kernel); their return paths are `Gate` (the
+/// syscall/preempt `ring3_gate`, `ring3_resume`, a nested `ring3_exit`
+/// re-gating the outer level, `ring3_enter` at a thread lease start).
+/// `Exit` is the outermost `ring3_exit` (task exit, idle, lease end).
+pub enum Act { Gate(u64), Rel, Try, Fence, Enter, Trap, Exit }
+
+/// `core` maps each CPU to its physical-core slot (`percpu::core_slot`, any
+/// topology); `word` holds each slot's `CORE_WORD`; `p` the boot policy.
+pub struct Sys { pub core: Map<int, int>, pub word: Map<int, u64>, pub cpu: Map<int, Hw>, pub p: SwitchPolicy }
+
+/// Claims currently counted in core slot `k`'s word.
+pub open spec fn claims(s: Sys, k: int) -> Map<int, u64> {
+    Map::new(
+        s.cpu.dom().filter(|c: int| s.core[c] == k && s.cpu[c].held != NO_TENANT),
+        |c: int| s.cpu[c].held,
+    )
+}
+
+pub open spec fn cur3(h: Hw) -> bool { h.res == (h.cur, h.cur, h.cur) }
+
+pub open spec fn hw_ok(h: Hw, p: SwitchPolicy) -> bool {
+    match h.ph {
+        Ph::Kern => h.user == NO_TENANT && cur3(h),
+        Ph::Rel => h.user == NO_TENANT && cur3(h) && h.want != NO_TENANT,
+        Ph::Claim => h.user == NO_TENANT && cur3(h) && h.want != NO_TENANT && h.held == NO_TENANT,
+        Ph::Fence => h.user == NO_TENANT && cur3(h) && h.want != NO_TENANT && h.held == h.want,
+        Ph::Ready => h.user == NO_TENANT && h.want != NO_TENANT && h.held == h.want && h.cur == h.want
+            && covered_clean(p, h.res, h.want),
+        Ph::User => h.user == h.want && h.want != NO_TENANT && h.held == h.want && h.cur == h.want
+            && h.res == (h.want, h.want, h.want),
+    }
+}
+
+pub open spec fn sys_inv(s: Sys) -> bool {
+    &&& forall|c: int| #[trigger] s.cpu.contains_key(c) ==>
+        s.core.contains_key(c) && s.word.contains_key(s.core[c]) && hw_ok(s.cpu[c], s.p)
+    &&& forall|k: int| #[trigger] s.word.contains_key(k) ==> inv(s.word[k], claims(s, k))
+}
+
+/// Boot: every CPU in the kernel, no claims, every word free.
+pub open spec fn boot(s: Sys) -> bool {
+    &&& forall|c: int| #[trigger] s.cpu.contains_key(c) ==> s.core.contains_key(c) && s.word.contains_key(s.core[c])
+        && s.cpu[c] == (Hw { held: NO_TENANT, cur: NO_TENANT, res: (0, 0, 0), user: NO_TENANT, ph: Ph::Kern, want: NO_TENANT })
+    &&& forall|k: int| #[trigger] s.word.contains_key(k) ==> s.word[k] == 0
+}
+
+pub open spec fn upd(s: Sys, c: int, h: Hw) -> Sys { Sys { cpu: s.cpu.insert(c, h), ..s } }
+
+/// One atomic step of CPU `c` (a step not enabled in its phase is a no-op).
+pub open spec fn sys_step(s: Sys, c: int, a: Act) -> Sys {
+    if !s.cpu.contains_key(c) { s } else {
+        let h = s.cpu[c];
+        let k = s.core[c];
+        let w = s.word[k];
+        match (a, h.ph) {
+            (Act::Gate(t), Ph::Kern) => if t != NO_TENANT { upd(s, c, Hw { ph: Ph::Rel, want: t, ..h }) } else { s },
+            (Act::Rel, Ph::Rel) => {
+                let plan = gate_plan_spec(h.held, h.want);
+                let nph = if plan.claim { Ph::Claim } else { Ph::Fence };
+                if plan.release {
+                    Sys { word: s.word.insert(k, release_spec(w)), cpu: s.cpu.insert(c, Hw { held: NO_TENANT, ph: nph, ..h }), ..s }
+                } else { upd(s, c, Hw { ph: nph, ..h }) }
+            },
+            (Act::Try, Ph::Claim) => match claim_spec(w, h.want) {
+                Some(w2) => Sys { word: s.word.insert(k, w2), cpu: s.cpu.insert(c, Hw { held: h.want, ph: Ph::Fence, ..h }), ..s },
+                None => s,
+            },
+            (Act::Fence, Ph::Fence) => upd(s, c, Hw {
+                res: after(h.res, h.want, actions(h.cur, h.want, s.p)), cur: h.want, ph: Ph::Ready, ..h }),
+            (Act::Enter, Ph::Ready) => upd(s, c, Hw { user: h.want, res: (h.want, h.want, h.want), ph: Ph::User, ..h }),
+            (Act::Trap, Ph::User) => upd(s, c, Hw { user: NO_TENANT, ph: Ph::Kern, ..h }),
+            (Act::Exit, Ph::Kern) => if h.held != NO_TENANT {
+                Sys { word: s.word.insert(k, release_spec(w)), cpu: s.cpu.insert(c, Hw { held: NO_TENANT, ..h }), ..s }
+            } else { s },
+            _ => s,
+        }
+    }
+}
+
+pub proof fn lemma_boot(s: Sys)
+    requires boot(s),
+    ensures sys_inv(s),
+{
+    assert forall|k: int| #[trigger] s.word.contains_key(k) implies inv(s.word[k], claims(s, k)) by {
+        assert(claims(s, k).dom() =~= Set::empty());
+    }
+}
+
+/// A step that leaves every claim alone keeps every word's claim set.
+proof fn lemma_claims_same(s: Sys, s2: Sys, k: int)
+    requires s2.core == s.core,
+        forall|c: int| #[trigger] s2.cpu.contains_key(c) == s.cpu.contains_key(c),
+        forall|c: int| s.cpu.contains_key(c) && s.core[c] == k ==> #[trigger] s2.cpu[c].held == s.cpu[c].held,
+    ensures claims(s2, k) == claims(s, k),
+{
+    assert(claims(s2, k) =~= claims(s, k));
+}
+
+pub proof fn lemma_step(s: Sys, c: int, a: Act)
+    requires sys_inv(s),
+    ensures sys_inv(sys_step(s, c, a)),
+{
+    if s.cpu.contains_key(c) {
+        let s2 = sys_step(s, c, a);
+        let h = s.cpu[c];
+        let k = s.core[c];
+        let w = s.word[k];
+        assert(s.word.contains_key(k));
+        assert(inv(w, claims(s, k)));
+        // Which claim (if any) the step changes in slot k.
+        let rel = match (a, h.ph) {
+            (Act::Rel, Ph::Rel) => gate_plan_spec(h.held, h.want).release,
+            (Act::Exit, Ph::Kern) => h.held != NO_TENANT,
+            _ => false,
+        };
+        let clm = match (a, h.ph) {
+            (Act::Try, Ph::Claim) => claim_spec(w, h.want) is Some,
+            _ => false,
+        };
+        assert forall|c2: int| #[trigger] s2.cpu.contains_key(c2) implies
+            s2.core.contains_key(c2) && s2.word.contains_key(s2.core[c2]) && hw_ok(s2.cpu[c2], s2.p) by {
+            if c2 == c {
+                if a is Fence && h.ph is Fence {
+                    crate::mitigation_policy::lemma_entry(s.p, h.cur, h.res, h.want);
+                }
+            }
+        }
+        assert forall|k2: int| #[trigger] s2.word.contains_key(k2) implies inv(s2.word[k2], claims(s2, k2)) by {
+            if k2 != k || (!rel && !clm) {
+                lemma_claims_same(s, s2, k2);
+                assert(s2.word[k2] == s.word[k2]);
+            } else if rel {
+                assert(claims(s, k).contains_key(c));
+                lemma_release_preserves(w, claims(s, k), c);
+                assert(claims(s2, k) =~= claims(s, k).remove(c));
+            } else {
+                assert(!claims(s, k).contains_key(c));
+                lemma_claim_preserves(w, claims(s, k), c, h.want);
+                assert(claims(s2, k) =~= claims(s, k).insert(c, h.want));
+            }
+        }
+    }
+}
+
+pub open spec fn sys_run(s: Sys, acts: Seq<(int, Act)>) -> Sys
+    decreases acts.len(),
+{
+    if acts.len() == 0 { s } else { sys_run(sys_step(s, acts[0].0, acts[0].1), acts.drop_first()) }
+}
+
+/// Any interleaving of any length by any CPUs keeps the invariant.
+pub proof fn lemma_sys_every_execution(s: Sys, acts: Seq<(int, Act)>)
+    requires sys_inv(s),
+    ensures sys_inv(sys_run(s, acts)),
+    decreases acts.len(),
+{
+    if acts.len() > 0 {
+        lemma_step(s, acts[0].0, acts[0].1);
+        lemma_sys_every_execution(sys_step(s, acts[0].0, acts[0].1), acts.drop_first());
+    }
+}
+
+/// Core scheduling: in every reachable state, two CPUs of one physical core
+/// that are both in Ring 3 run the same tenant; and a CPU in Ring 3 holds a
+/// claim for and was fenced for exactly the tenant it runs.
+pub proof fn lemma_no_cross_tenant_smt(s: Sys, acts: Seq<(int, Act)>, a: int, b: int)
+    requires boot(s),
+    ensures ({
+        let r = sys_run(s, acts);
+        &&& r.cpu.contains_key(a) && r.cpu.contains_key(b) && r.core[a] == r.core[b]
+            && r.cpu[a].user != NO_TENANT && r.cpu[b].user != NO_TENANT
+            ==> r.cpu[a].user == r.cpu[b].user
+        &&& r.cpu.contains_key(a) && r.cpu[a].user != NO_TENANT ==>
+            r.cpu[a].held == r.cpu[a].user && r.cpu[a].cur == r.cpu[a].user
+    }),
+{
+    lemma_boot(s);
+    lemma_sys_every_execution(s, acts);
+    let r = sys_run(s, acts);
+    if r.cpu.contains_key(a) && r.cpu.contains_key(b) && r.core[a] == r.core[b]
+        && r.cpu[a].user != NO_TENANT && r.cpu[b].user != NO_TENANT {
+        let k = r.core[a];
+        assert(r.word.contains_key(k));
+        assert(claims(r, k).contains_key(a) && claims(r, k).contains_key(b));
+        lemma_no_two_tenants(r.word[k], claims(r, k), a, b);
+    }
+}
+
+/// Barrier choice: every Ring 3 entry (`Enter`) starts with every structure
+/// the boot policy covers holding only the entering tenant's residue.
+pub proof fn lemma_enter_fenced(s: Sys, acts: Seq<(int, Act)>, c: int)
+    requires boot(s),
+    ensures ({
+        let r = sys_run(s, acts);
+        r.cpu.contains_key(c) && r.cpu[c].ph is Ready ==> covered_clean(r.p, r.cpu[c].res, r.cpu[c].want)
+    }),
+{
+    lemma_boot(s);
+    lemma_sys_every_execution(s, acts);
+}
+
+} // verus!
