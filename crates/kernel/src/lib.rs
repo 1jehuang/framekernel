@@ -1711,6 +1711,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             pml4_a,
             pml4_b
         );
+        pcid_recycle_probe(kernel_pml4);
 
         // Side-door refinement: HalMapper pays the model's list prices.
         if let Err(e) = sidedoor_hal::boot_selftest() {
@@ -2979,6 +2980,71 @@ static AP_PROBE_WRONG_CPU: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 /// Minimal handler for the AP probe ELF (getpid, write, exit_group). It never
 /// touches `linux_abi` global process state; it only checks which CPU the
 /// syscall entered on.
+/// PCID-recycle gate (`hal::pcid_reuse`, `lemma_no_cross_address_space_hit`):
+/// address space A caches a user translation under its PCID, is destroyed
+/// (PCID released), and a fresh address space B that is handed the same PCID
+/// maps the same VA to another frame. B must read its own frame: a stale
+/// TLB entry surviving the reuse (no pending flush before the NOFLUSH load)
+/// would return A's data.
+fn pcid_recycle_probe(kernel_pml4: u64) {
+    const VA: u64 = 0x0000_0080_0600_0000;
+    let mut reused = 0u32;
+    let mut tries = 0u32;
+    let mut held = alloc::vec::Vec::new();
+    while reused < 8 && tries < 64 {
+        tries += 1;
+        let a = hal::paging::create_user_pml4().expect("pcid-recycle: pml4 a");
+        let Some(pa) = hal::paging::root_pcid(a) else {
+            let _ = hal::paging::destroy_user_pml4(a);
+            kprintln!("[rust-kernel] pcid-recycle skipped: CR4.PCIDE off");
+            return;
+        };
+        hal::paging::switch_pml4(a);
+        let fa = hal::mm::alloc_frame().expect("pcid-recycle: frame a");
+        hal::paging::map_4k(VA, fa, hal::paging::PageFlags::USER_RW).expect("pcid-recycle: map a");
+        hal::uaccess::copy_to_user(VA, &(0xA000 + tries as u64).to_le_bytes())
+            .expect("pcid-recycle: write a");
+        let mut buf = [0u8; 8];
+        hal::uaccess::copy_from_user(VA, &mut buf).expect("pcid-recycle: read a");
+        hal::paging::switch_pml4(kernel_pml4);
+        hal::paging::destroy_user_pml4(a).expect("pcid-recycle: destroy a");
+        let b = hal::paging::create_user_pml4().expect("pcid-recycle: pml4 b");
+        if hal::paging::root_pcid(b) != Some(pa) {
+            held.push(b);
+            continue;
+        }
+        hal::paging::switch_pml4(b);
+        let fb = hal::mm::alloc_frame().expect("pcid-recycle: frame b");
+        hal::paging::map_4k(VA, fb, hal::paging::PageFlags::USER_RW).expect("pcid-recycle: map b");
+        hal::uaccess::copy_to_user(VA, &(0xB000 + tries as u64).to_le_bytes())
+            .expect("pcid-recycle: write b");
+        hal::paging::switch_pml4(kernel_pml4);
+        hal::paging::switch_pml4(b);
+        hal::uaccess::copy_from_user(VA, &mut buf).expect("pcid-recycle: read b");
+        assert_eq!(
+            u64::from_le_bytes(buf),
+            0xB000 + tries as u64,
+            "pcid-recycle: stale TLB entry of the previous PCID owner"
+        );
+        hal::paging::switch_pml4(kernel_pml4);
+        hal::paging::destroy_user_pml4(b).expect("pcid-recycle: destroy b");
+        reused += 1;
+    }
+    for b in held {
+        let _ = hal::paging::destroy_user_pml4(b);
+    }
+    assert!(
+        reused > 0,
+        "pcid-recycle: no PCID was ever reissued in {} tries",
+        tries
+    );
+    kprintln!(
+        "[rust-kernel] pcid-recycle ok: {} reissued PCIDs read only their new owner's frame ({} tries)",
+        reused,
+        tries
+    );
+}
+
 fn ap_probe_syscall(a: hal::syscall::SyscallArgs) -> hal::syscall::SyscallAction {
     use core::sync::atomic::Ordering;
     AP_PROBE_SYSCALLS.fetch_add(1, Ordering::AcqRel);

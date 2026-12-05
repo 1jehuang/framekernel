@@ -1224,22 +1224,14 @@ mod x86_64 {
         } else {
             0
         };
-        if shadow != 0 {
-            let u = if on {
-                p | crate::tlb::KPTI_USER_PCID_BIT
-            } else {
-                0
-            };
-            // Bit 11 tags every user CR3 (with CR4.PCIDE=0 the MMU ignores
-            // bits 11:5): Ring 0 entry stubs test it to refuse running
-            // kernel code under a user root (`trap::kpti_enter`).
-            crate::syscall::x86_64::set_cr3_pair(
-                pcid::cr3_value(root, p, on),
-                pcid::cr3_value(shadow, u, on) | crate::tlb::KPTI_USER_PCID_BIT as u64,
-            );
-        } else {
-            crate::syscall::x86_64::set_cr3_pair(0, 0);
-        }
+        // Values proved in `crate::pcid_reuse` (`cr3_pair`, whole-system
+        // `lemma_no_cross_address_space_hit`). Bit 11 tags every user CR3
+        // (with CR4.PCIDE=0 the MMU ignores bits 11:5): Ring 0 entry stubs
+        // test it to refuse running kernel code under a user root
+        // (`trap::kpti_enter`). An untagged root's partner 0x800 is shared,
+        // so it is never loaded NOFLUSH.
+        let (k, u) = crate::pcid_reuse::cr3_pair(root, shadow, p, on);
+        crate::syscall::x86_64::set_cr3_pair(k, u);
     }
 
     const CR4_PCIDE: u64 = 1 << 17;
@@ -2541,6 +2533,24 @@ pub fn switch_pml4(pml4_phys: u64) {
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     {
         let _ = pml4_phys;
+    }
+}
+
+/// Kernel PCID `root` currently runs under (`None` = untagged or CR4.PCIDE
+/// off). For the PCID-recycle boot gate.
+pub fn root_pcid(root: u64) -> Option<u16> {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        if x86_64::pcide() {
+            pcid::TABLE.lookup(root & 0x000F_FFFF_FFFF_F000)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = root;
+        None
     }
 }
 
@@ -5470,16 +5480,17 @@ pub mod pcid {
     }
 
     /// CR3 NOFLUSH bit (only legal with CR4.PCIDE=1).
-    pub const CR3_NOFLUSH: u64 = 1 << 63;
+    pub const CR3_NOFLUSH: u64 = crate::pcid_reuse::CR3_NOFLUSH;
+    const _: () = assert!(
+        MAX_KPCID == crate::pcid_reuse::MAX_KPCID
+            && crate::tlb::KPTI_USER_PCID_BIT == crate::pcid_reuse::USER_BIT
+            && crate::pcid_reuse::ROOT_MASK == 0x000F_FFFF_FFFF_F000
+    );
 
     /// CR3 value loading `root` (4 KiB-aligned) with PCID `p`.
     #[inline]
-    pub const fn cr3_value(root: u64, p: u16, pcide: bool) -> u64 {
-        if !pcide || p == 0 {
-            root
-        } else {
-            root | p as u64 | CR3_NOFLUSH
-        }
+    pub fn cr3_value(root: u64, p: u16, pcide: bool) -> u64 {
+        crate::pcid_reuse::cr3_value(root, p, pcide)
     }
 
     /// The single CR3 value `switch_pml4` loads for `pml4_phys`, given the
@@ -5487,19 +5498,29 @@ pub mod pcid {
     /// plus the PCID it runs under. Cost contract H9: one CR3 write, carrying
     /// NOFLUSH (no TLB flush) exactly when the root is PCID-tagged.
     #[inline]
-    pub const fn switch_cr3(pml4_phys: u64, lookup: Option<u16>, pcide: bool) -> (u64, u16) {
-        let root = pml4_phys & 0x000F_FFFF_FFFF_F000;
-        let p = match lookup {
-            Some(p) if pcide && p <= MAX_KPCID => p,
-            _ => 0,
-        };
-        (cr3_value(root, p, pcide), p)
+    pub fn switch_cr3(pml4_phys: u64, lookup: Option<u16>, pcide: bool) -> (u64, u16) {
+        crate::pcid_reuse::switch_cr3(pml4_phys, lookup, pcide)
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
         extern crate std;
+
+        #[test]
+        fn kpti_pair_untagged_partner_is_flushed() {
+            use crate::pcid_reuse::cr3_pair;
+            // Tagged root: both halves NOFLUSH, user on the partner PCID.
+            assert_eq!(
+                cr3_pair(0x5000, 0x6000, 7, true),
+                (0x5007 | CR3_NOFLUSH, 0x6807 | CR3_NOFLUSH)
+            );
+            // Untagged root under PCIDE: partner 0x800 is shared by every
+            // untagged root, so it must never be loaded NOFLUSH.
+            assert_eq!(cr3_pair(0x5000, 0x6000, 0, true), (0x5000, 0x6800));
+            assert_eq!(cr3_pair(0x5000, 0x6000, 7, false), (0x5000, 0x6800));
+            assert_eq!(cr3_pair(0x5000, 0, 7, true), (0, 0));
+        }
 
         #[test]
         fn release_marks_pcid_pending_on_every_cpu() {

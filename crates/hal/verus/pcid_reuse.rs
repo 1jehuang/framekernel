@@ -4,5 +4,7 @@
 
 #[path = "../src/pcid_reuse.rs"]
 pub mod pcid_reuse;
+#[path = "../src/tlb_plan.rs"]
+pub mod tlb_plan;
 
 fn main() {}
