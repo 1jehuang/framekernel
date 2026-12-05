@@ -257,7 +257,9 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
     /// Allocate an IOMMU-internal table frame, owned by [`DID_IOMMU`].
     pub fn alloc_table(&mut self) -> Result<u64, DmaError> {
         let t = self.mem.alloc_table().ok_or(DmaError::NoMemory)?;
-        if t & (PAGE - 1) != 0 {
+        // A table frame must be a 4 KiB aligned address a PTE can encode
+        // (`IoMem::io_alloc` contract, `prove_spacewalk_io_mem_contract`).
+        if t & (PAGE - 1) != 0 || t & !PTE_ADDR_MASK != 0 {
             return Err(DmaError::BadAddress);
         }
         self.ledger.grant(DID_IOMMU, t >> 12)?;
@@ -487,7 +489,11 @@ impl<M: TableMem> plan::IoRead for MemView<'_, M> {
 }
 
 /// Table memory of an [`IommuSpace`] for the proved walk: table frames are
-/// allocated through the ledger (owned by [`DID_IOMMU`]).
+/// allocated through the ledger (owned by [`DID_IOMMU`]). Refines
+/// `plan::IoMem` with `allocated(t)` = ledger owner of `t >> 12` is
+/// [`DID_IOMMU`] and `entry` = `TableMem::read` (Kani
+/// `prove_spacewalk_io_mem_contract`); only `TableMem` itself (plain
+/// memory, zeroed fresh frames) stays trusted.
 struct SpaceWalk<'a, M: TableMem, const N: usize> {
     sp: &'a mut IommuSpace<M, N>,
     err: Option<DmaError>,
@@ -2727,6 +2733,87 @@ mod proofs {
         }
         assert!(plan::dma_gate(c, true).is_none());
         assert!(admit(c, true, b).is_err());
+    }
+
+    /// Table memory whose allocator returns ANY address (Kani adapter proof).
+    struct AnyMem {
+        cell: (u64, usize, u64),
+        fresh: Option<u64>,
+    }
+
+    impl TableMem for AnyMem {
+        fn read(&self, t: u64, i: usize) -> u64 {
+            if (t, i) == (self.cell.0, self.cell.1) {
+                self.cell.2
+            } else if Some(t) == self.fresh {
+                0
+            } else {
+                // Arbitrary but fixed content elsewhere.
+                t ^ i as u64
+            }
+        }
+        fn write(&mut self, t: u64, i: usize, v: u64) {
+            self.cell = (t, i, v);
+        }
+        fn alloc_table(&mut self) -> Option<u64> {
+            let r: Option<u64> = kani::any();
+            self.fresh = r;
+            r
+        }
+    }
+
+    /// @proves_module:iommu
+    /// `SpaceWalk` (the adapter `IommuSpace::{map, clear}` hand to the proved
+    /// `iommu_plan::io_map` / `io_clear`) meets the `IoMem` contract with
+    /// `allocated(t)` := ledger owner of `t >> 12` is `DID_IOMMU` and
+    /// `entry` := `TableMem::read`, for ANY allocator result and ANY prior
+    /// ledger owner: `io_alloc` returns only a frame that was not allocated
+    /// before, is now, is 4 KiB aligned and PTE-encodable, reads as zero,
+    /// and leaves every other frame's ownership alone; on `None` the ledger
+    /// is unchanged and the error recorded; `io_write`/`io_read` never touch
+    /// ownership and `io_read` returns the written entry.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_spacewalk_io_mem_contract() {
+        use plan::{IoMem, IoRead};
+        let mut s: IommuSpace<AnyMem, 4> = IommuSpace::new(AnyMem {
+            cell: (u64::MAX, 0, 0),
+            fresh: None,
+        });
+        let (pd, pf): (u16, u64) = (kani::any(), kani::any());
+        let _ = s.ledger.grant(pd, pf);
+        let other: u64 = kani::any();
+        let before = s.ledger.owner(other);
+        let mut w = SpaceWalk {
+            sp: &mut s,
+            err: None,
+        };
+        if kani::any() {
+            match w.io_alloc() {
+                Some(t) => {
+                    assert!(t & (PAGE - 1) == 0 && t & !PTE_ADDR_MASK == 0);
+                    assert!(w.sp.ledger.owner(t >> 12) == Some(DID_IOMMU));
+                    assert!(!(pd == DID_IOMMU && pf == t >> 12));
+                    let i: usize = kani::any();
+                    kani::assume(i < 512);
+                    assert!(w.io_read(t, i) == 0);
+                    if other != t >> 12 {
+                        assert!(w.sp.ledger.owner(other) == before);
+                    }
+                    assert!(w.err.is_none());
+                }
+                None => {
+                    assert!(w.sp.ledger.owner(other) == before);
+                    assert!(w.err.is_some());
+                }
+            }
+        } else {
+            let (t, i, v): (u64, usize, u64) = (kani::any(), kani::any(), kani::any());
+            kani::assume(i < 512);
+            w.io_write(t, i, v);
+            assert!(w.io_read(t, i) == v);
+            assert!(w.sp.ledger.owner(other) == before);
+        }
     }
 
     /// Counts every table access of the wrapped memory (cost contract).
