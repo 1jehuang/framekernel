@@ -228,6 +228,10 @@ impl IdtEntry {
 // (root `crates/hal/verus/trap_plan.rs`).
 #[path = "trap_plan.rs"]
 mod plan;
+#[cfg_attr(
+    not(any(kani, target_os = "uefi", target_os = "none")),
+    allow(unused_imports)
+)]
 pub(crate) use plan::tss_descriptor;
 
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]

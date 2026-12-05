@@ -273,6 +273,50 @@ fn user_page_access(
     let mut table = root;
     // O(1) fork: a lazily shared table link (pt_share) has W clear but is
     // logically writable; a write through it needs a share break first.
+    // Each level is the Verus-proved `uaccess_walk::walk_step`.
+    let mut via_shared = false;
+    for shift in [39u64, 30, 21, 12] {
+        let index = ((addr >> shift) & 0x1ff) as usize;
+        let Some(entry) = read_entry(table, index) else {
+            return Access::Denied;
+        };
+        match crate::uaccess_walk::walk_step(shift, entry, write, via_shared) {
+            crate::uaccess_walk::Step::Deny => return Access::Denied,
+            crate::uaccess_walk::Step::Allow => return Access::Allowed,
+            crate::uaccess_walk::Step::CowShared => return Access::CowShared,
+            crate::uaccess_walk::Step::Descend {
+                table: t,
+                via_shared: v,
+            } => {
+                table = t;
+                via_shared = v;
+            }
+        }
+    }
+    Access::Denied
+}
+
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+const _: () = {
+    use crate::uaccess_walk as w;
+    assert!(w::P == paging::FLAG_PRESENT && w::W == paging::FLAG_WRITABLE);
+    assert!(w::U == paging::FLAG_USER && w::HUGE == paging::FLAG_HUGE);
+    assert!(w::COW == paging::FLAG_COW && w::COW_W == paging::FLAG_COW_W);
+    assert!(w::TABLE_ADDRESS_MASK == TABLE_ADDRESS_MASK);
+};
+
+/// Pre-`walk_step` reference walk, kept for the differential host test.
+#[cfg(test)]
+fn user_page_access_reference(
+    root: u64,
+    addr: u64,
+    write: bool,
+    mut read_entry: impl FnMut(u64, usize) -> Option<u64>,
+) -> Access {
+    if !is_valid_user_range(addr, 1) || root == 0 || root & TABLE_ADDRESS_MASK != root {
+        return Access::Denied;
+    }
+    let mut table = root;
     let mut via_shared = false;
     for shift in [39, 30, 21, 12] {
         let index = ((addr >> shift) & 0x1ff) as usize;
