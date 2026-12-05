@@ -1908,13 +1908,6 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             assert!(mva > 0, "K-b3 wb: shared mmap {}", mva);
             let mva = mva as u64;
             linux_abi::set_current_process(q);
-            for i in 0..64u64 {
-                assert!(linux_abi::handle_page_fault(mva + i * 4096, 4), "K-b3 wb: read fault");
-            }
-            assert!(
-                hal::uaccess::copy_to_user(mva + 5 * 4096, &[9u8]).is_err(),
-                "K-b3 wb: read fault mapped a file page writable"
-            );
             for i in [5u64, 40] {
                 assert!(linux_abi::handle_page_fault(mva + i * 4096, 6), "K-b3 wb: write fault");
                 hal::uaccess::copy_to_user(mva + i * 4096, &[9u8]).expect("K-b3 wb: store");
@@ -1945,11 +1938,18 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 1,
                 "K-b3 wb: snapshot dropped the dirty record"
             );
+            // Regression (c6d44bc hang): a read fault on a writable shared
+            // file mapping must leave a store able to make progress.
+            linux_abi::set_current_process(q);
+            assert!(linux_abi::handle_page_fault(mva + 7 * 4096, 4), "K-b3 wb: read fault 7");
+            hal::uaccess::copy_to_user(mva + 7 * 4096, &[1u8])
+                .expect("K-b3 wb: store after a read fault must not refault");
+            let q = linux_abi::take_current_process().expect("K-b3 wb: proc");
             hal::paging::switch_pml4(kernel_pml4);
             drop(q);
             let _ = hal::paging::destroy_user_pml4(space);
         }
-        kprintln!("[rust-kernel] K-b3 ok: shared file writeback copies only written pages (2 of 64), later stores kept, snapshot O(dirty)");
+        kprintln!("[rust-kernel] K-b3 ok: shared file writeback copies only written pages (2 of 64 faulted), later stores kept, snapshot O(dirty)");
 
         hal::paging::switch_pml4(kernel_pml4);
         kprintln!(

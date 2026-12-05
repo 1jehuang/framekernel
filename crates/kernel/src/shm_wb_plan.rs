@@ -29,7 +29,7 @@ use vstd::prelude::*;
 verus! {
 
 pub open spec fn fault_plan_spec(file: bool, write: bool, writable: bool) -> (bool, bool) {
-    if file { (write && writable, write && writable) } else { (writable, false) }
+    (writable, writable && file)
 }
 
 pub open spec fn keep_dirty_spec(zapped: bool, acked: bool) -> bool {
@@ -143,19 +143,20 @@ pub proof fn writeback_done_is_clean(p: Pg)
 } // verus!
 
 /// How a fault on page of a shared object maps it: `(map writable, record
-/// dirty)`. A file page is writable only for a write fault on a writable
-/// mapping, and exactly then recorded; an anonymous object keeps no set.
+/// dirty)`. Every page of a writable mapping is mapped writable (a read
+/// fault too: mapping file pages read-only until a write fault hung the
+/// rustc acceptance, c6d44bc) and, for a file, recorded; the writeback's
+/// zap makes it fault (and be recorded) again. An anonymous object keeps
+/// no set. Cost: O(pages faulted in writable mappings since the last
+/// writeback), not O(written).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r == fault_plan_spec(file, write, writable),
 ))]
 #[inline]
 pub const fn fault_plan(file: bool, write: bool, writable: bool) -> (bool, bool) {
-    if file {
-        (write && writable, write && writable)
-    } else {
-        (writable, false)
-    }
+    let _ = write;
+    (writable, file && writable)
 }
 
 /// Do the taken pages go back into the dirty set after the unmap pass?

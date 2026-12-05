@@ -147,9 +147,8 @@ impl ShmObject {
             pages.insert(index, owner);
             fresh = true;
         }
-        // A file page is mapped writable only by a write fault, which
-        // records it dirty first (O(dirty) writeback, `shm_dirty`): a
-        // store through a read-only mapping faults back here.
+        // A file page of a writable mapping is recorded dirty before it is
+        // mapped writable (writeback `shm_dirty`), on read faults too.
         // (`crate::shm_wb_plan::fault_plan`, Verus: no lost write.)
         let (map_w, mark) =
             crate::shm_wb_plan::fault_plan(self.file.is_some(), write, writable);
