@@ -25,7 +25,7 @@ pub use crate::dma_ledger::{DmaError, DmaLedger, DID_IOMMU};
 pub const MAX_DOMAINS: usize = 16;
 pub const MAX_DMA_FRAMES: usize = 4096;
 
-use plan::{level_index, PTE_ADDR_MASK};
+use plan::PTE_ADDR_MASK;
 
 /// PCI requester id (`bus << 8 | dev << 3 | func`).
 #[inline]
@@ -342,29 +342,23 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
             return Err(DmaError::BadAddress);
         }
         self.ledger.grant(dom.did, frame >> 12)?;
-        let mut table = dom.root;
-        let mut level = dom.levels;
-        while level > 1 {
-            let idx = level_index(frame, level);
-            let e = self.mem.read(table, idx);
-            table = if dom.fmt.present(e) {
-                e & PTE_ADDR_MASK
-            } else {
-                let next = match self.alloc_table() {
-                    Ok(t) => t,
-                    Err(err) => {
-                        self.ledger.revoke(dom.did, frame >> 12);
-                        return Err(err);
-                    }
+        // IO-2: the walk itself is Verus-proved (`plan::io_map`).
+        let amd = dom.fmt == PteFormat::AmdV1;
+        let mut w = SpaceWalk {
+            sp: self,
+            err: None,
+        };
+        match plan::io_map(&mut w, dom.root, dom.levels, amd, frame, write) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let err = match e {
+                    plan::IoMapErr::BadAddress => DmaError::BadAddress,
+                    plan::IoMapErr::NoMemory => w.err.unwrap_or(DmaError::NoMemory),
                 };
-                self.mem.write(table, idx, dom.fmt.table(next, level));
-                next
-            };
-            level -= 1;
+                self.ledger.revoke(dom.did, frame >> 12);
+                Err(err)
+            }
         }
-        let leaf = dom.fmt.leaf(frame, write);
-        self.mem.write(table, level_index(frame, 1), leaf);
-        Ok(())
     }
 
     /// Remove `frame` from `dom` with no translation cache to invalidate (the
@@ -402,15 +396,12 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
         if self.ledger.owner(frame >> 12) != Some(dom.did) || dom.did == DID_IOMMU {
             return false;
         }
-        let Some(table) = self.leaf_table(dom, frame) else {
-            return false;
+        let amd = dom.fmt == PteFormat::AmdV1;
+        let mut w = SpaceWalk {
+            sp: self,
+            err: None,
         };
-        let idx = level_index(frame, 1);
-        if !dom.fmt.present(self.mem.read(table, idx)) {
-            return false;
-        }
-        self.mem.write(table, idx, 0);
-        true
+        plan::io_clear(&mut w, dom.root, dom.levels, amd, frame)
     }
 
     /// Step 3 of revocation (after the invalidation completed): drop `dom`'s
@@ -518,34 +509,55 @@ impl<M: TableMem, const N: usize> IommuSpace<M, N> {
         )
     }
 
-    fn leaf_table(&self, dom: &Domain, iova: u64) -> Option<u64> {
-        if iova >> dom.width_bits() != 0 {
-            return None;
-        }
-        let mut table = dom.root;
-        let mut level = dom.levels;
-        while level > 1 {
-            let e = self.mem.read(table, level_index(iova, level));
-            if !dom.fmt.present(e) {
-                return None;
-            }
-            table = e & PTE_ADDR_MASK;
-            level -= 1;
-        }
-        Some(table)
-    }
-
     /// Software walk mirroring the hardware: `(physical address, writable)`.
     pub fn translate(&self, dom: &Domain, iova: u64) -> Option<(u64, bool)> {
-        let table = self.leaf_table(dom, iova)?;
-        let e = self.mem.read(table, level_index(iova, 1));
-        if !dom.fmt.present(e) {
-            return None;
-        }
+        let amd = dom.fmt == PteFormat::AmdV1;
+        let e = plan::io_translate(&MemView(&self.mem), dom.root, dom.levels, amd, iova)?;
         Some((
             (e & PTE_ADDR_MASK) | (iova & (PAGE - 1)),
             dom.fmt.writable(e),
         ))
+    }
+}
+
+/// Read-only view of table memory for the proved walk.
+struct MemView<'a, M: TableMem>(&'a M);
+
+impl<M: TableMem> plan::IoRead for MemView<'_, M> {
+    #[inline]
+    fn io_read(&self, table: u64, index: usize) -> u64 {
+        self.0.read(table, index)
+    }
+}
+
+/// Table memory of an [`IommuSpace`] for the proved walk: table frames are
+/// allocated through the ledger (owned by [`DID_IOMMU`]).
+struct SpaceWalk<'a, M: TableMem, const N: usize> {
+    sp: &'a mut IommuSpace<M, N>,
+    err: Option<DmaError>,
+}
+
+impl<M: TableMem, const N: usize> plan::IoRead for SpaceWalk<'_, M, N> {
+    #[inline]
+    fn io_read(&self, table: u64, index: usize) -> u64 {
+        self.sp.mem.read(table, index)
+    }
+}
+
+impl<M: TableMem, const N: usize> plan::IoMem for SpaceWalk<'_, M, N> {
+    #[inline]
+    fn io_write(&mut self, table: u64, index: usize, entry: u64) {
+        self.sp.mem.write(table, index, entry)
+    }
+    #[inline]
+    fn io_alloc(&mut self) -> Option<u64> {
+        match self.sp.alloc_table() {
+            Ok(t) => Some(t),
+            Err(e) => {
+                self.err = Some(e);
+                None
+            }
+        }
     }
 }
 

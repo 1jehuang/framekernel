@@ -561,6 +561,7 @@ pub const AMD_IW: u64 = 1 << 62;
 /// Hardware rule: entry `e` is followed / translates.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == present_s(amd, e)))]
 pub const fn pte_present(amd: bool, e: u64) -> bool {
     if amd {
         e & 1 != 0
@@ -708,3 +709,572 @@ pub proof fn lemma_walk_injective_3(a: u64, b: u64)
 }
 
 } // verus!
+
+// ---- IO-2: the DMA page-table walk over abstract table memory ------------
+//
+// Unbounded proof (every table memory, every IOVA, 3- and 4-level domains,
+// both PTE formats): the production map/clear/translate walk keeps the
+// domain invariant [`io_inv`], and under it the hardware walk of any IOVA
+// `v` that translates reaches a leaf whose frame is exactly `v`'s page
+// (identity map). Since `map` grants the page in the ledger before writing
+// and `release` refuses while the page still translates, the domain can
+// only DMA to frames it owns.
+//
+// Ghost state: `s` maps every table frame of the domain to `(level k,
+// prefix p)`: the table is only ever read at walk level `k` (0 = root) by
+// IOVAs `v` with `v >> sh(L, k) == p`. Distinct levels give distinct tables
+// for free, so no tree-shape quantifier is needed.
+
+/// Read access to the table memory of a DMA domain.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub trait IoRead {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    /// Content of entry `i` of table frame `t`.
+    uninterp spec fn entry(&self, t: u64, i: usize) -> u64;
+    /// `t` is a table frame owned by the IOMMU.
+    uninterp spec fn allocated(&self, t: u64) -> bool;
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires self.allocated(table), index < 512,
+        ensures r == self.entry(table, index)))]
+    fn io_read(&self, table: u64, index: usize) -> u64;
+}
+
+/// Mutable table memory of a DMA domain (implemented over `iommu::IommuSpace`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub trait IoMem: IoRead {
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires old(self).allocated(table), index < 512,
+        ensures
+            final(self).entry(table, index) == entry,
+            forall|t: u64, i: usize| !(t == table && i == index)
+                ==> #[trigger] final(self).entry(t, i) == old(self).entry(t, i),
+            forall|t: u64| #[trigger] final(self).allocated(t) == old(self).allocated(t)))]
+    fn io_write(&mut self, table: u64, index: usize, entry: u64);
+
+    /// A fresh, exclusively owned, zero-filled, 4 KiB aligned table frame.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        ensures
+            match r {
+                Some(t) => !old(self).allocated(t) && final(self).allocated(t)
+                    && t & !0x000f_ffff_ffff_f000u64 == 0
+                    && (forall|i: usize| #[trigger] final(self).entry(t, i) == 0)
+                    && (forall|t2: u64, i: usize| t2 != t ==> #[trigger] final(self).entry(t2, i) == old(self).entry(t2, i))
+                    && (forall|t2: u64| t2 != t ==> #[trigger] final(self).allocated(t2) == old(self).allocated(t2)),
+                None => (forall|t2: u64, i: usize| #[trigger] final(self).entry(t2, i) == old(self).entry(t2, i))
+                    && (forall|t2: u64| #[trigger] final(self).allocated(t2) == old(self).allocated(t2)),
+            }))]
+    fn io_alloc(&mut self) -> Option<u64>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Bits of an IOVA consumed above walk level `k` of an `l`-level domain.
+pub open spec fn sh(l: int, k: int) -> u64 {
+    (12 + 9 * (l - k)) as u64
+}
+
+/// Index the walk of `v` reads at level `k` (0 = root table).
+pub open spec fn sidx(v: u64, l: int, k: int) -> usize {
+    ((v >> sh(l, k + 1)) & 0x1ff) as usize
+}
+
+pub open spec fn present_s(amd: bool, e: u64) -> bool {
+    if amd { e & 1 != 0 } else { e & 3 != 0 }
+}
+
+pub open spec fn next_s(amd: bool, e: u64) -> Option<u64> {
+    if present_s(amd, e) { Some(e & 0x000f_ffff_ffff_f000u64) } else { None }
+}
+
+/// The table the IOMMU reads at level `k` when translating `v`.
+pub open spec fn tbl<M: IoRead>(m: M, root: u64, amd: bool, l: int, v: u64, k: int) -> Option<u64>
+    decreases k,
+{
+    if k <= 0 {
+        Some(root)
+    } else {
+        match tbl(m, root, amd, l, v, k - 1) {
+            Some(t) => next_s(amd, m.entry(t, sidx(v, l, k - 1))),
+            None => None,
+        }
+    }
+}
+
+/// What the IOMMU uses for a DMA to `v`: the present leaf entry, if any.
+/// IOVAs beyond the domain's address width fault.
+pub open spec fn xlate<M: IoRead>(m: M, root: u64, amd: bool, l: int, v: u64) -> Option<u64> {
+    if v >> sh(l, 0) != 0 {
+        None
+    } else {
+        match tbl(m, root, amd, l, v, l - 1) {
+            Some(t) => if present_s(amd, m.entry(t, sidx(v, l, l - 1))) {
+                Some(m.entry(t, sidx(v, l, l - 1)))
+            } else {
+                None
+            },
+            None => None,
+        }
+    }
+}
+
+/// Cell condition of entry `i` of a table at `(k, p)`.
+pub open spec fn cell_ok(s: Map<u64, (int, u64)>, amd: bool, l: int, k: int, p: u64, i: usize, e: u64) -> bool {
+    present_s(amd, e) ==> if k < l - 1 {
+        s.contains_key(e & 0x000f_ffff_ffff_f000u64)
+            && s[e & 0x000f_ffff_ffff_f000u64].0 == k + 1
+            && s[e & 0x000f_ffff_ffff_f000u64].1 >> 9u64 == p
+            && s[e & 0x000f_ffff_ffff_f000u64].1 & 0x1ff == i as u64
+    } else {
+        ((e & 0x000f_ffff_ffff_f000u64) >> 12u64) >> 9u64 == p
+            && ((e & 0x000f_ffff_ffff_f000u64) >> 12u64) & 0x1ff == i as u64
+    }
+}
+
+/// Domain invariant.
+pub open spec fn io_inv<M: IoRead>(m: M, root: u64, amd: bool, l: int, s: Map<u64, (int, u64)>) -> bool {
+    &&& l == 3 || l == 4
+    &&& s.contains_key(root) && s[root] == (0int, 0u64)
+    &&& forall|t: u64| #[trigger] s.contains_key(t) ==> m.allocated(t) && 0 <= s[t].0 <= l - 1
+    &&& forall|t: u64, i: usize| s.contains_key(t) && i < 512
+        ==> cell_ok(s, amd, l, s[t].0, s[t].1, i, #[trigger] m.entry(t, i))
+}
+
+pub open spec fn io_wf<M: IoRead>(m: M, root: u64, amd: bool, l: int) -> bool {
+    exists|s: Map<u64, (int, u64)>| #[trigger] io_inv(m, root, amd, l, s)
+}
+
+pub proof fn lemma_split(x: u64, y: u64)
+    requires x >> 9u64 == y >> 9u64, x & 0x1ff == y & 0x1ff,
+    ensures x == y,
+{
+    assert(x == y) by (bit_vector) requires x >> 9u64 == y >> 9u64, x & 0x1ff == y & 0x1ff;
+}
+
+/// Prefix at level `k+1` = prefix at `k`, then index `k`.
+pub proof fn lemma_pfx_step(v: u64, l: int, k: int)
+    requires l == 3 || l == 4, 0 <= k < l,
+    ensures
+        (v >> sh(l, k + 1)) >> 9u64 == v >> sh(l, k),
+        (v >> sh(l, k + 1)) & 0x1ff == sidx(v, l, k) as u64,
+        sidx(v, l, k) < 512,
+{
+    let a = sh(l, k + 1);
+    let b = sh(l, k);
+    assert(b == a + 9 && a <= 48);
+    assert((v >> a) >> 9u64 == v >> b) by (bit_vector) requires b == a + 9, a <= 48;
+    assert(((v >> a) & 0x1ff) < 512) by (bit_vector);
+}
+
+/// Under the invariant the walk of an in-width `v` only meets tables of `s`
+/// at their own level and prefix.
+pub proof fn lemma_walk<M: IoRead>(m: M, root: u64, amd: bool, l: int, s: Map<u64, (int, u64)>, v: u64, k: int)
+    requires io_inv(m, root, amd, l, s), v >> sh(l, 0) == 0, 0 <= k <= l - 1,
+    ensures
+        tbl(m, root, amd, l, v, k) is Some ==> ({
+            let t = tbl(m, root, amd, l, v, k).unwrap();
+            s.contains_key(t) && s[t].0 == k && s[t].1 == v >> sh(l, k)
+        }),
+    decreases k,
+{
+    if k > 0 {
+        lemma_walk(m, root, amd, l, s, v, k - 1);
+        lemma_pfx_step(v, l, k - 1);
+        if let Some(t) = tbl(m, root, amd, l, v, k - 1) {
+            let i = sidx(v, l, k - 1);
+            assert(cell_ok(s, amd, l, s[t].0, s[t].1, i, m.entry(t, i)));
+            if let Some(c) = tbl(m, root, amd, l, v, k) {
+                lemma_split(s[c].1, v >> sh(l, k));
+            }
+        }
+    }
+}
+
+/// IO-2 identity: whatever the IOMMU translates `v` to is `v`'s own page.
+pub proof fn lemma_xlate_identity<M: IoRead>(m: M, root: u64, amd: bool, l: int, v: u64)
+    requires io_wf(m, root, amd, l),
+    ensures
+        xlate(m, root, amd, l, v) is Some
+            ==> xlate(m, root, amd, l, v).unwrap() & 0x000f_ffff_ffff_f000u64 == v & 0xffff_ffff_ffff_f000u64,
+{
+    let s = choose|s: Map<u64, (int, u64)>| #[trigger] io_inv(m, root, amd, l, s);
+    if let Some(e) = xlate(m, root, amd, l, v) {
+        lemma_walk(m, root, amd, l, s, v, l - 1);
+        lemma_pfx_step(v, l, l - 1);
+        let t = tbl(m, root, amd, l, v, l - 1).unwrap();
+        let i = sidx(v, l, l - 1);
+        assert(cell_ok(s, amd, l, s[t].0, s[t].1, i, m.entry(t, i)));
+        let a = (e & 0x000f_ffff_ffff_f000u64) >> 12u64;
+        lemma_split(a, v >> 12u64);
+        assert(sh(l, l) == 12);
+        assert(a == v >> 12u64 ==> e & 0x000f_ffff_ffff_f000u64 == v & 0xffff_ffff_ffff_f000u64) by (bit_vector)
+            requires a == (e & 0x000f_ffff_ffff_f000u64) >> 12u64;
+    }
+}
+
+/// A single cell write that satisfies the cell condition keeps the invariant.
+pub proof fn lemma_write_keeps<M: IoRead>(m: M, m2: M, root: u64, amd: bool, l: int, s: Map<u64, (int, u64)>, t: u64, i: usize)
+    requires
+        io_inv(m, root, amd, l, s), s.contains_key(t), i < 512,
+        cell_ok(s, amd, l, s[t].0, s[t].1, i, m2.entry(t, i)),
+        forall|t2: u64, i2: usize| !(t2 == t && i2 == i) ==> #[trigger] m2.entry(t2, i2) == m.entry(t2, i2),
+        forall|t2: u64| #[trigger] m2.allocated(t2) == m.allocated(t2),
+    ensures io_inv(m2, root, amd, l, s),
+{
+    assert forall|t2: u64, i2: usize| s.contains_key(t2) && i2 < 512
+        implies cell_ok(s, amd, l, s[t2].0, s[t2].1, i2, #[trigger] m2.entry(t2, i2)) by {
+        if !(t2 == t && i2 == i) {
+            assert(m2.entry(t2, i2) == m.entry(t2, i2));
+        }
+    }
+}
+
+/// Adding a fresh zero table at `(k, p)` keeps the invariant.
+pub proof fn lemma_alloc_keeps<M: IoRead>(m: M, m2: M, root: u64, amd: bool, l: int, s: Map<u64, (int, u64)>, c: u64, k: int, p: u64)
+    requires
+        io_inv(m, root, amd, l, s), !m.allocated(c), m2.allocated(c), 0 <= k <= l - 1,
+        forall|i: usize| #[trigger] m2.entry(c, i) == 0,
+        forall|t2: u64, i: usize| t2 != c ==> #[trigger] m2.entry(t2, i) == m.entry(t2, i),
+        forall|t2: u64| t2 != c ==> #[trigger] m2.allocated(t2) == m.allocated(t2),
+    ensures io_inv(m2, root, amd, l, s.insert(c, (k, p))), !s.contains_key(c),
+{
+    let s2 = s.insert(c, (k, p));
+    assert(0u64 & 1 == 0 && 0u64 & 3 == 0) by (bit_vector);
+    assert forall|t2: u64, i2: usize| s2.contains_key(t2) && i2 < 512
+        implies cell_ok(s2, amd, l, s2[t2].0, s2[t2].1, i2, #[trigger] m2.entry(t2, i2)) by {
+        if t2 != c {
+            assert(cell_ok(s, amd, l, s[t2].0, s[t2].1, i2, m.entry(t2, i2)));
+            let e = m.entry(t2, i2);
+            if present_s(amd, e) && s[t2].0 < l - 1 {
+                assert((e & 0x000f_ffff_ffff_f000u64) != c);
+            }
+        }
+    }
+}
+
+/// Writing a cell of a level-`k` table leaves the walk of every IOVA
+/// unchanged up to level `k`.
+pub proof fn lemma_walk_stable<M: IoRead>(m: M, m2: M, root: u64, amd: bool, l: int, s: Map<u64, (int, u64)>, v: u64, t: u64, i: usize, j: int)
+    requires
+        io_inv(m, root, amd, l, s), v >> sh(l, 0) == 0, s.contains_key(t), 0 <= j <= s[t].0,
+        forall|t2: u64, i2: usize| !(t2 == t && i2 == i) ==> #[trigger] m2.entry(t2, i2) == m.entry(t2, i2),
+    ensures tbl(m2, root, amd, l, v, j) == tbl(m, root, amd, l, v, j),
+    decreases j,
+{
+    if j > 0 {
+        lemma_walk_stable(m, m2, root, amd, l, s, v, t, i, j - 1);
+        lemma_walk(m, root, amd, l, s, v, j - 1);
+    }
+}
+
+/// A new domain (one allocated, zero-filled root table) satisfies the invariant.
+pub proof fn lemma_fresh_root<M: IoRead>(m: M, root: u64, amd: bool, l: int)
+    requires l == 3 || l == 4, m.allocated(root), forall|i: usize| #[trigger] m.entry(root, i) == 0,
+    ensures io_wf(m, root, amd, l),
+{
+    let s = Map::<u64, (int, u64)>::empty().insert(root, (0int, 0u64));
+    assert(0u64 & 1 == 0 && 0u64 & 3 == 0) by (bit_vector);
+    assert forall|t: u64, i: usize| s.contains_key(t) && i < 512
+        implies cell_ok(s, amd, l, s[t].0, s[t].1, i, #[trigger] m.entry(t, i)) by {
+        assert(t == root);
+    }
+    assert(io_inv(m, root, amd, l, s));
+}
+
+pub proof fn lemma_none_up<M: IoRead>(m: M, root: u64, amd: bool, l: int, v: u64, j: int, j2: int)
+    requires 0 <= j <= j2, tbl(m, root, amd, l, v, j) is None,
+    ensures tbl(m, root, amd, l, v, j2) is None,
+    decreases j2 - j,
+{
+    if j2 > j { lemma_none_up(m, root, amd, l, v, j, j2 - 1); }
+}
+
+/// An allocation leaves every walk of `s`-tables unchanged.
+pub proof fn lemma_walk_alloc<M: IoRead>(m: M, m2: M, root: u64, amd: bool, l: int, s: Map<u64, (int, u64)>, v: u64, c: u64, j: int)
+    requires
+        io_inv(m, root, amd, l, s), v >> sh(l, 0) == 0, !m.allocated(c), 0 <= j <= l - 1,
+        forall|t2: u64, i: usize| t2 != c ==> #[trigger] m2.entry(t2, i) == m.entry(t2, i),
+    ensures tbl(m2, root, amd, l, v, j) == tbl(m, root, amd, l, v, j),
+    decreases j,
+{
+    if j > 0 {
+        lemma_walk_alloc(m, m2, root, amd, l, s, v, c, j - 1);
+        lemma_walk(m, root, amd, l, s, v, j - 1);
+    }
+}
+
+} // verus!
+
+/// Why [`io_map`] failed (nothing was granted to the device on failure:
+/// at most empty, zero-filled tables were linked).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoMapErr {
+    BadAddress,
+    NoMemory,
+}
+
+/// Identity-map `frame` into the `levels`-level domain at `root`: walk,
+/// linking fresh zero tables where missing, then write the leaf. Proved:
+/// the domain invariant is kept (so every translation stays the identity),
+/// and on success the IOMMU translates `frame` to exactly the new leaf.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        levels == 3 || levels == 4,
+        io_wf(*old(m), root, amd, levels as int),
+    ensures
+        io_wf(*final(m), root, amd, levels as int),
+        r is Ok ==> frame & 0xfff == 0 && frame & !0x000f_ffff_ffff_f000u64 == 0
+            && xlate(*final(m), root, amd, levels as int, frame) is Some
+            && xlate(*final(m), root, amd, levels as int, frame).unwrap() & 0x000f_ffff_ffff_f000u64 == frame
+            && (if amd { xlate(*final(m), root, amd, levels as int, frame).unwrap() & 0x4000_0000_0000_0000u64 != 0 }
+                else { xlate(*final(m), root, amd, levels as int, frame).unwrap() & 2 != 0 }) == write,
+))]
+pub fn io_map<M: IoMem>(
+    m: &mut M,
+    root: u64,
+    levels: u8,
+    amd: bool,
+    frame: u64,
+    write: bool,
+) -> Result<(), IoMapErr> {
+    if frame & !PTE_ADDR_MASK != 0 || frame >> (12 + 9 * levels as u64) != 0 {
+        return Err(IoMapErr::BadAddress);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost l = levels as int;
+        let ghost mut s = choose|s: Map<u64, (int, u64)>| #[trigger] io_inv(*m, root, amd, l, s);
+        assert(sh(l, 0) == 12 + 9 * levels as u64);
+    }
+    let mut table = root;
+    let mut level = levels;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            1 <= level <= levels,
+            levels == 3 || levels == 4,
+            l == levels as int,
+            frame >> sh(l, 0) == 0,
+            frame & !0x000f_ffff_ffff_f000u64 == 0,
+            io_inv(*m, root, amd, l, s),
+            s.contains_key(table),
+            s[table].0 == l - level as int,
+            s[table].1 == frame >> sh(l, l - level as int),
+            tbl(*m, root, amd, l, frame, l - level as int) == Some(table),
+        decreases level,
+    ))]
+    while level > 1 {
+        let idx = level_index(frame, level);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let k = l - level as int;
+            lemma_pfx_step(frame, l, k);
+            assert(sh(l, k + 1) == 12 + 9 * (level as u64 - 1));
+            assert(idx == sidx(frame, l, k));
+        }
+        let e = m.io_read(table, idx);
+        if pte_present(amd, e) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let k = l - level as int;
+                assert(present_s(amd, e));
+                assert(cell_ok(s, amd, l, s[table].0, s[table].1, idx, m.entry(table, idx)));
+                lemma_split(s[e & 0x000f_ffff_ffff_f000u64].1, frame >> sh(l, k + 1));
+            }
+            table = e & PTE_ADDR_MASK;
+        } else {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost m0 = *m; }
+            let next = match m.io_alloc() {
+                Some(t) => t,
+                None => {
+                    #[cfg(verus_keep_ghost)]
+                    proof! { lemma_write_keeps(m0, *m, root, amd, l, s, table, idx); }
+                    return Err(IoMapErr::NoMemory);
+                }
+            };
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost k = l - level as int;
+                let ghost m1 = *m;
+                let ghost q = frame >> sh(l, k + 1);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_alloc_keeps(m0, m1, root, amd, l, s, next, k + 1, q);
+                lemma_walk_alloc(m0, m1, root, amd, l, s, frame, next, k);
+                s = s.insert(next, (k + 1, q));
+            }
+            let link = pte_table(amd, next, level);
+            m.io_write(table, idx, link);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_pfx_step(frame, l, k);
+                assert(present_s(amd, link));
+                assert(cell_ok(s, amd, l, s[table].0, s[table].1, idx, link));
+                lemma_write_keeps(m1, *m, root, amd, l, s, table, idx);
+                lemma_walk_stable(m1, *m, root, amd, l, s, frame, table, idx, k);
+            }
+            table = next;
+        }
+        level -= 1;
+    }
+    let idx = level_index(frame, 1);
+    let leaf = pte_leaf(amd, frame, write);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost m1 = *m;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_pfx_step(frame, l, l - 1);
+        assert(sh(l, l) == 12);
+        assert(sh(l, 1) == 12 + 9 * (l - 1));
+        assert(idx == sidx(frame, l, l - 1));
+    }
+    m.io_write(table, idx, leaf);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(cell_ok(s, amd, l, s[table].0, s[table].1, idx, leaf));
+        lemma_write_keeps(m1, *m, root, amd, l, s, table, idx);
+        lemma_walk_stable(m1, *m, root, amd, l, s, frame, table, idx, l - 1);
+        assert(frame & 0xfff == 0) by (bit_vector) requires frame & !0x000f_ffff_ffff_f000u64 == 0;
+    }
+    Ok(())
+}
+
+/// The leaf table the walk of `iova` reaches, if every upper entry is
+/// present (read-only). Proved equal to the IOMMU's walk.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        levels == 3 || levels == 4,
+        io_wf(*m, root, amd, levels as int),
+    ensures
+        iova >> sh(levels as int, 0) != 0 ==> r is None,
+        iova >> sh(levels as int, 0) == 0 ==> r == tbl(*m, root, amd, levels as int, iova, levels as int - 1),
+        r is Some ==> m.allocated(r.unwrap()),
+))]
+pub fn io_leaf_table<M: IoRead>(m: &M, root: u64, levels: u8, amd: bool, iova: u64) -> Option<u64> {
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(sh(levels as int, 0) == 12 + 9 * levels as u64); }
+    if iova >> (12 + 9 * levels as u64) != 0 {
+        return None;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost l = levels as int;
+        let ghost s = choose|s: Map<u64, (int, u64)>| #[trigger] io_inv(*m, root, amd, l, s);
+    }
+    let mut table = root;
+    let mut level = levels;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            1 <= level <= levels,
+            levels == 3 || levels == 4,
+            l == levels as int,
+            iova >> sh(l, 0) == 0,
+            io_inv(*m, root, amd, l, s),
+            tbl(*m, root, amd, l, iova, l - level as int) == Some(table),
+        decreases level,
+    ))]
+    while level > 1 {
+        let idx = level_index(iova, level);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let k = l - level as int;
+            lemma_pfx_step(iova, l, k);
+            lemma_walk(*m, root, amd, l, s, iova, k);
+            assert(sh(l, k + 1) == 12 + 9 * (level as u64 - 1));
+            assert(idx == sidx(iova, l, k));
+        }
+        let e = m.io_read(table, idx);
+        if !pte_present(amd, e) {
+            #[cfg(verus_keep_ghost)]
+            proof! { lemma_none_up(*m, root, amd, l, iova, l - level as int + 1, l - 1); }
+            return None;
+        }
+        table = e & PTE_ADDR_MASK;
+        level -= 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { lemma_walk(*m, root, amd, l, s, iova, l - 1); }
+    Some(table)
+}
+
+/// The leaf entry the IOMMU uses for a DMA to `iova` (exactly [`xlate`]).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        levels == 3 || levels == 4,
+        io_wf(*m, root, amd, levels as int),
+    ensures r == xlate(*m, root, amd, levels as int, iova),
+))]
+pub fn io_translate<M: IoRead>(m: &M, root: u64, levels: u8, amd: bool, iova: u64) -> Option<u64> {
+    let table = io_leaf_table(m, root, levels, amd, iova)?;
+    let idx = level_index(iova, 1);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let l = levels as int;
+        lemma_pfx_step(iova, l, l - 1);
+        assert(sh(l, l) == 12);
+        assert(idx == sidx(iova, l, l - 1));
+    }
+    let e = m.io_read(table, idx);
+    if pte_present(amd, e) {
+        Some(e)
+    } else {
+        None
+    }
+}
+
+/// Clear the leaf for `iova` (step 1 of revocation). Returns whether a
+/// present leaf was cleared; afterwards the IOMMU no longer translates
+/// `iova`, and the invariant is kept. On `false` memory is unchanged.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        levels == 3 || levels == 4,
+        io_wf(*old(m), root, amd, levels as int),
+    ensures
+        io_wf(*final(m), root, amd, levels as int),
+        xlate(*final(m), root, amd, levels as int, iova) is None,
+        r == (xlate(*old(m), root, amd, levels as int, iova) is Some),
+        !r ==> *final(m) == *old(m),
+))]
+pub fn io_clear<M: IoMem>(m: &mut M, root: u64, levels: u8, amd: bool, iova: u64) -> bool {
+    let table = match io_leaf_table(m, root, levels, amd, iova) {
+        Some(t) => t,
+        None => return false,
+    };
+    let idx = level_index(iova, 1);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost l = levels as int;
+        let ghost s = choose|s: Map<u64, (int, u64)>| #[trigger] io_inv(*m, root, amd, l, s);
+        let ghost m0 = *m;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_pfx_step(iova, l, l - 1);
+        assert(sh(l, l) == 12);
+        assert(idx == sidx(iova, l, l - 1));
+        lemma_walk(*m, root, amd, l, s, iova, l - 1);
+    }
+    if !pte_present(amd, m.io_read(table, idx)) {
+        return false;
+    }
+    m.io_write(table, idx, 0);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(0u64 & 1 == 0 && 0u64 & 3 == 0) by (bit_vector);
+        assert(cell_ok(s, amd, l, s[table].0, s[table].1, idx, 0u64));
+        lemma_write_keeps(m0, *m, root, amd, l, s, table, idx);
+        lemma_walk_stable(m0, *m, root, amd, l, s, iova, table, idx, l - 1);
+    }
+    true
+}
