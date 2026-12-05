@@ -9,6 +9,17 @@ pub mod sync {
     }
     pub(crate) use shim_const_fn;
 
+    /// One atomic operation of a VerusSync-proved module: `atomic_op!(&a =>
+    /// op(args) @ Ord, ..; ghost ..)`. Production and the model worlds call
+    /// the real atomic with the stated orderings and drop the ghost block; the
+    /// Verus world (`sync_verus.rs`) runs the ghost transition instead.
+    macro_rules! atomic_op {
+        ($a:expr => $op:ident($($arg:expr),*) @ $($ord:ident),+ ; $($ghost:tt)*) => {
+            $a.$op($($arg,)* $(::core::sync::atomic::Ordering::$ord),+)
+        };
+    }
+    pub(crate) use atomic_op;
+
     /// No TLB responder in the lock-only models.
     #[inline]
     pub fn contended_spin() {}
