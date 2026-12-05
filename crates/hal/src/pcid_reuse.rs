@@ -28,7 +28,8 @@
 //! 0x800 is always loaded flushing (bug fixed here). Not modelled: run-queue
 //! leases (a lease handoff is just a load on the new CPU). Trusted: the PCID
 //! table lookup is correct, a root stays alive across a nested restore, and
-//! the INVPCID ops `write_cr3` issues match `reuse_flush`.
+//! `invpcid_single_ctx` invalidates that PCID (hardware). `write_cr3` issues
+//! exactly the ops `reuse_flush` returns (it calls it).
 //! Boot gate: `pcid-recycle ok` (kernel `pcid_recycle_probe`).
 
 #[cfg(verus_keep_ghost)]

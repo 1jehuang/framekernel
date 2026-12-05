@@ -105,11 +105,14 @@ mod x86_64 {
             // PCID reuse (`crate::pcid_reuse`): a PCID released since this CPU
             // last flushed it may still tag the previous owner's entries here;
             // drop them (and the KPTI partner's) before loading it, NOFLUSH or
-            // not. Every CR3 load of a kernel PCID goes through here.
+            // not. Every CR3 load of a kernel PCID goes through here. The two
+            // ops are the proved plan `pcid_reuse::reuse_flush` (the `Load`
+            // step of `lemma_no_cross_address_space_hit` assumes exactly it).
             let p = (pml4_phys & 0x7ff) as u16;
             if pcid::take_pending(crate::tlb::cpu_slot(), p) {
-                crate::tlb::invpcid_single_ctx(p);
-                crate::tlb::invpcid_single_ctx(p | crate::tlb::KPTI_USER_PCID_BIT);
+                let (k, u) = crate::pcid_reuse::reuse_flush(p);
+                crate::tlb::invpcid_single_ctx(k);
+                crate::tlb::invpcid_single_ctx(u);
             }
             crate::cost::add(crate::cost::Cost::Cr3Switch, 1);
             // SAFETY: Caller guarantees `pml4_phys` is a valid, 4 KiB-aligned PML4 table.
