@@ -370,6 +370,14 @@ MUTANTS=(
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|if entry \& user_bit != user_bit {|if entry \& user_bit == user_bit {|map leaves a user leaf under a supervisor-only upper table (U not promoted)"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|flags.is_wx_violation()|false|map admits a writable+executable leaf (W^X)"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|    m.write(table, p1_index(vaddr), 0);|    m.write(table, p2_index(vaddr), 0);|unmap clears a cell off the walked leaf"
+  "crates/kernel/verus/shm_zap_plan.rs|crates/kernel/src/shm_zap_plan.rs|    } else if ok {|    } else if true {|shm object changes after a failed (partial) unmap pass"
+  "crates/kernel/verus/shm_zap_plan.rs|crates/kernel/src/shm_zap_plan.rs|} else { (ABORT, round) }|} else { (UNMAP, round) }|unmap runs after a failed prepare (ENOMEM is no longer all-or-nothing)"
+  "crates/kernel/verus/shm_zap_plan.rs|crates/kernel/src/shm_zap_plan.rs|    } else if round + 1 < ZAP_ROUNDS {|    } else if true {|shm zap retries a re-shared unmap without bound"
+  "crates/kernel/verus/shm_wb_plan.rs|crates/kernel/src/shm_wb_plan.rs|if file { (write \&\& writable, write|if file { (writable, write|read fault maps a shared file page writable unrecorded (lost write)"
+  "crates/kernel/verus/shm_wb_plan.rs|crates/kernel/src/shm_wb_plan.rs|        (write \&\& writable, write \&\& writable)|        (write \&\& writable, false)|write fault not recorded dirty (lost write)"
+  "crates/kernel/verus/shm_wb_plan.rs|crates/kernel/src/shm_wb_plan.rs|    !zapped \|\| !acked|    !zapped|unacked TLB shootdown treated as write-protected (lost write)"
+  "crates/kernel/verus/shm_wb_plan.rs|crates/kernel/src/shm_wb_plan.rs|if p.wb == 2 { Pg { clean: true|if p.wb >= 1 { Pg { clean: true|writeback copies before the unmap pass (lost write)"
+  "crates/kernel/verus/shm_wb_plan.rs|crates/kernel/src/shm_wb_plan.rs|    inflight == true|    false|snapshot copies only recorded pages while a writeback is in flight"
 )
 
 fail=0
