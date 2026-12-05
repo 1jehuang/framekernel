@@ -8,13 +8,17 @@ pub mod bench;
 pub mod caps;
 pub mod cas;
 pub mod cas_admit;
+pub mod cgroup_members;
 pub mod clock;
 pub(crate) mod clock_resync;
 pub mod control_plane;
+pub mod cpu_acct;
 mod elf;
+mod elf_check;
 pub mod filedata;
 pub mod freeze_gate;
 pub mod futex;
+pub(crate) mod image_parse;
 pub mod inet;
 pub mod lazyfs;
 mod linux_abi;
@@ -24,20 +28,19 @@ pub mod net;
 pub mod overlay_step;
 pub mod ownership;
 pub mod pathwalk;
+pub mod pid_space;
 pub mod proc;
 pub mod procmaps;
 pub mod proofs;
 pub mod quota;
 pub mod quota_step;
-pub mod pid_space;
 pub(crate) mod reach;
 pub mod reclock;
 pub mod rng;
 pub mod runq;
-pub mod cgroup_members;
-pub mod cpu_acct;
 pub mod sched;
 mod scripted;
+pub mod shm_dirty;
 pub mod sidedoor;
 pub mod sidedoor_hal;
 pub mod sigmail;
@@ -46,9 +49,7 @@ pub mod smol_net;
 pub mod snapshot;
 pub mod snapshot_image;
 pub(crate) mod snapshot_reader;
-pub(crate) mod image_parse;
 pub mod snapshot_seal;
-pub mod shm_dirty;
 pub mod stats;
 pub mod syscall_policy;
 pub mod tarfs;
@@ -58,8 +59,8 @@ pub(crate) mod unix_keys;
 pub mod userns;
 pub mod vdso;
 pub mod vfs;
-pub mod vfs_index;
 pub mod vfs_errno;
+pub mod vfs_index;
 pub mod vfs_index_merge;
 pub mod vfs_index_step;
 #[cfg(test)]
@@ -1719,28 +1720,38 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         let mut kb3 = [0u8; 8];
         hal::uaccess::copy_from_user(test_va, &mut kb3).expect("K-b3: page kept after ENOMEM");
         assert_eq!(u64::from_le_bytes(kb3), 0xDEAD_BEEF_CAFE_BABE);
-        let r = hal::paging::try_protect_range(
-            test_va,
-            1,
-            hal::paging::PageFlags::USER_RO,
-            |_, _| {},
-        );
+        let r =
+            hal::paging::try_protect_range(test_va, 1, hal::paging::PageFlags::USER_RO, |_, _| {});
         assert!(r.is_ok(), "K-b3: protect after injection cleared");
         hal::paging::try_unmap_owned_range(test_va, 1, hal::mm::dealloc_frame)
             .expect("K-b3: munmap retry");
-        assert_eq!(hal::paging::translate(test_va), None, "K-b3: retry unmapped");
+        assert_eq!(
+            hal::paging::translate(test_va),
+            None,
+            "K-b3: retry unmapped"
+        );
         hal::paging::switch_pml4(pml4_a);
         let mut kb3p = [0u8; 8];
         hal::uaccess::copy_from_user(test_va, &mut kb3p).expect("K-b3: parent intact");
         assert_eq!(u64::from_le_bytes(kb3p), 0xDEAD_BEEF_CAFE_BABE);
-        kprintln!("[rust-kernel] K-b3 ok: munmap/mprotect of a shared table: ENOMEM leaves it mapped, retry succeeds");
+        kprintln!(
+            "[rust-kernel] K-b3 ok: munmap/mprotect of a shared table: ENOMEM leaves it mapped, retry succeeds"
+        );
 
         // K-b3 (syscall level): munmap/mprotect ENOMEM leave the VMA list
         // unchanged too, not just the PTEs.
         {
             use hal::syscall::{SyscallAction, SyscallArgs};
             let sys = |p: &mut linux_abi::ProcessContext, nr, a1, a2, a3, a4| {
-                let r = p.dispatch(SyscallArgs { nr, a1, a2, a3, a4, a5: u64::MAX, a6: 0 });
+                let r = p.dispatch(SyscallArgs {
+                    nr,
+                    a1,
+                    a2,
+                    a3,
+                    a4,
+                    a5: u64::MAX,
+                    a6: 0,
+                });
                 match r {
                     SyscallAction::Return(v) => v,
                     _ => panic!("K-b3: unexpected syscall action"),
@@ -1770,7 +1781,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             let mut b = [0u8; 8];
             hal::uaccess::copy_from_user(va, &mut b).expect("K-b3: still mapped");
             assert_eq!(u64::from_le_bytes(b), 0x5A5A);
-            assert_eq!(sys(&mut p, 11, va + 0x1000, 0x1000, 0, 0), 0, "K-b3: munmap retry");
+            assert_eq!(
+                sys(&mut p, 11, va + 0x1000, 0x1000, 0, 0),
+                0,
+                "K-b3: munmap retry"
+            );
             assert_ne!(vmas(&p), before, "K-b3: munmap retry split the VMA");
             hal::paging::switch_pml4(kernel_pml4);
             let _ = hal::paging::destroy_user_pml4(sibling);
@@ -2995,7 +3010,13 @@ fn cost_profile_report() {
     let m = cp::calibrate_robust();
     let prof = cp::detect();
     let name = prof.map_or("unknown", |p| p.name);
-    let cal = prof.map_or("-", |p| if p.calibrated { "calibrated" } else { "UNCALIBRATED" });
+    let cal = prof.map_or("-", |p| {
+        if p.calibrated {
+            "calibrated"
+        } else {
+            "UNCALIBRATED"
+        }
+    });
     let mut findings = 0;
     for i in 0..cp::NOP {
         let want = prof.and_then(|p| p.ps[i]);
@@ -3015,7 +3036,11 @@ fn cost_profile_report() {
                 s.spread_x100() % 100
             )),
             want.map_or(String::from("n/a"), |v| alloc::format!("{v}")),
-            drift.map_or(String::new(), |r| alloc::format!(" FINDING drift={}.{:02}x", r / 100, r % 100)),
+            drift.map_or(String::new(), |r| alloc::format!(
+                " FINDING drift={}.{:02}x",
+                r / 100,
+                r % 100
+            )),
         );
     }
     for p in cp::PROFILES {

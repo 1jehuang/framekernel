@@ -7,9 +7,10 @@
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
 T=${TMPDIR:-/tmp}/rk-nopanic; mkdir -p "$T"
-ELF=crates/kernel/src/elf.rs ARG=crates/kernel/src/linux_abi/argcheck.rs
-cp $ELF "$T/elf.rs"; cp $ARG "$T/argcheck.rs"
-restore() { cp "$T/elf.rs" $ELF; cp "$T/argcheck.rs" $ARG; }
+ELF=crates/kernel/src/elf.rs
+ELFC=crates/kernel/src/elf_check.rs ARG=crates/kernel/src/linux_abi/argcheck.rs
+cp $ELF "$T/elf.rs"; cp $ELFC "$T/elf_check.rs"; cp $ARG "$T/argcheck.rs"
+restore() { cp "$T/elf.rs" $ELF; cp "$T/elf_check.rs" $ELFC; cp "$T/argcheck.rs" $ARG; }
 trap restore EXIT
 rc=0
 kani() { cargo kani -p kernel --lib --output-format terse --harness "$1" >"$2" 2>&1; }
@@ -25,16 +26,16 @@ p=sys.argv[1]; s=open(p).read(); exec(sys.argv[2]); open(p,'w').write(s)
 PY
   if kani "$3" "$T/mut-$1.log"; then echo "$1 SURVIVED"; rc=1; else echo "$1 KILLED"; fi
 }
-mut E1-no-wx $ELF $HV 'a="    if flags.is_wx_violation() {\n        return Err(\"ELF PT_LOAD violates W^X\");\n    }\n"
-assert a in s; s=s.replace(a,"",1)'
+mut E1-no-wx $ELFC $HV 'a="    if (flags & FLAG_WRITABLE) != 0 && (flags & FLAG_NO_EXECUTE) == 0 {"
+assert s.count(a)==1; s=s.replace(a,"    if false {",1)'
 mut E2-skip-phdrs $ELF $HV 'a="    for i in 0..h.phnum {\n        read_load_phdr(image, h.phoff, h.phentsize, i, h.load_bias)?;\n    }\n"
 assert a in s; s=s.replace(a,"",1)'
-mut E3-file-bounds $ELF $HP 'a=".is_none_or(|e| e > image.len())\n    {\n        return Err(\"ELF segment out of file bounds\");"
-assert s.count(a)==1; s=s.replace(a,".is_none_or(|e| e > image.len() + 8)\n    {\n        return Err(\"ELF segment out of file bounds\");",1)'
-mut E4-phdr-off-overflow $ELF $HP 'a="    let off = i\n        .checked_mul(phentsize)\n        .and_then(|d| phoff.checked_add(d))\n"
-assert a in s; s=s.replace(a,"    let off = Some(phoff + i * phentsize)\n",1)'
-mut A1-iovcnt $ARG $HA 'a="if iovcnt > UIO_MAXIOV {"
-assert a in s; s=s.replace(a,"if iovcnt >= UIO_MAXIOV {",1)'
+mut E3-file-bounds $ELFC $HP 'a="        Some(e) if e <= image_len => {}"
+assert s.count(a)==1; s=s.replace(a,"        Some(e) if e <= image_len + 8 => {}",1)'
+mut E4-phdr-off-overflow $ELFC $HP 'a="    let d = match i.checked_mul(phentsize) {"
+assert s.count(a)==1; s=s.replace(a,"    let d = match Some(i * phentsize) {",1)'
+mut A1-iovcnt $ARG $HA 'a="if n > UIO_MAXIOV {"
+assert a in s; s=s.replace(a,"if n >= UIO_MAXIOV {",1)'
 mut A2-getrandom $ARG $HA 'a="        || flags & (GRND_RANDOM | GRND_INSECURE) == (GRND_RANDOM | GRND_INSECURE)\n"
 assert a in s; s=s.replace(a,"",1)'
 mut A3-file-pos $ARG $HA 'a="if (pos as i64) < 0 {"

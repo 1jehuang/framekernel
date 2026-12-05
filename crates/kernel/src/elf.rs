@@ -205,20 +205,30 @@ pub(crate) fn phdr_vaddr<I: Image + ?Sized>(
         .wrapping_add(bias)
 }
 
-/// Validated ELF64 file header fields used by the loader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Ehdr {
-    pub entry_rip: u64,
-    pub phoff: usize,
-    pub phentsize: usize,
-    pub phnum: usize,
-    pub load_bias: u64,
-}
+pub(crate) use crate::elf_check::Ehdr;
 
-/// A validated `PT_LOAD` program header (bias applied). Invariants proven in
-/// `kani_proofs`: `[p_offset, p_offset + p_filesz)` lies inside the image,
-/// `p_filesz <= p_memsz != 0`, `[p_vaddr, p_vaddr + p_memsz)` is a valid user
-/// range (so page rounding cannot overflow) and the flags are not W+X.
+// The pure validators in `elf_check` (Verus-verified, unbounded) carry their
+// own copies of these hal constants; keep them identical.
+const _: () = {
+    assert!(crate::elf_check::USER_MIN == uaccess::USER_MIN);
+    assert!(crate::elf_check::USER_MAX == uaccess::USER_MAX);
+    assert!(crate::elf_check::FLAG_PRESENT == FLAG_PRESENT);
+    assert!(crate::elf_check::FLAG_WRITABLE == FLAG_WRITABLE);
+    assert!(crate::elf_check::FLAG_USER == FLAG_USER);
+    assert!(crate::elf_check::FLAG_NO_EXECUTE == FLAG_NO_EXECUTE);
+    assert!(crate::elf_check::PAGE_SIZE == PAGE_SIZE as u64);
+    assert!(crate::elf_check::PT_LOAD == PT_LOAD);
+    assert!(crate::elf_check::PF_X == PF_X);
+    assert!(crate::elf_check::PF_W == PF_W);
+    assert!(crate::elf_check::EM_X86_64 == EM_X86_64);
+    assert!(crate::elf_check::PIE_LOAD_BASE == PIE_LOAD_BASE);
+};
+
+/// A validated `PT_LOAD` program header (bias applied). Invariants proven
+/// (Verus, `elf_check::check_phdr`): `[p_offset, p_offset + p_filesz)` lies
+/// inside the image, `p_filesz <= p_memsz != 0`, `[p_vaddr, p_vaddr +
+/// p_memsz)` is a valid user range (so page rounding cannot overflow) and the
+/// flags are not W+X.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LoadPhdr {
     pub p_offset: usize,
@@ -240,43 +250,8 @@ pub(crate) fn parse_ehdr_bias<I: Image + ?Sized>(
     image: &I,
     bias_override: Option<u64>,
 ) -> Result<Ehdr, &'static str> {
-    let id = ident(image).ok_or("invalid ELF magic")?;
-    if id[0..4] != ELF_MAGIC {
-        return Err("invalid ELF magic");
-    }
-    if id[4] != ELFCLASS64 || id[5] != ELFDATA2LSB {
-        return Err("unsupported ELF class/endianness");
-    }
-    let e_type = read_u16(image, 16).ok_or("truncated ELF header")?;
-    let load_bias: u64 = match (e_type, bias_override) {
-        (2 | 3, Some(b)) => b,
-        (2, None) => 0,             // ET_EXEC
-        (3, None) => PIE_LOAD_BASE, // ET_DYN (PIE)
-        _ => return Err("ELF is not ET_EXEC or ET_DYN"),
-    };
-    let machine = read_u16(image, 18).ok_or("truncated ELF header")?;
-    if machine != EM_X86_64 {
-        return Err("ELF is not x86_64");
-    }
-    let entry_rip = read_u64(image, 24)
-        .ok_or("missing e_entry")?
-        .wrapping_add(load_bias);
-    let phoff = read_u64(image, 32).ok_or("missing e_phoff")? as usize;
-    let phentsize = read_u16(image, 54).ok_or("missing e_phentsize")? as usize;
-    let phnum = read_u16(image, 56).ok_or("missing e_phnum")? as usize;
-    if phentsize < 56 || phnum == 0 {
-        return Err("invalid ELF program header table");
-    }
-    if !uaccess::is_valid_user_range(entry_rip, 1) {
-        return Err("ELF entry outside user range");
-    }
-    Ok(Ehdr {
-        entry_rip,
-        phoff,
-        phentsize,
-        phnum,
-        load_bias,
-    })
+    let h: [u8; 64] = read_n(image, 0).ok_or("invalid ELF magic")?;
+    crate::elf_check::check_ehdr(&h, bias_override)
 }
 
 /// Read program header `i` and validate it if it is a non-empty `PT_LOAD`.
@@ -288,58 +263,25 @@ pub(crate) fn read_load_phdr<I: Image + ?Sized>(
     i: usize,
     load_bias: u64,
 ) -> Result<Option<LoadPhdr>, &'static str> {
-    let off = i
-        .checked_mul(phentsize)
-        .and_then(|d| phoff.checked_add(d))
-        .filter(|o| o.checked_add(56).is_some())
+    let off = crate::elf_check::phdr_offset(phoff, phentsize, i)
         .ok_or("program header offset overflow")?;
-    let p_type = read_u32(image, off).ok_or("truncated phdr")?;
-    if p_type != PT_LOAD {
-        return Ok(None);
+    // A header cut short by EOF is still classified by its `p_type`.
+    let mut buf = [0u8; 56];
+    let n = image.len().saturating_sub(off).min(56);
+    let ph = buf.get_mut(..n).ok_or("truncated phdr")?;
+    if !image.read(off, ph) {
+        return Err("truncated phdr");
     }
-    let p_flags = read_u32(image, off + 4).ok_or("truncated p_flags")?;
-    let p_offset = read_u64(image, off + 8).ok_or("truncated p_offset")? as usize;
-    let p_vaddr = read_u64(image, off + 16)
-        .ok_or("truncated p_vaddr")?
-        .wrapping_add(load_bias);
-    let p_filesz = read_u64(image, off + 32).ok_or("truncated p_filesz")? as usize;
-    let p_memsz = read_u64(image, off + 40).ok_or("truncated p_memsz")?;
-    if p_memsz == 0 {
-        return Ok(None);
-    }
-    if (p_filesz as u64) > p_memsz {
-        return Err("ELF p_filesz > p_memsz");
-    }
-    if p_offset
-        .checked_add(p_filesz)
-        .is_none_or(|e| e > image.len())
-    {
-        return Err("ELF segment out of file bounds");
-    }
-    if usize::try_from(p_memsz).is_err() || !uaccess::is_valid_user_range(p_vaddr, p_memsz as usize)
-    {
-        return Err("ELF segment outside user range");
-    }
-    let writable = (p_flags & PF_W) != 0;
-    let mut raw_flags = FLAG_PRESENT | FLAG_USER;
-    if writable {
-        raw_flags |= FLAG_WRITABLE;
-    }
-    if (p_flags & PF_X) == 0 {
-        raw_flags |= FLAG_NO_EXECUTE;
-    }
-    let flags = PageFlags(raw_flags);
-    if flags.is_wx_violation() {
-        return Err("ELF PT_LOAD violates W^X");
-    }
-    Ok(Some(LoadPhdr {
-        p_offset,
-        p_vaddr,
-        p_filesz,
-        p_memsz,
-        writable,
-        flags,
-    }))
+    Ok(
+        crate::elf_check::check_phdr(ph, image.len(), load_bias)?.map(|p| LoadPhdr {
+            p_offset: p.p_offset,
+            p_vaddr: p.p_vaddr,
+            p_filesz: p.p_filesz,
+            p_memsz: p.p_memsz,
+            writable: p.writable,
+            flags: PageFlags(p.flags),
+        }),
+    )
 }
 
 /// Validate the whole image (header and every program header) before any

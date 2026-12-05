@@ -1,30 +1,60 @@
 //! Linux-exact argument validation for syscalls whose checks run before any
 //! side effect. Each returns `Err(-errno)` exactly where Linux rejects the
 //! call (see the cited kernel function), so callers return it unchanged.
+//!
+//! Verus (`crates/kernel/verus/argcheck.rs`, all 2^64 / 2^128 inputs): each
+//! function is panic-free and accepts exactly Linux's domain; mutants in
+//! `scripts/verify-verus.sh`.
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 const EINVAL: i64 = 22;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 const EOPNOTSUPP: i64 = 95;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 const EAFNOSUPPORT: i64 = 97;
 
 /// `UIO_MAXIOV`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const UIO_MAXIOV: u64 = 1024;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const GRND_NONBLOCK: u64 = 1;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const GRND_RANDOM: u64 = 2;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const GRND_INSECURE: u64 = 4;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const AT_EACCESS: u64 = 0x200;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const AT_EMPTY_PATH: u64 = 0x1000;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+const AF_UNIX: u64 = 1;
 
 /// `import_iovec`: `nr_segs` is an `unsigned long` from an `int`, so a
 /// negative count is huge; anything above UIO_MAXIOV is EINVAL.
-pub const fn iovcnt(iovcnt: u64) -> Result<usize, i64> {
-    if iovcnt > UIO_MAXIOV {
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r.is_ok() == (n <= 1024), r.is_ok() ==> r.unwrap() as u64 == n, r.is_err() ==> r == Err::<usize, i64>(-22i64)))]
+pub const fn iovcnt(n: u64) -> Result<usize, i64> {
+    if n > UIO_MAXIOV {
         Err(-EINVAL)
     } else {
-        Ok(iovcnt as usize)
+        Ok(n as usize)
     }
 }
 
 /// `getrandom(2)`: GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE, and
 /// INSECURE together with RANDOM is EINVAL.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r.is_ok() == (flags <= 5), r.is_err() ==> r == Err::<(), i64>(-22i64)))]
 pub const fn getrandom_flags(flags: u64) -> Result<(), i64> {
-    const GRND_NONBLOCK: u64 = 1;
-    const GRND_RANDOM: u64 = 2;
-    const GRND_INSECURE: u64 = 4;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(((flags & !(1u64 | 2u64 | 4u64)) != 0 || (flags & (2u64 | 4u64)) == (2u64 | 4u64)) == !(flags <= 5u64)) by (bit_vector);
+    }
     if flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) != 0
         || flags & (GRND_RANDOM | GRND_INSECURE) == (GRND_RANDOM | GRND_INSECURE)
     {
@@ -36,10 +66,14 @@ pub const fn getrandom_flags(flags: u64) -> Result<(), i64> {
 
 /// `do_faccessat`: mode beyond S_IRWXO (7) and flags beyond
 /// AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH are EINVAL.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r.is_ok() == (mode <= 7 && flags & !0x1300u64 == 0), r.is_err() ==> r == Err::<(), i64>(-22i64)))]
 pub const fn access_args(mode: u64, flags: u64) -> Result<(), i64> {
-    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-    const AT_EACCESS: u64 = 0x200;
-    const AT_EMPTY_PATH: u64 = 0x1000;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(((mode & !7u64) != 0) == !(mode <= 7u64)) by (bit_vector);
+        assert((flags & !(0x200u64 | 0x100u64 | 0x1000u64)) == (flags & !0x1300u64)) by (bit_vector);
+    }
     if mode & !7 != 0 || flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
         Err(-EINVAL)
     } else {
@@ -51,8 +85,9 @@ pub const fn access_args(mode: u64, flags: u64) -> Result<(), i64> {
 /// `socketpair` op here. Families that exist but lack the op (AF_INET,
 /// AF_INET6, AF_NETLINK, AF_PACKET) fail in `sock_no_socketpair` with
 /// EOPNOTSUPP; unknown families fail in `__sock_create` with EAFNOSUPPORT.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r.is_ok() == (domain == 1), r.is_err() ==> (r == Err::<(), i64>(-95i64) || r == Err::<(), i64>(-97i64))))]
 pub const fn socketpair_domain(domain: u64) -> Result<(), i64> {
-    const AF_UNIX: u64 = 1;
     match domain {
         AF_UNIX => Ok(()),
         2 | 10 | 16 | 17 => Err(-EOPNOTSUPP),
@@ -62,13 +97,21 @@ pub const fn socketpair_domain(domain: u64) -> Result<(), i64> {
 
 /// `do_mmap` map type: MAP_SHARED (1), MAP_PRIVATE (2) or
 /// MAP_SHARED_VALIDATE (3); none of them is EINVAL.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r.is_ok() == (flags & 3 != 0), r.is_err() ==> r == Err::<(), i64>(-22i64)))]
 pub const fn mmap_type(flags: u64) -> Result<(), i64> {
     if flags & 3 == 0 { Err(-EINVAL) } else { Ok(()) }
 }
 
 /// `ksys_pread64`/`ksys_pwrite64`: a negative `loff_t` is EINVAL (after
 /// the fd checks).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r.is_ok() == (pos <= 0x7fff_ffff_ffff_ffffu64), r.is_err() ==> r == Err::<(), i64>(-22i64)))]
 pub const fn file_pos(pos: u64) -> Result<(), i64> {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(((pos as i64) < 0) == !(pos <= 0x7fff_ffff_ffff_ffffu64)) by (bit_vector);
+    }
     if (pos as i64) < 0 {
         Err(-EINVAL)
     } else {
@@ -150,7 +193,14 @@ mod kani_proofs {
         assert_eq!(socketpair_domain(a).is_ok(), a == 1);
         assert_eq!(mmap_type(a).is_ok(), a & 3 != 0);
         assert_eq!(file_pos(a).is_ok(), a <= i64::MAX as u64);
-        for r in [iovcnt(a).map(|_| ()), getrandom_flags(a), access_args(a, b), socketpair_domain(a), mmap_type(a), file_pos(a)] {
+        for r in [
+            iovcnt(a).map(|_| ()),
+            getrandom_flags(a),
+            access_args(a, b),
+            socketpair_domain(a),
+            mmap_type(a),
+            file_pos(a),
+        ] {
             if let Err(e) = r {
                 assert!(e == -EINVAL || e == -EOPNOTSUPP || e == -EAFNOSUPPORT);
             }

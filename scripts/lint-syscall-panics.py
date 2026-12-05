@@ -16,7 +16,7 @@ usage: scripts/lint-syscall-panics.py [--root DIR] [--selftest] [--update]
 """
 import os, re, sys, tempfile, shutil, subprocess
 
-SCAN = ["crates/kernel/src/linux_abi.rs", "crates/kernel/src/linux_abi", "crates/kernel/src/elf.rs"]
+SCAN = ["crates/kernel/src/linux_abi.rs", "crates/kernel/src/linux_abi", "crates/kernel/src/elf.rs", "crates/kernel/src/elf_check.rs"]
 ALLOW = "scripts/syscall-panic-allowlist.txt"
 KINDS = {
     "unwrap": re.compile(r"\.unwrap\(\)"),
@@ -70,8 +70,22 @@ def strip(src):
             out.append(src[i])
             i += 1
     s = "".join(out)
+    # Verus ghost attributes (specs are never executed): drop by bracket matching.
+    while True:
+        k = s.find("#[cfg_attr(verus_keep_ghost")
+        if k < 0:
+            break
+        depth, j = 0, k + 1
+        while j < len(s):
+            depth += {"[": 1, "]": -1}.get(s[j], 0)
+            if depth == 0:
+                break
+            j += 1
+        s = s[:k] + s[j + 1:]
+    # `const _: () = { assert!(..) };` is evaluated at compile time, never at runtime.
+    s = re.sub(r"const _: \(\) = ", "#[cfg(test)] const _X: () = ", s)
     # remove #[cfg(test)] / #[cfg(kani)] / #[test] / #[kani::proof] items by brace matching
-    pat = re.compile(r"#\[(?:cfg\((?:test|kani|any\(test[^\]]*)\)|test|kani::proof)\]")
+    pat = re.compile(r"#\[(?:cfg\((?:test|kani|verus_keep_ghost|any\(test[^\]]*)\)|test|kani::proof)\]")
     while True:
         m = pat.search(s)
         if not m:
