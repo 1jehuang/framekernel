@@ -90,6 +90,8 @@ for marker in \
 done
 # Scheduler regression guard: a blocked task must switch away at once, not
 # spin until the 4 ms tick. Spinning shows up as idle~ cycles and preempts.
+# idle~ = sched_yield + futex calls that blocked (stats::guard_wait_cycles);
+# short futex traffic between parallel leased threads is active work.
 # The fixture `build` is the last one: Jcode acceptance first runs 10-minute
 # Jcode builds also labeled `build`, whose tick preempts scale with length.
 for w in build 20-cargo-test 30-cargo-vendor-test; do

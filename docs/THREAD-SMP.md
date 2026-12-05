@@ -173,6 +173,14 @@ and each one stays green on its own:
    Leases are still off by default (feature `thread-leases`) until the
    coordinator flips them.
    `CLOCK_THREAD_CPUTIME_ID` still reads the process clock.
+   Scheduler guard (`run-qemu-rustc.sh`, `idle~ * 20 > med`): with leases
+   ON the build fixture ran faster (med 0.75-0.86e9 vs 1.14e9 cyc OFF) but
+   made ~3x the futex calls (21065 vs 6896, avg 2.5k cyc, none halted).
+   Those are short EAGAIN/wake calls between threads running in parallel,
+   and they pushed the old `idle~` (all futex+yield cycles) to 4-6%. Now
+   `idle~` (`stats::guard_wait_cycles`) counts every `sched_yield` and only
+   futex calls that blocked (parked, switched out or halted). `cpu.stat`
+   billing is unchanged and still bills the short calls as active CPU.
 5. Satellite syscalls and faults in place: the satellite attaches to the
    process's shared dock (step 2) and runs `handle_syscall` / `resolve_fault`
    under its lock. This replaces merge-and-reissue for hot calls (futex,

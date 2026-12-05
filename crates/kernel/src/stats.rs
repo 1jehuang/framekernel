@@ -6,7 +6,7 @@
 //! workload start, `report()` at the end. User time is derived as total
 //! minus kernel (syscall + fault) time; the kernel has no idle loop during a
 //! serialized workload, so idle is reported as the exclusive time spent in
-//! `sched_yield`/futex syscalls. All cycles are exclusive of nested frames
+//! `sched_yield` and in futex calls that blocked (see [`guard_wait_cycles`]). All cycles are exclusive of nested frames
 //! (a child run inside the parent's execve is not charged to execve).
 
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -20,6 +20,26 @@ static SYS_IDLE: [AtomicU64; NSYS] = [const { AtomicU64::new(0) }; NSYS];
 /// Idle cycles accrued on each CPU since its current syscall began.
 static CUR_IDLE: [AtomicU64; hal::percpu::MAX_CPUS] =
     [const { AtomicU64::new(0) }; hal::percpu::MAX_CPUS];
+
+/// Each CPU's current syscall blocked (parked / switched out / halted).
+static CUR_BLOCKED: [core::sync::atomic::AtomicBool; hal::percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; hal::percpu::MAX_CPUS];
+/// Scheduler-guard wait cycles (`idle~`): see [`guard_wait_cycles`].
+static WAIT_CYC: AtomicU64 = AtomicU64::new(0);
+
+/// Part of a syscall the scheduler guard counts as waiting (`idle~`), from
+/// its exclusive CPU cycles (halt excluded). `sched_yield` always counts: a
+/// yield loop is the spin the guard exists to catch. A futex call counts
+/// only if it blocked: short EAGAIN / wake calls between threads that really
+/// run in parallel (THREAD-SMP leases) are active work, not a spinning
+/// waiter. Billing (`cpu.stat`) does not use this.
+pub fn guard_wait_cycles(nr: u64, exclusive: u64, blocked: bool) -> u64 {
+    match nr {
+        24 => exclusive,
+        202 if blocked => exclusive,
+        _ => 0,
+    }
+}
 
 /// Blocking-path phases (inclusive cycles), for the poll breakdown.
 #[derive(Clone, Copy)]
@@ -39,6 +59,9 @@ static PHASE_CYC: [AtomicU64; NPHASE] = [const { AtomicU64::new(0) }; NPHASE];
 /// Time `f` as `phase` (inclusive).
 #[inline]
 pub fn phase<R>(phase: Phase, f: impl FnOnce() -> R) -> R {
+    if !matches!(phase, Phase::Rotate) {
+        CUR_BLOCKED[hal::percpu::cpu_id()].store(true, Relaxed);
+    }
     let t0 = now();
     let r = f();
     PHASE_N[phase as usize].fetch_add(1, Relaxed);
@@ -50,6 +73,7 @@ pub fn phase<R>(phase: Phase, f: impl FnOnce() -> R) -> R {
 #[inline]
 pub fn syscall_begin() {
     CUR_IDLE[hal::percpu::cpu_id()].store(0, Relaxed);
+    CUR_BLOCKED[hal::percpu::cpu_id()].store(false, Relaxed);
 }
 
 /// Page-fault kinds.
@@ -183,7 +207,13 @@ pub fn syscall(nr: u64, cycles: u64) {
     // The profile charges a syscall only its CPU work: a blocked poll that
     // halted in `pick` waited, it did not compute. Billing is unchanged
     // (`CPU_KERN` minus the global `CPU_IDLE`, see `cpu_acct`).
-    let idle = CUR_IDLE[hal::percpu::cpu_id()].swap(0, Relaxed);
+    let cpu = hal::percpu::cpu_id();
+    let idle = CUR_IDLE[cpu].swap(0, Relaxed);
+    let blocked = CUR_BLOCKED[cpu].swap(false, Relaxed) || idle != 0;
+    WAIT_CYC.fetch_add(
+        guard_wait_cycles(nr, cycles.saturating_sub(idle), blocked),
+        Relaxed,
+    );
     SYS_COUNT[i].fetch_add(1, Relaxed);
     SYS_CYC[i].fetch_add(cycles.saturating_sub(idle), Relaxed);
     SYS_IDLE[i].fetch_add(idle, Relaxed);
@@ -210,7 +240,10 @@ pub fn cpu_reset() {
     CPU_IDLE.store(0, Relaxed);
     CPU_START.store(hal::rng::rdtsc(), Relaxed);
     CPU_WEIGHT.store(CPU_WEIGHT_DFL, Relaxed);
-    if let Some(slot) = CPU_STAT_LAST.lock().get_mut(hal::mm::current_domain() as usize) {
+    if let Some(slot) = CPU_STAT_LAST
+        .lock()
+        .get_mut(hal::mm::current_domain() as usize)
+    {
         *slot = (0, 0);
     }
 }
@@ -258,6 +291,21 @@ pub fn set_cpu_weight(w: u64) {
 #[cfg(test)]
 mod cpu_tests {
     use super::*;
+
+    /// Scheduler guard `idle~`: parallel futex traffic is active work, a
+    /// blocked futex waiter and any yield are waiting, other calls never.
+    #[test]
+    fn guard_counts_only_blocked_futex_and_yield() {
+        assert_eq!(guard_wait_cycles(202, 2500, false), 0);
+        assert_eq!(guard_wait_cycles(202, 2500, true), 2500);
+        assert_eq!(guard_wait_cycles(24, 700, false), 700);
+        assert_eq!(guard_wait_cycles(0, 900, true), 0);
+        // 21065 short futex calls between leased threads add nothing.
+        let parallel: u64 = (0..21065)
+            .map(|_| guard_wait_cycles(202, 2506, false))
+            .sum();
+        assert_eq!(parallel, 0);
+    }
 
     #[test]
     fn cpu_weight_parses_like_linux() {
@@ -362,6 +410,7 @@ pub fn reset() {
         a.store(0, Relaxed);
     }
     USER_CYC.store(0, Relaxed);
+    WAIT_CYC.store(0, Relaxed);
     // Each workload launch is a fresh tenant cgroup.
     cpu_reset();
     DEPTH.store(0, Relaxed);
@@ -399,7 +448,7 @@ pub fn report(tag: &str, total: u64) {
         fault_total += FAULT_CYC[i].load(Relaxed);
         fault_n += FAULT_COUNT[i].load(Relaxed);
     }
-    let idle = SYS_CYC[24].load(Relaxed) + SYS_CYC[202].load(Relaxed);
+    let idle = WAIT_CYC.load(Relaxed);
     let user = USER_CYC.load(Relaxed);
     let other = total.saturating_sub(sys_total + fault_total + user);
     let (p, w) = crate::linux_abi::sched_counters();
