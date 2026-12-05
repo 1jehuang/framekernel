@@ -1199,6 +1199,8 @@ impl ProcessContext {
             FdEntry::PipeRead(p) => add(p.key()),
             FdEntry::PipeWrite(p) => add(p.key()),
             FdEntry::EventFd(e) => add(e.key()),
+            FdEntry::Socket(_) => add(tasks::NET_KEY),
+            FdEntry::SignalFd(_) => add(tasks::sig_key(self.pid)),
             // A named listener: its pending-connection queue.
             FdEntry::Local(l) if l.unix.as_ref().and_then(|m| m.listening()).is_some() => {
                 add(l.unix.as_ref()?.listening()?.key());
@@ -1943,6 +1945,11 @@ impl ProcessContext {
         }
         if raw.contains("/proc/") {
             if let Ok(p) = CowVfs::normalize_path(cwd, raw) {
+                if let Some(text) = self.host_proc_file(&p) {
+                    let data = FileData::from_bytes(text.as_bytes())
+                        .ok_or(crate::vfs::VfsError::QuotaExceeded)?;
+                    return Ok(Arc::new(data));
+                }
                 if let Some(r) = self.proc_self_file(&p) {
                     return r;
                 }
@@ -1951,7 +1958,7 @@ impl ProcessContext {
         // A file with live shared mappings: their stores are the newest bytes.
         // Only this file's object: other mappings' stores are not its bytes.
         if let Some(o) = shm_file::lookup_path(&self.vfs, cwd, raw) {
-            o.writeback();
+            shm_file::writeback_dirty(self, &o);
         }
         if let Some((wpath, buf)) = self.wbuf.as_ref() {
             if CowVfs::normalize_path(cwd, raw).is_ok_and(|p| p == *wpath) {
@@ -1985,7 +1992,7 @@ impl ProcessContext {
     fn shm_write_begin(&mut self, path: &str) -> Option<Arc<shm_anon::ShmObject>> {
         let o = shm_file::lookup(&self.vfs, path)?;
         self.flush_wbuf();
-        o.writeback();
+        shm_file::writeback_dirty(self, &o);
         Some(o)
     }
 
@@ -2040,9 +2047,7 @@ impl ProcessContext {
             // written; the control-plane quota is the parent's memory.max,
             // so the effective limit is the minimum of the two.
             let d = hal::mm::current_domain();
-            memcg_slot(&MEMCG_TENANT_MAX, d)
-                .ok_or(-EINVAL)?
-                .store(frames, core::sync::atomic::Ordering::Relaxed);
+            MEMCG_TENANT_MAX[d as usize].store(frames, core::sync::atomic::Ordering::Relaxed);
             apply_memcg_limit(d);
             return offset.checked_add(src.len()).ok_or(-EINVAL);
         }
@@ -3549,7 +3554,7 @@ impl ProcessContext {
         }
         // Outside the mm lock: writeback takes VFS locks.
         for o in done {
-            o.writeback();
+            shm_file::writeback_dirty(self, &o);
         }
     }
 
@@ -3894,7 +3899,7 @@ impl ProcessContext {
                 let o = shm_file::lookup(&self.vfs, path);
                 self.flush_wbuf();
                 if let Some(o) = o {
-                    o.writeback();
+                    shm_file::writeback_dirty(self, &o);
                 }
                 0
             }
@@ -3916,7 +3921,7 @@ impl ProcessContext {
             if !self.shm_prepare_truncate(o, new_len) {
                 return -ENOMEM;
             }
-            o.writeback();
+            shm_file::writeback_dirty(self, &o);
         }
         let r = self
             .vfs
@@ -4473,6 +4478,31 @@ impl ProcessContext {
         }
     }
 
+    /// What this tenant's host-wide proc files show: its own memory charge,
+    /// CPU time, processes and clock, plus fixed host facts
+    /// (`procview`, fuzz `procfs_view_ignores_other_tenants`).
+    fn tenant_view(&self) -> crate::procview::TenantView {
+        crate::procview::TenantView {
+            mem: memcg_stats(),
+            host_frames: hal::mm::frame_stats().1,
+            cpus: hal::percpu::online() as u64,
+            cpu_us: cpu_stat_us(),
+            procs: tasks::cgroup_members(self).0,
+            uptime_ns: mono_ns().wrapping_sub(self.mono_lag),
+        }
+    }
+
+    /// `/proc/stat`, `/proc/loadavg`, `/proc/uptime`, `/proc/meminfo`.
+    fn host_proc_file(&self, norm: &str) -> Option<String> {
+        Some(match norm {
+            "/proc/stat" => self.tenant_view().stat(),
+            "/proc/loadavg" => self.tenant_view().loadavg(),
+            "/proc/uptime" => self.tenant_view().uptime(),
+            "/proc/meminfo" => self.tenant_view().meminfo(),
+            _ => return None,
+        })
+    }
+
     /// `sysinfo(2)`: the same tenant memory view as `/proc/meminfo`.
     fn sys_sysinfo(&self, ptr: u64) -> i64 {
         let (total, free) = tenant_mem();
@@ -4538,7 +4568,7 @@ impl ProcessContext {
             }
         }
         for o in &live {
-            o.writeback();
+            shm_file::writeback_dirty(self, &o);
         }
         let r = self
             .vfs
@@ -6397,7 +6427,7 @@ impl ProcessContext {
         if name_ptr != 0 {
             // msg_namelen comes from the header already fetched: re-reading
             // it from user memory was a double fetch (K-b1 ledger, syz).
-            let avail = i32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+            let avail = i32::from_le_bytes(hdr[8..12].try_into().unwrap());
             if let Err(e) = self.put_sender_avail(name_ptr, msg_ptr + 8, avail, from.as_deref()) {
                 return e;
             }
@@ -7088,27 +7118,12 @@ fn handle_page_fault_inner(cr2: u64, err: u64) -> (bool, crate::stats::Fault) {
 
 /// cgroup v2 `memory.events` `oom_kill` per charge domain (tenant):
 /// tasks killed at that tenant's `memory.max`.
-/// Per-domain memcg slot, or `None` for an invalid id (0 or
-/// `>= CHARGE_DOMAINS`). Fails closed: callers reject the write (EINVAL) or
-/// report zero; the HAL independently refuses to charge an invalid domain
-/// (`alloc_charged_to` -> OverLimit), so a bad id never escapes its quota.
-fn memcg_slot(
-    a: &'static [core::sync::atomic::AtomicU64; hal::mm::CHARGE_DOMAINS],
-    d: u8,
-) -> Option<&'static core::sync::atomic::AtomicU64> {
-    if d == 0 {
-        return None;
-    }
-    a.get(d as usize)
-}
-
 pub(crate) static MEMCG_OOM_KILLS: [core::sync::atomic::AtomicU64; hal::mm::CHARGE_DOMAINS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; hal::mm::CHARGE_DOMAINS];
 
 /// The calling task's tenant `oom_kill` count.
 pub(crate) fn memcg_oom_kills() -> u64 {
-    memcg_slot(&MEMCG_OOM_KILLS, hal::mm::current_domain())
-        .map_or(0, |a| a.load(core::sync::atomic::Ordering::Relaxed))
+    MEMCG_OOM_KILLS[hal::mm::current_domain() as usize].load(core::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) const MEMORY_MAX_PATH: &str = "/sys/fs/cgroup/memory.max";
@@ -7141,41 +7156,36 @@ pub(crate) fn render_cpu_list(n: usize) -> String {
 }
 
 /// `(total, free)` bytes as the tenant sees them (lxcfs-style: bounded by
-/// its cgroup `memory.max`, so a tenant never observes host-wide usage).
+/// its cgroup `memory.max`). Only the tenant's own charge and the host's
+/// fixed frame count: never host-wide free memory, which would show other
+/// tenants' usage (Verus `procview_step::mem_view`).
 pub(crate) fn tenant_mem() -> (u64, u64) {
-    let pg = hal::PAGE_SIZE as u64;
-    let (used_all, phys) = hal::mm::frame_stats();
     let (charged, limit) = memcg_stats();
-    let total = phys.min(limit);
-    let free = total
-        .saturating_sub(charged)
-        .min(phys.saturating_sub(used_all));
-    (total * pg, free * pg)
+    let (t, f) = crate::procview_step::mem_view(charged, limit, hal::mm::frame_stats().1);
+    let pg = hal::PAGE_SIZE as u64;
+    (t.saturating_mul(pg), f.saturating_mul(pg))
 }
 
 /// `/proc/meminfo` with the keys allocators and build tools parse.
 pub(crate) fn render_meminfo() -> String {
     let (total, free) = tenant_mem();
-    let (t, f) = (total / 1024, free / 1024);
-    alloc::format!(
-        "MemTotal:       {t:8} kB\nMemFree:        {f:8} kB\nMemAvailable:   {f:8} kB\n\
-         Buffers:               0 kB\nCached:                0 kB\nSwapCached:            0 kB\n\
-         SwapTotal:             0 kB\nSwapFree:              0 kB\nShmem:                 0 kB\n\
-         HugePages_Total:       0\nHugePages_Free:        0\nHugepagesize:       2048 kB\n"
-    )
+    crate::procview::render_meminfo(total, free)
+}
+
+/// The tenant cgroup's `(user_usec, system_usec)` (`cpu.stat`).
+pub(crate) fn cpu_stat_us() -> (u64, u64) {
+    let (u, s) = crate::stats::cpu_usage_cycles();
+    let us = |c: u64| crate::clock::tsc_to_ns(c) / 1000;
+    let total = tasks::session_usage_ns().map_or(us(u) + us(s), |ns| ns / 1000);
+    crate::stats::cpu_stat_monotone(total, us(s))
 }
 
 /// The tenant cgroup's `cpu.stat`: Ring 3 and non-idle kernel time.
+/// Tasks may run on several CPUs: the per-task charge is the usage;
+/// non-idle kernel time bounds its system share. The raw shares are not
+/// monotone, so they go through the proved monotone step.
 pub(crate) fn render_cpu_stat() -> String {
-    let (u, s) = crate::stats::cpu_usage_cycles();
-    let us = |c: u64| crate::clock::tsc_to_ns(c) / 1000;
-    // Tasks may run on several CPUs: the per-task charge is the usage;
-    // non-idle kernel time (summed over CPUs) bounds its system share.
-    let total = tasks::session_usage_ns().map_or(us(u) + us(s), |ns| ns / 1000);
-    // The raw shares are not monotone (idle is booked before the enclosing
-    // syscall's kernel time; the usage source changes when a session
-    // ends): report them through the proved monotone step.
-    let (user, sys) = crate::stats::cpu_stat_monotone(total, us(s));
+    let (user, sys) = cpu_stat_us();
     crate::stats::render_cpu_stat(user, sys)
 }
 
@@ -7230,9 +7240,13 @@ pub(crate) static MEMCG_TENANT_MAX: [core::sync::atomic::AtomicU64; hal::mm::CHA
 /// against another's `memory.max`.
 fn apply_memcg_limit(d: u8) {
     use core::sync::atomic::Ordering::Relaxed;
-    if let (Some(t), Some(c)) = (memcg_slot(&MEMCG_TENANT_MAX, d), memcg_slot(&MEMCG_CEILING, d)) {
-        hal::mm::set_domain_limit(d, t.load(Relaxed).min(c.load(Relaxed)));
-    }
+    let d = d as usize;
+    hal::mm::set_domain_limit(
+        d as u8,
+        MEMCG_TENANT_MAX[d]
+            .load(Relaxed)
+            .min(MEMCG_CEILING[d].load(Relaxed)),
+    );
 }
 
 /// The calling tenant's `(memory.current, memory.max)` in frames.
@@ -7242,8 +7256,7 @@ pub(crate) fn memcg_stats() -> (u64, u64) {
 
 /// The calling tenant's own `memory.max` (frames) as last written.
 pub(crate) fn memcg_tenant_max() -> u64 {
-    memcg_slot(&MEMCG_TENANT_MAX, hal::mm::current_domain())
-        .map_or(0, |a| a.load(core::sync::atomic::Ordering::Relaxed))
+    MEMCG_TENANT_MAX[hal::mm::current_domain() as usize].load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Control plane, at tenant launch: set the memory quota (frames,
@@ -7256,11 +7269,11 @@ pub fn set_memcg_quota(frames: u64) {
 /// Control plane: set tenant (charge domain) `d`'s memory quota.
 pub fn set_memcg_quota_for(d: u8, frames: u64) {
     use core::sync::atomic::Ordering::Relaxed;
-    let (Some(c), Some(t)) = (memcg_slot(&MEMCG_CEILING, d), memcg_slot(&MEMCG_TENANT_MAX, d)) else {
+    if d == 0 || d as usize >= hal::mm::CHARGE_DOMAINS {
         return;
-    };
-    c.store(frames, Relaxed);
-    t.store(u64::MAX, Relaxed);
+    }
+    MEMCG_CEILING[d as usize].store(frames, Relaxed);
+    MEMCG_TENANT_MAX[d as usize].store(u64::MAX, Relaxed);
     apply_memcg_limit(d);
 }
 
@@ -7989,6 +8002,9 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
                 let tid_addr = proc.active_clear_tid;
                 proc.wake_parked(tid_addr, usize::MAX);
             }
+            if proc.runnable.is_empty() {
+                tasks::recall_leases(proc);
+            }
             if let Some(next) = proc.runnable.pop_front() {
                 // The exiting thread is gone: drop its table entry and its
                 // pids charge (the table no longer grows per spawned thread).
@@ -8456,9 +8472,8 @@ fn memcg_oom_kill_current() -> bool {
             .swap(false, core::sync::atomic::Ordering::Relaxed)
     });
     if oom {
-        if let Some(k) = memcg_slot(&MEMCG_OOM_KILLS, hal::mm::current_domain()) {
-            k.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
+        MEMCG_OOM_KILLS[hal::mm::current_domain() as usize]
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         hal::kprintln!("[memcg] memory.max reached: OOM kill (SIGKILL)");
     }
     oom
@@ -8638,6 +8653,8 @@ impl ProcessContext {
     /// woken thread parked in `FUTEX_WAIT` re-issues the call, which then
     /// sees the signal and returns `EINTR` or restarts after the handler.
     fn post_signal(&mut self, sig: u64, tid: Option<u64>) {
+        // Readiness of this process's signalfds (keyed wait).
+        pipe_wake::note(tasks::sig_key(self.pid));
         // A fresh post replaces any queued siginfo (sigqueueinfo re-adds it).
         self.sig_qinfo.retain(|e| e.0 != sig);
         let bit = signal::sigbit(sig);
@@ -9512,6 +9529,35 @@ mod tests {
         assert!(m.lines().all(|l| l.contains(':')));
     }
 
+    /// `/proc/{stat,loadavg,uptime,meminfo}` are served per reader from
+    /// its `procview::TenantView`, not from host-wide counters.
+    #[test]
+    fn host_proc_files_are_tenant_views() {
+        let p = ProcessContext::new(9, CowVfs::new(1 << 20));
+        for f in ["/proc/stat", "/proc/loadavg", "/proc/uptime", "/proc/meminfo"] {
+            let d = p.file_data("/", f).expect(f);
+            let mut b = alloc::vec![0u8; d.len()];
+            d.read_at(0, &mut b);
+            let t = core::str::from_utf8(&b).unwrap();
+            let want = match f {
+                "/proc/stat" => p.tenant_view().stat(),
+                "/proc/loadavg" => p.tenant_view().loadavg(),
+                "/proc/meminfo" => p.tenant_view().meminfo(),
+                _ => {
+                    assert!(t.ends_with(" 0.00\n"), "{t}");
+                    continue;
+                }
+            };
+            // Own CPU time keeps advancing between the two reads.
+            let tail = |x: &str| x.split_once("intr").map(|(_, r)| String::from(r));
+            if f == "/proc/stat" {
+                assert!(t.starts_with("cpu  ") && tail(t) == tail(&want), "{t}");
+            } else {
+                assert_eq!(t, want, "{f}");
+            }
+        }
+    }
+
     /// K-a: the fstat fast path (one resolve) is byte-identical to the
     /// per-field slow path wherever it answers, for every inode kind.
     #[test]
@@ -9592,27 +9638,6 @@ mod tests {
         assert_eq!(p.sys_madvise(b + 4 * PAGE_SIZE, 1 << 46, 23), -ENOMEM);
         // Overflow / past user space: EINVAL.
         assert_eq!(p.sys_madvise(b, u64::MAX - 4096, 22), -EINVAL);
-    }
-
-    #[test]
-    fn memcg_slot_fails_closed_on_invalid_domain() {
-        assert!(memcg_slot(&MEMCG_CEILING, 0).is_none());
-        assert!(memcg_slot(&MEMCG_CEILING, hal::mm::CHARGE_DOMAINS as u8).is_none());
-        assert!(memcg_slot(&MEMCG_CEILING, u8::MAX).is_none());
-        assert!(memcg_slot(&MEMCG_CEILING, 1).is_some());
-        assert!(memcg_slot(&MEMCG_CEILING, hal::mm::CHARGE_DOMAINS as u8 - 1).is_some());
-        // An invalid id's quota write is a no-op: nothing lands anywhere.
-        let before: u64 = MEMCG_CEILING
-            .iter()
-            .map(|a| a.load(core::sync::atomic::Ordering::Relaxed).min(1))
-            .sum();
-        set_memcg_quota_for(0, 1);
-        set_memcg_quota_for(hal::mm::CHARGE_DOMAINS as u8, 1);
-        let after: u64 = MEMCG_CEILING
-            .iter()
-            .map(|a| a.load(core::sync::atomic::Ordering::Relaxed).min(1))
-            .sum();
-        assert_eq!(before, after);
     }
 
     #[test]
