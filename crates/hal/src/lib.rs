@@ -49,6 +49,7 @@ pub mod ena;
 pub(crate) mod frame_bitmap;
 pub(crate) mod frame_bump;
 pub(crate) mod frame_charge;
+pub(crate) mod charge_domain;
 pub mod ipi_bucket;
 pub mod ipi_charge;
 pub mod ipi_quota;

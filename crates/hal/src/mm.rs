@@ -470,6 +470,14 @@ pub struct FrameAllocator {
     charged_frames: u64,
     /// `memory.max` in frames (`u64::MAX` = "max").
     charge_limit: u64,
+    /// Per-tenant charge domains (K-e2): owning domain of every charged
+    /// frame (one byte per frame, `0` = uncharged), each domain's
+    /// `memory.current` and effective `memory.max`. A frame is charged to
+    /// the domain that allocated it and uncharged from that same domain
+    /// wherever it is freed.
+    charge_owner: Option<&'static mut [u8]>,
+    dom_counts: [u64; crate::charge_domain::DOMAINS],
+    dom_limits: [u64; crate::charge_domain::DOMAINS],
 }
 
 /// Why [`FrameAllocator::alloc_charged`] failed.
@@ -503,6 +511,9 @@ impl FrameAllocator {
             charged: None,
             charged_frames: 0,
             charge_limit: u64::MAX,
+            charge_owner: None,
+            dom_counts: [0; crate::charge_domain::DOMAINS],
+            dom_limits: [u64::MAX; crate::charge_domain::DOMAINS],
         }
     }
 
@@ -519,9 +530,32 @@ impl FrameAllocator {
         true
     }
 
-    /// Allocate one frame charged against `memory.max`. Without a charge
-    /// bitmap nothing could be uncharged, so charging is refused as OOM.
+    /// Attach a zeroed owner map (one byte per frame) after `enable_charge`:
+    /// charges are then also booked to per-tenant domains.
+    pub fn enable_charge_domains(&mut self, owner: &'static mut [u8]) -> bool {
+        let Some(cm) = self.charged.as_deref() else {
+            return false;
+        };
+        if self.charge_owner.is_some() || owner.len() < cm.len() * 64 {
+            return false;
+        }
+        owner.iter_mut().for_each(|b| *b = 0);
+        self.charge_owner = Some(owner);
+        true
+    }
+
+    /// Allocate one frame charged to the default domain.
     pub fn alloc_charged(&mut self) -> Result<PhysFrame, ChargeErr> {
+        self.alloc_charged_to(DEFAULT_DOMAIN)
+    }
+
+    /// Allocate one frame charged against `memory.max` of domain `d` (and
+    /// the root limit). Without a charge bitmap nothing could be uncharged,
+    /// so charging is refused as OOM.
+    pub fn alloc_charged_to(&mut self, d: u8) -> Result<PhysFrame, ChargeErr> {
+        if d == 0 || d as usize >= crate::charge_domain::DOMAINS {
+            return Err(ChargeErr::OverLimit);
+        }
         if self.charged_frames >= self.charge_limit {
             return Err(ChargeErr::OverLimit);
         }
@@ -531,6 +565,23 @@ impl FrameAllocator {
         let frame = self.alloc_frame().ok_or(ChargeErr::NoMemory)?;
         match self.charge_index(frame.addr) {
             Some((word, shift)) => {
+                if let Some(om) = self.charge_owner.as_deref_mut() {
+                    let idx = word * 64 + shift as usize;
+                    // Verified (Verus, K-e2): admits only below domain `d`'s
+                    // own memory.max and moves only `d`'s count.
+                    if idx >= om.len()
+                        || !crate::charge_domain::charge_owned(
+                            om,
+                            &mut self.dom_counts,
+                            &self.dom_limits,
+                            idx,
+                            d,
+                        )
+                    {
+                        self.try_dealloc_frame(frame);
+                        return Err(ChargeErr::OverLimit);
+                    }
+                }
                 // Verified (Verus, K-e): admits only below `memory.max` and
                 // keeps `charged_frames` == set bits of the charge map.
                 let cm = self.charged.as_deref_mut().expect("checked charge map");
@@ -557,6 +608,24 @@ impl FrameAllocator {
         let cm = self.charged.as_deref()?;
         let index = (addr.checked_sub(self.bitmap_base)? / PAGE_SIZE) as usize;
         (index / 64 < cm.len()).then_some((index / 64, (index % 64) as u64))
+    }
+
+    /// Domain `d`'s `(memory.current, memory.max)` in frames.
+    pub fn domain_stats(&self, d: u8) -> (u64, u64) {
+        let d = d as usize;
+        if d == 0 || d >= crate::charge_domain::DOMAINS {
+            return (0, 0);
+        }
+        (self.dom_counts[d], self.dom_limits[d])
+    }
+
+    /// Set domain `d`'s `memory.max` (frames). Lowering it below the
+    /// domain's usage is allowed: its further charges fail until it drops.
+    pub fn set_domain_limit(&mut self, d: u8, frames: u64) {
+        let d = d as usize;
+        if d != 0 && d < crate::charge_domain::DOMAINS {
+            self.dom_limits[d] = frames;
+        }
     }
 
     /// `(memory.current, memory.max)` in frames.
@@ -910,6 +979,14 @@ impl FrameAllocator {
                     crate::frame_charge::uncharge_bit(cm, &mut self.charged_frames, word, shift);
                 }
             }
+            if let Some(om) = self.charge_owner.as_deref_mut() {
+                let idx = word * 64 + shift as usize;
+                if idx < om.len() {
+                    // Verified (Verus, K-e2): uncharges the domain that was
+                    // charged, never the domain running the free.
+                    crate::charge_domain::uncharge_owned(om, &mut self.dom_counts, idx);
+                }
+            }
             if let Some(sm) = self.summary.as_deref_mut() {
                 sm[word / 64] |= 1 << (word % 64);
             }
@@ -1110,6 +1187,18 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
             core::slice::from_raw_parts_mut(crate::phys::ptr::<u64>(charge.addr), words as usize)
         };
         assert!(alloc.enable_charge(charge), "memory charge map rejected");
+        // Per-tenant charge domains: one owner byte per frame of the map.
+        let owner_bytes = words * 64;
+        let owner = alloc
+            .alloc_contiguous(owner_bytes.div_ceil(PAGE_SIZE))
+            .expect("insufficient contiguous RAM for the memory owner map");
+        // SAFETY: as for the charge map: fresh, exclusively owned,
+        // identity-mapped contiguous frames for the kernel's lifetime;
+        // `owner_bytes` fits in the pages allocated above.
+        let owner = unsafe {
+            core::slice::from_raw_parts_mut(crate::phys::ptr::<u8>(owner.addr), owner_bytes as usize)
+        };
+        assert!(alloc.enable_charge_domains(owner), "memory owner map rejected");
         // DMA/user exclusion tags (dmaguard): 2 bits per frame of the span,
         // installed before any device is enabled or user page mapped.
         let frames = (span_end - span_base) / PAGE_SIZE;
@@ -1211,11 +1300,49 @@ pub fn alloc_frame() -> Option<PhysFrame> {
     scrub_before_exposure(issued, 1, zero_frame).ok()
 }
 
+/// Charge domain every CPU starts in (the boot tenant).
+pub const DEFAULT_DOMAIN: u8 = 1;
+
+/// Per-CPU charge domain of the task running there (K-e2). Set by the
+/// kernel scheduler before resuming a task; frames that task's faults and
+/// usercopies allocate are charged to it.
+static CUR_DOMAIN: [core::sync::atomic::AtomicU8; crate::tlb::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU8::new(DEFAULT_DOMAIN) }; crate::tlb::MAX_CPUS];
+
+/// Charge this CPU's further allocations to domain `d` (`1..DOMAINS`).
+#[inline]
+pub fn set_current_domain(d: u8) {
+    if d != 0 && (d as usize) < crate::charge_domain::DOMAINS {
+        CUR_DOMAIN[crate::tlb::cpu_slot()].store(d, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The charge domain of this CPU.
+#[inline]
+pub fn current_domain() -> u8 {
+    CUR_DOMAIN[crate::tlb::cpu_slot()].load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Number of charge domains (valid ids are `1..CHARGE_DOMAINS`).
+pub const CHARGE_DOMAINS: usize = crate::charge_domain::DOMAINS;
+
+/// Domain `d`'s `(memory.current, memory.max)` in frames.
+pub fn domain_stats(d: u8) -> (u64, u64) {
+    FRAME_ALLOC.lock().domain_stats(d)
+}
+
+/// Set domain `d`'s `memory.max` in frames (`u64::MAX` = "max").
+pub fn set_domain_limit(d: u8, frames: u64) {
+    FRAME_ALLOC.lock().set_domain_limit(d, frames);
+}
+
 /// Allocate one zeroed user-memory frame charged against the cgroup
-/// `memory.max`. The charge is dropped automatically when the frame is freed.
+/// `memory.max` of this CPU's current domain (and the root limit). The
+/// charge is dropped from that domain automatically when the frame is freed.
 pub fn alloc_frame_charged() -> Result<PhysFrame, ChargeErr> {
     crate::cost::add(crate::cost::Cost::FrameAlloc, 1);
-    let issued = FRAME_ALLOC.lock().alloc_charged();
+    let d = current_domain();
+    let issued = FRAME_ALLOC.lock().alloc_charged_to(d);
     scrub_before_exposure(issued, 1, zero_frame)
 }
 
@@ -1880,6 +2007,87 @@ mod tests {
             assert_eq!(cur, bits, "memory.current == charged resident frames");
             assert_eq!(cur, live.iter().filter(|l| l.1).count() as u64);
             assert!(cur <= max || cur <= before, "a charge never passes memory.max");
+        }
+    }
+
+    /// Per-tenant domains (K-e2): over a random history of charges by three
+    /// domains with moving limits, frees and double frees, each domain's
+    /// memory.current equals its live charged frames, the domain counts sum
+    /// to the root memory.current, a domain at its limit is refused while
+    /// another domain still charges, and a free uncharges the owning domain.
+    #[test]
+    fn memory_charge_domains_isolate_tenants() {
+        let mut info = BootInfo::empty();
+        info.push_usable_region(0x20_0000, 512 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::empty();
+        alloc.init_from_boot_info(&info);
+        let (base, end) = alloc.span();
+        let words = ((end - base) / PAGE_SIZE).div_ceil(64) as usize;
+        assert!(alloc.enable_bitmap(Box::leak(vec![0u64; words].into_boxed_slice())));
+        assert!(!alloc.enable_charge_domains(Box::leak(vec![0u8; words * 64].into_boxed_slice())));
+        assert!(alloc.enable_charge(Box::leak(vec![0u64; words].into_boxed_slice())));
+        assert!(!alloc.enable_charge_domains(Box::leak(vec![0u8; words].into_boxed_slice())));
+        assert!(alloc.enable_charge_domains(Box::leak(vec![0u8; words * 64].into_boxed_slice())));
+        // Isolation: tenant 2 at its limit cannot charge; tenant 3 still can.
+        alloc.set_domain_limit(2, 2);
+        let a = alloc.alloc_charged_to(2).unwrap();
+        let b = alloc.alloc_charged_to(2).unwrap();
+        assert_eq!(alloc.alloc_charged_to(2), Err(ChargeErr::OverLimit));
+        let c = alloc.alloc_charged_to(3).unwrap();
+        assert_eq!(alloc.domain_stats(2), (2, 2));
+        assert_eq!(alloc.domain_stats(3), (1, u64::MAX));
+        assert_eq!(alloc.alloc_charged_to(0), Err(ChargeErr::OverLimit));
+        assert_eq!(alloc.alloc_charged_to(64), Err(ChargeErr::OverLimit));
+        // The root limit still caps everyone.
+        alloc.set_charge_limit(3);
+        assert_eq!(alloc.alloc_charged_to(3), Err(ChargeErr::OverLimit));
+        assert_eq!(alloc.domain_stats(3).0, 1, "refused root charge leaves no domain charge");
+        alloc.set_charge_limit(u64::MAX);
+        for f in [a, b, c] {
+            alloc.dealloc_frame(f);
+        }
+        assert_eq!((alloc.domain_stats(2).0, alloc.domain_stats(3).0), (0, 0));
+
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut live: Vec<(PhysFrame, u8)> = Vec::new();
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let d = 1 + (x >> 40) as u8 % 3;
+            let before = alloc.domain_stats(d).0;
+            match x % 8 {
+                0..=3 => match alloc.alloc_charged_to(d) {
+                    Ok(f) => live.push((f, d)),
+                    Err(_) => assert!(
+                        before >= alloc.domain_stats(d).1,
+                        "refused only at the tenant's own limit"
+                    ),
+                },
+                4 => {
+                    if let Some(f) = alloc.alloc_frame() {
+                        live.push((f, 0));
+                    }
+                }
+                5 | 6 if !live.is_empty() => {
+                    let (f, _) = live.swap_remove((x as usize >> 8) % live.len());
+                    let a = f.addr;
+                    alloc.dealloc_frame(f);
+                    if x & 0x100 != 0 {
+                        alloc.dealloc_frame(PhysFrame::from_raw(a));
+                    }
+                }
+                _ => alloc.set_domain_limit(d, (x >> 20) % 48),
+            }
+            let mut sum = 0;
+            for e in 1..crate::charge_domain::DOMAINS as u8 {
+                let (cur, _) = alloc.domain_stats(e);
+                assert_eq!(cur, live.iter().filter(|l| l.1 == e).count() as u64);
+                sum += cur;
+            }
+            assert_eq!(sum, alloc.charge_stats().0, "domains sum to the root");
+            let (cur, max) = alloc.domain_stats(d);
+            assert!(cur <= max || cur <= before, "a charge never passes the tenant's memory.max");
         }
     }
 
