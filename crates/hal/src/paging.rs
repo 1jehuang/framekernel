@@ -353,7 +353,12 @@ mod x86_64 {
         let guards = &buf[..n];
         let mut m = ActiveTables;
         let slot0 = walk::TableMemory::read(&m, root, 0);
-        let new_pdpt = walk::guard_pages_in(&mut m, slot0 & walk::ADDR, guards)
+        static mut OWNED: [u64; 2 * (16 + crate::kstack::GUARD_CAP + 1)] =
+            [0; 2 * (16 + crate::kstack::GUARD_CAP + 1)];
+        // SAFETY: `install_stack_guards` runs once, on the BSP, from `init`;
+        // nothing else names OWNED, so this is the only reference.
+        let owned = unsafe { &mut *(&raw mut OWNED) };
+        let new_pdpt = walk::guard_pages_owned_in(&mut m, slot0 & walk::ADDR, guards, owned)
             .expect("installing kernel stack guard pages");
         walk::TableMemory::write(&mut m, root, 0, (slot0 & !walk::ADDR) | new_pdpt);
         // Keep the kernel-half alias of slot 0 on the guarded tables too.
@@ -2773,7 +2778,7 @@ pub(crate) mod walk {
         table: u64,
         index: usize,
         gib: bool,
-        owned: &mut [u64; 64],
+        owned: &mut [u64],
         n: &mut usize,
     ) -> Result<u64, &'static str> {
         let e = m.read(table, index);
@@ -2812,19 +2817,32 @@ pub(crate) mod walk {
         pdpt: u64,
         guards: &[u64],
     ) -> Result<u64, &'static str> {
+        let mut owned = [0u64; 64];
+        guard_pages_owned_in(m, pdpt, guards, &mut owned)
+    }
+
+    /// Every guard needs at most two new tables (its PD and PT), so a
+    /// `2 * guards.len()` `owned` buffer can never fill: the old fixed 64
+    /// failed boot ("too many guard tables") once AP stacks spanned more
+    /// than ~64 2 MiB regions (about 75+ APs at ~824 KiB of stacks each).
+    pub(crate) fn guard_pages_owned_in<M: TableMemory>(
+        m: &mut M,
+        pdpt: u64,
+        guards: &[u64],
+        owned: &mut [u64],
+    ) -> Result<u64, &'static str> {
         let new_pdpt = m.alloc_table().ok_or("OOM allocating guard table")?;
         for i in 0..512 {
             let x = m.read(pdpt, i);
             m.write(new_pdpt, i, x);
         }
-        let mut owned = [0u64; 64];
         let mut n = 0;
         for &va in guards {
             if va & 4095 != 0 || p4_index(va) != 0 || !is_canonical_address(va) {
                 return Err("guard page outside the PML4[0] identity map");
             }
-            let pd = owned_child(m, new_pdpt, p3_index(va), true, &mut owned, &mut n)?;
-            let pt = owned_child(m, pd, p2_index(va), false, &mut owned, &mut n)?;
+            let pd = owned_child(m, new_pdpt, p3_index(va), true, owned, &mut n)?;
+            let pt = owned_child(m, pd, p2_index(va), false, owned, &mut n)?;
             if m.read(pt, p1_index(va)) & FLAG_PRESENT == 0 {
                 return Err("guard page is not mapped");
             }
@@ -3949,6 +3967,23 @@ mod tests {
             t = e & walk::ADDR;
         }
         None
+    }
+
+    #[test]
+    fn guard_pages_scale_past_64_split_regions() {
+        // 100 guards in 100 distinct 2 MiB leaves: 1 PD + 100 PTs owned.
+        // A fixed 64-entry `owned` buffer failed this (many-AP boot).
+        use walk::{TableMemory, guard_pages_owned_in};
+        let mut m = Tables::default();
+        let pdpt = m.alloc_table().unwrap();
+        let pd = m.alloc_table().unwrap();
+        m.write(pdpt, 0, pd | 0x3);
+        for i in 0..512u64 {
+            m.write(pd, i as usize, (i << 21) | 0x3 | FLAG_HUGE);
+        }
+        let guards: std::vec::Vec<u64> = (0..100u64).map(|i| (i << 21) + 0x1000).collect();
+        let mut owned = [0u64; 200];
+        assert!(guard_pages_owned_in(&mut m, pdpt, &guards, &mut owned).is_ok());
     }
 
     #[test]
