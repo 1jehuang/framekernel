@@ -36,7 +36,8 @@ boot_rk() {
   printf '%s\n' /workspace /bin/syz_driver /workspace/suite/bin /workspace/scratch "$tmo" \
     > "$st/workspace/acceptance.d/06-syz.run"
   tar --format=ustar -C "$st" -cf "$RUSTC_ROOTFS_ARCHIVE" bin lib64 usr workspace
-  rustup run stable cargo build -q --release -p boot-uefi --target x86_64-unknown-uefi
+  # RK_FEATURES (e.g. uaccess-ledger) builds an audit kernel for the campaign.
+  rustup run stable cargo build -q --release -p boot-uefi --target x86_64-unknown-uefi ${RK_FEATURES:+--features "$RK_FEATURES"}
   local esp="$run/esp"; mkdir -p "$esp/EFI/BOOT"
   cp "$SYZ_ROOT/target/x86_64-unknown-uefi/release/boot-uefi.efi" "$esp/EFI/BOOT/BOOTX64.EFI"
   local ovmf=/usr/share/edk2/x64/OVMF_CODE.4m.fd

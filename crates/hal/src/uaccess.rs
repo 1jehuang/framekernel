@@ -404,9 +404,29 @@ fn write_check_stop_at_cow<'a>(
     }
 }
 
+/// `copy_from_user`'s result rule: on `Err`, `dst` holds no user byte. If
+/// the copy instruction ran (`started`) its prefix is wiped to zero;
+/// otherwise `dst` was never written and keeps the caller's contents.
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+#[inline(always)]
+fn discard_on_error(
+    r: Result<(), i64>,
+    started: bool,
+    dst: &mut [u8],
+    on_result: impl FnOnce(&Result<(), i64>),
+) -> Result<(), i64> {
+    if r.is_err() && started {
+        dst.fill(0);
+    }
+    on_result(&r);
+    r
+}
+
 /// Copy `dst.len()` bytes from userspace address `user_ptr` into kernel slice `dst`.
 /// Returns `Err(-EFAULT)` for invalid ranges or absent/supervisor-only pages.
-/// A recoverable copy-instruction fault may leave a copied prefix in `dst`.
+/// A faulting copy returns `Err` with no user byte left in `dst` (a started
+/// copy is zeroed, a rejected one never wrote it): no partial user prefix
+/// is ever visible to the caller (K-b1, `prove_failed_copy_leaks_no_prefix`).
 /// The walk and copy run under the TLB-shootdown usercopy pin (`tlb`).
 /// Hosted targets reject every nonempty copy because they have no HAL-managed user mappings.
 pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
@@ -421,8 +441,10 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
         let len = dst.len();
         // Usercopy pin: no TLB shootdown can complete (and so no frame or
         // page table can be released) while this walk + copy runs.
+        let mut started = false;
         let r = crate::tlb::pinned_usercopy(|| {
             copy_checked(user_ptr, len, active_page_accessible(false), || {
+                started = true;
                 // SAFETY: copy_checked runs this only after every source page passed
                 // the user/read permission walk. `dst` is an exclusively borrowed
                 // kernel buffer of `len` bytes. A concurrent unmap faults at the
@@ -430,13 +452,15 @@ pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), i64> {
                 unsafe { instruction_copy::from_user(dst.as_mut_ptr(), user_ptr, len) }
             })
         });
-        // K-b1 audit: only a successful copy counts as a consumed fetch (a
-        // failed copy's prefix is assumed discarded by the caller, as in
-        // `copy_in`'s fault-in-and-retry; not machine-checked).
-        if r.is_ok() {
-            ledger::note(false, user_ptr, len);
-        }
-        r
+        // K-b1: a failed copy hands the caller no user bytes at all (the
+        // faulting copy may have written a prefix: wipe it; a copy rejected
+        // before the instruction ran left `dst` untouched), so only a
+        // successful copy is a consumed fetch (`discard_on_error`, Kani).
+        discard_on_error(r, started, dst, |r| {
+            if r.is_ok() {
+                ledger::note(false, user_ptr, len);
+            }
+        })
     }
 
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]

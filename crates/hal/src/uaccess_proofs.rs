@@ -560,3 +560,24 @@ fn prove_ledger_trim_only_shrinks_last() {
         assert_eq!(e1, before.1.1);
     }
 }
+
+/// K-b1 failed-copy rule: whatever prefix a faulting copy wrote, an `Err`
+/// from a started copy reaches the caller with every destination byte zero,
+/// an unstarted one leaves `dst` as it was (no user byte), and the ledger
+/// hook sees exactly the copy's result (Ok = consumed fetch).
+#[kani::proof]
+fn prove_failed_copy_leaks_no_prefix() {
+    let mut dst: [u8; 4] = kani::any(); // arbitrary partial-copy contents
+    let r: Result<(), i64> = if kani::any() { Ok(()) } else { Err(-EFAULT) };
+    let before = dst;
+    let started: bool = kani::any();
+    let mut seen = None;
+    let out = discard_on_error(r, started, &mut dst, |x| seen = Some(*x));
+    assert_eq!(out, r);
+    assert_eq!(seen, Some(r));
+    if out.is_err() && started {
+        assert!(dst.iter().all(|&b| b == 0));
+    } else {
+        assert_eq!(dst, before);
+    }
+}
