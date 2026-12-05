@@ -21,6 +21,7 @@ pub mod futex;
 pub(crate) mod image_parse;
 pub mod inet;
 pub mod lazyfs;
+pub mod link_charge;
 mod linux_abi;
 pub mod mount_path;
 pub mod mounts;

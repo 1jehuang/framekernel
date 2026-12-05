@@ -1,0 +1,197 @@
+//! Disk-delta charge moves of `CowVfs` hard links (`drop_name`,
+//! `sync_links`), Verus-verified in place (crate root
+//! `crates/kernel/verus/link_charge.rs`).
+//!
+//! `CowVfs` keeps `delta_bytes == sum(charges)` (every name's bytes,
+//! orphans included). A hard-link group's payload is charged once, to one
+//! of its names. When a name goes away its charge either moves to a
+//! surviving link (`drop_step` with an heir: payload lives on, still
+//! charged) or leaves `delta_bytes` (no heir). When one link's payload is
+//! replaced or synced, the other links' charges are released (new payload)
+//! or folded into the writer (`sync_step`). Verus proves, for any values:
+//! - each step preserves `delta == sum(charges)` exactly (no quota bypass:
+//!   a surviving payload is never uncharged; no leak: a dropped payload is
+//!   never left charged);
+//! - steps never underflow or overflow given that invariant;
+//! - over histories of ANY length of drop/sync steps on any name indices
+//!   the invariant holds (`lemma_history`).
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Sum of all name charges. `apply` below is, case by case, exactly the
+/// `ensures` of the production `drop_step`/`sync_step`.
+pub open spec fn sum(s: Seq<usize>) -> int
+    decreases s.len(),
+{
+    if s.len() == 0 { 0 } else { sum(s.drop_last()) + s.last() as int }
+}
+
+pub proof fn lemma_sum_update(s: Seq<usize>, i: int, v: usize)
+    requires 0 <= i < s.len(),
+    ensures sum(s.update(i, v)) == sum(s) - s[i] as int + v as int,
+    decreases s.len(),
+{
+    if i < s.len() - 1 {
+        lemma_sum_update(s.drop_last(), i, v);
+        assert(s.update(i, v).drop_last() =~= s.drop_last().update(i, v));
+    } else {
+        assert(s.update(i, v).drop_last() =~= s.drop_last());
+    }
+}
+
+pub proof fn lemma_elem_le_sum(s: Seq<usize>, i: int)
+    requires 0 <= i < s.len(),
+    ensures s[i] as int <= sum(s), sum(s) >= 0,
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_sum_nonneg(s.drop_last());
+        if i < s.len() - 1 { lemma_elem_le_sum(s.drop_last(), i); }
+    }
+}
+
+pub proof fn lemma_sum_nonneg(s: Seq<usize>)
+    ensures sum(s) >= 0,
+    decreases s.len(),
+{
+    if s.len() > 0 { lemma_sum_nonneg(s.drop_last()); }
+}
+
+pub proof fn lemma_pair_le_sum(s: Seq<usize>, i: int, j: int)
+    requires 0 <= i < s.len(), 0 <= j < s.len(), i != j,
+    ensures s[i] as int + s[j] as int <= sum(s),
+{
+    lemma_sum_update(s, i, 0);
+    lemma_elem_le_sum(s.update(i, 0), j);
+}
+
+/// One charge move, on name indices into the charge table.
+pub enum Op {
+    /// Name `i` goes away; its charge moves to `heir` if a link survives.
+    Drop { i: int, heir: Option<int> },
+    /// `path`'s entry changed; `other` link's charge is released
+    /// (`new_payload`) or folded into `path`.
+    Sync { path: int, other: int, new_payload: bool },
+}
+
+pub open spec fn op_ok(s: Seq<usize>, op: Op) -> bool {
+    match op {
+        Op::Drop { i, heir } => 0 <= i < s.len() && match heir {
+            Some(h) => 0 <= h < s.len() && h != i,
+            None => true,
+        },
+        Op::Sync { path, other, .. } => 0 <= path < s.len() && 0 <= other < s.len() && path != other,
+    }
+}
+
+pub open spec fn apply(d: usize, s: Seq<usize>, op: Op) -> (usize, Seq<usize>) {
+    match op {
+        Op::Drop { i, heir } => match heir {
+            Some(h) => (d, s.update(i, 0).update(h, (s[h] + s[i]) as usize)),
+            None => ((d - s[i]) as usize, s.update(i, 0)),
+        },
+        Op::Sync { path, other, new_payload } => if new_payload {
+            ((d - s[other]) as usize, s.update(other, 0))
+        } else {
+            (d, s.update(other, 0).update(path, (s[path] + s[other]) as usize))
+        },
+    }
+}
+
+} // verus!
+
+/// `drop_name`: name with charge `c` goes away. `heir`: the surviving
+/// link's current charge, if any. Returns the new `delta_bytes` and the
+/// heir's new charge.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        match heir { Some(h) => c as int + h as int <= delta as int, None => c <= delta },
+    ensures
+        match heir {
+            Some(h) => r.0 == delta && r.1 == Some((h + c) as usize),
+            None => r.0 == delta - c && r.1.is_none(),
+        }
+))]
+pub fn drop_step(delta: usize, c: usize, heir: Option<usize>) -> (usize, Option<usize>) {
+    match heir {
+        Some(h) => (delta, Some(h + c)),
+        None => (delta - c, None),
+    }
+}
+
+/// `sync_links`: another link with charge `other` stops holding the bytes.
+/// Returns the new `delta_bytes` and the writer's new charge.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires
+        path as int + other as int <= delta as int,
+    ensures
+        new_payload ==> r.0 == delta - other && r.1 == path,
+        !new_payload ==> r.0 == delta && r.1 == path + other,
+))]
+pub fn sync_step(delta: usize, path: usize, other: usize, new_payload: bool) -> (usize, usize) {
+    if new_payload {
+        (delta - other, path)
+    } else {
+        (delta, path + other)
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// One step through the production functions keeps `delta == sum`.
+pub proof fn lemma_step(d: usize, s: Seq<usize>, op: Op)
+    requires d as int == sum(s), op_ok(s, op),
+    ensures apply(d, s, op).0 as int == sum(apply(d, s, op).1),
+{
+    match op {
+        Op::Drop { i, heir } => {
+            lemma_elem_le_sum(s, i);
+            lemma_sum_update(s, i, 0);
+            match heir {
+                Some(h) => {
+                    lemma_pair_le_sum(s, i, h);
+                    lemma_sum_update(s.update(i, 0), h, (s[h] + s[i]) as usize);
+                }
+                None => {}
+            }
+        }
+        Op::Sync { path, other, new_payload } => {
+            lemma_pair_le_sum(s, path, other);
+            lemma_sum_update(s, other, 0);
+            if !new_payload {
+                lemma_sum_update(s.update(other, 0), path, (s[path] + s[other]) as usize);
+            }
+        }
+    }
+}
+
+pub open spec fn run(d: usize, s: Seq<usize>, ops: Seq<Op>) -> (usize, Seq<usize>)
+    decreases ops.len(),
+{
+    if ops.len() == 0 { (d, s) } else {
+        let (d2, s2) = run(d, s, ops.drop_last());
+        if op_ok(s2, ops.last()) { apply(d2, s2, ops.last()) } else { (d2, s2) }
+    }
+}
+
+/// Any history of link charge moves keeps `delta_bytes == sum(charges)`.
+pub proof fn lemma_history(d: usize, s: Seq<usize>, ops: Seq<Op>)
+    requires d as int == sum(s),
+    ensures run(d, s, ops).0 as int == sum(run(d, s, ops).1),
+    decreases ops.len(),
+{
+    if ops.len() > 0 {
+        lemma_history(d, s, ops.drop_last());
+        let (d2, s2) = run(d, s, ops.drop_last());
+        if op_ok(s2, ops.last()) { lemma_step(d2, s2, ops.last()); }
+    }
+}
+
+} // verus!

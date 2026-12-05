@@ -128,6 +128,12 @@ pub struct VfsSnapshot {
     inos: Inos,
     /// Open inodes and orphans at capture time (the frozen fds' files).
     open: Arc<OpenTable>,
+    /// [`VfsState::charges`] and `delta_bytes` at capture time: a rollback
+    /// restores them, so the restored payloads stay charged (without this,
+    /// write + freeze + rollback zeroed the delta while the bytes stayed,
+    /// an unbounded disk-quota bypass).
+    charges: Charges,
+    delta_bytes: usize,
 }
 
 impl OpenTable {
@@ -169,6 +175,44 @@ impl VfsSnapshot {
             open: Arc::default(),
             ..self.clone()
         }
+    }
+}
+
+/// Per-name disk-delta charges (`delta_bytes == sum`, Verus
+/// `link_charge`). A persistent HAMT: clone O(1), each edit path-copies at
+/// most `LEVELS + 1` nodes, so snapshots never copy the table.
+#[derive(Clone, Debug, Default)]
+struct Charges(crate::vfs_index::PathIndex<usize>);
+
+impl Charges {
+    fn get(&self, k: &str) -> Option<&usize> {
+        self.0.get(k)
+    }
+    fn contains_key(&self, k: &str) -> bool {
+        self.0.get(k).is_some()
+    }
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn insert(&mut self, k: String, v: usize) -> Option<usize> {
+        let old = self.0.get(&k).copied();
+        self.0.insert(&k, v);
+        old
+    }
+    fn remove(&mut self, k: &str) -> Option<usize> {
+        let old = self.0.get(k).copied();
+        if old.is_some() {
+            self.0.remove(k);
+        }
+        old
+    }
+    /// Zero `k`'s charge, returning what it was.
+    fn take(&mut self, k: &str) -> Option<usize> {
+        let old = self.0.get(k).copied();
+        if matches!(old, Some(c) if c != 0) {
+            self.0.insert(k, 0);
+        }
+        old
     }
 }
 
@@ -1000,7 +1044,9 @@ struct VfsState {
     // Every name this sandbox created (files, directories, sockets; 0 bytes
     // for non-files) has an entry, so `charges.len()` is its inode count,
     // bounded by `max_inodes` like tmpfs `nr_inodes` (ENOSPC).
-    charges: BTreeMap<String, usize>,
+    /// Persistent (HAMT) so a snapshot captures them in O(1) and the first
+    /// write after it path-copies O(1) nodes (rollback restores them).
+    charges: Charges,
     delta_bytes: usize,
     max_delta_bytes: usize,
     max_inodes: usize,
@@ -1080,7 +1126,7 @@ impl VfsState {
         let mut vfs = Self {
             base: None,
             overlay: BTreeMap::new(),
-            charges: BTreeMap::new(),
+            charges: Charges::default(),
             delta_bytes: 0,
             max_delta_bytes,
             max_inodes: DEFAULT_MAX_INODES,
@@ -1183,7 +1229,11 @@ impl VfsState {
                     IndexEdit::Insert => index.insert(k, e.clone()),
                 }
             }
-            let layer = Arc::new(VfsLayer { parent, entries, index });
+            let layer = Arc::new(VfsLayer {
+                parent,
+                entries,
+                index,
+            });
             self.base = Some(layer);
         }
         VfsSnapshot {
@@ -1191,6 +1241,8 @@ impl VfsState {
             links: self.links,
             inos: self.inos.clone(),
             open: self.open.clone(),
+            charges: self.charges.clone(),
+            delta_bytes: self.delta_bytes,
         }
     }
 
@@ -1200,7 +1252,7 @@ impl VfsState {
         Self {
             base: snap.layer.clone(),
             overlay: BTreeMap::new(),
-            charges: BTreeMap::new(),
+            charges: Charges::default(),
             delta_bytes: 0,
             max_delta_bytes: self.max_delta_bytes,
             max_inodes: self.max_inodes,
@@ -1219,7 +1271,7 @@ impl VfsState {
         Self {
             base: snap.layer.clone(),
             overlay: BTreeMap::new(),
-            charges: BTreeMap::new(),
+            charges: Charges::default(),
             delta_bytes: 0,
             max_delta_bytes: self.max_delta_bytes,
             max_inodes: self.max_inodes,
@@ -1276,8 +1328,14 @@ impl VfsState {
             .collect();
         self.base = snap.layer.clone();
         self.overlay.clear();
-        self.charges.clear();
-        self.delta_bytes = 0;
+        // The snapshot's own charges come back with its payloads; its
+        // orphans do not (held fds re-orphan below, charged afresh).
+        self.charges = snap.charges.clone();
+        self.delta_bytes = snap.delta_bytes;
+        // The snapshot's orphans are its own keys: O(orphans), never a scan.
+        for k in snap.open.orphans.keys() {
+            self.delta_bytes -= self.charges.remove(k).unwrap_or(0);
+        }
         self.diff_baseline = Some(snap.without_open());
         self.links = snap.links;
         self.inos = snap.inos.clone();
@@ -1418,10 +1476,16 @@ impl VfsState {
                 _ => (),
             }
         }
-        match (heir, charge) {
-            (Some(heir), Some(c)) => *self.charges.entry(heir).or_insert(0) += c,
-            (None, Some(c)) => self.delta_bytes -= c,
-            _ => (),
+        // Charge move proved in Verus (`link_charge::drop_step`).
+        if let Some(c) = charge {
+            let h = heir
+                .as_ref()
+                .map(|h| self.charges.get(h).copied().unwrap_or(0));
+            let (d, nh) = crate::link_charge::drop_step(self.delta_bytes, c, h);
+            self.delta_bytes = d;
+            if let (Some(heir), Some(v)) = (heir, nh) {
+                self.charges.insert(heir, v);
+            }
         }
     }
 
@@ -1636,11 +1700,13 @@ impl VfsState {
         };
         let others: Vec<String> = names.iter().filter(|n| *n != path).cloned().collect();
         for n in others {
-            if let Some(c) = self.charges.get_mut(&n).map(core::mem::take) {
-                if new_payload {
-                    self.delta_bytes -= c;
-                } else {
-                    *self.charges.entry(path.to_string()).or_insert(0) += c;
+            if let Some(c) = self.charges.take(&n) {
+                // Charge move proved in Verus (`link_charge::sync_step`).
+                let p = self.charges.get(path).copied().unwrap_or(0);
+                let (d, np) = crate::link_charge::sync_step(self.delta_bytes, p, c, new_payload);
+                self.delta_bytes = d;
+                if !new_payload {
+                    self.charges.insert(path.to_string(), np);
                 }
             }
             self.overlay.insert(n, entry.clone());
@@ -1691,6 +1757,8 @@ impl VfsState {
             links: false,
             inos: Inos::default(),
             open: Arc::default(),
+            charges: Charges::default(),
+            delta_bytes: 0,
         };
         let baseline = self.diff_baseline.as_ref().unwrap_or(&empty);
         let mut out = String::new();
@@ -2561,6 +2629,70 @@ mod index_refine;
 
 #[cfg(test)]
 mod tests {
+    /// Random link/unlink/rename/write/truncate/snapshot/rollback histories:
+    /// `delta_bytes` equals the recomputed sum of charges AND the bytes of
+    /// every distinct live inode, each link group counted once (catches a
+    /// charge that vanishes with its name while a link keeps the payload).
+    #[test]
+    fn link_charge_fuzz_delta_matches_live_inodes() {
+        const NAMES: [&str; 6] = ["/a", "/b", "/c", "/d", "/e", "/f"];
+        for seed in 1..=200u64 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            let mut v = VfsState::new(1 << 20);
+            let mut snaps = Vec::new();
+            for step in 0..300 {
+                let a = NAMES[rnd(6) as usize];
+                let b = NAMES[rnd(6) as usize];
+                match rnd(8) {
+                    0 | 1 => {
+                        let len = rnd(64) as usize;
+                        let _ = v.write_file("/", a, &alloc::vec![step as u8; len]);
+                    }
+                    2 => {
+                        let _ = v.link("/", a, b);
+                    }
+                    3 => {
+                        let _ = v.unlink("/", a);
+                    }
+                    4 => {
+                        let _ = v.rename("/", a, b, false);
+                    }
+                    5 => {
+                        let _ = v.truncate_file("/", a, rnd(80) as usize);
+                    }
+                    6 => snaps.push(v.snapshot()),
+                    _ => {
+                        if !snaps.is_empty() {
+                            let k = rnd(snaps.len() as u64) as usize;
+                            let s = snaps[k].clone();
+                            v.rollback(&s);
+                        }
+                    }
+                }
+                let mut sum = 0usize;
+                v.charges.0.for_each(|_, c| sum += *c);
+                assert_eq!(v.delta_bytes, sum, "seed {seed} step {step}: sum(charges)");
+                let mut seen = alloc::collections::BTreeMap::new();
+                for n in NAMES {
+                    if let Ok(f) = v.read_file("/", n) {
+                        seen.insert(v.ino(n), f.len());
+                    }
+                }
+                let live: usize = seen.values().sum();
+                assert_eq!(
+                    v.delta_bytes, live,
+                    "seed {seed} step {step}: live inode bytes"
+                );
+            }
+        }
+    }
+
     /// Per-field answers the old statx/newfstatat paths assembled.
     fn old_view(v: &CowVfs, cwd: &str, raw: &str) -> Option<NodeView> {
         let d = v.is_dir(cwd, raw);
@@ -3266,6 +3398,22 @@ mod tests {
         assert_eq!(p, "/tmp/b");
     }
 
+    /// Write + freeze + rollback used to zero `delta_bytes` while the bytes
+    /// stayed visible, so repeating it grew the tree past `max_delta_bytes`.
+    #[test]
+    fn rollback_cycles_cannot_bypass_delta_quota() {
+        let mut v = VfsState::new(100);
+        for i in 0..10 {
+            let r = v.write_file("/", &format!("/f{i}"), &[7u8; 40]);
+            let snap = v.snapshot();
+            v.rollback(&snap);
+            if i >= 2 {
+                assert!(r.is_err(), "write {i} beyond the quota accepted");
+            }
+        }
+        assert!(v.usage().bytes <= 100);
+    }
+
     #[test]
     fn rollback_keeps_fds_by_inode_identity() {
         let mut v = VfsState::new(1 << 20);
@@ -3299,10 +3447,12 @@ mod tests {
         // Renamed since: its inode is back under the snapshot's name.
         assert_eq!(v.resolve_handle(&moved).unwrap(), "/tmp/moved");
         assert!(v.read_file("/", "/tmp/elsewhere").is_err());
-        assert_eq!(v.usage().bytes, 7 + 2);
+        // The snapshot's own payloads ("old" + "mv") stay charged after the
+        // rollback, plus the two orphans.
+        assert_eq!(v.usage().bytes, 3 + 2 + 7 + 2);
         drop((_t2, _t3, _t4));
         v.reap();
-        assert_eq!(v.usage().bytes, 0);
+        assert_eq!(v.usage().bytes, 3 + 2);
     }
 
     #[test]
