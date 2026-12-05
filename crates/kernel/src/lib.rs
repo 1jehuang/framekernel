@@ -40,6 +40,7 @@ pub mod reclock;
 pub mod rng;
 pub mod runq;
 pub mod sched;
+pub mod shm_cover;
 mod scripted;
 pub mod shm_dirty;
 pub mod sidedoor;

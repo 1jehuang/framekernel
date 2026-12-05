@@ -2246,35 +2246,42 @@ pub(super) fn shm_zap(
     // briefly releasing SCHED.
     let mut s = s;
     loop {
-        let mut busy = false;
         let active = paging::active_pml4();
-        for (pml4, m) in s.running_mm.iter().flatten() {
-            if *pml4 == 0 || seen.contains(pml4) {
-                continue;
-            }
-            let Some(m) = m.upgrade() else {
-                continue;
-            };
-            let Some(g) = m.try_lock() else {
-                busy = true;
-                continue;
-            };
-            seen.push(*pml4);
-            let maps = |v: &&Vma| {
-                v.shm
-                    .as_ref()
-                    .is_some_and(|o| alloc::sync::Arc::ptr_eq(o, obj))
-            };
-            if !g.vmas.iter().any(|v| maps(&v)) {
-                continue;
-            }
-            if *pml4 != paging::active_pml4() {
-                paging::switch_pml4(*pml4);
-            }
-            for v in g.vmas.iter().filter(maps) {
-                zap(v);
-            }
-        }
+        // Coverage core (`crate::shm_cover::sweep`, Kani-proved): every
+        // running root not yet zapped is visited once, a contended mm lock
+        // forces another round.
+        let running = &s.running_mm;
+        let busy = crate::shm_cover::sweep(
+            running.iter().flatten().map(|(pml4, _)| *pml4),
+            &mut seen,
+            |root| {
+                let Some(m) = running
+                    .iter()
+                    .flatten()
+                    .find(|(p, _)| *p == root)
+                    .and_then(|(_, m)| m.upgrade())
+                else {
+                    return crate::shm_cover::Visit::Gone;
+                };
+                let Some(g) = m.try_lock() else {
+                    return crate::shm_cover::Visit::Busy;
+                };
+                let maps = |v: &&Vma| {
+                    v.shm
+                        .as_ref()
+                        .is_some_and(|o| alloc::sync::Arc::ptr_eq(o, obj))
+                };
+                if g.vmas.iter().any(|v| maps(&v)) {
+                    if root != paging::active_pml4() {
+                        paging::switch_pml4(root);
+                    }
+                    for v in g.vmas.iter().filter(maps) {
+                        zap(v);
+                    }
+                }
+                crate::shm_cover::Visit::Done
+            },
+        );
         if paging::active_pml4() != active {
             paging::switch_pml4(active);
         }
