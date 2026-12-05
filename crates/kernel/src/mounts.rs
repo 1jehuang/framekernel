@@ -128,25 +128,30 @@ pub fn is_under(path: &str, prefix: &str) -> bool {
 pub use crate::mount_path::is_under_bytes;
 
 /// `path` with component prefix `prefix` removed ("" when equal).
+///
+/// Requires `is_under(path, prefix)`; the offset is `mount_path::strip_at`
+/// (Verus: exactly `rest_spec`). A cut after a full component prefix of a
+/// `str` lands on a `/` or the end, so the slice is on a char boundary.
 fn strip<'a>(path: &'a str, prefix: &str) -> &'a str {
-    if prefix == "/" {
-        if path == "/" { "" } else { path }
-    } else {
-        &path[prefix.len()..]
-    }
+    debug_assert!(is_under(path, prefix));
+    &path[crate::mount_path::strip_at(path.as_bytes(), prefix.as_bytes())..]
 }
 
 /// `base` + `rest` where `rest` is "" or a normalized absolute suffix.
+///
+/// The case split is `mount_path::join_kind` (Verus: exactly `join_spec`,
+/// which `lemma_resolve_contained` proves stays normalized and under `base`).
 pub fn join_under(base: &str, rest: &str) -> String {
-    if rest.is_empty() {
-        return String::from(base);
+    use crate::mount_path::Join;
+    match crate::mount_path::join_kind(base.as_bytes(), rest.as_bytes()) {
+        Join::Base => String::from(base),
+        Join::Rest => String::from(rest),
+        Join::Concat => {
+            let mut s = String::from(base);
+            s.push_str(rest);
+            s
+        }
     }
-    if base == "/" {
-        return String::from(rest);
-    }
-    let mut s = String::from(base);
-    s.push_str(rest);
-    s
 }
 
 /// Where the object at old namespace path `p` appears after
@@ -352,6 +357,9 @@ impl MountTable {
     /// `mount(src, target, NULL, MS_MOVE, NULL)`: move the mount at `src`
     /// (and its subtree) to `target`.
     pub fn move_mount(&mut self, src: &str, target: &str) -> Result<(), i64> {
+        if !is_normalized(src) || !is_normalized(target) {
+            return Err(-EINVAL);
+        }
         let i = self.mount_at(src).ok_or(-EINVAL)?;
         if i == 0 || self.mounts[i].locked || is_under(target, src) {
             return Err(-EINVAL);
@@ -410,6 +418,9 @@ impl MountTable {
 
     /// `pivot_root(new_root, put_old)`: both normalized namespace paths.
     pub fn pivot_root(&mut self, new_root: &str, put_old: &str) -> Result<(), i64> {
+        if !is_normalized(new_root) || !is_normalized(put_old) {
+            return Err(-EINVAL);
+        }
         if new_root == "/" || self.mount_at(new_root).is_none() {
             return Err(-EINVAL);
         }
@@ -548,6 +559,61 @@ impl MountTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mount-op invariant the Verus `lemma_resolve_contained` relies on:
+    /// across any sequence of bind/rbind/tmpfs/proc/move/umount/pivot, every
+    /// target and source stays normalized, and every resolved backing path
+    /// is normalized and under its mount's source (bind mounts expose only
+    /// their source subtree; `..` never climbs out).
+    #[test]
+    fn mount_ops_keep_sources_normalized_and_contained() {
+        const PATHS: [&str; 10] = [
+            "/",
+            "/a",
+            "/a/b",
+            "/a/b/c",
+            "/w",
+            "/w/nr",
+            "/w/nr/old",
+            "/tmp",
+            "/a/..",
+            "/x//y",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _round in 0..200 {
+            let mut t = MountTable::new();
+            for _ in 0..12 {
+                let a = PATHS[next(PATHS.len())];
+                let b = PATHS[next(PATHS.len())];
+                let _ = match next(7) {
+                    0 => t.bind(a, b, false),
+                    1 => t.bind(a, b, true),
+                    2 => t.mount_fs("tmpfs", b, 0).map(|_| ()),
+                    3 => t.mount_fs("proc", b, 0).map(|_| ()),
+                    4 => t.move_mount(a, b),
+                    5 => t.umount(b, MNT_DETACH),
+                    _ => t.pivot_root(a, b),
+                };
+                for m in t.mounts() {
+                    assert!(is_normalized(&m.target), "target {:?}", m.target);
+                    assert!(is_normalized(&m.source), "source {:?}", m.source);
+                }
+                for p in PATHS {
+                    if let Ok(r) = t.resolve(p) {
+                        let m = t.mounts().iter().find(|m| m.id == r.mount).unwrap();
+                        assert!(is_normalized(&r.backing), "{p} -> {:?}", r.backing);
+                        assert!(is_under(&r.backing, &m.source), "{p} -> {:?}", r.backing);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn pivot_remap_keeps_objects() {

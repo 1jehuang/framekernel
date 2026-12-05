@@ -206,3 +206,68 @@ pub fn is_normalized_bytes(p: &[u8]) -> bool {
     }
     true
 }
+
+/// Start of `mounts::strip(path, prefix)` inside `path`: the namespace path
+/// below mount target `prefix` is `path[r..]`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires under_spec(path@, prefix@),
+    ensures r <= path.len(), path@.subrange(r as int, path.len() as int) == rest_spec(path@, prefix@),
+))]
+pub fn strip_at(path: &[u8], prefix: &[u8]) -> usize {
+    if prefix.len() == 1 && prefix[0] == b'/' {
+        if path.len() == 1 && path[0] == b'/' {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(path@.subrange(1, 1) =~= Seq::<u8>::empty()); }
+            return path.len();
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(path@.subrange(0, path.len() as int) =~= path@);
+            if is_root(path@) { assert(path.len() == 1 && path[0] == 0x2f); }
+        }
+        return 0;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { if is_root(prefix@) { assert(prefix.len() == 1 && prefix[0] == 0x2f); } }
+    prefix.len()
+}
+
+/// How `mounts::join_under(base, rest)` builds its result.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Join {
+    /// `base` alone (`rest` is empty).
+    Base,
+    /// `rest` alone (`base` is `/`).
+    Rest,
+    /// `base` followed by `rest`.
+    Concat,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn join_of(k: Join, base: Seq<u8>, rest: Seq<u8>) -> Seq<u8> {
+    match k {
+        Join::Base => base,
+        Join::Rest => rest,
+        Join::Concat => base + rest,
+    }
+}
+} // verus!
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(k =>
+    ensures join_of(k, base@, rest@) == join_spec(base@, rest@),
+))]
+pub fn join_kind(base: &[u8], rest: &[u8]) -> Join {
+    if rest.len() == 0 {
+        return Join::Base;
+    }
+    if base.len() == 1 && base[0] == b'/' {
+        return Join::Rest;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { if is_root(base@) { assert(base.len() == 1 && base[0] == 0x2f); } }
+    Join::Concat
+}
