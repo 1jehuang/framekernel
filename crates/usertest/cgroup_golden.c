@@ -113,6 +113,71 @@ static int tlb_case(int prot) {
     return atomic_load(&tfault) ? 0 : 6;
 }
 
+/* Lease teardown (THREAD-SMP step 4): a process whose sibling thread
+ * spins in Ring 3 (leased to another CPU) is SIGKILLed, exits, or execs.
+ * The kernel must take the lease back before freeing the address space.
+ * `how`: 0 SIGKILL while main spins, 1 SIGKILL while main is blocked,
+ * 2 exit_group, 3 execve. Returns 0 if the child ended as expected. */
+static int lt_ready[2], lt_go[2]; /* spinner -> kid, kid -> parent */
+static char *lt_self;
+static void *lt_spin(void *x) {
+    (void)x;
+    char c = 1;
+    if (write(lt_ready[1], &c, 1) != 1) _exit(9);
+    for (;;) atomic_fetch_add(&tspins, 1);
+    return NULL;
+}
+static int lease_teardown_case(int how) {
+    if (pipe(lt_ready) || pipe(lt_go)) return 1;
+    pid_t kid = fork();
+    if (kid < 0) return 2;
+    if (kid == 0) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, lt_spin, NULL)) _exit(8);
+        char c;
+        if (read(lt_ready[0], &c, 1) != 1) _exit(7);
+        /* Let the spinner get leased and run a few ticks. */
+        struct timespec until;
+        clock_gettime(CLOCK_MONOTONIC, &until);
+        until.tv_nsec += 20 * 1000000;
+        if (until.tv_nsec >= 1000000000) {
+            until.tv_sec++;
+            until.tv_nsec -= 1000000000;
+        }
+        for (;;) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (now.tv_sec > until.tv_sec ||
+                (now.tv_sec == until.tv_sec && now.tv_nsec >= until.tv_nsec))
+                break;
+        }
+        if (write(lt_go[1], &c, 1) != 1) _exit(6);
+        if (how == 2) _exit(42);
+        if (how == 3) {
+            char *av[] = {lt_self, "--exit42", NULL};
+            execv(lt_self, av);
+            _exit(5);
+        }
+        if (how == 1) pause();
+        for (;;) atomic_fetch_add(&tspins, 1);
+    }
+    char c;
+    /* Spinner started and main's spin window passed. */
+    if (read(lt_go[0], &c, 1) != 1) return 3;
+    if (how <= 1) {
+        usleep(5000);
+        if (kill(kid, SIGKILL)) return 4;
+    }
+    int st;
+    if (waitpid(kid, &st, 0) != kid) return 5;
+    close(lt_ready[0]);
+    close(lt_ready[1]);
+    close(lt_go[0]);
+    close(lt_go[1]);
+    if (how <= 1) return WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL ? 0 : 6;
+    return WIFEXITED(st) && WEXITSTATUS(st) == 42 ? 0 : 7;
+}
+
 static const char *GOLDEN[] = {"usage_usec", "user_usec", "system_usec",
                                "nice_usec", "core_sched.force_idle_usec",
                                "nr_periods", "nr_throttled", "throttled_usec",
@@ -176,6 +241,20 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--require") == 0) require = 1;
         /* THREAD-SMP gate: two busy threads overlap (wall ~ CPU / 2). */
         if (strcmp(argv[i], "--require-parallel") == 0) parallel = 1;
+        /* execve target of lease_teardown_case. */
+        if (strcmp(argv[i], "--exit42") == 0) return 42;
+        if (strcmp(argv[i], "--lease-teardown") == 0) {
+            lt_self = argv[0];
+            for (int how = 0; how < 4; how++) {
+                printf("cgroup_golden: lease teardown case %d\n", how);
+                fflush(stdout);
+                int r = lease_teardown_case(how);
+                printf("cgroup_golden: lease teardown case %d -> %d\n", how, r);
+                fflush(stdout);
+                CHECK(31 + how, r == 0);
+            }
+            return 0;
+        }
     }
     char cg[512] = {0};
     int fd = open("/proc/self/cgroup", O_RDONLY);

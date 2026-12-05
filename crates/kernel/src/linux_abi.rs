@@ -6730,6 +6730,15 @@ pub(crate) fn thread_lease_miss() -> [u64; 16] {
     r
 }
 
+/// THREAD-SMP step 4 gate: Ring 0 delay (ns) a leasing CPU spins before
+/// handing a lease back, and leases reclaimed by teardown/freeze so far.
+pub(crate) fn thread_lease_set_merge_delay(ns: u64) {
+    tasks::lease::MERGE_DELAY_NS.store(ns, core::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn thread_lease_reclaimed() -> u64 {
+    tasks::lease::RECLAIMED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Thread leases taken and merged back by an unresolved fault so far.
 pub(crate) fn thread_lease_counts() -> (u64, u64, u64) {
     use core::sync::atomic::Ordering::Relaxed;

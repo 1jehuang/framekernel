@@ -121,14 +121,44 @@ and each one stays green on its own:
    Ring 3), so the test would hang. `CLOCK_THREAD_CPUTIME_ID` still reads the
    process clock: per-thread time is not yet tracked for owner-run threads.
    Gate: `scripts/run-qemu-smp4-leases.sh` (cgroup_golden CHECK 28, measured
-   2-thread busy=156 ms over wall=78 ms on -smp 4). Known open: the full
-   rustc-smp4 workload under leases fails in the offline Cargo fixture
-   (build script; repeated fault merges then an instruction-fetch fault),
-   which is the step 4 teardown hazard (exec/exit while a lease runs) or a
-   fault-merge bug. Do not enable leases by default before that passes.
-4. Lease teardown. exit_group, execve, kill and mm teardown mark the process
-   doomed, IPI the leasing CPUs, and wait until no entry is leased before
-   unmapping. Freeze counts leased tids.
+   2-thread busy=156 ms over wall=78 ms on -smp 4).
+4. Done (lease teardown). `lease::reclaim(sched, pml4, pid)` runs with
+   `SCHED` held (and possibly the owner's dock) before every free of an
+   address space: `exit_process` (all exits and kills of a running
+   process, including session teardown), `teardown_space` (kill of a parked
+   process, reaped survivors) and `exec_replace` (de_thread). It sets `WANT`
+   and `RECALL` on each CPU whose `HELD` is that `(pml4, pid)` and sends a
+   resched IPI. The leasing CPU, at its next kernel entry, deposits its
+   image in a per-CPU `SLOT` without taking any lock, and `reclaim` waits
+   until `HELD` clears. `HELD` is cleared only in `ap_dispatch` after the
+   CPU is back on the kernel root. `take` sets `HELD` under the owner's
+   dock, after its `SCHED` section, so a reclaimer never waits on a CPU
+   that is blocked on `SCHED`. Exit, exec and kill drop the images (the
+   threads die with the process). Freeze (`live_snapshot::freeze`)
+   reclaims the leases of the frozen process and every tree member and
+   puts the images back into `runnable`, so the snapshot holds every
+   thread. Lease-side paths that could meet a waiting reclaimer use only
+   `try_lock`, including the in-place `CLOCK_*_CPUTIME_ID` read.
+   Three scheduling fixes were needed for the gate:
+   - The owner tick rotates to a sibling handed back at an unexecuted
+     syscall (`rotate_to_rewound`). Without that, a Ring 3 hog on the owner
+     starves it forever, since a rewound thread cannot be leased again.
+   - The owner tick also nudges an idle AP. Before, only owner syscalls did,
+     so a hog's siblings were never leased.
+   - `drain_pipe_wakes` also wakes `IO` when a pipe changed. A blocking pipe
+     `read` waits on `IO`, which otherwise only a task switch wakes. A writer
+     that then spins in Ring 3 left its reader blocked forever.
+   Gate: cgroup_golden `--lease-teardown` (CHECK 31-34). A sibling spins
+   leased while its process is SIGKILLed with the owner spinning, SIGKILLed
+   while parked in `pause`, exits, or execs. A 2 ms Ring 0 delay
+   (`MERGE_DELAY_NS`) before every hand-back keeps the leasing CPU on the
+   root while the teardown starts. Measured: all 4 cases pass and
+   reclaimed=4.
+   Known open: the full rustc-smp4 workload under leases still fails in the
+   offline Cargo fixture. It loops on a user write fault (`err=0x6`, the same
+   rip and address each time, SIGSEGV), so the remaining cause is in fault
+   merging, not teardown. Leases stay off by default until that passes.
+   `CLOCK_THREAD_CPUTIME_ID` still reads the process clock.
 5. Satellite syscalls and faults in place: the satellite attaches to the
    process's shared dock (step 2) and runs `handle_syscall` / `resolve_fault`
    under its lock. This replaces merge-and-reissue for hot calls (futex,

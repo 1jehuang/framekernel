@@ -762,6 +762,8 @@ pub fn ap_dispatch() {
                     if k != 0 && paging::active_pml4() != k {
                         paging::switch_pml4(k);
                     }
+                    // Off the leased root: a `reclaim` may free it now.
+                    lease::left(cpu);
                     continue;
                 }
                 hal::trap::set_ap_preempt_tick(AP_TICK, false);
@@ -863,8 +865,16 @@ fn note_oversleep(s: &Sched, halt: u64, now: u64) {
 
 /// Turn this CPU's queued pipe readiness changes into keyed wakes.
 fn drain_pipe_wakes(s: &mut Sched) {
-    for k in super::pipe_wake::take() {
+    let keys = super::pipe_wake::take();
+    for &k in &keys {
         s.rq.wake(WaitOn::PipeReadable(k));
+    }
+    if !keys.is_empty() {
+        // Blocking `read`/`write` still wait on the global `IO` key, which
+        // otherwise only a task switch wakes: a writer that then spins in
+        // Ring 3 (a leased sibling, or any hog with no runnable rival)
+        // would leave its reader blocked forever.
+        s.rq.wake(IO);
     }
 }
 
@@ -1057,7 +1067,28 @@ fn rotate_thread(regs: UserRegs) -> Option<SyscallAction> {
 fn rotate_thread_body(regs: UserRegs) -> Option<SyscallAction> {
     let mut g = cur_proc().lock();
     let proc = g.as_mut()?;
-    let next = proc.runnable.pop_front()?;
+    swap_thread(proc, 0, regs).map(SyscallAction::SwitchThread)
+}
+
+/// Owner tick with leases on: a sibling handed back at an unexecuted
+/// syscall waits for this CPU, which may run a Ring 3 hog that never
+/// enters the kernel. Rotate to it so the call runs (no in-process tick
+/// rotation exists otherwise; leases cannot take a rewound thread).
+fn rotate_to_rewound(regs: &UserRegs) -> Option<(UserRegs, u64)> {
+    if !lease::ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut g = cur_proc().try_lock()?;
+    let proc = g.as_mut()?;
+    let i = lease::waiting_rewound(proc)?;
+    let pml4 = proc.task.pml4;
+    swap_thread(proc, i, *regs).map(|r| (r, pml4))
+}
+
+/// Park the active thread (`regs`) at the back of `runnable` and make
+/// `runnable[i]` active; returns its image.
+fn swap_thread(proc: &mut ProcessContext, i: usize, regs: UserRegs) -> Option<UserRegs> {
+    let next = proc.runnable.remove(i)?;
     proc.runnable.push_back(SavedThread {
         tid: proc.active_tid,
         sig_blocked: proc.sig_blocked,
@@ -1080,7 +1111,7 @@ fn rotate_thread_body(regs: UserRegs) -> Option<SyscallAction> {
     } else {
         0
     };
-    Some(SyscallAction::SwitchThread(next.regs))
+    Some(next.regs)
 }
 
 /// `sched_yield` with no sibling thread: let another process run.
@@ -1316,6 +1347,14 @@ pub fn preempt_hook(regs: &UserRegs) -> Option<(UserRegs, u64)> {
     hal::ipi_quota::pay_debt();
     if let Some(r) = lease::tick(regs) {
         return r;
+    }
+    if let Some(r) = rotate_to_rewound(regs) {
+        return Some(r);
+    }
+    if lease::ENABLED.load(Ordering::Relaxed) {
+        // A Ring 3 hog never enters a syscall, where `nudge` runs: kick an
+        // idle AP from the tick so its runnable siblings get leased.
+        lease::nudge(hal::percpu::cpu_id());
     }
     {
         let cpu = hal::percpu::cpu_id();
@@ -1593,6 +1632,10 @@ pub(super) fn exec_replace(
     release_vfork(&mut s, &mut old);
     // A CLONE_VM sharer gets a fresh mm on exec; the old one stays for the rest.
     mm_put(&mut s.mm_share, &mut old.task);
+    // execve kills the other threads (de_thread): leased ones leave the
+    // old root before it is freed (THREAD-SMP step 4).
+    drop(lease::reclaim(&mut s, old.task.pml4, old.pid));
+    old.leased.clear();
     if old.task.owns_pml4 {
         paging::switch_pml4(old.task.pml4);
         if let Some(l) = old.task.loaded.take() {
@@ -1633,11 +1676,14 @@ pub(super) fn exec_replace(
 }
 
 /// Release a dead task's address space. `active` must be its PML4.
-fn teardown_space(mm: &mut BTreeMap<u64, MmShare>, task: &mut TaskMeta, resume_pml4: u64) {
-    if mm_put(mm, task) {
+fn teardown_space(s: &mut Sched, pid: i64, task: &mut TaskMeta, resume_pml4: u64) {
+    if mm_put(&mut s.mm_share, task) {
         paging::switch_pml4(resume_pml4);
         return;
     }
+    // THREAD-SMP step 4: no CPU may still run a leased thread on the root
+    // freed below. Its threads die with the process.
+    drop(lease::reclaim(s, task.pml4, pid));
     if let Some(l) = task.loaded.take() {
         // A private PML4 is destroyed below, which frees every leaf (owned
         // frames and shared-cache references) in one table walk with one
@@ -1701,6 +1747,10 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     let Some(cur) = g.as_mut() else {
         return SyscallAction::Exit(status);
     };
+    // Its leased threads stop before anything is torn down (THREAD-SMP
+    // step 4); they die with the process.
+    drop(lease::reclaim(&mut s, cur.task.pml4, cur.pid));
+    cur.leased.clear();
     // Stores through shared file mappings reach the file at exit (Linux
     // writes back the page cache; here the frames die with the last VMA).
     cur.writeback_shared_files(0, u64::MAX);
@@ -1775,12 +1825,12 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
             // Resume on `base`: `destroy_user_pml4` refuses the active root,
             // so resuming on the task's own PML4 leaked every survivor's
             // address space (and its shared-frame references).
-            teardown_space(&mut s.mm_share, &mut p.proc.task, base);
+            teardown_space(&mut s, p.proc.pid, &mut p.proc.task, base);
         }
         if cur.task.owns_pml4 {
             // The root exec'd into its own PML4; hand the caller its own back.
             paging::switch_pml4(cur.task.pml4);
-            teardown_space(&mut s.mm_share, &mut cur.task, base);
+            teardown_space(&mut s, cur.pid, &mut cur.task, base);
             cur.task.owns_pml4 = false;
         }
         cur.task.pml4 = 0;
@@ -1864,12 +1914,12 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     let Some(next) = pick(&mut s) else {
         // AP with nothing to run: idle in the session's base space.
         let base = s.base;
-        teardown_space(&mut s.mm_share, &mut dead.task, base);
+        teardown_space(&mut s, dead.pid, &mut dead.task, base);
         return SyscallAction::Exit(AP_IDLE_EXIT);
     };
     let n = s.parked.remove(&next).expect("runnable task is parked");
     let pml4 = n.proc.task.pml4;
-    teardown_space(&mut s.mm_share, &mut dead.task, pml4);
+    teardown_space(&mut s, dead.pid, &mut dead.task, pml4);
     s.switches += 1;
     on_cpu(&mut s, &n.proc);
     *g = Some(n.proc);
@@ -2072,7 +2122,7 @@ fn kill_parked(s: &mut Sched, pid: i64, sig: u64, killer: Option<(i64, u64, bool
     let active = paging::active_pml4();
     if p.proc.task.pml4 != active {
         paging::switch_pml4(p.proc.task.pml4);
-        teardown_space(&mut s.mm_share, &mut p.proc.task, active);
+        teardown_space(s, p.proc.pid, &mut p.proc.task, active);
     } else {
         // Killed by a CLONE_VM sibling running in this very space.
         mm_put(&mut s.mm_share, &mut p.proc.task);

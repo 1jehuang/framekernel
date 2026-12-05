@@ -312,6 +312,19 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
         }
         order = pids.split_off(1);
     }
+    // Leased threads run on other CPUs: take them back so the snapshot
+    // holds every thread (THREAD-SMP step 4).
+    let hs = lease::reclaim(&mut s, cur.task.pml4, cur.pid);
+    lease::restore(cur, hs);
+    for pid in order.iter().copied() {
+        let Some(pml4) = s.parked.get(&pid).map(|p| p.proc.task.pml4) else {
+            continue;
+        };
+        let hs = lease::reclaim(&mut s, pml4, pid);
+        if let Some(p) = s.parked.get_mut(&pid) {
+            lease::restore(&mut p.proc, hs);
+        }
+    }
     // MAP_SHARED memory: file pages are written back into the frozen files
     // (`vfs.snapshot`); anonymous objects are snapshotted copy-on-write
     // after every live mapping of them is write-protected (here, before the

@@ -13,4 +13,7 @@ if [[ -z "$taken" || "$taken" -eq 0 ]]; then
   exit 1
 fi
 grep -Fq 'cgroup cpu acceptance:' "$LOG" || { echo "FAIL: cgroup golden" >&2; exit 1; }
+# Step 4: kill/exit/exec while a sibling runs leased (reclaim waits).
+grep -Fq 'thread lease teardown: kill/exit/exec during lease status=0' "$LOG" ||
+  { echo "FAIL: lease teardown" >&2; exit 1; }
 echo "PASS: thread leases under -smp 4: $line"

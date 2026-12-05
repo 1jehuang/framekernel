@@ -40,8 +40,8 @@ pub mod reclock;
 pub mod rng;
 pub mod runq;
 pub mod sched;
-pub mod shm_cover;
 mod scripted;
+pub mod shm_cover;
 pub mod shm_dirty;
 pub mod sidedoor;
 pub mod sidedoor_hal;
@@ -2422,6 +2422,28 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         );
                     }
                     assert_eq!(status, 0, "cgroup v2 cpu golden acceptance failed");
+                    if parallel {
+                        // THREAD-SMP step 4: SIGKILL (running and blocked
+                        // owner), exit_group and execve while a sibling
+                        // runs leased. A 2 ms Ring 0 delay before each
+                        // hand-back keeps the leasing CPU on the root while
+                        // the teardown starts, so it must really wait.
+                        linux_abi::thread_lease_set_merge_delay(2_000_000);
+                        let r0 = linux_abi::thread_lease_reclaimed();
+                        let (_, status) = run_build_fixture(
+                            cproc.vfs.fork(),
+                            117,
+                            "/bin/cgroup_golden",
+                            &["/bin/cgroup_golden", "--lease-teardown"],
+                        );
+                        linux_abi::thread_lease_set_merge_delay(0);
+                        let reclaimed = linux_abi::thread_lease_reclaimed() - r0;
+                        kprintln!(
+                            "[rust-kernel] thread lease teardown: kill/exit/exec during lease status={status} reclaimed={reclaimed}"
+                        );
+                        assert_eq!(status, 0, "lease teardown cases failed");
+                        assert!(reclaimed >= 4, "lease teardown: leases were not reclaimed");
+                    }
                     kprintln!(
                         "[rust-kernel] cgroup cpu acceptance: cpu.stat billed busy/not idle, cpu.weight, cgroup.procs/threads"
                     );
