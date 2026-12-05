@@ -186,7 +186,7 @@ impl ProcessContext {
         let link = Link::new(alloc::sync::Weak::new());
         link.lock().kobj = Some(kobj);
         let sock = LocalSocket {
-            inbox: Arc::new(SpinLock::new(VecDeque::new())),
+            inbox: Arc::new(pipe_wake::PipeCell::new(VecDeque::new())),
             link,
             stream: kind == 1,
             nonblocking: Arc::new(AtomicBool::new(ty & SOCK_NONBLOCK != 0)),
@@ -445,7 +445,7 @@ impl ProcessContext {
                 let server_meta = UnixMeta::new(m.ty);
                 *server_meta.name.lock() = Some(name.clone());
                 *server_meta.peer_name.lock() = m.name.lock().clone();
-                let server_inbox: Arc<Inbox> = Arc::new(SpinLock::new(VecDeque::new()));
+                let server_inbox: Arc<Inbox> = Arc::new(pipe_wake::PipeCell::new(VecDeque::new()));
                 let (mut client_link, mut server_link) =
                     Link::pair_raw(Arc::downgrade(&server_inbox), Arc::downgrade(&sock.inbox));
                 // Every descriptor copy shares `link`, so all of them connect.
@@ -526,7 +526,10 @@ impl ProcessContext {
         }
         let tmp = LocalSocket {
             link: Link::new(inbox),
-            ..sock
+            inbox: sock.inbox.clone(),
+            stream: sock.stream,
+            nonblocking: sock.nonblocking.clone(),
+            unix: sock.unix.clone(),
         };
         tmp.send(&kbuf)
             .map(|n| n as i64)
@@ -553,6 +556,11 @@ impl ProcessContext {
         }
         if how != 0 {
             l.tx_eof.store(true, Ordering::Release);
+        }
+        // Both ends' readiness changed (keyed poll waiters, `pipe_wake`).
+        pipe_wake::note(sock.inbox.key());
+        if let Some(p) = l.peer.upgrade() {
+            pipe_wake::note(p.key());
         }
         0
     }

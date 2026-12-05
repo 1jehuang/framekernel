@@ -309,7 +309,7 @@ struct PipeBuf {
 
 const PACKET_MAX: usize = 4096;
 const PACKET_SLOTS: usize = 16;
-type Inbox = SpinLock<VecDeque<Packet>>;
+type Inbox = pipe_wake::PipeCell<VecDeque<Packet>>;
 
 /// One queued AF_UNIX send: its bytes plus SCM_RIGHTS descriptors in flight.
 /// An in-flight pipe write end counts as a writer (like the `struct file`
@@ -448,6 +448,17 @@ struct LocalSocket {
     /// Name/listener state of a socket from `socket(AF_UNIX)` (None for
     /// socketpair ends).
     unix: Option<Arc<unix_sys::UnixMeta>>,
+}
+
+/// A closed end changes both ends' readiness (HUP, EPIPE): wake keyed
+/// pollers of its inbox and of the peer's (spurious for dup'd copies).
+impl Drop for LocalSocket {
+    fn drop(&mut self) {
+        pipe_wake::note(self.inbox.key());
+        if let Some(p) = self.link.lock().peer.upgrade() {
+            pipe_wake::note(p.key());
+        }
+    }
 }
 
 impl LocalSocket {
@@ -763,7 +774,7 @@ enum FdEntry {
     PipeWrite(Arc<pipe_wake::PipeCell<PipeBuf>>),
     /// Interest list: (fd, events, user data, last reported edge-triggered bits).
     Epoll(Arc<SpinLock<Vec<EpollItem>>>),
-    EventFd(Arc<SpinLock<EventCounter>>),
+    EventFd(Arc<pipe_wake::PipeCell<EventCounter>>),
     /// `signalfd4`: reads dequeue pending signals in the mask.
     SignalFd(Arc<SpinLock<SignalFdState>>),
     /// AF_INET socket (TCP or UDP over [`crate::inet`]).
@@ -1148,6 +1159,19 @@ impl ProcessContext {
             let key = match self.fds.get(fd as usize).and_then(Option::as_ref)? {
                 FdEntry::PipeRead(p) => p.key(),
                 FdEntry::PipeWrite(p) => p.key(),
+                FdEntry::EventFd(e) => e.key(),
+                // socketpair ends: their own inbox (data, EOF) and the
+                // peer's (room, peer gone). Named AF_UNIX sockets also
+                // change on connect/accept: global key.
+                FdEntry::Local(l) if l.unix.is_none() => {
+                    if let Some(p) = l.peer().upgrade() {
+                        let k = crate::runq::WaitOn::PipeReadable(p.key());
+                        if !keys.contains(&k) {
+                            keys.push(k);
+                        }
+                    }
+                    l.inbox.key()
+                }
                 _ => return None,
             };
             let k = crate::runq::WaitOn::PipeReadable(key);
@@ -1283,14 +1307,14 @@ impl ProcessContext {
         let mut pipes: BTreeMap<usize, (Arc<pipe_wake::PipeCell<PipeBuf>>, Arc<()>)> =
             BTreeMap::new();
         let mut boxes: BTreeMap<usize, Arc<Inbox>> = BTreeMap::new();
-        let mut events: BTreeMap<usize, Arc<SpinLock<EventCounter>>> = BTreeMap::new();
+        let mut events: BTreeMap<usize, Arc<pipe_wake::PipeCell<EventCounter>>> = BTreeMap::new();
         let mut epolls = BTreeMap::new();
         let mut files: BTreeMap<usize, FileOff> = BTreeMap::new();
         let copy_inbox = |s: &LocalSocket, boxes: &mut BTreeMap<usize, Arc<Inbox>>| {
             let k = Arc::as_ptr(&s.inbox) as usize;
             boxes
                 .entry(k)
-                .or_insert_with(|| Arc::new(SpinLock::new(s.inbox.lock().clone())))
+                .or_insert_with(|| Arc::new(pipe_wake::PipeCell::new(s.inbox.lock().clone())))
                 .clone()
         };
         for proc in tree.iter_mut() {
@@ -1345,7 +1369,7 @@ impl ProcessContext {
                                 let pk = Arc::as_ptr(&p) as usize;
                                 let pb = boxes
                                     .entry(pk)
-                                    .or_insert_with(|| Arc::new(SpinLock::new(p.lock().clone())))
+                                    .or_insert_with(|| Arc::new(pipe_wake::PipeCell::new(p.lock().clone())))
                                     .clone();
                                 Arc::downgrade(&pb)
                             }
@@ -1375,7 +1399,7 @@ impl ProcessContext {
                             .entry(Arc::as_ptr(&ev) as usize)
                             .or_insert_with(|| {
                                 let e = ev.lock();
-                                Arc::new(SpinLock::new(EventCounter {
+                                Arc::new(pipe_wake::PipeCell::new(EventCounter {
                                     count: e.count,
                                     semaphore: e.semaphore,
                                     nonblocking: e.nonblocking,
@@ -4087,7 +4111,7 @@ impl ProcessContext {
             nonblocking: flags & EFD_NONBLOCK != 0,
             _kobj: kobj,
         };
-        match self.alloc_fd(FdEntry::EventFd(Arc::new(SpinLock::new(ev)))) {
+        match self.alloc_fd(FdEntry::EventFd(Arc::new(pipe_wake::PipeCell::new(ev)))) {
             Ok(fd) => {
                 self.set_cloexec(fd, flags & O_CLOEXEC != 0);
                 fd as i64
@@ -6058,8 +6082,8 @@ impl ProcessContext {
         let ka = KOBJS.charge(1).map_err(|_| -ENFILE)?;
         let kb = KOBJS.charge(1).map_err(|_| -ENFILE)?;
         let nb = || Arc::new(core::sync::atomic::AtomicBool::new(nonblock));
-        let a = Arc::new(SpinLock::new(VecDeque::new()));
-        let b = Arc::new(SpinLock::new(VecDeque::new()));
+        let a = Arc::new(pipe_wake::PipeCell::new(VecDeque::new()));
+        let b = Arc::new(pipe_wake::PipeCell::new(VecDeque::new()));
         let (la, lb) = Link::pair(Arc::downgrade(&b), Arc::downgrade(&a));
         la.lock().kobj = Some(ka);
         lb.lock().kobj = Some(kb);

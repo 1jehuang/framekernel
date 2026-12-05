@@ -1,6 +1,8 @@
 // Linux-exact acceptance for syscalls compiler/build-script toolchains use:
 // fsync family, madvise, getpgid/getsid, time, linkat. Exit 0 on success.
 #define _GNU_SOURCE
+#include <sys/eventfd.h>
+#include <stdint.h>
 #include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1094,6 +1096,69 @@ static int inet_accept(void) {
         if (mode == 3) CHECK(pf[1].revents & POLLIN);
         CHECK(waitpid(w, &status, 0) == w && WIFEXITED(status) && WEXITSTATUS(status) == 0);
         for (int i = 0; i < 2; i++) { close(a[i]); close(b[i]); }
+    }
+
+    /* SMP deadline latency: a 20 ms nanosleep on another CPU while this
+     * task's poll is armed for 2 s must not oversleep to the BSP's later
+     * timer (kick_bsp_for_deadline). */
+    for (int round = 0; round < 3; round++) {
+        int a[2], status;
+        CHECK(pipe(a) == 0);
+        pid_t w = fork();
+        if (w == 0) {
+            struct timespec t0, t1, nap = {0, 20 * 1000 * 1000};
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            nanosleep(&nap, NULL);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+            (void)!write(a[1], "d", 1);
+            _exit(ms < 500 ? 0 : 1);
+        }
+        close(a[1]);
+        struct pollfd pf = {.fd = a[0], .events = POLLIN};
+        CHECK(poll(&pf, 1, 2000) == 1);
+        CHECK(waitpid(w, &status, 0) == w && WIFEXITED(status));
+        if (WEXITSTATUS(status) != 0)
+            fprintf(stderr, "syscall_accept: AP nanosleep overslept (round %d)\n", round);
+        CHECK(WEXITSTATUS(status) == 0);
+        close(a[0]);
+    }
+
+    /* Keyed eventfd wake: poll on an eventfd woken by another process. */
+    {
+        int efd = eventfd(0, 0), status;
+        CHECK(efd >= 0);
+        pid_t w = fork();
+        if (w == 0) {
+            struct timespec nap = {0, 20 * 1000 * 1000};
+            nanosleep(&nap, NULL);
+            uint64_t one = 1;
+            _exit(write(efd, &one, 8) == 8 ? 0 : 1);
+        }
+        struct pollfd pf = {.fd = efd, .events = POLLIN};
+        CHECK(poll(&pf, 1, -1) == 1 && (pf.revents & POLLIN));
+        CHECK(waitpid(w, &status, 0) == w && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        close(efd);
+    }
+
+    /* Keyed socketpair wakes: poll woken by the peer's write, then HUP. */
+    for (int mode = 0; mode < 2; mode++) {
+        int sv[2], status;
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        pid_t w = fork();
+        if (w == 0) {
+            struct timespec nap = {0, 20 * 1000 * 1000};
+            close(sv[0]);
+            nanosleep(&nap, NULL);
+            if (mode == 0) _exit(write(sv[1], "s", 1) == 1 ? 0 : 1);
+            _exit(0);
+        }
+        close(sv[1]);
+        struct pollfd pf = {.fd = sv[0], .events = POLLIN};
+        CHECK(poll(&pf, 1, -1) == 1);
+        CHECK(pf.revents & (mode == 0 ? POLLIN : POLLHUP));
+        CHECK(waitpid(w, &status, 0) == w && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        close(sv[0]);
     }
 
     /* UDP */
