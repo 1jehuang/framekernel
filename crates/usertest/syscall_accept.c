@@ -798,6 +798,26 @@ static int unix_named(void) {
     CHECK(getsockname(s, (struct sockaddr *)&na, &nl) == 0 && strcmp(na.sun_path, a.sun_path) == 0);
     CHECK(waitpid(c, &status, 0) == c && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(read(s, buf, sizeof buf) == 0); /* client gone: EOF */
+    /* Keyed listener wakes: a poll (mode 0) or blocking accept (mode 1)
+     * on the listener, woken by a delayed connect from another process. */
+    for (int mode = 0; mode < 2; mode++) {
+        pid_t k = fork();
+        CHECK(k >= 0);
+        if (k == 0) {
+            struct timespec nap = {0, 20 * 1000 * 1000};
+            nanosleep(&nap, NULL);
+            int cs = socket(AF_UNIX, SOCK_STREAM, 0);
+            _exit(cs >= 0 && connect(cs, (struct sockaddr *)&a, al) == 0 ? 0 : 13);
+        }
+        if (mode == 0) {
+            struct pollfd lp = {.fd = ls, .events = POLLIN};
+            CHECK(poll(&lp, 1, -1) == 1 && (lp.revents & POLLIN));
+        }
+        int ks = accept(ls, NULL, NULL);
+        CHECK(ks >= 0);
+        close(ks);
+        CHECK(waitpid(k, &status, 0) == k && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
     close(s);
     close(ls);
     /* the inode outlives the socket: stat S_IFSOCK, open ENXIO, stale

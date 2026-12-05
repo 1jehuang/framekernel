@@ -38,7 +38,8 @@ const EPROTOTYPE: i64 = 91;
 /// Pending connections of a listening socket: server ends plus the
 /// connecting socket's name.
 pub(super) struct Listener {
-    pending: SpinLock<VecDeque<(LocalSocket, Option<Vec<u8>>)>>,
+    /// Keyed: a connect or accept wakes pollers of the listener.
+    pending: pipe_wake::PipeCell<VecDeque<(LocalSocket, Option<Vec<u8>>)>>,
     backlog: AtomicU64,
 }
 
@@ -118,6 +119,11 @@ impl Drop for UnixMeta {
 impl Listener {
     pub(super) fn has_pending(&self) -> bool {
         !self.pending.lock().is_empty()
+    }
+
+    /// Wait key of the pending-connection queue.
+    pub(super) fn key(&self) -> usize {
+        self.pending.key()
     }
 }
 
@@ -286,7 +292,7 @@ impl ProcessContext {
             return 0;
         }
         let new = Arc::new(Listener {
-            pending: SpinLock::new(VecDeque::new()),
+            pending: pipe_wake::PipeCell::new(VecDeque::new()),
             backlog: AtomicU64::new(backlog),
         });
         *l = Some(new);

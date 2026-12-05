@@ -1199,10 +1199,20 @@ impl ProcessContext {
             FdEntry::PipeRead(p) => add(p.key()),
             FdEntry::PipeWrite(p) => add(p.key()),
             FdEntry::EventFd(e) => add(e.key()),
-            // socketpair ends: their own inbox (data, EOF) and the peer's
-            // (room, peer gone). Named AF_UNIX sockets also change on
-            // connect/accept: global key.
-            FdEntry::Local(l) if l.unix.is_none() => {
+            // A named listener: its pending-connection queue.
+            FdEntry::Local(l) if l.unix.as_ref().and_then(|m| m.listening()).is_some() => {
+                add(l.unix.as_ref()?.listening()?.key());
+            }
+            // An unconnected named stream socket changes on connect: global key.
+            FdEntry::Local(l)
+                if l.unix.as_ref().is_some_and(|m| !m.is_dgram())
+                    && l.peer().strong_count() == 0 =>
+            {
+                return None;
+            }
+            // Connected ends (socketpair or named) and datagram sockets:
+            // their own inbox (data, EOF) and the peer's (room, peer gone).
+            FdEntry::Local(l) => {
                 if let Some(p) = l.peer().upgrade() {
                     add(p.key());
                 }
