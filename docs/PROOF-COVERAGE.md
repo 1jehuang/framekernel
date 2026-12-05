@@ -131,9 +131,9 @@ or covers only part of the code path. **UNPROVED**: tests or audit only.
 
 Shell text contracts above: `python3 scripts/verify-hal-shells.py --mutants` (8 shells, 12 mutants); not yet wired into a gate script.
 
-Count (each module once, recounted 2026-12-04 by eagle against this table
-at origin/main 832aa39; `x8`/`x17` rows count 8 and 17): **PROVED 35 /
-PARTIAL 31 / UNPROVED 1** of 67 rows (+1 PARTIAL: shm writeback no lost write, nautilus) (53% fully proved, 98% with some
+Count (each module once, recounted 2026-12-05 by eagle against this table
+at origin/main 7640f5a; `x8`/`x17` rows count 8 and 17): **PROVED 41 /
+PARTIAL 27 / UNPROVED 1** of 69 rows (+1 PARTIAL: shm writeback no lost write, nautilus) (59% fully proved, 99% with some
 machine proof; quotas and snapshot image import now PROVED, CowVfs vs POSIX model now PROVED via Verus `overlay_step`/`vfs_errno`/`overlay_move`, mount-namespace composition now PROVED via the `NormPath` type invariant). Changes vs the previous 29/32/1 of 62: new rows CAS dedup
 (PROVED, `cas_admit`), CowVfs vs POSIX model (UNPROVED, randomized
 refinement test only), snapshot image import (UNPROVED, fuzzed only),
