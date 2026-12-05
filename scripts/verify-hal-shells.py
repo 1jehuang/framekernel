@@ -169,8 +169,8 @@ def check_pagebuf(s, errs):
     s = non_test(s)
     blocks = unsafe_blocks(s)
     want = [
-        "core::slice::from_raw_parts(crate::phys::ptr::<u8>(self.frame.addr()) as *const u8, LEN)",
-        "core::slice::from_raw_parts_mut(crate::phys::ptr::<u8>(self.frame.addr()), LEN)",
+        "core::slice::from_raw_parts(self.view() as *const u8, LEN)",
+        "core::slice::from_raw_parts_mut(self.view() as *mut u8, LEN)",
     ]
     if blocks != want:
         fail(errs, "pagebuf", f"unsafe blocks differ from the two LEN-bounded frame views: {blocks}")
@@ -178,10 +178,13 @@ def check_pagebuf(s, errs):
         fail(errs, "pagebuf", "LEN must equal the 4 KiB frame size")
     if "frame: crate::mm::PhysFrame" not in s:
         fail(errs, "pagebuf", "backing must be one owned PhysFrame")
+    if "crate::pagebuf_view::view_base(self.frame.addr(), crate::phys::offset())" not in s:
+        fail(errs, "pagebuf", "view must be the Verus-proved pagebuf_view::view_base of the owned frame")
 
 
 E1000_OK = [
-    r"core::ptr::(read|write)_volatile\(crate::phys::ptr::<u32>\(self\.bar0 \+ reg\)(, val)?\)",
+    # MMIO: address only from the Verus-proved ring::reg_addr (checked below).
+    r"core::ptr::(read|write)_volatile\(crate::phys::ptr::<u32>\(addr\)(, val)?\)",
     r"core::ptr::read_volatile\(Self::desc_ptr\(&self\.(rx|tx)_ring, (i|self\.tx_next)\)\)",
     r"core::ptr::write_volatile\(Self::desc_ptr\(&(self|nic)\.(rx|tx)_ring, i\), (d|t|fresh)\)",
     # TX copy: frame.len() <= BUF_SIZE checked at entry; RX copy: len from rx_plan.
@@ -202,8 +205,10 @@ def check_e1000(s, errs):
     if "if frame.is_empty() || frame.len() > BUF_SIZE" not in s:
         fail(errs, "e1000", "transmit must bound frame.len() by BUF_SIZE")
     if not re.search(r"if let Some\(len\) = plan\.copy \{\s*unsafe \{\s*core::ptr::copy_nonoverlapping\(\s*crate::phys::ptr::<u8>\(rb\)", s) \
-            or "ring::rx_plan(res, out.len()," not in s:
+            or not re.search(r"ring::rx_plan\(\s*res,\s*out\.len\(\),", s):
         fail(errs, "e1000", "receive must follow the proved rx_plan")
+    if s.count("let Some(addr) = ring::reg_addr(self.bar0, reg) else {") != 2:
+        fail(errs, "e1000", "rd/wr MMIO address must come from the proved ring::reg_addr")
     if "!hypervisor_present()" not in s:
         fail(errs, "e1000", "driver must refuse bare metal")
 
@@ -245,6 +250,8 @@ MUTANTS = [
     ("pagebuf.rs", "const LEN: usize = PAGE_SIZE as usize;", "const LEN: usize = 2 * PAGE_SIZE as usize;", "pagebuf: view past the frame"),
     ("e1000.rs", "ring.addr() + self::ring::desc_offset(i)", "ring.addr() + (i * 16) as u64", "e1000: unreduced descriptor index"),
     ("e1000.rs", "if let Some(len) = plan.copy {\n                // SAFETY", "if let Some(len) = Some(out.len()) {\n                // SAFETY", "e1000: RX copy length not from rx_plan"),
+    ("e1000.rs", "fn wr(&self, reg: u64, val: u32) {\n        let Some(addr) = ring::reg_addr(self.bar0, reg) else {\n            return;\n        };", "fn wr(&self, reg: u64, val: u32) {\n        let addr = self.bar0 + reg;", "e1000: MMIO write address not from reg_addr"),
+    ("pagebuf.rs", "crate::pagebuf_view::view_base(self.frame.addr(), crate::phys::offset())", "crate::pagebuf_view::view_base(self.frame.addr() + 4096, crate::phys::offset())", "pagebuf: view of another frame"),
     ("boot.rs", "if !cas(Op::SetClaim, Ordering::Acquire)", "if false", "boot: key written without claim"),
 ]
 
