@@ -63,6 +63,9 @@ done
 # release PDB (`scripts/check-zero-cost-hal.py --build`).
 if [ -z "$sha" ] && [ -f scripts/check-zero-cost-hal.py ]; then python3 scripts/check-zero-cost-hal.py || { echo "safe-push: zero-cost HAL gate failed (scripts/check-zero-cost-hal.py)"; exit 1; }; fi
 if [ -z "$sha" ] && [ -f scripts/check-hal-cost-complete.py ]; then python3 scripts/check-hal-cost-complete.py || { echo "safe-push: HAL cost-completeness gate failed (docs/hal-cost-manifest.txt)"; exit 1; }; fi
+# Light source gates (seconds): hal shells, double-zero, frame mints, secret flow,
+# pid reach, ring3, syscall-panic ratchet (blocking only for the pushed paths).
+if [ -z "$sha" ] && [ -f scripts/light-gates.sh ]; then bash scripts/light-gates.sh "${paths[@]}" || { echo "safe-push: light gates failed (scripts/light-gates.sh)"; exit 1; }; fi
 if [ -n "$sha" ]; then
   [ -z "$msg$since" ] && [ ${#paths[@]} -eq 0 ] || { echo "--sha takes no -m/--since/paths" >&2; exit 2; }
   cd "$(git rev-parse --show-toplevel)"
