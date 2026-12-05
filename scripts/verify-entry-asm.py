@@ -437,7 +437,9 @@ class Checker:
             return st.r[op]
         if op in R32:
             v = st.r[R32[op]]
-            return v if isinstance(v, int) else ("lo32", v)
+            # A 32-bit register operand is the low half (found by
+            # check-entry-semantics.py: `test eax,eax` on rax = 1<<32 is zero).
+            return v & 0xFFFFFFFF if isinstance(v, int) else ("lo32", v)
         if re.fullmatch(r"-?0x[0-9a-f]+|-?\d+", op):
             return int(op, 0) & MASK
         if "PTR" in op or "[" in op or "gs:" in op:
@@ -532,7 +534,9 @@ class Checker:
                     s.setreg(st, args[0], a[1] if a[0] == "G" else P(a[0], a[1]))
                 elif mn == "xor" and args[0] == args[1]:
                     s.setreg(st, args[0], 0)
+                    st.flags = None
                 elif mn in ("and", "sub", "add") and args[0] == "rsp":
+                    st.flags = None
                     rsp, k = st.r["rsp"], int(args[1], 0)
                     if mn == "sub":
                         st.r["rsp"] = P(rsp[1], rsp[2] - k)
@@ -563,6 +567,7 @@ class Checker:
                     else:
                         r = ("op", mn, a, b)
                     s.setreg(st, args[0], r)
+                    st.flags = None  # result flags are not modelled
                 elif mn == "rdmsr":
                     if st.r["rcx"] != 0xC0000101:
                         raise Fail(f"rdmsr of unexpected MSR {st.r['rcx']!r}")
@@ -642,10 +647,12 @@ class Checker:
                         st.fxrestored = True
                 elif mn == "lock" and ops.startswith("inc"):
                     a = addr_of(st, ops.split(None, 1)[1])
+                    st.flags = None
                     if a[0] != "G":
                         raise Fail("lock inc on non-global")
                 elif mn == "call":
                     st.pc = pc
+                    st.flags = None  # SysV: callees clobber RFLAGS status bits
                     last = nxt >= len(s.insns) or s.insns[nxt][1].startswith("ud2")
                     s.do_call(st, last)
                     if last:
@@ -670,6 +677,8 @@ class Checker:
             raise Fail(f"{mn} RFBM edx:eax = {edx!r}:{eax!r}, not XCR0_MANAGED 0:0x7")
 
     def decide(s, st, mn):
+        if st.flags is None:
+            raise Fail(f"`{mn}` on flags the model does not track (written by arithmetic/call or never set)")
         kind, a, b = st.flags
         if isinstance(a, int) and isinstance(b, int):
             z = (a & b if kind == "test" else a - b) & MASK == 0
@@ -1193,10 +1202,13 @@ def main():
     d = d[: d.index("\n    }\n")]
     need(re.search(r"\breturn\b", d) is None and d.count("plan_sysret(") == 1,
          "dispatch_syscall has a return path that bypasses plan_sysret")
-    need(re.search(r"pub const XCR0_MANAGED: u64 = 0b111;", src("crates/hal/src/xstate.rs")),
+    need(re.search(r"pub const XCR0_MANAGED: u64 = 0b111;", src("crates/hal/src/xstate_plan.rs")),
          "XSAVE area bound assumes XCR0_MANAGED = x87|SSE|AVX")
-    ga = re.findall(r"type_attr: (0x[0-9A-Fa-f]+)", TRAP_RS)
-    need(ga and all(int(g, 16) == 0x8E for g in ga),
+    # Gate type attributes: literal hex, or `plan::GATE_TYPE_ATTR` (trap_plan.rs).
+    gp = re.search(r"pub const GATE_TYPE_ATTR: u8 = (0x[0-9A-Fa-f]+);", src("crates/hal/src/trap_plan.rs"))
+    ga = [g if g.startswith("0x") else (gp.group(1) if gp else "unresolved")
+          for g in re.findall(r"type_attr: (0x[0-9A-Fa-f]+|plan::GATE_TYPE_ATTR)", TRAP_RS)]
+    need(ga and all(g.startswith("0x") and int(g, 16) == 0x8E for g in ga),
          f"IDT gate types {ga}: the IF=0 entry axiom needs interrupt gates (0x8E) only")
     fns = load_functions(efi, pdb)
     smap = None
