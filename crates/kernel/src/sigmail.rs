@@ -10,6 +10,28 @@
 //! Invariant: [`PENDING`] equals the number of pids with queued signal bits
 //! plus the number of queued unparks, so a zero hint never hides mail
 //! that was posted before the hint was read.
+//!
+//! Verus (`crates/kernel/verus/sigmail.rs`, this exact file), VerusSync
+//! [`sigmail_sm`] for any number of pids, senders and takes, one
+//! transition per production step in code order (`post_signal`: bump then
+//! insert, `post_unpark`: push then bump, `take`: remove then decrement,
+//! `clear`: empty then store 0), any lock-free hint read in between:
+//! * `counted`: `PENDING` equals the queued items, off by the lock
+//!   holder's one in-flight step; the `hint` property: a zero `PENDING`
+//!   means nothing is queued except a `post_unpark` that has not returned.
+//! * `sig_exact` (C12, no lost or duplicated signal): a pid's entry is
+//!   exactly the signals sent to it since its last take, so each send is
+//!   delivered by exactly one take (`lemma_no_lost_signal`).
+//! * `unp_exact`: every unpark posted is queued or delivered, never both.
+//!
+//! Trusted: the steps run under the scheduler lock (one in flight), and
+//! the BTreeMap/Vec code matches its transition (also Kani-checked:
+//! `prove_take_only_own_mail`; Shuttle: `modelcheck/src/kernel_sigmail.rs`).
+
+#[cfg(verus_keep_ghost)]
+use verus_state_machines_macros::tokenized_state_machine;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -21,6 +43,7 @@ pub static PENDING: AtomicU64 = AtomicU64::new(0);
 /// Lock-free hint: false only if no mail was queued when it was read.
 #[inline]
 pub fn may_have_mail() -> bool {
+    // x86: plain MOV (TSO); Acquire pairs with the posts' locked RMWs.
     PENDING.load(Ordering::Acquire) != 0
 }
 
@@ -50,6 +73,7 @@ impl SigMail {
     pub fn clear(&mut self) {
         self.sig.clear();
         self.unpark.clear();
+        // x86: plain MOV (TSO), under the scheduler lock.
         PENDING.store(0, Ordering::Release);
     }
 
@@ -57,6 +81,8 @@ impl SigMail {
     /// signals).
     pub fn post_signal(&mut self, pid: i64, bit: u64) {
         let e = self.sig.entry(pid).or_insert_with(|| {
+            // x86: LOCK XADD (full barrier), under the scheduler lock.
+            // x86: LOCK XADD (full barrier), after the push (sigmail_sm order).
             PENDING.fetch_add(1, Ordering::AcqRel);
             0
         });
@@ -66,6 +92,7 @@ impl SigMail {
     /// Queue a cross-process `FUTEX_WAKE` of thread `tid` parked on `uaddr`.
     pub fn post_unpark(&mut self, pid: i64, tid: u64, uaddr: u64) {
         self.unpark.push((pid, tid, uaddr));
+        // x86: LOCK XADD (full barrier), after the push (sigmail_sm order).
         PENDING.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -80,10 +107,12 @@ impl SigMail {
                 continue;
             }
             self.unpark.swap_remove(i);
+            // x86: LOCK XADD (full barrier), after the removal.
             PENDING.fetch_sub(1, Ordering::AcqRel);
             m.unpark.push((tid, uaddr));
         }
         if let Some(bits) = self.sig.remove(&pid) {
+            // x86: LOCK XADD (full barrier), after the removal.
             PENDING.fetch_sub(1, Ordering::AcqRel);
             m.sigs = bits;
         }
@@ -101,6 +130,350 @@ impl Default for SigMail {
         Self::new()
     }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Signal numbers sent to a pid at history positions `from..` (ghost).
+pub open spec fn since(h: Seq<nat>, from: nat) -> Set<nat> {
+    h.subrange(from as int, h.len() as int).to_set()
+}
+
+pub open spec fn hist(m: Map<int, Seq<nat>>, p: int) -> Seq<nat> {
+    if m.dom().contains(p) { m[p] } else { Seq::empty() }
+}
+
+pub open spec fn upto(m: Map<int, nat>, p: int) -> nat {
+    if m.dom().contains(p) { m[p] } else { 0 }
+}
+
+pub open spec fn pid_of(s: MailStep) -> int {
+    match s { MailStep::SigBumped { pid } => pid, _ => 0 }
+}
+
+/// `sig_exact` for one pid.
+pub open spec fn sig_ok(sig: Map<int, Set<nat>>, sent: Map<int, Seq<nat>>, taken: Map<int, nat>, p: int) -> bool {
+    &&& upto(taken, p) <= hist(sent, p).len()
+    &&& (sig.dom().contains(p) <==> upto(taken, p) < hist(sent, p).len())
+    &&& (sig.dom().contains(p) ==> sig[p] == since(hist(sent, p), upto(taken, p)))
+}
+
+/// Lock-holder steps of `post_signal` / `post_unpark` / `take` / `clear`
+/// between their map update and their `PENDING` update.
+pub enum MailStep {
+    Idle,
+    /// `post_signal` bumped `PENDING` for a new pid entry, not yet inserted.
+    SigBumped { pid: int },
+    /// `post_unpark` pushed, `PENDING` not yet bumped.
+    UnparkPushed,
+    /// `take` removed one item, `PENDING` not yet decremented.
+    Removed,
+    /// `clear` emptied the maps, `PENDING` not yet stored 0.
+    Cleared,
+}
+
+} // verus!
+
+// VerusSync model of the mailbox under the scheduler lock plus the
+// lock-free `PENDING` hint (`sigmail_sm`). Each production step is one
+// transition, in code order; `step` is the one in-flight step of the lock
+// holder (`Idle` when the lock is free).
+#[cfg(verus_keep_ghost)]
+tokenized_state_machine! { sigmail_sm {
+    fields {
+        /// `PENDING`.
+        #[sharding(variable)]
+        pub pending: nat,
+        /// `SigMail::sig`: pid -> queued signal numbers (coalesced).
+        #[sharding(variable)]
+        pub sig: Map<int, Set<nat>>,
+        /// `SigMail::unpark`: id -> pid (ids are send positions).
+        #[sharding(variable)]
+        pub unp: Map<nat, int>,
+        /// Ghost: every signal sent to each pid this session, in order.
+        #[sharding(variable)]
+        pub sent: Map<int, Seq<nat>>,
+        /// Ghost: per pid, how many of `sent` its takes have delivered.
+        #[sharding(variable)]
+        pub taken: Map<int, nat>,
+        /// Ghost: every unpark posted this session (pid per id).
+        #[sharding(variable)]
+        pub unp_sent: Seq<int>,
+        /// Ghost: unpark ids delivered by a `take`.
+        #[sharding(variable)]
+        pub unp_got: Set<nat>,
+        #[sharding(variable)]
+        pub step: MailStep,
+    }
+
+    /// `PENDING` matches the queued items, off by the lock holder's one
+    /// in-flight step.
+    #[invariant]
+    pub fn counted(&self) -> bool {
+        &&& self.sig.dom().finite()
+        &&& self.unp.dom().finite()
+        &&& match self.step {
+            MailStep::Idle => self.pending == (self.sig.dom().len() + self.unp.dom().len()),
+            MailStep::SigBumped { pid } => self.pending == (self.sig.dom().len() + self.unp.dom().len()) + 1 && !self.sig.dom().contains(pid),
+            MailStep::UnparkPushed => self.pending + 1 == (self.sig.dom().len() + self.unp.dom().len()),
+            MailStep::Removed => self.pending == (self.sig.dom().len() + self.unp.dom().len()) + 1,
+            MailStep::Cleared => (self.sig.dom().len() + self.unp.dom().len()) == 0,
+        }
+    }
+
+    /// Signals: a pid has an entry iff something was sent to it since its
+    /// last take, and the entry is exactly those signals (no loss, no
+    /// duplicate across takes).
+    #[invariant]
+    pub fn sig_exact(&self) -> bool {
+        forall|p: int| #[trigger] sig_ok(self.sig, self.sent, self.taken, p)
+    }
+
+    /// Unparks: every one posted is queued or delivered, never both.
+    #[invariant]
+    pub fn unp_exact(&self) -> bool {
+        &&& forall|i: nat| #[trigger] self.unp.dom().contains(i) ==>
+                i < self.unp_sent.len() && self.unp[i] == self.unp_sent[i as int] && !self.unp_got.contains(i)
+        &&& forall|i: nat| #[trigger] self.unp_got.contains(i) ==> i < self.unp_sent.len()
+        &&& forall|i: nat| i < self.unp_sent.len() ==>
+                (#[trigger] self.unp.dom().contains(i) || self.unp_got.contains(i))
+    }
+
+    init! {
+        initialize() {
+            init pending = 0;
+            init sig = Map::empty();
+            init unp = Map::empty();
+            init sent = Map::empty();
+            init taken = Map::empty();
+            init unp_sent = Seq::empty();
+            init unp_got = Set::empty();
+            init step = MailStep::Idle;
+        }
+    }
+
+    /// Lock-free `may_have_mail` load.
+    property! {
+        hint() {
+            assert(pre.pending == 0 && !(pre.step is UnparkPushed) ==> pre.sig.dom().len() + pre.unp.dom().len() == 0);
+        }
+    }
+
+    /// `post_signal(pid, s)` to a pid with an entry: OR the bit in.
+    transition! {
+        sig_or(pid: int, s: nat) {
+            require pre.step is Idle;
+            require pre.sig.dom().contains(pid);
+            update sig = pre.sig.insert(pid, pre.sig[pid].insert(s));
+            update sent = pre.sent.insert(pid, hist(pre.sent, pid).push(s));
+        }
+    }
+
+    /// `post_signal` to a pid without entry, step 1: `fetch_add` (in
+    /// `or_insert_with`).
+    transition! {
+        sig_bump(pid: int) {
+            require pre.step is Idle;
+            require !pre.sig.dom().contains(pid);
+            update pending = pre.pending + 1;
+            update step = MailStep::SigBumped { pid };
+        }
+    }
+
+    /// MailStep 2: insert the entry and OR the bit in.
+    transition! {
+        sig_insert(s: nat) {
+            require pre.step is SigBumped;
+            let pid = pre.step->SigBumped_pid;
+            update sig = pre.sig.insert(pid, Set::empty().insert(s));
+            update sent = pre.sent.insert(pid, hist(pre.sent, pid).push(s));
+            update step = MailStep::Idle;
+        }
+    }
+
+    /// `post_unpark(pid, ..)` step 1: push.
+    transition! {
+        unp_push(pid: int) {
+            require pre.step is Idle;
+            let id = pre.unp_sent.len();
+            update unp = pre.unp.insert(id, pid);
+            update unp_sent = pre.unp_sent.push(pid);
+            update step = MailStep::UnparkPushed;
+        }
+    }
+
+    /// MailStep 2: `fetch_add`.
+    transition! {
+        unp_bump() {
+            require pre.step is UnparkPushed;
+            update pending = 1 + pre.pending;
+            update step = MailStep::Idle;
+        }
+    }
+
+    /// `take(pid)`: `swap_remove` of one of its unparks.
+    transition! {
+        take_unp(pid: int, id: nat) {
+            require pre.step is Idle;
+            require pre.unp.dom().contains(id) && pre.unp[id] == pid;
+            update unp = pre.unp.remove(id);
+            update unp_got = pre.unp_got.insert(id);
+            update step = MailStep::Removed;
+        }
+    }
+
+    /// `take(pid)`: remove its signal entry (delivered: everything sent
+    /// since its last take).
+    transition! {
+        take_sig(pid: int) {
+            require pre.step is Idle;
+            require pre.sig.dom().contains(pid);
+            update sig = pre.sig.remove(pid);
+            update taken = pre.taken.insert(pid, hist(pre.sent, pid).len());
+            update step = MailStep::Removed;
+        }
+    }
+
+    /// `take`: `fetch_sub` after a removal.
+    transition! {
+        take_dec() {
+            require pre.step is Removed;
+            assert(pre.pending > 0);
+            update pending = (pre.pending - 1) as nat;
+            update step = MailStep::Idle;
+        }
+    }
+
+    /// `clear` step 1: drop all mail (a new session's history starts).
+    transition! {
+        clear_maps() {
+            require pre.step is Idle;
+            update sig = Map::empty();
+            update unp = Map::empty();
+            update sent = Map::empty();
+            update taken = Map::empty();
+            update unp_sent = Seq::empty();
+            update unp_got = Set::empty();
+            update step = MailStep::Cleared;
+        }
+    }
+
+    /// `clear` step 2: `PENDING.store(0)`.
+    transition! {
+        clear_store() {
+            require pre.step is Cleared;
+            update pending = 0;
+            update step = MailStep::Idle;
+        }
+    }
+    #[inductive(initialize)]
+    fn initialize_inductive(post: Self) {}
+
+    #[inductive(sig_or)]
+    fn sig_or_inductive(pre: Self, post: Self, pid: int, s: nat) {
+        assert forall|p: int| #[trigger] sig_ok(post.sig, post.sent, post.taken, p) by {
+            assert(sig_ok(pre.sig, pre.sent, pre.taken, p));
+            if p == pid {
+                let h = hist(pre.sent, p);
+                let f = upto(pre.taken, p) as int;
+                assert(h.push(s).subrange(f, h.len() + 1int) =~= h.subrange(f, h.len() as int).push(s));
+                let a = h.subrange(f, h.len() as int);
+                assert forall|x: nat| a.push(s).contains(x) <==> a.to_set().insert(s).contains(x) by {
+                    if x != s && a.push(s).contains(x) {
+                        let j = choose|j: int| 0 <= j < a.push(s).len() && a.push(s)[j] == x;
+                        assert(a[j] == x);
+                    }
+                    if a.contains(x) {
+                        let j = choose|j: int| 0 <= j < a.len() && a[j] == x;
+                        assert(a.push(s)[j] == x);
+                    }
+                    assert(a.push(s)[a.len() as int] == s);
+                }
+                assert(a.push(s).to_set() =~= a.to_set().insert(s));
+            }
+        }
+    }
+
+    #[inductive(sig_bump)]
+    fn sig_bump_inductive(pre: Self, post: Self, pid: int) {
+        assert forall|p: int| #[trigger] sig_ok(post.sig, post.sent, post.taken, p) by {
+            assert(sig_ok(pre.sig, pre.sent, pre.taken, p));
+        }
+    }
+
+    #[inductive(sig_insert)]
+    fn sig_insert_inductive(pre: Self, post: Self, s: nat) {
+        assert forall|p: int| #[trigger] sig_ok(post.sig, post.sent, post.taken, p) by {
+            assert(sig_ok(pre.sig, pre.sent, pre.taken, p));
+            if p == pid_of(pre.step) {
+                let h = hist(pre.sent, p);
+                let f = upto(pre.taken, p) as int;
+                assert(f == h.len());
+                assert(h.push(s).subrange(f, h.len() + 1int) =~= seq![s]);
+                assert forall|x: nat| seq![s].contains(x) <==> x == s by {
+                    assert(seq![s][0] == s);
+                }
+                assert(seq![s].to_set() =~= Set::empty().insert(s));
+            }
+        }
+    }
+
+    #[inductive(unp_push)]
+    fn unp_push_inductive(pre: Self, post: Self, pid: int) {
+        assert forall|p: int| #[trigger] sig_ok(post.sig, post.sent, post.taken, p) by {
+            assert(sig_ok(pre.sig, pre.sent, pre.taken, p));
+        }
+    }
+
+    #[inductive(unp_bump)]
+    fn unp_bump_inductive(pre: Self, post: Self) {
+        assert forall|p: int| #[trigger] sig_ok(post.sig, post.sent, post.taken, p) by {
+            assert(sig_ok(pre.sig, pre.sent, pre.taken, p));
+        }
+    }
+
+    #[inductive(take_unp)]
+    fn take_unp_inductive(pre: Self, post: Self, pid: int, id: nat) {
+        assert forall|p: int| #[trigger] sig_ok(post.sig, post.sent, post.taken, p) by {
+            assert(sig_ok(pre.sig, pre.sent, pre.taken, p));
+        }
+    }
+
+    #[inductive(take_sig)]
+    fn take_sig_inductive(pre: Self, post: Self, pid: int) {
+        assert forall|p: int| #[trigger] sig_ok(post.sig, post.sent, post.taken, p) by {
+            assert(sig_ok(pre.sig, pre.sent, pre.taken, p));
+            if p == pid {
+            }
+        }
+    }
+
+    #[inductive(take_dec)]
+    fn take_dec_inductive(pre: Self, post: Self) {
+        assert forall|p: int| #[trigger] sig_ok(post.sig, post.sent, post.taken, p) by {
+            assert(sig_ok(pre.sig, pre.sent, pre.taken, p));
+        }
+    }
+
+    #[inductive(clear_maps)]
+    fn clear_maps_inductive(pre: Self, post: Self) {}
+
+    #[inductive(clear_store)]
+    fn clear_store_inductive(pre: Self, post: Self) {}
+
+    /// No lost signal: once the lock is free, every signal sent to `p`
+    /// since its last take is queued for it (so its next take delivers it).
+    pub proof fn lemma_no_lost_signal(s: Self, p: int, i: int)
+        requires s.invariant(), upto(s.taken, p) <= i < hist(s.sent, p).len(),
+        ensures s.sig.dom().contains(p), s.sig[p].contains(hist(s.sent, p)[i]),
+    {
+        assert(sig_ok(s.sig, s.sent, s.taken, p));
+        let f = upto(s.taken, p) as int;
+        let h = hist(s.sent, p);
+        assert(h.subrange(f, h.len() as int)[i - f] == h[i]);
+        assert(since(hist(s.sent, p), upto(s.taken, p)).contains(hist(s.sent, p)[i]));
+    }
+}}
 
 /// Host tests share the global `PENDING` counter; serialize them.
 #[cfg(test)]
