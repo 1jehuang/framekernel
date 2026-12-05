@@ -26,6 +26,13 @@ use core::sync::atomic::{AtomicBool, AtomicUsize};
 pub(crate) static ENABLED: AtomicBool = AtomicBool::new(cfg!(feature = "thread-leases"));
 
 const NCPU: usize = crate::runq::NCPU;
+
+/// Bounds-safe per-CPU / counter slot: `i % N < N`, and every table here
+/// has a nonzero constant length (NCPU, 8), so this never panics.
+#[inline]
+fn at<T, const N: usize>(a: &[T; N], i: usize) -> &T {
+    &a[i % N]
+}
 /// Per CPU: the reclaim handshake (`crate::lease_handshake`, model-checked
 /// by `modelcheck::kernel_lease`): leased pid (0: none), the root this CPU
 /// may still be on and its pid, and the reclaimer's `want` flag.
@@ -68,12 +75,12 @@ pub(crate) static MERGED_FAULT: AtomicU64 = AtomicU64::new(0);
 /// True if CPU `cpu` runs a leased thread.
 #[inline]
 pub(crate) fn active(cpu: usize) -> bool {
-    LEASE[cpu].leased() != 0
+    at(&LEASE, cpu).leased() != 0
 }
 
 /// Ask CPU `cpu` (leasing a thread of the caller's process) to hand it back.
 pub(crate) fn recall(cpu: usize) {
-    RECALL[cpu].store(true, Ordering::Release);
+    at(&RECALL, cpu).store(true, Ordering::Release);
 }
 
 /// `ap_dispatch` found no process for this AP: lease a sibling thread of a
@@ -96,13 +103,13 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
             }
             // The session root runs on the BSP without a `running` entry
             // until it first switches; the dock pid check below confirms.
-            match s.running[c]
+            match at(&s.running, c)
                 .map(|e| e.0)
                 .or(if c == 0 { s.root } else { None })
             {
                 Some(pid) => pid,
                 None => {
-                    MISS[0].fetch_add(1, Ordering::Relaxed);
+                    at(&MISS, 0).fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
             }
@@ -110,12 +117,12 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         // Lock order: dock, then SCHED. `try_lock`: never wait on a CPU
         // that is inside a syscall for this process.
         let Some(mut g) = crate::linux_abi::dock::current(c).try_lock() else {
-            MISS[1].fetch_add(1, Ordering::Relaxed);
+            at(&MISS, 1).fetch_add(1, Ordering::Relaxed);
             continue;
         };
         let Some(p) = g.as_mut() else { continue };
         if p.pid != pid || p.task.pml4 == 0 {
-            MISS[2].fetch_add(1, Ordering::Relaxed);
+            at(&MISS, 2).fetch_add(1, Ordering::Relaxed);
             continue;
         }
         // A thread handed back at an unexecuted syscall waits for its
@@ -125,12 +132,12 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
             .iter()
             .position(|t| !rewound(pid, t.tid, t.regs.rcx));
         let Some(t) = i.and_then(|i| p.runnable.remove(i)) else {
-            MISS[3].fetch_add(1, Ordering::Relaxed);
+            at(&MISS, 3).fetch_add(1, Ordering::Relaxed);
             continue;
         };
         let (tid, regs, pml4) = (t.tid, t.regs, p.task.pml4);
-        MONO_LAG[cpu].store(p.mono_lag, Ordering::Relaxed);
-        OWNER[cpu].store(c, Ordering::Relaxed);
+        at(&MONO_LAG, cpu).store(p.mono_lag, Ordering::Relaxed);
+        at(&OWNER, cpu).store(c, Ordering::Relaxed);
         p.leased.push((cpu, t));
         {
             let mut s = SCHED.lock();
@@ -140,8 +147,8 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         // After the `SCHED` section: a `reclaim` (which holds `SCHED`)
         // never waits on a CPU still blocked on it here. Still under the
         // dock, so the process cannot be torn down before this is visible.
-        TID[cpu].store(tid, Ordering::Relaxed);
-        LEASE[cpu].publish(pid as u64, pml4);
+        at(&TID, cpu).store(tid, Ordering::Relaxed);
+        at(&LEASE, cpu).publish(pid as u64, pml4);
         TAKEN.fetch_add(1, Ordering::Relaxed);
         return Some((regs, pml4));
     }
@@ -158,12 +165,12 @@ fn merge(cpu: usize, regs: UserRegs) -> bool {
 /// so a `reclaim` (which holds `SCHED` and maybe the owner's dock) is
 /// always answered through `SLOT` instead of waiting on those locks.
 fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
-    let pid = LEASE[cpu].leased() as i64;
+    let pid = at(&LEASE, cpu).leased() as i64;
     if pid == 0 {
         return false;
     }
-    let tid = TID[cpu].load(Ordering::Relaxed);
-    RECALL[cpu].store(false, Ordering::Relaxed);
+    let tid = at(&TID, cpu).load(Ordering::Relaxed);
+    at(&RECALL, cpu).store(false, Ordering::Relaxed);
     let delay = MERGE_DELAY_NS.load(Ordering::Relaxed);
     if delay != 0 {
         let until = now_ns().saturating_add(delay);
@@ -221,14 +228,14 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
     loop {
         // A reclaim waiting on this CPU gets the image through `SLOT`.
         let deposit = || {
-            *SLOT[cpu].lock() = Some(Handback {
+            *at(&SLOT, cpu).lock() = Some(Handback {
                 pid,
                 tid,
                 regs,
                 sig,
             })
         };
-        match LEASE[cpu].merge_step(deposit, &locked) {
+        match at(&LEASE, cpu).merge_step(deposit, &locked) {
             Merge::Retry => {}
             _ => return true,
         }
@@ -240,7 +247,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
 
 /// This CPU is back on the kernel root after a lease (`ap_dispatch`).
 pub(super) fn left(cpu: usize) {
-    LEASE[cpu].left();
+    at(&LEASE, cpu).left();
 }
 
 /// Take every lease of `pid` in address space `pml4` back from the CPUs
@@ -255,31 +262,33 @@ pub(super) fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
     let me = hal::percpu::cpu_id();
     let mut mine = [false; NCPU];
     for c in 0..NCPU {
-        if c != me && LEASE[c].request(pml4, pid as u64) {
-            mine[c] = true;
-            RECALL[c].store(true, Ordering::Release);
+        if c != me && at(&LEASE, c).request(pml4, pid as u64) {
+            if let Some(m) = mine.get_mut(c) {
+                *m = true;
+            }
+            at(&RECALL, c).store(true, Ordering::Release);
             kick_cpu(c);
         }
     }
-    for c in (0..NCPU).filter(|&c| mine[c]) {
+    for c in (0..NCPU).filter(|&c| *at(&mine, c)) {
         let t0 = now_ns();
         let mut warned = false;
-        while !LEASE[c].settled(pml4) {
+        while !at(&LEASE, c).settled(pml4) {
             if !warned && now_ns().saturating_sub(t0) > 500_000_000 {
                 warned = true;
                 hal::kprintln!(
                     "[lease] reclaim stuck: me={me} cpu={c} pid={pid} lease_pid={} want={} recall={} slot={}",
-                    LEASE[c].leased(),
-                    LEASE[c].want.load(Ordering::Relaxed),
-                    RECALL[c].load(Ordering::Relaxed),
-                    SLOT[c].lock().is_some()
+                    at(&LEASE, c).leased(),
+                    at(&LEASE, c).want.load(Ordering::Relaxed),
+                    at(&RECALL, c).load(Ordering::Relaxed),
+                    at(&SLOT, c).lock().is_some()
                 );
             }
             hal::tlb::service_pending();
             core::hint::spin_loop();
         }
-        LEASE[c].finish();
-        if let Some(h) = SLOT[c].lock().take() {
+        at(&LEASE, c).finish();
+        if let Some(h) = at(&SLOT, c).lock().take() {
             let key = (h.pid, h.tid);
             if s.rq.is_running(key) {
                 s.rq.release_on(c, now_ns());
@@ -326,15 +335,15 @@ pub(crate) fn syscall_entry(nr: u64) -> Option<SyscallAction> {
     if let Some(a) = in_place(cpu, nr) {
         return Some(a);
     }
-    let k = MISS[5].fetch_add(1, Ordering::Relaxed) as usize;
-    NRS[k % 8].store(nr, Ordering::Relaxed);
+    let k = at(&MISS, 5).fetch_add(1, Ordering::Relaxed) as usize;
+    at(&NRS, k % 8).store(nr, Ordering::Relaxed);
     debug_assert!(cur_proc().try_lock().is_none_or(|g| g.is_none()));
     let mut regs = hal::syscall::current_user_regs();
     regs.rcx -= 2;
     regs.rax = nr;
     note_rewound(
-        LEASE[cpu].leased() as i64,
-        TID[cpu].load(Ordering::Relaxed),
+        at(&LEASE, cpu).leased() as i64,
+        at(&TID, cpu).load(Ordering::Relaxed),
         regs.rcx,
     );
     merge(cpu, regs);
@@ -349,21 +358,24 @@ pub(super) fn tick(regs: &UserRegs) -> Option<Option<(UserRegs, u64)>> {
     if !active(cpu) {
         return None;
     }
-    let give_back = RECALL[cpu].load(Ordering::Acquire)
+    let give_back = at(&RECALL, cpu).load(Ordering::Acquire)
         || SCHED
             .try_lock()
             .is_some_and(|mut s| s.draining || s.rq.should_preempt(now_ns()));
     if !give_back {
         return Some(None);
     }
-    MISS[if RECALL[cpu].load(Ordering::Relaxed) {
-        7
-    } else {
-        4
-    }]
+    at(
+        &MISS,
+        if at(&RECALL, cpu).load(Ordering::Relaxed) {
+            7
+        } else {
+            4
+        },
+    )
     .fetch_add(1, Ordering::Relaxed);
     merge(cpu, *regs);
-    MERGED_IN_TRAP[cpu].store(true, Ordering::Release);
+    at(&MERGED_IN_TRAP, cpu).store(true, Ordering::Release);
     Some(Some((*regs, hal::syscall::PREEMPT_KILL_CURRENT)))
 }
 
@@ -372,17 +384,17 @@ pub(super) fn tick(regs: &UserRegs) -> Option<Option<(UserRegs, u64)>> {
 /// with the process context). True if this CPU was leasing.
 pub(crate) fn fault(regs: &UserRegs) -> bool {
     let cpu = hal::percpu::cpu_id();
-    let pid = LEASE[cpu].leased() as i64;
+    let pid = at(&LEASE, cpu).leased() as i64;
     if pid != 0 {
         // Like a rewound syscall: only the owner can resolve it, so do not
         // lease the thread again (it would fault again) until it has.
-        note_rewound(pid, TID[cpu].load(Ordering::Relaxed), regs.rcx);
+        note_rewound(pid, at(&TID, cpu).load(Ordering::Relaxed), regs.rcx);
     }
     if !merge(cpu, *regs) {
         return false;
     }
     MERGED_FAULT.fetch_add(1, Ordering::Relaxed);
-    MERGED_IN_TRAP[cpu].store(true, Ordering::Release);
+    at(&MERGED_IN_TRAP, cpu).store(true, Ordering::Release);
     true
 }
 
@@ -390,7 +402,7 @@ pub(crate) fn fault(regs: &UserRegs) -> bool {
 /// (do not kill anything; the CPU goes back to `ap_dispatch`).
 pub(crate) fn fatal_hook_merged() -> bool {
     let cpu = hal::percpu::cpu_id();
-    if MERGED_IN_TRAP[cpu].swap(false, Ordering::AcqRel) {
+    if at(&MERGED_IN_TRAP, cpu).swap(false, Ordering::AcqRel) {
         return true;
     }
     // A fatal trap that brought no live image (no signal hook ran): the
@@ -444,17 +456,17 @@ fn in_place(cpu: usize, nr: u64) -> Option<SyscallAction> {
             crate::linux_abi::mono_ns()
         }
         crate::clock::Base::Mono => {
-            crate::linux_abi::mono_ns().wrapping_sub(MONO_LAG[cpu].load(Ordering::Relaxed))
+            crate::linux_abi::mono_ns().wrapping_sub(at(&MONO_LAG, cpu).load(Ordering::Relaxed))
         }
         // `try_lock`: a `reclaim` may hold `SCHED` while waiting for us.
         crate::clock::Base::Cpu => {
             let mut s = SCHED.try_lock()?;
             s.rq.charge(now_ns());
-            s.rq.pid_cpu_ns(LEASE[cpu].leased() as i64)
+            s.rq.pid_cpu_ns(at(&LEASE, cpu).leased() as i64)
         }
     };
     if hal::uaccess::copy_to_user(tp, &crate::clock::timespec(ns)).is_err() {
-        MISS[6].fetch_add(1, Ordering::Relaxed);
+        at(&MISS, 6).fetch_add(1, Ordering::Relaxed);
         return None;
     }
     IN_PLACE.fetch_add(1, Ordering::Relaxed);
@@ -473,7 +485,9 @@ fn note_rewound(pid: i64, tid: u64, rip: u64) {
         .position(|e| e.0 == pid && e.1 == tid)
         .or_else(|| r.iter().position(|e| e.0 == 0))
         .unwrap_or((tid as usize) % 16);
-    r[i] = (pid, tid, rip);
+    if let Some(e) = r.get_mut(i) {
+        *e = (pid, tid, rip);
+    }
 }
 
 /// Index in `runnable` of a thread handed back at an unexecuted syscall.
@@ -513,11 +527,11 @@ fn sigprocmask(cpu: usize) -> Option<SyscallAction> {
     } else {
         None
     };
-    let pid = LEASE[cpu].leased() as i64;
+    let pid = at(&LEASE, cpu).leased() as i64;
     let Some(mut g) =
-        crate::linux_abi::dock::current(OWNER[cpu].load(Ordering::Relaxed)).try_lock()
+        crate::linux_abi::dock::current(at(&OWNER, cpu).load(Ordering::Relaxed)).try_lock()
     else {
-        MISS[4].fetch_add(1 << 16, Ordering::Relaxed);
+        at(&MISS, 4).fetch_add(1 << 16, Ordering::Relaxed);
         return None;
     };
     let p = g.as_mut().filter(|p| p.pid == pid)?;
@@ -531,7 +545,7 @@ fn sigprocmask(cpu: usize) -> Option<SyscallAction> {
         (_, Some(s)) => s,
     } & !crate::signal::UNBLOCKABLE;
     if (pending | t.sig_pending) & !new != 0 {
-        MISS[4].fetch_add(1 << 32, Ordering::Relaxed);
+        at(&MISS, 4).fetch_add(1 << 32, Ordering::Relaxed);
         return None;
     }
     if oset != 0 {
@@ -558,7 +572,7 @@ pub(super) fn nudge(cpu: usize) {
             return;
         }
         (1..hal::percpu::online().min(NCPU))
-            .find(|&c| c != cpu && s.running[c].is_none() && !active(c))
+            .find(|&c| c != cpu && at(&s.running, c).is_none() && !active(c))
     };
     if let Some(c) = idle {
         kick_cpu(c);

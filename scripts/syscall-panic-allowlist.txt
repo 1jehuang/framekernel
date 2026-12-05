@@ -24,3 +24,4 @@ crates/kernel/src/linux_abi/tasks/live_snapshot/image_io.rs | expect | 5 | word(
 crates/kernel/src/linux_abi/tasks/live_snapshot/image_io.rs | index | 32 | blob decoders index after explicit length checks (Verus snapshot_reader covers the reader); ratchet only
 crates/kernel/src/linux_abi/unix_sys.rs | index | 7 | fd-table `[fd]` after EBADF lookup; `[..n]`/`[..end]` with n,end clamped to the buffer length. Ratchet only
 crates/kernel/src/linux_abi/vma_list.rs | index | 9 | indices come from the binary-search `bounds`/`index_of` (i <= j <= len, `i < len` checked; `j-1` only when j > i)
+crates/kernel/src/linux_abi/tasks/lease.rs | index | 1 | `at()`: `&a[i % N]` on fixed tables of nonzero const length (NCPU, 8): i % N < N, cannot panic

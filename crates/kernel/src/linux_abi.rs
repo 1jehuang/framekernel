@@ -6779,14 +6779,12 @@ pub(crate) fn thread_leases_enabled() -> bool {
 
 /// `take` miss counters (diagnostic).
 pub(crate) fn thread_lease_miss() -> [u64; 16] {
+    let load = |a: &core::sync::atomic::AtomicU64| a.load(core::sync::atomic::Ordering::Relaxed);
     let mut r = [0; 16];
-    for i in 0..8 {
-        r[8 + i] = tasks::lease::NRS[i].load(core::sync::atomic::Ordering::Relaxed);
+    let src = tasks::lease::MISS.iter().chain(&tasks::lease::NRS);
+    for (d, s) in r.iter_mut().zip(src) {
+        *d = load(s);
     }
-    let m = tasks::lease::MISS
-        .each_ref()
-        .map(|a| a.load(core::sync::atomic::Ordering::Relaxed));
-    r[..8].copy_from_slice(&m);
     r
 }
 
