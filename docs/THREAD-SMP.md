@@ -168,8 +168,8 @@ and each one stays green on its own:
    random). Properties: no CPU is on a root after its reclaimer starts
    freeing it, no image is lost, no deadlock. Four mutants fail (left before
    leaving the root, blocking `SCHED` in the hand-back, reclaim without
-   waiting, publishing after the dock is released). The model has one
-   lessee and one reclaimer.
+   waiting, publishing after the dock is released). The model has two
+   lessee CPUs (sibling threads of one process) and one reclaimer.
    Leases are still off by default (feature `thread-leases`) until the
    coordinator flips them.
    `CLOCK_THREAD_CPUTIME_ID` still reads the process clock.

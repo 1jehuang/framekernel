@@ -14,7 +14,8 @@
 //!   `SCHED`, runs `request` / wait for `settled` / `finish`, takes the
 //!   slot, and then frees the root.
 //!
-//! Properties: the lessee is never on the root once freeing started
+//! Two lessee CPUs lease sibling threads of one process, as on bare
+//! metal. Properties: no lessee is ever on the root once freeing started
 //! (use-after-free of the mm), the thread image ends either put back or in
 //! the slot taken by the reclaimer (never lost), and no schedule deadlocks
 //! (Shuttle reports a deadlock when every thread is blocked; spin waits
@@ -50,64 +51,63 @@ mod tests {
         publish_late: bool,
     }
 
+    /// Lessee CPUs (each leasing a sibling thread of the same process).
+    const N: usize = 2;
+
     struct World {
-        lease: Lease,
+        lease: [Lease; N],
         /// Owner process dock (the process context lock).
         dock: Mutex<()>,
         /// `SCHED`.
         sched: Mutex<()>,
-        /// The lessee CPU is on the leased root.
-        on_root: AtomicBool,
+        /// Each lessee CPU is on the leased root.
+        on_root: [AtomicBool; N],
         /// The root has been freed (0: live, 1: freeing started).
         freed: AtomicBool,
         /// Where the image ended: 1 put back, 2 slot.
-        put_back: AtomicU64,
-        slot: Mutex<Option<u64>>,
-        /// The image the reclaimer took from the slot.
-        reclaimed: AtomicU64,
-        /// The lessee published (or chose not to lease).
-        started: AtomicBool,
+        put_back: [AtomicU64; N],
+        slot: [Mutex<Option<u64>>; N],
+        /// The image the reclaimer took from each slot.
+        reclaimed: [AtomicU64; N],
     }
 
-    fn lessee(w: &World, m: Mut) {
+    fn lessee(w: &World, m: Mut, i: usize) {
         {
             let _d = w.dock.lock().unwrap();
             // Under the dock the process is still live.
             if w.freed.load(SeqCst) {
-                w.started.store(true, SeqCst);
                 return;
             }
             {
                 let _s = w.sched.lock().unwrap();
             }
             if !m.publish_late {
-                w.lease.publish(PID, ROOT);
+                w.lease[i].publish(PID, ROOT);
             }
         }
         if m.publish_late {
-            w.lease.publish(PID, ROOT);
+            w.lease[i].publish(PID, ROOT);
         }
-        w.started.store(true, SeqCst);
         // Enter the root (CR3 load) and run Ring 3 until a kernel entry.
-        w.on_root.store(true, SeqCst);
+        w.on_root[i].store(true, SeqCst);
         assert!(!w.freed.load(SeqCst), "entered a freed root");
         // Either a tick/syscall merges now, or it spins until recalled.
         let ticks = 2;
         for _ in 0..ticks {
-            if w.lease.want.load(SeqCst) {
+            if w.lease[i].want.load(SeqCst) {
                 break;
             }
             assert!(!w.freed.load(SeqCst), "ran on a freed root");
             thread::yield_now();
         }
         loop {
-            let r = w.lease.merge_step(
-                || *w.slot.lock().unwrap() = Some(42),
+            let r = w.lease[i].merge_step(
+                || *w.slot[i].lock().unwrap() = Some(42 + i as u64),
                 || {
                     if m.blocking_sched {
                         let _d = w.dock.lock().unwrap();
                         let _s = w.sched.lock().unwrap();
-                        w.put_back.store(1, SeqCst);
+                        w.put_back[i].store(1, SeqCst);
                         return true;
                     }
                     let Ok(_d) = w.dock.try_lock() else {
@@ -116,14 +116,14 @@ mod tests {
                     let Ok(_s) = w.sched.try_lock() else {
                         return false;
                     };
-                    w.put_back.store(1, SeqCst);
+                    w.put_back[i].store(1, SeqCst);
                     true
                 },
             );
             match r {
                 Merge::Retry => thread::yield_now(),
                 Merge::Slot => {
-                    w.put_back.store(2, SeqCst);
+                    w.put_back[i].store(2, SeqCst);
                     break;
                 }
                 _ => break,
@@ -131,69 +131,76 @@ mod tests {
         }
         // Back in `ap_dispatch`: switch to the kernel root, then `left`.
         if m.left_early {
-            w.lease.left();
+            w.lease[i].left();
             thread::yield_now();
             assert!(!w.freed.load(SeqCst), "on a freed root");
-            w.on_root.store(false, SeqCst);
+            w.on_root[i].store(false, SeqCst);
         } else {
             assert!(!w.freed.load(SeqCst), "on a freed root");
-            w.on_root.store(false, SeqCst);
-            w.lease.left();
+            w.on_root[i].store(false, SeqCst);
+            w.lease[i].left();
         }
     }
 
     fn reclaimer(w: &World, m: Mut) {
         let _d = w.dock.lock().unwrap();
         let _s = w.sched.lock().unwrap();
-        if w.lease.request(ROOT, PID) {
+        // As `lease::reclaim`: flag every CPU first, then wait for each.
+        let mine: [bool; N] = core::array::from_fn(|c| w.lease[c].request(ROOT, PID));
+        for c in (0..N).filter(|&c| mine[c]) {
             if !m.no_wait {
-                while !w.lease.settled(ROOT) {
+                while !w.lease[c].settled(ROOT) {
                     thread::yield_now();
                 }
             }
-            w.lease.finish();
-            if let Some(v) = w.slot.lock().unwrap().take() {
-                w.reclaimed.store(v, SeqCst);
+            w.lease[c].finish();
+            if let Some(v) = w.slot[c].lock().unwrap().take() {
+                w.reclaimed[c].store(v, SeqCst);
             }
         }
         // Teardown frees the root.
         w.freed.store(true, SeqCst);
-        assert!(!w.on_root.load(SeqCst), "freed a root a CPU is on");
+        for c in 0..N {
+            assert!(!w.on_root[c].load(SeqCst), "freed a root a CPU is on");
+        }
     }
 
     fn model(m: Mut) {
         let w = Arc::new(World {
-            lease: Lease::new(),
+            lease: core::array::from_fn(|_| Lease::new()),
             dock: Mutex::new(()),
             sched: Mutex::new(()),
-            on_root: AtomicBool::new(false),
+            on_root: core::array::from_fn(|_| AtomicBool::new(false)),
             freed: AtomicBool::new(false),
-            put_back: AtomicU64::new(0),
-            slot: Mutex::new(None),
-            reclaimed: AtomicU64::new(0),
-            started: AtomicBool::new(false),
+            put_back: core::array::from_fn(|_| AtomicU64::new(0)),
+            slot: core::array::from_fn(|_| Mutex::new(None)),
+            reclaimed: core::array::from_fn(|_| AtomicU64::new(0)),
         });
-        let a = {
-            let w = w.clone();
-            thread::spawn(move || lessee(&w, m))
-        };
-        let b = {
+        let mut hs: Vec<_> = (0..N)
+            .map(|i| {
+                let w = w.clone();
+                thread::spawn(move || lessee(&w, m, i))
+            })
+            .collect();
+        hs.push({
             let w = w.clone();
             thread::spawn(move || reclaimer(&w, m))
-        };
-        a.join().unwrap();
-        b.join().unwrap();
+        });
+        for h in hs {
+            h.join().unwrap();
+        }
         // Never lost: put back by the lessee, or deposited and taken by the
         // reclaimer, or never leased (the process was already gone).
-        let pb = w.put_back.load(SeqCst);
-        if pb == 2 {
-            assert!(
-                w.reclaimed.load(SeqCst) == 42 || w.slot.lock().unwrap().is_some(),
-                "deposited image lost"
-            );
-            assert_eq!(w.reclaimed.load(SeqCst), 42, "slot left untaken");
+        for i in 0..N {
+            if w.put_back[i].load(SeqCst) == 2 {
+                assert_eq!(
+                    w.reclaimed[i].load(SeqCst),
+                    42 + i as u64,
+                    "deposited image lost"
+                );
+            }
+            assert_eq!(w.lease[i].leased(), 0);
         }
-        assert_eq!(w.lease.leased(), 0);
     }
 
     fn iters() -> usize {
