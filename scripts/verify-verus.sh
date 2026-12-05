@@ -364,6 +364,8 @@ MUTANTS=(
   "crates/kernel/verus/cas_acl.rs|crates/kernel/src/cas_acl.rs|        Some(t) => Slot::Tenant(t),|        Some(_t) => Slot::Public,|private intern stored in the shared public slot (cross-tenant dedup oracle)"
   "crates/kernel/verus/cas_acl.rs|crates/kernel/src/cas_acl.rs|        Slot::Tenant(u) => Slot::Tenant(u), // pool|        Slot::Tenant(_u) => Slot::Public, // pool|private interns charged to the shared pool (Full reveals other tenants' usage)"
   "crates/kernel/verus/cas_acl.rs|crates/kernel/src/cas_acl.rs|    (Slot::Public, home(who))|    (Slot::Public, Slot::Tenant(0))|intern probes tenant 0's private slot (another tenant's blobs observable)"
+  "crates/kernel/verus/cpu_acct.rs|crates/kernel/src/cpu_acct.rs|    let (pu, ps) = last[d];|    let (pu, ps) = last[0];|cpu.stat clamped by another tenant's last-reported value (shared slot)"
+  "crates/kernel/verus/cpu_acct.rs|crates/kernel/src/cpu_acct.rs|    if d >= last.len() {|    if d > last.len() {|cpu.stat slot index unchecked (out-of-range domain)"
   "crates/kernel/verus/procview_step.rs|crates/kernel/src/procview_step.rs|    let free = if cur < total { total - cur } else { 0 };|    let free = if cur < limit { limit - cur } else { 0 };|meminfo MemFree above MemTotal (limit, not the visible total)"
   "crates/kernel/verus/procview_step.rs|crates/kernel/src/procview_step.rs|    let total = if host < limit { host } else { limit };|    let total = limit;|meminfo MemTotal past the host's frames"
   "crates/kernel/verus/procview_step.rs|crates/kernel/src/procview_step.rs|    us / 10_000 // 1_000_000 / USER_HZ|    us / 1_000 // 1_000_000 / USER_HZ|/proc/stat ticks not USER_HZ"

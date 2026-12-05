@@ -384,9 +384,59 @@ pub const fn stat_step(pu: u64, ps: u64, usage: u64, sys: u64) -> (u64, u64) {
     (total - s, s)
 }
 
+/// One tenant's `cpu.stat` read against the per-tenant last-reported
+/// table: only slot `d` is read or written, so one tenant's reads can
+/// neither clamp nor reveal another's (`stats::cpu_stat_monotone`). An
+/// out-of-range id fails closed: `(0, 0)`, table unchanged.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        final(last)@.len() == old(last)@.len(),
+        forall|i: int| 0 <= i < final(last)@.len() && i != d as int ==> final(last)@[i] == old(last)@[i],
+        d < old(last)@.len() ==> r == stat_spec(old(last)@[d as int].0, old(last)@[d as int].1, usage, sys)
+            && final(last)@[d as int] == r,
+        d >= old(last)@.len() ==> r == (0u64, 0u64),
+))]
+pub fn stat_step_at(last: &mut [(u64, u64)], d: usize, usage: u64, sys: u64) -> (u64, u64) {
+    if d >= last.len() {
+        return (0, 0);
+    }
+    let (pu, ps) = last[d];
+    let r = stat_step(pu, ps, usage, sys);
+    last[d] = r;
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two tenants' `cpu.stat` reads interleaved: each tenant's reported
+    /// series equals what it would see alone (no clamp from the other's
+    /// higher numbers, no value of the other's visible).
+    #[test]
+    fn stat_step_at_isolates_tenants() {
+        let mut x = 0x1234_5678_9abc_def1u64;
+        let mut shared = [(0u64, 0u64); 4];
+        let mut alone = [(0u64, 0u64); 1];
+        let (mut mine, mut noisy) = (0u64, 0u64);
+        for _ in 0..5000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if x % 2 == 0 {
+                // Tenant 2 runs far ahead: a shared last-value would clamp
+                // tenant 1's report up to it.
+                noisy += 1_000_000;
+                stat_step_at(&mut shared, 2, noisy, noisy / 3);
+            } else {
+                mine += (x >> 20) % 1000;
+                let want = stat_step_at(&mut alone, 0, mine, mine / 4);
+                assert_eq!(stat_step_at(&mut shared, 1, mine, mine / 4), want);
+            }
+        }
+        assert_eq!(stat_step_at(&mut shared, 9, 5, 5), (0, 0));
+    }
 
     #[test]
     fn charge_is_exact_saturating_and_ignores_backward_clock() {

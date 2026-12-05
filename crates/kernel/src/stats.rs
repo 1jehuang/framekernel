@@ -210,19 +210,23 @@ pub fn cpu_reset() {
     CPU_IDLE.store(0, Relaxed);
     CPU_START.store(hal::rng::rdtsc(), Relaxed);
     CPU_WEIGHT.store(CPU_WEIGHT_DFL, Relaxed);
-    *CPU_STAT_LAST.lock() = (0, 0);
+    if let Some(slot) = CPU_STAT_LAST.lock().get_mut(hal::mm::current_domain() as usize) {
+        *slot = (0, 0);
+    }
 }
 
-/// Last reported `cpu.stat` `(user_usec, system_usec)` of this tenant.
-static CPU_STAT_LAST: hal::mm::SpinLock<(u64, u64)> = hal::mm::SpinLock::new((0, 0));
+/// Last reported `cpu.stat` `(user_usec, system_usec)` per tenant charge
+/// domain: one tenant's reads never clamp or reveal another's (Verus
+/// `cpu_acct::stat_step_at` touches only the reader's slot).
+static CPU_STAT_LAST: hal::mm::SpinLock<[(u64, u64); hal::mm::CHARGE_DOMAINS]> =
+    hal::mm::SpinLock::new([(0, 0); hal::mm::CHARGE_DOMAINS]);
 
 /// Report a raw `(usage_usec, system_usec)` sample as `(user, system)`
 /// through the Verus-proved [`crate::cpu_acct::stat_step`]: neither counter
 /// (nor their sum) ever goes backward across reads, for billing.
 pub fn cpu_stat_monotone(usage_usec: u64, system_usec: u64) -> (u64, u64) {
-    let mut last = CPU_STAT_LAST.lock();
-    *last = crate::cpu_acct::stat_step(last.0, last.1, usage_usec, system_usec);
-    *last
+    let d = hal::mm::current_domain() as usize;
+    crate::cpu_acct::stat_step_at(&mut *CPU_STAT_LAST.lock(), d, usage_usec, system_usec)
 }
 
 /// cgroup v2 `cpu.weight` (Linux `CGROUP_WEIGHT_{MIN,DFL,MAX}`). Recorded
