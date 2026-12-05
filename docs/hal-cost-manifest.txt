@@ -108,6 +108,7 @@ privilege::sanitize_user_rflags = EXEMPT: O(1) register/atomic read or pure chec
 rng::hardware_entropy_u64 = OPEN
 rng::rdtsc = EXEMPT: O(1) register/atomic read or pure check, no table/flush/IPI/alloc effect
 rng::tsc_hz = EXEMPT: O(1) register/atomic read or pure check, no table/flush/IPI/alloc effect
+ring3_root::fix_root = cost_fix_root_pure_o1
 rtc::read = OPEN
 serial_write_str = OPEN
 syscall::ap_armed_count = EXEMPT: read-only atomic counter/report getter, O(1) no side effects

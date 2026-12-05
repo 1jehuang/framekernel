@@ -72,3 +72,25 @@ pub const fn fix_root(entry: u64, active: u64, gated: bool) -> Option<u64> {
         None
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use core::sync::atomic::Ordering::Relaxed;
+
+    /// Cost contract: O(1) pure decision on the ungated return path. Any
+    /// roots: no barrier, no table/CR3 effect (the caller's single reload is
+    /// `paging::switch_pml4`'s own contract), and a reload is requested only
+    /// when a raw in-handler switch actually happened.
+    #[kani::proof]
+    fn cost_fix_root_pure_o1() {
+        let (e, a, g): (u64, u64, bool) = (kani::any(), kani::any(), kani::any());
+        let f0 = crate::mitigation::GHOST_BARRIERS.load(Relaxed);
+        let r = fix_root(e, a, g);
+        assert_eq!(crate::mitigation::GHOST_BARRIERS.load(Relaxed), f0);
+        assert_eq!(r.is_some(), !g && a != e);
+        if let Some(root) = r {
+            assert_eq!(root, e);
+        }
+    }
+}
