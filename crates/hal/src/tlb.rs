@@ -613,19 +613,7 @@ pub const ROOT_SCOPE: bool = true;
 
 /// The root filter actually used (0 = every user CPU) under [`ROOT_SCOPE`].
 fn effective_root(root: u64, kernel: u64) -> u64 {
-    if ROOT_SCOPE {
-        scoped_root(root, kernel)
-    } else {
-        0
-    }
-}
-
-fn scoped_root(root: u64, kernel: u64) -> u64 {
-    if kernel != 0 && root == kernel {
-        0
-    } else {
-        root
-    }
+    crate::tlb_plan::root_filter(ROOT_SCOPE, root, kernel)
 }
 
 fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
@@ -2011,13 +1999,13 @@ mod rootset_tests {
     fn kernel_root_is_never_a_scope() {
         let k = 0x1000;
         assert_eq!(
-            super::scoped_root(k, k),
+            crate::tlb_plan::root_filter(true, k, k),
             0,
             "kernel root targets every user CPU"
         );
-        assert_eq!(super::scoped_root(0, k), 0);
-        assert_eq!(super::scoped_root(0x5000, 0), 0x5000);
-        assert_eq!(super::scoped_root(0x5000, k), 0x5000);
+        assert_eq!(crate::tlb_plan::root_filter(true, 0, k), 0);
+        assert_eq!(crate::tlb_plan::root_filter(true, 0x5000, 0), 0x5000);
+        assert_eq!(crate::tlb_plan::root_filter(true, 0x5000, k), 0x5000);
     }
 
     #[test]
@@ -2025,7 +2013,7 @@ mod rootset_tests {
         let k = 0x1000;
         for r in [0, k, 0x5000, 0xdead_0000] {
             let want = if super::ROOT_SCOPE {
-                super::scoped_root(r, k)
+                crate::tlb_plan::root_filter(true, r, k)
             } else {
                 0
             };
@@ -2223,7 +2211,14 @@ mod ipi_count_proofs {
         }
         let g0: u64 = kani::any();
         kani::assume(g0 < u64::MAX - 1);
-        let mut m = Count { n, me, target, ipis: [0; N], req: g0, ack: [g0; N] };
+        let mut m = Count {
+            n,
+            me,
+            target,
+            ipis: [0; N],
+            req: g0,
+            ack: [g0; N],
+        };
         let mut generation = g0;
         assert!(shootdown(&mut generation, &mut m, 0x4000, 1));
         let mut want = 0u32;

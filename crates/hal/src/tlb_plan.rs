@@ -19,6 +19,18 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+/// Zero means broadcast. Never filter on the kernel root (which CPUs do not
+/// record), and never narrow a broadcast or manufacture a different root.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    (r != 0) == (enabled && root != 0 && root != kernel),
+    r != 0 ==> r == root,
+))]
+pub(crate) fn root_filter(enabled: bool, root: u64, kernel: u64) -> u64 {
+    if enabled && root != kernel { root } else { 0 }
+}
+
 /// Local flush primitives available on this CPU.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
