@@ -66,14 +66,23 @@ if [[ "$rc" -ne 33 ]]; then
   [[ "$rc" -ne 0 ]] || exit 1
   exit "$rc"
 fi
-for marker in \
+# Prebuilt diagnosis deliberately omits the vendor fixture. It must instead
+# execute the staged worker; a generic compiler pass is not worker evidence.
+mode_markers=()
+guarded_builds=(build 20-cargo-test)
+if [[ -z "${JCODE_PREBUILT:-}" ]]; then
+  mode_markers+=('scripted acceptance 30-cargo-vendor-test passed')
+  guarded_builds+=(30-cargo-vendor-test)
+elif [[ -z "${JCODE_INPUT_STAGE:-}" ]]; then
+  mode_markers+=('scripted acceptance 61-jexec-diag passed')
+fi
+for marker in "${mode_markers[@]}" \
   'SSE canary preserved across syscall + demand page fault!' \
   'fork acceptance: child write isolated and status reaped' \
   'spawn acceptance: Command::output cargo --version passed' \
   'linked std acceptance: compile + link + run + exact result passed' \
   'offline Cargo acceptance: path dependency + build.rs + executable + exact result passed' \
   'scripted acceptance 20-cargo-test passed' \
-  'scripted acceptance 30-cargo-vendor-test passed' \
   'scripted acceptance 40-concurrency passed' \
   'scripted acceptance 35-cargo-proc-macro passed' \
   'scripted acceptance 36-cargo-tempfile passed' \
@@ -94,7 +103,7 @@ done
 # short futex traffic between parallel leased threads is active work.
 # The fixture `build` is the last one: Jcode acceptance first runs 10-minute
 # Jcode builds also labeled `build`, whose tick preempts scale with length.
-for w in build 20-cargo-test 30-cargo-vendor-test; do
+for w in "${guarded_builds[@]}"; do
   line=$(grep -F "[bench-summary] $w n=" "$SERIAL_LOG" | tail -n1)
   med=$(sed -E 's/.* med=([0-9]+).*/\1/' <<<"$line")
   idle=$(sed -E 's/.* idle~=([0-9]+).*/\1/' <<<"$line")
