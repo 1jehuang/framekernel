@@ -681,9 +681,25 @@ impl CowVfs {
     pub fn snapshot(&mut self) -> VfsSnapshot {
         // Stores through live shared file mappings are part of the files.
         for o in crate::linux_abi::shm_file::all_in(self) {
-            o.writeback_snapshot();
+            // Legacy infallible snapshots remain best effort on copy failure.
+            let _ = o.writeback_snapshot();
         }
         self.inner.lock().snapshot()
+    }
+    /// Live freeze must not seal a layer with stale mapped-file bytes.
+    pub(crate) fn try_snapshot(&mut self) -> Option<VfsSnapshot> {
+        let objects = crate::linux_abi::shm_file::all_in(self);
+        self.snapshot_with_writeback(objects.iter().map(|o| o.writeback_snapshot()))
+    }
+
+    fn snapshot_with_writeback(
+        &mut self,
+        mut results: impl Iterator<Item = bool>,
+    ) -> Option<VfsSnapshot> {
+        if !results.all(|ok| ok) {
+            return None;
+        }
+        Some(self.inner.lock().snapshot())
     }
     /// `st_ino`/`d_ino` of an already-canonical namespace path: stable
     /// across stats, shared by hard links, carried across rename.
@@ -2629,6 +2645,19 @@ mod index_refine;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_writeback_does_not_seal_overlay() {
+        let mut v = CowVfs::new(4096);
+        v.write_file("/", "/tmp/m", b"pending").unwrap();
+        assert!(
+            v.snapshot_with_writeback([true, false].into_iter())
+                .is_none()
+        );
+        assert!(!v.inner.lock().overlay.is_empty());
+        assert!(v.try_snapshot().is_some());
+        assert!(v.inner.lock().overlay.is_empty());
+    }
+
     /// Random link/unlink/rename/write/truncate/snapshot/rollback histories:
     /// `delta_bytes` equals the recomputed sum of charges AND the bytes of
     /// every distinct live inode, each link group counted once (catches a

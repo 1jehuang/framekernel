@@ -1397,20 +1397,19 @@ mod x86_64 {
         }
 
         fn map_span(t: u64, start: u64, len: u64, flags: PageFlags) -> Result<u64, &'static str> {
-            // Verified (Verus, KP-1): `[first, end)` holds exactly the pages
-            // `in_span` (the allowlist check) accepts; a wrapping span is refused.
-            let (first, end) =
-                crate::kpti_plan::span_bounds(start, len).ok_or("KPTI span wraps")?;
-            let mut va = first;
-            while va < end {
-                if va < 0xffff_8000_0000_0000 {
-                    return Err("KPTI span outside the kernel half");
-                }
-                let pa = translate(va).ok_or("KPTI span not mapped")? & !(PAGE_SIZE - 1);
-                walk::map_4k_in(&mut ActiveTables, t, va, pa, flags)?;
-                va += PAGE_SIZE;
+            struct Mapper {
+                root: u64,
+                flags: PageFlags,
             }
-            Ok((end - first) / PAGE_SIZE)
+            impl crate::kpti_plan::SpanMapper for Mapper {
+                #[inline]
+                fn map_page(&mut self, va: u64) -> Result<(), &'static str> {
+                    let pa = translate(va).ok_or("KPTI span not mapped")? & !(PAGE_SIZE - 1);
+                    walk::map_4k_in(&mut ActiveTables, self.root, va, pa, self.flags)?;
+                    Ok(())
+                }
+            }
+            crate::kpti_plan::map_span_in(&mut Mapper { root: t, flags }, start, len)
         }
 
         /// Build the shared kernel half once all TSS stacks exist (APs are
@@ -5372,6 +5371,13 @@ pub mod pcid {
         shadows: [AtomicU64; SLOTS],
     }
 
+    impl crate::pcid_reuse::CandidateRoots for &Table {
+        #[inline]
+        fn load(&mut self, slot: usize) -> u64 {
+            self.roots[slot].load(Ordering::Acquire)
+        }
+    }
+
     impl Table {
         pub const fn new() -> Self {
             Self {
@@ -5412,12 +5418,7 @@ pub mod pcid {
         /// PCID of `root`, if assigned.
         #[inline]
         pub fn lookup(&self, root: u64) -> Option<u16> {
-            if root == 0 {
-                return None;
-            }
-            Self::probe(root)
-                .find(|&s| self.roots[s].load(Ordering::Acquire) == root)
-                .map(|s| s as u16)
+            crate::pcid_reuse::cost_root_pcid_lookup(&mut &*self, root, Self::home(root))
         }
 
         /// Attach KPTI shadow `s` to `root` (which must hold a PCID).
@@ -5517,6 +5518,23 @@ pub mod pcid {
     mod tests {
         use super::*;
         extern crate std;
+
+        #[test]
+        fn lookup_matches_assignment_order_through_empty_slots_and_wrap() {
+            let t = Table::new();
+            let root = (1..=SLOTS as u64)
+                .map(|page| page << 12)
+                .find(|&r| Table::home(r) == SLOTS - 1)
+                .unwrap();
+            for distance in [0, 1, SLOTS / 2, SLOTS - 2] {
+                let slot = Table::probe(root).nth(distance).unwrap();
+                assert_eq!(t.lookup(root), None);
+                t.roots[slot].store(root, Ordering::Release);
+                assert_eq!(t.lookup(root), Some(slot as u16));
+                assert_eq!(t.lookup(0), None);
+                t.roots[slot].store(0, Ordering::Release);
+            }
+        }
 
         #[test]
         fn kpti_pair_untagged_partner_is_flushed() {

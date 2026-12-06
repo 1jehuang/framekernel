@@ -76,6 +76,16 @@ def harnesses():
         for p in rs_files(vdir):
             for m in re.finditer(r"proof fn ([a-z_0-9]+)", open(p, encoding="utf-8").read()):
                 hs.add(m.group(1))
+    # Qualified Verus exec contracts: only direct production modules of a
+    # verified HAL root, and only functions with their own ensures clause.
+    for root in rs_files(os.path.join(ROOT, "crates/hal/verus")):
+        for path in re.findall(r'#\[path = "(\.\./src/\w+\.rs)"\]', open(root).read()):
+            src = open(os.path.join(os.path.dirname(root), path)).read()
+            for name in re.findall(
+                r'#\[cfg_attr\(verus_keep_ghost, verus_spec\((?:(?!\)\)\]).)*?\bensures\b'
+                r'(?:(?!\)\)\]).)*?\)\)\]\s*(?:pub(?:\(crate\))?\s+)?fn (cost_\w+)', src, re.S
+            ):
+                hs.add(f'verus:{os.path.basename(path)[:-3]}::{name}')
     return hs
 
 

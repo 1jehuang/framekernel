@@ -804,3 +804,49 @@ pub proof fn lemma_no_cross_address_space_hit(owner: spec_fn(int) -> int, krun: 
 }
 
 } // verus!
+
+/// Static dispatch to one acquire load of a candidate root. The ghost count
+/// measures requests, not latency, and assumes nothing about concurrent values.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) trait CandidateRoots {
+    #[cfg(verus_keep_ghost)]
+    verus! { uninterp spec fn loads(&self) -> nat; }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(requires 0 < slot < PCIDS,
+        ensures final(self).loads() == old(self).loads() + 1))]
+    fn load(&mut self, slot: usize) -> u64;
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires 0 < home < PCIDS,
+    ensures final(tab).loads() >= old(tab).loads(),
+        final(tab).loads() - old(tab).loads() <= PCIDS - 1,
+        root == 0 ==> final(tab).loads() == old(tab).loads() && r.is_none(),
+        root != 0 && r.is_none() ==> final(tab).loads() - old(tab).loads() == PCIDS - 1,
+        r.is_some() ==> 0 < r.unwrap() < PCIDS && final(tab).loads() > old(tab).loads(),
+))]
+pub(crate) fn cost_root_pcid_lookup<T: CandidateRoots>(
+    tab: &mut T,
+    root: u64,
+    home: usize,
+) -> Option<u16> {
+    if root == 0 {
+        return None;
+    }
+    let mut slot = home;
+    let mut n = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        root != 0, 0 < slot < PCIDS, n <= PCIDS - 1,
+        tab.loads() == old(tab).loads() + n,
+        decreases PCIDS - 1 - n,
+    ))]
+    while n < PCIDS - 1 {
+        if tab.load(slot) == root {
+            return Some(slot as u16);
+        }
+        slot = if slot + 1 == PCIDS { 1 } else { slot + 1 };
+        n += 1;
+    }
+    None
+}

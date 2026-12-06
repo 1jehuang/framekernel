@@ -292,3 +292,107 @@ mod tests {
         assert!(entry_sections_ok(0x1000, 0x1000, 0x2000, 1));
     }
 }
+
+/// Physical mapper boundary: each call attempts one mapping, never another VA.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) trait SpanMapper {
+    #[cfg(verus_keep_ghost)]
+    verus! { uninterp spec fn requests(&self) -> Seq<u64>; uninterp spec fn failures(&self) -> nat; }
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures final(self).requests() == old(self).requests().push(va), final(self).failures() == old(self).failures() + if r is Err {1nat} else {0nat}))]
+    fn map_page(&mut self, va: u64) -> Result<(), &'static str>;
+}
+
+/// Apply the allowlist in ascending order. Even on a failed mapping, no
+/// attempt outside the span or the canonical kernel half has been made.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures ({
+    let before = old(m).requests(); let after = final(m).requests();
+    &&& before.is_prefix_of(after)
+    &&& (r is Ok ==> final(m).failures() == old(m).failures())
+    &&& (r is Err && after.len() > before.len() ==> final(m).failures() == old(m).failures()+1)
+    &&& forall|j: int| before.len() <= j < after.len() ==> ({ let va = #[trigger] after[j];
+        va >= 0xffff_8000_0000_0000u64 && aligned(va) && overlaps(va,start,len)
+        && va as int == (start & !0xfffu64) as int + 4096*(j-before.len()) })
+    &&& match r { Ok(n) => after.len() == before.len() + n && forall|va:u64| aligned(va) && overlaps(va,start,len) ==>
+        after.contains(va) && before.len() <= before.len() + (va as int - (start & !0xfffu64) as int)/4096 < after.len(), _ => true }
+})))]
+pub(crate) fn map_span_in<M: SpanMapper>(
+    m: &mut M,
+    start: u64,
+    len: u64,
+) -> Result<u64, &'static str> {
+    let Some((first, end)) = span_bounds(start, len) else {
+        return Err("KPTI span wraps");
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(first % 4096 == 0 && end % 4096 == 0) by(bit_vector) requires aligned(first), aligned(end); }
+    let mut va = first;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        first <= va <= end, va % 4096 == 0, first % 4096 == 0, end % 4096 == 0,
+        first == start & !0xfffu64,
+        forall|p:u64| aligned(p) ==> ((first<=p<end) <==> overlaps(p,start,len)),
+        old(m).requests().is_prefix_of(m.requests()), m.failures() == old(m).failures(),
+        4096*(m.requests().len()-old(m).requests().len()) == va-first,
+        forall|j:int| old(m).requests().len()<=j<m.requests().len() ==> ({let p=#[trigger] m.requests()[j]; aligned(p) && p >= 0xffff_8000_0000_0000u64 && overlaps(p,start,len) && p as int == first as int + 4096*(j-old(m).requests().len())}),
+        decreases end-va,
+    ))]
+    while va < end {
+        if va < 0xffff_8000_0000_0000 {
+            #[cfg(verus_keep_ghost)]
+            proof! { if m.requests().len() > old(m).requests().len() { assert(m.requests()[old(m).requests().len() as int] == first); } }
+            return Err("KPTI span outside the kernel half");
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(aligned(va)) by(bit_vector) requires va % 4096 == 0;}
+        m.map_page(va)?;
+        va += 4096;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|p:u64| aligned(p) && overlaps(p,start,len) implies m.requests().contains(p) && old(m).requests().len() <= old(m).requests().len() + (p as int - first as int)/4096 < m.requests().len() by {
+            assert(p % 4096 == 0) by(bit_vector) requires aligned(p);
+            let j = old(m).requests().len() + (p as int-first as int)/4096;
+            assert(m.requests()[j] == p);
+        }
+    }
+    Ok((end - first) / 4096)
+}
+
+#[cfg(test)]
+mod mapping_trace_tests {
+    use super::*;
+    #[test]
+    fn span_attempts_only_the_allowed_prefix() {
+        let k = 0xffff_8000_0000_0000u64;
+        struct Recorder {
+            calls: std::vec::Vec<u64>,
+            fail_at: Option<usize>,
+        }
+        impl SpanMapper for Recorder {
+            fn map_page(&mut self, va: u64) -> Result<(), &'static str> {
+                self.calls.push(va);
+                if self.fail_at == Some(self.calls.len()) {
+                    Err("injected")
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        for fail in [None, Some(1), Some(2), Some(3)] {
+            let mut m = Recorder {
+                calls: std::vec::Vec::new(),
+                fail_at: fail,
+            };
+            assert_eq!(
+                map_span_in(&mut m, k + 4095, 4098),
+                fail.map_or(Ok(3), |_| Err("injected"))
+            );
+            assert_eq!(m.calls, [k, k + 4096, k + 8192][..fail.unwrap_or(3)]);
+            m.calls.clear();
+            assert_eq!(map_span_in(&mut m, k + 3, 0), Ok(0));
+            assert!(map_span_in(&mut m, k - 1, 2).is_err());
+            assert!(map_span_in(&mut m, u64::MAX, 2).is_err());
+            assert!(m.calls.is_empty());
+        }
+    }
+}

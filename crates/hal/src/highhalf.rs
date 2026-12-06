@@ -66,24 +66,14 @@ pub fn parse_headers(hdr: &[u8]) -> Option<PeLayout> {
     })
 }
 
+#[path = "pe_section.rs"]
+mod pe_section;
+
 /// `(rva, virtual_size)` of the PE section called `name` (at most 8 bytes),
 /// from the DOS + PE32+ headers at the start of a loaded image.
 pub fn find_section(hdr: &[u8], name: &[u8]) -> Option<(u32, u32)> {
-    if name.len() > 8 {
-        return None;
-    }
-    parse_headers(hdr)?;
-    let pe = rd32(hdr, 0x3c)? as usize;
-    let count = rd16(hdr, pe + 6)? as usize;
-    let opt_size = rd16(hdr, pe + 20)? as usize;
-    let table = pe + 24 + opt_size;
-    (0..count).find_map(|i| {
-        let s = table + 40 * i;
-        let raw = hdr.get(s..s + 8)?;
-        let end = raw.iter().position(|&b| b == 0).unwrap_or(8);
-        (&raw[..end] == name).then_some(())?;
-        Some((rd32(hdr, s + 12)?, rd32(hdr, s + 8)?))
-    })
+    let (table, count, image) = pe_section::metadata(hdr)?;
+    pe_section::lookup(hdr, table, count, image, name)
 }
 
 /// Visit every DIR64 slot RVA in a base-relocation directory. `None` on a
@@ -187,7 +177,8 @@ mod imp {
         let base = &raw const __ImageBase as u64;
         // SAFETY: as in `layout`: the first image page holds the headers.
         let hdr = unsafe { core::slice::from_raw_parts(base as *const u8, 4096) };
-        find_section(hdr, name).map(|(rva, len)| (base + rva as u64, len as u64))
+        let (rva, len) = find_section(hdr, name)?;
+        pe_section::loaded_span(base, rva, len)
     }
 
     // Hybrid/BIOS (ELF, crates/boot-bios/linker.ld): no PE headers, so the
@@ -493,6 +484,15 @@ mod tests {
         h[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
         h[opt + 56..opt + 60].copy_from_slice(&0x10000u32.to_le_bytes());
         let t = opt + 240;
+        assert_eq!(pe_section::metadata(&h[..t]), Some((t, 2, 0x10000)));
+        assert_eq!(pe_section::metadata(&h[..t - 1]), None);
+        let mut malformed = h.clone();
+        malformed[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(pe_section::metadata(&malformed), None);
+        malformed = h.clone();
+        malformed[0x94..0x96].copy_from_slice(&112u16.to_le_bytes());
+        malformed[opt + 108] = 6; // relocation entry outside declared optional header
+        assert_eq!(pe_section::metadata(&malformed), None);
         for (i, (n, rva, sz)) in [
             (&b".text\0\0\0"[..], 0x1000u32, 0x800u32),
             (b".kentry\0", 0x8000, 0xeef),
@@ -509,6 +509,14 @@ mod tests {
         assert_eq!(find_section(&h, b".text"), Some((0x1000, 0x800)));
         assert_eq!(find_section(&h, b".kdata"), None);
         assert_eq!(find_section(&h, b".kentryXX"), None);
+        assert_eq!(find_section(&h[..t + 79], b".text"), None);
+        h[t + 12..t + 16].copy_from_slice(&0xf800u32.to_le_bytes());
+        assert_eq!(find_section(&h, b".text"), Some((0xf800, 0x800)));
+        h[t + 12..t + 16].copy_from_slice(&0xf801u32.to_le_bytes());
+        assert_eq!(find_section(&h, b".text"), None);
+        assert_eq!(pe_section::loaded_span(u64::MAX - 3, 1, 2), Some((u64::MAX - 2, 2)));
+        assert_eq!(pe_section::loaded_span(u64::MAX - 3, 1, 3), None);
+        assert_eq!(pe_section::loaded_span(u64::MAX, 1, 0), None);
         assert_eq!(find_section(&h[..t + 50], b".kentry"), None);
     }
 }

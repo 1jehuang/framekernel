@@ -21,6 +21,7 @@ pub(in crate::linux_abi) use image_io::{MAX_IMAGE, export, import};
 
 const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
+const EIO: i64 = 5;
 const EBUSY: i64 = 16;
 
 /// One frozen process.
@@ -129,18 +130,17 @@ fn take_file_shm(
     p: &mut ProcessContext,
     pi: usize,
     out: &mut Vec<(usize, u64, alloc::string::String)>,
-) {
+) -> Option<()> {
     for v in p.mm().vmas.iter_mut() {
         if let Some(o) = v.shm.take_if(|o| o.file.is_some()) {
             // The frozen bytes (images name the file by this payload).
-            o.writeback_snapshot();
-            if let Some(d) = o.file_data() {
-                v.file_data = Some(d);
-            }
+            o.writeback_snapshot().then_some(())?;
+            v.file_data = Some(o.file_data()?);
             let f = o.file.as_ref().expect("file object");
             out.push((pi, v.start, f.key.clone()));
         }
     }
+    Some(())
 }
 
 static SNAPSHOTS: SpinLock<BTreeMap<u64, LiveSnapshot>> = SpinLock::new(BTreeMap::new());
@@ -389,20 +389,30 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
     cur.flush_wbuf();
     let mut tmpl = capture(cur, 0);
     let mut file_shm = Vec::new();
-    if any_shm {
-        take_file_shm(&mut tmpl, 0, &mut file_shm);
-        for (i, m) in members.iter_mut().enumerate() {
-            take_file_shm(&mut m.proc, i + 1, &mut file_shm);
+    let frozen = (|| {
+        if any_shm {
+            take_file_shm(&mut tmpl, 0, &mut file_shm).ok_or(EIO)?;
+            for (i, m) in members.iter_mut().enumerate() {
+                take_file_shm(&mut m.proc, i + 1, &mut file_shm).ok_or(EIO)?;
+            }
+            let procs = core::iter::once(&mut tmpl).chain(members.iter_mut().map(|m| &mut m.proc));
+            snapshot_shm(procs).ok_or(ENOMEM)?;
         }
-        let procs = core::iter::once(&mut tmpl).chain(members.iter_mut().map(|m| &mut m.proc));
-        if snapshot_shm(procs).is_none() {
-            for m in members {
+        cur.vfs.try_snapshot().ok_or(EIO)
+    })();
+    let vfs = match frozen {
+        Ok(vfs) => vfs,
+        Err(errno) => {
+            drop(snaps);
+            tmpl.close_all_fds();
+            for mut m in members {
+                m.proc.close_all_fds();
                 let _ = paging::destroy_user_pml4(m.pml4);
             }
             let _ = paging::destroy_user_pml4(pml4);
-            return SyscallAction::Return(-ENOMEM);
+            return SyscallAction::Return(-errno);
         }
-    }
+    };
     regs.rax = 0;
     snaps.insert(
         id,
@@ -410,7 +420,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             proc: tmpl,
             regs,
             pml4,
-            vfs: cur.vfs.snapshot(),
+            vfs,
             frozen_mono_ns: t0,
             owner: cur.pid,
             epoch,
