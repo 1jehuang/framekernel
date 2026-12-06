@@ -277,11 +277,7 @@ pub fn cpu_weight() -> u64 {
 pub fn parse_cpu_weight(src: &[u8]) -> Result<u64, i64> {
     let s = core::str::from_utf8(src).map_err(|_| -22)?.trim();
     let w: u64 = s.parse().map_err(|_| -22)?;
-    if (1..=10_000).contains(&w) {
-        Ok(w)
-    } else {
-        Err(-34)
-    }
+    crate::linux_abi::argcheck::cpu_weight(w)
 }
 
 pub fn set_cpu_weight(w: u64) {
@@ -314,6 +310,8 @@ mod cpu_tests {
         assert_eq!(parse_cpu_weight(b"10000\n"), Ok(10_000));
         assert_eq!(parse_cpu_weight(b"0\n"), Err(-34));
         assert_eq!(parse_cpu_weight(b"10001"), Err(-34));
+        assert_eq!(parse_cpu_weight(b"18446744073709551615"), Err(-34));
+        assert_eq!(parse_cpu_weight(b"18446744073709551616"), Err(-22));
         assert_eq!(parse_cpu_weight(b"max"), Err(-22));
         assert_eq!(parse_cpu_weight(b"-5"), Err(-22));
     }

@@ -16,6 +16,18 @@ const EOPNOTSUPP: i64 = 95;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const EAFNOSUPPORT: i64 = 97;
 
+/// Numeric admission after text decoding for a cgroup v2 `cpu.weight` write.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == if 1 <= w && w <= 10_000 { Ok::<u64, i64>(w) } else { Err::<u64, i64>(-34i64) }))]
+pub const fn cpu_weight(w: u64) -> Result<u64, i64> {
+    if w == 0 || w > 10_000 {
+        Err(-34)
+    } else {
+        Ok(w)
+    }
+}
+
 /// `UIO_MAXIOV`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const UIO_MAXIOV: u64 = 1024;
