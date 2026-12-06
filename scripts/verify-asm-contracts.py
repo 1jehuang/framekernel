@@ -52,7 +52,11 @@ def asm_blocks(src):
 def check(srcs):
     errs = []
     for f, allowed in FILES.items():
-        for b in asm_blocks(srcs[f]):
+        blocks = asm_blocks(srcs[f])
+        for b in allowed:
+            if blocks.count(b) != 1:
+                errs.append(f"{f}: expected exactly one occurrence: {b}")
+        for b in blocks:
             if b not in allowed:
                 errs.append(f"{f}: asm block not in contract: {b}")
     lib = srcs["crates/hal/src/lib.rs"]
@@ -82,7 +86,10 @@ def main():
     n = sum(len(asm_blocks(s)) for s in srcs.values())
     print(f"[asm-contract] PASS {n} asm blocks match the contract")
     if "--selftest" in sys.argv:
+        halt = 'asm!("hlt", options(nomem, nostack, preserves_flags));'
         muts = [
+            ("crates/hal/src/lib.rs", halt, ""),
+            ("crates/hal/src/lib.rs", halt, halt + halt),
             ("crates/hal/src/lib.rs", "options(nomem, nostack, preserves_flags));\n        }\n    }\n\n    #[inline]\n    unsafe fn inb", "options(nostack, preserves_flags));\n        }\n    }\n\n    #[inline]\n    unsafe fn inb"),
             ("crates/hal/src/lib.rs", "outb(COM1 + 4, 0x0B)", "outb(COM1 + 9, 0x0B)"),
             ("crates/hal/src/kstack.rs", '"xor ebp, ebp",', '"xor ebp, ebp", "push rax",'),
