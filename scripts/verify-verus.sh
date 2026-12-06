@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Verus gate: verify every production module that carries Verus specs.
 #
-# Run on the mem64 cloud runner, never the laptop:
+# Run the full gate on the mem64 cloud runner, never the laptop:
 #   scripts/cloud-qemu.sh --mem64 scripts/verify-verus.sh
+# For a lightweight local check, pass --roots followed by exact crate root
+# paths. This checks their mutants too, but does not certify the full gate.
 # (works in the stock rk-arch image: Verus and its pinned toolchain are
 # downloaded once into $VERUS_CACHE, /srv/rk/verus on the runner).
 #
@@ -55,6 +57,12 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/shm_cover.rs|crates/kernel/src/shm_cover.rs|                    busy = true;|                    busy = false;|running mapper contention silently skipped"
+  "crates/kernel/verus/shm_cover.rs|crates/kernel/src/shm_cover.rs|                    seen.push(r);|                    seen.push(0);|successful mapper visit records the wrong root"
+  "crates/kernel/verus/shm_cover.rs|crates/kernel/src/shm_cover.rs|let outcome = visit(i, r);|let outcome = visit(0, r);|duplicate root visited using the wrong slot"
+  "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|len != 0 \&\& va >= first|va >= first|empty unaligned KPTI span authorizes its enclosing page"
+  "crates/hal/verus/e1000_ring.rs|crates/hal/src/e1000_ring.rs|if n == 0 \|\| n > BUF_SIZE {|if n == 0 \|\| n >= BUF_SIZE {|TX drops a frame exactly filling one slot"
+  "crates/hal/verus/e1000_ring.rs|crates/hal/src/e1000_ring.rs|len > BUF_SIZE {|len >= BUF_SIZE {|RX drops a valid frame exactly filling one slot"
   "crates/hal/verus/ipi_bucket.rs|crates/hal/src/ipi_bucket.rs|Err(v) => l = v,|Err(_v) => { k = 0; break }|IPI refill that loses the last CAS gives up (lost refill, 3c6b5c4)"
   "crates/hal/verus/ipi_bucket.rs|crates/hal/src/ipi_bucket.rs|compare_exchange(l, nl)|compare_exchange(l, now)|IPI refill claim moves last to now (partial-period remainder lost)"
   "crates/hal/verus/ipi_bucket.rs|crates/hal/src/ipi_bucket.rs|if !take(\&mut t, 1) {|if !take(\&mut t, 0) {|IPI take grants without consuming a token (quota bypass)"
@@ -442,6 +450,18 @@ classify() {
 
 shopt -s nullglob
 roots=(crates/*/verus/*.rs)
+declare -A selected=()
+focused=0
+if (( $# )); then
+  [[ $1 == --roots && $# -ge 2 ]] || { echo 'usage: verify-verus.sh [--roots crates/.../verus/file.rs ...]' >&2; exit 2; }
+  shift
+  for r in "$@"; do
+    [[ $r =~ ^crates/[a-z0-9_-]+/verus/[a-z0-9_]+\.rs$ && -f $r ]] || { echo "unknown Verus root: $r" >&2; exit 2; }
+    selected[$r]=1
+  done
+  focused=1
+  roots=("$@")
+fi
 declare -A rootok=()
 [[ ${#roots[@]} -gt 0 ]] || { echo "[verus] no crate roots" >&2; exit 1; }
 for r in "${roots[@]}"; do
@@ -466,10 +486,11 @@ done
 # file gained a resolution error (f2f9305-style missing import) must be
 # classified VACUOUS, never as a kill.
 vr=crates/kernel/verus/snapshot_reader.rs
+if (( focused )); then vr=${roots[0]}; fi
 if [[ -n ${rootok[$vr]:-} ]]; then
-  tmp=$(mktemp -d); mkdir -p "$tmp/crates/kernel"
-  cp -r crates/kernel/src crates/kernel/verus "$tmp/crates/kernel/"
-  printf '\nfn __rk_vacuous_control() -> RkUndefinedType { 0 }\n' >> "$tmp/crates/kernel/src/snapshot_reader.rs"
+  crate=${vr%/verus/*}; tmp=$(mktemp -d); mkdir -p "$tmp/$crate"
+  cp -r "$crate/src" "$crate/verus" "$tmp/$crate/"
+  printf '\nfn __rk_vacuous_control() -> RkUndefinedType { 0 }\n' >> "$tmp/$vr"
   vout=$("$VERUS" --triggers-mode silent "$tmp/$vr" 2>&1) && vc=survived || vc=$(classify "$vout")
   if [[ $vc == vacuous ]]; then echo "[verus] vacuous-control OK (compile error not counted as a kill)"
   else echo "[verus] FAIL vacuous-control classified '$vc'" >&2; grep -m5 -E '^error' <<<"$vout" >&2; fail=1; fi
@@ -480,6 +501,7 @@ fi
 for m in "${MUTANTS[@]}"; do
   # '\|' in a pattern is a literal '|' (the field separator is '|').
   IFS='|' read -r r f old new what <<<"${m//\\|/$'\x01'}"
+  if (( focused )) && [[ -z ${selected[$r]:-} ]]; then continue; fi
   old=${old//$'\x01'/|}; new=${new//$'\x01'/|}
   if [[ -z ${rootok[$r]:-} ]]; then
     echo "[verus] FAIL mutant '$what': root $r did not verify unmutated, kill would be vacuous" >&2; fail=1; continue
@@ -509,6 +531,11 @@ EOF
   fi
   rm -rf "$tmp"
 done
+if (( focused )); then
+  [[ $fail == 0 ]] || exit 1
+  echo '[verus] selected roots and their mutants passed (not the full gate)'
+  exit 0
+fi
 # Structural every-path lint for pid-taking syscalls (calf, P1.3); its own
 # mutants must all be killed.
 # Statements composed by FormLang/RustIsolation.lean (tenant noninterference)

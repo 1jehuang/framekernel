@@ -2484,18 +2484,19 @@ fn shm_each_mapper(
     let mut s = s;
     loop {
         let active = paging::active_pml4();
-        // Coverage core (`crate::shm_cover::sweep`, Kani-proved): every
+        // Coverage core (`crate::shm_cover::sweep`, Verus): every
         // running root not yet zapped is visited once, a contended mm lock
         // forces another round.
         let running = &s.running_mm;
         let busy = crate::shm_cover::sweep(
-            running.iter().flatten().map(|(pml4, _)| *pml4),
+            running,
             &mut seen,
-            |root| {
+            |slot, root| {
+                // Use this slot's handle, not a first match by root: a dead
+                // weak handle must not hide a later live slot with the same root.
                 let Some(m) = running
-                    .iter()
-                    .flatten()
-                    .find(|(p, _)| *p == root)
+                    .get(slot)
+                    .and_then(Option::as_ref)
                     .and_then(|(_, m)| m.upgrade())
                 else {
                     return crate::shm_cover::Visit::Gone;

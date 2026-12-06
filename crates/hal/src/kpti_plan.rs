@@ -34,6 +34,7 @@ pub open spec fn aligned(va: u64) -> bool {
 /// The page at `va` overlaps the span `[start, start + len)` (spec of
 /// [`in_span`] for aligned `va`): its first page base up to the span end.
 pub open spec fn overlaps(va: u64, start: u64, len: u64) -> bool {
+    &&& len != 0
     &&& (start & !0xfffu64) <= va
     &&& (va as int) < start + len
 }
@@ -66,7 +67,7 @@ pub fn in_span(va: u64, start: u64, len: u64) -> bool {
     let first = start & !OFF;
     #[cfg(verus_keep_ghost)]
     proof! { assert(!OFF == !0xfffu64); }
-    va >= first && (va as u128) < start as u128 + len as u128
+    len != 0 && va >= first && (va as u128) < start as u128 + len as u128
 }
 
 /// Page range `[first, end)` (`first`, `end` page aligned) that `map_span`
@@ -83,6 +84,12 @@ pub fn in_span(va: u64, start: u64, len: u64) -> bool {
         },
 ))]
 pub fn span_bounds(start: u64, len: u64) -> Option<(u64, u64)> {
+    if len == 0 {
+        let first = start & !OFF;
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(!OFF == !0xfffu64); lemma_round_down(start); }
+        return Some((first, first));
+    }
     let Some(stop) = start.checked_add(len) else {
         return None;
     };
@@ -240,13 +247,14 @@ pub fn ap_stack_slots(base: u64, bytes: u64, slot: u64) -> Option<(u64, u64, u64
 /// pages pull in the other's, or anything between them, with the wrong
 /// permissions).
 ///
-/// Proved (Verus): `true` implies exactly those facts.
+/// Proved (Verus): no page base can be accepted by both section allowlists.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         r ==> aligned(ts) && aligned(ds) && tl > 0 && dl > 0
             && (ts as int) + (tl as int) <= 0xffff_ffff_ffff_f000
             && (ds as int) + (dl as int) <= 0xffff_ffff_ffff_f000
-            && ((ts as int) + (tl as int) <= (ds as int) || (ds as int) + (dl as int) <= (ts as int)),
+            && ((ts as int) + (tl as int) <= (ds as int) || (ds as int) + (dl as int) <= (ts as int))
+            && (forall|va: u64| !(#[trigger] overlaps(va, ts, tl) && overlaps(va, ds, dl))),
 ))]
 pub fn entry_sections_ok(ts: u64, tl: u64, ds: u64, dl: u64) -> bool {
     #[cfg(verus_keep_ghost)]
@@ -260,5 +268,27 @@ pub fn entry_sections_ok(ts: u64, tl: u64, ds: u64, dl: u64) -> bool {
     if tl > lim || ts > lim - tl || dl > lim || ds > lim - dl {
         return false;
     }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(ts & 0xfff == 0 ==> ts & !0xfffu64 == ts) by (bit_vector);
+        assert(ds & 0xfff == 0 ==> ds & !0xfffu64 == ds) by (bit_vector);
+    }
     ts + tl <= ds || ds + dl <= ts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_spans_do_not_authorize_their_containing_page() {
+        for start in [0, 1, 0x1234, u64::MAX] {
+            let page = start & !OFF;
+            assert_eq!(span_bounds(start, 0), Some((page, page)));
+            assert!(!in_span(page, start, 0));
+        }
+        assert_eq!(span_bounds(0x1fff, 2), Some((0x1000, 0x3000)));
+        assert!(!entry_sections_ok(0x1000, 0x1001, 0x2000, 1));
+        assert!(entry_sections_ok(0x1000, 0x1000, 0x2000, 1));
+    }
 }

@@ -20,7 +20,29 @@ pub struct Span { pub start: u64, pub len: u64 }
 
 pub open spec fn in_span(va: u64, s: Span) -> bool {
     let first = (s.start - s.start % PAGE) as u64;
-    first <= va && (va as int) < s.start as int + s.len as int
+    s.len != 0 && first <= va && (va as int) < s.start as int + s.len as int
+}
+
+/// The exact predicate established for the executable `kpti_plan::in_span`
+/// agrees with the modulo-based span model used by the shadow theorem.
+/// Empty spans authorize no pages, even when their start is not aligned.
+pub proof fn lemma_exec_span_refines_model(va: u64, s: Span)
+    ensures crate::kpti_plan::overlaps(va, s.start, s.len) == in_span(va, s),
+{
+    let x = s.start;
+    assert(x & !0xfffu64 == x - x % 4096u64) by (bit_vector);
+}
+
+/// A page is selected precisely when its 4096-byte interval and the
+/// nonempty span intersect. Integer ends do not wrap at the address limit.
+pub proof fn lemma_exec_page_intersection(va: u64, s: Span)
+    requires crate::kpti_plan::aligned(va),
+    ensures crate::kpti_plan::overlaps(va, s.start, s.len) == (
+        s.len != 0 && (va as int) < s.start + s.len && (s.start as int) < va + 4096),
+{
+    let x = s.start;
+    assert((va & 0xfff == 0) ==> (((x & !0xfffu64) <= va) ==
+        ((x as u128) < (va as u128) + 4096u128))) by (bit_vector);
 }
 
 /// `paging::kpti::allowed`: the allowlist as a predicate over spans.

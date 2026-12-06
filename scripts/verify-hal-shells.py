@@ -187,8 +187,8 @@ E1000_OK = [
     r"core::ptr::(read|write)_volatile\(crate::phys::ptr::<u32>\(addr\)(, val)?\)",
     r"core::ptr::read_volatile\(Self::desc_ptr\(&self\.(rx|tx)_ring, (i|self\.tx_next)\)\)",
     r"core::ptr::write_volatile\(Self::desc_ptr\(&(self|nic)\.(rx|tx)_ring, i\), (d|t|fresh)\)",
-    # TX copy: frame.len() <= BUF_SIZE checked at entry; RX copy: len from rx_plan.
-    r"core::ptr::copy_nonoverlapping\( frame\.as_ptr\(\), crate::phys::ptr::<u8>\(addr\), frame\.len\(\), \)",
+    # TX copy: length from tx_len; RX copy: length from rx_plan.
+    r"core::ptr::copy_nonoverlapping\( frame\.as_ptr\(\), crate::phys::ptr::<u8>\(addr\), usize::from\(len\), \)",
     r"core::ptr::copy_nonoverlapping\( crate::phys::ptr::<u8>\(rb\) as \*const u8, out\.as_mut_ptr\(\), len, \)",
 ]
 
@@ -202,8 +202,10 @@ def check_e1000(s, errs):
         fail(errs, "e1000", "desc_ptr must use the proved desc_offset")
     if "ring::buf_loc(i % RING_LEN)" not in s:
         fail(errs, "e1000", "buf_addr must use the proved buf_loc")
-    if "if frame.is_empty() || frame.len() > BUF_SIZE" not in s:
-        fail(errs, "e1000", "transmit must bound frame.len() by BUF_SIZE")
+    for expr in ('let len = ring::tx_len(frame.len()).ok_or("e1000 frame length out of range")?;',
+                 'if !self.gate(addr, u64::from(len))', 'encode_tx_desc(addr, len)'):
+        if expr not in s:
+            fail(errs, "e1000", "TX grant, copy and descriptor must use tx_len")
     if not re.search(r"if let Some\(len\) = plan\.copy \{\s*unsafe \{\s*core::ptr::copy_nonoverlapping\(\s*crate::phys::ptr::<u8>\(rb\)", s) \
             or not re.search(r"ring::rx_plan\(\s*res,\s*out\.len\(\),", s):
         fail(errs, "e1000", "receive must follow the proved rx_plan")
@@ -248,6 +250,7 @@ MUTANTS = [
     ("hwcap.rs", "nomem, nostack, preserves_flags", "nostack, preserves_flags", "hwcap: asm may touch memory"),
     ("kstack.rs", "!ENTERED.swap(true", "!ENTERED.load(", "kstack: entered twice"),
     ("pagebuf.rs", "const LEN: usize = PAGE_SIZE as usize;", "const LEN: usize = 2 * PAGE_SIZE as usize;", "pagebuf: view past the frame"),
+    ("e1000.rs", "self.gate(addr, u64::from(len))", "self.gate(addr, 1)", "e1000: TX grant shorter than descriptor"),
     ("e1000.rs", "ring.addr() + self::ring::desc_offset(i)", "ring.addr() + (i * 16) as u64", "e1000: unreduced descriptor index"),
     ("e1000.rs", "if let Some(len) = plan.copy {\n                // SAFETY", "if let Some(len) = Some(out.len()) {\n                // SAFETY", "e1000: RX copy length not from rx_plan"),
     ("e1000.rs", "fn wr(&self, reg: u64, val: u32) {\n        let Some(addr) = ring::reg_addr(self.bar0, reg) else {\n            return;\n        };", "fn wr(&self, reg: u64, val: u32) {\n        let addr = self.bar0 + reg;", "e1000: MMIO write address not from reg_addr"),

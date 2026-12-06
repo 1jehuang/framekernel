@@ -100,6 +100,22 @@ pub fn buf_loc(i: usize) -> (usize, u64) {
     (i / BUFS_PER_FRAME, ((i % BUFS_PER_FRAME) * BUF_SIZE) as u64)
 }
 
+/// Admit exactly the nonempty frames that fit a TX slot. The returned descriptor
+/// length is lossless and also bounds the CPU copy and DMA grant check.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r.is_some() == (1 <= n <= BUF_SIZE),
+        r.is_some() ==> r.unwrap() as int == n as int,
+))]
+pub fn tx_len(n: usize) -> Option<u16> {
+    if n == 0 || n > BUF_SIZE {
+        None
+    } else {
+        Some(n as u16)
+    }
+}
+
 /// Decode a legacy RX descriptor write-back: `Some(Ok(len))` once DD is set
 /// on an EOP descriptor with no errors; `Some(Err(()))` for a completed but
 /// unusable descriptor; `None` while the device still owns it.
@@ -107,6 +123,9 @@ pub fn buf_loc(i: usize) -> (usize, u64) {
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         r.is_none() == (desc[12] & DESC_DD == 0),
+        desc[12] & DESC_DD != 0 && desc[12] & RX_EOP != 0 && desc[13] == 0
+            && 1 <= desc[8] as int + desc[9] as int * 256 <= BUF_SIZE
+            ==> (r matches Some(Ok(_))),
         r matches Some(Ok(len)) ==> 1 <= len <= BUF_SIZE
             && len as int == desc[8] as int + desc[9] as int * 256
             && desc[12] & RX_EOP != 0 && desc[13] == 0,
@@ -229,6 +248,26 @@ mod tests {
                 halt: false
             }
         );
+    }
+
+    #[test]
+    fn tx_length_fits_one_slot_without_narrowing() {
+        for n in 1..=BUF_SIZE {
+            assert_eq!(tx_len(n).map(usize::from), Some(n));
+        }
+        for n in [0, BUF_SIZE + 1, u16::MAX as usize + 2, usize::MAX] {
+            assert_eq!(tx_len(n), None);
+        }
+    }
+
+    #[test]
+    fn valid_rx_lengths_are_not_dropped() {
+        let mut d = [0; 16];
+        d[12] = DESC_DD | RX_EOP;
+        for len in 1..=BUF_SIZE {
+            d[8..10].copy_from_slice(&(len as u16).to_le_bytes());
+            assert_eq!(decode_rx_desc(&d), Some(Ok(len)));
+        }
     }
 
     #[test]

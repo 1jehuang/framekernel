@@ -292,9 +292,7 @@ impl E1000 {
 
     /// Copy one Ethernet frame into the next TX slot and ring the tail doorbell.
     pub fn transmit(&mut self, frame: &[u8]) -> Result<(), &'static str> {
-        if frame.is_empty() || frame.len() > BUF_SIZE {
-            return Err("e1000 frame length out of range");
-        }
+        let len = ring::tx_len(frame.len()).ok_or("e1000 frame length out of range")?;
         let i = self.tx_next;
         // SAFETY: `i < RING_LEN`; descriptor lies within the owned TX ring frame.
         let cur = unsafe { core::ptr::read_volatile(Self::desc_ptr(&self.tx_ring, i)) };
@@ -302,7 +300,7 @@ impl E1000 {
             return Err("e1000 TX ring full");
         }
         let addr = buf_addr(&self.tx_bufs, i);
-        if !self.gate(addr, frame.len() as u64) {
+        if !self.gate(addr, u64::from(len)) {
             return Err("e1000 TX buffer not granted to device");
         }
         // SAFETY: `addr..addr+BUF_SIZE` is a driver-owned DMA buffer half-frame and
@@ -311,10 +309,10 @@ impl E1000 {
             core::ptr::copy_nonoverlapping(
                 frame.as_ptr(),
                 crate::phys::ptr::<u8>(addr),
-                frame.len(),
+                usize::from(len),
             )
         };
-        let d = encode_tx_desc(addr, frame.len() as u16);
+        let d = encode_tx_desc(addr, len);
         // SAFETY: Same descriptor bounds as above.
         unsafe { core::ptr::write_volatile(Self::desc_ptr(&self.tx_ring, i), d) };
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
