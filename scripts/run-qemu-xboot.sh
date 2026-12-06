@@ -35,6 +35,10 @@ cc -O2 -static crates/usertest/snap_xboot.c -o "$STAGE/bin/snap_xboot"
 python3 -c 'import sys; sys.stdout.buffer.write(bytes((i * 13 + 1) & 255 for i in range(8192)))' \
   > "$STAGE/xboot/shared.dat"
 
+# Every boot starts with the clean base. Only the sealed snapshot can
+# supply the pending tracked bytes and the entirely new file on boot 2.
+printf 'base\n' > "$STAGE/xboot/tracked"
+
 mkvars() { # name attr hexbyte
   python3 scripts/ovmf-set-var.py "$VARS_TMPL" "$RUN/$1.fd" RkSnapKey \
     5a1d0c3e-7b2f-4e8a-9c61-2f4b8d0e7a13 "$2" "$(printf "$3%.0s" $(seq 32))"

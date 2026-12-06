@@ -147,8 +147,26 @@ static int orphan_ok(void) {
     return pwrite(orphan_fd, "Z", 1, 0) == 1 && pread(orphan_fd, b, 1, 0) == 1 && b[0] == 'Z';
 }
 
+/* Reopen by path: restored anonymous pages or inherited open file
+ * descriptors alone do not prove recovery of closed workspace files. */
+static const unsigned char dirty[] = "pending\0workspace\n";
+static const unsigned char loose[] = "untracked\0bytes\n";
+static int workspace_file(const char *path, const unsigned char *want, size_t len, int prepare) {
+    int fd = open(path, prepare ? O_WRONLY | O_TRUNC | O_CREAT : O_RDONLY, 0600);
+    if (fd < 0) return 0;
+    unsigned char bytes[64];
+    int ok = prepare ? write(fd, want, len) == (ssize_t)len :
+        read(fd, bytes, sizeof bytes) == (ssize_t)len && memcmp(bytes, want, len) == 0;
+    return close(fd) == 0 && ok;
+}
+
 static int clone_body(void) {
     long long m = ns(CLOCK_MONOTONIC), r = ns(CLOCK_REALTIME);
+    if (!workspace_file("/xboot/tracked", dirty, sizeof dirty, 0) ||
+        !workspace_file("/xboot/untracked", loose, sizeof loose, 0)) {
+        fprintf(stderr, "xboot: named workspace bytes missing after thaw\n");
+        _exit(98);
+    }
     int bad = canary != 0x5eedf00dUL;
     /* thaw resumes the frozen view: a little later, never the new uptime */
     bad |= (m < frozen_mono || m > frozen_mono + 2000000000LL) << 1;
@@ -162,6 +180,8 @@ static int clone_body(void) {
 }
 
 static int export_stage(int sc) {
+    CHECK(workspace_file("/xboot/tracked", dirty, sizeof dirty, 1));
+    CHECK(workspace_file("/xboot/untracked", loose, sizeof loose, 1));
     canary = 0x5eedf00dUL;
     frozen_mono = ns(CLOCK_MONOTONIC);
     frozen_real = ns(CLOCK_REALTIME);
