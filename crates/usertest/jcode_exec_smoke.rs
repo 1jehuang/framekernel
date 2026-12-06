@@ -96,6 +96,12 @@ fn main() {
     );
     let out = call("read", format!("{{\"file_path\":\"{}\"}}", esc(&file)));
     assert!(out.contains("hello kernel"), "read after edit: {out}");
+    let patch = "*** Begin Patch\n*** Add File: patched.txt\n+framekernel-worker-marker\n*** End Patch";
+    call("apply_patch", format!("{{\"patch_text\":\"{}\"}}", esc(patch)));
+    let out = call("agentgrep", format!(
+        "{{\"mode\":\"grep\",\"path\":\"{}\",\"query\":\"framekernel-worker-marker\"}}", esc(dir)
+    ));
+    assert!(out.contains("patched.txt"), "search did not find the patched file: {out}");
     drop(tx);
     let status = child.wait().expect("wait exec-worker");
     assert!(status.success(), "exec-worker exit {status}");
