@@ -91,6 +91,7 @@ else
   python3 scripts/verify-port-asm.py --selftest "$B/boot-uefi.efi"
   # Lean certificate over the actual release BSP switch bytes and PE addresses.
   python3 scripts/verify-uefi-stack-lean.py "$B/boot-uefi.efi"
+  python3 scripts/verify-syscall-push-lean.py "$B/boot-uefi.efi" "$B/boot_uefi.pdb"
   # KP-1: .kentry/.kdata spans, stub placement and .kdata allowlist of the built image.
   python3 scripts/check-kpti-image.py --selftest "$B/boot-uefi.efi" "$B/boot_uefi.pdb"
 fi
