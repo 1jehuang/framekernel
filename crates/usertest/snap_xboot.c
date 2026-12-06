@@ -116,8 +116,11 @@ static int running_mapper_sees_write(void) {
 static int shm_round(void) {
     char c;
     int st;
+    fprintf(stderr, "xboot: exercising anonymous shared write\n");
     anon[0] = 0x11;
+    fprintf(stderr, "xboot: exercising file-backed shared write\n");
     fmap[0] = 0x22;
+    fprintf(stderr, "xboot: waking shared-memory peer\n");
     if (write(wake[1], "w", 1) != 1 || read(ack[0], &c, 1) != 1) return 1;
     int bad = (anon[4096] != 0x33 || fmap[4096] != 0x44) << 1;
     unsigned char b = 0;
@@ -172,6 +175,7 @@ static int clone_body(void) {
     bad |= (m < frozen_mono || m > frozen_mono + 2000000000LL) << 1;
     bad |= (r < frozen_real) << 2;
     bad |= !orphan_ok() << 3;
+    fprintf(stderr, "xboot: clone verified named workspace files\n");
     int sr = shm_round();
     if (sr) fprintf(stderr, "clone shm_round=%#x\n", sr);
     bad |= (sr != 0) << 4;
@@ -204,13 +208,17 @@ static int export_stage(int sc) {
     CHECK(kid >= 0);
     if (kid == 0) kid_body();
     usleep(100000); /* the child parks in read() */
+    fprintf(stderr, "xboot: freezing tree\n");
     long id = syscall(SYS_ioctl, sc, RK_FREEZE, FREEZE_TREE);
+    fprintf(stderr, "xboot: freeze returned %ld\n", id);
     if (id == 0) clone_body();
     CHECK(id > 0);
     /* The live process changes its copy; the snapshot must not see it. */
     CHECK(pwrite(orphan_fd, "LIVE", 4, 0) == 4);
     int st;
+    fprintf(stderr, "xboot: thawing snapshot\n");
     long c = syscall(SYS_ioctl, sc, RK_THAW, id);
+    fprintf(stderr, "xboot: thaw returned %ld\n", c);
     CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st));
     if (WEXITSTATUS(st) != 42) fprintf(stderr, "local clone exit %d\n", WEXITSTATUS(st));
     CHECK(WEXITSTATUS(st) == 42);
@@ -262,7 +270,9 @@ static int import_stage(int sc, int fd) {
     if (id <= 0) fprintf(stderr, "import -> %ld\n", id);
     CHECK(id > 0);
     int st;
+    fprintf(stderr, "xboot: thawing snapshot\n");
     long c = syscall(SYS_ioctl, sc, RK_THAW, id);
+    fprintf(stderr, "xboot: thaw returned %ld\n", c);
     CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st));
     if (WEXITSTATUS(st) != 42) fprintf(stderr, "xboot clone exit %d\n", WEXITSTATUS(st));
     CHECK(WEXITSTATUS(st) == 42);
