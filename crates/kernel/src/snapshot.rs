@@ -206,7 +206,7 @@ pub fn apply_incremental_delta(
                 }
                 vfs.link("/", to, &entry.path, false)?;
             }
-            VfsChangeKind::FileModified { digest, mode, .. } => {
+            VfsChangeKind::FileModified { digest, mode, size } => {
                 let bytes = delta
                     .new_blobs
                     .iter()
@@ -214,6 +214,12 @@ pub fn apply_incremental_delta(
                     .map(|(_, b)| Arc::clone(b))
                     .or_else(|| cas.get(&digest, reader))
                     .ok_or(VfsError::NotFound)?;
+                // A manifest key is not evidence that an uploaded/restored
+                // blob has the advertised bytes. Never overwrite the base
+                // file with a truncated or mislabelled payload.
+                if bytes.len() != size || CasDigest::of(&bytes) != digest {
+                    return Err(VfsError::Io);
+                }
                 vfs.write_file_mode("/", &entry.path, &bytes, mode)?;
             }
         }
@@ -386,6 +392,26 @@ mod tests {
 
         // Mandatory CSPRNG divergence across forks.
         assert_ne!(t1.rng.next_u64(), t2.rng.next_u64());
+    }
+
+    #[test]
+    fn restore_rejects_corrupt_or_wrong_length_blob_before_replacing_file() {
+        let mut cas = SharedCasCache::new(4096);
+        let mut vfs = CowVfs::new(4096);
+        vfs.write_file("/workspace", "pending", b"old").unwrap();
+        let digest = CasDigest::of(b"new");
+        for (size, blob) in [(3, &b"bad"[..]), (4, &b"new"[..])] {
+            let delta = IncrementalDelta {
+                changes: alloc::vec![VfsDiffEntry {
+                    path: "/workspace/pending".into(),
+                    kind: VfsChangeKind::FileModified { digest, size, mode: 0o644 },
+                }],
+                new_blobs: alloc::vec![(digest, Arc::from(blob))],
+                total_blob_bytes: blob.len(),
+            };
+            assert_eq!(apply_incremental_delta(&mut vfs, &delta, &mut cas, Reader::ControlPlane), Err(VfsError::Io));
+            assert_eq!(&*vfs.read_file("/workspace", "pending").unwrap(), b"old");
+        }
     }
 
     #[test]
