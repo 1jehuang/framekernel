@@ -208,3 +208,106 @@ fn place(
     }
     true
 }
+
+/// One pass of the owner’s `note` scan. A free slot is only a candidate:
+/// a concurrent prune can fill it before the owner's compare-exchange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub enum Observation {
+    Found,
+    Vacant(usize),
+    Full,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    #[verifier::prophetic]
+    pub open spec fn missed<F: Fn(usize) -> u64>(get: F, j: usize, root: u64, occupied: bool) -> bool {
+        exists|v: u64| v != root && (!occupied || v != 0) && get.ensures((j,), v)
+    }
+}
+
+/// Distinct loads, not an atomic snapshot. A negative answer has a non-root
+/// observation at *each* slot. In particular a stable witness cannot be missed.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall|j: usize| j < SLOTS ==> get.requires((j,)),
+    ensures
+        out == Observation::Found ==> exists|j: usize| j < SLOTS && get.ensures((j,), root),
+        out != Observation::Found ==> forall|j: usize| j < SLOTS ==>
+            #[trigger] missed(get, j, root, false),
+        out == Observation::Full ==> forall|j: usize| j < SLOTS ==>
+            #[trigger] missed(get, j, root, true),
+        match out { Observation::Vacant(j) => j < SLOTS && get.ensures((j,), 0), _ => true },
+))]
+pub fn observe<F: Fn(usize) -> u64>(root: u64, get: F) -> Observation {
+    let mut i = 0;
+    let mut free: Option<usize> = None;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= SLOTS,
+            forall|j: usize| j < SLOTS ==> get.requires((j,)),
+            forall|j: usize| j < i ==> #[trigger] missed(get, j, root, false),
+            free.is_none() ==> forall|j: usize| j < i ==> #[trigger] missed(get, j, root, true),
+            match free { Some(j) => j < i && get.ensures((j,), 0), None => true },
+        decreases SLOTS - i,
+    ))]
+    while i < SLOTS {
+        let v = get(i);
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(get.ensures((i,), v)); }
+        if v == root {
+            return Observation::Found;
+        }
+        if v == 0 && free.is_none() {
+            free = Some(i);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(missed(get, i, root, false));
+            assert(free.is_none() ==> missed(get, i, root, true));
+        }
+        i += 1;
+    }
+    match free {
+        Some(j) => Observation::Vacant(j),
+        None => Observation::Full,
+    }
+}
+
+/// Skip only if overflow was clear *and* every slot can return a non-root
+/// value. No assumption that the observations form a coherent snapshot.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(held =>
+    requires forall|j: usize| j < SLOTS ==> get.requires((j,)),
+    ensures
+        overflow ==> held,
+        !held ==> forall|j: usize| j < SLOTS ==> #[trigger] missed(get, j, root, false),
+        held && !overflow ==> exists|j: usize| j < SLOTS && get.ensures((j,), root),
+))]
+pub fn may_hold<F: Fn(usize) -> u64>(overflow: bool, root: u64, get: F) -> bool {
+    overflow || matches!(observe(root, get), Observation::Found)
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+    use core::cell::Cell;
+
+    #[test]
+    fn live_scan_checks_overflow_before_slots_and_a_late_hit_after_a_hole() {
+        let next = Cell::new(0usize);
+        let load = |i| {
+            assert_eq!(i, next.get());
+            next.set(i + 1);
+            [0, 2, 3, 4][i]
+        };
+        assert!(may_hold(true, 9, load));
+        assert_eq!(next.get(), 0);
+        assert!(may_hold(false, 4, load));
+        assert_eq!(next.get(), SLOTS);
+        next.set(0);
+        assert_eq!(observe(9, load), Observation::Vacant(0));
+        assert_eq!(next.get(), SLOTS);
+    }
+}

@@ -149,23 +149,13 @@ pub mod rootset {
         // First: a prune interrupting the rest of this keeps `last`.
         s.set_last(root);
         loop {
-            let mut free = None;
-            let mut i = 0;
-            while i < SLOTS {
-                let v = s.get(i);
-                if v == root {
-                    return;
-                }
-                if v == 0 && free.is_none() {
-                    free = Some(i);
-                }
-                i += 1;
-            }
-            match free {
-                Some(i) if s.cas_free(i, root) => return,
+            use crate::rootset_plan::{Observation, observe};
+            match observe(root, |i| s.get(i)) {
+                Observation::Found => return,
+                Observation::Vacant(i) if s.cas_free(i, root) => return,
                 // Raced with a prune on this CPU: rescan.
-                Some(_) => continue,
-                None => {
+                Observation::Vacant(_) => continue,
+                Observation::Full => {
                     s.set_ovf(true);
                     return;
                 }
@@ -210,17 +200,7 @@ pub mod rootset {
 
     /// May this CPU hold translations of `root`?
     pub fn holds<S: Slots>(s: &S, root: u64) -> bool {
-        if s.ovf() {
-            return true;
-        }
-        let mut i = 0;
-        while i < SLOTS {
-            if s.get(i) == root {
-                return true;
-            }
-            i += 1;
-        }
-        false
+        crate::rootset_plan::may_hold(s.ovf(), root, |i| s.get(i))
     }
 }
 

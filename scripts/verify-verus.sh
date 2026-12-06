@@ -57,6 +57,14 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/kpti_shadow.rs|crates/hal/src/kpti_shadow.rs|let src = if i < KERNEL_HALF_SLOT|let src = if i <= KERNEL_HALF_SLOT|shadow imports first kernel slot from unrestricted process root"
+  "crates/hal/verus/kpti_shadow.rs|crates/hal/src/kpti_shadow.rs|while i < 512 {|while i < 511 {|shadow leaves final PML4 slot uninitialized"
+  "crates/hal/verus/kpti_shadow.rs|crates/hal/src/kpti_shadow.rs|if i >= KERNEL_HALF_SLOT|if i > KERNEL_HALF_SLOT|refresh overwrites template kernel slot 256"
+  "crates/hal/verus/uart_tx.rs|crates/hal/src/uart_tx.rs|credit = emit(s, credit, 13);|credit = emit(s, credit, 10);|COM1 writes LF instead of inserting CR before LF"
+  "crates/kernel/verus/shm_wb_plan.rs|crates/kernel/src/shm_wb_plan.rs|if committed { &[] } else { pages }|if committed { &[] } else { &[] }|failed protected copy forgets dirty indices"
+  "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|return Observation::Found;|return Observation::Full;|root holder missed despite an observed match"
+  "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|free = Some(i);|return Observation::Vacant(i);|free candidate skips a later stable root"
+  "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|overflow \\|\\| matches!(observe|false \\|\\| matches!(observe|overflow CPU omitted from shootdown"
   "crates/kernel/verus/shm_cover.rs|crates/kernel/src/shm_cover.rs|                    busy = true;|                    busy = false;|running mapper contention silently skipped"
   "crates/kernel/verus/shm_cover.rs|crates/kernel/src/shm_cover.rs|                    seen.push(r);|                    seen.push(0);|successful mapper visit records the wrong root"
   "crates/kernel/verus/shm_cover.rs|crates/kernel/src/shm_cover.rs|let outcome = visit(i, r);|let outcome = visit(0, r);|duplicate root visited using the wrong slot"

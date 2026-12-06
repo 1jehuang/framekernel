@@ -182,17 +182,11 @@ pub(crate) fn writeback_dirty(cur: &super::ProcessContext, o: &Arc<ShmObject>) {
     let acked = hal::tlb::stats().1 == failed0;
     if !crate::shm_wb_plan::keep_dirty(zapped, acked) {
         let p = taken.protected(crate::shm_dirty::WpAcked::after_acked_flush());
-        o.copy_back(Some(p.pages()));
+        let copied = o.copy_back(Some(p.pages()));
+        o.remark(crate::shm_wb_plan::retry_pages(p.pages(), copied));
     } else {
-        let pages: Vec<u64> = taken.pages().to_vec();
-        {
-            let _pages = o.pages();
-            let mut d = o.dirty.lock();
-            for &i in &pages {
-                d.mark(i);
-            }
-        }
-        o.copy_back(Some(&pages));
+        o.remark(taken.pages());
+        o.copy_back(Some(taken.pages()));
     }
     f.inflight.fetch_sub(1, Ordering::SeqCst);
 }
@@ -204,9 +198,10 @@ impl ShmObject {
     /// While a `writeback_dirty` has taken pages it has not copied yet,
     /// copy every page (`shm_wb_plan::peek_full`, Verus: the snapshot
     /// misses no write).
-    pub(crate) fn writeback_snapshot(&self) {
+    #[must_use]
+    pub(crate) fn writeback_snapshot(&self) -> bool {
         let Some(f) = self.file.as_ref() else {
-            return;
+            return true;
         };
         let only = {
             let _pages = self.pages();
@@ -218,13 +213,27 @@ impl ShmObject {
             }
         };
         if only.as_ref().is_some_and(|v| v.is_empty()) {
-            return;
+            return true;
         }
-        self.copy_back(only.as_deref());
+        self.copy_back(only.as_deref())
     }
 }
 
 impl ShmObject {
+    fn remark(&self, indices: &[u64]) {
+        if indices.is_empty() {
+            return;
+        }
+        let pages = self.pages();
+        let mut d = self.dirty.lock();
+        for i in indices {
+            // Truncate may have removed the frame since the take.
+            if pages.contains_key(i) {
+                d.mark(*i);
+            }
+        }
+    }
+
     /// Current payload of the backing file.
     pub(crate) fn file_data(&self) -> Option<Arc<FileData>> {
         let f = self.file.as_ref()?;
@@ -233,9 +242,9 @@ impl ShmObject {
 
     /// Copy the pages `only` (all resident pages if `None`) into the VFS
     /// payload where their bytes differ.
-    fn copy_back(&self, only: Option<&[u64]>) {
+    fn copy_back(&self, only: Option<&[u64]>) -> bool {
         let Some(f) = self.file.as_ref() else {
-            return;
+            return false;
         };
         let snap: Vec<(u64, alloc::boxed::Box<[u8; PAGE]>)> = {
             let pages = self.pages();
@@ -253,11 +262,11 @@ impl ShmObject {
             }
         };
         if snap.is_empty() {
-            return;
+            return true;
         }
         WB_PAGES.fetch_add(snap.len(), Ordering::Relaxed);
         let Ok(data) = f.vfs.read_file("/", &f.key) else {
-            return;
+            return false;
         };
         let mut out: Option<FileData> = None;
         for (i, b) in &snap {
@@ -266,14 +275,21 @@ impl ShmObject {
                 continue;
             }
             let nd = out.get_or_insert_with(|| FileData::clone(&data));
-            let _ = nd.write_at(*i as usize * PAGE, &b[..cur.len()]);
+            if nd.write_at(*i as usize * PAGE, &b[..cur.len()]).is_none() {
+                return false;
+            }
         }
         if let Some(nd) = out {
             // The file's delta was charged when the writable mapping was
             // made (`materialize`), and the length is unchanged: no quota
             // failure is possible here.
-            let _ = f.vfs.share().write_file_arc("/", &f.key, Arc::new(nd));
+            return f
+                .vfs
+                .share()
+                .write_file_arc("/", &f.key, Arc::new(nd))
+                .is_ok();
         }
+        true
     }
 
     /// Copy the payload's bytes of `[lo, hi)` into the frames that hold them

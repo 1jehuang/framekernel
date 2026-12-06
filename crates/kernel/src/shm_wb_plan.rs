@@ -179,3 +179,48 @@ pub const fn keep_dirty(zapped: bool, acked: bool) -> bool {
 pub const fn peek_full(inflight: bool) -> bool {
     inflight
 }
+
+/// Exactly the taken indices to re-record after a protected copy, without
+/// allocating another vector. An unsuccessful batch may have failed late.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    committed ==> r@.len() == 0,
+    !committed ==> r@ == pages@,
+))]
+#[inline]
+pub fn retry_pages(pages: &[u64], committed: bool) -> &[u64] {
+    if committed { &[] } else { pages }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    /// Lift the batch result to an arbitrary resident page: if this copy took
+    /// it, failed publication cannot retire its outstanding obligation.
+    pub proof fn no_lost_write_copy_outcome(p: Pg, index: u64, taken: Seq<u64>,
+        retry: Seq<u64>, committed: bool)
+        requires inv(p), p.wb == 2, taken.contains(index),
+            !committed ==> retry == taken, committed ==> retry.len() == 0,
+        ensures inv(Pg { wb: 0, dirty: p.dirty || retry.contains(index), clean: p.clean || committed, ..p }),
+    {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shm_dirty::{DirtySet, WpAcked};
+
+    #[test]
+    fn failed_protected_batch_retries_every_index_without_losing_new_faults() {
+        let mut dirty = DirtySet::new();
+        dirty.mark(2);
+        dirty.mark(17);
+        let batch = dirty.take().protected(WpAcked::after_acked_flush());
+        dirty.mark(3); // another write fault after take
+        for &i in retry_pages(batch.pages(), false) {
+            dirty.mark(i);
+        }
+        assert_eq!(dirty.indices(), [2, 3, 17]);
+        let retry = dirty.take().protected(WpAcked::after_acked_flush());
+        assert!(retry_pages(retry.pages(), true).is_empty());
+    }
+}

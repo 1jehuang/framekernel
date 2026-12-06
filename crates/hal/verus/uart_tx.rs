@@ -1,4 +1,4 @@
-//! Verus crate root for `crates/hal/src/uart_tx.rs` (production COM1 credit logic, included
+//! Verus crate root for `crates/hal/src/uart_tx.rs` (production batched COM1 request trace, included
 //! by path, never copied). Run: scripts/verify-verus.sh
 #![feature(proc_macro_hygiene)]
 #![allow(dead_code, unused_imports)]

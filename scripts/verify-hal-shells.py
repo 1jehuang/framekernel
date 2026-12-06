@@ -84,7 +84,7 @@ def fail(errs, mod, msg):
 def check_lib(s, errs):
     """COM1 16550 + isa-debug-exit: only out/in/hlt; outb/inb are private and
     only ever called on COM1+0..5 or QEMU_DEBUG_EXIT; credit logic is the
-    Verus-proved uart_tx::tx_step."""
+    Verus-proved uart_tx::send."""
     a = s.index("mod arch {")
     arch = s[a:balanced(s, s.index("{", a))]
     for b in asm_calls(arch):
@@ -105,8 +105,11 @@ def check_lib(s, errs):
         port = m.group(2).strip()
         if not re.fullmatch(r"COM1( \+ [0-5])?|QEMU_DEBUG_EXIT", port):
             fail(errs, "lib", f"port operand {port!r} not in contract")
-    if "crate::uart_tx::tx_step(credit)" not in arch:
-        fail(errs, "lib", "batched writer does not use uart_tx::tx_step")
+    batch = arch[arch.index("pub fn write_serial_batched"):arch.index("pub fn exit_qemu")]
+    if "crate::uart_tx::send(&mut Com1, bytes)" not in batch or unsafe_blocks(batch) != [
+        "if poll { while (inb(COM1 + 5) & 0x20) == 0 { core::hint::spin_loop(); } } outb(COM1, byte);"
+    ]:
+        fail(errs, "lib", "TX must emit the verified byte, polling THRE exactly when requested")
 
 
 def check_rtc(s, errs):
@@ -243,6 +246,7 @@ CHECKS = {
 MUTANTS = [
     ("lib.rs", 'asm!("hlt"', 'asm!("cli; hlt"', "lib: extra instruction"),
     ("lib.rs", "outb(QEMU_DEBUG_EXIT, code)", "outb(0x80, code)", "lib: foreign port"),
+    ("lib.rs", "if poll {", "if !poll {", "lib: omit requested THRE poll"),
     ("rtc.rs", 'in("dx") 0x71u16', 'in("dx") 0x72u16', "rtc: wrong data port"),
     ("rtc.rs", "reg | 0x80", "reg", "rtc: NMI re-enabled"),
     ("memtype.rs", 'asm!("rdmsr"', 'asm!("wrmsr"', "memtype: MSR write"),

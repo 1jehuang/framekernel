@@ -2,8 +2,12 @@
 
 use crate::mm::PhysFrame;
 
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+#[path = "kpti_shadow.rs"]
+mod kpti_shadow;
 #[path = "pt_core.rs"]
 pub(crate) mod pt_core;
+const _: () = assert!(crate::phys::KERNEL_HALF_SLOT == pt_core::KERNEL_HALF_SLOT);
 #[path = "protect_plan.rs"]
 pub(crate) mod protect_plan;
 
@@ -1452,7 +1456,7 @@ mod x86_64 {
             let s_addr = s.addr();
             core::mem::forget(s);
             // `s_addr` is a fresh exclusively owned frame; `root` and `t` are
-            // live PML4 frames (read only). Kani: `proves_fill_shadow`.
+            // live PML4 frames (read only). Verus: `kpti_shadow::filled`.
             walk::fill_shadow_in(&mut ActiveTables, s_addr, root, t);
             Some(s_addr)
         }
@@ -1461,17 +1465,7 @@ mod x86_64 {
         /// differ (a PDPT added or its USER bit promoted after the shadow
         /// was made). Returns whether anything changed (retry the access).
         pub(in super::super) fn sync_user_slot(root: u64, shadow: u64, va: u64) -> bool {
-            let i = p4_index(va);
-            if i >= crate::phys::KERNEL_HALF_SLOT || shadow == 0 {
-                return false;
-            }
-            let mut m = ActiveTables;
-            let want = walk::TableMemory::read(&m, root, i);
-            if walk::TableMemory::read(&m, shadow, i) == want {
-                return false;
-            }
-            walk::TableMemory::write(&mut m, shadow, i, want);
-            true
+            super::super::kpti_shadow::sync_user_in(&mut ActiveTables, root, shadow, va)
         }
 
         /// Boot check of the shadow layout on a scratch user root: entry
@@ -2569,22 +2563,7 @@ pub(crate) mod walk {
     };
     use super::*;
 
-    /// Fill the KPTI shadow PML4 `dst`: user-half slots (`< KERNEL_HALF_SLOT`)
-    /// from the process root `root`, kernel-half slots from the KPTI template
-    /// `tmpl` (which maps only the entry allowlist).
-    pub(crate) fn fill_shadow_in<M: TableMemory>(m: &mut M, dst: u64, root: u64, tmpl: u64) {
-        let mut i = 0;
-        while i < 512 {
-            let src = if i < crate::phys::KERNEL_HALF_SLOT {
-                root
-            } else {
-                tmpl
-            };
-            let e = m.read(src, i);
-            m.write(dst, i, e);
-            i += 1;
-        }
-    }
+    pub(crate) use super::kpti_shadow::fill_shadow_in;
 
     /// Allocate any missing intermediate tables (user-accessible) down to the
     /// page table covering `vaddr`, so a later leaf install there cannot fail.
@@ -3851,6 +3830,35 @@ mod tests {
             self.t.insert(self.next, [0; 512]);
             Some(self.next)
         }
+    }
+
+    #[test]
+    fn shadow_copy_and_refresh_preserve_template_half() {
+        use walk::TableMemory;
+        let mut m = Tables::default();
+        let root = m.alloc_table().unwrap();
+        let tmpl = m.alloc_table().unwrap();
+        let dst = m.alloc_table().unwrap();
+        for i in 0..512 {
+            m.write(root, i, 0x1001 + 4096 * i as u64);
+            m.write(tmpl, i, 0x8000_0000_0000_0003 + 4096 * i as u64);
+            m.write(dst, i, u64::MAX);
+        }
+        let source = m.t.clone();
+        walk::fill_shadow_in(&mut m, dst, root, tmpl);
+        assert_eq!(m.t[&root], source[&root]);
+        assert_eq!(m.t[&tmpl], source[&tmpl]);
+        for i in 0..512 {
+            let kernel = i >= crate::phys::KERNEL_HALF_SLOT;
+            let va = (if kernel { 0xffff_0000_0000_0000 } else { 0 }) | ((i as u64) << 39);
+            let expected = source[&if kernel { tmpl } else { root }][i];
+            assert_eq!(m.read(dst, i), expected);
+            m.write(root, i, 0);
+            assert_eq!(kpti_shadow::sync_user_in(&mut m, root, dst, va), !kernel);
+            assert_eq!(m.read(dst, i), if kernel { expected } else { 0 });
+            assert!(!kpti_shadow::sync_user_in(&mut m, root, dst, va));
+        }
+        assert!(!kpti_shadow::sync_user_in(&mut m, 0, 0, 0));
     }
 
     #[test]

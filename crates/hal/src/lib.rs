@@ -189,31 +189,22 @@ mod arch {
     /// so 16 bytes fit. Halves the port I/O (each a VM exit under KVM).
     /// Caller must be the only COM1 transmitter (see `serial_write_str`).
     pub fn write_serial_batched(bytes: &[u8]) {
-        let mut credit = 0u32;
-        let mut put = |b: u8| {
-            // Verus-proved `uart_tx::tx_step`: poll exactly when no credit is
-            // left; at most TX_FIFO bytes follow each THRE observation.
-            let (poll, next) = crate::uart_tx::tx_step(credit);
-            // SAFETY: COM1 LSR (0x3FD) and THR (0x3F8) are standard 16550
-            // ports; per `tx_step` the FIFO space proven free by the last
-            // THRE observation is never exceeded, and the caller excludes
-            // other writers.
-            unsafe {
-                if poll {
-                    while (inb(COM1 + 5) & 0x20) == 0 {
-                        core::hint::spin_loop();
+        struct Com1;
+        impl crate::uart_tx::Sink for Com1 {
+            #[inline]
+            fn put(&mut self, poll: bool, byte: u8) {
+                // SAFETY: early COM1 uses the standard 16550 LSR and THR ports.
+                unsafe {
+                    if poll {
+                        while (inb(COM1 + 5) & 0x20) == 0 {
+                            core::hint::spin_loop();
+                        }
                     }
+                    outb(COM1, byte);
                 }
-                outb(COM1, b);
             }
-            credit = next;
-        };
-        for &b in bytes {
-            if b == b'\n' {
-                put(b'\r');
-            }
-            put(b);
         }
+        crate::uart_tx::send(&mut Com1, bytes);
     }
 
     pub fn exit_qemu(code: u8) -> ! {
