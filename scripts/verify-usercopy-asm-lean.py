@@ -18,14 +18,25 @@ ENV = dict(os.environ, PATH=f"{Path.home()}/.elan/bin:{os.environ['PATH']}")
 
 def main(image):
     proof = (LEAN / 'RkProofs/UsercopyAsm.lean').read_text()
+    symbols = subprocess.check_output(['nm', '-SC', image], text=True).splitlines()
     bodies = set()
     for site in ('from_user_site', 'to_user_site'):
         sym = 'hal::uaccess::instruction_copy::' + site
         out = subprocess.check_output(['objdump', '-dwC', '--disassemble=' + sym, image], text=True)
         if 'file format elf64-x86-64' not in out or out.count(f'<{sym}>:') != 1:
             sys.exit(f'missing or ambiguous x86-64 symbol: {sym}')
-        rows = re.findall(r'^\s*[0-9a-f]+:\t([0-9a-f ]+)\t', out, re.M)
-        body = bytes.fromhex(' '.join(rows))
+        entries = [line.split() for line in symbols if line.endswith(' ' + sym)]
+        if len(entries) != 1 or entries[0][2].lower() != 't':
+            sys.exit(f'expected one text symbol: {sym}')
+        start, size = (int(x, 16) for x in entries[0][:2])
+        data = bytearray()
+        for addr, row in re.findall(r'^\s*([0-9a-f]+):\t([0-9a-f ]+)\t', out, re.M):
+            if int(addr, 16) != start + len(data):
+                sys.exit(f'noncontiguous disassembly: {sym}')
+            data.extend(bytes.fromhex(row))
+        if len(data) != size:
+            sys.exit(f'incomplete symbol bytes: {sym}')
+        body = bytes(data)
         if not body or body in bodies:
             sys.exit(f'empty or folded directional copy site: {sym}')
         bodies.add(body)
