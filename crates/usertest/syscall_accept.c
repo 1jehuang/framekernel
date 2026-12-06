@@ -34,6 +34,13 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Guest diagnostics: identify which blocking subtest was entered even
+ * when its CHECK never returns and the QEMU watchdog stops the run. */
+#define RUN_SUBTEST(expr) do { \
+    fprintf(stderr, "syscall_accept: starting %s\n", #expr); \
+    CHECK((expr) == 0); \
+} while (0)
+
 #define CHECK(c)                                                    \
     do {                                                            \
         if (!(c)) {                                                 \
@@ -1904,16 +1911,11 @@ static int path_page_edge_accept(void) {
 }
 
 int main(void) {
-    if (path_page_edge_accept() != 0)
-        return 1;
-    if (hostile_paths_accept() != 0)
-        return 1;
-    if (hostile_symlinks_accept() != 0)
-        return 1;
-    if (select_wakeup_accept() != 0)
-        return 1;
-    if (chmod_mode_accept() != 0)
-        return 1;
+    RUN_SUBTEST(path_page_edge_accept());
+    RUN_SUBTEST(hostile_paths_accept());
+    RUN_SUBTEST(hostile_symlinks_accept());
+    RUN_SUBTEST(select_wakeup_accept());
+    RUN_SUBTEST(chmod_mode_accept());
     int fd = open("/workspace/sa.txt", O_CREAT | O_TRUNC | O_RDWR, 0644);
     CHECK(fd >= 0);
     CHECK(write(fd, "hello", 5) == 5);
@@ -2359,21 +2361,21 @@ int main(void) {
         CHECK(s.tv_sec > r.tv_sec || (s.tv_sec == r.tv_sec && s.tv_nsec >= r.tv_nsec));
     }
 
-    CHECK(snapshot_accept() == 0);
-    CHECK(snapshot_threads_accept(0) == 0);
-    CHECK(snapshot_threads_accept(1) == 0);
-    CHECK(snapshot_tree_accept(0) == 0);
-    CHECK(snapshot_tree_accept(1) == 0);
-    CHECK(snapshot_image_accept() == 0);
-    CHECK(snapshot_image_file_accept() == 0);
-    CHECK(snapshot_protnone_accept() == 0);
-    CHECK(mmap_fresh_files_accept() == 0);
-    CHECK(msg_iov_accept() == 0);
-    CHECK(splice_accept() == 0);
-    CHECK(inet_accept() == 0);
-    CHECK(unix_named() == 0);
-    CHECK(tenant_unix_isolation() == 0);
-    CHECK(raced_unmap_accept() == 0);
+    RUN_SUBTEST(snapshot_accept());
+    RUN_SUBTEST(snapshot_threads_accept(0));
+    RUN_SUBTEST(snapshot_threads_accept(1));
+    RUN_SUBTEST(snapshot_tree_accept(0));
+    RUN_SUBTEST(snapshot_tree_accept(1));
+    RUN_SUBTEST(snapshot_image_accept());
+    RUN_SUBTEST(snapshot_image_file_accept());
+    RUN_SUBTEST(snapshot_protnone_accept());
+    RUN_SUBTEST(mmap_fresh_files_accept());
+    RUN_SUBTEST(msg_iov_accept());
+    RUN_SUBTEST(splice_accept());
+    RUN_SUBTEST(inet_accept());
+    RUN_SUBTEST(unix_named());
+    RUN_SUBTEST(tenant_unix_isolation());
+    RUN_SUBTEST(raced_unmap_accept());
     printf("syscall_accept: PASS\n");
     return 0;
 }
