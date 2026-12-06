@@ -29,3 +29,7 @@ jobs:
              | grep -v '^$' | grep -vxE 'propext|Classical.choice|Quot.sound' | grep -q .; then exit 1; fi
       - name: Lean-Rust link gate (drift + proofs + mutants)
         run: ./scripts/verify-lean-link.sh
+      - name: Lean BIOS trampoline (actual linked Multiboot2 ELF)
+        run: |
+          rustup target add --toolchain stable x86_64-unknown-none x86_64-unknown-linux-musl
+          ./scripts/verify-bios-lean.sh

@@ -34,6 +34,12 @@ with open(p, "r+b") as f:
     f.seek(0); f.write(b)
 ELFFIX
 
+# Proof CI needs the exact post-fixup ELF that mcopy would put on disk.
+if [[ "${BIOS_ELF_ONLY:-0}" == 1 ]]; then
+  printf 'Built Multiboot2 ELF: %s\n' "$ELF"
+  exit 0
+fi
+
 GRUB_DIR=/usr/lib/grub/i386-pc
 WORK="$ROOT/target/bios-img"
 mkdir -p "$WORK"

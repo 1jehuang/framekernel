@@ -27,9 +27,9 @@ _start32:
     mov esi, ebx
     mov esp, offset ABS_BIOS_BOOT_STACK_TOP
 
-    // PML4[0..64] -> 64 contiguous PDPTs (identity 0..64 TiB with 1 GiB pages).
+    // PML4[0..64] -> 64 contiguous PDPTs (identity 0..32 TiB with 1 GiB pages).
     // Firmware may place 64-bit PCI BARs far above RAM (SeaBIOS with >4 GiB RAM
-    // uses e.g. 0xe00_0000_0000), so the map must cover the full physical space.
+    // uses e.g. 0xe00_0000_0000), so the large-page path also maps high physical addresses.
     xor ecx, ecx
 8:
     mov eax, ecx
@@ -52,7 +52,7 @@ _start32:
     test edx, (1 << 26)
     jz 2f
 
-    // 64 x 512 x 1 GiB identity pages (0..64 TiB)
+    // 64 x 512 x 1 GiB identity pages (0..32 TiB)
     xor ecx, ecx
 1:
     mov eax, ecx
@@ -136,7 +136,9 @@ bios_long_mode:
     mov gs, ax
     lea rsp, [rip + BIOS_BOOT_STACK_TOP]
     and rsp, -16
-    // rdi = magic, rsi = mbi phys (zero-extended by 32-bit moves)
+    // Define the high halves in 64-bit mode, independent of legacy-mode state.
+    mov edi, edi
+    mov esi, esi
     call bios_main
 6:
     hlt

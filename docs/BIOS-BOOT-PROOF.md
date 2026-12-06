@@ -1,0 +1,30 @@
+# Legacy BIOS trampoline: linked-image Lean proof
+
+**Boundary:** `_start32` in the final Multiboot2 ELF to the first instruction of `bios_main`. This is a conditional proof of our trampoline, not a proof that arbitrary firmware boots or that the kernel after the call is safe. The UEFI path is separate.
+
+## What the certificate says
+
+* The 32-bit entry clears IF and DF, saves the Multiboot magic and physical information pointer, and preserves them across CPUID using two stack words. The feature bit selects the supported bootstrap page size.
+* With 1 GiB pages the assembly builds 32,768 leaves (32 TiB, not 64 TiB). Without them it builds 2,048 leaves of 2 MiB (4 GiB). The loops terminate, write the modeled entries, and set PCD and PWT on the 3 to 4 GiB MMIO range. The proof reconstructs the address from the high and low dword stores. Both alternatives identity-translate the whole low image, including the code, GDT, tables and stack. An identity translation does not imply RAM exists at the address or prove an effective hardware memory type.
+* Under the processor assumptions below, the control-register and EFER writes enable IA-32e, the far jump selects the 64-bit code segment, and the relative `call` targets the linked `bios_main`. On entry, RDI and RSI contain the zero-extended input words, RSP equals the linked stack top minus eight (`RSP % 16 == 8`), and the return slot contains the actual address following `call`. The high halves of the incoming registers need not be zero.
+
+## How the proof is connected to the binary
+
+`scripts/bios-lean-image.py` extracts addresses, bytes, permissions and the zero-filled scratch extent from the **post-fixup ET_EXEC ELF that `build-bios-img.sh` copies into the disk image**. It uses ELF program headers, not a dump of the assembly source. It requires nonoverlapping identity-loaded segments, executable code and writable zero-initialized tables/stack. Lean checks relocation-sensitive byte equality for the 32-bit and 64-bit code and the GDT/GDTR. The encoding of each modeled instruction block is checked against those bytes.
+
+The modules under `proofs/lean/RkProofs/Bios*` separate the stack/CPUID projection, counted page-table stores, mode-switch instructions and image layout. The generated `linkedHandoff` specializes the shared theorem to the extracted artifact. The gate prints the ELF SHA-256, audits theorem axioms, and verifies that single-byte corruptions in nine independent copies are rejected. The digest identifies a run; it is **not** a substitute for checking instructions in the next build.
+
+## Reproduce
+
+```sh
+# Requires the pinned Lean toolchain (proofs/lean/lean-toolchain)
+# and stable Rust with the x86_64-unknown-none and x86_64-unknown-linux-musl targets.
+./scripts/verify-bios-lean.sh                                  # fresh release ELF
+./scripts/verify-bios-lean.sh path/to/post-fixup/kernel.elf    # audit one artifact
+QEMU_EXTRA_ARGS='-cpu qemu64,+pdpe1gb' ./scripts/run-qemu-bios.sh
+QEMU_EXTRA_ARGS='-cpu qemu64,-pdpe1gb' ./scripts/run-qemu-bios.sh
+```
+
+## What remains trusted
+
+The restricted x86 instruction semantics and their encodings are reviewed models, not a verified implementation of the complete x86 decoder. The ELF reader, GRUB loading the correct bytes and clearing BSS, and the processor/MMU behaving according to the modeled rules are trusted. Entry requires flat protected-mode CPL0 segments, appropriate control state, A20, supported features and address width, usable writable/nonaliasing scratch and stack, and no interfering interrupts, DMA or other writers. Code, descriptor and stack accesses must be physically supported. Hardware descriptor side effects, caches, faults, arbitrary asynchronous events and the body/validity of the Multiboot information structure are outside the theorem. QEMU boots exercise this boundary; they do not certify AWS hardware or the rest of the boot chain.

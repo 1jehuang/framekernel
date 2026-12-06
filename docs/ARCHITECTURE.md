@@ -121,6 +121,7 @@ Dependency direction is strictly acyclic:
 ## 5. Subsystem Designs
 
 ### 5.1 Boot and HAL (`crates/boot-uefi`, `crates/hal`)
+- The legacy BIOS path has a separate [linked trampoline proof](BIOS-BOOT-PROOF.md) for the Multiboot2 `_start32` to `bios_main` handoff. It does not verify GRUB, UEFI, or subsequent Rust initialization.
 - **Boot protocol**: x86_64 UEFI (`x86_64-unknown-uefi`) on QEMU/OVMF and bare-metal cloud hosts.
   - Collect UEFI memory map, ACPI RSDP pointer, and optional initramfs/cmdline from the ESP.
   - Call `ExitBootServices`, hand a normalized `BootInfo` (usable physical RAM regions, kernel image range, RSDP) to `kernel::kmain`.
