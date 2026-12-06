@@ -71,11 +71,15 @@ static pid_t kid;
 static void kid_body(void) {
     char c;
     if (read(wake[0], &c, 1) != 1) _exit(1);
+    fprintf(stderr, "xboot: peer received wake byte\n");
     unsigned char b = 0;
     int bad = anon[0] != 0x11 || fmap[0] != 0x22;
+    fprintf(stderr, "xboot: peer checking mapped-file coherence\n");
     bad |= (pread(shm_fd, &b, 1, 0) != 1 || b != 0x22) << 1;
+    fprintf(stderr, "xboot: peer read mapped file\n");
     anon[4096] = 0x33;
     fmap[4096] = 0x44;
+    fprintf(stderr, "xboot: peer acknowledging updated pages\n");
     if (write(ack[1], "k", 1) != 1) _exit(2);
     _exit(bad ? 20 + bad : 9);
 }
@@ -121,7 +125,9 @@ static int shm_round(void) {
     fprintf(stderr, "xboot: exercising file-backed shared write\n");
     fmap[0] = 0x22;
     fprintf(stderr, "xboot: waking shared-memory peer\n");
-    if (write(wake[1], "w", 1) != 1 || read(ack[0], &c, 1) != 1) return 1;
+    if (write(wake[1], "w", 1) != 1) return 1;
+    fprintf(stderr, "xboot: peer notification written\n");
+    if (read(ack[0], &c, 1) != 1) return 1;
     int bad = (anon[4096] != 0x33 || fmap[4096] != 0x44) << 1;
     unsigned char b = 0;
     bad |= (pread(shm_fd, &b, 1, 4096) != 1 || b != 0x44) << 2;
