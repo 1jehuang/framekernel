@@ -178,12 +178,20 @@ static int snapshot_accept(void) {
             int go[2], ok[2];
             if (pipe(go) || pipe(ok)) _exit(1);
             pid_t peer = fork(); /* live sharer outside the snapshot */
+            if (peer < 0) _exit(1);
             if (peer == 0) {
+                close(go[1]);
+                close(ok[0]);
                 char x;
                 if (read(go[0], &x, 1) != 1 || *w != 2) _exit(3);
                 *w = 3;
                 _exit(write(ok[1], "y", 1) == 1 ? 0 : 4);
             }
+            /* Leave only the peer holding the acknowledgement writer. If it
+               exits on a failed mapping assertion, read must see EOF rather
+               than hanging until the host kills the whole acceptance run. */
+            close(go[0]);
+            close(ok[1]);
             long sid = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
             if (sid == 0) { /* clone */
                 int bad = (*w != 1) | (memcmp(fm, "F1", 2) != 0) << 1;
