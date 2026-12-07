@@ -125,7 +125,52 @@ fn main() {
         }
     }
     println!("jcode exec-worker: two outstanding reads matched their request IDs");
+    // Cancel has no acknowledgement. Start a single shell (no descendants),
+    // observe it alive, then require it to disappear before the hook timeout.
+    // Follow up on the same worker, so EOF/restart cannot masquerade as cancel.
+    let cancel = id + 3;
+    let follow = id + 4;
+    let ready = std::path::Path::new(dir).join(".cancel-pid");
+    match std::fs::remove_file(&ready) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => panic!("clear hook readiness: {e}"),
+    }
+    writeln!(tx, "{{\"type\":\"run_hook\",\"id\":{cancel},\"command\":\"echo $$ > .cancel-pid && while :; do :; done\",\"working_dir\":\"{}\",\"timeout_ms\":30000}}", esc(dir)).unwrap();
+    tx.flush().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let pid: i32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&ready) {
+            if let Ok(pid) = text.trim().parse::<i32>() {
+                assert!(pid > 0);
+                break pid;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "hook never started");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+    // SAFETY: signal zero queries existence without signalling the process.
+    let probe = || unsafe { kill(pid, 0) };
+    assert_eq!(probe(), 0, "hook must be live before cancel");
+    writeln!(tx, "{{\"type\":\"cancel\",\"id\":{cancel}}}").unwrap();
+    writeln!(tx, "{{\"type\":\"run_hook\",\"id\":{follow},\"command\":\"echo cancel-followup-ok\",\"working_dir\":\"{}\",\"timeout_ms\":5000}}", esc(dir)).unwrap();
+    tx.flush().unwrap();
+    let mut reply = String::new();
+    assert!(rx.read_line(&mut reply).unwrap() > 0, "EOF after cancel");
+    assert!(reply.starts_with(&format!("{{\"type\":\"hook_result\",\"id\":{follow},"))
+        && reply.contains("\"exit_code\":0") && reply.contains("cancel-followup-ok"),
+        "misrouted or failed follow-up: {reply}");
+    while probe() == 0 {
+        assert!(std::time::Instant::now() < deadline, "cancelled hook {pid} remains live or unreaped");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(3), "expected ESRCH");
+    assert!(std::time::Instant::now() < deadline, "cancel/follow-up exceeded 5 s");
     drop(tx);
+    let mut extra = String::new();
+    assert_eq!(rx.read_line(&mut extra).unwrap(), 0, "unexpected late frame: {extra}");
+    println!("jcode exec-worker: in-flight hook cancelled and reaped, follow-up ID matched");
     let status = child.wait().expect("wait exec-worker");
     assert!(status.success(), "exec-worker exit {status}");
     println!("jcode exec-worker smoke: PASS ({ver})");
