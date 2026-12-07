@@ -11,6 +11,11 @@ SERIAL = 'guest/qemu-rustc.serial.log'
 
 
 def check(root, manifest):
+    markers = manifest.get('serial_markers')
+    if (SERIAL not in manifest.get('artifacts', {}) or not isinstance(markers, list)
+            or not markers or not all(isinstance(m, str) and m.strip() for m in markers)):
+        print('INVALID manifest: serial artifact and nonempty acceptance markers required')
+        return 1
     missing = invalid = False
     for name, expected in manifest['artifacts'].items():
         path = root / name

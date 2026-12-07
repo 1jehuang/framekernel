@@ -25,7 +25,11 @@ class WorkerEvidence(unittest.TestCase):
             manifest['serial_markers'].append('unseen')
             self.assertEqual(check(), 1)
             manifest['serial_markers'].clear()
+            self.assertEqual(check(), 1)
+            manifest['serial_markers'].append('worker pass')
             file.write_bytes(data.upper())
+            self.assertEqual(check(), 1)
+            manifest['artifacts'].clear()
             self.assertEqual(check(), 1)
 
 
