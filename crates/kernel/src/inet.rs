@@ -18,6 +18,7 @@ use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
 
+const EACCES: i64 = -13;
 pub const EPIPE: i64 = -32;
 pub const EAGAIN: i64 = -11;
 pub const EINVAL: i64 = -22;
@@ -339,10 +340,15 @@ impl Stack {
     }
 
     /// Route a destination: `0.0.0.0` means this host (Linux), 127.0.0.1 is
-    /// loopback, anything else goes out the external NIC if one is attached.
+    /// loopback. Permitted nonlocal unicast uses the attached external NIC.
     /// Returns the destination and whether it is external.
     fn route(&self, ep: IpEndpoint) -> Result<(IpEndpoint, bool), i64> {
         let IpAddress::Ipv4(ip) = ep.addr;
+        // Tenant sockets must never select IMDS, even if the NIC address
+        // would alias it to loopback. Trusted boot traffic does not use Stack.
+        if ip.octets() == [169, 254, 169, 254] {
+            return Err(EACCES);
+        }
         if ip.is_unspecified() {
             return Ok((
                 IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), ep.port),
@@ -1142,6 +1148,34 @@ mod tests {
         st.close(&mut srv);
         assert_eq!(st.socket_count(), 0);
         assert!(st.udp_ports.is_empty());
+    }
+
+    #[test]
+    fn tenant_metadata_denied_before_socket_or_wire_activity() {
+        use crate::smol_net::{FrameNic, Ipv4Config};
+        let mut st = Stack::new(0);
+        st.attach_ext(
+            ExtNic::Frames(FrameNic::new()),
+            [2, 0, 0, 0, 0, 1],
+            Ipv4Config {
+                addr: [10, 0, 2, 15],
+                prefix: 24,
+                gateway: [10, 0, 2, 2],
+            },
+        );
+        let ip = IpAddress::v4(169, 254, 169, 254);
+        let mut tcp = Sock::new(Kind::Stream);
+        let mut udp = Sock::new(Kind::Dgram);
+        assert_eq!(st.connect(&mut tcp, IpEndpoint::new(ip, 80)), Err(EACCES));
+        let dst = IpEndpoint::new(ip, 4321);
+        assert_eq!(st.connect(&mut udp, dst), Err(EACCES));
+        assert_eq!(st.send(&mut udp, b"x", Some(dst)), Err(EACCES));
+        assert_eq!(st.send(&mut udp, b"x", None), Err(EDESTADDRREQ));
+        assert!(tcp.local.is_none() && udp.local.is_none());
+        st.connect(&mut udp, lo(5353)).unwrap();
+        assert_eq!(st.send(&mut udp, b"x", Some(dst)), Err(EACCES));
+        assert_eq!(st.peer_addr(&udp), Ok(lo(5353)));
+        assert!(st.ext_frames().pop_tx().is_none());
     }
 
     /// A TCP client routed out the external NIC (ARP + gateway + handshake)
