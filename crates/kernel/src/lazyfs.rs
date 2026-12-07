@@ -125,6 +125,22 @@ pub(crate) fn index_path_ok(path: &str) -> bool {
     path.starts_with('/') && !path.split('/').any(|c| c == "..")
 }
 
+/// `fetch` issues 4096-byte reads in 512-byte LBA units. Check the last
+/// sector actually read, including padding, not just the first sector.
+fn file_start(tar_lba: u64, rel: u64, size: u64) -> Result<u64, &'static str> {
+    let start = tar_lba.checked_add(rel).ok_or("rk-index: LBA overflow")?;
+    let padded = size
+        .div_ceil(4096)
+        .checked_mul(4096)
+        .ok_or("rk-index: size overflow")?;
+    if padded != 0 {
+        start
+            .checked_add(padded / 512 - 1)
+            .ok_or("rk-index: LBA overflow")?;
+    }
+    Ok(start)
+}
+
 /// Decode the authenticated index body (`body = blob[..body_len]`, header
 /// included). Split from [`parse_index`] so the entry decoder is model
 /// checked without SHA-256 (`kani_proofs`). `count` is untrusted: it is
@@ -154,8 +170,7 @@ pub(crate) fn parse_entries(
         let path = String::from(path);
         out.push(match e.kind {
             0 => {
-                let lba = tar_lba.checked_add(e.rel).ok_or("rk-index: LBA overflow")?;
-                e.size.checked_add(511).ok_or("rk-index: size overflow")?;
+                let lba = file_start(tar_lba, e.rel, e.size)?;
                 IndexEntry::File {
                     path,
                     mode: e.mode,
@@ -367,6 +382,16 @@ mod tests {
     }
 
     #[test]
+    fn checksummed_index_checks_padded_io_extent() {
+        let parse = |base, size| parse_index(&encode(&[(0, 0, "/x", size, 1, [0; 32])]), base);
+        assert!(parse(u64::MAX - 8, 1).is_ok());
+        assert!(parse(u64::MAX - 7, 1).is_err());
+        assert!(parse(u64::MAX - 1, 0).is_ok());
+        assert!(parse(u64::MAX, 0).is_err());
+        assert!(parse(0, u64::MAX - 511).is_err());
+    }
+
+    #[test]
     fn index_member_header() {
         let mut h = [0u8; 512];
         h[..9].copy_from_slice(INDEX_NAME);
@@ -486,6 +511,21 @@ mod tests {
 #[cfg(kani)]
 mod kani_entry_proofs {
     use super::*;
+
+    #[kani::proof]
+    fn prove_rk_index_padded_extent() {
+        let base: u64 = kani::any();
+        let rel: u64 = kani::any();
+        let size: u64 = kani::any();
+        let start = u128::from(base) + u128::from(rel);
+        let pages = (u128::from(size) + 4095) / 4096;
+        let max = u128::from(u64::MAX);
+        let fits = start <= max && pages * 4096 <= max && start + pages * 8 <= max + 1;
+        assert_eq!(
+            file_start(base, rel, size).ok().map(u128::from),
+            fits.then_some(start)
+        );
+    }
 
     #[kani::proof]
     fn prove_rk_index_entry_hdr_contained() {
