@@ -18,6 +18,8 @@ jobs:
           python3 scripts/verify-serverless-evidence.py
       - name: Trusted assembly source contracts and negative controls
         run: python3 scripts/verify-asm-contracts.py --selftest
+      - name: PID authority and process-group namespace controls
+        run: python3 scripts/verify-pid-reach.py --mutants
       - name: Usercopy SMAP window decoder fixtures
         run: python3 scripts/test-efi-usercopy-window.py
       - name: Benchmark launcher validation with stub backends only
