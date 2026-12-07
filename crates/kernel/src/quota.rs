@@ -730,6 +730,42 @@ mod kani_proofs {
         assert_eq!(L.used(), 0);
     }
 
+    /// Moving object references between holders must not move their charges.
+    /// With distinct tenant ledgers, admission and eventual drop use only
+    /// the originating ledger, even after both limits have been lowered.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_object_tokens_refund_only_their_origin() {
+        static A: ObjLedger = ObjLedger::new(0);
+        static B: ObjLedger = ObjLedger::new(0);
+        let admit = |ledger: &'static ObjLedger| {
+            let (base, max, n): (u64, u64, u64) = kani::any();
+            ledger.add_forced(base);
+            ledger.set_max(max);
+            let token = ledger.charge(n).ok();
+            let expected = base.checked_add(n).filter(|&v| v <= max);
+            assert_eq!(token.is_some(), expected.is_some());
+            let used = expected.unwrap_or(base);
+            assert_eq!(ledger.used(), used);
+            (base, used, token)
+        };
+        let (a, charged_a, ta) = admit(&A);
+        let (b, charged_b, tb) = admit(&B);
+        assert_eq!(A.used(), charged_a);
+        A.set_max(0);
+        B.set_max(0);
+        if kani::any() {
+            drop(ta);
+            assert_eq!((A.used(), B.used()), (a, charged_b));
+            drop(tb);
+        } else {
+            drop(tb);
+            assert_eq!((A.used(), B.used()), (charged_a, b));
+            drop(ta);
+        }
+        assert_eq!((A.used(), B.used()), (a, b));
+    }
+
     /// Teardown releases everything, whatever was charged.
     #[kani::proof]
     fn prove_reset_releases_all() {
