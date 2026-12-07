@@ -1785,8 +1785,10 @@ static int t_link_hard(void) {
     /* third name, then rename-over and unlink drop names */
     CHECK(link(b, c) == 0);
     CHECK(stat(a, &sa) == 0 && sa.st_nlink == 3);
+    FAILS(renameat2(AT_FDCWD, c, AT_FDCWD, a, RENAME_NOREPLACE), EEXIST);
     CHECK(rename(c, a) == 0); /* same inode: no-op */
-    CHECK(stat(c, &sa) == 0 && sa.st_nlink == 3);
+    CHECK(stat(c, &sb) == 0 && sb.st_ino == sa.st_ino && sb.st_nlink == 3);
+    CHECK(stat(a, &sb) == 0 && sb.st_ino == sa.st_ino && sb.st_nlink == 3);
     close(open(d, O_CREAT | O_WRONLY, 0600));
     CHECK(rename(d, c) == 0);
     CHECK(stat(a, &sa) == 0 && sa.st_nlink == 2);
