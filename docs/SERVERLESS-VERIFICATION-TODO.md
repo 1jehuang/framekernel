@@ -61,3 +61,9 @@ Follow-up at `c3b4af3`: `QEMU_STALL_SECS=45 scripts/run-qemu-xboot.sh` passed al
 ### CPU accounting and scheduler fairness
 
 `7f1aa57` proves with Kani on production `charge_step` and with Lean that an intermediate sample cannot change a continuously running interval's charge, including saturation. `fa51cf4` separates the billing cursor from the dispatch timestamp: the original queue missed its preemption deadline after a sample one nanosecond before expiry. Both dispatch paths passed the corrected regression. Neither result proves that all scheduler events are counted on all CPUs.
+
+### Quota races and snapshot decode bounds
+
+`052d523` fixes a race in object admission: a reservation could observe an old limit and later refunded usage even though it never fit at any instant. Six hosted Loom tests passed after serialization. The production Kani harnesses `prove_obj_ledger_conserves` and `prove_object_tokens_refund_only_their_origin` also passed on the revised implementation. These are complementary checks, not a proof of every quota site.
+
+`dfdd3a5` checks input length before reserving the snapshot process table. `0502161` proves the production preflight agrees with the mathematical `count × 40 ≤ remaining` for all x86_64 counts and lengths. Eleven snapshot-image tests passed; the preflight theorem alone does not bound total decoder work or allocation.
