@@ -47,7 +47,7 @@ is compared to its source mnemonics, so source and binary cannot drift.
 
 usage: scripts/verify-entry-asm.py [--build] [EFI [PDB]]
 """
-import os, re, subprocess, sys
+import os, re, runpy, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REL = os.path.join(ROOT, "target/x86_64-unknown-uefi/release")
@@ -205,6 +205,7 @@ def naked_src(text, name):
 
 # ---------------------------------------------------------------- binary ---
 def load_functions(efi, pdb):
+    runpy.run_path(os.path.join(ROOT, 'scripts/verify-efi-usercopy.py'))['require_matching_pdb'](efi, pdb)
     pub = subprocess.run(["llvm-pdbutil", "dump", "--publics", pdb],
                          capture_output=True, text=True, check=True).stdout
     syms = re.findall(r"`([^`]*)`\s*\n\s*flags = ([^,]*), addr = (\d+):(\d+)", pub)

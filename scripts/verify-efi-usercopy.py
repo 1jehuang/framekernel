@@ -35,12 +35,16 @@ def window_flag(text, call):
     return pre
 
 
-def main(efi, pdb):
+def require_matching_pdb(efi, pdb):
     info = output('llvm-readobj', '--coff-debug-directory', efi)
     summary = output('llvm-pdbutil', 'dump', '-summary', pdb)
     for k, pat in [('GUID', r'(\{[0-9A-Fa-f-]+\})'), ('Age', r'(\d+)')]:
         if unique('PDB' + k + ': ' + pat, info) != unique(r'^\s*' + k + ': ' + pat, summary):
             sys.exit('EFI and PDB do not match: ' + k)
+
+
+def main(efi, pdb):
+    require_matching_pdb(efi, pdb)
     hdr = output('objdump', '-h', efi)
     if 'file format pei-x86-64' not in hdr:
         sys.exit('not an x86-64 PE')
