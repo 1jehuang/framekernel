@@ -581,7 +581,11 @@ pub(crate) fn session_usage_ns() -> Option<u64> {
     let mut s = SCHED.lock();
     s.root?;
     s.rq.charge(now_ns());
-    Some(SESSION_CPU_BASE_NS.load(Ordering::Relaxed) + s.rq.total_cpu_ns())
+    Some(
+        SESSION_CPU_BASE_NS
+            .load(Ordering::Relaxed)
+            .saturating_add(s.rq.total_cpu_ns()),
+    )
 }
 
 /// Adopt the running process as the session root on its first syscall.
@@ -590,7 +594,10 @@ fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
         s.root = Some(proc.pid);
         // Single-CPU usage so far; from here on tasks are charged per CPU.
         let (u, k) = crate::stats::cpu_usage_cycles();
-        SESSION_CPU_BASE_NS.store(crate::clock::tsc_to_ns(u + k), Ordering::Relaxed);
+        SESSION_CPU_BASE_NS.store(
+            crate::clock::tsc_to_ns(u.saturating_add(k)),
+            Ordering::Relaxed,
+        );
         s.base = paging::active_pml4();
         proc.task.pml4 = s.base;
         proc.task.owns_pml4 = false;

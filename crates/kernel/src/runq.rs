@@ -470,11 +470,11 @@ impl RunQueue {
         self.cpu_ns
             .range((pid, 0)..=(pid, u64::MAX))
             .map(|(_, v)| *v)
-            .sum()
+            .fold(0, u64::saturating_add)
     }
     /// Total active CPU charged to every task (tenant `cpu.stat`).
     pub fn total_cpu_ns(&self) -> u64 {
-        self.cpu_ns.values().sum()
+        self.cpu_ns.values().copied().fold(0, u64::saturating_add)
     }
     pub fn is_blocked(&self, t: TaskKey) -> bool {
         self.blocked.contains_key(&t)
@@ -487,6 +487,22 @@ impl RunQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aggregate_bills_saturate_without_charging_other_pids() {
+        let mut rq = RunQueue::new();
+        rq.run_on(0, (1, 0), 0);
+        rq.run_on(1, (1, 1), u64::MAX - 9);
+        rq.run_on(2, (2, 0), u64::MAX - 8);
+        rq.charge(u64::MAX - 5);
+        assert_eq!(rq.pid_cpu_ns(1), u64::MAX - 1);
+        assert_eq!(rq.pid_cpu_ns(2), 3);
+        assert_eq!(rq.total_cpu_ns(), u64::MAX);
+        rq.charge(u64::MAX);
+        assert_eq!(rq.pid_cpu_ns(1), u64::MAX);
+        assert_eq!(rq.pid_cpu_ns(2), 8);
+        assert_eq!(rq.total_cpu_ns(), u64::MAX);
+    }
 
     #[test]
     fn accounting_reads_do_not_renew_the_running_slice() {

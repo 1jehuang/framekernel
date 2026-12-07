@@ -57,3 +57,7 @@ Follow-up at `c3b4af3`: `QEMU_STALL_SECS=45 scripts/run-qemu-xboot.sh` passed al
 ### Worker wakeup and child cancellation evidence
 
 `007dfa1` delivered SIGCHLD to a parent running on another CPU. On two fresh two-vCPU QEMU boots, the same prebuilt worker completed the shell pipeline and returned the correct file contents for two outstanding read IDs. For fatal child cancellation, the guest also blocks SIGCHLD, opens a signalfd, kills its child, waits for readable notification, then verifies the child's PID and SIGKILL termination with waitpid. The `007dfa1` EFI timed out at the signalfd poll; the revised EFI passed that assertion and the worker smoke on the identical guest disk. These are process-level tests, not a proof of remote API cancellation or whole-tenant teardown.
+
+### CPU accounting and scheduler fairness
+
+`7f1aa57` proves with Kani on production `charge_step` and with Lean that an intermediate sample cannot change a continuously running interval's charge, including saturation. `fa51cf4` separates the billing cursor from the dispatch timestamp: the original queue missed its preemption deadline after a sample one nanosecond before expiry. Both dispatch paths passed the corrected regression. Neither result proves that all scheduler events are counted on all CPUs.
