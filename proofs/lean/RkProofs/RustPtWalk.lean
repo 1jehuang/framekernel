@@ -73,4 +73,27 @@ theorem leaf_entry_in_spec (m : Mem) (root va : UInt64) :
   · simp only [ite_true]
     cases tbl m root va 3 <;> rfl
 
+/-- Agreement at the four cells on one address's path suffices. All other
+    table memory may differ. This is a pure read-footprint theorem, not a
+    claim about concurrent updates or hardware TLB contents. -/
+theorem leaf_entry_four_cell_frame (a b : Mem) (root va : UInt64)
+    : let t3 := a root (p4_index va) &&& ADDR
+      let t2 := a t3 (p3_index va) &&& ADDR
+      let t1 := a t2 (p2_index va) &&& ADDR
+      b root (p4_index va) = a root (p4_index va) →
+      b t3 (p3_index va) = a t3 (p3_index va) →
+      b t2 (p2_index va) = a t2 (p2_index va) →
+      b t1 (p1_index va) = a t1 (p1_index va) →
+      leaf_entry_in b root va = leaf_entry_in a root va := by
+  dsimp only
+  intro h4 h3 h2 h1
+  simp only [leaf_entry_in, walk_to_l1, h4, h3, h2]
+  generalize a root (p4_index va) = e4 at *
+  generalize a (e4 &&& ADDR) (p3_index va) = e3 at *
+  generalize a (e3 &&& ADDR) (p2_index va) = e2 at *
+  cases (!is_canonical_address va || va &&& 4095 != 0) <;>
+    cases (e4 &&& FLAG_PRESENT == 0 || e4 &&& FLAG_HUGE != 0) <;>
+    cases (e3 &&& FLAG_PRESENT == 0 || e3 &&& FLAG_HUGE != 0) <;>
+    cases (e2 &&& FLAG_PRESENT == 0 || e2 &&& FLAG_HUGE != 0) <;> simp [h1]
+
 end RkProofs.PtWalk

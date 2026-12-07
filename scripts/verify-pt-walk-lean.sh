@@ -36,13 +36,13 @@ echo "[pt-walk-lean] proof + axioms"
 build "$SRC" || { cat "$tmp/last.log"; echo "[pt-walk-lean] FAIL: proofs do not compile"; exit 1; }
 ax=$(cd "$tmp" && printf 'import RkProofs.RustPtWalk\n%s\n' \
   "$(for t in p4_index_sidx p3_index_sidx p2_index_sidx p1_index_sidx leaf_live_live canonical_aligned_leaf_va \
-       tbl3 walk_to_l1_spec leaf_entry_in_spec; do echo "#print axioms RkProofs.PtWalk.$t"; done)" \
+       tbl3 walk_to_l1_spec leaf_entry_in_spec leaf_entry_four_cell_frame; do echo "#print axioms RkProofs.PtWalk.$t"; done)" \
   | LEAN_PATH="$tmp" lean --stdin 2>&1)
 if grep -Eq 'sorryAx|error' <<<"$ax"; then echo "$ax"; echo "[pt-walk-lean] FAIL: sorry/error"; exit 1; fi
 if grep -o 'axioms: \[[^]]*\]' <<<"$ax" | tr -d '[]' | tr ',' '\n' | sed 's/axioms://; s/ //g' \
    | grep -v '^$' | grep -vxE 'propext|Classical.choice|Quot.sound' | grep -q .; then
   echo "$ax"; echo "[pt-walk-lean] FAIL: non-standard axiom"; exit 1; fi
-[ "$(grep -c 'depends on axioms\|does not depend on any axioms' <<<"$ax")" = 9 ] \
+[ "$(grep -c 'depends on axioms\|does not depend on any axioms' <<<"$ax")" = 10 ] \
   || { echo "$ax"; echo "[pt-walk-lean] FAIL: missing theorem"; exit 1; }
 
 echo "[pt-walk-lean] mutants (each must break the Lean link)"
