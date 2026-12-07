@@ -1,0 +1,49 @@
+# Serverless execution verification TODO
+
+Scope: untrusted Jcode execution on shared AWS Nitro bare metal. These are end-to-end closure items, not a count of missing lemmas. Existing partial evidence does not close a row. P0 underpins P1; both underpin P2. Set numeric service objectives and an explicit adversary model before signing off performance or security.
+
+## P0: memory, privilege and devices
+
+- [ ] **Boot and HAL trust boundary:** Trace UEFI handoff, firmware memory map, ACPI/AP initialization, reserved regions and every safe HAL capability to its unsafe implementation. State hardware, firmware, compiler and assembly assumptions.
+- [ ] **Frame lifetime and zeroing:** Prove exclusive ownership or counted sharing, zero before exposure, no double allocation/free and no reuse until all CPU and device references retire.
+- [ ] **Page tables and TLB coherence:** Prove map/protect/unmap, huge pages, alias permissions, W^X, KPTI, pinned CR3 publication, PCID reuse and acknowledged remote invalidation before reclamation.
+- [ ] **Usercopy and recoverable faults:** Prove canonical whole-span permissions remain valid or fault safely during concurrent remap. Cover partial copies, precise exception dispatch, SMAP restoration and errno. c5b40e0 covers only the linked EFAULT continuation.
+- [ ] **Privilege and CPU-local transitions:** Check linked syscall, trap, interrupt, return, context and XSAVE paths for stack, GS, flags, registers and per-CPU state isolation on every exit.
+- [ ] **DMA isolation and revocation:** Prove per-device IOMMU domains, descriptor and MMIO bounds, DMA pin lifetime, invalidation acknowledgement, queue draining and reset before reuse for NVMe and ENA.
+
+## P1: tenant authority and resource limits
+
+- [ ] **VFS and namespace containment:** Compose pathwalk with dirfds, symlink races, mount/pivot/unmount/propagation, bind flags and user namespace mappings. No escape or host privilege.
+- [ ] **Process and object authority:** Prove PID/session generation, procfs, signals, wait, FD reuse, dup, fork/exec/CLOEXEC, IPC, sockets and futex keys preserve authority.
+- [ ] **Secrets and network boundaries:** Keep credentials out of memory, mounts, snapshots and logs. Authenticate runtime operations and enforce egress policy including IMDS, host services and other tenants.
+- [ ] **Every-path quota conservation:** Charge memory, tasks including threads/zombies, FDs, buffers, disk deltas and metadata before publication. Bound CPU and network use. Prove exact rollback/refund under errors, races and limit changes. 48ce856 covers sequential object-ledger isolation. 0d288dd checks two concurrent reservations at six fixed-limit boundaries, not concurrent limit changes.
+- [ ] **Complete tenant destruction:** Prove cancellation, exit, reap, OOM, crash cleanup and destroy revoke handles and reclaim every resource exactly once without affecting a peer.
+
+## P2: concurrency, snapshots and durability
+
+- [ ] **SMP lifetimes and ordering:** Under an explicit x86/atomic and interrupt model prove locks, lock order, IRQ/preemption and reference lifetimes serialize shared accesses without deadlock or use-after-free.
+- [ ] **Core scheduling and switch barriers:** No cross-tenant SMT siblings, including migration, interrupts and idle transitions. Verify IBPB/VERW where required; state residual shared-hardware channels.
+- [ ] **Wakeups and scheduler progress:** Prove no lost or cross-tenant wakeups across futex/CoW/unmap, pipe and worker waits. Bound starvation and cancellation under stated fairness and load assumptions.
+- [ ] **Consistent freeze and restore:** Specify a freeze linearization point. Quiesce CPUs and DMA; preserve task tree, IPC, FDs, mappings, dirty pages, file offsets and timers or reject unsupported state atomically.
+- [ ] **CoW and CAS isolation:** Prove parent/sibling and immutable CAS bytes cannot be changed through aliases, shared mappings or dirty writeback. Preserve intended intra-tenant sharing and CAS ACLs.
+- [ ] **Snapshot identity and randomness:** Bind restore/fork to an authorized tenant and fresh generation. Prove fresh entropy and mandatory reseed before any user return or RNG output. c89568c covers resolver PID/epoch; b88f063 is conditional on distinct entropy.
+- [ ] **Thaw clocks and CPU billing:** Clocks stay monotonic across hosts. CPU accounting counts execution exactly once across migration, concurrent threads, waits and freeze, excluding suspended time.
+- [ ] **Durable commit and recovery:** Prove atomic snapshot publication, content integrity and authorized manifest lookup. After interrupted writes, retries, host loss or upgrades, recover the last acknowledged workspace or report explicit failure without partial restore.
+
+## P3: ABI, availability and cost
+
+- [ ] **Linux ABI and worker semantics:** For the supported syscall surface prove Linux-visible layouts, results, errno, signal and process semantics for exec, threads, pipes, epoll, filesystem and network workflows. Specify call/result/cancel races and process-group cleanup.
+- [ ] **Malformed input and bounded work:** Cover dispatch, ELF, tar, rootfs/index, snapshot decode, network and control messages. Every path terminates within stated limits, returns errno/signal or rejects input without host panic, overflow or unbounded allocation.
+- [ ] **Snapshot complexity:** Prove workspace root capture/fork/rollback O(1) in workspace bytes and entries. Separately bound RAM fork by mappings, dirty serialization by changed bytes and deferred work by its actual payer. Do not label page-table traversal O(1).
+- [ ] **Hot-path implementation cost:** Connect actual Linux syscalls and HAL implementations to bounds for copies, allocations, page-table accesses, flushes and H10 remote IPIs. Include failure and fallback paths.
+- [ ] **Cache sharing and idle costs:** Prove one resident frame per authorized immutable CAS page under concurrent misses, correct eviction/pins and no private write leakage. Bound idle RAM, idle BSP work and cross-tenant interference for explicitly counted resources.
+
+## Acceptance: evidence, not theorems
+
+- [ ] **Replayable proof evidence:** For every claim record production symbol, commit/artifact, toolchain, bounds, assumptions, negative control and reproducible CI command. Gate changes to trusted code.
+- [ ] **Hostile multi-tenant and ABI tests:** Run adversarial SMP QEMU, differential Linux/LTP, fuzz and isolation-under-abuse suites. Cover racing mappings, cancellation, stale handles, quota exhaustion and peer progress.
+- [ ] **Real worker lifecycle acceptance:** Run all six tools, parallel calls and cancel, shell/git/python/node, stdio MCPs, long jobs and networking. Verify API lifecycle, off-host logs/metrics and byte-identical cross-boot and cross-host recovery.
+- [ ] **Nitro hardware and benchmarks:** Run disposable TTL .metal with verified termination. Verify real IOMMU, SMP, NIC and storage. Predeclare thresholds; compare matched cold boot, freeze/thaw, p50/p99 tool latency, idle footprint, contention, real Jcode and Cargo against Linux/microVM baselines.
+- [ ] **Release and incident gates:** Stage operator-only, allowlisted and untrusted rollout separately. Require independent security review, findings fixed, kill switch, drain/update rehearsal and tested microVM fallback without loss of committed state.
+
+Detailed ledgers: `P0-VERIFICATION.md`, `VERIFICATION-ROADMAP.md`, `COST_COMPLETENESS.md`, `PROOF-COVERAGE.md` and `JCODE-SANDBOX-READINESS.md`.

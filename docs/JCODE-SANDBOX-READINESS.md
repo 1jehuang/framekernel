@@ -2,6 +2,8 @@
 
 Status: criteria only, 2026-12-04. None of the gates below is fully met yet.
 
+End-to-end proof and release checklist: [Serverless verification TODO](SERVERLESS-VERIFICATION-TODO.md).
+
 ## Context
 
 Jcode's serverless design (`jcode/docs/SERVERLESS.md`) splits the agent into a
