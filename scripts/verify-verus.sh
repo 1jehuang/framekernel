@@ -385,6 +385,7 @@ MUTANTS=(
   "crates/hal/verus/e1000_ring.rs|crates/hal/src/e1000_ring.rs|    (i + 1) % RING_LEN|    i + 1|descriptor ring index runs off the end of the ring"
   "crates/hal/verus/uart_tx.rs|crates/hal/src/uart_tx.rs|(true, TX_FIFO - 1)|(true, TX_FIFO)|COM1 writer overruns the 16-byte TX FIFO"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|            Op::Close => (EMPTY, TAKEN),|            Op::Close => (TAKEN, EMPTY),|closed host-key slot can be reopened for a late set"
+  "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|            Op::TakeWipe => (BUSY, TAKEN),|            Op::TakeWipe => (BUSY, EMPTY),|wiped key slot becomes available for replacement"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|    } else if count < max {|    } else if count <= max {|memory region table written one past its end"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|    if desc_min > map_size - off {|    if desc_min > map_size {|UEFI descriptor read past the end of the memory map"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|if map_size > buf_len |if map_size > buf_len * 2 |firmware map_size larger than MEMORY_MAP_BUF read out of bounds"

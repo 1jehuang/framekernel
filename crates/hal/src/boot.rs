@@ -388,6 +388,13 @@ pub mod host_key {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures
+            match op {
+                Op::SetClaim => r == (EMPTY, BUSY),
+                Op::SetPublish => r == (BUSY, FULL),
+                Op::TakeClaim => r == (FULL, BUSY),
+                Op::TakeWipe => r == (BUSY, TAKEN),
+                Op::Close => r == (EMPTY, TAKEN),
+            },
             r.1 == FULL ==> op == Op::SetPublish && r.0 == BUSY,
             r.0 == TAKEN ==> false,
             r.1 == BUSY ==> (op == Op::SetClaim && r.0 == EMPTY) || (op == Op::TakeClaim && r.0 == FULL),
