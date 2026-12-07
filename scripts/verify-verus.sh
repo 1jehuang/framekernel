@@ -284,6 +284,8 @@ MUTANTS=(
   "crates/hal/verus/tlb_plan.rs|crates/hal/src/tlb_plan.rs|    } else if pcid == current {|    } else if pcid != 0 {|context flush of a foreign PCID by CR3 reload (stale translations)"
   "crates/hal/verus/tlb_plan.rs|crates/hal/src/tlb_plan.rs|    } else if c.pcide {|    } else if !c.pcide {|all-user flush with PCIDs reloads CR3 only (other PCIDs stale)"
   "crates/hal/verus/acpi_madt.rs|crates/hal/src/acpi_madt.rs|if entry_type == 0 && entry_len >= 8 {|if entry_type == 0 && entry_len >= 4 {|MADT LAPIC entry over-read"
+  "crates/hal/verus/acpi_root.rs|crates/hal/src/acpi_root.rs|} else if n > cap {|} else if n >= cap {|SDT rejects valid exact-cap length"
+  "crates/hal/verus/acpi_root.rs|crates/hal/src/acpi_root.rs|i >= (table.len() - SDT_HDR) / width|i > (table.len() - SDT_HDR) / width|root entry accepts index past final complete record"
   "crates/hal/verus/acpi_madt.rs|crates/hal/src/acpi_madt.rs|    if (flags & 0x3) != 0 && topo.cpu_count < MAX_CPUS {|    if (flags & 0x3) != 0 && topo.cpu_count <= MAX_CPUS {|MADT CPU table overflow"
   "crates/hal/verus/acpi_madt.rs|crates/hal/src/acpi_madt.rs|if entry_len < 2 \|\| entry_len > total_len - offset {|if entry_len < 2 {|MADT entry past table end"
   "crates/hal/verus/dmar_parse.rs|crates/hal/src/dmar_parse.rs|if d.reg_base != 0 && d.reg_base & 0xfff == 0 {|if d.reg_base & 0xfff == 0 {|DMAR records a zero remapping base"
