@@ -161,9 +161,11 @@ pub fn table_len(length: u32, cap: usize) -> Option<usize> {
     requires width == 4 || width == 8,
     ensures match r {
         Some(n) => table.len() >= SDT_HDR && SDT_HDR + n * width <= table.len()
+            && n == (table.len() as int - SDT_HDR as int) / width as int
             && table@[0] == sig[0] && table@[1] == sig[1]
             && table@[2] == sig[2] && table@[3] == sig[3],
-        None => true,
+        None => table.len() < SDT_HDR || table@[0] != sig[0] || table@[1] != sig[1]
+            || table@[2] != sig[2] || table@[3] != sig[3],
     },
 ))]
 pub fn root_entries(table: &[u8], sig: &[u8; 4], width: usize) -> Option<usize> {
