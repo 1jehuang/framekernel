@@ -39,7 +39,7 @@ class EvidenceGate(unittest.TestCase):
                     if error:
                         self.assertIn(error, run.stderr)
                     else:
-                        self.assertIn(head, run.stdout)
+                        self.assertIn(f'Verified 1 distinct evidence commits against {head}.', run.stdout)
 
 
 if __name__ == '__main__':

@@ -27,6 +27,7 @@ def verify(repo):
             refs.setdefault(token.lower(), n)
     if not refs:
         errors.append(f'{CHECKLIST}: no evidence commit references found')
+    commits = set()
     for token, n in refs.items():
         matches = git('rev-parse', '--disambiguate=' + token).splitlines()
         if len(matches) != 1:
@@ -36,13 +37,14 @@ def verify(repo):
         elif subprocess.run(['git', '--no-replace-objects', '-C', repo, 'merge-base', '--is-ancestor', matches[0], head]).returncode:
             reason = 'cannot establish ancestry from HEAD'
         else:
+            commits.add(matches[0])
             print(f'{token} {matches[0]}')
             continue
         errors.append(f'{CHECKLIST}:{n}: {token}: {reason}')
     if errors:
         print('\n'.join(errors), file=sys.stderr)
         return 1
-    print(f'Verified {len(refs)} distinct evidence commits against {head}.')
+    print(f'Verified {len(commits)} distinct evidence commits against {head}.')
     return 0
 
 
