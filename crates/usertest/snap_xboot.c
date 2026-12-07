@@ -265,14 +265,18 @@ static int export_stage(int sc) {
 }
 
 static int import_stage(int sc, int fd) {
+    static const unsigned char base[] = "base\n";
     off_t n = lseek(fd, 0, SEEK_END);
     CHECK(n > 4096);
     unsigned char *img = malloc(n);
     CHECK(img != NULL);
     CHECK(pread(fd, img, n, 0) == n);
     struct { unsigned long buf, len; } im = {(unsigned long)img, (unsigned long)n};
+    int reject = access("/xboot/expect_reject", F_OK) == 0;
     long id = raw_err(syscall(SYS_ioctl, sc, RK_IMPORT, &im));
-    if (access("/xboot/expect_reject", F_OK) == 0) {
+    CHECK(workspace_file("/xboot/tracked", base, sizeof base - 1, 0));
+    CHECK(access("/xboot/untracked", F_OK) == -1 && errno == ENOENT);
+    if (reject) {
         CHECK(id == -EINVAL || id == -EPERM);
         printf("XBOOT-REJECTED %ld\n", id);
         return 0;
