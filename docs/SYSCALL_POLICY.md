@@ -72,12 +72,21 @@ end early on a pending caught signal as Linux does: `EINTR` (sleeps write the
 unslept time to `rem`; poll/select are never restarted), and an untimed
 `FUTEX_WAIT` restarts under `SA_RESTART`.
 
+Detached worker hooks: `setpgid` with `(0, 0)` creates the caller's own group, which
+survives fork and exec. `getpgrp()` and self `getpgid()` report it. An explicit
+`kill(-pgid, sig)` selects live members of that group in the caller's namespace,
+including tasks running on other CPUs. A session-root launcher reaps adopted
+children with `waitpid`; killing a parked parent does not discard child statuses.
+This is not general shell job control: parent-side group assignment, arbitrary
+group joins, signaling the session init's group and terminal foreground groups
+are outside this verified subset.
+
 Stub: `sched_yield`, `mremap`, `nanosleep`, `shutdown`, `bind`,
-`listen`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt`, `kill`,
-`flock`, `fchown`, `umask`, `getrusage`, `sysinfo`, `setpgid`,
+`listen`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt`, other `kill` modes,
+`flock`, `fchown`, `umask`, `getrusage`, `sysinfo`,
 `getppid`, `setsid`, `sigaltstack`, `prctl`, `clock_nanosleep`, `tgkill`,
 `pselect6`, `ppoll`, `set_robust_list`, `utimensat`, `accept4`, `rseq`,
-`getpgid`, `getsid` (single session/group per process), `linkat` (copies,
+non-self `getpgid`, `getsid`, `linkat` (copies,
 `AT_FDCWD` only).
 
 ## 2. Supported: legacy shims (legacy → modern)

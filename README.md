@@ -73,6 +73,7 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 - [x] Compile, link and run a guest executable, checking output and exit status.
 - [x] Offline `cargo build` with a path dependency and guest build script, generated code consumed and executable output verified.
 - [x] Offline `cargo test` and full vendored registry workload.
+- [x] QEMU KVM, prebuilt Jcode worker: cancel a detached hook group, reap its shell and descendant, and complete a follow-up request. A separate blocked peer group survives cancellation. This does not verify the service API or a guest Jcode build.
 - [ ] Build and execute Jcode and its required subprocess/tool workflows in the guest.
 - [x] Verify the serialized `vfork` subset with end-to-end subprocess/exec/wait tests (`crates/usertest/vfork_accept.c`: exit codes, exec failure, pipe capture with EOF, `posix_spawn`, self-signal termination, `ECHILD`).
 - [ ] Separately verify general scheduling and concurrency.

@@ -52,6 +52,7 @@ pub(super) fn alloc_pids(n: u64) -> Result<i64, i64> {
 #[derive(Default)]
 pub(super) struct TaskMeta {
     pub parent: i64,
+    pub pgid: i64,
     /// `PROGRESS` value at the last idle thread rotation, and how many idle
     /// rotations happened since (see [`idle_rotation`]).
     pub rot_mark: u64,
@@ -106,6 +107,7 @@ pub(super) struct Sched {
     /// Per CPU `(pid, parent, child_event, (ns, vpid))`; allocation-free.
     /// `child_event`: a child exited since this task's last `prepare_wait`,
     /// so a wait that then blocks must not sleep through the missed wake.
+    running_pgid: [i64; crate::runq::NCPU],
     running: [Option<(i64, i64, bool, (u64, i64))>; crate::runq::NCPU],
     /// Per CPU: the address space (`pml4`, mm) of the task in `running`, so
     /// [`shm_zap`] also reaches mappers current on another CPU.
@@ -374,6 +376,7 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     ns_refs: BTreeMap::new(),
     mailbox: Vec::new(),
     draining: false,
+    running_pgid: [0; crate::runq::NCPU],
     running: [None; crate::runq::NCPU],
     running_mm: [const { None }; crate::runq::NCPU],
     doom: [None; crate::runq::NCPU],
@@ -499,8 +502,12 @@ fn take_child_event(s: &mut Sched, pid: i64) -> bool {
 
 /// `proc` becomes current on this CPU.
 fn on_cpu(s: &mut Sched, proc: &ProcessContext) {
+    let cpu = hal::percpu::cpu_id();
+    if let Some(slot) = s.running_pgid.get_mut(cpu) {
+        *slot = proc.task.pgid;
+    }
     let v = (proc.task.ns, proc.vpid);
-    s.running[hal::percpu::cpu_id()] = Some((proc.pid, proc.task.parent, false, v));
+    s.running[cpu] = Some((proc.pid, proc.task.parent, false, v));
     s.running_mm[hal::percpu::cpu_id()] = Some((proc.task.pml4, Arc::downgrade(proc.mm_arc())));
     let n = s.running.iter().flatten().count() as u64;
     USER_OVERLAP.fetch_max(n, Ordering::Relaxed);
@@ -1657,6 +1664,7 @@ fn spawn_child_context_with(
     child.sig_blocked = parent.sig_blocked;
     child.mono_lag = parent.mono_lag;
     child.rng.reseed_on_fork();
+    child.task.pgid = parent.task.pgid;
     child.task.parent = parent.pid;
     child.task.ns = parent.task.ns;
     Ok(child)
@@ -1698,6 +1706,7 @@ pub(super) fn exec_replace(
     old.close_all_fds();
     // execve kills every other thread (Linux de_thread): release them.
     s.pids.threads_gone(extra_threads(&old));
+    new.task.pgid = old.task.pgid;
     new.task.parent = old.task.parent;
     new.task.ns = old.task.ns;
     new.vpid = old.vpid;
@@ -1937,22 +1946,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         .is_some_and(|p| no_child_wait(&p.proc));
     push_zombie(&mut s, autoreap, (parent, pid, status, seen));
     notify_child_exit(&mut s, parent);
-    let root = s.root.unwrap_or(parent);
-    for p in s.parked.values_mut() {
-        if p.proc.task.parent == pid {
-            p.proc.task.parent = root;
-        }
-    }
-    for z in s.zombies.iter_mut() {
-        if z.0 == pid {
-            z.0 = root;
-        }
-    }
-    for e in s.running.iter_mut().flatten() {
-        if e.1 == pid {
-            e.1 = root;
-        }
-    }
+    adopt_children(&mut s, pid);
     s.rq.wake(WaitOn::ChildOf(parent));
     child_event(&mut s, parent);
     s.rq.remove((pid, 0));
@@ -2075,6 +2069,11 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
     let cur = g.as_mut()?;
     ensure_session(cur, &mut s);
     let pid = resolve_vpid(&s, cur.task.ns, pid);
+    signal_real_pid(cur, &mut s, pid, sig)
+}
+
+/// Deliver to an already-resolved global PID while holding the scheduler lock.
+fn signal_real_pid(cur: &ProcessContext, s: &mut Sched, pid: i64, sig: u64) -> Option<i64> {
     if !s.parked.contains_key(&pid) {
         // Current on another CPU: no syscall may ever park it (a CPU hog),
         // so its CPU's next Ring 3 tick retires it (Linux kill is async).
@@ -2112,7 +2111,7 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
             parent: cur.task.parent,
         };
         let zombie = s.zombies.iter().any(|z| {
-            z.1 == pid && crate::ownership::may_reach_zombie(us, pid, z.0, task_ns(&s, z.0))
+            z.1 == pid && crate::ownership::may_reach_zombie(us, pid, z.0, task_ns(s, z.0))
         });
         return Some(if zombie { 0 } else { -crate::proc::ESRCH });
     };
@@ -2158,12 +2157,98 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
         return Some(0);
     }
     kill_parked(
-        &mut s,
+        s,
         pid,
         sig,
         Some((cur.pid, cur.task.ns, no_child_wait(cur))),
     );
     Some(0)
+}
+
+/// Publish a caller's new group before returning to userspace. While it is
+/// executing on another CPU, group delivery reads this scheduler-owned copy.
+fn publish_group(s: &mut Sched, pid: i64, pgid: i64) {
+    for (entry, published) in s.running.iter().zip(&mut s.running_pgid) {
+        if entry.is_some_and(|e| e.0 == pid) {
+            *published = pgid;
+        }
+    }
+}
+
+pub(super) fn set_own_group(proc: &mut ProcessContext, pgid: i64) {
+    let mut s = SCHED.lock();
+    proc.task.pgid = pgid;
+    publish_group(&mut s, proc.pid, pgid);
+}
+
+/// Explicit process-group signal. A peer namespace may reuse the same
+/// visible PGID after thaw, so membership is keyed by (namespace, pgid).
+/// Return whether the caller is a member; it applies its normal self signal
+/// after we release the scheduler lock.
+pub(super) fn signal_group(group: i64, sig: u64) -> Option<(i64, bool)> {
+    with_session(|cur, s| {
+        let ns = cur.task.ns;
+        // The session root owns the BSP return frame and cannot be retired
+        // as an ordinary parked child. Support detached workload groups,
+        // not job-control operations against the init process's group.
+        if ns == 0 && s.root == Some(group) {
+            return (-ENOSYS, false);
+        }
+        let mut members = Vec::new();
+        if members
+            .try_reserve(s.parked.len() + s.running.len())
+            .is_err()
+        {
+            return (-ENOMEM, false);
+        }
+        for p in s.parked.values() {
+            if p.proc.task.ns == ns && p.proc.task.pgid == group {
+                members.push(p.proc.pid);
+            }
+        }
+        for (entry, pgid) in s.running.iter().zip(s.running_pgid) {
+            if let Some((pid, _, _, (n, _))) = *entry {
+                if pid != cur.pid && n == ns && pgid == group {
+                    members.push(pid);
+                }
+            }
+        }
+        let myself = cur.task.pgid == group;
+        let mut ok = myself;
+        for pid in members {
+            ok |= signal_real_pid(cur, s, pid, sig) == Some(0);
+        }
+        (if ok { 0 } else { -crate::proc::ESRCH }, myself)
+    })
+}
+
+/// The session root adopts children regardless of how their parent died.
+fn adopt_children(s: &mut Sched, pid: i64) {
+    let Some(root) = s.root else { return };
+    let mut has_zombie = false;
+    for p in s.parked.values_mut() {
+        if p.proc.task.parent == pid {
+            p.proc.task.parent = root;
+        }
+    }
+    for z in s.zombies.iter_mut() {
+        if z.0 == pid {
+            z.0 = root;
+            // The session root sees global PIDs, not a thaw's frozen vpid.
+            z.3 = z.1;
+            has_zombie = true;
+        }
+    }
+    for e in s.running.iter_mut().flatten() {
+        if e.1 == pid {
+            e.1 = root;
+        }
+    }
+    if has_zombie {
+        notify_child_exit(s, root);
+        s.rq.wake(WaitOn::ChildOf(root));
+        child_event(s, root);
+    }
 }
 
 fn notify_child_exit(s: &mut Sched, parent: i64) {
@@ -2224,6 +2309,7 @@ fn kill_parked(s: &mut Sched, pid: i64, sig: u64, killer: Option<(i64, u64, bool
     };
     push_zombie(s, autoreap, (parent, pid, SIGNALED | sig as i32, seen));
     notify_child_exit(s, parent);
+    adopt_children(s, pid);
     s.rq.remove((pid, 0));
     s.rq.wake(WaitOn::ChildOf(parent));
     child_event(s, parent);
@@ -2305,6 +2391,7 @@ mod reseed_tests {
             mailbox: Vec::new(),
             pids: crate::quota::TaskLedger::new(PIDS_MAX),
             draining: false,
+            running_pgid: [0; crate::runq::NCPU],
             running: [None; crate::runq::NCPU],
             running_mm: [const { None }; crate::runq::NCPU],
             doom: [None; crate::runq::NCPU],

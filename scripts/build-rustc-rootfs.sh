@@ -419,6 +419,23 @@ if [[ -n "${CLANG_PROBE:-}" ]]; then
     > "$STAGE/workspace/acceptance.d/51-clang-compile.run"
 fi
 
+jcode_launcher=(/bin/workload-init)
+# Host environment does not cross the guest boot. Historical workers do not
+# kill hook groups, so keep the unchanged strict fixture opt-in.
+if [[ ${JCODE_SMOKE_DESCENDANTS:-0} == 1 ]]; then
+  jcode_launcher+=(/bin/env JCODE_SMOKE_DESCENDANTS=1)
+fi
+
+# Give Jcode a real reaping session root. The worker and fixture retain
+# their normal SIGCHLD dispositions and ownership of their direct children.
+if [[ -n "${JCODE_INPUT_STAGE:-}${JCODE_PREBUILT:-}" ]]; then
+  gcc -O2 -Wall -Wextra -Werror "$ROOT/crates/usertest/workload_init.c" -o "$STAGE/bin/workload-init"
+  copy_shared_deps "$STAGE/bin/workload-init"
+  gcc -O2 -Wall -Wextra -Werror "$ROOT/crates/usertest/hook_group_accept.c" -o "$STAGE/bin/hook-group-accept"
+  printf '%s\n' /workspace /bin/workload-init /bin/hook-group-accept \
+    > "$STAGE/workspace/acceptance.d/59-hook-group.run"
+fi
+
 if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
   grep -Fxq 'source=a644a30ea54c4f41955623905aa0b9400eb00a81' "$JCODE_INPUT_STAGE/input-manifest"
   mkdir -p "$STAGE/workspace/j"
@@ -443,12 +460,12 @@ EOF
   "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/jcode_exec_smoke.rs" \
     -C linker=/usr/bin/gcc -o "$STAGE/bin/jcode-exec-smoke"
   copy_shared_deps "$STAGE/bin/jcode-exec-smoke"
-  for t in bash sh git rg cat wc ls env mkdir rm head tail sed grep; do
+  for t in bash sh git rg cat wc ls env mkdir rm head tail sed grep sleep; do
     p=$(command -v "$t") || { echo "diag: $t not on host, not staged" >&2; continue; }
     cp -L "$p" "$STAGE/bin/$t"
     copy_shared_deps "$STAGE/bin/$t"
   done
-  printf '%s\n' /workspace/j/source /bin/jcode-exec-smoke /workspace/j-target/debug/jcode \
+  printf '%s\n' /workspace/j/source "${jcode_launcher[@]}" /bin/jcode-exec-smoke /workspace/j-target/debug/jcode \
     /workspace/smoke /bin/cargo build --offline --locked --jobs 1 \
     --target-dir /workspace/j-target --package jcode --bin jcode \
     > "$STAGE/workspace/acceptance.d/61-jcode-exec.run"
@@ -475,12 +492,12 @@ if [[ -n "${JCODE_PREBUILT:-}" && -z "${JCODE_INPUT_STAGE:-}" ]]; then
   "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/jcode_exec_smoke.rs" \
     -C linker=/usr/bin/gcc -o "$STAGE/bin/jcode-exec-smoke"
   copy_shared_deps "$STAGE/bin/jcode-exec-smoke"
-  for t in bash sh git rg cat wc ls env mkdir rm head tail sed grep; do
+  for t in bash sh git rg cat wc ls env mkdir rm head tail sed grep sleep; do
     p=$(command -v "$t") || { echo "diag: $t not on host, not staged" >&2; continue; }
     cp -L "$p" "$STAGE/bin/$t"
     copy_shared_deps "$STAGE/bin/$t"
   done
-  printf '%s\n' /workspace/j/source /bin/jcode-exec-smoke /workspace/j-target/debug/jcode \
+  printf '%s\n' /workspace/j/source "${jcode_launcher[@]}" /bin/jcode-exec-smoke /workspace/j-target/debug/jcode \
     /workspace/smoke > "$STAGE/workspace/acceptance.d/61-jexec-diag.run"
 fi
 # opt/ holds the baseline-side snap bench (SNAP_BENCH=1); without it every

@@ -11,8 +11,9 @@ its handler has the required shape:
             and anything else is ESRCH.
 * constant: the pid argument is never read, so the result is the same for
             every pid (cannot probe another tenant).
-* kill:     non-self targets go only through `tasks::kill_other`, which maps
-            the pid with `resolve_vpid` and checks `may_reach` before it
+* kill:     single targets go through `tasks::kill_other` and `resolve_vpid`;
+            group delivery selects same-namespace PGID members. Both use
+            `signal_real_pid`, which checks `may_reach` before it
             touches a parked or running task, and `may_reach_zombie` before
             it reports a zombie (`ownership.rs`, Kani-proved).
 * wait:     `prepare_wait` matches only zombies/live tasks whose parent is
@@ -48,7 +49,7 @@ CLASS = {
     "SYS_KILL": "kill", "SYS_TKILL": "kill", "SYS_TGKILL": "kill",
     "SYS_RT_SIGQUEUEINFO": "kill", "SYS_WAIT4": "wait", "SYS_WAITID": "wait",
     "SYS_GETPGID": "self", "SYS_GETSID": "self", "SYS_PRLIMIT64": "self",
-    "SYS_SETPGID": "constant", "SYS_SCHED_GETAFFINITY": "constant",
+    "SYS_SETPGID": "self", "SYS_SCHED_GETAFFINITY": "constant",
     "SYS_CAPGET": "caphdr", "SYS_CAPSET": "caphdr",
 }
 
@@ -98,7 +99,9 @@ def check(abi, tasks):
             m = re.search(r"self\.(sys_\w+)\(", a)
             if m:
                 h = fn_body(abi, m.group(1), errs)
-            if not re.search(r"[!=]= self\.pid", h) or not re.search(r"-crate::proc::ESRCH|-3; // ESRCH|-ESRCH", h):
+            if c == "SYS_SETPGID" and not re.search(r"pid != 0 && pid != self\.vpid \{\s*-crate::proc::ESRCH", h):
+                errs.append("setpgid: reject every non-self pid before changing caller group")
+            if not re.search(r"[!=]= self\.v?pid", h) or not re.search(r"-crate::proc::ESRCH|-3; // ESRCH|-ESRCH", h):
                 errs.append(f"{c}: self-only handler must compare self.pid and return ESRCH otherwise")
         elif cls == "constant":
             m = re.search(r"self\.(sys_\w+)\(([^)]*)\)", a)
@@ -124,8 +127,14 @@ def check(abi, tasks):
     qs = fn_body(abi, "queue_self_signal", errs)
     if "thread_blocked(t).is_none()" not in qs:
         errs.append("queue_self_signal: tid must be one of the caller's own threads")
-    ko = fn_body(tasks, "kill_other", errs)
-    r = ko.find("resolve_vpid(")
+    single = fn_body(tasks, "kill_other", errs)
+    if not re.search(r"let pid = resolve_vpid\(&s, cur.task.ns, pid\);\s*signal_real_pid\(cur, &mut s, pid, sig\)", single):
+        errs.append("kill_other: must resolve a namespace-visible PID before delivery")
+    group = fn_body(tasks, "signal_group", errs)
+    for guard in ("p.proc.task.ns == ns && p.proc.task.pgid == group", "pid != cur.pid && n == ns && pgid == group", "signal_real_pid(cur, s, pid, sig)"):
+        if guard not in group:
+            errs.append("signal_group: missing same-namespace membership or checked delivery: " + guard)
+    ko = fn_body(tasks, "signal_real_pid", errs)
     reach = [x.start() for x in re.finditer(r"ownership::may_reach\(", ko)]
     # Each lookup of the target (on another CPU, or parked) must be followed
     # by may_reach before any use of that target.
@@ -133,7 +142,7 @@ def check(abi, tasks):
     for pat in (r"s\.doom\[", r"remote_sig\.entry", r"\.proc\s*\n?\s*\.sigact", r"s\.parked\.get_mut"):
         for x in re.finditer(pat, ko):
             a = max([l for l in looks if l < x.start()], default=-1)
-            if r < 0 or a < r or not any(a < p < x.start() for p in reach):
+            if a < 0 or not any(a < p < x.start() for p in reach):
                 errs.append(f"kill_other: `{pat}` reachable without resolve_vpid + may_reach before it")
     zb = ko.find("s.zombies")
     if zb >= 0 and "may_reach_zombie(" not in ko[zb: zb + 200]:
@@ -145,10 +154,13 @@ def check(abi, tasks):
 
 
 MUTANTS = [
-    (TASKS, "z.1 == pid && crate::ownership::may_reach_zombie(us, pid, z.0, task_ns(&s, z.0))", "z.1 == pid", "kill probes any zombie"),
+    (TASKS, "p.proc.task.ns == ns && p.proc.task.pgid == group", "p.proc.task.pgid == group", "PGID hits parked peer namespace"),
+    (TASKS, "pid != cur.pid && n == ns && pgid == group", "pid != cur.pid && pgid == group", "PGID hits running peer namespace"),
+    (ABI, "pid != 0 && pid != self.vpid {", "false {", "setpgid changes group on foreign pid request"),
+    (TASKS, "z.1 == pid && crate::ownership::may_reach_zombie(us, pid, z.0, task_ns(s, z.0))", "z.1 == pid", "kill probes any zombie"),
     (TASKS, "if !crate::ownership::may_reach(owner(cur), owner(&p.proc)) {", "if false {", "kill skips may_reach on parked task"),
     (TASKS, ".position(|z| z.0 == me &&", ".position(|z| true &&", "wait reaps a foreign zombie"),
-    (ABI, "if args.a1 == 0 || args.a1 == self.pid as u64 {", "if true {", "getpgid answers for any pid"),
+    (ABI, "if args.a1 == 0 || args.a1 == self.vpid as u64 {", "if true {", "getpgid answers for any pid"),
     (ABI, "if pid != 0 && pid != self.pid as u64 && pid != self.vpid as u64 {", "if false {", "prlimit64 on another pid"),
     (ABI, "if pid != 0 && pid as i64 != self.pid && pid as i64 != self.vpid {", "if false {", "capget reads another pid's caps"),
     (ABI, "const SYS_CAPGET: u64 = 125;", "const SYS_CAPGET: u64 = 125;\nconst SYS_PIDFD_OPEN: u64 = 434;", "unclassified pid syscall"),

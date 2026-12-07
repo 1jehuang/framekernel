@@ -1525,7 +1525,10 @@ impl ProcessContext {
             runnable: VecDeque::new(),
             leased: Vec::new(),
             futex_parked: Vec::new(),
-            task: tasks::TaskMeta::default(),
+            task: tasks::TaskMeta {
+                pgid: pid,
+                ..Default::default()
+            },
             wbuf: None,
             sigact: alloc::vec![crate::signal::SigAction::default(); 64].into_boxed_slice(),
             sig_blocked: 0,
@@ -2371,8 +2374,28 @@ impl ProcessContext {
             SYS_GETUID | SYS_GETEUID => self.vfs.ids().0 as i64,
             SYS_GETGID | SYS_GETEGID => self.vfs.ids().1 as i64,
             SYS_GETPPID => tasks::parent_pid_seen(self),
-            SYS_GETPGRP | SYS_SETSID => self.pid,
-            SYS_SETPGID | SYS_UTIMENSAT => 0,
+            SYS_GETPGRP => self.task.pgid,
+            SYS_SETSID => {
+                tasks::set_own_group(self, self.vpid);
+                self.vpid
+            }
+            SYS_SETPGID => {
+                let pid = args.a1 as i32 as i64;
+                let pgid = args.a2 as i32 as i64;
+                if pgid < 0 {
+                    -EINVAL
+                } else if pid != 0 && pid != self.vpid {
+                    -crate::proc::ESRCH
+                } else if pgid == 0 || pgid == self.vpid {
+                    tasks::set_own_group(self, self.vpid);
+                    0
+                } else if pgid == self.task.pgid {
+                    0
+                } else {
+                    -1
+                }
+            }
+            SYS_UTIMENSAT => 0,
             // Ownership is not modelled, but Linux still validates the
             // target: EBADF for a closed fd, ENOENT/EFAULT for a bad path
             // (syzkaller differential: fchown(-1) returned 0).
@@ -2416,8 +2439,12 @@ impl ProcessContext {
             SYS_MADVISE => self.sys_madvise(args.a1, args.a2, args.a3),
             SYS_MSYNC => self.sys_msync(args.a1, args.a2, args.a3),
             SYS_GETPGID | SYS_GETSID => {
-                if args.a1 == 0 || args.a1 == self.pid as u64 {
-                    self.pid
+                if args.a1 == 0 || args.a1 == self.vpid as u64 {
+                    if args.nr == SYS_GETPGID {
+                        self.task.pgid
+                    } else {
+                        self.vpid
+                    }
                 } else {
                     -crate::proc::ESRCH
                 }
@@ -7627,7 +7654,7 @@ fn clone_flags_valid(flags: u64) -> Result<(), i64> {
     if bad { Err(-EINVAL) } else { Ok(()) }
 }
 
-fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
+fn handle_syscall_inner(mut args: SyscallArgs) -> SyscallAction {
     const CLONE_VFORK_VM_SIGCHLD: u64 = 0x4000 | 0x100 | 17;
     if crate::syscall_policy::is_denied(args.nr) {
         return SyscallAction::Return(-ENOSYS);
@@ -7727,6 +7754,22 @@ fn handle_syscall_inner(args: SyscallArgs) -> SyscallAction {
     }
     if args.nr == SYS_RT_SIGRETURN {
         return sys_rt_sigreturn();
+    }
+    if args.nr == SYS_KILL {
+        // Linux pid_t is signed 32-bit. libc may zero-extend a negative PGID.
+        let pid = args.a1 as i32 as i64;
+        args.a1 = pid as u64;
+        if pid < -1 {
+            if args.a2 > 64 {
+                return SyscallAction::Return(-EINVAL);
+            }
+            let (r, myself) =
+                tasks::signal_group(-pid, args.a2).unwrap_or((-crate::proc::ESRCH, false));
+            if !myself {
+                return SyscallAction::Return(r);
+            }
+            args.a1 = 0;
+        }
     }
     if matches!(args.nr, SYS_KILL | SYS_TGKILL | SYS_TKILL) {
         if let Some(status) = self_kill_terminates(&args) {

@@ -205,6 +205,11 @@ fn state_blob(p: &ProcessContext, frozen: u64) -> Vec<u8> {
     for a in p.sigact.iter() {
         v.extend_from_slice(&[a.handler, a.flags, a.restorer, a.mask]);
     }
+    // Legacy images implicitly put each process in its own group. Only
+    // extend the record when that default would lose group membership.
+    if p.task.pgid != p.vpid {
+        v.push(p.task.pgid as u64);
+    }
     words(&v)
 }
 
@@ -220,9 +225,20 @@ fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
     let w = |i| word(b, i);
     // Verus `image_parse::state_layout_ok`: every word read below is inside.
     let nact = p.sigact.len();
-    if nact > ip::MAX_SIGACTS || !ip::state_layout_ok(b.len(), nact, w(5)) {
+    if nact > ip::MAX_SIGACTS {
         return None;
     }
+    let pgid = if ip::state_layout_ok(b.len(), nact, w(5)) {
+        p.vpid
+    } else if ip::state_layout_ok(b.len() - 8, nact, w(5)) {
+        let group = w(b.len() / 8 - 1);
+        if !(1..=i32::MAX as u64).contains(&group) {
+            return None;
+        }
+        group as i64
+    } else {
+        return None;
+    };
     let user = |a: u64| a <= hal::uaccess::USER_MAX;
     let code = |a: u64| a == 0 || privilege::is_user_return_rip(a);
     if !user(w(0)) || !user(w(1)) || w(2) > i64::MAX as u64 || !code(w(4)) {
@@ -250,6 +266,7 @@ fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
     p.mono_lag = crate::clock::import_mono_lag(mono_ns, w(2));
     p.sig_blocked = w(3) & !((1 << (9 - 1)) | (1 << (19 - 1))); // never SIGKILL/SIGSTOP
     p.active_clear_tid = w(4);
+    p.task.pgid = pgid;
     p.sigact = acts;
     Some(())
 }
@@ -1472,12 +1489,10 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
         let mut t = capture(cur, 0);
         t.close_all_fds();
         t.vfs = workspace.share();
+        t.vpid = pi.vpid;
         let ok = apply_fds(&mut t, &pi.blobs[3], &objs).is_some()
             && apply_state(&mut t, &pi.blobs[1], mono_ns).is_some()
-            && {
-                t.vpid = pi.vpid;
-                apply_threads(&mut t, &pi.blobs[2], mono_ns, img.v2_regs).is_some()
-            };
+            && apply_threads(&mut t, &pi.blobs[2], mono_ns, img.v2_regs).is_some();
         t.mm().vmas = pi
             .vmas
             .iter()
@@ -1866,6 +1881,13 @@ mod tests {
         let mut q = ProcessContext::new(8, CowVfs::new(0));
         assert!(apply_state(&mut q, &b, 10_000).is_some());
         assert_eq!(q.sigact[10].handler, 0x40_2000);
+        assert_eq!(q.task.pgid, q.vpid); // legacy record, own group
+        p.task.pgid = 17;
+        let mut grouped = state_blob(&p, 1_000);
+        assert!(apply_state(&mut q, &grouped, 10_000).is_some());
+        assert_eq!(q.task.pgid, 17);
+        grouped[b.len()..].copy_from_slice(&0u64.to_le_bytes());
+        assert!(apply_state(&mut q, &grouped, 10_000).is_none());
         assert_eq!(10_000u64.wrapping_sub(q.mono_lag), 995);
         // A younger boot (clock behind the view): MONOTONIC still resumes at 995.
         assert!(apply_state(&mut q, &b, 4).is_some());
