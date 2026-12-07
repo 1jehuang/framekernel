@@ -115,15 +115,15 @@ def check(files):
         if not re.search(r"let \(mut seal_k, tenant\) = seal_key\(\);", b):
             errs.append(f"image_io::{name}: seal_key() result must be bound as (mut seal_k, tenant)")
         for m in re.finditer(r"\bseal_k\b", b):
-            ctx = b[max(0, m.start() - 40) : m.end() + 20]
+            left, right = b[:m.start()], b[m.end():]
             ok = (
-                re.search(r"let \(mut seal_k, tenant\) = seal_key", ctx)
-                or re.search(r"snapshot_seal::(seal|open)\(&seal_k, ", ctx)
-                or re.search(r"\bseal_k\.fill\(0\)", ctx)
-                or re.search(r"black_box\(&seal_k\)", ctx)
+                (left.endswith('let (mut ') and right.startswith(', tenant) = seal_key();'))
+                or (left.endswith(('snapshot_seal::seal(&', 'snapshot_seal::open(&')) and right.startswith(', '))
+                or right.startswith('.fill(0);')
+                or (left.endswith('core::hint::black_box(&') and right.startswith(');'))
             )
             if not ok:
-                errs.append(f"image_io::{name}: key escapes: ...{ctx.strip()}...")
+                errs.append(f"image_io::{name}: unrecognized sealing key use")
         if not re.search(r"\bseal_k\.fill\(0\)", b):
             errs.append(f"image_io::{name}: stack copy of the key is not wiped")
     # snapshot_seal: key reaches only the HMAC constructor.
@@ -142,8 +142,8 @@ def check(files):
 
 MUTANTS = [
     (IMAGE_IO, "fn seal_key() ->", "pub fn seal_key() ->", "seal_key exported"),
-    (IMAGE_IO, "    let sealed = snapshot_seal::seal(&seal_k, tenant, &img.encode());",
-     "    let sealed = snapshot_seal::seal(&seal_k, tenant, &img.encode());\n    let _leak = seal_k;", "key copied out of the seal call"),
+    (IMAGE_IO, "    let sealed = snapshot_seal::seal(&seal_k, tenant, &body);",
+     "    let sealed = snapshot_seal::seal(&seal_k, tenant, &body); let _copy = seal_k;", "key copied next to an allowed seal call"),
     (IMAGE_IO, "    let opened = snapshot_seal::open(&seal_k, tenant, sealed);\n    // Wipe the stack copy of the sealing key.\n    seal_k.fill(0);", "    let opened = snapshot_seal::open(&seal_k, tenant, sealed);", "import leaves the key stack copy unwiped"),
     (SEAL_RS, "    out.extend_from_slice(&tag);", "    out.extend_from_slice(&tag);\n    out.extend_from_slice(key);",
      "seal appends the key to the image"),
