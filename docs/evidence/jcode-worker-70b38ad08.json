@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "scope": "Local QEMU compiler workload with prebuilt Jcode, not a guest Jcode build or AWS metal acceptance.",
+  "source": {
+    "repository": "1jehuang/jcode",
+    "commit": "70b38ad08cb51dab1a93482e9379612e250dcc7e",
+    "attribution": "Run directory candidate prefix resolved in external Jcode git history. No signed source-to-binary attestation or exact Framekernel source tree recorded."
+  },
+  "artifact_root": "target/hook-final-70b38ad08",
+  "artifacts": {
+    "jcode": {
+      "bytes": 277949528,
+      "sha256": "d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797"
+    },
+    "guest/rustc-rootfs/workspace/j-target/debug/jcode": {
+      "bytes": 277949528,
+      "sha256": "d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797"
+    },
+    "guest/esp/EFI/BOOT/BOOTX64.EFI": {
+      "bytes": 4773376,
+      "sha256": "41aa1a25d7465b7871ade6de61cf0a381db37ca4a524ef67fc0000308df1acc3"
+    },
+    "guest/qemu-rustc.serial.log": {
+      "bytes": 336908,
+      "sha256": "05453f75a0db9205d86aff4bbbfecd45cc7e09e345c7a9762bbed4a08d8486ad"
+    },
+    "run.log": {
+      "bytes": 773532,
+      "sha256": "fc97c4bb9061a4b9a724875b34159a767263507131092f65c6db75935db85ee4"
+    }
+  },
+  "serial_markers": [
+    "scripted acceptance 59-hook-group passed",
+    "scripted acceptance 61-jexec-diag passed",
+    "jcode exec-worker: overlapping peer hook completed after target group was reaped",
+    "jcode exec-worker: overlapping peer hook completed after timed-out group was reaped",
+    "scripted acceptance 62-jexec-peer passed",
+    "M1+M2+M3a-i self-tests passed; exiting QEMU cleanly"
+  ],
+  "functional_replay": "env -u JCODE_INPUT_STAGE JCODE_PREBUILT=\"$PWD/target/hook-final-70b38ad08/jcode\" RUSTC_QEMU_RUN_DIR=\"$(mktemp -d)\" ./scripts/run-qemu-rustc.sh",
+  "limitations": "Replay requires the matching prebuilt binary, suite fixtures, KVM and QEMU/OVMF. Runtime timings and output digests are not reproducible expectations. Original artifacts are untracked and not distributed here."
+}
