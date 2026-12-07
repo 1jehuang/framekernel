@@ -201,6 +201,18 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    fn prove_snapshot_proc_table_fits() {
+        let count: usize = kani::any();
+        let remaining: usize = kani::any();
+        // On x86_64 this multiplication cannot wrap, even for usize::MAX.
+        let needed = (count as u128) * 40;
+        assert_eq!(
+            si::proc_table_fits(count, remaining),
+            needed <= remaining as u128
+        );
+    }
+
+    #[kani::proof]
     #[kani::unwind(10)]
     fn prove_snapshot_proc_header_step() {
         let (b, len) = any_reader_bytes();

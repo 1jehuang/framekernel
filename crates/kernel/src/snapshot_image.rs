@@ -367,7 +367,7 @@ impl SnapImage {
         let nprocs = r.count(MAX_PROCS)?;
         // Even an empty process needs parent, vpid, and three section counts.
         // Check the wire budget before reserving storage or parsing any tree.
-        if nprocs > r.b.len() / (5 * 8) {
+        if !proc_table_fits(nprocs, r.b.len()) {
             return Err(ImageError::Truncated);
         }
         let mut procs = Vec::with_capacity(nprocs);
@@ -401,6 +401,11 @@ impl SnapImage {
             workspace,
         })
     }
+}
+
+/// Minimum wire size, independent of the optional child section payloads.
+pub(crate) fn proc_table_fits(count: usize, remaining: usize) -> bool {
+    count <= remaining / (5 * 8)
 }
 
 fn put(w: &mut Vec<u8>, x: u64) {
