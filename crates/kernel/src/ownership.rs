@@ -382,6 +382,15 @@ mod kani_fdtable {
         kani::assume(base <= 6);
         L.add_forced(base);
         let mut t = FdTable::from_slots_forced(any_slots(), &L);
+        // Inductive step: the constructor starts at zero, but a later call
+        // may start after any fully occupied prefix, even a full table.
+        let hint: usize = kani::any();
+        kani::assume(hint <= N);
+        for i in 0..hint {
+            kani::assume(t[i].is_some());
+        }
+        t.free_lo = hint;
+        let lowest = t.iter().position(Option::is_none);
         assert_eq!(t.charged(), occupied(&t));
         let before = L.used();
         let occ0 = occupied(&t);
@@ -397,6 +406,9 @@ mod kani_fdtable {
             }
             1 => {
                 let r = t.alloc(v);
+                if let Ok(fd) = r {
+                    assert_eq!(Some(fd), lowest);
+                }
                 if let Err((_, full)) = r {
                     assert_eq!(occupied(&t), occ0);
                     assert_eq!(full, occ0 == N as u64);
@@ -412,6 +424,10 @@ mod kani_fdtable {
             }
         }
         assert_eq!(t.charged(), occupied(&t));
+        assert!(t.free_lo <= N);
+        for i in 0..t.free_lo {
+            assert!(t[i].is_some());
+        }
         assert_eq!(L.used() + occ0, before + occupied(&t));
         drop(t);
         assert_eq!(L.used(), base);
