@@ -1809,7 +1809,11 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     cur.leased.clear();
     // Stores through shared file mappings reach the file at exit (Linux
     // writes back the page cache; here the frames die with the last VMA).
-    cur.writeback_shared_files(0, u64::MAX);
+    // A dirty page visits every mapper under SCHED. Keep the current
+    // process dock locked, but let the mapper walk acquire SCHED itself.
+    // Leases have already been recalled; no scheduler state borrowed here
+    // is used after unlocking without re-reading it.
+    s.unlocked(|| cur.writeback_shared_files(0, u64::MAX));
     if s.root.is_none() {
         // A session that never forked: only the root's own threads can be
         // charged. Audit and release them like a full teardown.
