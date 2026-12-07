@@ -78,6 +78,10 @@ if [[ -z "$summary" ]]; then
   exit 1
 fi
 echo "$summary"
+python3 "$ROOT/scripts/check-ltp-result.py" "$rc" "$TABLE" || {
+  echo "LTP gate: failed guest exit or inconsistent conformance table" >&2
+  exit 1
+}
 fail=$(sed -E 's/.* fail=([0-9]+).*/\1/' <<<"$summary")
 xpass=$(sed -E 's/.* xpass=([0-9]+).*/\1/' <<<"$summary")
 (( xpass == 0 )) || echo "note: $xpass XPASS case(s): remove them from $XFAIL"
