@@ -1943,6 +1943,12 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
                 s.rq.enqueue((parent, 0));
             }
         }
+    } else if running_elsewhere(&s.running, parent, hal::percpu::cpu_id()).is_some() {
+        // A parent executing on a sibling CPU has no parked ProcessContext.
+        // Its CPU consumes the signal at syscall return or when parking and
+        // applies its own mask/disposition. ChildOf wakes waitpid callers,
+        // but alone cannot notify a SIGCHLD-driven event loop.
+        s.mail.post_signal(parent, signal::sigbit(17));
     }
     let root = s.root.unwrap_or(parent);
     for p in s.parked.values_mut() {

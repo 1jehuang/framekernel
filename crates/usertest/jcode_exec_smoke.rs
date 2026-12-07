@@ -42,12 +42,14 @@ fn main() {
     // Watchdog: a wedged worker is killed so the run fails with its syscall
     // accounting instead of hanging until the harness wall clock.
     let pid = child.id() as i32;
+    let progress = std::path::Path::new(dir).join(".smoke-stage");
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(60));
         extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
-        eprintln!("jcode_exec_smoke: exec-worker wedged for 60 s, killing it");
+        let stage = std::fs::read_to_string(progress).unwrap_or_else(|_| "not recorded".into());
+        eprintln!("jcode_exec_smoke: 60 s watchdog, last shell stage: {}", stage.trim());
         // SAFETY: plain libc kill(2) on our own child pid.
         unsafe { kill(pid, 9) };
     });
@@ -66,7 +68,7 @@ fn main() {
         let want = format!("\"type\":\"result\",\"id\":{id},");
         loop {
             let mut line = String::new();
-            assert!(rx.read_line(&mut line).expect("read frame") > 0, "worker EOF");
+            assert!(rx.read_line(&mut line).expect("read frame") > 0, "worker EOF waiting for {name} request {id}");
             if line.contains(&want) {
                 assert!(line.contains("\"error\":null"), "{name} failed: {line}");
                 return line;
@@ -77,9 +79,9 @@ fn main() {
         "write",
         format!("{{\"file_path\":\"{}\",\"content\":\"hello guest\\n\"}}", esc(&file)),
     );
-    let sh = "git init -q && git add a.txt && git -c user.name=t -c user.email=t@t commit -qm init \
-              && echo commits=$(git log --oneline | wc -l) && echo rg=$(rg -c hello a.txt) \
-              && echo bytes=$(cat a.txt | wc -c)";
+    let sh = "echo init > .smoke-stage && git init -q && echo add > .smoke-stage && git add a.txt && echo commit > .smoke-stage && git -c user.name=t -c user.email=t@t commit -qm init \
+              && echo log > .smoke-stage && echo commits=$(git log --oneline | wc -l) && echo search > .smoke-stage && echo rg=$(rg -c hello a.txt) \
+              && echo count > .smoke-stage && echo bytes=$(cat a.txt | wc -c) && echo done > .smoke-stage";
     let out = call(
         "bash",
         format!("{{\"command\":\"{}\",\"intent\":\"smoke\"}}", esc(sh)),
@@ -102,6 +104,27 @@ fn main() {
         "{{\"mode\":\"grep\",\"path\":\"{}\",\"query\":\"framekernel-worker-marker\"}}", esc(dir)
     ));
     assert!(out.contains("patched.txt"), "search did not find the patched file: {out}");
+    // Queue both calls before reading either reply. Each result must carry
+    // its own ID and file contents, independent of completion order.
+    let pending = [(id + 1, file, "hello kernel"),
+                   (id + 2, format!("{dir}/patched.txt"), "framekernel-worker-marker")];
+    for (rid, path, _) in &pending {
+        writeln!(tx, "{{\"type\":\"call\",\"id\":{rid},\"name\":\"read\",\"input\":{{\"file_path\":\"{}\"}},\"session_id\":\"smoke\",\"message_id\":\"m\",\"tool_call_id\":\"t{rid}\",\"working_dir\":\"{}\"}}", esc(path), esc(dir)).unwrap();
+    }
+    tx.flush().unwrap();
+    let mut seen = [false; 2];
+    while seen != [true; 2] {
+        let mut line = String::new();
+        assert!(rx.read_line(&mut line).unwrap() > 0, "EOF with outstanding reads");
+        for (i, (rid, _, marker)) in pending.iter().enumerate() {
+            if line.contains(&format!("\"type\":\"result\",\"id\":{rid},")) {
+                assert!(!seen[i] && line.contains("\"error\":null") && line.contains(marker),
+                        "duplicate, failed or misrouted read {rid}: {line}");
+                seen[i] = true;
+            }
+        }
+    }
+    println!("jcode exec-worker: two outstanding reads matched their request IDs");
     drop(tx);
     let status = child.wait().expect("wait exec-worker");
     assert!(status.success(), "exec-worker exit {status}");
