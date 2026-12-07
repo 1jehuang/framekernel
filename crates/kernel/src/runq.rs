@@ -50,6 +50,23 @@ struct Blocked {
 /// Default time slice before a CPU-bound task is preempted.
 pub const SLICE_NS: u64 = 4_000_000;
 
+#[derive(Clone, Copy)]
+struct Running {
+    task: TaskKey,
+    dispatched: u64,
+    charged_until: u64,
+}
+
+impl Running {
+    fn new(task: TaskKey, now: u64) -> Self {
+        Self {
+            task,
+            dispatched: now,
+            charged_until: now,
+        }
+    }
+}
+
 pub struct RunQueue {
     ready: VecDeque<TaskKey>,
     blocked: BTreeMap<TaskKey, Blocked>,
@@ -64,7 +81,7 @@ pub struct RunQueue {
     /// Active CPU charged per task, in TSC-derived nanoseconds.
     cpu_ns: BTreeMap<TaskKey, u64>,
     /// Per-CPU running task and the time it was dispatched.
-    current: [Option<(TaskKey, u64)>; NCPU],
+    current: [Option<Running>; NCPU],
     /// Tasks only CPU 0 may run (the session root resumes into its BSP caller).
     bsp_only: Vec<TaskKey>,
     /// Tasks CPU 0 never runs (satellite threads, docs/THREAD-SMP.md).
@@ -295,7 +312,7 @@ impl RunQueue {
         self.bsp_only.retain(|x| *x != t);
         self.ap_only.retain(|x| *x != t);
         for c in self.current.iter_mut() {
-            if c.map(|c| c.0) == Some(t) {
+            if c.map(|c| c.task) == Some(t) {
                 *c = None;
             }
         }
@@ -303,14 +320,15 @@ impl RunQueue {
 
     /// True if `t` is the running task of some CPU.
     pub fn is_running(&self, t: TaskKey) -> bool {
-        self.current.iter().any(|c| c.map(|c| c.0) == Some(t))
+        self.current.iter().any(|c| c.map(|c| c.task) == Some(t))
     }
 
     /// Stop charging the running task at `now_ns` and requeue it if still runnable.
     fn put_current(&mut self, cpu: usize, now_ns: u64) {
-        if let Some((t, since)) = self.current[cpu].take() {
+        if let Some(running) = self.current[cpu].take() {
+            let t = running.task;
             let c = self.cpu_ns.entry(t).or_default();
-            *c = crate::cpu_acct::charge_step(*c, since, now_ns);
+            *c = crate::cpu_acct::charge_step(*c, running.charged_until, now_ns);
             if !self.blocked.contains_key(&t) {
                 self.ready.push_back(t);
             }
@@ -333,7 +351,7 @@ impl RunQueue {
             .iter()
             .position(|t| cpu_may_run(cpu, *t, &self.bsp_only, &self.ap_only))?;
         let t = self.ready.remove(i)?;
-        self.current[cpu] = Some((t, now_ns));
+        self.current[cpu] = Some(Running::new(t, now_ns));
         Some(t)
     }
 
@@ -343,7 +361,7 @@ impl RunQueue {
         self.put_current(cpu, now_ns);
         self.unblock(t);
         self.ready.retain(|x| *x != t);
-        self.current[cpu] = Some((t, now_ns));
+        self.current[cpu] = Some(Running::new(t, now_ns));
     }
 
     /// Only CPU 0 may run `t` from now on.
@@ -417,15 +435,16 @@ impl RunQueue {
     pub fn should_preempt_on(&mut self, cpu: usize, now_ns: u64) -> bool {
         self.expire(now_ns);
         match self.current[cpu] {
-            Some((_, since)) => self.has_work_for(cpu) && now_ns.saturating_sub(since) >= SLICE_NS,
+            Some(r) => self.has_work_for(cpu) && now_ns.saturating_sub(r.dispatched) >= SLICE_NS,
             None => self.has_work_for(cpu),
         }
     }
 
     /// Charge the running task up to `now_ns` without switching (accounting reads).
     pub fn charge(&mut self, now_ns: u64) {
-        for (t, since) in self.current.iter_mut().flatten() {
-            let c = self.cpu_ns.entry(*t).or_default();
+        for r in self.current.iter_mut().flatten() {
+            let since = &mut r.charged_until;
+            let c = self.cpu_ns.entry(r.task).or_default();
             *c = crate::cpu_acct::charge_step(*c, *since, now_ns);
             // Never restamp backward: a reader whose clock is behind the
             // dispatching CPU's would make the next charge bill
@@ -441,7 +460,7 @@ impl RunQueue {
         self.current_on(this_cpu())
     }
     pub fn current_on(&self, cpu: usize) -> Option<TaskKey> {
-        self.current[cpu].map(|c| c.0)
+        self.current[cpu].map(|c| c.task)
     }
     pub fn cpu_ns(&self, t: TaskKey) -> u64 {
         self.cpu_ns.get(&t).copied().unwrap_or(0)
@@ -468,6 +487,26 @@ impl RunQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accounting_reads_do_not_renew_the_running_slice() {
+        for direct in [false, true] {
+            let mut rq = RunQueue::new();
+            let start = 100;
+            rq.enqueue((1, 0));
+            rq.enqueue((2, 0));
+            if direct {
+                rq.run_on(1, (1, 0), start);
+            } else {
+                assert_eq!(rq.pick_next_on(1, start), Some((1, 0)));
+            }
+            rq.charge(start + SLICE_NS - 1);
+            assert!(!rq.should_preempt_on(1, start + SLICE_NS - 1));
+            assert!(rq.should_preempt_on(1, start + SLICE_NS));
+            assert_eq!(rq.pick_next_on(1, start + SLICE_NS), Some((2, 0)));
+            assert_eq!(rq.cpu_ns((1, 0)), SLICE_NS);
+        }
+    }
 
     #[test]
     fn wake_raced_before_block_is_not_lost() {
