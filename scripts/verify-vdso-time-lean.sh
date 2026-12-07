@@ -28,16 +28,27 @@ for addr, octets in re.findall(r'^\s*([0-9a-f]+):\t([0-9a-f ]+)\t', dump, re.M):
     code.extend(bytes.fromhex(octets))
 if len(code) != size or code[:7] != bytes.fromhex('41 b8 01 00 00 00 e8') or size <= 11:
     sys.exit('unexpected __vdso_time size or mov r8d,1 / call rel32 prefix')
-print(f'example : VdsoTime.contract {list(code[11:])} := VdsoTime.time_correct')
+print(f'theorem embeddedTimeContract : VdsoTime.contract {list(code[11:])} := VdsoTime.time_correct')
+print('#print axioms embeddedTimeContract')
 PY
-lean -DwarningAsError=true "$tmp/Gate.lean"
+lean -DwarningAsError=true "$tmp/Gate.lean" > "$tmp/axioms"
+python3 - "$tmp/axioms" <<'PY'
+from pathlib import Path
+import re, sys
+report = Path(sys.argv[1]).read_text().strip()
+if report != "'embeddedTimeContract' does not depend on any axioms":
+    match = re.fullmatch(r"'embeddedTimeContract' depends on axioms: \[([^\]]+)\]", report)
+    if not match or set(map(str.strip, match[1].split(','))) - {'propext', 'Classical.choice', 'Quot.sound'}:
+        sys.exit(f'unexpected axiom report: {report}')
+print(report)
+PY
 # Change only the extracted bytes in the specialization, not the theorem.
 # Evaluate a concrete witness, rather than counting compiler failure as a kill.
 python3 - "$tmp/Gate.lean" "$tmp/Mutant.lean" <<'PY'
 from pathlib import Path
 import sys
 src = Path(sys.argv[1]).read_text()
-prefix, example = src.rsplit('example :', 1)
+prefix, example = src.rsplit('theorem embeddedTimeContract :', 1)
 old = '185, 0, 202, 154, 59'
 assert example.count(old) == 1
 code = example.split('contract ', 1)[1].split(' :=', 1)[0]
