@@ -81,6 +81,7 @@ static void kid_body(void) {
     fmap[4096] = 0x44;
     fprintf(stderr, "xboot: peer acknowledging updated pages\n");
     if (write(ack[1], "k", 1) != 1) _exit(2);
+    fprintf(stderr, "xboot: peer acknowledgement written, exiting\n");
     _exit(bad ? 20 + bad : 9);
 }
 
@@ -128,10 +129,13 @@ static int shm_round(void) {
     if (write(wake[1], "w", 1) != 1) return 1;
     fprintf(stderr, "xboot: peer notification written\n");
     if (read(ack[0], &c, 1) != 1) return 1;
+    fprintf(stderr, "xboot: parent received acknowledgement\n");
     int bad = (anon[4096] != 0x33 || fmap[4096] != 0x44) << 1;
     unsigned char b = 0;
     bad |= (pread(shm_fd, &b, 1, 4096) != 1 || b != 0x44) << 2;
+    fprintf(stderr, "xboot: parent checked shared pages, waiting for peer\n");
     if (waitpid(kid, &st, 0) != kid) return bad | 8;
+    fprintf(stderr, "xboot: parent reaped peer\n");
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 9) {
         fprintf(stderr, "shm kid status %#x\n", st);
         bad |= 16;
