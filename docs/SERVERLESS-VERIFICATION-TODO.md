@@ -67,3 +67,12 @@ Follow-up at `c3b4af3`: `QEMU_STALL_SECS=45 scripts/run-qemu-xboot.sh` passed al
 `052d523` fixes a race in object admission: a reservation could observe an old limit and later refunded usage even though it never fit at any instant. Six hosted Loom tests passed after serialization. The production Kani harnesses `prove_obj_ledger_conserves` and `prove_object_tokens_refund_only_their_origin` also passed on the revised implementation. These are complementary checks, not a proof of every quota site.
 
 `dfdd3a5` checks input length before reserving the snapshot process table. `0502161` proves the production preflight agrees with the mathematical `count × 40 ≤ remaining` for all x86_64 counts and lengths. Eleven snapshot-image tests passed; the preflight theorem alone does not bound total decoder work or allocation.
+
+### Further evidence for open release gates
+
+| Gate | Verified increment | What remains open |
+| --- | --- | --- |
+| Worker lifecycle | `2b29b0b`: the QEMU worker started a shell hook, accepted cancellation for its request ID, completed another hook, and the original PID no longer existed. A wrong-ID control on Linux failed as expected. | Descendant cleanup and cancellation across the service API. |
+| Billing and progress | `dab390e`: production Kani harness `billing_reads_preserve_slice_and_high_water_charge` covers two arbitrary readings, including clock regression and saturation. All 16 run-queue tests passed. | Cross-CPU migration, event coverage, and wall-clock starvation bounds. |
+| Rootfs reads | `64ae117`: `prove_rk_index_padded_extent` checks padded-read arithmetic for all `u64` base LBAs, relative LBAs and sizes. Six lazyfs tests passed. | Overflow safety alone does not confine reads to the authorized partition. |
+| Quota performance | `41b9761`: `scripts/bench/quota-contention.md` records distributions for shared and independent ledgers. At four workers the medians were 299.00 and 4.94 wall-clock ns per completed pair, respectively. | This compares ledger sharing on one Linux host, not before/after cost or a Nitro performance objective. |
