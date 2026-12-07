@@ -32,10 +32,10 @@ Framekernel targets eliminating the nested hypervisor layer by running directly 
 
 The following latency, memory and throughput goals are unmeasured at production workload scale. The implemented scheduler policy and process bookkeeping are not evidence of a working general-purpose concurrent process scheduler.
 
-1. **Safe-Rust Boundary + Incremental Formal Verification**: `crates/kernel` enforces `#![forbid(unsafe_code)]`. Its memory-safety guarantees still depend on sound HAL APIs and dependencies. Existing **Kani harnesses** cover selected helpers, bounded executions and usercopy permission decisions. Proving the complete unsafe HAL and multi-tenant isolation remains a design goal, not an achieved certification. No Verus implementation proofs are present.
+1. **Safe-Rust Boundary + Incremental Formal Verification**: `crates/kernel` enforces `#![forbid(unsafe_code)]`. Its memory-safety guarantees still depend on sound HAL APIs and dependencies. Existing **Kani harnesses** cover selected helpers, bounded executions and usercopy permission decisions. Proving the complete unsafe HAL and multi-tenant isolation remains a design goal, not an achieved certification. Source-linked Verus proofs cover selected production modules, including descriptor scans and firmware-table parsing. The outstanding release gates are in `docs/SERVERLESS-VERIFICATION-TODO.md`.
 2. **Hardware Side-Channel Mitigations (Overhead Unmeasured)**: Core scheduling (no cross-tenant SMT), `IBPB`/`VERW` barriers on cross-tenant switches, and IOMMU DMA isolation contain microarchitectural leaks without paying a nested-KVM tax (modern AMD `c8a.metal` / Intel `RDCL_NO` CPUs also need zero KPTI overhead).
 3. **Unified Elastic Resource Sharing**: One physical frame allocator (~0-5 MB idle RAM/tenant), one shared read-only CAS page cache across all tenants, and a work-conserving scheduler that bursts an active build across all 96 cores in microseconds.
-4. **Snapshot-Native by Construction**: Immutable content-addressed VFS trees + CoW overlays + serializable sandbox state give O(1) (<1 ms) workspace branching, rollback, and freeze/thaw to S3/R2.
+4. **Snapshot-Native by Construction**: Immutable content-addressed VFS trees and CoW overlays let workspace branches share a root. Rollback switches roots, then synchronously frees discarded state; its work grows with the dirty delta. Sub-millisecond rollback and freeze/thaw to S3/R2 are targets, not established end-to-end guarantees.
 
 ### Acceptance Status (2026-12-01)
 
@@ -123,7 +123,7 @@ No Linux, gVisor or Firecracker speedup, density, fleet-cost or production throu
 
 Framekernel is built for general-purpose multi-tenant cloud sandboxing, driven by two first-class workloads:
 
-1. **Jcode Serverless Execution Environments**: Ephemeral coding-agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, stdio MCPs, shell hooks) with continuous active-CPU accounting, ~0 idle RAM footprint, O(1) CoW workspace branching/rollback, and millisecond freeze/thaw (with mandatory CSPRNG re-seeding on fork).
+1. **Jcode Serverless Execution Environments**: Ephemeral coding-agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, stdio MCPs, shell hooks) with continuous active-CPU accounting, ~0 idle RAM footprint, CoW workspace branching, bounded-latency rollback as a target, and millisecond freeze/thaw (with mandatory CSPRNG re-seeding on fork).
 2. **`justrust-cloud` Multi-Tenant Build Hosts**: Bursty, syscall-heavy Rust builds (`jr-rustc`, `jr-cargo`, `wild`/`mold`, `cargo test`) with instant microsecond 96-core/RAM bursting, a single shared read-only CAS page cache for toolchains and prebuilt `rlib`s, `bwrap`-compatible mount/user namespaces, and `cgroup v2` (`cpu.stat`) telemetry.
 
 ---
@@ -191,7 +191,7 @@ justrust test -p hal --lib
   - [x] [Lean BIOS trampoline proof](docs/BIOS-BOOT-PROOF.md): from the linked 32-bit Multiboot2 entry to the 64-bit Rust call, for both bootstrap page sizes, under explicit loader and CPU assumptions.
 - [x] **M2: First Linux Userspace** (Ring 3 `iretq`/`sysretq`, `syscall` MSRs, canonical `copy_from_user`/`copy_to_user`, safe ELF64 loader, `write`/`getpid`/`exit_group` running static Linux x86_64 ELF64 in QEMU)
 - [x] **M3: Interactive Shell, CoW VFS & NVMe**
-  - [x] Safe CAS/CoW VFS with O(1) `snapshot()`/`fork()`/`rollback()`, root containment, and delta quotas (`crates/kernel/src/vfs.rs`)
+  - [x] Safe CAS/CoW VFS with shared-root `snapshot()`/`fork()`, root containment, and delta quotas (`crates/kernel/src/vfs.rs`). `rollback()` restores the root but currently reclaims discarded paths synchronously; see `docs/SERVERLESS-VERIFICATION-TODO.md`.
   - [x] Per-process FD table, pipes (`pipe2`), and Linux syscalls (`openat`, `read`, `write`, `close`, `lseek`, `getcwd`, `chdir`, `mkdirat`, `unlinkat`, `uname`, `brk`, `mmap`/`munmap`, `writev`, `arch_prctl`, `clock_gettime`, `getrandom`)
   - [x] Work-conserving `CoreScheduler` (no cross-tenant SMT invariant) + `cgroup v2` `cpu.stat` active-CPU accounting (`crates/kernel/src/sched.rs`)
   - [x] Hardware `RDRAND`/`RDTSC` entropy + `SandboxRng` with mandatory `reseed_on_fork()` (`crates/kernel/src/rng.rs`)

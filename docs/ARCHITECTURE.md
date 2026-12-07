@@ -8,7 +8,7 @@ Instead of nesting microVMs (Firecracker / Cloud Hypervisor + `virtio-balloon` +
 
 It is designed for general-purpose multi-tenant cloud sandboxing, starting with two concrete workloads:
 
-1. **Jcode Serverless Execution Environments**: Thousands of mostly-idle coding agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, shell hooks, stdio MCP servers). AI agents spend most of their lifetime blocked waiting on LLM streams, so `Framekernel` provides **continuous active-CPU accounting**, near-zero idle RAM footprint via a unified physical allocator, O(1) Copy-on-Write workspace branching/rollback (Morph-style parallel agent trajectories), and millisecond freeze/thaw to object storage.
+1. **Jcode Serverless Execution Environments**: Thousands of mostly-idle coding agent workspaces (`jcode server exec-worker`, `bash`, `git`, `rg`, `python`, `node`, shell hooks, stdio MCP servers). The serverless targets are continuous active-CPU accounting, near-zero idle RAM, cheap CoW workspace branches, bounded foreground rollback, and millisecond freeze/thaw. Current rollback restores the workspace root but synchronously reclaims discarded changes. Object-storage latency and idle RAM still need workload measurements.
 2. **`justrust-cloud` Multi-Tenant Build Hosts**: Bursty, syscall- and I/O-heavy Rust compilations (`jr-rustc`, LLVM/Cranelift, `wild`/`mold`, `cargo test`) requiring instant microsecond bursting across all host cores and RAM (zero VM ballooning or vCPU hotplug), a single shared read-only CAS page cache for toolchains and prebuilt `rlib`s, `bwrap`-compatible mount/user namespaces, and `cgroup v2` (`cpu.stat`) telemetry.
 
 ### Current Acceptance Boundary (2026-12-01)
