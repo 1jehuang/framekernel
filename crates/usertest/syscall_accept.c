@@ -473,6 +473,11 @@ static int snapshot_threads_accept(int via_image) {
         CHECK(img != MAP_FAILED);
         struct { unsigned long id, buf, len; } ex = {(unsigned long)id, (unsigned long)img, cap};
         long n = syscall(SYS_ioctl, sc, RK_EXPORT, &ex);
+        if (n <= 4096) {
+            int export_errno = n < 0 ? errno : 0;
+            fprintf(stderr, "thread snapshot export: result=%ld errno=%d capacity=%zu\n",
+                    n, export_errno, cap);
+        }
         CHECK(n > 4096);
         CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
         struct { unsigned long buf, len; } im = {(unsigned long)img, (unsigned long)n};
