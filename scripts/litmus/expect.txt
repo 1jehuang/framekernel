@@ -7,3 +7,5 @@ free_after_ack_lb Never
 free_after_ack_lb_mut Sometimes
 pending_poll_mp Never
 pending_poll_mp_mut Sometimes
+spin_handoff Never
+spin_handoff_mut Sometimes

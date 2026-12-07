@@ -1,0 +1,8 @@
+X86 spin_handoff_mut
+"Negative control: the previous holder releases the word before writing the payload. The new holder can acquire and read stale data."
+{ word=1; payload=0; }
+ P0               | P1              ;
+ MOV [word],$0    | MOV EAX,$1      ;
+ MOV [payload],$1 | XCHG [word],EAX ;
+                  | MOV EBX,[payload] ;
+exists (1:EAX=0 /\ 1:EBX=0)

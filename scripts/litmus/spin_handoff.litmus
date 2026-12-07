@@ -1,0 +1,8 @@
+X86 spin_handoff
+"P0 starts holding the lock. P1's XCHG models only the successful acquire RMW path (old word zero). Can the new holder see stale payload? This is an instruction-level handoff, not a compiler mapping proof."
+{ word=1; payload=0; }
+ P0               | P1              ;
+ MOV [payload],$1 | MOV EAX,$1      ;
+ MOV [word],$0    | XCHG [word],EAX ;
+                  | MOV EBX,[payload] ;
+exists (1:EAX=0 /\ 1:EBX=0)
