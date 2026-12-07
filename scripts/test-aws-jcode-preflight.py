@@ -1,6 +1,7 @@
-"""Offline tests: exercise only preflight or invalid modes, never launch AWS."""
+"""Offline launcher tests. Any successful launch path uses local stubs."""
 import io
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tarfile
@@ -32,6 +33,20 @@ class Preflight(unittest.TestCase):
             self.assertEqual(run('preflight'), 0)
             self.assertNotEqual(run('typo'), 0)
             self.assertNotEqual(run('preflight', 'extra'), 0)
+            # Copy the launcher beside fake backends. Exercise the actual
+            # child environment, not just an informational preflight print.
+            scripts = Path(tmp) / 'scripts'
+            scripts.mkdir()
+            launcher = Path(shutil.copy2(SCRIPT, scripts))
+            for backend in ('aws-metal-boot-test.sh', 'aws-linux-baseline.sh'):
+                stub = scripts / backend
+                stub.write_text('#!/bin/sh\nprintf "%s:%s" "$SAMPLES" "$RK_WORKLOAD_SAMPLES" > "$0.seen"\n')
+                stub.chmod(0o700)
+            for count in ('0', '1001', '-1', '1.5', '1 2'):
+                self.assertNotEqual(subprocess.run([launcher, 'both'], env=dict(env, SAMPLES=count), capture_output=True).returncode, 0)
+            self.assertFalse(list(scripts.glob('*.seen')))
+            subprocess.run([launcher, 'both'], env=dict(env, SAMPLES='19', RK_WORKLOAD_SAMPLES='3'), check=True)
+            self.assertEqual(sorted(p.read_text() for p in scripts.glob('*.seen')), ['19:19', '19:19'])
             with archive.open('r+b') as out:
                 out.truncate(archive.stat().st_size - 32768)
             self.assertNotEqual(run('preflight'), 0)

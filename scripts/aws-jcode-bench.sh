@@ -11,6 +11,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WHAT="${1:-both}"
 case "$WHAT" in guest|linux|both|preflight) ;; *) echo 'expected guest, linux, both or preflight' >&2; exit 2 ;; esac
 [[ $# -le 1 ]] || { echo 'too many arguments' >&2; exit 2; }
+export SAMPLES="${SAMPLES:-7}"
+[[ "$SAMPLES" =~ ^([1-9][0-9]{0,2}|1000)$ ]] || { echo 'SAMPLES must be 1..1000 (decimal)' >&2; exit 2; }
+export RK_WORKLOAD_SAMPLES="$SAMPLES"
 : "${JCODE_TAR:?set JCODE_TAR to the Jcode rootfs tar}"
 [[ -f "$JCODE_TAR" ]] || { echo "missing $JCODE_TAR" >&2; exit 2; }
 # Consume the entire listing: grep -q closes the pipe early on large valid
@@ -25,7 +28,7 @@ if [[ "$WHAT" == guest || "$WHAT" == both ]]; then
   G=$!
 fi
 if [[ "$WHAT" == linux || "$WHAT" == both ]]; then
-  SAMPLES="${SAMPLES:-7}" MAX_WAIT_SECS="${MAX_WAIT_SECS:-5400}" "$ROOT/scripts/aws-linux-baseline.sh" &
+  MAX_WAIT_SECS="${MAX_WAIT_SECS:-5400}" "$ROOT/scripts/aws-linux-baseline.sh" &
   L=$!
 fi
 rc=0
