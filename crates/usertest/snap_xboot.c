@@ -175,6 +175,9 @@ static int workspace_file(const char *path, const unsigned char *want, size_t le
 
 static int clone_body(void) {
     long long m = ns(CLOCK_MONOTONIC), r = ns(CLOCK_REALTIME);
+    struct timespec raw;
+    if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &raw) != 0) _exit(99);
+    long long syscall_m = raw.tv_sec * 1000000000LL + raw.tv_nsec;
     if (!workspace_file("/xboot/tracked", dirty, sizeof dirty, 0) ||
         !workspace_file("/xboot/untracked", loose, sizeof loose, 0)) {
         fprintf(stderr, "xboot: named workspace bytes missing after thaw\n");
@@ -183,6 +186,8 @@ static int clone_body(void) {
     int bad = canary != 0x5eedf00dUL;
     /* thaw resumes the frozen view: a little later, never the new uptime */
     bad |= (m < frozen_mono || m > frozen_mono + 2000000000LL) << 1;
+    bad |= (syscall_m < frozen_mono || syscall_m > frozen_mono + 2000000000LL) << 5;
+    if (bad) fprintf(stderr, "xboot: resumed monotonic libc=%lld syscall=%lld frozen=%lld\n", m, syscall_m, frozen_mono);
     bad |= (r < frozen_real) << 2;
     bad |= !orphan_ok() << 3;
     fprintf(stderr, "xboot: clone verified named workspace files\n");
@@ -197,8 +202,6 @@ static int export_stage(int sc) {
     CHECK(workspace_file("/xboot/tracked", dirty, sizeof dirty, 1));
     CHECK(workspace_file("/xboot/untracked", loose, sizeof loose, 1));
     canary = 0x5eedf00dUL;
-    frozen_mono = ns(CLOCK_MONOTONIC);
-    frozen_real = ns(CLOCK_REALTIME);
     static unsigned char pat[ORPHAN_LEN];
     for (int i = 0; i < ORPHAN_LEN; i++) pat[i] = orphan_byte(i);
     orphan_fd = open("/tmp/xorphan", O_RDWR | O_CREAT | O_TRUNC, 0600);
@@ -219,9 +222,11 @@ static int export_stage(int sc) {
     if (kid == 0) kid_body();
     usleep(100000); /* the child parks in read() */
     fprintf(stderr, "xboot: freezing tree\n");
+    frozen_mono = ns(CLOCK_MONOTONIC);
+    frozen_real = ns(CLOCK_REALTIME);
     long id = syscall(SYS_ioctl, sc, RK_FREEZE, FREEZE_TREE);
-    fprintf(stderr, "xboot: freeze returned %ld\n", id);
     if (id == 0) clone_body();
+    fprintf(stderr, "xboot: freeze returned %ld\n", id);
     CHECK(id > 0);
     /* The live process changes its copy; the snapshot must not see it. */
     CHECK(pwrite(orphan_fd, "LIVE", 4, 0) == 4);
