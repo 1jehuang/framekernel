@@ -85,6 +85,24 @@ mod tests {
     }
 
     #[test]
+    fn abandoned_construction_refunds_only_its_reservation() {
+        let origin = Arc::new(RetentionLedger::new(9, 7));
+        let live = origin.reserve(2, 3).unwrap();
+        let construct = || -> Result<(), QuotaErr> {
+            let _payload = origin.reserve(7, 4)?;
+            let _metadata = origin.reserve(1, 0)?;
+            Ok(())
+        };
+        assert!(construct().is_err());
+        assert_eq!(origin.used(), (2, 3));
+        let retry = origin.reserve(7, 4).unwrap();
+        drop(live);
+        assert_eq!(origin.used(), (7, 4));
+        drop(retry);
+        assert_eq!(origin.used(), (0, 0));
+    }
+
+    #[test]
     fn refusal_leaves_both_counters_unchanged() {
         let origin = Arc::new(RetentionLedger::new(8, 2));
         let payload = origin.reserve(4, 2).unwrap();
