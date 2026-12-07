@@ -31,4 +31,21 @@ if len(code) != size or code[:7] != bytes.fromhex('41 b8 01 00 00 00 e8') or siz
 print(f'example : VdsoTime.contract {list(code[11:])} := VdsoTime.time_correct')
 PY
 lean -DwarningAsError=true "$tmp/Gate.lean"
+# Change only the extracted bytes in the specialization, not the theorem.
+# Evaluate a concrete witness, rather than counting compiler failure as a kill.
+python3 - "$tmp/Gate.lean" "$tmp/Mutant.lean" <<'PY'
+from pathlib import Path
+import sys
+src = Path(sys.argv[1]).read_text()
+prefix, example = src.rsplit('example :', 1)
+old = '185, 0, 202, 154, 59'
+assert example.count(old) == 1
+code = example.split('contract ', 1)[1].split(' :=', 1)[0]
+mutant = code.replace(old, '185, 1, 202, 154, 59')
+state = '(⟨1000000000, 0, 0, 0, false, none⟩ : VdsoTime.State)'
+Path(sys.argv[2]).write_text(prefix +
+    f'example : ((VdsoTime.run 8 {code} {state}).map VdsoTime.State.ax) = some 1 := by decide\n' +
+    f'example : (VdsoTime.run 8 {mutant} {state}).isNone = true := by decide\n')
+PY
+lean -DwarningAsError=true "$tmp/Mutant.lean"
 echo 'PASS: embedded __vdso_time post-call machine code satisfies Lean contract'
