@@ -76,7 +76,8 @@ impl SnapScope {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures
             final(self).next_id == 1,
-            r ==> final(self).epoch > old(self).epoch,
+            r == (old(self).epoch < u64::MAX),
+            r ==> final(self).epoch == old(self).epoch + 1,
             !r ==> final(self).epoch == old(self).epoch,
     ))]
     pub(crate) fn end_session(&mut self) -> bool {
@@ -92,6 +93,7 @@ impl SnapScope {
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures
             final(self).epoch == old(self).epoch,
+            r.is_some() <==> (old(self).epoch < u64::MAX && old(self).next_id < u64::MAX),
             match r {
                 Some((id, e)) => id == old(self).next_id && e == old(self).epoch
                     && final(self).next_id == id + 1,

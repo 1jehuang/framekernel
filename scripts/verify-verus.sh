@@ -131,6 +131,7 @@ MUTANTS=(
   "crates/kernel/verus/snap_scope.rs|crates/kernel/src/snap_scope.rs|    owner == caller && epoch == cur_epoch|    epoch == cur_epoch|snapshot resolves for any pid of the session (owner check dropped)"
   "crates/kernel/verus/snap_scope.rs|crates/kernel/src/snap_scope.rs|    owner == caller && epoch == cur_epoch|    owner == caller|snapshot resolves in a later session (reused pid thaws it)"
   "crates/kernel/verus/snap_scope.rs|crates/kernel/src/snap_scope.rs|        self.epoch = self.epoch + 1;|        self.epoch = self.epoch;|session end does not retire the epoch"
+  "crates/kernel/verus/snap_scope.rs|crates/kernel/src/snap_scope.rs|if self.next_id == u64::MAX \|\| self.epoch == u64::MAX {|if self.next_id >= u64::MAX - 1 \|\| self.epoch == u64::MAX {|snapshot rejects the last usable id"
   "crates/kernel/verus/snap_scope.rs|crates/kernel/src/snap_scope.rs|        self.next_id = 1;|        self.next_id = self.next_id;|snapshot ids carry across sessions (freeze-count channel)"
   "crates/hal/verus/percpu_id.rs|crates/hal/src/percpu_id.rs|    if a < MAX_CPUS { a } else { MAX_CPUS - 1 }|    if a < MAX_CPUS { a } else { MAX_CPUS }|cpu_id indexes per-CPU arrays out of bounds on a clobbered TSC_AUX"
   "crates/hal/verus/percpu_id.rs|crates/hal/src/percpu_id.rs|    (index as u32, 0)|    ((index as u32) >> 1, 0)|two CPUs programmed with the same identity"
