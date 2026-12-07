@@ -11,10 +11,10 @@
 //! its fixed Ring 3 selectors). Pages of file mappings (zero-copy ELF
 //! segments, `mmap`ed files) whose bytes still equal the file are recorded as
 //! (tenant VFS path, offset) plus the whole file's content digest instead of
-//! being copied; IMPORT rebuilds them from the importer's VFS and refuses the
+//! being copied; IMPORT rebuilds them from the private restored VFS and refuses the
 //! image (`EINVAL`) if any named file is missing or its contents changed.
 //! Modified pages are copied like anonymous memory. The imported process
-//! gets the importer's own FD table (objects inside the tenant).
+//! gets its frozen FD table, with file handles resolved in that same private VFS.
 
 use super::*;
 use crate::snapshot_image::{
@@ -710,9 +710,8 @@ fn orphan_from_pages(
     r.is_empty().then_some(f)
 }
 
-/// Replace `p`'s FD table and cwd from an untrusted blob. Paths are
-/// resolved later inside the importer's own VFS namespace (never the
-/// host's); pipe write ends are counted as writers.
+/// Replace `p`'s FD table and cwd from an untrusted blob. Resolve handles in
+/// the template's private VFS. Pipe write ends are counted as writers.
 fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
     let mut r = Rd::new(b);
     let cwd = core::str::from_utf8(r.bytes(crate::snapshot_image::MAX_PATH)?).ok()?;
@@ -1143,6 +1142,7 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     // by the frozen file).
     let frozen = snap.frozen_mono_ns;
     let mut img = SnapImage {
+        workspace: Some(snap.vfs.encode_portable_delta().map_err(|e| e.to_errno())?),
         mono_ns: frozen,
         ..Default::default()
     };
@@ -1203,8 +1203,12 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     }
     drop(snaps);
     report_breakdown(&img);
+    let body = img.encode();
+    if body.len() > MAX_IMAGE - 8 - snapshot_seal::TAG {
+        return Err(-ENOMEM);
+    }
     let (mut seal_k, tenant) = seal_key();
-    let sealed = snapshot_seal::seal(&seal_k, tenant, &img.encode());
+    let sealed = snapshot_seal::seal(&seal_k, tenant, &body);
     // Wipe the stack copy of the sealing key.
     seal_k.fill(0);
     core::hint::black_box(&seal_k);
@@ -1235,7 +1239,7 @@ fn report_breakdown(img: &SnapImage) {
     }
     let bodies: usize = img.bodies.values().map(|b| b.len()).sum();
     crate::kprintln!(
-        "[acct] snapshot image procs={} pages by_file={} files={} file_ro={} file_rw={} anon={} zero={} distinct_bodies={} body_bytes={} blob_bytes={}",
+        "[acct] snapshot image procs={} pages by_file={} files={} file_ro={} file_rw={} anon={} zero={} distinct_bodies={} body_bytes={} blob_bytes={} workspace_bytes={}",
         img.procs.len(),
         by_file,
         img.files.len(),
@@ -1245,7 +1249,8 @@ fn report_breakdown(img: &SnapImage) {
         zero,
         img.bodies.len(),
         bodies,
-        blobs
+        blobs,
+        img.workspace.as_ref().map_or(0, Vec::len)
     );
 }
 
@@ -1331,7 +1336,35 @@ fn build_space(img: &SnapImage, pi: &ProcImage, files: &[FileRef]) -> Result<u64
 /// Most processes one imported tree may hold.
 const MAX_IMAGE_TREE: usize = 64;
 
+/// Replay into a disposable namespace before any path is resolved. Returning
+/// an error drops the whole workspace without changing caller-visible names.
+fn restore_workspace(caller: &mut CowVfs, img: &SnapImage) -> Result<(CowVfs, Vec<FileRef>), i64> {
+    let workspace = match img.workspace.as_deref() {
+        Some(delta) => {
+            let mut private = caller.portable_import_target();
+            private
+                .apply_portable_delta(delta)
+                .map_err(|e| e.to_errno())?;
+            private
+        }
+        // Legacy images depend on the caller's current named files.
+        None => caller.legacy_import_target().map_err(|e| e.to_errno())?,
+    };
+    let mut files: Vec<FileRef> = Vec::with_capacity(img.files.len());
+    for (path, digest) in &img.files {
+        let data = workspace.read_file("/", path).map_err(|_| -EINVAL)?;
+        if data.digest() != *digest {
+            return Err(-EINVAL);
+        }
+        files.push(data);
+    }
+    Ok((workspace, files))
+}
+
 fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
+    if sealed.len() > MAX_IMAGE {
+        return Err(-EINVAL);
+    }
     let (mut seal_k, tenant) = seal_key();
     let opened = snapshot_seal::open(&seal_k, tenant, sealed);
     // Wipe the stack copy of the sealing key.
@@ -1387,20 +1420,14 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     let cur = g.as_mut().ok_or(-ENOSYS)?;
     ensure_session(cur, &mut s);
     drop(s);
-    // Files named by the image must exist in the importer's VFS with the
-    // exact contents frozen: a changed or missing file refuses the image.
+    // Construct the whole tree in one private namespace. Even an authentic
+    // image may fail later (a stale mapped file, invalid FD, OOM, etc.).
+    // No restored name or adopted orphan may ever reach the caller's VFS.
     cur.flush_wbuf();
-    let mut files: Vec<FileRef> = Vec::with_capacity(img.files.len());
-    for (path, digest) in &img.files {
-        let data = cur.vfs.read_file("/", path).map_err(|_| -EINVAL)?;
-        if data.digest() != *digest {
-            return Err(-EINVAL);
-        }
-        files.push(data);
-    }
+    let (mut workspace, files) = restore_workspace(&mut cur.vfs, &img)?;
     // Orphan payloads are bounded by the importer's free delta quota before
     // any frame is allocated (adopting them charges it for real).
-    let u = cur.vfs.usage();
+    let u = workspace.usage();
     let mut over_quota = false;
     let objs = objects_from_blob(
         &img.procs[0].blobs[4],
@@ -1434,9 +1461,8 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             Err(_) => return Err(-ENOMEM),
         }
     }
-    // Shared file mappings name the importer's file (checked above against
-    // the frozen digest): its fd handle key in the snapshot namespace, held
-    // until the namespace is captured.
+    // Shared file mappings bind the restored file (its frozen digest was
+    // checked above). Keep its handle alive until the namespace is captured.
     let mut held = Vec::new();
     let mut file_shm = Vec::new();
     // Templates; any failure drops them with their FDs closed.
@@ -1444,6 +1470,8 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     let mut bad = false;
     for (pidx, pi) in img.procs.iter().enumerate() {
         let mut t = capture(cur, 0);
+        t.close_all_fds();
+        t.vfs = workspace.share();
         let ok = apply_fds(&mut t, &pi.blobs[3], &objs).is_some()
             && apply_state(&mut t, &pi.blobs[1], mono_ns).is_some()
             && {
@@ -1517,7 +1545,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
                 v.shm = Some(shm_arcs[m.x].clone());
             } else {
                 let path = &img.files[m.x].0;
-                match cur.vfs.open_handle(path) {
+                match workspace.open_handle(path) {
                     Some((key, tok)) => {
                         held.push(tok);
                         file_shm.push((pidx, m.start, key));
@@ -1566,7 +1594,6 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             }
         }
     }
-    cur.flush_wbuf();
     let mut it = tmpls.into_iter().zip(regs).zip(spaces);
     let ((root, root_regs), root_pml4) = it.next().expect("n >= 1");
     let members = it
@@ -1584,7 +1611,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             proc: root,
             regs: root_regs,
             pml4: root_pml4,
-            vfs: cur.vfs.snapshot(),
+            vfs: workspace.snapshot(),
             frozen_mono_ns: mono_ns,
             owner: cur.pid,
             epoch,
@@ -1910,6 +1937,55 @@ mod tests {
     fn objs_roundtrip(objs: ObjOut) -> Vec<Obj> {
         let (ob, bodies) = objs.finish_with_bodies();
         objects_from_blob(&ob, &bodies, usize::MAX, &mut false).expect("valid")
+    }
+
+    #[test]
+    fn restored_workspace_supplies_named_fds_and_mapped_files_only_to_the_clone() {
+        let path = "/tmp/tracked";
+        let mut caller = CowVfs::new(4096);
+        caller.write_file("/", path, b"base").unwrap();
+        caller.seal_portable_base().unwrap();
+        let mut source = ProcessContext::new(7, caller.fork());
+        source.vfs.write_file("/", path, b"frozen").unwrap();
+        let fd = source.open_path(path, 2).unwrap();
+        let snap = source.vfs.snapshot();
+        let frozen_file = source.vfs.read_file("/", path).unwrap();
+        let mut objects = ObjOut::default();
+        let fds = fds_blob(&source, &mut objects, Some(&snap)).unwrap();
+        let mut img = SnapImage {
+            workspace: Some(snap.encode_portable_delta().unwrap()),
+            ..Default::default()
+        };
+        img.file_index(path, frozen_file.digest());
+        let key = [11; 32];
+        let sealed = snapshot_seal::seal(&key, 42, &img.encode());
+        let body = snapshot_seal::open(&key, 42, &sealed).unwrap();
+        let mut img = SnapImage::decode(body).unwrap();
+        let (private, files) = restore_workspace(&mut caller, &img).unwrap();
+        assert_eq!(files[0].to_vec(), b"frozen");
+        assert!(!private.same_ns(&caller));
+        let mut restored = ProcessContext::new(9, private);
+        apply_fds(&mut restored, &fds, &objs_roundtrip(objects)).unwrap();
+        let Some(FdEntry::File { path: handle, .. }) = &restored.fds[fd] else {
+            panic!("file fd")
+        };
+        assert_eq!(
+            restored.vfs.read_file("/", handle).unwrap().to_vec(),
+            b"frozen"
+        );
+        assert_eq!(caller.read_file("/", path).unwrap().to_vec(), b"base");
+        // Late failure validating a file digest must discard the replay.
+        img.files[0].1 = caller.read_file("/", path).unwrap().digest();
+        assert!(matches!(restore_workspace(&mut caller, &img), Err(e) if e == -EINVAL));
+        assert_eq!(caller.read_file("/", path).unwrap().to_vec(), b"base");
+        // Legacy images still resolve against the current caller's namespace.
+        img.workspace = None;
+        caller.write_file("/", path, b"live").unwrap();
+        img.files[0].1 = caller.read_file("/", path).unwrap().digest();
+        assert_eq!(
+            restore_workspace(&mut caller, &img).unwrap().1[0].to_vec(),
+            b"live"
+        );
     }
 
     #[test]
