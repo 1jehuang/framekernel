@@ -365,6 +365,11 @@ impl SnapImage {
         }
         let files = decode_files(&mut r)?;
         let nprocs = r.count(MAX_PROCS)?;
+        // Even an empty process needs parent, vpid, and three section counts.
+        // Check the wire budget before reserving storage or parsing any tree.
+        if nprocs > r.b.len() / (5 * 8) {
+            return Err(ImageError::Truncated);
+        }
         let mut procs = Vec::with_capacity(nprocs);
         for i in 0..nprocs {
             let (parent, vpid) = decode_proc_header(&mut r, i)?;
@@ -785,6 +790,26 @@ mod tests {
         wire[..8].copy_from_slice(MAGIC_V4);
         wire[legacy_len..legacy_len + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(SnapImage::decode(&wire), Err(ImageError::TooLarge));
+    }
+
+    #[test]
+    fn process_count_requires_minimum_wire_budget_before_parsing() {
+        let mut header = MAGIC.to_vec();
+        for word in [0, 0, 0, MAX_PROCS as u64] {
+            put(&mut header, word);
+        }
+        let mut image = header.clone();
+        for i in 0..MAX_PROCS {
+            for word in [if i == 0 { u64::MAX } else { 0 }, i as u64, 0, 0, 0] {
+                put(&mut image, word);
+            }
+        }
+        assert_eq!(SnapImage::decode(&image).unwrap().procs.len(), MAX_PROCS);
+        // An invalid first parent distinguishes preflight from a later short read.
+        image[header.len()..header.len() + 8].fill(0);
+        assert_eq!(SnapImage::decode(&image), Err(ImageError::BadTree));
+        image.pop();
+        assert_eq!(SnapImage::decode(&image), Err(ImageError::Truncated));
     }
 
     #[test]
