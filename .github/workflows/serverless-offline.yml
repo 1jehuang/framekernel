@@ -22,3 +22,5 @@ jobs:
         run: python3 scripts/test-efi-usercopy-window.py
       - name: Benchmark launcher validation with stub backends only
         run: python3 scripts/test-aws-jcode-preflight.py
+      - name: TTL guard refuses unavailable or protected ownership
+        run: bash scripts/test-aws-ttl-guard.sh

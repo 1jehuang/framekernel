@@ -11,19 +11,21 @@ exec >>"$LOG" 2>&1
 echo "[guard] $(date -u +%FT%TZ) armed for $IID, deadline $(date -u -d @"$DEADLINE" +%FT%TZ)"
 now=$(date +%s); (( DEADLINE > now )) && sleep $(( DEADLINE - now ))
 delay=5
+confirmed=0
 for attempt in $(seq 1 200); do
   state=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
     --query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null || echo unknown)
   if [[ "$state" == shutting-down || "$state" == terminated ]]; then
-    echo "[guard] $IID is $state after $attempt checks"; break
+    echo "[guard] $IID is $state after $attempt checks"; confirmed=1; break
   fi
   # Refuse to touch anything not tagged as ours.
   tag=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
     --query "Reservations[0].Instances[0].Tags[?Key=='rk:test'].Value | [0]" --output text 2>/dev/null || echo "")
-  jm=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
-    --query "Reservations[0].Instances[0].Tags[?Key=='jcode:managed'].Value | [0]" --output text 2>/dev/null || echo None)
-  if [[ -n "$jm" && "$jm" != None ]]; then echo "[guard] $IID is jcode:managed, refusing"; exit 1; fi
-  if [[ "$tag" == rust-kernel || "$tag" == framekernel ]]; then
+  if ! jm=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
+    --query "Reservations[0].Instances[0].Tags[?Key=='jcode:managed'].Value | [0]" --output text 2>/dev/null) || [[ -z "$jm" ]]; then
+    echo "[guard] cannot establish managed status, retrying"
+  elif [[ "$jm" != None ]]; then echo "[guard] $IID is jcode:managed, refusing"; exit 1
+  elif [[ "$tag" == rust-kernel || "$tag" == framekernel ]]; then
     echo "[guard] attempt $attempt: state=$state, terminating"
     aws ec2 terminate-instances --region "$REGION" --instance-ids "$IID" >/dev/null 2>&1 || true
   elif [[ "$state" != unknown ]]; then
@@ -31,6 +33,7 @@ for attempt in $(seq 1 200); do
   fi
   sleep "$delay"; delay=$(( delay * 2 > 300 ? 300 : delay * 2 ))
 done
+(( confirmed )) || { echo "[guard] termination not confirmed; retaining artifacts"; exit 1; }
 for i in $(seq 1 60); do
   [[ -z "$AMI" ]] || aws ec2 deregister-image --region "$REGION" --image-id "$AMI" >/dev/null 2>&1 && AMI=""
   [[ -n "$AMI" ]] || { [[ -z "$SNAP" ]] || aws ec2 delete-snapshot --region "$REGION" --snapshot-id "$SNAP" >/dev/null 2>&1 && SNAP=""; }
