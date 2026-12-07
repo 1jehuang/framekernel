@@ -14,6 +14,11 @@ case "$WHAT" in guest|linux|both|preflight) ;; *) echo 'expected guest, linux, b
 export SAMPLES="${SAMPLES:-7}"
 [[ "$SAMPLES" =~ ^([1-9][0-9]{0,2}|1000)$ ]] || { echo 'SAMPLES must be 1..1000 (decimal)' >&2; exit 2; }
 export RK_WORKLOAD_SAMPLES="$SAMPLES"
+# Limit this matched benchmark to its existing 90-minute workload budget.
+# Reject arithmetic expressions and leading zeroes before invoking a backend.
+export MAX_WAIT_SECS="${MAX_WAIT_SECS:-5400}" GUARD_GRACE_SECS="${GUARD_GRACE_SECS:-180}"
+[[ "$MAX_WAIT_SECS" =~ ^[1-9][0-9]{0,3}$ ]] && (( MAX_WAIT_SECS <= 5400 )) || { echo 'MAX_WAIT_SECS must be 1..5400' >&2; exit 2; }
+[[ "$GUARD_GRACE_SECS" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( GUARD_GRACE_SECS <= 180 )) || { echo 'GUARD_GRACE_SECS must be 0..180' >&2; exit 2; }
 : "${JCODE_TAR:?set JCODE_TAR to the Jcode rootfs tar}"
 [[ -f "$JCODE_TAR" ]] || { echo "missing $JCODE_TAR" >&2; exit 2; }
 # Consume the entire listing: grep -q closes the pipe early on large valid
