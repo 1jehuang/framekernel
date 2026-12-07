@@ -407,6 +407,9 @@ fn nvme_irq_marker(live: bool, irq0: u64, nv0: (u64, u64, u64), serial: &str) {
 /// Freeze a mounted workload image as the lower layer: an O(1) fork whose
 /// tenant charges start empty under the default inode ceiling.
 fn image_lower_layer(mut image: vfs::CowVfs) -> vfs::CowVfs {
+    // Both the eager and lazy rootfs loaders arrive here before tenant
+    // code runs. Never promote a tenant-modified tree to an import base.
+    image.seal_portable_base().expect("invalid boot rootfs base");
     let mut tenant = image.fork();
     tenant.set_max_inodes(vfs::DEFAULT_MAX_INODES);
     tenant

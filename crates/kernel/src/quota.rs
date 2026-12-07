@@ -402,8 +402,8 @@ const UNCHARGED_FRAME_SITES: &[(&str, usize, &str)] = &[
     ("arena.rs", 1, "TenantArena enforces its own max_frames cap"),
     (
         "lib.rs",
-        5,
-        "boot-time allocator self-tests in kmain, freed at once",
+        7,
+        "five boot diagnostics plus two pcid_recycle_probe mappings owned and reclaimed by their temporary user roots",
     ),
 ];
 
