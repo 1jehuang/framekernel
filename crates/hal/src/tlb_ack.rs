@@ -234,4 +234,44 @@ pub proof fn lemma_trace_acked_implies_flushed(
     lemma_acked_implies_flushed(tr[k], n, me, target, g);
 }
 
+/// The production scan reads each target at a different instant. A nested
+/// responder may subsequently overwrite an ack with an older generation, so
+/// a successful scan need not imply a simultaneous all_acked snapshot.
+/// Completed flushes, unlike ack slots, cannot go backwards.
+pub proof fn lemma_fresh_persists(tr: Seq<St>, n: int, c: int, a: int, b: int)
+    requires
+        0 <= c < n, 0 <= a <= b < tr.len(), init(tr[0], n),
+        forall|j: int| 0 <= j < tr.len() - 1 ==> step(#[trigger] tr[j], tr[j + 1], n),
+    ensures tr[a].fresh[c] <= tr[b].fresh[c],
+    decreases b - a,
+{
+    if a < b {
+        lemma_fresh_persists(tr, n, c, a, b - 1);
+        let s = tr[b - 1];
+        let t = tr[b];
+        lemma_trace_inv(tr, n, b - 1);
+        assert(cpu_ok(s, n, c));
+        assert(step(s, t, n));
+        if exists|i: int| flush(s, t, i) {
+            let i = choose|i: int| flush(s, t, i);
+        }
+    }
+}
+
+pub proof fn lemma_scan_implies_flushed(tr: Seq<St>, n: int, end: int, me: int,
+    target: spec_fn(int) -> bool, observed: spec_fn(int) -> int, g: int)
+    requires
+        0 <= end < tr.len(), init(tr[0], n),
+        forall|j: int| 0 <= j < tr.len() - 1 ==> step(#[trigger] tr[j], tr[j + 1], n),
+        forall|c: int| 0 <= c < n && c != me && #[trigger] target(c) ==>
+            0 <= observed(c) <= end && tr[observed(c)].ack[c] >= g,
+    ensures all_flushed(tr[end], n, me, target, g),
+{
+    assert forall|c: int| 0 <= c < n && c != me && #[trigger] target(c) implies tr[end].fresh[c] >= g by {
+        lemma_trace_inv(tr, n, observed(c));
+        assert(cpu_ok(tr[observed(c)], n, c));
+        lemma_fresh_persists(tr, n, c, observed(c), end);
+    }
+}
+
 } // verus!
