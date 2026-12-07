@@ -18,6 +18,7 @@ Scope: untrusted Jcode execution on shared AWS Nitro bare metal. These are end-t
 - [ ] **Process and object authority:** Prove PID/session generation, procfs, signals, wait, FD reuse, dup, fork/exec/CLOEXEC, IPC, sockets and futex keys preserve authority.
 - [ ] **Secrets and network boundaries:** Keep credentials out of memory, mounts, snapshots and logs. Authenticate runtime operations and enforce egress policy including IMDS, host services and other tenants.
 - [ ] **Every-path quota conservation:** Charge memory, tasks including threads/zombies, FDs, buffers, disk deltas and metadata before publication. Bound CPU and network use. Prove exact rollback/refund under errors, races and limit changes. 48ce856 covers sequential object-ledger isolation. 0d288dd checks two concurrent reservations at six fixed-limit boundaries, not concurrent limit changes.
+  - `9e88003`: all three retained-allocation token tests passed on the hosted runner. A construction failure refunds its own reservation, preserves prior charges, and makes capacity reusable. Still open: attach these tokens at private VFS allocation sites and check that rollback and final release refund the originating tenant exactly once.
 - [ ] **Complete tenant destruction:** Prove cancellation, exit, reap, OOM, crash cleanup and destroy revoke handles and reclaim every resource exactly once without affecting a peer.
 
 ## P2: concurrency, snapshots and durability
