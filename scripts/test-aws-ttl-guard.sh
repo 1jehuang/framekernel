@@ -11,12 +11,14 @@ cat > "$d/aws" <<'SH'
 case "$*" in
   *State.Name*) if grep -qx terminate-instances "$TRACE"; then echo shutting-down; else echo running; fi;;
   *rk:test*) echo framekernel;;
-  *jcode:managed*) case "$MODE" in unavailable) exit 1;; managed) echo yes;; eligible) echo None;; esac;;
+  *jcode:managed*)
+    case "$*" in *'length('*) ;; *) exit 2;; esac
+    case "$MODE" in unavailable) exit 1;; malformed) echo None;; empty) :;; managed) echo 1;; eligible) echo 0;; esac;;
   *) echo "$2" >> "$TRACE";;
 esac
 SH
 chmod +x "$d"/{aws,sleep,seq}
-for mode in unavailable managed eligible; do
+for mode in unavailable malformed empty managed eligible; do
   : > "$TRACE"
   rc=0; MODE="$mode" bash "$guard" test i-test 1 ami-test snap-test || rc=$?
   if [[ "$mode" == eligible ]]; then

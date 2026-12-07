@@ -22,9 +22,9 @@ for attempt in $(seq 1 200); do
   tag=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
     --query "Reservations[0].Instances[0].Tags[?Key=='rk:test'].Value | [0]" --output text 2>/dev/null || echo "")
   if ! jm=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
-    --query "Reservations[0].Instances[0].Tags[?Key=='jcode:managed'].Value | [0]" --output text 2>/dev/null) || [[ -z "$jm" ]]; then
+    --query "length(Reservations[0].Instances[0].Tags[?Key=='jcode:managed'])" --output text 2>/dev/null) || [[ ! "$jm" =~ ^(0|[1-9][0-9]*)$ ]]; then
     echo "[guard] cannot establish managed status, retrying"
-  elif [[ "$jm" != None ]]; then echo "[guard] $IID is jcode:managed, refusing"; exit 1
+  elif [[ "$jm" != 0 ]]; then echo "[guard] $IID is jcode:managed, refusing"; exit 1
   elif [[ "$tag" == rust-kernel || "$tag" == framekernel ]]; then
     echo "[guard] attempt $attempt: state=$state, terminating"
     aws ec2 terminate-instances --region "$REGION" --instance-ids "$IID" >/dev/null 2>&1 || true
