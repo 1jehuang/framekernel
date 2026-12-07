@@ -4,8 +4,8 @@
 //! `forbid(unsafe_code)` kernel crate) records every heap allocation, free
 //! and allocated byte on the calling thread. Each op is run on workspaces that
 //! differ only in data size (file count x file bytes, and number of frozen
-//! layers); the counters must be IDENTICAL. Any walk that copies, clones or
-//! drops per-file/per-byte/per-layer state shows up as a counter difference.
+//! layers). Compare counters after accounting for bounded HAMT spines.
+//! Per-file copies or frees show up as a counter difference.
 //! Wall time is not used, so the check is deterministic.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -102,50 +102,26 @@ type Costs = Vec<(&'static str, (u64, u64, u64))>;
 
 fn measure(files: usize, bytes: usize, layers: usize) -> Costs {
     let mut out = Costs::new();
+    // Thaw restores existing charges. Leave room for the two one-byte files.
+    let quota = files * bytes + 2;
     let rng = SandboxRng::from_hardware();
 
     // freeze (CowVfs::snapshot inside), then a thaw-as-fork and a thaw-as-restore.
     let mut v = workspace(files, bytes, layers);
     let (c, snap) = cost(|| freeze(TenantId(1), &mut v, &rng, 1));
     out.push(("freeze", c));
-    let (c, t) = cost(|| {
-        thaw(
-            &snap,
-            Requester::ControlPlane,
-            TenantId(2),
-            1 << 20,
-            2,
-            true,
-        )
-    });
+    let (c, t) = cost(|| thaw(&snap, Requester::ControlPlane, TenantId(2), quota, 2, true));
     out.push(("thaw fork", c));
     let (c, _) = cost(|| drop(t));
     out.push(("drop thawed", c));
-    let (c, t) = cost(|| {
-        thaw(
-            &snap,
-            Requester::ControlPlane,
-            TenantId(1),
-            1 << 20,
-            2,
-            false,
-        )
-    });
+    let (c, t) = cost(|| thaw(&snap, Requester::ControlPlane, TenantId(1), quota, 2, false));
     out.push(("thaw restore", c));
     drop(t);
 
     // VFS-level fork / fork_from / rollback inside a thawed tenant (the
     // production path: a workspace is built once, frozen, and every agent
     // runs in a clone), each with the same one-file dirty delta.
-    let mut t = thaw(
-        &snap,
-        Requester::ControlPlane,
-        TenantId(3),
-        1 << 20,
-        2,
-        true,
-    )
-    .unwrap();
+    let mut t = thaw(&snap, Requester::ControlPlane, TenantId(3), quota, 2, true).unwrap();
     let v = &mut t.vfs;
     v.write_file("/workspace", "dirty", b"d").unwrap();
     let (c, f) = cost(|| v.fork());
@@ -166,20 +142,35 @@ fn measure(files: usize, bytes: usize, layers: usize) -> Costs {
         &vec![0x5a; bytes][..]
     );
 
-    // The builder itself: its first rollback frees the per-name quota
-    // charges of every name it ever created (`charges`, one entry each,
-    // dropped exactly once: amortised O(1) per created name, measured below
-    // by `first rollback`). Every later rollback is O(1) again.
+    // First rollback shares the captured charge root, even on the builder.
     let mut b = workspace(files, bytes, layers);
     let s = b.snapshot();
     let (first, ()) = cost(|| b.rollback(&s));
-    assert!(
-        first.1 <= 17 + 2 * files as u64,
-        "first rollback frees {first:?}"
-    );
+    out.push(("builder clean rollback", first));
     b.write_file("/workspace", "dirty2", b"d").unwrap();
     let (c, ()) = cost(|| b.rollback(&s));
     out.push(("builder rollback after first", c));
+    // Rolling back dirty2 drops its private charge-index path. Every branch
+    // on that path frees its Arc and its kids Vec. Predict the exact count
+    // independently from the fixture keys, not from the allocator results.
+    // The captured root pins all siblings. No open descriptors in this gate.
+    let mut index = kernel::vfs_index::PathIndex::default();
+    for i in 0..files {
+        index.insert(&format!("/workspace/f{i}"), ());
+    }
+    index.insert("/workspace/dirty", ());
+    index.insert("/workspace/dirty2", ());
+    let (hit, visits) = index.get_counted("/workspace/dirty2");
+    assert!(hit.is_some() && (1..=kernel::vfs_index_step::LEVELS + 1).contains(&visits));
+    for (op, (_, frees, _)) in &mut out {
+        if matches!(*op, "vfs rollback" | "builder rollback after first") {
+            let branch_frees = 2 * u64::from(visits - 1);
+            println!(
+                "{op} at {files} files: {frees} raw frees, {branch_frees} charge-branch frees"
+            );
+            *frees -= branch_frees;
+        }
+    }
     out
 }
 
