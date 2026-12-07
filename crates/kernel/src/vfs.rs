@@ -121,6 +121,8 @@ struct VfsLayer {
 /// An immutable, O(1)-cloneable filesystem snapshot handle.
 #[derive(Debug, Clone)]
 pub struct VfsSnapshot {
+    portable_base: Option<Arc<VfsLayer>>,
+    custom_namespace: bool,
     layer: Option<Arc<VfsLayer>>,
     /// Some layer may hold a symlink (paths need the component walk).
     links: bool,
@@ -684,7 +686,12 @@ impl CowVfs {
             // Legacy infallible snapshots remain best effort on copy failure.
             let _ = o.writeback_snapshot();
         }
-        self.inner.lock().snapshot()
+        self.namespace_snapshot()
+    }
+    fn namespace_snapshot(&self) -> VfsSnapshot {
+        let mut snap = self.inner.lock().snapshot();
+        snap.custom_namespace = self.mounts.is_some() || self.userns.is_some();
+        snap
     }
     /// Live freeze must not seal a layer with stale mapped-file bytes.
     pub(crate) fn try_snapshot(&mut self) -> Option<VfsSnapshot> {
@@ -699,7 +706,7 @@ impl CowVfs {
         if !results.all(|ok| ok) {
             return None;
         }
-        Some(self.inner.lock().snapshot())
+        Some(self.namespace_snapshot())
     }
     /// `st_ino`/`d_ino` of an already-canonical namespace path: stable
     /// across stats, shared by hard links, carried across rename.
@@ -1054,6 +1061,8 @@ impl CowVfs {
 
 #[derive(Debug)]
 struct VfsState {
+    // Trusted rootfs boundary, independent of the user-resettable diff baseline.
+    portable_base: Option<Arc<VfsLayer>>,
     base: Option<Arc<VfsLayer>>,
     overlay: BTreeMap<String, OverlayEntry>,
     // Live payloads charged to this sandbox, including across snapshot boundaries.
@@ -1140,6 +1149,7 @@ impl VfsState {
     /// Create a fresh empty CoW VFS with a writable delta quota (in bytes).
     pub fn new(max_delta_bytes: usize) -> Self {
         let mut vfs = Self {
+            portable_base: None,
             base: None,
             overlay: BTreeMap::new(),
             charges: Charges::default(),
@@ -1162,6 +1172,7 @@ impl VfsState {
         vfs.overlay
             .insert(String::from("/workspace"), OverlayEntry::Dir(0o755));
         let init_snap = vfs.snapshot();
+        vfs.portable_base = init_snap.layer.clone();
         vfs.diff_baseline = Some(init_snap);
         vfs
     }
@@ -1253,6 +1264,8 @@ impl VfsState {
             self.base = Some(layer);
         }
         VfsSnapshot {
+            portable_base: self.portable_base.clone(),
+            custom_namespace: false,
             layer: self.base.clone(),
             links: self.links,
             inos: self.inos.clone(),
@@ -1266,6 +1279,7 @@ impl VfsState {
     pub fn fork(&mut self) -> Self {
         let snap = self.snapshot();
         Self {
+            portable_base: snap.portable_base.clone(),
             base: snap.layer.clone(),
             overlay: BTreeMap::new(),
             charges: Charges::default(),
@@ -1285,6 +1299,7 @@ impl VfsState {
     /// delta quota, in O(1) (snapshot thaw: one namespace per clone).
     pub fn fork_from(&self, snap: &VfsSnapshot) -> Self {
         Self {
+            portable_base: snap.portable_base.clone(),
             base: snap.layer.clone(),
             overlay: BTreeMap::new(),
             charges: Charges::default(),
@@ -1342,6 +1357,7 @@ impl VfsState {
                 }
             })
             .collect();
+        self.portable_base = snap.portable_base.clone();
         self.base = snap.layer.clone();
         self.overlay.clear();
         // The snapshot's own charges come back with its payloads; its
@@ -1769,6 +1785,8 @@ impl VfsState {
     /// Line format: `<M|D|R> <size_bytes> <path>\n`
     pub fn format_proc_vfs_diff(&self) -> String {
         let empty = VfsSnapshot {
+            portable_base: None,
+            custom_namespace: false,
             layer: None,
             links: false,
             inos: Inos::default(),
@@ -3964,3 +3982,6 @@ fn default_seed_mode(data: &crate::filedata::FileData) -> u16 {
         0o644
     }
 }
+
+#[path = "vfs_portable.rs"]
+mod portable;
