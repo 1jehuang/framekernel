@@ -15,7 +15,7 @@ python3 "$ROOT/scripts/perf-op-contract.py" --self-test >/dev/null
 (cd "$LEAN" && lake build RkProofs.RustCost >/dev/null)
 cax=$(cd "$LEAN" && printf 'import RkProofs.RustCost\n%s\n' "$(for t in mmap_cycles munmap_cycles mprotect_cycles \
   rw_cycles worst_case snapshot_fork_cycles c8a_munmap1 c8i_munmap1 statStep_sound conservation idle_never_billed \
-  bills_only_running bill_mono charge_implements_step billing_facts_pinned; do echo "#print axioms RkProofs.RustCost.$t"; done)" \
+  bills_only_running bill_mono charge_implements_step charge_sample_invariant billing_facts_pinned; do echo "#print axioms RkProofs.RustCost.$t"; done)" \
   | lake env lean --stdin 2>&1)
 if grep -Eq 'sorryAx|error' <<<"$cax" || grep -o 'axioms: \[[^]]*\]' <<<"$cax" | tr -d '[]' | tr ',' '\n' \
    | sed 's/axioms://; s/ //g' | grep -v '^$' | grep -vxE 'propext|Classical.choice|Quot.sound' | grep -q .; then

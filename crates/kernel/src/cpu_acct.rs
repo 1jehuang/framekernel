@@ -407,6 +407,18 @@ pub fn stat_step_at(last: &mut [(u64, u64)], d: usize, usage: u64, sys: u64) -> 
     r
 }
 
+#[cfg(kani)]
+#[kani::proof]
+fn charge_split_invariant() {
+    let (acc, start, sample, end): (u64, u64, u64, u64) = kani::any();
+    kani::assume(start <= sample && sample <= end);
+    let split = charge_step(charge_step(acc, start, sample), sample, end);
+    assert_eq!(split, charge_step(acc, start, end));
+    // Independent wide arithmetic checks both routes even at saturation.
+    let exact = u128::from(acc) + u128::from(end - start);
+    assert_eq!(u128::from(split), exact.min(u128::from(u64::MAX)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

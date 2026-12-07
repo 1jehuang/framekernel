@@ -182,6 +182,18 @@ theorem chargeStep_backward (acc since now : Nat) (h : now ≤ since) (hm : acc 
   have : delta since now = 0 := by simp only [delta]; split <;> omega
   simp only [chargeStep, this]; split <;> omega
 
+/-- Sampling one continuously running interval does not alter its bill,
+including if either charge saturates. The end time is a Rust `u64`. -/
+theorem charge_sample_invariant (acc start sample stop : Nat)
+    (h₁ : start ≤ sample) (h₂ : sample ≤ stop) (h₃ : stop ≤ U64MAX) :
+    chargeStep (chargeStep acc start sample) sample stop = chargeStep acc start stop := by
+  have d (x y : Nat) : delta x y = y - x := by unfold delta; split <;> omega
+  have sat (a x y : Nat) (hy : y ≤ U64MAX) :
+      chargeStep a x y = min U64MAX (a + (y - x)) := by
+    simp only [chargeStep, d]; split <;> omega
+  rw [sat _ sample stop h₃, sat _ start sample (Nat.le_trans h₂ h₃), sat _ start stop h₃]
+  omega
+
 /-- `stat_step` (production exec fn). -/
 def statStep (pu ps usage sys : Nat) : Nat × Nat :=
   if pu > U64MAX - ps then (pu, ps) else
