@@ -99,7 +99,8 @@ impl PidSpace {
             match r {
                 Some(p) => p == old(self).next && final(self).next == p + n
                     && n >= 1 && p + n - 1 <= PID_LAST,
-                None => final(self).next == old(self).next,
+                None => final(self).next == old(self).next && (n == 0 || n > PID_LAST
+                    || old(self).next as int + n as int - 1 > PID_LAST),
             },
     ))]
     pub(crate) fn alloc_n(&mut self, n: u64) -> Option<i64> {
@@ -135,6 +136,17 @@ mod tests {
             assert_eq!(v, view(0, 64), "prior={prior}");
             assert!(v.iter().enumerate().all(|(k, &p)| p == PID_BASE + k as i64));
         }
+    }
+
+    #[test]
+    fn thaw_batch_failure_preserves_last_available_ids() {
+        let mut s = PidSpace { next: PID_LAST - 1 };
+        for n in [0, 3, u64::MAX] {
+            assert_eq!(s.alloc_n(n), None);
+        }
+        assert_eq!(s.alloc_n(2), Some(PID_LAST - 1));
+        assert_eq!(s.alloc_n(1), None);
+        assert_eq!(s.alloc(), None);
     }
 
     #[test]

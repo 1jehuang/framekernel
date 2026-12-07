@@ -127,6 +127,7 @@ MUTANTS=(
   "crates/kernel/verus/pid_space.rs|crates/kernel/src/pid_space.rs|        self.next = PID_BASE;|        self.next = self.next;|new session inherits the previous tenant's pid counter (fork-rate channel)"
   "crates/kernel/verus/pid_space.rs|crates/kernel/src/pid_space.rs|        if self.next > PID_LAST {|        if false {|pid space wraps past pid_max instead of failing"
   "crates/kernel/verus/pid_space.rs|crates/kernel/src/pid_space.rs|        self.next = p + 1;|        self.next = p + 2;|allocation sequence skips ids (view not PID_BASE + k)"
+  "crates/kernel/verus/pid_space.rs|crates/kernel/src/pid_space.rs|self.next > PID_LAST - (n as i64) + 1|self.next >= PID_LAST - (n as i64) + 1|thaw reservation rejects exact remaining capacity"
   "crates/kernel/verus/snap_scope.rs|crates/kernel/src/snap_scope.rs|    owner == caller && epoch == cur_epoch|    epoch == cur_epoch|snapshot resolves for any pid of the session (owner check dropped)"
   "crates/kernel/verus/snap_scope.rs|crates/kernel/src/snap_scope.rs|    owner == caller && epoch == cur_epoch|    owner == caller|snapshot resolves in a later session (reused pid thaws it)"
   "crates/kernel/verus/snap_scope.rs|crates/kernel/src/snap_scope.rs|        self.epoch = self.epoch + 1;|        self.epoch = self.epoch;|session end does not retire the epoch"
