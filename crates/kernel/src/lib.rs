@@ -52,6 +52,7 @@ pub mod quota;
 pub mod quota_step;
 pub(crate) mod reach;
 pub mod reclaim_queue;
+pub mod retained_vfs;
 pub mod reclock;
 pub mod rng;
 pub mod runq;
