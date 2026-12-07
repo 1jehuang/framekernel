@@ -440,16 +440,22 @@ fn lazy_pagein_marker() {
 #[cfg(any(target_os = "uefi", target_os = "none"))]
 fn mount_lazy_rootfs(
     ctrl: &mut hal::nvme::NvmeController,
+    window: lazyfs::TarWindow,
     hdr: &[u8; 512],
     win: &mut [u8],
     cmds: &mut u64,
     vfs: &mut vfs::CowVfs,
 ) -> Option<usize> {
     let size = lazyfs::index_member_size(hdr)?;
+    let mut lba = window.start.checked_add(1)?;
+    if !window.contains(lba, size.div_ceil(4096) as u64 * 8) {
+        return None;
+    }
     let mut blob = alloc::vec::Vec::new();
     blob.try_reserve_exact(size).ok()?;
-    let mut lba = 101u64;
     while blob.len() < size {
+        let n = win.len().min((size - blob.len()).div_ceil(4096) * 4096);
+        let win = &mut win[..n];
         *cmds += 1;
         let ok = if win.len() > 4096 {
             ctrl.read_pages(lba, win).is_ok()
@@ -465,7 +471,7 @@ fn mount_lazy_rootfs(
         blob.extend_from_slice(&win[..take]);
         lba += (win.len() / 512) as u64;
     }
-    let entries = match lazyfs::parse_index(&blob, 100) {
+    let entries = match window.parse(&blob) {
         Ok(e) => e,
         Err(e) => {
             kprintln!("[rust-kernel] M-lazy-1: {e}; eager fallback");
@@ -1276,7 +1282,13 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     let win_sectors = (win / 512) as u64;
                     let mut cache = alloc::vec![0u8; win];
                     let mut cached = None;
-                    nvme_irq_ab(&mut ctrl, &mut cache);
+                    let window = lazyfs::TarWindow {
+                        start: 100,
+                        sectors: max_tar_sectors as u64,
+                    };
+                    if window.contains(100, win_sectors) {
+                        nvme_irq_ab(&mut ctrl, &mut cache);
+                    }
                     // Interrupt-driven completions for the rootfs stream: the
                     // waiter halts until the CQ's MSI-X (slow backstop tick).
                     let irq_live = ctrl.set_irq_wait(true);
@@ -1301,7 +1313,9 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     let lazy_n = if !cfg!(feature = "lazy-rootfs") {
                         None
                     } else {
-                        mount_lazy_rootfs(&mut ctrl, &probe_sec, &mut cache, &mut cmds, &mut dvfs)
+                        mount_lazy_rootfs(
+                            &mut ctrl, window, &probe_sec, &mut cache, &mut cmds, &mut dvfs,
+                        )
                     };
                     // CI gate: an indexed image on the QEMU scratch disk must
                     // mount lazily (no silent eager fallback).
@@ -1333,7 +1347,13 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         dyn_vfs_opt = Some(image_lower_layer(dvfs));
                     } else if let Ok(n) = tarfs::mount_tar_from_nvme(
                         |lba, sec| {
-                            let base = lba - lba % win_sectors;
+                            if !window.contains(lba, 1) {
+                                return Err("rootfs: outside scan window");
+                            }
+                            let base = lba - (lba - window.start) % win_sectors;
+                            if !window.contains(base, win_sectors) {
+                                return ctrl.read_sector(lba, sec);
+                            }
                             if cached != Some(base) {
                                 cmds += 1;
                                 let ok = if win > 4096 {
@@ -1380,6 +1400,12 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         // waits: page-ins run in syscall context).
                         lazyfs::set_backend(lazyfs::Backend {
                             read: alloc::boxed::Box::new(move |lba, buf: &mut [u8]| {
+                                if !buf.len().is_multiple_of(4096)
+                                    || buf.is_empty()
+                                    || !window.contains(lba, (buf.len() / 512) as u64)
+                                {
+                                    return Err("lazyfs: read outside rootfs window");
+                                }
                                 if buf.len() > 4096 {
                                     ctrl.read_pages(lba, buf)
                                 } else {

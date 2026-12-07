@@ -28,6 +28,40 @@ const MAGIC: &[u8; 8] = b"RKIDX1\0\0";
 const HDR: usize = 24;
 const ENT_FIXED: usize = 56;
 
+/// Boot-configured tar scan window, not a partition or verified archive length.
+#[derive(Clone, Copy)]
+pub(crate) struct TarWindow {
+    pub start: u64,
+    pub sectors: u64,
+}
+
+impl TarWindow {
+    pub(crate) fn contains(self, lba: u64, sectors: u64) -> bool {
+        self.start.checked_add(self.sectors).is_some()
+            && lba
+                .checked_sub(self.start)
+                .and_then(|off| off.checked_add(sectors))
+                .is_some_and(|end| end <= self.sectors)
+    }
+
+    pub(crate) fn parse(self, blob: &[u8]) -> Result<Vec<IndexEntry>, &'static str> {
+        let entries = parse_index(blob, self.start)?;
+        let metadata = 1 + (blob.len() as u64).div_ceil(512);
+        if metadata > self.sectors
+            || entries.iter().any(|entry| match entry {
+                IndexEntry::File { file, .. } => {
+                    file.lba - self.start < metadata
+                        || !self.contains(file.lba, file.size.div_ceil(4096) * 8)
+                }
+                _ => false,
+            })
+        {
+            return Err("rk-index: outside rootfs payload window");
+        }
+        Ok(entries)
+    }
+}
+
 /// One lower-layer file: where its bytes live and what they must hash to.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LazyFile {
@@ -392,6 +426,20 @@ mod tests {
     }
 
     #[test]
+    fn boot_window_excludes_metadata_and_bounds_final_read() {
+        let window = TarWindow {
+            start: 100,
+            sectors: 10,
+        };
+        let parse = |rel, size| window.parse(&encode(&[(0, 0, "/x", size, rel, [0; 32])]));
+        assert!(parse(2, 1).is_ok());
+        assert!(parse(1, 1).is_err());
+        assert!(parse(3, 1).is_err());
+        assert!(parse(10, 0).is_ok());
+        assert!(parse(11, 0).is_err());
+    }
+
+    #[test]
     fn index_member_header() {
         let mut h = [0u8; 512];
         h[..9].copy_from_slice(INDEX_NAME);
@@ -511,6 +559,21 @@ mod tests {
 #[cfg(kani)]
 mod kani_entry_proofs {
     use super::*;
+
+    #[kani::proof]
+    fn prove_tar_window_contains() {
+        let w = TarWindow {
+            start: kani::any(),
+            sectors: kani::any(),
+        };
+        let lba: u64 = kani::any();
+        let n: u64 = kani::any();
+        let end = u128::from(w.start) + u128::from(w.sectors);
+        assert_eq!(
+            w.contains(lba, n),
+            end <= u128::from(u64::MAX) && lba >= w.start && u128::from(lba) + u128::from(n) <= end
+        );
+    }
 
     #[kani::proof]
     fn prove_rk_index_padded_extent() {
