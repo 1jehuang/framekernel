@@ -3,16 +3,21 @@
 # (aws-linux-baseline.sh) on the same .metal type, booting the same Jcode
 # rootfs tar. Every acceptance.d/*.run in the tar (incl. 60/61 jcode specs) is
 # timed with identical argv: 1 warm-up + SAMPLES on both sides.
-# usage: JCODE_TAR=<run-qemu-rustc.sh JCODE_INPUT_STAGE rootfs tar> scripts/aws-jcode-bench.sh [guest|linux|both]
+# usage: JCODE_TAR=<run-qemu-rustc.sh JCODE_INPUT_STAGE rootfs tar> scripts/aws-jcode-bench.sh [preflight|guest|linux|both]
 # jcode-bench enables sampling of *-jcode-* specs (skipped under plain
 # jcode-workload, which only runs the one-shot acceptance build).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WHAT="${1:-both}"
+case "$WHAT" in guest|linux|both|preflight) ;; *) echo 'expected guest, linux, both or preflight' >&2; exit 2 ;; esac
+[[ $# -le 1 ]] || { echo 'too many arguments' >&2; exit 2; }
 : "${JCODE_TAR:?set JCODE_TAR to the Jcode rootfs tar}"
 [[ -f "$JCODE_TAR" ]] || { echo "missing $JCODE_TAR" >&2; exit 2; }
-tar -tf "$JCODE_TAR" | grep -q 'workspace/acceptance.d/.*jcode.*\.run$' \
-  || { echo "no *jcode*.run spec in $JCODE_TAR" >&2; exit 2; }
-WHAT="${1:-both}"
+# Consume the entire listing: grep -q closes the pipe early on large valid
+# archives (SIGPIPE under pipefail), and can miss a corrupt trailing member.
+tar -tf "$JCODE_TAR" | grep -E '^(\./)?workspace/acceptance\.d/[^/]*jcode[^/]*\.run$' >/dev/null \
+  || { echo "invalid archive or missing workspace Jcode run spec: $JCODE_TAR" >&2; exit 2; }
+[[ "$WHAT" != preflight ]] || { echo 'PASS: Jcode workload archive preflight (no AWS calls)'; exit 0; }
 export AWS_METAL_TYPE="${AWS_METAL_TYPE:-c7i.metal-24xl}" ROOTFS_TAR="$JCODE_TAR"
 if [[ "$WHAT" == guest || "$WHAT" == both ]]; then
   BIOS_FEATURES="workload-bench,jcode-workload,jcode-bench" BOOT_MODE=bios \
