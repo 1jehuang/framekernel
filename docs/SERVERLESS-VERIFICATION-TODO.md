@@ -47,3 +47,7 @@ Scope: untrusted Jcode execution on shared AWS Nitro bare metal. These are end-t
 - [ ] **Release and incident gates:** Stage operator-only, allowlisted and untrusted rollout separately. Require independent security review, findings fixed, kill switch, drain/update rehearsal and tested microVM fallback without loss of committed state.
 
 Detailed ledgers: `P0-VERIFICATION.md`, `VERIFICATION-ROADMAP.md`, `COST_COMPLETENESS.md`, `PROOF-COVERAGE.md` and `JCODE-SANDBOX-READINESS.md`.
+
+### Cross-boot workspace and clock evidence
+
+At `0867164`, 316 kernel host tests passed. In the same-key second boot of `scripts/run-qemu-xboot.sh`, the restored guest read the frozen contents of closed tracked and untracked files, while the importer kept its own workspace. The clock assertion failed: the guest observed monotonic time advancing from 3.942 s to 20.256 s against a 2 s allowance. That run did not reach the remaining boots. This is partial workspace evidence, not a cross-boot acceptance pass or a production latency measurement.
