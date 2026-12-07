@@ -6,10 +6,14 @@
 //! exactly accepted charges + forced charges - releases (no lost update).
 
 mod ledger_sync {
+    pub(crate) use crate::loom_world::spinlock::SpinLock;
     pub(crate) use crate::loom_world::sync::{AtomicU64, Ordering, atomic_op, shim_const_fn};
 }
 #[path = "../../kernel/src/obj_ledger.rs"]
 pub mod obj_ledger;
+
+#[path = "../../kernel/src/obj_admission.rs"]
+pub mod obj_admission;
 
 #[cfg(test)]
 mod tests {
@@ -17,6 +21,36 @@ mod tests {
     use loom::sync::Arc;
     use loom::sync::atomic::{AtomicU64, Ordering};
     use loom::thread;
+
+    // Initially full. No serial position for an admission: before the
+    // shrink usage is full, and after the refund the new limit is zero.
+    fn shrink_then_refund(admit: fn(&super::obj_admission::Limit, &Used) -> bool) {
+        loom::model(move || {
+            let ledger = Arc::new((super::obj_admission::Limit::new(1), Used::new()));
+            ledger.1.add_forced(1);
+            let l = ledger.clone();
+            let request = thread::spawn(move || admit(&l.0, &l.1));
+            ledger.0.set(0);
+            ledger.1.sub(1);
+            assert!(!request.join().unwrap(), "no serial position fits");
+            assert_eq!(ledger.1.load(), 0);
+            ledger.0.set(1);
+            assert!(ledger.0.admit(&ledger.1, 1));
+            ledger.1.sub(1);
+            assert_eq!(ledger.1.load(), 0);
+        });
+    }
+
+    #[test]
+    fn resize_cannot_splice_old_limit_and_refunded_usage() {
+        shrink_then_refund(|limit, used| limit.admit(used, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "no serial position fits")]
+    fn mutant_sample_limit_before_admission() {
+        shrink_then_refund(|limit, used| used.try_add(limit.get(), 1));
+    }
 
     /// A counter the race below can drive: the production `Used`, or a raw
     /// atomic for the checker-sanity mutant.

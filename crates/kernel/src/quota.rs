@@ -185,6 +185,7 @@ impl TaskLedger {
 /// Atomics for the path-included lock-free core (Loom swaps these).
 mod ledger_sync {
     pub use core::sync::atomic::{AtomicU64, Ordering};
+    pub use hal::mm::SpinLock;
 
     /// `const fn` in production (see `hal::sync`).
     macro_rules! shim_const_fn {
@@ -204,21 +205,24 @@ mod ledger_sync {
 #[path = "obj_ledger.rs"]
 mod obj_ledger;
 
+#[path = "obj_admission.rs"]
+mod obj_admission;
+
 /// A tenant's open kernel objects (Linux `file-nr` / `fs.file-max`): pipes,
-/// eventfds, sockets. Lock-free so any CPU can charge. Every object holds a
+/// eventfds, sockets. Admissions serialize with limit changes. Every object holds a
 /// [`KObj`] token for its lifetime, so the charge is released exactly once
 /// when the last reference (fd, in-flight SCM_RIGHTS packet, snapshot) drops:
 /// conservation is by construction (`prove_obj_ledger_conserves`).
 pub struct ObjLedger {
     used: obj_ledger::Used,
-    max: core::sync::atomic::AtomicU64,
+    max: obj_admission::Limit,
 }
 
 impl ObjLedger {
     pub const fn new(max: u64) -> Self {
         Self {
             used: obj_ledger::Used::new(),
-            max: core::sync::atomic::AtomicU64::new(max),
+            max: obj_admission::Limit::new(max),
         }
     }
 
@@ -227,12 +231,12 @@ impl ObjLedger {
     }
 
     pub fn max(&self) -> u64 {
-        self.max.load(core::sync::atomic::Ordering::Relaxed)
+        self.max.get()
     }
 
     /// Lowering below usage only blocks new objects (cgroup semantics).
     pub fn set_max(&self, max: u64) {
-        self.max.store(max, core::sync::atomic::Ordering::Relaxed);
+        self.max.set(max);
     }
 
     /// Charge `n` objects about to be created, or fail with nothing charged
@@ -245,8 +249,7 @@ impl ObjLedger {
     /// Raw limited charge for holders that track their own count (the fd
     /// table): pair every `Ok` with exactly one [`Self::sub`].
     pub(crate) fn try_add(&self, n: u64) -> Result<(), QuotaErr> {
-        let max = self.max.load(core::sync::atomic::Ordering::Relaxed);
-        if self.used.try_add(max, n) {
+        if self.max.admit(&self.used, n) {
             Ok(())
         } else {
             Err(QuotaErr::OverLimit)
