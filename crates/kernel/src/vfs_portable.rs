@@ -75,13 +75,10 @@ fn base_key(base: &VfsLayer) -> Result<[u8; 32], VfsError> {
 
 impl VfsSnapshot {
     /// Encode backing namespace changes, including closed files. Live socket
-    /// ids and non-default inode identity cannot be reproduced by this codec.
+    /// ids and inode identities without a stable origin path fail closed.
     /// Open descriptions (including orphan data) belong to the FD codec.
     pub fn encode_portable_delta(&self) -> Result<Vec<u8>, VfsError> {
-        if self.custom_namespace
-            || !self.inos.names.is_empty()
-            || self.open.opens.values().any(|o| o.linkable)
-        {
+        if self.custom_namespace || self.open.opens.values().any(|o| o.linkable) {
             return Err(BAD);
         }
         let base = self.portable_base.as_ref().ok_or(BAD)?;
@@ -101,8 +98,50 @@ impl VfsSnapshot {
             layer = layer.parent.as_ref().ok_or(BAD)?;
         }
         records.retain(|p, e| !matches!(e, OverlayEntry::Whiteout) || base.index.get(p).is_some());
+        // VFD2 encodes each additional name as a direct reference to the
+        // original, still-visible path. Its hash reproduces the source inode
+        // without importing numbers from the global fresh-inode allocator.
+        if self.inos.by_path.len() > MAX_RECORDS {
+            return Err(LIMIT);
+        }
+        let index = &self.layer.as_ref().ok_or(BAD)?.index;
+        let mut aliases = BTreeMap::new();
+        let mut grouped = 0;
+        for (&ino, names) in &self.inos.names {
+            let mut anchors = names.iter().filter(|p| path_ino(p) == ino);
+            let anchor = anchors.next().ok_or(BAD)?;
+            if anchors.next().is_some() || names.len() < 2 {
+                return Err(BAD);
+            }
+            let primary = index.get(anchor).ok_or(BAD)?;
+            for p in names {
+                if !path_ok(p) || self.inos.by_path.get(p) != Some(&ino) {
+                    return Err(BAD);
+                }
+                match (primary, index.get(p)) {
+                    (OverlayEntry::File(x, m), Some(OverlayEntry::File(y, n)))
+                        if m == n && Arc::ptr_eq(x, y) =>
+                    {
+                        ()
+                    }
+                    (OverlayEntry::Lazy(x, m), Some(OverlayEntry::Lazy(y, n)))
+                        if m == n && Arc::ptr_eq(x, y) =>
+                    {
+                        ()
+                    }
+                    _ => return Err(BAD),
+                }
+                grouped += 1;
+                if p != anchor {
+                    if !records.contains_key(p.as_str()) {
+                        return Err(BAD);
+                    }
+                    aliases.insert(p.as_str(), anchor.as_str());
+                }
+            }
+        }
         let mut out = Vec::new();
-        out.extend_from_slice(b"VFD1");
+        out.extend_from_slice(if aliases.is_empty() { b"VFD1" } else { b"VFD2" });
         out.extend_from_slice(&base_key(base)?);
         // Source base membership is authenticated too. A destination may
         // have additional rootfs files (notably its transfer image), but
@@ -129,8 +168,11 @@ impl VfsSnapshot {
         if self.inos.by_path.len() > MAX_RECORDS {
             return Err(LIMIT);
         }
-        out.extend_from_slice(&(self.inos.by_path.len() as u32).to_le_bytes());
+        out.extend_from_slice(&((self.inos.by_path.len() - grouped) as u32).to_le_bytes());
         for (p, ino) in &self.inos.by_path {
+            if self.inos.names.get(ino).is_some_and(|ns| ns.contains(p)) {
+                continue;
+            }
             if !path_ok(p)
                 || ino & 1 != 0
                 || self.layer.as_ref().and_then(|l| l.index.get(p)).is_some()
@@ -145,20 +187,25 @@ impl VfsSnapshot {
         }
         out.extend_from_slice(&(records.len() as u32).to_le_bytes());
         for (p, e) in records {
-            let (tag, mode, n) = match e {
-                OverlayEntry::File(d, m) if matches!(base.index.get(p),Some(OverlayEntry::File(b,_)) if Arc::ptr_eq(d,b)) => {
-                    (4, *m, 0)
+            let alias = aliases.get(p);
+            let (tag, mode, n) = if let Some(anchor) = alias {
+                (5, 0, anchor.len())
+            } else {
+                match e {
+                    OverlayEntry::File(d, m) if matches!(base.index.get(p),Some(OverlayEntry::File(b,_)) if Arc::ptr_eq(d,b)) => {
+                        (4, *m, 0)
+                    }
+                    OverlayEntry::Lazy(d, m) if matches!(base.index.get(p),Some(OverlayEntry::Lazy(b,_)) if b.size==d.size && b.sha256==d.sha256) => {
+                        (4, *m, 0)
+                    }
+                    OverlayEntry::File(d, m) => (1, *m, d.len()),
+                    OverlayEntry::Dir(m) => (2, *m, 0),
+                    OverlayEntry::Symlink(s) if s.len() <= MAX_PATH && !s.contains(&0) => {
+                        (3, 0, s.len())
+                    }
+                    OverlayEntry::Whiteout => (0, 0, 0),
+                    _ => return Err(BAD),
                 }
-                OverlayEntry::Lazy(d, m) if matches!(base.index.get(p),Some(OverlayEntry::Lazy(b,_)) if b.size==d.size && b.sha256==d.sha256) => {
-                    (4, *m, 0)
-                }
-                OverlayEntry::File(d, m) => (1, *m, d.len()),
-                OverlayEntry::Dir(m) => (2, *m, 0),
-                OverlayEntry::Symlink(s) if s.len() <= MAX_PATH && !s.contains(&0) => {
-                    (3, 0, s.len())
-                }
-                OverlayEntry::Whiteout => (0, 0, 0),
-                _ => return Err(BAD),
             };
             if mode & !0o7777 != 0 {
                 return Err(BAD);
@@ -173,6 +220,10 @@ impl VfsSnapshot {
             out.push(tag);
             out.extend_from_slice(&mode.to_le_bytes());
             out.extend_from_slice(&(n as u32).to_le_bytes());
+            if let Some(anchor) = alias {
+                out.extend_from_slice(anchor.as_bytes());
+                continue;
+            }
             match e {
                 OverlayEntry::File(d, _) if tag == 1 => {
                     for i in 0..d.page_count() {
@@ -265,9 +316,11 @@ impl CowVfs {
         {
             return Err(BAD);
         }
-        if take(&mut r, 4)? != b"VFD1" {
-            return Err(BAD);
-        }
+        let v2 = match take(&mut r, 4)? {
+            b"VFD1" => false,
+            b"VFD2" => true,
+            _ => return Err(BAD),
+        };
         let expected = take(&mut r, 32)?;
         let n = u32::from_le_bytes(number(&mut r)?) as usize;
         if n > MAX_RECORDS || base.index.len() > MAX_RECORDS {
@@ -322,6 +375,7 @@ impl CowVfs {
         let mut charges = Charges::default();
         let mut bytes = 0usize;
         let mut links = s.links;
+        let mut aliases = BTreeMap::new();
         let mut last = "";
         for _ in 0..count {
             let p = read_path(&mut r)?;
@@ -335,6 +389,15 @@ impl CowVfs {
             let data = take(&mut r, n)?;
             if mode & !0o7777 != 0 || (p == "/" && tag != 2) {
                 return Err(BAD);
+            }
+            if tag == 5 && v2 && mode == 0 {
+                let anchor = core::str::from_utf8(data).map_err(|_| BAD)?;
+                if !path_ok(anchor) || anchor == p {
+                    return Err(BAD);
+                }
+                aliases.insert(p, anchor);
+                charges.insert(p.into(), 0);
+                continue;
             }
             if tag != 0 {
                 bytes = bytes
@@ -376,10 +439,11 @@ impl CowVfs {
                 return false;
             };
             let parent = if parent.is_empty() { "/" } else { parent };
-            matches!(
-                overlay.get(parent).or_else(|| base.index.get(parent)),
-                Some(OverlayEntry::Dir(_))
-            )
+            !aliases.contains_key(parent)
+                && matches!(
+                    overlay.get(parent).or_else(|| base.index.get(parent)),
+                    Some(OverlayEntry::Dir(_))
+                )
         };
         if overlay
             .iter()
@@ -404,6 +468,49 @@ impl CowVfs {
                 return Err(BAD);
             }
             *ino = fresh_ino();
+        }
+        // Alias records are resolved directly, never through other aliases,
+        // symlinks, or walking user paths. Check inode hash collisions too.
+        if v2 && aliases.is_empty() {
+            return Err(BAD);
+        }
+        for (&p, &anchor) in &aliases {
+            if aliases.contains_key(anchor) || inos.by_path.contains_key(p) || !parent_ok(p) {
+                return Err(BAD);
+            }
+            let entry = overlay.get(anchor).or_else(|| base.index.get(anchor));
+            if !matches!(entry, Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..))) {
+                return Err(BAD);
+            }
+            let ino = path_ino(anchor);
+            let ns = inos.names.entry(ino).or_default();
+            if !ns.is_empty() && !ns.contains(anchor) {
+                return Err(BAD);
+            }
+            ns.insert(anchor.into());
+            ns.insert(p.into());
+            inos.by_path.insert(anchor.into(), ino);
+            inos.by_path.insert(p.into(), ino);
+        }
+        if inos.by_path.len() > MAX_RECORDS {
+            return Err(LIMIT);
+        }
+        if v2 {
+            let collision =
+                |p: &str| !inos.by_path.contains_key(p) && inos.names.contains_key(&path_ino(p));
+            let mut bad = overlay.keys().any(|p| collision(p));
+            base.index.for_each(|p, _| bad |= collision(p));
+            if bad {
+                return Err(BAD);
+            }
+        }
+        for (p, anchor) in aliases {
+            let entry = overlay
+                .get(anchor)
+                .or_else(|| base.index.get(anchor))
+                .ok_or(BAD)?
+                .clone();
+            overlay.insert(p.into(), entry);
         }
         s.base = Some(base.clone());
         s.portable_base = Some(base);
@@ -508,7 +615,22 @@ mod tests {
         assert!(target.apply_portable_delta(&traversal).is_err());
         assert_eq!(target.usage().inodes, 0);
         v.link("/tmp", "one", "two", false).unwrap();
-        assert!(v.snapshot().encode_portable_delta().is_err());
+        let linked = v.snapshot().encode_portable_delta().unwrap();
+        assert_eq!(&linked[..4], b"VFD2");
+        let mut corrupt = linked.clone();
+        let end = corrupt.len();
+        corrupt[end - 8..].copy_from_slice(b"/tmp/two");
+        assert!(target.apply_portable_delta(&corrupt).is_err());
+        target.apply_portable_delta(&linked).unwrap();
+        assert_eq!(target.ino("/tmp/two"), v.ino("/tmp/one"));
+        assert_eq!(target.nlink("/tmp/one"), 2);
+        assert_eq!(target.snapshot().encode_portable_delta().unwrap(), linked);
+        assert_eq!(target.usage().bytes, 6);
+        target.write_file("/tmp", "two", b"through").unwrap();
+        assert_eq!(
+            target.read_file("/tmp", "one").unwrap().to_vec(),
+            b"through"
+        );
         let mut ns = CowVfs::new(1).unshare_mounts(false);
         assert!(ns.snapshot().encode_portable_delta().is_err());
     }
