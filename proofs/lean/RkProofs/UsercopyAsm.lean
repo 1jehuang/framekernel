@@ -37,5 +37,17 @@ def decode (code : List UInt8) : Option (Mem → Nat → Nat → Nat → Mem) :=
   | [0xf3, 0xa4, 0xb8, 0, 0, 0, 0, 0xc3] => some steps
   | _ => none
 
+/-- Restricted MOV r64, sign-extended imm32 and near RET interpreter.
+The stack head is the intact, readable kernel CALL return address, not
+user memory. This does not establish exception dispatch or stack validity. -/
+def faultReturn (bytes : List UInt8) (stack : List UInt64) :
+    Option (UInt64 × UInt64 × List UInt64) :=
+  match bytes, stack with
+  | [0x48, 0xc7, 0xc0, a, b, c, d, 0xc3], pc :: rest =>
+    let imm := a.toNat + 256*b.toNat + 65536*c.toNat + 16777216*d.toNat
+    let extended := if d.toNat < 128 then imm else 2^64 - 2^32 + imm
+    some (UInt64.ofNat extended, pc, rest)
+  | _, _ => none
+
 end UsercopyAsm
 #print axioms UsercopyAsm.copyPrefix

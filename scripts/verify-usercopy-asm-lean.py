@@ -20,7 +20,7 @@ def main(image):
     proof = (LEAN / 'RkProofs/UsercopyAsm.lean').read_text()
     symbols = subprocess.check_output(['nm', '-SC', image], text=True).splitlines()
     bodies = set()
-    for site in ('from_user_site', 'to_user_site'):
+    for site in ('from_user_site', 'to_user_site', 'return_efault'):
         sym = 'hal::uaccess::instruction_copy::' + site
         out = subprocess.check_output(['objdump', '-dwC', '--disassemble=' + sym, image], text=True)
         if 'file format elf64-x86-64' not in out or out.count(f'<{sym}>:') != 1:
@@ -41,6 +41,17 @@ def main(image):
             sys.exit(f'empty or folded directional copy site: {sym}')
         bodies.add(body)
         code = list(body)
+        if site == 'return_efault':
+            def contract(raw, pc='pc', rest='rest'):
+                return (f'UsercopyAsm.faultReturn {raw} ({pc} :: {rest}) = '
+                        f'some ((-14 : UInt64), {pc}, {rest})')
+            binders = '(pc : UInt64) (rest : List UInt64)'
+            proof += f'\nexample {binders} : {contract(code)} := rfl\n'
+            for i in range(len(code)):
+                mutant = code.copy()
+                mutant[i] ^= 1
+                proof += f'example : ¬ ({contract(mutant, "0", "[]")}) := by decide\n'
+            continue
         proof += f'\nexample : UsercopyAsm.decode {code} = some UsercopyAsm.steps := rfl\n'
         for i in range(len(code)):
             mutant = code.copy()
@@ -53,7 +64,7 @@ def main(image):
         sys.exit(out or 'Lean failed without diagnostics')
     if "'UsercopyAsm.copyPrefix' depends on axioms: [propext, Classical.choice, Quot.sound]" not in out:
         sys.exit('unexpected axiom audit: ' + out)
-    print(out.strip(), '\nBoth linked sites verified:', hashlib.sha256(image.read_bytes()).hexdigest())
+    print(out.strip(), '\nBoth linked copy sites and EFAULT continuation verified:', hashlib.sha256(image.read_bytes()).hexdigest())
 
 
 if __name__ == '__main__':
