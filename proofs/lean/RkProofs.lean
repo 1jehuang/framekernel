@@ -1,3 +1,4 @@
+import RkProofs.TlbTargets
 import RkProofs.RustLink
 import RkProofs.RustPtWalk
 import RkProofs.RustLink2
