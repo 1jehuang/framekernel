@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the three usercopy entry instruction sequences in a linked x64 EFI/PDB pair.
-Only the bytes through RET are certified, not fault routing or the calls to these sites.
+Lean checks the site bytes through RET. A separate structural check covers
+direct CALLs in .text, not indirect control flow, traps or flag stability.
 Usage: python3 scripts/verify-efi-usercopy.py EFI PDB
 """
 import os
@@ -19,6 +20,21 @@ def unique(pattern, text):
     return match
 
 
+def window_flag(text, call):
+    """Decode RIP-relative CMP/JE around STAC; CLD; CALL and matching CLAC."""
+    start = call - 13
+    w = text[start:call+17]
+    if (start < 0 or len(w) != 30 or w[:2] != b'\x80\x3d'
+            or w[6:14] != bytes.fromhex('00 74 03 0f 01 cb fc e8')
+            or w[18:20] != b'\x80\x3d' or w[24:] != bytes.fromhex('00 74 03 0f 01 ca')):
+        raise ValueError(f'invalid direct-copy SMAP window at .text+{call:#x}')
+    pre = start + 7 + int.from_bytes(w[2:6], 'little', signed=True)
+    post = start + 25 + int.from_bytes(w[20:24], 'little', signed=True)
+    if pre != post:
+        raise ValueError('entry and exit consult different SMAP flags')
+    return pre
+
+
 def main(efi, pdb):
     info = output('llvm-readobj', '--coff-debug-directory', efi)
     summary = output('llvm-pdbutil', 'dump', '-summary', pdb)
@@ -28,11 +44,12 @@ def main(efi, pdb):
     hdr = output('objdump', '-h', efi)
     if 'file format pei-x86-64' not in hdr:
         sys.exit('not an x86-64 PE')
-    section, size, offset = unique(r'^\s*(\d+)\s+\.text\s+([\da-f]+)\s+[\da-f]+\s+[\da-f]+\s+([\da-f]+)', hdr)
+    section, size, vma, offset = unique(r'^\s*(\d+)\s+\.text\s+([\da-f]+)\s+([\da-f]+)\s+[\da-f]+\s+([\da-f]+)', hdr)
     image = efi.read_bytes()
     symbols = output('llvm-pdbutil', 'dump', '-publics', pdb)
     root = Path(__file__).resolve().parents[1] / 'proofs/lean'
     proof = (root/'RkProofs/UsercopyAsm.lean').read_text()
+    copy_targets = set()
     for name, length in [('to_user_site', 8), ('from_user_site', 5), ('return_efault', 8)]:
         seg, addr = unique(r'`_R\w*3hal7uaccess16instruction_copy' + str(len(name)) + name + r'`\s*\n\s*flags = function, addr = (\d+):(\d+)', symbols)
         addr = int(addr)
@@ -43,10 +60,22 @@ def main(efi, pdb):
         if name == 'return_efault':
             proof += f'\nexample (pc : UInt64) (rest : List UInt64) : UsercopyAsm.faultReturn {code} (pc :: rest) = some ((-14 : UInt64), pc, rest) := rfl\n'
         else:
+            copy_targets.add(int(vma, 16) + addr)
             proof += f'\nexample : UsercopyAsm.decode {code} = some UsercopyAsm.steps := rfl\n'
+    text = image[int(offset, 16):int(offset, 16)+int(size, 16)]
+    dis = output('objdump', '-wd', '-M', 'intel', '-j', '.text', efi)
+    flags, seen, count = set(), set(), 0
+    for pc, dest in re.findall(r'^\s*([\da-f]+):\s+e8(?: [\da-f]{2}){4}\s+call\s+0x([\da-f]+)\b', dis, re.M):
+        target = int(dest, 16)
+        if target in copy_targets:
+            flags.add(window_flag(text, int(pc, 16) - int(vma, 16)))
+            seen.add(target)
+            count += 1
+    if seen != copy_targets or len(flags) != 1:
+        sys.exit('missing direct copy call or inconsistent runtime SMAP flag')
     subprocess.run(['lean', '-DwarningAsError=true', '--stdin'], input=proof, text=True, check=True,
                    cwd=root, env=dict(os.environ, PATH=f"{Path.home()}/.elan/bin:{os.environ['PATH']}"))
-    print('PASS: both EFI copy sites and EFAULT continuation')
+    print(f'PASS: both EFI copy sites and EFAULT continuation; {count} direct call windows checked')
 
 
 if __name__ == '__main__':
