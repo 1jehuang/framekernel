@@ -270,3 +270,23 @@ fn rootset_kpti_raw_stub_cr3_loads() {
         });
     }
 }
+
+/// Reachable H10 counterexample: overflow loses precision, not safety.
+#[test]
+fn overflow_selects_a_never_loaded_root() {
+    let _serial = modelcheck::shuttle_serial();
+    shuttle::check_random(
+        || {
+            let r = Roots::new(KERNEL);
+            for i in 0..=ROOT_SLOTS {
+                let root = R2 + (i as u64) * 4096;
+                rootset::note(&mut r.cells(), root);
+                r.cr3.store(root, Ordering::SeqCst);
+                r.fill();
+                assert_eq!(rootset::holds(&r.cells(), R1), i == ROOT_SLOTS);
+            }
+            assert!(!r.stale[0].load(Ordering::SeqCst));
+        },
+        1,
+    );
+}
