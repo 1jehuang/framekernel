@@ -1929,27 +1929,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         .get(&parent)
         .is_some_and(|p| no_child_wait(&p.proc));
     push_zombie(&mut s, autoreap, (parent, pid, status, seen));
-    // SIGCHLD to a parent that catches it (tokio's child reaper without
-    // pidfd); default/ignored SIGCHLD is discarded like Linux unless it is
-    // blocked (Linux `sig_ignored`), so a signalfd reader (bwrap) sees it.
-    if let Some(p) = s.parked.get_mut(&parent) {
-        let h = p.proc.sigact.get(16).map_or(signal::SIG_DFL, |a| a.handler);
-        let blocked = p.proc.sig_blocked & signal::sigbit(17) != 0;
-        if blocked || (h != signal::SIG_DFL && h != signal::SIG_IGN) {
-            p.proc.post_signal(17, None);
-            let in_vfork = p.proc.task.vfork_parent.is_some();
-            if !in_vfork && s.rq.is_blocked((parent, 0)) {
-                // `enqueue` unblocks; `remove` would drop the root's BSP pin.
-                s.rq.enqueue((parent, 0));
-            }
-        }
-    } else if running_elsewhere(&s.running, parent, hal::percpu::cpu_id()).is_some() {
-        // A parent executing on a sibling CPU has no parked ProcessContext.
-        // Its CPU consumes the signal at syscall return or when parking and
-        // applies its own mask/disposition. ChildOf wakes waitpid callers,
-        // but alone cannot notify a SIGCHLD-driven event loop.
-        s.mail.post_signal(parent, signal::sigbit(17));
-    }
+    notify_child_exit(&mut s, parent);
     let root = s.root.unwrap_or(parent);
     for p in s.parked.values_mut() {
         if p.proc.task.parent == pid {
@@ -2179,6 +2159,30 @@ pub(super) fn kill_other(pid: i64, sig: u64) -> Option<i64> {
     Some(0)
 }
 
+fn notify_child_exit(s: &mut Sched, parent: i64) {
+    // SIGCHLD to a parent that catches it (tokio's child reaper without
+    // pidfd); default/ignored SIGCHLD is discarded like Linux unless it is
+    // blocked (Linux `sig_ignored`), so a signalfd reader (bwrap) sees it.
+    if let Some(p) = s.parked.get_mut(&parent) {
+        let h = p.proc.sigact.get(16).map_or(signal::SIG_DFL, |a| a.handler);
+        let blocked = p.proc.sig_blocked & signal::sigbit(17) != 0;
+        if blocked || (h != signal::SIG_DFL && h != signal::SIG_IGN) {
+            p.proc.post_signal(17, None);
+            let in_vfork = p.proc.task.vfork_parent.is_some();
+            if !in_vfork && s.rq.is_blocked((parent, 0)) {
+                // `enqueue` unblocks; `remove` would drop the root's BSP pin.
+                s.rq.enqueue((parent, 0));
+            }
+        }
+    } else if s.running.iter().flatten().any(|e| e.0 == parent) {
+        // A parent currently executing has no parked ProcessContext.
+        // This includes a parent killing its own parked child. Its CPU consumes the signal at syscall return or when parking and
+        // applies its own mask/disposition. ChildOf wakes waitpid callers,
+        // but alone cannot notify a SIGCHLD-driven event loop.
+        s.mail.post_signal(parent, signal::sigbit(17));
+    }
+}
+
 /// Retire parked `pid` with fatal `sig` (a zombie for its parent).
 /// `killer`: the caller's `(pid, ns, no_child_wait)`, which is not parked.
 fn kill_parked(s: &mut Sched, pid: i64, sig: u64, killer: Option<(i64, u64, bool)>) {
@@ -2212,6 +2216,7 @@ fn kill_parked(s: &mut Sched, pid: i64, sig: u64, killer: Option<(i64, u64, bool
             .is_some_and(|q| no_child_wait(&q.proc)),
     };
     push_zombie(s, autoreap, (parent, pid, SIGNALED | sig as i32, seen));
+    notify_child_exit(s, parent);
     s.rq.remove((pid, 0));
     s.rq.wake(WaitOn::ChildOf(parent));
     child_event(s, parent);

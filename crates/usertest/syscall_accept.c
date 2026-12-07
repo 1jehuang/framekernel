@@ -2094,6 +2094,26 @@ int main(void) {
     CHECK(waitid(P_ALL, 0, &si, WEXITED) == -1 && errno == ECHILD);
     CHECK(waitid(P_ALL, 0, &si, 0) == -1 && errno == EINVAL);
 
+    // Cancelling a child must wake SIGCHLD consumers as well as waitpid.
+    sigset_t cmask, cold;
+    sigemptyset(&cmask); sigaddset(&cmask, SIGCHLD);
+    CHECK(sigprocmask(SIG_BLOCK, &cmask, &cold) == 0);
+    int cfd = signalfd(-1, &cmask, SFD_CLOEXEC | SFD_NONBLOCK);
+    CHECK(cfd >= 0);
+    struct signalfd_siginfo cinfo;
+    while (read(cfd, &cinfo, sizeof cinfo) == sizeof cinfo) {}
+    CHECK(errno == EAGAIN);
+    pid_t victim = fork();
+    if (victim == 0) { for (;;) pause(); }
+    CHECK(victim > 0 && kill(victim, SIGKILL) == 0);
+    struct pollfd cw = { .fd = cfd, .events = POLLIN };
+    CHECK(poll(&cw, 1, 2000) == 1 && (cw.revents & POLLIN));
+    CHECK(read(cfd, &cinfo, sizeof cinfo) == sizeof cinfo && cinfo.ssi_signo == SIGCHLD);
+    int cstatus;
+    CHECK(waitpid(victim, &cstatus, 0) == victim && WIFSIGNALED(cstatus) && WTERMSIG(cstatus) == SIGKILL);
+    close(cfd);
+    CHECK(sigprocmask(SIG_SETMASK, &cold, NULL) == 0);
+
     // sendfile / copy_file_range between regular files.
     int sfd = open("/workspace/sa_src", O_RDWR | O_CREAT | O_TRUNC, 0644);
     CHECK(sfd >= 0 && write(sfd, "hello world", 11) == 11);
