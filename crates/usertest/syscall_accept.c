@@ -655,9 +655,8 @@ static int snapshot_protnone_accept(void) {
     return 0;
 }
 
-/* 3b': pages of a file mapping are recorded as (path, offset, digest):
-   IMPORT restores them from the file, and refuses (EINVAL) once the file
-   changed or vanished. */
+/* A v4 image binds file mappings to its own frozen workspace, not to
+   the importer's mutable path. Each thaw must read the original bytes. */
 static int snapshot_image_file_accept(void) {
     const char *path = "/tmp/snap_file_seg";
     int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
@@ -682,25 +681,21 @@ static int snapshot_image_file_accept(void) {
     CHECK(n > 0);
     CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
     struct { unsigned long buf, len; } im = {(unsigned long)img, (unsigned long)n};
-    long id2 = syscall(SYS_ioctl, sc, RK_IMPORT, &im);
-    CHECK(id2 > 0);
-    int st;
-    long c = syscall(SYS_ioctl, sc, RK_THAW, id2);
-    CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 42);
-    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id2) == 0);
-    /* Same size, one byte different: the digest no longer matches. */
-    unsigned char b = page[4097] ^ 0xff;
-    CHECK(pwrite(fd, &b, 1, 4097) == 1);
-    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_IMPORT, &im)) == -EINVAL);
-    b ^= 0xff;
-    CHECK(pwrite(fd, &b, 1, 4097) == 1); /* restored: accepted again */
-    id2 = syscall(SYS_ioctl, sc, RK_IMPORT, &im);
-    CHECK(id2 > 0);
-    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id2) == 0);
+    unsigned char changed = page[4097] ^ 0xff, seen;
+    for (int state = 0; state < 3; state++) {
+        if (state == 1) CHECK(pwrite(fd, &changed, 1, 4097) == 1);
+        if (state == 2) CHECK(unlink(path) == 0);
+        long id2 = syscall(SYS_ioctl, sc, RK_IMPORT, &im);
+        CHECK(id2 > 0);
+        int st;
+        long c = syscall(SYS_ioctl, sc, RK_THAW, id2);
+        CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 42);
+        CHECK(syscall(SYS_ioctl, sc, RK_DROP, id2) == 0);
+        CHECK(pread(fd, &seen, 1, 4097) == 1 && seen == (state ? changed : page[4097]));
+        if (state == 2) CHECK(access(path, F_OK) == -1 && errno == ENOENT);
+    }
     munmap(m, sizeof page);
     close(fd);
-    CHECK(unlink(path) == 0);
-    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_IMPORT, &im)) == -EINVAL);
     printf("[acct] snapshot file-backed image bytes=%ld\n", n);
     munmap(img, cap);
     close(sc);
