@@ -222,6 +222,11 @@ pub enum Observation {
 #[cfg(verus_keep_ghost)]
 verus! {
     #[verifier::prophetic]
+    pub open spec fn stable_slot<F: Fn(usize) -> u64>(get: F, j: usize, root: u64) -> bool {
+        forall|v: u64| #[trigger] get.ensures((j,), v) ==> v == root
+    }
+
+    #[verifier::prophetic]
     pub open spec fn missed<F: Fn(usize) -> u64>(get: F, j: usize, root: u64, occupied: bool) -> bool {
         exists|v: u64| v != root && (!occupied || v != 0) && get.ensures((j,), v)
     }
@@ -282,11 +287,25 @@ pub fn observe<F: Fn(usize) -> u64>(root: u64, get: F) -> Observation {
     requires forall|j: usize| j < SLOTS ==> get.requires((j,)),
     ensures
         overflow ==> held,
+        // One slot guaranteed to read as the root suffices even if all other
+        // slots change during the scan. No coherent snapshot is required.
+        forall|j: usize| j < SLOTS && #[trigger] stable_slot(get, j, root) ==> held,
         !held ==> forall|j: usize| j < SLOTS ==> #[trigger] missed(get, j, root, false),
         held && !overflow ==> exists|j: usize| j < SLOTS && get.ensures((j,), root),
 ))]
 pub fn may_hold<F: Fn(usize) -> u64>(overflow: bool, root: u64, get: F) -> bool {
-    overflow || matches!(observe(root, get), Observation::Found)
+    let held = overflow || matches!(observe(root, get), Observation::Found);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|j: usize| j < SLOTS && #[trigger] stable_slot(get, j, root) implies held by {
+            if !held {
+                assert(missed(get, j, root, false));
+                let v = choose|v: u64| v != root && get.ensures((j,), v);
+                assert(v == root);
+            }
+        }
+    }
+    held
 }
 
 #[cfg(test)]
