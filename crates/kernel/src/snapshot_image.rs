@@ -22,6 +22,9 @@ use crate::cas::CasDigest;
 /// v3: per-process/thread register blobs gained a GS.base word (image_io
 /// `REG_WORDS`). v2 images still decode, flagged `v2_regs`.
 const MAGIC: &[u8; 8] = b"RKSNAP\0\x03";
+/// v4: a mandatory, length-prefixed portable workspace after the process tree.
+/// Older decoders must not silently discard it and restore unrelated files.
+const MAGIC_V4: &[u8; 8] = b"RKSNAP\0\x04";
 const MAGIC_V2: &[u8; 8] = b"RKSNAP\0\x02";
 pub const PAGE: usize = 4096;
 /// Bounds checked while decoding, before allocating.
@@ -208,8 +211,10 @@ pub struct SnapImage {
     /// Files `PageBody::File` pages come from: absolute VFS path and the
     /// digest of the whole file's contents at freeze.
     pub files: Vec<(String, CasDigest)>,
+    /// Authenticated portable VFS bytes. Absent only in legacy v2/v3 images.
+    pub workspace: Option<Vec<u8>>,
     /// Decoded from a v2 image: register blobs have no GS.base word.
-    /// Encoding preserves it (same bytes back), new images are v3.
+    /// Encoding preserves it (same bytes back), workspace exports use v4.
     pub v2_regs: bool,
 }
 
@@ -272,7 +277,13 @@ impl SnapImage {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Vec::with_capacity(64 + self.bodies.len() * (PAGE + 32));
-        w.extend_from_slice(if self.v2_regs { MAGIC_V2 } else { MAGIC });
+        w.extend_from_slice(if self.workspace.is_some() {
+            MAGIC_V4
+        } else if self.v2_regs {
+            MAGIC_V2
+        } else {
+            MAGIC
+        });
         put(&mut w, self.mono_ns);
         put(&mut w, self.bodies.len() as u64);
         for (d, data) in &self.bodies {
@@ -329,6 +340,9 @@ impl SnapImage {
                 }
             }
         }
+        if let Some(delta) = &self.workspace {
+            put_bytes(&mut w, delta);
+        }
         w
     }
 
@@ -336,7 +350,7 @@ impl SnapImage {
         let mut r = Reader { b: bytes };
         let magic = r.take(8)?;
         let v2_regs = magic == MAGIC_V2;
-        if magic != MAGIC && !v2_regs {
+        if magic != MAGIC && magic != MAGIC_V4 && !v2_regs {
             return Err(ImageError::BadMagic);
         }
         let mono_ns = r.u64()?;
@@ -365,6 +379,11 @@ impl SnapImage {
                 pages,
             });
         }
+        let workspace = if magic == MAGIC_V4 {
+            Some(r.bytes(MAX_BLOB)?.to_vec())
+        } else {
+            None
+        };
         if !r.b.is_empty() {
             return Err(ImageError::TrailingBytes);
         }
@@ -374,6 +393,7 @@ impl SnapImage {
             bodies,
             files,
             v2_regs,
+            workspace,
         })
     }
 }
@@ -742,6 +762,29 @@ mod tests {
         assert_eq!(old.encode(), b);
         b[7] = 1;
         assert_eq!(SnapImage::decode(&b), Err(ImageError::BadMagic));
+    }
+
+    #[test]
+    fn workspace_requires_v4_and_is_inside_tenant_seal() {
+        use crate::snapshot_seal::{open, seal};
+        let mut img = sample();
+        let legacy_len = img.encode().len();
+        img.workspace = Some(vec![1, 2, 3]);
+        let mut wire = img.encode();
+        assert_eq!(&wire[..8], MAGIC_V4);
+        assert_eq!(SnapImage::decode(&wire), Ok(img));
+        for n in legacy_len..wire.len() {
+            assert!(SnapImage::decode(&wire[..n]).is_err());
+        }
+        let key = [9; 32];
+        let mut sealed = seal(&key, 3, &wire);
+        sealed[wire.len() - 1] ^= 1;
+        assert!(open(&key, 3, &sealed).is_err());
+        wire[..8].copy_from_slice(MAGIC);
+        assert_eq!(SnapImage::decode(&wire), Err(ImageError::TrailingBytes));
+        wire[..8].copy_from_slice(MAGIC_V4);
+        wire[legacy_len..legacy_len + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(SnapImage::decode(&wire), Err(ImageError::TooLarge));
     }
 
     #[test]
