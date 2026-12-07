@@ -65,6 +65,36 @@ impl Running {
             charged_until: now,
         }
     }
+
+    fn sample(&mut self, acc: u64, now: u64) -> u64 {
+        let charged = crate::cpu_acct::charge_step(acc, self.charged_until, now);
+        self.charged_until = self.charged_until.max(now);
+        charged
+    }
+
+    fn slice_expired(&self, now: u64) -> bool {
+        now.saturating_sub(self.dispatched) >= SLICE_NS
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn billing_reads_preserve_slice_and_high_water_charge() {
+    let (start, a, b, tick, initial): (u64, u64, u64, u64, u64) = kani::any();
+    let task: TaskKey = kani::any();
+    let mut r = Running::new(task, start);
+    let first = r.sample(initial, a);
+    let result = r.sample(first, b);
+    let high = start.max(a).max(b);
+    let exact = u128::from(initial) + u128::from(high - start);
+    assert_eq!(u128::from(result), exact.min(u128::from(u64::MAX)));
+    assert_eq!(r.charged_until, high);
+    assert_eq!(r.task, task);
+    assert_eq!(r.dispatched, start);
+    assert_eq!(
+        r.slice_expired(tick),
+        u128::from(tick) >= u128::from(start) + u128::from(SLICE_NS)
+    );
 }
 
 pub struct RunQueue {
@@ -435,7 +465,7 @@ impl RunQueue {
     pub fn should_preempt_on(&mut self, cpu: usize, now_ns: u64) -> bool {
         self.expire(now_ns);
         match self.current[cpu] {
-            Some(r) => self.has_work_for(cpu) && now_ns.saturating_sub(r.dispatched) >= SLICE_NS,
+            Some(r) => self.has_work_for(cpu) && r.slice_expired(now_ns),
             None => self.has_work_for(cpu),
         }
     }
@@ -443,15 +473,8 @@ impl RunQueue {
     /// Charge the running task up to `now_ns` without switching (accounting reads).
     pub fn charge(&mut self, now_ns: u64) {
         for r in self.current.iter_mut().flatten() {
-            let since = &mut r.charged_until;
             let c = self.cpu_ns.entry(r.task).or_default();
-            *c = crate::cpu_acct::charge_step(*c, *since, now_ns);
-            // Never restamp backward: a reader whose clock is behind the
-            // dispatching CPU's would make the next charge bill
-            // `since..dispatch` twice.
-            if now_ns > *since {
-                *since = now_ns;
-            }
+            *c = r.sample(*c, now_ns);
         }
     }
 
