@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/fd_scan.rs|crates/kernel/src/fd_scan.rs|if inspect(slots, i, &mut examined) {|let _ = inspect(slots, i, &mut examined); if inspect(slots, i, &mut examined) {|duplicate FD slot inspection violates exact scan cost"
   "crates/hal/verus/tlb_plan.rs|crates/hal/src/tlb_plan.rs|enabled && root != kernel { root }|enabled { root }|kernel-root shootdown skips CPUs that never record the kernel root"
   "crates/hal/verus/pcid_reuse.rs|crates/hal/src/pcid_reuse.rs|if tab.load(slot) == root {|let _ = tab.load(slot); if tab.load(slot) == root {|root PCID lookup loads a candidate twice"
   "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|m.map_page(va)?;|let _ = m.map_page(va);|KPTI mapper reports success after a failed install"

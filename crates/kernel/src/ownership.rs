@@ -52,18 +52,9 @@ pub struct FdTable<T: 'static> {
     free_lo: usize,
 }
 
-/// Lowest free slot at or above `lo` and the slots examined (ghost cost).
-pub(crate) fn first_free_from<T>(slots: &[Option<T>], lo: usize) -> (Option<usize>, usize) {
-    let (mut i, mut examined) = (lo, 0);
-    while i < slots.len() {
-        examined += 1;
-        if slots[i].is_none() {
-            return (Some(i), examined);
-        }
-        i += 1;
-    }
-    (None, examined)
-}
+#[path = "fd_scan.rs"]
+mod fd_scan;
+use fd_scan::first_free_from;
 
 impl<T> FdTable<T> {
     /// An empty table of `n` slots.
