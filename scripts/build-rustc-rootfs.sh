@@ -499,6 +499,13 @@ if [[ -n "${JCODE_PREBUILT:-}" && -z "${JCODE_INPUT_STAGE:-}" ]]; then
   done
   printf '%s\n' /workspace/j/source "${jcode_launcher[@]}" /bin/jcode-exec-smoke /workspace/j-target/debug/jcode \
     /workspace/smoke > "$STAGE/workspace/acceptance.d/61-jexec-diag.run"
+  if [[ ${JCODE_SMOKE_DESCENDANTS:-0} == 1 ]]; then
+    "$RUSTC_BIN" --edition=2021 -O "$ROOT/crates/usertest/jcode_hook_peer.rs" \
+      -C linker=/usr/bin/gcc -o "$STAGE/bin/jcode-hook-peer"
+    copy_shared_deps "$STAGE/bin/jcode-hook-peer"
+    printf '%s\n' /workspace /bin/workload-init /bin/jcode-hook-peer /workspace/j-target/debug/jcode \
+      > "$STAGE/workspace/acceptance.d/62-jexec-peer.run"
+  fi
 fi
 # opt/ holds the baseline-side snap bench (SNAP_BENCH=1); without it every
 # baseline snap column is silently empty (found by scripts/rehearse-4way.sh).
