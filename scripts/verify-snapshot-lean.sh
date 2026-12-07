@@ -28,7 +28,7 @@ T=(cancel stepSpec_injective never_converge mix_injective mix_cancel thawRng_eq 
    child_differs_parent fork_differs_parent children_diverge thaw_resumes_exact thaw_no_drift
    thaw_monotone chain_resumes may_thaw_owner_only live_deny_iff goodS_step restore_only_own
    respectS consistentS sni_gen snapshot_preserves_good snapshot_noninterference
-   restore_child_reseeded fork_child_reseeded freeze_restore_clock snapshot_facts_pinned)
+   restore_child_reseeded fork_child_reseeded fork_siblings_distinct freeze_restore_clock snapshot_facts_pinned)
 ax=$(printf 'import RkProofs.RustSnapshot\n%s\n' \
   "$(for t in "${T[@]}"; do echo "#print axioms FormLang.RustSnapshot.$t"; done)" | lake env lean --stdin 2>&1)
 if grep -Eq 'sorryAx|error' <<<"$ax"; then echo "$ax"; echo "[snapshot-lean] FAIL: sorry/error"; exit 1; fi

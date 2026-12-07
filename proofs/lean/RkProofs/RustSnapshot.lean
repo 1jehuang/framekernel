@@ -627,6 +627,18 @@ theorem fork_child_reseeded {s : SSys} {o k n now e S} (hs : s.snaps o k = some 
     simp [sstep, hs, m, install, upd]
   exact ⟨this, fun j he => by rw [this]; exact child_differs_parent _ _ _ he j⟩
 
+/-- Two successive operator forks from one snapshot leave distinct sibling RNG
+states in the *same* system, even after equally many generator steps. This
+compares internal states, not individual output words. -/
+theorem fork_siblings_distinct {s : SSys} {o k a b t₁ t₂ e f S}
+    (hs : s.snaps o k = some S) (hab : a ≠ b) (hef : e ≠ f) (j : Nat) :
+    let first := (sstep c (.cpFork o k a t₁ e) s).1
+    let both := (sstep c (.cpFork o k b t₂ f) first).1
+    iterS (both.rng a) j ≠ iterS (both.rng b) j := by
+  have m (n : Nat) : mayThaw S.owner .controlPlane n = true := rfl
+  simpa [sstep, hs, m, install, upd, hab, Ne.symm hab] using
+    (children_diverge S.rng S.ep hef j)
+
 /-- **Clock resync, end to end**: freeze at host time `f`, any later state
 holding that snapshot, restore at host time `n`; a `clock` read `dt` later
 returns exactly the value read at freeze plus `dt`. -/
