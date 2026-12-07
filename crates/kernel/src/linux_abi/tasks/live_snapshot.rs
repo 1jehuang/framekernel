@@ -531,45 +531,73 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         child.task.owns_pml4 = true;
         child.task.ns = ns;
         child.vfs = vfs.share();
-        ns_get(&mut s, ns);
         tree.push((child, regs));
     }
-    // Shared memory: anonymous objects get a CoW clone of the snapshot's
-    // (one per object, so the thawed tree shares them as the frozen one
-    // did); file objects are the clone namespace's objects of those inodes.
-    if !snapshot_shm(tree.iter_mut().map(|t| &mut t.0)).is_some() {
-        for (c, _) in tree {
-            let _ = paging::destroy_user_pml4(c.task.pml4);
+    let result = finish_thaw(
+        &mut s,
+        tree,
+        ntasks,
+        |tree, s| {
+            // Object snapshots can fail after cloning some members. The tree is
+            // private until every shared mapping is ready.
+            snapshot_shm(tree.iter_mut().map(|t| &mut t.0))?;
+            for (pi, vi, key) in &snap.file_shm {
+                let o = super::super::shm_file::get_or_create(&vfs, key);
+                if let Some(v) = tree[*pi].0.mm().vmas.find_mut(*vi) {
+                    v.shm = o;
+                }
+            }
+            // Frozen zombies stay waitable by their (cloned) parents.
+            for &(parent, vpid, status) in &snap.zombies {
+                let zp = tree[parent].0.pid;
+                s.zombies.push((zp, take_id(), status, vpid));
+            }
+            // Pipes/sockets reaching live processes outside the tree are cut; those
+            // between its members are copied and stay connected.
+            {
+                let mut procs: Vec<&mut ProcessContext> =
+                    tree.iter_mut().map(|t| &mut t.0).collect();
+                ProcessContext::sever_external_fds(&mut procs);
+            }
+            Some(())
+        },
+        |space| {
+            let _ = paging::destroy_user_pml4(space);
+        },
+    );
+    drop(snaps);
+    if result.is_ok() {
+        LAST_THAW_NS.store(now_ns().saturating_sub(t0), Ordering::Relaxed);
+    }
+    SyscallAction::Return(result.unwrap_or_else(|errno| errno))
+}
+
+type ThawTree = Vec<(ProcessContext, UserRegs)>;
+
+/// Publish one namespace reference per live process, never per reserved pid
+/// (which would also count threads and zombies), and only after preparation.
+fn finish_thaw(
+    s: &mut Sched,
+    mut tree: ThawTree,
+    ntasks: u64,
+    prepare: impl FnOnce(&mut ThawTree, &mut Sched) -> Option<()>,
+    mut destroy_space: impl FnMut(u64),
+) -> Result<i64, i64> {
+    if prepare(&mut tree, s).is_none() {
+        for (proc, _) in tree {
+            destroy_space(proc.task.pml4);
         }
         s.pids.abort_spawn(ntasks);
-        return SyscallAction::Return(-ENOMEM);
+        return Err(-ENOMEM);
     }
-    for (pi, vi, key) in &snap.file_shm {
-        let o = super::super::shm_file::get_or_create(&vfs, key);
-        if let Some(v) = tree[*pi].0.mm().vmas.find_mut(*vi) {
-            v.shm = o;
-        }
-    }
-    // Frozen zombies stay waitable by their (cloned) parents.
-    for &(parent, vpid, status) in &snap.zombies {
-        let zp = tree[parent].0.pid;
-        s.zombies.push((zp, take_id(), status, vpid));
-    }
-    // Pipes/sockets reaching live processes outside the tree are cut; those
-    // between its members are copied and stay connected.
-    {
-        let mut procs: Vec<&mut ProcessContext> = tree.iter_mut().map(|t| &mut t.0).collect();
-        ProcessContext::sever_external_fds(&mut procs);
-    }
-    drop(snaps);
     let root = tree[0].0.pid;
     for (proc, regs) in tree {
         let pid = proc.pid;
+        ns_get(s, proc.task.ns);
         s.parked.insert(pid, Box::new(Parked { proc, regs }));
         s.rq.enqueue((pid, 0));
     }
-    LAST_THAW_NS.store(now_ns().saturating_sub(t0), Ordering::Relaxed);
-    SyscallAction::Return(root)
+    Ok(root)
 }
 
 /// `[acct]` stats: `[last_freeze_ns, last_thaw_ns, live_snapshots, thaw_pml4_ns]`.
@@ -619,4 +647,74 @@ pub(in crate::linux_abi) fn drop_snapshot(id: u64, caller: i64) -> i64 {
         r = -EBUSY;
     }
     r
+}
+
+#[cfg(test)]
+mod thaw_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_thaw_publishes_namespace_only_after_shm_succeeds() {
+        let mut s = Sched {
+            parked: BTreeMap::new(),
+            rq: RunQueue::new(),
+            bsp_idle: None,
+            zombies: Vec::new(),
+            root: None,
+            base: 0,
+            preempts: 0,
+            switches: 0,
+            ns_refs: BTreeMap::new(),
+            mailbox: Vec::new(),
+            draining: false,
+            running_pgid: [0; crate::runq::NCPU],
+            running: [None; crate::runq::NCPU],
+            running_mm: [const { None }; crate::runq::NCPU],
+            doom: [None; crate::runq::NCPU],
+            mail: crate::sigmail::SigMail::new(),
+            pids: crate::quota::TaskLedger::new(5),
+            mm_share: BTreeMap::new(),
+        };
+        ns_get(&mut s, 8);
+        s.pids.spawn(1).unwrap();
+        let tree = || {
+            (20..22)
+                .map(|pid| {
+                    let mut p = ProcessContext::new(pid, crate::vfs::CowVfs::new(4096));
+                    p.task.ns = 9;
+                    p.task.pml4 = pid as u64 * PAGE_SIZE;
+                    (p, UserRegs::default())
+                })
+                .collect()
+        };
+        // Two live processes, but four pid charges (threads/zombies included).
+        s.pids.spawn(4).unwrap();
+        let mut destroyed = Vec::new();
+        assert_eq!(
+            finish_thaw(&mut s, tree(), 4, |_, _| None, |p| destroyed.push(p)),
+            Err(-ENOMEM)
+        );
+        assert_eq!(destroyed, [20 * PAGE_SIZE, 21 * PAGE_SIZE]);
+        assert_eq!(s.pids.used(), 1);
+        assert_eq!(s.ns_refs.get(&8), Some(&1));
+        assert!(!s.ns_refs.contains_key(&9));
+        assert!(s.parked.is_empty());
+        assert_eq!(s.rq.runnable(), 0);
+
+        s.pids.spawn(4).unwrap();
+        assert_eq!(
+            finish_thaw(
+                &mut s,
+                tree(),
+                4,
+                |t, _| snapshot_shm(t.iter_mut().map(|p| &mut p.0)),
+                |_| panic!("destroyed published space")
+            ),
+            Ok(20)
+        );
+        assert_eq!(s.ns_refs.get(&9), Some(&2));
+        assert_eq!(s.pids.used(), 5);
+        assert!(s.parked.contains_key(&20) && s.parked.contains_key(&21));
+        assert_eq!(s.rq.runnable(), 2);
+    }
 }
