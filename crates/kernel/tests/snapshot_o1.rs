@@ -1,4 +1,4 @@
-//! K-b3: snapshot freeze/thaw/fork/rollback do work independent of data size.
+//! K-b3: snapshot allocator costs versus base size and private delta size.
 //!
 //! Ghost cost counter: a counting global allocator (lives here, outside the
 //! `forbid(unsafe_code)` kernel crate) records every heap allocation, free
@@ -162,13 +162,10 @@ fn measure(files: usize, bytes: usize, layers: usize) -> Costs {
     index.insert("/workspace/dirty2", ());
     let (hit, visits) = index.get_counted("/workspace/dirty2");
     assert!(hit.is_some() && (1..=kernel::vfs_index_step::LEVELS + 1).contains(&visits));
-    for (op, (_, frees, _)) in &mut out {
+    for (op, (_, frees, _)) in &out {
         if matches!(*op, "vfs rollback" | "builder rollback after first") {
-            let branch_frees = 2 * u64::from(visits - 1);
-            println!(
-                "{op} at {files} files: {frees} raw frees, {branch_frees} charge-branch frees"
-            );
-            *frees -= branch_frees;
+            // Ten non-branch frees in this one-file fixture (regression baseline).
+            assert_eq!(*frees, 10 + 2 * u64::from(visits - 1), "{op}");
         }
     }
     out
@@ -223,10 +220,54 @@ fn snapshot_ops_cost_independent_of_data_size() {
                 assert_spine_bounded(op, *cs, *cb, files, bytes, layers);
                 continue;
             }
+            if matches!(*op, "vfs rollback" | "builder rollback after first") {
+                assert_eq!((cs.0, cs.2), (cb.0, cb.2));
+                continue;
+            }
             assert_eq!(
                 cs, cb,
                 "{op} is not O(1): (allocs, frees, bytes) {cs:?} vs {cb:?} at {files} files x {bytes} B, {layers} layers"
             );
+        }
+    }
+}
+
+/// No open descriptors or orphans. Only the snapshot pins base payloads.
+#[test]
+fn rollback_raw_cost_by_base_and_dirty_paths() {
+    let mut small = Vec::new();
+    for files in [8, 4096] {
+        let mut v = workspace(files, 1, 1);
+        let base = v.snapshot();
+        for (row, dirty) in [0u64, 1, 8, 64, 256].into_iter().enumerate() {
+            let mut v = v.fork_from(&base);
+            for i in 0..dirty {
+                v.write_file("/workspace", &format!("new{i}"), b"x")
+                    .unwrap();
+            }
+            let (raw, ()) = cost(|| v.rollback(&base));
+            println!("rollback base={files} dirty={dirty}: {raw:?}");
+            if files == 8 {
+                small.push(raw);
+            } else {
+                assert_eq!(
+                    raw, small[row],
+                    "base-size dependence at {dirty} dirty paths"
+                );
+            }
+            // Clean rollback measures root restoration without private payloads.
+            // Dirty rollback includes all reclamation before rollback returns.
+            assert_eq!((raw.0, raw.2), (1, 64));
+            // At least one private payload per path. Allow one private charge
+            // spine (Arc + child vector per level), plus leaf, payload, key
+            // and overlay tree storage per inserted file. Shared branches
+            // can reduce actual frees. No term proportional to base size.
+            let per_path = 2 * u64::from(kernel::vfs_index_step::LEVELS) + 12;
+            assert!((dirty..=dirty * per_path + 1).contains(&raw.1), "{raw:?}");
+            for i in 0..dirty {
+                assert!(v.read_file("/workspace", &format!("new{i}")).is_err());
+            }
+            assert_eq!(&*v.read_file("/workspace", "f0").unwrap(), &[0x5a]);
         }
     }
 }
