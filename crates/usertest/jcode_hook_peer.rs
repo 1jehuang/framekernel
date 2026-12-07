@@ -1,5 +1,5 @@
 //! Companion to the unchanged strict fixture: keep another real worker
-//! request outstanding while cancelling the target. No model credentials.
+//! request outstanding while cancelling or timing out the target. No model credentials.
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -15,7 +15,14 @@ fn until(mut check: impl FnMut() -> bool, why: &str) {
 
 fn main() {
     let bin = std::env::args().nth(1).expect("worker binary");
-    let dir = "/workspace/hook-peers";
+    let base = std::env::args()
+        .nth(2)
+        .unwrap_or_else(|| "/workspace".into());
+    exercise(&bin, &format!("{base}/hook-peers"), false);
+    exercise(&bin, &format!("{base}/hook-timeout-peers"), true);
+}
+
+fn exercise(bin: &str, dir: &str, timeout: bool) {
     // Each scripted workload runs on a fresh filesystem fork.
     std::fs::create_dir(dir).expect("fresh peer fixture directory");
     let mut worker = Command::new(bin)
@@ -33,7 +40,8 @@ fn main() {
         (41, "peer", "echo ready > peer; while ! test -f release; do sleep .05; done; echo independent-peer-ok"),
         (42, "target", "sleep 20 </dev/null >/dev/null 2>&1 & echo $$ $! > target; wait"),
     ] {
-        writeln!(tx, r#"{{"type":"run_hook","id":{id},"command":"{cmd}","working_dir":"{dir}","timeout_ms":15000}}"#).unwrap();
+        let ms = if timeout && id == 42 { 1500 } else { 15000 };
+        writeln!(tx, r#"{{"type":"run_hook","id":{id},"command":"{cmd}","working_dir":"{dir}","timeout_ms":{ms}}}"#).unwrap();
         tx.flush().unwrap();
         until(|| std::fs::metadata(path.join(ready)).is_ok_and(|m| m.len() > 0), "hook not ready");
     }
@@ -55,14 +63,26 @@ fn main() {
         }
     };
     assert!(ids.iter().all(|&p| probe(p).is_none()));
-    writeln!(tx, r#"{{"type":"cancel","id":42}}"#).unwrap();
-    tx.flush().unwrap();
+    if !timeout {
+        writeln!(tx, r#"{{"type":"cancel","id":42}}"#).unwrap();
+        tx.flush().unwrap();
+    }
     until(
         || ids.iter().all(|&p| probe(p) == Some(3)),
         "target group not reaped",
     );
-    std::fs::write(path.join("release"), b"go").unwrap();
     let mut line = String::new();
+    if timeout {
+        assert!(rx.read_line(&mut line).unwrap() > 0);
+        assert!(
+            line.starts_with(r#"{"type":"hook_result","id":42,"#)
+                && line.contains(r#""exit_code":124,"#)
+                && line.contains(r#""timed_out":true"#),
+            "wrong timeout response: {line}"
+        );
+        line.clear();
+    }
+    std::fs::write(path.join("release"), b"go").unwrap();
     assert!(rx.read_line(&mut line).unwrap() > 0);
     assert!(
         line.starts_with(r#"{"type":"hook_result","id":41,"#)
@@ -78,5 +98,13 @@ fn main() {
         "unexpected late frame: {line}"
     );
     assert!(worker.wait().unwrap().success());
-    println!("jcode exec-worker: overlapping peer hook completed after target group was reaped");
+    if timeout {
+        println!(
+            "jcode exec-worker: overlapping peer hook completed after timed-out group was reaped"
+        );
+    } else {
+        println!(
+            "jcode exec-worker: overlapping peer hook completed after target group was reaped"
+        );
+    }
 }
