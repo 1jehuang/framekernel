@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Exercise the evidence verifier on a disposable repository, without network access."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+VERIFY = Path(__file__).resolve().with_name('verify-serverless-evidence.py')
+
+
+class EvidenceGate(unittest.TestCase):
+    def test_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args, text=None):
+                return subprocess.check_output(['git', '-C', tmp, *args], input=text, text=True).strip()
+
+            git('init', '-q')
+            git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'fixture')
+            head = git('rev-parse', 'HEAD')
+            blob = git('hash-object', '-w', '--stdin', text='not evidence')
+            checklist = Path(tmp, 'docs/SERVERLESS-VERIFICATION-TODO.md')
+            checklist.parent.mkdir()
+            for line, error in [(f'{head[:7]} and `{head}`', None), ('0' * 40, 'missing'),
+                                (f'{head[:7]} and `{blob}`', 'not a commit'), ('no refs', 'no evidence')]:
+                with self.subTest(line=line):
+                    checklist.write_text(line, encoding='utf-8')
+                    run = subprocess.run([sys.executable, VERIFY, '--repo', tmp], text=True, capture_output=True)
+                    self.assertEqual(run.returncode, int(error is not None), run.stderr)
+                    if error:
+                        self.assertIn(error, run.stderr)
+                    else:
+                        self.assertIn(head, run.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()
