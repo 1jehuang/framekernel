@@ -1151,6 +1151,28 @@ mod tests {
     }
 
     #[test]
+    fn metadata_denial_precedes_local_address_rewrite() {
+        use crate::smol_net::{FrameNic, Ipv4Config};
+        let mut st = Stack::new(0);
+        let addr = [169, 254, 169, 254];
+        let ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(addr)), 443);
+        assert_eq!(st.route(ep), Err(EACCES));
+        st.attach_ext(
+            ExtNic::Frames(FrameNic::new()),
+            [2, 0, 0, 0, 0, 1],
+            Ipv4Config {
+                addr,
+                prefix: 16,
+                gateway: [169, 254, 0, 1],
+            },
+        );
+        assert_eq!(st.route(ep), Err(EACCES));
+        let ordinary = IpEndpoint::new(IpAddress::v4(192, 0, 2, 10), 443);
+        assert_eq!(st.route(ordinary), Ok((ordinary, true)));
+        assert!(st.ext_frames().pop_tx().is_none());
+    }
+
+    #[test]
     fn tenant_metadata_denied_before_socket_or_wire_activity() {
         use crate::smol_net::{FrameNic, Ipv4Config};
         let mut st = Stack::new(0);
