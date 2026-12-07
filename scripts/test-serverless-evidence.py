@@ -20,11 +20,18 @@ class EvidenceGate(unittest.TestCase):
             git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
                 '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'fixture')
             head = git('rev-parse', 'HEAD')
+            # A genuine commit object from another history. No ref, branch,
+            # worktree or network needed: resolution alone must not pass it.
+            tree = git('rev-parse', 'HEAD^{tree}')
+            other = git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                        '-c', 'commit.gpgSign=false', 'commit-tree', tree, '-m', 'unrelated root')
             blob = git('hash-object', '-w', '--stdin', text='not evidence')
             checklist = Path(tmp, 'docs/SERVERLESS-VERIFICATION-TODO.md')
             checklist.parent.mkdir()
             for line, error in [(f'{head[:7]} and `{head}`', None), ('0' * 40, 'missing'),
-                                (f'{head[:7]} and `{blob}`', 'not a commit'), ('no refs', 'no evidence')]:
+                                (f'{head[:7]} and `{blob}`', 'not a commit'),
+                                (f'{head[:7]} and `{other}`', 'cannot establish ancestry'),
+                                ('no refs', 'no evidence')]:
                 with self.subTest(line=line):
                     checklist.write_text(line, encoding='utf-8')
                     run = subprocess.run([sys.executable, VERIFY, '--repo', tmp], text=True, capture_output=True)
