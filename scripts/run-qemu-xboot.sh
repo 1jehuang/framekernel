@@ -13,8 +13,19 @@ export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-RUN="${XBOOT_RUN_DIR:-$ROOT/target/xboot}"
-rm -rf "$RUN"; mkdir -p "$RUN"
+umask 077
+if [[ -n ${XBOOT_RUN_DIR:-} ]]; then
+  RUN=$XBOOT_RUN_DIR
+  mkdir -p -- "$RUN"
+  [[ -z $(find "$RUN" -mindepth 1 -maxdepth 1 -print -quit) ]] || {
+    echo "xboot: refusing nonempty run directory: $RUN" >&2; exit 1;
+  }
+else
+  mkdir -p target/xboot
+  RUN=$(mktemp -d "$ROOT/target/xboot/run.XXXXXXXX")
+fi
+printf 'xboot: evidence directory: %s\n' "$RUN"
+{ git rev-parse HEAD; git status --porcelain=v1; } > "$RUN/source-state.txt"
 
 
 "$ROOT/scripts/build-usertests.sh" >/dev/null
@@ -68,6 +79,8 @@ boot() { # n vars
 }
 need() { grep -aq "$2" "$RUN/boot$1.log" || { echo "boot $1: missing '$2'" >&2; exit 1; }; }
 
+sha256sum "$ESP/EFI/BOOT/BOOTX64.EFI" "$STAGE/bin/snap_xboot" "$OVMF" "$VARS_TMPL" > "$RUN/input-sha256.txt"
+qemu-system-x86_64 --version > "$RUN/qemu-version.txt"
 boot 1 keyA
 need 1 'snapshot host key: Firmware'; need 1 XBOOT-LOCAL-THAWED; need 1 XBOOT-END
 tr -d '\r' < "$RUN/boot1.log" | awk '/^XBOOT-END/{f=0} f; /^XBOOT-IMG/{f=1}' | xxd -r -p > "$STAGE/xboot/in.img"
