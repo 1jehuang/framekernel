@@ -4,4 +4,6 @@ shootdown_mp_mut Sometimes
 register_sb Never
 register_sb_mut Sometimes
 free_after_ack_lb Never
+free_after_ack_lb_mut Sometimes
 pending_poll_mp Never
+pending_poll_mp_mut Sometimes

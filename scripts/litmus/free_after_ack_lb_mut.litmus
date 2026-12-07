@@ -1,0 +1,7 @@
+X86 free_after_ack_lb_mut
+"Same observation as free_after_ack_lb. The responder acknowledges *before* its old-translation access finishes. This models the memory ordering error, not a hardware TLB."
+{ frame=0; ack=0; }
+ P0             | P1              ;
+ MOV EAX,[ack]  | MOV [ack],$1    ;
+ MOV [frame],$2 | MOV EBX,[frame] ;
+exists (0:EAX=1 /\ 1:EBX=2)

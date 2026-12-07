@@ -1,0 +1,8 @@
+X86 pending_poll_mp_mut
+"Same writer and observation as pending_poll_mp. The polling responder uses a PTE sampled before it checked the generation, rather than re-reading it afterwards."
+{ pte=1; gen=0; }
+ P0             | P1            ;
+ MOV [pte],$0   | MOV EBX,[pte] ;
+ MOV EAX,$1     | MOV EAX,[gen] ;
+ XCHG [gen],EAX |               ;
+exists (1:EAX=1 /\ 1:EBX=1)
