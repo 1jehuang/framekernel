@@ -23,6 +23,8 @@ mod tests {
     trait Ctr: Send + Sync + 'static {
         fn mk() -> Self;
         fn get(&self) -> u64;
+        fn seed(&self, n: u64);
+        fn refund(&self, n: u64);
     }
     impl Ctr for Used {
         fn mk() -> Self {
@@ -30,6 +32,12 @@ mod tests {
         }
         fn get(&self) -> u64 {
             self.load()
+        }
+        fn seed(&self, n: u64) {
+            self.add_forced(n)
+        }
+        fn refund(&self, n: u64) {
+            self.sub(n)
         }
     }
     impl Ctr for AtomicU64 {
@@ -39,21 +47,28 @@ mod tests {
         fn get(&self) -> u64 {
             self.load(Ordering::SeqCst)
         }
+        fn seed(&self, n: u64) {
+            self.store(n, Ordering::SeqCst);
+        }
+        fn refund(&self, n: u64) {
+            self.fetch_sub(n, Ordering::AcqRel);
+        }
     }
 
     fn try_add_at(u: &Used, max: u64, n: u64) -> bool {
         u.try_add(max, n)
     }
 
-    /// Two CPUs race limited charges of 2 against max 3 from usage 0:
-    /// exactly one wins, usage is 2.
-    fn race<C: Ctr>(add: fn(&C, u64, u64) -> bool) {
+    /// Two workers request equal reservations. Both attempts finish before
+    /// the winning reservation is refunded. Fixed max, no concurrent resize.
+    fn race<C: Ctr>(base: u64, max: u64, n: u64, add: fn(&C, u64, u64) -> bool) {
         loom::model(move || {
             let used = Arc::new(C::mk());
+            used.seed(base);
             let hs: Vec<_> = (0..2)
                 .map(|_| {
                     let u = used.clone();
-                    thread::spawn(move || add(&u, 3, 2))
+                    thread::spawn(move || add(&u, max, n))
                 })
                 .collect();
             let wins = hs
@@ -61,14 +76,75 @@ mod tests {
                 .map(|h| h.join().unwrap() as u64)
                 .sum::<u64>();
             let fin = used.get();
-            assert!(fin <= 3, "limited charges exceeded max: {fin}");
-            assert_eq!(fin, 2 * wins, "lost update");
+            assert_eq!(wins, 1, "one reservation must win");
+            assert_eq!(fin, base + n);
+            assert!(fin <= max);
+            used.refund(n);
+            assert_eq!(used.get(), base);
         });
     }
 
     #[test]
     fn concurrent_limited_charges_never_exceed_max() {
-        race(try_add_at);
+        race(0, 3, 2, try_add_at);
+        // First charge reaches MAX exactly. The losing retry must reject
+        // overflow, not wrap the sum or lose the winning charge.
+        race(u64::MAX - 2, u64::MAX, 2, try_add_at);
+    }
+
+    /// Both limited reservations stay live until both workers join. Check the
+    /// *pair* of admissions against either serial order using wider arithmetic,
+    /// then race the matching releases. These are the production Used methods
+    /// called by ObjLedger::charge and KObj::drop, not a model of token wiring.
+    #[test]
+    fn shared_reservations_and_refunds_at_boundaries() {
+        let m = u64::MAX;
+        for (base, limit, a, b) in [
+            (0, 0, 0, 1),
+            (2, 1, 0, 1),
+            (0, m, m, 1),
+            (m - 3, m, 1, 2),
+            (m - 2, m, 2, 1),
+            (m, m, 0, 1),
+        ] {
+            loom::model(move || {
+                let u = Arc::new(Used::new());
+                u.add_forced(base);
+                let reserve = |n| {
+                    let u = u.clone();
+                    thread::spawn(move || u.try_add(limit, n))
+                };
+                let x = reserve(a);
+                let y = reserve(b);
+                let got = (x.join().unwrap(), y.join().unwrap());
+                let serial = |first: u64, second: u64| {
+                    let used = u128::from(base);
+                    let max = u128::from(limit);
+                    let first_ok = used + u128::from(first) <= max;
+                    let held = if first_ok { first } else { 0 };
+                    (
+                        first_ok,
+                        used + u128::from(held) + u128::from(second) <= max,
+                    )
+                };
+                let (yb, xa) = serial(b, a);
+                assert!(got == serial(a, b) || got == (xa, yb));
+                let held_a = if got.0 { a } else { 0 };
+                let held_b = if got.1 { b } else { 0 };
+                assert_eq!(u.load(), base + held_a + held_b);
+                let other = u.clone();
+                let refund = thread::spawn(move || {
+                    if got.0 {
+                        other.sub(a);
+                    }
+                });
+                if got.1 {
+                    u.sub(b);
+                }
+                refund.join().unwrap();
+                assert_eq!(u.load(), base);
+            });
+        }
     }
 
     /// Limited charge racing a forced charge and a release: conservation.
@@ -106,8 +182,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "one reservation must win")]
     fn mutant_load_store_charge_exceeds_max() {
-        race(racy_add);
+        race(u64::MAX - 2, u64::MAX, 2, racy_add);
     }
 }
