@@ -46,6 +46,15 @@ pub open spec fn rsdp_sig(s: Seq<u8>) -> bool {
         && s[4] == 0x50 && s[5] == 0x54 && s[6] == 0x52 && s[7] == 0x20
 }
 
+/// Interpret n bytes starting at `at` as a little-endian physical address.
+pub open spec fn entry_word(s: Seq<u8>, at: int, n: int) -> u64
+    decreases n,
+{
+    if n <= 0 { 0 } else {
+        entry_word(s, at, n - 1) | ((s[at + n - 1] as u64) << ((8 * (n - 1)) as u64))
+    }
+}
+
 } // verus!
 
 /// True iff the first `n` bytes of `b` sum to 0 mod 256.
@@ -185,6 +194,7 @@ pub fn root_entries(table: &[u8], sig: &[u8; 4], width: usize) -> Option<usize> 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires width == 4 || width == 8,
     ensures r.is_some() <==> (SDT_HDR as int + (i as int + 1) * width as int <= table.len()),
+        match r { Some(v) => v == entry_word(table@, SDT_HDR as int + i as int * width as int, width as int), None => true },
 ))]
 pub fn root_entry(table: &[u8], width: usize, i: usize) -> Option<u64> {
     if table.len() < SDT_HDR || i >= (table.len() - SDT_HDR) / width {
@@ -197,6 +207,8 @@ pub fn root_entry(table: &[u8], width: usize, i: usize) -> Option<u64> {
         invariant
             k <= width, width == 4 || width == 8,
             at + width <= table.len(),
+            at == SDT_HDR as int + i as int * width as int,
+            v == entry_word(table@, at as int, k as int),
         decreases width - k,
     ))]
     while k < width {
