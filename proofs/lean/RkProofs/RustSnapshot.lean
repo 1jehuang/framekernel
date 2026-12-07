@@ -239,8 +239,12 @@ theorem may_thaw_owner_only (owner t n : Nat) :
     mayThaw owner (.tenant t) n = true ↔ t = owner ∧ n = owner := by
   simp [mayThaw]
 
+theorem live_resolve_iff (owner caller : Nat) (epoch current : UInt64) :
+    liveMayResolve owner caller epoch current = true ↔ owner = caller ∧ epoch = current := by
+  simp [liveMayResolve]
+
 theorem live_deny_iff (owner caller : Nat) : liveThawDeny owner caller = true ↔ owner ≠ caller := by
-  simp [liveThawDeny]
+  simp [liveThawDeny, liveMayResolve]
 
 /-! ## The composed machine with snapshots -/
 
@@ -649,7 +653,7 @@ theorem freeze_restore_clock (s s' : SSys) (u k : Nat) (f n dt : UInt64) (e : St
     (snstep u (.clock f) s).2 = .ok (guestMono f (s.lag u)).toNat := by
   have hk' : s'.snaps u k = some ⟨u, s.ws u, s.rng u, s.ep u, f, s.lag u⟩ := by
     rw [hk]; simp [snstep]
-  have d : liveThawDeny u u = false := by simp [liveThawDeny]
+  have d : liveThawDeny u u = false := by simp [liveThawDeny, liveMayResolve]
   refine ⟨?_, rfl⟩
   simp only [snstep, hk', d]
   simp [install, upd, thaw_no_drift]

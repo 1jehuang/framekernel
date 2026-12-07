@@ -26,7 +26,7 @@ echo "[snapshot-lean] lake build RkProofs.RustSnapshot"
 lake build RkProofs.RustSnapshot >/dev/null
 T=(cancel stepSpec_injective never_converge mix_injective mix_cancel thawRng_eq forkRng_eq
    child_differs_parent fork_differs_parent children_diverge thaw_resumes_exact thaw_no_drift
-   thaw_monotone chain_resumes may_thaw_owner_only live_deny_iff goodS_step restore_only_own
+   thaw_monotone chain_resumes may_thaw_owner_only live_resolve_iff live_deny_iff goodS_step restore_only_own
    respectS consistentS sni_gen snapshot_preserves_good snapshot_noninterference
    restore_child_reseeded fork_child_reseeded fork_siblings_distinct freeze_restore_clock snapshot_facts_pinned)
 ax=$(printf 'import RkProofs.RustSnapshot\n%s\n' \
@@ -44,7 +44,7 @@ mkdir -p "$tmp/RkProofs" "$tmp/k/linux_abi/tasks"
 cp -r "$LEAN/.lake/packages/form-lang/.lake/build/lib/lean/." "$tmp/"
 cp "$LEAN/.lake/build/lib/lean/RkProofs/"*.olean "$tmp/RkProofs/"
 cp "$LEAN/RkProofs/RustSnapshot.lean" "$tmp/RkProofs/"
-FILES=(clock_resync.rs rng_core.rs rng.rs snapshot.rs linux_abi/tasks/live_snapshot.rs)
+FILES=(snap_scope.rs clock_resync.rs rng_core.rs rng.rs snapshot.rs linux_abi/tasks/live_snapshot.rs)
 reset_k() { local f; for f in "${FILES[@]}"; do cp "$KSRC/$f" "$tmp/k/$f"; done; }
 build() {  # 0 = proofs hold, 1 = proof broken, 2 = extractor rejected
   KERNEL_SRC_DIR="$tmp/k" SNAPSHOT_LEAN_OUT="$tmp/RkProofs/RustSnapshotGen.lean" \
@@ -66,7 +66,9 @@ mutants=(
   'rng.rs|s/^        rng_core::reseed_mix(&mut self.state, e, self.fork_epoch);$//|fork/thaw drops the entropy reseed (child replays parent)'
   'rng_core.rs|/spec fn mix_spec/,/^    }/s/s.0 ^ wadd(e.0, epoch)/s.0 ^ wadd(e.1, epoch)/|mix ignores an entropy word'
   'snapshot.rs|s/Requester::Tenant(t) => t.0 == owner.0 \&\& new_tenant.0 == owner.0,/Requester::Tenant(t) => new_tenant.0 == owner.0,/|may_thaw lets any tenant thaw'
-  'linux_abi/tasks/live_snapshot.rs|/^pub(in crate::linux_abi) fn thaw(/,/^}/s/    if snap.owner != cur.pid {/    if snap.owner == cur.pid \&\& snap.owner != cur.pid {/|live RK_SNAP_THAW drops the owner check'
+  'snap_scope.rs|/^pub fn may_resolve/,/^}/s/owner == caller \&\& epoch == cur_epoch/epoch == cur_epoch/|owner check removed from session resolver'
+  'snap_scope.rs|/^pub fn may_resolve/,/^}/s/owner == caller \&\& epoch == cur_epoch/owner == caller/|stale snapshot allowed after pid reuse'
+  'linux_abi/tasks/live_snapshot.rs|s/match resolve(\&snaps, id, cur.pid)/match resolve(\&snaps, id, 0)/|live syscall resolves as another caller'
   'linux_abi/tasks/live_snapshot.rs|s/child.mono_lag = crate::clock::thaw_mono_lag(src.mono_lag, snap.frozen_mono_ns, thaw_now);/child.mono_lag = src.mono_lag;/|live thaw keeps the stale clock lag'
 )
 for e in "${mutants[@]}"; do

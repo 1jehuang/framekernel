@@ -375,13 +375,21 @@ def generate_snapshot(kernel_dir, repo_root):
     # live thaw: the real RK_SNAP_THAW syscall (gate + clock).
     ls = _strip_comments(k("linux_abi/tasks/live_snapshot.rs"))
     tb = _fn_body(ls, "thaw")
-    m = re.search(r"let Some\(snap\) = snaps\.get\(&id\) else \{\s*return SyscallAction::Return\(-ENOENT\);\s*\};\s*"
-                  r"if (.+?) \{\s*return SyscallAction::Return\(-EPERM\);\s*\}", tb, re.S)
-    if not m:
-        raise Fail("live_snapshot::thaw lost its owner gate (snap lookup then EPERM check)")
-    L.append("/-- `live_snapshot::thaw` owner gate condition (extracted): `true` = EPERM. -/")
-    L.append("def liveThawDeny (owner caller : Nat) : Bool :=\n  "
-             + rust_expr_to_lean(m.group(1), {"snap.owner": "owner", "cur.pid": "caller"}))
+    if not re.search(r"let snaps = SNAPSHOTS\.lock\(\);\s*let snap = match resolve\(&snaps, id, cur\.pid\) \{\s*"
+                     r"Ok\(s\) => s,\s*Err\(e\) => return SyscallAction::Return\(e\),\s*\};", tb):
+        raise Fail("live_snapshot::thaw must propagate resolve's error for the current pid")
+    if not re.fullmatch(r"let snap = snaps\.get\(&id\)\.ok_or\(-ENOENT\)\?;\s*"
+                        r"let cur_epoch = SCOPE\.lock\(\)\.epoch;\s*"
+                        r"if !crate::snap_scope::may_resolve\(snap\.owner, snap\.epoch, caller, cur_epoch\) \{\s*"
+                        r"return Err\(-EPERM\);\s*\}\s*Ok\(snap\)", _fn_body(ls, "resolve")):
+        raise Fail("live_snapshot::resolve must check owner and session of the looked-up snapshot")
+    args = {"owner": "owner", "caller": "caller", "epoch": "epoch", "cur_epoch": "current"}
+    L.append("/-- Live resolver's production authorization predicate. -/")
+    L.append("def liveMayResolve (owner caller : Nat) (epoch current : UInt64) : Bool :=\n  "
+             + rust_expr_to_lean(_fn_body(k("snap_scope.rs"), "may_resolve"), args))
+    L.append("")
+    L.append("/-- The composed single-session machine specializes the gate to matching epochs. -/")
+    L.append("def liveThawDeny (owner caller : Nat) : Bool := !liveMayResolve owner caller 0 0")
     L.append("")
     m = re.findall(r"child\.mono_lag = crate::clock::thaw_mono_lag\(([^;]*)\);", tb)
     if len(m) != 1:

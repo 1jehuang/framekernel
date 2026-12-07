@@ -30,9 +30,12 @@ def guestMono (host_ns mono_lag : UInt64) : UInt64 :=
 def thawMonoLag (src_lag frozen_ns now_ns : UInt64) : UInt64 :=
   (src_lag + (now_ns - frozen_ns))
 
-/-- `live_snapshot::thaw` owner gate condition (extracted): `true` = EPERM. -/
-def liveThawDeny (owner caller : Nat) : Bool :=
-  (owner != caller)
+/-- Live resolver's production authorization predicate. -/
+def liveMayResolve (owner caller : Nat) (epoch current : UInt64) : Bool :=
+  ((owner == caller) && (epoch == current))
+
+/-- The composed single-session machine specializes the gate to matching epochs. -/
+def liveThawDeny (owner caller : Nat) : Bool := !liveMayResolve owner caller 0 0
 
 /-- `live_snapshot::thaw`: each clone's `mono_lag` (extracted call). -/
 def liveThawLag (src_lag frozen now : UInt64) : UInt64 :=
