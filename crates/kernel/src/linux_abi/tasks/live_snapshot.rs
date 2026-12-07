@@ -164,7 +164,8 @@ fn resolve(
     Ok(snap)
 }
 /// Thawed filesystem namespace ids (0 is the session's own).
-static NEXT_NS: AtomicU64 = AtomicU64::new(1);
+mod namespace;
+static NAMESPACE_IDS: namespace::NamespaceIds = namespace::NamespaceIds::new();
 
 /// Session teardown: free every live snapshot and restart the id spaces.
 /// Owners are session pids, and pids restart each session (`pid_space`),
@@ -182,7 +183,7 @@ pub(in crate::linux_abi) fn end_session() {
         let _ = paging::destroy_user_pml4(snap.pml4);
     }
     SCOPE.lock().end_session();
-    NEXT_NS.store(1, Ordering::Relaxed);
+    NAMESPACE_IDS.reset();
 }
 /// `[acct]` timings: last freeze / thaw cost in ns.
 static LAST_FREEZE_NS: AtomicU64 = AtomicU64::new(0);
@@ -448,6 +449,9 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         Ok(s) => s,
         Err(e) => return SyscallAction::Return(e),
     };
+    let Some(ns) = NAMESPACE_IDS.allocate() else {
+        return SyscallAction::Return(-EAGAIN);
+    };
     let tp = now_ns();
     // pids.max: the whole thawed tree (members and frozen zombies) is
     // charged up front, all or nothing; a failed clone refunds it.
@@ -502,7 +506,6 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     let frozen_for = thaw_now.saturating_sub(snap.frozen_mono_ns);
     // Its own filesystem namespace, starting at the frozen files (O(1)),
     // shared by the whole thawed tree.
-    let ns = NEXT_NS.fetch_add(1, Ordering::Relaxed);
     let vfs = cur.vfs.fork_from(&snap.vfs);
     let srcs = core::iter::once((&snap.proc, snap.regs, usize::MAX))
         .chain(snap.members.iter().map(|m| (&m.proc, m.regs, m.parent)));
