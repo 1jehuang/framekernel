@@ -57,6 +57,10 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/vfs_errno.rs|crates/kernel/src/vfs_errno.rs|return Ok(RenameAct::Noop); // rename same inode|return Ok(RenameAct::Move); // rename same inode|rename changes two names of the same inode"
+  "crates/kernel/verus/vfs_errno.rs|crates/kernel/src/vfs_errno.rs|return Err(Fail::Exist); // link dst|return Err(Fail::Perm); // link dst|link to existing destination reports the wrong errno"
+  "crates/kernel/verus/vfs_errno.rs|crates/kernel/src/vfs_errno.rs|Kind::Dir => Err(Fail::IsDir),    // unlink dir|Kind::Dir => Ok(()), // unlink dir|unlink decision accepts a directory"
+  "crates/kernel/verus/vfs_errno.rs|crates/kernel/src/vfs_errno.rs|Kind::Dir if nonempty => Err(Fail::NotEmpty), // rmdir nonempty|Kind::Dir if nonempty => Ok(()), // rmdir nonempty|rmdir decision accepts a nonempty directory"
   "crates/hal/verus/spinlock_plan.rs|crates/hal/src/spinlock_plan.rs|pub const ACQUIRE_NEW: bool = true;|pub const ACQUIRE_NEW: bool = false;|successful lock acquisition leaves the word available to a second holder"
   "crates/hal/verus/spinlock_plan.rs|crates/hal/src/spinlock_plan.rs|pub const INIT_VALUE: bool = false;|pub const INIT_VALUE: bool = true;|fresh spinlock appears held before any guard exists"
   "crates/kernel/verus/fd_scan.rs|crates/kernel/src/fd_scan.rs|if inspect(slots, i, &mut examined) {|let _ = inspect(slots, i, &mut examined); if inspect(slots, i, &mut examined) {|duplicate FD slot inspection violates exact scan cost"
