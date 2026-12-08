@@ -21,7 +21,9 @@
  * and exit 9; the root must see the child's writes. The live tree must not
  * see a thawed tree's writes.
  */
+#include <arpa/inet.h>
 #include <errno.h>
+#include <sys/socket.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -173,6 +175,30 @@ static int workspace_file(const char *path, const unsigned char *want, size_t le
     return close(fd) == 0 && ok;
 }
 
+/* The importer (or live source) keeps this port occupied throughout thaw.
+ * The restored tree must be able to bind the same port without SO_REUSE*,
+ * and its datagram must never reach the source's queue. */
+static struct sockaddr_in loop_addr(void) {
+    return (struct sockaddr_in){ .sin_family = AF_INET, .sin_port = htons(22869),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+}
+static int hold_port(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in addr = loop_addr();
+    if (fd >= 0 && bind(fd, (struct sockaddr *)&addr, sizeof addr) == 0) return fd;
+    if (fd >= 0) close(fd);
+    return -1;
+}
+static int restored_loopback(void) {
+    struct sockaddr_in addr = loop_addr();
+    int fd = hold_port();
+    char byte = 0;
+    if (fd < 0) return 0;
+    int ok = sendto(fd, "R", 1, 0, (struct sockaddr *)&addr, sizeof addr) == 1 &&
+        recv(fd, &byte, 1, 0) == 1 && byte == 'R';
+    return close(fd) == 0 && ok;
+}
+
 static int clone_body(void) {
     long long m = ns(CLOCK_MONOTONIC), r = ns(CLOCK_REALTIME);
     struct timespec raw;
@@ -183,6 +209,7 @@ static int clone_body(void) {
         fprintf(stderr, "xboot: named workspace bytes missing after thaw\n");
         _exit(98);
     }
+    if (!restored_loopback()) { perror("xboot: restored loopback"); _exit(97); }
     int bad = canary != 0x5eedf00dUL;
     /* thaw resumes the frozen view: a little later, never the new uptime */
     bad |= (m < frozen_mono || m > frozen_mono + 2000000000LL) << 1;
@@ -232,11 +259,17 @@ static int export_stage(int sc) {
     CHECK(pwrite(orphan_fd, "LIVE", 4, 0) == 4);
     int st;
     fprintf(stderr, "xboot: thawing snapshot\n");
+    int held = hold_port();
+    CHECK(held >= 0);
     long c = syscall(SYS_ioctl, sc, RK_THAW, id);
     fprintf(stderr, "xboot: thaw returned %ld\n", c);
     CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st));
     if (WEXITSTATUS(st) != 42) fprintf(stderr, "local clone exit %d\n", WEXITSTATUS(st));
     CHECK(WEXITSTATUS(st) == 42);
+    char stray;
+    CHECK(recv(held, &stray, 1, 0) == -1 && errno == EAGAIN);
+    CHECK(close(held) == 0);
+    fprintf(stderr, "xboot: live and restored loopback queues stayed separate\n");
     char four[4];
     CHECK(pread(orphan_fd, four, 4, 0) == 4 && memcmp(four, "LIVE", 4) == 0);
     /* The thawed tree's shared writes stay in the thawed tree. */
@@ -290,11 +323,17 @@ static int import_stage(int sc, int fd) {
     CHECK(id > 0);
     int st;
     fprintf(stderr, "xboot: thawing snapshot\n");
+    int held = hold_port();
+    CHECK(held >= 0);
     long c = syscall(SYS_ioctl, sc, RK_THAW, id);
     fprintf(stderr, "xboot: thaw returned %ld\n", c);
     CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st));
     if (WEXITSTATUS(st) != 42) fprintf(stderr, "xboot clone exit %d\n", WEXITSTATUS(st));
     CHECK(WEXITSTATUS(st) == 42);
+    char stray;
+    CHECK(recv(held, &stray, 1, 0) == -1 && errno == EAGAIN);
+    CHECK(close(held) == 0);
+    fprintf(stderr, "xboot: live and restored loopback queues stayed separate\n");
     CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0);
     printf("XBOOT-THAWED\n");
     return 0;

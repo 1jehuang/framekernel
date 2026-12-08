@@ -58,8 +58,11 @@ Linux host. Adds:
     on every port before routing. Connected writes use the selected peer.
     Trusted boot probes use a separate kernel network path before NIC handoff.
     Since `7f17f84`, tenants cannot bind the host NIC address or use that
-    address as a local loopback alias. Loopback and port reservations are
-    still shared, and other routable unicast destinations can use the external NIC. This is not tenant-to-tenant isolation, a control-plane
+    address as a local loopback alias. At `3df2f18`, independent execution
+    roots and restored trees have separate AF_INET loopback queues and port
+    reservations. Ordinary children share the parent namespace. The external
+    NIC, its egress port space, and network wakeups remain shared; other
+    routable unicast destinations can still use the NIC. This is not tenant-to-tenant isolation, a control-plane
     allowlist, or protection against a reachable proxy. IPv6 sockets are not
     supported and would need an equivalent policy before enablement.
 11. Per-tenant limits enforced and tested under abuse: memory, CPU share,
