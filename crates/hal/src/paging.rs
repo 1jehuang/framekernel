@@ -2142,7 +2142,7 @@ impl FlushAck {
 
 static STALE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Totally ordered ticket. A leaf takes one *after* its clear; a flush
+/// Monotone ticket. A leaf takes one *after* its clear; a flush
 /// takes one *before* it starts, so `leaf.seq < ack.seq` implies the clear
 /// happened before the flush began.
 #[cfg_attr(
@@ -2150,7 +2150,32 @@ static STALE_SEQ: AtomicU64 = AtomicU64::new(1);
     allow(dead_code)
 )]
 fn stale_tick() -> u64 {
-    STALE_SEQ.fetch_add(1, Ordering::SeqCst)
+    stale_tick_from(&STALE_SEQ)
+}
+
+fn stale_tick_from(seq: &AtomicU64) -> u64 {
+    // Return the old value at the atomic update's linearization point.
+    // At exhaustion all subsequent tickets are MAX: the strict retirement
+    // comparison refuses those leaves even if an earlier ACK is retained.
+    match seq.try_update(
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+        crate::tlb_ack::next_generation,
+    ) {
+        Ok(ticket) | Err(ticket) => ticket,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stale_tickets_cannot_retire_post_exhaustion_leaves() {
+    let seq = AtomicU64::new(u64::MAX - 1);
+    let leaf = stale_tick_from(&seq);
+    let ack = stale_tick_from(&seq);
+    assert!(may_retire(leaf, 1, ack, 1, true));
+    let later_leaf = stale_tick_from(&seq);
+    assert!(!may_retire(later_leaf, 1, ack, 1, true));
+    assert!(!may_retire(later_leaf, 1, stale_tick_from(&seq), 1, true));
 }
 
 /// The retire rule (Kani `stale_leaf_never_reclaimed_early`, Verus `tlb_retire`).
@@ -2193,7 +2218,7 @@ pub fn flush_stale(root: u64) -> FlushAck {
     {
         FlushAck {
             root,
-            seq: STALE_SEQ.fetch_add(1, Ordering::SeqCst),
+            seq: stale_tick(),
             ok: false,
         }
     }
