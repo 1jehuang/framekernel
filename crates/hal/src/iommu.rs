@@ -725,15 +725,7 @@ mod hw {
         dom: Domain,
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Phase {
-        Uninit,
-        Absent,
-        Active,
-        /// The host advertises DMA remapping but it could not be brought up.
-        /// Fail closed: no device may be given bus mastering.
-        Failed,
-    }
+    use plan::Phase;
 
     /// Build-time switch. Default (unset, or any value but `0`): fail closed,
     /// a host without any DMAR/IVRS table is refused bus mastering. The only
@@ -1617,7 +1609,7 @@ mod hw {
 
     pub(super) fn map(dev: &PciDevice, frame: u64, write: bool) -> Result<(), &'static str> {
         let mut st = STATE.lock();
-        match plan::dma_gate(st.phase == Phase::Active, st.phase == Phase::Failed) {
+        match plan::translation_gate(st.phase, REQUIRE_IOMMU) {
             None => return Err("IOMMU: fail-closed"),
             Some(false) => return Ok(()),
             Some(true) => {}
@@ -1651,20 +1643,15 @@ mod hw {
     /// and the context/IOTLB invalidation completed.
     pub(super) fn unmap(dev: &PciDevice, frame: u64) -> bool {
         let mut st = STATE.lock();
-        if st.phase != Phase::Active {
-            return true;
-        }
-        let Some(a) = find(&st, source_id(dev.bus, dev.dev, dev.func)) else {
-            return false;
-        };
-        // Order: clear PTE, invalidate + wait for completion, only then drop
-        // ownership. A failed invalidation keeps the ledger grant so the
-        // frame can never be granted elsewhere while a stale IOTLB entry lives.
-        // (proved on `IommuSpace::revoke_after`).
-        let st = &mut *st;
-        let (kind, units, amd) = (st.kind, st.units, st.amd);
-        st.space.revoke_after(&a.dom, frame, |_| {
-            flush_with(kind, &units, &amd, &a).is_ok()
+        plan::revoke_if_ready(st.phase, REQUIRE_IOMMU, || {
+            let Some(a) = find(&st, source_id(dev.bus, dev.dev, dev.func)) else {
+                return false;
+            };
+            let st = &mut *st;
+            let (kind, units, amd) = (st.kind, st.units, st.amd);
+            st.space.revoke_after(&a.dom, frame, |_| {
+                flush_with(kind, &units, &amd, &a).is_ok()
+            })
         })
     }
 
@@ -2736,7 +2723,7 @@ mod proofs {
             plan::AttachEnd::Poison => assert!(!a),
             plan::AttachEnd::Attached => unreachable!(),
         }
-        assert!(plan::dma_gate(c, true).is_none());
+        assert!(plan::translation_gate(plan::Phase::Failed, c).is_none());
         assert!(admit(c, true, b).is_err());
     }
 

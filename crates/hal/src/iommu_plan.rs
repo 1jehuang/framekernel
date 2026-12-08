@@ -7,7 +7,7 @@
 //! production table/DTE writers. Proved:
 //! - [`admit_plan`]: untranslated bus mastering only with no IOMMU, no init
 //!   failure and an explicit opt-out; a failed init is never admitted;
-//! - [`dma_gate`]: a `Failed` IOMMU refuses every DMA map (no-DMA mode);
+//! - [`translation_gate`]: failed and uninitialized IOMMUs refuse maps and revocations;
 //! - [`map_flush_end`] / [`attach_end`]: after a failed invalidation the
 //!   shell may release grants only if a rollback invalidation completed;
 //!   otherwise the IOMMU must enter `Failed`;
@@ -100,6 +100,66 @@ pub const fn dma_gate(active: bool, failed: bool) -> Option<bool> {
         None
     } else {
         Some(active)
+    }
+}
+
+/// Hardware state protected by the IOMMU state lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum Phase {
+    Uninit,
+    Absent,
+    Active,
+    Failed,
+}
+
+/// Only a known-absent IOMMU in explicit development mode permits a
+/// caller-quiesced device to retire a mapping without an invalidation.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    (r == Some(true)) == (phase == Phase::Active),
+    (r == Some(false)) == (phase == Phase::Absent && !require),
+    r.is_none() == (phase == Phase::Uninit || phase == Phase::Failed || (phase == Phase::Absent && require)),
+))]
+pub(crate) const fn translation_gate(phase: Phase, require: bool) -> Option<bool> {
+    match phase {
+        Phase::Active => Some(true),
+        Phase::Absent if !require => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(any(test, target_os = "uefi", target_os = "none"))]
+pub(crate) fn revoke_if_ready(
+    phase: Phase,
+    require: bool,
+    invalidate: impl FnOnce() -> bool,
+) -> bool {
+    match translation_gate(phase, require) {
+        None => false,
+        Some(false) => true,
+        Some(true) => invalidate(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn revoke_never_certifies_unknown_device_state() {
+    for phase in [Phase::Uninit, Phase::Absent, Phase::Active, Phase::Failed] {
+        for require in [false, true] {
+            for completed in [false, true] {
+                let mut ran = false;
+                let retired = revoke_if_ready(phase, require, || {
+                    ran = true;
+                    completed
+                });
+                assert_eq!(ran, phase == Phase::Active);
+                assert_eq!(
+                    retired,
+                    (phase == Phase::Active && completed) || (phase == Phase::Absent && !require)
+                );
+            }
+        }
     }
 }
 
