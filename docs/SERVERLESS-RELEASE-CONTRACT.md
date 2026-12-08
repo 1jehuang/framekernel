@@ -1,0 +1,33 @@
+# Shared-metal serverless release candidate contract
+
+Engineering acceptance targets, not measured results, a customer SLA, or authorization to deploy. Pin this file's revision before collecting candidate or baseline measurements. If a target changes, preserve the failed run and measure again. The release owner and independent security reviewer must explicitly accept the exclusions before opening untrusted admission.
+
+## What the tenant controls
+
+Two mutually distrustful tenants can run arbitrary native x86-64 Ring 3 code concurrently. Either can choose syscall arguments, addresses, file contents, network input, scheduling pressure, and the timing of fork, cancellation and snapshot requests. They need not use the Jcode client. Treat uploaded images, descriptors, manifests and restored bytes as untrusted. Include retries, partial failures, delayed CPU acknowledgements and device completions, host loss, and an overlapping well-behaved peer.
+
+Protect the peer's bytes, handles, workspace, snapshots, credentials, quota, billing and ability to make progress. A timed-out device is not a stopped device. When quiescence cannot be established, deny admission or retain frames and drain the host; do not transfer them. Bound retained resources or stop accepting work on the affected host. An allowed network endpoint is not automatically a safe proxy. Control-plane keys never enter the worker's address space, mounts, images, or logs.
+
+## Boundary and exclusions
+
+Scope: one Jcode exec-worker per environment; six routed tools (`bash`, `read`, `write`, `edit`, `apply_patch`, `agentgrep`); concurrent calls, cancellation, shell hooks, stdio MCPs, CLI subprocesses and scoped IPv4 egress. Include the start/status/stop/destroy and snapshot APIs, tenant authorization and off-host recovery. Unsupported ABIs, network families and snapshot object types must reject without publishing partial state. This is not a claim of Linux compatibility beyond the exercised and specified surface.
+
+Assume the specified CPU, IOMMU and device operations honor their documented completion semantics, the compiler implements the proved source semantics, and trusted firmware, host operator and control plane are not malicious. Inventory each assumption against its implementation and pinned artifact. Physical attacks and a compromised control plane are outside this contract. Architectural disclosure, cross-tenant SMT execution and missing required switch barriers are **not** exclusions. Residual timing/cache channels are not claimed eliminated: document exposure and mitigation, obtain review, or keep the affected tenants on separate hosts. No opt-out IOMMU build qualifies.
+
+## Candidate thresholds to test
+
+| Observable | Engineering gate |
+|---|---|
+| Cold kernel boot, UEFI handoff to worker-ready marker | p50 ≤ 100 ms, p99 ≤ 250 ms; report provisioning and runtime-to-first-result separately |
+| Local freeze and local thaw of an idle worker with a 1 GiB unchanged workspace | Each p99 ≤ 25 ms; include foreground reclamation, exclude off-host serialization only if reported separately |
+| Warm worker tool RTT, runtime dispatch to complete result | For each of six fixed tool fixtures, p50 and p99 ≤ 1.10× matched microVM baseline; report absolute latency as well |
+| Idle execution memory | Incremental **resident private** RAM ≤ 1 MiB per frozen tenant over 1,024 tenants; separately report total host delta, shared cache, kernel metadata and durable storage |
+| Peer progress | With one quota-saturating tenant, a second tenant's fixed read-tool p99 ≤ 2× its isolated p99; no lost results or missed cancellations |
+| Cancellation | p99 ≤ 2 s from accepted cancellation to reaped target group; zero live descendants at success; overlapping peer result preserved |
+| Durability | Zero missing acknowledged commits, zero cross-tenant restores; after host loss a 1 GiB committed fixture is restored byte-identically and answers a read within 120 s of replacement-host readiness |
+
+Use identical Nitro host type, core count, tool binaries, payloads and storage configuration for candidate and baseline. Record clean source revision, image digest, boot flags, sample count, seed, host type and raw samples including timeouts. Test concurrency 1 and 16 for tool RTT; use at least 1,000 samples per tool per arm and 100 independent observations per boot/freeze/thaw or cancel percentile. Use nearest-rank percentiles; never discard failures as outliers. Exercise at least two physical hosts for recovery. A missing comparison, failed correctness check or unmeasured threshold is **not a pass**. No paid run is implied by this document.
+
+## Release decision
+
+The thresholds are additional to, not substitutes for, every applicable row of `SERVERLESS-VERIFICATION-TODO.md`. Only the release owner may authorize progression from operator-only to trusted allowlist to mutually untrusted tenants. Keep same-candidate proof, QEMU, Nitro and independent review receipts together. Rehearse admission shutdown, drain, restore and microVM fallback before promotion.

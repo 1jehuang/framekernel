@@ -7,6 +7,8 @@ The following results narrow specific obligations. They are not all from the sam
 
 Immediate work, before closing the broader gates below:
 
+Candidate engineering thresholds, adversary capabilities, trusted assumptions and exclusion-signoff rules are in [the release contract](SERVERLESS-RELEASE-CONTRACT.md). No benchmark pass or operator approval is implied.
+
 - [ ] **Declare release scope:** Freeze the supported worker/ABI surface, adversaries, trusted components, residual hardware channels and numeric latency, footprint, concurrency and recovery thresholds. Record who accepts each exclusion and test thresholds on the release candidate, not retrospectively.
 - [ ] **NVMe retirement:** `NvmeController::drop` now retains all controller frames if disable polling times out, and initialization refuses to replace queues on timeout. Inject stuck-ready and delayed-completion faults through driver teardown, check actual allocator and pin counts, cover partially constructed queues, and bound or quarantine repeated failures. A status read in a unit test is not evidence that physical DMA has drained.
 - [ ] **ENA retirement:** `Ena` intentionally retains its DMA frames. Before permitting reclamation, stop submissions, account for posted RX and outstanding TX/admin operations, establish reset or drain completion, invalidate device translations, then release pins. Exercise timeout, partial init and retry without either reusing reachable memory or allowing unbounded tenant-triggered retention. Verify the hardware premises on Nitro.
