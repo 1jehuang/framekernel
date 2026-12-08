@@ -400,6 +400,7 @@ mod kani_fdtable {
         match kani::any::<u8>() % 4 {
             0 => {
                 let r = t.install(fd, v);
+                assert_eq!(t.free_lo, hint);
                 if r.is_err() {
                     assert_eq!(occupied(&t), occ0);
                 }
@@ -408,14 +409,17 @@ mod kani_fdtable {
                 let r = t.alloc(v);
                 if let Ok(fd) = r {
                     assert_eq!(Some(fd), lowest);
+                    assert_eq!(t.free_lo, fd + 1);
                 }
                 if let Err((_, full)) = r {
                     assert_eq!(occupied(&t), occ0);
                     assert_eq!(full, occ0 == N as u64);
+                    assert_eq!(t.free_lo, if full { N } else { hint });
                 }
             }
             2 => {
-                let _ = t.take(fd);
+                let removed = t.take(fd).is_some();
+                assert_eq!(t.free_lo, if removed { hint.min(fd) } else { hint });
             }
             _ => {
                 if let Some(e) = t.entry_mut(fd) {
@@ -443,7 +447,8 @@ mod kani_fdtable {
         let base: u64 = kani::any();
         kani::assume(base <= 6);
         L.add_forced(base);
-        let t = FdTable::from_slots_forced(any_slots(), &L);
+        let mut t = FdTable::from_slots_forced(any_slots(), &L);
+        t.free_lo = t.iter().position(Option::is_none).unwrap_or(N);
         let mut ce: [bool; N] = kani::any();
         let ce0 = ce;
         let exec: bool = kani::any();
@@ -452,6 +457,8 @@ mod kani_fdtable {
         let mut kept = 0u64;
         match t.try_inherit(&mut ce, exec, force, |_| kept += 1) {
             Ok(c) => {
+                // CLOEXEC can create a hole below the parent's scan hint.
+                assert_eq!(c.free_lo, 0);
                 assert_eq!(c.charged(), occupied(&c));
                 assert_eq!(L.used(), before + c.charged());
                 assert_eq!(kept, c.charged());
