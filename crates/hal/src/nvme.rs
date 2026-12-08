@@ -63,6 +63,34 @@ pub use plan::{
 /// Completion entries rejected as stray (wrong CID or SQ id).
 pub static NVME_STRAY_CQES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+#[cfg(any(test, target_os = "uefi", target_os = "none"))]
+fn wait_disabled(limit: u32, mut status: impl FnMut() -> u32) -> bool {
+    for _ in 0..limit {
+        if status() & 1 == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn reset_deadline_requires_an_observed_disabled_status() {
+    for limit in 0..5 {
+        for first_disabled in 0..6 {
+            let mut reads = 0;
+            let stopped = wait_disabled(limit, || {
+                let status = if reads == first_disabled { 0 } else { u32::MAX };
+                reads += 1;
+                status
+            });
+            assert_eq!(stopped, first_disabled < limit);
+            assert_eq!(reads, limit.min(first_disabled + 1));
+        }
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod driver {
     extern crate alloc;
@@ -285,15 +313,18 @@ mod driver {
         fn drop(&mut self) {
             // SAFETY: `bar0` is this controller's identity-mapped UC register
             // window (validated at init); CC is at 0x14 and CSTS at 0x1C.
-            unsafe {
+            let disabled = unsafe {
                 let cc = core::ptr::read_volatile((self.bar0 + 0x14) as *const u32);
                 core::ptr::write_volatile((self.bar0 + 0x14) as *mut u32, cc & !1);
-                for _ in 0..5_000_000u32 {
-                    if (core::ptr::read_volatile((self.bar0 + 0x1C) as *const u32) & 1) == 0 {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
+                super::wait_disabled(5_000_000, || {
+                    core::ptr::read_volatile((self.bar0 + 0x1C) as *const u32)
+                })
+            };
+            if !disabled {
+                // PhysFrame has no freeing destructor. Keep all frames and
+                // pins allocated rather than recycle a live controller queue.
+                crate::kprintln!("NVMe reset timeout: retaining controller DMA frames");
+                return;
             }
             let dev = self.dev;
             let z = || PhysFrame::placeholder();
@@ -349,11 +380,10 @@ mod driver {
                 if (cc & 1) != 0 {
                     core::ptr::write_volatile((bar0 + 0x14) as *mut u32, cc & !1);
                 }
-                for _ in 0..5_000_000u32 {
-                    if (core::ptr::read_volatile((bar0 + 0x1C) as *const u32) & 1) == 0 {
-                        break;
-                    }
-                    core::hint::spin_loop();
+                if !super::wait_disabled(5_000_000, || {
+                    core::ptr::read_volatile((bar0 + 0x1C) as *const u32)
+                }) {
+                    return Err("NVMe controller did not disable before queue setup");
                 }
                 dstrd
             };
