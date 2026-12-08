@@ -53,6 +53,32 @@ pub enum Kind {
     Dgram,
 }
 
+/// Immutable destination grants. The default permits only local routes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EgressPolicy {
+    unrestricted: bool,
+    endpoints: BTreeSet<(i32, [u8; 4], u16)>,
+}
+
+impl EgressPolicy {
+    /// Exact (Linux IP protocol number, IPv4 octets, host-order port) grants.
+    pub fn only(grants: impl IntoIterator<Item = (i32, [u8; 4], u16)>) -> Self {
+        Self {
+            unrestricted: false,
+            endpoints: grants.into_iter().collect(),
+        }
+    }
+
+    fn permits(&self, kind: Kind, ep: IpEndpoint) -> bool {
+        let IpAddress::Ipv4(ip) = ep.addr;
+        let proto = match kind {
+            Kind::Stream => 6,
+            Kind::Dgram => 17,
+        };
+        self.unrestricted || self.endpoints.contains(&(proto, ip.octets(), ep.port))
+    }
+}
+
 /// Port reservations for one protocol.
 #[derive(Clone, Copy, Debug)]
 struct PortUse {
@@ -108,6 +134,7 @@ pub const POLLRDHUP: u16 = 0x2000;
 
 /// The network stack: interface, loopback device and every socket.
 pub struct Stack {
+    policy: EgressPolicy,
     iface: Interface,
     dev: Loopback,
     set: SocketSet<'static>,
@@ -205,7 +232,18 @@ impl Sock {
 }
 
 impl Stack {
+    /// Unrestricted external unicast for trusted transport harnesses.
     pub fn new(now_ms: u64) -> Self {
+        Self::with_policy(
+            now_ms,
+            EgressPolicy {
+                unrestricted: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn with_policy(now_ms: u64, policy: EgressPolicy) -> Self {
         let mut dev = Loopback::new(Medium::Ip);
         let mut iface = Interface::new(
             Config::new(HardwareAddress::Ip),
@@ -216,6 +254,7 @@ impl Stack {
             let _ = a.push(IpCidr::new(IpAddress::Ipv4(loopback_ip()), 8));
         });
         Self {
+            policy,
             iface,
             dev,
             set: SocketSet::new(Vec::new()),
@@ -377,7 +416,7 @@ impl Stack {
     /// Route a destination: `0.0.0.0` means this host (Linux), 127.0.0.1 is
     /// loopback. Permitted nonlocal unicast uses the attached external NIC.
     /// Returns the destination and whether it is external.
-    fn route(&self, ep: IpEndpoint) -> Result<(IpEndpoint, bool), i64> {
+    fn route(&self, kind: Kind, ep: IpEndpoint) -> Result<(IpEndpoint, bool), i64> {
         let IpAddress::Ipv4(ip) = ep.addr;
         use crate::tenant_route::{Route, classify};
         let host = self
@@ -393,6 +432,7 @@ impl Stack {
                 IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), ep.port),
                 false,
             )),
+            Route::External if !self.policy.permits(kind, ep) => Err(EACCES),
             Route::External => Ok((ep, true)),
             Route::Denied => Err(EACCES),
             Route::Unreachable => Err(ENETUNREACH),
@@ -659,7 +699,7 @@ impl Stack {
     /// `connect(2)`. Blocking callers retry on `-EAGAIN`.
     pub fn connect(&mut self, s: &mut Sock, ep: IpEndpoint) -> Result<(), i64> {
         if s.kind == Kind::Dgram {
-            let (dst, ext) = self.route(ep)?;
+            let (dst, ext) = self.route(s.kind, ep)?;
             self.udp_open(s, Some(ext))?;
             s.peer = Some(dst);
             return Ok(());
@@ -694,7 +734,7 @@ impl Stack {
                 };
             }
         }
-        let (dst, ext) = self.route(ep)?;
+        let (dst, ext) = self.route(s.kind, ep)?;
         if s.local.is_some() && s.ext != ext {
             // A reserved port belongs to its original interface.
             return Err(ENETUNREACH);
@@ -752,10 +792,7 @@ impl Stack {
         }
         match s.kind {
             Kind::Dgram => {
-                let (dst, ext) = match dst {
-                    Some(d) => self.route(d)?,
-                    None => (s.peer.ok_or(EDESTADDRREQ)?, s.ext),
-                };
+                let (dst, ext) = self.route(s.kind, dst.or(s.peer).ok_or(EDESTADDRREQ)?)?;
                 if data.len() > UDP_MAX {
                     return Err(EMSGSIZE);
                 }
@@ -776,6 +813,11 @@ impl Stack {
                         EPIPE
                     });
                 };
+                if s.ext {
+                    if let Some(peer) = self.sref(true).get::<tcp::Socket>(h).remote_endpoint() {
+                        self.route(Kind::Stream, peer)?;
+                    }
+                }
                 self.pump();
                 let t = self.smut(s.ext).get_mut::<tcp::Socket>(h);
                 match t.state() {
@@ -1316,12 +1358,61 @@ mod tests {
     }
 
     #[test]
+    fn exact_grants_stay_with_namespace_during_nic_loan() {
+        use crate::smol_net::{FrameNic, Ipv4Config};
+        let addr = [10, 0, 2, 2];
+        let ep = IpEndpoint::new(IpAddress::Ipv4(addr.into()), 53);
+        let imds = [169, 254, 169, 254];
+        let mut owner = Stack::new(0);
+        owner.attach_ext(
+            ExtNic::Frames(FrameNic::new()),
+            [2, 0, 0, 0, 0, 1],
+            Ipv4Config {
+                addr: [10, 0, 2, 15],
+                prefix: 24,
+                gateway: addr,
+            },
+        );
+        let mut denied = Stack::with_policy(0, EgressPolicy::default());
+        let mut allowed =
+            Stack::with_policy(0, EgressPolicy::only([(17, addr, 53), (17, imds, 80)]));
+        owner.with_loopback(&mut denied, |st| {
+            assert_eq!(
+                st.send(&mut Sock::new(Kind::Dgram), b"x", Some(ep)),
+                Err(EACCES)
+            );
+            connect_pair(st, 7000);
+            assert!(st.ext_frames().pop_tx().is_none());
+        });
+        owner.with_loopback(&mut allowed, |st| {
+            let mut u = Sock::new(Kind::Dgram);
+            assert_eq!(st.connect(&mut Sock::new(Kind::Stream), ep), Err(EACCES));
+            for forbidden in [
+                IpEndpoint::new(ep.addr, 54),
+                IpEndpoint::new(IpAddress::v4(10, 0, 2, 3), 53),
+                IpEndpoint::new(IpAddress::Ipv4(imds.into()), 80),
+            ] {
+                assert_eq!(st.connect(&mut u, forbidden), Err(EACCES));
+                assert_eq!(st.send(&mut u, b"x", Some(forbidden)), Err(EACCES));
+            }
+            assert!(u.local.is_none());
+            assert!(st.ext_frames().pop_tx().is_none());
+            st.connect(&mut u, ep).unwrap();
+            assert_eq!(
+                st.send(&mut u, b"x", Some(IpEndpoint::new(ep.addr, 54))),
+                Err(EACCES)
+            );
+            assert_eq!(st.send(&mut u, b"x", None), Ok(1));
+        });
+    }
+
+    #[test]
     fn metadata_denial_precedes_local_address_rewrite() {
         use crate::smol_net::{FrameNic, Ipv4Config};
         let mut st = Stack::new(0);
         let addr = [169, 254, 169, 254];
         let ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(addr)), 443);
-        assert_eq!(st.route(ep), Err(EACCES));
+        assert_eq!(st.route(Kind::Stream, ep), Err(EACCES));
         st.attach_ext(
             ExtNic::Frames(FrameNic::new()),
             [2, 0, 0, 0, 0, 1],
@@ -1331,9 +1422,9 @@ mod tests {
                 gateway: [169, 254, 0, 1],
             },
         );
-        assert_eq!(st.route(ep), Err(EACCES));
+        assert_eq!(st.route(Kind::Stream, ep), Err(EACCES));
         let ordinary = IpEndpoint::new(IpAddress::v4(192, 0, 2, 10), 443);
-        assert_eq!(st.route(ordinary), Ok((ordinary, true)));
+        assert_eq!(st.route(Kind::Stream, ordinary), Ok((ordinary, true)));
         assert!(st.ext_frames().pop_tx().is_none());
     }
 
@@ -1358,7 +1449,7 @@ mod tests {
             );
             let dst = IpEndpoint::new(IpAddress::v4(10, 0, 2, last), 5432);
             if !blocked {
-                assert_eq!(st.route(dst), Ok((dst, true)));
+                assert_eq!(st.route(Kind::Stream, dst), Ok((dst, true)));
                 continue;
             }
             let mut udp = Sock::new(Kind::Dgram);
@@ -1406,7 +1497,7 @@ mod tests {
     #[test]
     fn external_tcp_through_attached_nic() {
         use crate::smol_net::{FrameNic, Ipv4Config};
-        let mut st = Stack::new(0);
+        let mut st = Stack::with_policy(0, EgressPolicy::only([(6, [10, 0, 2, 2], 18080)]));
         assert_eq!(
             st.connect(
                 &mut Sock::new(Kind::Stream),
