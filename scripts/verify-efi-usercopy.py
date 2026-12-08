@@ -70,6 +70,8 @@ def main(efi, pdb):
         else:
             copy_targets.add(int(vma, 16) + addr)
             proof += f'\nexample : UsercopyAsm.decode {code} = some UsercopyAsm.steps := rfl\n'
+            proof += (f'example (ax pc : UInt64) (rest : List UInt64) : UsercopyAsm.successReturn {code} ax (pc :: rest) = '
+                      'some (0, pc, rest) := by simp [UsercopyAsm.successReturn]\n')
     text = image[int(offset, 16):int(offset, 16)+int(size, 16)]
     dis = output('objdump', '-wd', '-M', 'intel', '-j', '.text', efi)
     flags, seen, count = set(), set(), 0

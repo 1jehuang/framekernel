@@ -29,6 +29,20 @@ theorem copyPrefix (m : Mem) (src dst n : Nat)
       · rw [ite_eq_left inside, ite_eq_left (by omega)]
       · rw [ite_eq_right inside, ite_eq_right (by omega)]
 
+/-- A restart with RSI/RDI advanced by the completed count and RCX set
+    to the remaining count has exactly the uninterrupted memory effect.
+    This does not assume non-overlap, but memory must not change between
+    the two runs and the hardware must supply the stated register values. -/
+theorem restart (m : Mem) (src dst done left : Nat) :
+    steps (steps m src dst done) (src+done) (dst+done) left =
+      steps m src dst (done+left) := by
+  induction left with
+  | zero => rfl
+  | succ k ih =>
+    change steps (steps m src dst done) (src+done) (dst+done) (k+1) =
+      steps m src dst ((done+k)+1)
+    simp only [steps, ih, Nat.add_assoc]
+
 /-- Restricted byte decoder for the two audited naked sites, not a general
 x86 decoder. Both tails clear EAX and return on the non-fault path. -/
 def decode (code : List UInt8) : Option (Mem → Nat → Nat → Nat → Mem) :=
@@ -36,6 +50,18 @@ def decode (code : List UInt8) : Option (Mem → Nat → Nat → Nat → Mem) :=
   | [0xf3, 0xa4, 0x31, 0xc0, 0xc3]
   | [0xf3, 0xa4, 0xb8, 0, 0, 0, 0, 0xc3] => some steps
   | _ => none
+
+/-- Execute the success epilogue after a completed REP. RET pops the intact
+CALL frame. A 32-bit EAX write zero-extends to RAX in long mode. Model the
+immediate rather than treating the expected return value as an opcode. -/
+def successReturn (code : List UInt8) (rax : UInt64) (stack : List UInt64) :
+    Option (UInt64 × UInt64 × List UInt64) :=
+  match code, stack with
+  | [0xf3, 0xa4, 0x31, 0xc0, 0xc3], pc :: rest =>
+    some ((rax.toUInt32 ^^^ rax.toUInt32).toUInt64, pc, rest)
+  | [0xf3, 0xa4, 0xb8, a, b, c, d, 0xc3], pc :: rest =>
+    some (UInt64.ofNat (a.toNat + 256*b.toNat + 65536*c.toNat + 16777216*d.toNat), pc, rest)
+  | _, _ => none
 
 /-- Restricted MOV r64, sign-extended imm32 and near RET interpreter.
 The stack head is the intact, readable kernel CALL return address, not

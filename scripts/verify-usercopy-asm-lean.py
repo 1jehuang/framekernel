@@ -2,7 +2,8 @@
 """Check both linked usercopy sites against the Lean REP MOVSB memory theorem.
 Usage: python3 scripts/verify-usercopy-asm-lean.py UNSTRIPPED_KERNEL_ELF
 Trusted: binutils symbol boundaries, disassembly byte columns, and the restricted
-instruction interpretation; the theorem is about data memory, not RET/flags.
+instruction interpretation. REP data memory and the two possible return
+epilogues are checked separately. RFLAGS and exception dispatch are not proved.
 """
 import hashlib
 import os
@@ -53,10 +54,20 @@ def main(image):
                 proof += f'example : ¬ ({contract(mutant, "0", "[]")}) := by decide\n'
             continue
         proof += f'\nexample : UsercopyAsm.decode {code} = some UsercopyAsm.steps := rfl\n'
+        proof += (f'example (m : UsercopyAsm.Mem) (s d k r : Nat) : '
+                  f'∀ op ∈ (UsercopyAsm.decode {code}).toList, '
+                  'op (op m s d k) (s+k) (d+k) r = op m s d (k+r) := by '
+                  'simp [UsercopyAsm.decode, UsercopyAsm.restart]\n')
+        def success(raw, ax='ax', pc='pc', rest='rest'):
+            return (f'UsercopyAsm.successReturn {raw} {ax} ({pc} :: {rest}) = '
+                    f'some (0, {pc}, {rest})')
+        proof += (f'example (ax pc : UInt64) (rest : List UInt64) : {success(code)} '
+                  ':= by simp [UsercopyAsm.successReturn]\n')
         for i in range(len(code)):
             mutant = code.copy()
             mutant[i] ^= 1
             proof += f'example : UsercopyAsm.decode {mutant} = none := rfl\n'
+            proof += f'example : ¬ ({success(mutant, "42", "123", "[]")}) := by decide\n'
     check = subprocess.run(['lean', '-DwarningAsError=true', '--stdin'], cwd=LEAN,
                            env=ENV, input=proof, text=True, stdout=subprocess.PIPE)
     out = check.stdout
