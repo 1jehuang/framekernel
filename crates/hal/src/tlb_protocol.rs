@@ -270,3 +270,8 @@ impl GenCells<'_> {
         self.acked(cpu) < self.read()
     }
 }
+
+// Out-of-line because the proof records each externally observable write.
+#[cfg(kani)]
+#[path = "tlb_prune_scan_proof.rs"]
+mod prune_scan_proof;
