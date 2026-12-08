@@ -18,11 +18,11 @@ pub(crate) enum Route {
     (r == Route::Local) == (dst == 0 || dst == 0x7f000001),
     (r == Route::Denied) == (dst == 0xa9fea9fe ||
         (dst != 0 && !(0x7f000000 <= dst <= 0x7fffffff) && host == Some(dst))),
-    (r == Route::External) == (host.is_some() && host != Some(dst) &&
+    (r == Route::External) == (host.is_some() && host != Some(dst) && broadcast != Some(dst) &&
         dst != 0 && dst != 0xa9fea9fe && dst != u32::MAX &&
         !(0x7f000000 <= dst <= 0x7fffffff) && !(0xe0000000 <= dst <= 0xefffffff)),
 ))]
-pub(crate) fn classify(dst: u32, host: Option<u32>) -> Route {
+pub(crate) fn classify(dst: u32, host: Option<u32>, broadcast: Option<u32>) -> Route {
     if dst == 0xa9fea9fe {
         return Route::Denied;
     }
@@ -34,6 +34,7 @@ pub(crate) fn classify(dst: u32, host: Option<u32>) -> Route {
     }
     match host {
         Some(addr) if addr == dst => Route::Denied,
+        Some(_) if broadcast == Some(dst) => Route::Unreachable,
         Some(_) if dst != u32::MAX && (dst < 0xe0000000 || dst > 0xefffffff) => Route::External,
         _ => Route::Unreachable,
     }

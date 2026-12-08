@@ -139,6 +139,7 @@ struct Ext {
     nic: ExtNic,
     set: SocketSet<'static>,
     addr: Ipv4Address,
+    broadcast: Option<u32>,
     next_eph: u16,
     tcp_ports: BTreeSet<u16>,
     udp_ports: BTreeSet<u16>,
@@ -314,6 +315,9 @@ impl Stack {
             nic,
             set: SocketSet::new(Vec::new()),
             addr,
+            broadcast: smoltcp::wire::Ipv4Cidr::new(addr, cfg.prefix)
+                .broadcast()
+                .map(|ip| u32::from_be_bytes(ip.octets())),
             next_eph: *EPHEMERAL.start(),
             tcp_ports: BTreeSet::new(),
             udp_ports: BTreeSet::new(),
@@ -380,7 +384,11 @@ impl Stack {
             .ext
             .as_ref()
             .map(|e| u32::from_be_bytes(e.addr.octets()));
-        match classify(u32::from_be_bytes(ip.octets()), host) {
+        match classify(
+            u32::from_be_bytes(ip.octets()),
+            host,
+            self.ext.as_ref().and_then(|e| e.broadcast),
+        ) {
             Route::Local => Ok((
                 IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), ep.port),
                 false,
@@ -1327,6 +1335,41 @@ mod tests {
         let ordinary = IpEndpoint::new(IpAddress::v4(192, 0, 2, 10), 443);
         assert_eq!(st.route(ordinary), Ok((ordinary, true)));
         assert!(st.ext_frames().pop_tx().is_none());
+    }
+
+    #[test]
+    fn attached_subnet_broadcast_is_not_a_tenant_unicast_route() {
+        use crate::smol_net::{FrameNic, Ipv4Config};
+        for (prefix, last, blocked) in [
+            (25, 127, true),
+            (25, 126, false),
+            (31, 15, false),
+            (32, 15, false),
+        ] {
+            let mut st = Stack::new(0);
+            st.attach_ext(
+                ExtNic::Frames(FrameNic::new()),
+                [2, 0, 0, 0, 0, 1],
+                Ipv4Config {
+                    addr: [10, 0, 2, 14],
+                    prefix,
+                    gateway: [10, 0, 2, 1],
+                },
+            );
+            let dst = IpEndpoint::new(IpAddress::v4(10, 0, 2, last), 5432);
+            if !blocked {
+                assert_eq!(st.route(dst), Ok((dst, true)));
+                continue;
+            }
+            let mut udp = Sock::new(Kind::Dgram);
+            let mut tcp = Sock::new(Kind::Stream);
+            assert_eq!(st.connect(&mut tcp, dst), Err(ENETUNREACH));
+            assert_eq!(st.connect(&mut udp, dst), Err(ENETUNREACH));
+            assert_eq!(st.send(&mut udp, b"x", Some(dst)), Err(ENETUNREACH));
+            assert!(tcp.local.is_none() && udp.local.is_none());
+            assert_eq!(st.socket_count(), 0);
+            assert!(st.ext_frames().pop_tx().is_none());
+        }
     }
 
     #[test]
