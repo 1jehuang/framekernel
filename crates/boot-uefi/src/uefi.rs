@@ -332,16 +332,14 @@ pub unsafe fn exit_boot_services_and_collect_info(
         if status != EFI_SUCCESS {
             return Err("GetMemoryMap failed");
         }
-        if desc_size < core::mem::size_of::<EfiMemoryDescriptor>() {
-            return Err("invalid UEFI memory descriptor size");
-        }
+        let buf_len = core::mem::size_of::<MemoryMapBuf>();
+        let desc_min = core::mem::size_of::<EfiMemoryDescriptor>();
+        let count = hal::boot::efi_map_count(map_size, buf_len, desc_size, desc_min)
+            .ok_or("invalid UEFI memory map layout")?;
 
         // SAFETY: Calling UEFI BootServices::ExitBootServices with the fresh map_key.
         let exit_status = unsafe { (bs.exit_boot_services)(image_handle, map_key) };
         if exit_status == EFI_SUCCESS {
-            let buf_len = core::mem::size_of::<MemoryMapBuf>();
-            let desc_min = core::mem::size_of::<EfiMemoryDescriptor>();
-            let count = map_size / desc_size;
             for i in 0..count {
                 // Verus `hal::boot::efi_desc_offset`: Some(off) only when
                 // off + desc_min <= map_size <= buf_len, for any firmware values.

@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|if bytes % stride != 0 {|if false {|UEFI accepts a partial final memory descriptor"
   "crates/hal/verus/iommu_plan.rs|crates/hal/src/iommu_plan.rs|Phase::Absent if !require => Some(false),|Phase::Failed => Some(false),|poisoned IOMMU certifies untranslated DMA retirement"
   "crates/kernel/verus/tenant_route.rs|crates/kernel/src/tenant_route.rs|Some(_) if broadcast == Some(dst) => Route::Unreachable|Some(_) if broadcast == Some(dst) => Route::External|directed broadcast routed as unicast"
   "crates/kernel/verus/tenant_route.rs|crates/kernel/src/tenant_route.rs|if dst == 0xa9fea9fe {|if dst == 0xa9fea9ff {|wrong tenant metadata exclusion"

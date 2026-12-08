@@ -133,6 +133,32 @@ pub fn push_plan(count: usize, max: usize, last_end: u64, start: u64, len: u64) 
     }
 }
 
+/// Validate the entire returned map before consuming its exit key. Descriptor
+/// extensions are allowed, but no trailing fragment may be silently dropped.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    match r {
+        Some(n) => stride > 0 && stride >= minimum && bytes <= capacity && bytes > 0
+            && bytes % stride == 0 && n == bytes / stride,
+        None => bytes == 0 || bytes > capacity || stride == 0 || stride < minimum
+            || bytes % stride != 0,
+    },
+))]
+pub fn efi_map_count(
+    bytes: usize,
+    capacity: usize,
+    stride: usize,
+    minimum: usize,
+) -> Option<usize> {
+    if bytes == 0 || bytes > capacity || stride == 0 || stride < minimum {
+        return None;
+    }
+    if bytes % stride != 0 {
+        return None;
+    }
+    Some(bytes / stride)
+}
+
 /// Byte offset of UEFI memory descriptor `i` in the `GetMemoryMap` buffer,
 /// or `None` if any of its `desc_min` bytes would lie outside the map the
 /// firmware reported or outside our buffer (a firmware `map_size` larger
@@ -525,6 +551,16 @@ mod mem_quota_tests {
 
     #[test]
     fn efi_map_plan_rejects_bad_firmware_values() {
+        assert_eq!(efi_map_count(96, 96, 48, 40), Some(2));
+        for (bytes, capacity, stride) in [
+            (0, 96, 48),
+            (97, 128, 48),
+            (96, 95, 48),
+            (96, 96, 0),
+            (96, 96, 32),
+        ] {
+            assert_eq!(efi_map_count(bytes, capacity, stride, 40), None);
+        }
         // In bounds.
         assert_eq!(efi_desc_offset(96, 4096, 48, 40, 1), Some(48));
         // Index past the map, map larger than the buffer, short descriptors.
