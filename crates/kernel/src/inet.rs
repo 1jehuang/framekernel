@@ -362,11 +362,8 @@ impl Stack {
             return Ok((ep, false));
         }
         match self.ext.as_ref() {
-            // Our own external address is local: Linux delivers it over lo.
-            Some(e) if e.addr == ip => Ok((
-                IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), ep.port),
-                false,
-            )),
+            // The host NIC address is not an alias for tenant loopback.
+            Some(e) if e.addr == ip => Err(EACCES),
             Some(_) if !ip.is_broadcast() && !ip.is_multicast() => Ok((ep, true)),
             _ => Err(ENETUNREACH),
         }
@@ -470,11 +467,13 @@ impl Stack {
             return Err(EINVAL);
         }
         let IpAddress::Ipv4(ip) = ep.addr;
-        let ext_ip = self.ext_addr().filter(|&a| a == ip && !ip.is_unspecified());
-        if !ip.is_unspecified() && ip != loopback_ip() && ext_ip.is_none() {
+        // Tenant servers may listen locally, not claim a host-facing port.
+        if !ip.is_unspecified() && self.ext_addr() == Some(ip) {
+            return Err(EACCES);
+        }
+        if !ip.is_unspecified() && ip != loopback_ip() {
             return Err(EADDRNOTAVAIL);
         }
-        s.ext = ext_ip.is_some();
         let port = self.reserve(s.kind, ep.port, s.reuseaddr)?;
         s.port_held = true;
         s.local = Some(IpEndpoint::new(ep.addr, port));
@@ -521,6 +520,10 @@ impl Stack {
     pub fn listen(&mut self, s: &mut Sock, backlog: i32) -> Result<(), i64> {
         if s.kind != Kind::Stream {
             return Err(EOPNOTSUPP);
+        }
+        // Even a failed external connect must not turn into a NIC listener.
+        if s.ext {
+            return Err(EACCES);
         }
         // Linux queues backlog + 1 connections.
         let want = (backlog.max(0) as usize + 1).min(MAX_BACKLOG);
@@ -1300,12 +1303,20 @@ mod tests {
         assert_eq!(st.send(&mut lo_c, b"x", None), Ok(1));
         let mut b = [0u8; 4];
         assert_eq!(st.recv(&mut lo_a, &mut b, false).map(|r| r.0), Ok(1));
-        // Our own external address is local, as on Linux.
+        // An actual loopback listener cannot be reached via the host address,
+        // nor can a tenant bind that address to expose its own service.
+        let host = IpEndpoint::new(IpAddress::v4(10, 0, 2, 15), 7000);
+        for kind in [Kind::Stream, Kind::Dgram] {
+            let mut denied = Sock::new(kind);
+            assert_eq!(st.connect(&mut denied, host), Err(EACCES));
+            assert_eq!(st.bind(&mut denied, host), Err(EACCES));
+            assert!(denied.local.is_none());
+            if kind == Kind::Dgram {
+                assert_eq!(st.send(&mut denied, b"x", Some(host)), Err(EACCES));
+            }
+        }
         let mut l2 = lo_l;
         st.close(&mut l2);
-        let _ = st
-            .route(IpEndpoint::new(IpAddress::v4(10, 0, 2, 15), 1))
-            .map(|r| assert!(!r.1));
         // UDP to a broadcast address has no route.
         let mut u = Sock::new(Kind::Dgram);
         assert_eq!(
