@@ -37,6 +37,6 @@
     "scripted acceptance 62-jexec-peer passed",
     "M1+M2+M3a-i self-tests passed; exiting QEMU cleanly"
   ],
-  "functional_replay": "env -u JCODE_INPUT_STAGE JCODE_PREBUILT=\"$PWD/target/hook-final-70b38ad08/jcode\" RUSTC_QEMU_RUN_DIR=\"$(mktemp -d)\" ./scripts/run-qemu-rustc.sh",
+  "functional_replay": "env -u JCODE_INPUT_STAGE JCODE_SMOKE_DESCENDANTS=1 JCODE_PREBUILT=\"$PWD/target/hook-final-70b38ad08/jcode\" RUSTC_QEMU_RUN_DIR=\"$(mktemp -d)\" ./scripts/run-qemu-rustc.sh",
   "limitations": "Replay requires the matching prebuilt binary, suite fixtures, KVM and QEMU/OVMF. Runtime timings and output digests are not reproducible expectations. Original artifacts are untracked and not distributed here."
 }

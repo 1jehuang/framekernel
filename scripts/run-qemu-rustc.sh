@@ -75,6 +75,14 @@ if [[ -z "${JCODE_PREBUILT:-}" ]]; then
   guarded_builds+=(30-cargo-vendor-test)
 elif [[ -z "${JCODE_INPUT_STAGE:-}" ]]; then
   mode_markers+=('scripted acceptance 61-jexec-diag passed')
+  if [[ ${JCODE_SMOKE_DESCENDANTS:-0} == 1 ]]; then
+    mode_markers+=(
+      'scripted acceptance 59-hook-group passed'
+      'jcode exec-worker: overlapping peer hook completed after target group was reaped'
+      'jcode exec-worker: overlapping peer hook completed after timed-out group was reaped'
+      'scripted acceptance 62-jexec-peer passed'
+    )
+  fi
 fi
 for marker in "${mode_markers[@]}" \
   'SSE canary preserved across syscall + demand page fault!' \

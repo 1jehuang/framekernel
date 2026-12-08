@@ -57,9 +57,9 @@ Linux host. Adds:
     explicitly addressed UDP sends reject direct IPv4 IMDS (`169.254.169.254`)
     on every port before routing. Connected writes use the selected peer.
     Trusted boot probes use a separate kernel network path before NIC handoff.
-    The tenant stack is shared: loopback and the host's own interface address
-    can reach local listeners, and other routable unicast destinations can use
-    the external NIC. This is not tenant-to-tenant isolation, a control-plane
+    Since `7f17f84`, tenants cannot bind the host NIC address or use that
+    address as a local loopback alias. Loopback and port reservations are
+    still shared, and other routable unicast destinations can use the external NIC. This is not tenant-to-tenant isolation, a control-plane
     allowlist, or protection against a reachable proxy. IPv6 sockets are not
     supported and would need an equivalent policy before enablement.
 11. Per-tenant limits enforced and tested under abuse: memory, CPU share,
