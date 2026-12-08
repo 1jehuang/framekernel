@@ -290,3 +290,58 @@ fn overflow_selects_a_never_loaded_root() {
         1,
     );
 }
+
+/// Exhaust the six distinct SC orders of the two relevant events per CPU.
+/// With every slot occupied and no prune, `note` changes only `last` (not
+/// read by `holds`) and `ovf`. All slot reads commute. A walker fill is
+/// decided at its PTE read; its stale bit is not inspected until the end.
+/// CR3 and the walker are modeled, not hardware-verified.
+fn fifth_root_publication(load_first: bool) {
+    let _serial = modelcheck::shuttle_serial();
+    shuttle::check_random(
+        move || {
+            for clear in 0..3 {
+                for scan in clear + 1..4 {
+                    let r = Roots::new(KERNEL);
+                    for i in 0..ROOT_SLOTS {
+                        rootset::note(&mut r.cells(), R2 + i as u64 * 0x1000);
+                    }
+                    assert!(!rootset::holds(&r.cells(), R1));
+                    let mut first = true;
+                    let mut targeted = false;
+                    for step in 0..4 {
+                        if step == clear {
+                            r.pte_changed.store(true, Ordering::SeqCst);
+                        } else if step == scan {
+                            targeted = rootset::holds(&r.cells(), R1);
+                        } else {
+                            if first == load_first {
+                                r.cr3.store(R1, Ordering::SeqCst);
+                                r.fill();
+                            } else {
+                                rootset::note(&mut r.cells(), R1);
+                            }
+                            first = false;
+                        }
+                    }
+                    assert!(
+                        targeted || !r.stale[0].load(Ordering::SeqCst),
+                        "missed stale fifth root: clear={clear} scan={scan}"
+                    );
+                }
+            }
+        },
+        1,
+    );
+}
+
+#[test]
+fn fifth_root_note_before_load() {
+    fifth_root_publication(false);
+}
+
+#[test]
+#[should_panic(expected = "missed stale fifth root")]
+fn fifth_root_load_before_note_is_unsound() {
+    fifth_root_publication(true);
+}
