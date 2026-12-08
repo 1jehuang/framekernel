@@ -1964,9 +1964,32 @@ mod rootset_proofs {
         kani::any()
     }
 
+    /// Start from a reachable overflow: R is cached but absent from all slots.
+    /// Race the subsequent switch, full flush/prune and initiator scan.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_root_scope_overflow_skip_is_sound() {
+        let mut m = M::new(|_| 0);
+        for i in 0..super::rootset::SLOTS {
+            m.switch(0x3000 + (i as u64) * 0x1000);
+        }
+        m.switch(R);
+        m.cached_r = true; // legal walker fill while R is loaded, PTE present
+        assert!(m.ovf && !m.slots.contains(&R));
+        m.choice = any_choice;
+        m.switch(if kani::any() { K } else { R });
+        m.hook();
+        while m.init_pc < 2 {
+            m.initiator_step();
+        }
+        assert!(!m.cached_r);
+        kani::cover!(m.ovf);
+        kani::cover!(!m.ovf);
+    }
+
     /// Per-root scope: a CPU the initiator skipped (`holds(R)` false after
     /// the PTE change) never keeps a stale translation of `R`, across any
-    /// interleaving of root switches (enough to overflow the slots), IPI
+    /// modeled interleaving of up to four root switches, IPI
     /// prunes interrupting `note` at every slot access, and walker fills.
     #[kani::proof]
     #[kani::unwind(8)]
