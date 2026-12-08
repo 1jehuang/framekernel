@@ -66,7 +66,7 @@ import os, re, sys
 ALLOWED = {
     'e1000.rs': (2, 'NIC DMA rings and probe frame, boot-time device state'),
     'ena.rs': (2, 'NIC DMA rings and probe frame, boot-time device state'),
-    'nvme.rs': (7, 'NVMe queues, DMA bounce/PRP buffers and probes, device state'),
+    'nvme.rs': (4, 'one six-frame initial acquisition, DMA bounce buffers and probes, device state'),
     'iommu.rs': (2, 'IOMMU translation tables and device table, boot-time'),
     'smp.rs': (1, 'AP boot stacks, one per CPU'),
     'syscall.rs': (1, 'per-CPU syscall stacks'),
@@ -76,7 +76,7 @@ ALLOWED = {
     'paging.rs': (5, 'boot PML4 clone, kernel/boot ActiveTables (tenant walks use TenantTables), KPTI template, 2 selftests'),
 }
 root = sys.argv[1]
-pat = re.compile(r'mm::alloc_frame\(\)|mm::alloc_contiguous\(')
+pat = re.compile(r'\bmm::(?:alloc_frame|alloc_contiguous)\b')
 bad = []
 for f in sorted(os.listdir(root)):
     if not f.endswith('.rs') or f == 'mm.rs' or 'proofs' in f:

@@ -63,6 +63,49 @@ pub use plan::{
 /// Completion entries rejected as stray (wrong CID or SQ id).
 pub static NVME_STRAY_CQES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Acquire the six controller frames as a single unpublished set. No DMA
+/// address has escaped yet, so rollback needs no reset or invalidation.
+#[cfg(any(test, target_os = "uefi", target_os = "none"))]
+fn acquire_initial_frames<T>(
+    mut acquire: impl FnMut() -> Option<T>,
+    mut release: impl FnMut(T),
+) -> Option<[T; 6]> {
+    let mut slots = [const { None }; 6];
+    for slot in &mut slots {
+        let Some(frame) = acquire() else {
+            for held in slots.into_iter().flatten() {
+                release(held);
+            }
+            return None;
+        };
+        *slot = Some(frame);
+    }
+    Some(slots.map(|slot| slot.expect("all six frame acquisitions succeeded")))
+}
+
+#[cfg(test)]
+#[test]
+fn partial_init_refunds_exactly_the_unpublished_frames() {
+    for available in 0..=6 {
+        let mut calls = 0;
+        let mut refunds = [0; 6];
+        let result = acquire_initial_frames(
+            || {
+                let index = calls;
+                calls += 1;
+                (index < available).then_some(index)
+            },
+            |index| refunds[index] += 1,
+        );
+        assert_eq!(calls, (available + 1).min(6));
+        assert_eq!(result, (available == 6).then_some([0, 1, 2, 3, 4, 5]));
+        assert_eq!(
+            refunds,
+            core::array::from_fn(|i| usize::from(available < 6 && i < available))
+        );
+    }
+}
+
 #[cfg(any(test, target_os = "uefi", target_os = "none"))]
 fn wait_disabled(limit: u32, mut status: impl FnMut() -> u32) -> bool {
     for _ in 0..limit {
@@ -159,10 +202,8 @@ mod driver {
     }
 
     impl QueuePair {
-        fn new(qid: u16) -> Result<Self, &'static str> {
-            let sq = mm::alloc_frame().ok_or("OOM allocating NVMe SQ")?;
-            let cq = mm::alloc_frame().ok_or("OOM allocating NVMe CQ")?;
-            Ok(Self {
+        fn new(qid: u16, sq: PhysFrame, cq: PhysFrame) -> Self {
+            Self {
                 qid,
                 sq,
                 cq,
@@ -172,7 +213,7 @@ mod driver {
                 next_cid: 1,
                 irq: false,
                 halt_first: false,
-            })
+            }
         }
 
         fn submit_and_wait(
@@ -393,19 +434,21 @@ mod driver {
                 return Err("NVMe CAP.DSTRD places doorbells outside admitted window");
             }
 
-            let admin = QueuePair::new(0)?;
-            let io = QueuePair::new(1)?;
-            let dma_buf = mm::alloc_frame().ok_or("OOM allocating NVMe DMA buffer")?;
-            let prp_list = mm::alloc_frame().ok_or("OOM allocating NVMe PRP list")?;
+            let mut bulk = alloc::vec::Vec::new();
+            bulk.try_reserve_exact(BULK_PAGES)
+                .map_err(|_| "OOM reserving NVMe bounce frame handles")?;
+            let [asq, acq, iosq, iocq, dma_buf, prp_list] =
+                super::acquire_initial_frames(mm::alloc_frame, mm::dealloc_frame)
+                    .ok_or("OOM allocating NVMe controller frames")?;
             // Owned from here on: any early return drops `me`, which resets
             // the controller and revokes/frees every frame mapped so far.
             let mut me = Self {
                 bar0,
                 dstrd,
-                admin,
-                io,
+                admin: QueuePair::new(0, asq, acq),
+                io: QueuePair::new(1, iosq, iocq),
                 dma_buf,
-                bulk: alloc::vec::Vec::with_capacity(BULK_PAGES),
+                bulk,
                 prp_list,
                 dev: *dev,
                 io_irq_capable: false,
