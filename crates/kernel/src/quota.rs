@@ -613,6 +613,43 @@ mod kani_proofs {
         }
     }
 
+    /// Two committed receipts on the same tenant may overlap on a resource.
+    /// Releasing the older one first must preserve the younger charge, even
+    /// after every limit is lowered below the outstanding usage.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_outstanding_receipts_release_independently() {
+        let mut q = TenantQuota::new([u64::MAX; NRES]);
+        for c in &mut q.c {
+            c.used = kani::any();
+        }
+        let baseline = q;
+        let mut issue = |r, n| {
+            let mut t = q.begin();
+            let ok = t.charge(r, n).is_ok();
+            kani::assume(ok);
+            t.commit()
+        };
+        let a = issue(res(kani::any()), kani::any());
+        let keep_r = res(kani::any());
+        let keep_n: u64 = kani::any();
+        let b = issue(keep_r, keep_n);
+        for c in &mut q.c {
+            c.set_max(0);
+        }
+        q.release(a);
+        for i in 0..NRES {
+            let retained = if i == keep_r as usize { keep_n } else { 0 };
+            assert_eq!(q.c[i].used(), baseline.c[i].used() + retained);
+            assert_eq!(q.c[i].max(), 0);
+        }
+        q.release(b);
+        for i in 0..NRES {
+            assert_eq!(q.c[i].used(), baseline.c[i].used());
+            assert_eq!(q.c[i].max(), 0);
+        }
+    }
+
     /// Ghost-counter proof of the `pids` state machine. A symbolic sequence
     /// of fork / clone-thread / thread-exit / exec / exit / reap events on up
     /// to 3 process slots, driven only through the production
