@@ -878,6 +878,8 @@ impl MmState {
 /// Per-process Linux ABI state (isolated CoW VFS, CSPRNG, brk/mmap, cwd, and FD table).
 pub struct ProcessContext {
     pub pid: i64,
+    /// Shared by an ordinary process tree, never by independent restores.
+    inet_ns: inet_sys::InetNamespace,
     pub cwd: String,
     /// Absolute path of the running executable (`/proc/self/exe`).
     pub exe: String,
@@ -1329,6 +1331,10 @@ impl ProcessContext {
     /// pair end `EPIPE` on send and EOF on recv, a cut TCP socket
     /// `ECONNRESET`. Old pipe write ends release their writer counts.
     pub(super) fn sever_external_fds(tree: &mut [&mut ProcessContext]) {
+        Self::detach_snapshot_fds(tree, false);
+    }
+
+    fn detach_snapshot_fds(tree: &mut [&mut ProcessContext], sockets_only: bool) {
         use alloc::collections::BTreeMap;
         let key = |e: &FdEntry| match e {
             FdEntry::PipeRead(PipeReader(p, _)) | FdEntry::PipeWrite(p) => Arc::as_ptr(p) as usize,
@@ -1353,11 +1359,22 @@ impl ProcessContext {
         let mut events: BTreeMap<usize, Arc<pipe_wake::PipeCell<EventCounter>>> = BTreeMap::new();
         let mut epolls = BTreeMap::new();
         let mut files: BTreeMap<usize, FileOff> = BTreeMap::new();
-        let copy_inbox = |s: &LocalSocket, boxes: &mut BTreeMap<usize, Arc<Inbox>>| {
-            let k = Arc::as_ptr(&s.inbox) as usize;
+        let copy_inbox = |inbox: &Arc<Inbox>, boxes: &mut BTreeMap<usize, Arc<Inbox>>| {
             boxes
-                .entry(k)
-                .or_insert_with(|| Arc::new(pipe_wake::PipeCell::new(s.inbox.lock().clone())))
+                .entry(Arc::as_ptr(inbox) as usize)
+                .or_insert_with(|| {
+                    let mut packets = inbox.lock().clone();
+                    // A passed local socket could itself hold a queue of rights.
+                    // Cut socket capabilities without traversing a cyclic graph.
+                    for packet in &mut packets {
+                        for right in &mut packet.rights {
+                            if matches!(right, FdEntry::Socket(_) | FdEntry::Local(_)) {
+                                *right = FdEntry::Reset;
+                            }
+                        }
+                    }
+                    Arc::new(pipe_wake::PipeCell::new(packets))
+                })
                 .clone()
         };
         for proc in tree.iter_mut() {
@@ -1366,6 +1383,9 @@ impl ProcessContext {
                 let Some(slot) = proc.fds.entry_mut(fd) else {
                     continue;
                 };
+                if sockets_only && !matches!(slot, FdEntry::Local(_) | FdEntry::Socket(_)) {
+                    continue;
+                }
                 let e = core::mem::replace(slot, FdEntry::Reset);
                 *slot = match e {
                     FdEntry::PipeRead(PipeReader(ref old, _)) | FdEntry::PipeWrite(ref old) => {
@@ -1406,16 +1426,10 @@ impl ProcessContext {
                         }
                     }
                     FdEntry::Local(s) => {
-                        let inbox = copy_inbox(&s, &mut boxes);
+                        let inbox = copy_inbox(&s.inbox, &mut boxes);
                         let peer = match s.peer().upgrade() {
                             Some(p) if inboxes.contains_key(&(Arc::as_ptr(&p) as usize)) => {
-                                let pk = Arc::as_ptr(&p) as usize;
-                                let pb = boxes
-                                    .entry(pk)
-                                    .or_insert_with(|| {
-                                        Arc::new(pipe_wake::PipeCell::new(p.lock().clone()))
-                                    })
-                                    .clone();
+                                let pb = copy_inbox(&p, &mut boxes);
                                 Arc::downgrade(&pb)
                             }
                             _ => alloc::sync::Weak::new(),
@@ -1498,6 +1512,10 @@ impl ProcessContext {
     }
 
     pub fn new(pid: i64, vfs: CowVfs) -> Self {
+        Self::with_inet_ns(pid, vfs, inet_sys::new_namespace())
+    }
+
+    fn with_inet_ns(pid: i64, vfs: CowVfs, inet_ns: inet_sys::InetNamespace) -> Self {
         let mut fds: Vec<Option<FdEntry>> = alloc::vec![None; MAX_FDS];
         fds[0] = Some(FdEntry::File {
             path: String::from("/dev/null"),
@@ -1508,6 +1526,7 @@ impl ProcessContext {
         fds[2] = Some(FdEntry::ConsoleOut);
         Self {
             pid,
+            inet_ns,
             cwd: String::from("/workspace"),
             exe: String::from("/workspace/bin/rust-kernel"),
             vfs,
@@ -9430,7 +9449,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     // execve keeps the caller's PID (including a vfork child's own PID).
     let child_pid = parent.pid;
     parent.flush_wbuf();
-    let mut child = ProcessContext::new(child_pid, CowVfs::new(0));
+    let mut child = ProcessContext::with_inet_ns(child_pid, CowVfs::new(0), parent.inet_ns.clone());
     child.cwd = parent.cwd.clone();
     child.exe = CowVfs::normalize_path(&parent.cwd, &path).unwrap_or(path);
     if let Err(e) = child.inherit_fds(&parent, true) {

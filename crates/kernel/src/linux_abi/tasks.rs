@@ -1641,7 +1641,7 @@ pub(super) fn clone_vm_process(
 /// Common child construction for fork/vfork (fds, signals, cwd, CSPRNG).
 /// `Err(EMFILE)`: the fd-table copy would exceed the tenant fd quota.
 fn spawn_child_context(parent: &ProcessContext, pid: i64) -> Result<ProcessContext, i64> {
-    spawn_child_context_with(parent, pid, false)
+    spawn_child_context_with(parent, pid, false, parent.inet_ns.clone())
 }
 
 /// [`spawn_child_context`]; `force` charges the fd copy without the limit
@@ -1650,8 +1650,9 @@ fn spawn_child_context_with(
     parent: &ProcessContext,
     pid: i64,
     force: bool,
+    inet_ns: inet_sys::InetNamespace,
 ) -> Result<ProcessContext, i64> {
-    let mut child = ProcessContext::new(pid, parent.vfs.share());
+    let mut child = ProcessContext::with_inet_ns(pid, parent.vfs.share(), inet_ns);
     child.cwd = parent.cwd.clone();
     child.exe = parent.exe.clone();
     child.prctl = parent.prctl.for_child();

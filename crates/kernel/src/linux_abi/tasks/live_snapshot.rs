@@ -209,10 +209,10 @@ struct Member {
 /// space, including every thread (the caller resumes from its own regs; its
 /// siblings keep their saved state, runnable or parked in `FUTEX_WAIT`, and
 /// their tids, which live in the frozen memory).
-fn capture(p: &ProcessContext, pid: i64) -> ProcessContext {
+fn capture(p: &ProcessContext, pid: i64, inet_ns: inet_sys::InetNamespace) -> ProcessContext {
     // Re-seeds the CSPRNG (spawn_child_context) before any Ring 3 return.
     // Kernel-held template: its fd copy is charged but never refused.
-    let Ok(mut c) = spawn_child_context_with(p, pid, true) else {
+    let Ok(mut c) = spawn_child_context_with(p, pid, true, inet_ns) else {
         unreachable!("forced fd charge cannot fail")
     };
     c.set_mm(p.mm().clone());
@@ -348,6 +348,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
     let Some(pml4) = paging::clone_user_pml4(paging::active_pml4()) else {
         return SyscallAction::Return(-ENOMEM);
     };
+    let inet_ns = inet_sys::new_namespace();
     let mut members: Vec<Member> = Vec::with_capacity(order.len());
     let mut index = alloc::vec![cur.pid];
     for pid in &order {
@@ -372,7 +373,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             return SyscallAction::Return(-ENOMEM);
         }
         members.push(Member {
-            proc: capture(&p.proc, 0),
+            proc: capture(&p.proc, 0, inet_ns.clone()),
             regs: p.regs,
             pml4: m4,
             parent,
@@ -388,7 +389,13 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
         return SyscallAction::Return(-ENOMEM);
     }
     cur.flush_wbuf();
-    let mut tmpl = capture(cur, 0);
+    let mut tmpl = capture(cur, 0, inet_ns);
+    {
+        let mut templates: Vec<_> = core::iter::once(&mut tmpl)
+            .chain(members.iter_mut().map(|m| &mut m.proc))
+            .collect();
+        ProcessContext::detach_snapshot_fds(&mut templates, true);
+    }
     let mut file_shm = Vec::new();
     let frozen = (|| {
         if any_shm {
@@ -510,9 +517,10 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     let srcs = core::iter::once((&snap.proc, snap.regs, usize::MAX))
         .chain(snap.members.iter().map(|m| (&m.proc, m.regs, m.parent)));
     let mut tree: Vec<(ProcessContext, UserRegs)> = Vec::with_capacity(spaces.len());
+    let inet_ns = inet_sys::new_namespace();
     for ((src, regs, parent), pml4) in srcs.zip(spaces) {
         let pid = take_id();
-        let mut child = capture(src, pid);
+        let mut child = capture(src, pid, inet_ns.clone());
         // Proved to resume at the frozen CLOCK_MONOTONIC on every path
         // (clock::kani_proofs::prove_thaw_clock_resumes_exactly_and_never_goes_back).
         child.mono_lag = crate::clock::thaw_mono_lag(src.mono_lag, snap.frozen_mono_ns, thaw_now);
@@ -660,6 +668,55 @@ pub(in crate::linux_abi) fn drop_snapshot(id: u64, caller: i64) -> i64 {
 #[cfg(test)]
 mod thaw_tests {
     use super::*;
+
+    #[test]
+    fn inet_namespace_snapshot_and_rights_provenance() {
+        let mut root = ProcessContext::new(11, CowVfs::new(4096));
+        let other = ProcessContext::new(12, CowVfs::new(4096));
+        assert!(!Arc::ptr_eq(&root.inet_ns, &other.inet_ns));
+        let socket = usize::try_from(root.sys_socket(2, 2, 0)).unwrap();
+        let (tx, rx) = root.local_pair(false).unwrap();
+        let Some(FdEntry::Local(sender)) = &root.fds[tx] else {
+            panic!()
+        };
+        sender
+            .send_rights(
+                b"x",
+                alloc::vec![
+                    root.fds[socket].clone().unwrap(),
+                    root.fds[tx].clone().unwrap()
+                ],
+            )
+            .unwrap();
+        let mut fork = spawn_child_context(&root, 13).unwrap();
+        assert!(Arc::ptr_eq(&root.inet_ns, &fork.inet_ns));
+        let mut frozen = capture(&fork, 0, inet_sys::new_namespace());
+        ProcessContext::detach_snapshot_fds(&mut [&mut frozen], true);
+        assert!(matches!(frozen.fds[socket], Some(FdEntry::Reset)));
+        let Some(FdEntry::Local(receiver)) = &frozen.fds[rx] else {
+            panic!()
+        };
+        assert!(matches!(
+            &receiver.inbox.lock()[0].rights[..],
+            [FdEntry::Reset, FdEntry::Reset]
+        ));
+        let Some(FdEntry::Local(receiver)) = &root.fds[rx] else {
+            panic!()
+        };
+        assert!(matches!(
+            &receiver.inbox.lock()[0].rights[..],
+            [FdEntry::Socket(_), FdEntry::Local(_)]
+        ));
+        let ns = inet_sys::new_namespace();
+        let mut clone = capture(&frozen, 14, ns.clone());
+        let mut member = capture(&frozen, 15, ns);
+        assert!(Arc::ptr_eq(&clone.inet_ns, &member.inet_ns));
+        assert!(!Arc::ptr_eq(&clone.inet_ns, &frozen.inet_ns));
+        assert!(!Arc::ptr_eq(&clone.inet_ns, &root.inet_ns));
+        for p in [&mut root, &mut fork, &mut frozen, &mut clone, &mut member] {
+            p.close_all_fds();
+        }
+    }
 
     #[test]
     fn snapshot_thaw_publishes_namespace_only_after_shm_succeeds() {

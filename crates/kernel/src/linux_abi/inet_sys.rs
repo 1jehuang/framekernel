@@ -1,7 +1,7 @@
 //! AF_INET socket syscalls: the Linux ABI glue over [`crate::inet`].
 //!
 //! Every descriptor holds an [`InetFile`]; `dup`/`fork` share it and the
-//! last close releases the socket in the global [`crate::inet::Stack`].
+//! last close releases the socket in its originating network namespace.
 //! Lock order: the socket's lock, then the stack's. The stack calls are
 //! non-blocking; blocking callers get `-EAGAIN` and the syscall gate in
 //! `handle_syscall_inner` parks them until the next I/O wakeup.
@@ -11,22 +11,31 @@ use crate::inet::{self, Kind, Sock, Stack};
 
 static STACK: SpinLock<Option<Stack>> = SpinLock::new(None);
 
-/// Run `f` on the global stack after advancing its clock.
-///
-/// Any socket call may change readiness (data, window, connection state,
-/// loopback frames processed by the poll): queue the stack's keyed wake.
-fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> R {
-    super::pipe_wake::note(tasks::NET_KEY);
-    with_stack_quiet(f)
+/// A namespace outlives any process while a duplicated descriptor owns it.
+/// Allocate the actual socket stack lazily, only when the namespace uses IP.
+pub(super) type InetNamespace = Arc<SpinLock<Option<Stack>>>;
+pub(super) fn new_namespace() -> InetNamespace {
+    Arc::new(SpinLock::new(None))
 }
 
-/// [`with_stack`] for a readiness query, which wakes nobody.
-fn with_stack_quiet<R>(f: impl FnOnce(&mut Stack) -> R) -> R {
+fn with_stack<R>(ns: &InetNamespace, f: impl FnOnce(&mut Stack) -> R) -> R {
+    super::pipe_wake::note(tasks::NET_KEY);
+    with_stack_quiet(ns, f)
+}
+
+// Lock order: descriptor, global NIC, namespace. No code may take a
+// descriptor or another namespace lock while holding either stack lock.
+fn with_stack_quiet<R>(ns: &InetNamespace, f: impl FnOnce(&mut Stack) -> R) -> R {
     let now_ms = tasks::now_ns() / 1_000_000;
     let mut g = STACK.lock();
-    let st = g.get_or_insert_with(|| Stack::new(now_ms));
-    st.poll(now_ms);
-    f(st)
+    let mut local = ns.lock();
+    g.get_or_insert_with(|| Stack::new(now_ms)).with_loopback(
+        local.get_or_insert_with(|| Stack::new(now_ms)),
+        |st| {
+            st.poll(now_ms);
+            f(st)
+        },
+    )
 }
 
 /// Hand the external NIC (with its DHCP lease) to the socket stack:
@@ -37,7 +46,10 @@ pub(crate) fn attach_external(
     cfg: crate::smol_net::Ipv4Config,
     dns: Option<[u8; 4]>,
 ) {
-    with_stack(|st| st.attach_ext(nic, mac, cfg));
+    STACK
+        .lock()
+        .get_or_insert_with(|| Stack::new(tasks::now_ns() / 1_000_000))
+        .attach_ext(nic, mac, cfg);
     *EXT_DNS.lock() = dns;
 }
 
@@ -87,6 +99,7 @@ pub(crate) fn nic_poll_arms() -> u64 {
 
 /// One open AF_INET socket (shared by its duplicated descriptors).
 pub(crate) struct InetFile {
+    ns: InetNamespace,
     pub(crate) sock: SpinLock<Sock>,
     /// Bytes of the current blocking stream send already queued: the call
     /// restarts until all of it is sent (Linux blocks the whole `send`).
@@ -96,8 +109,9 @@ pub(crate) struct InetFile {
 }
 
 impl InetFile {
-    fn new(s: Sock, kobj: crate::quota::KObj) -> Arc<Self> {
+    fn new(ns: InetNamespace, s: Sock, kobj: crate::quota::KObj) -> Arc<Self> {
         Arc::new(Self {
+            ns,
             sock: SpinLock::new(s),
             wr_done: SpinLock::new(0),
             _kobj: kobj,
@@ -114,7 +128,7 @@ pub(super) fn take_partial_send(f: &InetFile) -> usize {
 impl Drop for InetFile {
     fn drop(&mut self) {
         let mut s = self.sock.lock();
-        with_stack(|st| st.close(&mut s));
+        with_stack(&self.ns, |st| st.close(&mut s));
     }
 }
 
@@ -139,7 +153,7 @@ const MSG_MORE: u64 = 0x8000;
 /// poll/epoll readiness of an AF_INET descriptor.
 pub(super) fn revents(f: &InetFile, events: u16) -> u16 {
     let s = f.sock.lock();
-    let r = with_stack_quiet(|st| st.readiness(&s));
+    let r = with_stack_quiet(&f.ns, |st| st.readiness(&s));
     r & (events | inet::POLLERR | inet::POLLHUP)
 }
 
@@ -222,7 +236,7 @@ impl ProcessContext {
         };
         let mut s = Sock::new(kind);
         s.nonblocking = ty & SOCK_NONBLOCK != 0;
-        let f = InetFile::new(s, kobj);
+        let f = InetFile::new(self.inet_ns.clone(), s, kobj);
         match self.alloc_fd(FdEntry::Socket(f)) {
             Ok(fd) => {
                 self.set_cloexec(fd, ty & SOCK_CLOEXEC != 0);
@@ -242,7 +256,7 @@ impl ProcessContext {
             Err(e) => return e,
         };
         let mut s = f.sock.lock();
-        with_stack(|st| st.bind(&mut s, ep))
+        with_stack(&f.ns, |st| st.bind(&mut s, ep))
             .map(|()| 0)
             .unwrap_or_else(|e| e)
     }
@@ -256,7 +270,7 @@ impl ProcessContext {
         if s.kind != Kind::Stream {
             return -EOPNOTSUPP;
         }
-        with_stack(|st| st.listen(&mut s, backlog as i32))
+        with_stack(&f.ns, |st| st.listen(&mut s, backlog as i32))
             .map(|()| 0)
             .unwrap_or_else(|e| e)
     }
@@ -281,13 +295,13 @@ impl ProcessContext {
             if s.kind != Kind::Stream {
                 return -EOPNOTSUPP;
             }
-            match with_stack(|st| st.accept(&mut s)) {
+            match with_stack(&f.ns, |st| st.accept(&mut s)) {
                 Ok(r) => r,
                 Err(e) => return e,
             }
         };
         c.nonblocking = flags & SOCK_NONBLOCK != 0;
-        let nf = InetFile::new(c, kobj);
+        let nf = InetFile::new(f.ns.clone(), c, kobj);
         let nfd = match self.alloc_fd(FdEntry::Socket(nf)) {
             Ok(n) => n,
             Err(e) => return e, // dropping `nf` closes the connection
@@ -310,7 +324,7 @@ impl ProcessContext {
             Err(e) => return e,
         };
         let mut s = f.sock.lock();
-        with_stack(|st| st.connect(&mut s, ep))
+        with_stack(&f.ns, |st| st.connect(&mut s, ep))
             .map(|()| 0)
             .unwrap_or_else(|e| e)
     }
@@ -326,12 +340,12 @@ impl ProcessContext {
     ) -> Result<usize, i64> {
         let mut s = f.sock.lock();
         if s.kind == Kind::Dgram || s.nonblocking || dontwait {
-            return with_stack(|st| st.send(&mut s, data, dst));
+            return with_stack(&f.ns, |st| st.send(&mut s, data, dst));
         }
         // Linux ignores the destination on a connected stream socket.
         let mut done = f.wr_done.lock();
         let start = (*done).min(data.len());
-        match with_stack(|st| st.send(&mut s, &data[start..], None)) {
+        match with_stack(&f.ns, |st| st.send(&mut s, &data[start..], None)) {
             Ok(n) if start + n < data.len() => {
                 *done = start + n;
                 Err(inet::EAGAIN)
@@ -391,7 +405,7 @@ impl ProcessContext {
         peek: bool,
     ) -> Result<(usize, Option<smoltcp::wire::IpEndpoint>, usize), i64> {
         let mut s = f.sock.lock();
-        with_stack(|st| st.recv(&mut s, buf, peek))
+        with_stack(&f.ns, |st| st.recv(&mut s, buf, peek))
     }
 
     pub(super) fn sys_inet_recvfrom(
@@ -555,7 +569,7 @@ impl ProcessContext {
             Err(e) => return e,
         };
         let mut s = f.sock.lock();
-        with_stack(|st| st.shutdown(&mut s, how as i32))
+        with_stack(&f.ns, |st| st.shutdown(&mut s, how as i32))
             .map(|()| 0)
             .unwrap_or_else(|e| e)
     }
@@ -567,7 +581,7 @@ impl ProcessContext {
         };
         let ep = {
             let s = f.sock.lock();
-            with_stack(|st| {
+            with_stack(&f.ns, |st| {
                 if peer {
                     st.peer_addr(&s)
                 } else {
@@ -621,7 +635,7 @@ impl ProcessContext {
             // IPPROTO_TCP / TCP_NODELAY
             (6, 1) if s.kind == Kind::Stream => match int(self) {
                 Ok(v) => {
-                    with_stack(|st| st.set_nodelay(&mut s, v != 0));
+                    with_stack(&f.ns, |st| st.set_nodelay(&mut s, v != 0));
                     0
                 }
                 Err(e) => e,
@@ -665,8 +679,8 @@ impl ProcessContext {
                         2
                     }
                 } // SO_TYPE
-                (1, 4) => (-with_stack(|st| st.take_error(&mut s))) as i32, // SO_ERROR
-                (1, 7 | 8) => 212_992,                                      // SO_SNDBUF/RCVBUF
+                (1, 4) => (-with_stack(&f.ns, |st| st.take_error(&mut s))) as i32, // SO_ERROR
+                (1, 7 | 8) => 212_992, // SO_SNDBUF/RCVBUF
                 (1, 9 | 15) => 0,
                 (1, 30) => s.is_listening() as i32, // SO_ACCEPTCONN
                 (1, 38) => {
@@ -695,3 +709,84 @@ impl ProcessContext {
 }
 
 const EMSGSIZE_: i64 = 90;
+
+#[cfg(test)]
+mod netns_tests {
+    use super::*;
+    use smoltcp::wire::{IpAddress, IpEndpoint};
+
+    fn root(pid: i64) -> ProcessContext {
+        ProcessContext::new(pid, crate::vfs::CowVfs::new(4096))
+    }
+    fn endpoint(port: u16) -> IpEndpoint {
+        IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), port)
+    }
+    fn socket(p: &mut ProcessContext, kind: u64) -> usize {
+        usize::try_from(p.sys_socket(2, kind, 0)).unwrap()
+    }
+    // Supply parsed endpoints: no fake user address or host usercopy hook.
+    fn bind(p: &ProcessContext, fd: usize, ep: IpEndpoint) -> Result<(), i64> {
+        let f = p.inet_file(fd)?;
+        let mut s = f.sock.lock();
+        with_stack(&f.ns, |st| st.bind(&mut s, ep))
+    }
+    fn connect(p: &ProcessContext, fd: usize, ep: IpEndpoint) -> Result<(), i64> {
+        let f = p.inet_file(fd)?;
+        let mut s = f.sock.lock();
+        with_stack(&f.ns, |st| st.connect(&mut s, ep))
+    }
+
+    #[test]
+    fn udp_overlapping_ports_and_release_are_namespace_local() {
+        let (mut a, mut b) = (root(101), root(202));
+        let origin = Arc::downgrade(&a.inet_ns);
+        let ep = endpoint(22867);
+        let (ar, br) = (socket(&mut a, 2), socket(&mut b, 2));
+        bind(&a, ar, ep).unwrap();
+        bind(&b, br, ep).unwrap();
+        let tx = socket(&mut a, 2);
+        let f = a.inet_file(tx).unwrap();
+        assert_eq!(a.inet_send(&f, b"A", Some(ep), false), Ok(1));
+        drop(f);
+        let mut buf = [0];
+        let bfd = b.inet_file(br).unwrap();
+        assert_eq!(b.inet_recv(&bfd, &mut buf, false), Err(inet::EAGAIN));
+        let afd = a.inet_file(ar).unwrap();
+        assert_eq!(a.inet_recv(&afd, &mut buf, false).unwrap().0, 1);
+        assert_eq!(buf, *b"A");
+        drop(afd);
+        a.close_fd(ar).unwrap();
+        let fresh = socket(&mut a, 2);
+        bind(&a, fresh, ep).unwrap();
+        drop(a);
+        assert!(origin.upgrade().is_none());
+        let other = socket(&mut b, 2);
+        assert_eq!(bind(&b, other, ep), Err(inet::EADDRINUSE));
+        let tx = b.inet_file(other).unwrap();
+        assert_eq!(b.inet_send(&tx, b"B", Some(ep), false), Ok(1));
+        assert_eq!(b.inet_recv(&bfd, &mut buf, false).unwrap().0, 1);
+        assert_eq!(buf, *b"B");
+    }
+
+    #[test]
+    fn tcp_accept_uses_listener_namespace() {
+        let (mut a, mut b) = (root(11), root(22));
+        let ep = endpoint(22868);
+        let (al, bl) = (socket(&mut a, 1), socket(&mut b, 1));
+        bind(&a, al, ep).unwrap();
+        bind(&b, bl, ep).unwrap();
+        assert_eq!(a.sys_listen(al, 1), 0);
+        assert_eq!(b.sys_listen(bl, 1), 0);
+        let client = socket(&mut a, 1);
+        connect(&a, client, ep).unwrap();
+        assert_eq!(b.sys_accept4(bl, 0, 0, 0), inet::EAGAIN);
+        let accepted = usize::try_from(a.sys_accept4(al, 0, 0, 0)).unwrap();
+        let peer = a.inet_file(accepted).unwrap();
+        assert!(Arc::ptr_eq(&peer.ns, &a.inet_ns));
+        let tx = a.inet_file(client).unwrap();
+        assert_eq!(a.inet_send(&tx, b"a", None, false), Ok(1));
+        let mut buf = [0];
+        assert_eq!(a.inet_recv(&peer, &mut buf, false).unwrap().0, 1);
+        assert_eq!(buf, *b"a");
+    }
+}

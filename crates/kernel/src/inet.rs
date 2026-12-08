@@ -9,7 +9,8 @@
 //!
 //! Errors are negative Linux errnos so they flow straight to userspace.
 
-use alloc::collections::BTreeMap;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
@@ -115,9 +116,9 @@ pub struct Stack {
     tcp_ports: BTreeMap<u16, PortUse>,
     udp_ports: BTreeMap<u16, PortUse>,
     /// Closed TCP sockets still draining FIN/ACK; freed once closed.
-    draining: Vec<(bool, SocketHandle)>,
+    draining: Vec<SocketHandle>,
     /// The external NIC interface, once attached ([`Stack::attach_ext`]).
-    ext: Option<Ext>,
+    ext: Option<Box<Ext>>,
 }
 
 /// The NIC behind the external interface. An enum, not `dyn Device`, so
@@ -138,6 +139,10 @@ struct Ext {
     nic: ExtNic,
     set: SocketSet<'static>,
     addr: Ipv4Address,
+    next_eph: u16,
+    tcp_ports: BTreeSet<u16>,
+    udp_ports: BTreeSet<u16>,
+    draining: Vec<(SocketHandle, u16)>,
 }
 
 fn loopback_ip() -> Ipv4Address {
@@ -222,6 +227,23 @@ impl Stack {
         }
     }
 
+    /// Temporarily lend the single NIC transport to a tenant's loopback stack.
+    /// The socket set, reservations, and outstanding FINs move as one unit.
+    pub fn with_loopback<R>(&mut self, private: &mut Stack, f: impl FnOnce(&mut Stack) -> R) -> R {
+        struct Loan<'a>(&'a mut Stack, &'a mut Stack);
+        impl Drop for Loan<'_> {
+            fn drop(&mut self) {
+                self.0.ext = self.1.ext.take();
+                self.0.now_ms = self.1.now_ms;
+            }
+        }
+        assert!(private.ext.is_none());
+        private.now_ms = private.now_ms.max(self.now_ms);
+        private.ext = self.ext.take();
+        let loan = Loan(self, private);
+        f(loan.1)
+    }
+
     /// Advance time and move packets until the loopback is quiet.
     pub fn poll(&mut self, now_ms: u64) {
         self.now_ms = self.now_ms.max(now_ms);
@@ -244,17 +266,17 @@ impl Stack {
                     break;
                 }
             }
-        }
-        let (set, ext) = (&mut self.set, &mut self.ext);
-        self.draining.retain(|&(x, h)| {
-            let set = if x {
-                match ext.as_mut() {
-                    Some(e) => &mut e.set,
-                    None => return false,
+            e.draining.retain(|&(h, port)| {
+                if e.set.get::<tcp::Socket>(h).state() != tcp::State::Closed {
+                    return true;
                 }
-            } else {
-                &mut *set
-            };
+                e.set.remove(h);
+                e.tcp_ports.remove(&port);
+                false
+            });
+        }
+        let set = &mut self.set;
+        self.draining.retain(|&h| {
             let done = matches!(
                 set.get::<tcp::Socket>(h).state(),
                 tcp::State::Closed | tcp::State::TimeWait
@@ -270,6 +292,9 @@ impl Stack {
     /// Non-loopback destinations then route through it.
     pub fn attach_ext(&mut self, mut nic: ExtNic, mac: [u8; 6], cfg: crate::smol_net::Ipv4Config) {
         let now = Instant::from_millis(self.now_ms as i64);
+        if self.ext.is_some() {
+            return;
+        } // Live handles cannot migrate to a replacement NIC.
         let config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         let mut iface = match &mut nic {
             ExtNic::E1000(n) => Interface::new(config, n, now),
@@ -284,12 +309,16 @@ impl Stack {
         let _ = iface
             .routes_mut()
             .add_default_ipv4_route(Ipv4Address::from_octets(cfg.gateway));
-        self.ext = Some(Ext {
+        self.ext = Some(Box::new(Ext {
             iface,
             nic,
             set: SocketSet::new(Vec::new()),
             addr,
-        });
+            next_eph: *EPHEMERAL.start(),
+            tcp_ports: BTreeSet::new(),
+            udp_ports: BTreeSet::new(),
+            draining: Vec::new(),
+        }));
     }
 
     /// The external address, if a NIC is attached.
@@ -328,14 +357,16 @@ impl Stack {
     fn sref(&self, ext: bool) -> &SocketSet<'static> {
         match (ext, self.ext.as_ref()) {
             (true, Some(e)) => &e.set,
-            _ => &self.set,
+            (false, _) => &self.set,
+            (true, None) => unreachable!("external handle requires its NIC transport"),
         }
     }
 
     fn smut(&mut self, ext: bool) -> &mut SocketSet<'static> {
         match (ext, self.ext.as_mut()) {
             (true, Some(e)) => &mut e.set,
-            _ => &mut self.set,
+            (false, _) => &mut self.set,
+            (true, None) => unreachable!("external handle requires its NIC transport"),
         }
     }
 
@@ -475,6 +506,7 @@ impl Stack {
             return Err(EADDRNOTAVAIL);
         }
         let port = self.reserve(s.kind, ep.port, s.reuseaddr)?;
+        s.ext = false;
         s.port_held = true;
         s.local = Some(IpEndpoint::new(ep.addr, port));
         if s.kind == Kind::Dgram {
@@ -487,7 +519,26 @@ impl Stack {
         if let Some(l) = s.local {
             return Ok(l);
         }
-        let port = self.reserve(s.kind, 0, s.reuseaddr)?;
+        let port = if s.ext {
+            let e = self.ext.as_mut().ok_or(ENETUNREACH)?;
+            let ports = match s.kind {
+                Kind::Stream => &mut e.tcp_ports,
+                Kind::Dgram => &mut e.udp_ports,
+            };
+            EPHEMERAL
+                .find_map(|_| {
+                    let p = e.next_eph;
+                    e.next_eph = if p == *EPHEMERAL.end() {
+                        *EPHEMERAL.start()
+                    } else {
+                        p + 1
+                    };
+                    ports.insert(p).then_some(p)
+                })
+                .ok_or(EADDRNOTAVAIL)?
+        } else {
+            self.reserve(s.kind, 0, s.reuseaddr)?
+        };
         s.port_held = true;
         let l = unspecified(port);
         s.local = Some(l);
@@ -645,8 +696,8 @@ impl Stack {
             }
         }
         let (dst, ext) = self.route(ep)?;
-        if s.ext && !ext {
-            // Bound to the external address: no route to loopback from it.
+        if s.local.is_some() && s.ext != ext {
+            // A reserved port belongs to its original interface.
             return Err(ENETUNREACH);
         }
         s.ext = ext;
@@ -839,12 +890,21 @@ impl Stack {
                 } else {
                     t.close();
                 }
-                self.draining.push((s.ext, h));
+                if s.ext {
+                    self.ext
+                        .as_mut()
+                        .unwrap()
+                        .draining
+                        .push((h, s.local.unwrap().port));
+                    s.port_held = false; // Reservation follows the FIN through TIME_WAIT.
+                } else {
+                    self.draining.push(h);
+                }
             }
             State::Listening { pool } => {
                 for h in pool {
                     self.smut(s.ext).get_mut::<tcp::Socket>(h).abort();
-                    self.draining.push((s.ext, h));
+                    self.draining.push(h);
                 }
             }
             State::Udp(h) => {
@@ -855,7 +915,15 @@ impl Stack {
         if s.port_held {
             s.port_held = false;
             if let Some(l) = s.local {
-                self.release(s.kind, l.port, listening);
+                if s.ext {
+                    let e = self.ext.as_mut().unwrap();
+                    match s.kind {
+                        Kind::Stream => e.tcp_ports.remove(&l.port),
+                        Kind::Dgram => e.udp_ports.remove(&l.port),
+                    };
+                } else {
+                    self.release(s.kind, l.port, listening);
+                }
             }
         }
         self.pump();
@@ -988,6 +1056,60 @@ mod tests {
         let (a, peer) = st.accept(&mut l).unwrap();
         assert_eq!(peer, st.local_addr(&c));
         (l, c, a)
+    }
+
+    #[test]
+    fn private_loopbacks_share_only_external_transport() {
+        use crate::smol_net::{FrameNic, Ipv4Config};
+        let mut host = Stack::new(10);
+        host.attach_ext(
+            ExtNic::Frames(FrameNic::new()),
+            [2, 0, 0, 0, 0, 1],
+            Ipv4Config {
+                addr: [10, 0, 2, 15],
+                prefix: 24,
+                gateway: [10, 0, 2, 2],
+            },
+        );
+        let (mut a, mut b) = (Stack::new(0), Stack::new(0));
+        let (mut la, mut lb) = (Sock::new(Kind::Dgram), Sock::new(Kind::Dgram));
+        host.with_loopback(&mut a, |st| st.bind(&mut la, lo(9000)))
+            .unwrap();
+        host.with_loopback(&mut b, |st| {
+            st.bind(&mut lb, lo(9000)).unwrap();
+            st.send(&mut lb, b"b", Some(lo(9000))).unwrap();
+        });
+        let mut buf = [0; 1];
+        assert_eq!(
+            host.with_loopback(&mut a, |st| st.recv(&mut la, &mut buf, false)),
+            Err(EAGAIN)
+        );
+        host.with_loopback(&mut b, |st| st.recv(&mut lb, &mut buf, false))
+            .unwrap();
+        assert_eq!(&buf, b"b");
+        let dst = IpEndpoint::new(IpAddress::v4(10, 0, 2, 2), 9000);
+        for kind in [Kind::Dgram, Kind::Stream] {
+            let (mut x, mut y) = (Sock::new(kind), Sock::new(kind));
+            let port = host.with_loopback(&mut a, |st| {
+                let result = st.connect(&mut x, dst);
+                assert!(result == Ok(()) || result == Err(EAGAIN));
+                st.local_addr(&x).port
+            });
+            // Force a wraparound collision against the first tenant's live port.
+            host.ext.as_mut().unwrap().next_eph = port;
+            host.with_loopback(&mut b, |st| {
+                let result = st.connect(&mut y, dst);
+                assert!(result == Ok(()) || result == Err(EAGAIN));
+                assert_ne!(st.local_addr(&y).port, port);
+                let mut bound = Sock::new(kind);
+                st.bind(&mut bound, unspecified(port)).unwrap();
+                assert_eq!(st.connect(&mut bound, dst), Err(ENETUNREACH));
+                st.close(&mut bound);
+                st.close(&mut y);
+            });
+            host.with_loopback(&mut a, |st| st.close(&mut x));
+        }
+        assert!(a.ext.is_none() && b.ext.is_none());
     }
 
     #[test]
