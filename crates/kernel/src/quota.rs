@@ -769,6 +769,44 @@ mod kani_proofs {
         assert_eq!((A.used(), B.used()), (a, b));
     }
 
+    /// Duplicating a holder shares one charge; reconstructing an independent
+    /// object on thaw adds another, even over a lowered limit. Neither
+    /// refund can consume the baseline or the other object's live charge.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_shared_and_thawed_object_refunds() {
+        use alloc::sync::Arc;
+
+        static L: ObjLedger = ObjLedger::new(u64::MAX);
+        let (base, n): (u64, u64) = kani::any();
+        // The forced-add API requires the restored objects to be representable.
+        let Some(one) = base.checked_add(n) else {
+            return;
+        };
+        let Some(two) = one.checked_add(n) else {
+            return;
+        };
+        L.add_forced(base);
+        let original = Arc::new(L.charge(n).unwrap());
+        let alias = Arc::clone(&original);
+        L.set_max(0);
+        let restored = L.charge_forced(n);
+        assert_eq!(L.used(), two);
+        drop(original);
+        assert_eq!(L.used(), two);
+        if kani::any() {
+            drop(alias);
+            assert_eq!(L.used(), one);
+            drop(restored);
+        } else {
+            drop(restored);
+            assert_eq!(L.used(), one);
+            drop(alias);
+        }
+        assert_eq!(L.used(), base);
+        assert_eq!(L.max(), 0);
+    }
+
     /// Teardown releases everything, whatever was charged.
     #[kani::proof]
     fn prove_reset_releases_all() {
