@@ -116,3 +116,22 @@ fn shootdown_ack_implies_no_stale_translation() {
         cpu1.join().unwrap();
     });
 }
+
+#[test]
+fn exhausted_generation_rejects_stale_ack_even_on_retry() {
+    loom::model(|| {
+        let m = Machine::new();
+        let mut g = u64::MAX;
+        m.cells().publish(g);
+        m.cells().ack(1, g);
+        m.tlb1.store(OLD, Ordering::Relaxed);
+        m.pte.store(NEW, Ordering::Release);
+        for _ in 0..2 {
+            assert!(!shootdown(&mut g, &mut Init(&m), OLD, 1));
+            assert_eq!(g, u64::MAX);
+            assert_eq!(m.cells().read(), g);
+            assert!(!m.ipi1.load(Ordering::Acquire));
+            assert_eq!(m.tlb1.load(Ordering::Relaxed), OLD);
+        }
+    });
+}

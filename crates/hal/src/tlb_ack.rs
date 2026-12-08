@@ -24,6 +24,22 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+/// Never reuse a generation: stale ACK cells can survive indefinitely.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures match r {
+        Some(g) => g as int == old_gen as int + 1,
+        None => old_gen == u64::MAX,
+    },
+))]
+#[inline]
+pub fn next_generation(old_gen: u64) -> Option<u64> {
+    if old_gen == u64::MAX {
+        None // exhausted
+    } else {
+        Some(old_gen + 1)
+    }
+}
+
 /// CPU `c` still holds up generation `g`: it is a target other than the
 /// initiator `me` and has not acknowledged `g`.
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>

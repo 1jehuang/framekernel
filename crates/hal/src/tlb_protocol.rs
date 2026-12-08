@@ -56,8 +56,11 @@ pub fn shootdown<A: Initiator>(generation: &mut u64, a: &mut A, va: u64, spins: 
     if !any {
         return true;
     }
-    *generation += 1;
-    let g = *generation;
+    let Some(g) = crate::tlb_ack::next_generation(*generation) else {
+        // No fresh generation means no remote flush can be certified.
+        return false;
+    };
+    *generation = g;
     a.publish(g);
     let mut c = 0;
     while c < a.cpus() {

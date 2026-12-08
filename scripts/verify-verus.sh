@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|None // exhausted|Some(0) // exhausted|shootdown reuses generation zero on exhaustion"
   "crates/kernel/verus/vfs_errno.rs|crates/kernel/src/vfs_errno.rs|return Ok(RenameAct::Noop); // rename same inode|return Ok(RenameAct::Move); // rename same inode|rename changes two names of the same inode"
   "crates/kernel/verus/vfs_errno.rs|crates/kernel/src/vfs_errno.rs|return Err(Fail::Exist); // link dst|return Err(Fail::Perm); // link dst|link to existing destination reports the wrong errno"
   "crates/kernel/verus/vfs_errno.rs|crates/kernel/src/vfs_errno.rs|Kind::Dir => Err(Fail::IsDir),    // unlink dir|Kind::Dir => Ok(()), // unlink dir|unlink decision accepts a directory"
