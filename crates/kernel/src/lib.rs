@@ -75,6 +75,7 @@ pub mod snapshot_seal;
 pub mod stats;
 pub mod syscall_policy;
 pub mod tarfs;
+mod tenant_route;
 pub mod thread;
 pub mod timedwait;
 pub(crate) mod unix_keys;

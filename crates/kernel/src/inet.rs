@@ -375,28 +375,19 @@ impl Stack {
     /// Returns the destination and whether it is external.
     fn route(&self, ep: IpEndpoint) -> Result<(IpEndpoint, bool), i64> {
         let IpAddress::Ipv4(ip) = ep.addr;
-        // Tenant sockets must never select IMDS, even if the NIC address
-        // would alias it to loopback. Trusted boot traffic does not use Stack.
-        if ip.octets() == [169, 254, 169, 254] {
-            return Err(EACCES);
-        }
-        if ip.is_unspecified() {
-            return Ok((
+        use crate::tenant_route::{Route, classify};
+        let host = self
+            .ext
+            .as_ref()
+            .map(|e| u32::from_be_bytes(e.addr.octets()));
+        match classify(u32::from_be_bytes(ip.octets()), host) {
+            Route::Local => Ok((
                 IpEndpoint::new(IpAddress::Ipv4(loopback_ip()), ep.port),
                 false,
-            ));
-        }
-        if ip.octets()[0] == 127 {
-            if ip != loopback_ip() {
-                return Err(ENETUNREACH);
-            }
-            return Ok((ep, false));
-        }
-        match self.ext.as_ref() {
-            // The host NIC address is not an alias for tenant loopback.
-            Some(e) if e.addr == ip => Err(EACCES),
-            Some(_) if !ip.is_broadcast() && !ip.is_multicast() => Ok((ep, true)),
-            _ => Err(ENETUNREACH),
+            )),
+            Route::External => Ok((ep, true)),
+            Route::Denied => Err(EACCES),
+            Route::Unreachable => Err(ENETUNREACH),
         }
     }
 

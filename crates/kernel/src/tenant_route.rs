@@ -1,0 +1,40 @@
+//! IPv4 route policy for tenant sockets, on network-order address values.
+//! This decision does not authenticate a remote service or constrain proxies.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum Route {
+    Local,
+    External,
+    Denied,
+    Unreachable,
+}
+
+/// Classify before any socket allocation, local rewrite, or NIC selection.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    (r == Route::Local) == (dst == 0 || dst == 0x7f000001),
+    (r == Route::Denied) == (dst == 0xa9fea9fe ||
+        (dst != 0 && !(0x7f000000 <= dst <= 0x7fffffff) && host == Some(dst))),
+    (r == Route::External) == (host.is_some() && host != Some(dst) &&
+        dst != 0 && dst != 0xa9fea9fe && dst != u32::MAX &&
+        !(0x7f000000 <= dst <= 0x7fffffff) && !(0xe0000000 <= dst <= 0xefffffff)),
+))]
+pub(crate) fn classify(dst: u32, host: Option<u32>) -> Route {
+    if dst == 0xa9fea9fe {
+        return Route::Denied;
+    }
+    if dst == 0 || dst == 0x7f000001 {
+        return Route::Local;
+    }
+    if dst >= 0x7f000000 && dst <= 0x7fffffff {
+        return Route::Unreachable;
+    }
+    match host {
+        Some(addr) if addr == dst => Route::Denied,
+        Some(_) if dst != u32::MAX && (dst < 0xe0000000 || dst > 0xefffffff) => Route::External,
+        _ => Route::Unreachable,
+    }
+}

@@ -2,6 +2,14 @@
 
 Scope: untrusted Jcode execution on shared AWS Nitro bare metal. These are end-to-end closure items, not a count of missing lemmas. Existing partial evidence does not close a row. P0 underpins P1; both underpin P2. Set numeric service objectives and an explicit adversary model before signing off performance or security.
 
+**December 8 release decision: do not admit mutually untrusted tenants on shared metal.**
+The following results narrow specific obligations. They are not all from the same clean image.
+
+* `scripts/verify-verus.sh --roots crates/kernel/verus/tenant_route.rs` checked the production IPv4 route decision for every destination and every optional host address (3 verified, 2 mutations rejected). No metadata address or own NIC address can select external routing. Local rewrites and errno are checked by integration tests. All 338 kernel library tests passed on the hosted runner. Not covered: proxy-mediated access, tenant network policy outside this route, or actual NIC behavior.
+* `819758b`: Kani checked exact FD scan-hint updates and inheritance on four-slot production tables. This does not establish arbitrary-size lifecycle or cross-process authority.
+* `565c20c`: a fresh two-vCPU guest passed strict explicit-cancel and timeout tests with an overlapping peer. See `docs/traces/strict-worker-cancellation-2026-12-08.md` for hashes and the dirty-tree boundary.
+* Next isolation gate: connect CPU unmapping and acknowledged invalidation **and** device unmapping and acknowledged retirement to the same allocator reuse transition. Neither the frame-mint registry check nor the linked EFI usercopy replay (both copy sites, EFAULT continuation, eight direct call windows) proves that transition. Require same-revision SMP and Nitro evidence before release.
+
 ## P0: memory, privilege and devices
 
 - [ ] **Boot and HAL trust boundary:** Trace UEFI handoff, firmware memory map, ACPI/AP initialization, reserved regions and every safe HAL capability to its unsafe implementation. State hardware, firmware, compiler and assembly assumptions.

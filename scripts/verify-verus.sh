@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/kernel/verus/tenant_route.rs|crates/kernel/src/tenant_route.rs|if dst == 0xa9fea9fe {|if dst == 0xa9fea9ff {|wrong tenant metadata exclusion"
+  "crates/kernel/verus/tenant_route.rs|crates/kernel/src/tenant_route.rs|Some(addr) if addr == dst => Route::Denied|Some(addr) if addr == dst => Route::External|tenant routes to own host NIC"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|None // exhausted|Some(0) // exhausted|shootdown reuses generation zero on exhaustion"
   "crates/kernel/verus/vfs_errno.rs|crates/kernel/src/vfs_errno.rs|return Ok(RenameAct::Noop); // rename same inode|return Ok(RenameAct::Move); // rename same inode|rename changes two names of the same inode"
   "crates/kernel/verus/vfs_errno.rs|crates/kernel/src/vfs_errno.rs|return Err(Fail::Exist); // link dst|return Err(Fail::Perm); // link dst|link to existing destination reports the wrong errno"
