@@ -13,9 +13,29 @@ static STACK: SpinLock<Option<Stack>> = SpinLock::new(None);
 
 /// A namespace outlives any process while a duplicated descriptor owns it.
 /// Allocate the actual socket stack lazily, only when the namespace uses IP.
-pub(super) type InetNamespace = Arc<SpinLock<Option<Stack>>>;
+pub(super) struct Namespace {
+    policy: inet::EgressPolicy,
+    stack: SpinLock<Option<Stack>>,
+}
+
+#[cfg(test)]
+impl Namespace {
+    pub(super) fn policy(&self) -> &inet::EgressPolicy {
+        &self.policy
+    }
+}
+
+pub(super) type InetNamespace = Arc<Namespace>;
+
 pub(super) fn new_namespace() -> InetNamespace {
-    Arc::new(SpinLock::new(None))
+    namespace_with_egress(inet::EgressPolicy::default())
+}
+
+pub(super) fn namespace_with_egress(policy: inet::EgressPolicy) -> InetNamespace {
+    Arc::new(Namespace {
+        policy,
+        stack: SpinLock::new(None),
+    })
 }
 
 fn with_stack<R>(ns: &InetNamespace, f: impl FnOnce(&mut Stack) -> R) -> R {
@@ -28,14 +48,15 @@ fn with_stack<R>(ns: &InetNamespace, f: impl FnOnce(&mut Stack) -> R) -> R {
 fn with_stack_quiet<R>(ns: &InetNamespace, f: impl FnOnce(&mut Stack) -> R) -> R {
     let now_ms = tasks::now_ns() / 1_000_000;
     let mut g = STACK.lock();
-    let mut local = ns.lock();
-    g.get_or_insert_with(|| Stack::new(now_ms)).with_loopback(
-        local.get_or_insert_with(|| Stack::new(now_ms)),
-        |st| {
-            st.poll(now_ms);
-            f(st)
-        },
-    )
+    let mut local = ns.stack.lock();
+    g.get_or_insert_with(|| Stack::with_policy(now_ms, inet::EgressPolicy::default()))
+        .with_loopback(
+            local.get_or_insert_with(|| Stack::with_policy(now_ms, ns.policy.clone())),
+            |st| {
+                st.poll(now_ms);
+                f(st)
+            },
+        )
 }
 
 /// Hand the external NIC (with its DHCP lease) to the socket stack:
@@ -48,7 +69,9 @@ pub(crate) fn attach_external(
 ) {
     STACK
         .lock()
-        .get_or_insert_with(|| Stack::new(tasks::now_ns() / 1_000_000))
+        .get_or_insert_with(|| {
+            Stack::with_policy(tasks::now_ns() / 1_000_000, inet::EgressPolicy::default())
+        })
         .attach_ext(nic, mac, cfg);
     *EXT_DNS.lock() = dns;
 }

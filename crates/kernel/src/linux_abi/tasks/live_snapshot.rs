@@ -348,6 +348,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
     let Some(pml4) = paging::clone_user_pml4(paging::active_pml4()) else {
         return SyscallAction::Return(-ENOMEM);
     };
+    // A snapshot carries process state, not the launcher's network grants.
     let inet_ns = inet_sys::new_namespace();
     let mut members: Vec<Member> = Vec::with_capacity(order.len());
     let mut index = alloc::vec![cur.pid];
@@ -517,6 +518,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     let srcs = core::iter::once((&snap.proc, snap.regs, usize::MAX))
         .chain(snap.members.iter().map(|m| (&m.proc, m.regs, m.parent)));
     let mut tree: Vec<(ProcessContext, UserRegs)> = Vec::with_capacity(spaces.len());
+    // Neither the restorer's nor the captured process's grants authorize a clone.
     let inet_ns = inet_sys::new_namespace();
     for ((src, regs, parent), pml4) in srcs.zip(spaces) {
         let pid = take_id();
@@ -671,8 +673,11 @@ mod thaw_tests {
 
     #[test]
     fn inet_namespace_snapshot_and_rights_provenance() {
-        let mut root = ProcessContext::new(11, CowVfs::new(4096));
+        let grant = crate::inet::EgressPolicy::only([(6, [192, 0, 2, 8], 443)]);
+        let deny = crate::inet::EgressPolicy::default();
+        let mut root = ProcessContext::new_with_egress(11, CowVfs::new(4096), grant.clone());
         let other = ProcessContext::new(12, CowVfs::new(4096));
+        assert_eq!(other.inet_ns.policy(), &deny);
         assert!(!Arc::ptr_eq(&root.inet_ns, &other.inet_ns));
         let socket = usize::try_from(root.sys_socket(2, 2, 0)).unwrap();
         let (tx, rx) = root.local_pair(false).unwrap();
@@ -689,8 +694,10 @@ mod thaw_tests {
             )
             .unwrap();
         let mut fork = spawn_child_context(&root, 13).unwrap();
+        assert_eq!(fork.inet_ns.policy(), &grant);
         assert!(Arc::ptr_eq(&root.inet_ns, &fork.inet_ns));
         let mut frozen = capture(&fork, 0, inet_sys::new_namespace());
+        assert_eq!(frozen.inet_ns.policy(), &deny);
         ProcessContext::detach_snapshot_fds(&mut [&mut frozen], true);
         assert!(matches!(frozen.fds[socket], Some(FdEntry::Reset)));
         let Some(FdEntry::Local(receiver)) = &frozen.fds[rx] else {
@@ -710,6 +717,7 @@ mod thaw_tests {
         let ns = inet_sys::new_namespace();
         let mut clone = capture(&frozen, 14, ns.clone());
         let mut member = capture(&frozen, 15, ns);
+        assert_eq!(clone.inet_ns.policy(), &deny);
         assert!(Arc::ptr_eq(&clone.inet_ns, &member.inet_ns));
         assert!(!Arc::ptr_eq(&clone.inet_ns, &frozen.inet_ns));
         assert!(!Arc::ptr_eq(&clone.inet_ns, &root.inet_ns));

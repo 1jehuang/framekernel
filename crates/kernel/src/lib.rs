@@ -197,6 +197,30 @@ fn run_build_fixture_in(
     argv: &[&str],
     cwd: &str,
 ) -> (linux_abi::ProcessContext, i32) {
+    run_fixture_with_egress(vfs, pid, path, argv, cwd, inet::EgressPolicy::default())
+}
+
+// Only these trusted boot fixtures grant external endpoints. Never derive
+// authority from a tenant executable name, argv, DNS reply or writable VFS.
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+fn fixture_egress(ip: [u8; 4], port: u16, dns: bool) -> inet::EgressPolicy {
+    let mut grants = alloc::vec![(6, ip, port)];
+    if let Some(d) = linux_abi::external_dns().filter(|_| dns) {
+        grants.push((17, d, 53));
+        grants.push((6, d, 53));
+    }
+    inet::EgressPolicy::only(grants)
+}
+
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+fn run_fixture_with_egress(
+    vfs: vfs::CowVfs,
+    pid: i64,
+    path: &str,
+    argv: &[&str],
+    cwd: &str,
+    egress: inet::EgressPolicy,
+) -> (linux_abi::ProcessContext, i32) {
     stats::reset();
     let t0 = hal::rng::rdtsc();
     let image = vfs.read_file("/", path).expect("fixture executable exists");
@@ -218,7 +242,7 @@ fn run_build_fixture_in(
         ],
     )
     .expect("load acceptance fixture");
-    let mut process = linux_abi::ProcessContext::new(pid, vfs);
+    let mut process = linux_abi::ProcessContext::new_with_egress(pid, vfs, egress);
     process.cwd = String::from(cwd);
     process.exe = String::from(path);
     linux_abi::set_current_process(process);
@@ -2383,15 +2407,45 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         vfs.write_file("/", "/etc/resolv.conf", conf.as_bytes())
                             .expect("write /etc/resolv.conf");
                     }
+                    if vfs.read_file("/", "/bin/net-grant-thaw").is_ok() {
+                        let (_, grant_status) = run_fixture_with_egress(
+                            vfs.fork(),
+                            117,
+                            "/bin/net-grant-thaw",
+                            &["/bin/net-grant-thaw"],
+                            "/workspace",
+                            inet::EgressPolicy::only([(17, [10, 0, 2, 2], 18080)]),
+                        );
+                        assert_eq!(grant_status, 0, "fork/thaw egress authority mismatch");
+                    }
+                    let (_, denied) = run_build_fixture(
+                        vfs.fork(),
+                        117,
+                        "/bin/curl",
+                        &[
+                            "/bin/curl",
+                            "-sS",
+                            "--max-time",
+                            "5",
+                            "http://10.0.2.2:18080/egress-must-not-arrive",
+                        ],
+                    );
+                    assert_eq!(
+                        denied, 7,
+                        "default tenant must fail to connect to the live test server"
+                    );
+                    kprintln!("[rust-kernel] NET egress: default tenant connect denied");
                     for (pid, url) in [
                         (118, "http://10.0.2.2:18080/rust-kernel-net-probe"),
                         (119, "http://10.0.2.2.sslip.io:18080/rust-kernel-net-probe"),
                     ] {
-                        let (_, status) = run_build_fixture(
+                        let (_, status) = run_fixture_with_egress(
                             vfs.fork(),
                             pid,
                             "/bin/curl",
                             &["/bin/curl", "-sS", "--max-time", "30", url],
+                            "/workspace",
+                            fixture_egress([10, 0, 2, 2], 18080, pid == 119),
                         );
                         kprintln!("[rust-kernel] NET curl {url} exit status={status}");
                         assert_eq!(status, 0, "guest curl {url} failed");
@@ -2410,7 +2464,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     hal::syscall::set_preempt_hook(Some(linux_abi::preempt_hook));
                     hal::trap::start_preempt_timer(hal::trap::lapic_base(), 250_000);
                     let t0 = crate::clock::tsc_to_ns(hal::rng::rdtsc());
-                    let (_, status) = run_build_fixture(
+                    let (_, status) = run_fixture_with_egress(
                         cproc.vfs.fork(),
                         120,
                         "/bin/curl",
@@ -2421,6 +2475,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                             "2",
                             "http://10.0.2.99:18080/",
                         ],
+                        "/workspace",
+                        fixture_egress([10, 0, 2, 99], 18080, false),
                     );
                     let ms = (crate::clock::tsc_to_ns(hal::rng::rdtsc()) - t0) / 1_000_000;
                     hal::trap::stop_preempt_timer();
@@ -2454,7 +2510,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         vfs.write_file("/", "/etc/resolv.conf", conf.as_bytes())
                             .expect("write /etc/resolv.conf");
                     }
-                    let (proc, status) = run_build_fixture(
+                    let (proc, status) = run_fixture_with_egress(
                         vfs,
                         121,
                         "/bin/git",
@@ -2467,6 +2523,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                             &url,
                             "/workspace/net-git/clone",
                         ],
+                        "/workspace",
+                        fixture_egress([10, 0, 2, 2], 18443, true),
                     );
                     let nonce = proc
                         .vfs

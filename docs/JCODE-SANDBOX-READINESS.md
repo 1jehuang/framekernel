@@ -61,9 +61,9 @@ Linux host. Adds:
     address as a local loopback alias. At `3df2f18`, independent execution
     roots and restored trees have separate AF_INET loopback queues and port
     reservations. Ordinary children share the parent namespace. The external
-    NIC, its egress port space, and network wakeups remain shared; other
-    routable unicast destinations can still use the NIC. This is not tenant-to-tenant isolation, a control-plane
-    allowlist, or protection against a reachable proxy. IPv6 sockets are not
+    NIC, its egress port space, and network wakeups remain shared. New tenants and restored trees deny external IPv4 by default.
+    A trusted launcher can grant exact TCP or UDP address-and-port tuples. Fork inherits those grants.
+    This is not authenticated control-plane provisioning, bandwidth isolation, or protection against an allowed proxy. IPv6 sockets are not
     supported and would need an equivalent policy before enablement.
 11. Per-tenant limits enforced and tested under abuse: memory, CPU share,
     PIDs, open files, disk, network bandwidth. One tenant's fork bomb, OOM or

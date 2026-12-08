@@ -42,6 +42,9 @@ set -e
 LOG="$RUN_DIR/qemu-rustc.serial.log"
 echo "--- host server log ---"; cat "$WWW/server.log"
 [[ $rc -eq 0 ]] || { echo "FAIL: guest run rc=$rc" >&2; exit 1; }
+grep -Fq 'NET grant: fork inherited endpoint, thaw denied it, source retained it' "$LOG" || { echo 'FAIL: no fork/thaw authority proof in guest' >&2; exit 1; }
+grep -Fq 'NET egress: default tenant connect denied' "$LOG" || { echo 'FAIL: default-deny tenant was not exercised' >&2; exit 1; }
+if grep -aFq 'GET /egress-must-not-arrive' "$WWW/server.log"; then echo 'FAIL: ungranted request reached host' >&2; exit 1; fi
 grep -q 'NET: e1000 attached to the AF_INET socket stack' "$LOG" || { echo "FAIL: e1000 not attached" >&2; exit 1; }
 grep -q 'NET curl http://10.0.2.2:18080/[^ ]* exit status=0' "$LOG" || { echo "FAIL: guest curl by address did not exit 0" >&2; exit 1; }
 grep -q 'NET curl http://10.0.2.2.sslip.io:18080/[^ ]* exit status=0' "$LOG" || { echo "FAIL: guest curl by hostname (DNS) did not exit 0" >&2; exit 1; }

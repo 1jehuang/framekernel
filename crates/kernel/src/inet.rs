@@ -56,6 +56,7 @@ pub enum Kind {
 /// Immutable destination grants. The default permits only local routes.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EgressPolicy {
+    #[cfg(test)]
     unrestricted: bool,
     endpoints: BTreeSet<(i32, [u8; 4], u16)>,
 }
@@ -64,6 +65,7 @@ impl EgressPolicy {
     /// Exact (Linux IP protocol number, IPv4 octets, host-order port) grants.
     pub fn only(grants: impl IntoIterator<Item = (i32, [u8; 4], u16)>) -> Self {
         Self {
+            #[cfg(test)]
             unrestricted: false,
             endpoints: grants.into_iter().collect(),
         }
@@ -75,7 +77,11 @@ impl EgressPolicy {
             Kind::Stream => 6,
             Kind::Dgram => 17,
         };
-        self.unrestricted || self.endpoints.contains(&(proto, ip.octets(), ep.port))
+        #[cfg(test)]
+        if self.unrestricted {
+            return true;
+        }
+        self.endpoints.contains(&(proto, ip.octets(), ep.port))
     }
 }
 
@@ -232,7 +238,8 @@ impl Sock {
 }
 
 impl Stack {
-    /// Unrestricted external unicast for trusted transport harnesses.
+    /// Unrestricted external unicast for transport unit tests only.
+    #[cfg(test)]
     pub fn new(now_ms: u64) -> Self {
         Self::with_policy(
             now_ms,

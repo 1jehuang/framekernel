@@ -189,6 +189,7 @@ fi
 # NET_CURL=1 (run-qemu-net-curl.sh): the host's real curl, run in the guest
 # against the host through the e1000 + AF_INET socket path.
 if [[ -n "${NET_CURL:-}" ]]; then
+  gcc -O2 -Wall -Wextra -Werror -static "$ROOT/crates/usertest/net_grant_thaw.c" -o "$STAGE/bin/net-grant-thaw"
   cp -L "$(command -v curl)" "$STAGE/bin/curl"
   copy_shared_deps "$STAGE/bin/curl"
 fi

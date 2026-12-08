@@ -1515,6 +1515,12 @@ impl ProcessContext {
         Self::with_inet_ns(pid, vfs, inet_sys::new_namespace())
     }
 
+    /// Launch with trusted, immutable network authority. Ordinary launches and
+    /// restored images use a fresh namespace with external egress denied.
+    pub fn new_with_egress(pid: i64, vfs: CowVfs, policy: crate::inet::EgressPolicy) -> Self {
+        Self::with_inet_ns(pid, vfs, inet_sys::namespace_with_egress(policy))
+    }
+
     fn with_inet_ns(pid: i64, vfs: CowVfs, inet_ns: inet_sys::InetNamespace) -> Self {
         let mut fds: Vec<Option<FdEntry>> = alloc::vec![None; MAX_FDS];
         fds[0] = Some(FdEntry::File {

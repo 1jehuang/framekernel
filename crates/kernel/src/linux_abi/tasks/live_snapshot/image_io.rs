@@ -1485,6 +1485,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     // Templates; any failure drops them with their FDs closed.
     let mut tmpls: Vec<ProcessContext> = Vec::with_capacity(n);
     let mut bad = false;
+    // Image bytes and the importing context cannot authorize external destinations.
     let inet_ns = inet_sys::new_namespace();
     for (pidx, pi) in img.procs.iter().enumerate() {
         let mut t = capture(cur, 0, inet_ns.clone());
