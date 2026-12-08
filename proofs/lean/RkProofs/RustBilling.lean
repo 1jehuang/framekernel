@@ -158,6 +158,30 @@ theorem chargeStep_backward (acc since now : Nat) (ha : acc ≤ U64_MAX) (h : no
     chargeStep acc since now = acc := by
   unfold chargeStep; simp only []; (repeat' split) <;> omega
 
+/-- Samples within one uninterrupted `runq::Running` dispatch. -/
+def billedSamples (acc cursor : Nat) : List Nat → Nat
+  | [] => acc
+  | t :: ts => billedSamples (chargeStep acc cursor t) (max cursor t) ts
+
+/-- Even repeated or backward reads cannot double bill: only the greatest
+observed timestamp matters, including when the accumulator saturates. -/
+theorem billedSamples_exact (ts : List Nat) (acc cursor : Nat)
+    (ha : acc ≤ U64_MAX) (ht : ∀ t ∈ ts, t ≤ U64_MAX) :
+    billedSamples acc cursor ts = min (acc + (ts.foldl max cursor - cursor)) U64_MAX := by
+  induction ts generalizing acc cursor with
+  | nil => simp [billedSamples, Nat.min_eq_left ha]
+  | cons t ts ih =>
+    have h := (chargeStep_spec acc cursor t ha (ht t (by simp))).1
+    have bound : chargeStep acc cursor t ≤ U64_MAX := h ▸ Nat.min_le_right ..
+    have grows (xs : List Nat) (c : Nat) : c ≤ xs.foldl max c := by
+      induction xs generalizing c with
+      | nil => exact Nat.le_refl _
+      | cons x xs ih' => exact Nat.le_trans (Nat.le_max_left ..) (ih' (max c x))
+    have := grows ts (max cursor t)
+    simp only [billedSamples, List.foldl_cons]
+    rw [ih _ _ bound (fun x hx => ht x (List.mem_cons_of_mem _ hx)), h]
+    omega
+
 /-- One CPU's scheduler event (`Ev` in the Verus model). -/
 inductive Ev | dispatch (t : Nat) | release (t : Nat) | sample (t : Nat)
 

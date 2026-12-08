@@ -92,3 +92,5 @@ Follow-up at `c3b4af3`: `QEMU_STALL_SECS=45 scripts/run-qemu-xboot.sh` passed al
 Replay the checklist's commit-reference checks with `python3 scripts/verify-serverless-evidence.py` and `python3 scripts/test-serverless-evidence.py` (`8408920`). Reachability makes a reference auditable; it does not validate the claim attached to it.
 
 Worker artifact replay: `7cea8d9` records the host-built candidate and guest evidence. Run `python3 scripts/check-worker-artifacts.py` to check the five local artifacts. A missing artifact is not a passing replay. This does not certify a guest build or Nitro execution.
+
+`RustBilling.billedSamples_exact` proves that during one uninterrupted dispatch any finite sequence of repeated, backward or forward u64 timestamps charges only the high-water advance, capped at u64::MAX. Replay: `cd proofs/lean && lake env lean RkProofs/RustBilling.lean`. This models `runq::Running::sample`, not dispatch, migration, or the source-to-model correspondence.
