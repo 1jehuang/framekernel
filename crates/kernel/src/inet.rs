@@ -801,6 +801,19 @@ impl Stack {
         }
     }
 
+    /// smoltcp binds UDP by local port. A connected descriptor must also
+    /// match the remote endpoint, including for MSG_PEEK and poll/epoll.
+    /// No pump inside: at most UDP_SLOTS already-queued datagrams are visited.
+    fn udp_rx<'a>(&'a mut self, s: &Sock, h: SocketHandle) -> &'a mut udp::Socket<'static> {
+        let u = self.smut(s.ext).get_mut::<udp::Socket>(h);
+        if let Some(peer) = s.peer {
+            while u.peek().is_ok_and(|(_, meta)| meta.endpoint != peer) {
+                let _ = u.recv();
+            }
+        }
+        u
+    }
+
     /// `recv`/`recvfrom`: bytes read and the sender. `peek` leaves data
     /// queued. A UDP datagram larger than `buf` is truncated and the
     /// full length is returned in `.2` (for `MSG_TRUNC`).
@@ -813,7 +826,7 @@ impl Stack {
         self.pump();
         match s.state {
             State::Udp(h) => {
-                let u = self.smut(s.ext).get_mut::<udp::Socket>(h);
+                let u = self.udp_rx(s, h);
                 let r = if peek {
                     u.peek().map(|(d, m)| (d, *m))
                 } else {
@@ -1015,7 +1028,7 @@ impl Stack {
                 r
             }
             State::Udp(h) => {
-                let u = self.sref(s.ext).get::<udp::Socket>(*h);
+                let u = self.udp_rx(s, *h);
                 let mut r = 0;
                 if u.can_recv() || s.shut_rd {
                     r |= POLLIN;
@@ -1056,6 +1069,34 @@ mod tests {
         let (a, peer) = st.accept(&mut l).unwrap();
         assert_eq!(peer, st.local_addr(&c));
         (l, c, a)
+    }
+
+    #[test]
+    fn connected_udp_ignores_foreign_sender_in_poll_peek_and_read() {
+        let mut st = Stack::new(0);
+        let (mut listener, mut peer, mut other) = (
+            Sock::new(Kind::Dgram),
+            Sock::new(Kind::Dgram),
+            Sock::new(Kind::Dgram),
+        );
+        st.bind(&mut listener, lo(4401)).unwrap();
+        st.bind(&mut peer, lo(4402)).unwrap();
+        st.bind(&mut other, lo(4403)).unwrap();
+        st.connect(&mut listener, lo(4402)).unwrap();
+        st.send(&mut other, b"X", Some(lo(4401))).unwrap();
+        assert_eq!(st.readiness(&listener) & POLLIN, 0);
+        assert_eq!(st.recv(&mut listener, &mut [0], true), Err(EAGAIN));
+        st.send(&mut other, b"Y", Some(lo(4401))).unwrap();
+        st.send(&mut peer, b"P", Some(lo(4401))).unwrap();
+        let mut byte = [0];
+        for peek in [true, false] {
+            assert_eq!(
+                st.recv(&mut listener, &mut byte, peek),
+                Ok((1, Some(lo(4402)), 1))
+            );
+            assert_eq!(byte, *b"P");
+        }
+        assert_eq!(st.readiness(&listener) & POLLIN, 0);
     }
 
     #[test]
