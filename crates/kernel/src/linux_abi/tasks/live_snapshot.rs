@@ -540,7 +540,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         &mut s,
         tree,
         ntasks,
-        |tree, s| {
+        |tree| {
             // Object snapshots can fail after cloning some members. The tree is
             // private until every shared mapping is ready.
             snapshot_shm(tree.iter_mut().map(|t| &mut t.0))?;
@@ -550,11 +550,6 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
                     v.shm = o;
                 }
             }
-            // Frozen zombies stay waitable by their (cloned) parents.
-            for &(parent, vpid, status) in &snap.zombies {
-                let zp = tree[parent].0.pid;
-                s.zombies.push((zp, take_id(), status, vpid));
-            }
             // Pipes/sockets reaching live processes outside the tree are cut; those
             // between its members are copied and stay connected.
             {
@@ -563,6 +558,13 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
                 ProcessContext::sever_external_fds(&mut procs);
             }
             Some(())
+        },
+        |tree, s| {
+            // Frozen zombies stay waitable by their (cloned) parents.
+            for &(parent, vpid, status) in &snap.zombies {
+                let zp = tree[parent].0.pid;
+                s.zombies.push((zp, take_id(), status, vpid));
+            }
         },
         |space| {
             let _ = paging::destroy_user_pml4(space);
@@ -583,16 +585,19 @@ fn finish_thaw(
     s: &mut Sched,
     mut tree: ThawTree,
     ntasks: u64,
-    prepare: impl FnOnce(&mut ThawTree, &mut Sched) -> Option<()>,
+    prepare: impl FnOnce(&mut ThawTree) -> Option<()>,
+    publish_zombies: impl FnOnce(&ThawTree, &mut Sched),
     mut destroy_space: impl FnMut(u64),
 ) -> Result<i64, i64> {
-    if prepare(&mut tree, s).is_none() {
+    if prepare(&mut tree).is_none() {
         for (proc, _) in tree {
             destroy_space(proc.task.pml4);
         }
         s.pids.abort_spawn(ntasks);
         return Err(-ENOMEM);
     }
+    // Fallible preparation has no access to the live scheduler.
+    publish_zombies(&tree, s);
     let root = tree[0].0.pid;
     for (proc, regs) in tree {
         let pid = proc.pid;
@@ -690,13 +695,29 @@ mod thaw_tests {
                 })
                 .collect()
         };
+        s.zombies.push((1, 7, 42, 3));
         // Two live processes, but four pid charges (threads/zombies included).
         s.pids.spawn(4).unwrap();
         let mut destroyed = Vec::new();
         assert_eq!(
-            finish_thaw(&mut s, tree(), 4, |_, _| None, |p| destroyed.push(p)),
+            finish_thaw(
+                &mut s,
+                tree(),
+                4,
+                |t| {
+                    // Simulate rejection after preparing the first private member.
+                    t[0].0
+                        .vfs
+                        .write_file("/workspace", "prepared", b"x")
+                        .unwrap();
+                    None
+                },
+                |_, _| panic!("published zombies for rejected tree"),
+                |p| destroyed.push(p)
+            ),
             Err(-ENOMEM)
         );
+        assert_eq!(s.zombies, [(1, 7, 42, 3)]);
         assert_eq!(destroyed, [20 * PAGE_SIZE, 21 * PAGE_SIZE]);
         assert_eq!(s.pids.used(), 1);
         assert_eq!(s.ns_refs.get(&8), Some(&1));
@@ -710,11 +731,13 @@ mod thaw_tests {
                 &mut s,
                 tree(),
                 4,
-                |t, _| snapshot_shm(t.iter_mut().map(|p| &mut p.0)),
+                |t| snapshot_shm(t.iter_mut().map(|p| &mut p.0)),
+                |t, s| s.zombies.push((t[0].0.pid, 22, 0, 4)),
                 |_| panic!("destroyed published space")
             ),
             Ok(20)
         );
+        assert_eq!(s.zombies, [(1, 7, 42, 3), (20, 22, 0, 4)]);
         assert_eq!(s.ns_refs.get(&9), Some(&2));
         assert_eq!(s.pids.used(), 5);
         assert!(s.parked.contains_key(&20) && s.parked.contains_key(&21));
