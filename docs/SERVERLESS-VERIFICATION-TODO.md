@@ -96,3 +96,7 @@ Replay the checklist's commit-reference checks with `python3 scripts/verify-serv
 Worker artifact replay: `7cea8d9` records the host-built candidate and guest evidence. Run `python3 scripts/check-worker-artifacts.py` to check the five local artifacts. A missing artifact is not a passing replay. This does not certify a guest build or Nitro execution.
 
 `RustBilling.billedSamples_exact` proves that during one uninterrupted dispatch any finite sequence of repeated, backward or forward u64 timestamps charges only the high-water advance, capped at u64::MAX. Replay: `cd proofs/lean && lake env lean RkProofs/RustBilling.lean`. This models `runq::Running::sample`, not dispatch, migration, or the source-to-model correspondence.
+
+At `1735c01`, linked usercopy checks cover the successful return path and restart-equivalence of the copy loop under stable mappings and an intact call frame. See `docs/traces/usercopy-success-return.md` and `docs/traces/usercopy-restart-receipt.md`. Neither claim establishes fault delivery or safety across a concurrent remap.
+
+Quota receipts: `f9cf8ab` checks final-reference refund and independently restored objects. `0d24ef0` checks two outstanding receipts on one tenant after limits are lowered. Neither establishes that every private allocation site charges the correct tenant. Bounds and replay commands: `docs/QUOTA-SHARED-REFUND-PROOF.md` and `docs/QUOTA-RECEIPT-PROOF.md`.
