@@ -13,21 +13,25 @@ unset CARGO_TARGET_DIR
 export SMP=4 CARGO_NET_OFFLINE=true
 mkdir -p target
 tar -cf target/dyn-rootfs.tar --files-from /dev/null
-run() { timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1; }
+evidence=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/trampoline-receipt.XXXXXXXX")
+printf '%s\n' "$revision" >"$evidence/revision"
+printf 'Trampoline boot logs: %s\n' "$evidence"
+run() { timeout 300 scripts/run-qemu.sh >"$log" 2>&1; }
 handoff_marker='[rust-kernel] snapshot host key:'
 expect_refusal() {
     local rc=0
     run || rc=$?
     [[ $rc == 35 ]]
-    grep -aF "UEFI handoff failed: $1" target/serial.log
-    if grep -aFq "$handoff_marker" target/serial.log; then
+    grep -aF "UEFI handoff failed: $1" "$log"
+    if grep -aFq "$handoff_marker" "$log"; then
         echo 'Refused boot also reported successful firmware handoff' >&2
         exit 1
     fi
 }
-run || { tail -40 target/serial.log; exit 1; }
-grep -aFq "$handoff_marker" target/serial.log
-grep -aF '4/4 CPUs online' target/serial.log
+log="$evidence/normal.log"
+run || { tail -40 "$log"; exit 1; }
+grep -aFq "$handoff_marker" "$log"
+grep -aF '4/4 CPUs online' "$log"
 cp crates/boot-uefi/src/uefi.rs target/original.rs
 python3 - <<'PY'
 from pathlib import Path
@@ -39,6 +43,7 @@ p.write_text(s.replace(a, '''    // SAFETY: test fixture owns a live physical-ad
     assert_eq!(unsafe { (bs.allocate_pages)(2, 1, 1, &mut trampoline) }, 0);
 ''' + a))
 PY
+log="$evidence/reservation-refused.log"
 expect_refusal 'cannot reserve AP trampoline page'
 # Ask OVMF for EfiLoaderData at the correct address. Allocation succeeds,
 # but this is not the loader-code reservation the handoff must observe.
@@ -49,4 +54,5 @@ a = 'EFI_ALLOCATE_ADDRESS, EFI_LOADER_CODE, 1, &mut trampoline'
 assert s.count(a) == 1
 Path('crates/boot-uefi/src/uefi.rs').write_text(s.replace(a, 'EFI_ALLOCATE_ADDRESS, 2, 1, &mut trampoline'))
 PY
+log="$evidence/wrong-map-type.log"
 expect_refusal 'final UEFI map does not confirm AP trampoline reservation'
