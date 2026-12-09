@@ -2906,6 +2906,54 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     );
                     assert_eq!(cg_status, 0, "M48b: cargo --version exited non-zero");
                 }
+            } else if cfg!(feature = "memcg-peer-probe")
+                && dyn_vfs.read_file("/", "/bin/memcg_peer").is_ok()
+            {
+                // Single BSP acceptance fixture: hold a peer-owned frame across a
+                // different Ring 3 tenant's OOM and waitpid, then launch the peer.
+                use core::sync::atomic::Ordering::Relaxed;
+                use hal::mm;
+                let mut dyn_vfs = dyn_vfs;
+                let victim = mm::current_domain();
+                let peer = 2;
+                assert_ne!(peer, victim);
+                mm::set_current_domain(peer);
+                linux_abi::set_memcg_quota_for(peer, 4096);
+                let held = mm::alloc_frame_charged().expect("peer reservation");
+                let before = mm::domain_stats(peer);
+                assert_eq!(before, (1, 4096));
+                let kills = linux_abi::memcg_oom_kills();
+                mm::set_current_domain(victim);
+                let vk = linux_abi::memcg_oom_kills();
+                let (_, status) = run_build_fixture(
+                    dyn_vfs.fork(),
+                    121,
+                    "/bin/memcg_launch",
+                    &["/bin/memcg_launch"],
+                );
+                let vt = hal::percpu::session_tenant();
+                assert_eq!(status, 0);
+                assert_eq!(linux_abi::memcg_oom_kills(), vk + 1);
+                mm::set_current_domain(peer);
+                assert_eq!(mm::domain_stats(peer), before);
+                assert_eq!(linux_abi::memcg_oom_kills(), kills);
+                let victim_after = mm::domain_stats(victim);
+                let (_, status) =
+                    run_build_fixture(dyn_vfs, 122, "/bin/memcg_peer", &["/bin/memcg_peer"]);
+                let pt = hal::percpu::session_tenant();
+                assert_ne!(pt, vt);
+                assert_eq!(status, 0);
+                assert_eq!(linux_abi::memcg_oom_kills(), kills);
+                assert_eq!(mm::domain_stats(victim), victim_after);
+                mm::dealloc_frame(held);
+                mm::set_current_domain(victim);
+                assert_eq!(
+                    linux_abi::MEMCG_OOM_KILLS[victim as usize].load(Relaxed),
+                    vk + 1
+                );
+                kprintln!(
+                    "[memcg-peer] PASS victim_tenant={vt} domain={victim} peer_tenant={pt} domain={peer} held_frames=1 unchanged_peer_kills={kills}"
+                );
             } else if dyn_vfs.read_file("/", "/bin/memcg_launch").is_ok() {
                 // scripts/run-qemu-memcg-launch.sh: the tenant cannot lift the
                 // firmware (control-plane) memory quota from inside.

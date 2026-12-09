@@ -13,6 +13,7 @@ smoltcp = { version = "0.12", default-features = false, features = ["alloc", "me
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(rk_kani_long)'] }
 
 [features]
+memcg-peer-probe = []
 xboot-principal = []
 xboot-peer = ["xboot-principal"]
 # Count HAL work (hal::cost) per syscall/op and print [cost] lines per workload.

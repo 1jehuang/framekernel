@@ -14,6 +14,7 @@ hal = { path = "../hal" }
 kernel = { path = "../kernel" }
 
 [features]
+memcg-peer-probe = ["kernel/memcg-peer-probe"]
 xboot-principal = ["kernel/xboot-principal"]
 xboot-peer = ["kernel/xboot-peer"]
 # Count HAL work (hal::cost) per syscall/op and print [cost] lines per workload.
