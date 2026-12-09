@@ -28,6 +28,7 @@ jobs:
           bash scripts/test-iommu-ledger-verdict.sh
           bash scripts/test-qemu-cpu-args.sh
           bash scripts/test-qemu-smap-gate.sh
+          python3 scripts/test-ap-access-readback.py
           bash scripts/test-stackguard-receipt.sh
           bash scripts/test-smp-run-dir.sh
           python3 scripts/test-noinvpcid-log.py

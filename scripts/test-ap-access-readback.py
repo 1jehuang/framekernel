@@ -1,0 +1,24 @@
+"""Offline controls for the fixed four-vCPU boot topology; no guest required."""
+from pathlib import Path
+import runpy
+import unittest
+
+passed = runpy.run_path(str(Path(__file__).with_name('check-ap-access-readback.py')))['passed']
+
+
+class ApReadback(unittest.TestCase):
+    def test_complete_topology_and_policy(self):
+        for bits in (0, 1, 3):
+            rows = [f'AP access readback: apic={cpu} bits={bits}'.encode() for cpu in (3, 1, 2)]
+            serial = b'boot diagnostic\r\n' + b'\r\n'.join(rows)
+            self.assertTrue(passed(serial, bits))
+            for cpu in (0, 2, 4):
+                with self.subTest(bits=bits, substituted=cpu):
+                    self.assertFalse(passed(serial.replace(b'apic=1', f'apic={cpu}'.encode()), bits))
+            self.assertFalse(passed(b'\n'.join(rows[:2]), bits))
+            self.assertFalse(passed(serial + b'\n' + rows[1], bits))
+            self.assertFalse(passed(serial.replace(rows[1], rows[1][:-1] + b'9'), bits))
+
+
+if __name__ == '__main__':
+    unittest.main()
