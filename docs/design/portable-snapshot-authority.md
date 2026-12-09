@@ -1,6 +1,6 @@
-# Portable snapshot authority: integration contract (not implemented)
+# Portable snapshot authority: integration contract
 
-The current `snapshot_ioctl` checks the control FD and extracts PID and parent PID. Export resolves snapshot ownership by PID; import passes only the sealed bytes to `tasks::import_snapshot`. Neither call supplies a tenant principal to `image_io::seal_key`. The boot key and a valid HMAC establish image authenticity, not authorization to restore the image into a particular worker.
+The kernel now derives a per-principal sealing key from the trusted launch context, checks frozen membership on export, rechecks identity on import, and limits thaw authority to the caller's ceiling. The local firmware fixture has demonstrated owner restore and denial to a different principal under the same firmware key. This is not authentication of the management request that assigns a production worker its principal.
 
 Required before enabling mutually untrusted workers:
 

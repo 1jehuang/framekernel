@@ -67,6 +67,11 @@ def rs_files():
 def check(files):
     errs = []
     src = {k: strip_comments(v) for k, v in files.items()}
+    _, dispatch = fn_body(src['crates/kernel/src/linux_abi.rs'], 'snapshot_ioctl')
+    predispatch = (dispatch or '').split('Some(match args.a2', 1)[0]
+    if not re.search(r'if matches!\(args\.a2, RK_SNAP_EXPORT \| RK_SNAP_IMPORT\)\s*'
+                     r'&& p\.snapshot_principal\.is_none\(\)\s*\{\s*return Some\(SyscallAction::Return\(-1\)\);', predispatch):
+        errs.append('snapshot ioctl: unassigned caller not denied before portable dispatch')
     _, loader = fn_body(src[UEFI], "load_host_key")
     if not loader or not re.search(
         r"for b in buf\.iter_mut\(\) \{\s*unsafe \{ core::ptr::write_volatile\(b, 0\) \};\s*\}\s*out\s*\}\Z",
@@ -161,6 +166,8 @@ def check(files):
 
 
 MUTANTS = [
+    ('crates/kernel/src/linux_abi.rs', 'matches!(args.a2, RK_SNAP_EXPORT | RK_SNAP_IMPORT)',
+     'matches!(args.a2, RK_SNAP_EXPORT)', 'unassigned import reaches usercopy'),
     (IMAGE_IO, "tenant_key(root, principal.get())", "tenant_key(root, 1)", "fixed principal KDF"),
     (IMAGE_IO, ".and_then(|p| p.snapshot_principal)", ".and_then(|_| core::num::NonZeroU64::new(1))", "fixed caller identity"),
     (UEFI, "unsafe { core::ptr::write_volatile(b, 0) };", "let _ = b;", "firmware buffer wipe omitted"),

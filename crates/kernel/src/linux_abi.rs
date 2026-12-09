@@ -9468,7 +9468,15 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
         let g = cur_proc().lock();
         let p = g.as_ref()?;
         match p.fds.get(args.a1 as usize).and_then(Option::as_ref) {
-            Some(FdEntry::File { path, .. }) if path == SNAPSHOT_CTL => (p.pid, p.task.parent),
+            Some(FdEntry::File { path, .. }) if path == SNAPSHOT_CTL => {
+                if matches!(args.a2, RK_SNAP_EXPORT | RK_SNAP_IMPORT)
+                    && p.snapshot_principal.is_none()
+                {
+                    // Reject before reading the request or reserving its image buffer.
+                    return Some(SyscallAction::Return(-1)); // EPERM
+                }
+                (p.pid, p.task.parent)
+            }
             _ => return None,
         }
     };
