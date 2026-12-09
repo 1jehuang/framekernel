@@ -253,7 +253,7 @@ pub fn selftest() -> Result<(), &'static str> {
         return Err("control-plane exit did not refund the owner slot");
     }
     // The replacement holds the slot when both the duplicate exit and reap occur.
-    if procs.exit_process(1, 7).is_err()
+    if procs.exit_process(1, 42).is_err()
         || procs.wait4(0, 1) != Ok((1, 7))
         || procs.wait4(0, 1).is_ok()
         || procs.tenant_pid_count(owner) != 1

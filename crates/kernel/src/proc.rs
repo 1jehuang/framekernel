@@ -130,8 +130,8 @@ impl ProcessTable {
             if let Some(cnt) = self.running_per_tenant.get_mut(&proc.tenant) {
                 *cnt = cnt.saturating_sub(1);
             }
+            proc.state = ProcState::Exited(code);
         }
-        proc.state = ProcState::Exited(code);
         Ok(())
     }
 
