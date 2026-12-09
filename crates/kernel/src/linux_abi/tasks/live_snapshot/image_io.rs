@@ -2742,6 +2742,34 @@ mod tests {
         assert!(fds_blob(&foreign, &mut ObjOut::default(), None).is_err());
     }
     #[test]
+    fn pair_queue_rejects_capabilities_and_malformed_records() {
+        let mut p = ProcessContext::new(7, CowVfs::new(0));
+        let (a, _) = p.local_pair(false).unwrap();
+        let Some(FdEntry::Local(end)) = &p.fds[a] else {
+            panic!()
+        };
+        end.inbox
+            .lock()
+            .push_back(Packet::new(b"x".to_vec(), Some(b"source".to_vec())));
+        assert!(fds_blob(&p, &mut ObjOut::default(), None).is_err());
+        {
+            let mut q = end.inbox.lock();
+            q[0].from = None;
+            q[0].rights.push(FdEntry::ConsoleOut);
+        }
+        assert!(fds_blob(&p, &mut ObjOut::default(), None).is_err());
+        end.inbox.lock().clear();
+        let mut o = ObjOut::default();
+        fds_blob(&p, &mut o, None).unwrap();
+        let wire = o.finish();
+        for (index, invalid) in [(2, 32u64), (3, 1), (4, 1), (5, u64::MAX), (6, 17), (7, 1)] {
+            let mut forged = wire.clone();
+            forged[index * 8..index * 8 + 8].copy_from_slice(&invalid.to_le_bytes());
+            assert!(objects_from_blob(&forged, &Default::default(), 0, &mut false).is_none());
+        }
+    }
+
+    #[test]
     fn foreign_local_watch_is_cut_and_not_rebound_by_fd_number() {
         let mut p = ProcessContext::new(7, CowVfs::new(0));
         let (watched, peer) = p.local_pair_kind(false, true, true).unwrap();
