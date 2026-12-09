@@ -17,6 +17,7 @@ jobs:
           python3 scripts/test-serverless-evidence.py
           python3 scripts/test-worker-artifacts.py
           python3 scripts/test-ltp-result.py
+          python3 scripts/test-ltp-input.py
           python3 scripts/verify-serverless-evidence.py
       - name: Guest verdict and PCID fallback evidence controls
         run: |
