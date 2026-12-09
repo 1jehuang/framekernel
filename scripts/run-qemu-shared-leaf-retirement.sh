@@ -4,8 +4,10 @@ set -euo pipefail
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/leaf-retire.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-cd "$root"; git archive HEAD | tar -x -C "$tmp"
-for p in crates/hal/src/{paging,tlb,tlb_plan,smp,kstack}.rs; do cp "$p" "$tmp/$p"; done
+cd "$root"
+revision=$(git rev-parse --verify 'HEAD^{commit}')
+printf 'Shared leaf retirement clean source: %s\n' "$revision"
+git archive "$revision" | tar -x -C "$tmp"
 cd "$tmp"
 python3 - <<'PY'
 from pathlib import Path
