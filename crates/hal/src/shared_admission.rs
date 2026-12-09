@@ -23,7 +23,7 @@ impl<'a, const N: usize> Registry<'a, N> {
         }
     }
 
-    #[cfg(any(test, target_os = "uefi", target_os = "none"))]
+    #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
     pub(crate) fn install(&mut self, base: u64, counts: &'a mut [u32]) {
         assert!(self.writable.is_empty() && !counts.is_empty() && base.is_multiple_of(PAGE_SIZE));
         counts.fill(0);
@@ -130,5 +130,40 @@ mod tests {
         assert_eq!((r.len(), r.extra_refs()), (0, 0));
         assert!(r.register_shm(PAGE_SIZE));
         assert!(!r.register(PAGE_SIZE));
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // Once a charged frame is issued, no occupancy pattern of the immutable
+    // cache can deny its first writable owner. Neither class can steal a key.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn issued_frame_admitted_under_cache_pressure() {
+        let mut counts = [0; 4];
+        let mut r = Registry::<4>::new();
+        r.install(PAGE_SIZE, &mut counts);
+        let frame = kani::any::<usize>();
+        kani::assume(frame < 4);
+        let mask: u8 = kani::any();
+        for i in 0..4 {
+            if i != frame && mask & (1 << i) != 0 {
+                assert!(r.register((1 + i as u64) * PAGE_SIZE));
+            }
+        }
+        let addr = (1 + frame as u64) * PAGE_SIZE;
+        assert!(r.register_shm(addr));
+        assert!(!r.register(addr));
+        assert!(!r.register_shm(addr));
+        assert_eq!(r.apply(addr, RefOp::Inc), Ok(RefStep::Keep(2)));
+        assert_eq!(r.apply(addr, RefOp::Dec), Ok(RefStep::Keep(1)));
+        assert_eq!(r.apply(addr, RefOp::Dec), Ok(RefStep::Free));
+        assert_eq!(r.apply(addr, RefOp::Dec), Err(RefErr::Untracked));
+        for i in 0..4 {
+            let cached = i != frame && mask & (1 << i) != 0;
+            assert_eq!(r.count((1 + i as u64) * PAGE_SIZE), u32::from(cached));
+        }
     }
 }

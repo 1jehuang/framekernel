@@ -1,7 +1,7 @@
 /* Regression for e58a47c. Pass distinct immutable files from the staged
  * toolchain, e.g. the two LLVM DSOs and librustc_driver. Hold their mappings
  * throughout the writable test: dropping cache owners cannot free these PTEs.
- * Use a fresh writable output path as argv[1]. */
+ * Use fresh writable output and receipt paths as argv[1] and argv[2]. */
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,7 +18,7 @@
 int main(int argc, char **argv) {
     size_t pages = 0;
     uint32_t sum = 0;
-    for (int i = 2; i < argc && pages <= CACHE_PAGES; ++i) {
+    for (int i = 3; i < argc && pages <= CACHE_PAGES; ++i) {
         int fd = open(argv[i], O_RDONLY);
         struct stat st;
         CHECK(fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 0);
@@ -45,6 +45,10 @@ int main(int argc, char **argv) {
     unsigned char last = 0;
     CHECK(pread(fd, &last, 1, bytes - PAGE) == 1 && last == 1 + (OUTPUT_PAGES - 1) % 251);
     CHECK(munmap((void *)r, bytes) == 0 && close(fd) == 0 && unlink(argv[1]) == 0);
+    FILE *receipt = fopen(argv[2], "wx");
+    CHECK(receipt != NULL);
+    CHECK(fprintf(receipt, "pressure: immutable=%zu checksum=%u writable-aliases=%u\n", pages, sum, OUTPUT_PAGES) > 0);
+    CHECK(fclose(receipt) == 0);
     printf("pressure: immutable=%zu checksum=%u writable-aliases=%u\n", pages, sum, OUTPUT_PAGES);
     return 0;
 }

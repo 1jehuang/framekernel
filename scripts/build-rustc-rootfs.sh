@@ -521,6 +521,17 @@ if [[ ${JCODE_SMOKE_DESCENDANTS:-0} == 1 && -n ${JCODE_INPUT_STAGE:-}${JCODE_PRE
   printf '%s\n' /workspace /bin/workload-init /bin/jcode-hook-peer /workspace/j-target/debug/jcode \
     > "$STAGE/workspace/acceptance.d/62-jexec-peer.run"
 fi
+# Optional pressure differential: use the actual toolchain bytes, not a
+# synthetic kernel table limit. The guest must match the native receipt.
+if [[ ${RK_SHARED_FRAME_PRESSURE:-0} == 1 ]]; then
+  cc -O2 -static -Wall -Wextra -Werror "$ROOT/crates/usertest/shared_frame_pressure.c" -o "$STAGE/bin/shared-frame-pressure"
+  inputs=("$STAGE"/usr/lib/libLLVM.so.* "$STAGE"/usr/lib/librustc_driver*.so "$DSTLIB/libcore.rmeta")
+  "$STAGE/bin/shared-frame-pressure" "$STAGE/workspace/pressure.tmp" "$STAGE/workspace/pressure.expected" "${inputs[@]}"
+  spec="$STAGE/workspace/acceptance.d/01-shared-frame-pressure"
+  printf '%s\n' /workspace /bin/shared-frame-pressure /workspace/pressure.tmp /workspace/pressure.actual "${inputs[@]#"$STAGE"}" > "$spec.run"
+  printf '%s\n' /workspace/pressure.actual /workspace/pressure.expected > "$spec.check"
+  : > "$spec.once"
+fi
 # opt/ holds the baseline-side snap bench (SNAP_BENCH=1); without it every
 # baseline snap column is silently empty (found by scripts/rehearse-4way.sh).
 tar --format=ustar -C "$STAGE" -cf "$ARCHIVE" bin lib64 usr workspace $([[ -d "$STAGE/opt" ]] && echo opt)
