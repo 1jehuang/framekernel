@@ -174,10 +174,10 @@ impl ProcessTable {
         let mut user_usec = 0u64;
         let mut system_usec = 0u64;
         for p in self.procs.values().filter(|p| p.tenant == tenant) {
-            user_usec += p.cpu_stat.user_usec;
-            system_usec += p.cpu_stat.system_usec;
+            user_usec = user_usec.saturating_add(p.cpu_stat.user_usec);
+            system_usec = system_usec.saturating_add(p.cpu_stat.system_usec);
         }
-        let usage_usec = user_usec + system_usec;
+        let usage_usec = user_usec.saturating_add(system_usec);
         format!("usage_usec {usage_usec}\nuser_usec {user_usec}\nsystem_usec {system_usec}\n")
     }
 
@@ -246,6 +246,39 @@ mod tests {
         table.exit_process(p2, 7).unwrap();
         assert_eq!(table.wait4(p1, -1), Ok((p2, 7)));
         assert_eq!(table.wait4(p1, -1), Err(-ECHILD));
+    }
+
+    #[test]
+    fn process_table_cpu_stat_saturates_without_charging_peers() {
+        let mut table = ProcessTable::new(2);
+        let a = table
+            .spawn_root(TenantId(9), CowVfs::new(4096), SandboxRng::from_hardware())
+            .unwrap();
+        let b = table.fork_process(a).unwrap();
+        let peer = table
+            .spawn_root(TenantId(10), CowVfs::new(4096), SandboxRng::from_hardware())
+            .unwrap();
+        table.get_mut(peer).unwrap().cpu_stat.user_usec = 7;
+        table.get_mut(a).unwrap().cpu_stat.user_usec = u64::MAX - 1;
+        table.get_mut(b).unwrap().cpu_stat.system_usec = 2;
+        assert_eq!(
+            table.render_cgroup_cpu_stat(TenantId(9)),
+            format!(
+                "usage_usec {}\nuser_usec {}\nsystem_usec 2\n",
+                u64::MAX,
+                u64::MAX - 1
+            )
+        );
+        table.get_mut(b).unwrap().cpu_stat.user_usec = 2;
+        table.get_mut(a).unwrap().cpu_stat.system_usec = u64::MAX;
+        assert_eq!(
+            table.render_cgroup_cpu_stat(TenantId(9)),
+            format!("usage_usec {0}\nuser_usec {0}\nsystem_usec {0}\n", u64::MAX)
+        );
+        assert_eq!(
+            table.render_cgroup_cpu_stat(TenantId(10)),
+            "usage_usec 7\nuser_usec 7\nsystem_usec 0\n"
+        );
     }
 
     #[test]
