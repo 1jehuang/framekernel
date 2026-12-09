@@ -229,8 +229,13 @@ fn run_fixture_with_egress(
 
 #[cfg(any(target_os = "uefi", target_os = "none"))]
 fn run_fixture_as(
-    vfs: vfs::CowVfs, pid: i64, path: &str, argv: &[&str], cwd: &str,
-    egress: inet::EgressPolicy, principal: u64,
+    vfs: vfs::CowVfs,
+    pid: i64,
+    path: &str,
+    argv: &[&str],
+    cwd: &str,
+    egress: inet::EgressPolicy,
+    principal: u64,
 ) -> (linux_abi::ProcessContext, i32) {
     stats::reset();
     let t0 = hal::rng::rdtsc();
@@ -2896,11 +2901,20 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     LAUNCH_MEM_QUOTA.load(core::sync::atomic::Ordering::Relaxed),
                     "tenant changed the control-plane memory quota"
                 );
-            } else if cfg!(feature = "xboot-principal") && dyn_vfs.read_file("/", "/bin/snap_xboot").is_ok() {
+            } else if cfg!(feature = "xboot-principal")
+                && dyn_vfs.read_file("/", "/bin/snap_xboot").is_ok()
+            {
                 // Phase 3d two-boot test (scripts/run-qemu-xboot.sh): export a
                 // sealed image on one boot, import + thaw it on the next.
-                let (_, status) =
-                    run_fixture_as(dyn_vfs, 120, "/bin/snap_xboot", &["/bin/snap_xboot"], "/workspace", inet::EgressPolicy::default(), if cfg!(feature = "xboot-peer") { 2 } else { 1 });
+                let (_, status) = run_fixture_as(
+                    dyn_vfs,
+                    120,
+                    "/bin/snap_xboot",
+                    &["/bin/snap_xboot"],
+                    "/workspace",
+                    inet::EgressPolicy::default(),
+                    if cfg!(feature = "xboot-peer") { 2 } else { 1 },
+                );
                 assert_eq!(status, 0, "snap_xboot exited non-zero");
                 kprintln!("[rust-kernel] snap_xboot ok");
             } else if let Ok(dyn_elf) = dyn_vfs.read_file("/", "/bin/dyn_hello") {

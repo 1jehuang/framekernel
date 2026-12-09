@@ -43,11 +43,18 @@ fn seal_key(principal: core::num::NonZeroU64) -> ([u8; 32], u64) {
         }
         k
     });
-    (snapshot_seal::tenant_key(root, principal.get()), principal.get())
+    (
+        snapshot_seal::tenant_key(root, principal.get()),
+        principal.get(),
+    )
 }
 
 fn current_principal() -> Result<core::num::NonZeroU64, i64> {
-    cur_proc().lock().as_ref().and_then(|p| p.snapshot_principal).ok_or(-EPERM)
+    cur_proc()
+        .lock()
+        .as_ref()
+        .and_then(|p| p.snapshot_principal)
+        .ok_or(-EPERM)
 }
 
 /// Largest image IMPORT accepts (bytes).
@@ -1182,7 +1189,10 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     let snaps = SNAPSHOTS.lock();
     let snap = resolve(&snaps, id, caller)?;
     if snap.proc.snapshot_principal != Some(principal)
-        || snap.members.iter().any(|m| m.proc.snapshot_principal != Some(principal))
+        || snap
+            .members
+            .iter()
+            .any(|m| m.proc.snapshot_principal != Some(principal))
     {
         return Err(-EPERM);
     }
