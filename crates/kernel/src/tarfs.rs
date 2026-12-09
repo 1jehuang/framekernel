@@ -116,6 +116,12 @@ pub fn write_tar_to_nvme(
     start_lba: u64,
     tar: &[u8],
 ) -> Result<usize, &'static str> {
+    let count = tar.len().div_ceil(512);
+    if count != 0 {
+        start_lba
+            .checked_add((count - 1) as u64)
+            .ok_or("tar LBA overflow")?;
+    }
     let mut sectors = 0usize;
     let mut off = 0usize;
     while off < tar.len() {
@@ -368,6 +374,38 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(reads, 6); // two headers, three payload sectors, first EOF header
         assert_eq!(&*vfs.read_file("/", "/bin/b").unwrap(), &[42; 513]);
+    }
+
+    #[test]
+    fn archive_write_checks_last_sector_before_writing_first() {
+        let bytes = [42; 513];
+        assert_eq!(
+            write_tar_to_nvme(|_, _| unreachable!(), u64::MAX, &bytes),
+            Err("tar LBA overflow")
+        );
+        assert_eq!(
+            write_tar_to_nvme(|_, _| unreachable!(), u64::MAX, &[]),
+            Ok(0)
+        );
+        let mut addresses = Vec::new();
+        assert_eq!(
+            write_tar_to_nvme(
+                |lba, sector| {
+                    addresses.push(lba);
+                    if lba == u64::MAX {
+                        assert_eq!(sector[0], 42);
+                        assert_eq!(&sector[1..], &[0; 511]);
+                    } else {
+                        assert_eq!(sector, &[42; 512]);
+                    }
+                    Ok(())
+                },
+                u64::MAX - 1,
+                &bytes
+            ),
+            Ok(2)
+        );
+        assert_eq!(addresses, [u64::MAX - 1, u64::MAX]);
     }
 
     #[test]
