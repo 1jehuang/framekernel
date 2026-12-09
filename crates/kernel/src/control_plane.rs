@@ -243,5 +243,24 @@ pub fn selftest() -> Result<(), &'static str> {
     {
         return Err("control-plane PID quota refusal affected peer admission");
     }
+    // This table charges running processes: exit refunds the slot, not wait4.
+    let owner = TenantId(1);
+    if procs.exit_process(1, 7).is_err()
+        || procs.tenant_pid_count(owner) != 0
+        || procs.tenant_pid_count(peer) != 1
+        || procs.spawn_root(owner, vfs.fork(), SandboxRng::from_hardware()) != Ok(3)
+    {
+        return Err("control-plane exit did not refund the owner slot");
+    }
+    // The replacement holds the slot when both the duplicate exit and reap occur.
+    if procs.exit_process(1, 7).is_err()
+        || procs.wait4(0, 1) != Ok((1, 7))
+        || procs.wait4(0, 1).is_ok()
+        || procs.tenant_pid_count(owner) != 1
+        || procs.tenant_pid_count(peer) != 1
+        || procs.spawn_root(owner, vfs.fork(), SandboxRng::from_hardware()).is_ok()
+    {
+        return Err("control-plane duplicate PID slot refund");
+    }
     Ok(())
 }
