@@ -28,7 +28,7 @@ assert body.count(a) == 1
 Path(sys.argv[2]).write_text(s[:start] + body.replace(a, b) + s[end:])
 PY
   if prove >"$case.log" 2>&1; then echo "control survived: $case" >&2; exit 1; fi
-  grep -Fq 'Failed Checks: assertion' "$case.log"
+  grep -Fxq 'Failed Checks: assertion failed: result == (admitted && refused && faults != 0).then_some(faults)' "$case.log"
   grep -Fq 'VERIFICATION:- FAILED' "$case.log"
   printf 'proof rejected control: %s\n' "$case"
 done
