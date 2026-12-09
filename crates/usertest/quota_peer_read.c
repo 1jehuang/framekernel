@@ -93,10 +93,18 @@ int main(void) {
     int other = open("/tmp/quota-held", O_RDWR);
     CHECK(other >= 0 && unlink("/tmp/quota-held") == 0);
     CHECK(open("/tmp/quota-held", O_RDONLY) == -1 && errno == ENOENT);
+    int replacement = open("/tmp/quota-held", O_CREAT | O_EXCL | O_RDWR, 0600);
+    char witness = 0;
+    CHECK(replacement >= 0 && pread(replacement, &witness, 1, 0) == 0);
+    CHECK(pwrite(replacement, "n", 1, 0) == -1 && errno == ENOSPC);
     CHECK(close(held) == 0 && statfs("/tmp", &s) == 0 && !s.f_bavail);
     CHECK(pwrite(other, "x", 1, limit) == -1 && errno == ENOSPC);
     CHECK(close(other) == 0 && statfs("/tmp", &s) == 0 && s.f_bavail == (unsigned long)(limit / BLOCK));
     printf("quota orphan: last independent close restored %lu blocks\n", (unsigned long)s.f_bavail);
+    CHECK(pwrite(replacement, "n", 1, 0) == 1 && pread(replacement, &witness, 1, 0) == 1 && witness == 'n');
+    CHECK(close(replacement) == 0 && unlink("/tmp/quota-held") == 0);
+    CHECK(statfs("/tmp", &s) == 0 && s.f_bavail == (unsigned long)(limit / BLOCK));
+    puts("quota orphan: same-name replacement spent the refund only after last close");
 #ifdef PRESSURE_FIRST
     CHECK(thaw(sc, id, "isolated") == 0);
 #endif
