@@ -24,6 +24,7 @@ const EINVAL: i64 = 22;
 const ENODEV: i64 = 19;
 
 /// `openat2` resolve flags (linux/openat2.h).
+const BWRAP_RESOLVE: u64 = 0x10 | 0x02; // IN_ROOT | NO_MAGICLINKS
 const RESOLVE_CACHED: u64 = 0x20;
 
 /// Until constraints are enforced during the same walk that opens the file,
@@ -158,7 +159,9 @@ impl ProcessContext {
             Ok(r) => r,
             Err(e) => return e,
         };
-        let result = if resolve == BWRAP_RESOLVE {
+        let result = if resolve == BWRAP_RESOLVE && flags & O_PATH != 0 {
+            self.open_rooted_path_fd(dirfd as i64, &raw, flags)
+        } else if resolve == BWRAP_RESOLVE {
             self.open_rooted_regular(dirfd as i64, &raw, flags)
         } else {
             self.open_at_raw(dirfd as i64, &raw, flags, mode as u16)
