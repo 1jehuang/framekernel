@@ -2334,7 +2334,17 @@ mod proofs {
     fn prove_ena_rx_buf_index_bounded() {
         let req_id: u16 = kani::any();
         let id = req_id as usize;
-        let (first, last, owned, len, cap) = kani::any();
+        let (first, last, len, cap) = kani::any();
+        let before: [u64; ENA_RING_DEPTH / 64] = kani::any();
+        let mut after = before;
+        let owned = own_take(&mut after, req_id);
+        let word = id / 64;
+        let mask = 1u64 << (id % 64);
+        assert_eq!(owned, id < ENA_RING_DEPTH && before[word] & mask != 0);
+        let witness: usize = kani::any();
+        kani::assume(witness < before.len());
+        assert_eq!(after[witness], if witness == word { before[witness] & !mask } else { before[witness] });
+        assert!(!own_take(&mut after, req_id)); // no intervening repost
         let accepted = slots::rx_accept(first, last, req_id, len, cap, owned);
         let n = len as usize;
         let expected = first && last && owned && id < ENA_RING_DEPTH
