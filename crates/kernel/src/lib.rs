@@ -950,7 +950,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     // M6b: Wake SMP Application Processors (APs) via INIT-SIPI-SIPI
     if topo.cpu_count > 1 {
         let ids = topo.apic_ids();
-        let online = hal::smp::start_aps(topo.lapic_addr, ids[0], ids);
+        let online = hal::smp::start_aps(topo.lapic_addr, ids);
         kprintln!(
             "[rust-kernel] SMP bring-up ok: {online}/{} CPUs online (BSP-only entry: {} APs SYSCALL off, {} refused)",
             topo.cpu_count,

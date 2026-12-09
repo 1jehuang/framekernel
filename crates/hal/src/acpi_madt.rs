@@ -103,7 +103,8 @@ fn record_cpu(topo: &mut CpuTopology, apic_id: u8, flags: u32) {
 /// Firmware tables are untrusted input: arbitrary bytes never panic, never read
 /// outside `table`, and never record more than `MAX_CPUS` APIC IDs. Returns
 /// `None` if the signature is not `APIC` or the table is shorter than its
-/// header plus the 8-byte MADT prefix. A returned topology may have
+/// header plus the 8-byte MADT prefix, or an eligible x2APIC ID cannot be
+/// represented by the current 8-bit topology. A returned topology may have
 /// `cpu_count == 0`; the caller applies the BSP fallback.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -168,6 +169,9 @@ pub fn parse_madt_bytes(table: &[u8]) -> Option<CpuTopology> {
             // Type 9: Processor Local x2APIC (modern AWS Nitro c7i/c8i/c8a).
             let x2apic_id = le_u32_at(table, e + 4).unwrap_or(0);
             let flags = le_u32_at(table, e + 8).unwrap_or(0);
+            if flags & 3 != 0 && x2apic_id > u8::MAX as u32 {
+                return None;
+            }
             record_cpu(&mut topo, x2apic_id as u8, flags);
         }
         offset += entry_len;

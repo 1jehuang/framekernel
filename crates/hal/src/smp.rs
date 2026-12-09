@@ -103,6 +103,20 @@ mod stack;
 #[allow(unused_imports)] // used by the bare-metal `imp` and Kani `proofs`
 pub(crate) use stack::ap_stack_top;
 
+/// Accept only unambiguous unicast destinations in the supported 8-bit topology.
+#[cfg(any(test, target_os = "uefi", target_os = "none"))]
+fn startup_bsp(current: u32, ids: &[u8]) -> Option<u8> {
+    let bsp = u8::try_from(current).ok()?;
+    let mut seen = [false; 256];
+    for &id in ids {
+        if id == u8::MAX || seen[id as usize] {
+            return None;
+        }
+        seen[id as usize] = true;
+    }
+    seen[bsp as usize].then_some(bsp)
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod imp {
     use super::*;
@@ -180,10 +194,11 @@ mod imp {
     /// Pages per AP stack.
     const AP_STACK_PAGES: u64 = 4;
 
-    /// Wake all APs listed in `apic_ids` (excluding `bsp_apic_id`) using INIT-SIPI-SIPI.
+    /// Wake all APs listed in `apic_ids` (excluding the executing CPU) using INIT-SIPI-SIPI.
     /// Returns the total number of online CPUs (BSP + woken APs).
-    pub fn start_aps(lapic_base: u64, bsp_apic_id: u8, apic_ids: &[u8]) -> u32 {
-        crate::lapic::detect();
+    pub fn start_aps(lapic_base: u64, apic_ids: &[u8]) -> u32 {
+        let bsp_apic_id = startup_bsp(crate::lapic::current_apic_id(), apic_ids)
+            .expect("ambiguous or unsupported AP startup topology");
         AP_LAPIC.store(lapic_base, Ordering::Release);
         X2APIC_BSP.store(crate::lapic::is_x2apic(), Ordering::Release);
         crate::tlb::register_cpu(0, lapic_base);
@@ -298,7 +313,7 @@ mod imp {
 
 #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
 mod imp {
-    pub fn start_aps(_lapic_base: u64, _bsp_apic_id: u8, _apic_ids: &[u8]) -> u32 {
+    pub fn start_aps(_lapic_base: u64, _apic_ids: &[u8]) -> u32 {
         1
     }
 }
@@ -308,6 +323,15 @@ pub use imp::start_aps;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_requires_unique_unicast_ids_including_actual_bsp() {
+        assert_eq!(startup_bsp(3, &[8, 3, 1]), Some(3));
+        for ids in [&[8, 1][..], &[3, 3], &[3, 8, 8], &[3, 255], &[]] {
+            assert_eq!(startup_bsp(3, ids), None);
+        }
+        assert_eq!(startup_bsp(259, &[3]), None);
+    }
 
     #[test]
     fn bsp_starts_online() {

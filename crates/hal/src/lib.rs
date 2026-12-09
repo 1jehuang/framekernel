@@ -21,7 +21,7 @@
 //! hal::mitigation::cross_tenant_barrier(hal::mitigation::CpuMitigationCaps {
 //!     ibpb: true, md_clear: true, pcid: true, l1d_flush: true, arch_caps: 0,
 //! });
-//! assert_eq!(hal::smp::start_aps(0xfee0_0000, 0, &[1]), 1);
+//! assert_eq!(hal::smp::start_aps(0xfee0_0000, &[0, 1]), 1);
 //! hal::init();
 //! hal::serial_write_str("hosted logging must not access I/O ports\n");
 //! # }

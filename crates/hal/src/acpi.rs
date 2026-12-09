@@ -329,6 +329,19 @@ mod tests {
     }
 
     #[test]
+    fn wide_x2apic_id_cannot_alias_a_unicast_id() {
+        let mut x2 = [0u8; 16];
+        x2[..2].copy_from_slice(&[9, 16]);
+        x2[4..8].copy_from_slice(&259u32.to_le_bytes());
+        for flags in [1, 2, 3] {
+            x2[8] = flags;
+            assert!(parse_madt_bytes(&madt(&[&x2])).is_none());
+        }
+        x2[8] = 0;
+        assert_eq!(parse_madt_bytes(&madt(&[&x2])).unwrap().cpu_count, 0);
+    }
+
+    #[test]
     fn rejects_bad_signature_and_stops_on_malformed_entries() {
         let mut t = madt(&[&[0u8, 8, 0, 1, 1, 0, 0, 0]]);
         t[0] = b'X';
