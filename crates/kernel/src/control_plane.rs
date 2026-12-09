@@ -235,5 +235,13 @@ pub fn selftest() -> Result<(), &'static str> {
             return Err("control-plane PID quota refusal");
         }
     }
+    // A full tenant cannot consume the next PID or exhaust a different tenant's slot.
+    let peer = TenantId(2);
+    if procs.spawn_root(peer, vfs.fork(), SandboxRng::from_hardware()) != Ok(2)
+        || procs.tenant_pid_count(peer) != 1
+        || procs.tenant_pid_count(TenantId(1)) != 1
+    {
+        return Err("control-plane PID quota refusal affected peer admission");
+    }
     Ok(())
 }
