@@ -18,18 +18,33 @@ def inject(anchor, extra):
     assert s.count(anchor) == 1, anchor
     s = s.replace(anchor, anchor + extra)
 inject('    const QUEUE_DEPTH: u16 = super::NVME_QUEUE_DEPTH;', '''
+    static LOSE_RESET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     static EXPIRE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);''')
+disable = 'core::ptr::write_volatile((self.bar0 + 0x14) as *mut u32, cc & !1);'
+assert s.count(disable) == 1
+s = s.replace(disable, 'if !LOSE_RESET.load(core::sync::atomic::Ordering::Relaxed) { ' + disable + ' }')
 inject('            let mut spins = 0u64;', '''
             if EXPIRE.swap(false, core::sync::atomic::Ordering::Relaxed) { spins = 5_000_000; }''')
 inject('    impl NvmeController {', '''
-        pub(super) fn check_probe_timeout(mut self) {
+        pub(super) fn check_probe_timeout(mut self, lose_reset: bool) {
             let dev = self.dev;
             EXPIRE.store(true, core::sync::atomic::Ordering::Relaxed);
             assert_eq!(self.stale_dma_probe().err(), Some("NVMe outstanding command requires reset"));
             let a = self.retired_probe.as_ref().unwrap().addr();
             assert!(mm::is_dma_pinned(a) && crate::iommu::granted(&dev, a));
+            LOSE_RESET.store(lose_reset, core::sync::atomic::Ordering::Relaxed);
+            let before = (mm::frame_stats().0, crate::iommu::usage());
             drop(self);
-            assert!(!mm::is_dma_pinned(a) && !crate::iommu::granted(&dev, a));
+            assert_eq!(mm::is_dma_pinned(a), lose_reset);
+            assert_eq!(crate::iommu::granted(&dev, a), lose_reset);
+            if lose_reset {
+                for irq in [false, true] {
+                    let retry = if irq { Self::init_irq(&dev) } else { Self::init(&dev) };
+                    assert_eq!(retry.err(), Some("NVMe function owned or quarantined"));
+                    assert_eq!((mm::frame_stats().0, crate::iommu::usage()), before);
+                }
+                crate::kprintln!("NVMe outstanding probe: reset lost, same probe frame pinned and granted, retries refused");
+            }
         }
         pub(super) fn check_late(&mut self, admin: bool) {
             use core::sync::atomic::Ordering::Relaxed;
@@ -60,9 +75,10 @@ assert s.count(anchor) == 1
 s = s.replace(anchor, '''        for admin in [true, false] {
             driver::NvmeController::init(dev)?.check_late(admin);
         }
-        driver::NvmeController::init(dev)?.check_probe_timeout();
+        driver::NvmeController::init(dev)?.check_probe_timeout(false);
         driver::NvmeController::init(dev)?.identify_serial()?;
         crate::kprintln!("NVMe late completion: both queues blocked until reset; fresh Identify passed");
+        driver::NvmeController::init(dev)?.check_probe_timeout(true);
         crate::exit_qemu(0x10);
         #[allow(unreachable_code)]
 ''' + anchor)
@@ -86,3 +102,4 @@ mkdir -p target
 tar -cf target/dyn-rootfs.tar --files-from /dev/null
 timeout 300 scripts/run-qemu.sh | tee target/serial.log
 grep -aFq 'NVMe late completion: both queues blocked until reset; fresh Identify passed' target/serial.log
+grep -aFq 'NVMe outstanding probe: reset lost, same probe frame pinned and granted, retries refused' target/serial.log
