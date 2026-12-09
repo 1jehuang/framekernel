@@ -138,6 +138,25 @@ class Publication(unittest.TestCase):
         store.restore_file(self.root, 'ws', dest)
         self.assertEqual(dest.read_bytes(), b'old')
 
+    def test_multichunk_receiver_checks_last_byte_before_replace(self):
+        payload = b'a' * (2 << 20) + b'z'
+        digest = store.publish(self.root, 'ws', payload, self.old)
+        obj = self.root / 'objects' / digest
+        dest = self.root.parent / 'receiver.img'
+        dest.write_bytes(b'previous')
+        with obj.open('r+b') as f:
+            f.seek(-1, os.SEEK_END)
+            f.write(b'x')
+        with patch.object(Path, 'read_bytes', side_effect=AssertionError('whole-object read')):
+            with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                store.restore_file(self.root, 'ws', dest)
+            with dest.open('rb') as f:
+                self.assertEqual(f.read(), b'previous')
+            self.assertEqual(list(dest.parent.glob('.stage-*')), [])
+            obj.write_bytes(payload)
+            store.restore_file(self.root, 'ws', dest)
+        self.assertEqual(dest.read_bytes(), payload)
+
 
 if __name__ == '__main__':
     unittest.main()

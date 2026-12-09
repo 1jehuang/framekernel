@@ -22,18 +22,22 @@ def syncdir(path):
         os.close(fd)
 
 
-def stage(directory, data):
+def stage_with(directory, write):
     f = tempfile.NamedTemporaryFile(dir=directory, prefix='.stage-', delete=False)
     path = Path(f.name)
     try:
         with f:
-            f.write(data)
+            write(f)
             f.flush()
             os.fsync(f.fileno())
     except BaseException:
         path.unlink(missing_ok=True)
         raise
     return path
+
+
+def stage(directory, data):
+    return stage_with(directory, lambda f: f.write(data))
 
 
 def headpath(root, workspace):
@@ -65,7 +69,18 @@ def read(root, workspace):
 
 def restore_file(root, workspace, destination):
     """Replace the receiver's file only after verifying and syncing its contents."""
-    tmp = stage(destination.parent, read(root, workspace))
+    digest = current(headpath(root, workspace))
+
+    def copy_verified(staged):
+        h = hashlib.sha256()
+        with (root / 'objects' / digest).open('rb') as source:
+            while chunk := source.read(1 << 20):
+                h.update(chunk)
+                staged.write(chunk)
+        if h.hexdigest() != digest:
+            raise ValueError('snapshot object digest mismatch')
+
+    tmp = stage_with(destination.parent, copy_verified)
     try:
         os.replace(tmp, destination)
         syncdir(destination.parent)
