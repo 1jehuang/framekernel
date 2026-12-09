@@ -1285,6 +1285,52 @@ static int inet_accept(void) {
     return 0;
 }
 
+/* Both consumers request 19 bytes of a single 31-byte write. Either may
+   win, but only the winner gets the prefix and the other gets the tail. */
+static int pipe_splice_race_accept(void) {
+    static const char data[] = "0123456789abcdefghijklmnopqrstu";
+    int src[2], dst[2][2], ready[2];
+    pid_t kids[2];
+    CHECK(pipe(src) == 0 && pipe(ready) == 0);
+    CHECK(pipe(dst[0]) == 0 && pipe(dst[1]) == 0);
+    for (int i = 0; i < 2; i++) {
+        kids[i] = fork();
+        CHECK(kids[i] >= 0);
+        if (!kids[i]) {
+            close(src[1]);
+            if (write(ready[1], "r", 1) != 1) _exit(1);
+            ssize_t n = splice(src[0], NULL, dst[i][1], NULL, 19, 0);
+            _exit(n == 19 || n == 12 ? (int)n : 1);
+        }
+    }
+    char buf[32];
+    close(ready[1]);
+    for (int i = 0; i < 2; i++) CHECK(read(ready[0], buf, 1) == 1);
+    close(ready[0]);
+    CHECK(write(src[1], data, sizeof data - 1) == sizeof data - 1);
+    close(src[1]);
+    int total = 0, counts[2];
+    for (int i = 0; i < 2; i++) {
+        int st;
+        CHECK(waitpid(kids[i], &st, 0) == kids[i] && WIFEXITED(st));
+        counts[i] = WEXITSTATUS(st);
+    }
+    for (int i = 0; i < 2; i++) {
+        int n = counts[i];
+        CHECK(n == 19 || n == 12);
+        CHECK(read(dst[i][0], buf, sizeof buf) == n);
+        CHECK(memcmp(buf, data + (n == 19 ? 0 : 19), n) == 0);
+        total += n;
+        CHECK(splice(src[0], NULL, dst[i][1], NULL, 1, 0) == 0);
+        close(dst[i][1]);
+        CHECK(read(dst[i][0], buf, 1) == 0);
+        close(dst[i][0]);
+    }
+    close(src[0]);
+    CHECK(total == sizeof data - 1);
+    return 0;
+}
+
 /* splice(2) between pipes, files and sockets; copy_file_range checks the
    descriptors before the offset pointers (EBADF before EFAULT). */
 static int splice_accept(void) {
@@ -2020,6 +2066,8 @@ static int path_page_edge_accept(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--pipe-splice-race"))
+        return pipe_splice_race_accept();
     if (argc == 2 && !strcmp(argv[1], "--append-visibility"))
         return append_visibility_accept();
     if (argc == 2 && !strcmp(argv[1], "--preclose-visibility"))
@@ -2506,6 +2554,7 @@ int main(int argc, char **argv) {
     RUN_SUBTEST(preclose_visibility_accept());
     RUN_SUBTEST(append_visibility_accept());
     RUN_SUBTEST(msg_iov_accept());
+    RUN_SUBTEST(pipe_splice_race_accept());
     RUN_SUBTEST(splice_accept());
     RUN_SUBTEST(inet_accept());
     RUN_SUBTEST(unix_named());
