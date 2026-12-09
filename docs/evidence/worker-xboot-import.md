@@ -173,3 +173,21 @@ Wrong key, runtime key, peer principal, and stale base were each rejected.
 Receiver serial SHA-256: `773fa0370db1d52998ad1353eb761b617ede88510e0fc925c227123fbae1859c`.
 This checks two ordered publications and fresh local guests, not cross-host
 replication, concurrent writer schedules, or physical power loss.
+
+### Linked usercopy and entry checks for the head-change replay
+
+Verifier revision `347406c` checked both EFI images used in `worker-xboot.uXGoDpyx`.
+These are artifact identities, not inferred kernel source revisions:
+
+| Role | EFI SHA-256 | Matching PDB SHA-256 |
+| --- | --- | --- |
+| Owner | `ee0e24dce7ebb4eb4e23987e49c9dc2b4ea8033ddb3ad2a2de0392f6ffa05395` | `72a29f57abb1a7776ace119119324e7dee7dd62bb70930b9a28a358f1efdaf97` |
+| Peer | `136dc77d9b9f527ea3c45d7136ab04acea06eacb7d2d368a29762d1e7df93a5b` | `c1bb4d8c2e7afdf9231415a38700afe8f49f167e8bf443ae294dc7cc4372385e` |
+
+For each pair, `python3 scripts/verify-entry-asm.py --with-usercopy EFI PDB`
+checked 39 entry contracts across 665 modeled paths, both usercopy sites, the
+`EFAULT` continuation, and nine direct call windows. For each pair,
+`python3 scripts/test-entry-usercopy-compose.py EFI PDB` rejected redirecting
+all nine windows to a different protection flag. Pairing the owner EFI with
+the peer PDB was rejected for a GUID mismatch. These binary checks do not
+cover every interrupt interleaving or prove physical CPU behavior.
