@@ -74,7 +74,7 @@ pub proof fn lemma_walk_step(len: usize, k: nat)
 /// Object record kinds (`image_io::OBJ_*`) and shm mapping kinds.
 pub open spec fn obj_kind_spec(k: u64, a: u64, b: u64, c: u64, empty: bool) -> Option<u64> {
     if k == OBJ_PIPE && c == 0 { Some(k) }
-    else if k == OBJ_EPOLL && a == 0 && b == 0 && c == 0 { Some(k) }
+    else if k == OBJ_EPOLL && a <= 1 && b == 0 && c == 0 { Some(k) }
     else if k == OBJ_EVENT && empty && a < u64::MAX { Some(k) }
     else if k == OBJ_FILE && empty && c == 0 && b % 2 == 0 { Some(k) }
     else if k == OBJ_ORPHAN && a <= MAX_MODE && b == 0 && c == 0 { Some(k) }
@@ -154,7 +154,7 @@ pub const MAX_SHM_FILE_OFF: u64 = 1 << 52;
 pub const fn obj_kind(k: u64, a: u64, b: u64, c: u64, empty: bool) -> Option<u64> {
     let ok = match k {
         OBJ_PIPE => c == 0,
-        OBJ_EPOLL => a == 0 && b == 0 && c == 0,
+        OBJ_EPOLL => a <= 1 && b == 0 && c == 0,
         OBJ_EVENT => empty && a < u64::MAX,
         OBJ_FILE => empty && c == 0 && b % 2 == 0,
         OBJ_ORPHAN => a <= MAX_MODE && b == 0 && c == 0,

@@ -522,7 +522,7 @@ impl ObjOut {
 }
 
 /// The FD table and cwd. Sockets (connections to the outside) become
-/// `ECONNRESET` ends, as on thaw; epoll watches require a quiescent eventfd.
+/// `ECONNRESET` ends, as on thaw; epoll watches require a representable eventfd interest.
 fn fds_blob(
     p: &ProcessContext,
     objs: &mut ObjOut,
@@ -667,10 +667,7 @@ fn fds_blob(
                         return Err(-EINVAL);
                     };
                     let g = ev.lock();
-                    if !epoll_events_ok(i.events as u64)
-                        || g.count != 0
-                        || i.reported != 0
-                        || i.level != 0
+                    if !event_watch_ok(i.events as u64, i.reported as u64, i.level)
                         || !Arc::ptr_eq(i.event_identity.as_ref().ok_or(-EINVAL)?, &g.identity)
                     {
                         return Err(-EINVAL);
@@ -678,16 +675,23 @@ fn fds_blob(
                     let target = objs.id(Arc::as_ptr(ev) as usize, |o| {
                         o.extend(words(&[
                             OBJ_EVENT,
-                            0,
+                            g.count,
                             g.semaphore as u64,
                             g.nonblocking as u64,
                             0,
                         ]))
                     });
-                    rows.extend(words(&[i.fd as u64, target, i.events as u64, i.data]));
+                    rows.extend(words(&[
+                        i.fd as u64,
+                        target,
+                        i.events as u64,
+                        i.data,
+                        i.reported as u64,
+                        i.level,
+                    ]));
                 }
                 let id = objs.id(Arc::as_ptr(ep) as usize, |o| {
-                    o.extend(words(&[ip::OBJ_EPOLL, 0, 0, 0]));
+                    o.extend(words(&[ip::OBJ_EPOLL, 1, 0, 0]));
                     put_bytes(o, &rows);
                 });
                 (FD_EPOLL, id, 0, &[])
@@ -700,9 +704,17 @@ fn fds_blob(
     Ok(b)
 }
 
-// Only readable eventfd watches, optionally edge-triggered and never fired.
-fn epoll_events_ok(events: u64) -> bool {
-    events == 1 || events == (1 | 1 << 31)
+// RDHUP is inert for eventfd (no peer), but retain the requested bit.
+fn event_watch_ok(events: u64, reported: u64, level: u64) -> bool {
+    const ET: u64 = 1 << 31;
+    events & !(ET | 0x2000) == 1
+        && if events & ET == 0 {
+            reported == 0 && level == 0
+        } else {
+            // Last sampled count is independent of current count. EAGAIN can
+            // clear reported without changing level, but IN requires a sample > 0.
+            level < u64::MAX && (reported == 0 || (reported == 1 && level != 0))
+        }
 }
 
 enum Obj {
@@ -752,13 +764,18 @@ fn objects_from_blob(
             // eventfd counters never reach u64::MAX (write returns EINVAL).
             ip::OBJ_EPOLL => {
                 let mut rows = Rd::new(data);
-                let n = rows.table_count(MAX_FDS, 32)?;
+                let n = rows.table_count(MAX_FDS, if a == 0 { 32 } else { 48 })?;
                 let mut list = Vec::<EpollItem>::with_capacity(n);
                 for _ in 0..n {
                     let (fd, target, events, data) =
                         (rows.u64()?, rows.u64()?, rows.u64()?, rows.u64()?);
+                    let (reported, level) = if a == 0 {
+                        (0, 0)
+                    } else {
+                        (rows.u64()?, rows.u64()?)
+                    };
                     if fd >= MAX_FDS as u64
-                        || !epoll_events_ok(events)
+                        || !event_watch_ok(events, reported, level)
                         || list.iter().any(|i| i.fd == fd as i32)
                     {
                         return None;
@@ -767,7 +784,7 @@ fn objects_from_blob(
                         return None;
                     };
                     let g = ev.lock();
-                    if g.count != 0 {
+                    if a == 0 && (g.count != 0 || events & 0x2000 != 0) {
                         return None;
                     }
                     list.push(EpollItem {
@@ -775,8 +792,8 @@ fn objects_from_blob(
                         fd: fd as i32,
                         events: events as u32,
                         data,
-                        reported: 0,
-                        level: 0,
+                        reported: reported as u32,
+                        level,
                     });
                 }
                 if !rows.done() {
@@ -2355,6 +2372,54 @@ mod tests {
     }
 
     #[test]
+    fn eventfd_edge_history_roundtrip() {
+        let p = &mut ProcessContext::new(7, CowVfs::new(0));
+        let ep = p.sys_epoll_create1(0) as usize;
+        let fd = p.sys_eventfd2(3, 0) as usize;
+        let Some(FdEntry::EventFd(ev)) = p.fds[fd].clone() else {
+            panic!()
+        };
+        let Some(FdEntry::Epoll(set)) = &p.fds[ep] else {
+            panic!()
+        };
+        set.lock().push(EpollItem {
+            fd: fd as i32,
+            events: 0x80002001,
+            data: 42,
+            event_identity: Some(ev.lock().identity.clone()),
+            reported: 0,
+            level: 0,
+        });
+        let wait = |p: &ProcessContext| {
+            p.epoll_wait_into(ep, 1, |_, event| {
+                assert_eq!(event[..4], 1u32.to_le_bytes());
+                assert_eq!(event[4..], 42u64.to_le_bytes());
+                Ok(())
+            })
+        };
+        for (count, expected) in [(3, 1), (3, 0), (4, 1)] {
+            ev.lock().count = count;
+            let mut o = ObjOut::default();
+            let f = fds_blob(p, &mut o, None).unwrap();
+            let objs = objects_from_blob(&o.finish(), &Default::default(), 0, &mut false).unwrap();
+            let mut q = ProcessContext::new(8, CowVfs::new(0));
+            apply_fds(&mut q, &f, &objs).unwrap();
+            let Some(FdEntry::EventFd(copy)) = &q.fds[fd] else {
+                panic!()
+            };
+            assert_eq!(copy.lock().count, count);
+            assert_eq!(wait(p), expected);
+            assert_eq!(wait(&q), expected);
+            assert_eq!(wait(&q), 0);
+            copy.lock().count = 0;
+            q.epoll_rearm(fd as i32);
+            copy.lock().count = 1;
+            assert_eq!(wait(&q), 1);
+            assert_eq!(wait(&q), 0);
+        }
+    }
+
+    #[test]
     fn epoll_roundtrip_and_refusal() {
         let mut p = ProcessContext::new(7, CowVfs::new(0));
         let ep = p.sys_epoll_create1(0) as usize;
@@ -2407,7 +2472,10 @@ mod tests {
             (row - 8, 65),
             (row + 8, 1),
             (row + 16, 2),
-            (row + 32, target as u64),
+            (row + 48, target as u64),
+            (row + 32, 1),
+            (row + 48 + 40, u64::MAX),
+            (row + 48 + 32, 1),
         ] {
             let mut bad = ob.clone();
             bad[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
@@ -2416,9 +2484,12 @@ mod tests {
         let mut bad = ob.clone();
         bad[row..row + 8].copy_from_slice(&(ep as u64).to_le_bytes());
         assert!(apply_fds(&mut q, &f, &decode(&bad).unwrap()).is_none());
-        for (events, reported, level, count) in
-            [(2, 0, 0, 0), (1, 1, 0, 0), (1, 0, 1, 0), (1, 0, 0, 1)]
-        {
+        for (events, reported, level, count) in [
+            (2, 0, 0, 0),
+            (1, 1, 0, 0),
+            (1, 0, 1, 0),
+            (0x40000001, 0, 0, 1),
+        ] {
             {
                 let mut l = set.lock();
                 l[0].events = events;

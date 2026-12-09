@@ -4543,6 +4543,17 @@ impl ProcessContext {
     }
 
     fn sys_epoll_wait(&self, epfd: usize, events_ptr: u64, maxevents: usize) -> i64 {
+        self.epoll_wait_into(epfd, maxevents, |index, event| {
+            self.copy_out(events_ptr + (index as u64) * 12, event)
+        })
+    }
+
+    fn epoll_wait_into(
+        &self,
+        epfd: usize,
+        maxevents: usize,
+        mut emit: impl FnMut(usize, &[u8; 12]) -> Result<(), i64>,
+    ) -> i64 {
         const EPOLLERR_HUP: u32 = 0x8 | 0x10;
         const EPOLLET: u32 = 1 << 31;
         const EPOLLONESHOT: u32 = 1 << 30;
@@ -4588,7 +4599,7 @@ impl ProcessContext {
             let mut ev = [0u8; 12];
             ev[0..4].copy_from_slice(&revents.to_le_bytes());
             ev[4..12].copy_from_slice(&item.data.to_le_bytes());
-            if let Err(e) = self.copy_out(events_ptr + (ready_count as u64) * 12, &ev) {
+            if let Err(e) = emit(ready_count, &ev) {
                 return e;
             }
             ready_count += 1;
