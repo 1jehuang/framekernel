@@ -48,6 +48,10 @@ Existing boot workload timings are not substitutes for these RTT observations.
 
 Run `python3 scripts/check-worker-cancel.py samples.csv --planned 100` with the predeclared count. Columns: `sample,accepted_ns,reaped_ns,live_descendants,peer_result,status`. Assign zero-based sample IDs before dispatch. Use one monotonic clock for both timestamps. Report `reaped` only after group teardown and `matched` only after validating the overlapping peer's result. Preserve timeouts and errors as failed rows; they invalidate the run, even in the slowest one percent. The checker validates supplied samples, not their provenance, independence, process census or actual peer overlap. Replay its synthetic boundary tests with `python3 scripts/test-worker-cancel.py`.
 
+### Checking cold worker boots
+
+Predeclare at least 100 independent cold boots. Run `python3 scripts/check-worker-boot.py samples.csv --planned 100`. The CSV header is `sample,provision_start_ns,handoff_ns,worker_ready_ns,first_result_ns,status`. Assign the zero-based sample ID before provisioning. Record all four events on one monotonic observer timebase; do not subtract guest TSC from host wall time. `matched` means the first worker request returned the expected result. Missing, failed or timed-out boots invalidate the run. The gate applies the 100 ms p50 and 250 ms p99 budgets only to handoff-to-ready, and reports provisioning and ready-to-first-result separately. `python3 scripts/test-worker-boot.py` exercises the checker, not a candidate. Source revision, ready marker identity, cold-boot independence, clock provenance and Nitro host receipts must be established separately.
+
 ## Release decision
 
 The thresholds are additional to, not substitutes for, every applicable row of `SERVERLESS-VERIFICATION-TODO.md`. Only the release owner may authorize progression from operator-only to trusted allowlist to mutually untrusted tenants. Keep same-candidate proof, QEMU, Nitro and independent review receipts together. Rehearse admission shutdown, drain, restore and microVM fallback before promotion.
