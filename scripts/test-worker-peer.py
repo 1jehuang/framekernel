@@ -11,6 +11,22 @@ receipt = (ROOT / 'docs/evidence/worker-quota-peer-qemu.txt').read_text()
 
 
 class Receipts(unittest.TestCase):
+    def test_thousand_sample_tail_boundary(self):
+        text = (ROOT / 'docs/evidence/worker-quota-peer-1000-isolated-first.txt').read_text()
+        isolated, pressure = text.split('PEER-BEGIN phase=pressure')
+        rpc = r'(PEER-RPC worker=\d+ id=(\d+) ok=1 ns=)\d+'
+        isolated = re.sub(rpc, lambda m: m[1] + '100', isolated)
+        for slow_calls, slow_ns, p99, passes in [(10, 201, 100, True),
+                                                  (11, 200, 200, True),
+                                                  (11, 201, 201, False)]:
+            with self.subTest(slow_calls=slow_calls, slow_ns=slow_ns):
+                # Put the slow calls first: the result must use sorted times,
+                # not the 990th call in receipt order.
+                arm = re.sub(rpc, lambda m: m[1] + str(slow_ns if int(m[2]) <= slow_calls else 100), pressure)
+                data = report['observations'](isolated + 'PEER-BEGIN phase=pressure' + arm, 1000)
+                self.assertEqual(data['pressure'], (100, p99, slow_ns))
+                self.assertEqual(report['within_peer_budget'](data), passes)
+
     def test_even_sample_p50_is_an_observed_latency(self):
         text = re.sub(r'(PEER-RPC worker=\d+ id=(\d+) ok=1 ns=)\d+',
                       lambda m: m[1] + str(int(m[2]) * 100), receipt)
