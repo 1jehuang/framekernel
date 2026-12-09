@@ -118,6 +118,8 @@ gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/exec_nopie.c" -o "$STAGE
 copy_shared_deps "$STAGE/bin/exec_nopie"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/syscall_accept.c" -o "$STAGE/bin/syscall_accept"
 copy_shared_deps "$STAGE/bin/syscall_accept"
+gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/shared_fd_cursor.c" -o "$STAGE/bin/shared_fd_cursor"
+printf '%s\n' /workspace /bin/shared_fd_cursor > "$STAGE/workspace/acceptance.d/46-shared-fd-cursor.run"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/proc_fd_display.c" -o "$STAGE/bin/proc_fd_display"
 copy_shared_deps "$STAGE/bin/proc_fd_display"
 printf '%s\n' /workspace /bin/proc_fd_display > "$STAGE/workspace/acceptance.d/46-proc-fd-display.run"
