@@ -1,6 +1,7 @@
 // Linux-exact acceptance for syscalls compiler/build-script toolchains use:
 // fsync family, madvise, getpgid/getsid, time, linkat. Exit 0 on success.
 #define _GNU_SOURCE
+#include "snapshot_image_budget.h"
 #include <sys/eventfd.h>
 #include <sys/signalfd.h>
 #include <stdint.h>
@@ -622,9 +623,11 @@ static int snapshot_image_accept(void) {
     }
     CHECK(snap_mem == 5 && heap[1] == 0); /* importer unaffected */
     CHECK(syscall(SYS_ioctl, sc, RK_DROP, id2) == 0);
-    printf("[acct] snapshot image bytes=%ld\n", n);
-    /* ELF segments are named by file, not copied: 1.55 MB vs the 3.75 MB
-       all-pages image (what remains is anon heap/stack/data). */
+    size_t workspace = 0;
+    CHECK(snapshot_image_budget(img, n, &workspace));
+    printf("[acct] snapshot image bytes=%ld process=%zu workspace=%zu\n",
+           n, (size_t)n - workspace, workspace);
+    /* Compact workspace membership must also fit the original sealed-image gate. */
     CHECK(n < (2L << 20));
     munmap(img, ex.len);
     munmap(heap, hn);
