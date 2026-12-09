@@ -57,3 +57,23 @@ pages. In a separate attribution run, releasing only the 186 new read-only
 cache entries after mapping references reached zero returned domain 1 to
 48 frames. This was test-only eviction, not automatic production cleanup.
 These runs do not establish a deployment policy for assigning domain IDs.
+
+### Running PID quota versus retained process entries
+
+In the control-plane `ProcessTable` at `7bd1c31`, `spawn_root` and
+`fork_process` compare the running count with `max_pids_per_tenant`.
+`exit_process` refunds that count on the first exit. It leaves the complete
+`ProcessEntry` in `procs`, including its `CowVfs` and `SandboxRng` fields;
+`wait4` removes the entry. Neither insertion path checks a separate count
+of retained entries. Consequently the running PID limit alone is not a
+bound on retained entries. This is source inspection of the control-plane
+table, not a measurement of retained bytes or a claim about Linux ABI tasks.
+
+The existing one-slot regression admits a replacement before reap. Counting
+all entries against that same one-slot limit would change that contract. If
+that behavior is required, give retained entries a separate per-tenant budget
+and specify who reaps roots with no external waiter. At the chosen bound, test
+both insertion paths for refusal without consuming a PID, successful peer
+admission, unchanged wait status, and a successful retry after exactly one
+reap. Compact exit records can release heavy payloads earlier, but still
+need accounting; a count alone is not a bound on live VFS bytes.
