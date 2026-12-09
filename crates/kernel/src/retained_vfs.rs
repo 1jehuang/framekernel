@@ -1,6 +1,5 @@
 //! Physical retention budgets for private VFS allocations, separate from
-//! namespace logical delta and public CAS. This primitive does not yet
-//! account any VFS allocation sites.
+//! namespace logical delta and public CAS. The VFS currently charges private symlink target bytes.
 
 use crate::quota::{Counter, QuotaErr};
 use alloc::sync::Arc;
@@ -10,6 +9,12 @@ use hal::mm::SpinLock;
 pub struct RetentionLedger {
     // Resident bytes, private disk backing bytes. Updated as one transaction.
     counters: SpinLock<(Counter, Counter)>,
+}
+
+impl core::fmt::Debug for RetentionLedger {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RetentionLedger").finish_non_exhaustive()
+    }
 }
 
 impl RetentionLedger {

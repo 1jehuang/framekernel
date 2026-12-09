@@ -287,6 +287,7 @@ impl CowVfs {
     pub fn portable_import_target(&self) -> Self {
         let s = self.inner.lock();
         let mut t = VfsState::new(s.max_delta_bytes.saturating_sub(s.delta_bytes));
+        t.retention = s.retention.clone();
         t.max_inodes = s.max_inodes.saturating_sub(s.inodes());
         t.base = s.portable_base.clone();
         t.portable_base = t.base.clone();
@@ -420,7 +421,7 @@ impl CowVfs {
                 },
                 3 if mode == 0 && n <= MAX_PATH && !data.contains(&0) => {
                     links = true;
-                    OverlayEntry::Symlink(Arc::from(data))
+                    OverlayEntry::Symlink(LinkTarget::new(&s.retention, data)?)
                 }
                 _ => return Err(BAD),
             };

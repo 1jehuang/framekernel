@@ -91,6 +91,48 @@ impl VfsError {
     }
 }
 
+/// Owning readlink view. Snapshots and readers share one origin charge.
+#[derive(Clone)]
+pub struct LinkTarget(Arc<LinkStorage>);
+struct LinkStorage {
+    bytes: Vec<u8>,
+    _reservation: crate::retained_vfs::Retention,
+}
+impl LinkTarget {
+    fn new(
+        ledger: &Arc<crate::retained_vfs::RetentionLedger>,
+        bytes: &[u8],
+    ) -> Result<Self, VfsError> {
+        let n = bytes.len() as u64;
+        let reservation = ledger.reserve(n, n).map_err(|_| VfsError::QuotaExceeded)?;
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| VfsError::QuotaExceeded)?;
+        payload.extend_from_slice(bytes);
+        Ok(Self(Arc::new(LinkStorage {
+            bytes: payload,
+            _reservation: reservation,
+        })))
+    }
+}
+impl core::ops::Deref for LinkTarget {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0.bytes
+    }
+}
+impl PartialEq for LinkTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+impl core::fmt::Debug for LinkTarget {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.bytes.fmt(f)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum OverlayEntry {
     /// A regular file: shared payload plus its permission bits (`0o7777`).
@@ -105,7 +147,7 @@ enum OverlayEntry {
     /// with its permission bits (0777 & ~umask at bind).
     Socket(u64, u16),
     /// A symbolic link (`S_IFLNK | 0777`) and its target bytes.
-    Symlink(Arc<[u8]>),
+    Symlink(LinkTarget),
     Whiteout,
 }
 
@@ -819,7 +861,7 @@ impl CowVfs {
         r
     }
     /// `readlink`: the target of a final symlink; EINVAL for a non-link.
-    pub fn readlink(&self, cwd: &str, raw: &str) -> Result<Arc<[u8]>, VfsError> {
+    pub fn readlink(&self, cwd: &str, raw: &str) -> Result<LinkTarget, VfsError> {
         let (mut g, p) = self.xg_at(cwd, raw, false, false)?;
         g.readlink(&p)
     }
@@ -1061,6 +1103,7 @@ impl CowVfs {
 
 #[derive(Debug)]
 struct VfsState {
+    retention: Arc<crate::retained_vfs::RetentionLedger>,
     // Trusted rootfs boundary, independent of the user-resettable diff baseline.
     portable_base: Option<Arc<VfsLayer>>,
     base: Option<Arc<VfsLayer>>,
@@ -1149,6 +1192,10 @@ impl VfsState {
     /// Create a fresh empty CoW VFS with a writable delta quota (in bytes).
     pub fn new(max_delta_bytes: usize) -> Self {
         let mut vfs = Self {
+            retention: Arc::new(crate::retained_vfs::RetentionLedger::new(
+                max_delta_bytes as u64,
+                max_delta_bytes as u64,
+            )),
             portable_base: None,
             base: None,
             overlay: BTreeMap::new(),
@@ -1279,6 +1326,7 @@ impl VfsState {
     pub fn fork(&mut self) -> Self {
         let snap = self.snapshot();
         Self {
+            retention: self.retention.clone(),
             portable_base: snap.portable_base.clone(),
             base: snap.layer.clone(),
             overlay: BTreeMap::new(),
@@ -1299,6 +1347,7 @@ impl VfsState {
     /// delta quota, in O(1) (snapshot thaw: one namespace per clone).
     pub fn fork_from(&self, snap: &VfsSnapshot) -> Self {
         Self {
+            retention: self.retention.clone(),
             portable_base: snap.portable_base.clone(),
             base: snap.layer.clone(),
             overlay: BTreeMap::new(),
@@ -1970,19 +2019,19 @@ impl VfsState {
             .checked_add(target.len())
             .filter(|n| *n <= self.max_delta_bytes)
             .ok_or(VfsError::QuotaExceeded)?;
+        let payload = LinkTarget::new(&self.retention, target)?;
         self.delta_bytes = delta;
         self.charges.insert(path.clone(), target.len());
-        self.overlay
-            .insert(path, OverlayEntry::Symlink(Arc::from(target)));
+        self.overlay.insert(path, OverlayEntry::Symlink(payload));
         self.links = true;
         Ok(())
     }
 
     /// The target of the symlink at canonical `path`: EINVAL for another
     /// inode, ENOENT for none.
-    pub fn readlink(&self, path: &str) -> Result<Arc<[u8]>, VfsError> {
+    pub fn readlink(&self, path: &str) -> Result<LinkTarget, VfsError> {
         match self.lookup_entry(path) {
-            Some(OverlayEntry::Symlink(t)) => Ok(Arc::clone(t)),
+            Some(OverlayEntry::Symlink(t)) => Ok(t.clone()),
             Some(_) => Err(VfsError::InvalidPath),
             None => Err(VfsError::NotFound),
         }
@@ -2948,6 +2997,29 @@ mod tests {
     }
     use super::*;
 
+    #[test]
+    fn retained_link_quota_survives_rollback_until_last_reader() {
+        let mut v = CowVfs::new(4);
+        let origin = v.inner.lock().retention.clone();
+        let empty = v.snapshot();
+        v.symlink(b"four", "/", "/l").unwrap();
+        let saved = v.snapshot();
+        let reader = v.readlink("/", "/l").unwrap();
+        v.rollback(&empty);
+        assert_eq!(v.usage().bytes, 0);
+        assert_eq!(origin.used(), (4, 4));
+        assert_eq!(v.symlink(b"x", "/", "/retry"), Err(VfsError::QuotaExceeded));
+        assert_eq!(v.readlink("/", "/retry"), Err(VfsError::NotFound));
+        assert_eq!(v.usage().inodes, 0);
+        drop(saved);
+        assert_eq!(origin.used(), (4, 4));
+        drop(reader);
+        assert_eq!(origin.used(), (0, 0));
+        v.symlink(b"four", "/", "/retry").unwrap();
+        drop(v);
+        assert_eq!(origin.used(), (0, 0));
+    }
+
     /// Real symlinks through `CowVfs`: chroot-like containment, Linux
     /// errnos, nofollow ops, snapshot/fork/rollback/diff carry them.
     #[test]
@@ -3881,14 +3953,15 @@ mod kani_proofs {
             *b = c;
         }
         let cwd: &[u8] = if kani::any() { b"/" } else { b"/a" };
+        let ledger = Arc::new(crate::retained_vfs::RetentionLedger::new(16, 16));
         let entries = [
             OverlayEntry::Whiteout,
             OverlayEntry::Dir(0o755),
             OverlayEntry::Socket(0, 0o755),
-            OverlayEntry::Symlink(Arc::from(&b"/"[..])),
-            OverlayEntry::Symlink(Arc::from(&b".."[..])),
-            OverlayEntry::Symlink(Arc::from(&b"/.."[..])),
-            OverlayEntry::Symlink(Arc::from(&b"a"[..])),
+            OverlayEntry::Symlink(super::LinkTarget::new(&ledger, b"/").unwrap()),
+            OverlayEntry::Symlink(super::LinkTarget::new(&ledger, b"..").unwrap()),
+            OverlayEntry::Symlink(super::LinkTarget::new(&ledger, b"/..").unwrap()),
+            OverlayEntry::Symlink(super::LinkTarget::new(&ledger, b"a").unwrap()),
         ];
         let mut out = [0u8; 8];
         let mut scratch = [0u8; 8];
