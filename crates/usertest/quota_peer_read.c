@@ -21,6 +21,7 @@ static long long ns(void) {
 static int reads(void) {
     struct statfs s;
     CHECK(statfs("/tmp", &s) == 0 && s.f_bavail > 0);
+    unsigned long initial_free = s.f_bavail;
     int fd = open("/peer.dat", O_RDONLY);
     CHECK(fd >= 0);
     int failures = 0;
@@ -35,6 +36,7 @@ static int reads(void) {
         failures += !ok;
         printf("PEER-READ pid=%d id=%d bytes=%zd ok=%d ns=%lld\n", getpid(), i, n, ok, end-start);
     }
+    CHECK(close(fd) == 0 && statfs("/tmp", &s) == 0 && s.f_bavail == initial_free);
     printf("PEER-END pid=%d free_blocks=%lu failures=%d\n", getpid(), (unsigned long)s.f_bavail, failures);
     return failures != 0;
 }

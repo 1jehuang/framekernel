@@ -31,7 +31,10 @@ def summarize(path):
             times.append(latency)
         free, = need(rf"PEER-END pid={reader} free_blocks=(\d+) failures=0")
         child, = need(rf"PEER-REAP phase={phase} pid=(\d+)")
-        if not free or (phase == "pressure" and (child == owner or not limit)):
+        if phase == "isolated":
+            baseline_free = free
+        if (not child or not reader or not free or free != baseline_free or
+                (phase == "pressure" and (child == owner or limit != free * 4096))):
             raise ValueError("no independently charged peer observed")
         results.append(f"{phase}: child={child} guest_pid={reader} requests=32 validated_bytes=131072 failures=0 "
                        f"overlap_reads={32 if phase == 'pressure' else 0} "
