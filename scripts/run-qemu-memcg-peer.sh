@@ -37,6 +37,8 @@ boot() { # n vars
   tar --format=ustar -C "$STAGE" -cf "$RUN/rootfs$n.tar" bin xboot
   truncate -s 64M "$img"
   dd if="$RUN/rootfs$n.tar" of="$img" bs=512 seek=100 conv=notrunc status=none
+  # Hash the initial media before QEMU can update the disk or variable store.
+  (cd "$RUN" && sha256sum esp/EFI/BOOT/BOOTX64.EFI "rootfs$n.tar" "nvme$n.img" "$vars.fd" "$OVMF") > "$RUN/boot$n-inputs.sha256"
   set +e
   # Console-stall kill (180s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
   : > "$RUN/boot$n.log"
