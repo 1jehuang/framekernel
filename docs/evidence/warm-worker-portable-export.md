@@ -142,3 +142,27 @@ that first saved leader record. The diagnostics logged predicate labels, not
 registers, descriptor contents or addresses. Diagnostic EFI SHA-256:
 `64e6eb155b5788c74bf1330a1425215e04f4d4897cfadf0140c0da6e4f61c79b`.
 Serial SHA-256: `7dcc63314feef3635fbd95db61aee5ef474a981e6b57fd0a6d84508740dfe45f`.
+
+### Imported worker answers a fresh read (`ba9cc97`)
+
+The strict same-boot fixture reaped the original worker, imported all
+18,214,353 sealed bytes as handle 2, dropped source handle 1 and thawed only
+handle 2. The restored controller sent read request 2 over its tree-internal
+pipes and compared the entire response, including the request ID and file
+contents. Both restored processes exited successfully. The checker passed.
+
+```text
+PORTABLE-IMPORT handle=2 errno=0
+PORTABLE-DROP source=1 thaw_handle=2
+LIVE-FREEZE controller=120 snapshot=0
+LIVE-RPC controller=120 id=2 ok
+LIVE-RESTORED worker=3000 original=3000
+PORTABLE-PASS
+[rust-kernel] snap_xboot ok
+```
+
+Clean revision build, pinned worker as above, bounded local QEMU/KVM, no NIC.
+EFI SHA-256: `dc64f0f9aa1d8858480b31bfba4e72e60840473208eef3e8829d8362b94207a9`.
+Serial SHA-256: `fc95c5a642a881f26608864d2ce17ed34ba9085f09adbcb5d5669ad3bccc0274`.
+This does not establish cross-boot restore, external client continuity or
+bare-metal behavior. No kernel authorization or disconnection policy changed.
