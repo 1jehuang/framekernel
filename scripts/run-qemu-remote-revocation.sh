@@ -56,8 +56,12 @@ replace('uaccess.rs', '        if !paging::flush_stale(root).acked()', '''      
 anchor = '        let mut boundary = [0x77; 2];'
 replace('uaccess.rs', '        paging::map_4k_borrowed(addr, &frame, PageFlags::USER_RW)?;\n'+anchor,
 '''        crate::kprintln!("remote revocation: CPU1 downgrade, CPU0 ACK, pinned and post-ACK EFAULT, payload unchanged");
-        if REMOTE_PHASE.load(core::sync::atomic::Ordering::Acquire) == 3 { crate::exit_qemu(0x10); }
         paging::map_4k_borrowed(addr, &frame, PageFlags::USER_RW)?;
+        if copy_to_user(addr, &[0x31]) != Ok(()) || copy_from_user(addr, &mut byte) != Ok(()) || byte != [0x31] {
+            return Err("remote revocation: write access not restored");
+        }
+        crate::kprintln!("remote revocation: write and readback passed after restoring USER_RW");
+        if REMOTE_PHASE.load(core::sync::atomic::Ordering::Acquire) == 3 { crate::exit_qemu(0x10); }
 '''+anchor)
 PY
 unset CARGO_TARGET_DIR
@@ -70,3 +74,4 @@ if ! timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1; then
     exit 1
 fi
 grep -aF 'remote revocation: CPU1 downgrade, CPU0 ACK, pinned and post-ACK EFAULT, payload unchanged' target/serial.log
+grep -aF 'remote revocation: write and readback passed after restoring USER_RW' target/serial.log
