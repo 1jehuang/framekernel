@@ -36,22 +36,26 @@ def check(root, manifest):
         try:
             with path.open('rb') as stream:
                 digest = hashlib.sha256()
+                captured = bytearray() if name == serial_name or (schema == 2 and name == 'revision') else None
+                size = 0
                 for block in iter(lambda: stream.read(1024 * 1024), b''):
                     digest.update(block)
-                ok = stream.tell() == expected['bytes'] and digest.hexdigest() == expected['sha256']
+                    size += len(block)
+                    if size > expected['bytes']:
+                        break
+                    if captured is not None:
+                        captured.extend(block)
+                ok = size == expected['bytes'] and digest.hexdigest() == expected['sha256']
                 if ok and schema == 2 and name == 'revision':
-                    stream.seek(0)
-                    ok = stream.read() == (manifest['revision'] + '\n').encode()
+                    ok = captured == (manifest['revision'] + '\n').encode()
                 if ok and name == serial_name:
-                    stream.seek(0)
-                    serial = stream.read()
-                    ok = all(marker.encode() in serial for marker in manifest['serial_markers'])
+                    ok = all(marker.encode() in captured for marker in manifest['serial_markers'])
                     if ok and schema == 2:
                         # Use the live runner's required set and exact-line rules.
                         # A manifest may add markers, not remove prerequisites.
                         ok = subprocess.run(
                             ['bash', str(REPO / 'scripts/check-sandbox-receipts.sh'), '/dev/stdin'],
-                            input=serial, check=False).returncode == 0
+                            input=captured, check=False).returncode == 0
         except FileNotFoundError:
             print('ABSENT', name)
             missing = True

@@ -1,14 +1,28 @@
 #!/usr/bin/env python3
 import hashlib
+import io
 import runpy
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 checker = runpy.run_path(str(Path(__file__).with_name('check-worker-artifacts.py')))
 
 
 class WorkerEvidence(unittest.TestCase):
+    def test_markers_must_be_in_hashed_bytes(self):
+        class ChangedOnRewind(io.BytesIO):
+            def seek(self, offset, whence=0):
+                self.getbuffer()[:] = b'passed'
+                return super().seek(offset, whence)
+
+        data = b'failed'
+        manifest = {'artifacts': {checker['SERIAL']: {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}},
+                    'serial_markers': ['passed']}
+        with patch.object(Path, 'open', return_value=ChangedOnRewind(data)):
+            self.assertEqual(checker['check'](Path('.'), manifest), 1)
+
     def test_same_run_bundle(self):
         revision = 'a' * 40
         manifest = {'schema': 2, 'revision': revision, 'artifacts': {},
