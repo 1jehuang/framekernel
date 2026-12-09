@@ -748,26 +748,9 @@ fn ena_external_http_test(
     lease
 }
 
-/// Hand ENA to the AF_INET socket stack, like e1000 in QEMU. The stale-DMA
-/// probe may wedge the TX queue, so the device is reset and its queues rebuilt
-/// first (`Ena::init` resets the controller; the IOMMU attach is idempotent),
-/// then one IMDS GET proves the fresh queues before userspace gets them.
-fn ena_attach_external(
-    info: hal::ena::EnaInfo,
-    old: smol_net::EnaNic,
-    cfg: smol_net::Ipv4Config,
-    dns: Option<[u8; 4]>,
-) {
-    // Dropping the old rings before reset is safe: reset stops their DMA, and
-    // their frames stay DMA-pinned (never reused) per `iommu::map_dma`.
-    drop(old);
-    let mut nic = match smol_net::EnaNic::init_live(info) {
-        Ok(n) => n,
-        Err(e) => {
-            kprintln!("[rust-kernel] ENA attach FAILED: re-init after stale-DMA probe: {e}");
-            return;
-        }
-    };
+/// Hand the existing queues to AF_INET after checking their health. Never
+/// allocate replacement rings: a reset does not prove the old DMA stopped.
+fn ena_attach_external(mut nic: smol_net::EnaNic, cfg: smol_net::Ipv4Config, dns: Option<[u8; 4]>) {
     let mac = nic.mac();
     let irq = nic.hw_mut().enable_irq();
     match smol_net::http_get(
@@ -804,16 +787,22 @@ fn ena_attach_external(
 
 /// P0.6 on metal: ENA stale-DMA gate (after the network tests, since the forced
 /// DMA fault may leave the TX queue unusable).
-fn ena_stale_dma_test(nic: &mut smol_net::EnaNic) {
+fn ena_stale_dma_test(nic: &mut smol_net::EnaNic) -> bool {
     if !nic.hw().iommu_translated() {
         kprintln!("[rust-kernel] P0.6 ENA stale DMA skipped: ENA not IOMMU-translated");
-        return;
+        return true;
     }
     match nic.hw_mut().stale_dma_probe() {
-        Ok(n) => kprintln!(
-            "[rust-kernel] P0.6 ENA stale DMA ok: revoked buffer refused by gate, forced TX DMA blocked ({n} fault(s))"
-        ),
-        Err(e) => kprintln!("[rust-kernel] P0.6 ENA stale DMA FAILED: {e}"),
+        Ok(n) => {
+            kprintln!(
+                "[rust-kernel] P0.6 ENA stale DMA ok: revoked buffer refused by gate, forced TX DMA blocked ({n} fault(s))"
+            );
+            true
+        }
+        Err(e) => {
+            kprintln!("[rust-kernel] P0.6 ENA stale DMA FAILED: {e}");
+            false
+        }
     }
 }
 
@@ -1470,9 +1459,10 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     );
                     let mut nic = nic;
                     let lease = ena_external_http_test(&mut nic);
-                    ena_stale_dma_test(&mut nic);
-                    if let Some((cfg, dns)) = lease {
-                        ena_attach_external(ena, nic, cfg, dns);
+                    if ena_stale_dma_test(&mut nic)
+                        && let Some((cfg, dns)) = lease
+                    {
+                        ena_attach_external(nic, cfg, dns);
                     }
                 }
                 Err(e) => {

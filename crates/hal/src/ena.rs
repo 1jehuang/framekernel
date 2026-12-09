@@ -777,6 +777,27 @@ fn buf_addr(frames: &[PhysFrame; BUF_FRAMES], i: usize) -> u64 {
     frames[i / BUFS_PER_FRAME].addr() + ((i % BUFS_PER_FRAME) * BUF_SIZE) as u64
 }
 
+// One external ENA is supported per boot. Even a failed IOMMU attach or
+// partial queue setup may leave device-visible state. Neither an error nor
+// dropping the owner proves quiescence, so there is no release operation.
+struct InitAdmission(core::sync::atomic::AtomicBool);
+
+impl InitAdmission {
+    const fn new() -> Self {
+        Self(core::sync::atomic::AtomicBool::new(false))
+    }
+
+    fn run<T>(&self, setup: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static str> {
+        use core::sync::atomic::Ordering;
+        self.0
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .map_err(|_| "ENA initialization already attempted this boot")?;
+        setup()
+    }
+}
+
+static INIT_ADMISSION: InitAdmission = InitAdmission::new();
+
 /// Live polled ENA NIC with one TX and one RX host-placement queue.
 ///
 /// DMA frames are intentionally never returned to the allocator: there is no
@@ -977,6 +998,10 @@ impl Ena {
 
     /// Reset the device, bring up admin queues, and create one TX + one RX I/O queue.
     pub fn init(info: &EnaInfo) -> Result<Self, &'static str> {
+        INIT_ADMISSION.run(|| Self::init_admitted(info))
+    }
+
+    fn init_admitted(info: &EnaInfo) -> Result<Self, &'static str> {
         crate::iommu::attach(&info.pci)?;
         crate::pci::enable_bus_master(&info.pci);
         MSIX_TABLE.store(
@@ -1618,6 +1643,29 @@ mod tests {
     extern crate std;
     use std::vec;
     use std::vec::Vec;
+
+    #[test]
+    fn admission_is_spent_before_setup_and_survives_failure_or_drop() {
+        for fail in [false, true] {
+            let gate = InitAdmission::new();
+            let result = gate.run(|| {
+                assert!(gate.run::<()>(|| panic!("overlapping setup")).is_err());
+                if fail {
+                    Err("partial DMA setup")
+                } else {
+                    Ok(vec![0u8])
+                }
+            });
+            assert_eq!(result.is_err(), fail);
+            drop(result);
+            for _ in 0..64 {
+                assert!(
+                    gate.run::<()>(|| panic!("repeated DMA allocation"))
+                        .is_err()
+                );
+            }
+        }
+    }
 
     #[test]
     fn stale_probe_verdict_requires_admit_refuse_and_fault() {
