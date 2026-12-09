@@ -40,6 +40,13 @@ class FrameMintInventory(unittest.TestCase):
                     else:
                         path.write_bytes(original)
 
+            # Validate the registry in both directions: losing a listed
+            # source must not make its expected sites silently disappear.
+            (hal / 'pagebuf.rs').unlink()
+            result = run()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('pagebuf.rs: registered source file missing', result.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -82,6 +82,8 @@ root = sys.argv[1]
 pat = re.compile(r'\bmm::(?:alloc_frame|alloc_contiguous)\b')
 bad = []
 from pathlib import Path
+for missing in sorted(f for f in ALLOWED if not (Path(root) / f).is_file()):
+    bad.append(f'{missing}: registered source file missing')
 for path in sorted(Path(root).rglob('*.rs')):
     f = path.relative_to(root).as_posix()
     if f == 'mm.rs':
