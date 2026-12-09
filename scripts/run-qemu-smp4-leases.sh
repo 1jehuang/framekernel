@@ -14,6 +14,9 @@ if [[ -z "$taken" || "$taken" -eq 0 ]]; then
 fi
 grep -Fq 'cgroup cpu acceptance:' "$LOG" || { echo "FAIL: cgroup golden" >&2; exit 1; }
 # Step 4: kill/exit/exec while a sibling runs leased (reclaim waits).
-grep -Fq 'thread lease teardown: kill/exit/exec during lease status=0' "$LOG" ||
+LC_ALL=C awk '/^\[rust-kernel\] thread lease teardown:/ {
+    seen++; sub(/\r$/, "")
+    if ($0 ~ /^\[rust-kernel\] thread lease teardown: kill\/exit\/exec during lease status=0 reclaimed=([4-9]|[1-9][0-9]+)$/) valid++
+  } END { exit !(seen == 1 && valid == 1) }' "$LOG" ||
   { echo "FAIL: lease teardown" >&2; exit 1; }
 echo "PASS: thread leases under -smp 4: $line"
