@@ -48,6 +48,6 @@ scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine 
   -drive format=raw,file=fat:rw:"$D/esp" -drive file="$D/nvme.img",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot || rc=$?
 [[ $rc == 33 ]] || { tail -40 "$D/serial.log"; exit 1; }
-grep -aq '^PEER-PASS' "$D/serial.log"
+python3 scripts/check-quota-cleanup.py "$D/serial.log"
 if [[ -n ${PEER_WORKER_BIN:-} ]]; then exec python3 scripts/report-worker-peer.py "$D/serial.log" "$calls" "$order"; fi
 python3 scripts/report-quota-peer.py "$D/serial.log"

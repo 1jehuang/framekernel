@@ -11,6 +11,18 @@ receipt = (ROOT / 'docs/evidence/worker-quota-peer-qemu.txt').read_text()
 
 
 class Receipts(unittest.TestCase):
+    def test_quota_cleanup_matches_held_limit(self):
+        accepted = runpy.run_path(str(ROOT / 'scripts/check-quota-cleanup.py'))['accepted']
+        log = (ROOT / 'docs/evidence/quota-cleanup-9c5b2c3.txt').read_bytes()
+        self.assertTrue(accepted(log))
+        rows = [r for r in log.splitlines(keepends=True) if r.startswith(b'quota ')]
+        for row in rows:
+            self.assertFalse(accepted(log.replace(row, b'')))
+            self.assertFalse(accepted(log.replace(row, row + row)))
+        self.assertFalse(accepted(log.replace(rows[0] + rows[1], rows[1] + rows[0])))
+        self.assertFalse(accepted(log.replace(b'1048576 blocks', b'1048575 blocks')))
+        self.assertFalse(accepted(log.replace(b'bytes=4294967296', b'bytes=4294967297')))
+
     def test_thousand_sample_tail_boundary(self):
         text = (ROOT / 'docs/evidence/worker-quota-peer-1000-isolated-first.txt').read_text()
         isolated, pressure = text.split('PEER-BEGIN phase=pressure')
