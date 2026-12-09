@@ -1802,6 +1802,7 @@ impl ProcessContext {
                 writable,
             } => {
                 let _ = writable;
+                let _guard = offset.0.write_lock.lock();
                 let data = self.file_data("/", &path).map_err(|e| e.to_errno())?;
                 let at = offset.get();
                 if at >= data.len() {
@@ -10143,6 +10144,37 @@ mod tests {
             reader.vfs.read_file("/", "/tmp/late").unwrap().to_vec(),
             b"Later"
         );
+    }
+
+    #[test]
+    fn shared_cursor_kernel_buffer_reads_claim_each_byte_once() {
+        let mut p = ProcessContext::new(10, CowVfs::new(16384));
+        let fd = p.open_path("/tmp/readers", O_CREAT | 2).unwrap();
+        let input: Vec<u8> = (0..=255).collect();
+        assert_eq!(p.write_fd(fd, &input), Ok(256));
+        assert_eq!(p.sys_lseek(fd, 0, 0), 0);
+        let barrier = std::sync::Barrier::new(4);
+        let mut found = std::thread::scope(|scope| {
+            let mut readers = Vec::new();
+            for id in 0..4 {
+                let mut peer = ProcessContext::new(11 + id, p.vfs.share());
+                let alias = peer.alloc_fd(p.fd_entry(fd).unwrap().clone()).unwrap();
+                let gate = &barrier;
+                readers.push(scope.spawn(move || {
+                    gate.wait();
+                    let mut got = Vec::new();
+                    let mut byte = [0];
+                    while peer.read_fd(alias, &mut byte).unwrap() != 0 {
+                        got.push(byte[0]);
+                    }
+                    got
+                }));
+            }
+            readers.into_iter().flat_map(|r| r.join().unwrap()).collect::<Vec<_>>()
+        });
+        found.sort_unstable();
+        assert_eq!(found, input);
+        assert_eq!(p.sys_lseek(fd, 0, 1), 256);
     }
 
     #[test]
