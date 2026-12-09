@@ -86,7 +86,10 @@ pub(crate) fn recall(cpu: usize) {
 /// Recheck under the owner's dock and SCHED before removing a thread. An
 /// earlier scan of `running` is not authorization during root teardown.
 pub(super) fn admitting_domain(s: &Sched) -> Option<u8> {
-    s.root.filter(|_| !s.draining).map(|_| s.root_domain)
+    s.life
+        .root
+        .filter(|_| !s.life.draining)
+        .map(|_| s.life.root_domain)
 }
 
 /// `ap_dispatch` found no process for this AP: lease a sibling thread of a
@@ -104,14 +107,14 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         }
         let pid = {
             let s = SCHED.lock();
-            if s.root.is_none() || s.draining {
+            if s.life.root.is_none() || s.life.draining {
                 return None;
             }
             // The session root runs on the BSP without a `running` entry
             // until it first switches; the dock pid check below confirms.
             match at(&s.running, c)
                 .map(|e| e.0)
-                .or(if c == 0 { s.root } else { None })
+                .or(if c == 0 { s.life.root } else { None })
             {
                 Some(pid) => pid,
                 None => {
@@ -199,7 +202,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
                 .running
                 .iter()
                 .position(|e| e.is_some_and(|e| e.0 == pid))
-                .or((s.root == Some(pid)).then_some(0));
+                .or((s.life.root == Some(pid)).then_some(0));
             let parked = s.parked.contains_key(&pid);
             if parked || owner.is_none() {
                 // Parked: hand back here. Gone (exited): the thread died
@@ -369,7 +372,7 @@ pub(super) fn tick(regs: &UserRegs) -> Option<Option<(UserRegs, u64)>> {
     let give_back = at(&RECALL, cpu).load(Ordering::Acquire)
         || SCHED
             .try_lock()
-            .is_some_and(|mut s| s.draining || s.rq.should_preempt(now_ns()));
+            .is_some_and(|mut s| s.life.draining || s.rq.should_preempt(now_ns()));
     if !give_back {
         return Some(None);
     }
@@ -426,7 +429,7 @@ pub(crate) fn process_cpu_ns(pid: i64) -> u64 {
     // No session yet: the process runs alone on this CPU, uncharged.
     // Without leases the clock stays wall time (the old behavior) until
     // the charge clock is gated on its own.
-    if s.root.is_none() || !ENABLED.load(Ordering::Relaxed) {
+    if s.life.root.is_none() || !ENABLED.load(Ordering::Relaxed) {
         return crate::linux_abi::mono_ns();
     }
     s.rq.charge(now_ns());
@@ -576,7 +579,7 @@ pub(super) fn nudge(cpu: usize) {
     }
     let idle = {
         let Some(s) = SCHED.try_lock() else { return };
-        if s.root.is_none() || s.draining {
+        if s.life.root.is_none() || s.life.draining {
             return;
         }
         (1..hal::percpu::online().min(NCPU))

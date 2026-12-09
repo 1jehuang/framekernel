@@ -32,20 +32,54 @@ pub(super) fn sig_key(pid: i64) -> usize {
     ((pid as usize) << 4) | 3
 }
 
-/// Process and thread ids of the current session (never collide within it).
-/// Reset when the session ends, so the next tenant's ids never encode how
-/// many tasks earlier tenants forked (`pid_space`, Verus-proved).
-static PIDS: SpinLock<crate::pid_space::PidSpace> =
-    SpinLock::new(crate::pid_space::PidSpace::new());
-
-/// Next session id, `EAGAIN` when the session's id space is exhausted.
-pub(super) fn alloc_pid() -> Result<i64, i64> {
-    PIDS.lock().alloc().ok_or(-EAGAIN)
+/// Root-owned state. A drain never resets another root's return CR3,
+/// charge binding, or identifier allocator, even for equal local root PIDs.
+struct RootLifetime {
+    root: Option<i64>,
+    root_domain: u8,
+    base: u64,
+    draining: bool,
+    ids: crate::pid_space::PidSpace,
 }
 
-/// `n` consecutive session ids, all or nothing.
-pub(super) fn alloc_pids(n: u64) -> Result<i64, i64> {
-    PIDS.lock().alloc_n(n).ok_or(-EAGAIN)
+impl RootLifetime {
+    const fn new() -> Self {
+        Self {
+            root: None,
+            root_domain: mm::DEFAULT_DOMAIN,
+            base: 0,
+            draining: false,
+            ids: crate::pid_space::PidSpace::new(),
+        }
+    }
+    fn adopt(&mut self, pid: i64, domain: u8, base: u64) -> bool {
+        if self.root.is_some() {
+            return false;
+        }
+        self.root = Some(pid);
+        self.root_domain = domain;
+        self.base = base;
+        true
+    }
+    fn begin_drain(&mut self, pid: i64) -> bool {
+        if self.root != Some(pid) || self.draining {
+            return false;
+        }
+        self.draining = true;
+        true
+    }
+    fn finish_drain(&mut self, pid: i64) {
+        assert!(self.draining && self.root == Some(pid));
+        self.ids.reset();
+        self.root = None;
+        self.base = 0;
+        self.root_domain = mm::DEFAULT_DOMAIN;
+        self.draining = false;
+    }
+}
+
+pub(super) fn alloc_pid() -> Result<i64, i64> {
+    SCHED.lock().life.ids.alloc().ok_or(-EAGAIN)
 }
 
 /// Per-process scheduling metadata embedded in `ProcessContext`.
@@ -89,11 +123,7 @@ pub(super) struct Sched {
     /// `(parent, pid, status, vpid)` of exited, unreaped children (`vpid`:
     /// the pid its parent sees, see `ProcessContext::vpid`).
     zombies: Vec<(i64, i64, i32, i64)>,
-    root: Option<i64>,
-    /// Trusted launcher selection, immutable while this sole root is live.
-    root_domain: u8,
-    /// The root's caller-owned PML4 (restored before the session returns).
-    base: u64,
+    life: RootLifetime,
     preempts: u64,
     switches: u64,
     /// Live task count per thawed namespace (`ns != 0`).
@@ -101,8 +131,6 @@ pub(super) struct Sched {
     /// Snapshot result mailbox `(poster, its parent, bytes)`: freed when
     /// collected, when the parent reaps the poster, or when the parent exits.
     mailbox: Vec<(i64, i64, [u8; 16])>,
-    /// The root is exiting: APs stop dispatching and go idle.
-    draining: bool,
     /// `pid -> parent` of tasks current on some CPU (neither parked nor
     /// zombie). Authoritative for their parent: exit reparents here, and
     /// [`off_cpu`] writes it back when the task parks.
@@ -392,19 +420,38 @@ fn ns_put(s: &mut Sched, ns: u64) {
     }
 }
 
+impl Sched {
+    // Only after the root's APs are quiescent and its address spaces retired.
+    // Reset in place: constructing a whole Sched would overflow the syscall stack.
+    fn finish_root_drain(&mut self, pid: i64) {
+        self.life.finish_drain(pid);
+        debug_assert!(self.parked.is_empty());
+        self.mm_share.clear();
+        self.rq.reset();
+        self.zombies.clear();
+        self.ns_refs.clear();
+        self.mailbox.clear();
+        self.bsp_idle = None;
+        self.running.fill(None);
+        self.running_mm.fill(None);
+        self.running_pgid.fill(0);
+        self.doom.fill(None);
+        self.mail.clear();
+        // All charges already audited and released by pids_teardown.
+        debug_assert_eq!(self.pids.used(), 0);
+    }
+}
+
 static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     parked: BTreeMap::new(),
     rq: RunQueue::new(),
     bsp_idle: None,
     zombies: Vec::new(),
-    root: None,
-    root_domain: mm::DEFAULT_DOMAIN,
-    base: 0,
+    life: RootLifetime::new(),
     preempts: 0,
     switches: 0,
     ns_refs: BTreeMap::new(),
     mailbox: Vec::new(),
-    draining: false,
     running_pgid: [0; crate::runq::NCPU],
     running: [None; crate::runq::NCPU],
     running_mm: [const { None }; crate::runq::NCPU],
@@ -531,7 +578,7 @@ fn take_child_event(s: &mut Sched, pid: i64) -> bool {
 
 /// `proc` becomes current on this CPU.
 fn on_cpu(s: &mut Sched, proc: &ProcessContext) {
-    mm::set_current_domain(s.root_domain);
+    mm::set_current_domain(s.life.root_domain);
     let cpu = hal::percpu::cpu_id();
     if let Some(slot) = s.running_pgid.get_mut(cpu) {
         *slot = proc.task.pgid;
@@ -633,7 +680,7 @@ static SESSION_CPU_BASE_NS: AtomicU64 = AtomicU64::new(0);
 /// can exceed one CPU's wall time). `None` without a session.
 pub(crate) fn session_usage_ns() -> Option<u64> {
     let mut s = SCHED.lock();
-    s.root?;
+    s.life.root?;
     s.rq.charge(now_ns());
     Some(
         SESSION_CPU_BASE_NS
@@ -644,17 +691,17 @@ pub(crate) fn session_usage_ns() -> Option<u64> {
 
 /// Adopt the running process as the session root on its first syscall.
 fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
-    if s.root.is_none() {
-        s.root_domain = mm::current_domain();
-        s.root = Some(proc.pid);
+    if s.life.root.is_none()
+        && s.life
+            .adopt(proc.pid, mm::current_domain(), paging::active_pml4())
+    {
         // Single-CPU usage so far; from here on tasks are charged per CPU.
         let (u, k) = crate::stats::cpu_usage_cycles();
         SESSION_CPU_BASE_NS.store(
             crate::clock::tsc_to_ns(u.saturating_add(k)),
             Ordering::Relaxed,
         );
-        s.base = paging::active_pml4();
-        proc.task.pml4 = s.base;
+        proc.task.pml4 = s.life.base;
         proc.task.owns_pml4 = false;
         let k = (proc.pid, 0);
         s.rq.set_kicker(Some(crate::runq::Kicker {
@@ -717,7 +764,7 @@ pub(crate) fn idle_wakes() -> u64 {
 fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
     let cpu = hal::percpu::cpu_id();
     // The session root is tearing everything down: APs take nothing new.
-    if cpu != 0 && s.draining {
+    if cpu != 0 && s.life.draining {
         return None;
     }
     kick_idle_aps(s);
@@ -751,8 +798,8 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
         // HLT through whole ticks; spin only the sub-tick remainder so
         // short sleeps stay precise. Idle in the base space: the task last
         // run here is parked and may exit (and free its tables) elsewhere.
-        if s.base != 0 && paging::active_pml4() != s.base {
-            paging::switch_pml4(s.base);
+        if s.life.base != 0 && paging::active_pml4() != s.life.base {
+            paging::switch_pml4(s.life.base);
         }
         // Not tenant CPU usage.
         let t0 = hal::rng::rdtsc();
@@ -791,7 +838,7 @@ fn kick_cpu(cpu: usize) {
 
 /// Resched-IPI idle APs that have runnable work (SMP dispatch).
 fn kick_idle_aps(s: &Sched) {
-    if !hal::percpu::ap_entry_allowed() || s.draining {
+    if !hal::percpu::ap_entry_allowed() || s.life.draining {
         return;
     }
     // The BSP idles in `pick` (HLT, possibly with no timer armed): a wake
@@ -831,7 +878,7 @@ pub fn ap_dispatch() {
         let (regs, pml4) = {
             let mut g = cur_proc().lock();
             let mut s = SCHED.lock();
-            if s.root.is_none() || s.draining || g.is_some() {
+            if s.life.root.is_none() || s.life.draining || g.is_some() {
                 // Parked AP: no periodic tick (K-d); IPIs wake it.
                 hal::trap::set_ap_preempt_tick(AP_TICK, false);
                 return;
@@ -1067,8 +1114,8 @@ fn switch_out_body(
         // SIGKILLed from another CPU before a Ring 3 tick: retire it now,
         // off its own page tables.
         s.doom[cpu] = None;
-        if s.base != 0 {
-            paging::switch_pml4(s.base);
+        if s.life.base != 0 {
+            paging::switch_pml4(s.life.base);
         }
         kill_parked(&mut s, pid, SIGKILL, None);
     }
@@ -1077,8 +1124,8 @@ fn switch_out_body(
         None if cpu != 0 && !preempt => {
             // Never idle on a parked task's page tables: another CPU may
             // run it, exit it, and free them under this CPU's CR3.
-            if s.base != 0 {
-                paging::switch_pml4(s.base);
+            if s.life.base != 0 {
+                paging::switch_pml4(s.life.base);
             }
             return Switch::Idle;
         }
@@ -1162,7 +1209,7 @@ fn block_and_retry_body(
         // spun forever on a pipe read while its clang child never ran).
         let slice_up = SCHED
             .try_lock()
-            .is_some_and(|mut s| s.root.is_some() && s.rq.should_preempt(now_ns()));
+            .is_some_and(|mut s| s.life.root.is_some() && s.rq.should_preempt(now_ns()));
         if slice_up {
             match switch_out(regs, None, true) {
                 Switch::Keep => {}
@@ -1476,7 +1523,7 @@ pub fn preempt_hook(regs: &UserRegs) -> Option<(UserRegs, u64)> {
     {
         let cpu = hal::percpu::cpu_id();
         let mut s = SCHED.try_lock()?;
-        s.root?;
+        s.life.root?;
         if doomed_here(s.doom[cpu], s.running[cpu]) {
             // SIGKILL from another CPU: hal retires it via `user_fault_hook`.
             s.doom[cpu] = None;
@@ -1511,7 +1558,7 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
     if s.pids.spawn(1).is_err() {
         return SyscallAction::Return(-EAGAIN);
     }
-    let pid = match alloc_pid() {
+    let pid = match s.life.ids.alloc().ok_or(-EAGAIN) {
         Ok(p) => p,
         Err(e) => {
             s.pids.abort_spawn(1);
@@ -1574,7 +1621,7 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
     if s.pids.spawn(1).is_err() {
         return SyscallAction::Return(-EAGAIN);
     }
-    let pid = match alloc_pid() {
+    let pid = match s.life.ids.alloc().ok_or(-EAGAIN) {
         Ok(p) => p,
         Err(e) => {
             s.pids.abort_spawn(1);
@@ -1644,7 +1691,7 @@ pub(super) fn clone_vm_process(
     if s.pids.spawn(1).is_err() {
         return SyscallAction::Return(-EAGAIN);
     }
-    let pid = match alloc_pid() {
+    let pid = match s.life.ids.alloc().ok_or(-EAGAIN) {
         Ok(p) => p,
         Err(e) => {
             s.pids.abort_spawn(1);
@@ -1891,7 +1938,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     // Leases have already been recalled; no scheduler state borrowed here
     // is used after unlocking without re-reading it.
     s.unlocked(|| cur.writeback_shared_files(0, u64::MAX));
-    if s.root.is_none() {
+    if s.life.root.is_none() {
         // A session that never forked: only the root's own threads can be
         // charged. Audit and release them like a full teardown.
         pids_teardown(&mut s, extra_threads(cur));
@@ -1918,12 +1965,11 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     release_vfork(&mut s, cur);
     let pid = cur.pid;
     futex_shared::SHARED.lock().purge(pid);
-    if s.root == Some(pid) {
+    if s.life.begin_drain(pid) {
         // Let every AP retire its task and go idle before tearing down.
         // Linux SIGKILLs every survivor when a pid namespace's init exits
         // (zap_pid_ns_processes): a task that never blocks (a retry loop,
         // a CPU hog) would otherwise keep its AP busy forever.
-        s.draining = true;
         let me = hal::percpu::cpu_id();
         while s.rq.running_elsewhere(me) {
             let running = s.running;
@@ -1942,7 +1988,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         }
         // Session over: Linux would reparent survivors to init; the kernel
         // caller owns this session, so tear every remaining task down.
-        let base = s.base;
+        let base = s.life.base;
         // Leak audit (P3.2): every pids charge must belong to a task still
         // here: a parked task and its threads, an unreaped zombie, or the
         // root's own extra threads. Teardown then releases all of it.
@@ -1971,27 +2017,10 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
             cur.task.owns_pml4 = false;
         }
         cur.task.pml4 = 0;
-        // Reset in place: a by-value `Sched` (with its per-CPU run-queue
-        // table) on this syscall stack overflowed into the guard page.
-        s.parked.clear();
-        s.mm_share.clear();
-        s.rq.reset();
-        s.zombies.clear();
-        s.root = None;
-        // Next tenant: fresh id space (no cross-tenant fork-rate channel).
-        PIDS.lock().reset();
-        // Snapshots are owned by session pids: they end with the session.
+        s.finish_root_drain(pid);
+        // Still singleton: snapshot storage must be partitioned before
+        // admitting a second scheduler root.
         live_snapshot::end_session();
-        s.base = 0;
-        s.ns_refs.clear();
-        s.mailbox.clear();
-        s.running = [None; crate::runq::NCPU];
-        s.doom = [None; crate::runq::NCPU];
-        s.mail.clear();
-        s.draining = false;
-        // Every non-root task and zombie is gone: release the session's pids.
-        // (already audited and released by `pids_teardown` above)
-        s.pids.teardown(0, PIDS_MAX);
         return SyscallAction::Exit(status);
     }
     if let Some(&(_, pp, _, _)) = s.running.iter().flatten().find(|e| e.0 == pid) {
@@ -2021,7 +2050,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     ns_put(&mut s, ns);
     let Some(next) = pick(&mut s) else {
         // AP with nothing to run: idle in the session's base space.
-        let base = s.base;
+        let base = s.life.base;
         teardown_space(&mut s, dead.pid, &mut dead.task, base);
         return SyscallAction::Exit(AP_IDLE_EXIT);
     };
@@ -2252,7 +2281,7 @@ pub(super) fn signal_group(group: i64, sig: u64) -> Option<(i64, bool)> {
         // The session root owns the BSP return frame and cannot be retired
         // as an ordinary parked child. Support detached workload groups,
         // not job-control operations against the init process's group.
-        if ns == 0 && s.root == Some(group) {
+        if ns == 0 && s.life.root == Some(group) {
             return (-ENOSYS, false);
         }
         let mut members = Vec::new();
@@ -2285,7 +2314,7 @@ pub(super) fn signal_group(group: i64, sig: u64) -> Option<(i64, bool)> {
 
 /// The session root adopts children regardless of how their parent died.
 fn adopt_children(s: &mut Sched, pid: i64) {
-    let Some(root) = s.root else { return };
+    let Some(root) = s.life.root else { return };
     let mut has_zombie = false;
     for p in s.parked.values_mut() {
         if p.proc.task.parent == pid {
@@ -2451,15 +2480,12 @@ mod reseed_tests {
             rq: RunQueue::new(),
             bsp_idle: None,
             zombies: Vec::new(),
-            root: None,
-            root_domain: mm::DEFAULT_DOMAIN,
-            base: 0,
+            life: RootLifetime::new(),
             preempts: 0,
             switches: 0,
             ns_refs: BTreeMap::new(),
             mailbox: Vec::new(),
             pids: crate::quota::TaskLedger::new(PIDS_MAX),
-            draining: false,
             running_pgid: [0; crate::runq::NCPU],
             running: [None; crate::runq::NCPU],
             running_mm: [const { None }; crate::runq::NCPU],
@@ -2470,12 +2496,43 @@ mod reseed_tests {
     }
 
     #[test]
+    fn draining_root_preserves_peer_lifetime() {
+        let (mut victim, mut peer) = (empty_sched(), empty_sched());
+        assert!(victim.life.adopt(1, 7, 0x1000));
+        assert!(peer.life.adopt(1, 9, 0x2000));
+        let first = peer.life.ids.alloc().unwrap();
+        assert_eq!(victim.life.ids.alloc(), Some(first));
+        assert!(victim.life.begin_drain(1));
+        assert!(!victim.life.adopt(2, 3, 0x3000));
+        peer.rq.enqueue((1, 0));
+        peer.pids.spawn(1).unwrap();
+        peer.zombies.push((1, first, 9, first));
+        victim.finish_root_drain(1);
+        assert_eq!(lease::admitting_domain(&peer), Some(9));
+        assert_eq!(peer.rq.pick_next(1), Some((1, 0)));
+        assert_eq!(peer.pids.used(), 1);
+        assert_eq!(peer.zombies.as_slice(), &[(1, first, 9, first)]);
+        assert_eq!(peer.life.ids.alloc(), Some(first + 1));
+        assert_eq!(
+            (
+                peer.life.root,
+                peer.life.root_domain,
+                peer.life.base,
+                peer.life.draining
+            ),
+            (Some(1), 9, 0x2000, false)
+        );
+        assert!(victim.life.adopt(2, 3, 0x3000));
+        assert_eq!(victim.life.ids.alloc(), Some(first));
+    }
+
+    #[test]
     fn dispatch_restores_root_charge_and_rolls_back_on_return() {
         let _cleanup = RestoreIdleDomain(mm::current_domain());
         let mut s = empty_sched();
         let child = ProcessContext::new(12, crate::vfs::CowVfs::new(4096));
-        s.root = Some(11);
-        s.root_domain = 7;
+        s.life.root = Some(11);
+        s.life.root_domain = 7;
         mm::set_current_domain(9);
         {
             let _idle = RestoreIdleDomain(mm::current_domain());
@@ -2485,10 +2542,10 @@ mod reseed_tests {
         }
         assert_eq!(mm::current_domain(), 9);
         assert_eq!(lease::admitting_domain(&s), Some(7));
-        s.draining = true;
+        s.life.draining = true;
         assert_eq!(lease::admitting_domain(&s), None);
-        s.draining = false;
-        s.root = None;
+        s.life.draining = false;
+        s.life.root = None;
         assert_eq!(lease::admitting_domain(&s), None);
         assert_eq!(mm::current_domain(), 9);
     }

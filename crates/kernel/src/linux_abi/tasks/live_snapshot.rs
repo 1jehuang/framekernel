@@ -493,7 +493,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     }
     // Ids for every thawed process and frozen zombie, reserved up front.
     let nids = 1 + snap.members.len() as u64 + snap.zombies.len() as u64;
-    let mut next_id = match alloc_pids(nids) {
+    let mut next_id = match s.life.ids.alloc_n(nids).ok_or(-EAGAIN) {
         Ok(p) => p,
         Err(e) => {
             s.pids.abort_spawn(ntasks);
@@ -795,14 +795,11 @@ mod thaw_tests {
             rq: RunQueue::new(),
             bsp_idle: None,
             zombies: Vec::new(),
-            root: None,
-            root_domain: mm::DEFAULT_DOMAIN,
-            base: 0,
+            life: RootLifetime::new(),
             preempts: 0,
             switches: 0,
             ns_refs: BTreeMap::new(),
             mailbox: Vec::new(),
-            draining: false,
             running_pgid: [0; crate::runq::NCPU],
             running: [None; crate::runq::NCPU],
             running_mm: [const { None }; crate::runq::NCPU],
