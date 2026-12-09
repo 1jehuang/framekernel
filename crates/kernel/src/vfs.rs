@@ -504,15 +504,14 @@ impl CowVfs {
     pub fn orphan_payload(&self, key: &str) -> Option<(FileRef, u16)> {
         self.inner.lock().orphan_payload(key)
     }
-    /// Canonical namespace path of `cwd` + `raw`. Without symlinks in this
-    /// namespace it is the lexical fold (fast path, no extra lookups);
-    /// otherwise the Linux component walk (`pathwalk::walk`, proved
-    /// contained), which follows links inside the tenant root.
+    /// Canonical namespace path. A symlink-free lookup may use the lexical
+    /// fast path unless folding would discard a directory requirement.
     fn canon(&self, cwd: &str, raw: &str, follow: bool) -> Result<String, VfsError> {
         // Lexical folding cannot validate a prefix removed by `..`: e.g.
         // `absent/../existing` must fail before looking up `existing`.
         if !self.links.load(Ordering::Acquire)
-            && !(raw.contains("..") && raw.split('/').any(|c| c == ".."))
+            && !raw.ends_with('/')
+            && !(raw.contains('.') && raw.split('/').any(|c| matches!(c, "." | "..")))
         {
             return VfsState::normalize_path(cwd, raw);
         }
@@ -3514,6 +3513,23 @@ mod tests {
                 .unwrap(),
             b"ok"
         );
+    }
+
+    #[test]
+    fn symlink_free_lookup_preserves_directory_requirement() {
+        let mut v = CowVfs::new(1 << 20);
+        v.write_file("/workspace", "item.txt", b"ok").unwrap();
+        for path in ["item.txt/", "item.txt//", "item.txt/.", "item.txt/./."] {
+            assert_eq!(
+                v.read_file("/workspace", path).unwrap_err(),
+                VfsError::NotDir
+            );
+        }
+        assert_eq!(
+            v.read_file("/workspace", "absent/.").unwrap_err(),
+            VfsError::NotFound
+        );
+        assert_eq!(&*v.read_file("/workspace", "./item.txt").unwrap(), b"ok");
     }
 
     #[test]
