@@ -62,6 +62,12 @@ p.write_text(s.replace(a, '''        let live = mm::shared_frame_stats();
         PROBE.store(3, Ordering::Release);
         crate::tlb::probe_user_history(true);
         assert!(crate::tlb::flush_all_cpus() && !crate::tlb::stale_possible());
+        assert_eq!((mm::shared_frame_stats(), mm::domain_stats(mm::current_domain())), before_timeout,
+                   "global flush changed retained frame ownership or billing");
+        let after_flush = mm::alloc_frame_charged().unwrap();
+        assert_ne!(after_flush.addr(), held_addr);
+        mm::dealloc_frame(after_flush);
+        crate::kprintln!("shared PTE timeout: retained frame still charged and not reissued after global flush");
         crate::kprintln!("remote AP read live frame; missed shootdown retained frame and charge; full flush recovered");
         crate::kprintln!("shared PTE retirement: covered frame reused, later frame retained and charged");
 ''' + a))
@@ -94,5 +100,6 @@ unset CARGO_TARGET_DIR; export SMP=4 CARGO_NET_OFFLINE=true
 mkdir -p target; tar -cf target/dyn-rootfs.tar --files-from /dev/null
 timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1 || { tail -45 target/serial.log; exit 1; }
 grep -aF '4/4 CPUs online' target/serial.log
+grep -aF 'shared PTE timeout: retained frame still charged and not reissued after global flush' target/serial.log
 grep -aF 'remote AP read live frame; missed shootdown retained frame and charge; full flush recovered' target/serial.log
 grep -aF 'shared PTE retirement: covered frame reused, later frame retained and charged' target/serial.log
