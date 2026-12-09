@@ -3,6 +3,9 @@
 use super::*;
 use crate::pathwalk::{MAXSYMLINKS, Node, PATH_MAX, WalkError, walk};
 
+#[path = "vfs_bind.rs"]
+mod bind;
+
 type Opened = (String, u32, Option<(String, Arc<OpenToken>)>);
 
 /// A live directory object in a particular mount view, never its display name.

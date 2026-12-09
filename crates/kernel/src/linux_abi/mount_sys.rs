@@ -121,10 +121,35 @@ impl ProcessContext {
     }
 
     fn ns_norm(&self, raw: &str) -> Result<String, i64> {
-        if let Some(p) = self.proc_fd_target(raw) {
-            return Ok(p);
+        if proc_fd_num(raw, self.vpid).is_some() {
+            return Err(-ENOENT);
         }
         CowVfs::normalize_path(&self.cwd, raw).map_err(|e| e.to_errno())
+    }
+
+    fn bind_operand(&self, raw: &str) -> Result<Option<&crate::vfs::DirectoryPin>, i64> {
+        let Some(n) = proc_fd_num(raw, self.vpid) else {
+            return Ok(None);
+        };
+        if raw.rsplit('/').next() != Some(n.to_string().as_str()) {
+            return Err(-ENOENT);
+        }
+        match self.fd_entry(n) {
+            Some(FdEntry::Path(d)) => match &d.object {
+                PathObject::Directory(pin) => Ok(Some(pin)),
+                _ => Err(-ENOTDIR),
+            },
+            _ => Err(-ENOENT),
+        }
+    }
+
+    fn bind_paths(&self, src: &str, dst: &str, rec: bool) -> Result<(), i64> {
+        self.vfs.bind_paths(
+            &self.cwd,
+            (src, self.bind_operand(src)?),
+            (dst, self.bind_operand(dst)?),
+            rec,
+        )
     }
 
     fn path_exists(&self, norm: &str) -> bool {
@@ -362,13 +387,21 @@ impl ProcessContext {
             flags
         };
         let flags = flags & !MS_IGNORED;
+        let prop =
+            mounts::MS_SHARED | mounts::MS_PRIVATE | mounts::MS_SLAVE | mounts::MS_UNBINDABLE;
+        if flags & mounts::MS_BIND != 0 && flags & (mounts::MS_REMOUNT | prop) == 0 {
+            self.flush_wbuf();
+            return self.bind_paths(
+                src.as_deref().ok_or(-EINVAL)?,
+                &target,
+                flags & mounts::MS_REC != 0,
+            );
+        }
         let tnorm = self.ns_norm(&target)?;
         if !self.path_exists(&tnorm) {
             return Err(-ENOENT);
         }
         self.flush_wbuf();
-        let prop =
-            mounts::MS_SHARED | mounts::MS_PRIVATE | mounts::MS_SLAVE | mounts::MS_UNBINDABLE;
         if flags & mounts::MS_REMOUNT != 0 {
             return self.vfs.with_mounts(|t| t.remount(&tnorm, flags));
         }
@@ -378,20 +411,6 @@ impl ProcessContext {
                 return Err(-EINVAL);
             }
             return self.vfs.with_mounts(|t| t.set_propagation(&tnorm, flags));
-        }
-        if flags & mounts::MS_BIND != 0 {
-            let s = src.ok_or(-EINVAL)?;
-            let snorm = self.ns_norm(&s)?;
-            if !self.path_exists(&snorm) {
-                return Err(-ENOENT);
-            }
-            if self.vfs.is_dir("/", &snorm) != self.vfs.is_dir("/", &tnorm) {
-                return Err(-ENOTDIR);
-            }
-            let rec = flags & mounts::MS_REC != 0;
-            self.vfs.with_mounts(|t| t.bind(&snorm, &tnorm, rec))?;
-            // Linux ignores per-mount flags on a plain bind; bwrap remounts.
-            return Ok(());
         }
         if flags & mounts::MS_MOVE != 0 {
             let s = src.ok_or(-EINVAL)?;
@@ -592,6 +611,48 @@ mod tests {
         assert_eq!(proc_fd_num("/proc/self/fd/1x", 42), None);
         assert_eq!(proc_fd_num("/proc/self/fdinfo/1", 42), None);
         assert_eq!(proc_fd_num("/proc/thread-self/fd/2", 42), Some(2));
+    }
+
+    #[test]
+    fn bind_consumes_directory_pins_without_reopening_names() {
+        let mut p = ProcessContext::new(10, CowVfs::new(1 << 20));
+        for n in ["src", "dst", "gone"] {
+            p.vfs.mkdir("/tmp", n).unwrap();
+        }
+        let pin = |p: &mut ProcessContext, name: &str| {
+            let fd = p.open_path(name, O_PATH | O_DIRECTORY_FLAG).unwrap();
+            alloc::format!("/proc/self/fd/{fd}")
+        };
+        let src = pin(&mut p, "/tmp/src");
+        let dst = pin(&mut p, "/tmp/dst");
+        let gone = pin(&mut p, "/tmp/gone");
+        assert_eq!(p.bind_paths(&src, &dst, false), Err(-EPERM));
+        p.vfs = p.vfs.unshare_mounts(false);
+        p.vfs.rmdir("/tmp", "gone").unwrap();
+        p.vfs.mkdir("/tmp", "gone").unwrap();
+        assert_eq!(p.bind_paths(&gone, &dst, false), Err(-ENOENT));
+        assert_eq!(p.bind_paths(&src, &gone, false), Err(-ENOENT));
+        for (n, m) in [("src", "source"), ("dst", "target")] {
+            p.vfs.rename("/tmp", n, m, false).unwrap();
+            p.vfs.mkdir("/tmp", n).unwrap();
+        }
+        p.vfs
+            .write_file("/tmp/source", "marker", b"original")
+            .unwrap();
+        p.bind_paths(&src, &dst, false).unwrap();
+        assert_eq!(
+            &*p.vfs.read_file("/tmp/target", "marker").unwrap(),
+            b"original"
+        );
+        assert!(p.vfs.read_file("/tmp/dst", "marker").is_err());
+        assert_eq!(p.bind_paths(&src, &dst, false), Err(-ENOENT)); // covered pin
+        let alias = pin(&mut p, "/tmp/target");
+        p.vfs = p.vfs.unshare_mounts(false);
+        assert_eq!(p.bind_paths(&alias, "/tmp/dst", false), Err(-ENOENT));
+        p.vfs
+            .with_mounts(|m| m.bind("/tmp", "/proc", false))
+            .unwrap();
+        assert_eq!(p.bind_paths(&src, "/tmp/dst", false), Err(-ENOENT));
     }
 
     #[test]
