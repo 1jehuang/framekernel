@@ -1,0 +1,11 @@
+[retained] live=0 frames=733020 witness=0 tables=0 cas=191 heap_bytes=2893009
+LIVE-RPC controller=120 id=1 ok
+[retained] live=0 frames=802940 witness=0 tables=0 cas=65914 heap_bytes=7142652
+[tree] roots=2 data=1 tables=5 live=4275 cache=65911 ambiguous=0 zero=0 nonzero=1 complete=1
+[retained] live=1 frames=802948 witness=0 tables=2 cas=65914 heap_bytes=7170629
+[retained] live=0 frames=802940 witness=0 tables=0 cas=65914 heap_bytes=7144148
+LIVE-RPC controller=120 id=2 ok
+[tree] roots=2 data=4034 tables=163 live=84 cache=65911 ambiguous=0 zero=259 nonzero=3775 complete=1
+[retained] live=1 frames=802946 witness=0 tables=3 cas=65914 heap_bytes=7106876
+[retained] live=0 frames=798747 witness=0 tables=0 cas=65914 heap_bytes=7078523
+FOOTPRINT-PASS
