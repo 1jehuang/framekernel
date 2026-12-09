@@ -8,6 +8,18 @@ B = "[rust-kernel] P1.4 core-sched concurrent: tenant 4 held CPU 0's core while 
 
 
 class Receipt(unittest.TestCase):
+    def test_core_owner_width(self):
+        for value in ((1 << 48) - 1, 1 << 48):
+            for receipt in [A.replace('tenant 3', f'tenant {value}') + '\n' + B,
+                            A + '\n' + B.replace('tenant 5', f'tenant {value}')
+                                        .replace('owners 4/5', f'owners 4/{value}')]:
+                with self.subTest(value=value, receipt=receipt):
+                    if value == 1 << 48:
+                        with self.assertRaisesRegex(ValueError, 'ownership word'):
+                            check(receipt)
+                    else:
+                        check(receipt)
+
     def test_relationships(self):
         text = '\r\n'.join([A, B])
         check(text)

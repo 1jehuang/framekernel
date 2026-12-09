@@ -19,9 +19,12 @@ def check(text):
     a, b, far, session, owner0, ownerfar = map(int, second.groups())
     if not (0 < sib < 4 and 0 < far < 4 and sib != far and waits > 0):
         raise ValueError('missing distinct non-BSP sibling and remote CPU observations')
-    if min(blocked, holder) == 0 or blocked == holder:
+    # The production ownership word reserves 16 of its 64 bits for holders.
+    if any(not 0 < tenant < (1 << 48) for tenant in (blocked, holder, a, b, session)):
+        raise ValueError('tenant ID cannot be represented in a core ownership word')
+    if blocked == holder:
         raise ValueError('sibling exclusion did not exercise two tenants')
-    if min(a, b, session) == 0 or len({a, b, session}) != 3 or (owner0, ownerfar) != (a, b):
+    if len({a, b, session}) != 3 or (owner0, ownerfar) != (a, b):
         raise ValueError('session, dispatched tenants or sampled owners do not establish separation')
 
 
