@@ -125,6 +125,36 @@ class Publication(unittest.TestCase):
                     self.assertIn(b'use read-digest', proc.stderr)
                     self.assertEqual(out.read_bytes(), b'untouched')
 
+    def test_restore_keeps_selected_revision_when_head_advances(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        ready, release = Event(), Event()
+        dest = self.root.parent / 'receiver'
+        dest.write_bytes(b'prior receiver contents')
+        original_replace = os.replace
+
+        def pause_receiver(src, dst):
+            if dst == dest:
+                ready.set()
+                if not release.wait(10):
+                    raise TimeoutError('receiver was not released')
+            return original_replace(src, dst)
+
+        with ThreadPoolExecutor(1) as pool, patch.object(os, 'replace', pause_receiver):
+            restoring = pool.submit(store.restore_file, self.root, 'ws', dest)
+            try:
+                self.assertTrue(ready.wait(5))
+                store.publish(self.root, 'ws', b'new', self.old)
+                self.assertEqual(store.read(self.root, 'ws'), b'new')
+                self.assertEqual(dest.read_bytes(), b'prior receiver contents')
+            finally:
+                release.set()
+            restoring.result(timeout=5)
+        self.assertEqual(dest.read_bytes(), b'old')
+        store.restore_file(self.root, 'ws', dest)
+        self.assertEqual(dest.read_bytes(), b'new')
+
     def test_before_replace(self):
         self.crash('before-replace', b'old')
 
