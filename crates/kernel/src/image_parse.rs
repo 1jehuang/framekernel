@@ -124,6 +124,7 @@ pub const OBJ_ORPHAN: u64 = 3;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const OBJ_ORPHAN_PAGES: u64 = 4;
 /// Ordered, bounded eventfd interest list.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const OBJ_EPOLL: u64 = 5;
 /// Largest file mode bits an orphan may carry (`0o7777`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]

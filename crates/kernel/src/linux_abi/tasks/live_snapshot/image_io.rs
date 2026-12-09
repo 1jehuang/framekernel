@@ -2468,7 +2468,19 @@ mod tests {
         );
         // Object count, event record, epoll header, registration count, then rows.
         let row = 8 * (1 + 5 + 5 + 1);
+        // Version zero had four words per registration and only quiescent
+        // targets. It must not be reinterpreted as carrying edge history.
+        let mut legacy = ob[..row].to_vec();
+        legacy[7 * 8..8 * 8].copy_from_slice(&0u64.to_le_bytes());
+        legacy[10 * 8..11 * 8].copy_from_slice(&72u64.to_le_bytes());
+        for item in ob[row..].chunks_exact(48) {
+            legacy.extend_from_slice(&item[..32]);
+        }
+        assert!(decode(&legacy).is_some());
+        legacy[16..24].copy_from_slice(&1u64.to_le_bytes());
+        assert!(decode(&legacy).is_none());
         for (offset, value) in [
+            (7 * 8, 2),
             (row - 8, 65),
             (row + 8, 1),
             (row + 16, 2),
