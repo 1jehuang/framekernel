@@ -5,8 +5,9 @@ root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ap-reservation.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$root"
-git archive HEAD | tar -x -C "$tmp"
-for p in crates/hal/src/{smp,boot}.rs crates/boot-uefi/src/uefi.rs; do cp "$p" "$tmp/$p"; done
+revision=$(git rev-parse --verify 'HEAD^{commit}')
+printf 'Trampoline reservation clean source: %s\n' "$revision"
+git archive "$revision" | tar -x -C "$tmp"
 cd "$tmp"
 unset CARGO_TARGET_DIR
 export SMP=4 CARGO_NET_OFFLINE=true
