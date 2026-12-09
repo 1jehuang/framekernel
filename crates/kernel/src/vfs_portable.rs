@@ -7,6 +7,38 @@ use sha2::{Digest, Sha256};
 const BAD: VfsError = VfsError::InvalidPath;
 const LIMIT: VfsError = VfsError::QuotaExceeded;
 
+// Every path is nonempty with a u16 length. Also leave space for mandatory
+// table counts following this one. Division avoids count * width overflow.
+fn table_preflight(
+    count: usize,
+    remaining: usize,
+    row: usize,
+    tail: usize,
+) -> Result<(), VfsError> {
+    if remaining
+        .checked_sub(tail)
+        .is_some_and(|n| count <= n / row)
+    {
+        Ok(())
+    } else {
+        Err(BAD)
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn prove_portable_vfs_table_preflight() {
+    let count: usize = kani::any();
+    let remaining: usize = kani::any();
+    for (row, tail) in [(3, 8), (3, 4), (10, 0)] {
+        let required = count as u128 * row as u128 + tail as u128;
+        assert_eq!(
+            table_preflight(count, remaining, row, tail).is_ok(),
+            required <= remaining as u128
+        );
+    }
+}
+
 fn path_ok(p: &str) -> bool {
     p == "/"
         || (p.starts_with('/')
@@ -327,6 +359,7 @@ impl CowVfs {
         if n > MAX_RECORDS || base.index.len() > MAX_RECORDS {
             return Err(LIMIT);
         }
+        table_preflight(n, r.len(), 3, 8)?;
         let mut names = alloc::collections::BTreeSet::new();
         for _ in 0..n {
             let p = read_path(&mut r)?;
@@ -361,6 +394,7 @@ impl CowVfs {
         if n > MAX_RECORDS || n > s.max_inodes {
             return Err(LIMIT);
         }
+        table_preflight(n, r.len(), 3, 4)?;
         let mut inos = InoTable::default();
         for _ in 0..n {
             let p = read_path(&mut r)?;
@@ -372,6 +406,7 @@ impl CowVfs {
         if count > MAX_RECORDS || count > s.max_inodes.saturating_sub(inos.by_path.len()) {
             return Err(LIMIT);
         }
+        table_preflight(count, r.len(), 10, 0)?;
         let mut overlay = BTreeMap::new();
         let mut charges = Charges::default();
         let mut bytes = 0usize;
