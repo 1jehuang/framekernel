@@ -117,6 +117,18 @@ fn startup_bsp(current: u32, ids: &[u8]) -> Option<u8> {
     seen[bsp as usize].then_some(bsp)
 }
 
+// Only 8-bit unicast IDs are admitted, so this value cannot name a target.
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+const NO_INVITATION: u32 = u32::MAX;
+
+#[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
+fn claim_invitation(invited: &AtomicU32, actual: u32) -> bool {
+    actual < u8::MAX as u32
+        && invited
+            .compare_exchange(actual, NO_INVITATION, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+}
+
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 mod imp {
     use super::*;
@@ -135,15 +147,19 @@ mod imp {
             asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
             asm!("mov cr4, {}", in(reg) cr4 | want, options(nostack, preserves_flags));
         }
+        if X2APIC_BSP.load(Ordering::Acquire) {
+            crate::lapic::enable_x2apic();
+        }
+        assert!(
+            claim_invitation(&INVITED, crate::lapic::current_apic_id()),
+            "unexpected AP before logical CPU registration"
+        );
         crate::trap::ap_load_tables();
         crate::xstate::init_cpu(false);
         crate::debugreg::init_cpu(false);
         crate::syscall::ap_disable_syscall();
         crate::uaccess::init_access_protection(false);
         let base = AP_LAPIC.load(Ordering::Acquire);
-        if X2APIC_BSP.load(Ordering::Acquire) {
-            crate::lapic::enable_x2apic();
-        }
         crate::lapic::software_enable(base, 0xFF);
         let index = ONLINE_CPUS.load(Ordering::Acquire) as usize;
         // Online for shootdowns (then full local flush) before checking in.
@@ -183,6 +199,7 @@ mod imp {
         }
     }
 
+    static INVITED: AtomicU32 = AtomicU32::new(NO_INVITATION);
     static AP_LAPIC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     /// BSP CR4 feature bits every AP must replay: the trampoline sets only
     /// PAE, and without OSFXSR/OSXMMEXCPT any user SSE instruction on an AP
@@ -269,6 +286,7 @@ mod imp {
                 )
             };
             core::mem::forget(stack);
+            INVITED.store(u32::from(apic_id), Ordering::Release);
             let online = || ONLINE_CPUS.load(Ordering::Acquire) >= expected;
             let wait_us = |micros: u64| {
                 let t0 = crate::rng::rdtsc();
@@ -325,6 +343,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_invited_ap_can_claim_once() {
+        let invited = AtomicU32::new(7);
+        for other in [0, 6, 8, 255, 263, u32::MAX] {
+            assert!(!claim_invitation(&invited, other));
+        }
+        assert!(claim_invitation(&invited, 7));
+        assert!(!claim_invitation(&invited, 7));
+        assert!(!claim_invitation(&invited, NO_INVITATION));
+    }
+
+    #[test]
     fn startup_requires_unique_unicast_ids_including_actual_bsp() {
         assert_eq!(startup_bsp(3, &[8, 3, 1]), Some(3));
         for ids in [&[8, 1][..], &[3, 3], &[3, 8, 8], &[3, 255], &[]] {
@@ -342,6 +371,23 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    /// @proves_module:smp
+    #[kani::proof]
+    fn prove_invitation_claim_exact() {
+        let before: u32 = kani::any();
+        let actual: u32 = kani::any();
+        let state = AtomicU32::new(before);
+        let accepted = claim_invitation(&state, actual);
+        assert_eq!(accepted, actual < 255 && actual == before);
+        assert_eq!(
+            state.load(Ordering::Acquire),
+            if accepted { NO_INVITATION } else { before }
+        );
+        if accepted {
+            assert!(!claim_invitation(&state, kani::any()));
+        }
+    }
 
     fn u16_at(p: &[u8], i: usize) -> u64 {
         u16::from_le_bytes([p[i], p[i + 1]]) as u64
