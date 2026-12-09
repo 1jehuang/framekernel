@@ -18,13 +18,28 @@ ldd "$PEER_WORKER_BIN" > "$D/ldd.txt"
 while read -r lib; do cp -L "$lib" "$D/root/usr/lib/"; done < <(awk '$2 == "=>" && $3 ~ /^\// {print $3}' "$D/ldd.txt")
 cp -L /lib64/ld-linux-x86-64.so.2 "$D/root/lib64/"
 fixture=live_worker_thaw
+program=snap_xboot
+cflags=()
+net=(-nic none)
 case "${LIVE_TRANSPORT:-internal}" in
   internal) ;;
+  host)
+    fixture=rebind_worker_thaw; program=snap_host_worker; cflags=(-DHOST_WORKER_PROBE)
+    # Short socket path in a mode-0700 directory. No host TCP listener or
+    # hostfwd, no default slirp egress. Only the one guestfwd is reachable.
+    sockdir=$(mktemp -d /tmp/rk-worker.XXXXXXXX)
+    timeout -k 2 245 python3 scripts/live-worker-host.py "$sockdir/client" >"$D/host.log" 2>&1 &
+    client=$!
+    trap 'kill "$client" 2>/dev/null || :; rm -f "$sockdir/client"; rmdir "$sockdir"' EXIT
+    for ((i=0; i<100; i++)); do [[ ! -S $sockdir/client ]] || break; sleep .05; done
+    [[ -S $sockdir/client ]]
+    net=(-netdev "user,id=n0,restrict=on,guestfwd=tcp:10.0.2.100:18081-unix:$sockdir/client" -device e1000e,netdev=n0)
+    ;;
   rebind) fixture=rebind_worker_thaw ;;
   external) fixture=external_worker_thaw ;;
-  *) echo 'LIVE_TRANSPORT must be internal, external or rebind' >&2; exit 2 ;;
+  *) echo 'LIVE_TRANSPORT must be internal, external, host or rebind' >&2; exit 2 ;;
 esac
-cc -Wall -Wextra -Werror -O2 -static "crates/usertest/$fixture.c" -o "$D/root/bin/snap_xboot"
+cc "${cflags[@]}" -Wall -Wextra -Werror -O2 -static "crates/usertest/$fixture.c" -o "$D/root/bin/$program"
 sha256sum "$PEER_WORKER_BIN" "$D/root/bin/jcode" > "$D/worker.sha256"
 tar --format=ustar -C "$D/root" -cf "$D/root.tar" bin workspace usr lib64
 truncate -s $(( $(stat -c %s "$D/root.tar") + 64*1024*1024 )) "$D/nvme.img"
@@ -37,11 +52,15 @@ fi
 cp "$vars" "$D/vars.fd"
 sha256sum "$D/esp/EFI/BOOT/BOOTX64.EFI" "$D/root.tar" "$code" "$vars" > "$D/inputs.sha256"
 rc=0
-scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp "${LIVE_SMP:-1}" -m "${PEER_RAM:-$ram}" -nic none -nographic -serial stdio -monitor none \
+scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp "${LIVE_SMP:-1}" -m "${PEER_RAM:-$ram}" "${net[@]}" -nographic -serial stdio -monitor none \
   -drive if=pflash,format=raw,readonly=on,file="$code" -drive if=pflash,format=raw,file="$D/vars.fd" \
   -drive format=raw,file=fat:rw:"$D/esp" -drive file="$D/nvme.img",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot || rc=$?
 [[ $rc == 33 ]] || { tail -40 "$D/serial.log"; exit 1; }
+if [[ $program == snap_host_worker ]]; then
+  wait "$client" || { cat "$D/host.log"; exit 1; }
+  cat "$D/host.log"
+fi
 if [[ $fixture == rebind_worker_thaw ]]; then
   diff -u <(printf '%s\n' REBIND-REAP REBIND-REFUSED-PIPES-INTACT REBIND-PASS) <(tr -d '\r' < "$D/serial.log" | grep '^REBIND-')
 elif [[ $fixture == external_worker_thaw ]]; then

@@ -2981,6 +2981,19 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     LAUNCH_MEM_QUOTA.load(core::sync::atomic::Ordering::Relaxed),
                     "tenant changed the control-plane memory quota"
                 );
+            } else if cfg!(feature = "host-worker-probe")
+                && dyn_vfs.read_file("/", "/bin/snap_host_worker").is_ok()
+            {
+                let (_, status) = run_fixture_as(
+                    dyn_vfs,
+                    120,
+                    "/bin/snap_host_worker",
+                    &["/bin/snap_host_worker"],
+                    "/workspace",
+                    inet::EgressPolicy::only([(6, [10, 0, 2, 100], 18081)]),
+                    1,
+                );
+                assert_eq!(status, 0, "snap_host_worker exited non-zero");
             } else if cfg!(feature = "xboot-principal")
                 && dyn_vfs.read_file("/", "/bin/snap_xboot").is_ok()
             {

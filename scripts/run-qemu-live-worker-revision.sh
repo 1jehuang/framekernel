@@ -14,6 +14,8 @@ git archive "$rev" | tar -xf - -C "$run/src"
 cd "$run/src"
 scripts/build-usertests.sh
 export CARGO_TARGET_DIR="$PWD/target"
-RK_REQUIRE_IOMMU=0 rustup run stable cargo build --release --features xboot-principal -p boot-uefi --target x86_64-unknown-uefi
+features=xboot-principal
+[[ ${LIVE_TRANSPORT:-internal} != host ]] || features=host-worker-probe
+RK_REQUIRE_IOMMU=0 rustup run stable cargo build --release --features "$features" -p boot-uefi --target x86_64-unknown-uefi
 export PEER_EFI="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/boot-uefi.efi" PEER_WORKER_BIN="$worker"
 scripts/run-qemu-live-worker.sh

@@ -1,3 +1,8 @@
+#ifdef HOST_WORKER_PROBE
+#include <arpa/inet.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -13,7 +18,7 @@
       _exit(1);                                                                \
     }                                                                          \
   } while (0)
-static void rpc(FILE *tx, FILE *rx, int i) {
+static void rpc(FILE *tx, FILE *rx, int i, FILE *host) {
   char expected[256], line[512];
   snprintf(expected, sizeof expected,
            "{\"type\":\"result\",\"id\":%d,\"output\":\"    "
@@ -34,6 +39,9 @@ static void rpc(FILE *tx, FILE *rx, int i) {
     _exit(2);
   }
 
+  if (host) {
+    CHECK(fputs(line, host) >= 0 && fflush(host) == 0);
+  }
   CHECK(strcmp(line, expected) == 0);
   dprintf(1, "LIVE-RPC controller=%d id=%d ok\n", getpid(), i);
 }
@@ -59,7 +67,7 @@ int main(void) {
   CHECK(tx && rx);
   int fd = open("/proc/rk/snapshot", O_RDONLY), id = -1;
   CHECK(fd >= 0);
-  rpc(tx, rx, 1);
+  rpc(tx, rx, 1, NULL);
   for (int n = 0; n < 8; ++n) {
     id = ioctl(fd, 0x524b0001UL, 1UL);
     if (id >= 0 || errno != EBUSY)
@@ -113,7 +121,31 @@ int main(void) {
   tx = fdopen(a[1], "w");
   rx = fdopen(b[0], "r");
   CHECK(tx && rx);
-  rpc(tx, rx, 2);
+#ifdef HOST_WORKER_PROBE
+  /* Only the original supervisor connects, after reap and owner-only rebind.
+   * The peer cannot supply operations, paths, snapshot handles or commands. */
+  int sock = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(18081),
+                             .sin_addr.s_addr = htonl(0x0a000264)};
+  CHECK(sock >= 0 && !connect(sock, (struct sockaddr *)&addr, sizeof addr));
+  CHECK(write(sock, "RESTORED\n", 9) == 9);
+  uint32_t ids[4];
+  for (size_t pos = 0; pos < sizeof ids;) {
+    ssize_t n = read(sock, (char *)ids + pos, sizeof ids - pos);
+    CHECK(n > 0);
+    pos += n;
+  }
+  FILE *host = fdopen(sock, "w");
+  CHECK(host);
+  for (unsigned j = 0; j < 4; ++j) {
+    uint32_t id = ntohl(ids[j]);
+    CHECK(id >= 2 && id <= INT32_MAX);
+    rpc(tx, rx, (int)id, host);
+  }
+  CHECK(!fclose(host));
+#else
+  rpc(tx, rx, 2, NULL);
+#endif
   CHECK(!fclose(tx) && fgetc(rx) == EOF && feof(rx) && !fclose(rx));
   CHECK(waitpid(restored, &status, 0) == restored && status == 0);
   CHECK(!ioctl(fd, 0x524b0004UL, (unsigned long)id));
