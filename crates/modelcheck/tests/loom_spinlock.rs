@@ -69,3 +69,27 @@ fn spinlock_unlocked_window() {
         assert_eq!(*l.lock(), 201);
     });
 }
+
+/// A hosted idle callback can unwind. The original guard must again own
+/// the lock before control reaches the caller's catch boundary.
+#[test]
+fn spinlock_reacquires_on_unwind() {
+    loom::model(|| {
+        let lock = SpinLock::new(0u64);
+        let mut guard = lock.lock();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            guard.unlocked(|| {
+                *lock.try_lock().expect("idle window must release") = 9;
+                panic!("end idle callback");
+            });
+        }));
+        assert!(result.is_err());
+        assert!(
+            lock.try_lock().is_none(),
+            "guard must own lock after unwind"
+        );
+        assert_eq!(*guard, 9);
+        drop(guard);
+        assert!(lock.try_lock().is_some());
+    });
+}

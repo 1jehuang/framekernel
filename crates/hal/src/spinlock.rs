@@ -127,11 +127,17 @@ impl<T> SpinLockGuard<'_, T> {
     /// able to interrupt with work), then reacquire it. The guarded data may
     /// have changed when this returns.
     pub fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        // Restore ownership before the borrowed guard can be used or dropped,
+        // including when a hosted caller unwinds out of its idle callback.
+        struct Reacquire<'a, T>(&'a SpinLock<T>);
+        impl<T> Drop for Reacquire<'_, T> {
+            fn drop(&mut self) {
+                // Transfer the acquired lock back to the existing guard.
+                core::mem::forget(self.0.lock());
+            }
+        }
+        let _reacquire = Reacquire(self.lock);
         self.lock.locked.store(RELEASE_VALUE, Ordering::Release);
-        let r = f();
-        // Reacquire through `lock` (answers pending TLB shootdowns while
-        // spinning) and keep this guard as the sole owner.
-        core::mem::forget(self.lock.lock());
-        r
+        f()
     }
 }
