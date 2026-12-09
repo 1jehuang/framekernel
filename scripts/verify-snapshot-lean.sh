@@ -68,10 +68,17 @@ mutants=(
   'snapshot.rs|s/Requester::Tenant(t) => t.0 == owner.0 \&\& new_tenant.0 == owner.0,/Requester::Tenant(t) => new_tenant.0 == owner.0,/|may_thaw lets any tenant thaw'
   'snap_scope.rs|/^pub fn may_resolve/,/^}/s/owner == caller \&\& epoch == cur_epoch/epoch == cur_epoch/|owner check removed from session resolver'
   'snap_scope.rs|/^pub fn may_resolve/,/^}/s/owner == caller \&\& epoch == cur_epoch/owner == caller/|stale snapshot allowed after pid reuse'
-  'linux_abi/tasks/live_snapshot.rs|s/match resolve(\&snaps, id, cur.pid)/match resolve(\&snaps, id, 0)/|live syscall resolves as another caller'
   'linux_abi/tasks/live_snapshot.rs|s/child.mono_lag = crate::clock::thaw_mono_lag(src.mono_lag, snap.frozen_mono_ns, thaw_now);/child.mono_lag = src.mono_lag;/|live thaw keeps the stale clock lag'
 )
-for e in "${mutants[@]}"; do
+# These are production wiring checks. Rejection must happen during extraction,
+# not as a side effect of a later Lean build failure.
+source_guards=(
+  'linux_abi/tasks/live_snapshot.rs|s/let snap = match snaps.resolve(id, cur.pid)/let snap = match snaps.resolve(id, 0)/|thaw resolves as another caller'
+  'linux_abi/tasks/live_snapshot.rs|/fn rollback_files(/,/^}/s/let Some(store) = current_store()/let Some(store) = Some(Store::new())/|rollback selects an unrelated store'
+  'linux_abi/tasks/live_snapshot.rs|s/snap.epoch, caller, self.scope.epoch/snap.epoch, caller, snap.epoch/|resolver compares against the saved epoch instead of the current epoch'
+  'linux_abi/tasks/live_snapshot.rs|/fn drop_snapshot(/,/^}/s/return e;/return 0;/|drop reports success on resolution error'
+)
+for e in "${mutants[@]}" "${source_guards[@]}"; do
   IFS='|' read -r f m label <<<"$e"
   reset_k
   sed "$m" "$KSRC/$f" > "$tmp/k/$f"
@@ -79,6 +86,11 @@ for e in "${mutants[@]}"; do
   if KERNEL_SRC_DIR="$tmp/k" SNAPSHOT_LEAN_OUT="$LEAN/RkProofs/RustSnapshotGen.lean" python3 "$X" --snapshot >/dev/null 2>&1; then
     echo "[snapshot-lean] FAIL: drift check missed: $label"; exit 1; fi
   rc=0; build || rc=$?
+  for guard in "${source_guards[@]}"; do
+    if [[ "$e" == "$guard" && $rc != 2 ]]; then
+      echo "[snapshot-lean] FAIL: extractor accepted source-guard mutant: $label"; exit 1
+    fi
+  done
   case $rc in
     0) echo "[snapshot-lean] FAIL: Lean proofs survived mutant: $label"; exit 1;;
     2) echo "[snapshot-lean] mutant rejected by extractor (ok): $label"; tail -1 "$tmp/last.log" | sed 's/^/    /';;
