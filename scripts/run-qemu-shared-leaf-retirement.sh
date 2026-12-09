@@ -168,3 +168,6 @@ grep -aF 'shared PTE alias: retiring one of two mappings preserved backing frame
 grep -aF 'shared PTE retirement: adjacent mapping preserved all 4096 bytes until its own retirement' "$log"
 grep -aF 'remote AP read live frame; missed shootdown retained frame and charge; full flush recovered' "$log"
 grep -aF 'shared PTE retirement: covered frame reused, later frame retained and charged' "$log"
+# Hash the raw transcript, not the subset printed by this wrapper. Relative
+# paths allow an intact receipt directory to be copied and checked offline.
+(cd "$evidence" && sha256sum revision serial.log > SHA256SUMS)
