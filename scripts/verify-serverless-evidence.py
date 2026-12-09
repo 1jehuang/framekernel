@@ -17,14 +17,16 @@ ARTIFACT = re.compile(r'`sha256:[0-9a-fA-F]{64}`')
 REFERENCE = re.compile(r'\b[0-9a-fA-F]{7,64}\b')
 
 
-def verify(repo):
+def verify(repo, revision=None):
     def git(*args):
         return subprocess.check_output(['git', '--no-replace-objects', '-C', repo, *args], text=True).strip()
 
-    head = git('rev-parse', '--verify', 'HEAD^{commit}')
+    head = git('rev-parse', '--verify', '--end-of-options', (revision or 'HEAD') + '^{commit}')
+    checklist = ((repo / CHECKLIST).read_text(encoding='utf-8') if revision is None
+                 else git('cat-file', 'blob', f'{head}:{CHECKLIST.as_posix()}'))
     errors = []
     refs = {}
-    for n, line in enumerate((repo / CHECKLIST).read_text(encoding='utf-8').splitlines(), 1):
+    for n, line in enumerate(checklist.splitlines(), 1):
         for token in REFERENCE.findall(ARTIFACT.sub('', line)):
             refs.setdefault(token.lower(), n)
     if not refs:
@@ -37,7 +39,7 @@ def verify(repo):
         elif git('cat-file', '-t', matches[0]) != 'commit':
             reason = 'not a commit'
         elif subprocess.run(['git', '--no-replace-objects', '-C', repo, 'merge-base', '--is-ancestor', matches[0], head]).returncode:
-            reason = 'cannot establish ancestry from HEAD'
+            reason = f'cannot establish ancestry from {head}'
         else:
             commits.add(matches[0])
             print(f'{token} {matches[0]}')
@@ -53,7 +55,9 @@ def verify(repo):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument('--revision', help='read the checklist from this commit and verify ancestry against it (default: working checklist against HEAD)')
     try:
-        sys.exit(verify(parser.parse_args().repo))
+        args = parser.parse_args()
+        sys.exit(verify(args.repo, args.revision))
     except (OSError, subprocess.CalledProcessError) as exc:
         sys.exit(str(exc))

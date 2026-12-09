@@ -44,6 +44,25 @@ class EvidenceGate(unittest.TestCase):
                     else:
                         self.assertIn(f'Verified 1 distinct evidence commits against {head}.', run.stdout)
 
+            def commit_checklist(contents):
+                checklist.write_text(contents, encoding='utf-8')
+                git('add', str(checklist))
+                git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                    '-c', 'commit.gpgSign=false', 'commit', '-qm', 'candidate checklist')
+                return git('rev-parse', 'HEAD')
+
+            good = commit_checklist(head)
+            bad = commit_checklist(other)
+            checklist.write_text(head, encoding='utf-8')
+            for revision, expected in [(good, 0), (bad, 1), (head, 1)]:
+                run = subprocess.run([sys.executable, VERIFY, '--repo', tmp, '--revision', revision],
+                                     text=True, capture_output=True)
+                self.assertEqual(run.returncode, expected, run.stderr)
+                if revision == good:
+                    self.assertIn(f'against {good}.', run.stdout)
+                elif revision == bad:
+                    self.assertIn('cannot establish ancestry', run.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
