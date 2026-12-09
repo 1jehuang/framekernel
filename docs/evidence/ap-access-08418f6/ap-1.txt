@@ -1,0 +1,4 @@
+AP access readback: apic=1 bits=1
+AP access readback: apic=2 bits=1
+AP access readback: apic=3 bits=1
+[rust-kernel] P0 usercopy regression: RO/supervisor rejection + RW copy + cross-page EFAULT passed; smap=unsupported
