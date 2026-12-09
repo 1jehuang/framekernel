@@ -2284,3 +2284,7 @@ mod ipi_count_proofs {
         kani::cover!(root != 0 && got == 1 && n == N);
     }
 }
+
+#[cfg(test)]
+#[path = "tlb_pin_reuse_tests.rs"]
+mod pin_reuse_tests;
