@@ -43,7 +43,7 @@ fn table_preflight(
 fn prove_portable_vfs_table_preflight() {
     let count: usize = kani::any();
     let remaining: usize = kani::any();
-    for (row, tail) in [(3, 8), (3, 4), (10, 0)] {
+    for (row, tail) in [(3, 8), (5, 8), (3, 4), (10, 0)] {
         let required = count as u128 * row as u128 + tail as u128;
         assert_eq!(
             table_preflight(count, remaining, row, tail).is_ok(),
