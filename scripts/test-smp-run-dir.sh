@@ -30,6 +30,12 @@ for bad in 'reclaimed=3' 'reclaimed=0' 'reclaimed=4extra'; do
   if "$tmp/scripts/run-qemu-smp4-leases.sh"; then echo "accepted $bad" >&2; exit 1; fi
 done
 export RUSTC_QEMU_SERIAL_LOG="$tmp/explicit.serial"
+for value in 1 5 2extra; do
+  sed "s/overlap=2/overlap=$value/" "$tmp/markers" > "$RUSTC_QEMU_SERIAL_LOG"
+  if "$tmp/scripts/run-qemu-rustc-smp4.sh"; then echo "accepted overlap=$value" >&2; exit 1; fi
+done
+cat "$tmp/markers" "$tmp/markers" > "$RUSTC_QEMU_SERIAL_LOG"
+if "$tmp/scripts/run-qemu-rustc-smp4.sh"; then echo 'accepted duplicate boot results' >&2; exit 1; fi
 cp "$tmp/markers" "$RUSTC_QEMU_RUN_DIR/$log"
 : > "$RUSTC_QEMU_SERIAL_LOG"
 if "$tmp/scripts/run-qemu-smp4-leases.sh"; then echo 'ignored explicit empty log' >&2; exit 1; fi
