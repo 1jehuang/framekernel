@@ -225,6 +225,7 @@ impl ProcessTable {
 /// Guest boot regression: weak references witness ownership without extending it.
 pub(crate) fn check_exit_workspace_ownership() -> Result<(), &'static str> {
     use alloc::sync::Arc;
+    zero_limits::either_zero_limit_denies_root_admission();
     let mut table = ProcessTable::new(2);
     let mut workspace = CowVfs::new(65536);
     workspace.write_file("/workspace", "shared", b"parent data").map_err(|_| "seed shared")?;
@@ -354,3 +355,5 @@ mod tests {
         assert_eq!(procs, "1\n2\n");
     }
 }
+
+mod zero_limits;
