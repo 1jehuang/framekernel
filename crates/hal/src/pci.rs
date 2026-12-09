@@ -117,6 +117,7 @@ pub(crate) fn enable_msix_masked_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) 
         }
         let hdr = c.read(d.bus, d.dev, d.func, ptr);
         if hdr & 0xFF == 0x11 {
+            ptr.checked_add(8)?; // header, table and PBA must fit conventional config space
             c.write(d.bus, d.dev, d.func, ptr, msix_enable_masked(hdr));
             return Some(msix_table_size(hdr));
         }
@@ -146,21 +147,21 @@ pub(crate) fn enable_msi_with<C: ConfigSpace>(
         let hdr = c.read(d.bus, d.dev, d.func, ptr);
         if hdr & 0xFF == 0x05 {
             let is64 = (hdr >> 16) & 0x80 != 0;
+            let Some(data_off) = ptr.checked_add(if is64 { 12 } else { 8 }) else {
+                return false; // Reject before any write, including disabling MSI.
+            };
             // Disabled while programming: Enable off, MME = 0.
             c.write(d.bus, d.dev, d.func, ptr, hdr & !(0x0071 << 16));
-            c.write(d.bus, d.dev, d.func, ptr.wrapping_add(4), addr);
-            let data_off = if is64 {
-                c.write(d.bus, d.dev, d.func, ptr.wrapping_add(8), 0);
-                12
-            } else {
-                8
-            };
-            let old = c.read(d.bus, d.dev, d.func, ptr.wrapping_add(data_off));
+            c.write(d.bus, d.dev, d.func, ptr + 4, addr);
+            if is64 {
+                c.write(d.bus, d.dev, d.func, ptr + 8, 0);
+            }
+            let old = c.read(d.bus, d.dev, d.func, data_off);
             c.write(
                 d.bus,
                 d.dev,
                 d.func,
-                ptr.wrapping_add(data_off),
+                data_off,
                 (old & 0xFFFF_0000) | data as u32,
             );
             // INTx Disable (command bit 10), then MSI Enable.
@@ -191,7 +192,8 @@ fn msix_cap_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> Option<(u8, u16, u
         }
         let hdr = c.read(d.bus, d.dev, d.func, ptr);
         if hdr & 0xFF == 0x11 {
-            let t = c.read(d.bus, d.dev, d.func, ptr.wrapping_add(4));
+            ptr.checked_add(8)?; // includes the PBA dword
+            let t = c.read(d.bus, d.dev, d.func, ptr + 4);
             return Some((
                 ptr,
                 (((hdr >> 16) & 0x7FF) + 1) as u16,
@@ -208,7 +210,9 @@ fn msix_cap_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> Option<(u8, u16, u
 /// `None` when there is no MSI-X capability or the BIR names an unassigned BAR.
 pub(crate) fn msix_table_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> Option<(u64, u16)> {
     let (_, n, bir, off) = msix_cap_with(c, d)?;
-    Some((bar_base_with(c, d, bir)? + off as u64, n))
+    let table = bar_base_with(c, d, bir)?.checked_add(u64::from(off))?;
+    table.checked_add(u64::from(n) * 16 - 1)?; // last byte of the last entry
+    Some((table, n))
 }
 
 /// Physical base of memory BAR `bir` (64-bit aware); `None` for I/O, out-of-range
@@ -719,6 +723,48 @@ mod tests {
         assert_eq!(msix_table_with(&mut c, &d), None);
     }
 
+    #[test]
+    fn truncated_interrupt_caps_leave_configuration_unchanged() {
+        let dev = PciDevice::EMPTY;
+        for (ptr, hdr, msix) in [
+            (0xfc, 5, false),
+            (0xf8, 0x0080_0005, false),
+            (0xf8, 0x11, true),
+        ] {
+            let mut c = Cfg([0; 64]);
+            c.0[1] = 0x0010_0006;
+            c.0[0x34 / 4] = ptr;
+            c.0[ptr as usize / 4] = hdr;
+            let before = c.0;
+            if msix {
+                assert_eq!(enable_msix_masked_with(&mut c, &dev), None);
+                assert_eq!(msix_table_with(&mut c, &dev), None);
+                assert!(!msix_unmask_function_with(&mut c, &dev));
+            } else {
+                assert!(!enable_msi_with(&mut c, &dev, 0xfee00000, 64));
+            }
+            assert_eq!(c.0, before);
+        }
+    }
+
+    #[test]
+    fn msix_table_requires_entire_physical_extent() {
+        let mut c = Cfg([0; 64]);
+        c.0[1] = 0x0010_0006;
+        c.0[0x34 / 4] = 0xf4;
+        c.0[0xf4 / 4] = 0x11;
+        c.0[0x10 / 4] = 0xffff_fff4;
+        c.0[0x14 / 4] = u32::MAX;
+        assert_eq!(
+            msix_table_with(&mut c, &PciDevice::EMPTY),
+            Some((u64::MAX - 15, 1))
+        );
+        c.0[0xf4 / 4] |= 1 << 16;
+        assert_eq!(msix_table_with(&mut c, &PciDevice::EMPTY), None);
+        c.0[0xf8 / 4] = 16;
+        assert_eq!(msix_table_with(&mut c, &PciDevice::EMPTY), None);
+    }
+
     /// MSI programming: 64-bit cap gets addr/upper=0/data at +12, MME cleared,
     /// Enable set, INTx disabled; 32-bit cap puts data at +8; no cap -> false.
     #[test]
@@ -929,7 +975,8 @@ mod proofs {
             self.writes += 1;
             match self.last_read {
                 // Only the MSI-X header just read, only bits 30/31 set.
-                Some((o, v)) if o == off && v & 0xFF == 0x11 && val == v | 0xC000_0000 => {}
+                Some((o, v))
+                    if o == off && off <= 0xf4 && v & 0xFF == 0x11 && val == v | 0xC000_0000 => {}
                 _ => self.bad_write = true,
             }
         }
@@ -938,7 +985,7 @@ mod proofs {
     /// @proves_module:pci
     /// Production `enable_msix_masked_with` against an arbitrary (malicious)
     /// capability list: terminates, writes at most one dword, and that write is
-    /// the MSI-X Message Control with only Enable + Function Mask added.
+    /// a complete MSI-X capability’s Message Control with only Enable + Function Mask added.
     #[kani::proof]
     #[kani::unwind(50)]
     fn prove_msix_enable_only_sets_enable_and_mask() {
