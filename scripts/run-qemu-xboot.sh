@@ -10,6 +10,7 @@ export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 #   boot 2  key A          import + thaw; clone checks memory and clocks
 #   boot 3  key B          import refused (different host key)
 #   boot 4  key A + RT     kernel refuses the runtime-visible variable, import refused
+#   boot 5  key A          distinct compiled launch principal, import refused
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"

@@ -68,8 +68,8 @@ pub fn open<'a>(key: &[u8; 32], tenant: u64, sealed: &'a [u8]) -> Result<&'a [u8
 
 /// Per-tenant sealing key: HMAC(host_key, "rk-snap-tenant" || tenant_le).
 /// The caller must supply a trusted tenant identity. This primitive does
-/// not establish one: the live firmware-key path currently supplies the
-/// single-tenant bootstrap identity, not a per-worker principal.
+/// not establish one. Portable import/export obtain it from the active
+/// kernel process, not from the image trailer.
 pub fn tenant_key(host: &[u8; 32], tenant: u64) -> [u8; 32] {
     hmac_sha256(host, &[b"rk-snap-tenant", &tenant.to_le_bytes()])
 }

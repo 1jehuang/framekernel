@@ -237,6 +237,9 @@ fn capture_for_thaw(
 ) -> ProcessContext {
     let mut child = capture(src, pid, ns);
     child.caps.limit_on_thaw(caller.caps);
+    if child.snapshot_principal != caller.snapshot_principal {
+        child.snapshot_principal = None;
+    }
     child
 }
 
@@ -707,8 +710,14 @@ mod thaw_tests {
             keep: false,
             no_new_privs: true,
         };
+        assert_eq!(src.snapshot_principal, None);
+        let src = src.with_snapshot_principal(core::num::NonZeroU64::new(91).unwrap());
+        let caller = caller.with_snapshot_principal(core::num::NonZeroU64::new(92).unwrap());
+        let own = capture_for_thaw(&src, 12, inet_sys::new_namespace(), &src);
+        assert_eq!(own.snapshot_principal, src.snapshot_principal);
         for (template, restorer) in [(&src, &caller), (&caller, &src)] {
             let child = capture_for_thaw(template, 12, inet_sys::new_namespace(), restorer);
+            assert_eq!(child.snapshot_principal, None);
             assert_eq!(
                 child.caps,
                 Caps {
