@@ -28,6 +28,22 @@ Assume the specified CPU, IOMMU and device operations honor their documented com
 
 Use identical Nitro host type, core count, tool binaries, payloads and storage configuration for candidate and baseline. Record clean source revision, image digest, boot flags, sample count, seed, host type and raw samples including timeouts. Test concurrency 1 and 16 for tool RTT; use at least 1,000 samples per tool per arm and 100 independent observations per boot/freeze/thaw or cancel percentile. Use nearest-rank percentiles; never discard failures as outliers. Exercise at least two physical hosts for recovery. A missing comparison, failed correctness check or unmeasured threshold is **not a pass**. No paid run is implied by this document.
 
+### Checking raw warm-tool RTT samples
+
+Predeclare the sample count per arm, tool and concurrency, then run
+`python3 scripts/check-worker-rtt.py samples.csv --planned-per-stratum 1000`.
+CSV columns, in order: `arm,tool,concurrency,sample,status,elapsed_ns`.
+Use `candidate` and `microvm`, the six tool names above, concurrency `1` and `16`,
+and a zero-based request index assigned **before dispatch**. Record every
+planned request, including errors and timeouts. `ok` means the expected tool
+result was validated; elapsed time is positive integer nanoseconds from dispatch
+to that result, not kernel CPU time. The checker requires all 24 strata, rejects
+missing, repeated and failed requests, and reports both absolute percentiles
+and the threshold comparison. Tests: `python3 scripts/test-worker-rtt.py`.
+This checks supplied numbers only. It cannot authenticate the collector, prove
+concurrency, or establish matched hardware, binaries, fixtures or image provenance.
+Existing boot workload timings are not substitutes for these RTT observations.
+
 ## Release decision
 
 The thresholds are additional to, not substitutes for, every applicable row of `SERVERLESS-VERIFICATION-TODO.md`. Only the release owner may authorize progression from operator-only to trusted allowlist to mutually untrusted tenants. Keep same-candidate proof, QEMU, Nitro and independent review receipts together. Rehearse admission shutdown, drain, restore and microVM fallback before promotion.
