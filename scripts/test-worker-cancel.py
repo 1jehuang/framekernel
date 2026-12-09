@@ -33,6 +33,16 @@ class CancellationGate(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check()
 
+    def test_shuffled_receipts_keep_ids_and_percentile(self):
+        # Completion order can differ from the launch IDs. A missing sample
+        # must not be hidden by a duplicate elsewhere in the shuffled file.
+        self.rows[0] = '0,5,3000000005,0,matched,reaped'
+        self.rows = self.rows[1::2] + self.rows[::2]
+        self.assertEqual(self.check(), m['LIMIT_NS'])
+        self.rows[-1] = self.rows[0]
+        with self.assertRaisesRegex(ValueError, 'invalid index'):
+            self.check()
+
     def test_cli_101_samples(self):
         # Rank 100 of 101: one slow success is allowed, two are not.
         # A failed cancellation is never an excludable slow success.
