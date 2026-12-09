@@ -24,13 +24,17 @@ const EINVAL: i64 = 22;
 const ENODEV: i64 = 19;
 
 /// `openat2` resolve flags (linux/openat2.h).
-const RESOLVE_NO_XDEV: u64 = 0x01;
-const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
-const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-const RESOLVE_BENEATH: u64 = 0x08;
-const RESOLVE_IN_ROOT: u64 = 0x10;
 const RESOLVE_CACHED: u64 = 0x20;
-const RESOLVE_ALL: u64 = 0x3F;
+
+/// Until constraints are enforced during the same walk that opens the file,
+/// do not advertise support for them. Unknown/unsupported bits are EINVAL.
+fn admit_open_resolution(resolve: u64) -> Result<(), i64> {
+    match resolve {
+        0 => Ok(()),
+        RESOLVE_CACHED => Err(-11), // EAGAIN: cannot guarantee a cache-only walk
+        _ => Err(-EINVAL),
+    }
+}
 /// Smallest `struct open_how` (OPEN_HOW_SIZE_VER0).
 const OPEN_HOW_VER0: u64 = 24;
 
@@ -112,12 +116,8 @@ impl ProcessContext {
         }
     }
 
-    /// `openat2(dirfd, path, how, size)`. Without symlinks in the VFS,
-    /// `RESOLVE_IN_ROOT`/`RESOLVE_BENEATH` are lexical: `..` is clamped at
-    /// the dirfd root (IN_ROOT) or rejected with EXDEV (BENEATH).
+    /// Unconstrained openat2 uses the same component walk as openat.
     pub(super) fn sys_openat2(&mut self, dirfd: u64, path: u64, how: u64, size: u64) -> i64 {
-        const EXDEV: i64 = 18;
-        const EAGAIN: i64 = 11;
         if size < OPEN_HOW_VER0 {
             return -EINVAL;
         }
@@ -134,60 +134,20 @@ impl ProcessContext {
         }
         let w = |i: usize| u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
         let (flags, mode, resolve) = (w(0), w(1), w(2));
-        const O_CREAT: u64 = 0o100;
-        const O_TMPFILE: u64 = 0o20_200_000;
-        if flags >> 32 != 0 || resolve & !RESOLVE_ALL != 0 || mode & !0o7777 != 0 {
+        if flags >> 32 != 0 || mode & !0o7777 != 0 {
             return -EINVAL;
         }
-        if mode != 0 && flags & (O_CREAT | O_TMPFILE) == 0 {
+        if mode != 0 && flags & (O_CREAT | O_TMPFILE_BIT) == 0 {
             return -EINVAL;
         }
-        if resolve & (RESOLVE_IN_ROOT | RESOLVE_BENEATH) == RESOLVE_IN_ROOT | RESOLVE_BENEATH {
-            return -EINVAL;
+        if let Err(e) = admit_open_resolution(resolve) {
+            return e;
         }
-        if resolve & RESOLVE_CACHED != 0 {
-            return -EAGAIN;
-        }
-        let _ = (RESOLVE_NO_XDEV, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS);
         let raw = match self.read_user_cstr(path) {
             Ok(r) => r,
             Err(e) => return e,
         };
-        let dirfd = dirfd as i64;
-        let full = if resolve & (RESOLVE_IN_ROOT | RESOLVE_BENEATH) != 0 {
-            let root = match self.rename_base(dirfd, "x") {
-                Ok(r) => String::from(r),
-                Err(e) => return e,
-            };
-            if resolve & RESOLVE_BENEATH != 0 {
-                if raw.starts_with('/') {
-                    return -EXDEV;
-                }
-                let mut depth = 0i64;
-                for c in raw.split('/') {
-                    match c {
-                        "" | "." => {}
-                        ".." => depth -= 1,
-                        _ => depth += 1,
-                    }
-                    if depth < 0 {
-                        return -EXDEV;
-                    }
-                }
-            }
-            // Absolute paths and `..` resolve against the dirfd root.
-            let rel = match CowVfs::normalize_path("/", &raw) {
-                Ok(r) => r,
-                Err(e) => return e.to_errno(),
-            };
-            mounts::join_under(&root, if rel == "/" { "" } else { &rel })
-        } else {
-            match self.at_path(dirfd, raw) {
-                Ok(s) => s,
-                Err(e) => return e,
-            }
-        };
-        self.open_path_mode(&full, flags, mode as u16)
+        self.open_at_raw(dirfd as i64, &raw, flags, mode as u16)
             .map(|fd| fd as i64)
             .unwrap_or_else(|e| e)
     }
@@ -418,6 +378,19 @@ fn fresh() -> MountTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openat2_never_admits_unenforced_resolution_constraints() {
+        for resolve in 0..=127 {
+            let expected = match resolve {
+                0 => Ok(()),
+                32 => Err(-11),
+                _ => Err(-22),
+            };
+            assert_eq!(admit_open_resolution(resolve), expected);
+        }
+        assert_eq!(admit_open_resolution(1 << 63), Err(-22));
+    }
 
     #[test]
     fn proc_fd_magic_links_name_only_own_fds() {

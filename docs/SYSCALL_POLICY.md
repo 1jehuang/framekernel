@@ -45,8 +45,9 @@ Real: `read`, `write`, `close`, `fstat`, `lseek`, `mmap`, `mprotect`, `munmap`,
 `mount`, `umount2`, `pivot_root` (tenant-private mount ns only, see Mount
 policy), `capget`, `capset` (Linux capability sets; full caps inside a new
 user ns; `prctl` cap/bounding/ambient/no_new_privs options are real),
-`openat2` (`RESOLVE_IN_ROOT`/`RESOLVE_BENEATH` are lexical: the VFS has no
-symlinks), `mount_setattr` (ro/nosuid/nodev/noexec and propagation,
+`openat2` (`resolve=0` uses the `openat` walk; `RESOLVE_CACHED` alone returns
+`EAGAIN`; other resolve policies are unsupported and return `EINVAL` rather
+than silently weakening a caller’s path restrictions), `mount_setattr` (ro/nosuid/nodev/noexec and propagation,
 `AT_RECURSIVE`; no ID-mapped mounts), `readlink` of `/proc/self/fd/N`,
 `signalfd4` (dequeues pending signals in its mask; readable under poll),
 `rt_sigpending`, `rt_sigsuspend` (mask restored by sigreturn), `rt_sigqueueinfo` (SI_QUEUE siginfo kept for self-directed
