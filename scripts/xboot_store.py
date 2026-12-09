@@ -113,7 +113,12 @@ def publish_stream(root, workspace, source, expected=None, checkpoint=lambda poi
 
     root.mkdir(mode=0o700, exist_ok=True)
     syncdir(root.parent)
-    with (root / 'writer.lock').open('ab') as lock:
+    # Same workspace always serializes. A fixed number of locks bounds both
+    # lock files and simultaneous staging, even with many workspace names.
+    shard = hashlib.sha256(workspace.encode('ascii')).digest()[0] % 16
+    with (root / 'writer.lock').open('ab') as legacy, (root / f'writer-{shard:02x}.lock').open('ab') as lock:
+        # Existing clients use LOCK_EX on this file and must still exclude us.
+        fcntl.flock(legacy, fcntl.LOCK_SH)
         fcntl.flock(lock, fcntl.LOCK_EX)
         for directory in (objects, head.parent):
             directory.mkdir(mode=0o700, exist_ok=True)

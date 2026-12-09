@@ -115,6 +115,29 @@ class Publication(unittest.TestCase):
     def test_after_replace(self):
         self.crash('after-replace', b'new')
 
+    def test_peer_can_publish_while_first_head_is_pending(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        entered, release = Event(), Event()
+
+        def pause(point):
+            if point == 'before-replace':
+                entered.set()
+                self.assertTrue(release.wait(10))
+
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(store.publish, self.root, 'ws', b'shared', self.old, pause)
+            try:
+                self.assertTrue(entered.wait(5))
+                peer = pool.submit(store.publish, self.root, 'peer', b'shared')
+                digest = peer.result(timeout=5)
+                self.assertEqual(store.read(self.root, 'peer'), b'shared')
+                self.assertEqual(store.read(self.root, 'ws'), b'old')
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=5), digest)
+
     def test_competing_writers_ack_exactly_one_successor(self):
         gate = multiprocessing.Barrier(2)
         payloads = (b'left', b'right')
