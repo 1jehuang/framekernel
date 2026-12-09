@@ -2,6 +2,11 @@
 # Worker user PTEs and a device grant cannot coexist in one allocation lifetime.
 # Exercise both directions on one physical address, without forging a token.
 set -euo pipefail
+case "${1:-intel}" in
+    intel) mode=1; unit=VT-d ;;
+    amd) mode=amd; unit=AMD-Vi ;;
+    *) echo 'usage: run-qemu-combined-retirement.sh [intel|amd]' >&2; exit 2 ;;
+esac
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tmp=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/combined-retire.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
@@ -119,7 +124,7 @@ p.write_text(s.replace(anchor, r'''        let serial = ctrl.identify_serial()?;
         if iommu::translates(dev) { crate::exit_qemu(0x10); }'''))
 PY
 unset CARGO_TARGET_DIR
-export CARGO_NET_OFFLINE=true SMP=4 IOMMU=1 RK_REQUIRE_IOMMU=1 QEMU_EXTRA_ARGS='-nic none'
+export CARGO_NET_OFFLINE=true SMP=4 IOMMU="$mode" RK_REQUIRE_IOMMU=1 QEMU_EXTRA_ARGS='-nic none'
 mkdir -p target
 tar -cf target/dyn-rootfs.tar --files-from /dev/null
 # Exclusive archive-local backing file. Seed neighbors too, so the host can
@@ -133,6 +138,7 @@ with Path('target/nvme-scratch.img').open('xb') as disk:
 SEED
 timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1 || { tail -60 target/serial.log >&2; exit 1; }
 grep -aF '4/4 CPUs online' target/serial.log
+grep -aE "IOMMU: $unit unit 0 at .* translating" target/serial.log
 grep -aF 'combined retirement: same PFN crossed DMA/user only after allocator free; last shared PTE retired' target/serial.log
 grep -aF 'combined retirement: completed Identify serial matched, all 4096 bytes zero via recycled user leaf' target/serial.log
 python3 - <<'CHECK'
