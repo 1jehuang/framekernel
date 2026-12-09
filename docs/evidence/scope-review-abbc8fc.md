@@ -62,3 +62,5 @@ The uninstrumented `c211087` EFI has SHA-256 `b275172f0ecfeba1dffd4ecaf7be2f19c8
 | KVM, PCID on, INVPCID exposed | Same eight successful observations; not an instruction trace. | `945a9f9bc8fec764a3ea5fd439f06f6b00a611224817aacab78da8c5da09f16a` |
 
 These are engineering results for a different image, not replacement signatures or physical-host qualification. The disposition at the top is unchanged.
+
+To replay the archived EFI and both interrupt-remapping receipts together, run `bash scripts/check-abbc8fc-receipts.sh "$receipts"`. It checks all three digests before running the IRQ and ledger validators. Passing authenticates no signer and does not change the disposition.
