@@ -23,8 +23,22 @@ impl CowVfs {
                 {
                     return Err(-2);
                 }
-                self.pin_base(&st, Some(&table), pin)
-                    .map_err(|e| e.to_errno())?
+                // A covering mount may hide the original target name. The fd
+                // still designates the old mount, not its visible replacement.
+                let mount = table
+                    .mounts()
+                    .iter()
+                    .find(|m| m.id == pin.mount)
+                    .ok_or(-2i64)?;
+                let backing = st.inos.dir_name.get(&pin.id).ok_or(-2i64)?;
+                let is_root = match mount.source_id {
+                    Some(id) => id == pin.id,
+                    None => mount.source.as_str() == backing,
+                };
+                if !is_root {
+                    return Err(-22);
+                }
+                return table.setattr_id(pin.mount, set, clr, prop, rec);
             }
             None => {
                 Self::walk_locked(&st, Some(&table), "/", name, true).map_err(|e| e.to_errno())?
