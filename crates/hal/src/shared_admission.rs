@@ -154,13 +154,28 @@ mod proofs {
             }
         }
         let addr = (1 + frame as u64) * PAGE_SIZE;
+        let initial = (r.len(), r.extra_refs());
         assert!(r.register_shm(addr));
         assert!(!r.register(addr));
         assert!(!r.register_shm(addr));
         assert_eq!(r.apply(addr, RefOp::Inc), Ok(RefStep::Keep(2)));
+        assert_eq!((r.len(), r.extra_refs()), (initial.0 + 1, initial.1 + 1));
         assert_eq!(r.apply(addr, RefOp::Dec), Ok(RefStep::Keep(1)));
         assert_eq!(r.apply(addr, RefOp::Dec), Ok(RefStep::Free));
         assert_eq!(r.apply(addr, RefOp::Dec), Err(RefErr::Untracked));
+        assert_eq!((r.len(), r.extra_refs()), initial);
+        // A released PFN is available to the other class if the cache has
+        // room. A full cache must refuse without resurrecting the old owner.
+        let cached = r.register(addr);
+        assert_eq!(cached, initial.0 < 3); // three-quarter limit for N=4
+        if cached {
+            assert!(!r.register_shm(addr));
+            assert_eq!(r.apply(addr, RefOp::Dec), Ok(RefStep::Free));
+        }
+        assert!(r.register_shm(addr));
+        assert_eq!(r.count(addr), 1);
+        assert_eq!(r.apply(addr, RefOp::Dec), Ok(RefStep::Free));
+        assert_eq!((r.len(), r.extra_refs()), initial);
         for i in 0..4 {
             let cached = i != frame && mask & (1 << i) != 0;
             assert_eq!(r.count((1 + i as u64) * PAGE_SIZE), u32::from(cached));
