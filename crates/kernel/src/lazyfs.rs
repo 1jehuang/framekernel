@@ -27,6 +27,8 @@ pub const INDEX_NAME: &[u8] = b".rk-index";
 const MAGIC: &[u8; 8] = b"RKIDX1\0\0";
 const HDR: usize = 24;
 const ENT_FIXED: usize = 56;
+// Fixed fields, at least one path byte, then padding to an 8-byte boundary.
+const MIN_ENTRY: usize = (ENT_FIXED + 1).next_multiple_of(8);
 
 /// Boot-configured tar scan window, not a partition or verified archive length.
 #[derive(Clone, Copy)]
@@ -216,7 +218,7 @@ pub(crate) fn parse_entries(
     tar_lba: u64,
 ) -> Result<Vec<IndexEntry>, &'static str> {
     let body = blob.len();
-    if body < HDR || count > (body - HDR) / ENT_FIXED {
+    if body < HDR || count > (body - HDR) / MIN_ENTRY {
         return Err("rk-index: entry count exceeds body");
     }
     let mut out = Vec::new();
@@ -467,6 +469,12 @@ mod tests {
             Err("rk-index: entry count exceeds body")
         );
         assert!(parse_entries(&blob[..body], 2, 0).is_err());
+        for available in ENT_FIXED..MIN_ENTRY {
+            assert_eq!(
+                parse_entries(&blob[..HDR + available], 1, 0),
+                Err("rk-index: entry count exceeds body")
+            );
+        }
         assert_eq!(parse_entries(&blob[..body], 1, 0).map(|v| v.len()), Ok(1));
     }
 
