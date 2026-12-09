@@ -14,8 +14,11 @@ cat "$PWD/on"
 MOCK
 cat > bin/qemu-system-x86_64 <<'MOCK'
 #!/usr/bin/env bash
-[[ " $* " == *' -cpu max,+smep,-smap '* ]] || exit 2
-cat "$PWD/off"
+case " $* " in
+  *' -cpu max,+smep,-smap '*) cat "$PWD/off" ;;
+  *' -cpu max,-smep,+smap '*) cat "$PWD/smap-only" ;;
+  *) exit 2 ;;
+esac
 if [[ ${CHANGE_EFI:-0} == 1 ]]; then printf changed > target/esp/EFI/BOOT/BOOTX64.EFI; fi
 exit "${GUEST_RC:-33}"
 MOCK
@@ -26,11 +29,13 @@ prefix='[rust-kernel] P0 usercopy regression: RO/supervisor rejection + RW copy 
 reset_logs() {
   printf '%s\r\n' "$fix" "${prefix}on, stray user read faulted" > on
   printf '%s\r\n' "$fix" "${prefix}unsupported" > off
+  cp on smap-only
 }
 reject() { if bash scripts/run-qemu-smap.sh > result 2>&1; then echo "unexpected pass: $1" >&2; exit 1; fi; }
 reset_logs; bash scripts/run-qemu-smap.sh > result
 cp off on; reject 'enabled arm unsupported'
 reset_logs; cp on off; reject 'disabled arm enabled'
+reset_logs; cp off smap-only; reject 'SMAP-only arm unsupported'
 reset_logs; printf '%s\n' "${prefix}unsupported" >> off; reject 'duplicate receipt'
 reset_logs; sed -i '/fault fixup/d' on; reject 'missing fault test'
 reset_logs; printf '%s\n' '[rust-kernel] P0 usercopy fault fixup: FAILED' >> off; reject 'contradictory fault test'

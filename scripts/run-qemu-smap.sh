@@ -6,14 +6,12 @@ mkdir -p target
 logs=$(mktemp -d "$PWD/target/smap.XXXXXXXX")
 echo "SMAP guest logs: $logs"
 export QEMU_KVM=0 QEMU_EXTRA_ARGS='' IOMMU=1 RK_REQUIRE_IOMMU=1 SMP=2
-for mode in on off; do
-  if [[ $mode == on ]]; then
-    export QEMU_CPU=max,+smep,+smap
-    expected='on, stray user read faulted'
-  else
-    export QEMU_CPU=max,+smep,-smap
-    expected=unsupported
-  fi
+for mode in on off smap-only; do
+  case $mode in
+    on) export QEMU_CPU=max,+smep,+smap; expected='on, stray user read faulted' ;;
+    off) export QEMU_CPU=max,+smep,-smap; expected=unsupported ;;
+    smap-only) export QEMU_CPU=max,-smep,+smap; expected='on, stray user read faulted' ;;
+  esac
   if [[ $mode == on ]]; then
     bash scripts/run-qemu.sh | tee "$logs/$mode.serial"
   else
@@ -48,4 +46,5 @@ PY
   sha256sum target/esp/EFI/BOOT/BOOTX64.EFI | cut -d' ' -f1 > "$logs/$mode.sha256"
 done
 cmp "$logs/on.sha256" "$logs/off.sha256"
+cmp "$logs/on.sha256" "$logs/smap-only.sha256"
 echo 'PASS: same EFI enforced SMAP when exposed and passed usercopy without it when hidden'
