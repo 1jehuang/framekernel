@@ -221,15 +221,26 @@ pub(crate) fn bar_base_with<C: ConfigSpace>(c: &mut C, d: &PciDevice, bir: u8) -
     if bir > 5 {
         return None;
     }
-    let lo = c.read(d.bus, d.dev, d.func, 0x10 + bir * 4);
-    if lo & 1 != 0 {
-        return None; // I/O BAR
+    // Walk BAR starts: the upper half of a 64-bit BAR is address data,
+    // even when its low bits look like a valid standalone BAR.
+    let mut i = 0;
+    while i <= bir {
+        let off = 0x10 + i * 4;
+        let lo = c.read(d.bus, d.dev, d.func, off);
+        let wide = lo & 7 == 4;
+        if i == bir {
+            let mut base = u64::from(lo & !0xf);
+            match lo & 7 {
+                0 => (),
+                2 if base < (1 << 20) => (),
+                4 if i < 5 => base |= u64::from(c.read(d.bus, d.dev, d.func, off + 4)) << 32,
+                _ => return None,
+            }
+            return (base != 0).then_some(base);
+        }
+        i += if wide { 2 } else { 1 };
     }
-    let mut base = (lo & !0xF) as u64;
-    if (lo >> 1) & 3 == 2 && bir < 5 {
-        base |= (c.read(d.bus, d.dev, d.func, 0x10 + bir * 4 + 4) as u64) << 32;
-    }
-    (base != 0).then_some(base)
+    None
 }
 
 /// Clear the MSI-X Function Mask, keeping Enable set (per-vector masks then gate
@@ -701,6 +712,18 @@ mod tests {
         }
         fn write(&mut self, _b: u8, _d: u8, _f: u8, off: u8, val: u32) {
             self.0[off as usize / 4] = val;
+        }
+    }
+
+    #[test]
+    fn bar_lookup_only_accepts_complete_memory_bar_starts() {
+        let mut c = Cfg([0; 64]);
+        c.0[4..10].copy_from_slice(&[0x1004, 0x2004, 0x3000, 0x4006, 0x5001, 0x6004]);
+        let dev = PciDevice::EMPTY;
+        assert_eq!(bar_base_with(&mut c, &dev, 0), Some(0x2004_0000_1000));
+        assert_eq!(bar_base_with(&mut c, &dev, 2), Some(0x3000));
+        for idx in [1, 3, 4, 5, 6] {
+            assert_eq!(bar_base_with(&mut c, &dev, idx), None);
         }
     }
 
