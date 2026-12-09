@@ -35,6 +35,7 @@ jobs:
         run: |
           python3 scripts/test-worker-boot.py
           python3 scripts/test-worker-cancel.py
+          python3 scripts/test-worker-snapshot-latency.py
           python3 scripts/test-worker-rtt.py
           python3 scripts/test-worker-peer.py
       - name: Trusted assembly source contracts and negative controls

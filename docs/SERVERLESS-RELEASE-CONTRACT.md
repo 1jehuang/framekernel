@@ -54,4 +54,6 @@ Predeclare at least 100 independent cold boots. Run `python3 scripts/check-worke
 
 ## Release decision
 
+Before assessing the snapshot latency gate, run `python3 scripts/check-worker-snapshot-latency.py samples.csv --planned 100` (or the larger predeclared count). CSV columns are `sample,workspace_bytes,freeze_start_ns,frozen_ns,thaw_start_ns,thawed_ns,status`. Assign IDs before dispatch. Use one monotonic observer clock, include foreground reclamation, and mark `matched` only after checking the resumed worker's response and unchanged workspace. Record failures even if a duration is unavailable. Freeze and thaw each have their own 25 ms p99 budget; the interval between them is not charged to either. The checker evaluates submitted data, not fixture identity, sample independence, or hardware provenance.
+
 The thresholds are additional to, not substitutes for, every applicable row of `SERVERLESS-VERIFICATION-TODO.md`. Only the release owner may authorize progression from operator-only to trusted allowlist to mutually untrusted tenants. Keep same-candidate proof, QEMU, Nitro and independent review receipts together. Rehearse admission shutdown, drain, restore and microVM fallback before promotion.
