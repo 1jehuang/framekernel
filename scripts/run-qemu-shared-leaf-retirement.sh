@@ -154,13 +154,17 @@ pub(crate) fn probe_user_history(restore: bool) {
 PY
 unset CARGO_TARGET_DIR; export SMP=4 CARGO_NET_OFFLINE=true
 mkdir -p target; tar -cf target/dyn-rootfs.tar --files-from /dev/null
-timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1 || { tail -45 target/serial.log; exit 1; }
-grep -aF '4/4 CPUs online' target/serial.log
-grep -aF 'shared PTE retirement: all 4096 seeded bytes cleared on same-frame reuse' target/serial.log
-grep -aF 'shared PTE retirement: newer ACK for different root retained frame and charge' target/serial.log
-grep -aF 'shared PTE timeout: software walk absent before and after global flush' target/serial.log
-grep -aF 'shared PTE timeout: retained frame still charged and not reissued after global flush' target/serial.log
-grep -aF 'shared PTE alias: retiring one of two mappings preserved backing frame and charge' target/serial.log
-grep -aF 'shared PTE retirement: adjacent mapping preserved all 4096 bytes until its own retirement' target/serial.log
-grep -aF 'remote AP read live frame; missed shootdown retained frame and charge; full flush recovered' target/serial.log
-grep -aF 'shared PTE retirement: covered frame reused, later frame retained and charged' target/serial.log
+evidence=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/leaf-retire-receipt.XXXXXXXX")
+printf '%s\n' "$revision" >"$evidence/revision"
+printf 'Shared leaf retirement evidence: %s\n' "$evidence"
+log="$evidence/serial.log"
+timeout 300 scripts/run-qemu.sh >"$log" 2>&1 || { tail -45 "$log"; exit 1; }
+grep -aF '4/4 CPUs online' "$log"
+grep -aF 'shared PTE retirement: all 4096 seeded bytes cleared on same-frame reuse' "$log"
+grep -aF 'shared PTE retirement: newer ACK for different root retained frame and charge' "$log"
+grep -aF 'shared PTE timeout: software walk absent before and after global flush' "$log"
+grep -aF 'shared PTE timeout: retained frame still charged and not reissued after global flush' "$log"
+grep -aF 'shared PTE alias: retiring one of two mappings preserved backing frame and charge' "$log"
+grep -aF 'shared PTE retirement: adjacent mapping preserved all 4096 bytes until its own retirement' "$log"
+grep -aF 'remote AP read live frame; missed shootdown retained frame and charge; full flush recovered' "$log"
+grep -aF 'shared PTE retirement: covered frame reused, later frame retained and charged' "$log"
