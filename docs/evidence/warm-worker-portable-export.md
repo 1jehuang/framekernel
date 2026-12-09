@@ -114,3 +114,31 @@ allocates new per-slot links, nonblocking state and independent, clear EOF
 flags. The paired shutdown flags and alias sharing cannot be recovered by
 accepting the descriptor number as an object ID. Export remained `EINVAL`;
 the strict checker rejected the run. No import, thaw or hardware claim.
+
+### First sealed image from the unchanged warm worker (`e22d990`)
+
+The clean local KVM run completed the read RPC, freeze, and original-worker reap.
+`RK_EXPORT` returned **18,214,353 sealed bytes**. Importing exactly those bytes
+on the same boot returned `EINVAL` with no handle. The strict fixture failed.
+This proves export, not worker restore or thaw. No paid hardware was used.
+
+```text
+worker SHA-256     d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797
+controller SHA-256 09caa6e3e7060cf50561e15c2a2e548537204b030a174ddea91b2a32553b9389
+clean EFI SHA-256  0767413caf3700a9a466f00d7fe5fbb1c6c9c489b8ed7d94300469482f43737d
+serial SHA-256     c356a7beaf2fc9f404c67706125d19018a1b06a71bf6b59c0732677d9395caab
+```
+
+All 419 hosted kernel tests passed, including a private-pair image roundtrip
+and negative external-alias and reused-slot cases. The local `image_parse`
+Verus root passed (38 verified) along with its mutation controls.
+
+A private diagnostic EFI repeated the same export and failed the same strict
+import. Both FD tables passed, including the watched pair. The root thread
+blob passed. The worker thread blob was the first rejection: a sibling was
+active and the leader had a saved record. `apply_threads` had already seeded
+its reconstruction table with the leader, so the duplicate-TID check rejected
+that first saved leader record. The diagnostics logged predicate labels, not
+registers, descriptor contents or addresses. Diagnostic EFI SHA-256:
+`64e6eb155b5788c74bf1330a1425215e04f4d4897cfadf0140c0da6e4f61c79b`.
+Serial SHA-256: `7dcc63314feef3635fbd95db61aee5ef474a981e6b57fd0a6d84508740dfe45f`.
