@@ -148,7 +148,8 @@ type ExitBootServicesFn =
 struct EfiBootServices {
     hdr: EfiTableHeader,
     _task_priority: [usize; 2], // RaiseTPL, RestoreTPL
-    _alloc_pages: [usize; 2],   // AllocatePages, FreePages
+    allocate_pages: unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> EfiStatus,
+    _free_pages: usize,
     get_memory_map: GetMemoryMapFn,
     _pool_and_events: [usize; 8], // AllocatePool, FreePool, CreateEvent..CheckEvent (2 + 6)
     _protocols: [usize; 9],       // InstallProtocolInterface..InstallConfigurationTable (9)
@@ -273,6 +274,15 @@ pub unsafe fn exit_boot_services_and_collect_info(
     }
     // SAFETY: boot_services is valid until ExitBootServices succeeds.
     let bs = unsafe { &*st.boot_services };
+    // Acquire this fixed SIPI destination once, outside the map-key retry loop.
+    // Loader code is excluded from the kernel's conventional-frame inventory.
+    let mut trampoline = hal::smp::TRAMPOLINE_ADDR;
+    // SAFETY: boot services are live and the aligned physical-address in/out
+    // parameter is valid for the call. Do not use the page on failure.
+    let status = unsafe { (bs.allocate_pages)(2, 1, 1, &mut trampoline) }; // AllocateAddress, EfiLoaderCode
+    if status != 0 || trampoline != hal::smp::TRAMPOLINE_ADDR {
+        return Err("cannot reserve AP trampoline page");
+    }
 
     let mut info = BootInfo::empty();
     // SAFETY: boot services are still active.
@@ -339,7 +349,9 @@ pub unsafe fn exit_boot_services_and_collect_info(
             let off = hal::boot::efi_desc_offset(map_size, buf_len, desc_size, desc_min, i)?;
             // SAFETY: the checked descriptor fits in our private map buffer.
             // No GetMemoryMap call overwrites it during validation or import.
-            Some(unsafe { core::ptr::read_unaligned(buf_ptr.add(off) as *const EfiMemoryDescriptor) })
+            Some(unsafe {
+                core::ptr::read_unaligned(buf_ptr.add(off) as *const EfiMemoryDescriptor)
+            })
         };
         if !hal::boot::efi_ranges_disjoint(count, |i| {
             read_desc(i).map(|d| (d.physical_start, d.number_of_pages))

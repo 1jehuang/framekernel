@@ -14,7 +14,7 @@ pub fn online_cpu_count() -> u32 {
 }
 
 /// Physical address of the AP boot page (SIPI vector = page number).
-pub(crate) const TRAMPOLINE_ADDR: u64 = 0x8000;
+pub const TRAMPOLINE_ADDR: u64 = 0x8000;
 pub(crate) const SIPI_VECTOR: u32 = (TRAMPOLINE_ADDR >> 12) as u32;
 /// Mailbox offsets inside the boot page.
 pub(crate) const MB_CR3: usize = 0xF00;
