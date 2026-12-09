@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT
 mkdir -p "$d/scripts" "$d/bin"
-cp scripts/run-qemu-iommu.sh "$d/scripts/"
+cp scripts/run-qemu-{iommu,amd-iommu}.sh "$d/scripts/"
 cat > "$d/scripts/run-qemu.sh" <<'MOCK'
 #!/usr/bin/env bash
 printf '%s\n' 'IOMMU: VT-d unit 0 at test translating' 'IOMMU: attached test to domain' 'IOMMU ok: VT-d blocked NVMe DMA to unmapped frame' "$ROWS"
@@ -13,7 +13,7 @@ MOCK
 chmod +x "$d/scripts/run-qemu.sh"
 check() {
   local rc=0
-  ROWS="$2" bash "$d/scripts/run-qemu-iommu.sh" > "$d/output" 2>&1 || rc=$?
+  ROWS="$2" bash "$d/scripts/${runner:-run-qemu-iommu.sh}" > "$d/output" 2>&1 || rc=$?
   if [[ $rc != "$1" ]] || ! grep -Fq "$3" "$d/output"; then cat "$d/output" >&2; return 1; fi
 }
 good='[verdict] dma_ledger=64/4096'
@@ -25,4 +25,10 @@ for rows in '' "$good dma_ledger=1/4096" "$good"$'\n'"$good"; do check 1 "$rows"
 BOOT_RC=1 check 1 "$good" 'kernel boot rc=1'
 printf '#!/bin/sh\n/usr/bin/tee "$@" || exit 1\nexit 1\n' > "$d/bin/tee"; chmod +x "$d/bin/tee"
 PATH="$d/bin:$PATH" check 1 "$good" 'serial log not retained'
-echo 'PASS: synthetic VT-d ledger and capture controls'
+runner=run-qemu-amd-iommu.sh
+export AMD_IOMMU_MODE=amd AMD_IOMMU_LOG="$d/amd.serial"
+amd=$'IOMMU: AMD-Vi unit 0 at test translating\nIOMMU: attached test to domain 1 (AMD-Vi)\nIOMMU ok: AMD-Vi blocked NVMe DMA to unmapped frame\nP0 DMA pin\nAMD-Vi unit at test lacks interrupt remapping'
+check 0 "$amd" 'PASS: AMD-Vi'
+BOOT_RC=1 check 1 "$amd" 'kernel boot rc=1'
+PATH="$d/bin:$PATH" check 1 "$amd" 'serial log not retained'
+echo 'PASS: synthetic VT-d ledger and Intel/AMD capture controls'
