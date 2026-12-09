@@ -52,6 +52,14 @@ class CancellationGate(unittest.TestCase):
                     self.assertEqual(result.returncode, expected_rc)
                     self.assertIn(message, result.stdout + result.stderr)
 
+    def test_slowest_sample_still_requires_peer_and_reap(self):
+        for live, peer, status in [(1, 'matched', 'reaped'), (0, 'lost', 'reaped'),
+                                   (0, 'matched', 'timeout')]:
+            self.rows[-1] = f'99,5,9000000005,{live},{peer},{status}'
+            with self.subTest(live=live, peer=peer, status=status), self.assertRaisesRegex(
+                    ValueError, 'cancellation or peer correctness failure'):
+                self.check()
+
 
 if __name__ == '__main__':
     unittest.main()
