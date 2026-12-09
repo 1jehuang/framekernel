@@ -21,7 +21,16 @@ s = s.replace(anchor, '''    if SEED_RUN.swap(false, core::sync::atomic::Orderin
         let head = issued.as_ref().unwrap().addr();
         for i in 0..count {
             let page = PhysFrame::from_raw(head + i * PAGE_SIZE);
-            write_frame(&page, 0, &[0x5a; 4096]).unwrap();
+            let seed = 0x5a + i as u8;
+            write_frame(&page, 0, &[seed; 4096]).unwrap();
+        }
+        for i in 0..count {
+            let addr = head + i * PAGE_SIZE;
+            for offset in 0..PAGE_SIZE as usize {
+                // SAFETY: the test owns this issued run before publication.
+                let b = unsafe { crate::phys::ptr::<u8>(addr).add(offset).read_volatile() };
+                assert_eq!(b, 0x5a + i as u8, "contiguous seed mismatch: page {i} byte {offset}");
+            }
         }
     }
 ''' + anchor)
