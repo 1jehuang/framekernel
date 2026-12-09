@@ -125,3 +125,19 @@ Consequently a tenant `memory.current` decrement is not the expected witness
 for this particular file page. Distinguish last strong page ownership, return
 to the physical allocator, and release of logical VFS quota. The source
 allowlist alone does not establish any of those runtime events.
+
+### Backing-page lifetime control (`ff978c9d`)
+
+The local guest checked two distinct one-page files. After child exit, before
+`wait4`, the weak reference to the child-private `PageBuf` no longer upgraded.
+The parent still held the same shared page and read the original bytes. The
+subsequent wait returned status 17. The full guest run passed 98/98 LTP cases;
+its serial SHA-256 was
+`ecb45478d7f768a2039e61f9d4d262b5052dd97ff3e21df797bffb6f8005063e`.
+
+To distinguish the page check from the earlier file check, an isolated control
+kept an extra strong reference to the private page (not the `FileData`) across
+child exit. It failed specifically at `private backing page still held before
+reap`. Combined build/boot log SHA-256:
+`79f5d04076c4be626e1bac2248ea4eb5795b8370e9edd933d08bd98c3c76e55d`.
+Neither run tracked a recycled physical address or measured a byte refund.
