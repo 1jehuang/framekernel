@@ -10,6 +10,29 @@ import unittest
 
 
 class IndexInput(unittest.TestCase):
+    def test_member_paths(self):
+        for name, allowed in (('./bin//./worker', True), ('/bin/worker', False),
+                              ('bin/../worker', False)):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as d:
+                p = Path(d) / 'root.tar'
+                with tarfile.open(p, 'w', format=tarfile.USTAR_FORMAT) as t:
+                    root = tarfile.TarInfo('.')
+                    root.type = tarfile.DIRTYPE
+                    t.addfile(root)
+                    t.addfile(tarfile.TarInfo(name))
+                before = p.read_bytes()
+                result = subprocess.run([sys.executable, Path(__file__).with_name('rk-tar-index.py'), p], capture_output=True)
+                if not allowed:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(p.read_bytes(), before)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                with tarfile.open(p, 'r:') as t:
+                    index = t.extractfile('.rk-index').read()
+                self.assertEqual(struct.unpack_from('<I', index, 8)[0], 1)
+                length = struct.unpack_from('<H', index, 24 + 4)[0]
+                self.assertEqual(index[80:80+length], b'/bin/worker')
+
     def test_offsets_address_raw_media(self):
         payload = b'worker-data' * 123
         for mode in ('w', 'w:gz'):

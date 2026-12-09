@@ -25,11 +25,10 @@ NAME = ".rk-index"
 
 
 def norm(name):
-    p = name
-    while p.startswith("./"):
-        p = p[2:]
-    p = p.strip("/")
-    return "/" + p if p else ""
+    parts = name.split("/")
+    if not name or name.startswith("/") or ".." in parts:
+        sys.exit(f"invalid relative tar path: {name!r}")
+    return "".join("/" + part for part in parts if part not in ("", "."))
 
 
 def main(path):
