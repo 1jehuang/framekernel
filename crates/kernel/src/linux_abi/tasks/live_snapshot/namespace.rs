@@ -32,6 +32,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn root_drain_preserves_only_peer_namespace() {
+        use crate::linux_abi::tasks::{ns_get, ns_put, reseed_tests::empty_sched, task_ns};
+
+        let (mut exiting, mut peer) = (empty_sched(), empty_sched());
+        // Same local root PID, charge domain, namespace ID and child PID.
+        for s in [&mut exiting, &mut peer] {
+            assert!(s.life.adopt(1, 7, 0x1000));
+            assert_eq!(
+                s.life.snapshots.as_ref().unwrap().namespace_ids.allocate(),
+                Some(1)
+            );
+            ns_get(s, 1);
+            s.running[0] = Some((10, 1, false, (1, 3)));
+        }
+        ns_get(&mut peer, 1);
+        assert!(exiting.life.begin_drain(1));
+        exiting.finish_root_drain(1);
+        assert_eq!(task_ns(&exiting, 10), None);
+        assert!(exiting.ns_refs.is_empty());
+        assert_eq!(task_ns(&peer, 10), Some(1));
+        assert_eq!(peer.ns_refs.get(&1), Some(&2));
+        assert_eq!(
+            peer.life
+                .snapshots
+                .as_ref()
+                .unwrap()
+                .namespace_ids
+                .allocate(),
+            Some(2)
+        );
+
+        // Reusing the exiting slot must not consume or release peer references.
+        assert!(exiting.life.adopt(1, 7, 0x1000));
+        assert_eq!(
+            exiting
+                .life
+                .snapshots
+                .as_ref()
+                .unwrap()
+                .namespace_ids
+                .allocate(),
+            Some(1)
+        );
+        ns_put(&mut exiting, 1);
+        ns_put(&mut peer, 1);
+        assert_eq!(peer.ns_refs.get(&1), Some(&1));
+        ns_put(&mut peer, 1);
+        assert!(peer.ns_refs.is_empty());
+    }
+
+    #[test]
     fn snapshot_thaw_namespace_exhaustion_is_sticky_until_reset() {
         let ids = NamespaceIds(AtomicU64::new(u64::MAX - 1));
         assert_eq!(ids.allocate(), Some(u64::MAX));

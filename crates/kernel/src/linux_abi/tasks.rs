@@ -2487,7 +2487,7 @@ mod cross_cpu_kill_tests {
 mod reseed_tests {
     use super::*;
 
-    fn empty_sched() -> Sched {
+    pub(super) fn empty_sched() -> Sched {
         Sched {
             parked: BTreeMap::new(),
             rq: RunQueue::new(),
