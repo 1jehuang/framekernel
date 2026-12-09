@@ -6,8 +6,14 @@ from pathlib import Path
 lines = Path(sys.argv[1]).read_text(errors='replace').splitlines()
 rows = []
 events = []
+trees = {}
 for line in lines:
-    if line.startswith('[retained]'):
+    if line.startswith('[tree]'):
+        match = re.fullmatch(r'\[tree\] roots=(\d+) data=(\d+) tables=(\d+) live=(\d+) cache=(\d+) ambiguous=(\d+) complete=(\d+)', line)
+        if not match or len(rows) not in (2, 4) or len(rows) in trees:
+            sys.exit(f'unexpected tree census: {line}')
+        trees[len(rows)] = tuple(map(int, match.groups()))
+    elif line.startswith('[retained]'):
         match = re.fullmatch(r'\[retained\] live=(\d+) frames=(\d+) witness=(\d+) tables=(\d+) cas=(\d+) heap_bytes=(\d+)', line)
         if not match:
             sys.exit(f'invalid census: {line}')
@@ -22,3 +28,15 @@ if events != ['0', 'rpc1', '0', '1', '0', 'rpc2', '1', '0', 'pass']:
 print('phase,handles,allocated_frames,witness,root_only_tables,cas_frames,heap_requested_bytes')
 for phase, row in zip(('controller', 'warm', 'retained', 'dropped', 'reaped_retained', 'reaped_dropped'), rows):
     print(phase, *row, sep=',')
+
+if trees.keys() != {2, 4}:
+    sys.exit('missing frozen descendant census')
+print('phase,roots,frozen_only_data,frozen_only_tables,also_live_noncache,immutable_cache,ambiguous,drop_delta_minus_candidates')
+for i, phase in ((2, 'retained'), (4, 'reaped_retained')):
+    roots, data, tables, live, cache, ambiguous, complete = trees[i]
+    if roots < 2 or not tables or not live or not cache or not complete or ambiguous:
+        sys.exit(f'incomplete or ambiguous tree census: {trees[i]}')
+    delta = int(rows[i][1]) - int(rows[i+1][1])
+    print(phase, roots, data, tables, live, cache, ambiguous, delta-data-tables, sep=',')
+if trees[4][1] <= trees[2][1]:
+    sys.exit('reaping the live worker did not reveal retained data')

@@ -20,3 +20,16 @@ Frame and heap counters are guest-wide. Heap requested bytes come from an alread
 Passing evidence: `target/live-worker.6Lhqj5dK/`, serial SHA-256 `285f4db89d3718d765d5f4950c78757a132d9745990ef18282f8f985ddc9e374`. Worker `target/hook-final-70b38ad08/jcode`, SHA-256 `d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797`. Private `retained-probe` EFI from `2ed9a855254b74765589e84040a923a8c9a9a479`, SHA-256 `a54ec38be565368422a04684791dc56c267b63324fafb1fa8c4492b2d9cab182`. Guest root tar SHA-256 `fe4e8377a4d6baab85bef1d23ccfdf751bd2ff86b76dedfb19543372b7dac532`.
 
 Repeat using `LIVE_TRANSPORT=footprint PEER_WORKER_BIN=/path/to/jcode scripts/run-qemu-live-worker-revision.sh HEAD`, or select the above prebuilt EFI with `PEER_EFI` and `scripts/run-qemu-live-worker.sh` instead. The checker requires both RPCs and all six samples in order, not fixed byte counts.
+
+## Descendant-inclusive replay
+
+After reaping the worker, **4,034 distinct data frames and 163 primary page-table frames** were mapped by the frozen tree but neither mapped by a sampled live process nor pinned by the known immutable cache. These 4,197 candidates account numerically for all but **2 unclassified frames** of the observed 4,199-frame drop. Membership is based on mapping identity, not a proof of exclusive allocator ownership.
+
+| Source state | Frozen roots | Frozen-only data | Frozen-only tables | Also live, not cached | Known cache | Frames released on DROP | Unclassified net difference |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Worker alive | 2 | 1 | 5 | 4,275 | 65,911 | 8 | 2 |
+| Worker reaped | 2 | 4,034 | 163 | 84 | 65,911 | 4,199 | 2 |
+
+Each row covers the controller and its frozen worker. The test-only census deduplicates current physical identities across all frozen roots, checks the active and parked live roots on one vCPU, and excludes cache entries first even if also live. Counts are disjoint. It walks primary user tables and backed 4 KiB user leaves including PROT_NONE. Huge mappings or PFNs outside fixture scratch capacity invalidate the sample. It does not walk KPTI companion roots or classify kernel allocations, non-PTE object ownership, or other pins. No attribution is made for the two-frame difference. Fixed 4 MiB scratch belongs to the test EFI, not per-snapshot memory. Neither addresses nor PFNs appear in its output.
+
+Same pinned worker, local bounded QEMU only, exit 33 and both exact RPC responses passed. Serial `target/descendant.FHteQ9QS/target/live-worker.GPP5xRRO/serial.log` SHA-256 `15bd5085dda63a4b52b7975cc4495add68333d01c25ff8931c07d4f6dbb41670`, EFI SHA-256 `85c9b92d00721537fa226a5b298f1683b41dfaa399891f53b41f97f18de020c3`. Reproduce with the footprint revision runner above and this census revision.

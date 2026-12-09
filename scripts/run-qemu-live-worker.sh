@@ -23,7 +23,9 @@ cflags=()
 net=(-nic none)
 case "${LIVE_TRANSPORT:-internal}" in
   internal) ;;
-  footprint) cflags=(-DFOOTPRINT_PROBE) ;;
+  footprint)
+    [[ ${LIVE_SMP:-1} == 1 ]] || { echo 'footprint census requires exactly one vCPU' >&2; exit 2; }
+    cflags=(-DFOOTPRINT_PROBE) ;;
   host)
     fixture=rebind_worker_thaw; program=snap_host_worker; cflags=(-DHOST_WORKER_PROBE)
     # Short socket path in a mode-0700 directory. No host TCP listener or

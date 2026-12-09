@@ -21,3 +21,40 @@ pub fn visit_active_user_tables(mut visit: impl FnMut(u64)) {
     #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
     let _ = &mut visit;
 }
+
+/// Visit the active primary root, user tables and backed 4 KiB user leaves.
+/// Returns false on huge mappings (the fixture cannot classify their aliases).
+pub fn visit_active_user_frames(mut visit: impl FnMut(u64, bool)) -> bool {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        use super::{
+            FLAG_HUGE, FLAG_PRESENT, FLAG_USER, leaf_live, walk::TableMemory, x86_64::ActiveTables,
+        };
+        fn walk(table: u64, level: usize, visit: &mut impl FnMut(u64, bool)) -> bool {
+            visit(table, true);
+            for i in 0..if level == 4 { 256 } else { 512 } {
+                let entry = ActiveTables.read(table, i);
+                if entry & FLAG_USER == 0 {
+                    continue;
+                }
+                let frame = entry & 0x000f_ffff_ffff_f000;
+                if level == 1 {
+                    if leaf_live(entry) {
+                        visit(frame, false);
+                    }
+                } else if entry & FLAG_PRESENT != 0
+                    && (entry & FLAG_HUGE != 0 || !walk(frame, level - 1, visit))
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        walk(super::active_pml4(), 4, &mut visit)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = &mut visit;
+        false
+    }
+}

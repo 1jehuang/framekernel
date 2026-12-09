@@ -36,6 +36,7 @@ impl Census {
 }
 
 pub(super) fn sample(store: &Store) {
+    tree_sample(store);
     const PAGE: u64 = 0x00a0_0000_0000;
     let table = store.snapshots.lock();
     let active = paging::active_pml4();
@@ -70,5 +71,90 @@ pub(super) fn sample(store: &Store) {
             .count(),
         crate::linux_abi::shared_ro_frames(),
         mm::heap_in_use()
+    );
+}
+
+// One byte per possible PFN below 16 GiB, exclusively in this fixture EFI.
+// Compare current identities, never PFNs saved across allocation lifetimes.
+static MARKS: SpinLock<[u8; 1 << 22]> = SpinLock::new([0; 1 << 22]);
+fn tree_sample(store: &Store) {
+    const DATA: u8 = 1;
+    const TABLE: u8 = 2;
+    const LIVE: u8 = 4;
+    const CACHE: u8 = 8;
+    let sched = SCHED.lock();
+    let table = store.snapshots.lock();
+    if !table.entries.values().any(|s| !s.members.is_empty()) {
+        return;
+    }
+    let active = paging::active_pml4();
+    let mut marks = MARKS.lock();
+    marks.fill(0);
+    let mut complete = true;
+    let mut mark = |id: u64, flag| {
+        if let Some(slot) = marks.get_mut((id >> 12) as usize) {
+            *slot |= flag;
+        } else {
+            complete = false;
+        }
+    };
+    let mut roots = 0;
+    let mut walked = true;
+    let mut visit = |root: u64, frozen: bool| {
+        if root != 0 && root != active {
+            paging::switch_pml4(root);
+        }
+        walked &= paging::retained_tables::visit_active_user_frames(|id, table| {
+            mark(
+                id,
+                if !frozen {
+                    LIVE
+                } else if table {
+                    TABLE
+                } else {
+                    DATA
+                },
+            );
+        });
+        if root != 0 && root != active {
+            paging::switch_pml4(active);
+        }
+    };
+    for snap in table.entries.values() {
+        for root in core::iter::once(snap.pml4).chain(snap.members.iter().map(|m| m.pml4)) {
+            visit(root, true);
+            roots += 1;
+        }
+    }
+    visit(active, false);
+    for task in sched.parked.values() {
+        visit(task.proc.task.pml4, false);
+    }
+    for (owner, _) in crate::linux_abi::SHARED_RO_PAGES.lock().values() {
+        mark(owner.frame().addr(), CACHE);
+    }
+    let (mut data, mut tables, mut live, mut cache, mut ambiguous) = (0, 0, 0, 0, 0);
+    for &m in marks.iter().filter(|m| **m & (DATA | TABLE) != 0) {
+        if m & CACHE != 0 {
+            cache += 1;
+        } else if m & LIVE != 0 {
+            live += 1;
+        } else if m == DATA {
+            data += 1;
+        } else if m == TABLE {
+            tables += 1;
+        } else {
+            ambiguous += 1;
+        }
+    }
+    hal::kprintln!(
+        "[tree] roots={} data={} tables={} live={} cache={} ambiguous={} complete={}",
+        roots,
+        data,
+        tables,
+        live,
+        cache,
+        ambiguous,
+        (complete && walked) as u8
     );
 }
