@@ -1877,6 +1877,7 @@ mod rootset_model {
         pub cached_r: bool,
         pub pte: bool,
         pub init_pc: u8,
+        pub skipped_at_scan: bool,
         pub in_irq: bool,
         pub irqs: u8,
         pub choice: fn(&mut M) -> u8,
@@ -1911,6 +1912,7 @@ mod rootset_model {
                 cached_r: false,
                 pte: true,
                 init_pc: 0,
+                skipped_at_scan: false,
                 in_irq: false,
                 irqs: 0,
                 choice,
@@ -1922,6 +1924,9 @@ mod rootset_model {
                 1 => {
                     if rootset::holds(&Raw(self), R) {
                         self.cached_r = false; // targeted: IPI flush + ack
+                    } else {
+                        self.skipped_at_scan = true;
+                        assert!(!self.cached_r, "root scan skipped a cached translation");
                     }
                 }
                 _ => return,
@@ -2009,7 +2014,13 @@ mod rootset_proofs {
         m.cached_r = true; // legal walker fill while R is loaded, PTE present
         assert!(m.ovf && !m.slots.contains(&R));
         m.choice = any_choice;
-        m.switch(if kani::any() { K } else { R });
+        m.switch(if kani::any() {
+            K
+        } else if kani::any() {
+            R
+        } else {
+            0x3000
+        });
         m.hook();
         while m.init_pc < 2 {
             m.initiator_step();
@@ -2017,6 +2028,7 @@ mod rootset_proofs {
         assert!(!m.cached_r);
         kani::cover!(m.ovf);
         kani::cover!(!m.ovf);
+        kani::cover!(m.skipped_at_scan, "formerly overflowing CPU safely skipped");
     }
 
     /// Per-root scope: a CPU the initiator skipped (`holds(R)` false after
