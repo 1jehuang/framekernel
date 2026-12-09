@@ -32,6 +32,15 @@ class ColdBoot(unittest.TestCase):
             row[1:5] = [0, 90, 91, 91] if i < 50 else [0, 0, 1, 91]
         self.assertEqual(evaluate(rows), [(0, 90), (1, 1), (0, 90), (91, 91)])
 
+    def test_budget_only_applies_between_handoff_and_ready(self):
+        rows = receipt([100_000_000] * 100)
+        for row in rows:
+            row[1:5] = [0, 2_000_000_000, 2_100_000_000, 5_100_000_000]
+        stats = evaluate(rows)
+        self.assertEqual([pair[1] for pair in stats],
+                         [2_000_000_000, 100_000_000, 3_000_000_000, 5_100_000_000])
+        self.assertTrue(GATE['meets_budget'](stats))
+
     def test_incomplete_or_invalid(self):
         rows = receipt([1] * 100)
         for bad in [rows[:-1], rows + [rows[0]], rows[:-1] + [rows[0]]]:
