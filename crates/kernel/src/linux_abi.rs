@@ -2896,7 +2896,11 @@ impl ProcessContext {
             Ok(s) => s,
             Err(e) => return e,
         };
-        let norm = match CowVfs::normalize_path(&self.cwd, &raw) {
+        self.chdir_path(&raw)
+    }
+
+    fn chdir_path(&mut self, raw: &str) -> i64 {
+        let norm = match self.vfs.resolve_path(&self.cwd, raw, true) {
             Ok(p) => p,
             Err(e) => return e.to_errno(),
         };
@@ -9943,6 +9947,19 @@ mod tests {
         assert_eq!(q3.sys_lseek(a, 7, 0), 7);
         assert_eq!(q2.sys_lseek(b, 0, 1), 7);
         assert_eq!(p.sys_lseek(a, 0, 1), 1);
+    }
+
+    #[test]
+    fn chdir_validates_intermediate_components_before_changing_cwd() {
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        p.vfs.write_file("/", "/tmp/item", b"x").unwrap();
+        assert_eq!(p.chdir_path("/tmp"), 0);
+        assert_eq!(p.chdir_path("missing/.."), -2);
+        assert_eq!(p.chdir_path("item/.."), -20);
+        assert_eq!(p.cwd, "/tmp");
+        p.vfs.symlink(b"/workspace", "/", "/tmp/link").unwrap();
+        assert_eq!(p.chdir_path("link"), 0);
+        assert_eq!(p.cwd, "/workspace");
     }
 
     #[test]
