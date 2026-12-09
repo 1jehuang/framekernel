@@ -169,6 +169,8 @@ if __name__ == '__main__':
     parser.add_argument('file', type=Path)
     parser.add_argument('--expected', '--expected-head', help='previous head digest (default: no head)')
     args = parser.parse_args()
+    if args.action != 'publish' and args.expected is not None:
+        parser.error('--expected applies only to publish; use read-digest for a pinned restore')
     if args.action == 'publish':
         with args.file.open('rb') as source:
             print(publish_stream(args.root, args.workspace, source, args.expected))

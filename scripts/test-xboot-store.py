@@ -111,6 +111,20 @@ class Publication(unittest.TestCase):
                 store.publish(self.root, 'ws', b'old', expected)
         self.assertEqual(store.read(self.root, 'ws'), b'old')
 
+    def test_read_cli_does_not_ignore_expected_head(self):
+        import subprocess
+        successor = store.publish(self.root, 'ws', b'new', self.old)
+        out = self.root.parent / 'receiver'
+        out.write_bytes(b'untouched')
+        for action, key in [('read', 'ws'), ('read-digest', successor)]:
+            for flag in ('--expected', '--expected-head'):
+                with self.subTest(action=action, flag=flag):
+                    proc = subprocess.run([sys.executable, store.__file__, action, self.root,
+                                           key, out, flag, self.old], capture_output=True)
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertIn(b'use read-digest', proc.stderr)
+                    self.assertEqual(out.read_bytes(), b'untouched')
+
     def test_before_replace(self):
         self.crash('before-replace', b'old')
 
