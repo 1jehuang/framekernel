@@ -8,8 +8,14 @@ built with `RK_REQUIRE_IOMMU=0` and features `jcode-workload,xboot-principal`
 (owner) or `jcode-workload,xboot-peer` (peer). The workload feature raises
 the root tar sector ceiling. Each guest uses 16 GiB, one vCPU and no NIC.
 
-The host seeds 1,023 files of 1 MiB each into the immutable base on both
-boots. The producer creates and closes one further 1 MiB file before the
+The producer host seeds 1,023 files of 1 MiB into its immutable base.
+For the scaled run, the harness pins the SHA-256 of the exact producer boot tar
+and publishes it to the trusted, fsync-backed local filesystem store. Replacement
+media starts in a newly created directory with no root, tar, or disk. Staging
+fetches the pinned object, verifies every byte before exposing the archive,
+extracts it, and adds the separately retrieved sealed snapshot. It never copies
+the producer tree or retries from a local base cache. A missing or corrupt
+base stops staging before receiver launch. The producer creates and closes one further 1 MiB file before the
 worker's first RPC and FREEZE. Before IMPORT the receiver requires that file
 to be absent. After THAW the restored controller checks every 64-bit word
 of every file against its position-dependent expected value, plus exact EOF
@@ -20,11 +26,14 @@ restored internal pipes. The original worker is already reaped.
 entry (before opening the snapshot) through the checked RPC 2 reply. The
 gate rejects samples over 120 seconds. Staging the immutable base, booting
 the receiver, and staging the exported image are outside that interval.
-The prior rejection controls still apply. This is local QEMU continuation
-with a host-backed base, not transfer of 1 GiB through the snapshot store,
-physical host loss, external client reconnection or Nitro qualification.
+The prior rejection controls still apply. `base_fetch_ns` measures the verified
+archive fetch and `staging_ns` includes that fetch, extraction, snapshot staging
+and receiver media preparation through the point just before QEMU launch.
+Neither is part of `elapsed_ns`. This is one physical host with a local store
+and possible warm Linux page cache, not a remote transfer, physical host loss,
+external client reconnection or Nitro qualification.
 
-### Observed scaled run
+### Earlier preseeded run
 
 `target/worker-xboot.Bc11PHFc`, kernel source `ba9cc973`, harness
 `c449549`: all six boots exited successfully. The fresh owner imported

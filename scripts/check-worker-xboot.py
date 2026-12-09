@@ -22,6 +22,15 @@ def accepted(run, scale=False):
     ready = 'WORKER-XBOOT-READY\n' if scale else ''
     verified = 'WORKER-XBOOT-BYTES preseeded=1072693248 snapshot=1048576\n' if scale else ''
     if scale:
+        samples = []
+        for name in ('base_fetch_ns', 'staging_ns'):
+            path = run / name
+            sample = path.read_text() if path.is_file() else ''
+            if not re.fullmatch(r'[1-9][0-9]{0,18}\n', sample):
+                return False
+            samples.append(int(sample))
+        if samples[0] >= samples[1]:  # staging includes extraction and disk preparation
+            return False
         path = run / 'elapsed_ns'
         elapsed = path.read_text() if path.is_file() else ''
         if not re.fullmatch(r'[1-9][0-9]{0,11}\n', elapsed):

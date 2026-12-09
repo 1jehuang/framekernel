@@ -40,6 +40,11 @@ class WorkerBoot(unittest.TestCase):
             self.write(tag, 'WORKER-XBOOT-READY\nWORKER-XBOOT-REJECTED')
         timing = self.run_dir / 'elapsed_ns'
         timing.write_text('120000000000\n')
+        self.assertFalse(accepted(self.run_dir, True))
+        (self.run_dir / 'base_fetch_ns').write_text('100\n')
+        (self.run_dir / 'staging_ns').write_text('99\n')
+        self.assertFalse(accepted(self.run_dir, True))
+        (self.run_dir / 'staging_ns').write_text('101\n')
         self.assertTrue(accepted(self.run_dir, True))
         timing.write_text('120000000001\n')
         self.assertFalse(accepted(self.run_dir, True))

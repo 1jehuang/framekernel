@@ -82,7 +82,13 @@ def stream_digest(source, staged=None):
 
 def restore_file(root, workspace, destination):
     """Replace the receiver's file only after verifying and syncing its contents."""
-    digest = current(headpath(root, workspace))
+    restore_digest(root, current(headpath(root, workspace)), destination)
+
+
+def restore_digest(root, digest, destination):
+    """Fetch only the pinned object, never a newer workspace head."""
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError('invalid expected digest')
 
     def copy_verified(staged):
         with (root / 'objects' / digest).open('rb') as source:
@@ -155,7 +161,7 @@ def publish_stream(root, workspace, source, expected=None, checkpoint=lambda poi
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['publish', 'read'])
+    parser.add_argument('action', choices=['publish', 'read', 'read-digest'])
     parser.add_argument('root', type=Path)
     parser.add_argument('workspace')
     parser.add_argument('file', type=Path)
@@ -164,5 +170,7 @@ if __name__ == '__main__':
     if args.action == 'publish':
         with args.file.open('rb') as source:
             print(publish_stream(args.root, args.workspace, source, args.expected))
+    elif args.action == 'read-digest':
+        restore_digest(args.root, args.workspace, args.file)
     else:
         restore_file(args.root, args.workspace, args.file)

@@ -64,6 +64,27 @@ class Publication(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'changed'):
             store.publish(self.root, 'ws', b'stale', self.old)
 
+    def test_pinned_base_restoration_never_falls_back_to_head(self):
+        new = store.publish(self.root, 'ws', b'new', self.old)
+        replacement = self.root.parent / 'replacement'
+        replacement.mkdir()
+        archive = replacement / 'base.tar'
+        store.restore_digest(self.root, self.old, archive)
+        self.assertEqual(archive.read_bytes(), b'old')
+        archive.unlink()
+        obj = self.root / 'objects' / self.old
+        obj.write_bytes(b'bad')
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            store.restore_digest(self.root, self.old, archive)
+        self.assertEqual(list(replacement.iterdir()), [])
+        obj.unlink()
+        with self.assertRaises(FileNotFoundError):
+            store.restore_digest(self.root, self.old, archive)
+        with self.assertRaisesRegex(ValueError, 'invalid expected digest'):
+            store.restore_digest(self.root, '../heads/ws', archive)
+        self.assertEqual(list(replacement.iterdir()), [])
+        self.assertEqual(store.current(self.root / 'heads/ws'), new)
+
     def test_before_replace(self):
         self.crash('before-replace', b'old')
 
