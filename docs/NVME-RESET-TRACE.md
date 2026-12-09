@@ -16,9 +16,15 @@ wait result or release function is mocked. The guest exits after the probe.
 | Drop with RDY clear | The control run drops a successfully initialized controller. Check all surviving admin/IO queue pages, DMA buffer, PRP list and bulk pages individually, and count frames returned to the allocator. |
 | Drop with RDY stuck | Check the same page classes stay pinned and granted to the same device and no frames return. This is quarantine by retention, not revocation, retry or a guarantee that DMA stopped. |
 
-The probe drops initialized controllers after Identify, not with a deliberately
-outstanding I/O. It does not test partial-init rollback, a failed IOTLB
-invalidation, or late completion followed by a retry on a still-live controller.
+The reset-loss probe drops initialized controllers after Identify, not with a deliberately
+outstanding I/O. A separate partial-init sequence now injects all six initial
+allocation failures, then errors after each of the six successful DMA grants
+and after the device accepts creation of its I/O queue pair. Each run checks
+the exact error, restores allocated-frame and ledger counts, and checks that
+each recorded mandatory frame is no longer pinned. The following controller
+initialization succeeds. These runs use a working reset and invalidation;
+they do not establish safety with a failed IOTLB invalidation or a late
+completion after an outstanding command timed out.
 
 **ENA:** `crates/hal/src/ena.rs` resets at initialization, tracks outstanding TX slots
 and posts RX buffers. An admin timeout, successful TX completion, or an empty

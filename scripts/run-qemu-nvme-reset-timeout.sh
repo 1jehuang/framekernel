@@ -18,7 +18,25 @@ def replace(old, new):
     s = s.replace(old, new)
 replace('    const BULK_PAGES:', '''    static LOSE_RESET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     static FAIL_INITIAL_AT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+    static FAIL_AFTER_GRANT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    static GRANTED_ADDRS: [core::sync::atomic::AtomicU64; 6] = [const { core::sync::atomic::AtomicU64::new(0) }; 6];
     const BULK_PAGES:''')
+replace('            for f in [\n                &me.admin.sq,', '''            let mut observed = 0;
+            for f in [
+                &me.admin.sq,''')
+replace('                crate::iommu::map_dma(dev, f, true)?;', '''                crate::iommu::map_dma(dev, f, true)?;
+                if FAIL_AFTER_GRANT.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+                    assert!(crate::iommu::granted(dev, f.addr()));
+                    GRANTED_ADDRS[observed].store(f.addr(), core::sync::atomic::Ordering::Relaxed);
+                    observed += 1;
+                    if observed == FAIL_AFTER_GRANT.load(core::sync::atomic::Ordering::Relaxed) {
+                        return Err("injected after grant");
+                    }
+                }''')
+replace('            me.admin.submit_and_wait(bar0, dstrd, create_sq)?;', '''            me.admin.submit_and_wait(bar0, dstrd, create_sq)?;
+            if FAIL_AFTER_GRANT.load(core::sync::atomic::Ordering::Relaxed) == 7 {
+                return Err("injected after queue creation");
+            }''')
 replace('super::acquire_initial_frames(mm::alloc_frame, mm::dealloc_frame)', '''{
                     let mut index = 0usize;
                     super::acquire_initial_frames(|| {
@@ -57,6 +75,23 @@ replace('        pub fn init(dev:', '''        pub(super) fn probe_drop(self, lo
             }
             FAIL_INITIAL_AT.store(usize::MAX, core::sync::atomic::Ordering::Relaxed);
             crate::kprintln!("NVMe partial init: all six OOM sites restored frame and grant counts");
+            for point in 1..=7 {
+                let frames = mm::frame_stats().0;
+                let grants = crate::iommu::usage();
+                for a in &GRANTED_ADDRS { a.store(0, core::sync::atomic::Ordering::Relaxed); }
+                FAIL_AFTER_GRANT.store(point, core::sync::atomic::Ordering::Relaxed);
+                let expected = if point == 7 { "injected after queue creation" } else { "injected after grant" };
+                assert_eq!(Self::init(dev).err(), Some(expected));
+                assert_eq!(mm::frame_stats().0, frames);
+                assert_eq!(crate::iommu::usage(), grants);
+                for (i, a) in GRANTED_ADDRS.iter().enumerate() {
+                    let a = a.load(core::sync::atomic::Ordering::Relaxed);
+                    assert_eq!(a != 0, i < point.min(6));
+                    if a != 0 { assert!(!mm::is_dma_pinned(a) && !crate::iommu::granted(dev, a)); }
+                }
+            }
+            FAIL_AFTER_GRANT.store(0, core::sync::atomic::Ordering::Relaxed);
+            crate::kprintln!("NVMe partial init: six granted prefixes and live queue pair rolled back");
         }
         pub fn init(dev:''')
 replace('        let mut ctrl = driver::NvmeController::init(dev)?;', '''        for lose in [false, true] {
@@ -77,3 +112,4 @@ timeout 300 scripts/run-qemu.sh | tee target/serial.log
 for marker in 'NVMe drop checked: lost_reset=false frames=' 'NVMe partial init: all six OOM sites restored frame and grant counts' 'NVMe reset timeout: retaining controller DMA frames' 'NVMe drop checked: lost_reset=true frames='; do
     grep -aFq "$marker" target/serial.log
 done
+grep -aFq 'NVMe partial init: six granted prefixes and live queue pair rolled back' target/serial.log
