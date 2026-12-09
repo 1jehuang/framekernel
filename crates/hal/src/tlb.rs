@@ -2292,7 +2292,6 @@ mod ipi_count_proofs {
             c += 1;
         }
         let g0: u64 = kani::any();
-        kani::assume(g0 < u64::MAX - 1);
         let mut m = Count {
             n,
             me,
@@ -2302,18 +2301,27 @@ mod ipi_count_proofs {
             ack: [g0; N],
         };
         let mut generation = g0;
-        assert!(shootdown(&mut generation, &mut m, 0x4000, 1));
+        let ok = shootdown(&mut generation, &mut m, 0x4000, 1);
         let mut want = 0u32;
         let mut got = 0u32;
         let mut c = 0;
         while c < n {
             let spec = c != me && online[c] && (!user_only || user[c]) && (root == 0 || holds[c]);
-            assert_eq!(m.ipis[c], spec as u8, "IPI iff the CPU may cache the root");
+            assert_eq!(m.ipis[c], u8::from(spec && g0 != u64::MAX));
             want += spec as u32;
             got += m.ipis[c] as u32;
             c += 1;
         }
-        assert_eq!(got, want);
+        // No remote target needs a generation. Otherwise exhaustion must
+        // reject even if every stale ACK cell already contains MAX.
+        assert_eq!(ok, want == 0 || g0 != u64::MAX);
+        let issued = want != 0 && g0 != u64::MAX;
+        assert_eq!(generation, if issued { g0 + 1 } else { g0 });
+        assert_eq!(m.req, generation);
+        assert_eq!(got, if issued { want } else { 0 });
+        kani::cover!(g0 == u64::MAX - 1 && issued, "last generation issued");
+        kani::cover!(g0 == u64::MAX && !ok, "remote flush refused");
+        kani::cover!(g0 == u64::MAX && ok, "local-only flush permitted");
         kani::cover!(root != 0 && got == 1 && n == N);
     }
 }
