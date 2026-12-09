@@ -70,3 +70,22 @@ Path('crates/boot-uefi/src/uefi.rs').write_text(s.replace(a, 'EFI_ALLOCATE_ADDRE
 PY
 log="$evidence/wrong-map-type.log"
 expect_refusal 'final UEFI map does not confirm AP trampoline reservation'
+# Inject only the runtime attribute at the final-map ownership check, and
+# only for the descriptor which otherwise proves the reservation. This is a
+# simulated firmware input; OVMF's actual memory map is not modified.
+python3 - <<'PY'
+from pathlib import Path
+s = Path('target/original.rs').read_text()
+a = '            hal::boot::efi_loader_owns_page(\n                d.ty,\n                d.attribute,'
+assert s.count(a) == 1
+Path('crates/boot-uefi/src/uefi.rs').write_text(s.replace(a, '''            let originally_owned = hal::boot::efi_loader_owns_page(
+                d.ty, d.attribute, d.physical_start, d.number_of_pages, trampoline,
+            );
+            if originally_owned { hal::kprintln!("[fixture] tagging confirmed trampoline reservation"); }
+            hal::boot::efi_loader_owns_page(
+                d.ty,
+                if originally_owned { d.attribute | (1u64 << 63) } else { d.attribute },'''))
+PY
+log="$evidence/runtime-map-attribute.log"
+expect_refusal 'final UEFI map does not confirm AP trampoline reservation'
+grep -aF '[fixture] tagging confirmed trampoline reservation' "$log"
