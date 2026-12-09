@@ -30,6 +30,16 @@ class WorkerRTT(unittest.TestCase):
         with self.assertRaises(ValueError):
             m['check'](io.StringIO(self.data), 999)
 
+    def test_baseline_is_matched_by_tool_and_concurrency(self):
+        # Candidate latency stays fixed. A faster baseline in just one
+        # stratum must fail both percentiles there and nowhere else.
+        rows = self.data.splitlines()
+        rows = [line.replace(',ok,100', ',ok,99')
+                if line.startswith('microvm,read,16,') else line for line in rows]
+        results = m['check'](io.StringIO('\n'.join(rows)), 1000)
+        self.assertEqual([r for r in results if not r[-1]],
+                         [('read', '16', p, 110, 99, False) for p in (50, 99)])
+
 
 if __name__ == '__main__':
     unittest.main()
