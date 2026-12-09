@@ -1,0 +1,45 @@
+"""Source-inventory regression tests. No Rust build or guest is required."""
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class FrameMintInventory(unittest.TestCase):
+    def test_unregistered_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            hal = root / 'crates/hal/src'
+            shutil.copytree(ROOT / 'crates/hal/src', hal)
+            scripts = root / 'scripts'
+            scripts.mkdir()
+            guard = scripts / 'check-frame-mints.sh'
+            shutil.copyfile(ROOT / 'scripts' / guard.name, guard)
+
+            def run():
+                return subprocess.run(['bash', guard], capture_output=True, text=True)
+
+            baseline = run()
+            self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
+            for name in ('nested/pagebuf.rs', 'mm_proofs.rs'):
+                with self.subTest(name=name):
+                    path = hal / name
+                    path.parent.mkdir(exist_ok=True)
+                    original = path.read_bytes() if path.exists() else None
+                    with path.open('ab') as output:
+                        output.write(b'\nfn fixture() { let _ = mm::alloc_frame(); }\n')
+                    result = run()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f'{name}: 1 uncharged frame sites, registry says 0', result.stdout)
+                    if original is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(original)
+
+
+if __name__ == '__main__':
+    unittest.main()
