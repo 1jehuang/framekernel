@@ -191,7 +191,8 @@ pub enum CqeVerdict {
             CqeVerdict::Done(st) => (dw3 >> 16) & 1 == phase as u32
                 && dw3 & 0xffff == cid as u32 && dw2 >> 16 == sqid as u32
                 && st as u32 == dw3 >> 17 && st < 0x8000,
-            CqeVerdict::Stray => (dw3 >> 16) & 1 == phase as u32,
+            CqeVerdict::Stray => (dw3 >> 16) & 1 == phase as u32
+                && (dw3 & 0xffff != cid as u32 || dw2 >> 16 != sqid as u32),
             CqeVerdict::NotReady => (dw3 >> 16) & 1 != phase as u32,
         },
 ))]
