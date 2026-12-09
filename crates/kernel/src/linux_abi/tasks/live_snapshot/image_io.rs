@@ -645,10 +645,7 @@ fn objects_from_blob(
     over_quota: &mut bool,
 ) -> Option<Vec<Obj>> {
     let mut r = Rd::new(b);
-    let n = r.u64()? as usize;
-    if n > MAX_IMAGE_OBJECTS {
-        return None;
-    }
+    let n = r.table_count(MAX_IMAGE_OBJECTS, 5 * 8)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let (k, a, bb, c) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
@@ -850,10 +847,7 @@ fn zombies_blob(z: &[(usize, i64, i32)]) -> Vec<u8> {
 
 fn zombies_from_blob(b: &[u8], nprocs: usize) -> Option<Vec<(usize, i64, i32)>> {
     let mut r = Rd::new(b);
-    let n = r.u64()? as usize;
-    if n > crate::snapshot_image::MAX_PROCS {
-        return None;
-    }
+    let n = r.table_count(crate::snapshot_image::MAX_PROCS, 3 * 8)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let (parent, vpid, status) = (r.u64()?, r.u64()?, r.u64()?);
@@ -1668,7 +1662,7 @@ fn prove_shm_table_wire_budget() {
 mod tests {
     #[test]
     fn shm_table_count_checks_remaining_wire_before_reservation() {
-        for row in [8, 40, 56] {
+        for row in [8, 24, 40, 56] {
             let mut bytes = alloc::vec![0; 8 + 2 * row];
             bytes[..8].copy_from_slice(&2u64.to_le_bytes());
             assert_eq!(super::Rd::new(&bytes).table_count(2, row), Some(2));
@@ -1683,6 +1677,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn restore_fixed_record_tables_accept_exact_fit_not_truncated() {
+        let obj = words(&[1, OBJ_EVENT, 0, 0, 0, 0]);
+        let mut over = false;
+        let bodies = BTreeMap::new();
+        assert!(objects_from_blob(&obj, &bodies, 0, &mut over).is_some());
+        assert!(objects_from_blob(&obj[..obj.len() - 1], &bodies, 0, &mut over).is_none());
+        assert!(!over);
+        let z = zombies_blob(&[(0, 17, 0)]);
+        assert_eq!(zombies_from_blob(&z, 1).unwrap(), [(0, 17, 0)]);
+        assert!(zombies_from_blob(&z[..z.len() - 1], 1).is_none());
+    }
 
     /// Hostile post-seal blobs: every per-blob parser of the import path
     /// (registers, state, objects, orphan pages, shm, zombies) returns
