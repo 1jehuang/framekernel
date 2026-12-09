@@ -237,13 +237,12 @@ unsafe fn load_host_key(st: &EfiSystemTable) -> HostKey {
     } else if size != 32 {
         HostKey::Rejected("RkSnapKey is not 32 bytes")
     } else {
-        let mut k = [0u8; 32];
-        k.copy_from_slice(&buf[..32]);
-        let ok = hal::boot::host_key::set(&k);
-        for b in k.iter_mut() {
-            // SAFETY: valid &mut u8; volatile keeps the wipe.
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
+        // Borrow the first half of the fixed-size firmware buffer. Do not
+        // create another stack array containing the raw provisioning key.
+        let (key, _) = buf
+            .split_first_chunk::<32>()
+            .expect("64-byte firmware buffer");
+        let ok = hal::boot::host_key::set(key);
         if ok {
             HostKey::Loaded
         } else {

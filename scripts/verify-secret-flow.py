@@ -5,8 +5,8 @@
 The only control-plane secret the kernel holds is the snapshot sealing host
 key (UEFI `RkSnapKey`, boot-services-only). Its whole flow is pinned here:
 
-  loader   boot-uefi `read_host_key` -> `hal::boot::host_key::set` (the only
-           `set` call), local copies wiped (volatile).
+  loader   boot-uefi `load_host_key` -> `hal::boot::host_key::set`, followed
+           by a volatile wipe of the firmware-facing buffer.
   slot     `hal::boot::host_key` (Kani `prove_host_key_taken_once_and_wiped`,
            Verus `next_state`): handed out at most once, slot wiped.
   derive   `image_io::seal_key` is the only `host_key::take` caller; the raw
@@ -67,6 +67,12 @@ def rs_files():
 def check(files):
     errs = []
     src = {k: strip_comments(v) for k, v in files.items()}
+    _, loader = fn_body(src[UEFI], "load_host_key")
+    if not loader or not re.search(
+        r"for b in buf\.iter_mut\(\) \{\s*unsafe \{ core::ptr::write_volatile\(b, 0\) \};\s*\}\s*out\s*\}\Z",
+        loader,
+    ):
+        errs.append("loader: expected volatile firmware-buffer wipe before returning result")
     # Loader is the only `set`; seal_key the only `take` / `tenant_key` user.
     for rel, s in src.items():
         if "host_key::set(" in s and rel != UEFI:
@@ -148,6 +154,7 @@ def check(files):
 
 
 MUTANTS = [
+    (UEFI, "unsafe { core::ptr::write_volatile(b, 0) };", "let _ = b;", "firmware buffer wipe omitted"),
     (IMAGE_IO, "            host.fill(0);", "", "raw host key wipe omitted"),
     (IMAGE_IO, "            core::hint::black_box(&host);", "", "raw host key wipe observation omitted"),
     (SEAL_RS, "mac(key, parts).finalize()", "{ let m = mac(key, parts); let _copy = key; m }.finalize()",
