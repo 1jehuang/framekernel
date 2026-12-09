@@ -33,6 +33,12 @@ class WorkerBoot(unittest.TestCase):
         self.write('peer', 'WORKER-XBOOT-PASS')
         self.assertFalse(accepted(self.run_dir))
 
+    def test_import_without_execution_is_not_recovery(self):
+        for receipt in ('handle=-1 errno=22', 'handle=2 errno=0'):
+            with self.subTest(receipt=receipt):
+                self.write('receiver', f'PORTABLE-IMPORT {receipt}\nWORKER-XBOOT-PASS')
+                self.assertFalse(accepted(self.run_dir))
+
 
 if __name__ == '__main__':
     unittest.main()
