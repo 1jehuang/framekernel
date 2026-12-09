@@ -5,6 +5,29 @@ use crate::pathwalk::{MAXSYMLINKS, Node, PATH_MAX, WalkError, walk};
 
 type Opened = (String, u32, Option<(String, Arc<OpenToken>)>);
 
+/// A live directory object in a particular mount view, never its display name.
+#[derive(Clone, Debug)]
+pub struct DirectoryPin {
+    id: u64,
+    ino: u64,
+    mount: u32,
+    mount_ns: Option<alloc::sync::Weak<SpinLock<crate::mounts::MountTable>>>,
+}
+
+impl DirectoryPin {
+    /// Linux stat identity, including after this name has been unlinked.
+    pub fn ino(&self) -> u64 {
+        self.ino
+    }
+}
+
+type Pinned = (
+    String,
+    u32,
+    Option<(String, Arc<OpenToken>)>,
+    Option<DirectoryPin>,
+);
+
 fn proc_magic(path: &str) -> bool {
     let Some((task, entry)) = path.strip_prefix("/proc/").and_then(|s| s.split_once('/')) else {
         return false;
@@ -39,11 +62,78 @@ impl CowVfs {
     /// Open a VFS inode beneath a canonical namespace directory. Never pass the
     /// display name to an unconstrained open: use the captured regular-file key.
     pub fn open_rooted(&self, root: &str, raw: &str, follow: bool) -> Result<Opened, VfsError> {
+        let (name, mode, file, _) = self.open_rooted_pinned(root, raw, follow)?;
+        Ok((name, mode, file))
+    }
+
+    /// Select the final object while holding both namespace locks. The returned
+    /// string is for display, not authorization or a second open.
+    pub fn open_rooted_pinned(
+        &self,
+        root: &str,
+        raw: &str,
+        follow: bool,
+    ) -> Result<Pinned, VfsError> {
         if !crate::mounts::is_normalized(root) || root.as_bytes().contains(&0) {
             return Err(VfsError::InvalidPath);
         }
         let mounts = self.mounts.as_ref().map(|m| m.lock());
+        self.rooted_locked(&mut self.inner.lock(), mounts.as_deref(), root, raw, follow)
+    }
+
+    /// Reconstruct the pinned directory's name in its original mount view and
+    /// walk without releasing either lock. A removed, covered or detached root
+    /// fails closed rather than walking the new occupant of its former name.
+    pub fn open_from_directory(
+        &self,
+        pin: &DirectoryPin,
+        raw: &str,
+        follow: bool,
+    ) -> Result<Pinned, VfsError> {
+        let mounts = self.mounts.as_ref().map(|m| m.lock());
         let mut st = self.inner.lock();
+        let name = st.inos.dir_name.get(&pin.id).ok_or(VfsError::NotFound)?;
+        let root = match mounts.as_deref() {
+            None if pin.mount == 1 => name.clone(),
+            Some(m) => {
+                if pin.mount != 1
+                    && !pin
+                        .mount_ns
+                        .as_ref()
+                        .zip(self.mounts.as_ref())
+                        .is_some_and(|(old, cur)| old.ptr_eq(&Arc::downgrade(cur)))
+                {
+                    return Err(VfsError::NotFound);
+                }
+                let mount = m
+                    .mounts()
+                    .iter()
+                    .find(|v| v.id == pin.mount)
+                    .ok_or(VfsError::NotFound)?;
+                if !crate::mounts::is_under(name, &mount.source) {
+                    return Err(VfsError::NotFound);
+                }
+                let offset = crate::mount_path::strip_at(name.as_bytes(), mount.source.as_bytes());
+                let ns = crate::mounts::join_under(&mount.target, &name[offset..]);
+                let resolved = m.resolve(&ns).map_err(|_| VfsError::NotFound)?;
+                if resolved.mount != pin.mount || resolved.backing != *name {
+                    return Err(VfsError::NotFound);
+                }
+                ns
+            }
+            None => return Err(VfsError::NotFound),
+        };
+        self.rooted_locked(&mut st, mounts.as_deref(), &root, raw, follow)
+    }
+
+    fn rooted_locked(
+        &self,
+        st: &mut VfsState,
+        mounts: Option<&crate::mounts::MountTable>,
+        root: &str,
+        raw: &str,
+        follow: bool,
+    ) -> Result<Pinned, VfsError> {
         let backing = |p: &str| match &mounts {
             Some(m) => m
                 .resolve(p)
@@ -103,13 +193,144 @@ impl CowVfs {
         let ns = join(core::str::from_utf8(&out[..w.len]).map_err(|_| VfsError::InvalidPath)?);
         let b = backing(&ns)?;
         let mode = st.st_mode("/", &b)?;
-        Ok((ns, mode, st.open_handle(&b)))
+        let pin = if mode & 0o170000 == 0o040000 {
+            let ino = st.ino(&b);
+            let id = match st.inos.dir_id.get(&b) {
+                Some(&id) => id,
+                None => {
+                    let id = fresh_ino();
+                    let t = Arc::make_mut(&mut st.inos);
+                    // Preserve st_ino across rename, but never give it to a
+                    // replacement at the same pathname after rmdir.
+                    if !t.dir_birth.contains_key(&b) {
+                        t.by_path.insert(b.clone(), ino);
+                    }
+                    t.dir_id.insert(b.clone(), id);
+                    t.dir_name.insert(id, b.clone());
+                    id
+                }
+            };
+            let mount = match mounts {
+                Some(m) => m.resolve(&ns).map_err(|_| VfsError::NotFound)?.mount,
+                None => 1,
+            };
+            Some(DirectoryPin {
+                id,
+                ino,
+                mount,
+                mount_ns: self.mounts.as_ref().map(Arc::downgrade),
+            })
+        } else {
+            None
+        };
+        Ok((ns, mode, st.open_handle(&b), pin))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rooted_directory_churn_does_not_accumulate_path_records() {
+        let mut v = CowVfs::new(10000);
+        for i in 0..32 {
+            let name = format!("d{i}");
+            v.mkdir("/tmp", &name).unwrap();
+            let (_, _, _, pin) = v.open_rooted_pinned("/tmp", &name, true).unwrap();
+            v.rmdir("/tmp", &name).unwrap();
+            assert!(matches!(
+                v.open_from_directory(&pin.unwrap(), ".", true),
+                Err(VfsError::NotFound)
+            ));
+        }
+        let st = v.inner.lock();
+        assert!(st.inos.dir_id.is_empty() && st.inos.dir_name.is_empty());
+        assert!(st.inos.dir_birth.is_empty() && st.inos.by_path.is_empty());
+    }
+    #[test]
+    fn rooted_directory_rollback_restores_only_captured_identity() {
+        let mut v = CowVfs::new(10000);
+        v.mkdir("/tmp", "dir").unwrap();
+        let pin = |v: &CowVfs| {
+            v.open_rooted_pinned("/tmp", "dir", true)
+                .unwrap()
+                .3
+                .unwrap()
+        };
+        let original = pin(&v);
+        let snap = v.snapshot();
+        v.rmdir("/tmp", "dir").unwrap();
+        v.mkdir("/tmp", "dir").unwrap();
+        let replacement = pin(&v);
+        assert_ne!(original.ino(), replacement.ino());
+        v.rollback(&snap);
+        assert_eq!(
+            v.open_from_directory(&original, ".", true).unwrap().0,
+            "/tmp/dir"
+        );
+        assert!(matches!(
+            v.open_from_directory(&replacement, ".", true),
+            Err(VfsError::NotFound)
+        ));
+    }
+    #[test]
+    fn rooted_directory_follows_ancestor_rename_but_not_replacement() {
+        let mut v = CowVfs::new(10000);
+        v.mkdir("/tmp", "old").unwrap();
+        v.mkdir("/tmp/old", "dir").unwrap();
+        let pin = v
+            .open_rooted_pinned("/tmp", "old/dir", true)
+            .unwrap()
+            .3
+            .unwrap();
+        v.rename("/tmp", "old", "moved", false).unwrap();
+        v.mkdir("/tmp", "old").unwrap();
+        v.mkdir("/tmp/old", "dir").unwrap();
+        assert_eq!(
+            v.open_from_directory(&pin, "/../.", true).unwrap().0,
+            "/tmp/moved/dir"
+        );
+        v.rename("/tmp", "old/dir", "moved/dir", false).unwrap();
+        assert!(matches!(
+            v.open_from_directory(&pin, ".", true),
+            Err(VfsError::NotFound)
+        ));
+        let pin = v
+            .open_rooted_pinned("/tmp", "moved/dir", true)
+            .unwrap()
+            .3
+            .unwrap();
+        v.rmdir("/tmp/moved", "dir").unwrap();
+        v.mkdir("/tmp/moved", "dir").unwrap();
+        assert!(matches!(
+            v.open_from_directory(&pin, ".", true),
+            Err(VfsError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn rooted_directory_rejects_shadowing_bind_mount() {
+        let mut v = CowVfs::new(10000);
+        v.mkdir("/tmp", "dir").unwrap();
+        v.with_mounts(|m| m.bind("/tmp", "/workspace", false))
+            .unwrap();
+        let pin = v
+            .open_rooted_pinned("/workspace", "dir", true)
+            .unwrap()
+            .3
+            .unwrap();
+        v.rename("/tmp", "dir", "moved", false).unwrap();
+        assert_eq!(
+            v.open_from_directory(&pin, ".", true).unwrap().0,
+            "/workspace/moved"
+        );
+        v.with_mounts(|m| m.bind("/dev", "/workspace/moved", false))
+            .unwrap();
+        assert!(matches!(
+            v.open_from_directory(&pin, ".", true),
+            Err(VfsError::NotFound)
+        ));
+    }
     #[test]
     fn rooted_walk_checks_bind_backing_and_rebases_absolute_link_targets() {
         let mut v = CowVfs::new(10000);

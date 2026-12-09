@@ -269,6 +269,13 @@ struct InoTable {
     /// Numbers that differ from [`path_ino`] (renamed, linked, or names
     /// whose hash moved away).
     by_path: BTreeMap<String, u64>,
+    /// Capability IDs are never derived from a pathname. These sparse indices
+    /// contain only live directories that have been selected for a rooted fd.
+    dir_id: BTreeMap<String, u64>,
+    dir_name: BTreeMap<u64, String>,
+    // Newly created directories get a generation at birth, not by leaving a
+    // permanent tombstone for every name ever opened with O_PATH.
+    dir_birth: BTreeMap<String, u64>,
     /// Hard-link groups (only inodes ever `link`ed): every name of the
     /// inode. Their entries always hold the same payload Arc and mode.
     names: BTreeMap<u64, alloc::collections::BTreeSet<String>>,
@@ -1596,6 +1603,7 @@ impl VfsState {
         self.inos
             .by_path
             .get(norm)
+            .or_else(|| self.inos.dir_birth.get(norm))
             .copied()
             .unwrap_or_else(|| path_ino(norm))
     }
@@ -1615,6 +1623,15 @@ impl VfsState {
     /// number was ever pinned or moved, later files there get a fresh one.
     /// Returns a surviving hard link that inherits `path`'s byte charge.
     fn forget_ino(&mut self, path: &str) -> Option<String> {
+        if self.inos.dir_birth.contains_key(path) {
+            Arc::make_mut(&mut self.inos).dir_birth.remove(path);
+        }
+        if self.inos.dir_id.contains_key(path) {
+            let t = Arc::make_mut(&mut self.inos);
+            if let Some(id) = t.dir_id.remove(path) {
+                t.dir_name.remove(&id);
+            }
+        }
         if !self.inos.by_path.contains_key(path) {
             return None;
         }
@@ -2040,6 +2057,9 @@ impl VfsState {
             }
         }
         self.admit_name(&path)?;
+        Arc::make_mut(&mut self.inos)
+            .dir_birth
+            .insert(path.clone(), fresh_ino());
         self.charges.insert(path.clone(), 0);
         self.overlay.insert(path, OverlayEntry::Dir(mode & 0o7777));
         Ok(())
@@ -2565,6 +2585,11 @@ impl VfsState {
         // gets a fresh one so its old hash (now carried by `to`) is not reused.
         let t = Arc::make_mut(&mut self.inos);
         for (ino, from, to) in renumber {
+            t.dir_birth.remove(&from); // by_path carries the inode at `to` below
+            if let Some(id) = t.dir_id.remove(&from) {
+                t.dir_id.insert(to.clone(), id);
+                t.dir_name.insert(id, to.clone());
+            }
             t.by_path.insert(from.clone(), fresh_ino());
             t.by_path.insert(to.clone(), ino);
             if let Some(names) = t.names.get_mut(&ino) {
@@ -4288,3 +4313,4 @@ mod portable;
 
 #[path = "vfs_rooted.rs"]
 mod rooted;
+pub use rooted::DirectoryPin;
