@@ -104,6 +104,32 @@ impl CowVfs {
         self.rooted_locked(&mut st, mounts.as_deref(), &root, raw, follow)
     }
 
+    /// Recognize an exact synthetic entry under the original proc mount, not a
+    /// replacement, symlink, whiteout, or nested mount. No lexical folding.
+    pub(crate) fn proc_child_visible(&self, pin: &DirectoryPin, tail: &str) -> bool {
+        let mounts = self.mounts.as_ref().map(|m| m.lock());
+        let st = self.inner.lock();
+        if self.pin_base(&st, mounts.as_deref(), pin).as_deref() != Ok("/proc")
+            || st.inos.dir_name.get(&pin.id).map(String::as_str) != Some("/proc")
+        {
+            return false;
+        }
+        let mut path = String::from("/proc");
+        for component in tail.split('/') {
+            path.push('/');
+            path.push_str(component);
+            if st.lookup_entry(&path).is_some()
+                || mounts.as_deref().is_some_and(|m| {
+                    !m.resolve(&path)
+                        .is_ok_and(|r| r.mount == pin.mount && r.backing == path)
+                })
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn pin_base(
         &self,
         st: &VfsState,

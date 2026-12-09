@@ -125,6 +125,56 @@ fn bytes(b: &[u8]) -> Result<FileRef, VfsError> {
 }
 
 impl ProcessContext {
+    pub(super) fn open_proc_dir(
+        &mut self,
+        root: &crate::vfs::DirectoryPin,
+        tail: &str,
+        flags: u64,
+    ) -> Option<Result<usize, i64>> {
+        let (who, ns) = tail
+            .strip_suffix("/ns")
+            .map_or((tail, false), |who| (who, true));
+        let parsed = crate::proc_target::parse_who(who);
+        if parsed == crate::proc_target::Who::Bad || !self.vfs.proc_child_visible(root, tail) {
+            return None;
+        }
+        let pid = if crate::proc_target::may_open(parsed, self.vpid) {
+            self.pid
+        } else if ns && let crate::proc_target::Who::Pid(n) = parsed {
+            let Some(pid) = super::tasks::direct_child_seen(self, n) else {
+                return Some(Err(-super::ENOENT));
+            };
+            pid
+        } else {
+            return Some(Err(-super::ENOENT));
+        };
+        if !ns && parsed == crate::proc_target::Who::SelfLink && flags & super::O_NOFOLLOW != 0 {
+            return None;
+        }
+        let desc = super::PathDescriptor {
+            object: super::PathObject::ProcDirectory {
+                pid,
+                ns,
+                root: root.clone(),
+                ino: (match parsed {
+                    crate::proc_target::Who::Pid(n) => n,
+                    _ => self.vpid,
+                } as u64)
+                    << 1
+                    | u64::from(ns),
+            },
+            mode: if ns { 0o040511 } else { 0o040555 },
+            flags: flags & (super::O_PATH | super::O_DIRECTORY_FLAG | super::O_NOFOLLOW),
+        };
+        Some(
+            self.alloc_fd(super::FdEntry::Path(Arc::new(desc)))
+                .map(|fd| {
+                    self.set_cloexec(fd, flags & super::O_CLOEXEC != 0);
+                    fd
+                }),
+        )
+    }
+
     /// Contents of a per-process proc file, or None if `norm` is not one.
     pub(super) fn proc_self_file(&self, norm: &str) -> Option<Result<FileRef, VfsError>> {
         let f = classify(norm, self.vpid)?;
@@ -363,6 +413,29 @@ mod tests {
                 .collect();
             assert_eq!(views[0], views[1], "B's view depends on A's secrets");
         }
+    }
+
+    #[test]
+    fn bwrap_proc_path_handles_are_scoped() {
+        use super::super::{EBADF, ENOENT, O_CLOEXEC, O_PATH};
+        let mut p = ProcessContext::new(7, crate::vfs::CowVfs::new(8192));
+        p.vfs.unshare_user();
+        let procfd = p.open_path("/proc", O_PATH).unwrap() as i64;
+        let own = p.open_at_raw(procfd, "self", O_PATH, 0).unwrap();
+        assert_eq!(p.read_fd(own, &mut [0]), Err(-EBADF));
+        let fd = p
+            .open_at_raw(own as i64, "uid_map", 2 | O_CLOEXEC, 0)
+            .unwrap();
+        assert_eq!(p.write_fd(fd, b"0 0 1\n"), Ok(6));
+        assert!(p.open_at_raw(procfd, "7/ns", O_PATH, 0).is_ok());
+        assert_eq!(p.open_at_raw(procfd, "8/ns", O_PATH, 0), Err(-ENOENT));
+        assert_eq!(p.open_at_raw(procfd, "8", O_PATH, 0), Err(-ENOENT));
+        assert_eq!(
+            p.open_at_raw(own as i64, "../8/uid_map", 2, 0),
+            Err(-ENOENT)
+        );
+        p.pid = 8; // Like an inherited fd in a different process.
+        assert_eq!(p.open_at_raw(own as i64, "uid_map", 2, 0), Err(-ENOENT));
     }
 
     #[test]

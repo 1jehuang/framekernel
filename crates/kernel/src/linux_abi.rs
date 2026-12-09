@@ -764,6 +764,12 @@ impl FileOff {
 }
 
 enum PathObject {
+    ProcDirectory {
+        ino: u64,
+        pid: i64,
+        ns: bool,
+        root: crate::vfs::DirectoryPin,
+    },
     File(String, Arc<crate::vfs::OpenToken>),
     Directory(crate::vfs::DirectoryPin),
     Symlink(u64, crate::vfs::LinkTarget),
@@ -1635,6 +1641,12 @@ impl ProcessContext {
             } else {
                 alloc::format!("{}/{path}", self.cwd)
             };
+            if let Some(tail) = full.strip_prefix("/proc/")
+                && let Ok((_, _, _, Some(pin), _)) = self.vfs.open_rooted_pinned("/", "/proc", true)
+                && let Some(result) = self.open_proc_dir(&pin, tail, flags)
+            {
+                return result;
+            }
             let opened = self
                 .vfs
                 .open_rooted_pinned("/", &full, flags & O_NOFOLLOW == 0)
@@ -2983,12 +2995,27 @@ impl ProcessContext {
         if raw.starts_with('/') || dirfd as i32 == -100 {
             return self.open_path_mode(raw, flags, mode);
         }
-        if flags & O_PATH != 0
-            && let Some(pin) = self.at_pin(dirfd, raw)
+        if let Some(FdEntry::Path(desc)) = self.fd_entry(dirfd as i32 as usize)
+            && let PathObject::ProcDirectory { pid, ns, root, .. } = &desc.object
         {
+            if *ns || *pid != self.pid || !matches!(raw, "uid_map" | "gid_map" | "setgroups") {
+                return Err(-ENOENT);
+            }
+            let tail = alloc::format!("self/{raw}");
+            if !self.vfs.proc_child_visible(root, &tail) {
+                return Err(-ENOENT);
+            }
+            return self.open_path_mode(&alloc::format!("/proc/{tail}"), flags, mode);
+        }
+        if flags & O_PATH != 0
+            && let Some(pin) = self.at_pin(dirfd, raw).cloned()
+        {
+            if let Some(result) = self.open_proc_dir(&pin, raw, flags) {
+                return result;
+            }
             let opened = self
                 .vfs
-                .open_at_directory(pin, raw, flags & O_NOFOLLOW == 0)
+                .open_at_directory(&pin, raw, flags & O_NOFOLLOW == 0)
                 .map_err(|e| e.to_errno())?;
             return self.install_path_fd(opened, flags);
         }
@@ -5532,6 +5559,7 @@ impl ProcessContext {
             object => {
                 let (ino, len) = match object {
                     PathObject::Directory(pin) => (pin.ino(), 4096),
+                    PathObject::ProcDirectory { ino, .. } => (*ino, 0),
                     PathObject::Symlink(ino, target) => (*ino, target.len() as u64),
                     PathObject::File(..) => return,
                 };
@@ -6298,6 +6326,9 @@ impl ProcessContext {
         }
         match self.fds.get(dirfd as i32 as usize).and_then(Option::as_ref) {
             Some(FdEntry::File { path, .. }) if self.vfs.is_dir("/", path) => Ok(path),
+            Some(FdEntry::Path(d)) if matches!(d.object, PathObject::ProcDirectory { .. }) => {
+                Err(-ENOENT)
+            }
             Some(_) => Err(-20),
             None => Err(-EBADF),
         }

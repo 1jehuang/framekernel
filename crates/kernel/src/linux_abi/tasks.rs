@@ -326,6 +326,32 @@ fn seen_by_parent(pns: Option<u64>, child: &ProcessContext) -> i64 {
     }
 }
 
+/// Only live direct children, addressed by the PID actually returned to the
+/// parent. Used exclusively for metadata-only proc namespace directory opens.
+pub(super) fn direct_child_seen(cur: &ProcessContext, want: i64) -> Option<i64> {
+    let s = SCHED.lock();
+    s.parked
+        .values()
+        .find(|p| {
+            p.proc.task.parent == cur.pid && seen_by_parent(Some(cur.task.ns), &p.proc) == want
+        })
+        .map(|p| p.proc.pid)
+        .or_else(|| {
+            s.running
+                .iter()
+                .flatten()
+                .find(|&&(pid, parent, _, (ns, vpid))| {
+                    parent == cur.pid
+                        && (if ns != 0 && ns == cur.task.ns {
+                            vpid
+                        } else {
+                            pid
+                        }) == want
+                })
+                .map(|e| e.0)
+        })
+}
+
 /// `getppid()` (Linux `task_tgid_vnr(current->real_parent)`): the parent's
 /// pid as the caller sees it: its vpid inside the caller's thawed
 /// namespace, 0 for a parent outside that namespace, else its global pid.
