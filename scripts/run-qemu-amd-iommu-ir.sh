@@ -24,6 +24,5 @@ for attempt in 1 2 3; do
   echo "amd-iommu-ir: NVMe IRQ path unexercised (attempt $attempt), rebooting" >&2
 done
 [[ $rc -eq 0 ]] || exit "$rc"
-grep -qE 'NVMe irq_live=true polls=0 irq_cmds=[1-9][0-9]* irq_wakes=[0-9]+ device_irqs=[1-9]' "$LOG" ||
-  { echo "FAIL: no remapped NVMe MSI-X delivered" >&2; exit 1; }
+python3 "$ROOT/scripts/check-nvme-irq.py" "$LOG"
 echo "PASS: AMD-Vi interrupt remapping: remapped NVMe MSI-X live"

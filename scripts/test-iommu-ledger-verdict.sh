@@ -36,3 +36,10 @@ check 0 "$amd" 'PASS: AMD-Vi'
 BOOT_RC=1 check 1 "$amd" 'kernel boot rc=1'
 PATH="$d/bin:$PATH" check 1 "$amd" 'serial log not retained'
 echo 'PASS: synthetic VT-d ledger and Intel/AMD capture controls'
+irq='[rust-kernel] NVMe irq_live=true polls=0 irq_cmds=12 irq_wakes=0 device_irqs=10'
+printf '%s\r\n' "$irq" > "$d/irq"
+python3 scripts/check-nvme-irq.py "$d/irq"
+for bad in "$irq FAILED" "$irq"$'\n'"$irq" "diagnostic: $irq" "${irq%10}0"; do
+  printf '%s\n' "$bad" > "$d/irq"
+  if python3 scripts/check-nvme-irq.py "$d/irq"; then exit 1; fi
+done

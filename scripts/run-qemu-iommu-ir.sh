@@ -28,7 +28,6 @@ grep -q 'interrupt remapping on' "$LOG" || { echo "FAIL: IR not enabled" >&2; ex
 grep -q 'lacks interrupt remapping' "$LOG" && { echo "FAIL: unit reported no IR" >&2; exit 1; }
 grep -q 'invalidation queue error' "$LOG" && { echo "FAIL: QI error" >&2; exit 1; }
 [[ $rc -eq 0 ]] || { echo "FAIL: kernel suite rc=$rc" >&2; exit 1; }
-grep -qE 'NVMe irq_live=true polls=0 irq_cmds=[1-9][0-9]* irq_wakes=[0-9]+ device_irqs=[1-9]' "$LOG" ||
-  { echo "FAIL: no remapped NVMe MSI-X delivered" >&2; exit 1; }
+python3 "$ROOT/scripts/check-nvme-irq.py" "$LOG"
 python3 "$ROOT/scripts/check-dma-ledger.py" "$LOG"
 echo "PASS: VT-d interrupt remapping on (deny-by-default IRTEs, compat blocked), remapped NVMe MSI-X live, suite rc=0"
