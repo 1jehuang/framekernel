@@ -141,3 +141,13 @@ child exit. It failed specifically at `private backing page still held before
 reap`. Combined build/boot log SHA-256:
 `79f5d04076c4be626e1bac2248ea4eb5795b8370e9edd933d08bd98c3c76e55d`.
 Neither run tracked a recycled physical address or measured a byte refund.
+
+### Bounded allocator reissue check (local guest)
+
+The M32b exit fixture records the live private PageBuf's frame identity locally,
+without logging it or keeping the page alive. After exit and before wait4 it
+requests at most 16 zeroed PageBufs, retaining misses. A pass requires the
+allocator to issue that exact frame again. A net drop in allocated frames
+would be aggregate evidence only and cannot satisfy the check. A miss is
+inconclusive about leakage: an allocator may choose different free frames.
+This checks one guest fixture, not a global reuse bound or tenant byte refund.

@@ -265,12 +265,33 @@ pub(crate) fn check_exit_workspace_ownership() -> Result<(), &'static str> {
     if private_page.upgrade().is_none() || private_page.ptr_eq(&shared_page) {
         return Err("private backing page missing or shared before exit");
     }
+    // Capture identity without retaining a strong owner or reporting an address.
+    #[cfg(any(target_os = "uefi", target_os = "none"))]
+    let private_frame = private_page.upgrade().ok_or("private page lost")?.phys();
     table.exit_process(child, 17).map_err(|_| "exit child")?;
     if private.upgrade().is_some() {
         return Err("private file still held before reap");
     }
     if private_page.upgrade().is_some() {
         return Err("private backing page still held before reap");
+    }
+    #[cfg(any(target_os = "uefi", target_os = "none"))]
+    {
+        // Keep misses live so a first-fit allocator cannot hand back the same
+        // unrelated free frame on every attempt. Never scan to exhaustion.
+        let mut probes = Vec::with_capacity(16);
+        let mut reused = false;
+        for _ in 0..16 {
+            let probe = hal::pagebuf::PageBuf::new_zeroed().ok_or("exit probe allocation")?;
+            if probe.phys() == private_frame {
+                reused = true;
+                break;
+            }
+            probes.push(probe);
+        }
+        if !reused {
+            return Err("private frame not reissued within 16 probes before reap");
+        }
     }
     let (vfs, _) = table
         .get(parent)
