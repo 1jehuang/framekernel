@@ -14,6 +14,7 @@ for line in lines:
         if not match or len(rows) not in (2, 4) or len(rows) in trees:
             sys.exit('unexpected tree census')
         trees[len(rows)] = tuple(map(int, match.groups()))
+        events.append('tree')
     elif line.startswith('[retained]'):
         match = re.fullmatch(r'\[retained\] live=(\d+) frames=(\d+) witness=(\d+) tables=(\d+) cas=(\d+) heap_bytes=(\d+)', line)
         if not match:
@@ -28,7 +29,7 @@ for line in lines:
         events.append('rpc' + match[2])
     elif line == 'FOOTPRINT-PASS':
         events.append('pass')
-if events != ['0', 'rpc1', '0', '1', '0', 'rpc2', '1', '0', 'pass']:
+if events != ['0', 'rpc1', '0', 'tree', '1', '0', 'rpc2', 'tree', '1', '0', 'pass']:
     sys.exit(f'incomplete or out-of-order measurements: {events}')
 print('phase,handles,allocated_frames,witness,root_only_tables,cas_frames,heap_requested_bytes')
 for phase, row in zip(('controller', 'warm', 'retained', 'dropped', 'reaped_retained', 'reaped_dropped'), rows):
