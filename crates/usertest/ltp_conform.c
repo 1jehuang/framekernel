@@ -2250,13 +2250,20 @@ int main(int argc, char **argv) {
     if (argc > 1) {
         int fd = open(argv[1], O_RDONLY);
         size_t n = 0;
-        ssize_t r = 0;
-        if (fd >= 0) {
-            while (n < sizeof xfail - 1 && (r = read(fd, xfail + n, sizeof xfail - 1 - n)) > 0)
-                n += r;
-            close(fd);
+        if (fd < 0) { perror("open LTP xfail list"); return 2; }
+        while (n < sizeof xfail) {
+            ssize_t r = read(fd, xfail + n, sizeof xfail - n);
+            if (r < 0 && errno == EINTR) continue;
+            if (r < 0) { perror("read LTP xfail list"); close(fd); return 2; }
+            if (!r) break;
+            n += (size_t)r;
         }
-        printf("LTP xfail-list %s fd=%d bytes=%zu errno=%d\n", argv[1], fd, n, fd < 0 || r < 0 ? errno : 0);
+        close(fd);
+        if (n == sizeof xfail || memchr(xfail, '\0', n)) {
+            fprintf(stderr, "invalid LTP xfail list: oversized or contains NUL\n");
+            return 2;
+        }
+        printf("LTP xfail-list %s fd=%d bytes=%zu errno=0\n", argv[1], fd, n);
     }
     setvbuf(stdout, NULL, _IONBF, 0);
     umask(022);
