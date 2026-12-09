@@ -1,0 +1,60 @@
+"""Exercise the offline receipt checker independently of the boot runner."""
+import hashlib
+import io
+from pathlib import Path
+import runpy
+import tarfile
+import tempfile
+import unittest
+
+check = runpy.run_path(str(Path(__file__).with_name('check-xboot-receiver-bytes.py')))['check']
+
+
+class ReceiverBytes(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.run_dir = Path(tmp.name)
+        self.payload = b'sealed snapshot fixture'
+        self.digest = hashlib.sha256(self.payload).hexdigest()
+        for directory in ('store/objects', 'store/heads'):
+            (self.run_dir / directory).mkdir(parents=True)
+        for name in ('published.digest', 'store/heads/workspace'):
+            (self.run_dir / name).write_text(self.digest + '\n')
+        for name in ('export.img', 'store/objects/' + self.digest):
+            (self.run_dir / name).write_bytes(self.payload)
+        for boot in range(2, 6):
+            self.stage(boot, [self.payload])
+
+    def stage(self, boot, payloads):
+        with tarfile.open(self.run_dir / f'rootfs{boot}.tar', 'w') as archive:
+            for payload in payloads:
+                member = tarfile.TarInfo('xboot/in.img')
+                member.size = len(payload)
+                archive.addfile(member, io.BytesIO(payload))
+
+    def test_all_receivers(self):
+        self.assertEqual(check(self.run_dir), self.digest)
+        for boot in range(2, 6):
+            for payloads, reason in (([], 'missing'), ([b'substitute'], 'wrong'),
+                                     ([self.payload] * 2, 'ambiguous')):
+                with self.subTest(boot=boot, reason=reason):
+                    self.stage(boot, payloads)
+                    with self.assertRaisesRegex(ValueError, f'boot {boot}: {reason}'):
+                        check(self.run_dir)
+            self.stage(boot, [self.payload])
+
+    def test_publication_chain(self):
+        for name in ('published.digest', 'store/heads/workspace', 'export.img',
+                     'store/objects/' + self.digest):
+            with self.subTest(name=name):
+                path = self.run_dir / name
+                original = path.read_bytes()
+                path.write_bytes(b'0' * 64 + b'\n')
+                with self.assertRaises(ValueError):
+                    check(self.run_dir)
+                path.write_bytes(original)
+
+
+if __name__ == '__main__':
+    unittest.main()
