@@ -25,6 +25,7 @@ jobs:
         run: |
           bash scripts/test-qemu-guest-verdict.sh
           bash scripts/test-iommu-required-verdict.sh
+          bash scripts/test-iommu-ledger-verdict.sh
           bash scripts/test-qemu-cpu-args.sh
           bash scripts/test-stackguard-receipt.sh
           bash scripts/test-smp-run-dir.sh

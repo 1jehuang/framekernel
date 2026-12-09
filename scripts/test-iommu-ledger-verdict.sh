@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Exercise the production gate with synthetic serial, without claiming a boot.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT
+mkdir -p "$d/scripts" "$d/bin"
+cp scripts/run-qemu-iommu.sh "$d/scripts/"
+cat > "$d/scripts/run-qemu.sh" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' 'IOMMU: VT-d unit 0 at test translating' 'IOMMU: attached test to domain' 'IOMMU ok: VT-d blocked NVMe DMA to unmapped frame' "$ROWS"
+exit "${BOOT_RC:-0}"
+MOCK
+chmod +x "$d/scripts/run-qemu.sh"
+check() {
+  local rc=0
+  ROWS="$2" bash "$d/scripts/run-qemu-iommu.sh" > "$d/output" 2>&1 || rc=$?
+  if [[ $rc != "$1" ]] || ! grep -Fq "$3" "$d/output"; then cat "$d/output" >&2; return 1; fi
+}
+good='[verdict] dma_ledger=64/4096'
+check 0 "$good" '64/4096'
+check 0 '[verdict] dma_ledger=0/1' '0/1'
+for n in 65/4096 2/1; do check 1 "[verdict] dma_ledger=$n" 'excessive retained grants'; done
+for n in 0/0 01/4096 3/64junk; do check 1 "[verdict] dma_ledger=$n" 'malformed DMA ledger'; done
+for rows in '' "$good dma_ledger=1/4096" "$good"$'\n'"$good"; do check 1 "$rows" 'expected one verdict'; done
+BOOT_RC=1 check 1 "$good" 'kernel boot rc=1'
+printf '#!/bin/sh\n/usr/bin/tee "$@" || exit 1\nexit 1\n' > "$d/bin/tee"; chmod +x "$d/bin/tee"
+PATH="$d/bin:$PATH" check 1 "$good" 'serial log not retained'
+echo 'PASS: synthetic VT-d ledger and capture controls'

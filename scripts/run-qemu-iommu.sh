@@ -8,9 +8,10 @@ LOG="$ROOT/target/qemu-iommu-serial.log"
 mkdir -p "$ROOT/target"
 set +e
 IOMMU=1 "$ROOT/scripts/run-qemu.sh" | tee "$LOG"
-rc=${PIPESTATUS[0]}
+status=("${PIPESTATUS[@]}")
 set -e
-[[ $rc -eq 0 ]] || { echo "FAIL: kernel boot rc=$rc" >&2; exit 1; }
+[[ ${status[1]} == 0 ]] || { echo "FAIL: serial log not retained" >&2; exit 1; }
+[[ ${status[0]} == 0 ]] || { echo "FAIL: kernel boot rc=${status[0]}" >&2; exit 1; }
 grep -q 'IOMMU: VT-d unit 0 at .* translating' "$LOG" || { echo "FAIL: VT-d not enabled" >&2; exit 1; }
 grep -q 'IOMMU: attached .* to domain' "$LOG" || { echo "FAIL: no device attached to a DMA domain" >&2; exit 1; }
 grep -q 'IOMMU ok: VT-d blocked NVMe DMA to unmapped frame' "$LOG" || { echo "FAIL: unmapped DMA not blocked" >&2; exit 1; }
