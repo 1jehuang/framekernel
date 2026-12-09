@@ -423,16 +423,25 @@ impl CowVfs {
     /// Namespace path (`cwd` + `raw`) to backing path, via the mount table.
     /// `write` refuses read-only mounts (EROFS).
     fn xl(&self, cwd: &str, raw: &str, write: bool) -> Result<String, VfsError> {
-        self.xl_at(cwd, raw, write, true)
+        self.xg(cwd, raw, write).map(|(_, p)| p)
     }
-    /// `xl` that leaves a final symlink unfollowed when `follow` is false
-    /// (lstat, readlink, unlink, rename, O_NOFOLLOW, creating names).
-    fn xl_at(&self, cwd: &str, raw: &str, write: bool, follow: bool) -> Result<String, VfsError> {
+    fn path_locked(
+        st: &VfsState,
+        m: Option<&crate::mounts::MountTable>,
+        cwd: &str,
+        raw: &str,
+        write: bool,
+        follow: bool,
+    ) -> Result<String, VfsError> {
         if raw.starts_with(HANDLE_PREFIX) {
-            return self.inner.lock().resolve_handle(raw);
+            return st.resolve_handle(raw);
         }
-        let norm = self.canon(cwd, raw, follow)?;
-        self.translate(norm, write)
+        let ns = if Self::lexical(st.links, raw) {
+            VfsState::normalize_path(cwd, raw)?
+        } else {
+            Self::walk_locked(st, m, cwd, raw, follow)?
+        };
+        Self::translate_locked(st, m, ns, write)
     }
     /// `xl_at` plus the namespace lock, held from resolving to the caller's
     /// operation: an fd handle's current name is read in the same critical
@@ -450,8 +459,10 @@ impl CowVfs {
             let p = g.resolve_handle(raw)?;
             return Ok((g, p));
         }
-        let p = self.xl_at(cwd, raw, write, follow)?;
-        Ok((self.inner.lock(), p))
+        let mounts = self.mounts.as_ref().map(|m| m.lock());
+        let g = self.inner.lock();
+        let p = Self::path_locked(&g, mounts.as_deref(), cwd, raw, write, follow)?;
+        Ok((g, p))
     }
     fn xg(
         &self,
@@ -462,17 +473,21 @@ impl CowVfs {
         self.xg_at(cwd, raw, write, true)
     }
     /// Backing path of an already-canonical path or fd handle key.
-    fn backing(&self, norm: &str) -> Result<String, VfsError> {
-        if norm.starts_with(HANDLE_PREFIX) {
-            return self.inner.lock().resolve_handle(norm);
-        }
-        self.translate(norm.to_string(), false)
+    fn backing_guard(&self, norm: &str) -> Result<(SpinLockGuard<'_, VfsState>, String), VfsError> {
+        let mounts = self.mounts.as_ref().map(|m| m.lock());
+        let g = self.inner.lock();
+        let p = if norm.starts_with(HANDLE_PREFIX) {
+            g.resolve_handle(norm)?
+        } else {
+            Self::translate_locked(&g, mounts.as_deref(), norm.to_string(), false)?
+        };
+        Ok((g, p))
     }
     /// Open the regular file at canonical `norm` by identity (see
     /// `VfsState::opens`): the fd's handle key and its liveness token.
     pub fn open_handle(&self, norm: &str) -> Option<(String, Arc<OpenToken>)> {
-        let p = self.translate(norm.to_string(), false).ok()?;
-        self.inner.lock().open_handle(&p)
+        let (mut g, p) = self.backing_guard(norm).ok()?;
+        g.open_handle(&p)
     }
     /// Display name of fd handle `key`, and whether the file was deleted.
     pub fn handle_name(&self, key: &str) -> Option<(String, bool)> {
@@ -498,14 +513,14 @@ impl CowVfs {
         mode: u16,
         linkable: bool,
     ) -> Result<(String, Arc<OpenToken>), VfsError> {
-        let d = self.xl_at("/", dir, false, true)?;
-        self.inner.lock().tmpfile(&d, mode, linkable)
+        let (mut g, d) = self.xg("/", dir, false)?;
+        g.tmpfile(&d, mode, linkable)
     }
     /// Name handle `key`'s file at `new` (`cwd`-relative); see
     /// [`VfsState::link_handle`].
     pub fn link_handle(&self, key: &str, cwd: &str, new: &str) -> Result<(), VfsError> {
-        let n = self.xl_at(cwd, new, true, false)?;
-        self.inner.lock().link_handle(key, &n)
+        let (mut g, n) = self.xg_at(cwd, new, true, false)?;
+        g.link_handle(key, &n)
     }
     /// See [`VfsState::orphan_payload`].
     pub fn orphan_payload(&self, key: &str) -> Option<(FileRef, u16)> {
@@ -551,7 +566,7 @@ impl CowVfs {
             let backing;
             let b = match &mounts {
                 None => p,
-                Some(m) => match m.resolve(p) {
+                Some(m) => match st.resolve_mount(m, p) {
                     Ok(r) => {
                         backing = r.backing;
                         backing.as_str()
@@ -580,11 +595,16 @@ impl CowVfs {
         out.truncate(w.len);
         String::from_utf8(out).map_err(|_| VfsError::InvalidPath)
     }
-    fn translate(&self, norm: String, write: bool) -> Result<String, VfsError> {
-        let Some(m) = &self.mounts else {
+    fn translate_locked(
+        st: &VfsState,
+        mounts: Option<&crate::mounts::MountTable>,
+        norm: String,
+        write: bool,
+    ) -> Result<String, VfsError> {
+        let Some(m) = mounts else {
             return Ok(norm);
         };
-        let r = m.lock().resolve(&norm).map_err(|_| VfsError::NotFound)?;
+        let r = st.resolve_mount(m, &norm).map_err(|_| VfsError::NotFound)?;
         if write && r.flags & crate::mounts::MS_RDONLY != 0 {
             return Err(VfsError::ReadOnly);
         }
@@ -626,7 +646,10 @@ impl CowVfs {
                 kind: crate::mounts::Kind::Bind,
                 mount: 1,
             }),
-            Some(m) => m.lock().resolve(&norm),
+            Some(m) => {
+                let m = m.lock();
+                self.inner.lock().resolve_mount(&m, &norm)
+            }
         }
     }
     /// `/proc/self/mountinfo` for this namespace.
@@ -778,8 +801,8 @@ impl CowVfs {
                 .resolve_handle(norm)
                 .map_or_else(|_| path_ino(norm), |p| g.ino(&p));
         }
-        match self.backing(norm) {
-            Ok(p) => self.inner.lock().ino(&p),
+        match self.backing_guard(norm) {
+            Ok((g, p)) => g.ino(&p),
             Err(_) => path_ino(norm),
         }
     }
@@ -789,8 +812,8 @@ impl CowVfs {
             let g = self.inner.lock();
             return g.resolve_handle(norm).map_or(1, |p| g.nlink(&p));
         }
-        match self.backing(norm) {
-            Ok(p) => self.inner.lock().nlink(&p),
+        match self.backing_guard(norm) {
+            Ok((g, p)) => g.nlink(&p),
             Err(_) => 1,
         }
     }
@@ -798,8 +821,10 @@ impl CowVfs {
     /// either name are visible through both; `old` is not followed (Linux
     /// `link` without AT_SYMLINK_FOLLOW).
     pub fn link(&mut self, cwd: &str, old: &str, new: &str, follow: bool) -> Result<(), VfsError> {
-        let n = self.xl_at(cwd, new, true, false)?;
-        let (mut g, o) = self.xg_at(cwd, old, false, follow)?;
+        let mounts = self.mounts.as_ref().map(|m| m.lock());
+        let mut g = self.inner.lock();
+        let n = Self::path_locked(&g, mounts.as_deref(), cwd, new, true, false)?;
+        let o = Self::path_locked(&g, mounts.as_deref(), cwd, old, false, follow)?;
         g.link("/", &o, &n)
     }
     pub fn fork(&mut self) -> Self {
@@ -1034,8 +1059,9 @@ impl CowVfs {
             let (g, p) = self.xg(cwd, raw, false)?;
             return g.read_file("/", &p);
         }
-        let p = self.xl(cwd, raw, false)?;
+        let (g, p) = self.xg(cwd, raw, false)?;
         if let Some(f) = crate::userns::File::from_path(&p) {
+            drop(g);
             let text = match &self.userns {
                 None => crate::userns::render_initial(f),
                 Some(u) => u.lock().render(f),
@@ -1051,6 +1077,7 @@ impl CowVfs {
                 | "/proc/self/mounts"
                 | "/proc/mounts"
         ) {
+            drop(g);
             let text = if p.ends_with("mountinfo") {
                 self.mountinfo()
             } else {
@@ -1060,7 +1087,7 @@ impl CowVfs {
                 .map(Arc::new)
                 .ok_or(VfsError::QuotaExceeded);
         }
-        self.inner.lock().read_file("/", &p)
+        g.read_file("/", &p)
     }
     pub fn rmdir(&mut self, cwd: &str, raw: &str) -> Result<(), VfsError> {
         let (mut g, p) = self.xg_at(cwd, raw, true, false)?;
@@ -1103,8 +1130,8 @@ impl CowVfs {
         };
         let (mut a, mut b) = (canon(old)?, canon(new)?);
         if let Some(m) = &mounts {
-            let src = m.resolve(&a).map_err(|_| VfsError::NotFound)?;
-            let dst = m.resolve(&b).map_err(|_| VfsError::NotFound)?;
+            let src = st.resolve_mount(m, &a).map_err(|_| VfsError::NotFound)?;
+            let dst = st.resolve_mount(m, &b).map_err(|_| VfsError::NotFound)?;
             if src.mount != dst.mount {
                 return Err(VfsError::CrossDevice);
             }
@@ -1116,10 +1143,10 @@ impl CowVfs {
         commit(&mut st, &a, &b)
     }
     pub fn is_dir(&self, cwd: &str, raw: &str) -> bool {
-        let Ok(p) = self.xl(cwd, raw, false) else {
+        let Ok((g, p)) = self.xg(cwd, raw, false) else {
             return false;
         };
-        is_proc_ns_dir(&p) || self.inner.lock().is_dir("/", &p)
+        is_proc_ns_dir(&p) || g.is_dir("/", &p)
     }
     pub fn mksock(&mut self, cwd: &str, raw: &str, id: u64) -> Result<(), VfsError> {
         let (mut g, p) = self.xg_at(cwd, raw, true, false)?;
@@ -1142,7 +1169,9 @@ impl CowVfs {
         if raw.starts_with(HANDLE_PREFIX) || raw.ends_with('/') || raw.is_empty() {
             return None;
         }
-        let p = self.xl(cwd, raw, false).ok()?;
+        let mounts = self.mounts.as_ref().map(|m| m.lock());
+        let g = self.inner.lock();
+        let p = Self::path_locked(&g, mounts.as_deref(), cwd, raw, false, true).ok()?;
         if p.starts_with("/proc/")
             || p.starts_with("/sys/")
             || p.starts_with("/dev/")
@@ -1156,13 +1185,17 @@ impl CowVfs {
         // walked `p` only when links exist.
         let key = if self.has_links() {
             Some(
-                self.backing(&VfsState::normalize_path(cwd, raw).ok()?)
-                    .ok()?,
+                Self::translate_locked(
+                    &g,
+                    mounts.as_deref(),
+                    VfsState::normalize_path(cwd, raw).ok()?,
+                    false,
+                )
+                .ok()?,
             )
         } else {
             None
         };
-        let g = self.inner.lock();
         let (is_dir, is_sock, len, mode) = match g.lookup_entry(&p)? {
             OverlayEntry::File(d, m) => (false, false, d.len() as u64, 0o100000 | u32::from(*m)),
             OverlayEntry::Lazy(f, m) => (false, false, f.size, 0o100000 | u32::from(*m)),

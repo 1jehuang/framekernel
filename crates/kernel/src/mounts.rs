@@ -4,7 +4,12 @@
 //! the path (lexically, like `CowVfs::normalize_path`), then [`MountTable::resolve`]
 //! picks the covering mount (the last-mounted one on the longest
 //! component-prefix target) and rewrites the path to a *backing path* in
-//! the tenant's own `CowVfs`: `mount.source + rest`.
+//! the tenant's own `CowVfs`. For a directory bind the backing root is the
+//! current name of its directory incarnation, not its installation-time name.
+//! As on Linux, renaming a live source doesn't redirect the mounted view.
+//! Unlike Linux, detached backing directories aren't kept alive: rmdir or a
+//! rollback lacking that incarnation fails lookup rather than reopening a name.
+//! File binds are unsupported. Mount attachment targets remain namespace paths.
 //!
 //! Containment by construction:
 //! - every mount `target` and `source` is a [`NormPath`], whose Verus type
@@ -100,6 +105,8 @@ pub struct Mount {
     pub target: NormPath,
     /// Backing path in the tenant `CowVfs` (normalized by type).
     pub source: NormPath,
+    /// Persistent backing directory incarnation for installed bind views.
+    pub(crate) source_id: Option<u64>,
     pub kind: Kind,
     /// `MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC` subset.
     pub flags: u64,
@@ -213,6 +220,7 @@ impl MountTable {
                 parent: 1,
                 target: NormPath::root(),
                 source: NormPath::root(),
+                source_id: None,
                 kind: Kind::Bind,
                 flags: 0,
                 prop: Prop::Shared,
@@ -243,11 +251,23 @@ impl MountTable {
 
     /// Translate a normalized namespace path to its backing path.
     pub fn resolve(&self, path: &str) -> Result<Resolved, i64> {
+        self.resolve_with(path, |_| None)
+    }
+
+    pub(crate) fn resolve_with<'a>(
+        &self,
+        path: &str,
+        name: impl FnOnce(u64) -> Option<&'a str>,
+    ) -> Result<Resolved, i64> {
         if !is_normalized(path) {
             return Err(-EINVAL);
         }
         let m = &self.mounts[self.covering(path)];
-        let backing = join_under(&m.source, strip(path, &m.target));
+        let source = match m.source_id {
+            Some(id) => name(id).ok_or(-ENOENT)?,
+            None => &m.source,
+        };
+        let backing = join_under(source, strip(path, &m.target));
         // The private tmpfs store is reachable only through its own mount.
         if m.kind != Kind::Tmpfs && is_under(&backing, PRIVATE_ROOT) {
             return Err(-ENOENT);
@@ -280,6 +300,7 @@ impl MountTable {
             parent,
             target,
             source,
+            source_id: None,
             kind,
             flags: flags & MNT_FLAGS,
             prop: Prop::Private,
@@ -289,8 +310,31 @@ impl MountTable {
     }
 
     /// `mount(src, target, NULL, MS_BIND[|MS_REC], NULL)`.
+    #[cfg(test)]
     pub fn bind(&mut self, src: &str, target: &str, rec: bool) -> Result<(), i64> {
         let r = self.resolve(src)?;
+        self.install_bind(src, target, rec, r, None)
+    }
+
+    pub(crate) fn bind_resolved(
+        &mut self,
+        src: &str,
+        target: &str,
+        rec: bool,
+        r: Resolved,
+        id: u64,
+    ) -> Result<(), i64> {
+        self.install_bind(src, target, rec, r, Some(id))
+    }
+
+    fn install_bind(
+        &mut self,
+        src: &str,
+        target: &str,
+        rec: bool,
+        r: Resolved,
+        id: Option<u64>,
+    ) -> Result<(), i64> {
         let target_p = norm(String::from(target))?;
         let si = self.covering(src);
         if self.mounts[si].prop == Prop::Unbindable {
@@ -317,9 +361,11 @@ impl MountTable {
             kids.push((norm(join_under(target, strip(&m.target, src)))?, m));
         }
         let top = self.push(parent, target_p, source_p, kind, r.flags);
+        self.mounts.last_mut().unwrap().source_id = id;
         for (t, m) in kids {
             let id = self.push(top, t, m.source.clone(), m.kind, m.flags);
             if let Some(n) = self.mounts.iter_mut().find(|x| x.id == id) {
+                n.source_id = m.source_id;
                 n.locked = m.locked;
             }
         }

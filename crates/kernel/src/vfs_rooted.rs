@@ -123,7 +123,7 @@ impl CowVfs {
             path.push_str(component);
             if st.lookup_entry(&path).is_some()
                 || mounts.as_deref().is_some_and(|m| {
-                    !m.resolve(&path)
+                    !st.resolve_mount(m, &path)
                         .is_ok_and(|r| r.mount == pin.mount && r.backing == path)
                 })
             {
@@ -163,12 +163,21 @@ impl CowVfs {
                     .iter()
                     .find(|v| v.id == pin.mount)
                     .ok_or(VfsError::NotFound)?;
-                if !crate::mounts::is_under(name, &mount.source) {
+                let source = match mount.source_id {
+                    Some(id) => st
+                        .inos
+                        .dir_name
+                        .get(&id)
+                        .ok_or(VfsError::NotFound)?
+                        .as_str(),
+                    None => &mount.source,
+                };
+                if !crate::mounts::is_under(name, source) {
                     return Err(VfsError::NotFound);
                 }
-                let offset = crate::mount_path::strip_at(name.as_bytes(), mount.source.as_bytes());
+                let offset = crate::mount_path::strip_at(name.as_bytes(), source.as_bytes());
                 let ns = crate::mounts::join_under(&mount.target, &name[offset..]);
-                let resolved = m.resolve(&ns).map_err(|_| VfsError::NotFound)?;
+                let resolved = st.resolve_mount(m, &ns).map_err(|_| VfsError::NotFound)?;
                 if resolved.mount != pin.mount || resolved.backing != *name {
                     return Err(VfsError::NotFound);
                 }
@@ -192,7 +201,11 @@ impl CowVfs {
         let base = self.pin_base(&st, mounts.as_deref(), pin)?;
         let ns = Self::walk_locked(&st, mounts.as_deref(), &base, raw, follow)?;
         let b = match mounts.as_deref() {
-            Some(m) => m.resolve(&ns).map_err(|_| VfsError::NotFound)?.backing,
+            Some(m) => {
+                st.resolve_mount(m, &ns)
+                    .map_err(|_| VfsError::NotFound)?
+                    .backing
+            }
             None => ns.clone(),
         };
         self.pin_final(&mut st, mounts.as_deref(), ns, b)
@@ -211,7 +224,7 @@ impl CowVfs {
             let ns = Self::walk_locked(&st, mounts.as_deref(), &base, raw, false)?;
             match mounts.as_deref() {
                 Some(m) => {
-                    let r = m.resolve(&ns).map_err(|_| VfsError::NotFound)?;
+                    let r = st.resolve_mount(m, &ns).map_err(|_| VfsError::NotFound)?;
                     if r.flags & crate::mounts::MS_RDONLY != 0 {
                         return Err(VfsError::ReadOnly);
                     }
@@ -255,8 +268,8 @@ impl CowVfs {
         follow: bool,
     ) -> Result<Pinned, VfsError> {
         let backing = |p: &str| match &mounts {
-            Some(m) => m
-                .resolve(p)
+            Some(m) => st
+                .resolve_mount(m, p)
                 .map(|r| r.backing)
                 .map_err(|_| VfsError::NotFound),
             None => Ok(String::from(p)),
@@ -325,18 +338,13 @@ impl CowVfs {
         let mode = st.st_mode("/", &b)?;
         let pin = if mode & 0o170000 == 0o040000 {
             let ino = st.ino(&b);
-            let id = match st.inos.dir_id.get(&b) {
-                Some(&id) => id,
-                None => {
-                    let id = fresh_ino();
-                    let t = Arc::make_mut(&mut st.inos);
-                    t.dir_id.insert(b.clone(), id);
-                    t.dir_name.insert(id, b.clone());
-                    id
-                }
-            };
+            let id = st.directory_id(&b);
             let mount = match mounts {
-                Some(m) => m.resolve(&ns).map_err(|_| VfsError::NotFound)?.mount,
+                Some(m) => {
+                    st.resolve_mount(m, &ns)
+                        .map_err(|_| VfsError::NotFound)?
+                        .mount
+                }
                 None => 1,
             };
             Some(DirectoryPin {
