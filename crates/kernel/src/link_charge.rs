@@ -104,6 +104,23 @@ pub open spec fn apply(d: usize, s: Seq<usize>, op: Op) -> (usize, Seq<usize>) {
 
 } // verus!
 
+/// Replace one name's charge (zero for a fresh orphan). Reject inconsistent
+/// old accounting as well as an unrepresentable or over-limit result.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == if old <= used && used as int - old as int + new as int <= limit as int {
+        Some((used as int - old as int + new as int) as usize)
+    } else { None },
+))]
+pub fn replace_delta(used: usize, old: usize, new: usize, limit: usize) -> Option<usize> {
+    if old > used || new > limit || used - old > limit - new {
+        None
+    } else {
+        Some((used - old) + new)
+    }
+}
+
 /// `drop_name`: name with charge `c` goes away. `heir`: the surviving
 /// link's current charge, if any. Returns the new `delta_bytes` and the
 /// heir's new charge.

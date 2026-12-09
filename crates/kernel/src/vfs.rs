@@ -1891,11 +1891,13 @@ impl VfsState {
         linkable: bool,
     ) -> Result<(String, Arc<OpenToken>), VfsError> {
         self.sweep();
-        let delta = self
-            .delta_bytes
-            .checked_add(data.len())
-            .filter(|&n| n <= self.max_delta_bytes)
-            .ok_or(VfsError::QuotaExceeded)?;
+        let delta = crate::link_charge::replace_delta(
+            self.delta_bytes,
+            0,
+            data.len(),
+            self.max_delta_bytes,
+        )
+        .ok_or(VfsError::QuotaExceeded)?;
         let ino = fresh_ino();
         let key = format!("{ORPHAN_PREFIX}{ino}");
         self.admit_name(&key)?;
@@ -2214,9 +2216,7 @@ impl VfsState {
         self.after_orphan_refund(|s| {
             s.check_name_capacity(path)?;
             let old = s.charges.get(path).copied().unwrap_or(0);
-            (s.delta_bytes - old)
-                .checked_add(len)
-                .filter(|&n| n <= s.max_delta_bytes)
+            crate::link_charge::replace_delta(s.delta_bytes, old, len, s.max_delta_bytes)
                 .ok_or(VfsError::QuotaExceeded)
         })
     }

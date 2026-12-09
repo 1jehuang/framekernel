@@ -183,6 +183,8 @@ MUTANTS=(
   "crates/hal/verus/pagebuf_view.rs|crates/hal/src/pagebuf_view.rs|        Some(v) if v <= u64::MAX - PAGE => Some(v),|        Some(v) => Some(v),|PageBuf view wraps the address space"
   "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    if top - p > 4096 - slot {|    if false {|KPTI maps an entry stack page that misses the frame or slot block"
   "crates/hal/verus/kpti_plan.rs|crates/hal/src/kpti_plan.rs|    let p = low \& !OFF;|    let p = top \& !OFF;|KPTI entry stack page misses the interrupt frame below top"
+  "crates/kernel/verus/link_charge.rs|crates/kernel/src/link_charge.rs|used - old > limit - new|used - old >= limit - new|replacement rejects an exact fit"
+  "crates/kernel/verus/link_charge.rs|crates/kernel/src/link_charge.rs|Some((used - old) + new)|Some(new)|replacement drops charges belonging to other names"
   "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|used > max - n {|used > max {|charge accepts used + n beyond max (quota bypass)"
   "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|    if n > used {|    if n > used + 1 {|refund drives usage below zero"
   "crates/kernel/verus/quota_step.rs|crates/kernel/src/quota_step.rs|        Some(v) => Some((v, charged + n)),|        Some(v) => Some((v, charged)),|Txn rollback leaks the charge (tally misses n)"
