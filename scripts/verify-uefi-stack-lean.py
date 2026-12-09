@@ -5,6 +5,7 @@ The existing objdump CFG/PE checker identifies the unique straight-line site;
 we also decode its preceding RIP-relative LEAs directly from section bytes.
 """
 from pathlib import Path
+import os
 import re
 import runpy
 import subprocess
@@ -48,6 +49,7 @@ theorem linked : UefiStack.contract {code} {pc} {top} {entry} {size} :=
 #print axioms linked
 ''')
         return subprocess.run(['lean', '-DwarningAsError=true', witness], cwd=proof.parent,
+                              env=dict(os.environ, PATH=f"{Path.home()}/.elan/bin:{os.environ['PATH']}"),
                               text=True, capture_output=True)
     ok = verify(code, top)
     need(ok.returncode == 0, ok.stdout + ok.stderr)
