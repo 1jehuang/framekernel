@@ -61,20 +61,38 @@ pub fn visit_active_user_frames(mut visit: impl FnMut(u64, bool)) -> bool {
 
 /// Single-vCPU retained fixture only. Inspect selected backed leaves in the
 /// active root, never a caller-supplied physical address. No bytes escape.
-pub fn count_zero_leaves(mut select: impl FnMut(u64) -> bool) -> (usize, usize, bool) {
-    let (mut zero, mut nonzero) = (0, 0);
-    let complete = visit_active_user_frames(|frame, table| {
-        if !table && select(frame) {
-            #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-            {
-                use super::{walk::TableMemory, x86_64::ActiveTables};
-                if (0..512).all(|i| ActiveTables.read(frame, i) == 0) {
-                    zero += 1;
-                } else {
-                    nonzero += 1;
-                }
+pub fn count_zero_leaves(marks: &mut [u8], eligible: u8) -> (usize, usize, bool) {
+    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+    {
+        let (mut zero, mut nonzero) = (0, 0);
+        let complete = visit_active_user_frames(|frame, table| {
+            if table || eligible == 0 {
+                return;
             }
-        }
-    });
-    (zero, nonzero, complete)
+            let Some(mark) = marks.get_mut((frame >> 12) as usize) else {
+                return;
+            };
+            if *mark != eligible {
+                return;
+            }
+            *mark = 0; // Consume each selected physical identity once.
+            let clear = (0..512).all(|i| {
+                // SAFETY: frame is a backed, aligned user RAM leaf of the active
+                // root. The fixture has one stopped user CPU, holds the snapshot
+                // and scheduler locks and invokes no caller code during the scan.
+                unsafe { crate::phys::ptr::<u64>(frame).add(i).read_volatile() == 0 }
+            });
+            if clear {
+                zero += 1;
+            } else {
+                nonzero += 1;
+            }
+        });
+        (zero, nonzero, complete)
+    }
+    #[cfg(not(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))))]
+    {
+        let _ = (marks, eligible);
+        (0, 0, false)
+    }
 }

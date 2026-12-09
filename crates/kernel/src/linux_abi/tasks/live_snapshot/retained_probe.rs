@@ -152,14 +152,7 @@ fn tree_sample(store: &Store) {
         for snap in table.entries.values() {
             for root in core::iter::once(snap.pml4).chain(snap.members.iter().map(|m| m.pml4)) {
                 paging::switch_pml4(root);
-                let (z, nz, ok) = paging::retained_tables::count_zero_leaves(|id| {
-                    let m = &mut marks[(id >> 12) as usize];
-                    if *m != DATA {
-                        return false;
-                    }
-                    *m = 0; // Count each eligible physical page once across all aliases.
-                    true
-                });
+                let (z, nz, ok) = paging::retained_tables::count_zero_leaves(&mut marks[..], DATA);
                 paging::switch_pml4(active);
                 walked &= ok;
                 zero += z;
