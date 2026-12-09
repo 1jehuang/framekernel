@@ -1400,6 +1400,47 @@ static long recv_fd(int s, void *buf, size_t n, int *fd, int *flags, int rflags,
     return r < 0 ? -errno : r;
 }
 
+static int append_writer(int fd, unsigned writer) {
+    for (unsigned i = 0; i < 64; ++i) {
+        unsigned char record[4] = {writer, i, 0x72, 0x6b};
+        if (write(fd, record, sizeof(record)) != sizeof(record)) return 1;
+    }
+    return 0;
+}
+
+static int append_visibility_accept(void) {
+    char path[] = "/tmp/rk-append-XXXXXX";
+    int reader = mkstemp(path), gate[2];
+    CHECK(reader >= 0 && pipe(gate) == 0);
+    int f = open(path, O_WRONLY | O_APPEND);
+    CHECK(f >= 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        close(gate[1]); close(f);
+        int g = open(path, O_WRONLY | O_APPEND);
+        char token;
+        if (g < 0 || read(gate[0], &token, 1) != 1) _exit(2);
+        _exit(append_writer(g, 1));
+    }
+    close(gate[0]);
+    CHECK(write(gate[1], "x", 1) == 1 && append_writer(f, 0) == 0);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    unsigned char seen[2][64] = {{0}}, bytes[512];
+    CHECK(pread(reader, bytes, sizeof(bytes), 0) == sizeof(bytes));
+    for (unsigned i = 0; i < sizeof(bytes); i += 4) {
+        unsigned w = bytes[i], n = bytes[i+1];
+        CHECK(w < 2 && n < 64 && bytes[i+2] == 0x72 && bytes[i+3] == 0x6b && !seen[w][n]++);
+    }
+    CHECK(lseek(f, 3, SEEK_SET) == 3 && pwrite(f, "!", 1, 0) == 1);
+    CHECK(lseek(f, 0, SEEK_CUR) == 3 && lseek(reader, 0, SEEK_END) == 513);
+    CHECK(pread(reader, bytes, 1, 512) == 1 && bytes[0] == '!');
+    CHECK(close(reader) == 0 && close(f) == 0 && close(gate[1]) == 0 && unlink(path) == 0);
+    puts("append visibility: 128 distinct records and positional cursor preserved");
+    return 0;
+}
+
 /* The pipes order operations. Neither writer closes or syncs its file. */
 static int preclose_visibility_accept(void) {
     char path[] = "/tmp/rk-preclose-XXXXXX", buf[8], token;
@@ -1948,6 +1989,8 @@ static int path_page_edge_accept(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--append-visibility"))
+        return append_visibility_accept();
     if (argc == 2 && !strcmp(argv[1], "--preclose-visibility"))
         return preclose_visibility_accept();
     RUN_SUBTEST(path_page_edge_accept());
@@ -2430,6 +2473,7 @@ int main(int argc, char **argv) {
     RUN_SUBTEST(snapshot_protnone_accept());
     RUN_SUBTEST(mmap_fresh_files_accept());
     RUN_SUBTEST(preclose_visibility_accept());
+    RUN_SUBTEST(append_visibility_accept());
     RUN_SUBTEST(msg_iov_accept());
     RUN_SUBTEST(splice_accept());
     RUN_SUBTEST(inet_accept());
