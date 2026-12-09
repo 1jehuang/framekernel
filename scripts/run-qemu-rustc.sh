@@ -74,7 +74,10 @@ if [[ -z "${JCODE_PREBUILT:-}" ]]; then
   mode_markers+=('scripted acceptance 30-cargo-vendor-test passed')
   guarded_builds+=(30-cargo-vendor-test)
 elif [[ -z "${JCODE_INPUT_STAGE:-}" ]]; then
-  mode_markers+=('scripted acceptance 61-jexec-diag passed')
+  mode_markers+=(
+    'jcode exec-worker: 16 outstanding reads matched their request IDs'
+    'scripted acceptance 61-jexec-diag passed'
+  )
   if [[ ${JCODE_SMOKE_DESCENDANTS:-0} == 1 ]]; then
     mode_markers+=(
       'scripted acceptance 59-hook-group passed'
@@ -98,6 +101,8 @@ for marker in "${mode_markers[@]}" \
   'scripted acceptance 42-realloc passed' \
   'scripted acceptance 44-timed-waits-linux passed' \
   'scripted acceptance 45-lld-wrap passed' \
+  'scripted acceptance 46-rooted-handle passed' \
+  'scripted acceptance 47-bwrap passed' \
   'scheduler acceptance: pingpong/hog/futex passed' \
   'K-d tickless idle: bsp_timer_irqs='; do
   if ! grep -Fq "$marker" "$SERIAL_LOG"; then
