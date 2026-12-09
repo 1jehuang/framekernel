@@ -1,0 +1,76 @@
+--- a/crates/kernel/src/lib.rs
++++ b/crates/kernel/src/lib.rs
+@@ -258,8 +258,8 @@
+         ],
+     )
+     .expect("load acceptance fixture");
+-    let mut process = linux_abi::ProcessContext::new_with_egress(pid, vfs, egress)
+-        .with_snapshot_principal(core::num::NonZeroU64::new(principal).expect("fixture principal"));
++    let mut process = linux_abi::ProcessContext::new_with_egress(pid, vfs, egress);
++    if !cfg!(feature="xboot-peer") { process = process.with_snapshot_principal(core::num::NonZeroU64::new(principal).unwrap()); }
+     process.cwd = String::from(cwd);
+     process.exe = String::from(path);
+     linux_abi::set_current_process(process);
+--- a/crates/usertest/snap_xboot.c
++++ b/crates/usertest/snap_xboot.c
+@@ -360,8 +360,10 @@
+     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
+     int sc = open("/proc/rk/snapshot", O_RDONLY);
+     CHECK(sc >= 0);
+-    int fd = open("/xboot/in.img", O_RDONLY);
+-    int r = fd >= 0 ? import_stage(sc, fd) : export_stage(sc);
++    int want = access("/xboot/unassigned", F_OK) == 0 ? EPERM : EFAULT;
++    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_IMPORT, 0UL)) == -want);
++    CHECK(raw_err(syscall(SYS_ioctl, sc, RK_EXPORT, 0UL)) == -want);
++    printf("snapshot probe expected=%d\n", want);
+     fflush(stdout);
+-    return r;
++    return 0;
+ }
+--- a/scripts/run-qemu-xboot.sh
++++ b/scripts/run-qemu-xboot.sh
+@@ -26,7 +26,7 @@
+   RUN=$(mktemp -d "$ROOT/target/xboot/run.XXXXXXXX")
+ fi
+ printf 'xboot: evidence directory: %s\n' "$RUN"
+-{ git rev-parse HEAD; git status --porcelain=v1; } > "$RUN/source-state.txt"
++printf '%s\n' 'a624c1b diagnostic fixture' > "$RUN/source-state.txt"
+ 
+ 
+ "$ROOT/scripts/build-usertests.sh" >/dev/null
+@@ -89,28 +89,12 @@
+ sha256sum "$ESP/EFI/BOOT/BOOTX64.EFI" "$STAGE/bin/snap_xboot" "$OVMF" "$VARS_TMPL" > "$RUN/input-sha256.txt"
+ qemu-system-x86_64 --version > "$RUN/qemu-version.txt"
+ boot 1 keyA
+-need 1 'snapshot host key: Firmware'; need 1 XBOOT-LOCAL-THAWED; need 1 XBOOT-END
+-python3 scripts/extract-xboot-image.py "$RUN/boot1.log" "$RUN/export.img"
+-python3 scripts/xboot_store.py publish "$RUN/store" workspace "$RUN/export.img" > "$RUN/published.digest"
+-python3 scripts/xboot_store.py read "$RUN/store" workspace "$STAGE/xboot/in.img"
+-want=$(stat -c %s "$STAGE/xboot/in.img")
+-
+-sha256sum < "$RUN/export.img" > "$RUN/export-image.sha256"
+-boot 2 keyA; need 2 'snapshot host key: Firmware'; need 2 XBOOT-TRUNCATED-UNPUBLISHED; need 2 XBOOT-THAWED
+-touch "$STAGE/xboot/expect_reject"
+-# Missing firmware keys also reject the image via the per-boot fallback.
+-# That must not count as a successful wrong-provisioned-key control.
+-boot 3 keyB; need 3 'snapshot host key: Firmware'; need 3 XBOOT-REJECTED
+-boot 4 keyRT; need 4 'snapshot host key: Rejected'; need 4 XBOOT-REJECTED
++need 1 'snapshot probe expected=14'
++cp "$RUN/boot1.log" "$RUN/assigned.log"
+ rustup run stable cargo build --release --features xboot-peer -p boot-uefi --target x86_64-unknown-uefi
+-mkdir "$RUN/receiver-images"
+-cp "$ESP/EFI/BOOT/BOOTX64.EFI" "$RUN/receiver-images/owner.efi"
+ cp target/x86_64-unknown-uefi/release/boot-uefi.efi "$ESP/EFI/BOOT/BOOTX64.EFI"
+-cp "$ESP/EFI/BOOT/BOOTX64.EFI" "$RUN/receiver-images/peer.efi"
+-(cd "$RUN/receiver-images" && sha256sum owner.efi peer.efi > SHA256SUMS)
+-if cmp -s "$RUN/receiver-images/owner.efi" "$RUN/receiver-images/peer.efi"; then
+-  echo 'xboot: distinct launch principals unexpectedly have identical fixture images' >&2
+-  exit 1
+-fi
+-boot 5 keyA; need 5 'snapshot host key: Firmware'; need 5 XBOOT-REJECTED
+-echo "xboot: PASS (image $want bytes)"
++touch "$STAGE/xboot/unassigned"
++boot 1 keyB
++need 1 'snapshot probe expected=1$\|snapshot probe expected=1[[:space:]]'
++cp "$RUN/boot1.log" "$RUN/unassigned.log"
++sha256sum "$RUN/assigned.log" "$RUN/unassigned.log"
