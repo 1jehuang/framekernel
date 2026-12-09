@@ -1042,7 +1042,9 @@ impl Ena {
                     }
                 }
             }
-            crate::pci::msix_unmask_function(&info.pci);
+            if !crate::pci::msix_unmask_function(&info.pci) {
+                return Err("ENA MSI-X function unmask refused");
+            }
         }
         let mut tx_bufs = core::array::from_fn(|_| PhysFrame::placeholder());
         let mut rx_bufs = core::array::from_fn(|_| PhysFrame::placeholder());

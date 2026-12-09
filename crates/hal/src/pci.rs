@@ -250,13 +250,11 @@ pub(crate) fn msix_unmask_function_with<C: ConfigSpace>(c: &mut C, d: &PciDevice
         return false;
     };
     let hdr = c.read(d.bus, d.dev, d.func, ptr);
-    c.write(
-        d.bus,
-        d.dev,
-        d.func,
-        ptr,
-        (hdr & !(0x4000 << 16)) | (0x8000 << 16),
-    );
+    // Unmask must not implicitly enable a disabled or changed capability.
+    if hdr & 0xff != 0x11 || hdr & (1 << 31) == 0 {
+        return false;
+    }
+    c.write(d.bus, d.dev, d.func, ptr, hdr & !(1 << 30));
     true
 }
 
@@ -744,6 +742,17 @@ mod tests {
         c.0[(0x10 + 8) / 4] = 0; // unassigned BAR
         c.0[(0x10 + 12) / 4] = 0;
         assert_eq!(msix_table_with(&mut c, &d), None);
+    }
+
+    #[test]
+    fn unmask_does_not_enable_a_disabled_function() {
+        let mut c = Cfg([0; 64]);
+        c.0[1] = 0x0010_0006;
+        c.0[0x34 / 4] = 0x50;
+        c.0[0x50 / 4] = 0x4000_0011;
+        let before = c.0;
+        assert!(!msix_unmask_function_with(&mut c, &PciDevice::EMPTY));
+        assert_eq!(before, c.0);
     }
 
     #[test]
