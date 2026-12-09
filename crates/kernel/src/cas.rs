@@ -185,15 +185,17 @@ impl SharedCasCache {
         label: Label,
     ) -> Option<(CasDigest, Arc<[u8]>)> {
         let (public, home) = probe(owner(label));
-        // A public copy of these exact bytes serves a private intern too.
+        let existing = self.blobs.get(&(digest, home)).map(|b| &b[..]);
+        // Lookup prefers home. Do not return a public handle if looking up
+        // that same digest would resolve to different private bytes.
         if home != public
+            && existing.is_none()
             && let Some(p) = self.blobs.get(&(digest, public))
             && crate::cas_admit::same_bytes(p, data)
         {
             self.hits += 1;
             return Some((digest, Arc::clone(p)));
         }
-        let existing = self.blobs.get(&(digest, home)).map(|b| &b[..]);
         // Only the interner's own pool decides `Full` (cas_acl::pool).
         let budget = self
             .pools
@@ -471,6 +473,8 @@ pub(crate) mod tests {
         // A public intern of x is shared but never replaces y for the
         // attacker; the attacker's blob stays private and unchanged.
         assert_eq!(&cas.intern_at(d, &x, Label::Public).unwrap().1[..], &x[..]);
+        assert!(cas.intern_at(d, &x, Label::Private(atk)).is_none());
+        assert_eq!(cas.collisions(), 3);
         assert_eq!(&cas.get(&d, Reader::Tenant(vic)).unwrap()[..], &x[..]);
         assert_eq!(&cas.get(&d, Reader::Tenant(atk)).unwrap()[..], &y[..]);
         assert_eq!(
