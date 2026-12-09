@@ -2329,13 +2329,21 @@ mod proofs {
     }
 
     /// @proves_module:ena
-    /// RX completions can only select an owned buffer slot after the driver's bounds check.
+    /// An admitted completion fits its slot, backing frame and caller's output.
     #[kani::proof]
     fn prove_ena_rx_buf_index_bounded() {
         let req_id: u16 = kani::any();
         let id = req_id as usize;
-        if id < ENA_RING_DEPTH {
+        let (first, last, owned, len, cap) = kani::any();
+        let accepted = slots::rx_accept(first, last, req_id, len, cap, owned);
+        let n = len as usize;
+        let expected = first && last && owned && id < ENA_RING_DEPTH
+            && n != 0 && n <= BUF_SIZE && n <= cap;
+        assert_eq!(accepted, expected.then_some(n));
+        if let Some(count) = accepted {
             assert!(id / BUFS_PER_FRAME < BUF_FRAMES);
+            assert!((id % BUFS_PER_FRAME) * BUF_SIZE + count <= 4096);
+            assert!(count <= cap);
         }
     }
 }
