@@ -14,7 +14,14 @@ from pathlib import Path
 p = Path('crates/hal/src/paging.rs'); s = p.read_text()
 a = '        crate::uaccess::selftest()?;'
 assert s.count(a) == 1
-p.write_text(s.replace(a, '''        let live = mm::shared_frame_stats();
+p.write_text(s.replace(a, '''        let neighbor_va = test_vaddr + PAGE_SIZE;
+        assert!(translate(neighbor_va).is_none());
+        let neighbor = mm::alloc_frame_charged().unwrap().into_shm().unwrap();
+        let neighbor_addr = neighbor.addr();
+        neighbor.write_page(0, &[0x94; 4096]).unwrap();
+        map_4k_shm(neighbor_va, &neighbor, PageFlags::KERNEL_RW).unwrap();
+        neighbor.release();
+        let live = mm::shared_frame_stats();
         let charge = mm::domain_stats(mm::current_domain()).0;
         let make_leaf = || {
             let owner = mm::alloc_frame_charged().unwrap().into_shm().unwrap();
@@ -93,6 +100,18 @@ p.write_text(s.replace(a, '''        let live = mm::shared_frame_stats();
         assert_ne!(after_flush.addr(), held_addr);
         mm::dealloc_frame(after_flush);
         crate::kprintln!("shared PTE timeout: retained frame still charged and not reissued after global flush");
+        assert_eq!(translate(neighbor_va), Some(neighbor_addr));
+        for i in 0..4096 {
+            // The adjacent PTE still owns a reference and is never unmapped during the check.
+            assert_eq!(unsafe { (neighbor_va as *const u8).add(i).read_volatile() }, 0x94);
+        }
+        let adjacent = unmap_4k_stale(neighbor_va).unwrap();
+        let adjacent_ack = flush_stale(adjacent.root());
+        assert!(adjacent_ack.acked());
+        let before_release = mm::shared_frame_stats();
+        let _ = retire_stale(adjacent, &adjacent_ack);
+        assert_eq!(mm::shared_frame_stats(), (before_release.0 - 1, before_release.1 + 1));
+        crate::kprintln!("shared PTE retirement: adjacent mapping preserved all 4096 bytes until its own retirement");
         crate::kprintln!("remote AP read live frame; missed shootdown retained frame and charge; full flush recovered");
         crate::kprintln!("shared PTE retirement: covered frame reused, later frame retained and charged");
 ''' + a))
@@ -129,5 +148,6 @@ grep -aF 'shared PTE retirement: all 4096 seeded bytes cleared on same-frame reu
 grep -aF 'shared PTE retirement: newer ACK for different root retained frame and charge' target/serial.log
 grep -aF 'shared PTE timeout: software walk absent before and after global flush' target/serial.log
 grep -aF 'shared PTE timeout: retained frame still charged and not reissued after global flush' target/serial.log
+grep -aF 'shared PTE retirement: adjacent mapping preserved all 4096 bytes until its own retirement' target/serial.log
 grep -aF 'remote AP read live frame; missed shootdown retained frame and charge; full flush recovered' target/serial.log
 grep -aF 'shared PTE retirement: covered frame reused, later frame retained and charged' target/serial.log
