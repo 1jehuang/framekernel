@@ -2258,6 +2258,17 @@ mod proofs {
     use super::*;
 
     /// @proves_module:ena
+    /// This checks the verdict, not the provenance of a device fault.
+    #[kani::proof]
+    fn prove_ena_stale_probe_verdict() {
+        let admitted: bool = kani::any();
+        let refused: bool = kani::any();
+        let faults: usize = kani::any();
+        let result = stale_probe_verdict(admitted, refused, faults).ok();
+        assert_eq!(result, (admitted && refused && faults != 0).then_some(faults));
+    }
+
+    /// @proves_module:ena
     /// TX reap over a hostile completion queue (production `own_set` /
     /// `own_take`): whatever `req_id`s the device writes, in-flight never
     /// underflows and each posted slot is reclaimed at most once.
