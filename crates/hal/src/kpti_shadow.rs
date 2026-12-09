@@ -84,13 +84,19 @@ pub(crate) fn fill_shadow_in<M: TableMemory>(m: &mut M, dst: u64, root: u64, tmp
     }
 }
 
+// The hardware page walker sets Accessed independently in each PML4. Copying
+// a clear A from the full root over a set A in the shadow can livelock: the
+// retry sets A again and faults on the same lower-level CoW/demand page.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) const PML4_ACCESSED: u64 = 1 << 5;
+
 /// Refresh at most one user-half slot. Never touch a kernel-half entry,
 /// including when a fault is reported at a canonical kernel address.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(changed =>
     requires shadow != 0 ==> old(m).allocated(shadow) && old(m).allocated(root),
     ensures
-        changed == (shadow != 0 && sidx(va, 0) < KERNEL_HALF_SLOT && old(m).entry(shadow, sidx(va, 0)) != old(m).entry(root, sidx(va, 0))),
+        changed == (shadow != 0 && sidx(va, 0) < KERNEL_HALF_SLOT && ((old(m).entry(shadow, sidx(va, 0)) ^ old(m).entry(root, sidx(va, 0))) & !PML4_ACCESSED) != 0),
         forall|t: u64, j: usize| #[trigger] final(m).entry(t,j) ==
             if changed && t == shadow && j == sidx(va, 0) { old(m).entry(root,j) } else { old(m).entry(t,j) },
         forall|t: u64| #[trigger] final(m).allocated(t) == old(m).allocated(t),
@@ -101,7 +107,7 @@ pub(crate) fn sync_user_in<M: TableMemory>(m: &mut M, root: u64, shadow: u64, va
         return false;
     }
     let want = m.read(root, i);
-    if m.read(shadow, i) == want {
+    if (m.read(shadow, i) ^ want) & !PML4_ACCESSED == 0 {
         return false;
     }
     m.write(shadow, i, want);

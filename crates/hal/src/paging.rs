@@ -3861,6 +3861,26 @@ mod tests {
     }
 
     #[test]
+    fn shadow_accessed_bit_is_not_a_fault_repair() {
+        use walk::TableMemory;
+        let mut m = Tables::default();
+        let root = m.alloc_table().unwrap();
+        let shadow = m.alloc_table().unwrap();
+        for want in [0x1234_5007u64, 0x1234_5027] {
+            m.write(root, 1, want);
+            for bit in 0..64 {
+                let seen = want ^ (1 << bit);
+                m.write(shadow, 1, seen);
+                // A-only divergence must fall through to the actual #PF
+                // handler without clearing A. No other bit is ignored.
+                let repaired = kpti_shadow::sync_user_in(&mut m, root, shadow, 1 << 39);
+                assert_eq!(repaired, bit != 5);
+                assert_eq!(m.read(shadow, 1), if repaired { want } else { seen });
+            }
+        }
+    }
+
+    #[test]
     fn shadow_copy_and_refresh_preserve_template_half() {
         use walk::TableMemory;
         let mut m = Tables::default();
