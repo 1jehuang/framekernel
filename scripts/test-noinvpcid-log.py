@@ -9,6 +9,14 @@ RESULT = b"[rust-kernel] pcid-recycle ok: 8 reissued PCIDs read only their new o
 
 
 class PcidReceipt(unittest.TestCase):
+    def test_panic_invalidates_even_a_completed_probe(self):
+        panic = b'[rust-kernel] PANIC: guest assertion failed\r\n'
+        for enabled in (False, True):
+            cap = CAP.replace(b'invpcid=0', b'invpcid=1') if enabled else CAP
+            for log in (panic + cap + RESULT, cap + panic + RESULT, cap + RESULT + panic):
+                with self.subTest(enabled=enabled, log=log):
+                    self.assertFalse(passed(log, invpcid=enabled))
+
     def test_native_and_fallback_receipts_are_not_interchangeable(self):
         native = CAP.replace(b'invpcid=0', b'invpcid=1')
         self.assertTrue(passed(native + RESULT, invpcid=True))

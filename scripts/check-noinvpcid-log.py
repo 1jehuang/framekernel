@@ -8,6 +8,8 @@ from pathlib import Path
 
 def passed(log, *, invpcid=False):
     lines = log.splitlines()
+    if any(line.startswith(b'[rust-kernel] PANIC:') for line in lines):
+        return False
     caps = [s for s in lines if s.startswith(b'[rust-kernel] PCID:')]
     probes = [s for s in lines if s.startswith(b'[rust-kernel] pcid-recycle')]
     if len(caps) != 1 or len(probes) != 1 or lines.index(caps[0]) >= lines.index(probes[0]):
