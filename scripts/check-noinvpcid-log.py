@@ -9,10 +9,10 @@ def passed(log):
     lines = log.splitlines()
     caps = [s for s in lines if s.startswith(b'[rust-kernel] PCID:')]
     probes = [s for s in lines if s.startswith(b'[rust-kernel] pcid-recycle')]
-    if len(caps) != 1 or len(probes) != 1:
+    if len(caps) != 1 or len(probes) != 1 or lines.index(caps[0]) >= lines.index(probes[0]):
         return False
     match = re.fullmatch(rb"\[rust-kernel\] pcid-recycle ok: ([1-9][0-9]?) reissued PCIDs read only their new owner's frame \(([1-9][0-9]?) tries\)", probes[0])
-    return bool(re.fullmatch(rb'\[rust-kernel\] PCID: on .*\(cpuid\.1:ecx\.pcid=1 invpcid=0 cr3\[11:0\]=0x[0-9a-f]+\)', caps[0]) and match and 0 < int(match[1]) <= min(8, int(match[2])) and int(match[2]) <= 64)
+    return bool(re.fullmatch(rb'\[rust-kernel\] PCID: on \(per-root NOFLUSH CR3 switches\) \(cpuid\.1:ecx\.pcid=1 invpcid=0 cr3\[11:0\]=0x[0-9a-f]+\)', caps[0]) and match and 0 < int(match[1]) <= min(8, int(match[2])) and int(match[2]) <= 64)
 
 
 if __name__ == '__main__' and not passed(Path(sys.argv[1]).read_bytes()):

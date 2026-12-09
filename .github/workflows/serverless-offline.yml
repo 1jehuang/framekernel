@@ -18,6 +18,10 @@ jobs:
           python3 scripts/test-worker-artifacts.py
           python3 scripts/test-ltp-result.py
           python3 scripts/verify-serverless-evidence.py
+      - name: Guest verdict and PCID fallback evidence controls
+        run: |
+          bash scripts/test-qemu-guest-verdict.sh
+          python3 scripts/test-noinvpcid-log.py
       - name: Trusted assembly source contracts and negative controls
         run: python3 scripts/verify-asm-contracts.py --selftest
       - name: PID authority and process-group namespace controls

@@ -1,0 +1,31 @@
+"""Offline fixtures for the guest PCID fallback receipt. No KVM required."""
+import runpy
+import unittest
+from pathlib import Path
+
+passed = runpy.run_path(str(Path(__file__).with_name('check-noinvpcid-log.py')))['passed']
+CAP = b'[rust-kernel] PCID: on (per-root NOFLUSH CR3 switches) (cpuid.1:ecx.pcid=1 invpcid=0 cr3[11:0]=0x0)\r\n'
+RESULT = b"[rust-kernel] pcid-recycle ok: 8 reissued PCIDs read only their new owner's frame (8 tries)\r\n"
+
+
+class PcidReceipt(unittest.TestCase):
+    def test_configuration_and_order(self):
+        self.assertTrue(passed(CAP + b'other diagnostic\r\n' + RESULT))
+        for bad in (CAP, RESULT, RESULT + CAP, CAP * 2 + RESULT, CAP + RESULT * 2,
+                    CAP.replace(b'invpcid=0', b'invpcid=1') + RESULT,
+                    CAP.replace(b'NOFLUSH', b'unknown') + RESULT,
+                    CAP + RESULT.replace(b'ok:', b'skipped:')):
+            with self.subTest(bad=bad):
+                self.assertFalse(passed(bad))
+
+    def test_probe_bounds(self):
+        for reused in (0, 1, 7, 8, 9, 64):
+            for tries in (0, 1, 7, 8, 63, 64, 65):
+                with self.subTest(reused=reused, tries=tries):
+                    line = RESULT.replace(b'8 reissued', f'{reused} reissued'.encode())
+                    line = line.replace(b'8 tries', f'{tries} tries'.encode())
+                    self.assertEqual(passed(CAP + line), 1 <= reused <= min(8, tries) and tries <= 64)
+
+
+if __name__ == '__main__':
+    unittest.main()
