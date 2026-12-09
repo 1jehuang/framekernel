@@ -1609,27 +1609,21 @@ impl ProcessContext {
         if flags & O_TMPFILE_BIT != 0 {
             return self.open_tmpfile(path, flags, mode);
         }
-        let norm = if self.vfs.has_links() {
-            // Linux walk: links followed (the final one unless O_NOFOLLOW),
-            // `..` after a link relative to its target, contained in `/`.
-            let nofollow = flags & O_NOFOLLOW != 0;
-            let n = self
+        let nofollow = flags & O_NOFOLLOW != 0;
+        let norm = self
+            .vfs
+            .resolve_path(&self.cwd, path, !nofollow)
+            .map_err(|e| e.to_errno())?;
+        if nofollow
+            && flags & O_PATH == 0
+            && self.vfs.has_links()
+            && self
                 .vfs
-                .resolve_path(&self.cwd, path, !nofollow)
-                .map_err(|e| e.to_errno())?;
-            if nofollow
-                && flags & O_PATH == 0
-                && self
-                    .vfs
-                    .lst_mode("/", &n)
-                    .is_ok_and(|m| m & 0o170000 == 0o120000)
-            {
-                return Err(-40); // ELOOP
-            }
-            n
-        } else {
-            CowVfs::normalize_path(&self.cwd, path).map_err(|e| e.to_errno())?
-        };
+                .lst_mode("/", &norm)
+                .is_ok_and(|m| m & 0o170000 == 0o120000)
+        {
+            return Err(-40); // ELOOP
+        }
         let writable = (flags & 0x3) != 0;
         // O_CREAT|O_EXCL on any existing name (file or directory): EEXIST.
         if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL
@@ -2931,16 +2925,26 @@ impl ProcessContext {
     }
 
     fn sys_openat(&mut self, dirfd: i64, path_ptr: u64, flags: u64, mode: u64) -> i64 {
-        let raw = match self
-            .read_user_cstr(path_ptr)
-            .and_then(|r| self.at_path(dirfd, r))
-        {
+        let raw = match self.read_user_cstr(path_ptr) {
             Ok(s) => s,
             Err(e) => return e,
         };
-        self.open_path_mode(&raw, flags, mode as u16)
+        self.open_at_raw(dirfd, &raw, flags, mode as u16)
             .map(|fd| fd as i64)
             .unwrap_or_else(|e| e)
+    }
+
+    fn open_at_raw(&mut self, dirfd: i64, raw: &str, flags: u64, mode: u16) -> Result<usize, i64> {
+        if raw.starts_with('/') || dirfd as i32 == -100 {
+            return self.open_path_mode(raw, flags, mode);
+        }
+        let base = self.rename_base(dirfd, raw)?;
+        if raw.is_empty() {
+            return Err(-2); // ENOENT
+        }
+        // Keep the raw suffix: folding here can truncate or create a different
+        // file before the VFS has checked a missing or non-directory prefix.
+        self.open_path_mode(&alloc::format!("{base}/{raw}"), flags, mode)
     }
 
     /// chmod(2)/fchmodat(2)/fchmodat2(2). Every task is root (CAP_FOWNER),
@@ -9977,6 +9981,24 @@ mod tests {
         p.close_fd(fd).unwrap();
         assert_eq!(p.file_data("/", "/tmp/e").unwrap().len(), 0);
         assert_eq!(p.open_path("/tmp/missing", O_TRUNC), Err(-2));
+    }
+
+    #[test]
+    fn openat_parent_walk_cannot_truncate_a_cancelled_target() {
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        p.vfs.write_file("/", "/tmp/keep", b"intact").unwrap();
+        let dir = p.open_path("/tmp", O_DIRECTORY_FLAG).unwrap() as i64;
+        for (raw, errno) in [
+            ("missing/../keep", -2),
+            ("keep/../keep", -20),
+            ("keep/.", -20),
+            ("keep/", -20),
+        ] {
+            assert_eq!(p.open_at_raw(dir, raw, O_TRUNC, 0), Err(errno));
+        }
+        assert_eq!(&*p.vfs.read_file("/", "/tmp/keep").unwrap(), b"intact");
+        let fd = p.open_at_raw(dir, "./keep", 0, 0).unwrap();
+        p.close_fd(fd).unwrap();
     }
 
     #[test]
