@@ -47,6 +47,8 @@ inject('    impl NvmeController {', '''
                     let retry = if irq { Self::init_irq(&dev) } else { Self::init(&dev) };
                     assert_eq!(retry.err(), Some("NVMe function owned or quarantined"));
                     assert_eq!((mm::frame_stats().0, crate::iommu::usage()), before);
+                    assert!(mm::is_dma_pinned(a), "retry released original probe pin");
+                    assert!(crate::iommu::granted(&dev, a), "retry removed original probe grant");
                 }
                 crate::kprintln!("NVMe outstanding probe: reset lost, same probe frame pinned and granted, retries refused");
             } else {
