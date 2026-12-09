@@ -201,6 +201,18 @@ pub fn efi_desc_offset(
     Some(off)
 }
 
+/// A conventional-memory type alone is insufficient: never donate a
+/// runtime-tagged descriptor to the allocator, even on inconsistent input.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == (ty == 7 && attributes & 0x8000_0000_0000_0000u64 == 0),
+))]
+pub const fn efi_conventional_nonruntime(ty: u32, attributes: u64) -> bool {
+    const EFI_CONVENTIONAL_MEMORY: u32 = 7;
+    const EFI_MEMORY_RUNTIME: u64 = 0x8000_0000_0000_0000;
+    ty == EFI_CONVENTIONAL_MEMORY && attributes & EFI_MEMORY_RUNTIME == 0
+}
+
 /// The usable RAM range a UEFI descriptor contributes: only
 /// `EfiConventionalMemory` with at least one page, a 4 KiB-aligned start
 /// and an end that does not pass `u64::MAX`. Verus: `Some((s, l))` implies
@@ -551,6 +563,9 @@ mod mem_quota_tests {
 
     #[test]
     fn efi_map_plan_rejects_bad_firmware_values() {
+        assert!(efi_conventional_nonruntime(7, 8)); // ordinary write-back RAM
+        assert!(!efi_conventional_nonruntime(7, (1 << 63) | 8));
+        assert!(!efi_conventional_nonruntime(6, 8));
         assert_eq!(efi_map_count(96, 96, 48, 40), Some(2));
         for (bytes, capacity, stride) in [
             (0, 96, 48),
