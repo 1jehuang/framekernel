@@ -11,6 +11,9 @@ The following results narrow specific obligations. They are not all from the sam
 
 Immediate work, before closing the broader gates below:
 
+- **Real live-worker thaw is not yet passing.** In the `ee006ab` fixture the prebuilt worker answered read request 1. The controller then froze the tree, killed and reaped the original worker, and thawed it. The restored controller observed EOF instead of the reply to request 2. This tests pipes internal to the tree, not host transport reconnection. Run `scripts/run-qemu-live-worker.sh` with the compatible prebuilt worker and EFI; the ordered receipt checker in `89acbf2` rejects this partial run. Neither the snapshot timings nor a successful cold restore below substitutes for that reply.
+- **Cold recovery, separate workload:** clean `f07ca7e` passed `scripts/run-qemu-xboot.sh` on five local boots. The 948,362-byte sealed image had SHA-256 `sha256:53f02710867066996e4e8e77bd9f718c39864362347328a93e5cf349ea8b3d7b` at export, in the local store and in all four receiver archives. The authorized guest rejected a truncated image without publishing it, then thawed the intact image. The other three receivers rejected it with `-22` (wrong key, runtime-visible key, wrong principal). This was one machine with emulated storage, not a physical host-loss test.
+
 Candidate engineering thresholds, adversary capabilities, trusted assumptions and exclusion-signoff rules are in [the release contract](SERVERLESS-RELEASE-CONTRACT.md). No benchmark pass or operator approval is implied.
 
 - [ ] **Declare release scope:** Freeze the supported worker/ABI surface, adversaries, trusted components, residual hardware channels and numeric latency, footprint, concurrency and recovery thresholds. Record who accepts each exclusion and test thresholds on the release candidate, not retrospectively.
