@@ -504,7 +504,8 @@ pub fn send_nmi(cpu: usize) {
 /// Publishing before invalidation closes the gap in which a remote scan
 /// could skip this CPU after its sole enrollment flush.
 #[inline(always)]
-fn publish_then_flush(publish: impl FnOnce(), flush: impl FnOnce()) {
+fn publish_then_flush(extend_scan: impl FnOnce(), publish: impl FnOnce(), flush: impl FnOnce()) {
+    extend_scan();
     publish();
     flush();
 }
@@ -528,8 +529,10 @@ pub fn register_cpu(index: usize, base: u64) {
             e.store(index as u32 + 1, Ordering::Release);
         }
     }
-    NCPUS.fetch_max(index as u32 + 1, Ordering::AcqRel);
     publish_then_flush(
+        || {
+            NCPUS.fetch_max(index as u32 + 1, Ordering::AcqRel);
+        },
         || ONLINE[index].store(true, Ordering::SeqCst),
         || {
             #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
