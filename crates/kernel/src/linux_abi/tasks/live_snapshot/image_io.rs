@@ -379,6 +379,13 @@ impl<'a> Rd<'a> {
         self.i += 8;
         Some(u64::from_le_bytes(s.try_into().ok()?))
     }
+    /// Check the wire budget before allocating a counted table. Each row
+    /// occupies at least `row_bytes` bytes after the count word.
+    fn table_count(&mut self, max: usize, row_bytes: usize) -> Option<usize> {
+        let count = usize::try_from(self.u64()?).ok()?;
+        let budget = self.b.len().checked_sub(self.i)?.checked_div(row_bytes)?;
+        (count <= max && count <= budget).then_some(count)
+    }
     fn bytes(&mut self, max: usize) -> Option<&'a [u8]> {
         let n = self.u64()? as usize;
         if n > max {
@@ -1077,16 +1084,10 @@ fn shm_from_blob(
     img: &SnapImage,
 ) -> Option<(Vec<Vec<(u64, crate::cas::CasDigest)>>, Vec<ShmMap>)> {
     let mut r = Rd::new(b);
-    let nobj = r.u64()? as usize;
-    if nobj > MAX_SHM_MAPS {
-        return None;
-    }
+    let nobj = r.table_count(MAX_SHM_MAPS, 8)?;
     let mut objs = Vec::with_capacity(nobj);
     for _ in 0..nobj {
-        let n = r.u64()? as usize;
-        if n > crate::snapshot_image::MAX_PAGES {
-            return None;
-        }
+        let n = r.table_count(crate::snapshot_image::MAX_PAGES, 5 * 8)?;
         let mut pages: Vec<(u64, crate::cas::CasDigest)> = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
             let i = r.u64()?;
@@ -1101,8 +1102,8 @@ fn shm_from_blob(
         }
         objs.push(pages);
     }
-    let nmaps = r.u64()? as usize;
-    if nmaps == 0 || nmaps > MAX_SHM_MAPS {
+    let nmaps = r.table_count(MAX_SHM_MAPS, 7 * 8)?;
+    if nmaps == 0 {
         return None;
     }
     let mut maps = Vec::with_capacity(nmaps);
@@ -1643,6 +1644,22 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shm_table_count_checks_remaining_wire_before_reservation() {
+        for row in [8, 40, 56] {
+            let mut bytes = alloc::vec![0; 8 + 2 * row];
+            bytes[..8].copy_from_slice(&2u64.to_le_bytes());
+            assert_eq!(super::Rd::new(&bytes).table_count(2, row), Some(2));
+            assert_eq!(
+                super::Rd::new(&bytes[..bytes.len() - 1]).table_count(2, row),
+                None
+            );
+            assert_eq!(super::Rd::new(&bytes).table_count(1, row), None);
+            bytes[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert_eq!(super::Rd::new(&bytes).table_count(usize::MAX, row), None);
+        }
+    }
+
     use super::*;
 
     /// Hostile post-seal blobs: every per-blob parser of the import path
