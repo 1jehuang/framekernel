@@ -826,3 +826,31 @@ mod mem_quota_proofs {
         }
     }
 }
+
+#[cfg(kani)]
+mod region_table_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn full_boot_map_only_accounts_for_retained_bytes() {
+        let mut info = BootInfo::empty();
+        // Seed disjoint pages with a one-page gap. The Kani build uses four slots.
+        for i in 0..MAX_MEMORY_REGIONS {
+            info.push_usable_region((2 * i + 1) as u64 * PAGE_SIZE, PAGE_SIZE);
+        }
+        let n = MAX_MEMORY_REGIONS;
+        let end = 2 * n as u64 * PAGE_SIZE;
+        let start: u64 = kani::any();
+        let len: u64 = kani::any();
+        kani::assume(start.checked_add(len).is_some());
+        info.push_usable_region(start, len);
+        let retained = if start == end { len } else { 0 };
+        assert_eq!(info.usable_region_count, n);
+        assert_eq!(info.total_usable_bytes, n as u64 * PAGE_SIZE + retained);
+        for (i, r) in info.usable_regions().iter().enumerate() {
+            assert_eq!(r.start, (2 * i + 1) as u64 * PAGE_SIZE);
+            assert_eq!(r.len, PAGE_SIZE + if i == n - 1 { retained } else { 0 });
+        }
+    }
+}
