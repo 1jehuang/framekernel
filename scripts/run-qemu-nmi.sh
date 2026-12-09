@@ -15,13 +15,13 @@ line=$(grep -o 'P0.5 NMI totals: [0-9]* taken, [0-9]* in Ring 3' "$LOG" | tail -
 [[ -n "$line" ]] || { echo "FAIL: no NMI totals line" >&2; exit 1; }
 taken=$(sed -E 's/.*: ([0-9]+) taken.*/\1/' <<<"$line")
 user=$(sed -E 's/.*, ([0-9]+) in Ring 3/\1/' <<<"$line")
-(( taken > 100 && user > 0 )) || { echo "FAIL: $line" >&2; exit 1; }
+(( taken > 100 && user > 0 && user <= taken )) || { echo "FAIL: $line" >&2; exit 1; }
 grep -q 'P0.5 NMI IPI: taken on own IST2 by 1/1 APs' "$LOG" || { echo "FAIL: AP IST2" >&2; exit 1; }
 ham=$(grep -o 'P0.5 NMI hammer: .*' "$LOG" | tail -1)
 [[ "$ham" == *"status=0 "* ]] || { echo "FAIL: hammer: $ham" >&2; exit 1; }
 fin=$(grep -o 'P0.5 NMI paranoid GS: .*' "$LOG" | tail -1)
-[[ "$fin" == *"bad=0 none=0"* ]] || { echo "FAIL: GS not a valid kernel slot: $fin" >&2; exit 1; }
-[[ "$fin" =~ at_syscall_entry=([1-9][0-9]*) ]] || { echo "FAIL: no NMI hit syscall_entry before swapgs: $fin" >&2; exit 1; }
+fin=${fin%$'\r'}
+[[ "$fin" =~ ^P0\.5\ NMI\ paranoid\ GS:\ window=[0-9]+\ at_syscall_entry=[1-9][0-9]*\ bad=0\ none=0$ ]] || { echo "FAIL: invalid GS or syscall-entry NMI receipt: $fin" >&2; exit 1; }
 echo "$ham"
 echo "$fin"
 echo "PASS: $taken NMIs ($user in Ring 3) during the full suite, AP NMI on IST2, suite rc=0"

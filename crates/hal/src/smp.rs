@@ -221,6 +221,11 @@ mod imp {
             loop {
                 crate::boottime::delay_us(200);
                 crate::tlb::send_nmi(0);
+                // This CPU is also eligible for posted Ring 3 probe work.
+                // As in the normal idle loop, enter the hook with IF clear.
+                unsafe { asm!("cli", options(nostack)) };
+                crate::percpu::ap_idle_step();
+                unsafe { asm!("sti", options(nostack)) };
             }
         }
         loop {
