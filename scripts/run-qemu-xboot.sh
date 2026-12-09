@@ -119,4 +119,5 @@ if cmp -s "$RUN/receiver-images/owner.efi" "$RUN/receiver-images/peer.efi"; then
   exit 1
 fi
 boot 5 keyA; need 5 'snapshot host key: Firmware'; need 5 XBOOT-REJECTED
+python3 -B scripts/check-xboot-receiver-bytes.py "$RUN"
 echo "xboot: PASS (image $want bytes)"
