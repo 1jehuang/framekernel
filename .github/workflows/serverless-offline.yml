@@ -21,6 +21,7 @@ jobs:
       - name: Guest verdict and PCID fallback evidence controls
         run: |
           bash scripts/test-qemu-guest-verdict.sh
+          bash scripts/test-stackguard-receipt.sh
           bash scripts/test-smp-run-dir.sh
           python3 scripts/test-noinvpcid-log.py
       - name: Worker mode, serial provenance, and required lifecycle receipts
