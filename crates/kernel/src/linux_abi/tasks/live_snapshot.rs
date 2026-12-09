@@ -227,6 +227,26 @@ fn capture(p: &ProcessContext, pid: i64, inet_ns: inet_sys::InetNamespace) -> Pr
     c
 }
 
+/// A snapshot handle is not a delegation of the capabilities held at freeze.
+/// Apply both ceilings to every member before it can enter the run queue.
+fn capture_for_thaw(
+    src: &ProcessContext,
+    pid: i64,
+    ns: inet_sys::InetNamespace,
+    caller: &ProcessContext,
+) -> ProcessContext {
+    let mut child = capture(src, pid, ns);
+    let limit = caller.caps;
+    child.caps.eff &= limit.eff;
+    child.caps.prm &= limit.prm;
+    child.caps.inh &= limit.inh;
+    child.caps.amb &= limit.amb;
+    child.caps.bset &= limit.bset;
+    child.caps.keep &= limit.keep;
+    child.caps.no_new_privs |= limit.no_new_privs;
+    child
+}
+
 /// CoW clone of the user address space rooted at `pml4` (read while active).
 fn clone_space(pml4: u64, lagged_vvar: bool) -> Option<u64> {
     let active = paging::active_pml4();
@@ -522,7 +542,7 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     let inet_ns = inet_sys::new_namespace();
     for ((src, regs, parent), pml4) in srcs.zip(spaces) {
         let pid = take_id();
-        let mut child = capture(src, pid, inet_ns.clone());
+        let mut child = capture_for_thaw(src, pid, inet_ns.clone(), cur);
         // Proved to resume at the frozen CLOCK_MONOTONIC on every path
         // (clock::kani_proofs::prove_thaw_clock_resumes_exactly_and_never_goes_back).
         child.mono_lag = crate::clock::thaw_mono_lag(src.mono_lag, snap.frozen_mono_ns, thaw_now);
@@ -670,6 +690,46 @@ pub(in crate::linux_abi) fn drop_snapshot(id: u64, caller: i64) -> i64 {
 #[cfg(test)]
 mod thaw_tests {
     use super::*;
+
+    #[test]
+    fn thaw_intersects_frozen_and_current_authority() {
+        use crate::caps::Caps;
+        let mut src = ProcessContext::new(10, CowVfs::new(4096));
+        src.caps = Caps {
+            eff: 3,
+            prm: 3,
+            inh: 3,
+            bset: 3,
+            amb: 3,
+            keep: true,
+            no_new_privs: false,
+        };
+        let mut caller = ProcessContext::new(11, CowVfs::new(4096));
+        caller.caps = Caps {
+            eff: 6,
+            prm: 6,
+            inh: 6,
+            bset: 6,
+            amb: 6,
+            keep: false,
+            no_new_privs: true,
+        };
+        for (template, restorer) in [(&src, &caller), (&caller, &src)] {
+            let child = capture_for_thaw(template, 12, inet_sys::new_namespace(), restorer);
+            assert_eq!(
+                child.caps,
+                Caps {
+                    eff: 2,
+                    prm: 2,
+                    inh: 2,
+                    bset: 2,
+                    amb: 2,
+                    keep: false,
+                    no_new_privs: true
+                }
+            );
+        }
+    }
 
     #[test]
     fn inet_namespace_snapshot_and_rights_provenance() {
