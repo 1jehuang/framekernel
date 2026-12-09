@@ -311,74 +311,102 @@ impl SnapImage {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = Vec::with_capacity(64 + self.bodies.len() * (PAGE + 32));
-        w.extend_from_slice(if self.workspace.is_some() {
+        self.encode_bounded(usize::MAX, 0)
+            .expect("snapshot encoding allocation")
+    }
+
+    /// Preflight the actual wire traversal before allocating. Reserve room for
+    /// a caller-supplied trailer so sealing need not grow the body allocation.
+    pub(crate) fn encode_bounded(&self, limit: usize, trailer: usize) -> Option<Vec<u8>> {
+        let mut total = trailer;
+        self.emit(|chunk| {
+            total = total.checked_add(chunk.len()).filter(|n| *n <= limit)?;
+            Some(())
+        })?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(total).ok()?;
+        self.emit(|chunk| {
+            out.extend_from_slice(chunk);
+            Some(())
+        })?;
+        Some(out)
+    }
+
+    fn emit(&self, mut emit: impl FnMut(&[u8]) -> Option<()>) -> Option<()> {
+        fn word(emit: &mut impl FnMut(&[u8]) -> Option<()>, x: u64) -> Option<()> {
+            emit(&x.to_le_bytes())
+        }
+        fn bytes(emit: &mut impl FnMut(&[u8]) -> Option<()>, b: &[u8]) -> Option<()> {
+            word(emit, b.len() as u64)?;
+            emit(b)
+        }
+        emit(if self.workspace.is_some() {
             MAGIC_V4
         } else if self.v2_regs {
             MAGIC_V2
         } else {
             MAGIC
-        });
-        put(&mut w, self.mono_ns);
-        put(&mut w, self.bodies.len() as u64);
+        })?;
+        word(&mut emit, self.mono_ns)?;
+        word(&mut emit, self.bodies.len() as u64)?;
         for (d, data) in &self.bodies {
             for x in d.0 {
-                put(&mut w, x);
+                word(&mut emit, x)?;
             }
-            w.extend_from_slice(data);
+            emit(data)?;
         }
-        put(&mut w, self.files.len() as u64);
+        word(&mut emit, self.files.len() as u64)?;
         for (path, d) in &self.files {
-            put_bytes(&mut w, path.as_bytes());
+            bytes(&mut emit, path.as_bytes())?;
             for x in d.0 {
-                put(&mut w, x);
+                word(&mut emit, x)?;
             }
         }
-        put(&mut w, self.procs.len() as u64);
+        word(&mut emit, self.procs.len() as u64)?;
         for p in &self.procs {
-            put(&mut w, p.parent.map_or(u64::MAX, u64::from));
-            put(&mut w, p.vpid as u64);
-            put(&mut w, p.blobs.len() as u64);
+            word(&mut emit, p.parent.map_or(u64::MAX, u64::from))?;
+            word(&mut emit, p.vpid as u64)?;
+            word(&mut emit, p.blobs.len() as u64)?;
             for b in &p.blobs {
-                put_bytes(&mut w, b);
+                bytes(&mut emit, b)?;
             }
-            put(&mut w, p.vmas.len() as u64);
+            word(&mut emit, p.vmas.len() as u64)?;
             for v in &p.vmas {
-                put(&mut w, v.start);
-                put(&mut w, v.end);
-                put(&mut w, v.flags);
+                word(&mut emit, v.start)?;
+                word(&mut emit, v.end)?;
+                word(&mut emit, v.flags)?;
                 match &v.file {
-                    None => w.push(0),
+                    None => emit(&[0])?,
                     Some((path, off)) => {
-                        w.push(1);
-                        put_bytes(&mut w, path.as_bytes());
-                        put(&mut w, *off);
+                        emit(&[1])?;
+                        bytes(&mut emit, path.as_bytes())?;
+                        word(&mut emit, *off)?;
                     }
                 }
             }
-            put(&mut w, p.pages.len() as u64);
+            word(&mut emit, p.pages.len() as u64)?;
             for (va, body) in &p.pages {
-                put(&mut w, *va);
+                word(&mut emit, *va)?;
                 match body {
-                    PageBody::Zero => w.push(0),
+                    PageBody::Zero => emit(&[0])?,
                     PageBody::Data(d) => {
-                        w.push(1);
+                        emit(&[1])?;
                         for x in d.0 {
-                            put(&mut w, x);
+                            word(&mut emit, x)?;
                         }
                     }
                     PageBody::File { file, off } => {
-                        w.push(2);
-                        put(&mut w, u64::from(*file));
-                        put(&mut w, *off);
+                        emit(&[2])?;
+                        word(&mut emit, u64::from(*file))?;
+                        word(&mut emit, *off)?;
                     }
                 }
             }
         }
         if let Some(delta) = &self.workspace {
-            put_bytes(&mut w, delta);
+            bytes(&mut emit, delta)?;
         }
-        w
+        Some(())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ImageError> {
@@ -443,13 +471,9 @@ pub(crate) fn proc_table_fits(count: usize, remaining: usize) -> bool {
     count <= remaining / (5 * 8)
 }
 
+#[cfg(test)]
 fn put(w: &mut Vec<u8>, x: u64) {
     w.extend_from_slice(&x.to_le_bytes());
-}
-
-fn put_bytes(w: &mut Vec<u8>, b: &[u8]) {
-    put(w, b.len() as u64);
-    w.extend_from_slice(b);
 }
 
 /// Header of process record `i` (parent index < i, root only at 0).
@@ -658,6 +682,19 @@ mod tests {
             ));
         }
         img
+    }
+
+    #[test]
+    fn bounded_encode_accounts_for_workspace_and_seal_trailer() {
+        let mut img = sample();
+        img.workspace = Some(alloc::vec![19; 513]);
+        let wire = img.encode();
+        let total = wire.len() + 40;
+        assert!(img.encode_bounded(total - 1, 40).is_none());
+        assert!(img.encode_bounded(usize::MAX, usize::MAX).is_none());
+        let bounded = img.encode_bounded(total, 40).unwrap();
+        assert_eq!(bounded, wire);
+        assert!(bounded.capacity() >= total);
     }
 
     #[test]

@@ -1249,7 +1249,9 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     }
     drop(snaps);
     report_breakdown(&img);
-    let body = img.encode();
+    let body = img
+        .encode_bounded(MAX_IMAGE, 8 + snapshot_seal::TAG)
+        .ok_or(-ENOMEM)?;
     let (mut seal_k, tenant) = seal_key();
     let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE);
     // Wipe the stack copy of the sealing key.
