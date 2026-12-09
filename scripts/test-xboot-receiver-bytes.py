@@ -76,6 +76,27 @@ class ReceiverBytes(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'boot 3: noncanonical'):
                         check(self.run_dir)
 
+    def test_explicit_receiver_ancestor(self):
+        for name in ('xboot', './xboot', '/xboot//.'):
+            for kind in (tarfile.REGTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.DIRTYPE):
+                for ancestor_first in (True, False):
+                    with self.subTest(name=name, kind=kind, ancestor_first=ancestor_first):
+                        ancestor = tarfile.TarInfo(name)
+                        ancestor.type = kind
+                        if kind in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+                            ancestor.linkname = 'elsewhere'
+                        image = tarfile.TarInfo('xboot/in.img')
+                        image.size = len(self.payload)
+                        entries = [(ancestor, None), (image, io.BytesIO(self.payload))]
+                        with tarfile.open(self.run_dir / 'rootfs2.tar', 'w') as archive:
+                            for member, data in entries if ancestor_first else reversed(entries):
+                                archive.addfile(member, data)
+                        if kind == tarfile.DIRTYPE:
+                            self.assertEqual(check(self.run_dir), self.digest)
+                        else:
+                            with self.assertRaisesRegex(ValueError, 'boot 2: non-directory receiver ancestor'):
+                                check(self.run_dir)
+
     def test_publication_chain(self):
         for name in ('published.digest', 'store/heads/workspace', 'export.img',
                      'store/objects/' + self.digest):

@@ -30,6 +30,8 @@ def check(run):
                     # tarfs::join_path skips empty and dot components. Do not
                     # let an alternate spelling hide a second receiver entry.
                     parts = [p for p in member.name.split('/') if p not in ('', '.')]
+                    if parts == ['xboot'] and not member.isdir():
+                        raise ValueError(f'boot {boot}: non-directory receiver ancestor')
                     if parts == ['xboot', 'in.img']:
                         raise ValueError(f'boot {boot}: noncanonical receiver image path')
                     continue
