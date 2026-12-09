@@ -69,3 +69,28 @@ reported an eventfd registration with mask `0x80002001`, a nonzero counter,
 nonzero retained edge history and matching target identity immediately before
 refusal. The fixture therefore lies outside the quiescent subset even if the
 mask were widened. Neither pending state nor registrations were dropped.
+
+### Eventfd readiness history (`e81e008`)
+
+The unchanged pinned worker answered RPC id 1, froze, and was reaped. A clean
+local KVM run still returned `PORTABLE-EXPORT errno=22`, with no sealed bytes
+and no import. The strict host checker exited 1. The guest's `PORTABLE-PASS`
+means that its probe completed, not that recovery succeeded.
+
+```
+worker sha256 d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797
+EFI    sha256 8bbd3f25afbae10fb403949ec2b866fc503935a830c39b4da7299f1f56828d2d
+serial sha256 588e523653bbde17057969dcc46573aba0fe9c4308b0c464d8deb576f6693ebf
+```
+
+Host roundtrip tests exercise the worker's exact `0x80002001` eventfd mask
+with an initial pending edge, an already reported edge and a counter that has
+grown since the last report. They compare deliveries with the original and
+check drain/rearm. This is not a worker restore or a hardware result.
+
+A private type-only diagnostic build accepted the eventfd interest, then saw
+`FdEntry::Local` with the same mask `0x80002001` immediately before the
+unchanged non-eventfd refusal. This identifies the next blocker as a watched
+local socket, not its peer topology or whether it can be safely restored.
+Diagnostic EFI SHA-256: `51387031a430610626441f875029c5b7a338b6fdfe1d67a50431e9a7b4b1d31a`.
+Serial SHA-256: `84cc507a239b28e4c7c8205e39e45457ed0daf049e07d434611af3b514c6977c`.
