@@ -218,6 +218,27 @@ pub fn efi_page_span(start: u64, pages: u64) -> Option<(u64, u64)> {
     Some((lo, lo + (pages - 1)))
 }
 
+/// Does this non-runtime loader-code descriptor contain the entire target page?
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (
+    ty == 1 && attributes & 0x8000_0000_0000_0000u64 == 0
+    && target % 4096 == 0 && start % 4096 == 0 && pages > 0
+    && start as int / 4096 + pages as int - 1 <= u64::MAX as int / 4096
+    && start / 4096 <= target / 4096
+    && target as int / 4096 < start as int / 4096 + pages as int
+)))]
+pub fn efi_loader_owns_page(ty: u32, attributes: u64, start: u64, pages: u64, target: u64) -> bool {
+    let Some((lo, hi)) = efi_page_span(start, pages) else {
+        return false;
+    };
+    let page = target / 4096;
+    ty == 1
+        && attributes & 0x8000_0000_0000_0000u64 == 0
+        && target % 4096 == 0
+        && lo <= page
+        && page <= hi
+}
+
 /// `read` must observe one stable firmware map. Check *all* types, before
 /// filtering conventional RAM. Sorted, disjoint input needs one read per
 /// descriptor. An out-of-order start inside the prior high-water mark needs
@@ -266,8 +287,12 @@ fn check_spans<S: PageSpans>(count: usize, s: &S) -> bool {
         decreases count-i,
     ))]
     while i < count {
-        let Some((lo, hi)) = s.span(i) else { return false };
-        if lo > hi { return false; }
+        let Some((lo, hi)) = s.span(i) else {
+            return false;
+        };
+        if lo > hi {
+            return false;
+        }
         if lo <= highest {
             let mut j = 0;
             #[cfg_attr(verus_keep_ghost, verus_spec(invariant
@@ -276,7 +301,9 @@ fn check_spans<S: PageSpans>(count: usize, s: &S) -> bool {
                 decreases i-j,
             ))]
             while j < i {
-                let Some((a, b)) = s.span(j) else { return false };
+                let Some((a, b)) = s.span(j) else {
+                    return false;
+                };
                 if lo <= b && a <= hi {
                     return false;
                 }

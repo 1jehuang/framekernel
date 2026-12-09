@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|&& lo <= page|&& true|trampoline admitted below claimed loader range"
+  "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|&& page <= hi|&& true|trampoline admitted above claimed loader range"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|if lo <= highest {|if lo < highest {|firmware scan skips overlap on highest occupied page"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|if lo <= b \&\& a <= hi {|if lo < b \&\& a <= hi {|firmware fallback accepts shared endpoint page"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|pages - 1 > u64::MAX / 4096 - lo|pages - 1 > u64::MAX / 4096|firmware span extends past last physical page"

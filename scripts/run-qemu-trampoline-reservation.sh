@@ -6,7 +6,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/ap-reservation.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$root"
 git archive HEAD | tar -x -C "$tmp"
-for p in crates/hal/src/smp.rs crates/boot-uefi/src/uefi.rs; do cp "$p" "$tmp/$p"; done
+for p in crates/hal/src/{smp,boot}.rs crates/boot-uefi/src/uefi.rs; do cp "$p" "$tmp/$p"; done
 cd "$tmp"
 unset CARGO_TARGET_DIR
 export SMP=4 CARGO_NET_OFFLINE=true

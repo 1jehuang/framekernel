@@ -10,7 +10,6 @@ pub type EfiStatus = usize;
 const EFI_SUCCESS: EfiStatus = 0;
 const EFI_LOADER_CODE: u32 = 1;
 const EFI_ALLOCATE_ADDRESS: u32 = 2;
-const EFI_MEMORY_RUNTIME: u64 = 1 << 63;
 const EFI_VARIABLE_BOOTSERVICE_ACCESS: u32 = 0x2;
 const EFI_VARIABLE_RUNTIME_ACCESS: u32 = 0x4;
 
@@ -367,10 +366,13 @@ pub unsafe fn exit_boot_services_and_collect_info(
         // Disjointness and alignment were established above. A page offset
         // avoids wrapping an exclusive end at the top of physical memory.
         if !(0..count).filter_map(read_desc).any(|d| {
-            d.ty == EFI_LOADER_CODE
-                && d.attribute & EFI_MEMORY_RUNTIME == 0
-                && trampoline >= d.physical_start
-                && (trampoline - d.physical_start) / 4096 < d.number_of_pages
+            hal::boot::efi_loader_owns_page(
+                d.ty,
+                d.attribute,
+                d.physical_start,
+                d.number_of_pages,
+                trampoline,
+            )
         }) {
             return Err("final UEFI map does not confirm AP trampoline reservation");
         }
