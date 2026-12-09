@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # Shared serial output is workload evidence, not an authenticated channel.
 set -eu
+# A typo must not silently turn an intended strict release run into a smoke run.
+strict=${3-0}
+case "$strict" in
+  0|1) ;;
+  *) printf 'Invalid strict worker receipt mode: %s (expected 0 or 1)\n' "$strict" >&2; exit 2;;
+esac
 case ${2:?expected source or prebuilt} in
   source) id=61-jcode-exec;;
   prebuilt) id=61-jexec-diag;;
   *) exit 2;;
 esac
-awk -v id="$id" -v strict="${3:-0}" '
+awk -v id="$id" -v strict="$strict" '
   BEGIN {
     need["[rust-kernel] scripted acceptance " id " passed"]=1
     need["jcode exec-worker: 16 outstanding reads matched their request IDs"]=1

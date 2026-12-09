@@ -82,9 +82,9 @@ if [[ -n ${JCODE_INPUT_STAGE:-}${JCODE_PREBUILT:-} && -z ${CLANG_PROBE:-} ]] &&
   exit 1
 fi
 if [[ -n ${JCODE_INPUT_STAGE:-} ]]; then
-  bash "$ROOT/scripts/check-jexec-receipts.sh" "$SERIAL_LOG" source "${JCODE_SMOKE_DESCENDANTS:-0}"
+  bash "$ROOT/scripts/check-jexec-receipts.sh" "$SERIAL_LOG" source "${JCODE_SMOKE_DESCENDANTS-0}"
 elif [[ -n ${JCODE_PREBUILT:-} ]]; then
-  bash "$ROOT/scripts/check-jexec-receipts.sh" "$SERIAL_LOG" prebuilt "${JCODE_SMOKE_DESCENDANTS:-0}"
+  bash "$ROOT/scripts/check-jexec-receipts.sh" "$SERIAL_LOG" prebuilt "${JCODE_SMOKE_DESCENDANTS-0}"
 fi
 bash "$ROOT/scripts/check-sandbox-receipts.sh" "$SERIAL_LOG"
 for marker in "${mode_markers[@]}" \
