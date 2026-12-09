@@ -154,9 +154,28 @@ pub(crate) fn entry_hdr(blob: &[u8], off: usize) -> Result<EntryHdr, &'static st
     })
 }
 
-/// An index path must be absolute with no `..` component.
+/// An index path must be absolute, contain no NUL, and have no `..` component.
 pub(crate) fn index_path_ok(path: &str) -> bool {
-    path.starts_with('/') && !path.split('/').any(|c| c == "..")
+    index_path_bytes_ok(path.as_bytes())
+}
+
+fn index_path_bytes_ok(bytes: &[u8]) -> bool {
+    if bytes.first() != Some(&b'/') {
+        return false;
+    }
+    let mut start = 1;
+    for i in 1..bytes.len() {
+        if bytes[i] == 0 {
+            return false;
+        }
+        if bytes[i] == b'/' {
+            if &bytes[start..i] == b".." {
+                return false;
+            }
+            start = i + 1;
+        }
+    }
+    &bytes[start..] != b".."
 }
 
 /// `fetch` issues 4096-byte reads in 512-byte LBA units. Check the last
@@ -199,9 +218,14 @@ pub(crate) fn parse_entries(
         let path =
             core::str::from_utf8(&blob[e.path.clone()]).map_err(|_| "rk-index: path not UTF-8")?;
         if !index_path_ok(path) {
-            return Err("rk-index: path not absolute");
+            return Err("rk-index: invalid path");
         }
-        let path = String::from(path);
+        let mut owned = String::new();
+        owned
+            .try_reserve_exact(path.len())
+            .map_err(|_| "rk-index: OOM")?;
+        owned.push_str(path);
+        let path = owned;
         out.push(match e.kind {
             0 => {
                 let lba = file_start(tar_lba, e.rel, e.size)?;
@@ -541,6 +565,7 @@ mod tests {
         // A well-hashed blob with a hostile path or count is still refused.
         assert!(parse_index(&encode(&[(0, 0, "/../etc", 1, 1, [0; 32])]), 0).is_err());
         assert!(parse_index(&encode(&[(0, 0, "rel", 1, 1, [0; 32])]), 0).is_err());
+        assert!(parse_index(&encode(&[(0, 0, "/ok\0suffix", 1, 1, [0; 32])]), 0).is_err());
         assert!(parse_index(&encode(&[(9, 0, "/x", 1, 1, [0; 32])]), 0).is_err());
         let mut b = encode(&[(0, 0, "/x", 1, 1, [0; 32])]);
         b[8] = 2;
@@ -608,13 +633,12 @@ mod kani_entry_proofs {
     #[kani::unwind(6)]
     fn prove_rk_index_path_ok_rejects_relative_and_dotdot() {
         let b: [u8; 4] = kani::any();
-        if let Ok(p) = core::str::from_utf8(&b) {
-            if index_path_ok(p) {
-                assert!(b[0] == b'/');
-                // No `..` component at any position: "/../", "//..".
-                assert!(!(b[1] == b'.' && b[2] == b'.' && b[3] == b'/'));
-                assert!(!(b[1] == b'/' && b[2] == b'.' && b[3] == b'.'));
-            }
+        if index_path_bytes_ok(&b) {
+            assert!(b[0] == b'/');
+            assert!(b[1] != 0 && b[2] != 0 && b[3] != 0);
+            // No `..` component at any position: "/../", "//..".
+            assert!(!(b[1] == b'.' && b[2] == b'.' && b[3] == b'/'));
+            assert!(!(b[1] == b'/' && b[2] == b'.' && b[3] == b'.'));
         }
     }
 }
