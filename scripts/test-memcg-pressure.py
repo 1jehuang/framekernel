@@ -10,11 +10,17 @@ class PressureEvidence(unittest.TestCase):
     def setUp(self):
         self.rows = [f'[memcg-pressure] request={i} cpu=1 peer=2 victim=1 used={4096*i} end={4096*i} cycles=7 bound=8'
                      for i in (1, 2, 3)] + [
-            '[memcg] memory.max reached: OOM kill (SIGKILL)', 'MEMCG-LAUNCH-KILLED',
+            '[memcg] memory.max reached: OOM kill (SIGKILL)',
+            'MEMCG-LAUNCH-KILLED quota held after memory.max=max: child status 0x9',
             '[memcg-peer] PASS victim_tenant=5 domain=1 peer_tenant=6 domain=2 held_frames=1 unchanged_peer_kills=0']
 
     def test_complete(self):
         self.assertTrue(check(self.rows))
+
+    def test_reap_requires_sigkill(self):
+        for i, line in ((3, self.rows[3].replace('SIGKILL', 'SIGTERM')),
+                        (4, 'MEMCG-LAUNCH-KILLED'), (4, self.rows[4].replace('0x9', '0xf'))):
+            self.assertFalse(check(self.rows[:i] + [line] + self.rows[i+1:]))
 
     def test_weight_lifecycle(self):
         ap = '[memcg-weight] peer retained 800 at all three pressure samples'

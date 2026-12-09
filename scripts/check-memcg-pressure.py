@@ -39,11 +39,11 @@ def check(lines, require_weights=False):
                 return False
             weights.append(line)
         elif '[memcg] memory.max reached: OOM kill' in line:
-            if step != 3 or phase:
+            if step != 3 or phase or line != '[memcg] memory.max reached: OOM kill (SIGKILL)':
                 return False
             phase = 1
         elif 'MEMCG-LAUNCH-KILLED' in line:
-            if phase != 1:
+            if phase != 1 or line != 'MEMCG-LAUNCH-KILLED quota held after memory.max=max: child status 0x9':
                 return False
             phase = 2
         elif '[memcg-peer] PASS' in line:
