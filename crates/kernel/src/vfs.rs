@@ -2202,15 +2202,27 @@ impl VfsState {
         }
     }
 
-    /// Check that replacing `path` with `len` bytes stays within the delta quota.
-    pub fn check_write_quota(&self, cwd: &str, raw: &str, len: usize) -> Result<(), VfsError> {
-        let path = Self::normalize_path(cwd, raw)?;
-        self.admit_name(&path)?;
-        let old_charge = self.charges.get(&path).copied().unwrap_or(0);
-        match (self.delta_bytes - old_charge).checked_add(len) {
-            Some(n) if n <= self.max_delta_bytes => Ok(()),
-            _ => Err(VfsError::QuotaExceeded),
+    /// Settle deferred last-close refunds only on a would-be quota denial.
+    fn admitted_write_delta(&mut self, path: &str, len: usize) -> Result<usize, VfsError> {
+        let check = |s: &Self| {
+            s.admit_name(path)?;
+            let old = s.charges.get(path).copied().unwrap_or(0);
+            (s.delta_bytes - old)
+                .checked_add(len)
+                .filter(|&n| n <= s.max_delta_bytes)
+                .ok_or(VfsError::QuotaExceeded)
+        };
+        let result = check(self);
+        if result.is_err() && !self.open.orphans.is_empty() {
+            self.sweep();
+            return check(self);
         }
+        result
+    }
+
+    pub fn check_write_quota(&mut self, cwd: &str, raw: &str, len: usize) -> Result<(), VfsError> {
+        let path = Self::normalize_path(cwd, raw)?;
+        self.admitted_write_delta(&path, len).map(|_| ())
     }
 
     /// Write (create or replace) a file at `path`, enforcing `max_delta_bytes`.
@@ -2360,14 +2372,7 @@ impl VfsState {
         let mode = mode
             .or(old_mode)
             .unwrap_or_else(|| default_seed_mode(&data));
-        let old_charge = self.charges.get(&path).copied().unwrap_or(0);
-        let new_delta = (self.delta_bytes - old_charge)
-            .checked_add(data.len())
-            .ok_or(VfsError::QuotaExceeded)?;
-        if new_delta > self.max_delta_bytes {
-            return Err(VfsError::QuotaExceeded);
-        }
-        self.admit_name(&path)?;
+        let new_delta = self.admitted_write_delta(&path, data.len())?;
         self.charges.insert(path.clone(), data.len());
         self.delta_bytes = new_delta;
         self.put(path.clone(), OverlayEntry::File(data, mode));
@@ -4353,5 +4358,5 @@ mod portable;
 
 #[path = "vfs_rooted.rs"]
 mod rooted;
-pub use rooted::DirectoryPin;
 pub(crate) use rooted::DirectoryMutation;
+pub use rooted::DirectoryPin;
