@@ -90,6 +90,14 @@ fn join_path(prefix: &str, name: &str) -> Result<String, &'static str> {
     Ok(full)
 }
 
+fn ensure_dir(vfs: &mut CowVfs, path: &str) -> Result<(), &'static str> {
+    match vfs.mkdir("/", path) {
+        Ok(()) => Ok(()),
+        Err(crate::vfs::VfsError::AlreadyExists) if vfs.is_dir("/", path) => Ok(()),
+        Err(_) => Err("tar vfs mkdir failed"),
+    }
+}
+
 /// Mount a POSIX USTAR tar archive into `vfs`, returning the number of files/dirs loaded.
 pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
     let mut off = 0usize;
@@ -113,13 +121,13 @@ pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
         if !full.is_empty() {
             if typeflag == b'5' {
                 for (index, _) in full.match_indices('/').skip(1) {
-                    let _ = vfs.mkdir("/", &full[..index]);
+                    ensure_dir(vfs, &full[..index])?;
                 }
-                let _ = vfs.mkdir("/", &full);
+                ensure_dir(vfs, &full)?;
                 count += 1;
             } else if typeflag == 0 || typeflag == b'0' {
                 for (index, _) in full.match_indices('/').skip(1) {
-                    let _ = vfs.mkdir("/", &full[..index]);
+                    ensure_dir(vfs, &full[..index])?;
                 }
                 let mode = parse_octal(&hdr[100..108])? as u16 & 0o7777;
                 vfs.write_file_mode("/", &full, &tar[off..data_end], mode)
@@ -487,6 +495,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bytes, &[7; 513]);
+    }
+
+    #[test]
+    fn directory_receipt_requires_a_real_directory() {
+        let mut dir = build_ustar(&[("tmp/sub", b"")]);
+        dir[156] = b'5';
+        let mut vfs = CowVfs::new(16);
+        vfs.set_max_inodes(0);
+        assert_eq!(mount_tar(&mut vfs, &dir), Err("tar vfs mkdir failed"));
+        assert!(!vfs.is_dir("/tmp", "sub"));
+        vfs.set_max_inodes(2);
+        vfs.write_file("/tmp", "sub", b"old").unwrap();
+        assert_eq!(mount_tar(&mut vfs, &dir), Err("tar vfs mkdir failed"));
+        assert_eq!(&*vfs.read_file("/tmp", "sub").unwrap(), b"old");
+        vfs.unlink("/tmp", "sub").unwrap();
+        assert_eq!(mount_tar(&mut vfs, &dir), Ok(1));
+        assert_eq!(mount_tar(&mut vfs, &dir), Ok(1));
+        assert!(vfs.is_dir("/tmp", "sub"));
     }
 
     #[test]
