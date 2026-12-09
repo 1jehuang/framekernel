@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-markers=(46-proc-fd-display 46-proc-fd-display 46-proc-task-dirs 46-rooted-handle 47-bwrap)
+markers=(46-proc-fd-display 46-proc-task-dirs 46-rooted-handle 47-bwrap)
 check() { bash "$here/check-sandbox-receipts.sh" /dev/stdin; }
 printf '[rust-kernel] scripted acceptance %s passed\r\n' "${markers[@]}" | check
 for omit in "${markers[@]}"; do
