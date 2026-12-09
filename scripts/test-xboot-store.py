@@ -46,6 +46,18 @@ class Publication(unittest.TestCase):
         self.root = Path(temp.name) / 'store'
         self.old = store.publish(self.root, 'ws', b'old')
 
+    def test_would_block_is_not_snapshot_eof(self):
+        objects = self.root / 'objects'
+        before = set(objects.iterdir())
+        with io.BytesIO() as source:
+            with patch.object(source, 'read', side_effect=[b'prefix', None, b'suffix', b'']):
+                with self.assertRaises(BlockingIOError):
+                    store.publish_stream(self.root, 'ws', source, self.old)
+        self.assertEqual(set(objects.iterdir()), before)
+        self.assertEqual(store.read(self.root, 'ws'), b'old')
+        store.publish(self.root, 'ws', b'prefixsuffix', self.old)
+        self.assertEqual(store.read(self.root, 'ws'), b'prefixsuffix')
+
     def test_head_parser_reads_only_fixed_record_and_trailing_byte(self):
         head = self.root / 'heads/ws'
         record = (self.old + '\n').encode('ascii')

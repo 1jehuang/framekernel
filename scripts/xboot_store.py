@@ -76,7 +76,12 @@ CHUNK_SIZE = 1 << 20
 
 def stream_digest(source, staged=None):
     h = hashlib.sha256()
-    while chunk := source.read(CHUNK_SIZE):
+    while True:
+        chunk = source.read(CHUNK_SIZE)
+        if chunk is None:  # Raw nonblocking streams return None on would-block.
+            raise BlockingIOError('snapshot source not ready')
+        if not chunk:
+            break
         if staged is not None and staged.write(chunk) != len(chunk):
             raise OSError('short snapshot write')
         h.update(chunk)
