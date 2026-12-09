@@ -1117,10 +1117,7 @@ fn shm_from_blob(
         ];
         let [proc, start, end, prot, kind, x, file_off] = w;
         let pi = img.procs.get(proc as usize)?;
-        let inside = pi
-            .vmas
-            .iter()
-            .any(|v| ip::vma_inside(v.start, v.end, start, end));
+        let inside = crate::snapshot_image::contains_mapping(&pi.vmas, start, end);
         if !inside
             || !ip::shm_map_ok(
                 start,

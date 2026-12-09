@@ -66,6 +66,35 @@ pub(crate) fn file_span_fits(off: u64, len: u64) -> bool {
     off % PAGE as u64 == 0 && off.checked_add(len).is_some()
 }
 
+/// Look up a nonempty shared mapping after `validate_user` has established
+/// sorted, disjoint VMAs. Only the last VMA starting at or before `start`
+/// can contain the mapping, including when two VMAs are adjacent.
+pub(crate) fn contains_mapping(vmas: &[VmaRecord], start: u64, end: u64) -> bool {
+    let n = vmas.partition_point(|v| v.start <= start);
+    start < end && n != 0 && end <= vmas[n - 1].end
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn prove_shared_mapping_lookup() {
+    let vmas: [VmaRecord; 3] = core::array::from_fn(|_| VmaRecord {
+        start: kani::any(),
+        end: kani::any(),
+        flags: 0,
+        file: None,
+    });
+    let n: usize = kani::any();
+    kani::assume(n <= vmas.len());
+    let vs = &vmas[..n];
+    kani::assume(vs.iter().all(|v| v.start < v.end));
+    kani::assume(vs.windows(2).all(|p| p[0].end <= p[1].start));
+    let start: u64 = kani::any();
+    let end: u64 = kani::any();
+    let expected = start < end && vs.iter().any(|v| v.start <= start && end <= v.end);
+    assert_eq!(contains_mapping(vs, start, end), expected);
+}
+
 impl ProcImage {
     /// Re-validate every address-space field as untrusted user input:
     /// page-aligned, non-empty, sorted, non-overlapping VMAs inside
