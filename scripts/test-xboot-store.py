@@ -390,6 +390,25 @@ class Publication(unittest.TestCase):
             self.assertEqual(store.read(self.root, 'ws'), visible)
         store.publish(self.root, 'ws', b'new', self.old)
 
+    def test_visible_successor_retry_requires_head_sync(self):
+        sync = store.syncdir
+        def fail_heads(path):
+            if path == self.root / 'heads':
+                raise OSError('head sync unavailable')
+            sync(path)
+        with patch.object(store, 'syncdir', fail_heads):
+            with self.assertRaisesRegex(OSError, 'head sync unavailable'):
+                store.publish(self.root, 'ws', b'new', self.old)
+            self.assertEqual(store.read(self.root, 'ws'), b'new')
+            # The successor is visible, but neither a second rename nor a
+            # successful read substitutes for syncing its directory on retry.
+            with patch.object(store.os, 'replace', side_effect=AssertionError('redundant rename')):
+                with self.assertRaisesRegex(OSError, 'head sync unavailable'):
+                    store.publish(self.root, 'ws', b'new', self.old)
+        with patch.object(store.os, 'replace', side_effect=AssertionError('redundant rename')):
+            self.assertEqual(store.publish(self.root, 'ws', b'new', self.old),
+                             hashlib.sha256(b'new').hexdigest())
+
     def test_damage_fails_closed(self):
         (self.root / 'objects' / self.old).write_bytes(b'corrupt')
         with self.assertRaisesRegex(ValueError, 'digest mismatch'):
