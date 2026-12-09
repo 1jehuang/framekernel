@@ -2914,12 +2914,13 @@ impl ProcessContext {
         if raw.starts_with('/') || dirfd as i32 == -100 {
             return Ok(raw);
         }
-        if self.vfs.has_links() {
-            // No lexical `..` fold before the walk (`dirlink/../x`).
-            let base = self.rename_base(dirfd, &raw)?;
-            return Ok(alloc::format!("{base}/{raw}"));
+        let base = self.rename_base(dirfd, &raw)?;
+        if raw.is_empty() {
+            return Err(-2); // ENOENT, not the directory itself
         }
-        CowVfs::normalize_path(self.rename_base(dirfd, &raw)?, &raw).map_err(|e| e.to_errno())
+        // Anchor the suffix but leave component validation to the operation's
+        // VFS walk, including in namespaces that currently have no symlinks.
+        Ok(alloc::format!("{}/{raw}", base.trim_end_matches('/')))
     }
 
     fn sys_openat(&mut self, dirfd: i64, path_ptr: u64, flags: u64, mode: u64) -> i64 {
@@ -10024,6 +10025,32 @@ mod tests {
         assert_eq!(&*p.vfs.read_file("/", "/tmp/keep").unwrap(), b"intact");
         let fd = p.open_at_raw(dir, "./keep", 0, 0).unwrap();
         p.close_fd(fd).unwrap();
+    }
+
+    #[test]
+    fn dirfd_chmod_and_mkdir_keep_unchecked_components() {
+        let mut p = ProcessContext::new(10, CowVfs::new(1 << 20));
+        p.vfs.write_file("/tmp", "keep", b"data").unwrap();
+        let d = p.open_path("/tmp", O_DIRECTORY_FLAG).unwrap() as i64;
+        let root = p.open_path("/", O_DIRECTORY_FLAG).unwrap() as i64;
+        assert_eq!(
+            p.at_path(root, String::from("proc/self/exe")).unwrap(),
+            "/proc/self/exe"
+        );
+        let before = p.vfs.st_mode("/tmp", "keep").unwrap();
+        let path = p.at_path(d, String::from("absent/../keep")).unwrap();
+        assert_eq!(p.chmod_path(&path, 0), -2);
+        assert_eq!(p.vfs.st_mode("/tmp", "keep").unwrap(), before);
+        let path = p.at_path(d, String::from("keep/../new")).unwrap();
+        assert_eq!(
+            p.vfs.mkdir_mode("/", &path, 0o755).unwrap_err().to_errno(),
+            -20
+        );
+        assert!(!p.vfs.is_dir("/tmp", "new"));
+        assert_eq!(p.at_path(d, String::new()), Err(-2));
+        let path = p.at_path(d, String::from("./new")).unwrap();
+        p.vfs.mkdir_mode("/", &path, 0o755).unwrap();
+        assert!(p.vfs.is_dir("/tmp", "new"));
     }
 
     #[test]
