@@ -24,13 +24,15 @@ const EINVAL: i64 = 22;
 const ENODEV: i64 = 19;
 
 /// `openat2` resolve flags (linux/openat2.h).
+const ROOTED_NO_MAGIC: u64 = 0x10 | 0x02;
 const RESOLVE_CACHED: u64 = 0x20;
+const BWRAP_RESOLVE: u64 = 0x10 | 0x02; // IN_ROOT | NO_MAGICLINKS
 
 /// Until constraints are enforced during the same walk that opens the file,
 /// do not advertise support for them. Unknown/unsupported bits are EINVAL.
 fn admit_open_resolution(resolve: u64) -> Result<(), i64> {
     match resolve {
-        0 => Ok(()),
+        0 | ROOTED_NO_MAGIC => Ok(()),
         RESOLVE_CACHED => Err(-11), // EAGAIN: cannot guarantee a cache-only walk
         _ => Err(-EINVAL),
     }
@@ -151,6 +153,13 @@ impl ProcessContext {
         if let Err(e) = check_open_how(flags, mode) {
             return e;
         }
+        if resolve == BWRAP_RESOLVE {
+            return self
+                .read_user_cstr(path)
+                .and_then(|raw| self.open_rooted_path_fd(dirfd as i64, &raw, flags))
+                .map(|fd| fd as i64)
+                .unwrap_or_else(|e| e);
+        }
         if let Err(e) = admit_open_resolution(resolve) {
             return e;
         }
@@ -158,9 +167,43 @@ impl ProcessContext {
             Ok(r) => r,
             Err(e) => return e,
         };
-        self.open_at_raw(dirfd as i64, &raw, flags, mode as u16)
-            .map(|fd| fd as i64)
-            .unwrap_or_else(|e| e)
+        let result = if resolve == ROOTED_NO_MAGIC {
+            self.open_rooted_regular(dirfd as i64, &raw, flags)
+        } else {
+            self.open_at_raw(dirfd as i64, &raw, flags, mode as u16)
+        };
+        result.map(|fd| fd as i64).unwrap_or_else(|e| e)
+    }
+
+    /// A confined lookup must consume the pinned object from the same walk.
+    /// Until directory descriptors carry an identity, accept only the namespace
+    /// root as anchor. Never interpret an absolute path as ignoring dirfd.
+    fn open_rooted_regular(&mut self, dirfd: i64, raw: &str, flags: u64) -> Result<usize, i64> {
+        if flags & !(O_CLOEXEC | O_NOFOLLOW) != 0 {
+            return Err(-EINVAL);
+        }
+        let root = self.rename_base(dirfd, ".")?;
+        if root != "/" {
+            return Err(-EINVAL);
+        }
+        let (_, mode, handle) = self
+            .vfs
+            .open_rooted(root, raw, flags & O_NOFOLLOW == 0)
+            .map_err(|e| e.to_errno())?;
+        if mode & 0o170000 == 0o120000 {
+            return Err(-40); // ELOOP for a final symlink opened O_NOFOLLOW
+        }
+        let (path, token) = handle.ok_or(-EINVAL)?;
+        let offset = FileOff::new(0);
+        offset.hold(token);
+        offset.set_acc(flags);
+        let fd = self.alloc_fd(FdEntry::File {
+            path,
+            offset,
+            writable: false,
+        })?;
+        self.set_cloexec(fd, flags & O_CLOEXEC != 0);
+        Ok(fd)
     }
 
     /// `mount_setattr(dirfd, path, flags, attr, size)`: change per-mount
@@ -394,13 +437,47 @@ mod tests {
     fn openat2_never_admits_unenforced_resolution_constraints() {
         for resolve in 0..=127 {
             let expected = match resolve {
-                0 => Ok(()),
+                0 | ROOTED_NO_MAGIC => Ok(()),
                 32 => Err(-11),
                 _ => Err(-22),
             };
             assert_eq!(admit_open_resolution(resolve), expected);
         }
         assert_eq!(admit_open_resolution(1 << 63), Err(-22));
+    }
+
+    #[test]
+    fn rooted_absolute_names_do_not_ignore_bad_dirfds() {
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        assert_eq!(p.open_rooted_path_fd(12345, "/", O_PATH), Err(-EBADF));
+        let f = p.open_path("/tmp/file", O_CREAT | 1).unwrap() as i64;
+        assert_eq!(p.open_rooted_path_fd(f, "/", O_PATH), Err(-ENOTDIR));
+        assert_eq!(p.open_rooted_path_fd(AT_FDCWD, "", O_PATH), Err(-ENOENT));
+    }
+
+    #[test]
+    fn rooted_regular_fd_consumes_pinned_handle() {
+        let mut p = ProcessContext::new(10, CowVfs::new(1 << 20));
+        p.vfs.write_file("/", "/tmp/source", b"original").unwrap();
+        let root = p.open_path("/", O_DIRECTORY_FLAG).unwrap() as i64;
+        assert_eq!(p.open_rooted_regular(999, "/tmp/source", 0), Err(-EBADF));
+        assert_eq!(
+            p.open_rooted_regular(AT_FDCWD, "/tmp/source", 0),
+            Err(-EINVAL)
+        );
+        assert_eq!(
+            p.open_rooted_regular(root, "tmp/source", O_TRUNC),
+            Err(-EINVAL)
+        );
+        let fd = p
+            .open_rooted_regular(root, "../../tmp/source", O_CLOEXEC)
+            .unwrap();
+        assert!(p.fd_cloexec[fd]);
+        p.vfs.rename("/tmp", "source", "moved", false).unwrap();
+        p.vfs.write_file("/", "/tmp/source", b"new file").unwrap();
+        let mut bytes = [0; 8];
+        assert_eq!(p.read_fd(fd, &mut bytes), Ok(8));
+        assert_eq!(&bytes, b"original");
     }
 
     #[test]
