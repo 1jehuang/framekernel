@@ -1,0 +1,42 @@
+{
+  "schema": 2,
+  "revision": "4f51167d4dcf7c6c7ad7fde7f7e968e0a02fb488",
+  "artifact_root": "target/rooted-release-covered",
+  "artifacts": {
+    "revision": {
+      "bytes": 41,
+      "sha256": "0800bd5f20339bccbb31424adea4df0121a42d2790d40d17972c3b8690ad9778"
+    },
+    "run/esp/EFI/BOOT/BOOTX64.EFI": {
+      "bytes": 4827648,
+      "sha256": "0391734628ae895ea604a6627221870e8ff317f70100e510212472a28ea2fdbb"
+    },
+    "run/qemu-rustc.serial.log": {
+      "bytes": 386273,
+      "sha256": "411749e041e61b234dc107350c313e7711af61853d89d74ede39d9b668e59286"
+    },
+    "run/rustc-rootfs/workspace/j-target/debug/jcode": {
+      "bytes": 277949528,
+      "sha256": "d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797"
+    }
+  },
+  "serial_markers": [
+    "scripted acceptance 46-mount-ns passed",
+    "scripted acceptance 46-orphan-teardown passed",
+    "scripted acceptance 46-proc-fd-display passed",
+    "scripted acceptance 46-proc-task-dirs passed",
+    "scripted acceptance 46-rooted-handle passed",
+    "scripted acceptance 47-bwrap passed",
+    "scripted acceptance 59-hook-group passed",
+    "scripted acceptance 61-jexec-diag passed",
+    "scripted acceptance 62-jexec-peer passed",
+    "jcode exec-worker: 16 outstanding reads matched their request IDs",
+    "jcode exec-worker: cancelled hook descendant disappeared",
+    "jcode exec-worker: in-flight hook cancelled and reaped, follow-up ID matched",
+    "jcode exec-worker: overlapping peer hook completed after target group was reaped",
+    "jcode exec-worker: overlapping peer hook completed after timed-out group was reaped",
+    "jcode exec-worker smoke: PASS",
+    "M1+M2+M3a-i self-tests passed; exiting QEMU cleanly"
+  ],
+  "limitations": "Local QEMU guest with prebuilt worker. Hashes identify the retained bytes but do not authenticate the collector, attest the build, or establish AWS hardware acceptance."
+}

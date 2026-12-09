@@ -9,6 +9,37 @@ checker = runpy.run_path(str(Path(__file__).with_name('check-worker-artifacts.py
 
 
 class WorkerEvidence(unittest.TestCase):
+    def test_same_run_bundle(self):
+        revision = 'a' * 40
+        manifest = {'schema': 2, 'revision': revision, 'artifacts': {},
+                    'serial_markers': ['strict PASS']}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in checker['RUN_FILES']:
+                data = (revision + '\n').encode() if name == 'revision' else b'strict PASS'
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+                manifest['artifacts'][name] = {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+            check = lambda: checker['check'](root, manifest)
+            self.assertEqual(check(), 0)
+            for name in checker['RUN_FILES']:
+                path = root / name
+                data = path.read_bytes()
+                path.unlink()
+                self.assertEqual(check(), 2, name)
+                path.write_bytes(bytes(len(data)))
+                self.assertEqual(check(), 1, name)
+                path.write_bytes(data)
+            manifest['revision'] = 'b' * 40
+            self.assertEqual(check(), 1)
+            manifest['revision'] = revision
+            manifest['serial_markers'].append('missing verdict')
+            self.assertEqual(check(), 1)
+            manifest['serial_markers'].pop()
+            del manifest['artifacts']['revision']
+            self.assertEqual(check(), 1)
+
     def test_absent_verified_tampered_and_missing_marker(self):
         name = checker['SERIAL']
         data = b'worker pass\n'
