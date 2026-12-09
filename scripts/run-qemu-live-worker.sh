@@ -34,4 +34,4 @@ scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine 
   -drive format=raw,file=fat:rw:"$D/esp" -drive file="$D/nvme.img",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot || rc=$?
 [[ $rc == 33 ]] || { tail -40 "$D/serial.log"; exit 1; }
-grep -a "^LIVE-WORKER-PASS " "$D/serial.log"
+python3 scripts/check-live-worker-thaw.py "$D/serial.log"

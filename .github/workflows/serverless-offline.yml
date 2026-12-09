@@ -29,6 +29,7 @@ jobs:
         run: |
           bash scripts/test-jcode-job-serial.sh
           bash scripts/test-jexec-receipts.sh
+          python3 scripts/test-live-worker-thaw.py
           bash scripts/test-sandbox-receipts.sh
       - name: Worker release threshold checks (synthetic receipts only)
         run: |
