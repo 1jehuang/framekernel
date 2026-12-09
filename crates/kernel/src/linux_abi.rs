@@ -937,10 +937,6 @@ pub struct ProcessContext {
     thread_pending: u64,
     /// `alarm`/`ITIMER_REAL` (scheduler clock); survives exec, not fork.
     real_timer: crate::timedwait::RealTimer,
-    /// Write-back buffer for the one regular file being written: sequential
-    /// `write`/`pwrite64` append in amortized O(1) instead of re-copying the
-    /// whole file per call. Flushed into the VFS before any other syscall.
-    wbuf: Option<(String, FileData)>,
     /// Time-namespace style `CLOCK_MONOTONIC` lag (ns): the interval a
     /// thawed snapshot clone spent frozen, excluded from MONOTONIC but not
     /// from BOOTTIME/REALTIME (Linux suspend semantics). Inherited by fork
@@ -1554,7 +1550,6 @@ impl ProcessContext {
                 pgid: pid,
                 ..Default::default()
             },
-            wbuf: None,
             sigact: alloc::vec![crate::signal::SigAction::default(); 64].into_boxed_slice(),
             sig_blocked: 0,
             sig_pending: 0,
@@ -1887,50 +1882,17 @@ impl ProcessContext {
                     return Err(-EBADF);
                 }
                 let at = self.write_pos(&path, &offset);
-                let end = self.buffered_write(&path, at, src)?;
+                let end = self.write_file_range(&path, at, src)?;
                 offset.set(end);
                 Ok(src.len())
             }
         }
     }
 
-    /// Whether syscall `args` may observe VFS state that the pending write-back
-    /// buffer has not published yet. Conservative: only syscalls proven not to
-    /// touch the buffered file's VFS entry skip the flush.
-    fn syscall_observes_wbuf(&self, args: &SyscallArgs) -> bool {
-        const SYS_CLOSE: u64 = 3;
-        const SYS_GETPID: u64 = 39;
-        const SYS_CLOCK_GETTIME: u64 = 228;
-        let Some((wpath, _)) = self.wbuf.as_ref() else {
-            return false;
-        };
-        // A hard-linked buffered file is visible under its other names too.
-        let fd_is_other = |fd: u64| match self.fds.get(fd as usize) {
-            Some(Some(FdEntry::File { path, .. })) => path != wpath && self.vfs.nlink(wpath) == 1,
-            Some(Some(_)) => true,
-            _ => true,
-        };
-        match args.nr {
-            SYS_WRITE | SYS_PWRITE64 | SYS_WRITEV | SYS_LSEEK | SYS_CLOSE | SYS_RT_SIGPROCMASK
-            | SYS_MADVISE | SYS_GETPID | SYS_CLOCK_GETTIME | SYS_MUNMAP | SYS_BRK => false,
-            // Memory/thread/signal/time syscalls that never read file
-            // contents: mprotect, rt_sigaction, sched_yield, nanosleep,
-            // sigaltstack, gettid, futex, set_robust_list, getrandom.
-            10 | 13 | 24 | 35 | 131 | 186 | 202 | 273 | 318 => false,
-            SYS_READ | SYS_PREAD64 | SYS_READV => !fd_is_other(args.a1),
-            SYS_MMAP => args.a4 & MAP_ANONYMOUS == 0 && !fd_is_other(args.a5),
-            _ => true,
-        }
-    }
-
-    /// Read file contents as the process sees them, including bytes still
-    /// pending in the write-back buffer. Every in-kernel reader goes through
-    /// this so Linux read-after-write semantics hold on all paths, not only
-    /// those routed via `dispatch`'s flush-on-observe rule.
     /// statx/newfstatat fast path: one resolve + one VFS lock
     /// ([`CowVfs::stat_node`]). `None` wherever `file_data` would answer
     /// differently from the stored inode: per-reader cgroup and /proc files,
-    /// this process's unflushed write buffer, files with live shared
+    /// files with live shared
     /// mappings (their length is settled by writeback).
     fn stat_fast(&self, path: &str) -> Option<crate::vfs::NodeView> {
         if path.contains("/proc/")
@@ -1938,11 +1900,6 @@ impl ProcessContext {
             || path.ends_with("cgroup.threads")
         {
             return None;
-        }
-        if let Some((wpath, _)) = self.wbuf.as_ref() {
-            if CowVfs::normalize_path(&self.cwd, path).map_or(true, |p| p == *wpath) {
-                return None;
-            }
         }
         // Live shared mappings may hold newer bytes under any name.
         if shm_file::any_in(&self.vfs) {
@@ -1988,57 +1945,30 @@ impl ProcessContext {
         if let Some(o) = shm_file::lookup_path(&self.vfs, cwd, raw) {
             shm_file::writeback_dirty(self, &o);
         }
-        if let Some((wpath, buf)) = self.wbuf.as_ref() {
-            if CowVfs::normalize_path(cwd, raw).is_ok_and(|p| p == *wpath) {
-                // O(pages) refcount bumps; pages stay shared until rewritten.
-                return Ok(Arc::new(buf.clone()));
-            }
-        }
         self.vfs.read_file(cwd, raw)
     }
 
-    /// Publish the pending write-back buffer into the VFS.
-    pub fn flush_wbuf(&mut self) {
-        let _ = self.publish_wbuf();
-    }
+    /// Compatibility hook for snapshot and mount callers. Writes publish synchronously.
+    pub fn flush_wbuf(&mut self) {}
 
-    fn publish_wbuf(&mut self) -> Result<(), i64> {
-        if let Some((path, data)) = self.wbuf.take() {
-            self.vfs
-                .write_file_arc("/", &path, Arc::new(data))
-                .map_err(|e| e.to_errno())?;
+    fn write_file_range(&mut self, path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
+        let shm = shm_file::lookup(&self.vfs, path);
+        if let Some(o) = &shm {
+            shm_file::writeback_dirty(self, o);
         }
-        Ok(())
-    }
-
-    /// Write `src` at `offset` of regular file `path` through the write-back
-    /// buffer, enforcing the VFS delta quota before growing. Returns the end offset.
-    fn buffered_write(&mut self, path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
-        let shm = self.shm_write_begin(path);
-        let r = self.buffered_write_raw(path, offset, src);
-        self.shm_write_end(shm, offset, src.len());
-        r
-    }
-
-    /// A write into a file with live shared mappings bypasses the write-back
-    /// buffer: the mappings' stores are written back first (the write lands
-    /// on the newest bytes), and the written range is pushed into their
-    /// frames after (`shm_write_end`), so mappers see it at once.
-    fn shm_write_begin(&mut self, path: &str) -> Option<Arc<shm_anon::ShmObject>> {
-        let o = shm_file::lookup(&self.vfs, path)?;
-        self.flush_wbuf();
-        shm_file::writeback_dirty(self, &o);
-        Some(o)
-    }
-
-    fn shm_write_end(&mut self, shm: Option<Arc<shm_anon::ShmObject>>, offset: usize, len: usize) {
+        let end = self.write_file_range_raw(path, offset, src)?;
         if let Some(o) = shm {
-            self.flush_wbuf();
-            o.refresh(offset, offset.saturating_add(len));
+            o.refresh(offset, end);
         }
+        Ok(end)
     }
 
-    fn buffered_write_raw(&mut self, path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
+    fn write_file_range_raw(
+        &mut self,
+        path: &str,
+        offset: usize,
+        src: &[u8],
+    ) -> Result<usize, i64> {
         if self.vfs.is_ns_control("/", path) {
             self.vfs.ns_control_write(path, offset, src)?;
             return offset.checked_add(src.len()).ok_or(-EINVAL);
@@ -2088,49 +2018,17 @@ impl ProcessContext {
             apply_memcg_limit(d);
             return offset.checked_add(src.len()).ok_or(-EINVAL);
         }
-        if self.wbuf.as_ref().is_some_and(|(p, _)| p != path) {
-            self.flush_wbuf();
-        }
-        if self.wbuf.is_none() {
-            let existing = match self.vfs.read_file("/", path) {
-                Ok(d) => {
-                    crate::stats::add(crate::stats::Ctr::WbufReload, d.len() as u64);
-                    FileData::clone(&d)
-                }
-                Err(crate::vfs::VfsError::NotFound) => FileData::new(),
-                Err(e) => return Err(e.to_errno()),
-            };
-            self.wbuf = Some((String::from(path), existing));
-        }
         let end = offset.checked_add(src.len()).ok_or(-EINVAL)?;
-        let cur_len = self.wbuf.as_ref().map_or(0, |(_, b)| b.len());
-        if end > cur_len {
-            self.vfs
-                .check_write_quota("/", path, end)
-                .map_err(|e| e.to_errno())?;
-        }
-        let (_, buf) = self.wbuf.as_mut().unwrap();
-        buf.write_at(offset, src).ok_or(-ENOSPC)?;
+        self.vfs
+            .write_range("/", path, offset, src)
+            .map_err(|e| e.to_errno())?;
         crate::stats::add(crate::stats::Ctr::WriteBytes, src.len() as u64);
         Ok(end)
     }
 
-    /// `buffered_write` reading the `len` source bytes directly from user
+    /// `write_file_range` reading the `len` source bytes directly from user
     /// memory at `user_ptr`. On `EFAULT` the file is left unchanged.
-    fn buffered_write_from_user(
-        &mut self,
-        path: &str,
-        offset: usize,
-        user_ptr: u64,
-        len: usize,
-    ) -> Result<usize, i64> {
-        let shm = self.shm_write_begin(path);
-        let r = self.buffered_write_from_user_raw(path, offset, user_ptr, len);
-        self.shm_write_end(shm, offset, len);
-        r
-    }
-
-    fn buffered_write_from_user_raw(
+    fn write_file_range_from_user(
         &mut self,
         path: &str,
         offset: usize,
@@ -2152,49 +2050,15 @@ impl ProcessContext {
             let mut kbuf = [0u8; 256];
             let src = kbuf.get_mut(..len).ok_or(-EINVAL)?;
             self.copy_in(user_ptr, src)?;
-            return self.buffered_write(path, offset, src);
+            return self.write_file_range(path, offset, src);
         }
-        // Establish the buffer (and quota) with an empty write at `offset`.
-        let old_len = {
-            self.buffered_write(path, 0, &[])?;
-            self.wbuf.as_ref().map_or(0, |(_, b)| b.len())
-        };
-        let end = offset.checked_add(len).ok_or(-EINVAL)?;
-        if end > old_len {
-            self.vfs
-                .check_write_quota("/", path, end)
-                .map_err(|e| e.to_errno())?;
-        }
-        let (_, buf) = self.wbuf.as_mut().ok_or(-EBADF)?;
-        if end > buf.len() {
-            buf.set_len(end).ok_or(-ENOSPC)?;
-        }
-        // `done`: bytes already copied. The retry resumes there, so no user
-        // byte is fetched twice in this syscall (K-b1).
-        let mut done = 0usize;
-        let mut copy = |buf: &mut FileData| -> Result<(), i64> {
-            let base = done;
-            buf.try_for_each_mut(offset + base, end, |o, dst| {
-                uaccess::copy_from_user(user_ptr + (base + o) as u64, dst)?;
-                done = base + o + dst.len();
-                Ok(())
-            })
-            .unwrap_or(Err(-ENOSPC))
-        };
-        if copy(buf).is_err() {
-            // Demand-fault the source and retry once (see `copy_in`).
-            let oom = self.fault_in_range(user_ptr, len);
-            let (_, buf) = self.wbuf.as_mut().ok_or(-EBADF)?;
-            if let Err(e) = if oom { Err(-ENOMEM) } else { copy(buf) } {
-                // Never leave a zero-filled extension behind a failed write.
-                if buf.len() > old_len {
-                    let _ = buf.set_len(old_len);
-                }
-                return Err(e);
-            }
-        }
-        crate::stats::add(crate::stats::Ctr::WriteBytes, len as u64);
-        Ok(end)
+        offset.checked_add(len).ok_or(-EINVAL)?;
+        // No VFS lock or mutable inode data is held across a demand fault.
+        let mut staged = Vec::new();
+        staged.try_reserve_exact(len).map_err(|_| -ENOMEM)?;
+        staged.resize(len, 0);
+        self.copy_in(user_ptr, &mut staged)?;
+        self.write_file_range(path, offset, &staged)
     }
 
     /// Close an open FD.
@@ -2205,12 +2069,6 @@ impl ProcessContext {
             let mut t = crate::reclock::LOCKS.lock();
             if !t.is_empty() {
                 t.release_file(self.vfs.ns_id(), path, self.pid);
-            }
-            drop(t);
-            // A later read in another process cannot see our private buffer.
-            // Publish before close returns, and report delayed write errors.
-            if self.wbuf.as_ref().is_some_and(|(p, _)| p == path) {
-                self.publish_wbuf()?;
             }
         }
         if let FdEntry::PipeWrite(pipe) = entry {
@@ -2461,10 +2319,7 @@ impl ProcessContext {
             SYS_FSYNC | SYS_FDATASYNC => self.sys_fsync(args.a1),
             // syncfs(2) works on any open fd (sockets and pipes included).
             SYS_SYNCFS => match self.fd_or_ebadf(args.a1) {
-                Ok(_) => {
-                    self.flush_wbuf();
-                    0
-                }
+                Ok(_) => 0,
                 Err(e) => e,
             },
             SYS_SYNC_FILE_RANGE => {
@@ -2801,9 +2656,8 @@ impl ProcessContext {
             writable: true,
         })) = self.fds.get(fd as usize).cloned()
         {
-            // Zero-bounce fast path: user bytes go straight into the buffer.
             let at = self.write_pos(&path, &offset);
-            return match self.buffered_write_from_user(&path, at, buf_ptr, len) {
+            return match self.write_file_range_from_user(&path, at, buf_ptr, len) {
                 Ok(end) => {
                     offset.set(end);
                     len as i64
@@ -2837,10 +2691,7 @@ impl ProcessContext {
             writable,
         } = entry
         {
-            let file_len = match &self.wbuf {
-                Some((p, b)) if *p == path => b.len(),
-                _ => self.file_data("/", &path).map(|b| b.len()).unwrap_or(0),
-            } as i64;
+            let file_len = self.file_data("/", &path).map(|b| b.len()).unwrap_or(0) as i64;
             let next = match whence {
                 0 => offset,                    // SEEK_SET
                 1 => cur.get() as i64 + offset, // SEEK_CUR
@@ -3091,8 +2942,6 @@ impl ProcessContext {
     }
 
     fn chmod_path(&mut self, raw: &str, mode: u64) -> i64 {
-        // A pending write-back buffer must land first so chmod applies to it.
-        self.flush_wbuf();
         self.vfs
             .chmod(&self.cwd, raw, (mode & 0o7777) as u16)
             .map(|()| 0)
@@ -3129,7 +2978,7 @@ impl ProcessContext {
             Ok(p) => String::from(p),
             Err(e) => return e,
         };
-        self.flush_wbuf();
+
         let result = if flags == 512 {
             self.vfs.rmdir(&base, &raw)
         } else {
@@ -3289,7 +3138,7 @@ impl ProcessContext {
                 if !path.starts_with(crate::vfs::HANDLE_PREFIX) {
                     return -19; // ENODEV: not a regular file of the VFS
                 }
-                self.flush_wbuf();
+
                 // Charge the payload now: writeback can then never fail.
                 if shm_file::materialize(&self.vfs, &path).is_err() {
                     return -ENOMEM;
@@ -3958,13 +3807,13 @@ impl ProcessContext {
         secs
     }
 
-    /// `fsync`/`fdatasync`/`syncfs`: the VFS is memory-backed, so durability
-    /// is immediate once buffered writes are published. EBADF / EINVAL as Linux.
+    /// `fsync`/`fdatasync`: ordinary writes already reached the memory-backed
+    /// VFS. Flush dirty shared mappings before returning.
     fn sys_fsync(&mut self, fd: u64) -> i64 {
         match self.fds.get(fd as usize) {
             Some(Some(FdEntry::File { path, .. })) => {
                 let o = shm_file::lookup(&self.vfs, path);
-                self.flush_wbuf();
+
                 if let Some(o) = o {
                     shm_file::writeback_dirty(self, &o);
                 }
@@ -4934,12 +4783,7 @@ impl ProcessContext {
         let base = match whence {
             0 => 0,
             1 => offset.get() as i64,
-            2 => {
-                (match &self.wbuf {
-                    Some((p, d)) if *p == path => d.len(),
-                    _ => self.file_data("/", &path).map(|d| d.len()).unwrap_or(0),
-                }) as i64
-            }
+            2 => self.file_data("/", &path).map(|d| d.len()).unwrap_or(0) as i64,
             _ => return -EINVAL,
         };
         let Some(mut start) = base.checked_add(l_start) else {
@@ -5147,7 +4991,7 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
-        self.flush_wbuf();
+
         let cwd = self.cwd.clone();
         self.vfs
             .symlink(target.as_bytes(), &cwd, &raw)
@@ -5165,8 +5009,7 @@ impl ProcessContext {
             Ok(p) => p,
             Err(e) => return e,
         };
-        // The new name must see bytes still pending in the write-back buffer.
-        self.flush_wbuf();
+
         self.vfs
             .link(&self.cwd, &old_p, &new_p, follow)
             .map(|()| 0)
@@ -5214,7 +5057,7 @@ impl ProcessContext {
         } else {
             None
         };
-        self.flush_wbuf();
+
         if let Some(fd) = by_fd {
             let path = match self.fds.get(fd as usize) {
                 Some(Some(FdEntry::File { path, .. })) => path.clone(),
@@ -5413,7 +5256,7 @@ impl ProcessContext {
             // New mount namespace: same files, private copy of the mount
             // table (Linux: MS_SHARED copies become slaves). Mounts copied
             // into a new user namespace are locked (MNT_LOCKED).
-            self.flush_wbuf();
+
             self.vfs = self.vfs.unshare_mounts((flags & CLONE_NEWUSER) != 0);
         }
         0
@@ -5837,7 +5680,7 @@ impl ProcessContext {
             })) => {
                 let at = out_off.unwrap_or_else(|| self.write_pos(&path, &offset));
                 if n > 0 {
-                    self.buffered_write(&path, at, &chunk)?;
+                    self.write_file_range(&path, at, &chunk)?;
                 }
                 at + n
             }
@@ -6017,7 +5860,7 @@ impl ProcessContext {
                         writable: true,
                     } => {
                         let at = out_off.unwrap_or_else(|| self.write_pos(&path, &offset));
-                        if let Err(e) = self.buffered_write(&path, at, &chunk) {
+                        if let Err(e) = self.write_file_range(&path, at, &chunk) {
                             return e;
                         }
                         if out_ptr != 0 {
@@ -6094,10 +5937,7 @@ impl ProcessContext {
         if !offset.append() {
             return offset.get();
         }
-        match &self.wbuf {
-            Some((p, b)) if p == path => b.len(),
-            _ => self.file_data("/", path).map(|b| b.len()).unwrap_or(0),
-        }
+        self.file_data("/", path).map(|b| b.len()).unwrap_or(0)
     }
 
     fn set_fd_offset(&mut self, fd: usize, to: usize) {
@@ -6138,11 +5978,7 @@ impl ProcessContext {
             return e;
         }
         let len = (count as usize).min(64 * 1024);
-        let mut kbuf = alloc::vec![0u8; len];
-        if let Err(e) = self.copy_in(buf_ptr, &mut kbuf) {
-            return e;
-        }
-        match self.buffered_write(&path, offset as usize, &kbuf) {
+        match self.write_file_range_from_user(&path, offset as usize, buf_ptr, len) {
             Ok(_) => len as i64,
             Err(e) => e,
         }
@@ -6806,7 +6642,7 @@ impl ProcessContext {
         if bytes.is_empty() {
             return fault;
         }
-        match self.buffered_write(&path, pos as usize, &bytes) {
+        match self.write_file_range(&path, pos as usize, &bytes) {
             Ok(_) => bytes.len() as i64,
             Err(e) => e,
         }
@@ -7049,11 +6885,7 @@ pub fn set_current_process(proc: ProcessContext) {
 
 /// Take back the active `ProcessContext` after Ring 3 exits.
 pub fn take_current_process() -> Option<ProcessContext> {
-    let mut p = cur_proc().lock().take();
-    if let Some(p) = p.as_mut() {
-        p.flush_wbuf();
-    }
-    p
+    cur_proc().lock().take()
 }
 
 /// Demand-paging `#PF` handler registered with `hal::trap::set_page_fault_handler`.
@@ -7320,7 +7152,10 @@ pub(crate) static MEMCG_TENANT_MAX: [core::sync::atomic::AtomicU64; hal::mm::CHA
 /// against another's `memory.max`.
 fn apply_memcg_limit(d: u8) {
     use core::sync::atomic::Ordering::Relaxed;
-    if let (Some(t), Some(c)) = (memcg_slot(&MEMCG_TENANT_MAX, d), memcg_slot(&MEMCG_CEILING, d)) {
+    if let (Some(t), Some(c)) = (
+        memcg_slot(&MEMCG_TENANT_MAX, d),
+        memcg_slot(&MEMCG_CEILING, d),
+    ) {
         hal::mm::set_domain_limit(d, t.load(Relaxed).min(c.load(Relaxed)));
     }
 }
@@ -7346,7 +7181,10 @@ pub fn set_memcg_quota(frames: u64) {
 /// Control plane: set tenant (charge domain) `d`'s memory quota.
 pub fn set_memcg_quota_for(d: u8, frames: u64) {
     use core::sync::atomic::Ordering::Relaxed;
-    let (Some(c), Some(t)) = (memcg_slot(&MEMCG_CEILING, d), memcg_slot(&MEMCG_TENANT_MAX, d)) else {
+    let (Some(c), Some(t)) = (
+        memcg_slot(&MEMCG_CEILING, d),
+        memcg_slot(&MEMCG_TENANT_MAX, d),
+    ) else {
         return;
     };
     c.store(frames, Relaxed);
@@ -7647,9 +7485,6 @@ pub fn handle_syscall(args: SyscallArgs) -> SyscallAction {
     hal::uaccess::ledger::begin();
     tasks::note_syscall_entry();
     if let Some(p) = cur_proc().lock().as_mut() {
-        if p.wbuf.is_some() && p.syscall_observes_wbuf(&args) {
-            p.flush_wbuf();
-        }
         raise_alarm(p);
     }
     let mut action = handle_syscall_inner(args);
@@ -9467,7 +9302,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     };
     // execve keeps the caller's PID (including a vfork child's own PID).
     let child_pid = parent.pid;
-    parent.flush_wbuf();
+
     let mut child = ProcessContext::with_inet_ns(child_pid, CowVfs::new(0), parent.inet_ns.clone());
     child.cwd = parent.cwd.clone();
     child.exe = CowVfs::normalize_path(&parent.cwd, &path).unwrap_or(path);
@@ -9628,7 +9463,12 @@ mod tests {
     #[test]
     fn host_proc_files_are_tenant_views() {
         let p = ProcessContext::new(9, CowVfs::new(1 << 20));
-        for f in ["/proc/stat", "/proc/loadavg", "/proc/uptime", "/proc/meminfo"] {
+        for f in [
+            "/proc/stat",
+            "/proc/loadavg",
+            "/proc/uptime",
+            "/proc/meminfo",
+        ] {
             let d = p.file_data("/", f).expect(f);
             let mut b = alloc::vec![0u8; d.len()];
             d.read_at(0, &mut b);
@@ -9870,16 +9710,28 @@ mod tests {
     }
 
     #[test]
-    fn peer_reads_last_buffered_write_after_writer_close() {
+    fn peer_observes_ranges_before_close_and_faults_do_not_publish() {
         let mut writer = ProcessContext::new(10, CowVfs::new(4096));
         let fd = writer.open_path("/tmp/late", O_CREAT | 2).unwrap();
         let mut reader = ProcessContext::new(11, writer.vfs.share());
         let read_fd = reader.open_path("/tmp/late", 0).unwrap();
         assert_eq!(writer.write_fd(fd, b"late"), Ok(4));
-        writer.close_fd(fd).unwrap();
         let mut bytes = [0; 4];
         assert_eq!(reader.read_fd(read_fd, &mut bytes), Ok(4));
         assert_eq!(&bytes, b"late");
+        let peer = reader.open_path("/tmp/late", 2).unwrap();
+        assert_eq!(reader.write_fd(peer, b"L"), Ok(1));
+        assert_eq!(writer.write_fd(fd, b"r"), Ok(1));
+        assert_eq!(writer.sys_write(fd as u64, 0, 4), -EFAULT);
+        assert_eq!(writer.sys_lseek(fd, 0, 1), 5);
+        assert_eq!(writer.sys_pwrite64(fd, 0, 3, 0), -EFAULT);
+        assert_eq!(writer.write_fd(fd, &[0; 4096]), Err(-ENOSPC));
+        assert_eq!(writer.sys_lseek(fd, 0, 1), 5);
+        writer.close_fd(fd).unwrap();
+        assert_eq!(
+            reader.vfs.read_file("/", "/tmp/late").unwrap().to_vec(),
+            b"Later"
+        );
     }
 
     #[test]
@@ -10162,17 +10014,17 @@ mod tests {
     }
 
     #[test]
-    fn direct_paths_observe_pending_writes() {
+    fn direct_paths_observe_published_writes() {
         let mut p = ProcessContext::new(1, CowVfs::new(1 << 20));
         let fd = p.open_path("/workspace/out", O_CREAT | 2).unwrap();
         p.write_fd(fd, &[7; 70_000]).unwrap();
-        // lseek(SEEK_END) and read via a second fd see buffered bytes.
+        // lseek(SEEK_END) and read via a second fd see published bytes.
         assert_eq!(p.sys_lseek(fd, 0, 2), 70_000);
         let fd2 = p.open_path("/workspace/out", 0).unwrap();
         let mut b = [0u8; 4];
         assert_eq!(p.read_fd(fd2, &mut b).unwrap(), 4);
         assert_eq!(b, [7; 4]);
-        p.flush_wbuf();
+
         assert_eq!(
             p.vfs.read_file("/", "/workspace/out").unwrap().len(),
             70_000

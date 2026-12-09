@@ -650,7 +650,6 @@ pub(in crate::linux_abi) fn rollback_files(id: u64) -> i64 {
     let snaps = SNAPSHOTS.lock();
     match resolve(&snaps, id, cur.pid) {
         Ok(snap) => {
-            cur.wbuf = None;
             cur.vfs.rollback(&snap.vfs);
             0
         }
