@@ -15,7 +15,11 @@ media starts in a newly created directory with no root, tar, or disk. Staging
 fetches the pinned object, verifies every byte before exposing the archive,
 extracts it, and adds the separately retrieved sealed snapshot. It never copies
 the producer tree or retries from a local base cache. A missing or corrupt
-base stops staging before receiver launch. The producer creates and closes one further 1 MiB file before the
+base stops staging before receiver launch. Extraction preserves producer modes
+under the harness's restrictive umask. Before adding the snapshot, the harness
+re-archives the extracted tree and requires an exact match to the pin.
+
+The producer creates and closes one further 1 MiB file before the
 worker's first RPC and FREEZE. Before IMPORT the receiver requires that file
 to be absent. After THAW the restored controller checks every 64-bit word
 of every file against its position-dependent expected value, plus exact EOF
@@ -32,6 +36,34 @@ and receiver media preparation through the point just before QEMU launch.
 Neither is part of `elapsed_ns`. This is one physical host with a local store
 and possible warm Linux page cache, not a remote transfer, physical host loss,
 external client reconnection or Nitro qualification.
+
+### Observed unstaged recovery
+
+`target/worker-xboot.HxO0beuN`, run on local CPU 1 with the same EFI hashes
+as the earlier scaled run below. All six boots passed. The replacement fetched
+and verified a **1,366,681,600-byte** base archive in **806,635,092 ns**.
+Total staging, including that fetch, took **3,044,972,604 ns**. After guest
+userspace readiness, full verification of 1,023 MiB of base workspace and
+1 MiB of snapshot-only workspace followed by RPC 2 took **3,383,964,267 ns**.
+These are single observations, not percentiles or a physical-loss result.
+
+| Artifact | SHA-256 |
+|---|---|
+| Pinned base | `eee13a265f0aef082dc78518756e79e1a42dbc15548fa0629b7b825e528e44a7` |
+| Sealed snapshot (18,543,944 bytes) | `151d80005f87217b88b09fb95e2e91a09d4b3a9b1e17bf00bfdcfaae11a76fe5` |
+| Producer serial | `6a6c2e5356c576d71feebe41ebef25f475d1cded3848eea8891464fe225172b3` |
+| Owner serial | `3f5a05cd972386577cb217dfdb4f73efc6ed0f68f3afdb5b937b833aa203da3c` |
+
+### Storage refusal controls
+
+On `worker-xboot.Mzec6kUl`'s 1,366,681,600-byte archive, `read-digest`
+refused both an absent object and a copy with just its last byte flipped.
+Neither left a receiver archive or temporary file. The offline store test also
+checks that an available but different valid head is never used as a fallback.
+During development, `worker-xboot.DTsDUFDF` reached guest IMPORT with identical
+base file payloads but changed file permissions. IMPORT returned `EINVAL` and
+no RPC or timing receipt was produced. The re-archive check now detects such
+staging changes before boot.
 
 ### Earlier preseeded run
 

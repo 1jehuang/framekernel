@@ -75,7 +75,11 @@ if [[ $scale == 1 ]]; then
   python3 scripts/xboot_store.py read-digest "$d/store" "$base_digest" "$media/base.tar"
   echo $(( $(mono) - stage_start )) > "$d/base_fetch_ns"
   mkdir "$media/root"
-  tar -C "$media/root" -xf "$media/base.tar"
+  # Import authenticates file modes as well as payloads. Do not let umask
+  # 077 rewrite the producer's permissions when unpacking the trusted tar.
+  tar --same-permissions -C "$media/root" -xf "$media/base.tar"
+  tar --sort=name --format=ustar -C "$media/root" -cf - bin workspace usr lib64 xboot |
+    sha256sum | cmp - "$d/base.sha256"
   fixture=$media/root/bin/snap_xboot
 fi
 python3 scripts/xboot_store.py read "$d/store" worker "$media/root/xboot/in.img"
