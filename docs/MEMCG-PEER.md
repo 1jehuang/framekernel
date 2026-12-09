@@ -144,10 +144,11 @@ Neither run tracked a recycled physical address or measured a byte refund.
 
 ### Bounded allocator reissue check (local guest)
 
-The M32b exit fixture records the live private PageBuf's frame identity locally,
+The opt-in M32b exit fixture writes a full private file page of `0xa5` and
+checks all 4096 backing bytes before exit. It records the live private PageBuf's frame identity locally,
 without logging it or keeping the page alive. After exit and before wait4 it
 requests at most 16 zeroed PageBufs, retaining misses. A pass requires the
-allocator to issue that exact frame again. A net drop in allocated frames
+allocator to issue that exact frame again with all 4096 bytes zero. A net drop in allocated frames
 would be aggregate evidence only and cannot satisfy the check. A miss is
 inconclusive about leakage: an allocator may choose different free frames.
 This checks one guest fixture, not a global reuse bound or tenant byte refund.

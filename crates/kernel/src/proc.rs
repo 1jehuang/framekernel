@@ -240,7 +240,15 @@ pub(crate) fn check_exit_workspace_ownership() -> Result<(), &'static str> {
             .get_mut(child)
             .and_then(|p| p.live.as_mut())
             .ok_or("child not live")?;
-        vfs.write_file("/workspace", "private", b"child data")
+        let seed: &[u8] = if cfg!(all(
+            feature = "exit-frame-probe",
+            any(target_os = "uefi", target_os = "none")
+        )) {
+            &[0xa5; 4096]
+        } else {
+            b"child data"
+        };
+        vfs.write_file("/workspace", "private", seed)
             .map_err(|_| "seed private")?;
         let private = vfs
             .read_file("/workspace", "private")
@@ -266,8 +274,17 @@ pub(crate) fn check_exit_workspace_ownership() -> Result<(), &'static str> {
         return Err("private backing page missing or shared before exit");
     }
     // Capture identity without retaining a strong owner or reporting an address.
-    #[cfg(all(feature = "exit-frame-probe", any(target_os = "uefi", target_os = "none")))]
-    let private_frame = private_page.upgrade().ok_or("private page lost")?.phys();
+    #[cfg(all(
+        feature = "exit-frame-probe",
+        any(target_os = "uefi", target_os = "none")
+    ))]
+    let private_frame = {
+        let page = private_page.upgrade().ok_or("private page lost")?;
+        if page.as_slice() != [0xa5; 4096].as_slice() {
+            return Err("private frame not fully seeded before exit");
+        }
+        page.phys()
+    };
     table.exit_process(child, 17).map_err(|_| "exit child")?;
     if private.upgrade().is_some() {
         return Err("private file still held before reap");
