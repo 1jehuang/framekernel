@@ -96,8 +96,16 @@ s = s.replace(anchor, '''        for admin in [true, false] {
             driver::NvmeController::init(dev)?.check_late(admin);
         }
         driver::NvmeController::init(dev)?.check_probe_timeout(false);
-        let recovered = driver::NvmeController::init(dev)?.identify_serial()?;
+        let mut recovered_ctrl = driver::NvmeController::init(dev)?;
+        let recovered = recovered_ctrl.identify_serial()?;
         assert_eq!(&recovered, b"rustkernel          ", "post-reset Identify serial mismatch");
+        let mut sector = [0xa5; 512];
+        recovered_ctrl.read_sector(7, &mut sector)?;
+        for (i, b) in sector.iter().enumerate() {
+            assert_eq!(*b, ((i * 37 + 11) & 255) as u8, "post-reset sector mismatch");
+        }
+        drop(recovered_ctrl);
+        crate::kprintln!("NVMe post-reset I/O: all 512 seeded bytes matched at sector 7");
         crate::kprintln!("NVMe late completion: both queues blocked until reset; fresh Identify passed");
         driver::NvmeController::init(dev)?.check_probe_timeout(true);
         crate::exit_qemu(0x10);
@@ -121,6 +129,12 @@ unset CARGO_TARGET_DIR
 export CARGO_NET_OFFLINE=true IOMMU="$mode" RK_REQUIRE_IOMMU=1 QEMU_EXTRA_ARGS='-nic none'
 mkdir -p target
 tar -cf target/dyn-rootfs.tar --files-from /dev/null
+# run-qemu.sh resizes this private file to 8 MiB and stages the tar at LBA 100.
+python3 - <<'PY'
+with open('target/nvme-scratch.img', 'xb') as disk:
+    disk.seek(7 * 512)
+    disk.write(bytes((i * 37 + 11) & 255 for i in range(512)))
+PY
 timeout 300 scripts/run-qemu.sh | tee target/serial.log
 grep -aE "IOMMU: $unit unit 0 at .* translating" target/serial.log
 for queue in true false; do
@@ -128,4 +142,5 @@ for queue in true false; do
 done
 grep -aFq 'NVMe outstanding probe: reset confirmed, probe frame unpinned and grant removed' target/serial.log
 grep -aFq 'NVMe late completion: both queues blocked until reset; fresh Identify passed' target/serial.log
+grep -aFxq $'NVMe post-reset I/O: all 512 seeded bytes matched at sector 7\r' target/serial.log || grep -aFxq 'NVMe post-reset I/O: all 512 seeded bytes matched at sector 7' target/serial.log
 grep -aFq 'NVMe outstanding probe: reset lost, same probe frame pinned and granted, retries refused' target/serial.log
