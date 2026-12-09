@@ -15,6 +15,9 @@ class ApReadback(unittest.TestCase):
             verdict = marker + (on if bits & 2 else off)
             serial = b'boot diagnostic\r\n' + b'\r\n'.join(rows + [verdict])
             self.assertTrue(passed(serial, bits))
+            for pos in range(len(rows)):
+                early = rows[:pos] + [verdict] + rows[pos:]
+                self.assertFalse(passed(b'\n'.join(early), bits))
             self.assertFalse(passed(serial.replace(verdict, b''), bits))
             self.assertFalse(passed(serial.replace(verdict, marker + (off if bits & 2 else on)), bits))
             self.assertFalse(passed(serial + b'\n' + verdict, bits))

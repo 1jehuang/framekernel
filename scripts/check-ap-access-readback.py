@@ -13,7 +13,8 @@ def passed(serial, bits):
     probe = b'[rust-kernel] P0 usercopy regression:'
     policy = b'on, stray user read faulted' if bits & 2 else b'unsupported'
     verdict = probe + b' RO/supervisor rejection + RW copy + cross-page EFAULT passed; smap=' + policy
-    return sorted(rows) == expected and [line for line in lines if line.startswith(probe)] == [verdict]
+    records = [line for line in lines if line.startswith((prefix, probe))]
+    return sorted(rows) == expected and records == rows + [verdict]
 
 
 if __name__ == '__main__':
