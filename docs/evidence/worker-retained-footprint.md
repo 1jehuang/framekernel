@@ -1,0 +1,22 @@
+# Warm exec-worker retained footprint (local QEMU)
+
+One QEMU/KVM vCPU, 8 GiB guest, no NIC, local NVMe image, 90 s quiet / 240 s total limits. The controller checked an exact `read` RPC response from `/bin/jcode server exec-worker`, froze the tree and dropped it with the worker still alive. It checked a second RPC, froze again, killed and waited for the original worker, sampled, then dropped that handle. The controller stayed alive throughout. No thaw or write-stress workload. Guest verdict passed, QEMU exited 33. One earlier boot stalled in firmware and yielded no samples.
+
+| Phase | Handles | Allocated 4 KiB frames | Shared RO cache frames | Frozen controller table frames identified | Kernel heap requested bytes |
+|---|---:|---:|---:|---:|---:|
+| Controller only, snapshot path primed | 0 | 733020 | 191 | 0 | 2893169 |
+| Worker warm | 0 | 802940 | 65914 | 0 | 7142724 |
+| Frozen, worker alive | 1 | 802948 | 65914 | 2 | 7170437 |
+| Dropped, worker alive | 0 | 802940 | 65914 | 0 | 7143964 |
+| Second freeze, worker reaped | 1 | 802946 | 65914 | 3 | 7106956 |
+| Dropped, worker still reaped | 0 | 798747 | 65914 | 0 | 7078427 |
+
+* **Warm-up, not per-process RSS:** +69,920 allocated frames, including +65,723 shared-cache frames (256.73 MiB). The remaining 4,197 frames are unclassified. This measures the guest delta including process startup, loader and RPC, not a sum of private worker PTEs.
+* **Incremental freeze with live source:** +8 frames (32 KiB), including 2 identified controller table frames, and +27,713 requested heap bytes. DROP reversed all 8 frames and 26,473 heap bytes. The 1,240-byte heap residual is not attributed. Zero cache delta.
+* **Memory pinned after worker exit:** dropping the last handle released **4,199 frames (16.40 MiB)** and **28,529 requested heap bytes**. Three frames were identified controller table pages; the other 4,196 cannot be split into worker data, tables and other allocations by this probe. The 65,914 shared-cache frames remained. This is the observed marginal cost of retaining this tree after reaping its worker, not a per-session estimate for many snapshots.
+
+Frame and heap counters are guest-wide. Heap requested bytes come from an already reserved kernel heap and are not additional physical pages to sum with the frame count. The table census only walks the frozen root controller, not all descendants. No synthetic witness page was installed. No tenant-visible counter added. Not QEMU host RSS, a hardware result, or a production worker capacity estimate.
+
+Passing evidence: `target/live-worker.6Lhqj5dK/`, serial SHA-256 `285f4db89d3718d765d5f4950c78757a132d9745990ef18282f8f985ddc9e374`. Worker `target/hook-final-70b38ad08/jcode`, SHA-256 `d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797`. Private `retained-probe` EFI from `2ed9a855254b74765589e84040a923a8c9a9a479`, SHA-256 `a54ec38be565368422a04684791dc56c267b63324fafb1fa8c4492b2d9cab182`. Guest root tar SHA-256 `fe4e8377a4d6baab85bef1d23ccfdf751bd2ff86b76dedfb19543372b7dac532`.
+
+Repeat using `LIVE_TRANSPORT=footprint PEER_WORKER_BIN=/path/to/jcode scripts/run-qemu-live-worker-revision.sh HEAD`, or select the above prebuilt EFI with `PEER_EFI` and `scripts/run-qemu-live-worker.sh` instead. The checker requires both RPCs and all six samples in order, not fixed byte counts.

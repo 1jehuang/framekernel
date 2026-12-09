@@ -23,6 +23,7 @@ cflags=()
 net=(-nic none)
 case "${LIVE_TRANSPORT:-internal}" in
   internal) ;;
+  footprint) cflags=(-DFOOTPRINT_PROBE) ;;
   host)
     fixture=rebind_worker_thaw; program=snap_host_worker; cflags=(-DHOST_WORKER_PROBE)
     # Short socket path in a mode-0700 directory. No host TCP listener or
@@ -37,7 +38,7 @@ case "${LIVE_TRANSPORT:-internal}" in
     ;;
   rebind) fixture=rebind_worker_thaw ;;
   external) fixture=external_worker_thaw ;;
-  *) echo 'LIVE_TRANSPORT must be internal, external, host or rebind' >&2; exit 2 ;;
+  *) echo 'LIVE_TRANSPORT must be internal, external, footprint, host or rebind' >&2; exit 2 ;;
 esac
 cc "${cflags[@]}" -Wall -Wextra -Werror -O2 -static "crates/usertest/$fixture.c" -o "$D/root/bin/$program"
 sha256sum "$PEER_WORKER_BIN" "$D/root/bin/jcode" > "$D/worker.sha256"
@@ -62,7 +63,9 @@ if [[ $program == snap_host_worker ]]; then
   python3 scripts/live-worker-host.py --check "$D/host.log" "$D/serial.log"
   cat "$D/host.log"
 fi
-if [[ $fixture == rebind_worker_thaw ]]; then
+if [[ ${LIVE_TRANSPORT:-internal} == footprint ]]; then
+  python3 scripts/check-worker-footprint.py "$D/serial.log"
+elif [[ $fixture == rebind_worker_thaw ]]; then
   diff -u <(printf '%s\n' REBIND-REAP REBIND-REFUSED-PIPES-INTACT REBIND-PASS) <(tr -d '\r' < "$D/serial.log" | grep '^REBIND-')
 elif [[ $fixture == external_worker_thaw ]]; then
   diff -u <(printf '%s\n' EXT-RPC-1 EXT-THAW-EOF-EPIPE EXT-RESTORED-WORKER-EXIT-0 EXT-RPC-2 EXT-PASS) <(tr -d '\r' < "$D/serial.log" | grep '^EXT-')

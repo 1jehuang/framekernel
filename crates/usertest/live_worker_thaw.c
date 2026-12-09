@@ -18,6 +18,15 @@
 int main(void) {
   int in[2], out[2], status;
   CHECK(pipe(in) == 0 && pipe(out) == 0);
+#ifdef FOOTPRINT_PROBE
+  int probe = open("/proc/rk/snapshot", O_RDONLY);
+  unsigned long stats[4];
+  int warm = ioctl(probe, 0x524b0001UL, 0UL);
+  CHECK(warm > 0 && ioctl(probe, 0x524b0004UL, (unsigned long)warm) == 0);
+#define SAMPLE(n)                                                              \
+  CHECK(ioctl(probe, 0x524b0005UL, stats) == 0 && stats[2] == (n))
+  SAMPLE(0);
+#endif
   int worker = fork();
   CHECK(worker >= 0);
   if (!worker) {
@@ -60,7 +69,15 @@ int main(void) {
 
     CHECK(strcmp(line, expected) == 0);
     dprintf(1, "LIVE-RPC controller=%d id=%d ok\n", getpid(), i);
+#ifdef FOOTPRINT_PROBE
+    {
+#else
     if (i == 1) {
+#endif
+#ifdef FOOTPRINT_PROBE
+      if (i == 1)
+        SAMPLE(0);
+#endif
       /* A completed RPC does not imply every worker thread is parked. */
       for (unsigned attempt = 1;; ++attempt) {
         id = ioctl(fd, 0x524b0001UL, 1UL);
@@ -74,6 +91,20 @@ int main(void) {
         CHECK(usleep(10000) == 0);
       }
       CHECK(id >= 0);
+#ifdef FOOTPRINT_PROBE
+      CHECK(id > 0);
+      if (i == 2) {
+        CHECK(kill(worker, SIGKILL) == 0 &&
+              waitpid(worker, &status, 0) == worker && WIFSIGNALED(status));
+      }
+      SAMPLE(1);
+      CHECK(ioctl(probe, 0x524b0004UL, (unsigned long)id) == 0);
+      SAMPLE(0);
+      if (i == 1)
+        continue;
+      puts("FOOTPRINT-PASS");
+      return 0;
+#endif
       dprintf(1, "LIVE-FREEZE controller=%d snapshot=%d\n", getpid(), id);
       if (id)
         break;
