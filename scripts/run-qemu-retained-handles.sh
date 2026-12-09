@@ -15,7 +15,7 @@ export CARGO_TARGET_DIR="$D/build"
 RK_REQUIRE_IOMMU=0 rustup run stable cargo build --release --features retained-probe -p boot-uefi --target x86_64-unknown-uefi
 cp "$D/build/x86_64-unknown-uefi/release/boot-uefi.efi" "$D/esp/EFI/BOOT/BOOTX64.EFI"
 cc -O2 -static -Wall -Wextra -Werror crates/usertest/retained_handles.c -o "$D/root/bin/snap_xboot"
-tar --format=ustar -C "$D/root" -cf "$D/root.tar" bin
+tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$D/root" -cf "$D/root.tar" bin
 truncate -s 64M "$D/nvme.img"
 dd if="$D/root.tar" of="$D/nvme.img" bs=512 seek=100 conv=notrunc status=none
 code=/usr/share/edk2/x64/OVMF_CODE.4m.fd; vars=/usr/share/edk2/x64/OVMF_VARS.4m.fd

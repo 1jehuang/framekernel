@@ -14,6 +14,8 @@ for line in text.splitlines():
 if [r[0] for r in rows] != [0, 1, 2, 4, 8, 16, 8, 4, 2, 1, 0] or text.splitlines().count('RETAIN-PASS') != 1:
     sys.exit('missing or out-of-order retained handle evidence')
 _, f0, _, c0, h0 = rows[0]
+if rows[-1] != rows[0]:
+    sys.exit(f'post-drop counters did not return to baseline: {rows[0]} -> {rows[-1]}')
 print('handles,allocated_frames_delta,private_witness_frames,shared_cas_frames_delta,unclassified_frames_delta,heap_requested_bytes_delta')
 for count, frames, witness, cas, heap in rows:
     if witness != count:
