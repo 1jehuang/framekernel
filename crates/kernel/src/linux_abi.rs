@@ -1691,12 +1691,10 @@ impl ProcessContext {
         if flags & O_DIRECTORY_FLAG == 0 || flags & O_CREAT != 0 || acc == 0 || acc == 3 {
             return Err(-EINVAL);
         }
-        let dir = if self.vfs.has_links() {
-            self.vfs.resolve_path(&self.cwd, path, true)
-        } else {
-            CowVfs::normalize_path(&self.cwd, path)
-        }
-        .map_err(|e| e.to_errno())?;
+        let dir = self
+            .vfs
+            .resolve_path(&self.cwd, path, true)
+            .map_err(|e| e.to_errno())?;
         let (key, tok) = self
             .vfs
             .tmpfile(&dir, mode & 0o7777 & !0o022, flags & O_EXCL == 0)
@@ -9998,6 +9996,18 @@ mod tests {
         }
         assert_eq!(&*p.vfs.read_file("/", "/tmp/keep").unwrap(), b"intact");
         let fd = p.open_at_raw(dir, "./keep", 0, 0).unwrap();
+        p.close_fd(fd).unwrap();
+    }
+
+    #[test]
+    fn tmpfile_directory_walk_rejects_cancelled_non_directories() {
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        p.vfs.write_file("/", "/tmp/item", b"data").unwrap();
+        let dir = p.open_path("/tmp", O_DIRECTORY_FLAG).unwrap() as i64;
+        let flags = O_TMPFILE_BIT | O_DIRECTORY_FLAG | 2;
+        assert_eq!(p.open_at_raw(dir, "item/..", flags, 0o600), Err(-20));
+        assert_eq!(p.open_at_raw(dir, "absent/..", flags, 0o600), Err(-2));
+        let fd = p.open_at_raw(dir, ".", flags, 0o600).unwrap();
         p.close_fd(fd).unwrap();
     }
 
