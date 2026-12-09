@@ -17,7 +17,13 @@ ram=8G
 ldd "$PEER_WORKER_BIN" > "$D/ldd.txt"
 while read -r lib; do cp -L "$lib" "$D/root/usr/lib/"; done < <(awk '$2 == "=>" && $3 ~ /^\// {print $3}' "$D/ldd.txt")
 cp -L /lib64/ld-linux-x86-64.so.2 "$D/root/lib64/"
-cc -Wall -Wextra -Werror -O2 -static crates/usertest/live_worker_thaw.c -o "$D/root/bin/snap_xboot"
+fixture=live_worker_thaw
+case "${LIVE_TRANSPORT:-internal}" in
+  internal) ;;
+  external) fixture=external_worker_thaw ;;
+  *) echo 'LIVE_TRANSPORT must be internal or external' >&2; exit 2 ;;
+esac
+cc -Wall -Wextra -Werror -O2 -static "crates/usertest/$fixture.c" -o "$D/root/bin/snap_xboot"
 sha256sum "$PEER_WORKER_BIN" "$D/root/bin/jcode" > "$D/worker.sha256"
 tar --format=ustar -C "$D/root" -cf "$D/root.tar" bin workspace usr lib64
 truncate -s $(( $(stat -c %s "$D/root.tar") + 64*1024*1024 )) "$D/nvme.img"
@@ -35,4 +41,8 @@ scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine 
   -drive format=raw,file=fat:rw:"$D/esp" -drive file="$D/nvme.img",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot || rc=$?
 [[ $rc == 33 ]] || { tail -40 "$D/serial.log"; exit 1; }
-python3 scripts/check-live-worker-thaw.py "$D/serial.log"
+if [[ $fixture == external_worker_thaw ]]; then
+  diff -u <(printf '%s\n' EXT-RPC-1 EXT-THAW-EOF-EPIPE EXT-RESTORED-WORKER-EXIT-0 EXT-RPC-2 EXT-PASS) <(tr -d '\r' < "$D/serial.log" | grep '^EXT-')
+else
+  python3 scripts/check-live-worker-thaw.py "$D/serial.log"
+fi
