@@ -17,7 +17,16 @@ def replace(old, new):
         raise SystemExit('NVMe injection anchor drift: ' + old)
     s = s.replace(old, new)
 replace('    const BULK_PAGES:', '''    static LOSE_RESET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    static FAIL_INITIAL_AT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
     const BULK_PAGES:''')
+replace('super::acquire_initial_frames(mm::alloc_frame, mm::dealloc_frame)', '''{
+                    let mut index = 0usize;
+                    super::acquire_initial_frames(|| {
+                        let fail = index == FAIL_INITIAL_AT.load(core::sync::atomic::Ordering::Relaxed);
+                        index += 1;
+                        if fail { None } else { mm::alloc_frame() }
+                    }, mm::dealloc_frame)
+                }''')
 w = 'core::ptr::write_volatile((self.bar0 + 0x14) as *mut u32, cc & !1);'
 replace(w, 'if !LOSE_RESET.load(core::sync::atomic::Ordering::Relaxed) { ' + w + ' }')
 replace('        pub fn init(dev:', '''        pub(super) fn probe_drop(self, lose: bool) {
@@ -37,9 +46,22 @@ replace('        pub fn init(dev:', '''        pub(super) fn probe_drop(self, lo
             }
             crate::kprintln!("NVMe drop checked: lost_reset={} frames={}", lose, frames.len());
         }
+        pub(super) fn probe_partial_init(dev: &PciDevice) {
+            for index in 0..6 {
+                let frames = mm::frame_stats().0;
+                let grants = crate::iommu::usage();
+                FAIL_INITIAL_AT.store(index, core::sync::atomic::Ordering::Relaxed);
+                assert!(matches!(Self::init(dev), Err("OOM allocating NVMe controller frames")));
+                assert_eq!(mm::frame_stats().0, frames);
+                assert_eq!(crate::iommu::usage(), grants);
+            }
+            FAIL_INITIAL_AT.store(usize::MAX, core::sync::atomic::Ordering::Relaxed);
+            crate::kprintln!("NVMe partial init: all six OOM sites restored frame and grant counts");
+        }
         pub fn init(dev:''')
 replace('        let mut ctrl = driver::NvmeController::init(dev)?;', '''        for lose in [false, true] {
             driver::NvmeController::init(dev)?.probe_drop(lose);
+            if !lose { driver::NvmeController::probe_partial_init(dev); }
         }
         crate::exit_qemu(0x10);
         #[allow(unreachable_code)]
@@ -52,6 +74,6 @@ mkdir -p target
 # The probe exits before any rootfs access. No external rootfs download.
 tar -cf target/dyn-rootfs.tar --files-from /dev/null
 timeout 300 scripts/run-qemu.sh | tee target/serial.log
-for marker in 'NVMe drop checked: lost_reset=false frames=' 'NVMe reset timeout: retaining controller DMA frames' 'NVMe drop checked: lost_reset=true frames='; do
+for marker in 'NVMe drop checked: lost_reset=false frames=' 'NVMe partial init: all six OOM sites restored frame and grant counts' 'NVMe reset timeout: retaining controller DMA frames' 'NVMe drop checked: lost_reset=true frames='; do
     grep -aFq "$marker" target/serial.log
 done
