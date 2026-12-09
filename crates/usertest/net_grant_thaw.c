@@ -33,12 +33,15 @@ int main(void) {
     if (snap < 0) return 4;
     if (prctl(PR_GET_NO_NEW_PRIVS, 0L, 0L, 0L, 0L) != 0) return 8;
     long id = ioctl(snap, 0x524b0001UL, 0UL); /* RK_FREEZE */
-    if (id == 0) _exit(check_udp(18080, 0) &&
-        prctl(PR_GET_NO_NEW_PRIVS, 0L, 0L, 0L, 0L) == 1 ? 0 : 5);
+    if (id == 0) {
+        if (!check_udp(18080, 0) || prctl(PR_GET_NO_NEW_PRIVS, 0L, 0L, 0L, 0L) != 1) _exit(5);
+        if (prctl(PR_SET_NO_NEW_PRIVS, 0L, 0L, 0L, 0L) != -1 || errno != EINVAL) _exit(10);
+        _exit(prctl(PR_GET_NO_NEW_PRIVS, 0L, 0L, 0L, 0L) == 1 ? 0 : 11);
+    }
     if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0) return 9;
     if (id < 0 || !reaped(ioctl(snap, 0x524b0002UL, id))) return 6;
     if (!check_udp(18080, 1) || ioctl(snap, 0x524b0004UL, id) != 0) return 7;
-    puts("THAW authority: restored process retained restorer no_new_privs");
+    puts("THAW authority: restored no_new_privs remained set after prctl clear returned EINVAL");
     puts("NET grant: fork inherited endpoint, thaw denied it, source retained it");
     return 0;
 }

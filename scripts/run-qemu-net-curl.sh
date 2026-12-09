@@ -42,7 +42,7 @@ set -e
 LOG="$RUN_DIR/qemu-rustc.serial.log"
 echo "--- host server log ---"; cat "$WWW/server.log"
 [[ $rc -eq 0 ]] || { echo "FAIL: guest run rc=$rc" >&2; exit 1; }
-grep -Fq 'THAW authority: restored process retained restorer no_new_privs' "$LOG" || { echo 'FAIL: missing restored no_new_privs receipt' >&2; exit 1; }
+grep -Fq 'THAW authority: restored no_new_privs remained set after prctl clear returned EINVAL' "$LOG" || { echo 'FAIL: missing restored no_new_privs receipt' >&2; exit 1; }
 grep -Fq 'NET grant: fork inherited endpoint, thaw denied it, source retained it' "$LOG" || { echo 'FAIL: no fork/thaw authority proof in guest' >&2; exit 1; }
 grep -Fq 'NET egress: default tenant connect denied' "$LOG" || { echo 'FAIL: default-deny tenant was not exercised' >&2; exit 1; }
 if grep -aFq 'GET /egress-must-not-arrive' "$WWW/server.log"; then echo 'FAIL: ungranted request reached host' >&2; exit 1; fi
