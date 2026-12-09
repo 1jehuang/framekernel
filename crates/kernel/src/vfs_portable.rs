@@ -332,7 +332,15 @@ impl CowVfs {
     }
     /// Apply only to a fresh private target. Validate the complete tree and
     /// all budgets before publishing any names. Never follow imported links.
-    pub fn apply_portable_delta(&mut self, mut r: &[u8]) -> Result<(), VfsError> {
+    pub fn apply_portable_delta(&mut self, r: &[u8]) -> Result<(), VfsError> {
+        self.apply_portable_delta_with(r, fresh_ino)
+    }
+
+    fn apply_portable_delta_with(
+        &mut self,
+        mut r: &[u8],
+        mut issue_ino: impl FnMut() -> u64,
+    ) -> Result<(), VfsError> {
         if r.len() > MAX_BLOB
             || self.mounts.is_some()
             || self.userns.is_some()
@@ -496,14 +504,13 @@ impl CowVfs {
         if !ok {
             return Err(BAD);
         }
-        for (p, ino) in &mut inos.by_path {
+        for p in inos.by_path.keys() {
             if !matches!(
                 overlay.get(p).or_else(|| base.index.get(p)),
                 None | Some(OverlayEntry::Whiteout)
             ) {
                 return Err(BAD);
             }
-            *ino = fresh_ino();
         }
         // Alias records are resolved directly, never through other aliases,
         // symlinks, or walking user paths. Check inode hash collisions too.
@@ -547,6 +554,13 @@ impl CowVfs {
                 .ok_or(BAD)?
                 .clone();
             overlay.insert(p.into(), entry);
+        }
+        // Only orphan reservations still have zero here. Alias inode hashes
+        // are always odd. Do not consume global identities for rejected images.
+        for ino in inos.by_path.values_mut() {
+            if *ino == 0 {
+                *ino = issue_ino();
+            }
         }
         s.base = Some(base.clone());
         s.portable_base = Some(base);
@@ -735,9 +749,21 @@ mod tests {
         let snap = v.snapshot();
         assert!(snap.orphan_payload(&key).is_some());
         let mut target = CowVfs::new(100).portable_import_target();
+        let bytes = snap.encode_portable_delta().unwrap();
+        let mut invalid = bytes.clone();
+        invalid[..4].copy_from_slice(b"VFD2"); // alias format, but no aliases
+        assert_eq!(
+            target.apply_portable_delta_with(&invalid, || panic!("issued before validation")),
+            Err(BAD)
+        );
+        let mut issued = 0;
         target
-            .apply_portable_delta(&snap.encode_portable_delta().unwrap())
+            .apply_portable_delta_with(&bytes, || {
+                issued += 1;
+                fresh_ino()
+            })
             .unwrap();
+        assert_eq!(issued, 1);
         assert!(target.read_file("/tmp", "orphan").is_err());
         target.write_file("/tmp", "orphan", b"different").unwrap();
         assert_ne!(target.ino("/tmp/orphan"), path_ino("/tmp/orphan"));
