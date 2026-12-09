@@ -372,12 +372,19 @@ pub fn load(f: &LazyFile) -> Result<Arc<FileData>, ()> {
 
 /// Read `size` bytes at `lba` through `b` into frame-backed file data.
 fn fetch(b: &mut Backend, lba: u64, size: usize) -> Result<FileData, ()> {
-    let win = (b.max / 4096).max(1) * 4096;
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(win.min(size.div_ceil(4096) * 4096).max(4096))
-        .map_err(|_| ())?;
-    buf.resize(buf.capacity() / 4096 * 4096, 0);
     let mut out = FileData::new();
+    if size == 0 {
+        return Ok(out);
+    }
+    file_start(lba, 0, size as u64).map_err(|_| ())?;
+    let win = b.max / 4096 * 4096;
+    if win == 0 {
+        return Err(());
+    }
+    let buf_len = win.min(size.div_ceil(4096).checked_mul(4096).ok_or(())?);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(buf_len).map_err(|_| ())?;
+    buf.resize(buf_len, 0);
     let mut done = 0usize;
     while done < size {
         let want = (size - done).div_ceil(4096) * 4096;
@@ -394,6 +401,19 @@ fn fetch(b: &mut Backend, lba: u64, size: usize) -> Result<FileData, ()> {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn fetch_refuses_impossible_reads_before_io() {
+        let mut b = Backend {
+            read: Box::new(|_, _| panic!("unexpected device read")),
+            max: 4095,
+        };
+        assert!(fetch(&mut b, 0, 1).is_err());
+        assert_eq!(fetch(&mut b, u64::MAX, 0).unwrap().len(), 0);
+        b.max = 4096;
+        assert!(fetch(&mut b, u64::MAX - 6, 1).is_err());
+        assert!(fetch(&mut b, 0, usize::MAX).is_err());
+    }
 
     /// Mirror of scripts/rk-tar-index.py's encoder.
     fn encode(ents: &[(u8, u16, &str, u64, u64, [u8; 32])]) -> Vec<u8> {
