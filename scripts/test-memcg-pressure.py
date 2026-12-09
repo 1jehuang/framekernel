@@ -36,6 +36,25 @@ class PressureEvidence(unittest.TestCase):
         self.assertFalse(check(seq[:6] + [peer, victim, seq[-1]], True))
         self.assertFalse(check([ap] + seq[:3] + seq[4:], True))
 
+    def test_post_reap_receipts(self):
+        parent = 'MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact'
+        peer = 'MEMCG-PEER-READBACK 1024 pages charged, validated and released'
+        seq = self.rows[:-1] + [parent, peer, self.rows[-1]]
+        self.assertTrue(check(seq, require_post_reap=True))
+        for receipt in (parent, peer):
+            i = seq.index(receipt)
+            rest = seq[:i] + seq[i+1:]
+            for replacement in ([], [receipt, receipt], [receipt.split()[0]], [receipt + ' extra']):
+                with self.subTest(receipt=receipt, replacement=replacement):
+                    self.assertFalse(check(seq[:i] + replacement + seq[i+1:], require_post_reap=True))
+            for j in range(len(rest) + 1):
+                if j != i:
+                    self.assertFalse(check(rest[:j] + [receipt] + rest[j:], require_post_reap=True))
+        for bad in ('MEMCG-LAUNCH-FAIL', 'MEMCG-LAUNCH-UNLIMITED no quota: child status 0',
+                    'MEMCG-LAUNCH-REUS', 'MEMCG-PEER-READBACK 1023 pages', peer):
+            self.assertFalse(check(seq + [bad], require_post_reap=True))
+            self.assertTrue(check(seq + [bad]))  # historical mode
+
     def test_invalid_measurement(self):
         for i, old, new in [(0, 'peer=2', 'peer=1'), (1, 'peer=2', 'peer=3'),
                             (1, 'used=8192', 'used=4097'), (2, 'end=12288', 'end=12000'),

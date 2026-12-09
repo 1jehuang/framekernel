@@ -59,9 +59,5 @@ need() { grep -aq "$2" "$RUN/boot$1.log" || { echo "boot $1: missing '$2'" >&2; 
 
 boot 1 quota
 need 1 'tenant memory quota: Firmware(16384)'; need 1 'memcg launch quota: 16384 frames'
-# Reject duplicates, missing requests and post-reap progress presented as overlap.
-python3 scripts/check-memcg-pressure.py --require-weights "$RUN/boot1.log"
-need 1 'MEMCG-LAUNCH-KILLED'
-need 1 'MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact'
-need 1 'MEMCG-PEER-READBACK 1024 pages'
-need 1 '\[memcg-peer\] PASS'
+# Validate kernel samples, verified reap and ordered userspace readbacks together.
+python3 scripts/check-memcg-pressure.py --require-weights --require-post-reap "$RUN/boot1.log"

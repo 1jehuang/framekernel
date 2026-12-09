@@ -12,12 +12,31 @@ WEIGHTS = ('[memcg-weight] peer retained 800 at all three pressure samples',
            'MEMCG-PEER-WEIGHT new session default 100, configured 700 retained')
 
 
-def check(lines, require_weights=False):
+# These userspace checks run sequentially after reap, not during pressure.
+POST_REAP = ('MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact',
+             'MEMCG-PEER-READBACK 1024 pages charged, validated and released')
+PEER_CURRENT = re.compile(r'MEMCG-PEER-CURRENT before=\d+ peak=\d+ after=\d+', re.ASCII)
+
+
+def check(lines, require_weights=False, require_post_reap=False):
+    receipts = 0
     step = last = phase = 0
     ids = None
     weights = []
     for line in lines:
         line = line.rstrip('\r\n')
+        if require_post_reap and ('MEMCG-LAUNCH' in line or 'MEMCG-PEER' in line):
+            if receipts < len(POST_REAP) and line == POST_REAP[receipts]:
+                if phase != 2:
+                    return False
+                receipts += 1
+                continue
+            # Leave the reap and weight checks to their existing handlers. All
+            # other guest outcomes (including FAIL and UNLIMITED) contradict
+            # this quota run, even if followed by a valid-looking receipt.
+            if ('MEMCG-LAUNCH-KILLED' not in line and line != WEIGHTS[2]
+                    and not PEER_CURRENT.fullmatch(line)):
+                return False
         if '[memcg-pressure]' in line:
             match = SAMPLE.fullmatch(line)
             if not match:
@@ -48,7 +67,7 @@ def check(lines, require_weights=False):
             phase = 2
         elif '[memcg-peer] PASS' in line:
             match = PASS.fullmatch(line)
-            if phase != 2 or not match:
+            if phase != 2 or not match or (require_post_reap and receipts != len(POST_REAP)):
                 return False
             vt, victim, pt, peer = map(int, match.groups())
             if vt == pt or (peer, victim) != ids[:2]:
@@ -62,6 +81,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log')
     parser.add_argument('--require-weights', action='store_true')
+    parser.add_argument('--require-post-reap', action='store_true',
+                        help='require ordered parent reuse and peer readback receipts')
     args = parser.parse_args()
     with open(args.log, errors='replace') as src:
-        sys.exit(0 if check(src, args.require_weights) else 'invalid peer pressure evidence')
+        sys.exit(0 if check(src, args.require_weights, args.require_post_reap) else 'invalid peer pressure evidence')
