@@ -48,3 +48,17 @@ Use the EFI above and its matching `boot_uefi.pdb` (SHA-256 `42e9adb6f5162d27a62
 | `python3 scripts/check-entry-semantics.py --selftest` | 6,514 differential runs, 800 branch cases, no mismatches; all 11 altered models detected. | `c50140b3f1dd6e23380f2326fd229f1bab6471a252592fb7d5e149b4eff97125` |
 
 The differential checker declined the three trap-frame `test BYTE PTR [rsp+offset],0x3` forms (offsets `0x8`, `0x10`, `0x28`); its mismatch count does not cover them. Logs are `linked-entry-usercopy.log` and `linked-entry-semantics.log` in the local build directory above. These results do not certify the compiler or constitute either reviewer's decision.
+
+### Follow-up: secondary CPU startup (local tests only)
+
+The `c9d4aa0` boots above did not establish that secondary CPUs enabled the protections. `c211087334f68c7674716ac423b475da80da7420` moves initialization before secondary CPU startup. In a separate instrumented build, omitting that initialization made the secondary CPU report neither SMEP nor SMAP enabled when both were expected; the guest stopped with exit 35.
+
+The uninstrumented `c211087` EFI has SHA-256 `b275172f0ecfeba1dffd4ecaf7be2f19c8c39f13a2bdd3cc8eaf9fad26e90fba`. Three four-vCPU boots used that image:
+
+| Configuration | Observation | Serial SHA-256 |
+|---|---|---|
+| TCG, SMEP and SMAP exposed | Stray user read faulted; all three secondary CPUs executed Ring 3 probes. This boot did not measure each CPU's CR4. | `267a0ce42589071b89852b4a79dd8f3db5c85821db88d6bc4de02894db6b5262` |
+| KVM, PCID on, INVPCID hidden | Eight recycled PCIDs observed their new owner's frame. | `d97fe9033f89742ad4326cb5967d1c397e97b31265a6bf98dd76269bed4a53b1` |
+| KVM, PCID on, INVPCID exposed | Same eight successful observations; not an instruction trace. | `945a9f9bc8fec764a3ea5fd439f06f6b00a611224817aacab78da8c5da09f16a` |
+
+These are engineering results for a different image, not replacement signatures or physical-host qualification. The disposition at the top is unchanged.
