@@ -710,56 +710,15 @@ mod x86_64 {
         if !crate::tlb_retire::may_release(true, crate::tlb::flush_all_cpus_scoped(user_root)) {
             return Err("TLB shootdown not acknowledged; address space leaked");
         }
-        fn free_level(table: u64, level: usize) {
-            for i in 0..512 {
-                // SAFETY: `table` is a live, no-longer-active user page table frame.
-                let e = unsafe {
-                    (crate::phys::ptr::<u64>(table) as *const u64)
-                        .add(i)
-                        .read_volatile()
-                };
-                let live = if level == 1 {
-                    leaf_live(e)
-                } else {
-                    e & FLAG_PRESENT != 0
-                };
-                if !live {
-                    continue;
-                }
-                if level > 1
-                    && crate::pt_share::is_shared_link(e)
-                    && crate::cowref::put(e & ADDR_MASK) == crate::cowref::Put::Shared
-                {
-                    // Lazily shared table: another link keeps it.
-                } else if level > 1 && e & FLAG_HUGE == 0 {
-                    free_level(e & ADDR_MASK, level - 1);
-                } else if level == 1 && e & FLAG_SHARED == 0 {
-                    mm::dealloc_frame(PhysFrame::from_cleared_leaf(e & ADDR_MASK));
-                } else if level == 1 {
-                    mm::shared_dec(mm::SharedFrame::from_shared_leaf(e & ADDR_MASK));
-                }
-            }
-            mm::dealloc_frame(PhysFrame::from_cleared_leaf(table));
-        }
         // Every CPU dropped all PCIDs' entries above: the PCID may be reused.
         let shadow = pcid::TABLE.release(root);
         if shadow != 0 {
             // Borrowed lower half; only the shadow PML4 frame is owned.
             mm::dealloc_frame(PhysFrame::from_cleared_leaf(shadow));
         }
-        // Slots 0..256 are user space (the kernel lives only in 256..511).
-        for slot in 0..256 {
-            // SAFETY: `root` is an inactive PML4 frame created by `create_user_pml4`.
-            let e = unsafe {
-                (crate::phys::ptr::<u64>(root) as *const u64)
-                    .add(slot)
-                    .read_volatile()
-            };
-            if e & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT | FLAG_USER && e & FLAG_HUGE == 0 {
-                free_level(e & ADDR_MASK, 3);
-            }
-        }
-        mm::dealloc_frame(PhysFrame::from_cleared_leaf(root));
+        // Use the same shared-link walk as fork rollback, starting at level 4:
+        // even a top-level PDPT can still belong to another live root.
+        super::destroy(&mut Hardware, root, 4);
         Ok(())
     }
 
@@ -3123,7 +3082,7 @@ mod fork_tree {
     }
     pub(super) fn destroy(m: &mut impl ForkMemory, table: u64, level: usize) {
         if level != 0 {
-            let indices = if level == 4 { 0..2 } else { 0..512 };
+            let indices = if level == 4 { 0..256 } else { 0..512 };
             for i in indices {
                 let e = m.entry(table, i);
                 if level == 4 && e & FLAG_USER == 0 {
@@ -3134,14 +3093,12 @@ mod fork_tree {
                 } else {
                     e & FLAG_PRESENT != 0
                 };
-                if !live {
+                if !live || (level > 1 && e & FLAG_HUGE != 0) {
                     continue;
                 }
-                if level == 1 && is_alias_leaf(e) {
+                if level == 1 && e & FLAG_SHARED != 0 {
                     m.unshare(e & ADDRESS);
-                } else if level > 1
-                    && crate::pt_share::is_shared_link(e)
-                    && m.cow_put(e & ADDRESS)
+                } else if level > 1 && crate::pt_share::is_shared_link(e) && m.cow_put(e & ADDRESS)
                 {
                     // Lazily shared table (O(1) fork): another link still
                     // holds it and its subtree; only our reference goes.
@@ -4895,6 +4852,24 @@ mod fork_tests {
                 assert_eq!(path(&m, r).iter().fold(!0, |a, e| a & e) & FLAG_WRITABLE, 0);
             }
         }
+    }
+
+    #[test]
+    fn dropping_untouched_snapshot_retains_live_parent_pdpt_and_leaves() {
+        let mut m = Memory {
+            remaining: 100,
+            ..Default::default()
+        };
+        let (parent, _, leaf) = lazy_tree(&mut m, 4);
+        let original = path(&m, parent);
+        for _ in 0..3 {
+            let snapshot = share_tree(&mut m, parent).unwrap();
+            destroy(&mut m, snapshot, 4);
+            assert_eq!(path(&m, parent)[1..], original[1..]);
+            assert!(m.pages.contains_key(&leaf));
+        }
+        destroy(&mut m, parent, 4);
+        assert!(m.pages.is_empty() && m.cow.is_empty());
     }
 
     #[test]
