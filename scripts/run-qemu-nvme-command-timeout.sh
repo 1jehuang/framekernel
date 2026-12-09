@@ -134,6 +134,9 @@ tar -cf target/dyn-rootfs.tar --files-from /dev/null
 # run-qemu.sh resizes this private file to 8 MiB and stages the tar at LBA 100.
 python3 - <<'PY'
 with open('target/nvme-scratch.img', 'xb') as disk:
+    # Both blocked write_sector calls target LBA 0 with zeros. A zero-filled
+    # image cannot distinguish refusal from an unintended media write.
+    disk.write(bytes(1 + i % 255 for i in range(512)))
     disk.seek(6 * 512)
     disk.write(bytes([0x39]) * 512)
     disk.write(bytes((i * 37 + 11) & 255 for i in range(512)))
@@ -151,10 +154,13 @@ grep -aFq 'NVMe outstanding probe: reset lost, same probe frame pinned and grant
 # An administrative completion or guest-side buffer echo cannot satisfy this.
 python3 - <<'PY'
 with open('target/nvme-scratch.img', 'rb') as disk:
+    if disk.read(512) != bytes(1 + i % 255 for i in range(512)):
+        raise SystemExit('refused NVMe write changed LBA 0')
     disk.seek(6 * 512)
     expected = (bytes([0x39]) * 512, bytes(255 - ((i * 37 + 11) & 255) for i in range(512)), bytes([0x72]) * 512)
     for lba, data in enumerate(expected, 6):
         if disk.read(512) != data:
             raise SystemExit(f'post-reset host readback mismatch at LBA {lba}')
 print('NVMe post-reset host readback: sector 7 updated; sectors 6 and 8 preserved')
+print('NVMe refused write host readback: all 512 seeded bytes at sector 0 preserved')
 PY
