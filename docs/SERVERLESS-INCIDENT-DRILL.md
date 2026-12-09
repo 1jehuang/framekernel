@@ -38,3 +38,9 @@ Copy this blank table into the drill record. **Not run** means there is no accep
 1. Record separate decisions for job acceptance, result submission and storage publication under the old generation, including an in-flight operation. Record the replacement write grant separately. Correlate authority-side sequence numbers or trace IDs to establish fence-before-grant order; timestamps from different guest clocks are insufficient.
 2. Record the last independently acknowledged commit, selected manifest digest and verified restored digest, or the explicit refusal and evidence that no writer became active. For loss before acknowledgement record the independently observed publication outcome rather than assuming success or loss.
 3. State the recovery targets before running. Record the timing boundaries and clock source, and the last acknowledged work actually recovered. On refusal, record time to refusal, not a successful recovery time.
+
+### Distinguish a delayed reply from a late commit
+
+Use two distinct request IDs in the stale-source drill. For the first, let the storage authority commit the old writer's request **before** the fence, but delay delivery of its reply until afterward. Its earlier commit must remain in the audit history; the late reply is not evidence of a second commit. For the second, pause the request before the authority changes the workspace head. Confirm the fence, then resume that request with the old generation. It must not change the head, even if its expected digest matches again.
+
+For each request record its ID, execution generation, authority-side commit or refusal, and resulting head. Read back the head independently after both requests settle. A client timeout or error is insufficient: if the authority cannot establish whether a write committed before the fence, leave the outcome **unverified** and do not grant replacement writes. These are drill instructions, not results.
