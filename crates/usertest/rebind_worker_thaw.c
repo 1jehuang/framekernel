@@ -94,8 +94,19 @@ int main(void) {
   CHECK(ioctl(fd, 0x524b000aUL, &req) == -1 && errno == EBADF);
   req.output = fileno(tx);
   CHECK(ioctl(fd, 0x524b000aUL, &req) == -1 && errno == EINVAL);
-  CHECK(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD);
+  req.output = a[1]; /* Correct directions, but both ends of the same pipe. */
+  CHECK(ioctl(fd, 0x524b000aUL, &req) == -1 && errno == EINVAL);
+  req.output = b[0]; /* A read capability cannot supply a worker output. */
+  CHECK(ioctl(fd, 0x524b000aUL, &req) == -1 && errno == EBADF);
+  req.input = a[1];
   req.output = b[1];
+  CHECK(ioctl(fd, 0x524b000aUL, &req) == -1 && errno == EBADF);
+  CHECK(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD);
+  char probe;
+  CHECK(write(a[1], "I", 1) == 1 && read(a[0], &probe, 1) == 1 && probe == 'I');
+  CHECK(write(b[1], "O", 1) == 1 && read(b[0], &probe, 1) == 1 && probe == 'O');
+  dprintf(1, "REBIND-REFUSED-PIPES-INTACT\n");
+  req.input = a[0];
   int restored = ioctl(fd, 0x524b000aUL, &req);
   CHECK(restored > 0);
   CHECK(!close(a[0]) && !close(b[1]) && !fclose(tx) && !fclose(rx));
