@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Shared serial output is workload evidence, not an authenticated channel.
+set -eu
+case ${2:?expected source or prebuilt} in
+  source) id=61-jcode-exec;;
+  prebuilt) id=61-jexec-diag;;
+  *) exit 2;;
+esac
+awk -v id="$id" -v strict="${3:-0}" '
+  BEGIN {
+    need["[rust-kernel] scripted acceptance " id " passed"]=1
+    need["jcode exec-worker: 16 outstanding reads matched their request IDs"]=1
+    if (strict == 1) {
+      need["[rust-kernel] scripted acceptance 59-hook-group passed"]=1
+      need["jcode exec-worker: in-flight hook cancelled and reaped, follow-up ID matched"]=1
+      need["jcode exec-worker: overlapping peer hook completed after target group was reaped"]=1
+      need["jcode exec-worker: overlapping peer hook completed after timed-out group was reaped"]=1
+      need["[rust-kernel] scripted acceptance 62-jexec-peer passed"]=1
+    }
+  }
+  { sub(/\r$/, ""); delete need[$0] }
+  END { for (m in need) { print "Missing worker receipt: " m > "/dev/stderr"; failed=1 }; exit failed }
+' "${1:?expected serial log}"

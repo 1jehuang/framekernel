@@ -73,25 +73,11 @@ guarded_builds=(build 20-cargo-test)
 if [[ -z "${JCODE_PREBUILT:-}" ]]; then
   mode_markers+=('scripted acceptance 30-cargo-vendor-test passed')
   guarded_builds+=(30-cargo-vendor-test)
-elif [[ -z "${JCODE_INPUT_STAGE:-}" ]]; then
-  mode_markers+=(
-    'jcode exec-worker: 16 outstanding reads matched their request IDs'
-    'scripted acceptance 61-jexec-diag passed'
-  )
 fi
 if [[ -n ${JCODE_INPUT_STAGE:-} ]]; then
-  mode_markers+=(
-    'jcode exec-worker: 16 outstanding reads matched their request IDs'
-    'scripted acceptance 61-jcode-exec passed'
-  )
-fi
-if [[ ${JCODE_SMOKE_DESCENDANTS:-0} == 1 && -n ${JCODE_INPUT_STAGE:-}${JCODE_PREBUILT:-} ]]; then
-  mode_markers+=(
-    'scripted acceptance 59-hook-group passed'
-    'jcode exec-worker: overlapping peer hook completed after target group was reaped'
-    'jcode exec-worker: overlapping peer hook completed after timed-out group was reaped'
-    'scripted acceptance 62-jexec-peer passed'
-  )
+  bash "$ROOT/scripts/check-jexec-receipts.sh" "$SERIAL_LOG" source "${JCODE_SMOKE_DESCENDANTS:-0}"
+elif [[ -n ${JCODE_PREBUILT:-} ]]; then
+  bash "$ROOT/scripts/check-jexec-receipts.sh" "$SERIAL_LOG" prebuilt "${JCODE_SMOKE_DESCENDANTS:-0}"
 fi
 bash "$ROOT/scripts/check-sandbox-receipts.sh" "$SERIAL_LOG"
 for marker in "${mode_markers[@]}" \
