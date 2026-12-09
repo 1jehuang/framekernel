@@ -104,6 +104,8 @@ s = s.replace(anchor, '''        for admin in [true, false] {
         for (i, b) in sector.iter().enumerate() {
             assert_eq!(*b, ((i * 37 + 11) & 255) as u8, "post-reset sector mismatch");
         }
+        for b in &mut sector { *b ^= 0xff; }
+        recovered_ctrl.write_sector(7, &sector)?;
         drop(recovered_ctrl);
         crate::kprintln!("NVMe post-reset I/O: all 512 seeded bytes matched at sector 7");
         crate::kprintln!("NVMe late completion: both queues blocked until reset; fresh Identify passed");
@@ -132,8 +134,10 @@ tar -cf target/dyn-rootfs.tar --files-from /dev/null
 # run-qemu.sh resizes this private file to 8 MiB and stages the tar at LBA 100.
 python3 - <<'PY'
 with open('target/nvme-scratch.img', 'xb') as disk:
-    disk.seek(7 * 512)
+    disk.seek(6 * 512)
+    disk.write(bytes([0x39]) * 512)
     disk.write(bytes((i * 37 + 11) & 255 for i in range(512)))
+    disk.write(bytes([0x72]) * 512)
 PY
 timeout 300 scripts/run-qemu.sh | tee target/serial.log
 grep -aE "IOMMU: $unit unit 0 at .* translating" target/serial.log
@@ -144,3 +148,13 @@ grep -aFq 'NVMe outstanding probe: reset confirmed, probe frame unpinned and gra
 grep -aFq 'NVMe late completion: both queues blocked until reset; fresh Identify passed' target/serial.log
 grep -aFxq $'NVMe post-reset I/O: all 512 seeded bytes matched at sector 7\r' target/serial.log || grep -aFxq 'NVMe post-reset I/O: all 512 seeded bytes matched at sector 7' target/serial.log
 grep -aFq 'NVMe outstanding probe: reset lost, same probe frame pinned and granted, retries refused' target/serial.log
+# An administrative completion or guest-side buffer echo cannot satisfy this.
+python3 - <<'PY'
+with open('target/nvme-scratch.img', 'rb') as disk:
+    disk.seek(6 * 512)
+    expected = (bytes([0x39]) * 512, bytes(255 - ((i * 37 + 11) & 255) for i in range(512)), bytes([0x72]) * 512)
+    for lba, data in enumerate(expected, 6):
+        if disk.read(512) != data:
+            raise SystemExit(f'post-reset host readback mismatch at LBA {lba}')
+print('NVMe post-reset host readback: sector 7 updated; sectors 6 and 8 preserved')
+PY
