@@ -32,6 +32,10 @@ pub const NVME_DOORBELL_WINDOW: u64 = 0x4000;
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures
         dstrd > 15 ==> r.is_none(),
+        dstrd <= 15 ==> ({
+            let expected = 0x1000 + (2 * (qid as int) + (completion as int)) * ((4u64 << dstrd) as int);
+            match r { Some(off) => off == expected, None => expected + 4 > NVME_DOORBELL_WINDOW }
+        }),
         match r {
             Some(off) => off >= 0x1000 && off % 4 == 0 && off + 4 <= NVME_DOORBELL_WINDOW,
             None => true,

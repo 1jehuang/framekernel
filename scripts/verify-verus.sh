@@ -310,6 +310,8 @@ MUTANTS=(
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|(ADMIN_QUEUE_DEPTH as usize - 1)) * ADMIN_ENTRY_SIZE|(ADMIN_QUEUE_DEPTH as usize)) * ADMIN_ENTRY_SIZE|ENA admin slot leaves its frame"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|pub const ENA_RING_DEPTH: usize = 256;|pub const ENA_RING_DEPTH: usize = 512;|ENA I/O slot leaves its frame"
   "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|    if off + 4 <= NVME_DOORBELL_WINDOW {|    if off <= NVME_DOORBELL_WINDOW {|NVMe doorbell straddles the window end"
+  "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|let idx = 2 * qid as u64 + completion as u64;|let idx = 2 * qid as u64;|NVMe completion doorbell aliases submission doorbell"
+  "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|    if off + 4 <= NVME_DOORBELL_WINDOW {|    if off + 4 < NVME_DOORBELL_WINDOW {|NVMe refuses the last valid doorbell register"
   "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|nlb: (pages * 8 - 1) as u16,|nlb: (pages * 8) as u16,|NVMe NLB reads one block past the bounce frames"
   "crates/hal/verus/pci_cfg.rs|crates/hal/src/pci_cfg.rs|(((dev & 0x1F) as u32) << 11)|(((dev & 0x3F) as u32) << 11)|PCI CONFIG_ADDRESS device field spills into the bus"
   "crates/hal/verus/tlb_plan.rs|crates/hal/src/tlb_plan.rs|    va < 0x0000_8000_0000_0000 |    va < 0x0001_0000_0000_0000 |INVPCID type 0 issued with a non-canonical address (#GP)"
