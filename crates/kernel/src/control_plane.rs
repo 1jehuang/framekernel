@@ -262,5 +262,19 @@ pub fn selftest() -> Result<(), &'static str> {
     {
         return Err("control-plane duplicate PID slot refund");
     }
+    // Keep the running limit slack: these refusals must come from retained entries.
+    let mut bounded = ProcessTable::with_limits(3, 2);
+    let root = bounded.spawn_root(owner, vfs.fork(), SandboxRng::from_hardware()).map_err(|_| "root admission")?;
+    let child = bounded.fork_process(root).map_err(|_| "child admission")?;
+    bounded.exit_process(child, 17).map_err(|_| "child exit")?;
+    if bounded.fork_process(root) != Err(-crate::proc::EAGAIN)
+        || bounded.spawn_root(owner, vfs.fork(), SandboxRng::from_hardware()) != Err(-crate::proc::EAGAIN)
+        || bounded.spawn_root(peer, vfs.fork(), SandboxRng::from_hardware()) != Ok(3)
+        || bounded.wait4(root, child as i64) != Ok((child, 17))
+        || bounded.fork_process(root) != Ok(4)
+        || bounded.fork_process(root) != Err(-crate::proc::EAGAIN)
+    {
+        return Err("control-plane retained-entry budget");
+    }
     Ok(())
 }

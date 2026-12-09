@@ -47,13 +47,22 @@ pub struct ProcessEntry {
 pub struct ProcessTable {
     next_pid: Pid,
     max_pids_per_tenant: usize,
+    max_entries_per_tenant: usize,
+    entries_per_tenant: BTreeMap<TenantId, usize>,
     procs: BTreeMap<Pid, ProcessEntry>,
     running_per_tenant: BTreeMap<TenantId, usize>,
 }
 
 impl ProcessTable {
     pub fn new(max_pids_per_tenant: usize) -> Self {
+        // Leave room for one full generation of exited processes awaiting wait4.
+        Self::with_limits(max_pids_per_tenant, max_pids_per_tenant.saturating_mul(2))
+    }
+
+    pub fn with_limits(max_pids_per_tenant: usize, max_entries_per_tenant: usize) -> Self {
         Self {
+            max_entries_per_tenant,
+            entries_per_tenant: BTreeMap::new(),
             next_pid: 1,
             max_pids_per_tenant,
             procs: BTreeMap::new(),
@@ -73,7 +82,9 @@ impl ProcessTable {
         vfs: CowVfs,
         rng: SandboxRng,
     ) -> Result<Pid, i64> {
-        if self.tenant_pid_count(tenant) >= self.max_pids_per_tenant {
+        if self.tenant_pid_count(tenant) >= self.max_pids_per_tenant
+            || self.entries_per_tenant.get(&tenant).copied().unwrap_or(0) >= self.max_entries_per_tenant
+        {
             return Err(-EAGAIN);
         }
         let pid = self.next_pid;
@@ -90,6 +101,7 @@ impl ProcessTable {
                 cpu_stat: ProcCpuStat::default(),
             },
         );
+        *self.entries_per_tenant.entry(tenant).or_insert(0) += 1;
         *self.running_per_tenant.entry(tenant).or_insert(0) += 1;
         Ok(pid)
     }
@@ -98,7 +110,9 @@ impl ProcessTable {
     /// mandatorily re-seeds the child's CSPRNG before returning.
     pub fn fork_process(&mut self, parent_pid: Pid) -> Result<Pid, i64> {
         let tenant = self.procs.get(&parent_pid).ok_or(-ESRCH)?.tenant;
-        if self.tenant_pid_count(tenant) >= self.max_pids_per_tenant {
+        if self.tenant_pid_count(tenant) >= self.max_pids_per_tenant
+            || self.entries_per_tenant.get(&tenant).copied().unwrap_or(0) >= self.max_entries_per_tenant
+        {
             return Err(-EAGAIN);
         }
         let parent = self.procs.get_mut(&parent_pid).ok_or(-ESRCH)?;
@@ -119,6 +133,7 @@ impl ProcessTable {
                 cpu_stat: ProcCpuStat::default(),
             },
         );
+        *self.entries_per_tenant.entry(tenant).or_insert(0) += 1;
         *self.running_per_tenant.entry(tenant).or_insert(0) += 1;
         Ok(pid)
     }
@@ -150,10 +165,16 @@ impl ProcessTable {
                     ProcState::Exited(c) => c,
                     ProcState::Running => 0,
                 };
-                (p.pid, code)
+                (p.pid, code, p.tenant)
             });
 
-        if let Some((pid, code)) = found {
+        if let Some((pid, code, tenant)) = found {
+            let count = self.entries_per_tenant.get_mut(&tenant).expect("retained process charge");
+            *count -= 1;
+            if *count == 0 {
+                self.entries_per_tenant.remove(&tenant);
+                self.running_per_tenant.remove(&tenant);
+            }
             self.procs.remove(&pid);
             Ok((pid, code))
         } else {
