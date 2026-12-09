@@ -48,3 +48,5 @@ LIVE_TRANSPORT=rebind PEER_WORKER_BIN=/path/to/jcode scripts/run-qemu-live-worke
 | `0e8b86562d2f408b6a30c4fedcc0971b76a7a7bc92dc276051c62371198792c9` | Fresh-pipe guest tar |
 | `ecd7dfc94e62cac6afe10ab2f175b328063b14cb80520a56464438907f3c2574` | Fresh-pipe serial |
 | `ef7f5eddb31d1c38682155e50c26383df6ce1e1d38940645c3187b21c70e202d` | Plain THAW serial |
+
+**Two-vCPU replay:** `LIVE_SMP=2 LIVE_TRANSPORT=rebind PEER_WORKER_BIN=/path/to/jcode scripts/run-qemu-live-worker-revision.sh f0aec85` also passed, using the tracked source and newly built EFI. Serial SHA-256: `a5723a13501cfd78bc9881b9a5f87b1f208a9672bc5e2805e23e83fa504c0292`. The client was outside the restored tree but inside the same guest and scheduler root. This is not a network reconnection, cross-root grant, or hardware recovery test.
