@@ -14,6 +14,7 @@ hal = { path = "../hal" }
 kernel = { path = "../kernel" }
 
 [features]
+retained-probe = ["kernel/retained-probe", "xboot-principal"]
 memcg-peer-probe = ["kernel/memcg-peer-probe"]
 xboot-principal = ["kernel/xboot-principal"]
 xboot-peer = ["kernel/xboot-peer"]

@@ -1,0 +1,21 @@
+"""Report deltas from the live source, before any retained handles."""
+import re
+import sys
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text(errors='replace').replace('\r', '')
+rows = []
+for line in text.splitlines():
+    if line.startswith('[retained]'):
+        match = re.fullmatch(r'\[retained\] live=(\d+) frames=(\d+) witness=(\d+) cas=(\d+) heap_bytes=(\d+)', line)
+        if not match:
+            sys.exit(f'malformed sample: {line}')
+        rows.append(tuple(map(int, match.groups())))
+if [r[0] for r in rows] != [0, 1, 2, 4, 8, 16, 8, 4, 2, 1, 0] or text.splitlines().count('RETAIN-PASS') != 1:
+    sys.exit('missing or out-of-order retained handle evidence')
+_, f0, _, c0, h0 = rows[0]
+print('handles,allocated_frames_delta,private_witness_frames,shared_cas_frames_delta,unclassified_frames_delta,heap_requested_bytes_delta')
+for count, frames, witness, cas, heap in rows:
+    if witness != count:
+        sys.exit(f'expected {count} distinct non-source anonymous frames, observed {witness}')
+    print(count, frames-f0, witness, cas-c0, frames-f0-witness-(cas-c0), heap-h0, sep=',')

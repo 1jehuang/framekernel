@@ -705,6 +705,8 @@ pub(in crate::linux_abi) fn stats() -> [u64; 4] {
     let Some(store) = current_store() else {
         return [0; 4];
     };
+    #[cfg(feature = "retained-probe")]
+    retained_probe::sample(&store);
     [
         store.freeze_ns.load(Ordering::Relaxed),
         store.thaw_ns.load(Ordering::Relaxed),
@@ -993,3 +995,6 @@ mod thaw_tests {
         assert_eq!(s.rq.runnable(), 2);
     }
 }
+
+#[cfg(feature = "retained-probe")]
+mod retained_probe;
