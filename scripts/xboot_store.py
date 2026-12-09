@@ -38,7 +38,10 @@ def stage_with(directory, write):
 
 
 def stage(directory, data):
-    return stage_with(directory, lambda f: f.write(data))
+    def write_record(f):
+        if f.write(data) != len(data):
+            raise OSError('short workspace head write')
+    return stage_with(directory, write_record)
 
 
 def headpath(root, workspace):

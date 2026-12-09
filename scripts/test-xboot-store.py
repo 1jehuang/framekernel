@@ -155,6 +155,24 @@ class Publication(unittest.TestCase):
         store.restore_file(self.root, 'ws', dest)
         self.assertEqual(dest.read_bytes(), b'new')
 
+    def test_short_head_write_preserves_previous_head(self):
+        make_temp = tempfile.NamedTemporaryFile
+
+        def partial_head(**kwargs):
+            f = make_temp(**kwargs)
+            if kwargs['dir'] == self.root / 'heads':
+                write = f.write
+                f.write = lambda data: write(data[:-1])
+            return f
+
+        with patch.object(tempfile, 'NamedTemporaryFile', partial_head):
+            with self.assertRaisesRegex(OSError, 'short workspace head write'):
+                store.publish(self.root, 'ws', b'new', self.old)
+        self.assertEqual(store.read(self.root, 'ws'), b'old')
+        self.assertEqual(list((self.root / 'heads').glob('.stage-*')), [])
+        store.publish(self.root, 'ws', b'new', self.old)
+        self.assertEqual(store.read(self.root, 'ws'), b'new')
+
     def test_before_replace(self):
         self.crash('before-replace', b'old')
 
