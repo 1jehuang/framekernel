@@ -9,6 +9,9 @@ mkdir -p "$D/esp/EFI/BOOT" "$D/root/bin"
 cp "${PEER_EFI:-target/x86_64-unknown-uefi/release/boot-uefi.efi}" "$D/esp/EFI/BOOT/BOOTX64.EFI"
 # Reuse the kernel's single-program snapshot acceptance entry point.
 if [[ -n ${PEER_WORKER_BIN:-} ]]; then
+  calls=${PEER_WORKER_CALLS:-32}
+  [[ $calls =~ ^[1-9][0-9]{0,3}$ ]] || { echo 'PEER_WORKER_CALLS must be 1..9999' >&2; exit 2; }
+  printf 'worker_calls_per_arm=%s\n' "$calls" > "$D/plan.txt"
   mkdir -p "$D/root/"{workspace,usr/lib,lib64}
   printf '%s\n' framekernel-read-peer > "$D/root/workspace/peer.txt"
   cp "$PEER_WORKER_BIN" "$D/root/bin/jcode"
@@ -16,7 +19,7 @@ if [[ -n ${PEER_WORKER_BIN:-} ]]; then
   ldd "$PEER_WORKER_BIN" > "$D/ldd.txt"
   while read -r lib; do cp -L "$lib" "$D/root/usr/lib/"; done < <(awk '$2 == "=>" && $3 ~ /^\// {print $3}' "$D/ldd.txt")
   cp -L /lib64/ld-linux-x86-64.so.2 "$D/root/lib64/"
-  cc -DWORKER_PEER -Wall -Wextra -Werror -O2 -static crates/usertest/quota_peer_read.c -o "$D/root/bin/snap_xboot"
+  cc -DWORKER_PEER -DWORKER_CALLS="$calls" -Wall -Wextra -Werror -O2 -static crates/usertest/quota_peer_read.c -o "$D/root/bin/snap_xboot"
   sha256sum "$PEER_WORKER_BIN" "$D/root/bin/jcode" > "$D/worker.sha256"
   tar --format=ustar -C "$D/root" -cf "$D/root.tar" bin workspace usr lib64
 else
@@ -41,5 +44,5 @@ scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine 
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot || rc=$?
 [[ $rc == 33 ]] || { tail -40 "$D/serial.log"; exit 1; }
 grep -aq '^PEER-PASS' "$D/serial.log"
-if [[ -n ${PEER_WORKER_BIN:-} ]]; then exec python3 scripts/report-worker-peer.py "$D/serial.log"; fi
+if [[ -n ${PEER_WORKER_BIN:-} ]]; then exec python3 scripts/report-worker-peer.py "$D/serial.log" "$calls"; fi
 python3 scripts/report-quota-peer.py "$D/serial.log"

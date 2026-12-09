@@ -5,7 +5,9 @@ import sys
 from pathlib import Path
 
 
-def summarize(text):
+def summarize(text, planned=32):
+    if not 1 <= planned <= 9999:
+        raise ValueError('invalid planned worker calls')
     records = iter(line for line in text.splitlines() if line.startswith('PEER-'))
 
     def need(pattern):
@@ -21,7 +23,7 @@ def summarize(text):
             owner, limit = need(r'PEER-LIMIT edge=0 pid=(\d+) bytes=(\d+) free_blocks=0 denied=ENOSPC')
         need(f'PEER-BEGIN phase={phase}')
         times = []
-        for i in range(1, 33):
+        for i in range(1, planned + 1):
             pid, ns = need(rf'PEER-RPC worker=([1-9]\d*) id={i} ok=1 ns=([1-9]\d*)')
             if i == 1:
                 worker = pid
@@ -34,7 +36,8 @@ def summarize(text):
             baseline = free
         elif free != baseline or child == owner or not owner or limit != free * 4096:
             raise ValueError('missing independent workspace quota')
-        summaries.append(f'{phase}: calls=32 median_ns={statistics.median(times):g} max_ns={max(times)}')
+        p99 = sorted(times)[(99 * planned + 99) // 100 - 1]
+        summaries.append(f'{phase}: calls={planned} median_ns={statistics.median(times):g} p99_ns={p99} max_ns={max(times)}')
     need(f'PEER-LIMIT edge=1 pid={owner} bytes={limit} free_blocks=0 denied=ENOSPC')
     need('PEER-PASS')
     if next(records, None) is not None:
@@ -43,4 +46,4 @@ def summarize(text):
 
 
 if __name__ == '__main__':
-    print(*summarize(Path(sys.argv[1]).read_text(errors='replace')), sep='\n')
+    print(*summarize(Path(sys.argv[1]).read_text(errors='replace'), int(sys.argv[2]) if len(sys.argv) == 3 else 32), sep='\n')

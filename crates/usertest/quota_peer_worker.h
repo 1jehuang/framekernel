@@ -16,7 +16,10 @@ static int reads(void) {
     close(in[0]); close(out[1]);
     FILE *tx = fdopen(in[1], "w"), *rx = fdopen(out[0], "r");
     CHECK(tx && rx);
-    for (int i = 1; i <= COUNT; ++i) {
+#ifndef WORKER_CALLS
+#define WORKER_CALLS COUNT
+#endif
+    for (int i = 1; i <= WORKER_CALLS; ++i) {
         char expected[256], line[512];
         snprintf(expected, sizeof expected, "{\"type\":\"result\",\"id\":%d,\"output\":\"    1\\tframekernel-read-peer\\n\",\"title\":null,\"metadata\":null,\"images\":[],\"error\":null}\n", i);
         long long start = ns();
