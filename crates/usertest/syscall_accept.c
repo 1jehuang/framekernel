@@ -1400,6 +1400,35 @@ static long recv_fd(int s, void *buf, size_t n, int *fd, int *flags, int rflags,
     return r < 0 ? -errno : r;
 }
 
+/* The pipes order operations. Neither writer closes or syncs its file. */
+static int preclose_visibility_accept(void) {
+    char path[] = "/tmp/rk-preclose-XXXXXX", buf[8], token;
+    int f = mkstemp(path), ready[2], done[2];
+    CHECK(f >= 0 && pipe(ready) == 0 && pipe(done) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        close(ready[1]); close(done[0]); close(f);
+        int g = open(path, O_RDWR);
+        if (g < 0 || read(ready[0], &token, 1) != 1) _exit(10);
+        if (pread(g, buf, 8, 0) != 8 || memcmp(buf, "abcdefgh", 8)) _exit(11);
+        if (pwrite(g, "XY", 2, 2) != 2 || write(done[1], "x", 1) != 1) _exit(12);
+        if (read(ready[0], &token, 1) != 1 || pread(g, buf, 8, 0) != 8 ||
+            memcmp(buf, "abX123gh", 8)) _exit(13);
+        _exit(0);
+    }
+    close(ready[0]); close(done[1]);
+    CHECK(write(f, "abcdefgh", 8) == 8 && write(ready[1], "x", 1) == 1);
+    CHECK(read(done[0], &token, 1) == 1);
+    CHECK(pread(f, buf, 8, 0) == 8 && !memcmp(buf, "abXYefgh", 8));
+    CHECK(pwrite(f, "123", 3, 3) == 3 && write(ready[1], "x", 1) == 1);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(close(f) == 0 && close(ready[1]) == 0 && close(done[0]) == 0 && unlink(path) == 0);
+    puts("pre-close peer visibility: overlapping independent writes preserved");
+    return 0;
+}
+
 static int msg_iov_accept(void) {
     unsigned char *none = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(none != MAP_FAILED);
@@ -1918,7 +1947,9 @@ static int path_page_edge_accept(void) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--preclose-visibility"))
+        return preclose_visibility_accept();
     RUN_SUBTEST(path_page_edge_accept());
     RUN_SUBTEST(hostile_paths_accept());
     RUN_SUBTEST(hostile_symlinks_accept());
@@ -2398,6 +2429,7 @@ int main(void) {
     RUN_SUBTEST(snapshot_image_file_accept());
     RUN_SUBTEST(snapshot_protnone_accept());
     RUN_SUBTEST(mmap_fresh_files_accept());
+    RUN_SUBTEST(preclose_visibility_accept());
     RUN_SUBTEST(msg_iov_accept());
     RUN_SUBTEST(splice_accept());
     RUN_SUBTEST(inet_accept());
