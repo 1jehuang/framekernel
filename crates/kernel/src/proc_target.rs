@@ -81,6 +81,10 @@ pub fn parse_who(s: &str) -> Who {
 /// open it, else `None`.
 pub fn own_entry(p: &str, me: i64) -> Option<&str> {
     let (who, rest) = p.strip_prefix("/proc/")?.split_once('/')?;
+    // No task has pid zero, and procfs does not publish zero-padded aliases.
+    if who.starts_with('0') {
+        return None;
+    }
     may_open(parse_who(who), me).then_some(rest)
 }
 
@@ -95,6 +99,9 @@ mod tests {
         assert_eq!(own_entry("/proc/7/maps", 7), Some("maps"));
         assert_eq!(own_entry("/proc/8/maps", 7), None);
         assert_eq!(own_entry("/proc/+7/maps", 7), None);
+        assert_eq!(own_entry("/proc/07/maps", 7), None);
+        assert_eq!(own_entry("/proc/0007/fd/3", 7), None);
+        assert_eq!(own_entry("/proc/0/stat", 0), None);
         assert_eq!(own_entry("/proc/07x/maps", 7), None);
         assert_eq!(own_entry("/proc/99999999999999999999/maps", 7), None);
         assert_eq!(own_entry("/proc/self", 7), None);
