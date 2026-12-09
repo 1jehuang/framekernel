@@ -81,6 +81,13 @@ int main(void) {
     CHECK(statfs("/tmp", &s) == 0 && s.f_bsize == BLOCK &&
           s.f_bavail == s.f_blocks && s.f_bavail == (unsigned long)(limit / BLOCK));
     printf("quota release: restored %lu blocks of %d bytes\n", (unsigned long)s.f_bavail, BLOCK);
+    int next = open("/tmp/quota-reuse", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(next >= 0 && ftruncate(next, limit) == 0);
+    CHECK(statfs("/tmp", &s) == 0 && s.f_bavail == 0);
+    CHECK(pwrite(next, "x", 1, limit) == -1 && errno == ENOSPC);
+    CHECK(close(next) == 0 && unlink("/tmp/quota-reuse") == 0);
+    CHECK(statfs("/tmp", &s) == 0 && s.f_bavail == (unsigned long)(limit / BLOCK));
+    printf("quota reuse: second file reached limit; closed-file unlink restored %lu blocks\n", (unsigned long)s.f_bavail);
 #ifdef PRESSURE_FIRST
     CHECK(thaw(sc, id, "isolated") == 0);
 #endif
