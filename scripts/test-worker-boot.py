@@ -19,12 +19,18 @@ class ColdBoot(unittest.TestCase):
     def test_budget_edges(self):
         times = [100_000_000] * 50 + [250_000_000] * 49 + [900_000_000]
         stats = evaluate(receipt(times)[::-1])
-        self.assertEqual(stats, [(5, 5), (100_000_000, 250_000_000), (3, 3)])
+        self.assertEqual(stats, [(5, 5), (100_000_000, 250_000_000), (3, 3), (100_000_008, 250_000_008)])
         self.assertTrue(GATE['meets_budget'](stats))
         for index in (49, 98):
             slower = times.copy()
             slower[index] += 1
             self.assertFalse(GATE['meets_budget'](evaluate(receipt(slower))))
+
+    def test_total_uses_matched_boots(self):
+        rows = receipt([1] * 100)
+        for i, row in enumerate(rows):
+            row[1:5] = [0, 90, 91, 91] if i < 50 else [0, 0, 1, 91]
+        self.assertEqual(evaluate(rows), [(0, 90), (1, 1), (0, 90), (91, 91)])
 
     def test_incomplete_or_invalid(self):
         rows = receipt([1] * 100)

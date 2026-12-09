@@ -22,11 +22,11 @@ def check(stream, planned):
         i, start, handoff, ready, result = map(int, row[:-1])
         if i >= planned or i in samples or not start <= handoff < ready <= result:
             raise ValueError(f'line {line}: invalid sample ID or event order')
-        samples[i] = handoff - start, ready - handoff, result - ready
+        samples[i] = handoff - start, ready - handoff, result - ready, result - start
     if len(samples) != planned:
         raise ValueError(f'got {len(samples)} of {planned} planned boots')
-    return [tuple(sorted(series)[(p * planned + 99) // 100 - 1] for p in (50, 99))
-            for series in zip(*samples.values())]
+    ranks = [(p * planned + 99) // 100 - 1 for p in (50, 99)]
+    return [tuple(ordered[i] for i in ranks) for ordered in map(sorted, zip(*samples.values()))]
 
 
 def meets_budget(stats):
@@ -43,6 +43,6 @@ if __name__ == '__main__':
         stats = check(args.samples, args.planned)
     except (ValueError, OSError, csv.Error) as e:
         sys.exit(f'invalid cold boot evidence: {e}')
-    for name, (median, p99) in zip(('provision_to_handoff', 'handoff_to_ready', 'ready_to_result'), stats):
+    for name, (median, p99) in zip(('provision_to_handoff', 'handoff_to_ready', 'ready_to_result', 'provision_to_result'), stats):
         print(f'{name}: p50_ns={median} p99_ns={p99}')
     sys.exit(0 if meets_budget(stats) else 1)
