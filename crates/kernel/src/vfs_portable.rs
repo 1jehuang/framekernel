@@ -291,6 +291,14 @@ fn path_len(r: &mut &[u8]) -> Result<usize, VfsError> {
 }
 fn read_path<'a>(r: &mut &'a [u8]) -> Result<&'a str, VfsError> {
     let n = path_len(r)?;
+    path_payload(r, n)
+}
+
+// Hardlink anchors use a u32 payload length, unlike u16 record names.
+fn path_payload<'a>(r: &mut &'a [u8], n: usize) -> Result<&'a str, VfsError> {
+    if !(1..=MAX_PATH).contains(&n) {
+        return Err(BAD);
+    }
     let p = core::str::from_utf8(take(r, n)?).map_err(|_| BAD)?;
     if !path_ok(p) {
         return Err(BAD);
@@ -463,19 +471,19 @@ impl CowVfs {
             let [tag] = number(&mut r)?;
             let mode = u16::from_le_bytes(number(&mut r)?);
             let n = u32::from_le_bytes(number(&mut r)?) as usize;
-            let data = take(&mut r, n)?;
             if mode & !0o7777 != 0 || (p == "/" && tag != 2) {
                 return Err(BAD);
             }
             if tag == 5 && v2 && mode == 0 {
-                let anchor = core::str::from_utf8(data).map_err(|_| BAD)?;
-                if !path_ok(anchor) || anchor == p {
+                let anchor = path_payload(&mut r, n)?;
+                if anchor == p {
                     return Err(BAD);
                 }
                 aliases.insert(p, anchor);
                 charges.insert(p.into(), 0);
                 continue;
             }
+            let data = take(&mut r, n)?;
             if tag != 0 {
                 bytes = bytes
                     .checked_add(n)
@@ -619,6 +627,17 @@ mod tests {
         let mut remaining = bytes.as_slice();
         assert_eq!(read_path(&mut remaining), Err(BAD));
         assert_eq!(remaining, &bytes[2..]);
+    }
+
+    #[test]
+    fn portable_anchor_rejects_oversize_before_utf8_and_consumes_exact_valid_name() {
+        let bytes = [b'x'; MAX_PATH + 1];
+        let mut remaining = bytes.as_slice();
+        assert_eq!(path_payload(&mut remaining, bytes.len()), Err(BAD));
+        assert_eq!(remaining.len(), bytes.len());
+        let mut remaining = b"/d/file!".as_slice();
+        assert_eq!(path_payload(&mut remaining, 7), Ok("/d/file"));
+        assert_eq!(remaining, b"!");
     }
 
     fn base(extra: bool, tracked: &[u8]) -> CowVfs {
