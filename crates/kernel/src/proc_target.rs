@@ -81,11 +81,29 @@ pub fn parse_who(s: &str) -> Who {
 /// open it, else `None`.
 pub fn own_entry(p: &str, me: i64) -> Option<&str> {
     let (who, rest) = p.strip_prefix("/proc/")?.split_once('/')?;
+    own_component(who, me).then_some(rest)
+}
+
+fn own_component(who: &str, me: i64) -> bool {
     // No task has pid zero, and procfs does not publish zero-padded aliases.
     if who.starts_with('0') {
-        return None;
+        return false;
     }
-    may_open(parse_who(who), me).then_some(rest)
+    may_open(parse_who(who), me)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn prove_two_digit_proc_component_authority() {
+    let tens: u8 = kani::any();
+    let units: u8 = kani::any();
+    kani::assume(tens < 10 && units < 10);
+    let me: i64 = kani::any();
+    let digits = [b'0' + tens, b'0' + units];
+    let actual = own_component(core::str::from_utf8(&digits).unwrap(), me);
+    let authorized = tens != 0 && me == i64::from(tens * 10 + units);
+    assert_eq!(actual, authorized);
 }
 
 #[cfg(test)]
