@@ -49,6 +49,27 @@ Mutants in the gate (FLUSH price zeroed, munmap flush dropped from `linux_price`
 `map_4k` charged wrong, tenant test removed from `check`, `restrict` widened) each
 break the drift check and the Lean proofs or extraction.
 
+## Syscall excess lists (`RustHalLink.lean`)
+
+At `bd0a98eb`, the `*_excess` theorems filter each handler's `sysMayCharge`
+list to the counter kinds absent from `linuxMay` for the corresponding model op.
+`linuxMay` collects the `halMayCharge` lists of mapper calls in `linuxRunP`.
+
+| Handler | Model op | Exact excess list (in theorem order) |
+|---|---|---|
+| `sys_munmap` | `Munmap n` | `[.Cr3Switch, .PtPageAlloc, .HeapAlloc]` |
+| `sys_mprotect` | `Mprotect n` | `[.Cr3Switch, .PtPageAlloc, .HeapAlloc]` |
+| `sys_mmap` | `MmapPopulate n` | `[.Cr3Switch, .HeapAlloc]` |
+
+A direct named call appears in the handler body. `sysMayCharge` also follows
+calls through helpers transitively: a listed counter need not be named by the
+handler itself. The extractor merges functions by name and includes references
+in ghost code, so even transitive reachability in this graph does not establish
+an executable path. The lists are exact differences between static lists, not
+runtime prices or counts. An entry does not prove the handler incurs a charge,
+and a missing entry does not prove it avoids one: a kind on both sides is
+filtered out.
+
 ## Not linked (honest)
 
 * `KParams` instance choices are ours: `pi = FLUSH`, `cShare = MAP_4K` (one page),
