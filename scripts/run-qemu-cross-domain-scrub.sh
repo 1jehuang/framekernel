@@ -156,3 +156,18 @@ PY
 rc=0; run omitted-byte || rc=$?
 [[ $rc == 35 ]]
 grep -aF 'physical frame scrub mismatch at byte 4095' "$evidence/omitted-byte.log"
+# Independent control for ordinary (uncharged) same-frame reuse: both ends
+# are cleared correctly, but a byte in the middle is left at its seeded value.
+python3 - <<'PY'
+from pathlib import Path
+s = Path('target/seeded-mm.rs').read_text()
+a = 'scrub_before_exposure(issued, 1, zero_frame).ok()'
+assert s.count(a) == 1
+Path('crates/hal/src/mm.rs').write_text(s.replace(a, '''scrub_before_exposure(issued, 1, |f| {
+        write_frame(f, 0, &[0; 2048]).unwrap();
+        write_frame(f, 2049, &[0; 2047]).unwrap();
+    }).ok()'''))
+PY
+rc=0; run uncharged-interior-byte || rc=$?
+[[ $rc == 35 ]]
+grep -aF 'physical frame scrub mismatch at byte 2048' "$evidence/uncharged-interior-byte.log"
