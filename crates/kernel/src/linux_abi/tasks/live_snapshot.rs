@@ -17,6 +17,7 @@
 use super::*;
 
 mod image_io;
+mod pipe_generation;
 pub(in crate::linux_abi) use image_io::{MAX_IMAGE, export, import};
 
 const EPERM: i64 = 1;
@@ -515,7 +516,10 @@ pub(in crate::linux_abi) fn thaw(id: u64, bind: Option<(u32, u32)>) -> SyscallAc
         else {
             return SyscallAction::Return(-EBADF);
         };
-        if Arc::ptr_eq(&r.0, w) || r.0.lock().serial < floor || w.lock().serial < floor {
+        // Lock each endpoint separately, including when both fds alias one pipe.
+        let input_serial = r.0.lock().serial;
+        let output_serial = w.lock().serial;
+        if !pipe_generation::eligible(floor, input_serial, output_serial, Arc::ptr_eq(&r.0, w)) {
             return SyscallAction::Return(-EINVAL);
         }
         Some((r.clone(), w.clone()))
