@@ -1,4 +1,5 @@
 """Process-crash and failure-boundary tests for the trusted local store."""
+import fcntl
 import hashlib
 import io
 import multiprocessing
@@ -273,6 +274,18 @@ class Publication(unittest.TestCase):
 
     def test_after_replace(self):
         self.crash('after-replace', b'new')
+
+    def test_legacy_exclusive_writer_excluded_through_head_replacement(self):
+        points = []
+        with (self.root / 'writer.lock').open('ab') as legacy:
+            def probe(point):
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(legacy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                points.append((point, store.read(self.root, 'ws')))
+
+            store.publish(self.root, 'ws', b'new', self.old, probe)
+            fcntl.flock(legacy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(points, [('before-replace', b'old'), ('after-replace', b'new')])
 
     def test_peer_can_publish_while_first_head_is_pending(self):
         from concurrent.futures import ThreadPoolExecutor
