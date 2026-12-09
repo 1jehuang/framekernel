@@ -6,11 +6,12 @@ cd "$ROOT"
 STALL_RUN="$ROOT/scripts/stall-run.sh"
 export RK_REQUIRE_IOMMU=0
 scripts/build-usertests.sh
+mkdir -p "$ROOT/target"
 RUN=$(mktemp -d "$ROOT/target/memcg-peer.XXXXXXXX")
 echo "Evidence: $RUN"
-rustup run stable cargo build --release -p boot-uefi --features memcg-peer-probe --target x86_64-unknown-uefi
+rustup run stable cargo build --release -p boot-uefi --features memcg-peer-probe --target x86_64-unknown-uefi --target-dir "$RUN/build"
 ESP="$RUN/esp"; mkdir -p "$ESP/EFI/BOOT"
-cp target/x86_64-unknown-uefi/release/boot-uefi.efi "$ESP/EFI/BOOT/BOOTX64.EFI"
+cp "$RUN/build/x86_64-unknown-uefi/release/boot-uefi.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
 
 if [[ -f /usr/share/edk2/x64/OVMF_VARS.4m.fd ]]; then
   OVMF=/usr/share/edk2/x64/OVMF_CODE.4m.fd; VARS_TMPL=/usr/share/edk2/x64/OVMF_VARS.4m.fd
