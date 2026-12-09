@@ -26,6 +26,15 @@ initialization succeeds. These runs use a working reset and invalidation;
 they do not establish safety with a failed IOTLB invalidation or a late
 completion after an outstanding command timed out.
 
+The cross-domain reuse witness fills each bounce page with a nonzero byte
+before its first DMA grant. After successful reset the test allocates charged
+pages in domain 2 until one has exactly the physical address of a retired
+bounce page, checks the device no longer has a grant, and reads all 4,096 bytes.
+A negative-control build that scrubs only 4,095 bytes panics on the last byte.
+After a lost reset, all 134 observed pages stay pinned and a new tenant
+allocation is distinct. Neither case exercises a stale remote CPU mapping or
+proves that a physical device implements the emulator's reset semantics.
+
 **ENA:** `crates/hal/src/ena.rs` resets at initialization, tracks outstanding TX slots
 and posts RX buffers. An admin timeout, successful TX completion, or an empty
 TX ring is not evidence that all admin, RX and TX DMA stopped. There is no

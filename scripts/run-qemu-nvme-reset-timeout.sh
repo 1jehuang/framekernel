@@ -21,6 +21,9 @@ replace('    const BULK_PAGES:', '''    static LOSE_RESET: core::sync::atomic::A
     static FAIL_AFTER_GRANT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     static GRANTED_ADDRS: [core::sync::atomic::AtomicU64; 6] = [const { core::sync::atomic::AtomicU64::new(0) }; 6];
     const BULK_PAGES:''')
+# Establish a dirty witness before the device has any grant to this page.
+replace('                if crate::iommu::map_dma(dev, &f, true).is_err() {', '''                mm::write_frame(&f, 0, &[0xa5; 4096]).unwrap();
+                if crate::iommu::map_dma(dev, &f, true).is_err() {''')
 replace('            for f in [\n                &me.admin.sq,', '''            let mut observed = 0;
             for f in [
                 &me.admin.sq,''')
@@ -33,7 +36,7 @@ replace('                crate::iommu::map_dma(dev, f, true)?;', '''            
                         return Err("injected after grant");
                     }
                 }''')
-replace('            me.admin.submit_and_wait(bar0, dstrd, create_sq)?;', '''            me.admin.submit_and_wait(bar0, dstrd, create_sq)?;
+replace('            .submit_and_wait(&mut me.guard, bar0, dstrd, create_sq)?;', '''            .submit_and_wait(&mut me.guard, bar0, dstrd, create_sq)?;
             if FAIL_AFTER_GRANT.load(core::sync::atomic::Ordering::Relaxed) == 7 {
                 return Err("injected after queue creation");
             }''')
@@ -62,6 +65,31 @@ replace('        pub fn init(dev:', '''        pub(super) fn probe_drop(self, lo
                 assert_eq!(mm::is_dma_pinned(a), lose);
                 assert_eq!(crate::iommu::granted(&dev, a), lose);
             }
+            let original = mm::current_domain();
+            mm::set_current_domain(2);
+            let charged = mm::domain_stats(2);
+            let mut held = alloc::vec::Vec::with_capacity(1024);
+            let next = loop {
+                let page = mm::alloc_frame_charged().unwrap();
+                if lose || frames[6..].contains(&page.addr()) { break page; }
+                held.push(page);
+                assert!(held.len() < 1024, "did not observe reuse of a marked bounce page");
+            };
+            if lose {
+                assert!(!frames.contains(&next.addr()), "tenant received a live DMA frame");
+            } else {
+                assert!(!crate::iommu::granted(&dev, next.addr()));
+                for offset in 0..4096 {
+                    // SAFETY: the charged frame is exclusively held and no longer granted;
+                    // every volatile load is within its direct-mapped page.
+                    assert_eq!(unsafe { crate::phys::ptr::<u8>(next.addr()).add(offset).read_volatile() }, 0, "retired DMA byte {offset} not scrubbed");
+                }
+            }
+            mm::dealloc_frame(next);
+            for page in held { mm::dealloc_frame(page); }
+            assert_eq!(mm::domain_stats(2), charged);
+            mm::set_current_domain(original);
+            crate::kprintln!("NVMe tenant allocation checked: reset_lost={}", lose);
             crate::kprintln!("NVMe drop checked: lost_reset={} frames={}", lose, frames.len());
         }
         pub(super) fn probe_partial_init(dev: &PciDevice) {
@@ -113,3 +141,17 @@ for marker in 'NVMe drop checked: lost_reset=false frames=' 'NVMe partial init: 
     grep -aFq "$marker" target/serial.log
 done
 grep -aFq 'NVMe partial init: six granted prefixes and live queue pair rolled back' target/serial.log
+for lost in false true; do
+    grep -aFq "NVMe tenant allocation checked: reset_lost=$lost" target/serial.log
+done
+# In this disposable build only, under-clear the last byte of charged frames.
+# A generic guest failure is not a witness: require the dirty DMA byte itself.
+python3 - <<'MUTANT'
+from pathlib import Path
+p = Path('crates/hal/src/mm.rs'); s = p.read_text()
+a = 'scrub_before_exposure(issued, 1, zero_frame)\n}'
+assert s.count(a) == 1
+p.write_text(s.replace(a, 'scrub_before_exposure(issued, 1, |f| { write_frame(f, 0, &[0; 4095]).unwrap(); })\n}'))
+MUTANT
+rc=0; timeout 300 scripts/run-qemu.sh >target/mutant.log 2>&1 || rc=$?
+[[ $rc == 35 ]] && grep -aF 'retired DMA byte 4095 not scrubbed' target/mutant.log
