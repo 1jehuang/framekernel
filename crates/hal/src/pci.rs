@@ -991,13 +991,13 @@ mod proofs {
     }
 
     /// Arbitrary device returning arbitrary capability dwords; records writes.
-    struct Caps {
+    struct Caps<const UNMASK: bool> {
         last_read: Option<(u8, u32)>,
         writes: u32,
         bad_write: bool,
     }
 
-    impl ConfigSpace for Caps {
+    impl<const UNMASK: bool> ConfigSpace for Caps<UNMASK> {
         fn read(&mut self, _b: u8, _d: u8, _f: u8, off: u8) -> u32 {
             let v: u32 = kani::any();
             self.last_read = Some((off, v));
@@ -1006,9 +1006,19 @@ mod proofs {
         fn write(&mut self, _b: u8, _d: u8, _f: u8, off: u8, val: u32) {
             self.writes += 1;
             match self.last_read {
-                // Only the MSI-X header just read, only bits 30/31 set.
                 Some((o, v))
-                    if o == off && off <= 0xf4 && v & 0xFF == 0x11 && val == v | 0xC000_0000 => {}
+                    if UNMASK
+                        && o == off
+                        && (0x40..=0xf4).contains(&off)
+                        && v & 0xff == 0x11
+                        && v >> 31 == 1
+                        && val == v & !(1 << 30) => {}
+                Some((o, v))
+                    if !UNMASK
+                        && o == off
+                        && off <= 0xf4
+                        && v & 0xFF == 0x11
+                        && val == v | 0xC000_0000 => {}
                 _ => self.bad_write = true,
             }
         }
@@ -1021,7 +1031,7 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(50)]
     fn prove_msix_enable_only_sets_enable_and_mask() {
-        let mut c = Caps {
+        let mut c = Caps::<false> {
             last_read: None,
             writes: 0,
             bad_write: false,
@@ -1033,6 +1043,24 @@ mod proofs {
             assert!(n >= 1 && n <= 2048);
             assert_eq!(c.writes, 1);
         }
+    }
+
+    /// @proves_module:pci
+    /// Even if every read returns a different value, refusal makes no writes.
+    /// Success clears only Function Mask on the enabled header just read.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn prove_msix_unmask_preserves_enable() {
+        let mut c = Caps::<true> {
+            last_read: None,
+            writes: 0,
+            bad_write: false,
+        };
+        let ok = msix_unmask_function_with(&mut c, &PciDevice::EMPTY);
+        assert_eq!(c.writes, u32::from(ok));
+        assert!(!c.bad_write);
+        kani::cover!(ok);
+        kani::cover!(!ok);
     }
 
     /// @proves_module:pci
