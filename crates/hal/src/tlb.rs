@@ -501,6 +501,18 @@ pub fn send_nmi(cpu: usize) {
     );
 }
 
+/// Publishing before invalidation closes the gap in which a remote scan
+/// could skip this CPU after its sole enrollment flush.
+#[inline(always)]
+fn publish_then_flush(publish: impl FnOnce(), flush: impl FnOnce()) {
+    publish();
+    flush();
+}
+
+#[cfg(test)]
+#[path = "tlb_enrollment_tests.rs"]
+mod enrollment_tests;
+
 /// Register the calling CPU as `index` (BSP = 0) with LAPIC `base`. Sets the
 /// online bit, then flushes the whole local TLB (see module docs).
 pub fn register_cpu(index: usize, base: u64) {
@@ -517,10 +529,14 @@ pub fn register_cpu(index: usize, base: u64) {
         }
     }
     NCPUS.fetch_max(index as u32 + 1, Ordering::AcqRel);
-    ONLINE[index].store(true, Ordering::SeqCst);
-    #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    hw::flush_all();
-    prune_roots(index);
+    publish_then_flush(
+        || ONLINE[index].store(true, Ordering::SeqCst),
+        || {
+            #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+            hw::flush_all();
+            prune_roots(index);
+        },
+    );
 }
 
 /// Invalidate `va` on this CPU only, in both KPTI PCIDs. For permission
