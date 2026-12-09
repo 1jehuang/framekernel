@@ -38,8 +38,8 @@ pub struct ProcessEntry {
     pub ppid: Pid,
     pub tenant: TenantId,
     pub state: ProcState,
-    pub vfs: CowVfs,
-    pub rng: SandboxRng,
+    // Only running entries own a workspace and generator.
+    live: Option<(CowVfs, SandboxRng)>,
     pub cpu_stat: ProcCpuStat,
 }
 
@@ -96,8 +96,7 @@ impl ProcessTable {
                 ppid: 0,
                 tenant,
                 state: ProcState::Running,
-                vfs,
-                rng,
+                live: Some((vfs, rng)),
                 cpu_stat: ProcCpuStat::default(),
             },
         );
@@ -120,8 +119,9 @@ impl ProcessTable {
             return Err(-EAGAIN);
         }
         let parent = self.procs.get_mut(&parent_pid).ok_or(-ESRCH)?;
-        let child_vfs = parent.vfs.fork();
-        let child_rng = parent.rng.fork();
+        let (vfs, rng) = parent.live.as_mut().ok_or(-ESRCH)?;
+        let child_vfs = vfs.fork();
+        let child_rng = rng.fork();
 
         let pid = self.next_pid;
         self.next_pid += 1;
@@ -132,8 +132,7 @@ impl ProcessTable {
                 ppid: parent_pid,
                 tenant,
                 state: ProcState::Running,
-                vfs: child_vfs,
-                rng: child_rng,
+                live: Some((child_vfs, child_rng)),
                 cpu_stat: ProcCpuStat::default(),
             },
         );
@@ -149,6 +148,7 @@ impl ProcessTable {
             if let Some(cnt) = self.running_per_tenant.get_mut(&proc.tenant) {
                 *cnt = cnt.saturating_sub(1);
             }
+            proc.live = None;
             proc.state = ProcState::Exited(code);
         }
         Ok(())
@@ -240,14 +240,14 @@ mod tests {
         table
             .get_mut(p2)
             .unwrap()
-            .vfs
+            .live.as_mut().unwrap().0
             .write_file("/workspace", "a.txt", b"child")
             .unwrap();
         assert_eq!(
             &*table
                 .get(p1)
                 .unwrap()
-                .vfs
+                .live.as_ref().unwrap().0
                 .read_file("/workspace", "a.txt")
                 .unwrap(),
             b"parent"
@@ -256,15 +256,15 @@ mod tests {
             &*table
                 .get(p2)
                 .unwrap()
-                .vfs
+                .live.as_ref().unwrap().0
                 .read_file("/workspace", "a.txt")
                 .unwrap(),
             b"child"
         );
 
         // Mandatory CSPRNG divergence after fork.
-        let r1 = table.get_mut(p1).unwrap().rng.next_u64();
-        let r2 = table.get_mut(p2).unwrap().rng.next_u64();
+        let r1 = table.get_mut(p1).unwrap().live.as_mut().unwrap().1.next_u64();
+        let r2 = table.get_mut(p2).unwrap().live.as_mut().unwrap().1.next_u64();
         assert_ne!(r1, r2);
 
         // Exit + wait4 reaping.
