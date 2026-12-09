@@ -282,5 +282,5 @@ pub fn selftest() -> Result<(), &'static str> {
     {
         return Err("control-plane retained-entry budget");
     }
-    Ok(())
+    crate::proc::check_exit_workspace_ownership()
 }
