@@ -2235,6 +2235,18 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && !strcmp(argv[1], "--exec-probe"))
         return argc == 3 && !strcmp(argv[2], "a b") && getenv("LTPX") && !strcmp(getenv("LTPX"), "1") ? 77 : 1;
+    for (int a = 2; a < argc; ++a) {
+        size_t i = 0;
+        while (i < sizeof cases / sizeof *cases && strcmp(argv[a], cases[i].name)) ++i;
+        if (i == sizeof cases / sizeof *cases) {
+            fprintf(stderr, "unknown LTP case: %s\n", argv[a]);
+            return 2;
+        }
+        for (int j = 2; j < a; ++j) if (!strcmp(argv[j], argv[a])) {
+            fprintf(stderr, "duplicate LTP case: %s\n", argv[a]);
+            return 2;
+        }
+    }
     if (argc > 1) {
         int fd = open(argv[1], O_RDONLY);
         size_t n = 0;
