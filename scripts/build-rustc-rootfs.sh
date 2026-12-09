@@ -126,6 +126,8 @@ copy_shared_deps "$STAGE/bin/cgroup_golden"
 gcc -O2 -Wall -Werror -fPIE -pie "$ROOT/crates/usertest/mount_accept.c" -o "$STAGE/bin/mount_accept"
 copy_shared_deps "$STAGE/bin/mount_accept"
 printf '%s\n' /workspace /bin/mount_accept > "$STAGE/workspace/acceptance.d/46-mount-ns.run"
+# Keep the rooted-handle oracle independently attributable in guest serial logs.
+printf '%s\n' /workspace /bin/syscall_accept --rooted-handle > "$STAGE/workspace/acceptance.d/46-rooted-handle.run"
 # P1.2 gate: the real bwrap binary running justrust's exact canonical
 # workspace mount (remote_agent.rs): bind cwd at a canonical path, chdir
 # there, and prove Cargo.toml is visible.
