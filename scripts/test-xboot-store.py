@@ -510,6 +510,22 @@ class Publication(unittest.TestCase):
         store.restore_file(self.root, 'ws', dest)
         self.assertEqual(dest.read_bytes(), b'old')
 
+    def test_pinned_receiver_requires_directory_sync_even_on_retry(self):
+        dest = self.root.parent / 'receiver.img'
+        dest.write_bytes(b'previous')
+        store.publish(self.root, 'ws', b'later', self.old)
+        with patch.object(store, 'syncdir', side_effect=OSError('receiver sync failed')) as sync:
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, 'receiver sync failed'):
+                    store.restore_digest(self.root, self.old, dest)
+                sync.assert_called_once_with(dest.parent)
+                sync.reset_mock()
+                self.assertEqual(dest.read_bytes(), b'old')  # Visible, not acknowledged.
+                self.assertEqual(list(dest.parent.glob('.stage-*')), [])
+        store.restore_digest(self.root, self.old, dest)
+        self.assertEqual(dest.read_bytes(), b'old')
+        self.assertEqual(store.read(self.root, 'ws'), b'later')
+
     def test_multichunk_receiver_checks_last_byte_before_replace(self):
         payload = b'a' * (2 << 20) + b'z'
         digest = store.publish(self.root, 'ws', payload, self.old)
