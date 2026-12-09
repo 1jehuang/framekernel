@@ -4,7 +4,8 @@ set -euo pipefail
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/domain-scrub.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-cd "$root"; git archive HEAD | tar -x -C "$tmp"; cd "$tmp"
+cd "$root"; rev=$(git rev-parse HEAD); echo "Frame scrub clean source: $rev"
+git archive "$rev" | tar -x -C "$tmp"; cd "$tmp"
 python3 - <<'PY'
 from pathlib import Path
 p = Path('crates/kernel/src/lib.rs'); s = p.read_text()
@@ -12,8 +13,22 @@ a = '    let (total_frames, heap_pages) = hal::mm::init(boot_info, heap_pages);'
 assert s.count(a) == 1
 p.write_text(s.replace(a, a + '\n    hal::mm::check_cross_domain_scrub();'))
 p = Path('crates/hal/src/mm.rs')
+s = p.read_text()
+anchor = '    scrub_before_exposure(issued, count, zero_frame).ok()'
+assert s.count(anchor) == 1
+s = s.replace(anchor, '''    if SEED_RUN.swap(false, core::sync::atomic::Ordering::Relaxed) {
+        assert_eq!(count, 3);
+        let head = issued.as_ref().unwrap().addr();
+        for i in 0..count {
+            let page = PhysFrame::from_raw(head + i * PAGE_SIZE);
+            write_frame(&page, 0, &[0x5a; 4096]).unwrap();
+        }
+    }
+''' + anchor)
+p.write_text(s)
 with p.open('a') as f:
     f.write('''
+static SEED_RUN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 #[cfg(target_os = "uefi")]
 pub fn check_cross_domain_scrub() {
     // This fixture runs on the BSP before SMP or any tenant starts.
@@ -25,6 +40,22 @@ pub fn check_cross_domain_scrub() {
                        "physical frame scrub mismatch at byte {i}");
         }
     }
+    let initial = frame_stats();
+    SEED_RUN.store(true, core::sync::atomic::Ordering::Relaxed);
+    let run = alloc_contiguous(3).unwrap();
+    assert_eq!(frame_stats().0, initial.0 + 3);
+    for i in 0..3 {
+        let page = PhysFrame::from_raw(run.addr() + i * PAGE_SIZE);
+        for offset in 0..PAGE_SIZE as usize {
+            // SAFETY: this fixture owns the whole three-page run, with no mappings or DMA users.
+            let b = unsafe { crate::phys::ptr::<u8>(page.addr()).add(offset).read_volatile() };
+            assert_eq!(b, 0, "contiguous scrub mismatch: page {i} byte {offset}");
+        }
+    }
+    for i in 1..3 { dealloc_frame(PhysFrame::from_raw(run.addr() + i * PAGE_SIZE)); }
+    dealloc_frame(run);
+    assert_eq!(frame_stats(), initial);
+    crate::kprintln!("contiguous scrub verified: all 12288 seeded bytes zero before caller use");
     let original = current_domain();
     let before = (domain_stats(1), domain_stats(2), frame_stats());
     set_current_domain(1);
@@ -68,6 +99,20 @@ mkdir -p target; tar -cf target/dyn-rootfs.tar --files-from /dev/null
 run() { timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1; }
 run || { tail -40 target/serial.log; exit 1; }
 grep -aF 'cross-domain same-frame scrub: 4096 bytes and charge refund verified' target/serial.log
+grep -aF 'contiguous scrub verified: all 12288 seeded bytes zero before caller use' target/serial.log
+cp crates/hal/src/mm.rs target/seeded-mm.rs
+# Negative control: omit only the final contiguous page.
+python3 - <<'PYM'
+from pathlib import Path
+p = Path('crates/hal/src/mm.rs'); s = p.read_text()
+a = 'scrub_before_exposure(issued, count, zero_frame).ok()'
+assert s.count(a) == 1
+p.write_text(s.replace(a, 'scrub_before_exposure(issued, count.saturating_sub(1), zero_frame).ok()'))
+PYM
+rc=0; run || rc=$?
+[[ $rc == 35 ]]
+grep -aF 'contiguous scrub mismatch: page 2 byte 0' target/serial.log
+cp target/seeded-mm.rs crates/hal/src/mm.rs
 # Negative control: leave just the last byte dirty on the charged path.
 python3 - <<'PY'
 from pathlib import Path
