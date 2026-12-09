@@ -30,6 +30,15 @@ static int emit(int fd, unsigned w) {
     return 0;
 }
 
+static int copy_half(int src, int out, unsigned half) {
+    off_t from = half * (TOTAL / 2), to = from;
+    for (unsigned i = 0; i < COUNT; i++) {
+        CHECK(copy_file_range(src, &from, out, &to, RECORD, 0) == RECORD);
+        CHECK(from == (off_t)(half * (TOTAL / 2) + (i + 1) * RECORD) && to == from);
+    }
+    return 0;
+}
+
 int main(void) {
     char path[] = "/tmp/rk-shared-fd-XXXXXX", token;
     int fd = mkstemp(path), gate[2];
@@ -81,6 +90,24 @@ int main(void) {
     unsigned char got[7];
     CHECK(pread(out, got, sizeof got, 0) == sizeof got);
     CHECK(!memcmp(got, bytes + TOTAL - 3, 3) && got[3] == 0 && !memcmp(got + 4, got, 3));
+    CHECK(ftruncate(out, 0) == 0 && lseek(out, 0, SEEK_SET) == 0);
+    CHECK(pipe(gate) == 0);
+    child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        close(gate[1]);
+        _exit(read(gate[0], &token, 1) == 1 ? copy_half(alias, out_alias, 1) : 2);
+    }
+    close(gate[0]);
+    CHECK(write(gate[1], "x", 1) == 1);
+    close(gate[1]);
+    CHECK(copy_half(fd, out, 0) == 0);
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(fstat(out, &st) == 0 && st.st_size == TOTAL);
+    CHECK(lseek(out_alias, 0, SEEK_CUR) == 0 && lseek(alias, 0, SEEK_CUR) == 17);
+    unsigned char copied[TOTAL];
+    CHECK(pread(out, copied, TOTAL, 0) == TOTAL && !memcmp(bytes, copied, TOTAL));
+    puts("positioned fork copy: 512 transfers, 4096 exact bytes, shared cursors unchanged");
     CHECK(close(out_alias) == 0 && close(out) == 0);
     puts("short transfers: aliases advanced by 3, explicit offsets and EOF verified");
     puts("shared fd cursor: 512 ordered write/writev records, size and both offsets = 4096");
