@@ -88,6 +88,15 @@ int main(void) {
     CHECK(close(next) == 0 && unlink("/tmp/quota-reuse") == 0);
     CHECK(statfs("/tmp", &s) == 0 && s.f_bavail == (unsigned long)(limit / BLOCK));
     printf("quota reuse: second file reached limit; closed-file unlink restored %lu blocks\n", (unsigned long)s.f_bavail);
+    int held = open("/tmp/quota-held", O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(held >= 0 && ftruncate(held, limit) == 0);
+    int other = open("/tmp/quota-held", O_RDWR);
+    CHECK(other >= 0 && unlink("/tmp/quota-held") == 0);
+    CHECK(open("/tmp/quota-held", O_RDONLY) == -1 && errno == ENOENT);
+    CHECK(close(held) == 0 && statfs("/tmp", &s) == 0 && !s.f_bavail);
+    CHECK(pwrite(other, "x", 1, limit) == -1 && errno == ENOSPC);
+    CHECK(close(other) == 0 && statfs("/tmp", &s) == 0 && s.f_bavail == (unsigned long)(limit / BLOCK));
+    printf("quota orphan: last independent close restored %lu blocks\n", (unsigned long)s.f_bavail);
 #ifdef PRESSURE_FIRST
     CHECK(thaw(sc, id, "isolated") == 0);
 #endif
