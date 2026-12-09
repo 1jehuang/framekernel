@@ -5,12 +5,30 @@ set -euo pipefail
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tmp=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/combined-retire.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-git -C "$root" archive HEAD | tar -x -C "$tmp"
+rev=$(git -C "$root" rev-parse HEAD); echo "Combined retirement clean source: $rev"
+git -C "$root" archive "$rev" | tar -x -C "$tmp"
 cd "$tmp"
 python3 - <<'PY'
 from pathlib import Path
 p = Path('crates/hal/src/nvme.rs')
 s = p.read_text()
+anchor = '    impl NvmeController {'
+assert s.count(anchor) == 1
+s = s.replace(anchor, anchor + r'''
+        // Test-only: submit through the production PRP grant gate to the caller's page.
+        pub(super) fn identify_into_granted(&mut self, f: &PhysFrame) -> Result<[u8; 20], &'static str> {
+            let mut cmd = SqEntry::ZERO;
+            cmd.cdw0 = 0x06;
+            cmd.prp1 = f.addr();
+            cmd.cdw10 = 1;
+            self.submit(false, cmd, &[])?;
+            let mut serial = [0; 20];
+            // SAFETY: the completed Identify wrote this allocated and still pinned page;
+            // the serial is within the initialized 4 KiB response, at offsets 4..24.
+            unsafe { core::ptr::copy_nonoverlapping(crate::phys::ptr::<u8>(f.addr()).add(4), serial.as_mut_ptr(), 20); }
+            Ok(serial)
+        }
+''')
 anchor = '        let serial = ctrl.identify_serial()?;'
 assert s.count(anchor) == 1
 p.write_text(s.replace(anchor, r'''        let serial = ctrl.identify_serial()?;
@@ -26,6 +44,8 @@ p.write_text(s.replace(anchor, r'''        let serial = ctrl.identify_serial()?;
         let addr = f.addr();
         iommu::map_dma(dev, &f, true)?;
         assert!(iommu::granted(dev, addr));
+        assert!(serial.iter().any(|b| *b != 0));
+        assert_eq!(ctrl.identify_into_granted(&f)?, serial);
         for pinned in [true, false] {
             assert_eq!(mm::is_dma_pinned(addr), pinned);
             paging::switch_pml4(user);
@@ -45,6 +65,9 @@ p.write_text(s.replace(anchor, r'''        let serial = ctrl.identify_serial()?;
         paging::map_4k_shared(va, owner.frame(), PageFlags::USER_RO)?;
         owner.release();
         assert_eq!(paging::translate(va), Some(addr));
+        let mut observed = [0xffu8; 4096];
+        crate::uaccess::copy_from_user(va, &mut observed).expect("read recycled DMA page through user leaf");
+        assert!(observed.iter().all(|b| *b == 0), "device payload visible through recycled user PTE");
         let stale = paging::unmap_4k_stale(va).unwrap();
         assert_eq!(paging::translate(va), None);
         assert_eq!(mm::shared_frame_stats(), (refs.0 + 1, refs.1));
@@ -72,6 +95,7 @@ p.write_text(s.replace(anchor, r'''        let serial = ctrl.identify_serial()?;
         mm::dealloc_frame(f);
         paging::destroy_user_pml4(user)?;
         crate::kprintln!("combined retirement: same PFN crossed DMA/user only after allocator free; last shared PTE retired");
+        crate::kprintln!("combined retirement: completed Identify serial matched, all 4096 bytes zero via recycled user leaf");
         if iommu::translates(dev) { crate::exit_qemu(0x10); }'''))
 PY
 unset CARGO_TARGET_DIR
@@ -81,3 +105,4 @@ tar -cf target/dyn-rootfs.tar --files-from /dev/null
 timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1 || { tail -60 target/serial.log >&2; exit 1; }
 grep -aF '4/4 CPUs online' target/serial.log
 grep -aF 'combined retirement: same PFN crossed DMA/user only after allocator free; last shared PTE retired' target/serial.log
+grep -aF 'combined retirement: completed Identify serial matched, all 4096 bytes zero via recycled user leaf' target/serial.log
