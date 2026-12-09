@@ -28,8 +28,8 @@ mod instruction_copy {
     pub(crate) fn init_cpu(bsp: bool) {
         use core::arch::x86_64::{__cpuid, __cpuid_count};
         if bsp {
-            // The boot selftest enables protection before the lazy syscall
-            // init; probe CPUID once so the second BSP call is a CR4 replay.
+            // SMP startup selects the policy before waking APs. Later BSP
+            // callers return without probing CPUID or rewriting CR4.
             static PROBED: AtomicU8 = AtomicU8::new(0);
             if PROBED.swap(1, Ordering::AcqRel) != 0 {
                 return;
@@ -186,9 +186,8 @@ mod instruction_copy {
     }
 }
 
-/// Called before the general page-fault callback, which may take process locks
-/// already held by a syscall doing usercopy. No callback/lock is needed to fix up
-/// a fault at one of the two exact kernel copy instructions.
+/// Select and apply the policy on the BSP before AP startup; each AP applies
+/// the published policy to its own CR4 before it reports online.
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 pub(crate) fn init_access_protection(bsp: bool) {
     instruction_copy::init_cpu(bsp);
@@ -203,6 +202,9 @@ pub fn smap_active() -> bool {
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 pub(crate) use instruction_copy::SMAP_ACTIVE;
 
+/// Called before the general page-fault callback, which may take process locks
+/// already held by a syscall doing usercopy. No callback/lock is needed to fix up
+/// a fault at one of the two exact kernel copy instructions.
 #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
 pub(crate) fn fault_recovery_target(rip: u64, cs: u64, error: u64, addr: u64) -> Option<u64> {
     instruction_copy::recovery(rip, cs, error, addr)
