@@ -8,6 +8,7 @@ import struct
 from pathlib import Path
 
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_64, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+from unicorn import UC_MEM_WRITE
 from unicorn.x86_const import (UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX,
                                UC_X86_REG_RIP, UC_X86_REG_RSP)
 
@@ -50,7 +51,10 @@ def check(mode, actual, invited, accepted):
         u.reg_write(UC_X86_REG_RIP, pc + size)
 
     def access(_, kind, addr, size, value, data):
-        assert (addr, size) in {(claim, 4), (0x8f4c, 1), (base + 32, 4)}
+        if kind == UC_MEM_WRITE:
+            assert (addr, size) == (claim, 4), 'guard wrote outside invitation word'
+        else:
+            assert (addr, size) in {(claim, 4), (0x8f4c, 1), (base + 32, 4)}
 
     cpu.hook_add(UC_HOOK_CODE, step)
     cpu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, access)
