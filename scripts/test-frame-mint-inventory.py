@@ -1,6 +1,7 @@
 """Source-inventory regression tests. No Rust build or guest is required."""
 from pathlib import Path
 import shutil
+import os
 import subprocess
 import tempfile
 import unittest
@@ -39,6 +40,19 @@ class FrameMintInventory(unittest.TestCase):
                         path.unlink()
                     else:
                         path.write_bytes(original)
+
+            # An unreadable subtree is not an empty subtree. Privileged
+            # runners may still enumerate it despite the mode bits.
+            hidden = hal / 'unreadable'
+            hidden.mkdir()
+            hidden.chmod(0)
+            try:
+                if not os.access(hidden, os.R_OK):
+                    result = run()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('could not enumerate source directory', result.stdout)
+            finally:
+                hidden.chmod(0o700)
 
             # Validate the registry in both directions: losing a listed
             # source must not make its expected sites silently disappear.

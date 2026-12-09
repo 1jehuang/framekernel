@@ -84,7 +84,11 @@ bad = []
 from pathlib import Path
 for missing in sorted(f for f in ALLOWED if not (Path(root) / f).is_file()):
     bad.append(f'{missing}: registered source file missing')
-for path in sorted(Path(root).rglob('*.rs')):
+def scan_error(exc):
+    bad.append(f'{exc.filename}: could not enumerate source directory')
+paths = (Path(directory) / name for directory, _, files in os.walk(root, onerror=scan_error)
+         for name in files if name.endswith('.rs'))
+for path in sorted(paths):
     f = path.relative_to(root).as_posix()
     if f == 'mm.rs':
         continue
