@@ -7,6 +7,7 @@ edition = "2024"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)'] }
 
 [features]
+retained-probe = []
 # Test build: deliberately overflow a guarded kernel stack and pass on #DF.
 stack-guard-test = []
 # Test build: an AP streams NMIs at the BSP during the whole boot suite.

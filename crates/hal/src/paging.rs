@@ -2347,6 +2347,10 @@ pub fn cow_fault(va: u64) -> CowFault {
     }
 }
 
+#[cfg(feature = "retained-probe")]
+#[path = "retained_tables.rs"]
+pub mod retained_tables;
+
 /// Translate a virtual address in the active address space to its physical address.
 pub fn translate(vaddr: u64) -> Option<u64> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]

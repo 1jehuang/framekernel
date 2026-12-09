@@ -14,7 +14,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(rk_kani_long)
 
 [features]
 host-worker-probe = ["xboot-principal"]
-retained-probe = []
+retained-probe = ["hal/retained-probe"]
 memcg-peer-probe = []
 xboot-principal = []
 xboot-peer = ["xboot-principal"]
