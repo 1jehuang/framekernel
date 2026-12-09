@@ -879,6 +879,69 @@ impl CowVfs {
         s.kill_suid(&p, unpriv);
         Ok(())
     }
+    /// Publish a partial write against the current inode image. Keep the shared
+    /// namespace locked from fd resolution through copy-up and publication so
+    /// another writer cannot replace the image between those operations.
+    pub fn write_range(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), VfsError> {
+        let unpriv = self.lacks_fsetid();
+        let (mut s, p) = self.xg(cwd, path, true)?;
+        if bytes.is_empty() || crate::userns::File::from_path(&p).is_some() {
+            return Ok(());
+        }
+        if p == "/proc/self/vfs_diff" {
+            s.reset_diff_baseline();
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or(VfsError::InvalidPath)?;
+        // Charge the replacement against the alias that already owns the
+        // bytes, not both names until sync_links releases the old charge.
+        let p = s
+            .inos
+            .names
+            .get(&s.ino(&p))
+            .and_then(|names| {
+                names
+                    .iter()
+                    .find(|n| s.charges.get(n).copied().unwrap_or(0) != 0)
+                    .cloned()
+            })
+            .unwrap_or(p);
+        let len = match s.lookup_entry(&p) {
+            Some(OverlayEntry::File(f, _)) => f.len(),
+            Some(OverlayEntry::Lazy(f, _)) => {
+                usize::try_from(f.size).map_err(|_| VfsError::QuotaExceeded)?
+            }
+            Some(OverlayEntry::Dir(_)) => return Err(VfsError::IsDir),
+            Some(OverlayEntry::Socket(..)) => return Err(VfsError::IsSocket),
+            Some(OverlayEntry::Symlink(_)) => return Err(VfsError::Loop),
+            Some(OverlayEntry::Whiteout) | None => {
+                s.check_ancestors(&p)?;
+                0
+            }
+        };
+        s.check_write_quota("/", &p, end.max(len))?;
+        let mut image = match s.lookup_entry(&p) {
+            Some(OverlayEntry::File(f, _)) => FileData::clone(f),
+            Some(OverlayEntry::Lazy(f, _)) => {
+                FileData::clone(crate::lazyfs::load(f).map_err(|()| VfsError::Io)?.as_ref())
+            }
+            _ => FileData::new(),
+        };
+        image
+            .write_at(offset, bytes)
+            .ok_or(VfsError::QuotaExceeded)?;
+        s.write_file_arc("/", &p, Arc::new(image))?;
+        s.kill_suid(&p, unpriv);
+        Ok(())
+    }
     pub fn write_file_arc(&mut self, cwd: &str, raw: &str, data: FileRef) -> Result<(), VfsError> {
         let unpriv = self.lacks_fsetid();
         let (mut s, p) = self.xg(cwd, raw, true)?;
@@ -3103,7 +3166,7 @@ mod tests {
         vfs.ns_control_write("/proc/self/uid_map", 0, b"1000 0 1\n")
             .unwrap();
         assert_eq!(vfs.ids().0, 1000);
-        vfs.write_file("/workspace", "su", b"c").unwrap();
+        vfs.write_range("/workspace", "su", 0, b"c").unwrap();
         assert_eq!(vfs.file_mode("/workspace", "su").unwrap(), 0o755);
         vfs.truncate_file("/workspace", "sg", 0).unwrap();
         assert_eq!(vfs.file_mode("/workspace", "sg").unwrap(), 0o2644);
@@ -3464,6 +3527,32 @@ mod tests {
             &*branch_b.read_file("/workspace", "main.rs").unwrap(),
             b"fn main() {}"
         );
+    }
+
+    #[test]
+    fn range_write_preserves_aliases_snapshot_and_full_quota() {
+        let mut v = CowVfs::new(6);
+        v.write_range("/tmp", "a", 2, b"abcd").unwrap();
+        v.link("/tmp", "a", "b", false).unwrap();
+        let prior = v.fork();
+        let mut peer = v.share();
+        peer.write_range("/tmp", "b", 2, b"X").unwrap();
+        v.write_range("/tmp", "a", 4, b"Y").unwrap();
+        assert_eq!(
+            peer.write_range("/tmp", "b", 6, b"!"),
+            Err(VfsError::QuotaExceeded)
+        );
+        assert_eq!(&*v.read_file("/tmp", "b").unwrap(), b"\0\0XbYd");
+        assert_eq!(
+            v.write_range("/tmp", "a", usize::MAX, b"x"),
+            Err(VfsError::InvalidPath)
+        );
+        assert_eq!(
+            v.write_range("/tmp", "a", usize::MAX - 1, b"x"),
+            Err(VfsError::QuotaExceeded)
+        );
+        assert_eq!(&*prior.read_file("/tmp", "a").unwrap(), b"\0\0abcd");
+        assert_eq!(v.delta_bytes(), 6);
     }
 
     #[test]
