@@ -509,7 +509,11 @@ impl CowVfs {
     /// otherwise the Linux component walk (`pathwalk::walk`, proved
     /// contained), which follows links inside the tenant root.
     fn canon(&self, cwd: &str, raw: &str, follow: bool) -> Result<String, VfsError> {
-        if !self.links.load(Ordering::Acquire) {
+        // Lexical folding cannot validate a prefix removed by `..`: e.g.
+        // `absent/../existing` must fail before looking up `existing`.
+        if !self.links.load(Ordering::Acquire)
+            && !(raw.contains("..") && raw.split('/').any(|c| c == ".."))
+        {
             return VfsState::normalize_path(cwd, raw);
         }
         self.walk_links(cwd, raw, follow)
@@ -3492,6 +3496,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn symlink_free_parent_walk_checks_cancelled_component() {
+        let mut v = CowVfs::new(1 << 20);
+        v.write_file("/", "/workspace/existing", b"ok").unwrap();
+        for (prefix, errno) in [("missing", -2), ("existing", -20)] {
+            let path = alloc::format!("{prefix}/../existing");
+            assert_eq!(
+                v.read_file("/workspace", &path).unwrap_err().to_errno(),
+                errno
+            );
+        }
+        assert_eq!(
+            &*v.read_file("/", "/workspace/../workspace/existing")
+                .unwrap(),
+            b"ok"
+        );
     }
 
     #[test]
