@@ -38,6 +38,7 @@ static REMOTE_PHASE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 start = '                    downgraded = paging::protect_4k_stale(addr, PageFlags::USER_RO);'
 replace('uaccess.rs', start, '''                    assert_eq!(root, crate::tlb::kernel_root());
                     assert_eq!(crate::tlb::registered_cpus(), 2);
+                    mm::write_frame(&frame, PAGE_SIZE as usize - 1, &[0xc6]).expect("seed last byte");
                     REMOTE_PHASE.store(1, core::sync::atomic::Ordering::Release);
                     crate::percpu::send_resched_ipi(1);
                     while REMOTE_PHASE.load(core::sync::atomic::Ordering::Acquire) == 1 {
@@ -56,6 +57,11 @@ replace('uaccess.rs', '        if !paging::flush_stale(root).acked()', '''      
 anchor = '        let mut boundary = [0x77; 2];'
 replace('uaccess.rs', '        paging::map_4k_borrowed(addr, &frame, PageFlags::USER_RW)?;\n'+anchor,
 '''        crate::kprintln!("remote revocation: CPU1 downgrade, CPU0 ACK, pinned and post-ACK EFAULT, payload unchanged");
+        let last = addr + PAGE_SIZE - 1;
+        if copy_to_user(last, &[0x18]) != Err(-EFAULT) || copy_from_user(last, &mut byte) != Ok(()) || byte != [0xc6] {
+            return Err("remote revocation: protected last byte changed or became unreadable");
+        }
+        crate::kprintln!("remote revocation: last byte remained readable and unchanged after refused write");
         paging::map_4k_borrowed(addr, &frame, PageFlags::USER_RW)?;
         if copy_to_user(addr, &[0x31]) != Ok(()) || copy_from_user(addr, &mut byte) != Ok(()) || byte != [0x31] {
             return Err("remote revocation: write access not restored");
@@ -75,3 +81,4 @@ if ! timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1; then
 fi
 grep -aF 'remote revocation: CPU1 downgrade, CPU0 ACK, pinned and post-ACK EFAULT, payload unchanged' target/serial.log
 grep -aF 'remote revocation: write and readback passed after restoring USER_RW' target/serial.log
+grep -aF 'remote revocation: last byte remained readable and unchanged after refused write' target/serial.log
