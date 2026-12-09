@@ -69,14 +69,19 @@ inject('    impl NvmeController {', '''
             assert_eq!(self.read_page(0, &mut page).err(), blocked);
             assert_eq!(self.identify_serial().err(), blocked);
             assert_eq!(self.write_sector(0, &[0; 512]).err(), blocked);
-            assert_eq!(self.read_sector(0, &mut [0; 512]).err(), blocked);
-            assert_eq!(self.read_pages(0, &mut [0; 12288]).err(), blocked);
+            let mut dst = [0x39; 12288];
+            let sector: &mut [u8; 512] = (&mut dst[..512]).try_into().unwrap();
+            assert_eq!(self.read_sector(0, sector).err(), blocked);
+            assert!(dst.iter().all(|&b| b == 0x39), "refused sector read changed destination");
+            assert_eq!(self.read_pages(0, &mut dst).err(), blocked);
+            assert!(dst.iter().all(|&b| b == 0x39), "refused bulk read changed destination");
             assert_eq!(self.irq_probe().err(), blocked);
             assert_eq!(self.stale_dma_probe().err(), blocked);
             assert_eq!(self.unmapped_dma_probe().err(), blocked);
             assert_eq!((self.admin.sq_tail, self.io.sq_tail), tails);
             assert_eq!(page, [0xA5; 4096]);
             crate::phys::CHECK.store(false, Relaxed);
+            crate::kprintln!("NVMe refused read destinations unchanged: admin_timeout={}", admin);
         }''')
 anchor = '        let mut ctrl = driver::NvmeController::init(dev)?;'
 assert s.count(anchor) == 1
@@ -109,6 +114,9 @@ export CARGO_NET_OFFLINE=true IOMMU=1 RK_REQUIRE_IOMMU=1 QEMU_EXTRA_ARGS='-nic n
 mkdir -p target
 tar -cf target/dyn-rootfs.tar --files-from /dev/null
 timeout 300 scripts/run-qemu.sh | tee target/serial.log
+for queue in true false; do
+    grep -aFq "NVMe refused read destinations unchanged: admin_timeout=$queue" target/serial.log
+done
 grep -aFq 'NVMe outstanding probe: reset confirmed, probe frame unpinned and grant removed' target/serial.log
 grep -aFq 'NVMe late completion: both queues blocked until reset; fresh Identify passed' target/serial.log
 grep -aFq 'NVMe outstanding probe: reset lost, same probe frame pinned and granted, retries refused' target/serial.log
