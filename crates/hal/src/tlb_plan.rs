@@ -19,6 +19,28 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+/// A CR3 read includes the current PCID. Replace the root only when its
+/// frame number matches the original firmware frame and both supplied roots
+/// are distinct, nonzero, untagged page addresses.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (
+    bootstrap != 0 && kernel != 0 && kernel != bootstrap
+    && bootstrap % 4096 == 0 && kernel % 4096 == 0
+    && cr3 / 4096 == bootstrap / 4096
+)))]
+pub(crate) fn needs_bootstrap_handoff(cr3: u64, bootstrap: u64, kernel: u64) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((cr3 & !0xfffu64 == bootstrap) == (bootstrap % 4096 == 0 && cr3 / 4096 == bootstrap / 4096)) by (bit_vector);
+    }
+    bootstrap != 0
+        && kernel != 0
+        && bootstrap != kernel
+        && kernel % 4096 == 0
+        && cr3 & !0xfff == bootstrap
+}
+
 /// Zero means broadcast. Never filter on the kernel root (which CPUs do not
 /// record), and never narrow a broadcast or manufacture a different root.
 #[inline]

@@ -79,11 +79,8 @@ pub(crate) fn set_kernel_root(root: u64, bootstrap: u64) {
     crate::trap::x86_64::KPTI_FATAL_CR3.store(root, Ordering::SeqCst);
 }
 
-/// Only replace the original firmware page table, not a tenant page table.
 #[cfg(any(test, target_os = "uefi", target_os = "none"))]
-fn needs_bootstrap_handoff(cr3: u64, bootstrap: u64, kernel: u64) -> bool {
-    bootstrap != 0 && kernel != 0 && bootstrap != kernel && cr3 & !0xfff == bootstrap
-}
+use crate::tlb_plan::needs_bootstrap_handoff;
 
 #[test]
 fn handoff_only_replaces_bootstrap_root() {
@@ -94,6 +91,7 @@ fn handoff_only_replaces_bootstrap_root() {
     }
     assert!(!needs_bootstrap_handoff(0, 0, 0x2000));
     assert!(!needs_bootstrap_handoff(0x1000, 0x1000, 0));
+    assert!(!needs_bootstrap_handoff(0x1007, 0x1000, 0x2007));
 }
 
 /// The registered kernel root (0 if paging is not initialized).

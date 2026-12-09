@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/tlb_plan.rs|crates/hal/src/tlb_plan.rs|cr3 \& !0xfff == bootstrap|cr3 != kernel|bootstrap handoff displaces unrelated tenant root"
+  "crates/hal/verus/tlb_plan.rs|crates/hal/src/tlb_plan.rs|cr3 \& !0xfff == bootstrap|cr3 == bootstrap|tagged bootstrap CR3 never adopts kernel root"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|&& lo <= page|&& true|trampoline admitted below claimed loader range"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|&& page <= hi|&& true|trampoline admitted above claimed loader range"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|if lo <= highest {|if lo < highest {|firmware scan skips overlap on highest occupied page"
