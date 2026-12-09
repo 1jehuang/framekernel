@@ -15,6 +15,16 @@ s = p.read_text()
 anchor = '    impl NvmeController {'
 assert s.count(anchor) == 1
 s = s.replace(anchor, anchor + r'''
+        // The fixture owns an isolated QEMU disk; LBAs 32..40 are preseeded by the host.
+        pub(super) fn write_witness_page(&mut self, f: &PhysFrame) -> Result<(), &'static str> {
+            let mut cmd = SqEntry::ZERO;
+            cmd.cdw0 = 0x01;
+            cmd.nsid = 1;
+            cmd.prp1 = f.addr();
+            cmd.cdw10 = 32;
+            cmd.cdw12 = 7;
+            self.submit(true, cmd, &[]).map(|_| ())
+        }
         // Test-only: submit through the production PRP grant gate to the caller's page.
         pub(super) fn identify_into_granted(&mut self, f: &PhysFrame) -> Result<[u8; 20], &'static str> {
             let mut cmd = SqEntry::ZERO;
@@ -77,7 +87,12 @@ p.write_text(s.replace(anchor, r'''        let serial = ctrl.identify_serial()?;
         assert_eq!(mm::shared_frame_stats(), (refs.0, refs.1 + 1));
         let f = alloc();
         assert_eq!(f.addr(), addr);
-        paging::map_4k(va, f, PageFlags::USER_RO)?;
+        paging::map_4k(va, f, PageFlags::USER_RW)?;
+        observed.fill(0xa5);
+        crate::uaccess::copy_to_user(va, &observed).expect("dirty owned user page");
+        observed.fill(0);
+        crate::uaccess::copy_from_user(va, &mut observed).expect("read back dirty user page");
+        assert!(observed.iter().all(|b| *b == 0xa5));
         let stale = paging::unmap_4k_stale(va).unwrap();
         let ack = paging::flush_stale(stale.root());
         let Some(paging::Unmapped::Owned(f)) = paging::retire_stale(stale, &ack) else {
@@ -91,6 +106,11 @@ p.write_text(s.replace(anchor, r'''        let serial = ctrl.identify_serial()?;
         let f = alloc();
         assert_eq!(f.addr(), addr);
         iommu::map_dma(dev, &f, true)?;
+        ctrl.read_page(32, &mut observed)?;
+        assert!(observed.iter().all(|b| *b == 0x6d), "scratch witness missing");
+        ctrl.write_witness_page(&f)?;
+        ctrl.read_page(32, &mut observed)?;
+        assert!(observed.iter().all(|b| *b == 0), "user payload survived recycled device grant");
         assert!(iommu::granted(dev, addr) && iommu::unmap_dma(dev, &f));
         mm::dealloc_frame(f);
         paging::destroy_user_pml4(user)?;
@@ -102,7 +122,25 @@ unset CARGO_TARGET_DIR
 export CARGO_NET_OFFLINE=true SMP=4 IOMMU=1 RK_REQUIRE_IOMMU=1 QEMU_EXTRA_ARGS='-nic none'
 mkdir -p target
 tar -cf target/dyn-rootfs.tar --files-from /dev/null
+# Exclusive archive-local backing file. Seed neighbors too, so the host can
+# distinguish the intended device write from truncation or an off-by-one LBA.
+python3 - <<'SEED'
+from pathlib import Path
+with Path('target/nvme-scratch.img').open('xb') as disk:
+    disk.truncate(8 << 20)
+    disk.seek(31 * 512)
+    disk.write(bytes([0x6d]) * (10 * 512))
+SEED
 timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1 || { tail -60 target/serial.log >&2; exit 1; }
 grep -aF '4/4 CPUs online' target/serial.log
 grep -aF 'combined retirement: same PFN crossed DMA/user only after allocator free; last shared PTE retired' target/serial.log
 grep -aF 'combined retirement: completed Identify serial matched, all 4096 bytes zero via recycled user leaf' target/serial.log
+python3 - <<'CHECK'
+from pathlib import Path
+with Path('target/nvme-scratch.img').open('rb') as disk:
+    disk.seek(31 * 512)
+    expected = bytes([0x6d]) * 512 + bytes(4096) + bytes([0x6d]) * 512
+    if disk.read(len(expected)) != expected:
+        raise SystemExit('scratch witness payload or adjacent sectors mismatched')
+print('combined retirement: device wrote 4096 zero bytes from recycled user PFN; adjacent sectors unchanged')
+CHECK
