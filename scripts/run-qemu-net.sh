@@ -21,13 +21,21 @@ printf '%s\n' "$NONCE" > "$WWW/rust-kernel-net-probe"
 python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$WWW" >"$WWW/server.log" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null || true; rm -rf "$WWW"' EXIT
-for _ in $(seq 50); do curl -sf "http://127.0.0.1:$PORT/rust-kernel-net-probe" >/dev/null && break; sleep 0.1; done
+ready=0
+for _ in $(seq 50); do
+  if [[ $(curl --noproxy '*' -sf --max-time 1 "http://127.0.0.1:$PORT/rust-kernel-net-probe") == "$NONCE" ]]; then ready=1; break; fi
+  kill -0 "$SRV" 2>/dev/null || break
+  sleep 0.1
+done
+[[ $ready == 1 ]] || { echo 'FAIL: host server did not serve the expected nonce before boot' >&2; exit 1; }
 : > "$WWW/server.log"
 
 set +e
 QEMU_EXTRA_ARGS="-netdev user,id=n0 -device e1000,netdev=n0" "$ROOT/scripts/run-qemu.sh" | tee "$LOG"
-rc=${PIPESTATUS[0]}
+status=("${PIPESTATUS[@]}")
 set -e
+[[ ${status[1]} == 0 ]] || { echo 'FAIL: guest serial log not retained' >&2; exit 1; }
+rc=${status[0]}
 echo "--- host server log ---"; cat "$WWW/server.log"
 if [[ $rc -ne 0 ]]; then echo "FAIL: kernel boot rc=$rc" >&2; exit 1; fi
 grep -q "NET ok: external HTTP GET status=\"HTTP/1.0 200 OK\".*body=\"$NONCE\"" "$LOG" || { echo "FAIL: nonce $NONCE not fetched" >&2; exit 1; }

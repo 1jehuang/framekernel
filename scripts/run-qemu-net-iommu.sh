@@ -8,8 +8,10 @@ LOG="$ROOT/target/qemu-net-iommu-serial.log"
 mkdir -p "$ROOT/target"
 set +e
 IOMMU=1 "$ROOT/scripts/run-qemu-net.sh" | tee "$LOG"
-rc=${PIPESTATUS[0]}
+status=("${PIPESTATUS[@]}")
 set -e
+[[ ${status[1]} == 0 ]] || { echo 'FAIL: network gate log not retained' >&2; exit 1; }
+rc=${status[0]}
 grep -aq 'P0.6 e1000 stale DMA ok' "$LOG" || { echo "FAIL: e1000 stale-buffer probe missing" >&2; exit 1; }
 grep -aq 'NET ok: external HTTP GET status="HTTP/1.0 200 OK"' "$LOG" || { echo "FAIL: gated e1000 HTTP" >&2; exit 1; }
 [[ $rc -eq 0 ]] || { echo "FAIL: run-qemu-net rc=$rc" >&2; exit 1; }
