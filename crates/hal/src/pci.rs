@@ -224,7 +224,14 @@ pub(crate) fn msix_table_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> Optio
 /// Physical base of memory BAR `bir` (64-bit aware); `None` for I/O, out-of-range
 /// or unassigned BARs.
 pub(crate) fn bar_base_with<C: ConfigSpace>(c: &mut C, d: &PciDevice, bir: u8) -> Option<u64> {
-    if bir > 5 {
+    // Type 1 bridges have just two BAR dwords; offsets after BAR1 hold
+    // bus numbers and forwarding windows. Ignore the multifunction bit.
+    let slots = match (c.read(d.bus, d.dev, d.func, 0x0c) >> 16) & 0x7f {
+        0 => 6,
+        1 => 2,
+        _ => return None,
+    };
+    if bir >= slots {
         return None;
     }
     // Walk BAR starts: the upper half of a 64-bit BAR is address data,
@@ -239,7 +246,9 @@ pub(crate) fn bar_base_with<C: ConfigSpace>(c: &mut C, d: &PciDevice, bir: u8) -
             match lo & 7 {
                 0 => (),
                 2 if base < (1 << 20) => (),
-                4 if i < 5 => base |= u64::from(c.read(d.bus, d.dev, d.func, off + 4)) << 32,
+                4 if i + 1 < slots => {
+                    base |= u64::from(c.read(d.bus, d.dev, d.func, off + 4)) << 32
+                }
                 _ => return None,
             }
             return (base != 0).then_some(base);
@@ -729,6 +738,23 @@ mod tests {
         for idx in [1, 3, 4, 5, 6] {
             assert_eq!(bar_base_with(&mut c, &dev, idx), None);
         }
+    }
+
+    #[test]
+    fn bridge_forwarding_registers_are_not_memory_bars() {
+        let mut c = Cfg([0; 64]);
+        let dev = PciDevice::EMPTY;
+        c.0[3] = 0x81 << 16; // multifunction bridge
+        c.0[4..10].copy_from_slice(&[0x2000, 0x3004, 0x4000, 0x5000, 0x6000, 0x7000]);
+        assert_eq!(bar_base_with(&mut c, &dev, 0), Some(0x2000));
+        for idx in 1..6 {
+            assert_eq!(bar_base_with(&mut c, &dev, idx), None);
+        }
+        c.0[4] = 0x2004;
+        c.0[5] = 1;
+        assert_eq!(bar_base_with(&mut c, &dev, 0), Some(0x1_0000_2000));
+        c.0[3] = 2 << 16; // unsupported CardBus layout
+        assert_eq!(bar_base_with(&mut c, &dev, 0), None);
     }
 
     /// MSI-X table lookup (64-bit BAR 2 + offset) and function-unmask keep Enable.
