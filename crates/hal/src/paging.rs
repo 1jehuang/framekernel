@@ -329,7 +329,11 @@ mod x86_64 {
                 crate::kprintln!(
                     "[rust-kernel] KPTI: {} ({n} kernel pages in user page tables, sections {})",
                     if on { "on" } else { "off (RK_NO_KPTI)" },
-                    if kpti::ATTESTED.load(Ordering::Acquire) { "attested" } else { "UNSTAMPED" }
+                    if kpti::ATTESTED.load(Ordering::Acquire) {
+                        "attested"
+                    } else {
+                        "UNSTAMPED"
+                    }
                 );
             }
             Err(e) => crate::kprintln!("[rust-kernel] KPTI: off ({e})"),
@@ -466,10 +470,6 @@ mod x86_64 {
     /// Release a leaf replaced or removed from the active tree (after its
     /// shootdown). Private leaves return to the allocator; a `FLAG_SHARED`
     /// leaf drops its reference on the shared frame.
-    /// Frames `move_range` leaked because a TLB shootdown was not acknowledged.
-    pub(super) static MOVE_LEAKED_FRAMES: core::sync::atomic::AtomicU64 =
-        core::sync::atomic::AtomicU64::new(0);
-
     fn release_leaf(entry: u64) {
         if !leaf_live(entry) {
             return;
@@ -860,70 +860,44 @@ mod x86_64 {
         if fork_mapping_locked(read_cr3()) {
             return Err("serialized child mappings are immutable");
         }
-        // Pass 1: allocate every destination table a present source page
-        // needs. Only this can fail (OOM), and it moves nothing, so pass 2
-        // cannot fail and no rollback is required.
-        let mut i = 0;
-        while i < pages {
-            let va = old + i * PAGE_SIZE;
-            let skip = walk::absent_span_pages(&ActiveTables, read_cr3(), va);
-            if skip > 0 {
-                i += skip;
-                continue;
-            }
-            if translate(va).is_some() {
-                // Unsharing (O(1) fork) can fail too: do it in this pass.
-                let root = read_cr3();
-                let _g = pt_share_hw::private_path(root, va)?;
-                pt_share_hw::make_path_private(root, new + i * PAGE_SIZE)?;
-                walk::ensure_leaf_table_in(&mut TenantTables, root, new + i * PAGE_SIZE)?;
-            }
-            i += 1;
+        if (old | new) & (PAGE_SIZE - 1) != 0 {
+            return Err("unaligned move range");
         }
-        // Pass 2: move leaves.
-        let mut moved = 0u64;
-        let mut i = 0;
-        while i < pages {
-            let va = old + i * PAGE_SIZE;
-            let skip = walk::absent_span_pages(&ActiveTables, read_cr3(), va);
-            if skip > 0 {
-                i += skip;
-                continue;
-            }
-            let dst = new + i * PAGE_SIZE;
-            let r = {
-                let root = read_cr3();
-                let _g = pt_share_hw::lock(root);
-                pt_share_hw::make_path_private(root, va)
-                    .and_then(|()| pt_share_hw::make_path_private(root, dst))
-                    .and_then(|()| walk::move_page_in(&mut TenantTables, root, va, dst))
-            };
-            match r {
-                Ok(None) => {}
-                Ok(Some(prev)) => {
-                    moved += 1;
-                    if leaf_live(prev) {
-                        let present = prev & FLAG_PRESENT != 0;
-                        if crate::tlb_retire::may_release(present, !present || flush_tlb(dst)) {
-                            release_leaf(prev);
-                        } else {
-                            // Another CPU may still reach it: leak, but count.
-                            MOVE_LEAKED_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
+        extern crate alloc;
+        let root = read_cr3();
+        let mut plan = alloc::vec::Vec::new();
+        // The slots below stay private and stable from preparation through
+        // rollback or commit. No allocation or fallible walk after detachment.
+        let result = (|| {
+            let _g = pt_share_hw::lock(root);
+            let mut i = 0;
+            while i < pages {
+                let va = old + i * PAGE_SIZE;
+                let skip = walk::absent_span_pages(&ActiveTables, root, va);
+                if skip != 0 {
+                    i += skip;
+                    continue;
                 }
-                Err(_) => debug_assert!(false, "move_range: tables were preallocated"),
+                let dst = new + i * PAGE_SIZE;
+                if walk::leaf_entry_in(&ActiveTables, root, va).is_some() {
+                    pt_share_hw::make_path_private(root, va)?;
+                    pt_share_hw::make_path_private(root, dst)?;
+                    plan.try_reserve(1).map_err(|_| "OOM preparing move")?;
+                    if let Some(slot) = walk::prepare_move_in(&mut TenantTables, root, va, dst)? {
+                        plan.push(slot);
+                        kpti::sync_user_slot(root, pcid::TABLE.shadow(root), dst);
+                    }
+                } else if translate(va).is_some() {
+                    return Err("cannot move huge leaf");
+                }
+                i += 1;
             }
-            i += 1;
-        }
-        if moved > 0 && moved <= 8 && pages <= 64 {
-            for i in 0..pages {
-                flush_tlb(old + i * PAGE_SIZE);
-            }
-        } else if moved > 0 {
-            flush_active_user_cpus(old, pages);
-        }
-        Ok(())
+            walk::commit_move_in(&mut TenantTables, &plan, |_| {
+                flush_active_user_cpus(old, pages)
+            })
+        })();
+        pt_share_hw::drain_retired();
+        result
     }
 
     /// Rewrite the protection of every present leaf in `pages` pages from
@@ -1392,7 +1366,10 @@ mod x86_64 {
             let ok = text.1 == expect(4)
                 && data.1 == expect(6)
                 && text.0.wrapping_sub(data.0) == expect(3).wrapping_sub(expect(5));
-            assert!(ok, "KP-1: .kentry/.kdata differ from the build-time image check");
+            assert!(
+                ok,
+                "KP-1: .kentry/.kdata differ from the build-time image check"
+            );
             ATTESTED.store(true, Ordering::Release);
         }
 
@@ -1649,7 +1626,9 @@ mod x86_64 {
             // index < 512, rewritten only by compare-exchange (the CPU's A/D
             // updates are locked RMWs on the same word).
             let slot = unsafe {
-                core::sync::atomic::AtomicU64::from_ptr(crate::phys::ptr::<u64>(table).add(index & 511))
+                core::sync::atomic::AtomicU64::from_ptr(
+                    crate::phys::ptr::<u64>(table).add(index & 511),
+                )
             };
             slot.compare_exchange(expect, new, Ordering::AcqRel, Ordering::Acquire)
                 .map(|_| ())
@@ -1688,7 +1667,8 @@ mod x86_64 {
             SpinLock::new(([(0, 0); PENDING], 0));
 
         /// Serializes fork (sharing), unshare and table mutation of `root`.
-        /// Never held across a TLB shootdown.
+        /// Range move holds this across its bounded shootdown so a timeout can
+        /// restore exactly the detached leaves. Contended spin services pending IPIs.
         pub(in super::super) fn lock(root: u64) -> SpinLockGuard<'static, ()> {
             ROOT_LOCKS[((root >> 12) as usize) % LOCKS].lock()
         }
@@ -1768,7 +1748,11 @@ mod x86_64 {
         /// only allocation, <= 3 tables each, charged), then drop every
         /// shared subtree the range wholly covers (no allocation). On
         /// `Err` nothing was unmapped. Drains retired tables itself.
-        pub(in super::super) fn prepare_unmap(root: u64, lo: u64, hi: u64) -> Result<(), &'static str> {
+        pub(in super::super) fn prepare_unmap(
+            root: u64,
+            lo: u64,
+            hi: u64,
+        ) -> Result<(), &'static str> {
             if hi <= lo {
                 return Ok(());
             }
@@ -1792,7 +1776,11 @@ mod x86_64 {
         /// Protect of `[lo, hi)`: every shared table meeting the range is
         /// made private first, so a later failure cannot leave the range
         /// half-protected. Allocates one table per shared table met.
-        pub(in super::super) fn prepare_protect(root: u64, lo: u64, hi: u64) -> Result<(), &'static str> {
+        pub(in super::super) fn prepare_protect(
+            root: u64,
+            lo: u64,
+            hi: u64,
+        ) -> Result<(), &'static str> {
             if hi <= lo {
                 return Ok(());
             }
@@ -2373,7 +2361,9 @@ pub fn try_protect_range(
 }
 
 /// Move present leaves of `[old, old + pages*4K)` to `new` without copying
-/// (`mremap`). Ranges must be user, disjoint; the destination should be empty.
+/// (`mremap`). Ranges must be aligned, user and disjoint. Each moved leaf
+/// needs an empty destination slot. On error no leaf has been transferred,
+/// so the caller may still use the entire source range.
 pub fn move_range(old: u64, new: u64, pages: u64) -> Result<(), &'static str> {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     return x86_64::move_range(old, new, pages);
@@ -2589,53 +2579,84 @@ pub(crate) mod walk {
 
     pub(crate) use super::kpti_shadow::fill_shadow_in;
 
-    /// Allocate any missing intermediate tables (user-accessible) down to the
-    /// page table covering `vaddr`, so a later leaf install there cannot fail.
-    pub(crate) fn ensure_leaf_table_in<M: TableMemory>(
-        m: &mut M,
-        root: u64,
-        vaddr: u64,
-    ) -> Result<(), &'static str> {
-        if !is_canonical_address(vaddr) || vaddr & 4095 != 0 {
-            return Err("non-canonical or unaligned address");
-        }
-        let p3 = next_or_alloc(m, root, p4_index(vaddr), FLAG_USER)?;
-        let p2 = next_or_alloc(m, p3, p3_index(vaddr), FLAG_USER)?;
-        next_or_alloc(m, p2, p2_index(vaddr), FLAG_USER)?;
-        Ok(())
+    pub(crate) struct MoveSlot {
+        src: (u64, usize),
+        dst: (u64, usize),
+        leaf: u64,
     }
 
-    /// One page of `move_range` (Linux `move_ptes`): move the present 4 KiB
-    /// leaf at `src` to `dst`, keeping frame, protection and `FLAG_SHARED`.
-    /// The destination is installed before the source is cleared, so a table
-    /// allocation failure changes nothing and a leaf is never lost or doubled.
-    /// `Ok(None)`: no leaf at `src`. `Ok(Some(prev))`: moved; `prev` is the
-    /// replaced destination entry (0 if empty), to release after a flush.
-    pub(crate) fn move_page_in<M: TableMemory>(
+    /// Prepare one move under the root mutation lock. Never displace a live
+    /// destination: a second address history would need its own retirement.
+    pub(crate) fn prepare_move_in<M: TableMemory>(
         m: &mut M,
         root: u64,
         src: u64,
         dst: u64,
-    ) -> Result<Option<u64>, &'static str> {
-        const KEEP: u64 =
-            FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER | FLAG_NO_EXECUTE | FLAG_PROT_NONE;
-        if src == dst {
-            return Err("move onto itself");
+    ) -> Result<Option<MoveSlot>, &'static str> {
+        if src == dst
+            || (src | dst) & 4095 != 0
+            || !is_canonical_address(src)
+            || !is_canonical_address(dst)
+        {
+            return Err("invalid move addresses");
         }
-        let Some(e) = leaf_entry_in(m, root, src) else {
+        let mut st = root;
+        for idx in [p4_index(src), p3_index(src), p2_index(src)] {
+            let e = m.read(st, idx);
+            if e & FLAG_PRESENT == 0 {
+                return Ok(None);
+            }
+            if e & (FLAG_HUGE | FLAG_USER | FLAG_WRITABLE | FLAG_NO_EXECUTE)
+                != FLAG_USER | FLAG_WRITABLE
+            {
+                return Err("unsupported move source path");
+            }
+            st = e & ADDR;
+        }
+        let leaf = m.read(st, p1_index(src));
+        if !leaf_live(leaf) {
             return Ok(None);
-        };
-        let prev = map_4k_soft_in(
-            m,
-            root,
-            dst,
-            e & ADDR,
-            PageFlags(e & KEEP),
-            e & (FLAG_SHARED | COW_SOFT),
-        )?;
-        let removed = unmap_4k_entry_in(m, root, src);
-        debug_assert_eq!(removed, Some(e));
-        Ok(Some(prev))
+        }
+        if leaf & FLAG_USER == 0 || leaf & (1 << 8) != 0 {
+            return Err("not a private user address");
+        }
+        let p3 = next_or_alloc(m, root, p4_index(dst), FLAG_USER)?;
+        let p2 = next_or_alloc(m, p3, p3_index(dst), FLAG_USER)?;
+        let dt = next_or_alloc(m, p2, p2_index(dst), FLAG_USER)?;
+        if m.read(dt, p1_index(dst)) != 0 {
+            return Err("move destination occupied");
+        }
+        Ok(Some(MoveSlot {
+            src: (st, p1_index(src)),
+            dst: (dt, p1_index(dst)),
+            leaf,
+        }))
+    }
+
+    /// The journal retains every leaf's existing frame reference and charge.
+    /// On timeout its only legal destination is the original slot: stale TLB
+    /// hits there still denote the exact same frame and permissions.
+    pub(crate) fn commit_move_in<M: TableMemory>(
+        m: &mut M,
+        plan: &[MoveSlot],
+        ack: impl FnOnce(&M) -> bool,
+    ) -> Result<(), &'static str> {
+        if plan.is_empty() {
+            return Ok(());
+        }
+        for p in plan {
+            m.write(p.src.0, p.src.1, 0);
+        }
+        let ok = ack(m);
+        for p in plan {
+            let (t, i) = if ok { p.dst } else { p.src };
+            m.write(t, i, p.leaf);
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err("source invalidation not acknowledged")
+        }
     }
 
     /// One page of `protect_range`: rewrite a present 4 KiB leaf's protection
@@ -3135,9 +3156,7 @@ mod fork_tree {
                 }
                 if level == 1 && is_alias_leaf(e) {
                     m.unshare(e & ADDRESS);
-                } else if level > 1
-                    && crate::pt_share::is_shared_link(e)
-                    && m.cow_put(e & ADDRESS)
+                } else if level > 1 && crate::pt_share::is_shared_link(e) && m.cow_put(e & ADDRESS)
                 {
                     // Lazily shared table (O(1) fork): another link still
                     // holds it and its subtree; only our reference goes.
@@ -3310,10 +3329,19 @@ mod fork_tree {
     /// parent's links lost W) and resyncs the parent's KPTI shadow.
     /// User slots of `table` (level 4: the low half) meeting `[lo, hi)`,
     /// with each slot's base address. `base` is the table's own base.
-    fn slots_meeting(level: usize, base: u64, lo: u64, hi: u64) -> impl Iterator<Item = (usize, u64)> {
+    fn slots_meeting(
+        level: usize,
+        base: u64,
+        lo: u64,
+        hi: u64,
+    ) -> impl Iterator<Item = (usize, u64)> {
         let shift = 12 + 9 * (level as u32 - 1);
         let slots = if level == 4 { 256 } else { 512 };
-        let first = if lo > base { ((lo - base) >> shift) as usize } else { 0 };
+        let first = if lo > base {
+            ((lo - base) >> shift) as usize
+        } else {
+            0
+        };
         (first.min(slots)..slots)
             .map(move |i| (i, base + ((i as u64) << shift)))
             .take_while(move |&(_, s)| s < hi)
@@ -3325,8 +3353,20 @@ mod fork_tree {
     /// Links that only partly meet the range are left (the caller unshares
     /// the two boundary paths first, and only boundary links are partial).
     /// `Err(())`: no retire room; retry after draining.
-    pub(super) fn drop_covered(m: &mut impl ForkMemory, root: u64, lo: u64, hi: u64) -> Result<(), ()> {
-        fn walk(m: &mut impl ForkMemory, t: u64, level: usize, base: u64, lo: u64, hi: u64) -> Result<(), ()> {
+    pub(super) fn drop_covered(
+        m: &mut impl ForkMemory,
+        root: u64,
+        lo: u64,
+        hi: u64,
+    ) -> Result<(), ()> {
+        fn walk(
+            m: &mut impl ForkMemory,
+            t: u64,
+            level: usize,
+            base: u64,
+            lo: u64,
+            hi: u64,
+        ) -> Result<(), ()> {
             let span = 1u64 << (12 + 9 * (level as u32 - 1));
             for (i, s) in slots_meeting(level, base, lo, hi) {
                 let e = m.entry(t, i);
@@ -3960,25 +4000,87 @@ mod tests {
     }
 
     #[test]
-    fn move_page_in_moves_leaf_and_keeps_shared_bit() {
+    fn range_move_ack_controls_all_publication() {
+        use walk::TableMemory;
+        for ok in [false, true] {
+            let mut m = Tables::default();
+            let root = m.alloc_table().unwrap();
+            let (src, dst) = (0x80_0000_0000, 0x90_0020_0000);
+            let mut plan = Vec::new();
+            for (i, (flags, soft)) in [
+                (PageFlags::USER_RW, 0),
+                (PageFlags::USER_RO, FLAG_SHARED),
+                (PageFlags::USER_NONE, 0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let offset = i as u64 * 4096;
+                walk::map_4k_soft_in(
+                    &mut m,
+                    root,
+                    src + offset,
+                    0x4000_0000 + offset,
+                    flags,
+                    soft,
+                )
+                .unwrap();
+                plan.push(
+                    walk::prepare_move_in(&mut m, root, src + offset, dst + offset)
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+            let before: Vec<_> = (0..3)
+                .map(|i| walk::leaf_entry_in(&m, root, src + i * 4096))
+                .collect();
+            assert_eq!(
+                walk::commit_move_in(&mut m, &plan, |m| {
+                    for i in 0..3 {
+                        for base in [src, dst] {
+                            assert_eq!(walk::leaf_entry_in(m, root, base + i * 4096), None);
+                        }
+                    }
+                    ok
+                })
+                .is_ok(),
+                ok
+            );
+            for (i, entry) in before.into_iter().enumerate() {
+                let offset = i as u64 * 4096;
+                assert_eq!(
+                    walk::leaf_entry_in(&m, root, src + offset),
+                    if ok { None } else { entry }
+                );
+                assert_eq!(
+                    walk::leaf_entry_in(&m, root, dst + offset),
+                    if ok { entry } else { None }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn range_move_prepare_conflict_leaves_prefix_untouched() {
         use walk::TableMemory;
         let mut m = Tables::default();
         let root = m.alloc_table().unwrap();
-        let (src, dst) = (0x80_0000_0000u64, 0x90_0020_0000u64);
-        let fl = PageFlags(FLAG_PRESENT | FLAG_USER | FLAG_NO_EXECUTE);
-        walk::map_4k_soft_in(&mut m, root, src, 0x4000_0000, fl, FLAG_SHARED).unwrap();
-        assert_eq!(walk::move_page_in(&mut m, root, dst, src), Ok(None));
-        let prev = walk::move_page_in(&mut m, root, src, dst).unwrap().unwrap();
-        assert_eq!(prev, 0);
-        assert!(walk::lookup_in(&m, root, src).is_none());
-        let t = walk::lookup_in(&m, root, dst).unwrap();
-        assert_eq!(
-            (t.phys, t.user, t.writable, t.no_execute),
-            (0x4000_0000, true, false, true)
-        );
-        let e = walk::unmap_4k_entry_in(&mut m, root, dst).unwrap();
-        assert_ne!(e & FLAG_SHARED, 0);
-        assert!(walk::move_page_in(&mut m, root, dst, dst).is_err());
+        let (src, dst) = (0x80_0000_0000, 0x90_0020_0000);
+        for (va, frame) in [
+            (src, 0x4000_0000),
+            (src + 4096, 0x4000_1000),
+            (dst + 4096, 0x4000_2000),
+        ] {
+            walk::map_4k_in(&mut m, root, va, frame, PageFlags::USER_RW).unwrap();
+        }
+        let _first = walk::prepare_move_in(&mut m, root, src, dst)
+            .unwrap()
+            .unwrap();
+        assert!(walk::prepare_move_in(&mut m, root, src + 4096, dst + 4096).is_err());
+        assert_eq!(walk::translate_in(&m, root, src), Some(0x4000_0000));
+        assert_eq!(walk::translate_in(&m, root, dst), None);
+        assert_eq!(walk::translate_in(&m, root, src + 4096), Some(0x4000_1000));
+        assert_eq!(walk::translate_in(&m, root, dst + 4096), Some(0x4000_2000));
     }
 
     /// Effective (phys, PWT, PCD, PAT, G, D, W, U, NX) of `va`, as the MMU sees it.
@@ -4248,11 +4350,11 @@ mod tests {
 }
 
 #[cfg(kani)]
-#[path = "paging_cost_proofs.rs"]
-mod paging_cost_proofs;
-#[cfg(kani)]
 #[path = "kstack_guard_proofs.rs"]
 mod kstack_guard_proofs;
+#[cfg(kani)]
+#[path = "paging_cost_proofs.rs"]
+mod paging_cost_proofs;
 
 #[cfg(kani)]
 #[path = "fork_cost_proofs.rs"]
@@ -4405,10 +4507,10 @@ mod mapping_proofs {
     }
 
     /// @proves_module:paging
-    /// Production `walk::move_page_in` (per-page body of `paging::move_range`,
+    /// Production `walk::prepare_move_in` and `commit_move_in` (per-page body of `paging::move_range`,
     /// Linux `move_ptes`): frame conservation. On success the frame, flags and
     /// user/NX permissions appear at `dst` and `src` is unmapped; on any
-    /// failure (nondeterministic table OOM) `src` is exactly as before.
+    /// failure (table OOM or missed acknowledgement) `src` is exactly as before.
     #[kani::proof]
     #[kani::unwind(10)]
     fn prove_move_page_conserves_frame() {
@@ -4419,15 +4521,24 @@ mod mapping_proofs {
         let init = PageFlags(kani::any());
         let soft: u64 = if kani::any() { FLAG_SHARED } else { 0 };
         kani::assume(map_4k_soft_in(&mut m, ROOT, src, frame, init, soft).is_ok());
-        let before = lookup_in(&m, ROOT, src).unwrap();
-        match move_page_in(&mut m, ROOT, src, dst) {
-            Ok(Some(prev)) => {
-                assert!(prev == 0); // dst was empty in this model
-                assert!(lookup_in(&m, ROOT, src).is_none());
-                assert!(lookup_in(&m, ROOT, dst) == Some(before));
+        let before = leaf_entry_in(&m, ROOT, src).unwrap();
+        let old_dst = leaf_entry_in(&m, ROOT, dst);
+        let ack: bool = kani::any();
+        match prepare_move_in(&mut m, ROOT, src, dst) {
+            Ok(Some(p)) => {
+                let result = commit_move_in(&mut m, core::slice::from_ref(&p), |_| ack);
+                if !ack {
+                    assert!(result.is_err());
+                    assert!(leaf_entry_in(&m, ROOT, dst) == old_dst);
+                    assert!(leaf_entry_in(&m, ROOT, src) == Some(before));
+                    return;
+                }
+                assert!(result.is_ok());
+                assert!(leaf_entry_in(&m, ROOT, src).is_none());
+                assert!(leaf_entry_in(&m, ROOT, dst) == Some(before));
             }
             Ok(None) => panic!("present source reported absent"),
-            Err(_) => assert!(lookup_in(&m, ROOT, src) == Some(before)),
+            Err(_) => assert!(leaf_entry_in(&m, ROOT, src) == Some(before)),
         }
     }
 
@@ -4867,7 +4978,11 @@ mod fork_tests {
             destroy(&mut m, child, 4);
             destroy(&mut m, root, 4);
             assert!(m.cow.is_empty(), "budget {budget}: {:?}", m.cow);
-            assert!(m.pages.is_empty(), "budget {budget}: {} frames leaked", m.pages.len());
+            assert!(
+                m.pages.is_empty(),
+                "budget {budget}: {} frames leaked",
+                m.pages.len()
+            );
         }
     }
 
@@ -4899,7 +5014,12 @@ mod fork_tests {
     }
 
     /// Model munmap pre-pass: boundary paths, then covered drops.
-    fn prepare_unmap_model(m: &mut Memory, root: u64, lo: u64, hi: u64) -> Result<(), &'static str> {
+    fn prepare_unmap_model(
+        m: &mut Memory,
+        root: u64,
+        lo: u64,
+        hi: u64,
+    ) -> Result<(), &'static str> {
         private_va(m, root, lo)?;
         private_va(m, root, hi - 1)?;
         drop_covered(m, root, lo, hi).map_err(|_| "no room")
@@ -4950,7 +5070,11 @@ mod fork_tests {
             let b = share_tree(&mut m, a).unwrap();
             let before = m.remaining;
             prepare_unmap_model(&mut m, b, lo, hi).unwrap();
-            assert!(before - m.remaining <= 6, "[{lo:#x},{hi:#x}): {}", before - m.remaining);
+            assert!(
+                before - m.remaining <= 6,
+                "[{lo:#x},{hi:#x}): {}",
+                before - m.remaining
+            );
             // After the pre-pass, no shared link meets the range anywhere.
             let mut t = b;
             for (level, shift) in [(4usize, 39u32), (3, 30), (2, 21)] {
@@ -5023,7 +5147,10 @@ mod fork_tests {
             m.remaining = budget;
             assert!(prepare_unmap_model(&mut m, b, VA1, VA1 + 4096).is_err());
             // The mapping the unmap would have cleared is still there.
-            assert_eq!(view(&m) & 0x000f_ffff_ffff_f000, leaf & 0x000f_ffff_ffff_f000);
+            assert_eq!(
+                view(&m) & 0x000f_ffff_ffff_f000,
+                leaf & 0x000f_ffff_ffff_f000
+            );
             m.remaining = 10_000;
             destroy(&mut m, b, 4);
             destroy(&mut m, a, 4);

@@ -374,10 +374,10 @@ fn cost_occupied_mask_bounded() {
 }
 
 /// @proves_module:paging
-/// COST move_range per page (production `move_page_in`): a hole costs one
+/// COST move_range per page (production `prepare_move_in` + `commit_move_in`): a hole costs one
 /// walk and no write; a move costs at most three walks, one table per
 /// missing destination level, and exactly two leaf stores when the
-/// destination tables already exist (install dst, clear src).
+/// destination tables already exist (clear src, install dst after acknowledgement).
 #[kani::proof]
 #[kani::unwind(10)]
 fn cost_move_page_bounded() {
@@ -388,7 +388,10 @@ fn cost_move_page_bounded() {
         kani::any() && map_4k_in(&mut m, ROOT, src, any_frame(), PageFlags(kani::any())).is_ok();
     let need = missing_levels(&m, dst);
     m.reset_cost();
-    let r = move_page_in(&mut m, ROOT, src, dst);
+    let r = prepare_move_in(&mut m, ROOT, src, dst);
+    if let Ok(Some(ref p)) = r {
+        assert!(commit_move_in(&mut m, core::slice::from_ref(p), |_| true).is_ok());
+    }
     assert!(m.reads.get() <= 12);
     assert!(m.allocs <= need && m.allocs <= 3);
     assert!(m.writes <= m.allocs + 2);
