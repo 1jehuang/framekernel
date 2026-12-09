@@ -561,9 +561,26 @@ fn take_remote_signals(s: &mut Sched, proc: &mut ProcessContext) -> bool {
     while bits != 0 {
         let sig = u64::from(bits.trailing_zeros()) + 1;
         bits &= bits - 1;
-        proc.sig_tkill &= !signal::sigbit(sig);
-        proc.post_signal(sig, None);
+        if queue_process_signal(proc, sig) {
+            any = true;
+        }
     }
+    any
+}
+
+/// The remote sender cannot inspect this running process's disposition.
+/// Discard an unblocked, ignored signal before it can interrupt wait4.
+/// A blocked signal remains observable through signalfd.
+fn queue_process_signal(proc: &mut ProcessContext, sig: u64) -> bool {
+    let bit = signal::sigbit(sig);
+    let handler = proc.sigact[sig as usize - 1].handler;
+    if (handler == signal::SIG_IGN || (handler == signal::SIG_DFL && signal::default_ignored(sig)))
+        && !proc.all_threads_block(bit)
+    {
+        return false;
+    }
+    proc.sig_tkill &= !bit;
+    proc.post_signal(sig, None);
     true
 }
 
@@ -2257,10 +2274,7 @@ fn notify_child_exit(s: &mut Sched, parent: i64) {
     // pidfd); default/ignored SIGCHLD is discarded like Linux unless it is
     // blocked (Linux `sig_ignored`), so a signalfd reader (bwrap) sees it.
     if let Some(p) = s.parked.get_mut(&parent) {
-        let h = p.proc.sigact.get(16).map_or(signal::SIG_DFL, |a| a.handler);
-        let blocked = p.proc.sig_blocked & signal::sigbit(17) != 0;
-        if blocked || (h != signal::SIG_DFL && h != signal::SIG_IGN) {
-            p.proc.post_signal(17, None);
+        if queue_process_signal(&mut p.proc, 17) {
             let in_vfork = p.proc.task.vfork_parent.is_some();
             if !in_vfork && s.rq.is_blocked((parent, 0)) {
                 // `enqueue` unblocks; `remove` would drop the root's BSP pin.
@@ -2343,6 +2357,25 @@ mod cross_cpu_kill_tests {
 
     fn entry(pid: i64) -> Option<RunningEntry> {
         Some((pid, 1, false, (0, pid)))
+    }
+
+    #[test]
+    fn child_exit_mail_only_interrupts_wait_for_a_caught_sigchld() {
+        let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
+        let bit = signal::sigbit(17);
+        for handler in [signal::SIG_DFL, signal::SIG_IGN] {
+            p.sigact[16].handler = handler;
+            assert!(!queue_process_signal(&mut p, 17));
+            assert_eq!(p.pending_signals(), 0);
+            p.sig_blocked = bit;
+            assert!(queue_process_signal(&mut p, 17));
+            assert_eq!(p.ready_signals(), 0);
+            assert_eq!(p.take_pending_signal(bit), Some(17));
+            p.sig_blocked = 0;
+        }
+        p.sigact[16].handler = 0x1000;
+        assert!(queue_process_signal(&mut p, 17));
+        assert_eq!(p.ready_signals(), bit);
     }
 
     #[test]
