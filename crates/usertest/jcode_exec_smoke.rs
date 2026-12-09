@@ -32,16 +32,16 @@ fn main() {
 
     // Seed immutable inputs before launching the worker, not through a
     // concurrent producer with a separate file description or VFS view.
-    let seed_batch = || {
+    let seed_batch = |verify: bool| {
         for i in 0..BATCH {
             let path = format!("{dir}/read-batch-{i:02}");
             let marker = format!("batch-content-{i:02}-end");
             std::fs::write(&path, &marker).expect("seed batch fixture");
-            assert_eq!(std::fs::read_to_string(path).unwrap(), marker);
+            if verify { assert_eq!(std::fs::read_to_string(path).unwrap(), marker); }
         }
     };
     let late_seed = std::env::var_os("JCODE_SMOKE_LATE_SEED").is_some();
-    if !late_seed { seed_batch(); }
+    if !late_seed { seed_batch(true); }
     let mut child = Command::new(bin)
         .args(["server", "exec-worker"])
         .env("JCODE_NO_TELEMETRY", "1")
@@ -119,7 +119,8 @@ fn main() {
     // Submit a complete 16-call batch before consuming replies. Every path
     // and payload is distinct, so matching IDs alone is not sufficient.
     const BATCH: usize = 16;
-    if late_seed { seed_batch(); }
+    // Do not let a parent-side read flush the final pending write.
+    if late_seed { seed_batch(false); }
     let pending: Vec<_> = (0..BATCH).map(|i| {
         let path = format!("{dir}/read-batch-{i:02}");
         let marker = format!("batch-content-{i:02}-end");

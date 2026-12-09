@@ -1999,9 +1999,16 @@ impl ProcessContext {
 
     /// Publish the pending write-back buffer into the VFS.
     pub fn flush_wbuf(&mut self) {
+        let _ = self.publish_wbuf();
+    }
+
+    fn publish_wbuf(&mut self) -> Result<(), i64> {
         if let Some((path, data)) = self.wbuf.take() {
-            let _ = self.vfs.write_file_arc("/", &path, Arc::new(data));
+            self.vfs
+                .write_file_arc("/", &path, Arc::new(data))
+                .map_err(|e| e.to_errno())?;
         }
+        Ok(())
     }
 
     /// Write `src` at `offset` of regular file `path` through the write-back
@@ -2198,6 +2205,12 @@ impl ProcessContext {
             let mut t = crate::reclock::LOCKS.lock();
             if !t.is_empty() {
                 t.release_file(self.vfs.ns_id(), path, self.pid);
+            }
+            drop(t);
+            // A later read in another process cannot see our private buffer.
+            // Publish before close returns, and report delayed write errors.
+            if self.wbuf.as_ref().is_some_and(|(p, _)| p == path) {
+                self.publish_wbuf()?;
             }
         }
         if let FdEntry::PipeWrite(pipe) = entry {
@@ -9854,6 +9867,19 @@ mod tests {
         p.sigact[9].handler = 0x4000;
         assert_eq!(queue_self_signal(&mut p, &a(SYS_TKILL, 11, 10, 0)), 0);
         assert_eq!(p.runnable[0].sig_pending, signal::sigbit(10));
+    }
+
+    #[test]
+    fn peer_reads_last_buffered_write_after_writer_close() {
+        let mut writer = ProcessContext::new(10, CowVfs::new(4096));
+        let fd = writer.open_path("/tmp/late", O_CREAT | 2).unwrap();
+        let mut reader = ProcessContext::new(11, writer.vfs.share());
+        let read_fd = reader.open_path("/tmp/late", 0).unwrap();
+        assert_eq!(writer.write_fd(fd, b"late"), Ok(4));
+        writer.close_fd(fd).unwrap();
+        let mut bytes = [0; 4];
+        assert_eq!(reader.read_fd(read_fd, &mut bytes), Ok(4));
+        assert_eq!(&bytes, b"late");
     }
 
     #[test]
