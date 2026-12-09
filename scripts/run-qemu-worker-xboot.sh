@@ -63,7 +63,8 @@ boot producer "$OWNER_EFI" 3 a5
 grep -aEq '^XBOOT-LOCAL-IMPORT handle=[1-9][0-9]* errno=0' "$d/producer.log"
 python3 scripts/extract-xboot-image.py "$d/producer.log" "$d/export.img"
 sha256sum < "$d/export.img" > "$d/export.sha256"
-python3 scripts/xboot_store.py publish "$d/store" worker "$d/export.img"
+read -r export_digest _ < "$d/export.sha256"
+python3 scripts/xboot_store.py publish "$d/store" worker "$d/export.img" | grep -Fx "$export_digest"
 if [[ $scale == 1 ]]; then
   # Pin the exact pre-boot base independently of the store's mutable head.
   sha256sum < "$d/root.tar" > "$d/base.sha256"
@@ -82,7 +83,8 @@ if [[ $scale == 1 ]]; then
     sha256sum | cmp - "$d/base.sha256"
   fixture=$media/root/bin/snap_xboot
 fi
-python3 scripts/xboot_store.py read "$d/store" worker "$media/root/xboot/in.img"
+# Restore the acknowledged object, not whichever head a later writer installed.
+python3 scripts/xboot_store.py read-digest "$d/store" "$export_digest" "$media/root/xboot/in.img"
 # Keep independent control evidence even if the owner cannot continue.
 owner_rc=0
 (set -e; boot receiver "$OWNER_EFI" 3 a5) & owner_pid=$!
