@@ -7,9 +7,10 @@ That ledger keeps earlier work, including after a child is reaped. It does not
 start at zero on thaw or charge the parent twice for its pre-freeze work.
 This is a live, same-guest test, not a claim about cross-host import.
 
-Run `scripts/run-qemu-thaw-billing.sh` with a QEMU-ready, IOMMU-optional EFI
-(`BILLING_EFI` overrides the release artifact). It creates private boot and
-NVMe inputs. The only measured worker spins in Ring 3 for 150 ms before freeze,
+Run `scripts/run-qemu-thaw-billing-revision.sh HEAD` (or supply a commit) to build
+the matching `xboot-principal` EFI and fixture from tracked files. To use a
+prebuilt EFI instead, explicitly set `BILLING_EFI` for `scripts/run-qemu-thaw-billing.sh`.
+The only measured worker spins in Ring 3 for 150 ms before freeze,
 then the parent blocks for a second before thaw. The restored worker independently
 brackets another 150 ms of computation with `CLOCK_BOOTTIME` while the parent
 waits. A constant ledger, a reset at thaw, replayed CPU, billed suspension, or

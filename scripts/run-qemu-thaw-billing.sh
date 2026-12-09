@@ -3,10 +3,12 @@
 # RK_REQUIRE_IOMMU=0 EFI, never rebuild/overwrite shared snapshot inputs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+: "${BILLING_EFI:?select an xboot-principal EFI or use run-qemu-thaw-billing-revision.sh}"
+mkdir -p target
 D=$(mktemp -d "$PWD/target/thaw-billing.XXXXXXXX")
 echo "thaw-billing evidence: $D"
 mkdir -p "$D/esp/EFI/BOOT" "$D/root/bin"
-cp "${BILLING_EFI:-target/x86_64-unknown-uefi/release/boot-uefi.efi}" "$D/esp/EFI/BOOT/BOOTX64.EFI"
+cp "$BILLING_EFI" "$D/esp/EFI/BOOT/BOOTX64.EFI"
 # Reuse the kernel's single-program snapshot acceptance entry point.
 cc -Wall -Wextra -Werror -O2 -static crates/usertest/thaw_billing.c -o "$D/root/bin/snap_xboot"
 tar --format=ustar -C "$D/root" -cf "$D/root.tar" bin
