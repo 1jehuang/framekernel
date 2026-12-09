@@ -37,6 +37,8 @@ fn at<T, const N: usize>(a: &[T; N], i: usize) -> &T {
 /// by `modelcheck::kernel_lease`): leased pid (0: none), the root this CPU
 /// may still be on and its pid, and the reclaimer's `want` flag.
 static LEASE: [Lease; NCPU] = [const { Lease::new() }; NCPU];
+/// Root adoption owning this CPU's lease. Published under SCHED with the runqueue claim.
+static EPOCH: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 /// Per CPU: tid of the leased thread (published by the lease pid).
 static TID: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 /// Per CPU: the owner wants the lease back at the next tick (a signal).
@@ -48,6 +50,7 @@ static MONO_LAG: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 /// A handed-back lease image for `reclaim`.
 #[derive(Clone, Copy)]
 pub(super) struct Handback {
+    epoch: u64,
     pub pid: i64,
     pub tid: u64,
     pub regs: Option<UserRegs>,
@@ -153,11 +156,9 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
         at(&OWNER, cpu).store(c, Ordering::Relaxed);
         s.rq.pin_ap((pid, tid));
         s.rq.run_on(cpu, (pid, tid), now_ns());
-        drop(s);
+        at(&EPOCH, cpu).store(s.life.lease_epoch, Ordering::Relaxed);
         p.leased.push((cpu, t));
-        // After the `SCHED` section: a `reclaim` (which holds `SCHED`)
-        // never waits on a CPU still blocked on it here. Still under the
-        // dock, so the process cannot be torn down before this is visible.
+        // Publish before dropping SCHED so a drain cannot miss the claim.
         at(&TID, cpu).store(tid, Ordering::Relaxed);
         at(&LEASE, cpu).publish(pid as u64, pml4);
         TAKEN.fetch_add(1, Ordering::Relaxed);
@@ -180,6 +181,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
     if pid == 0 {
         return false;
     }
+    let epoch = at(&EPOCH, cpu).load(Ordering::Relaxed);
     let tid = at(&TID, cpu).load(Ordering::Relaxed);
     at(&RECALL, cpu).store(false, Ordering::Relaxed);
     let delay = MERGE_DELAY_NS.load(Ordering::Relaxed);
@@ -196,8 +198,10 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
             let Some(mut s) = SCHED.try_lock() else {
                 return false;
             };
-            // The session root runs on the BSP without a `running` entry
-            // until it first switches (as in `take`).
+            if !owns_completion(&s, epoch, cpu, pid, tid) {
+                return true;
+            }
+            // The initial BSP root has no running entry.
             let owner = s
                 .running
                 .iter()
@@ -227,6 +231,9 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
         let Some(mut s) = SCHED.try_lock() else {
             return false;
         };
+        if !owns_completion(&s, epoch, cpu, pid, tid) {
+            return true;
+        }
         if let Some(p) = g.as_mut().filter(|p| p.pid == pid) {
             put_back(p, tid, regs, sig);
         } else if let Some(p) = s.parked.get_mut(&pid) {
@@ -240,6 +247,7 @@ fn merge_with(cpu: usize, regs: Option<UserRegs>, sig: u64) -> bool {
         // A reclaim waiting on this CPU gets the image through `SLOT`.
         let deposit = || {
             *at(&SLOT, cpu).lock() = Some(Handback {
+                epoch,
                 pid,
                 tid,
                 regs,
@@ -273,7 +281,10 @@ pub(super) fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
     let me = hal::percpu::cpu_id();
     let mut mine = [false; NCPU];
     for c in 0..NCPU {
-        if c != me && at(&LEASE, c).request(pml4, pid as u64) {
+        if c != me
+            && at(&EPOCH, c).load(Ordering::Relaxed) == s.life.lease_epoch
+            && at(&LEASE, c).request(pml4, pid as u64)
+        {
             if let Some(m) = mine.get_mut(c) {
                 *m = true;
             }
@@ -300,16 +311,56 @@ pub(super) fn reclaim(s: &mut Sched, pml4: u64, pid: i64) -> Vec<Handback> {
         }
         at(&LEASE, c).finish();
         if let Some(h) = at(&SLOT, c).lock().take() {
-            let key = (h.pid, h.tid);
-            if s.rq.is_running(key) {
-                s.rq.release_on(c, now_ns());
+            if h.pid != pid || !retire_handback(s, c, &h) {
+                continue;
             }
-            s.rq.remove(key);
             RECLAIMED.fetch_add(1, Ordering::Relaxed);
             out.push(h);
         }
     }
     out
+}
+
+fn owns_completion(s: &Sched, epoch: u64, cpu: usize, pid: i64, tid: u64) -> bool {
+    epoch != 0 && s.life.lease_epoch == epoch && s.rq.current_on(cpu) == Some((pid, tid))
+}
+
+fn retire_handback(s: &mut Sched, cpu: usize, h: &Handback) -> bool {
+    if !owns_completion(s, h.epoch, cpu, h.pid, h.tid) {
+        return false;
+    }
+    s.rq.release_on(cpu, now_ns());
+    s.rq.remove((h.pid, h.tid));
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn stale_handback_cannot_retire_reused_root_thread() {
+    let mut s = super::reseed_tests::empty_sched();
+    let (cpu, pid, tid) = (1, 1, 2);
+    assert!(s.life.adopt(pid, 7, 0x1000));
+    let old = Handback {
+        epoch: s.life.lease_epoch,
+        pid,
+        tid,
+        regs: None,
+        sig: 0,
+    };
+    s.rq.run_on(cpu, (pid, tid), 1);
+    assert!(s.life.begin_drain(pid));
+    assert!(retire_handback(&mut s, cpu, &old));
+    s.finish_root_drain(pid);
+    assert!(s.life.adopt(pid, 7, 0x1000));
+    s.rq.run_on(cpu, (pid, tid), 2);
+    assert!(!retire_handback(&mut s, cpu, &old));
+    assert_eq!(s.rq.current_on(cpu), Some((pid, tid)));
+    let new = Handback {
+        epoch: s.life.lease_epoch,
+        ..old
+    };
+    assert!(retire_handback(&mut s, cpu, &new));
+    assert_eq!(s.rq.current_on(cpu), None);
 }
 
 /// Put [`reclaim`]ed images back into their process (freeze).

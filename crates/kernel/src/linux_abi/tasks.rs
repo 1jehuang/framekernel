@@ -36,6 +36,8 @@ pub(super) fn sig_key(pid: i64) -> usize {
 /// charge binding, or identifier allocator, even for equal local root PIDs.
 struct RootLifetime {
     root: Option<i64>,
+    /// Non-reusable scheduler lifetime, including across local PID and CR3 reuse.
+    lease_epoch: u64,
     root_domain: u8,
     base: u64,
     draining: bool,
@@ -49,6 +51,7 @@ impl RootLifetime {
     const fn new() -> Self {
         Self {
             root: None,
+            lease_epoch: 0,
             root_domain: mm::DEFAULT_DOMAIN,
             base: 0,
             draining: false,
@@ -61,6 +64,13 @@ impl RootLifetime {
         if self.root.is_some() {
             return false;
         }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let Ok(epoch) =
+            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |e| e.checked_add(1))
+        else {
+            return false;
+        };
+        self.lease_epoch = epoch;
         self.snapshots = Some(Arc::new(live_snapshot::Store::new()));
         self.root = Some(pid);
         self.root_domain = domain;
@@ -82,6 +92,7 @@ impl RootLifetime {
         self.ids.reset();
         self.futexes = futex_shared::Table::new();
         self.root = None;
+        self.lease_epoch = 0;
         self.base = 0;
         self.root_domain = mm::DEFAULT_DOMAIN;
         self.draining = false;
