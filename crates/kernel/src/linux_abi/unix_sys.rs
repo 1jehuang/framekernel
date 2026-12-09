@@ -228,6 +228,8 @@ impl ProcessContext {
         let link = Link::new(alloc::sync::Weak::new());
         link.lock().kobj = Some(kobj);
         let sock = LocalSocket {
+            portable_private: false,
+            pair_identity: None,
             inbox: Arc::new(pipe_wake::PipeCell::new(VecDeque::new())),
             link,
             stream: kind == 1,
@@ -500,6 +502,8 @@ impl ProcessContext {
                 }
                 server_link.kobj = Some(super::KOBJS.charge_forced(1));
                 let server = LocalSocket {
+                    portable_private: false,
+                    pair_identity: None,
                     inbox: server_inbox,
                     link: Arc::new(SpinLock::new(server_link)),
                     stream: sock.stream,

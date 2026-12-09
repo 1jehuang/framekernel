@@ -463,6 +463,10 @@ const OBJ_FILE: u64 = ip::OBJ_FILE;
 /// (payload) id, `y` = `OBJ_FILE` id << 1 | writable, the path its last name.
 const FD_ORPHAN: u64 = 7;
 const FD_EPOLL: u64 = 8;
+const FD_PAIR: u64 = 9;
+// Version 2 uses the top two target bits for a pair reference and its endpoint.
+const WATCH_PAIR: u64 = 1 << 63;
+const WATCH_SIDE: u64 = 1 << 62;
 /// The bytes of a deleted, still open file (`a` = mode), inline: older
 /// images only (import still accepts them, capped at `MAX_INLINE_ORPHAN`).
 const OBJ_ORPHAN: u64 = ip::OBJ_ORPHAN;
@@ -493,6 +497,7 @@ fn file_off_from(off: u64, flags: u64) -> Option<FileOff> {
 /// first appearance so members keep sharing them after IMPORT.
 #[derive(Default)]
 struct ObjOut {
+    locals: BTreeMap<usize, LocalSocket>,
     ids: BTreeMap<usize, u64>,
     blob: Vec<u8>,
     n: u64,
@@ -501,6 +506,70 @@ struct ObjOut {
 }
 
 impl ObjOut {
+    fn capture_locals(&mut self, p: &ProcessContext) {
+        for e in p.fds.iter().flatten() {
+            if let FdEntry::Local(s) = e {
+                self.locals
+                    .entry(Arc::as_ptr(&s.inbox) as usize)
+                    .or_insert_with(|| s.clone());
+            }
+        }
+    }
+    fn pair(&mut self, s: &LocalSocket) -> Result<(u64, u64), i64> {
+        let other = self
+            .locals
+            .get(&(s.peer().as_ptr() as usize))
+            .ok_or(-EINVAL)?
+            .clone();
+        let key = |x: &LocalSocket| Arc::as_ptr(&x.inbox) as usize;
+        if key(s) == key(&other)
+            || other.peer().as_ptr() != Arc::as_ptr(&s.inbox)
+            || s.pair_identity.is_none()
+            || !s.portable_private
+            || !other.portable_private
+            || other.pair_identity.is_none()
+            || s.stream != other.stream
+        {
+            return Err(-EINVAL);
+        }
+        let side = u64::from(key(s) > key(&other));
+        let ends = if side == 0 { [s, &other] } else { [&other, s] };
+        if let Some(&id) = self.ids.get(&key(ends[0])) {
+            return Ok((id, side));
+        }
+        let mut flags = u64::from(s.stream);
+        let mut data = Vec::new();
+        for (i, e) in ends.iter().enumerate() {
+            let l = e.link.lock();
+            if !Arc::ptr_eq(&l.tx_eof, &ends[1 - i].link.lock().rx_eof) {
+                return Err(-EINVAL);
+            }
+            flags |=
+                u64::from(e.nonblocking.load(core::sync::atomic::Ordering::Acquire)) << (1 + i);
+            flags |= u64::from(l.rx_eof.load(core::sync::atomic::Ordering::Acquire)) << (3 + i);
+            let q = e.inbox.lock();
+            if q.len() > PACKET_SLOTS {
+                return Err(-EINVAL);
+            }
+            data.extend(words(&[q.len() as u64]));
+            for packet in q.iter() {
+                if packet.data.len() > PACKET_MAX
+                    || !packet.rights.is_empty()
+                    || packet.from.is_some()
+                {
+                    return Err(-EINVAL);
+                }
+                put_bytes(&mut data, &packet.data);
+            }
+        }
+        Ok((
+            self.id(key(ends[0]), |o| {
+                o.extend(words(&[ip::OBJ_PAIR, flags, 0, 0]));
+                put_bytes(o, &data);
+            }),
+            side,
+        ))
+    }
     fn id(&mut self, ptr: usize, write: impl FnOnce(&mut Vec<u8>)) -> u64 {
         if let Some(&i) = self.ids.get(&ptr) {
             return i;
@@ -530,6 +599,7 @@ fn fds_blob(
 ) -> Result<Vec<u8>, i64> {
     let mut b = Vec::new();
     put_bytes(&mut b, p.cwd.as_bytes());
+    objs.capture_locals(p);
     let open: Vec<usize> = (0..p.fds.len()).filter(|&f| p.fds[f].is_some()).collect();
     b.extend(words(&[open.len() as u64]));
     for fd in open {
@@ -655,6 +725,10 @@ fn fds_blob(
                 });
                 (FD_EVENT, id, 0, &[])
             }
+            FdEntry::Local(s) if s.pair_identity.is_some() && s.peer().strong_count() != 0 => {
+                let (x, y) = objs.pair(s)?;
+                (FD_PAIR, x, y, &[])
+            }
             FdEntry::Local(_) | FdEntry::Socket(_) | FdEntry::Reset => (FD_RESET, 0, 0, &[]),
             FdEntry::Epoll(ep) => {
                 let list = ep.lock();
@@ -662,7 +736,28 @@ fn fds_blob(
                     return Err(-EINVAL);
                 }
                 let mut rows = words(&[list.len() as u64]);
+                let mut version = 1;
                 for i in list.iter() {
+                    if let Some(Some(FdEntry::Local(s))) = p.fds.get(i.fd as usize) {
+                        if !identity_matches(
+                            Some(i.event_identity.as_ref().ok_or(-EINVAL)?),
+                            s.pair_identity.as_ref(),
+                        ) || !pair_watch_ok(i.events as u64, i.reported as u64, i.level)
+                        {
+                            return Err(-EINVAL);
+                        }
+                        version = 2;
+                        let (id, side) = objs.pair(s)?;
+                        rows.extend(words(&[
+                            i.fd as u64,
+                            WATCH_PAIR | (side * WATCH_SIDE) | id,
+                            i.events as u64,
+                            i.data,
+                            i.reported as u64,
+                            i.level,
+                        ]));
+                        continue;
+                    }
                     let Some(Some(FdEntry::EventFd(ev))) = p.fds.get(i.fd as usize) else {
                         return Err(-EINVAL);
                     };
@@ -691,7 +786,7 @@ fn fds_blob(
                     ]));
                 }
                 let id = objs.id(Arc::as_ptr(ep) as usize, |o| {
-                    o.extend(words(&[ip::OBJ_EPOLL, 1, 0, 0]));
+                    o.extend(words(&[ip::OBJ_EPOLL, version, 0, 0]));
                     put_bytes(o, &rows);
                 });
                 (FD_EPOLL, id, 0, &[])
@@ -717,7 +812,15 @@ fn event_watch_ok(events: u64, reported: u64, level: u64) -> bool {
         }
 }
 
+fn pair_watch_ok(events: u64, reported: u64, level: u64) -> bool {
+    events & !(0x80002005) == 0
+        && reported & !((events & 5) | 0x10) == 0
+        && level <= PACKET_SLOTS as u64
+        && (events >> 31 != 0 || (level == 0 && reported == 0))
+}
+
 enum Obj {
+    Pair([LocalSocket; 2]),
     Epoll(Arc<SpinLock<Vec<EpollItem>>>),
     /// The buffer and its read-end liveness token (only imported read ends
     /// keep it, so a pipe with no reader in the image gives `EPIPE`).
@@ -762,10 +865,48 @@ fn objects_from_blob(
                 Obj::Pipe(buf, token)
             }
             // eventfd counters never reach u64::MAX (write returns EINVAL).
+            ip::OBJ_PAIR => {
+                let mut rows = Rd::new(data);
+                let mut queue = || {
+                    let n = rows.table_count(PACKET_SLOTS, 8)?;
+                    let mut q = VecDeque::new();
+                    for _ in 0..n {
+                        q.push_back(Packet::new(rows.bytes(PACKET_MAX)?.to_vec(), None));
+                    }
+                    Some(Arc::new(pipe_wake::PipeCell::new(q)))
+                };
+                let (x, y) = (queue()?, queue()?);
+                if !rows.done() {
+                    return None;
+                }
+                let (left, right) = Link::pair(Arc::downgrade(&y), Arc::downgrade(&x));
+                let end = |i: u32, inbox, link: Arc<SpinLock<Link>>| {
+                    let mut l = link.lock();
+                    l.kobj = Some(KOBJS.charge_forced(1));
+                    l.rx_eof.store(
+                        a & (1 << (3 + i)) != 0,
+                        core::sync::atomic::Ordering::Release,
+                    );
+                    drop(l);
+                    LocalSocket {
+                        inbox,
+                        link,
+                        stream: a & 1 != 0,
+                        nonblocking: Arc::new(core::sync::atomic::AtomicBool::new(
+                            a & (1 << (1 + i)) != 0,
+                        )),
+                        unix: None,
+                        portable_private: true,
+                        pair_identity: Some(Arc::new(())),
+                    }
+                };
+                Obj::Pair([end(0, x, left), end(1, y, right)])
+            }
             ip::OBJ_EPOLL => {
                 let mut rows = Rd::new(data);
                 let n = rows.table_count(MAX_FDS, if a == 0 { 32 } else { 48 })?;
                 let mut list = Vec::<EpollItem>::with_capacity(n);
+                let mut saw_pair = false;
                 for _ in 0..n {
                     let (fd, target, events, data) =
                         (rows.u64()?, rows.u64()?, rows.u64()?, rows.u64()?);
@@ -774,21 +915,34 @@ fn objects_from_blob(
                     } else {
                         (rows.u64()?, rows.u64()?)
                     };
-                    if fd >= MAX_FDS as u64
-                        || !event_watch_ok(events, reported, level)
-                        || list.iter().any(|i| i.fd == fd as i32)
-                    {
+                    if fd >= MAX_FDS as u64 || list.iter().any(|i| i.fd == fd as i32) {
                         return None;
                     }
-                    let Obj::Event(ev) = out.get(usize::try_from(target).ok()?)? else {
-                        return None;
+                    let identity = if target & WATCH_PAIR != 0 && a == 2 {
+                        saw_pair = true;
+                        if !pair_watch_ok(events, reported, level) {
+                            return None;
+                        }
+                        let Obj::Pair(pair) = out.get((target & (WATCH_SIDE - 1)) as usize)? else {
+                            return None;
+                        };
+                        pair[usize::from(target & WATCH_SIDE != 0)]
+                            .pair_identity
+                            .clone()?
+                    } else {
+                        let Obj::Event(ev) = out.get(usize::try_from(target).ok()?)? else {
+                            return None;
+                        };
+                        let g = ev.lock();
+                        if !event_watch_ok(events, reported, level)
+                            || (a == 0 && (g.count != 0 || events & 0x2000 != 0))
+                        {
+                            return None;
+                        }
+                        g.identity.clone()
                     };
-                    let g = ev.lock();
-                    if a == 0 && (g.count != 0 || events & 0x2000 != 0) {
-                        return None;
-                    }
                     list.push(EpollItem {
-                        event_identity: Some(g.identity.clone()),
+                        event_identity: Some(identity),
                         fd: fd as i32,
                         events: events as u32,
                         data,
@@ -796,7 +950,7 @@ fn objects_from_blob(
                         level,
                     });
                 }
-                if !rows.done() {
+                if !rows.done() || (a == 2 && !saw_pair) {
                     return None;
                 }
                 Obj::Epoll(Arc::new(SpinLock::new(list)))
@@ -958,6 +1112,10 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
                 Obj::Event(ev) => FdEntry::EventFd(ev.clone()),
                 _ => return None,
             },
+            FD_PAIR if y < 2 => {
+                let Obj::Pair(pair) = obj()? else { return None };
+                FdEntry::Local(pair[y as usize].clone())
+            }
             FD_RESET => FdEntry::Reset,
             _ => return None,
         });
@@ -970,10 +1128,8 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
     for e in fds.iter().flatten() {
         if let FdEntry::Epoll(ep) = e {
             for i in ep.lock().iter() {
-                let Some(FdEntry::EventFd(ev)) = &fds[i.fd as usize] else {
-                    return None;
-                };
-                if !Arc::ptr_eq(&ev.lock().identity, i.event_identity.as_ref()?) {
+                let identity = watch_identity(fds[i.fd as usize].as_ref()?)?;
+                if !Arc::ptr_eq(&identity, i.event_identity.as_ref()?) {
                     return None;
                 }
             }
@@ -1325,6 +1481,10 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     };
     let (shm, shm_vmas) = shm_blob(snap, &mut img)?;
     let mut objs = ObjOut::default();
+    objs.capture_locals(&snap.proc);
+    for m in &snap.members {
+        objs.capture_locals(&m.proc);
+    }
     // Whole-file digests, once per distinct file object.
     let mut digests: BTreeMap<usize, crate::cas::CasDigest> = BTreeMap::new();
     let procs = core::iter::once((&snap.proc, &snap.regs, snap.pml4, None)).chain(
@@ -1749,7 +1909,12 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             t.close_all_fds();
         }
     };
-    if bad {
+    // Object-table ownership is temporary. Both endpoints must also be in restored slots.
+    if bad
+        || objs.iter().any(
+            |o| matches!(o,Obj::Pair(pair) if pair.iter().any(|e|Arc::strong_count(&e.link)==1)),
+        )
+    {
         close(&mut tmpls);
         return Err(-EINVAL);
     }
@@ -2517,6 +2682,65 @@ mod tests {
         assert!(fds_blob(&p, &mut ObjOut::default(), None).is_err());
     }
 
+    #[test]
+    fn watched_pair_keeps_alias_queue_edge_and_half_close() {
+        let mut p = ProcessContext::new(7, CowVfs::new(0));
+        let (a, b) = p.local_pair_kind(true, true, true).unwrap();
+        let alias = p.sys_dup(a) as usize;
+        let ep = p.sys_epoll_create1(0) as usize;
+        let Some(FdEntry::Epoll(set)) = &p.fds[ep] else {
+            panic!()
+        };
+        let Some(FdEntry::Local(peer)) = &p.fds[b] else {
+            panic!()
+        };
+        peer.send_rights(b"queued", Vec::new()).unwrap();
+        peer.link
+            .lock()
+            .tx_eof
+            .store(true, core::sync::atomic::Ordering::Release);
+        set.lock().push(EpollItem {
+            fd: a as i32,
+            events: 0x80002001,
+            data: 42,
+            event_identity: watch_identity(p.fds[a].as_ref().unwrap()),
+            reported: 1,
+            level: 1,
+        });
+        let mut frozen = capture(&p, 0, inet_sys::new_namespace());
+        ProcessContext::detach_snapshot_fds(&mut [&mut frozen], true);
+        let mut o = ObjOut::default();
+        let wire = fds_blob(&frozen, &mut o, None).unwrap();
+        let mut q = ProcessContext::new(8, CowVfs::new(0));
+        apply_fds(&mut q, &wire, &objs_roundtrip(o)).unwrap();
+        assert!(same_description(
+            q.fds[a].as_ref().unwrap(),
+            q.fds[alias].as_ref().unwrap()
+        ));
+        let Some(FdEntry::Local(x)) = &q.fds[a] else {
+            panic!()
+        };
+        assert_eq!(x.inbox.lock()[0].data, b"queued");
+        assert!(x.eof());
+        let Some(FdEntry::Local(y)) = &q.fds[b] else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(&x.link.lock().rx_eof, &y.link.lock().tx_eof));
+        let Some(FdEntry::Epoll(set)) = q.fds[ep].clone() else {
+            panic!()
+        };
+        {
+            let l = set.lock();
+            assert_eq!((l[0].reported, l[0].level), (1, 1));
+        }
+        q.sys_dup2(b, a);
+        assert_eq!(q.watched_slot(&set.lock()[0]), Some(alias as i32));
+        assert!(fds_blob(&q, &mut ObjOut::default(), None).is_err());
+        let _external = p.fds[a].clone().unwrap();
+        let mut foreign = capture(&p, 0, inet_sys::new_namespace());
+        ProcessContext::detach_snapshot_fds(&mut [&mut foreign], true);
+        assert!(fds_blob(&foreign, &mut ObjOut::default(), None).is_err());
+    }
     #[test]
     fn foreign_local_watch_is_cut_and_not_rebound_by_fd_number() {
         let mut p = ProcessContext::new(7, CowVfs::new(0));

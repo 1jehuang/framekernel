@@ -446,6 +446,8 @@ impl Link {
 
 #[derive(Clone)]
 struct LocalSocket {
+    portable_private: bool,
+    pair_identity: Option<Arc<()>>,
     inbox: Arc<Inbox>,
     /// Peer and shutdown state, shared by dup'd/forked descriptors.
     link: Arc<SpinLock<Link>>,
@@ -812,6 +814,21 @@ enum FdEntry {
     Socket(Arc<inet_sys::InetFile>),
     /// A socket whose connection was cut by a snapshot thaw: `ECONNRESET`.
     Reset,
+}
+
+fn watch_identity(e: &FdEntry) -> Option<Arc<()>> {
+    match e {
+        FdEntry::Local(s) => s.pair_identity.clone(),
+        FdEntry::EventFd(ev) => Some(ev.lock().identity.clone()),
+        _ => None,
+    }
+}
+fn identity_matches(a: Option<&Arc<()>>, b: Option<&Arc<()>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Whether two fd entries share one open file description (dup/fork).
@@ -1196,8 +1213,27 @@ impl ProcessContext {
         (!keys.is_empty()).then_some(keys)
     }
 
-    /// Keyed wait set of an `epoll_wait` on `epfd` that found nothing
-    /// ready: the keys of every registered fd (see [`Self::poll_wait_keys`]).
+    /// Recover the registered open description even after the registering slot was reused.
+    fn watched_slot(&self, i: &EpollItem) -> Option<i32> {
+        let id = match &i.event_identity {
+            Some(id) => id,
+            None => return Some(i.fd),
+        };
+        let matches = |e: &FdEntry| watch_identity(e).is_some_and(|x| Arc::ptr_eq(&x, id));
+        if self
+            .fds
+            .get(i.fd as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(matches)
+        {
+            return Some(i.fd);
+        }
+        self.fds
+            .iter()
+            .position(|e| e.as_ref().is_some_and(matches))
+            .map(|n| n as i32)
+    }
+    /// Readiness keys for the actual watched descriptions.
     fn epoll_wait_keys(&self, epfd: u64) -> Option<Vec<crate::runq::WaitOn>> {
         if !self.runnable.is_empty() || !self.futex_parked.is_empty() {
             return None;
@@ -1209,7 +1245,11 @@ impl ProcessContext {
         else {
             return None;
         };
-        let fds: Vec<i32> = ep.lock().iter().map(|i| i.fd).collect();
+        let fds: Vec<i32> = ep
+            .lock()
+            .iter()
+            .filter_map(|i| self.watched_slot(i))
+            .collect();
         let mut keys = Vec::new();
         for fd in fds {
             self.fd_wait_keys(fd, &mut keys)?;
@@ -1373,6 +1413,25 @@ impl ProcessContext {
             FdEntry::PipeRead(PipeReader(p, _)) | FdEntry::PipeWrite(p) => Arc::as_ptr(p) as usize,
             _ => 0,
         };
+        // Freeze owns one template copy and one original per captured slot. Any
+        // additional strong description owner (including SCM_RIGHTS) is external.
+        let mut counts = BTreeMap::<usize, usize>::new();
+        for e in tree.iter().flat_map(|p| p.fds.iter().flatten()) {
+            if let FdEntry::Local(s) = e {
+                *counts.entry(Arc::as_ptr(&s.link) as usize).or_default() += 1;
+            }
+        }
+        let mut private = BTreeMap::new();
+        for e in tree.iter().flat_map(|p| p.fds.iter().flatten()) {
+            if let FdEntry::Local(s) = e {
+                let key = Arc::as_ptr(&s.link) as usize;
+                private.insert(
+                    key,
+                    s.portable_private
+                        && (!sockets_only || Arc::strong_count(&s.link) == 2 * counts[&key]),
+                );
+            }
+        }
         // Pipes with both ends here: old buffer -> (has read, has write).
         let mut ends: BTreeMap<usize, (bool, bool)> = BTreeMap::new();
         // Only descriptor-owned inboxes are eligible peer targets. Build their
@@ -1426,7 +1485,15 @@ impl ProcessContext {
                 let Some(slot) = proc.fds.entry_mut(fd) else {
                     continue;
                 };
-                if sockets_only && !matches!(slot, FdEntry::Local(_) | FdEntry::Socket(_)) {
+                if sockets_only
+                    && !matches!(
+                        slot,
+                        FdEntry::Local(_)
+                            | FdEntry::Socket(_)
+                            | FdEntry::Epoll(_)
+                            | FdEntry::EventFd(_)
+                    )
+                {
                     continue;
                 }
                 let e = core::mem::replace(slot, FdEntry::Reset);
@@ -1479,6 +1546,8 @@ impl ProcessContext {
                                     .map(Arc::downgrade)
                                     .unwrap_or_default();
                                 LocalSocket {
+                                    portable_private: private[&(Arc::as_ptr(&s.link) as usize)],
+                                    pair_identity: s.pair_identity.clone(),
                                     inbox: boxes[&(Arc::as_ptr(&s.inbox) as usize)].clone(),
                                     link: Arc::new(SpinLock::new(Link {
                                         peer,
@@ -4490,11 +4559,13 @@ impl ProcessContext {
         let events = u32::from_le_bytes([ev[0], ev[1], ev[2], ev[3]]);
         let data = u64::from_le_bytes([ev[4], ev[5], ev[6], ev[7], ev[8], ev[9], ev[10], ev[11]]);
         let mut guard = list.lock();
-        let pos = guard.iter().position(|i| i.fd == target_fd);
-        let event_identity = match &self.fds[target_fd as usize] {
-            Some(FdEntry::EventFd(ev)) => Some(ev.lock().identity.clone()),
-            _ => None,
-        };
+        let event_identity = self.fds[target_fd as usize]
+            .as_ref()
+            .and_then(watch_identity);
+        let pos = guard.iter().position(|i| {
+            i.fd == target_fd
+                && identity_matches(i.event_identity.as_ref(), event_identity.as_ref())
+        });
         match (op, pos) {
             (EPOLL_CTL_ADD, Some(_)) => -EEXIST,
             (EPOLL_CTL_ADD, None) => {
@@ -4536,7 +4607,15 @@ impl ProcessContext {
     fn epoll_rearm(&self, fd: i32) {
         for e in self.fds.iter() {
             if let Some(FdEntry::Epoll(list)) = e {
-                for item in list.lock().iter_mut().filter(|i| i.fd == fd) {
+                for item in list.lock().iter_mut().filter(|i| match &i.event_identity {
+                    Some(id) => self
+                        .fds
+                        .get(fd as usize)
+                        .and_then(Option::as_ref)
+                        .and_then(watch_identity)
+                        .is_some_and(|x| Arc::ptr_eq(id, &x)),
+                    None => i.fd == fd,
+                }) {
                     item.reported = 0;
                 }
             }
@@ -4584,15 +4663,18 @@ impl ProcessContext {
             if ready_count >= maxevents {
                 break;
             }
+            let Some(slot) = self.watched_slot(item) else {
+                continue;
+            };
             let want = (item.events & 0xffff) as u16 | EPOLLERR_HUP as u16;
             // A closed target (POLLNVAL) is silently dropped like Linux's auto-removal.
-            let mut revents = u32::from(self.poll_revents(item.fd, want) & !0x20);
+            let mut revents = u32::from(self.poll_revents(slot, want) & !0x20);
             if item.events & EPOLLET != 0 {
                 // Edge: a bit fires when it rises; bits that dropped re-arm.
                 // Linux also queues an edge on every new write while already
                 // readable (mio's eventfd waker never drains it): a grown
                 // eventfd count / pipe or socket backlog re-arms IN.
-                let level = self.fd_level(item.fd);
+                let level = self.fd_level(slot);
                 if level > item.level {
                     item.reported &= !1;
                 }
@@ -6511,6 +6593,8 @@ impl ProcessContext {
         la.lock().kobj = Some(ka);
         lb.lock().kobj = Some(kb);
         let first = self.alloc_fd(FdEntry::Local(LocalSocket {
+            portable_private: true,
+            pair_identity: Some(Arc::new(())),
             inbox: a.clone(),
             link: la,
             stream,
@@ -6518,6 +6602,8 @@ impl ProcessContext {
             unix: None,
         }))?;
         let second = match self.alloc_fd(FdEntry::Local(LocalSocket {
+            portable_private: true,
+            pair_identity: Some(Arc::new(())),
             inbox: b,
             link: lb,
             stream,
