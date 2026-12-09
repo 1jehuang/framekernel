@@ -69,11 +69,16 @@ of retained entries. Consequently the running PID limit alone is not a
 bound on retained entries. This is source inspection of the control-plane
 table, not a measurement of retained bytes or a claim about Linux ABI tasks.
 
-The existing one-slot regression admits a replacement before reap. Counting
-all entries against that same one-slot limit would change that contract. If
-that behavior is required, give retained entries a separate per-tenant budget
-and specify who reaps roots with no external waiter. At the chosen bound, test
-both insertion paths for refusal without consuming a PID, successful peer
-admission, unchanged wait status, and a successful retry after exactly one
-reap. Compact exit records can release heavy payloads earlier, but still
-need accounting; a count alone is not a bound on live VFS bytes.
+As of `e1fc74a`, `ProcessTable::new(n)` limits running processes to `n`
+per tenant and total entries (running plus unreaped) to `n.saturating_mul(2)`.
+`with_limits` sets the limits independently. Both `spawn_root` and
+`fork_process` check both limits before assigning a PID. First exit refunds
+only the running slot; successful `wait4` refunds the entry slot. A caller
+that never reaps can exhaust its own entry budget even with no running tasks.
+
+The QEMU control-plane selftest sets the limits to three running and two total.
+One running root and one exited child fill the total budget: root creation and
+fork both refuse, a peer gets PID 3, and reaping status 17 permits one fork
+(PID 4) before refusal resumes. This bounds entry count, not payload bytes.
+It does not provide a reaper for orphaned roots or a deployment memory-domain
+handoff policy.
