@@ -542,6 +542,8 @@ pub(super) fn is_wait_nr(nr: u64) -> bool {
     matches!(
         nr,
         SYS_FUTEX
+            | SYS_NANOSLEEP
+            | SYS_CLOCK_NANOSLEEP
             | SYS_READ
             | SYS_RECVFROM
             | SYS_SCHED_YIELD
@@ -551,6 +553,19 @@ pub(super) fn is_wait_nr(nr: u64) -> bool {
             | SYS_EPOLL_WAIT
             | SYS_EPOLL_PWAIT
     )
+}
+
+#[cfg(test)]
+mod idle_wait_tests {
+    use super::*;
+
+    #[test]
+    fn worker_wait_retries_do_not_reset_idle_rotation() {
+        for nr in [SYS_READ, SYS_EPOLL_WAIT, SYS_NANOSLEEP, SYS_CLOCK_NANOSLEEP] {
+            assert!(is_wait_nr(nr));
+        }
+        assert!(!is_wait_nr(SYS_WRITE));
+    }
 }
 
 /// Record an idle thread rotation; `true` once every sibling has had a turn

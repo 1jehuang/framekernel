@@ -1,5 +1,6 @@
 /* Tests tree-internal stdio pipes only, not host-side clients, network
  * connections, durable export/import or external descriptor rebinding. */
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -60,7 +61,18 @@ int main(void) {
     CHECK(strcmp(line, expected) == 0);
     dprintf(1, "LIVE-RPC controller=%d id=%d ok\n", getpid(), i);
     if (i == 1) {
-      id = ioctl(fd, 0x524b0001UL, 1UL);
+      /* A completed RPC does not imply every worker thread is parked. */
+      for (unsigned attempt = 1;; ++attempt) {
+        id = ioctl(fd, 0x524b0001UL, 1UL);
+        if (id >= 0 || errno != EBUSY)
+          break;
+        if (attempt == 8) {
+          dprintf(2, "freeze EBUSY persisted for %u attempts\n", attempt);
+          _exit(1);
+        }
+        dprintf(1, "freeze EBUSY attempt=%u retrying\n", attempt);
+        CHECK(usleep(10000) == 0);
+      }
       CHECK(id >= 0);
       dprintf(1, "LIVE-FREEZE controller=%d snapshot=%d\n", getpid(), id);
       if (id)
