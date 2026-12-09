@@ -796,6 +796,20 @@ impl InitAdmission {
     }
 }
 
+/// Only the IOMMU decides whether a compatibility-format interrupt is allowed.
+/// Never enable bus mastering or publish queues after it refuses a route.
+#[cfg(any(
+    test,
+    all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none"))
+))]
+fn with_interrupt_route<T>(
+    route: Result<(u32, u32), &'static str>,
+    setup: impl FnOnce(u32, u32) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let (address, data) = route?;
+    setup(address, data)
+}
+
 static INIT_ADMISSION: InitAdmission = InitAdmission::new();
 
 /// Live polled ENA NIC with one TX and one RX host-placement queue.
@@ -1003,31 +1017,19 @@ impl Ena {
 
     fn init_admitted(info: &EnaInfo) -> Result<Self, &'static str> {
         crate::iommu::attach(&info.pci)?;
-        crate::pci::enable_bus_master(&info.pci);
         MSIX_TABLE.store(
             crate::pci::enable_msix_masked(&info.pci).map_or(0, |n| n as u32),
             core::sync::atomic::Ordering::Relaxed,
         );
-        // Linux-faithful MSI-X: every vector the driver names (0 = admin/AENQ,
-        // 1 = IO queue pair 0) gets a valid LAPIC message, then the function mask
-        // is cleared. Per-vector masks stay set, so nothing is ever delivered (the
-        // driver polls); the device only sees a programmed, enabled table, which
-        // c8a.metal's ENA may require before CREATE_SQ (status 6 otherwise).
-        // Real, deliverable MSI-X like Linux: vectors 0 (admin/AENQ) and 1 (IO
-        // pair 0) target this CPU's LAPIC at DEVICE_IRQ_VECTOR, routed through
-        // a source-validated interrupt-remapping entry when IR is on, and are
-        // unmasked. IO completions are interrupt-driven once both CQs exist in
-        // interrupt mode (see `rearm_irq`); otherwise the 1 ms poll remains.
         let dest = (crate::lapic::current_apic_id() & 0xff) as u8;
-        let (msi_addr, msi_data) =
-            crate::iommu::msi_route(&info.pci, crate::lapic::DEVICE_IRQ_VECTOR, dest)
-                .unwrap_or_else(|e| {
-                    crate::kprintln!("[rust-kernel] ENA: MSI-X remap failed ({e}); compat message");
-                    (
-                        0xFEE0_0000 | (dest as u32) << 12,
-                        crate::lapic::DEVICE_IRQ_VECTOR as u32,
-                    )
-                });
+        with_interrupt_route(
+            crate::iommu::msi_route(&info.pci, crate::lapic::DEVICE_IRQ_VECTOR, dest),
+            |addr, data| Self::init_routed(info, addr, data),
+        )
+    }
+
+    fn init_routed(info: &EnaInfo, msi_addr: u32, msi_data: u32) -> Result<Self, &'static str> {
+        crate::pci::enable_bus_master(&info.pci);
         if let Some((table, n)) = crate::pci::msix_table(&info.pci) {
             for v in 0..n.min(2) as u64 {
                 let e = table + 16 * v;
@@ -1712,6 +1714,21 @@ mod tests {
             gate.run::<()>(|| panic!("reopened after partial setup"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn refused_interrupt_route_never_starts_device_setup() {
+        let denied = Err("invalidation incomplete");
+        assert_eq!(
+            with_interrupt_route::<()>(denied, |_, _| panic!("device setup after route refusal")),
+            Err("invalidation incomplete")
+        );
+        for route in [(0xfee01000, 0x51), (0xfee00030, 0)] {
+            assert_eq!(
+                with_interrupt_route(Ok(route), |addr, data| Ok((addr, data))),
+                Ok(route)
+            );
+        }
     }
 
     #[test]
