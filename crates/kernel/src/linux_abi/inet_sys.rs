@@ -11,6 +11,19 @@ use crate::inet::{self, Kind, Sock, Stack};
 
 static STACK: SpinLock<Option<Stack>> = SpinLock::new(None);
 
+// Reserve before changing the length so allocation failure never publishes a partial buffer.
+fn grow_payload(data: &mut Vec<u8>, additional: usize) -> Result<(), i64> {
+    data.try_reserve(additional).map_err(|_| -ENOMEM)?;
+    data.resize(data.len() + additional, 0);
+    Ok(())
+}
+
+fn payload(len: usize) -> Result<Vec<u8>, i64> {
+    let mut data = Vec::new();
+    grow_payload(&mut data, len)?;
+    Ok(data)
+}
+
 /// A namespace outlives any process while a duplicated descriptor owns it.
 /// Allocate the actual socket stack lazily, only when the namespace uses IP.
 pub(super) struct Namespace {
@@ -211,9 +224,10 @@ impl ProcessContext {
         if len as i32 <= 0 || len > 128 {
             return Err(-EINVAL);
         }
-        let mut raw = alloc::vec![0u8; (len as usize).min(16)];
-        self.copy_in(ptr, &mut raw)?;
-        inet::parse_sockaddr(&raw)
+        let mut raw = [0u8; 16];
+        let addr = &mut raw[..(len as usize).min(16)];
+        self.copy_in(ptr, addr)?;
+        inet::parse_sockaddr(addr)
     }
 
     /// Store an address into a user `(sockaddr *, socklen_t *)` pair,
@@ -411,7 +425,10 @@ impl ProcessContext {
             None
         };
         let n = (len as usize).min(1 << 20);
-        let mut kbuf = alloc::vec![0u8; n];
+        let mut kbuf = match payload(n) {
+            Ok(data) => data,
+            Err(e) => return e,
+        };
         if let Err(e) = self.copy_in(buf, &mut kbuf) {
             return e;
         }
@@ -450,7 +467,10 @@ impl ProcessContext {
         if len != 0 && !uaccess::is_valid_user_range(buf, len.min(1 << 20) as usize) {
             return -EFAULT;
         }
-        let mut kbuf = alloc::vec![0u8; (len as usize).min(1 << 20)];
+        let mut kbuf = match payload((len as usize).min(1 << 20)) {
+            Ok(data) => data,
+            Err(e) => return e,
+        };
         let (n, from, full) = match self.inet_recv(&f, &mut kbuf, flags & MSG_PEEK != 0) {
             Ok(r) => r,
             Err(e) => return e,
@@ -503,7 +523,9 @@ impl ProcessContext {
         for (base, len) in iovs {
             let take = (len as usize).min((1 << 20) - data.len());
             let start = data.len();
-            data.resize(start + take, 0);
+            if let Err(e) = grow_payload(&mut data, take) {
+                return e;
+            }
             if let Err(e) = self.copy_in(base, &mut data[start..]) {
                 return e;
             }
@@ -538,7 +560,10 @@ impl ProcessContext {
                 return -EFAULT;
             }
         }
-        let mut kbuf = alloc::vec![0u8; total];
+        let mut kbuf = match payload(total) {
+            Ok(data) => data,
+            Err(e) => return e,
+        };
         let (n, from, full) = match self.inet_recv(&f, &mut kbuf, flags & MSG_PEEK != 0) {
             Ok(r) => r,
             Err(e) => return e,
@@ -789,6 +814,17 @@ mod netns_tests {
         assert_eq!(b.inet_send(&tx, b"B", Some(ep), false), Ok(1));
         assert_eq!(b.inet_recv(&bfd, &mut buf, false).unwrap().0, 1);
         assert_eq!(buf, *b"B");
+    }
+
+    #[test]
+    fn refused_payload_growth_preserves_prefix() {
+        let mut data = payload(2).unwrap();
+        assert_eq!(data, [0, 0]);
+        data[1] = 42;
+        assert_eq!(grow_payload(&mut data, usize::MAX), Err(-ENOMEM));
+        assert_eq!(data, [0, 42]);
+        grow_payload(&mut data, 1).unwrap();
+        assert_eq!(data, [0, 42, 0]);
     }
 
     #[test]
