@@ -346,7 +346,36 @@ mod driver {
         }
     }
 
+    // One bit per segment-zero PCI requester. A set bit excludes every init
+    // path, both while an owner exists and permanently after reset loss.
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static CLAIMED: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+
+    struct ControllerClaim(u16);
+
+    impl ControllerClaim {
+        fn acquire(dev: &PciDevice) -> Result<Self, &'static str> {
+            if dev.dev >= 32 || dev.func >= 8 {
+                return Err("invalid NVMe PCI function");
+            }
+            let id = ((dev.bus as u16) << 8) | ((dev.dev as u16) << 3) | dev.func as u16;
+            let mask = 1u64 << (id % 64);
+            if CLAIMED[usize::from(id / 64)].fetch_or(mask, Ordering::Acquire) & mask != 0 {
+                return Err("NVMe function owned or quarantined");
+            }
+            Ok(Self(id))
+        }
+    }
+
+    impl Drop for ControllerClaim {
+        fn drop(&mut self) {
+            CLAIMED[usize::from(self.0 / 64)]
+                .fetch_and(!(1u64 << (self.0 % 64)), Ordering::Release);
+        }
+    }
+
     pub struct NvmeController {
+        claim: Option<ControllerClaim>,
         /// Kernel-virtual (direct-map) address of the BAR0 register block.
         bar0: u64,
         dstrd: u64,
@@ -392,6 +421,8 @@ mod driver {
             if !disabled {
                 // PhysFrame has no freeing destructor. Keep all frames and
                 // pins allocated rather than recycle a live controller queue.
+                // No later initializer may acquire another set of frames.
+                core::mem::forget(self.claim.take());
                 crate::kprintln!("NVMe reset timeout: retaining controller DMA frames");
                 return;
             }
@@ -436,6 +467,7 @@ mod driver {
             if !dev.is_nvme() || dev.bar0 == 0 {
                 return Err("not a valid NVMe PCIe device");
             }
+            let claim = ControllerClaim::acquire(dev)?;
             // Own DMA domain before bus mastering: with VT-d active the device
             // can only reach the queue and buffer frames mapped below.
             crate::iommu::attach(dev)?;
@@ -474,6 +506,7 @@ mod driver {
             // Owned from here on: any early return drops `me`, which resets
             // the controller and revokes/frees every frame mapped so far.
             let mut me = Self {
+                claim: Some(claim),
                 bar0,
                 dstrd,
                 guard: CommandGuard::default(),

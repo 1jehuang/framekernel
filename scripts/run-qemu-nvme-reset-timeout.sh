@@ -52,7 +52,20 @@ replace('super::acquire_initial_frames(mm::alloc_frame, mm::dealloc_frame)', '''
                 }''')
 w = 'core::ptr::write_volatile((self.bar0 + 0x14) as *mut u32, cc & !1);'
 replace(w, 'if !LOSE_RESET.load(core::sync::atomic::Ordering::Relaxed) { ' + w + ' }')
-replace('        pub fn init(dev:', '''        pub(super) fn probe_drop(self, lose: bool) {
+replace('        pub fn init(dev:', '''        fn probe_retries(dev: &PciDevice) {
+            let frames = mm::frame_stats().0;
+            let grants = crate::iommu::usage();
+            for _ in 0..3 {
+                for irq in [false, true] {
+                    let result = if irq { Self::init_irq(dev) } else { Self::init(dev) };
+                    assert_eq!(result.err(), Some("NVMe function owned or quarantined"));
+                    assert_eq!(mm::frame_stats().0, frames);
+                    assert_eq!(crate::iommu::usage(), grants);
+                }
+            }
+        }
+        pub(super) fn probe_drop(self, lose: bool) {
+            Self::probe_retries(&self.dev);
             assert!(crate::iommu::translates(&self.dev));
             assert!(!self.bulk.is_empty());
             let dev = self.dev;
@@ -62,6 +75,7 @@ replace('        pub fn init(dev:', '''        pub(super) fn probe_drop(self, lo
             LOSE_RESET.store(lose, core::sync::atomic::Ordering::Relaxed);
             let before = mm::frame_stats().0;
             drop(self);
+            if lose { Self::probe_retries(&dev); }
             assert_eq!(before - mm::frame_stats().0, if lose { 0 } else { frames.len() as u64 });
             for &a in &frames {
                 assert_eq!(mm::is_dma_pinned(a), lose);
@@ -148,6 +162,7 @@ replace('        pub(super) fn probe_partial_init(dev:', '''        pub(super) f
                 assert!(mm::is_dma_pinned(a) && crate::iommu::granted(dev, a));
                 observed.push(a);
             }
+            Self::probe_retries(dev);
             crate::kprintln!("NVMe partial reset loss: six distinct live DMA grants retained");
         }
         pub(super) fn probe_partial_init(dev:''')
