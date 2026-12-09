@@ -151,7 +151,9 @@ static void build_workspace(long size_mb) {
     if (have_git) {
         char *a1[] = {(char *)git, "-C", (char *)dir, "init", "-q", 0};
         char *a2[] = {(char *)git, "-C", (char *)dir, "add", "-A", 0};
-        char *a3[] = {(char *)git, "-C", (char *)dir, "-c", "user.name=b", "-c", "user.email=b@b",
+        /* Detached maintenance would add an adopted child to the snapshot. */
+        char *a3[] = {(char *)git, "-C", (char *)dir, "-c", "maintenance.auto=false",
+                      "-c", "gc.auto=0", "-c", "user.name=b", "-c", "user.email=b@b",
                       "commit", "-qm", "ws", 0};
         if (run(a1) || run(a2) || run(a3)) {
             fprintf(stderr, "snap_bench: git setup failed\n");
@@ -212,16 +214,16 @@ static long walk(const char *d, int read_all) {
     return n;
 }
 
-/* Returns 1 when the first command succeeded. */
+enum { GIT_FAILED = 1, WALK_FAILED = 2, REAP_FAILED = 4 };
 static int first_command(void) {
     if (have_git) {
         const char *git = git_bin();
         char *a[] = {(char *)git, "-C", (char *)dir, "status", "--porcelain", 0};
-        if (!git || run(a) != 0) return 0;
+        if (!git || run(a) != 0) return GIT_FAILED;
     }
     char p[512];
     snprintf(p, sizeof p, "%s/target", dir);
-    return walk(p, 0) > 0;
+    return walk(p, 0) > 0 ? 0 : WALK_FAILED;
 }
 
 /* S (and its child W) hold workspace fds and RSS, then block on ctl[0]. */
@@ -286,10 +288,12 @@ static int rk_mode(long size_mb, long rss_mb, int samples, const char *tag) {
         long t1 = now_ns();
         if (id == 0) { /* thawed clone of R: no stdio; post the result */
             long c0 = now_ns();
-            int ok = first_command();
-            uint64_t msg[2] = {(uint64_t)(now_ns() - c0), (uint64_t)(ok && end_tree(s))};
+            int failure = first_command();
+            uint64_t cmd_ns = (uint64_t)(now_ns() - c0);
+            if (!end_tree(s)) failure |= REAP_FAILED;
+            uint64_t msg[2] = {cmd_ns, (uint64_t)(1 + failure)};
             syscall(SYS_ioctl, sc, RK_POST, msg);
-            _exit(msg[1] ? 42 : 43);
+            _exit(failure ? 43 : 42);
         }
         if (id < 0) die("RK_FREEZE");
         long t2 = now_ns();
@@ -304,10 +308,12 @@ static int rk_mode(long size_mb, long rss_mb, int samples, const char *tag) {
         long t5 = now_ns();
         if (r != 0) die("RK_COLLECT");
         while ((r = syscall(SYS_ioctl, sc, RK_COLLECT, &m2)) != 0 && errno == ENOENT) {}
+        if (r != 0) die("RK_COLLECT");
         int st1, st2;
         if (waitpid(c1, &st1, 0) != c1 || waitpid(c2, &st2, 0) != c2) die("waitpid clone");
-        if (!m1.r[1] || !m2.r[1] || !WIFEXITED(st1) || WEXITSTATUS(st1) != 42 || WEXITSTATUS(st2) != 42) {
-            fprintf(stderr, "snap_bench: clone first command failed (%d %d)\n", WEXITSTATUS(st1), WEXITSTATUS(st2));
+        if (m1.r[1] != 1 || m2.r[1] != 1 || !WIFEXITED(st1) || WEXITSTATUS(st1) != 42 || !WIFEXITED(st2) || WEXITSTATUS(st2) != 42) {
+            fprintf(stderr, "snap_bench: clone failure (git=1 walk=2 reap=4): masks=%ld,%ld wait=%#x,%#x\n",
+                    (long)m1.r[1] - 1, (long)m2.r[1] - 1, st1, st2);
             return 1;
         }
         if (syscall(SYS_ioctl, sc, RK_DROP, id) != 0) die("RK_DROP");
@@ -340,7 +346,8 @@ static int hold_mode(long size_mb, long rss_mb, const char *tag, const char *tri
         while (access(trigger, F_OK) != 0) nanosleep(&ms, 0);
     }
     long c0 = now_ns();
-    int ok = first_command() && end_tree(s);
+    int failure = first_command();
+    int ok = end_tree(s) && !failure;
     printf("[%s] snap_%ldm restored cmd_ns=%ld ok=%d\n", tag, size_mb, now_ns() - c0, ok);
     fflush(stdout);
     return ok ? 0 : 1;
