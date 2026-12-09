@@ -60,6 +60,7 @@ need() { grep -aq "$2" "$RUN/boot$1.log" || { echo "boot $1: missing '$2'" >&2; 
 boot 1 quota
 need 1 'tenant memory quota: Firmware(16384)'; need 1 'memcg launch quota: 16384 frames'
 need 1 'MEMCG-LAUNCH-KILLED'; need 1 'charge_limit=16384'
+need 1 'MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact'
 touch "$STAGE/xboot/expect_unlimited"
 boot 2 quotaRT
 need 2 'tenant memory quota: Rejected'; need 2 'MEMCG-LAUNCH-UNLIMITED'

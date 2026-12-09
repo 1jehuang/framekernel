@@ -29,10 +29,16 @@ int main(void) {
         printf("MEMCG-LAUNCH-FAIL memory.max write refused\n");
         return 1;
     }
+    // Keep a live peer mapping across the victim's OOM and reap.
+    volatile unsigned char *peer = mmap(0, 4096, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (peer == MAP_FAILED) return 1;
+    *peer = 0x5a;
     pid_t pid = fork();
     if (pid < 0) return 1;
     if (pid == 0) {
-        char *p = mmap(0, TOUCH, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        *peer = 0xa5; // private CoW, never visible to the survivor
+        volatile char *p = mmap(0, TOUCH, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) _exit(3);
         for (unsigned long o = 0; o < TOUCH; o += 4096) p[o] = 1;
         _exit(0);
@@ -47,5 +53,17 @@ int main(void) {
     int killed = WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL;
     printf("MEMCG-LAUNCH-%s quota held after memory.max=max: child status %#x\n",
            killed ? "KILLED" : "FAIL", st);
-    return !killed;
+    if (!killed) return 1;
+    // Without changing the quota, dirty and read back half its capacity.
+    // mmap alone would reserve addresses without consuming reclaimed frames.
+    const unsigned long reuse = 32ul << 20;
+    volatile unsigned char *p = mmap(0, reuse, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return 1;
+    for (unsigned long o = 0; o < reuse; o += 4096) p[o] = 1 + (o / 4096) % 251;
+    for (unsigned long o = 0; o < reuse; o += 4096)
+        if (p[o] != 1 + (o / 4096) % 251) return 1;
+    if (*peer != 0x5a || munmap((void *)p, reuse)) return 1;
+    puts("MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact");
+    return 0;
 }
