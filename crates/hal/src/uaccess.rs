@@ -38,10 +38,13 @@ mod instruction_copy {
                 return;
             }
             let ebx = __cpuid_count(7, 0).ebx;
-            if ebx & (1 << 20) != 0 {
+            // CPUID.7.0:EBX feature positions differ from CR4 enable bits.
+            let smep = ebx & (1 << 7) != 0;
+            let smap = ebx & (1 << 20) != 0;
+            if smep {
                 SMEP_SUPPORTED.store(1, Ordering::Release);
             }
-            if ebx & (1 << 20) != 0 && ebx & (1 << 21) != 0 {
+            if smep && smap {
                 SMAP_ACTIVE.store(1, Ordering::Release);
             }
         }
