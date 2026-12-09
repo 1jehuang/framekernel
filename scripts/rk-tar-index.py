@@ -34,7 +34,8 @@ def norm(name):
 
 def main(path):
     skip = 0
-    with tarfile.open(path, format=tarfile.USTAR_FORMAT) as tf:
+    # Sector offsets below address the raw file, not a decompressed stream.
+    with tarfile.open(path, mode="r:", format=tarfile.USTAR_FORMAT) as tf:
         members = tf.getmembers()
     if members and members[0].name == NAME:
         # Re-index: drop the previous index member.
