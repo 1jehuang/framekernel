@@ -145,6 +145,26 @@ for name in ("fork", "thaw"):
     if "reseed_on_fork()" not in fn_body(rng, name):
         errs.append(f"rng::{name} does not reseed")
 
+# Distinct first getrandom outputs cannot rule out a lazy reseed *in*
+# getrandom. Also pin the live snapshot constructor-to-publication path.
+tasks = (ROOT / "crates/kernel/src/linux_abi/tasks.rs").read_text()
+live = (ROOT / "crates/kernel/src/linux_abi/tasks/live_snapshot.rs").read_text()
+for src, name, steps in (
+    (tasks, "spawn_child_context_with", ("child.rng.reseed_on_fork();", "Ok(child)")),
+    (live, "capture", ("spawn_child_context_with(p,",)),
+    (live, "capture_for_thaw", ("let mut child = capture(src,",)),
+    (live, "thaw", ("let mut child = capture_for_thaw(src,", "tree.push((child, regs))", "finish_thaw(")),
+    (live, "finish_thaw", ("s.parked.insert(pid,", "s.rq.enqueue((pid,")),
+):
+    code = re.sub(r"//[^\n]*", "", fn_body(src, name))
+    pos = 0
+    for step in steps:
+        at = code.find(step, pos)
+        if at < 0:
+            errs.append(f"{name}: snapshot reseed/publication path missing {step}")
+            break
+        pos = at + len(step)
+
 # 5. Kernel handlers switch CR3 raw (tasks.rs scheduler, fork, exec,
 # teardown, shm zap); a plain (ungated) return must resume on the entry
 # root. handle_syscall / handle_page_fault sample CR3 first and apply the
