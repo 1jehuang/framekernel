@@ -19,6 +19,10 @@ p.write_text(s.replace(a, '''        let live = mm::shared_frame_stats();
         let make_leaf = || {
             let owner = mm::alloc_frame_charged().unwrap().into_shm().unwrap();
             let addr = owner.addr();
+            owner.write_page(0, &[0xa7; 4096]).unwrap();
+            let mut observed = [0; 4096];
+            owner.read_page(&mut observed);
+            assert!(observed.iter().all(|&b| b == 0xa7), "missing shared page seed");
             map_4k_shm(test_vaddr, &owner, PageFlags::KERNEL_RW).unwrap();
             owner.release(); // the PTE now owns the only reference
             assert_eq!(translate(test_vaddr), Some(addr));
@@ -39,7 +43,12 @@ p.write_text(s.replace(a, '''        let live = mm::shared_frame_stats();
         assert_eq!(mm::domain_stats(mm::current_domain()).0, charge + 1);
         let reused = mm::alloc_frame_charged().unwrap();
         assert_eq!(reused.addr(), first_addr);
-        mm::dealloc_frame(reused);
+        let reused = reused.into_shm().unwrap();
+        let mut observed = [0xff; 4096];
+        reused.read_page(&mut observed);
+        assert!(observed.iter().all(|&b| b == 0), "recycled shared data survived");
+        reused.release();
+        crate::kprintln!("shared PTE retirement: all 4096 seeded bytes cleared on same-frame reuse");
         let other_root = create_user_pml4().unwrap();
         let (foreign_test, kept_addr) = make_leaf();
         assert_ne!(foreign_test.root(), other_root);
@@ -113,6 +122,7 @@ unset CARGO_TARGET_DIR; export SMP=4 CARGO_NET_OFFLINE=true
 mkdir -p target; tar -cf target/dyn-rootfs.tar --files-from /dev/null
 timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1 || { tail -45 target/serial.log; exit 1; }
 grep -aF '4/4 CPUs online' target/serial.log
+grep -aF 'shared PTE retirement: all 4096 seeded bytes cleared on same-frame reuse' target/serial.log
 grep -aF 'shared PTE retirement: newer ACK for different root retained frame and charge' target/serial.log
 grep -aF 'shared PTE timeout: retained frame still charged and not reissued after global flush' target/serial.log
 grep -aF 'remote AP read live frame; missed shootdown retained frame and charge; full flush recovered' target/serial.log
