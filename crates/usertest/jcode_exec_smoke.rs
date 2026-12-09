@@ -55,6 +55,8 @@ fn main() {
     // accounting instead of hanging until the harness wall clock.
     let pid = child.id() as i32;
     let progress = std::path::Path::new(dir).join(".smoke-stage");
+    let rpc = std::sync::Arc::new(std::sync::Mutex::new((0, "none", "not started")));
+    let watchdog_rpc = rpc.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(60));
         extern "C" {
@@ -62,6 +64,9 @@ fn main() {
         }
         let stage = std::fs::read_to_string(progress).unwrap_or_else(|_| "not recorded".into());
         eprintln!("jcode_exec_smoke: 60 s watchdog, last shell stage: {}", stage.trim());
+        if let Ok(last) = watchdog_rpc.try_lock() {
+            eprintln!("jcode_exec_smoke: last synchronous RPC id={} tool={} phase={}", last.0, last.1, last.2);
+        }
         // SAFETY: plain libc kill(2) on our own child pid.
         unsafe { kill(pid, 9) };
     });
@@ -69,20 +74,23 @@ fn main() {
     let mut rx = BufReader::new(child.stdout.take().unwrap());
     let file = format!("{dir}/a.txt");
     let mut id = 0;
-    let mut call = |name: &str, input: String| -> String {
+    let mut call = |name: &'static str, input: String| -> String {
         id += 1;
         let frame = format!(
             "{{\"type\":\"call\",\"id\":{id},\"name\":\"{name}\",\"input\":{input},\"session_id\":\"smoke\",\"message_id\":\"m\",\"tool_call_id\":\"t{id}\",\"working_dir\":\"{}\"}}\n",
             esc(dir)
         );
-        tx.write_all(frame.as_bytes()).expect("write frame");
+        *rpc.lock().unwrap() = (id, name, "sending");
+        tx.write_all(frame.as_bytes()).unwrap_or_else(|e| panic!("write {name} request {id}: {e}"));
         tx.flush().unwrap();
+        *rpc.lock().unwrap() = (id, name, "waiting for result");
         let want = format!("\"type\":\"result\",\"id\":{id},");
         loop {
             let mut line = String::new();
             assert!(rx.read_line(&mut line).expect("read frame") > 0, "worker EOF waiting for {name} request {id}");
             if line.contains(&want) {
                 assert!(line.contains("\"error\":null"), "{name} failed: {line}");
+                *rpc.lock().unwrap() = (id, name, "matched result");
                 return line;
             }
         }
