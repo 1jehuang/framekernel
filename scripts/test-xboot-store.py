@@ -1,6 +1,10 @@
 """Process-crash and failure-boundary tests for the trusted local store."""
+import hashlib
+import io
 import multiprocessing
 import os
+import runpy
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -62,6 +66,51 @@ class Publication(unittest.TestCase):
 
     def test_before_replace(self):
         self.crash('before-replace', b'old')
+
+    def test_cli_bounds_source_and_existing_object_reads(self):
+        payload = b'x' * (2 << 20) + b'z'
+        digest = hashlib.sha256(payload).hexdigest()
+        source = self.root.parent / 'export.img'
+        source.write_bytes(payload)
+        obj = self.root / 'objects' / digest
+        seen = set()
+        original_open = Path.open
+
+        def guarded_open(path, *args, **kwargs):
+            stream = original_open(path, *args, **kwargs)
+            if path in (source, obj) and args == ('rb',):
+                seen.add(path)
+                original_read = stream.read
+
+                def bounded(size=-1):
+                    self.assertTrue(0 < size <= 1 << 20)
+                    return original_read(size)
+                stream.read = bounded
+            return stream
+
+        argv = [store.__file__, 'publish', str(self.root), 'ws', str(source), '--expected', self.old]
+        with patch.object(Path, 'open', guarded_open), patch.object(sys, 'argv', argv), \
+                patch('sys.stdout', new_callable=io.StringIO) as output:
+            for _ in range(2):
+                runpy.run_path(store.__file__, run_name='__main__')
+            self.assertEqual(output.getvalue().splitlines(), [digest, digest])
+            self.assertEqual(seen, {source, obj})
+            with obj.open('r+b') as f:
+                f.seek(-1, os.SEEK_END)
+                f.write(b'!')
+            with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                runpy.run_path(store.__file__, run_name='__main__')
+        self.assertEqual(list(obj.parent.glob('.stage-*')), [])
+
+    def test_source_failure_preserves_store_and_retry_succeeds(self):
+        source = io.BytesIO()
+        with patch.object(source, 'read', side_effect=[b'partial', OSError('source failed')]), \
+                self.assertRaisesRegex(OSError, 'source failed'):
+            store.publish_stream(self.root, 'ws', source, self.old)
+        self.assertEqual(store.read(self.root, 'ws'), b'old')
+        self.assertEqual(list((self.root / 'objects').iterdir()), [self.root / 'objects' / self.old])
+        store.publish_stream(self.root, 'ws', io.BytesIO(b'complete'), self.old)
+        self.assertEqual(store.read(self.root, 'ws'), b'complete')
 
     def test_after_replace(self):
         self.crash('after-replace', b'new')

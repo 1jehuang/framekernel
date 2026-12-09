@@ -8,6 +8,7 @@ address storage integrity, not provenance. The guest still checks the seal.
 import argparse
 import fcntl
 import hashlib
+import io
 import os
 import re
 import tempfile
@@ -67,17 +68,26 @@ def read(root, workspace):
     return verified(root, current(headpath(root, workspace)))
 
 
+CHUNK_SIZE = 1 << 20
+
+
+def stream_digest(source, staged=None):
+    h = hashlib.sha256()
+    while chunk := source.read(CHUNK_SIZE):
+        if staged is not None and staged.write(chunk) != len(chunk):
+            raise OSError('short snapshot write')
+        h.update(chunk)
+    return h.hexdigest()
+
+
 def restore_file(root, workspace, destination):
     """Replace the receiver's file only after verifying and syncing its contents."""
     digest = current(headpath(root, workspace))
 
     def copy_verified(staged):
-        h = hashlib.sha256()
         with (root / 'objects' / digest).open('rb') as source:
-            while chunk := source.read(1 << 20):
-                h.update(chunk)
-                staged.write(chunk)
-        if h.hexdigest() != digest:
+            actual = stream_digest(source, staged)
+        if actual != digest:
             raise ValueError('snapshot object digest mismatch')
 
     tmp = stage_with(destination.parent, copy_verified)
@@ -89,9 +99,18 @@ def restore_file(root, workspace, destination):
 
 
 def publish(root, workspace, data, expected=None, checkpoint=lambda point: None):
+    return publish_stream(root, workspace, io.BytesIO(data), expected, checkpoint)
+
+
+def publish_stream(root, workspace, source, expected=None, checkpoint=lambda point: None):
     head = headpath(root, workspace)
     objects = root / 'objects'
-    digest = hashlib.sha256(data).hexdigest()
+    digest = None
+
+    def copy(staged):
+        nonlocal digest
+        digest = stream_digest(source, staged)
+
     root.mkdir(mode=0o700, exist_ok=True)
     syncdir(root.parent)
     with (root / 'writer.lock').open('ab') as lock:
@@ -103,17 +122,19 @@ def publish(root, workspace, data, expected=None, checkpoint=lambda point: None)
             old = current(head)
         except FileNotFoundError:
             old = None
-        if old != digest and old != expected:
-            raise ValueError('workspace head changed')
-        obj = objects / digest
-        if obj.exists():
-            verified(root, digest)
-        else:
-            tmp = stage(objects, data)
+        tmp = stage_with(objects, copy)
+        try:
+            if old != digest and old != expected:
+                raise ValueError('workspace head changed')
+            obj = objects / digest
             try:
                 os.link(tmp, obj)  # Never overwrite an existing digest.
-            finally:
-                tmp.unlink()
+            except FileExistsError:
+                with obj.open('rb') as existing:
+                    if stream_digest(existing) != digest:
+                        raise ValueError('snapshot object digest mismatch')
+        finally:
+            tmp.unlink()
         syncdir(objects)
         if old != digest:
             tmp = stage(head.parent, (digest + '\n').encode('ascii'))
@@ -136,6 +157,7 @@ if __name__ == '__main__':
     parser.add_argument('--expected', help='previous head digest (default: no head)')
     args = parser.parse_args()
     if args.action == 'publish':
-        print(publish(args.root, args.workspace, args.file.read_bytes(), args.expected))
+        with args.file.open('rb') as source:
+            print(publish_stream(args.root, args.workspace, source, args.expected))
     else:
         restore_file(args.root, args.workspace, args.file)
