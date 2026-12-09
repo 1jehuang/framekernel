@@ -23,6 +23,11 @@ use crate::sched::TenantId;
 use crate::smol_net::FrameNic;
 use crate::vfs::CowVfs;
 
+fn pid_quota_response() -> String {
+    let body = r#"{"error":"pid_quota_limit"}"#;
+    format!("HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\n\r\n{}", body.len(), body)
+}
+
 /// Handle a single HTTP/1.1 request against the kernel's multi-tenant control plane.
 pub fn handle_http_request(
     req: &str,
@@ -41,20 +46,17 @@ pub fn handle_http_request(
         String::from("{\"ok\":true,\"op\":\"snapshot\"}")
     } else if first_line.starts_with("POST /fork") {
         rng.reseed_on_fork();
-        let child_pid = procs
-            .spawn_root(TenantId(1), vfs.fork(), SandboxRng::from_hardware())
-            .unwrap_or(0);
+        let child_pid = match procs.spawn_root(TenantId(1), vfs.fork(), SandboxRng::from_hardware()) {
+            Ok(pid) => pid,
+            Err(_) => return pid_quota_response(),
+        };
         format!("{{\"ok\":true,\"op\":\"fork\",\"pid\":{}}}", child_pid)
     } else if first_line.starts_with("POST /exec") {
         // Enforce per-tenant PID quota before spawning a Ring 3 sandbox.
         let child_pid = match procs.spawn_root(TenantId(1), vfs.fork(), SandboxRng::from_hardware())
         {
             Ok(pid) => pid,
-            Err(_) => {
-                return String::from(
-                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 27\r\n\r\n{\"error\":\"pid_quota_limit\"}",
-                );
-            }
+            Err(_) => return pid_quota_response(),
         };
         // A fresh tenant session: fenced from whatever ran before (barriers
         // and SMT core scheduling apply in `hal::percpu::ring3_gate`).
@@ -159,7 +161,7 @@ pub fn selftest() -> Result<(), &'static str> {
         )
         .map_err(|_| "connect failed")?;
 
-    let mut procs = ProcessTable::new(64);
+    let mut procs = ProcessTable::new(1);
     let mut vfs = CowVfs::new(64 * 1024);
     let mut rng = SandboxRng::from_hardware();
     let mut sent_req = false;
@@ -224,6 +226,14 @@ pub fn selftest() -> Result<(), &'static str> {
     );
     if !snap.contains("200 OK") || !snap.contains("\"op\":\"snapshot\"") {
         return Err("control-plane POST /snapshot failed");
+    }
+    // The first fork filled the one-PID quota. Neither refusal may publish a PID.
+    for request in ["POST /fork HTTP/1.1\r\n\r\n", "POST /exec HTTP/1.1\r\n\r\n"] {
+        let response = handle_http_request(request, &mut procs, &mut vfs, &mut rng);
+        if response != "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 27\r\n\r\n{\"error\":\"pid_quota_limit\"}"
+            || procs.tenant_pid_count(TenantId(1)) != 1 {
+            return Err("control-plane PID quota refusal");
+        }
     }
     Ok(())
 }
