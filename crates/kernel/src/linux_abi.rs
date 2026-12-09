@@ -4219,9 +4219,10 @@ impl ProcessContext {
 
     fn sys_getrandom(&mut self, buf_ptr: u64, count: u64) -> i64 {
         let len = (count as usize).min(256);
-        let mut kbuf = alloc::vec![0u8; len];
-        self.rng.fill_bytes(&mut kbuf);
-        self.copy_out(buf_ptr, &kbuf)
+        let mut storage = [0u8; 256];
+        let kbuf = &mut storage[..len];
+        self.rng.fill_bytes(kbuf);
+        self.copy_out(buf_ptr, kbuf)
             .map(|()| len as i64)
             .unwrap_or_else(|e| e)
     }

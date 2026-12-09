@@ -1363,6 +1363,15 @@ static int t_getrandom01(void) {
     CHECK(getrandom(a, sizeof a, 0) == 64 && getrandom(b, sizeof b, GRND_NONBLOCK) == 64);
     CHECK(memcmp(a, b, 64) != 0);
     CHECK(getrandom(a, 0, 0) == 0);
+    unsigned char guarded[259];
+    for (size_t want = 256; want <= 257; ++want) {
+        memset(guarded, 0xa5, sizeof guarded);
+        ssize_t n = getrandom(guarded + 1, want, 0);
+        CHECK(n > 0 && (size_t)n <= want && (want != 256 || n == 256));
+        CHECK(guarded[0] == 0xa5);
+        for (size_t j = 1 + (size_t)n; j < sizeof guarded; ++j)
+            CHECK(guarded[j] == 0xa5);
+    }
     FAILS(getrandom(a, 8, 0x40), EINVAL);
     FAILS(getrandom((void *)1, 8, 0), EFAULT);
     return 0;
