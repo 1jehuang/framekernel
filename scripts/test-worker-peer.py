@@ -1,5 +1,6 @@
 """Replay actual local receipts and ensure damaged evidence fails closed."""
 import runpy
+import re
 import unittest
 from pathlib import Path
 
@@ -26,6 +27,15 @@ class Receipts(unittest.TestCase):
         for count in (0, 31, 33, 10000):
             with self.subTest(count=count), self.assertRaises(ValueError):
                 summarize(receipt, count)
+
+    def test_pressure_worker_identity(self):
+        before, pressure = receipt.split('PEER-BEGIN phase=pressure')
+        owner = re.search(r'PEER-LIMIT edge=0 pid=(\d+)', before)[1]
+        controller = re.search(r'PEER-REAP phase=pressure pid=(\d+)', pressure)[1]
+        for pid in (owner, controller):
+            damaged = re.sub(r'PEER-RPC worker=\d+', f'PEER-RPC worker={pid}', pressure)
+            with self.subTest(pid=pid), self.assertRaises(ValueError):
+                summarize(before + 'PEER-BEGIN phase=pressure' + damaged)
 
     def test_reject(self):
         for old, new in [('id=2 ok', 'id=1 ok'), ('edge=1', 'edge=0'),

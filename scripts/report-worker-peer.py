@@ -34,9 +34,11 @@ def observations(text, planned=32, order='isolated-first'):
             times.append(ns)
         free, = need(r'PEER-WORKER-END free_blocks_before=([1-9]\d*)')
         child, = need(rf'PEER-REAP phase={phase} pid=([1-9]\d*)')
+        if child == worker:
+            raise ValueError('worker cannot be its own controller')
         free_blocks.append(free)
         if phase == 'pressure':
-            if child == owner or not owner or limit != free * 4096:
+            if owner in (child, worker) or not owner or limit != free * 4096:
                 raise ValueError('missing independent workspace quota')
             need(f'PEER-LIMIT edge=1 pid={owner} bytes={limit} free_blocks=0 denied=ENOSPC')
         p99 = sorted(times)[(99 * planned + 99) // 100 - 1]
