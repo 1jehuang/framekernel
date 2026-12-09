@@ -56,8 +56,10 @@ timeout "${QEMU_TIMEOUT_SECONDS:-600}" qemu-system-x86_64 -machine q35 -enable-k
   -drive if=pflash,format=raw,readonly=on,file="$OVMF" -drive format=raw,file=fat:rw:"$ESP" \
   -drive file="$NVME_IMG",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot
-echo "QEMU exit $?"
+rc=$?
+echo "QEMU exit $rc"
 set -e
+bash "$ROOT/scripts/qemu-guest-verdict.sh" "$rc"
 [[ -n "${JOB_OUT:-}" ]] && cp "$SERIAL" "$LOG" "$JOB_OUT/" 2>/dev/null
 python3 "$ROOT/scripts/forkrss-table.py" "$SERIAL" "$LOG"
 # Workload check: every size reported with n=30 (fails=K is a result, not a

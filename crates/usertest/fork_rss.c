@@ -4,6 +4,7 @@
 // Output: "FORKRSS mb=<n> fork_us=<median> rt_us=<median> fails=<k> n=<runs>"
 // per size. An optional leading "n=<runs>" argument (default 15, max 1000) sets
 // the sample count (4-way bench: n=30, identical static binary everywhere).
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,7 +44,13 @@ int main(int argc, char **argv) {
       if (c == 0) _exit(0);
       if (c < 0) { fails++; continue; } // failed forks are counted, not timed
       long long t1 = now_ns();
-      waitpid(c, 0, 0);
+      int status;
+      pid_t reaped;
+      do { reaped = waitpid(c, &status, 0); } while (reaped < 0 && errno == EINTR);
+      if (reaped != c || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fails++;
+        continue;
+      }
       long long t2 = now_ns();
       // Per-sample line (fork return / round trip, us) for p10/p90 + CI in forkrss-table.py.
       printf("FORKRSS_S mb=%zu i=%d fork_us=%lld rt_us=%lld\n", mb, k, (t1 - t0) / 1000, (t2 - t0) / 1000);

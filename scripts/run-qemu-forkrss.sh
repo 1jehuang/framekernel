@@ -68,6 +68,7 @@ timeout "${QEMU_TIMEOUT_SECONDS:-300}" qemu-system-x86_64 \
 rc=$?
 set -e
 echo "QEMU exit $rc (serial: $SERIAL_LOG)"
+bash "$ROOT/scripts/qemu-guest-verdict.sh" "$rc"
 
 { grep -a '^FORKRSS' "$SERIAL_LOG" || true; } | tr -d '\r' | tee "$RUN_DIR/forkrss.txt"
 [[ -n "${JOB_OUT:-}" ]] && cp "$RUN_DIR/forkrss.txt" "$SERIAL_LOG" "$JOB_OUT/" 2>/dev/null || true
