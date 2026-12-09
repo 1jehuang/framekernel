@@ -102,3 +102,17 @@ Require **both verdicts from the same run**:
 2. **Whole boot:** `run-qemu.sh` must exit zero. The guest writes `0x10` to the debug-exit device, QEMU returns 33, and the wrapper maps 33 to success. A raw QEMU exit of zero is not a pass. `pipefail` keeps `tee` from hiding a failed boot. A marker followed by a later panic is not a passing boot; a missing marker is not evidence for the quota check.
 
 `scripts/run-qemu-ltp.sh` is a separate userspace Linux ABI gate. For example, `./scripts/run-qemu-ltp.sh wait401` checks Linux `wait4`; its `LTP gate: PASS` is not the in-kernel `ProcessTable` verdict. At `741a735` first exit drops the table's workspace and RNG handles, but these checks count slots and observe status, not physical frame reclamation or refunded bytes.
+
+### File-object lifetime controls (`094d7ff2`)
+
+The guest held weak references to child-private and shared `FileData` objects.
+It checked that the private object was live before exit and had no strong owner
+before `wait4`, that the parent still read the same shared object and bytes,
+and that the child remained waitable with status 17. The normal guest also
+passed all 98 userspace conformance cases. Serial SHA-256:
+`3291b28dd7d6a62ba6608a2269ab6b39d4ec5e6f0843b535c3408ba2bd990498`.
+
+A separate control omitted the assignment that clears `proc.live` on exit;
+its guest stopped at `private file still held before reap`. Serial SHA-256:
+`7cc2c6e7bee8eec3fd4b66d4e5d752e29dd205204a8c46a247d7b5d2fe26742b`.
+These are file-object observations, not measurements of backing-page charges.
