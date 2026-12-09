@@ -20,7 +20,7 @@ def accepted(log):
             return False
         values.extend(map(int, m.groups()))
     pw, pu, idle, elapsed, thaw, rw, ru, total = values
-    return (all(w >= 150000 and w*7//10 <= u <= w*13//10 for w, u in [(pw, pu), (rw, ru)])
+    return (all(w >= 150000 and 7*w <= 10*u <= 13*w for w, u in [(pw, pu), (rw, ru)])
             and elapsed >= 950000 and idle <= thaw < 100000 and 100000 <= total < 300000
             and total >= thaw + ru)
 

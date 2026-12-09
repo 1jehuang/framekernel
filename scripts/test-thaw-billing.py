@@ -13,6 +13,15 @@ THAW-BILL-PASS
 
 
 class Ledger(unittest.TestCase):
+    def test_fractional_tolerance_boundary(self):
+        for role in (b'parent', b'restored'):
+            original = role + b' wall_us=150000 usage_us=150000'
+            for usage, ok in ((105000, False), (105001, True), (195001, True), (195002, False)):
+                row = role + f' wall_us=150001 usage_us={usage}'.encode()
+                sample = LOG.replace(original, row).replace(b'delta_us=150500', b'delta_us=200000')
+                with self.subTest(role=role, usage=usage):
+                    self.assertEqual(accepted(sample), ok)
+
     def test_bounds(self):
         self.assertTrue(accepted(LOG))
         for bad in [LOG.replace(b'=150500', b'=150499'), LOG.replace(b'=140', b'=501'),
