@@ -138,6 +138,11 @@ impl ProcessContext {
         if parsed == crate::proc_target::Who::Bad || !self.vfs.proc_child_visible(root, tail) {
             return None;
         }
+        // proc numeric directory names are canonical. `thread-self` follows a
+        // distinct /proc/<tgid>/task/<tid> inode, which we do not model here.
+        if who.starts_with('0') || who == "thread-self" {
+            return Some(Err(-super::ENOENT));
+        }
         let pid = if crate::proc_target::may_open(parsed, self.vpid) {
             self.pid
         } else if ns && let crate::proc_target::Who::Pid(n) = parsed {

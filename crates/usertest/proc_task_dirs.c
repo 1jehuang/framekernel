@@ -24,6 +24,16 @@ int main(void) {
     if (!check(me >= 0 && by_pid >= 0 && !fstat(me, &a) && !fstat(by_pid, &b) &&
                S_ISDIR(a.st_mode) && a.st_dev == b.st_dev && a.st_ino == b.st_ino,
                "self and numeric task identity")) return 1;
+    snprintf(path, sizeof(path), "0%d", (int)getpid());
+    if (!check(openat(proc, path, O_PATH) == -1 && errno == ENOENT, "zero-prefixed pid")) return 1;
+    snprintf(path, sizeof(path), "+%d", (int)getpid());
+    if (!check(openat(proc, path, O_PATH) == -1 && errno == ENOENT, "signed pid")) return 1;
+    /* Linux follows thread-self to a distinct thread inode. An implementation
+     * without thread directory handles may fail closed, never alias self. */
+    int thread = openat(proc, "thread-self", O_PATH | O_DIRECTORY);
+    if (!check(thread < 0 ? errno == ENOENT : (!fstat(thread, &b) && S_ISDIR(b.st_mode) &&
+               (a.st_dev != b.st_dev || a.st_ino != b.st_ino)), "thread-self must not alias self")) return 1;
+    if (thread >= 0) close(thread);
     int map = openat(me, "uid_map", O_RDONLY);
     if (!check(map >= 0, "own uid_map relative to task fd")) return 1;
     close(map);
