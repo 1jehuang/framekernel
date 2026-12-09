@@ -2108,10 +2108,26 @@ static int rooted_handle_accept(void) {
     const char *paths[] = { "/inner", "../../inner", "absolute" };
     for (size_t i = 0; i < sizeof(paths)/sizeof(paths[0]); ++i) {
         int fd = syscall(SYS_openat2, d, paths[i], how, sizeof(how));
-        CHECK(fd >= 0 && fstat(fd, &actual) == 0);
+        if (fd < 0) {
+            fprintf(stderr, "rooted_handle_accept: openat2(%s) errno=%d\n", paths[i], errno);
+            return 1;
+        }
+        CHECK(fstat(fd, &actual) == 0);
         CHECK(actual.st_ino == expected.st_ino && actual.st_dev == expected.st_dev);
         CHECK(close(fd) == 0);
     }
+    /* The saved fd names the original directory, not its current pathname. */
+    int anchor = syscall(SYS_openat2, d, "inner", how, sizeof(how));
+    CHECK(anchor >= 0);
+    CHECK(mkdirat(d, "inner/original", 0700) == 0);
+    CHECK(renameat(d, "inner", d, "moved") == 0);
+    CHECK(mkdirat(d, "inner", 0700) == 0);
+    int child = syscall(SYS_openat2, anchor, "/original", how, sizeof(how));
+    CHECK(child >= 0);
+    CHECK(fstat(child, &actual) == 0 && fstatat(d, "moved/original", &expected, 0) == 0);
+    CHECK(actual.st_ino == expected.st_ino && actual.st_dev == expected.st_dev);
+    CHECK(close(child) == 0 && close(anchor) == 0);
+    CHECK(unlinkat(d, "moved/original", AT_REMOVEDIR) == 0 && unlinkat(d, "moved", AT_REMOVEDIR) == 0);
     CHECK(unlinkat(d, "absolute", 0) == 0 && unlinkat(d, "inner", AT_REMOVEDIR) == 0);
     CHECK(close(d) == 0 && rmdir(root) == 0);
     return 0;
