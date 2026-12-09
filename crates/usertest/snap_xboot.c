@@ -215,7 +215,8 @@ static int clone_body(void) {
     /* thaw resumes the frozen view: a little later, never the new uptime */
     bad |= (m < frozen_mono || m > frozen_mono + 2000000000LL) << 1;
     bad |= (syscall_m < frozen_mono || syscall_m > frozen_mono + 2000000000LL) << 5;
-    if (bad) fprintf(stderr, "xboot: resumed monotonic libc=%lld syscall=%lld frozen=%lld\n", m, syscall_m, frozen_mono);
+    fprintf(stderr, "xboot: thaw clock delta ns: libc=%lld syscall=%lld realtime=%lld\n",
+            m - frozen_mono, syscall_m - frozen_mono, r - frozen_real);
     bad |= (r < frozen_real) << 2;
     bad |= !orphan_ok() << 3;
     fprintf(stderr, "xboot: clone verified named workspace files\n");

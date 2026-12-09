@@ -100,6 +100,7 @@ MUTANTS=(
   "crates/hal/verus/kpti_shadow.rs|crates/hal/src/kpti_shadow.rs|let src = if i < KERNEL_HALF_SLOT|let src = if i <= KERNEL_HALF_SLOT|shadow imports first kernel slot from unrestricted process root"
   "crates/hal/verus/kpti_shadow.rs|crates/hal/src/kpti_shadow.rs|while i < 512 {|while i < 511 {|shadow leaves final PML4 slot uninitialized"
   "crates/hal/verus/kpti_shadow.rs|crates/hal/src/kpti_shadow.rs|if i >= KERNEL_HALF_SLOT|if i > KERNEL_HALF_SLOT|refresh overwrites template kernel slot 256"
+  "crates/hal/verus/kpti_shadow.rs|crates/hal/src/kpti_shadow.rs|(m.read(shadow, i) ^ want) & !PML4_ACCESSED == 0|m.read(shadow, i) == want|hardware accessed bit masks a real CoW fault"
   "crates/hal/verus/uart_tx.rs|crates/hal/src/uart_tx.rs|credit = emit(s, credit, 13);|credit = emit(s, credit, 10);|COM1 writes LF instead of inserting CR before LF"
   "crates/kernel/verus/shm_wb_plan.rs|crates/kernel/src/shm_wb_plan.rs|if committed { &[] } else { pages }|if committed { &[] } else { &[] }|failed protected copy forgets dirty indices"
   "crates/hal/verus/rootset.rs|crates/hal/src/rootset_plan.rs|return Observation::Found;|return Observation::Full;|root holder missed despite an observed match"
