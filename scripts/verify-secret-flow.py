@@ -10,10 +10,10 @@ key (UEFI `RkSnapKey`, boot-services-only). Its whole flow is pinned here:
   slot     `hal::boot::host_key` (Kani `prove_host_key_taken_once_and_wiped`,
            Verus `next_state`): handed out at most once, slot wiped.
   derive   `image_io::seal_key` is the only `host_key::take` caller; the raw
-           host key only feeds `snapshot_seal::tenant_key` and is wiped. The
+           host key only feeds a domain-separated HMAC and is wiped. The
            derived key lives only in the private `SEAL` static, read only by
            `seal_key` (private fn).
-  use      every `seal_key()` result is bound as `(mut seal_k, tenant)` and `seal_k` is
+  use      every `seal_key(principal)` result is bound as `(mut seal_k, tenant)` and `seal_k` is
            used only as the first argument of `snapshot_seal::seal_owned/open`
            and then wiped. Neither returns key bytes: `seal` emits
            body || tenant || HMAC tag, `open` a sub-slice of its input, and in
@@ -103,7 +103,7 @@ def check(files):
     # The raw host key: only into tenant_key, then wiped.
     allowed = (
         r"if let Some\(mut host\) = hal::boot::host_key::take\(\) \{",
-        r"let k = snapshot_seal::tenant_key\(&host, DEFAULT_TENANT\);",
+        r'let k = snapshot_seal::hmac_sha256\(&host, &\[b""\]\);',
         r"host\.fill\(0\);",
         r"core::hint::black_box\(&host\);",
     )
@@ -112,27 +112,34 @@ def check(files):
     for u in [l.strip() for l in body.split("\n") if re.search(r"\bhost\b", l)]:
         if not any(re.fullmatch(a, u) for a in allowed):
             errs.append(f"image_io: raw host key used as `{u}`")
-    # Every caller: `let (key, tenant) = seal_key();`, key only into seal/open.
-    calls = [m.start() for m in re.finditer(r"\bseal_key\(\)", rest)]
-    if not calls:
-        errs.append("image_io: no seal_key() caller found (check is vacuous)")
-    for name in re.findall(r"fn (\w+)", rest):
+    # The cached derivation root must never leave seal_key. In particular,
+    # the result and the authenticated trailer must use the caller's ID.
+    compact = re.sub(r"\s+", "", body)
+    if (compact.count("root") != 2 or compact.count("g.") != 1 or
+            "letroot=g.get_or_insert_with(||{" not in compact or
+            not re.search(r"\(snapshot_seal::tenant_key\(root,principal\.get\(\)\),principal\.get\(\),?\)\}\Z", compact)):
+        errs.append("image_io: unexpected root use or tenant key derivation")
+    _, authority = fn_body(io, "current_principal")
+    if re.sub(r"\s+", "", authority or "") != "{cur_proc().lock().as_ref().and_then(|p|p.snapshot_principal).ok_or(-EPERM)}":
+        errs.append("image_io: principal must come from the active process, fail closed")
+    if len(re.findall(r"\bseal_key\(", rest)) != 3:  # declaration and two callers
+        errs.append("image_io: unexpected number of key derivation sites")
+    for name in ("export", "import_inner"):
         _, b = fn_body(rest, name)
-        if b is None or "seal_key()" not in b:
+        if not b or b.count("let principal = current_principal()?;") != 1 or b.count("principal =") != 1 or b.count("let (mut seal_k, tenant) = seal_key(principal);") != 1:
+            errs.append(f"image_io::{name}: expected key derivation from caller principal")
             continue
-        if not re.search(r"let \(mut seal_k, tenant\) = seal_key\(\);", b):
-            errs.append(f"image_io::{name}: seal_key() result must be bound as (mut seal_k, tenant)")
         for m in re.finditer(r"\bseal_k\b", b):
             left, right = b[:m.start()], b[m.end():]
             ok = (
-                (left.endswith('let (mut ') and right.startswith(', tenant) = seal_key();'))
+                (left.endswith('let (mut ') and right.startswith(', tenant) = seal_key(principal);'))
                 or (left.endswith(('snapshot_seal::seal_owned(&', 'snapshot_seal::open(&')) and right.startswith(', '))
                 or right.startswith('.fill(0);')
                 or (left.endswith('core::hint::black_box(&') and right.startswith(');'))
             )
             if not ok:
                 errs.append(f"image_io::{name}: unrecognized sealing key use")
-        if not re.search(r"\bseal_k\.fill\(0\)", b):
+        if not re.search(r"\bseal_k\.fill\(0\);\s*core::hint::black_box\(&seal_k\);", b):
             errs.append(f"image_io::{name}: stack copy of the key is not wiped")
     # snapshot_seal: key reaches only the HMAC constructor.
     ss = src[SEAL_RS]
@@ -154,12 +161,14 @@ def check(files):
 
 
 MUTANTS = [
+    (IMAGE_IO, "tenant_key(root, principal.get())", "tenant_key(root, 1)", "fixed principal KDF"),
+    (IMAGE_IO, ".and_then(|p| p.snapshot_principal)", ".and_then(|_| core::num::NonZeroU64::new(1))", "fixed caller identity"),
     (UEFI, "unsafe { core::ptr::write_volatile(b, 0) };", "let _ = b;", "firmware buffer wipe omitted"),
     (IMAGE_IO, "            host.fill(0);", "", "raw host key wipe omitted"),
     (IMAGE_IO, "            core::hint::black_box(&host);", "", "raw host key wipe observation omitted"),
     (SEAL_RS, "mac(key, parts).finalize()", "{ let m = mac(key, parts); let _copy = key; m }.finalize()",
      "key copied immediately after the legitimate MAC call"),
-    (IMAGE_IO, "fn seal_key() ->", "pub fn seal_key() ->", "seal_key exported"),
+    (IMAGE_IO, "fn seal_key(principal:", "pub fn seal_key(principal:", "seal_key exported"),
     (IMAGE_IO, "    let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE);",
      "    let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE); let _copy = seal_k;", "key copied next to an allowed seal call"),
     (IMAGE_IO, "    let opened = snapshot_seal::open(&seal_k, tenant, sealed);\n    // Wipe the stack copy of the sealing key.\n    seal_k.fill(0);", "    let opened = snapshot_seal::open(&seal_k, tenant, sealed);", "import leaves the key stack copy unwiped"),

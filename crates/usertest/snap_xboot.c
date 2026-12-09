@@ -331,6 +331,7 @@ static int import_stage(int sc, int fd) {
     CHECK(access("/xboot/untracked", F_OK) == -1 && errno == ENOENT);
     if (reject) {
         CHECK(id == -EINVAL || id == -EPERM);
+        CHECK(syscall(SYS_ioctl, sc, RK_STATS, stats) == 0 && stats[2] == 0);
         printf("XBOOT-REJECTED %ld\n", id);
         return 0;
     }

@@ -1696,6 +1696,7 @@ fn spawn_child_context_with(
     inet_ns: inet_sys::InetNamespace,
 ) -> Result<ProcessContext, i64> {
     let mut child = ProcessContext::with_inet_ns(pid, parent.vfs.share(), inet_ns);
+    child.snapshot_principal = parent.snapshot_principal;
     child.cwd = parent.cwd.clone();
     child.exe = parent.exe.clone();
     child.prctl = parent.prctl.for_child();

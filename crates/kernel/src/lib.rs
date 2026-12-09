@@ -221,6 +221,17 @@ fn run_fixture_with_egress(
     cwd: &str,
     egress: inet::EgressPolicy,
 ) -> (linux_abi::ProcessContext, i32) {
+    // Each ordinary acceptance launch gets an ephemeral principal. The low
+    // half of the ID space is reserved for explicit operator assignments.
+    let principal = hal::rng::hardware_entropy_u64() | (1 << 63);
+    run_fixture_as(vfs, pid, path, argv, cwd, egress, principal)
+}
+
+#[cfg(any(target_os = "uefi", target_os = "none"))]
+fn run_fixture_as(
+    vfs: vfs::CowVfs, pid: i64, path: &str, argv: &[&str], cwd: &str,
+    egress: inet::EgressPolicy, principal: u64,
+) -> (linux_abi::ProcessContext, i32) {
     stats::reset();
     let t0 = hal::rng::rdtsc();
     let image = vfs.read_file("/", path).expect("fixture executable exists");
@@ -242,7 +253,8 @@ fn run_fixture_with_egress(
         ],
     )
     .expect("load acceptance fixture");
-    let mut process = linux_abi::ProcessContext::new_with_egress(pid, vfs, egress);
+    let mut process = linux_abi::ProcessContext::new_with_egress(pid, vfs, egress)
+        .with_snapshot_principal(core::num::NonZeroU64::new(principal).expect("fixture principal"));
     process.cwd = String::from(cwd);
     process.exe = String::from(path);
     linux_abi::set_current_process(process);
@@ -2884,11 +2896,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     LAUNCH_MEM_QUOTA.load(core::sync::atomic::Ordering::Relaxed),
                     "tenant changed the control-plane memory quota"
                 );
-            } else if dyn_vfs.read_file("/", "/bin/snap_xboot").is_ok() {
+            } else if cfg!(feature = "xboot-principal") && dyn_vfs.read_file("/", "/bin/snap_xboot").is_ok() {
                 // Phase 3d two-boot test (scripts/run-qemu-xboot.sh): export a
                 // sealed image on one boot, import + thaw it on the next.
                 let (_, status) =
-                    run_build_fixture(dyn_vfs, 120, "/bin/snap_xboot", &["/bin/snap_xboot"]);
+                    run_fixture_as(dyn_vfs, 120, "/bin/snap_xboot", &["/bin/snap_xboot"], "/workspace", inet::EgressPolicy::default(), if cfg!(feature = "xboot-peer") { 2 } else { 1 });
                 assert_eq!(status, 0, "snap_xboot exited non-zero");
                 kprintln!("[rust-kernel] snap_xboot ok");
             } else if let Ok(dyn_elf) = dyn_vfs.read_file("/", "/bin/dyn_hello") {

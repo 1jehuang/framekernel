@@ -24,33 +24,30 @@ use crate::snapshot_seal::{self, SealError};
 use hal::privilege;
 use hal::syscall::FxState;
 
-/// Sealing key and tenant id. Kernel memory only: never mapped into a user
-/// address space, never written to any VFS.
-static SEAL: SpinLock<Option<([u8; 32], u64)>> = SpinLock::new(None);
+/// Domain-separated derivation root, never the raw firmware key. Without a
+/// provisioned host key, portable images verify only within this boot.
+static SEAL: SpinLock<Option<[u8; 32]>> = SpinLock::new(None);
 
-/// Tenant id for images sealed under a firmware host key until the control
-/// plane assigns tenant ids (stable across boots so images can move).
-const DEFAULT_TENANT: u64 = 1;
-
-fn seal_key() -> ([u8; 32], u64) {
+fn seal_key(principal: core::num::NonZeroU64) -> ([u8; 32], u64) {
     let mut g = SEAL.lock();
-    *g.get_or_insert_with(|| {
+    let root = g.get_or_insert_with(|| {
         if let Some(mut host) = hal::boot::host_key::take() {
-            // Firmware `RkSnapKey`: images verify on any boot with the same
-            // host key, per tenant. The raw host key is dropped here.
-            let k = snapshot_seal::tenant_key(&host, DEFAULT_TENANT);
+            let k = snapshot_seal::hmac_sha256(&host, &[b"rk-snap-launch-v1"]);
             host.fill(0);
             core::hint::black_box(&host);
-            return (k, DEFAULT_TENANT);
+            return k;
         }
         let mut k = [0u8; 32];
         for c in k.chunks_mut(8) {
             c.copy_from_slice(&hal::rng::hardware_entropy_u64().to_le_bytes());
         }
-        // No host key: one session per boot is one tenant; an image never
-        // verifies under another tenant or boot.
-        (k, hal::rng::hardware_entropy_u64())
-    })
+        k
+    });
+    (snapshot_seal::tenant_key(root, principal.get()), principal.get())
+}
+
+fn current_principal() -> Result<core::num::NonZeroU64, i64> {
+    cur_proc().lock().as_ref().and_then(|p| p.snapshot_principal).ok_or(-EPERM)
 }
 
 /// Largest image IMPORT accepts (bytes).
@@ -1181,8 +1178,14 @@ fn shm_from_blob(
 /// Serialize snapshot `id` (owned by `caller`), its whole frozen tree, into
 /// a sealed image.
 pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64> {
+    let principal = current_principal()?;
     let snaps = SNAPSHOTS.lock();
     let snap = resolve(&snaps, id, caller)?;
+    if snap.proc.snapshot_principal != Some(principal)
+        || snap.members.iter().any(|m| m.proc.snapshot_principal != Some(principal))
+    {
+        return Err(-EPERM);
+    }
     // Shared memory lives in objects, not in the frozen page tables: the
     // shm blob carries it (anonymous objects as page bodies, file objects
     // by the frozen file).
@@ -1252,7 +1255,7 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     let body = img
         .encode_bounded(MAX_IMAGE, 8 + snapshot_seal::TAG)
         .ok_or(-ENOMEM)?;
-    let (mut seal_k, tenant) = seal_key();
+    let (mut seal_k, tenant) = seal_key(principal);
     let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE);
     // Wipe the stack copy of the sealing key.
     seal_k.fill(0);
@@ -1407,10 +1410,11 @@ fn restore_workspace(caller: &mut CowVfs, img: &SnapImage) -> Result<(CowVfs, Ve
 }
 
 fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
+    let principal = current_principal()?;
     if sealed.len() > MAX_IMAGE {
         return Err(-EINVAL);
     }
-    let (mut seal_k, tenant) = seal_key();
+    let (mut seal_k, tenant) = seal_key(principal);
     let opened = snapshot_seal::open(&seal_k, tenant, sealed);
     // Wipe the stack copy of the sealing key.
     seal_k.fill(0);
@@ -1463,6 +1467,9 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
     let cur = g.as_mut().ok_or(-ENOSYS)?;
+    if cur.snapshot_principal != Some(principal) {
+        return Err(-EPERM);
+    }
     ensure_session(cur, &mut s);
     drop(s);
     // Construct the whole tree in one private namespace. Even an authentic

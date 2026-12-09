@@ -931,6 +931,8 @@ pub struct ProcessContext {
     /// and tids stay unique; tids only ever resolve inside their own thread
     /// group, so a clone's virtual ids never reach another process.
     pub(crate) vpid: i64,
+    // Launcher authority, never serialized or supplied by a guest.
+    snapshot_principal: Option<core::num::NonZeroU64>,
     active_clear_tid: u64,
     runnable: VecDeque<SavedThread>,
     /// Sibling threads leased to another CPU (`tasks::lease`): running in
@@ -1536,6 +1538,11 @@ impl ProcessContext {
         }
     }
 
+    pub(crate) fn with_snapshot_principal(mut self, principal: core::num::NonZeroU64) -> Self {
+        self.snapshot_principal = Some(principal);
+        self
+    }
+
     pub fn new(pid: i64, vfs: CowVfs) -> Self {
         Self::with_inet_ns(pid, vfs, inet_sys::new_namespace())
     }
@@ -1571,6 +1578,7 @@ impl ProcessContext {
             fd_cloexec: [false; MAX_FDS],
             active_tid: pid as u64,
             vpid: pid,
+            snapshot_principal: None,
             active_clear_tid: 0,
             runnable: VecDeque::new(),
             leased: Vec::new(),
@@ -9708,6 +9716,7 @@ fn handle_reentrant_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Sysca
     let child_pid = parent.pid;
 
     let mut child = ProcessContext::with_inet_ns(child_pid, CowVfs::new(0), parent.inet_ns.clone());
+    child.snapshot_principal = parent.snapshot_principal;
     child.cwd = parent.cwd.clone();
     child.exe = CowVfs::normalize_path(&parent.cwd, &path).unwrap_or(path);
     if let Err(e) = child.inherit_fds(&parent, true) {

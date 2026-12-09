@@ -29,7 +29,7 @@ printf 'xboot: evidence directory: %s\n' "$RUN"
 
 
 "$ROOT/scripts/build-usertests.sh" >/dev/null
-rustup run stable cargo build --release -p boot-uefi --target x86_64-unknown-uefi
+rustup run stable cargo build --release --features xboot-principal -p boot-uefi --target x86_64-unknown-uefi
 ESP="$RUN/esp"; mkdir -p "$ESP/EFI/BOOT"
 cp target/x86_64-unknown-uefi/release/boot-uefi.efi "$ESP/EFI/BOOT/BOOTX64.EFI"
 
@@ -101,4 +101,7 @@ touch "$STAGE/xboot/expect_reject"
 # That must not count as a successful wrong-provisioned-key control.
 boot 3 keyB; need 3 'snapshot host key: Firmware'; need 3 XBOOT-REJECTED
 boot 4 keyRT; need 4 'snapshot host key: Rejected'; need 4 XBOOT-REJECTED
+rustup run stable cargo build --release --features xboot-peer -p boot-uefi --target x86_64-unknown-uefi
+cp target/x86_64-unknown-uefi/release/boot-uefi.efi "$ESP/EFI/BOOT/BOOTX64.EFI"
+boot 5 keyA; need 5 'snapshot host key: Firmware'; need 5 XBOOT-REJECTED
 echo "xboot: PASS (image $want bytes)"
