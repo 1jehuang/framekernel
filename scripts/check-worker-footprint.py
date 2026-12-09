@@ -34,7 +34,7 @@ if trees.keys() != {2, 4}:
 print('phase,roots,frozen_only_data,frozen_only_tables,also_live_noncache,immutable_cache,ambiguous,drop_delta_minus_candidates')
 for i, phase in ((2, 'retained'), (4, 'reaped_retained')):
     roots, data, tables, live, cache, ambiguous, complete = trees[i]
-    if roots < 2 or not tables or not live or not cache or not complete or ambiguous:
+    if roots != 2 or not tables or not live or not cache or complete != 1 or ambiguous:
         sys.exit(f'incomplete or ambiguous tree census: {trees[i]}')
     delta = int(rows[i][1]) - int(rows[i+1][1])
     print(phase, roots, data, tables, live, cache, ambiguous, delta-data-tables, sep=',')
