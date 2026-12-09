@@ -32,14 +32,31 @@ pub fn check_cross_domain_scrub() {
     let addr = first.addr();
     write_frame(&first, 0, &[0xa5; 4096]).unwrap();
     verify(&first, 0xa5);
-    dealloc_frame(first);
+    let (live, freed) = shared_frame_stats();
+    let owner = first.into_shm().unwrap();
+    let snapshot = owner.share().unwrap();
+    owner.release();
+    assert_eq!(shared_frame_stats(), (live + 1, freed));
+    assert_eq!(domain_stats(1).0, before.0.0 + 1);
     set_current_domain(2);
+    let competitor = alloc_frame_charged().unwrap();
+    assert_ne!(competitor.addr(), addr, "allocator recycled a live shared frame");
+    let mut held_bytes = [0u8; 4096];
+    snapshot.read_page(&mut held_bytes);
+    assert!(held_bytes.iter().all(|&b| b == 0xa5));
+    // Release from the other domain: the original owner's charge must fall,
+    // not that of the caller. Keep the competitor live to force exact reuse.
+    snapshot.release();
+    assert_eq!(shared_frame_stats(), (live, freed + 1));
+    assert_eq!(domain_stats(1), before.0);
+    assert_eq!(domain_stats(2).0, before.1.0 + 1);
     let next = alloc_frame_charged().unwrap();
     assert_eq!(next.addr(), addr, "fixture must recycle the same physical frame");
     assert_eq!(domain_stats(1), before.0);
-    assert_eq!(domain_stats(2).0, before.1.0 + 1);
+    assert_eq!(domain_stats(2).0, before.1.0 + 2);
     verify(&next, 0);
     dealloc_frame(next);
+    dealloc_frame(competitor);
     set_current_domain(original);
     assert_eq!((domain_stats(1), domain_stats(2), frame_stats()), before);
     crate::kprintln!("cross-domain same-frame scrub: 4096 bytes and charge refund verified");
