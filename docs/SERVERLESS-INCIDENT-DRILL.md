@@ -44,3 +44,9 @@ Copy this blank table into the drill record. **Not run** means there is no accep
 Use two distinct request IDs in the stale-source drill. For the first, let the storage authority commit the old writer's request **before** the fence, but delay delivery of its reply until afterward. Its earlier commit must remain in the audit history; the late reply is not evidence of a second commit. For the second, pause the request before the authority changes the workspace head. Confirm the fence, then resume that request with the old generation. It must not change the head, even if its expected digest matches again.
 
 For each request record its ID, execution generation, authority-side commit or refusal, and resulting head. Read back the head independently after both requests settle. A client timeout or error is insufficient: if the authority cannot establish whether a write committed before the fence, leave the outcome **unverified** and do not grant replacement writes. These are drill instructions, not results.
+
+### Failed fallback startup: verify that no writer was granted
+
+In the synthetic drill, stop the replacement at its read-only smoke check, after the old generation has been fenced but before the replacement is granted writes. Record the failed attempt ID and the time to refusal. From the independent authorities, check that the old fence still holds, the failed attempt received no write grant or job, and the workspace head and peer workspace are unchanged. A missing guest startup message is not evidence for any of these checks.
+
+If a retry is part of the drill, give it a distinct attempt ID. Verify the selected manifest again and record its smoke check and grant separately. Report the initial refusal even if the retry succeeds; for eventual recovery, measure elapsed time from the original interruption, not from the retry. If the grant history is unavailable, leave writer exclusion unverified rather than recording zero overlap.
