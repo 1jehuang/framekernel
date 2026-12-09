@@ -1,0 +1,25 @@
+import runpy
+import unittest
+from pathlib import Path
+
+accepted = runpy.run_path(str(Path(__file__).with_name('check-thaw-billing.py')))['accepted']
+LOG = b'''BILL busy parent wall_us=150000 usage_us=150000
+BILL parent idle_delta_us=140
+BILL thaw elapsed_us=1000000 ledger_delta_us=500
+BILL busy restored wall_us=150000 usage_us=150000
+BILL parent after reap delta_us=150500
+THAW-BILL-PASS
+'''
+
+
+class Ledger(unittest.TestCase):
+    def test_bounds(self):
+        self.assertTrue(accepted(LOG))
+        for bad in [LOG.replace(b'=150500', b'=150499'), LOG.replace(b'=140', b'=501'),
+                    LOG.replace(b'=1000000', b'=949999'), LOG.split(b'BILL thaw')[0],
+                    LOG + b'THAW-BILL-PASS\n', LOG.replace(b'=150000', b'=-1')]:
+            self.assertFalse(accepted(bad))
+
+
+if __name__ == '__main__':
+    unittest.main()
