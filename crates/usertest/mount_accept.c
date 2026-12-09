@@ -51,6 +51,31 @@ static int exists(const char *p) {
 
 static int pivot(const char *a, const char *b) { return syscall(SYS_pivot_root, a, b); }
 
+/* Caller owns a private mount namespace and a writable current directory. */
+static void pinned_setattr(void) {
+  char base[] = "setattr-XXXXXX";
+  int cwd = open(".", O_RDONLY | O_DIRECTORY);
+  if (cwd < 0 || !mkdtemp(base) || chdir(base)) { CHECK(0, "fixture cwd"); return; }
+  CHECK(mkdir("view", 0700) == 0 && mkdir("source", 0700) == 0, "fixture dirs");
+  CHECK(mount("source", "view", NULL, MS_BIND, NULL) == 0, "fixture bind");
+  int fd = open("view", O_PATH | O_DIRECTORY);
+  CHECK(fd >= 0, "pin original bind");
+  CHECK(mount("tmpfs", "view", "tmpfs", 0, NULL) == 0, "cover original bind");
+  unsigned long long attr[4] = {1, 0, 0, 0}; /* MOUNT_ATTR_RDONLY */
+  CHECK(syscall(SYS_mount_setattr, fd, "", AT_EMPTY_PATH, attr, sizeof attr) == 0,
+        "setattr on covered mount fd");
+  CHECK(put("view/writable", "x") == 0, "covering mount remains writable");
+  CHECK(umount2("view", MNT_DETACH) == 0, "detach covering mount");
+  CHECK(put("view/blocked", "x") == -1 && errno == EROFS, "original mount became ro");
+  CHECK(put("source/writable", "x") == 0, "source remains writable");
+  close(fd);
+  CHECK(syscall(SYS_mount_setattr, fd, "", AT_EMPTY_PATH, attr, sizeof attr) == -1 && errno == EBADF,
+        "closed mount descriptor");
+  CHECK(umount2("view", MNT_DETACH) == 0, "detach original mount");
+  unlink("source/writable"); rmdir("source"); rmdir("view");
+  CHECK(fchdir(cwd) == 0, "restore fixture cwd"); close(cwd); rmdir(base);
+}
+
 static void child(void) {
   /* static + 64 KiB: a real Linux host can inherit dozens of mounts, and the
    * /proc/self/mountinfo checks below must see all of it. */
@@ -73,6 +98,7 @@ static void child(void) {
   CHECK(put("/proc/self/uid_map", m) == -1 && errno == EPERM, "uid_map is write-once");
   CHECK(getuid() == 0 && geteuid() == 0 && getgid() == 0, "root inside the user ns");
   CHECK(mount(NULL, "/", NULL, MS_SLAVE | MS_REC, NULL) == 0, "make / rslave");
+  pinned_setattr();
   CHECK(mount(NULL, "/", NULL, MS_SLAVE | MS_PRIVATE, NULL) == -1 && errno == EINVAL,
         "two propagation types -> EINVAL");
   CHECK(mount("none", "/nonexistent-mnt", "tmpfs", 0, NULL) == -1 && errno == ENOENT,
@@ -101,6 +127,18 @@ static void child(void) {
   put("/workspace/mnt-src/a", "A");
   CHECK(mount("/workspace/mnt-src", "/workspace/mnt-b", NULL, MS_BIND, NULL) == 0, "bind");
   CHECK(get("/workspace/mnt-b/a", buf, sizeof buf) == 1 && buf[0] == 'A', "bind shows source");
+  /* Empty-path mount_setattr selects this mount, not the writable source. */
+  int mountfd = open("/workspace/mnt-b", O_PATH | O_DIRECTORY | O_CLOEXEC);
+  CHECK(mountfd >= 0, "open bind mount as O_PATH");
+  if (mountfd >= 0) {
+    struct mount_attr attr = { .attr_set = MOUNT_ATTR_RDONLY };
+    CHECK(syscall(SYS_mount_setattr, mountfd, "", AT_EMPTY_PATH, &attr, sizeof attr) == 0,
+          "set read-only via pinned bind mount");
+    CHECK(put("/workspace/mnt-b/denied", "x") == -1 && errno == EROFS,
+          "pinned mount attribute rejects destination writes");
+    CHECK(put("/workspace/mnt-src/allowed", "x") == 0, "source mount remains writable");
+    CHECK(close(mountfd) == 0, "close mount fd");
+  }
   /* Linux (fs/namespace.c, mnt_locked flags): in a user ns, a remount must keep
    * nosuid/nodev/noexec that the owning ns locked on the source mount, else
    * EPERM. bwrap and other real tools re-pass them; do the same on EPERM. */
@@ -173,7 +211,11 @@ static void child(void) {
   _exit(fails ? 1 : 0);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--pinned-setattr")) {
+    pinned_setattr();
+    return !!fails;
+  }
   setvbuf(stdout, NULL, _IONBF, 0);
   if (mount("tmpfs", "/workspace", "tmpfs", 0, NULL) == 0) {
     /* Only real (host) root may do this: on the guest it must be EPERM. */
