@@ -6,7 +6,9 @@
 # AP was taken on that AP's own IST2 stack.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LOG="$ROOT/target/qemu-nmi-serial.log"
 mkdir -p "$ROOT/target"
+receipt=$(mktemp -d "$ROOT/target/nmi.XXXXXXXX")
+LOG="$receipt/serial.log"
+echo "NMI serial evidence: $LOG"
 SMP=2 FEATURES=nmi-user-test "$ROOT/scripts/run-qemu.sh" | tee "$LOG"
 python3 "$ROOT/scripts/check-nmi-receipt.py" "$LOG"
