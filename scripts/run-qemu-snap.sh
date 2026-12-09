@@ -14,7 +14,7 @@ rc=0
 echo "--- snap table ---"
 SAMPLES="$SNAP_SAMPLES" python3 "$ROOT/scripts/snap-table.py" "$LOG"
 read -ra sizes <<<"$SNAP_SIZES"
-python3 "$ROOT/scripts/check-snap-samples.py" "$LOG" "$SNAP_SAMPLES" "${sizes[@]}" || rc=1
+python3 "$ROOT/scripts/check-snap-samples.py" "$LOG" "$SNAP_SAMPLES" "${sizes[@]}" --rss-mb "$SNAP_RSS_MB" || rc=1
 for s in $SNAP_SIZES; do
   grep -q "scripted acceptance 70-snap-${s}m passed" "$LOG" || { echo "[snap-qemu] FAIL: 70-snap-${s}m not passed"; rc=1; }
 done
