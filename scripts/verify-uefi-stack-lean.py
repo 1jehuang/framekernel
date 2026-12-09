@@ -36,7 +36,17 @@ with tempfile.TemporaryDirectory() as d:
         lea = text[offset-back:offset-back+7]
         need(len(lea) == 7 and lea[:3] == bytes([0x48, 0x8d, reg]), 'unexpected LEA')
         targets.append(pc-back+7 + int.from_bytes(lea[3:], 'little', signed=True))
-    top, entry, _arg = targets
+    top, entry, arg = targets
+    # The parked BootInfo begins at an aligned static address. Check the
+    # first word, not its type, full extent, initialization, or contents.
+    def valid_arg(addr):
+        data = port['section_of'](secs, addr, 8)
+        return (addr % 8 == 0 and data is not None and 'CODE' not in data[3]
+                and 'READONLY' not in data[3]
+                and (addr + 8 <= top - size - port['PAGE'] or addr >= top))
+    need(valid_arg(arg), 'boot argument not aligned writable data outside BSP stack and guard')
+    for bad in (entry, arg + 1, top - 8, top - size - port['PAGE']):
+        need(not valid_arg(bad), 'accepted misplaced boot argument')
     fn = port['section_of'](secs, entry)
     need(top == checked_top and fn and 'CODE' in fn[3], 'LEA target mismatch')
     code = list(text[offset:offset+9])
@@ -60,4 +70,4 @@ theorem linked : UefiStack.contract {code} {pc} {top} {entry} {size} :=
                                  ('stack alignment', verify(code, top-1), 'is false')]:
         need(result.returncode and reason.lower() in result.stdout.lower(),
              f'mutant {name} not rejected as expected: {result.stdout}')
-    print(f'UEFI stack Lean PASS: switch {pc:#x}, top {top:#x}, entry {entry:#x}, 2 mutants rejected')
+    print(f'UEFI stack Lean PASS: switch {pc:#x}, top {top:#x}, entry {entry:#x}, argument {arg:#x}, 2 Lean mutants and 4 argument controls rejected')
