@@ -42,6 +42,9 @@ def sysMayCharge : Sys → List HalCost
   | .munmap => [.Cr3Switch, .Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull, .PageZeroed, .PtPageAlloc, .FrameAlloc, .HeapAlloc]
   | .mprotect => [.Cr3Switch, .Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull, .PageZeroed, .PtPageAlloc, .FrameAlloc, .HeapAlloc]
 
+/-- Direct textual `alloc_table` calls in the Rust munmap handler. -/
+def munmapDirectTableSites : Nat := 0
+
 def USER_MIN : Nat := 65536
 def USER_MAX : Nat := 140737488351232
 

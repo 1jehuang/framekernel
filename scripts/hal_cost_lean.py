@@ -181,4 +181,13 @@ def generate(sd_hal_src, hal_dir, kernel_dir=None):
                 raise Fail(f"{fn} not found in {kernel_dir}")
             ks = costs_of(g, fn)
             lines.append(f"  | .{k} => [{', '.join('.' + c for c in kinds if c in ks)}]")
+        # The may-set loses multiplicity and cannot distinguish a newly added
+        # direct allocation from an already reachable transitive charge.
+        abi = open(os.path.join(kernel_dir, "linux_abi.rs")).read()
+        handlers = [body for name, body in bodies(abi) if name == "sys_munmap"]
+        if len(handlers) != 1:
+            raise Fail("expected one sys_munmap implementation in linux_abi.rs")
+        sites = len(re.findall(r"\balloc_table\s*\(", handlers[0]))
+        lines += ["", "/-- Direct textual `alloc_table` calls in the Rust munmap handler. -/",
+                  f"def munmapDirectTableSites : Nat := {sites}"]
     return "\n".join(lines) + "\n"

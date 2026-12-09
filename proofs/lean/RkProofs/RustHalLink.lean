@@ -107,4 +107,7 @@ theorem mmap_excess (n : Nat) :
       [.Cr3Switch, .HeapAlloc] := by
   simp only [linuxMay, linuxRunP, progCalls]; decide
 
+/-- Direct named calls only; transitive costs remain in `sysMayCharge`. -/
+theorem munmap_no_direct_table_sites : munmapDirectTableSites = 0 := by decide
+
 end FormLang.RustHalLink
