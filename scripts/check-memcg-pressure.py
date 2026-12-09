@@ -15,27 +15,39 @@ WEIGHTS = ('[memcg-weight] peer retained 800 at all three pressure samples',
 # These userspace checks run sequentially after reap, not during pressure.
 POST_REAP = ('MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact',
              'MEMCG-PEER-READBACK 1024 pages charged, validated and released')
-PEER_CURRENT = re.compile(r'MEMCG-PEER-CURRENT before=\d+ peak=\d+ after=\d+', re.ASCII)
+PEER_CURRENT = re.compile(r'MEMCG-PEER-CURRENT before=([0-9]{1,19}) peak=([0-9]{1,19}) after=([0-9]{1,19})')
 
 
 def check(lines, require_weights=False, require_post_reap=False):
     receipts = 0
+    measured = False
     step = last = phase = 0
     ids = None
     weights = []
     for line in lines:
         line = line.rstrip('\r\n')
         if require_post_reap and ('MEMCG-LAUNCH' in line or 'MEMCG-PEER' in line):
+            if line.startswith('MEMCG-PEER-CURRENT'):
+                m = PEER_CURRENT.fullmatch(line)
+                if measured or receipts != 1 or not m:
+                    return False
+                before, peak, after = map(int, m.groups())
+                # Mirror the guest: page tables may survive munmap, so after
+                # need not equal before. Both deltas must cover the 4 MiB map.
+                if (peak >= 1 << 63 or min(before, after) < 4096 or
+                        peak - max(before, after) < 4 * 1024 * 1024):
+                    return False
+                measured = True
+                continue
             if receipts < len(POST_REAP) and line == POST_REAP[receipts]:
-                if phase != 2:
+                if phase != 2 or (receipts == 1 and not measured):
                     return False
                 receipts += 1
                 continue
             # Leave the reap and weight checks to their existing handlers. All
             # other guest outcomes (including FAIL and UNLIMITED) contradict
             # this quota run, even if followed by a valid-looking receipt.
-            if ('MEMCG-LAUNCH-KILLED' not in line and line != WEIGHTS[2]
-                    and not PEER_CURRENT.fullmatch(line)):
+            if 'MEMCG-LAUNCH-KILLED' not in line and line != WEIGHTS[2]:
                 return False
         if '[memcg-pressure]' in line:
             match = SAMPLE.fullmatch(line)

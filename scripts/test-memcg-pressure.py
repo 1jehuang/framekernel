@@ -39,9 +39,10 @@ class PressureEvidence(unittest.TestCase):
     def test_post_reap_receipts(self):
         parent = 'MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact'
         peer = 'MEMCG-PEER-READBACK 1024 pages charged, validated and released'
-        seq = self.rows[:-1] + [parent, peer, self.rows[-1]]
+        current = 'MEMCG-PEER-CURRENT before=4096 peak=4202496 after=8192'
+        seq = self.rows[:-1] + [parent, current, peer, self.rows[-1]]
         self.assertTrue(check(seq, require_post_reap=True))
-        for receipt in (parent, peer):
+        for receipt in (parent, current, peer):
             i = seq.index(receipt)
             rest = seq[:i] + seq[i+1:]
             for replacement in ([], [receipt, receipt], [receipt.split()[0]], [receipt + ' extra']):
@@ -50,6 +51,11 @@ class PressureEvidence(unittest.TestCase):
             for j in range(len(rest) + 1):
                 if j != i:
                     self.assertFalse(check(rest[:j] + [receipt] + rest[j:], require_post_reap=True))
+        for bad_current in (current.replace('4202496', '4202495'),
+                            current.replace('before=4096', 'before=8193'),
+                            current.replace('4202496', '9223372036854775808')):
+            self.assertFalse(check([bad_current if r == current else r for r in seq],
+                                   require_post_reap=True))
         for bad in ('MEMCG-LAUNCH-FAIL', 'MEMCG-LAUNCH-UNLIMITED no quota: child status 0',
                     'MEMCG-LAUNCH-REUS', 'MEMCG-PEER-READBACK 1023 pages', peer):
             self.assertFalse(check(seq + [bad], require_post_reap=True))
