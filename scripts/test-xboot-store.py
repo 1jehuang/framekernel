@@ -176,6 +176,34 @@ class Publication(unittest.TestCase):
         store.restore_file(self.root, 'ws', dest)
         self.assertEqual(dest.read_bytes(), b'new')
 
+    def test_short_second_chunk_never_publishes_or_restores_partial_bytes(self):
+        payload = b'x' * store.CHUNK_SIZE + b'tail'
+        objects = self.root / 'objects'
+        dest = self.root.parent / 'receiver.img'
+        dest.write_bytes(b'previous receiver')
+        make_temp = tempfile.NamedTemporaryFile
+
+        def short_second_chunk(**kwargs):
+            f = make_temp(**kwargs)
+            write = f.write
+            f.write = lambda data: write(data[:-1] if data == b'tail' else data)
+            return f
+
+        before = set(objects.iterdir())
+        with patch.object(tempfile, 'NamedTemporaryFile', short_second_chunk):
+            with self.assertRaisesRegex(OSError, 'short snapshot write'):
+                store.publish(self.root, 'ws', payload, self.old)
+        self.assertEqual(set(objects.iterdir()), before)
+        self.assertEqual(store.current(self.root / 'heads/ws'), self.old)
+        digest = store.publish(self.root, 'ws', payload, self.old)
+        with patch.object(tempfile, 'NamedTemporaryFile', short_second_chunk):
+            with self.assertRaisesRegex(OSError, 'short snapshot write'):
+                store.restore_digest(self.root, digest, dest)
+        self.assertEqual(dest.read_bytes(), b'previous receiver')
+        self.assertEqual(list(dest.parent.glob('.stage-*')), [])
+        store.restore_digest(self.root, digest, dest)
+        self.assertEqual(dest.read_bytes(), payload)
+
     def test_short_head_write_preserves_previous_head(self):
         make_temp = tempfile.NamedTemporaryFile
 
