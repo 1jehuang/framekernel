@@ -716,6 +716,41 @@ mod tests {
     }
 
     #[test]
+    fn covered_mount_fd_changes_original_and_rejects_detached_pin() {
+        let mut p = ProcessContext::new(10, CowVfs::new(1 << 20).unshare_mounts(false));
+        for name in ["src", "view"] {
+            p.vfs.mkdir("/tmp", name).unwrap();
+        }
+        let view = "/tmp/view";
+        p.bind_paths("/tmp/src", view, false).unwrap();
+        let fd = p.open_path(view, O_PATH | O_DIRECTORY_FLAG).unwrap() as i64;
+        let backing = p.vfs.with_mounts(|t| t.mount_fs("tmpfs", view, 0)).unwrap();
+        p.vfs.mkdir_backing(&backing).unwrap();
+        let apply = |p: &mut ProcessContext| {
+            p.apply_mount_attrs(fd, String::new(), AT_EMPTY_PATH, MOUNT_ATTR_RDONLY, 0, 0)
+        };
+        apply(&mut p).unwrap();
+        p.vfs.write_file(view, "writable", b"x").unwrap();
+        p.vfs
+            .with_mounts(|t| t.umount(view, mounts::MNT_DETACH))
+            .unwrap();
+        assert_eq!(
+            p.vfs
+                .write_file(view, "blocked", b"x")
+                .unwrap_err()
+                .to_errno(),
+            crate::vfs::VfsError::ReadOnly.to_errno()
+        );
+        p.vfs.write_file("/tmp/src", "writable", b"x").unwrap();
+        p.vfs
+            .with_mounts(|t| t.umount(view, mounts::MNT_DETACH))
+            .unwrap();
+        p.bind_paths("/tmp/src", view, false).unwrap();
+        assert_eq!(apply(&mut p), Err(-ENOENT));
+        p.vfs.write_file(view, "replacement", b"x").unwrap();
+    }
+
+    #[test]
     fn mount_attr_bits_map_to_ms_flags() {
         assert_eq!(attr_to_ms(MOUNT_ATTR_RDONLY), mounts::MS_RDONLY);
         assert_eq!(
