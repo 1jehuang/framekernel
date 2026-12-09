@@ -18,6 +18,9 @@ static long long ns(void) {
     if (clock_gettime(CLOCK_MONOTONIC, &t)) return -1;
     return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
+#ifdef WORKER_PEER
+#include "quota_peer_worker.h"
+#else
 static int reads(void) {
     struct statfs s;
     CHECK(statfs("/tmp", &s) == 0 && s.f_bavail > 0);
@@ -40,6 +43,7 @@ static int reads(void) {
     printf("PEER-END pid=%d free_blocks=%lu failures=%d\n", getpid(), (unsigned long)s.f_bavail, failures);
     return failures != 0;
 }
+#endif
 static int thaw(int sc, int id, const char *phase) {
     printf("PEER-BEGIN phase=%s\n", phase);
     int pid = ioctl(sc, 0x524b0002UL, id), status;
@@ -57,7 +61,11 @@ int main(void) {
     struct statfs s;
     CHECK(statfs("/tmp", &s) == 0 && s.f_bavail == s.f_blocks && s.f_bsize == BLOCK);
     off_t limit = s.f_blocks * BLOCK;
+#ifdef WORKER_PEER
+    CHECK(limit > 0 && limit <= 4LL * 1024 * 1024 * 1024); /* sparse delta charge */
+#else
     CHECK(limit > 0 && limit <= 32 * 1024 * 1024);
+#endif
     int fd = open("/tmp/quota-fill", O_CREAT | O_EXCL | O_WRONLY, 0600);
     CHECK(fd >= 0 && ftruncate(fd, limit) == 0);
     for (int edge = 0; edge < 2; ++edge) {

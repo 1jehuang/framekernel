@@ -10,3 +10,14 @@ The parent freezes once, thaws an isolated reader and reaps it. It then fills it
 | Held quota | 32 | 131,072 | 0 | 32 | 2,918 ns | 4,490 ns |
 
 Replay the checked guest records with `python3 scripts/report-quota-peer.py docs/evidence/quota-peer-qemu.txt`. EFI SHA-256: `884f92e027ea2cb19b50f010cd1cdb50bc3167bbfab29d1fefb249699bd00b53`. These two ordered batches measure guest `pread` on a staged file with byte validation outside the timer. This is overlap with a held quota, not sustained competing I/O, a Jcode tool RPC, a cancellation test, a Nitro benchmark, or production SLO evidence.
+
+### Actual Jcode worker request (separate local experiment)
+
+Set `PEER_WORKER_BIN=target/hook-final-70b38ad08/jcode` and `PEER_EFI` to the EFI identified above, then run `scripts/run-qemu-quota-peer.sh`. Worker mode uses 8 GiB guest RAM and the unchanged prebuilt worker `d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797`. Each thaw launches a fresh `jcode server exec-worker`, issues 32 sequential `read` calls against the same staged file, and checks the complete result frame, including ID, exact numbered file contents and null error. Timing spans request formatting/write through receipt of the result line. The first request includes worker initialization. Parent PID 120 held a 4 GiB logical disk-delta charge (sparse truncate, not RAM or I/O load), with zero free blocks and ENOSPC before and after the pressure batch. Each reader started with 1,048,576 free blocks.
+
+| Guest boot | Validated calls (isolated / held) | Isolated median | Held median |
+|---|---:|---:|---:|
+| First completed guest | 32 / 32 | 0.181 ms | 4.364 ms |
+| Repeat | 32 / 32 | 0.134 ms | 0.148 ms |
+
+Replay both transcripts with `for f in docs/evidence/worker-quota-peer*txt; do python3 scripts/report-worker-peer.py "$f"; done`. The first guest transcript was replayed after boot as the reporter was still being installed. The repeat passed the runner including replay. One earlier 1 GiB boot could not mount the large rootfs, and a 4 GiB boot could not reserve the contiguous kernel heap. Neither produced a worker sample. These fixed-order local observations demonstrate completed RPCs under a held quota, not a latency bound, sustained contention, cancellation, Nitro isolation, or p99 acceptance.
