@@ -59,6 +59,7 @@ scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine 
 [[ $rc == 33 ]] || { tail -40 "$D/serial.log"; exit 1; }
 if [[ $program == snap_host_worker ]]; then
   wait "$client" || { cat "$D/host.log"; exit 1; }
+  python3 scripts/live-worker-host.py --check "$D/host.log" "$D/serial.log"
   cat "$D/host.log"
 fi
 if [[ $fixture == rebind_worker_thaw ]]; then

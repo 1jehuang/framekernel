@@ -1,5 +1,6 @@
 """One test exchange. Private Unix socket identifies the local harness, not a tenant."""
 import json
+import re
 import secrets
 import socket
 import struct
@@ -22,7 +23,20 @@ def exchange(stream):
     print('host verified restored worker RPC ids:', *ids, flush=True)
 
 
-if __name__ == '__main__':
+def check_logs(host, serial):
+    match = re.fullmatch(r'host verified restored worker RPC ids: (\d+ \d+ \d+ \d+)\n', host)
+    if not match:
+        raise ValueError('missing host receipt')
+    rows = [r for r in serial.splitlines() if r.startswith(('REBIND-', 'LIVE-'))]
+    first = re.fullmatch(r'LIVE-RPC controller=([1-9]\d*) id=1 ok', rows[0]) if rows else None
+    if not first or rows[1:] != ['REBIND-REAP', 'REBIND-REFUSED-PIPES-INTACT', *(
+        f'LIVE-RPC controller={first[1]} id={i} ok' for i in match[1].split()), 'REBIND-PASS']:
+        raise ValueError('guest lifecycle does not match independent host receipt')
+
+
+if __name__ == '__main__' and sys.argv[1] == '--check':
+    check_logs(Path(sys.argv[2]).read_text(), Path(sys.argv[3]).read_text(errors='replace'))
+elif __name__ == '__main__':
     path = Path(sys.argv[1])
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(path))

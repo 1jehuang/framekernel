@@ -50,3 +50,21 @@ LIVE_TRANSPORT=rebind PEER_WORKER_BIN=/path/to/jcode scripts/run-qemu-live-worke
 | `ef7f5eddb31d1c38682155e50c26383df6ce1e1d38940645c3187b21c70e202d` | Plain THAW serial |
 
 **Two-vCPU replay:** `LIVE_SMP=2 LIVE_TRANSPORT=rebind PEER_WORKER_BIN=/path/to/jcode scripts/run-qemu-live-worker-revision.sh f0aec85` also passed, using the tracked source and newly built EFI. Serial SHA-256: `a5723a13501cfd78bc9881b9a5f87b1f208a9672bc5e2805e23e83fa504c0292`. The client was outside the restored tree but inside the same guest and scheduler root. This is not a network reconnection, cross-root grant, or hardware recovery test.
+
+## Private host client after same-root rebind
+
+Local KVM passed at `ae2c405ed4242d30979630c33477069fc0160a0a` on one and two vCPUs. The original guest supervisor sent the initial request, killed and reaped the original worker, checked rejected delegations, then used the owner-only rebind ioctl. Only afterward did it connect to the fixed guest endpoint and signal readiness. The host sampled four independent random positive RPC IDs (about 124 bits combined). The supervisor issued four fixed `read /workspace/peer.txt` requests over the new pipes and forwarded the worker's raw reply lines. The host validated each complete result, not just the nonce or a console success marker. Combining the first run's host receipt with the second run's serial transcript failed the lifecycle check.
+
+| vCPUs | Verified host challenge IDs | Host receipt SHA-256 | Serial SHA-256 |
+|---|---|---|---|
+| 1 | `1322554039 2061994957 838188443 590007720` | `1a81da31d6f2f569718af0d85bc0dee6902d00e70d79b585f0aa3cd5ced6263a` | `edeeeb716825691e57ffe36098ecf926dbaff4ef1bd92ee8f35a842bdbbb0ac6` |
+| 2 | `894013956 1631058545 1459796746 921339144` | `7689239b27fe74261f9cc4c030b62306e9cfadc9133382fbddd7301d85c038af` | `07cf98460004a54eac9d0dfb4e2cefce196a558ac23a923d2906c12cdf5368cf` |
+
+The prebuilt worker SHA-256 was `d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797`, and EFI SHA-256 was `46ad16515e81e575a51ea0332346f35b88578117b988b99f535c2840a287cc65`. Replay from a checkout with KVM, OVMF and QEMU:
+
+```sh
+python3 scripts/test-live-worker-host.py
+LIVE_SMP=2 LIVE_TRANSPORT=host PEER_WORKER_BIN=/path/to/jcode scripts/run-qemu-live-worker-revision.sh HEAD
+```
+
+**Trust boundary:** QEMU connects to a Unix socket in a per-run mode-0700 host directory. Restricted slirp has one guestfwd rule; the opt-in EFI grants only TCP `10.0.2.100:18081` to the fixture. There is no host TCP listener, management command protocol, guest credential or public bind. Other transport modes still disable networking. The nonce rejects stale responses; it is not a credential or cryptographic proof of worker identity. The host trusts its QEMU process and the guest relay. Snapshot authority belongs to the guest supervisor, not the host client. This does not authenticate a remote control plane, restore a network connection, establish cross-root authority, or verify Nitro hardware.
