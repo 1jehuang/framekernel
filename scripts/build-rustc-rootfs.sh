@@ -421,6 +421,9 @@ if [[ -n "${CLANG_PROBE:-}" ]]; then
 fi
 
 jcode_launcher=(/bin/workload-init)
+if [[ ${JCODE_SMOKE_LATE_SEED:-0} == 1 ]]; then
+  jcode_launcher+=(/bin/env JCODE_SMOKE_LATE_SEED=1)
+fi
 # Host environment does not cross the guest boot. Historical workers do not
 # kill hook groups, so keep the unchanged strict fixture opt-in.
 if [[ ${JCODE_SMOKE_DESCENDANTS:-0} == 1 ]]; then

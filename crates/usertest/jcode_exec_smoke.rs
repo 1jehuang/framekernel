@@ -30,6 +30,18 @@ fn main() {
     let ver = String::from_utf8_lossy(&ver.stdout).trim().to_string();
     assert!(ver.starts_with("jcode"), "unexpected version output: {ver}");
 
+    // Seed immutable inputs before launching the worker, not through a
+    // concurrent producer with a separate file description or VFS view.
+    let seed_batch = || {
+        for i in 0..BATCH {
+            let path = format!("{dir}/read-batch-{i:02}");
+            let marker = format!("batch-content-{i:02}-end");
+            std::fs::write(&path, &marker).expect("seed batch fixture");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), marker);
+        }
+    };
+    let late_seed = std::env::var_os("JCODE_SMOKE_LATE_SEED").is_some();
+    if !late_seed { seed_batch(); }
     let mut child = Command::new(bin)
         .args(["server", "exec-worker"])
         .env("JCODE_NO_TELEMETRY", "1")
@@ -104,16 +116,21 @@ fn main() {
         "{{\"mode\":\"grep\",\"path\":\"{}\",\"query\":\"framekernel-worker-marker\"}}", esc(dir)
     ));
     assert!(out.contains("patched.txt"), "search did not find the patched file: {out}");
-    // Queue both calls before reading either reply. Each result must carry
-    // its own ID and file contents, independent of completion order.
-    let pending = [(id + 1, file, "hello kernel"),
-                   (id + 2, format!("{dir}/patched.txt"), "framekernel-worker-marker")];
+    // Submit a complete 16-call batch before consuming replies. Every path
+    // and payload is distinct, so matching IDs alone is not sufficient.
+    const BATCH: usize = 16;
+    if late_seed { seed_batch(); }
+    let pending: Vec<_> = (0..BATCH).map(|i| {
+        let path = format!("{dir}/read-batch-{i:02}");
+        let marker = format!("batch-content-{i:02}-end");
+        (id + 1 + i, path, marker)
+    }).collect();
     for (rid, path, _) in &pending {
         writeln!(tx, "{{\"type\":\"call\",\"id\":{rid},\"name\":\"read\",\"input\":{{\"file_path\":\"{}\"}},\"session_id\":\"smoke\",\"message_id\":\"m\",\"tool_call_id\":\"t{rid}\",\"working_dir\":\"{}\"}}", esc(path), esc(dir)).unwrap();
     }
     tx.flush().unwrap();
-    let mut seen = [false; 2];
-    while seen != [true; 2] {
+    let mut seen = [false; BATCH];
+    while seen != [true; BATCH] {
         let mut line = String::new();
         assert!(rx.read_line(&mut line).unwrap() > 0, "EOF with outstanding reads");
         for (i, (rid, _, marker)) in pending.iter().enumerate() {
@@ -124,7 +141,7 @@ fn main() {
             }
         }
     }
-    println!("jcode exec-worker: two outstanding reads matched their request IDs");
+    println!("jcode exec-worker: 16 outstanding reads matched their request IDs");
     // Opt-in until the real worker provides process-tree cancellation.
     let check_tree = std::env::var("JCODE_SMOKE_DESCENDANTS").as_deref() == Ok("1");
     for descendant in [false, true] {
@@ -132,7 +149,7 @@ fn main() {
         // Cancel has no acknowledgement. Observe both the shell and its child alive.
         // Bound the child lifetime even if cancellation only kills the shell.
         // Follow up on the same worker, so EOF/restart cannot masquerade as cancel.
-        let cancel = id + 3 + if descendant { 2 } else { 0 };
+        let cancel = id + BATCH + 1 + if descendant { 2 } else { 0 };
         let follow = cancel + 1;
         let ready = std::path::Path::new(dir).join(".cancel-pid");
         match std::fs::remove_file(&ready) {
