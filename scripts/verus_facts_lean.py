@@ -375,14 +375,18 @@ def generate_snapshot(kernel_dir, repo_root):
     # live thaw: the real RK_SNAP_THAW syscall (gate + clock).
     ls = _strip_comments(k("linux_abi/tasks/live_snapshot.rs"))
     tb = _fn_body(ls, "thaw")
-    if not re.search(r"let snaps = SNAPSHOTS\.lock\(\);\s*let snap = match resolve\(&snaps, id, cur\.pid\) \{\s*"
-                     r"Ok\(s\) => s,\s*Err\(e\) => return SyscallAction::Return\(e\),\s*\};", tb):
-        raise Fail("live_snapshot::thaw must propagate resolve's error for the current pid")
-    if not re.fullmatch(r"let snap = snaps\.get\(&id\)\.ok_or\(-ENOENT\)\?;\s*"
-                        r"let cur_epoch = SCOPE\.lock\(\)\.epoch;\s*"
-                        r"if !crate::snap_scope::may_resolve\(snap\.owner, snap\.epoch, caller, cur_epoch\) \{\s*"
+    # Match the live syscall prefix, not an unrelated resolver call later in thaw.
+    if not re.match(r"let t0 = now_ns\(\);\s*let mut g = cur_proc\(\)\.lock\(\);\s*"
+                    r"let mut s = SCHED\.lock\(\);\s*let Some\(cur\) = g\.as_mut\(\) else \{\s*"
+                    r"return SyscallAction::Return\(-ENOSYS\);\s*\};\s*ensure_session\(cur, &mut s\);\s*"
+                    r'let store = s\.life\.snapshots\.clone\(\)\.expect\("adopted session"\);\s*'
+                    r"let snaps = store\.snapshots\.lock\(\);\s*let snap = match snaps\.resolve\(id, cur\.pid\) \{\s*"
+                    r"Ok\(s\) => s,\s*Err\(e\) => return SyscallAction::Return\(e\),\s*\};", tb):
+        raise Fail("live_snapshot::thaw must resolve in the current session for the current pid and propagate errors")
+    if not re.fullmatch(r"let snap = self\.entries\.get\(&id\)\.ok_or\(-ENOENT\)\?;\s*"
+                        r"if !crate::snap_scope::may_resolve\(snap\.owner, snap\.epoch, caller, self\.scope\.epoch\) \{\s*"
                         r"return Err\(-EPERM\);\s*\}\s*Ok\(snap\)", _fn_body(ls, "resolve")):
-        raise Fail("live_snapshot::resolve must check owner and session of the looked-up snapshot")
+        raise Fail("live_snapshot::resolve must check the entry owner and epoch against the same store")
     args = {"owner": "owner", "caller": "caller", "epoch": "epoch", "cur_epoch": "current"}
     L.append("/-- Live resolver's production authorization predicate. -/")
     L.append("def liveMayResolve (owner caller : Nat) (epoch current : UInt64) : Bool :=\n  "
