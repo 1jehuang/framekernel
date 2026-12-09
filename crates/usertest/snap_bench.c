@@ -228,10 +228,13 @@ static int first_command(void) {
 
 /* S (and its child W) hold workspace fds and RSS, then block on ctl[0]. */
 static pid_t spawn_tree(long rss_mb) {
+    int ready[2];
+    if (pipe(ready) != 0) die("RSS ready pipe");
     if (pipe(ctl) != 0) die("pipe");
     pid_t s = fork();
     if (s < 0) die("fork");
     if (s == 0) {
+        close(ready[0]);
         close(ctl[1]);
         char p[512];
         for (int i = 0; i < 16; i++) {
@@ -241,19 +244,31 @@ static pid_t spawn_tree(long rss_mb) {
         pid_t w = fork();
         if (w == 0) {
             size_t n = (size_t)rss_mb << 20;
-            char *m = n ? mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : 0;
+            volatile char *m = n ? mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : 0;
             if (n && m == MAP_FAILED) _exit(4);
             for (size_t i = 0; i < n; i += 4096) m[i] = (char)(i >> 12 | 1);
+            if (write(ready[1], "R", 1) != 1) _exit(4);
+            close(ready[1]);
             char c;
             while (read(ctl[0], &c, 1) > 0) {}
             _exit(0);
         }
+        close(ready[1]);
         char c;
         while (read(ctl[0], &c, 1) > 0) {}
         int st;
         _exit(w > 0 && waitpid(w, &st, 0) == w && WIFEXITED(st) && !WEXITSTATUS(st) ? 0 : 5);
     }
     close(ctl[0]);
+    close(ready[1]);
+    char ack;
+    ssize_t got;
+    do { got = read(ready[0], &ack, 1); } while (got < 0 && errno == EINTR);
+    close(ready[0]);
+    if (got != 1 || ack != 'R') {
+        fprintf(stderr, "snap_bench: worker did not acknowledge RSS setup\n");
+        exit(2);
+    }
     return s;
 }
 
@@ -279,7 +294,6 @@ static int rk_mode(long size_mb, long rss_mb, int samples, const char *tag) {
     int sc = open("/proc/rk/snapshot", O_RDONLY);
     if (sc < 0) die("/proc/rk/snapshot");
     pid_t s = spawn_tree(rss_mb);
-    usleep(50000); /* let W touch its RSS before the first freeze */
     printf("[%s] snap_%ldm ready git=%d rss_mb=%ld samples=%d\n", tag, size_mb, have_git, rss_mb, samples);
     fflush(stdout);
     for (int i = 0; i <= samples; i++) { /* sample 0 is warm-up, not emitted */
@@ -335,7 +349,6 @@ static int rk_mode(long size_mb, long rss_mb, int samples, const char *tag) {
 
 static int hold_mode(long size_mb, long rss_mb, const char *tag, const char *trigger) {
     pid_t s = spawn_tree(rss_mb);
-    usleep(50000);
     printf("[%s] snap_%ldm ready git=%d rss_mb=%ld\n", tag, size_mb, have_git, rss_mb);
     fflush(stdout);
     if (strcmp(trigger, "-") == 0) {
