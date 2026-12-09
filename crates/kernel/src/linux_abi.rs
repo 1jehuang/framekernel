@@ -699,7 +699,7 @@ impl LocalSocket {
 struct FileOff(Arc<FilePos>);
 
 struct FilePos {
-    /// Serializes current-position writes across dup/fork, after staging user bytes.
+    /// Serializes current-position reads, writes and seeks across dup/fork.
     write_lock: SpinLock<()>,
     off: core::sync::atomic::AtomicUsize,
     append: core::sync::atomic::AtomicBool,
@@ -2610,6 +2610,30 @@ impl ProcessContext {
         read_cstr_chunked(ptr, |at, buf| self.copy_in(at, buf))
     }
 
+    /// One current-position transaction, including the fallible copy. Lock order
+    /// is OFD -> VFS/MM, as for current-position writes and SEEK_END. The
+    /// OFD guard does not disable interrupts (HAL SpinLock), and contenders
+    /// service shootdowns. No VFS guard or usercopy pin spans fault resolution:
+    /// file_data returns an owned immutable payload and copy_out drops its
+    /// pin before demand-fault handling. This path serves memory-backed files.
+    fn read_current_file(
+        &self,
+        path: &str,
+        offset: &FileOff,
+        count: usize,
+        copy: impl FnOnce(&FileData, usize, usize) -> Result<(), i64>,
+    ) -> Result<usize, i64> {
+        let _position = offset.0.write_lock.lock();
+        let data = self.file_data("/", path).map_err(|e| e.to_errno())?;
+        let start = offset.get();
+        let n = data.len().saturating_sub(start).min(count).min(64 * 1024);
+        if n != 0 {
+            copy(&data, start, n)?;
+            offset.set(start + n);
+        }
+        Ok(n)
+    }
+
     fn sys_read(&mut self, fd: u64, buf_ptr: u64, count: u64) -> i64 {
         if matches!(self.fd_entry(fd as usize), Some(FdEntry::Path(_))) {
             return -EBADF;
@@ -2618,26 +2642,11 @@ impl ProcessContext {
         // payload directly; do not allocate a bounce buffer or consume the fd
         // offset if copying to user memory fails.
         if let Some(Some(FdEntry::File { path, offset, .. })) = self.fds.get(fd as usize) {
-            let data = match self.file_data("/", path) {
-                Ok(data) => data,
-                Err(e) => return e.to_errno(),
-            };
-            let start = offset.get();
-            let n = data
-                .len()
-                .saturating_sub(start)
-                .min(count as usize)
-                .min(64 * 1024);
-            if n == 0 {
-                return 0;
-            }
-            if let Err(e) = self.copy_out_file(buf_ptr, &data, start, n) {
-                return e;
-            }
-            if let Some(Some(FdEntry::File { offset, .. })) = self.fds.get(fd as usize) {
-                offset.set(start + n);
-            }
-            return n as i64;
+            return self
+                .read_current_file(path, offset, count as usize, |data, start, n| {
+                    self.copy_out_file(buf_ptr, data, start, n)
+                })
+                .map_or_else(|e| e, |n| n as i64);
         }
         let len = (count as usize).min(4096);
         if let Some(Some(FdEntry::PipeRead(pipe))) = self.fds.get(fd as usize) {
@@ -10657,6 +10666,42 @@ mod tests {
             p.vfs.read_file("/", "/workspace/out").unwrap().len(),
             70_000
         );
+    }
+
+    #[test]
+    fn shared_user_read_serializes_copy_with_fork_write_and_seek() {
+        let mut p = ProcessContext::new(10, CowVfs::new(16384));
+        let fd = p.open_path("/tmp/mixed", O_CREAT | 2).unwrap();
+        let dup = p.sys_dup(fd) as usize;
+        p.write_fd(fd, b"abc").unwrap();
+        p.sys_lseek(fd, 0, 0);
+        let mut peer = ProcessContext::new(11, p.vfs.share());
+        peer.inherit_fds(&p, false).unwrap();
+        let FdEntry::File { path, offset, .. } = p.fd_entry(dup).unwrap() else {
+            panic!("expected file")
+        };
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                gate.wait();
+                assert_eq!(peer.write_fd(fd, b"X"), Ok(1));
+                assert_eq!(peer.sys_lseek(fd, 1, 1), 3);
+            });
+            assert_eq!(
+                p.read_current_file(path, offset, 1, |data, at, n| {
+                    // The producer cannot publish a write or seek in the window
+                    // between data selection and offset commit, even via fork.
+                    let locked = offset.0.write_lock.try_lock().is_none();
+                    gate.wait();
+                    assert!(locked);
+                    assert_eq!(&data.chunk(at)[..n], b"a");
+                    Ok(())
+                }),
+                Ok(1)
+            );
+        });
+        assert_eq!(p.sys_lseek(dup, 0, 1), 3);
+        assert_eq!(p.vfs.read_file("/", "/tmp/mixed").unwrap().to_vec(), b"aXc");
     }
 
     #[test]
