@@ -1922,6 +1922,32 @@ mod tests {
         assert!(write_frame(&frame, PAGE_SIZE as usize, &[1]).is_err());
     }
 
+    /// The hosted global registry has no PFN span. An issued frame from a
+    /// local allocator must be returned unchanged on failed mandatory
+    /// admission so the fault path can undo exactly the original charge.
+    #[test]
+    #[cfg(not(any(target_os = "uefi", target_os = "none")))]
+    fn shm_refusal_preserves_frame_for_charge_rollback() {
+        let mut info = BootInfo::empty();
+        info.push_usable_region(0x20_0000, 64 * PAGE_SIZE);
+        let mut alloc = FrameAllocator::empty();
+        alloc.init_from_boot_info(&info);
+        assert!(alloc.enable_bitmap(Box::leak(Box::new([0]))));
+        assert!(alloc.enable_charge(Box::leak(Box::new([0]))));
+        alloc.set_charge_limit(1);
+        let frame = alloc.alloc_charged().unwrap();
+        let addr = frame.addr();
+        let returned = frame.into_shm().unwrap_err();
+        assert_eq!(returned.addr(), addr);
+        assert_eq!(alloc.alloc_charged(), Err(ChargeErr::OverLimit));
+        alloc.dealloc_frame(returned);
+        assert_eq!(alloc.charge_stats(), (0, 1));
+        let retry = alloc.alloc_charged().unwrap();
+        assert_eq!(retry.addr(), addr);
+        alloc.dealloc_frame(retry);
+        assert_eq!(alloc.charge_stats(), (0, 1));
+    }
+
     #[test]
     fn memory_charge_limits_and_uncharges_on_free() {
         let mut info = BootInfo::empty();

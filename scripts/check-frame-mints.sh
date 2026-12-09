@@ -32,8 +32,11 @@ for i, l in enumerate(L):
     m = re.match(r'impl\s+(\w+)', l)
     if m: impl = m.group(1)
     if re.search(r'\bfn\s', l): fn = l.strip()
-    if 'SHARED_REFS.lock().register(' in l and not l.lstrip().startswith('//'):
+    reg = re.search(r'SHARED_REFS\.lock\(\)\.(register\w*)\(', l)
+    if reg and not l.lstrip().startswith('//'):
         sites += 1
+        expected = 'register_shm' if fn and 'fn into_shm(self)' in fn else 'register'
+        if reg[1] != expected: bad.append(f'mm.rs:{i+1}: expected {expected} for {fn}')
         if not fn or not any(o in fn for o in ok.get(impl, ())):
             bad.append(f'mm.rs:{i+1}: shared registration in {fn!r} (impl {impl}) without a by-value PhysFrame token')
 if sites != 3: bad.append(f'mm.rs: {sites} shared-registration sites, expected 3 (into_shared, into_shm, PublishedFrame::new)')
