@@ -103,6 +103,14 @@ touch "$STAGE/xboot/expect_reject"
 boot 3 keyB; need 3 'snapshot host key: Firmware'; need 3 XBOOT-REJECTED
 boot 4 keyRT; need 4 'snapshot host key: Rejected'; need 4 XBOOT-REJECTED
 rustup run stable cargo build --release --features xboot-peer -p boot-uefi --target x86_64-unknown-uefi
+mkdir "$RUN/receiver-images"
+cp "$ESP/EFI/BOOT/BOOTX64.EFI" "$RUN/receiver-images/owner.efi"
 cp target/x86_64-unknown-uefi/release/boot-uefi.efi "$ESP/EFI/BOOT/BOOTX64.EFI"
+cp "$ESP/EFI/BOOT/BOOTX64.EFI" "$RUN/receiver-images/peer.efi"
+(cd "$RUN/receiver-images" && sha256sum owner.efi peer.efi > SHA256SUMS)
+if cmp -s "$RUN/receiver-images/owner.efi" "$RUN/receiver-images/peer.efi"; then
+  echo 'xboot: distinct launch principals unexpectedly have identical fixture images' >&2
+  exit 1
+fi
 boot 5 keyA; need 5 'snapshot host key: Firmware'; need 5 XBOOT-REJECTED
 echo "xboot: PASS (image $want bytes)"
