@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Exercise one owned boot-test byte, never a tenant mapping. Only instrument the archive.
+set -euo pipefail
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+tmp=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/remote-revoke.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+git -C "$root" archive HEAD | tar -xC "$tmp"
+cd "$tmp"
+python3 - <<'PY'
+from pathlib import Path
+
+def replace(file, anchor, text):
+    p = Path('crates/hal/src') / file
+    s = p.read_text()
+    assert s.count(anchor) == 1, anchor
+    p.write_text(s.replace(anchor, text))
+
+# Observe the actual production responder cell, not a simulated ACK or a round count.
+replace('tlb.rs', 'static KERNEL_ROOT:', '''pub(crate) fn fixture_ack() -> u64 { GEN.acked(0) }
+static KERNEL_ROOT:''')
+replace('smp.rs', '            crate::percpu::ap_idle_step();', '''            if index == 1 { crate::uaccess::remote_revoke_step(); }
+            crate::percpu::ap_idle_step();''')
+anchor = 'pub(crate) fn selftest()'
+replace('uaccess.rs', anchor, '''pub(crate) fn remote_revoke_step() {
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    use crate::paging::{self, PageFlags};
+    if REMOTE_PHASE.load(Acquire) != 1 { return; }
+    assert_eq!(paging::active_pml4(), crate::tlb::kernel_root());
+    assert!(paging::protect_4k_stale(USER_MIN + 0x1234_5000, PageFlags::USER_RO));
+    REMOTE_PHASE.store(2, Release);
+    let before = crate::tlb::fixture_ack();
+    let covered = paging::flush_stale(paging::active_pml4()).acked();
+    REMOTE_PHASE.store(if covered && crate::tlb::fixture_ack() > before { 3 } else { 4 }, Release);
+}
+static REMOTE_PHASE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+''' + anchor)
+start = '                    downgraded = paging::protect_4k_stale(addr, PageFlags::USER_RO);'
+replace('uaccess.rs', start, '''                    assert_eq!(root, crate::tlb::kernel_root());
+                    assert_eq!(crate::tlb::registered_cpus(), 2);
+                    REMOTE_PHASE.store(1, core::sync::atomic::Ordering::Release);
+                    crate::percpu::send_resched_ipi(1);
+                    while REMOTE_PHASE.load(core::sync::atomic::Ordering::Acquire) == 1 {
+                        core::hint::spin_loop();
+                    }
+                    downgraded = true;''')
+replace('uaccess.rs', '        if !paging::flush_stale(root).acked()', '''        // Production polling responder is needed when the boot BSP has IF clear.
+        while REMOTE_PHASE.load(core::sync::atomic::Ordering::Acquire) == 2 {
+            crate::tlb::service_pending();
+            core::hint::spin_loop();
+        }
+        if REMOTE_PHASE.load(core::sync::atomic::Ordering::Acquire) != 3 {
+            return Err("remote revocation: no confirmed BSP ACK");
+        }
+        if copy_to_user(addr, &[0x19]) != Err(-EFAULT)''')
+anchor = '        let mut boundary = [0x77; 2];'
+replace('uaccess.rs', '        paging::map_4k_borrowed(addr, &frame, PageFlags::USER_RW)?;\n'+anchor,
+'''        crate::kprintln!("remote revocation: CPU1 downgrade, CPU0 ACK, pinned and post-ACK EFAULT, payload unchanged");
+        if REMOTE_PHASE.load(core::sync::atomic::Ordering::Acquire) == 3 { crate::exit_qemu(0x10); }
+        paging::map_4k_borrowed(addr, &frame, PageFlags::USER_RW)?;
+'''+anchor)
+PY
+unset CARGO_TARGET_DIR
+export CARGO_NET_OFFLINE=true SMP=2 QEMU_EXTRA_ARGS='-nic none'
+mkdir -p target
+tar -cf target/dyn-rootfs.tar --files-from /dev/null
+if ! timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1; then
+    tail -60 target/serial.log >&2
+    echo 'Remote revocation not verified. No passing ACK/data witness.' >&2
+    exit 1
+fi
+grep -aF 'remote revocation: CPU1 downgrade, CPU0 ACK, pinned and post-ACK EFAULT, payload unchanged' target/serial.log
