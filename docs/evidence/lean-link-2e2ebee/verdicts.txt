@@ -1,0 +1,6 @@
+[pt-cross-lean] PASS
+[snapshot-lean] PASS
+[cost-lean] PASS
+[pt-walk-lean] PASS
+[lean-link] mutant killed: munmap allocates a page-table page (beyond its K-b3 unshare frame): s/        if let Err(e) = paging::try_unmap_owned_range(addr, pages, mm::dealloc_frame) {/        let _ = alloc_table(); if let Err(e) = paging::try_unmap_owned_range(addr, pages, mm::dealloc_frame) {/
+[lean-link] PASS
