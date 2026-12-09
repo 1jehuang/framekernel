@@ -34,6 +34,7 @@ class FootprintReplay(unittest.TestCase):
                 result = self.check('\n'.join(rows[:rpc] + replacement + rows[rpc+2:]))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(diagnostic, result.stderr)
+                self.assertEqual(result.stdout, '')
 
 
 if __name__ == '__main__':

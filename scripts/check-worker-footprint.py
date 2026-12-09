@@ -31,18 +31,19 @@ for line in lines:
         events.append('pass')
 if events != ['0', 'rpc1', '0', 'tree', '1', '0', 'rpc2', 'tree', '1', '0', 'pass']:
     sys.exit(f'incomplete or out-of-order measurements: {events}')
-print('phase,handles,allocated_frames,witness,root_only_tables,cas_frames,heap_requested_bytes')
+report = ['phase,handles,allocated_frames,witness,root_only_tables,cas_frames,heap_requested_bytes']
 for phase, row in zip(('controller', 'warm', 'retained', 'dropped', 'reaped_retained', 'reaped_dropped'), rows):
-    print(phase, *row, sep=',')
+    report.append(','.join((phase, *row)))
 
 if trees.keys() != {2, 4}:
     sys.exit('missing frozen descendant census')
-print('phase,roots,frozen_only_data,frozen_only_tables,also_live_noncache,immutable_cache,ambiguous,zero,nonzero,drop_delta_minus_candidates')
+report.append('phase,roots,frozen_only_data,frozen_only_tables,also_live_noncache,immutable_cache,ambiguous,zero,nonzero,drop_delta_minus_candidates')
 for i, phase in ((2, 'retained'), (4, 'reaped_retained')):
     roots, data, tables, live, cache, ambiguous, zero, nonzero, complete = trees[i]
     if roots != 2 or not tables or not live or not cache or complete != 1 or ambiguous or zero + nonzero != data:
         sys.exit(f'incomplete or ambiguous tree census: {trees[i]}')
     delta = int(rows[i][1]) - int(rows[i+1][1])
-    print(phase, roots, data, tables, live, cache, ambiguous, zero, nonzero, delta-data-tables, sep=',')
+    report.append(','.join(map(str, (phase, roots, data, tables, live, cache, ambiguous, zero, nonzero, delta-data-tables))))
 if trees[4][1] <= trees[2][1]:
     sys.exit('reaping the live worker did not reveal retained data')
+print('\n'.join(report))
