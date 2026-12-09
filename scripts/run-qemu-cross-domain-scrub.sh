@@ -72,6 +72,7 @@ pub fn check_cross_domain_scrub() {
     set_current_domain(2);
     let competitor = alloc_frame_charged().unwrap();
     assert_ne!(competitor.addr(), addr, "allocator recycled a live shared frame");
+    write_frame(&competitor, 0, &[0x3c; 4096]).unwrap();
     let mut held_bytes = [0u8; 4096];
     snapshot.read_page(&mut held_bytes);
     assert!(held_bytes.iter().all(|&b| b == 0xa5));
@@ -86,6 +87,8 @@ pub fn check_cross_domain_scrub() {
     assert_eq!(domain_stats(1), before.0);
     assert_eq!(domain_stats(2).0, before.1.0 + 2);
     verify(&next, 0);
+    verify(&competitor, 0x3c);
+    crate::kprintln!("cross-domain scrub: all 4096 bytes of the live competitor preserved");
     dealloc_frame(next);
     dealloc_frame(competitor);
     set_current_domain(original);
@@ -99,6 +102,7 @@ mkdir -p target; tar -cf target/dyn-rootfs.tar --files-from /dev/null
 run() { timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1; }
 run || { tail -40 target/serial.log; exit 1; }
 grep -aF 'cross-domain same-frame scrub: 4096 bytes and charge refund verified' target/serial.log
+grep -aF 'cross-domain scrub: all 4096 bytes of the live competitor preserved' target/serial.log
 grep -aF 'contiguous scrub verified: all 12288 seeded bytes zero before caller use' target/serial.log
 cp crates/hal/src/mm.rs target/seeded-mm.rs
 # Negative control: omit only the final contiguous page.
