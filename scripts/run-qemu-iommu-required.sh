@@ -24,7 +24,7 @@ fi
 if grep -q 'IOMMU: attached' "$LOG"; then
   echo "FAIL: attach succeeded with no IOMMU present" >&2; exit 1
 fi
-VERDICT="$(grep -a '\[verdict\]' "$LOG" | tail -1 || true)"
+VERDICT="$(grep -a '^\[verdict\] ' "$LOG" || true)"
 if [[ $rc == 0 && -z "$VERDICT" ]]; then echo 'FAIL: normal exit without device verdict' >&2; exit 1; fi
 if [[ $rc == 35 ]]; then
   awk '/^\[rust-kernel\] PANIC:/ { panics++; if (getline && index($0, "IOMMU: no DMAR/IVRS on this host") && index($0, "refusing bus mastering")) matched++ }
@@ -32,7 +32,10 @@ if [[ $rc == 35 ]]; then
     { echo 'FAIL: guest panic not caused by missing remapper' >&2; exit 1; }
 fi
 if [[ -n "$VERDICT" ]]; then
-  [[ "$VERDICT" == *"nvme_ok=0"* || "$VERDICT" == *"nvme_disabled=1"* ]] ||
+  awk '{ for (i=2; i<=NF; ++i) {
+           if ($i ~ /^nvme_ok=/) { ok++; if ($i != "nvme_ok=0") bad=1 }
+           if ($i ~ /^nvme_disabled=/) { disabled++; if ($i !~ /^nvme_disabled=[1-9][0-9]*$/) bad=1 }
+         } } END { exit !(NR == 1 && ok == 1 && disabled == 1 && !bad) }' <<< "${VERDICT%$'\r'}" ||
     { echo "FAIL: NVMe not disabled: $VERDICT" >&2; exit 1; }
 fi
 echo "PASS: no-IOMMU host fails closed (no bus mastering, no untranslated DMA)"

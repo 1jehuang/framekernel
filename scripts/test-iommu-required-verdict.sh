@@ -21,3 +21,10 @@ check 1 117 "$panic"$'\n'"e1000 init failed: $refusal"
 check 1 0 "$refusal"
 check 0 0 "$refusal"$'\n[verdict] nvme_ok=0 nvme_disabled=1'
 check 1 0 "$refusal"$'\nDMA untranslated\n[verdict] nvme_ok=0 nvme_disabled=1'
+for fields in 'nvme_ok=1 nvme_disabled=1' 'nvme_ok=0 nvme_disabled=0' \
+              'nvme_ok=00 nvme_disabled=1' 'nvme_ok=0 nvme_ok=1 nvme_disabled=1' \
+              'nvme_ok=0' 'nvme_disabled=1'; do
+    check 1 0 "$refusal"$'\n[verdict] '"$fields"
+done
+check 1 0 "$refusal"$'\n[verdict] nvme_ok=1 nvme_disabled=0\n[verdict] nvme_ok=0 nvme_disabled=1'
+check 0 0 "$refusal"$'\r\n[verdict] nvme_ok=0 nvme_disabled=2\r'
