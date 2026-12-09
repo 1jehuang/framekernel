@@ -31,3 +31,16 @@ QEMU 11.1.4, KVM, q35 with split irqchip, two vCPUs, 256 MiB RAM. OVMF code SHA-
 | `amd.serial` | 46314 | `f79bc4b58f95aeca4bc89c3cbe1480546b823dad3a01af16310a15f640fe01d9` | 48/4096 |
 
 The full logs are local, not embedded in this record. From the repository root, set `receipts` to the saved directory `scope-efi-boots.ustjnhPv`; compare `sha256sum "$receipts"/{intel,amd}.serial` against the table, then run both `python3 scripts/check-nvme-irq.py "$log"` and `python3 scripts/check-dma-ledger.py "$log"` for each log. Missing logs mean the receipt is unavailable, not verified.
+
+**No-remapper control.** With the same EFI and NVMe present but no IOMMU, the guest exited 35. The no-IOMMU validator required the specific missing-DMAR/IVRS panic and rejected successful device attachment or untranslated-DMA markers. This was a successful refusal, not a successful workload boot. Local serial: `scope-noiommu.RGEExZhS/target/qemu-iommu-required-serial.log`, SHA-256 `06adeb6704c31829bf0b314d404de7df45fd03b3a2c7f5d7a5227b9eede4bf06`.
+
+### Linked instruction checks
+
+Use the EFI above and its matching `boot_uefi.pdb` (SHA-256 `42e9adb6f5162d27a62fe48fe356ddf0431f1526c72dd03a55c462c0d06c4f0c`) with the scripts at `abbc8fc`:
+
+| Command (EFI and PDB paths follow the options) | Observed result | Local log SHA-256 |
+|---|---|---|
+| `python3 scripts/verify-entry-asm.py --with-usercopy` | 39 contracts, 665 paths, no failures. Both copy sites, the EFAULT continuation and nine direct call windows checked. | `05f35448b36d8d61dacbdf90cdeecb2ae58241d3dac186497a5ea651d5dba251` |
+| `python3 scripts/check-entry-semantics.py --selftest` | 6,514 differential runs, 800 branch cases, no mismatches; all 11 altered models detected. | `c50140b3f1dd6e23380f2326fd229f1bab6471a252592fb7d5e149b4eff97125` |
+
+The differential checker declined the three trap-frame `test BYTE PTR [rsp+offset],0x3` forms (offsets `0x8`, `0x10`, `0x28`); its mismatch count does not cover them. Logs are `linked-entry-usercopy.log` and `linked-entry-semantics.log` in the local build directory above. These results do not certify the compiler or constitute either reviewer's decision.
