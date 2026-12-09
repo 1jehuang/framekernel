@@ -1,5 +1,13 @@
 # Source-worker hook cancellation, local QEMU/KVM
 
+## Final integrated result: PASS
+
+On December 9, 2026 UTC, an unmodified archive of Framekernel `52b864624f9a4c4de04c858ca148234782444c6b` passed `scripts/jcode-acceptance.sh` on local x86_64 QEMU/KVM. `JCODE_PREBUILT` was unset, `JCODE_INPUT_STAGE` contained the pinned source plus the documented hook-only backport, and `JCODE_SMOKE_DESCENDANTS=1 JCODE_SMOKE_LATE_SEED=1`. The guest built Jcode from source twice (7m 31s and 7m 55s). No prebuilt worker was used. Source smoke 61, peer 62, detached hook group 59 and both post-assertion teardown receipts passed. Both rounds ended at 1,238,605 total frames including 49,389 shared RO frames: zero non-cache drift from the initial 1,189,216. The unchanged compiler runner returned **0** (QEMU **33**).
+
+The complete serial is `docs/evidence/hook-cancellation/pinned-source-52b8646.txt.gz`, SHA-256 **after decompression** `9aa8ecffd7581360e2e7da8f8d3309eb07500f468d8fc07f9cce528bd2bbc3fa`. EFI SHA-256 `14689b370ccc55d88bbe7e4ac11327fa831f1d4c1a401be06fa5cf5e84e9575e`. Recheck the original strict validator from that revision with `bash scripts/check-jexec-receipts.sh <(gzip -dc docs/evidence/hook-cancellation/pinned-source-52b8646.txt.gz) source 1`. This is local worker and compiler integration evidence, not AWS hardware or service acceptance.
+
+## Diagnosis
+
 The historical `a644a30` guest build in `shared-frame-pressure-repair.md` reached the 16-read marker but did not reap its first cancelled hook. A successful follow-up reply alone was not evidence that the target had died. The smoke test still probes the initially live target (and descendant where applicable) until `kill(pid, 0)` returns `ESRCH`, under the original five-second deadline.
 
 `8a685e2` keeps the original Jcode base and lock (`bf2c9d2e…134973`), with **one explicit source backport**, not an unmodified historical binary: upstream Jcode `f21cea829` and `70b38ad08` create a private hook process group, signal the group on cancellation and retain a waiter for the leader. The patched source file SHA-256 is `c8e6354ff3468989b7aefb95e9b03fd76ed287496884489b9619b79c868e95a2`. The source build and Linux baseline consume the same staged input. The build image rejects the old hook implementation rather than silently treating the old stage as repaired.

@@ -252,7 +252,7 @@ The following are required acceptance gates, not a record that they have all pas
 - [x] QEMU KVM `cargo --version`.
 - [x] Guest compile-link-run with verified output and exit status.
 - [x] Offline Cargo build and test with vendored dependencies, including compiling and executing a build script and consuming its generated output.
-- [ ] Guest Jcode build and execution, including required tools and subprocess workflows.
+- [x] Local QEMU/KVM guest build and execution of the pinned Jcode worker, including required tools, concurrent reads, strict hook cancellation, peer isolation and both teardown rounds ([receipt](traces/source-worker-hook-reaping.md)). Not an AWS `.metal` service benchmark.
 - [x] Serialized `vfork` subprocess/exec/wait acceptance (`/bin/vfork_accept` in the QEMU compiler workload boot). Signal support is limited to default-action self-termination via `kill`/`tgkill`.
 - [ ] General process scheduling and concurrency.
 - [x] ENA external packet transmission and external HTTP/TCP (DHCP, DNS + internet HTTP GET of checkip.amazonaws.com on `c7i.metal-24xl`).
