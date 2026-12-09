@@ -280,8 +280,16 @@ fn thread_rec_len(v2: bool) -> usize {
 
 /// Sibling threads (runnable, then parked in `FUTEX_WAIT`). Deadlines are
 /// stored relative to the frozen clock so they survive a clock change.
-fn threads_blob(p: &ProcessContext, frozen: u64) -> Vec<u8> {
-    let rel = |d: Option<u64>| d.map_or(NO_DEADLINE, |t| t.saturating_sub(frozen));
+fn threads_blob(p: &ProcessContext, frozen: u64) -> Result<Vec<u8>, i64> {
+    let rel = |d: Option<u64>| match d {
+        None => Ok(NO_DEADLINE),
+        Some(t) => {
+            let remaining = t.saturating_sub(frozen);
+            (remaining != NO_DEADLINE)
+                .then_some(remaining)
+                .ok_or(-EOVERFLOW)
+        }
+    };
     let mut b = words(&[p.active_tid]);
     let all = p
         .runnable
@@ -293,8 +301,8 @@ fn threads_blob(p: &ProcessContext, frozen: u64) -> Vec<u8> {
             t.tid,
             kind,
             uaddr,
-            rel(park),
-            rel(t.wait_deadline),
+            rel(park)?,
+            rel(t.wait_deadline)?,
             t.sig_blocked,
             t.sig_pending,
             t.child_tidptr,
@@ -302,7 +310,7 @@ fn threads_blob(p: &ProcessContext, frozen: u64) -> Vec<u8> {
         ]));
         b.extend(regs_blob(&t.regs));
     }
-    b
+    Ok(b)
 }
 
 /// Apply an untrusted thread blob: distinct user-range tids other than the
@@ -1178,7 +1186,7 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
             blobs: alloc::vec![
                 regs_blob(regs),
                 state_blob(p, frozen),
-                threads_blob(p, frozen),
+                threads_blob(p, frozen)?,
                 fds_blob(p, &mut objs, Some(&snap.vfs))?,
             ],
             vmas,
@@ -1993,7 +2001,20 @@ mod tests {
         };
         p.runnable.push_back(sib(11));
         p.futex_parked.push((0x60_1000, Some(2_000), sib(12)));
-        let b = threads_blob(&p, 1_000);
+        let b = threads_blob(&p, 1_000).unwrap();
+        // MAX encodes None, not a finite wait of MAX ns. Neither deadline
+        // field may round-trip that finite value into an unlimited wait.
+        p.runnable[0].wait_deadline = Some(u64::MAX);
+        assert_eq!(threads_blob(&p, 0), Err(-EOVERFLOW));
+        p.runnable[0].wait_deadline = None;
+        p.futex_parked[0].1 = Some(u64::MAX);
+        assert_eq!(threads_blob(&p, 0), Err(-EOVERFLOW));
+        let edge = threads_blob(&p, 1).unwrap();
+        let mut edge_proc = ProcessContext::new(8, CowVfs::new(0));
+        edge_proc.vpid = 7;
+        apply_threads(&mut edge_proc, &edge, 0, false).unwrap();
+        assert_eq!(edge_proc.runnable[0].wait_deadline, None);
+        assert_eq!(edge_proc.futex_parked[0].1, Some(u64::MAX - 1));
         let mut q = ProcessContext::new(8, CowVfs::new(0));
         q.vpid = 7;
         apply_threads(&mut q, &b, 50_000, false).expect("valid");
