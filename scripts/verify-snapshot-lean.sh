@@ -74,9 +74,9 @@ mutants=(
 # not as a side effect of a later Lean build failure.
 source_guards=(
   'linux_abi/tasks/live_snapshot.rs|s/let snap = match snaps.resolve(id, cur.pid)/let snap = match snaps.resolve(id, 0)/|thaw resolves as another caller'
-  'linux_abi/tasks/live_snapshot.rs|/fn rollback_files(/,/^}/s/let Some(store) = current_store()/let Some(store) = Some(Store::new())/|rollback selects an unrelated store'
+  'linux_abi/tasks/live_snapshot.rs|/fn thaw(/,/^}/s/s.life.snapshots.clone().expect("adopted session")/Store::new()/|thaw selects an unrelated store'
   'linux_abi/tasks/live_snapshot.rs|s/snap.epoch, caller, self.scope.epoch/snap.epoch, caller, snap.epoch/|resolver compares against the saved epoch instead of the current epoch'
-  'linux_abi/tasks/live_snapshot.rs|/fn drop_snapshot(/,/^}/s/return e;/return 0;/|drop reports success on resolution error'
+  'linux_abi/tasks/live_snapshot.rs|/fn thaw(/,/^}/s/Err(e) => return SyscallAction::Return(e),/Err(_) => return SyscallAction::Return(0),/|thaw reports success on resolution error'
 )
 for e in "${mutants[@]}" "${source_guards[@]}"; do
   IFS='|' read -r f m label <<<"$e"
