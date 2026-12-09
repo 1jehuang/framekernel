@@ -4055,6 +4055,13 @@ impl ProcessContext {
             }
             return -2;
         }
+        if let Some(name) = self.own_path_fd_display(dirfd, &path) {
+            let n = name.len().min(bufsiz);
+            return self
+                .copy_out(buf_ptr, &name.as_bytes()[..n])
+                .map(|()| n as i64)
+                .unwrap_or_else(|e| e);
+        }
         let path = match self.at_path(dirfd, path) {
             Ok(p) => p,
             Err(e) => return e,
@@ -7029,6 +7036,7 @@ mod mount_sys;
 mod pipe_transfer;
 mod pipe_wake;
 pub(crate) mod prctl;
+mod proc_path_display;
 mod procself;
 mod shm_anon;
 pub(crate) mod shm_file;

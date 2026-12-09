@@ -130,6 +130,12 @@ impl CowVfs {
         true
     }
 
+    /// Current visible name for readlink output only, never a mount operand.
+    pub(crate) fn directory_display(&self, pin: &DirectoryPin) -> Result<String, VfsError> {
+        let mounts = self.mounts.as_ref().map(|m| m.lock());
+        self.pin_base(&self.inner.lock(), mounts.as_deref(), pin)
+    }
+
     fn pin_base(
         &self,
         st: &VfsState,

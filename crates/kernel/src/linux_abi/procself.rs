@@ -347,6 +347,29 @@ mod tests {
         (data, r.proc_self_mode(path), r.proc_fd_target(path))
     }
 
+    #[test]
+    fn directory_fd_display_is_not_a_mount_operand_or_cached_fd_name() {
+        let mut p = tenant(10, 1, "reader");
+        let flags = super::super::O_PATH | super::super::O_DIRECTORY_FLAG;
+        p.vfs.mkdir("/tmp", "one").unwrap();
+        p.vfs.mkdir("/tmp", "two").unwrap();
+        let fd = p.open_path("/tmp/one", flags).unwrap();
+        let link = alloc::format!("/proc/1/fd/{fd}");
+        assert_eq!(
+            p.own_path_fd_display(-100, &link).as_deref(),
+            Some("/tmp/one")
+        );
+        assert!(p.proc_fd_target(&link).is_none());
+        p.close_fd(fd).unwrap();
+        assert!(p.own_path_fd_display(-100, &link).is_none());
+        assert_eq!(p.open_path("/tmp/two", flags).unwrap(), fd);
+        assert_eq!(
+            p.own_path_fd_display(-100, &link).as_deref(),
+            Some("/tmp/two")
+        );
+        assert!(p.proc_fd_target(&link).is_none());
+    }
+
     /// Two tenants, including colliding namespace pids: everything tenant
     /// B observes under `/proc/<any>/...` is the same whatever tenant A's
     /// comm/exe/argv secret is, never contains it, and other pids (global
