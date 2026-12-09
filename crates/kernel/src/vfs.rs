@@ -1891,15 +1891,17 @@ impl VfsState {
         linkable: bool,
     ) -> Result<(String, Arc<OpenToken>), VfsError> {
         self.sweep();
-        if self.delta_bytes.saturating_add(data.len()) > self.max_delta_bytes {
-            return Err(VfsError::QuotaExceeded);
-        }
+        let delta = self
+            .delta_bytes
+            .checked_add(data.len())
+            .filter(|&n| n <= self.max_delta_bytes)
+            .ok_or(VfsError::QuotaExceeded)?;
         let ino = fresh_ino();
         let key = format!("{ORPHAN_PREFIX}{ino}");
         self.admit_name(&key)?;
         let tok = Arc::new(OpenToken);
         self.charges.insert(key.clone(), data.len());
-        self.delta_bytes += data.len();
+        self.delta_bytes = delta;
         let t = Arc::make_mut(&mut self.open);
         t.orphans
             .insert(key.clone(), OverlayEntry::File(data, mode & 0o7777));
@@ -4015,6 +4017,29 @@ mod tests {
         drop(t2);
         v.reap();
         assert_eq!(v.usage().bytes, 3);
+    }
+
+    #[test]
+    fn orphan_admission_at_counter_limit_is_atomic() {
+        // Exercise counter arithmetic without allocating usize::MAX bytes.
+        let mut v = VfsState::new(usize::MAX);
+        v.delta_bytes = usize::MAX - 1;
+        let data = Arc::new(FileData::from_bytes(b"x").unwrap());
+        let (_, held) = v.adopt_orphan("/tmp/a", data.clone(), 0o600).unwrap();
+        assert_eq!(v.delta_bytes, usize::MAX);
+        let before = (v.inodes(), v.open.orphans.len(), v.open.opens.len());
+        assert_eq!(
+            v.adopt_orphan("/tmp/b", data, 0o600).err(),
+            Some(VfsError::QuotaExceeded)
+        );
+        assert_eq!(v.delta_bytes, usize::MAX);
+        assert_eq!(
+            (v.inodes(), v.open.orphans.len(), v.open.opens.len()),
+            before
+        );
+        drop(held);
+        v.reap();
+        assert_eq!(v.delta_bytes, usize::MAX - 1);
     }
 
     #[test]
