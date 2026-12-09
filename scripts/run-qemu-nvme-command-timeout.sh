@@ -96,7 +96,8 @@ s = s.replace(anchor, '''        for admin in [true, false] {
             driver::NvmeController::init(dev)?.check_late(admin);
         }
         driver::NvmeController::init(dev)?.check_probe_timeout(false);
-        driver::NvmeController::init(dev)?.identify_serial()?;
+        let recovered = driver::NvmeController::init(dev)?.identify_serial()?;
+        assert_eq!(&recovered, b"rustkernel          ", "post-reset Identify serial mismatch");
         crate::kprintln!("NVMe late completion: both queues blocked until reset; fresh Identify passed");
         driver::NvmeController::init(dev)?.check_probe_timeout(true);
         crate::exit_qemu(0x10);
