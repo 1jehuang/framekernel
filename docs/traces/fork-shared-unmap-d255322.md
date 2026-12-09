@@ -30,3 +30,9 @@ For a focused replay, use the staging and QEMU configuration in `scripts/run-qem
 mmap_shared_anon
 mmap_shared_anon_unmap
 ```
+
+With the updated checker, validate the captured exit code and table together:
+
+```sh
+python3 scripts/check-ltp-result.py "$guest_rc" result.log mmap_shared_anon mmap_shared_anon_unmap
+```
