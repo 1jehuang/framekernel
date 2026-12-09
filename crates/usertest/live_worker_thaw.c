@@ -1,0 +1,95 @@
+/* Tests tree-internal stdio pipes only, not host-side clients, network
+ * connections, durable export/import or external descriptor rebinding. */
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define CHECK(x)                                                               \
+  do {                                                                         \
+    if (!(x)) {                                                                \
+      dprintf(2, "LIVE-WORKER-FAIL line=%d %m\n", __LINE__);                   \
+      _exit(1);                                                                \
+    }                                                                          \
+  } while (0)
+int main(void) {
+  int in[2], out[2], status;
+  CHECK(pipe(in) == 0 && pipe(out) == 0);
+  int worker = fork();
+  CHECK(worker >= 0);
+  if (!worker) {
+    CHECK(dup2(in[0], 0) == 0 && dup2(out[1], 1) == 1);
+    close(in[0]);
+    close(in[1]);
+    close(out[0]);
+    close(out[1]);
+    execle("/bin/jcode", "jcode", "server", "exec-worker", (char *)0,
+           (char *[]){"LD_LIBRARY_PATH=/usr/lib", "HOME=/workspace",
+                      "JCODE_NO_TELEMETRY=1", NULL});
+    _exit(127);
+  }
+  close(in[0]);
+  close(out[1]);
+  FILE *tx = fdopen(in[1], "w"), *rx = fdopen(out[0], "r");
+  CHECK(tx && rx);
+  int fd = open("/proc/rk/snapshot", O_RDONLY), id = -1;
+  CHECK(fd >= 0);
+  for (int i = 1; i <= 2; ++i) {
+    char expected[256], line[512];
+    snprintf(expected, sizeof expected,
+             "{\"type\":\"result\",\"id\":%d,\"output\":\"    "
+             "1\\tframekernel-read-peer\\n\",\"title\":null,\"metadata\":null,"
+             "\"images\":[],\"error\":null}\n",
+             i);
+
+    CHECK(fprintf(tx,
+                  "{\"type\":\"call\",\"id\":%d,\"name\":\"read\",\"input\":{"
+                  "\"file_path\":\"/workspace/"
+                  "peer.txt\"},\"session_id\":\"quota\",\"message_id\":\"m\","
+                  "\"tool_call_id\":\"t%d\",\"working_dir\":\"/workspace\"}\n",
+                  i, i) > 0 &&
+          fflush(tx) == 0);
+    if (!fgets(line, sizeof line, rx)) {
+      dprintf(2, "LIVE-RPC-NO-RESULT id=%d eof=%d error=%d\n", i, feof(rx),
+              ferror(rx));
+      _exit(2);
+    }
+
+    CHECK(strcmp(line, expected) == 0);
+    dprintf(1, "LIVE-RPC controller=%d id=%d ok\n", getpid(), i);
+    if (i == 1) {
+      id = ioctl(fd, 0x524b0001UL, 1UL);
+      CHECK(id >= 0);
+      dprintf(1, "LIVE-FREEZE controller=%d snapshot=%d\n", getpid(), id);
+      if (id)
+        break;
+    }
+  }
+  if (id)
+    CHECK(kill(worker, SIGKILL) == 0);
+  CHECK(fclose(tx) == 0);
+  if (!id)
+    CHECK(fgetc(rx) == EOF && feof(rx));
+  CHECK(fclose(rx) == 0);
+  int pid = waitpid(-1, &status, 0);
+  CHECK(pid > 0 && (id ? WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL
+                       : status == 0));
+  if (!id) {
+    /* Virtual PIDs may be preserved. Original death before THAW, rather
+     * than numeric PID inequality, proves this is the restored worker. */
+    dprintf(1, "LIVE-RESTORED worker=%d original=%d\n", pid, worker);
+    _exit(0);
+  }
+  CHECK(pid == worker);
+  dprintf(1, "LIVE-REAP original=%d\n",
+          worker); /* Reap the original before thaw can service RPC 2. */
+  int restored = ioctl(fd, 0x524b0002UL, (unsigned long)id);
+  CHECK(restored > 0);
+  CHECK(waitpid(restored, &status, 0) == restored && status == 0 &&
+        ioctl(fd, 0x524b0004UL, (unsigned long)id) == 0);
+  dprintf(1, "LIVE-WORKER-PASS original=%d restored_controller=%d\n", worker,
+          restored);
+  return 0;
+}
