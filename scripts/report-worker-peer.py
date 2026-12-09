@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 
-def summarize(text, planned=32, order='isolated-first'):
+def observations(text, planned=32, order='isolated-first'):
     if not 1 <= planned <= 9999:
         raise ValueError('invalid planned worker calls')
     records = iter(line for line in text.splitlines() if line.startswith('PEER-'))
@@ -17,7 +17,7 @@ def summarize(text, planned=32, order='isolated-first'):
             raise ValueError(f'expected {pattern!r}, got {line!r}')
         return tuple(map(int, match.groups()))
 
-    summaries = []
+    results = {}
     phases = {'isolated-first': ('isolated', 'pressure'), 'pressure-first': ('pressure', 'isolated')}[order]
     free_blocks = []
     for phase in phases:
@@ -40,13 +40,26 @@ def summarize(text, planned=32, order='isolated-first'):
                 raise ValueError('missing independent workspace quota')
             need(f'PEER-LIMIT edge=1 pid={owner} bytes={limit} free_blocks=0 denied=ENOSPC')
         p99 = sorted(times)[(99 * planned + 99) // 100 - 1]
-        summaries.append(f'{phase}: calls={planned} median_ns={statistics.median(times):g} p99_ns={p99} max_ns={max(times)}')
+        results[phase] = (statistics.median(times), p99, max(times))
     if free_blocks[0] != free_blocks[1]:
         raise ValueError('unmatched workspace capacities')
     need('PEER-PASS')
     if next(records, None) is not None:
         raise ValueError('extra records')
-    return summaries
+    return results
+
+
+def summaries(results, planned):
+    return [f'{phase}: calls={planned} median_ns={median:g} p99_ns={p99} max_ns={maximum}'
+            for phase, (median, p99, maximum) in results.items()]
+
+
+def summarize(text, planned=32, order='isolated-first'):
+    return summaries(observations(text, planned, order), planned)
+
+
+def within_peer_budget(results):
+    return results['pressure'][1] <= 2 * results['isolated'][1]
 
 
 if __name__ == '__main__':
@@ -55,5 +68,13 @@ if __name__ == '__main__':
     parser.add_argument('serial', type=Path)
     parser.add_argument('planned', type=int, nargs='?', default=32)
     parser.add_argument('order', choices=('isolated-first', 'pressure-first'), nargs='?', default='isolated-first')
+    parser.add_argument('--check-p99', action='store_true', help='require 1000+ calls per arm and pressure p99 <= 2x isolated; not a release verdict')
     args = parser.parse_args()
-    print(*summarize(args.serial.read_text(errors='replace'), args.planned, args.order), sep='\n')
+    if args.check_p99 and args.planned < 1000:
+        parser.error('--check-p99 requires at least 1000 planned calls per arm')
+    results = observations(args.serial.read_text(errors='replace'), args.planned, args.order)
+    print(*summaries(results, args.planned), sep='\n')
+    if args.check_p99:
+        ok = within_peer_budget(results)
+        print('local numerical p99 comparison:', 'PASS' if ok else 'FAIL')
+        sys.exit(0 if ok else 1)
