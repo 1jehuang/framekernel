@@ -4,10 +4,16 @@ from pathlib import Path
 
 
 def passed(serial, bits):
+    if bits not in range(4):
+        return False
     prefix = b'AP access readback:'
-    rows = [line for line in serial.splitlines() if line.startswith(prefix)]
+    lines = serial.splitlines()
+    rows = [line for line in lines if line.startswith(prefix)]
     expected = [f'AP access readback: apic={cpu} bits={bits}'.encode() for cpu in (1, 2, 3)]
-    return sorted(rows) == expected
+    probe = b'[rust-kernel] P0 usercopy regression:'
+    policy = b'on, stray user read faulted' if bits & 2 else b'unsupported'
+    verdict = probe + b' RO/supervisor rejection + RW copy + cross-page EFAULT passed; smap=' + policy
+    return sorted(rows) == expected and [line for line in lines if line.startswith(probe)] == [verdict]
 
 
 if __name__ == '__main__':
