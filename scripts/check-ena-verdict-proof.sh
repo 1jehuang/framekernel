@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Offline predicate tests only: no emulated or physical device is exercised.
+set -euo pipefail
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+rev=$(git -C "$root" rev-parse --verify "${1:-HEAD}^{commit}")
+dir=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/ena-verdict-proof.XXXXXXXX")
+printf 'revision=%s evidence=%s\n' "$rev" "$dir"
+git -C "$root" archive "$rev" | tar -x -C "$dir"
+cd "$dir"
+src=crates/hal/src/ena.rs
+cp "$src" original.rs
+prove() { cargo kani -p hal --lib --output-format terse --harness prove_ena_stale_probe_verdict; }
+prove >baseline.log 2>&1
+grep -Fq 'VERIFICATION:- SUCCESSFUL' baseline.log
+for case in admission refusal fault count; do
+  python3 - "$case" "$src" <<'PY'
+from pathlib import Path
+import sys
+s = Path('original.rs').read_text()
+start = s.index('pub fn stale_probe_verdict(')
+end = s.index('\n}', start)
+body = s[start:end]
+a, b = {'admission': ('if !granted_admitted', 'if false'),
+        'refusal': ('if !revoked_refused', 'if false'),
+        'fault': ('if faults == 0', 'if false'),
+        'count': ('Ok(faults)', 'Ok(1)')}[sys.argv[1]]
+assert body.count(a) == 1
+Path(sys.argv[2]).write_text(s[:start] + body.replace(a, b) + s[end:])
+PY
+  if prove >"$case.log" 2>&1; then echo "control survived: $case" >&2; exit 1; fi
+  grep -Fq 'Failed Checks: assertion' "$case.log"
+  grep -Fq 'VERIFICATION:- FAILED' "$case.log"
+  printf 'proof rejected control: %s\n' "$case"
+done
