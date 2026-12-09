@@ -28,6 +28,11 @@ class Receipts(unittest.TestCase):
             with self.subTest(tail=tail), self.assertRaises(ValueError):
                 check(prefix + tail)
 
+    def test_101_samples_rank_100_not_99(self):
+        # One high thaw time may fall above p99; two high freeze times cannot.
+        rows = [row(i) for i in range(98)] + [row(98, L+1), row(99, L+2), row(100, t=L+3)]
+        self.assertEqual(check(reversed(rows), 101), (L+1, L))
+
 
 if __name__ == '__main__':
     unittest.main()
