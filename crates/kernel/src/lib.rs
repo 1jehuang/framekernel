@@ -2160,6 +2160,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                         );
                     }
                     ro_prev = Some(ro_after);
+                    kprintln!("[rust-kernel] Jcode acceptance: source teardown round {round} passed");
                 }
             }
             if let Ok(rustc_elf) = dyn_vfs.read_file("/", "/bin/rustc") {
