@@ -89,10 +89,12 @@ sha256sum "$ESP/EFI/BOOT/BOOTX64.EFI" "$STAGE/bin/snap_xboot" "$OVMF" "$VARS_TMP
 qemu-system-x86_64 --version > "$RUN/qemu-version.txt"
 boot 1 keyA
 need 1 'snapshot host key: Firmware'; need 1 XBOOT-LOCAL-THAWED; need 1 XBOOT-END
-python3 scripts/extract-xboot-image.py "$RUN/boot1.log" "$STAGE/xboot/in.img"
+python3 scripts/extract-xboot-image.py "$RUN/boot1.log" "$RUN/export.img"
+python3 scripts/xboot_store.py publish "$RUN/store" workspace "$RUN/export.img" > "$RUN/published.digest"
+python3 scripts/xboot_store.py read "$RUN/store" workspace "$STAGE/xboot/in.img"
 want=$(stat -c %s "$STAGE/xboot/in.img")
 
-sha256sum < "$STAGE/xboot/in.img" > "$RUN/export-image.sha256"
+sha256sum < "$RUN/export.img" > "$RUN/export-image.sha256"
 boot 2 keyA; need 2 'snapshot host key: Firmware'; need 2 XBOOT-TRUNCATED-UNPUBLISHED; need 2 XBOOT-THAWED
 touch "$STAGE/xboot/expect_reject"
 # Missing firmware keys also reject the image via the per-boot fallback.
