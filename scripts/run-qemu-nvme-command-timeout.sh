@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Inject a deadline after a real doorbell but before observing any CQE.
+set -euo pipefail
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/nvme-command.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+cd "$root"
+git archive HEAD | tar -x -C "$tmp"
+cp crates/hal/src/nvme.rs "$tmp/crates/hal/src/nvme.rs"
+cd "$tmp"
+python3 - <<'PY'
+from pathlib import Path
+p = Path('crates/hal/src/nvme.rs')
+s = p.read_text()
+def inject(anchor, extra):
+    global s
+    assert s.count(anchor) == 1, anchor
+    s = s.replace(anchor, anchor + extra)
+inject('    const QUEUE_DEPTH: u16 = super::NVME_QUEUE_DEPTH;', '''
+    static EXPIRE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);''')
+inject('            let mut spins = 0u64;', '''
+            if EXPIRE.swap(false, core::sync::atomic::Ordering::Relaxed) { spins = 5_000_000; }''')
+inject('    impl NvmeController {', '''
+        pub(super) fn check_probe_timeout(mut self) {
+            let dev = self.dev;
+            EXPIRE.store(true, core::sync::atomic::Ordering::Relaxed);
+            assert_eq!(self.stale_dma_probe().err(), Some("NVMe outstanding command requires reset"));
+            let a = self.retired_probe.as_ref().unwrap().addr();
+            assert!(mm::is_dma_pinned(a) && crate::iommu::granted(&dev, a));
+            drop(self);
+            assert!(!mm::is_dma_pinned(a) && !crate::iommu::granted(&dev, a));
+        }
+        pub(super) fn check_late(&mut self, admin: bool) {
+            use core::sync::atomic::Ordering::Relaxed;
+            EXPIRE.store(true, Relaxed);
+            let mut page = [0xA5; 4096];
+            let e = if admin { self.identify_serial().err() } else { self.read_page(0, &mut page).err() };
+            assert_eq!(e, Some("NVMe command timed out"));
+            let frames = [&self.admin.sq, &self.admin.cq, &self.io.sq, &self.io.cq,
+                          &self.dma_buf, &self.prp_list].into_iter().chain(self.bulk.iter());
+            for (slot, frame) in crate::phys::WATCH.iter().zip(frames) { slot.store(frame.addr(), Relaxed); }
+            crate::phys::CHECK.store(true, Relaxed);
+            let blocked = Some("NVMe outstanding command requires reset");
+            let tails = (self.admin.sq_tail, self.io.sq_tail);
+            assert_eq!(self.read_page(0, &mut page).err(), blocked);
+            assert_eq!(self.identify_serial().err(), blocked);
+            assert_eq!(self.write_sector(0, &[0; 512]).err(), blocked);
+            assert_eq!(self.read_sector(0, &mut [0; 512]).err(), blocked);
+            assert_eq!(self.read_pages(0, &mut [0; 12288]).err(), blocked);
+            assert_eq!(self.irq_probe().err(), blocked);
+            assert_eq!(self.stale_dma_probe().err(), blocked);
+            assert_eq!(self.unmapped_dma_probe().err(), blocked);
+            assert_eq!((self.admin.sq_tail, self.io.sq_tail), tails);
+            assert_eq!(page, [0xA5; 4096]);
+            crate::phys::CHECK.store(false, Relaxed);
+        }''')
+anchor = '        let mut ctrl = driver::NvmeController::init(dev)?;'
+assert s.count(anchor) == 1
+s = s.replace(anchor, '''        for admin in [true, false] {
+            driver::NvmeController::init(dev)?.check_late(admin);
+        }
+        driver::NvmeController::init(dev)?.check_probe_timeout();
+        driver::NvmeController::init(dev)?.identify_serial()?;
+        crate::kprintln!("NVMe late completion: both queues blocked until reset; fresh Identify passed");
+        crate::exit_qemu(0x10);
+        #[allow(unreachable_code)]
+''' + anchor)
+p.write_text(s)
+# Detect staging-buffer writes even when a later submit would refuse them.
+p = Path('crates/hal/src/phys.rs')
+s = p.read_text()
+inject('pub fn p2v(pa: u64) -> u64 {', """
+    if CHECK.load(Ordering::Relaxed) {
+        assert!(!WATCH.iter().any(|slot| slot.load(Ordering::Relaxed) == (pa & !4095)),
+                "CPU attempted to access outstanding controller DMA storage");
+    }""")
+p.write_text(s + """
+pub(crate) static CHECK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub(crate) static WATCH: [core::sync::atomic::AtomicU64; 262] = [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; 262];
+""")
+PY
+unset CARGO_TARGET_DIR
+export CARGO_NET_OFFLINE=true IOMMU=1 RK_REQUIRE_IOMMU=1 QEMU_EXTRA_ARGS='-nic none'
+mkdir -p target
+tar -cf target/dyn-rootfs.tar --files-from /dev/null
+timeout 300 scripts/run-qemu.sh | tee target/serial.log
+grep -aFq 'NVMe late completion: both queues blocked until reset; fresh Identify passed' target/serial.log

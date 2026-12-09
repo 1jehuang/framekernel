@@ -142,6 +142,24 @@ mod driver {
 
     const QUEUE_DEPTH: u16 = super::NVME_QUEUE_DEPTH;
 
+    // One owner for *both* queues and their shared DMA storage. Set before
+    // touching an SQ, clear only on a matching CQE (including device errors).
+    // An ambiguous return leaves it set until Drop resets the controller.
+    #[derive(Default)]
+    struct CommandGuard {
+        outstanding: bool,
+    }
+
+    impl CommandGuard {
+        fn ready(&self) -> Result<(), &'static str> {
+            if self.outstanding {
+                Err("NVMe outstanding command requires reset")
+            } else {
+                Ok(())
+            }
+        }
+    }
+
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct SqEntry {
@@ -218,10 +236,13 @@ mod driver {
 
         fn submit_and_wait(
             &mut self,
+            guard: &mut CommandGuard,
             bar0: u64,
             dstrd: u64,
             mut cmd: SqEntry,
         ) -> Result<u32, &'static str> {
+            guard.ready()?;
+            guard.outstanding = true;
             let cid = self.next_cid;
             self.next_cid = self.next_cid.wrapping_add(1).max(1);
             cmd.cdw0 |= (cid as u32) << 16;
@@ -290,8 +311,12 @@ mod driver {
                         core::ptr::write_volatile(cq_db as *mut u32, self.cq_head as u32);
                     }
                     match verdict {
-                        super::plan::CqeVerdict::Done(0) => break Ok(cqe.dw0),
+                        super::plan::CqeVerdict::Done(0) => {
+                            guard.outstanding = false;
+                            break Ok(cqe.dw0);
+                        }
                         super::plan::CqeVerdict::Done(_) => {
+                            guard.outstanding = false;
                             break Err("NVMe command completed with non-zero status");
                         }
                         // Stray (stale/duplicate/foreign CID): consumed, never
@@ -325,6 +350,9 @@ mod driver {
         /// Kernel-virtual (direct-map) address of the BAR0 register block.
         bar0: u64,
         dstrd: u64,
+        guard: CommandGuard,
+        // A timed-out probe may still DMA into its temporary frame.
+        retired_probe: Option<PhysFrame>,
         admin: QueuePair,
         io: QueuePair,
         dma_buf: PhysFrame,
@@ -377,6 +405,9 @@ mod driver {
                 core::mem::replace(&mut self.dma_buf, z()),
                 core::mem::replace(&mut self.prp_list, z()),
             ] {
+                release_frame(&dev, f);
+            }
+            if let Some(f) = self.retired_probe.take() {
                 release_frame(&dev, f);
             }
             for f in self.bulk.drain(..) {
@@ -445,6 +476,8 @@ mod driver {
             let mut me = Self {
                 bar0,
                 dstrd,
+                guard: CommandGuard::default(),
+                retired_probe: None,
                 admin: QueuePair::new(0, asq, acq),
                 io: QueuePair::new(1, iosq, iocq),
                 dma_buf,
@@ -507,11 +540,17 @@ mod driver {
             create_cq.prp1 = me.io.cq.addr();
             create_cq.cdw10 = (((QUEUE_DEPTH - 1) as u32) << 16) | 1; // QSIZE | QID=1
             create_cq.cdw11 = super::nvme_create_cq_cdw11(irq);
-            if irq && me.admin.submit_and_wait(bar0, dstrd, create_cq).is_ok() {
+            if irq
+                && me
+                    .admin
+                    .submit_and_wait(&mut me.guard, bar0, dstrd, create_cq)
+                    .is_ok()
+            {
                 me.io_irq_capable = true;
             } else {
                 create_cq.cdw11 = super::nvme_create_cq_cdw11(false);
-                me.admin.submit_and_wait(bar0, dstrd, create_cq)?;
+                me.admin
+                    .submit_and_wait(&mut me.guard, bar0, dstrd, create_cq)?;
             }
 
             // Create I/O Submission Queue 1 (Admin opcode 0x01) paired with CQID 1.
@@ -520,7 +559,8 @@ mod driver {
             create_sq.prp1 = me.io.sq.addr();
             create_sq.cdw10 = (((QUEUE_DEPTH - 1) as u32) << 16) | 1; // QSIZE | QID=1
             create_sq.cdw11 = (1 << 16) | 1; // CQID=1 | PC=1
-            me.admin.submit_and_wait(bar0, dstrd, create_sq)?;
+            me.admin
+                .submit_and_wait(&mut me.guard, bar0, dstrd, create_sq)?;
 
             // Respect MDTS (Identify Controller byte 77, units of the 4 KiB
             // minimum page size; 0 = unlimited).
@@ -555,6 +595,7 @@ mod driver {
         /// never consumed early and the device must interrupt. A dead route
         /// shows up as a backstop-tick wake with no device IRQ.
         pub fn irq_probe(&mut self) -> Result<(), &'static str> {
+            self.guard.ready()?;
             let mut cmd = SqEntry::ZERO;
             cmd.cdw0 = 0x00; // NVM Flush
             cmd.nsid = 1;
@@ -566,6 +607,7 @@ mod driver {
 
         /// Issue Identify Controller (opcode 0x06, CNS=1) and return the 20-byte ASCII serial.
         pub fn identify_serial(&mut self) -> Result<[u8; 20], &'static str> {
+            self.guard.ready()?;
             mm::zero_frame(&self.dma_buf);
             let mut cmd = SqEntry::ZERO;
             cmd.cdw0 = 0x06; // Identify
@@ -589,6 +631,7 @@ mod driver {
         /// entries `list` the driver wrote) is currently granted to this
         /// device (`iommu::granted`); otherwise nothing reaches the device.
         fn submit(&mut self, io: bool, cmd: SqEntry, list: &[u64]) -> Result<u32, &'static str> {
+            self.guard.ready()?;
             let dev = self.dev;
             if !super::nvme_prps_granted(cmd.prp1, cmd.prp2, list, |a| {
                 crate::iommu::granted(&dev, a)
@@ -596,7 +639,15 @@ mod driver {
                 return Err("NVMe DMA target not granted to this device");
             }
             let q = if io { &mut self.io } else { &mut self.admin };
-            q.submit_and_wait(self.bar0, self.dstrd, cmd)
+            q.submit_and_wait(&mut self.guard, self.bar0, self.dstrd, cmd)
+        }
+
+        fn recover_probe_frame(&mut self, frame: PhysFrame) -> Result<PhysFrame, &'static str> {
+            if let Err(e) = self.guard.ready() {
+                self.retired_probe = Some(frame);
+                return Err(e);
+            }
+            Ok(frame)
         }
 
         /// P0.6 stale-buffer test: a frame granted to the device, used for a
@@ -605,6 +656,7 @@ mod driver {
         /// blocked by the IOMMU with a recorded fault and untouched memory.
         /// Returns the fault count.
         pub fn stale_dma_probe(&mut self) -> Result<usize, &'static str> {
+            self.guard.ready()?;
             let f = mm::alloc_frame().ok_or("OOM allocating stale-DMA probe frame")?;
             if crate::iommu::map_dma(&self.dev, &f, true).is_err() {
                 mm::dealloc_frame(f);
@@ -615,6 +667,7 @@ mod driver {
             cmd.prp1 = f.addr();
             cmd.cdw10 = 1;
             let granted_ok = self.submit(false, cmd, &[]).is_ok();
+            let f = self.recover_probe_frame(f)?;
             // SAFETY: `f` is our exclusively owned 4 KiB frame.
             let wrote =
                 unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(f.addr() + 4)) } != 0;
@@ -624,9 +677,13 @@ mod driver {
             mm::zero_frame(&f);
             let _ = crate::iommu::poll_faults();
             let gate_refused = self.submit(false, cmd, &[]).is_err();
+            let f = self.recover_probe_frame(f)?;
             // Bypass the gate: model a buggy/hostile descriptor naming the
             // revoked frame. Only the IOMMU stands between it and memory.
-            let _ = self.admin.submit_and_wait(self.bar0, self.dstrd, cmd);
+            let _ = self
+                .admin
+                .submit_and_wait(&mut self.guard, self.bar0, self.dstrd, cmd);
+            let f = self.recover_probe_frame(f)?;
             // SAFETY: as above; the frame is still ours (not yet freed).
             let touched =
                 unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(f.addr() + 4)) } != 0;
@@ -651,13 +708,17 @@ mod driver {
         /// device's domain must fail and leave a recorded DMA remapping fault.
         /// Returns the number of faults observed.
         pub fn unmapped_dma_probe(&mut self) -> Result<usize, &'static str> {
+            self.guard.ready()?;
             let stray = mm::alloc_frame().ok_or("OOM allocating IOMMU probe frame")?;
             let _ = crate::iommu::poll_faults();
             let mut cmd = SqEntry::ZERO;
             cmd.cdw0 = 0x06;
             cmd.prp1 = stray.addr();
             cmd.cdw10 = 1;
-            let res = self.admin.submit_and_wait(self.bar0, self.dstrd, cmd);
+            let res = self
+                .admin
+                .submit_and_wait(&mut self.guard, self.bar0, self.dstrd, cmd);
+            let stray = self.recover_probe_frame(stray)?;
             // SAFETY: `stray` is our exclusively owned 4 KiB frame.
             let touched =
                 unsafe { core::ptr::read_volatile(crate::phys::ptr::<u32>(stray.addr() + 4)) } != 0;
@@ -678,6 +739,7 @@ mod driver {
 
         /// Write one 512-byte sector to namespace 1 at `lba`.
         pub fn write_sector(&mut self, lba: u64, data: &[u8; 512]) -> Result<(), &'static str> {
+            self.guard.ready()?;
             mm::write_frame(&self.dma_buf, 0, data)?;
             let mut cmd = SqEntry::ZERO;
             cmd.cdw0 = 0x01; // NVM Write
@@ -692,6 +754,7 @@ mod driver {
 
         /// Read one 512-byte sector from namespace 1 at `lba`.
         pub fn read_sector(&mut self, lba: u64, out: &mut [u8; 512]) -> Result<(), &'static str> {
+            self.guard.ready()?;
             mm::zero_frame(&self.dma_buf);
             let mut cmd = SqEntry::ZERO;
             cmd.cdw0 = 0x02; // NVM Read
@@ -725,6 +788,7 @@ mod driver {
         /// `max_read_bytes()`) starting at 512-byte `lba` in one NVMe command,
         /// using a PRP list over the pre-mapped bounce frames.
         pub fn read_pages(&mut self, lba: u64, out: &mut [u8]) -> Result<(), &'static str> {
+            self.guard.ready()?;
             let pages = out.len() / 4096;
             if out.len() % 4096 != 0 {
                 return Err("NVMe read_pages: bad length");
@@ -772,6 +836,7 @@ mod driver {
 
         /// Read 8 consecutive 512-byte sectors (4 KiB) in a single NVMe DMA command.
         pub fn read_page(&mut self, lba: u64, out: &mut [u8; 4096]) -> Result<(), &'static str> {
+            self.guard.ready()?;
             let mut cmd = SqEntry::ZERO;
             cmd.cdw0 = 0x02; // NVM Read
             cmd.nsid = 1;
