@@ -1,5 +1,8 @@
 import io
 import runpy
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -29,6 +32,25 @@ class CancellationGate(unittest.TestCase):
         self.rows.pop()
         with self.assertRaises(ValueError):
             self.check()
+
+    def test_cli_101_samples(self):
+        # Rank 100 of 101: one slow success is allowed, two are not.
+        # A failed cancellation is never an excludable slow success.
+        rows = self.rows + ['100,5,2000000006,0,matched,reaped']
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'samples.csv'
+            for row99, expected_rc, message in [
+                (self.rows[99], 0, 'p99_ns=2000000000'),
+                ('99,5,2000000006,0,matched,reaped', 1, 'p99_ns=2000000001'),
+                ('99,5,2000000006,0,matched,timeout', 1, 'invalid cancellation evidence'),
+            ]:
+                rows[99] = row99
+                path.write_text('\n'.join([','.join(m['HEADER']), *rows]), encoding='utf8')
+                result = subprocess.run([sys.executable, str(Path(__file__).with_name('check-worker-cancel.py')),
+                                         str(path), '--planned', '101'], capture_output=True, text=True)
+                with self.subTest(row=row99):
+                    self.assertEqual(result.returncode, expected_rc)
+                    self.assertIn(message, result.stdout + result.stderr)
 
 
 if __name__ == '__main__':
