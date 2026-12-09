@@ -84,7 +84,7 @@ bad = []
 from pathlib import Path
 for path in sorted(Path(root).rglob('*.rs')):
     f = path.relative_to(root).as_posix()
-    if f == 'mm.rs' or 'proofs' in path.name:
+    if f == 'mm.rs':
         continue
     n = sum(len(pat.findall(l)) for l in path.read_text().splitlines()
             if not l.lstrip().startswith('//'))
