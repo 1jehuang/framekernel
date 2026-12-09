@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use crate::vfs::CowVfs;
 
 /// Parse an octal ASCII field from a 512-byte USTAR header.
-fn parse_octal(field: &[u8]) -> Result<usize, &'static str> {
+pub(crate) fn parse_octal(field: &[u8]) -> Result<usize, &'static str> {
     let mut val = 0usize;
     let mut digits = false;
     let mut ended = false;
@@ -62,7 +62,7 @@ fn component(part: &str) -> Result<bool, &'static str> {
     }
 }
 
-fn has_ustar_magic(hdr: &[u8]) -> bool {
+pub(crate) fn has_ustar_magic(hdr: &[u8]) -> bool {
     hdr.get(257..265) == Some(b"ustar\x0000".as_slice())
 }
 

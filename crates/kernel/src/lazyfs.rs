@@ -254,18 +254,14 @@ pub(crate) fn parse_entries(
 /// `None` for any other member (unindexed image) or a size over 256 MiB.
 pub fn index_member_size(hdr: &[u8; 512]) -> Option<usize> {
     let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
-    if &hdr[..name_end] != INDEX_NAME || &hdr[257..262] != b"ustar" || !matches!(hdr[156], 0 | b'0')
+    if &hdr[..name_end] != INDEX_NAME
+        || hdr[345] != 0
+        || !crate::tarfs::has_ustar_magic(hdr)
+        || !matches!(hdr[156], 0 | b'0')
     {
         return None;
     }
-    let mut size = 0usize;
-    for &c in hdr[124..136].iter().skip_while(|&&c| c == b' ') {
-        match c {
-            b'0'..=b'7' => size = size.checked_mul(8)?.checked_add(usize::from(c - b'0'))?,
-            0 | b' ' => break,
-            _ => return None,
-        }
-    }
+    let size = crate::tarfs::parse_octal(&hdr[124..136]).ok()?;
     (size <= 256 << 20).then_some(size)
 }
 
@@ -469,14 +465,22 @@ mod tests {
         h[..9].copy_from_slice(INDEX_NAME);
         h[124..136].copy_from_slice(b"00000001750\0");
         h[156] = b'0';
-        h[257..263].copy_from_slice(b"ustar\0");
+        h[257..265].copy_from_slice(b"ustar\x0000");
         assert_eq!(index_member_size(&h), Some(1000));
+        h[345] = b'x'; // x/.rk-index is not the root index
+        assert_eq!(index_member_size(&h), None);
+        h[345] = 0;
+        h[264] = b'1';
+        assert_eq!(index_member_size(&h), None);
+        h[264] = b'0';
         h[9] = b'x';
         assert_eq!(index_member_size(&h), None);
         h[9] = 0;
         h[124..136].copy_from_slice(b"77777777777\0");
         assert_eq!(index_member_size(&h), None);
         h[124..136].copy_from_slice(b"0000000009\0\0");
+        assert_eq!(index_member_size(&h), None);
+        h[124..136].copy_from_slice(b"0001\0garbage");
         assert_eq!(index_member_size(&h), None);
     }
 
