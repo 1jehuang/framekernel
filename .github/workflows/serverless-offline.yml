@@ -24,6 +24,7 @@ jobs:
           bash scripts/test-stackguard-receipt.sh
           bash scripts/test-smp-run-dir.sh
           python3 scripts/test-noinvpcid-log.py
+          python3 scripts/test-memcg-pressure.py
       - name: Worker mode, serial provenance, and required lifecycle receipts
         run: |
           bash scripts/test-jcode-job-serial.sh

@@ -1,0 +1,38 @@
+import runpy
+import unittest
+from pathlib import Path
+
+
+check = runpy.run_path(str(Path(__file__).with_name('check-memcg-pressure.py')))['check']
+
+
+class PressureEvidence(unittest.TestCase):
+    def setUp(self):
+        self.rows = [f'[memcg-pressure] request={i} cpu=1 peer=2 victim=1 used={4096*i} end={4096*i} cycles=7 bound=8'
+                     for i in (1, 2, 3)] + [
+            '[memcg] memory.max reached: OOM kill (SIGKILL)', 'MEMCG-LAUNCH-KILLED',
+            '[memcg-peer] PASS victim_tenant=5 domain=1 peer_tenant=6 domain=2 held_frames=1 unchanged_peer_kills=0']
+
+    def test_complete(self):
+        self.assertTrue(check(self.rows))
+
+    def test_invalid_measurement(self):
+        for i, old, new in [(0, 'peer=2', 'peer=1'), (1, 'peer=2', 'peer=3'),
+                            (1, 'used=8192', 'used=4097'), (2, 'end=12288', 'end=12000'),
+                            (1, 'cycles=7', 'cycles=8'), (2, 'bound=8', 'bound=12'),
+                            (-1, 'domain=2', 'domain=3'), (-1, 'peer_tenant=6', 'peer_tenant=5')]:
+            with self.subTest(old=old, new=new):
+                rows = self.rows.copy()
+                self.assertIn(old, rows[i])
+                rows[i] = rows[i].replace(old, new)
+                self.assertFalse(check(rows))
+
+    def test_missing_duplicate_or_early_oom(self):
+        for i in range(len(self.rows)):
+            self.assertFalse(check(self.rows[:i] + self.rows[i+1:]))
+            self.assertFalse(check(self.rows[:i] + [self.rows[i]] + self.rows[i:]))
+        self.assertFalse(check(self.rows[:2] + self.rows[3:4] + self.rows[2:3] + self.rows[4:]))
+
+
+if __name__ == '__main__':
+    unittest.main()
