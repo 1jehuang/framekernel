@@ -14,6 +14,10 @@
     }                                                                          \
   } while (0)
 int main(void) {
+#ifdef XBOOT_SCALE
+  dprintf(1, "WORKER-XBOOT-READY\n");
+  CHECK(access("/workspace/part-1023", F_OK) < 0 && errno == ENOENT);
+#endif
   int fd = open("/xboot/in.img", O_RDONLY),
       sc = open("/proc/rk/snapshot", O_RDONLY);
   CHECK(fd >= 0 && sc >= 0);

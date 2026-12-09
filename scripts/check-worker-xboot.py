@@ -10,7 +10,7 @@ def events(path):
                 if line.startswith((b'LIVE-', b'WORKER-XBOOT-', b'XBOOT-LOCAL-IMPORT'))]
 
 
-def accepted(run):
+def accepted(run, scale=False):
     producer = '\n'.join(events(run / 'producer.log'))
     source = re.fullmatch(r'LIVE-RPC controller=([1-9]\d*) id=1 ok\n'
                           r'LIVE-FREEZE controller=\1 snapshot=[1-9]\d*\n'
@@ -19,13 +19,24 @@ def accepted(run):
     if not source:
         return False
     restored = '\n'.join(events(run / 'receiver.log'))
-    return bool(re.fullmatch(r'LIVE-FREEZE controller=([1-9]\d*) snapshot=0\n'
-                             r'LIVE-RPC controller=\1 id=2 ok\n'
-                             rf'LIVE-RESTORED worker={source[2]} original={source[2]}\n'
-                             r'WORKER-XBOOT-PASS', restored)
-                and all(events(run / f'{tag}.log') == ['WORKER-XBOOT-REJECTED']
-                        for tag in ('wrongkey', 'runtime', 'peer', 'stale_base')))
+    ready = 'WORKER-XBOOT-READY\n' if scale else ''
+    verified = 'WORKER-XBOOT-BYTES preseeded=1072693248 snapshot=1048576\n' if scale else ''
+    if scale:
+        path = run / 'elapsed_ns'
+        elapsed = path.read_text() if path.is_file() else ''
+        if not re.fullmatch(r'[1-9][0-9]{0,11}\n', elapsed):
+            return False
+        if int(elapsed) > 120_000_000_000:
+            return False
+    transcript = (ready + r'LIVE-FREEZE controller=([1-9]\d*) snapshot=0\n'
+                  + verified + r'LIVE-RPC controller=\1 id=2 ok\n'
+                  rf'LIVE-RESTORED worker={source[2]} original={source[2]}\n'
+                  r'WORKER-XBOOT-PASS')
+    rejection = ready.splitlines() + ['WORKER-XBOOT-REJECTED']
+    return bool(re.fullmatch(transcript, restored) and
+                all(events(run / f'{tag}.log') == rejection
+                    for tag in ('wrongkey', 'runtime', 'peer', 'stale_base')))
 
 
-if __name__ == '__main__' and not accepted(Path(sys.argv[1])):
+if __name__ == '__main__' and not accepted(Path(sys.argv[1]), sys.argv[2:] == ['1']):
     sys.exit('missing or inconsistent worker cross-boot transcript')

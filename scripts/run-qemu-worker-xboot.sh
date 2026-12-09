@@ -8,10 +8,27 @@ d=$(mktemp -d "$PWD/target/worker-xboot.XXXXXXXX"); echo "$d"
 mkdir -p "$d/esp/EFI/BOOT" "$d/root/xboot"
 cp -a --reflink=auto "$WORKER_ROOT/." "$d/root/"
 [[ ! -e $d/root/xboot/in.img && ! -e $d/root/xboot/reject ]]
+scale=${XBOOT_SCALE:-0}; flags=(); mem=8G
+case $scale in
+  1) flags=(-DXBOOT_SCALE); mem=16G
+     cc -Wall -Wextra -Werror -O2 -Icrates/usertest -xc - -o "$d/seed" <<'C'
+#include "worker_xboot_workspace.h"
+int main(int argc, char **argv) {
+  if (argc != 2) return 2;
+  for (unsigned p = 0; p < 1023; ++p)
+    if (workspace_part(argv[1], p, 1)) return 1;
+  return 0;
+}
+C
+     [[ ! -e $d/root/workspace/part-1023 ]]
+     "$d/seed" "$d/root/workspace" ;;
+  0) ;;
+  *) exit 2 ;;
+esac
 fixture=$d/root/bin/snap_xboot
-cc -Wall -Wextra -Werror -O2 -static -DPORTABLE_PROBE -DCROSS_BOOT_EXPORT crates/usertest/live_worker_thaw.c -o "$d/root/bin/worker_producer"
+cc -Wall -Wextra -Werror -O2 -static "${flags[@]}" -DPORTABLE_PROBE -DCROSS_BOOT_EXPORT crates/usertest/live_worker_thaw.c -o "$d/root/bin/worker_producer"
 # Every producer base file is authenticated, including the dispatcher.
-cc -Wall -Wextra -Werror -O2 -static crates/usertest/worker_xboot_receiver.c -o "$d/root/bin/worker_receiver"
+cc -Wall -Wextra -Werror -O2 -static "${flags[@]}" crates/usertest/worker_xboot_receiver.c -o "$d/root/bin/worker_receiver"
 cc -Wall -Wextra -Werror -O2 -static -xc - -o "$fixture" <<'C'
 #include <unistd.h>
 #include <errno.h>
@@ -33,8 +50,10 @@ boot() {
   tar --format=ustar -C "$d/root" -cf "$d/root.tar" bin workspace usr lib64 xboot
   if [[ $tag != producer ]]; then tar -xOf "$d/root.tar" xboot/in.img | sha256sum | cmp - "$d/export.sha256"; fi
   truncate -s 0 "$d/disk"; truncate -s $(( $(stat -c %s "$d/root.tar") + 67108864 )) "$d/disk"
-  dd if="$d/root.tar" of="$d/disk" bs=512 seek=100 conv=notrunc status=none
-  scripts/stall-run.sh 90 "$d/$tag.log" timeout -k 3 300 qemu-system-x86_64 -rtc clock=vm -machine q35 -enable-kvm -cpu host -smp 1 -m 8G -nic none -nographic -serial stdio -monitor none -drive if=pflash,format=raw,readonly=on,file="$code" -drive if=pflash,format=raw,file="$d/$tag.fd" -drive if=none,id=espdisk,format=raw,file=fat:rw:"$d/esp" -device ide-hd,drive=espdisk,bootindex=1 -drive file="$d/disk",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot || rc=$?
+  dd if="$d/root.tar" of="$d/disk" bs=1M oflag=seek_bytes seek=51200 conv=notrunc status=none
+  local timing=()
+  if [[ $tag == receiver && $scale == 1 ]]; then timing=(python3 scripts/time-worker-xboot.py "$d/elapsed_ns"); fi
+  scripts/stall-run.sh 90 "$d/$tag.log" timeout -k 3 300 "${timing[@]}" qemu-system-x86_64 -rtc clock=vm -machine q35 -enable-kvm -cpu host -smp 1 -m "$mem" -nic none -nographic -serial stdio -monitor none -drive if=pflash,format=raw,readonly=on,file="$code" -drive if=pflash,format=raw,file="$d/$tag.fd" -drive if=none,id=espdisk,format=raw,file=fat:rw:"$d/esp" -device ide-hd,drive=espdisk,bootindex=1 -drive file="$d/disk",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot || rc=$?
   [[ $rc == 33 ]] || return 1; local source=Firmware; [[ $attr != 7 ]] || source=Rejected
   grep -aq "snapshot host key: $source" "$d/$tag.log"
 }
@@ -57,5 +76,5 @@ printf x >> "$fixture"
 boot stale_base "$OWNER_EFI" 3 a5
 for tag in wrongkey runtime peer stale_base; do grep -aq '^WORKER-XBOOT-REJECTED' "$d/$tag.log"; done
 [[ $owner_rc == 0 ]] || { echo "owner boot failed; see $d/receiver.log" >&2; exit "$owner_rc"; }
-python3 scripts/check-worker-xboot.py "$d"
+python3 scripts/check-worker-xboot.py "$d" "$scale"
 echo 'worker xboot: PASS'

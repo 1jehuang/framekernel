@@ -1,5 +1,29 @@
 # Warm worker cross-boot gate: owner continuation on restored internal pipes
 
+## Local 1 GiB workspace gate
+
+Set `XBOOT_SCALE=1` when invoking `scripts/run-qemu-worker-xboot.sh` with
+`WORKER_ROOT`, `OWNER_EFI` and `PEER_EFI`. Use matching QEMU-only EFI images
+built with `RK_REQUIRE_IOMMU=0` and features `jcode-workload,xboot-principal`
+(owner) or `jcode-workload,xboot-peer` (peer). The workload feature raises
+the root tar sector ceiling. Each guest uses 16 GiB, one vCPU and no NIC.
+
+The host seeds 1,023 files of 1 MiB each into the immutable base on both
+boots. The producer creates and closes one further 1 MiB file before the
+worker's first RPC and FREEZE. Before IMPORT the receiver requires that file
+to be absent. After THAW the restored controller checks every 64-bit word
+of every file against its position-dependent expected value, plus exact EOF
+on each file. Only then does it request and validate RPC 2 on the worker's
+restored internal pipes. The original worker is already reaped.
+
+`elapsed_ns` measures host-monotonic serial arrival from receiver userspace
+entry (before opening the snapshot) through the checked RPC 2 reply. The
+gate rejects samples over 120 seconds. Staging the immutable base, booting
+the receiver, and staging the exported image are outside that interval.
+The prior rejection controls still apply. This is local QEMU continuation
+with a host-backed base, not transfer of 1 GiB through the snapshot store,
+physical host loss, external client reconnection or Nitro qualification.
+
 ## Corrected fixture
 
 `57430a9` replaced `/bin/snap_xboot` with a different executable after export.

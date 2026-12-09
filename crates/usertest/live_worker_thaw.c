@@ -1,5 +1,8 @@
 /* Tests tree-internal stdio pipes only, not host-side clients, network
  * connections, durable export/import or external descriptor rebinding. */
+#ifdef XBOOT_SCALE
+#include "worker_xboot_workspace.h"
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -28,6 +31,9 @@ int main(void) {
   CHECK(ioctl(probe, 0x524b0005UL, stats) == 0 && stats[2] == (n))
   SAMPLE(0);
 #endif
+#ifdef XBOOT_SCALE
+  CHECK(workspace_part("/workspace", 1023, 1) == 0);
+#endif
   int worker = fork();
   CHECK(worker >= 0);
   if (!worker) {
@@ -48,6 +54,13 @@ int main(void) {
   int fd = open("/proc/rk/snapshot", O_RDONLY), id = -1;
   CHECK(fd >= 0);
   for (int i = 1; i <= 2; ++i) {
+#ifdef XBOOT_SCALE
+    if (i == 2) {
+      for (unsigned p = 0; p < 1024; ++p)
+        CHECK(workspace_part("/workspace", p, 0) == 0);
+      dprintf(1, "WORKER-XBOOT-BYTES preseeded=1072693248 snapshot=1048576\n");
+    }
+#endif
     char expected[256], line[512];
     snprintf(expected, sizeof expected,
              "{\"type\":\"result\",\"id\":%d,\"output\":\"    "

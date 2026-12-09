@@ -1,4 +1,5 @@
 import runpy
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,11 +32,47 @@ class WorkerBoot(unittest.TestCase):
             self.write('receiver', bad)
             self.assertFalse(accepted(self.run_dir))
 
+    def test_scale_requires_verified_bytes_response_and_bounded_time(self):
+        receipt = 'WORKER-XBOOT-BYTES preseeded=1072693248 snapshot=1048576\n'
+        log = 'WORKER-XBOOT-READY\n' + self.receiver.replace('LIVE-RPC', receipt + 'LIVE-RPC')
+        self.write('receiver', log)
+        for tag in ('wrongkey', 'runtime', 'peer', 'stale_base'):
+            self.write(tag, 'WORKER-XBOOT-READY\nWORKER-XBOOT-REJECTED')
+        timing = self.run_dir / 'elapsed_ns'
+        timing.write_text('120000000000\n')
+        self.assertTrue(accepted(self.run_dir, True))
+        timing.write_text('120000000001\n')
+        self.assertFalse(accepted(self.run_dir, True))
+        timing.write_text('123\n')
+        self.write('receiver', log.replace(receipt, ''))
+        self.assertFalse(accepted(self.run_dir, True))
+
     def test_refusal(self):
         for tag in ('wrongkey', 'runtime', 'peer', 'stale_base'):
             self.write(tag, 'WORKER-XBOOT-PASS')
             self.assertFalse(accepted(self.run_dir))
             self.write(tag, 'WORKER-XBOOT-REJECTED')
+
+    def test_workspace_checks_every_byte_and_eof(self):
+        fixture = self.run_dir / 'fixture'
+        src = '#include "worker_xboot_workspace.h"\n' + '''
+int main(int argc, char **argv) {
+    return argc != 3 || workspace_part(argv[1], 1023, argv[2][0] == 'w');
+}
+'''
+        include = Path(__file__).resolve().parents[1] / 'crates/usertest'
+        subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', '-I', str(include),
+                        '-xc', '-', '-o', fixture], input=src, text=True, check=True)
+        cmd = [fixture, self.run_dir]
+        subprocess.run(cmd + ['w'], check=True)
+        subprocess.run(cmd + ['r'], check=True)
+        file = self.run_dir / 'part-1023'
+        data = file.read_bytes()
+        for corrupt in (data[:-1], data + b'x', bytes(len(data)),
+                        data[4096:] + data[:4096],
+                        data[:517239] + bytes([data[517239] ^ 1]) + data[517240:]):
+            file.write_bytes(corrupt)
+            self.assertNotEqual(subprocess.run(cmd + ['r']).returncode, 0)
 
     def test_local_import_required(self):
         self.write('producer', self.producer.rsplit('\n', 1)[0])
