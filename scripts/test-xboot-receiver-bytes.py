@@ -44,6 +44,25 @@ class ReceiverBytes(unittest.TestCase):
                         check(self.run_dir)
             self.stage(boot, [self.payload])
 
+    def test_nonregular_receiver_member(self):
+        for kind in (tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE):
+            for order in ('only', 'before', 'after'):
+                with self.subTest(kind=kind, order=order):
+                    regular = tarfile.TarInfo('xboot/in.img')
+                    regular.size = len(self.payload)
+                    other = tarfile.TarInfo(regular.name)
+                    other.type = kind
+                    if kind != tarfile.DIRTYPE:
+                        other.linkname = 'other-file'
+                    with tarfile.open(self.run_dir / 'rootfs4.tar', 'w') as archive:
+                        if order == 'after':
+                            archive.addfile(regular, io.BytesIO(self.payload))
+                        archive.addfile(other)
+                        if order == 'before':
+                            archive.addfile(regular, io.BytesIO(self.payload))
+                    with self.assertRaisesRegex(ValueError, 'boot 4: ambiguous receiver image'):
+                        check(self.run_dir)
+
     def test_publication_chain(self):
         for name in ('published.digest', 'store/heads/workspace', 'export.img',
                      'store/objects/' + self.digest):
