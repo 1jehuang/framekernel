@@ -102,8 +102,10 @@ fn ensure_dir(vfs: &mut CowVfs, path: &str) -> Result<(), &'static str> {
 pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
     let mut off = 0usize;
     let mut count = 0usize;
-    while off + 512 <= tar.len() {
-        let hdr: &[u8; 512] = tar[off..off + 512]
+    while off < tar.len() {
+        let hdr: &[u8; 512] = tar[off..]
+            .get(..512)
+            .ok_or("truncated tar header")?
             .try_into()
             .map_err(|_| "truncated tar header")?;
         if hdr.iter().all(|&b| b == 0) {
@@ -117,6 +119,12 @@ pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
         let data_end = off.checked_add(size).ok_or("tar size overflow")?;
         if data_end > tar.len() {
             return Err("truncated tar entry");
+        }
+        let next = data_end
+            .checked_next_multiple_of(512)
+            .ok_or("tar size overflow")?;
+        if next > tar.len() {
+            return Err("truncated tar padding");
         }
         if !full.is_empty() {
             if typeflag == b'5' {
@@ -135,7 +143,7 @@ pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
                 count += 1;
             }
         }
-        off = (data_end + 511) & !511;
+        off = next;
     }
     Ok(count)
 }
@@ -495,6 +503,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bytes, &[7; 513]);
+    }
+
+    #[test]
+    fn partial_header_or_padding_is_not_a_complete_member() {
+        let tar = build_ustar(&[("tmp/file", b"x")]);
+        for (len, why) in [
+            (511, "truncated tar header"),
+            (512, "truncated tar entry"),
+            (513, "truncated tar padding"),
+            (1023, "truncated tar padding"),
+        ] {
+            let mut vfs = CowVfs::new(8);
+            assert_eq!(mount_tar(&mut vfs, &tar[..len]), Err(why));
+            assert!(vfs.read_file("/tmp", "file").is_err());
+        }
+        let mut vfs = CowVfs::new(8);
+        assert_eq!(mount_tar(&mut vfs, &tar[..1024]), Ok(1));
+        assert_eq!(&*vfs.read_file("/tmp", "file").unwrap(), b"x");
     }
 
     #[test]
