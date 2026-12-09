@@ -74,6 +74,13 @@ fi
 if [[ ${LIVE_TRANSPORT:-internal} == portable ]]; then
   grep -Fq 'snapshot host key: Firmware' "$D/serial.log"
   grep -Fxq PORTABLE-PASS <(tr -d '\r' < "$D/serial.log")
+  if [[ ${REQUIRE_PORTABLE_IMPORT:-1} == 1 ]]; then
+    python3 scripts/check-warm-worker-portable.py "$D/serial.log"
+  elif [[ ${REQUIRE_PORTABLE_IMPORT} == 0 ]]; then
+    echo 'Diagnostic run only: export/import success not required.'
+  else
+    echo 'REQUIRE_PORTABLE_IMPORT must be 0 or 1' >&2; exit 2
+  fi
 elif [[ ${LIVE_TRANSPORT:-internal} == footprint ]]; then
   python3 scripts/check-worker-footprint.py "$D/serial.log"
 elif [[ $fixture == rebind_worker_thaw ]]; then
