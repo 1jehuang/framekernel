@@ -116,3 +116,12 @@ A separate control omitted the assignment that clears `proc.live` on exit;
 its guest stopped at `private file still held before reap`. Serial SHA-256:
 `7cc2c6e7bee8eec3fd4b66d4e5d752e29dd205204a8c46a247d7b5d2fe26742b`.
 These are file-object observations, not measurements of backing-page charges.
+
+**Which counter applies?** On x86-64 guest builds, `PageBuf::new_zeroed`
+uses `mm::alloc_frame`, not `mm::alloc_frame_charged`; its `Drop` calls
+`mm::dealloc_frame`. The allowlist in `scripts/check-frame-mints.sh` labels
+this path as tmpfs/page-cache storage covered by VFS disk-delta accounting.
+Consequently a tenant `memory.current` decrement is not the expected witness
+for this particular file page. Distinguish last strong page ownership, return
+to the physical allocator, and release of logical VFS quota. The source
+allowlist alone does not establish any of those runtime events.
