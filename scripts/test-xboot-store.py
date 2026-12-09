@@ -275,6 +275,27 @@ class Publication(unittest.TestCase):
     def test_after_replace(self):
         self.crash('after-replace', b'new')
 
+    def test_lost_reply_retry_cannot_rewind_later_head(self):
+        peer = store.publish(self.root, 'peer', b'peer')
+        writer = multiprocessing.Process(target=die_at, args=(self.root, self.old, 'after-replace'))
+        writer.start()
+        try:
+            writer.join(5)
+            self.assertEqual(writer.exitcode, 81)
+            visible = hashlib.sha256(b'new').hexdigest()
+            self.assertEqual(store.read(self.root, 'ws'), b'new')
+            store.publish(self.root, 'ws', b'later', visible)
+            with self.assertRaisesRegex(ValueError, '^workspace head changed$'):
+                store.publish(self.root, 'ws', b'new', self.old)
+            self.assertEqual(store.read(self.root, 'ws'), b'later')
+            self.assertEqual(store.verified(self.root, visible), b'new')
+            self.assertEqual(store.read(self.root, 'peer'), b'peer')
+            self.assertEqual(store.verified(self.root, peer), b'peer')
+        finally:
+            if writer.is_alive():
+                writer.kill()
+            writer.join()
+
     def test_legacy_exclusive_writer_excluded_through_head_replacement(self):
         points = []
         with (self.root / 'writer.lock').open('ab') as legacy:
