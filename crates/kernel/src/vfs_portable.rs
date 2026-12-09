@@ -282,13 +282,39 @@ fn take<'a>(r: &mut &'a [u8], n: usize) -> Result<&'a [u8], VfsError> {
 fn number<const N: usize>(r: &mut &[u8]) -> Result<[u8; N], VfsError> {
     take(r, N)?.try_into().map_err(|_| BAD)
 }
-fn read_path<'a>(r: &mut &'a [u8]) -> Result<&'a str, VfsError> {
+fn path_len(r: &mut &[u8]) -> Result<usize, VfsError> {
     let n = u16::from_le_bytes(number(r)?) as usize;
+    if n == 0 || n > MAX_PATH {
+        return Err(BAD);
+    }
+    Ok(n)
+}
+fn read_path<'a>(r: &mut &'a [u8]) -> Result<&'a str, VfsError> {
+    let n = path_len(r)?;
     let p = core::str::from_utf8(take(r, n)?).map_err(|_| BAD)?;
     if !path_ok(p) {
         return Err(BAD);
     }
     Ok(p)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn prove_portable_path_length_rejected_before_payload() {
+    let n: u16 = kani::any();
+    let header = n.to_le_bytes();
+    let bytes = [header[0], header[1], 99];
+    let mut remaining = bytes.as_slice();
+    let expected = usize::from(n);
+    assert_eq!(
+        path_len(&mut remaining),
+        if (1..=MAX_PATH).contains(&expected) {
+            Ok(expected)
+        } else {
+            Err(BAD)
+        }
+    );
+    assert_eq!(remaining, &[99]);
 }
 
 impl CowVfs {
@@ -585,6 +611,15 @@ impl CowVfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_portable_path_leaves_payload_unconsumed() {
+        let mut bytes = [b'x'; MAX_PATH + 3];
+        bytes[..2].copy_from_slice(&((MAX_PATH + 1) as u16).to_le_bytes());
+        let mut remaining = bytes.as_slice();
+        assert_eq!(read_path(&mut remaining), Err(BAD));
+        assert_eq!(remaining, &bytes[2..]);
+    }
 
     fn base(extra: bool, tracked: &[u8]) -> CowVfs {
         let mut v = CowVfs::new(1 << 20);
