@@ -1,5 +1,6 @@
 import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +32,13 @@ class WorkerBoot(unittest.TestCase):
                     self.receiver.replace('snapshot=0', 'snapshot=2')):
             self.write('receiver', bad)
             self.assertFalse(accepted(self.run_dir))
+
+    def test_cli_cannot_downgrade_scale_with_invalid_arguments(self):
+        cmd = [sys.executable, Path(__file__).with_name('check-worker-xboot.py'), self.run_dir]
+        for args, rc in [((), 0), (('0',), 0), (('1',), 1), (('01',), 2),
+                         (('true',), 2), (('1', 'extra'), 2)]:
+            with self.subTest(args=args):
+                self.assertEqual(subprocess.run(cmd + list(args), capture_output=True).returncode, rc)
 
     def test_scale_requires_verified_bytes_response_and_bounded_time(self):
         receipt = 'WORKER-XBOOT-BYTES preseeded=1072693248 snapshot=1048576\n'

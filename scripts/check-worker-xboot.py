@@ -47,5 +47,11 @@ def accepted(run, scale=False):
                     for tag in ('wrongkey', 'runtime', 'peer', 'stale_base')))
 
 
-if __name__ == '__main__' and not accepted(Path(sys.argv[1]), sys.argv[2:] == ['1']):
-    sys.exit('missing or inconsistent worker cross-boot transcript')
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('run', type=Path)
+    parser.add_argument('scale', nargs='?', choices=('0', '1'), default='0')
+    args = parser.parse_args()
+    if not accepted(args.run, args.scale == '1'):
+        sys.exit('missing or inconsistent worker cross-boot transcript')
