@@ -9,9 +9,9 @@ events = []
 trees = {}
 for line in lines:
     if line.startswith('[tree]'):
-        match = re.fullmatch(r'\[tree\] roots=(\d+) data=(\d+) tables=(\d+) live=(\d+) cache=(\d+) ambiguous=(\d+) complete=(\d+)', line)
+        match = re.fullmatch(r'\[tree\] roots=(\d+) data=(\d+) tables=(\d+) live=(\d+) cache=(\d+) ambiguous=(\d+) zero=(\d+) nonzero=(\d+) complete=(\d+)', line)
         if not match or len(rows) not in (2, 4) or len(rows) in trees:
-            sys.exit(f'unexpected tree census: {line}')
+            sys.exit('unexpected tree census')
         trees[len(rows)] = tuple(map(int, match.groups()))
     elif line.startswith('[retained]'):
         match = re.fullmatch(r'\[retained\] live=(\d+) frames=(\d+) witness=(\d+) tables=(\d+) cas=(\d+) heap_bytes=(\d+)', line)
@@ -31,12 +31,12 @@ for phase, row in zip(('controller', 'warm', 'retained', 'dropped', 'reaped_reta
 
 if trees.keys() != {2, 4}:
     sys.exit('missing frozen descendant census')
-print('phase,roots,frozen_only_data,frozen_only_tables,also_live_noncache,immutable_cache,ambiguous,drop_delta_minus_candidates')
+print('phase,roots,frozen_only_data,frozen_only_tables,also_live_noncache,immutable_cache,ambiguous,zero,nonzero,drop_delta_minus_candidates')
 for i, phase in ((2, 'retained'), (4, 'reaped_retained')):
-    roots, data, tables, live, cache, ambiguous, complete = trees[i]
-    if roots != 2 or not tables or not live or not cache or complete != 1 or ambiguous:
+    roots, data, tables, live, cache, ambiguous, zero, nonzero, complete = trees[i]
+    if roots != 2 or not tables or not live or not cache or complete != 1 or ambiguous or zero + nonzero != data:
         sys.exit(f'incomplete or ambiguous tree census: {trees[i]}')
     delta = int(rows[i][1]) - int(rows[i+1][1])
-    print(phase, roots, data, tables, live, cache, ambiguous, delta-data-tables, sep=',')
+    print(phase, roots, data, tables, live, cache, ambiguous, zero, nonzero, delta-data-tables, sep=',')
 if trees[4][1] <= trees[2][1]:
     sys.exit('reaping the live worker did not reveal retained data')

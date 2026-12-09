@@ -58,3 +58,23 @@ pub fn visit_active_user_frames(mut visit: impl FnMut(u64, bool)) -> bool {
         false
     }
 }
+
+/// Single-vCPU retained fixture only. Inspect selected backed leaves in the
+/// active root, never a caller-supplied physical address. No bytes escape.
+pub fn count_zero_leaves(mut select: impl FnMut(u64) -> bool) -> (usize, usize, bool) {
+    let (mut zero, mut nonzero) = (0, 0);
+    let complete = visit_active_user_frames(|frame, table| {
+        if !table && select(frame) {
+            #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
+            {
+                use super::{walk::TableMemory, x86_64::ActiveTables};
+                if (0..512).all(|i| ActiveTables.read(frame, i) == 0) {
+                    zero += 1;
+                } else {
+                    nonzero += 1;
+                }
+            }
+        }
+    });
+    (zero, nonzero, complete)
+}

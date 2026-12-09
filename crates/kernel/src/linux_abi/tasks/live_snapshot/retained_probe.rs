@@ -147,14 +147,36 @@ fn tree_sample(store: &Store) {
             ambiguous += 1;
         }
     }
+    let (mut zero, mut nonzero) = (0, 0);
+    if complete && walked {
+        for snap in table.entries.values() {
+            for root in core::iter::once(snap.pml4).chain(snap.members.iter().map(|m| m.pml4)) {
+                paging::switch_pml4(root);
+                let (z, nz, ok) = paging::retained_tables::count_zero_leaves(|id| {
+                    let m = &mut marks[(id >> 12) as usize];
+                    if *m != DATA {
+                        return false;
+                    }
+                    *m = 0; // Count each eligible physical page once across all aliases.
+                    true
+                });
+                paging::switch_pml4(active);
+                walked &= ok;
+                zero += z;
+                nonzero += nz;
+            }
+        }
+    }
     hal::kprintln!(
-        "[tree] roots={} data={} tables={} live={} cache={} ambiguous={} complete={}",
+        "[tree] roots={} data={} tables={} live={} cache={} ambiguous={} zero={} nonzero={} complete={}",
         roots,
         data,
         tables,
         live,
         cache,
         ambiguous,
+        zero,
+        nonzero,
         (complete && walked) as u8
     );
 }
