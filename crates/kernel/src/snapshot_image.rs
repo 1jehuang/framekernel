@@ -271,6 +271,23 @@ pub fn put_body(
     }
 }
 
+fn wire_total(total: usize, chunk: usize, limit: usize) -> Option<usize> {
+    total.checked_add(chunk).filter(|n| *n <= limit)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn prove_wire_total_composes_with_trailer() {
+    let (trailer, a, b, limit): (usize, usize, usize, usize) = kani::any();
+    let actual = wire_total(trailer, a, limit).and_then(|n| wire_total(n, b, limit));
+    // Three x86_64 lengths fit in u128, even when their native sum wraps.
+    let mathematical = trailer as u128 + a as u128 + b as u128;
+    assert_eq!(
+        actual,
+        (mathematical <= limit as u128).then_some(mathematical as usize)
+    );
+}
+
 impl SnapImage {
     /// Add page `vaddr` of process `proc` with contents `data` (dedupes
     /// onto identical bytes only). `false`: digest collision, image refused.
@@ -320,7 +337,7 @@ impl SnapImage {
     pub(crate) fn encode_bounded(&self, limit: usize, trailer: usize) -> Option<Vec<u8>> {
         let mut total = trailer;
         self.emit(|chunk| {
-            total = total.checked_add(chunk.len()).filter(|n| *n <= limit)?;
+            total = wire_total(total, chunk.len(), limit)?;
             Some(())
         })?;
         let mut out = Vec::new();
