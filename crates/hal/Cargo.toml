@@ -7,6 +7,8 @@ edition = "2024"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)'] }
 
 [features]
+# Replay the boot map transition at the shipped capacity under Kani.
+kani-full-boot-map = []
 retained-probe = []
 # Test build: deliberately overflow a guarded kernel stack and pass on #DF.
 stack-guard-test = []

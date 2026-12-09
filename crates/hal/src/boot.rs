@@ -11,9 +11,9 @@ use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PAGE_SIZE: u64 = 4096;
-#[cfg(not(kani))]
+#[cfg(any(not(kani), feature = "kani-full-boot-map"))]
 pub const MAX_MEMORY_REGIONS: usize = 128;
-#[cfg(kani)]
+#[cfg(all(kani, not(feature = "kani-full-boot-map")))]
 pub const MAX_MEMORY_REGIONS: usize = 4;
 
 /// A contiguous range of usable physical RAM (4 KiB page-aligned).
@@ -835,7 +835,8 @@ mod region_table_proofs {
     /// No assumption that the table is sorted, or that the stored total is
     /// correct: this checks what the update changes, not firmware provenance.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[cfg_attr(feature = "kani-full-boot-map", kani::unwind(130))]
+    #[cfg_attr(not(feature = "kani-full-boot-map"), kani::unwind(6))]
     fn arbitrary_boot_region_update_preserves_unaffected_slots() {
         let mut info = BootInfo::empty();
         let n: usize = kani::any();
@@ -858,7 +859,11 @@ mod region_table_proofs {
             info.total_usable_bytes,
             total.saturating_add(if extend || append { len } else { 0 })
         );
-        for (i, old) in before.iter().enumerate() {
+        // An unconstrained observer checks every slot without an assertion loop.
+        {
+            let i: usize = kani::any();
+            kani::assume(i < MAX_MEMORY_REGIONS);
+            let old = &before[i];
             let expected = if append && i == n {
                 MemoryRegion { start, len }
             } else if extend && i + 1 == n {
