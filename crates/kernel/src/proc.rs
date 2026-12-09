@@ -284,6 +284,9 @@ pub(crate) fn check_exit_workspace_ownership() -> Result<(), &'static str> {
         for _ in 0..16 {
             let probe = hal::pagebuf::PageBuf::new_zeroed().ok_or("exit probe allocation")?;
             if probe.phys() == private_frame {
+                if probe.as_slice().iter().any(|byte| *byte != 0) {
+                    return Err("reissued private file frame was not zeroed");
+                }
                 reused = true;
                 break;
             }
@@ -292,7 +295,7 @@ pub(crate) fn check_exit_workspace_ownership() -> Result<(), &'static str> {
         if !reused {
             return Err("private frame not reissued within 16 probes before reap");
         }
-        crate::kprintln!("exit frame probe: exact private frame reissued before reap");
+        crate::kprintln!("exit frame probe: exact private frame reissued before reap; all 4096 bytes zero");
     }
     let (vfs, _) = table
         .get(parent)
