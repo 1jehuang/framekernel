@@ -183,6 +183,12 @@ pub fn mount_tar_from_nvme(
             lba = next;
             continue;
         }
+        if matches!(header[156], 0 | b'0') {
+            // The actual write checks again. This check avoids buffering a
+            // member already known to exceed the destination's quota.
+            vfs.check_write_quota("/", &path, size)
+                .map_err(|_| "tar vfs write failed")?;
+        }
         let capacity = sectors
             .checked_add(1)
             .and_then(|n| n.checked_mul(512))
@@ -471,6 +477,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bytes, &[7; 513]);
+    }
+
+    #[test]
+    fn nvme_import_checks_replacement_quota_before_buffering_payload() {
+        let mut vfs = CowVfs::new(4);
+        vfs.write_file("/tmp", "dst", b"kept").unwrap();
+        for (data, expected) in [
+            (&b"large"[..], Err("tar vfs write failed")),
+            (&b"next"[..], Ok(1)),
+        ] {
+            let tar = build_ustar(&[("tmp/dst", data)]);
+            let mut reads = Vec::new();
+            let result = mount_tar_from_nvme(
+                |lba, out| {
+                    reads.push(lba);
+                    sectors(&tar)(lba, out)
+                },
+                0,
+                tar.len() / 512,
+                &mut vfs,
+            );
+            assert_eq!(result, expected);
+            if result.is_err() {
+                assert_eq!(reads, [0]);
+                assert_eq!(&*vfs.read_file("/tmp", "dst").unwrap(), b"kept");
+            } else {
+                assert_eq!(reads, [0, 1, 2]);
+                assert_eq!(&*vfs.read_file("/tmp", "dst").unwrap(), b"next");
+            }
+            assert_eq!(vfs.usage().bytes, 4);
+        }
     }
 
     #[test]
