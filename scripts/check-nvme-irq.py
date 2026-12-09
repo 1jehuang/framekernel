@@ -3,9 +3,15 @@ import re
 import sys
 
 prefix = b'[rust-kernel] NVMe irq_live='
+error = 'FAIL: expected one complete exercised NVMe IRQ receipt'
+row = None
 with open(sys.argv[1], 'rb') as serial:
-    rows = [line.rstrip(b'\r\n') for line in serial if line.startswith(prefix)]
+    for line in serial:
+        if line.startswith(prefix):
+            if row is not None:
+                sys.exit(error)
+            row = line.rstrip(b'\r\n')
 match = re.fullmatch(re.escape(prefix) +
-    rb'true polls=0 irq_cmds=([1-9][0-9]{0,19}) irq_wakes=(0|[1-9][0-9]{0,19}) device_irqs=([1-9][0-9]{0,19})', rows[0]) if len(rows) == 1 else None
+    rb'true polls=0 irq_cmds=([1-9][0-9]{0,19}) irq_wakes=(0|[1-9][0-9]{0,19}) device_irqs=([1-9][0-9]{0,19})', row) if row is not None else None
 if not match or any(int(field) >= 1 << 64 for field in match.groups()):
-    sys.exit('FAIL: expected one complete exercised NVMe IRQ receipt')
+    sys.exit(error)
