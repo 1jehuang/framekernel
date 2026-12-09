@@ -15,6 +15,7 @@ for attempt in 1 2 3; do
   IOMMU=ir "$ROOT/scripts/run-qemu.sh" | tee "$LOG"
   rc=${PIPESTATUS[0]}
   set -e
+  [[ $rc -eq 0 ]] || { echo "FAIL: attempt $attempt kernel suite rc=$rc" >&2; exit 1; }
   grep -q 'NVMe irq_live=.* UNEXERCISED' "$LOG" || break
   echo "iommu-ir: NVMe IRQ path unexercised (attempt $attempt), rebooting" >&2
 done

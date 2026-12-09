@@ -14,6 +14,7 @@ for attempt in 1 2 3; do
   AMD_IOMMU_MODE=amdir "$ROOT/scripts/run-qemu-amd-iommu.sh" 2>&1 | tee "$LOG"
   rc=${PIPESTATUS[0]}
   set -e
+  [[ $rc -eq 0 ]] || { echo "FAIL: attempt $attempt AMD-Vi suite rc=$rc" >&2; exit "$rc"; }
   grep -q 'NVMe irq_live=.* UNEXERCISED' "$LOG" || break
   echo "amd-iommu-ir: NVMe IRQ path unexercised (attempt $attempt), rebooting" >&2
 done
