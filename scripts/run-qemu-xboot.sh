@@ -59,6 +59,12 @@ mkvars keyA 3 a5; mkvars keyB 3 5a; mkvars keyRT 7 a5
 boot() { # n vars
   local n=$1 vars=$2 img="$RUN/nvme$1.img"
   tar --format=ustar -C "$STAGE" -cf "$RUN/rootfs$n.tar" bin xboot
+  if [[ $n != 1 ]]; then
+    # Verify the sealed object actually staged for this fresh receiver, not
+    # just its length or the boot-local snapshot handle returned by IMPORT.
+    tar -xOf "$RUN/rootfs$n.tar" xboot/in.img | sha256sum > "$RUN/boot$n-image.sha256"
+    cmp "$RUN/export-image.sha256" "$RUN/boot$n-image.sha256"
+  fi
   truncate -s 64M "$img"
   dd if="$RUN/rootfs$n.tar" of="$img" bs=512 seek=100 conv=notrunc status=none
   set +e
@@ -87,8 +93,10 @@ tr -d '\r' < "$RUN/boot1.log" | awk '/^XBOOT-END/{f=0} f; /^XBOOT-IMG/{f=1}' | x
 want=$(tr -d '\r' < "$RUN/boot1.log" | sed -n 's/^XBOOT-IMG n=//p')
 [[ $(stat -c %s "$STAGE/xboot/in.img") == "$want" ]] || { echo "image capture size mismatch" >&2; exit 1; }
 
-boot 2 keyA; need 2 XBOOT-THAWED
+boot 2 keyA; need 2 'snapshot host key: Firmware'; need 2 XBOOT-THAWED
 touch "$STAGE/xboot/expect_reject"
-boot 3 keyB; need 3 XBOOT-REJECTED
+# Missing firmware keys also reject the image via the per-boot fallback.
+# That must not count as a successful wrong-provisioned-key control.
+boot 3 keyB; need 3 'snapshot host key: Firmware'; need 3 XBOOT-REJECTED
 boot 4 keyRT; need 4 'snapshot host key: Rejected'; need 4 XBOOT-REJECTED
 echo "xboot: PASS (image $want bytes)"
