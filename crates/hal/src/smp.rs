@@ -20,6 +20,8 @@ pub(crate) const SIPI_VECTOR: u32 = (TRAMPOLINE_ADDR >> 12) as u32;
 pub(crate) const MB_CR3: usize = 0xF00;
 pub(crate) const MB_ENTRY: usize = 0xF08;
 pub(crate) const MB_STACK: usize = 0xF10;
+const MB_CLAIM: usize = 0xF18;
+const MB_X2: usize = 0xF4C;
 pub(crate) const MB_GDT: usize = 0xF20;
 pub(crate) const MB_GDTR: usize = 0xF38;
 pub(crate) const MB_PROGRESS: usize = 0xF48;
@@ -58,7 +60,40 @@ pub(crate) const BOOT_GDT: [u64; 3] = [0, 0x00AF_9A00_0000_FFFF, 0x00CF_9200_000
         0xEA, 0x80, 0x80, 0x08, 0x00,       // jmp 0x08:0x8080
     ];
 
-// 64-bit trampoline at 0x8080: progress=2, data selectors, rsp/rax from the
+// First long-mode instructions. IF is clear and no stack exists. Read this
+// AP's actual LAPIC, not CPUID. In BSP x2 mode promote an INIT-reset xAPIC
+// before reading its full ID. Legacy MMIO uses the firmware identity map.
+// Only a successful one-shot claim can fall through to the stack load.
+#[rustfmt::skip]
+const GUARD: [u8; 91] = [
+    0xb9, 0x1b, 0x00, 0x00, 0x00,                   // mov ecx,0x1b
+    0x0f, 0x32,                                     // rdmsr
+    0xa9, 0x00, 0x08, 0x00, 0x00,                   // test eax,0x800
+    0x74, 0x4a,                                     // jz park
+    0xa9, 0x00, 0x04, 0x00, 0x00,                   // test eax,0x400
+    0x75, 0x11,                                     // jnz x2
+    0x80, 0x3c, 0x25, 0x4c, 0x8f, 0x00, 0x00, 0x00, // cmp byte ptr [0x8f4c],0
+    0x74, 0x10,                                     // je legacy
+    0x0d, 0x00, 0x04, 0x00, 0x00,                   // or eax,0x400
+    0x0f, 0x30,                                     // wrmsr
+    0xb9, 0x02, 0x08, 0x00, 0x00,                   // x2: mov ecx,0x802
+    0x0f, 0x32,                                     // rdmsr
+    0xeb, 0x12,                                     // jmp claim
+    0x48, 0xc1, 0xe2, 0x20,                         // legacy: shl rdx,32
+    0x25, 0x00, 0xf0, 0xff, 0xff,                   // and eax,0xfffff000
+    0x48, 0x09, 0xd0,                               // or rax,rdx
+    0x8b, 0x40, 0x20,                               // mov eax,[rax+0x20]
+    0xc1, 0xe8, 0x18,                               // shr eax,24
+    0x3d, 0xff, 0x00, 0x00, 0x00,                   // claim: cmp eax,255
+    0x73, 0x10,                                     // jae park
+    0xba, 0xff, 0xff, 0xff, 0xff,                   // mov edx,-1
+    0xf0, 0x0f, 0xb1, 0x14, 0x25, 0x18, 0x8f, 0x00, 0x00, // lock cmpxchg dword ptr [0x8f18],edx
+    0x74, 0x03,                                     // je ok
+    0xf4,                                           // park: hlt
+    0xeb, 0xfd,                                     // jmp park
+];
+
+// After the guard: progress=2, data selectors, rsp/rax from the
 // mailbox, jmp rax.
 #[rustfmt::skip]
     const CODE64: [u8; 37] = [
@@ -81,9 +116,12 @@ pub(crate) fn build_boot_page(cr3: u64, entry: u64) -> Option<[u8; 4096]> {
     }
     let mut p = [0u8; 4096];
     p[..CODE16.len()].copy_from_slice(&CODE16);
-    p[CODE64_OFF..CODE64_OFF + CODE64.len()].copy_from_slice(&CODE64);
+    p[CODE64_OFF..CODE64_OFF + GUARD.len()].copy_from_slice(&GUARD);
+    let body = CODE64_OFF + GUARD.len();
+    p[body..body + CODE64.len()].copy_from_slice(&CODE64);
     p[MB_CR3..MB_CR3 + 4].copy_from_slice(&(cr3 as u32).to_le_bytes());
     p[MB_ENTRY..MB_ENTRY + 8].copy_from_slice(&entry.to_le_bytes());
+    p[MB_CLAIM..MB_CLAIM + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     p[MB_STACK..MB_STACK + 8].copy_from_slice(&0x9FF0u64.to_le_bytes());
     let mut i = 0;
     while i < 3 {
@@ -238,10 +276,11 @@ mod imp {
 
         // Refuse to start APs if CR3 does not fit the 32-bit mailbox slot
         // (the real-mode trampoline loads CR3 with a 32-bit `mov`).
-        let Some(page) = build_boot_page(cr3, ap_entry64 as *const () as u64) else {
+        let Some(mut page) = build_boot_page(cr3, ap_entry64 as *const () as u64) else {
             crate::kprintln!("[rust-kernel] SMP: CR3 {cr3:#x} above 4 GiB; APs not started");
             return 1;
         };
+        page[MB_X2] = u8::from(crate::lapic::is_x2apic());
         // SAFETY: Low memory 0x8000..0x9000 is identity-mapped and unused after
         // ExitBootServices; the page image is validated by `proofs`.
         unsafe {
@@ -287,6 +326,10 @@ mod imp {
             };
             core::mem::forget(stack);
             INVITED.store(u32::from(apic_id), Ordering::Release);
+            // SAFETY: naturally aligned atomic in the reserved trampoline page.
+            // Pairs with the locked CMPXCHG, publishing the initialized stack.
+            unsafe { AtomicU32::from_ptr(crate::phys::ptr(TRAMPOLINE_ADDR + MB_CLAIM as u64)) }
+                .store(u32::from(apic_id), Ordering::Release);
             let online = || ONLINE_CPUS.load(Ordering::Acquire) >= expected;
             let wait_us = |micros: u64| {
                 let t0 = crate::rng::rdtsc();
@@ -410,7 +453,7 @@ mod proofs {
     /// segment; SIPI targets the page; CR3 above 4 GiB is refused instead of
     /// being truncated.
     #[kani::proof]
-    #[kani::unwind(80)]
+    #[kani::unwind(100)]
     fn prove_boot_page_consistent() {
         let cr3: u64 = kani::any();
         let entry: u64 = kani::any();
@@ -423,7 +466,7 @@ mod proofs {
         assert!(SIPI_VECTOR <= 0xFF);
         // Layout: code16 < code64 < mailbox, all within the page.
         assert!(CODE16.len() <= CODE64_OFF);
-        assert!(CODE64_OFF + CODE64.len() <= MB_CR3);
+        assert!(CODE64_OFF + GUARD.len() + CODE64.len() <= MB_CR3);
         assert!(MB_PROGRESS < 4096);
         // code16 operands.
         assert_eq!(&CODE16[5..7], &[0xC6, 0x06]);
@@ -446,7 +489,12 @@ mod proofs {
         assert_eq!(&CODE64[34..36], &[0xFF, 0xE0]);
         // Image carries the code and the mailbox values.
         assert_eq!(&p[..CODE16.len()], &CODE16[..]);
-        assert_eq!(&p[CODE64_OFF..CODE64_OFF + CODE64.len()], &CODE64[..]);
+        let body = CODE64_OFF + GUARD.len();
+        assert_eq!(&p[CODE64_OFF..body], &GUARD[..]);
+        assert_eq!(u32_at(&GUARD, 24), t + MB_X2 as u64);
+        assert_eq!(u32_at(&GUARD, 82), t + MB_CLAIM as u64);
+        assert_eq!(u32_at(&p, MB_CLAIM), u32::MAX as u64);
+        assert_eq!(&p[body..body + CODE64.len()], &CODE64[..]);
         assert_eq!(u32_at(&p, MB_CR3), cr3);
         assert_eq!(u64_at(&p, MB_ENTRY), entry);
         assert_eq!(u64_at(&p, MB_STACK) % 16, 0);
