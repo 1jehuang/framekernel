@@ -5,7 +5,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RK_LEASES=1 "$ROOT/scripts/run-qemu-rustc-smp4.sh"
-LOG="$ROOT/target/qemu-rustc.serial.log"
+LOG="${RUSTC_QEMU_RUN_DIR:-$ROOT/target}/qemu-rustc.serial.log"
 line=$(grep -F 'thread leases: taken=' "$LOG" | head -n1 || true)
 taken=$(sed -nE 's/.* taken=([0-9]+).*/\1/p' <<<"$line")
 if [[ -z "$taken" || "$taken" -eq 0 ]]; then

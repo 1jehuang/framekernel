@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Stub only the expensive guest runner. Execute both production wrappers.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+tmp=$(mktemp -d); trap 'rm -rf -- "$tmp"' EXIT
+mkdir -p "$tmp"/{target,scripts,isolated}
+cp "$here"/run-qemu-{rustc-smp4,smp4-leases}.sh "$tmp/scripts/"
+printf '#!/bin/sh\nexit 0\n' > "$tmp/scripts/run-qemu-rustc.sh"
+chmod +x "$tmp/scripts/run-qemu-rustc.sh"
+cat > "$tmp/markers" <<'LOG'
+[rust-kernel] scheduler acceptance: pingpong/hog/futex passed preempts=20 switches=10 ap_ticks=5 overlap=2
+[rust-kernel] idle kick: AP futex wake of the halted BSP root status=0 masked_halts=0
+[rust-kernel] thread leases: taken=4 fault_merges=0 in_place=0 miss=[] golden status=0
+[rust-kernel] thread lease teardown: kill/exit/exec during lease status=0 reclaimed=4
+[rust-kernel] cgroup cpu acceptance: cpu.stat billed busy/not idle, cpu.weight, cgroup.procs/threads
+LOG
+export RUSTC_QEMU_RUN_DIR="$tmp/isolated"
+log=qemu-rustc.serial.log
+cp "$tmp/markers" "$tmp/target/$log"
+: > "$RUSTC_QEMU_RUN_DIR/$log"
+if "$tmp/scripts/run-qemu-smp4-leases.sh"; then echo 'accepted stale shared log' >&2; exit 1; fi
+# Scheduler markers present only in isolated run; lease markers only in stale log.
+head -2 "$tmp/markers" > "$RUSTC_QEMU_RUN_DIR/$log"
+if "$tmp/scripts/run-qemu-smp4-leases.sh"; then echo 'accepted stale lease receipt' >&2; exit 1; fi
+: > "$tmp/target/$log"
+cp "$tmp/markers" "$RUSTC_QEMU_RUN_DIR/$log"
+"$tmp/scripts/run-qemu-smp4-leases.sh"

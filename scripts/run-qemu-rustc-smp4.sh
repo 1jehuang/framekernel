@@ -5,7 +5,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUSTC_SMP=4 "$ROOT/scripts/run-qemu-rustc.sh"
-LOG="$ROOT/target/qemu-rustc.serial.log"
+LOG="${RUSTC_QEMU_RUN_DIR:-$ROOT/target}/qemu-rustc.serial.log"
 line=$(grep -F 'scheduler acceptance: pingpong/hog/futex passed' "$LOG" | head -n1)
 ticks=$(sed -nE 's/.* ap_ticks=([0-9]+).*/\1/p' <<<"$line")
 if [[ -z "$ticks" || "$ticks" -eq 0 ]]; then
