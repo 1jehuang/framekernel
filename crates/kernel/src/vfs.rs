@@ -1623,13 +1623,20 @@ impl VfsState {
     /// number was ever pinned or moved, later files there get a fresh one.
     /// Returns a surviving hard link that inherits `path`'s byte charge.
     fn forget_ino(&mut self, path: &str) -> Option<String> {
-        if self.inos.dir_birth.contains_key(path) {
+        let has_birth = self.inos.dir_birth.contains_key(path);
+        if has_birth {
             Arc::make_mut(&mut self.inos).dir_birth.remove(path);
         }
         if self.inos.dir_id.contains_key(path) {
             let t = Arc::make_mut(&mut self.inos);
             if let Some(id) = t.dir_id.remove(path) {
                 t.dir_name.remove(&id);
+            }
+            // A pinned base directory used the default path hash. Reserve a
+            // replacement number only now, when that hash actually retires.
+            if !has_birth && !t.by_path.contains_key(path) {
+                t.by_path.insert(path.to_string(), fresh_ino());
+                return None;
             }
         }
         if !self.inos.by_path.contains_key(path) {

@@ -674,6 +674,24 @@ mod tests {
     }
 
     #[test]
+    fn pinning_base_directory_does_not_change_portable_workspace() {
+        let mut v = CowVfs::new(100);
+        let before = v.snapshot().encode_portable_delta().unwrap();
+        let (_, _, _, pin, _) = v.open_rooted_pinned("/", "/proc", true).unwrap();
+        let pin = pin.unwrap();
+        assert_eq!(pin.ino(), path_ino("/proc"));
+        assert_eq!(v.snapshot().encode_portable_delta().unwrap(), before);
+        v.rmdir("/", "/proc").unwrap();
+        let removed = v.snapshot().encode_portable_delta().unwrap();
+        let mut target = CowVfs::new(100).portable_import_target();
+        target.apply_portable_delta(&removed).unwrap();
+        for fs in [&mut v, &mut target] {
+            fs.write_file("/", "/proc", b"replacement").unwrap();
+            assert_ne!(fs.ino("/proc"), pin.ino());
+        }
+    }
+
+    #[test]
     fn portable_unlinked_open_file_has_no_visible_alias() {
         let mut v = CowVfs::new(100);
         v.write_file("/tmp", "orphan", b"data").unwrap();

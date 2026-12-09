@@ -330,11 +330,6 @@ impl CowVfs {
                 None => {
                     let id = fresh_ino();
                     let t = Arc::make_mut(&mut st.inos);
-                    // Preserve st_ino across rename, but never give it to a
-                    // replacement at the same pathname after rmdir.
-                    if !t.dir_birth.contains_key(&b) {
-                        t.by_path.insert(b.clone(), ino);
-                    }
                     t.dir_id.insert(b.clone(), id);
                     t.dir_name.insert(id, b.clone());
                     id
