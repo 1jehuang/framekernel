@@ -239,7 +239,7 @@ pub fn cpu_reset() {
     CPU_KERN.store(0, Relaxed);
     CPU_IDLE.store(0, Relaxed);
     CPU_START.store(hal::rng::rdtsc(), Relaxed);
-    CPU_WEIGHT.store(CPU_WEIGHT_DFL, Relaxed);
+    set_cpu_weight(CPU_WEIGHT_DFL);
     if let Some(slot) = CPU_STAT_LAST
         .lock()
         .get_mut(hal::mm::current_domain() as usize)
@@ -266,10 +266,30 @@ pub fn cpu_stat_monotone(usage_usec: u64, system_usec: u64) -> (u64, u64) {
 /// for the control plane; one tenant runs per host session, so it has no
 /// sibling to be weighted against yet.
 const CPU_WEIGHT_DFL: u64 = 100;
-static CPU_WEIGHT: AtomicU64 = AtomicU64::new(CPU_WEIGHT_DFL);
+struct CpuWeights([AtomicU64; hal::mm::CHARGE_DOMAINS]);
+
+impl CpuWeights {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(CPU_WEIGHT_DFL) }; hal::mm::CHARGE_DOMAINS])
+    }
+
+    fn get(&self, domain: usize) -> u64 {
+        self.0
+            .get(domain)
+            .map_or(CPU_WEIGHT_DFL, |w| w.load(Relaxed))
+    }
+
+    fn set(&self, domain: usize, weight: u64) {
+        if let Some(w) = self.0.get(domain) {
+            w.store(weight, Relaxed);
+        }
+    }
+}
+
+static CPU_WEIGHTS: CpuWeights = CpuWeights::new();
 
 pub fn cpu_weight() -> u64 {
-    CPU_WEIGHT.load(Relaxed)
+    CPU_WEIGHTS.get(hal::mm::current_domain() as usize)
 }
 
 /// Linux `cpu_weight_write_u64` + kernfs parsing: a decimal in 1..=10000
@@ -281,7 +301,7 @@ pub fn parse_cpu_weight(src: &[u8]) -> Result<u64, i64> {
 }
 
 pub fn set_cpu_weight(w: u64) {
-    CPU_WEIGHT.store(w, Relaxed);
+    CPU_WEIGHTS.set(hal::mm::current_domain() as usize, w);
 }
 
 #[cfg(test)]
@@ -301,6 +321,19 @@ mod cpu_tests {
             .map(|_| guard_wait_cycles(202, 2506, false))
             .sum();
         assert_eq!(parallel, 0);
+    }
+
+    #[test]
+    fn cpu_weight_reset_leaves_peer_unchanged() {
+        let weights = CpuWeights::new();
+        weights.set(1, 40);
+        weights.set(2, 800);
+        assert_eq!(weights.get(1), 40);
+        weights.set(1, CPU_WEIGHT_DFL);
+        weights.set(hal::mm::CHARGE_DOMAINS, 900);
+        assert_eq!(weights.get(1), CPU_WEIGHT_DFL);
+        assert_eq!(weights.get(2), 800);
+        assert_eq!(weights.get(hal::mm::CHARGE_DOMAINS), CPU_WEIGHT_DFL);
     }
 
     #[test]
