@@ -16,6 +16,16 @@ def die_at(root, old, boundary):
     store.publish(root, 'ws', b'new', old, checkpoint)
 
 
+def compete(root, old, payload, gate):
+    gate.wait(timeout=10)
+    try:
+        store.publish(root, 'ws', payload, old)
+    except ValueError as error:
+        if str(error) != 'workspace head changed':
+            raise
+        raise SystemExit(17)
+
+
 class Publication(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -41,6 +51,26 @@ class Publication(unittest.TestCase):
 
     def test_after_replace(self):
         self.crash('after-replace', b'new')
+
+    def test_competing_writers_ack_exactly_one_successor(self):
+        gate = multiprocessing.Barrier(2)
+        payloads = (b'left', b'right')
+        writers = [multiprocessing.Process(target=compete, args=(self.root, self.old, p, gate))
+                   for p in payloads]
+        try:
+            for writer in writers:
+                writer.start()
+            for writer in writers:
+                writer.join(12)
+            codes = [writer.exitcode for writer in writers]
+            self.assertCountEqual(codes, [0, 17])
+            self.assertEqual(store.read(self.root, 'ws'), payloads[codes.index(0)])
+            self.assertEqual(store.verified(self.root, self.old), b'old')
+        finally:
+            for writer in writers:
+                if writer.is_alive():
+                    writer.kill()
+                    writer.join()
 
     def test_fsync_failures(self):
         sync = store.syncdir
