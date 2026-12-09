@@ -520,8 +520,16 @@ pub(crate) fn decode_proc_header(
 // Section decoders, split out of `SnapImage::decode` so each has its own
 // Kani harness (proofs.rs). Behaviour is identical to the inline code.
 
+fn section_count<const WIDTH: usize>(r: &mut Reader<'_>, max: usize) -> Result<usize, ImageError> {
+    let n = r.count(max)?;
+    if n > r.b.len() / WIDTH {
+        return Err(ImageError::Truncated);
+    }
+    Ok(n)
+}
+
 pub(crate) fn decode_files(r: &mut Reader<'_>) -> Result<Vec<(String, CasDigest)>, ImageError> {
-    let nfiles = r.count(MAX_RECORDS)?;
+    let nfiles = section_count::<41>(r, MAX_RECORDS)?; // length, at least '/', digest
     seq(records(r, nfiles, 256, (), |b, ()| {
         let mut r = Reader { b };
         Ok((decode_file_entry(&mut r)?, (), r.b))
@@ -545,7 +553,7 @@ pub(crate) fn decode_file_entry(r: &mut Reader<'_>) -> Result<(String, CasDigest
 }
 
 pub(crate) fn decode_blobs(r: &mut Reader<'_>) -> Result<Vec<Vec<u8>>, ImageError> {
-    let nblobs = r.count(MAX_RECORDS)?;
+    let nblobs = section_count::<8>(r, MAX_RECORDS)?; // empty blob still has a length
     seq(records(r, nblobs, 64, (), |b, ()| {
         let mut r = Reader { b };
         Ok((decode_blob(&mut r)?, (), r.b))
@@ -558,7 +566,7 @@ pub(crate) fn decode_blob(r: &mut Reader<'_>) -> Result<Vec<u8>, ImageError> {
 }
 
 pub(crate) fn decode_vmas(r: &mut Reader<'_>) -> Result<Vec<VmaRecord>, ImageError> {
-    let nvmas = r.count(MAX_RECORDS)?;
+    let nvmas = section_count::<25>(r, MAX_RECORDS)?; // three words and file tag
     seq(records(r, nvmas, 1024, (), |b, ()| {
         let mut r = Reader { b };
         Ok((decode_vma(&mut r)?, (), r.b))
@@ -589,7 +597,7 @@ pub(crate) fn decode_pages(
     bodies: &BTreeMap<CasDigest, Vec<u8>>,
     nfiles: usize,
 ) -> Result<Vec<(u64, PageBody)>, ImageError> {
-    let npages = r.count(MAX_PAGES)?;
+    let npages = section_count::<9>(r, MAX_PAGES)?; // address and zero-page tag
     let cap = r.b.len() / 9;
     seq(records(r, npages, cap, None, |b, mut last| {
         let mut r = Reader { b };
@@ -910,6 +918,27 @@ mod tests {
         wire[..8].copy_from_slice(MAGIC_V4);
         wire[legacy_len..legacy_len + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(SnapImage::decode(&wire), Err(ImageError::TooLarge));
+    }
+
+    #[test]
+    fn section_decoders_preflight_before_first_record() {
+        fn check<T>(row: &[u8], decode: impl Fn(&mut Reader<'_>) -> Result<Vec<T>, ImageError>) {
+            let mut wire = 1u64.to_le_bytes().to_vec();
+            wire.extend_from_slice(row);
+            assert_eq!(decode(&mut Reader { b: &wire }).unwrap().len(), 1);
+            wire[..8].copy_from_slice(&2u64.to_le_bytes());
+            wire.extend_from_slice(&row[..row.len() - 1]);
+            let mut r = Reader { b: &wire };
+            assert!(matches!(decode(&mut r), Err(ImageError::Truncated)));
+            assert_eq!(r.b, &wire[8..]);
+        }
+        let mut file = [0; 41];
+        file[0] = 1;
+        file[8] = b'/';
+        check(&file, decode_files);
+        check(&[0; 8], decode_blobs);
+        check(&[0; 25], decode_vmas);
+        check(&[0; 9], |r| decode_pages(r, &BTreeMap::new(), 0));
     }
 
     #[test]
