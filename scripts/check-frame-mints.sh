@@ -81,10 +81,12 @@ ALLOWED = {
 root = sys.argv[1]
 pat = re.compile(r'\bmm::(?:alloc_frame|alloc_contiguous)\b')
 bad = []
-for f in sorted(os.listdir(root)):
-    if not f.endswith('.rs') or f == 'mm.rs' or 'proofs' in f:
+from pathlib import Path
+for path in sorted(Path(root).rglob('*.rs')):
+    f = path.relative_to(root).as_posix()
+    if f == 'mm.rs' or 'proofs' in path.name:
         continue
-    n = sum(len(pat.findall(l)) for l in open(os.path.join(root, f))
+    n = sum(len(pat.findall(l)) for l in path.read_text().splitlines()
             if not l.lstrip().startswith('//'))
     want = ALLOWED.get(f, (0, ''))[0]
     if n != want:
