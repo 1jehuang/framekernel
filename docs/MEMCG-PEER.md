@@ -25,3 +25,18 @@ Production still has one `SCHED` and one admitted Ring 3 root. Before enabling a
 Shared futex waiters and wake credits now belong to the scheduler root lifetime. Physical-word lookup, parked-thread delivery, cancellation and cleanup stay within that scheduler. `shared_futex_wake_stays_in_owning_root` exercises identical word addresses and guest IDs in two host-side schedulers. This does not enable a second production root.
 
 Two more prerequisites have host regressions. At `e63b47c`, draining a root removes its live snapshot handles without removing the peer's handles, even with colliding numeric IDs. This is distinct from principal authentication for portable images. At `7213de9` and `37e5663`, clearing a departing scheduler's deferred signal state does not hide a pending signal in the peer scheduler after PID reuse. These tests use two scheduler instances, not two concurrently executing Ring 3 roots. The pre-OOM challenge above is still required.
+
+### Archived two-vCPU pressure receipt
+
+`docs/evidence/memcg-peer-333e83f/` contains the five preboot input hashes and
+selected serial lines from the December 9 run. Replay the event-order check:
+
+```sh
+python3 scripts/check-memcg-pressure.py --require-weights docs/evidence/memcg-peer-333e83f/events.txt
+```
+
+The excerpt keeps lines matching `memcg|memory quota` case-insensitively and
+removes carriage returns. Full serial SHA-256 before filtering:
+`59703570dfb9b44c75bff7031ccd94cfca50532aff0cfb90d515a39438ff5485`.
+This is not a new boot or a signed attestation. The pre-OOM witness is
+kernel-side; the independent userspace readback occurs after reap.

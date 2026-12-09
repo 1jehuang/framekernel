@@ -1,0 +1,25 @@
+[rust-kernel] tenant memory quota: Firmware(16384)
+[rust-kernel] memcg launch quota: 16384 frames
+[rust-kernel] acceptance entering /bin/memcg_launch heap=74K
+[memcg-pressure] request=1 cpu=1 peer=2 victim=1 used=4096 end=4098 cycles=12732 bound=3994303743
+[memcg-pressure] request=2 cpu=1 peer=2 victim=1 used=8192 end=8193 cycles=5210 bound=3994303743
+[memcg-pressure] request=3 cpu=1 peer=2 victim=1 used=12288 end=12289 cycles=6942 bound=3994303743
+[memcg-weight] peer retained 800 at all three pressure samples
+[memcg] memory.max reached: OOM kill (SIGKILL)
+MEMCG-LAUNCH-KILLED quota held after memory.max=max: child status 0x9
+MEMCG-WEIGHT victim retained 40 after reap
+MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact
+[workload] /bin/memcg_launch  status=0 cycles=192987968 ms=48 frames_in_use=9763 shared_ro=189 shared_freed=73 heap=75K label=
+[bench-sample] /bin/memcg_launch i=0 cyc=192987968
+[acct] /bin/memcg_launch total=192987968 user=108267344 (56%) exec_setup+teardown=3336326 (1%) syscalls=5434702 n=45 (2%) faults=75949596 n=24220 (39%) idle~=0
+[acct]   pf memcg_oom n=1 cyc=43582 (0%) avg=43582
+[rust-kernel] acceptance entering /bin/memcg_peer heap=87K
+MEMCG-PEER-CURRENT before=1241088 peak=5443584 after=1249280
+MEMCG-PEER-WEIGHT new session default 100, configured 700 retained
+MEMCG-PEER-READBACK 1024 pages charged, validated and released
+[workload] /bin/memcg_peer  status=0 cycles=13514700 ms=3 frames_in_use=9977 shared_ro=403 shared_freed=73 heap=87K label=
+[bench-sample] /bin/memcg_peer i=1 cyc=13514700
+[acct] /bin/memcg_peer total=13514700 user=4371856 (32%) exec_setup+teardown=2599648 (19%) syscalls=4582980 n=53 (33%) faults=1960216 n=1024 (14%) idle~=0
+[memcg-peer] PASS victim_tenant=5 domain=1 peer_tenant=6 domain=2 held_frames=1 unchanged_peer_kills=0
+[bench-summary] /bin/memcg_launch n=1 first=192987968 med=192987968 min=192987968 max=192987968 user=108267344 sys=5434702 fault=75949596 other=3336326 idle~=0 cyc switches=2 preempts=0 console=captured
+[bench-summary] /bin/memcg_peer n=1 first=13514700 med=13514700 min=13514700 max=13514700 user=4371856 sys=4582980 fault=1960216 other=2599648 idle~=0 cyc switches=0 preempts=0 console=captured
