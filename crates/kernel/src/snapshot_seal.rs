@@ -104,6 +104,17 @@ mod tests {
     }
 
     #[test]
+    fn tenant_key_known_answer() {
+        // Independent HMAC-SHA256 over the literal label and 08 07 ... 01.
+        // Round-trips alone also pass when both endpoints change byte order.
+        let root = core::array::from_fn(|i| i as u8);
+        assert_eq!(
+            hex(&tenant_key(&root, 0x0102_0304_0506_0708)),
+            "88a93d25ae019d51ec1ef7d487a9defc6c2e51bdb49181e43a0ff0fa0a937ffc"
+        );
+    }
+
+    #[test]
     fn tenant_keys_are_separated() {
         let host = [7u8; 32];
         let (a, b) = (tenant_key(&host, 1), tenant_key(&host, 2));
