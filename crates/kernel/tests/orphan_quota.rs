@@ -160,3 +160,42 @@ fn rename_over_reuses_a_closed_destinations_slot() {
     assert_eq!((child.usage().inodes, child.usage().bytes), (1, 0));
     assert_eq!(&*child.read_file("/tmp", "dst").unwrap(), b"base");
 }
+
+#[test]
+fn held_destination_uses_surviving_link_instead_of_an_orphan_slot() {
+    let mut parent = CowVfs::new(8);
+    parent.write_file("/tmp", "src", b"base").unwrap();
+    let mut child = parent.fork();
+    child.set_max_inodes(2);
+    child.write_file("/tmp", "dst", b"old").unwrap();
+    child.link("/tmp", "dst", "heir", false).unwrap();
+    let (key, held) = child.open_handle("/tmp/dst").unwrap();
+    child.rename("/tmp", "src", "dst", false).unwrap();
+    assert_eq!(child.handle_name(&key), Some(("/tmp/heir".into(), false)));
+    assert!(child.orphan_payload(&key).is_none());
+    assert_eq!(&*child.read_file("/tmp", "heir").unwrap(), b"old");
+    assert_eq!(&*child.read_file("/tmp", "dst").unwrap(), b"base");
+    assert_eq!((child.usage().inodes, child.usage().bytes), (2, 3));
+    drop(held);
+    assert_eq!(child.usage().inodes, 2);
+}
+
+#[test]
+fn admitted_rename_preserves_open_base_inode_until_last_close() {
+    let mut parent = CowVfs::new(8);
+    parent.write_file("/tmp", "dst", b"base").unwrap();
+    let mut child = parent.fork();
+    child.set_max_inodes(2);
+    child.write_file("/tmp", "src", b"new").unwrap();
+    let (key, held) = child.open_handle("/tmp/dst").unwrap();
+    child.rename("/tmp", "src", "dst", false).unwrap();
+    assert_eq!(child.handle_name(&key), Some(("/tmp/dst".into(), true)));
+    assert_eq!(&*child.orphan_payload(&key).unwrap().0, b"base");
+    assert_eq!(&*child.read_file("/tmp", "dst").unwrap(), b"new");
+    assert_eq!((child.usage().inodes, child.usage().bytes), (2, 3));
+    assert_eq!(child.mkdir("/tmp", "extra"), Err(VfsError::QuotaExceeded));
+    drop(held);
+    child.mkdir("/tmp", "extra").unwrap();
+    assert!(child.orphan_payload(&key).is_none());
+    assert_eq!(child.usage().inodes, 2);
+}
