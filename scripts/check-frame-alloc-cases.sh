@@ -9,6 +9,8 @@ printf '%s\n' "$rev" > "$d/revision"
 git -C "$root" archive "$rev" | tar -xC "$d"
 cd "$d"
 unset CARGO_TARGET_DIR
+# Replay only with cached dependencies, including for every specialized case.
+export CARGO_NET_OFFLINE=true
 src=crates/hal/src/proofs.rs
 cp "$src" original.rs
 verify_one() {
