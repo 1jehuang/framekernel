@@ -78,14 +78,20 @@ elif [[ -z "${JCODE_INPUT_STAGE:-}" ]]; then
     'jcode exec-worker: 16 outstanding reads matched their request IDs'
     'scripted acceptance 61-jexec-diag passed'
   )
-  if [[ ${JCODE_SMOKE_DESCENDANTS:-0} == 1 ]]; then
-    mode_markers+=(
-      'scripted acceptance 59-hook-group passed'
-      'jcode exec-worker: overlapping peer hook completed after target group was reaped'
-      'jcode exec-worker: overlapping peer hook completed after timed-out group was reaped'
-      'scripted acceptance 62-jexec-peer passed'
-    )
-  fi
+fi
+if [[ -n ${JCODE_INPUT_STAGE:-} ]]; then
+  mode_markers+=(
+    'jcode exec-worker: 16 outstanding reads matched their request IDs'
+    'scripted acceptance 61-jcode-exec passed'
+  )
+fi
+if [[ ${JCODE_SMOKE_DESCENDANTS:-0} == 1 && -n ${JCODE_INPUT_STAGE:-}${JCODE_PREBUILT:-} ]]; then
+  mode_markers+=(
+    'scripted acceptance 59-hook-group passed'
+    'jcode exec-worker: overlapping peer hook completed after target group was reaped'
+    'jcode exec-worker: overlapping peer hook completed after timed-out group was reaped'
+    'scripted acceptance 62-jexec-peer passed'
+  )
 fi
 bash "$ROOT/scripts/check-sandbox-receipts.sh" "$SERIAL_LOG"
 for marker in "${mode_markers[@]}" \
