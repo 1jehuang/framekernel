@@ -93,21 +93,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_own_namespace_pid() {
-        assert_eq!(own_entry("/proc/self/stat", 7), Some("stat"));
-        assert_eq!(own_entry("/proc/thread-self/fd/3", 7), Some("fd/3"));
-        assert_eq!(own_entry("/proc/7/maps", 7), Some("maps"));
-        assert_eq!(own_entry("/proc/8/maps", 7), None);
-        assert_eq!(own_entry("/proc/+7/maps", 7), None);
-        assert_eq!(own_entry("/proc/07/maps", 7), None);
-        assert_eq!(own_entry("/proc/0007/fd/3", 7), None);
-        assert_eq!(own_entry("/proc/0/stat", 0), None);
-        assert_eq!(own_entry("/proc/07x/maps", 7), None);
-        assert_eq!(own_entry("/proc/99999999999999999999/maps", 7), None);
-        assert_eq!(own_entry("/proc/self", 7), None);
-    }
-}
-    #[test]
     fn two_byte_component_matches_canonical_task_name() {
         let mut path = *b"/proc/00/maps";
         for a in u8::MIN..=u8::MAX {
@@ -134,3 +119,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_own_namespace_pid() {
+        assert_eq!(own_entry("/proc/self/stat", 7), Some("stat"));
+        assert_eq!(own_entry("/proc/thread-self/fd/3", 7), Some("fd/3"));
+        assert_eq!(own_entry("/proc/7/maps", 7), Some("maps"));
+        assert_eq!(own_entry("/proc/8/maps", 7), None);
+        assert_eq!(own_entry("/proc/+7/maps", 7), None);
+        assert_eq!(own_entry("/proc/07/maps", 7), None);
+        assert_eq!(own_entry("/proc/0007/fd/3", 7), None);
+        assert_eq!(own_entry("/proc/0/stat", 0), None);
+        assert_eq!(own_entry("/proc/07x/maps", 7), None);
+        assert_eq!(own_entry("/proc/99999999999999999999/maps", 7), None);
+        assert_eq!(own_entry("/proc/self", 7), None);
+    }
+}
