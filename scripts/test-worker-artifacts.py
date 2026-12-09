@@ -13,10 +13,15 @@ class WorkerEvidence(unittest.TestCase):
         revision = 'a' * 40
         manifest = {'schema': 2, 'revision': revision, 'artifacts': {},
                     'serial_markers': ['strict PASS']}
+        receipts = b''.join(b'[rust-kernel] scripted acceptance ' + label + b' passed\r\n'
+                            for label in (b'46-proc-fd-display', b'46-proc-task-dirs',
+                                          b'46-rooted-handle', b'47-bwrap'))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in checker['RUN_FILES']:
                 data = (revision + '\n').encode() if name == 'revision' else b'strict PASS'
+                if name == checker['RUN_SERIAL']:
+                    data = receipts + data
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
@@ -37,6 +42,13 @@ class WorkerEvidence(unittest.TestCase):
             manifest['serial_markers'].append('missing verdict')
             self.assertEqual(check(), 1)
             manifest['serial_markers'].pop()
+            # Even matching hashes and a manifest that asks only for a generic
+            # verdict cannot turn a diagnostic substring into a sandbox pass.
+            name = checker['RUN_SERIAL']
+            wrong = (root / name).read_bytes().replace(b'47-bwrap passed', b'47-bwrap passed (expected)')
+            (root / name).write_bytes(wrong)
+            manifest['artifacts'][name] = {'bytes': len(wrong), 'sha256': hashlib.sha256(wrong).hexdigest()}
+            self.assertEqual(check(), 1)
             del manifest['artifacts']['revision']
             self.assertEqual(check(), 1)
 

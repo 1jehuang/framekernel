@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -45,6 +46,12 @@ def check(root, manifest):
                     stream.seek(0)
                     serial = stream.read()
                     ok = all(marker.encode() in serial for marker in manifest['serial_markers'])
+                    if ok and schema == 2:
+                        # Use the live runner's required set and exact-line rules.
+                        # A manifest may add markers, not remove prerequisites.
+                        ok = subprocess.run(
+                            ['bash', str(REPO / 'scripts/check-sandbox-receipts.sh'), '/dev/stdin'],
+                            input=serial, check=False).returncode == 0
         except FileNotFoundError:
             print('ABSENT', name)
             missing = True
