@@ -46,7 +46,7 @@ jobs:
           bash scripts/test-jexec-receipts.sh
           python3 scripts/test-live-worker-thaw.py
           bash scripts/test-sandbox-receipts.sh
-      - name: Worker release threshold checks (synthetic receipts only)
+      - name: Worker thresholds and memory checks (synthetic cases and archived guest records)
         run: |
           python3 scripts/test-worker-boot.py
           python3 scripts/test-worker-cancel.py
