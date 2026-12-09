@@ -26,7 +26,11 @@ if grep -q 'IOMMU: attached' "$LOG"; then
 fi
 VERDICT="$(grep -a '\[verdict\]' "$LOG" | tail -1 || true)"
 if [[ $rc == 0 && -z "$VERDICT" ]]; then echo 'FAIL: normal exit without device verdict' >&2; exit 1; fi
-if [[ $rc == 35 ]]; then grep -aFq '[rust-kernel] PANIC:' "$LOG" || { echo 'FAIL: missing guest panic' >&2; exit 1; }; fi
+if [[ $rc == 35 ]]; then
+  awk '/^\[rust-kernel\] PANIC:/ { panics++; if (getline && index($0, "IOMMU: no DMAR/IVRS on this host") && index($0, "refusing bus mastering")) matched++ }
+       END { exit !(panics == 1 && matched == 1) }' "$LOG" ||
+    { echo 'FAIL: guest panic not caused by missing remapper' >&2; exit 1; }
+fi
 if [[ -n "$VERDICT" ]]; then
   [[ "$VERDICT" == *"nvme_ok=0"* || "$VERDICT" == *"nvme_disabled=1"* ]] ||
     { echo "FAIL: NVMe not disabled: $VERDICT" >&2; exit 1; }
