@@ -401,6 +401,22 @@ class Publication(unittest.TestCase):
             self.assertEqual(store.read(self.root, 'ws'), visible)
         store.publish(self.root, 'ws', b'new', self.old)
 
+    def test_existing_object_retry_syncs_before_advancing_head(self):
+        digest = hashlib.sha256(b'new').hexdigest()
+        sync = store.syncdir
+        def fail_objects(path):
+            if path == self.root / 'objects':
+                raise OSError('object sync unavailable')
+            sync(path)
+        with patch.object(store, 'syncdir', fail_objects):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, 'object sync unavailable'):
+                    store.publish(self.root, 'ws', b'new', self.old)
+                self.assertEqual(store.verified(self.root, digest), b'new')
+                self.assertEqual(store.current(store.headpath(self.root, 'ws')), self.old)
+        self.assertEqual(store.publish(self.root, 'ws', b'new', self.old), digest)
+        self.assertEqual(store.read(self.root, 'ws'), b'new')
+
     def test_visible_successor_retry_requires_head_sync(self):
         sync = store.syncdir
         def fail_heads(path):
