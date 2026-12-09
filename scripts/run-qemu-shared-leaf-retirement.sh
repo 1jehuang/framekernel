@@ -78,6 +78,7 @@ p.write_text(s.replace(a, '''        let live = mm::shared_frame_stats();
         assert!(!failed.acked() && crate::tlb::stale_possible());
         let _ = retire_stale(stale, &failed);
         assert_eq!((mm::shared_frame_stats(), mm::domain_stats(mm::current_domain())), before_timeout);
+        assert!(translate(test_vaddr).is_none(), "timeout republished the retired leaf");
         let other = mm::alloc_frame_charged().unwrap();
         assert_ne!(other.addr(), held_addr);
         mm::dealloc_frame(other);
@@ -86,6 +87,8 @@ p.write_text(s.replace(a, '''        let live = mm::shared_frame_stats();
         assert!(crate::tlb::flush_all_cpus() && !crate::tlb::stale_possible());
         assert_eq!((mm::shared_frame_stats(), mm::domain_stats(mm::current_domain())), before_timeout,
                    "global flush changed retained frame ownership or billing");
+        assert!(translate(test_vaddr).is_none(), "global flush republished the retired leaf");
+        crate::kprintln!("shared PTE timeout: software walk absent before and after global flush");
         let after_flush = mm::alloc_frame_charged().unwrap();
         assert_ne!(after_flush.addr(), held_addr);
         mm::dealloc_frame(after_flush);
@@ -124,6 +127,7 @@ timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1 || { tail -45 target/ser
 grep -aF '4/4 CPUs online' target/serial.log
 grep -aF 'shared PTE retirement: all 4096 seeded bytes cleared on same-frame reuse' target/serial.log
 grep -aF 'shared PTE retirement: newer ACK for different root retained frame and charge' target/serial.log
+grep -aF 'shared PTE timeout: software walk absent before and after global flush' target/serial.log
 grep -aF 'shared PTE timeout: retained frame still charged and not reissued after global flush' target/serial.log
 grep -aF 'remote AP read live frame; missed shootdown retained frame and charge; full flush recovered' target/serial.log
 grep -aF 'shared PTE retirement: covered frame reused, later frame retained and charged' target/serial.log
