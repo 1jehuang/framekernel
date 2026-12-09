@@ -2345,6 +2345,23 @@ mod proofs {
     }
 
     /// @proves_module:ena
+    /// Decode only the cursor's phase; ignored status bits must not change payload fields.
+    #[kani::proof]
+    fn prove_ena_rx_completion_phase_and_fields() {
+        let bytes: [u8; RX_CDESC_SIZE] = kani::any();
+        let cursor = RingCursor { counter: kani::any(), depth: ENA_RING_DEPTH as u16 };
+        let decoded = decode_rx_cdesc(&bytes, cursor.phase());
+        let matching = ((bytes[3] & 1) != 0) == cursor.phase();
+        assert_eq!(decoded.is_some(), matching);
+        if let Some(c) = decoded {
+            assert_eq!(c.first, bytes[3] & 4 != 0);
+            assert_eq!(c.last, bytes[3] & 8 != 0);
+            assert_eq!(c.len, u16::from_le_bytes([bytes[4], bytes[5]]));
+            assert_eq!(c.req_id, u16::from_le_bytes([bytes[6], bytes[7]]));
+        }
+    }
+
+    /// @proves_module:ena
     /// An admitted completion fits its slot, backing frame and caller's output.
     #[kani::proof]
     fn prove_ena_rx_buf_index_bounded() {
