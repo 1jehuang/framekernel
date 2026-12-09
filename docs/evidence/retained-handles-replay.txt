@@ -1,0 +1,12 @@
+[retained] live=0 frames=263903 witness=0 tables=0 cas=184 heap_bytes=93440
+[retained] live=1 frames=263912 witness=1 tables=1 cas=184 heap_bytes=99915
+[retained] live=2 frames=263921 witness=2 tables=7 cas=184 heap_bytes=106390
+[retained] live=4 frames=263939 witness=4 tables=19 cas=184 heap_bytes=119340
+[retained] live=8 frames=263975 witness=8 tables=43 cas=184 heap_bytes=145240
+[retained] live=16 frames=264047 witness=16 tables=91 cas=184 heap_bytes=252336
+[retained] live=8 frames=263975 witness=8 tables=43 cas=184 heap_bytes=145240
+[retained] live=4 frames=263939 witness=4 tables=19 cas=184 heap_bytes=119340
+[retained] live=2 frames=263921 witness=2 tables=7 cas=184 heap_bytes=106390
+[retained] live=1 frames=263912 witness=1 tables=1 cas=184 heap_bytes=99915
+[retained] live=0 frames=263903 witness=0 tables=0 cas=184 heap_bytes=93440
+RETAIN-PASS

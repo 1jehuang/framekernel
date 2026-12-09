@@ -55,6 +55,7 @@ jobs:
           python3 scripts/test-worker-rtt.py
           python3 scripts/test-worker-peer.py
           python3 scripts/test-worker-footprint.py
+          bash scripts/test-retained-handle-replay.sh
       - name: Trusted assembly source contracts and negative controls
         run: python3 scripts/verify-asm-contracts.py --selftest
       - name: PID authority and process-group namespace controls

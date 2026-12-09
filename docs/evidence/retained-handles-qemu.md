@@ -42,3 +42,6 @@ addresses and introduces no production syscall or tenant-visible counter.
 Before table attribution, two independent boots (`0d87244` and `8c3384a`, QEMU 11.1.4) produced identical
 CSV deltas at all 11 sampling points. The latter checker also requires exact
 post-drop return to baseline.
+# Offline replay of retained counters
+
+`retained-handles-replay.txt` contains the eleven counter records and completion line from `target/retained-retry.9g1PiAY3/serial.log`, with CRLF normalized to LF. The complete serial SHA-256 was `a1e869c9b8cfcb4b2e7168c349bea9642e6431badf9fefe48d92b82ca56b4367`; this is not the digest of the excerpt. Run `bash scripts/test-retained-handle-replay.sh` to check the peak row and rejection of a contradictory failure. This replays one process's measurements, not a new boot or a tenant-density test.
