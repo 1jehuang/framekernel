@@ -74,6 +74,13 @@ if [[ -z "${JCODE_PREBUILT:-}" ]]; then
   mode_markers+=('scripted acceptance 30-cargo-vendor-test passed')
   guarded_builds+=(30-cargo-vendor-test)
 fi
+# Normal worker boots must never start the verbose syscall tracer. Its output
+# shares the UART with guest writes and can split an otherwise valid receipt.
+if [[ -n ${JCODE_INPUT_STAGE:-}${JCODE_PREBUILT:-} && -z ${CLANG_PROBE:-} ]] &&
+    grep -Fq '[jtrace]' "$SERIAL_LOG"; then
+  echo 'Unexpected syscall trace in worker acceptance boot' >&2
+  exit 1
+fi
 if [[ -n ${JCODE_INPUT_STAGE:-} ]]; then
   bash "$ROOT/scripts/check-jexec-receipts.sh" "$SERIAL_LOG" source "${JCODE_SMOKE_DESCENDANTS:-0}"
 elif [[ -n ${JCODE_PREBUILT:-} ]]; then

@@ -2543,7 +2543,7 @@ impl ProcessContext {
         if ret == -EAGAIN && matches!(args.nr, 0 | 1 | 19 | 20 | 43 | 44 | 45 | 46 | 47 | 288) {
             self.epoll_rearm(args.a1 as i32);
         }
-        #[cfg(feature = "jcode-workload")]
+        #[cfg(all(feature = "jcode-workload", feature = "syscall-trace"))]
         if ret == -ENOSYS || (ret == -EAGAIN && args.nr != 0 && args.nr != 202) {
             hal::kprintln!(
                 "[jcode-errno] pid={} nr={} a1={:#x} ret={}",
@@ -2553,7 +2553,7 @@ impl ProcessContext {
                 ret
             );
         }
-        #[cfg(feature = "jcode-workload")]
+        #[cfg(all(feature = "jcode-workload", feature = "syscall-trace"))]
         {
             use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
             static T: AtomicU64 = AtomicU64::new(0);
@@ -2579,7 +2579,7 @@ impl ProcessContext {
                 );
             }
         }
-        #[cfg(feature = "jcode-workload")]
+        #[cfg(all(feature = "jcode-workload", feature = "syscall-trace"))]
         if matches!(args.nr, 0 | 230 | 232) {
             static N: [core::sync::atomic::AtomicU64; 3] =
                 [const { core::sync::atomic::AtomicU64::new(0) }; 3];
@@ -3282,7 +3282,7 @@ impl ProcessContext {
         // fails with EEXIST instead of replacing an existing mapping.
         let noreplace = flags & MAP_FIXED_NOREPLACE != 0;
         let fixed = flags & MAP_FIXED != 0 || noreplace;
-        #[cfg(feature = "jcode-workload")]
+        #[cfg(all(feature = "jcode-workload", feature = "syscall-trace"))]
         if fixed
             && addr < crate::elf::USER_STACK_TOP
             && addr.saturating_add(len) > crate::elf::USER_STACK_TOP - crate::elf::USER_STACK_LIMIT
@@ -3468,7 +3468,7 @@ impl ProcessContext {
         if !self.range_is_mapped(first, last) {
             return -ENOMEM;
         }
-        #[cfg(feature = "jcode-workload")]
+        #[cfg(all(feature = "jcode-workload", feature = "syscall-trace"))]
         if addr < crate::elf::USER_STACK_TOP
             && addr.saturating_add(len) > crate::elf::USER_STACK_TOP - crate::elf::USER_STACK_LIMIT
         {
@@ -8238,7 +8238,7 @@ fn handle_syscall_inner(mut args: SyscallArgs) -> SyscallAction {
                     }
                 }
             }
-            #[cfg(feature = "jcode-workload")]
+            #[cfg(all(feature = "jcode-workload", feature = "syscall-trace"))]
             if retry_read {
                 static R: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
                 if R.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % (1 << 20) < 4 {
@@ -8304,7 +8304,7 @@ fn handle_syscall_inner(mut args: SyscallArgs) -> SyscallAction {
         drop(guard);
         match proc_level {
             Some(true) => {
-                #[cfg(feature = "jcode-workload")]
+                #[cfg(all(feature = "jcode-workload", feature = "syscall-trace"))]
                 {
                     static B: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
                     if B.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % (1 << 20) < 4 {
