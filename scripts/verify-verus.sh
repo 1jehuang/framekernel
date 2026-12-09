@@ -377,6 +377,8 @@ MUTANTS=(
   "crates/hal/verus/frame_bump.rs|crates/hal/src/frame_bump.rs|    stack[i] = stack[n];|    stack[i] = stack[0];|coalesce swap-remove duplicates a recycled frame"
   "crates/hal/verus/frame_bump.rs|crates/hal/src/frame_bump.rs|        *len += PAGE;|        *len += 2 * PAGE;|give-back grows the region past its end"
   "crates/hal/verus/frame_scrub.rs|crates/hal/src/frame_scrub.rs|        s.scrub(a);|        if i > 0 { s.scrub(a); }|first issued frame exposed unscrubbed"
+  "crates/hal/verus/frame_scrub.rs|crates/hal/src/frame_scrub.rs|        s.scrub(a);|        s.scrub(a); s.scrub(a);|issued frame scrubbed twice"
+  "crates/hal/verus/frame_scrub.rs|crates/hal/src/frame_scrub.rs|        s.scrub(a);|        s.scrub(a); if i + 1 == count { s.scrub(a + PAGE); }|scrubber also writes the first unissued frame"
   "crates/hal/verus/frame_scrub.rs|crates/hal/src/frame_scrub.rs|        let a = head + i * PAGE;|        let a = head + i;|scrub of a multi-frame span zeroes the wrong frames"
   "crates/hal/verus/frame_charge.rs|crates/hal/src/frame_charge.rs|    if *used >= limit {|    if *used > limit {|charge admitted at memory.max (usage exceeds limit)"
   "crates/hal/verus/frame_charge.rs|crates/hal/src/frame_charge.rs|    *used += 1;|    *used += 0;|admitted frame not counted against memory.max"
