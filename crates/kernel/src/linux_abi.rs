@@ -699,6 +699,8 @@ impl LocalSocket {
 struct FileOff(Arc<FilePos>);
 
 struct FilePos {
+    /// Serializes current-position writes across dup/fork, after staging user bytes.
+    write_lock: SpinLock<()>,
     off: core::sync::atomic::AtomicUsize,
     append: core::sync::atomic::AtomicBool,
     /// `O_ACCMODE` + 1 as opened (0 = unknown: derive from `writable`).
@@ -712,6 +714,7 @@ struct FilePos {
 impl Default for FilePos {
     fn default() -> Self {
         Self {
+            write_lock: SpinLock::new(()),
             off: Default::default(),
             append: Default::default(),
             acc: Default::default(),
@@ -1922,11 +1925,7 @@ impl ProcessContext {
                 if !writable {
                     return Err(-EBADF);
                 }
-                let at = (!offset.append()).then(|| offset.get());
-                let end = self.write_scalar_range(&path, at, src)?;
-                if !src.is_empty() {
-                    offset.set(end);
-                }
+                self.write_current_range(&path, &offset, false, src)?;
                 Ok(src.len())
             }
         }
@@ -2009,6 +2008,22 @@ impl ProcessContext {
             || path == CGROUP_PROCS_PATH
             || path == CGROUP_THREADS_PATH
             || self.vfs.is_ns_control("/", path)
+    }
+
+    fn write_current_range(
+        &mut self,
+        path: &str,
+        cursor: &FileOff,
+        append: bool,
+        src: &[u8],
+    ) -> Result<usize, i64> {
+        let _guard = cursor.0.write_lock.lock();
+        let at = (!(append || cursor.append())).then(|| cursor.get());
+        let end = self.write_scalar_range(path, at, src)?;
+        if !src.is_empty() {
+            cursor.set(end);
+        }
+        Ok(end)
     }
 
     /// None selects EOF under the same inode lock that publishes the write.
@@ -2112,13 +2127,18 @@ impl ProcessContext {
         offset: Option<usize>,
         user_ptr: u64,
         len: usize,
+        cursor: Option<&FileOff>,
     ) -> Result<usize, i64> {
+        let publish = |p: &mut Self, src: &[u8]| match cursor {
+            Some(c) => p.write_current_range(path, c, false, src),
+            None => p.write_scalar_range(path, offset, src),
+        };
         if self.is_write_control(path) {
             // Control file: tiny write, parse it instead of buffering.
             let mut kbuf = [0u8; 256];
             let src = kbuf.get_mut(..len).ok_or(-EINVAL)?;
             self.copy_in(user_ptr, src)?;
-            return self.write_scalar_range(path, offset, src);
+            return publish(self, src);
         }
         if let Some(at) = offset {
             at.checked_add(len).ok_or(-EINVAL)?;
@@ -2128,7 +2148,7 @@ impl ProcessContext {
         staged.try_reserve_exact(len).map_err(|_| -ENOMEM)?;
         staged.resize(len, 0);
         self.copy_in(user_ptr, &mut staged)?;
-        self.write_scalar_range(path, offset, &staged)
+        publish(self, &staged)
     }
 
     /// Close an open FD.
@@ -2732,14 +2752,8 @@ impl ProcessContext {
             writable: true,
         })) = self.fds.get(fd as usize).cloned()
         {
-            let at = (!offset.append()).then(|| offset.get());
-            return match self.write_file_range_from_user(&path, at, buf_ptr, len) {
-                Ok(end) => {
-                    if len != 0 {
-                        offset.set(end);
-                    }
-                    len as i64
-                }
+            return match self.write_file_range_from_user(&path, None, buf_ptr, len, Some(&offset)) {
+                Ok(_) => len as i64,
                 Err(e) => e,
             };
         }
@@ -6279,6 +6293,7 @@ impl ProcessContext {
             (!cursor.append()).then_some(offset as usize),
             buf_ptr,
             len,
+            None,
         ) {
             Ok(_) => len as i64,
             Err(e) => e,
@@ -6973,14 +6988,14 @@ impl ProcessContext {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let at = (!(append || cursor.append())).then(|| position.unwrap_or_else(|| cursor.get()));
-        match self.write_scalar_range(path, at, &bytes) {
-            Ok(end) => {
-                if position.is_none() {
-                    cursor.set(end);
-                }
-                bytes.len() as i64
+        let written = match position {
+            Some(pos) => {
+                self.write_scalar_range(path, (!(append || cursor.append())).then_some(pos), &bytes)
             }
+            None => self.write_current_range(path, cursor, append, &bytes),
+        };
+        match written {
+            Ok(_) => bytes.len() as i64,
             Err(e) => e,
         }
     }
@@ -10125,6 +10140,36 @@ mod tests {
             reader.vfs.read_file("/", "/tmp/late").unwrap().to_vec(),
             b"Later"
         );
+    }
+
+    #[test]
+    fn concurrent_shared_cursor_records() {
+        let mut p = ProcessContext::new(10, CowVfs::new(16384));
+        let fd = p.open_path("/tmp/records", O_CREAT | 2).unwrap();
+        let dup = p.sys_dup(fd) as usize;
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for writer in 0..4u32 {
+                let mut peer = ProcessContext::new(11 + i64::from(writer), p.vfs.share());
+                let fd = peer.alloc_fd(p.fd_entry(dup).unwrap().clone()).unwrap();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for i in 0..128 {
+                        assert_eq!(peer.write_fd(fd, &(128 * writer + i).to_le_bytes()), Ok(4));
+                    }
+                });
+            }
+        });
+        let bytes = p.vfs.read_file("/", "/tmp/records").unwrap().to_vec();
+        assert_eq!(p.sys_lseek(fd, 0, 1), 2048);
+        assert_eq!(bytes.len(), 2048);
+        let mut records: Vec<_> = bytes
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        records.sort_unstable();
+        assert!(records.into_iter().eq(0..512));
     }
 
     #[test]
