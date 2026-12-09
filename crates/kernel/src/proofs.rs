@@ -201,6 +201,16 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    fn prove_snapshot_file_span_exact() {
+        let off: u64 = kani::any();
+        let len: u64 = kani::any();
+        assert_eq!(
+            si::file_span_fits(off, len),
+            off % si::PAGE as u64 == 0 && (off as u128 + len as u128) <= u64::MAX as u128
+        );
+    }
+
+    #[kani::proof]
     fn prove_snapshot_proc_table_fits() {
         let count: usize = kani::any();
         let remaining: usize = kani::any();

@@ -60,6 +60,12 @@ pub const PROT_RX: u64 = 2;
 /// and usercopy are denied; never decoded as executable.
 pub const PROT_NONE: u64 = 3;
 
+/// Restore coalesces adjacent file pages using the exclusive file end.
+/// Reject spans whose end would wrap even when the start is page-aligned.
+pub(crate) fn file_span_fits(off: u64, len: u64) -> bool {
+    off % PAGE as u64 == 0 && off.checked_add(len).is_some()
+}
+
 impl ProcImage {
     /// Re-validate every address-space field as untrusted user input:
     /// page-aligned, non-empty, sorted, non-overlapping VMAs inside
@@ -75,9 +81,9 @@ impl ProcImage {
                 && v.start >= prev_end
                 && v.end <= user_max
                 && v.flags <= PROT_NONE
-                && v.file
-                    .as_ref()
-                    .is_none_or(|(p, off)| p.starts_with('/') && off % page == 0);
+                && v.file.as_ref().is_none_or(|(p, off)| {
+                    p.starts_with('/') && file_span_fits(*off, v.end - v.start)
+                });
             if !ok {
                 return Err(ImageError::Invalid);
             }
@@ -538,7 +544,7 @@ pub(crate) fn decode_page(
         }
         2 => {
             let (file, off) = (r.u64()?, r.u64()?);
-            if file >= nfiles as u64 || off % PAGE as u64 != 0 {
+            if file >= nfiles as u64 || !file_span_fits(off, PAGE as u64) {
                 return Err(ImageError::BadPage);
             }
             PageBody::File {
@@ -668,6 +674,25 @@ mod tests {
         let mut img = sample();
         img.files[0].0 = String::from("rel/x");
         assert_eq!(SnapImage::decode(&img.encode()), Err(ImageError::Invalid));
+    }
+
+    #[test]
+    fn file_offsets_require_representable_exclusive_ends() {
+        let mut img = sample();
+        let last = u64::MAX & !(PAGE as u64 - 1);
+        img.procs[0].pages[3].1 = PageBody::File { file: 0, off: last };
+        assert_eq!(SnapImage::decode(&img.encode()), Err(ImageError::BadPage));
+        img.procs[0].pages[3].1 = PageBody::File {
+            file: 0,
+            off: last - PAGE as u64,
+        };
+        assert!(SnapImage::decode(&img.encode()).is_ok());
+        let p = &mut img.procs[0];
+        let span = p.vmas[0].end - p.vmas[0].start;
+        p.vmas[0].file = Some((String::from("/bin/x"), last - span + PAGE as u64));
+        assert_eq!(p.validate_user(0x10000, 1 << 47), Err(ImageError::Invalid));
+        p.vmas[0].file = Some((String::from("/bin/x"), last - span));
+        assert_eq!(p.validate_user(0x10000, 1 << 47), Ok(()));
     }
 
     #[test]
