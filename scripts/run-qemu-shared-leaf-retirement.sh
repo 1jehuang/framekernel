@@ -40,6 +40,19 @@ p.write_text(s.replace(a, '''        let live = mm::shared_frame_stats();
         let reused = mm::alloc_frame_charged().unwrap();
         assert_eq!(reused.addr(), first_addr);
         mm::dealloc_frame(reused);
+        let other_root = create_user_pml4().unwrap();
+        let (foreign_test, kept_addr) = make_leaf();
+        assert_ne!(foreign_test.root(), other_root);
+        let before_foreign = (mm::shared_frame_stats(), mm::domain_stats(mm::current_domain()));
+        let foreign_ack = flush_stale(other_root);
+        assert!(foreign_ack.acked());
+        assert!(retire_stale(foreign_test, &foreign_ack).is_none());
+        assert_eq!((mm::shared_frame_stats(), mm::domain_stats(mm::current_domain())), before_foreign);
+        let different = mm::alloc_frame_charged().unwrap();
+        assert_ne!(different.addr(), kept_addr);
+        mm::dealloc_frame(different);
+        destroy_user_pml4(other_root).unwrap();
+        crate::kprintln!("shared PTE retirement: newer ACK for different root retained frame and charge");
         let owner = mm::alloc_frame_charged().unwrap().into_shm().unwrap();
         let held_addr = owner.addr();
         owner.write_page(0, &[0x6b]).unwrap();
@@ -100,6 +113,7 @@ unset CARGO_TARGET_DIR; export SMP=4 CARGO_NET_OFFLINE=true
 mkdir -p target; tar -cf target/dyn-rootfs.tar --files-from /dev/null
 timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1 || { tail -45 target/serial.log; exit 1; }
 grep -aF '4/4 CPUs online' target/serial.log
+grep -aF 'shared PTE retirement: newer ACK for different root retained frame and charge' target/serial.log
 grep -aF 'shared PTE timeout: retained frame still charged and not reissued after global flush' target/serial.log
 grep -aF 'remote AP read live frame; missed shootdown retained frame and charge; full flush recovered' target/serial.log
 grep -aF 'shared PTE retirement: covered frame reused, later frame retained and charged' target/serial.log
