@@ -78,8 +78,10 @@ int main(void) {
         if (!edge) CHECK(thaw(sc, id, "pressure") == 0);
     }
     CHECK(ftruncate(fd, 0) == 0 && close(fd) == 0);
+    CHECK(statfs("/tmp", &s) == 0 && s.f_bsize == BLOCK &&
+          s.f_bavail == s.f_blocks && s.f_bavail == (unsigned long)(limit / BLOCK));
+    printf("quota release: restored %lu blocks of %d bytes\n", (unsigned long)s.f_bavail, BLOCK);
 #ifdef PRESSURE_FIRST
-    CHECK(statfs("/tmp", &s) == 0 && s.f_bavail == s.f_blocks);
     CHECK(thaw(sc, id, "isolated") == 0);
 #endif
     puts("PEER-PASS");
