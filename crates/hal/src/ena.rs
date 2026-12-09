@@ -2308,6 +2308,22 @@ mod proofs {
     }
 
     /// @proves_module:ena
+    /// Advancing one I/O descriptor changes phase exactly at the ring boundary,
+    /// including when the free-running counter wraps from 65535 to zero.
+    #[kani::proof]
+    fn prove_ena_io_cursor_wrap() {
+        let counter: u16 = kani::any();
+        let mut cursor = RingCursor { counter, depth: ENA_RING_DEPTH as u16 };
+        let slot = usize::from(counter) % ENA_RING_DEPTH;
+        let phase = (usize::from(counter) / ENA_RING_DEPTH) % 2 == 0;
+        assert_eq!(cursor.slot(), slot);
+        assert_eq!(cursor.phase(), phase);
+        cursor.advance();
+        assert_eq!(cursor.slot(), (slot + 1) % ENA_RING_DEPTH);
+        assert_eq!(cursor.phase(), phase ^ (slot + 1 == ENA_RING_DEPTH));
+    }
+
+    /// @proves_module:ena
     /// I/O descriptor/completion slots of every size used stay inside one 4 KiB frame.
     #[kani::proof]
     fn prove_ena_io_slot_in_frame() {
