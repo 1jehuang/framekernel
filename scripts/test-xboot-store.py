@@ -360,6 +360,7 @@ class Publication(unittest.TestCase):
         (self.root / 'objects' / self.old).write_bytes(b'corrupt')
         with self.assertRaisesRegex(ValueError, 'digest mismatch'):
             store.read(self.root, 'ws')
+
         dest = self.root.parent / 'receiver.img'
         dest.write_bytes(b'known good')
         with self.assertRaisesRegex(ValueError, 'digest mismatch'):
@@ -370,6 +371,17 @@ class Publication(unittest.TestCase):
         (self.root / 'heads/ws').write_text('../wrong')
         with self.assertRaisesRegex(ValueError, 'malformed'):
             store.read(self.root, 'ws')
+
+    def test_bad_object_id_refused_before_io(self):
+        dest = self.root.parent / 'receiver.img'
+        with patch.object(Path, 'open', side_effect=AssertionError('opened malformed object')), \
+             patch.object(store, 'stage_with', side_effect=AssertionError('staged malformed object')):
+            for digest in [None, '', 'a' * 63, 'A' * 64, 'a' * 64 + '\n']:
+                with self.subTest(digest=digest):
+                    with self.assertRaisesRegex(ValueError, 'invalid expected digest'):
+                        store.verified(self.root, digest)
+                    with self.assertRaisesRegex(ValueError, 'invalid expected digest'):
+                        store.restore_digest(self.root, digest, dest)
 
     def test_restore_destination_atomic_and_retryable(self):
         dest = self.root.parent / 'receiver.img'

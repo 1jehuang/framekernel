@@ -60,8 +60,14 @@ def current(head):
     return text[:-1].decode('ascii')
 
 
+def object_path(root, digest):
+    if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError('invalid expected digest')
+    return root / 'objects' / digest
+
+
 def verified(root, digest):
-    data = (root / 'objects' / digest).read_bytes()
+    data = object_path(root, digest).read_bytes()
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError('snapshot object digest mismatch')
     return data
@@ -95,11 +101,10 @@ def restore_file(root, workspace, destination):
 
 def restore_digest(root, digest, destination):
     """Fetch only the pinned object, never a newer workspace head."""
-    if not re.fullmatch(r'[0-9a-f]{64}', digest):
-        raise ValueError('invalid expected digest')
+    obj = object_path(root, digest)
 
     def copy_verified(staged):
-        with (root / 'objects' / digest).open('rb') as source:
+        with obj.open('rb') as source:
             actual = stream_digest(source, staged)
         if actual != digest:
             raise ValueError('snapshot object digest mismatch')
