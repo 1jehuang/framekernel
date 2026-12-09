@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) fn sample(store: &Store) {
-    const PAGE: u64 = 0x5000_0000_0000;
+    const PAGE: u64 = 0x00a0_0000_0000;
     let table = store.snapshots.lock();
     let active = paging::active_pml4();
     let current = paging::translate(PAGE);

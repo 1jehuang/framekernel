@@ -15,12 +15,15 @@
 int main(void) {
   int id[16], fd = open("/proc/rk/snapshot", O_RDONLY);
   uint64_t stats[4];
-  void *addr = (void *)0x500000000000UL;
+  void *addr = (void *)0xa000000000UL;
   volatile unsigned char *p =
       mmap(addr, 4096, PROT_READ | PROT_WRITE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   CHECK(fd >= 0 && p == addr);
   *p = 1;
+  /* Adopt the session and warm the snapshot path before the baseline. */
+  int warm = ioctl(fd, 0x524b0001UL, 0UL);
+  CHECK(warm > 0 && ioctl(fd, 0x524b0004UL, (unsigned long)warm) == 0);
   CHECK(ioctl(fd, 0x524b0005UL, stats) == 0 && stats[2] == 0);
   for (int n = 1; n <= 16; n++) {
     id[n - 1] = ioctl(fd, 0x524b0001UL, 0UL);
