@@ -339,6 +339,10 @@ pub fn resident_bytes() -> u64 {
 pub fn load(f: &LazyFile) -> Result<Arc<FileData>, ()> {
     let mut st = STATE.lock();
     if let Some(d) = st.cache.get(&f.sha256) {
+        if d.len() as u64 != f.size {
+            VERIFY_FAILS.fetch_add(1, Relaxed);
+            return Err(());
+        }
         CACHE_HITS.fetch_add(1, Relaxed);
         return Ok(Arc::clone(d));
     }
@@ -558,6 +562,14 @@ mod tests {
         assert!(*a == *body);
         let b = load(&good).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
+        let hits = CACHE_HITS.load(Relaxed);
+        let failures = VERIFY_FAILS.load(Relaxed);
+        for size in [0, good.size - 1, good.size + 1] {
+            assert!(load(&LazyFile { size, ..good }).is_err());
+        }
+        assert_eq!(CACHE_HITS.load(Relaxed), hits);
+        assert_eq!(VERIFY_FAILS.load(Relaxed), failures + 3);
+        assert!(Arc::ptr_eq(&a, &load(&good).unwrap()));
         let bad = LazyFile {
             sha256: [0xAB; 32],
             ..good
