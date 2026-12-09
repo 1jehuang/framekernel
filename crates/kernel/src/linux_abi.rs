@@ -5901,9 +5901,7 @@ impl ProcessContext {
                     if out_ptr != 0 {
                         return -29;
                     }
-                    if Arc::ptr_eq(pipe, o) {
-                        return -EINVAL;
-                    }
+                    return pipe_transfer::splice(pipe, o, len as usize);
                 }
                 let out_off = match &dst {
                     FdEntry::File { .. } => match self.read_loff(out_ptr) {
@@ -6807,6 +6805,7 @@ mod dock;
 mod futex_shared;
 mod inet_sys;
 mod mount_sys;
+mod pipe_transfer;
 mod pipe_wake;
 pub(crate) mod prctl;
 mod procself;
