@@ -246,6 +246,7 @@ pub fn selftest() -> Result<(), &'static str> {
     // This table charges running processes: exit refunds the slot, not wait4.
     let owner = TenantId(1);
     if procs.exit_process(1, 7).is_err()
+        || procs.fork_process(1) != Err(-crate::proc::ESRCH)
         || procs.tenant_pid_count(owner) != 0
         || procs.tenant_pid_count(peer) != 1
         || procs.spawn_root(owner, vfs.fork(), SandboxRng::from_hardware()) != Ok(3)

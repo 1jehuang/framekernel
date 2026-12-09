@@ -109,7 +109,11 @@ impl ProcessTable {
     /// Fork `parent_pid`: enforces PID quota, performs O(1) CoW VFS fork, and
     /// mandatorily re-seeds the child's CSPRNG before returning.
     pub fn fork_process(&mut self, parent_pid: Pid) -> Result<Pid, i64> {
-        let tenant = self.procs.get(&parent_pid).ok_or(-ESRCH)?.tenant;
+        let parent = self.procs.get(&parent_pid).ok_or(-ESRCH)?;
+        if parent.state != ProcState::Running {
+            return Err(-ESRCH);
+        }
+        let tenant = parent.tenant;
         if self.tenant_pid_count(tenant) >= self.max_pids_per_tenant
             || self.entries_per_tenant.get(&tenant).copied().unwrap_or(0) >= self.max_entries_per_tenant
         {
