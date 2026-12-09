@@ -45,6 +45,20 @@ p.write_text(s.replace(a, '''    // SAFETY: test fixture owns a live physical-ad
 PY
 log="$evidence/reservation-refused.log"
 expect_refusal 'cannot reserve AP trampoline page'
+# Keep the real OVMF allocation successful but perturb its returned address
+# before validation. No code should use or jump to the substituted address.
+python3 - <<'PY'
+from pathlib import Path
+s = Path('target/original.rs').read_text()
+a = '    if status != 0 || trampoline != hal::smp::TRAMPOLINE_ADDR {'
+assert s.count(a) == 1
+Path('crates/boot-uefi/src/uefi.rs').write_text(s.replace(a, '''    assert_eq!(status, 0);
+    assert_eq!(trampoline, hal::smp::TRAMPOLINE_ADDR);
+    trampoline += 4096;
+''' + a))
+PY
+log="$evidence/wrong-returned-address.log"
+expect_refusal 'cannot reserve AP trampoline page'
 # Ask OVMF for EfiLoaderData at the correct address. Allocation succeeds,
 # but this is not the loader-code reservation the handoff must observe.
 python3 - <<'PY'
