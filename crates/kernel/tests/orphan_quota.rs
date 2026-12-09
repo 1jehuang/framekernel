@@ -122,3 +122,41 @@ fn subtree_copy_up_retries_after_final_orphan_close() {
     assert_eq!(child.mkdir("/tmp", "extra"), Err(VfsError::QuotaExceeded));
     assert_eq!(&*parent.read_file("/tmp/src", "file").unwrap(), b"base");
 }
+
+#[test]
+fn rename_over_accounts_for_the_displaced_open_base_file() {
+    let mut parent = CowVfs::new(16);
+    parent.write_file("/tmp", "dst", b"base").unwrap();
+    let mut child = parent.fork();
+    child.set_max_inodes(1);
+    child.write_file("/tmp", "src", b"new").unwrap();
+    let (_, held) = child.open_handle("/tmp/dst").unwrap();
+    assert_eq!(
+        child.rename("/tmp", "src", "dst", false),
+        Err(VfsError::QuotaExceeded)
+    );
+    assert_eq!(&*child.read_file("/tmp", "src").unwrap(), b"new");
+    assert_eq!(&*child.read_file("/tmp", "dst").unwrap(), b"base");
+    drop(held);
+    child.rename("/tmp", "src", "dst", false).unwrap();
+    assert_eq!(child.usage().inodes, 1);
+    assert_eq!(&*child.read_file("/tmp", "dst").unwrap(), b"new");
+}
+
+#[test]
+fn rename_over_reuses_a_closed_destinations_slot() {
+    let mut parent = CowVfs::new(16);
+    parent.write_file("/tmp", "src", b"base").unwrap();
+    let mut child = parent.fork();
+    child.set_max_inodes(1);
+    child.write_file("/tmp", "dst", b"old").unwrap();
+    let (_, held) = child.open_handle("/tmp/dst").unwrap();
+    assert_eq!(
+        child.rename("/tmp", "src", "dst", false),
+        Err(VfsError::QuotaExceeded)
+    );
+    drop(held);
+    child.rename("/tmp", "src", "dst", false).unwrap();
+    assert_eq!((child.usage().inodes, child.usage().bytes), (1, 0));
+    assert_eq!(&*child.read_file("/tmp", "dst").unwrap(), b"base");
+}

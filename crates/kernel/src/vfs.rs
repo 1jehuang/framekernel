@@ -2640,7 +2640,28 @@ impl VfsState {
             .filter(|k| !self.charges.contains_key(*k))
             .count();
         self.after_orphan_refund(|s| {
-            crate::link_charge::replace_delta(s.charges.len(), 0, copied_up, s.max_inodes)
+            // A directory destination must be empty, so only the top-level
+            // destination can displace a visible name. Its slot is released
+            // unless drop_name must preserve the last live fd as an orphan.
+            let displaced = usize::from(s.charges.contains_key(&new));
+            let ino = s.ino(&new);
+            let orphan = matches!(
+                s.lookup_entry(&new),
+                Some(OverlayEntry::File(..) | OverlayEntry::Lazy(..))
+            ) && s
+                .open
+                .opens
+                .get(&ino)
+                .is_some_and(|o| o.name == new && o.refs.iter().any(|w| w.strong_count() != 0))
+                && !s
+                    .inos
+                    .names
+                    .get(&ino)
+                    .is_some_and(|names| names.iter().any(|name| name != &new));
+            let added = copied_up
+                .checked_add(usize::from(orphan))
+                .ok_or(VfsError::QuotaExceeded)?;
+            crate::link_charge::replace_delta(s.charges.len(), displaced, added, s.max_inodes)
                 .map(|_| ())
                 .ok_or(VfsError::QuotaExceeded)
         })?;
