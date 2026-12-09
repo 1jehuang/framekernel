@@ -20,6 +20,15 @@ def die_at(root, old, boundary):
     store.publish(root, 'ws', b'new', old, checkpoint)
 
 
+def pause_publication(root, old, entered, release):
+    def checkpoint(point):
+        if point == 'before-replace':
+            entered.set()
+            if not release.wait(15):
+                raise TimeoutError('test never released pending head')
+    store.publish(root, 'ws', b'shared', old, checkpoint)
+
+
 def compete(root, old, payload, gate):
     gate.wait(timeout=10)
     try:
@@ -176,6 +185,33 @@ class Publication(unittest.TestCase):
             finally:
                 release.set()
             self.assertEqual(first.result(timeout=5), digest)
+
+    def test_crashed_publisher_preserves_acknowledged_peer_object(self):
+        import signal
+        entered, release = multiprocessing.Event(), multiprocessing.Event()
+        writer = multiprocessing.Process(target=pause_publication,
+                                         args=(self.root, self.old, entered, release))
+        writer.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            # A different shard acknowledges the already-linked object while
+            # the original publisher has not yet replaced its workspace head.
+            pin = store.publish(self.root, 'peer', b'shared')
+            writer.kill()
+            writer.join(5)
+            self.assertEqual(writer.exitcode, -signal.SIGKILL)
+            self.assertEqual(store.read(self.root, 'ws'), b'old')
+            self.assertEqual(store.read(self.root, 'peer'), b'shared')
+            self.assertEqual(store.publish(self.root, 'ws', b'shared', self.old), pin)
+            store.publish(self.root, 'peer', b'successor', pin)
+            destination = self.root.parent / 'restored'
+            store.restore_digest(self.root, pin, destination)
+            self.assertEqual(destination.read_bytes(), b'shared')
+            self.assertEqual(store.verified(self.root, self.old), b'old')
+        finally:
+            if writer.is_alive():
+                writer.kill()
+            writer.join()
 
     def test_competing_writers_ack_exactly_one_successor(self):
         gate = multiprocessing.Barrier(2)
