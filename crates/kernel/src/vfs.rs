@@ -963,17 +963,7 @@ impl CowVfs {
         }
         // Charge the replacement against the alias that already owns the
         // bytes, not both names until sync_links releases the old charge.
-        let p = s
-            .inos
-            .names
-            .get(&s.ino(&p))
-            .and_then(|names| {
-                names
-                    .iter()
-                    .find(|n| s.charges.get(n).copied().unwrap_or(0) != 0)
-                    .cloned()
-            })
-            .unwrap_or(p);
+        let p = s.payload_charge_path(p);
         let len = match s.lookup_entry(&p) {
             Some(OverlayEntry::File(f, _)) => f.len(),
             Some(OverlayEntry::Lazy(f, _)) => {
@@ -2211,6 +2201,26 @@ impl VfsState {
         }
     }
 
+    /// Whole-file and partial writes must replace the charge of the same
+    /// inode. Only follow an explicitly recorded hard-link relationship.
+    fn payload_charge_path(&self, path: String) -> String {
+        if self.charges.get(&path).copied().unwrap_or(0) != 0 {
+            return path;
+        }
+        self.inos
+            .by_path
+            .get(&path)
+            .and_then(|ino| self.inos.names.get(ino))
+            .filter(|names| names.contains(&path))
+            .and_then(|names| {
+                names
+                    .iter()
+                    .find(|n| self.charges.get(n).copied().unwrap_or(0) != 0)
+            })
+            .cloned()
+            .unwrap_or(path)
+    }
+
     /// Settle deferred last-close refunds only on a would-be quota denial.
     fn admitted_write_delta(&mut self, path: &str, len: usize) -> Result<usize, VfsError> {
         self.after_orphan_refund(|s| {
@@ -2235,6 +2245,7 @@ impl VfsState {
 
     pub fn check_write_quota(&mut self, cwd: &str, raw: &str, len: usize) -> Result<(), VfsError> {
         let path = Self::normalize_path(cwd, raw)?;
+        let path = self.payload_charge_path(path);
         self.admitted_write_delta(&path, len).map(|_| ())
     }
 
@@ -2385,6 +2396,7 @@ impl VfsState {
         let mode = mode
             .or(old_mode)
             .unwrap_or_else(|| default_seed_mode(&data));
+        let path = self.payload_charge_path(path);
         let new_delta = self.admitted_write_delta(&path, data.len())?;
         self.charges.insert(path.clone(), data.len());
         self.delta_bytes = new_delta;

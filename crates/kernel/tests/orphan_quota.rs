@@ -79,3 +79,21 @@ fn naming_tmpfile_transfers_its_existing_inode_slot() {
     v.unlink("/", "/tmp/named").unwrap();
     assert_eq!(v.usage().inodes, 0);
 }
+
+#[test]
+fn replacing_through_uncharged_alias_counts_only_the_new_payload() {
+    let mut v = CowVfs::new(6);
+    v.write_file("/tmp", "other", b"xx").unwrap();
+    v.write_file("/tmp", "a", b"four").unwrap();
+    v.link("/tmp", "a", "b", false).unwrap();
+    assert_eq!(v.check_write_quota("/tmp", "b", 4), Ok(()));
+    v.write_file("/tmp", "b", b"next").unwrap();
+    assert_eq!(
+        v.write_file("/tmp", "b", b"extra"),
+        Err(VfsError::QuotaExceeded)
+    );
+    assert_eq!(&*v.read_file("/tmp", "a").unwrap(), b"next");
+    assert_eq!(&*v.read_file("/tmp", "b").unwrap(), b"next");
+    assert_eq!(&*v.read_file("/tmp", "other").unwrap(), b"xx");
+    assert_eq!(v.delta_bytes(), 6);
+}
