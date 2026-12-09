@@ -586,6 +586,43 @@ mod tests {
     }
 
     #[test]
+    fn private_symlink_restore_refunds_partial_import_with_retained_reader() {
+        let mut source = CowVfs::new(4);
+        source.symlink(b"ab", "/tmp", "a").unwrap();
+        source.symlink(b"cd", "/tmp", "b").unwrap();
+        let image = source.snapshot().encode_portable_delta().unwrap();
+
+        let mut importer = CowVfs::new(4);
+        importer.symlink(b"xy", "/tmp", "old").unwrap();
+        let reader = importer.readlink("/tmp", "old").unwrap();
+        importer.unlink("/tmp", "old").unwrap();
+        let origin = importer.inner.lock().retention.clone();
+        let mut target = importer.portable_import_target();
+        // Both records fit the logical quota, but only the first fits the
+        // physical quota while the unlinked target still has a reader.
+        for _ in 0..2 {
+            assert_eq!(
+                target.apply_portable_delta(&image),
+                Err(VfsError::QuotaExceeded)
+            );
+            assert_eq!((target.usage().bytes, target.usage().inodes), (0, 0));
+            for name in ["a", "b"] {
+                assert_eq!(target.readlink("/tmp", name), Err(VfsError::NotFound));
+            }
+            assert_eq!(&*reader, b"xy");
+            assert_eq!(origin.used(), (2, 2));
+        }
+        drop(reader);
+        assert_eq!(origin.used(), (0, 0));
+        target.apply_portable_delta(&image).unwrap();
+        assert_eq!(&*target.readlink("/tmp", "a").unwrap(), b"ab");
+        assert_eq!(&*target.readlink("/tmp", "b").unwrap(), b"cd");
+        assert_eq!(origin.used(), (4, 4));
+        drop(target);
+        assert_eq!(origin.used(), (0, 0));
+    }
+
+    #[test]
     fn portable_rejects_unsupported_and_malformed_without_partial_import() {
         let mut v = CowVfs::new(100);
         v.write_file("/tmp", "one", b"123456").unwrap();
