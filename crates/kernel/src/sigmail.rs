@@ -7,7 +7,7 @@
 //! the target's state, which lives on its own CPU. The target's CPU takes
 //! its mail at its next syscall return ([`may_have_mail`] is the lock-free
 //! hint) or when it parks (`tasks::off_cpu`), where normal delivery acts.
-//! Invariant: [`PENDING`] equals the number of pids with queued signal bits
+//! Per-mailbox invariant: its pending counter equals the number of pids with queued signal bits
 //! plus the number of queued unparks, so a zero hint never hides mail
 //! that was posted before the hint was read.
 //!
@@ -37,14 +37,11 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Mail items queued (see module invariant).
-pub static PENDING: AtomicU64 = AtomicU64::new(0);
-
 /// Lock-free hint: false only if no mail was queued when it was read.
 #[inline]
-pub fn may_have_mail() -> bool {
+pub fn may_have_mail(counter: &AtomicU64) -> bool {
     // x86: plain MOV (TSO); Acquire pairs with the posts' locked RMWs.
-    PENDING.load(Ordering::Acquire) != 0
+    counter.load(Ordering::Acquire) != 0
 }
 
 /// Mail taken for one process.
@@ -56,7 +53,22 @@ pub struct Mail {
     pub unpark: Vec<(u64, u64)>,
 }
 
+enum Hint {
+    Private(AtomicU64),
+    Scheduler(&'static AtomicU64),
+}
+
+impl Hint {
+    fn counter(&self) -> &AtomicU64 {
+        match self {
+            Self::Private(counter) => counter,
+            Self::Scheduler(counter) => counter,
+        }
+    }
+}
+
 pub struct SigMail {
+    hint: Hint,
     sig: BTreeMap<i64, u64>,
     unpark: Vec<(i64, u64, u64)>,
 }
@@ -64,6 +76,16 @@ pub struct SigMail {
 impl SigMail {
     pub const fn new() -> Self {
         Self {
+            hint: Hint::Private(AtomicU64::new(0)),
+            sig: BTreeMap::new(),
+            unpark: Vec::new(),
+        }
+    }
+
+    /// Bind the lock-free poll hint owned exclusively by this scheduler.
+    pub(crate) const fn scheduler(counter: &'static AtomicU64) -> Self {
+        Self {
+            hint: Hint::Scheduler(counter),
             sig: BTreeMap::new(),
             unpark: Vec::new(),
         }
@@ -74,16 +96,17 @@ impl SigMail {
         self.sig.clear();
         self.unpark.clear();
         // x86: plain MOV (TSO), under the scheduler lock.
-        PENDING.store(0, Ordering::Release);
+        self.hint.counter().store(0, Ordering::Release);
     }
 
     /// Queue signal bit `bit` for `pid` (bits coalesce like Linux standard
     /// signals).
     pub fn post_signal(&mut self, pid: i64, bit: u64) {
+        let counter = self.hint.counter();
         let e = self.sig.entry(pid).or_insert_with(|| {
             // x86: LOCK XADD (full barrier), under the scheduler lock.
             // x86: LOCK XADD (full barrier), after the push (sigmail_sm order).
-            PENDING.fetch_add(1, Ordering::AcqRel);
+            counter.fetch_add(1, Ordering::AcqRel);
             0
         });
         *e |= bit;
@@ -93,7 +116,7 @@ impl SigMail {
     pub fn post_unpark(&mut self, pid: i64, tid: u64, uaddr: u64) {
         self.unpark.push((pid, tid, uaddr));
         // x86: LOCK XADD (full barrier), after the push (sigmail_sm order).
-        PENDING.fetch_add(1, Ordering::AcqRel);
+        self.hint.counter().fetch_add(1, Ordering::AcqRel);
     }
 
     /// Take all of `pid`'s mail.
@@ -108,18 +131,18 @@ impl SigMail {
             }
             self.unpark.swap_remove(i);
             // x86: LOCK XADD (full barrier), after the removal.
-            PENDING.fetch_sub(1, Ordering::AcqRel);
+            self.hint.counter().fetch_sub(1, Ordering::AcqRel);
             m.unpark.push((tid, uaddr));
         }
         if let Some(bits) = self.sig.remove(&pid) {
             // x86: LOCK XADD (full barrier), after the removal.
-            PENDING.fetch_sub(1, Ordering::AcqRel);
+            self.hint.counter().fetch_sub(1, Ordering::AcqRel);
             m.sigs = bits;
         }
         m
     }
 
-    /// Items queued (for the [`PENDING`] invariant in tests and models).
+    /// Items queued (for the pending-count invariant in tests and models).
     pub fn queued(&self) -> u64 {
         (self.sig.len() + self.unpark.len()) as u64
     }
@@ -475,32 +498,27 @@ tokenized_state_machine! { sigmail_sm {
     }
 }}
 
-/// Host tests share the global `PENDING` counter; serialize them.
-#[cfg(test)]
-static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn mail_roundtrip_keeps_pending_in_sync() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut m = SigMail::new();
         m.clear();
         m.post_signal(7, 1 << 1);
         m.post_signal(7, 1 << 9);
         m.post_unpark(7, 3, 0x1000);
         m.post_signal(8, 1);
-        assert_eq!(PENDING.load(Ordering::Acquire), m.queued());
+        assert_eq!(m.hint.counter().load(Ordering::Acquire), m.queued());
         let got = m.take(7);
         assert_eq!(got.sigs, (1 << 1) | (1 << 9));
         assert_eq!(got.unpark, [(3, 0x1000)]);
         assert_eq!(m.take(7), Mail::default());
-        assert_eq!(PENDING.load(Ordering::Acquire), m.queued());
-        assert!(may_have_mail());
+        assert_eq!(m.hint.counter().load(Ordering::Acquire), m.queued());
+        assert_ne!(m.hint.counter().load(Ordering::Acquire), 0);
         m.take(8);
-        assert!(!may_have_mail());
+        assert_eq!(m.hint.counter().load(Ordering::Acquire), 0);
     }
 }
 
@@ -591,7 +609,6 @@ mod isolation_tests {
     /// pids; taking one never returns or drops the other's.
     #[test]
     fn take_only_own_mail() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut m = SigMail::new();
         m.post_unpark(2, 1, 0x10);
         m.post_unpark(1, 5, 0x20);

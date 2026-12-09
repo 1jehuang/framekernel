@@ -456,6 +456,8 @@ impl Sched {
     }
 }
 
+// Paired with SCHED, not indexed by any guest identifier.
+static SIGNAL_HINT: AtomicU64 = AtomicU64::new(0);
 static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     parked: BTreeMap::new(),
     rq: RunQueue::new(),
@@ -470,7 +472,7 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     running: [None; crate::runq::NCPU],
     running_mm: [const { None }; crate::runq::NCPU],
     doom: [None; crate::runq::NCPU],
-    mail: crate::sigmail::SigMail::new(),
+    mail: crate::sigmail::SigMail::scheduler(&SIGNAL_HINT),
     pids: crate::quota::TaskLedger::new(PIDS_MAX),
     mm_share: BTreeMap::new(),
 });
@@ -678,7 +680,7 @@ fn queue_process_signal(proc: &mut ProcessContext, sig: u64) -> bool {
 /// Syscall return on this CPU: post signals queued for the current process
 /// from other CPUs so the normal delivery (handler or fatal default) runs.
 pub(super) fn poll_remote_signals(proc: &mut ProcessContext) {
-    if !crate::sigmail::may_have_mail() {
+    if !crate::sigmail::may_have_mail(&SIGNAL_HINT) {
         return;
     }
     take_remote_signals(&mut SCHED.lock(), proc);

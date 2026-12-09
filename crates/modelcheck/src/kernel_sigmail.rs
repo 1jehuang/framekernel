@@ -25,6 +25,7 @@ mod tests {
         crate::shuttle_serial()
     }
 
+    static HINT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     const PID: i64 = 10;
     const SIGUSR1: u64 = 1 << 9;
     const SIGTERM: u64 = 1 << 14;
@@ -66,7 +67,7 @@ mod tests {
     /// mutation that only polls at syscall return. Returns whether `pause`
     /// was re-issued because a signal raced the park.
     fn target(s: &Mutex<Sched>, take_on_park: bool) -> bool {
-        if may_have_mail() {
+        if may_have_mail(&HINT) {
             deliver(&mut s.lock().unwrap(), true);
         }
         let mut g = s.lock().unwrap();
@@ -80,7 +81,7 @@ mod tests {
         shuttle::check_dfs(
             move || {
                 let s = Arc::new(Mutex::new(Sched {
-                    mail: SigMail::new(),
+                    mail: SigMail::scheduler(&HINT),
                     running: true,
                     delivered: Vec::new(),
                 }));
@@ -105,7 +106,7 @@ mod tests {
                     "lost or duplicated signal: delivered {d:?}"
                 );
                 assert_eq!(g.mail.queued(), 0, "lost signal: mail left queued after park");
-                assert!(!may_have_mail(), "PENDING hint out of sync with the mailbox");
+                assert!(!may_have_mail(&HINT), "PENDING hint out of sync with the mailbox");
             },
             None,
         );
