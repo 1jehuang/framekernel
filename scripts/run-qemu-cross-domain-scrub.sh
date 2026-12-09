@@ -53,6 +53,17 @@ pub fn check_cross_domain_scrub() {
         }
     }
     let initial = frame_stats();
+    let plain = alloc_frame().unwrap();
+    let plain_addr = plain.addr();
+    write_frame(&plain, 0, &[0x96; 4096]).unwrap();
+    verify(&plain, 0x96);
+    dealloc_frame(plain);
+    let reused = alloc_frame().unwrap();
+    assert_eq!(reused.addr(), plain_addr, "uncharged fixture must reuse the seeded frame");
+    verify(&reused, 0);
+    dealloc_frame(reused);
+    assert_eq!(frame_stats(), initial);
+    crate::kprintln!("uncharged allocation scrub: all 4096 seeded bytes zero on same-frame reuse");
     SEED_RUN.store(true, core::sync::atomic::Ordering::Relaxed);
     let run = alloc_contiguous(3).unwrap();
     assert_eq!(frame_stats().0, initial.0 + 3);
@@ -114,6 +125,7 @@ mkdir -p target; tar -cf target/dyn-rootfs.tar --files-from /dev/null
 run() { timeout 300 scripts/run-qemu.sh >"$evidence/$1.log" 2>&1; }
 printf '%s\n' "$rev" >"$evidence/revision"
 run positive || { tail -40 "$evidence/positive.log"; exit 1; }
+grep -aF 'uncharged allocation scrub: all 4096 seeded bytes zero on same-frame reuse' "$evidence/positive.log"
 grep -aF 'cross-domain same-frame scrub: 4096 bytes and charge refund verified' "$evidence/positive.log"
 grep -aF 'cross-domain scrub: all 4096 bytes of the live competitor preserved' "$evidence/positive.log"
 grep -aF 'contiguous scrub verified: all 12288 seeded bytes zero before caller use' "$evidence/positive.log"
