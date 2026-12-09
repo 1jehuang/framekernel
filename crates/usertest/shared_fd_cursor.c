@@ -1,9 +1,11 @@
+#define _GNU_SOURCE
 /* dup and fork share one regular-file offset, without O_APPEND. */
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sendfile.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -61,6 +63,26 @@ int main(void) {
         CHECK(memcmp(expected, bytes + pos, RECORD) == 0);
     }
     CHECK(next[0] == COUNT && next[1] == COUNT);
+    char dest[] = "/tmp/rk-transfer-XXXXXX";
+    int out = mkstemp(dest);
+    CHECK(out >= 0 && unlink(dest) == 0);
+    int out_alias = dup(out);
+    CHECK(out_alias >= 0 && lseek(alias, -3, SEEK_END) == TOTAL - 3);
+    off_t dst_pos = 4;
+    CHECK(copy_file_range(fd, NULL, out, &dst_pos, 9, 0) == 3);
+    CHECK(dst_pos == 7 && lseek(alias, 0, SEEK_CUR) == TOTAL);
+    CHECK(lseek(out_alias, 0, SEEK_CUR) == 0);
+    CHECK(copy_file_range(alias, NULL, out_alias, &dst_pos, 9, 0) == 0 && dst_pos == 7);
+    CHECK(lseek(alias, 17, SEEK_SET) == 17);
+    off_t src_pos = TOTAL - 3;
+    CHECK(sendfile(out_alias, fd, &src_pos, 9) == 3 && src_pos == TOTAL);
+    CHECK(sendfile(out_alias, fd, &src_pos, 9) == 0 && src_pos == TOTAL);
+    CHECK(lseek(out, 0, SEEK_CUR) == 3 && lseek(fd, 0, SEEK_CUR) == 17);
+    unsigned char got[7];
+    CHECK(pread(out, got, sizeof got, 0) == sizeof got);
+    CHECK(!memcmp(got, bytes + TOTAL - 3, 3) && got[3] == 0 && !memcmp(got + 4, got, 3));
+    CHECK(close(out_alias) == 0 && close(out) == 0);
+    puts("short transfers: aliases advanced by 3, explicit offsets and EOF verified");
     puts("shared fd cursor: 512 ordered write/writev records, size and both offsets = 4096");
     return 0;
 }
