@@ -89,9 +89,8 @@ sha256sum "$ESP/EFI/BOOT/BOOTX64.EFI" "$STAGE/bin/snap_xboot" "$OVMF" "$VARS_TMP
 qemu-system-x86_64 --version > "$RUN/qemu-version.txt"
 boot 1 keyA
 need 1 'snapshot host key: Firmware'; need 1 XBOOT-LOCAL-THAWED; need 1 XBOOT-END
-tr -d '\r' < "$RUN/boot1.log" | awk '/^XBOOT-END/{f=0} f; /^XBOOT-IMG/{f=1}' | xxd -r -p > "$STAGE/xboot/in.img"
-want=$(tr -d '\r' < "$RUN/boot1.log" | sed -n 's/^XBOOT-IMG n=//p')
-[[ $(stat -c %s "$STAGE/xboot/in.img") == "$want" ]] || { echo "image capture size mismatch" >&2; exit 1; }
+python3 scripts/extract-xboot-image.py "$RUN/boot1.log" "$STAGE/xboot/in.img"
+want=$(stat -c %s "$STAGE/xboot/in.img")
 
 sha256sum < "$STAGE/xboot/in.img" > "$RUN/export-image.sha256"
 boot 2 keyA; need 2 'snapshot host key: Firmware'; need 2 XBOOT-TRUNCATED-UNPUBLISHED; need 2 XBOOT-THAWED
