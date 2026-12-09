@@ -1,5 +1,22 @@
 # Local guest peer reads with a full workspace
 
+### Revision-pinned quota cleanup replay
+
+`PEER_WORKER_BIN=/path/to/jcode scripts/run-qemu-quota-peer-revision.sh 9c5b2c3` builds the EFI and guest test from the same tracked source. Without `PEER_WORKER_BIN` it runs the plain reader instead. To supply a prebuilt EFI, use the direct runner below; it now requires `PEER_EFI` explicitly.
+
+In the pinned worker boot, the parent filled its 4 GiB logical quota. Truncating the file to zero and closing it restored 1,048,576 blocks of 4,096 bytes. A second file consumed that allowance; unlinking it after close restored the same count. For a file unlinked while two independently opened descriptors still existed, the charge survived the first close. A newly created file at the same pathname was empty and could not write one byte until the final old descriptor closed. The write and readback then succeeded. These checks cover logical workspace accounting, not physical block reclamation.
+
+`quota-cleanup-9c5b2c3.txt` retains the ordered workload and cleanup lines (CRLF normalized). Replay the 64 worker replies with `python3 scripts/report-worker-peer.py docs/evidence/quota-cleanup-9c5b2c3.txt 32 isolated-first`. This reporter validates the RPC records; the guest fixture itself makes the cleanup assertions before printing `PEER-PASS`.
+
+| Input or output | SHA-256 |
+|---|---|
+| EFI | `a2c1063b4d4ceed1f0b9fe47fe455f61f89bf985000f09dc97631483d62cf15c` |
+| Staged rootfs tar | `72de6c249486be5b2ea268bd8c89dbbfb49b15f158ef25c6abbb9bd497ecc348` |
+| Worker | `d475e60ec9edd93d2e25c8fb8e806234208f5fe1eb096d5ab9054ad6fed8b797` |
+| Original full serial, not the extracted record | `f8f0704676b51a2e4df3f240ac450b59c2246a4b3b1cf0c4bc9b8bad67a1ba73` |
+
+### Earlier peer measurements
+
 `scripts/run-qemu-quota-peer.sh` copies a prebuilt plain-QEMU UEFI image into a private directory, then boots two vCPUs with KVM, 1 GiB of guest memory and a private NVMe rootfs. Set `PEER_EFI` to select the EFI (built with `RK_REQUIRE_IOMMU=0`). The program uses the existing `/bin/snap_xboot` single-fixture launcher, not the cross-boot test's executable or disk. No remote resources are used.
 
 The parent freezes once, thaws an isolated reader and reaps it. It then fills its 16 MiB CoW delta-byte allowance, observes zero free blocks and ENOSPC on a one-byte extension, and holds the allocation until the second reader exits. The same checks still pass after reaping. Both readers are restored from the same handle and report 4,096 free blocks in their own workspace. Guest-local PIDs are restored too, so identify requests by `(phase, id)` and use the parent's wait result to distinguish the children.

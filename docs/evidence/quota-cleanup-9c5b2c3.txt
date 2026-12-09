@@ -1,0 +1,77 @@
+PEER-BEGIN phase=isolated
+PEER-RPC worker=3001 id=1 ok=1 ns=104650837
+PEER-RPC worker=3001 id=2 ok=1 ns=310543
+PEER-RPC worker=3001 id=3 ok=1 ns=251466
+PEER-RPC worker=3001 id=4 ok=1 ns=249395
+PEER-RPC worker=3001 id=5 ok=1 ns=202581
+PEER-RPC worker=3001 id=6 ok=1 ns=247033
+PEER-RPC worker=3001 id=7 ok=1 ns=242607
+PEER-RPC worker=3001 id=8 ok=1 ns=255579
+PEER-RPC worker=3001 id=9 ok=1 ns=203055
+PEER-RPC worker=3001 id=10 ok=1 ns=207149
+PEER-RPC worker=3001 id=11 ok=1 ns=185806
+PEER-RPC worker=3001 id=12 ok=1 ns=181990
+PEER-RPC worker=3001 id=13 ok=1 ns=185357
+PEER-RPC worker=3001 id=14 ok=1 ns=179210
+PEER-RPC worker=3001 id=15 ok=1 ns=183321
+PEER-RPC worker=3001 id=16 ok=1 ns=179525
+PEER-RPC worker=3001 id=17 ok=1 ns=181006
+PEER-RPC worker=3001 id=18 ok=1 ns=178295
+PEER-RPC worker=3001 id=19 ok=1 ns=179143
+PEER-RPC worker=3001 id=20 ok=1 ns=178787
+PEER-RPC worker=3001 id=21 ok=1 ns=179623
+PEER-RPC worker=3001 id=22 ok=1 ns=182229
+PEER-RPC worker=3001 id=23 ok=1 ns=179471
+PEER-RPC worker=3001 id=24 ok=1 ns=176905
+PEER-RPC worker=3001 id=25 ok=1 ns=180465
+PEER-RPC worker=3001 id=26 ok=1 ns=182772
+PEER-RPC worker=3001 id=27 ok=1 ns=186931
+PEER-RPC worker=3001 id=28 ok=1 ns=179527
+PEER-RPC worker=3001 id=29 ok=1 ns=185420
+PEER-RPC worker=3001 id=30 ok=1 ns=184572
+PEER-RPC worker=3001 id=31 ok=1 ns=237664
+PEER-RPC worker=3001 id=32 ok=1 ns=266984
+PEER-WORKER-END free_blocks_before=1048576
+PEER-REAP phase=isolated pid=3000
+PEER-LIMIT edge=0 pid=120 bytes=4294967296 free_blocks=0 denied=ENOSPC
+PEER-BEGIN phase=pressure
+PEER-RPC worker=3011 id=1 ok=1 ns=25462156
+PEER-RPC worker=3011 id=2 ok=1 ns=352072
+PEER-RPC worker=3011 id=3 ok=1 ns=269366
+PEER-RPC worker=3011 id=4 ok=1 ns=227042
+PEER-RPC worker=3011 id=5 ok=1 ns=255290
+PEER-RPC worker=3011 id=6 ok=1 ns=216781
+PEER-RPC worker=3011 id=7 ok=1 ns=243216
+PEER-RPC worker=3011 id=8 ok=1 ns=223221
+PEER-RPC worker=3011 id=9 ok=1 ns=241973
+PEER-RPC worker=3011 id=10 ok=1 ns=205878
+PEER-RPC worker=3011 id=11 ok=1 ns=258796
+PEER-RPC worker=3011 id=12 ok=1 ns=206964
+PEER-RPC worker=3011 id=13 ok=1 ns=255882
+PEER-RPC worker=3011 id=14 ok=1 ns=209821
+PEER-RPC worker=3011 id=15 ok=1 ns=259048
+PEER-RPC worker=3011 id=16 ok=1 ns=214494
+PEER-RPC worker=3011 id=17 ok=1 ns=228862
+PEER-RPC worker=3011 id=18 ok=1 ns=195319
+PEER-RPC worker=3011 id=19 ok=1 ns=189469
+PEER-RPC worker=3011 id=20 ok=1 ns=183953
+PEER-RPC worker=3011 id=21 ok=1 ns=177777
+PEER-RPC worker=3011 id=22 ok=1 ns=178426
+PEER-RPC worker=3011 id=23 ok=1 ns=176325
+PEER-RPC worker=3011 id=24 ok=1 ns=179388
+PEER-RPC worker=3011 id=25 ok=1 ns=177449
+PEER-RPC worker=3011 id=26 ok=1 ns=177124
+PEER-RPC worker=3011 id=27 ok=1 ns=179314
+PEER-RPC worker=3011 id=28 ok=1 ns=177882
+PEER-RPC worker=3011 id=29 ok=1 ns=187930
+PEER-RPC worker=3011 id=30 ok=1 ns=248910
+PEER-RPC worker=3011 id=31 ok=1 ns=298546
+PEER-RPC worker=3011 id=32 ok=1 ns=269552
+PEER-WORKER-END free_blocks_before=1048576
+PEER-REAP phase=pressure pid=3010
+PEER-LIMIT edge=1 pid=120 bytes=4294967296 free_blocks=0 denied=ENOSPC
+quota release: restored 1048576 blocks of 4096 bytes
+quota reuse: second file reached limit; closed-file unlink restored 1048576 blocks
+quota orphan: last independent close restored 1048576 blocks
+quota orphan: same-name replacement spent the refund only after last close
+PEER-PASS
