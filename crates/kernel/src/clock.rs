@@ -164,6 +164,12 @@ pub fn realtime_offset_ns() -> u64 {
 // Verus-proved drift-free freeze/thaw resync (any chain length).
 pub use crate::clock_resync::{guest_mono, import_mono_lag, thaw_mono_lag};
 
+/// Move an absolute wait deadline between host clock origins. Expired waits
+/// are immediately due; a wait without a deadline remains unbounded.
+pub(crate) fn rebase_wait_deadline(deadline: Option<u64>, frozen: u64, now: u64) -> Option<u64> {
+    deadline.map(|d| now.saturating_add(d.saturating_sub(frozen)))
+}
+
 /// Split ns into a Linux `struct timespec` (`tv_sec`, `tv_nsec`).
 pub fn timespec(ns: u64) -> [u8; 16] {
     let mut ts = [0u8; 16];
@@ -252,6 +258,19 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::{guest_mono, thaw_mono_lag};
+
+    #[kani::proof]
+    fn prove_thaw_preserves_remaining_wait() {
+        let d: Option<u64> = kani::any();
+        let frozen: u64 = kani::any();
+        let now: u64 = kani::any();
+        let result = super::rebase_wait_deadline(d, frozen, now);
+        let expected = d.map(|end| {
+            let remaining = u128::from(end).saturating_sub(u128::from(frozen));
+            (u128::from(now) + remaining).min(u128::from(u64::MAX)) as u64
+        });
+        assert_eq!(result, expected);
+    }
 
     /// P2.4: for every lag, freeze time and thaw time (any order, any wrap),
     /// a thawed clone's `CLOCK_MONOTONIC` equals its value at freeze, so a

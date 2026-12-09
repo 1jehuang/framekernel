@@ -524,7 +524,6 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     // an IMPORT (possibly cross-boot) calls `resync_realtime`. `mono_lag` is
     // wrapping: an imported clone on a younger boot leads instead of lags.
     let thaw_now = now_ns();
-    let frozen_for = thaw_now.saturating_sub(snap.frozen_mono_ns);
     // Its own filesystem namespace, starting at the frozen files (O(1)),
     // shared by the whole thawed tree.
     let vfs = cur.vfs.fork_from(&snap.vfs);
@@ -540,7 +539,9 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         // (clock::kani_proofs::prove_thaw_clock_resumes_exactly_and_never_goes_back).
         child.mono_lag = crate::clock::thaw_mono_lag(src.mono_lag, snap.frozen_mono_ns, thaw_now);
         // Sibling timeouts exclude the frozen interval, like CLOCK_MONOTONIC.
-        let shift = |d: &mut Option<u64>| *d = d.map(|t| t.saturating_add(frozen_for));
+        let shift = |d: &mut Option<u64>| {
+            *d = crate::clock::rebase_wait_deadline(*d, snap.frozen_mono_ns, thaw_now);
+        };
         for t in child.runnable.iter_mut() {
             shift(&mut t.wait_deadline);
         }
