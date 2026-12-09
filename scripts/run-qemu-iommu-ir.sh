@@ -8,13 +8,17 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="$ROOT/target/qemu-iommu-ir-serial.log"
 mkdir -p "$ROOT/target"
+attempts=$(mktemp -d "$ROOT/target/vtd-ir-attempts.XXXXXXXX")
+echo "VT-d per-attempt logs: $attempts"
 # A boot whose NVMe commands all completed before any waiter halted sends no
 # MSI and proves nothing (marker says UNEXERCISED): boot again, bounded.
 for attempt in 1 2 3; do
   set +e
-  IOMMU=ir "$ROOT/scripts/run-qemu.sh" | tee "$LOG"
-  rc=${PIPESTATUS[0]}
+  IOMMU=ir "$ROOT/scripts/run-qemu.sh" | tee "$LOG" "$attempts/$attempt.log"
+  statuses=("${PIPESTATUS[@]}")
   set -e
+  [[ ${statuses[1]} == 0 ]] || { echo 'FAIL: could not retain guest log' >&2; exit 1; }
+  rc=${statuses[0]}
   [[ $rc -eq 0 ]] || { echo "FAIL: attempt $attempt kernel suite rc=$rc" >&2; exit 1; }
   grep -q 'NVMe irq_live=.* UNEXERCISED' "$LOG" || break
   echo "iommu-ir: NVMe IRQ path unexercised (attempt $attempt), rebooting" >&2
