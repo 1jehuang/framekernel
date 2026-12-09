@@ -50,6 +50,7 @@ jobs:
           python3 -B scripts/test-xboot-receiver-bytes.py -v
           python3 -B scripts/test-warm-worker-portable.py -v
           python3 -B scripts/test-worker-xboot.py -v
+          python3 -B scripts/test-time-worker-xboot.py -v
       - name: Usercopy SMAP window decoder fixtures
         run: python3 scripts/test-efi-usercopy-window.py
       - name: Benchmark launcher validation with stub backends only

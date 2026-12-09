@@ -24,10 +24,11 @@ if __name__ == '__main__':
                     elapsed = now - ready
             sys.stdout.buffer.write(line)
             sys.stdout.buffer.flush()
-    if invalid:
+    if guest.returncode != 33:
+        sys.exit(guest.returncode or 'missing QEMU success exit 33')
+    if invalid or elapsed is None:
         sys.exit('ambiguous or out-of-order worker recovery timing markers')
-    if elapsed is not None:
-        # A run directory is private and fresh. Never overwrite an earlier receipt.
-        with Path(sys.argv[1]).open('x') as receipt:
-            receipt.write(str(elapsed) + '\n')
+    # A run directory is private and fresh. Never overwrite an earlier receipt.
+    with Path(sys.argv[1]).open('x') as receipt:
+        receipt.write(str(elapsed) + '\n')
     sys.exit(guest.returncode)
