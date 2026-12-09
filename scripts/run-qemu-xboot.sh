@@ -93,7 +93,8 @@ tr -d '\r' < "$RUN/boot1.log" | awk '/^XBOOT-END/{f=0} f; /^XBOOT-IMG/{f=1}' | x
 want=$(tr -d '\r' < "$RUN/boot1.log" | sed -n 's/^XBOOT-IMG n=//p')
 [[ $(stat -c %s "$STAGE/xboot/in.img") == "$want" ]] || { echo "image capture size mismatch" >&2; exit 1; }
 
-boot 2 keyA; need 2 'snapshot host key: Firmware'; need 2 XBOOT-THAWED
+sha256sum < "$STAGE/xboot/in.img" > "$RUN/export-image.sha256"
+boot 2 keyA; need 2 'snapshot host key: Firmware'; need 2 XBOOT-TRUNCATED-UNPUBLISHED; need 2 XBOOT-THAWED
 touch "$STAGE/xboot/expect_reject"
 # Missing firmware keys also reject the image via the per-boot fallback.
 # That must not count as a successful wrong-provisioned-key control.

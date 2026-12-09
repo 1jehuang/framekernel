@@ -38,6 +38,7 @@
 #define RK_FREEZE 0x524b0001UL
 #define RK_THAW 0x524b0002UL
 #define RK_DROP 0x524b0004UL
+#define RK_STATS 0x524b0005UL
 #define RK_EXPORT 0x524b0008UL
 #define RK_IMPORT 0x524b0009UL
 
@@ -311,6 +312,19 @@ static int import_stage(int sc, int fd) {
     CHECK(pread(fd, img, n, 0) == n);
     struct { unsigned long buf, len; } im = {(unsigned long)img, (unsigned long)n};
     int reject = access("/xboot/expect_reject", F_OK) == 0;
+    unsigned long stats[4];
+    CHECK(syscall(SYS_ioctl, sc, RK_STATS, stats) == 0 && stats[2] == 0);
+    if (!reject) {
+        /* The fresh receiver must reject an incomplete copy without publishing
+         * a handle or changing its live namespace. Retry the intact image. */
+        im.len--;
+        CHECK(raw_err(syscall(SYS_ioctl, sc, RK_IMPORT, &im)) == -EINVAL);
+        CHECK(syscall(SYS_ioctl, sc, RK_STATS, stats) == 0 && stats[2] == 0);
+        CHECK(workspace_file("/xboot/tracked", base, sizeof base - 1, 0));
+        CHECK(access("/xboot/untracked", F_OK) == -1 && errno == ENOENT);
+        printf("XBOOT-TRUNCATED-UNPUBLISHED\n");
+        im.len++;
+    }
     long id = raw_err(syscall(SYS_ioctl, sc, RK_IMPORT, &im));
     CHECK(workspace_file("/xboot/tracked", base, sizeof base - 1, 0));
     CHECK(access("/xboot/untracked", F_OK) == -1 && errno == ENOENT);
@@ -321,6 +335,7 @@ static int import_stage(int sc, int fd) {
     }
     if (id <= 0) fprintf(stderr, "import -> %ld\n", id);
     CHECK(id > 0);
+    CHECK(syscall(SYS_ioctl, sc, RK_STATS, stats) == 0 && stats[2] == 1);
     int st;
     fprintf(stderr, "xboot: thawing snapshot\n");
     int held = hold_port();
