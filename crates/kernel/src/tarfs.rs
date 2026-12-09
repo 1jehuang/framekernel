@@ -149,9 +149,9 @@ pub fn mount_tar_from_nvme(
         if header.iter().all(|&b| b == 0) {
             return Ok(mounted);
         }
-        if &header[257..262] != b"ustar" {
-            return Err("invalid USTAR header");
-        }
+        // Validate the complete member name and USTAR version before doing
+        // any I/O or reserving scratch space for its advertised payload.
+        archive_path(&header)?;
         let size = parse_octal(&header[124..136]);
         let sectors = size.checked_add(511).ok_or("tar size overflow")? / 512;
         let next = lba
@@ -360,6 +360,25 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(reads, 6); // two headers, three payload sectors, first EOF header
         assert_eq!(&*vfs.read_file("/", "/bin/b").unwrap(), &[42; 513]);
+    }
+
+    #[test]
+    fn nvme_import_refuses_invalid_header_before_any_payload_io() {
+        for (offset, byte) in [(263, b'9'), (0, b'/'), (345, 0xff)] {
+            let mut tar = build_ustar(&[("bin/a", &[42; 513])]);
+            tar[offset] = byte;
+            let mut vfs = CowVfs::new(4096);
+            let result = mount_tar_from_nvme(
+                |lba, out| {
+                    assert_eq!(lba, 100, "read payload before validating member header");
+                    out.copy_from_slice(&tar[..512]);
+                    Ok(())
+                },
+                100, 4, &mut vfs,
+            );
+            assert!(result.is_err());
+            assert_eq!(vfs.usage().bytes, 0);
+        }
     }
 
     #[test]
