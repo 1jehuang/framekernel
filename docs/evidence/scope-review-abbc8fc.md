@@ -64,3 +64,15 @@ The uninstrumented `c211087` EFI has SHA-256 `b275172f0ecfeba1dffd4ecaf7be2f19c8
 These are engineering results for a different image, not replacement signatures or physical-host qualification. The disposition at the top is unchanged.
 
 To replay the archived EFI and both interrupt-remapping receipts together, run `bash scripts/check-abbc8fc-receipts.sh "$receipts"`. It checks all three digests before running the IRQ and ledger validators. Passing authenticates no signer and does not change the disposition.
+
+### Follow-up: SMAP exposed without SMEP
+
+The `c9d4aa0` correction did not address this configuration. `08418f6` removes the dependency on SMEP when enabling SMAP. See [the four-configuration AP records](ap-access-08418f6/README.md) for the instrumented register checks. A separate, uninstrumented two-vCPU QEMU test used EFI SHA-256 `ac95e17ac896c1f44d1a79daa68fa701d5f608bc1561ab44e20e17fca96e5a5e` for all three boots:
+
+| Features exposed | Usercopy result | Full serial SHA-256 |
+|---|---|---|
+| SMEP and SMAP | Stray supervisor read faulted | `c1861f6313f7afa230db4b3da8e582e29214de7ef3d8d7c30688f3c6cfffd97c` |
+| SMEP only | SMAP reported unsupported | `7d608c8ee972ce854cec03c1f92230b03f24362c14897705821deb9361b3dc78` |
+| SMAP only | Stray supervisor read faulted | `e4eb8d8b2f6255571202542d0c1d6516893f0965daff73849461da5d9b26dbda` |
+
+All three passed the protected, absent, and partial-copy fault checks. The runner is `scripts/run-qemu-smap.sh` at `994399f`. This does not qualify physical hosts lacking SMEP, select a new release candidate, or change the original image’s **do not promote** disposition.
