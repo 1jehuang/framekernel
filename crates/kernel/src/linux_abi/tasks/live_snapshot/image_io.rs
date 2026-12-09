@@ -650,7 +650,7 @@ fn objects_from_blob(
     for _ in 0..n {
         let (k, a, bb, c) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
         let data = r.bytes(match k {
-            OBJ_ORPHAN => MAX_INLINE_ORPHAN.min(budget),
+            OBJ_ORPHAN => MAX_INLINE_ORPHAN, // bytes() borrows; no allocation here
             OBJ_ORPHAN_PAGES => crate::snapshot_image::MAX_BLOB,
             _ => MAX_PIPE_BYTES,
         })?;
@@ -677,7 +677,11 @@ fn objects_from_blob(
             }))),
             OBJ_FILE => Obj::File(file_off_from(a, bb)?),
             OBJ_ORPHAN => {
-                budget = ip::budget_take(budget, data.len())?;
+                let Some(left) = ip::budget_take(budget, data.len()) else {
+                    *over_quota = true;
+                    return None;
+                };
+                budget = left;
                 Obj::Orphan(Arc::new(FileData::from_bytes(data)?), a as u16)
             }
             OBJ_ORPHAN_PAGES => {
@@ -1689,6 +1693,25 @@ mod tests {
         let z = zombies_blob(&[(0, 17, 0)]);
         assert_eq!(zombies_from_blob(&z, 1).unwrap(), [(0, 17, 0)]);
         assert!(zombies_from_blob(&z[..z.len() - 1], 1).is_none());
+    }
+
+    #[test]
+    fn inline_orphan_distinguishes_quota_from_truncated_input() {
+        let mut wire = words(&[2]);
+        for _ in 0..2 {
+            wire.extend(words(&[OBJ_ORPHAN, 0o600, 0, 0, 1]));
+            wire.push(7);
+        }
+        let bodies = BTreeMap::new();
+        let mut over = false;
+        assert!(objects_from_blob(&wire, &bodies, 2, &mut over).is_some());
+        assert!(!over);
+        assert!(objects_from_blob(&wire, &bodies, 1, &mut over).is_none());
+        assert!(over);
+        over = false;
+        wire.pop();
+        assert!(objects_from_blob(&wire, &bodies, 1, &mut over).is_none());
+        assert!(!over);
     }
 
     /// Hostile post-seal blobs: every per-blob parser of the import path
