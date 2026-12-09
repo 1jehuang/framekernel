@@ -7,6 +7,7 @@ lines = Path(sys.argv[1]).read_text(errors='replace').splitlines()
 rows = []
 events = []
 trees = {}
+controller = None
 for line in lines:
     if line.startswith('[tree]'):
         match = re.fullmatch(r'\[tree\] roots=(\d+) data=(\d+) tables=(\d+) live=(\d+) cache=(\d+) ambiguous=(\d+) zero=(\d+) nonzero=(\d+) complete=(\d+)', line)
@@ -19,8 +20,12 @@ for line in lines:
             sys.exit(f'invalid census: {line}')
         rows.append(match.groups())
         events.append(match[1])
-    elif match := re.fullmatch(r'LIVE-RPC controller=\d+ id=(\d+) ok', line):
-        events.append('rpc' + match[1])
+    elif line.startswith('LIVE-RPC'):
+        match = re.fullmatch(r'LIVE-RPC controller=([1-9][0-9]*) id=([12]) ok', line)
+        if not match or (controller is not None and controller != match[1]):
+            sys.exit('unexpected footprint RPC or controller change')
+        controller = match[1]
+        events.append('rpc' + match[2])
     elif line == 'FOOTPRINT-PASS':
         events.append('pass')
 if events != ['0', 'rpc1', '0', '1', '0', 'rpc2', '1', '0', 'pass']:
