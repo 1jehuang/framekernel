@@ -21,10 +21,10 @@ p.write_text(s.replace(needle, needle + '''
         crate::kprintln!("AP access readback: apic={} bits={}", crate::lapic::current_apic_id(), (protection >> 20) & 3);
 '''))
 PY
-for pair in '+smap 3' '-smap 1'; do
+for pair in '+smep,+smap 3' '+smep,-smap 1' '-smep,-smap 0'; do
   read -r feature bits <<< "$pair"
   log=target/ap-$bits.log
-  QEMU_CPU="max,+smep,$feature" timeout 240 bash scripts/run-qemu.sh >"$log" 2>&1 || { tail -20 "$log"; exit 1; }
+  QEMU_CPU="max,$feature" timeout 240 bash scripts/run-qemu.sh >"$log" 2>&1 || { tail -20 "$log"; exit 1; }
   python3 - "$log" "$bits" <<'PY'
 import re, sys
 from pathlib import Path
