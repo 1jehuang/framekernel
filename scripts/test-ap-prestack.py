@@ -68,10 +68,14 @@ def check(mode, actual, invited, accepted):
 
 
 for mode in ('legacy', 'promote', 'x2'):
-    check(mode, 7, 7, True)
-    check(mode, 7, 8, False)
+    for apic_id in range(255):
+        check(mode, apic_id, apic_id, True)
+        check(mode, apic_id, (apic_id + 1) % 255, False)
+    check(mode, 254, empty, False)
     check(mode, 255, 255, False)
-for wide in (0x107, empty):
-    check('x2', wide, wide & 255, False)
+for mode in ('promote', 'x2'):
+    for wide in (256, 0x107, 0x80000000, empty):
+        check(mode, wide, wide & 255, False)
+        check(mode, wide, wide, False)
 check('disabled', 7, 7, False)
-print('PASS: stackless AP identity, including promotion, wide-ID alias, mismatch and replay')
+print('PASS: all 255 admissible IDs in legacy, promoted and x2APIC modes; mismatch, empty, wide-ID and replay controls')
