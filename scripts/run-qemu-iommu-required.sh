@@ -12,8 +12,12 @@ set +e
 IOMMU=0 RK_REQUIRE_IOMMU=1 "$ROOT/scripts/run-qemu.sh" | tee "$LOG"
 rc=${PIPESTATUS[0]}
 set -e
-echo "kernel boot rc=$rc (suite may fail without NVMe; only the gate is checked)"
-grep -q 'refusing bus mastering' "$LOG" || { echo "FAIL: no fail-closed refusal logged" >&2; exit 1; }
+echo "kernel boot rc=$rc"
+case "$rc" in
+  0|35) ;;
+  *) echo "FAIL: no completed guest verdict (rc=$rc)" >&2; exit 1 ;;
+esac
+grep -aFq 'IOMMU: no DMAR/IVRS on this host (fail-closed; opt out only with RK_REQUIRE_IOMMU=0); refusing bus mastering' "$LOG" || { echo "FAIL: missing no-remapper refusal" >&2; exit 1; }
 if grep -q 'DMA untranslated' "$LOG"; then
   echo "FAIL: a device got untranslated DMA without the explicit opt-out" >&2; exit 1
 fi
@@ -21,6 +25,8 @@ if grep -q 'IOMMU: attached' "$LOG"; then
   echo "FAIL: attach succeeded with no IOMMU present" >&2; exit 1
 fi
 VERDICT="$(grep -a '\[verdict\]' "$LOG" | tail -1 || true)"
+if [[ $rc == 0 && -z "$VERDICT" ]]; then echo 'FAIL: normal exit without device verdict' >&2; exit 1; fi
+if [[ $rc == 35 ]]; then grep -aFq '[rust-kernel] PANIC:' "$LOG" || { echo 'FAIL: missing guest panic' >&2; exit 1; }; fi
 if [[ -n "$VERDICT" ]]; then
   [[ "$VERDICT" == *"nvme_ok=0"* || "$VERDICT" == *"nvme_disabled=1"* ]] ||
     { echo "FAIL: NVMe not disabled: $VERDICT" >&2; exit 1; }
