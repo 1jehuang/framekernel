@@ -128,19 +128,26 @@ def check(files):
             errs.append(f"image_io::{name}: stack copy of the key is not wiped")
     # snapshot_seal: key reaches only the HMAC constructor.
     ss = src[SEAL_RS]
-    for fname in ("seal_owned", "open", "tenant_key", "hmac_sha256", "mac"):
+    sinks = {"seal_owned": ("hmac_sha256", ","), "open": ("mac", ","),
+             "tenant_key": ("hmac_sha256", ","), "hmac_sha256": ("mac", ","),
+             "mac": ("<HmacSha256 as Mac>::new_from_slice", ")")}
+    for fname, (callee, delimiter) in sinks.items():
         _, b = fn_body(ss, fname)
         if b is None:
             errs.append(f"snapshot_seal: {fname} not found")
             continue
         for m in re.finditer(r"\b(key|host)\b", b):
             ctx = b[max(0, m.start() - 40) : m.end() + 5]
-            if not re.search(r"(hmac_sha256|mac|new_from_slice)\((key|host)\b", ctx):
+            # Match this occurrence, not an allowed use in the same window.
+            if not (re.search(r"(?<![\w:])" + re.escape(callee) + r"\(\s*\Z", b[:m.start()])
+                    and b[m.end():].lstrip().startswith(delimiter)):
                 errs.append(f"snapshot_seal::{fname}: key used outside HMAC: ...{ctx.strip()}...")
     return errs
 
 
 MUTANTS = [
+    (SEAL_RS, "mac(key, parts).finalize()", "{ let m = mac(key, parts); let _copy = key; m }.finalize()",
+     "key copied immediately after the legitimate MAC call"),
     (IMAGE_IO, "fn seal_key() ->", "pub fn seal_key() ->", "seal_key exported"),
     (IMAGE_IO, "    let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE);",
      "    let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE); let _copy = seal_k;", "key copied next to an allowed seal call"),
