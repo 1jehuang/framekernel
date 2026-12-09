@@ -12,6 +12,8 @@ import sys
 
 
 CHECKLIST = Path('docs/SERVERLESS-VERIFICATION-TODO.md')
+# Explicit artifact digests are not commit references or verified artifacts.
+ARTIFACT = re.compile(r'`sha256:[0-9a-fA-F]{64}`')
 REFERENCE = re.compile(r'\b[0-9a-fA-F]{7,64}\b')
 
 
@@ -23,7 +25,7 @@ def verify(repo):
     errors = []
     refs = {}
     for n, line in enumerate((repo / CHECKLIST).read_text(encoding='utf-8').splitlines(), 1):
-        for token in REFERENCE.findall(line):
+        for token in REFERENCE.findall(ARTIFACT.sub('', line)):
             refs.setdefault(token.lower(), n)
     if not refs:
         errors.append(f'{CHECKLIST}: no evidence commit references found')

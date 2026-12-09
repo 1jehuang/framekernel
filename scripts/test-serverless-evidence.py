@@ -31,6 +31,9 @@ class EvidenceGate(unittest.TestCase):
             for line, error in [(f'{head[:7]} and `{head}`', None), ('0' * 40, 'missing'),
                                 (f'{head[:7]} and `{blob}`', 'not a commit'),
                                 (f'{head[:7]} and `{other}`', 'cannot establish ancestry'),
+                                (head + ' `sha256:' + 'a' * 64 + '`', None),
+                                ('`sha256:' + 'a' * 64 + '`', 'no evidence'),
+                                (head + ' ' + 'a' * 64, 'missing'),
                                 ('no refs', 'no evidence')]:
                 with self.subTest(line=line):
                     checklist.write_text(line, encoding='utf-8')
