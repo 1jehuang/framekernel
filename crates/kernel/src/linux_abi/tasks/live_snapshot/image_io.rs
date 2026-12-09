@@ -341,8 +341,30 @@ fn threads_blob(p: &ProcessContext, frozen: u64) -> Result<Vec<u8>, i64> {
     Ok(b)
 }
 
+/// Reserve all serialized identities before allocating or publishing templates.
+/// Process and zombie IDs are already reserved. A group may claim its own
+/// reserved leader exactly once, whether active or in a saved queue.
+fn reserve_thread_ids(ids: &mut BTreeMap<i64, ()>, leader: i64, b: &[u8], v2: bool) -> Option<()> {
+    let n = thread_rec_len(v2);
+    ip::threads_count(b.len(), n)?;
+    let mut leader_seen = false;
+    for tid in core::iter::once(word(b, 0)).chain(b[8..].chunks_exact(n).map(|r| word(r, 0))) {
+        if tid == 0 || tid > i32::MAX as u64 {
+            return None;
+        }
+        if tid as i64 == leader {
+            if core::mem::replace(&mut leader_seen, true) {
+                return None;
+            }
+        } else if ids.insert(tid as i64, ()).is_some() {
+            return None;
+        }
+    }
+    Some(())
+}
+
 /// Apply an untrusted thread blob: distinct user-range tids other than the
-/// main one, user registers, aligned user futex words, user clear-tid
+/// active one, user registers, aligned user futex words, user clear-tid
 /// pointers, SIGKILL/SIGSTOP never blocked.
 fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64, v2: bool) -> Option<()> {
     let n = thread_rec_len(v2);
@@ -359,13 +381,20 @@ fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64, v2: bool) -> Op
     if active != p.vpid as u64 {
         table.spawn_thread_as(active, 0, 0);
     }
+    let mut leader_placeholder = active != p.vpid as u64;
     p.runnable.clear();
     p.futex_parked.clear();
     for rec in b[8..].chunks_exact(n) {
         let w = |i| word(rec, i);
         let tid = w(0);
-        if tid == 0 || tid > i32::MAX as u64 || table.threads.contains_key(&tid) {
+        if tid == 0
+            || tid > i32::MAX as u64
+            || (table.threads.contains_key(&tid) && !(tid == p.vpid as u64 && leader_placeholder))
+        {
             return None;
+        }
+        if tid == p.vpid as u64 {
+            leader_placeholder = false;
         }
         let (kind, uaddr) = (w(1), w(2));
         if !user(w(7)) || w(8) > u32::MAX as u64 {
@@ -1743,6 +1772,9 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     if zombies.iter().any(|z| vpids.insert(z.1, ()).is_some()) {
         return Err(-EINVAL);
     }
+    for pi in &img.procs {
+        reserve_thread_ids(&mut vpids, pi.vpid, &pi.blobs[2], img.v2_regs).ok_or(-EINVAL)?;
+    }
     let (shm_objs, shm_maps) = match img.procs[0].blobs.get(6) {
         Some(b) => shm_from_blob(b, &img).ok_or(-EINVAL)?,
         None => (Vec::new(), Vec::new()),
@@ -2354,7 +2386,24 @@ mod tests {
             apply_threads(&mut q, &b, 50_000, false)
         };
         assert!(set(rec, 11).is_none()); // duplicate tid
-        assert!(set(8, 7).is_none()); // tid of the main thread
+        assert!(set(8, 7).is_some()); // queued leader, sibling active
+        assert!(set(rec, 7).is_some()); // parked leader instead
+        assert!(set(8, 9).is_none()); // active sibling repeated
+        let preflight = |active: u64, first: u64, second: u64| {
+            let mut ids = BTreeMap::from([(7, ()), (17, ()), (21, ())]);
+            let mut blob = b.clone();
+            for (off, tid) in [(0, active), (8, first), (rec, second)] {
+                blob[off..off + 8].copy_from_slice(&tid.to_le_bytes());
+            }
+            reserve_thread_ids(&mut ids, 7, &blob, false)
+        };
+        assert!(preflight(9, 7, 12).is_some());
+        assert!(preflight(9, 7, 7).is_none());
+        assert!(preflight(7, 7, 12).is_none());
+        assert!(preflight(9, 11, 11).is_none());
+        assert!(preflight(9, 17, 12).is_none()); // another group leader
+        assert!(preflight(21, 7, 12).is_none()); // reserved zombie
+        assert!(preflight(9, 7, i32::MAX as u64 + 1).is_none());
         assert!(set(rec + 16, 0xffff_8000_0000_0000).is_none()); // kernel futex
         assert!(set(rec + 16, 0x60_1001).is_none()); // misaligned futex
         assert!(set(8 + 7 * 8, 0xffff_8000_0000_0000).is_none()); // clear_tid
