@@ -8041,7 +8041,7 @@ fn handle_syscall_inner(mut args: SyscallArgs) -> SyscallAction {
     {
         return tasks::vfork_process(if args.nr == SYS_CLONE { args.a2 } else { 0 });
     }
-    if args.nr == SYS_IOCTL && (RK_SNAP_FREEZE..=RK_SNAP_IMPORT).contains(&args.a2) {
+    if args.nr == SYS_IOCTL && (RK_SNAP_FREEZE..=RK_SNAP_THAW_WORKER).contains(&args.a2) {
         if let Some(action) = snapshot_ioctl(&args) {
             return action;
         }
@@ -9469,6 +9469,7 @@ const RK_SNAP_EXPORT: u64 = 0x524b_0008;
 /// `EINVAL` for a forged, corrupted or out-of-range image, `EPERM` for
 /// another tenant's, `ENOMEM` past the caller's limits.
 const RK_SNAP_IMPORT: u64 = 0x524b_0009;
+const RK_SNAP_THAW_WORKER: u64 = 0x524b_000a;
 
 /// Snapshot `ioctl`s, handled before `CURRENT_PROC` is taken for dispatch.
 /// `None`: `fd` is not the control file (normal `ioctl` path, `ENOTTY`).
@@ -9493,7 +9494,7 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
         RK_SNAP_FREEZE => tasks::freeze(args.a3),
         RK_SNAP_THAW => tasks::thaw(args.a3, None),
         // THAW_WORKER: { u64 snapshot; u32 worker_input; u32 worker_output; }
-        0x524b_000a => {
+        RK_SNAP_THAW_WORKER => {
             let mut req = [0u8; 16];
             if let Err(e) = copy_in_current(args.a3, &mut req) {
                 return Some(SyscallAction::Return(e));
