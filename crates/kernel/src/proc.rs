@@ -266,7 +266,7 @@ pub(crate) fn check_exit_workspace_ownership() -> Result<(), &'static str> {
         return Err("private backing page missing or shared before exit");
     }
     // Capture identity without retaining a strong owner or reporting an address.
-    #[cfg(any(target_os = "uefi", target_os = "none"))]
+    #[cfg(all(feature = "exit-frame-probe", any(target_os = "uefi", target_os = "none")))]
     let private_frame = private_page.upgrade().ok_or("private page lost")?.phys();
     table.exit_process(child, 17).map_err(|_| "exit child")?;
     if private.upgrade().is_some() {
@@ -275,7 +275,7 @@ pub(crate) fn check_exit_workspace_ownership() -> Result<(), &'static str> {
     if private_page.upgrade().is_some() {
         return Err("private backing page still held before reap");
     }
-    #[cfg(any(target_os = "uefi", target_os = "none"))]
+    #[cfg(all(feature = "exit-frame-probe", any(target_os = "uefi", target_os = "none")))]
     {
         // Keep misses live so a first-fit allocator cannot hand back the same
         // unrelated free frame on every attempt. Never scan to exhaustion.
@@ -292,6 +292,7 @@ pub(crate) fn check_exit_workspace_ownership() -> Result<(), &'static str> {
         if !reused {
             return Err("private frame not reissued within 16 probes before reap");
         }
+        crate::kprintln!("exit frame probe: exact private frame reissued before reap");
     }
     let (vfs, _) = table
         .get(parent)

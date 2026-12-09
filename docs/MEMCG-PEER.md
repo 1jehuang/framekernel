@@ -151,3 +151,5 @@ allocator to issue that exact frame again. A net drop in allocated frames
 would be aggregate evidence only and cannot satisfy the check. A miss is
 inconclusive about leakage: an allocator may choose different free frames.
 This checks one guest fixture, not a global reuse bound or tenant byte refund.
+
+Run `FEATURES=exit-frame-probe bash scripts/run-qemu.sh` for this allocator-order probe. Ordinary boots do not require reuse within 16 allocations.
