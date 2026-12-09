@@ -58,9 +58,15 @@ mod cfg_addr;
 pub(crate) use cfg_addr::config_address;
 use cfg_addr::{bar_lo, cap_next, decode_off, msix_enable_masked, msix_table_size};
 
+/// Read only Command: the upper half of this dword is Status, including
+/// write-one-to-clear error flags that must not be echoed by command updates.
+fn command_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) -> u32 {
+    c.read(d.bus, d.dev, d.func, 0x04) & 0xffff
+}
+
 /// Set Memory Space + Bus Master in the command register, nothing else.
 pub(crate) fn enable_bus_master_with<C: ConfigSpace>(c: &mut C, d: &PciDevice) {
-    let cmd = c.read(d.bus, d.dev, d.func, 0x04);
+    let cmd = command_with(c, d);
     c.write(d.bus, d.dev, d.func, 0x04, cmd | 0x6);
 }
 
@@ -70,7 +76,7 @@ pub(crate) fn probe_bar_with<C: ConfigSpace>(c: &mut C, d: &PciDevice, idx: u8) 
         return (0, 0);
     }
     let off = 0x10 + idx * 4;
-    let cmd = c.read(d.bus, d.dev, d.func, 0x04);
+    let cmd = command_with(c, d);
     c.write(d.bus, d.dev, d.func, 0x04, decode_off(cmd));
     let raw = c.read(d.bus, d.dev, d.func, off);
     c.write(d.bus, d.dev, d.func, off, 0xFFFF_FFFF);
@@ -264,7 +270,7 @@ pub(crate) fn assign_bar_with<C: ConfigSpace>(c: &mut C, d: &mut PciDevice, idx:
         return;
     }
     let off = 0x10 + idx * 4;
-    let cmd = c.read(d.bus, d.dev, d.func, 0x04);
+    let cmd = command_with(c, d);
     c.write(d.bus, d.dev, d.func, 0x04, decode_off(cmd));
     let raw = c.read(d.bus, d.dev, d.func, off);
     c.write(d.bus, d.dev, d.func, off, bar_lo(addr, raw));
@@ -912,7 +918,9 @@ mod proofs {
         fn write(&mut self, _b: u8, _d: u8, _f: u8, off: u8, val: u32) {
             let lo = 0x10 + self.idx * 4;
             if off == 0x04 {
-                self.cmd = val;
+                // Model every upper bit as W1C, a conservative monitor for
+                // command-only writes (real status also has read-only bits).
+                self.cmd = (self.cmd & !val & 0xffff_0000) | (val & 0xffff);
             } else if off == lo || (self.is64 && off == lo + 4) {
                 if self.cmd & 0x3 != 0 {
                     self.decode_violation = true;
@@ -948,6 +956,15 @@ mod proofs {
             decode_violation: false,
             stray_write: false,
         }
+    }
+
+    #[kani::proof]
+    fn prove_bus_master_preserves_status() {
+        let mut m = any_model();
+        let before = m.cmd;
+        enable_bus_master_with(&mut m, &PciDevice::EMPTY);
+        assert_eq!(m.cmd, before | 6);
+        assert!(!m.stray_write);
     }
 
     /// @proves_module:pci
