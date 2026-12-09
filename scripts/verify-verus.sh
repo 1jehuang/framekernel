@@ -67,6 +67,8 @@ MUTANTS=(
   "crates/hal/verus/tlb_plan.rs|crates/hal/src/tlb_plan.rs|cr3 \& !0xfff == bootstrap|cr3 == bootstrap|tagged bootstrap CR3 never adopts kernel root"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|&& lo <= page|&& true|trampoline admitted below claimed loader range"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|&& page <= hi|&& true|trampoline admitted above claimed loader range"
+  "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|        && attributes \& 0x8000_0000_0000_0000u64 == 0|        && true|runtime-tagged page admitted as trampoline"
+  "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|        && target % 4096 == 0|        && true|unaligned trampoline target admitted"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|if lo <= highest {|if lo < highest {|firmware scan skips overlap on highest occupied page"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|if lo <= b \&\& a <= hi {|if lo < b \&\& a <= hi {|firmware fallback accepts shared endpoint page"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|pages - 1 > u64::MAX / 4096 - lo|pages - 1 > u64::MAX / 4096|firmware span extends past last physical page"
