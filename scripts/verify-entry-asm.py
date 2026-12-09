@@ -1363,6 +1363,12 @@ def main():
              for t in [next((t for _, t in ins[:24] if t.startswith("cmp") and "rip" in t), "")] if t}
     need(len(smaps) == 1, f"SMAP flag address not unique: {smaps}")
     smap = smaps.pop()
+    if "--with-usercopy" in sys.argv:
+        from pathlib import Path
+        copy_check = runpy.run_path(os.path.join(ROOT, 'scripts/verify-efi-usercopy.py'))['main']
+        copy_flag = copy_check(Path(efi), Path(pdb))
+        need(copy_flag == smap, f'usercopy/interrupt SMAP guard mismatch: {copy_flag:#x} != {smap:#x}')
+        print(f"Verified common usercopy/interrupt SMAP guard at {smap:#x}")
     slots = {int(re.search(r"# (0x[0-9a-f]+)", t).group(1), 16)
              for n in ("isr_nmi", "isr_double_fault") for _, t in fns[n] if t.startswith("lea    rcx")}
     need(len(slots) == 1, f"ENTRY_CPU address not unique: {slots}")

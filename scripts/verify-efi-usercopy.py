@@ -92,6 +92,7 @@ def main(efi, pdb):
     subprocess.run(['lean', '-DwarningAsError=true', '--stdin'], input=proof, text=True, check=True,
                    cwd=root, env=dict(os.environ, PATH=f"{Path.home()}/.elan/bin:{os.environ['PATH']}"))
     print(f'PASS: both EFI copy sites and EFAULT continuation; {count} direct call windows checked')
+    return int(vma, 16) + flags.pop()
 
 
 if __name__ == '__main__':
