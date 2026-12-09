@@ -3,10 +3,12 @@
 # RK_REQUIRE_IOMMU=0 EFI, never rebuild/overwrite shared snapshot inputs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+: "${PEER_EFI:?select a fixture EFI or use run-qemu-quota-peer-revision.sh}"
+mkdir -p target
 D=$(mktemp -d "$PWD/target/quota-peer.XXXXXXXX")
 echo "quota-peer evidence: $D"
 mkdir -p "$D/esp/EFI/BOOT" "$D/root/bin"
-cp "${PEER_EFI:-target/x86_64-unknown-uefi/release/boot-uefi.efi}" "$D/esp/EFI/BOOT/BOOTX64.EFI"
+cp "$PEER_EFI" "$D/esp/EFI/BOOT/BOOTX64.EFI"
 # Reuse the kernel's single-program snapshot acceptance entry point.
 if [[ -n ${PEER_WORKER_BIN:-} ]]; then
   calls=${PEER_WORKER_CALLS:-32}
