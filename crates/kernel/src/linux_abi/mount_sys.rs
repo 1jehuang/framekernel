@@ -8,6 +8,7 @@
 //! name another tenant's or the host's files.
 
 use super::*;
+use alloc::string::ToString;
 use crate::mounts::{self, MountTable};
 
 pub(super) const SYS_MOUNT: u64 = 165;
