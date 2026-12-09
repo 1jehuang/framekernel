@@ -97,3 +97,28 @@ fn replacing_through_uncharged_alias_counts_only_the_new_payload() {
     assert_eq!(&*v.read_file("/tmp", "other").unwrap(), b"xx");
     assert_eq!(v.delta_bytes(), 6);
 }
+
+#[test]
+fn subtree_copy_up_retries_after_final_orphan_close() {
+    let mut parent = CowVfs::new(64);
+    parent.mkdir("/tmp", "src").unwrap();
+    parent.write_file("/tmp/src", "file", b"base").unwrap();
+    let mut child = parent.fork();
+    child.set_max_inodes(2);
+    child.write_file("/tmp", "scratch", b"x").unwrap();
+    let (_, held) = child.open_handle("/tmp/scratch").unwrap();
+    child.unlink("/tmp", "scratch").unwrap();
+    assert_eq!(
+        child.rename("/tmp", "src", "dst", false),
+        Err(VfsError::QuotaExceeded)
+    );
+    assert_eq!(&*child.read_file("/tmp/src", "file").unwrap(), b"base");
+    assert!(!child.is_dir("/tmp", "dst"));
+    drop(held);
+    child.rename("/tmp", "src", "dst", false).unwrap();
+    assert_eq!(&*child.read_file("/tmp/dst", "file").unwrap(), b"base");
+    assert!(!child.is_dir("/tmp", "src"));
+    assert_eq!(child.usage().inodes, 2);
+    assert_eq!(child.mkdir("/tmp", "extra"), Err(VfsError::QuotaExceeded));
+    assert_eq!(&*parent.read_file("/tmp/src", "file").unwrap(), b"base");
+}

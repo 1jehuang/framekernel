@@ -2639,9 +2639,11 @@ impl VfsState {
             .keys()
             .filter(|k| !self.charges.contains_key(*k))
             .count();
-        if self.charges.len().saturating_add(copied_up) > self.max_inodes {
-            return Err(VfsError::QuotaExceeded);
-        }
+        self.after_orphan_refund(|s| {
+            crate::link_charge::replace_delta(s.charges.len(), 0, copied_up, s.max_inodes)
+                .map(|_| ())
+                .ok_or(VfsError::QuotaExceeded)
+        })?;
         let mut renumber = Vec::with_capacity(moves.len());
         for ((from, entry), to) in moves.into_iter().zip(tos) {
             renumber.push((self.ino(&from), from.clone(), to.clone()));
