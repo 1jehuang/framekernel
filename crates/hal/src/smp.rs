@@ -247,7 +247,9 @@ mod imp {
     const AP_CR4_INHERIT: u64 = (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 16);
     static X2APIC_BSP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     /// Pages per AP stack.
-    const AP_STACK_PAGES: u64 = 4;
+    // The boot AP stack also runs dispatched kernel work. A 16 KiB stack
+    // overflowed in __rust_probestack with the kernel root guard active.
+    const AP_STACK_PAGES: u64 = 16;
 
     /// Wake all APs listed in `apic_ids` (excluding the executing CPU) using INIT-SIPI-SIPI.
     /// Returns the total number of online CPUs (BSP + woken APs).

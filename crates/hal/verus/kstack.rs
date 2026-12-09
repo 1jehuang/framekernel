@@ -6,4 +6,7 @@
 #[path = "../src/kstack.rs"]
 pub mod kstack;
 
+#[path = "../src/phys.rs"]
+mod phys;
+
 fn main() {}

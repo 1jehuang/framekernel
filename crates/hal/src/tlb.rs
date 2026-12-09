@@ -68,13 +68,32 @@ const GEN: GenCells<'static> = GenCells {
 };
 
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
+static BOOTSTRAP_ROOT: AtomicU64 = AtomicU64::new(0);
 
 /// Record the kernel root. Until called, every change targets all CPUs.
-pub fn set_kernel_root(root: u64) {
+pub(crate) fn set_kernel_root(root: u64, bootstrap: u64) {
+    BOOTSTRAP_ROOT.store(bootstrap, Ordering::SeqCst);
     KERNEL_ROOT.store(root, Ordering::SeqCst);
     // Ring 0 entries that find a KPTI user root live escape to this root.
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     crate::trap::x86_64::KPTI_FATAL_CR3.store(root, Ordering::SeqCst);
+}
+
+/// Only replace the original firmware page table, not a tenant page table.
+#[cfg(any(test, target_os = "uefi", target_os = "none"))]
+fn needs_bootstrap_handoff(cr3: u64, bootstrap: u64, kernel: u64) -> bool {
+    bootstrap != 0 && kernel != 0 && bootstrap != kernel && cr3 & !0xfff == bootstrap
+}
+
+#[test]
+fn handoff_only_replaces_bootstrap_root() {
+    for tag in 0..4096 {
+        assert!(needs_bootstrap_handoff(0x1000 | tag, 0x1000, 0x2000));
+        assert!(!needs_bootstrap_handoff(0x2000 | tag, 0x1000, 0x2000));
+        assert!(!needs_bootstrap_handoff(0x3000 | tag, 0x1000, 0x2000));
+    }
+    assert!(!needs_bootstrap_handoff(0, 0, 0x2000));
+    assert!(!needs_bootstrap_handoff(0x1000, 0x1000, 0));
 }
 
 /// The registered kernel root (0 if paging is not initialized).
@@ -175,13 +194,13 @@ mod hw {
         }
     }
 
-    /// Parked APs boot on the firmware root. Move a CPU that never loaded a
-    /// user root onto the kernel root so it sees the kernel-half direct map.
-    pub(super) fn adopt_kernel_root(k: u64) {
+    /// An AP may have returned to its bootstrap root after an early user
+    /// probe. Never displace a live tenant root based on CPU history.
+    pub(super) fn adopt_kernel_root(k: u64, bootstrap: u64) {
         let cr3: u64;
         // SAFETY: reading CR3 has no side effects.
         unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
-        if cr3 & !0xfff != k {
+        if super::needs_bootstrap_handoff(cr3, bootstrap, k) {
             // SAFETY: `k` is the kernel root registered by `paging::init`. It
             // is a superset of the firmware identity map (same slot-0 tables
             // apart from unmapped stack guards, which no running code uses),
@@ -753,8 +772,8 @@ pub extern "sysv64" fn handle_ipi() {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     let k = KERNEL_ROOT.load(Ordering::SeqCst);
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
-    if k != 0 && me < MAX_CPUS && !USER_CPU[me].load(Ordering::Acquire) {
-        hw::adopt_kernel_root(k);
+    if k != 0 && me < MAX_CPUS {
+        hw::adopt_kernel_root(k, BOOTSTRAP_ROOT.load(Ordering::Acquire));
     }
     if me < MAX_CPUS && PINNED[me].load(Ordering::Acquire) == 0 {
         respond_timed(me);

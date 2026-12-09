@@ -108,7 +108,7 @@ pub(crate) fn for_each_guard(mut f: impl FnMut(u64)) {
 /// Whether `rsp` lies in (or just above) one of this module's guard pages.
 pub(crate) fn in_guard(rsp: u64) -> bool {
     let mut hit = false;
-    for_each_guard(|g| hit |= guard_hit(rsp, g));
+    for_each_guard(|g| hit |= guard_hit(crate::phys::v2p(rsp), crate::phys::v2p(g)));
     hit
 }
 
@@ -175,6 +175,7 @@ mod tests {
         for_each_guard(|g| seen |= g == 0x40_0000);
         assert!(seen);
         assert!(in_guard(0x40_0ff8));
+        assert!(in_guard(crate::phys::DIRECT_MAP_BASE + 0x40_0ff8));
         assert_eq!(boot_stack_top(0x1000), Some(0x1000 + 4096 + 512 * 1024));
         assert_eq!(boot_stack_top(0x1008), None);
         assert_eq!(boot_stack_top(u64::MAX & !0xfff), None);

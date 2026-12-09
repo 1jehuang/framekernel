@@ -269,7 +269,7 @@ mod x86_64 {
                     hi.write_volatile(e & !FLAG_USER);
                 }
             }
-            crate::tlb::set_kernel_root(new_frame.addr());
+            crate::tlb::set_kernel_root(new_frame.addr(), old_pml4);
             write_cr3(new_frame.addr());
         }
         install_stack_guards(new_frame.addr());
