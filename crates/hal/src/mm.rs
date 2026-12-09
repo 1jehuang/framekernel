@@ -247,10 +247,10 @@ impl ShmOwner {
 
 impl PhysFrame {
     /// Turn an exclusively owned (zeroed, charged) frame into a `MAP_SHARED`
-    /// page. `Err(self)` (untouched) if the reference table is full.
+    /// page. Cache occupancy never prevents admission of an issued frame.
     #[inline]
     pub fn into_shm(self) -> Result<ShmOwner, PhysFrame> {
-        if !SHARED_REFS.lock().register(self.addr) {
+        if !SHARED_REFS.lock().register_shm(self.addr) {
             return Err(self);
         }
         Ok(ShmOwner { addr: self.addr })
@@ -258,8 +258,8 @@ impl PhysFrame {
 }
 
 /// Reference counts of every live shared frame (see `shared_refs`).
-static SHARED_REFS: SpinLock<crate::shared_refs::RefTable<{ crate::shared_refs::CAPACITY }>> =
-    SpinLock::new(crate::shared_refs::RefTable::new());
+static SHARED_REFS: SpinLock<crate::shared_refs::Registry<{ crate::shared_refs::CAPACITY }>> =
+    SpinLock::new(crate::shared_refs::Registry::new());
 
 /// Shared frames returned to the allocator so far.
 static SHARED_FREED: AtomicU64 = AtomicU64::new(0);
@@ -1226,6 +1226,20 @@ pub fn init(boot_info: &BootInfo, heap_pages: u64) -> (u64, u64) {
             crate::dmaguard::install(tags, span_base),
             "dmaguard table rejected"
         );
+        // Mandatory writable SHM admission, independent of CAS cache pressure.
+        let shm_pages = (frames * 4).div_ceil(PAGE_SIZE);
+        let shm = alloc
+            .alloc_contiguous(shm_pages)
+            .expect("insufficient RAM for SHM counts");
+        // SAFETY: fresh page-aligned contiguous RAM exclusively held by the
+        // registry for the kernel lifetime. Initialize every u32 before
+        // forming a slice. Its byte length is at most shm_pages * PAGE_SIZE.
+        let counts = unsafe {
+            let ptr = crate::phys::ptr::<u32>(shm.addr);
+            core::ptr::write_bytes(ptr, 0, frames as usize);
+            core::slice::from_raw_parts_mut(ptr, frames as usize)
+        };
+        SHARED_REFS.lock().install(span_base, counts);
         // Fork CoW sharer counts (cowref): one u32 per frame of the span.
         let cow_pages = (frames * 4).div_ceil(PAGE_SIZE);
         let cow = alloc

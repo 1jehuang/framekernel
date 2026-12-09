@@ -15,6 +15,12 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[path = "shared_admission.rs"]
+#[cfg(not(verus_keep_ghost))]
+mod admission;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use admission::Registry;
+
 /// One reference-count transition.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
