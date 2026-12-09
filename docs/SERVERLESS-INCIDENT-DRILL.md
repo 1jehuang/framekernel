@@ -17,3 +17,20 @@
 ## Required acceptance evidence
 
 Use disposable synthetic tenants A and B, never a real customer. On separate hosts, exercise healthy drain, abrupt loss after commit, loss before commit acknowledgement, stale source reconnect, corrupt or missing content, wrong tenant, and failed fallback startup. For each case record **old writer fenced**, **exact recovered manifest or explicit refusal**, **other tenant unchanged**, **at most one active writer**, **job status**, **off-host audit events**, and the observed recovery time and recovery point. Where the old host is gone, prove fencing at the independent control plane and storage authority, not by querying the host. Reviewers sign off only against measured recovery targets and real control-plane calls. A tabletop exercise is not sufficient.
+## Record one row per scenario
+
+Copy this blank table into the drill record. **Not run** means there is no acceptance evidence; do not convert an unobserved operation into a pass. Use opaque audit IDs rather than credentials or tenant contents.
+
+| Scenario | Independent fence evidence¹ | Workspace result² / peer unchanged | Writer overlap / interrupted job disposition | RTO / RPO³ | Off-host audit IDs |
+|---|---|---|---|---|---|
+| Healthy drain | Not run | — | — | — | — |
+| Loss after acknowledged commit | Not run | — | — | — | — |
+| Loss before commit acknowledgement | Not run | — | — | — | — |
+| Stale source reconnect | Not run | — | — | — | — |
+| Corrupt or missing content | Not run | — | — | — | — |
+| Wrong tenant | Not run | — | — | — | — |
+| Failed fallback startup | Not run | — | — | — | — |
+
+1. Record separate decisions for job acceptance, result submission and storage publication under the old generation, including an in-flight operation. Record the replacement write grant separately. Correlate authority-side sequence numbers or trace IDs to establish fence-before-grant order; timestamps from different guest clocks are insufficient.
+2. Record the last independently acknowledged commit, selected manifest digest and verified restored digest, or the explicit refusal and evidence that no writer became active. For loss before acknowledgement record the independently observed publication outcome rather than assuming success or loss.
+3. State the recovery targets before running. Record the timing boundaries and clock source, and the last acknowledged work actually recovered. On refusal, record time to refusal, not a successful recovery time.
