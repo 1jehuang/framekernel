@@ -24,6 +24,24 @@ The prior rejection controls still apply. This is local QEMU continuation
 with a host-backed base, not transfer of 1 GiB through the snapshot store,
 physical host loss, external client reconnection or Nitro qualification.
 
+### Observed scaled run
+
+`target/worker-xboot.Bc11PHFc`, kernel source `ba9cc973`, harness
+`c449549`: all six boots exited successfully. The fresh owner imported
+handle 1, compared **1,072,693,248 preseeded bytes plus 1,048,576
+snapshot-only bytes**, and validated RPC 2 after **4,998,539,599 ns**
+(one observation). Wrong key, runtime-visible key, peer principal and
+stale base each refused the intact image with `EINVAL` and zero handles.
+Every receiver also rejected the truncated export before intact import.
+
+| Artifact | SHA-256 |
+|---|---|
+| Published export (18,543,944 bytes) | `94389ffde354497698a203784944be725c911cf8a2b13b2ce963f5928b9b736a` |
+| Producer serial | `641b1fbe6e6138c163f9129b2020d059ba517534a8bcefecaa67f39b63870a29` |
+| Owner serial | `5bf6f0780ababe5148dc94e427ca17073708aed0d162c9202b17c49c92711fad` |
+| Owner EFI | `ee0e24dce7ebb4eb4e23987e49c9dc2b4ea8033ddb3ad2a2de0392f6ffa05395` |
+| Peer EFI | `136dc77d9b9f527ea3c45d7136ab04acea06eacb7d2d368a29762d1e7df93a5b` |
+
 ## Corrected fixture
 
 `57430a9` replaced `/bin/snap_xboot` with a different executable after export.
