@@ -7,7 +7,7 @@ from pathlib import Path
 def events(path):
     with path.open('rb') as log:
         return [line.rstrip().decode('ascii') for line in log
-                if line.startswith((b'LIVE-', b'WORKER-XBOOT-', b'XBOOT-LOCAL-IMPORT'))]
+                if line.startswith((b'LIVE-', b'WORKER-XBOOT-', b'XBOOT-LOCAL-IMPORT', b'XBOOT-IMPORT'))]
 
 
 def accepted(run, scale=False):
@@ -37,11 +37,12 @@ def accepted(run, scale=False):
             return False
         if int(elapsed) > 120_000_000_000:
             return False
-    transcript = (ready + r'LIVE-FREEZE controller=([1-9]\d*) snapshot=0\n'
+    transcript = (ready + r'XBOOT-IMPORT handle=[1-9]\d* errno=0\n'
+                  r'LIVE-FREEZE controller=([1-9]\d*) snapshot=0\n'
                   + verified + r'LIVE-RPC controller=\1 id=2 ok\n'
                   rf'LIVE-RESTORED worker={source[2]} original={source[2]}\n'
                   r'WORKER-XBOOT-PASS')
-    rejection = ready.splitlines() + ['WORKER-XBOOT-REJECTED']
+    rejection = ready.splitlines() + ['XBOOT-IMPORT handle=-1 errno=22', 'WORKER-XBOOT-REJECTED']
     return bool(re.fullmatch(transcript, restored) and
                 all(events(run / f'{tag}.log') == rejection
                     for tag in ('wrongkey', 'runtime', 'peer', 'stale_base')))

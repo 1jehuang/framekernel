@@ -16,10 +16,11 @@ class WorkerBoot(unittest.TestCase):
         self.producer = ('LIVE-RPC controller=2 id=1 ok\nLIVE-FREEZE controller=2 snapshot=1\n'
                          'LIVE-REAP original=3\nXBOOT-LOCAL-IMPORT handle=2 errno=0')
         self.write('producer', self.producer)
-        self.receiver = 'LIVE-FREEZE controller=4 snapshot=0\nLIVE-RPC controller=4 id=2 ok\nLIVE-RESTORED worker=3 original=3\nWORKER-XBOOT-PASS'
+        self.receiver = 'XBOOT-IMPORT handle=1 errno=0\nLIVE-FREEZE controller=4 snapshot=0\nLIVE-RPC controller=4 id=2 ok\nLIVE-RESTORED worker=3 original=3\nWORKER-XBOOT-PASS'
         self.write('receiver', self.receiver)
+        self.refused = 'XBOOT-IMPORT handle=-1 errno=22\nWORKER-XBOOT-REJECTED'
         for tag in ('wrongkey', 'runtime', 'peer', 'stale_base'):
-            self.write(tag, 'WORKER-XBOOT-REJECTED')
+            self.write(tag, self.refused)
 
     def write(self, tag, text):
         (self.run_dir / (tag + '.log')).write_text(text + '\n')
@@ -45,7 +46,7 @@ class WorkerBoot(unittest.TestCase):
         log = 'WORKER-XBOOT-READY\n' + self.receiver.replace('LIVE-RPC', receipt + 'LIVE-RPC')
         self.write('receiver', log)
         for tag in ('wrongkey', 'runtime', 'peer', 'stale_base'):
-            self.write(tag, 'WORKER-XBOOT-READY\nWORKER-XBOOT-REJECTED')
+            self.write(tag, 'WORKER-XBOOT-READY\n' + self.refused)
         timing = self.run_dir / 'elapsed_ns'
         timing.write_text('120000000000\n')
         self.assertFalse(accepted(self.run_dir, True))
@@ -64,7 +65,18 @@ class WorkerBoot(unittest.TestCase):
         for tag in ('wrongkey', 'runtime', 'peer', 'stale_base'):
             self.write(tag, 'WORKER-XBOOT-PASS')
             self.assertFalse(accepted(self.run_dir))
-            self.write(tag, 'WORKER-XBOOT-REJECTED')
+            for bad in ('WORKER-XBOOT-REJECTED', self.refused.replace('-1 errno=22', '1 errno=0'),
+                        self.refused.replace('errno=22', 'errno=12')):
+                self.write(tag, bad)
+                self.assertFalse(accepted(self.run_dir))
+            self.write(tag, self.refused)
+
+    def test_owner_import_must_be_unique_and_successful(self):
+        result, rest = self.receiver.split('\n', 1)
+        for bad in (rest, result + '\n' + self.receiver, self.receiver.replace('handle=1', 'handle=0'),
+                    self.receiver.replace('errno=0', 'errno=22'), rest + '\n' + result):
+            self.write('receiver', bad)
+            self.assertFalse(accepted(self.run_dir))
 
     def test_workspace_checks_every_byte_and_eof(self):
         fixture = self.run_dir / 'fixture'
