@@ -32,11 +32,13 @@ before += ['unsafe { core::arch::asm!("mov dr6, {}", in(reg) (DR6_RESET | 15)); 
 after += [read_status, 'assert_eq!(status & 15, 0, "DR6 hit status not cleared");']
 p.write_text(s.replace(needle, '\n'.join(before + [needle] + after + [
     'assert_eq!(dr7, DR7_RESET);',
-    'if bsp { crate::kprintln!("debug address readback: four dirty slots cleared"); }'])))
+    'crate::kprintln!("debug address readback: four dirty slots cleared bsp={}", bsp);'])))
 PY
 export CARGO_NET_OFFLINE=true
-timeout 240 scripts/run-qemu.sh >target/positive.log 2>&1 || { tail -30 target/positive.log; exit 1; }
-grep -aF 'debug address readback: four dirty slots cleared' target/positive.log
+SMP=4 timeout 240 scripts/run-qemu.sh >target/positive.log 2>&1 || { tail -30 target/positive.log; exit 1; }
+[[ $(grep -acFx 'debug address readback: four dirty slots cleared bsp=true' <(tr -d '\r' <target/positive.log)) == 1 ]]
+[[ $(grep -acFx 'debug address readback: four dirty slots cleared bsp=false' <(tr -d '\r' <target/positive.log)) == 3 ]]
+grep -aF 'SMP bring-up ok: 4/4 CPUs online' target/positive.log
 cp crates/hal/src/debugreg.rs target/instrumented-debugreg.rs
 sed -i '/^ *"mov dr3, {z}",$/d' crates/hal/src/debugreg.rs
 rc=0; timeout 240 scripts/run-qemu.sh >target/negative.log 2>&1 || rc=$?
