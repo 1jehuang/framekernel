@@ -19,6 +19,11 @@ jobs:
           python3 scripts/test-ltp-result.py
           python3 scripts/test-ltp-input.py
           python3 scripts/verify-serverless-evidence.py --revision HEAD
+      - name: Check complete archived page-retirement log against original digest
+        working-directory: docs/evidence/retirement-ecff774
+        run: |
+          awk '$2 == "retire.log" {print $1 "  shared-leaf.txt"; n++} END {if (n != 1) exit 1}' original.sha256 > "$RUNNER_TEMP/retire.sha256"
+          sha256sum --check --strict "$RUNNER_TEMP/retire.sha256"
       - name: Rootfs index paths, payload sectors, and digest
         run: python3 -B scripts/test-rk-tar-index-input.py -v
       - name: Guest verdict and PCID fallback evidence controls
