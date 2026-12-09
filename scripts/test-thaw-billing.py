@@ -13,6 +13,14 @@ THAW-BILL-PASS
 
 
 class Ledger(unittest.TestCase):
+    def test_guest_long_encoding(self):
+        for elapsed, expected in [(b'9223372036854775807', True),
+                                  (b'9223372036854775808', False),
+                                  (b'01000000', False)]:
+            with self.subTest(elapsed=elapsed):
+                self.assertEqual(accepted(LOG.replace(b'elapsed_us=1000000',
+                                                      b'elapsed_us=' + elapsed)), expected)
+
     def test_fractional_tolerance_boundary(self):
         for role in (b'parent', b'restored'):
             original = role + b' wall_us=150000 usage_us=150000'

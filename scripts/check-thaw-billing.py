@@ -16,7 +16,9 @@ def accepted(log):
     values = []
     for pattern, line in zip(patterns, lines):
         m = re.fullmatch(pattern, line)
-        if not m or any(len(v) > 19 for v in m.groups()):
+        # The x86-64 guest prints these measurements with %ld, without padding.
+        if not m or any(len(v) > 19 or (len(v) > 1 and v.startswith(b'0'))
+                        or int(v) >= 1 << 63 for v in m.groups()):
             return False
         values.extend(map(int, m.groups()))
     pw, pu, idle, elapsed, thaw, rw, ru, total = values
