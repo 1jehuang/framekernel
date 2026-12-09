@@ -16,6 +16,20 @@ class PressureEvidence(unittest.TestCase):
     def test_complete(self):
         self.assertTrue(check(self.rows))
 
+    def test_weight_lifecycle(self):
+        ap = '[memcg-weight] peer retained 800 at all three pressure samples'
+        victim = 'MEMCG-WEIGHT victim retained 40 after reap'
+        peer = 'MEMCG-PEER-WEIGHT new session default 100, configured 700 retained'
+        seq = self.rows[:3] + [ap] + self.rows[3:5] + [victim, peer, self.rows[-1]]
+        self.assertTrue(check(seq, True))
+        self.assertTrue(check(self.rows[:5] + [victim, ap, peer, self.rows[-1]], True))
+        for i in (3, 6, 7):
+            for replace in ([], [seq[i], seq[i]], [seq[i] + ' extra']):
+                self.assertFalse(check(seq[:i] + replace + seq[i+1:], True))
+        self.assertFalse(check(self.rows, True))
+        self.assertFalse(check(seq[:6] + [peer, victim, seq[-1]], True))
+        self.assertFalse(check([ap] + seq[:3] + seq[4:], True))
+
     def test_invalid_measurement(self):
         for i, old, new in [(0, 'peer=2', 'peer=1'), (1, 'peer=2', 'peer=3'),
                             (1, 'used=8192', 'used=4097'), (2, 'end=12288', 'end=12000'),
