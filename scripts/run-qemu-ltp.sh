@@ -27,7 +27,13 @@ gcc -O2 -Wall -Werror -Wno-stringop-overflow -Wno-array-bounds -Wno-nonnull -sta
   "$ROOT/crates/usertest/ltp_conform.c" -o "$RUSTC_ROOTFS_STAGE/bin/ltp_conform"
 cp "$XFAIL" "$RUSTC_ROOTFS_STAGE/workspace/ltp-xfail"
 policy=/workspace/ltp-xfail
-if (( $# )); then policy=/dev/null; fi
+verdict_args=("$@")
+if (( $# )); then
+  policy=/dev/null
+else
+  "$RUSTC_ROOTFS_STAGE/bin/ltp_conform" --list-cases > "$RUN_DIR/cases.txt"
+  verdict_args=(--inventory "$RUN_DIR/cases.txt")
+fi
 printf '%s\n' /workspace /bin/ltp_conform "$policy" "$@" \
   > "$RUSTC_ROOTFS_STAGE/workspace/acceptance.d/05-ltp.run"
 # Isolate the gate from unrelated boot acceptance: drop the optional fixture
@@ -84,7 +90,7 @@ if [[ -z "$summary" ]]; then
   exit 1
 fi
 echo "$summary"
-python3 "$ROOT/scripts/check-ltp-result.py" "$rc" "$TABLE" "$@" || {
+python3 "$ROOT/scripts/check-ltp-result.py" "$rc" "$TABLE" "${verdict_args[@]}" || {
   echo "LTP gate: failed guest exit or inconsistent conformance table" >&2
   exit 1
 }

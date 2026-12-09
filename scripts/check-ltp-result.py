@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 
-def passed(rc, lines, required_cases=()):
+def passed(rc, lines, required_cases=(), inventory=None):
     if rc != 33:
         return False
     counts = Counter()
@@ -27,9 +27,18 @@ def passed(rc, lines, required_cases=()):
         counts[match[2]] += 1
     if required_cases and (cases != set(required_cases) or counts['PASS'] != len(cases)):
         return False
+    if inventory is not None and (len(inventory) != len(cases) or set(inventory) != cases):
+        return False
     return bool(cases) and not counts['FAIL'] and summary == (
         counts['PASS'], counts['FAIL'], counts['XFAIL'], counts['XPASS'], len(cases))
 
 
 if __name__ == '__main__':
-    sys.exit(0 if passed(int(sys.argv[1]), Path(sys.argv[2]).read_text().splitlines(), sys.argv[3:]) else 1)
+    args = sys.argv[3:]
+    inventory = None
+    if args[:1] == ['--inventory']:
+        if len(args) != 2:
+            sys.exit(2)
+        inventory = Path(args[1]).read_text().splitlines()
+        args = []
+    sys.exit(0 if passed(int(sys.argv[1]), Path(sys.argv[2]).read_text().splitlines(), args, inventory) else 1)

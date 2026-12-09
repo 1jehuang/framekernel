@@ -2224,6 +2224,10 @@ static int is_xfail(const char *n) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--list-cases")) {
+        for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) puts(cases[i].name);
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "--cat-at")) { /* 7 bytes at offset 200 */
         char b[7];
         int fd = open(argv[2], O_RDONLY);

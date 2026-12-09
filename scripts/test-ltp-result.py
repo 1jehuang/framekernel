@@ -6,6 +6,15 @@ passed = runpy.run_path(str(Path(__file__).with_name('check-ltp-result.py')))['p
 
 
 class Verdict(unittest.TestCase):
+    def test_default_inventory(self):
+        table = ['LTP first PASS', 'LTP second XFAIL',
+                 'LTP summary pass=1 fail=0 xfail=1 xpass=0 total=2']
+        self.assertTrue(passed(33, table, inventory=['second', 'first']))
+        for inventory in ([], ['first'], ['first', 'third'], ['first', 'second', 'second']):
+            self.assertFalse(passed(33, table, inventory=inventory))
+        shortened = [table[0], 'LTP summary pass=1 fail=0 xfail=0 xpass=0 total=1']
+        self.assertFalse(passed(33, shortened, inventory=['first', 'second']))
+
     def test_focused_receipt_requires_exact_passing_cases(self):
         expected = ('first', 'second')
         lines = ['LTP first PASS', 'LTP second PASS', 'LTP summary pass=2 fail=0 xfail=0 xpass=0 total=2']
