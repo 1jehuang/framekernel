@@ -443,6 +443,11 @@ fi
 # Give Jcode a real reaping session root. The worker and fixture retain
 # their normal SIGCHLD dispositions and ownership of their direct children.
 if [[ -n "${JCODE_INPUT_STAGE:-}${JCODE_PREBUILT:-}" ]]; then
+  if [[ ${JCODE_SMOKE_NODE:-0} == 1 ]]; then
+    cp -L "$(command -v node)" "$STAGE/bin/node"
+    copy_shared_deps "$STAGE/bin/node"
+    jcode_launcher+=(/bin/env JCODE_SMOKE_NODE=1)
+  fi
   gcc -O2 -Wall -Wextra -Werror "$ROOT/crates/usertest/workload_init.c" -o "$STAGE/bin/workload-init"
   copy_shared_deps "$STAGE/bin/workload-init"
   gcc -O2 -Wall -Wextra -Werror "$ROOT/crates/usertest/hook_group_accept.c" -o "$STAGE/bin/hook-group-accept"

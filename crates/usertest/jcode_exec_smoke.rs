@@ -101,6 +101,14 @@ fn main() {
     for want in ["commits=1", "rg=1", "bytes=12"] {
         assert!(out.contains(want), "bash output missing {want}: {out}");
     }
+    if std::env::var("JCODE_SMOKE_NODE").as_deref() == Ok("1") {
+        let node = r#"/bin/node --jitless -e 'const fs = require("node:fs/promises"); fs.readFile("a.txt", "utf8").then(s => fs.writeFile("node-result.txt", process.versions.node + ":" + s.toUpperCase())).then(() => console.log("async-file-ok"))'"#;
+        let out = call("bash", format!("{{\"command\":\"{}\",\"intent\":\"Node async filesystem\"}}", esc(node)));
+        assert!(out.contains("async-file-ok"), "Node probe failed: {out}");
+        let out = call("read", format!("{{\"file_path\":\"{}\"}}", esc(&format!("{dir}/node-result.txt"))));
+        assert!(out.contains(":HELLO GUEST"), "independent read of Node output failed: {out}");
+        println!("jcode exec-worker: Node --jitless async filesystem and independent read passed");
+    }
     // Use the worker to create and launch the probe, not a host-side pipe.
     call("write", format!("{{\"file_path\":\"{}\",\"content\":\"{}\"}}",
         esc(&format!("{dir}/mcp-probe.sh")), esc(include_str!("jcode_mcp_probe.sh"))));

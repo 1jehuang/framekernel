@@ -31,6 +31,12 @@ EOF
     bash "$here/check-jexec-receipts.sh" "$d/smoke" "$mode" "$invalid" 2> "$d/error" || rc=$?
     [[ $rc == 2 ]] || { echo "unexpected status $rc for invalid strict flag '$invalid'" >&2; exit 1; }
   done
+  if JCODE_SMOKE_NODE=1 bash "$here/check-jexec-receipts.sh" "$d/complete" "$mode" 1 2> "$d/error"; then
+    echo "$mode accepted missing Node receipt" >&2; exit 1
+  fi
+  cp "$d/complete" "$d/node"
+  echo 'jcode exec-worker: Node --jitless async filesystem and independent read passed' >> "$d/node"
+  JCODE_SMOKE_NODE=1 bash "$here/check-jexec-receipts.sh" "$d/node" "$mode" 1
   lines=$(wc -l < "$d/complete")
   for ((i=1; i<=lines; i++)); do
     sed "${i}d" "$d/complete" > "$d/incomplete"

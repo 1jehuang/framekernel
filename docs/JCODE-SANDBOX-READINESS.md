@@ -100,3 +100,23 @@ Linux host. Adds:
 - Stage 2 and 3 gates are open.
 
 Update this file when a gate passes, with the commit and run that proved it.
+
+### Node through the prebuilt worker (local QEMU, 2026-12-08)
+
+A real worker `bash` request ran the installed Node v22.23.5 ELF with `--jitless`.
+Using `node:fs/promises`, it read a worker-created input and wrote the uppercased
+contents plus the runtime version. A separate worker `read` request observed the
+result. Default JIT mode **did not pass**: V8 aborted in `OS::SetPermissions`
+while allocating executable code. The test does not relax W^X, substitute a
+runtime, or exercise native MCP discovery. No Nitro hardware was tested.
+
+Replay with the prebuilt fixture from `docs/evidence/jcode-worker-70b38ad08.json`:
+
+```sh
+JCODE_SMOKE_NODE=1 JCODE_PREBUILT="$PWD/target/hook-final-70b38ad08/jcode" \
+  RUSTC_QEMU_RUN_DIR="$(mktemp -d)" ./scripts/run-qemu-rustc.sh
+```
+
+The host and staged Node executable both had SHA-256
+`35099f353b033eb13ccd2bdb0d55a7cc1a30ee5df45c98a4a4042370c36b73b6`.
+The passing serial log had SHA-256 `fa03338dfa6679ec998c779ba75ba1f5964d9f991535f66b43da809a0bcfcf44`.
