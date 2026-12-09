@@ -14,6 +14,10 @@
 5. Run a read-only smoke check. Only then issue a fresh execution generation and atomically grant that generation write authority. Do not automatically replay interrupted commands with external side effects. Report interrupted jobs and distinguish the last durable commit from unacknowledged changes. If no trusted recovery point exists, stop and escalate rather than starting an empty workspace under the old identity.
 6. Retain the source and prior recovery point under incident retention policy. Do not destroy the only copy as part of the drill. Route new work to the microVM pool until the original failure is fixed, reviewed and reproduced as a passing regression.
 
+## Content identity is not a writer fence
+
+The trusted local store's `--expected-head` compares **content digests**, not execution generations. If the head advances from A to B and later returns to the identical bytes A, a delayed publisher presenting the first A as its expected head can succeed. Restoring old content is legitimate; it must not restore an old worker's authority. For the stale-reconnect drill, include this A → B → A sequence and require the independent authority to reject the retired generation even when its expected digest matches. A store-only successful comparison does not pass the drill.
+
 ## Required acceptance evidence
 
 Use disposable synthetic tenants A and B, never a real customer. On separate hosts, exercise healthy drain, abrupt loss after commit, loss before commit acknowledgement, stale source reconnect, corrupt or missing content, wrong tenant, and failed fallback startup. For each case record **old writer fenced**, **exact recovered manifest or explicit refusal**, **other tenant unchanged**, **at most one active writer**, **job status**, **off-host audit events**, and the observed recovery time and recovery point. Where the old host is gone, prove fencing at the independent control plane and storage authority, not by querying the host. Reviewers sign off only against measured recovery targets and real control-plane calls. A tabletop exercise is not sufficient.
