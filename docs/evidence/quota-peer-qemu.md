@@ -20,4 +20,16 @@ Set `PEER_WORKER_BIN=target/hook-final-70b38ad08/jcode` and `PEER_EFI` to the EF
 | First completed guest | 32 / 32 | 0.181 ms | 4.364 ms |
 | Repeat | 32 / 32 | 0.134 ms | 0.148 ms |
 
-Replay both transcripts with `for f in docs/evidence/worker-quota-peer*txt; do python3 scripts/report-worker-peer.py "$f"; done`. The first guest transcript was replayed after boot as the reporter was still being installed. The repeat passed the runner including replay. One earlier 1 GiB boot could not mount the large rootfs, and a 4 GiB boot could not reserve the contiguous kernel heap. Neither produced a worker sample. These fixed-order local observations demonstrate completed RPCs under a held quota, not a latency bound, sustained contention, cancellation, Nitro isolation, or p99 acceptance.
+Replay the two 32-call transcripts with `for f in docs/evidence/worker-quota-peer{,-repeat}-qemu.txt; do python3 scripts/report-worker-peer.py "$f"; done`. The first guest transcript was replayed after boot as the reporter was still being installed. The repeat passed the runner including replay. One earlier 1 GiB boot could not mount the large rootfs, and a 4 GiB boot could not reserve the contiguous kernel heap. Neither produced a worker sample. These fixed-order local observations demonstrate completed RPCs under a held quota, not a latency bound, sustained contention, cancellation, Nitro isolation, or p99 acceptance.
+
+### Longer read batches: the tail target is not established
+
+Each row below is a separate local two-vCPU boot with 1,000 validated replies per arm. The same prebuilt worker and the owner EFI from the clean `f07ca7e` cross-boot run were used. The held resource is a logical disk quota, not a tenant continuously writing to disk. The order was fixed before each boot. The first miss is retained, not replaced by the two follow-ups.
+
+| Batch file (`worker-quota-peer-` prefix) | First arm | Isolated p99 (ns) | Held p99 (ns) | Held ≤ 2× isolated? |
+|---|---|---:|---:|---|
+| `1000.txt` | Isolated | 197,922 | 7,770,028 | No |
+| `1000-pressure-first.txt` | Held | 253,479 | 293,719 | Yes |
+| `1000-isolated-first.txt` | Isolated | 216,101 | 149,706 | Yes |
+
+Replay a row with `python3 scripts/report-worker-peer.py docs/evidence/worker-quota-peer-1000.txt 1000 isolated-first --check-p99` (the first row must exit 1). Substitute the corresponding file and phase order for the others. `scripts/test-worker-peer.py` replays all three. This measures nearest-rank p99 within a boot, not the cause of the slow run, cancellation under pressure, or a fleet percentile.
