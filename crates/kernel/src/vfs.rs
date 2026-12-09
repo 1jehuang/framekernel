@@ -889,18 +889,34 @@ impl CowVfs {
         offset: usize,
         bytes: &[u8],
     ) -> Result<(), VfsError> {
+        self.write_range_at(cwd, path, Some(offset), bytes)
+            .map(|_| ())
+    }
+
+    /// Select EOF and publish the entire write under the same namespace lock.
+    /// Returns the starting offset, including for an empty append.
+    pub fn append_range(&mut self, cwd: &str, path: &str, bytes: &[u8]) -> Result<usize, VfsError> {
+        self.write_range_at(cwd, path, None, bytes)
+    }
+
+    fn write_range_at(
+        &mut self,
+        cwd: &str,
+        path: &str,
+        offset: Option<usize>,
+        bytes: &[u8],
+    ) -> Result<usize, VfsError> {
         let unpriv = self.lacks_fsetid();
         let (mut s, p) = self.xg(cwd, path, true)?;
-        if bytes.is_empty() || crate::userns::File::from_path(&p).is_some() {
-            return Ok(());
+        if (bytes.is_empty() && offset.is_some()) || crate::userns::File::from_path(&p).is_some() {
+            return Ok(offset.unwrap_or(0));
         }
         if p == "/proc/self/vfs_diff" {
-            s.reset_diff_baseline();
-            return Ok(());
+            if !bytes.is_empty() {
+                s.reset_diff_baseline();
+            }
+            return Ok(offset.unwrap_or(0));
         }
-        let end = offset
-            .checked_add(bytes.len())
-            .ok_or(VfsError::InvalidPath)?;
         // Charge the replacement against the alias that already owns the
         // bytes, not both names until sync_links releases the old charge.
         let p = s
@@ -927,6 +943,13 @@ impl CowVfs {
                 0
             }
         };
+        let offset = offset.unwrap_or(len);
+        if bytes.is_empty() {
+            return Ok(offset);
+        }
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or(VfsError::InvalidPath)?;
         s.check_write_quota("/", &p, end.max(len))?;
         let mut image = match s.lookup_entry(&p) {
             Some(OverlayEntry::File(f, _)) => FileData::clone(f),
@@ -940,7 +963,7 @@ impl CowVfs {
             .ok_or(VfsError::QuotaExceeded)?;
         s.write_file_arc("/", &p, Arc::new(image))?;
         s.kill_suid(&p, unpriv);
-        Ok(())
+        Ok(offset)
     }
     pub fn write_file_arc(&mut self, cwd: &str, raw: &str, data: FileRef) -> Result<(), VfsError> {
         let unpriv = self.lacks_fsetid();
@@ -3526,6 +3549,48 @@ mod tests {
         assert_eq!(
             &*branch_b.read_file("/workspace", "main.rs").unwrap(),
             b"fn main() {}"
+        );
+    }
+
+    #[test]
+    fn concurrent_appends_select_distinct_ranges_across_aliases() {
+        extern crate std;
+        let mut v = CowVfs::new(512);
+        v.write_file("/tmp", "a", b"").unwrap();
+        v.link("/tmp", "a", "b", false).unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        let writes = std::thread::scope(|scope| {
+            let mut threads = Vec::new();
+            for id in 0..4u8 {
+                let mut peer = v.share();
+                let barrier = &barrier;
+                threads.push(scope.spawn(move || {
+                    barrier.wait();
+                    let mut writes = Vec::new();
+                    for seq in 0..64u8 {
+                        let record = [id, seq];
+                        let start = peer
+                            .append_range("/tmp", if id % 2 == 0 { "a" } else { "b" }, &record)
+                            .unwrap();
+                        writes.push((start, record));
+                    }
+                    writes
+                }));
+            }
+            threads
+                .into_iter()
+                .flat_map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let data = v.read_file("/tmp", "a").unwrap().to_vec();
+        assert_eq!(data.len(), 512);
+        for (start, record) in writes {
+            assert_eq!(&data[start..start + 2], &record);
+        }
+        assert_eq!(v.append_range("/tmp", "b", b""), Ok(512));
+        assert_eq!(
+            v.append_range("/tmp", "b", b"!"),
+            Err(VfsError::QuotaExceeded)
         );
     }
 
