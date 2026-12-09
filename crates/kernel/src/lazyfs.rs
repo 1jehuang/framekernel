@@ -273,16 +273,16 @@ pub fn mount_index(
     let mut n = 0;
     for e in entries {
         let path = match &e {
-            IndexEntry::Dir { path, .. } | IndexEntry::File { path, .. } => path.clone(),
+            IndexEntry::Dir { path, .. } | IndexEntry::File { path, .. } => path,
         };
         for (i, _) in path.match_indices('/').skip(1) {
-            let _ = vfs.mkdir("/", &path[..i]);
+            crate::tarfs::ensure_dir(vfs, &path[..i])?;
         }
         match e {
             // Same as the eager tar mount: directories get the default
             // mode (tar dir modes are not applied by `tarfs::mount_tar`).
             IndexEntry::Dir { path, .. } => {
-                let _ = vfs.mkdir("/", &path);
+                crate::tarfs::ensure_dir(vfs, &path)?;
             }
             IndexEntry::File { path, mode, file } => vfs
                 .insert_lazy(&path, Arc::new(file), mode)
@@ -482,6 +482,25 @@ mod tests {
         assert_eq!(index_member_size(&h), None);
         h[124..136].copy_from_slice(b"0001\0garbage");
         assert_eq!(index_member_size(&h), None);
+    }
+
+    #[test]
+    fn indexed_directory_requires_available_inode_and_real_parent() {
+        let mut vfs = crate::vfs::CowVfs::new(16);
+        let mount = |vfs: &mut crate::vfs::CowVfs| {
+            let blob = encode(&[(1, 0o755, "/tmp/parent/child", 0, 0, [0; 32])]);
+            mount_index(vfs, parse_index(&blob, 0).unwrap())
+        };
+        vfs.set_max_inodes(0);
+        assert!(mount(&mut vfs).is_err());
+        vfs.set_max_inodes(4);
+        vfs.write_file("/tmp", "parent", b"old").unwrap();
+        assert!(mount(&mut vfs).is_err());
+        assert_eq!(&*vfs.read_file("/tmp", "parent").unwrap(), b"old");
+        vfs.unlink("/tmp", "parent").unwrap();
+        assert_eq!(mount(&mut vfs), Ok(1));
+        assert_eq!(mount(&mut vfs), Ok(1));
+        assert!(vfs.is_dir("/tmp/parent", "child"));
     }
 
     #[test]

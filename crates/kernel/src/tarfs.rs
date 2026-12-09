@@ -90,7 +90,7 @@ fn join_path(prefix: &str, name: &str) -> Result<String, &'static str> {
     Ok(full)
 }
 
-fn ensure_dir(vfs: &mut CowVfs, path: &str) -> Result<(), &'static str> {
+pub(crate) fn ensure_dir(vfs: &mut CowVfs, path: &str) -> Result<(), &'static str> {
     match vfs.mkdir("/", path) {
         Ok(()) => Ok(()),
         Err(crate::vfs::VfsError::AlreadyExists) if vfs.is_dir("/", path) => Ok(()),
