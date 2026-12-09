@@ -56,7 +56,13 @@ inject('    impl NvmeController {', '''
             assert_eq!(e, Some("NVMe command timed out"));
             let frames = [&self.admin.sq, &self.admin.cq, &self.io.sq, &self.io.cq,
                           &self.dma_buf, &self.prp_list].into_iter().chain(self.bulk.iter());
-            for (slot, frame) in crate::phys::WATCH.iter().zip(frames) { slot.store(frame.addr(), Relaxed); }
+            let mut watched = 0;
+            for frame in frames {
+                crate::phys::WATCH[watched].store(frame.addr(), Relaxed);
+                watched += 1;
+            }
+            assert_eq!(watched, 6 + self.bulk.len(), "incomplete controller DMA watch list");
+            for slot in &crate::phys::WATCH[watched..] { slot.store(u64::MAX, Relaxed); }
             crate::phys::CHECK.store(true, Relaxed);
             let blocked = Some("NVMe outstanding command requires reset");
             let tails = (self.admin.sq_tail, self.io.sq_tail);
