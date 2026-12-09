@@ -28,3 +28,11 @@ for fields in 'nvme_ok=1 nvme_disabled=1' 'nvme_ok=0 nvme_disabled=0' \
 done
 check 1 0 "$refusal"$'\n[verdict] nvme_ok=1 nvme_disabled=0\n[verdict] nvme_ok=0 nvme_disabled=1'
 check 0 0 "$refusal"$'\r\n[verdict] nvme_ok=0 nvme_disabled=2\r'
+# Even apparently complete serial is not evidence if the recorder failed.
+mkdir "$d/bin"
+printf '%s\n' '#!/bin/sh' '/usr/bin/tee "$@" || exit 1' 'exit 1' > "$d/bin/tee"
+chmod +x "$d/bin/tee"
+PATH="$d/bin:$PATH" check 1 35 "$panic"$'\n'"e1000 init failed: $refusal"
+grep -Fxq 'FAIL: serial log not retained' "$d/log"
+PATH="$d/bin:$PATH" check 1 0 "$refusal"$'\n[verdict] nvme_ok=0 nvme_disabled=1'
+grep -Fxq 'FAIL: serial log not retained' "$d/log"

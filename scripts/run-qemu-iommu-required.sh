@@ -10,8 +10,10 @@ mkdir -p "$ROOT/target"
 set +e
 # IOMMU=0 with RK_REQUIRE_IOMMU=1 overrides run-qemu.sh's dev opt-out default.
 IOMMU=0 RK_REQUIRE_IOMMU=1 "$ROOT/scripts/run-qemu.sh" | tee "$LOG"
-rc=${PIPESTATUS[0]}
+status=("${PIPESTATUS[@]}")
 set -e
+[[ ${status[1]} == 0 ]] || { echo 'FAIL: serial log not retained' >&2; exit 1; }
+rc=${status[0]}
 echo "kernel boot rc=$rc"
 case "$rc" in
   0|35) ;;
