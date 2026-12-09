@@ -113,6 +113,30 @@ impl PidSpace {
     }
 }
 
+/// Compare successive thaw reservations with a wider, nonwrapping cursor.
+#[cfg(kani)]
+#[kani::proof]
+fn prove_restore_batch_pair_disjoint_and_exact() {
+    let start: i64 = kani::any();
+    kani::assume((PID_BASE..=PID_LAST + 1).contains(&start));
+    let a: u64 = kani::any();
+    let b: u64 = kani::any();
+    let mut ids = PidSpace { next: start };
+    let mut cursor = start as u128;
+    for count in [a, b] {
+        let end = cursor + u128::from(count);
+        let expected = if count != 0 && end <= PID_LAST as u128 + 1 {
+            let first = cursor;
+            cursor = end;
+            Some(first as i64)
+        } else {
+            None
+        };
+        assert_eq!(ids.alloc_n(count), expected);
+        assert_eq!(ids.next as u128, cursor);
+    }
+}
+
 /// Ghost-counted check of the noninterference claim on the production
 /// type: whatever an earlier tenant allocated, the next tenant's ids after
 /// `reset` are exactly `PID_BASE, PID_BASE + 1, ...`.
