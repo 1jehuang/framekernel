@@ -510,6 +510,8 @@ fn fds_blob(
             _ => None,
         };
         let (kind, x, y, path): (u64, u64, u64, &[u8]) = match e {
+            // Never restore a path capability by reopening a mutable name.
+            FdEntry::Path(_) => return Err(-95),
             FdEntry::ConsoleOut => (FD_CONSOLE, 0, 0, &[]),
             FdEntry::File {
                 path: key,

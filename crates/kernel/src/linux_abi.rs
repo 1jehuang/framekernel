@@ -761,8 +761,22 @@ impl FileOff {
     }
 }
 
+enum PathObject {
+    File(String, Arc<crate::vfs::OpenToken>),
+    Directory(crate::vfs::DirectoryPin),
+    Symlink(u64, crate::vfs::LinkTarget),
+}
+
+struct PathDescriptor {
+    object: PathObject,
+    mode: u32,
+    flags: u64,
+}
+
 #[derive(Clone)]
 enum FdEntry {
+    /// No data access. The key and token identify the object selected by the walk.
+    Path(Arc<PathDescriptor>),
     Local(LocalSocket),
     ConsoleOut,
     File {
@@ -787,6 +801,7 @@ enum FdEntry {
 fn same_description(a: &FdEntry, b: &FdEntry) -> bool {
     use FdEntry as E;
     match (a, b) {
+        (E::Path(x), E::Path(y)) => Arc::ptr_eq(x, y),
         (E::Local(x), E::Local(y)) => Arc::ptr_eq(&x.link, &y.link),
         (E::ConsoleOut, E::ConsoleOut) | (E::Reset, E::Reset) => true,
         (E::File { offset: x, .. }, E::File { offset: y, .. }) => Arc::ptr_eq(&x.0, &y.0),
@@ -996,6 +1011,9 @@ impl ProcessContext {
     }
 
     fn sys_ioctl(&self, fd: usize, request: u64, argument: u64) -> i64 {
+        if matches!(self.fd_entry(fd as usize), Some(FdEntry::Path(_))) {
+            return -EBADF;
+        }
         if self.fds.get(fd).and_then(Option::as_ref).is_none() {
             return -EBADF;
         }
@@ -1040,7 +1058,7 @@ impl ProcessContext {
             return 0;
         }
         match self.fds.get(fd as usize).and_then(Option::as_ref) {
-            None => POLLNVAL,
+            None | Some(FdEntry::Path(_)) => POLLNVAL,
             Some(FdEntry::Local(sock))
                 if sock.unix.as_ref().and_then(|m| m.listening()).is_some() =>
             {
@@ -1606,6 +1624,21 @@ impl ProcessContext {
 
     /// `open` with the `O_CREAT` mode argument (masked by the fixed umask 022).
     pub fn open_path_mode(&mut self, path: &str, flags: u64, mode: u16) -> Result<usize, i64> {
+        if flags & O_PATH != 0 {
+            if path.is_empty() {
+                return Err(-2);
+            }
+            let full = if path.starts_with('/') {
+                String::from(path)
+            } else {
+                alloc::format!("{}/{path}", self.cwd)
+            };
+            let opened = self
+                .vfs
+                .open_rooted_pinned("/", &full, flags & O_NOFOLLOW == 0)
+                .map_err(|e| e.to_errno())?;
+            return self.install_path_fd(opened, flags);
+        }
         if flags & O_TMPFILE_BIT != 0 {
             return self.open_tmpfile(path, flags, mode);
         }
@@ -1741,6 +1774,7 @@ impl ProcessContext {
             .cloned()
             .ok_or(-EBADF)?;
         match entry {
+            FdEntry::Path(_) => Err(-EBADF),
             FdEntry::Local(sock) => sock.recv(dst, 0),
             FdEntry::Socket(f) => self.inet_recv(&f, dst, false).map(|r| r.0),
             FdEntry::Reset => Err(-ECONNRESET),
@@ -1820,6 +1854,7 @@ impl ProcessContext {
             .cloned()
             .ok_or(-EBADF)?;
         match entry {
+            FdEntry::Path(_) => Err(-EBADF),
             FdEntry::Local(sock) => sock.send(src),
             FdEntry::ConsoleOut => {
                 crate::stats::add(crate::stats::Ctr::ConsoleBytes, src.len() as u64);
@@ -2541,6 +2576,9 @@ impl ProcessContext {
     }
 
     fn sys_read(&mut self, fd: u64, buf_ptr: u64, count: u64) -> i64 {
+        if matches!(self.fd_entry(fd as usize), Some(FdEntry::Path(_))) {
+            return -EBADF;
+        }
         // Cargo reads vendored sources in 64 KiB chunks. Borrow the immutable
         // payload directly; do not allocate a bounce buffer or consume the fd
         // offset if copying to user memory fails.
@@ -2659,6 +2697,9 @@ impl ProcessContext {
     }
 
     fn sys_write(&mut self, fd: u64, buf_ptr: u64, count: u64) -> i64 {
+        if matches!(self.fd_entry(fd as usize), Some(FdEntry::Path(_))) {
+            return -EBADF;
+        }
         if count > PACKET_MAX as u64
             && matches!(self.fds.get(fd as usize), Some(Some(FdEntry::Local(_))))
         {
@@ -2704,6 +2745,9 @@ impl ProcessContext {
     }
 
     fn sys_lseek(&mut self, fd: usize, offset: i64, whence: u32) -> i64 {
+        if matches!(self.fd_entry(fd as usize), Some(FdEntry::Path(_))) {
+            return -EBADF;
+        }
         let entry = match self.fds.get(fd).and_then(|s| s.as_ref()).cloned() {
             Some(e) => e,
             None => return -EBADF,
@@ -2968,6 +3012,9 @@ impl ProcessContext {
     }
 
     fn sys_fchmod(&mut self, fd: u64, mode: u64) -> i64 {
+        if matches!(self.fd_entry(fd as usize), Some(FdEntry::Path(_))) {
+            return -EBADF;
+        }
         match self.fds.get(fd as usize) {
             Some(Some(FdEntry::File { path, .. })) => {
                 let path = path.clone();
@@ -3725,6 +3772,9 @@ impl ProcessContext {
     }
 
     fn sys_writev(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
+        if matches!(self.fd_entry(fd as usize), Some(FdEntry::Path(_))) {
+            return -EBADF;
+        }
         self.writev_current(fd, iov_ptr, iovcnt, false)
     }
 
@@ -3921,6 +3971,15 @@ impl ProcessContext {
             return -EINVAL;
         }
         if path.is_empty() {
+            if let Some(FdEntry::Path(desc)) = self.fd_entry(dirfd as usize) {
+                if let PathObject::Symlink(_, target) = &desc.object {
+                    let n = target.len().min(bufsiz);
+                    return self
+                        .copy_out(buf_ptr, &target[..n])
+                        .map(|()| n as i64)
+                        .unwrap_or_else(|e| e);
+                }
+            }
             return -2;
         }
         let path = match self.at_path(dirfd, path) {
@@ -4501,6 +4560,9 @@ impl ProcessContext {
     }
 
     fn sys_readv(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
+        if matches!(self.fd_entry(fd as usize), Some(FdEntry::Path(_))) {
+            return -EBADF;
+        }
         let count = match argcheck::iovcnt(iovcnt) {
             Ok(n) => n,
             Err(e) => return e,
@@ -4649,6 +4711,13 @@ impl ProcessContext {
         const F_DUPFD_CLOEXEC: u64 = 1030;
         if self.fd_entry(fd).is_none() {
             return -EBADF;
+        }
+        if let Some(FdEntry::Path(desc)) = self.fd_entry(fd) {
+            match cmd {
+                3 => return desc.flags as i64,
+                F_DUPFD | F_DUPFD_CLOEXEC | 1 | 2 => (),
+                _ => return -EBADF,
+            }
         }
         match cmd {
             F_DUPFD | F_DUPFD_CLOEXEC => {
@@ -4950,6 +5019,24 @@ impl ProcessContext {
             let Some(Some(entry)) = self.fds.get(dirfd as usize) else {
                 return -EBADF;
             };
+            if let FdEntry::Path(d) = entry {
+                if flags & 0x1000 == 0 {
+                    return -2;
+                }
+                let mut stat = [0u8; 144];
+                self.path_fd_stat(d, &mut stat);
+                let mut stx = [0; 256];
+                stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+                stx[16..20].copy_from_slice(&stat[16..20]);
+                stx[28..30].copy_from_slice(&stat[24..26]);
+                stx[32..40].copy_from_slice(&stat[8..16]);
+                stx[40..48].copy_from_slice(&stat[48..56]);
+                stx[140..144].copy_from_slice(&1u32.to_le_bytes());
+                return self
+                    .copy_out(statx_ptr, &stx)
+                    .map(|()| 0)
+                    .unwrap_or_else(|e| e);
+            }
             let FdEntry::File { path: p, .. } = entry else {
                 // statx(fd, "", AT_EMPTY_PATH) on a pipe/console/socket is
                 // fstat: ripgrep stats stdout this way (EBADF made it close fd 1).
@@ -5156,6 +5243,9 @@ impl ProcessContext {
         }
         // glibc implements fstat(fd, &st) via newfstatat(fd, "", &st, AT_EMPTY_PATH).
         if dirfd >= 0 && path.is_empty() {
+            if flags & 0x1000 == 0 {
+                return -2;
+            }
             return self.sys_fstat(dirfd as usize, stat_ptr);
         }
         let path = match self.at_path(dirfd, path) {
@@ -5366,6 +5456,25 @@ impl ProcessContext {
         st[48..56].copy_from_slice(&len.to_le_bytes());
     }
 
+    fn path_fd_stat(&self, desc: &PathDescriptor, st: &mut [u8; 144]) {
+        match &desc.object {
+            PathObject::File(key, _token) => self.fstat_file_slow(key, st),
+            object => {
+                let (ino, len) = match object {
+                    PathObject::Directory(pin) => (pin.ino(), 4096),
+                    PathObject::Symlink(ino, target) => (*ino, target.len() as u64),
+                    PathObject::File(..) => return,
+                };
+                st[0..8].copy_from_slice(&1u64.to_le_bytes());
+                st[8..16].copy_from_slice(&ino.to_le_bytes());
+                st[16..24].copy_from_slice(&1u64.to_le_bytes());
+                st[24..28].copy_from_slice(&desc.mode.to_le_bytes());
+                st[48..56].copy_from_slice(&len.to_le_bytes());
+                st[56..64].copy_from_slice(&4096u64.to_le_bytes());
+            }
+        }
+    }
+
     fn sys_fstat(&self, fd: usize, stat_ptr: u64) -> i64 {
         let Some(Some(entry)) = self.fds.get(fd) else {
             return -EBADF;
@@ -5375,6 +5484,9 @@ impl ProcessContext {
             FdEntry::ConsoleOut => {
                 let mode: u32 = 0o020666; // S_IFCHR
                 st[24..28].copy_from_slice(&mode.to_le_bytes());
+            }
+            FdEntry::Path(desc) => {
+                self.path_fd_stat(desc, &mut st);
             }
             FdEntry::File { path, .. } => {
                 if !self.fstat_file_fast(path, &mut st) {

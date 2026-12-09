@@ -26,6 +26,7 @@ type Pinned = (
     u32,
     Option<(String, Arc<OpenToken>)>,
     Option<DirectoryPin>,
+    Option<(u64, LinkTarget)>,
 );
 
 fn proc_magic(path: &str) -> bool {
@@ -62,7 +63,7 @@ impl CowVfs {
     /// Open a VFS inode beneath a canonical namespace directory. Never pass the
     /// display name to an unconstrained open: use the captured regular-file key.
     pub fn open_rooted(&self, root: &str, raw: &str, follow: bool) -> Result<Opened, VfsError> {
-        let (name, mode, file, _) = self.open_rooted_pinned(root, raw, follow)?;
+        let (name, mode, file, _, _) = self.open_rooted_pinned(root, raw, follow)?;
         Ok((name, mode, file))
     }
 
@@ -223,7 +224,11 @@ impl CowVfs {
         } else {
             None
         };
-        Ok((ns, mode, st.open_handle(&b), pin))
+        let link = match st.lookup_entry(&b) {
+            Some(OverlayEntry::Symlink(target)) => Some((st.ino(&b), target.clone())),
+            _ => None,
+        };
+        Ok((ns, mode, st.open_handle(&b), pin, link))
     }
 }
 
@@ -236,7 +241,7 @@ mod tests {
         for i in 0..32 {
             let name = format!("d{i}");
             v.mkdir("/tmp", &name).unwrap();
-            let (_, _, _, pin) = v.open_rooted_pinned("/tmp", &name, true).unwrap();
+            let (_, _, _, pin, _) = v.open_rooted_pinned("/tmp", &name, true).unwrap();
             v.rmdir("/tmp", &name).unwrap();
             assert!(matches!(
                 v.open_from_directory(&pin.unwrap(), ".", true),

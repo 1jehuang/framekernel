@@ -102,6 +102,14 @@ const MS_IGNORED: u64 = mounts::MS_SILENT
 const MS_MGC_VAL: u64 = 0xC0ED_0000;
 const MS_MGC_MSK: u64 = 0xFFFF_0000;
 
+type PinnedLookup = (
+    String,
+    u32,
+    Option<(String, Arc<crate::vfs::OpenToken>)>,
+    Option<crate::vfs::DirectoryPin>,
+    Option<(u64, crate::vfs::LinkTarget)>,
+);
+
 impl ProcessContext {
     /// Path an fd refers to through a `/proc/self/fd/N` magic link.
     pub(super) fn proc_fd_target(&self, p: &str) -> Option<String> {
@@ -169,32 +177,69 @@ impl ProcessContext {
         result.map(|fd| fd as i64).unwrap_or_else(|e| e)
     }
 
-    /// A path-only fd is not a readable fd and must preserve the selected
-    /// object's identity. Validate the anchor, but decline unsupported path
-    /// descriptors rather than returning a readable or re-walkable file.
-    fn open_rooted_path_fd(&self, dirfd: i64, raw: &str, _flags: u64) -> Result<usize, i64> {
+    /// Consume the object captured by the walk, not its display pathname.
+    fn path_description(opened: PinnedLookup, flags: u64) -> Result<PathDescriptor, i64> {
+        let (_, mode, file, dir, link) = opened;
+        if flags & O_DIRECTORY_FLAG != 0 && mode & 0o170000 != 0o040000 {
+            return Err(-ENOTDIR);
+        }
+        let object = match (dir, file, link) {
+            (Some(d), _, _) => PathObject::Directory(d),
+            (_, Some((key, tok)), _) => PathObject::File(key, tok),
+            (_, _, Some((ino, target))) => PathObject::Symlink(ino, target),
+            _ => return Err(-EINVAL),
+        };
+        Ok(PathDescriptor {
+            object,
+            mode,
+            flags: flags & (O_PATH | O_DIRECTORY_FLAG | O_NOFOLLOW),
+        })
+    }
+
+    pub(super) fn install_path_fd(
+        &mut self,
+        opened: PinnedLookup,
+        flags: u64,
+    ) -> Result<usize, i64> {
+        let desc = Self::path_description(opened, flags)?;
+        let fd = self.alloc_fd(FdEntry::Path(Arc::new(desc)))?;
+        self.set_cloexec(fd, flags & O_CLOEXEC != 0);
+        Ok(fd)
+    }
+
+    fn rooted_fd_lookup(&self, dirfd: i64, raw: &str, follow: bool) -> Result<PinnedLookup, i64> {
         if raw.is_empty() {
             return Err(-ENOENT);
         }
-        self.rename_base(dirfd, ".")?;
-        Err(-EINVAL)
-    }
-
-    /// A confined lookup must consume the pinned object from the same walk.
-    /// Until directory descriptors carry an identity, accept only the namespace
-    /// root as anchor. Never interpret an absolute path as ignoring dirfd.
-    fn open_rooted_regular(&mut self, dirfd: i64, raw: &str, flags: u64) -> Result<usize, i64> {
-        if flags & !(O_CLOEXEC | O_NOFOLLOW) != 0 {
-            return Err(-EINVAL);
+        if let Some(FdEntry::Path(desc)) = self.fd_entry(dirfd as i32 as usize) {
+            let PathObject::Directory(pin) = &desc.object else {
+                return Err(-ENOTDIR);
+            };
+            return self
+                .vfs
+                .open_from_directory(pin, raw, follow)
+                .map_err(|e| e.to_errno());
         }
+        // Legacy readable directory descriptors do not yet carry a pin.
         let root = self.rename_base(dirfd, ".")?;
         if root != "/" {
             return Err(-EINVAL);
         }
-        let (_, mode, handle) = self
-            .vfs
-            .open_rooted(root, raw, flags & O_NOFOLLOW == 0)
-            .map_err(|e| e.to_errno())?;
+        self.vfs
+            .open_rooted_pinned(root, raw, follow)
+            .map_err(|e| e.to_errno())
+    }
+
+    fn open_rooted_path_fd(&mut self, dirfd: i64, raw: &str, flags: u64) -> Result<usize, i64> {
+        let opened = self.rooted_fd_lookup(dirfd, raw, flags & O_NOFOLLOW == 0)?;
+        self.install_path_fd(opened, flags)
+    }
+
+    fn open_rooted_regular(&mut self, dirfd: i64, raw: &str, flags: u64) -> Result<usize, i64> {
+        if flags & !(O_CLOEXEC | O_NOFOLLOW) != 0 {
+            return Err(-EINVAL);
+        }
+        let (_, mode, handle, _, _) = self.rooted_fd_lookup(dirfd, raw, flags & O_NOFOLLOW == 0)?;
         if mode & 0o170000 == 0o120000 {
             return Err(-40); // ELOOP for a final symlink opened O_NOFOLLOW
         }
@@ -482,6 +527,44 @@ mod tests {
         let mut bytes = [0; 8];
         assert_eq!(p.read_fd(fd, &mut bytes), Ok(8));
         assert_eq!(&bytes, b"original");
+    }
+
+    #[test]
+    fn rooted_path_fd_pins_directory_and_denies_data_access() {
+        let mut p = ProcessContext::new(10, CowVfs::new(1 << 20));
+        p.vfs.mkdir("/tmp", "box").unwrap();
+        p.vfs.write_file("/tmp/box", "leaf", b"original").unwrap();
+        let root = p.open_path("/tmp/box", O_PATH | O_DIRECTORY_FLAG).unwrap() as i64;
+        p.vfs.rename("/tmp", "box", "moved", false).unwrap();
+        p.vfs.mkdir("/tmp", "box").unwrap();
+        p.vfs
+            .write_file("/tmp/box", "leaf", b"replacement")
+            .unwrap();
+        let fd = p
+            .open_rooted_path_fd(root, "/../leaf", O_PATH | O_CLOEXEC)
+            .unwrap();
+        assert!(p.fd_cloexec[fd]);
+        let dup = p.sys_fcntl(fd, 0, 0) as usize;
+        assert_eq!(p.sys_fcntl(dup, 3, 0), O_PATH as i64);
+        assert_eq!(p.sys_fcntl(dup, 4, 0), -EBADF);
+        assert_eq!(p.read_fd(dup, &mut [0]), Err(-EBADF));
+        assert_eq!(p.write_fd(dup, b"x"), Err(-EBADF));
+        assert_eq!(p.sys_getdents64(root as usize, 0, 0), -EBADF);
+        let f = p.open_rooted_regular(root, "leaf", 0).unwrap();
+        let mut buf = [0; 8];
+        assert_eq!(p.read_fd(f, &mut buf), Ok(8));
+        assert_eq!(&buf, b"original");
+        assert_eq!(
+            p.open_rooted_path_fd(root, "leaf", O_PATH | O_DIRECTORY_FLAG),
+            Err(-ENOTDIR)
+        );
+        assert_eq!(p.open_path("/tmp/absent", O_PATH | O_CREAT), Err(-ENOENT));
+        p.open_path("/tmp/moved/leaf", O_PATH | O_TRUNC | 2)
+            .unwrap();
+        assert_eq!(
+            &*p.vfs.read_file("/tmp/moved", "leaf").unwrap(),
+            b"original"
+        );
     }
 
     #[test]
