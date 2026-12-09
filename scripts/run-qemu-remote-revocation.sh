@@ -66,6 +66,10 @@ replace('uaccess.rs', '        paging::map_4k_borrowed(addr, &frame, PageFlags::
         if copy_to_user(addr, &[0x31]) != Ok(()) || copy_from_user(addr, &mut byte) != Ok(()) || byte != [0x31] {
             return Err("remote revocation: write access not restored");
         }
+        if copy_to_user(last, &[0x18]) != Ok(()) || copy_from_user(last, &mut byte) != Ok(()) || byte != [0x18] {
+            return Err("remote revocation: last-byte write access not restored");
+        }
+        crate::kprintln!("remote revocation: last-byte write and readback passed after restoring USER_RW");
         crate::kprintln!("remote revocation: write and readback passed after restoring USER_RW");
         if REMOTE_PHASE.load(core::sync::atomic::Ordering::Acquire) == 3 { crate::exit_qemu(0x10); }
 '''+anchor)
@@ -81,4 +85,5 @@ if ! timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1; then
 fi
 grep -aF 'remote revocation: CPU1 downgrade, CPU0 ACK, pinned and post-ACK EFAULT, payload unchanged' target/serial.log
 grep -aF 'remote revocation: write and readback passed after restoring USER_RW' target/serial.log
+grep -aF 'remote revocation: last-byte write and readback passed after restoring USER_RW' target/serial.log
 grep -aF 'remote revocation: last byte remained readable and unchanged after refused write' target/serial.log
