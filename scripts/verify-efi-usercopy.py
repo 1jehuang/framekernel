@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Check the three usercopy entry instruction sequences in a linked x64 EFI/PDB pair.
 Lean checks the site bytes through RET. A separate structural check covers
-direct CALLs in .text, not indirect control flow, traps or flag stability.
+direct CALLs in disassembled executable sections, not indirect control flow,
+traps or flag stability.
 Usage: python3 scripts/verify-efi-usercopy.py EFI PDB
 """
 import os
@@ -73,12 +74,17 @@ def main(efi, pdb):
             proof += (f'example (ax pc : UInt64) (rest : List UInt64) : UsercopyAsm.successReturn {code} ax (pc :: rest) = '
                       'some (0, pc, rest) := by simp [UsercopyAsm.successReturn]\n')
     text = image[int(offset, 16):int(offset, 16)+int(size, 16)]
-    dis = output('objdump', '-wd', '-M', 'intel', '-j', '.text', efi)
+    # Do not silently omit a new caller in an entry or trampoline section.
+    # Only .text windows have been decoded, so reject outside callers.
+    dis = output('objdump', '-wd', '-M', 'intel', efi)
     flags, seen, count = set(), set(), 0
     for pc, dest in re.findall(r'^\s*([\da-f]+):\s+e8(?: [\da-f]{2}){4}\s+call\s+0x([\da-f]+)\b', dis, re.M):
         target = int(dest, 16)
         if target in copy_targets:
-            flags.add(window_flag(text, int(pc, 16) - int(vma, 16)))
+            call = int(pc, 16) - int(vma, 16)
+            if not 0 <= call < len(text):
+                sys.exit(f'direct copy caller outside .text: {pc}')
+            flags.add(window_flag(text, call))
             seen.add(target)
             count += 1
     if seen != copy_targets or len(flags) != 1:
