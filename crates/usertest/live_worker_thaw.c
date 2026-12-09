@@ -140,26 +140,28 @@ int main(void) {
   if (n < 0) {
     int err = errno;
     dprintf(1, "PORTABLE-EXPORT errno=%d\n", err);
-    CHECK(err == EINVAL);
-  } else {
-    CHECK(n > 0 && (size_t)n <= cap);
-    unsigned long im[] = {(unsigned long)buf, (unsigned long)n};
-    dprintf(1, "PORTABLE-EXPORT sealed_bytes=%d\n", n);
-    int imported = ioctl(fd, 0x524b0009UL, im);
-    dprintf(1, "PORTABLE-IMPORT handle=%d errno=%d\n", imported,
-            imported < 0 ? errno : 0);
-    CHECK(imported > 0 && imported != id);
-    CHECK(ioctl(fd, 0x524b0004UL, (unsigned long)imported) == 0);
+    return 1;
   }
+  CHECK(n > 0 && (size_t)n <= cap);
+  unsigned long im[] = {(unsigned long)buf, (unsigned long)n};
+  dprintf(1, "PORTABLE-EXPORT sealed_bytes=%d\n", n);
+  int imported = ioctl(fd, 0x524b0009UL, im);
+  dprintf(1, "PORTABLE-IMPORT handle=%d errno=%d\n", imported,
+          imported < 0 ? errno : 0);
+  CHECK(imported > 0 && imported != id);
   CHECK(ioctl(fd, 0x524b0004UL, (unsigned long)id) == 0);
-  puts("PORTABLE-PASS");
-  return 0;
+  dprintf(1, "PORTABLE-DROP source=%d thaw_handle=%d\n", id, imported);
+  id = imported;
 #endif
   int restored = ioctl(fd, 0x524b0002UL, (unsigned long)id);
   CHECK(restored > 0);
   CHECK(waitpid(restored, &status, 0) == restored && status == 0 &&
         ioctl(fd, 0x524b0004UL, (unsigned long)id) == 0);
+#ifdef PORTABLE_PROBE
+  puts("PORTABLE-PASS");
+#else
   dprintf(1, "LIVE-WORKER-PASS original=%d restored_controller=%d\n", worker,
           restored);
+#endif
   return 0;
 }
