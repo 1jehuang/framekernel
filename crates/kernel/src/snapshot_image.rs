@@ -427,6 +427,13 @@ impl SnapImage {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ImageError> {
+        Self::decode_with_proc_limit(bytes, MAX_PROCS)
+    }
+
+    pub(crate) fn decode_with_proc_limit(
+        bytes: &[u8],
+        max_procs: usize,
+    ) -> Result<Self, ImageError> {
         let mut r = Reader { b: bytes };
         let magic = r.take(8)?;
         let v2_regs = magic == MAGIC_V2;
@@ -444,7 +451,7 @@ impl SnapImage {
             }
         }
         let files = decode_files(&mut r)?;
-        let nprocs = r.count(MAX_PROCS)?;
+        let nprocs = r.count(max_procs.min(MAX_PROCS))?;
         // Even an empty process needs parent, vpid, and three section counts.
         // Check the wire budget before reserving storage or parsing any tree.
         if !proc_table_fits(nprocs, r.b.len()) {
@@ -918,6 +925,21 @@ mod tests {
             }
         }
         assert_eq!(SnapImage::decode(&image).unwrap().procs.len(), MAX_PROCS);
+        assert_eq!(
+            SnapImage::decode_with_proc_limit(&header, MAX_PROCS - 1),
+            Err(ImageError::TooLarge)
+        );
+        assert_eq!(
+            SnapImage::decode_with_proc_limit(&header, MAX_PROCS),
+            Err(ImageError::Truncated)
+        );
+        assert_eq!(
+            SnapImage::decode_with_proc_limit(&image, usize::MAX)
+                .unwrap()
+                .procs
+                .len(),
+            MAX_PROCS
+        );
         // An invalid first parent distinguishes preflight from a later short read.
         image[header.len()..header.len() + 8].fill(0);
         assert_eq!(SnapImage::decode(&image), Err(ImageError::BadTree));

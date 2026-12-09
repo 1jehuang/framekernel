@@ -1196,6 +1196,10 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     {
         return Err(-EPERM);
     }
+    // The root is not in members. Never emit a tree live import cannot accept.
+    if snap.members.len() >= MAX_IMAGE_TREE {
+        return Err(-EOVERFLOW);
+    }
     // Shared memory lives in objects, not in the frozen page tables: the
     // shm blob carries it (anonymous objects as page bodies, file objects
     // by the frozen file).
@@ -1433,7 +1437,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
         SealError::WrongTenant => -EPERM,
         _ => -EINVAL,
     })?;
-    let img = SnapImage::decode(body).map_err(|_| -EINVAL)?;
+    let img = SnapImage::decode_with_proc_limit(body, MAX_IMAGE_TREE).map_err(|_| -EINVAL)?;
     let n = img.procs.len();
     if n == 0 || n > MAX_IMAGE_TREE {
         return Err(-EINVAL);
