@@ -62,6 +62,7 @@ timeout "${QEMU_TIMEOUT_SECONDS:-$wall}" qemu-system-x86_64 \
 rc=${PIPESTATUS[0]}
 set -e
 if [[ "$rc" -ne 33 ]]; then
+  bash "$ROOT/scripts/diagnose-node-jit.sh" "$SERIAL_LOG" >&2
   echo "QEMU exited with code: $rc (serial: $SERIAL_LOG)" >&2
   [[ "$rc" -ne 0 ]] || exit 1
   exit "$rc"

@@ -47,3 +47,8 @@ EOF
   done
 done
 echo 'PASS: strict source and prebuilt receipts reject each missing lifecycle marker'
+# Only diagnose the Node code-page failure, not unrelated native aborts.
+printf '%s\n' 'Node probe failed: Check failed: 12 == OS::SetPermissions SetPermissionsOnExecutableMemoryChunk' > "$d/fatal"
+bash "$here/diagnose-node-jit.sh" "$d/fatal" | grep -Fq '/bin/node --jitless'
+sed 's/SetPermissionsOnExecutableMemoryChunk/AllocateDataPage/' "$d/fatal" > "$d/other"
+[[ -z $(bash "$here/diagnose-node-jit.sh" "$d/other") ]]

@@ -120,3 +120,18 @@ JCODE_SMOKE_NODE=1 JCODE_PREBUILT="$PWD/target/hook-final-70b38ad08/jcode" \
 The host and staged Node executable both had SHA-256
 `35099f353b033eb13ccd2bdb0d55a7cc1a30ee5df45c98a4a4042370c36b73b6`.
 The passing serial log had SHA-256 `fa03338dfa6679ec998c779ba75ba1f5964d9f991535f66b43da809a0bcfcf44`.
+
+**Default-JIT diagnosis (this Node build only).** The failed serial log in
+`target/node-accept-0537/qemu-rustc.serial.log` has SHA-256
+`23fa909fba0d65ea3d8cb204130e87ba203515eef84716bd3911a5a4b3222cf6`.
+It records a native stack, not a syscall trace. In the matching ELF, caller
+return offset `0x165ef98` identifies the code-body permission call, after the
+chunk header and guard calls succeeded. Its candidate permissions are RW and
+RWX. At `0xb7097c`, `OS::SetPermissions` calls libc `mprotect` with the translated
+mask (3 or 7). Return PC `0xb709d8` identifies the fatal branch for an errno
+*other than* ENOMEM. For this aligned chunk and valid mask, the kernel's only
+non-ENOMEM failure is EACCES for simultaneous write and execute. This identifies
+`mprotect(..., PROT_READ | PROT_WRITE | PROT_EXEC)` (x86-64 syscall 10), not
+an RX-only transition or a shortage of frames. Keep W^X enforced. Launch this
+Node binary as `/bin/node --jitless script.js`, including for Node-based worker
+commands. This does not establish compatibility for workloads requiring JIT.
