@@ -88,11 +88,29 @@ class Publication(unittest.TestCase):
         (self.root / 'objects' / self.old).write_bytes(b'corrupt')
         with self.assertRaisesRegex(ValueError, 'digest mismatch'):
             store.read(self.root, 'ws')
+        dest = self.root.parent / 'receiver.img'
+        dest.write_bytes(b'known good')
+        with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+            store.restore_file(self.root, 'ws', dest)
+        self.assertEqual(dest.read_bytes(), b'known good')
         with self.assertRaisesRegex(ValueError, 'digest mismatch'):
             store.publish(self.root, 'ws', b'old')
         (self.root / 'heads/ws').write_text('../wrong')
         with self.assertRaisesRegex(ValueError, 'malformed'):
             store.read(self.root, 'ws')
+
+    def test_restore_destination_atomic_and_retryable(self):
+        dest = self.root.parent / 'receiver.img'
+        dest.write_bytes(b'prior receiver image')
+        with patch.object(store.os, 'replace', side_effect=OSError('replace failed')), self.assertRaises(OSError):
+            store.restore_file(self.root, 'ws', dest)
+        self.assertEqual(dest.read_bytes(), b'prior receiver image')
+        with patch.object(store, 'syncdir', side_effect=OSError('sync failed')), self.assertRaises(OSError):
+            store.restore_file(self.root, 'ws', dest)
+        self.assertEqual(dest.read_bytes(), b'old')
+        store.restore_file(self.root, 'ws', dest)
+        self.assertEqual(dest.read_bytes(), b'old')
+        self.assertEqual(list(dest.parent.glob('.stage-*')), [])
 
 
 if __name__ == '__main__':

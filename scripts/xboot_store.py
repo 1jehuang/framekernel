@@ -54,6 +54,16 @@ def read(root, workspace):
     return verified(root, current(headpath(root, workspace)))
 
 
+def restore_file(root, workspace, destination):
+    """Replace the receiver's file only after verifying and syncing its contents."""
+    tmp = stage(destination.parent, read(root, workspace))
+    try:
+        os.replace(tmp, destination)
+        syncdir(destination.parent)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def publish(root, workspace, data, expected=None, checkpoint=lambda point: None):
     head = headpath(root, workspace)
     objects = root / 'objects'
@@ -104,4 +114,4 @@ if __name__ == '__main__':
     if args.action == 'publish':
         print(publish(args.root, args.workspace, args.file.read_bytes(), args.expected))
     else:
-        args.file.write_bytes(read(args.root, args.workspace))
+        restore_file(args.root, args.workspace, args.file)
