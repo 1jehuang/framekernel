@@ -59,6 +59,13 @@ fn pseudo_dir(path: &str) -> bool {
         && matches!(entry, "" | "fd" | "ns" | "map_files")
 }
 
+pub(crate) enum DirectoryMutation<'a> {
+    Mkdir(u16),
+    Unlink(bool),
+    Symlink(&'a [u8]),
+    Rename(&'a DirectoryPin, &'a str, bool),
+}
+
 impl CowVfs {
     /// Open a VFS inode beneath a canonical namespace directory. Never pass the
     /// display name to an unconstrained open: use the captured regular-file key.
@@ -93,8 +100,18 @@ impl CowVfs {
     ) -> Result<Pinned, VfsError> {
         let mounts = self.mounts.as_ref().map(|m| m.lock());
         let mut st = self.inner.lock();
+        let root = self.pin_base(&st, mounts.as_deref(), pin)?;
+        self.rooted_locked(&mut st, mounts.as_deref(), &root, raw, follow)
+    }
+
+    fn pin_base(
+        &self,
+        st: &VfsState,
+        mounts: Option<&crate::mounts::MountTable>,
+        pin: &DirectoryPin,
+    ) -> Result<String, VfsError> {
         let name = st.inos.dir_name.get(&pin.id).ok_or(VfsError::NotFound)?;
-        let root = match mounts.as_deref() {
+        let root = match mounts {
             None if pin.mount == 1 => name.clone(),
             Some(m) => {
                 if pin.mount != 1
@@ -124,7 +141,74 @@ impl CowVfs {
             }
             None => return Err(VfsError::NotFound),
         };
-        self.rooted_locked(&mut st, mounts.as_deref(), &root, raw, follow)
+        Ok(root)
+    }
+
+    /// Ordinary *at semantics: absolute symlink targets and `..` are relative
+    /// to the namespace, unlike RESOLVE_IN_ROOT. Consume the result under lock.
+    pub fn open_at_directory(
+        &self,
+        pin: &DirectoryPin,
+        raw: &str,
+        follow: bool,
+    ) -> Result<Pinned, VfsError> {
+        let mounts = self.mounts.as_ref().map(|m| m.lock());
+        let mut st = self.inner.lock();
+        let base = self.pin_base(&st, mounts.as_deref(), pin)?;
+        let ns = Self::walk_locked(&st, mounts.as_deref(), &base, raw, follow)?;
+        let b = match mounts.as_deref() {
+            Some(m) => m.resolve(&ns).map_err(|_| VfsError::NotFound)?.backing,
+            None => ns.clone(),
+        };
+        self.pin_final(&mut st, mounts.as_deref(), ns, b)
+    }
+
+    pub(crate) fn mutate_at_directory(
+        &self,
+        pin: &DirectoryPin,
+        raw: &str,
+        op: DirectoryMutation<'_>,
+    ) -> Result<(), VfsError> {
+        let mounts = self.mounts.as_ref().map(|m| m.lock());
+        let mut st = self.inner.lock();
+        let resolve = |pin, raw: &str| {
+            let base = self.pin_base(&st, mounts.as_deref(), pin)?;
+            let ns = Self::walk_locked(&st, mounts.as_deref(), &base, raw, false)?;
+            match mounts.as_deref() {
+                Some(m) => {
+                    let r = m.resolve(&ns).map_err(|_| VfsError::NotFound)?;
+                    if r.flags & crate::mounts::MS_RDONLY != 0 {
+                        return Err(VfsError::ReadOnly);
+                    }
+                    Ok((r.mount, r.backing))
+                }
+                None => Ok((1, ns)),
+            }
+        };
+        let (mount, path) = resolve(pin, raw)?;
+        match op {
+            DirectoryMutation::Mkdir(mode) => st.mkdir_mode("/", &path, mode),
+            DirectoryMutation::Unlink(true) => st.rmdir("/", &path),
+            DirectoryMutation::Unlink(false) => st.unlink("/", &path),
+            DirectoryMutation::Symlink(target) => {
+                if target.is_empty() {
+                    return Err(VfsError::NotFound);
+                }
+                if target.len() >= PATH_MAX {
+                    return Err(VfsError::NameTooLong);
+                }
+                let result = st.symlink("/", &path, target);
+                self.links.store(st.links, Ordering::Release);
+                result
+            }
+            DirectoryMutation::Rename(dst, new, noreplace) => {
+                let (m, target) = resolve(dst, new)?;
+                if m != mount {
+                    return Err(VfsError::CrossDevice);
+                }
+                st.rename("/", &path, &target, noreplace)
+            }
+        }
     }
 
     fn rooted_locked(
@@ -193,6 +277,16 @@ impl CowVfs {
         }
         let ns = join(core::str::from_utf8(&out[..w.len]).map_err(|_| VfsError::InvalidPath)?);
         let b = backing(&ns)?;
+        self.pin_final(st, mounts, ns, b)
+    }
+
+    fn pin_final(
+        &self,
+        st: &mut VfsState,
+        mounts: Option<&crate::mounts::MountTable>,
+        ns: String,
+        b: String,
+    ) -> Result<Pinned, VfsError> {
         let mode = st.st_mode("/", &b)?;
         let pin = if mode & 0o170000 == 0o040000 {
             let ino = st.ino(&b);
@@ -235,6 +329,36 @@ impl CowVfs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rooted_directory_mutations_follow_the_object_not_replacement() {
+        let mut v = CowVfs::new(10000);
+        v.mkdir("/tmp", "old").unwrap();
+        let pin = v
+            .open_rooted_pinned("/tmp", "old", true)
+            .unwrap()
+            .3
+            .unwrap();
+        v.rename("/tmp", "old", "moved", false).unwrap();
+        v.mkdir("/tmp", "old").unwrap();
+        let modify = |raw: &str, op| v.mutate_at_directory(&pin, raw, op);
+        modify("child", DirectoryMutation::Mkdir(0o700)).unwrap();
+        modify("link", DirectoryMutation::Symlink(b"/tmp/moved/child")).unwrap();
+        let named = v.open_at_directory(&pin, "link", true).unwrap().3.unwrap();
+        assert_eq!(named.ino(), v.ino("/tmp/moved/child"));
+        assert!(!v.is_dir("/tmp/old", "child"));
+        modify("child", DirectoryMutation::Rename(&pin, "renamed", false)).unwrap();
+        assert_eq!(
+            v.open_from_directory(&named, ".", true).unwrap().0,
+            "/tmp/moved/renamed"
+        );
+        modify("renamed", DirectoryMutation::Unlink(true)).unwrap();
+        assert!(matches!(
+            v.mutate_at_directory(&named, "x", DirectoryMutation::Mkdir(0o755)),
+            Err(VfsError::NotFound)
+        ));
+        modify("link", DirectoryMutation::Unlink(false)).unwrap();
+    }
+
     #[test]
     fn rooted_directory_churn_does_not_accumulate_path_records() {
         let mut v = CowVfs::new(10000);

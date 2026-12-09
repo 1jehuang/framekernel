@@ -197,7 +197,9 @@ const SYS_SYNCFS: u64 = 306;
 const SYS_LINKAT: u64 = 265;
 
 // Linux errno values
+const ENOENT: i64 = 2;
 const EBADF: i64 = 9;
+const ENOTDIR: i64 = 20;
 const E2BIG: i64 = 7;
 const EAGAIN: i64 = 11;
 const EACCES: i64 = 13;
@@ -2981,6 +2983,15 @@ impl ProcessContext {
         if raw.starts_with('/') || dirfd as i32 == -100 {
             return self.open_path_mode(raw, flags, mode);
         }
+        if flags & O_PATH != 0
+            && let Some(pin) = self.at_pin(dirfd, raw)
+        {
+            let opened = self
+                .vfs
+                .open_at_directory(pin, raw, flags & O_NOFOLLOW == 0)
+                .map_err(|e| e.to_errno())?;
+            return self.install_path_fd(opened, flags);
+        }
         let base = self.rename_base(dirfd, raw)?;
         if raw.is_empty() {
             return Err(-2); // ENOENT
@@ -3033,17 +3044,45 @@ impl ProcessContext {
             .unwrap_or_else(|e| e.to_errno())
     }
 
+    fn at_pin(&self, dirfd: i64, raw: &str) -> Option<&crate::vfs::DirectoryPin> {
+        if raw.starts_with('/') {
+            return None;
+        }
+        let FdEntry::Path(d) = self.fd_entry(dirfd as i32 as usize)? else {
+            return None;
+        };
+        match &d.object {
+            PathObject::Directory(pin) => Some(pin),
+            _ => None,
+        }
+    }
+
     fn sys_mkdirat(&mut self, dirfd: i64, path_ptr: u64, mode: u64) -> i64 {
-        let raw = match self
-            .read_user_cstr(path_ptr)
-            .and_then(|r| self.at_path(dirfd, r))
-        {
+        let raw = match self.read_user_cstr(path_ptr) {
+            Ok(raw) => raw,
+            Err(e) => return e,
+        };
+        self.mkdir_at_raw(dirfd, raw, mode)
+    }
+
+    fn mkdir_at_raw(&mut self, dirfd: i64, raw: String, mode: u64) -> i64 {
+        if raw.is_empty() {
+            return -ENOENT;
+        }
+        let mode = (mode & 0o7777 & !0o022) as u16;
+        if let Some(pin) = self.at_pin(dirfd, &raw) {
+            return self
+                .vfs
+                .mutate_at_directory(pin, &raw, crate::vfs::DirectoryMutation::Mkdir(mode))
+                .map(|()| 0)
+                .unwrap_or_else(|e| e.to_errno());
+        }
+        let raw = match self.at_path(dirfd, raw) {
             Ok(s) => s,
             Err(e) => return e,
         };
-        // Linux mkdir(2): mode & ~umask & 0o7777 (umask is fixed at 022).
         self.vfs
-            .mkdir_mode(&self.cwd, &raw, (mode & 0o7777 & !0o022) as u16)
+            .mkdir_mode(&self.cwd, &raw, mode)
             .map(|()| 0)
             .unwrap_or_else(|e| e.to_errno())
     }
@@ -3058,6 +3097,13 @@ impl ProcessContext {
         };
         if raw.is_empty() {
             return -2;
+        }
+        if let Some(pin) = self.at_pin(dirfd, &raw) {
+            let op = crate::vfs::DirectoryMutation::Unlink(flags == 512);
+            return self
+                .vfs
+                .mutate_at_directory(pin, &raw, op)
+                .map_or_else(|e| e.to_errno(), |()| 0);
         }
         let base = match self.rename_base(dirfd, &raw) {
             Ok(p) => String::from(p),
@@ -5136,6 +5182,13 @@ impl ProcessContext {
         if raw.is_empty() || target.is_empty() {
             return -2;
         }
+        if let Some(pin) = self.at_pin(dirfd, &raw) {
+            let op = crate::vfs::DirectoryMutation::Symlink(target.as_bytes());
+            return self
+                .vfs
+                .mutate_at_directory(pin, &raw, op)
+                .map_or_else(|e| e.to_errno(), |()| 0);
+        }
         let raw = match self.at_path(dirfd, raw) {
             Ok(p) => p,
             Err(e) => return e,
@@ -5247,6 +5300,23 @@ impl ProcessContext {
                 return -2;
             }
             return self.sys_fstat(dirfd as usize, stat_ptr);
+        }
+        if let Some(pin) = self.at_pin(dirfd, &path) {
+            let opened =
+                match self
+                    .vfs
+                    .open_at_directory(pin, &path, flags & AT_SYMLINK_NOFOLLOW == 0)
+                {
+                    Ok(o) => o,
+                    Err(e) => return e.to_errno(),
+                };
+            let desc = match Self::path_description(opened, O_PATH) {
+                Ok(d) => d,
+                Err(e) => return e,
+            };
+            let mut st = [0; 144];
+            self.path_fd_stat(&desc, &mut st);
+            return self.copy_out(stat_ptr, &st).map_or_else(|e| e, |()| 0);
         }
         let path = match self.at_path(dirfd, path) {
             Ok(p) => p,
@@ -6262,6 +6332,13 @@ impl ProcessContext {
         new: &str,
         noreplace: bool,
     ) -> i64 {
+        if let (Some(src), Some(dst)) = (self.at_pin(oldfd, old), self.at_pin(newfd, new)) {
+            let op = crate::vfs::DirectoryMutation::Rename(dst, new, noreplace);
+            return self
+                .vfs
+                .mutate_at_directory(src, old, op)
+                .map_or_else(|e| e.to_errno(), |()| 0);
+        }
         // Keep both suffixes intact. CowVfs::rename walks each parent and
         // deliberately does not follow a symlink in the final component.
         let join = |fd, raw: &str| -> Result<String, i64> {
@@ -9641,6 +9718,23 @@ fn read_cstr_chunked(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mkdirat_path_fd_survives_rename_but_not_removal() {
+        let mut p = ProcessContext::new(10, CowVfs::new(1 << 20));
+        p.vfs.mkdir("/tmp", "box").unwrap();
+        let fd = p.open_path("/tmp/box", O_PATH | O_DIRECTORY_FLAG).unwrap() as i64;
+        p.vfs.rename("/tmp", "box", "moved", false).unwrap();
+        p.vfs.mkdir("/tmp", "box").unwrap();
+        assert_eq!(p.mkdir_at_raw(fd, "child".into(), 0o777), 0);
+        assert_eq!(p.vfs.st_mode("/tmp/moved", "child").unwrap(), 0o40755);
+        assert!(!p.vfs.is_dir("/tmp/box", "child"));
+        p.vfs.rmdir("/tmp/moved", "child").unwrap();
+        p.vfs.rmdir("/tmp", "moved").unwrap();
+        p.vfs.mkdir("/tmp", "moved").unwrap();
+        assert_eq!(p.mkdir_at_raw(fd, "child".into(), 0o700), -ENOENT);
+        assert!(!p.vfs.is_dir("/tmp/moved", "child"));
+    }
+
     /// User memory model for read_cstr_chunked: `mem` mapped at `base`,
     /// everything else faults. Returns (result, copy calls).
     fn cstr_run(base: u64, mem: &[u8], ptr: u64) -> (Result<String, i64>, usize) {

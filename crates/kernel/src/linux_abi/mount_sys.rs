@@ -178,7 +178,10 @@ impl ProcessContext {
     }
 
     /// Consume the object captured by the walk, not its display pathname.
-    fn path_description(opened: PinnedLookup, flags: u64) -> Result<PathDescriptor, i64> {
+    pub(super) fn path_description(
+        opened: PinnedLookup,
+        flags: u64,
+    ) -> Result<PathDescriptor, i64> {
         let (_, mode, file, dir, link) = opened;
         if flags & O_DIRECTORY_FLAG != 0 && mode & 0o170000 != 0o040000 {
             return Err(-ENOTDIR);
