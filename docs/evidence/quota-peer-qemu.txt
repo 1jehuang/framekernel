@@ -1,0 +1,73 @@
+PEER-BEGIN phase=isolated
+PEER-READ pid=120 id=0 bytes=4096 ok=1 ns=4900
+PEER-READ pid=120 id=1 bytes=4096 ok=1 ns=3459
+PEER-READ pid=120 id=2 bytes=4096 ok=1 ns=3065
+PEER-READ pid=120 id=3 bytes=4096 ok=1 ns=2939
+PEER-READ pid=120 id=4 bytes=4096 ok=1 ns=2803
+PEER-READ pid=120 id=5 bytes=4096 ok=1 ns=3091
+PEER-READ pid=120 id=6 bytes=4096 ok=1 ns=2984
+PEER-READ pid=120 id=7 bytes=4096 ok=1 ns=3199
+PEER-READ pid=120 id=8 bytes=4096 ok=1 ns=3090
+PEER-READ pid=120 id=9 bytes=4096 ok=1 ns=2789
+PEER-READ pid=120 id=10 bytes=4096 ok=1 ns=2888
+PEER-READ pid=120 id=11 bytes=4096 ok=1 ns=2934
+PEER-READ pid=120 id=12 bytes=4096 ok=1 ns=3017
+PEER-READ pid=120 id=13 bytes=4096 ok=1 ns=2891
+PEER-READ pid=120 id=14 bytes=4096 ok=1 ns=3249
+PEER-READ pid=120 id=15 bytes=4096 ok=1 ns=3186
+PEER-READ pid=120 id=16 bytes=4096 ok=1 ns=3060
+PEER-READ pid=120 id=17 bytes=4096 ok=1 ns=3011
+PEER-READ pid=120 id=18 bytes=4096 ok=1 ns=2786
+PEER-READ pid=120 id=19 bytes=4096 ok=1 ns=2901
+PEER-READ pid=120 id=20 bytes=4096 ok=1 ns=2895
+PEER-READ pid=120 id=21 bytes=4096 ok=1 ns=5157
+PEER-READ pid=120 id=22 bytes=4096 ok=1 ns=3099
+PEER-READ pid=120 id=23 bytes=4096 ok=1 ns=2982
+PEER-READ pid=120 id=24 bytes=4096 ok=1 ns=3131
+PEER-READ pid=120 id=25 bytes=4096 ok=1 ns=3339
+PEER-READ pid=120 id=26 bytes=4096 ok=1 ns=3028
+PEER-READ pid=120 id=27 bytes=4096 ok=1 ns=3122
+PEER-READ pid=120 id=28 bytes=4096 ok=1 ns=3094
+PEER-READ pid=120 id=29 bytes=4096 ok=1 ns=2920
+PEER-READ pid=120 id=30 bytes=4096 ok=1 ns=2874
+PEER-READ pid=120 id=31 bytes=4096 ok=1 ns=2952
+PEER-END pid=120 free_blocks=4096 failures=0
+PEER-REAP phase=isolated pid=3000
+PEER-LIMIT edge=0 pid=120 bytes=16777216 free_blocks=0 denied=ENOSPC
+PEER-BEGIN phase=pressure
+PEER-READ pid=120 id=0 bytes=4096 ok=1 ns=4490
+PEER-READ pid=120 id=1 bytes=4096 ok=1 ns=3628
+PEER-READ pid=120 id=2 bytes=4096 ok=1 ns=2983
+PEER-READ pid=120 id=3 bytes=4096 ok=1 ns=2540
+PEER-READ pid=120 id=4 bytes=4096 ok=1 ns=2498
+PEER-READ pid=120 id=5 bytes=4096 ok=1 ns=2860
+PEER-READ pid=120 id=6 bytes=4096 ok=1 ns=2770
+PEER-READ pid=120 id=7 bytes=4096 ok=1 ns=2974
+PEER-READ pid=120 id=8 bytes=4096 ok=1 ns=2940
+PEER-READ pid=120 id=9 bytes=4096 ok=1 ns=3078
+PEER-READ pid=120 id=10 bytes=4096 ok=1 ns=2835
+PEER-READ pid=120 id=11 bytes=4096 ok=1 ns=3365
+PEER-READ pid=120 id=12 bytes=4096 ok=1 ns=3235
+PEER-READ pid=120 id=13 bytes=4096 ok=1 ns=2935
+PEER-READ pid=120 id=14 bytes=4096 ok=1 ns=2971
+PEER-READ pid=120 id=15 bytes=4096 ok=1 ns=2865
+PEER-READ pid=120 id=16 bytes=4096 ok=1 ns=2904
+PEER-READ pid=120 id=17 bytes=4096 ok=1 ns=2740
+PEER-READ pid=120 id=18 bytes=4096 ok=1 ns=2890
+PEER-READ pid=120 id=19 bytes=4096 ok=1 ns=3105
+PEER-READ pid=120 id=20 bytes=4096 ok=1 ns=2840
+PEER-READ pid=120 id=21 bytes=4096 ok=1 ns=2990
+PEER-READ pid=120 id=22 bytes=4096 ok=1 ns=2771
+PEER-READ pid=120 id=23 bytes=4096 ok=1 ns=2876
+PEER-READ pid=120 id=24 bytes=4096 ok=1 ns=3067
+PEER-READ pid=120 id=25 bytes=4096 ok=1 ns=3003
+PEER-READ pid=120 id=26 bytes=4096 ok=1 ns=2847
+PEER-READ pid=120 id=27 bytes=4096 ok=1 ns=2796
+PEER-READ pid=120 id=28 bytes=4096 ok=1 ns=2932
+PEER-READ pid=120 id=29 bytes=4096 ok=1 ns=3012
+PEER-READ pid=120 id=30 bytes=4096 ok=1 ns=2858
+PEER-READ pid=120 id=31 bytes=4096 ok=1 ns=2807
+PEER-END pid=120 free_blocks=4096 failures=0
+PEER-REAP phase=pressure pid=3001
+PEER-LIMIT edge=1 pid=120 bytes=16777216 free_blocks=0 denied=ENOSPC
+PEER-PASS

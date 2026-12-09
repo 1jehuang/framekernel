@@ -1,0 +1,70 @@
+/* Local Framekernel guest: two identical thaws, one before and one while
+ * the original workspace holds its independent delta-byte quota in full. */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/statfs.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CHECK(e) do { if (!(e)) { fprintf(stderr, "PEER-FAIL line=%d errno=%d\n", __LINE__, errno); return 1; } } while (0)
+#define COUNT 32
+#define BLOCK 4096
+static long long ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) return -1;
+    return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+static int reads(void) {
+    struct statfs s;
+    CHECK(statfs("/tmp", &s) == 0 && s.f_bavail > 0);
+    int fd = open("/peer.dat", O_RDONLY);
+    CHECK(fd >= 0);
+    int failures = 0;
+    for (int i = 0; i < COUNT; ++i) {
+        unsigned char buf[BLOCK];
+        long long start = ns();
+        ssize_t n = pread(fd, buf, sizeof buf, i * BLOCK);
+        long long end = ns();
+        int ok = n == BLOCK && start >= 0 && end >= start;
+        for (int j = 0; ok && j < BLOCK; ++j)
+            ok = buf[j] == (unsigned char)(i * 11 + j * 13);
+        failures += !ok;
+        printf("PEER-READ pid=%d id=%d bytes=%zd ok=%d ns=%lld\n", getpid(), i, n, ok, end-start);
+    }
+    printf("PEER-END pid=%d free_blocks=%lu failures=%d\n", getpid(), (unsigned long)s.f_bavail, failures);
+    return failures != 0;
+}
+static int thaw(int sc, int id, const char *phase) {
+    printf("PEER-BEGIN phase=%s\n", phase);
+    int pid = ioctl(sc, 0x524b0002UL, id), status;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    printf("PEER-REAP phase=%s pid=%d\n", phase, pid);
+    return 0;
+}
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    int sc = open("/proc/rk/snapshot", O_RDONLY);
+    CHECK(sc >= 0);
+    int id = ioctl(sc, 0x524b0001UL, 0);
+    if (!id) return reads();
+    CHECK(id > 0 && thaw(sc, id, "isolated") == 0);
+    struct statfs s;
+    CHECK(statfs("/tmp", &s) == 0 && s.f_bavail == s.f_blocks && s.f_bsize == BLOCK);
+    off_t limit = s.f_blocks * BLOCK;
+    CHECK(limit > 0 && limit <= 32 * 1024 * 1024);
+    int fd = open("/tmp/quota-fill", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(fd >= 0 && ftruncate(fd, limit) == 0);
+    for (int edge = 0; edge < 2; ++edge) {
+        CHECK(statfs("/tmp", &s) == 0 && !s.f_bavail);
+        CHECK(pwrite(fd, "x", 1, limit) == -1 && errno == ENOSPC);
+        printf("PEER-LIMIT edge=%d pid=%d bytes=%lld free_blocks=0 denied=ENOSPC\n", edge, getpid(), (long long)limit);
+        if (!edge) CHECK(thaw(sc, id, "pressure") == 0);
+    }
+    CHECK(ftruncate(fd, 0) == 0 && close(fd) == 0);
+    puts("PEER-PASS");
+    return 0;
+}
