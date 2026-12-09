@@ -364,6 +364,17 @@ fn e1000_external_http_test(dev: &hal::pci::PciDevice) {
         hw.link_up()
     );
     let mut nic = smol_net::E1000Nic::new(hw);
+    if cfg!(feature = "host-worker-probe") {
+        // Restricted QEMU slirp intentionally advertises no DHCP router.
+        // Only its on-link guestfwd endpoint is used, never DNS or boot HTTP.
+        let cfg = smol_net::Ipv4Config {
+            addr: [10, 0, 2, 15],
+            prefix: 24,
+            gateway: [10, 0, 2, 2],
+        };
+        linux_abi::attach_external_nic(inet::ExtNic::E1000(nic), mac, cfg, None);
+        return;
+    }
     let (cfg, dns) = smol_net::dhcp_acquire(&mut nic, mac, 20_000, 20_000)
         .unwrap_or_else(|e| panic!("e1000 DHCP failed: {}", e));
     kprintln!(
