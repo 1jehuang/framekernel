@@ -5,7 +5,7 @@
 # arrive through it (device_irqs>0) while the full suite passes.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LOG="$ROOT/target/qemu-amd-iommu-ir-wrap.log"
+latest="$ROOT/target/qemu-amd-iommu-ir-wrap.log"
 mkdir -p "$ROOT/target"
 attempts=$(mktemp -d "$ROOT/target/amdvi-ir-attempts.XXXXXXXX")
 echo "AMD-Vi per-attempt logs: $attempts"
@@ -13,7 +13,8 @@ echo "AMD-Vi per-attempt logs: $attempts"
 # and the boot proves nothing about the route. Boot again, bounded.
 for attempt in 1 2 3; do
   set +e
-  AMD_IOMMU_MODE=amdir "$ROOT/scripts/run-qemu-amd-iommu.sh" 2>&1 | tee "$LOG" "$attempts/$attempt.log"
+  LOG="$attempts/$attempt.log"
+  AMD_IOMMU_LOG="$attempts/$attempt.serial" AMD_IOMMU_MODE=amdir "$ROOT/scripts/run-qemu-amd-iommu.sh" 2>&1 | tee "$latest" "$LOG"
   statuses=("${PIPESTATUS[@]}")
   set -e
   [[ ${statuses[1]} == 0 ]] || { echo 'FAIL: could not retain guest log' >&2; exit 1; }

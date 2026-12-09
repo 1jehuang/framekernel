@@ -5,7 +5,7 @@
 # DMA-pin selftest still holds.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LOG="$ROOT/target/qemu-amd-iommu-serial.log"
+LOG="${AMD_IOMMU_LOG:-$ROOT/target/qemu-amd-iommu-serial.log}"
 mkdir -p "$ROOT/target"
 set +e
 IOMMU="${AMD_IOMMU_MODE:-amd}" "$ROOT/scripts/run-qemu.sh" | tee "$LOG"

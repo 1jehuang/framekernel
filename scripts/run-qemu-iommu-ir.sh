@@ -6,7 +6,7 @@
 # through a remapped IRTE (device_irqs>0), and still pass.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LOG="$ROOT/target/qemu-iommu-ir-serial.log"
+latest="$ROOT/target/qemu-iommu-ir-serial.log"
 mkdir -p "$ROOT/target"
 attempts=$(mktemp -d "$ROOT/target/vtd-ir-attempts.XXXXXXXX")
 echo "VT-d per-attempt logs: $attempts"
@@ -14,7 +14,8 @@ echo "VT-d per-attempt logs: $attempts"
 # MSI and proves nothing (marker says UNEXERCISED): boot again, bounded.
 for attempt in 1 2 3; do
   set +e
-  IOMMU=ir "$ROOT/scripts/run-qemu.sh" | tee "$LOG" "$attempts/$attempt.log"
+  LOG="$attempts/$attempt.log"
+  IOMMU=ir "$ROOT/scripts/run-qemu.sh" | tee "$latest" "$LOG"
   statuses=("${PIPESTATUS[@]}")
   set -e
   [[ ${statuses[1]} == 0 ]] || { echo 'FAIL: could not retain guest log' >&2; exit 1; }
