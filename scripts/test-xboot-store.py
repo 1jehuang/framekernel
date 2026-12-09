@@ -21,6 +21,17 @@ def die_at(root, old, boundary):
     store.publish(root, 'ws', b'new', old, checkpoint)
 
 
+def die_during_restore(root, digest, dest):
+    def interrupted_copy(source, staged):
+        chunk = source.read(store.CHUNK_SIZE)
+        if len(chunk) != store.CHUNK_SIZE or staged.write(chunk) != len(chunk):
+            raise AssertionError('first restore chunk not staged')
+        staged.flush()
+        os._exit(82)
+    with patch.object(store, 'stream_digest', interrupted_copy):
+        store.restore_digest(root, digest, dest)
+
+
 def pause_publication(root, old, entered, release):
     def checkpoint(point):
         if point == 'before-replace':
@@ -464,6 +475,28 @@ class Publication(unittest.TestCase):
         store.restore_file(self.root, 'ws', dest)
         self.assertEqual(dest.read_bytes(), b'old')
         self.assertEqual(list(dest.parent.glob('.stage-*')), [])
+
+    def test_receiver_death_after_first_chunk_preserves_destination(self):
+        payload = b'x' * store.CHUNK_SIZE + b'last chunk'
+        digest = store.publish(self.root, 'ws', payload, self.old)
+        dest = self.root.parent / 'receiver.img'
+        dest.write_bytes(b'prior receiver')
+        child = multiprocessing.Process(target=die_during_restore, args=(self.root, digest, dest))
+        child.start()
+        try:
+            child.join(10)
+            self.assertEqual(child.exitcode, 82)
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join()
+        self.assertEqual(dest.read_bytes(), b'prior receiver')
+        # Even after the head moves, retry selects the original pinned object,
+        # not the incomplete staging file or the new head.
+        store.publish(self.root, 'ws', b'later', digest)
+        store.restore_digest(self.root, digest, dest)
+        self.assertEqual(dest.read_bytes(), payload)
+        self.assertEqual(store.read(self.root, 'ws'), b'later')
 
     def test_receiver_stage_sync_failure_does_not_leak_on_retry(self):
         dest = self.root.parent / 'receiver.img'
