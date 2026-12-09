@@ -143,6 +143,24 @@ int main(void) {
     return 1;
   }
   CHECK(n > 0 && (size_t)n <= cap);
+#ifdef CROSS_BOOT_EXPORT
+  CHECK(ioctl(fd, 0x524b0004UL, (unsigned long)id) == 0);
+  printf("XBOOT-IMG n=%d\n", n);
+  for (int off = 0; off < n;) {
+    char line[4097];
+    int k = n - off < 2048 ? n - off : 2048;
+    for (int j = 0; j < k; ++j) {
+      unsigned char b = ((unsigned char *)buf)[off + j];
+      line[2*j] = "0123456789abcdef"[b >> 4];
+      line[2*j+1] = "0123456789abcdef"[b & 15];
+    }
+    line[2*k] = '\n';
+    CHECK(fwrite(line, 1, 2*k+1, stdout) == (size_t)(2*k+1));
+    off += k;
+  }
+  puts("XBOOT-END");
+  return fflush(stdout) != 0;
+#endif
   unsigned long im[] = {(unsigned long)buf, (unsigned long)n};
   dprintf(1, "PORTABLE-EXPORT sealed_bytes=%d\n", n);
   int imported = ioctl(fd, 0x524b0009UL, im);
