@@ -67,10 +67,10 @@ def object_path(root, digest):
 
 
 def verified(root, digest):
-    data = object_path(root, digest).read_bytes()
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError('snapshot object digest mismatch')
-    return data
+    with object_path(root, digest).open('rb') as source, io.BytesIO() as data:
+        if stream_digest(source, data) != digest:
+            raise ValueError('snapshot object digest mismatch')
+        return data.getvalue()
 
 
 def read(root, workspace):

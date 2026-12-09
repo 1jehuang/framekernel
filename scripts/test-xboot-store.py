@@ -383,6 +383,22 @@ class Publication(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'invalid expected digest'):
                         store.restore_digest(self.root, digest, dest)
 
+    def test_in_memory_verified_read_uses_bounded_chunks(self):
+        data = b'x' * store.CHUNK_SIZE + b'y'
+        digest = store.publish(self.root, 'ws', data, self.old)
+        obj = store.object_path(self.root, digest)
+        for valid in (True, False):
+            if not valid:
+                obj.write_bytes(data[:-1] + b'z')
+            with obj.open('rb') as source, patch.object(Path, 'open', return_value=source), \
+                    patch.object(source, 'read', wraps=source.read) as read:
+                if valid:
+                    self.assertEqual(store.verified(self.root, digest), data)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                        store.verified(self.root, digest)
+                self.assertEqual([c.args for c in read.call_args_list], [(store.CHUNK_SIZE,)] * 3)
+
     def test_restore_destination_atomic_and_retryable(self):
         dest = self.root.parent / 'receiver.img'
         dest.write_bytes(b'prior receiver image')
