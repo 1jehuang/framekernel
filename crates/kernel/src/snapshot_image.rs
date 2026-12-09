@@ -744,6 +744,27 @@ mod tests {
         assert_eq!(back.body(&back.procs[1].pages[3].1), None);
     }
 
+    #[test]
+    fn large_workspace_cannot_hide_materialized_file_page() {
+        let mut img = sample();
+        let process_wire = img.encode();
+        img.workspace = Some(vec![0xab; 3 << 20]);
+        let wire = img.encode();
+        // A v4 image changes the magic and appends exactly one framed blob.
+        assert_eq!(&wire[8..process_wire.len()], &process_wire[8..]);
+        let delta = img.workspace.as_ref().unwrap();
+        let tail = &wire[process_wire.len()..];
+        assert_eq!(&tail[..8], &(delta.len() as u64).to_le_bytes());
+        assert_eq!(&tail[8..], delta);
+
+        let (va, reference) = img.procs[0].pages.pop().unwrap();
+        assert!(matches!(reference, PageBody::File { .. }));
+        assert!(img.push_page(0, va, &[0x57; PAGE]));
+        let expanded = img.encode();
+        assert!(expanded.len() >= wire.len() + PAGE);
+        assert!(expanded.ends_with(tail));
+    }
+
     /// Page bodies are keyed by the fast, collidable `image_key`: two
     /// distinct pages with equal keys are never aliased: export refuses the
     /// second page (decode rejects duplicate keys, see `decode`).
