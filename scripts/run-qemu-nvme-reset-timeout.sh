@@ -53,6 +53,9 @@ replace('super::acquire_initial_frames(mm::alloc_frame, mm::dealloc_frame)', '''
 w = 'core::ptr::write_volatile((self.bar0 + 0x14) as *mut u32, cc & !1);'
 replace(w, 'if !LOSE_RESET.load(core::sync::atomic::Ordering::Relaxed) { ' + w + ' }')
 replace('        pub fn init(dev:', '''        fn probe_retries(dev: &PciDevice) {
+            Self::probe_retries_preserving(dev, &[]);
+        }
+        fn probe_retries_preserving(dev: &PciDevice, retained: &[u64]) {
             let frames = mm::frame_stats().0;
             let grants = crate::iommu::usage();
             for _ in 0..3 {
@@ -61,6 +64,10 @@ replace('        pub fn init(dev:', '''        fn probe_retries(dev: &PciDevice)
                     assert_eq!(result.err(), Some("NVMe function owned or quarantined"));
                     assert_eq!(mm::frame_stats().0, frames);
                     assert_eq!(crate::iommu::usage(), grants);
+                    for &addr in retained {
+                        assert!(mm::is_dma_pinned(addr) && crate::iommu::granted(dev, addr),
+                                "quarantine retry lost an original DMA grant");
+                    }
                 }
             }
         }
@@ -162,8 +169,8 @@ replace('        pub(super) fn probe_partial_init(dev:', '''        pub(super) f
                 assert!(mm::is_dma_pinned(a) && crate::iommu::granted(dev, a));
                 observed.push(a);
             }
-            Self::probe_retries(dev);
-            crate::kprintln!("NVMe partial reset loss: six distinct live DMA grants retained");
+            Self::probe_retries_preserving(dev, &observed);
+            crate::kprintln!("NVMe partial reset loss: six distinct live DMA grants retained across all six retries");
         }
         pub(super) fn probe_partial_init(dev:''')
 p.write_text(s)
@@ -183,7 +190,7 @@ for lost in false true; do
 done
 # In this disposable build only, under-clear the last byte of charged frames.
 RK_TEST_PARTIAL_RESET_LOSS=1 timeout 300 scripts/run-qemu.sh >target/partial-reset.log 2>&1 || { tail -50 target/partial-reset.log; exit 1; }
-grep -aF 'NVMe partial reset loss: six distinct live DMA grants retained' target/partial-reset.log
+grep -aF 'NVMe partial reset loss: six distinct live DMA grants retained across all six retries' target/partial-reset.log
 # A generic guest failure is not a witness: require the dirty DMA byte itself.
 python3 - <<'MUTANT'
 from pathlib import Path
