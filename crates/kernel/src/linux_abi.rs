@@ -3718,10 +3718,34 @@ impl ProcessContext {
     }
 
     fn sys_writev(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64) -> i64 {
+        self.writev_current(fd, iov_ptr, iovcnt, false)
+    }
+
+    fn writev_current(&mut self, fd: u64, iov_ptr: u64, iovcnt: u64, append: bool) -> i64 {
         let count = match argcheck::iovcnt(iovcnt) {
             Ok(n) => n,
             Err(e) => return e,
         };
+        if let Some(FdEntry::File {
+            path,
+            offset,
+            writable,
+        }) = self.fd_entry(fd as usize).cloned()
+        {
+            if !writable {
+                return -EBADF;
+            }
+            let iovs = (0..count).map(|i| {
+                let mut raw = [0; 16];
+                self.copy_in(iov_ptr.checked_add(i as u64 * 16).ok_or(-EFAULT)?, &mut raw)?;
+                Ok((
+                    u64::from_le_bytes(raw[..8].try_into().unwrap()),
+                    u64::from_le_bytes(raw[8..].try_into().unwrap()),
+                ))
+            });
+            let bytes = gather_write_prefix(iovs, |at, dst| self.copy_in(at, dst));
+            return self.publish_writev(&path, &offset, None, append, bytes);
+        }
         let mut total = 0i64;
         for i in 0..count {
             let mut iov = [0u8; 16];
@@ -6640,17 +6664,16 @@ impl ProcessContext {
             return -EOPNOTSUPP;
         }
         if v2 && pos as i64 == -1 {
-            return self.sys_writev(fd as u64, iov_ptr, cnt);
+            return self.writev_current(fd as u64, iov_ptr, cnt, flags & 0x10 != 0);
         }
-        let path = match self.fds.get(fd) {
-            Some(Some(FdEntry::File {
+        let (path, cursor) = match self.fd_entry(fd).cloned() {
+            Some(FdEntry::File {
                 path,
+                offset,
                 writable: true,
-                ..
-            })) => path.clone(),
-            Some(Some(FdEntry::File { .. })) => return -EBADF,
-            Some(Some(_)) => return -29, // ESPIPE
-            _ => return -EBADF,
+            }) => (path, offset),
+            Some(FdEntry::File { .. }) | None => return -EBADF,
+            Some(_) => return -ESPIPE,
         };
         if (pos as i64) < 0 {
             return -EINVAL;
@@ -6659,35 +6682,71 @@ impl ProcessContext {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let mut bytes = Vec::new();
-        let mut fault = 0;
-        'gather: for (base, len) in iovs {
-            let mut done = 0u64;
-            while done < len {
-                let at = base.wrapping_add(done);
-                let chunk = (PAGE_SIZE - (at & (PAGE_SIZE - 1))).min(len - done) as usize;
-                let start = bytes.len();
-                if bytes.try_reserve(chunk).is_err() {
-                    fault = -ENOMEM;
-                    break 'gather;
+        let bytes = gather_write_prefix(iovs.into_iter().map(Ok), |at, dst| self.copy_in(at, dst));
+        self.publish_writev(&path, &cursor, Some(pos as usize), flags & 0x10 != 0, bytes)
+    }
+
+    fn publish_writev(
+        &mut self,
+        path: &str,
+        cursor: &FileOff,
+        position: Option<usize>,
+        append: bool,
+        bytes: Result<Vec<u8>, i64>,
+    ) -> i64 {
+        let bytes = match bytes {
+            Ok(v) if v.is_empty() => return 0,
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let at = (!(append || cursor.append())).then(|| position.unwrap_or_else(|| cursor.get()));
+        match self.write_scalar_range(path, at, &bytes) {
+            Ok(end) => {
+                if position.is_none() {
+                    cursor.set(end);
                 }
-                bytes.resize(start + chunk, 0);
-                if let Err(e) = self.copy_in(at, &mut bytes[start..]) {
-                    bytes.truncate(start);
-                    fault = e;
-                    break 'gather;
-                }
-                done += chunk as u64;
+                bytes.len() as i64
             }
-        }
-        if bytes.is_empty() {
-            return fault;
-        }
-        match self.write_file_range(&path, pos as usize, &bytes) {
-            Ok(_) => bytes.len() as i64,
             Err(e) => e,
         }
     }
+}
+
+/// Stage one contiguous logical prefix across vectors, stopping at the first
+/// fault or the scalar write limit. Never publish a partly copied page.
+fn gather_write_prefix(
+    iovs: impl Iterator<Item = Result<(u64, u64), i64>>,
+    mut copy: impl FnMut(u64, &mut [u8]) -> Result<(), i64>,
+) -> Result<Vec<u8>, i64> {
+    const LIMIT: usize = 64 * 1024;
+    let mut bytes = Vec::new();
+    let result = (|| {
+        for iov in iovs {
+            let (base, len) = iov?;
+            let take = (len as usize).min(LIMIT - bytes.len());
+            let mut done = 0;
+            while done < take {
+                let at = base.checked_add(done as u64).ok_or(-EFAULT)?;
+                let chunk = ((PAGE_SIZE - at % PAGE_SIZE) as usize).min(take - done);
+                let start = bytes.len();
+                bytes.try_reserve(chunk).map_err(|_| -ENOMEM)?;
+                bytes.resize(start + chunk, 0);
+                if let Err(e) = copy(at, &mut bytes[start..]) {
+                    bytes.truncate(start);
+                    return Err(e);
+                }
+                done += chunk;
+            }
+            if bytes.len() == LIMIT {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    if bytes.is_empty() {
+        result?;
+    }
+    Ok(bytes)
 }
 
 /// The fd table is full (no slot for another received descriptor).
@@ -9773,6 +9832,42 @@ mod tests {
             reader.vfs.read_file("/", "/tmp/late").unwrap().to_vec(),
             b"Later"
         );
+    }
+
+    #[test]
+    fn vectored_write_caps_total_and_publishes_fault_prefix_at_eof() {
+        let capped = gather_write_prefix(
+            [Ok((0, 65535)), Ok((1, 99)), Err(-EINVAL)].into_iter(),
+            |_, dst| {
+                dst.fill(1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(capped.len(), 65536);
+        let gather = || {
+            gather_write_prefix(
+                [Ok((17, 1)), Ok((PAGE_SIZE - 1, 4))].into_iter(),
+                |at, dst| {
+                    if at == PAGE_SIZE {
+                        return Err(-EFAULT);
+                    }
+                    dst.fill(b'x');
+                    Ok(())
+                },
+            )
+        };
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        let fd = p.open_path("/tmp/vector", O_CREAT | 2).unwrap();
+        p.write_fd(fd, b"a").unwrap();
+        let Some(FdEntry::File { path, offset, .. }) = p.fd_entry(fd).cloned() else {
+            panic!()
+        };
+        assert_eq!(p.publish_writev(&path, &offset, Some(0), true, gather()), 2);
+        assert_eq!(offset.get(), 1);
+        assert_eq!(p.publish_writev(&path, &offset, None, true, gather()), 2);
+        assert_eq!(offset.get(), 5);
+        assert_eq!(p.vfs.read_file("/", &path).unwrap().to_vec(), b"axxxx");
     }
 
     #[test]
