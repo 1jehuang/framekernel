@@ -8,10 +8,12 @@ passed = runpy.run_path(str(Path(__file__).with_name('check-ap-access-readback.p
 
 class ApReadback(unittest.TestCase):
     def test_complete_topology_and_policy(self):
-        for bits in (0, 1, 3):
+        for bits in range(4):
             rows = [f'AP access readback: apic={cpu} bits={bits}'.encode() for cpu in (3, 1, 2)]
             serial = b'boot diagnostic\r\n' + b'\r\n'.join(rows)
             self.assertTrue(passed(serial, bits))
+            for other in set(range(4)) - {bits}:
+                self.assertFalse(passed(serial, other))
             for cpu in (0, 2, 4):
                 with self.subTest(bits=bits, substituted=cpu):
                     self.assertFalse(passed(serial.replace(b'apic=1', f'apic={cpu}'.encode()), bits))

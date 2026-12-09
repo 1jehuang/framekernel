@@ -44,7 +44,7 @@ mod instruction_copy {
             if smep {
                 SMEP_SUPPORTED.store(1, Ordering::Release);
             }
-            if smep && smap {
+            if smap {
                 SMAP_ACTIVE.store(1, Ordering::Release);
             }
         }
