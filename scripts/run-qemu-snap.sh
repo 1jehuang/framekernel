@@ -13,11 +13,9 @@ rc=0
 "$ROOT/scripts/run-qemu-rustc.sh" 2>&1 | tee "$LOG" || rc=$?
 echo "--- snap table ---"
 SAMPLES="$SNAP_SAMPLES" python3 "$ROOT/scripts/snap-table.py" "$LOG"
-n=$(grep -c "\[rk-snap\] snap_[0-9]*m_thaw sample=[0-9]* rc=0" "$LOG" || true)
+read -ra sizes <<<"$SNAP_SIZES"
+python3 "$ROOT/scripts/check-snap-samples.py" "$LOG" "$SNAP_SAMPLES" "${sizes[@]}" || rc=1
 for s in $SNAP_SIZES; do
   grep -q "scripted acceptance 70-snap-${s}m passed" "$LOG" || { echo "[snap-qemu] FAIL: 70-snap-${s}m not passed"; rc=1; }
 done
-echo "[snap-qemu] thaw samples=$n rc=$rc"
-want=$(( SNAP_SAMPLES * $(wc -w <<<"$SNAP_SIZES") ))
-(( n == want )) || { echo "[snap-qemu] FAIL: requested $SNAP_SAMPLES samples x sizes [$SNAP_SIZES] = $want thaw samples, got $n"; rc=1; }
 exit $rc
