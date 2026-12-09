@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT
 mkdir -p "$d/scripts" "$d/bin"
+cp scripts/check-dma-ledger.py "$d/scripts/"
 cp scripts/run-qemu-{iommu,amd-iommu}.sh "$d/scripts/"
 cat > "$d/scripts/run-qemu.sh" <<'MOCK'
 #!/usr/bin/env bash
@@ -28,6 +29,9 @@ PATH="$d/bin:$PATH" check 1 "$good" 'serial log not retained'
 runner=run-qemu-amd-iommu.sh
 export AMD_IOMMU_MODE=amd AMD_IOMMU_LOG="$d/amd.serial"
 amd=$'IOMMU: AMD-Vi unit 0 at test translating\nIOMMU: attached test to domain 1 (AMD-Vi)\nIOMMU ok: AMD-Vi blocked NVMe DMA to unmapped frame\nP0 DMA pin\nAMD-Vi unit at test lacks interrupt remapping'
+check 1 "$amd" 'expected one verdict'
+check 1 "$amd"$'\n[verdict] dma_ledger=65/4096' 'excessive retained grants'
+amd="$amd"$'\n'"$good"
 check 0 "$amd" 'PASS: AMD-Vi'
 BOOT_RC=1 check 1 "$amd" 'kernel boot rc=1'
 PATH="$d/bin:$PATH" check 1 "$amd" 'serial log not retained'

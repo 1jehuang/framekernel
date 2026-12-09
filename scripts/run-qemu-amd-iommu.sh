@@ -25,4 +25,5 @@ else
   # KVM's in-kernel irqchip; either way the unit must say which it is.
   grep -q 'AMD-Vi unit at .* \(interrupt remapping on\|lacks interrupt remapping\)' "$LOG" || { echo "FAIL: AMD-Vi IR state not reported" >&2; exit 1; }
 fi
+python3 "$ROOT/scripts/check-dma-ledger.py" "$LOG"
 echo "PASS: AMD-Vi DMA remapping confines NVMe to its domain"
