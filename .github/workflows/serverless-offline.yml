@@ -52,6 +52,7 @@ jobs:
           python3 scripts/test-worker-boot.py
           python3 scripts/test-worker-cancel.py
           python3 scripts/test-thaw-billing.py
+          python3 scripts/check-thaw-billing.py docs/evidence/thaw-billing-7a6a8fa0/receipt.txt
           python3 scripts/test-exit-quota.py
           python3 scripts/check-exit-quota.py docs/evidence/exit-quota-c3ab86c3/receipt.txt
           python3 scripts/test-worker-snapshot-latency.py
