@@ -8,7 +8,9 @@ echo "source=$rev evidence=$d"
 git -C "$root" archive "$rev" | tar -x -C "$d"
 cd "$d"
 mkdir -p target
-cp "$root/target/dyn-rootfs.tar" target/
+# The reset checks run during CPU bring-up; no user workload is needed.
+tar -cf target/dyn-rootfs.tar --files-from /dev/null
+unset CARGO_TARGET_DIR
 python3 - <<'PY'
 from pathlib import Path
 p = Path('crates/hal/src/debugreg.rs')
