@@ -47,3 +47,21 @@ reset/drain timing nor ENA teardown on Nitro is established by these results.
 Local QEMU observation (December 8, 2026, base `59cde76`): clean reset
 released 134 frames. With the reset write lost, all 134 remained pinned and
 granted, and the allocated-frame count did not decrease.
+
+### Physical qualification record (not run)
+
+Use this record for a separately authorized hardware qualification. Do not fill
+it from QEMU logs or treat it as authorization to reset a live volume.
+
+| Record for one attempt | Evidence to retain |
+| --- | --- |
+| Candidate and device | Source and EFI digest, boot and attempt IDs, host and firmware inventory, controller identity, PCI function and remapping domain. Use an opaque ID for each test-owned frame so events can be correlated without publishing physical addresses. |
+| Outstanding operation | Queue and command IDs, doorbell submission, affected frame IDs and their grants. Distinguish a matching completion from a timeout or unrelated completion. |
+| Confirmed retirement | Ordered evidence for the same attempt: basis for concluding the controller can no longer access the frames, completed mapping revocation and invalidation, pin release, then allocator reuse. Name the device or platform guarantee relied on and the observation that satisfies it. |
+| Unconfirmed retirement | Record which step was missing. Show the same affected frames remain unavailable for reuse and retries do not silently replace their queues. A demonstrated quarantine is **not** a demonstrated drain. |
+
+Keep the original logs, their digests, and the observation interval. A clear
+ready bit, unchanged sector, or interval with no reported IOMMU faults does
+not by itself establish that outstanding DMA has retired. If events cannot be
+attributed to the same device and attempt, record **inconclusive**; do not use
+that trace to justify releasing frames.
