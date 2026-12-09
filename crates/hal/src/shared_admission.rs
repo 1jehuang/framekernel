@@ -137,6 +137,31 @@ mod tests {
 mod proofs {
     use super::*;
 
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn registry_index_matches_representable_pages() {
+        let base: u64 = kani::any();
+        kani::assume(base.is_multiple_of(PAGE_SIZE));
+        let addr: u64 = kani::any();
+        let mut counts = [0; 4];
+        let mut r = Registry::<4>::new();
+        r.install(base, &mut counts);
+        // Enumerate representable page starts rather than repeating index's
+        // subtraction and division. A range near u64::MAX must not wrap.
+        let mut expected = None;
+        for i in 0..4 {
+            if addr != 0 && base.checked_add(i as u64 * PAGE_SIZE) == Some(addr) {
+                expected = Some(i);
+            }
+        }
+        assert_eq!(r.index(addr), expected);
+        assert_eq!(r.register_shm(addr), expected.is_some());
+        assert_eq!(r.len(), usize::from(expected.is_some()));
+        for i in 0..4 {
+            assert_eq!(r.writable[i], u32::from(expected == Some(i)));
+        }
+    }
+
     // Once a charged frame is issued, no occupancy pattern of the immutable
     // cache can deny its first writable owner. Neither class can steal a key.
     #[kani::proof]
