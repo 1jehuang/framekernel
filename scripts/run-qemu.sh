@@ -70,17 +70,14 @@ fi
 # /dev/kvm is usable (the cloud runner). QEMU_KVM=0 forces TCG; QEMU_CPU
 # overrides the model (e.g. host,-invpcid for the CR4.PGE fallback); a -cpu
 # in QEMU_EXTRA_ARGS wins.
-CPU_ARGS=()
-if [[ "${QEMU_KVM:-1}" != 0 && -w /dev/kvm ]]; then
-  CPU_ARGS=(-accel kvm -cpu "${QEMU_CPU:-host}")
-elif [[ -n "${QEMU_CPU:-}" ]]; then
-  CPU_ARGS=(-cpu "$QEMU_CPU")
-fi
-[[ "${QEMU_EXTRA_ARGS:-}" == *-cpu* ]] && CPU_ARGS=()
+source "$ROOT/scripts/qemu-cpu-args.sh"
+have_kvm=0
+[[ ! -w /dev/kvm ]] || have_kvm=1
+select_qemu_cpu_args "$have_kvm" ${QEMU_EXTRA_ARGS:-}
 # Interrupt remapping under KVM needs a split irqchip (QEMU rejects
 # intremap=on with kernel-irqchip=on, the KVM default).
 MACHINE=q35
-if [[ "${IOMMU:-0}" == ir || "${IOMMU:-0}" == amdir ]] && [[ "${CPU_ARGS[*]:-}" == *kvm* ]]; then
+if [[ "${IOMMU:-0}" == ir || "${IOMMU:-0}" == amdir ]] && [[ $effective_accel == kvm ]]; then
   MACHINE=q35,kernel-irqchip=split
 fi
 
