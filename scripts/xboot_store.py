@@ -43,7 +43,10 @@ def headpath(root, workspace):
 
 
 def current(head):
-    text = head.read_bytes()
+    # A head is a hex SHA-256 and newline. One extra byte distinguishes
+    # an exact head from a valid prefix followed by arbitrary garbage.
+    with head.open('rb') as stream:
+        text = stream.read(66)
     if not re.fullmatch(b'[0-9a-f]{64}\n', text):
         raise ValueError('malformed workspace head')
     return text[:-1].decode('ascii')

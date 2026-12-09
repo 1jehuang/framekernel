@@ -34,6 +34,8 @@ jobs:
         run: python3 scripts/verify-pid-reach.py --mutants
       - name: Snapshot sealing-key source controls
         run: python3 scripts/verify-secret-flow.py --mutants
+      - name: Local snapshot publication and recovery controls
+        run: python3 -B scripts/test-xboot-store.py -v
       - name: Usercopy SMAP window decoder fixtures
         run: python3 scripts/test-efi-usercopy-window.py
       - name: Benchmark launcher validation with stub backends only

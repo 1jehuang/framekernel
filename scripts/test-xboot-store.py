@@ -33,6 +33,20 @@ class Publication(unittest.TestCase):
         self.root = Path(temp.name) / 'store'
         self.old = store.publish(self.root, 'ws', b'old')
 
+    def test_head_parser_reads_only_fixed_record_and_trailing_byte(self):
+        head = self.root / 'heads/ws'
+        record = (self.old + '\n').encode('ascii')
+        for raw in (record[:-1], record, record + b'x', record + b'\n' * 5000):
+            head.write_bytes(raw)
+            with head.open('rb') as stream, patch.object(Path, 'open', return_value=stream), \
+                    patch.object(stream, 'read', wraps=stream.read) as read:
+                if raw == record:
+                    self.assertEqual(store.current(head), self.old)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'malformed'):
+                        store.current(head)
+                read.assert_called_once_with(66)
+
     def crash(self, point, visible):
         p = multiprocessing.Process(target=die_at, args=(self.root, self.old, point))
         p.start()
