@@ -6132,20 +6132,48 @@ impl ProcessContext {
         if flags & !1 != 0 {
             return -EINVAL;
         }
-        let resolve = |fd, ptr| -> Result<String, i64> {
-            let path = self.read_user_cstr(ptr)?;
-            CowVfs::normalize_path(self.rename_base(fd, &path)?, &path).map_err(|e| e.to_errno())
-        };
-        let old = match resolve(olddirfd, old_ptr) {
+        let old = match self.read_user_cstr(old_ptr) {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let new = match resolve(newdirfd, new_ptr) {
+        let new = match self.read_user_cstr(new_ptr) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        self.rename_at_raw(olddirfd, &old, newdirfd, &new, flags == 1)
+    }
+
+    fn rename_at_raw(
+        &mut self,
+        oldfd: i64,
+        old: &str,
+        newfd: i64,
+        new: &str,
+        noreplace: bool,
+    ) -> i64 {
+        // Keep both suffixes intact. CowVfs::rename walks each parent and
+        // deliberately does not follow a symlink in the final component.
+        let join = |fd, raw: &str| -> Result<String, i64> {
+            let base = self.rename_base(fd, raw)?;
+            if raw.is_empty() {
+                return Err(-2);
+            }
+            Ok(if raw.starts_with('/') {
+                String::from(raw)
+            } else {
+                alloc::format!("{base}/{raw}")
+            })
+        };
+        let old = match join(oldfd, old) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let new = match join(newfd, new) {
             Ok(p) => p,
             Err(e) => return e,
         };
         self.vfs
-            .rename("/", &old, &new, flags == 1)
+            .rename("/", &old, &new, noreplace)
             .map(|()| 0)
             .unwrap_or_else(|e| e.to_errno())
     }
@@ -9997,6 +10025,22 @@ mod tests {
         assert_eq!(&*p.vfs.read_file("/", "/tmp/keep").unwrap(), b"intact");
         let fd = p.open_at_raw(dir, "./keep", 0, 0).unwrap();
         p.close_fd(fd).unwrap();
+    }
+
+    #[test]
+    fn renameat_rejects_invalid_prefix_on_either_side_without_mutation() {
+        let mut p = ProcessContext::new(10, CowVfs::new(1 << 20));
+        p.vfs.write_file("/tmp", "src", b"source").unwrap();
+        p.vfs.write_file("/tmp", "dst", b"target").unwrap();
+        let d = p.open_path("/tmp", O_DIRECTORY_FLAG).unwrap() as i64;
+        for (old, new, errno) in [("missing/../src", "dst", -2), ("src", "dst/../dst", -20)] {
+            assert_eq!(p.rename_at_raw(d, old, d, new, false), errno);
+            assert_eq!(&*p.vfs.read_file("/tmp", "src").unwrap(), b"source");
+            assert_eq!(&*p.vfs.read_file("/tmp", "dst").unwrap(), b"target");
+        }
+        p.vfs.symlink(b"src", "/tmp", "link").unwrap();
+        assert_eq!(p.rename_at_raw(d, "link", d, "moved", true), 0);
+        assert_eq!(&*p.vfs.readlink("/tmp", "moved").unwrap(), b"src");
     }
 
     #[test]
