@@ -199,3 +199,25 @@ fn admitted_rename_preserves_open_base_inode_until_last_close() {
     assert!(child.orphan_payload(&key).is_none());
     assert_eq!(child.usage().inodes, 2);
 }
+
+#[test]
+fn unlink_after_rename_keeps_the_displaced_bytes_until_last_close() {
+    let mut v = CowVfs::new(7);
+    v.write_file("/tmp", "src", b"new").unwrap();
+    v.write_file("/tmp", "dst", b"four").unwrap();
+    v.link("/tmp", "dst", "alias", false).unwrap();
+    let (key, held) = v.open_handle("/tmp/dst").unwrap();
+    v.rename("/tmp", "src", "dst", false).unwrap();
+    v.unlink("/tmp", "alias").unwrap();
+    assert_eq!(&*v.orphan_payload(&key).unwrap().0, b"four");
+    assert_eq!(
+        v.write_file("/tmp", "alias", b"x"),
+        Err(VfsError::QuotaExceeded)
+    );
+    assert!(v.open_handle("/tmp/alias").is_none());
+    drop(held);
+    v.write_file("/tmp", "alias", b"next").unwrap();
+    assert_ne!(v.open_handle("/tmp/alias").unwrap().0, key);
+    assert_eq!(&*v.read_file("/tmp", "dst").unwrap(), b"new");
+    assert_eq!(v.usage().bytes, 7);
+}
