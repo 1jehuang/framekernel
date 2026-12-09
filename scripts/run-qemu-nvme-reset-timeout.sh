@@ -176,7 +176,12 @@ replace('        pub(super) fn probe_partial_init(dev:', '''        pub(super) f
 p.write_text(s)
 PY
 unset CARGO_TARGET_DIR RK_TEST_PARTIAL_RESET_LOSS
-export CARGO_NET_OFFLINE=true IOMMU=1 RK_REQUIRE_IOMMU=1 QEMU_EXTRA_ARGS="-nic none"
+case "${1:-intel}" in
+    intel) mode=1; unit=VT-d ;;
+    amd) mode=amd; unit=AMD-Vi ;;
+    *) echo 'usage: run-qemu-nvme-reset-timeout.sh [intel|amd]' >&2; exit 2 ;;
+esac
+export CARGO_NET_OFFLINE=true IOMMU="$mode" RK_REQUIRE_IOMMU=1 QEMU_EXTRA_ARGS="-nic none"
 mkdir -p target
 # The probe exits before any rootfs access. No external rootfs download.
 tar -cf target/dyn-rootfs.tar --files-from /dev/null
@@ -200,4 +205,8 @@ assert s.count(a) == 1
 p.write_text(s.replace(a, 'scrub_before_exposure(issued, 1, |f| { write_frame(f, 0, &[0; 4095]).unwrap(); })\n}'))
 MUTANT
 rc=0; timeout 300 scripts/run-qemu.sh >target/mutant.log 2>&1 || rc=$?
-[[ $rc == 35 ]] && grep -aF 'retired DMA byte 4095 not scrubbed' target/mutant.log
+[[ $rc == 35 ]] || exit 1
+grep -aF 'retired DMA byte 4095 not scrubbed' target/mutant.log
+for log in target/{serial,partial-reset,mutant}.log; do
+    grep -aE "IOMMU: $unit unit 0 at .* translating" "$log"
+done
