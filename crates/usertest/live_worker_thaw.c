@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #define CHECK(x)                                                               \
@@ -128,6 +129,32 @@ int main(void) {
   CHECK(pid == worker);
   dprintf(1, "LIVE-REAP original=%d\n",
           worker); /* Reap the original before thaw can service RPC 2. */
+#ifdef PORTABLE_PROBE
+  /* Allocate after FREEZE so the export buffer is not part of the image. */
+  size_t cap = 256UL << 20;
+  void *buf = mmap(NULL, cap, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(buf != MAP_FAILED);
+  unsigned long ex[] = {(unsigned long)id, (unsigned long)buf, cap};
+  int n = ioctl(fd, 0x524b0008UL, ex);
+  if (n < 0) {
+    int err = errno;
+    dprintf(1, "PORTABLE-EXPORT errno=%d\n", err);
+    CHECK(err == EINVAL);
+  } else {
+    CHECK(n > 0 && (size_t)n <= cap);
+    unsigned long im[] = {(unsigned long)buf, (unsigned long)n};
+    dprintf(1, "PORTABLE-EXPORT sealed_bytes=%d\n", n);
+    int imported = ioctl(fd, 0x524b0009UL, im);
+    dprintf(1, "PORTABLE-IMPORT handle=%d errno=%d\n", imported,
+            imported < 0 ? errno : 0);
+    CHECK(imported > 0 && imported != id);
+    CHECK(ioctl(fd, 0x524b0004UL, (unsigned long)imported) == 0);
+  }
+  CHECK(ioctl(fd, 0x524b0004UL, (unsigned long)id) == 0);
+  puts("PORTABLE-PASS");
+  return 0;
+#endif
   int restored = ioctl(fd, 0x524b0002UL, (unsigned long)id);
   CHECK(restored > 0);
   CHECK(waitpid(restored, &status, 0) == restored && status == 0 &&

@@ -23,6 +23,7 @@ cflags=()
 net=(-nic none)
 case "${LIVE_TRANSPORT:-internal}" in
   internal) ;;
+  portable) cflags=(-DPORTABLE_PROBE) ;;
   footprint)
     [[ ${LIVE_SMP:-1} == 1 ]] || { echo 'footprint census requires exactly one vCPU' >&2; exit 2; }
     cflags=(-DFOOTPRINT_PROBE) ;;
@@ -40,7 +41,7 @@ case "${LIVE_TRANSPORT:-internal}" in
     ;;
   rebind) fixture=rebind_worker_thaw ;;
   external) fixture=external_worker_thaw ;;
-  *) echo 'LIVE_TRANSPORT must be internal, external, footprint, host or rebind' >&2; exit 2 ;;
+  *) echo 'LIVE_TRANSPORT must be internal, external, footprint, portable, host or rebind' >&2; exit 2 ;;
 esac
 cc "${cflags[@]}" -Wall -Wextra -Werror -O2 -static "crates/usertest/$fixture.c" -o "$D/root/bin/$program"
 sha256sum "$PEER_WORKER_BIN" "$D/root/bin/jcode" > "$D/worker.sha256"
@@ -52,7 +53,12 @@ if [[ -f /usr/share/edk2/x64/OVMF_CODE.4m.fd ]]; then
 else
   code=/usr/share/OVMF/OVMF_CODE_4M.fd; vars=/usr/share/OVMF/OVMF_VARS_4M.fd
 fi
-cp "$vars" "$D/vars.fd"
+if [[ ${LIVE_TRANSPORT:-internal} == portable ]]; then
+  python3 scripts/ovmf-set-var.py "$vars" "$D/vars.fd" RkSnapKey \
+    5a1d0c3e-7b2f-4e8a-9c61-2f4b8d0e7a13 3 "$(printf 'a5%.0s' {1..32})"
+else
+  cp "$vars" "$D/vars.fd"
+fi
 sha256sum "$D/esp/EFI/BOOT/BOOTX64.EFI" "$D/root.tar" "$code" "$vars" > "$D/inputs.sha256"
 rc=0
 scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp "${LIVE_SMP:-1}" -m "${PEER_RAM:-$ram}" "${net[@]}" -nographic -serial stdio -monitor none \
@@ -65,7 +71,10 @@ if [[ $program == snap_host_worker ]]; then
   python3 scripts/live-worker-host.py --check "$D/host.log" "$D/serial.log"
   cat "$D/host.log"
 fi
-if [[ ${LIVE_TRANSPORT:-internal} == footprint ]]; then
+if [[ ${LIVE_TRANSPORT:-internal} == portable ]]; then
+  grep -Fq 'snapshot host key: Firmware' "$D/serial.log"
+  grep -Fxq PORTABLE-PASS <(tr -d '\r' < "$D/serial.log")
+elif [[ ${LIVE_TRANSPORT:-internal} == footprint ]]; then
   python3 scripts/check-worker-footprint.py "$D/serial.log"
 elif [[ $fixture == rebind_worker_thaw ]]; then
   diff -u <(printf '%s\n' REBIND-REAP REBIND-REFUSED-PIPES-INTACT REBIND-PASS) <(tr -d '\r' < "$D/serial.log" | grep '^REBIND-')
