@@ -66,6 +66,14 @@ fn has_ustar_magic(hdr: &[u8]) -> bool {
     hdr.get(257..265) == Some(b"ustar\x0000".as_slice())
 }
 
+fn member_size(header: &[u8; 512]) -> Result<usize, &'static str> {
+    let size = parse_octal(&header[124..136])?;
+    if header[156] == b'5' && size != 0 {
+        return Err("tar directory has a payload");
+    }
+    Ok(size)
+}
+
 /// Join USTAR `prefix` and `name` into a canonical absolute VFS key,
 /// rejecting absolute and `..` components.
 fn join_path(prefix: &str, name: &str) -> Result<String, &'static str> {
@@ -87,12 +95,14 @@ pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
     let mut off = 0usize;
     let mut count = 0usize;
     while off + 512 <= tar.len() {
-        let hdr = &tar[off..off + 512];
+        let hdr: &[u8; 512] = tar[off..off + 512]
+            .try_into()
+            .map_err(|_| "truncated tar header")?;
         if hdr.iter().all(|&b| b == 0) {
             break;
         }
         let full = archive_path(hdr)?;
-        let size = parse_octal(&hdr[124..136])?;
+        let size = member_size(hdr)?;
         let typeflag = hdr[156];
         off += 512;
 
@@ -170,7 +180,7 @@ pub fn mount_tar_from_nvme(
         // Validate the complete member name and USTAR version before doing
         // any I/O or reserving scratch space for its advertised payload.
         let path = archive_path(&header)?;
-        let size = parse_octal(&header[124..136])?;
+        let size = member_size(&header)?;
         let sectors = size.checked_add(511).ok_or("tar size overflow")? / 512;
         let next = lba
             .checked_add(1)
@@ -282,7 +292,7 @@ impl LazyTarIndex {
                 break;
             }
             let full = archive_path(&hdr)?;
-            let size = parse_octal(&hdr[124..136])?;
+            let size = member_size(&hdr)?;
             let typeflag = hdr[156];
             let data_lba = lba + 1;
             let data_sectors = ((size as u64) + 511) / 512;
@@ -477,6 +487,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bytes, &[7; 513]);
+    }
+
+    #[test]
+    fn nonempty_directory_is_rejected_by_all_readers_at_its_header() {
+        let mut tar = build_ustar(&[("tmp/not-created", &[9; 513])]);
+        tar[156] = b'5';
+        let header_only = |lba, out: &mut [u8; 512]| {
+            assert_eq!(lba, 0);
+            out.copy_from_slice(&tar[..512]);
+            Ok(())
+        };
+        let mut vfs = CowVfs::new(4);
+        assert_eq!(
+            mount_tar(&mut vfs, &tar),
+            Err("tar directory has a payload")
+        );
+        assert_eq!(
+            mount_tar_from_nvme(header_only, 0, 4, &mut vfs),
+            Err("tar directory has a payload")
+        );
+        assert!(matches!(
+            LazyTarIndex::scan_nvme(header_only, 0, 4),
+            Err("tar directory has a payload")
+        ));
+        assert!(!vfs.is_dir("/tmp", "not-created"));
     }
 
     #[test]
