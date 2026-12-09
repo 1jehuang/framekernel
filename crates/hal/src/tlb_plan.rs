@@ -53,6 +53,14 @@ pub(crate) fn root_filter(enabled: bool, root: u64, kernel: u64) -> u64 {
     if enabled && root != kernel { root } else { 0 }
 }
 
+/// Before a kernel root is known, or for that root itself, include every online CPU.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (kernel != 0 && root != 0 && root != kernel)))]
+pub(crate) fn root_request_is_user_only(root: u64, kernel: u64) -> bool {
+    root != 0 && kernel != 0 && root != kernel
+}
+
 /// Local flush primitives available on this CPU.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

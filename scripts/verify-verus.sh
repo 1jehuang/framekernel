@@ -57,6 +57,7 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/tlb_plan.rs|crates/hal/src/tlb_plan.rs|    root != 0 && kernel != 0 && root != kernel|    root != 0 && kernel != 0|kernel-root flush excludes CPUs without tenant history"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|    !slot_owned && inflight == 0|    inflight == 0|ENA releases outstanding probe slot on inconsistent zero count"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|    !slot_owned && inflight == 0|    !slot_owned|ENA accepts undrained TX ring for probe reclamation"
   "crates/hal/verus/tlb_plan.rs|crates/hal/src/tlb_plan.rs|cr3 \& !0xfff == bootstrap|cr3 != kernel|bootstrap handoff displaces unrelated tenant root"

@@ -44,6 +44,7 @@ p.write_text(s.replace(a, '''        let live = mm::shared_frame_stats();
         map_4k_shm(test_vaddr, &owner, PageFlags::KERNEL_RW).unwrap();
         owner.release();
         use crate::percpu::PROBE;
+        crate::tlb::probe_user_history(false);
         PROBE.store(1, Ordering::Release);
         crate::percpu::send_resched_ipi(1);
         while PROBE.load(Ordering::Acquire) != 2 { core::hint::spin_loop(); }
@@ -57,6 +58,7 @@ p.write_text(s.replace(a, '''        let live = mm::shared_frame_stats();
         assert_ne!(other.addr(), held_addr);
         mm::dealloc_frame(other);
         PROBE.store(3, Ordering::Release);
+        crate::tlb::probe_user_history(true);
         assert!(crate::tlb::flush_all_cpus() && !crate::tlb::stale_possible());
         crate::kprintln!("remote AP read live frame; missed shootdown retained frame and charge; full flush recovered");
         crate::kprintln!("shared PTE retirement: covered frame reused, later frame retained and charged");
@@ -78,7 +80,13 @@ p = Path('crates/hal/src/tlb.rs'); s = p.read_text()
 a = '    let mut ok = shootdown(&mut generation, &mut a, va, SPINS);'
 assert s.count(a) == 1 and s.count('va, SPINS);') == 2
 p.write_text(s.replace('va, SPINS);', 'va, budget);').replace('    let mut ok = shootdown(', '''    let budget = if crate::percpu::PROBE.load(Ordering::Acquire) == 2 { 4096 } else { SPINS };
-    let mut ok = shootdown('''))
+    let mut ok = shootdown(''') + '''
+// CPU 1 is parked on the kernel root throughout the test. Temporarily
+// model a CPU that has never entered a tenant. Restore its boot-probe history.
+pub(crate) fn probe_user_history(restore: bool) {
+    assert_eq!(USER_CPU[1].swap(restore, Ordering::SeqCst), !restore);
+}
+''')
 PY
 unset CARGO_TARGET_DIR; export SMP=4 CARGO_NET_OFFLINE=true
 mkdir -p target; tar -cf target/dyn-rootfs.tar --files-from /dev/null

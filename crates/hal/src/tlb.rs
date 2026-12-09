@@ -549,7 +549,7 @@ pub fn flush_page_scoped(va: u64, user_only: bool) -> bool {
 /// As [`flush_page_scoped`] for a user-half `va` of `root`: only CPUs that
 /// may cache `root` (see [`rootset`]) are interrupted.
 pub fn flush_page_root(va: u64, root: u64) -> bool {
-    flush_page_targets(va, true, root, Kind::PageRoot)
+    flush_page_targets(va, root_request_user_only(root), root, Kind::PageRoot)
 }
 
 /// Every CPU that may cache `root` drops all its translations (a whole
@@ -557,7 +557,11 @@ pub fn flush_page_root(va: u64, root: u64) -> bool {
 pub fn flush_root_cpus(root: u64) -> bool {
     #[cfg(all(target_arch = "x86_64", any(target_os = "uefi", target_os = "none")))]
     hw::flush_all();
-    flush_page_targets(0, true, root, Kind::RootFull)
+    flush_page_targets(0, root_request_user_only(root), root, Kind::RootFull)
+}
+
+fn root_request_user_only(root: u64) -> bool {
+    crate::tlb_plan::root_request_is_user_only(root, kernel_root())
 }
 
 /// Shootdown kinds for the per-round cycle accounting ([`cycle_stats`]).
@@ -635,9 +639,13 @@ fn effective_root(root: u64, kernel: u64) -> u64 {
 
 fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
     let t0 = crate::rng::rdtsc();
-    // The kernel root is never noted in a root set, so scoping by it would
-    // skip every remote CPU: treat it (and 0) as "every user CPU".
-    let root = effective_root(root, KERNEL_ROOT.load(Ordering::SeqCst));
+    // A kernel-root request includes parked kernel-only CPUs. A user-only
+    // broadcast (root zero) still needs no per-root membership filter.
+    let root = if user_only {
+        effective_root(root, kernel_root())
+    } else {
+        0
+    };
     let me = self_index();
     // Liveness: a would-be initiator (possibly with interrupts off) keeps
     // answering the current holder's request while it waits for the lock, so
@@ -1069,8 +1077,9 @@ pub fn selftest() -> Result<usize, &'static str> {
     // ROOT_SCOPE off it must still be acknowledged (falls back to every
     // user CPU).
     let before = stats().0;
-    if !flush_root_cpus(0x000f_ffff_ffff_f000) || (ROOT_SCOPE && stats().0 != before) {
-        return Err("per-root shootdown targeted a CPU that never loaded the root");
+    let expected_remote = usize::from(n > 1 && (kernel_root() == 0 || !ROOT_SCOPE));
+    if !flush_root_cpus(0x000f_ffff_ffff_f000) || stats().0 != before + expected_remote as u64 {
+        return Err("per-root shootdown scope mismatch");
     }
     Ok(n.saturating_sub(1))
 }
