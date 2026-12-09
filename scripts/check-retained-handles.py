@@ -7,6 +7,8 @@ text = Path(sys.argv[1]).read_text(errors='replace').replace('\r', '')
 rows = []
 finished = False
 for line in text.splitlines():
+    if line.startswith('RETAIN-FAIL'):
+        sys.exit('retained handle fixture reported failure')
     if line == 'RETAIN-PASS':
         if finished:
             sys.exit('duplicate retained handle completion')
