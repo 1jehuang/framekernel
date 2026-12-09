@@ -44,6 +44,10 @@ This checks supplied numbers only. It cannot authenticate the collector, prove
 concurrency, or establish matched hardware, binaries, fixtures or image provenance.
 Existing boot workload timings are not substitutes for these RTT observations.
 
+### Checking cancellation samples
+
+Run `python3 scripts/check-worker-cancel.py samples.csv --planned 100` with the predeclared count. Columns: `sample,accepted_ns,reaped_ns,live_descendants,peer_result,status`. Assign zero-based sample IDs before dispatch. Use one monotonic clock for both timestamps. Report `reaped` only after group teardown and `matched` only after validating the overlapping peer's result. Preserve timeouts and errors as failed rows; they invalidate the run, even in the slowest one percent. The checker validates supplied samples, not their provenance, independence, process census or actual peer overlap. Replay its synthetic boundary tests with `python3 scripts/test-worker-cancel.py`.
+
 ## Release decision
 
 The thresholds are additional to, not substitutes for, every applicable row of `SERVERLESS-VERIFICATION-TODO.md`. Only the release owner may authorize progression from operator-only to trusted allowlist to mutually untrusted tenants. Keep same-candidate proof, QEMU, Nitro and independent review receipts together. Rehearse admission shutdown, drain, restore and microVM fallback before promotion.
