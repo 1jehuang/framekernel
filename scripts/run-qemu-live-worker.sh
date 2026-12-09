@@ -60,6 +60,9 @@ else
   cp "$vars" "$D/vars.fd"
 fi
 sha256sum "$D/esp/EFI/BOOT/BOOTX64.EFI" "$D/root.tar" "$code" "$vars" > "$D/inputs.sha256"
+# The guest's writable pflash can differ from its template before boot and
+# can change again during boot. Keep those identities distinct.
+(cd "$D" && sha256sum vars.fd > firmware-vars.before-boot.sha256)
 rc=0
 scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -smp "${LIVE_SMP:-1}" -m "${PEER_RAM:-$ram}" "${net[@]}" -nographic -serial stdio -monitor none \
   -drive if=pflash,format=raw,readonly=on,file="$code" -drive if=pflash,format=raw,file="$D/vars.fd" \
