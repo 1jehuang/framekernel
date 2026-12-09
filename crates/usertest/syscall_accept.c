@@ -1436,6 +1436,18 @@ static int append_visibility_accept(void) {
     CHECK(lseek(f, 3, SEEK_SET) == 3 && pwrite(f, "!", 1, 0) == 1);
     CHECK(lseek(f, 0, SEEK_CUR) == 3 && lseek(reader, 0, SEEK_END) == 513);
     CHECK(pread(reader, bytes, 1, 512) == 1 && bytes[0] == '!');
+    struct iovec pv[] = {{"p", 1}, {"V", 1}}, wv[] = {{"w", 1}, {"V", 1}};
+    CHECK(pwritev(f, pv, 2, 1) == 2 && lseek(f, 0, SEEK_CUR) == 3);
+    CHECK(writev(f, wv, 2) == 2 && lseek(f, 0, SEEK_CUR) == 517);
+
+    /* reader is O_RDWR without O_APPEND: append here is per call. */
+    struct iovec pos[] = {{"P", 1}, {"2", 1}}, cur[] = {{"C", 1}, {"2", 1}};
+    CHECK(lseek(reader, 7, SEEK_SET) == 7);
+    CHECK(syscall(SYS_pwritev2, reader, pos, 2, 1L, 0L, RWF_APPEND) == 2);
+    CHECK(lseek(reader, 0, SEEK_CUR) == 7);
+    CHECK(syscall(SYS_pwritev2, reader, cur, 2, -1L, 0L, RWF_APPEND) == 2);
+    CHECK(lseek(reader, 0, SEEK_CUR) == 521 && lseek(f, 0, SEEK_CUR) == 517);
+    CHECK(pread(reader, bytes, 10, 512) == 9 && !memcmp(bytes, "!pVwVP2C2", 9));
     CHECK(close(reader) == 0 && close(f) == 0 && close(gate[1]) == 0 && unlink(path) == 0);
     puts("append visibility: 128 distinct records and positional cursor preserved");
     return 0;
