@@ -27,6 +27,12 @@ class PcidReceipt(unittest.TestCase):
                     expected = (reused == 8 and 8 <= tries <= 64) or (tries == 64 and 1 <= reused <= 8)
                     self.assertEqual(passed(CAP + line), expected)
 
+    def test_cr3_low_bits_use_guest_encoding(self):
+        for field in (b'0', b'a', b'10', b'fff', b'1000', b'000', b'0a', b'-1'):
+            with self.subTest(field=field):
+                self.assertEqual(passed(CAP.replace(b'0x0)', b'0x' + field + b')') + RESULT),
+                                 field in (b'0', b'a', b'10', b'fff'))
+
 
 if __name__ == '__main__':
     unittest.main()
