@@ -8209,9 +8209,7 @@ fn handle_syscall_inner(mut args: SyscallArgs) -> SyscallAction {
             // restarts it after the handler under SA_RESTART).
             if (retry_read || args.nr == SYS_FUTEX) && proc.ready_signals() != 0 {
                 if args.nr == SYS_FUTEX {
-                    futex_shared::SHARED
-                        .lock()
-                        .cancel(proc.pid, proc.active_tid);
+                    tasks::cancel_shared_wait(proc.pid, proc.active_tid);
                 }
                 // A blocking send that already queued bytes returns that count.
                 if let Some(Some(FdEntry::Socket(f))) = proc.fds.get(args.a1 as usize) {

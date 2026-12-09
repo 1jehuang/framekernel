@@ -11,7 +11,6 @@
 //! waiters as woken, and the woken waiter's next retry returns 0.
 
 use alloc::vec::Vec;
-use hal::mm::SpinLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Waiter {
@@ -153,8 +152,6 @@ impl Table {
 
 /// `FUTEX_PRIVATE_FLAG`: the op is keyed by `(mm, address)`.
 pub(super) const FUTEX_PRIVATE_FLAG: u64 = 128;
-
-pub(super) static SHARED: SpinLock<Table> = SpinLock::new(Table::new());
 
 #[cfg(kani)]
 #[kani::proof]

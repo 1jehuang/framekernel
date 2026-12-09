@@ -40,6 +40,8 @@ struct RootLifetime {
     base: u64,
     draining: bool,
     ids: crate::pid_space::PidSpace,
+    /// Owned by the trusted root, never selected by a guest PID or address.
+    futexes: futex_shared::Table,
 }
 
 impl RootLifetime {
@@ -50,6 +52,7 @@ impl RootLifetime {
             base: 0,
             draining: false,
             ids: crate::pid_space::PidSpace::new(),
+            futexes: futex_shared::Table::new(),
         }
     }
     fn adopt(&mut self, pid: i64, domain: u8, base: u64) -> bool {
@@ -71,6 +74,7 @@ impl RootLifetime {
     fn finish_drain(&mut self, pid: i64) {
         assert!(self.draining && self.root == Some(pid));
         self.ids.reset();
+        self.futexes = futex_shared::Table::new();
         self.root = None;
         self.base = 0;
         self.root_domain = mm::DEFAULT_DOMAIN;
@@ -80,6 +84,10 @@ impl RootLifetime {
 
 pub(super) fn alloc_pid() -> Result<i64, i64> {
     SCHED.lock().life.ids.alloc().ok_or(-EAGAIN)
+}
+
+pub(super) fn cancel_shared_wait(pid: i64, tid: u64) {
+    SCHED.lock().life.futexes.cancel(pid, tid);
 }
 
 /// Per-process scheduling metadata embedded in `ProcessContext`.
@@ -1387,19 +1395,19 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
     let me = (proc.pid, proc.active_tid);
     let nonpriv = args.a2 & futex_shared::FUTEX_PRIVATE_FLAG == 0;
     let shared = nonpriv && proc.runnable.is_empty();
-    if shared && futex_shared::SHARED.lock().take_woken(me.0, me.1) {
+    if shared && SCHED.lock().life.futexes.take_woken(me.0, me.1) {
         proc.task.wait_deadline = None;
         return FutexWait::Act(SyscallAction::Return(0));
     }
     let mut cur = [0u8; 4];
     if let Err(e) = proc.copy_in(args.a1, &mut cur) {
         proc.task.wait_deadline = None;
-        futex_shared::SHARED.lock().cancel(me.0, me.1);
+        SCHED.lock().life.futexes.cancel(me.0, me.1);
         return FutexWait::Act(SyscallAction::Return(e));
     }
     if u32::from_le_bytes(cur) != args.a3 as u32 {
         proc.task.wait_deadline = None;
-        futex_shared::SHARED.lock().cancel(me.0, me.1);
+        SCHED.lock().life.futexes.cancel(me.0, me.1);
         return FutexWait::Act(SyscallAction::Return(-EAGAIN));
     }
     let lag = proc.mono_lag;
@@ -1422,11 +1430,9 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
         // FUTEX_WAKE after the word changed always finds this waiter
         // (modelcheck kernel_futex proves the check-then-arm order loses it).
         if let Some(k) = nonpriv.then(|| proc.futex_shared_key(args.a1)).flatten() {
-            futex_shared::SHARED
-                .lock()
-                .arm_parked(me.0, me.1, k, args.a1);
+            SCHED.lock().life.futexes.arm_parked(me.0, me.1, k, args.a1);
             if futex_word_changed(proc, args.a1, args.a3) {
-                let woken = futex_shared::SHARED.lock().cancel_or_woken(me.0, me.1);
+                let woken = SCHED.lock().life.futexes.cancel_or_woken(me.0, me.1);
                 return FutexWait::Act(SyscallAction::Return(if woken { 0 } else { -EAGAIN }));
             }
         }
@@ -1464,12 +1470,12 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
         None
     };
     if let Some(k) = key {
-        futex_shared::SHARED.lock().arm(me.0, me.1, k);
+        SCHED.lock().life.futexes.arm(me.0, me.1, k);
         // Re-check after enqueueing (Linux order). A wake that ran before
         // arm() left no mark; the word change it published is seen here.
         if futex_word_changed(proc, args.a1, args.a3) {
             proc.task.wait_deadline = None;
-            let woken = futex_shared::SHARED.lock().cancel_or_woken(me.0, me.1);
+            let woken = SCHED.lock().life.futexes.cancel_or_woken(me.0, me.1);
             return FutexWait::Act(SyscallAction::Return(if woken { 0 } else { -EAGAIN }));
         }
     }
@@ -1491,7 +1497,7 @@ pub(super) fn futex_wait(proc: &mut ProcessContext, args: &SyscallArgs) -> Futex
     };
     if now >= d {
         proc.task.wait_deadline = None;
-        futex_shared::SHARED.lock().cancel(me.0, me.1);
+        SCHED.lock().life.futexes.cancel(me.0, me.1);
         return FutexWait::Act(SyscallAction::Return(-ETIMEDOUT));
     }
     FutexWait::Block(d)
@@ -1797,6 +1803,7 @@ pub(super) fn exec_replace(
     let mut s = SCHED.lock();
     ensure_session(&mut old, &mut s);
     release_vfork(&mut s, &mut old);
+    s.life.futexes.purge(old.pid);
     // A CLONE_VM sharer gets a fresh mm on exec; the old one stays for the rest.
     mm_put(&mut s.mm_share, &mut old.task);
     // execve kills the other threads (de_thread): leased ones leave the
@@ -1873,32 +1880,32 @@ fn teardown_space(s: &mut Sched, pid: i64, task: &mut TaskMeta, resume_pml4: u64
 /// single-threaded waiters are marked woken and I/O waiters are kicked so
 /// they re-check now instead of at the next task switch.
 pub(super) fn futex_wake_shared(key: u64, max: usize, waker: i64) -> usize {
-    let mut g = SCHED.lock();
-    let s = &mut *g;
-    let n = futex_shared::SHARED
-        .lock()
-        .wake(key, max, waker, |pid, tid, uaddr| {
-            let Some(p) = s.parked.get_mut(&pid) else {
-                // Current on another CPU: its own CPU unparks the thread
-                // at its next syscall return or park.
-                if !s.running.iter().flatten().any(|e| e.0 == pid) {
-                    return false;
-                }
-                s.mail.post_unpark(pid, tid, uaddr);
-                return true;
-            };
-            let parked = &mut p.proc.futex_parked;
-            let Some(i) = parked.iter().position(|e| e.2.tid == tid && e.0 == uaddr) else {
+    wake_in_root(&mut SCHED.lock(), key, max, waker)
+}
+
+fn wake_in_root(s: &mut Sched, key: u64, max: usize, waker: i64) -> usize {
+    let n = s.life.futexes.wake(key, max, waker, |pid, tid, uaddr| {
+        let Some(p) = s.parked.get_mut(&pid) else {
+            // Current on another CPU: its own CPU unparks the thread
+            // at its next syscall return or park.
+            if !s.running.iter().flatten().any(|e| e.0 == pid) {
                 return false;
-            };
-            let (_, _, t) = parked.remove(i);
-            p.proc.runnable.push_back(t);
-            if s.rq.is_blocked((pid, 0)) {
-                // `enqueue` unblocks; `remove` would drop the root's BSP pin.
-                s.rq.enqueue((pid, 0));
             }
-            true
-        });
+            s.mail.post_unpark(pid, tid, uaddr);
+            return true;
+        };
+        let parked = &mut p.proc.futex_parked;
+        let Some(i) = parked.iter().position(|e| e.2.tid == tid && e.0 == uaddr) else {
+            return false;
+        };
+        let (_, _, t) = parked.remove(i);
+        p.proc.runnable.push_back(t);
+        if s.rq.is_blocked((pid, 0)) {
+            // `enqueue` unblocks; `remove` would drop the root's BSP pin.
+            s.rq.enqueue((pid, 0));
+        }
+        true
+    });
     if n > 0 {
         s.rq.wake(IO);
         // A woken waiter may only run on a CPU halted in tickless idle (no
@@ -1941,6 +1948,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     if s.life.root.is_none() {
         // A session that never forked: only the root's own threads can be
         // charged. Audit and release them like a full teardown.
+        s.life.futexes.purge(cur.pid);
         pids_teardown(&mut s, extra_threads(cur));
         return SyscallAction::Exit(status);
     }
@@ -1964,7 +1972,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     cur.close_all_fds();
     release_vfork(&mut s, cur);
     let pid = cur.pid;
-    futex_shared::SHARED.lock().purge(pid);
+    s.life.futexes.purge(pid);
     if s.life.begin_drain(pid) {
         // Let every AP retire its task and go idle before tearing down.
         // Linux SIGKILLs every survivor when a pid namespace's init exits
@@ -2002,7 +2010,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         pids_teardown(&mut s, expected);
         let parked = core::mem::take(&mut s.parked);
         for (_, mut p) in parked {
-            futex_shared::SHARED.lock().purge(p.proc.pid);
+            s.life.futexes.purge(p.proc.pid);
             p.proc.close_all_fds();
             paging::switch_pml4(p.proc.task.pml4);
             // Resume on `base`: `destroy_user_pml4` refuses the active root,
@@ -2366,7 +2374,7 @@ fn notify_child_exit(s: &mut Sched, parent: i64) {
 /// `killer`: the caller's `(pid, ns, no_child_wait)`, which is not parked.
 fn kill_parked(s: &mut Sched, pid: i64, sig: u64, killer: Option<(i64, u64, bool)>) {
     let mut p = s.parked.remove(&pid).expect("checked");
-    futex_shared::SHARED.lock().purge(pid);
+    s.life.futexes.purge(pid);
     s.pids.threads_gone(extra_threads(&p.proc));
     ns_put(s, p.proc.task.ns);
     p.proc.close_all_fds();
@@ -2493,6 +2501,23 @@ mod reseed_tests {
             mail: crate::sigmail::SigMail::new(),
             mm_share: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn shared_futex_wake_stays_in_owning_root() {
+        let (mut a, mut b) = (empty_sched(), empty_sched());
+        // Collide on all guest keys and even the charge domain.
+        for s in [&mut a, &mut b] {
+            assert!(s.life.adopt(1, 7, 0x1000));
+            s.life.futexes.arm(10, 11, 0x5004);
+        }
+        assert_eq!(wake_in_root(&mut a, 0x5004, 2, 1), 1);
+        assert!(a.life.futexes.take_woken(10, 11));
+        assert!(!b.life.futexes.take_woken(10, 11));
+        assert!(a.life.begin_drain(1));
+        a.finish_root_drain(1);
+        assert_eq!(wake_in_root(&mut b, 0x5004, 1, 1), 1);
+        assert!(b.life.futexes.take_woken(10, 11));
     }
 
     #[test]

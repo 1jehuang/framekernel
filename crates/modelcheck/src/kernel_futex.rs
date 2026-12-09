@@ -10,7 +10,9 @@ pub mod futex_shared;
 
 #[cfg(test)]
 mod tests {
-    use super::futex_shared::SHARED;
+    use super::futex_shared::Table;
+    use hal::mm::SpinLock;
+    static SHARED: SpinLock<Table> = SpinLock::new(Table::new());
     use shuttle::sync::Arc;
     use shuttle::sync::atomic::{AtomicU32, Ordering};
     // `unparked` is written inside the real (non-shuttle) SHARED lock, so it
