@@ -11,6 +11,12 @@ receipt = (ROOT / 'docs/evidence/worker-quota-peer-qemu.txt').read_text()
 
 
 class Receipts(unittest.TestCase):
+    def test_even_sample_p50_is_an_observed_latency(self):
+        text = re.sub(r'(PEER-RPC worker=\d+ id=(\d+) ok=1 ns=)\d+',
+                      lambda m: m[1] + str(int(m[2]) * 100), receipt)
+        for phase in report['observations'](text).values():
+            self.assertEqual(phase, (1600, 3200, 3200))
+
     def test_retained_tail_comparisons(self):
         for suffix, order, want in [('', 'isolated-first', False),
                                     ('-isolated-first', 'isolated-first', True),

@@ -1,6 +1,5 @@
 """Validate ordered local guest worker RPC receipts, not a release SLO."""
 import re
-import statistics
 import sys
 from pathlib import Path
 
@@ -41,8 +40,8 @@ def observations(text, planned=32, order='isolated-first'):
             if owner in (child, worker) or not owner or limit != free * 4096:
                 raise ValueError('missing independent workspace quota')
             need(f'PEER-LIMIT edge=1 pid={owner} bytes={limit} free_blocks=0 denied=ENOSPC')
-        p99 = sorted(times)[(99 * planned + 99) // 100 - 1]
-        results[phase] = (statistics.median(times), p99, max(times))
+        times.sort()
+        results[phase] = (times[(planned - 1) // 2], times[(99 * planned + 99) // 100 - 1], times[-1])
     if free_blocks[0] != free_blocks[1]:
         raise ValueError('unmatched workspace capacities')
     need('PEER-PASS')
@@ -52,8 +51,8 @@ def observations(text, planned=32, order='isolated-first'):
 
 
 def summaries(results, planned):
-    return [f'{phase}: calls={planned} median_ns={median:g} p99_ns={p99} max_ns={maximum}'
-            for phase, (median, p99, maximum) in results.items()]
+    return [f'{phase}: calls={planned} p50_ns={p50} p99_ns={p99} max_ns={maximum}'
+            for phase, (p50, p99, maximum) in results.items()]
 
 
 def summarize(text, planned=32, order='isolated-first'):
