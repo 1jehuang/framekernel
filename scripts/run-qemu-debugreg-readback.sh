@@ -22,6 +22,12 @@ for n in range(4):
     read = f'let v: u64; unsafe {{ core::arch::asm!("mov {{}}, dr{n}", out(reg) v); }}'
     before += [read, f'assert_eq!(v, {0x1000 + n*8});']
     after += [read, f'assert_eq!(v, 0, "DR{n} not cleared");']
+read_status = 'let status: u64; unsafe { core::arch::asm!("mov {}, dr6", out(reg) status); }'
+# B0..B3 report prior hits; setting these status bits does not arm DR7.
+# Ignore reserved and feature-dependent DR6 bits in both observations.
+before += ['unsafe { core::arch::asm!("mov dr6, {}", in(reg) (DR6_RESET | 15)); }',
+           read_status, 'assert_eq!(status & 15, 15, "DR6 seed not observed");']
+after += [read_status, 'assert_eq!(status & 15, 0, "DR6 hit status not cleared");']
 p.write_text(s.replace(needle, '\n'.join(before + [needle] + after + [
     'assert_eq!(dr7, DR7_RESET);',
     'if bsp { crate::kprintln!("debug address readback: four dirty slots cleared"); }'])))
@@ -29,7 +35,13 @@ PY
 export CARGO_NET_OFFLINE=true
 timeout 240 scripts/run-qemu.sh >target/positive.log 2>&1 || { tail -30 target/positive.log; exit 1; }
 grep -aF 'debug address readback: four dirty slots cleared' target/positive.log
+cp crates/hal/src/debugreg.rs target/instrumented-debugreg.rs
 sed -i '/^ *"mov dr3, {z}",$/d' crates/hal/src/debugreg.rs
 rc=0; timeout 240 scripts/run-qemu.sh >target/negative.log 2>&1 || rc=$?
 [[ $rc == 35 ]]
 grep -aF 'assertion `left == right` failed: DR3 not cleared' target/negative.log
+# Keep the asm operand in use while dropping the DR6 write only.
+sed 's/"mov dr6, {dr6}"/"\/* {dr6} *\/"/' target/instrumented-debugreg.rs >crates/hal/src/debugreg.rs
+rc=0; timeout 240 scripts/run-qemu.sh >target/negative-dr6.log 2>&1 || rc=$?
+[[ $rc == 35 ]]
+grep -aF 'assertion `left == right` failed: DR6 hit status not cleared' target/negative-dr6.log
