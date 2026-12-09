@@ -278,10 +278,8 @@ fn thread_rec_len(v2: bool) -> usize {
     THREAD_WORDS * 8 + reg_words(v2) * 8 + FxState::sigframe_size()
 }
 
-/// Sibling threads (runnable, then parked in `FUTEX_WAIT`). Deadlines are
-/// stored relative to the frozen clock so they survive a clock change.
-fn threads_blob(p: &ProcessContext, frozen: u64) -> Result<Vec<u8>, i64> {
-    let rel = |d: Option<u64>| match d {
+fn encode_wait(d: Option<u64>, frozen: u64) -> Result<u64, i64> {
+    match d {
         None => Ok(NO_DEADLINE),
         Some(t) => {
             let remaining = t.saturating_sub(frozen);
@@ -289,7 +287,33 @@ fn threads_blob(p: &ProcessContext, frozen: u64) -> Result<Vec<u8>, i64> {
                 .then_some(remaining)
                 .ok_or(-EOVERFLOW)
         }
-    };
+    }
+}
+
+fn decode_wait(r: u64, now: u64) -> Option<u64> {
+    (r != NO_DEADLINE).then(|| now.saturating_add(r))
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn prove_portable_wait_matches_live_thaw() {
+    let deadline: Option<u64> = kani::any();
+    let frozen = kani::any();
+    let now = kani::any();
+    let wire = encode_wait(deadline, frozen);
+    if deadline == Some(u64::MAX) && frozen == 0 {
+        assert_eq!(wire, Err(-EOVERFLOW));
+    } else {
+        assert_eq!(
+            decode_wait(wire.unwrap(), now),
+            crate::clock::rebase_wait_deadline(deadline, frozen, now)
+        );
+    }
+}
+
+/// Sibling threads (runnable, then parked in `FUTEX_WAIT`). Deadlines are
+/// stored relative to the frozen clock so they survive a clock change.
+fn threads_blob(p: &ProcessContext, frozen: u64) -> Result<Vec<u8>, i64> {
     let mut b = words(&[p.active_tid]);
     let all = p
         .runnable
@@ -301,8 +325,8 @@ fn threads_blob(p: &ProcessContext, frozen: u64) -> Result<Vec<u8>, i64> {
             t.tid,
             kind,
             uaddr,
-            rel(park)?,
-            rel(t.wait_deadline)?,
+            encode_wait(park, frozen)?,
+            encode_wait(t.wait_deadline, frozen)?,
             t.sig_blocked,
             t.sig_pending,
             t.child_tidptr,
@@ -326,7 +350,6 @@ fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64, v2: bool) -> Op
     if active == 0 || active > i32::MAX as u64 {
         return None;
     }
-    let abs = |r: u64| (r != NO_DEADLINE).then(|| mono_ns.saturating_add(r));
     let user = |a: u64| a <= hal::uaccess::USER_MAX;
     let mut table = crate::thread::ThreadTable::new(p.vpid as u64);
     if active != p.vpid as u64 {
@@ -347,7 +370,7 @@ fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64, v2: bool) -> Op
         let regs = regs_from_blob(&rec[THREAD_WORDS * 8..], v2)?;
         let t = SavedThread {
             tid,
-            wait_deadline: abs(w(4)),
+            wait_deadline: decode_wait(w(4), mono_ns),
             sig_blocked: w(5) & !((1 << (9 - 1)) | (1 << (19 - 1))),
             sig_pending: w(6),
             regs,
@@ -358,7 +381,7 @@ fn apply_threads(p: &mut ProcessContext, b: &[u8], mono_ns: u64, v2: bool) -> Op
         match kind {
             0 if uaddr == 0 && w(3) == NO_DEADLINE => p.runnable.push_back(t),
             1 if uaddr % 4 == 0 && uaddr != 0 && user(uaddr) => {
-                p.futex_parked.push((uaddr, abs(w(3)), t))
+                p.futex_parked.push((uaddr, decode_wait(w(3), mono_ns), t))
             }
             _ => return None,
         }
