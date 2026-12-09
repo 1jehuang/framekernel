@@ -53,3 +53,19 @@ encoding. The portable format has no epoll object or interest-list record.
 Dropping the descriptor or restoring it empty would not preserve semantics.
 No production change was made. The run does not establish whether later
 objects would also be rejected, and it did not produce an importable image.
+
+### Quiescent eventfd subset (`ede2250`)
+
+The unchanged pinned-worker fixture reached RPC, freeze and reap on local KVM,
+then export returned `EINVAL`. No sealed bytes were returned and import was not
+attempted. The strict host checker exited 1, as intended. Serial SHA-256:
+`c1a2c529aa891a0a534cb338bb5568cc32dde42eaf0e0e9d9cf812d62b345fb9`.
+EFI SHA-256: `25a59eed6aecc4ff9944d1771a1fa485ff6436db64fadcd8f301fec80bcb1c50`.
+An initial run stalled before the kernel banner; these results are from the
+retry with the same EFI and worker.
+
+A private diagnostic EFI (`a930b39788dcc9956d6e7720139920514b139c97e636da76a88567643c87e2b7`)
+reported an eventfd registration with mask `0x80002001`, a nonzero counter,
+nonzero retained edge history and matching target identity immediately before
+refusal. The fixture therefore lies outside the quiescent subset even if the
+mask were widened. Neither pending state nor registrations were dropped.
