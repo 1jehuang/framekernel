@@ -228,25 +228,68 @@ pub(crate) fn check_exit_workspace_ownership() -> Result<(), &'static str> {
     zero_limits::either_zero_limit_denies_root_admission();
     let mut table = ProcessTable::new(2);
     let mut workspace = CowVfs::new(65536);
-    workspace.write_file("/workspace", "shared", b"parent data").map_err(|_| "seed shared")?;
-    let parent = table.spawn_root(TenantId(1), workspace, SandboxRng::from_hardware()).map_err(|_| "spawn parent")?;
+    workspace
+        .write_file("/workspace", "shared", b"parent data")
+        .map_err(|_| "seed shared")?;
+    let parent = table
+        .spawn_root(TenantId(1), workspace, SandboxRng::from_hardware())
+        .map_err(|_| "spawn parent")?;
     let child = table.fork_process(parent).map_err(|_| "fork child")?;
-    let (private, shared) = {
-        let (vfs, _) = table.get_mut(child).and_then(|p| p.live.as_mut()).ok_or("child not live")?;
-        vfs.write_file("/workspace", "private", b"child data").map_err(|_| "seed private")?;
-        let private = vfs.read_file("/workspace", "private").map_err(|_| "read private")?;
-        let shared = vfs.read_file("/workspace", "shared").map_err(|_| "read shared")?;
-        (Arc::downgrade(&private), Arc::downgrade(&shared))
+    let (private, shared, private_page, shared_page) = {
+        let (vfs, _) = table
+            .get_mut(child)
+            .and_then(|p| p.live.as_mut())
+            .ok_or("child not live")?;
+        vfs.write_file("/workspace", "private", b"child data")
+            .map_err(|_| "seed private")?;
+        let private = vfs
+            .read_file("/workspace", "private")
+            .map_err(|_| "read private")?;
+        let shared = vfs
+            .read_file("/workspace", "shared")
+            .map_err(|_| "read shared")?;
+        (
+            Arc::downgrade(&private),
+            Arc::downgrade(&shared),
+            private
+                .exit_selftest_page()
+                .ok_or("expected one private page")?,
+            shared
+                .exit_selftest_page()
+                .ok_or("expected one shared page")?,
+        )
     };
-    if private.upgrade().is_none() { return Err("private file not held before exit"); }
+    if private.upgrade().is_none() {
+        return Err("private file not held before exit");
+    }
+    if private_page.upgrade().is_none() || private_page.ptr_eq(&shared_page) {
+        return Err("private backing page missing or shared before exit");
+    }
     table.exit_process(child, 17).map_err(|_| "exit child")?;
-    if private.upgrade().is_some() { return Err("private file still held before reap"); }
-    let (vfs, _) = table.get(parent).and_then(|p| p.live.as_ref()).ok_or("parent not live")?;
-    let file = vfs.read_file("/workspace", "shared").map_err(|_| "parent read")?;
-    if !Arc::ptr_eq(&file, &shared.upgrade().ok_or("shared file lost")?) || file.as_ref() != b"parent data" {
+    if private.upgrade().is_some() {
+        return Err("private file still held before reap");
+    }
+    if private_page.upgrade().is_some() {
+        return Err("private backing page still held before reap");
+    }
+    let (vfs, _) = table
+        .get(parent)
+        .and_then(|p| p.live.as_ref())
+        .ok_or("parent not live")?;
+    let file = vfs
+        .read_file("/workspace", "shared")
+        .map_err(|_| "parent read")?;
+    if !Arc::ptr_eq(&file, &shared.upgrade().ok_or("shared file lost")?)
+        || file.as_ref() != b"parent data"
+    {
         return Err("parent shared file changed");
     }
-    if table.wait4(parent, child as i64) != Ok((child, 17)) { return Err("exit status lost"); }
+    if !shared_page.ptr_eq(&file.exit_selftest_page().ok_or("missing parent page")?) {
+        return Err("parent shared backing page changed before reap");
+    }
+    if table.wait4(parent, child as i64) != Ok((child, 17)) {
+        return Err("exit status lost");
+    }
     Ok(())
 }
 

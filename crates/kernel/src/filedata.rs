@@ -122,6 +122,14 @@ impl FileData {
         }
     }
 
+    /// Non-owning witness for the one-page exit/reap boot fixtures.
+    pub(crate) fn exit_selftest_page(&self) -> Option<alloc::sync::Weak<PageBuf>> {
+        let [page] = self.pages.as_slice() else {
+            return None;
+        };
+        Some(Arc::downgrade(page))
+    }
+
     /// Copy `bytes` into fresh frames. `None` when physical memory runs out.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut f = Self::new();
