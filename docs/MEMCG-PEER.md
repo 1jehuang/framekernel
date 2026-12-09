@@ -40,3 +40,20 @@ removes carriage returns. Full serial SHA-256 before filtering:
 `59703570dfb9b44c75bff7031ccd94cfca50532aff0cfb90d515a39438ff5485`.
 This is not a new boot or a signed attestation. The pre-OOM witness is
 kernel-side; the independent userspace readback occurs after reap.
+
+### Session IDs do not imply fresh quota
+
+`percpu::begin_session` issues a new tenant ID. `tasks::ensure_session`
+passes the launch CPU's `mm::current_domain()` to `RootLifetime::adopt`;
+that method records the domain without checking its frame balance.
+`RootLifetime::finish_drain` resets the scheduler's `root_domain` field to
+`DEFAULT_DOMAIN`, not the HAL frame ledger. A caller reusing a domain must
+therefore not infer fresh quota from a new tenant ID or a completed drain.
+
+In an instrumented two-vCPU run with explicit domain reuse, domain 1 held
+48 of 16,384 frames before session 5 and 234 before successor session 6.
+Session 6 and then independent session 7 (domain 2) each validated 1,024
+pages. In a separate attribution run, releasing only the 186 new read-only
+cache entries after mapping references reached zero returned domain 1 to
+48 frames. This was test-only eviction, not automatic production cleanup.
+These runs do not establish a deployment policy for assigning domain IDs.
