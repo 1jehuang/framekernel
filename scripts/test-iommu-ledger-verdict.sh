@@ -20,6 +20,10 @@ check() {
 good='[verdict] dma_ledger=64/4096'
 check 0 "$good" '64/4096'
 check 0 '[verdict] dma_ledger=0/1' '0/1'
+check 0 '[verdict] dma_ledger=0/18446744073709551615' '0/18446744073709551615'
+for n in 0/18446744073709551616 18446744073709551616/1 0/100000000000000000000; do
+  check 1 "[verdict] dma_ledger=$n" 'malformed DMA ledger'
+done
 for n in 65/4096 2/1; do check 1 "[verdict] dma_ledger=$n" 'excessive retained grants'; done
 for n in 0/0 01/4096 3/64junk; do check 1 "[verdict] dma_ledger=$n" 'malformed DMA ledger'; done
 for rows in '' "$good dma_ledger=1/4096" "$good"$'\n'"$good"; do check 1 "$rows" 'expected one verdict'; done
