@@ -269,6 +269,9 @@ mod imp {
         // context switch on that AP raises #UD. Idempotent with the later
         // call from `syscall::init`.
         crate::xstate::init_cpu(true);
+        // APs apply the BSP's SMEP/SMAP decision before reporting online.
+        // Do not depend on the later paging selftest or lazy syscall init.
+        crate::uaccess::init_access_protection(true);
         crate::percpu::init_cpu(0, true);
         // Kernel GS invariant on the BSP before any AP can send it an NMI.
         crate::syscall::x86_64::install_entry_cpu();
