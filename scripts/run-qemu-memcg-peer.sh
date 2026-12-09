@@ -56,14 +56,7 @@ need() { grep -aq "$2" "$RUN/boot$1.log" || { echo "boot $1: missing '$2'" >&2; 
 boot 1 quota
 need 1 'tenant memory quota: Firmware(16384)'; need 1 'memcg launch quota: 16384 frames'
 # Reject duplicates, missing requests and post-reap progress presented as overlap.
-awk '
-  /\[memcg-pressure\] request=/ {
-    n++; if (oom || index($0, "request=" n " cpu=1 ") == 0) bad=1
-  }
-  /\[memcg\] memory.max reached: OOM kill/ { if (n != 3 || oom++) bad=1 }
-  /MEMCG-LAUNCH-KILLED/ { if (oom != 1) bad=1; killed=1 }
-  END { exit !(n == 3 && oom == 1 && killed && !bad) }
-' "$RUN/boot1.log" || { echo "missing or out-of-order pressure evidence" >&2; exit 1; }
+python3 scripts/check-memcg-pressure.py "$RUN/boot1.log"
 need 1 'MEMCG-LAUNCH-KILLED'
 need 1 'MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact'
 need 1 'MEMCG-PEER-READBACK 1024 pages'
