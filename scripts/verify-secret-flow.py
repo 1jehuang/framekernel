@@ -101,6 +101,8 @@ def check(files):
         r"host\.fill\(0\);",
         r"core::hint::black_box\(&host\);",
     )
+    if not re.search(r"\s*".join(allowed), body):
+        errs.append("image_io: expected raw host key derivation immediately followed by observed wipe")
     for u in [l.strip() for l in body.split("\n") if re.search(r"\bhost\b", l)]:
         if not any(re.fullmatch(a, u) for a in allowed):
             errs.append(f"image_io: raw host key used as `{u}`")
@@ -146,6 +148,8 @@ def check(files):
 
 
 MUTANTS = [
+    (IMAGE_IO, "            host.fill(0);", "", "raw host key wipe omitted"),
+    (IMAGE_IO, "            core::hint::black_box(&host);", "", "raw host key wipe observation omitted"),
     (SEAL_RS, "mac(key, parts).finalize()", "{ let m = mac(key, parts); let _copy = key; m }.finalize()",
      "key copied immediately after the legitimate MAC call"),
     (IMAGE_IO, "fn seal_key() ->", "pub fn seal_key() ->", "seal_key exported"),
