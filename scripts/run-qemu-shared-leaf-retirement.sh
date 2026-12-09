@@ -20,7 +20,19 @@ p.write_text(s.replace(a, '''        let neighbor_va = test_vaddr + PAGE_SIZE;
         let neighbor_addr = neighbor.addr();
         neighbor.write_page(0, &[0x94; 4096]).unwrap();
         map_4k_shm(neighbor_va, &neighbor, PageFlags::KERNEL_RW).unwrap();
+        let alias_va = neighbor_va + PAGE_SIZE;
+        assert!(translate(alias_va).is_none());
+        map_4k_shm(alias_va, &neighbor, PageFlags::KERNEL_RW).unwrap();
         neighbor.release();
+        let alias_before = (mm::shared_frame_stats(), mm::domain_stats(mm::current_domain()));
+        let alias = unmap_4k_stale(alias_va).unwrap();
+        let alias_ack = flush_stale(alias.root());
+        assert!(alias_ack.acked());
+        let _ = retire_stale(alias, &alias_ack);
+        assert!(translate(alias_va).is_none());
+        assert_eq!(translate(neighbor_va), Some(neighbor_addr));
+        assert_eq!((mm::shared_frame_stats(), mm::domain_stats(mm::current_domain())), alias_before);
+        crate::kprintln!("shared PTE alias: retiring one of two mappings preserved backing frame and charge");
         let live = mm::shared_frame_stats();
         let charge = mm::domain_stats(mm::current_domain()).0;
         let make_leaf = || {
@@ -148,6 +160,7 @@ grep -aF 'shared PTE retirement: all 4096 seeded bytes cleared on same-frame reu
 grep -aF 'shared PTE retirement: newer ACK for different root retained frame and charge' target/serial.log
 grep -aF 'shared PTE timeout: software walk absent before and after global flush' target/serial.log
 grep -aF 'shared PTE timeout: retained frame still charged and not reissued after global flush' target/serial.log
+grep -aF 'shared PTE alias: retiring one of two mappings preserved backing frame and charge' target/serial.log
 grep -aF 'shared PTE retirement: adjacent mapping preserved all 4096 bytes until its own retirement' target/serial.log
 grep -aF 'remote AP read live frame; missed shootdown retained frame and charge; full flush recovered' target/serial.log
 grep -aF 'shared PTE retirement: covered frame reused, later frame retained and charged' target/serial.log
