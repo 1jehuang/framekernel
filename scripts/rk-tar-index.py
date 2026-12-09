@@ -33,33 +33,37 @@ def norm(name):
 
 
 def main(path):
+    with open(path, "rb") as src:
+        index_source(path, src)
+
+
+def index_source(path, src):
     skip = 0
     # Sector offsets below address the raw file, not a decompressed stream.
-    with tarfile.open(path, mode="r:", format=tarfile.USTAR_FORMAT) as tf:
+    with tarfile.open(fileobj=src, mode="r:", format=tarfile.USTAR_FORMAT) as tf:
         members = tf.getmembers()
     if members and members[0].name == NAME:
         # Re-index: drop the previous index member.
         m = members.pop(0)
         skip = m.offset_data + ((m.size + 511) // 512) * 512
     ents = []
-    with open(path, "rb") as f:
-        for m in members:
-            p = norm(m.name)
-            if not p:
-                continue
-            if m.isdir():
-                ents.append((1, m.mode & 0o7777, p, 0, 0, b"\0" * 32))
-            elif m.isreg():
-                f.seek(m.offset_data)
-                h = hashlib.sha256()
-                left = m.size
-                while left:
-                    b = f.read(min(left, 1 << 20))
-                    if not b:
-                        sys.exit(f"{path}: truncated member {m.name}")
-                    h.update(b)
-                    left -= len(b)
-                ents.append((0, m.mode & 0o7777, p, m.size, m.offset_data - skip, h.digest()))
+    for m in members:
+        p = norm(m.name)
+        if not p:
+            continue
+        if m.isdir():
+            ents.append((1, m.mode & 0o7777, p, 0, 0, b"\0" * 32))
+        elif m.isreg():
+            src.seek(m.offset_data)
+            h = hashlib.sha256()
+            left = m.size
+            while left:
+                b = src.read(min(left, 1 << 20))
+                if not b:
+                    sys.exit(f"{path}: truncated member {m.name}")
+                h.update(b)
+                left -= len(b)
+            ents.append((0, m.mode & 0o7777, p, m.size, m.offset_data - skip, h.digest()))
 
     def blob(base_sectors):
         body = bytearray(24)
@@ -83,7 +87,7 @@ def main(path):
     assert len(hdr) == 512
     tmp = None
     try:
-        with open(path, "rb") as src, tempfile.NamedTemporaryFile(
+        with tempfile.NamedTemporaryFile(
             dir=os.path.dirname(os.path.abspath(path)), prefix=".rk-index-", delete=False
         ) as out:
             tmp = out.name
@@ -97,6 +101,9 @@ def main(path):
                 out.write(b)
             out.flush()
             os.fchmod(out.fileno(), os.fstat(src.fileno()).st_mode & 0o777)
+        # Detect an already replaced input; this is not a compare-and-swap.
+        if not os.path.samestat(os.stat(path), os.fstat(src.fileno())):
+            raise OSError("input archive replaced during indexing")
         os.replace(tmp, path)
         tmp = None
     finally:

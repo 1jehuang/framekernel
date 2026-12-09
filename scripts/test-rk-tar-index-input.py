@@ -12,6 +12,26 @@ from unittest.mock import patch
 
 
 class IndexInput(unittest.TestCase):
+    def test_replaced_source_is_not_overwritten(self):
+        index = runpy.run_path(str(Path(__file__).with_name('rk-tar-index.py')))['main']
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'root.tar'
+            replacement = Path(d) / 'new.tar'
+            for path, name in ((p, 'worker'), (replacement, 'replacement')):
+                with tarfile.open(path, 'w', format=tarfile.USTAR_FORMAT) as t:
+                    t.addfile(tarfile.TarInfo(name))
+            expected = replacement.read_bytes()
+            getmembers = tarfile.TarFile.getmembers
+            def swap_after_metadata(t):
+                members = getmembers(t)
+                replacement.replace(p)
+                return members
+            with patch.object(tarfile.TarFile, 'getmembers', swap_after_metadata):
+                with self.assertRaisesRegex(OSError, 'input archive replaced'):
+                    index(str(p))
+            self.assertEqual(p.read_bytes(), expected)
+            self.assertEqual(list(Path(d).iterdir()), [p])
+
     def test_replace_failure_leaves_only_original(self):
         index = runpy.run_path(str(Path(__file__).with_name('rk-tar-index.py')))['main']
         with tempfile.TemporaryDirectory() as d:
