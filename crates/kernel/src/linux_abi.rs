@@ -2786,12 +2786,15 @@ impl ProcessContext {
             writable,
         } = entry
         {
-            let file_len = self.file_data("/", &path).map(|b| b.len()).unwrap_or(0) as i64;
-            let next = match whence {
-                0 => offset,                    // SEEK_SET
-                1 => cur.get() as i64 + offset, // SEEK_CUR
-                2 => file_len + offset,         // SEEK_END
+            let _guard = cur.0.write_lock.lock();
+            let base = match whence {
+                0 => 0,
+                1 => cur.get() as i64,
+                2 => self.file_data("/", &path).map(|b| b.len()).unwrap_or(0) as i64,
                 _ => return -EINVAL,
+            };
+            let Some(next) = base.checked_add(offset) else {
+                return -EINVAL;
             };
             if next < 0 {
                 return -EINVAL;
@@ -10140,6 +10143,17 @@ mod tests {
             reader.vfs.read_file("/", "/tmp/late").unwrap().to_vec(),
             b"Later"
         );
+    }
+
+    #[test]
+    fn seek_overflow_preserves_shared_cursor() {
+        let mut p = ProcessContext::new(10, CowVfs::new(16384));
+        let fd = p.open_path("/tmp/seek", O_CREAT | 2).unwrap();
+        let alias = p.sys_dup(fd) as usize;
+        assert_eq!(p.sys_lseek(fd, i64::MAX, 0), i64::MAX);
+        assert_eq!(p.sys_lseek(alias, 1, 1), -EINVAL);
+        assert_eq!(p.sys_lseek(fd, 0, 1), i64::MAX);
+        assert_eq!(p.sys_lseek(alias, -1, 1), i64::MAX - 1);
     }
 
     #[test]
