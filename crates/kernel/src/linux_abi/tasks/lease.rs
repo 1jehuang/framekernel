@@ -83,6 +83,12 @@ pub(crate) fn recall(cpu: usize) {
     at(&RECALL, cpu).store(true, Ordering::Release);
 }
 
+/// Recheck under the owner's dock and SCHED before removing a thread. An
+/// earlier scan of `running` is not authorization during root teardown.
+pub(super) fn admitting_domain(s: &Sched) -> Option<u8> {
+    s.root.filter(|_| !s.draining).map(|_| s.root_domain)
+}
+
 /// `ap_dispatch` found no process for this AP: lease a sibling thread of a
 /// process running elsewhere. No lock held on entry. Returns the image to
 /// enter and its root.
@@ -131,19 +137,21 @@ pub(super) fn take(cpu: usize) -> Option<(UserRegs, u64)> {
             .runnable
             .iter()
             .position(|t| !rewound(pid, t.tid, t.regs.rcx));
-        let Some(t) = i.and_then(|i| p.runnable.remove(i)) else {
+        let Some(i) = i else {
             at(&MISS, 3).fetch_add(1, Ordering::Relaxed);
             continue;
         };
+        let mut s = SCHED.lock();
+        let domain = admitting_domain(&s)?;
+        let t = p.runnable.remove(i)?;
         let (tid, regs, pml4) = (t.tid, t.regs, p.task.pml4);
+        mm::set_current_domain(domain);
         at(&MONO_LAG, cpu).store(p.mono_lag, Ordering::Relaxed);
         at(&OWNER, cpu).store(c, Ordering::Relaxed);
+        s.rq.pin_ap((pid, tid));
+        s.rq.run_on(cpu, (pid, tid), now_ns());
+        drop(s);
         p.leased.push((cpu, t));
-        {
-            let mut s = SCHED.lock();
-            s.rq.pin_ap((pid, tid));
-            s.rq.run_on(cpu, (pid, tid), now_ns());
-        }
         // After the `SCHED` section: a `reclaim` (which holds `SCHED`)
         // never waits on a CPU still blocked on it here. Still under the
         // dock, so the process cannot be torn down before this is visible.

@@ -90,6 +90,8 @@ pub(super) struct Sched {
     /// the pid its parent sees, see `ProcessContext::vpid`).
     zombies: Vec<(i64, i64, i32, i64)>,
     root: Option<i64>,
+    /// Trusted launcher selection, immutable while this sole root is live.
+    root_domain: u8,
     /// The root's caller-owned PML4 (restored before the session returns).
     base: u64,
     preempts: u64,
@@ -396,6 +398,7 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     bsp_idle: None,
     zombies: Vec::new(),
     root: None,
+    root_domain: mm::DEFAULT_DOMAIN,
     base: 0,
     preempts: 0,
     switches: 0,
@@ -528,6 +531,7 @@ fn take_child_event(s: &mut Sched, pid: i64) -> bool {
 
 /// `proc` becomes current on this CPU.
 fn on_cpu(s: &mut Sched, proc: &ProcessContext) {
+    mm::set_current_domain(s.root_domain);
     let cpu = hal::percpu::cpu_id();
     if let Some(slot) = s.running_pgid.get_mut(cpu) {
         *slot = proc.task.pgid;
@@ -641,6 +645,7 @@ pub(crate) fn session_usage_ns() -> Option<u64> {
 /// Adopt the running process as the session root on its first syscall.
 fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
     if s.root.is_none() {
+        s.root_domain = mm::current_domain();
         s.root = Some(proc.pid);
         // Single-CPU usage so far; from here on tasks are charged per CPU.
         let (u, k) = crate::stats::cpu_usage_cycles();
@@ -805,6 +810,14 @@ pub(super) const AP_IDLE_EXIT: i32 = 0x4150;
 /// AP preempt tick initial count (QEMU: ~4 ms).
 const AP_TICK: u32 = 250_000;
 
+struct RestoreIdleDomain(u8);
+
+impl Drop for RestoreIdleDomain {
+    fn drop(&mut self) {
+        mm::set_current_domain(self.0);
+    }
+}
+
 /// AP idle hook: run runnable tasks on this AP until none is left for it.
 pub fn ap_dispatch() {
     let cpu = hal::percpu::cpu_id();
@@ -812,6 +825,9 @@ pub fn ap_dispatch() {
         return;
     }
     loop {
+        // Includes rejected images and every idle/lease return. Never reset
+        // another CPU or assume the idle caller used the boot domain.
+        let _restore = RestoreIdleDomain(mm::current_domain());
         let (regs, pml4) = {
             let mut g = cur_proc().lock();
             let mut s = SCHED.lock();
@@ -2429,22 +2445,14 @@ mod cross_cpu_kill_tests {
 mod reseed_tests {
     use super::*;
 
-    /// SIGCHLD SIG_IGN or SA_NOCLDWAIT auto-reaps (no zombie, pid released).
-    #[test]
-    fn ignored_sigchld_autoreaps_children() {
-        let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
-        assert!(!no_child_wait(&p));
-        p.sigact[16].handler = signal::SIG_IGN;
-        assert!(no_child_wait(&p));
-        p.sigact[16].handler = signal::SIG_DFL;
-        p.sigact[16].flags = 2;
-        assert!(no_child_wait(&p));
-        let mut s = Sched {
+    fn empty_sched() -> Sched {
+        Sched {
             parked: BTreeMap::new(),
             rq: RunQueue::new(),
             bsp_idle: None,
             zombies: Vec::new(),
             root: None,
+            root_domain: mm::DEFAULT_DOMAIN,
             base: 0,
             preempts: 0,
             switches: 0,
@@ -2458,7 +2466,44 @@ mod reseed_tests {
             doom: [None; crate::runq::NCPU],
             mail: crate::sigmail::SigMail::new(),
             mm_share: BTreeMap::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn dispatch_restores_root_charge_and_rolls_back_on_return() {
+        let _cleanup = RestoreIdleDomain(mm::current_domain());
+        let mut s = empty_sched();
+        let child = ProcessContext::new(12, crate::vfs::CowVfs::new(4096));
+        s.root = Some(11);
+        s.root_domain = 7;
+        mm::set_current_domain(9);
+        {
+            let _idle = RestoreIdleDomain(mm::current_domain());
+            on_cpu(&mut s, &child);
+            assert_eq!(mm::current_domain(), 7);
+            // A rejected user image returns through the same AP scope.
+        }
+        assert_eq!(mm::current_domain(), 9);
+        assert_eq!(lease::admitting_domain(&s), Some(7));
+        s.draining = true;
+        assert_eq!(lease::admitting_domain(&s), None);
+        s.draining = false;
+        s.root = None;
+        assert_eq!(lease::admitting_domain(&s), None);
+        assert_eq!(mm::current_domain(), 9);
+    }
+
+    /// SIGCHLD SIG_IGN or SA_NOCLDWAIT auto-reaps (no zombie, pid released).
+    #[test]
+    fn ignored_sigchld_autoreaps_children() {
+        let mut p = ProcessContext::new(10, crate::vfs::CowVfs::new(4096));
+        assert!(!no_child_wait(&p));
+        p.sigact[16].handler = signal::SIG_IGN;
+        assert!(no_child_wait(&p));
+        p.sigact[16].handler = signal::SIG_DFL;
+        p.sigact[16].flags = 2;
+        assert!(no_child_wait(&p));
+        let mut s = empty_sched();
         assert!(s.pids.spawn(2).is_ok());
         push_zombie(&mut s, true, (10, 11, 0, 11));
         push_zombie(&mut s, false, (10, 12, 0, 12));

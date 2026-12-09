@@ -796,6 +796,7 @@ mod thaw_tests {
             bsp_idle: None,
             zombies: Vec::new(),
             root: None,
+            root_domain: mm::DEFAULT_DOMAIN,
             base: 0,
             preempts: 0,
             switches: 0,
