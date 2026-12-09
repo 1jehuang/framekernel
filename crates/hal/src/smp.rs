@@ -246,7 +246,7 @@ mod imp {
             crate::syscall::ap_prepare_syscall_stack();
             crate::trap::ap_prepare_trap_stacks();
             // SAFETY: 0x8F10 is the mailbox stack slot; the previous AP has
-            // checked in (or timed out) and no longer reads it.
+            // checked in and no longer reads it. A timeout stops boot.
             unsafe {
                 core::ptr::write_volatile(
                     crate::phys::ptr::<u64>(TRAMPOLINE_ADDR + MB_STACK as u64),
@@ -272,6 +272,12 @@ mod imp {
             }
             // Wait (up to 1 s) for this AP to check in.
             wait_us(1_000_000);
+            // A late AP can still consume the shared mailbox and prepared stacks.
+            // Do not publish another AP’s resources or admit tenant workloads.
+            assert!(
+                online(),
+                "AP {apic_id} did not check in; stopping before mailbox reuse"
+            );
         }
         let online = ONLINE_CPUS.load(Ordering::Acquire);
         if online < expected {
