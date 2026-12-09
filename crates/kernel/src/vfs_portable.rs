@@ -8,6 +8,15 @@ use sha2::{Digest, Sha256};
 // tenant delta. Bound its authenticated membership separately, on both ends.
 const MAX_BASE_NAMES: usize = 1 << 17;
 
+// VFD3/4 store sorted five-byte SHA-256 path prefixes. These are only
+// projection hints: collisions can reject a transfer, never authenticate one.
+// The complete projected typed tree must still match the full base_key.
+const COMPACT_THRESHOLD: usize = 4096;
+fn name_hint(p: &str) -> [u8; 5] {
+    let digest = Sha256::digest(p.as_bytes());
+    [digest[0], digest[1], digest[2], digest[3], digest[4]]
+}
+
 const BAD: VfsError = VfsError::InvalidPath;
 const LIMIT: VfsError = VfsError::QuotaExceeded;
 
@@ -177,27 +186,53 @@ impl VfsSnapshot {
             }
         }
         let mut out = Vec::new();
-        out.extend_from_slice(if aliases.is_empty() { b"VFD1" } else { b"VFD2" });
+        let compact = base.index.len() >= COMPACT_THRESHOLD;
+        out.extend_from_slice(match (compact, aliases.is_empty()) {
+            (false, true) => b"VFD1",
+            (false, false) => b"VFD2",
+            (true, true) => b"VFD3",
+            (true, false) => b"VFD4",
+        });
         out.extend_from_slice(&base_key(base)?);
         // Source base membership is authenticated too. A destination may
         // have additional rootfs files (notably its transfer image), but
         // those must not become visible to the thawed process.
-        let mut paths = Vec::new();
-        let mut size = 0usize;
-        base.index.for_each(|p, _| {
-            size = size.saturating_add(2 + p.len());
-            if size <= MAX_BLOB && path_ok(p) {
-                paths.push(p.to_string())
+        out.extend_from_slice(&(base.index.len() as u32).to_le_bytes());
+        if compact {
+            let mut hints = Vec::new();
+            hints
+                .try_reserve_exact(base.index.len())
+                .map_err(|_| LIMIT)?;
+            base.index.for_each(|p, _| {
+                if path_ok(p) {
+                    hints.push(name_hint(p));
+                }
+            });
+            if hints.len() != base.index.len() {
+                return Err(BAD);
             }
-        });
-        if paths.len() != base.index.len() || size > MAX_BLOB - 48 {
-            return Err(LIMIT);
-        }
-        paths.sort_unstable();
-        out.extend_from_slice(&(paths.len() as u32).to_le_bytes());
-        for p in paths {
-            out.extend_from_slice(&(p.len() as u16).to_le_bytes());
-            out.extend_from_slice(p.as_bytes());
+            hints.sort_unstable();
+            out.try_reserve_exact(5 * hints.len()).map_err(|_| LIMIT)?;
+            for hint in hints {
+                out.extend_from_slice(&hint);
+            }
+        } else {
+            let mut paths = Vec::new();
+            let mut size = 0usize;
+            base.index.for_each(|p, _| {
+                size = size.saturating_add(2 + p.len());
+                if size <= MAX_BLOB && path_ok(p) {
+                    paths.push(p.to_string())
+                }
+            });
+            if paths.len() != base.index.len() || size > MAX_BLOB - 48 {
+                return Err(LIMIT);
+            }
+            paths.sort_unstable();
+            for p in paths {
+                out.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                out.extend_from_slice(p.as_bytes());
+            }
         }
         // No live name's st_ino may silently change. Absent names left
         // behind by unlinked open files retain a fresh, reserved identity.
@@ -395,9 +430,11 @@ impl CowVfs {
         {
             return Err(BAD);
         }
-        let v2 = match take(&mut r, 4)? {
-            b"VFD1" => false,
-            b"VFD2" => true,
+        let (v2, compact) = match take(&mut r, 4)? {
+            b"VFD1" => (false, false),
+            b"VFD2" => (true, false),
+            b"VFD3" => (false, true),
+            b"VFD4" => (true, true),
             _ => return Err(BAD),
         };
         let expected = take(&mut r, 32)?;
@@ -408,24 +445,45 @@ impl CowVfs {
         if n > base.index.len() {
             return Err(BAD);
         }
-        table_preflight(n, r.len(), 3, 8)?;
+        table_preflight(n, r.len(), if compact { 5 } else { 3 }, 8)?;
         let mut names = alloc::collections::BTreeSet::new();
-        for _ in 0..n {
-            let p = read_path(&mut r)?;
-            if base.index.get(p).is_none() || !names.insert(p) {
+        let hints = if compact {
+            let (hints, _) = take(&mut r, n * 5)?.as_chunks::<5>();
+            if !hints.is_sorted() {
                 return Err(BAD);
             }
-        }
-        if !names.contains("/") {
+            Some(hints)
+        } else {
+            for _ in 0..n {
+                let p = read_path(&mut r)?;
+                if base.index.get(p).is_none() || !names.insert(p) {
+                    return Err(BAD);
+                }
+            }
+            None
+        };
+        let contains = |p: &str| match hints {
+            Some(hints) => hints.binary_search(&name_hint(p)).is_ok(),
+            None => names.contains(p),
+        };
+        if !contains("/") {
             return Err(BAD);
         }
-        let base = if names.len() == base.index.len() {
+        let base = if n == base.index.len() {
+            if compact {
+                let mut matched = 0usize;
+                base.index
+                    .for_each(|p, _| matched += usize::from(contains(p)));
+                if matched != n {
+                    return Err(BAD);
+                }
+            }
             base.clone()
         } else {
             let mut index = base.index.clone();
             let mut entries = BTreeMap::new();
             base.index.for_each(|p, _| {
-                if !names.contains(p) {
+                if !contains(p) {
                     index.remove(p);
                     entries.insert(p.to_string(), OverlayEntry::Whiteout);
                 }
@@ -436,7 +494,7 @@ impl CowVfs {
                 index,
             })
         };
-        if base_key(&base)? != expected {
+        if base.index.len() != n || base_key(&base)? != expected {
             return Err(BAD);
         }
         let n = u32::from_le_bytes(number(&mut r)?) as usize;
@@ -664,13 +722,23 @@ mod tests {
         live.write_file("/workspace", "private", b"changed")
             .unwrap();
         let image = live.snapshot().encode_portable_delta().unwrap();
+        assert_eq!(&image[..4], b"VFD3");
+        assert!(image.len() < 360_000);
+        source
+            .write_file("/tmp", "transfer.img", b"host only")
+            .unwrap();
+        source.seal_portable_base().unwrap();
         let mut dst = source.portable_import_target();
+        let mut forged = image.clone();
+        forged[4] ^= 1;
+        assert_eq!(dst.apply_portable_delta(&forged), Err(BAD));
         dst.set_max_inodes(0);
         assert_eq!(dst.apply_portable_delta(&image), Err(LIMIT));
         assert!(dst.read_file("/workspace", "private").is_err());
         dst.set_max_inodes(1);
         dst.apply_portable_delta(&image).unwrap();
         assert!(dst.is_dir("/workspace", "src69999"));
+        assert!(dst.read_file("/tmp", "transfer.img").is_err());
         assert_eq!(
             dst.read_file("/workspace", "private").unwrap().to_vec(),
             b"changed"
