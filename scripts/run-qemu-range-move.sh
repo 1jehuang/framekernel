@@ -4,8 +4,10 @@ set -euo pipefail
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/range-move.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-cd "$root"; git archive HEAD | tar -x -C "$tmp"
-cp crates/hal/src/paging.rs "$tmp/crates/hal/src/"
+cd "$root"
+revision=$(git rev-parse --verify 'HEAD^{commit}')
+printf 'Range move clean source: %s\n' "$revision"
+git archive "$revision" | tar -x -C "$tmp"
 cd "$tmp"
 python3 - <<'PY'
 from pathlib import Path

@@ -5,8 +5,9 @@ root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ap-timeout.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$root"
-git archive HEAD | tar -x -C "$tmp"
-cp crates/hal/src/smp.rs "$tmp/crates/hal/src/smp.rs"
+revision=$(git rev-parse --verify 'HEAD^{commit}')
+printf 'AP check-in timeout clean source: %s\n' "$revision"
+git archive "$revision" | tar -x -C "$tmp"
 cd "$tmp"
 python3 - <<'PY'
 from pathlib import Path
