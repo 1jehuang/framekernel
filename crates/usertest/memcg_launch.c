@@ -23,6 +23,11 @@ static int put(const char *v) {
 }
 
 int main(void) {
+#ifdef TEST_WEIGHT_ISOLATION
+    const char *weight = "/sys/fs/cgroup/cpu.weight";
+    int wfd = open(weight, O_WRONLY);
+    if (wfd < 0 || write(wfd, "40\n", 3) != 3 || close(wfd)) return 1;
+#endif
     int unlimited = access("/xboot/expect_unlimited", F_OK) == 0;
     // Attempts to lift the limit: all are accepted as the tenant's own value.
     if (put("max\n") || put("999999999999999\n") || put("max\n")) {
@@ -64,6 +69,12 @@ int main(void) {
     for (unsigned long o = 0; o < reuse; o += 4096)
         if (p[o] != 1 + (o / 4096) % 251) return 1;
     if (*peer != 0x5a || munmap((void *)p, reuse)) return 1;
+#ifdef TEST_WEIGHT_ISOLATION
+    char data[8];
+    wfd = open(weight, O_RDONLY);
+    if (wfd < 0 || read(wfd, data, sizeof(data)) != 3 || memcmp(data, "40\n", 3) || close(wfd)) return 1;
+    puts("MEMCG-WEIGHT victim retained 40 after reap");
+#endif
     puts("MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact");
     return 0;
 }

@@ -5,6 +5,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 STALL_RUN="$ROOT/scripts/stall-run.sh"
 export RK_REQUIRE_IOMMU=0
+scripts/build-usertests.sh
 RUN=$(mktemp -d "$ROOT/target/memcg-peer.XXXXXXXX")
 echo "Evidence: $RUN"
 rustup run stable cargo build --release -p boot-uefi --features memcg-peer-probe --target x86_64-unknown-uefi
@@ -18,7 +19,7 @@ else
 fi
 
 STAGE="$RUN/rootfs"; mkdir -p "$STAGE/bin" "$STAGE/xboot"
-cc -O2 -static crates/usertest/memcg_launch.c -o "$STAGE/bin/memcg_launch"
+cc -O2 -static -DTEST_WEIGHT_ISOLATION crates/usertest/memcg_launch.c -o "$STAGE/bin/memcg_launch"
 
 cc -Wall -Wextra -Werror -O2 -static crates/usertest/memcg_peer.c -o "$STAGE/bin/memcg_peer"
 
@@ -58,6 +59,8 @@ need 1 'tenant memory quota: Firmware(16384)'; need 1 'memcg launch quota: 16384
 # Reject duplicates, missing requests and post-reap progress presented as overlap.
 python3 scripts/check-memcg-pressure.py "$RUN/boot1.log"
 need 1 'MEMCG-LAUNCH-KILLED'
+need 1 'MEMCG-WEIGHT victim retained 40 after reap'
+need 1 '\[memcg-weight\] peer retained 800 at all three pressure samples'
 need 1 'MEMCG-LAUNCH-REUSED 32 MiB after reap, peer mapping intact'
 need 1 'MEMCG-PEER-READBACK 1024 pages'
 need 1 '\[memcg-peer\] PASS'

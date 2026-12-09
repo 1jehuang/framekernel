@@ -16,6 +16,7 @@ fn service() {
     let peer = PEER.load(Acquire);
     let previous = mm::current_domain();
     mm::set_current_domain(peer);
+    crate::stats::set_cpu_weight(800);
     READY.store(true, Release);
     let start = hal::rng::rdtsc();
     let hz = hal::boottime::hz();
@@ -36,6 +37,7 @@ fn service() {
             core::hint::spin_loop();
         };
         let t = hal::rng::rdtsc();
+        assert_eq!(crate::stats::cpu_weight(), 800, "victim changed peer CPU weight");
         let frame = mm::alloc_frame_charged().expect("peer frame request");
         assert_eq!(mm::domain_stats(peer), (2, 4096));
         mm::write_frame(&frame, 0, &[step as u8]).expect("peer frame write");
@@ -54,6 +56,7 @@ fn service() {
         );
     }
     mm::set_current_domain(previous);
+    hal::kprintln!("[memcg-weight] peer retained 800 at all three pressure samples");
     COMPLETED.store(3, Release);
 }
 
