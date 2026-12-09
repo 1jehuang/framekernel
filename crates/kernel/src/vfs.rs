@@ -4285,3 +4285,6 @@ fn default_seed_mode(data: &crate::filedata::FileData) -> u16 {
 
 #[path = "vfs_portable.rs"]
 mod portable;
+
+#[path = "vfs_rooted.rs"]
+mod rooted;
