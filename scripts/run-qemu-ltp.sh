@@ -6,6 +6,10 @@
 # Exit 0 iff the suite ran to completion with no unexpected FAIL.
 # Run it on the cloud runner: scripts/cloud-qemu.sh --dirty scripts/run-qemu-ltp.sh
 set -euo pipefail
+# Positional case names select a strict focused run. With none, keep the full suite.
+for case_name in "$@"; do
+  [[ $case_name =~ ^[a-zA-Z0-9_]+$ ]] || { echo 'invalid LTP case name' >&2; exit 2; }
+done
 STALL_RUN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/stall-run.sh"
 export RK_REQUIRE_IOMMU="${RK_REQUIRE_IOMMU:-0}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,7 +26,9 @@ XFAIL="$ROOT/scripts/ltp-expected-failures.txt"
 gcc -O2 -Wall -Werror -Wno-stringop-overflow -Wno-array-bounds -Wno-nonnull -static \
   "$ROOT/crates/usertest/ltp_conform.c" -o "$RUSTC_ROOTFS_STAGE/bin/ltp_conform"
 cp "$XFAIL" "$RUSTC_ROOTFS_STAGE/workspace/ltp-xfail"
-printf '%s\n' /workspace /bin/ltp_conform /workspace/ltp-xfail \
+policy=/workspace/ltp-xfail
+if (( $# )); then policy=/dev/null; fi
+printf '%s\n' /workspace /bin/ltp_conform "$policy" "$@" \
   > "$RUSTC_ROOTFS_STAGE/workspace/acceptance.d/05-ltp.run"
 # Isolate the gate from unrelated boot acceptance: drop the optional fixture
 # binaries lib.rs runs only when present, and every other scripted workload.
@@ -78,7 +84,7 @@ if [[ -z "$summary" ]]; then
   exit 1
 fi
 echo "$summary"
-python3 "$ROOT/scripts/check-ltp-result.py" "$rc" "$TABLE" || {
+python3 "$ROOT/scripts/check-ltp-result.py" "$rc" "$TABLE" "$@" || {
   echo "LTP gate: failed guest exit or inconsistent conformance table" >&2
   exit 1
 }
