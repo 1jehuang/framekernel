@@ -2144,6 +2144,39 @@ mod range_flush_tests {
         }
     }
 
+    /// A late responder must not credit a request published after its flush.
+    #[test]
+    fn responder_credits_only_the_generation_sampled_before_flush() {
+        struct LateResponder {
+            published: u64,
+            credited: Option<u64>,
+        }
+        impl Responder for LateResponder {
+            fn read_gen(&self) -> u64 {
+                self.published
+            }
+            fn flush_all(&mut self) {
+                // Previous initiator timed out. The next publication becomes
+                // visible just after this CPU finishes its invalidation.
+                self.published += 1;
+            }
+            fn ack(&mut self, _: usize, generation: u64) {
+                self.credited = Some(generation);
+            }
+        }
+        let mut cpu = LateResponder {
+            published: 7,
+            credited: None,
+        };
+        respond(&mut cpu, 1);
+        assert_eq!(cpu.published, 8);
+        assert_eq!(
+            cpu.credited,
+            Some(7),
+            "late responder credited a newer request"
+        );
+    }
+
     /// `flush_root_cpus` / `flush_all_cpus` use `plan_all` locally, which
     /// must drop every PCID's entries (both KPTI halves), never one context.
     #[test]
