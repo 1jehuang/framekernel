@@ -170,3 +170,8 @@ Connected UDP now filters the remote address and port before poll, peek, or read
 
 - `434ab31`: `scripts/kani-harness.sh kernel prove_snapshot_file_span_exact` passed for arbitrary 64-bit offsets and lengths. The production predicate rejects misalignment and addition overflow before restoring private file-backed mappings. `justrust test -p kernel --lib snapshot_image` also passed. This does not establish whole-image authorization or resource bounds.
 - `e5c9b06`: rename holds the mount and VFS locks from path resolution through mutation. `justrust test -p kernel --lib vfs::tests` passed all 44 selected tests on the hosted runner. This does not prove that all other namespace mutations serialize, or that every lock acquisition is deadlock-free.
+
+### Clean integrated host and frame replay (`61d8c7e`)
+
+- From separate `git archive 61d8c7e` trees, `justrust test -p kernel --lib` passed all 374 tests, and `scripts/kani-harness.sh hal frame_lifecycle_zeroed_unique_and_tlb_safe` verified the production allocator/scrub/retire composition for two modeled tenants, three frames and seven operations. The shootdown acknowledgement is symbolic, the frame contents are modeled, and Kani treats atomics sequentially. This is not a hardware zeroing or concurrent DMA proof.
+- The integrated local guest candidate separately stopped in `46-rooted-handle`: `mkdirat(d, "inner", 0700)` returned `ENOTDIR` after opening a directory with `O_PATH`. The full host suite passing does not imply that Bubblewrap or the strict worker ran in the guest.
