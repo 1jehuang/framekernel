@@ -3,12 +3,13 @@
 # RK_REQUIRE_IOMMU=0 EFI, never rebuild/overwrite shared snapshot inputs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+: "${PEER_EFI:?select an EFI explicitly or use run-qemu-live-worker-revision.sh}"
+: "${PEER_WORKER_BIN:?set to the local prebuilt jcode executable}"
 D=$(mktemp -d "$PWD/target/live-worker.XXXXXXXX")
 echo "live-worker evidence: $D"
 mkdir -p "$D/esp/EFI/BOOT" "$D/root/bin"
-cp "${PEER_EFI:-target/x86_64-unknown-uefi/release/boot-uefi.efi}" "$D/esp/EFI/BOOT/BOOTX64.EFI"
+cp "$PEER_EFI" "$D/esp/EFI/BOOT/BOOTX64.EFI"
 # Reuse the kernel's single-program snapshot acceptance entry point.
-: "${PEER_WORKER_BIN:?set to the local prebuilt jcode executable}"
 mkdir -p "$D/root/"{workspace,usr/lib,lib64}
 printf '%s\n' framekernel-read-peer > "$D/root/workspace/peer.txt"
 cp "$PEER_WORKER_BIN" "$D/root/bin/jcode"
