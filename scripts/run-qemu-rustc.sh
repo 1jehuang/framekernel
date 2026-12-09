@@ -44,7 +44,7 @@ NVME_IMG="$RUN_DIR/nvme-rustc.img"
 truncate -s "$disk" "$NVME_IMG"
 dd if="$RUSTC_ROOTFS_ARCHIVE" of="$NVME_IMG" bs=4M oflag=seek_bytes seek=51200 conv=notrunc status=none
 
-SERIAL_LOG="$RUN_DIR/qemu-rustc.serial.log"
+SERIAL_LOG=${RUSTC_QEMU_SERIAL_LOG:-$RUN_DIR/qemu-rustc.serial.log}
 set +e
 # Console-stall kill (600s quiet, rc=117 "GATE STALL"): a frozen QEMU must not hold the runner.
 "$STALL_RUN" "${QEMU_STALL_SECS:-600}" - \
