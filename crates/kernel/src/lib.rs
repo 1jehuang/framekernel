@@ -3092,23 +3092,34 @@ fn pcid_recycle_probe(kernel_pml4: u64) {
         };
         hal::paging::switch_pml4(a);
         let fa = hal::mm::alloc_frame().expect("pcid-recycle: frame a");
+        let a_pfn = fa.addr();
         hal::paging::map_4k(VA, fa, hal::paging::PageFlags::USER_RW).expect("pcid-recycle: map a");
         hal::uaccess::copy_to_user(VA, &(0xA000 + tries as u64).to_le_bytes())
             .expect("pcid-recycle: write a");
         let mut buf = [0u8; 8];
         hal::uaccess::copy_from_user(VA, &mut buf).expect("pcid-recycle: read a");
+        assert_eq!(u64::from_le_bytes(buf), 0xA000 + tries as u64);
+        // Allocate while A is still live and seed via the physical owner, not
+        // through VA: otherwise a stale translation could echo our own write.
+        let fb = hal::mm::alloc_frame()
+            .expect("pcid-recycle: frame b")
+            .into_shm()
+            .expect("pcid-recycle: owner b");
+        assert_ne!(a_pfn, fb.addr());
+        fb.write_page(0, &(0xB000 + tries as u64).to_le_bytes())
+            .expect("pcid-recycle: seed b");
         hal::paging::switch_pml4(kernel_pml4);
         hal::paging::destroy_user_pml4(a).expect("pcid-recycle: destroy a");
         let b = hal::paging::create_user_pml4().expect("pcid-recycle: pml4 b");
         if hal::paging::root_pcid(b) != Some(pa) {
+            fb.release();
             held.push(b);
             continue;
         }
         hal::paging::switch_pml4(b);
-        let fb = hal::mm::alloc_frame().expect("pcid-recycle: frame b");
-        hal::paging::map_4k(VA, fb, hal::paging::PageFlags::USER_RW).expect("pcid-recycle: map b");
-        hal::uaccess::copy_to_user(VA, &(0xB000 + tries as u64).to_le_bytes())
-            .expect("pcid-recycle: write b");
+        hal::paging::map_4k_shm(VA, &fb, hal::paging::PageFlags::USER_RO)
+            .expect("pcid-recycle: map seeded b");
+        fb.release();
         hal::paging::switch_pml4(kernel_pml4);
         hal::paging::switch_pml4(b);
         hal::uaccess::copy_from_user(VA, &mut buf).expect("pcid-recycle: read b");
