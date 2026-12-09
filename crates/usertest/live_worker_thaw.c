@@ -145,6 +145,12 @@ int main(void) {
   CHECK(n > 0 && (size_t)n <= cap);
 #ifdef CROSS_BOOT_EXPORT
   CHECK(ioctl(fd, 0x524b0004UL, (unsigned long)id) == 0);
+  /* Diagnose the same sealed bytes before transfer. Never thaw here. */
+  unsigned long probe[] = {(unsigned long)buf, (unsigned long)n};
+  int local = ioctl(fd, 0x524b0009UL, probe);
+  dprintf(1, "XBOOT-LOCAL-IMPORT handle=%d errno=%d\n", local,
+          local < 0 ? errno : 0);
+  CHECK(local > 0 && ioctl(fd, 0x524b0004UL, (unsigned long)local) == 0);
   printf("XBOOT-IMG n=%d\n", n);
   for (int off = 0; off < n;) {
     char line[4097];

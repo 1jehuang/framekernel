@@ -207,6 +207,7 @@ justrust test -p hal --lib
   - [x] Hardware side-channel mitigations: `IBPB` (`IA32_PRED_CMD`), `VERW` MDS clear, `PCID` detection, and IOMMU `DMAR`/`IVRS` identification (`crates/hal/src/mitigation.rs`)
   - [x] Intel VT-d DMA remapping: DMAR parsing, per-device second-level domains for NVMe/e1000/ENA, fault recording, Kani domain-confinement proofs, QEMU `scripts/run-qemu-iommu.sh` (AWS `.metal` acceptance pending)
   - [x] Same-root live worker restore on fresh, explicitly delegated stdio pipes after original reap ([single-vCPU QEMU acceptance](docs/evidence/external-worker-thaw.md)).
+  - [x] Fresh owner boot resumes a sealed worker tree and completes its second RPC on restored **internal** pipes ([local QEMU evidence](docs/evidence/worker-xboot-import.md)).
   - [x] Portable epoll images preserve empty sets and `EPOLLIN` eventfd watches (optional `EPOLLET` and `EPOLLRDHUP`), including counter values, observed versus pending edges, duplicated descriptors and user data.
   - [x] Portable images roundtrip captured private anonymous Unix pairs, packet boundaries, half-closes, aliases and bounded epoll edge history. Queued rights, named senders and watched external endpoints are not portable. Full worker import is a separate gate.
   - [x] Measure retained live snapshot handles in local QEMU, including physical CoW witnesses, exclusive page-table frames and post-drop reclamation ([scope and results](docs/evidence/retained-handles-qemu.md)).

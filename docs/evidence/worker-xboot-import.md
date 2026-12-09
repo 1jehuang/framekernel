@@ -1,4 +1,41 @@
-# Warm worker cross-boot gate: intact owner import refused
+# Warm worker cross-boot gate: owner continuation on restored internal pipes
+
+## Corrected fixture
+
+`57430a9` replaced `/bin/snap_xboot` with a different executable after export.
+The portable VFS authenticates **all** source base entries, not just mapped
+executables. An import may project away extra destination files such as
+`/xboot/in.img`, but it cannot replace a source base file. The corrected
+fixture stages both programs before boot and never replaces the dispatcher.
+When the transfer file exists, the dispatcher execs only the receiver. A
+receiver exec failure exits rather than falling back to the producer.
+
+With the original owner EFI and original worker binary, local run
+`target/worker-xboot.qNXwJnV5/owner_pinned.log` reports import handle 1,
+controller 120 resuming with snapshot return 0, RPC 2 OK and restored worker
+3000. Sealed artifact SHA-256: `4093d9ab61a8bfb940de5c537368ace3a35c6257bb5cd3b5e8468e499fe73501`.
+No change to kernel authentication, workspace validation, or thread identities.
+
+Repeat: `target/worker-xboot.p3SqAmhp`, six local QEMU boots, one vCPU, no
+NIC, fresh NVMe and VARS on each boot. Run `taskset -c 1
+scripts/run-qemu-worker-xboot.sh` with the three inputs below (use an allowed
+CPU on other hosts). The same **17,452,033** sealed bytes, SHA-256
+`978a3ac9361d49cb2e4cb4449b6fe613c703bf936309a5b88429227aa9ae1beb`,
+passed these checks:
+
+| Boot | Observed result |
+|---|---|
+| Producer | RPC 1, FREEZE handle 1, original worker 3000 reaped. After DROP, local IMPORT returned handle 2, then dropped without THAW. |
+| Fresh owner | Truncation refused. Intact IMPORT returned handle 1. Restored controller 120 completed RPC 2 with worker 3000 and exited successfully. |
+| Wrong key, runtime-visible key, wrong principal | Independently refused intact import with `EINVAL`, zero handles in each receiver. |
+| Stale base, correct owner/key | Appending one byte to `/bin/snap_xboot` left dispatch executable but refused IMPORT with `EINVAL` and zero handles. |
+
+Producer serial SHA-256: `4b14d4d8510cb9492cf133811968ea21574ae7f9bcd4ec4840edc364b8276567`.
+Receiver serial SHA-256: `037d619592cf7d6ab2a7a62c5403608bd8cba4278013e4bc646568550dad3bd5`.
+The original three authorization controls also passed against the first
+successful owner's artifact. No external client, network or hardware acceptance.
+
+## Original refusal (retained as baseline)
 
 Local QEMU/KVM, one vCPU, 8 GiB, no NIC, fresh firmware VARS and a fresh
 NVMe filesystem per boot. Kernel revision `ba9cc97339f5f40e47af4c4569b7eb29bf74b584`.
