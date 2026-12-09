@@ -181,6 +181,53 @@ mod tests {
         }
     }
 
+    /// Two charges by one requester stay held until the resizer finishes.
+    /// Respect per-thread ordering: the resize may precede both admissions,
+    /// split them, or follow both. Replay both request orders.
+    #[test]
+    fn resize_and_two_live_charges_match_a_serial_order() {
+        use super::obj_admission::Limit;
+        for (old, new) in [(3, 1), (1, 3)] {
+            for charges in [[1, 2], [2, 1]] {
+                loom::model(move || {
+                    let ledger = Arc::new((Limit::new(old), Used::new()));
+                    let l = ledger.clone();
+                    let resize = thread::spawn(move || l.0.set(new));
+                    let got = charges.map(|n| ledger.0.admit(&ledger.1, n));
+                    resize.join().unwrap();
+                    assert!((0..=2).any(|split| {
+                        let mut used = 0;
+                        let mut serial = [false; 2];
+                        for (i, n) in charges.into_iter().enumerate() {
+                            let limit = if i < split { old } else { new };
+                            if used + n <= limit {
+                                used += n;
+                                serial[i] = true;
+                            }
+                        }
+                        serial == got
+                    }));
+                    let held: u64 = charges
+                        .into_iter()
+                        .zip(got)
+                        .filter(|(_, ok)| *ok)
+                        .map(|(n, _)| n)
+                        .sum();
+                    assert_eq!(ledger.1.load(), held);
+                    assert_eq!(ledger.0.get(), new);
+                    for (n, ok) in charges.into_iter().zip(got) {
+                        if ok {
+                            ledger.1.sub(n);
+                        }
+                    }
+                    assert!(ledger.0.admit(&ledger.1, new));
+                    ledger.1.sub(new);
+                    assert_eq!(ledger.1.load(), 0);
+                });
+            }
+        }
+    }
+
     /// Limited charge racing a forced charge and a release: conservation.
     #[test]
     fn mixed_charge_forced_release_conserves() {
