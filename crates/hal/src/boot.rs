@@ -134,13 +134,14 @@ pub fn push_plan(count: usize, max: usize, last_end: u64, start: u64, len: u64) 
 }
 
 /// Validate the entire returned map before consuming its exit key. Descriptor
-/// extensions are allowed, but no trailing fragment may be silently dropped.
+/// extensions to the supported v1 prefix are allowed. Unknown versions are
+/// not interpreted, even if their stride matches.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
     match r {
-        Some(n) => stride > 0 && stride >= minimum && bytes <= capacity && bytes > 0
+        Some(n) => version == 1 && stride > 0 && stride >= minimum && bytes <= capacity && bytes > 0
             && bytes % stride == 0 && n == bytes / stride,
-        None => bytes == 0 || bytes > capacity || stride == 0 || stride < minimum
+        None => version != 1 || bytes == 0 || bytes > capacity || stride == 0 || stride < minimum
             || bytes % stride != 0,
     },
 ))]
@@ -149,7 +150,11 @@ pub fn efi_map_count(
     capacity: usize,
     stride: usize,
     minimum: usize,
+    version: u32,
 ) -> Option<usize> {
+    if version != 1 {
+        return None;
+    }
     if bytes == 0 || bytes > capacity || stride == 0 || stride < minimum {
         return None;
     }
@@ -705,7 +710,10 @@ mod mem_quota_tests {
         assert!(efi_conventional_nonruntime(7, 8)); // ordinary write-back RAM
         assert!(!efi_conventional_nonruntime(7, (1 << 63) | 8));
         assert!(!efi_conventional_nonruntime(6, 8));
-        assert_eq!(efi_map_count(96, 96, 48, 40), Some(2));
+        assert_eq!(efi_map_count(96, 96, 48, 40, 1), Some(2));
+        for version in [0, 2, u32::MAX] {
+            assert_eq!(efi_map_count(96, 96, 48, 40, version), None);
+        }
         for (bytes, capacity, stride) in [
             (0, 96, 48),
             (97, 128, 48),
@@ -713,7 +721,7 @@ mod mem_quota_tests {
             (96, 96, 0),
             (96, 96, 32),
         ] {
-            assert_eq!(efi_map_count(bytes, capacity, stride, 40), None);
+            assert_eq!(efi_map_count(bytes, capacity, stride, 40, 1), None);
         }
         // In bounds.
         assert_eq!(efi_desc_offset(96, 4096, 48, 40, 1), Some(48));

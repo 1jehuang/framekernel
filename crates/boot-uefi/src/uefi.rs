@@ -346,8 +346,8 @@ pub unsafe fn exit_boot_services_and_collect_info(
         }
         let buf_len = core::mem::size_of::<MemoryMapBuf>();
         let desc_min = core::mem::size_of::<EfiMemoryDescriptor>();
-        let count = hal::boot::efi_map_count(map_size, buf_len, desc_size, desc_min)
-            .ok_or("invalid UEFI memory map layout")?;
+        let count = hal::boot::efi_map_count(map_size, buf_len, desc_size, desc_min, desc_ver)
+            .ok_or("unsupported UEFI memory descriptor version or invalid map layout")?;
         let read_desc = |i| {
             let off = hal::boot::efi_desc_offset(map_size, buf_len, desc_size, desc_min, i)?;
             // SAFETY: the checked descriptor fits in our private map buffer.
