@@ -32,6 +32,16 @@ class ColdBoot(unittest.TestCase):
             row[1:5] = [0, 90, 91, 91] if i < 50 else [0, 0, 1, 91]
         self.assertEqual(evaluate(rows), [(0, 90), (1, 1), (0, 90), (91, 91)])
 
+    def test_101_boots_use_ranks_51_and_100(self):
+        for times, expected in [
+            ([100_000_000] * 50 + [100_000_001] * 51, (100_000_001, 100_000_001)),
+            ([100_000_000] * 99 + [250_000_001] * 2, (100_000_000, 250_000_001)),
+        ]:
+            with self.subTest(expected=expected):
+                stats = evaluate(receipt(times)[::-1], planned=101)
+                self.assertEqual(stats[1], expected)
+                self.assertFalse(GATE['meets_budget'](stats))
+
     def test_budget_only_applies_between_handoff_and_ready(self):
         rows = receipt([100_000_000] * 100)
         for row in rows:
