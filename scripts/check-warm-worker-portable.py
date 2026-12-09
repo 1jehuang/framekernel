@@ -12,13 +12,15 @@ def accepted(text):
     rpc = re.fullmatch(r'LIVE-RPC controller=([1-9]\d*) id=1 ok', events[0])
     if not rpc:
         return False
-    return all(re.fullmatch(pattern, line) for pattern, line in zip((
-        rf'LIVE-FREEZE controller={rpc[1]} snapshot=[1-9]\d*',
+    matches = [re.fullmatch(pattern, line) for pattern, line in zip((
+        rf'LIVE-FREEZE controller={rpc[1]} snapshot=([1-9][0-9]*)',
         r'LIVE-REAP original=[1-9]\d*',
-        r'PORTABLE-EXPORT sealed_bytes=[1-9]\d*',
-        r'PORTABLE-IMPORT handle=[1-9]\d* errno=0',
+        r'PORTABLE-EXPORT sealed_bytes=([1-9][0-9]{0,8})',
+        r'PORTABLE-IMPORT handle=([1-9][0-9]*) errno=0',
         r'PORTABLE-PASS',
-    ), events[1:]))
+    ), events[1:])]
+    return (all(matches) and int(matches[2][1]) <= 256 << 20
+            and matches[0][1] != matches[3][1])
 
 
 if __name__ == '__main__':
