@@ -2114,6 +2114,10 @@ static int rooted_handle_accept(void) {
         }
         CHECK(fstat(fd, &actual) == 0);
         CHECK(actual.st_ino == expected.st_ino && actual.st_dev == expected.st_dev);
+        char byte;
+        CHECK(read(fd, &byte, 1) == -1 && errno == EBADF);
+        int fdflags = fcntl(fd, F_GETFD);
+        CHECK(fdflags >= 0 && (fdflags & FD_CLOEXEC));
         CHECK(close(fd) == 0);
     }
     /* The saved fd names the original directory, not its current pathname. */
