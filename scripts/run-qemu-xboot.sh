@@ -33,6 +33,9 @@ printf 'xboot: evidence directory: %s\n' "$RUN"
 rustup run stable cargo build --release --features xboot-principal -p boot-uefi --target x86_64-unknown-uefi
 ESP="$RUN/esp"; mkdir -p "$ESP/EFI/BOOT"
 cp target/x86_64-unknown-uefi/release/boot-uefi.efi "$ESP/EFI/BOOT/BOOTX64.EFI"
+mkdir "$RUN/receiver-images"
+cp "$ESP/EFI/BOOT/BOOTX64.EFI" "$RUN/receiver-images/owner.efi"
+cp target/x86_64-unknown-uefi/release/boot_uefi.pdb "$RUN/receiver-images/owner.pdb"
 
 # CODE and VARS must come from the same firmware build.
 if [[ -f /usr/share/edk2/x64/OVMF_VARS.4m.fd ]]; then
@@ -103,11 +106,10 @@ touch "$STAGE/xboot/expect_reject"
 boot 3 keyB; need 3 'snapshot host key: Firmware'; need 3 XBOOT-REJECTED
 boot 4 keyRT; need 4 'snapshot host key: Rejected'; need 4 XBOOT-REJECTED
 rustup run stable cargo build --release --features xboot-peer -p boot-uefi --target x86_64-unknown-uefi
-mkdir "$RUN/receiver-images"
-cp "$ESP/EFI/BOOT/BOOTX64.EFI" "$RUN/receiver-images/owner.efi"
 cp target/x86_64-unknown-uefi/release/boot-uefi.efi "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$ESP/EFI/BOOT/BOOTX64.EFI" "$RUN/receiver-images/peer.efi"
-(cd "$RUN/receiver-images" && sha256sum owner.efi peer.efi > SHA256SUMS)
+cp target/x86_64-unknown-uefi/release/boot_uefi.pdb "$RUN/receiver-images/peer.pdb"
+(cd "$RUN/receiver-images" && sha256sum owner.efi owner.pdb peer.efi peer.pdb > SHA256SUMS)
 if cmp -s "$RUN/receiver-images/owner.efi" "$RUN/receiver-images/peer.efi"; then
   echo 'xboot: distinct launch principals unexpectedly have identical fixture images' >&2
   exit 1
