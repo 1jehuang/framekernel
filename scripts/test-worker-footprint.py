@@ -36,6 +36,15 @@ class FootprintReplay(unittest.TestCase):
                 self.assertIn(diagnostic, result.stderr)
                 self.assertEqual(result.stdout, '')
 
+    def test_worker_failure_overrides_pass(self):
+        rows = RECEIPT.read_text().splitlines()
+        failure = 'LIVE-WORKER-FAIL line=64 Device or resource busy'
+        for i in (0, rows.index('FOOTPRINT-PASS'), len(rows)):
+            result = self.check('\n'.join(rows[:i] + [failure] + rows[i:]))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('worker reported failure', result.stderr)
+            self.assertEqual(result.stdout, '')
+
 
 if __name__ == '__main__':
     unittest.main()

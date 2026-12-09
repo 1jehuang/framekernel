@@ -9,6 +9,8 @@ events = []
 trees = {}
 controller = None
 for line in lines:
+    if line.startswith('LIVE-WORKER-FAIL'):
+        sys.exit('worker reported failure during footprint run')
     if line.startswith('[tree]'):
         match = re.fullmatch(r'\[tree\] roots=(\d+) data=(\d+) tables=(\d+) live=(\d+) cache=(\d+) ambiguous=(\d+) zero=(\d+) nonzero=(\d+) complete=(\d+)', line)
         if not match or len(rows) not in (2, 4) or len(rows) in trees:
