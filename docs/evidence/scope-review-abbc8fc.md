@@ -2,6 +2,10 @@
 
 **Disposition: not approved for mutually untrusted tenants.** This worksheet pins a source revision for review; it does not select a production image or authorize measurement or deployment.
 
+**Do not promote this image.** When QEMU TCG exposed SMAP, the pinned EFI still reported `smap=unsupported`. Its static usercopy checks below are not runtime evidence of SMAP enforcement. Commit `c9d4aa0` corrects CPU feature detection; keep this worksheet as historical evidence rather than substituting a new digest in place.
+
+The separate corrected test EFI had SHA-256 `4ea193e91557977fb14bdbb707d1ff6b4212800f7defff7b6922dccd64d1bfc0`. With SMEP exposed in both boots, SMAP enabled produced the stray-read fault receipt; SMAP hidden produced the unsupported receipt. Both guests passed the usercopy fault checks and exited 33. Local logs in `smap-fix.5aGn7twF`: `on.log` SHA-256 `01bc78256f9421664ba7f3d547025cb1a1d9e111c49dab357ac5718b8295f6ee`; `off.log` SHA-256 `0411bb34fd9ef1fcd37df6638574547ce6e925a52d1ac43ab2373187ee70c73d`. Neither boot transfers the older image's other results or supplies release approval.
+
 | Input | Value |
 |---|---|
 | Source commit | `abbc8fc9cb961773b9bfb4ef65490411a00e7202` (Git tree, not the working directory) |
