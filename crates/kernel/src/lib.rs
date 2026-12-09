@@ -151,6 +151,12 @@ const JCODE_RO_DRIFT_FRAMES: u64 = 1024;
 #[cfg(any(target_os = "uefi", target_os = "none"))]
 const MEMCG_ACCEPT_MAX_INODES: usize = 2048;
 
+#[cfg(all(
+    feature = "memcg-peer-probe",
+    any(target_os = "uefi", target_os = "none")
+))]
+mod memcg_peer_probe;
+
 /// Report a failed workload sample as a structured acceptance failure
 /// (one greppable `[acceptance] FAIL` line) and fail the run, not a panic.
 #[cfg(any(target_os = "uefi", target_os = "none"))]
@@ -2909,8 +2915,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             } else if cfg!(feature = "memcg-peer-probe")
                 && dyn_vfs.read_file("/", "/bin/memcg_peer").is_ok()
             {
-                // Single BSP acceptance fixture: hold a peer-owned frame across a
-                // different Ring 3 tenant's OOM and waitpid, then launch the peer.
+                // Keep one peer frame across the victim OOM, independently of
+                // the transient AP service and later Ring 3 readback.
                 use core::sync::atomic::Ordering::Relaxed;
                 use hal::mm;
                 let mut dyn_vfs = dyn_vfs;
@@ -2925,12 +2931,16 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 let kills = linux_abi::memcg_oom_kills();
                 mm::set_current_domain(victim);
                 let vk = linux_abi::memcg_oom_kills();
+                #[cfg(feature = "memcg-peer-probe")]
+                memcg_peer_probe::start(victim, peer, vk);
                 let (_, status) = run_build_fixture(
                     dyn_vfs.fork(),
                     121,
                     "/bin/memcg_launch",
                     &["/bin/memcg_launch"],
                 );
+                #[cfg(feature = "memcg-peer-probe")]
+                memcg_peer_probe::finish();
                 let vt = hal::percpu::session_tenant();
                 assert_eq!(status, 0);
                 assert_eq!(linux_abi::memcg_oom_kills(), vk + 1);
