@@ -1,0 +1,10 @@
+NVMe command-timeout clean source: ecff774b1c832f9f1dd1eebb0619e3d84481a9d6
+NVMe refused read destinations unchanged: admin_timeout=true
+NVMe refused read destinations unchanged: admin_timeout=false
+NVMe outstanding probe: reset confirmed, probe frame unpinned and grant removed
+NVMe post-reset I/O: all 512 seeded bytes matched at sector 7
+NVMe late completion: both queues blocked until reset; fresh Identify passed
+NVMe outstanding probe: reset lost, same probe frame pinned and granted, retries refused
+NVMe post-reset host readback: sector 7 updated; sectors 6 and 8 preserved
+NVMe refused write host readback: all 512 seeded bytes at sector 0 preserved
+[rust-kernel] IOMMU: AMD-Vi unit 0 at 0xfed80000 translating (4-level, devtab 2 pages, select_all=false)

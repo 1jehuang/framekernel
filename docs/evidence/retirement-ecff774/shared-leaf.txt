@@ -1,0 +1,10 @@
+Shared leaf retirement clean source: ecff774b1c832f9f1dd1eebb0619e3d84481a9d6
+[rust-kernel] SMP bring-up ok: 4/4 CPUs online (BSP-only entry: 3 APs SYSCALL off, 0 refused)
+shared PTE retirement: all 4096 seeded bytes cleared on same-frame reuse
+shared PTE retirement: newer ACK for different root retained frame and charge
+shared PTE timeout: software walk absent before and after global flush
+shared PTE timeout: retained frame still charged and not reissued after global flush
+shared PTE alias: retiring one of two mappings preserved backing frame and charge
+shared PTE retirement: adjacent mapping preserved all 4096 bytes until its own retirement
+remote AP read live frame; missed shootdown retained frame and charge; full flush recovered
+shared PTE retirement: covered frame reused, later frame retained and charged
