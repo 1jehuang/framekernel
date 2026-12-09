@@ -52,7 +52,7 @@ class EvidenceGate(unittest.TestCase):
                 return git('rev-parse', 'HEAD')
 
             good = commit_checklist(head)
-            bad = commit_checklist(other)
+            bad = commit_checklist('\n\n' + other + '\n')
             checklist.write_text(head, encoding='utf-8')
             for revision, expected in [(good, 0), (bad, 1), (head, 1)]:
                 run = subprocess.run([sys.executable, VERIFY, '--repo', tmp, '--revision', revision],
@@ -61,7 +61,7 @@ class EvidenceGate(unittest.TestCase):
                 if revision == good:
                     self.assertIn(f'against {good}.', run.stdout)
                 elif revision == bad:
-                    self.assertIn('cannot establish ancestry', run.stderr)
+                    self.assertIn(f'{checklist.name}:3: {other}: cannot establish ancestry', run.stderr)
 
 
 if __name__ == '__main__':

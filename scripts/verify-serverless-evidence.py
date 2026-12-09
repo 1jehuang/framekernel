@@ -18,12 +18,13 @@ REFERENCE = re.compile(r'\b[0-9a-fA-F]{7,64}\b')
 
 
 def verify(repo, revision=None):
-    def git(*args):
-        return subprocess.check_output(['git', '--no-replace-objects', '-C', repo, *args], text=True).strip()
+    def git(*args, raw=False):
+        output = subprocess.check_output(['git', '--no-replace-objects', '-C', repo, *args], encoding='utf-8')
+        return output if raw else output.strip()
 
     head = git('rev-parse', '--verify', '--end-of-options', (revision or 'HEAD') + '^{commit}')
     checklist = ((repo / CHECKLIST).read_text(encoding='utf-8') if revision is None
-                 else git('cat-file', 'blob', f'{head}:{CHECKLIST.as_posix()}'))
+                 else git('cat-file', 'blob', f'{head}:{CHECKLIST.as_posix()}', raw=True))
     errors = []
     refs = {}
     for n, line in enumerate(checklist.splitlines(), 1):
