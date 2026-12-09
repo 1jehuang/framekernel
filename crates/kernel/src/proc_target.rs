@@ -107,3 +107,30 @@ mod tests {
         assert_eq!(own_entry("/proc/self", 7), None);
     }
 }
+    #[test]
+    fn two_byte_component_matches_canonical_task_name() {
+        let mut path = *b"/proc/00/maps";
+        for a in u8::MIN..=u8::MAX {
+            for b in u8::MIN..=u8::MAX {
+                path[6] = a;
+                path[7] = b;
+                let Ok(p) = core::str::from_utf8(&path) else {
+                    continue;
+                };
+                // Slash is a component separator, not part of a task name.
+                if a == b'/' || b == b'/' {
+                    continue;
+                }
+                let numeric = a.is_ascii_digit() && b.is_ascii_digit();
+                let candidate = if numeric {
+                    i64::from((a - b'0') * 10 + b - b'0')
+                } else {
+                    17
+                };
+                let expected = (numeric && a != b'0').then_some("maps");
+                assert_eq!(own_entry(p, candidate), expected, "{p:?}");
+                assert_eq!(own_entry(p, candidate + 1), None, "{p:?}");
+            }
+        }
+    }
+
