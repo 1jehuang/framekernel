@@ -2526,6 +2526,32 @@ mod reseed_tests {
     }
 
     #[test]
+    fn remote_kill_stays_in_scheduler_across_root_reuse() {
+        let (mut a, mut b) = (empty_sched(), empty_sched());
+        static HINT_A: AtomicU64 = AtomicU64::new(0);
+        static HINT_B: AtomicU64 = AtomicU64::new(0);
+        a.mail = crate::sigmail::SigMail::scheduler(&HINT_A);
+        b.mail = crate::sigmail::SigMail::scheduler(&HINT_B);
+        let proc = |pid| ProcessContext::new(pid, crate::vfs::CowVfs::new(4096));
+        let (sender, mut target_a, mut target_b) = (proc(1), proc(10), proc(10));
+        for s in [&mut a, &mut b] {
+            assert!(s.life.adopt(1, 7, 0x1000));
+            s.running[1] = Some((10, 1, false, (0, 10)));
+        }
+        assert_eq!(signal_real_pid(&sender, &mut b, 10, 10), Some(0));
+        assert!(!take_remote_signals(&mut a, &mut target_a));
+        assert_eq!(signal_real_pid(&sender, &mut a, 10, 12), Some(0));
+        assert!(a.life.begin_drain(1));
+        a.finish_root_drain(1);
+        assert!(a.life.adopt(1, 7, 0x1000));
+        assert!(!take_remote_signals(&mut a, &mut target_a));
+        assert!(crate::sigmail::may_have_mail(&HINT_B));
+        assert!(take_remote_signals(&mut b, &mut target_b));
+        assert_eq!(target_b.pending_signals(), signal::sigbit(10));
+        assert!(!crate::sigmail::may_have_mail(&HINT_B));
+    }
+
+    #[test]
     fn draining_root_preserves_peer_lifetime() {
         let (mut victim, mut peer) = (empty_sched(), empty_sched());
         assert!(victim.life.adopt(1, 7, 0x1000));
