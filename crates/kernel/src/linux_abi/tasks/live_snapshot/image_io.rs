@@ -1642,6 +1642,28 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
     Ok(id)
 }
 
+// Symbolic count, cap and row width. The input slice includes truncated
+// headers and payloads up to two complete shared-mapping records.
+#[cfg(kani)]
+#[kani::proof]
+fn prove_shm_table_wire_budget() {
+    let count: u64 = kani::any();
+    let cap: usize = kani::any();
+    let row: usize = kani::any();
+    let len: usize = kani::any();
+    let mut wire = [0u8; 120];
+    kani::assume(len <= wire.len());
+    wire[..8].copy_from_slice(&count.to_le_bytes());
+    let mut reader = Rd::new(&wire[..len]);
+    let got = reader.table_count(cap, row);
+    let fits = len >= 8
+        && row != 0
+        && count as u128 <= cap as u128
+        && (count as u128) * (row as u128) <= len.saturating_sub(8) as u128;
+    assert_eq!(got, fits.then_some(count as usize));
+    assert_eq!(reader.i, if len >= 8 { 8 } else { 0 });
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
