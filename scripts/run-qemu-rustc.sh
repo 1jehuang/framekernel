@@ -87,6 +87,7 @@ elif [[ -z "${JCODE_INPUT_STAGE:-}" ]]; then
     )
   fi
 fi
+bash "$ROOT/scripts/check-sandbox-receipts.sh" "$SERIAL_LOG"
 for marker in "${mode_markers[@]}" \
   'SSE canary preserved across syscall + demand page fault!' \
   'fork acceptance: child write isolated and status reaped' \
@@ -101,8 +102,6 @@ for marker in "${mode_markers[@]}" \
   'scripted acceptance 42-realloc passed' \
   'scripted acceptance 44-timed-waits-linux passed' \
   'scripted acceptance 45-lld-wrap passed' \
-  'scripted acceptance 46-rooted-handle passed' \
-  'scripted acceptance 47-bwrap passed' \
   'scheduler acceptance: pingpong/hog/futex passed' \
   'K-d tickless idle: bsp_timer_irqs='; do
   if ! grep -Fq "$marker" "$SERIAL_LOG"; then
