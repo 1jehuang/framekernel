@@ -24,3 +24,17 @@ fn unlinked_aliases_hold_one_charge_until_last_independent_close() {
     assert_eq!(v.usage().bytes, 4);
     assert_ne!(v.open_handle("/tmp/a").unwrap().0, a);
 }
+
+#[test]
+fn mkdir_reuses_only_a_closed_orphans_inode() {
+    let mut v = CowVfs::new(4);
+    v.set_max_inodes(1);
+    v.write_file("/", "/tmp/f", b"x").unwrap();
+    let (_, token) = v.open_handle("/tmp/f").unwrap();
+    v.unlink("/", "/tmp/f").unwrap();
+    assert_eq!(v.mkdir("/", "/tmp/d"), Err(VfsError::QuotaExceeded));
+    drop(token);
+    v.mkdir("/", "/tmp/d").unwrap();
+    assert_eq!(v.mkdir("/", "/tmp/e"), Err(VfsError::QuotaExceeded));
+    assert_eq!((v.usage().inodes, v.usage().bytes), (1, 0));
+}

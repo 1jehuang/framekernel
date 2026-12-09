@@ -2115,7 +2115,11 @@ impl VfsState {
         }
     }
 
-    fn admit_name(&self, path: &str) -> Result<(), VfsError> {
+    fn admit_name(&mut self, path: &str) -> Result<(), VfsError> {
+        self.after_orphan_refund(|s| s.check_name_capacity(path))
+    }
+
+    fn check_name_capacity(&self, path: &str) -> Result<(), VfsError> {
         if self.charges.contains_key(path) || self.charges.len() < self.max_inodes {
             Ok(())
         } else {
@@ -2204,16 +2208,22 @@ impl VfsState {
 
     /// Settle deferred last-close refunds only on a would-be quota denial.
     fn admitted_write_delta(&mut self, path: &str, len: usize) -> Result<usize, VfsError> {
-        let check = |s: &Self| {
-            s.admit_name(path)?;
+        self.after_orphan_refund(|s| {
+            s.check_name_capacity(path)?;
             let old = s.charges.get(path).copied().unwrap_or(0);
             (s.delta_bytes - old)
                 .checked_add(len)
                 .filter(|&n| n <= s.max_delta_bytes)
                 .ok_or(VfsError::QuotaExceeded)
-        };
+        })
+    }
+
+    fn after_orphan_refund<T>(
+        &mut self,
+        check: impl Fn(&Self) -> Result<T, VfsError>,
+    ) -> Result<T, VfsError> {
         let result = check(self);
-        if result.is_err() && !self.open.orphans.is_empty() {
+        if matches!(result, Err(VfsError::QuotaExceeded)) && !self.open.orphans.is_empty() {
             self.sweep();
             return check(self);
         }
