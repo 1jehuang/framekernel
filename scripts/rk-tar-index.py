@@ -20,6 +20,7 @@ import os
 import struct
 import sys
 import tarfile
+import tempfile
 
 NAME = ".rk-index"
 
@@ -80,17 +81,27 @@ def main(path):
     ti.mode = 0o444
     hdr = ti.tobuf(format=tarfile.USTAR_FORMAT)
     assert len(hdr) == 512
-    tmp = path + ".rk-index.tmp"
-    with open(path, "rb") as src, open(tmp, "wb") as out:
-        out.write(hdr)
-        out.write(data + b"\0" * (-size % 512))
-        src.seek(skip)
-        while True:
-            b = src.read(8 << 20)
-            if not b:
-                break
-            out.write(b)
-    os.replace(tmp, path)
+    tmp = None
+    try:
+        with open(path, "rb") as src, tempfile.NamedTemporaryFile(
+            dir=os.path.dirname(os.path.abspath(path)), prefix=".rk-index-", delete=False
+        ) as out:
+            tmp = out.name
+            out.write(hdr)
+            out.write(data + b"\0" * (-size % 512))
+            src.seek(skip)
+            while True:
+                b = src.read(8 << 20)
+                if not b:
+                    break
+                out.write(b)
+            out.flush()
+            os.fchmod(out.fileno(), os.fstat(src.fileno()).st_mode & 0o777)
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            os.unlink(tmp)
     print(f"rk-tar-index: {path}: {len(ents)} entries, index {size} B")
 
 

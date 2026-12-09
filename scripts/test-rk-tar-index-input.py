@@ -1,5 +1,6 @@
 import hashlib
 import io
+import runpy
 from pathlib import Path
 import struct
 import subprocess
@@ -7,9 +8,36 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 class IndexInput(unittest.TestCase):
+    def test_replace_failure_leaves_only_original(self):
+        index = runpy.run_path(str(Path(__file__).with_name('rk-tar-index.py')))['main']
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'root.tar'
+            with tarfile.open(p, 'w', format=tarfile.USTAR_FORMAT) as t:
+                t.addfile(tarfile.TarInfo('worker'))
+            before = p.read_bytes()
+            with patch('os.replace', side_effect=OSError('forced replace failure')):
+                with self.assertRaisesRegex(OSError, 'forced replace failure'):
+                    index(str(p))
+            self.assertEqual(p.read_bytes(), before)
+            self.assertEqual(list(Path(d).iterdir()), [p])
+
+    def test_private_archive_and_unrelated_sibling(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'root.tar'
+            with tarfile.open(p, 'w', format=tarfile.USTAR_FORMAT) as t:
+                t.addfile(tarfile.TarInfo('worker'))
+            p.chmod(0o600)
+            sibling = Path(d) / 'root.tar.rk-index.tmp'
+            sibling.write_bytes(b'unrelated')
+            subprocess.run([sys.executable, Path(__file__).with_name('rk-tar-index.py'), p], check=True, capture_output=True)
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(sibling.read_bytes(), b'unrelated')
+            self.assertEqual(set(Path(d).iterdir()), {p, sibling})
+
     def test_member_paths(self):
         for name, allowed in (('./bin//./worker', True), ('/bin/worker', False),
                               ('bin/../worker', False)):
