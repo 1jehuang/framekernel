@@ -7,6 +7,8 @@ dir=$(mktemp -d "${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}/ena-verdict-proof.XXXXXXX
 printf 'revision=%s evidence=%s\n' "$rev" "$dir"
 git -C "$root" archive "$rev" | tar -x -C "$dir"
 cd "$dir"
+# Resolve from the existing cache or fail; a replay must not fetch dependencies.
+export CARGO_NET_OFFLINE=true
 src=crates/hal/src/ena.rs
 cp "$src" original.rs
 harness=ena::proofs::prove_ena_stale_probe_verdict
