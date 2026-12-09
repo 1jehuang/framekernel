@@ -296,7 +296,10 @@ impl Drop for PipeReader {
     }
 }
 
+// Zero is reserved for reconstructed pipes. Saturation disables fresh grants.
+static PIPE_SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 struct PipeBuf {
+    serial: u64,
     data: VecDeque<u8>,
     writers: usize,
     /// Liveness of the read ends: every [`PipeReader`] (in an fd table, an
@@ -1427,6 +1430,7 @@ impl ProcessContext {
                                 // without one, the map drop leaves writers EPIPE.
                                 let token = Arc::new(());
                                 let buf = Arc::new(pipe_wake::PipeCell::new(PipeBuf {
+                                    serial: 0,
                                     data: if is_write && !internal {
                                         VecDeque::new()
                                     } else {
@@ -1619,6 +1623,13 @@ impl ProcessContext {
         let kobj = KOBJS.charge(2).map_err(|_| -ENFILE)?;
         let token = Arc::new(());
         let pipe = Arc::new(pipe_wake::PipeCell::new(PipeBuf {
+            serial: PIPE_SERIAL
+                .fetch_update(
+                    core::sync::atomic::Ordering::Relaxed,
+                    core::sync::atomic::Ordering::Relaxed,
+                    |n| n.checked_add(1),
+                )
+                .unwrap_or(0),
             data: VecDeque::new(),
             writers: 1,
             readers: Arc::downgrade(&token),
@@ -9480,7 +9491,21 @@ fn snapshot_ioctl(args: &SyscallArgs) -> Option<SyscallAction> {
     };
     Some(match args.a2 {
         RK_SNAP_FREEZE => tasks::freeze(args.a3),
-        RK_SNAP_THAW => tasks::thaw(args.a3),
+        RK_SNAP_THAW => tasks::thaw(args.a3, None),
+        // THAW_WORKER: { u64 snapshot; u32 worker_input; u32 worker_output; }
+        0x524b_000a => {
+            let mut req = [0u8; 16];
+            if let Err(e) = copy_in_current(args.a3, &mut req) {
+                return Some(SyscallAction::Return(e));
+            }
+            tasks::thaw(
+                u64::from_le_bytes(req[..8].try_into().unwrap()),
+                Some((
+                    u32::from_le_bytes(req[8..12].try_into().unwrap()),
+                    u32::from_le_bytes(req[12..].try_into().unwrap()),
+                )),
+            )
+        }
         RK_SNAP_ROLLBACK => SyscallAction::Return(tasks::rollback_files(args.a3)),
         RK_SNAP_DROP => SyscallAction::Return(tasks::drop_snapshot(args.a3, pid)),
         RK_SNAP_POST => {

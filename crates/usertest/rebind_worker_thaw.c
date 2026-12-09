@@ -1,0 +1,111 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define CHECK(x)                                                               \
+  do {                                                                         \
+    if (!(x)) {                                                                \
+      dprintf(2, "LIVE-WORKER-FAIL line=%d %m\n", __LINE__);                   \
+      _exit(1);                                                                \
+    }                                                                          \
+  } while (0)
+static void rpc(FILE *tx, FILE *rx, int i) {
+  char expected[256], line[512];
+  snprintf(expected, sizeof expected,
+           "{\"type\":\"result\",\"id\":%d,\"output\":\"    "
+           "1\\tframekernel-read-peer\\n\",\"title\":null,\"metadata\":null,"
+           "\"images\":[],\"error\":null}\n",
+           i);
+
+  CHECK(fprintf(tx,
+                "{\"type\":\"call\",\"id\":%d,\"name\":\"read\",\"input\":{"
+                "\"file_path\":\"/workspace/"
+                "peer.txt\"},\"session_id\":\"quota\",\"message_id\":\"m\","
+                "\"tool_call_id\":\"t%d\",\"working_dir\":\"/workspace\"}\n",
+                i, i) > 0 &&
+        fflush(tx) == 0);
+  if (!fgets(line, sizeof line, rx)) {
+    dprintf(2, "LIVE-RPC-NO-RESULT id=%d eof=%d error=%d\n", i, feof(rx),
+            ferror(rx));
+    _exit(2);
+  }
+
+  CHECK(strcmp(line, expected) == 0);
+  dprintf(1, "LIVE-RPC controller=%d id=%d ok\n", getpid(), i);
+}
+int main(void) {
+  int in[2], out[2], status;
+  CHECK(pipe(in) == 0 && pipe(out) == 0);
+  int worker = fork();
+  CHECK(worker >= 0);
+  if (!worker) {
+    CHECK(dup2(in[0], 0) == 0 && dup2(out[1], 1) == 1);
+    close(in[0]);
+    close(in[1]);
+    close(out[0]);
+    close(out[1]);
+    execle("/bin/jcode", "jcode", "server", "exec-worker", (char *)0,
+           (char *[]){"LD_LIBRARY_PATH=/usr/lib", "HOME=/workspace",
+                      "JCODE_NO_TELEMETRY=1", NULL});
+    _exit(127);
+  }
+  close(in[0]);
+  close(out[1]);
+  FILE *tx = fdopen(in[1], "w"), *rx = fdopen(out[0], "r");
+  CHECK(tx && rx);
+  int fd = open("/proc/rk/snapshot", O_RDONLY), id = -1;
+  CHECK(fd >= 0);
+  rpc(tx, rx, 1);
+  for (int n = 0; n < 8; ++n) {
+    id = ioctl(fd, 0x524b0001UL, 1UL);
+    if (id >= 0 || errno != EBUSY)
+      break;
+    usleep(10000);
+  }
+  CHECK(id >= 0);
+  if (!id) {
+    CHECK(!fclose(tx) && !fclose(rx));
+    CHECK(waitpid(-1, &status, 0) > 0 && status == 0);
+    _exit(0);
+  }
+  CHECK(!kill(worker, SIGKILL) && waitpid(worker, &status, 0) == worker &&
+        WIFSIGNALED(status));
+  dprintf(1, "REBIND-REAP\n");
+  // The original client never enters the restored tree. A new transport is
+  // delegated only after both pipes exist and both worker ends are validated.
+  int a[2], b[2];
+  CHECK(!pipe(a) && !pipe(b));
+  struct {
+    unsigned long long id;
+    unsigned input, output;
+  } req = {id, a[0], b[1]};
+  int other = fork();
+  CHECK(other >= 0);
+  if (!other) {
+    CHECK(ioctl(fd, 0x524b000aUL, &req) == -1 && errno == EPERM);
+    _exit(0);
+  }
+  CHECK(waitpid(other, &status, 0) == other && status == 0);
+  req.output = (unsigned)-1;
+  CHECK(ioctl(fd, 0x524b000aUL, &req) == -1 && errno == EBADF);
+  req.output = fileno(tx);
+  CHECK(ioctl(fd, 0x524b000aUL, &req) == -1 && errno == EINVAL);
+  CHECK(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD);
+  req.output = b[1];
+  int restored = ioctl(fd, 0x524b000aUL, &req);
+  CHECK(restored > 0);
+  CHECK(!close(a[0]) && !close(b[1]) && !fclose(tx) && !fclose(rx));
+  tx = fdopen(a[1], "w");
+  rx = fdopen(b[0], "r");
+  CHECK(tx && rx);
+  rpc(tx, rx, 2);
+  CHECK(!fclose(tx) && fgetc(rx) == EOF && feof(rx) && !fclose(rx));
+  CHECK(waitpid(restored, &status, 0) == restored && status == 0);
+  CHECK(!ioctl(fd, 0x524b0004UL, (unsigned long)id));
+  dprintf(1, "REBIND-PASS\n");
+  return 0;
+}

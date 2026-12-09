@@ -696,6 +696,7 @@ fn objects_from_blob(
             OBJ_PIPE => {
                 let token = Arc::new(());
                 let buf = Arc::new(pipe_wake::PipeCell::new(PipeBuf {
+                    serial: 0,
                     data: data.iter().copied().collect(),
                     writers: 0,
                     readers: Arc::downgrade(&token),
@@ -1677,6 +1678,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             pml4: root_pml4,
             vfs: workspace.snapshot(),
             frozen_mono_ns: mono_ns,
+            fresh_pipe_floor: None,
             owner: cur.pid,
             epoch,
             members,

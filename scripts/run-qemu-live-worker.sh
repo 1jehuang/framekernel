@@ -20,8 +20,9 @@ cp -L /lib64/ld-linux-x86-64.so.2 "$D/root/lib64/"
 fixture=live_worker_thaw
 case "${LIVE_TRANSPORT:-internal}" in
   internal) ;;
+  rebind) fixture=rebind_worker_thaw ;;
   external) fixture=external_worker_thaw ;;
-  *) echo 'LIVE_TRANSPORT must be internal or external' >&2; exit 2 ;;
+  *) echo 'LIVE_TRANSPORT must be internal, external or rebind' >&2; exit 2 ;;
 esac
 cc -Wall -Wextra -Werror -O2 -static "crates/usertest/$fixture.c" -o "$D/root/bin/snap_xboot"
 sha256sum "$PEER_WORKER_BIN" "$D/root/bin/jcode" > "$D/worker.sha256"
@@ -41,7 +42,9 @@ scripts/stall-run.sh 90 "$D/serial.log" timeout 240 qemu-system-x86_64 -machine 
   -drive format=raw,file=fat:rw:"$D/esp" -drive file="$D/nvme.img",format=raw,if=none,id=nvm -device nvme,serial=rustkernel,drive=nvm \
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot || rc=$?
 [[ $rc == 33 ]] || { tail -40 "$D/serial.log"; exit 1; }
-if [[ $fixture == external_worker_thaw ]]; then
+if [[ $fixture == rebind_worker_thaw ]]; then
+  diff -u <(printf '%s\n' REBIND-REAP REBIND-PASS) <(tr -d '\r' < "$D/serial.log" | grep '^REBIND-')
+elif [[ $fixture == external_worker_thaw ]]; then
   diff -u <(printf '%s\n' EXT-RPC-1 EXT-THAW-EOF-EPIPE EXT-RESTORED-WORKER-EXIT-0 EXT-RPC-2 EXT-PASS) <(tr -d '\r' < "$D/serial.log" | grep '^EXT-')
 else
   python3 scripts/check-live-worker-thaw.py "$D/serial.log"

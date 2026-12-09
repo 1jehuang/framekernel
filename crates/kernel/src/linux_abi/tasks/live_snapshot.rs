@@ -33,6 +33,7 @@ struct LiveSnapshot {
     pml4: u64,
     vfs: crate::vfs::VfsSnapshot,
     frozen_mono_ns: u64,
+    fresh_pipe_floor: Option<u64>,
     /// Pid that took the snapshot: only it (or its descendants' thaws) may use it.
     owner: i64,
     /// Session epoch it was taken in (`snap_scope::may_resolve`).
@@ -468,6 +469,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             pml4,
             vfs,
             frozen_mono_ns: t0,
+            fresh_pipe_floor: Some(PIPE_SERIAL.load(Ordering::Relaxed)),
             owner: cur.pid,
             epoch,
             members,
@@ -483,7 +485,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
 
 /// Spawn a runnable child of the caller from snapshot `id` (and, for a tree
 /// snapshot, its descendants under it); returns the root clone's pid.
-pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
+pub(in crate::linux_abi) fn thaw(id: u64, bind: Option<(u32, u32)>) -> SyscallAction {
     let t0 = now_ns();
     let mut g = cur_proc().lock();
     let mut s = SCHED.lock();
@@ -496,6 +498,29 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     let snap = match snaps.resolve(id, cur.pid) {
         Ok(s) => s,
         Err(e) => return SyscallAction::Return(e),
+    };
+    // Validate both capabilities under the caller lock before reserving any
+    // child resources. Imported snapshots have no live pipe generation.
+    let pipes = if let Some((input, output)) = bind {
+        let ([member], Some(floor)) = (snap.members.as_slice(), snap.fresh_pipe_floor) else {
+            return SyscallAction::Return(-EINVAL);
+        };
+        if !matches!(member.proc.fds.get(0), Some(Some(FdEntry::PipeRead(_))))
+            || !matches!(member.proc.fds.get(1), Some(Some(FdEntry::PipeWrite(_))))
+        {
+            return SyscallAction::Return(-EINVAL);
+        }
+        let (Some(Some(FdEntry::PipeRead(r))), Some(Some(FdEntry::PipeWrite(w)))) =
+            (cur.fds.get(input as usize), cur.fds.get(output as usize))
+        else {
+            return SyscallAction::Return(-EBADF);
+        };
+        if Arc::ptr_eq(&r.0, w) || r.0.lock().serial < floor || w.lock().serial < floor {
+            return SyscallAction::Return(-EINVAL);
+        }
+        Some((r.clone(), w.clone()))
+    } else {
+        None
     };
     let Some(ns) = store.namespace_ids.allocate() else {
         return SyscallAction::Return(-EAGAIN);
@@ -609,6 +634,18 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
                 let mut procs: Vec<&mut ProcessContext> =
                     tree.iter_mut().map(|t| &mut t.0).collect();
                 ProcessContext::sever_external_fds(&mut procs);
+                if let Some((r, w)) = pipes {
+                    let worker = &mut procs[1];
+                    *worker.fds.entry_mut(0).expect("validated worker stdin") =
+                        FdEntry::PipeRead(r);
+                    let out = worker.fds.entry_mut(1).expect("validated worker stdout");
+                    if let FdEntry::PipeWrite(old) = out {
+                        let mut p = old.lock();
+                        p.writers = p.writers.saturating_sub(1);
+                    }
+                    w.lock().writers += 1;
+                    *out = FdEntry::PipeWrite(w);
+                }
             }
             Some(())
         },
@@ -741,6 +778,7 @@ mod thaw_tests {
                     regs: UserRegs::default(),
                     pml4: 0,
                     frozen_mono_ns: marker,
+                    fresh_pipe_floor: None,
                     members: Vec::new(),
                     zombies: Vec::new(),
                     file_shm: Vec::new(),
