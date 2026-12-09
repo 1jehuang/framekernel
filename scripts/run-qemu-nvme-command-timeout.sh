@@ -106,6 +106,10 @@ s = s.replace(anchor, '''        for admin in [true, false] {
         }
         for b in &mut sector { *b ^= 0xff; }
         recovered_ctrl.write_sector(7, &sector)?;
+        let mut readback = [0; 512];
+        recovered_ctrl.read_sector(7, &mut readback)?;
+        assert_eq!(readback, sector, "post-reset guest write/read mismatch");
+        crate::kprintln!("NVMe post-reset guest readback: all 512 replacement bytes matched");
         drop(recovered_ctrl);
         crate::kprintln!("NVMe post-reset I/O: all 512 seeded bytes matched at sector 7");
         crate::kprintln!("NVMe late completion: both queues blocked until reset; fresh Identify passed");
@@ -149,6 +153,7 @@ for queue in true false; do
 done
 grep -aFq 'NVMe outstanding probe: reset confirmed, probe frame unpinned and grant removed' target/serial.log
 grep -aFq 'NVMe late completion: both queues blocked until reset; fresh Identify passed' target/serial.log
+grep -aFq 'NVMe post-reset guest readback: all 512 replacement bytes matched' target/serial.log
 grep -aFxq $'NVMe post-reset I/O: all 512 seeded bytes matched at sector 7\r' target/serial.log || grep -aFxq 'NVMe post-reset I/O: all 512 seeded bytes matched at sector 7' target/serial.log
 grep -aFq 'NVMe outstanding probe: reset lost, same probe frame pinned and granted, retries refused' target/serial.log
 # An administrative completion or guest-side buffer echo cannot satisfy this.
