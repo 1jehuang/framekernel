@@ -169,7 +169,7 @@ pub fn mount_tar_from_nvme(
         }
         // Validate the complete member name and USTAR version before doing
         // any I/O or reserving scratch space for its advertised payload.
-        archive_path(&header)?;
+        let path = archive_path(&header)?;
         let size = parse_octal(&header[124..136])?;
         let sectors = size.checked_add(511).ok_or("tar size overflow")? / 512;
         let next = lba
@@ -177,6 +177,12 @@ pub fn mount_tar_from_nvme(
             .and_then(|n| n.checked_add(sectors as u64))
             .filter(|&n| n <= end)
             .ok_or("truncated tar entry")?;
+        // The eager importer ignores unsupported member types and the root
+        // entry. Their body is not needed even to find the following header.
+        if path.is_empty() || !matches!(header[156], 0 | b'0' | b'5') {
+            lba = next;
+            continue;
+        }
         let capacity = sectors
             .checked_add(1)
             .and_then(|n| n.checked_mul(512))
@@ -465,6 +471,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bytes, &[7; 513]);
+    }
+
+    #[test]
+    fn nvme_skips_ignored_payload_but_imports_the_next_member() {
+        let mut tar = build_ustar(&[("ignored", &[1; 513]), ("kept", b"ok")]);
+        tar[156] = b'7';
+        let mut reads = Vec::new();
+        let mut vfs = CowVfs::new(16);
+        let count = mount_tar_from_nvme(
+            |lba, out| {
+                reads.push(lba);
+                sectors(&tar)(lba, out)
+            },
+            0,
+            (tar.len() / 512) as usize,
+            &mut vfs,
+        )
+        .unwrap();
+        assert_eq!(reads, [0, 3, 4, 5]);
+        assert_eq!(count, 1);
+        assert!(vfs.read_file("/", "/ignored").is_err());
+        assert_eq!(&*vfs.read_file("/", "/kept").unwrap(), b"ok");
     }
 
     #[test]
