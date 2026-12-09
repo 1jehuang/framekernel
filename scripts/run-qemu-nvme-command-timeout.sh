@@ -44,6 +44,8 @@ inject('    impl NvmeController {', '''
                     assert_eq!((mm::frame_stats().0, crate::iommu::usage()), before);
                 }
                 crate::kprintln!("NVMe outstanding probe: reset lost, same probe frame pinned and granted, retries refused");
+            } else {
+                crate::kprintln!("NVMe outstanding probe: reset confirmed, probe frame unpinned and grant removed");
             }
         }
         pub(super) fn check_late(&mut self, admin: bool) {
@@ -101,5 +103,6 @@ export CARGO_NET_OFFLINE=true IOMMU=1 RK_REQUIRE_IOMMU=1 QEMU_EXTRA_ARGS='-nic n
 mkdir -p target
 tar -cf target/dyn-rootfs.tar --files-from /dev/null
 timeout 300 scripts/run-qemu.sh | tee target/serial.log
+grep -aFq 'NVMe outstanding probe: reset confirmed, probe frame unpinned and grant removed' target/serial.log
 grep -aFq 'NVMe late completion: both queues blocked until reset; fresh Identify passed' target/serial.log
 grep -aFq 'NVMe outstanding probe: reset lost, same probe frame pinned and granted, retries refused' target/serial.log
