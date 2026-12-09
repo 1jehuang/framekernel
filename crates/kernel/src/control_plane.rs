@@ -271,6 +271,11 @@ pub fn selftest() -> Result<(), &'static str> {
     if bounded.fork_process(root) != Err(-crate::proc::EAGAIN)
         || bounded.spawn_root(owner, vfs.fork(), SandboxRng::from_hardware()) != Err(-crate::proc::EAGAIN)
         || bounded.spawn_root(peer, vfs.fork(), SandboxRng::from_hardware()) != Ok(3)
+        // PID 3 is a live peer, not the child's parent. Neither wait selector
+        // may consume the exit status or return the owner's retained slot.
+        || bounded.wait4(3, child as i64) != Err(-crate::proc::ECHILD)
+        || bounded.wait4(3, -1) != Err(-crate::proc::ECHILD)
+        || bounded.fork_process(root) != Err(-crate::proc::EAGAIN)
         || bounded.wait4(root, child as i64) != Ok((child, 17))
         || bounded.fork_process(root) != Ok(4)
         || bounded.fork_process(root) != Err(-crate::proc::EAGAIN)
