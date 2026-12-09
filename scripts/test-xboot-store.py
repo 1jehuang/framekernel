@@ -85,6 +85,23 @@ class Publication(unittest.TestCase):
         self.assertEqual(list(replacement.iterdir()), [])
         self.assertEqual(store.current(self.root / 'heads/ws'), new)
 
+    def test_missing_head_requires_initial_publication(self):
+        head = store.headpath(self.root, 'fresh')
+        with self.assertRaisesRegex(ValueError, 'workspace head changed'):
+            store.publish(self.root, 'fresh', b'first', self.old)
+        self.assertFalse(head.exists())
+        digest = store.publish(self.root, 'fresh', b'first')
+        self.assertEqual(store.publish(self.root, 'fresh', b'first'), digest)
+        with self.assertRaisesRegex(ValueError, 'workspace head changed'):
+            store.publish(self.root, 'fresh', b'second')
+        self.assertEqual(store.current(head), digest)
+
+    def test_invalid_expected_head_is_not_a_successful_retry(self):
+        for expected in ('', '../heads/ws', self.old.upper(), self.old + '\n'):
+            with self.assertRaisesRegex(ValueError, 'invalid expected head digest'):
+                store.publish(self.root, 'ws', b'old', expected)
+        self.assertEqual(store.read(self.root, 'ws'), b'old')
+
     def test_before_replace(self):
         self.crash('before-replace', b'old')
 
@@ -112,7 +129,8 @@ class Publication(unittest.TestCase):
         argv = [store.__file__, 'publish', str(self.root), 'ws', str(source), '--expected', self.old]
         with patch.object(Path, 'open', guarded_open), patch.object(sys, 'argv', argv), \
                 patch('sys.stdout', new_callable=io.StringIO) as output:
-            for _ in range(2):
+            for option in ('--expected', '--expected-head'):
+                argv[-2] = option
                 runpy.run_path(store.__file__, run_name='__main__')
             self.assertEqual(output.getvalue().splitlines(), [digest, digest])
             self.assertEqual(seen, {source, obj})

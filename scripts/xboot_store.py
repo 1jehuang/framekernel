@@ -109,6 +109,8 @@ def publish(root, workspace, data, expected=None, checkpoint=lambda point: None)
 
 
 def publish_stream(root, workspace, source, expected=None, checkpoint=lambda point: None):
+    if expected is not None and not re.fullmatch(r'[0-9a-f]{64}', expected):
+        raise ValueError('invalid expected head digest')
     head = headpath(root, workspace)
     objects = root / 'objects'
     digest = None
@@ -165,7 +167,7 @@ if __name__ == '__main__':
     parser.add_argument('root', type=Path)
     parser.add_argument('workspace')
     parser.add_argument('file', type=Path)
-    parser.add_argument('--expected', help='previous head digest (default: no head)')
+    parser.add_argument('--expected', '--expected-head', help='previous head digest (default: no head)')
     args = parser.parse_args()
     if args.action == 'publish':
         with args.file.open('rb') as source:
