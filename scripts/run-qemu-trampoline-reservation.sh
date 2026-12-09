@@ -89,3 +89,23 @@ PY
 log="$evidence/runtime-map-attribute.log"
 expect_refusal 'final UEFI map does not confirm AP trampoline reservation'
 grep -aF '[fixture] tagging confirmed trampoline reservation' "$log"
+# A correct type, address, and attribute are insufficient without a page.
+# Leave the firmware map intact; vary only the ownership predicate's input.
+python3 - <<'PY'
+from pathlib import Path
+s = Path('target/original.rs').read_text()
+start = s.index('            hal::boot::efi_loader_owns_page(')
+end = s.index('\n            )', start)
+call = s[start:end]
+assert call.count('d.number_of_pages,') == 1
+prefix = '''            let owned = hal::boot::efi_loader_owns_page(
+                d.ty, d.attribute, d.physical_start, d.number_of_pages, trampoline,
+            );
+            if owned { hal::kprintln!("[fixture] empty confirmed trampoline span"); }
+'''
+Path('crates/boot-uefi/src/uefi.rs').write_text(s[:start] + prefix + call.replace(
+    'd.number_of_pages,', 'if owned { 0 } else { d.number_of_pages },') + s[end:])
+PY
+log="$evidence/empty-reservation-span.log"
+expect_refusal 'final UEFI map does not confirm AP trampoline reservation'
+grep -aF '[fixture] empty confirmed trampoline span' "$log"
