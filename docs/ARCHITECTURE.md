@@ -199,6 +199,7 @@ Dependency direction is strictly acyclic:
     1. **Clocks & Timers**: Monotonic/realtime clocks resync cleanly against host/wall clock on resume without timer storms or backward jumps.
     2. **Device Quiescing**: All VirtIO queues (`blk`, `net`, `vsock`, `balloon`) drain/quiesce before freeze and reinitialize cleanly on restore.
     3. **Mandatory RNG Re-Seeding on Fork**: Every snapshot restore/fork MUST re-seed the kernel CSPRNG from `virtio-rng` / hardware `RDRAND`/`RDSEED` before returning to userspace so forked parallel agent sandboxes never share identical TLS nonces, UUIDs, or temp filenames.
+  - [x] A separate live worker thaw ioctl lets the snapshot owner bind two post-freeze pipe descriptors to a singleton child’s stdin/stdout. Ordinary THAW does not reconnect external endpoints. See [scope and QEMU acceptance](evidence/external-worker-thaw.md).
   - Network sockets and transient external pipes are either quiesced or cleanly invalidated (`EPIPE`/`ECONNRESET`) per policy on thaw.
   - **Live freeze/thaw/fork design (in-kernel, single host; serialization to S3/R2 is a later layer)**:
     - *Unit*: a `LiveSnapshot` of one tenant process tree, taken at a syscall boundary so every task is in a known state (user regs saved, no kernel stack to capture). Phase 1 covers a single-threaded process; phase 2 the whole tree (threads, parked/blocked tasks, intra-tree pipes); phase 3 serialization.
