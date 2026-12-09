@@ -1863,14 +1863,20 @@ impl VfsState {
                 _ => return Err(VfsError::NotDir),
             }
         }
-        self.admit_name(&new)?;
+        // Naming a tmpfile moves its charged slot, unlike adding a hard link.
+        // Refuse an unaccounted orphan before changing either namespace table.
+        let c = self
+            .charges
+            .get(&name)
+            .copied()
+            .ok_or(VfsError::QuotaExceeded)?;
         let t = Arc::make_mut(&mut self.open);
         let entry = t.orphans.remove(&name).ok_or(VfsError::NotFound)?;
         let o = t.opens.get_mut(&ino).expect("checked");
         o.name = new.clone();
         o.last = new.clone();
         o.linkable = false;
-        let c = self.charges.remove(&name).unwrap_or(0);
+        self.charges.remove(&name);
         self.charges.insert(new.clone(), c);
         self.overlay.insert(new.clone(), entry);
         Arc::make_mut(&mut self.inos).by_path.insert(new, ino);

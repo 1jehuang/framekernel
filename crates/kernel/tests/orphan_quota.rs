@@ -58,3 +58,24 @@ fn symlink_reuses_closed_orphan_bytes_without_a_quota_read() {
     );
     assert_eq!(v.usage().bytes, 4);
 }
+
+#[test]
+fn naming_tmpfile_transfers_its_existing_inode_slot() {
+    let mut v = CowVfs::new(4);
+    v.set_max_inodes(1);
+    let (key, token) = v.tmpfile("/tmp", 0o600, true).unwrap();
+    v.write_range("/", &key, 0, b"data").unwrap();
+    assert_eq!(v.mkdir("/", "/tmp/extra"), Err(VfsError::QuotaExceeded));
+    v.link_handle(&key, "/", "/tmp/named").unwrap();
+    assert_eq!(v.open_handle("/tmp/named").unwrap().0, key);
+    assert_eq!(v.delta_bytes(), 4);
+    assert_eq!(&*v.read_file("/", "/tmp/named").unwrap(), b"data");
+    assert_eq!(
+        v.link_handle(&key, "/", "/tmp/extra"),
+        Err(VfsError::QuotaExceeded)
+    );
+    drop(token);
+    assert_eq!(v.usage().inodes, 1);
+    v.unlink("/", "/tmp/named").unwrap();
+    assert_eq!(v.usage().inodes, 0);
+}
