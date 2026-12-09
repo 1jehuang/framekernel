@@ -57,6 +57,8 @@ echo "[verus] rev $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
 
 # Mutants: "root|file|python-replace-old|python-replace-new|what it breaks".
 MUTANTS=(
+  "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|if lo <= highest {|if lo < highest {|firmware scan skips overlap on highest occupied page"
+  "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|if lo <= b \&\& a <= hi {|if lo < b \&\& a <= hi {|firmware fallback accepts shared endpoint page"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|pages - 1 > u64::MAX / 4096 - lo|pages - 1 > u64::MAX / 4096|firmware span extends past last physical page"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|attributes \& EFI_MEMORY_RUNTIME == 0|attributes \& 0 == 0|runtime-tagged firmware descriptor admitted to allocator"
   "crates/hal/verus/boot.rs|crates/hal/src/boot.rs|if bytes % stride != 0 {|if false {|UEFI accepts a partial final memory descriptor"

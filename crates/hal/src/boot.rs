@@ -222,20 +222,69 @@ pub fn efi_page_span(start: u64, pages: u64) -> Option<(u64, u64)> {
 /// filtering conventional RAM. Sorted, disjoint input needs one read per
 /// descriptor. An out-of-order start inside the prior high-water mark needs
 /// a prefix scan, bounded by the fixed GetMemoryMap buffer.
-pub fn efi_ranges_disjoint(count: usize, mut read: impl FnMut(usize) -> Option<(u64, u64)>) -> bool {
-    let span = |entry: Option<(u64, u64)>| entry.and_then(|(s, n)| efi_page_span(s, n));
-    let mut highest = None;
-    for i in 0..count {
-        let Some((lo, hi)) = span(read(i)) else { return false };
-        if highest.is_some_and(|h| lo <= h) {
-            for j in 0..i {
-                let Some((a, b)) = span(read(j)) else { return false };
+#[cfg(not(verus_keep_ghost))]
+pub fn efi_ranges_disjoint(count: usize, read: impl Fn(usize) -> Option<(u64, u64)>) -> bool {
+    struct Firmware<F>(F);
+    impl<F: Fn(usize) -> Option<(u64, u64)>> PageSpans for Firmware<F> {
+        fn span(&self, i: usize) -> Option<(u64, u64)> {
+            (self.0)(i).and_then(|(s, n)| efi_page_span(s, n))
+        }
+    }
+    check_spans(count, &Firmware(read))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+trait PageSpans {
+    #[cfg(verus_keep_ghost)]
+    verus! { uninterp spec fn at(&self, i: usize) -> Option<(u64, u64)>; }
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == self.at(i)))]
+    fn span(&self, i: usize) -> Option<(u64, u64)>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn valid_span(v: Option<(u64, u64)>) -> bool {
+    match v { Some((a,b)) => a <= b, None => false }
+}
+spec fn apart(x: Option<(u64,u64)>, y: Option<(u64,u64)>) -> bool {
+    match (x,y) { (Some((a,b)), Some((c,d))) => b < c || d < a, _ => false }
+}
+spec fn disjoint<S: PageSpans>(s: &S, n: usize) -> bool {
+    &&& forall|k:usize| k < n ==> valid_span(#[trigger] s.at(k))
+    &&& forall|a:usize,b:usize| a < b < n ==> apart(#[trigger] s.at(a), #[trigger] s.at(b))
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == disjoint(s, count)))]
+fn check_spans<S: PageSpans>(count: usize, s: &S) -> bool {
+    let mut highest = 0;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        i <= count, disjoint(s,i),
+        forall|k:usize| k < i ==> (#[trigger] s.at(k)).unwrap().1 <= highest,
+        decreases count-i,
+    ))]
+    while i < count {
+        let Some((lo, hi)) = s.span(i) else { return false };
+        if lo > hi { return false; }
+        if lo <= highest {
+            let mut j = 0;
+            #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+                j <= i, i < count, s.at(i) == Some((lo,hi)),
+                forall|k:usize| k < j ==> apart(#[trigger] s.at(k), s.at(i)),
+                decreases i-j,
+            ))]
+            while j < i {
+                let Some((a, b)) = s.span(j) else { return false };
                 if lo <= b && a <= hi {
                     return false;
                 }
+                j += 1;
             }
         }
-        highest = Some(highest.map_or(hi, |h: u64| h.max(hi)));
+        highest = highest.max(hi);
+        i += 1;
     }
     true
 }
