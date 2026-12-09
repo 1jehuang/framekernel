@@ -24,15 +24,13 @@ const EINVAL: i64 = 22;
 const ENODEV: i64 = 19;
 
 /// `openat2` resolve flags (linux/openat2.h).
-const ROOTED_NO_MAGIC: u64 = 0x10 | 0x02;
 const RESOLVE_CACHED: u64 = 0x20;
-const BWRAP_RESOLVE: u64 = 0x10 | 0x02; // IN_ROOT | NO_MAGICLINKS
 
 /// Until constraints are enforced during the same walk that opens the file,
 /// do not advertise support for them. Unknown/unsupported bits are EINVAL.
 fn admit_open_resolution(resolve: u64) -> Result<(), i64> {
     match resolve {
-        0 | ROOTED_NO_MAGIC => Ok(()),
+        0 | BWRAP_RESOLVE => Ok(()),
         RESOLVE_CACHED => Err(-11), // EAGAIN: cannot guarantee a cache-only walk
         _ => Err(-EINVAL),
     }
@@ -153,13 +151,6 @@ impl ProcessContext {
         if let Err(e) = check_open_how(flags, mode) {
             return e;
         }
-        if resolve == BWRAP_RESOLVE {
-            return self
-                .read_user_cstr(path)
-                .and_then(|raw| self.open_rooted_path_fd(dirfd as i64, &raw, flags))
-                .map(|fd| fd as i64)
-                .unwrap_or_else(|e| e);
-        }
         if let Err(e) = admit_open_resolution(resolve) {
             return e;
         }
@@ -167,12 +158,23 @@ impl ProcessContext {
             Ok(r) => r,
             Err(e) => return e,
         };
-        let result = if resolve == ROOTED_NO_MAGIC {
+        let result = if resolve == BWRAP_RESOLVE {
             self.open_rooted_regular(dirfd as i64, &raw, flags)
         } else {
             self.open_at_raw(dirfd as i64, &raw, flags, mode as u16)
         };
         result.map(|fd| fd as i64).unwrap_or_else(|e| e)
+    }
+
+    /// A path-only fd is not a readable fd and must preserve the selected
+    /// object's identity. Validate the anchor, but decline unsupported path
+    /// descriptors rather than returning a readable or re-walkable file.
+    fn open_rooted_path_fd(&self, dirfd: i64, raw: &str, _flags: u64) -> Result<usize, i64> {
+        if raw.is_empty() {
+            return Err(-ENOENT);
+        }
+        self.rename_base(dirfd, ".")?;
+        Err(-EINVAL)
     }
 
     /// A confined lookup must consume the pinned object from the same walk.
@@ -437,7 +439,7 @@ mod tests {
     fn openat2_never_admits_unenforced_resolution_constraints() {
         for resolve in 0..=127 {
             let expected = match resolve {
-                0 | ROOTED_NO_MAGIC => Ok(()),
+                0 | BWRAP_RESOLVE => Ok(()),
                 32 => Err(-11),
                 _ => Err(-22),
             };
@@ -449,10 +451,9 @@ mod tests {
     #[test]
     fn rooted_absolute_names_do_not_ignore_bad_dirfds() {
         let mut p = ProcessContext::new(10, CowVfs::new(4096));
-        assert_eq!(p.open_rooted_path_fd(12345, "/", O_PATH), Err(-EBADF));
+        assert_eq!(p.open_rooted_regular(12345, "/", 0), Err(-EBADF));
         let f = p.open_path("/tmp/file", O_CREAT | 1).unwrap() as i64;
-        assert_eq!(p.open_rooted_path_fd(f, "/", O_PATH), Err(-ENOTDIR));
-        assert_eq!(p.open_rooted_path_fd(AT_FDCWD, "", O_PATH), Err(-ENOENT));
+        assert_eq!(p.open_rooted_regular(f, "/", 0), Err(-ENOTDIR));
     }
 
     #[test]
