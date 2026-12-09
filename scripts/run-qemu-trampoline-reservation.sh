@@ -109,3 +109,17 @@ PY
 log="$evidence/empty-reservation-span.log"
 expect_refusal 'final UEFI map does not confirm AP trampoline reservation'
 grep -aF '[fixture] empty confirmed trampoline span' "$log"
+# Keep the real allocation and its map descriptor. Only the ownership query
+# sees an interior byte instead of the page base; no jump target is changed.
+python3 - <<'PY'
+from pathlib import Path
+s = Path('target/original.rs').read_text()
+start = s.index('            hal::boot::efi_loader_owns_page(')
+end = s.index('\n            )', start)
+call = s[start:end]
+assert call.count('trampoline,') == 1
+Path('crates/boot-uefi/src/uefi.rs').write_text(s[:start] + call.replace(
+    'trampoline,', 'trampoline + 1,') + s[end:])
+PY
+log="$evidence/unaligned-target.log"
+expect_refusal 'final UEFI map does not confirm AP trampoline reservation'
