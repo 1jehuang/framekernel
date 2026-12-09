@@ -28,7 +28,10 @@ def verify(repo, revision=None):
     errors = []
     refs = {}
     for n, line in enumerate(checklist.splitlines(), 1):
-        for token in REFERENCE.findall(ARTIFACT.sub('', line)):
+        remainder = ARTIFACT.sub(' ', line)
+        if '`sha256:' in remainder:
+            errors.append(f'{CHECKLIST}:{n}: malformed SHA-256 artifact declaration')
+        for token in REFERENCE.findall(remainder):
             refs.setdefault(token.lower(), n)
     if not refs:
         errors.append(f'{CHECKLIST}: no evidence commit references found')

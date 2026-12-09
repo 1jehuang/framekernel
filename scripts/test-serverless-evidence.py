@@ -32,6 +32,10 @@ class EvidenceGate(unittest.TestCase):
                                 (f'{head[:7]} and `{blob}`', 'not a commit'),
                                 (f'{head[:7]} and `{other}`', 'cannot establish ancestry'),
                                 (head + ' `sha256:' + 'a' * 64 + '`', None),
+                                (head + ' `sha256:abc`', 'malformed SHA-256'),
+                                (head + ' `sha256:' + 'g' * 64 + '`', 'malformed SHA-256'),
+                                (head + ' `sha256:' + 'a' * 65 + '`', 'malformed SHA-256'),
+                                (head + ' `sha256:' + 'a' * 64, 'malformed SHA-256'),
                                 ('`sha256:' + 'a' * 64 + '`', 'no evidence'),
                                 (head + ' ' + 'a' * 64, 'missing'),
                                 ('no refs', 'no evidence')]:
