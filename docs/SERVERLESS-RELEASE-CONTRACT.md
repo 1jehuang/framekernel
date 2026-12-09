@@ -14,6 +14,19 @@ Scope: one Jcode exec-worker per environment; six routed tools (`bash`, `read`, 
 
 Assume the specified CPU, IOMMU and device operations honor their documented completion semantics, the compiler implements the proved source semantics, and trusted firmware, host operator and control plane are not malicious. Inventory each assumption against its implementation and pinned artifact. Physical attacks and a compromised control plane are outside this contract. Architectural disclosure, cross-tenant SMT execution and missing required switch barriers are **not** exclusions. Residual timing/cache channels are not claimed eliminated: document exposure and mitigation, obtain review, or keep the affected tenants on separate hosts. No opt-out IOMMU build qualifies.
 
+### Recording the scope decision
+
+Before measurement, copy this table into the candidate record and pin the contract revision, clean source revision, EFI digest, hardware/firmware configuration and intended admission stage. This is a template: **no exclusion is accepted here**. For each row record the evidence reviewed and the decision of both named people, with dates and references to their approvals. An empty cell, a role name without a decision, or a passing test is not approval.
+
+| Assumption or exclusion | Candidate evidence and remaining exposure | Release owner decision | Independent security reviewer decision |
+|---|---|---|---|
+| CPU, IOMMU and device completion semantics | Pending | Pending | Pending |
+| Compiler and linked artifact implement verified semantics | Pending | Pending | Pending |
+| Trusted firmware, host operator and control plane; physical attacks excluded | Pending | Pending | Pending |
+| Residual timing/cache channels and tenant placement restrictions | Pending | Pending | Pending |
+
+Record disagreements and restrictions rather than treating them as waivers. Keep mutually untrusted admission closed if any decision is missing. Even a completed scope record does not satisfy the hardware, performance or operational gates below.
+
 ## Candidate thresholds to test
 
 | Observable | Engineering gate |
