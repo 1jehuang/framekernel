@@ -19,10 +19,12 @@ def check(lines, sizes, rounds, rss=None):
         # The guest shares the serial console: a kernel print can precede the tag.
         record = line[line.index(PREFIX):].rstrip('\r\n')
         if rss is not None:
-            ready = re.fullmatch(r'\[rk-snap\] snap_(\d+)m ready git=[01] rss_mb=(\d+) samples=(\d+)', record)
+            ready = re.fullmatch(r'\[rk-snap\] snap_(\d+)m ready git=([01]) rss_mb=(\d+) samples=(\d+)', record)
             done = re.fullmatch(r'\[rk-snap\] snap_(\d+)m done', record)
             if ready:
-                size, actual_rss, actual_rounds = map(int, ready.groups())
+                size, git, actual_rss, actual_rounds = map(int, ready.groups())
+                if not git:
+                    raise ValueError('snapshot workload skipped Git setup and status')
                 if size not in sizes or size in started or (actual_rss, actual_rounds) != (rss, rounds):
                     raise ValueError('snapshot setup differs from requested run')
                 started.add(size)

@@ -14,6 +14,7 @@ class SnapshotSamples(unittest.TestCase):
         self.assertEqual(check([ready, *rows, done]), 5)
         for bad in ([*rows, ready, done], [ready, done, *rows], [ready, *rows],
                     [ready, ready, *rows, done], [ready, *rows, done, done],
+                    [ready.replace('git=1', 'git=0'), *rows, done],
                     [ready.replace('rss_mb=8', 'rss_mb=4'), *rows, done],
                     [ready.replace('samples=1', 'samples=2'), *rows, done]):
             with self.assertRaises(ValueError):
