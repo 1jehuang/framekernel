@@ -17,11 +17,4 @@ if [[ -d /srv/rk && -z "${JCODE_NO_LOCK:-}" ]]; then
   exec 8>/srv/rk/jcode-acceptance.lock
   flock -n 8 || { echo "[jcode-acceptance] another Jcode build holds the runner; waiting"; flock 8; }
 fi
-if [[ -n ${JOB_OUT:-} ]]; then
-  # Reserve this job's stream before staging starts. Never publish a log
-  # left in target/ by a previous boot if this build fails before QEMU.
-  out=$(cd -- "$JOB_OUT" && pwd -P) || exit 1
-  export RUSTC_QEMU_SERIAL_LOG="$out/qemu-rustc.serial.log"
-  (set -C; : > "$RUSTC_QEMU_SERIAL_LOG") || exit 1
-fi
-exec "$ROOT/scripts/run-qemu-rustc.sh"
+exec bash "$ROOT/scripts/run-jcode-job.sh"
