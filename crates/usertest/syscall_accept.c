@@ -2065,7 +2065,32 @@ static int path_page_edge_accept(void) {
     return 0;
 }
 
+/* Exercise the constrained O_PATH lookup used by Bubblewrap's bind setup. */
+static int rooted_handle_accept(void) {
+    char root[] = "/tmp/rk-rooted-XXXXXX";
+    CHECK(mkdtemp(root) != NULL);
+    int d = open(root, O_DIRECTORY | O_PATH | O_CLOEXEC);
+    CHECK(d >= 0);
+    CHECK(mkdirat(d, "inner", 0700) == 0);
+    CHECK(symlinkat("/inner", d, "absolute") == 0);
+    const uint64_t how[3] = { O_PATH | O_DIRECTORY | O_CLOEXEC, 0, 0x12 };
+    struct stat expected, actual;
+    CHECK(fstatat(d, "inner", &expected, 0) == 0);
+    const char *paths[] = { "/inner", "../../inner", "absolute" };
+    for (size_t i = 0; i < sizeof(paths)/sizeof(paths[0]); ++i) {
+        int fd = syscall(SYS_openat2, d, paths[i], how, sizeof(how));
+        CHECK(fd >= 0 && fstat(fd, &actual) == 0);
+        CHECK(actual.st_ino == expected.st_ino && actual.st_dev == expected.st_dev);
+        CHECK(close(fd) == 0);
+    }
+    CHECK(unlinkat(d, "absolute", 0) == 0 && unlinkat(d, "inner", AT_REMOVEDIR) == 0);
+    CHECK(close(d) == 0 && rmdir(root) == 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--rooted-handle"))
+        return rooted_handle_accept();
     if (argc == 2 && !strcmp(argv[1], "--pipe-splice-race"))
         return pipe_splice_race_accept();
     if (argc == 2 && !strcmp(argv[1], "--append-visibility"))
