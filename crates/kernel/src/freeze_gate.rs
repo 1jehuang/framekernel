@@ -36,6 +36,27 @@ mod tests {
     use super::running_in_tree;
 
     #[test]
+    fn reverse_ordered_parked_chain_does_not_hide_running_member() {
+        // Enumerate a long chain leaf-first so a single forward pass cannot
+        // discover every ancestor. An unrelated active peer must not stall it.
+        let parked: alloc::vec::Vec<_> = (2..=65).rev().map(|pid| (pid, pid - 1)).collect();
+        for parent in 1..=65 {
+            let active = [(99, parent), (101, 100)];
+            assert!(running_in_tree(
+                parked.iter().copied(),
+                active.iter().copied(),
+                1
+            ));
+        }
+        let unrelated = [(1, 0), (101, 100)];
+        assert!(!running_in_tree(
+            parked.iter().copied(),
+            unrelated.iter().copied(),
+            1
+        ));
+    }
+
+    #[test]
     fn grandchild_running_elsewhere_blocks_freeze() {
         let parked = [(2, 1), (3, 2)];
         assert!(running_in_tree(
