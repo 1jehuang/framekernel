@@ -2182,12 +2182,7 @@ impl VfsState {
                 None => return Err(VfsError::NotFound),
             }
         }
-        self.admit_name(&path)?;
-        let delta = self
-            .delta_bytes
-            .checked_add(target.len())
-            .filter(|n| *n <= self.max_delta_bytes)
-            .ok_or(VfsError::QuotaExceeded)?;
+        let delta = self.admitted_write_delta(&path, target.len())?;
         let payload = LinkTarget::new(&self.retention, target)?;
         self.delta_bytes = delta;
         self.charges.insert(path.clone(), target.len());

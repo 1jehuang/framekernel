@@ -38,3 +38,23 @@ fn mkdir_reuses_only_a_closed_orphans_inode() {
     assert_eq!(v.mkdir("/", "/tmp/e"), Err(VfsError::QuotaExceeded));
     assert_eq!((v.usage().inodes, v.usage().bytes), (1, 0));
 }
+
+#[test]
+fn symlink_reuses_closed_orphan_bytes_without_a_quota_read() {
+    let mut v = CowVfs::new(4);
+    v.write_file("/", "/tmp/f", b"four").unwrap();
+    let (_, token) = v.open_handle("/tmp/f").unwrap();
+    v.unlink("/", "/tmp/f").unwrap();
+    assert_eq!(
+        v.symlink(b"dest", "/", "/tmp/l"),
+        Err(VfsError::QuotaExceeded)
+    );
+    drop(token);
+    v.symlink(b"dest", "/", "/tmp/l").unwrap();
+    assert_eq!(&*v.readlink("/", "/tmp/l").unwrap(), b"dest");
+    assert_eq!(
+        v.symlink(b"x", "/", "/tmp/extra"),
+        Err(VfsError::QuotaExceeded)
+    );
+    assert_eq!(v.usage().bytes, 4);
+}
