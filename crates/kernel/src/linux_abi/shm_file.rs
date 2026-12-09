@@ -34,6 +34,9 @@ pub(crate) struct FileBack {
     pub(crate) key: String,
     vfs: CowVfs,
     _open: Arc<OpenToken>,
+    /// Serializes syscall writebacks from dirty take through VFS publication.
+    /// Never acquired by the scheduler or snapshot path.
+    writeback: SpinLock<()>,
     /// `writeback_dirty` calls between their take and their copy.
     inflight: AtomicUsize,
     /// Ghost: writebacks of this object (cost tests).
@@ -127,6 +130,7 @@ pub(crate) fn get_or_create(vfs: &CowVfs, key: &str) -> Option<Arc<ShmObject>> {
         key: String::from(key),
         vfs: vfs.share(),
         _open: open,
+        writeback: SpinLock::new(()),
         inflight: AtomicUsize::new(0),
         #[cfg(test)]
         wb: AtomicUsize::new(0),
@@ -158,6 +162,9 @@ pub(crate) fn writeback_dirty(cur: &super::ProcessContext, o: &Arc<ShmObject>) {
     };
     #[cfg(test)]
     f.wb.fetch_add(1, Ordering::Relaxed);
+    // An exiting mapper may already have taken the dirty pages. An empty
+    // set is not evidence of coherence until that caller has published.
+    let _publish = f.writeback.lock();
     let taken = {
         let _pages = o.pages();
         f.inflight.fetch_add(1, Ordering::SeqCst);
@@ -395,6 +402,30 @@ mod tests {
         let (m0, n0) = (wb(&om), wb(&on));
         assert_eq!(&*p.file_data("/", "/tmp/m").unwrap().to_vec(), b"m");
         assert_eq!((wb(&om) - m0, wb(&on) - n0), (1, 0));
+    }
+
+    #[test]
+    fn read_waits_for_peer_writeback_publication() {
+        let mut v = CowVfs::new(1 << 20);
+        v.write_file("/", "/tmp/m", b"old").unwrap();
+        let (key, _tok) = v.open_handle("/tmp/m").unwrap();
+        let obj = get_or_create(&v, &key).unwrap();
+        let file = obj.file.as_ref().unwrap();
+        // Pause a peer after its dirty take, before publishing to the VFS.
+        let publishing = file.writeback.lock();
+        let view = v.share();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                let proc = super::super::ProcessContext::new(9, view);
+                proc.file_data("/", "/tmp/m").unwrap().to_vec()
+            });
+            while file.wb.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            v.write_file("/", &key, b"new").unwrap();
+            drop(publishing);
+            assert_eq!(reader.join().unwrap().as_slice(), b"new");
+        });
     }
 
     #[test]
