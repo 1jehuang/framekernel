@@ -9,9 +9,12 @@ git -C "$root" archive "$rev" | tar -x -C "$dir"
 cd "$dir"
 src=crates/hal/src/ena.rs
 cp "$src" original.rs
-prove() { cargo kani -p hal --lib --output-format terse --harness prove_ena_stale_probe_verdict; }
+harness=ena::proofs::prove_ena_stale_probe_verdict
+prove() { cargo kani -p hal --lib --output-format terse --harness "$harness" --exact; }
 prove >baseline.log 2>&1
-grep -Fq 'VERIFICATION:- SUCCESSFUL' baseline.log
+grep -Fxq "Checking harness $harness..." baseline.log
+grep -Fxq 'VERIFICATION:- SUCCESSFUL' baseline.log
+grep -Fxq 'Complete - 1 successfully verified harnesses, 0 failures, 1 total.' baseline.log
 for case in admission refusal fault count; do
   python3 - "$case" "$src" <<'PY'
 from pathlib import Path
@@ -29,6 +32,8 @@ Path(sys.argv[2]).write_text(s[:start] + body.replace(a, b) + s[end:])
 PY
   if prove >"$case.log" 2>&1; then echo "control survived: $case" >&2; exit 1; fi
   grep -Fxq 'Failed Checks: assertion failed: result == (admitted && refused && faults != 0).then_some(faults)' "$case.log"
-  grep -Fq 'VERIFICATION:- FAILED' "$case.log"
+  grep -Fxq "Verification failed for - $harness" "$case.log"
+  grep -Fxq 'VERIFICATION:- FAILED' "$case.log"
+  grep -Fxq 'Complete - 0 successfully verified harnesses, 1 failures, 1 total.' "$case.log"
   printf 'proof rejected control: %s\n' "$case"
 done
