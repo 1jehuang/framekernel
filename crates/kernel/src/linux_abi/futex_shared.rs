@@ -205,6 +205,46 @@ fn prove_shared_wake_credit_selection() {
     assert_eq!(table.0.as_slice(), &expected);
 }
 
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn prove_parked_callback_handoff() {
+    let key: u64 = kani::any();
+    let address: u64 = kani::any();
+    let caller: i64 = kani::any();
+    kani::assume(caller != 10 && caller != 20);
+    let still_parked: bool = kani::any();
+    let mut table = Table(
+        [
+            Waiter {
+                pid: 10,
+                tid: 11,
+                key,
+                woken: false,
+                parked: Some(address),
+            },
+            Waiter {
+                pid: 20,
+                tid: 21,
+                key,
+                woken: false,
+                parked: None,
+            },
+        ]
+        .to_vec(),
+    );
+    let mut callbacks = 0;
+    let n = table.wake(key, 1, caller, |pid, tid, va| {
+        assert_eq!((pid, tid, va), (10, 11, address));
+        callbacks += 1;
+        still_parked
+    });
+    assert_eq!((n, callbacks), (1, 1));
+    assert_eq!(table.0.len(), 1);
+    assert_eq!(table.take_woken(20, 21), !still_parked);
+    assert!(!table.take_woken(20, 21));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
