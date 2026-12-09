@@ -5,6 +5,8 @@ Scope: untrusted Jcode execution on shared AWS Nitro bare metal. These are end-t
 **December 8 release decision: do not admit mutually untrusted tenants on shared metal.**
 The following results narrow specific obligations. They are not all from the same clean image.
 
+**Local startup gate passed:** QEMU revision `4f51167d4dcf7c6c7ad7fde7f7e968e0a02fb488` passed the covered-mount fixture, all four strict sandbox receipts including real Bubblewrap, and the Jcode exec-worker check for 16 outstanding reads matched by request ID. Cancellation reaped the hook descendant and a follow-up request matched. Guest curl reached the host by address and via DNS. This supersedes the historical local startup failures below, not the shared-metal release decision. Evidence: `target/rooted-release-covered/run/qemu-rustc.serial.log` (SHA-256 `411749e041e61b234dc107350c313e7711af61853d89d74ede39d9b668e59286`), EFI SHA-256 `0391734628ae895ea604a6627221870e8ff317f70100e510212472a28ea2fdbb`.
+
 Immediate work, before closing the broader gates below:
 
 Candidate engineering thresholds, adversary capabilities, trusted assumptions and exclusion-signoff rules are in [the release contract](SERVERLESS-RELEASE-CONTRACT.md). No benchmark pass or operator approval is implied.
