@@ -14,7 +14,7 @@ key (UEFI `RkSnapKey`, boot-services-only). Its whole flow is pinned here:
            derived key lives only in the private `SEAL` static, read only by
            `seal_key` (private fn).
   use      every `seal_key()` result is bound as `(mut seal_k, tenant)` and `seal_k` is
-           used only as the first argument of `snapshot_seal::seal/open`
+           used only as the first argument of `snapshot_seal::seal_owned/open`
            and then wiped. Neither returns key bytes: `seal` emits
            body || tenant || HMAC tag, `open` a sub-slice of its input, and in
            `snapshot_seal.rs` `key` only reaches the HMAC constructor.
@@ -118,7 +118,7 @@ def check(files):
             left, right = b[:m.start()], b[m.end():]
             ok = (
                 (left.endswith('let (mut ') and right.startswith(', tenant) = seal_key();'))
-                or (left.endswith(('snapshot_seal::seal(&', 'snapshot_seal::open(&')) and right.startswith(', '))
+                or (left.endswith(('snapshot_seal::seal_owned(&', 'snapshot_seal::open(&')) and right.startswith(', '))
                 or right.startswith('.fill(0);')
                 or (left.endswith('core::hint::black_box(&') and right.startswith(');'))
             )
@@ -128,7 +128,7 @@ def check(files):
             errs.append(f"image_io::{name}: stack copy of the key is not wiped")
     # snapshot_seal: key reaches only the HMAC constructor.
     ss = src[SEAL_RS]
-    for fname in ("seal", "open", "tenant_key", "hmac_sha256", "mac"):
+    for fname in ("seal_owned", "open", "tenant_key", "hmac_sha256", "mac"):
         _, b = fn_body(ss, fname)
         if b is None:
             errs.append(f"snapshot_seal: {fname} not found")
@@ -142,10 +142,10 @@ def check(files):
 
 MUTANTS = [
     (IMAGE_IO, "fn seal_key() ->", "pub fn seal_key() ->", "seal_key exported"),
-    (IMAGE_IO, "    let sealed = snapshot_seal::seal(&seal_k, tenant, &body);",
-     "    let sealed = snapshot_seal::seal(&seal_k, tenant, &body); let _copy = seal_k;", "key copied next to an allowed seal call"),
+    (IMAGE_IO, "    let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE);",
+     "    let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE); let _copy = seal_k;", "key copied next to an allowed seal call"),
     (IMAGE_IO, "    let opened = snapshot_seal::open(&seal_k, tenant, sealed);\n    // Wipe the stack copy of the sealing key.\n    seal_k.fill(0);", "    let opened = snapshot_seal::open(&seal_k, tenant, sealed);", "import leaves the key stack copy unwiped"),
-    (SEAL_RS, "    out.extend_from_slice(&tag);", "    out.extend_from_slice(&tag);\n    out.extend_from_slice(key);",
+    (SEAL_RS, "    body.extend_from_slice(&tag);", "    body.extend_from_slice(&tag);\n    body.extend_from_slice(key);",
      "seal appends the key to the image"),
     (IMAGE_IO, "            host.fill(0);", "            SEAL_LEAK.lock().replace(host);", "raw host key stored"),
 ]
