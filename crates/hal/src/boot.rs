@@ -831,6 +831,55 @@ mod mem_quota_proofs {
 mod region_table_proofs {
     use super::*;
 
+    /// One transition from arbitrary table contents and any valid occupancy.
+    /// No assumption that the table is sorted, or that the stored total is
+    /// correct: this checks what the update changes, not firmware provenance.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn arbitrary_boot_region_update_preserves_unaffected_slots() {
+        let mut info = BootInfo::empty();
+        let n: usize = kani::any();
+        kani::assume(n <= MAX_MEMORY_REGIONS);
+        info.usable_region_count = n;
+        for r in &mut info.usable_regions {
+            r.start = kani::any();
+            r.len = kani::any();
+        }
+        let before = info.usable_regions;
+        let total: u64 = kani::any();
+        info.total_usable_bytes = total;
+        let start: u64 = kani::any();
+        let len: u64 = kani::any();
+        let extend = n != 0 && len != 0 && before[n - 1].end() == start;
+        let append = len != 0 && !extend && n < MAX_MEMORY_REGIONS;
+        info.push_usable_region(start, len);
+        assert_eq!(info.usable_region_count, n + usize::from(append));
+        assert_eq!(
+            info.total_usable_bytes,
+            total.saturating_add(if extend || append { len } else { 0 })
+        );
+        for (i, old) in before.iter().enumerate() {
+            let expected = if append && i == n {
+                MemoryRegion { start, len }
+            } else if extend && i + 1 == n {
+                MemoryRegion {
+                    start: old.start,
+                    len: old.len.saturating_add(len),
+                }
+            } else {
+                *old
+            };
+            assert_eq!(info.usable_regions[i], expected);
+        }
+        kani::cover!(extend, "tail extended");
+        kani::cover!(append, "new slot used");
+        kani::cover!(
+            n == MAX_MEMORY_REGIONS && len != 0 && !extend,
+            "full table refused"
+        );
+        kani::cover!(len == 0, "empty range skipped");
+    }
+
     #[kani::proof]
     #[kani::unwind(6)]
     fn full_boot_map_only_accounts_for_retained_bytes() {
