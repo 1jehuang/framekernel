@@ -1405,6 +1405,16 @@ mod tests {
             assert!(u.local.is_none());
             assert!(st.ext_frames().pop_tx().is_none());
             st.connect(&mut u, ep).unwrap();
+            let bound = u.local.expect("connected UDP socket owns a local port");
+            for forbidden in [
+                IpEndpoint::new(ep.addr, 54),
+                IpEndpoint::new(IpAddress::Ipv4(imds.into()), 80),
+            ] {
+                assert_eq!(st.connect(&mut u, forbidden), Err(EACCES));
+                assert_eq!(u.peer, Some(ep));
+                assert_eq!(u.local, Some(bound));
+                assert!(st.ext_frames().pop_tx().is_none());
+            }
             assert_eq!(
                 st.send(&mut u, b"x", Some(IpEndpoint::new(ep.addr, 54))),
                 Err(EACCES)
