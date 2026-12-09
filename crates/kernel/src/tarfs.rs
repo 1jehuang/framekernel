@@ -11,17 +11,29 @@ use alloc::vec::Vec;
 use crate::vfs::CowVfs;
 
 /// Parse an octal ASCII field from a 512-byte USTAR header.
-fn parse_octal(field: &[u8]) -> usize {
+fn parse_octal(field: &[u8]) -> Result<usize, &'static str> {
     let mut val = 0usize;
+    let mut digits = false;
+    let mut ended = false;
     for &b in field {
-        if b == 0 || b == b' ' {
-            break;
-        }
-        if (b'0'..=b'7').contains(&b) {
-            val = (val << 3) | ((b - b'0') as usize);
+        match b {
+            b'0'..=b'7' if !ended => {
+                digits = true;
+                val = val
+                    .checked_mul(8)
+                    .and_then(|v| v.checked_add((b - b'0') as usize))
+                    .ok_or("tar octal overflow")?;
+            }
+            b' ' if !digits && !ended => (),
+            0 | b' ' => ended = true,
+            _ => return Err("invalid tar octal field"),
         }
     }
-    val
+    if digits {
+        Ok(val)
+    } else {
+        Err("empty tar octal field")
+    }
 }
 
 /// Decode POSIX USTAR's prefix[155]/name[100] as one relative UTF-8 path.
@@ -80,7 +92,7 @@ pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
             break;
         }
         let full = archive_path(hdr)?;
-        let size = parse_octal(&hdr[124..136]);
+        let size = parse_octal(&hdr[124..136])?;
         let typeflag = hdr[156];
         off += 512;
 
@@ -99,7 +111,7 @@ pub fn mount_tar(vfs: &mut CowVfs, tar: &[u8]) -> Result<usize, &'static str> {
                 for (index, _) in full.match_indices('/').skip(1) {
                     let _ = vfs.mkdir("/", &full[..index]);
                 }
-                let mode = parse_octal(&hdr[100..108]) as u16 & 0o7777;
+                let mode = parse_octal(&hdr[100..108])? as u16 & 0o7777;
                 vfs.write_file_mode("/", &full, &tar[off..data_end], mode)
                     .map_err(|_| "tar vfs write failed")?;
                 count += 1;
@@ -158,7 +170,7 @@ pub fn mount_tar_from_nvme(
         // Validate the complete member name and USTAR version before doing
         // any I/O or reserving scratch space for its advertised payload.
         archive_path(&header)?;
-        let size = parse_octal(&header[124..136]);
+        let size = parse_octal(&header[124..136])?;
         let sectors = size.checked_add(511).ok_or("tar size overflow")? / 512;
         let next = lba
             .checked_add(1)
@@ -258,7 +270,7 @@ impl LazyTarIndex {
                 break;
             }
             let full = archive_path(&hdr)?;
-            let size = parse_octal(&hdr[124..136]);
+            let size = parse_octal(&hdr[124..136])?;
             let typeflag = hdr[156];
             let data_lba = lba + 1;
             let data_sectors = ((size as u64) + 511) / 512;
@@ -374,6 +386,24 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(reads, 6); // two headers, three payload sectors, first EOF header
         assert_eq!(&*vfs.read_file("/", "/bin/b").unwrap(), &[42; 513]);
+    }
+
+    #[test]
+    fn octal_fields_require_contiguous_digits_and_only_padding_afterward() {
+        assert_eq!(parse_octal(b"  0755\0 "), Ok(0o755));
+        assert_eq!(parse_octal(b"00000000000\0"), Ok(0));
+        for bad in [
+            &b""[..],
+            b"   \0",
+            b"12x3",
+            b"1\0x",
+            b"1 2",
+            b"08",
+            b"\x80\x01",
+        ] {
+            assert!(parse_octal(bad).is_err());
+        }
+        assert!(parse_octal(&[b'7'; 64]).is_err());
     }
 
     #[test]
@@ -500,7 +530,9 @@ mod kani_proofs {
     #[kani::unwind(13)]
     fn prove_tar_parse_octal_panic_free_and_bounded() {
         let f: [u8; 12] = kani::any();
-        assert!(parse_octal(&f) < 1usize << 36);
+        if let Ok(value) = parse_octal(&f) {
+            assert!(value < 1usize << 36);
+        }
     }
 
     /// `archive_path` = `has_ustar_magic` + `ustar_field` x2 + `join_path`,
