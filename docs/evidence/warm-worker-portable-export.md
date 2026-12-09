@@ -94,3 +94,23 @@ unchanged non-eventfd refusal. This identifies the next blocker as a watched
 local socket, not its peer topology or whether it can be safely restored.
 Diagnostic EFI SHA-256: `51387031a430610626441f875029c5b7a338b6fdfe1d67a50431e9a7b4b1d31a`.
 Serial SHA-256: `84cc507a239b28e4c7c8205e39e45457ed0daf049e07d434611af3b514c6977c`.
+
+### Watched local endpoint (`9ba624e`, private diagnostics)
+
+The same pinned worker completed its read RPC in bounded local KVM. Before
+freeze detached sockets, aggregate flags `0x10c3` indicated a watched stream
+with no Unix name/listener metadata, a live peer inbox in the captured tree,
+and an alias. No watched-end packet, rights or shutdown flag was observed.
+After detachment the exporter still saw an alias and same-table peer. These
+flags do not prove that there are no references outside the captured tree.
+No addresses, names, packet contents or descriptor numbers were logged by the
+classification. Diagnostic EFI SHA-256:
+`9cefdcd9b10880f8d105cbe5169748a266dce19f01acc3b28e07f61521da0214`.
+Serial SHA-256: `696567c38501c99242faf584b61230d45a9d8c4aa0564da8228210c84af7b241`.
+
+The frozen graph is insufficient for faithful reconstruction: registrations
+retain no local open-description identity, and detachment copies inboxes but
+allocates new per-slot links, nonblocking state and independent, clear EOF
+flags. The paired shutdown flags and alias sharing cannot be recovered by
+accepting the descriptor number as an object ID. Export remained `EINVAL`;
+the strict checker rejected the run. No import, thaw or hardware claim.

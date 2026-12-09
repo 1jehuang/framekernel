@@ -2518,6 +2518,45 @@ mod tests {
     }
 
     #[test]
+    fn foreign_local_watch_is_cut_and_not_rebound_by_fd_number() {
+        let mut p = ProcessContext::new(7, CowVfs::new(0));
+        let (watched, peer) = p.local_pair_kind(false, true, true).unwrap();
+        let Some(FdEntry::Local(foreign)) = p.fds.take(peer) else {
+            panic!("peer must stay alive outside the frozen table")
+        };
+        let ep = p.sys_epoll_create1(0) as usize;
+        let Some(FdEntry::Epoll(set)) = p.fds[ep].clone() else {
+            panic!()
+        };
+        set.lock().push(EpollItem {
+            fd: watched as i32,
+            events: 0x80002001,
+            data: 7,
+            event_identity: None,
+            reported: 0,
+            level: 0,
+        });
+        assert!(foreign.peer().upgrade().is_some());
+        ProcessContext::detach_snapshot_fds(&mut [&mut p], true);
+        let Some(FdEntry::Local(cut)) = &p.fds[watched] else {
+            panic!()
+        };
+        assert!(cut.peer().upgrade().is_none());
+        assert!(matches!(
+            fds_blob(&p, &mut ObjOut::default(), None),
+            Err(-22)
+        ));
+        // Missing and out-of-range target slots must not resolve a peer either.
+        for bad in [-1, MAX_FDS as i32] {
+            set.lock()[0].fd = bad;
+            assert!(matches!(
+                fds_blob(&p, &mut ObjOut::default(), None),
+                Err(-22)
+            ));
+        }
+    }
+
+    #[test]
     fn fds_share_objects_and_reject_forgeries() {
         let mut p = ProcessContext::new(7, CowVfs::new(0));
         let (r, w) = p.create_pipe().expect("pipe");
