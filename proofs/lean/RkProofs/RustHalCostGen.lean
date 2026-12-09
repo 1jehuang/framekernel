@@ -38,9 +38,9 @@ inductive Sys | mmap | munmap | mprotect
 /-- Over-approximation of the counters each real handler may bump (call
 closure over crates/kernel/src + crates/hal/src, merged by fn name). -/
 def sysMayCharge : Sys → List HalCost
-  | .mmap => [.Cr3Switch, .Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull, .PageZeroed, .FrameAlloc]
-  | .munmap => [.Cr3Switch, .Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull, .PageZeroed, .FrameAlloc]
-  | .mprotect => [.Cr3Switch, .Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull, .PageZeroed, .PtPageAlloc, .FrameAlloc]
+  | .mmap => [.Cr3Switch, .Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull, .PageZeroed, .PtPageAlloc, .FrameAlloc, .HeapAlloc]
+  | .munmap => [.Cr3Switch, .Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull, .PageZeroed, .PtPageAlloc, .FrameAlloc, .HeapAlloc]
+  | .mprotect => [.Cr3Switch, .Ipi, .TlbLocalPage, .TlbLocalFull, .TlbRemotePage, .TlbRemoteFull, .PageZeroed, .PtPageAlloc, .FrameAlloc, .HeapAlloc]
 
 def USER_MIN : Nat := 65536
 def USER_MAX : Nat := 140737488351232
