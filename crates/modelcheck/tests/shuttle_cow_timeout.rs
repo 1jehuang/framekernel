@@ -83,10 +83,7 @@ impl World {
 /// PCT (depth 3) plus random schedules (the fault-retry loop makes DFS
 /// unbounded); `MODELCHECK_ITERS` each, default 2000.
 fn check(f: impl Fn() + Send + Sync + 'static) {
-    let n: usize = std::env::var("MODELCHECK_ITERS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2000);
+    let n = modelcheck::shuttle_iterations();
     let f = std::sync::Arc::new(f);
     let g = f.clone();
     let _serial = modelcheck::shuttle_serial();

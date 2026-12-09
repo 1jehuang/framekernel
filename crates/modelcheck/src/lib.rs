@@ -47,3 +47,46 @@ pub fn shuttle_serial() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// Schedule budget for the host verification binaries. A configuration error
+/// must fail the binary, not satisfy a mutation test marked `should_panic`.
+pub fn shuttle_iterations() -> usize {
+    let value = match std::env::var("MODELCHECK_ITERS") {
+        Err(std::env::VarError::NotPresent) => return 2000,
+        Ok(raw) => raw.parse::<std::num::NonZeroUsize>().ok(),
+        Err(_) => None,
+    };
+    value
+        .unwrap_or_else(|| {
+            eprintln!("MODELCHECK_ITERS must be a positive schedule count");
+            std::process::exit(2)
+        })
+        .get()
+}
+
+#[cfg(test)]
+mod schedule_budget_tests {
+    #[test]
+    fn budget_in_child_process() {
+        if let Ok(want) = std::env::var("RK_TEST_EXPECT_SCHEDULE_COUNT") {
+            assert_eq!(super::shuttle_iterations(), want.parse::<usize>().unwrap());
+            return;
+        }
+        for (input, want, rc) in [
+            (None, 2000, 0),
+            (Some("7"), 7, 0),
+            (Some("0"), 0, 2),
+            (Some("many"), 0, 2),
+            (Some(""), 0, 2),
+        ] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "schedule_budget_tests::budget_in_child_process"])
+                .env_remove("MODELCHECK_ITERS")
+                .env("RK_TEST_EXPECT_SCHEDULE_COUNT", want.to_string());
+            if let Some(v) = input {
+                cmd.env("MODELCHECK_ITERS", v);
+            }
+            assert_eq!(cmd.output().unwrap().status.code(), Some(rc), "{input:?}");
+        }
+    }
+}

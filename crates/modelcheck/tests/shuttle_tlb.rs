@@ -10,10 +10,7 @@ use shuttle::thread;
 /// PCT (depth 3) plus uniform random schedules. Iterations scale with
 /// `MODELCHECK_ITERS` (default 2000 each) for long runs on the cloud runner.
 fn shuttle_check(f: impl Fn() + Send + Sync + 'static) {
-    let n: usize = std::env::var("MODELCHECK_ITERS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2000);
+    let n = modelcheck::shuttle_iterations();
     let f = std::sync::Arc::new(f);
     let g = f.clone();
     let _serial = modelcheck::shuttle_serial();

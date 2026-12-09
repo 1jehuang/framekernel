@@ -203,17 +203,11 @@ mod tests {
         }
     }
 
-    fn iters() -> usize {
-        std::env::var("MODELCHECK_ITERS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2000)
-    }
-
     fn check(m: Mut) {
+        let n = crate::shuttle_iterations();
         let _g = crate::shuttle_serial();
-        shuttle::check_pct(move || model(m), iters(), 3);
-        shuttle::check_random(move || model(m), iters());
+        shuttle::check_pct(move || model(m), n, 3);
+        shuttle::check_random(move || model(m), n);
     }
 
     #[test]
