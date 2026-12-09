@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Inject a deadline after a real doorbell but before observing any CQE.
 set -euo pipefail
+case "${1:-intel}" in
+    intel) mode=1; unit=VT-d ;;
+    amd) mode=amd; unit=AMD-Vi ;;
+    *) echo 'usage: run-qemu-nvme-command-timeout.sh [intel|amd]' >&2; exit 2 ;;
+esac
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/nvme-command.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
@@ -110,10 +115,11 @@ pub(crate) static WATCH: [core::sync::atomic::AtomicU64; 262] = [const { core::s
 """)
 PY
 unset CARGO_TARGET_DIR
-export CARGO_NET_OFFLINE=true IOMMU=1 RK_REQUIRE_IOMMU=1 QEMU_EXTRA_ARGS='-nic none'
+export CARGO_NET_OFFLINE=true IOMMU="$mode" RK_REQUIRE_IOMMU=1 QEMU_EXTRA_ARGS='-nic none'
 mkdir -p target
 tar -cf target/dyn-rootfs.tar --files-from /dev/null
 timeout 300 scripts/run-qemu.sh | tee target/serial.log
+grep -aE "IOMMU: $unit unit 0 at .* translating" target/serial.log
 for queue in true false; do
     grep -aFq "NVMe refused read destinations unchanged: admin_timeout=$queue" target/serial.log
 done
