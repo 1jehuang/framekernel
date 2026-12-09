@@ -1262,6 +1262,8 @@ fn block_and_retry_body(
             return a;
         }
     }
+    let sleep_and_io = [WaitOn::Sleep, IO];
+    let on = if spinning && on == [WaitOn::Sleep] { &sleep_and_io[..] } else { on };
     switch_out(regs, Some((on, deadline)), false).action(|| SyscallAction::SwitchThread(regs))
 }
 

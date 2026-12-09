@@ -1042,6 +1042,11 @@ static int t_mmap_shared_anon(void) {
 }
 // munmap (whole or part) in one process leaves the other's view intact, and
 // mprotect splits keep sharing.
+static int sr_start[2];
+static long long sr_now(void) { struct timespec t; if(clock_gettime(CLOCK_MONOTONIC,&t)) return -1; return (long long)t.tv_sec*1000000000+t.tv_nsec; }
+static long long sr_begin, sr_end;
+static void *sr_sleep(void *unused) { (void)unused; struct timespec delay={1,0}; sr_begin=sr_now(); if(write(sr_start[1],"s",1)!=1 || nanosleep(&delay,NULL)) return (void*)1; sr_end=sr_now(); return NULL; }
+static int t_sibling_sleep_pipe(void) { int msg[2],st; char c; pthread_t t; void *res; CHECK(pipe(sr_start)==0 && pipe(msg)==0); pid_t w=fork(); CHECK(w>=0); if(!w) { close(sr_start[1]); close(msg[0]); if(read(sr_start[0],&c,1)!=1 || usleep(100000) || write(msg[1],"x",1)!=1) _exit(1); _exit(0); } close(msg[1]); CHECK(pthread_create(&t,NULL,sr_sleep,NULL)==0); CHECK(read(msg[0],&c,1)==1 && c=='x'); long long seen=sr_now(); CHECK(pthread_join(t,&res)==0 && res==NULL); CHECK(waitpid(w,&st,0)==w && st==0); printf("SIBLING-CLOCK read_ns=%lld sleep_ns=%lld\n",seen-sr_begin,sr_end-sr_begin); CHECK(sr_begin>=0 && seen>=sr_begin && seen-sr_begin<1000000000LL && sr_end-sr_begin>=1000000000LL); return 0; }
 static int t_mmap_shared_anon_unmap(void) {
     unsigned char *a = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     CHECK(a != MAP_FAILED);
@@ -2160,6 +2165,7 @@ static const struct tcase cases[] = {
     {"msync_args", t_msync_args},
     {"mmap_sigbus", t_mmap_sigbus},
     {"mmap_shared_anon", t_mmap_shared_anon},
+    {"sibling_sleep_pipe", t_sibling_sleep_pipe},
     {"mmap_shared_anon_unmap", t_mmap_shared_anon_unmap},
     {"mmap_fixed_noreplace", t_mmap_fixed_noreplace},
     {"mprotect01", t_mprotect01},
