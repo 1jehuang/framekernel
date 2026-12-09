@@ -2,7 +2,10 @@
 # Test real bytes, not the hosted HAL's no-op physical-memory backend.
 set -euo pipefail
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/domain-scrub.XXXXXXXX")
+base=${JCODE_SCRATCH_DIR:-${TMPDIR:-/tmp}}
+tmp=$(mktemp -d "$base/domain-scrub.XXXXXXXX")
+evidence=$(mktemp -d "$base/domain-scrub-logs.XXXXXXXX")
+echo "Frame scrub evidence: $evidence"
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$root"; rev=$(git rev-parse HEAD); echo "Frame scrub clean source: $rev"
 git archive "$rev" | tar -x -C "$tmp"; cd "$tmp"
@@ -108,11 +111,12 @@ pub fn check_cross_domain_scrub() {
 PY
 unset CARGO_TARGET_DIR; export CARGO_NET_OFFLINE=true
 mkdir -p target; tar -cf target/dyn-rootfs.tar --files-from /dev/null
-run() { timeout 300 scripts/run-qemu.sh >target/serial.log 2>&1; }
-run || { tail -40 target/serial.log; exit 1; }
-grep -aF 'cross-domain same-frame scrub: 4096 bytes and charge refund verified' target/serial.log
-grep -aF 'cross-domain scrub: all 4096 bytes of the live competitor preserved' target/serial.log
-grep -aF 'contiguous scrub verified: all 12288 seeded bytes zero before caller use' target/serial.log
+run() { timeout 300 scripts/run-qemu.sh >"$evidence/$1.log" 2>&1; }
+printf '%s\n' "$rev" >"$evidence/revision"
+run positive || { tail -40 "$evidence/positive.log"; exit 1; }
+grep -aF 'cross-domain same-frame scrub: 4096 bytes and charge refund verified' "$evidence/positive.log"
+grep -aF 'cross-domain scrub: all 4096 bytes of the live competitor preserved' "$evidence/positive.log"
+grep -aF 'contiguous scrub verified: all 12288 seeded bytes zero before caller use' "$evidence/positive.log"
 cp crates/hal/src/mm.rs target/seeded-mm.rs
 # Negative control: omit only the final contiguous page.
 python3 - <<'PYM'
@@ -122,9 +126,9 @@ a = 'scrub_before_exposure(issued, count, zero_frame).ok()'
 assert s.count(a) == 1
 p.write_text(s.replace(a, 'scrub_before_exposure(issued, count.saturating_sub(1), zero_frame).ok()'))
 PYM
-rc=0; run || rc=$?
+rc=0; run omitted-page || rc=$?
 [[ $rc == 35 ]]
-grep -aF 'contiguous scrub mismatch: page 2 byte 0' target/serial.log
+grep -aF 'contiguous scrub mismatch: page 2 byte 0' "$evidence/omitted-page.log"
 cp target/seeded-mm.rs crates/hal/src/mm.rs
 # Negative control: leave just the last byte dirty on the charged path.
 python3 - <<'PY'
@@ -137,6 +141,6 @@ p.write_text(s.replace(a, '''scrub_before_exposure(issued, 1, |f| {
     })
 }'''))
 PY
-rc=0; run || rc=$?
+rc=0; run omitted-byte || rc=$?
 [[ $rc == 35 ]]
-grep -aF 'physical frame scrub mismatch at byte 4095' target/serial.log
+grep -aF 'physical frame scrub mismatch at byte 4095' "$evidence/omitted-byte.log"
