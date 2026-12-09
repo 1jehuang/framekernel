@@ -25,7 +25,7 @@ Before measurement, copy this table into the candidate record and pin the contra
 | Trusted firmware, host operator and control plane; physical attacks excluded | Pending | Pending | Pending |
 | Residual timing/cache channels and tenant placement restrictions | Pending | Pending | Pending |
 
-For the control-plane row, record whether the launcher can assign a previously used memory-charge domain to a different tenant. If reuse is forbidden, name the enforcement point and attach a candidate test showing refusal before launch. If reuse is supported, show the successor's available quota with retained cache pages and verify that later eviction refunds the correct owner once. A fresh session ID is not evidence of a fresh charge ledger (see `MEMCG-PEER.md`).
+For the control-plane row, record whether the launcher can assign a previously used memory-charge domain to a different tenant. If reuse is forbidden, name the enforcement point and attach a candidate test showing refusal before launch. If reuse is supported, show the successor's available quota with retained cache pages and verify that later eviction refunds the correct owner once. A fresh session ID is not evidence of a fresh charge ledger (see `MEMCG-PEER.md`). The [private workspace quota replay](evidence/exit-quota-c3ab86c3/README.md) measures logical disk blocks, not available memory frames. Do not use that result as the launcher refusal or charge-transfer test.
 
 Record disagreements and restrictions rather than treating them as waivers. Keep mutually untrusted admission closed if any decision is missing. Even a completed scope record does not satisfy the hardware, performance or operational gates below.
 
