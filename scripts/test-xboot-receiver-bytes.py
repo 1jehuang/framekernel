@@ -63,6 +63,19 @@ class ReceiverBytes(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'boot 4: ambiguous receiver image'):
                         check(self.run_dir)
 
+    def test_alias_cannot_hide_a_second_image(self):
+        for alias in ('./xboot/in.img', 'xboot/./in.img', 'xboot//in.img'):
+            for names in ((alias, 'xboot/in.img'), ('xboot/in.img', alias)):
+                with self.subTest(names=names):
+                    with tarfile.open(self.run_dir / 'rootfs3.tar', 'w') as archive:
+                        for name in names:
+                            data = self.payload if name == 'xboot/in.img' else b'other bytes'
+                            member = tarfile.TarInfo(name)
+                            member.size = len(data)
+                            archive.addfile(member, io.BytesIO(data))
+                    with self.assertRaisesRegex(ValueError, 'boot 3: noncanonical'):
+                        check(self.run_dir)
+
     def test_publication_chain(self):
         for name in ('published.digest', 'store/heads/workspace', 'export.img',
                      'store/objects/' + self.digest):

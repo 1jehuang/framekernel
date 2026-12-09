@@ -27,6 +27,11 @@ def check(run):
         with tarfile.open(run / f'rootfs{boot}.tar', 'r|') as archive:
             for member in archive:
                 if member.name != 'xboot/in.img':
+                    # tarfs::join_path skips empty and dot components. Do not
+                    # let an alternate spelling hide a second receiver entry.
+                    parts = [p for p in member.name.split('/') if p not in ('', '.')]
+                    if parts == ['xboot', 'in.img']:
+                        raise ValueError(f'boot {boot}: noncanonical receiver image path')
                     continue
                 if seen or not member.isfile():
                     raise ValueError(f'boot {boot}: ambiguous receiver image')
