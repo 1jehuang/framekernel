@@ -10,9 +10,8 @@ cd "$tmp"
 python3 - <<'PY'
 from pathlib import Path
 p=Path('crates/hal/src/tlb.rs');p.write_text(p.read_text()+'\npub(crate) fn migration_loaded_pcid() -> u16 { hw::current_pcid() }\n')
-p=Path('crates/hal/src/smp.rs'); s=p.read_text(); anchor='            crate::percpu::ap_idle_step();'; assert s.count(anchor)==1
-s=s.replace(anchor, '''            if index == 1 { migration_read(); }
-'''+anchor)
+p=Path('crates/hal/src/smp.rs'); s=p.read_text(); anchor='asm!("sti", "hlt", "cli", options(nomem, nostack));\n            }\n'; assert s.count(anchor)==1
+s=s.replace(anchor, anchor + '            if index == 1 { migration_read(); }\n')
 s+='''
 use core::sync::atomic::AtomicU64 as MigrationWord;
 static MIG_ROOT: MigrationWord = MigrationWord::new(0);

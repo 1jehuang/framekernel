@@ -18,8 +18,8 @@ def replace(file, anchor, text):
 # Observe the actual production responder cell, not a simulated ACK or a round count.
 replace('tlb.rs', 'static KERNEL_ROOT:', '''pub(crate) fn fixture_ack() -> u64 { GEN.acked(0) }
 static KERNEL_ROOT:''')
-replace('smp.rs', '            crate::percpu::ap_idle_step();', '''            if index == 1 { crate::uaccess::remote_revoke_step(); }
-            crate::percpu::ap_idle_step();''')
+normal_wake = 'asm!("sti", "hlt", "cli", options(nomem, nostack));\n            }\n'
+replace('smp.rs', normal_wake, normal_wake + '            if index == 1 { crate::uaccess::remote_revoke_step(); }\n')
 anchor = 'pub(crate) fn selftest()'
 replace('uaccess.rs', anchor, '''pub(crate) fn remote_revoke_step() {
     use core::sync::atomic::Ordering::{Acquire, Release};
