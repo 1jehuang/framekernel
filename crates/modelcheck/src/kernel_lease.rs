@@ -62,6 +62,9 @@ mod tests {
         sched: Mutex<()>,
         /// Each lessee CPU is on the leased root.
         on_root: [AtomicBool; N],
+        // Diagnostic edges for the blocking-hand-back mutant only.
+        needs_dock: [AtomicBool; N],
+        waiting_for_left: [AtomicBool; N],
         /// The root has been freed (0: live, 1: freeing started).
         freed: AtomicBool,
         /// Where the image ended: 1 put back, 2 slot.
@@ -90,14 +93,20 @@ mod tests {
         }
         // Enter the root (CR3 load) and run Ring 3 until a kernel entry.
         w.on_root[i].store(true, SeqCst);
-        assert!(!w.freed.load(SeqCst), "entered a freed root");
+        assert!(
+            !w.freed.load(SeqCst),
+            "lease root lifetime: entered a freed root"
+        );
         // Either a tick/syscall merges now, or it spins until recalled.
         let ticks = 2;
         for _ in 0..ticks {
             if w.lease[i].want.load(SeqCst) {
                 break;
             }
-            assert!(!w.freed.load(SeqCst), "ran on a freed root");
+            assert!(
+                !w.freed.load(SeqCst),
+                "lease root lifetime: ran on a freed root"
+            );
             thread::yield_now();
         }
         loop {
@@ -105,7 +114,10 @@ mod tests {
                 || *w.slot[i].lock().unwrap() = Some(42 + i as u64),
                 || {
                     if m.blocking_sched {
+                        w.needs_dock[i].store(true, SeqCst);
+                        assert!(!w.waiting_for_left[i].load(SeqCst), "lease wait cycle");
                         let _d = w.dock.lock().unwrap();
+                        w.needs_dock[i].store(false, SeqCst);
                         let _s = w.sched.lock().unwrap();
                         w.put_back[i].store(1, SeqCst);
                         return true;
@@ -133,10 +145,16 @@ mod tests {
         if m.left_early {
             w.lease[i].left();
             thread::yield_now();
-            assert!(!w.freed.load(SeqCst), "on a freed root");
+            assert!(
+                !w.freed.load(SeqCst),
+                "lease root lifetime: on a freed root"
+            );
             w.on_root[i].store(false, SeqCst);
         } else {
-            assert!(!w.freed.load(SeqCst), "on a freed root");
+            assert!(
+                !w.freed.load(SeqCst),
+                "lease root lifetime: on a freed root"
+            );
             w.on_root[i].store(false, SeqCst);
             w.lease[i].left();
         }
@@ -150,8 +168,17 @@ mod tests {
         for c in (0..N).filter(|&c| mine[c]) {
             if !m.no_wait {
                 while !w.lease[c].settled(ROOT) {
+                    if m.blocking_sched {
+                        // We hold dock until this particular CPU leaves; that CPU
+                        // cannot leave while blocked trying to acquire our dock.
+                        w.waiting_for_left[c].store(true, SeqCst);
+                        assert!(!w.needs_dock[c].load(SeqCst), "lease wait cycle");
+                    }
                     thread::yield_now();
                 }
+            }
+            if m.blocking_sched {
+                w.waiting_for_left[c].store(false, SeqCst);
             }
             w.lease[c].finish();
             if let Some(v) = w.slot[c].lock().unwrap().take() {
@@ -161,7 +188,10 @@ mod tests {
         // Teardown frees the root.
         w.freed.store(true, SeqCst);
         for c in 0..N {
-            assert!(!w.on_root[c].load(SeqCst), "freed a root a CPU is on");
+            assert!(
+                !w.on_root[c].load(SeqCst),
+                "lease root lifetime: freed a root a CPU is on"
+            );
         }
     }
 
@@ -170,6 +200,8 @@ mod tests {
             lease: core::array::from_fn(|_| Lease::new()),
             dock: Mutex::new(()),
             sched: Mutex::new(()),
+            needs_dock: core::array::from_fn(|_| AtomicBool::new(false)),
+            waiting_for_left: core::array::from_fn(|_| AtomicBool::new(false)),
             on_root: core::array::from_fn(|_| AtomicBool::new(false)),
             freed: AtomicBool::new(false),
             put_back: core::array::from_fn(|_| AtomicU64::new(0)),
@@ -216,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "lease root lifetime:")]
     fn mutant_left_before_leaving_root() {
         check(Mut {
             left_early: true,
@@ -225,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "lease wait cycle")]
     fn mutant_blocking_sched_in_hand_back() {
         check(Mut {
             blocking_sched: true,
@@ -234,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "lease root lifetime:")]
     fn mutant_reclaim_does_not_wait() {
         check(Mut {
             no_wait: true,
@@ -243,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "lease root lifetime:")]
     fn mutant_publish_after_dock() {
         check(Mut {
             publish_late: true,
