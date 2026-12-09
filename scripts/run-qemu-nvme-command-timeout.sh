@@ -157,15 +157,4 @@ grep -aFq 'NVMe post-reset guest readback: all 512 replacement bytes matched' ta
 grep -aFxq $'NVMe post-reset I/O: all 512 seeded bytes matched at sector 7\r' target/serial.log || grep -aFxq 'NVMe post-reset I/O: all 512 seeded bytes matched at sector 7' target/serial.log
 grep -aFq 'NVMe outstanding probe: reset lost, same probe frame pinned and granted, retries refused' target/serial.log
 # An administrative completion or guest-side buffer echo cannot satisfy this.
-python3 - <<'PY'
-with open('target/nvme-scratch.img', 'rb') as disk:
-    if disk.read(512) != bytes(1 + i % 255 for i in range(512)):
-        raise SystemExit('refused NVMe write changed LBA 0')
-    disk.seek(6 * 512)
-    expected = (bytes([0x39]) * 512, bytes(255 - ((i * 37 + 11) & 255) for i in range(512)), bytes([0x72]) * 512)
-    for lba, data in enumerate(expected, 6):
-        if disk.read(512) != data:
-            raise SystemExit(f'post-reset host readback mismatch at LBA {lba}')
-print('NVMe post-reset host readback: sector 7 updated; sectors 6 and 8 preserved')
-print('NVMe refused write host readback: all 512 seeded bytes at sector 0 preserved')
-PY
+python3 scripts/check-nvme-timeout-media.py target/nvme-scratch.img
