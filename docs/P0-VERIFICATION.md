@@ -1270,6 +1270,7 @@ themselves, which remain trusted:
 | `pci::proofs::prove_probe_bar_restores_and_sizes` | BAR sizing writes all-ones only with decode off, touches only command/BAR dwords, restores both exactly and returns the true size. **Found a bug:** a 64-bit BAR of exactly 4 GiB was reported unimplemented. Fixed. |
 | `pci::proofs::prove_assign_bar_decode_off_and_preserves_flags` | BAR programming happens with decode off; type bits are kept; only Memory Space is newly enabled |
 | `pci::proofs::prove_msix_enable_only_sets_enable_and_mask` | Against an arbitrary (malicious) capability list: terminates, makes at most one write, and that write only sets MSI-X Enable + Function Mask |
+| `pci::proofs::prove_msix_unmask_preserves_enable` | At `aecbd55`, arbitrary values on every config read: refusal writes nothing, success writes once to the enabled MSI-X header just read and changes no bit except Function Mask. Both outcomes reachable. Replay: `scripts/kani-harness.sh hal prove_msix_unmask_preserves_enable`. Removing the enabled-bit check in a clean archive failed the `!c.bad_write` assertion. This does not model physical interrupt delivery or DMA drain. |
 | `pci::proofs::prove_config_address_injective` | CONFIG_ADDRESS is injective and sets no reserved bits (dev/func are now masked) |
 | `lapic::proofs::prove_detect_never_leaves_x2apic` | `IA32_APIC_BASE` is never written with EXTD cleared, and EN is set afterwards |
 | `lapic::proofs::prove_register_access_in_bounds` | xAPIC MMIO stays in the 4 KiB page and is aligned; x2APIC uses only MSRs 0x800..=0x83F |
