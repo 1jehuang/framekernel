@@ -9,12 +9,16 @@ printf 'stale\n' > "$d/target/qemu-rustc.serial.log"
 cat > "$d/scripts/run-qemu-rustc.sh" <<'SH'
 #!/usr/bin/env bash
 set -eu
-if [[ $wrapper == jcode-acceptance ]]; then [[ -z ${JCODE_PREBUILT:-} ]]; else [[ $JCODE_PREBUILT == "$PWD/jcode-diag.bin" ]]; fi
+if [[ $wrapper == jcode-acceptance ]]; then
+  [[ -z ${JCODE_PREBUILT:-} && $JCODE_INPUT_STAGE == staged-source ]]
+else
+  [[ $JCODE_PREBUILT == "$PWD/jcode-diag.bin" && -z ${JCODE_INPUT_STAGE:-} ]]
+fi
 [[ $MODE != early ]] || exit 41
 printf 'current\n' > "$RUSTC_QEMU_SERIAL_LOG"
 SH
 chmod +x "$d/scripts/run-qemu-rustc.sh"
-cd "$d"; export JCODE_NO_LOCK=1 JCODE_PREBUILT=forbidden
+cd "$d"; export JCODE_NO_LOCK=1 JCODE_PREBUILT=forbidden JCODE_INPUT_STAGE=staged-source
 touch jcode-diag.bin
 for wrapper in jcode-acceptance diag-jcode-prebuilt; do
   export wrapper
