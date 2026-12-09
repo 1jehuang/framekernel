@@ -1250,15 +1250,12 @@ pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64>
     drop(snaps);
     report_breakdown(&img);
     let body = img.encode();
-    if body.len() > MAX_IMAGE - 8 - snapshot_seal::TAG {
-        return Err(-ENOMEM);
-    }
     let (mut seal_k, tenant) = seal_key();
-    let sealed = snapshot_seal::seal(&seal_k, tenant, &body);
+    let sealed = snapshot_seal::seal_owned(&seal_k, tenant, body, MAX_IMAGE);
     // Wipe the stack copy of the sealing key.
     seal_k.fill(0);
     core::hint::black_box(&seal_k);
-    Ok(sealed)
+    sealed.ok_or(-ENOMEM)
 }
 
 /// `[acct]` line: where an image's bytes go (pages by mapping kind, distinct

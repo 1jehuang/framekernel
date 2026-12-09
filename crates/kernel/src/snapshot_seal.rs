@@ -24,14 +24,27 @@ pub enum SealError {
     WrongTenant,
 }
 
-/// Seal `body` for `tenant`.
+#[cfg(test)]
 pub fn seal(key: &[u8; 32], tenant: u64, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(body.len() + 8 + TAG);
-    out.extend_from_slice(body);
-    out.extend_from_slice(&tenant.to_le_bytes());
-    let tag = hmac_sha256(key, &[&tenant.to_le_bytes(), body]);
-    out.extend_from_slice(&tag);
-    out
+    seal_owned(key, tenant, body.to_vec(), usize::MAX).unwrap()
+}
+
+/// Append the authenticated trailer, retaining the body allocation if it fits.
+pub(crate) fn seal_owned(
+    key: &[u8; 32],
+    tenant: u64,
+    mut body: Vec<u8>,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    if body.len().checked_add(8 + TAG)? > limit {
+        return None;
+    }
+    body.try_reserve_exact(8 + TAG).ok()?;
+    let owner = tenant.to_le_bytes();
+    let tag = hmac_sha256(key, &[&owner, &body]);
+    body.extend_from_slice(&owner);
+    body.extend_from_slice(&tag);
+    Some(body)
 }
 
 /// Verify a sealed image and return its body if it is authentic and was
@@ -78,6 +91,17 @@ fn mac(key: &[u8; 32], parts: &[&[u8]]) -> HmacSha256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_seal_exact_limit_and_spare_capacity() {
+        let mut body = Vec::with_capacity(41);
+        body.push(9);
+        let ptr = body.as_ptr();
+        assert!(seal_owned(&[0; 32], 7, body.clone(), 40).is_none());
+        let sealed = seal_owned(&[0; 32], 7, body, 41).unwrap();
+        assert_eq!(sealed.as_ptr(), ptr);
+        assert_eq!(open(&[0; 32], 7, &sealed), Ok(&[9][..]));
+    }
 
     #[test]
     fn tenant_keys_are_separated() {
