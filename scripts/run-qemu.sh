@@ -106,9 +106,4 @@ qemu-system-x86_64 \
 rc=$?
 set -e
 
-# isa-debug-exit(0x10) exits QEMU with (0x10 << 1) | 1 = 33
-if [[ "$rc" -eq 33 ]]; then
-  exit 0
-fi
-echo "QEMU exited with unexpected code: $rc" >&2
-exit "$rc"
+exec bash "$ROOT/scripts/qemu-guest-verdict.sh" "$rc"
