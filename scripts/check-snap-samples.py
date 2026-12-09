@@ -19,6 +19,8 @@ def check(lines, sizes, rounds):
         record = line[line.index(PREFIX):].rstrip('\r\n')
         if re.match(r'\[rk-snap\] snap_[0-9]+m (?:ready |kernel )', record):
             continue
+        if re.fullmatch(r'\[rk-snap\] snap_[0-9]+m done', record):
+            continue
         m = ROW.fullmatch(record)
         if not m:
             raise ValueError('malformed or failed snapshot sample: ' + line.strip())

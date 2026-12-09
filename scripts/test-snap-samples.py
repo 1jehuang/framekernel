@@ -12,8 +12,9 @@ class SnapshotSamples(unittest.TestCase):
         check = lambda lines: m['check'](lines, [4, 8], 2)
         self.assertEqual(check(reversed(rows)), 20)
         self.assertEqual(check(['[rk-snap] snap_4m ready git=1 rss_mb=4 samples=2',
-                                *rows, '[rk-snap] snap_4m kernel last_freeze_ns=50']), 20)
-        for bad in (rows[1:], rows[1:] + rows[1:2], rows + rows[:1],
+                                *rows, '[rk-snap] snap_4m kernel last_freeze_ns=50',
+                                '[rk-snap] snap_4m done\r\n']), 20)
+        for bad in (rows + ['[rk-snap] snap_4m done rc=1'], rows[1:], rows[1:] + rows[1:2], rows + rows[:1],
                     [rows[0].replace('rc=0', 'rc=1'), *rows[1:]],
                     [rows[0].replace('sample=0', 'sample=2'), *rows[1:]]):
             with self.assertRaises(ValueError):
