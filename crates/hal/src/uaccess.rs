@@ -776,6 +776,35 @@ pub(crate) fn selftest() -> Result<(), &'static str> {
         if copy_from_user(addr, &mut byte) != Ok(()) || byte != [0xa5] {
             return Err("usercopy failed after SMAP probe");
         }
+        // The pin defers reclamation, not PTE edits. Schedule a downgrade
+        // after the real write walk and force a local TLB miss, representing
+        // a copier that observes the new leaf before the writer gets its ACK.
+        let root = paging::active_pml4();
+        let mut downgraded = false;
+        let mut cow = None;
+        let revoked = crate::tlb::pinned_usercopy(|| {
+            copy_checked(
+                addr,
+                1,
+                write_check_stop_at_cow(root, &mut cow, active_entry),
+                || {
+                    downgraded = paging::protect_4k_stale(addr, PageFlags::USER_RO);
+                    crate::tlb::flush_page_local(addr);
+                    // SAFETY: single boot-test byte, still backed by `frame`.
+                    // The write to the now read-only leaf must take the #PF fixup.
+                    unsafe { instruction_copy::to_user(addr, [0x19].as_ptr(), 1) }
+                },
+            )
+        });
+        if !paging::flush_stale(root).acked()
+            || !downgraded
+            || revoked != Err(-EFAULT)
+            || copy_from_user(addr, &mut byte) != Ok(())
+            || byte != [0xa5]
+        {
+            return Err("post-validation write downgrade did not preserve payload");
+        }
+        paging::map_4k_borrowed(addr, &frame, PageFlags::USER_RW)?;
         let mut boundary = [0x77; 2];
         if copy_from_user(addr + PAGE_SIZE - 1, &mut boundary) != Err(-EFAULT)
             || boundary != [0x77; 2]
