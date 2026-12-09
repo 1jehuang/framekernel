@@ -200,6 +200,7 @@ justrust test -p hal --lib
 - [x] **M4: Real Linux Tooling & AWS ENA (Core)**
   - [x] Multi-tenant `ProcessTable` (`fork`/`wait4`, PID quotas, `cgroup v2` `cpu.stat` & `cgroup.procs`, `crates/kernel/src/proc.rs`)
   - [x] Host-wide shared read-only CAS page cache with zero-copy `Arc<[u8]>` deduplication (`crates/kernel/src/cas.rs`)
+  - [x] Writable shared frames have independent RAM-sized admission metadata. `RK_SHARED_FRAME_PRESSURE=1 scripts/run-qemu-rustc.sh` compares writable alias coherence under a full immutable cache with native Linux.
   - [x] `futex`, `epoll_create1`/`ctl`/`wait`, `newfstatat`, `getdents64`, and `bwrap`-compatible `unshare(CLONE_NEWNS|CLONE_NEWUSER)`
   - [x] AWS ENA PCIe NIC driver implementation (`crates/hal/src/ena.rs`), external DHCP + TCP/HTTP verified on `c7i.metal-24xl` (firmware-unassigned BAR0 assignment, masked MSI-X, HOST_ATTR host info)
 - [x] **M5: Multi-Tenant Security, Freeze/Thaw & Formal Verification (Core)**

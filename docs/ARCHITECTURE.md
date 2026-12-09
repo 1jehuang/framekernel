@@ -153,6 +153,7 @@ Dependency direction is strictly acyclic:
 - **Shared Read-Only CAS Page Cache**:
   - Content-addressed read-only files (base Linux rootfs, `jr-rustc`, LLVM libraries, `mold`/`wild`, prebuilt `rlib` crates) are indexed by cryptographic content hash (`[u8; 32]`, BLAKE3/SHA-256).
   - Multiple tenants `mmap`-ing or reading the same binary/library share the exact same physical read-only frames in RAM and L3 cache with zero duplication.
+  - Immutable CAS registration is opportunistic. Writable `MAP_SHARED` owners instead use one boot-reserved `u32` per physical frame in the allocator span (4 bytes per 4 KiB). Admission requires a charged frame and no existing owner. Cache pressure cannot force a private substitute or cause a first-write fault. PTE and snapshot aliases use the same locked reference transitions, and last release returns the frame to its charging domain.
   - Writes to a CoW mapping trigger a `#PF` that allocates a private tenant-charged frame and copies the 4 KiB page.
 - **Per-Process Virtual Address Space**:
   - VMA tree (`BTreeMap<VAddr, VmArea>`) tracking anonymous mappings, file/CAS-backed mappings, stack growth, `brk` heap, and permissions (`R`/`W`/`X`, `MAP_SHARED` vs `MAP_PRIVATE`).
