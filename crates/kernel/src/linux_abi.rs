@@ -1375,38 +1375,48 @@ impl ProcessContext {
         };
         // Pipes with both ends here: old buffer -> (has read, has write).
         let mut ends: BTreeMap<usize, (bool, bool)> = BTreeMap::new();
-        let mut inboxes: BTreeMap<usize, ()> = BTreeMap::new();
+        // Only descriptor-owned inboxes are eligible peer targets. Build their
+        // copies before rewiring links, without ever upgrading an old peer.
+        let mut boxes = BTreeMap::new();
         for e in tree.iter().flat_map(|p| p.fds.iter().flatten()) {
             match e {
                 FdEntry::PipeRead(_) => ends.entry(key(e)).or_default().0 = true,
                 FdEntry::PipeWrite(_) => ends.entry(key(e)).or_default().1 = true,
                 FdEntry::Local(s) => {
-                    inboxes.insert(Arc::as_ptr(&s.inbox) as usize, ());
+                    boxes
+                        .entry(Arc::as_ptr(&s.inbox) as usize)
+                        .or_insert_with(|| {
+                            let packets = s
+                                .inbox
+                                .lock()
+                                .iter()
+                                .map(|p| Packet {
+                                    data: p.data.clone(),
+                                    from: p.from.clone(),
+                                    // Do not import live capabilities via a queued right.
+                                    rights: p.rights.iter().map(|_| FdEntry::Reset).collect(),
+                                })
+                                .collect();
+                            Arc::new(pipe_wake::PipeCell::new(packets))
+                        });
                 }
                 _ => {}
             }
         }
         let mut pipes: BTreeMap<usize, (Arc<pipe_wake::PipeCell<PipeBuf>>, Arc<()>)> =
             BTreeMap::new();
-        let mut boxes: BTreeMap<usize, Arc<Inbox>> = BTreeMap::new();
+        let mut descriptions = BTreeMap::new();
+        let mut flags = BTreeMap::new();
         let mut events: BTreeMap<usize, Arc<pipe_wake::PipeCell<EventCounter>>> = BTreeMap::new();
         let mut epolls = BTreeMap::new();
         let mut files: BTreeMap<usize, FileOff> = BTreeMap::new();
-        let copy_inbox = |inbox: &Arc<Inbox>, boxes: &mut BTreeMap<usize, Arc<Inbox>>| {
-            boxes
-                .entry(Arc::as_ptr(inbox) as usize)
+        let mut copy_flag = |old: &Arc<core::sync::atomic::AtomicBool>| {
+            flags
+                .entry(Arc::as_ptr(old) as usize)
                 .or_insert_with(|| {
-                    let mut packets = inbox.lock().clone();
-                    // A passed local socket could itself hold a queue of rights.
-                    // Cut socket capabilities without traversing a cyclic graph.
-                    for packet in &mut packets {
-                        for right in &mut packet.rights {
-                            if matches!(right, FdEntry::Socket(_) | FdEntry::Local(_)) {
-                                *right = FdEntry::Reset;
-                            }
-                        }
-                    }
-                    Arc::new(pipe_wake::PipeCell::new(packets))
+                    Arc::new(core::sync::atomic::AtomicBool::new(
+                        old.load(core::sync::atomic::Ordering::Acquire),
+                    ))
                 })
                 .clone()
         };
@@ -1460,26 +1470,28 @@ impl ProcessContext {
                         }
                     }
                     FdEntry::Local(s) => {
-                        let inbox = copy_inbox(&s.inbox, &mut boxes);
-                        let peer = match s.peer().upgrade() {
-                            Some(p) if inboxes.contains_key(&(Arc::as_ptr(&p) as usize)) => {
-                                let pb = copy_inbox(&p, &mut boxes);
-                                Arc::downgrade(&pb)
-                            }
-                            _ => alloc::sync::Weak::new(),
-                        };
-                        let link = Link::new(peer);
-                        link.lock().kobj = Some(KOBJS.charge_forced(1));
-                        FdEntry::Local(LocalSocket {
-                            inbox,
-                            link,
-                            stream: s.stream,
-                            nonblocking: Arc::new(core::sync::atomic::AtomicBool::new(
-                                s.nonblocking.load(core::sync::atomic::Ordering::Relaxed),
-                            )),
-                            // Names and listeners stay with the original.
-                            unix: None,
-                        })
+                        let socket = descriptions
+                            .entry(Arc::as_ptr(&s.link) as usize)
+                            .or_insert_with(|| {
+                                let l = s.link.lock();
+                                let peer = boxes
+                                    .get(&(l.peer.as_ptr() as usize))
+                                    .map(Arc::downgrade)
+                                    .unwrap_or_default();
+                                LocalSocket {
+                                    inbox: boxes[&(Arc::as_ptr(&s.inbox) as usize)].clone(),
+                                    link: Arc::new(SpinLock::new(Link {
+                                        peer,
+                                        rx_eof: copy_flag(&l.rx_eof),
+                                        tx_eof: copy_flag(&l.tx_eof),
+                                        kobj: Some(KOBJS.charge_forced(1)),
+                                    })),
+                                    stream: s.stream,
+                                    nonblocking: copy_flag(&s.nonblocking),
+                                    unix: None,
+                                }
+                            });
+                        FdEntry::Local(socket.clone())
                     }
                     FdEntry::Epoll(list) => FdEntry::Epoll(
                         epolls
@@ -10357,6 +10369,68 @@ mod tests {
             p.vfs.read_file("/", "/tmp/app").unwrap().to_vec(),
             b"onetwo!"
         );
+    }
+
+    fn snapshot_local(p: &ProcessContext, fd: usize) -> &LocalSocket {
+        let Some(FdEntry::Local(s)) = &p.fds[fd] else {
+            panic!("missing socket")
+        };
+        s
+    }
+
+    #[test]
+    fn snapshot_unix_pair_across_members_retains_private_description_and_half_close() {
+        let mut live = ProcessContext::new(10, CowVfs::new(4096));
+        let (a, b) = live.local_pair_kind(false, true, true).unwrap();
+        let alias = live.sys_dup(a) as usize;
+        snapshot_local(&live, a).send(b"q").unwrap();
+        assert_eq!(live.sys_local_shutdown(a, 1), 0);
+        let mut left = ProcessContext::new(11, live.vfs.share());
+        let mut right = ProcessContext::new(12, live.vfs.share());
+        left.inherit_fds(&live, false).unwrap();
+        right.inherit_fds(&live, false).unwrap();
+        left.close_fd(b).unwrap();
+        right.close_fd(a).unwrap();
+        ProcessContext::detach_snapshot_fds(&mut [&mut left, &mut right], true);
+        assert!(Arc::ptr_eq(
+            &snapshot_local(&left, a).link,
+            &snapshot_local(&right, alias).link
+        ));
+        assert_eq!(left.sys_fcntl(a, 4, 0), 0);
+        assert_eq!(right.sys_fcntl(alias, 3, 0) & 0x800, 0);
+        assert_ne!(live.sys_fcntl(alias, 3, 0) & 0x800, 0);
+        assert_eq!(snapshot_local(&right, alias).send(b"x"), Err(-EPIPE));
+        let mut buf = [0];
+        for p in [&right, &live] {
+            assert_eq!(snapshot_local(p, b).recv(&mut buf, 0), Ok(1));
+            assert_eq!(&buf, b"q");
+            assert_eq!(snapshot_local(p, b).recv(&mut buf, 0), Ok(0));
+        }
+        assert_eq!(left.sys_local_shutdown(alias, 0), 0);
+        assert_eq!(snapshot_local(&right, b).send(b"x"), Err(-EPIPE));
+        assert_eq!(snapshot_local(&live, b).send(b"x"), Ok(1));
+    }
+
+    #[test]
+    fn snapshot_unix_cut_peer_does_not_bind_reused_fd() {
+        let mut live = ProcessContext::new(10, CowVfs::new(4096));
+        let (a, b) = live.local_pair_kind(false, true, true).unwrap();
+        snapshot_local(&live, b).send(b"z").unwrap();
+        let mut frozen = ProcessContext::new(11, live.vfs.share());
+        frozen.inherit_fds(&live, false).unwrap();
+        frozen.close_fd(b).unwrap();
+        let (new, other) = frozen.local_pair_kind(false, true, true).unwrap();
+        assert_eq!(new, b);
+        ProcessContext::detach_snapshot_fds(&mut [&mut frozen], true);
+        assert_eq!(snapshot_local(&frozen, a).send(b"x"), Err(-EPIPE));
+        assert_eq!(snapshot_local(&frozen, new).send(b"n"), Ok(1));
+        let mut buf = [0];
+        assert_eq!(snapshot_local(&frozen, other).recv(&mut buf, 0), Ok(1));
+        assert_eq!(&buf, b"n");
+        assert_eq!(snapshot_local(&live, b).send(b"l"), Ok(1));
+        assert_eq!(snapshot_local(&frozen, a).recv(&mut buf, 0), Ok(1));
+        assert_eq!(&buf, b"z");
+        assert_eq!(snapshot_local(&frozen, a).recv(&mut buf, 0), Ok(0));
     }
 
     #[test]
