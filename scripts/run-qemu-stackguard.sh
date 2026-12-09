@@ -44,7 +44,7 @@ for feature in ${FEATURES:-stack-guard-test stack-guard-test-boot}; do
   rc=$?
   set -e
   grep -a "stack-guard\|stack guards\|FATAL" "$LOG" || true
-  if [[ "$rc" -eq 33 ]] && grep -aq "kernel stack overflow into guard page" "$LOG"; then
+  if [[ "$rc" -eq 33 ]] && bash "$ROOT/scripts/check-stackguard-receipt.sh" "$feature" "$LOG"; then
     echo "stack guard acceptance [$feature]: PASS"
   else
     echo "stack guard acceptance [$feature]: FAIL (qemu rc=$rc, serial: $LOG)" >&2
