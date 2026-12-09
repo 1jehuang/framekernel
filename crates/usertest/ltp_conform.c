@@ -1043,28 +1043,22 @@ static int t_mmap_shared_anon(void) {
 // munmap (whole or part) in one process leaves the other's view intact, and
 // mprotect splits keep sharing.
 static int t_mmap_shared_anon_unmap(void) {
-    int *a = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    unsigned char *a = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     CHECK(a != MAP_FAILED);
-    a[0] = 5;
-    a[1024] = 6;
-    int done[2];
-    CHECK(pipe(done) == 0);
+    for (unsigned i = 0; i < 8192; i++) a[i] = (unsigned char)(i * 31 + i / 256);
     pid_t c = fork();
     CHECK(c >= 0);
     if (c == 0) {
         if (munmap(a, 4096) != 0) _exit(1);
-        if (mprotect(a + 1024, 4096, PROT_READ) != 0) _exit(2);
-        if (mprotect(a + 1024, 4096, PROT_READ | PROT_WRITE) != 0) _exit(3);
-        a[1024] = 7;
-        _exit(write(done[1], "x", 1) == 1 ? 0 : 4);
+        if (mprotect(a + 4096, 4096, PROT_READ) != 0) _exit(2);
+        if (mprotect(a + 4096, 4096, PROT_READ | PROT_WRITE) != 0) _exit(3);
+        for (unsigned i = 4096; i < 8192; i++) a[i] ^= 0xff;
+        _exit(0);
     }
-    char x;
-    CHECK(read(done[0], &x, 1) == 1);
     int st;
     CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
-    CHECK(a[0] == 5 && a[1024] == 7);
-    a[0] = 8;
-    CHECK(a[0] == 8);
+    for (unsigned i = 0; i < 8192; i++)
+        CHECK(a[i] == (unsigned char)((i * 31 + i / 256) ^ (i < 4096 ? 0 : 0xff)));
     /* The parent drops its mapping while a second child still uses it. */
     int go[2];
     CHECK(pipe(go) == 0);
@@ -1073,8 +1067,10 @@ static int t_mmap_shared_anon_unmap(void) {
     if (c == 0) {
         char y;
         if (read(go[0], &y, 1) != 1) _exit(1);
-        a[1] = 9;
-        _exit(a[0] == 8 && a[1] == 9 ? 0 : 2);
+        for (unsigned i = 0; i < 8192; i++)
+            if (a[i] != (unsigned char)((i * 31 + i / 256) ^ (i < 4096 ? 0 : 0xff))) _exit(2);
+        ((volatile unsigned char *)a)[1] = 9;
+        _exit(((volatile unsigned char *)a)[1] == 9 ? 0 : 3);
     }
     CHECK(munmap(a, 2 * 4096) == 0);
     CHECK(write(go[1], "x", 1) == 1);
