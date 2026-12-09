@@ -156,6 +156,30 @@ pub(super) const FUTEX_PRIVATE_FLAG: u64 = 128;
 
 pub(super) static SHARED: SpinLock<Table> = SpinLock::new(Table::new());
 
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(5)]
+fn prove_purge_preserves_peer_wake_state() {
+    let retiring: i64 = kani::any();
+    let original: [Waiter; 3] = core::array::from_fn(|_| Waiter {
+        pid: kani::any(),
+        tid: kani::any(),
+        key: kani::any(),
+        woken: kani::any(),
+        parked: kani::any(),
+    });
+    let mut table = Table(original.to_vec());
+    table.purge(retiring);
+    let mut retained = 0;
+    for entry in original {
+        if entry.pid != retiring {
+            assert_eq!(table.0.get(retained), Some(&entry));
+            retained += 1;
+        }
+    }
+    assert_eq!(table.0.len(), retained);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
