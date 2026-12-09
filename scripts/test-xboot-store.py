@@ -49,13 +49,22 @@ class Publication(unittest.TestCase):
     def test_would_block_is_not_snapshot_eof(self):
         objects = self.root / 'objects'
         before = set(objects.iterdir())
-        with io.BytesIO() as source:
-            with patch.object(source, 'read', side_effect=[b'prefix', None, b'suffix', b'']):
-                with self.assertRaises(BlockingIOError):
-                    store.publish_stream(self.root, 'ws', source, self.old)
+        rfd, wfd = os.pipe()
+        with os.fdopen(rfd, 'rb', buffering=0) as source, os.fdopen(wfd, 'wb', buffering=0) as writer:
+            os.set_blocking(source.fileno(), False)
+            writer.write(b'prefix')
+            # The writer is still open: the empty pipe after the prefix is not EOF.
+            with self.assertRaises(BlockingIOError):
+                store.publish_stream(self.root, 'ws', source, self.old)
         self.assertEqual(set(objects.iterdir()), before)
         self.assertEqual(store.read(self.root, 'ws'), b'old')
-        store.publish(self.root, 'ws', b'prefixsuffix', self.old)
+        rfd, wfd = os.pipe()
+        with os.fdopen(rfd, 'rb', buffering=0) as source:
+            os.set_blocking(source.fileno(), False)
+            with os.fdopen(wfd, 'wb', buffering=0) as writer:
+                writer.write(b'prefixsuffix')
+            # The replacement writer is closed: after its bytes, EOF is real.
+            store.publish_stream(self.root, 'ws', source, self.old)
         self.assertEqual(store.read(self.root, 'ws'), b'prefixsuffix')
 
     def test_head_parser_reads_only_fixed_record_and_trailing_byte(self):
