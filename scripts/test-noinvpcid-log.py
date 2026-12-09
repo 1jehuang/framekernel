@@ -24,7 +24,8 @@ class PcidReceipt(unittest.TestCase):
                 with self.subTest(reused=reused, tries=tries):
                     line = RESULT.replace(b'8 reissued', f'{reused} reissued'.encode())
                     line = line.replace(b'8 tries', f'{tries} tries'.encode())
-                    self.assertEqual(passed(CAP + line), 1 <= reused <= min(8, tries) and tries <= 64)
+                    expected = (reused == 8 and 8 <= tries <= 64) or (tries == 64 and 1 <= reused <= 8)
+                    self.assertEqual(passed(CAP + line), expected)
 
 
 if __name__ == '__main__':
