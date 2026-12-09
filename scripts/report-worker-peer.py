@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 
-def summarize(text, planned=32):
+def summarize(text, planned=32, order='isolated-first'):
     if not 1 <= planned <= 9999:
         raise ValueError('invalid planned worker calls')
     records = iter(line for line in text.splitlines() if line.startswith('PEER-'))
@@ -18,7 +18,9 @@ def summarize(text, planned=32):
         return tuple(map(int, match.groups()))
 
     summaries = []
-    for phase in ('isolated', 'pressure'):
+    phases = {'isolated-first': ('isolated', 'pressure'), 'pressure-first': ('pressure', 'isolated')}[order]
+    free_blocks = []
+    for phase in phases:
         if phase == 'pressure':
             owner, limit = need(r'PEER-LIMIT edge=0 pid=(\d+) bytes=(\d+) free_blocks=0 denied=ENOSPC')
         need(f'PEER-BEGIN phase={phase}')
@@ -32,13 +34,15 @@ def summarize(text, planned=32):
             times.append(ns)
         free, = need(r'PEER-WORKER-END free_blocks_before=([1-9]\d*)')
         child, = need(rf'PEER-REAP phase={phase} pid=([1-9]\d*)')
-        if phase == 'isolated':
-            baseline = free
-        elif free != baseline or child == owner or not owner or limit != free * 4096:
-            raise ValueError('missing independent workspace quota')
+        free_blocks.append(free)
+        if phase == 'pressure':
+            if child == owner or not owner or limit != free * 4096:
+                raise ValueError('missing independent workspace quota')
+            need(f'PEER-LIMIT edge=1 pid={owner} bytes={limit} free_blocks=0 denied=ENOSPC')
         p99 = sorted(times)[(99 * planned + 99) // 100 - 1]
         summaries.append(f'{phase}: calls={planned} median_ns={statistics.median(times):g} p99_ns={p99} max_ns={max(times)}')
-    need(f'PEER-LIMIT edge=1 pid={owner} bytes={limit} free_blocks=0 denied=ENOSPC')
+    if free_blocks[0] != free_blocks[1]:
+        raise ValueError('unmatched workspace capacities')
     need('PEER-PASS')
     if next(records, None) is not None:
         raise ValueError('extra records')
@@ -46,4 +50,10 @@ def summarize(text, planned=32):
 
 
 if __name__ == '__main__':
-    print(*summarize(Path(sys.argv[1]).read_text(errors='replace'), int(sys.argv[2]) if len(sys.argv) == 3 else 32), sep='\n')
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('serial', type=Path)
+    parser.add_argument('planned', type=int, nargs='?', default=32)
+    parser.add_argument('order', choices=('isolated-first', 'pressure-first'), nargs='?', default='isolated-first')
+    args = parser.parse_args()
+    print(*summarize(args.serial.read_text(errors='replace'), args.planned, args.order), sep='\n')

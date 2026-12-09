@@ -57,7 +57,10 @@ int main(void) {
     CHECK(sc >= 0);
     int id = ioctl(sc, 0x524b0001UL, 0);
     if (!id) return reads();
-    CHECK(id > 0 && thaw(sc, id, "isolated") == 0);
+    CHECK(id > 0);
+#ifndef PRESSURE_FIRST
+    CHECK(thaw(sc, id, "isolated") == 0);
+#endif
     struct statfs s;
     CHECK(statfs("/tmp", &s) == 0 && s.f_bavail == s.f_blocks && s.f_bsize == BLOCK);
     off_t limit = s.f_blocks * BLOCK;
@@ -75,6 +78,10 @@ int main(void) {
         if (!edge) CHECK(thaw(sc, id, "pressure") == 0);
     }
     CHECK(ftruncate(fd, 0) == 0 && close(fd) == 0);
+#ifdef PRESSURE_FIRST
+    CHECK(statfs("/tmp", &s) == 0 && s.f_bavail == s.f_blocks);
+    CHECK(thaw(sc, id, "isolated") == 0);
+#endif
     puts("PEER-PASS");
     return 0;
 }
