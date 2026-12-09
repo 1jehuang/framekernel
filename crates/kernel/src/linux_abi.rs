@@ -1881,9 +1881,11 @@ impl ProcessContext {
                 if !writable {
                     return Err(-EBADF);
                 }
-                let at = self.write_pos(&path, &offset);
-                let end = self.write_file_range(&path, at, src)?;
-                offset.set(end);
+                let at = (!offset.append()).then(|| offset.get());
+                let end = self.write_scalar_range(&path, at, src)?;
+                if !src.is_empty() {
+                    offset.set(end);
+                }
                 Ok(src.len())
             }
         }
@@ -1952,11 +1954,46 @@ impl ProcessContext {
     pub fn flush_wbuf(&mut self) {}
 
     fn write_file_range(&mut self, path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
+        self.write_scalar_range(path, Some(offset), src)
+    }
+
+    fn is_write_control(&self, path: &str) -> bool {
+        [
+            MEMORY_MAX_PATH,
+            PIDS_MAX_PATH,
+            FILE_MAX_PATH,
+            CPU_WEIGHT_PATH,
+        ]
+        .contains(&path)
+            || path == CGROUP_PROCS_PATH
+            || path == CGROUP_THREADS_PATH
+            || self.vfs.is_ns_control("/", path)
+    }
+
+    /// None selects EOF under the same inode lock that publishes the write.
+    fn write_scalar_range(
+        &mut self,
+        path: &str,
+        at: Option<usize>,
+        src: &[u8],
+    ) -> Result<usize, i64> {
         let shm = shm_file::lookup(&self.vfs, path);
         if let Some(o) = &shm {
             shm_file::writeback_dirty(self, o);
         }
-        let end = self.write_file_range_raw(path, offset, src)?;
+        let (offset, end) = if let Some(offset) = at {
+            (offset, self.write_file_range_raw(path, offset, src)?)
+        } else if self.is_write_control(path) {
+            let offset = self.file_data("/", path).map(|b| b.len()).unwrap_or(0);
+            (offset, self.write_file_range_raw(path, offset, src)?)
+        } else {
+            let offset = self
+                .vfs
+                .append_range("/", path, src)
+                .map_err(|e| e.to_errno())?;
+            crate::stats::add(crate::stats::Ctr::WriteBytes, src.len() as u64);
+            (offset, offset.checked_add(src.len()).ok_or(-EINVAL)?)
+        };
         if let Some(o) = shm {
             o.refresh(offset, end);
         }
@@ -2031,34 +2068,26 @@ impl ProcessContext {
     fn write_file_range_from_user(
         &mut self,
         path: &str,
-        offset: usize,
+        offset: Option<usize>,
         user_ptr: u64,
         len: usize,
     ) -> Result<usize, i64> {
-        if [
-            MEMORY_MAX_PATH,
-            PIDS_MAX_PATH,
-            FILE_MAX_PATH,
-            CPU_WEIGHT_PATH,
-        ]
-        .contains(&path)
-            || path == CGROUP_PROCS_PATH
-            || path == CGROUP_THREADS_PATH
-            || self.vfs.is_ns_control("/", path)
-        {
+        if self.is_write_control(path) {
             // Control file: tiny write, parse it instead of buffering.
             let mut kbuf = [0u8; 256];
             let src = kbuf.get_mut(..len).ok_or(-EINVAL)?;
             self.copy_in(user_ptr, src)?;
-            return self.write_file_range(path, offset, src);
+            return self.write_scalar_range(path, offset, src);
         }
-        offset.checked_add(len).ok_or(-EINVAL)?;
+        if let Some(at) = offset {
+            at.checked_add(len).ok_or(-EINVAL)?;
+        }
         // No VFS lock or mutable inode data is held across a demand fault.
         let mut staged = Vec::new();
         staged.try_reserve_exact(len).map_err(|_| -ENOMEM)?;
         staged.resize(len, 0);
         self.copy_in(user_ptr, &mut staged)?;
-        self.write_file_range(path, offset, &staged)
+        self.write_scalar_range(path, offset, &staged)
     }
 
     /// Close an open FD.
@@ -2656,10 +2685,12 @@ impl ProcessContext {
             writable: true,
         })) = self.fds.get(fd as usize).cloned()
         {
-            let at = self.write_pos(&path, &offset);
+            let at = (!offset.append()).then(|| offset.get());
             return match self.write_file_range_from_user(&path, at, buf_ptr, len) {
                 Ok(end) => {
-                    offset.set(end);
+                    if len != 0 {
+                        offset.set(end);
+                    }
                     len as i64
                 }
                 Err(e) => e,
@@ -5968,7 +5999,12 @@ impl ProcessContext {
     }
 
     fn sys_pwrite64(&mut self, fd: usize, buf_ptr: u64, count: u64, offset: u64) -> i64 {
-        let Some(Some(FdEntry::File { path, writable, .. })) = self.fds.get(fd).cloned() else {
+        let Some(Some(FdEntry::File {
+            path,
+            writable,
+            offset: cursor,
+        })) = self.fds.get(fd).cloned()
+        else {
             return -EBADF;
         };
         if !writable {
@@ -5978,7 +6014,12 @@ impl ProcessContext {
             return e;
         }
         let len = (count as usize).min(64 * 1024);
-        match self.write_file_range_from_user(&path, offset as usize, buf_ptr, len) {
+        match self.write_file_range_from_user(
+            &path,
+            (!cursor.append()).then_some(offset as usize),
+            buf_ptr,
+            len,
+        ) {
             Ok(_) => len as i64,
             Err(e) => e,
         }
@@ -9731,6 +9772,29 @@ mod tests {
         assert_eq!(
             reader.vfs.read_file("/", "/tmp/late").unwrap().to_vec(),
             b"Later"
+        );
+    }
+
+    #[test]
+    fn append_uses_inode_end_not_independent_open_cursors() {
+        let mut p = ProcessContext::new(10, CowVfs::new(4096));
+        let a = p
+            .open_path("/tmp/app", O_CREAT | 2 | O_APPEND_FLAG)
+            .unwrap();
+        let b = p.open_path("/tmp/app", 2 | O_APPEND_FLAG).unwrap();
+        assert_eq!(p.write_fd(a, b"one"), Ok(3));
+        assert_eq!(p.write_fd(b, b"two"), Ok(3));
+        assert_eq!(p.write_fd(a, b""), Ok(0));
+        assert_eq!(p.sys_lseek(a, 0, 1), 3);
+        assert_eq!(p.sys_write(a as u64, 0, 1), -EFAULT);
+        assert_eq!(p.sys_pwrite64(a, 0, 1, 0), -EFAULT);
+        assert_eq!(p.sys_lseek(a, 0, 1), 3);
+        assert_eq!(p.write_fd(a, b"!"), Ok(1));
+        assert_eq!(p.sys_lseek(a, 0, 1), 7);
+        assert_eq!(p.sys_lseek(b, 0, 1), 6);
+        assert_eq!(
+            p.vfs.read_file("/", "/tmp/app").unwrap().to_vec(),
+            b"onetwo!"
         );
     }
 
