@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -30,10 +31,14 @@ int main(void) {
     if (!reaped(child)) return 3;
     int snap = open("/proc/rk/snapshot", O_RDONLY);
     if (snap < 0) return 4;
+    if (prctl(PR_GET_NO_NEW_PRIVS, 0L, 0L, 0L, 0L) != 0) return 8;
     long id = ioctl(snap, 0x524b0001UL, 0UL); /* RK_FREEZE */
-    if (id == 0) _exit(check_udp(18080, 0) ? 0 : 5);
+    if (id == 0) _exit(check_udp(18080, 0) &&
+        prctl(PR_GET_NO_NEW_PRIVS, 0L, 0L, 0L, 0L) == 1 ? 0 : 5);
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0) return 9;
     if (id < 0 || !reaped(ioctl(snap, 0x524b0002UL, id))) return 6;
     if (!check_udp(18080, 1) || ioctl(snap, 0x524b0004UL, id) != 0) return 7;
+    puts("THAW authority: restored process retained restorer no_new_privs");
     puts("NET grant: fork inherited endpoint, thaw denied it, source retained it");
     return 0;
 }

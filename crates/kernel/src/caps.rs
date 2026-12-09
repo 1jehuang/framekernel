@@ -24,6 +24,17 @@ pub struct Caps {
 }
 
 impl Caps {
+    /// Apply the current restorer’s authority ceiling before publishing a task.
+    pub(crate) fn limit_on_thaw(&mut self, limit: Self) {
+        self.eff &= limit.eff;
+        self.prm &= limit.prm;
+        self.inh &= limit.inh;
+        self.amb &= limit.amb;
+        self.bset &= limit.bset;
+        self.keep &= limit.keep;
+        self.no_new_privs |= limit.no_new_privs;
+    }
+
     /// Initial credentials: root holds every capability, others none.
     pub const fn for_root(root: bool) -> Self {
         let s = if root { CAP_FULL } else { 0 };
@@ -240,6 +251,38 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+
+    #[kani::proof]
+    fn prove_thaw_capability_ceiling() {
+        let arbitrary = || Caps {
+            eff: kani::any(),
+            prm: kani::any(),
+            inh: kani::any(),
+            bset: kani::any(),
+            amb: kani::any(),
+            keep: kani::any(),
+            no_new_privs: kani::any(),
+        };
+        let (template, restorer) = (arbitrary(), arbitrary());
+        let mut child = template;
+        child.limit_on_thaw(restorer);
+        // Pointwise specification independent of the production mask operations.
+        let bit = 1u64 << (kani::any::<u8>() % 64);
+        for (c, t, r) in [
+            (child.eff, template.eff, restorer.eff),
+            (child.prm, template.prm, restorer.prm),
+            (child.inh, template.inh, restorer.inh),
+            (child.bset, template.bset, restorer.bset),
+            (child.amb, template.amb, restorer.amb),
+        ] {
+            assert_eq!(c & bit != 0, t & bit != 0 && r & bit != 0);
+        }
+        assert_eq!(child.keep, template.keep && restorer.keep);
+        assert_eq!(
+            child.no_new_privs,
+            template.no_new_privs || restorer.no_new_privs
+        );
+    }
 
     /// capset never grants a capability not already permitted, and keeps eff ⊆ prm.
     #[kani::proof]

@@ -236,14 +236,7 @@ fn capture_for_thaw(
     caller: &ProcessContext,
 ) -> ProcessContext {
     let mut child = capture(src, pid, ns);
-    let limit = caller.caps;
-    child.caps.eff &= limit.eff;
-    child.caps.prm &= limit.prm;
-    child.caps.inh &= limit.inh;
-    child.caps.amb &= limit.amb;
-    child.caps.bset &= limit.bset;
-    child.caps.keep &= limit.keep;
-    child.caps.no_new_privs |= limit.no_new_privs;
+    child.caps.limit_on_thaw(caller.caps);
     child
 }
 
