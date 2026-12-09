@@ -65,6 +65,15 @@ python3 scripts/extract-xboot-image.py "$d/producer.log" "$d/export.img"
 sha256sum < "$d/export.img" > "$d/export.sha256"
 read -r export_digest _ < "$d/export.sha256"
 python3 scripts/xboot_store.py publish "$d/store" worker "$d/export.img" | grep -Fx "$export_digest"
+# Model another writer advancing the disposable head after acknowledgement.
+# A sentinel, deliberately not a bootable image, makes a latest-head fallback
+# observable without confusing a second successful continuation with this one.
+printf 'worker recovery head-change control\n' > "$d/successor"
+successor_digest=$(sha256sum < "$d/successor" | cut -d' ' -f1)
+[[ $successor_digest != "$export_digest" ]]
+python3 scripts/xboot_store.py publish "$d/store" worker "$d/successor" --expected "$export_digest" | grep -Fx "$successor_digest"
+python3 scripts/xboot_store.py read "$d/store" worker "$d/current-head"
+cmp "$d/successor" "$d/current-head"
 if [[ $scale == 1 ]]; then
   # Pin the exact pre-boot base independently of the store's mutable head.
   sha256sum < "$d/root.tar" > "$d/base.sha256"

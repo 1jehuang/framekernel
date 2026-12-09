@@ -160,3 +160,16 @@ works or that the failing internal step is the principal check.
 | Owner receiver serial | `8fa20a64601400b507af806dd0e46411b3149825eceb1944fd884d7cfe1aba68` |
 
 No kernel, authorization or hardware policy change. No hardware acceptance claim.
+
+### Recovery after a workspace head change
+
+In the local scaled replay `worker-xboot.uXGoDpyx`, the producer acknowledged
+`022255c6d5cbcaac4cb2ff56870501f2e9945794a486776f663710b34969f9d0`.
+Before staging, a conditional publish advanced the same head to a non-image
+sentinel. A separate read by workspace name returned that sentinel. The
+receiver fetched the acknowledged digest instead, verified the 1 GiB workspace,
+and answered RPC 2 in 4.432 s from receiver entry (3.589 s staging separately).
+Wrong key, runtime key, peer principal, and stale base were each rejected.
+Receiver serial SHA-256: `773fa0370db1d52998ad1353eb761b617ede88510e0fc925c227123fbae1859c`.
+This checks two ordered publications and fresh local guests, not cross-host
+replication, concurrent writer schedules, or physical power loss.
