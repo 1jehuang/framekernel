@@ -5,7 +5,9 @@ root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/nvme-reset.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$root"
-git archive HEAD | tar -x -C "$tmp"
+revision=$(git rev-parse --verify 'HEAD^{commit}')
+printf 'NVMe reset-timeout clean source: %s\n' "$revision"
+git archive "$revision" | tar -x -C "$tmp"
 cd "$tmp"
 python3 - <<'PY'
 from pathlib import Path
@@ -122,16 +124,36 @@ replace('        pub fn init(dev:', '''        pub(super) fn probe_drop(self, lo
             crate::kprintln!("NVMe partial init: six granted prefixes and live queue pair rolled back");
         }
         pub fn init(dev:''')
-replace('        let mut ctrl = driver::NvmeController::init(dev)?;', '''        for lose in [false, true] {
+replace('        let mut ctrl = driver::NvmeController::init(dev)?;', '''        if option_env!("RK_TEST_PARTIAL_RESET_LOSS") == Some("1") {
+            driver::NvmeController::probe_partial_reset_loss(dev);
+            crate::exit_qemu(0x10);
+        }
+        for lose in [false, true] {
             driver::NvmeController::init(dev)?.probe_drop(lose);
             if !lose { driver::NvmeController::probe_partial_init(dev); }
         }
         crate::exit_qemu(0x10);
         #[allow(unreachable_code)]
         let mut ctrl = driver::NvmeController::init(dev)?;''')
+replace('        pub(super) fn probe_partial_init(dev:', '''        pub(super) fn probe_partial_reset_loss(dev: &PciDevice) {
+            let before = mm::frame_stats().0;
+            FAIL_AFTER_GRANT.store(7, core::sync::atomic::Ordering::Relaxed);
+            LOSE_RESET.store(true, core::sync::atomic::Ordering::Relaxed);
+            assert_eq!(Self::init(dev).err(), Some("injected after queue creation"));
+            assert!(mm::frame_stats().0 >= before + 6);
+            let mut observed = alloc::vec::Vec::new();
+            for slot in &GRANTED_ADDRS {
+                let a = slot.load(core::sync::atomic::Ordering::Relaxed);
+                assert!(a != 0 && !observed.contains(&a));
+                assert!(mm::is_dma_pinned(a) && crate::iommu::granted(dev, a));
+                observed.push(a);
+            }
+            crate::kprintln!("NVMe partial reset loss: six distinct live DMA grants retained");
+        }
+        pub(super) fn probe_partial_init(dev:''')
 p.write_text(s)
 PY
-unset CARGO_TARGET_DIR
+unset CARGO_TARGET_DIR RK_TEST_PARTIAL_RESET_LOSS
 export CARGO_NET_OFFLINE=true IOMMU=1 RK_REQUIRE_IOMMU=1 QEMU_EXTRA_ARGS="-nic none"
 mkdir -p target
 # The probe exits before any rootfs access. No external rootfs download.
@@ -145,6 +167,8 @@ for lost in false true; do
     grep -aFq "NVMe tenant allocation checked: reset_lost=$lost" target/serial.log
 done
 # In this disposable build only, under-clear the last byte of charged frames.
+RK_TEST_PARTIAL_RESET_LOSS=1 timeout 300 scripts/run-qemu.sh >target/partial-reset.log 2>&1 || { tail -50 target/partial-reset.log; exit 1; }
+grep -aF 'NVMe partial reset loss: six distinct live DMA grants retained' target/partial-reset.log
 # A generic guest failure is not a witness: require the dirty DMA byte itself.
 python3 - <<'MUTANT'
 from pathlib import Path
