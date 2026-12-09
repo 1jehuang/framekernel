@@ -29,3 +29,12 @@ for bad in 'reclaimed=3' 'reclaimed=0' 'reclaimed=4extra'; do
   sed "s/reclaimed=4/$bad/" "$tmp/markers" > "$RUSTC_QEMU_RUN_DIR/$log"
   if "$tmp/scripts/run-qemu-smp4-leases.sh"; then echo "accepted $bad" >&2; exit 1; fi
 done
+export RUSTC_QEMU_SERIAL_LOG="$tmp/explicit.serial"
+cp "$tmp/markers" "$RUSTC_QEMU_RUN_DIR/$log"
+: > "$RUSTC_QEMU_SERIAL_LOG"
+if "$tmp/scripts/run-qemu-smp4-leases.sh"; then echo 'ignored explicit empty log' >&2; exit 1; fi
+head -2 "$tmp/markers" > "$RUSTC_QEMU_SERIAL_LOG"
+if "$tmp/scripts/run-qemu-smp4-leases.sh"; then echo 'accepted lease counts outside explicit log' >&2; exit 1; fi
+: > "$RUSTC_QEMU_RUN_DIR/$log"
+cp "$tmp/markers" "$RUSTC_QEMU_SERIAL_LOG"
+"$tmp/scripts/run-qemu-smp4-leases.sh"
