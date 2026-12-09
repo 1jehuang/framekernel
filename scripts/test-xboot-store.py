@@ -112,6 +112,18 @@ class Publication(unittest.TestCase):
         self.assertEqual(dest.read_bytes(), b'old')
         self.assertEqual(list(dest.parent.glob('.stage-*')), [])
 
+    def test_receiver_stage_sync_failure_does_not_leak_on_retry(self):
+        dest = self.root.parent / 'receiver.img'
+        dest.write_bytes(b'prior receiver image')
+        with patch.object(store.os, 'fsync', side_effect=OSError('stage sync failed')):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, 'stage sync failed'):
+                    store.restore_file(self.root, 'ws', dest)
+                self.assertEqual(dest.read_bytes(), b'prior receiver image')
+                self.assertEqual(list(dest.parent.glob('.stage-*')), [])
+        store.restore_file(self.root, 'ws', dest)
+        self.assertEqual(dest.read_bytes(), b'old')
+
 
 if __name__ == '__main__':
     unittest.main()

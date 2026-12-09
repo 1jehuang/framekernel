@@ -23,11 +23,17 @@ def syncdir(path):
 
 
 def stage(directory, data):
-    with tempfile.NamedTemporaryFile(dir=directory, prefix='.stage-', delete=False) as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-        return Path(f.name)
+    f = tempfile.NamedTemporaryFile(dir=directory, prefix='.stage-', delete=False)
+    path = Path(f.name)
+    try:
+        with f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return path
 
 
 def headpath(root, workspace):
