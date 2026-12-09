@@ -52,7 +52,7 @@ fn check_open_how(flags: u64, mode: u64) -> Result<(), i64> {
 }
 
 /// Smallest `struct open_how` (OPEN_HOW_SIZE_VER0).
-const OPEN_HOW_VER0: u64 = 24;
+const OPEN_HOW_VER0: usize = 24;
 
 /// `mount_setattr` attribute bits (linux/mount.h) and their `MS_*` twins.
 const MOUNT_ATTR_RDONLY: u64 = 0x1;
@@ -60,11 +60,38 @@ const MOUNT_ATTR_NOSUID: u64 = 0x2;
 const MOUNT_ATTR_NODEV: u64 = 0x4;
 const MOUNT_ATTR_NOEXEC: u64 = 0x8;
 const MOUNT_ATTR_SUPPORTED: u64 = 0xF;
-const MOUNT_ATTR_SIZE_VER0: u64 = 32;
+const MOUNT_ATTR_SIZE_VER0: usize = 32;
 const AT_EMPTY_PATH: u64 = 0x1000;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_NO_AUTOMOUNT: u64 = 0x800;
 const AT_RECURSIVE: u64 = 0x8000;
+
+/// Import the known prefix once and inspect unknown extension bytes without
+/// allocating or keeping a page-sized object on the syscall stack.
+fn versioned_args<const N: usize>(
+    ptr: u64,
+    size: u64,
+    mut copy: impl FnMut(u64, &mut [u8]) -> Result<(), i64>,
+) -> Result<[u8; N], i64> {
+    if size < N as u64 {
+        return Err(-EINVAL);
+    }
+    if size > 4096 {
+        return Err(-E2BIG);
+    }
+    let mut head = [0; N];
+    let mut chunk = [0; 128];
+    copy(ptr, &mut head)?;
+    let mut offset = N as u64;
+    let mut unknown = false;
+    while offset < size {
+        let n = (size - offset).min(chunk.len() as u64) as usize;
+        copy(ptr.checked_add(offset).ok_or(-EFAULT)?, &mut chunk[..n])?;
+        unknown |= chunk[..n].iter().any(|&b| b != 0);
+        offset += n as u64;
+    }
+    if unknown { Err(-E2BIG) } else { Ok(head) }
+}
 
 /// `/proc/self/fd/N` or `/proc/<own namespace pid>/fd/N` → `N` (Linux
 /// magic links); access through the Verus gate `proc_target::may_open`.
@@ -167,20 +194,10 @@ impl ProcessContext {
 
     /// Unconstrained openat2 uses the same component walk as openat.
     pub(super) fn sys_openat2(&mut self, dirfd: u64, path: u64, how: u64, size: u64) -> i64 {
-        if size < OPEN_HOW_VER0 {
-            return -EINVAL;
-        }
-        if size > 4096 {
-            return -E2BIG;
-        }
-        let mut buf = alloc::vec![0u8; size as usize];
-        if let Err(e) = self.copy_in(how, &mut buf) {
-            return e;
-        }
-        // Linux: unknown trailing bytes must be zero.
-        if buf[OPEN_HOW_VER0 as usize..].iter().any(|&b| b != 0) {
-            return -E2BIG;
-        }
+        let buf = match versioned_args::<OPEN_HOW_VER0>(how, size, |p, b| self.copy_in(p, b)) {
+            Ok(buf) => buf,
+            Err(e) => return e,
+        };
         let w = |i: usize| u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
         let (flags, mode, resolve) = (w(0), w(1), w(2));
         if let Err(e) = check_open_how(flags, mode) {
@@ -300,17 +317,8 @@ impl ProcessContext {
             {
                 return Err(-EINVAL);
             }
-            if size < MOUNT_ATTR_SIZE_VER0 {
-                return Err(-EINVAL);
-            }
-            if size > 4096 {
-                return Err(-E2BIG);
-            }
-            let mut buf = alloc::vec![0u8; size as usize];
-            self.copy_in(attr, &mut buf)?;
-            if buf[MOUNT_ATTR_SIZE_VER0 as usize..].iter().any(|&b| b != 0) {
-                return Err(-E2BIG);
-            }
+            let buf =
+                versioned_args::<MOUNT_ATTR_SIZE_VER0>(attr, size, |p, b| self.copy_in(p, b))?;
             let w =
                 |i: usize| u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
             let (set, clr, prop, userns) = (w(0), w(1), w(2), w(3));
@@ -498,6 +506,33 @@ fn fresh() -> MountTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_args_check_last_byte_and_preserve_fault_precedence() {
+        let mut bytes = [0u8; 4096];
+        bytes[0] = 9;
+        let read = |bytes: &[u8], fault: usize| {
+            versioned_args::<24>(0, 4096, |p, b| {
+                let start = p as usize;
+                if start + b.len() > fault {
+                    return Err(-EFAULT);
+                }
+                b.copy_from_slice(&bytes[start..start + b.len()]);
+                Ok(())
+            })
+        };
+        assert_eq!(read(&bytes, 4096).unwrap()[0], 9);
+        bytes[4095] = 1;
+        assert_eq!(read(&bytes, 4096), Err(-E2BIG));
+        bytes[24] = 1;
+        assert_eq!(read(&bytes, 4095), Err(-EFAULT));
+        for (size, errno) in [(23, EINVAL), (4097, E2BIG)] {
+            assert_eq!(
+                versioned_args::<24>(0, size, |_, _| panic!("invalid size reached usercopy")),
+                Err(-errno)
+            );
+        }
+    }
 
     #[test]
     fn openat2_never_admits_unenforced_resolution_constraints() {
