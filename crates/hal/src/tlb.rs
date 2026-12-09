@@ -1362,6 +1362,7 @@ mod proofs {
         // AP program: 0 = set bit, 1 = load root, 2.. = may fill from the PTE.
         let mut ap_pc = 0u8;
         let mut bit = false;
+        let mut skipped_at_scan = false;
         let mut loaded = false;
         let mut cached = false;
         // Initiator program: 0 = clear PTE, 1 = read bit and maybe flush.
@@ -1375,6 +1376,8 @@ mod proofs {
                     pte_present = false;
                 } else if bit {
                     cached = false; // targeted: IPI flush + ack
+                } else {
+                    skipped_at_scan = true;
                 }
                 init_pc += 1;
             } else {
@@ -1395,7 +1398,10 @@ mod proofs {
             assert!(!cached, "skipped AP kept a stale user translation");
         }
         // Mutation check: without the bit-before-load order the skip is unsound.
-        let _ = kani::cover!(init_pc == 2 && !bit);
+        kani::cover!(
+            skipped_at_scan && loaded,
+            "skipped AP later loaded the user root"
+        );
     }
 }
 
