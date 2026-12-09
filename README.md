@@ -207,6 +207,7 @@ justrust test -p hal --lib
   - [x] Hardware side-channel mitigations: `IBPB` (`IA32_PRED_CMD`), `VERW` MDS clear, `PCID` detection, and IOMMU `DMAR`/`IVRS` identification (`crates/hal/src/mitigation.rs`)
   - [x] Intel VT-d DMA remapping: DMAR parsing, per-device second-level domains for NVMe/e1000/ENA, fault recording, Kani domain-confinement proofs, QEMU `scripts/run-qemu-iommu.sh` (AWS `.metal` acceptance pending)
   - [x] Same-root live worker restore on fresh, explicitly delegated stdio pipes after original reap ([single-vCPU QEMU acceptance](docs/evidence/external-worker-thaw.md)).
+  - [x] Portable epoll images preserve empty sets and quiescent `EPOLLIN` eventfd watches (optional `EPOLLET`), including duplicated descriptors and user data. Other registrations fail export.
   - [x] Measure retained live snapshot handles in local QEMU, including physical CoW witnesses, exclusive page-table frames and post-drop reclamation ([scope and results](docs/evidence/retained-handles-qemu.md)).
   - [x] O(1) Snapshot Freeze/Thaw & Fork engine with clock resync and mandatory fork CSPRNG re-seed (`crates/kernel/src/snapshot.rs`)
   - [x] Kani formal verification proof harnesses & property tests for `hal::uaccess` and W^X paging (`crates/hal/src/proofs.rs`)

@@ -247,8 +247,10 @@ const AT_FDCWD: i64 = -100;
 
 const MAX_FDS: usize = 64;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct EpollItem {
+    // Open-description provenance, retained across private snapshot copies.
+    event_identity: Option<Arc<()>>,
     fd: i32,
     events: u32,
     data: u64,
@@ -267,6 +269,7 @@ struct SignalFdState {
 
 /// Linux `eventfd` counter (`EFD_SEMAPHORE` / `EFD_NONBLOCK` semantics).
 struct EventCounter {
+    identity: Arc<()>,
     count: u64,
     semaphore: bool,
     nonblocking: bool,
@@ -1490,6 +1493,7 @@ impl ProcessContext {
                             .or_insert_with(|| {
                                 let e = ev.lock();
                                 Arc::new(pipe_wake::PipeCell::new(EventCounter {
+                                    identity: e.identity.clone(),
                                     count: e.count,
                                     semaphore: e.semaphore,
                                     nonblocking: e.nonblocking,
@@ -4333,6 +4337,7 @@ impl ProcessContext {
             return -ENFILE;
         };
         let ev = EventCounter {
+            identity: Arc::new(()),
             count: initval & 0xffff_ffff,
             semaphore: flags & EFD_SEMAPHORE != 0,
             nonblocking: flags & EFD_NONBLOCK != 0,
@@ -4474,6 +4479,10 @@ impl ProcessContext {
         let data = u64::from_le_bytes([ev[4], ev[5], ev[6], ev[7], ev[8], ev[9], ev[10], ev[11]]);
         let mut guard = list.lock();
         let pos = guard.iter().position(|i| i.fd == target_fd);
+        let event_identity = match &self.fds[target_fd as usize] {
+            Some(FdEntry::EventFd(ev)) => Some(ev.lock().identity.clone()),
+            _ => None,
+        };
         match (op, pos) {
             (EPOLL_CTL_ADD, Some(_)) => -EEXIST,
             (EPOLL_CTL_ADD, None) => {
@@ -4481,6 +4490,7 @@ impl ProcessContext {
                     return -ENOMEM;
                 }
                 guard.push(EpollItem {
+                    event_identity,
                     fd: target_fd,
                     events,
                     data,
@@ -4491,6 +4501,7 @@ impl ProcessContext {
             }
             (EPOLL_CTL_MOD, Some(i)) => {
                 guard[i] = EpollItem {
+                    event_identity,
                     fd: target_fd,
                     events,
                     data,
@@ -5988,7 +5999,10 @@ impl ProcessContext {
                 _ => -EBADF,
             });
         };
-        if let Some(FdEntry::File { writable, offset, .. }) = self.fd_entry(out_fd) {
+        if let Some(FdEntry::File {
+            writable, offset, ..
+        }) = self.fd_entry(out_fd)
+        {
             if !writable {
                 return Err(-EBADF);
             }
@@ -6180,7 +6194,10 @@ impl ProcessContext {
                 if len == 0 {
                     return 0;
                 }
-                if let FdEntry::File { writable, offset, .. } = &dst {
+                if let FdEntry::File {
+                    writable, offset, ..
+                } = &dst
+                {
                     if !writable {
                         return -EBADF;
                     }
@@ -10221,7 +10238,10 @@ mod tests {
                     got
                 }));
             }
-            readers.into_iter().flat_map(|r| r.join().unwrap()).collect::<Vec<_>>()
+            readers
+                .into_iter()
+                .flat_map(|r| r.join().unwrap())
+                .collect::<Vec<_>>()
         });
         found.sort_unstable();
         assert_eq!(found, input);

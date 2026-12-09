@@ -462,6 +462,7 @@ const OBJ_FILE: u64 = ip::OBJ_FILE;
 /// An open regular file deleted before the freeze: `x` is its `OBJ_ORPHAN`
 /// (payload) id, `y` = `OBJ_FILE` id << 1 | writable, the path its last name.
 const FD_ORPHAN: u64 = 7;
+const FD_EPOLL: u64 = 8;
 /// The bytes of a deleted, still open file (`a` = mode), inline: older
 /// images only (import still accepts them, capped at `MAX_INLINE_ORPHAN`).
 const OBJ_ORPHAN: u64 = ip::OBJ_ORPHAN;
@@ -521,7 +522,7 @@ impl ObjOut {
 }
 
 /// The FD table and cwd. Sockets (connections to the outside) become
-/// `ECONNRESET` ends, as on thaw; epoll sets are not exportable yet.
+/// `ECONNRESET` ends, as on thaw; epoll watches require a quiescent eventfd.
 fn fds_blob(
     p: &ProcessContext,
     objs: &mut ObjOut,
@@ -655,7 +656,43 @@ fn fds_blob(
                 (FD_EVENT, id, 0, &[])
             }
             FdEntry::Local(_) | FdEntry::Socket(_) | FdEntry::Reset => (FD_RESET, 0, 0, &[]),
-            FdEntry::Epoll(_) | FdEntry::SignalFd(_) => return Err(-EINVAL),
+            FdEntry::Epoll(ep) => {
+                let list = ep.lock();
+                if list.len() > MAX_FDS {
+                    return Err(-EINVAL);
+                }
+                let mut rows = words(&[list.len() as u64]);
+                for i in list.iter() {
+                    let Some(Some(FdEntry::EventFd(ev))) = p.fds.get(i.fd as usize) else {
+                        return Err(-EINVAL);
+                    };
+                    let g = ev.lock();
+                    if !epoll_events_ok(i.events as u64)
+                        || g.count != 0
+                        || i.reported != 0
+                        || i.level != 0
+                        || !Arc::ptr_eq(i.event_identity.as_ref().ok_or(-EINVAL)?, &g.identity)
+                    {
+                        return Err(-EINVAL);
+                    }
+                    let target = objs.id(Arc::as_ptr(ev) as usize, |o| {
+                        o.extend(words(&[
+                            OBJ_EVENT,
+                            0,
+                            g.semaphore as u64,
+                            g.nonblocking as u64,
+                            0,
+                        ]))
+                    });
+                    rows.extend(words(&[i.fd as u64, target, i.events as u64, i.data]));
+                }
+                let id = objs.id(Arc::as_ptr(ep) as usize, |o| {
+                    o.extend(words(&[ip::OBJ_EPOLL, 0, 0, 0]));
+                    put_bytes(o, &rows);
+                });
+                (FD_EPOLL, id, 0, &[])
+            }
+            FdEntry::SignalFd(_) => return Err(-EINVAL),
         };
         b.extend(words(&[fd as u64, p.fd_cloexec[fd] as u64, kind, x, y]));
         put_bytes(&mut b, path);
@@ -663,7 +700,13 @@ fn fds_blob(
     Ok(b)
 }
 
+// Only readable eventfd watches, optionally edge-triggered and never fired.
+fn epoll_events_ok(events: u64) -> bool {
+    events == 1 || events == (1 | 1 << 31)
+}
+
 enum Obj {
+    Epoll(Arc<SpinLock<Vec<EpollItem>>>),
     /// The buffer and its read-end liveness token (only imported read ends
     /// keep it, so a pipe with no reader in the image gives `EPIPE`).
     Pipe(Arc<pipe_wake::PipeCell<PipeBuf>>, Arc<()>),
@@ -707,7 +750,42 @@ fn objects_from_blob(
                 Obj::Pipe(buf, token)
             }
             // eventfd counters never reach u64::MAX (write returns EINVAL).
+            ip::OBJ_EPOLL => {
+                let mut rows = Rd::new(data);
+                let n = rows.table_count(MAX_FDS, 32)?;
+                let mut list = Vec::<EpollItem>::with_capacity(n);
+                for _ in 0..n {
+                    let (fd, target, events, data) =
+                        (rows.u64()?, rows.u64()?, rows.u64()?, rows.u64()?);
+                    if fd >= MAX_FDS as u64
+                        || !epoll_events_ok(events)
+                        || list.iter().any(|i| i.fd == fd as i32)
+                    {
+                        return None;
+                    }
+                    let Obj::Event(ev) = out.get(usize::try_from(target).ok()?)? else {
+                        return None;
+                    };
+                    let g = ev.lock();
+                    if g.count != 0 {
+                        return None;
+                    }
+                    list.push(EpollItem {
+                        event_identity: Some(g.identity.clone()),
+                        fd: fd as i32,
+                        events: events as u32,
+                        data,
+                        reported: 0,
+                        level: 0,
+                    });
+                }
+                if !rows.done() {
+                    return None;
+                }
+                Obj::Epoll(Arc::new(SpinLock::new(list)))
+            }
             OBJ_EVENT => Obj::Event(Arc::new(pipe_wake::PipeCell::new(EventCounter {
+                identity: Arc::new(()),
                 count: a,
                 semaphore: flag(bb)?,
                 nonblocking: flag(c)?,
@@ -855,6 +933,10 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
                 Obj::Pipe(pp, _) => FdEntry::PipeWrite(pp.clone()),
                 _ => return None,
             },
+            FD_EPOLL if y == 0 => match obj()? {
+                Obj::Epoll(ep) => FdEntry::Epoll(ep.clone()),
+                _ => return None,
+            },
             FD_EVENT => match obj()? {
                 Obj::Event(ev) => FdEntry::EventFd(ev.clone()),
                 _ => return None,
@@ -866,6 +948,19 @@ fn apply_fds(p: &mut ProcessContext, b: &[u8], objs: &[Obj]) -> Option<()> {
     }
     if !r.done() {
         return None;
+    }
+    // Resolve references after reading every slot, in each sharing process.
+    for e in fds.iter().flatten() {
+        if let FdEntry::Epoll(ep) = e {
+            for i in ep.lock().iter() {
+                let Some(FdEntry::EventFd(ev)) = &fds[i.fd as usize] else {
+                    return None;
+                };
+                if !Arc::ptr_eq(&ev.lock().identity, i.event_identity.as_ref()?) {
+                    return None;
+                }
+            }
+        }
     }
     p.close_all_fds();
     for e in fds.iter().flatten() {
@@ -2257,6 +2352,86 @@ mod tests {
             let mut q = ProcessContext::new(12, CowVfs::new(4096));
             assert!(apply_fds(&mut q, &f, &o).is_none(), "{kind} {x} {y}");
         }
+    }
+
+    #[test]
+    fn epoll_roundtrip_and_refusal() {
+        let mut p = ProcessContext::new(7, CowVfs::new(0));
+        let ep = p.sys_epoll_create1(0) as usize;
+        let alias = p.sys_dup(ep) as usize;
+        let target = p.sys_eventfd2(0, 0) as usize;
+        let dup = p.sys_dup(target) as usize;
+        let Some(FdEntry::EventFd(ev)) = p.fds[target].clone() else {
+            panic!()
+        };
+        let Some(FdEntry::Epoll(set)) = p.fds[ep].clone() else {
+            panic!()
+        };
+        for (fd, events, data) in [(target, 1, u64::MAX), (dup, 0x80000001, 123)] {
+            set.lock().push(EpollItem {
+                fd: fd as i32,
+                events,
+                data,
+                event_identity: Some(ev.lock().identity.clone()),
+                reported: 0,
+                level: 0,
+            });
+        }
+        let mut o = ObjOut::default();
+        let f = fds_blob(&p, &mut o, None).unwrap();
+        let ob = o.finish();
+        let decode = |b: &[u8]| objects_from_blob(b, &Default::default(), 0, &mut false);
+        let objs = decode(&ob).unwrap();
+        let mut q = ProcessContext::new(8, CowVfs::new(0));
+        apply_fds(&mut q, &f, &objs).unwrap();
+        let (
+            Some(FdEntry::Epoll(a)),
+            Some(FdEntry::Epoll(b)),
+            Some(FdEntry::EventFd(x)),
+            Some(FdEntry::EventFd(y)),
+        ) = (&q.fds[ep], &q.fds[alias], &q.fds[target], &q.fds[dup])
+        else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(a, b) && Arc::ptr_eq(x, y));
+        assert_eq!(
+            a.lock()
+                .iter()
+                .map(|i| (i.fd, i.events, i.data))
+                .collect::<Vec<_>>(),
+            [(target as i32, 1, u64::MAX), (dup as i32, 0x80000001, 123)]
+        );
+        // Object count, event record, epoll header, registration count, then rows.
+        let row = 8 * (1 + 5 + 5 + 1);
+        for (offset, value) in [
+            (row - 8, 65),
+            (row + 8, 1),
+            (row + 16, 2),
+            (row + 32, target as u64),
+        ] {
+            let mut bad = ob.clone();
+            bad[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            assert!(decode(&bad).is_none());
+        }
+        let mut bad = ob.clone();
+        bad[row..row + 8].copy_from_slice(&(ep as u64).to_le_bytes());
+        assert!(apply_fds(&mut q, &f, &decode(&bad).unwrap()).is_none());
+        for (events, reported, level, count) in
+            [(2, 0, 0, 0), (1, 1, 0, 0), (1, 0, 1, 0), (1, 0, 0, 1)]
+        {
+            {
+                let mut l = set.lock();
+                l[0].events = events;
+                l[0].reported = reported;
+                l[0].level = level;
+            }
+            ev.lock().count = count;
+            assert!(fds_blob(&p, &mut ObjOut::default(), None).is_err());
+        }
+        ev.lock().count = 0;
+        let other = p.sys_eventfd2(0, 0) as usize;
+        p.sys_dup2(other, target);
+        assert!(fds_blob(&p, &mut ObjOut::default(), None).is_err());
     }
 
     #[test]

@@ -74,6 +74,7 @@ pub proof fn lemma_walk_step(len: usize, k: nat)
 /// Object record kinds (`image_io::OBJ_*`) and shm mapping kinds.
 pub open spec fn obj_kind_spec(k: u64, a: u64, b: u64, c: u64, empty: bool) -> Option<u64> {
     if k == OBJ_PIPE && c == 0 { Some(k) }
+    else if k == OBJ_EPOLL && a == 0 && b == 0 && c == 0 { Some(k) }
     else if k == OBJ_EVENT && empty && a < u64::MAX { Some(k) }
     else if k == OBJ_FILE && empty && c == 0 && b % 2 == 0 { Some(k) }
     else if k == OBJ_ORPHAN && a <= MAX_MODE && b == 0 && c == 0 { Some(k) }
@@ -122,6 +123,8 @@ pub const OBJ_FILE: u64 = 2;
 pub const OBJ_ORPHAN: u64 = 3;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const OBJ_ORPHAN_PAGES: u64 = 4;
+/// Ordered, bounded eventfd interest list.
+pub const OBJ_EPOLL: u64 = 5;
 /// Largest file mode bits an orphan may carry (`0o7777`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_MODE: u64 = 0o7777;
@@ -146,11 +149,12 @@ pub const MAX_SHM_FILE_OFF: u64 = 1 << 52;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures r == obj_kind_spec(k, a, b, c, empty),
-        match r { Some(kk) => kk == k && kk <= OBJ_ORPHAN_PAGES, None => true },
+        match r { Some(kk) => kk == k && kk <= OBJ_EPOLL, None => true },
 ))]
 pub const fn obj_kind(k: u64, a: u64, b: u64, c: u64, empty: bool) -> Option<u64> {
     let ok = match k {
         OBJ_PIPE => c == 0,
+        OBJ_EPOLL => a == 0 && b == 0 && c == 0,
         OBJ_EVENT => empty && a < u64::MAX,
         OBJ_FILE => empty && c == 0 && b % 2 == 0,
         OBJ_ORPHAN => a <= MAX_MODE && b == 0 && c == 0,
