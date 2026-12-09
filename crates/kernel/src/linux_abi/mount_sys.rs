@@ -8,8 +8,8 @@
 //! name another tenant's or the host's files.
 
 use super::*;
-use alloc::string::ToString;
 use crate::mounts::{self, MountTable};
+use alloc::string::ToString;
 
 pub(super) const SYS_MOUNT: u64 = 165;
 pub(super) const SYS_UMOUNT2: u64 = 166;
@@ -59,7 +59,7 @@ const MOUNT_ATTR_RDONLY: u64 = 0x1;
 const MOUNT_ATTR_NOSUID: u64 = 0x2;
 const MOUNT_ATTR_NODEV: u64 = 0x4;
 const MOUNT_ATTR_NOEXEC: u64 = 0x8;
-const MOUNT_ATTR_KNOWN: u64 = 0xF | 0x70 | 0x80 | 0x0010_0000 | 0x0020_0000 | 0x0100_0000;
+const MOUNT_ATTR_SUPPORTED: u64 = 0xF;
 const MOUNT_ATTR_SIZE_VER0: u64 = 32;
 const AT_EMPTY_PATH: u64 = 0x1000;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
@@ -314,57 +314,50 @@ impl ProcessContext {
             let w =
                 |i: usize| u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
             let (set, clr, prop, userns) = (w(0), w(1), w(2), w(3));
-            if (set | clr) & !MOUNT_ATTR_KNOWN != 0 || userns != 0 && set & 0x0010_0000 == 0 {
-                return Err(-EINVAL);
-            }
-            // ID-mapped mounts and atime policy are not modelled.
-            if (set | clr) & 0x0010_0000 != 0 {
+            if (set | clr) & !MOUNT_ATTR_SUPPORTED != 0 || userns != 0 {
                 return Err(-EINVAL);
             }
             let raw = self.read_user_cstr(path)?;
-            let dirfd = dirfd as i64;
-            let p = if raw.is_empty() {
-                if flags & AT_EMPTY_PATH == 0 {
-                    return Err(-ENOENT);
-                }
-                match self.fds.get(dirfd as i32 as usize).and_then(Option::as_ref) {
-                    Some(FdEntry::File { path, .. }) => path.clone(),
-                    _ => return Err(-9),
-                }
-            } else {
-                let a = self.at_path(dirfd, raw)?;
-                self.ns_norm(&a)?
-            };
-            if !self.vfs.has_mount_ns() {
-                return Err(-EPERM);
-            }
-            if !self.path_exists(&p) {
-                return Err(-ENOENT);
-            }
-            self.flush_wbuf();
-            let rec = flags & AT_RECURSIVE != 0;
-            let (s, c) = (attr_to_ms(set), attr_to_ms(clr));
-            self.vfs.with_mounts(|t| {
-                let targets: Vec<(String, u64)> = t
-                    .mounts()
-                    .iter()
-                    .filter(|m| m.target == p || (rec && mounts::is_under(&m.target, &p)))
-                    .map(|m| (String::from(m.target.as_str()), m.flags))
-                    .collect();
-                if targets.iter().all(|(tg, _)| *tg != p) {
-                    return Err(-EINVAL);
-                }
-                for (tg, f) in targets {
-                    t.remount(&tg, (f & !c) | s)?;
-                }
-                if prop != 0 {
-                    let r = if rec { mounts::MS_REC } else { 0 };
-                    t.set_propagation(&p, prop | r)?;
-                }
-                Ok(())
-            })
+            self.apply_mount_attrs(dirfd as i64, raw, flags, set, clr, prop)
         })();
         r.map(|()| 0).unwrap_or_else(|e| e)
+    }
+
+    fn apply_mount_attrs(
+        &mut self,
+        dirfd: i64,
+        raw: String,
+        flags: u64,
+        set: u64,
+        clr: u64,
+        prop: u64,
+    ) -> Result<(), i64> {
+        let (name, pin) = if raw.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(-ENOENT);
+            }
+            match self.fd_entry(dirfd as i32 as usize) {
+                Some(FdEntry::Path(d)) => match &d.object {
+                    PathObject::Directory(pin) => (String::new(), Some(pin.clone())),
+                    _ => return Err(-EINVAL),
+                },
+                // Legacy file descriptors have no mount-view identity. Never
+                // authorize a mount mutation by reopening their display path.
+                Some(_) => return Err(-EINVAL),
+                None => return Err(-EBADF),
+            }
+        } else {
+            (self.ns_norm(&self.at_path(dirfd, raw)?)?, None)
+        };
+        self.flush_wbuf();
+        self.vfs.set_mount_attrs(
+            &name,
+            pin.as_ref(),
+            flags & AT_RECURSIVE != 0,
+            attr_to_ms(set),
+            attr_to_ms(clr),
+            prop,
+        )
     }
 
     pub(super) fn sys_mount(&mut self, src: u64, target: u64, fstype: u64, flags: u64) -> i64 {
@@ -654,6 +647,72 @@ mod tests {
             .with_mounts(|m| m.bind("/tmp", "/proc", false))
             .unwrap();
         assert_eq!(p.bind_paths(&src, "/tmp/dst", false), Err(-ENOENT));
+    }
+
+    #[test]
+    fn pinned_mount_attrs_validate_identity_and_preflight_subtree() {
+        let mut p = ProcessContext::new(10, CowVfs::new(1 << 20));
+        let pin = |p: &mut ProcessContext, name| {
+            p.open_path(name, O_PATH | O_DIRECTORY_FLAG).unwrap() as i64
+        };
+        let apply = |p: &mut ProcessContext, fd, set, clr, prop| {
+            p.apply_mount_attrs(
+                fd,
+                String::new(),
+                AT_EMPTY_PATH | AT_RECURSIVE,
+                set,
+                clr,
+                prop,
+            )
+        };
+        let snapshot = |p: &mut ProcessContext| p.vfs.with_mounts(|t| t.clone());
+        let root = pin(&mut p, "/");
+        assert_eq!(apply(&mut p, root, 1, 0, 0), Err(-EPERM));
+        p.vfs = p.vfs.unshare_mounts(false);
+        for name in ["src", "src/sub", "child", "view"] {
+            p.vfs.mkdir("/tmp", name).unwrap();
+        }
+        p.bind_paths("/tmp/src", "/tmp/view", false).unwrap();
+        p.bind_paths("/tmp/child", "/tmp/view/sub", false).unwrap();
+        let old = pin(&mut p, "/tmp/view");
+        apply(&mut p, old, MOUNT_ATTR_NOSUID, 0, mounts::MS_PRIVATE).unwrap();
+        let initial = snapshot(&mut p);
+        for m in &initial.mounts()[1..] {
+            assert_eq!(m.flags, mounts::MS_NOSUID);
+            assert_eq!(m.prop, mounts::Prop::Private);
+        }
+        assert_eq!(initial.mounts()[0].flags, 0);
+        assert_eq!(apply(&mut p, old, 1, 0, 123), Err(-EINVAL));
+        assert_eq!(snapshot(&mut p), initial);
+        p.vfs
+            .with_mounts(|t| t.remount("/tmp/view/sub", mounts::MS_RDONLY))
+            .unwrap();
+        p.vfs = p.vfs.unshare_mounts(true);
+        let before = snapshot(&mut p);
+        assert_eq!(apply(&mut p, old, 1, 0, 0), Err(-ENOENT));
+        let current = pin(&mut p, "/tmp/view");
+        assert_eq!(
+            apply(
+                &mut p,
+                current,
+                MOUNT_ATTR_NODEV,
+                MOUNT_ATTR_RDONLY,
+                mounts::MS_SHARED
+            ),
+            Err(-EPERM)
+        );
+        assert_eq!(snapshot(&mut p), before);
+        p.vfs.rmdir("/tmp", "child").unwrap();
+        p.vfs.mkdir("/tmp", "child").unwrap();
+        // Delete and replace the backing root of a fresh pinned bind.
+        p.vfs.mkdir("/tmp", "alias").unwrap();
+        p.bind_paths("/tmp/child", "/tmp/alias", false).unwrap();
+        let gone = pin(&mut p, "/tmp/alias");
+        p.vfs.rmdir("/tmp", "child").unwrap();
+        p.vfs.mkdir("/tmp", "child").unwrap();
+        let before = snapshot(&mut p);
+        assert_eq!(apply(&mut p, gone, 1, 0, 0), Err(-ENOENT));
+        assert_eq!(snapshot(&mut p), before);
     }
 
     #[test]

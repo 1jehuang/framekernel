@@ -398,6 +398,44 @@ impl MountTable {
         }
     }
 
+    /// Change exactly this mount and, if requested, its mount-tree descendants.
+    /// Preflight every locked flag before publishing any change.
+    pub(crate) fn setattr_id(
+        &mut self,
+        id: u32,
+        set: u64,
+        clr: u64,
+        prop: u64,
+        rec: bool,
+    ) -> Result<(), i64> {
+        let prop = match prop {
+            0 => None,
+            MS_PRIVATE => Some(Prop::Private),
+            MS_SHARED => Some(Prop::Shared),
+            MS_SLAVE => Some(Prop::Slave),
+            MS_UNBINDABLE => Some(Prop::Unbindable),
+            _ => return Err(-EINVAL),
+        };
+        let children = if rec {
+            self.descendants(id)
+        } else {
+            Vec::new()
+        };
+        let selected = |m: &Mount| m.id == id || children.contains(&m.id);
+        for m in self.mounts.iter().filter(|m| selected(m)) {
+            if m.locked && m.flags & clr & !set != 0 {
+                return Err(-EPERM);
+            }
+        }
+        for m in self.mounts.iter_mut().filter(|m| selected(m)) {
+            m.flags = (m.flags & !clr) | set;
+            if let Some(prop) = prop {
+                m.prop = prop;
+            }
+        }
+        Ok(())
+    }
+
     /// `MS_REMOUNT | MS_BIND` (per-mount flags) or plain `MS_REMOUNT`.
     pub fn remount(&mut self, target: &str, flags: u64) -> Result<(), i64> {
         let i = self.mount_at(target).ok_or(-EINVAL)?;

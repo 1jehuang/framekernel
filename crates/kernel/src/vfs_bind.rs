@@ -2,6 +2,45 @@
 use super::*;
 
 impl CowVfs {
+    pub(crate) fn set_mount_attrs(
+        &self,
+        name: &str,
+        pin: Option<&DirectoryPin>,
+        rec: bool,
+        set: u64,
+        clr: u64,
+        prop: u64,
+    ) -> Result<(), i64> {
+        let ns = self.mounts.as_ref().ok_or(-1i64)?;
+        let mut table = ns.lock();
+        let st = self.inner.lock();
+        let name = match pin {
+            Some(pin) => {
+                if !pin
+                    .mount_ns
+                    .as_ref()
+                    .is_some_and(|old| old.ptr_eq(&Arc::downgrade(ns)))
+                {
+                    return Err(-2);
+                }
+                self.pin_base(&st, Some(&table), pin)
+                    .map_err(|e| e.to_errno())?
+            }
+            None => {
+                Self::walk_locked(&st, Some(&table), "/", name, true).map_err(|e| e.to_errno())?
+            }
+        };
+        let resolved = st.resolve_mount(&table, &name)?;
+        if !table
+            .mounts()
+            .iter()
+            .any(|m| m.id == resolved.mount && m.target == name)
+        {
+            return Err(-22);
+        }
+        table.setattr_id(resolved.mount, set, clr, prop, rec)
+    }
+
     pub(crate) fn bind_paths(
         &self,
         cwd: &str,
