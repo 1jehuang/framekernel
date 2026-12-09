@@ -1533,7 +1533,11 @@ impl Ena {
             }
             core::hint::spin_loop();
         }
-        // The probe frame stays revoked; it is safe to reissue now.
+        // A fault is not a TX completion. If the descriptor remains live,
+        // a later grant for this address could make it reachable again.
+        if !slots::probe_tx_drained(own_test(&self.tx_owned, slot), self.tx_inflight) {
+            return Err("ENA stale probe: TX not drained; revoked frame retained");
+        }
         crate::mm::dealloc_frame(f);
         stale_probe_verdict(was, refused, faults)
     }
@@ -1617,6 +1621,10 @@ mod tests {
 
     #[test]
     fn stale_probe_verdict_requires_admit_refuse_and_fault() {
+        assert!(slots::probe_tx_drained(false, 0));
+        for (owned, inflight) in [(true, 0), (false, 1), (true, 1), (false, usize::MAX)] {
+            assert!(!slots::probe_tx_drained(owned, inflight));
+        }
         assert_eq!(stale_probe_verdict(true, true, 2), Ok(2));
         assert!(stale_probe_verdict(false, true, 1).is_err());
         assert!(stale_probe_verdict(true, false, 1).is_err());

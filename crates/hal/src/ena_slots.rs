@@ -15,6 +15,13 @@ verus! {
 global size_of usize == 8;
 }
 
+/// Once revoked, retain a probe frame until its slot and the TX ring are clear.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (!slot_owned && inflight == 0)))]
+pub(crate) fn probe_tx_drained(slot_owned: bool, inflight: usize) -> bool {
+    !slot_owned && inflight == 0
+}
+
 /// Admin queue geometry (64-byte entries).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const ADMIN_ENTRY_SIZE: usize = 64;
