@@ -25,6 +25,42 @@ use super::*;
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// Stage user data before taking the receiver lock. Move it into the queue
+/// only after usercopy, socket lookup, and all reservations have succeeded.
+fn send_named_datagram(
+    inbox: alloc::sync::Weak<Inbox>,
+    sender: &UnixMeta,
+    len: usize,
+    copy: impl FnOnce(&mut [u8]) -> Result<(), i64>,
+) -> Result<usize, i64> {
+    if len > PACKET_MAX {
+        return Err(-90);
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| -ENOMEM)?;
+    data.resize(len, 0);
+    copy(&mut data)?;
+    let peer = inbox.upgrade().ok_or(-ECONNREFUSED)?;
+    let mut q = peer.lock();
+    if q.len() >= PACKET_SLOTS {
+        return Err(-EAGAIN);
+    }
+    let from = sender
+        .name
+        .lock()
+        .as_ref()
+        .map(|name| {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(name.len()).map_err(|_| -ENOMEM)?;
+            buf.extend_from_slice(name);
+            Ok::<_, i64>(buf)
+        })
+        .transpose()?;
+    q.try_reserve(1).map_err(|_| -ENOMEM)?;
+    q.push_back(Packet::new(data, from));
+    Ok(len)
+}
+
 const AF_UNIX: u16 = 1;
 const SUN_PATH_MAX: usize = 108;
 const EADDRINUSE: i64 = 98;
@@ -523,23 +559,9 @@ impl ProcessContext {
             Ok(_) => return -EPROTOTYPE,
             Err(e) => return e,
         };
-        if len as usize > PACKET_MAX {
-            return -90;
-        }
-        let mut kbuf = alloc::vec![0u8; len as usize];
-        if let Err(e) = self.copy_in(buf, &mut kbuf) {
-            return e;
-        }
-        let tmp = LocalSocket {
-            link: Link::new(inbox),
-            inbox: sock.inbox.clone(),
-            stream: sock.stream,
-            nonblocking: sock.nonblocking.clone(),
-            unix: sock.unix.clone(),
-        };
-        tmp.send(&kbuf)
+        send_named_datagram(inbox, &m, len as usize, |data| self.copy_in(buf, data))
             .map(|n| n as i64)
-            .unwrap_or_else(|e| if e == -EPIPE { -ECONNREFUSED } else { e })
+            .unwrap_or_else(|e| e)
     }
 }
 
@@ -575,6 +597,41 @@ impl ProcessContext {
 #[cfg(test)]
 mod tests {
     use super::{abstract_key, inode_key};
+
+    #[test]
+    fn named_datagram_publishes_only_complete_payload() {
+        use super::*;
+        let inbox = Arc::new(Inbox::new(VecDeque::new()));
+        let sender = UnixMeta::new(2);
+        *sender.name.lock() = Some(b"sender".to_vec());
+        let send = |copy: fn(&mut [u8]) -> Result<(), i64>| {
+            send_named_datagram(Arc::downgrade(&inbox), &sender, 3, copy)
+        };
+        assert_eq!(
+            send(|b| {
+                b[0] = 1;
+                Err(-EFAULT)
+            }),
+            Err(-EFAULT)
+        );
+        assert!(inbox.lock().is_empty());
+        for _ in 0..PACKET_SLOTS {
+            assert_eq!(
+                send(|b| {
+                    b.copy_from_slice(b"abc");
+                    Ok(())
+                }),
+                Ok(3)
+            );
+        }
+        assert_eq!(send(|_| Ok(())), Err(-EAGAIN));
+        let mut q = inbox.lock();
+        assert_eq!(q.len(), PACKET_SLOTS);
+        for p in q.drain(..) {
+            assert_eq!(p.data, b"abc");
+            assert_eq!(p.from.as_deref(), Some(b"sender".as_slice()));
+        }
+    }
 
     #[test]
     fn abstract_names_are_per_namespace() {

@@ -1376,6 +1376,25 @@ static int t_getrandom01(void) {
     FAILS(getrandom((void *)1, 8, 0), EFAULT);
     return 0;
 }
+static int t_named_dgram_fault(void) {
+    int tx = socket(AF_UNIX, SOCK_DGRAM, 0), rx = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    CHECK(tx >= 0 && rx >= 0);
+    struct sockaddr_un src = {.sun_family = AF_UNIX}, dst = {.sun_family = AF_UNIX}, from = {0};
+    snprintf(src.sun_path + 1, sizeof(src.sun_path) - 1, "rk-src-%d", getpid());
+    snprintf(dst.sun_path + 1, sizeof(dst.sun_path) - 1, "rk-dst-%d", getpid());
+    socklen_t sl = sizeof(sa_family_t) + 1 + strlen(src.sun_path + 1);
+    socklen_t dl = sizeof(sa_family_t) + 1 + strlen(dst.sun_path + 1), fl = sizeof(from);
+    CHECK(bind(tx, (void *)&src, sl) == 0 && bind(rx, (void *)&dst, dl) == 0);
+    FAILS(syscall(SYS_sendto, tx, (void *)-1, 3, 0, &dst, dl), EFAULT);
+    char buf[8] = {0};
+    FAILS(recv(rx, buf, sizeof(buf), 0), EAGAIN);
+    CHECK(sendto(tx, "abc", 3, 0, (void *)&dst, dl) == 3);
+    CHECK(recvfrom(rx, buf, sizeof(buf), 0, (void *)&from, &fl) == 3);
+    CHECK(!memcmp(buf, "abc", 3) && fl == sl && !memcmp(&from, &src, sl));
+    close(rx); close(tx);
+    return 0;
+}
+
 static int t_getrandom_fork(void) {
     int p[2];
     pipe(p);
@@ -2166,6 +2185,7 @@ static const struct tcase cases[] = {
     {"prctl01", t_prctl01},
     {"getrandom01", t_getrandom01},
     {"getrandom_fork", t_getrandom_fork},
+    {"named_dgram_fault", t_named_dgram_fault},
     {"uname01", t_uname01},
     {"socket01", t_socket01},
     {"socketpair01", t_socketpair01},
