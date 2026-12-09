@@ -67,6 +67,18 @@ class EvidenceGate(unittest.TestCase):
                 elif revision == bad:
                     self.assertIn(f'{checklist.name}:3: {other}: cannot establish ancestry', run.stderr)
 
+            checklist.write_bytes(head.encode('ascii') + b'\n\xff')
+            git('add', str(checklist))
+            git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                '-c', 'commit.gpgSign=false', 'commit', '-qm', 'invalid UTF-8 fixture')
+            for args in ([], ['--revision', 'HEAD']):
+                run = subprocess.run([sys.executable, VERIFY, '--repo', tmp, *args],
+                                     text=True, capture_output=True)
+                self.assertEqual(run.returncode, 1)
+                self.assertEqual(run.stdout, '')
+                self.assertIn('Invalid UTF-8', run.stderr)
+                self.assertNotIn('Traceback', run.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

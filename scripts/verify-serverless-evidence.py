@@ -63,5 +63,7 @@ if __name__ == '__main__':
     try:
         args = parser.parse_args()
         sys.exit(verify(args.repo, args.revision))
+    except UnicodeDecodeError as exc:
+        sys.exit(f'Invalid UTF-8 input: {exc}')
     except (OSError, subprocess.CalledProcessError) as exc:
         sys.exit(str(exc))
