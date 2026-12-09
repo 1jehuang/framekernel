@@ -66,7 +66,7 @@ pub const fn nvme_doorbell_offset(qid: u16, completion: bool, dstrd: u64) -> Opt
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(off =>
-    ensures off % 64 == 0, off + 64 <= 4096,
+    ensures off == (tail % NVME_QUEUE_DEPTH) * 64, off % 64 == 0, off + 64 <= 4096,
 ))]
 pub const fn nvme_sq_slot_offset(tail: u16) -> usize {
     (tail % NVME_QUEUE_DEPTH) as usize * 64
@@ -76,7 +76,7 @@ pub const fn nvme_sq_slot_offset(tail: u16) -> usize {
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(off =>
-    ensures off % 16 == 0, off + 16 <= 4096,
+    ensures off == (head % NVME_QUEUE_DEPTH) * 16, off % 16 == 0, off + 16 <= 4096,
 ))]
 pub const fn nvme_cq_slot_offset(head: u16) -> usize {
     (head % NVME_QUEUE_DEPTH) as usize * 16

@@ -338,6 +338,8 @@ MUTANTS=(
   "crates/hal/verus/pci_cfg.rs|crates/hal/src/pci_cfg.rs|(addr as u32 & !0xF)|(addr as u32 & !0x7)|BAR program clobbers the type nibble"
   "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|(dw2 >> 16) as u16 != sqid|(dw2 >> 16) as u16 != (dw2 >> 16) as u16|NVMe CQE from another queue completes the command"
   "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|        (0, !phase)|        (0, phase)|NVMe CQ wrap keeps the stale phase"
+  "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|    (tail % NVME_QUEUE_DEPTH) as usize * 64|    0|NVMe SQ writes every command to slot zero"
+  "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|    (head % NVME_QUEUE_DEPTH) as usize * 16|    0|NVMe CQ polls only slot zero"
   "crates/hal/verus/nvme_plan.rs|crates/hal/src/nvme_plan.rs|        CqeVerdict::Done((dw3 >> 17) as u16)|        CqeVerdict::Stray|NVMe discards a matching ready completion as stray"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|    owned && (id as usize) < ENA_RING_DEPTH|    (id as usize) < ENA_RING_DEPTH|ENA completion for a slot the device does not own is accepted (double completion)"
   "crates/hal/verus/ena_slots.rs|crates/hal/src/ena_slots.rs|        && n <= BUF_SIZE|        && true|ENA RX length exceeds the posted buffer"
