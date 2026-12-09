@@ -82,3 +82,23 @@ fork both refuse, a peer gets PID 3, and reaping status 17 permits one fork
 (PID 4) before refusal resumes. This bounds entry count, not payload bytes.
 It does not provide a reaper for orphaned roots or a deployment memory-domain
 handoff policy.
+
+### Replay the control-plane checks at `741a735`
+
+From the repository root on a local QEMU/OVMF test host, run in Bash:
+
+```bash
+set -euo pipefail
+src=$(mktemp -d)
+git archive 741a735 | tar -xC "$src"
+cd "$src"
+./scripts/run-qemu.sh 2>&1 | tee boot.log
+grep -F '[rust-kernel] M32b ok: HTTP/1.1 control-plane (POST /fork over smoltcp TCP) verified' boot.log
+```
+
+Require **both verdicts from the same run**:
+
+1. **Control-plane check:** `M32b ok` is printed only after `control_plane::selftest()` returns. The first `/fork` crosses the guest TCP stack. The subsequent `/fork` and `/exec` checks call the handler directly: each must return HTTP 429 with `{"error":"pid_quota_limit"}`, leave the owner's running count unchanged, and leave PID 2 available to the peer. First exit frees one running slot and the exited parent cannot fork (`ESRCH`). Duplicate exit preserves status 7; neither duplicate exit nor reap frees the replacement's running slot. With separate limits of three running and two retained, a peer's targeted and any-child waits both return `ECHILD`. Only the parent's reap of status 17 admits one more fork (PID 4).
+2. **Whole boot:** `run-qemu.sh` must exit zero. The guest writes `0x10` to the debug-exit device, QEMU returns 33, and the wrapper maps 33 to success. A raw QEMU exit of zero is not a pass. `pipefail` keeps `tee` from hiding a failed boot. A marker followed by a later panic is not a passing boot; a missing marker is not evidence for the quota check.
+
+`scripts/run-qemu-ltp.sh` is a separate userspace Linux ABI gate. For example, `./scripts/run-qemu-ltp.sh wait401` checks Linux `wait4`; its `LTP gate: PASS` is not the in-kernel `ProcessTable` verdict. At `741a735` first exit drops the table's workspace and RNG handles, but these checks count slots and observe status, not physical frame reclamation or refunded bytes.
