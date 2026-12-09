@@ -36,6 +36,42 @@ mod tests {
     use super::running_in_tree;
 
     #[test]
+    fn all_small_freeze_graphs_match_reachability() {
+        // Enumerate ordered lists, including duplicates, cycles and empty
+        // lists. Each node can be the root by renaming, so use root zero.
+        let mut lists = alloc::vec![alloc::vec![]];
+        for pid in 0..3 {
+            for parent in 0..3 {
+                lists.push(alloc::vec![(pid, parent)]);
+                for other in 0..3 {
+                    for pp in 0..3 {
+                        lists.push(alloc::vec![(pid, parent), (other, pp)]);
+                    }
+                }
+            }
+        }
+        for p in &lists {
+            let mut reachable = [true, false, false];
+            for _ in 0..2 {
+                let prev = reachable;
+                for &(pid, parent) in p {
+                    reachable[pid as usize] |= prev[parent as usize];
+                }
+            }
+            for r in &lists {
+                let expected = r
+                    .iter()
+                    .any(|&(pid, pp)| pid != 0 && reachable[pp as usize]);
+                assert_eq!(
+                    running_in_tree(p.iter().copied(), r.iter().copied(), 0),
+                    expected,
+                    "parked={p:?} running={r:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn reverse_ordered_parked_chain_does_not_hide_running_member() {
         // Enumerate a long chain leaf-first so a single forward pass cannot
         // discover every ancestor. An unrelated active peer must not stall it.
