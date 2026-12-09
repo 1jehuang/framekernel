@@ -152,6 +152,35 @@ static long ts_ns(const struct timespec *t) { return t->tv_sec * 1000000000L + t
 #define RK_STATS 0x524b0005UL
 #define RK_POST 0x524b0006UL
 #define RK_COLLECT 0x524b0007UL
+/* getrandom is the first syscall after FREEZE returns in both the original
+ * and each restored process. No intervening clock, fork, or libc PRNG call
+ * can advance a copied stream or trigger a delayed reseed. */
+static int snapshot_first_return_accept(void) {
+    int sc = open("/proc/rk/snapshot", O_RDONLY);
+    CHECK(sc >= 0);
+    unsigned char first[16];
+    long id = syscall(SYS_ioctl, sc, RK_FREEZE, 0);
+    long n = syscall(SYS_getrandom, first, sizeof first, 0);
+    if (id == 0)
+        _exit(n == sizeof first && syscall(SYS_ioctl, sc, RK_POST, first) == 0 ? 0 : 1);
+    CHECK(id > 0 && n == sizeof first);
+    struct { unsigned long pid; unsigned char bytes[16]; } reply[2];
+    for (int i = 0; i < 2; i++) {
+        long pid = syscall(SYS_ioctl, sc, RK_THAW, id);
+        CHECK(pid > 0);
+        int st;
+        siginfo_t info = {0};
+        CHECK(waitid(P_PID, pid, &info, WEXITED | WNOWAIT) == 0);
+        reply[i].pid = pid;
+        CHECK(syscall(SYS_ioctl, sc, RK_COLLECT, &reply[i]) == 0);
+        CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        CHECK(memcmp(reply[i].bytes, first, sizeof first) != 0);
+    }
+    CHECK(memcmp(reply[0].bytes, reply[1].bytes, sizeof first) != 0);
+    CHECK(syscall(SYS_ioctl, sc, RK_DROP, id) == 0 && close(sc) == 0);
+    puts("snapshot first return: parent and both clones have distinct first draws");
+    return 0;
+}
 static volatile long snap_mem;
 static int snapshot_accept(void) {
     CHECK(raw_err(syscall(SYS_ioctl, 1, RK_FREEZE, 0)) == -ENOTTY);
@@ -2089,6 +2118,8 @@ static int rooted_handle_accept(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--snapshot-first-return"))
+        return snapshot_first_return_accept();
     if (argc == 2 && !strcmp(argv[1], "--rooted-handle"))
         return rooted_handle_accept();
     if (argc == 2 && !strcmp(argv[1], "--pipe-splice-race"))
@@ -2567,6 +2598,7 @@ int main(int argc, char **argv) {
         CHECK(s.tv_sec > r.tv_sec || (s.tv_sec == r.tv_sec && s.tv_nsec >= r.tv_nsec));
     }
 
+    RUN_SUBTEST(snapshot_first_return_accept());
     RUN_SUBTEST(snapshot_accept());
     RUN_SUBTEST(snapshot_threads_accept(0));
     RUN_SUBTEST(snapshot_threads_accept(1));
