@@ -9,6 +9,13 @@ RESULT = b"[rust-kernel] pcid-recycle ok: 8 reissued PCIDs read only their new o
 
 
 class PcidReceipt(unittest.TestCase):
+    def test_native_and_fallback_receipts_are_not_interchangeable(self):
+        native = CAP.replace(b'invpcid=0', b'invpcid=1')
+        self.assertTrue(passed(native + RESULT, invpcid=True))
+        self.assertFalse(passed(CAP + RESULT, invpcid=True))
+        for enabled in (False, True):
+            self.assertFalse(passed(native + CAP + RESULT, invpcid=enabled))
+
     def test_configuration_and_order(self):
         self.assertTrue(passed(CAP + b'other diagnostic\r\n' + RESULT))
         for bad in (CAP, RESULT, RESULT + CAP, CAP * 2 + RESULT, CAP + RESULT * 2,
