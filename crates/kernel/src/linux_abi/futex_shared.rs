@@ -180,6 +180,31 @@ fn prove_purge_preserves_peer_wake_state() {
     assert_eq!(table.0.len(), retained);
 }
 
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn prove_shared_wake_credit_selection() {
+    let key: u64 = kani::any();
+    let caller: i64 = kani::any();
+    let max: usize = kani::any();
+    let mut expected: [Waiter; 2] = core::array::from_fn(|_| Waiter {
+        pid: kani::any(),
+        tid: kani::any(),
+        key: kani::any(),
+        woken: kani::any(),
+        parked: None,
+    });
+    let mut table = Table(expected.to_vec());
+    let eligible = |w: &Waiter| w.pid != caller && w.key == key && !w.woken;
+    let first = eligible(&expected[0]) && max > 0;
+    let second = eligible(&expected[1]) && max > usize::from(first);
+    expected[0].woken |= first;
+    expected[1].woken |= second;
+    let count = table.wake(key, max, caller, |_, _, _| unreachable!());
+    assert_eq!(count, usize::from(first) + usize::from(second));
+    assert_eq!(table.0.as_slice(), &expected);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
