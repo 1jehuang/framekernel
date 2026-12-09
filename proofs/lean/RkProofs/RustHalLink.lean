@@ -80,27 +80,31 @@ def linuxMay (op : LinuxOp) : List HalCost := (progCalls (linuxRunP op)).flatMap
 
 def subL (a b : List HalCost) : Bool := a.all (b.contains ·)
 
+/- These equalities pin the difference between two generated lists. The syscall
+closure merges same-named functions, including references in ghost code. A
+listed counter need not be incurred at runtime; its absence from the price
+model is not evidence that a real handler incurs no such cost. -/
 /-- Gap: real `munmap` may also reach a CR3 switch (file write-back path),
 which `linux_run`'s `Munmap` does not price. (Its K-b3 path-unsharing
 allocation is inside `halMayCharge .unmap4k`, see `stale_ops_unshare_excess`.)
 Before K-b3 this was `subL ... = true` (no excess). -/
 theorem munmap_excess (n : Nat) :
     (sysMayCharge .munmap).filter (fun k => !(linuxMay (.Munmap n)).contains k) =
-      [.Cr3Switch] := by
+      [.Cr3Switch, .PtPageAlloc, .HeapAlloc] := by
   simp only [linuxMay, linuxRunP, progCalls]; decide
 
 /-- Gap (documented, regression-pinned): real `mprotect` may also allocate and
 zero (CoW break via `alloc_frame_reclaim`), which the `Mprotect` price omits. -/
 theorem mprotect_excess (n : Nat) :
     (sysMayCharge .mprotect).filter (fun k => !(linuxMay (.Mprotect n)).contains k) =
-      [.Cr3Switch, .PtPageAlloc] := by
+      [.Cr3Switch, .PtPageAlloc, .HeapAlloc] := by
   simp only [linuxMay, linuxRunP, progCalls]; decide
 
 /-- Gap: real `mmap` may also flush TLBs (MAP_FIXED replace via `unmap_owned_4k`)
 and reach a CR3 switch (file write-back path), beyond the `MmapPopulate` price. -/
 theorem mmap_excess (n : Nat) :
     (sysMayCharge .mmap).filter (fun k => !(linuxMay (.MmapPopulate n)).contains k) =
-      [.Cr3Switch] := by
+      [.Cr3Switch, .HeapAlloc] := by
   simp only [linuxMay, linuxRunP, progCalls]; decide
 
 end FormLang.RustHalLink
