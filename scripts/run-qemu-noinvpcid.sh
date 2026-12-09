@@ -4,4 +4,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [[ -w /dev/kvm ]] || { echo "run-qemu-noinvpcid: needs /dev/kvm (TCG has no PCID)" >&2; exit 1; }
-QEMU_CPU="host,-invpcid" exec "$ROOT/scripts/run-qemu.sh" "$@"
+# run-qemu.sh gives extra -cpu options precedence over QEMU_CPU.
+[[ -z ${QEMU_EXTRA_ARGS:-} ]] || { echo 'noinvpcid gate forbids QEMU_EXTRA_ARGS overrides' >&2; exit 2; }
+log=$(mktemp "${TMPDIR:-/tmp}/noinvpcid.XXXXXXXX")
+trap 'rm -f -- "$log"' EXIT
+QEMU_KVM=1 QEMU_CPU='host,+pcid,-invpcid' "$ROOT/scripts/run-qemu.sh" "$@" | tee "$log"
+python3 "$ROOT/scripts/check-noinvpcid-log.py" "$log"
