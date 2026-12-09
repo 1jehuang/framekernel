@@ -1186,8 +1186,9 @@ fn shm_from_blob(
 /// a sealed image.
 pub(in crate::linux_abi) fn export(id: u64, caller: i64) -> Result<Vec<u8>, i64> {
     let principal = current_principal()?;
-    let snaps = SNAPSHOTS.lock();
-    let snap = resolve(&snaps, id, caller)?;
+    let store = current_store().ok_or(-ENOENT)?;
+    let snaps = store.snapshots.lock();
+    let snap = snaps.resolve(id, caller)?;
     if snap.proc.snapshot_principal != Some(principal)
         || snap
             .members
@@ -1485,6 +1486,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
         return Err(-EPERM);
     }
     ensure_session(cur, &mut s);
+    let store = s.life.snapshots.clone().expect("adopted session");
     drop(s);
     // Construct the whole tree in one private namespace. Even an authentic
     // image may fail later (a stale mapped file, invalid FD, OOM, etc.).
@@ -1638,12 +1640,8 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
         close(&mut tmpls);
         return Err(-EINVAL);
     }
-    let mut snaps = SNAPSHOTS.lock();
-    if snaps.len() >= MAX_SNAPSHOTS {
-        close(&mut tmpls);
-        return Err(-ENOSPC);
-    }
-    let Some((id, epoch)) = SCOPE.lock().alloc() else {
+    let mut snaps = store.snapshots.lock();
+    let Some((id, epoch)) = snaps.allocate() else {
         close(&mut tmpls);
         return Err(-ENOSPC);
     };
@@ -1671,7 +1669,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             parent: pi.parent.expect("decode: non-root has a parent") as usize,
         })
         .collect();
-    snaps.insert(
+    snaps.entries.insert(
         id,
         LiveSnapshot {
             proc: root,

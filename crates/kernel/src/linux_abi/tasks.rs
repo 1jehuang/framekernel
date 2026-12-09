@@ -42,6 +42,7 @@ struct RootLifetime {
     ids: crate::pid_space::PidSpace,
     /// Owned by the trusted root, never selected by a guest PID or address.
     futexes: futex_shared::Table,
+    snapshots: Option<Arc<live_snapshot::Store>>,
 }
 
 impl RootLifetime {
@@ -53,12 +54,14 @@ impl RootLifetime {
             draining: false,
             ids: crate::pid_space::PidSpace::new(),
             futexes: futex_shared::Table::new(),
+            snapshots: None,
         }
     }
     fn adopt(&mut self, pid: i64, domain: u8, base: u64) -> bool {
         if self.root.is_some() {
             return false;
         }
+        self.snapshots = Some(Arc::new(live_snapshot::Store::new()));
         self.root = Some(pid);
         self.root_domain = domain;
         self.base = base;
@@ -73,6 +76,9 @@ impl RootLifetime {
     }
     fn finish_drain(&mut self, pid: i64) {
         assert!(self.draining && self.root == Some(pid));
+        if let Some(store) = self.snapshots.take() {
+            store.end_session();
+        }
         self.ids.reset();
         self.futexes = futex_shared::Table::new();
         self.root = None;
@@ -2026,9 +2032,6 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         }
         cur.task.pml4 = 0;
         s.finish_root_drain(pid);
-        // Still singleton: snapshot storage must be partitioned before
-        // admitting a second scheduler root.
-        live_snapshot::end_session();
         return SyscallAction::Exit(status);
     }
     if let Some(&(_, pp, _, _)) = s.running.iter().flatten().find(|e| e.0 == pid) {

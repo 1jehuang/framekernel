@@ -143,54 +143,77 @@ fn take_file_shm(
     Some(())
 }
 
-static SNAPSHOTS: SpinLock<BTreeMap<u64, LiveSnapshot>> = SpinLock::new(BTreeMap::new());
-/// Snapshot ids and epoch of the current session (`snap_scope`, Verus):
-/// ids restart each session (no freeze-count channel) and a snapshot only
-/// resolves for its owner in the session that took it.
-static SCOPE: SpinLock<crate::snap_scope::SnapScope> =
-    SpinLock::new(crate::snap_scope::SnapScope::new());
-
-/// The only snapshot lookup: snapshot `id` if `caller` may use it now.
-fn resolve(
-    snaps: &BTreeMap<u64, LiveSnapshot>,
-    id: u64,
-    caller: i64,
-) -> Result<&LiveSnapshot, i64> {
-    let snap = snaps.get(&id).ok_or(-ENOENT)?;
-    let cur_epoch = SCOPE.lock().epoch;
-    if !crate::snap_scope::may_resolve(snap.owner, snap.epoch, caller, cur_epoch) {
-        return Err(-EPERM);
-    }
-    Ok(snap)
+/// Runtime handles belong to the scheduler root, not to a portable principal.
+/// Keeping the store alive lets freeze/import release SCHED while building a template.
+pub(super) struct Store {
+    snapshots: SpinLock<Table>,
+    namespace_ids: namespace::NamespaceIds,
+    freeze_ns: AtomicU64,
+    thaw_ns: AtomicU64,
+    thaw_pml4_ns: AtomicU64,
 }
-/// Thawed filesystem namespace ids (0 is the session's own).
+struct Table {
+    retired: bool,
+    entries: BTreeMap<u64, LiveSnapshot>,
+    scope: crate::snap_scope::SnapScope,
+}
 mod namespace;
-static NAMESPACE_IDS: namespace::NamespaceIds = namespace::NamespaceIds::new();
-
-/// Session teardown: free every live snapshot and restart the id spaces.
-/// Owners are session pids, and pids restart each session (`pid_space`),
-/// so a snapshot that outlived its session could be thawed by whichever
-/// next-tenant task got the same pid. Before pid reset these were already
-/// unreachable (owner pid never recurs), so only leaked memory is lost.
-pub(in crate::linux_abi) fn end_session() {
-    let snaps = core::mem::take(&mut *SNAPSHOTS.lock());
-    for (_, mut snap) in snaps {
-        snap.proc.close_all_fds();
-        for m in snap.members.iter_mut() {
-            m.proc.close_all_fds();
-            let _ = paging::destroy_user_pml4(m.pml4);
+impl Store {
+    pub(super) fn new() -> Self {
+        Self {
+            snapshots: SpinLock::new(Table {
+                retired: false,
+                entries: BTreeMap::new(),
+                scope: crate::snap_scope::SnapScope::new(),
+            }),
+            namespace_ids: namespace::NamespaceIds::new(),
+            freeze_ns: AtomicU64::new(0),
+            thaw_ns: AtomicU64::new(0),
+            thaw_pml4_ns: AtomicU64::new(0),
         }
-        let _ = paging::destroy_user_pml4(snap.pml4);
     }
-    SCOPE.lock().end_session();
-    NAMESPACE_IDS.reset();
+    /// Drain only the retiring root after its CPUs have quiesced.
+    pub(super) fn end_session(&self) {
+        let snaps = {
+            let mut table = self.snapshots.lock();
+            table.retired = true;
+            table.scope.end_session();
+            core::mem::take(&mut table.entries)
+        };
+        for (_, mut snap) in snaps {
+            snap.proc.close_all_fds();
+            for m in snap.members.iter_mut() {
+                m.proc.close_all_fds();
+                let _ = paging::destroy_user_pml4(m.pml4);
+            }
+            let _ = paging::destroy_user_pml4(snap.pml4);
+        }
+        self.namespace_ids.reset();
+    }
 }
-/// `[acct]` timings: last freeze / thaw cost in ns.
-static LAST_FREEZE_NS: AtomicU64 = AtomicU64::new(0);
-static LAST_THAW_NS: AtomicU64 = AtomicU64::new(0);
-/// Of `LAST_THAW_NS`: the CoW PML4 clone (+ lagged vvar remap).
-static LAST_THAW_PML4_NS: AtomicU64 = AtomicU64::new(0);
 
+impl Table {
+    // An importer may retain the Arc while it validates a template. A
+    // detached store must never acquire new PML4s after its final drain.
+    fn allocate(&mut self) -> Option<(u64, u64)> {
+        if self.retired || self.entries.len() >= MAX_SNAPSHOTS {
+            return None;
+        }
+        self.scope.alloc()
+    }
+    /// Always check the owner and epoch from the same root's table.
+    fn resolve(&self, id: u64, caller: i64) -> Result<&LiveSnapshot, i64> {
+        let snap = self.entries.get(&id).ok_or(-ENOENT)?;
+        if !crate::snap_scope::may_resolve(snap.owner, snap.epoch, caller, self.scope.epoch) {
+            return Err(-EPERM);
+        }
+        Ok(snap)
+    }
+}
+
+fn current_store() -> Option<Arc<Store>> {
+    SCHED.lock().life.snapshots.clone()
+}
 /// Upper bound on live snapshots per kernel (each pins a PML4 and frames).
 const MAX_SNAPSHOTS: usize = 64;
 
@@ -354,11 +377,9 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             return SyscallAction::Return(-ENOMEM);
         }
     }
-    let mut snaps = SNAPSHOTS.lock();
-    if snaps.len() >= MAX_SNAPSHOTS {
-        return SyscallAction::Return(-ENOSPC);
-    }
-    let Some((id, epoch)) = SCOPE.lock().alloc() else {
+    let store = s.life.snapshots.clone().expect("adopted session");
+    let mut snaps = store.snapshots.lock();
+    let Some((id, epoch)) = snaps.allocate() else {
         return SyscallAction::Return(-ENOSPC);
     };
     let Some(pml4) = paging::clone_user_pml4(paging::active_pml4()) else {
@@ -439,7 +460,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
         }
     };
     regs.rax = 0;
-    snaps.insert(
+    snaps.entries.insert(
         id,
         LiveSnapshot {
             proc: tmpl,
@@ -454,7 +475,9 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             file_shm,
         },
     );
-    LAST_FREEZE_NS.store(now_ns().saturating_sub(t0), Ordering::Relaxed);
+    store
+        .freeze_ns
+        .store(now_ns().saturating_sub(t0), Ordering::Relaxed);
     SyscallAction::Return(id as i64)
 }
 
@@ -468,12 +491,13 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
         return SyscallAction::Return(-ENOSYS);
     };
     ensure_session(cur, &mut s);
-    let snaps = SNAPSHOTS.lock();
-    let snap = match resolve(&snaps, id, cur.pid) {
+    let store = s.life.snapshots.clone().expect("adopted session");
+    let snaps = store.snapshots.lock();
+    let snap = match snaps.resolve(id, cur.pid) {
         Ok(s) => s,
         Err(e) => return SyscallAction::Return(e),
     };
-    let Some(ns) = NAMESPACE_IDS.allocate() else {
+    let Some(ns) = store.namespace_ids.allocate() else {
         return SyscallAction::Return(-EAGAIN);
     };
     let tp = now_ns();
@@ -518,7 +542,9 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
             }
         }
     }
-    LAST_THAW_PML4_NS.store(now_ns().saturating_sub(tp), Ordering::Relaxed);
+    store
+        .thaw_pml4_ns
+        .store(now_ns().saturating_sub(tp), Ordering::Relaxed);
     // Clocks (Linux suspend semantics, timens style): the frozen interval
     // is excluded from the clones' CLOCK_MONOTONIC, so they resume at the
     // value they had at freeze and never go backward; BOOTTIME and REALTIME
@@ -599,7 +625,9 @@ pub(in crate::linux_abi) fn thaw(id: u64) -> SyscallAction {
     );
     drop(snaps);
     if result.is_ok() {
-        LAST_THAW_NS.store(now_ns().saturating_sub(t0), Ordering::Relaxed);
+        store
+            .thaw_ns
+            .store(now_ns().saturating_sub(t0), Ordering::Relaxed);
     }
     SyscallAction::Return(result.unwrap_or_else(|errno| errno))
 }
@@ -637,11 +665,14 @@ fn finish_thaw(
 
 /// `[acct]` stats: `[last_freeze_ns, last_thaw_ns, live_snapshots, thaw_pml4_ns]`.
 pub(in crate::linux_abi) fn stats() -> [u64; 4] {
+    let Some(store) = current_store() else {
+        return [0; 4];
+    };
     [
-        LAST_FREEZE_NS.load(Ordering::Relaxed),
-        LAST_THAW_NS.load(Ordering::Relaxed),
-        SNAPSHOTS.lock().len() as u64,
-        LAST_THAW_PML4_NS.load(Ordering::Relaxed),
+        store.freeze_ns.load(Ordering::Relaxed),
+        store.thaw_ns.load(Ordering::Relaxed),
+        store.snapshots.lock().entries.len() as u64,
+        store.thaw_pml4_ns.load(Ordering::Relaxed),
     ]
 }
 
@@ -651,8 +682,11 @@ pub(in crate::linux_abi) fn rollback_files(id: u64) -> i64 {
     let Some(cur) = g.as_mut() else {
         return -ENOSYS;
     };
-    let snaps = SNAPSHOTS.lock();
-    match resolve(&snaps, id, cur.pid) {
+    let Some(store) = current_store() else {
+        return -ENOENT;
+    };
+    let snaps = store.snapshots.lock();
+    match snaps.resolve(id, cur.pid) {
         Ok(snap) => {
             cur.vfs.rollback(&snap.vfs);
             0
@@ -663,11 +697,14 @@ pub(in crate::linux_abi) fn rollback_files(id: u64) -> i64 {
 
 /// Free snapshot `id` (its PML4 and every frame no clone still shares).
 pub(in crate::linux_abi) fn drop_snapshot(id: u64, caller: i64) -> i64 {
-    let mut snaps = SNAPSHOTS.lock();
-    if let Err(e) = resolve(&snaps, id, caller) {
+    let Some(store) = current_store() else {
+        return -ENOENT;
+    };
+    let mut snaps = store.snapshots.lock();
+    if let Err(e) = snaps.resolve(id, caller) {
         return e;
     }
-    let mut snap = snaps.remove(&id).expect("checked above");
+    let mut snap = snaps.entries.remove(&id).expect("checked above");
     drop(snaps);
     snap.proc.close_all_fds();
     let mut r = 0;
@@ -686,6 +723,55 @@ pub(in crate::linux_abi) fn drop_snapshot(id: u64, caller: i64) -> i64 {
 #[cfg(test)]
 mod thaw_tests {
     use super::*;
+
+    #[test]
+    fn reused_snapshot_handles_resolve_and_drain_only_in_their_root() {
+        fn insert(store: &Store, owner: i64, marker: u64) -> u64 {
+            let mut proc = ProcessContext::new(owner, CowVfs::new(4096));
+            let vfs = proc.vfs.snapshot();
+            let mut table = store.snapshots.lock();
+            let (id, epoch) = table.allocate().unwrap();
+            table.entries.insert(
+                id,
+                LiveSnapshot {
+                    proc,
+                    vfs,
+                    owner,
+                    epoch,
+                    regs: UserRegs::default(),
+                    pml4: 0,
+                    frozen_mono_ns: marker,
+                    members: Vec::new(),
+                    zombies: Vec::new(),
+                    file_shm: Vec::new(),
+                },
+            );
+            id
+        }
+        let mut a = RootLifetime::new();
+        let mut b = RootLifetime::new();
+        assert!(a.adopt(1, 1, 4096) && b.adopt(1, 1, 4096));
+        let sa = a.snapshots.clone().unwrap();
+        let sb = b.snapshots.clone().unwrap();
+        let id = insert(&sa, 7, 11);
+        assert_eq!(sb.snapshots.lock().resolve(id, 7).err(), Some(-ENOENT));
+        assert_eq!(insert(&sb, 7, 22), id);
+        assert_eq!(
+            sa.snapshots.lock().resolve(id, 7).unwrap().frozen_mono_ns,
+            11
+        );
+        assert_eq!(sb.snapshots.lock().resolve(id, 8).err(), Some(-EPERM));
+        assert!(a.begin_drain(1));
+        a.finish_drain(1);
+        assert_eq!(sa.snapshots.lock().allocate(), None);
+        assert_eq!(sa.snapshots.lock().resolve(id, 7).err(), Some(-ENOENT));
+        assert_eq!(
+            sb.snapshots.lock().resolve(id, 7).unwrap().frozen_mono_ns,
+            22
+        );
+        assert!(b.begin_drain(1));
+        b.finish_drain(1);
+    }
 
     #[test]
     fn thaw_intersects_frozen_and_current_authority() {
