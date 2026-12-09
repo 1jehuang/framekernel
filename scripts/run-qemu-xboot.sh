@@ -110,6 +110,10 @@ cp target/x86_64-unknown-uefi/release/boot-uefi.efi "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$ESP/EFI/BOOT/BOOTX64.EFI" "$RUN/receiver-images/peer.efi"
 cp target/x86_64-unknown-uefi/release/boot_uefi.pdb "$RUN/receiver-images/peer.pdb"
 (cd "$RUN/receiver-images" && sha256sum owner.efi owner.pdb peer.efi peer.pdb > SHA256SUMS)
+for principal in owner peer; do
+  scripts/verify-entry-asm.py --with-usercopy "$RUN/receiver-images/$principal.efi" \
+    "$RUN/receiver-images/$principal.pdb" | tee "$RUN/receiver-images/$principal.entry.log"
+done
 if cmp -s "$RUN/receiver-images/owner.efi" "$RUN/receiver-images/peer.efi"; then
   echo 'xboot: distinct launch principals unexpectedly have identical fixture images' >&2
   exit 1
