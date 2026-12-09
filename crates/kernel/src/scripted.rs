@@ -43,7 +43,10 @@ pub fn run_all(base: &mut CowVfs, repeats: usize) -> usize {
     // The QEMU jcode-workload boot builds and executes Jcode once in lib.rs;
     // the multi-hour 6x-jcode-* specs are sampled only on metal.
     if cfg!(feature = "jcode-workload") && !cfg!(feature = "jcode-bench") {
-        names.retain(|n| !n.contains("-jcode-"));
+        let source = base
+            .stat_node("/", "/workspace/j/source/Cargo.toml")
+            .is_some();
+        names.retain(|n| !n.contains("-jcode-") && !(source && n == "62-jexec-peer.run"));
     }
     names.sort();
     let mut passed = 0;

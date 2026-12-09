@@ -1,0 +1,109 @@
+--- a/crates/jcode-app-core/src/tool/remote_exec.rs
++++ b/crates/jcode-app-core/src/tool/remote_exec.rs
+@@ -812,6 +812,29 @@
+     }
+ }
+ 
++// The caller keeps the leader unreaped until output is drained, so its PID
++// cannot be recycled while this guard can still signal the group.
++#[cfg(unix)]
++struct HookGroup(Option<tokio::process::Child>);
++
++#[cfg(unix)]
++impl Drop for HookGroup {
++    fn drop(&mut self) {
++        if let Some(mut child) = self.0.take()
++            && let Some(id) = child.id()
++        {
++            // SAFETY: process_group(0) created a new group led by this child.
++            // A fresh child PID is positive and is not PID 1.
++            unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
++            // Aborting the request drops its future. Keep an explicit waiter:
++            // Tokio orphan cleanup need not run while a peer hook stays live.
++            tokio::spawn(async move {
++                let _ = child.wait().await;
++            });
++        }
++    }
++}
++
+ async fn execute_worker_hook(
+     command: &str,
+     stdin_json: &str,
+@@ -828,7 +851,9 @@
+     if let Some(dir) = working_dir {
+         cmd.current_dir(dir);
+     }
+-    let Ok(mut child) = cmd.spawn() else {
++    #[cfg(unix)]
++    cmd.process_group(0);
++    let Ok(child) = cmd.spawn() else {
+         return RemoteHookOutcome {
+             exit_code: -1,
+             stdout: String::new(),
+@@ -836,22 +861,54 @@
+             timed_out: false,
+         };
+     };
+-    if let Some(mut stdin) = child.stdin.take() {
+-        let _ = stdin.write_all(stdin_json.as_bytes()).await;
+-        let _ = stdin.shutdown().await;
+-    }
++    #[cfg(unix)]
++    let mut group = HookGroup(Some(child));
++    #[cfg(unix)]
++    let child = group.0.as_mut().expect("new hook group");
++    #[cfg(not(unix))]
++    let mut child = child;
+     let timeout = std::time::Duration::from_millis(timeout_ms.max(100));
+-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+-        Ok(Ok(output)) => RemoteHookOutcome {
+-            exit_code: output.status.code().unwrap_or(-1),
+-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
++    let complete = async {
++        use tokio::io::AsyncReadExt;
++        let mut stdout = Vec::new();
++        let mut stderr = Vec::new();
++        let mut out = child.stdout.take().expect("piped hook stdout");
++        let mut err = child.stderr.take().expect("piped hook stderr");
++        let stdin = child.stdin.take();
++        let input = async move {
++            if let Some(mut stdin) = stdin {
++                stdin.write_all(stdin_json.as_bytes()).await?;
++                stdin.shutdown().await?;
++            }
++            Ok::<_, std::io::Error>(())
++        };
++        tokio::try_join!(
++            async { input.await.context("failed to write hook input") },
++            async {
++                out.read_to_end(&mut stdout)
++                    .await
++                    .context("read hook stdout")
++            },
++            async {
++                err.read_to_end(&mut stderr)
++                    .await
++                    .context("read hook stderr")
++            },
++        )?;
++        let status = child.wait().await?;
++        Ok::<_, anyhow::Error>(RemoteHookOutcome {
++            exit_code: status.code().unwrap_or(-1),
++            stdout: String::from_utf8_lossy(&stdout).into_owned(),
++            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+             timed_out: false,
+-        },
++        })
++    };
++    match tokio::time::timeout(timeout, complete).await {
++        Ok(Ok(output)) => output,
+         Ok(Err(err)) => RemoteHookOutcome {
+             exit_code: -1,
+             stdout: String::new(),
+-            stderr: format!("hook execution failed: {err}"),
++            stderr: format!("hook execution failed: {err:#}"),
+             timed_out: false,
+         },
+         Err(_) => RemoteHookOutcome {

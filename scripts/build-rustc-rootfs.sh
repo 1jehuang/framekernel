@@ -452,6 +452,12 @@ fi
 
 if [[ -n "${JCODE_INPUT_STAGE:-}" ]]; then
   grep -Fxq 'source=a644a30ea54c4f41955623905aa0b9400eb00a81' "$JCODE_INPUT_STAGE/input-manifest"
+  # Refuse stale stages with the historical kill-on-drop-only hook.
+  (cd "$JCODE_INPUT_STAGE/source" && sha256sum --check --status <<'EOF'
+bf2c9d2e06ad07ebff2e0136664dd10400735516e9d97f1afb2689f329134973  Cargo.lock
+c8e6354ff3468989b7aefb95e9b03fd76ed287496884489b9619b79c868e95a2  crates/jcode-app-core/src/tool/remote_exec.rs
+EOF
+  ) || { echo 'Jcode source/lock mismatch: rerun stage-jcode-workload.sh' >&2; exit 1; }
   mkdir -p "$STAGE/workspace/j"
   cp -a --reflink=auto "$JCODE_INPUT_STAGE/source" "$JCODE_INPUT_STAGE/dependencies" "$STAGE/workspace/j/"
   cfg="$STAGE/workspace/j/source/.cargo/config.toml"

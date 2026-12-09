@@ -2094,15 +2094,36 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                     );
                     assert_eq!(status, 0, "Jcode build failed");
                     if round == 0 {
-                        let bin = "/workspace/j-target/debug/jcode";
-                        let (_, status) = run_build_fixture_in(
-                            built.vfs.fork(),
-                            131,
-                            "/bin/jcode-exec-smoke",
-                            &["/bin/jcode-exec-smoke", bin, "/workspace/smoke"],
-                            "/workspace",
-                        );
-                        assert_eq!(status, 0, "guest-built Jcode exec-worker smoke failed");
+                        // The build output lives only in this CoW tree. Run the
+                        // staged launcher (subreaper and selected strict flags)
+                        // here, before discarding the tree for the leak check.
+                        built
+                            .vfs
+                            .stat_node("/", "/workspace/j-target/debug/jcode")
+                            .expect("guest-built worker");
+                        // Unlike the later scripted suite, this early boot phase
+                        // has no scheduler hook yet. A remote SIGKILL against
+                        // a syscall-free shell must be consumed on its CPU.
+                        hal::syscall::set_preempt_hook(Some(linux_abi::preempt_hook));
+                        hal::trap::start_preempt_timer(hal::trap::lapic_base(), 250_000);
+                        for stem in ["61-jcode-exec", "62-jexec-peer"] {
+                            let path = alloc::format!("/workspace/acceptance.d/{stem}.run");
+                            let spec = match built.vfs.read_file("/", &path) {
+                                Ok(bytes) => bytes,
+                                Err(vfs::VfsError::NotFound) if stem == "62-jexec-peer" => continue,
+                                Err(e) => panic!("missing source workflow {stem}: {e:?}"),
+                            };
+                            let text = alloc::string::String::from_utf8(spec.to_vec())
+                                .expect("UTF-8 workflow spec");
+                            let (cwd, argv) =
+                                scripted::parse_run(&text).expect("source workflow spec");
+                            let (_, status) =
+                                run_build_fixture_in(built.vfs.fork(), 131, argv[0], &argv, cwd);
+                            assert_eq!(status, 0, "guest-built Jcode {stem} failed");
+                            kprintln!("[rust-kernel] scripted acceptance {stem} passed");
+                        }
+                        hal::trap::stop_preempt_timer();
+                        hal::syscall::set_preempt_hook(None);
                         kprintln!(
                             "[rust-kernel] Jcode acceptance: offline build and version smoke test passed"
                         );

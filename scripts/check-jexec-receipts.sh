@@ -12,6 +12,7 @@ awk -v id="$id" -v strict="${3:-0}" '
     need["jcode exec-worker: 16 outstanding reads matched their request IDs"]=1
     if (strict == 1) {
       need["[rust-kernel] scripted acceptance 59-hook-group passed"]=1
+      need["jcode exec-worker: cancelled hook descendant disappeared"]=1
       need["jcode exec-worker: in-flight hook cancelled and reaped, follow-up ID matched"]=1
       need["jcode exec-worker: overlapping peer hook completed after target group was reaped"]=1
       need["jcode exec-worker: overlapping peer hook completed after timed-out group was reaped"]=1
