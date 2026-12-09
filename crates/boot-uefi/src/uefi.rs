@@ -8,6 +8,9 @@ pub type EfiHandle = *mut c_void;
 pub type EfiStatus = usize;
 
 const EFI_SUCCESS: EfiStatus = 0;
+const EFI_LOADER_CODE: u32 = 1;
+const EFI_ALLOCATE_ADDRESS: u32 = 2;
+const EFI_MEMORY_RUNTIME: u64 = 1 << 63;
 const EFI_VARIABLE_BOOTSERVICE_ACCESS: u32 = 0x2;
 const EFI_VARIABLE_RUNTIME_ACCESS: u32 = 0x4;
 
@@ -279,7 +282,8 @@ pub unsafe fn exit_boot_services_and_collect_info(
     let mut trampoline = hal::smp::TRAMPOLINE_ADDR;
     // SAFETY: boot services are live and the aligned physical-address in/out
     // parameter is valid for the call. Do not use the page on failure.
-    let status = unsafe { (bs.allocate_pages)(2, 1, 1, &mut trampoline) }; // AllocateAddress, EfiLoaderCode
+    let status =
+        unsafe { (bs.allocate_pages)(EFI_ALLOCATE_ADDRESS, EFI_LOADER_CODE, 1, &mut trampoline) };
     if status != 0 || trampoline != hal::smp::TRAMPOLINE_ADDR {
         return Err("cannot reserve AP trampoline page");
     }
@@ -357,6 +361,18 @@ pub unsafe fn exit_boot_services_and_collect_info(
             read_desc(i).map(|d| (d.physical_start, d.number_of_pages))
         }) {
             return Err("invalid or overlapping UEFI physical memory ranges");
+        }
+        // GetMemoryMap may coalesce adjacent loader allocations. Check the
+        // containing descriptor, not equality with a one-page descriptor.
+        // Disjointness and alignment were established above. A page offset
+        // avoids wrapping an exclusive end at the top of physical memory.
+        if !(0..count).filter_map(read_desc).any(|d| {
+            d.ty == EFI_LOADER_CODE
+                && d.attribute & EFI_MEMORY_RUNTIME == 0
+                && trampoline >= d.physical_start
+                && (trampoline - d.physical_start) / 4096 < d.number_of_pages
+        }) {
+            return Err("final UEFI map does not confirm AP trampoline reservation");
         }
 
         // SAFETY: Calling UEFI BootServices::ExitBootServices with the fresh map_key.
