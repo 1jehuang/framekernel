@@ -1668,6 +1668,53 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_init_refuses_every_contender_before_partial_setup_returns() {
+        use std::{sync::Barrier, thread};
+        const CALLERS: usize = 8;
+        let gate = InitAdmission::new();
+        let start = Barrier::new(CALLERS);
+        let decided = Barrier::new(CALLERS);
+        let results = thread::scope(|scope| {
+            let jobs: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let mut entered = false;
+                        let result = gate.run::<()>(|| {
+                            entered = true;
+                            // Keep setup in flight until all other callers have returned.
+                            decided.wait();
+                            Err("partial setup")
+                        });
+                        if !entered {
+                            decided.wait();
+                        }
+                        (entered, result)
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results.iter().filter(|(entered, _)| *entered).count(), 1);
+        for (entered, result) in results {
+            assert_eq!(
+                result,
+                Err(if entered {
+                    "partial setup"
+                } else {
+                    "ENA initialization already attempted this boot"
+                })
+            );
+        }
+        assert!(
+            gate.run::<()>(|| panic!("reopened after partial setup"))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn stale_probe_verdict_requires_admit_refuse_and_fault() {
         assert!(slots::probe_tx_drained(false, 0));
         for (owned, inflight) in [(true, 0), (false, 1), (true, 1), (false, usize::MAX)] {
