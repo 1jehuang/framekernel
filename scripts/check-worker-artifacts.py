@@ -18,11 +18,19 @@ RUN_FILES = ('revision', 'run/esp/EFI/BOOT/BOOTX64.EFI', RUN_SERIAL,
 
 
 def check(root, manifest):
+    artifacts = manifest.get('artifacts') if isinstance(manifest, dict) else None
+    if not isinstance(artifacts, dict) or any(
+            not isinstance(entry, dict) or type(entry.get('bytes')) is not int
+            or entry['bytes'] < 0 or not isinstance(entry.get('sha256'), str)
+            or not re.fullmatch('[0-9a-f]{64}', entry['sha256']) for entry in artifacts.values()):
+        print('INVALID manifest: expected nonnegative integer sizes and SHA-256 digests')
+        return 1
     schema = manifest.get('schema', 1)
     serial_name = RUN_SERIAL if schema == 2 else SERIAL
-    if schema not in (1, 2) or (schema == 2 and (
+    if type(schema) is not int or schema not in (1, 2) or (schema == 2 and (
             set(manifest.get('artifacts', {})) != set(RUN_FILES)
-            or not re.fullmatch('[0-9a-f]{40}', manifest.get('revision', '')))):
+            or not isinstance(manifest.get('revision'), str)
+            or not re.fullmatch('[0-9a-f]{40}', manifest['revision']))):
         print('INVALID manifest: expected complete worker bundle and full revision')
         return 1
     markers = manifest.get('serial_markers')

@@ -11,6 +11,13 @@ checker = runpy.run_path(str(Path(__file__).with_name('check-worker-artifacts.py
 
 
 class WorkerEvidence(unittest.TestCase):
+    def test_invalid_metadata_precedes_missing_artifact(self):
+        for size, digest in [(True, '0'*64), (-1, '0'*64), (1, 'z'*64), (1, None)]:
+            record = {'artifacts': {checker['SERIAL']: {'bytes': size, 'sha256': digest}},
+                      'serial_markers': ['pass']}
+            with self.subTest(size=size, digest=digest), patch.object(Path, 'open', side_effect=AssertionError):
+                self.assertEqual(checker['check'](Path('.'), record), 1)
+
     def test_markers_must_be_in_hashed_bytes(self):
         class ChangedOnRewind(io.BytesIO):
             def seek(self, offset, whence=0):
