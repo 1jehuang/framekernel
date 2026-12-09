@@ -4,6 +4,10 @@ use super::*;
 use crate::snapshot_image::{MAX_BLOB, MAX_PATH, MAX_RECORDS};
 use sha2::{Digest, Sha256};
 
+// A sealed compiler/source root has more names than the largest permitted
+// tenant delta. Bound its authenticated membership separately, on both ends.
+const MAX_BASE_NAMES: usize = 1 << 17;
+
 const BAD: VfsError = VfsError::InvalidPath;
 const LIMIT: VfsError = VfsError::QuotaExceeded;
 
@@ -52,7 +56,7 @@ fn path_ok(p: &str) -> bool {
 // Hash typed, length-delimited names, metadata and content, not addresses,
 // insertion order, lazy device LBAs or the representation of merged layers.
 fn base_key(base: &VfsLayer) -> Result<[u8; 32], VfsError> {
-    if base.index.len() > MAX_RECORDS {
+    if base.index.len() > MAX_BASE_NAMES {
         return Err(LIMIT);
     }
     let mut leaves = Vec::<[u8; 32]>::new();
@@ -364,8 +368,11 @@ impl CowVfs {
         };
         let expected = take(&mut r, 32)?;
         let n = u32::from_le_bytes(number(&mut r)?) as usize;
-        if n > MAX_RECORDS || base.index.len() > MAX_RECORDS {
+        if n > MAX_BASE_NAMES || base.index.len() > MAX_BASE_NAMES {
             return Err(LIMIT);
+        }
+        if n > base.index.len() {
+            return Err(BAD);
         }
         table_preflight(n, r.len(), 3, 8)?;
         let mut names = alloc::collections::BTreeSet::new();
@@ -589,6 +596,34 @@ mod tests {
         v.seal_portable_base().unwrap();
         v
     }
+    #[test]
+    fn portable_large_immutable_source_tree_preserves_private_delta_limits() {
+        let mut source = CowVfs::new(1 << 20);
+        source.set_max_inodes(80_000);
+        for i in 0..70_000 {
+            source
+                .mkdir_mode("/workspace", &alloc::format!("src{i}"), 0o755)
+                .unwrap();
+        }
+        source.seal_portable_base().unwrap();
+        let mut live = source.fork();
+        live.write_file("/workspace", "private", b"changed")
+            .unwrap();
+        let image = live.snapshot().encode_portable_delta().unwrap();
+        let mut dst = source.portable_import_target();
+        dst.set_max_inodes(0);
+        assert_eq!(dst.apply_portable_delta(&image), Err(LIMIT));
+        assert!(dst.read_file("/workspace", "private").is_err());
+        dst.set_max_inodes(1);
+        dst.apply_portable_delta(&image).unwrap();
+        assert!(dst.is_dir("/workspace", "src69999"));
+        assert_eq!(
+            dst.read_file("/workspace", "private").unwrap().to_vec(),
+            b"changed"
+        );
+        assert!(source.read_file("/workspace", "private").is_err());
+    }
+
     #[test]
     fn portable_frozen_named_delta_and_projected_base() {
         let mut v = base(false, b"source").fork();
