@@ -23,6 +23,11 @@ jobs:
           bash scripts/test-qemu-guest-verdict.sh
           bash scripts/test-smp-run-dir.sh
           python3 scripts/test-noinvpcid-log.py
+      - name: Worker mode, serial provenance, and required lifecycle receipts
+        run: |
+          bash scripts/test-jcode-job-serial.sh
+          bash scripts/test-jexec-receipts.sh
+          bash scripts/test-sandbox-receipts.sh
       - name: Trusted assembly source contracts and negative controls
         run: python3 scripts/verify-asm-contracts.py --selftest
       - name: PID authority and process-group namespace controls
