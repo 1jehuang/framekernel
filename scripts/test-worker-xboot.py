@@ -41,6 +41,19 @@ class WorkerBoot(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(subprocess.run(cmd + list(args), capture_output=True).returncode, rc)
 
+    def test_cli_reports_unreadable_refusal_control(self):
+        path = self.run_dir / 'peer.log'
+        path.unlink()
+        cmd = [sys.executable, Path(__file__).with_name('check-worker-xboot.py'), self.run_dir]
+        for data in (None, b'XBOOT-IMPORT \xff\n'):
+            if data is not None:
+                path.write_bytes(data)
+            result = subprocess.run(cmd, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b'unreadable worker cross-boot evidence', result.stderr)
+            self.assertNotIn(b'Traceback', result.stderr)
+            self.assertEqual(result.stdout, b'')
+
     def test_scale_requires_verified_bytes_response_and_bounded_time(self):
         receipt = 'WORKER-XBOOT-BYTES preseeded=1072693248 snapshot=1048576\n'
         log = 'WORKER-XBOOT-READY\n' + self.receiver.replace('LIVE-RPC', receipt + 'LIVE-RPC')

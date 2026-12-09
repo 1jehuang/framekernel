@@ -54,5 +54,9 @@ if __name__ == '__main__':
     parser.add_argument('run', type=Path)
     parser.add_argument('scale', nargs='?', choices=('0', '1'), default='0')
     args = parser.parse_args()
-    if not accepted(args.run, args.scale == '1'):
+    try:
+        valid = accepted(args.run, args.scale == '1')
+    except (OSError, UnicodeError) as exc:
+        sys.exit(f'unreadable worker cross-boot evidence: {exc}')
+    if not valid:
         sys.exit('missing or inconsistent worker cross-boot transcript')
