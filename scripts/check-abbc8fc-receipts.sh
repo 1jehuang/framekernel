@@ -13,3 +13,4 @@ for log in intel.serial amd.serial; do
     python3 "$scripts/check-nvme-irq.py" "$log"
     python3 "$scripts/check-dma-ledger.py" "$log"
 done
+printf '%s\n' 'Historical receipt replay passed. DO NOT PROMOTE the abbc8fc EFI: it failed the runtime SMAP check.'
