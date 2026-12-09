@@ -507,27 +507,36 @@ impl CowVfs {
     /// Canonical namespace path. A symlink-free lookup may use the lexical
     /// fast path unless folding would discard a directory requirement.
     fn canon(&self, cwd: &str, raw: &str, follow: bool) -> Result<String, VfsError> {
-        // Lexical folding cannot validate a prefix removed by `..`: e.g.
-        // `absent/../existing` must fail before looking up `existing`.
-        if !self.links.load(Ordering::Acquire)
-            && !raw.ends_with('/')
-            && !(raw.contains('.') && raw.split('/').any(|c| matches!(c, "." | "..")))
-        {
+        if Self::lexical(self.links.load(Ordering::Acquire), raw) {
             return VfsState::normalize_path(cwd, raw);
         }
         self.walk_links(cwd, raw, follow)
     }
     fn walk_links(&self, cwd: &str, raw: &str, follow: bool) -> Result<String, VfsError> {
+        let mounts = self.mounts.as_ref().map(|m| m.lock());
+        let st = self.inner.lock();
+        Self::walk_locked(&st, mounts.as_deref(), cwd, raw, follow)
+    }
+    fn lexical(links: bool, raw: &str) -> bool {
+        // Lexical folding cannot validate a prefix removed by `..`: e.g.
+        // `absent/../existing` must fail before looking up `existing`.
+        !links
+            && !raw.ends_with('/')
+            && !(raw.contains('.') && raw.split('/').any(|c| matches!(c, "." | "..")))
+    }
+    fn walk_locked(
+        st: &VfsState,
+        mounts: Option<&crate::mounts::MountTable>,
+        cwd: &str,
+        raw: &str,
+        follow: bool,
+    ) -> Result<String, VfsError> {
         use crate::pathwalk::{MAXSYMLINKS, Node, PATH_MAX, WalkError, walk};
         if raw.is_empty() {
             return Err(VfsError::NotFound);
         }
         let mut out = alloc::vec![0u8; PATH_MAX];
         let mut scratch = alloc::vec![0u8; PATH_MAX];
-        // Lock order mounts -> state, as everywhere else; held for the
-        // whole walk so it sees one consistent tree.
-        let mounts = self.mounts.as_ref().map(|m| m.lock());
-        let st = self.inner.lock();
         let lookup = |p: &[u8]| -> Node<'_> {
             let Ok(p) = core::str::from_utf8(p) else {
                 return Node::Missing;
@@ -1061,36 +1070,43 @@ impl CowVfs {
         new: &str,
         noreplace: bool,
     ) -> Result<(), VfsError> {
+        self.with_rename_paths(cwd, old, new, |st, src, dst| {
+            st.rename("/", src, dst, noreplace)
+        })
+    }
+    fn with_rename_paths(
+        &self,
+        cwd: &str,
+        old: &str,
+        new: &str,
+        commit: impl FnOnce(&mut VfsState, &str, &str) -> Result<(), VfsError>,
+    ) -> Result<(), VfsError> {
         if old.is_empty() || new.is_empty() {
             return Err(VfsError::NotFound);
         }
-        let norm_old = self.canon(cwd, old, false)?;
-        let norm_new = self.canon(cwd, new, false)?;
-        if self.mounts.is_none() {
-            return self
-                .inner
-                .lock()
-                .rename("/", &norm_old, &norm_new, noreplace);
-        }
-        let (a, b) = {
-            let m = self
-                .mounts
-                .as_ref()
-                .map(|m| m.lock().clone())
-                .unwrap_or_default();
-            let a = m.resolve(&norm_old).map_err(|_| VfsError::NotFound)?;
-            let b = m.resolve(&norm_new).map_err(|_| VfsError::NotFound)?;
-            (a, b)
+        // Keep both namespace views stable through the mutation, mounts first.
+        let mounts = self.mounts.as_ref().map(|m| m.lock());
+        let mut st = self.inner.lock();
+        let canon = |raw: &str| {
+            if Self::lexical(st.links, raw) {
+                VfsState::normalize_path(cwd, raw)
+            } else {
+                Self::walk_locked(&st, mounts.as_deref(), cwd, raw, false)
+            }
         };
-        if a.mount != b.mount {
-            return Err(VfsError::CrossDevice);
+        let (mut a, mut b) = (canon(old)?, canon(new)?);
+        if let Some(m) = &mounts {
+            let src = m.resolve(&a).map_err(|_| VfsError::NotFound)?;
+            let dst = m.resolve(&b).map_err(|_| VfsError::NotFound)?;
+            if src.mount != dst.mount {
+                return Err(VfsError::CrossDevice);
+            }
+            if src.flags & crate::mounts::MS_RDONLY != 0 {
+                return Err(VfsError::ReadOnly);
+            }
+            (a, b) = (src.backing, dst.backing);
         }
-        if a.flags & crate::mounts::MS_RDONLY != 0 {
-            return Err(VfsError::ReadOnly);
-        }
-        self.inner
-            .lock()
-            .rename("/", &a.backing, &b.backing, noreplace)
+        commit(&mut st, &a, &b)
     }
     pub fn is_dir(&self, cwd: &str, raw: &str) -> bool {
         let Ok(p) = self.xl(cwd, raw, false) else {
@@ -3685,6 +3701,25 @@ mod tests {
             vfs.write_file("/tmp", "too_big.txt", b"1234567890"),
             Err(VfsError::QuotaExceeded)
         );
+    }
+
+    #[test]
+    fn rename_excludes_metadata_changes_after_resolution() {
+        let mut v = CowVfs::new(1 << 20);
+        v.mkdir("/", "/view").unwrap();
+        v.with_mounts(|m| m.bind("/tmp", "/view", false)).unwrap();
+        v.symlink(b"/view", "/", "/alias").unwrap();
+        v.write_file("/", "/tmp/a", b"data").unwrap();
+        let peer = v.share();
+        v.with_rename_paths("/", "/alias/a", "/view/b", |st, src, dst| {
+            assert!(peer.mounts.as_ref().unwrap().try_lock().is_none());
+            assert!(peer.inner.try_lock().is_none());
+            assert_eq!((src, dst), ("/tmp/a", "/tmp/b"));
+            st.rename("/", src, dst, false)
+        })
+        .unwrap();
+        assert!(peer.read_file("/", "/tmp/b").is_ok());
+        assert!(peer.read_file("/", "/tmp/a").is_err());
     }
 
     #[test]
