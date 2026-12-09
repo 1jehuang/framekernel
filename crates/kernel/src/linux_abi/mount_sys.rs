@@ -35,6 +35,20 @@ fn admit_open_resolution(resolve: u64) -> Result<(), i64> {
         _ => Err(-EINVAL),
     }
 }
+/// Unlike legacy open(2), openat2 rejects extra flags on a path-only open.
+/// In particular, never pass O_PATH|O_TRUNC to the ordinary VFS open path.
+fn check_open_how(flags: u64, mode: u64) -> Result<(), i64> {
+    const PATH_FLAGS: u64 = O_PATH | O_DIRECTORY_FLAG | O_NOFOLLOW | O_CLOEXEC;
+    if flags >> 32 != 0
+        || flags & O_PATH != 0 && flags & !PATH_FLAGS != 0
+        || mode & !0o7777 != 0
+        || mode != 0 && flags & (O_CREAT | O_TMPFILE_BIT) == 0
+    {
+        return Err(-EINVAL);
+    }
+    Ok(())
+}
+
 /// Smallest `struct open_how` (OPEN_HOW_SIZE_VER0).
 const OPEN_HOW_VER0: u64 = 24;
 
@@ -134,11 +148,8 @@ impl ProcessContext {
         }
         let w = |i: usize| u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
         let (flags, mode, resolve) = (w(0), w(1), w(2));
-        if flags >> 32 != 0 || mode & !0o7777 != 0 {
-            return -EINVAL;
-        }
-        if mode != 0 && flags & (O_CREAT | O_TMPFILE_BIT) == 0 {
-            return -EINVAL;
+        if let Err(e) = check_open_how(flags, mode) {
+            return e;
         }
         if let Err(e) = admit_open_resolution(resolve) {
             return e;
@@ -390,6 +401,19 @@ mod tests {
             assert_eq!(admit_open_resolution(resolve), expected);
         }
         assert_eq!(admit_open_resolution(1 << 63), Err(-22));
+    }
+
+    #[test]
+    fn open_how_rejects_mutation_flags_on_path_only_opens() {
+        for flags in [O_CREAT, O_TRUNC, O_APPEND_FLAG, 1, 2, O_TMPFILE_BIT] {
+            assert_eq!(check_open_how(O_PATH | flags, 0), Err(-EINVAL));
+        }
+        assert_eq!(
+            check_open_how(O_PATH | O_DIRECTORY_FLAG | O_CLOEXEC, 0),
+            Ok(())
+        );
+        assert_eq!(check_open_how(O_PATH | O_NOFOLLOW, 0), Ok(()));
+        assert_eq!(check_open_how(O_PATH, 0o600), Err(-EINVAL));
     }
 
     #[test]
