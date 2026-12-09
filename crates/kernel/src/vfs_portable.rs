@@ -709,6 +709,40 @@ mod tests {
         v
     }
     #[test]
+    fn compact_matching_names_do_not_authorize_different_base_bytes() {
+        let mut base = CowVfs::new(1 << 20);
+        base.set_max_inodes(COMPACT_THRESHOLD + 32);
+        for i in 0..COMPACT_THRESHOLD {
+            base.mkdir_mode("/workspace", &alloc::format!("dir{i}"), 0o755)
+                .unwrap();
+        }
+        base.write_file("/workspace", "base-file", b"alpha")
+            .unwrap();
+        base.seal_portable_base().unwrap();
+        let mut source = base.fork();
+        source
+            .write_file("/workspace", "private", b"delta")
+            .unwrap();
+        let image = source.snapshot().encode_portable_delta().unwrap();
+        assert_eq!(&image[..4], b"VFD3");
+
+        // Same names, modes and file lengths. Only the trusted base bytes differ.
+        base.write_file("/workspace", "base-file", b"bravo")
+            .unwrap();
+        base.seal_portable_base().unwrap();
+        let mut receiver = base.portable_import_target();
+        assert_eq!(receiver.apply_portable_delta(&image), Err(BAD));
+        assert_eq!(
+            receiver
+                .read_file("/workspace", "base-file")
+                .unwrap()
+                .to_vec(),
+            b"bravo"
+        );
+        assert!(receiver.read_file("/workspace", "private").is_err());
+    }
+
+    #[test]
     fn portable_large_immutable_source_tree_preserves_private_delta_limits() {
         let mut source = CowVfs::new(1 << 20);
         source.set_max_inodes(80_000);
