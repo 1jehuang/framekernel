@@ -99,6 +99,9 @@ pub fn parse_index(blob: &[u8], tar_lba: u64) -> Result<Vec<IndexEntry>, &'stati
         return Err("rk-index: bad magic");
     }
     let count = le(blob, 8, 4) as usize;
+    if le(blob, 12, 4) != 0 {
+        return Err("rk-index: unsupported header flags");
+    }
     let body = usize::try_from(le(blob, 16, 8)).map_err(|_| "rk-index: size")?;
     if body < HDR || body.checked_add(32) != Some(blob.len()) {
         return Err("rk-index: length mismatch");
@@ -118,7 +121,7 @@ pub(crate) struct EntryHdr {
     pub sha: [u8; 32],
     /// Path bytes, non-empty and inside `blob`.
     pub path: core::ops::Range<usize>,
-    /// 8-aligned offset of the next entry; `off < next <= round8(blob.len())`.
+    /// 8-aligned offset of the next entry; `off < next <= blob.len()`.
     pub next: usize,
 }
 
@@ -136,10 +139,18 @@ pub(crate) fn entry_hdr(blob: &[u8], off: usize) -> Result<EntryHdr, &'static st
         u64::from_le_bytes(b)
     };
     let plen = usize::from(u16_at(4));
+    if fixed[1] != 0 || u16_at(6) != 0 {
+        return Err("rk-index: unsupported entry flags");
+    }
     let start = off + ENT_FIXED;
     let end = start + plen; // plen < 2^16 and start <= blob.len(): no overflow
     if plen == 0 || end > blob.len() {
         return Err("rk-index: bad path length");
+    }
+    let next = (end + 7) & !7;
+    let padding = blob.get(end..next).ok_or("rk-index: truncated padding")?;
+    if padding.iter().any(|&b| b != 0) {
+        return Err("rk-index: nonzero padding");
     }
     let mut sha = [0u8; 32];
     sha.copy_from_slice(&fixed[24..56]);
@@ -150,7 +161,7 @@ pub(crate) fn entry_hdr(blob: &[u8], off: usize) -> Result<EntryHdr, &'static st
         rel: u64_at(16),
         sha,
         path: start..end,
-        next: (end + 7) & !7,
+        next,
     })
 }
 
@@ -609,6 +620,20 @@ mod tests {
     #[test]
     fn rejects_corruption_without_panicking() {
         let blob = encode(&[(0, 0o644, "/a", 1, 1, [1; 32])]);
+        let body = blob.len() - 32;
+        for i in (12..16)
+            .chain([HDR + 1, HDR + 6, HDR + 7])
+            .chain(HDR + ENT_FIXED + 2..body)
+        {
+            let mut b = blob.clone();
+            b[i] = 1;
+            let sum = Sha256::digest(&b[..body]);
+            b[body..].copy_from_slice(&sum);
+            assert!(
+                parse_index(&b, 0).is_err(),
+                "nonzero reserved byte {i} accepted"
+            );
+        }
         for i in 0..blob.len() {
             let mut b = blob.clone();
             b[i] ^= 0x41;
@@ -671,6 +696,7 @@ mod kani_entry_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(9)] // At most seven padding bytes, plus loop termination.
     fn prove_rk_index_entry_hdr_contained() {
         let blob: [u8; 64] = kani::any();
         let len: usize = kani::any();
@@ -679,7 +705,7 @@ mod kani_entry_proofs {
         if let Ok(e) = entry_hdr(&blob[..len], off) {
             assert!(e.path.start == off + ENT_FIXED);
             assert!(e.path.start < e.path.end && e.path.end <= len);
-            assert!(e.next > off && e.next % 8 == 0 && e.next <= (len + 7) & !7);
+            assert!(e.next > off && e.next % 8 == 0 && e.next <= len);
             assert!(e.mode <= 0o7777);
         }
     }
