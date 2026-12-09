@@ -201,6 +201,45 @@ pub fn efi_desc_offset(
     Some(off)
 }
 
+/// Inclusive page indices. Page units permit the top physical page without
+/// representing the exclusive byte address 2^64.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures match r {
+    Some((lo, hi)) => start % 4096 == 0 && lo == start / 4096 && pages > 0
+        && hi as int == lo as int + pages as int - 1 && hi <= u64::MAX / 4096,
+    None => start % 4096 != 0 || pages == 0
+        || start as int / 4096 + pages as int - 1 > u64::MAX as int / 4096,
+}))]
+pub fn efi_page_span(start: u64, pages: u64) -> Option<(u64, u64)> {
+    let lo = start / 4096;
+    if start % 4096 != 0 || pages == 0 || pages - 1 > u64::MAX / 4096 - lo {
+        return None;
+    }
+    Some((lo, lo + (pages - 1)))
+}
+
+/// `read` must observe one stable firmware map. Check *all* types, before
+/// filtering conventional RAM. Sorted, disjoint input needs one read per
+/// descriptor. An out-of-order start inside the prior high-water mark needs
+/// a prefix scan, bounded by the fixed GetMemoryMap buffer.
+pub fn efi_ranges_disjoint(count: usize, mut read: impl FnMut(usize) -> Option<(u64, u64)>) -> bool {
+    let span = |entry: Option<(u64, u64)>| entry.and_then(|(s, n)| efi_page_span(s, n));
+    let mut highest = None;
+    for i in 0..count {
+        let Some((lo, hi)) = span(read(i)) else { return false };
+        if highest.is_some_and(|h| lo <= h) {
+            for j in 0..i {
+                let Some((a, b)) = span(read(j)) else { return false };
+                if lo <= b && a <= hi {
+                    return false;
+                }
+            }
+        }
+        highest = Some(highest.map_or(hi, |h: u64| h.max(hi)));
+    }
+    true
+}
+
 /// A conventional-memory type alone is insufficient: never donate a
 /// runtime-tagged descriptor to the allocator, even on inconsistent input.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -559,6 +598,30 @@ mod mem_quota_tests {
         );
         assert_eq!(config_table_count(usize::MAX), MAX_CONFIG_TABLES);
         assert_eq!(config_table_count(7), 7);
+    }
+
+    #[test]
+    fn physical_map_matches_pairwise_page_ownership() {
+        for code in 0..16usize.pow(3) {
+            let mut bits = code;
+            let ranges: [(u64, u64); 3] = core::array::from_fn(|_| {
+                let v = bits % 16;
+                bits /= 16;
+                ((v % 4) as u64 * 4096, (v / 4) as u64)
+            });
+            let mut owners = [0; 7];
+            for (start, n) in ranges {
+                for p in start / 4096..start / 4096 + n {
+                    owners[p as usize] += 1;
+                }
+            }
+            let want = ranges.iter().all(|r| r.1 != 0) && owners.iter().all(|&n| n <= 1);
+            assert_eq!(efi_ranges_disjoint(3, |i| Some(ranges[i])), want);
+        }
+        let top = u64::MAX & !4095;
+        assert!(efi_ranges_disjoint(1, |_| Some((top, 1))));
+        assert!(!efi_ranges_disjoint(1, |_| Some((top, 2))));
+        assert!(!efi_ranges_disjoint(1, |_| None));
     }
 
     #[test]

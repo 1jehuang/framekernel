@@ -335,23 +335,23 @@ pub unsafe fn exit_boot_services_and_collect_info(
         let desc_min = core::mem::size_of::<EfiMemoryDescriptor>();
         let count = hal::boot::efi_map_count(map_size, buf_len, desc_size, desc_min)
             .ok_or("invalid UEFI memory map layout")?;
+        let read_desc = |i| {
+            let off = hal::boot::efi_desc_offset(map_size, buf_len, desc_size, desc_min, i)?;
+            // SAFETY: the checked descriptor fits in our private map buffer.
+            // No GetMemoryMap call overwrites it during validation or import.
+            Some(unsafe { core::ptr::read_unaligned(buf_ptr.add(off) as *const EfiMemoryDescriptor) })
+        };
+        if !hal::boot::efi_ranges_disjoint(count, |i| {
+            read_desc(i).map(|d| (d.physical_start, d.number_of_pages))
+        }) {
+            return Err("invalid or overlapping UEFI physical memory ranges");
+        }
 
         // SAFETY: Calling UEFI BootServices::ExitBootServices with the fresh map_key.
         let exit_status = unsafe { (bs.exit_boot_services)(image_handle, map_key) };
         if exit_status == EFI_SUCCESS {
             for i in 0..count {
-                // Verus `hal::boot::efi_desc_offset`: Some(off) only when
-                // off + desc_min <= map_size <= buf_len, for any firmware values.
-                let Some(off) =
-                    hal::boot::efi_desc_offset(map_size, buf_len, desc_size, desc_min, i)
-                else {
-                    break;
-                };
-                // SAFETY: `off + size_of::<EfiMemoryDescriptor>() <= buf_len` (above),
-                // so the unaligned read stays inside MEMORY_MAP_BUF.
-                let desc = unsafe {
-                    core::ptr::read_unaligned(buf_ptr.add(off) as *const EfiMemoryDescriptor)
-                };
+                let desc = read_desc(i).ok_or("invalid UEFI descriptor offset")?;
                 if let Some((start, len)) = hal::boot::efi_usable(
                     hal::boot::efi_conventional_nonruntime(desc.ty, desc.attribute),
                     desc.physical_start,
