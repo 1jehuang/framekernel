@@ -242,7 +242,9 @@ impl LazyTarIndex {
     {
         let mut entries = alloc::collections::BTreeMap::new();
         let mut lba = start_lba;
-        let end_lba = start_lba.saturating_add(max_sectors);
+        let end_lba = start_lba
+            .checked_add(max_sectors)
+            .ok_or("tar LBA overflow")?;
         let mut hdr = [0u8; 512];
         while lba < end_lba {
             read_sector(lba, &mut hdr)?;
@@ -254,10 +256,14 @@ impl LazyTarIndex {
             let typeflag = hdr[156];
             let data_lba = lba + 1;
             let data_sectors = ((size as u64) + 511) / 512;
+            let next = data_lba
+                .checked_add(data_sectors)
+                .filter(|&next| next <= end_lba)
+                .ok_or("truncated tar entry")?;
             if (typeflag == b'0' || typeflag == 0) && !full.is_empty() {
                 entries.insert(full, LazyTarEntry { data_lba, size });
             }
-            lba = data_lba.saturating_add(data_sectors);
+            lba = next;
         }
         Ok(Self { entries })
     }
@@ -276,7 +282,9 @@ impl LazyTarIndex {
         F: FnMut(u64, &mut [u8; 512]) -> Result<(), &'static str>,
     {
         let entry = self.entries.get(path).ok_or("not found in LazyTarIndex")?;
-        let mut out = Vec::with_capacity(entry.size);
+        let mut out = Vec::new();
+        out.try_reserve_exact(entry.size)
+            .map_err(|_| "OOM reading tar entry")?;
         let mut sec = [0u8; 512];
         let mut rem = entry.size;
         let mut lba = entry.data_lba;
@@ -363,6 +371,35 @@ mod tests {
     }
 
     #[test]
+    fn lazy_index_checks_media_extent_before_exposing_entry() {
+        let tar = build_ustar(&[("data", &[7; 513])]);
+        assert!(matches!(
+            LazyTarIndex::scan_nvme(|_, _| unreachable!(), u64::MAX, 1),
+            Err("tar LBA overflow")
+        ));
+        let read_header = |lba, out: &mut [u8; 512]| {
+            assert_eq!(lba, u64::MAX - 3);
+            out.copy_from_slice(&tar[..512]);
+            Ok(())
+        };
+        assert!(matches!(
+            LazyTarIndex::scan_nvme(read_header, u64::MAX - 3, 2),
+            Err("truncated tar entry")
+        ));
+        let index = LazyTarIndex::scan_nvme(read_header, u64::MAX - 3, 3).unwrap();
+        let bytes = index
+            .read_file(
+                |lba, out| {
+                    assert!((u64::MAX - 2..u64::MAX).contains(&lba));
+                    sectors(&tar)(lba - (u64::MAX - 3), out)
+                },
+                "/data",
+            )
+            .unwrap();
+        assert_eq!(bytes, &[7; 513]);
+    }
+
+    #[test]
     fn nvme_import_refuses_invalid_header_before_any_payload_io() {
         for (offset, byte) in [(263, b'9'), (0, b'/'), (345, 0xff)] {
             let mut tar = build_ustar(&[("bin/a", &[42; 513])]);
@@ -374,7 +411,9 @@ mod tests {
                     out.copy_from_slice(&tar[..512]);
                     Ok(())
                 },
-                100, 4, &mut vfs,
+                100,
+                4,
+                &mut vfs,
             );
             assert!(result.is_err());
             assert_eq!(vfs.usage().bytes, 0);
