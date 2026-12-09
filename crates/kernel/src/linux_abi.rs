@@ -5717,6 +5717,14 @@ impl ProcessContext {
                 _ => -EBADF,
             });
         };
+        if let Some(FdEntry::File { writable, offset, .. }) = self.fd_entry(out_fd) {
+            if !writable {
+                return Err(-EBADF);
+            }
+            if offset.append() {
+                return Err(-EINVAL); // sendfile; copy_file_range checks its own EBADF
+            }
+        }
         let data = self.file_data("/", &in_path).map_err(|e| e.to_errno())?;
         let start = in_off.unwrap_or(in_cur.get());
         let n = data
@@ -5733,7 +5741,7 @@ impl ProcessContext {
                 offset,
                 writable: true,
             })) => {
-                let at = out_off.unwrap_or_else(|| self.write_pos(&path, &offset));
+                let at = out_off.unwrap_or_else(|| offset.get());
                 if n > 0 {
                     self.write_file_range(&path, at, &chunk)?;
                 }
@@ -5806,6 +5814,9 @@ impl ProcessContext {
                 Some(Some(_)) => return -EINVAL,
                 _ => return -EBADF,
             }
+        }
+        if self.append_destination(out_fd) {
+            return -EBADF;
         }
         let paths = (self.fd_path(in_fd), self.fd_path(out_fd));
         if let (Some(a), Some(b)) = &paths {
@@ -5900,6 +5911,14 @@ impl ProcessContext {
                 if len == 0 {
                     return 0;
                 }
+                if let FdEntry::File { writable, offset, .. } = &dst {
+                    if !writable {
+                        return -EBADF;
+                    }
+                    if offset.append() {
+                        return -EINVAL;
+                    }
+                }
                 let chunk: Vec<u8> = {
                     let p = pipe.lock();
                     if p.data.is_empty() {
@@ -5914,7 +5933,7 @@ impl ProcessContext {
                         offset,
                         writable: true,
                     } => {
-                        let at = out_off.unwrap_or_else(|| self.write_pos(&path, &offset));
+                        let at = out_off.unwrap_or_else(|| offset.get());
                         if let Err(e) = self.write_file_range(&path, at, &chunk) {
                             return e;
                         }
@@ -5986,13 +6005,8 @@ impl ProcessContext {
         }
     }
 
-    /// Write position for a plain write: end of file under O_APPEND
-    /// (Linux re-reads i_size under the inode lock), else the fd offset.
-    fn write_pos(&self, path: &str, offset: &FileOff) -> usize {
-        if !offset.append() {
-            return offset.get();
-        }
-        self.file_data("/", path).map(|b| b.len()).unwrap_or(0)
+    fn append_destination(&self, fd: usize) -> bool {
+        matches!(self.fd_entry(fd), Some(FdEntry::File { offset, .. }) if offset.append())
     }
 
     fn set_fd_offset(&mut self, fd: usize, to: usize) {
