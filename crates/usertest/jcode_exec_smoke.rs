@@ -101,6 +101,11 @@ fn main() {
     for want in ["commits=1", "rg=1", "bytes=12"] {
         assert!(out.contains(want), "bash output missing {want}: {out}");
     }
+    // Use the worker to create and launch the probe, not a host-side pipe.
+    call("write", format!("{{\"file_path\":\"{}\",\"content\":\"{}\"}}",
+        esc(&format!("{dir}/mcp-probe.sh")), esc(include_str!("jcode_mcp_probe.sh"))));
+    let out = call("bash", r#"{"command":"/bin/bash mcp-probe.sh","intent":"stdio exchange"}"#.into());
+    assert!(out.contains("mcp-stdio-exchange-ok"), "MCP probe failed: {out}");
     call(
         "edit",
         format!(
@@ -110,6 +115,7 @@ fn main() {
     );
     let out = call("read", format!("{{\"file_path\":\"{}\"}}", esc(&file)));
     assert!(out.contains("hello kernel"), "read after edit: {out}");
+    println!("jcode exec-worker: bash-launched MCP stdio exchange and EOF passed, peer edit/read succeeded");
     let patch = "*** Begin Patch\n*** Add File: patched.txt\n+framekernel-worker-marker\n*** End Patch";
     call("apply_patch", format!("{{\"patch_text\":\"{}\"}}", esc(patch)));
     let out = call("agentgrep", format!(

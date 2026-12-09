@@ -9,6 +9,7 @@ for mode in source prebuilt; do
   cat > "$d/complete" <<EOF
 [rust-kernel] scripted acceptance $stem passed
 jcode exec-worker: 16 outstanding reads matched their request IDs
+jcode exec-worker: bash-launched MCP stdio exchange and EOF passed, peer edit/read succeeded
 [rust-kernel] scripted acceptance 59-hook-group passed
 jcode exec-worker: cancelled hook descendant disappeared
 jcode exec-worker: in-flight hook cancelled and reaped, follow-up ID matched
@@ -16,7 +17,7 @@ jcode exec-worker: overlapping peer hook completed after target group was reaped
 jcode exec-worker: overlapping peer hook completed after timed-out group was reaped
 [rust-kernel] scripted acceptance 62-jexec-peer passed
 EOF
-  head -n 2 "$d/complete" > "$d/smoke"
+  head -n 3 "$d/complete" > "$d/smoke"
   if [[ $mode == source ]]; then
     for round in 0 1; do
       echo "[rust-kernel] Jcode acceptance: source teardown round $round passed" >> "$d/complete"

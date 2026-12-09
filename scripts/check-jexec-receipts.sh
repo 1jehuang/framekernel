@@ -16,6 +16,7 @@ awk -v id="$id" -v strict="$strict" '
   BEGIN {
     need["[rust-kernel] scripted acceptance " id " passed"]=1
     need["jcode exec-worker: 16 outstanding reads matched their request IDs"]=1
+    need["jcode exec-worker: bash-launched MCP stdio exchange and EOF passed, peer edit/read succeeded"]=1
     if (id == "61-jcode-exec") {
       need["[rust-kernel] Jcode acceptance: source teardown round 0 passed"]=1
       need["[rust-kernel] Jcode acceptance: source teardown round 1 passed"]=1
