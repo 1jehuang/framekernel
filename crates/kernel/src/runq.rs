@@ -548,6 +548,27 @@ mod tests {
     }
 
     #[test]
+    fn reblock_removes_old_futex_and_deadline_without_waking_peer() {
+        let mut rq = RunQueue::new();
+        let (task, peer) = ((10, 1), (20, 1));
+        let old = WaitOn::Futex(10, 0x1000);
+        let new = WaitOn::Futex(10, 0x2000);
+        let other = WaitOn::Futex(20, 0x1000);
+        rq.block(task, &[old], Some(5));
+        rq.block(peer, &[other], Some(9));
+        rq.block(task, &[new], Some(12));
+        assert_eq!(rq.wake(old), 0);
+        assert_eq!(rq.expire(5), 0);
+        assert!(rq.ready.is_empty());
+        assert_eq!(rq.wake(new), 1);
+        assert_eq!(rq.ready.iter().copied().collect::<Vec<_>>(), [task]);
+        assert_eq!(rq.expire(9), 1);
+        assert_eq!(rq.ready.iter().copied().collect::<Vec<_>>(), [task, peer]);
+        assert_eq!(rq.wake(other), 0);
+        assert_eq!(rq.expire(12), 0);
+    }
+
+    #[test]
     fn wake_raced_before_block_is_not_lost() {
         let mut rq = RunQueue::new();
         let p = WaitOn::PipeReadable(7);
