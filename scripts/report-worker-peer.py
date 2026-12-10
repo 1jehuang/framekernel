@@ -11,7 +11,7 @@ def observations(text, planned=32, order='isolated-first'):
 
     def need(pattern):
         line = next(records, '<EOF>')
-        match = re.fullmatch(pattern, line)
+        match = re.fullmatch(pattern, line, re.ASCII)
         if not match:
             raise ValueError(f'expected {pattern!r}, got {line!r}')
         return tuple(map(int, match.groups()))
