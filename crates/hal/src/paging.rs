@@ -605,7 +605,8 @@ mod x86_64 {
                 return Err(e);
             }
         };
-        if old & FLAG_PRESENT == 0 || flush_tlb(vaddr) {
+        let present = old & FLAG_PRESENT != 0;
+        if crate::tlb_retire::may_release(present, !present || flush_tlb(vaddr)) {
             release_leaf(old);
         }
         Ok(())
@@ -647,7 +648,8 @@ mod x86_64 {
                 return Err(e);
             }
         };
-        if old & FLAG_PRESENT == 0 || flush_tlb(vaddr) {
+        let present = old & FLAG_PRESENT != 0;
+        if crate::tlb_retire::may_release(present, !present || flush_tlb(vaddr)) {
             release_leaf(old);
         }
         Ok(())
@@ -944,7 +946,7 @@ mod x86_64 {
             } else {
                 flush_active_user_cpus(start, pages)
             };
-            if ok {
+            if crate::tlb_retire::may_release(true, ok) {
                 for &(va, e, broken) in &touched[..n] {
                     if broken {
                         // The leaf's reference keeps the frame live for the copy.

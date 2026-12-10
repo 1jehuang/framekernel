@@ -16,6 +16,7 @@ run check-no-double-zero python3 scripts/check-no-double-zero.py
 run check-frame-mints bash scripts/check-frame-mints.sh
 run verify-secret-flow python3 scripts/verify-secret-flow.py
 run verify-pid-reach python3 scripts/verify-pid-reach.py
+run verify-frame-release python3 scripts/verify-frame-release-sites.py --mutants
 run verify-ring3-gate python3 scripts/verify-ring3-gate.py
 run verify-ap-trampoline python3 scripts/verify-ap-trampoline.py --mutants
 [ -f scripts/verify-clone-resync.py ] && run verify-clone-resync python3 scripts/verify-clone-resync.py --selftest

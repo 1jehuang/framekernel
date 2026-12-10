@@ -319,6 +319,11 @@ MUTANTS=(
   "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|            cached: s.cached.filter(\|p: (nat, u64)\| p.0 != c),|            cached: s.cached,|responder acknowledges without flushing its TLB"
   "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|        Step::Respond(c, v) => c < s.ack.len() \&\& v <= s.gen,|        Step::Respond(c, v) => c < s.ack.len(),|responder acknowledges a generation not yet published"
   "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|        Step::Alloc(t, f) => St { free: s.free.remove(f),|        Step::Alloc(t, f) => St { free: s.free,|concurrent alloc leaves the frame free (two holders across CPUs)"
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/tlb_retire.rs|    !was_present \|\| acked|    !was_present \|\| true|refinement: production may_release frees a retiring frame before the shootdown scan"
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/tlb_retire.rs|    if !acked \|\| entry|    if false \|\| entry|refinement: production reclaim_leaf hands back an unacknowledged frame"
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/tlb_retire.rs|    if !acked \|\| entry \& (FLAG_PRESENT \| FLAG_PROT_NONE) == 0 {|    if !acked \|\| entry \& FLAG_PRESENT != 0 {|refinement: reclaim_leaf treats a present leaf as never cached"
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|    \&\&\& (p is Retiring \&\& acked ==> scanned(s, p->Retiring_1))|    \&\&\& true|refinement abstraction drops the shootdown postcondition (gate proof vacuous)"
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|    \&\&\& p != Pc::Scrubbed(held(p), true)|    \&\&\& true|refinement: gate before the PTE is cleared (still-mapped frame freed)"
   "crates/hal/verus/iommu_spec.rs|crates/hal/src/iommu_spec.rs|ledger: s.ledger.remove(f), pt: s.pt.remove((d, f))|ledger: s.ledger.remove(f), pt: s.pt|IOMMU unmap revokes the grant but leaves the PTE"
   "crates/hal/verus/kpti_spec.rs|crates/hal/src/kpti_spec.rs|    va % PAGE == 0 \&\& in_span(va, s)|    va % PAGE == 0|KPTI template maps pages outside the allowlist spans"
   "crates/kernel/verus/pathwalk.rs|crates/kernel/src/pathwalk.rs|        if clen == 2 \&\& dot \&\& scratch[start + 1] == b'.' {|        if clen == 2 \&\& dot \&\& scratch[start + 1] == b'x' {|walk appends a '..' component (escapes the tenant root)"
@@ -745,5 +750,6 @@ fi
 # must not change without re-checking the Lean theorem.
 python3 scripts/verus_facts_lean.py --check || { echo "[verus] FAIL isolation-facts drift" >&2; fail=1; }
 python3 scripts/verify-pid-reach.py --mutants || { echo "[verus] FAIL verify-pid-reach.py" >&2; fail=1; }
+python3 scripts/verify-frame-release-sites.py --mutants || { echo "[verus] FAIL verify-frame-release-sites.py" >&2; fail=1; }
 python3 scripts/verify-secret-flow.py --mutants || { echo "[verus] FAIL verify-secret-flow.py" >&2; fail=1; }
 [[ $fail == 0 ]] && echo "[verus] OK" || { echo "[verus] FAILED" >&2; exit 1; }

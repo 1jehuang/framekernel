@@ -2,6 +2,9 @@
 #![feature(proc_macro_hygiene)]
 #![allow(dead_code, unused_imports)]
 
+#[path = "../src/tlb_retire.rs"]
+pub mod tlb_retire;
+
 #[path = "../src/frame_tlb_model.rs"]
 pub mod frame_tlb_model;
 

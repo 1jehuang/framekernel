@@ -29,8 +29,12 @@
 //! exclusion so `Alloc`/`Free` are atomic (Loom `loom_spinlock`); the TLB
 //! protocol theorem in `tlb_ack` (ack `>= g` implies a full flush after
 //! `g` was published, any interleaving) justifies treating `Respond` as
-//! read-flush-store; refinement of production code to these steps is the
-//! Loom bound `loom_frame_alloc`, not a proof.
+//! read-flush-store; the alloc/scrub side refines to these steps only by the
+//! Loom bound `loom_frame_alloc`. The free side is tied to production below:
+//! `refine_may_release`/`refine_reclaim_leaf` run the rustc-compiled
+//! `tlb_retire` gates and prove a release is an enabled `Free`;
+//! `scripts/verify-frame-release-sites.py` checks every `paging.rs` release
+//! decides through those gates.
 #![cfg(verus_keep_ghost)]
 #![allow(unused)]
 
@@ -393,6 +397,60 @@ pub proof fn lemma_trace_inv(s: St, h: Seq<Step>)
         lemma_step_inv(s, h[0]);
         lemma_trace_inv(next(s, h[0]), h.drop_first());
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Refinement: the production release gates (`crate::tlb_retire`, the exact
+// functions every page-table free path calls; call-site completeness is
+// `scripts/verify-frame-release-sites.py`) only free when the model's
+// `Free` step is enabled.
+//
+// Abstraction of a production gate call for holder `t`:
+// - the leaf was cleared before the gate (`unmap_4k_entry_in`, walk
+//   replace), so `t` is not `Scrubbed(_, true)` (still mapped);
+// - a frame some CPU may cache (`Retiring`) was a present or PROT_NONE leaf
+//   (`was_present`/`live`; a never-present leaf is never cached, SDM 4.10.2.3);
+// - `acked` is the `tlb_ack::shootdown` result, whose postcondition is the
+//   model's `scanned(s, g)` for the generation `g` published at `Unmap`.
+
+/// Production view of holder state `p` at a gate.
+pub open spec fn gate_abs(s: St, p: Pc, was_present: bool, acked: bool) -> bool {
+    &&& !(p is Idle)
+    &&& p != Pc::Scrubbed(held(p), true)
+    &&& (p is Retiring ==> was_present)
+    &&& (p is Retiring && acked ==> scanned(s, p->Retiring_1))
+}
+
+/// `may_release` (map/replace, CoW break, destroy, deferred tables).
+pub(crate) fn refine_may_release(was_present: bool, acked: bool, Ghost(s): Ghost<St>, Ghost(t): Ghost<nat>) -> (r: bool)
+    requires
+        inv(s), s.pc.dom().contains(t), gate_abs(s, s.pc[t], was_present, acked),
+    ensures
+        r ==> enabled(s, Step::Free(t)),
+{
+    crate::tlb_retire::may_release(was_present, acked)
+}
+
+/// `reclaim_leaf` (munmap, batched unmap, stale retire via `may_retire`):
+/// a frame handed back (owned or shared) may be freed in the model.
+pub(crate) fn refine_reclaim_leaf(entry: u64, acked: bool, Ghost(s): Ghost<St>, Ghost(t): Ghost<nat>) -> (r: crate::tlb_retire::Reclaim)
+    requires
+        inv(s), s.pc.dom().contains(t),
+        gate_abs(s, s.pc[t], entry & (crate::tlb_retire::FLAG_PRESENT | crate::tlb_retire::FLAG_PROT_NONE) != 0, acked),
+    ensures
+        !(r is Leak) ==> enabled(s, Step::Free(t)),
+{
+    crate::tlb_retire::reclaim_leaf(entry, acked)
+}
+
+/// Composition: the production gate's `true` is a model `Free` step, and the
+/// trace theorem then gives FA-1/2/4 after it.
+pub proof fn lemma_gate_free_preserves(s: St, t: nat)
+    requires inv(s), enabled(s, Step::Free(t)),
+    ensures inv(next(s, Step::Free(t))),
+{
+    lemma_step_inv(s, Step::Free(t));
 }
 
 } // verus!
