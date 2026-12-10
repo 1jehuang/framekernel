@@ -2,6 +2,18 @@
 #![feature(proc_macro_hygiene)]
 #![allow(dead_code, unused_imports)]
 
+#[path = "../src/frame_stack.rs"]
+pub mod frame_stack;
+
+#[path = "../src/frame_bitmap.rs"]
+pub mod frame_bitmap;
+
+#[path = "../src/frame_bump.rs"]
+pub mod frame_bump;
+
+#[path = "../src/frame_scrub.rs"]
+pub mod frame_scrub;
+
 #[path = "../src/tlb_retire.rs"]
 pub mod tlb_retire;
 

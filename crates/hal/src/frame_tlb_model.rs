@@ -29,8 +29,14 @@
 //! exclusion so `Alloc`/`Free` are atomic (Loom `loom_spinlock`); the TLB
 //! protocol theorem in `tlb_ack` (ack `>= g` implies a full flush after
 //! `g` was published, any interleaving) justifies treating `Respond` as
-//! read-flush-store; the alloc/scrub side refines to these steps only by the
-//! Loom bound `loom_frame_alloc`. The free side is tied to production below:
+//! read-flush-store. The alloc side is tied to production below:
+//! `refine_pop`/`refine_take_free`/`refine_carve` run the rustc-compiled
+//! issue decisions of `mm::FrameAllocator::alloc_frame` and prove each issue
+//! is an enabled `Alloc` that removes the frame from the production pool
+//! (no double alloc, any source), `refine_scrub` runs `scrub_span` as the
+//! model's `Scrub` (zeroed before exposure);
+//! `scripts/verify-frame-alloc-sites.py` checks every mint and exposure in
+//! `mm.rs` goes through them. The free side is tied to production below:
 //! `refine_may_release`/`refine_reclaim_leaf` run the rustc-compiled
 //! `tlb_retire` gates and prove a release is an enabled `Free`;
 //! `scripts/verify-frame-release-sites.py` checks every `paging.rs` release
@@ -451,6 +457,230 @@ pub proof fn lemma_gate_free_preserves(s: St, t: nat)
     ensures inv(next(s, Step::Free(t))),
 {
     lemma_step_inv(s, Step::Free(t));
+}
+
+// ---------------------------------------------------------------------------
+// Refinement, allocation side: the production issue decisions
+// (`frame_stack::pop`, `frame_bitmap::take_free` + `frame_addr`,
+// `frame_bump::carve`, the exact functions `mm::FrameAllocator::alloc_frame`
+// calls; call-site completeness is `scripts/verify-frame-alloc-sites.py`)
+// only issue a frame when the model's `Alloc` step is enabled, and leave
+// the production pool equal to the model's free set after it, so the next
+// issue (from any source) is again an enabled `Alloc` (no double alloc).
+// `refine_scrub` runs the production `frame_scrub::scrub_span` and proves
+// it is the model's `Scrub`, after which `Use`/`Map` are exposure-safe
+// (FA-2: zeroed before exposure).
+//
+// Abstraction: one production source `src` (recycle stack, bitmap or one
+// bump region) plus `rest` (every other source) is exactly the model's
+// free set, sources disjoint. The allocator lock makes the issue atomic.
+
+/// Production source `src` and the other sources `rest` partition `s.free`.
+pub open spec fn pool(s: St, src: spec_fn(u64) -> bool, rest: spec_fn(u64) -> bool) -> bool {
+    &&& forall|a: u64| #[trigger] s.free.contains(a) <==> (src(a) || rest(a))
+    &&& forall|a: u64| src(a) ==> !#[trigger] rest(a)
+}
+
+/// `src2` is `src` without `a`.
+pub open spec fn minus(src2: spec_fn(u64) -> bool, src: spec_fn(u64) -> bool, a: u64) -> bool {
+    forall|x: u64| #[trigger] src2(x) == (src(x) && x != a)
+}
+
+/// Holder `t` exists and holds nothing.
+pub open spec fn idle(s: St, t: nat) -> bool {
+    s.pc.dom().contains(t) && s.pc[t] == Pc::Idle
+}
+
+/// Frames on the recycle stack `st[..len]`.
+pub open spec fn stack_set(st: Seq<u64>, len: int) -> spec_fn(u64) -> bool {
+    |a: u64| crate::frame_stack::holds(st, len, a)
+}
+
+/// Frames whose bitmap bit is set.
+pub open spec fn bm_set(bm: Seq<u64>, base: u64) -> spec_fn(u64) -> bool {
+    |a: u64| exists|w: int, b: u64| #[trigger] crate::frame_bitmap::is_free(bm, w, b)
+        && a as int == crate::frame_bitmap::bit_frame(base, w, b)
+}
+
+pub open spec fn bump_at(start: u64, k: int) -> int {
+    start + k * 4096
+}
+
+/// Never-issued frames of a bump region `[start, start + len)`.
+pub open spec fn bump_set(start: u64, len: u64) -> spec_fn(u64) -> bool {
+    |a: u64| exists|k: int| 0 <= k && (k + 1) * 4096 <= len
+        && a as int == #[trigger] bump_at(start, k)
+}
+
+/// Post-state of a refined issue of `a` to `t`.
+pub open spec fn issued(s: St, t: nat, a: u64, src2: spec_fn(u64) -> bool, rest: spec_fn(u64) -> bool) -> bool {
+    &&& enabled(s, Step::Alloc(t, a))
+    &&& uncached(s, a)
+    &&& inv(next(s, Step::Alloc(t, a)))
+    &&& pool(next(s, Step::Alloc(t, a)), src2, rest)
+}
+
+proof fn lemma_issue(s: St, t: nat, a: u64, src: spec_fn(u64) -> bool, src2: spec_fn(u64) -> bool,
+    rest: spec_fn(u64) -> bool)
+    requires inv(s), idle(s, t), pool(s, src, rest), src(a), minus(src2, src, a),
+    ensures issued(s, t, a, src2, rest),
+{
+    assert(s.free.contains(a));
+    lemma_step_inv(s, Step::Alloc(t, a));
+}
+
+/// Another source's view survives an issue from `src`: the other source is
+/// unchanged and its `rest` loses exactly the issued frame.
+pub proof fn lemma_other_source(s: St, t: nat, a: u64, src: spec_fn(u64) -> bool,
+    rest: spec_fn(u64) -> bool, other: spec_fn(u64) -> bool, orest: spec_fn(u64) -> bool,
+    orest2: spec_fn(u64) -> bool)
+    requires pool(s, src, rest), src(a), pool(s, other, orest), !other(a), minus(orest2, orest, a),
+    ensures pool(next(s, Step::Alloc(t, a)), other, orest2),
+{
+    assert(s.free.contains(a));
+}
+
+/// `frame_stack::pop` (recycled frames).
+pub(crate) fn refine_pop(stack: &[u64], len: &mut usize, Ghost(s): Ghost<St>, Ghost(t): Ghost<nat>,
+    Ghost(rest): Ghost<spec_fn(u64) -> bool>) -> (r: Option<u64>)
+    requires
+        *old(len) <= stack@.len(), crate::frame_stack::distinct(stack@, *old(len) as int),
+        inv(s), idle(s, t), pool(s, stack_set(stack@, *old(len) as int), rest),
+    ensures
+        match r {
+            None => forall|x: u64| !#[trigger] stack_set(stack@, *final(len) as int)(x),
+            Some(a) => issued(s, t, a, stack_set(stack@, *final(len) as int), rest),
+        },
+{
+    let ghost l0 = *len as int;
+    let r = crate::frame_stack::pop(stack, len);
+    proof {
+        match r {
+            None => {}
+            Some(a) => {
+                assert(stack_set(stack@, l0)(a));
+                lemma_issue(s, t, a, stack_set(stack@, l0), stack_set(stack@, *len as int), rest);
+            }
+        }
+    }
+    r
+}
+
+proof fn lemma_bit_frame_inj(base: u64, w: int, b: u64, v: int, c: u64)
+    requires b < 64, c < 64, 0 <= w, 0 <= v,
+        crate::frame_bitmap::bit_frame(base, w, b) == crate::frame_bitmap::bit_frame(base, v, c),
+    ensures w == v, b == c,
+{
+    assert(w * 64 + b == v * 64 + c);
+    assert(w == v && b == c) by (nonlinear_arith)
+        requires w * 64 + b == v * 64 + c, b < 64, c < 64, 0 <= w, 0 <= v;
+}
+
+/// `frame_bitmap::take_free` then `frame_bitmap::frame_addr` (recycling
+/// bitmap): the address issued for the taken bit.
+pub(crate) fn refine_take_free(bm: &mut [u64], from: usize, base: u64, Ghost(s): Ghost<St>,
+    Ghost(t): Ghost<nat>, Ghost(rest): Ghost<spec_fn(u64) -> bool>) -> (r: Option<u64>)
+    requires
+        base + (old(bm)@.len() * 64) * 4096 <= u64::MAX,
+        inv(s), idle(s, t), pool(s, bm_set(old(bm)@, base), rest),
+    ensures
+        match r {
+            None => final(bm)@ == old(bm)@,
+            Some(a) => issued(s, t, a, bm_set(final(bm)@, base), rest),
+        },
+{
+    let ghost b0 = bm@;
+    match crate::frame_bitmap::take_free(bm, from) {
+        None => None,
+        Some((w, b)) => {
+            proof {
+                assert((w * 64 + 64) * 4096 <= (b0.len() * 64) * 4096) by (nonlinear_arith)
+                    requires w < b0.len();
+            }
+            let a = crate::frame_bitmap::frame_addr(base, w, b);
+            proof {
+                let old_set = bm_set(b0, base);
+                let new_set = bm_set(bm@, base);
+                assert(old_set(a));
+                assert forall|x: u64| #[trigger] new_set(x) == (old_set(x) && x != a) by {
+                    if new_set(x) {
+                        let (v, c) = choose|v: int, c: u64| #[trigger] crate::frame_bitmap::is_free(bm@, v, c)
+                            && x as int == crate::frame_bitmap::bit_frame(base, v, c);
+                        assert(crate::frame_bitmap::is_free(b0, v, c));
+                        if x == a { lemma_bit_frame_inj(base, w as int, b, v, c); }
+                    }
+                    if old_set(x) && x != a {
+                        let (v, c) = choose|v: int, c: u64| #[trigger] crate::frame_bitmap::is_free(b0, v, c)
+                            && x as int == crate::frame_bitmap::bit_frame(base, v, c);
+                        assert(crate::frame_bitmap::is_free(bm@, v, c));
+                    }
+                }
+                lemma_issue(s, t, a, old_set, new_set, rest);
+            }
+            Some(a)
+        }
+    }
+}
+
+/// `frame_bump::carve` of one page (a never-issued frame of one region).
+pub(crate) fn refine_carve(start: &mut u64, len: &mut u64, Ghost(s): Ghost<St>, Ghost(t): Ghost<nat>,
+    Ghost(rest): Ghost<spec_fn(u64) -> bool>) -> (r: Option<u64>)
+    requires
+        *old(start) + *old(len) <= u64::MAX,
+        inv(s), idle(s, t), pool(s, bump_set(*old(start), *old(len)), rest),
+    ensures
+        match r {
+            None => *final(start) == *old(start) && *final(len) == *old(len),
+            Some(a) => issued(s, t, a, bump_set(*final(start), *final(len)), rest),
+        },
+{
+    let ghost (s0, l0) = (*start, *len);
+    let r = crate::frame_bump::carve(start, len, 4096);
+    proof {
+        match r {
+            None => {}
+            Some(a) => {
+                let old_set = bump_set(s0, l0);
+                let new_set = bump_set(*start, *len);
+                assert(old_set(a)) by { assert(a as int == bump_at(s0, 0)); }
+                assert forall|x: u64| #[trigger] new_set(x) == (old_set(x) && x != a) by {
+                    if new_set(x) {
+                        let k = choose|k: int| 0 <= k && (k + 1) * 4096 <= *len
+                            && x as int == #[trigger] bump_at(*start, k);
+                        assert(x as int == bump_at(s0, k + 1));
+                    }
+                    if old_set(x) && x != a {
+                        let k = choose|k: int| 0 <= k && (k + 1) * 4096 <= l0
+                            && x as int == #[trigger] bump_at(s0, k);
+                        assert(k != 0);
+                        assert(x as int == bump_at(*start, k - 1));
+                    }
+                }
+                lemma_issue(s, t, a, old_set, new_set, rest);
+            }
+        }
+    }
+    r
+}
+
+/// `frame_scrub::scrub_span` on the issued frame, before the owner token is
+/// returned (`mm::scrub_before_exposure`): it is the model's `Scrub`, the
+/// frame is zeroed, and every later use or user mapping is exposure-safe.
+pub(crate) fn refine_scrub<S: crate::frame_scrub::Scrubber>(sc: &mut S, head: u64, Ghost(s): Ghost<St>,
+    Ghost(t): Ghost<nat>)
+    requires inv(s), s.pc.dom().contains(t), s.pc[t] == Pc::Got(head), head + 4096 <= u64::MAX,
+    ensures
+        enabled(s, Step::Scrub(t)),
+        final(sc).zeroed(head),
+        inv(next(s, Step::Scrub(t))),
+        exposure_safe(next(s, Step::Scrub(t)), Step::Use(t)),
+        forall|c: nat| #[trigger] exposure_safe(next(s, Step::Scrub(t)), Step::Map(t, c)),
+{
+    crate::frame_scrub::scrub_span(sc, head, 1);
+    proof {
+        assert(sc.zeroed((head + 0 * 4096) as u64));
+        lemma_step_inv(s, Step::Scrub(t));
+    }
 }
 
 } // verus!

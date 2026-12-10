@@ -785,7 +785,9 @@ impl FrameAllocator {
                     self.bitmap_hint = i;
                     self.bitmap_free -= 1;
                     self.allocated_frames += 1;
-                    let addr = self.bitmap_base + (i as u64 * 64 + bit) * PAGE_SIZE;
+                    // Verified (Verus): the address of exactly bit `(i, bit)`,
+                    // injective over the bitmap (`frame_tlb_model::refine_take_free`).
+                    let addr = crate::frame_bitmap::frame_addr(self.bitmap_base, i, bit);
                     return Some(PhysFrame::from_raw(addr));
                 }
             }

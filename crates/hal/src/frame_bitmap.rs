@@ -26,6 +26,11 @@ pub open spec fn is_free(s: Seq<u64>, w: int, b: u64) -> bool {
     0 <= w < s.len() && b < 64 && (s[w] >> b) & 1 == 1
 }
 
+/// Physical address of frame `(w, b)` for a bitmap based at `base`.
+pub open spec fn bit_frame(base: u64, w: int, b: u64) -> int {
+    base + (w * 64 + b) * 4096
+}
+
 pub proof fn lemma_clear_bit(x: u64, b: u64, c: u64)
     requires b < 64, c < 64,
     ensures
@@ -144,4 +149,20 @@ pub fn release(bm: &mut [u64], word: usize, bit: u64) -> bool {
         }
     }
     true
+}
+
+/// Physical address of frame `(w, b)` of a bitmap based at `base` (the
+/// address `mm::FrameAllocator::alloc_frame` issues for a taken bit).
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires b < 64, base + (w * 64 + 64) * 4096 <= u64::MAX,
+    ensures r == bit_frame(base, w as int, b),
+))]
+#[inline]
+pub fn frame_addr(base: u64, w: usize, b: u64) -> u64 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((w * 64 + b) * 4096 <= (w * 64 + 64) * 4096) by (nonlinear_arith)
+            requires b < 64;
+    }
+    base + (w as u64 * 64 + b) * 4096
 }

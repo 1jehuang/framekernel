@@ -324,6 +324,12 @@ MUTANTS=(
   "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/tlb_retire.rs|    if !acked \|\| entry \& (FLAG_PRESENT \| FLAG_PROT_NONE) == 0 {|    if !acked \|\| entry \& FLAG_PRESENT != 0 {|refinement: reclaim_leaf treats a present leaf as never cached"
   "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|    \&\&\& (p is Retiring \&\& acked ==> scanned(s, p->Retiring_1))|    \&\&\& true|refinement abstraction drops the shootdown postcondition (gate proof vacuous)"
   "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|    \&\&\& p != Pc::Scrubbed(held(p), true)|    \&\&\& true|refinement: gate before the PTE is cleared (still-mapped frame freed)"
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|    \&\&\& forall\|a: u64\| src(a) ==> !#[trigger] rest(a)|    \&\&\& true|alloc refinement: sources overlap (a frame on the stack and in the bitmap is issued twice)"
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|crate::frame_bump::carve(start, len, 4096)|crate::frame_bump::carve(start, len, 0)|alloc refinement: bump issue does not advance past the frame (double alloc)"
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|    crate::frame_scrub::scrub_span(sc, head, 1);|    crate::frame_scrub::scrub_span(sc, head, 0);|alloc refinement: issued frame exposed without being zeroed"
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_bitmap.rs|    base + (w as u64 * 64 + b) * 4096|    base + (w as u64 * 32 + b) * 4096|production frame_addr aliases two bitmap bits (double alloc)"
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_stack.rs|    let a = stack[n];|    let a = stack[0];|production stack pop issues a frame it keeps on the stack"
+  "crates/hal/verus/frame_tlb_model.rs|crates/hal/src/frame_tlb_model.rs|        Step::Alloc(t, f) => s.pc.dom().contains(t) \&\& s.pc[t] == Pc::Idle \&\& s.free.contains(f),|        Step::Alloc(t, f) => s.pc.dom().contains(t) \&\& s.pc[t] == Pc::Idle,|model Alloc issues a frame that is not free"
   "crates/hal/verus/iommu_spec.rs|crates/hal/src/iommu_spec.rs|ledger: s.ledger.remove(f), pt: s.pt.remove((d, f))|ledger: s.ledger.remove(f), pt: s.pt|IOMMU unmap revokes the grant but leaves the PTE"
   "crates/hal/verus/kpti_spec.rs|crates/hal/src/kpti_spec.rs|    va % PAGE == 0 \&\& in_span(va, s)|    va % PAGE == 0|KPTI template maps pages outside the allowlist spans"
   "crates/kernel/verus/pathwalk.rs|crates/kernel/src/pathwalk.rs|        if clen == 2 \&\& dot \&\& scratch[start + 1] == b'.' {|        if clen == 2 \&\& dot \&\& scratch[start + 1] == b'x' {|walk appends a '..' component (escapes the tenant root)"
@@ -751,6 +757,7 @@ fi
 python3 scripts/verus_facts_lean.py --check || { echo "[verus] FAIL isolation-facts drift" >&2; fail=1; }
 python3 scripts/verify-pid-reach.py --mutants || { echo "[verus] FAIL verify-pid-reach.py" >&2; fail=1; }
 python3 scripts/verify-frame-release-sites.py --mutants || { echo "[verus] FAIL verify-frame-release-sites.py" >&2; fail=1; }
+python3 scripts/verify-frame-alloc-sites.py --mutants || { echo "[verus] FAIL verify-frame-alloc-sites.py" >&2; fail=1; }
 python3 scripts/verify-dma-sites.py --mutants || { echo "[verus] FAIL verify-dma-sites.py" >&2; fail=1; }
 python3 scripts/verify-secret-flow.py --mutants || { echo "[verus] FAIL verify-secret-flow.py" >&2; fail=1; }
 [[ $fail == 0 ]] && echo "[verus] OK" || { echo "[verus] FAILED" >&2; exit 1; }

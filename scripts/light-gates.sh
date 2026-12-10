@@ -17,6 +17,7 @@ run check-frame-mints bash scripts/check-frame-mints.sh
 run verify-secret-flow python3 scripts/verify-secret-flow.py
 run verify-pid-reach python3 scripts/verify-pid-reach.py
 run verify-frame-release python3 scripts/verify-frame-release-sites.py --mutants
+run verify-frame-alloc python3 scripts/verify-frame-alloc-sites.py --mutants
 run verify-dma-sites python3 scripts/verify-dma-sites.py --mutants
 run verify-ring3-gate python3 scripts/verify-ring3-gate.py
 run verify-ap-trampoline python3 scripts/verify-ap-trampoline.py --mutants
