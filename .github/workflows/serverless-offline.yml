@@ -41,6 +41,7 @@ jobs:
           bash scripts/test-qemu-guest-verdict.sh
           bash scripts/test-iommu-required-verdict.sh
           bash scripts/test-iommu-ledger-verdict.sh
+          python3 scripts/test-iommu-input-digests.py
           python3 scripts/test-nvme-timeout-media.py
           bash scripts/test-qemu-cpu-args.sh
           bash scripts/test-qemu-smap-gate.sh
