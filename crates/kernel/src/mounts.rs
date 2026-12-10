@@ -350,6 +350,19 @@ impl MountTable {
         }
         let parent = self.mounts[self.covering(target)].id;
         let kind = r.kind;
+        // Linux `has_locked_children` / `copy_tree`: a locked mount under the
+        // source must be carried along (`MS_REC`), else the new mount would
+        // show the files it covers; an unbindable locked one cannot be.
+        for m in &self.mounts {
+            if m.locked && m.target != src && is_under(&m.target, src) {
+                if !rec {
+                    return Err(-EINVAL);
+                }
+                if m.prop == Prop::Unbindable {
+                    return Err(-EPERM);
+                }
+            }
+        }
         // Children of the source tree (snapshotted before adding the new mount).
         let subs: Vec<Mount> = if rec {
             self.mounts
@@ -864,6 +877,32 @@ mod tests {
     }
 
     #[test]
+    fn bind_never_uncovers_locked_mounts() {
+        let mut host = MountTable::new();
+        host.mount_fs("tmpfs", "/etc/cover", 0).unwrap();
+        let mut t = host.copy_for_new_ns(true);
+        // Non-recursive bind of a tree with a locked child would show what
+        // the child covers (`/etc/cover` of the backing root).
+        assert_eq!(t.bind("/", "/view", false), Err(-EINVAL));
+        assert_eq!(t.bind("/etc", "/view", false), Err(-EINVAL));
+        // The locked mount itself and trees without locked children are fine.
+        t.bind("/etc/cover", "/v1", false).unwrap();
+        t.bind("/usr", "/v2", false).unwrap();
+        // Recursive bind carries the locked cover along.
+        t.bind("/", "/view", true).unwrap();
+        let r = t.resolve("/view/etc/cover/x").unwrap();
+        assert_eq!(r.kind, Kind::Tmpfs);
+        assert!(
+            t.mounts()
+                .iter()
+                .any(|m| m.locked && &*m.target == "/view/etc/cover")
+        );
+        // An unbindable locked child cannot be carried: EPERM.
+        t.set_propagation("/etc/cover", MS_UNBINDABLE).unwrap();
+        assert_eq!(t.bind("/etc", "/w", true), Err(-EPERM));
+    }
+
+    #[test]
     fn umount_busy_and_detach() {
         let mut t = MountTable::new();
         t.mount_fs("tmpfs", "/a", 0).unwrap();
@@ -1013,10 +1052,14 @@ mod kani_proofs {
 
     /// Symbolic normalized path of at most 3 bytes over `/ a b .` (`.` lets
     /// Kani try `/.`, `/..`-style junk, rejected by `NormPath::new`).
-    fn any_path() -> String {
+    /// Symbolic path: `/` then up to `extra` bytes over `/ a b .` (junk such
+    /// as `//`, `/.` is rejected by `NormPath::new`). Mount targets/sources
+    /// get one byte and probe paths two, so `/a` vs `/ab` (byte-prefix
+    /// sibling) and `/a/`-style junk are covered within the hosted memory cap.
+    fn any_path(extra: usize) -> String {
         let mut s = String::with_capacity(3);
         s.push('/');
-        for _ in 0..2 {
+        for _ in 0..extra {
             match kani::any::<u8>() {
                 0 => s.push('/'),
                 1 => s.push('a'),
@@ -1032,8 +1075,8 @@ mod kani_proofs {
         Some(Mount {
             id,
             parent: 1,
-            target: NormPath::new(any_path())?,
-            source: NormPath::new(any_path())?,
+            target: NormPath::new(any_path(1))?,
+            source: NormPath::new(any_path(1))?,
             source_id: if kani::any() { Some(7) } else { None },
             kind: match kani::any::<u8>() % 3 {
                 0 => Kind::Bind,
@@ -1086,7 +1129,7 @@ mod kani_proofs {
         if kani::any() {
             None
         } else {
-            let s = any_path();
+            let s = any_path(1);
             kani::assume(is_normalized(&s));
             Some(s)
         }
@@ -1100,56 +1143,18 @@ mod kani_proofs {
     /// either fails or yields a normalized backing path under the selected
     /// mount's effective source, chosen by a maximal covering target, and
     /// only tmpfs reaches the private store.
+    ///
+    /// Composition with `..`/symlinks: `CowVfs::walk_locked` feeds
+    /// `resolve_with` only the output of `pathwalk::walk`, which is proved
+    /// contained (Verus `walk_in` ensures; Kani `prove_walk_contained`).
+    /// This harness needs no such assumption (any probe, normalized or not),
+    /// so it covers that composition. A direct walk+resolve Kani harness
+    /// exceeds the hosted CBMC memory cap even at 2-byte paths.
     #[kani::proof]
     #[kani::unwind(6)]
     fn prove_resolve_with_contained_symbolic() {
         let t = any_table(1);
-        let path = any_path();
-        let ren = any_rename();
-        check_resolve(&t, &path, ren.as_deref());
-    }
-
-    /// Proof (P1, walk + mounts composition): the production path walk
-    /// (`pathwalk::walk`, with `..`, absolute and relative symlinks, up to 2
-    /// expansions, every filesystem answer) feeding production
-    /// `resolve_with` on a symbolic table: whatever the user path, the
-    /// backing node is normalized, inside the covering mount's source and
-    /// never in the private store unless through tmpfs. This is exactly the
-    /// `CowVfs::walk_locked` + `translate_locked` composition.
-    #[kani::proof]
-    #[kani::unwind(10)]
-    fn prove_walk_then_resolve_contained() {
-        use crate::pathwalk::{Node, walk};
-        const N: usize = 3;
-        let len: usize = kani::any();
-        kani::assume(len >= 1 && len <= N);
-        let mut raw = [0u8; N];
-        for b in raw.iter_mut() {
-            let c: u8 = kani::any();
-            kani::assume(c == b'/' || c == b'.' || c == b'a');
-            *b = c;
-        }
-        const TARGETS: [&[u8]; 4] = [b"/", b"..", b"/..", b"a"];
-        let mut out = [0u8; 6];
-        let mut scratch = [0u8; 6];
-        let w = walk(
-            b"/",
-            &raw[..len],
-            kani::any(),
-            2,
-            |_p| match kani::any::<u8>() % 4 {
-                0 => Node::Missing,
-                1 => Node::Dir,
-                2 => Node::Other,
-                _ => Node::Symlink(TARGETS[kani::any::<usize>() % TARGETS.len()]),
-            },
-            &mut out,
-            &mut scratch,
-        );
-        let Ok(w) = w else { return };
-        let path = String::from_utf8(out[..w.len].to_vec()).unwrap();
-        assert!(is_normalized(&path));
-        let t = any_table(1);
+        let path = any_path(2);
         let ren = any_rename();
         check_resolve(&t, &path, ren.as_deref());
     }

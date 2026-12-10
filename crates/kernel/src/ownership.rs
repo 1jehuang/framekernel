@@ -31,6 +31,49 @@ pub fn inherit_fd_table<T>(
     }
 }
 
+/// Syscall numbers of the kill family (Linux x86_64).
+pub const SYS_KILL: u64 = 62;
+pub const SYS_TKILL: u64 = 200;
+pub const SYS_TGKILL: u64 = 234;
+
+/// Core of `linux_abi::signal_target`: whether a `kill`/`tkill`/`tgkill`
+/// (args `a1..a3`) is delivered by the caller's own self-signal path, and to
+/// which thread. `own_thread(tid)` is "tid is a thread of the calling
+/// process". `None` means the call does not target the caller: delivery to
+/// any other process goes only through `tasks::kill_other`, which is gated
+/// by [`may_reach`] (`prove_self_signal_only_reaches_own_threads`).
+pub fn self_signal_target(
+    nr: u64,
+    (a1, a2, a3): (u64, u64, u64),
+    (pid, vpid, active_tid): (i64, i64, u64),
+    own_thread: impl FnOnce(u64) -> bool,
+) -> Option<(u64, Option<u64>)> {
+    let (sig, tid) = match nr {
+        SYS_KILL => {
+            let target = a1 as i64 as i32;
+            if !(target == 0 || target as i64 == pid || target as i64 == vpid) {
+                return None;
+            }
+            (a2, None)
+        }
+        SYS_TKILL => (a2, Some(a1)),
+        _ => {
+            let tgid = a1 as i64 as i32 as i64;
+            if tgid != pid && tgid != vpid {
+                return None;
+            }
+            (a3, Some(a2))
+        }
+    };
+    if !(1..=64).contains(&sig) {
+        return None;
+    }
+    if !own_thread(tid.unwrap_or(active_tid)) {
+        return None;
+    }
+    Some((sig, tid))
+}
+
 use crate::quota::{ObjLedger, QuotaErr};
 
 use alloc::vec::Vec;
@@ -288,6 +331,32 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    /// Proof (P1.3, kill/tkill/tgkill/rt_sigqueueinfo-to-self routing): for
+    /// every syscall argument triple, caller identity and thread set, the
+    /// production self-delivery decision only ever names the caller's own
+    /// process (pid 0, its global pid or its namespace pid) and one of its
+    /// own threads, with a real signal 1..=64. Every other target falls to
+    /// `kill_other`, whose only admission is `may_reach`
+    /// (`prove_kill_reach_same_tenant_or_child`).
+    #[kani::proof]
+    fn prove_self_signal_only_reaches_own_threads() {
+        let nr: u64 = kani::any();
+        let args: (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
+        let (pid, vpid, active): (i64, i64, u64) = (kani::any(), kani::any(), kani::any());
+        let other_thread: u64 = kani::any();
+        let own = |t: u64| t == active || t == other_thread;
+        if let Some((sig, tid)) = self_signal_target(nr, args, (pid, vpid, active), own) {
+            assert!((1..=64).contains(&sig));
+            assert!(own(tid.unwrap_or(active)));
+            let tgt = args.0 as i64 as i32 as i64;
+            match nr {
+                SYS_KILL => assert!(tid.is_none() && (tgt == 0 || tgt == pid || tgt == vpid)),
+                SYS_TKILL => assert!(tid == Some(args.0) && sig == args.1),
+                _ => assert!(tid == Some(args.1) && sig == args.2 && (tgt == pid || tgt == vpid)),
+            }
+        }
+    }
 
     /// Proof: a process in a tenant namespace (`ns != 0`) reaches a process
     /// in a different namespace only if that process is its own child; in

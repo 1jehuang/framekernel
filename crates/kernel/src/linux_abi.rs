@@ -9156,28 +9156,12 @@ fn queue_self_signal(proc: &mut ProcessContext, args: &SyscallArgs) -> i64 {
 /// for thread-directed calls, the target tid. `None` when it targets another
 /// process, a foreign thread, or is signal 0 (existence probe).
 fn signal_target(proc: &ProcessContext, args: &SyscallArgs) -> Option<(u64, Option<u64>)> {
-    let (sig, tid) = match args.nr {
-        SYS_KILL => {
-            let target = args.a1 as i64 as i32;
-            if !(target == 0 || target as i64 == proc.pid || target as i64 == proc.vpid) {
-                return None;
-            }
-            (args.a2, None)
-        }
-        SYS_TKILL => (args.a2, Some(args.a1)),
-        _ => {
-            let tgid = args.a1 as i64 as i32 as i64;
-            if tgid != proc.pid && tgid != proc.vpid {
-                return None;
-            }
-            (args.a3, Some(args.a2))
-        }
-    };
-    if !(1..=64).contains(&sig) {
-        return None;
-    }
-    proc.thread_blocked(tid.unwrap_or(proc.active_tid))?;
-    Some((sig, tid))
+    crate::ownership::self_signal_target(
+        args.nr,
+        (args.a1, args.a2, args.a3),
+        (proc.pid, proc.vpid, proc.active_tid),
+        |t| proc.thread_blocked(t).is_some(),
+    )
 }
 
 impl ProcessContext {

@@ -84,6 +84,25 @@ pub(super) struct Listener {
 struct Entry {
     owner: alloc::sync::Weak<UnixMeta>,
     dgram: alloc::sync::Weak<Inbox>,
+    /// Namespace (tenant) of the socket that registered the name.
+    ns: u64,
+}
+
+/// The registered entry under `key` visible to a caller in namespace `ns`.
+///
+/// P1.3: a thawed tree's VFS is a fork of the frozen one, so it can hold a
+/// path-socket inode naming a listener that is still alive in the source
+/// namespace. Only a same-namespace registration answers; anything else is
+/// "nobody listens" (ECONNREFUSED), like a stale inode. So `connect`,
+/// `sendto` and therefore SCM_RIGHTS never cross tenants
+/// (`prove_names_only_reach_same_ns`).
+fn entry_for<'a>(names: &'a BTreeMap<Vec<u8>, Entry>, key: &[u8], ns: u64) -> Option<&'a Entry> {
+    visible_to(names.get(key), ns)
+}
+
+/// The namespace gate of [`entry_for`].
+fn visible_to(e: Option<&Entry>, ns: u64) -> Option<&Entry> {
+    e.filter(|e| e.ns == ns)
 }
 
 /// What `connect`/`sendto` found under a name.
@@ -272,6 +291,7 @@ impl ProcessContext {
         let entry = Entry {
             owner: Arc::downgrade(m),
             dgram: Arc::downgrade(&sock.inbox),
+            ns: self.task.ns,
         };
         names.insert(key.clone(), entry);
         *cur = Some(name);
@@ -430,8 +450,7 @@ impl ProcessContext {
         };
         let (owner, dgram) = {
             let names = NAMES.lock();
-            match names
-                .get(&key)
+            match entry_for(&names, &key, self.task.ns)
                 .and_then(|e| Some((e.owner.upgrade()?, e.dgram.clone())))
             {
                 Some(found) => found,
@@ -645,6 +664,27 @@ mod tests {
         assert_ne!(abstract_key(0, b"\0\x01"), abstract_key(1, b"\0"));
         assert_ne!(abstract_key(0, b"\0a")[0], inode_key(0)[0]);
     }
+
+    /// P1.3: a path-socket inode inherited by a thawed tree (forked VFS)
+    /// names a listener of the source namespace; it must look unbound
+    /// there, while the owning namespace still connects.
+    #[test]
+    fn path_socket_names_do_not_cross_namespaces() {
+        use super::{BTreeMap, Entry, entry_for};
+        let mut names = BTreeMap::new();
+        let e = |ns| Entry {
+            owner: alloc::sync::Weak::new(),
+            dgram: alloc::sync::Weak::new(),
+            ns,
+        };
+        names.insert(inode_key(5), e(0));
+        names.insert(abstract_key(3, b"\0x"), e(3));
+        assert!(entry_for(&names, &inode_key(5), 0).is_some());
+        assert!(entry_for(&names, &inode_key(5), 3).is_none());
+        assert!(entry_for(&names, &abstract_key(3, b"\0x"), 3).is_some());
+        assert!(entry_for(&names, &abstract_key(3, b"\0x"), 0).is_none());
+        assert!(entry_for(&names, &inode_key(6), 0).is_none());
+    }
 }
 
 /// P1.3: abstract AF_UNIX names are not addressable across namespaces.
@@ -652,6 +692,32 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::{abstract_key, inode_key};
+
+    /// Proof (P1.3, SCM_RIGHTS reach): every `connect`/`sendto` peer comes
+    /// from production [`super::entry_for`], whose gate is
+    /// [`super::visible_to`]: for any registered entry (any owner namespace)
+    /// or none, and any caller namespace, an entry is returned exactly when
+    /// it was registered in the caller's namespace. So no AF_UNIX link, and no SCM_RIGHTS
+    /// descriptor riding on it, ever joins two tenants.
+    #[kani::proof]
+    fn prove_names_only_reach_same_ns() {
+        use super::{Entry, visible_to};
+        let found: Option<Entry> = if kani::any() {
+            Some(Entry {
+                owner: alloc::sync::Weak::new(),
+                dgram: alloc::sync::Weak::new(),
+                ns: kani::any(),
+            })
+        } else {
+            None
+        };
+        let me: u64 = kani::any();
+        let owner_ns = found.as_ref().map(|e| e.ns);
+        match visible_to(found.as_ref(), me) {
+            Some(e) => assert!(e.ns == me && owner_ns == Some(me)),
+            None => assert!(owner_ns != Some(me)),
+        }
+    }
 
     /// Proof: [`abstract_key`] (the production registry key used by bind,
     /// autobind, connect and sendto) is injective in `(ns, name)`, so two
