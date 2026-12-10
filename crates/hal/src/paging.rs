@@ -46,7 +46,7 @@ pub const fn cow_mark_entry(e: u64) -> u64 {
     } else {
         0
     };
-    let generation = e & COW_GEN_MASK; // MUTANT
+    let generation = (e & COW_GEN_MASK).wrapping_add(COW_GEN_ONE) & COW_GEN_MASK;
     (e & !(FLAG_WRITABLE | COW_SOFT)) | FLAG_COW | w | generation
 }
 
