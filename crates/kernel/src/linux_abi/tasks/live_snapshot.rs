@@ -18,7 +18,7 @@ use super::*;
 
 mod image_io;
 mod pipe_generation;
-pub(in crate::linux_abi) use image_io::{MAX_IMAGE, export, import};
+pub(in crate::linux_abi) use image_io::{export, import, MAX_IMAGE};
 
 const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
@@ -156,7 +156,9 @@ pub(super) struct Store {
 }
 struct Table {
     retired: bool,
-    entries: BTreeMap<u64, LiveSnapshot>,
+    /// Boxed: by-value snapshots made B-tree inserts ~30 KiB of debug
+    /// frames on the syscall slice (scripts/check-stack-frames.py).
+    entries: BTreeMap<u64, Box<LiveSnapshot>>,
     scope: crate::snap_scope::SnapScope,
 }
 mod namespace;
@@ -464,7 +466,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
     regs.rax = 0;
     snaps.entries.insert(
         id,
-        LiveSnapshot {
+        Box::new(LiveSnapshot {
             proc: tmpl,
             regs,
             pml4,
@@ -476,7 +478,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
             members,
             zombies: tree_zombies,
             file_shm,
-        },
+        }),
     );
     store
         .freeze_ns
@@ -772,7 +774,7 @@ mod thaw_tests {
             let (id, epoch) = table.allocate().unwrap();
             table.entries.insert(
                 id,
-                LiveSnapshot {
+                Box::new(LiveSnapshot {
                     proc,
                     vfs,
                     owner,
@@ -784,7 +786,7 @@ mod thaw_tests {
                     members: Vec::new(),
                     zombies: Vec::new(),
                     file_shm: Vec::new(),
-                },
+                }),
             );
             id
         }

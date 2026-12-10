@@ -18,7 +18,7 @@
 
 use super::*;
 use crate::snapshot_image::{
-    PROT_NONE, PROT_RO, PROT_RW, PROT_RX, PageBody, ProcImage, SnapImage, VmaPainter,
+    PageBody, ProcImage, SnapImage, VmaPainter, PROT_NONE, PROT_RO, PROT_RW, PROT_RX,
 };
 use crate::snapshot_seal::{self, SealError, SealKey};
 use hal::privilege;
@@ -55,7 +55,11 @@ const REG_WORDS: usize = 21;
 const REG_WORDS_V2: usize = 20;
 
 const fn reg_words(v2: bool) -> usize {
-    if v2 { REG_WORDS_V2 } else { REG_WORDS }
+    if v2 {
+        REG_WORDS_V2
+    } else {
+        REG_WORDS
+    }
 }
 const STATE_WORDS: usize = ip::STATE_WORDS;
 
@@ -1199,7 +1203,24 @@ fn zombies_from_blob(b: &[u8], nprocs: usize) -> Option<Vec<(usize, i64, i32)>> 
     r.done().then_some(out)
 }
 
-type PageMap = BTreeMap<u64, [u8; crate::snapshot_image::PAGE]>;
+/// Boxed: by-value 4 KiB pages made every B-tree node split a ~50 KiB
+/// debug chain on the 100 KiB syscall slice (scripts/check-stack-frames.py).
+type PageMap = BTreeMap<u64, Box<[u8; crate::snapshot_image::PAGE]>>;
+
+/// A zeroed heap page, built without a 4 KiB stack temporary.
+fn heap_page() -> Box<[u8; crate::snapshot_image::PAGE]> {
+    alloc::vec![0u8; crate::snapshot_image::PAGE]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("vec has PAGE bytes"))
+}
+
+/// Heap copy of `src` (no stack temporary).
+fn heap_copy(src: &[u8; crate::snapshot_image::PAGE]) -> Box<[u8; crate::snapshot_image::PAGE]> {
+    let mut b = heap_page();
+    b.copy_from_slice(src);
+    b
+}
 /// Pages still equal to their file: vaddr -> (path, file, offset).
 type FileMap = BTreeMap<u64, (Arc<str>, FileRef, u64)>;
 
@@ -1239,11 +1260,11 @@ fn export_space(
             resident.push((va, f));
         }
     });
-    let mut buf = [0u8; crate::snapshot_image::PAGE];
+    let mut buf = heap_page();
     let mut result = walked.map_err(|_| -EINVAL);
     let mut pages = PageMap::new();
     let mut files = FileMap::new();
-    let mut fbuf = [0u8; crate::snapshot_image::PAGE];
+    let mut fbuf = heap_page();
     if result.is_ok() {
         for &(va, f) in &resident {
             paint.paint(va, va + PAGE_SIZE, prot_of(f));
@@ -1251,7 +1272,7 @@ fn export_space(
                 // PROT_NONE leaf: usercopy faults by design; read its frame.
                 paging::read_prot_none_page(va, &mut buf).map_err(|_| -EFAULT)
             } else {
-                uaccess::copy_from_user(va, &mut buf)
+                uaccess::copy_from_user(va, &mut buf[..])
             };
             if let Err(e) = read {
                 result = Err(e);
@@ -1264,7 +1285,7 @@ fn export_space(
                     continue;
                 }
             }
-            pages.insert(va, buf);
+            pages.insert(va, heap_copy(&buf));
         }
     }
     paging::switch_pml4(active);
@@ -1290,7 +1311,7 @@ fn export_space(
                     }
                     None => {
                         file_page(data, v.file_off + (va - v.start), &mut buf);
-                        pages.insert(va, buf);
+                        pages.insert(va, heap_copy(&buf));
                     }
                 }
             }
@@ -1808,8 +1829,8 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
         &mut over_quota,
     )
     .ok_or(if over_quota { -28 } else { -EINVAL })?; // ENOSPC: as a write
-    // Quotas: each address space within the importer's limit, all pages
-    // within half the free frames.
+                                                     // Quotas: each address space within the importer's limit, all pages
+                                                     // within half the free frames.
     let mut need = 0u64;
     for pi in &img.procs {
         let mapped: u64 = pi.vmas.iter().map(|v| v.end - v.start).sum();
@@ -1967,20 +1988,31 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             }
         }
     }
-    let mut it = tmpls.into_iter().zip(regs).zip(spaces);
-    let ((root, root_regs), root_pml4) = it.next().expect("n >= 1");
-    let members = it
-        .zip(img.procs.iter().skip(1))
-        .map(|(((proc, regs), pml4), pi)| Member {
+    // Plain loop, not nested `zip` adapters: each adapter layer moved a
+    // by-value `ProcessContext` through its own multi-KiB debug frame on the
+    // syscall slice (scripts/check-stack-frames.py).
+    let (mut tmpls, mut regs, mut spaces) =
+        (tmpls.into_iter(), regs.into_iter(), spaces.into_iter());
+    let (Some(root), Some(root_regs), Some(root_pml4)) = (tmpls.next(), regs.next(), spaces.next())
+    else {
+        unreachable!("n >= 1")
+    };
+    let mut members = Vec::with_capacity(n.saturating_sub(1));
+    for pi in img.procs.iter().skip(1) {
+        let (Some(proc), Some(regs), Some(pml4)) = (tmpls.next(), regs.next(), spaces.next())
+        else {
+            break;
+        };
+        members.push(Member {
             proc,
             regs,
             pml4,
             parent: pi.parent.expect("decode: non-root has a parent") as usize,
-        })
-        .collect();
+        });
+    }
     snaps.entries.insert(
         id,
-        LiveSnapshot {
+        Box::new(LiveSnapshot {
             proc: root,
             regs: root_regs,
             pml4: root_pml4,
@@ -1992,7 +2024,7 @@ fn import_inner(sealed: &[u8]) -> Result<u64, i64> {
             members,
             zombies,
             file_shm,
-        },
+        }),
     );
     drop(held);
     Ok(id)
@@ -2325,9 +2357,9 @@ mod tests {
         let mut bad = grouped.clone();
         bad[b.len() + 8..].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(apply_state(&mut q, &bad, 10_000).is_none()); // BOOTTIME beyond timespec
-        // The source's BOOTTIME (frozen 1_000 with boot_lag -500 = 1_500)
-        // carries over: a younger host (clock 4) resumes BOOTTIME at 1_500,
-        // not at MONOTONIC (995) or the host clock.
+                                                              // The source's BOOTTIME (frozen 1_000 with boot_lag -500 = 1_500)
+                                                              // carries over: a younger host (clock 4) resumes BOOTTIME at 1_500,
+                                                              // not at MONOTONIC (995) or the host clock.
         p.boot_lag = 500u64.wrapping_neg();
         let booted = state_blob(&p, 1_000);
         assert!(apply_state(&mut q, &booted, 4).is_some());
