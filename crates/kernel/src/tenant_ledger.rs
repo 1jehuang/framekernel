@@ -540,10 +540,10 @@ mod kani_tenant_ledger {
     }
 
     #[kani::proof]
-    #[kani::unwind(4)]
+    // The ledger's 64-row array initialization is a loop: cover it.
+    #[kani::unwind(65)]
     fn prove_destroy_zeroes_only_that_tenant() {
-        // `new` is loop-free (`with_max` walks all 64 rows, beyond the
-        // unwind bound); the history's `set_max` steps cover arbitrary limits.
+        // `set_max` steps in the history cover arbitrary limits.
         let l = TenantLedger::new();
         // Arbitrary history on tenants 1..=3.
         for _ in 0..3 {
