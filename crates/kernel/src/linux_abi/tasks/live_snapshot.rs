@@ -758,6 +758,13 @@ pub(in crate::linux_abi) fn drop_snapshot(id: u64, caller: i64) -> i64 {
     if paging::destroy_user_pml4(snap.pml4).is_err() {
         r = -EBUSY;
     }
+    // Its frozen layer may now be the caller's alone: fold it back so files
+    // deleted since the freeze are freed (else every freeze/drop cycle
+    // left its layer, and the pages it pinned, behind).
+    drop(snap);
+    if let Some(cur) = cur_proc().lock().as_ref() {
+        cur.vfs.compact();
+    }
     r
 }
 

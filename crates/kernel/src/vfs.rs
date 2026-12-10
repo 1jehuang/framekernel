@@ -943,6 +943,10 @@ impl CowVfs {
     pub fn reset_diff_baseline(&mut self) -> VfsSnapshot {
         self.inner.lock().reset_diff_baseline()
     }
+    /// See [`VfsState::compact`].
+    pub fn compact(&self) -> usize {
+        self.inner.lock().compact()
+    }
     pub fn format_proc_vfs_diff(&self) -> String {
         self.inner.lock().format_proc_vfs_diff()
     }
@@ -1566,6 +1570,40 @@ impl VfsState {
             charges: self.charges.clone(),
             delta_bytes: self.delta_bytes,
         }
+    }
+
+    /// Fold frozen layers nothing else references back into the overlay
+    /// (newest first, stopping at the first shared one), so a dropped
+    /// snapshot's layer stops pinning files the namespace has since deleted
+    /// or overwritten. The merged view, charges and inode numbers are
+    /// unchanged: overlay entries win over the folded layer's, and a
+    /// whiteout is kept only while an older layer still has its path.
+    /// O(folded entries). Returns layers folded.
+    pub fn compact(&mut self) -> usize {
+        let mut folded = 0;
+        while let Some(layer) = self.base.take() {
+            let layer = match Arc::try_unwrap(layer) {
+                Ok(l) => l,
+                Err(shared) => {
+                    self.base = Some(shared);
+                    break;
+                }
+            };
+            let VfsLayer {
+                parent,
+                mut entries,
+                index: _,
+            } = layer;
+            entries.append(&mut self.overlay);
+            self.base = parent;
+            let below = self.base.as_deref();
+            entries.retain(|k, e| {
+                !matches!(e, OverlayEntry::Whiteout) || Self::lookup_in_layer(below, k).is_some()
+            });
+            self.overlay = entries;
+            folded += 1;
+        }
+        folded
     }
 
     /// Fork an independent CoW sandbox from the current state in O(1) (zero file copying).
@@ -3059,6 +3097,83 @@ mod index_refine;
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Freeze/drop cycles with `compact` after each drop: the merged view
+    /// and delta charges equal an uncompacted twin's at every step, and a
+    /// file deleted after a freeze is freed once that snapshot is dropped.
+    #[test]
+    fn compact_after_drop_preserves_view_and_frees_deleted_files() {
+        const N: [&str; 4] = ["/tmp/a", "/tmp/b", "/tmp/c", "/tmp/d"];
+        for seed in 1..=100u64 {
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut rnd = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            let (mut v, mut w) = (VfsState::new(1 << 20), VfsState::new(1 << 20));
+            let mut snaps: Vec<(VfsSnapshot, VfsSnapshot)> = Vec::new();
+            for step in 0..200 {
+                let a = N[rnd(4) as usize];
+                let b = N[rnd(4) as usize];
+                match rnd(7) {
+                    0 | 1 => {
+                        let d = alloc::vec![step as u8; rnd(40) as usize];
+                        assert_eq!(
+                            v.write_file("/", a, &d).is_ok(),
+                            w.write_file("/", a, &d).is_ok()
+                        );
+                    }
+                    2 => assert_eq!(v.unlink("/", a).is_ok(), w.unlink("/", a).is_ok()),
+                    3 => assert_eq!(
+                        v.rename("/", a, b, false).is_ok(),
+                        w.rename("/", a, b, false).is_ok()
+                    ),
+                    4 => snaps.push((v.snapshot(), w.snapshot())),
+                    5 if !snaps.is_empty() => {
+                        let i = rnd(snaps.len() as u64) as usize;
+                        snaps.remove(i);
+                        v.compact();
+                    }
+                    6 if !snaps.is_empty() => {
+                        let i = rnd(snaps.len() as u64) as usize;
+                        v.rollback(&snaps[i].0);
+                        w.rollback(&snaps[i].1);
+                    }
+                    _ => {}
+                }
+                for n in N {
+                    let (rv, rw) = (v.read_file("/", n).ok(), w.read_file("/", n).ok());
+                    assert_eq!(
+                        rv.as_deref().map(|f| f.to_vec()),
+                        rw.as_deref().map(|f| f.to_vec()),
+                        "seed {seed} step {step} {n}"
+                    );
+                }
+                assert_eq!(v.list_dir("/", "/tmp").ok(), w.list_dir("/", "/tmp").ok());
+                assert_eq!(v.delta_bytes, w.delta_bytes, "seed {seed} step {step}");
+            }
+        }
+        // The leak this fixes: freeze, delete, drop the snapshot.
+        let mut v = VfsState::new(1 << 20);
+        v.write_file("/", "/tmp/x", &[7; 100]).unwrap();
+        let data = v.read_file("/", "/tmp/x").unwrap();
+        let snap = v.snapshot();
+        v.unlink("/", "/tmp/x").unwrap();
+        drop(snap);
+        assert!(Arc::strong_count(&data) > 1, "the frozen layer pins it");
+        assert_eq!(v.compact(), 1);
+        assert_eq!(
+            Arc::strong_count(&data),
+            1,
+            "dropped layer still pins the file"
+        );
+        assert!(v.read_file("/", "/tmp/x").is_err());
+        assert!(!v.overlay.contains_key("/tmp/x"), "needless whiteout kept");
+    }
+
     #[test]
     fn failed_writeback_does_not_seal_overlay() {
         let mut v = CowVfs::new(4096);

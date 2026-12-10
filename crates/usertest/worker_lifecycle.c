@@ -47,6 +47,14 @@ static char *const ENV[] = {"PATH=/bin",
                             "GIT_COMMITTER_EMAIL=rk@example.invalid",
                             "GIT_AUTHOR_DATE=1700000000 +0000",
                             "GIT_COMMITTER_DATE=1700000000 +0000",
+                            /* No detached auto gc/maintenance: those orphans
+                             * reparent to this init and would race the
+                             * zero-zombie check (correct Linux behavior). */
+                            "GIT_CONFIG_COUNT=2",
+                            "GIT_CONFIG_KEY_0=gc.auto",
+                            "GIT_CONFIG_VALUE_0=0",
+                            "GIT_CONFIG_KEY_1=maintenance.auto",
+                            "GIT_CONFIG_VALUE_1=false",
                             NULL};
 
 /* Run `bash -c script` in /workspace/proj, capture stdout into out. */
@@ -240,8 +248,7 @@ int main(void) {
     round_trip(ctl, r);
     unsigned long stats[4];
     CHECK(ioctl(ctl, RK_STATS, stats) == 0);
-    /* Strays: zombies reparented here after the clones reaped them (known
-     * bug: reaping inside a thawed pid namespace). Reap and count them. */
+    /* Strays: orphans reparented to this init. Must be zero. */
     int strays = 0, st;
     while (waitpid(-1, &st, WNOHANG) > 0)
       strays++;
