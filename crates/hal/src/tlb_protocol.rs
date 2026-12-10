@@ -8,18 +8,9 @@ use super::sync::{AtomicBool, AtomicU64, Ordering};
 /// (PCID-tagged entries outlive a CR3 switch away). `0` = free slot.
 pub const ROOT_SLOTS: usize = 4;
 
-/// Initiator-side platform hooks. Production: [`X86`]. Kani: a CPU/TLB model.
-pub trait Initiator {
-    fn cpus(&self) -> usize;
-    fn self_index(&self) -> usize;
-    fn is_target(&self, cpu: usize) -> bool;
-    fn local_flush(&mut self, va: u64);
-    fn publish(&mut self, generation: u64);
-    fn send_ipi(&mut self, cpu: usize);
-    fn acked(&self, cpu: usize) -> u64;
-    /// Spin hint while waiting (lets other CPUs run in the model).
-    fn relax(&mut self);
-}
+/// Initiator-side platform hooks (Verus-specified in [`crate::tlb_ack`]).
+/// Production: [`X86`]. Kani: a CPU/TLB model.
+pub use crate::tlb_ack::Initiator;
 
 /// Responder-side platform hooks (runs in the IPI handler).
 pub trait Responder {
@@ -28,57 +19,10 @@ pub trait Responder {
     fn ack(&mut self, cpu: usize, generation: u64);
 }
 
-pub(crate) fn all_acked<A: Initiator>(a: &A, me: usize, g: u64) -> bool {
-    let mut c = 0;
-    while c < a.cpus() {
-        // Verus (`crate::tlb_ack`): with `after_publish` acks, no CPU blocking
-        // `g` means every target flushed after `g` was published, any CPU count.
-        if crate::tlb_ack::blocks(c, me, a.is_target(c), a.acked(c), g) {
-            return false;
-        }
-        c += 1;
-    }
-    true
-}
-
-/// Invalidate `va` on every CPU. `generation` is the initiator-serialized request
-/// counter (the caller holds the shootdown lock). Returns `true` iff every
-/// other target CPU flushed after the PTE change.
-pub fn shootdown<A: Initiator>(generation: &mut u64, a: &mut A, va: u64, spins: u32) -> bool {
-    a.local_flush(va);
-    let me = a.self_index();
-    let mut any = false;
-    let mut c = 0;
-    while c < a.cpus() {
-        any |= c != me && a.is_target(c);
-        c += 1;
-    }
-    if !any {
-        return true;
-    }
-    let Some(g) = crate::tlb_ack::next_generation(*generation) else {
-        // No fresh generation means no remote flush can be certified.
-        return false;
-    };
-    *generation = g;
-    a.publish(g);
-    let mut c = 0;
-    while c < a.cpus() {
-        if c != me && a.is_target(c) {
-            a.send_ipi(c);
-        }
-        c += 1;
-    }
-    let mut i = 0;
-    while i < spins {
-        if all_acked(a, me, g) {
-            return true;
-        }
-        a.relax();
-        i += 1;
-    }
-    all_acked(a, me, g)
-}
+/// Invalidate `va` on every CPU: the Verus-proved [`crate::tlb_ack::shootdown`]
+/// (returns `true` only after every other target acknowledged a generation
+/// published after the local flush).
+pub use crate::tlb_ack::shootdown;
 
 /// Hooks for a CPU waiting to become the (single) shootdown initiator.
 pub trait Waiter {

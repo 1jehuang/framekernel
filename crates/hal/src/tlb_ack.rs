@@ -62,6 +62,184 @@ pub fn after_publish(read_before_flush: u64) -> u64 {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// What the initiator did, in order (its own actions only).
+pub enum Ev { Flush(u64), Publish(u64), Ipi(usize) }
+} // verus!
+
+/// Initiator-side platform hooks. Production: `tlb::X86`. Kani, Loom and
+/// Shuttle: CPU/TLB models. Specs: the initiator's own actions append to a
+/// ghost log; `acked(c)` returns a value `ACK[c]` held at some instant after
+/// every logged action (`read_ok(c, v, t)`, `t` = log length at the read).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub trait Initiator {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+        uninterp spec fn log(&self) -> Seq<Ev>;
+        uninterp spec fn n(&self) -> nat;
+        uninterp spec fn me(&self) -> nat;
+        uninterp spec fn tgt(&self) -> spec_fn(int) -> bool;
+        uninterp spec fn read_ok(c: int, v: u64, t: nat) -> bool;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r as nat == self.n()))]
+    fn cpus(&self) -> usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r as nat == self.me()))]
+    fn self_index(&self) -> usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (self.tgt())(cpu as int)))]
+    fn is_target(&self, cpu: usize) -> bool;
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(self).log() == old(self).log().push(Ev::Flush(va)),
+        final(self).n() == old(self).n(), final(self).me() == old(self).me(),
+        final(self).tgt() == old(self).tgt(),
+    ))]
+    fn local_flush(&mut self, va: u64);
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(self).log() == old(self).log().push(Ev::Publish(generation)),
+        final(self).n() == old(self).n(), final(self).me() == old(self).me(),
+        final(self).tgt() == old(self).tgt(),
+    ))]
+    fn publish(&mut self, generation: u64);
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(self).log() == old(self).log().push(Ev::Ipi(cpu)),
+        final(self).n() == old(self).n(), final(self).me() == old(self).me(),
+        final(self).tgt() == old(self).tgt(),
+    ))]
+    fn send_ipi(&mut self, cpu: usize);
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures Self::read_ok(cpu as int, r, self.log().len())))]
+    fn acked(&self, cpu: usize) -> u64;
+    /// Spin hint while waiting (lets other CPUs run in the model).
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(self).log() == old(self).log(),
+        final(self).n() == old(self).n(), final(self).me() == old(self).me(),
+        final(self).tgt() == old(self).tgt(),
+    ))]
+    fn relax(&mut self);
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Every target other than `me` was seen with an ack `>= g` at log time `t`.
+pub open spec fn scanned<A: Initiator>(n: nat, me: nat, tgt: spec_fn(int) -> bool, g: u64, t: nat) -> bool {
+    forall|c: int| 0 <= c < n && c != me && #[trigger] tgt(c)
+        ==> exists|v: u64| v >= g && A::read_ok(c, v, t)
+}
+
+/// Some CPU other than `me` is a target.
+pub open spec fn remote(n: nat, me: nat, tgt: spec_fn(int) -> bool) -> bool {
+    exists|c: int| 0 <= c < n && c != me && #[trigger] tgt(c)
+}
+} // verus!
+
+/// No CPU [`blocks`] `g` (one read of each CPU's ack).
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires a.me() == me as nat,
+    ensures r ==> scanned::<A>(a.n(), a.me(), a.tgt(), g, a.log().len()),
+))]
+pub(crate) fn scan_acked<A: Initiator>(a: &A, me: usize, g: u64) -> bool {
+    let mut c = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        a.me() == me as nat,
+        forall|d: int| 0 <= d < c && d != me && #[trigger] (a.tgt())(d)
+            ==> exists|v: u64| v >= g && A::read_ok(d, v, a.log().len()),
+        decreases a.n() - c,
+    ))]
+    while c < a.cpus() {
+        // Verus (`lemma_trace_acked_implies_flushed`): with `after_publish`
+        // acks, no CPU blocking `g` means every target flushed after `g` was
+        // published, any CPU count.
+        let t = a.is_target(c);
+        let v = a.acked(c);
+        if blocks(c, me, t, v, g) {
+            return false;
+        }
+        c += 1;
+    }
+    true
+}
+
+/// Invalidate `va` on every CPU. `generation` is the initiator-serialized
+/// request counter (the caller holds the shootdown lock). Returns `true`
+/// only if no other CPU is a target, or the local flush, then the publish
+/// of the fresh generation `g = generation + 1`, came before reads that saw
+/// every other target's ack `>= g` (so, by `lemma_scan_implies_flushed`,
+/// each of them fully flushed after `g` was published).
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        final(a).n() == old(a).n(), final(a).me() == old(a).me(),
+        final(a).tgt() == old(a).tgt(),
+        final(a).log().len() > old(a).log().len(),
+        final(a).log()[old(a).log().len() as int] == Ev::Flush(va),
+        r ==> !remote(old(a).n(), old(a).me(), old(a).tgt()) || ({
+            let p = old(a).log().len() + 1;
+            &&& *old(generation) < u64::MAX
+            &&& *final(generation) == *old(generation) + 1
+            &&& final(a).log()[p as int] == Ev::Publish(*final(generation))
+            &&& scanned::<A>(old(a).n(), old(a).me(), old(a).tgt(), *final(generation), final(a).log().len())
+            &&& final(a).log().len() > p
+        }),
+))]
+pub fn shootdown<A: Initiator>(generation: &mut u64, a: &mut A, va: u64, spins: u32) -> bool {
+    a.local_flush(va);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost l0 = old(a).log().len(); }
+    let me = a.self_index();
+    let mut any = false;
+    let mut c = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        a.me() == me as nat, a.log() == old(a).log().push(Ev::Flush(va)),
+        a.n() == old(a).n(), a.tgt() == old(a).tgt(), a.me() == old(a).me(),
+        any == exists|d: int| 0 <= d < c && d != me && #[trigger] (a.tgt())(d),
+        decreases a.n() - c,
+    ))]
+    while c < a.cpus() {
+        let t = a.is_target(c);
+        any = any || (c != me && t);
+        c += 1;
+    }
+    if !any {
+        return true;
+    }
+    let Some(g) = next_generation(*generation) else {
+        // No fresh generation means no remote flush can be certified.
+        return false;
+    };
+    *generation = g;
+    a.publish(g);
+    let mut c = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        a.me() == me as nat, a.n() == old(a).n(), a.tgt() == old(a).tgt(),
+        a.me() == old(a).me(), *generation == g, g == *old(generation) + 1,
+        a.log().len() >= l0 + 2, l0 == old(a).log().len(),
+        a.log()[l0 as int] == Ev::Flush(va),
+        a.log()[(l0 + 1) as int] == Ev::Publish(g),
+        decreases a.n() - c,
+    ))]
+    while c < a.cpus() {
+        if c != me && a.is_target(c) {
+            a.send_ipi(c);
+        }
+        c += 1;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        a.me() == me as nat, a.n() == old(a).n(), a.tgt() == old(a).tgt(),
+        a.me() == old(a).me(), *generation == g, g == *old(generation) + 1,
+        a.log().len() >= l0 + 2, l0 == old(a).log().len(),
+        a.log()[l0 as int] == Ev::Flush(va),
+        a.log()[(l0 + 1) as int] == Ev::Publish(g),
+        decreases spins - i,
+    ))]
+    while i < spins {
+        if scan_acked(a, me, g) {
+            return true;
+        }
+        a.relax();
+        i += 1;
+    }
+    scan_acked(a, me, g)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
 
 /// Compose the actual issuer, responder stamp, and scan predicate. Even a
 /// delayed responder that completes after publication cannot certify this
