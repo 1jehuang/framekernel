@@ -2148,7 +2148,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         );
 
         // M24b-c / M26a: Boot REAL dynamically linked glibc ELF64 (/bin/rustc --version or /bin/dyn_hello)
-        if let Some(dyn_vfs) = dyn_vfs_opt {
+        if let Some(mut dyn_vfs) = dyn_vfs_opt {
             #[cfg(feature = "jcode-workload")]
             let mut dyn_vfs = dyn_vfs;
             #[cfg(feature = "jcode-workload")]
@@ -3103,6 +3103,21 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 assert_eq!(status, 0, "snap_xboot exited non-zero");
                 kprintln!("[rust-kernel] snap_xboot ok");
             } else if let Ok(dyn_elf) = dyn_vfs.read_file("/", "/bin/dyn_hello") {
+                if dyn_vfs.read_file("/", "/bin/tenant_hostile").is_ok() {
+                    // Two tenants in one boot: a thawed clone (own task, fs
+                    // and net namespaces) attacks its freezer; every attempt
+                    // must be denied with the Linux errno.
+                    let (_, status) = run_build_fixture(
+                        dyn_vfs.fork(),
+                        123,
+                        "/bin/tenant_hostile",
+                        &["/bin/tenant_hostile"],
+                    );
+                    if status != 0 {
+                        acceptance_fail("tenant_hostile", 0, status);
+                    }
+                    kprintln!("[rust-kernel] hostile two-tenant acceptance passed");
+                }
                 let dyn_pml4 = hal::paging::create_user_pml4().expect("M24b: create dyn PML4");
                 hal::paging::switch_pml4(dyn_pml4);
                 let dyn_loaded = elf::load_elf64_with_interp(&dyn_elf, &dyn_vfs, "/")
