@@ -51,6 +51,7 @@ jobs:
           python3 scripts/test-noinvpcid-log.py
           python3 scripts/test-nmi-receipt.py
           python3 scripts/test-smp4-ring3.py
+          python3 scripts/test-smt-receipt.py
           python3 scripts/test-memcg-pressure.py
           python3 scripts/check-memcg-pressure.py --require-post-reap --require-weights docs/evidence/memcg-peer-333e83f/events.txt
       - name: Worker mode, serial provenance, and required lifecycle receipts
