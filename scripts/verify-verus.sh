@@ -854,6 +854,7 @@ fi
 python3 scripts/verus_facts_lean.py --check || { echo "[verus] FAIL isolation-facts drift" >&2; fail=1; }
 python3 scripts/verify-pid-reach.py --mutants || { echo "[verus] FAIL verify-pid-reach.py" >&2; fail=1; }
 python3 scripts/verify-frame-release-sites.py --mutants || { echo "[verus] FAIL verify-frame-release-sites.py" >&2; fail=1; }
+python3 scripts/verify-fork-tree-steps.py --mutants || { echo "[verus] FAIL verify-fork-tree-steps.py" >&2; fail=1; }
 python3 scripts/verify-frame-alloc-sites.py --mutants || { echo "[verus] FAIL verify-frame-alloc-sites.py" >&2; fail=1; }
 python3 scripts/verify-dma-sites.py --mutants || { echo "[verus] FAIL verify-dma-sites.py" >&2; fail=1; }
 python3 scripts/verify-secret-flow.py --mutants || { echo "[verus] FAIL verify-secret-flow.py" >&2; fail=1; }

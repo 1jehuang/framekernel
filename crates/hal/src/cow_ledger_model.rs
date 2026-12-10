@@ -47,9 +47,11 @@
 //! Error paths free the partial child root through [`lemma_destroy`].
 //! Still open: `unshare_link`'s copy (`push_down`) and `drop_covered`.
 //!
-//! Trusted (not proved here): that `paging::fork_tree` performs exactly
-//! these steps, in this order, per entry (its loops are the walker's; the
-//! per-entry decisions are the production functions). Concurrency: the
+//! Call-site refinement (lint, not proof): `scripts/verify-fork-tree-steps.py`
+//! requires every page-table write in `paging::fork_tree` and `cow_fault`
+//! to be one of the steps above, behind the guards its lemma assumes.
+//! Trusted: that the loops visit the slots the walker does, and that each
+//! step's CAS and `cowref` RMW compose as the single step modelled. Concurrency: the
 //! `cowref` steps are single CAS (`cowref_step::lemma_history`), table
 //! writes happen under the root lock, and the failed-CAS retry paths of
 //! fork (share then put) leave the state unchanged.
