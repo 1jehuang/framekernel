@@ -7253,6 +7253,8 @@ pub(crate) mod prctl;
 mod proc_path_display;
 #[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod layout_tests;
 mod procself;
 mod shm_anon;
 pub(crate) mod shm_file;
