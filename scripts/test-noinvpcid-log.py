@@ -13,7 +13,8 @@ class PcidReceipt(unittest.TestCase):
         panic = b'[rust-kernel] PANIC: guest assertion failed\r\n'
         for enabled in (False, True):
             cap = CAP.replace(b'invpcid=0', b'invpcid=1') if enabled else CAP
-            for log in (panic + cap + RESULT, cap + panic + RESULT, cap + RESULT + panic):
+            for log in (panic + cap + RESULT, cap + panic + RESULT, cap + RESULT + panic,
+                        cap + RESULT + b"partial UART line" + panic):
                 with self.subTest(enabled=enabled, log=log):
                     self.assertFalse(passed(log, invpcid=enabled))
 
