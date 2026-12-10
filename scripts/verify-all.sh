@@ -48,6 +48,7 @@ GATES=(
   "verify-frame-alloc|light|python3 scripts/verify-frame-alloc-sites.py --mutants|memory"
   "verify-dma-sites|light|python3 scripts/verify-dma-sites.py --mutants|isolation"
   "verify-ring3-gate|light|python3 scripts/verify-ring3-gate.py|ring3"
+  "verify-uaccess-sites|light|python3 scripts/verify-uaccess-sites.py --selftest|usercopy"
   "verify-ap-trampoline|light|python3 scripts/verify-ap-trampoline.py --mutants|asm-unsafe"
   "verify-clone-resync|light|python3 scripts/verify-clone-resync.py --selftest|snapshot"
   "verify-snapshot-randomness|light|python3 scripts/verify-snapshot-randomness.py --selftest|snapshot"

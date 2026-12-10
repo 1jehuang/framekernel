@@ -20,6 +20,7 @@ run verify-frame-release python3 scripts/verify-frame-release-sites.py --mutants
 run verify-frame-alloc python3 scripts/verify-frame-alloc-sites.py --mutants
 run verify-dma-sites python3 scripts/verify-dma-sites.py --mutants
 run verify-ring3-gate python3 scripts/verify-ring3-gate.py
+run verify-uaccess-sites python3 scripts/verify-uaccess-sites.py
 run verify-ap-trampoline python3 scripts/verify-ap-trampoline.py --mutants
 [ -f scripts/verify-clone-resync.py ] && run verify-clone-resync python3 scripts/verify-clone-resync.py --selftest
 run verify-snapshot-randomness python3 scripts/verify-snapshot-randomness.py --selftest

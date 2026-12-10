@@ -1,0 +1,13 @@
+# Exported safe HAL functions (callable from the forbid(unsafe_code) kernel)
+# whose unsafe block forms a pointer from, or hands to asm, an integer
+# parameter. Each entry states why that integer can never be a user address.
+# `user:` entries take a user-address-named parameter and contain unsafe:
+# each must show the address is checked and never dereferenced by the kernel.
+# Checked by scripts/verify-uaccess-sites.py (new or stale entries fail).
+crates/hal/src/mm.rs::store_u64 offset is a bounds-checked (published_store_admitted) byte offset inside an owned PhysFrame; the pointer is phys::ptr(frame.addr + offset), the kernel direct map
+crates/hal/src/mm.rs::write_frame offset+len <= PAGE_SIZE inside a caller-owned PhysFrame admitted by frame_write_admitted; direct-map pointer
+crates/hal/src/mm.rs::write_page offset+len <= PAGE_SIZE inside the ShmOwner's own frame; direct-map pointer
+crates/hal/src/kstack.rs::run_on_boot_stack arg is passed in RDI to the boot continuation, never dereferenced; the stack pointer is a static BOOT_STACK
+crates/hal/src/trap.rs::ap_install_tss index is a bounds-checked (< MAX_CPUS) index into static AP_TSS/AP_GDT arrays; pointers are to those statics
+crates/hal/src/trap.rs::lapic_timer_selftest lapic_addr is the firmware-reported LAPIC MMIO base passed by boot code (MADT), not a syscall value
+user:crates/hal/src/syscall.rs::enter_user_mode entry_rip/user_rsp are only loaded into the iretq frame after privilege::checked_user_entry (canonical user range); the kernel never dereferences them
