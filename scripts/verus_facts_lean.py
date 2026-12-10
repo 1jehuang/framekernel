@@ -395,7 +395,7 @@ def generate_snapshot(kernel_dir, repo_root):
     L.append("/-- The composed single-session machine specializes the gate to matching epochs. -/")
     L.append("def liveThawDeny (owner caller : Nat) : Bool := !liveMayResolve owner caller 0 0")
     L.append("")
-    m = re.findall(r"child\.mono_lag = crate::clock::thaw_mono_lag\(([^;]*)\);", tb)
+    m = re.findall(r"child\.mono_lag\s*=\s*crate::clock::thaw_mono_lag\(([^;]*)\);", tb)
     if len(m) != 1:
         raise Fail("live_snapshot::thaw must set each clone's mono_lag by thaw_mono_lag exactly once")
     L.append("/-- `live_snapshot::thaw`: each clone's `mono_lag` (extracted call). -/")
@@ -428,6 +428,11 @@ def generate_snapshot(kernel_dir, repo_root):
     # rng.rs: reseed_on_fork / fork / FrozenRng::thaw / freeze
     rg = _strip_comments(k("rng.rs"))
     rb = _fn_body(rg, "reseed_on_fork")
+    # Ghost counter compiled only for test/kani builds (not in the kernel):
+    # drop exactly that block, and nothing else it could hide.
+    rb, ng = re.subn(r"#\[cfg\(any\(test, kani\)\)\]\s*\{\s*self\.fresh_words = self\.fresh_words\.saturating_add\(\d+\);\s*\}", "", rb)
+    if ng > 1:
+        raise Fail("rng::reseed_on_fork: more than one ghost fresh_words block")
     lines = ["(state, fork_epoch)"]
     seq = []
     for st in [x.strip() for x in rb.split(";") if x.strip()]:
@@ -447,7 +452,7 @@ def generate_snapshot(kernel_dir, repo_root):
     L.append("def reseedOnFork (state : St) (fork_epoch : UInt64) (e : St) : St × UInt64 :=\n  "
              + "\n  ".join(seq + ["(state, fork_epoch)"]))
     L.append("")
-    copy = r"let mut (\w) = (?:Self|SandboxRng) \{\s*state: self\.state,\s*fork_epoch: self\.fork_epoch,\s*\};\s*"
+    copy = r"let mut (\w) = (?:Self|SandboxRng) \{\s*state: self\.state,\s*fork_epoch: self\.fork_epoch,\s*(?:#\[cfg\(any\(test, kani\)\)\]\s*fresh_words: 0,\s*)?\};\s*"
     for fn, after, lean in (("fork", "pub fn fork(", "forkRng"), ("thaw", "pub fn thaw(&self) -> SandboxRng", "thawRng")):
         b = _fn_body(rg, fn, after=after)
         mm = re.fullmatch(copy + r"((?:\1\.reseed_on_fork\(\);\s*)*)\1", b)

@@ -76,7 +76,19 @@ def bodies(src):
 
 def hal_graph(hal_dir):
     fns = {}
+    # Only modules rustc compiles into the HAL (declared in lib.rs): Verus-only
+    # model files under src/ (e.g. frame_compose.rs, declared by no `mod`) define ghost `alloc`/`free`
+    # whose names would otherwise pollute the production call graph.
+    mods = set()
+    for q in glob.glob(os.path.join(hal_dir, "**", "*.rs"), recursive=True):
+        t = open(q).read()
+        mods |= set(re.findall(r"\bmod\s+(\w+)\s*;", t))
+        mods |= set(re.findall(r'#\[path\s*=\s*"(?:[^"]*/)?(\w+)\.rs"\]', t))
+    mods = mods or None
     for p in sorted(glob.glob(os.path.join(hal_dir, "*.rs"))):
+        stem = os.path.basename(p)[:-3]
+        if mods is not None and stem != "lib" and stem not in mods:
+            continue
         for name, body in bodies(open(p).read()):
             fns.setdefault(name, []).append(body)
     if not fns:

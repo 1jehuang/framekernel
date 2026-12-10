@@ -68,7 +68,7 @@ mutants=(
   'snapshot.rs|s/Requester::Tenant(t) => t.0 == owner.0 \&\& new_tenant.0 == owner.0,/Requester::Tenant(t) => new_tenant.0 == owner.0,/|may_thaw lets any tenant thaw'
   'snap_scope.rs|/^pub fn may_resolve/,/^}/s/owner == caller \&\& epoch == cur_epoch/epoch == cur_epoch/|owner check removed from session resolver'
   'snap_scope.rs|/^pub fn may_resolve/,/^}/s/owner == caller \&\& epoch == cur_epoch/owner == caller/|stale snapshot allowed after pid reuse'
-  'linux_abi/tasks/live_snapshot.rs|s/child.mono_lag = crate::clock::thaw_mono_lag(src.mono_lag, snap.frozen_mono_ns, thaw_now);/child.mono_lag = src.mono_lag;/|live thaw keeps the stale clock lag'
+  'linux_abi/tasks/live_snapshot.rs|s/^\( *\)crate::clock::thaw_mono_lag(src.mono_lag, snap.frozen_mono_ns, thaw_now);/\1src.mono_lag;/|live thaw keeps the stale clock lag'
 )
 # These are production wiring checks. Rejection must happen during extraction,
 # not as a side effect of a later Lean build failure.
