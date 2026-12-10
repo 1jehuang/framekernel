@@ -27,15 +27,29 @@ pub const MAX_EXTRA: u32 = u32::MAX - 1;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PAGE: u64 = 4096;
 
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Contract of [`share_step`] (named for `cow_ledger_model`).
+pub open spec fn share_post(cur: u32, r: Option<u32>) -> bool {
+    match r {
+        None => cur >= MAX_EXTRA,
+        Some(n) => cur < MAX_EXTRA && n == cur + 1,
+    }
+}
+/// Contract of [`put_step`] (named for `cow_ledger_model`).
+pub open spec fn put_post(cur: u32, r: Option<u32>) -> bool {
+    match r {
+        None => cur == 0,
+        Some(n) => cur > 0 && n == cur - 1,
+    }
+}
+}
+
 /// New count for a `share` CAS from `cur`, or `None` (refuse: copy eagerly).
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures
-        match r {
-            None => cur >= MAX_EXTRA,
-            Some(n) => cur < MAX_EXTRA && n == cur + 1,
-        },
+    ensures share_post(cur, r),
 ))]
 pub fn share_step(cur: u32) -> Option<u32> {
     if cur >= MAX_EXTRA {
@@ -50,14 +64,14 @@ pub fn share_step(cur: u32) -> Option<u32> {
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures
-        match r {
-            None => cur == 0,
-            Some(n) => cur > 0 && n == cur - 1,
-        },
+    ensures put_post(cur, r),
 ))]
 pub fn put_step(cur: u32) -> Option<u32> {
-    if cur == 0 { None } else { Some(cur - 1) }
+    if cur == 0 {
+        None
+    } else {
+        Some(cur - 1)
+    }
 }
 
 /// Table slot of frame `addr` for a table of `len` counts starting at `base`.

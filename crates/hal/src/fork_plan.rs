@@ -73,7 +73,7 @@ pub const USER_SLOTS: usize = 2;
 #[cfg(verus_keep_ghost)]
 verus! {
 
-proof fn lemma_k()
+pub proof fn lemma_k()
     ensures
         P == 1u64, W == 2u64, U == 4u64, HUGE == 0x80u64, G == 0x100u64, SHARED == 0x200u64,
         PROT_NONE == 0x400u64, COW == 0x800u64, COW_W == 0x10_0000_0000_0000u64,
@@ -234,19 +234,27 @@ pub enum CowStep {
     Copy,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+/// Contract of [`cow_break_step`] (named so `cow_ledger_model` steps take
+/// exactly the production decision).
+pub open spec fn break_post(e: u64, shared: bool, r: CowStep) -> bool {
+    match r {
+        CowStep::AlreadyWritable => hw_writable(e),
+        CowStep::NotCow => !hw_writable(e) && !cow_writable(e),
+        CowStep::InPlace(n) => !hw_writable(e) && cow_writable(e) && !shared
+            && n == break_spec(e, e & ADDR),
+        CowStep::Copy => !hw_writable(e) && cow_writable(e) && shared,
+    }
+}
+}
+
 /// The decision `cow_fault` takes for leaf `e` (also Kani
 /// `prove_cow_break_never_exposes_shared_frame`).
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures
-        match r {
-            CowStep::AlreadyWritable => hw_writable(e),
-            CowStep::NotCow => !hw_writable(e) && !cow_writable(e),
-            CowStep::InPlace(n) => !hw_writable(e) && cow_writable(e) && !shared
-                && n == break_spec(e, e & ADDR),
-            CowStep::Copy => !hw_writable(e) && cow_writable(e) && shared,
-        },
+    ensures break_post(e, shared, r),
 ))]
 pub const fn cow_break_step(e: u64, shared: bool) -> CowStep {
     if e & (P | W | U) == P | W | U {
@@ -344,26 +352,31 @@ verus! {
 pub open spec fn shared_link_spec(e: u64) -> bool {
     e & W == 0 && e & (P | HUGE | COW) == (P | COW)
 }
+
+/// Contract of [`destroy_entry`] (named so the `cow_ledger_model` walker
+/// takes exactly the production decision).
+pub open spec fn destroy_post(level: usize, i: usize, e: u64, r: Teardown) -> bool {
+    (level == 4 && (i >= KERNEL_HALF || e & U == 0) ==> r is Skip)
+    && match r {
+        Teardown::Skip => (level == 4 && (i >= KERNEL_HALF || e & U == 0))
+            || (level == 1 && e & (P | PROT_NONE) == 0)
+            || (level > 1 && (e & P == 0 || e & HUGE != 0)),
+        Teardown::Unshare(a) => level == 1 && e & (P | PROT_NONE) != 0 && e & SHARED != 0
+            && a == e & ADDR,
+        Teardown::PutLink(a) => level > 1 && e & HUGE == 0 && shared_link_spec(e)
+            && a == e & ADDR,
+        Teardown::Private(a) => a == e & ADDR
+            && (level == 1 ==> e & (P | PROT_NONE) != 0 && e & SHARED == 0)
+            && (level > 1 ==> e & P != 0 && e & HUGE == 0 && !shared_link_spec(e)),
+    }
+}
 }
 
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires 1 <= level <= 4,
-    ensures
-        level == 4 && (i >= KERNEL_HALF || e & U == 0) ==> r is Skip,
-        match r {
-            Teardown::Skip => (level == 4 && (i >= KERNEL_HALF || e & U == 0))
-                || (level == 1 && e & (P | PROT_NONE) == 0)
-                || (level > 1 && (e & P == 0 || e & HUGE != 0)),
-            Teardown::Unshare(a) => level == 1 && e & (P | PROT_NONE) != 0 && e & SHARED != 0
-                && a == e & ADDR,
-            Teardown::PutLink(a) => level > 1 && e & HUGE == 0 && shared_link_spec(e)
-                && a == e & ADDR,
-            Teardown::Private(a) => a == e & ADDR
-                && (level == 1 ==> e & (P | PROT_NONE) != 0 && e & SHARED == 0)
-                && (level > 1 ==> e & P != 0 && e & HUGE == 0 && !shared_link_spec(e)),
-        },
+    ensures destroy_post(level, i, e, r),
 ))]
 pub const fn destroy_entry(level: usize, i: usize, e: u64) -> Teardown {
     if level == 4 && (i >= KERNEL_HALF || e & U == 0) {
