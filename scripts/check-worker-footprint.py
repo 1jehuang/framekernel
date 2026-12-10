@@ -12,19 +12,19 @@ for line in lines:
     if line.startswith('LIVE-WORKER-FAIL'):
         sys.exit('worker reported failure during footprint run')
     if line.startswith('[tree]'):
-        match = re.fullmatch(r'\[tree\] roots=(\d+) data=(\d+) tables=(\d+) live=(\d+) cache=(\d+) ambiguous=(\d+) zero=(\d+) nonzero=(\d+) complete=(\d+)', line)
+        match = re.fullmatch(r'\[tree\] roots=(\d+) data=(\d+) tables=(\d+) live=(\d+) cache=(\d+) ambiguous=(\d+) zero=(\d+) nonzero=(\d+) complete=(\d+)', line, re.ASCII)
         if not match or len(rows) not in (2, 4) or len(rows) in trees:
             sys.exit('unexpected tree census')
         trees[len(rows)] = tuple(map(int, match.groups()))
         events.append('tree')
     elif line.startswith('[retained]'):
-        match = re.fullmatch(r'\[retained\] live=(\d+) frames=(\d+) witness=(\d+) tables=(\d+) cas=(\d+) heap_bytes=(\d+)', line)
+        match = re.fullmatch(r'\[retained\] live=(\d+) frames=(\d+) witness=(\d+) tables=(\d+) cas=(\d+) heap_bytes=(\d+)', line, re.ASCII)
         if not match:
             sys.exit(f'invalid census: {line}')
         rows.append(match.groups())
         events.append(match[1])
     elif line.startswith('LIVE-RPC'):
-        match = re.fullmatch(r'LIVE-RPC controller=([1-9][0-9]*) id=([12]) ok', line)
+        match = re.fullmatch(r'LIVE-RPC controller=([1-9][0-9]*) id=([12]) ok', line, re.ASCII)
         if not match or (controller is not None and controller != match[1]):
             sys.exit('unexpected footprint RPC or controller change')
         controller = match[1]
