@@ -6208,19 +6208,22 @@ impl ProcessContext {
         if self.append_destination(out_fd) {
             return -EBADF;
         }
-        // Exactly one implicit position: serialize selection, overlap validation,
-        // publication and the update with other users of that open description.
-        // The explicit side never needs a second lock, even for duplicated fds.
-        let implicit_fd = match (in_off, out_off) {
-            (Some(_), None) => Some(out_fd),
-            (None, Some(_)) => Some(in_fd),
-            _ => None,
-        };
-        let cursor = implicit_fd.and_then(|fd| match self.fd_entry(fd) {
+        // Hold each implicit open description across selection, copy and update.
+        // Opposite-direction transfers must take the same order, even when
+        // their fd numbers differ. Cloned Arcs keep both identities stable.
+        let cursor = |fd| match self.fd_entry(fd) {
             Some(FdEntry::File { offset, .. }) => Some(offset.clone()),
             _ => None,
-        });
-        let _position = cursor.as_ref().map(|c| c.0.write_lock.lock());
+        };
+        let input = in_off.is_none().then(|| cursor(in_fd)).flatten();
+        let output = out_off.is_none().then(|| cursor(out_fd)).flatten();
+        let (first, second) = match (input.as_ref(), output.as_ref()) {
+            (Some(a), Some(b)) if Arc::ptr_eq(&a.0, &b.0) => (Some(a), None),
+            (Some(a), Some(b)) if Arc::as_ptr(&a.0) > Arc::as_ptr(&b.0) => (Some(b), Some(a)),
+            pair => pair,
+        };
+        let _first = first.map(|c| c.0.write_lock.lock());
+        let _second = second.map(|c| c.0.write_lock.lock());
         let paths = (self.fd_path(in_fd), self.fd_path(out_fd));
         if let (Some(a), Some(b)) = &paths {
             if a == b {
