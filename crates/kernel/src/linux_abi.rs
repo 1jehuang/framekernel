@@ -9322,6 +9322,10 @@ fn maybe_deliver_signal(ret: i64, action: &mut SyscallAction) {
         return;
     }
     if pending {
+        // Signal-frame setup is its own work, not the syscall's: a poll
+        // interrupted by a handler must not be charged the frame copy-out
+        // (K-p5 `cout_b <= cin_b`).
+        let _cost = hal::cost::scope(hal::cost::OP_OTHER);
         deliver_pending_signal(ret, action, false);
     }
 }

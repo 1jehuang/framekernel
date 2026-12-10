@@ -14,23 +14,35 @@
 
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, Ordering};
 use hal::mm::{SpinLock, SpinLockGuard};
 
 /// Queued pipe keys per CPU.
 static PENDING: [SpinLock<Vec<usize>>; hal::percpu::MAX_CPUS] =
     [const { SpinLock::new(Vec::new()) }; hal::percpu::MAX_CPUS];
 
+/// Per CPU: `PENDING[cpu]` is non-empty. Written under that lock, read
+/// lock-free by [`pending`] so a syscall that touched no pipe takes no
+/// lock at exit (K-p1: getpid <= 3 locks). Only the owning CPU notes and
+/// takes its queue, so the hint is exact for its reader.
+static NONEMPTY: [AtomicBool; hal::percpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; hal::percpu::MAX_CPUS];
+
 /// Queue a readiness wake for pipe `key` on this CPU.
 pub(super) fn note(key: usize) {
-    let mut q = PENDING[hal::percpu::cpu_id()].lock();
+    let cpu = hal::percpu::cpu_id();
+    let mut q = PENDING[cpu].lock();
     if !q.contains(&key) {
         q.push(key);
     }
+    NONEMPTY[cpu].store(true, Ordering::Release);
 }
 
 /// Take this CPU's queued pipe keys (empty when nothing changed).
 pub(super) fn take() -> Vec<usize> {
-    let mut q = PENDING[hal::percpu::cpu_id()].lock();
+    let cpu = hal::percpu::cpu_id();
+    let mut q = PENDING[cpu].lock();
+    NONEMPTY[cpu].store(false, Ordering::Release);
     if q.is_empty() {
         Vec::new()
     } else {
@@ -40,7 +52,7 @@ pub(super) fn take() -> Vec<usize> {
 
 /// True when this CPU has queued wakes.
 pub(super) fn pending() -> bool {
-    !PENDING[hal::percpu::cpu_id()].lock().is_empty()
+    NONEMPTY[hal::percpu::cpu_id()].load(Ordering::Acquire)
 }
 
 /// A pipe buffer whose mutations queue its readiness wake.
