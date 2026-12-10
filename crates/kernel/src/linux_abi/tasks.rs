@@ -2160,7 +2160,7 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
     adopt_children(&mut s, pid);
     s.rq.wake(WaitOn::ChildOf(parent));
     child_event(&mut s, parent);
-    s.rq.remove((pid, 0));
+    s.rq.retire((pid, 0), now_ns());
     s.rq.wake(IO);
     let mut dead = g.take().expect("current");
     off_cpu(&mut s, &mut dead);

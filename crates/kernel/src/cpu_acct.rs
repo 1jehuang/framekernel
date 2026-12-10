@@ -332,6 +332,156 @@ pub proof fn lemma_step_bills_only_running(start: u64, evs: Seq<TEv>, e: TEv)
     assert(evs.push(e).drop_last() == evs);
 }
 
+// ---- Task ledger across exit, fork, thaw and freeze ----
+// `runq::RunQueue::cpu_ns` keyed by task: fork and thaw (`live_snapshot`)
+// spawn fresh pids and copy no counter, freeze leaves the run queue
+// untouched (the frozen template is not a task), and exit goes through
+// `RunQueue::retire`, whose per-CPU decision is [`retire_step`].
+
+/// `retire_step`'s exact result: on the CPU running the exiting task, charge
+/// its final interval and idle the CPU; elsewhere change nothing.
+pub open spec fn retire_spec(acc: u64, since: u64, now: u64, here: bool) -> (u64, bool) {
+    if here { (charge_spec(acc, since, now), true) } else { (acc, false) }
+}
+
+/// One CPU's event over task keys: `Spawn` is a fork/thaw child becoming
+/// runnable (no charge to anyone, its key fresh), `Retire` an exit.
+pub enum KEv {
+    Dispatch(u64, u64),
+    Release(u64),
+    Sample(u64),
+    Spawn(u64, u64),
+    Retire(u64, u64),
+}
+
+pub open spec fn kev_time(e: KEv) -> u64 {
+    match e {
+        KEv::Dispatch(t, _) => t, KEv::Release(t) => t, KEv::Sample(t) => t,
+        KEv::Spawn(t, _) => t, KEv::Retire(t, _) => t,
+    }
+}
+
+/// (ledger per key, running (since, key), last event time, idle, exited keys).
+/// Every event first charges the running task up to its time, except a
+/// retire of the running task, which charges exactly what `retire_spec`
+/// charges (from 0, so the delta is the charge) and idles the CPU as it says.
+/// Events that do not touch the running task are charged as a sample would
+/// be (`charge_split_invariant`: same total as charging it later).
+pub open spec fn krun(start: u64, evs: Seq<KEv>)
+    -> (spec_fn(u64) -> int, Option<(u64, u64)>, u64, int, Set<u64>)
+    decreases evs.len(),
+{
+    if evs.len() == 0 {
+        (|j: u64| 0int, None, start, 0, Set::empty())
+    } else {
+        let (b, cur, last, idle, dead) = krun(start, evs.drop_last());
+        let e = evs.last();
+        let t = kev_time(e);
+        let idle2 = match cur { Some(_) => idle, None => idle + delta_spec(last, t) };
+        match e {
+            KEv::Retire(_, k) => match cur {
+                Some((s, r)) => {
+                    let (c, clear) = retire_spec(0, s, t, r == k);
+                    let b2 = if r == k { bump(b, k, c as int) } else { bump(b, r, delta_spec(s, t)) };
+                    let cur2 = if clear { None } else if r == k { Some((s, r)) } else { Some((t, r)) };
+                    (b2, cur2, t, idle2, dead.insert(k))
+                }
+                None => (b, None, t, idle2, dead.insert(k)),
+            },
+            _ => {
+                let b2 = match cur { None => b, Some((s, k)) => bump(b, k, delta_spec(s, t)) };
+                let cur2 = match e {
+                    KEv::Dispatch(_, k) => Some((t, k)),
+                    KEv::Release(_) => None,
+                    _ => match cur { Some((_, k)) => Some((t, k)), None => None },
+                };
+                (b2, cur2, t, idle2, dead)
+            }
+        }
+    }
+}
+
+/// A valid history: nondecreasing clock, keys below `n`, and no exited key
+/// is spawned or dispatched again (pids are fresh within a session).
+pub open spec fn kvalid(start: u64, evs: Seq<KEv>, n: u64) -> bool
+    decreases evs.len(),
+{
+    evs.len() == 0 || {
+        let p = evs.drop_last();
+        let (_, _, last, _, dead) = krun(start, p);
+        &&& kvalid(start, p, n)
+        &&& last <= kev_time(evs.last())
+        &&& match evs.last() {
+            KEv::Dispatch(_, k) => k < n && !dead.contains(k),
+            KEv::Spawn(_, k) => k < n && !dead.contains(k),
+            KEv::Retire(_, k) => k < n,
+            _ => true,
+        }
+    }
+}
+
+/// Ledger conservation across exit, fork and thaw: bills + idle == elapsed
+/// (an exit loses no time and bills no idle time), no bill is negative, the
+/// CPU never runs an exited task, and the running stamp is the last time.
+pub proof fn lemma_ledger_conservation(start: u64, evs: Seq<KEv>, n: u64)
+    requires kvalid(start, evs, n),
+    ensures ({
+        let (b, cur, last, idle, dead) = krun(start, evs);
+        &&& tsum(b, n) + idle == last - start
+        &&& idle >= 0 && last >= start
+        &&& forall|j: u64| #[trigger] b(j) >= 0
+        &&& (cur matches Some((s, k)) ==> s == last && k < n && !dead.contains(k))
+    }),
+    decreases evs.len(),
+{
+    if evs.len() > 0 {
+        let p = evs.drop_last();
+        lemma_ledger_conservation(start, p, n);
+        let (b, cur, last, idle, dead) = krun(start, p);
+        let t = kev_time(evs.last());
+        let (b2, cur2, last2, idle2, dead2) = krun(start, evs);
+        match evs.last() {
+            KEv::Retire(_, k) => {
+                if let Some((s, r)) = cur {
+                    if r == k {
+                        assert(charge_spec(0, s, t) == delta_spec(s, t));
+                        lemma_tsum_bump(b, k, delta_spec(s, t), n);
+                    } else {
+                        lemma_tsum_bump(b, r, delta_spec(s, t), n);
+                    }
+                }
+            }
+            _ => {
+                if let Some((s, k)) = cur {
+                    lemma_tsum_bump(b, k, delta_spec(s, t), n);
+                }
+            }
+        }
+        assert forall|j: u64| #[trigger] b2(j) >= 0 by {
+            assert(b(j) >= 0);
+        }
+    } else {
+        lemma_tsum_zero(n);
+    }
+}
+
+/// No double count after exit or across fork/thaw: an exited task's bill is
+/// final (reap keeps it, nothing adds to it), and a spawn changes no bill
+/// (a fork or thaw child inherits nothing; the frozen interval before its
+/// first dispatch is never billed, `lemma_step_bills_only_running`).
+pub proof fn lemma_exited_and_spawn_frozen(start: u64, evs: Seq<KEv>, n: u64, e: KEv)
+    requires kvalid(start, evs.push(e), n),
+    ensures ({
+        let (b, _, _, _, dead) = krun(start, evs);
+        let b2 = krun(start, evs.push(e)).0;
+        &&& forall|j: u64| dead.contains(j) ==> #[trigger] b2(j) == b(j)
+        &&& (e is Spawn && krun(start, evs).1 is None) ==> forall|j: u64| #[trigger] b2(j) == b(j)
+    }),
+{
+    assert(evs.push(e).drop_last() == evs);
+    lemma_ledger_conservation(start, evs, n);
+}
+
 } // verus!
 
 /// Charge `now - since` to `acc` (0 if the clock reads earlier than the
@@ -350,6 +500,23 @@ pub const fn charge_step(acc: u64, since: u64, now: u64) -> u64 {
         u64::MAX
     } else {
         acc + d
+    }
+}
+
+/// Exit of a task, decided per CPU (`runq::RunQueue::retire`): on the CPU
+/// running it (`here`), charge its final interval and idle the CPU; on any
+/// other CPU, nothing. Without this, an exiting task that was never sampled
+/// lost its whole last run (up to its entire lifetime) from the ledger.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures r == retire_spec(acc, since, now, here),
+))]
+pub const fn retire_step(acc: u64, since: u64, now: u64, here: bool) -> (u64, bool) {
+    if here {
+        (charge_step(acc, since, now), true)
+    } else {
+        (acc, false)
     }
 }
 

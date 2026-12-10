@@ -142,7 +142,7 @@ pub struct Kicker {
 
 /// Remembered wake keys: a task that blocks after a wake it raced with (it
 /// was still running on another CPU) sees it here and is not parked.
-pub use crate::wake_ring::{WAKE_RING, WakeRing};
+pub use crate::wake_ring::{WakeRing, WAKE_RING};
 
 /// Mirror of the latest `wake_seq`, readable without the scheduler lock (a
 /// syscall entry snapshots it; anything older than the snapshot was seen).
@@ -346,6 +346,23 @@ impl RunQueue {
                 *c = None;
             }
         }
+    }
+
+    /// Exit of `t` at `now_ns`: a CPU still running it charges its final
+    /// interval first (`cpu_acct::retire_step`, ledger proof
+    /// `lemma_ledger_conservation`), then `t` is forgotten as by `remove`.
+    pub fn retire(&mut self, t: TaskKey, now_ns: u64) {
+        for c in self.current.iter_mut() {
+            let Some(r) = *c else { continue };
+            let acc = self.cpu_ns.get(&t).copied().unwrap_or(0);
+            let (acc, clear) =
+                crate::cpu_acct::retire_step(acc, r.charged_until, now_ns, r.task == t);
+            if clear {
+                self.cpu_ns.insert(t, acc);
+                *c = None;
+            }
+        }
+        self.remove(t);
     }
 
     /// True if `t` is the running task of some CPU.
@@ -720,6 +737,24 @@ mod tests {
         assert_eq!(rq.cpu_ns((5, 7)), 20);
         assert_eq!(rq.pid_cpu_ns(5), 20);
         assert_eq!(rq.pick_next_on(1, 60), None);
+    }
+
+    /// Regression: an exiting task still current on its CPU kept its last
+    /// interval only if someone charged first; `retire` charges it.
+    #[test]
+    fn retire_charges_final_interval() {
+        let mut rq = RunQueue::new();
+        rq.enqueue((5, 7));
+        rq.enqueue((6, 0));
+        assert_eq!(rq.pick_next_on(1, 30), Some((5, 7)));
+        assert_eq!(rq.pick_next_on(0, 40), Some((6, 0)));
+        rq.retire((5, 7), 80);
+        assert_eq!(rq.cpu_ns((5, 7)), 50);
+        assert_eq!(rq.current_on(1), None);
+        assert_eq!(rq.current_on(0), Some((6, 0)));
+        rq.retire((5, 7), 500);
+        assert_eq!(rq.cpu_ns((5, 7)), 50);
+        assert_eq!(rq.cpu_ns((6, 0)), 0);
     }
 
     /// Conservation over SMP (cpu_acct proves the per-CPU step): the tasks'
