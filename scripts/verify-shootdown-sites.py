@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Call-site refinement lint for the Verus TLB shootdown proof (`tlb_ack`).
+
+Verus proves, over the `Initiator` ghost action log, that
+`tlb_ack::shootdown_rounds` returns `true` only if no CPU other than the
+initiator is a target, or the log ends in a `certified` round: local flush
+of `va`, publish of a generation fresh for the call, an IPI to every remote
+target, then reads seeing every remote target's ack `>= g`; and
+`lemma_trace_acked_implies_flushed` turns such acks (stored by `respond`,
+read-before-flush) into "every target fully flushed after `g`".
+
+That covers production only if the glue in `crates/hal/src/tlb.rs` really is
+that `Initiator`/`Responder` and nothing else drives the shootdown state.
+Checked here over every production file of `crates/hal/src` and
+`crates/kernel/src` (`*_proofs.rs`, `*_tests.rs`, `cfg(test|kani)` modules
+and Verus-only files excluded):
+
+* `shootdown_rounds(` is called only by `tlb::flush_page_targets`, which
+  holds the shootdown lock's generation counter (`w.guard`), binds the result
+  to `ok` and returns `ok`; every public `flush_*` entry tail-returns
+  `flush_page_targets(..)`;
+* bare `shootdown(` is called only by `tlb_ack::shootdown_rounds`;
+* `GEN.publish(` only in `X86::publish`, `GEN.ack(` only in
+  `X86Responder::ack`, `GEN.acked(` only in `X86::acked` (and the waiter's
+  `pending`), `GEN.read(` only in `X86Responder::read_gen`; the raw cells
+  `REQ_GEN`/`ACK` are never written directly (only `GenCells` via `GEN`);
+* the shootdown vector is sent (`TLB_VECTOR as u32`) only in `X86::send_ipi`,
+  to `APIC_ID[cpu]` of the CPU the proof logged `Ipi(cpu)` for;
+* `X86::is_target` is the H10 rule `wants_ipi(ONLINE, USER_CPU,
+  rootset::holds)` (the mm's active set), `X86Responder::flush_all` runs
+  `hw::flush_all()`, and `X86::local_flush` runs `plan_local`;
+* `respond(` is called only by `respond_timed`, which is called only by
+  `handle_ipi` (unpinned), `X86Waiter::answer` and `service_pending`
+  (unpinned); `impl Initiator`/`impl Responder` exist only for `X86`/
+  `X86Responder` in production.
+
+Syntactic lint, not a proof. `--mutants` re-runs the check on in-memory
+mutations (each must FAIL).
+"""
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TLB = "crates/hal/src/tlb.rs"
+ACK = "crates/hal/src/tlb_ack.rs"
+PROTO = "crates/hal/src/tlb_protocol.rs"
+
+# sink regex -> {(file, enclosing fn)}
+ALLOWED = {
+    r"\bshootdown_rounds\(": {(TLB, "flush_page_targets")},
+    r"(?<![\w:.])shootdown\(": {(ACK, "shootdown_rounds")},
+    r"\bGEN\.publish\(": {(TLB, "publish")},
+    r"\bGEN\.ack\(": {(TLB, "ack")},
+    r"\bGEN\.acked\(": {(TLB, "acked")},
+    r"\bGEN\.pending\(": {(TLB, "pending")},
+    r"\bGEN\.read\(": {(TLB, "read_gen")},
+    # Raw cell writes: none outside `GenCells` (which names no static).
+    r"\bREQ_GEN\s*\.\s*(?:store|fetch_\w+|swap|compare_exchange\w*)\(": set(),
+    r"(?<![\w.])ACK\[[^\]]*\]\s*\.\s*(?:store|fetch_\w+|swap|compare_exchange\w*)\(": set(),
+    r"\bTLB_VECTOR as u32": {(TLB, "send_ipi")},
+    r"(?<![\w:])respond\(": {(TLB, "respond_timed")},
+    r"\brespond_timed\(": {(TLB, "handle_ipi"), (TLB, "answer"), (TLB, "service_pending")},
+    r"\bimpl\s+Initiator\s+for\s+(\w+)": {(TLB, None)},
+    r"\bimpl\s+Responder\s+for\s+(\w+)": {(TLB, None)},
+}
+
+# Required bodies: (file, impl-or-None, fn, [regexes that must all match]).
+BODIES = [
+    (TLB, "impl Initiator for X86", "is_target",
+     [r"wants_ipi\(\s*ONLINE\[cpu\]\.load", r"USER_CPU\[cpu\]\.load", r"rootset::holds\(&CpuRoots\(cpu\), self\.root\)"]),
+    (TLB, "impl Initiator for X86", "publish", [r"^\s*GEN\.publish\(generation\);\s*$"]),
+    (TLB, "impl Initiator for X86", "acked", [r"^\s*GEN\.acked\(cpu\)\s*$"]),
+    (TLB, "impl Initiator for X86", "cpus", [r"NCPUS\.load"]),
+    (TLB, "impl Initiator for X86", "self_index", [r"^\s*self\.me\s*$"]),
+    (TLB, "impl Initiator for X86", "send_ipi", [r"APIC_ID\[cpu\]\.load", r"0x4000 \| TLB_VECTOR as u32"]),
+    (TLB, "impl Initiator for X86", "local_flush", [r"plan_local\(hw::caps\(\), va, hw::current_pcid\(\)\)", r"hw::exec\(op\)"]),
+    (TLB, "impl Responder for X86Responder", "read_gen", [r"^\s*GEN\.read\(\)\s*$"]),
+    (TLB, "impl Responder for X86Responder", "flush_all", [r"hw::flush_all\(\);"]),
+    (TLB, "impl Responder for X86Responder", "ack", [r"^\s*GEN\.ack\(cpu, generation\);\s*$"]),
+    (TLB, None, "wants_ipi", [r"online && \(!user_only \|\| user\(\)\) && \(root == 0 \|\| holds\(\)\)"]),
+    (TLB, None, "flush_page_targets",
+     [r"let Some\(mut generation\) = w\.guard else \{\s*return false;\s*\};",
+      r"let ok = crate::tlb_ack::shootdown_rounds\(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES\);",
+      r"\n\s*ok\s*$"]),
+    (TLB, None, "handle_ipi", [r"if me < MAX_CPUS && PINNED\[me\]\.load\(Ordering::Acquire\) == 0 \{\s*respond_timed\(me\);"]),
+    (TLB, None, "service_pending", [r"if w\.pending\(\) && !w\.pinned\(\) \{\s*respond_timed\(me\);"]),
+    (TLB, None, "respond_timed", [r"respond\(&mut X86Responder, me\);"]),
+    (PROTO, None, "respond", [r"let g = r\.read_gen\(\);\s*r\.flush_all\(\);\s*r\.ack\(cpu, crate::tlb_ack::after_publish\(g\)\);"]),
+]
+FLUSH_ENTRIES = ["flush_page_scoped", "flush_page_root", "flush_root_cpus", "flush_all_cpus_scoped"]
+IMPLS = {"Initiator": {"X86"}, "Responder": {"X86Responder"}}
+
+
+def block_end(src, i):
+    depth, j = 0, i
+    while j < len(src):
+        if src[j] == "{":
+            depth += 1
+        elif src[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return j
+
+
+def fn_spans(src):
+    out = []
+    for m in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^{;]*?>)?\s*\(", src):
+        i = src.find("{", m.end())
+        semi = src.find(";", m.end())
+        if i < 0 or (0 <= semi < i):
+            continue
+        out.append((m.group(1), m.start(), block_end(src, i)))
+    return out
+
+
+def test_spans(src):
+    out = []
+    pat = r"#\[cfg\((?:test|kani|any\(test, ?kani\))\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{"
+    for m in re.finditer(pat, src):
+        out.append((m.start(), block_end(src, m.end() - 1)))
+    return out
+
+
+def strip_comments(src):
+    return re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), src)
+
+
+def files():
+    for d in ("crates/hal/src", "crates/kernel/src"):
+        for p in sorted((ROOT / d).rglob("*.rs")):
+            n = p.name
+            if n.endswith("_proofs.rs") or n.endswith("_tests.rs") or n == "proofs.rs":
+                continue
+            yield str(p.relative_to(ROOT))
+
+
+def ghost_only(src):
+    return re.search(r"^#!\[cfg\(verus_keep_ghost\)\]", src, re.M) is not None
+
+
+def fn_body(src, impl, name):
+    """Body text of `fn name` (inside `impl` when given), or None."""
+    lo, hi = 0, len(src)
+    if impl:
+        m = re.search(re.escape(impl) + r"\s*\{", src)
+        if not m:
+            return None
+        lo, hi = m.start(), block_end(src, m.end() - 1)
+    for n, a, b in fn_spans(src):
+        if n == name and lo <= a < hi:
+            return src[src.find("{", a) + 1:b]
+    return None
+
+
+def check(srcs):
+    errs, seen = [], set()
+    for f, raw in srcs.items():
+        src = strip_comments(raw)
+        spans = tests = None
+        for pat, allowed in ALLOWED.items():
+            for m in re.finditer(pat, src):
+                if spans is None:
+                    spans, tests = fn_spans(src), test_spans(src)
+                pos = m.start()
+                if any(a < pos < b for a, b in tests):
+                    continue
+                if re.search(r"\bfn\s*$", src[max(0, pos - 8):pos]):
+                    continue  # definition, not a call
+                line = src.count("\n", 0, pos) + 1
+                encl = [x for x in spans if x[1] <= pos <= x[2]]
+                name = max(encl, key=lambda x: x[1])[0] if encl else None
+                if pat.startswith(r"\bimpl"):
+                    trait = "Initiator" if "Initiator" in pat else "Responder"
+                    if f != TLB or m.group(1) not in IMPLS[trait]:
+                        errs.append(f"{f}:{line}: production `impl {trait} for {m.group(1)}` is not the reviewed X86 glue")
+                    seen.add((pat, (TLB, None)))
+                    continue
+                if (f, name) in allowed:
+                    seen.add((pat, (f, name)))
+                else:
+                    errs.append(f"{f}:{line}: `{m.group(0)}` in `{name}` bypasses the Verus tlb_ack glue")
+    for f, impl, name, pats in BODIES:
+        body = fn_body(strip_comments(srcs[f]), impl, name)
+        if body is None:
+            errs.append(f"{f}: `{name}` ({impl or 'free fn'}) not found")
+            continue
+        for p in pats:
+            if not re.search(p, body, re.M):
+                errs.append(f"{f}: `{name}` ({impl or 'free fn'}) no longer matches `{p}`")
+    tlb = strip_comments(srcs[TLB])
+    for e in FLUSH_ENTRIES:
+        body = fn_body(tlb, None, e)
+        if body is None or not re.search(r"\n\s*flush_page_targets\([^;]*\)\s*$", body):
+            errs.append(f"{TLB}: `{e}` does not tail-return flush_page_targets(..)")
+    for pat, allowed in ALLOWED.items():
+        for key in allowed:
+            if (pat, key) not in seen:
+                errs.append(f"stale row {key} for `{pat}`: no site found")
+    return errs
+
+
+MUTANTS = [
+    ("flush_page_targets reports success regardless of the rounds",
+     TLB, "\n    ok\n}\n\n/// Extra request rounds", "\n    true\n}\n\n/// Extra request rounds"),
+    ("flush_page_targets uses a local counter instead of the locked generation",
+     TLB, "let ok = crate::tlb_ack::shootdown_rounds(&mut generation,",
+     "let mut g0 = 0u64; let _ = &generation; let ok = crate::tlb_ack::shootdown_rounds(&mut g0,"),
+    ("flush_page_targets calls an unproved single round",
+     TLB, "let ok = crate::tlb_ack::shootdown_rounds(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES);",
+     "let ok = crate::tlb_ack::shootdown_rounds(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES);\n    let ok = ok || shootdown(&mut generation, &mut a, va, SPINS);"),
+    ("is_target ignores the root set (mm active set)",
+     TLB, "            || rootset::holds(&CpuRoots(cpu), self.root),", "            || true,"),
+    ("send_ipi targets a different CPU than logged",
+     TLB, "            APIC_ID[cpu].load(Ordering::Acquire),\n            0x4000 | TLB_VECTOR as u32,",
+     "            APIC_ID[0].load(Ordering::Acquire),\n            0x4000 | TLB_VECTOR as u32,"),
+    ("responder acks without a full flush",
+     TLB, "        hw::flush_all();\n        prune_roots(self_index());", "        prune_roots(self_index());"),
+    ("pinned CPU answers from the IPI handler",
+     TLB, "    if me < MAX_CPUS && PINNED[me].load(Ordering::Acquire) == 0 {\n        respond_timed(me);",
+     "    if me < MAX_CPUS {\n        respond_timed(me);"),
+    ("someone acks directly from outside the responder",
+     TLB, "pub fn service_pending() {\n", "pub fn service_pending() {\n    GEN.ack(0, u64::MAX);\n"),
+    ("a flush entry drops the shootdown result",
+     TLB, "    flush_page_targets(0, user_only, 0, Kind::Full)\n",
+     "    let _ = flush_page_targets(0, user_only, 0, Kind::Full);\n    true\n"),
+    ("respond acks a re-read generation",
+     PROTO, "    r.ack(cpu, crate::tlb_ack::after_publish(g));", "    r.ack(cpu, crate::tlb_ack::after_publish(r.read_gen()));"),
+    ("raw ACK cell written outside GenCells",
+     TLB, "pub fn stale_possible() -> bool {\n", "pub fn stale_possible() -> bool {\n    ACK[0].store(u64::MAX, Ordering::Release);\n"),
+]
+
+
+def main():
+    srcs = {f: (ROOT / f).read_text() for f in files()}
+    srcs = {f: s for f, s in srcs.items() if not ghost_only(s)}
+    errs = check(srcs)
+    for e in errs:
+        print(f"[shootdown-sites] FAIL {e}", file=sys.stderr)
+    if errs:
+        return 1
+    print("[shootdown-sites] production TLB shootdown glue routes through the Verus tlb_ack decisions")
+    if "--mutants" in sys.argv:
+        bad = 0
+        for what, f, old, new in MUTANTS:
+            if srcs[f].count(old) != 1:
+                print(f"[shootdown-sites] FAIL mutant '{what}': pattern not found exactly once in {f}", file=sys.stderr)
+                bad = 1
+                continue
+            mut = dict(srcs)
+            mut[f] = srcs[f].replace(old, new)
+            if check(mut):
+                print(f"[shootdown-sites] killed mutant: {what}")
+            else:
+                print(f"[shootdown-sites] FAIL mutant survived: {what}", file=sys.stderr)
+                bad = 1
+        return bad
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

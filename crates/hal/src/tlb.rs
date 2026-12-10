@@ -693,12 +693,9 @@ fn flush_page_targets(va: u64, user_only: bool, root: u64, kind: Kind) -> bool {
     // slow (long interrupts-off section, pinned usercopy) gets the request
     // re-sent. A shootdown that still fails leaves stale translations behind,
     // recorded in `TIMEOUT_TAINT` so CoW breaks re-flush before copying.
-    let mut ok = shootdown(&mut generation, &mut a, va, SPINS);
-    let mut round = 0;
-    while !ok && round < TIMEOUT_RETRIES {
-        ok = shootdown(&mut generation, &mut a, va, SPINS);
-        round += 1;
-    }
+    // Verus `tlb_ack::shootdown_rounds`: `true` only if the log ends in a
+    // certified round (flush, fresh publish, IPI to every target, acks).
+    let ok = crate::tlb_ack::shootdown_rounds(&mut generation, &mut a, va, SPINS, TIMEOUT_RETRIES);
     if !ok {
         TIMEOUT_TAINT.store(true, Ordering::SeqCst);
     } else if kind == Kind::Full && !user_only {

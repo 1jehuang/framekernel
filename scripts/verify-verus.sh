@@ -324,6 +324,9 @@ MUTANTS=(
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|    a.publish(g);|    a.publish(g - 1);|shootdown publishes a stale generation (old acks free the frame)"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|        any = any \|\| (c != me \&\& t);|        any = any \|\| (c == me \&\& t);|shootdown treats remote targets as local-only (frees without any ack)"
   "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|    c != me \&\& target \&\& acked < g|    c != me \&\& target \&\& acked + 1 < g|all_acked accepts a target one generation behind"
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|        if c != me \&\& a.is_target(c) {|        if c + 1 < a.cpus() \&\& c != me \&\& a.is_target(c) {|shootdown skips the IPI to the last target (certified round misses a CPU)"
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|    let ok = shootdown(generation, a, va, spins);|    let ok = shootdown(generation, a, va, spins) \|\| retries > 0;|retry glue reports success after every round timed out"
+  "crates/hal/verus/tlb_ack.rs|crates/hal/src/tlb_ack.rs|        if shootdown(generation, a, va, spins) {|        if shootdown(generation, a, va, spins) \|\| round > 0 {|retry glue certifies a round on an earlier round's acks"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        return USER_MIN <= user_ptr \&\& user_ptr < USER_MAX;|        return USER_MIN <= user_ptr \&\& user_ptr <= USER_MAX;|empty user range accepts USER_MAX (kernel-adjacent address)"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|cs \& 3 != 0|cs \& 1 != 0|usercopy fixup recovers a fault taken in user mode (CPL 2)"
   "crates/hal/verus/pt_core.rs|crates/hal/src/pt_core.rs|        if page == last {|        if page >= first {|span validation accepts after checking only the first page"
@@ -857,5 +860,6 @@ python3 scripts/verify-frame-release-sites.py --mutants || { echo "[verus] FAIL 
 python3 scripts/verify-fork-tree-steps.py --mutants || { echo "[verus] FAIL verify-fork-tree-steps.py" >&2; fail=1; }
 python3 scripts/verify-frame-alloc-sites.py --mutants || { echo "[verus] FAIL verify-frame-alloc-sites.py" >&2; fail=1; }
 python3 scripts/verify-dma-sites.py --mutants || { echo "[verus] FAIL verify-dma-sites.py" >&2; fail=1; }
+python3 scripts/verify-shootdown-sites.py --mutants || { echo "[verus] FAIL verify-shootdown-sites.py" >&2; fail=1; }
 python3 scripts/verify-secret-flow.py --mutants || { echo "[verus] FAIL verify-secret-flow.py" >&2; fail=1; }
 [[ $fail == 0 ]] && echo "[verus] OK" || { echo "[verus] FAILED" >&2; exit 1; }

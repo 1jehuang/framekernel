@@ -123,6 +123,24 @@ pub open spec fn scanned<A: Initiator>(n: nat, me: nat, tgt: spec_fn(int) -> boo
         ==> exists|v: u64| v >= g && A::read_ok(c, v, t)
 }
 
+/// Every target other than `me` got an IPI at a log index in `(from, log.len())`.
+pub open spec fn ipi_after(log: Seq<Ev>, from: int, n: nat, me: nat, tgt: spec_fn(int) -> bool) -> bool {
+    forall|c: int| 0 <= c < n && c != me && #[trigger] tgt(c)
+        ==> exists|j: int| from < j < log.len() && #[trigger] log[j] == Ev::Ipi(c as usize)
+}
+
+/// One certified round ending the log: local flush of `va` at `p - 1`, then
+/// publish of `g` at `p`, then an IPI to every remote target, then reads
+/// (at the final log length) seeing every remote target's ack `>= g`.
+pub open spec fn certified<A: Initiator>(log: Seq<Ev>, p: int, va: u64, g: u64,
+    n: nat, me: nat, tgt: spec_fn(int) -> bool) -> bool {
+    &&& 1 <= p < log.len()
+    &&& log[p - 1] == Ev::Flush(va)
+    &&& log[p] == Ev::Publish(g)
+    &&& ipi_after(log, p, n, me, tgt)
+    &&& scanned::<A>(n, me, tgt, g, log.len())
+}
+
 /// Some CPU other than `me` is a target.
 pub open spec fn remote(n: nat, me: nat, tgt: spec_fn(int) -> bool) -> bool {
     exists|c: int| 0 <= c < n && c != me && #[trigger] tgt(c)
@@ -168,6 +186,7 @@ pub(crate) fn scan_acked<A: Initiator>(a: &A, me: usize, g: u64) -> bool {
         final(a).tgt() == old(a).tgt(),
         final(a).log().len() > old(a).log().len(),
         final(a).log()[old(a).log().len() as int] == Ev::Flush(va),
+        *final(generation) >= *old(generation),
         r ==> !remote(old(a).n(), old(a).me(), old(a).tgt()) || ({
             let p = old(a).log().len() + 1;
             &&& *old(generation) < u64::MAX
@@ -175,6 +194,7 @@ pub(crate) fn scan_acked<A: Initiator>(a: &A, me: usize, g: u64) -> bool {
             &&& final(a).log()[p as int] == Ev::Publish(*final(generation))
             &&& scanned::<A>(old(a).n(), old(a).me(), old(a).tgt(), *final(generation), final(a).log().len())
             &&& final(a).log().len() > p
+            &&& ipi_after(final(a).log(), p as int, old(a).n(), old(a).me(), old(a).tgt())
         }),
 ))]
 pub fn shootdown<A: Initiator>(generation: &mut u64, a: &mut A, va: u64, spins: u32) -> bool {
@@ -211,21 +231,39 @@ pub fn shootdown<A: Initiator>(generation: &mut u64, a: &mut A, va: u64, spins: 
         a.log().len() >= l0 + 2, l0 == old(a).log().len(),
         a.log()[l0 as int] == Ev::Flush(va),
         a.log()[(l0 + 1) as int] == Ev::Publish(g),
+        forall|d: int| 0 <= d < c && d != me && #[trigger] (a.tgt())(d)
+            ==> exists|j: int| l0 + 1 < j < a.log().len() && #[trigger] a.log()[j] == Ev::Ipi(d as usize),
         decreases a.n() - c,
     ))]
     while c < a.cpus() {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before = a.log(); }
         if c != me && a.is_target(c) {
             a.send_ipi(c);
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { assert(a.log()[before.len() as int] == Ev::Ipi(c)); }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            assert forall|d: int| 0 <= d < c && d != me && #[trigger] (a.tgt())(d)
+                implies exists|j: int| l0 + 1 < j < a.log().len() && #[trigger] a.log()[j] == Ev::Ipi(d as usize) by {
+                let j = choose|j: int| l0 + 1 < j < before.len() && #[trigger] before[j] == Ev::Ipi(d as usize);
+                assert(a.log()[j] == before[j]);
+            }
         }
         c += 1;
     }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost l1 = a.log(); }
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(invariant
         a.me() == me as nat, a.n() == old(a).n(), a.tgt() == old(a).tgt(),
         a.me() == old(a).me(), *generation == g, g == *old(generation) + 1,
         a.log().len() >= l0 + 2, l0 == old(a).log().len(),
         a.log()[l0 as int] == Ev::Flush(va),
-        a.log()[(l0 + 1) as int] == Ev::Publish(g),
+        a.log()[(l0 + 1) as int] == Ev::Publish(g), a.log() == l1,
+        forall|d: int| 0 <= d < a.n() && d != me && #[trigger] (a.tgt())(d)
+            ==> exists|j: int| l0 + 1 < j < a.log().len() && #[trigger] a.log()[j] == Ev::Ipi(d as usize),
         decreases spins - i,
     ))]
     while i < spins {
@@ -236,6 +274,64 @@ pub fn shootdown<A: Initiator>(generation: &mut u64, a: &mut A, va: u64, spins: 
         i += 1;
     }
     scan_acked(a, me, g)
+}
+
+/// The production retry glue of `tlb::flush_page_targets`: up to
+/// `1 + retries` [`shootdown`] rounds under one held generation counter,
+/// stopping at the first certified one. `true` only if no CPU other than the
+/// initiator is a target, or the log ends in a [`certified`] round of a
+/// generation fresh for this call (a late round never inherits an earlier
+/// round's acks: each publishes a new generation).
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        final(a).n() == old(a).n(), final(a).me() == old(a).me(),
+        final(a).tgt() == old(a).tgt(),
+        final(a).log().len() > old(a).log().len(),
+        r ==> !remote(old(a).n(), old(a).me(), old(a).tgt()) || ({
+            &&& *old(generation) < *final(generation)
+            &&& exists|p: int| old(a).log().len() < p && #[trigger] certified::<A>(final(a).log(), p,
+                    va, *final(generation), old(a).n(), old(a).me(), old(a).tgt())
+        }),
+))]
+pub fn shootdown_rounds<A: Initiator>(
+    generation: &mut u64,
+    a: &mut A,
+    va: u64,
+    spins: u32,
+    retries: u32,
+) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost l0 = old(a).log().len(); let ghost g0 = *old(generation); }
+    let mut round = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(invariant
+        a.n() == old(a).n(), a.me() == old(a).me(), a.tgt() == old(a).tgt(),
+        a.log().len() >= l0, l0 == old(a).log().len(), g0 == *old(generation), *generation >= g0,
+        decreases retries - round,
+    ))]
+    while round < retries {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost lb = a.log().len(); }
+        if shootdown(generation, a, va, spins) {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                if remote(a.n(), a.me(), a.tgt()) {
+                    assert(certified::<A>(a.log(), (lb + 1) as int, va, *generation, a.n(), a.me(), a.tgt()));
+                }
+            }
+            return true;
+        }
+        round += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost lb = a.log().len(); }
+    let ok = shootdown(generation, a, va, spins);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        if ok && remote(a.n(), a.me(), a.tgt()) {
+            assert(certified::<A>(a.log(), (lb + 1) as int, va, *generation, a.n(), a.me(), a.tgt()));
+        }
+    }
+    ok
 }
 
 #[cfg(verus_keep_ghost)]
