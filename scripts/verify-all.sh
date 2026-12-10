@@ -32,6 +32,7 @@ GATES=(
   "kani-iommu-mutants|kani|scripts/kani-iommu-mutants.sh|iommu-dma"
   "kani-paging-cost-mutants|kani|scripts/kani-paging-cost-mutants.sh|perf-proofs"
   "kani-sigmail-mutants|kani|scripts/kani-sigmail-mutants.sh|tenancy"
+  "kani-safety-harnesses|kani|scripts/kani-safety-harnesses.sh|proof-replay"
   "verify-modelcheck|mem64|scripts/verify-modelcheck.sh|concurrency-models"
   "verify-lean-link|mem64|scripts/verify-lean-link.sh|lean-compose"
   "verify-cost-lean|mem64|scripts/verify-cost-lean.sh|accounting"

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Replay gate for standalone Kani harnesses that no mutant gate already runs
+# (snapshot/RNG/quota/CoW/decoder proofs). Each must VERIFY; exit 1 otherwise.
+# usage: RK_IMAGE=rk-kani scripts/cloud-qemu.sh --mem64 scripts/kani-safety-harnesses.sh
+#   (or locally with cargo-kani installed). Add new harnesses to the lists.
+set -u
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; cd "$ROOT"
+KERNEL=(
+  prove_at_random_is_drawn_entropy
+  prove_every_generator_reseeded_after_copy
+  prove_import_boottime_never_regresses
+  prove_parse_sockaddr_total_and_exact
+  prove_parse_sockaddr_un_total_and_bounded
+  prove_rollback_work_bounded_by_fds
+  prove_spawn_attempt_conserves_every_path
+)
+HAL=(
+  prove_cow_break_never_exposes_shared_frame
+  prove_mem_quota_only_from_boot_only_variable
+)
+rc=0
+run() { # crate harness...
+  local crate=$1; shift; local a=()
+  for h in "$@"; do a+=(--harness "$h"); done
+  cargo kani -p "$crate" --lib --output-format terse -Z stubbing "${a[@]}" || rc=1
+}
+run kernel "${KERNEL[@]}"
+run hal "${HAL[@]}"
+[ $rc = 0 ] && echo "kani-safety-harnesses: all verified" || echo "kani-safety-harnesses: FAILURES"
+exit $rc
