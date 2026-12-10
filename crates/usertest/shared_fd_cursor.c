@@ -141,6 +141,24 @@ int main(void) {
     CHECK(lseek(out_alias, 0, SEEK_CUR) == 0 && lseek(alias, 0, SEEK_CUR) == 17);
     unsigned char copied[TOTAL];
     CHECK(pread(out, copied, TOTAL, 0) == TOTAL && !memcmp(bytes, copied, TOTAL));
+    /* A pipe has no destination cursor. A short send advances only the
+       selected source position, and EOF contributes no stream bytes. */
+    int stream[2];
+    CHECK(pipe(stream) == 0);
+    src_pos = TOTAL - 2;
+    CHECK(sendfile(stream[1], fd, &src_pos, 9) == 2 && src_pos == TOTAL);
+    CHECK(lseek(alias, 0, SEEK_CUR) == 17);
+    unsigned char piped[5];
+    CHECK(read(stream[0], piped, 2) == 2);
+    CHECK(lseek(alias, -3, SEEK_END) == TOTAL - 3);
+    CHECK(sendfile(stream[1], fd, NULL, 9) == 3);
+    CHECK(read(stream[0], piped + 2, 3) == 3);
+    CHECK(sendfile(stream[1], fd, NULL, 9) == 0);
+    CHECK(lseek(alias, 0, SEEK_CUR) == TOTAL && close(stream[1]) == 0);
+    unsigned char extra;
+    CHECK(read(stream[0], &extra, 1) == 0 && close(stream[0]) == 0);
+    CHECK(!memcmp(piped, bytes + TOTAL - 2, 2) && !memcmp(piped + 2, bytes + TOTAL - 3, 3));
+    puts("sendfile pipe: explicit and implicit short copies, exact payload and EOF");
     puts("positioned fork copy: 512 transfers, 4096 exact bytes, shared cursors unchanged");
     CHECK(close(out_alias) == 0 && close(out) == 0);
     puts("short transfers: aliases advanced by 3, explicit offsets and EOF verified");
