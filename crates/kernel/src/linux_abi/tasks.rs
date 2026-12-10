@@ -22,7 +22,7 @@ use hal::syscall::UserRegs;
 
 /// Woken whenever any task switches out: pipe/epoll/poll readiness may have
 /// changed. Waiters re-check, so over-waking is correct.
-pub(super) const IO: WaitOn = WaitOn::PipeReadable(0);
+pub(super) const IO: WaitOn = WaitOn::PipeReadable(super::pipe_wake::decide::IO_KEY);
 /// Wait key of the AF_INET stack: any socket call, and a NIC interrupt.
 pub(super) const NET_KEY: usize = 1;
 pub(super) const NET: WaitOn = WaitOn::PipeReadable(NET_KEY);
@@ -1143,16 +1143,13 @@ fn note_oversleep(s: &Sched, halt: u64, now: u64) {
 
 /// Turn this CPU's queued pipe readiness changes into keyed wakes.
 fn drain_pipe_wakes(s: &mut Sched) {
-    let keys = super::pipe_wake::take();
-    for &k in &keys {
+    // Every queued key, then the global `IO` key when any was queued:
+    // blocking `read`/`write` still wait on IO, which otherwise only a task
+    // switch wakes, so a writer that then spins in Ring 3 (a leased
+    // sibling, or any hog with no runnable rival) would leave its reader
+    // blocked forever. Verus: `pipe_wake::decide`.
+    for k in super::pipe_wake::drain_plan(super::pipe_wake::take()) {
         s.rq.wake(WaitOn::PipeReadable(k));
-    }
-    if !keys.is_empty() {
-        // Blocking `read`/`write` still wait on the global `IO` key, which
-        // otherwise only a task switch wakes: a writer that then spins in
-        // Ring 3 (a leased sibling, or any hog with no runnable rival)
-        // would leave its reader blocked forever.
-        s.rq.wake(IO);
     }
 }
 

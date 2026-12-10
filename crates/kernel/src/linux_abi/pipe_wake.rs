@@ -18,6 +18,9 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use hal::mm::{SpinLock, SpinLockGuard};
 
+pub(super) mod decide;
+pub(super) use decide::drain_plan;
+
 /// Queued pipe keys per CPU.
 static PENDING: [SpinLock<Vec<usize>>; hal::percpu::MAX_CPUS] =
     [const { SpinLock::new(Vec::new()) }; hal::percpu::MAX_CPUS];
@@ -32,10 +35,7 @@ static NONEMPTY: [AtomicBool; hal::percpu::MAX_CPUS] =
 /// Queue a readiness wake for pipe `key` on this CPU.
 pub(super) fn note(key: usize) {
     let cpu = hal::percpu::cpu_id();
-    let mut q = PENDING[cpu].lock();
-    if !q.contains(&key) {
-        q.push(key);
-    }
+    decide::note_key(&mut PENDING[cpu].lock(), key);
     NONEMPTY[cpu].store(true, Ordering::Release);
 }
 
