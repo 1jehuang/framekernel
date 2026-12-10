@@ -903,6 +903,10 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
         let t0 = hal::rng::rdtsc();
         s.bsp_idle = Some(deadline);
         let halt_ns = now_ns();
+        // K-p5: the halt and the SCHED re-acquire after it (spinning while
+        // other CPUs run their tasks' syscalls) are idle time, not work of
+        // the syscall that blocked here (a poll); charge them to `other`.
+        let idle_cost = hal::cost::scope(hal::cost::OP_OTHER);
         s.unlocked(|| {
             // Backstop: never halt past IDLE_BACKSTOP_NS, so a missed
             // timer re-arm (an oversleep) is detected and recovered.
@@ -920,6 +924,7 @@ fn pick(s: &mut SpinLockGuard<'static, Sched>) -> Option<i64> {
                 IDLE_WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
         });
+        drop(idle_cost);
         s.bsp_idle = None;
         note_oversleep(s, halt_ns, now_ns());
         crate::stats::idle(hal::rng::rdtsc().wrapping_sub(t0));
