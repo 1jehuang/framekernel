@@ -52,16 +52,22 @@ def fn_body(src, name):
 
 
 def strip_tests(t):
-    k = t.find("#[cfg(test)]\nmod tests")
+    k = t.find("#[cfg(test)] mod tests")
     return t if k < 0 else t[:k]
+
+
+def norm(t):
+    """Whitespace-insensitive (rustfmt may rewrap a pinned statement)."""
+    return re.sub(r"\s+", " ", t)
 
 
 def check(files):
     errs = []
+    files = {r: norm(re.sub(r"//[^\n]*", "", t)) for r, t in files.items()}
     for rel, t in files.items():
-        for line in strip_tests(t).splitlines():
-            s = line.strip()
-            if s.startswith("//") or not re.search(r"\.mono_lag\s*(=|\+=|-=)[^=]", s):
+        for st in strip_tests(t).split(";"):
+            s = st.strip().rsplit("{", 1)[-1].rsplit("}", 1)[-1].strip() + ";"
+            if not re.search(r"\.mono_lag\s*(=|\+=|-=)[^=]", s):
                 continue
             if s not in ALLOWED.get(rel, []):
                 errs.append(f"{rel}: unvetted mono_lag write: {s}")
@@ -74,13 +80,15 @@ def check(files):
     if "child.rng.reseed_on_fork();" not in sc:
         errs.append("spawn_child_context_with does not reseed the CSPRNG")
     la = files.get("linux_abi.rs", "")
-    if "child.rng.reseed_on_fork();\n    tasks::exec_replace(" not in la:
+    if "child.rng.reseed_on_fork(); tasks::exec_replace(" not in la:
         errs.append("execve does not reseed the CSPRNG before exec_replace")
     ls = files.get("linux_abi/tasks/live_snapshot.rs", "")
-    if "spawn_child_context_with(p, pid, true)" not in fn_body(ls, "capture"):
+    if "spawn_child_context_with(p, pid, true, inet_ns)" not in fn_body(ls, "capture"):
         errs.append("capture bypasses spawn_child_context_with (no reseed)")
+    if "let mut child = capture(src, pid, ns);" not in fn_body(ls, "capture_for_thaw"):
+        errs.append("capture_for_thaw bypasses capture (no reseed)")
     th = fn_body(ls, "thaw")
-    c = th.find("let mut child = capture(src, pid);")
+    c = th.find("let mut child = capture_for_thaw(src, pid, inet_ns.clone(), cur);")
     m = th.find("child.mono_lag = crate::clock::thaw_mono_lag(")
     p = th.find("tree.push((child, regs));")
     if not (0 <= c < m < p):
@@ -97,10 +105,12 @@ def load():
 
 MUTANTS = [
     ("linux_abi/tasks/live_snapshot.rs",
-     "        child.mono_lag = crate::clock::thaw_mono_lag(src.mono_lag, snap.frozen_mono_ns, thaw_now);\n", ""),
+     "                child.mono_lag =\n                    crate::clock::thaw_mono_lag(src.mono_lag, snap.frozen_mono_ns, thaw_now);\n", ""),
+    ("linux_abi/tasks/live_snapshot.rs",
+     "let mut child = capture(src, pid, ns);", "let mut child = spawn_child_context_with(src, pid, true, ns).unwrap();"),
     ("linux_abi/tasks/live_snapshot/image_io.rs",
      "crate::clock::import_mono_lag(mono_ns, w(2))", "mono_ns.wrapping_sub(w(2))"),
-    ("linux_abi/tasks.rs", "    child.rng.reseed_on_fork();\n    child.task.parent", "    child.task.parent"),
+    ("linux_abi/tasks.rs", "    child.rng.reseed_on_fork();\n    child.task.pgid", "    child.task.pgid"),
     ("linux_abi.rs", "    child.rng.reseed_on_fork();\n    tasks::exec_replace(", "    tasks::exec_replace("),
     ("linux_abi/tasks.rs", "    child.mono_lag = parent.mono_lag;\n", "    child.mono_lag = 0;\n"),
 ]
