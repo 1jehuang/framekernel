@@ -152,7 +152,7 @@ impl VfsSnapshot {
         let index = &self.layer.as_ref().ok_or(BAD)?.index;
         let mut aliases = BTreeMap::new();
         let mut grouped = 0;
-        for (&ino, names) in &self.inos.names {
+        for (&ino, names) in self.inos.by_path.names() {
             let mut anchors = names.iter().filter(|p| path_ino(p) == ino);
             let anchor = anchors.next().ok_or(BAD)?;
             if anchors.next().is_some() || names.len() < 2 {
@@ -241,7 +241,13 @@ impl VfsSnapshot {
         }
         out.extend_from_slice(&((self.inos.by_path.len() - grouped) as u32).to_le_bytes());
         for (p, ino) in &self.inos.by_path {
-            if self.inos.names.get(ino).is_some_and(|ns| ns.contains(p)) {
+            if self
+                .inos
+                .by_path
+                .names()
+                .get(ino)
+                .is_some_and(|ns| ns.contains(p))
+            {
                 continue;
             }
             if !path_ok(p)
@@ -379,7 +385,7 @@ impl CowVfs {
         if self.mounts.is_some()
             || self.userns.is_some()
             || !s.inos.by_path.is_empty()
-            || !s.inos.names.is_empty()
+            || !s.inos.by_path.names().is_empty()
             || !s.open.opens.is_empty()
         {
             return Err(BAD);
@@ -625,21 +631,23 @@ impl CowVfs {
                 return Err(BAD);
             }
             let ino = path_ino(anchor);
-            let ns = inos.names.entry(ino).or_default();
-            if !ns.is_empty() && !ns.contains(anchor) {
+            if inos
+                .by_path
+                .names()
+                .get(&ino)
+                .is_some_and(|ns| !ns.is_empty() && !ns.contains(anchor))
+            {
                 return Err(BAD);
             }
-            ns.insert(anchor.into());
-            ns.insert(p.into());
-            inos.by_path.insert(anchor.into(), ino);
-            inos.by_path.insert(p.into(), ino);
+            inos.by_path.link(&anchor.into(), &p.into(), ino);
         }
         if inos.by_path.len() > MAX_RECORDS {
             return Err(LIMIT);
         }
         if v2 {
-            let collision =
-                |p: &str| !inos.by_path.contains_key(p) && inos.names.contains_key(&path_ino(p));
+            let collision = |p: &str| {
+                !inos.by_path.contains_key(p) && inos.by_path.names().contains_key(&path_ino(p))
+            };
             let mut bad = overlay.keys().any(|p| collision(p));
             base.index.for_each(|p, _| bad |= collision(p));
             if bad {
@@ -813,12 +821,10 @@ mod tests {
             b"source"
         );
         assert_eq!(target.snapshot().encode_portable_delta().unwrap(), bytes);
-        assert!(
-            base(true, b"different")
-                .portable_import_target()
-                .apply_portable_delta(&bytes)
-                .is_err()
-        );
+        assert!(base(true, b"different")
+            .portable_import_target()
+            .apply_portable_delta(&bytes)
+            .is_err());
     }
 
     #[test]

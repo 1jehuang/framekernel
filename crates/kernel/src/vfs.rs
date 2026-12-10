@@ -276,9 +276,45 @@ struct InoTable {
     // Newly created directories get a generation at birth, not by leaving a
     // permanent tombstone for every name ever opened with O_PATH.
     dir_birth: BTreeMap<String, u64>,
-    /// Hard-link groups (only inodes ever `link`ed): every name of the
-    /// inode. Their entries always hold the same payload Arc and mode.
-    names: BTreeMap<u64, alloc::collections::BTreeSet<String>>,
+}
+
+type NameMap = BTreeMap<u64, alloc::collections::BTreeSet<String>>;
+
+/// Hard-link groups (only inodes ever `link`ed): every name of the inode.
+/// Their entries always hold the same payload Arc and mode. Owned by
+/// [`ByPath`] so every edit goes through the Verus-proved
+/// `ino_names::Links` (each member of group `i` is numbered `i`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NameSets(NameMap);
+
+impl Groups for NameSets {
+    type K = String;
+    fn empty() -> Self {
+        NameSets::default()
+    }
+    fn add(&mut self, ino: u64, k: &String) {
+        self.0.entry(ino).or_default().insert(k.clone());
+    }
+    fn del(&mut self, ino: u64, k: &String) {
+        if let Some(s) = self.0.get_mut(&ino) {
+            s.remove(k);
+            if s.is_empty() {
+                self.0.remove(&ino);
+            }
+        }
+    }
+    fn drop_group(&mut self, ino: u64) {
+        self.0.remove(&ino);
+    }
+    fn exists(&self, ino: u64) -> bool {
+        self.0.contains_key(&ino)
+    }
+    fn size(&self, ino: u64) -> usize {
+        self.0.get(&ino).map_or(0, |s| s.len())
+    }
+    fn first(&self, ino: u64) -> Option<String> {
+        self.0.get(&ino).and_then(|s| s.first().cloned())
+    }
 }
 
 /// `path -> ino` overrides plus the reverse `ino -> paths` index, kept in
@@ -288,7 +324,7 @@ struct InoTable {
 /// through the Verus-proved `by_path::Rev` (reverse index == inverse of the
 /// forward map, any edit history); [`Maps`] is the trusted std-map glue.
 #[derive(Clone, Debug)]
-pub(crate) struct ByPath(Rev<Maps>);
+pub(crate) struct ByPath(Links<Maps, NameSets>);
 
 /// Storage of [`ByPath`]: `fwd` is the map, `rev` the relation `has`.
 #[derive(Clone, Debug, Default)]
@@ -317,7 +353,10 @@ impl Store for Maps {
         }
     }
     fn rev_take(&mut self, ino: u64) -> Vec<String> {
-        self.rev.remove(&ino).map(|s| s.into_iter().collect()).unwrap_or_default()
+        self.rev
+            .remove(&ino)
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default()
     }
 }
 
@@ -330,36 +369,52 @@ impl<F: FnMut() -> u64> Issue for FnIssue<F> {
 
 impl Default for ByPath {
     fn default() -> Self {
-        ByPath(Rev::new())
+        ByPath(Links::new())
     }
 }
 
 impl ByPath {
     pub(crate) fn insert(&mut self, p: String, ino: u64) -> Option<u64> {
-        self.0.insert(&p, ino)
+        self.0.set(&p, ino)
+    }
+    /// Hard-link groups, read-only (edits go through [`Links`]).
+    pub(crate) fn names(&self) -> &NameMap {
+        &self.0.groups().0
+    }
+    /// `link(a, b)`: both name `ino` and join its hard-link group.
+    pub(crate) fn link(&mut self, a: &String, b: &String, ino: u64) {
+        self.0.link(a, b, ino)
+    }
+    /// Rename of one name (`from` renumbered `fresh`, `to` carries `ino`).
+    pub(crate) fn move_name(&mut self, from: &String, to: &String, ino: u64, fresh: u64) {
+        self.0.move_name(from, to, ino, fresh)
+    }
+    /// `p` stops naming `ino`; returns a surviving hard link.
+    pub(crate) fn forget(&mut self, p: &String, ino: u64, fresh: u64) -> Option<String> {
+        self.0.forget(p, ino, fresh)
     }
     pub(crate) fn get(&self, p: &str) -> Option<&u64> {
-        self.0.store().fwd.get(p)
+        self.0.rev().store().fwd.get(p)
     }
     pub(crate) fn contains_key(&self, p: &str) -> bool {
-        self.0.store().fwd.contains_key(p)
+        self.0.rev().store().fwd.contains_key(p)
     }
     pub(crate) fn len(&self) -> usize {
-        self.0.store().fwd.len()
+        self.0.rev().store().fwd.len()
     }
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.store().fwd.is_empty()
+        self.0.rev().store().fwd.is_empty()
     }
     pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
-        self.0.store().fwd.keys()
+        self.0.rev().store().fwd.keys()
     }
     pub(crate) fn iter(&self) -> alloc::collections::btree_map::Iter<'_, String, u64> {
-        self.0.store().fwd.iter()
+        self.0.rev().store().fwd.iter()
     }
     /// Names whose number is `ino` (the `has(ino, _)` row, proved equal to
     /// `fwd^-1(ino)` by `by_path::Rev::paths_exact`): O(log n + hits).
     pub(crate) fn paths_of(&self, ino: u64) -> impl Iterator<Item = &String> {
-        self.0.store().rev.get(&ino).into_iter().flatten()
+        self.0.rev().store().rev.get(&ino).into_iter().flatten()
     }
     /// Replace every number `from` with `f()` (portable load issuing
     /// reserved orphan numbers).
@@ -368,7 +423,7 @@ impl ByPath {
     }
     #[cfg(test)]
     fn consistent(&self) -> bool {
-        let Maps { fwd, rev } = self.0.store();
+        let Maps { fwd, rev } = self.0.rev().store();
         fwd.iter()
             .all(|(p, i)| rev.get(i).is_some_and(|s| s.contains(p)))
             && rev
@@ -381,7 +436,7 @@ impl<'a> IntoIterator for &'a ByPath {
     type Item = (&'a String, &'a u64);
     type IntoIter = alloc::collections::btree_map::Iter<'a, String, u64>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.store().fwd.iter()
+        self.0.rev().store().fwd.iter()
     }
 }
 
@@ -1805,7 +1860,13 @@ impl VfsState {
                     )
             };
             let t = &self.inos;
-            let linked = t.names.get(&ino).into_iter().flatten().map(String::as_str);
+            let linked = t
+                .by_path
+                .names()
+                .get(&ino)
+                .into_iter()
+                .flatten()
+                .map(String::as_str);
             // Reverse index: O(log n + hits), not a table scan (K-b3).
             let renamed = t.by_path.paths_of(ino).map(String::as_str);
             // Probe order: current name, birth name, then the inode's own
@@ -1873,7 +1934,8 @@ impl VfsState {
             return 0;
         }
         self.inos
-            .names
+            .by_path
+            .names()
             .get(&self.ino(norm))
             .map_or(1, |n| n.len().max(1) as u64)
     }
@@ -1903,14 +1965,7 @@ impl VfsState {
         }
         let ino = self.ino(path);
         let t = Arc::make_mut(&mut self.inos);
-        t.by_path.insert(path.to_string(), fresh_ino());
-        let names = t.names.get_mut(&ino)?;
-        names.remove(path);
-        let heir = names.first().cloned();
-        if names.len() <= 1 {
-            t.names.remove(&ino);
-        }
-        heir
+        t.by_path.forget(&path.to_string(), ino, fresh_ino())
     }
 
     /// Remove name `path` from the charges, handing its byte charge to a
@@ -2171,7 +2226,7 @@ impl VfsState {
     /// stay charged once, to `path`: with `new_payload` the others' charges
     /// (for the old bytes) are released, otherwise they move to `path`.
     fn sync_links(&mut self, path: &str, new_payload: bool) {
-        let Some(names) = self.inos.names.get(&self.ino(path)) else {
+        let Some(names) = self.inos.by_path.names().get(&self.ino(path)) else {
             return;
         };
         let Some(entry) = self.overlay.get(path).cloned() else {
@@ -2212,11 +2267,7 @@ impl VfsState {
         self.overlay.insert(new.clone(), entry);
         let ino = self.ino(&old);
         let t = Arc::make_mut(&mut self.inos);
-        t.by_path.insert(old.clone(), ino);
-        t.by_path.insert(new.clone(), ino);
-        let names = t.names.entry(ino).or_default();
-        names.insert(old);
-        names.insert(new);
+        t.by_path.link(&old, &new, ino);
         Ok(())
     }
 
@@ -2447,7 +2498,7 @@ impl VfsState {
         self.inos
             .by_path
             .get(&path)
-            .and_then(|ino| self.inos.names.get(ino))
+            .and_then(|ino| self.inos.by_path.names().get(ino))
             .filter(|names| names.contains(&path))
             .and_then(|names| {
                 names
@@ -2841,7 +2892,8 @@ impl VfsState {
             same_ino: dst_k != Kind::Absent
                 && self
                     .inos
-                    .names
+                    .by_path
+                    .names()
                     .get(&self.ino(&old))
                     .is_some_and(|n| n.contains(&new)),
             dst_nonempty: dst_k == Kind::Dir && !self.descendants(&new).is_empty(),
@@ -2893,7 +2945,8 @@ impl VfsState {
                 .is_some_and(|o| o.name == new && o.refs.iter().any(|w| w.strong_count() != 0))
                 && !s
                     .inos
-                    .names
+                    .by_path
+                    .names()
                     .get(&ino)
                     .is_some_and(|names| names.iter().any(|name| name != &new));
             let added = copied_up
@@ -2921,12 +2974,7 @@ impl VfsState {
                 t.dir_id.insert(to.clone(), id);
                 t.dir_name.insert(id, to.clone());
             }
-            t.by_path.insert(from.clone(), fresh_ino());
-            t.by_path.insert(to.clone(), ino);
-            if let Some(names) = t.names.get_mut(&ino) {
-                names.remove(&from);
-                names.insert(to.clone());
-            }
+            t.by_path.move_name(&from, &to, ino, fresh_ino());
             if self.open.opens.get(&ino).is_some_and(|o| o.name == from) {
                 if let Some(o) = Arc::make_mut(&mut self.open).opens.get_mut(&ino) {
                     o.name = to;
@@ -3111,7 +3159,7 @@ impl VfsState {
     /// its canonical (smallest live) name becomes `Linked` to it, so applying
     /// the delta keeps one inode (sharing, `st_nlink`) instead of copies.
     fn link_diff(&self, diff: &mut [VfsDiffEntry]) {
-        if self.inos.names.is_empty() {
+        if self.inos.by_path.names().is_empty() {
             return;
         }
         let changed: alloc::collections::BTreeSet<String> =
@@ -3120,7 +3168,7 @@ impl VfsState {
             let VfsChangeKind::FileModified { size, .. } = e.kind else {
                 continue;
             };
-            let Some(names) = self.inos.names.get(&self.ino(&e.path)) else {
+            let Some(names) = self.inos.by_path.names().get(&self.ino(&e.path)) else {
                 continue;
             };
             let live = |n: &&String| {
@@ -4344,6 +4392,31 @@ mod tests {
     }
 
     #[test]
+    fn link_groups_stay_within_by_path() {
+        let mut v = VfsState::new(1 << 20);
+        let within = |v: &VfsState| {
+            let b = &v.inos.by_path;
+            b.consistent()
+                && b.names()
+                    .iter()
+                    .all(|(i, ns)| ns.iter().all(|p| b.get(p) == Some(i)))
+        };
+        v.write_file("/", "/a", b"x").unwrap();
+        v.link("/", "/a", "/b").unwrap();
+        v.link("/", "/b", "/c").unwrap();
+        assert!(within(&v) && v.nlink("/a") == 3);
+        v.rename("/", "/b", "/d", false).unwrap();
+        assert!(within(&v) && v.nlink("/d") == 3);
+        v.write_file("/", "/e", b"y").unwrap();
+        v.rename("/", "/e", "/c", false).unwrap();
+        assert!(within(&v) && v.nlink("/a") == 2);
+        v.unlink("/", "/a").unwrap();
+        assert!(within(&v) && v.nlink("/d") == 1);
+        let ino = v.ino("/d");
+        assert!(v.inos.by_path.names().get(&ino).is_none());
+    }
+
+    #[test]
     fn by_path_reverse_index_stays_consistent() {
         let mut b = ByPath::default();
         b.insert("/a".into(), 3);
@@ -4873,11 +4946,14 @@ mod rooted;
 pub(crate) use rooted::DirectoryMutation;
 pub use rooted::DirectoryPin;
 
-#[path = "rollback_cost.rs"]
-mod rollback_cost;
 #[path = "by_path.rs"]
 mod by_path;
-use by_path::{Issue, Rev, Store};
+#[path = "rollback_cost.rs"]
+mod rollback_cost;
+use by_path::{Issue, Store};
+#[path = "ino_names.rs"]
+mod ino_names;
+use ino_names::{Groups, Links};
 use rollback_cost::{Probe, Tally};
 
 /// [`Probe`] over a closure (rollback re-homing: is candidate `i` the fd's
@@ -4923,7 +4999,7 @@ mod kani_rollback_cost {
         }
         let work = v.rollback_counted(&snap);
         let t = &snap.inos;
-        let links = t.names.get(&ino).map_or(0, |s| s.len());
+        let links = t.by_path.names().get(&ino).map_or(0, |s| s.len());
         let hits = t.by_path.paths_of(ino).count();
         assert!(work <= snap.open.orphans.len() + 2 + links + hits);
     }
