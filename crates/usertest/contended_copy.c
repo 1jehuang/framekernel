@@ -7,6 +7,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -40,16 +41,19 @@ static void receive(int fd, void *p, size_t n) {
     }
 }
 
-enum mode { shared_output, shared_input, both_implicit };
+enum mode { shared_output, shared_input, both_implicit, sendfile_positioned, sendfile_implicit };
 struct positions { off_t src, dst; };
 
 static void transfer(int src, int dst, off_t pos, enum mode mode) {
     for (int i = 0; i < per_writer; ++i) {
         off_t next = pos + (off_t)sizeof(record);
-        ssize_t n = copy_file_range(src, mode == shared_output ? &pos : NULL,
+        bool use_sendfile = mode == sendfile_positioned || mode == sendfile_implicit;
+        ssize_t n = use_sendfile
+            ? sendfile(dst, src, mode == sendfile_positioned ? &pos : NULL, sizeof(record))
+            : copy_file_range(src, mode == shared_output ? &pos : NULL,
                                     dst, mode == shared_input ? &pos : NULL, sizeof(record), 0);
-        if (n < 0) err(1, "copy_file_range");
-        if (n != sizeof(record) || (mode != both_implicit && pos != next))
+        if (n < 0) err(1, use_sendfile ? "sendfile" : "copy_file_range");
+        if (n != sizeof(record) || (mode != both_implicit && mode != sendfile_implicit && pos != next))
             errx(1, "incomplete transfer at iteration %d", i);
     }
 }
@@ -64,13 +68,15 @@ int main(int argc, char **argv) {
     enum mode mode = shared_output;
     if (argc == 2 && strcmp(argv[1], "--shared-input") == 0) mode = shared_input;
     else if (argc == 2 && strcmp(argv[1], "--both-implicit") == 0) mode = both_implicit;
-    else if (argc != 1) errx(1, "usage: %s [--shared-input|--both-implicit]", argv[0]);
+    else if (argc == 2 && strcmp(argv[1], "--sendfile-positioned") == 0) mode = sendfile_positioned;
+    else if (argc == 2 && strcmp(argv[1], "--sendfile-implicit") == 0) mode = sendfile_implicit;
+    else if (argc != 1) errx(1, "usage: %s [--shared-input|--both-implicit|--sendfile-positioned|--sendfile-implicit]", argv[0]);
     int src = scratch(), dst = scratch(), gate[2];
     for (uint32_t id = 0; id < total; ++id) {
         record r = {id, ~id};
         send_exact(src, r, sizeof r);
     }
-    if (mode != shared_output && lseek(src, 0, SEEK_SET) < 0) err(1, "rewind source");
+    if (mode != shared_output && mode != sendfile_positioned && lseek(src, 0, SEEK_SET) < 0) err(1, "rewind source");
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, gate) < 0) err(1, "socketpair");
     pid_t pid = fork();
     if (pid < 0) err(1, "fork");
@@ -118,7 +124,7 @@ int main(int argc, char **argv) {
         printf(" source_parent_offset=%jd source_child_offset=%jd",
                (intmax_t)parent_pos.src, (intmax_t)child_pos.src);
     if (mode != shared_input) {
-        const char *prefix = mode == both_implicit ? "destination_" : "";
+        const char *prefix = mode != shared_output ? "destination_" : "";
         printf(" %sparent_offset=%jd %schild_offset=%jd", prefix, (intmax_t)parent_pos.dst,
                prefix, (intmax_t)child_pos.dst);
     }
