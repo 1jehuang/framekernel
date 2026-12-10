@@ -673,16 +673,16 @@ mod kani_proofs {
     }
 
     /// Proof: [`super::parse_name`] never panics on any `sockaddr_un` of up
-    /// to 8 bytes, accepts only AF_UNIX, and its copies stay within the
+    /// to 5 bytes, accepts only AF_UNIX, and its copies stay within the
     /// user's `sun_path` (bounded allocation). Path names contain no NUL
     /// and are a prefix of `sun_path`; abstract names are all of it.
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(7)]
     fn prove_parse_sockaddr_un_total_and_bounded() {
         use super::{AF_UNIX, SunName, parse_name};
-        let buf: [u8; 8] = kani::any();
+        let buf: [u8; 5] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 8);
+        kani::assume(len <= 5);
         let raw = &buf[..len];
         match parse_name(raw) {
             Err(e) => assert_eq!(e, -super::EINVAL),

@@ -1099,6 +1099,10 @@ impl Stack {
 }
 
 #[cfg(test)]
+#[path = "inet_egress_tests.rs"]
+mod egress_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
