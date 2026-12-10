@@ -118,6 +118,79 @@ mod cost_proofs {
             assert_eq!(arm[1].0, 0x380);
         }
     }
+
+    /// K-d BSP idle across a whole sleep, on the production plan and the
+    /// exact LAPIC writes `trap::idle_until_deadline` performs. Time is kept
+    /// in `ns * counts_per_ms` units so a one-shot of `c` counts elapses
+    /// exactly `c * 1e6`. For any calibrated timer and any pending deadline
+    /// within the 32-bit count range:
+    /// * no halt ever leaves the periodic bit (17) set or arms a masked
+    ///   timer while a deadline is pending: zero periodic idle ticks;
+    /// * every halt but the last wakes strictly before the deadline, and
+    ///   the loop ends with the deadline met (overshoot < one LAPIC count)
+    ///   after at most 3 timer interrupts (deadline re-read in whole ns);
+    /// * with no deadline pending the timer is masked (bit 16): no timer
+    ///   interrupt at all.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn cost_bsp_idle_zero_ticks_deadline_met() {
+        // Concrete calibrations (symbolic cpm makes the u128 products
+        // intractable): edge 1, Nitro ~6_250, QEMU 62_500, 16 GHz bus.
+        let cpm: u32 = match kani::any::<u8>() % 4 {
+            0 => 1,
+            1 => 6_250,
+            2 => 62_500,
+            _ => 1_000_000,
+        };
+        let left: u64 = kani::any();
+        let mut x = left as u128 * cpm as u128;
+        kani::assume(x <= u32::MAX as u128 * 1_000_000);
+        let mut irqs = 0u32;
+        loop {
+            // ns left as the kernel computes it from the deadline.
+            // (floor(x / cpm), stated without a symbolic division).
+            let ns: u64 = kani::any();
+            kani::assume(ns as u128 * cpm as u128 <= x && x < (ns as u128 + 1) * cpm as u128);
+            let plan = idle_timer_plan(Some(ns), cpm);
+            let arm = idle_lapic_arm(plan, 0x20).unwrap();
+            assert_eq!(arm[0].1 & (1 << 17), 0, "periodic tick while idle");
+            assert_eq!(arm[0].1 & (1 << 16), 0, "deadline pending but masked");
+            let IdleTimer::OneShot(c) = plan else {
+                panic!()
+            };
+            irqs += 1;
+            let used = c as u128 * 1_000_000;
+            if used >= x {
+                // Fired at or past the deadline: by less than one count.
+                assert!(used - x < 1_000_000);
+                break;
+            }
+            x -= used;
+            assert!(irqs < 3);
+        }
+        assert!(irqs <= 3);
+        let off = idle_lapic_arm(idle_timer_plan(None, cpm), 0x20).unwrap();
+        assert_eq!(off[0].1 & (1 << 16), 1 << 16);
+    }
+
+    /// One-step deadline arithmetic for symbolic calibration over the full
+    /// supported range (1..=1_000_000 counts/ms, any ns): the one-shot fires
+    /// by the deadline (or is the minimum 1 count) and wastes less than one
+    /// count of sleep (no extra wake), unless clamped at `u32::MAX`.
+    #[kani::proof]
+    fn prove_idle_one_shot_conversion_symbolic_cpm() {
+        let cpm: u32 = kani::any();
+        kani::assume(cpm >= 1 && cpm <= 1_000_000);
+        let ns: u64 = kani::any();
+        let IdleTimer::OneShot(c) = idle_timer_plan(Some(ns), cpm) else {
+            panic!("pending deadline must arm a one-shot")
+        };
+        let x = ns as u128 * cpm as u128;
+        let c = c as u128;
+        assert!(c >= 1);
+        assert!(c == 1 || c * 1_000_000 <= x);
+        assert!(c == u32::MAX as u128 || x < (c + 1) * 1_000_000);
+    }
 }
 
 #[cfg(test)]
