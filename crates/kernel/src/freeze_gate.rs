@@ -428,6 +428,17 @@ where
 // unmaps, captures and thaws (by any task, thawed clones included), every
 // thaw maps each slot's pages to frames whose contents are exactly those
 // at capture, and resumes each slot from its captured register frame.
+// That production implements this rule is proved in hal per decision, not
+// as one refinement: `paging::fork_plan` (Verus, root
+// `crates/hal/verus/fork_plan.rs`) fixes what `clone_user_pml4` does with
+// each root slot (`root_slot`: kernel half copied verbatim, user links
+// shared, nothing outside the user slots), which leaves become CoW
+// (`cow_candidate`/`cow_mark_entry`: never hardware-writable after fork,
+// logical W kept, generation bumped), the write fault (`cow_break_step`:
+// in place only when unshared) and teardown (`destroy_entry`: shared links
+// and leaves drop a `cowref` reference, the last one frees). Still trusted:
+// that the walkers apply these per entry, and the `cowref` table counts
+// mappings exactly (its step function is proved in `cowref_step`).
 #[cfg(verus_keep_ghost)]
 verus! {
 

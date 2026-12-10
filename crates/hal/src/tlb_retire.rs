@@ -202,6 +202,28 @@ pub(crate) fn retire_cleared<L: LeafRetire>(l: &mut L) -> Result<(u64, Reclaim),
     Ok((e, reclaim_leaf(e, acked)))
 }
 
+/// Whole-tree path (`destroy_user_pml4`): establish that the root is
+/// unloaded (`clear`: no CPU starts a new walk of it), always shoot down
+/// every CPU (full flush, paging-structure caches included), then decide
+/// with [`may_release`]. The tables and leaves of the tree are released
+/// only under [`acked_after_clear`].
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        match r {
+            Ok(rel) => final(l).cleared_at() is Some
+                && (rel ==> acked_after_clear(*final(l))),
+            Err(_) => true,
+        },
+))]
+pub(crate) fn retire_tree<L: LeafRetire>(l: &mut L) -> Result<bool, &'static str> {
+    match l.clear() {
+        Ok(_) => {}
+        Err(x) => return Err(x),
+    }
+    let acked = l.shootdown();
+    Ok(may_release(true, acked))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

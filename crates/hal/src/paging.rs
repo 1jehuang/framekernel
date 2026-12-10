@@ -19,75 +19,30 @@ pub use pt_core::{
 #[cfg(any(test, kani, target_os = "uefi", target_os = "none"))]
 use pt_core::{checked_leaf_4k, is_canonical_address};
 
-/// A leaf fork aliases (one more `shared_refs` reference) instead of copying
-/// or CoW-marking: a read-only CAS frame, or a `FLAG_SHM` page (W allowed).
-#[inline]
-pub const fn is_alias_leaf(e: u64) -> bool {
-    e & FLAG_SHARED != 0 && (e & FLAG_WRITABLE == 0 || e & FLAG_SHM != 0)
-}
-
-/// A level-1 entry live fork may CoW-mark: a present private user leaf
-/// (never `FLAG_SHARED`, so never a CAS or `FLAG_SHM` page), not global, not
-/// huge, not W+X.
-#[inline]
-pub const fn cow_candidate(e: u64) -> bool {
-    e & (FLAG_PRESENT | FLAG_USER | FLAG_SHARED | FLAG_HUGE | (1 << 8)) == FLAG_PRESENT | FLAG_USER
-        && !PageFlags(e).is_wx_violation()
-}
-
-const COW_GEN_ONE: u64 = 1 << 53;
-
-/// Write-protect a private leaf for fork CoW: clear W, set `FLAG_COW`, keep
-/// the logical write permission in `FLAG_COW_W`, bump the generation.
-#[inline]
-pub const fn cow_mark_entry(e: u64) -> u64 {
-    let w = if e & (FLAG_WRITABLE | FLAG_COW_W) != 0 {
-        FLAG_COW_W
-    } else {
-        0
-    };
-    let generation = (e & COW_GEN_MASK).wrapping_add(COW_GEN_ONE) & COW_GEN_MASK;
-    (e & !(FLAG_WRITABLE | COW_SOFT)) | FLAG_COW | w | generation
-}
-
-/// The writable private leaf that replaces a broken `FLAG_COW` leaf `e`,
-/// mapping `frame` (the same frame when reused in place).
-#[inline]
-pub const fn cow_break_entry(e: u64, frame: u64) -> u64 {
-    const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
-    (e & !(ADDR | COW_SOFT)) | (frame & ADDR) | FLAG_WRITABLE
-}
-
-/// What a CoW write fault does with leaf `e` whose frame is (`shared`) or
-/// is not referenced by another mapping. Pure: decided before any copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CowStep {
-    /// Already a writable user leaf (broken by another CPU): flush, retry.
-    AlreadyWritable,
-    /// Not a writable CoW leaf: a genuine protection fault.
-    NotCow,
-    /// Sole mapping left: this entry (same frame, W set) is installed.
-    InPlace(u64),
-    /// Still shared: copy into a fresh private frame, then install.
-    Copy,
-}
-
-/// The decision `cow_fault` takes for leaf `e` (`prove_cow_break_never_exposes_shared_frame`).
-#[inline]
-pub const fn cow_break_step(e: u64, shared: bool) -> CowStep {
-    if e & (FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER) == FLAG_PRESENT | FLAG_WRITABLE | FLAG_USER {
-        return CowStep::AlreadyWritable;
-    }
-    if e & (FLAG_PRESENT | FLAG_USER | FLAG_COW | FLAG_COW_W)
-        != FLAG_PRESENT | FLAG_USER | FLAG_COW | FLAG_COW_W
-    {
-        return CowStep::NotCow;
-    }
-    if !shared {
-        return CowStep::InPlace(cow_break_entry(e, e & 0x000F_FFFF_FFFF_F000));
-    }
-    CowStep::Copy
-}
+#[path = "fork_plan.rs"]
+pub(crate) mod fork_plan;
+// The fork/CoW/teardown decisions are Verus-verified in `fork_plan`; its bit
+// constants must be the page-table format's.
+const _: () = assert!(
+    fork_plan::W == FLAG_WRITABLE
+        && fork_plan::P == FLAG_PRESENT
+        && fork_plan::U == FLAG_USER
+        && fork_plan::HUGE == FLAG_HUGE
+        && fork_plan::SHARED == FLAG_SHARED
+        && fork_plan::PROT_NONE == FLAG_PROT_NONE
+        && fork_plan::COW == FLAG_COW
+        && fork_plan::COW == crate::pt_share::TBL_SHARED
+        && fork_plan::COW_W == FLAG_COW_W
+        && fork_plan::SHM == FLAG_SHM
+        && fork_plan::GEN_MASK == COW_GEN_MASK
+        && fork_plan::COW_SOFT == COW_SOFT
+        && fork_plan::NX == FLAG_NO_EXECUTE
+        && fork_plan::ADDR == pt_core::ADDR
+        && fork_plan::KERNEL_HALF == pt_core::KERNEL_HALF_SLOT
+);
+pub use fork_plan::{
+    CowStep, cow_break_entry, cow_break_step, cow_candidate, cow_mark_entry, is_alias_leaf,
+};
 
 /// Outcome of [`cow_fault`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -777,17 +732,40 @@ mod x86_64 {
         }
     }
 
+    /// `tlb_retire::LeafRetire` adapter of a whole user tree: `clear` is the
+    /// check that the root is loaded nowhere this kernel can still load it
+    /// from (not this CPU's CR3, not the serialized-fork child); `shootdown`
+    /// the full flush of every CPU. Checked by `verify-frame-release-sites.py`.
+    struct RootAt {
+        root: u64,
+        user_root: bool,
+    }
+
+    impl crate::tlb_retire::LeafRetire for RootAt {
+        fn clear(&mut self) -> Result<u64, &'static str> {
+            if self.root == read_cr3()
+                || SERIAL_CHILD.load(Ordering::Acquire) == self.root
+                || self.root == 0
+            {
+                return Err("cannot destroy active or serialized-fork address space");
+            }
+            Ok(self.root)
+        }
+
+        fn shootdown(&mut self) -> bool {
+            crate::tlb::flush_all_cpus_scoped(self.user_root)
+        }
+    }
+
     /// Free every user leaf (dropping `FLAG_SHARED` references), every user
     /// table and the root.
     pub fn destroy_user_pml4(root: u64) -> Result<(), &'static str> {
         let root = root & ADDR_MASK;
-        if root == read_cr3() || SERIAL_CHILD.load(Ordering::Acquire) == root || root == 0 {
-            return Err("cannot destroy active or serialized-fork address space");
-        }
         // Paging-structure caches on other CPUs may still reference these
-        // tables: free nothing until every CPU acknowledged a full flush.
+        // tables: free nothing until every CPU acknowledged a full flush
+        // issued after the root was found unloaded (Verus `retire_tree`).
         let user_root = root != crate::tlb::kernel_root() && crate::tlb::kernel_root() != 0;
-        if !crate::tlb_retire::may_release(true, crate::tlb::flush_all_cpus_scoped(user_root)) {
+        if !crate::tlb_retire::retire_tree(&mut RootAt { root, user_root })? {
             return Err("TLB shootdown not acknowledged; address space leaked");
         }
         // Every CPU dropped all PCIDs' entries above: the PCID may be reused.
@@ -1896,10 +1874,10 @@ mod x86_64 {
         // Install a leaf only while the path is still private to `root` and
         // still leads to `slot` (a racing fork may have re-shared it).
         // `None`: the path changed, let the access fault again.
-        let install = |e: u64, ne: u64| -> Option<bool> {
+        let install = |v: u64, e: u64, ne: u64| -> Option<bool> {
             let _g = pt_share_hw::lock(root);
-            if pt_share_hw::make_path_private(root, va).is_err()
-                || !leaf_slot(root, va).is_some_and(|s| core::ptr::eq(s, slot))
+            if pt_share_hw::make_path_private(root, v).is_err()
+                || !leaf_slot(root, v).is_some_and(|s| core::ptr::eq(s, slot))
             {
                 return None;
             }
@@ -1924,7 +1902,7 @@ mod x86_64 {
                 CowStep::InPlace(ne) => {
                     // Sole mapping left: re-enable W in place. Upgrading needs only
                     // a local invalidation (other CPUs refault and see W).
-                    match install(e, ne) {
+                    match install(va, e, ne) {
                         Some(true) => {
                             flush_local(va);
                             return CowFault::Resolved;
@@ -1961,37 +1939,51 @@ mod x86_64 {
                 )
             };
             let ne = cow_break_entry(e, new.addr());
-            match install(e, ne) {
-                Some(true) => {}
-                Some(false) => {
-                    mm::dealloc_frame(new);
-                    continue;
+            // Install `ne` in place of `e` (the clear), then shoot down `va`
+            // and drop this mapping's reference on `old` only once every CPU
+            // acknowledged; otherwise leak it (Verus `retire_replaced`).
+            let mut raced = false;
+            match cow_break_commit(va, old, |v| match install(v, e, ne) {
+                Some(true) => Ok(e),
+                lost => {
+                    raced = lost.is_some();
+                    Err("CoW break install lost")
                 }
-                None => {
+            }) {
+                // The leaf owns `new` now.
+                Ok(_) => core::mem::forget(new),
+                Err(_) => {
                     mm::dealloc_frame(new);
-                    return CowFault::Resolved;
+                    if raced {
+                        continue;
+                    }
                 }
             }
-            // The leaf owns `new` now. Other CPUs may still cache the old
-            // read-only translation: drop this mapping's reference on `old`
-            // only once every CPU acknowledged; otherwise leak it.
-            core::mem::forget(new);
-            cow_break_commit(va, old);
             return CowFault::Resolved;
         }
     }
 
-    /// Release the broken leaf's old frame reference after a shootdown of
-    /// `va`. `false`: not acknowledged, the reference is leaked (never freed
-    /// while a stale TLB entry could still read it). chick owns hardening.
-    pub(super) fn cow_break_commit(va: u64, old: u64) -> bool {
-        if crate::tlb_retire::may_release(true, flush_tlb(va)) {
+    /// Replace the CoW leaf at `vaddr` (`install`, the compare-exchange of
+    /// the broken leaf, run first), shoot `vaddr` down, then release the old
+    /// frame `old`'s reference (`dealloc_frame` drops one `cowref` mapping
+    /// and frees only the last). `Ok(false)`: not acknowledged, the
+    /// reference is leaked (never freed while a stale TLB entry could still
+    /// read it). `Err`: the install lost, nothing changed.
+    pub(super) fn cow_break_commit(
+        vaddr: u64,
+        old: u64,
+        install: impl FnOnce(u64) -> Result<u64, &'static str>,
+    ) -> Result<bool, &'static str> {
+        let (_, release) = crate::tlb_retire::retire_replaced(&mut LeafAt {
+            vaddr,
+            clear: Some(|| install(vaddr)),
+        })?;
+        if release {
             mm::dealloc_frame(PhysFrame::from_cleared_leaf(old));
-            true
         } else {
             COW_LEAKED_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            false
         }
+        Ok(release)
     }
 
     /// After a CoW fork marked the active parent's leaves read-only: every
@@ -3180,26 +3172,20 @@ mod fork_tree {
         if level != 0 {
             let indices = if level == 4 { 0..256 } else { 0..512 };
             for i in indices {
-                let e = m.entry(table, i);
-                if level == 4 && e & FLAG_USER == 0 {
-                    continue;
-                }
-                let live = if level == 1 {
-                    leaf_live(e)
-                } else {
-                    e & FLAG_PRESENT != 0
-                };
-                if !live || (level > 1 && e & FLAG_HUGE != 0) {
-                    continue;
-                }
-                if level == 1 && e & FLAG_SHARED != 0 {
-                    m.unshare(e & ADDRESS);
-                } else if level > 1 && crate::pt_share::is_shared_link(e) && m.cow_put(e & ADDRESS)
-                {
-                    // Lazily shared table (O(1) fork): another link still
-                    // holds it and its subtree; only our reference goes.
-                } else {
-                    destroy(m, e & ADDRESS, level - 1);
+                // Verified decision (Verus `fork_plan::destroy_entry`): the
+                // kernel half and absent/huge entries are never released;
+                // each live user entry exactly once, by its kind.
+                match super::fork_plan::destroy_entry(level, i, m.entry(table, i)) {
+                    super::fork_plan::Teardown::Skip => {}
+                    super::fork_plan::Teardown::Unshare(a) => m.unshare(a),
+                    super::fork_plan::Teardown::PutLink(a) => {
+                        // Lazily shared table (O(1) fork): while another link
+                        // holds it and its subtree, only our reference goes.
+                        if !m.cow_put(a) {
+                            destroy(m, a, level - 1);
+                        }
+                    }
+                    super::fork_plan::Teardown::Private(a) => destroy(m, a, level - 1),
                 }
             }
         }
@@ -3330,8 +3316,9 @@ mod fork_tree {
         src: u64,
         cow: bool,
     ) -> Result<u64, &'static str> {
+        use super::fork_plan::{RootSlot, root_slot};
         for i in 2..512 {
-            if m.entry(src, i) & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT | FLAG_USER {
+            if root_slot(i, m.entry(src, i)) == RootSlot::Reject {
                 return Err("user mapping outside reserved fork slots");
             }
         }
@@ -3340,15 +3327,11 @@ mod fork_tree {
         // deep-copied by `populate`; nothing kernel lives below slot 256
         // once paging::init dropped the boot identity map. A root created
         // before that still carries it supervisor-only in slot 0: share it.
-        let s0 = m.entry(src, 0);
-        if s0 & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT {
-            m.set(dst, 0, s0);
-        }
-        // Kernel-half direct map (slots 256..511): shared, supervisor-only.
-        for i in 256..512 {
-            let e = m.entry(src, i);
-            if e & FLAG_PRESENT != 0 {
-                m.set(dst, i, e & !FLAG_USER);
+        // Kernel-half direct map (slots 256..511): shared verbatim,
+        // supervisor-only (Verus `fork_plan::root_slot`).
+        for i in (0..1).chain(256..512) {
+            if let RootSlot::Kernel(k) = root_slot(i, m.entry(src, i)) {
+                m.set(dst, i, k);
             }
         }
         if let Err(e) = populate(m, src, dst, 4, cow) {
@@ -3469,31 +3452,32 @@ mod fork_tree {
     }
 
     pub(super) fn share_tree(m: &mut impl ForkMemory, src: u64) -> Result<u64, &'static str> {
+        use super::fork_plan::{RootSlot, root_slot};
         for i in 2..512 {
-            if m.entry(src, i) & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT | FLAG_USER {
+            if root_slot(i, m.entry(src, i)) == RootSlot::Reject {
                 return Err("user mapping outside reserved fork slots");
             }
         }
         let dst = m.alloc_zero()?;
-        let s0 = m.entry(src, 0);
-        if s0 & (FLAG_PRESENT | FLAG_USER) == FLAG_PRESENT {
-            m.set(dst, 0, s0);
-        }
-        for i in 256..512 {
-            let e = m.entry(src, i);
-            if e & FLAG_PRESENT != 0 {
-                m.set(dst, i, e & !FLAG_USER);
+        // Kernel half and a supervisor-only slot 0: copied verbatim
+        // (Verus `fork_plan::root_slot`: never user-accessible).
+        for i in (0..1).chain(256..512) {
+            if let super::fork_plan::RootSlot::Kernel(k) =
+                super::fork_plan::root_slot(i, m.entry(src, i))
+            {
+                m.set(dst, i, k);
             }
         }
         for i in 0..2 {
             let mut e = m.entry(src, i);
             loop {
-                if e & (FLAG_PRESENT | FLAG_USER) != FLAG_PRESENT | FLAG_USER {
-                    break;
-                }
-                if e & FLAG_HUGE != 0 {
-                    destroy(m, dst, 4);
-                    return Err("unsupported user mapping in serialized fork");
+                match root_slot(i, e) {
+                    RootSlot::Link => {}
+                    RootSlot::Huge => {
+                        destroy(m, dst, 4);
+                        return Err("unsupported user mapping in serialized fork");
+                    }
+                    _ => break,
                 }
                 if !m.cow_share(e & ADDRESS) {
                     // Reference count saturated: copy this slot eagerly.

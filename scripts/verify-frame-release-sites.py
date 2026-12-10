@@ -34,7 +34,7 @@ SINKS = [
     r"\bbreak_share\(va,",
 ]
 
-GATES = ("tlb_retire::may_release(", "reclaim_leaf(", "tlb_retire::retire_replaced(", "tlb_retire::retire_cleared(")
+GATES = ("tlb_retire::may_release(", "reclaim_leaf(", "tlb_retire::retire_replaced(", "tlb_retire::retire_cleared(", "tlb_retire::retire_tree(")
 # A release decided by a raw ack instead of a gate.
 RAW = re.compile(r"\|\|\s*flush_tlb\(|\bif ok \{|\bif acked \{")
 
@@ -157,6 +157,9 @@ COMPOSED = {
     "map_4k_shared": ("retire_replaced", "walk::map_4k_soft_in("),
     "map_4k_shm": ("retire_replaced", "walk::map_4k_soft_in("),
     "unmap_4k_entry": ("retire_cleared", "walk::unmap_4k_entry_in("),
+    # CoW break: the clear is the caller's compare-exchange install of the
+    # broken leaf at `vaddr` (Verus `retire_replaced`).
+    "cow_break_commit": ("retire_replaced", "install("),
 }
 # Batched paths: every leaf clear of a chunk precedes its one shootdown.
 BATCHED = {
@@ -209,7 +212,7 @@ def check_premises(src, spans):
             errs.append(f"`{fn}` does not retire its leaf through tlb_retire::{gate}(&mut LeafAt {{..}})")
             continue
         lit = body[g:brace_end(body, body.find("{", g))]
-        if not re.search(r"LeafAt \{\s*vaddr,\s*clear: Some\(\|\| \{", lit):
+        if not re.search(r"LeafAt \{\s*vaddr,\s*clear: Some\(\|\|", lit):
             errs.append(f"`{fn}` LeafAt does not shoot down the cleared vaddr")
         if not re.search(re.escape(prim) + r"[^;]*\bvaddr\b", lit):
             errs.append(f"`{fn}` clear closure does not run {prim}..vaddr..)")
@@ -220,6 +223,27 @@ def check_premises(src, spans):
             errs.append(f"`{fn}` writes a leaf outside the verified clear closure")
         if FLUSH.search(lit):
             errs.append(f"`{fn}` clear closure shoots down (ack may predate the clear)")
+    # Whole tree (destroy_user_pml4): unloaded check, then a full flush of
+    # every CPU, through Verus `retire_tree` and the `RootAt` adapter.
+    m = re.search(r"impl crate::tlb_retire::LeafRetire for RootAt \{", src)
+    if not m:
+        errs.append("RootAt adapter for tlb_retire::LeafRetire missing")
+    else:
+        body = src[m.end():brace_end(src, m.end() - 1)]
+        if not re.search(r"fn shootdown\(&mut self\) -> bool \{\s*crate::tlb::flush_all_cpus_scoped\(self\.user_root\)\s*\}", body):
+            errs.append("RootAt::shootdown is not exactly the all-CPU flush")
+        cl = re.search(r"fn clear\(&mut self\)[^{]*\{(.*?)Ok\(self\.root\)", body, re.S)
+        if not cl or "self.root == read_cr3()" not in cl.group(1) or "SERIAL_CHILD.load(Ordering::Acquire) == self.root" not in cl.group(1) or "return Err(" not in cl.group(1):
+            errs.append("RootAt::clear does not refuse the active / serialized-fork root")
+    if "destroy_user_pml4" in by:
+        a, b = by["destroy_user_pml4"]
+        body = src[a:b]
+        g, d = body.find("tlb_retire::retire_tree(&mut RootAt {"), body.find("super::destroy(&mut Hardware, root, 4)")
+        if not 0 <= g < d:
+            errs.append("destroy_user_pml4 frees the tree without retire_tree(&mut RootAt {..}) first")
+        if FLUSH.search(body):
+            errs.append("destroy_user_pml4 shoots down outside retire_tree")
+    errs += check_fork(src, by)
     for fn, prim in BATCHED.items():
         if fn not in by:
             errs.append(f"batched path `{fn}` missing")
@@ -246,13 +270,52 @@ def check_premises(src, spans):
     return errs
 
 
+# Fork CoW / teardown decisions run through Verus `fork_plan` (the CoW
+# rule `freeze_gate::ImgSt` assumes): (fn, required calls, forbidden text).
+FORK = {
+    "share_tree": (["root_slot(i, m.entry(src, i)) == RootSlot::Reject", "RootSlot::Kernel(k)", "match root_slot(i, e)", "m.cow_share(e & ADDRESS)", "crate::pt_share::shared_link(e)"], ["& !FLAG_USER", "FLAG_HUGE"]),
+    "clone_tree": (["root_slot(i, m.entry(src, i)) == RootSlot::Reject", "RootSlot::Kernel(k)"], ["& !FLAG_USER"]),
+    "destroy": (["fork_plan::destroy_entry(level, i, m.entry(table, i))", "if !m.cow_put(a) {"], ["is_shared_link", "leaf_live", "FLAG_SHARED"]),
+    "populate_slot": (["while cow_candidate(e) && m.cow_share(e & ADDRESS)", "m.cow_mark(src, i, e)"], []),
+    "cow_fault": (["match cow_break_step(e, shared)", "cow_break_commit(va, old, "], ["flush_tlb(", "dealloc_frame(PhysFrame::from_cleared_leaf"]),
+    "cow_mark": (["let marked = cow_mark_entry(expect);"], []),
+}
+OWN = re.compile(r"\bfn (cow_mark_entry|cow_candidate|cow_break_step|cow_break_entry|is_alias_leaf|root_slot|destroy_entry)\b")
+
+
+def check_fork(src, by):
+    errs = []
+    if not re.search(r'#\[path = "fork_plan\.rs"\]\s*pub\(crate\) mod fork_plan;', src):
+        errs.append("paging.rs does not compile the verified fork_plan.rs")
+    if not re.search(r"pub use fork_plan::\{\s*CowStep, cow_break_entry, cow_break_step, cow_candidate, cow_mark_entry, is_alias_leaf,?\s*\};", src):
+        errs.append("paging.rs CoW decisions are not the verified fork_plan ones")
+    for m in OWN.finditer(src):
+        errs.append(f"paging.rs redefines `{m.group(1)}` outside verified fork_plan")
+    spans = [x for x in fn_spans(src) if not test_region(src, x[1])]
+    for fn, (need, forbid) in FORK.items():
+        bodies = [src[a:b] for n, a, b in spans if n == fn]
+        if not bodies:
+            errs.append(f"fork path `{fn}` missing")
+        # `cow_fault` has a hosted stub (no paging); every other path must
+        # decide in every definition (both `cow_mark` impls).
+        need_in = [b for b in bodies if "CowFault::NotCow\n    }" not in b] if fn == "cow_fault" else bodies
+        if fn == "cow_fault" and len(need_in) != 1:
+            errs.append("expected exactly one paging `cow_fault`")
+        for body in need_in:
+            for r in need:
+                if r not in body:
+                    errs.append(f"`{fn}` does not run `{r}` (verified fork_plan decision)")
+        for body in bodies:
+            for f in forbid:
+                if f in body:
+                    errs.append(f"`{fn}` decides with raw `{f}` instead of fork_plan")
+    return errs
+
+
 MUTANTS = [
     ("map_4k_shm releases on a raw ack after its gate",
      "        if release {\n            release_leaf(old);\n        }\n        Ok(())\n    }\n\n    /// Unmap and return",
      "        if release || flush_tlb(vaddr) {\n            release_leaf(old);\n        }\n        Ok(())\n    }\n\n    /// Unmap and return"),
-    ("CoW commit frees the old frame without the gate",
-     "        if crate::tlb_retire::may_release(true, flush_tlb(va)) {\n            mm::dealloc_frame(PhysFrame::from_cleared_leaf(old));",
-     "        if flush_tlb(va) {\n            mm::dealloc_frame(PhysFrame::from_cleared_leaf(old));"),
     ("protect hands shared leaves to CoW break on a raw ack",
      "            if crate::tlb_retire::may_release(true, ok) {\n                for &(va, e, broken)",
      "            if ok {\n                for &(va, e, broken)"),
@@ -281,8 +344,32 @@ MUTANTS = [
      "            return None;\n        }\n        let e = {\n            let _g = pt_share_hw::private_path(root, vaddr).ok()?;\n            walk::unmap_4k_entry_in(&mut ActiveTables, root, vaddr)?\n        };\n        Some(super::StaleLeaf {\n            entry: e,\n            root,\n            seq: super::stale_tick(),",
      "            return None;\n        }\n        let t = super::stale_tick();\n        let e = {\n            let _g = pt_share_hw::private_path(root, vaddr).ok()?;\n            walk::unmap_4k_entry_in(&mut ActiveTables, root, vaddr)?\n        };\n        Some(super::StaleLeaf {\n            entry: e,\n            root,\n            seq: t,"),
     ("destroy_user_pml4 drops its gate",
-     "        if !crate::tlb_retire::may_release(true, crate::tlb::flush_all_cpus_scoped(user_root)) {",
+     "        if !crate::tlb_retire::retire_tree(&mut RootAt { root, user_root })? {",
      "        if !crate::tlb::flush_all_cpus_scoped(user_root) {"),
+    ("RootAt clear accepts the active root",
+     "            if self.root == read_cr3()\n",
+     "            if false\n"),
+    ("RootAt shootdown skips other CPUs",
+     "            crate::tlb::flush_all_cpus_scoped(self.user_root)\n",
+     "            true\n"),
+    ("CoW commit frees without retire_replaced",
+     "        let (_, release) = crate::tlb_retire::retire_replaced(&mut LeafAt {\n            vaddr,\n            clear: Some(|| install(vaddr)),\n        })?;",
+     "        let release = install(vaddr).is_ok() && flush_tlb(vaddr);"),
+    ("fork copies a kernel-half slot without root_slot",
+     "            if let super::fork_plan::RootSlot::Kernel(k) =\n                super::fork_plan::root_slot(i, m.entry(src, i))\n            {\n                m.set(dst, i, k);",
+     "            if m.entry(src, i) & FLAG_PRESENT != 0 {\n                m.set(dst, i, m.entry(src, i) & !FLAG_USER);"),
+    ("teardown decides by raw bits",
+     "                match super::fork_plan::destroy_entry(level, i, m.entry(table, i)) {",
+     "                let _ = leaf_live(0);\n                match super::fork_plan::destroy_entry(level, i, m.entry(table, i)) {"),
+    ("teardown descends into a still-shared table",
+     "                        if !m.cow_put(a) {",
+     "                        if { m.cow_put(a); true } {"),
+    ("CoW mark bypasses cow_mark_entry",
+     "            let marked = cow_mark_entry(expect);\n            // SAFETY",
+     "            let marked = expect & !FLAG_WRITABLE;\n            // SAFETY"),
+    ("local unverified CoW decision",
+     "/// Outcome of [`cow_fault`].",
+     "pub const fn cow_break_step(e: u64) -> u64 { e }\n/// Outcome of [`cow_fault`]."),
 ]
 
 
