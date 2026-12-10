@@ -797,6 +797,9 @@ pub(crate) fn session_usage_ns() -> Option<u64> {
 
 /// Adopt the running process as the session root on its first syscall.
 fn ensure_session(proc: &mut ProcessContext, s: &mut Sched) {
+    if s.life.root.is_none() {
+        crate::tenant_ledger::check_session_domain(crate::tenant_ledger::cpu_session_kind());
+    }
     if s.life.root.is_none()
         && s.life
             .adopt(proc.pid, mm::current_domain(), paging::active_pml4())

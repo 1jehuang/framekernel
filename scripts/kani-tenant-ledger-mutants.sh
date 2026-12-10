@@ -11,7 +11,8 @@ git archive HEAD | tar -x -C "$W" 2>/dev/null || cp -a . "$W"
 F=crates/kernel/src/tenant_ledger.rs
 args=(--harness prove_steps_keep_usage_le_limit --harness prove_cas_race_with_set_max
       --harness prove_destroy_zeroes_only_that_tenant
-      --harness prove_tenant_domain_excludes_kernel)
+      --harness prove_tenant_domain_excludes_kernel
+      --harness prove_tenant_session_never_kernel_domain)
 cp "$W/$F" "$W/orig.rs"
 run() { (cd "$W" && cargo kani -p kernel --lib --output-format terse "${args[@]}") >"$1" 2>&1; }
 rc=0
@@ -32,4 +33,5 @@ mut destroy_keeps 'pack(0, unpack(w).1)' 'pack(unpack(w).0 / 2, unpack(w).1)'
 mut set_max_clamps 'pack(unpack(w).0, max)' 'pack(unpack(w).0.min(max.saturating_add(1)), max.saturating_add(1))'
 mut cell_tenant_alias 'self.cells.get(t as usize)' 'self.cells.get((t as usize) & !1)'
 mut tenant_includes_kernel 'd > hal::mm::DEFAULT_DOMAIN &&' 'd >= hal::mm::DEFAULT_DOMAIN &&'
+mut tenant_session_kernel_ok 'SessionKind::Tenant => is_tenant_domain(d),' 'SessionKind::Tenant => d != 0,'
 exit $rc

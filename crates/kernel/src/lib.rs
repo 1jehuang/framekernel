@@ -924,7 +924,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     // in force before any Ring 3 code runs; the tenant can only lower it.
     if let hal::boot::MemQuotaSource::Firmware(frames) = boot_info.mem_quota {
         LAUNCH_MEM_QUOTA.store(frames, core::sync::atomic::Ordering::Relaxed);
-        linux_abi::set_memcg_quota(frames);
+        linux_abi::set_memcg_quota_for(tenant_ledger::LAUNCH_TENANT, frames);
         kprintln!("[rust-kernel] memcg launch quota: {} frames", frames);
     }
     kprintln!(
@@ -1571,12 +1571,13 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         hal::syscall::overflow_syscall_stack_for_test();
     }
 
+    const SELF_TEST: tenant_ledger::SessionKind = tenant_ledger::SessionKind::KernelSelfTest;
     // M2+M3: Install a sandboxed ProcessContext with CoW VFS and run Ring 3 Linux ELF64.
     let mut vfs = vfs::CowVfs::new(4 * 1024 * 1024);
     vfs.write_file("/workspace", "hello.txt", b"snapshot-native-vfs")
         .expect("seed vfs");
     let snap = vfs.snapshot();
-    linux_abi::set_current_process(linux_abi::ProcessContext::new(1, vfs));
+    linux_abi::set_current_process_kind(SELF_TEST, linux_abi::ProcessContext::new(1, vfs));
 
     let elf_bytes = elf::build_selftest_elf64();
     let loaded = elf::load_elf64(&elf_bytes).expect("ELF64 load failed");
@@ -1611,7 +1612,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         let loaded = elf::load_elf64(USERTEST_ELF).expect("M3i: failed to load usertest ELF64");
         let mut proc_ctx = linux_abi::ProcessContext::new(42, vfs::CowVfs::new(1024 * 1024));
         let snap_before = proc_ctx.vfs.snapshot();
-        linux_abi::set_current_process(proc_ctx);
+        linux_abi::set_current_process_kind(SELF_TEST, proc_ctx);
         let status = hal::syscall::enter_user_mode(
             loaded.entry_rip,
             loaded.user_rsp,
@@ -1646,7 +1647,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             static HAMMER_ELF: &[u8] =
                 include_bytes!("../../../target/usertest-syscall-hammer.elf");
             let loaded = elf::load_elf64(HAMMER_ELF).expect("P0.5: hammer ELF");
-            linux_abi::set_current_process(linux_abi::ProcessContext::new(
+            linux_abi::set_current_process_kind(SELF_TEST, linux_abi::ProcessContext::new(
                 43,
                 vfs::CowVfs::new(64 * 1024),
             ));
@@ -1674,7 +1675,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             static GS_ELF: &[u8] = include_bytes!("../../../target/usertest-gs-base.elf");
             for run in 0..2 {
                 let loaded = elf::load_elf64(GS_ELF).expect("P0.5: gs ELF");
-                linux_abi::set_current_process(linux_abi::ProcessContext::new(
+                linux_abi::set_current_process_kind(SELF_TEST, linux_abi::ProcessContext::new(
                     45,
                     vfs::CowVfs::new(64 * 1024),
                 ));
@@ -1705,7 +1706,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             let pml4 = hal::paging::create_user_pml4().expect("resume_user: pml4");
             hal::paging::switch_pml4(pml4);
             let loaded = elf::load_elf64(USERTEST_ELF).expect("resume_user: ELF");
-            linux_abi::set_current_process(linux_abi::ProcessContext::new(
+            linux_abi::set_current_process_kind(SELF_TEST, linux_abi::ProcessContext::new(
                 44,
                 vfs::CowVfs::new(1024 * 1024),
             ));
@@ -1749,7 +1750,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             .write_file("/workspace/bin", "child", USERTEST_ELF)
             .expect("M15a: seed /workspace/bin/child");
         let std_proc = linux_abi::ProcessContext::new(43, std_vfs);
-        linux_abi::set_current_process(std_proc);
+        linux_abi::set_current_process_kind(SELF_TEST, std_proc);
         let std_status = hal::syscall::enter_user_mode(
             std_loaded.entry_rip,
             std_loaded.user_rsp,
@@ -1771,7 +1772,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         static MINI_SH_ELF: &[u8] = include_bytes!("../../../target/usertest-mini-sh.elf");
         let sh_loaded = elf::load_elf64(MINI_SH_ELF).expect("M13a: failed to load mini_sh ELF64");
         let sh_proc = linux_abi::ProcessContext::new(44, vfs::CowVfs::new(1024 * 1024));
-        linux_abi::set_current_process(sh_proc);
+        linux_abi::set_current_process_kind(SELF_TEST, sh_proc);
         let sh_status = hal::syscall::enter_user_mode(
             sh_loaded.entry_rip,
             sh_loaded.user_rsp,
@@ -1965,7 +1966,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             let mva = sys6(&mut q, 9, 0, 0x2000, 3, 0x01, fd as u64, 0);
             assert!(mva > 0, "K-b3: shared mmap {}", mva);
             let page = mva as u64 + 0x1000;
-            linux_abi::set_current_process(q);
+            linux_abi::set_current_process_kind(SELF_TEST, q);
             assert!(linux_abi::handle_page_fault(page, 6), "K-b3: shm fault");
             let mut q = linux_abi::take_current_process().expect("K-b3: proc");
             assert!(
@@ -2037,7 +2038,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             let mva = sys6(&mut q, 9, 0, 64 * 0x1000, 3, 0x01, fd as u64, 0);
             assert!(mva > 0, "K-b3 wb: shared mmap {}", mva);
             let mva = mva as u64;
-            linux_abi::set_current_process(q);
+            linux_abi::set_current_process_kind(SELF_TEST, q);
             for i in 0..64u64 {
                 assert!(
                     linux_abi::handle_page_fault(mva + i * 4096, 4),
@@ -2074,7 +2075,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
                 None,
                 "K-b3 wb: written page still mapped"
             );
-            linux_abi::set_current_process(q);
+            linux_abi::set_current_process_kind(SELF_TEST, q);
             assert!(
                 linux_abi::handle_page_fault(mva + 5 * 4096, 6),
                 "K-b3 wb: re-fault"
@@ -2133,7 +2134,7 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
         let exec_pml4 = hal::paging::create_user_pml4().expect("M8b: create isolated PML4");
         hal::paging::switch_pml4(exec_pml4);
         let exec_loaded = elf::load_elf64(&vfs_elf).expect("M8b: load VFS ELF64");
-        linux_abi::set_current_process(linux_abi::ProcessContext::new(99, exec_vfs));
+        linux_abi::set_current_process_kind(SELF_TEST, linux_abi::ProcessContext::new(99, exec_vfs));
         let exec_status = hal::syscall::enter_user_mode(
             exec_loaded.entry_rip,
             exec_loaded.user_rsp,
@@ -2148,6 +2149,11 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
             exec_pml4
         );
 
+        // Built-in boot self-tests above ran in the kernel domain (marked
+        // `KernelSelfTest`, in the boot PML4). From here kmain is the launch
+        // tenant's control plane: tenant sessions never run in the kernel
+        // domain, so the end-of-boot per-tenant audit covers every one.
+        hal::mm::set_current_domain(tenant_ledger::LAUNCH_TENANT);
         // M24b-c / M26a: Boot REAL dynamically linked glibc ELF64 (/bin/rustc --version or /bin/dyn_hello)
         if let Some(mut dyn_vfs) = dyn_vfs_opt {
             #[cfg(feature = "jcode-workload")]
@@ -3273,6 +3279,8 @@ pub fn kmain(boot_info: &BootInfo) -> ! {
     // Per-tenant attribution: after every session ended, no tenant (charge
     // domain) still holds a frame, mount or DMA grant.
     let mut tenant_left = 0usize;
+    // Dead shared page cache is reclaimable, not held: drop it first.
+    linux_abi::sweep_shared_ro();
     // Tenant domains only: DEFAULT_DOMAIN is the kernel/boot domain.
     for d in tenant_ledger::tenant_domains() {
         let frames = hal::mm::domain_stats(d).0;

@@ -7503,6 +7503,14 @@ fn sweep_shared_ro_locked(cache: &mut SharedRoPages) -> usize {
 
 /// Install the active `ProcessContext` before entering Ring 3.
 pub fn set_current_process(proc: ProcessContext) {
+    set_current_process_kind(crate::tenant_ledger::SessionKind::Tenant, proc);
+}
+
+/// [`set_current_process`] for an explicitly marked session kind: only
+/// `KernelSelfTest` may run in the kernel charge domain.
+pub fn set_current_process_kind(kind: crate::tenant_ledger::SessionKind, proc: ProcessContext) {
+    crate::tenant_ledger::check_session_domain(kind);
+    crate::tenant_ledger::set_cpu_session_kind(kind);
     *cur_proc().lock() = Some(proc);
 }
 

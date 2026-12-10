@@ -36,6 +36,74 @@ pub const fn is_tenant_domain(d: u8) -> bool {
     d > hal::mm::DEFAULT_DOMAIN && (d as usize) < TENANTS
 }
 
+/// The charge domain the boot's launch tenant runs in (the control plane
+/// binds it before any Ring 3 code runs). Kept clear of the fixed ids memcg
+/// fixtures use for peers (2).
+pub const LAUNCH_TENANT: u8 = 3;
+
+/// What a process context / scheduler session may run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SessionKind {
+    /// Untrusted tenant code: must be bound to a tenant domain.
+    Tenant,
+    /// Explicitly marked kernel/boot self-test: may use the kernel domain.
+    KernelSelfTest,
+}
+
+/// Whether a session of `kind` may run charged to domain `d`. A tenant
+/// session in the kernel domain would be invisible to the per-tenant
+/// teardown audit, so it is refused.
+pub const fn session_domain_ok(d: u8, kind: SessionKind) -> bool {
+    match kind {
+        SessionKind::Tenant => is_tenant_domain(d),
+        SessionKind::KernelSelfTest => d == hal::mm::DEFAULT_DOMAIN || is_tenant_domain(d),
+    }
+}
+
+/// Structural gate at every session start: a `kind` session may only start
+/// on a CPU charging a domain [`session_domain_ok`] admits. Checked on the
+/// bare-metal kernel; host tests run with the HAL's default domain.
+#[inline]
+pub fn check_session_domain(kind: SessionKind) {
+    #[cfg(all(not(kani), any(target_os = "none", target_os = "uefi")))]
+    {
+        let d = hal::mm::current_domain();
+        assert!(
+            session_domain_ok(d, kind),
+            "{kind:?} session would run in charge domain {d}"
+        );
+    }
+    #[cfg(not(all(not(kani), any(target_os = "none", target_os = "uefi"))))]
+    let _ = kind;
+}
+
+/// Per CPU: the process context installed there is a marked kernel
+/// self-test (set only by `set_current_process_kind`).
+static SELF_TEST_CPU: [core::sync::atomic::AtomicBool; 256] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; 256];
+
+/// Record the kind of the session installed on this CPU.
+pub fn set_cpu_session_kind(kind: SessionKind) {
+    if let Some(f) = SELF_TEST_CPU.get(cpu()) {
+        f.store(kind == SessionKind::KernelSelfTest, Ordering::Relaxed);
+    }
+}
+
+/// The kind of the session installed on this CPU (`Tenant` by default).
+pub fn cpu_session_kind() -> SessionKind {
+    match SELF_TEST_CPU.get(cpu()) {
+        Some(f) if f.load(Ordering::Relaxed) => SessionKind::KernelSelfTest,
+        _ => SessionKind::Tenant,
+    }
+}
+
+fn cpu() -> usize {
+    #[cfg(kani)]
+    return 0;
+    #[cfg(not(kani))]
+    hal::percpu::cpu_id()
+}
+
 /// Every tenant domain, for the teardown audit.
 pub fn tenant_domains() -> impl Iterator<Item = u8> {
     (0..TENANTS as u8).filter(|&d| is_tenant_domain(d))
@@ -291,6 +359,13 @@ mod tests {
 
     #[test]
     fn tenant_domains_exclude_kernel_domain() {
+        assert!(!session_domain_ok(
+            hal::mm::DEFAULT_DOMAIN,
+            SessionKind::Tenant
+        ));
+        assert!(!session_domain_ok(0, SessionKind::Tenant));
+        assert!(session_domain_ok(LAUNCH_TENANT, SessionKind::Tenant));
+        assert!(session_domain_ok(1, SessionKind::KernelSelfTest));
         assert!(!is_tenant_domain(0));
         assert!(!is_tenant_domain(hal::mm::DEFAULT_DOMAIN));
         assert!(is_tenant_domain(hal::mm::DEFAULT_DOMAIN + 1));
@@ -368,6 +443,21 @@ mod tests {
 #[cfg(kani)]
 mod kani_tenant_ledger {
     use super::*;
+
+    /// A tenant session is never admitted in the kernel domain (or the
+    /// "none" domain 0), so the audit's skip cannot hide one.
+    #[kani::proof]
+    fn prove_tenant_session_never_kernel_domain() {
+        let d: u8 = kani::any();
+        if session_domain_ok(d, SessionKind::Tenant) {
+            assert!(d >= 2 && (d as usize) < TENANTS);
+        }
+        assert!(session_domain_ok(LAUNCH_TENANT, SessionKind::Tenant));
+        assert!(session_domain_ok(
+            hal::mm::DEFAULT_DOMAIN,
+            SessionKind::KernelSelfTest
+        ));
+    }
 
     /// The audit's skip of the kernel domain can never hide a tenant:
     /// tenant ids are exactly `2..TENANTS`.
