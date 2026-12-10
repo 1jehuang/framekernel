@@ -866,6 +866,76 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod resolve_containment_sweep {
+    use super::*;
+
+    const T: [&str; 5] = ["/", "/a", "/a/b", "/ab", "/.rk-mnt"];
+    const S: [&str; 5] = ["/", "/a", "/.rk-mnt/1", "/b", "/.rk-mnt"];
+    const P: [&str; 7] = ["/", "/a", "/a/b", "/a/b/c", "/ab", "/.rk-mnt", "/.rk-mnt/1"];
+    const K: [Kind; 3] = [Kind::Bind, Kind::Proc, Kind::Tmpfs];
+
+    fn mount(id: u32, c: usize) -> Mount {
+        Mount {
+            id,
+            parent: 1,
+            target: NormPath::new(String::from(T[c % 5])).unwrap(),
+            source: NormPath::new(String::from(S[c / 5 % 5])).unwrap(),
+            source_id: (c / 75 == 1).then_some(7),
+            kind: K[c / 25 % 3],
+            flags: 0,
+            prop: Prop::Private,
+            locked: false,
+        }
+    }
+
+    /// Exhaustive host sweep of production `resolve_with` (the bounded
+    /// companion of Kani `prove_resolve_contained`): every table of the root
+    /// bind plus up to two mounts drawn from nested, sibling, byte-prefix and
+    /// private targets/sources, every kind, live or renamed/removed
+    /// incarnations, and every probe path. Success is always a normalized
+    /// backing path under the selected mount's effective source, the mount
+    /// covers the path with a maximal target, and only tmpfs reaches the
+    /// private store.
+    #[test]
+    fn resolve_is_contained_for_every_small_table() {
+        let mut checked = 0u32;
+        for n in 0..=2usize {
+            for c0 in 0..150 {
+                for c1 in 0..150 {
+                    if (n < 1 && c0 > 0) || (n < 2 && c1 > 0) {
+                        continue;
+                    }
+                    let mut t = MountTable::new();
+                    if n >= 1 { t.mounts.push(mount(2, c0)); }
+                    if n >= 2 { t.mounts.push(mount(3, c1)); }
+                    for path in P {
+                        for ren in [None, Some("/"), Some("/a"), Some("/.rk-mnt/1"), Some("/b")] {
+                            let Ok(r) = t.resolve_with(path, |_| ren) else { continue };
+                            let m = t.mounts.iter().find(|m| m.id == r.mount).unwrap();
+                            let src: &str = match m.source_id {
+                                Some(_) => ren.unwrap(),
+                                None => &m.source,
+                            };
+                            let ctx = (path, ren, &t.mounts, &r.backing);
+                            assert!(is_normalized(&r.backing), "{ctx:?}");
+                            assert!(is_under(&r.backing, src), "{ctx:?}");
+                            assert!(is_under(path, &m.target), "{ctx:?}");
+                            assert_eq!(r.kind, m.kind);
+                            for o in t.mounts.iter() {
+                                assert!(!(is_under(path, &o.target) && o.target.len() > m.target.len()), "{ctx:?}");
+                            }
+                            assert!(m.kind == Kind::Tmpfs || !is_under(&r.backing, PRIVATE_ROOT), "{ctx:?}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "{checked}");
+    }
+}
+
 #[allow(unexpected_cfgs)]
 #[cfg(kani)]
 mod kani_proofs {
@@ -918,4 +988,5 @@ mod kani_proofs {
         assert!(is_under_bytes(&j[..jl], bs));
         assert!(is_normalized_bytes(&j[..jl]));
     }
+
 }

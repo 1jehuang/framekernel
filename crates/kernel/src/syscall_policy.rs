@@ -464,6 +464,23 @@ mod tests {
         );
     }
 
+    /// P1 process authority: syscalls that address another process's
+    /// memory or registers, or that open a pid as an fd, have no
+    /// same-tenant check in this kernel, so they must stay unreachable.
+    /// (kill/tkill/tgkill/wait go through `ownership::may_reach`.)
+    #[test]
+    fn cross_process_object_syscalls_stay_denied() {
+        // ptrace, process_vm_readv/writev, pidfd_open, pidfd_send_signal,
+        // pidfd_getfd, kcmp, open_by_handle_at
+        for nr in [101u64, 310, 311, 434, 424, 438, 312, 304] {
+            assert!(supported(nr).is_none(), "{nr} must not be supported");
+            assert!(returns_enosys(nr), "{nr} reached dispatch");
+        }
+        for nr in [101u64, 310, 311, 304] {
+            assert!(is_denied(nr), "{nr} must be policy-denied");
+        }
+    }
+
     #[test]
     fn unlisted_syscalls_return_enosys() {
         // Catches handlers added to dispatch without being classified here.
@@ -474,6 +491,23 @@ mod tests {
             unlisted.is_empty(),
             "handled by dispatch but not listed in syscall_policy::SUPPORTED: {unlisted:?}"
         );
+    }
+
+    /// P1 process authority: cross-process inspection and fd-stealing calls
+    /// (ptrace, process_vm_readv/writev) are policy-denied, and the pidfd
+    /// family (pidfd_send_signal 424, pidfd_open 434, pidfd_getfd 438) is
+    /// unimplemented (ENOSYS), so none can name another tenant's process or
+    /// fd. Adding any of them to SUPPORTED must first route through
+    /// `ownership::may_reach` and update this pin.
+    #[test]
+    fn cross_process_authority_syscalls_stay_unreachable() {
+        for nr in [101u64, 310, 311] {
+            assert_eq!(classify(nr), SyscallClass::DeniedSecurityPolicy, "{nr}");
+        }
+        for nr in [424u64, 434, 438] {
+            assert!(supported(nr).is_none(), "{nr} needs a may_reach review");
+            assert!(returns_enosys(nr), "{nr} must stay ENOSYS");
+        }
     }
 
     #[test]
