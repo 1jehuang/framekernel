@@ -179,6 +179,18 @@ pub fn sync_step(delta: usize, path: usize, other: usize, new_payload: bool) -> 
 #[cfg(verus_keep_ghost)]
 verus! {
 
+/// A pressure sweep refunds a dead orphan before retrying a write on a
+/// different inode. Compose the two production arithmetic functions: even
+/// at usize::MAX the retry admits exactly when the remaining charges fit.
+fn check_refund_then_replace(used: usize, orphan: usize, old: usize, new: usize, limit: usize)
+    requires orphan as int + old as int <= used as int,
+{
+    let (remaining, _) = drop_step(used, orphan, None);
+    let retry = replace_delta(remaining, old, new, limit);
+    let ghost exact: int = used as int - orphan as int - old as int + new as int;
+    assert(retry == if exact <= limit as int { Some(exact as usize) } else { None });
+}
+
 /// One step through the production functions keeps `delta == sum`.
 pub proof fn lemma_step(d: usize, s: Seq<usize>, op: Op)
     requires d as int == sum(s), op_ok(s, op),
