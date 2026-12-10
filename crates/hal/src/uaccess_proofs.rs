@@ -104,7 +104,18 @@ fn prove_permission_walk_matches_four_level_contract() {
         p0 && !huge0 && next0 && p1 && (huge1 || (next1 && p2 && (huge2 || (next2 && p3))));
     let (allowed, reads) = trace_walk(addr, write, entries);
     assert_eq!(allowed, expected);
-    assert!((1..=4).contains(&reads));
+    // No permission failure, null link, or huge leaf may trigger even a
+    // speculative extra reader call from the software walker.
+    let expected_reads = if !p0 || huge0 || !next0 {
+        1
+    } else if !p1 || huge1 || !next1 {
+        2
+    } else if !p2 || huge2 || !next2 {
+        3
+    } else {
+        4
+    };
+    assert_eq!(reads, expected_reads);
 }
 
 #[kani::proof]
