@@ -291,4 +291,6 @@ Workers ran these with `verify-verus.sh --roots` or local Kani only; this record
 | Kani hal `prove_cow_break_never_exposes_shared_frame`, `prove_mem_quota_only_from_boot_only_variable` | 5d121dcd, b8ae3551 | VERIFIED (hosted) | `kani-safety-harnesses` |
 | Kani `prove_parse_sockaddr_un_total_and_bounded`, `prove_rollback_work_bounded_by_fds` | dbdcb304, e100f712 | `sockaddr_un`: VERIFIED on mem64 runner (job `20261210T114945-jeremy-552751-16247`, CBMC OOM on hosted ~11 GiB). `rollback_work_bounded_by_fds`: NOT COUNTED, gated `cfg(rk_kani_long)` by its owner (OOM at 24 GiB on full `VfsState`), not run by any gate | `kani-safety-harnesses` (sockaddr_un only; mem64) |
 
+Full hosted `verify-verus.sh` (all 107 roots, mutants, pid-reach, isolation-facts) PASSED at `db495047` (job `20261210T153014-jeremy-893855-28247`). This supersedes the "no completed verdict" cells above. It also needed seal_frame (d42500c1), lean-link pins (2ae1d6c7) and the pid-reach update for `ownership::self_signal_target` (db495047).
+
 Found by the replay: 9e661835 left `current_boot_lag` inside `user_to_sched`'s `match` and the vfork `boot_lag` copy outside any fn, so `kernel` did not compile under Kani (or at all); fixed in 0db890f3.
