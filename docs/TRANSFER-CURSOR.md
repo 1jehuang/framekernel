@@ -89,3 +89,12 @@ The short/EOF suite and dual-implicit `copy_file_range` regression passed on
 that EFI as well. The fixture is diagnostic: check the record counts, not
 just its process exit status. These results say nothing about contention
 against pipe or socket writes.
+
+Append `--strict` to any `contended_copy` mode for guest acceptance. The
+fixture then exits nonzero unless the size, record counts and both processes’
+source and destination positions match. Explicit source positions leave the
+shared source cursor at a distinct sentinel (7); an explicit destination
+leaves its cursor at zero. Without `--strict` the native run remains a
+characterization. All five strict modes passed in one two-vCPU boot of
+`3b5176a`; the same binary on the pre-sendfile-fix EFI rejected positioned
+`sendfile` with 105 missing records and exit status 1.
