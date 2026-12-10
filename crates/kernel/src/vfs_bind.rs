@@ -30,7 +30,7 @@ impl CowVfs {
                     .iter()
                     .find(|m| m.id == pin.mount)
                     .ok_or(-2i64)?;
-                let backing = st.inos.dir_name.get(&pin.id).ok_or(-2i64)?;
+                let backing = st.inos.pins.store().name(pin.id).ok_or(-2i64)?;
                 let is_root = match mount.source_id {
                     Some(id) => id == pin.id,
                     None => mount.source.as_str() == backing,
@@ -115,18 +115,14 @@ impl VfsState {
         m: &crate::mounts::MountTable,
         path: &str,
     ) -> Result<crate::mounts::Resolved, i64> {
-        m.resolve_with(path, |id| self.inos.dir_name.get(&id).map(String::as_str))
+        m.resolve_with(path, |id| self.inos.pins.store().name(id).map(String::as_str))
     }
     pub(super) fn directory_id(&mut self, b: &str) -> u64 {
-        match self.inos.dir_id.get(b) {
+        match self.inos.pins.store().ids.get(b) {
             Some(&id) => id,
-            None => {
-                let id = fresh_ino();
-                let t = Arc::make_mut(&mut self.inos);
-                t.dir_id.insert(b.to_string(), id);
-                t.dir_name.insert(id, b.to_string());
-                id
-            }
+            None => Arc::make_mut(&mut self.inos)
+                .pins
+                .pin(&b.to_string(), fresh_ino()),
         }
     }
 }

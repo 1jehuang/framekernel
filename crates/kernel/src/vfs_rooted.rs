@@ -113,7 +113,7 @@ impl CowVfs {
         let mounts = self.mounts.as_ref().map(|m| m.lock());
         let st = self.inner.lock();
         if self.pin_base(&st, mounts.as_deref(), pin).as_deref() != Ok("/proc")
-            || st.inos.dir_name.get(&pin.id).map(String::as_str) != Some("/proc")
+            || st.inos.pins.store().name(pin.id).map(String::as_str) != Some("/proc")
         {
             return false;
         }
@@ -145,7 +145,7 @@ impl CowVfs {
         mounts: Option<&crate::mounts::MountTable>,
         pin: &DirectoryPin,
     ) -> Result<String, VfsError> {
-        let name = st.inos.dir_name.get(&pin.id).ok_or(VfsError::NotFound)?;
+        let name = st.inos.pins.store().name(pin.id).ok_or(VfsError::NotFound)?;
         let root = match mounts {
             None if pin.mount == 1 => name.clone(),
             Some(m) => {
@@ -166,8 +166,9 @@ impl CowVfs {
                 let source = match mount.source_id {
                     Some(id) => st
                         .inos
-                        .dir_name
-                        .get(&id)
+                        .pins
+                        .store()
+                        .name(id)
                         .ok_or(VfsError::NotFound)?
                         .as_str(),
                     None => &mount.source,
@@ -397,6 +398,27 @@ mod tests {
         modify("link", DirectoryMutation::Unlink(false)).unwrap();
     }
 
+    /// Rename/unlink racing a pinned base: the pin follows its directory,
+    /// and a pin of a name renamed over never reaches the replacement.
+    #[test]
+    fn pins_follow_renames_and_die_with_rename_over() {
+        let mut v = CowVfs::new(10000);
+        v.mkdir("/tmp", "a").unwrap();
+        v.mkdir("/tmp", "b").unwrap();
+        v.mkdir("/tmp/a", "in_a").unwrap();
+        let (_, _, _, pa, _) = v.open_rooted_pinned("/tmp", "a", true).unwrap();
+        let (_, _, _, pb, _) = v.open_rooted_pinned("/tmp", "b", true).unwrap();
+        let (pa, pb) = (pa.unwrap(), pb.unwrap());
+        // a replaces b: b's pin must not now designate a's directory.
+        v.rename("/tmp", "a", "b", false).unwrap();
+        assert!(matches!(
+            v.open_from_directory(&pb, "in_a", true),
+            Err(VfsError::NotFound)
+        ));
+        // a's pin followed it to /tmp/b.
+        assert!(v.open_from_directory(&pa, "in_a", true).is_ok());
+    }
+
     #[test]
     fn rooted_directory_churn_does_not_accumulate_path_records() {
         let mut v = CowVfs::new(10000);
@@ -411,7 +433,7 @@ mod tests {
             ));
         }
         let st = v.inner.lock();
-        assert!(st.inos.dir_id.is_empty() && st.inos.dir_name.is_empty());
+        assert!(st.inos.pins.store().ids.is_empty() && st.inos.pins.store().names.is_empty());
         assert!(st.inos.dir_birth.is_empty() && st.inos.by_path.is_empty());
     }
     #[test]

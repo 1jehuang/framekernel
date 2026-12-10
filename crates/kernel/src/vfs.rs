@@ -271,8 +271,10 @@ struct InoTable {
     by_path: ByPath,
     /// Capability IDs are never derived from a pathname. These sparse indices
     /// contain only live directories that have been selected for a rooted fd.
-    dir_id: BTreeMap<String, u64>,
-    dir_name: BTreeMap<u64, String>,
+    /// `name <-> id`, edited only through the Verus-proved
+    /// [`pin_index::Pins`] (mutually inverse; a pin follows its directory
+    /// across renames and dies with its name).
+    pins: pin_index::Pins<PinMaps>,
     // Newly created directories get a generation at birth, not by leaving a
     // permanent tombstone for every name ever opened with O_PATH.
     dir_birth: BTreeMap<String, u64>,
@@ -325,6 +327,40 @@ impl Groups for NameSets {
 /// forward map, any edit history); [`Maps`] is the trusted std-map glue.
 #[derive(Clone, Debug)]
 pub(crate) struct ByPath(Links<Maps, NameSets>);
+
+/// Storage of the directory pin index (trusted std-map glue for
+/// [`pin_index::PinStore`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PinMaps {
+    ids: BTreeMap<String, u64>,
+    names: BTreeMap<u64, String>,
+}
+
+impl pin_index::PinStore for PinMaps {
+    type K = String;
+    fn id_get(&self, k: &String) -> Option<u64> {
+        self.ids.get(k).copied()
+    }
+    fn id_remove(&mut self, k: &String) -> Option<u64> {
+        self.ids.remove(k)
+    }
+    fn id_insert(&mut self, k: &String, v: u64) {
+        self.ids.insert(k.clone(), v);
+    }
+    fn name_remove(&mut self, i: u64) {
+        self.names.remove(&i);
+    }
+    fn name_insert(&mut self, i: u64, k: &String) {
+        self.names.insert(i, k.clone());
+    }
+}
+
+impl PinMaps {
+    /// The current name of pinned directory `id`.
+    pub(crate) fn name(&self, id: u64) -> Option<&String> {
+        self.names.get(&id)
+    }
+}
 
 /// Storage of [`ByPath`]: `fwd` is the map, `rev` the relation `has`.
 #[derive(Clone, Debug, Default)]
@@ -1901,11 +1937,9 @@ impl VfsState {
         if has_birth {
             Arc::make_mut(&mut self.inos).dir_birth.remove(path);
         }
-        if self.inos.dir_id.contains_key(path) {
+        if self.inos.pins.store().ids.contains_key(path) {
             let t = Arc::make_mut(&mut self.inos);
-            if let Some(id) = t.dir_id.remove(path) {
-                t.dir_name.remove(&id);
-            }
+            t.pins.forget(&path.to_string());
             // A pinned base directory used the default path hash. Reserve a
             // replacement number only now, when that hash actually retires.
             if !has_birth && !t.by_path.contains_key(path) {
@@ -2923,9 +2957,8 @@ impl VfsState {
         let t = Arc::make_mut(&mut self.inos);
         for (ino, from, to) in renumber {
             t.dir_birth.remove(&from); // by_path carries the inode at `to` below
-            if let Some(id) = t.dir_id.remove(&from) {
-                t.dir_id.insert(to.clone(), id);
-                t.dir_name.insert(id, to.clone());
+            if from != to {
+                t.pins.rename(&from, &to);
             }
             t.by_path.move_name(&from, &to, ino, fresh_ino());
             if self.open.opens.get(&ino).is_some_and(|o| o.name == from) {
@@ -4904,6 +4937,8 @@ mod by_path;
 #[path = "rollback_cost.rs"]
 mod rollback_cost;
 use by_path::{Issue, Store};
+#[path = "pin_index.rs"]
+mod pin_index;
 #[path = "ino_names.rs"]
 mod ino_names;
 use ino_names::{Groups, Links};
