@@ -633,6 +633,10 @@ mod disk_delta_paths {
         assert_eq!(vfs.delta_bytes(), base + 500, "orphans keep their charge");
         assert!(vfs.write_file("/workspace", "c", &[0u8; 600]).is_err());
         let snap = vfs.snapshot();
+        // Rollback re-charges the orphans still held (`rollback_counted`).
+        vfs.write_file("/workspace", "z", &[3u8; 50]).unwrap();
+        vfs.rollback(&snap);
+        assert_eq!(vfs.delta_bytes(), base + 500, "rollback keeps held orphans");
         let child = vfs.fork_from(&snap);
         assert_eq!(child.delta_bytes(), 500, "fork re-charges adopted orphans");
         drop(child);
