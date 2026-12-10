@@ -276,4 +276,62 @@ pub proof fn lemma_history_bounded(u: nat, limit: nat, h: Seq<Step>)
     }
 }
 
+/// One step of a charge history racing `memory.max` writes: every
+/// `FrameAllocator` charge, uncharge and `set_charge_limit` runs under the
+/// frame-allocator lock, so any interleaving is some such sequence.
+pub enum LStep {
+    Charge,
+    Release,
+    SetLimit(nat),
+}
+
+/// `(usage, limit, cap)` after `h`, as `admit`/`release`/`set_charge_limit`
+/// compute it. `cap` is ghost: the limit in force, raised to the usage at
+/// the moment a limit write lowered the limit below it; only a limit write
+/// changes it.
+pub open spec fn run_l(u: nat, limit: nat, cap: nat, h: Seq<LStep>) -> (nat, nat, nat)
+    decreases h.len(),
+{
+    if h.len() == 0 {
+        (u, limit, cap)
+    } else {
+        let (u2, l2, c2) = match h[0] {
+            LStep::Charge => (if u < limit { (u + 1) as nat } else { u }, limit, cap),
+            LStep::Release => (if u > 0 { (u - 1) as nat } else { u }, limit, cap),
+            LStep::SetLimit(x) => (u, x, if u >= x { u } else { x }),
+        };
+        run_l(u2, l2, c2, h.drop_first())
+    }
+}
+
+/// Any history of charges, releases and limit changes: usage and limit stay
+/// under `cap` (usage never exceeds `max(limit, usage when the limit was
+/// set)`: writing `memory.max` below usage only blocks charges), and with no
+/// limit write, usage within the limit stays within it.
+pub proof fn lemma_history_limit_race(u: nat, limit: nat, cap: nat, h: Seq<LStep>)
+    requires u <= cap, limit <= cap,
+    ensures
+        run_l(u, limit, cap, h).0 <= run_l(u, limit, cap, h).2,
+        run_l(u, limit, cap, h).1 <= run_l(u, limit, cap, h).2,
+        u <= limit && (forall|i: int| 0 <= i < h.len() ==> !(h[i] is SetLimit))
+            ==> run_l(u, limit, cap, h).0 <= limit && run_l(u, limit, cap, h).1 == limit,
+    decreases h.len(),
+{
+    if h.len() > 0 {
+        let (u2, l2, c2) = match h[0] {
+            LStep::Charge => (if limit > u { (u + 1) as nat } else { u }, limit, cap),
+            LStep::Release => (if u > 0 { (u - 1) as nat } else { u }, limit, cap),
+            LStep::SetLimit(y) => (u, y, if u >= y { u } else { y }),
+        };
+        lemma_history_limit_race(u2, l2, c2, h.drop_first());
+        if forall|i: int| 0 <= i < h.len() ==> !(h[i] is SetLimit) {
+            assert(!(h[0] is SetLimit));
+            assert forall|i: int| 0 <= i < h.drop_first().len() implies !(h.drop_first()[i] is SetLimit) by {
+                assert(h.drop_first()[i] == h[i + 1]);
+            }
+        }
+    }
+}
+
 } // verus!
+

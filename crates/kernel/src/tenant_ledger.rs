@@ -10,6 +10,11 @@
 //! compare-and-swap of that word computed by a pure step function. So a
 //! limit change concurrent with a charge is linearizable: a charge admitted
 //! against a stale limit fails its CAS and retries against the new one.
+//! Proved (Verus, `tenant_cell`, VerusSync, any number of CPUs and any
+//! interleaving of charge / release / set_max / destroy / forced): the word
+//! is always the sequential run of the committed ops, usage never exceeds
+//! `max(limit, usage when that limit was set)` (only forced adoption raises
+//! it further), and a charge commits only within the limit in force.
 //! Proved (Kani, `kani_tenant_ledger`):
 //! - `prove_steps_keep_usage_le_limit`: from any word with
 //!   `used <= max`, every charge / release / destroy keeps it, a lowered
@@ -23,7 +28,7 @@
 //!   and after any op history; cancel, OOM kill and crash teardown all
 //!   call this same `destroy`.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 /// Tenant ids, shared with the HAL memory charge domains (`0` = none).
 pub const TENANTS: usize = hal::mm::CHARGE_DOMAINS;
@@ -120,46 +125,34 @@ pub enum Kind {
 
 pub const KINDS: usize = 2;
 
-const USED_MASK: u64 = 0xffff_ffff;
+pub use tenant_cell::{
+    CellOp, charge_step, destroy_step, forced_step, pack, release_step, set_max_step, unpack,
+};
 
-/// Pack `(used, max)` into one word.
-pub const fn pack(used: u32, max: u32) -> u64 {
-    ((max as u64) << 32) | used as u64
-}
+/// Atomics for the path-included lock-free cell (Verus swaps these).
+mod ledger_sync {
+    pub use core::sync::atomic::{AtomicU64, Ordering};
 
-/// `(used, max)` of a packed word.
-pub const fn unpack(w: u64) -> (u32, u32) {
-    ((w & USED_MASK) as u32, (w >> 32) as u32)
-}
-
-/// Charge `n`: admitted iff `used + n <= max` (no overflow).
-pub const fn charge_step(w: u64, n: u32) -> Option<u64> {
-    let (u, m) = unpack(w);
-    match u.checked_add(n) {
-        Some(v) if v <= m => Some(pack(v, m)),
-        _ => None,
+    /// `const fn` in production (see `hal::sync`).
+    macro_rules! shim_const_fn {
+        ($(#[$m:meta])* $v:vis fn $($rest:tt)*) => { $(#[$m])* $v const fn $($rest)* };
     }
-}
+    pub(crate) use shim_const_fn;
 
-/// Release `n`: refused (accounting bug) rather than wrapping.
-pub const fn release_step(w: u64, n: u32) -> Option<u64> {
-    let (u, m) = unpack(w);
-    match u.checked_sub(n) {
-        Some(v) => Some(pack(v, m)),
-        None => None,
+    /// The real atomic with the stated orderings; the ghost block is for
+    /// the Verus world (`hal/src/sync_verus.rs`).
+    macro_rules! atomic_op {
+        ($a:expr => $op:ident($($arg:expr),*) @ $($ord:ident),+ ; $($ghost:tt)*) => {
+            $a.$op($($arg,)* $(::core::sync::atomic::Ordering::$ord),+)
+        };
     }
+    pub(crate) use atomic_op;
 }
 
-/// Change the limit; usage is untouched (Linux cgroup semantics: lowering
-/// below usage only blocks further charges).
-pub const fn set_max_step(w: u64, max: u32) -> u64 {
-    pack(unpack(w).0, max)
-}
-
-/// Tenant destroy: release everything, keep the limit.
-pub const fn destroy_step(w: u64) -> u64 {
-    pack(0, unpack(w).1)
-}
+/// One `(tenant, kind)` cell: packed word, CAS-committed steps (Verus).
+#[path = "tenant_cell.rs"]
+mod tenant_cell;
+use tenant_cell::Cell;
 
 /// Ledger rows: every tenant id. Under Kani only ids `0..4` get a row (out
 /// of range ids already read as invalid through `cell`), so the 64-row array
@@ -169,88 +162,60 @@ const ROWS: usize = TENANTS;
 #[cfg(kani)]
 const ROWS: usize = 4;
 
-/// `fetch_update` with a strong CAS: it retries only on a real concurrent
-/// change, so a single-threaded Kani harness never loops (the weak CAS
-/// inside `fetch_update` may fail spuriously, an unbounded loop for Kani).
-fn cas_update(c: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> Result<u64, u64> {
-    let mut cur = c.load(Ordering::Acquire);
-    loop {
-        let new = f(cur).ok_or(cur)?;
-        match c.compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(old) => return Ok(old),
-            Err(now) => cur = now,
-        }
-    }
-}
-
 pub struct TenantLedger {
-    cells: [[AtomicU64; KINDS]; ROWS],
+    cells: [[Cell; KINDS]; ROWS],
 }
 
 impl TenantLedger {
     /// Every tenant starts unlimited (`u32::MAX`) in every kind.
     pub const fn new() -> Self {
         Self {
-            cells: [const { [const { AtomicU64::new(pack(0, u32::MAX)) }; KINDS] }; ROWS],
+            cells: [const { [const { Cell::new(pack(0, u32::MAX)) }; KINDS] }; ROWS],
         }
     }
 
     /// Every tenant starts with limit `max` per kind.
     pub fn with_max(max: u32) -> Self {
-        let l = Self::new();
-        for row in &l.cells {
-            for c in row {
-                c.store(pack(0, max), Ordering::Relaxed);
-            }
+        Self {
+            cells: core::array::from_fn(|_| core::array::from_fn(|_| Cell::new(pack(0, max)))),
         }
-        l
     }
 
-    fn cell(&self, t: u8, k: Kind) -> Option<&AtomicU64> {
+    fn cell(&self, t: u8, k: Kind) -> Option<&Cell> {
         if t == 0 {
             return None;
         }
         self.cells.get(t as usize).map(|c| &c[k as usize])
     }
 
-    fn update(&self, c: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> bool {
-        cas_update(c, f).is_ok()
+    fn commit(&self, t: u8, k: Kind, op: CellOp) -> bool {
+        self.cell(t, k).is_some_and(|c| c.commit(op).is_ok())
     }
 
     /// Charge `n` of `k` to tenant `t`. Fails closed (`false`) for an
     /// invalid tenant or when it would exceed the tenant's limit.
     pub fn try_charge(&self, t: u8, k: Kind, n: u32) -> bool {
-        self.cell(t, k)
-            .is_some_and(|c| self.update(c, |w| charge_step(w, n)))
+        self.commit(t, k, CellOp::Charge(n))
     }
 
     /// Release `n` previously charged; `false` on an accounting bug.
     pub fn release(&self, t: u8, k: Kind, n: u32) -> bool {
-        self.cell(t, k)
-            .is_some_and(|c| self.update(c, |w| release_step(w, n)))
+        self.commit(t, k, CellOp::Release(n))
     }
 
     /// Charge without the limit check (adopting existing objects);
     /// saturates rather than wrapping.
     pub fn add_forced(&self, t: u8, k: Kind, n: u32) {
-        if let Some(c) = self.cell(t, k) {
-            self.update(c, |w| {
-                let (u, m) = unpack(w);
-                Some(pack(u.saturating_add(n), m))
-            });
-        }
+        self.commit(t, k, CellOp::Forced(n));
     }
 
     pub fn set_max(&self, t: u8, k: Kind, max: u32) {
-        if let Some(c) = self.cell(t, k) {
-            self.update(c, |w| Some(set_max_step(w, max)));
-        }
+        self.commit(t, k, CellOp::SetMax(max));
     }
 
     /// `(used, max)` of `k` for tenant `t` (`(0, 0)` for an invalid id).
     pub fn stats(&self, t: u8, k: Kind) -> (u32, u32) {
-        self.cell(t, k)
-            .map_or((0, 0), |c| unpack(c.load(Ordering::Acquire)))
+        self.cell(t, k).map_or((0, 0), |c| unpack(c.load()))
     }
 
     /// Destroy tenant `t`: release every kind, returning what was held.
@@ -259,7 +224,7 @@ impl TenantLedger {
         let mut out = [0; KINDS];
         for (i, k) in [Kind::Mounts, Kind::DmaGrants].into_iter().enumerate() {
             if let Some(c) = self.cell(t, k) {
-                let old = cas_update(c, |w| Some(destroy_step(w))).unwrap_or(0);
+                let old = c.commit(CellOp::Destroy).unwrap_or(0);
                 out[i] = unpack(old).0;
             }
         }

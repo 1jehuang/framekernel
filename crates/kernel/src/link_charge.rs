@@ -102,6 +102,66 @@ pub open spec fn apply(d: usize, s: Seq<usize>, op: Op) -> (usize, Seq<usize>) {
     }
 }
 
+/// `replace_delta` model.
+pub open spec fn replace_spec(used: usize, old: usize, new: usize, limit: usize) -> Option<usize> {
+    if old <= used && used as int - old as int + new as int <= limit as int {
+        Some((used as int - old as int + new as int) as usize)
+    } else { None }
+}
+
+/// One serialized disk-delta event (namespace lock): a name's charge
+/// replaced (`old` -> `new`; a write, create or rename) or the delta
+/// quota rewritten (`vfs_portable` re-basing a moved namespace).
+pub enum DeltaOp {
+    Replace(usize, usize),
+    SetLimit(usize),
+}
+
+/// `(delta_bytes, max_delta_bytes, cap)` after `h`. `cap` is ghost: the
+/// limit in force, raised to the usage when a limit write lowered it
+/// below usage; only a limit write changes it.
+pub open spec fn run_delta(u: usize, l: usize, c: int, h: Seq<DeltaOp>) -> (usize, usize, int)
+    decreases h.len(),
+{
+    if h.len() == 0 {
+        (u, l, c)
+    } else {
+        let (u2, l2, c2) = match h[0] {
+            DeltaOp::Replace(o, n) => (match replace_spec(u, o, n, l) { Some(v) => v, None => u }, l, c),
+            DeltaOp::SetLimit(x) => (u, x, if u >= x { u as int } else { x as int }),
+        };
+        run_delta(u2, l2, c2, h.drop_first())
+    }
+}
+
+/// Any interleaving of charge replacements and quota rewrites: usage never
+/// exceeds `max(limit, usage when the limit was set)`; an admitted
+/// replacement always ends within the limit in force; with no quota
+/// rewrite, usage within the limit stays within it.
+pub proof fn lemma_delta_limit_race(u: usize, l: usize, c: int, h: Seq<DeltaOp>)
+    requires u <= c, l <= c,
+    ensures
+        run_delta(u, l, c, h).0 <= run_delta(u, l, c, h).2,
+        run_delta(u, l, c, h).1 <= run_delta(u, l, c, h).2,
+        u <= l && (forall|i: int| 0 <= i < h.len() ==> !(h[i] is SetLimit))
+            ==> run_delta(u, l, c, h).0 <= l,
+    decreases h.len(),
+{
+    if h.len() > 0 {
+        let (u2, l2, c2) = match h[0] {
+            DeltaOp::Replace(o, n) => (match replace_spec(u, o, n, l) { Some(v) => v, None => u }, l, c),
+            DeltaOp::SetLimit(y) => (u, y, if u >= y { u as int } else { y as int }),
+        };
+        lemma_delta_limit_race(u2, l2, c2, h.drop_first());
+        if forall|i: int| 0 <= i < h.len() ==> !(h[i] is SetLimit) {
+            assert(!(h[0] is SetLimit));
+            assert forall|i: int| 0 <= i < h.drop_first().len() implies !(h.drop_first()[i] is SetLimit) by {
+                assert(h.drop_first()[i] == h[i + 1]);
+            }
+        }
+    }
+}
+
 } // verus!
 
 /// Replace one name's charge (zero for a fresh orphan). Reject inconsistent
@@ -109,9 +169,7 @@ pub open spec fn apply(d: usize, s: Seq<usize>, op: Op) -> (usize, Seq<usize>) {
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == if old <= used && used as int - old as int + new as int <= limit as int {
-        Some((used as int - old as int + new as int) as usize)
-    } else { None },
+    ensures r == replace_spec(used, old, new, limit),
 ))]
 pub fn replace_delta(used: usize, old: usize, new: usize, limit: usize) -> Option<usize> {
     if old > used || new > limit || used - old > limit - new {

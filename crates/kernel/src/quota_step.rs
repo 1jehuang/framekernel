@@ -92,6 +92,48 @@ pub proof fn lemma_history(used: u64, max: u64, ops: Seq<Op>)
     }
 }
 
+/// Usage bound of a history: the limit in force, raised only to the usage
+/// at the moment a `SetMax` lowered the limit below it (cgroup semantics).
+pub open spec fn cap(used: u64, max: u64, ops: Seq<Op>) -> u64
+    decreases ops.len(),
+{
+    if ops.len() == 0 {
+        if used >= max { used } else { max }
+    } else {
+        let p = ops.drop_last();
+        match ops.last() {
+            Op::SetMax(x) => {
+                let u = run(used, max, p).0;
+                if u >= x { u } else { x }
+            },
+            _ => cap(used, max, p),
+        }
+    }
+}
+
+/// Charges, refunds and limit changes interleaved arbitrarily (every
+/// production ledger serializes them: `Counter`/`TaskLedger` under the
+/// session lock, `ObjLedger` admission under its limit lock, fd charges
+/// through `ObjLedger`): usage never exceeds `max(limit, usage when the
+/// limit was set)`; while usage is within the limit no charge or refund
+/// takes it over; and while it is over (after a lowering) no charge is
+/// admitted, so it only falls.
+pub proof fn lemma_race_bound(used: u64, max: u64, ops: Seq<Op>)
+    ensures
+        run(used, max, ops).0 <= cap(used, max, ops),
+        run(used, max, ops).1 <= cap(used, max, ops),
+        ops.len() > 0 && !(ops.last() is SetMax) ==> ({
+            let (u, m) = run(used, max, ops.drop_last());
+            &&& u <= m ==> run(used, max, ops).0 <= m
+            &&& u > m ==> run(used, max, ops).0 <= u
+        }),
+    decreases ops.len(),
+{
+    if ops.len() > 0 {
+        lemma_race_bound(used, max, ops.drop_last());
+    }
+}
+
 /// A `Txn` slot's state: the counter's `used` and what this transaction has
 /// charged to it. Invariant while the transaction is open: `charged <= used`.
 pub open spec fn txn_inv(used: u64, charged: u64, start: u64) -> bool {
