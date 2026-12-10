@@ -16,11 +16,12 @@ args=(); for h in "${HS[@]}"; do args+=(--harness "$h"); done
 cp "$W/$F" "$W/orig.rs"
 run() { (cd "$W" && cargo kani -p kernel --lib --output-format terse "${args[@]}") >"$1" 2>&1; }
 rc=0
-run /tmp/rk-fdpath-base.log && echo "BASE OK" || { echo "BASE FAIL"; tail -30 /tmp/rk-fdpath-base.log; exit 1; }
+[ -n "${FDMUT_N:-}" ] || run /tmp/rk-fdpath-base.log && echo "BASE OK${FDMUT_N:+ (skipped)}" || { echo "BASE FAIL"; tail -30 /tmp/rk-fdpath-base.log; exit 1; }
 i=0
-# FDMUT_N=k runs only the k-th mutant (1-based) so each fits one hosted job.
+# FDMUT_N=k[,k..] runs only those mutants (1-based) and skips the base run
+# (already recorded BASE OK) so a subset fits one hosted job.
 mut() { # name old new
-  i=$((i+1)); [ -n "${FDMUT_N:-}" ] && [ "$FDMUT_N" != "$i" ] && return
+  i=$((i+1)); [ -n "${FDMUT_N:-}" ] && [[ ",$FDMUT_N," != *",$i,"* ]] && return
   cp "$W/orig.rs" "$W/$F"
   python3 - "$W/$F" "$2" "$3" <<'PY' || { echo "$1 APPLY-FAILED"; rc=1; return; }
 import sys
