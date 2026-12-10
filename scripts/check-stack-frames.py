@@ -65,8 +65,14 @@ def _const(path, name):
     return eval(m.group(1).replace("_", ""), {})
 
 
+# Syscall root must stay under half its slice (debug opt1 and release), so a
+# frame regression trips this gate long before the guard page (#DF).
+SYSCALL_FRACTION = 0.5
+
+
 def budgets():
-    return {ROOT: _const("crates/hal/src/syscall.rs", "ENTRY_STACK_BYTES") - SLACK,
+    entry = _const("crates/hal/src/syscall.rs", "ENTRY_STACK_BYTES")
+    return {ROOT: min(entry - SLACK, int(entry * SYSCALL_FRACTION)),
             AP_ROOT: _const("crates/hal/src/smp.rs", "AP_STACK_PAGES") * 4096 - SLACK}
 
 
