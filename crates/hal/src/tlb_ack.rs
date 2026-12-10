@@ -63,6 +63,21 @@ pub fn after_publish(read_before_flush: u64) -> u64 {
 #[cfg(verus_keep_ghost)]
 verus! {
 
+/// Compose the actual issuer, responder stamp, and scan predicate. Even a
+/// delayed responder that completes after publication cannot certify this
+/// request with a generation read before publication. No generation wraps.
+fn check_delayed_responder(previous: u64, sampled: u64, remote: usize, me: usize)
+    requires sampled <= previous, remote != me,
+{
+    if let Some(request) = next_generation(previous) {
+        let stamp = after_publish(sampled);
+        let waiting = blocks(remote, me, true, stamp, request);
+        assert(waiting);
+    } else {
+        assert(previous == u64::MAX);
+    }
+}
+
 /// One responder instance (an IPI handler run, possibly nested in another
 /// on the same CPU, or a lock waiter answering): CPU, the generation it read,
 /// and whether its full flush has completed.
