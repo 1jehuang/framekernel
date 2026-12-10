@@ -23,6 +23,7 @@ python3 "$X" --check
 python3 "$ROOT/scripts/verus_facts_lean.py" --check
 "$ROOT/scripts/verify-pt-cross-lean.sh"  # pt_core map/unmap cross-root + sidedoor check in Lean, + mutants
 "$ROOT/scripts/verify-snapshot-lean.sh"  # snapshot freeze/thaw/fork isolation, reseed, clock + mutants
+"$ROOT/scripts/verify-isolation-lean.sh"  # composed isolation machine: extracted ops (C2/C3 discharged) + mutants
 "$ROOT/scripts/verify-cost-lean.sh"  # cost bounds + billing + mutants
 "$ROOT/scripts/verify-pt-walk-lean.sh"  # pt_core walker == MMU spec in Lean, + mutants
 # form-lang's generated isolationFacts must be the repo's reviewed pin.
@@ -51,8 +52,8 @@ ax=$(cd "$LEAN" && printf 'import RkProofs\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
   "$(for t in inv_step reach_inv sep frameOwner_eq pacc_own paging_wf rust_paging_refines verus_facts_pinned; do
       echo "#print axioms FormLang.RustAddrSpace.$t"; done)" \
   "$(for t in noninterference ni_gen consistent respect tstep_view publish_view good_step memory_isolated \
-      files_isolated pids_isolated dma_isolated reachable_mem isolation_facts_pinned \
-      roots_disjoint_of_siblings noninterference_siblings; do
+      files_isolated pids_isolated shm_isolated cpu_isolated dma_isolated reachable_mem isolation_facts_pinned \
+      roots_disjoint admitted_ok underP_eq quota_reach pid_reach spawn_first cpuCharge_exact statStep_mono; do
       echo "#print axioms FormLang.RustIsolation.$t"; done)" \
   "$(for t in purge_lift rk_tenant_isolation; do echo "#print axioms RkProofs.EndToEnd.$t"; done)" \
   | lake env lean --stdin 2>&1)
@@ -70,8 +71,8 @@ mkdir -p "$tmp/FormLang" "$tmp/RkProofs"
 cp -r "$LEAN/.lake/packages/form-lang/.lake/build/lib/lean/FormLang/." "$tmp/FormLang/"
 cp "$LEAN/.lake/packages/form-lang/.lake/build/lib/lean/FormLang.olean" "$tmp/" 2>/dev/null || true
 cp "$LEAN/.lake/build/lib/lean/RkProofs/"*.olean "$tmp/RkProofs/"
-for f in RustLink RustRuntime RustLink2 RustHalLink RustTenancyLink RustAddrSpace RustIsolation EndToEnd; do cp "$LEAN/RkProofs/$f.lean" "$tmp/RkProofs/"; done
-CHAIN=(RustSidedoorGen RustRuntime RustSidedoorOps RustLink RustHalCostGen RustLink2 RustHalLink RustTenancyLink RustAddrSpace RustIsolation EndToEnd)
+for f in RustLink RustRuntime RustLink2 RustHalLink RustTenancyLink RustAddrSpace RustIsolationGen RustIsolation EndToEnd; do cp "$LEAN/RkProofs/$f.lean" "$tmp/RkProofs/"; done
+CHAIN=(RustSidedoorGen RustRuntime RustSidedoorOps RustLink RustHalCostGen RustLink2 RustHalLink RustTenancyLink RustAddrSpace RustIsolationGen RustIsolation EndToEnd)
 relean() {  # regenerate from the given env, then recompile the chain; 0 = all proofs hold
   env "$@" SIDEDOOR_LEAN_OUT="$tmp/RkProofs/RustSidedoorGen.lean" SIDEDOOR_PINS="$tmp/pins.txt" \
     python3 "$X" --write >/dev/null 2>&1 || return 2

@@ -1,20 +1,31 @@
 import RkProofs.RustAddrSpace
+import RkProofs.RustIsolationGen
 
 /-!
 # (i) Composed tenant isolation / noninterference over the Rust-pinned facts
 
 One abstract kernel machine whose state is the product of the per-module
 states that the Rust kernel proves things about, and whose tenant syscalls
-are guarded exactly by those (pinned) facts:
+are guarded exactly by those (pinned) facts. The guards and per-tenant state
+updates are **extracted** from the Rust bodies into `RustIsolationGen`
+(`scripts/isolation_ops_lean.py`, fail-closed): `chargeStep`/`unchargeStep`
+(`quota_step`), `underSpec` (`mount_path::under_spec`, which
+`is_under_bytes` is verified to compute), `admitRoot`
+(`tenant_roots::TenantRoots::admit`), `pidAlloc` (`pid_space::PidSpace::alloc`),
+`cpuCharge`/`statStep` (`cpu_acct`). A semantic change to one of those Rust
+bodies changes the Lean definition the machine runs (mutants in
+`scripts/verify-isolation-lean.sh`).
 
-| component | Rust fact (pinned in `RustGen.isolationFacts` / `verusFacts`) |
+| component | Rust fact (pinned in `RustGen.isolationFacts` / extracted in `RustIsolationGen`) |
 |---|---|
 | `mem : AS` (page tables + frames) | `RustAddrSpace.Step` (frame_spec FA-1..4, `lemma_cross_root`, `soft_bits_admitted`), invariant `Inv` |
 | frame reuse after unmap | `frame_spec::quiescent` + `lemma_tlb_ack`, `tlb_ack::lemma_trace_acked_implies_flushed`, `pcid_reuse::lemma_loaded_entries_current` (hardware refinement H2) |
-| `used` (memory.max) | `quota_step::charge_spec` / `charge_step` / `uncharge_step` / `lemma_history` |
-| `fs` (backing store) | `mount_path::under_spec`, `lemma_resolve_contained`, `is_under_bytes`, `is_normalized_bytes` |
+| `used` (memory.max) | extracted `quota_step::charge_step` / `uncharge_step` (pinned `charge_spec`, `lemma_history`) |
+| `fs` (backing store) under admitted roots | extracted `mount_path::under_spec`, `tenant_roots::admit` (Verus `wf`), pinned `lemma_resolve_contained` |
 | `rng` (per-tenant CSPRNG) | `rng_core::reseed_mix`, `lemma_mix_injective`, `lemma_never_converge` |
-| `alive`/`mail` (pids, signals) | `sigmail::prove_take_only_own_mail` (Kani) + pid namespace partition (C3) |
+| `pt` (per-tenant pid namespace, signal mail) | extracted `pid_space::PidSpace::alloc` + `sigmail::prove_take_only_own_mail` (Kani) |
+| `shm` (writable `FLAG_SHM` segments) | per-tenant segment table, charged through `charge_step` |
+| `acct` (cgroup v2 `cpu.stat`) | extracted `cpu_acct::charge_step` / `stat_step` (Verus `lemma_tenant_conservation`, `lemma_step_bills_only_running`) |
 | `dma` (IOMMU ledger) | `dma_ledger::owns`, `grant`, `revoke`, `lemma_exclusive` |
 | SMT / kernel mappings | `coresched::inv`, `lemma_no_two_tenants`, `lemma_every_execution`, `core_claim`; `kpti_plan::in_span`, `stack_top_page` (hardware refinement H3, H4) |
 | idle | `idle_timer::idle_timer_plan` (availability only; not used for NI) |
@@ -22,69 +33,158 @@ are guarded exactly by those (pinned) facts:
 Main results (0 sorry, standard axioms only, checked by
 `scripts/verify-lean-link.sh` in rust-kernel):
 
-* `good_step`: the composed invariant `Good` (address-space separation `Inv`,
-  CAS frames shared, DMA grants only on the grantee tenant's private frames)
-  holds in every reachable state, and every memory transition is a
-  `RustAddrSpace.Step` (so `sep` / `frameOwner_eq` apply).
+* `good_step`: the composed invariant `Good` holds in every reachable state,
+  and every memory transition is a `RustAddrSpace.Step`.
 * `respect` (integrity): a syscall of tenant `u` leaves tenant `v`'s view
-  (its memory as seen through its own page tables, contents and DMA state,
-  its files, its pids and their mail, its quota usage and CSPRNG) unchanged.
+  (memory, contents and DMA state, files under its admitted root, its pid
+  namespace and mail, its shm segments, its quota usage, its cgroup CPU
+  account and CSPRNG) unchanged.
 * `consistent` (confidentiality): the result and the post-view of `u`'s
   syscall depend only on `u`'s pre-view (plus the public CAS layer).
 * `noninterference`: for every trace, `u`'s outputs and final view are the same
   as in the trace with every other tenant's syscalls removed.
-* `dma_isolated`, `files_isolated`, `pids_isolated`, `memory_isolated`: the
-  per-resource corollaries the task statement asks for.
+* `roots_disjoint` (C2, discharged): roots that went through the extracted
+  `admitRoot` are disjoint subtrees; `pids_isolated` (C3, discharged): pids
+  live in the caller's own namespace, allocated by the extracted `pidAlloc`.
+* `quota_reach`, `pid_reach`, `spawn_first`, `cpuCharge_exact`, `statStep_mono`:
+  properties of the extracted ops (so their mutants break the proofs).
 
-Explicit assumptions (the only hypotheses of `noninterference`):
+Remaining hypotheses of `noninterference`:
 
 * **A1 allocator** (`IsoCfg.fresh_ok`): the frame allocator returns a non-live
-  frame (`frame_spec::lemma_alloc`) and never fails for an in-quota request.
-  The second half is a capacity assumption: sum of tenant `memory.max` + CAS
-  fits physical memory. Without it ENOMEM is a resource channel.
-* **C2 roots** (`RootsDisjoint`): no path is under two tenants' roots
-  (configuration of per-tenant mount sources).
-* **C3 pid namespaces** (`IsoCfg.pidT`): pids are partitioned per tenant and a
-  tenant names only its own (the Rust kernel's global `NEXT_PID` is hidden by
-  `resolve_vpid` only inside a pid namespace; outside, pid numbers are a known
-  allocation-rate channel, see LEAN-RUST-LINK.md).
+  frame (`frame_spec::lemma_alloc`) and never fails for an in-quota request
+  (capacity: sum of tenant `memory.max` + CAS fits physical memory).
 
-Hardware refinement assumptions (justify that the abstract `load`/`store`/DMA
-semantics is what the CPU and IOMMU do; not Lean hypotheses, listed in
-docs/LEAN-RUST-LINK.md "Assumptions"):
+Hardware refinement assumptions (not Lean hypotheses; docs/LEAN-RUST-LINK.md):
+H1 MMU, H2 TLB, H3 SMT, H4 KPTI, H5 IOMMU, H6 entropy.
 
-* **H1 MMU**: x86-64 4-level walk semantics as modelled by `pt_core` (`view`).
-* **H2 TLB**: INVLPG/INVPCID/CR3 writes flush as documented, and an IPI ack is
-  sent after the responder's flush (with `tlb_ack`, `pcid_reuse`, `quiescent`:
-  a freed frame is unreachable through any TLB).
-* **H3 SMT**: microarchitectural state is only shared between SMT siblings,
-  and the IBPB/VERW barriers clear it (with `coresched`: siblings run one
-  tenant).
-* **H4 KPTI**: user CR3 maps only the `kpti_plan` spans (Meltdown-class reads
-  limited to them).
-* **H5 IOMMU**: DMA is translated by the programmed tables, which equal the
-  ledger (`iommu_spec::lemma_dma_only_granted`).
-* **H6 entropy**: `reseed` entropy is an input to the reseeding tenant only.
-
-Not covered (honest): timing/cache channels beyond H3, the shared CAS layer is
-public by design (read-only, `soft_bits_admitted`), `FLAG_SHM` writable shared
-frames are treated as private to their tenant (not modelled), cgroup cpu
-accounting, and the mirrors of the Rust ops below are reviewed, not extracted.
+Not covered (honest): timing/cache channels beyond H3 (including the wall
+clock a tenant could read between its own `run` slices); the shared CAS layer
+is public by design; `shm` is modelled as a per-tenant segment object, not
+as aliased frames in `AS` (a writable `FLAG_SHM` frame is shared only among
+one tenant's own mappings, which this tenant-level view does not distinguish).
 -/
 
 namespace FormLang.RustIsolation
 open FormLang FormLang.RustGen FormLang.RustAddrSpace
+open FormLang.RustIsolationGen (chargeStep unchargeStep isRoot underSpec admitRoot pidAlloc pidBase
+  pidLast cpuCharge statStep)
 
-/-- `mount_path::under_spec` on byte lists (`0x2f` = `/`). -/
-def underP (path pre : List Nat) : Bool :=
+/-- `mount_path::under_spec` on byte lists (`0x2f` = `/`): the extracted `underSpec`. -/
+abbrev underP (path pre : List Nat) : Bool := underSpec path pre
+
+/-- The prefix reading of `under_spec`. -/
+def underQ (path pre : List Nat) : Bool :=
   if pre = [0x2f] then path.head? == some 0x2f
   else pre.isPrefixOf path && (path.length == pre.length || path[pre.length]? == some 0x2f)
 
-/-- Fixed configuration (and the allocator oracle). -/
+theorem dec_beq (a b : Nat) : decide (a = b) = (a == b) := by
+  by_cases h : a = b <;> simp [h]
+
+theorem isRoot_iff (s : List Nat) : isRoot s = true ↔ s = [0x2f] := by
+  unfold isRoot
+  rcases s with _ | ⟨a, _ | ⟨b, l⟩⟩ <;> simp
+
+theorem underP_eq (path pre : List Nat) : underP path pre = underQ path pre := by
+  unfold underP underSpec underQ
+  by_cases hr : pre = [0x2f]
+  · subst hr
+    rcases path with _ | ⟨a, l⟩ <;> simp [isRoot, dec_beq]
+  · have : isRoot pre = false := by
+      cases e : isRoot pre
+      · rfl
+      · exact absurd ((isRoot_iff pre).1 e) hr
+    simp only [this, hr, if_false, Bool.false_eq_true, ite_false]
+    have hp : (decide (path.length ≥ pre.length) && decide (List.take pre.length path = pre))
+        = pre.isPrefixOf path := by
+      apply Bool.eq_iff_iff.2
+      simp only [Bool.and_eq_true, decide_eq_true_eq, List.isPrefixOf_iff_prefix]
+      constructor
+      · rintro ⟨_, h⟩; rw [List.prefix_iff_eq_take]; exact h.symm
+      · intro h; exact ⟨h.length_le, (List.prefix_iff_eq_take.1 h).symm⟩
+    rw [hp]
+    congr 1
+    rw [List.getD_eq_getElem?_getD]
+    cases path[pre.length]? <;> simp [dec_beq]
+
+/-! ### C2: tenant roots only enter through the extracted admission -/
+
+/-- Registries reachable from empty by `tenant_roots::TenantRoots::admit`. -/
+inductive Admitted (norm : List Nat → Bool) : List (Nat × List Nat) → Prop
+  | nil : Admitted norm []
+  | admit {reg reg' : List (Nat × List Nat)} {t : Nat} {r : List Nat} :
+      Admitted norm reg → admitRoot norm reg t r = .ok reg' → Admitted norm reg'
+
+def rootOf : List (Nat × List Nat) → Nat → Option (List Nat)
+  | [], _ => none
+  | e :: reg, u => if e.1 = u then some e.2 else rootOf reg u
+
+theorem rootOf_mem : ∀ {reg : List (Nat × List Nat)} {u r}, rootOf reg u = some r → (u, r) ∈ reg
+  | [], _, _, h => by cases h
+  | e :: reg, u, r, h => by
+    unfold rootOf at h; split at h
+    · next he => cases h; exact List.mem_cons.2 (Or.inl (by rw [← he]))
+    · exact List.mem_cons_of_mem _ (rootOf_mem h)
+
+/-- Two registry entries are disjoint subtrees of distinct tenants. -/
+def Sib (a b : Nat × List Nat) : Prop := a.1 ≠ b.1 ∧ underP a.2 b.2 = false ∧ underP b.2 a.2 = false
+
+def RegOk (reg : List (Nat × List Nat)) : Prop := (∀ e ∈ reg, 1 < e.2.length) ∧ reg.Pairwise Sib
+
+theorem admit_ok {norm : List Nat → Bool} {reg reg' t r} (h : RegOk reg)
+    (ha : admitRoot norm reg t r = .ok reg') : RegOk reg' := by
+  unfold admitRoot at ha
+  split at ha
+  · cases ha
+  next hg =>
+  split at ha
+  · cases ha
+  next hb =>
+  cases ha
+  have hl : 1 < r.length := by
+    simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, not_or] at hg; omega
+  have hany : ∀ e ∈ reg, e.1 ≠ t ∧ underSpec r e.2 = false ∧ underSpec e.2 r = false := by
+    intro e he
+    have := List.any_eq_false.1 (Bool.eq_false_iff.2 hb) e he
+    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at this
+    exact ⟨this.1.1, Bool.eq_false_iff.2 this.1.2, Bool.eq_false_iff.2 this.2⟩
+  refine ⟨?_, ?_⟩
+  · intro e he
+    rcases List.mem_append.1 he with h1 | h1
+    · exact h.1 e h1
+    · simp at h1; subst h1; exact hl
+  · rw [List.pairwise_append]
+    refine ⟨h.2, List.pairwise_singleton _ _, ?_⟩
+    intro a ha b hb
+    simp at hb; subst hb
+    obtain ⟨h1, h2, h3⟩ := hany a ha
+    exact ⟨h1, h3, h2⟩
+
+theorem admitted_ok {norm : List Nat → Bool} : ∀ {reg}, Admitted norm reg → RegOk reg
+  | _, .nil => ⟨by simp, List.Pairwise.nil⟩
+  | _, .admit h ha => admit_ok (admitted_ok h) ha
+
+theorem pairwise_mem {α} {R : α → α → Prop} : ∀ {l : List α}, l.Pairwise R → ∀ {a b},
+    a ∈ l → b ∈ l → a ≠ b → R a b ∨ R b a
+  | [], _, _, _, ha, _, _ => by cases ha
+  | x :: l, h, a, b, ha, hb, hne => by
+    rw [List.pairwise_cons] at h
+    rcases List.mem_cons.1 ha with rfl | ha'
+    · rcases List.mem_cons.1 hb with rfl | hb'
+      · exact absurd rfl hne
+      · exact Or.inl (h.1 b hb')
+    · rcases List.mem_cons.1 hb with rfl | hb'
+      · exact Or.inr (h.1 a ha')
+      · exact pairwise_mem h.2 ha' hb' hne
+
+/-- Fixed configuration (and the allocator oracle). The tenant roots are no
+longer a free function: they are the registry `reg`, built only by the
+extracted mount-time admission (`reg_ok`). -/
 structure IsoCfg where
-  root : Nat → List Nat
+  norm : List Nat → Bool
+  reg : List (Nat × List Nat)
+  reg_ok : Admitted norm reg
   qmax : Nat → Nat
-  pidT : Nat → Nat
   domT : Nat → Nat
   fresh : AS → Nat
   /-- A1: the allocator returns a frame that is not live (`lemma_alloc`). -/
@@ -92,20 +192,76 @@ structure IsoCfg where
   mixR : Nat → Nat → Nat
   stepR : Nat → Nat
 
-/-- C2: tenant roots are disjoint subtrees. -/
-def RootsDisjoint (c : IsoCfg) : Prop :=
-  ∀ u v p, u ≠ v → underP p (c.root u) = true → underP p (c.root v) = true → False
+/-- Tenant `u` may name backing path `p`: `p` is under `u`'s admitted root
+(a tenant without an admitted root reaches no shared path). -/
+def mayFs (c : IsoCfg) (u : Nat) (p : List Nat) : Bool :=
+  match rootOf c.reg u with
+  | some r => underP p r
+  | none => false
+
+theorem under_mono {p a b : List Nat} (ha : a ≠ [0x2f]) (hb : b ≠ [0x2f])
+    (hpa : underP p a = true) (hpb : underP p b = true) (h : a.length ≤ b.length) :
+    underP b a = true := by
+  rw [underP_eq] at hpa hpb ⊢
+  simp only [underQ, ha, hb, ite_false, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq,
+    List.isPrefixOf_iff_prefix] at hpa hpb ⊢
+  have hab := List.prefix_of_prefix_length_le hpa.1 hpb.1 h
+  refine ⟨hab, ?_⟩
+  rcases Nat.lt_or_eq_of_le h with hl | hl
+  · right
+    rcases hpa.2 with e | e
+    · obtain ⟨s, hs⟩ := hpb.1; have := congrArg List.length hs; simp at this; omega
+    · obtain ⟨s, hs⟩ := hpb.1
+      rw [← hs, List.getElem?_append_left hl] at e; exact e
+  · left; exact hl.symm
+
+/-- **C2, discharged**: no path is under two tenants' admitted roots. -/
+theorem roots_disjoint (c : IsoCfg) {u v p} (huv : u ≠ v) (hu : mayFs c u p = true)
+    (hv : mayFs c v p = true) : False := by
+  unfold mayFs at hu hv
+  split at hu
+  · next ru hru =>
+    split at hv
+    · next rv hrv =>
+      have ok := admitted_ok c.reg_ok
+      have mu := rootOf_mem hru; have mv := rootOf_mem hrv
+      have ne1 : ru ≠ [0x2f] := by rintro rfl; have := ok.1 _ mu; simp at this
+      have ne2 : rv ≠ [0x2f] := by rintro rfl; have := ok.1 _ mv; simp at this
+      have hne : (u, ru) ≠ (v, rv) := by intro e; cases e; exact huv rfl
+      have hs : underP rv ru = false ∧ underP ru rv = false := by
+        rcases pairwise_mem ok.2 mu mv hne with ⟨_, h1, h2⟩ | ⟨_, h1, h2⟩
+        · exact ⟨h2, h1⟩
+        · exact ⟨h1, h2⟩
+      rcases Nat.le_total ru.length rv.length with h | h
+      · have := under_mono ne1 ne2 hu hv h; rw [hs.1] at this; cases this
+      · have := under_mono ne2 ne1 hv hu h; rw [hs.2] at this; cases this
+    · cases hv
+  · cases hu
+
+/-- Per-tenant pid namespace (`ProcessTable` visible ids / session `PidSpace`). -/
+structure PT where
+  alive : Nat → Bool
+  mail : Nat → Nat
+  next : Nat
+
+/-- Per-tenant cgroup v2 CPU account: billed user/system time and the last
+reported `cpu.stat` pair. -/
+structure Acct where
+  user : Nat
+  sys : Nat
+  last : Nat × Nat
 
 structure Sys where
   mem : AS
   cont : Nat → Nat
   cas : Nat → Option Nat
   fs : List Nat → Option Nat
-  alive : Nat → Bool
-  mail : Nat → Nat
+  pt : Nat → PT
   dma : Nat → Option Nat
   used : Nat → Nat
   rng : Nat → Nat
+  shm : Nat → Nat → Option Nat
+  acct : Nat → Acct
 
 def EFAULT := 14
 def EEXIST := 17
@@ -123,36 +279,86 @@ inductive TOp
   | mmap (va : Nat) | munmap (va : Nat) | load (va : Nat) | store (va x : Nat)
   | mapCas (va h : Nat)
   | fsRead (p : List Nat) | fsWrite (p : List Nat) (x : Nat)
-  | spawn (pid : Nat) | kill (pid bit : Nat) | takeMail (pid : Nat)
+  | spawn | kill (pid bit : Nat) | takeMail (pid : Nat) | exit (pid : Nat)
   | dmaGrant (d va : Nat) | dmaRevoke (d va : Nat) | dmaWrite (d va x : Nat)
   | getrandom | reseed (e : Nat)
+  | shmGet (key : Nat) | shmWrite (key x : Nat) | shmRead (key : Nat)
+  | run (since now : Nat) (kernel : Bool) | cpuStat (sysField : Bool)
 
 inductive Op
   | t (u : Nat) (o : TOp)
   /-- CAS publication of blob `h` (public layer, observed by all). -/
   | publish (h x : Nat)
 
-section
-variable (c : IsoCfg)
-
 def upd {α} (f : Nat → α) (k : Nat) (x : α) : Nat → α := fun g => if g = k then x else f g
 
 def mapAt (m : AS) (u va : Nat) (e : Option (Nat × Bool)) : Nat → Nat → Option (Nat × Bool) :=
   fun v w => if v = u ∧ w = va then e else m.map v w
 
-/-- The tenant syscalls (mirrors of the Rust ops, guarded by the pinned facts). -/
+/-! ### Tenant-local steps (run on the caller's own namespace only) -/
+
+/-- `fork`/`spawn`: the next visible id from the caller's own space (extracted `pidAlloc`). -/
+def spawnL (P : PT) : PT × Out :=
+  match pidAlloc P.next with
+  | (some p, n) => (⟨upd P.alive p true, upd P.mail p 0, n⟩, .ok p)
+  | (none, n) => ({ P with next := n }, .error EAGAIN)
+
+def killL (pid bit : Nat) (P : PT) : PT × Out :=
+  if P.alive pid then ({ P with mail := upd P.mail pid (P.mail pid ||| bit) }, .ok 0)
+  else (P, .error ESRCH)
+
+def takeL (pid : Nat) (P : PT) : PT × Out := ({ P with mail := upd P.mail pid 0 }, .ok (P.mail pid))
+
+def exitL (pid : Nat) (P : PT) : PT × Out :=
+  if P.alive pid then ({ P with alive := upd P.alive pid false }, .ok 0) else (P, .error ESRCH)
+
+/-- `shmget`: an existing segment attaches (writable, shared by the tenant's
+mappings); a new one is charged to `memory.max` by the extracted `chargeStep`. -/
+def shmGetL (qmax used : Nat) (S : Nat → Option Nat) (key : Nat) : (Nat × (Nat → Option Nat)) × Out :=
+  match S key with
+  | some _ => ((used, S), .ok 0)
+  | none =>
+    match chargeStep used 1 qmax with
+    | some n => ((n, upd S key (some 0)), .ok 1)
+    | none => ((used, S), .error EDQUOT)
+
+def shmWriteL (key x : Nat) (S : Nat → Option Nat) : (Nat → Option Nat) × Out :=
+  match S key with
+  | some _ => (upd S key (some x), .ok 0)
+  | none => (S, .error EINVAL)
+
+def shmReadL (key : Nat) (S : Nat → Option Nat) : Out :=
+  match S key with
+  | some x => .ok x
+  | none => .error EINVAL
+
+/-- Run-queue charge of one of the tenant's own slices (extracted `cpuCharge`). -/
+def runL (since now : Nat) (kernel : Bool) (A : Acct) : Acct :=
+  if kernel then { A with sys := cpuCharge A.sys since now }
+  else { A with user := cpuCharge A.user since now }
+
+/-- `cpu.stat` read (extracted `statStep`, clamped against the tenant's own last read). -/
+def statL (sysField : Bool) (A : Acct) : Acct × Out :=
+  let r := statStep A.last.1 A.last.2 (A.user + A.sys) A.sys
+  ({ A with last := r }, .ok (if sysField then r.2 else r.1))
+
+section
+variable (c : IsoCfg)
+
+/-- The tenant syscalls (guards and per-tenant updates from the extracted Rust). -/
 def tstep (u : Nat) : TOp → Sys → Sys × Out
   | .mmap va, s =>
     match s.mem.map u va with
     | some _ => (s, .error EEXIST)
     | none =>
-      if s.used u + 1 ≤ c.qmax u then   -- quota_step::charge_spec
+      match chargeStep (s.used u) 1 (c.qmax u) with
+      | some n =>
         let f := c.fresh s.mem
         ({ s with mem := { s.mem with live := fun g => g == f || s.mem.live g,
                                       map := mapAt s.mem u va (some (f, false)) },
                   cont := upd s.cont f 0,          -- frame_scrub: fresh frames are zero
-                  used := upd s.used u (s.used u + 1) }, .ok 0)
-      else (s, .error EDQUOT)
+                  used := upd s.used u n }, .ok 0)
+      | none => (s, .error EDQUOT)
   | .munmap va, s =>
     match s.mem.map u va with
     | none => (s, .error EINVAL)
@@ -162,7 +368,7 @@ def tstep (u : Nat) : TOp → Sys → Sys × Out
       | some _ => (s, .error EBUSY)     -- quiescent: no DMA pin
       | none => ({ s with mem := { s.mem with map := mapAt s.mem u va none,
                                               live := fun g => g != f && s.mem.live g },
-                          used := upd s.used u (s.used u - 1) }, .ok 0)
+                          used := upd s.used u ((unchargeStep (s.used u) 1).getD (s.used u)) }, .ok 0)
   | .load va, s =>
     match s.mem.map u va with
     | some (f, _) => (s, .ok (s.cont f))
@@ -177,25 +383,18 @@ def tstep (u : Nat) : TOp → Sys → Sys × Out
     | none, _ => (s, .error ENOENT)
     | some _, some _ => (s, .error EEXIST)
   | .fsRead p, s =>
-    if underP p (c.root u) then
+    if mayFs c u p then
       match s.fs p with
       | some x => (s, .ok x)
       | none => (s, .error ENOENT)
     else (s, .error EACCES)
   | .fsWrite p x, s =>
-    if underP p (c.root u) then ({ s with fs := fun q => if q = p then some x else s.fs q }, .ok 0)
+    if mayFs c u p then ({ s with fs := fun q => if q = p then some x else s.fs q }, .ok 0)
     else (s, .error EACCES)
-  | .spawn pid, s =>
-    if c.pidT pid = u ∧ s.alive pid = false then
-      ({ s with alive := upd s.alive pid true, mail := upd s.mail pid 0 }, .ok pid)
-    else (s, .error EAGAIN)
-  | .kill pid bit, s =>
-    if c.pidT pid = u ∧ s.alive pid = true then
-      ({ s with mail := upd s.mail pid (s.mail pid ||| bit) }, .ok 0)
-    else (s, .error ESRCH)
-  | .takeMail pid, s =>
-    if c.pidT pid = u then ({ s with mail := upd s.mail pid 0 }, .ok (s.mail pid))
-    else (s, .error ESRCH)
+  | .spawn, s => let r := spawnL (s.pt u); ({ s with pt := upd s.pt u r.1 }, r.2)
+  | .kill pid bit, s => let r := killL pid bit (s.pt u); ({ s with pt := upd s.pt u r.1 }, r.2)
+  | .takeMail pid, s => let r := takeL pid (s.pt u); ({ s with pt := upd s.pt u r.1 }, r.2)
+  | .exit pid, s => let r := exitL pid (s.pt u); ({ s with pt := upd s.pt u r.1 }, r.2)
   | .dmaGrant d va, s =>
     if c.domT d = u then
       match s.mem.map u va with
@@ -221,6 +420,14 @@ def tstep (u : Nat) : TOp → Sys → Sys × Out
     else (s, .error EFAULT)
   | .getrandom, s => ({ s with rng := upd s.rng u (c.stepR (s.rng u)) }, .ok (s.rng u))
   | .reseed e, s => ({ s with rng := upd s.rng u (c.mixR (s.rng u) e) }, .ok 0)
+  | .shmGet key, s =>
+    let r := shmGetL (c.qmax u) (s.used u) (s.shm u) key
+    ({ s with used := upd s.used u r.fst.fst, shm := upd s.shm u r.fst.snd }, r.2)
+  | .shmWrite key x, s =>
+    let r := shmWriteL key x (s.shm u); ({ s with shm := upd s.shm u r.1 }, r.2)
+  | .shmRead key, s => (s, shmReadL key (s.shm u))
+  | .run since now k, s => ({ s with acct := upd s.acct u (runL since now k (s.acct u)) }, .ok 0)
+  | .cpuStat sf, s => let r := statL sf (s.acct u); ({ s with acct := upd s.acct u r.1 }, r.2)
 
 def step : Op → Sys → Sys × Out
   | .t u o, s => tstep c u o s
@@ -244,20 +451,25 @@ structure View where
   mem : Nat → Option (Bool × Nat × Option Nat)
   pub : Nat → Option Nat
   fs : List Nat → Option Nat
-  pids : Nat → Option (Bool × Nat)
+  pt : PT
   used : Nat
   rng : Nat
+  shm : Nat → Option Nat
+  acct : Acct
 
 def view (u : Nat) (s : Sys) : View where
   mem := fun va => (s.mem.map u va).map fun p => (p.2, s.cont p.1, s.dma p.1)
   pub := fun h => (s.cas h).map s.cont
-  fs := fun p => if underP p (c.root u) then s.fs p else none
-  pids := fun pid => if c.pidT pid = u then some (s.alive pid, s.mail pid) else none
+  fs := fun p => if mayFs c u p then s.fs p else none
+  pt := s.pt u
   used := s.used u
   rng := s.rng u
+  shm := s.shm u
+  acct := s.acct u
 
 def init0 : Sys := ⟨RustAddrSpace.init, fun _ => 0, fun _ => none, fun _ => none,
-  fun _ => false, fun _ => 0, fun _ => none, fun _ => 0, fun _ => 0⟩
+  fun _ => ⟨fun _ => false, fun _ => 0, pidBase⟩, fun _ => none, fun _ => 0, fun _ => 0,
+  fun _ _ => none, fun _ => ⟨0, 0, (0, 0)⟩⟩
 
 theorem good_init : Good c init0 := by
   refine ⟨Reach.init, ?_, ?_⟩ <;> intros <;> simp_all [init0]
@@ -390,21 +602,27 @@ theorem good_step {s : Sys} (g : Good c s) (o : Op) : Good c (step c o s).1 := b
       · exact ⟨hr, hcas, hdma⟩
     | fsRead p => simp only [step, tstep]; split <;> (try split) <;> exact ⟨hr, hcas, hdma⟩
     | fsWrite p x => simp only [step, tstep]; split <;> exact ⟨hr, hcas, hdma⟩
-    | spawn pid => simp only [step, tstep]; split <;> exact ⟨hr, hcas, hdma⟩
-    | kill pid bit => simp only [step, tstep]; split <;> exact ⟨hr, hcas, hdma⟩
-    | takeMail pid => simp only [step, tstep]; split <;> exact ⟨hr, hcas, hdma⟩
+    | spawn => exact ⟨hr, hcas, hdma⟩
+    | kill pid bit => exact ⟨hr, hcas, hdma⟩
+    | takeMail pid => exact ⟨hr, hcas, hdma⟩
+    | exit pid => exact ⟨hr, hcas, hdma⟩
     | getrandom => exact ⟨hr, hcas, hdma⟩
     | reseed e => exact ⟨hr, hcas, hdma⟩
+    | shmGet key => exact ⟨hr, hcas, hdma⟩
+    | shmWrite key x => exact ⟨hr, hcas, hdma⟩
+    | shmRead key => exact ⟨hr, hcas, hdma⟩
+    | run since now k => exact ⟨hr, hcas, hdma⟩
+    | cpuStat sf => exact ⟨hr, hcas, hdma⟩
 
 theorem view_eq_of {v : Nat} {s t : Sys}
     (hmap : ∀ w, t.mem.map v w = s.mem.map v w)
     (hcd : ∀ w g b, s.mem.map v w = some (g, b) → t.cont g = s.cont g ∧ t.dma g = s.dma g)
     (hcas : t.cas = s.cas) (hpc : ∀ h g, s.cas h = some g → t.cont g = s.cont g)
-    (hfs : ∀ p, underP p (c.root v) = true → t.fs p = s.fs p)
-    (hpid : ∀ pid, c.pidT pid = v → t.alive pid = s.alive pid ∧ t.mail pid = s.mail pid)
-    (hu : t.used v = s.used v) (hrng : t.rng v = s.rng v) : view c v t = view c v s := by
+    (hfs : ∀ p, mayFs c v p = true → t.fs p = s.fs p)
+    (hpt : t.pt v = s.pt v) (hu : t.used v = s.used v) (hrng : t.rng v = s.rng v)
+    (hshm : t.shm v = s.shm v) (hacct : t.acct v = s.acct v) : view c v t = view c v s := by
   simp only [view, View.mk.injEq]
-  refine ⟨funext fun w => ?_, funext fun h => ?_, funext fun p => ?_, funext fun pid => ?_, hu, hrng⟩
+  refine ⟨funext fun w => ?_, funext fun h => ?_, funext fun p => ?_, hpt, hu, hrng, hshm, hacct⟩
   · rw [hmap w]; cases e : s.mem.map v w with
     | none => rfl
     | some q => obtain ⟨g, b⟩ := q; obtain ⟨h1, h2⟩ := hcd w g b e; simp [h1, h2]
@@ -413,9 +631,6 @@ theorem view_eq_of {v : Nat} {s t : Sys}
     | some g => simp [hpc h g e]
   · split
     · next hp => exact hfs p hp
-    · rfl
-  · split
-    · next hp => obtain ⟨h1, h2⟩ := hpid pid hp; simp [h1, h2]
     · rfl
 
 /-- A frame privately mapped by `u` is invisible to every other tenant `v`
@@ -437,24 +652,30 @@ theorem dead_invisible {s : Sys} (g : Good c s) {f} (hf : s.mem.live f = false) 
 
 /-- **Integrity (local respect)**: a syscall of tenant `u` does not change any
 other tenant's view: its memory (through its own page tables), the contents and
-DMA state of its frames, its files, its pids and mail, its quota and CSPRNG. -/
-theorem respect (hroots : RootsDisjoint c) {s : Sys} (g : Good c s) {u v : Nat} (huv : u ≠ v)
+DMA state of its frames, its files, its pid namespace and mail, its shm
+segments, its quota, CPU account and CSPRNG. No configuration hypothesis:
+C2 is `roots_disjoint` (admitted roots) and C3 holds by construction (every
+pid op runs on the caller's own namespace `s.pt u`). -/
+theorem respect {s : Sys} (g : Good c s) {u v : Nat} (huv : u ≠ v)
     (o : TOp) : view c v (tstep c u o s).1 = view c v s := by
   have hvu : v ≠ u := fun h => huv h.symm
   have hmA : ∀ (m : AS) va e w, mapAt m u va e v w = m.map v w := by intros; simp [mapAt, hvu]
   have hU : ∀ {α} (f : Nat → α) x, upd f u x v = f v := by intros; simp [upd, hvu]
   have keep := fun t (h1 : ∀ w, t.mem.map v w = s.mem.map v w) (h2 : t.cont = s.cont)
-      (h3 : t.dma = s.dma) (h4 : t.cas = s.cas) (h5 : t.fs = s.fs) (h6 : t.alive = s.alive)
-      (h7 : t.mail = s.mail) (h8 : t.used v = s.used v) (h9 : t.rng v = s.rng v) =>
+      (h3 : t.dma = s.dma) (h4 : t.cas = s.cas) (h5 : t.fs = s.fs) (h6 : t.pt v = s.pt v)
+      (h8 : t.used v = s.used v) (h9 : t.rng v = s.rng v) (h10 : t.shm v = s.shm v)
+      (h11 : t.acct v = s.acct v) =>
     view_eq_of c (t := t) h1 (by intros; simp [h2, h3]) h4 (by intros; simp [h2])
-      (by intros; simp [h5]) (by intros; simp [h6, h7]) h8 h9
+      (by intros; simp [h5]) h6 h8 h9 h10 h11
   have cupd := fun f (i : (∀ w g' b, s.mem.map v w = some (g', b) → g' ≠ f) ∧
       (∀ h g', s.cas h = some g' → g' ≠ f)) x =>
     view_eq_of c (v := v) (s := s) (t := { s with cont := upd s.cont f x }) (fun _ => rfl)
       (fun w g' b h => ⟨by simp [upd, i.1 _ _ _ h], rfl⟩) rfl
-      (fun h g' hc => by simp [upd, i.2 _ _ hc]) (fun _ _ => rfl) (fun _ _ => ⟨rfl, rfl⟩) rfl rfl
-  have pidne : ∀ {pid p'}, c.pidT pid = u → c.pidT p' = v → p' ≠ pid := by
-    rintro pid p' h1 h2 rfl; exact huv (h1.symm.trans h2)
+      (fun h g' hc => by simp [upd, i.2 _ _ hc]) (fun _ _ => rfl) rfl rfl rfl rfl rfl
+  have loc := fun t (h1 : t.mem = s.mem) (h2 : t.cont = s.cont) (h3 : t.dma = s.dma)
+      (h4 : t.cas = s.cas) (h5 : t.fs = s.fs) (h6 : t.pt v = s.pt v)
+      (h8 : t.used v = s.used v) (h9 : t.rng v = s.rng v) (h10 : t.shm v = s.shm v)
+      (h11 : t.acct v = s.acct v) => keep t (by intro; rw [h1]) h2 h3 h4 h5 h6 h8 h9 h10 h11
   cases o with
   | mmap va =>
     simp only [tstep]; split
@@ -462,16 +683,16 @@ theorem respect (hroots : RootsDisjoint c) {s : Sys} (g : Good c s) {u v : Nat} 
     · split
       · have i := dead_invisible c g (c.fresh_ok s.mem) (v := v)
         exact view_eq_of c (hmA _ _ _) (fun w g' b h => ⟨by simp [upd, i.1 _ _ _ h], rfl⟩)
-          rfl (fun h g' hc => by simp [upd, i.2 _ _ hc]) (fun _ _ => rfl) (fun _ _ => ⟨rfl, rfl⟩)
-          (hU _ _) rfl
+          rfl (fun h g' hc => by simp [upd, i.2 _ _ hc]) (fun _ _ => rfl) rfl
+          (hU _ _) rfl rfl rfl
       · rfl
   | munmap va =>
     simp only [tstep]; split
     · rfl
-    · exact keep _ (hmA _ _ _) rfl rfl rfl rfl rfl rfl rfl rfl
+    · exact keep _ (hmA _ _ _) rfl rfl rfl rfl rfl rfl rfl rfl rfl
     · split
       · rfl
-      · exact keep _ (hmA _ _ _) rfl rfl rfl rfl rfl rfl (hU _ _) rfl
+      · exact keep _ (hmA _ _ _) rfl rfl rfl rfl rfl (hU _ _) rfl rfl rfl
   | load va => simp only [tstep]; split <;> rfl
   | store va x =>
     simp only [tstep]; split
@@ -479,7 +700,7 @@ theorem respect (hroots : RootsDisjoint c) {s : Sys} (g : Good c s) {u v : Nat} 
     · rfl
   | mapCas va h =>
     simp only [tstep]; split
-    · exact keep _ (hmA _ _ _) rfl rfl rfl rfl rfl rfl rfl rfl
+    · exact keep _ (hmA _ _ _) rfl rfl rfl rfl rfl rfl rfl rfl rfl
     all_goals rfl
   | fsRead p => simp only [tstep]; split <;> (try split) <;> rfl
   | fsWrite p x =>
@@ -487,27 +708,13 @@ theorem respect (hroots : RootsDisjoint c) {s : Sys} (g : Good c s) {u v : Nat} 
     · next hp =>
       exact view_eq_of c (fun _ => rfl) (fun _ _ _ _ => ⟨rfl, rfl⟩) rfl (fun _ _ _ => rfl)
         (fun q hq => by
-          have : q ≠ p := by rintro rfl; exact hroots u v q huv hp hq
-          simp [this]) (fun _ _ => ⟨rfl, rfl⟩) rfl rfl
+          have : q ≠ p := by rintro rfl; exact roots_disjoint c huv hp hq
+          simp [this]) rfl rfl rfl rfl rfl
     · rfl
-  | spawn pid =>
-    simp only [tstep]; split
-    · next hp =>
-      exact view_eq_of c (fun _ => rfl) (fun _ _ _ _ => ⟨rfl, rfl⟩) rfl (fun _ _ _ => rfl)
-        (fun _ _ => rfl) (fun p' hp' => by simp [upd, pidne hp.1 hp']) rfl rfl
-    · rfl
-  | kill pid bit =>
-    simp only [tstep]; split
-    · next hp =>
-      exact view_eq_of c (fun _ => rfl) (fun _ _ _ _ => ⟨rfl, rfl⟩) rfl (fun _ _ _ => rfl)
-        (fun _ _ => rfl) (fun p' hp' => by simp [upd, pidne hp.1 hp']) rfl rfl
-    · rfl
-  | takeMail pid =>
-    simp only [tstep]; split
-    · next hp =>
-      exact view_eq_of c (fun _ => rfl) (fun _ _ _ _ => ⟨rfl, rfl⟩) rfl (fun _ _ _ => rfl)
-        (fun _ _ => rfl) (fun p' hp' => by simp [upd, pidne hp hp']) rfl rfl
-    · rfl
+  | spawn => exact loc _ rfl rfl rfl rfl rfl (hU _ _) rfl rfl rfl rfl
+  | kill pid bit => exact loc _ rfl rfl rfl rfl rfl (hU _ _) rfl rfl rfl rfl
+  | takeMail pid => exact loc _ rfl rfl rfl rfl rfl (hU _ _) rfl rfl rfl rfl
+  | exit pid => exact loc _ rfl rfl rfl rfl rfl (hU _ _) rfl rfl rfl rfl
   | dmaGrant d va =>
     simp only [tstep]; split
     · split
@@ -515,7 +722,7 @@ theorem respect (hroots : RootsDisjoint c) {s : Sys} (g : Good c s) {u v : Nat} 
         have i := priv_invisible c g hm huv
         split
         · exact view_eq_of c (fun _ => rfl) (fun w g' b h => ⟨rfl, by simp [upd, i.1 _ _ _ h]⟩)
-            rfl (fun _ _ _ => rfl) (fun _ _ => rfl) (fun _ _ => ⟨rfl, rfl⟩) rfl rfl
+            rfl (fun _ _ _ => rfl) (fun _ _ => rfl) rfl rfl rfl rfl rfl
         · split <;> rfl
       · rfl
     · rfl
@@ -526,7 +733,7 @@ theorem respect (hroots : RootsDisjoint c) {s : Sys} (g : Good c s) {u v : Nat} 
         have i := priv_invisible c g hm huv
         split
         · exact view_eq_of c (fun _ => rfl) (fun w g' b h => ⟨rfl, by simp [upd, i.1 _ _ _ h]⟩)
-            rfl (fun _ _ _ => rfl) (fun _ _ => rfl) (fun _ _ => ⟨rfl, rfl⟩) rfl rfl
+            rfl (fun _ _ _ => rfl) (fun _ _ => rfl) rfl rfl rfl rfl rfl
         · rfl
       · rfl
     · rfl
@@ -539,8 +746,13 @@ theorem respect (hroots : RootsDisjoint c) {s : Sys} (g : Good c s) {u v : Nat} 
         · rfl
       · rfl
     · rfl
-  | getrandom => exact keep _ (fun _ => rfl) rfl rfl rfl rfl rfl rfl rfl (hU _ _)
-  | reseed e => exact keep _ (fun _ => rfl) rfl rfl rfl rfl rfl rfl rfl (hU _ _)
+  | getrandom => exact loc _ rfl rfl rfl rfl rfl rfl rfl (hU _ _) rfl rfl
+  | reseed e => exact loc _ rfl rfl rfl rfl rfl rfl rfl (hU _ _) rfl rfl
+  | shmGet key => exact loc _ rfl rfl rfl rfl rfl rfl (hU _ _) rfl (hU _ _) rfl
+  | shmWrite key x => exact loc _ rfl rfl rfl rfl rfl rfl rfl rfl (hU _ _) rfl
+  | shmRead key => rfl
+  | run since now k => exact loc _ rfl rfl rfl rfl rfl rfl rfl rfl rfl (hU _ _)
+  | cpuStat sf => exact loc _ rfl rfl rfl rfl rfl rfl rfl rfl rfl (hU _ _)
 
 /-- What tenant `u` experiences: a private machine over its own view. The
 composed kernel refines this per tenant (`tstep_view`), so `u`'s results and
@@ -549,15 +761,17 @@ def vstep (u : Nat) : TOp → View → View × Out
   | .mmap va, V =>
     match V.mem va with
     | some _ => (V, .error EEXIST)
-    | none => if V.used + 1 ≤ c.qmax u then
-        ({ V with mem := upd V.mem va (some (false, 0, none)), used := V.used + 1 }, .ok 0)
-      else (V, .error EDQUOT)
+    | none =>
+      match chargeStep V.used 1 (c.qmax u) with
+      | some n => ({ V with mem := upd V.mem va (some (false, 0, none)), used := n }, .ok 0)
+      | none => (V, .error EDQUOT)
   | .munmap va, V =>
     match V.mem va with
     | none => (V, .error EINVAL)
     | some (true, _, _) => ({ V with mem := upd V.mem va none }, .ok 0)
     | some (false, _, some _) => (V, .error EBUSY)
-    | some (false, _, none) => ({ V with mem := upd V.mem va none, used := V.used - 1 }, .ok 0)
+    | some (false, _, none) =>
+      ({ V with mem := upd V.mem va none, used := (unchargeStep V.used 1).getD V.used }, .ok 0)
   | .load va, V =>
     match V.mem va with
     | some (_, x, _) => (V, .ok x)
@@ -572,26 +786,18 @@ def vstep (u : Nat) : TOp → View → View × Out
     | none, _ => (V, .error ENOENT)
     | some _, some _ => (V, .error EEXIST)
   | .fsRead p, V =>
-    if underP p (c.root u) then
+    if mayFs c u p then
       match V.fs p with
       | some x => (V, .ok x)
       | none => (V, .error ENOENT)
     else (V, .error EACCES)
   | .fsWrite p x, V =>
-    if underP p (c.root u) then ({ V with fs := fun q => if q = p then some x else V.fs q }, .ok 0)
+    if mayFs c u p then ({ V with fs := fun q => if q = p then some x else V.fs q }, .ok 0)
     else (V, .error EACCES)
-  | .spawn pid, V =>
-    match V.pids pid with
-    | some (false, _) => ({ V with pids := upd V.pids pid (some (true, 0)) }, .ok pid)
-    | _ => (V, .error EAGAIN)
-  | .kill pid bit, V =>
-    match V.pids pid with
-    | some (true, m) => ({ V with pids := upd V.pids pid (some (true, m ||| bit)) }, .ok 0)
-    | _ => (V, .error ESRCH)
-  | .takeMail pid, V =>
-    match V.pids pid with
-    | some (a, m) => ({ V with pids := upd V.pids pid (some (a, 0)) }, .ok m)
-    | none => (V, .error ESRCH)
+  | .spawn, V => let r := spawnL V.pt; ({ V with pt := r.1 }, r.2)
+  | .kill pid bit, V => let r := killL pid bit V.pt; ({ V with pt := r.1 }, r.2)
+  | .takeMail pid, V => let r := takeL pid V.pt; ({ V with pt := r.1 }, r.2)
+  | .exit pid, V => let r := exitL pid V.pt; ({ V with pt := r.1 }, r.2)
   | .dmaGrant d va, V =>
     if c.domT d = u then
       match V.mem va with
@@ -617,6 +823,12 @@ def vstep (u : Nat) : TOp → View → View × Out
     else (V, .error EFAULT)
   | .getrandom, V => ({ V with rng := c.stepR V.rng }, .ok V.rng)
   | .reseed e, V => ({ V with rng := c.mixR V.rng e }, .ok 0)
+  | .shmGet key, V =>
+    let r := shmGetL (c.qmax u) V.used V.shm key; ({ V with used := r.fst.fst, shm := r.fst.snd }, r.2)
+  | .shmWrite key x, V => let r := shmWriteL key x V.shm; ({ V with shm := r.1 }, r.2)
+  | .shmRead key, V => (V, shmReadL key V.shm)
+  | .run since now k, V => ({ V with acct := runL since now k V.acct }, .ok 0)
+  | .cpuStat sf, V => let r := statL sf V.acct; ({ V with acct := r.1 }, r.2)
 
 /-- Publication as seen by any tenant. -/
 def vpublish (h x : Nat) (V : View) : View × Out :=
@@ -658,7 +870,8 @@ theorem other_va {s : Sys} (g : Good c s) {u va f} (hm : s.mem.map u va = some (
   rintro w g' b ne h rfl; exact ne (priv_unique c g hm h).2.1
 
 theorem View.ext' {A B : View} (h1 : A.mem = B.mem) (h2 : A.pub = B.pub) (h3 : A.fs = B.fs)
-    (h4 : A.pids = B.pids) (h5 : A.used = B.used) (h6 : A.rng = B.rng) : A = B := by
+    (h4 : A.pt = B.pt) (h5 : A.used = B.used) (h6 : A.rng = B.rng) (h7 : A.shm = B.shm)
+    (h8 : A.acct = B.acct) : A = B := by
   cases A; cases B; simp_all
 
 theorem pub_keep {s : Sys} {u f x} (hn : ∀ h, s.cas h ≠ some f) :
@@ -678,6 +891,10 @@ theorem tstep_view {s : Sys} (g : Good c s) (u : Nat) (o : TOp) :
     (view c u (tstep c u o s).1, (tstep c u o s).2) = vstep c u o (view c u s) := by
   have vm : ∀ va, (view c u s).mem va = (s.mem.map u va).map fun p => (p.2, s.cont p.1, s.dma p.1) :=
     fun _ => rfl
+  have loc : ∀ t : Sys, t.mem = s.mem → t.cont = s.cont → t.dma = s.dma → t.cas = s.cas →
+      t.fs = s.fs → (view c u t).mem = (view c u s).mem ∧ (view c u t).pub = (view c u s).pub ∧
+        (view c u t).fs = (view c u s).fs := by
+    intro t h1 h2 h3 h4 h5; simp [view, h1, h2, h3, h4, h5]
   cases o with
   | mmap va =>
     simp only [tstep, vstep, vm]
@@ -690,14 +907,15 @@ theorem tstep_view {s : Sys} (g : Good c s) (u : Nat) (o : TOp) :
       simp only [Option.map_none]
       have hu : (view c u s).used = s.used u := rfl
       rw [hu]
-      split
-      · refine Prod.ext (View.ext' ?_ ?_ rfl rfl (by simp [view, upd]) rfl) rfl
+      cases hq : chargeStep (s.used u) 1 (c.qmax u) with
+      | none => rfl
+      | some n =>
+        refine Prod.ext (View.ext' ?_ ?_ rfl rfl (by simp [view, upd]) rfl rfl rfl) rfl
         · exact memv_upd c (by simp [mapAt, upd, hd]) (by intro w ne; simp [mapAt, ne])
             (fun w g' b _ h => ⟨by simp [upd, i.1 _ _ _ h], rfl⟩)
         · funext h; simp only [view]; cases e : s.cas h with
           | none => rfl
           | some f => simp [upd, i.2 _ _ e]
-      · rfl
   | munmap va =>
     simp only [tstep, vstep, vm]
     cases hv : s.mem.map u va with
@@ -706,14 +924,14 @@ theorem tstep_view {s : Sys} (g : Good c s) (u : Nat) (o : TOp) :
       obtain ⟨f, b⟩ := q
       cases b with
       | true =>
-        refine Prod.ext (View.ext' ?_ rfl rfl rfl rfl rfl) rfl
+        refine Prod.ext (View.ext' ?_ rfl rfl rfl rfl rfl rfl rfl) rfl
         exact memv_upd c (by simp [mapAt]) (by intro w ne; simp [mapAt, ne]) (fun _ _ _ _ _ => ⟨rfl, rfl⟩)
       | false =>
         cases hd : s.dma f with
         | some d => simp [hd]
         | none =>
           simp only [hd, Option.map_some]
-          refine Prod.ext (View.ext' ?_ rfl rfl rfl (by simp [view, upd]) rfl) rfl
+          refine Prod.ext (View.ext' ?_ rfl rfl rfl (by simp [view, upd]) rfl rfl rfl) rfl
           exact memv_upd c (by simp [mapAt]) (by intro w ne; simp [mapAt, ne]) (fun _ _ _ _ _ => ⟨rfl, rfl⟩)
   | load va =>
     simp only [tstep, vstep, vm]
@@ -729,7 +947,7 @@ theorem tstep_view {s : Sys} (g : Good c s) (u : Nat) (o : TOp) :
       cases b with
       | true => rfl
       | false =>
-        refine Prod.ext (View.ext' ?_ (pub_keep c (priv_not_cas c g hv)) rfl rfl rfl rfl) rfl
+        refine Prod.ext (View.ext' ?_ (pub_keep c (priv_not_cas c g hv)) rfl rfl rfl rfl rfl rfl) rfl
         exact memv_upd c (by simp [hv, upd]) (fun _ _ => rfl)
           (fun w g' b ne h => ⟨by simp [upd, other_va c g hv w g' b ne h], rfl⟩)
   | mapCas va h =>
@@ -743,62 +961,35 @@ theorem tstep_view {s : Sys} (g : Good c s) (u : Nat) (o : TOp) :
       | some q => rfl
       | none =>
         have hd := shared_no_dma c g (g.2.1 _ _ hc)
-        refine Prod.ext (View.ext' ?_ rfl rfl rfl rfl rfl) rfl
+        refine Prod.ext (View.ext' ?_ rfl rfl rfl rfl rfl rfl rfl) rfl
         exact memv_upd c (by simp [mapAt, hd]) (by intro w ne; simp [mapAt, ne]) (fun _ _ _ _ _ => ⟨rfl, rfl⟩)
   | fsRead p =>
     simp only [tstep, vstep]
-    by_cases hp : underP p (c.root u) = true
+    by_cases hp : mayFs c u p = true
     · have vf : (view c u s).fs p = s.fs p := by simp [view, hp]
       simp only [hp, if_true, vf]; cases s.fs p <;> rfl
     · simp [hp]
   | fsWrite p x =>
     simp only [tstep, vstep]
-    by_cases hp : underP p (c.root u) = true
+    by_cases hp : mayFs c u p = true
     · simp only [hp, if_true]
-      refine Prod.ext (View.ext' rfl rfl ?_ rfl rfl rfl) rfl
+      refine Prod.ext (View.ext' rfl rfl ?_ rfl rfl rfl rfl rfl) rfl
       funext q; by_cases e : q = p
       · subst e; simp [view, hp]
       · simp [view, e]
     · simp [hp]
-  | spawn pid =>
-    simp only [tstep, vstep]
-    by_cases hp : c.pidT pid = u
-    · have vp : (view c u s).pids pid = some (s.alive pid, s.mail pid) := by simp [view, hp]
-      rw [vp]
-      cases ha : s.alive pid
-      · simp only [hp, ha, and_self, if_true]
-        refine Prod.ext (View.ext' rfl rfl rfl ?_ rfl rfl) rfl
-        funext q; by_cases e : q = pid
-        · subst e; simp [view, upd, hp]
-        · simp [view, upd, e]
-      · simp [ha]
-    · have vp : (view c u s).pids pid = none := by simp [view, hp]
-      rw [vp]; simp [hp]
+  | spawn =>
+    obtain ⟨h1, h2, h3⟩ := loc (tstep c u (.spawn) s).1 rfl rfl rfl rfl rfl
+    exact Prod.ext (View.ext' h1 h2 h3 (by simp [view, upd, tstep, vstep]) rfl rfl rfl rfl) rfl
   | kill pid bit =>
-    simp only [tstep, vstep]
-    by_cases hp : c.pidT pid = u
-    · have vp : (view c u s).pids pid = some (s.alive pid, s.mail pid) := by simp [view, hp]
-      rw [vp]
-      cases ha : s.alive pid
-      · simp [ha]
-      · simp only [hp, ha, and_self, if_true]
-        refine Prod.ext (View.ext' rfl rfl rfl ?_ rfl rfl) rfl
-        funext q; by_cases e : q = pid
-        · subst e; simp [view, upd, hp, ha]
-        · simp [view, upd, e]
-    · have vp : (view c u s).pids pid = none := by simp [view, hp]
-      rw [vp]; simp [hp]
+    obtain ⟨h1, h2, h3⟩ := loc (tstep c u (.kill pid bit) s).1 rfl rfl rfl rfl rfl
+    exact Prod.ext (View.ext' h1 h2 h3 (by simp [view, upd, tstep, vstep]) rfl rfl rfl rfl) rfl
   | takeMail pid =>
-    simp only [tstep, vstep]
-    by_cases hp : c.pidT pid = u
-    · have vp : (view c u s).pids pid = some (s.alive pid, s.mail pid) := by simp [view, hp]
-      rw [vp]; simp only [hp, if_true]
-      refine Prod.ext (View.ext' rfl rfl rfl ?_ rfl rfl) rfl
-      funext q; by_cases e : q = pid
-      · subst e; simp [view, upd, hp]
-      · simp [view, upd, e]
-    · have vp : (view c u s).pids pid = none := by simp [view, hp]
-      rw [vp]; simp [hp]
+    obtain ⟨h1, h2, h3⟩ := loc (tstep c u (.takeMail pid) s).1 rfl rfl rfl rfl rfl
+    exact Prod.ext (View.ext' h1 h2 h3 (by simp [view, upd, tstep, vstep]) rfl rfl rfl rfl) rfl
+  | exit pid =>
+    obtain ⟨h1, h2, h3⟩ := loc (tstep c u (.exit pid) s).1 rfl rfl rfl rfl rfl
+    exact Prod.ext (View.ext' h1 h2 h3 (by simp [view, upd, tstep, vstep]) rfl rfl rfl rfl) rfl
   | dmaGrant d va =>
     simp only [tstep, vstep, vm]
     by_cases hdu : c.domT d = u
@@ -814,7 +1005,7 @@ theorem tstep_view {s : Sys} (g : Good c s) (u : Nat) (o : TOp) :
           | some d' => simp only [hd, Option.map_some]; by_cases e : d' = d <;> simp [e]
           | none =>
             simp only [hd, Option.map_some]
-            refine Prod.ext (View.ext' ?_ rfl rfl rfl rfl rfl) rfl
+            refine Prod.ext (View.ext' ?_ rfl rfl rfl rfl rfl rfl rfl) rfl
             exact memv_upd c (by simp [hv, upd]) (fun _ _ => rfl)
               (fun w g' b ne h => ⟨rfl, by simp [upd, other_va c g hv w g' b ne h]⟩)
     · simp [hdu]
@@ -836,7 +1027,7 @@ theorem tstep_view {s : Sys} (g : Good c s) (u : Nat) (o : TOp) :
             by_cases e : d' = d
             · subst e
               simp only [if_true]
-              refine Prod.ext (View.ext' ?_ rfl rfl rfl rfl rfl) rfl
+              refine Prod.ext (View.ext' ?_ rfl rfl rfl rfl rfl rfl rfl) rfl
               exact memv_upd c (by simp [hv, upd]) (fun _ _ => rfl)
                 (fun w g' b ne h => ⟨rfl, by simp [upd, other_va c g hv w g' b ne h]⟩)
             · simp [e]
@@ -859,13 +1050,26 @@ theorem tstep_view {s : Sys} (g : Good c s) (u : Nat) (o : TOp) :
             by_cases e : d' = d
             · subst e
               simp only [if_true]
-              refine Prod.ext (View.ext' ?_ (pub_keep c (priv_not_cas c g hv)) rfl rfl rfl rfl) rfl
+              refine Prod.ext (View.ext' ?_ (pub_keep c (priv_not_cas c g hv)) rfl rfl rfl rfl rfl rfl) rfl
               exact memv_upd c (by simp [hv, hd, upd]) (fun _ _ => rfl)
                 (fun w g' b ne h => ⟨by simp [upd, other_va c g hv w g' b ne h], rfl⟩)
             · simp [e]
     · simp [hdu]
-  | getrandom => refine Prod.ext (View.ext' rfl rfl rfl rfl rfl ?_) rfl; simp [tstep, vstep, view, upd]
-  | reseed e => refine Prod.ext (View.ext' rfl rfl rfl rfl rfl ?_) rfl; simp [tstep, vstep, view, upd]
+  | getrandom => refine Prod.ext (View.ext' rfl rfl rfl rfl rfl ?_ rfl rfl) rfl; simp [tstep, vstep, view, upd]
+  | reseed e => refine Prod.ext (View.ext' rfl rfl rfl rfl rfl ?_ rfl rfl) rfl; simp [tstep, vstep, view, upd]
+  | shmGet key =>
+    obtain ⟨h1, h2, h3⟩ := loc (tstep c u (.shmGet key) s).1 rfl rfl rfl rfl rfl
+    exact Prod.ext (View.ext' h1 h2 h3 rfl (by simp [view, upd, tstep, vstep]) rfl (by simp [view, upd, tstep, vstep]) rfl) rfl
+  | shmWrite key x =>
+    obtain ⟨h1, h2, h3⟩ := loc (tstep c u (.shmWrite key x) s).1 rfl rfl rfl rfl rfl
+    exact Prod.ext (View.ext' h1 h2 h3 rfl rfl rfl (by simp [view, upd, tstep, vstep]) rfl) rfl
+  | shmRead key => rfl
+  | run since now k =>
+    obtain ⟨h1, h2, h3⟩ := loc (tstep c u (.run since now k) s).1 rfl rfl rfl rfl rfl
+    exact Prod.ext (View.ext' h1 h2 h3 rfl rfl rfl rfl (by simp [view, upd, tstep, vstep])) rfl
+  | cpuStat sf =>
+    obtain ⟨h1, h2, h3⟩ := loc (tstep c u (.cpuStat sf) s).1 rfl rfl rfl rfl rfl
+    exact Prod.ext (View.ext' h1 h2 h3 rfl rfl rfl rfl (by simp [view, upd, tstep, vstep])) rfl
 
 theorem publish_view {s : Sys} (g : Good c s) (u h x : Nat) :
     (view c u (step c (.publish h x) s).1, (step c (.publish h x) s).2) = vpublish h x (view c u s) := by
@@ -878,7 +1082,7 @@ theorem publish_view {s : Sys} (g : Good c s) (u h x : Nat) :
     have hl := c.fresh_ok s.mem
     have i := dead_invisible c g hl (v := u)
     simp only [Option.map_none]
-    refine Prod.ext (View.ext' ?_ ?_ rfl rfl rfl rfl) rfl
+    refine Prod.ext (View.ext' ?_ ?_ rfl rfl rfl rfl rfl rfl) rfl
     · funext w; simp only [view]; cases e : s.mem.map u w with
       | none => rfl
       | some q => obtain ⟨f, b⟩ := q; simp [upd, i.1 _ _ _ e]
@@ -925,7 +1129,7 @@ theorem good_run {s : Sys} (g : Good c s) : ∀ tr, Good c (run c tr s)
   | [] => g
   | o :: tr => good_run (good_step c g o) tr
 
-theorem ni_gen (hroots : RootsDisjoint c) (u : Nat) : ∀ (tr : List Op) {s1 s2 : Sys},
+theorem ni_gen (u : Nat) : ∀ (tr : List Op) {s1 s2 : Sys},
     Good c s1 → Good c s2 → view c u s1 = view c u s2 →
     view c u (run c tr s1) = view c u (run c (purge u tr) s2) ∧
       outs c u tr s1 = outs c u (purge u tr) s2
@@ -934,51 +1138,64 @@ theorem ni_gen (hroots : RootsDisjoint c) (u : Nat) : ∀ (tr : List Op) {s1 s2 
     by_cases e : v = u
     · subst e
       obtain ⟨h1, h2⟩ := consistent c g1 g2 hv (.t v o) (by intro _ _ h; cases h; rfl)
-      have ih := ni_gen hroots v tr (good_step c g1 _) (good_step c g2 _) h1
+      have ih := ni_gen v tr (good_step c g1 _) (good_step c g2 _) h1
       simp only [run, outs, purge, if_true]
       exact ⟨ih.1, by rw [h2, ih.2]⟩
-    · have hr := respect c hroots g1 e o
-      have ih := ni_gen hroots u tr (good_step c g1 (.t v o)) g2 (by
+    · have hr := respect c g1 e o
+      have ih := ni_gen u tr (good_step c g1 (.t v o)) g2 (by
         show view c u (tstep c v o s1).1 = _; rw [hr]; exact hv)
       simp only [run, outs, purge, e, if_false]
       exact ih
   | .publish h x :: tr, s1, s2, g1, g2, hv => by
     obtain ⟨h1, h2⟩ := consistent c g1 g2 hv (.publish h x) (by intro _ _ h; cases h)
-    have ih := ni_gen hroots u tr (good_step c g1 _) (good_step c g2 _) h1
+    have ih := ni_gen u tr (good_step c g1 _) (good_step c g2 _) h1
     simp only [run, outs, purge]
     exact ⟨ih.1, by rw [h2, ih.2]⟩
 
-/-- **Tenant noninterference (top-level composed theorem).** Under A1 (`IsoCfg.fresh_ok`,
-allocator), C2 (`RootsDisjoint`), and C3 (pid partition, built into `IsoCfg.pidT`), for
-every interleaving `tr` of all tenants' syscalls and CAS publications, tenant `u`'s
-outputs and final view (memory through its own page tables with contents and DMA
-state, files under its root, its pids and signal mail, quota usage, CSPRNG) are
-exactly those of the run in which no other tenant did anything. So no tenant's
-syscalls can read or affect another tenant's memory, files, PIDs, or DMA. -/
-theorem noninterference (hroots : RootsDisjoint c) (u : Nat) (tr : List Op) :
+/-- **Tenant noninterference (top-level composed theorem).** Under A1 only
+(`IsoCfg.fresh_ok`, allocator; C2 and C3 are discharged), for every
+interleaving `tr` of all tenants' syscalls and CAS publications, tenant `u`'s
+outputs and final view (memory through its own page tables with contents and
+DMA state, files under its admitted root, its pid namespace and signal mail,
+its shm segments, quota usage, cgroup CPU account, CSPRNG) are exactly those
+of the run in which no other tenant did anything. -/
+theorem noninterference (u : Nat) (tr : List Op) :
     view c u (run c tr init0) = view c u (run c (purge u tr) init0) ∧
       outs c u tr init0 = outs c u (purge u tr) init0 :=
-  ni_gen c hroots u tr (good_init c) (good_init c) rfl
+  ni_gen c u tr (good_init c) (good_init c) rfl
 
 /-! Per-resource corollaries (one step of tenant `u`, any other tenant `v`). -/
 
-theorem memory_isolated (hroots : RootsDisjoint c) {s : Sys} (g : Good c s) {u v} (huv : u ≠ v)
+theorem memory_isolated {s : Sys} (g : Good c s) {u v} (huv : u ≠ v)
     (o : TOp) (va : Nat) :
     ((tstep c u o s).1.mem.map v va).map (fun p => (p.2, (tstep c u o s).1.cont p.1)) =
       (s.mem.map v va).map (fun p => (p.2, s.cont p.1)) := by
-  have := congrArg (fun V => (V.mem va).map fun q => (q.1, q.2.1)) (respect c hroots g huv o)
+  have := congrArg (fun V => (V.mem va).map fun q => (q.1, q.2.1)) (respect c g huv o)
   simp only [view, Option.map_map] at this; exact this
 
-theorem files_isolated (hroots : RootsDisjoint c) {s : Sys} (g : Good c s) {u v} (huv : u ≠ v)
-    (o : TOp) {p} (hp : underP p (c.root v) = true) : (tstep c u o s).1.fs p = s.fs p := by
-  have := congrArg (fun V => V.fs p) (respect c hroots g huv o)
+theorem files_isolated {s : Sys} (g : Good c s) {u v} (huv : u ≠ v)
+    (o : TOp) {p} (hp : mayFs c v p = true) : (tstep c u o s).1.fs p = s.fs p := by
+  have := congrArg (fun V => V.fs p) (respect c g huv o)
   simpa [view, hp] using this
 
-theorem pids_isolated (hroots : RootsDisjoint c) {s : Sys} (g : Good c s) {u v} (huv : u ≠ v)
-    (o : TOp) {pid} (hp : c.pidT pid = v) :
-    (tstep c u o s).1.alive pid = s.alive pid ∧ (tstep c u o s).1.mail pid = s.mail pid := by
-  have := congrArg (fun V => V.pids pid) (respect c hroots g huv o)
-  simpa [view, hp] using this
+/-- **C3, discharged**: another tenant's syscall never changes `v`'s pid
+namespace (liveness, mail, next visible id). -/
+theorem pids_isolated {s : Sys} (g : Good c s) {u v} (huv : u ≠ v) (o : TOp) :
+    (tstep c u o s).1.pt v = s.pt v := by
+  have := congrArg View.pt (respect c g huv o)
+  simpa [view] using this
+
+theorem shm_isolated {s : Sys} (g : Good c s) {u v} (huv : u ≠ v) (o : TOp) :
+    (tstep c u o s).1.shm v = s.shm v := by
+  have := congrArg View.shm (respect c g huv o)
+  simpa [view] using this
+
+/-- cgroup v2 CPU accounting: another tenant's slices and `cpu.stat` reads never
+change `v`'s bill or its last reported pair. -/
+theorem cpu_isolated {s : Sys} (g : Good c s) {u v} (huv : u ≠ v) (o : TOp) :
+    (tstep c u o s).1.acct v = s.acct v := by
+  have := congrArg View.acct (respect c g huv o)
+  simpa [view] using this
 
 /-- DMA: in every reachable state a granted frame is privately mapped by the
 domain's tenant and by nobody else (`dma_ledger::lemma_exclusive` + `sep`), and
@@ -995,38 +1212,213 @@ theorem reachable_good (tr : List Op) : Good c (run c tr init0) := good_run c (g
 `RustAddrSpace` (only Rust-admitted page-table/frame steps), so `sep` holds. -/
 theorem reachable_mem (tr : List Op) : Reach (run c tr init0).mem := (reachable_good c tr).1
 
-theorem under_mono {p a b : List Nat} (ha : a ≠ [0x2f]) (hb : b ≠ [0x2f])
-    (hpa : underP p a = true) (hpb : underP p b = true) (h : a.length ≤ b.length) :
-    underP b a = true := by
-  simp only [underP, ha, hb, ite_false, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq,
-    List.isPrefixOf_iff_prefix] at hpa hpb ⊢
-  have hab := List.prefix_of_prefix_length_le hpa.1 hpb.1 h
-  refine ⟨hab, ?_⟩
-  rcases Nat.lt_or_eq_of_le h with hl | hl
-  · right
-    rcases hpa.2 with e | e
-    · obtain ⟨s, hs⟩ := hpb.1; have := congrArg List.length hs; simp at this; omega
-    · obtain ⟨s, hs⟩ := hpb.1
-      rw [← hs, List.getElem?_append_left hl] at e; exact e
-  · left; exact hl.symm
+/-! ### Properties of the extracted ops (their Rust mutants break these) -/
 
-/-- **C2 reduced to a per-pair configuration check**: tenant roots are
-disjoint subtrees as soon as no root is `/` and no root is under another
-(`mount_path::under_spec` on the roots themselves, decidable at mount time). -/
-theorem roots_disjoint_of_siblings (hne : ∀ u, c.root u ≠ [0x2f])
-    (hsib : ∀ u v, u ≠ v → underP (c.root v) (c.root u) = false) : RootsDisjoint c := by
-  intro u v p huv hu hv
-  rcases Nat.le_total (c.root u).length (c.root v).length with h | h
-  · have := under_mono (hne u) (hne v) hu hv h; rw [hsib u v huv] at this; cases this
-  · have := under_mono (hne v) (hne u) hv hu h; rw [hsib v u (Ne.symm huv)] at this; cases this
+theorem chargeStep_some {used n max r : Nat} (h : chargeStep used n max = some r) :
+    r = used + n ∧ r ≤ max := by
+  unfold chargeStep at h
+  split at h
+  · cases h
+  · next hc =>
+    cases h; simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hc; omega
 
-/-- `noninterference` with C2 replaced by the per-pair root check. -/
-theorem noninterference_siblings (hne : ∀ u, c.root u ≠ [0x2f])
-    (hsib : ∀ u v, u ≠ v → underP (c.root v) (c.root u) = false) (u : Nat) (tr : List Op) :
-    view c u (run c tr init0) = view c u (run c (purge u tr) init0) ∧
-      outs c u tr init0 = outs c u (purge u tr) init0 :=
-  noninterference c (roots_disjoint_of_siblings c hne hsib) u tr
+theorem chargeStep_none {used n max : Nat} (h : chargeStep used n max = none) : max < used + n := by
+  unfold chargeStep at h
+  split at h
+  · next hc => simp only [Bool.or_eq_true, decide_eq_true_eq] at hc; omega
+  · cases h
 
+theorem unchargeStep_le {used n : Nat} : (unchargeStep used n).getD used ≤ used := by
+  unfold unchargeStep; split <;> simp
+
+theorem used_other (u v : Nat) (hvu : v ≠ u) (o : TOp) (s : Sys) :
+    (tstep c u o s).1.used v = s.used v := by
+  cases o <;> simp only [tstep] <;> (repeat' split) <;> simp [upd, hvu]
+
+/-- `memory.max` holds in every reachable state (mmap and shm segments are
+charged by the extracted `charge_step`). -/
+def QuotaOk (s : Sys) : Prop := ∀ u, s.used u ≤ c.qmax u
+
+theorem quota_step {s : Sys} (h : QuotaOk c s) (o : Op) : QuotaOk c (step c o s).1 := by
+  intro v
+  cases o with
+  | publish hh x => simp only [step]; split <;> exact h v
+  | t u o =>
+    by_cases e : v = u
+    · subst e
+      cases o with
+      | mmap va =>
+        simp only [step, tstep]; split
+        · exact h v
+        · split
+          · next n hn => simp only [upd, if_true]; exact (chargeStep_some hn).2
+          · exact h v
+      | munmap va =>
+        simp only [step, tstep]; split
+        · exact h v
+        · exact h v
+        · split
+          · exact h v
+          · simp only [upd, if_true]; exact Nat.le_trans unchargeStep_le (h v)
+      | shmGet key =>
+        simp only [step, tstep, shmGetL]; split
+        · simp only [upd, if_true]; exact h v
+        · split
+          · next n hn => simp only [upd, if_true]; exact (chargeStep_some hn).2
+          · simp only [upd, if_true]; exact h v
+      | load va => simp only [step, tstep]; split <;> exact h v
+      | store va x => simp only [step, tstep]; split <;> exact h v
+      | mapCas va hh => simp only [step, tstep]; split <;> exact h v
+      | fsRead p => simp only [step, tstep]; split <;> (try split) <;> exact h v
+      | fsWrite p x => simp only [step, tstep]; split <;> exact h v
+      | dmaGrant d va =>
+        simp only [step, tstep]; split
+        · split
+          · split
+            · exact h v
+            · split <;> exact h v
+          · exact h v
+        · exact h v
+      | dmaRevoke d va =>
+        simp only [step, tstep]; split
+        · split
+          · split <;> exact h v
+          · exact h v
+        · exact h v
+      | dmaWrite d va x =>
+        simp only [step, tstep]; split
+        · split
+          · split <;> exact h v
+          · exact h v
+        · exact h v
+      | _ => exact h v
+    · show (tstep c u o s).1.used v ≤ c.qmax v
+      rw [used_other c u v e o s]; exact h v
+
+theorem quota_reach (tr : List Op) (u : Nat) : (run c tr init0).used u ≤ c.qmax u := by
+  suffices ∀ tr s, QuotaOk c s → QuotaOk c (run c tr s) from this tr _ (fun _ => Nat.zero_le _) u
+  intro tr; induction tr with
+  | nil => intro s h; exact h
+  | cons o tr ih => intro s h; exact ih _ (quota_step c h o)
+
+theorem pidAlloc_some {n p n' : Nat} (h : pidAlloc n = (some p, n')) : p = n ∧ n' = n + 1 ∧ p ≤ pidLast := by
+  unfold pidAlloc at h
+  split at h
+  · cases h
+  · next hc => cases h; simp only [decide_eq_true_eq] at hc; omega
+
+theorem pidAlloc_none {n n' : Nat} (h : pidAlloc n = (none, n')) : n' = n ∧ pidLast < n := by
+  unfold pidAlloc at h
+  split at h
+  · next hc => cases h; simp only [decide_eq_true_eq] at hc; exact ⟨rfl, hc⟩
+  · cases h
+
+/-- No visible-pid collision: every live id is below the tenant's own counter,
+which starts at `PID_BASE` and only grows. -/
+def PidOk (s : Sys) : Prop := ∀ u, pidBase ≤ (s.pt u).next ∧ ∀ p, (s.pt u).alive p = true → p < (s.pt u).next
+
+theorem spawnL_ok {P : PT} (h : pidBase ≤ P.next ∧ ∀ p, P.alive p = true → p < P.next) :
+    pidBase ≤ (spawnL P).1.next ∧ ∀ p, (spawnL P).1.alive p = true → p < (spawnL P).1.next := by
+  unfold spawnL
+  split
+  · next p n hp =>
+    obtain ⟨rfl, rfl, -⟩ := pidAlloc_some hp
+    refine ⟨by simp; omega, fun q hq => ?_⟩
+    simp only [upd] at hq ⊢; split at hq
+    · omega
+    · have := h.2 q hq; omega
+  · next n hp =>
+    obtain ⟨rfl, -⟩ := pidAlloc_none hp
+    exact h
+
+theorem pid_step {s : Sys} (h : PidOk s) (o : Op) : PidOk (step c o s).1 := by
+  intro v
+  cases o with
+  | publish hh x => simp only [step]; split <;> exact h v
+  | t u o =>
+    cases o with
+    | spawn =>
+      simp only [step, tstep, upd]; split
+      · next e => subst e; exact spawnL_ok (h v)
+      · exact h v
+    | kill pid bit =>
+      simp only [step, tstep, upd, killL]; split
+      · next e => subst e; split <;> exact h v
+      · exact h v
+    | takeMail pid =>
+      simp only [step, tstep, upd, takeL]; split
+      · next e => subst e; exact h v
+      · exact h v
+    | exit pid =>
+      simp only [step, tstep, upd, exitL]; split
+      · next e =>
+        subst e; split
+        · refine ⟨(h v).1, fun q hq => ?_⟩
+          simp only [upd] at hq; split at hq
+          · cases hq
+          · exact (h v).2 q hq
+        · exact h v
+      · exact h v
+    | mmap va => simp only [step, tstep]; split <;> (try split) <;> exact h v
+    | munmap va => simp only [step, tstep]; split <;> (try split) <;> exact h v
+    | load va => simp only [step, tstep]; split <;> exact h v
+    | store va x => simp only [step, tstep]; split <;> exact h v
+    | mapCas va hh => simp only [step, tstep]; split <;> exact h v
+    | fsRead p => simp only [step, tstep]; split <;> (try split) <;> exact h v
+    | fsWrite p x => simp only [step, tstep]; split <;> exact h v
+    | dmaGrant d va =>
+      simp only [step, tstep]; split <;> (try split) <;> (try split) <;> (try split) <;> exact h v
+    | dmaRevoke d va =>
+      simp only [step, tstep]; split <;> (try split) <;> (try split) <;> exact h v
+    | dmaWrite d va x =>
+      simp only [step, tstep]; split <;> (try split) <;> (try split) <;> exact h v
+    | _ => exact h v
+
+/-- Every live visible pid of `u` is below `u`'s counter in every reachable
+state (so `spawn` never reissues a live id), and the counter starts at
+`PID_BASE`. -/
+theorem pid_reach (tr : List Op) (u : Nat) :
+    pidBase ≤ ((run c tr init0).pt u).next ∧
+      ∀ p, ((run c tr init0).pt u).alive p = true → p < ((run c tr init0).pt u).next := by
+  suffices ∀ tr s, PidOk s → PidOk (run c tr s) from
+    this tr _ (fun _ => ⟨Nat.le_refl _, fun _ h => by simp [init0] at h⟩) u
+  intro tr; induction tr with
+  | nil => intro s h; exact h
+  | cons o tr ih => intro s h; exact ih _ (pid_step c h o)
+
+/-- `spawn` from a fresh namespace returns `PID_BASE` (the k-th one
+`PID_BASE + k`, by `pidAlloc_some`), whatever other tenants did. -/
+theorem spawn_first (u : Nat) (s : Sys) (h : (s.pt u).next = pidBase) :
+    (tstep c u .spawn s).2 = .ok pidBase := by
+  simp only [tstep, spawnL, h]
+  have : pidAlloc pidBase = (some pidBase, pidBase + 1) := by
+    unfold pidAlloc pidBase pidLast; simp
+  rw [this]
+
+/-- cgroup billing: a slice adds exactly `now - since` (when it does not
+saturate) and never decreases the bill (extracted `cpu_acct::charge_step`). -/
+theorem cpuCharge_exact {acc since now : Nat} (hs : since ≤ now)
+    (hb : acc + (now - since) ≤ 18446744073709551615) : cpuCharge acc since now = acc + (now - since) := by
+  unfold cpuCharge
+  by_cases e : now > since
+  · simp only [e, decide_true, if_true]; split
+    · next hc => simp only [decide_eq_true_eq] at hc; omega
+    · rfl
+  · have : now = since := by omega
+    subst this; simp; omega
+
+theorem cpuCharge_mono (acc since now : Nat) (ha : acc ≤ 18446744073709551615) :
+    acc ≤ cpuCharge acc since now := by
+  unfold cpuCharge; split <;> (dsimp only; split <;> omega)
+
+/-- `cpu.stat`: user and system never go backward across reads (extracted `stat_step`). -/
+theorem statStep_mono (pu ps usage sys : Nat) :
+    pu ≤ (statStep pu ps usage sys).1 ∧ ps ≤ (statStep pu ps usage sys).2 := by
+  unfold statStep
+  split
+  · simp
+  · simp only []
+    split <;> split <;> (try split) <;> simp_all <;> omega
 
 end
 

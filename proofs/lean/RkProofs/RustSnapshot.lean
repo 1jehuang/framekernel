@@ -61,7 +61,6 @@ Assumptions (in addition to those of `RustIsolation`):
   `RK_SNAP_THAW` uses one global id space and returns `ENOENT` vs `EPERM`,
   so another tenant's snapshot *existence* is observable (an id channel like
   `NEXT_PID`, see docs/LEAN-RUST-LINK.md); the model returns `EPERM` for both.
-* **C3** maps the live syscall's pid owner to the tenant (`pidT`).
 
 Not covered (honest): the frozen *memory image* (CoW page tables of
 `live_snapshot`; its frame-level isolation is the `RustAddrSpace` CoW story,
@@ -391,12 +390,12 @@ theorem sview_install_other (s : SSys) {u n : Nat} (h : n ≠ u) S now e :
 
 /-- **Integrity**: a tenant operation of `u` leaves every other tenant's view
 (isolation view, workspace, CSPRNG, clock, snapshots) unchanged. -/
-theorem respectS (hroots : RootsDisjoint c) {s : SSys} (g : GoodS c s) {u v : Nat} (huv : u ≠ v) :
+theorem respectS {s : SSys} (g : GoodS c s) {u v : Nat} (huv : u ≠ v) :
     (∀ o, sview c v (sstep c (.base (.t u o)) s).1 = sview c v s) ∧
       (∀ o, sview c v (sstep c (.sn u o) s).1 = sview c v s) := by
   have hvu : v ≠ u := fun h => huv h.symm
   refine ⟨fun o => ?_, fun o => ?_⟩
-  · simp only [sview, sstep, step]; rw [respect c hroots g.1 huv o]
+  · simp only [sview, sstep, step]; rw [respect c g.1 huv o]
   · cases o with
     | freeze k now =>
       simp only [sview, sstep, snstep, SView.mk.injEq]
@@ -538,7 +537,7 @@ theorem goodS_run {s : SSys} (g : GoodS c s) : ∀ tr, GoodS c (srun c tr s)
   | [] => g
   | o :: tr => goodS_run (goodS_step c g o) tr
 
-theorem sni_gen (hroots : RootsDisjoint c) (u : Nat) : ∀ (tr : List SOp) {s1 s2 : SSys},
+theorem sni_gen (u : Nat) : ∀ (tr : List SOp) {s1 s2 : SSys},
     (∀ o ∈ tr, CpOk u o) → GoodS c s1 → GoodS c s2 → sview c u s1 = sview c u s2 →
     sview c u (srun c tr s1) = sview c u (srun c (spurge u tr) s2) ∧
       souts c u tr s1 = souts c u (spurge u tr) s2
@@ -551,7 +550,7 @@ theorem sni_gen (hroots : RootsDisjoint c) (u : Nat) : ∀ (tr : List SOp) {s1 s
           souts c u (o :: tr) s1 = souts c u (spurge u (o :: tr)) s2 := by
       intro o ho hs hc hp
       obtain ⟨h1, h2⟩ := consistentS c g1 g2 hv o ho hs hc
-      have ih := sni_gen hroots u tr hcp' (goodS_step c g1 o) (goodS_step c g2 o) h1
+      have ih := sni_gen u tr hcp' (goodS_step c g1 o) (goodS_step c g2 o) h1
       rw [hp]
       simp only [srun, souts]
       by_cases hob : obs u o
@@ -562,7 +561,7 @@ theorem sni_gen (hroots : RootsDisjoint c) (u : Nat) : ∀ (tr : List SOp) {s1 s
         sview c u (srun c (o :: tr) s1) = sview c u (srun c (spurge u (o :: tr)) s2) ∧
           souts c u (o :: tr) s1 = souts c u (spurge u (o :: tr)) s2 := by
       intro o hr hob hp
-      have ih := sni_gen hroots u tr hcp' (goodS_step c g1 o) g2 (by rw [hr]; exact hv)
+      have ih := sni_gen u tr hcp' (goodS_step c g1 o) g2 (by rw [hr]; exact hv)
       rw [hp]; simp only [srun, souts, hob, ite_false]; exact ih
     match o with
     | .base (.t v o') =>
@@ -570,7 +569,7 @@ theorem sni_gen (hroots : RootsDisjoint c) (u : Nat) : ∀ (tr : List SOp) {s1 s
       · subst e
         exact keep _ (fun _ _ h => by cases h; rfl) (fun _ _ h => by cases h) trivial
           (by simp [spurge])
-      · exact drop _ ((respectS c hroots g1 e).1 o') (by simp [obs, e]) (by simp [spurge, e])
+      · exact drop _ ((respectS c g1 e).1 o') (by simp [obs, e]) (by simp [spurge, e])
     | .base (.publish h x) =>
       exact keep _ (fun _ _ h => by cases h) (fun _ _ h => by cases h) trivial rfl
     | .sn v o' =>
@@ -578,7 +577,7 @@ theorem sni_gen (hroots : RootsDisjoint c) (u : Nat) : ∀ (tr : List SOp) {s1 s
       · subst e
         exact keep _ (fun _ _ h => by cases h) (fun _ _ h => by cases h; rfl) trivial
           (by simp [spurge])
-      · exact drop _ ((respectS c hroots g1 e).2 o') (by simp [obs, e]) (by simp [spurge, e])
+      · exact drop _ ((respectS c g1 e).2 o') (by simp [obs, e]) (by simp [spurge, e])
     | .cpFork a k n now e =>
       exact keep _ (fun _ _ h => by cases h) (fun _ _ h => by cases h)
         (hcp _ List.mem_cons_self) rfl
@@ -598,11 +597,11 @@ assumptions (A1, C2, C3) and C4, for every trace in which the operator never
 forks another tenant's snapshot into `u`, `u`'s outputs and final view are
 those of the trace with all other tenants' syscalls and snapshot operations
 (freeze, restore, thaw, clock, CSPRNG, workspace) removed. -/
-theorem snapshot_noninterference (hroots : RootsDisjoint c) (u : Nat) (tr : List SOp)
+theorem snapshot_noninterference (u : Nat) (tr : List SOp)
     (hcp : ∀ o ∈ tr, CpOk u o) :
     sview c u (srun c tr sinit) = sview c u (srun c (spurge u tr) sinit) ∧
       souts c u tr sinit = souts c u (spurge u tr) sinit :=
-  sni_gen c hroots u tr hcp (goodS_init c) (goodS_init c) rfl
+  sni_gen c u tr hcp (goodS_init c) (goodS_init c) rfl
 
 /-- A successful restore installs the extracted reseed of the frozen CSPRNG:
 the clone's state is `thawRng`, never the frozen one replayed. -/

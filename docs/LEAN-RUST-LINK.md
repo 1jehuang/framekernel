@@ -127,11 +127,32 @@ Not yet linked:
 
 The per-module facts are composed into one machine. Its state is the product of
 the address space (`RustAddrSpace.AS`), frame contents, the CAS layer, the
-backing store, pids and their signal mail, the DMA ledger, per-tenant quota
-usage and per-tenant CSPRNG state. Tenant syscalls (`mmap`/`munmap`, `load`/`store`,
-`mapCas`, `fsRead`/`fsWrite`, `spawn`/`kill`/`takeMail`, `dmaGrant`/`dmaRevoke`/
-`dmaWrite`, `getrandom`/`reseed`) and public CAS `publish` are each guarded
-exactly as the pinned Rust facts state. The statements of those facts are
+backing store, per-tenant pid namespaces with their signal mail, the DMA
+ledger, per-tenant quota usage, per-tenant writable `FLAG_SHM` segments,
+per-tenant cgroup v2 CPU accounts and per-tenant CSPRNG state. Tenant
+syscalls (`mmap`/`munmap`, `load`/`store`, `mapCas`, `fsRead`/`fsWrite`,
+`spawn`/`kill`/`takeMail`/`exit`, `dmaGrant`/`dmaRevoke`/`dmaWrite`,
+`getrandom`/`reseed`, `shmGet`/`shmWrite`/`shmRead`, `run`/`cpuStat`) and
+public CAS `publish` are each guarded exactly as the Rust states.
+
+The guards and per-tenant updates are **extracted** from the Rust bodies
+(not reviewed mirrors) by `scripts/isolation_ops_lean.py` into
+`RkProofs/RustIsolationGen.lean`, which `RustIsolation` runs on:
+
+| Rust | Lean | used by |
+|---|---|---|
+| `quota_step::charge_step` / `uncharge_step` | `chargeStep` / `unchargeStep` | `mmap`, `munmap`, `shmGet` (`quota_reach`) |
+| `mount_path::is_root` / `under_spec` (`is_under_bytes` is verified equal) | `isRoot` / `underSpec` | `fsRead`/`fsWrite` guard (`underP_eq`) |
+| `tenant_roots::TenantRoots::admit` | `admitRoot` | the only way a root enters `IsoCfg.reg` (`roots_disjoint`) |
+| `pid_space::PidSpace::alloc`, `PID_BASE`, `PID_LAST` | `pidAlloc`, `pidBase`, `pidLast` | `spawn` (`pid_reach`, `spawn_first`) |
+| `cpu_acct::charge_step` / `stat_step` | `cpuCharge` / `statStep` | `run`, `cpuStat` (`cpuCharge_exact`, `statStep_mono`) |
+
+The translator accepts a small fixed subset of Rust (let, if/else, early
+return, boolean and comparison operators, `+`/`-`, a fixed call table,
+`Some`/`None`/`Ok`/`Err`, and the one scan loop of `admit`) and fails closed
+on anything else. `scripts/verify-isolation-lean.sh` checks drift, the axioms,
+and 10 semantic mutants of those Rust bodies (each must break the Lean proof
+or be rejected by the extractor), after an unmutated control build. The statements of those facts are
 extracted into `RustGen.isolationFacts` by `scripts/verus_facts_lean.py`
 (29 entries) and pinned by `isolation_facts_pinned` (`rfl`).
 
@@ -149,26 +170,39 @@ Results (0 sorry, standard axioms only, checked by `verify-lean-link.sh`):
 | theorem | meaning |
 |---|---|
 | `good_step`, `reachable_mem` | composed invariant holds; every memory transition is a `RustAddrSpace.Step` (so `sep` applies) |
-| `respect` | integrity: tenant u's syscall leaves tenant v's view unchanged (memory through v's own page tables with contents and DMA state, files under v's root, v's pids and mail, v's quota, v's CSPRNG) |
+| `respect` | integrity: tenant u's syscall leaves tenant v's view unchanged (memory through v's own page tables with contents and DMA state, files under v's admitted root, v's pid namespace and mail, v's shm segments, v's quota, v's cgroup CPU account, v's CSPRNG) |
 | `tstep_view`, `consistent` | confidentiality: u's result and next view are a function of u's view (u runs on a private machine `vstep`) |
 | **`noninterference`** | for every interleaving, u's outputs and final view equal those of the trace with every other tenant purged |
-| `memory_isolated`, `files_isolated`, `pids_isolated`, `dma_isolated` | per-resource corollaries |
+| `memory_isolated`, `files_isolated`, `pids_isolated`, `shm_isolated`, `cpu_isolated`, `dma_isolated` | per-resource corollaries |
+| `roots_disjoint` | C2 as a theorem: roots admitted by the extracted `admitRoot` are disjoint subtrees |
+| `quota_reach`, `pid_reach`, `spawn_first` | `memory.max` holds; no live visible pid is reissued; a fresh namespace's first `spawn` is `PID_BASE` whatever other tenants did |
+| `cpuCharge_exact`, `cpuCharge_mono`, `statStep_mono` | a slice bills exactly `now - since`; bills and `cpu.stat` never go backward |
 
 ### Assumptions (complete list)
 
-These are the only Lean hypotheses of `noninterference`:
+The only Lean hypothesis of `noninterference` is A1. C2 and C3 used to be
+hypotheses and are now discharged:
 
 * **A1 allocator** (`IsoCfg.fresh_ok`): an allocation returns a non-live frame
   (`frame_spec::lemma_alloc`) and never fails for an in-quota request. That
   last part is a capacity assumption (not dischargeable from Verus facts: a
   global ENOMEM is a real cross-tenant channel unless memory is reserved): the sum of the tenants' `memory.max`
   plus the CAS layer fits in RAM. Without it, ENOMEM is a resource channel.
-* **C2 roots** (`RootsDisjoint`): no path lies under two tenants' roots.
-  This is reduced by `roots_disjoint_of_siblings` / `noninterference_siblings`
-  to a decidable per-pair check: no root is `/` and no root is `under_spec` another.
-  The kernel does not yet enforce this at mount time, so it remains a configuration obligation.
-* **C3 pid partition** (`IsoCfg.pidT`): every pid belongs to one tenant, and a
-  tenant can only name its own pids.
+* **C2 roots (discharged)**: `IsoCfg.reg` must satisfy `Admitted`, i.e. be
+  built by the extracted `tenant_roots::TenantRoots::admit`, and
+  `roots_disjoint` proves that no path lies under two tenants' roots. The
+  kernel enforces this at mount time: `ArenaTable::create_rooted` admits a
+  tenant's workspace root first and refuses `/`, unnormalized paths, a second
+  root, and any root under or covering another tenant's root (`EINVAL` /
+  `EBUSY`, Verus `TenantRoots::wf`, 5 mutants in `verify-verus.sh`).
+* **C3 pids (discharged)**: pids live in the caller's own namespace
+  (`Sys.pt u`). `spawn` allocates from that namespace with the extracted
+  `PidSpace::alloc`, and `kill`/`takeMail`/`exit` name a pid only in the
+  caller's namespace. In Rust the control-plane `ProcessTable` hands out
+  tenant-visible ids (`ProcessEntry::vpid`, `cgroup.procs`, fork replies) from
+  a per-tenant `PidSpace`, reset only when the tenant holds no entry. Its
+  global `next_pid` is a host handle that is never shown to a tenant. Linux-ABI
+  sessions already use the session-local `PidSpace` (`tasks.rs`).
 
 These hardware refinement assumptions justify the abstract semantics. They
 are not Lean hypotheses:
@@ -185,17 +219,29 @@ are not Lean hypotheses:
 
 ### Known gaps (honest)
 
-* **Pid channel (possible real bug, C3)**: `tasks.rs` allocates pids from one
-  global `NEXT_PID` counter. `resolve_vpid` hides it only inside a pid
-  namespace. A tenant outside one can see other tenants' fork rate through its
-  own pid numbers. `noninterference` holds only under C3, so every tenant
-  must run in its own pid namespace with namespace-local numbering.
+* **Pid channel (fixed)**: the Linux-ABI path moved to the session-local
+  `PidSpace` earlier. The control-plane `ProcessTable` still numbered every
+  tenant's processes from one `next_pid`, so `cgroup.procs` and the fork
+  reply showed a tenant the other tenants' fork rate. It now shows only the
+  per-tenant `vpid` (`proc::tests::visible_pids_independent_of_peer_activity`).
 * The `sigmail` fact is a bounded Kani proof (3 ops, 2 pids), not an
   unbounded Verus proof.
-* The machine's ops are reviewed mirrors of the Rust syscalls, not
-  extractions. Only the facts they rely on are extracted and pinned.
-* Not covered: timing and cache channels beyond H3, writable `FLAG_SHM`
-  sharing, and cgroup CPU accounting. The CAS layer is public by design.
+* The machine's guards and per-tenant updates are extracted (above). The
+  composition itself is still hand-written: which state component an op
+  touches (`tstep`'s record updates), the DMA and page-table cases (those rest
+  on the pinned Verus facts and `RustAddrSpace.Step`), and the claim that the
+  syscall layer calls these helpers. `ProcessTable` and `TenantRoots` are
+  linked by host tests, not by extraction of their callers.
+* `FLAG_SHM` is modelled as a per-tenant writable segment table charged to
+  `memory.max`, not as aliased frames in `RustAddrSpace.AS`. Sharing among one
+  tenant's own mappings is invisible at tenant granularity. Sharing a
+  writable segment across tenants is not modelled because the kernel does not
+  offer it.
+* cgroup CPU accounting is modelled per tenant (`run` slices are the tenant's
+  own, charged by `cpu_acct::charge_step`, read through `stat_step`). The
+  wall-clock interleaving of slices is a timing channel and is not covered,
+  like other timing and cache channels beyond H3. The CAS layer is public by
+  design.
 * While wiring this, `verify-lean-link.sh` had drifted on main:
   * uaccess now re-exports pt_core's range gate, and the copy goes through a
     closure. The extractor and the uaccess mutants were retargeted.

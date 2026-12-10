@@ -25,7 +25,7 @@ theorem rk_kernel_isolation
     (hG : NI .included (G.toDesign (kp n).out) (v0 s0))
     (t : List ((kp n).Op Nat)) (ht : ∀ o ∈ t, OpAdmP n s o)
     -- kernel layer
-    (c : IsoCfg) (hroots : RootsDisjoint c) (tr : List SOp)
+    (c : IsoCfg) (tr : List SOp)
     (u : Nat) (hcp : ∀ o ∈ tr, CpOk u o) :
     hobs n (frameOwner s) u t (h0 s0) =
         hobs n (frameOwner s) u
@@ -35,7 +35,7 @@ theorem rk_kernel_isolation
       (∀ {st : SSys} {o k m now e S}, st.snaps o k = some S →
         (sstep c (.cpFork o k m now e) st).1.rng m = (thawRng S.rng S.ep e).1) :=
   ⟨EndToEnd.rk_tenant_isolation n hr G s0 hG u t ht,
-   snapshot_noninterference c hroots u tr hcp,
+   snapshot_noninterference c u tr hcp,
    fun hs => (fork_child_reseeded c hs).1⟩
 
 end RkProofs.Kernel
