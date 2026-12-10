@@ -4091,7 +4091,7 @@ impl ProcessContext {
                     crate::clock::CLOCK_BOOTTIME | crate::clock::CLOCK_BOOTTIME_ALARM
                 ) =>
             {
-                mono_ns()
+                crate::clock_resync::guest_boot(mono_ns(), self.mono_lag)
             }
             crate::clock::Base::Mono => mono_ns().wrapping_sub(self.mono_lag),
             crate::clock::Base::Cpu => tasks::lease::process_cpu_ns(self.pid),
@@ -8669,6 +8669,14 @@ fn blocking_preamble(args: &SyscallArgs) -> Option<SyscallAction> {
             {
                 // The caller's MONOTONIC lags the shared timeline by mono_lag.
                 ns.wrapping_add(tasks::current_mono_lag())
+            } else if flags & crate::timedwait::TIMER_ABSTIME != 0
+                && args.nr == SYS_CLOCK_NANOSLEEP
+                && args.a1 == crate::clock::CLOCK_BOOTTIME
+            {
+                // An imported clone's BOOTTIME leads the host by guest_boot - host.
+                let lag = tasks::current_mono_lag();
+                let now = mono_ns();
+                ns.wrapping_sub(crate::clock_resync::guest_boot(now, lag).wrapping_sub(now))
             } else {
                 ns
             };

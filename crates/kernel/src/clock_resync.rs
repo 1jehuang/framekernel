@@ -107,3 +107,41 @@ pub const fn import_mono_lag(mono_ns: u64, guest: u64) -> u64 {
     }
     mono_ns.wrapping_sub(guest)
 }
+
+/// A process's `CLOCK_BOOTTIME` at host time `host_ns`. Locally it is the
+/// host clock (it includes frozen time, like Linux suspend). A clone imported
+/// onto a younger boot leads the host (`mono_lag` wraps negative); BOOTTIME
+/// then follows its MONOTONIC so it never reads below it and never jumps
+/// back to the young host's clock (`prove_boottime_ge_mono_and_monotone`).
+#[inline]
+pub const fn guest_boot(host_ns: u64, mono_lag: u64) -> u64 {
+    if (mono_lag as i64) < 0 {
+        guest_mono(host_ns, mono_lag)
+    } else {
+        host_ns
+    }
+}
+
+#[cfg(kani)]
+mod boot_proofs {
+    use super::*;
+
+    /// For any lag with |lag| < 2^63 and host times that do not wrap:
+    /// BOOTTIME >= MONOTONIC, BOOTTIME advances exactly with the host
+    /// (zero drift), and a live thaw (lag grows by the frozen interval)
+    /// never moves BOOTTIME backward.
+    #[kani::proof]
+    fn prove_boottime_ge_mono_and_monotone() {
+        let (h, d, lag): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
+        // Guest clocks stay in [0, 2^63): no process has run for 292 years.
+        let g = guest_mono(h, lag);
+        kani::assume(g < 1 << 63 && h < 1 << 63 && d < 1 << 62);
+        kani::assume(h.checked_add(d).is_some_and(|x| x < 1 << 63));
+        let b = guest_boot(h, lag);
+        assert!(b >= g);
+        assert!(guest_boot(h + d, lag) == b + d);
+        // Live thaw on the same host, frozen for `d`: no backward step.
+        let thawed = thaw_mono_lag(lag, h, h + d);
+        assert!(guest_boot(h + d, thawed) >= b);
+    }
+}
