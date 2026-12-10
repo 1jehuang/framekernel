@@ -1701,17 +1701,12 @@ impl VfsState {
                 work += 1;
                 is_it(v, n)
             };
-            let found = [name.as_str(), born.as_str()]
-                .into_iter()
-                .find(|n| visit(self, n))
-                .map(String::from)
-                .or_else(|| {
-                    let t = &self.inos;
-                    let linked = t.names.get(&ino).into_iter().flatten();
-                    // Reverse index: O(log n + hits), not a table scan (K-b3).
-                    let renamed = t.by_path.paths_of(ino);
-                    linked.chain(renamed).find(|n| visit(self, n)).cloned()
-                });
+            let t = &self.inos;
+            let linked = t.names.get(&ino).into_iter().flatten().map(String::as_str);
+            // Reverse index: O(log n + hits), not a table scan (K-b3).
+            let renamed = t.by_path.paths_of(ino).map(String::as_str);
+            let found = rehome_search(&name, &born, linked.chain(renamed), |n| visit(self, n))
+                .map(String::from);
             if let Some(n) = found {
                 Arc::make_mut(&mut self.open)
                     .opens
@@ -4613,6 +4608,19 @@ mod rooted;
 pub(crate) use rooted::DirectoryMutation;
 pub use rooted::DirectoryPin;
 
+/// Rollback fd re-homing search (K-b3): try the fd's current name, then
+/// its birth name, then each candidate, stopping at the first `hit`. Each
+/// probe costs one `hit` call, so the work is `<= 2 + |candidates|`; the
+/// caller passes only the inode's own names (hard links + reverse index).
+fn rehome_search<'a>(
+    name: &'a str,
+    born: &'a str,
+    candidates: impl Iterator<Item = &'a str>,
+    mut hit: impl FnMut(&str) -> bool,
+) -> Option<&'a str> {
+    [name, born].into_iter().chain(candidates).find(|n| hit(n))
+}
+
 /// K-b3 cost contract of the production `VfsState::rollback_counted`,
 /// lifted from the host test to Kani. Gated on `rk_kani_long`: CBMC runs
 /// out of memory (24 GiB) on the full `VfsState` maps even for a
@@ -4650,5 +4658,30 @@ mod kani_rollback_cost {
         let links = t.names.get(&ino).map_or(0, |s| s.len());
         let hits = t.by_path.paths_of(ino).count();
         assert!(work <= snap.open.orphans.len() + 2 + links + hits);
+    }
+}
+
+/// Bounded proof of the re-homing search `rollback_counted` uses.
+#[cfg(kani)]
+mod kani_rehome_cost {
+    /// For any 0..=4 candidates and any hit pattern: at most
+    /// `2 + |candidates|` probes, the result is the first hit in order
+    /// (name, born, candidates), and `None` only if nothing hit.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_rehome_search_work_and_first_hit() {
+        const NAMES: [&str; 6] = ["n", "b", "c0", "c1", "c2", "c3"];
+        let k: usize = kani::any();
+        kani::assume(k <= 4);
+        let hits: [bool; 6] = kani::any();
+        let mut probes = 0usize;
+        let r = super::rehome_search(NAMES[0], NAMES[1], NAMES[2..2 + k].iter().copied(), |n| {
+            probes += 1;
+            let i = NAMES.iter().position(|x| *x == n).unwrap();
+            hits[i]
+        });
+        assert!(probes <= 2 + k);
+        let first = (0..2 + k).find(|&i| hits[i]);
+        assert_eq!(r, first.map(|i| NAMES[i]));
     }
 }
