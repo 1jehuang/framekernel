@@ -135,14 +135,68 @@ pub(super) struct TaskMeta {
 }
 
 struct Parked {
-    proc: ProcessContext,
+    proc: ProcSlot,
     regs: UserRegs,
+}
+
+/// A parked task's process, held in its heap box. Empty only in
+/// `Sched::spare`: a switch swaps the process between the current slot and
+/// a reused box in place (`core::mem::swap`, no multi-KiB by-value move, see
+/// the #DF of c29ccef3), so a yield round trip allocates nothing (K-p4).
+struct ProcSlot(Option<ProcessContext>);
+
+impl core::ops::Deref for ProcSlot {
+    type Target = ProcessContext;
+    fn deref(&self) -> &ProcessContext {
+        self.0.as_ref().expect("parked slot holds a task")
+    }
+}
+
+impl core::ops::DerefMut for ProcSlot {
+    fn deref_mut(&mut self) -> &mut ProcessContext {
+        self.0.as_mut().expect("parked slot holds a task")
+    }
+}
+
+impl Parked {
+    fn boxed(proc: ProcessContext, regs: UserRegs) -> Box<Self> {
+        Box::new(Self {
+            proc: ProcSlot(Some(proc)),
+            regs,
+        })
+    }
+}
+
+/// The spare park box, or a fresh empty one (first switch only). Out of
+/// line: the empty `Option<ProcessContext>` temporary stays off the
+/// callers' frames.
+#[inline(never)]
+fn take_spare(s: &mut Sched) -> Box<Parked> {
+    s.spare.take().unwrap_or_else(|| {
+        Box::new(Parked {
+            proc: ProcSlot(None),
+            regs: UserRegs::default(),
+        })
+    })
+}
+
+/// Make parked task `pid` current in `slot` (must be empty), keeping its
+/// emptied box as the spare. Returns its saved registers.
+fn unpark_into(s: &mut Sched, pid: i64, slot: &mut Option<ProcessContext>) -> UserRegs {
+    let mut b = s.parked.remove(&pid).expect("runnable task is parked");
+    debug_assert!(slot.is_none());
+    core::mem::swap(&mut b.proc.0, slot);
+    let regs = b.regs;
+    s.spare = Some(b);
+    regs
 }
 
 pub(super) struct Sched {
     /// Boxed: a by-value `Parked` (~7 KiB) made every B-tree node op a
     /// multi-KiB debug frame on the syscall stack (#DF overflow).
     parked: BTreeMap<i64, Box<Parked>>,
+    /// Emptied park box reused by the next switch (K-p4: no alloc per yield).
+    spare: Option<Box<Parked>>,
     rq: RunQueue,
     /// While the BSP halts in `pick`: the wake deadline it armed (`None`:
     /// tickless, no timer). A new earlier block deadline must re-arm it.
@@ -234,7 +288,7 @@ pub(super) fn cgroup_members(cur: &ProcessContext) -> (Vec<i64>, Vec<i64>) {
     use crate::cgroup_members::{Rec, collect};
     let s = SCHED.lock();
     let mut recs = Vec::new();
-    let others = s.parked.values().map(|p| &p.proc);
+    let others = s.parked.values().map(|p| &*p.proc);
     for p in core::iter::once(cur).chain(others) {
         let zombie = s.zombies.iter().any(|z| z.1 == p.pid);
         // The main thread is always a member while the process lives (its
@@ -480,6 +534,7 @@ impl Sched {
 static SIGNAL_HINT: AtomicU64 = AtomicU64::new(0);
 static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
     parked: BTreeMap::new(),
+    spare: None,
     rq: RunQueue::new(),
     bsp_idle: None,
     zombies: Vec::new(),
@@ -958,12 +1013,12 @@ pub fn ap_dispatch() {
                 hal::trap::set_ap_preempt_tick(AP_TICK, false);
                 return;
             };
-            let n = s.parked.remove(&k.0).expect("runnable task is parked");
-            let pml4 = n.proc.task.pml4;
+            let regs = unpark_into(&mut s, k.0, &mut g);
+            let proc = g.as_ref().expect("unparked");
+            let pml4 = proc.task.pml4;
             s.switches += 1;
-            on_cpu(&mut s, &n.proc);
-            *g = Some(n.proc);
-            (n.regs, pml4)
+            on_cpu(&mut s, proc);
+            (regs, pml4)
         };
         // A Ring 3 CPU hog here must still be preempted and killable.
         hal::trap::set_ap_preempt_tick(AP_TICK, true);
@@ -1156,8 +1211,11 @@ fn switch_out_body(
     }
     // Park first: while `pick` idles with `SCHED` released, another CPU
     // may wake and run this task.
-    let mut cur = g.take().expect("current");
-    if off_cpu(&mut s, &mut cur) && block.is_some() {
+    let mut slot = take_spare(&mut s);
+    core::mem::swap(&mut slot.proc.0, &mut *g);
+    slot.regs = regs;
+    let cur = &mut *slot.proc;
+    if off_cpu(&mut s, cur) && block.is_some() {
         // A signal from another CPU raced this block: re-issue the call,
         // whose signal check ends the wait.
         s.rq.enqueue(key);
@@ -1165,7 +1223,7 @@ fn switch_out_body(
     cur.flush_wbuf();
     drain_pipe_wakes(&mut s);
     let pid = cur.pid;
-    s.parked.insert(pid, Box::new(Parked { proc: cur, regs }));
+    s.parked.insert(pid, slot);
     if !preempt && s.doom[cpu] == Some(pid) {
         // SIGKILLed from another CPU before a Ring 3 tick: retire it now,
         // off its own page tables.
@@ -1191,10 +1249,10 @@ fn switch_out_body(
             pid
         }
     };
-    let Parked { proc, regs } = *s.parked.remove(&next).expect("runnable task is parked");
+    let regs = unpark_into(&mut s, next, &mut g);
+    let proc = g.as_ref().expect("unparked");
     let pml4 = proc.task.pml4;
-    on_cpu(&mut s, &proc);
-    *g = Some(proc);
+    on_cpu(&mut s, proc);
     if next == pid && paging::active_pml4() == pml4 {
         return Switch::Keep;
     }
@@ -1675,10 +1733,7 @@ pub(super) fn fork_process(tidptr: Option<u64>) -> SyscallAction {
     child_regs.rax = 0;
     s.parked.insert(
         pid,
-        Box::new(Parked {
-            proc: child,
-            regs: child_regs,
-        }),
+        Parked::boxed(child, child_regs),
     );
     s.rq.enqueue((pid, 0));
     kick_idle_aps(&s);
@@ -1728,7 +1783,7 @@ pub(super) fn vfork_process(child_stack: u64) -> SyscallAction {
     let ppid = parent.pid;
     s.rq.block((ppid, 0), &[WaitOn::VforkDone(pid)], None);
     s.parked
-        .insert(ppid, Box::new(Parked { proc: parent, regs }));
+        .insert(ppid, Parked::boxed(parent, regs));
     // The child runs first, on this CPU.
     s.rq.run_on(hal::percpu::cpu_id(), (pid, 0), now_ns());
     s.switches += 1;
@@ -1802,10 +1857,7 @@ pub(super) fn clone_vm_process(
     }
     s.parked.insert(
         pid,
-        Box::new(Parked {
-            proc: child,
-            regs: child_regs,
-        }),
+        Parked::boxed(child, child_regs),
     );
     s.rq.enqueue((pid, 0));
     kick_idle_aps(&s);
@@ -2123,13 +2175,12 @@ pub(super) fn exit_process(status: i32) -> SyscallAction {
         teardown_space(&mut s, dead.pid, &mut dead.task, base);
         return SyscallAction::Exit(AP_IDLE_EXIT);
     };
-    let n = s.parked.remove(&next).expect("runnable task is parked");
-    let pml4 = n.proc.task.pml4;
+    let regs = unpark_into(&mut s, next, &mut g);
+    let pml4 = g.as_ref().expect("unparked").task.pml4;
     teardown_space(&mut s, dead.pid, &mut dead.task, pml4);
     s.switches += 1;
-    on_cpu(&mut s, &n.proc);
-    *g = Some(n.proc);
-    SyscallAction::SwitchTask { regs: n.regs, pml4 }
+    on_cpu(&mut s, g.as_ref().expect("unparked"));
+    SyscallAction::SwitchTask { regs, pml4 }
 }
 
 /// Before `wait4`/`waitid` runs: surface a matching zombie into
@@ -2546,6 +2597,7 @@ mod reseed_tests {
     pub(super) fn empty_sched() -> Sched {
         Sched {
             parked: BTreeMap::new(),
+            spare: None,
             rq: RunQueue::new(),
             bsp_idle: None,
             zombies: Vec::new(),
@@ -2890,7 +2942,7 @@ fn shm_each_mapper(
 ) {
     let mut seen: Vec<u64> = Vec::new();
     let s = SCHED.lock();
-    let procs = core::iter::once(cur).chain(s.parked.values().map(|p| &p.proc));
+    let procs = core::iter::once(cur).chain(s.parked.values().map(|p| &*p.proc));
     in_each_space(
         procs.map(|p| (p.task.pml4, &**p.mm_arc())),
         obj,

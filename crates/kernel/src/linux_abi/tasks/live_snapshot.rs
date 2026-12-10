@@ -375,7 +375,7 @@ pub(in crate::linux_abi) fn freeze(flags: u64) -> SyscallAction {
     // PML4 clones, so the clones inherit read-only leaves).
     let any_shm = cur.has_shm() || order.iter().any(|p| s.parked[p].proc.has_shm());
     if any_shm {
-        let others: Vec<&ProcessContext> = s.parked.values().map(|p| &p.proc).collect();
+        let others: Vec<&ProcessContext> = s.parked.values().map(|p| &*p.proc).collect();
         // Leaves already made read-only just refault writable: harmless.
         if !protect_shm(cur, &others) {
             return SyscallAction::Return(-ENOMEM);
@@ -696,7 +696,7 @@ fn finish_thaw(
     for (proc, regs) in tree {
         let pid = proc.pid;
         ns_get(s, proc.task.ns);
-        s.parked.insert(pid, Box::new(Parked { proc, regs }));
+        s.parked.insert(pid, Parked::boxed(proc, regs));
         s.rq.enqueue((pid, 0));
     }
     Ok(root)
@@ -927,6 +927,7 @@ mod thaw_tests {
     fn snapshot_thaw_publishes_namespace_only_after_shm_succeeds() {
         let mut s = Sched {
             parked: BTreeMap::new(),
+            spare: None,
             rq: RunQueue::new(),
             bsp_idle: None,
             zombies: Vec::new(),
