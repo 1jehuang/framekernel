@@ -50,3 +50,11 @@ If adopted, test the following separately:
 Do not extend regular-file locking mechanically to the pipe/socket branch of
 `splice_file`: it calls `write_fd` and has different progress and short-write
 semantics. Other offset combinations and `sendfile` still require separate work.
+
+## Shared input with positioned output
+
+At `c5be5762`, two forked callers read one shared input cursor into disjoint
+explicit output ranges. The `--shared-input` fixture wrote 65,536 bytes on
+both kernels. On `42694c8d`, 34 of the 8,192 distinct records were missing;
+on two boots of `c5be5762` every record appeared once and both source aliases
+ended at 65,536. File size alone did not detect the lost source advancement.
