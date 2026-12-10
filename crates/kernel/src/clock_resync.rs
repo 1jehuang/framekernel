@@ -108,17 +108,33 @@ pub const fn import_mono_lag(mono_ns: u64, guest: u64) -> u64 {
     mono_ns.wrapping_sub(guest)
 }
 
-/// A process's `CLOCK_BOOTTIME` at host time `host_ns`. Locally it is the
-/// host clock (it includes frozen time, like Linux suspend). A clone imported
-/// onto a younger boot leads the host (`mono_lag` wraps negative); BOOTTIME
-/// then follows its MONOTONIC so it never reads below it and never jumps
-/// back to the young host's clock (`prove_boottime_ge_mono_and_monotone`).
+/// A process's `CLOCK_BOOTTIME` at host time `host_ns`, given its BOOTTIME
+/// offset `boot_lag` (`ProcessContext::boot_lag`, wrapping; 0 locally, where
+/// BOOTTIME is the host clock and includes frozen time like Linux suspend).
+/// A live thaw leaves `boot_lag` alone; only an import changes it
+/// (`import_boot_lag`).
 #[inline]
-pub const fn guest_boot(host_ns: u64, mono_lag: u64) -> u64 {
-    if (mono_lag as i64) < 0 {
-        guest_mono(host_ns, mono_lag)
+pub const fn guest_boot(host_ns: u64, boot_lag: u64) -> u64 {
+    host_ns.wrapping_sub(boot_lag)
+}
+
+/// `boot_lag` of a process imported at host time `mono_ns` whose image
+/// records MONOTONIC `guest` and (newer images) BOOTTIME `src_boot`, the
+/// source's suspend-inclusive value at freeze. BOOTTIME resumes at
+/// `max(src_boot, guest)` when that leads the host, else follows the host,
+/// so it never reads below the source's last BOOTTIME nor below the clone's
+/// MONOTONIC (`prove_import_boottime_never_regresses`). Legacy images
+/// (`None`) fall back to the MONOTONIC floor.
+#[inline]
+pub const fn import_boot_lag(mono_ns: u64, guest: u64, src_boot: Option<u64>) -> u64 {
+    let floor = match src_boot {
+        Some(b) if b > guest => b,
+        _ => guest,
+    };
+    if floor > mono_ns {
+        mono_ns.wrapping_sub(floor)
     } else {
-        host_ns
+        0
     }
 }
 
@@ -126,22 +142,36 @@ pub const fn guest_boot(host_ns: u64, mono_lag: u64) -> u64 {
 mod boot_proofs {
     use super::*;
 
-    /// For any lag with |lag| < 2^63 and host times that do not wrap:
-    /// BOOTTIME >= MONOTONIC, BOOTTIME advances exactly with the host
-    /// (zero drift), and a live thaw (lag grows by the frozen interval)
-    /// never moves BOOTTIME backward.
+    /// Guest clocks stay in [0, 2^62) and host time does not wrap: an
+    /// imported clone's BOOTTIME starts at or above both the source's last
+    /// BOOTTIME and its own MONOTONIC, advances exactly with the host (zero
+    /// drift), stays >= MONOTONIC at every later host time, and a later live
+    /// thaw (MONOTONIC lag grows by the frozen interval, BOOTTIME untouched)
+    /// keeps BOOTTIME >= MONOTONIC and never steps it backward.
     #[kani::proof]
-    fn prove_boottime_ge_mono_and_monotone() {
-        let (h, d, lag): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
-        // Guest clocks stay in [0, 2^63): no process has run for 292 years.
-        let g = guest_mono(h, lag);
-        kani::assume(g < 1 << 63 && h < 1 << 63 && d < 1 << 62);
-        kani::assume(h.checked_add(d).is_some_and(|x| x < 1 << 63));
-        let b = guest_boot(h, lag);
-        assert!(b >= g);
-        assert!(guest_boot(h + d, lag) == b + d);
-        // Live thaw on the same host, frozen for `d`: no backward step.
-        let thawed = thaw_mono_lag(lag, h, h + d);
-        assert!(guest_boot(h + d, thawed) >= b);
+    fn prove_import_boottime_never_regresses() {
+        let (h, guest, src_boot): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
+        let (d, f): (u64, u64) = (kani::any(), kani::any());
+        let has_boot: bool = kani::any();
+        kani::assume(h < 1 << 62 && guest < 1 << 62 && src_boot < 1 << 62);
+        kani::assume(d < 1 << 61 && f < 1 << 61);
+        let sb = if has_boot { Some(src_boot) } else { None };
+        let mono_lag = import_mono_lag(h, guest);
+        let boot_lag = import_boot_lag(h, guest, sb);
+        let b0 = guest_boot(h, boot_lag);
+        assert!(b0 >= guest_mono(h, mono_lag));
+        if has_boot {
+            assert!(b0 >= src_boot);
+        }
+        assert!(b0 >= h);
+        // Zero drift and BOOTTIME >= MONOTONIC later on.
+        let b1 = guest_boot(h + d, boot_lag);
+        assert!(b1 == b0 + d);
+        assert!(b1 >= guest_mono(h + d, mono_lag));
+        // Freeze at h + d, thaw at h + d + f on the same host.
+        let thawed = thaw_mono_lag(mono_lag, h + d, h + d + f);
+        let b2 = guest_boot(h + d + f, boot_lag);
+        assert!(b2 >= b1);
+        assert!(b2 >= guest_mono(h + d + f, thawed));
     }
 }

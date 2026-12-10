@@ -209,11 +209,11 @@ fn state_blob(p: &ProcessContext, frozen: u64) -> Vec<u8> {
     for a in p.sigact.iter() {
         v.extend_from_slice(&[a.handler, a.flags, a.restorer, a.mask]);
     }
-    // Legacy images implicitly put each process in its own group. Only
-    // extend the record when that default would lose group membership.
-    if p.task.pgid != p.vpid {
-        v.push(p.task.pgid as u64);
-    }
+    // Tail: process group, then the source's suspend-inclusive BOOTTIME at
+    // freeze, so an import never moves BOOTTIME below it. Legacy readers
+    // took 0 (own group) or 1 (pgid) tail words.
+    v.push(p.task.pgid as u64);
+    v.push(crate::clock_resync::guest_boot(frozen, p.boot_lag));
     words(&v)
 }
 
@@ -232,17 +232,29 @@ fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
     if nact > ip::MAX_SIGACTS {
         return None;
     }
-    let pgid = if ip::state_layout_ok(b.len(), nact, w(5)) {
-        p.vpid
+    // Tail words after the sigactions: none (legacy), pgid, or pgid + BOOTTIME.
+    let tail = if ip::state_layout_ok(b.len(), nact, w(5)) {
+        0
     } else if ip::state_layout_ok(b.len() - 8, nact, w(5)) {
-        let group = w(b.len() / 8 - 1);
+        1
+    } else if b.len() >= 16 && ip::state_layout_ok(b.len() - 16, nact, w(5)) {
+        2
+    } else {
+        return None;
+    };
+    let pgid = if tail == 0 {
+        p.vpid
+    } else {
+        let group = w(b.len() / 8 - tail);
         if !(1..=i32::MAX as u64).contains(&group) {
             return None;
         }
         group as i64
-    } else {
-        return None;
     };
+    let src_boot = (tail == 2).then(|| w(b.len() / 8 - 1));
+    if src_boot.is_some_and(|t| t > i64::MAX as u64) {
+        return None;
+    }
     let user = |a: u64| a <= hal::uaccess::USER_MAX;
     let code = |a: u64| a == 0 || privilege::is_user_return_rip(a);
     if !user(w(0)) || !user(w(1)) || w(2) > i64::MAX as u64 || !code(w(4)) {
@@ -268,6 +280,7 @@ fn apply_state(p: &mut ProcessContext, b: &[u8], mono_ns: u64) -> Option<()> {
         mm.mmap_next = w(1);
     }
     p.mono_lag = crate::clock::import_mono_lag(mono_ns, w(2));
+    p.boot_lag = crate::clock_resync::import_boot_lag(mono_ns, w(2), src_boot);
     p.sig_blocked = w(3) & !((1 << (9 - 1)) | (1 << (19 - 1))); // never SIGKILL/SIGSTOP
     p.active_clear_tid = w(4);
     p.task.pgid = pgid;
@@ -2307,17 +2320,36 @@ mod tests {
         let mut p = ProcessContext::new(7, CowVfs::new(0));
         p.sigact[10].handler = 0x40_2000;
         p.mono_lag = 5;
-        let b = state_blob(&p, 1_000); // view 995
+        let full = state_blob(&p, 1_000); // view 995, BOOTTIME 1_000
+        let b = full[..full.len() - 16].to_vec(); // legacy record
         let mut q = ProcessContext::new(8, CowVfs::new(0));
         assert!(apply_state(&mut q, &b, 10_000).is_some());
         assert_eq!(q.sigact[10].handler, 0x40_2000);
         assert_eq!(q.task.pgid, q.vpid); // legacy record, own group
         p.task.pgid = 17;
-        let mut grouped = state_blob(&p, 1_000);
+        let grouped = state_blob(&p, 1_000);
         assert!(apply_state(&mut q, &grouped, 10_000).is_some());
         assert_eq!(q.task.pgid, 17);
-        grouped[b.len()..].copy_from_slice(&0u64.to_le_bytes());
-        assert!(apply_state(&mut q, &grouped, 10_000).is_none());
+        let pgid_only = &grouped[..grouped.len() - 8];
+        assert!(apply_state(&mut q, pgid_only, 10_000).is_some());
+        assert_eq!(q.task.pgid, 17);
+        let mut bad = grouped.clone();
+        bad[b.len()..b.len() + 8].copy_from_slice(&0u64.to_le_bytes());
+        assert!(apply_state(&mut q, &bad, 10_000).is_none());
+        let mut bad = grouped.clone();
+        bad[b.len() + 8..].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(apply_state(&mut q, &bad, 10_000).is_none()); // BOOTTIME beyond timespec
+        // The source's BOOTTIME (frozen 1_000 with boot_lag -500 = 1_500)
+        // carries over: a younger host (clock 4) resumes BOOTTIME at 1_500,
+        // not at MONOTONIC (995) or the host clock.
+        p.boot_lag = 500u64.wrapping_neg();
+        let booted = state_blob(&p, 1_000);
+        assert!(apply_state(&mut q, &booted, 4).is_some());
+        assert_eq!(crate::clock_resync::guest_boot(4, q.boot_lag), 1_500);
+        assert_eq!(crate::clock_resync::guest_boot(9, q.boot_lag), 1_505);
+        // An older host already past the source keeps the host clock.
+        assert!(apply_state(&mut q, &booted, 10_000).is_some());
+        assert_eq!(q.boot_lag, 0);
         assert_eq!(10_000u64.wrapping_sub(q.mono_lag), 995);
         // A younger boot (clock behind the view): MONOTONIC still resumes at 995.
         assert!(apply_state(&mut q, &b, 4).is_some());
