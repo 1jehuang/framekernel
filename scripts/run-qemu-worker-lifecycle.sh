@@ -3,7 +3,8 @@
 # a tenant workspace driven by the host's real bash, git and rg plus a
 # long-lived bash stdio worker, through freeze -> fork (2 thaws) -> rollback
 # -> destroy, repeated, with output and steady-state leak assertions.
-# LIFECYCLE_STRICT=1 makes the (known-failing) zero-leak asserts hard.
+# Zero-leak asserts (MemFree after drop_caches, stray zombies) are hard;
+# LIFECYCLE_STRICT=0 reports them without failing (bisecting only).
 # Local QEMU only. Not AWS, not python/node, not network.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -20,7 +21,7 @@ echo "worker-lifecycle evidence: $D"
 mkdir -p "$D/esp/EFI/BOOT" "$D/root/"{bin,workspace,usr/lib,lib64}
 cp "$LIFECYCLE_EFI" "$D/esp/EFI/BOOT/BOOTX64.EFI"
 cflags=()
-[[ ${LIFECYCLE_STRICT:-0} == 0 ]] || cflags=(-DSTRICT_LEAKS)
+[[ ${LIFECYCLE_STRICT:-1} == 0 ]] || cflags=(-DSTRICT_LEAKS)
 cc "${cflags[@]}" -Wall -Wextra -Werror -O2 -static crates/usertest/worker_lifecycle.c -o "$D/root/bin/snap_xboot"
 for t in bash git rg wc sort rm; do
   bin=$(command -v "$t")
@@ -49,5 +50,5 @@ scripts/stall-run.sh 120 "$D/serial.log" timeout 600 qemu-system-x86_64 -machine
   -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot >/dev/null || rc=$?
 [[ $rc == 33 ]] || { tail -40 "$D/serial.log"; echo "worker-lifecycle: QEMU rc=$rc" >&2; exit 1; }
 strict=()
-[[ ${LIFECYCLE_STRICT:-0} == 0 ]] || strict=(--strict)
+[[ ${LIFECYCLE_STRICT:-1} == 0 ]] || strict=(--strict)
 python3 scripts/check-worker-lifecycle.py "${strict[@]}" "$D/serial.log"

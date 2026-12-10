@@ -3,10 +3,9 @@
 
 Requires every round's FREEZE/FORK/ROLLBACK/DESTROY/LEAKS markers in order,
 zero live snapshots after each round, the PASS line and the kernel's
-snap_xboot ok. `--strict` also requires zero stray zombies and MemFree
-non-decreasing from round 2 on (round 1 warms caches). Those leak asserts are
-KNOWN-FAILING today (zombies reparented from thawed clones, 17 pages/round),
-so the default mode only reports them.
+snap_xboot ok. `--strict` (the run script's default) also requires zero
+stray zombies and MemFree, read after drop_caches, non-decreasing from round 2
+on (round 1 warms caches). Without it leaks are only reported (bisecting).
 `--selftest` checks the verdict rejects mutated logs."""
 import re
 import sys
@@ -81,7 +80,7 @@ def main():
     errs, mem, leaks = verdict(open(sys.argv[-1], errors="replace").read(), strict)
     if not strict:
         for l in leaks:
-            print(f"check-worker-lifecycle: KNOWN-FAILING leak (not gated): {l}")
+            print(f"check-worker-lifecycle: leak (not gated, LIFECYCLE_STRICT=0): {l}")
     for e in errs:
         print(f"check-worker-lifecycle: FAIL {e}", file=sys.stderr)
     if errs:

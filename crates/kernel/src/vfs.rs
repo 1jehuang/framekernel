@@ -1369,6 +1369,11 @@ struct VfsState {
     max_delta_bytes: usize,
     max_inodes: usize,
     diff_baseline: Option<VfsSnapshot>,
+    /// Baseline entries of paths whose baseline layer [`Self::compact`]
+    /// folded away (`None`: absent at the baseline). They take precedence
+    /// over `diff_baseline.layer` lookups, so `/proc/self/vfs_diff` reports
+    /// the same changes after a DROP as before. Cleared with the baseline.
+    diff_folded: BTreeMap<String, Option<OverlayEntry>>,
     /// Sticky: a symlink was ever created in this tree (or its base).
     /// While false, path resolution keeps the lexical fast path.
     links: bool,
@@ -1454,6 +1459,7 @@ impl VfsState {
             max_delta_bytes,
             max_inodes: DEFAULT_MAX_INODES,
             diff_baseline: None,
+            diff_folded: BTreeMap::new(),
             links: false,
             inos: Inos::default(),
             open: Arc::default(),
@@ -1578,10 +1584,41 @@ impl VfsState {
     /// or overwritten. The merged view, charges and inode numbers are
     /// unchanged: overlay entries win over the folded layer's, and a
     /// whiteout is kept only while an older layer still has its path.
-    /// O(folded entries). Returns layers folded.
+    ///
+    /// A layer held only by this namespace and its `/proc/self/vfs_diff`
+    /// baseline (a rollback target since dropped) folds too: the baseline
+    /// moves to the layer's parent and the baseline entries of the paths
+    /// the fold touches are kept in `diff_folded` (`Arc` clones, no bytes
+    /// copied or hashed), so the reported diff is unchanged.
+    ///
+    /// Cost (K-b3): O(sum over folded layers of (layer entries + overlay
+    /// entries)) map operations, independent of file bytes and of untouched
+    /// workspace files. Returns layers folded.
     pub fn compact(&mut self) -> usize {
-        let mut folded = 0;
+        self.compact_counted().0
+    }
+
+    /// [`Self::compact`] and its work: entries visited.
+    fn compact_counted(&mut self) -> (usize, usize) {
+        let (mut folded, mut work) = (0, 0);
         while let Some(layer) = self.base.take() {
+            let baseline_only = Arc::strong_count(&layer) == 2
+                && self
+                    .diff_baseline
+                    .as_ref()
+                    .and_then(|b| b.layer.as_ref())
+                    .is_some_and(|b| Arc::ptr_eq(b, &layer));
+            if baseline_only {
+                for k in layer.entries.keys().chain(self.overlay.keys()) {
+                    work += 1;
+                    if !self.diff_folded.contains_key(k) {
+                        let prev = Self::lookup_in_layer(Some(&layer), k).cloned();
+                        self.diff_folded.insert(k.clone(), prev);
+                    }
+                }
+                let b = self.diff_baseline.as_mut().expect("checked");
+                b.layer = layer.parent.clone();
+            }
             let layer = match Arc::try_unwrap(layer) {
                 Ok(l) => l,
                 Err(shared) => {
@@ -1594,6 +1631,7 @@ impl VfsState {
                 mut entries,
                 index: _,
             } = layer;
+            work += entries.len() + self.overlay.len();
             entries.append(&mut self.overlay);
             self.base = parent;
             let below = self.base.as_deref();
@@ -1603,7 +1641,7 @@ impl VfsState {
             self.overlay = entries;
             folded += 1;
         }
-        folded
+        (folded, work)
     }
 
     /// Fork an independent CoW sandbox from the current state in O(1) (zero file copying).
@@ -1621,6 +1659,7 @@ impl VfsState {
             links: self.links,
             inos: snap.inos.clone(),
             diff_baseline: Some(snap.without_open()),
+            diff_folded: BTreeMap::new(),
             // A VFS-only fork: no fd comes along, so neither do open
             // inodes or orphans (snapshot thaw uses `fork_from`).
             open: Arc::default(),
@@ -1640,6 +1679,7 @@ impl VfsState {
             max_delta_bytes: self.max_delta_bytes,
             max_inodes: self.max_inodes,
             diff_baseline: Some(snap.without_open()),
+            diff_folded: BTreeMap::new(),
             links: snap.links,
             inos: snap.inos.clone(),
             open: Arc::default(),
@@ -1714,6 +1754,7 @@ impl VfsState {
             self.delta_bytes -= self.charges.remove(k).unwrap_or(0);
         }
         self.diff_baseline = Some(snap.without_open());
+        self.diff_folded.clear();
         self.links = snap.links;
         self.inos = snap.inos.clone();
         // Decided by identity, not by name: an fd stays on its name only if
@@ -2150,6 +2191,7 @@ impl VfsState {
     pub fn reset_diff_baseline(&mut self) -> VfsSnapshot {
         let snap = self.snapshot();
         self.diff_baseline = Some(snap.without_open());
+        self.diff_folded.clear();
         snap
     }
 
@@ -2169,7 +2211,7 @@ impl VfsState {
         };
         let baseline = self.diff_baseline.as_ref().unwrap_or(&empty);
         let mut out = String::new();
-        for entry in self.diff_since(baseline) {
+        for entry in self.diff_since_with(baseline, &self.diff_folded) {
             match entry.kind {
                 VfsChangeKind::FileModified { size, .. } => {
                     out.push_str(&format!("M {} {}\n", size, entry.path));
@@ -2638,6 +2680,7 @@ impl VfsState {
             crate::linux_abi::FILE_MAX_PATH => {
                 return pseudo(crate::linux_abi::render_file_nr().1.as_bytes());
             }
+            crate::linux_abi::DROP_CACHES_PATH => return pseudo(b"".as_slice()),
             crate::linux_abi::MEMORY_MAX_PATH => {
                 let max = crate::linux_abi::memcg_tenant_max();
                 return pseudo(crate::linux_abi::render_memory_max(max).as_bytes());
@@ -2907,6 +2950,17 @@ impl VfsState {
     /// unchanged base files. Ideal for incremental S3/R2 snapshot sync and zero-scan
     /// `justrust` dirty detection.
     pub fn diff_since(&self, base_snap: &VfsSnapshot) -> Vec<VfsDiffEntry> {
+        self.diff_since_with(base_snap, &BTreeMap::new())
+    }
+
+    /// [`Self::diff_since`] where `folded` overrides the baseline entry of
+    /// its paths (see `diff_folded`).
+    fn diff_since_with(
+        &self,
+        base_snap: &VfsSnapshot,
+        folded: &BTreeMap<String, Option<OverlayEntry>>,
+    ) -> Vec<VfsDiffEntry> {
+        let gone = OverlayEntry::Whiteout;
         let mut touched: BTreeMap<&str, &OverlayEntry> = BTreeMap::new();
 
         // 1. Newest mutations live in the active mutable overlay.
@@ -2928,10 +2982,20 @@ impl VfsState {
             cur = layer.parent.as_ref();
         }
 
+        // A folded path changed since the baseline even if its entry left
+        // the overlay (a whiteout over nothing is not kept).
+        for path in folded.keys() {
+            if !touched.contains_key(path.as_str()) {
+                touched.insert(path.as_str(), self.lookup_entry(path).unwrap_or(&gone));
+            }
+        }
         let base_ref = base_snap.layer.as_deref();
         let mut diff = Vec::with_capacity(touched.len());
         for (path, entry) in touched {
-            let prev = Self::lookup_in_layer(base_ref, path);
+            let prev = match folded.get(path) {
+                Some(e) => e.as_ref(),
+                None => Self::lookup_in_layer(base_ref, path),
+            };
             match entry {
                 OverlayEntry::File(buf, mode) => {
                     // A chmod alone is a change too (git tracks the x bit).
@@ -3154,8 +3218,34 @@ mod tests {
                 }
                 assert_eq!(v.list_dir("/", "/tmp").ok(), w.list_dir("/", "/tmp").ok());
                 assert_eq!(v.delta_bytes, w.delta_bytes, "seed {seed} step {step}");
+                assert_eq!(
+                    v.format_proc_vfs_diff(),
+                    w.format_proc_vfs_diff(),
+                    "vfs_diff moved: seed {seed} step {step}"
+                );
             }
         }
+        // A dropped rollback target: the diff baseline alone pinned it.
+        let mut v = VfsState::new(1 << 20);
+        v.write_file("/", "/tmp/x", &[7; 100]).unwrap();
+        v.write_file("/", "/tmp/y", &[8; 10]).unwrap();
+        let data = v.read_file("/", "/tmp/x").unwrap();
+        let snap = v.snapshot();
+        v.rollback(&snap);
+        v.unlink("/", "/tmp/x").unwrap();
+        v.write_file("/", "/tmp/z", b"new").unwrap();
+        let before = v.format_proc_vfs_diff();
+        assert!(
+            before.contains("R 0 /tmp/x") && before.contains("/tmp/z"),
+            "{before}"
+        );
+        drop(snap);
+        assert_eq!(v.compact(), 1, "baseline-only layer not folded");
+        assert_eq!(v.format_proc_vfs_diff(), before);
+        // The baseline still needs x's old entry to report R; nothing else.
+        assert_eq!(Arc::strong_count(&data), 2);
+        v.reset_diff_baseline();
+        assert_eq!(Arc::strong_count(&data), 1, "reset baseline still pins x");
         // The leak this fixes: freeze, delete, drop the snapshot.
         let mut v = VfsState::new(1 << 20);
         v.write_file("/", "/tmp/x", &[7; 100]).unwrap();
@@ -3172,6 +3262,35 @@ mod tests {
         );
         assert!(v.read_file("/", "/tmp/x").is_err());
         assert!(!v.overlay.contains_key("/tmp/x"), "needless whiteout kept");
+    }
+
+    /// K-b3: `compact` work depends on entries touched, not file bytes or
+    /// untouched files below the shared layer.
+    #[test]
+    fn compact_work_independent_of_bytes_and_untouched_files() {
+        let work = |bytes: usize, untouched: usize| {
+            let mut v = VfsState::new(1 << 30);
+            for i in 0..untouched {
+                v.write_file("/", &alloc::format!("/tmp/u{i}"), b"u")
+                    .unwrap();
+            }
+            let keep = v.snapshot();
+            for i in 0..8 {
+                let d = alloc::vec![1u8; bytes];
+                v.write_file("/", &alloc::format!("/tmp/f{i}"), &d).unwrap();
+            }
+            let snap = v.snapshot();
+            v.rollback(&snap);
+            v.unlink("/", "/tmp/f0").unwrap();
+            drop(snap);
+            let r = v.compact_counted();
+            drop(keep);
+            r
+        };
+        let base = work(1, 4);
+        assert_eq!(base.0, 1);
+        assert_eq!(work(1 << 16, 4), base);
+        assert_eq!(work(1, 4000), base);
     }
 
     #[test]

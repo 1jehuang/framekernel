@@ -2132,6 +2132,7 @@ impl ProcessContext {
             MEMORY_MAX_PATH,
             PIDS_MAX_PATH,
             FILE_MAX_PATH,
+            DROP_CACHES_PATH,
             CPU_WEIGHT_PATH,
         ]
         .contains(&path)
@@ -2201,6 +2202,16 @@ impl ProcessContext {
             let n: u64 = s.trim().parse().map_err(|_| -EINVAL)?;
             // The tenant may lower its own limit, never lift the ceiling.
             KOBJS.set_max(n.min(FILE_MAX));
+            return offset.checked_add(src.len()).ok_or(-EINVAL);
+        }
+        if path == DROP_CACHES_PATH {
+            let s = core::str::from_utf8(src).map_err(|_| -EINVAL)?;
+            match s.trim().parse::<u8>() {
+                Ok(1..=3) => {
+                    sweep_shared_ro();
+                }
+                _ => return Err(-EINVAL),
+            }
             return offset.checked_add(src.len()).ok_or(-EINVAL);
         }
         if path == CPU_WEIGHT_PATH {
@@ -7729,6 +7740,10 @@ pub(crate) fn cpu_stat_us() -> (u64, u64) {
 
 /// The tenant cgroup's `cpu.stat`: Ring 3 and non-idle kernel time.
 /// Tasks may run on several CPUs: the per-task charge is the usage;
+/// `echo 1|2|3 > drop_caches`: drop clean cache pages nothing references
+/// (here the shared read-only page cache's dead entries; dirty data and
+/// live mappings are never touched, so it is safe for any tenant).
+pub(crate) const DROP_CACHES_PATH: &str = "/proc/sys/vm/drop_caches";
 /// non-idle kernel time bounds its system share. The raw shares are not
 /// monotone, so they go through the proved monotone step.
 pub(crate) fn render_cpu_stat() -> String {

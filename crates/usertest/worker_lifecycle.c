@@ -26,7 +26,9 @@
 #define RK_ROLLBACK 0x524b0003UL
 #define RK_DROP 0x524b0004UL
 #define RK_STATS 0x524b0005UL
+#ifndef ROUNDS
 #define ROUNDS 4
+#endif
 
 #define CHECK(x)                                                               \
   do {                                                                         \
@@ -95,6 +97,10 @@ static void expect(const char *script, const char *want) {
 
 static long memfree_kb(void) {
   char b[2048];
+  /* Clean, unreferenced cache pages are not a leak: drop them first. */
+  int dc = open("/proc/sys/vm/drop_caches", O_WRONLY);
+  CHECK(dc >= 0 && write(dc, "3\n", 2) == 2);
+  close(dc);
   int f = open("/proc/meminfo", O_RDONLY);
   CHECK(f >= 0);
   ssize_t n = read(f, b, sizeof b - 1);
